@@ -122,10 +122,14 @@ inline fn clmul64(a: u64, b: u64) [2]u64 {
 /// the optimum moved up: 4, 6, 8, 12, 16 and 20 timed against each other in
 /// the bench shield (two interleaved rounds, ours/avx256 per KEM operation)
 /// gave 4: 1.55-1.78, 6: 1.40-1.72, 8: 1.39-1.55, 12: 1.29-1.54,
-/// 16: 1.30-1.46, 20: 1.32-1.46. 16 (leaves of 9 words for hqc-1) it is;
-/// 36 does not compile in the default branch quota. Any value gives the
-/// same product; only speed depends on it.
-const karatsuba_base = 16;
+/// 16: 1.30-1.46, 20: 1.32-1.46; 36 did not compile in the default branch
+/// quota. With Toom-3 on top and the pair-Karatsuba leaf (`karPairs`,
+/// O3 step 5) the sweep was redone (four rounds, medians): 8: 1.27-1.48,
+/// 16: 1.19-1.35, 32: 1.22-1.31, with 16 best for hqc-1/3 (leaves of 12
+/// words) and 32 best for hqc-5 (leaves of 19 words). 20 takes both: the
+/// Toom pieces halve to 12 words for hqc-1/3 and to 19 for hqc-5. Any value
+/// gives the same product; only speed depends on it.
+const karatsuba_base = 20;
 
 /// Scratch words `clmulKar` needs for a length-`len` operand (comptime,
 /// mirrors the recursion: 4·half for sum_a/sum_b/z1 plus the child arena).
@@ -192,7 +196,8 @@ inline fn clmulSel(comptime imm: u8, a: V2, b: V2) V2 {
 }
 
 /// The leaf over 128-bit pairs (O3 step 2, 2026-12-10), the shape of the
-/// authors' `x86_64/avx256` `karat_mult_1` without its Karatsuba step: the
+/// authors' `x86_64/avx256` `karat_mult_1` (with `leaf_karatsuba`, step 5,
+/// including its Karatsuba step; the schoolbook below is the other arm): the
 /// operands stay in vector registers and each pair product is four
 /// `pclmulqdq` with the halves picked by the immediate, so no word crosses
 /// between general and vector registers per product (the one-word leaf
@@ -213,6 +218,11 @@ fn schoolbookClmulPairs(comptime len: usize, r: *[2 * len]u64, a: *const [len]u6
         ap[k] = .{ a[2 * k], if (2 * k + 1 < len) a[2 * k + 1] else 0 };
         bp[k] = .{ b[2 * k], if (2 * k + 1 < len) b[2 * k + 1] else 0 };
     }
+    if (comptime leaf_karatsuba) {
+        const rp = karPairs(pairs, ap, bp);
+        inline for (0..2 * len) |w| r[w] = rp[w / 2][w % 2];
+        return;
+    }
     var even: [2 * pairs]V2 = @splat(@splat(0));
     var odd: [2 * pairs]V2 = @splat(@splat(0));
     inline for (0..pairs) |i| {
@@ -230,6 +240,51 @@ fn schoolbookClmulPairs(comptime len: usize, r: *[2 * len]u64, a: *const [len]u6
         else
             even[k][1] ^ odd[k][0];
     }
+}
+
+/// Whether the leaf runs Karatsuba over 128-bit pairs down to one pair
+/// (`karPairs`, three `pclmulqdq` per pair product) instead of the pair
+/// schoolbook (four per pair product, n² pair products).
+const leaf_karatsuba = true;
+
+/// 128×128 → 256-bit carryless product by one Karatsuba step, the authors'
+/// `karat_mult_1` inner block: lo = a0·b0, hi = a1·b1,
+/// mid = (a0+a1)·(b0+b1) + lo + hi. Result pairs: {lo, hi} with mid XORed in
+/// at word offset 1.
+inline fn pairMul(a: V2, b: V2) [2]V2 {
+    const lo = clmulSel(0x00, a, b);
+    const hi = clmulSel(0x11, a, b);
+    const sa = a ^ @shuffle(u64, a, undefined, [2]i32{ 1, 0 });
+    const sb = b ^ @shuffle(u64, b, undefined, [2]i32{ 1, 0 });
+    const mid = clmulSel(0x00, sa, sb) ^ lo ^ hi;
+    return .{ lo ^ V2{ 0, mid[0] }, hi ^ V2{ mid[1], 0 } };
+}
+
+/// Karatsuba over `n` 128-bit pairs, all in registers/stack values with
+/// comptime shape: splits n into ceil/floor halves down to one pair
+/// (`pairMul`). Returns the 2n-pair product. No operand-dependent branch
+/// or index.
+inline fn karPairs(comptime n: usize, a: [n]V2, b: [n]V2) [2 * n]V2 {
+    if (n == 1) return pairMul(a[0], b[0]);
+    const h = (n + 1) / 2;
+    const l = n - h;
+    const z0 = karPairs(h, a[0..h].*, b[0..h].*);
+    const z2 = karPairs(l, a[h..n].*, b[h..n].*);
+    var sa: [h]V2 = a[0..h].*;
+    var sb: [h]V2 = b[0..h].*;
+    inline for (0..l) |i| {
+        sa[i] ^= a[h + i];
+        sb[i] ^= b[h + i];
+    }
+    const z1 = karPairs(h, sa, sb);
+    var r: [2 * n]V2 = undefined;
+    inline for (0..2 * h) |i| r[i] = z0[i];
+    inline for (0..2 * l) |i| r[2 * h + i] = z2[i];
+    inline for (0..2 * h) |i| {
+        const m = z1[i] ^ z0[i] ^ (if (i < 2 * l) z2[i] else @as(V2, @splat(0)));
+        r[h + i] ^= m;
+    }
+    return r;
 }
 
 /// GF(2)[X] carryless product r[0..2·len] = a[0..len] ⊗ b[0..len] via
