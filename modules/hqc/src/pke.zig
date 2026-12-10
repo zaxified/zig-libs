@@ -84,6 +84,7 @@ pub fn Pke(comptime p: params.Params, comptime generator: [2 * p.delta + 1]u8) t
         /// (`Kem.keypair`): that outer burn zeroes this body's stack too, so
         /// a second one only repeats 64–192 KiB of stores (~4 % of a KEM
         /// keypair, O3 2026-12-10). Anyone else calls `keygen`.
+        // secret-api-ok: the unburned twin of `keygen` (the burned API); its only caller, Kem.keypair, runs it inside a burn of the same depth (stack probe green)
         pub fn keygenUnburned(out: *KeyPair, seed: *const [params.seed_bytes]u8) void {
             out.* = std.mem.zeroes(KeyPair);
             keygenBody(out, seed);
