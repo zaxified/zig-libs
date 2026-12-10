@@ -60,6 +60,11 @@ cd <scratch> && <repo>/.zig-cache/o1-qrscan/venv/bin/python3 <repo>/modules/qrsc
   exactly (37/37 and 24/24 case counts, same 4+5 misses).
 - **Re-run 2026-12-05** after the finder-centre and alignment-pattern fixes (zxing-cpp 3.2.1):
   the same verdict as the previous tree on every one of the 61 images (ZXing 57/61, qrscan 52/61).
+- **Re-run 2026-12-10** after the tilt fix (a lone alignment pattern is no longer dropped as an outlier, finder size and
+  alignment runs per axis): `v6_t40` (a version 4) now reads, every other verdict unchanged — ZXing 57/61, qrscan 53/61.
+  Of the four remaining perspective misses (`v1_t30`, `v1_t40`, `v13_t30`, `v13_t40` — the last two a version 15),
+  `v1_t40` is now located and declined as unreadable instead of not located, and `v13_t30` is located as a version 15
+  instead of a version 8.
 
 **Licences, verified at the installed package's own metadata (`pip show <pkg>`):**
 zxing-cpp 3.1.1 → `License-Expression: Apache-2.0` (Apache License 2.0 text also

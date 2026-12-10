@@ -3046,6 +3046,134 @@ test "axisChords: a module's length along a row and a column, from the grid's lo
     try t.expectEqual(@as(?[2]f32, null), axisChords(flat, 1, 1));
 }
 
+test "locateFinders: a finder is sized by its longer chord, and its peak stays the row's" {
+    const t = std.testing;
+    const side = 120;
+    var pixels: [side * side]u8 = undefined;
+    var scratch: [scratchSize(side, side)]u8 = undefined;
+    var finders: [max_candidates]Finder = undefined;
+    const img: Image = .{ .luma = &pixels, .width = side, .height = side, .stride = side };
+    @memset(&pixels, 255);
+    // 4 px wide, 6 px tall: what a tilt about the vertical axis makes of a square finder.
+    paintFinder(&pixels, side, 30, 20, 4, 6);
+    var ws = Workspace.carve(img, &scratch);
+    binarize(img, &ws.bits, ws.means);
+    const got = locateFinders(&ws.bits, &finders, true, ws.runs);
+    try t.expectEqual(@as(usize, 1), got.len);
+    // Every row that hits it carries the column's 6, the first row included.
+    try t.expectApproxEqAbs(@as(f32, 6.0), got[0].module, 0.01);
+    // The peak stays the row chord: `orient` corrects that one for the rotation, and only it.
+    try t.expectApproxEqAbs(@as(f32, 4.0), got[0].peak, 0.01);
+}
+
+test "locateFinders: one candidate per finder at every rotation" {
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "HELLO", .{ .ecc = .quartile });
+    var pixels: [270 * 270]u8 = undefined;
+    var scratch: [scratchSize(270, 270)]u8 = undefined;
+    var finders: [max_candidates]Finder = undefined;
+    // The rows through one finder have their centre-band midpoints spread along
+    // a line through its centre when it is rotated; the merge window has to hold
+    // all of them, or the finder splits into two candidates.
+    var deg: f32 = 0;
+    while (deg < 90) : (deg += 3) {
+        var side: u32 = 0;
+        const img = renderRotated(&m, 6, deg, &pixels, &side);
+        var ws = Workspace.carve(img, &scratch);
+        binarize(img, &ws.bits, ws.means);
+        const got = locateFinders(&ws.bits, &finders, true, ws.runs);
+        t.expectEqual(@as(usize, 3), got.len) catch |e| {
+            std.debug.print("rotation {d}: {d} candidates\n", .{ deg, got.len });
+            return e;
+        };
+    }
+}
+
+test "orient: a version 6 tilted 30 degrees about either axis is sized from the row peaks" {
+    const t = std.testing;
+    var pixels: [900 * 900]u8 = undefined;
+    var scratch: [scratchSize(900, 900)]u8 = undefined;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "https://example.com/a-longer-url-that-needs-a-bigger-symbol/12345", .{ .ecc = .quartile });
+    for ([_]bool{ true, false }) |vertical_axis| {
+        var side: u32 = 0;
+        const img = renderProjective(&m, 6, 30, vertical_axis, &pixels, &side);
+        var ws = Workspace.carve(img, &scratch);
+        binarize(img, &ws.bits, ws.means);
+        var finders: [max_candidates]Finder = undefined;
+        const found = locateFinders(&ws.bits, &finders, true, ws.runs);
+        // The column chord is the longer one here; were it the peak, the module
+        // would read 5.9 instead of 5.0 and the span 37 modules instead of 41.
+        try t.expectEqual(@as(u32, 41), orient(found).?.dimension);
+    }
+}
+
+test "dropOutliers: a second pass drops what the first outlier was hiding" {
+    const t = std.testing;
+    const truth: Grid = .{ .ax = 5, .bx = 0, .cx = 40, .ay = 0, .by = 5, .cy = 40 };
+    var marks: [max_landmarks]Landmark = undefined;
+    var n: usize = 0;
+    for ([_][2]f32{ .{ 3, 3 }, .{ 57, 3 }, .{ 3, 57 } }) |mp| {
+        const p = truth.at(mp[0], mp[1]);
+        marks[n] = .{ .mx = mp[0], .my = mp[1], .ix = p[0], .iy = p[1] };
+        n += 1;
+    }
+    for ([_]f32{ 6, 22, 38, 54 }) |x| {
+        for ([_]f32{ 6, 22, 38, 54 }) |y| {
+            if ((x == 6 and y == 6) or (x == 54 and y == 6) or (x == 6 and y == 54)) continue;
+            var p = truth.at(x, y);
+            // (6, 22) is 4 modules out and drags the first fit toward (6, 38),
+            // which is 1.7 modules out and sits 0.5 of a module from that fit;
+            // only once the first is gone does the second stand out (1.35).
+            if (x == 6 and y == 22) p = .{ p[0] + 20, p[1] + 20 };
+            if (x == 6 and y == 38) p = .{ p[0] + 6, p[1] + 6 };
+            marks[n] = .{ .mx = x, .my = y, .ix = p[0], .iy = p[1] };
+            n += 1;
+        }
+    }
+    try t.expectEqual(@as(usize, 16), n);
+    const kept = dropOutliers(&marks, n, 5.0);
+    try t.expectEqual(@as(usize, 14), kept);
+    for (marks[0..kept]) |k| try t.expect(!(k.mx == 6 and (k.my == 22 or k.my == 38)));
+}
+
+test "findAlignment: found from a prediction on any side, and the nearest of two wins" {
+    const t = std.testing;
+    const grid: Grid = .{ .ax = 4, .bx = 0, .cx = 0, .ay = 0, .by = 4, .cy = 0 };
+    {
+        var store: [64 * 64 / 8]u8 = undefined;
+        var b: Bitmap = .{ .bits = &store, .width = 64, .height = 64 };
+        @memset(&store, 0);
+        paintAlignment(&b, 20, 20, 4, &.{});
+        // Three modules off in each direction, searched 5.5 modules out.
+        for ([_][2]f32{ .{ 30, 18 }, .{ 30, 42 }, .{ 18, 30 }, .{ 42, 30 } }) |pred| {
+            const hit = findAlignment(&b, pred, 4, 5.5, grid, 10, 10) orelse return error.NotFound;
+            try t.expectApproxEqAbs(@as(f32, 30.0), hit[0], 0.01);
+            try t.expectApproxEqAbs(@as(f32, 30.0), hit[1], 0.01);
+        }
+    }
+    {
+        var store: [64 * 96 / 8]u8 = undefined;
+        var b: Bitmap = .{ .bits = &store, .width = 64, .height = 96 };
+        @memset(&store, 0);
+        paintAlignment(&b, 20, 20, 4, &.{});
+        paintAlignment(&b, 20, 60, 4, &.{});
+        // Both inside the window; the lower one is nearer and is scanned last.
+        const hit = findAlignment(&b, .{ 30, 64 }, 4, 12, grid, 10, 10) orelse return error.NotFound;
+        try t.expectApproxEqAbs(@as(f32, 30.0), hit[0], 0.01);
+        try t.expectApproxEqAbs(@as(f32, 70.0), hit[1], 0.01);
+    }
+}
+
+test "axisChords: a grid whose cell overflows f32 has no chord" {
+    const t = std.testing;
+    // 1e20 pixels a module: the cell's area, 1e40, is past f32 and both chords
+    // come out infinite rather than NaN, so only the finiteness check refuses them.
+    const huge: Grid = .{ .ax = 1e20, .bx = 0, .cx = 0, .ay = 0, .by = 1e20, .cy = 0 };
+    try t.expectEqual(@as(?[2]f32, null), axisChords(huge, 1, 1));
+}
+
 test "a grid that points at the horizon is refused, not indexed with" {
     const t = std.testing;
     var pixels: [64 * 64]u8 = undefined;
