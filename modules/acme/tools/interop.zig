@@ -230,6 +230,8 @@ fn lifecycle(
     defer client.deinit();
     current = &client;
     defer current = null;
+    // An abort is otherwise only "aborted: AcmeProblem" (CI 48455504146): name the problem while the client lives.
+    errdefer std.debug.print("lifecycle: last problem: {s}\n", .{client.lastProblem() orelse "-"});
 
     // The profile: offered, ordered, and the leaf really is short-lived.
     const offered = try client.profiles();
@@ -342,6 +344,7 @@ fn orderSteps(gpa: std.mem.Allocator, io: std.Io, transport: *http.Client, eab_k
     defer client.deinit();
     current = &client;
     defer current = null;
+    errdefer std.debug.print("steps: last problem: {s}\n", .{client.lastProblem() orelse "-"});
 
     var order = try client.newOrder(&.{"s.test"}, .{});
     defer order.deinit();
