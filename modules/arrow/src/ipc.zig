@@ -57,15 +57,30 @@ pub fn readMessage(buf: []const u8, pos: *usize) Error!Read {
 /// multiple of 8, as `BodyBuilder` makes it).
 pub fn writeMessage(gpa: std.mem.Allocator, out: *std.ArrayList(u8), metadata: []const u8, body: []const u8) error{OutOfMemory}!void {
     if (body.len % 8 != 0) @panic("arrow.ipc.writeMessage: the body length must be a multiple of 8 (BodyBuilder makes it so)");
-    const padded = std.mem.alignForward(usize, metadata.len, 8);
-    if (padded > std.math.maxInt(u32)) return error.OutOfMemory; // the length prefix is 32 bits
-    // The 8-byte prefix keeps the metadata (and so the body after it) 8-aligned in the output.
-    try out.ensureUnusedCapacity(gpa, 8 + padded + body.len);
-    out.appendSliceAssumeCapacity(&std.mem.toBytes(std.mem.nativeToLittle(u32, continuation)));
-    out.appendSliceAssumeCapacity(&std.mem.toBytes(std.mem.nativeToLittle(u32, @as(u32, @intCast(padded)))));
-    out.appendSliceAssumeCapacity(metadata);
-    out.appendNTimesAssumeCapacity(0, padded - metadata.len);
+    const head = headLen(metadata.len);
+    if (head - 8 > std.math.maxInt(u32)) return error.OutOfMemory; // before any memory is touched
+    try out.ensureUnusedCapacity(gpa, head + body.len);
+    try putHead(out.addManyAsSliceAssumeCapacity(head), metadata);
     out.appendSliceAssumeCapacity(body);
+}
+
+/// The bytes before a message's body: the marker, the length prefix and the metadata
+/// padded to 8 bytes (the 8-byte prefix keeps the metadata, and so the body after it,
+/// 8-aligned in the output).
+pub fn headLen(metadata_len: usize) usize {
+    return 8 + std.mem.alignForward(usize, metadata_len, 8);
+}
+
+/// Writes a message's head (`headLen(metadata.len)` bytes, all of `dst`), for a caller
+/// that has put the body behind it already (`BodyBuilder.base`).
+pub fn putHead(dst: []u8, metadata: []const u8) error{OutOfMemory}!void {
+    const padded = dst.len - 8;
+    if (padded > std.math.maxInt(u32)) return error.OutOfMemory; // the length prefix is 32 bits
+    std.debug.assert(dst.len == headLen(metadata.len));
+    std.mem.writeInt(u32, dst[0..4], continuation, .little);
+    std.mem.writeInt(u32, dst[4..8], @intCast(padded), .little);
+    @memcpy(dst[8..][0..metadata.len], metadata);
+    @memset(dst[8 + metadata.len ..], 0);
 }
 
 /// The end-of-stream marker.
@@ -208,6 +223,10 @@ fn finishMessage(b: *fb.Builder, ht: schema.HeaderType, header: fb.Ref, body_len
 pub const BodyBuilder = struct {
     bytes: std.ArrayList(u8) = .empty,
     locs: std.ArrayList(BufferLoc) = .empty,
+    /// Where the body starts in `bytes`: buffer offsets and their 64-byte padding count
+    /// from here. A writer sets it to build the body straight into its output, behind
+    /// room for the message head, instead of copying the body there afterwards.
+    base: usize = 0,
 
     pub fn deinit(bb: *BodyBuilder, gpa: std.mem.Allocator) void {
         bb.bytes.deinit(gpa);
@@ -215,17 +234,13 @@ pub const BodyBuilder = struct {
     }
 
     pub fn add(bb: *BodyBuilder, gpa: std.mem.Allocator, data: []const u8) error{OutOfMemory}!void {
-        const off = bb.bytes.items.len;
-        try bb.bytes.appendSlice(gpa, data);
-        const padded = std.mem.alignForward(usize, bb.bytes.items.len, 64);
-        try bb.bytes.appendNTimes(gpa, 0, padded - bb.bytes.items.len);
-        try bb.locs.append(gpa, .{ .offset = @intCast(off), .length = @intCast(data.len) });
+        @memcpy(try bb.addSlot(gpa, data.len), data);
     }
 
     /// A buffer of `len` bytes for the caller to fill in place (its padding is zeroed). The
     /// slice is valid until the next call that grows the body.
     pub fn addSlot(bb: *BodyBuilder, gpa: std.mem.Allocator, len: usize) error{OutOfMemory}![]u8 {
-        const off = bb.bytes.items.len;
+        const off = bb.bytes.items.len - bb.base;
         const padded = std.mem.alignForward(usize, off + len, 64);
         try bb.locs.ensureUnusedCapacity(gpa, 1);
         const all = try bb.bytes.addManyAsSlice(gpa, padded - off);
@@ -236,7 +251,7 @@ pub const BodyBuilder = struct {
 
     /// An absent buffer (a validity bitmap of a column without nulls).
     pub fn addEmpty(bb: *BodyBuilder, gpa: std.mem.Allocator) error{OutOfMemory}!void {
-        try bb.locs.append(gpa, .{ .offset = @intCast(bb.bytes.items.len), .length = 0 });
+        try bb.locs.append(gpa, .{ .offset = @intCast(bb.bytes.items.len - bb.base), .length = 0 });
     }
 };
 

@@ -376,6 +376,7 @@ const Writer = struct {
         bo.nodes.clearRetainingCapacity();
         bo.body.bytes.clearRetainingCapacity();
         bo.body.locs.clearRetainingCapacity();
+        if (w.zc == null and w.lz4o == null and blockPaths()) return w.emitDirect(out, fields, sel, first, dict_id, delta);
         for (fields) |*f| try w.writeArray(bo, f, sel, first);
         var packed_body: ipc.BodyBuilder = .{};
         defer packed_body.deinit(w.gpa);
@@ -385,17 +386,76 @@ const Writer = struct {
             codec = if (w.zc != null) .zstd else .lz4_frame;
             break :blk &packed_body;
         } else &bo.body;
-        var b = fb.Builder.init(w.gpa);
-        defer b.deinit();
-        const rb: ipc.RecordBatch = .{ .length = @intCast(sel.len), .nodes = bo.nodes.items, .buffers = bb.locs.items, .compression = codec };
-        const body_len: i64 = @intCast(bb.bytes.items.len);
-        const meta = if (dict_id) |id|
-            try ipc.encodeDictionaryBatchMessage(&b, .{ .id = @intCast(id), .data = rb, .is_delta = delta }, body_len)
-        else
-            try ipc.encodeRecordBatchMessage(&b, rb, body_len);
+        const meta = try w.batchMeta(sel.len, bo.nodes.items, bb.locs.items, codec, @intCast(bb.bytes.items.len), dict_id, delta);
         try ipc.writeMessage(w.gpa, out, meta, bb.bytes.items);
         const body = bb.bytes.items.len;
         return .{ .offset = @intCast(at), .meta_len = @intCast(out.items.len - at - body), .body_len = @intCast(body) };
+    }
+
+    /// `emit` without compression: the body is built straight into `out`, behind room for
+    /// the message head, rather than in `w.batch` and copied into `out` after the metadata
+    /// (a quarter of the write time, measured 2026-12-10). The head's length depends only
+    /// on the number of nodes and buffers (`layoutCounts`), not on their values, so it is
+    /// known before the body; should it differ all the same, the body is moved once.
+    fn emitDirect(w: *Writer, out: *std.ArrayList(u8), fields: []const WField, sel: []const usize, first: usize, dict_id: ?usize, delta: bool) Error!Block {
+        const bo = &w.batch;
+        const at = out.items.len;
+        errdefer out.shrinkRetainingCapacity(at); // no half-written message is left behind
+        var counts: LayoutCounts = .{};
+        for (fields) |*f| counts.add(f);
+        const guess = blk: {
+            const nodes = try w.tmp.alloc(ipc.FieldNode, counts.nodes);
+            @memset(nodes, .{ .length = 0, .null_count = 0 });
+            const locs = try w.tmp.alloc(ipc.BufferLoc, counts.buffers);
+            @memset(locs, .{ .offset = 0, .length = 0 });
+            // A body of length 0 drops the field from the table: guess a non-empty one.
+            const len = ipc.headLen((try w.batchMeta(sel.len, nodes, locs, null, 8, dict_id, delta)).len);
+            if (@import("builtin").is_test) break :blk @as(usize, @intCast(@as(isize, @intCast(len)) + test_guess_skew));
+            break :blk len;
+        };
+        try out.ensureUnusedCapacity(w.gpa, guess);
+        out.items.len += guess;
+
+        // `out` lends its storage to the batch's body builder while the columns are written.
+        const kept = bo.body.bytes;
+        bo.body.bytes = out.*;
+        bo.body.base = out.items.len;
+        {
+            defer {
+                out.* = bo.body.bytes;
+                bo.body.bytes = kept;
+                bo.body.base = 0;
+            }
+            for (fields) |*f| try w.writeArray(bo, f, sel, first);
+        }
+        const body_len = out.items.len - at - guess;
+        const meta = try w.batchMeta(sel.len, bo.nodes.items, bo.body.locs.items, null, @intCast(body_len), dict_id, delta);
+        const head = ipc.headLen(meta.len);
+        if (head != guess) {
+            if (@import("builtin").is_test) test_head_moves += 1;
+            // Only an empty body (its length field left out) gets here, or a miscount in
+            // `LayoutCounts`, which then costs a copy rather than a corrupt message.
+            if (head > guess) {
+                _ = try out.addManyAsSlice(w.gpa, head - guess);
+                std.mem.copyBackwards(u8, out.items[at + head ..], out.items[at + guess ..][0..body_len]);
+            } else {
+                std.mem.copyForwards(u8, out.items[at + head ..], out.items[at + guess ..][0..body_len]);
+                out.shrinkRetainingCapacity(at + head + body_len);
+            }
+        }
+        try ipc.putHead(out.items[at..][0..head], meta);
+        return .{ .offset = @intCast(at), .meta_len = @intCast(head), .body_len = @intCast(body_len) };
+    }
+
+    /// A record (or dictionary) batch's metadata, encoded into a builder that lives until
+    /// the next call (`w.tmp`).
+    fn batchMeta(w: *Writer, rows: usize, nodes: []const ipc.FieldNode, locs: []const ipc.BufferLoc, codec: ?ipc.Codec, body_len: i64, dict_id: ?usize, delta: bool) Error![]const u8 {
+        var b = fb.Builder.init(w.tmp);
+        const rb: ipc.RecordBatch = .{ .length = @intCast(rows), .nodes = nodes, .buffers = locs, .compression = codec };
+        return if (dict_id) |id|
+            try ipc.encodeDictionaryBatchMessage(&b, .{ .id = @intCast(id), .data = rb, .is_delta = delta }, body_len)
+        else
+            try ipc.encodeRecordBatchMessage(&b, rb, body_len);
     }
 
     /// Every buffer of `src` compressed (zstd, or one LZ4 frame) into `dst`, behind its
@@ -663,6 +723,25 @@ const Writer = struct {
     }
 };
 
+/// The nodes and buffers `writeArray` makes for a field (and its children), whatever its
+/// rows: the shape of a batch's metadata, which fixes its length.
+const LayoutCounts = struct {
+    nodes: usize = 0,
+    buffers: usize = 0,
+
+    fn add(c: *LayoutCounts, wf: *const WField) void {
+        c.nodes += 1;
+        c.buffers += switch (wf.kind) {
+            .null_ => 0,
+            .var32, .var64 => 3, // validity, offsets, data
+            .list32 => 2, // validity, offsets
+            .fsl, .struct_ => 1, // validity
+            else => 2, // validity, values (dictionary indices)
+        };
+        for (wf.children) |*k| c.add(k);
+    }
+};
+
 const BatchOut = struct {
     nodes: std.ArrayList(ipc.FieldNode) = .empty,
     body: ipc.BodyBuilder = .{},
@@ -797,6 +876,14 @@ const native_endian = @import("builtin").cpu.arch.endian();
 /// even where a block copy applies, so the two can be compared byte for byte. Outside
 /// tests `blockPaths` is comptime true and the flag is never read.
 pub var test_force_cells = false;
+
+/// Tests only: how often `emitDirect` had to move a body because the message head came
+/// out longer or shorter than `LayoutCounts` predicted.
+pub var test_head_moves: usize = 0;
+
+/// Tests only: added to `emitDirect`'s predicted head length (a multiple of 8, at least
+/// -8), so the move a misprediction costs can be compared with the cell paths' bytes.
+pub var test_guess_skew: isize = 0;
 
 inline fn blockPaths() bool {
     if (comptime !@import("builtin").is_test) return native_endian == .little;

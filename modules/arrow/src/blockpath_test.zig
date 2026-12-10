@@ -199,6 +199,17 @@ fn both(comptime f: anytype, args: anytype) ![2]@typeInfo(@typeInfo(@TypeOf(f)).
     return .{ blocks, cells };
 }
 
+fn wholeViaStreamWriter(gpa: Allocator, f: df.Frame) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    // `sampleFrame`'s dictionaries in plan order: "cat", "ord" (ordered), "lcat"'s items.
+    const w = try stream.StreamWriter.open(gpa, &aw.writer, f.columns, .{ .ordered_dictionaries = &.{ false, true, false } });
+    defer w.deinit();
+    try w.writeBatch(f);
+    try w.finish();
+    return aw.toOwnedSlice();
+}
+
 fn viaStreamWriter(gpa: Allocator, f: df.Frame, per: usize) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(gpa);
     defer aw.deinit();
@@ -252,6 +263,8 @@ test "block paths: written bytes and read frames equal the cell paths', random f
     var prng = std.Random.DefaultPrng.init(0x0a77_0b10);
     const r = prng.random();
     const gpa = testing.allocator;
+    stream.test_head_moves = 0;
+    defer testing.expectEqual(@as(usize, 0), stream.test_head_moves) catch @panic("a batch body was moved");
     for (0..60) |round| {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
@@ -295,6 +308,70 @@ test "block paths: written bytes and read frames equal the cell paths', random f
         defer for (sw) |b| gpa.free(b);
         try testing.expectEqualSlices(u8, sw[1], sw[0]);
     }
+}
+
+test "block paths: every column kind's batch head is sized before its body, which is never moved" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const f = try st.sampleFrame(arena_state.allocator());
+    stream.test_head_moves = 0;
+    for ([_]usize{ 0, 1, 2, 3, 5 }) |per| {
+        const opts: stream.WriteOptions = .{ .rows_per_batch = per };
+        const s = try both(stream.writeStream, .{ gpa, f, opts });
+        defer for (s) |b| gpa.free(b);
+        try testing.expectEqualSlices(u8, s[1], s[0]);
+        const fl = try both(stream.writeFile, .{ gpa, f, opts });
+        defer for (fl) |b| gpa.free(b);
+        try testing.expectEqualSlices(u8, fl[1], fl[0]);
+    }
+    // `StreamWriter`, the whole frame as one batch (dictionaries first).
+    const sw = try both(wholeViaStreamWriter, .{ gpa, f });
+    defer for (sw) |b| gpa.free(b);
+    try testing.expectEqualSlices(u8, sw[1], sw[0]);
+    try testing.expectEqual(@as(usize, 0), stream.test_head_moves);
+}
+
+test "block paths: a mispredicted batch head moves the body and the bytes stay the cell paths'" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const f = try st.sampleFrame(arena_state.allocator());
+    defer stream.test_guess_skew = 0;
+    for ([_]isize{ -8, 8, 64 }) |skew| {
+        stream.test_guess_skew = skew;
+        stream.test_head_moves = 0;
+        const s = try both(stream.writeStream, .{ gpa, f, stream.WriteOptions{ .rows_per_batch = 2 } });
+        defer for (s) |b| gpa.free(b);
+        try testing.expectEqualSlices(u8, s[1], s[0]);
+        const fl = try both(stream.writeFile, .{ gpa, f, stream.WriteOptions{ .rows_per_batch = 2 } });
+        defer for (fl) |b| gpa.free(b);
+        try testing.expectEqualSlices(u8, fl[1], fl[0]);
+        // Three dictionary batches and three record batches per write, both writes.
+        try testing.expectEqual(@as(usize, 12), stream.test_head_moves);
+    }
+}
+
+test "block paths: a refused batch leaves the StreamWriter's next message whole" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cols = [_]Column{ .{ .name = "i", .type = .int }, .{ .name = "t", .type = .text } };
+    const good = [_]ColumnData{ .{ .int = .{ .values = &.{ 1, 2 } } }, .{ .text = try st.textCol(a, &.{ "ok", "fine" }) } };
+    // The int column is written into the output before the text column is refused.
+    const bad = [_]ColumnData{ .{ .int = .{ .values = &.{ 3, 4 } } }, .{ .text = try st.textCol(a, &.{ "x", "\xff" }) } };
+    const want = try viaStreamWriter(gpa, .{ .columns = &cols, .data = &good, .len = 2 }, 0);
+    defer gpa.free(want);
+
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const w = try stream.StreamWriter.open(gpa, &aw.writer, &cols, .{});
+    defer w.deinit();
+    try testing.expectError(error.InvalidUtf8, w.writeBatch(.{ .columns = &cols, .data = &bad, .len = 2 }));
+    try w.writeBatch(.{ .columns = &cols, .data = &good, .len = 2 });
+    try w.finish();
+    try testing.expectEqualSlices(u8, want, aw.written());
 }
 
 /// The stream of one Utf8 column whose cells are "a\xc3\xa9" and "xb" (offsets 0, 3, 5),
