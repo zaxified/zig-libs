@@ -2213,6 +2213,20 @@ test "mulDoubleBaseXEqualsPublic == x(mulDoubleBasePublic) mod n, including x �
     try std.testing.expectError(error.IdentityElement, P256.mulDoubleBaseXEqualsPublic(R, zero, zero, rb));
 }
 
+test "mulDoubleBaseXEqualsPublic: r = p − n, the largest r without an r + n candidate (r + n = p is no field element), is a plain no-match (2026-12-10)" {
+    const n: u256 = Std.scalar.field_order;
+    const p: u256 = field.Fe.field_order;
+    var rb: [32]u8 = undefined;
+    std.mem.writeInt(u256, &rb, p - n, .big);
+    var one: [32]u8 = @splat(0);
+    one[31] = 1;
+    // x(G) is not p − n; the r + n branch must not be taken (p − n + n = p).
+    try std.testing.expect(!try P256.mulDoubleBaseXEqualsPublic(P256.basePoint, one, one, rb));
+    // One below: the r + n branch is taken and finds no match either.
+    std.mem.writeInt(u256, &rb, p - n - 1, .big);
+    try std.testing.expect(!try P256.mulDoubleBaseXEqualsPublic(P256.basePoint, one, one, rb));
+}
+
 test "mulInto zeroes its output on error (mutation 2026-11-18)" {
     var k: [32]u8 = @splat(0);
     k[31] = 3;
