@@ -720,15 +720,19 @@ pub fn RS(comptime p: params.Params, comptime generator: [2 * p.delta + 1]u8) ty
             z[0] = 1;
 
             for (1..delta + 1) |i| {
-                // mask = 0xffff iff i <= degree
-                const mask: u16 = 0 -% ((@as(u16, @intCast(i)) -% degree -% 1) >> 15);
+                // mask = 0xffff iff i <= degree. Laundered: `degree` is the
+                // error count (secret), and after the 2026-12-10 `gf256.mul`
+                // change made this function smaller LLVM rewrote
+                // `mask & sigma[i]` into a branch on it (ctgrind decaps, both
+                // lanes, this line).
+                const mask: u16 = blackBox16(0 -% ((@as(u16, @intCast(i)) -% degree -% 1) >> 15));
                 z[i] = mask & sigma[i];
             }
 
             z[1] ^= syndromes[0];
 
             for (2..delta + 1) |i| {
-                const mask: u16 = 0 -% ((@as(u16, @intCast(i)) -% degree -% 1) >> 15);
+                const mask: u16 = blackBox16(0 -% ((@as(u16, @intCast(i)) -% degree -% 1) >> 15));
                 z[i] ^= mask & syndromes[i - 1];
 
                 for (1..i) |j| {

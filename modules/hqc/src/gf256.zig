@@ -131,23 +131,65 @@ pub fn add(a: u8, b: u8) u8 {
 /// a * b in GF(2^8) by the reference's carryless multiply and fixed-tap
 /// reduction, both under masks (no secret-indexed lookup) — see this file's
 /// module doc.
+///
+/// Since 2026-12-10 (O3) as the authors' `x86_64/avx256` `gf_mul`: one
+/// `pclmulqdq` where the CPU has it (the same comptime gate and cached
+/// CPUID answer as `gf2x.Ring.mul`, a CPU property, not a secret), and the
+/// reference's tap reduction `reduce` on every path instead of eight
+/// masked single-bit folds. Same product: the exhaustive 65536-pair test.
 pub fn mul(a: u8, b: u8) u8 {
-    // Carryless multiply: eight masked shift-and-xor steps. `0 -% bit` is 0 or
-    // 0xFFFF, so both arms of "add this shifted copy or don't" always execute.
+    if (comptime clmul_emittable) {
+        if (gf2x.clmulAvailable()) return reduce(clmul8(a, b));
+    }
+    return reduce(carrylessMul(a, b));
+}
+
+const builtin = @import("builtin");
+const gf2x = @import("gf2x.zig");
+
+/// `gf2x`'s gate, restated: the build can emit `pclmulqdq` (any x86_64
+/// target under LLVM; the self-hosted backend only when the target has it).
+const clmul_emittable = builtin.cpu.arch == .x86_64 and
+    (builtin.zig_backend != .stage2_x86_64 or
+        std.Target.x86.featureSetHas(builtin.cpu.features, .pclmul));
+
+/// a·b over GF(2)[x], degree ≤ 14, by one `pclmulqdq` (fixed latency).
+inline fn clmul8(a: u8, b: u8) u16 {
+    const av: @Vector(2, u64) = .{ a, 0 };
+    const bv: @Vector(2, u64) = .{ b, 0 };
+    const rv: @Vector(2, u64) = asm (
+        \\ pclmulqdq $0, %[b], %[r]
+        : [r] "=x" (-> @Vector(2, u64)),
+        : [a] "0" (av),
+          [b] "x" (bv),
+    );
+    return @truncate(rv[0]);
+}
+
+/// a·b over GF(2)[x] portably: eight masked shift-and-xor steps. `0 -% bit`
+/// is 0 or 0xFFFF, so both arms of "add this shifted copy or don't" always
+/// execute.
+inline fn carrylessMul(a: u8, b: u8) u16 {
     var acc: u16 = 0;
     const av: u16 = a;
     inline for (0..8) |i| {
         const bit: u16 = (@as(u16, b) >> i) & 1;
         acc ^= (av << i) & (0 -% bit);
     }
-    // Reduce mod `poly`, folding bits 15..8 down one at a time. Same shape:
-    // the fold is applied under a mask rather than under an `if`.
-    inline for (0..8) |k| {
-        const shift = 15 - k;
-        const bit: u16 = (acc >> shift) & 1;
-        acc ^= (poly << (shift - 8)) & (0 -% bit);
+    return acc;
+}
+
+/// x mod `poly` for deg(x) ≤ 14 (the reference's `gf_reduce`): x^8 ≡
+/// x^4 + x^3 + x^2 + 1, so the bits above 7 (`hi`) fold back as
+/// hi ⊕ hi·x^2 ⊕ hi·x^3 ⊕ hi·x^4. Twice: after the first fold the degree is
+/// at most 10, after the second at most 7. Shifts and XORs only.
+inline fn reduce(x0: u16) u8 {
+    var x = x0;
+    inline for (0..2) |_| {
+        const hi = x >> 8;
+        x = (x & 0xff) ^ hi ^ (hi << 2) ^ (hi << 3) ^ (hi << 4);
     }
-    return @truncate(acc);
+    return @truncate(x);
 }
 
 /// a^2 in GF(2^8) (reference: `gf_square`, a bit-doubling-then-reduce

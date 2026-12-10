@@ -132,7 +132,9 @@ pub fn Kem(comptime p: params.Params, comptime generator: [2 * p.delta + 1]u8) t
 
             var pke_kp: Pke.KeyPair = undefined;
             defer std.crypto.secureZero(u8, std.mem.asBytes(&pke_kp));
-            Pke.keygen(&pke_kp, &seed_pke);
+            // Under this function's own burn (`keypair`), so the PKE body
+            // needs none of its own.
+            Pke.keygenUnburned(&pke_kp, &seed_pke);
 
             const dk = &out.dk;
             var off: usize = 0;

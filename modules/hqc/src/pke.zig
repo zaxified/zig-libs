@@ -79,6 +79,16 @@ pub fn Pke(comptime p: params.Params, comptime generator: [2 * p.delta + 1]u8) t
             burn.run(burn.sizes(p.securityBytes()).keypair, void, keygenBody, .{ out, seed });
         }
 
+        /// `keygen` WITHOUT its own dead-stack burn, for a caller whose body
+        /// already runs under a burn at least `burn.sizes(...).keypair` deep
+        /// (`Kem.keypair`): that outer burn zeroes this body's stack too, so
+        /// a second one only repeats 64–192 KiB of stores (~4 % of a KEM
+        /// keypair, O3 2026-12-10). Anyone else calls `keygen`.
+        pub fn keygenUnburned(out: *KeyPair, seed: *const [params.seed_bytes]u8) void {
+            out.* = std.mem.zeroes(KeyPair);
+            keygenBody(out, seed);
+        }
+
         fn keygenBody(out: *KeyPair, seed: *const [params.seed_bytes]u8) void {
             var keypair_seed: [64]u8 = undefined;
             defer std.crypto.secureZero(u8, &keypair_seed);
