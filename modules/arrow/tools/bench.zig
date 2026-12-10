@@ -37,9 +37,24 @@ const Ctx = struct {
     op: Op,
     frame: df.Frame,
     bytes: []const u8,
+    /// Set unless `ARROW_BENCH_COLD=1`: one arena reset between operations (keeping its
+    /// memory), as pyarrow's memory pool keeps freed memory for the next operation. Cold
+    /// runs map fresh pages every time, and the kernel's page faults and zeroing count.
+    warm: ?*std.heap.ArenaAllocator,
 };
 
 fn once(c: *Ctx) u64 {
+    if (c.warm) |arena| {
+        _ = arena.reset(.retain_capacity);
+        const a = arena.allocator();
+        if (c.op.read) {
+            const f = arrow.readStream(a, c.bytes, .{}) catch unreachable;
+            return f.len;
+        }
+        const b = arrow.writeStream(a, c.frame, .{}) catch unreachable;
+        std.mem.doNotOptimizeAway(b.ptr);
+        return c.frame.len;
+    }
     if (c.op.read) {
         var arena: std.heap.ArenaAllocator = .init(c.gpa);
         defer arena.deinit();
@@ -113,11 +128,15 @@ pub fn main(init: std.process.Init) !u8 {
     ctx.frame = try makeFrame(arena, n);
     ctx.bytes = try arrow.writeStream(arena, ctx.frame, .{});
     ctx.op = .{};
+    var warm_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer warm_arena.deinit();
+    const cold = if (init.environ_map.get("ARROW_BENCH_COLD")) |v| std.mem.eql(u8, v, "1") else false;
+    ctx.warm = if (cold) null else &warm_arena;
 
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    try w.print("{d} rows; our stream is {d} bytes\n", .{ n, ctx.bytes.len });
+    try w.print("{d} rows; our stream is {d} bytes; our allocator {s}\n", .{ n, ctx.bytes.len, if (cold) "cold (fresh pages every operation)" else "warm (an arena reset between operations)" });
 
     const ws = [_]Work{
         .{ .name = "write", .op = .{}, .ref = "write" },

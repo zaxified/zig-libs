@@ -222,6 +222,18 @@ pub const BodyBuilder = struct {
         try bb.locs.append(gpa, .{ .offset = @intCast(off), .length = @intCast(data.len) });
     }
 
+    /// A buffer of `len` bytes for the caller to fill in place (its padding is zeroed). The
+    /// slice is valid until the next call that grows the body.
+    pub fn addSlot(bb: *BodyBuilder, gpa: std.mem.Allocator, len: usize) error{OutOfMemory}![]u8 {
+        const off = bb.bytes.items.len;
+        const padded = std.mem.alignForward(usize, off + len, 64);
+        try bb.locs.ensureUnusedCapacity(gpa, 1);
+        const all = try bb.bytes.addManyAsSlice(gpa, padded - off);
+        @memset(all[len..], 0);
+        bb.locs.appendAssumeCapacity(.{ .offset = @intCast(off), .length = @intCast(len) });
+        return all[0..len];
+    }
+
     /// An absent buffer (a validity bitmap of a column without nulls).
     pub fn addEmpty(bb: *BodyBuilder, gpa: std.mem.Allocator) error{OutOfMemory}!void {
         try bb.locs.append(gpa, .{ .offset = @intCast(bb.bytes.items.len), .length = 0 });

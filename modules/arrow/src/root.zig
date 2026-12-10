@@ -74,4 +74,5 @@ test {
     _ = @import("sweep_test.zig");
     _ = @import("incremental_test.zig");
     _ = @import("mutation_test.zig");
+    _ = @import("blockpath_test.zig");
 }

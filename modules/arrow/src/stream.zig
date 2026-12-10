@@ -202,6 +202,8 @@ const Writer = struct {
     lz4o: ?lz4.EncodeOptions = null,
     /// Set by `StreamWriter`: the types are the declared ones, not what the data would pick.
     stream: ?StreamWriteOptions = null,
+    /// One batch's nodes and body, kept between batches so their buffers are reused.
+    batch: BatchOut = .{},
 
     fn plan(w: *Writer, name: []const u8, decl: ?Column, data: ColumnData, rows: usize, depth: usize) Error!WField {
         if (depth >= schema.max_depth) return error.Unsupported;
@@ -366,11 +368,15 @@ const Writer = struct {
 
     /// One message holding `fields` over the rows `sel` (a DictionaryBatch when `dict_id` is
     /// set); returns where it landed in `out`.
-    fn emit(w: *Writer, out: *std.ArrayList(u8), fields: []const WField, sel: []const usize, dict_id: ?usize, delta: bool) Error!Block {
+    /// Rows `first..end` of `fields` as one record (or dictionary) batch appended to `out`.
+    fn emit(w: *Writer, out: *std.ArrayList(u8), fields: []const WField, first: usize, end: usize, dict_id: ?usize, delta: bool) Error!Block {
+        const sel = try iota(w.tmp, first, end);
         const at = out.items.len;
-        var bo: BatchOut = .{};
-        defer bo.deinit(w.gpa);
-        for (fields) |*f| try w.writeArray(&bo, f, sel);
+        const bo = &w.batch;
+        bo.nodes.clearRetainingCapacity();
+        bo.body.bytes.clearRetainingCapacity();
+        bo.body.locs.clearRetainingCapacity();
+        for (fields) |*f| try w.writeArray(bo, f, sel, first);
         var packed_body: ipc.BodyBuilder = .{};
         defer packed_body.deinit(w.gpa);
         var codec: ?ipc.Codec = null;
@@ -429,8 +435,111 @@ const Writer = struct {
         if (bits.nulls == 0) try bo.body.addEmpty(w.gpa) else try bo.body.add(w.gpa, bits.bytes);
     }
 
-    fn writeArray(w: *Writer, bo: *BatchOut, wf: *const WField, sel: []const usize) Error!void {
+    /// Rows `start..start + n` of `wf` written column-at-a-time when its storage already
+    /// holds the layout's raw values (a fixed-width column of the very type, a bool
+    /// column, a well-formed text column): the bitmap and values are copied as blocks
+    /// rather than through `cellAt`. The bytes are the per-cell path's own (null slots
+    /// zeroed, a null text cell empty). False when it does not apply; nothing has been
+    /// written then.
+    fn writeRange(w: *Writer, bo: *BatchOut, wf: *const WField, start: usize, n: usize) Error!bool {
+        if (!blockPaths()) return false;
+        const end = start + n;
+        switch (wf.kind) {
+            inline .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .f32, .f64, .dec, .ts, .dur => |k| {
+                // A declared precision needs every value's digits counted: the per-cell path.
+                if (k == .dec and w.stream != null) return false;
+                const tag = comptime directTag(k);
+                if (wf.data != tag) return false;
+                const col = @field(wf.data, @tagName(tag));
+                if (col.values.len < end) return false;
+                const bits = try w.rangeBits(col.valid, start, n) orelse return false;
+                try w.pushNode(bo, n, bits);
+                const T = RawOf(k);
+                const out = try bo.body.addSlot(w.gpa, n * @sizeOf(T));
+                @memcpy(out, std.mem.sliceAsBytes(col.values[start..end]));
+                if (bits.nulls > 0) zeroNullSlots(T, std.mem.bytesAsSlice(T, out), bits.bytes);
+                return true;
+            },
+            .bool_ => {
+                if (wf.data != .bool) return false;
+                const col = wf.data.bool;
+                if (col.values.len < end) return false;
+                const bits = try w.rangeBits(col.valid, start, n) orelse return false;
+                try w.pushNode(bo, n, bits);
+                const out = try bo.body.addSlot(w.gpa, (n + 7) / 8);
+                @memset(out, 0);
+                for (col.values[start..end], 0..) |x, i| {
+                    const on = x and (bits.nulls == 0 or bitAt(bits.bytes, i));
+                    out[i / 8] |= @as(u8, @intFromBool(on)) << @as(u3, @truncate(i));
+                }
+                return true;
+            },
+            .var32, .var64 => {
+                if (wf.data != .text) return false;
+                const col = wf.data.text;
+                if (col.offsets.len < end + 1) return false;
+                const bits = try w.rangeBits(col.valid, start, n) orelse return false;
+                const offs = col.offsets[start .. end + 1];
+                const lo = offs[0];
+                const hi = offs[n];
+                // `TextColumn.at` reads a cell outside `bytes` as null and a null cell
+                // writes no bytes: either one goes the per-cell way.
+                if (hi > col.bytes.len) return false;
+                for (offs[0..n], offs[1..], 0..) |x, y, i| {
+                    if (x > y) return false;
+                    if (bits.nulls > 0 and x != y and !bitAt(bits.bytes, i)) return false;
+                }
+                const wide = wf.kind == .var64;
+                if (!wide and hi - lo > std.math.maxInt(i32)) return error.Unsupported;
+                const data = col.bytes[lo..hi];
+                try w.pushNode(bo, n, bits);
+                const ow: usize = if (wide) 8 else 4;
+                const out_offs = try bo.body.addSlot(w.gpa, (n + 1) * ow);
+                if (wide) {
+                    for (std.mem.bytesAsSlice(i64, out_offs), offs) |*o, x| o.* = @intCast(x - lo);
+                } else {
+                    for (std.mem.bytesAsSlice(i32, out_offs), offs) |*o, x| o.* = @intCast(x - lo);
+                }
+                // Utf8 must hold UTF-8 cell by cell: the run is valid and no cell starts
+                // inside a code point (a continuation byte), so every cell is. (On an error
+                // the whole write fails, so the half-written batch is never sent.)
+                if (!copyAscii(try bo.body.addSlot(w.gpa, data.len), data) and wf.ty == .text) {
+                    if (!std.unicode.utf8ValidateSlice(data)) return error.InvalidUtf8;
+                    for (offs[1..n]) |x| if (x < hi and col.bytes[x] & 0xc0 == 0x80) return error.InvalidUtf8;
+                }
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Bits `start..start + n` of a dataframe validity bitmap as an Arrow bitmap (bytes
+    /// past `n` clear). Null when the column has no bitmap (no nulls: no bytes are made);
+    /// `null` from the optional when the bitmap is shorter than the rows, which reads as
+    /// nulls cell by cell (the caller falls back).
+    fn rangeBits(w: *Writer, valid: ?[]const u64, start: usize, n: usize) Error!?Bits {
+        const v = valid orelse return Bits{ .bytes = &.{} };
+        if (v.len < (start + n + 63) / 64) return null;
+        const bytes = try w.tmp.alloc(u8, (n + 7) / 8);
+        var set: usize = 0;
+        for (bytes, 0..) |*b, j| {
+            const bit = start + j * 8;
+            const wi = bit / 64;
+            const s: u6 = @truncate(bit);
+            var x = v[wi] >> s;
+            if (s > 56 and wi + 1 < v.len) x |= v[wi + 1] << @intCast(64 - @as(u7, s));
+            b.* = @truncate(x);
+        }
+        if (n % 8 != 0) bytes[bytes.len - 1] &= @as(u8, 0xff) >> @intCast(8 - n % 8);
+        for (bytes) |b| set += @popCount(b);
+        return .{ .bytes = bytes, .nulls = n - set };
+    }
+
+    /// The rows `sel` of `wf` (`none`: a null cell); `run` is `sel[0]` when `sel` is known to
+    /// be the run `sel[0], sel[0] + 1, ...` (then the column may be copied as blocks).
+    fn writeArray(w: *Writer, bo: *BatchOut, wf: *const WField, sel: []const usize, run: ?usize) Error!void {
         const a = w.tmp;
+        if (run) |start| if (try w.writeRange(bo, wf, start, sel.len)) return;
         switch (wf.kind) {
             .null_ => try bo.nodes.append(w.gpa, .{ .length = @intCast(sel.len), .null_count = @intCast(sel.len) }),
             inline .i8, .i16, .i32, .i64, .u8, .u16, .u32, .u64, .f32, .f64, .dec, .date32, .time64, .ts, .dur => |k| {
@@ -537,7 +646,7 @@ const Writer = struct {
                 }
                 try w.pushNode(bo, sel.len, bits);
                 if (!is_fsl) try bo.body.add(w.gpa, offs);
-                try w.writeArray(bo, &wf.children[0], kids.items);
+                try w.writeArray(bo, &wf.children[0], kids.items, contiguousStart(kids.items));
             },
             .struct_ => {
                 var bits = try Bits.init(a, sel.len);
@@ -547,7 +656,7 @@ const Writer = struct {
                     bits.set(i, v != .null);
                 }
                 try w.pushNode(bo, sel.len, bits);
-                for (wf.children) |*c| try w.writeArray(bo, c, sel);
+                for (wf.children) |*c| try w.writeArray(bo, c, sel, run);
             },
             .f16, .date64, .time32, .fsb, .list64, .ree, .view, .lview32, .lview64 => return error.Unsupported, // never planned
         }
@@ -650,6 +759,26 @@ fn storageType(data: ColumnData) ?ColumnType {
 }
 
 fn textBytes(data: ColumnData, rows: usize) u64 {
+    // A text column with ordered offsets inside its bytes: the span less its null cells,
+    // without a pass through `get` (the loop below is the definition).
+    if (blockPaths() and data == .text and rows > 0 and data.text.offsets.len > rows) fast: {
+        const col = data.text;
+        const offs = col.offsets[0 .. rows + 1];
+        if (offs[rows] > col.bytes.len) break :fast;
+        for (offs[0..rows], offs[1..]) |x, y| if (x > y) break :fast;
+        var n: u64 = offs[rows] - offs[0];
+        if (col.valid) |v| {
+            if (v.len < (rows + 63) / 64) break :fast;
+            for (v[0 .. (rows + 63) / 64], 0..) |word, wi| {
+                var m = ~word;
+                while (m != 0) : (m &= m - 1) {
+                    const i = wi * 64 + @ctz(m);
+                    if (i < rows) n -= offs[i + 1] - offs[i];
+                }
+            }
+        }
+        return n;
+    }
     var n: u64 = 0;
     for (0..rows) |r| switch (data.get(r)) {
         .text => |t| n += t.len,
@@ -660,6 +789,78 @@ fn textBytes(data: ColumnData, rows: usize) u64 {
 
 fn lessText(_: void, x: []const u8, y: []const u8) bool {
     return std.mem.order(u8, x, y) == .lt;
+}
+
+const native_endian = @import("builtin").cpu.arch.endian();
+
+/// Tests only (`blockpath_test.zig`): take the cell-by-cell writer and row-by-row reader
+/// even where a block copy applies, so the two can be compared byte for byte. Outside
+/// tests `blockPaths` is comptime true and the flag is never read.
+pub var test_force_cells = false;
+
+inline fn blockPaths() bool {
+    if (comptime !@import("builtin").is_test) return native_endian == .little;
+    return native_endian == .little and !test_force_cells;
+}
+
+/// The first row when `sel` is the run `sel[0], sel[0] + 1, ...` (no null selector).
+fn contiguousStart(sel: []const usize) ?usize {
+    if (sel.len == 0 or sel[0] == none or sel[sel.len - 1] == none) return null;
+    const s = sel[0];
+    for (sel, 0..) |x, i| if (x -% s != i) return null;
+    return s;
+}
+
+/// The `ColumnData` storage whose values are layout `k`'s raw values unchanged.
+fn directTag(comptime k: Kind) std.meta.Tag(ColumnData) {
+    return switch (k) {
+        .i64, .ts, .dur => .int,
+        .f64 => .float,
+        .dec => .decimal,
+        .i8 => .int8,
+        .i16 => .int16,
+        .i32 => .int32,
+        .u8 => .uint8,
+        .u16 => .uint16,
+        .u32 => .uint32,
+        .u64 => .uint64,
+        .f32 => .float32,
+        else => @compileError("no direct storage"),
+    };
+}
+
+/// `src` copied into `dst` (same length); true when no byte has its top bit set.
+fn copyAscii(dst: []u8, src: []const u8) bool {
+    const V = @Vector(32, u8);
+    var acc: V = @splat(0);
+    var i: usize = 0;
+    while (i + 32 <= src.len) : (i += 32) {
+        const v: V = src[i..][0..32].*;
+        dst[i..][0..32].* = v;
+        acc |= v;
+    }
+    var tail: u8 = @reduce(.Or, acc);
+    for (src[i..], dst[i..]) |b, *d| {
+        d.* = b;
+        tail |= b;
+    }
+    return tail & 0x80 == 0;
+}
+
+fn bitAt(bytes: []const u8, i: usize) bool {
+    return (bytes[i / 8] >> @as(u3, @truncate(i))) & 1 == 1;
+}
+
+/// Zero every slot of `vals` whose bit in the Arrow bitmap `bits` is clear.
+fn zeroNullSlots(comptime T: type, vals: []align(1) T, bits: []const u8) void {
+    for (bits, 0..) |b, j| {
+        if (b == 0xff) continue;
+        for (0..8) |k| {
+            const i = j * 8 + k;
+            if (i >= vals.len) return;
+            if ((b >> @as(u3, @intCast(k))) & 1 == 0) vals[i] = 0;
+        }
+    }
 }
 
 fn cellAt(data: ColumnData, row: usize) Value {
@@ -774,6 +975,7 @@ fn write(gpa: Allocator, f: df.Frame, opts: WriteOptions, file: bool) Error![]u8
         },
     }
     defer if (w.zc) |*c| c.deinit();
+    defer w.batch.deinit(gpa);
 
     const fields = try w.arena.alloc(WField, f.columns.len);
     for (fields, f.columns, 0..) |*wf, c, ci| wf.* = try w.plan(c.name, c, f.columnAt(ci), f.len, 0);
@@ -793,15 +995,23 @@ fn write(gpa: Allocator, f: df.Frame, opts: WriteOptions, file: bool) Error![]u8
     var dict_blocks: std.ArrayList(Block) = .empty;
     var batch_blocks: std.ArrayList(Block) = .empty;
     for (w.dicts.items, 0..) |*d, id| {
-        try dict_blocks.append(w.arena, try w.emit(&out, (&d.values)[0..1], try iota(w.tmp, 0, d.len), id, false));
+        try dict_blocks.append(w.arena, try w.emit(&out, (&d.values)[0..1], 0, d.len, id, false));
         _ = tmp_state.reset(.retain_capacity);
     }
     const per = if (opts.rows_per_batch == 0) f.len else opts.rows_per_batch;
     var start: usize = 0;
     while (start < f.len) {
         const end = start + @min(per, f.len - start);
-        try batch_blocks.append(w.arena, try w.emit(&out, fields, try iota(w.tmp, start, end), null, false));
+        try batch_blocks.append(w.arena, try w.emit(&out, fields, start, end, null, false));
         _ = tmp_state.reset(.retain_capacity);
+        // The first batch's size times the batches left: the output is not regrown and
+        // re-copied batch by batch.
+        if (start == 0 and end < f.len) {
+            const each = out.items.len - @as(usize, @intCast(batch_blocks.items[0].offset));
+            const left = (f.len - end + per - 1) / per;
+            // A hint: should it fail, the appends below grow the list (or fail) as before.
+            out.ensureTotalCapacity(gpa, out.items.len +| each *| left +| 4096) catch {};
+        }
         start = end;
     }
     try ipc.writeEos(gpa, &out);
@@ -1781,7 +1991,14 @@ const Reader = struct {
                     @memset(wds, ~@as(u64, 0));
                     words = wds;
                 }
-                for (0..len) |i| {
+                // On a little-endian host a byte-aligned run of the u64 words is the Arrow
+                // bitmap byte for byte (LSB first): whole bytes copy, the tail goes bit by bit.
+                var from: usize = 0;
+                if (blockPaths() and base % 8 == 0) {
+                    from = len / 8 * 8;
+                    @memcpy(std.mem.sliceAsBytes(words.?)[base / 8 ..][0 .. len / 8], bm[0 .. len / 8]);
+                }
+                for (from..len) |i| {
                     if ((bm[i / 8] >> @as(u3, @truncate(i))) & 1 == 0) {
                         const j = base + i;
                         words.?[j / 64] &= ~(@as(u64, 1) << @as(u6, @truncate(j)));
@@ -1806,7 +2023,12 @@ const Reader = struct {
             const len: usize = @intCast(c.rb.nodes[rf.node_ix].length);
             if (len == 0) continue;
             const b = bufOf(c, rf.buf_ix + 1);
-            for (0..len) |i| out[base + i] = if (isSet(valid, base + i)) getLe(T, b[i * S ..][0..S]) else 0;
+            if (blockPaths()) {
+                @memcpy(std.mem.sliceAsBytes(out[base..][0..len]), b[0 .. len * S]);
+                if (valid) |v| zeroUnset(T, out, v, base, base + len);
+            } else for (0..len) |i| {
+                out[base + i] = if (isSet(valid, base + i)) getLe(T, b[i * S ..][0..S]) else 0;
+            }
             base += len;
         }
         return out;
@@ -1845,12 +2067,46 @@ const Reader = struct {
         const offsets = try r.a.alloc(usize, n + 1);
         offsets[0] = 0;
         var bytes: std.ArrayList(u8) = .empty;
+        {
+            // Room for every chunk's data buffer up front (bytes already in memory, so no
+            // larger than the input): the copies below do not regrow and re-copy the column.
+            var cap: usize = 0;
+            for (chunks) |c| if (c.rb.nodes[rf.node_ix].length > 0) {
+                cap +|= bufOf(c, rf.buf_ix + if (rf.kind == .fsb) @as(usize, 1) else 2).len;
+            };
+            try bytes.ensureTotalCapacityPrecise(r.a, cap);
+        }
         var base: usize = 0;
         for (chunks) |c| {
             const len: usize = @intCast(c.rb.nodes[rf.node_ix].length);
             if (len == 0) continue;
             const data = bufOf(c, rf.buf_ix + if (rf.kind == .fsb) @as(usize, 1) else 2);
             const offs = bufOf(c, rf.buf_ix + 1);
+            // A chunk without nulls: every offset checked in one pass, the bytes copied as
+            // one run (the same checks and result as the row loop below).
+            if (blockPaths() and rf.kind != .fsb and c.rb.nodes[rf.node_ix].null_count == 0) {
+                const lo = try readOff(offs, 0, wide);
+                const at = bytes.items.len;
+                const hi = if (wide)
+                    try rebaseOffsets(i64, offs, len, lo, at, offsets[base + 1 ..][0..len])
+                else
+                    try rebaseOffsets(i32, offs, len, lo, at, offsets[base + 1 ..][0..len]);
+                if (hi > data.len) return error.Malformed;
+                const run = data[lo..hi];
+                // The capacity reserved above is a hint: a chunk with nulls may have appended
+                // more (overlapping cells), so it is made sure of here.
+                try bytes.ensureUnusedCapacity(r.a, run.len);
+                if (!copyAscii(bytes.addManyAsSliceAssumeCapacity(run.len), run) and check) {
+                    // Valid as a whole and no cell starting inside a code point: every cell is.
+                    if (!std.unicode.utf8ValidateSlice(run)) return error.InvalidUtf8;
+                    for (offsets[base + 1 .. base + len]) |x| {
+                        const k = x - at + lo;
+                        if (k < hi and data[k] & 0xc0 == 0x80) return error.InvalidUtf8;
+                    }
+                }
+                base += len;
+                continue;
+            }
             for (0..len) |i| {
                 var lo: usize = undefined;
                 var hi: usize = undefined;
@@ -2261,6 +2517,46 @@ fn readIndex(b: []const u8, it: schema.IntType) i128 {
         32 => if (it.signed) std.mem.readInt(i32, b[0..4], .little) else std.mem.readInt(u32, b[0..4], .little),
         else => if (it.signed) std.mem.readInt(i64, b[0..8], .little) else std.mem.readInt(u64, b[0..8], .little),
     };
+}
+
+/// Offsets `1..len` of a little-endian offsets buffer (`len + 1` entries, checked by the
+/// caller) moved from base `lo` (entry 0) to base `at` into `out`; `Malformed` unless they
+/// never decrease. Returns the last offset (not moved).
+fn rebaseOffsets(comptime T: type, offs: []const u8, len: usize, lo: usize, at: usize, out: []usize) Error!usize {
+    const src = std.mem.bytesAsSlice(T, offs[0 .. (len + 1) * @sizeOf(T)]);
+    // A decrease anywhere is caught after the loop (entry 0 is `lo` >= 0, so no decrease
+    // also means no negative entry); `out` is garbage then.
+    const L = 8;
+    const W = @Vector(L, i64);
+    var bad: @Vector(L, u8) = @splat(0);
+    const shift: W = @splat(@as(i64, @intCast(at)) - @as(i64, @intCast(lo)));
+    var i: usize = 0;
+    while (i + L <= len) : (i += L) {
+        const p: @Vector(L, T) = src[i..][0..L].*;
+        const x: @Vector(L, T) = src[i + 1 ..][0..L].*;
+        bad |= @select(u8, x < p, @as(@Vector(L, u8), @splat(1)), @as(@Vector(L, u8), @splat(0)));
+        const wide: W = @intCast(x);
+        out[i..][0..L].* = @bitCast(wide +% shift);
+    }
+    var tail_bad = @reduce(.Or, bad) != 0;
+    for (src[i..len], src[i + 1 .. len + 1], out[i..len]) |p, x, *o| {
+        tail_bad = tail_bad or x < p;
+        o.* = @bitCast(@as(i64, x) +% shift[0]);
+    }
+    if (tail_bad) return error.Malformed;
+    return @intCast(src[len]);
+}
+
+/// Zero `out[i]` for every row `i` in `lo..hi` whose bit in `valid` is clear.
+fn zeroUnset(comptime T: type, out: []T, valid: []const u64, lo: usize, hi: usize) void {
+    if (lo >= hi) return;
+    for (valid[lo / 64 .. (hi + 63) / 64], lo / 64..) |word, wi| {
+        var m = ~word;
+        while (m != 0) : (m &= m - 1) {
+            const i = wi * 64 + @ctz(m);
+            if (i >= lo and i < hi) out[i] = 0;
+        }
+    }
 }
 
 fn isSet(valid: ?[]const u64, i: usize) bool {
@@ -2735,6 +3031,7 @@ pub const StreamWriter = struct {
             gpa.free(x.bytes);
         };
         if (self.w.zc) |*c| c.deinit();
+        self.w.batch.deinit(gpa);
         self.msg.deinit(gpa);
         self.schema_arena.deinit();
         self.batch_arena.deinit();
@@ -2766,7 +3063,7 @@ pub const StreamWriter = struct {
         for (self.w.dicts.items, self.ordered) |d, o| if (d.ordered != o) return error.SchemaMismatch;
         for (self.w.dicts.items, 0..) |*d, id| try self.sendDict(d, id);
         self.msg.clearRetainingCapacity();
-        _ = try self.w.emit(&self.msg, fields, try iota(self.w.tmp, 0, f.len), null, false);
+        _ = try self.w.emit(&self.msg, fields, 0, f.len, null, false);
         try self.send();
     }
 
@@ -2785,7 +3082,7 @@ pub const StreamWriter = struct {
             }
         };
         self.msg.clearRetainingCapacity();
-        _ = try self.w.emit(&self.msg, (&d.values)[0..1], try iota(self.w.tmp, delta_from orelse 0, n), id, delta_from != null);
+        _ = try self.w.emit(&self.msg, (&d.values)[0..1], delta_from orelse 0, n, id, delta_from != null);
         try self.send();
         // Remember what the reader now holds.
         if (self.prev[id]) |p| {

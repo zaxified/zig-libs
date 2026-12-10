@@ -74,7 +74,8 @@ def main():
     else:
         print("unknown workload", name, file=sys.stderr)
         return 2
-    print(f"pyarrow {pa.__version__}", file=sys.stderr)
+    # The pool keeps freed memory for the next operation (the Zig side's warm arena).
+    print(f"pyarrow {pa.__version__} (memory pool {pa.default_memory_pool().backend_name})", file=sys.stderr)
     print(f"{name}\t{ns:.1f}\t{N}")
     return 0
 

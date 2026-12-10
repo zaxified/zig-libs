@@ -1,0 +1,432 @@
+// SPDX-License-Identifier: MIT
+
+//! The block paths against the cell paths. The writer copies a column's bitmap and
+//! values as blocks when its storage already holds the layout's raw values, and the
+//! reader copies a chunk's bitmap, fixed-width values and null-free text the same way
+//! (`stream.writeRange`, `Reader.validity` / `raw` / `text`). Both must give exactly what
+//! the cell-by-cell paths give: here every frame is written and read both ways
+//! (`stream.test_force_cells`) and the bytes and frames compared, over random frames
+//! that include hand-built columns the block paths must hand back (short storage, a
+//! short bitmap, a null text cell holding bytes, offsets that run backwards).
+
+const std = @import("std");
+const df = @import("dataframe");
+const stream = @import("stream.zig");
+const st = @import("stream_test.zig");
+
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Column = df.Column;
+const ColumnData = df.ColumnData;
+
+fn bitmap(a: Allocator, r: std.Random, n: usize, p_null: f32) !?[]const u64 {
+    if (r.float(f32) < 0.3) return null;
+    const w = try a.alloc(u64, (n + 63) / 64);
+    @memset(w, ~@as(u64, 0));
+    for (0..n) |i| if (r.float(f32) < p_null) {
+        w[i / 64] &= ~(@as(u64, 1) << @as(u6, @truncate(i)));
+    };
+    return w;
+}
+
+fn isNull(valid: ?[]const u64, i: usize) bool {
+    const v = valid orelse return false;
+    return (v[i / 64] >> @as(u6, @truncate(i))) & 1 == 0;
+}
+
+fn values(comptime T: type, a: Allocator, r: std.Random, n: usize) ![]T {
+    const out = try a.alloc(T, n);
+    for (out) |*x| x.* = switch (@typeInfo(T)) {
+        .int => r.int(T),
+        // Finite values: a signalling NaN is quieted by the cell path's f32 -> f64 -> f32
+        // round trip and kept by the block copy (the block copy is the faithful one).
+        .float => @floatCast(r.float(f64) * 2000 - 1000),
+        else => unreachable,
+    };
+    return out;
+}
+
+const pieces = [_][]const u8{ "", "a", "row-17", "h\xc3\xa9", "\xe2\x82\xac", "zz top", "\xf0\x9f\x98\x80x" };
+
+fn text(a: Allocator, r: std.Random, n: usize) !df.TextColumn {
+    return textFrom(a, r, n, &pieces);
+}
+
+fn textFrom(a: Allocator, r: std.Random, n: usize, from: []const []const u8) !df.TextColumn {
+    const valid = try bitmap(a, r, n, 0.2);
+    const offs = try a.alloc(usize, n + 1);
+    var bytes: std.ArrayList(u8) = .empty;
+    offs[0] = 0;
+    for (0..n) |i| {
+        if (!isNull(valid, i)) try bytes.appendSlice(a, from[r.uintLessThan(usize, from.len)]);
+        offs[i + 1] = bytes.items.len;
+    }
+    return .{ .offsets = offs, .bytes = bytes.items, .valid = valid };
+}
+
+/// A random frame of `n` rows; `dirty` adds the hand-built columns the block paths refuse.
+fn frame(a: Allocator, r: std.Random, n: usize, dirty: bool) !df.Frame {
+    var cols: std.ArrayList(Column) = .empty;
+    var data: std.ArrayList(ColumnData) = .empty;
+    try cols.append(a, .{ .name = "i", .type = .int });
+    try data.append(a, .{ .int = .{ .values = try values(i64, a, r, n), .valid = try bitmap(a, r, n, 0.15) } });
+    try cols.append(a, .{ .name = "f", .type = .float });
+    try data.append(a, .{ .float = .{ .values = try values(f64, a, r, n), .valid = try bitmap(a, r, n, 0.1) } });
+    try cols.append(a, .{ .name = "d", .type = .decimal });
+    const dec = try a.alloc(i128, n);
+    for (dec) |*x| x.* = r.intRangeAtMost(i128, -1_000_000_000_000_000_000, 1_000_000_000_000_000_000);
+    try data.append(a, .{ .decimal = .{ .values = dec, .valid = try bitmap(a, r, n, 0.1) } });
+    try cols.append(a, .{ .name = "i8", .type = .int8 });
+    try data.append(a, .{ .int8 = .{ .values = try values(i8, a, r, n), .valid = try bitmap(a, r, n, 0.3) } });
+    try cols.append(a, .{ .name = "u64", .type = .uint64 });
+    try data.append(a, .{ .uint64 = .{ .values = try values(u64, a, r, n), .valid = try bitmap(a, r, n, 0.1) } });
+    try cols.append(a, .{ .name = "f32", .type = .float32 });
+    try data.append(a, .{ .float32 = .{ .values = try values(f32, a, r, n), .valid = try bitmap(a, r, n, 0.1) } });
+    try cols.append(a, .{ .name = "b", .type = .bool });
+    const bools = try a.alloc(bool, n);
+    for (bools) |*x| x.* = r.boolean();
+    try data.append(a, .{ .bool = .{ .values = bools, .valid = try bitmap(a, r, n, 0.2) } });
+    try cols.append(a, .{ .name = "t", .type = .text });
+    try data.append(a, .{ .text = try text(a, r, n) });
+
+    // A struct of an int and a text column (the children get the parent's row run).
+    const x_inner = [_]Column{ .{ .name = "x", .type = .int }, .{ .name = "y", .type = .text } };
+    const kids = try a.alloc(ColumnData, 2);
+    kids[0] = .{ .int = .{ .values = try values(i64, a, r, n), .valid = try bitmap(a, r, n, 0.1) } };
+    kids[1] = .{ .text = try text(a, r, n) };
+    const sc = try a.create(df.StructColumn);
+    sc.* = .{ .names = &.{ "x", "y" }, .children = kids, .len = n, .valid = try bitmap(a, r, n, 0.1) };
+    try cols.append(a, .{ .name = "s", .type = .@"struct", .inner = try a.dupe(Column, &x_inner) });
+    try data.append(a, .{ .@"struct" = sc });
+
+    // A list of ints with ordered offsets (its elements are one run per batch).
+    const l_inner = [_]Column{.{ .name = "item", .type = .int }};
+    const loffs = try a.alloc(u32, n + 1);
+    loffs[0] = 0;
+    for (1..n + 1) |i| loffs[i] = loffs[i - 1] + r.uintLessThan(u32, 4);
+    const items = try a.create(ColumnData);
+    items.* = .{ .int = .{ .values = try values(i64, a, r, loffs[n]), .valid = try bitmap(a, r, loffs[n], 0.1) } };
+    try cols.append(a, .{ .name = "l", .type = .list, .inner = try a.dupe(Column, &l_inner) });
+    try data.append(a, .{ .list = .{ .offsets = loffs, .items = items, .valid = try bitmap(a, r, n, 0.1) } });
+
+    if (dirty and n > 0) {
+        // Storage shorter than the frame: the rows past it read as null.
+        try cols.append(a, .{ .name = "short", .type = .int });
+        try data.append(a, .{ .int = .{ .values = try values(i64, a, r, n / 2) } });
+        // A bitmap shorter than the rows (whole words missing): those rows read as null.
+        try cols.append(a, .{ .name = "shortbits", .type = .float });
+        const sb = try a.alloc(u64, n / 128);
+        @memset(sb, ~@as(u64, 0));
+        try data.append(a, .{ .float = .{ .values = try values(f64, a, r, n), .valid = sb } });
+        // A null text cell holding bytes, and a cell whose offsets run backwards (ASCII, so
+        // moving an offset never splits a code point).
+        var t = try textFrom(a, r, n, &.{ "", "a", "bc", "row-17" });
+        const offs = try a.dupe(usize, t.offsets);
+        const v = try a.alloc(u64, (n + 63) / 64);
+        @memset(v, ~@as(u64, 0));
+        if (t.valid) |tv| @memcpy(v, tv);
+        const k = r.uintLessThan(usize, n);
+        v[k / 64] &= ~(@as(u64, 1) << @as(u6, @truncate(k)));
+        if (offs[k + 1] == offs[k] and t.bytes.len > 0) offs[k + 1] = @min(offs[k] + 1, t.bytes.len);
+        if (n > 2) {
+            const j = r.uintLessThan(usize, n - 1);
+            if (offs[j + 1] > 0) offs[j + 1] -= 1;
+        }
+        t.offsets = offs;
+        t.valid = v;
+        try cols.append(a, .{ .name = "tdirty", .type = .text });
+        try data.append(a, .{ .text = t });
+    }
+    return .{ .columns = cols.items, .data = data.items, .len = n };
+}
+
+/// The same storage, not just the same cells: values under nulls (zeroed), a null text
+/// cell's (empty) range, the bitmaps.
+fn expectSameStorage(want: ColumnData, got: ColumnData) !void {
+    try testing.expectEqual(std.meta.activeTag(want), std.meta.activeTag(got));
+    switch (want) {
+        inline .int, .float, .decimal, .int8, .int16, .int32, .uint8, .uint16, .uint32, .uint64, .float32, .bool => |x, tag| {
+            const y = @field(got, @tagName(tag));
+            try testing.expectEqualSlices(@TypeOf(x.values[0]), x.values, y.values);
+            try expectSameBits(x.valid, y.valid);
+        },
+        .text => |x| {
+            try testing.expectEqualSlices(usize, x.offsets, got.text.offsets);
+            try testing.expectEqualSlices(u8, x.bytes, got.text.bytes);
+            try expectSameBits(x.valid, got.text.valid);
+        },
+        .list => |x| {
+            try testing.expectEqualSlices(u32, x.offsets, got.list.offsets);
+            try expectSameBits(x.valid, got.list.valid);
+            try expectSameStorage(x.items.*, got.list.items.*);
+        },
+        .@"struct" => |x| {
+            try testing.expectEqual(x.children.len, got.@"struct".children.len);
+            for (x.children, got.@"struct".children) |a, b| try expectSameStorage(a, b);
+            try expectSameBits(x.valid, got.@"struct".valid);
+        },
+        else => {},
+    }
+}
+
+fn expectSameBits(want: ?[]const u64, got: ?[]const u64) !void {
+    try testing.expectEqual(want == null, got == null);
+    if (want) |w| try testing.expectEqualSlices(u64, w, got.?);
+}
+
+fn expectSameFrames(want: df.Frame, got: df.Frame) !void {
+    try st.expectSameFrame(want, got);
+    for (want.data, got.data) |x, y| try expectSameStorage(x, y);
+}
+
+fn both(comptime f: anytype, args: anytype) ![2]@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?).error_union.payload {
+    defer stream.test_force_cells = false;
+    stream.test_force_cells = false;
+    const blocks = try @call(.auto, f, args);
+    stream.test_force_cells = true;
+    const cells = try @call(.auto, f, args);
+    return .{ blocks, cells };
+}
+
+fn viaStreamWriter(gpa: Allocator, f: df.Frame, per: usize) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    const w = try stream.StreamWriter.open(gpa, &aw.writer, f.columns, .{});
+    defer w.deinit();
+    var start: usize = 0;
+    const step = if (per == 0) @max(f.len, 1) else per;
+    while (start < f.len) : (start += step) {
+        const end = @min(f.len, start + step);
+        const data = try gpa.alloc(ColumnData, f.data.len);
+        defer gpa.free(data);
+        for (data, f.data) |*d, src| d.* = try slice(gpa, src, start, end);
+        defer for (data) |d| freeSlice(gpa, d);
+        try w.writeBatch(.{ .columns = f.columns, .data = data, .len = end - start });
+    }
+    try w.finish();
+    return aw.toOwnedSlice();
+}
+
+/// Rows `lo..hi` of the flat columns `viaStreamWriter` gets (int, float, text only).
+fn slice(gpa: Allocator, c: ColumnData, lo: usize, hi: usize) !ColumnData {
+    return switch (c) {
+        .int => |x| .{ .int = .{ .values = x.values[lo..hi], .valid = try bitsFrom(gpa, x.valid, lo, hi) } },
+        .float => |x| .{ .float = .{ .values = x.values[lo..hi], .valid = try bitsFrom(gpa, x.valid, lo, hi) } },
+        .text => |x| .{ .text = .{ .offsets = x.offsets[lo .. hi + 1], .bytes = x.bytes, .valid = try bitsFrom(gpa, x.valid, lo, hi) } },
+        else => unreachable,
+    };
+}
+
+fn bitsFrom(gpa: Allocator, v: ?[]const u64, lo: usize, hi: usize) !?[]const u64 {
+    const src = v orelse return null;
+    const out = try gpa.alloc(u64, (hi - lo + 63) / 64);
+    @memset(out, 0);
+    for (lo..hi) |i| if (!isNull(src, i)) {
+        out[(i - lo) / 64] |= @as(u64, 1) << @as(u6, @truncate(i - lo));
+    };
+    return out;
+}
+
+fn freeSlice(gpa: Allocator, c: ColumnData) void {
+    const v = switch (c) {
+        .int => |x| x.valid,
+        .float => |x| x.valid,
+        .text => |x| x.valid,
+        else => null,
+    };
+    if (v) |b| gpa.free(b);
+}
+
+test "block paths: written bytes and read frames equal the cell paths', random frames" {
+    var prng = std.Random.DefaultPrng.init(0x0a77_0b10);
+    const r = prng.random();
+    const gpa = testing.allocator;
+    for (0..60) |round| {
+        var arena_state = std.heap.ArenaAllocator.init(gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        const n = switch (round % 6) {
+            0 => 0,
+            1 => r.uintLessThan(usize, 9),
+            else => r.uintLessThan(usize, 400),
+        };
+        const f = try frame(a, r, n, round % 2 == 1);
+        const pers = [_]usize{ 0, 1, 7, 8, 13, 64, 65, r.uintLessThan(usize, 200) + 1 };
+        const per = pers[round % pers.len];
+        const compression: stream.Compression = if (round % 5 == 4) .lz4 else .none;
+        // Now and then a LargeUtf8 threshold near the text columns' sizes.
+        const large: u64 = if (round % 3 == 0) r.uintLessThan(u64, 3 * n + 1) else 1 << 31;
+        const opts: stream.WriteOptions = .{ .rows_per_batch = per, .compression = compression, .large_from = large };
+
+        const s = try both(stream.writeStream, .{ gpa, f, opts });
+        defer for (s) |b| gpa.free(b);
+        try testing.expectEqualSlices(u8, s[1], s[0]);
+        const fl = try both(stream.writeFile, .{ gpa, f, opts });
+        defer for (fl) |b| gpa.free(b);
+        try testing.expectEqualSlices(u8, fl[1], fl[0]);
+
+        // Read both ways: the same frame, and the same bytes when written again.
+        const got = try both(stream.readStream, .{ a, s[0], stream.ReadOptions{} });
+        try expectSameFrames(got[1], got[0]);
+        stream.test_force_cells = true;
+        defer stream.test_force_cells = false;
+        const again0 = try stream.writeStream(gpa, got[0], .{});
+        defer gpa.free(again0);
+        const again1 = try stream.writeStream(gpa, got[1], .{});
+        defer gpa.free(again1);
+        stream.test_force_cells = false;
+        try testing.expectEqualSlices(u8, again1, again0);
+
+        // `StreamWriter` (declared types, batch by batch) over the flat columns.
+        const fc = [_]Column{ f.columns[0], f.columns[1], f.columns[7] };
+        const fd = [_]ColumnData{ f.data[0], f.data[1], f.data[7] };
+        const sw = try both(viaStreamWriter, .{ gpa, df.Frame{ .columns = &fc, .data = &fd, .len = n }, per });
+        defer for (sw) |b| gpa.free(b);
+        try testing.expectEqualSlices(u8, sw[1], sw[0]);
+    }
+}
+
+/// The stream of one Utf8 column whose cells are "a\xc3\xa9" and "xb" (offsets 0, 3, 5),
+/// with the middle offset found in the body so a test can move it.
+fn twoCells(gpa: Allocator) !struct { bytes: []u8, at: usize } {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cols = [_]Column{.{ .name = "t", .type = .text }};
+    const data = [_]ColumnData{.{ .text = try st.textCol(a, &.{ "a\xc3\xa9", "xb" }) }};
+    const bytes = try stream.writeStream(gpa, .{ .columns = &cols, .data = &data, .len = 2 }, .{});
+    const at = std.mem.indexOf(u8, bytes, &.{ 0, 0, 0, 0, 3, 0, 0, 0, 5, 0, 0, 0 }) orelse return error.TestUnexpectedResult;
+    return .{ .bytes = bytes, .at = at + 4 };
+}
+
+test "block paths: a code point split between two Utf8 cells is refused both ways" {
+    const gpa = testing.allocator;
+    // Reading: the run "a\xc3\xa9xb" is valid UTF-8, its cells "a\xc3" and "\xa9xb" are not.
+    const tc = try twoCells(gpa);
+    defer gpa.free(tc.bytes);
+    tc.bytes[tc.at] = 2;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    defer stream.test_force_cells = false;
+    for ([_]bool{ false, true }) |force| {
+        stream.test_force_cells = force;
+        try testing.expectError(error.InvalidUtf8, stream.readStream(arena_state.allocator(), tc.bytes, .{}));
+    }
+    // Writing: the same two cells, hand-built.
+    const cols = [_]Column{.{ .name = "t", .type = .text }};
+    const data = [_]ColumnData{.{ .text = .{ .offsets = &.{ 0, 2, 5 }, .bytes = "a\xc3\xa9xb" } }};
+    for ([_]bool{ false, true }) |force| {
+        stream.test_force_cells = force;
+        try testing.expectError(error.InvalidUtf8, stream.writeStream(gpa, .{ .columns = &cols, .data = &data, .len = 2 }, .{}));
+    }
+}
+
+test "block paths: Utf8 offsets that run backwards are Malformed both ways" {
+    const gpa = testing.allocator;
+    const tc = try twoCells(gpa);
+    defer gpa.free(tc.bytes);
+    tc.bytes[tc.at] = 4; // 0, 4, 5 still reads; then make the last one smaller
+    tc.bytes[tc.at + 4] = 3; // 0, 4, 3
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    defer stream.test_force_cells = false;
+    for ([_]bool{ false, true }) |force| {
+        stream.test_force_cells = force;
+        try testing.expectError(error.Malformed, stream.readStream(arena_state.allocator(), tc.bytes, .{}));
+    }
+}
+
+test "block paths: the LargeUtf8 threshold counts exactly the non-null cells' bytes" {
+    const gpa = testing.allocator;
+    defer stream.test_force_cells = false;
+    const Case = struct { col: df.TextColumn, sum: u64 };
+    const one_null = [_]u64{~@as(u64, 2)};
+    const cases = [_]Case{
+        // A null cell holding bytes ("zz"): not counted.
+        .{ .col = .{ .offsets = &.{ 0, 2, 4, 7 }, .bytes = "abzzcde", .valid = &one_null }, .sum = 5 },
+        // Offsets that run backwards: that cell is null.
+        .{ .col = .{ .offsets = &.{ 0, 3, 1, 4 }, .bytes = "abcd" }, .sum = 6 },
+        // A cell past the bytes: null.
+        .{ .col = .{ .offsets = &.{ 0, 2, 9 }, .bytes = "abcd" }, .sum = 2 },
+        // A bitmap with no words: every row null.
+        .{ .col = .{ .offsets = &.{ 0, 2, 4, 7 }, .bytes = "abzzcde", .valid = &.{} }, .sum = 0 },
+    };
+    for (cases) |c| {
+        const cols = [_]Column{.{ .name = "t", .type = .text }};
+        const data = [_]ColumnData{.{ .text = c.col }};
+        const f: df.Frame = .{ .columns = &cols, .data = &data, .len = c.col.offsets.len - 1 };
+        // At the sum the column is LargeUtf8, one above it Utf8: the bytes differ.
+        const at = try both(stream.writeStream, .{ gpa, f, stream.WriteOptions{ .large_from = c.sum } });
+        defer for (at) |b| gpa.free(b);
+        const above = try both(stream.writeStream, .{ gpa, f, stream.WriteOptions{ .large_from = c.sum + 1 } });
+        defer for (above) |b| gpa.free(b);
+        try testing.expectEqualSlices(u8, at[1], at[0]);
+        try testing.expectEqualSlices(u8, above[1], above[0]);
+        try testing.expect(!std.mem.eql(u8, at[0], above[0]));
+    }
+}
+
+/// `bytes` with the first `pattern` replaced by `with` (same length).
+fn patch(bytes: []u8, pattern: []const u8, with: []const u8) !void {
+    const at = std.mem.indexOf(u8, bytes, pattern) orelse return error.TestUnexpectedResult;
+    @memcpy(bytes[at..][0..with.len], with);
+}
+
+fn le32(comptime xs: []const i32) [xs.len * 4]u8 {
+    var out: [xs.len * 4]u8 = undefined;
+    for (xs, 0..) |x, i| std.mem.writeInt(i32, out[i * 4 ..][0..4], x, .little);
+    return out;
+}
+
+fn le64(comptime xs: []const i64) [xs.len * 8]u8 {
+    var out: [xs.len * 8]u8 = undefined;
+    for (xs, 0..) |x, i| std.mem.writeInt(i64, out[i * 8 ..][0..8], x, .little);
+    return out;
+}
+
+fn readBoth(a: Allocator, bytes: []const u8) ![2]df.Frame {
+    return both(stream.readStream, .{ a, bytes, stream.ReadOptions{} });
+}
+
+test "block paths: read storage keeps nulls zeroed and empty whatever the stream holds under them" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cols = [_]Column{ .{ .name = "i", .type = .int }, .{ .name = "t", .type = .text } };
+    const data = [_]ColumnData{
+        .{ .int = .{ .values = &.{ 5, 0, 7 }, .valid = try st.validBits(a, 3, &.{1}) } },
+        .{ .text = try st.textCol(a, &.{ "ab", null, "cd" }) },
+    };
+    const bytes = try stream.writeStream(gpa, .{ .columns = &cols, .data = &data, .len = 3 }, .{});
+    defer gpa.free(bytes);
+    // A value under the null Int64 cell, and the null Utf8 cell covering "c" (0, 2, 3, 4).
+    try patch(bytes, &le64(&.{ 5, 0, 7 }), &le64(&.{ 5, 9, 7 }));
+    try patch(bytes, &le32(&.{ 0, 2, 2, 4 }), &le32(&.{ 0, 2, 3, 4 }));
+    const got = try readBoth(a, bytes);
+    try expectSameFrames(got[1], got[0]);
+    for (got) |f| {
+        try testing.expectEqualSlices(i64, &.{ 5, 0, 7 }, f.data[0].int.values);
+        try testing.expectEqualSlices(usize, &.{ 0, 2, 2, 3 }, f.data[1].text.offsets);
+        try testing.expectEqualStrings("abd", f.data[1].text.bytes);
+    }
+}
+
+test "block paths: a decreasing Utf8 offset among the first eight is Malformed both ways" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var cells: [20]?[]const u8 = undefined;
+    @memset(&cells, "x");
+    const cols = [_]Column{.{ .name = "t", .type = .text }};
+    const data = [_]ColumnData{.{ .text = try st.textCol(a, &cells) }};
+    const bytes = try stream.writeStream(gpa, .{ .columns = &cols, .data = &data, .len = 20 }, .{});
+    defer gpa.free(bytes);
+    try patch(bytes, &le32(&.{ 0, 1, 2, 3, 4 }), &le32(&.{ 0, 1, 2, 1, 4 }));
+    defer stream.test_force_cells = false;
+    for ([_]bool{ false, true }) |force| {
+        stream.test_force_cells = force;
+        try testing.expectError(error.Malformed, stream.readStream(a, bytes, .{}));
+    }
+}
