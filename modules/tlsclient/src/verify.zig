@@ -530,3 +530,49 @@ test "mutation 2026-12-03: verifyPathWith offers every extra anchor, not only th
     _ = try verifyPathWith(chain, &bundle, &.{ chain[0], root }, now, null);
     try testing.expectError(error.TlsCertificateNotVerified, verifyPathWith(chain, &bundle, &.{chain[0]}, now, null));
 }
+
+/// Inside the ML-DSA self-signed fixtures' window (2027-01-15; `pq-selfsigned.pem`
+/// is valid from 2026-12-09, `pq-selfsigned-expired.pem` only on 2020-01-01).
+const now_pq: i64 = 1_800_000_000;
+
+/// std's reading of `der`, null where std's parser does not know its key (ML-DSA).
+fn stdParse(der: []const u8) !?Certificate.Parsed {
+    return (Certificate{ .buffer = der, .index = 0 }).parse() catch |e| switch (e) {
+        error.CertificateHasUnrecognizedObjectId => null,
+        else => e,
+    };
+}
+
+test "verifySelfSigned (2026-12-10): an ML-DSA leaf std cannot read is checked by x509: honest, expired, signed by another key" {
+    var buf: [8192]u8 = undefined;
+    const honest = try pemToDer(@embedFile("testdata/pq-selfsigned.pem"), &buf);
+    try testing.expectEqual(@as(?Certificate.Parsed, null), try stdParse(honest));
+    try verifySelfSigned(honest, null, now_pq);
+    // Before its notBefore (2026-09-25): not yet valid, under its own name.
+    try testing.expectError(error.CertificateNotYetValid, verifySelfSigned(honest, null, now));
+
+    var buf_e: [8192]u8 = undefined;
+    const expired = try pemToDer(@embedFile("testdata/pq-selfsigned-expired.pem"), &buf_e);
+    try testing.expectError(error.CertificateExpired, verifySelfSigned(expired, null, now_pq));
+
+    var buf_f: [8192]u8 = undefined;
+    const forged = try pemToDer(@embedFile("testdata/pq-selfsigned-forged.pem"), &buf_f);
+    try testing.expectError(error.TlsCertificateNotVerified, verifySelfSigned(forged, null, now_pq));
+}
+
+test "verifySelfSigned (2026-12-10): a leaf std reads is checked by std against itself; without std's reading a non-ML-DSA leaf is refused" {
+    var buf: [4096]u8 = undefined;
+    const self = try pemToDer(@embedFile("testdata/selfsigned.pem"), &buf);
+    const parsed = (try stdParse(self)).?;
+    try verifySelfSigned(self, parsed, now);
+    // std's verdict is the verdict: past notAfter (2036) it is refused.
+    try testing.expectError(error.CertificateExpired, verifySelfSigned(self, parsed, 2_200_000_000));
+    // The same honest ECDSA leaf with no std reading goes to x509, which only knows ML-DSA here.
+    try testing.expectError(error.TlsCertificateNotVerified, verifySelfSigned(self, null, now));
+
+    // leaf.pem is signed by inter.pem, not by itself.
+    var buf_l: [4096]u8 = undefined;
+    const leaf = try pemToDer(@embedFile("testdata/leaf.pem"), &buf_l);
+    const lp = (try stdParse(leaf)).?;
+    if (verifySelfSigned(leaf, lp, now)) |_| return error.TestUnexpectedSuccess else |_| {}
+}
