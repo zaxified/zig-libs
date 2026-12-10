@@ -136,6 +136,17 @@ fn frame(a: Allocator, r: std.Random, n: usize, dirty: bool) !df.Frame {
         t.valid = v;
         try cols.append(a, .{ .name = "tdirty", .type = .text });
         try data.append(a, .{ .text = t });
+        // Short bool and text storage: the rows past it read as null.
+        try cols.append(a, .{ .name = "bshort", .type = .bool });
+        try data.append(a, .{ .bool = .{ .values = bools[0 .. n / 2] } });
+        const ts = try text(a, r, n);
+        try cols.append(a, .{ .name = "tshort", .type = .text });
+        try data.append(a, .{ .text = .{ .offsets = ts.offsets[0 .. n / 2 + 1], .bytes = ts.bytes, .valid = ts.valid } });
+        // Declared types over no storage (`.nulls`): every cell null.
+        for ([_]df.ColumnType{ .bool, .int, .float, .text }) |ty| {
+            try cols.append(a, .{ .name = @tagName(ty), .type = ty });
+            try data.append(a, .nulls);
+        }
     }
     return .{ .columns = cols.items, .data = data.items, .len = n };
 }
@@ -428,5 +439,53 @@ test "block paths: a decreasing Utf8 offset among the first eight is Malformed b
     for ([_]bool{ false, true }) |force| {
         stream.test_force_cells = force;
         try testing.expectError(error.Malformed, stream.readStream(a, bytes, .{}));
+    }
+}
+
+test "block paths: each record batch's body is its own (the reused body buffer is emptied)" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cols = [_]Column{ .{ .name = "i", .type = .int }, .{ .name = "t", .type = .text } };
+    const ints = [_]i64{ 1, 2, 3, 1, 2, 3, 1, 2, 3 };
+    const data = [_]ColumnData{
+        .{ .int = .{ .values = &ints } },
+        .{ .text = try st.textCol(a, &.{ "ab", "c", "", "ab", "c", "", "ab", "c", "" }) },
+    };
+    var lens: [3]usize = undefined;
+    // 0 rows (schema + end), one batch of 3, three equal batches of 3.
+    for ([_]usize{ 0, 3, 9 }, &lens) |rows, *len| {
+        const b = try stream.writeStream(gpa, .{ .columns = &cols, .data = &data, .len = rows }, .{ .rows_per_batch = 3 });
+        defer gpa.free(b);
+        len.* = b.len;
+    }
+    try testing.expectEqual(lens[0] + 3 * (lens[1] - lens[0]), lens[2]);
+}
+
+test "block paths: a byte past 0x7f in a long Utf8 run is checked (writing and reading)" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cols = [_]Column{.{ .name = "t", .type = .text }};
+    var bad: [70]u8 = undefined;
+    @memset(&bad, 'a');
+    bad[3] = 0xff;
+    const wdata = [_]ColumnData{.{ .text = .{ .offsets = &.{ 0, 70 }, .bytes = &bad } }};
+    defer stream.test_force_cells = false;
+    for ([_]bool{ false, true }) |force| {
+        stream.test_force_cells = force;
+        try testing.expectError(error.InvalidUtf8, stream.writeStream(gpa, .{ .columns = &cols, .data = &wdata, .len = 1 }, .{}));
+    }
+    stream.test_force_cells = false;
+    const good: [70]u8 = @splat('a');
+    const rdata = [_]ColumnData{.{ .text = .{ .offsets = &.{ 0, 70 }, .bytes = &good } }};
+    const bytes = try stream.writeStream(gpa, .{ .columns = &cols, .data = &rdata, .len = 1 }, .{});
+    defer gpa.free(bytes);
+    try patch(bytes, &good, &bad);
+    for ([_]bool{ false, true }) |force| {
+        stream.test_force_cells = force;
+        try testing.expectError(error.InvalidUtf8, stream.readStream(a, bytes, .{}));
     }
 }
