@@ -117,9 +117,15 @@ inline fn clmul64(a: u64, b: u64) [2]u64 {
 /// A1 audit M4 timed 3, 4, 5, 6, 10, 12, 16, 20, 24 and 32
 /// against 8 on all three parameter sets: 5/6 were 1-3% faster on the
 /// multiply, which did not clear the noise at KEM level, and every other value
-/// was slower. So it stays 8. Any value gives the same product; only speed
-/// depends on it.
-const karatsuba_base = 8;
+/// was slower. That was the one-word leaf. With the pair leaf
+/// (`schoolbookClmulPairs`, 2026-12-10) a leaf product costs far less, so
+/// the optimum moved up: 4, 6, 8, 12, 16 and 20 timed against each other in
+/// the bench shield (two interleaved rounds, ours/avx256 per KEM operation)
+/// gave 4: 1.55-1.78, 6: 1.40-1.72, 8: 1.39-1.55, 12: 1.29-1.54,
+/// 16: 1.30-1.46, 20: 1.32-1.46. 16 (leaves of 9 words for hqc-1) it is;
+/// 36 does not compile in the default branch quota. Any value gives the
+/// same product; only speed depends on it.
+const karatsuba_base = 16;
 
 /// Scratch words `clmulKar` needs for a length-`len` operand (comptime,
 /// mirrors the recursion: 4·half for sum_a/sum_b/z1 plus the child arena).
@@ -149,6 +155,7 @@ fn karScratch(comptime len: usize) usize {
 /// `len` is comptime, so the loops have fixed trip counts. Nothing branches
 /// or indexes on operand values.
 fn schoolbookClmul(comptime len: usize, r: *[2 * len]u64, a: *const [len]u64, b: *const [len]u64) void {
+    if (comptime clmul_pairs) return schoolbookClmulPairs(len, r, a, b);
     var hi: u64 = 0;
     for (b, 0..) |bj, j| {
         const p = clmul64(a[0], bj);
@@ -164,6 +171,64 @@ fn schoolbookClmul(comptime len: usize, r: *[2 * len]u64, a: *const [len]u64, b:
             hi = p[1];
         }
         r[i + len] = hi;
+    }
+}
+
+/// Whether the leaf multiplies 128-bit word pairs in vector registers
+/// (`schoolbookClmulPairs`) instead of one 64-bit word at a time.
+const clmul_pairs = true;
+
+const V2 = @Vector(2, u64);
+
+/// `pclmulqdq $imm`: bit 0 of `imm` picks `a`'s qword, bit 4 `b`'s.
+inline fn clmulSel(comptime imm: u8, a: V2, b: V2) V2 {
+    return asm (
+        \\ pclmulqdq %[imm], %[b], %[r]
+        : [r] "=x" (-> V2),
+        : [a] "0" (a),
+          [b] "x" (b),
+          [imm] "n" (imm),
+    );
+}
+
+/// The leaf over 128-bit pairs (O3 step 2, 2026-12-10), the shape of the
+/// authors' `x86_64/avx256` `karat_mult_1` without its Karatsuba step: the
+/// operands stay in vector registers and each pair product is four
+/// `pclmulqdq` with the halves picked by the immediate, so no word crosses
+/// between general and vector registers per product (the one-word leaf
+/// above moved two words in and two out around every `pclmulqdq`).
+///
+/// Pair product A_i·B_j (256 bits) = lo ⊕ mid·X^64 ⊕ hi·X^128: `lo` and
+/// `hi` land on pair-aligned words (`even[i+j]`, `even[i+j+1]`), `mid`
+/// straddles a pair boundary and is collected apart in `odd[i+j]` (words
+/// 2(i+j)+1 and 2(i+j)+2); the two are merged once at the end. An odd `len`
+/// is padded with a zero word: the padded product's top two words are zero,
+/// so `r` takes exactly its first 2·len words. Fixed trip counts, no
+/// operand-dependent branch or index.
+fn schoolbookClmulPairs(comptime len: usize, r: *[2 * len]u64, a: *const [len]u64, b: *const [len]u64) void {
+    const pairs = (len + 1) / 2;
+    var ap: [pairs]V2 = undefined;
+    var bp: [pairs]V2 = undefined;
+    inline for (0..pairs) |k| {
+        ap[k] = .{ a[2 * k], if (2 * k + 1 < len) a[2 * k + 1] else 0 };
+        bp[k] = .{ b[2 * k], if (2 * k + 1 < len) b[2 * k + 1] else 0 };
+    }
+    var even: [2 * pairs]V2 = @splat(@splat(0));
+    var odd: [2 * pairs]V2 = @splat(@splat(0));
+    inline for (0..pairs) |i| {
+        inline for (0..pairs) |j| {
+            even[i + j] ^= clmulSel(0x00, ap[i], bp[j]);
+            even[i + j + 1] ^= clmulSel(0x11, ap[i], bp[j]);
+            odd[i + j] ^= clmulSel(0x01, ap[i], bp[j]) ^ clmulSel(0x10, ap[i], bp[j]);
+        }
+    }
+    // Word 2k = even[k].lo ⊕ odd[k-1].hi; word 2k+1 = even[k].hi ⊕ odd[k].lo.
+    inline for (0..2 * len) |w| {
+        const k = w / 2;
+        r[w] = if (w % 2 == 0)
+            even[k][0] ^ (if (k > 0) odd[k - 1][1] else 0)
+        else
+            even[k][1] ^ odd[k][0];
     }
 }
 
