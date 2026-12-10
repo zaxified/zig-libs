@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 3.5.5 (surveyed 2026-10-13)
 
-**Audit:** review 2026-07-21 · mutation 2026-12-09 (298/378, 80 eq) · src 9e41ccc52559bb61
+**Audit:** review 2026-07-21 · mutation 2026-12-10 (323/411, 88 eq) · src 00c62f95e03722f2
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, P256_FUZZ) · ct 2026-09-28 (ctgrind) · panic 2026-10-30 (sweep + blind review: own Signature type with a total toDer (std's indexes an empty slice for r/s = 0), explicit identity-key reject; delta audit 11/12 + 1 eq)
 
@@ -439,6 +439,20 @@ against the formulas); "mulDoubleBaseXEqualsPublic == x(mulDoubleBasePublic) mod
 pairs true for r and false for r + 1; a point with affine x in [n, p) found by scanning up from n, matched only through
 the r + n branch; identity input and result refused); "invertVar == invert"; the existing vartime exceptional-addition
 test (mutation 2026-11-18) and the verify differentials against std and OpenSSL/AWS-LC run through the new code.
+
+**Delta mutation 2026-12-10** (this section and the x86-64 wiring above, the Zig code only: the s2n blocks are generated,
+HOL-Light-proved upstream and pinned by SHA-256; their clobber lists are comptime): 33 mutants under one ReleaseSafe
+schemata build — `divsteps62Var` and `invertVar` (the zero-run mask, `eta` update and start, the batch end, the swap
+condition and negations, the cancellation limits and multiplier, `updateDE`, `normalize`), the Montgomery fix-up of
+`Fe.invertPublic`, `Scalar.invertPublic`, every guard and branch of `mulDoubleBaseXEqualsPublic`, the `words` /
+`fromWords` layout, the s2n fallbacks and identity short-cuts of `addMixed` / `add`, and `ecdsaVerifyDigest`'s inverse,
+`r` slice and error arm. 25 killed (the `r + n < p` boundary by a new test "mulDoubleBaseXEqualsPublic: r = p − n …"),
+8 equivalent, 0 open: three identity short-cuts in front of s2n (`p256_montjmixadd` / `p256_montjadd` return the other
+input for an identity one, as their spec states; cost-only) and five `divsteps62Var` schedule mutants (swap at `eta = 0`,
+start at `eta = 0`, one more cancelled bit in either branch, an unrefined multiplier): the inverse is fixed by the
+invariants `d·x ≡ f`, `e·x ≡ g (mod m)` that `updateDE`/`updateFG` keep for any matrix the step loop returns, the loop
+ends only at `g = 0`, and the `min(i, …)` cap that bounds the matrix entries is untouched — only the step count changes.
+A 1.2 M-input probe per modulus (random, sparse, dense, small, 2^k neighbourhoods) agreed with `invert` under all five.
 
 ## Performance
 
