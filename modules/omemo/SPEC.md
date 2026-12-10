@@ -6,9 +6,9 @@
 
 **Scope:** core — python-omemo 2.1.0 + python-twomemo 2.1.0, XEP-0384 0.9.1 (surveyed 2026-12-06)
 
-**Audit:** review 2026-12-06 · mutation 2026-12-08 (319/348, 29 eq) · src 7571bbe2606fc689
+**Audit:** review 2026-12-06 · mutation 2026-12-10 (609/640, 31 eq) · src 56019e55d50405ff
 
-**Hardening:** fuzz 2026-12-06 (ReleaseSafe deterministic driver, OMEMO_FUZZ=10000: omemo-wire 10,000, omemo-codec 10,000, omemo-session 5,000 (its cap) runs clean, no hang, every reach label hit) · ct 2026-12-06 (ctgrind: identity seed, signed-prekey and prekey secrets, then the ratchet keys, the payload key and the ratchet plaintext, tainted through `initFromSeed`, X3DH (`initActive`/`initPassive`), encrypt/decrypt, the payload layer and the device/session codecs; `session` 41 / `device` 11 / `codec` 43 in-file, none an omemo branch on a key: the std X25519 ladder identity refusal, the MAC and PKCS#7 verdicts, the public plaintext length, std Ed25519 keygen/sign checks, the signature verify over public keys, and the empty-message verdict of `parseKeyMaterial` (constant-time compare since 2026-12-06, was an early-exit `allEqual`: 32 contexts); portable lane 41 / 14 / 45 since 2026-12-08: the std soft AES key-schedule contexts are gone with `aesct`, session equals the native row; session control 38, trap 161 = std soft AES's `undefined` batch padding) · panic 2026-12-06 (independent sweep of every pub entry point of `Device`, `Bundle`, `Session`, `payload` and the three protobuf codecs; two defects fixed: `Device.signedPreKeyAge` subtracted two arbitrary `i64`s (the creation time comes from a stored state) and now saturates; `generatePreKeys` summed the caller's count with the stored length and now compares without summing, so a huge count is `TooManyPreKeys`. Decoders check every length before indexing (`Device.fromBytes` minimum length then the optional old signed prekey and the count; varints at most 10 bytes with a bounded shift); the `unreachable`s are `aescbc` calls whose lengths the function has just fixed, an Ed25519 signature with the device's own key pair and the id-1 signed prekey, and the `assert`s are encoder length bookkeeping and `randomBelow`'s `n > 0` (guarded by `pick`), internal invariants (class 3); OOM is `OutOfMemory`)
+**Hardening:** fuzz 2026-12-10 (ReleaseSafe deterministic driver; omemo-stanza OMEMO_FUZZ=31000 (XML / SCE codecs): 31,000 runs clean, every reach label hit; 2026-12-06, OMEMO_FUZZ=10000: omemo-wire 10,000, omemo-codec 10,000, omemo-session 5,000 (its cap) runs clean, no hang, every reach label hit) · ct 2026-12-06 (ctgrind: identity seed, signed-prekey and prekey secrets, then the ratchet keys, the payload key and the ratchet plaintext, tainted through `initFromSeed`, X3DH (`initActive`/`initPassive`), encrypt/decrypt, the payload layer and the device/session codecs; `session` 41 / `device` 11 / `codec` 43 in-file, none an omemo branch on a key: the std X25519 ladder identity refusal, the MAC and PKCS#7 verdicts, the public plaintext length, std Ed25519 keygen/sign checks, the signature verify over public keys, and the empty-message verdict of `parseKeyMaterial` (constant-time compare since 2026-12-06, was an early-exit `allEqual`: 32 contexts); portable lane 41 / 14 / 45 since 2026-12-08: the std soft AES key-schedule contexts are gone with `aesct`, session equals the native row; session control 38, trap 161 = std soft AES's `undefined` batch padding) · panic 2026-12-06 (independent sweep of every pub entry point of `Device`, `Bundle`, `Session`, `payload` and the three protobuf codecs; two defects fixed: `Device.signedPreKeyAge` subtracted two arbitrary `i64`s (the creation time comes from a stored state) and now saturates; `generatePreKeys` summed the caller's count with the stored length and now compares without summing, so a huge count is `TooManyPreKeys`. Decoders check every length before indexing (`Device.fromBytes` minimum length then the optional old signed prekey and the count; varints at most 10 bytes with a bounded shift); the `unreachable`s are `aescbc` calls whose lengths the function has just fixed, an Ed25519 signature with the device's own key pair and the id-1 signed prekey, and the `assert`s are encoder length bookkeeping and `randomBelow`'s `n > 0` (guarded by `pick`), internal invariants (class 3); OOM is `OutOfMemory`)
 
 **Performance:** not measured
 
@@ -187,6 +187,23 @@ the oracle, its schema validation is not); and the reverse direction: `OMEMO_XML
 `oracle fixtures` test write OUR XML, `xml_oracle.py check <dir>` has `etree.parse_*` read it and compare
 (run 2026-12-09: devices, bundle, message all equal). SCE has no external oracle (python-omemo does not
 implement it); it is self-checked and checked against the XEP-0420 example.
+
+**Delta mutation and fuzz of the XML layer (2026-12-10).** Whole of `stanza.zig` and `sce.zig` (every function, 292
+mutants: the limit guards drop / `>=`, the id range and canonical-decimal guards, each singleton `setOnce`, the
+parser options, base64 whitespace allowance, `rpad` bounds and alphabet, the SCE namespace / self-contained checks,
+the XEP-0082 stamp grammar and calendar arithmetic, every `defer` / `errdefer` of the parsers), schemata build in a
+detached copy, ReleaseSafe. First round with the wave-14 tests: 196 killed, 96 survived (boundaries nobody had
+pinned: the inclusive limits of the writers, the parser's element / attribute / name-length / encoding bounds, the
+whitespace allowance, duplicate and missing singletons by exact error, CDATA, the `rpad` clamp and alphabet, stamp
+separators and the era arithmetic). `stanza_delta_test.zig` kills 94 of them; 2 are equivalent (`parseU32`'s `s.len > 10`
+-> `> 11`, backed by the `max_id` check; `digits`' unreachable `s.len < n`). Result 290/292, 2 eq, 0 open; no
+defect found in the code. Fuzz harness `omemo-stanza` (`fuzz_test.zig`): the genuine python-twomemo documents, documents our
+writers make from random values, and copies damaged by flips, truncation, dropped attributes, duplicated or
+reordered elements, changed namespaces, odd ids, bad base64, unknown nodes and spliced bytes; whatever parses must
+re-encode, parse again to the same value and encode to the same bytes (SCE: same value, `rpad` is random). Reach: all 22 labels
+hit in 400 seeds (unit lane) and in 3000 / 28000 driver runs; verdict 31,000 runs (seeds 0-30,999, ReleaseSafe, 55 s)
+clean. The harness was probed with three mutants it must see (a dropped `kex` attribute: `RoundTripDiffers`; the
+`s.len > 10` guard dropped: integer overflow on a 23-digit id; a skipped `errdefer arena.deinit()` of `sce.parse`: leak).
 
 ## Not provided
 
