@@ -943,6 +943,17 @@ fn consider(b: *const Bitmap, out: *[max_candidates]Finder, n_in: usize, count: 
     const fy: f32 = v.centre + 0.5;
 
     const fx: f32 = xc;
+    // The size the triple search compares between finders is the LARGER of
+    // the row's and the column's unit, not the row's alone. A plane tilted
+    // about the vertical axis shortens horizontal runs twice over — by the
+    // tilt itself and by the depth, which differs between the near and the far
+    // finder — while the column through the same finder sees the depth only.
+    // Rows alone put the near and far finders of a version 6 at 30 degrees
+    // 29 % apart against 13 % for the same tilt about the horizontal axis, and
+    // that difference alone is what pushed the true triple past `orient`'s
+    // threshold. The larger chord is the less foreshortened one, whichever
+    // axis it lies on (the same reasoning as `peak`).
+    const size = @max(unit, v.unit);
     for (out[0..n]) |*f| {
         if (@abs(f.x - fx) < unit * 2 and @abs(f.y - fy) < unit * 3) {
             // A counted mean, not a running halving: the same finder is hit on
@@ -951,14 +962,14 @@ fn consider(b: *const Bitmap, out: *[max_candidates]Finder, n_in: usize, count: 
             const k: f32 = @floatFromInt(f.hits);
             f.x = (f.x * k + fx) / (k + 1);
             f.y = (f.y * k + fy) / (k + 1);
-            f.module = (f.module * k + unit) / (k + 1);
+            f.module = (f.module * k + size) / (k + 1);
             f.peak = @max(f.peak, unit);
             f.hits += 1;
             return n;
         }
     }
     if (n < out.len) {
-        out[n] = .{ .x = fx, .y = fy, .module = unit, .peak = unit, .hits = 1 };
+        out[n] = .{ .x = fx, .y = fy, .module = size, .peak = unit, .hits = 1 };
         n += 1;
     }
     return n;
@@ -1446,7 +1457,7 @@ fn refine(b: *const Bitmap, c: Corners, grid: Grid) Grids {
 fn dropOutliers(marks: *[max_landmarks]Landmark, n_in: usize, module: f32) usize {
     var n = n_in;
     for (0..2) |_| {
-        if (n < 4) break;
+        if (n < 5) break;
         const fitted = fitAffine(marks[0..n]) orelse break;
         var kept: usize = 3;
         for (marks[3..n]) |k| {
@@ -1674,6 +1685,8 @@ fn findAlignment(b: *const Bitmap, predicted: [2]f32, module: f32, reach_modules
     const w: i32 = @intCast(b.width);
     const h: i32 = @intCast(b.height);
 
+    const chord = axisChords(grid, gmx, gmy) orelse .{ module, module };
+
     var best: ?[2]f32 = null;
     var best_d2: f32 = std.math.floatMax(f32);
 
@@ -1696,8 +1709,8 @@ fn findAlignment(b: *const Bitmap, predicted: [2]f32, module: f32, reach_modules
             const y = py + dy;
             if (!b.get(@intCast(x), @intCast(y))) continue;
 
-            const hx = alignmentRun(b, x, y, .horizontal, module) orelse continue;
-            const hy = alignmentRun(b, x, y, .vertical, module) orelse continue;
+            const hx = alignmentRun(b, x, y, .horizontal, chord[0]) orelse continue;
+            const hy = alignmentRun(b, x, y, .vertical, chord[1]) orelse continue;
             const cand = [2]f32{ hx, hy };
             if (!patternMatches(b, cand, grid, gmx, gmy)) continue;
             const ddx = cand[0] - predicted[0];
@@ -1710,6 +1723,34 @@ fn findAlignment(b: *const Bitmap, predicted: [2]f32, module: f32, reach_modules
         }
     }
     return best;
+}
+
+/// How long one module is along an image row and along an image column at
+/// module (`mx`, `my`), by the grid's local axes: a line along direction `e`
+/// through a cell with edges `u` and `v` crosses it in
+/// `|u x v| / max(|e x u|, |e x v|)`. Null when the grid is degenerate there.
+///
+/// `alignmentRun` measures along rows and columns, and the module size `orient`
+/// hands down is one number from the finders' ROW chords. Under a tilt about the
+/// vertical axis those are shortened by the tilt and the column is not: at 36
+/// degrees a version 6's alignment centre measured 5 pixels across and 7 down
+/// against a single 4.6, and the 7 failed the 1.5-module bound, so the pattern
+/// was never found and no perspective fit could be built. Each axis is now
+/// measured against its own chord, which for an upright cell is the module and
+/// for one rotated 45 degrees is the sqrt(2) the old bound only just admitted.
+fn axisChords(grid: Grid, mx: f32, my: f32) ?[2]f32 {
+    const p0 = grid.at(mx, my);
+    const pu = grid.at(mx + 1, my);
+    const pv = grid.at(mx, my + 1);
+    const ux = pu[0] - p0[0];
+    const uy = pu[1] - p0[1];
+    const vx = pv[0] - p0[0];
+    const vy = pv[1] - p0[1];
+    const area = @abs(ux * vy - uy * vx);
+    const h = area / @max(@abs(uy), @abs(vy));
+    const v = area / @max(@abs(ux), @abs(vx));
+    if (!std.math.isFinite(h) or !std.math.isFinite(v) or !(h > 0) or !(v > 0)) return null;
+    return .{ h, v };
 }
 
 /// Whether the 5x5 alignment pattern (dark ring, light ring, dark centre) is
@@ -2862,17 +2903,21 @@ test "a symbol photographed off-axis reads" {
     var out: [512]u8 = undefined;
     var m: qr.Matrix = undefined;
 
-    // Both axes, asserted as a floor rather than as the limit: measured at one
-    // degree steps, a tilt about the vertical axis reads to 26 degrees and about
-    // the horizontal axis to 30, and before there was a projective grid to fit,
-    // this symbol read to 5 degrees and stopped. The horizontal axis used to stop
-    // at 17: the refinement's first, narrow search accepted a stray crossing in
-    // the data region as the alignment pattern (see `patternMatches`) and was
-    // then satisfied, so the real pattern further out was never looked for.
+    // Both axes, to 40 degrees — the angle ZXing-class readers reach. Measured at
+    // one-degree steps both axes read every angle from 0 to 40 (2026-12-10; at 4
+    // pixels per module too). Before there was a projective grid to fit, this
+    // symbol read to 5 degrees and stopped. The horizontal axis used to stop at
+    // 17: the refinement's first, narrow search accepted a stray crossing in the
+    // data region as the alignment pattern (see `patternMatches`). It then
+    // stopped at 26/30 for three reasons, each pinned by its own test below:
+    // the lone alignment pattern was dropped as an outlier (`dropOutliers`), the
+    // finders' row-only size split the triple past `orient`'s threshold
+    // (`consider`), and the alignment runs were judged against one row-measured
+    // module on both axes (`axisChords`).
     const text = "https://example.com/a-longer-url-that-needs-a-bigger-symbol/12345";
     try qr.encode(&m, text, .{ .ecc = .quartile });
     for ([_]bool{ true, false }) |vertical_axis| {
-        for ([_]f32{ 10, 15, 20, 25 }) |deg| {
+        for ([_]f32{ 10, 15, 20, 25, 30, 35, 40 }) |deg| {
             var side: u32 = 0;
             const img = renderProjective(&m, 6, deg, vertical_axis, &pixels, &side);
             const found = scan(img, &scratch) catch |e| {
@@ -2908,6 +2953,97 @@ test "one landmark in the wrong place is dropped, not averaged in" {
     try t.expectEqual(@as(usize, 6), kept);
     const fitted = fitAffine(marks[0..kept]) orelse return error.Singular;
     try t.expect(residual(fitted, marks[0..kept]) < 0.01);
+}
+
+test "a lone alignment pattern is kept: with one, the affine residual is the perspective itself" {
+    const t = std.testing;
+    // A version 2-6 symbol has three finders and one alignment pattern. An
+    // affine fit through those four points cannot tell a false landmark from a
+    // true one under perspective — whatever it leaves over IS the perspective —
+    // so with one pattern nothing is judged and the whole 5x5 match in
+    // `patternMatches` is the guard. Measured: a version 6 tilted 27 degrees
+    // about the vertical axis had its pattern found exactly, 5.3 pixels off the
+    // affine fit at 5.2 pixels a module, and dropped.
+    const truth: Grid = .{ .ax = 5, .bx = 0, .cx = 40, .ay = 0, .by = 5, .cy = 40 };
+    var marks: [max_landmarks]Landmark = undefined;
+    for ([_][2]f32{ .{ 3, 3 }, .{ 37, 3 }, .{ 3, 37 } }, 0..) |mp, i| {
+        const p = truth.at(mp[0], mp[1]);
+        marks[i] = .{ .mx = mp[0], .my = mp[1], .ix = p[0], .iy = p[1] };
+    }
+    const far = truth.at(34, 34);
+    marks[3] = .{ .mx = 34, .my = 34, .ix = far[0] + 20, .iy = far[1] + 20 };
+    try t.expectEqual(@as(usize, 4), dropOutliers(&marks, 4, 5.0));
+
+    // A second pattern is something to compare against: the odd one out goes
+    // (the least-squares fit spreads its 28 pixels over all five points, so it
+    // keeps 8.5 of them, past the 5-pixel module; the good one keeps 0.25).
+    const mid = truth.at(20, 3);
+    marks[4] = .{ .mx = 20, .my = 3, .ix = mid[0], .iy = mid[1] };
+    try t.expectEqual(@as(usize, 4), dropOutliers(&marks, 5, 5.0));
+    try t.expectEqual(@as(f32, 20), marks[3].mx);
+}
+
+test "a finder's size is its less foreshortened chord, so a tilt about either axis keeps the triple" {
+    const t = std.testing;
+    var pixels: [900 * 900]u8 = undefined;
+    var scratch: [scratchSize(900, 900)]u8 = undefined;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "https://example.com/a-longer-url-that-needs-a-bigger-symbol/12345", .{ .ecc = .quartile });
+    // Rows alone put the near and far finders 29 % apart at 30 degrees about
+    // the vertical axis and 13 % about the horizontal one; the row chord of a
+    // finder is shortened by the tilt and by the depth, the column chord by the
+    // depth only. With the larger of the two both axes measure the same.
+    for ([_]bool{ true, false }) |vertical_axis| {
+        for ([_]f32{ 30, 40 }) |deg| {
+            var side: u32 = 0;
+            const img = renderProjective(&m, 6, deg, vertical_axis, &pixels, &side);
+            var ws = Workspace.carve(img, &scratch);
+            binarize(img, &ws.bits, ws.means);
+            var finders: [max_candidates]Finder = undefined;
+            const found = locateFinders(&ws.bits, &finders, true, ws.runs);
+            try t.expectEqual(@as(usize, 3), found.len);
+            var lo = found[0].module;
+            var hi = found[0].module;
+            for (found[1..]) |f| {
+                lo = @min(lo, f.module);
+                hi = @max(hi, f.module);
+            }
+            try t.expect((hi - lo) / lo < 0.2);
+            try t.expect(orient(found) != null);
+        }
+    }
+}
+
+test "axisChords: a module's length along a row and a column, from the grid's local axes" {
+    const t = std.testing;
+    const upright: Grid = .{ .ax = 5, .bx = 0, .cx = 0, .ay = 0, .by = 5, .cy = 0 };
+    const c0 = axisChords(upright, 10, 10).?;
+    try t.expectApproxEqAbs(@as(f32, 5), c0[0], 1e-4);
+    try t.expectApproxEqAbs(@as(f32, 5), c0[1], 1e-4);
+
+    // Foreshortened along x only: each axis keeps its own length.
+    const squashed: Grid = .{ .ax = 3, .bx = 0, .cx = 0, .ay = 0, .by = 6, .cy = 0 };
+    const c1 = axisChords(squashed, 10, 10).?;
+    try t.expectApproxEqAbs(@as(f32, 3), c1[0], 1e-4);
+    try t.expectApproxEqAbs(@as(f32, 6), c1[1], 1e-4);
+
+    // A quarter of a quarter turn: both chords run corner to corner.
+    const a: f32 = 4.0 / @sqrt(2.0);
+    const diamond: Grid = .{ .ax = a, .bx = -a, .cx = 100, .ay = a, .by = a, .cy = 0 };
+    const c2 = axisChords(diamond, 10, 10).?;
+    try t.expectApproxEqAbs(@as(f32, 4 * @sqrt(2.0)), c2[0], 1e-3);
+    try t.expectApproxEqAbs(@as(f32, 4 * @sqrt(2.0)), c2[1], 1e-3);
+
+    // A sheared, rotated cell: compared against the crossing computed directly.
+    const sheared: Grid = .{ .ax = 4, .bx = 1, .cx = 0, .ay = 1, .by = 5, .cy = 0 };
+    const c3 = axisChords(sheared, 2, 2).?;
+    // |u x v| = 4*5 - 1*1 = 19; row: 19 / max(|uy|, |vy|) = 19/5; column: 19 / max(|ux|, |vx|) = 19/4.
+    try t.expectApproxEqAbs(@as(f32, 19.0 / 5.0), c3[0], 1e-4);
+    try t.expectApproxEqAbs(@as(f32, 19.0 / 4.0), c3[1], 1e-4);
+
+    // Degenerate: both axes along one line, no cell at all.
+    const flat: Grid = .{ .ax = 3, .bx = 6, .cx = 0, .ay = 1, .by = 2, .cy = 0 };
+    try t.expectEqual(@as(?[2]f32, null), axisChords(flat, 1, 1));
 }
 
 test "a grid that points at the horizon is refused, not indexed with" {
