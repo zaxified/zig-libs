@@ -6,7 +6,7 @@
 
 **Scope:** parity — libsecp256k1 v0.8.0 `schnorrsig` + `extrakeys` (BIP340) (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-12-04 (89/117, 28 eq) · src ffcd6d9d7db6397c
+**Audit:** review 2026-10-08 · mutation 2026-12-10 (98/128, 30 eq) · src 97271b054b780525
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, BIP340_FUZZ, forgery check) · ct 2026-09-09 (ctgrind) · panic 2026-11-13 (sweep of every pub entry point: decoders, hand-built `KeyPair`/`LiftedPublicKey`/`BatchItem`, `sign`/`verify`/`verifyLifted`/`verifyBatch`; one LOW: `verifyBatch` redrew a randomizer forever from an all-zero `io.randomSecure`, now `false` after 8 draws)
 
@@ -230,22 +230,26 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `verify`'s verdict without the square root. The fields are public, so
   `verifyLifted` re-checks that `y` is the even root of `x³ + 7` (two field
   multiplies) and rejects a hand-built or corrupted value like a bad key.
-- **`verifyBatch`** — the random-linear-combination equation with `a_1 = 1` and
-  `a_2..a_u` drawn from `io.randomSecure` (std's `Scalar.random` loop inlined
-  around the fail-closed draw: wide reduction, non-zero by rejection sampling)
-  after the whole `items` slice is bound. The randomizers are a SOUNDNESS input
-  (predictable `a_i` let an attacker pass a batch of individually-invalid
-  signatures whose errors cancel), so an entropy failure returns `false` (batch not
-  verified) rather than checking against a degraded draw, and a randomizer that is
-  still zero after `max_draws` (8) draws, as a degenerate all-zero `io` gives, also
-  returns `false` instead of looping. The check is ONE sum that must vanish,
-  `(Σ a_i·s_i)·G − Σ a_i·R_i − Σ (a_i·e_i)·P_i = O`, through k256's multi-base
-  Straus multiply (`Secp256k1.mulMultiBasePublic`): one doubling chain per
-  `batch_chunk` (8) items, all-mixed additions, G once, on the last chunk. A chunk
-  whose partial sum is the identity contributes nothing; the batch accepts iff the
-  whole sum is the identity. Each item lifts BOTH `R_i` and `P_i` (two square roots),
-  so for one or two items a batch is expected to lose to `verify` *(inferred, not
-  measured)*; the 64-item figure is in the bench (§ Performance). The empty batch
+- **`verifyBatch` / `verifyBatchLifted`** — the random-linear-combination equation with `a_1 = 1`
+  and `a_2..a_u` from ChaCha20 (the CSPRNG BIP340 names as a safe choice), keyed by ONE 32-byte
+  `io.randomSecure` draw per batch after the whole `items` slice is bound; `a_i` is the wide
+  reduction of 48 bytes of keystream block 0 under the nonce `(attempt, i)`, non-zero by rejection.
+  (Until 2026-12-10 every `a_i` was its own `randomSecure` call, ~0.9 µs of `getrandom` per item.)
+  BIP340 seeds its ChaCha20 from a hash of the inputs; the key here is drawn from the caller's
+  CSPRNG instead, which is unpredictable to whoever supplied the signatures as well. The
+  randomizers are a SOUNDNESS input (predictable `a_i` let an attacker pass a batch of
+  individually-invalid signatures whose errors cancel), so an entropy failure returns `false`
+  (batch not verified) rather than checking against a degraded draw, and a key that is still all
+  zeros after `max_draws` (8) draws, as a degenerate all-zero `io` gives, also returns `false`
+  instead of looping. One item needs no randomizer and does not ask the CSPRNG. The check is ONE
+  sum that must vanish, `(Σ a_i·s_i)·G − Σ a_i·R_i − Σ (a_i·e_i)·P_i = O`, through k256's
+  multi-base Straus multiply (`Secp256k1.mulMultiBasePublic`): one doubling chain per
+  `batch_chunk` (8) items, all-mixed additions, G once, on the last chunk. A chunk whose partial
+  sum is the identity contributes nothing; the batch accepts iff the whole sum is the identity.
+  `verifyBatch` lifts BOTH `R_i` and `P_i` per item (two square roots, ~3.8 µs each);
+  `verifyBatchLifted` takes `LiftedBatchItem`s whose keys were lifted once beforehand (as
+  libsecp256k1's parsed `xonly_pubkey`), re-checks each lift as `verifyLifted` does (two field
+  multiplies) and lifts only `R_i`. The empty batch
   returns `true`: BIP340's batch algorithm is a loop over `i = 1..u` that checks
   nothing for `u = 0` and returns success, so this is the spec's own literal
   definition, not a permissive choice. A forged pair of individually-invalid
@@ -283,7 +287,11 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   chunk).
 - **Other test classes** (`src/root.zig`, `src/hash.zig`): `SignOptions.self_verify` through a
   corrupted computation fed to `signImpl`; hand-constructed `Signature`/`XOnlyPublicKey`/`KeyPair`/
-  `LiftedPublicKey` values; a cancelling forged pair that `verifyBatch` must reject; a degenerate
+  `LiftedPublicKey` values; a cancelling forged pair that `verifyBatch` must reject, also behind a
+  valid first item (so both forgeries take drawn randomizers) and through `verifyBatchLifted`;
+  `verifyBatchLifted` against `verifyBatch` across chunks with a corrupted lifted key (odd root,
+  off-curve y, another item's key); a hand-built lifted key holding the odd root under a signature
+  made for that point (the equation holds, the batch must refuse); a degenerate
   all-zero `randomSecure` that ends `verifyBatch` in `false` after a bounded number of draws;
   tagged-hash midstate equals the plain construction.
 - **Stack probes** (`src/stackprobe_test.zig`, `src/stackprobe2_test.zig`): no key or nonce residue
@@ -297,6 +305,13 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Bench:** `zig build bench-bip340` (`tools/bench.zig`; see `tools/README.md`).
+- **Delta audit 2026-12-10 (`verifyBatchLifted`, ChaCha20 randomizers):** 11 mutants over the new
+  batch code (randomizer key and nonce, the all-zero key guard, the one-item shortcut, the lifted
+  key's re-check, the key wipe, the RNG failure paths): 9 killed, 1 equivalent (the retry nonce
+  without the attempt number: a retry needs 48 keystream bytes reducing to 0 mod n, p ≈ 2^-256),
+  1 unobservable (the key wipe: needs a dead-stack probe; the key is a soundness input only while
+  the call runs). The lifted key's re-check survived the first run (an odd root is −P, which fails
+  the equation anyway) and is killed by the odd-y test above.
 - **Delta audit 2026-12-04 (src since the 2026-11-14 run, base 4000b3e26):** test-only. The diff adds one dead-stack probe test to `stackprobe_test.zig`; no production line changed, so no mutants were generated. The card's counts are carried and its `src` refreshed.
 
 ## What is deliberately not done
@@ -342,11 +357,21 @@ root, and `sign` is not charged a `verify` unless `self_verify` is set.
 
 ## Backlog / deferred
 
-- **`verifyBatch` slower per signature than `verifyLifted`** (found 2026-12-10, `bench-bip340` in the
-  shield): 34.7 µs per signature in a 64-signature batch against 30.4 µs for one `verifyLifted`.
-  A batch should win (one shared doubling chain, Straus over `k256.mulMultiBasePublic`); measure
-  where it goes (per-item lift_x and challenge hashing, the 16-base chunking, the randomizers'
-  draws) before changing anything.
+- **Batch verification at parity with `verify`, not ahead of it** (found 2026-12-10 as "`verifyBatch`
+  slower per signature than `verifyLifted`", measured the same day in the bench shield). The
+  finding compared a batch that lifts two square roots per item (~3.8 µs each) with a `verify`
+  row that lifts none. Measured per signature at 64 items: `getrandom` 0.9 µs, challenge hash
+  0.4 µs, the two lifts 7.7 µs, the Straus multiply ~26 µs against ~30 µs for `verify`'s own
+  double-base multiply. Done: one ChaCha20 key per batch instead of a `randomSecure` call per item,
+  and `verifyBatchLifted` for keys lifted beforehand: `verifyBatch` 36.3–36.8 → 33.7–34.3 µs,
+  `verifyBatchLifted` 29.7–30.7 µs against `verify` 30.0–30.6 µs (0.97–1.02×). 32 points per
+  doubling chain instead of 16 gave nothing measurable (0.94–0.96× vs 0.95–0.97×) for twice the
+  stack, so it was not kept. What is left is structural: the shared doubling chain saves about
+  what the `a_i·R_i` term adds, because BIP340 asks for 256-bit `a_i`. **Owner question:** 128-bit
+  randomizers (2^-128 forgery chance per batch, the curve's own security level; ed25519-dalek and
+  others do it) would halve that term, about 4 µs per signature. libsecp256k1 tried it only as a
+  benchmark-only commit in PR #760 (~9 %), noting that it departs from BIP340's batch algorithm.
+  Not done without that decision. Pippenger does not beat Straus at 64 items by an operation count.
 
 - **k256-side speed, all in `k256`** (verify is already 0.99–1.01× libsecp256k1, P2 met): the masked
   second folds of the weak form (~4 % against a branching form, rejected, see *What is deliberately not done*);

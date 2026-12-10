@@ -28,8 +28,10 @@
 //!            (ours: `LiftedPublicKey` + `verifyLifted`, theirs:
 //!            `xonly_pubkey_parse` + `schnorrsig_verify`); until 2026-11-13
 //!            ours lifted the x-only key on every call
-//! plus an informational row `verifyBatch/sig`, ours only (libsecp has no batch
-//! verification), no ratio. Both sides double the batch until it takes over
+//! plus two informational rows, ours only (libsecp has no batch verification),
+//! no ratio: `verifyBatch` per signature on 64 x-only keys, and
+//! `verifyBatchLifted` on the same batch with the keys lifted once beforehand
+//! (the form to compare with the `verify` row). Both sides double the batch until it takes over
 //! 100 ms and keep the best of five. Inputs are written into
 //! `.zig-cache/bench-bip340/` from fixed seeds.
 //!
@@ -63,6 +65,7 @@ const Ctx = struct {
     aux: [32]u8,
     sig: bip340.Signature,
     batch: []const bip340.BatchItem,
+    lbatch: []const bip340.LiftedBatchItem,
 };
 
 fn doKeypair(c: Ctx) usize {
@@ -83,6 +86,11 @@ fn doVerify(c: Ctx) usize {
 fn doBatch(c: Ctx) usize {
     if (!bip340.verifyBatch(c.batch, c.io)) unreachable;
     return c.batch.len;
+}
+
+fn doBatchLifted(c: Ctx) usize {
+    if (!bip340.verifyBatchLifted(c.lbatch, c.io)) unreachable;
+    return c.lbatch.len;
 }
 
 fn timeIt(io: std.Io, c: Ctx, comptime f: fn (Ctx) usize) Row {
@@ -203,7 +211,9 @@ pub fn main(init: std.process.Init) !u8 {
         it.* = .{ .pubkey = k.public, .msg = try arena.dupe(u8, &m), .sig = try bip340.Signature.fromBytes(s) };
     }
 
-    const ctx: Ctx = .{ .io = io, .sk = sk, .kp = &kp, .pk = kp.public, .lifted = try bip340.LiftedPublicKey.fromXOnly(kp.public), .msg = msg, .aux = aux, .sig = sig, .batch = items };
+    const litems = try arena.alloc(bip340.LiftedBatchItem, items.len);
+    for (items, litems) |it, *l| l.* = .{ .pubkey = try bip340.LiftedPublicKey.fromXOnly(it.pubkey), .msg = it.msg, .sig = it.sig };
+    const ctx: Ctx = .{ .io = io, .sk = sk, .kp = &kp, .pk = kp.public, .lifted = try bip340.LiftedPublicKey.fromXOnly(kp.public), .msg = msg, .aux = aux, .sig = sig, .batch = items, .lbatch = litems };
 
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
@@ -224,6 +234,8 @@ pub fn main(init: std.process.Init) !u8 {
     }
     const batch = timeIt(io, ctx, doBatch);
     try w.print("{s:<10} {d:>12.0} {s:>13} {s:>14}   (64-signature batch, per signature)\n", .{ "verifyBatch", batch.ns / @as(f64, @floatFromInt(batch.count)), "-", "-" });
+    const lbatch = timeIt(io, ctx, doBatchLifted);
+    try w.print("{s:<10} {d:>12.0} {s:>13} {s:>14}   (the same batch, keys lifted once outside)\n", .{ "verifyBatchLifted", lbatch.ns / @as(f64, @floatFromInt(lbatch.count)), "-", "-" });
     try w.print("\nworst ours/secp256k1 = {d:.2} (best {d:.2})\n", .{ worst, best });
     try w.print("card: **Performance:** ref {d:.2}–{d:.2}× libsecp256k1 v0.8.0 schnorrsig · fastest ? (measured 2026-11-13)\n", .{ best, worst });
     try w.flush();

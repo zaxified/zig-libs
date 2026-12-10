@@ -13,7 +13,7 @@ the design and threat model.
 | File | Contents |
 |---|---|
 | `hash.zig` | `taggedHash`/`taggedHasher` (BIP340's `SHA256(SHA256(tag)‖SHA256(tag)‖msg)`, all three domain tags, comptime-midstate-optimized) + `taggedHashRuntime`/`taggedHasherRuntime` (same construction for tags only known at runtime, e.g. BOLT#12's per-stream nonce-leaf tag) |
-| `root.zig` | `XOnlyPublicKey` (parse + `lift_x`), `LiftedPublicKey` (lift once), `xonlyBytesOf` (structural 33-or-32-byte point field → 32-byte x-only view), `SecretKey`/`PublicKey`/`KeyPair` (even-y normalization + derivation), `Signature` (parse/serialize + canonical range checks), `SignOptions`, `sign`, `signWithKeyPair`, `verify`, `verifyLifted`, `BatchItem`, `verifyBatch` |
+| `root.zig` | `XOnlyPublicKey` (parse + `lift_x`), `LiftedPublicKey` (lift once), `xonlyBytesOf` (structural 33-or-32-byte point field → 32-byte x-only view), `SecretKey`/`PublicKey`/`KeyPair` (even-y normalization + derivation), `Signature` (parse/serialize + canonical range checks), `SignOptions`, `sign`, `signWithKeyPair`, `verify`, `verifyLifted`, `BatchItem`, `verifyBatch`, `LiftedBatchItem`, `verifyBatchLifted` |
 | `kat_vectors.zig` | The 19 official BIP340 test vectors, embedded |
 | `kat_test.zig` | Full KAT assertions (codecs, derivation, sign round-trip, verify accept/reject) + batch-verification correctness tests |
 | `burn.zig` | dead-stack burn for the key-construction entry points (see SPEC *Stack hygiene*) |
@@ -59,13 +59,17 @@ const ok = bip340.verify(xonly, msg, sig); // never panics/errors: false on ever
 const lifted = try bip340.LiftedPublicKey.fromXOnly(xonly); // lift_x once for many signatures
 const ok2 = bip340.verifyLifted(&lifted, msg, sig); // same verdict as verify, no square root per call
 const batch_ok = bip340.verifyBatch(&.{.{ .pubkey = xonly, .msg = msg, .sig = sig }}, io);
+const batch_ok2 = bip340.verifyBatchLifted(&.{.{ .pubkey = lifted, .msg = msg, .sig = sig }}, io); // keys lifted once
 ```
 
 `aux_rand` is BIP340's auxiliary randomness — fresh CSPRNG bytes in
 production (defense-in-depth against side-channel/fault attacks; the
 signature stays valid and deterministic for any fixed value, which is what
-the KAT vectors rely on). `verifyBatch` draws its random blinding scalars
-from `io`.
+the KAT vectors rely on). `verifyBatch` and `verifyBatchLifted` draw one
+ChaCha20 key per batch from `io` and derive the random blinding scalars
+from it. A batch costs about what the same signatures cost through
+`verifyLifted` one by one (see SPEC § Backlog); batch when the keys are
+lifted already and the verdict per batch is enough.
 
 **Tagged hashing** (exposed directly — useful standalone for anything else
 building on the same domain-separation convention):

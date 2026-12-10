@@ -737,6 +737,15 @@ pub const BatchItem = struct {
     sig: Signature,
 };
 
+/// One item for `verifyBatchLifted`: the key lifted once, outside the batch,
+/// as `verifyLifted` takes it (libsecp256k1's batch work also takes parsed
+/// x-only keys). Saves one square root per item.
+pub const LiftedBatchItem = struct {
+    pubkey: LiftedPublicKey,
+    msg: []const u8,
+    sig: Signature,
+};
+
 /// BIP340 §"Batch Verification". Returns `false` on every failure path.
 ///
 /// For `u` signatures `(r_i, s_i)` over pubkeys `P_i` and messages `m_i`,
@@ -749,16 +758,15 @@ pub const BatchItem = struct {
 ///
 /// where `R_i = lift_x(r_i)` (the whole batch fails if any `r_i` does not
 /// lift, any pubkey does not lift, or any `s_i >= n` — per the spec) and
-/// `e_i` is each item's individual challenge hash. `io` supplies the
-/// `a_2..a_u` randomness (`io.randomSecure`, wide-reduced and
-/// rejection-sampled non-zero — std's `Scalar.random` loop with the
-/// fail-closed draw; see the call site for why not `Scalar.random` and why
-/// not `entropy.fill`); BIP340 requires these to be unpredictable to an
-/// attacker and drawn AFTER all `(pubkey, msg, sig)` triples are fixed —
-/// satisfied here because they are drawn inside this call, from the
-/// caller's CSPRNG, after the full `items` slice is bound. If that CSPRNG
-/// cannot deliver, the batch is reported unverified (`false`) rather than
-/// checked against predictable randomizers.
+/// `e_i` is each item's individual challenge hash. The randomizers come
+/// from ChaCha20 (the CSPRNG BIP340 names as a safe choice) keyed by ONE
+/// 32-byte `io.randomSecure` draw per batch, made inside this call after
+/// the whole `items` slice is bound: BIP340 requires them unpredictable to
+/// whoever supplied the signatures and fixed only after every triple is.
+/// Each `a_i` is the wide reduction of 48 keystream bytes, non-zero by
+/// rejection. If the CSPRNG cannot deliver, or delivers an all-zero key
+/// (a degenerate `io`), the batch is reported unverified (`false`) rather
+/// than checked against predictable randomizers.
 ///
 /// Implementation: the equation is evaluated as one sum that
 /// must vanish, `(Σ a_i·s_i)·G − Σ a_i·R_i − Σ (a_i·e_i)·P_i = O`, by k256's
@@ -768,11 +776,68 @@ pub const BatchItem = struct {
 /// Until then (A1 audit F3) each item ran its own double-base
 /// multiply and the batch was 1.03–1.12× SLOWER than a loop over `verify`;
 /// see `SPEC.md` for the numbers now.
+pub fn verifyBatch(items: []const BatchItem, io: std.Io) bool {
+    return batchImpl(BatchItem, items, io);
+}
+
+/// `verifyBatch` over keys lifted once outside the batch (`LiftedBatchItem`):
+/// the same equation, randomizers and verdict, one square root fewer per
+/// item. A hand-built or corrupted `LiftedPublicKey` fails the batch, as it
+/// fails `verifyLifted`.
+pub fn verifyBatchLifted(items: []const LiftedBatchItem, io: std.Io) bool {
+    return batchImpl(LiftedBatchItem, items, io);
+}
+
 const batch_chunk = 8;
-/// Draws `verifyBatch` makes for one randomizer before it gives up (`false`).
+/// Draws the batch makes for its key, or for one randomizer, before it
+/// gives up (`false`).
 const max_draws = 8;
 
-pub fn verifyBatch(items: []const BatchItem, io: std.Io) bool {
+/// The batch's randomizer source: ChaCha20 under a key from `io.randomSecure`.
+/// Randomizer `i` (i ≥ 1), attempt `t`, is keystream block 0 under the nonce
+/// `(t, i)`: independent per item, no state to carry, a retry never repeats a
+/// block.
+const Randomizers = struct {
+    key: [32]u8,
+
+    const Cipher = std.crypto.stream.chacha.ChaCha20IETF;
+
+    /// `null` if the CSPRNG fails or keeps returning an all-zero key.
+    fn init(io: std.Io) ?Randomizers {
+        var self: Randomizers = undefined;
+        // Sweep B340-1: a working CSPRNG returns an all-zero key with
+        // probability 2^-256, so `max_draws` is never reached by one; a
+        // degenerate `io` (all zeros forever) gets `false`, not a batch
+        // checked against randomizers anyone can compute.
+        for (0..max_draws) |_| {
+            io.randomSecure(&self.key) catch return null;
+            if (!std.mem.allEqual(u8, &self.key, 0)) return self;
+        }
+        return null;
+    }
+
+    /// `a_i` for item `i` ≥ 1: non-zero, wide-reduced mod n. `null` only
+    /// if `max_draws` blocks in a row reduce to zero (never, for any key).
+    fn get(self: *const Randomizers, i: usize) ?Scalar {
+        var block: [64]u8 = undefined;
+        defer std.crypto.secureZero(u8, &block);
+        for (0..max_draws) |t| {
+            var nonce: [Cipher.nonce_length]u8 = @splat(0);
+            nonce[0] = @intCast(t);
+            std.mem.writeInt(u64, nonce[4..12], i, .little);
+            Cipher.stream(&block, 0, self.key, nonce);
+            const a = Scalar.fromBytes48(block[0..48].*, .little);
+            if (!a.isZero()) return a;
+        }
+        return null;
+    }
+
+    fn deinit(self: *Randomizers) void {
+        std.crypto.secureZero(u8, &self.key);
+    }
+};
+
+fn batchImpl(comptime Item: type, items: []const Item, io: std.Io) bool {
     // Empty batch: A1 audit F9 (LOW, round-2 Q5 -- "which normative source
     // wins" resolves to "follow the algorithm as written"). BIP340
     // §"Batch Verification" does not discuss u=0 in prose, but its
@@ -786,6 +851,31 @@ pub fn verifyBatch(items: []const BatchItem, io: std.Io) bool {
     // module made on its own. (The equation below independently agrees:
     // it degenerates to 0*G == identity on both sides.)
     if (items.len == 0) return true;
+    // The randomizers are the ONLY thing standing between this function
+    // and an attacker who submits a batch of invalid signatures chosen
+    // so their errors cancel: predict the `a_i` and the linear
+    // combination can be made to hold with every individual signature
+    // wrong. That is a soundness property, not a secrecy one — but it
+    // still means `io.random`'s documented degrade (a pid-and-clock
+    // seed, CONVENTIONS.md §2.2) is a forgery oracle here, so the key is
+    // drawn with `randomSecure`.
+    //
+    // On an entropy failure it returns `false` rather than calling
+    // `entropy.fill` and aborting the process. `false` already means
+    // "this batch is not verified" — the function's whole contract is
+    // that every failure path returns it — and unlike a key draw
+    // nothing irreversible is minted: BIP340 single-signature `verify`
+    // needs no randomness at all, so a caller who gets `false` can
+    // re-check the items one by one and lose nothing but the batching
+    // speedup. Aborting the host to avoid that would be the larger
+    // harm, which is exactly the test `entropy.fill`'s doc sets for
+    // whether to use it. One item needs no randomizer (a_1 = 1), so the
+    // CSPRNG is not asked then.
+    var rand: Randomizers = if (items.len > 1)
+        (Randomizers.init(io) orelse return false)
+    else
+        .{ .key = @splat(0) };
+    defer rand.deinit();
     // The equation as ONE multi-base sum that must vanish:
     //   (sum_i a_i*s_i)*G + sum_i (-a_i)*R_i + sum_i (-a_i*e_i)*P_i == O
     // fed to k256's Straus multiply `batch_chunk` items (two bases each) at
@@ -796,8 +886,13 @@ pub fn verifyBatch(items: []const BatchItem, io: std.Io) bool {
     var scs: [2 * batch_chunk][32]u8 = undefined;
     var filled: usize = 0;
     for (items, 0..) |item, i| {
-        // lift_x on the pubkey and on r_i; s_i < n. Any failure fails the batch.
-        const p = item.pubkey.lift() catch return false;
+        // lift_x on the pubkey (a lifted key: its re-check) and on r_i;
+        // s_i < n. Any failure fails the batch.
+        const p = switch (Item) {
+            BatchItem => item.pubkey.lift() catch return false,
+            LiftedBatchItem => item.pubkey.point() orelse return false,
+            else => @compileError("bip340: batchImpl: unknown item type"),
+        };
         const rx = Fe.fromBytes(item.sig.r, .big) catch return false;
         const ry = Secp256k1.recoverY(rx, false) catch return false;
         const r_point = Secp256k1.fromAffineCoordinates(.{ .x = rx, .y = ry }) catch return false;
@@ -811,38 +906,7 @@ pub fn verifyBatch(items: []const BatchItem, io: std.Io) bool {
         const e = reduceToScalar(challenge_hasher.finalResult());
 
         // a_1 = 1; a_2..a_u random non-zero.
-        //
-        // The randomizers are the ONLY thing standing between this function
-        // and an attacker who submits a batch of invalid signatures chosen
-        // so their errors cancel: predict the `a_i` and the linear
-        // combination can be made to hold with every individual signature
-        // wrong. That is a soundness property, not a secrecy one — but it
-        // still means `io.random`'s documented degrade (a pid-and-clock
-        // seed, CONVENTIONS.md §2.2) is a forgery oracle here, so this is
-        // `randomSecure`, std's `Scalar.random` loop inlined around it.
-        //
-        // On an entropy failure it returns `false` rather than calling
-        // `entropy.fill` and aborting the process. `false` already means
-        // "this batch is not verified" — the function's whole contract is
-        // that every failure path returns it — and unlike a key draw
-        // nothing irreversible is minted: BIP340 single-signature `verify`
-        // needs no randomness at all, so a caller who gets `false` can
-        // re-check the items one by one and lose nothing but the batching
-        // speedup. Aborting the host to avoid that would be the larger
-        // harm, which is exactly the test `entropy.fill`'s doc sets for
-        // whether to use it.
-        const a: Scalar = if (i == 0) Scalar.one else blk: {
-            var wide: [48]u8 = undefined;
-            // Sweep B340-1: a non-zero draw fails with probability ~2^-256, so
-            // `max_draws` is never reached by a working CSPRNG; a degenerate
-            // `io` (all zeros forever) gets `false`, not an endless loop.
-            for (0..max_draws) |_| {
-                io.randomSecure(&wide) catch return false;
-                const n = Scalar.fromBytes48(wide, .little);
-                if (!n.isZero()) break :blk n;
-            }
-            return false;
-        };
+        const a: Scalar = if (i == 0) Scalar.one else rand.get(i) orelse return false;
 
         lhs_scalar = lhs_scalar.add(a.mul(s));
 
@@ -1309,6 +1373,40 @@ test "selfCheck rejects a result whose R' = s*G - e*P is the odd twin, the ident
         break;
     }
     try std.testing.expect(found);
+}
+
+test "verifyBatchLifted: a lifted key holding the ODD y is refused, though a signature made for that point satisfies the equation (delta 2026-12-10)" {
+    // Q = d·G with an odd y; signed WITHOUT BIP340's even-y negation, so
+    // s·G = R + e·Q for e = H(r || x(Q) || m). A batch that trusted the
+    // hand-built (x, odd y) would accept it; lift_x(x) is −Q, so it must not.
+    var d = try Scalar.fromBytes(@as([32]u8, @splat(0x17)), .big);
+    var q = (try Secp256k1.combMulBase(d.toBytes(.big), .big)).affineCoordinates();
+    if (!q.y.isOdd()) {
+        d = d.neg();
+        q = (try Secp256k1.combMulBase(d.toBytes(.big), .big)).affineCoordinates();
+    }
+    var k = try Scalar.fromBytes(@as([32]u8, @splat(0x29)), .big);
+    var r = (try Secp256k1.combMulBase(k.toBytes(.big), .big)).affineCoordinates();
+    if (r.y.isOdd()) {
+        k = k.neg();
+        r = (try Secp256k1.combMulBase(k.toBytes(.big), .big)).affineCoordinates();
+    }
+    const msg = "odd-y lifted key";
+    const qx = q.x.toBytes(.big);
+    const rx = r.x.toBytes(.big);
+    const sig: Signature = .{ .r = rx, .s = k.add(testChallenge(rx, qx, msg).mul(d)).toBytes(.big) };
+    // The forged key with the odd root, and the honest lift of the same x.
+    const odd: LiftedPublicKey = .{ .x = qx, .y = q.y };
+    const honest = try LiftedPublicKey.fromXOnly(.{ .x = qx });
+    try std.testing.expect(!honest.y.isOdd());
+
+    var threaded = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    try std.testing.expect(!verifyLifted(&odd, msg, sig));
+    try std.testing.expect(!verifyBatchLifted(&.{.{ .pubkey = odd, .msg = msg, .sig = sig }}, io));
+    try std.testing.expect(!verifyBatchLifted(&.{.{ .pubkey = honest, .msg = msg, .sig = sig }}, io));
+    try std.testing.expect(!verifyBatch(&.{.{ .pubkey = .{ .x = qx }, .msg = msg, .sig = sig }}, io));
 }
 
 test "verify/verifyLifted/verifyBatch: a rejected key is not replaced by G, so a signature forged under G is refused (delta 2026-11-14)" {

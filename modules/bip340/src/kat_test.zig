@@ -31,6 +31,7 @@ const v = @import("kat_vectors.zig");
 const k256 = @import("k256");
 const fuzz_test = @import("fuzz_test.zig");
 const Scalar = k256.Secp256k1.scalar.Scalar;
+const Fe = k256.Secp256k1.Fe;
 
 fn hexAlloc(gpa: std.mem.Allocator, hex_str: []const u8) ![]u8 {
     const out = try gpa.alloc(u8, hex_str.len / 2);
@@ -566,6 +567,72 @@ test "batch: a random-linear-combination forgery (cancelling +d/-d pair) is REJE
     var trials: usize = 0;
     while (trials < 20) : (trials += 1) {
         try std.testing.expect(!bip340.verifyBatch(&items, io));
+    }
+
+    // The pair behind a valid first item (a_1 = 1): both forgeries now take
+    // DRAWN randomizers, so a source that hands every item past the first
+    // the same a_i (a keystream not keyed by the item index) lets the
+    // errors cancel again. Same through `verifyBatchLifted`.
+    const sk0 = try bip340.SecretKey.fromBytes(@as([32]u8, @splat(0xc3)));
+    var kp0: bip340.KeyPair = undefined;
+    try bip340.KeyPair.fromSecretKey(&kp0, &sk0);
+    defer kp0.deinit();
+    const m0 = @as([32]u8, @splat(0x33));
+    const p0 = try bip340.Signature.fromBytes(try bip340.sign(&sk0, &m0, aux, io, .{}));
+    const behind = [_]bip340.BatchItem{ .{ .pubkey = kp0.public, .msg = &m0, .sig = p0 }, items[0], items[1] };
+    var lifted: [behind.len]bip340.LiftedBatchItem = undefined;
+    for (behind, &lifted) |b, *l| l.* = .{ .pubkey = try bip340.LiftedPublicKey.fromXOnly(b.pubkey), .msg = b.msg, .sig = b.sig };
+    trials = 0;
+    while (trials < 20) : (trials += 1) {
+        try std.testing.expect(!bip340.verifyBatch(&behind, io));
+        try std.testing.expect(!bip340.verifyBatchLifted(&lifted, io));
+    }
+}
+
+test "batch: verifyBatchLifted gives verifyBatch's verdict across chunks; a corrupted lifted key rejects" {
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const total = 19;
+    var msgs: [total][32]u8 = undefined;
+    var items: [total]bip340.BatchItem = undefined;
+    var lifted: [total]bip340.LiftedBatchItem = undefined;
+    for (0..total) |i| {
+        var skb = @as([32]u8, @splat(0));
+        skb[31] = @intCast(i + 1);
+        skb[0] = 0x6B;
+        const sk = try bip340.SecretKey.fromBytes(skb);
+        var kp: bip340.KeyPair = undefined;
+        try bip340.KeyPair.fromSecretKey(&kp, &sk);
+        msgs[i] = @as([32]u8, @splat(@intCast(i + 0x40)));
+        const sig = try bip340.Signature.fromBytes(try bip340.sign(&sk, &msgs[i], @as([32]u8, @splat(0x5A)), io, .{}));
+        items[i] = .{ .pubkey = kp.public, .msg = &msgs[i], .sig = sig };
+        lifted[i] = .{ .pubkey = try bip340.LiftedPublicKey.fromXOnly(kp.public), .msg = &msgs[i], .sig = sig };
+    }
+    try std.testing.expect(bip340.verifyBatchLifted(lifted[0..0], io));
+    for ([_]usize{ 1, 2, 8, 9, 17, 19 }) |n| {
+        try std.testing.expect(bip340.verifyBatchLifted(lifted[0..n], io));
+        try std.testing.expect(bip340.verifyBatch(items[0..n], io));
+        for ([_]usize{ 0, 8, n - 1 }) |bad| {
+            if (bad >= n) continue;
+            const orig = lifted[bad];
+            // Odd y: the other root, which `verifyLifted` refuses too.
+            lifted[bad].pubkey.y = lifted[bad].pubkey.y.neg();
+            try std.testing.expect(!bip340.verifyBatchLifted(lifted[0..n], io));
+            lifted[bad] = orig;
+            // A y off the curve for this x.
+            lifted[bad].pubkey.y = lifted[bad].pubkey.y.add(Fe.one);
+            try std.testing.expect(!bip340.verifyBatchLifted(lifted[0..n], io));
+            lifted[bad] = orig;
+            // Another item's key under this item's signature.
+            lifted[bad].pubkey = lifted[(bad + 1) % total].pubkey;
+            try std.testing.expect(!bip340.verifyBatchLifted(lifted[0..n], io));
+            lifted[bad] = orig;
+            lifted[bad].sig.s[31] ^= 0x01;
+            try std.testing.expect(!bip340.verifyBatchLifted(lifted[0..n], io));
+            lifted[bad] = orig;
+        }
     }
 }
 
