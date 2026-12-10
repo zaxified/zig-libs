@@ -26,6 +26,14 @@ const Work = bench.Work(Op);
 const df = @import("dataframe");
 const arrow = @import("arrow");
 
+// The reader's and writer's column copies are runtime-length `@memcpy`s of 0.5 MiB
+// chunks, and Zig 0.17.1's compiler_rt memcpy copies element by element with no
+// string move (no libc here); pyarrow's go through glibc's `rep movsb`. Deployed
+// libc-free executables here install fastmem, so this one does too.
+comptime {
+    @import("fastmem").exportSymbols();
+}
+
 const bench_name = "bench-arrow";
 const work_dir = ".zig-cache/bench-arrow";
 const Allocator = std.mem.Allocator;

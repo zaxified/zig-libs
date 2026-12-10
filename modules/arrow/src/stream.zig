@@ -890,6 +890,96 @@ inline fn blockPaths() bool {
     return native_endian == .little and !test_force_cells;
 }
 
+/// A read whose record-batch bodies add up to at least this many bytes stores its column
+/// copies (fixed-width values, Utf8/Binary bytes, widened offsets) with non-temporal stores
+/// on x86-64: an output that size leaves the cache before anything reads it, and an
+/// ordinary store first reads every destination line in. Measured 2026-12-10 (1 M rows,
+/// 28 MB, i7-7920HQ): read 3.90 -> 3.0-3.6 ms, 1.19x -> 1.07x pyarrow. The threshold is the
+/// size from which glibc's `memcpy` streams on this host (2-4 MiB); one machine's figure,
+/// no per-CPU dispatch.
+const stream_min_body: u64 = 4 << 20;
+
+/// Tests only: replaces `stream_min_body` (0: every read streams its copies), so the
+/// streaming stores are compared with the cell paths like the ordinary ones.
+pub var test_stream_min: ?u64 = null;
+
+fn streamStores(body: u64) bool {
+    if (comptime @import("builtin").cpu.arch != .x86_64) return false;
+    const min = if (comptime @import("builtin").is_test) test_stream_min orelse stream_min_body else stream_min_body;
+    return body >= min;
+}
+
+/// Whether streaming stores pay for `buf`: its pages are already mapped (Linux `mincore` on
+/// its first, middle and last page). A freshly mapped buffer is not: each first touch
+/// faults, the kernel zeroes the page into the cache, and a non-temporal store then has
+/// to push those lines out again (2026-12-10, fresh pages every read: 15.6-18.3 ms ordinary
+/// against 20.8-21.0 ms streamed). Elsewhere false.
+fn mappedAlready(buf: []const u8) bool {
+    if (comptime @import("builtin").os.tag != .linux) return false;
+    if (buf.len == 0) return false;
+    const page = std.heap.pageSize();
+    const linux = std.os.linux;
+    for ([_]usize{ 0, buf.len / 2, buf.len - 1 }) |at| {
+        const addr = std.mem.alignBackward(usize, @intFromPtr(buf.ptr) + at, page);
+        var v: [1]u8 = .{0};
+        if (linux.errno(linux.mincore(@ptrFromInt(addr), 1, &v)) != .SUCCESS) return false;
+        if (v[0] & 1 == 0) return false;
+    }
+    return true;
+}
+
+/// Tests only: `mappedAlready`, for its own test.
+pub const test_mapped_already = mappedAlready;
+
+/// Whether this frame's copy into `buf` streams: a streaming read (`stream`) into pages
+/// already mapped. Tests that set `test_stream_min` stream whatever the pages.
+fn streamInto(stream: bool, buf: []const u8) bool {
+    if (!stream) return false;
+    if (comptime @import("builtin").is_test) if (test_stream_min != null) return true;
+    return mappedAlready(buf);
+}
+
+/// One 8-byte non-temporal store (x86-64 `movnti`; elsewhere an ordinary store, never
+/// reached: `streamStores` is false there).
+inline fn streamStore(p: *u64, w: u64) void {
+    if (comptime @import("builtin").cpu.arch == .x86_64) {
+        asm volatile ("movnti %[w], (%[p])"
+            :
+            : [w] "r" (w),
+              [p] "r" (p),
+            : .{ .memory = true });
+    } else p.* = w;
+}
+
+/// Orders the non-temporal stores before anything the thread stores next, so a frame
+/// handed to another thread is whole.
+inline fn streamFence() void {
+    if (comptime @import("builtin").cpu.arch == .x86_64) asm volatile ("sfence" ::: .{ .memory = true });
+}
+
+/// `copyAscii` with non-temporal stores for the 8-aligned middle of `dst`.
+fn streamCopyAscii(dst: []u8, src: []const u8) bool {
+    var acc: u64 = 0;
+    var i: usize = 0;
+    while (i < src.len and (@intFromPtr(dst.ptr) + i) % 8 != 0) : (i += 1) {
+        dst[i] = src[i];
+        acc |= src[i];
+    }
+    while (i + 32 <= src.len) : (i += 32) {
+        inline for (0..4) |k| {
+            const w = std.mem.readInt(u64, src[i + 8 * k ..][0..8], native_endian);
+            acc |= w;
+            streamStore(@ptrCast(@alignCast(dst.ptr + i + 8 * k)), w);
+        }
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = src[i];
+        acc |= src[i];
+    }
+    streamFence();
+    return acc & 0x8080808080808080 == 0;
+}
+
 /// The first row when `sel` is the run `sel[0], sel[0] + 1, ...` (no null selector).
 fn contiguousStart(sel: []const usize) ?usize {
     if (sel.len == 0 or sel[0] == none or sel[sel.len - 1] == none) return null;
@@ -1254,6 +1344,8 @@ const Reader = struct {
     keep: ?Allocator = null,
     /// How many dictionaries' value fields are being planned (a dictionary found there is nested).
     in_dict: usize = 0,
+    /// This frame's column copies use non-temporal stores (`streamStores`).
+    stream: bool = false,
 
     /// Counts `n` array slots against `ReadOptions.max_cells`.
     fn charge(r: *Reader, n: u64) Error!void {
@@ -1716,6 +1808,11 @@ const Reader = struct {
         var total: u64 = 0;
         for (chunks) |c| total +|= @intCast(c.rb.length); // each already within `max_rows`; saturating, so a huge `max_rows` cannot wrap the sum
         if (total > r.opts.max_rows) return error.LimitExceeded;
+        var body: u64 = 0;
+        for (chunks) |c| body +|= c.body.len;
+        const saved_stream = r.stream;
+        defer r.stream = saved_stream;
+        r.stream = streamStores(body);
         const columns = try r.a.alloc(Column, top.pick.len);
         const data = try r.a.alloc(ColumnData, top.pick.len);
         for (columns, data, top.pick) |*c, *dd, i| {
@@ -2105,13 +2202,15 @@ const Reader = struct {
             if (len > 0 and bufOf(c, rf.buf_ix + 1).len / S < len) return error.Malformed;
         }
         const out = try r.a.alloc(T, n);
+        const nt = streamInto(r.stream, std.mem.sliceAsBytes(out));
         var base: usize = 0;
         for (chunks) |c| {
             const len: usize = @intCast(c.rb.nodes[rf.node_ix].length);
             if (len == 0) continue;
             const b = bufOf(c, rf.buf_ix + 1);
             if (blockPaths()) {
-                @memcpy(std.mem.sliceAsBytes(out[base..][0..len]), b[0 .. len * S]);
+                const dst = std.mem.sliceAsBytes(out[base..][0..len]);
+                if (nt) _ = streamCopyAscii(dst, b[0 .. len * S]) else @memcpy(dst, b[0 .. len * S]);
                 if (valid) |v| zeroUnset(T, out, v, base, base + len);
             } else for (0..len) |i| {
                 out[base + i] = if (isSet(valid, base + i)) getLe(T, b[i * S ..][0..S]) else 0;
@@ -2163,6 +2262,8 @@ const Reader = struct {
             };
             try bytes.ensureTotalCapacityPrecise(r.a, cap);
         }
+        const nt_offsets = streamInto(r.stream, std.mem.sliceAsBytes(offsets));
+        const nt_bytes = streamInto(r.stream, bytes.allocatedSlice());
         var base: usize = 0;
         for (chunks) |c| {
             const len: usize = @intCast(c.rb.nodes[rf.node_ix].length);
@@ -2174,16 +2275,21 @@ const Reader = struct {
             if (blockPaths() and rf.kind != .fsb and c.rb.nodes[rf.node_ix].null_count == 0) {
                 const lo = try readOff(offs, 0, wide);
                 const at = bytes.items.len;
-                const hi = if (wide)
-                    try rebaseOffsets(i64, offs, len, lo, at, offsets[base + 1 ..][0..len])
-                else
-                    try rebaseOffsets(i32, offs, len, lo, at, offsets[base + 1 ..][0..len]);
+                const out = offsets[base + 1 ..][0..len];
+                const hi = switch (nt_offsets) {
+                    inline else => |nt| if (wide)
+                        try rebaseOffsets(i64, nt, offs, len, lo, at, out)
+                    else
+                        try rebaseOffsets(i32, nt, offs, len, lo, at, out),
+                };
                 if (hi > data.len) return error.Malformed;
                 const run = data[lo..hi];
                 // The capacity reserved above is a hint: a chunk with nulls may have appended
                 // more (overlapping cells), so it is made sure of here.
                 try bytes.ensureUnusedCapacity(r.a, run.len);
-                if (!copyAscii(bytes.addManyAsSliceAssumeCapacity(run.len), run) and check) {
+                const dst = bytes.addManyAsSliceAssumeCapacity(run.len);
+                const ascii = if (nt_bytes) streamCopyAscii(dst, run) else copyAscii(dst, run);
+                if (!ascii and check) {
                     // Valid as a whole and no cell starting inside a code point: every cell is.
                     if (!std.unicode.utf8ValidateSlice(run)) return error.InvalidUtf8;
                     for (offsets[base + 1 .. base + len]) |x| {
@@ -2607,9 +2713,9 @@ fn readIndex(b: []const u8, it: schema.IntType) i128 {
 }
 
 /// Offsets `1..len` of a little-endian offsets buffer (`len + 1` entries, checked by the
-/// caller) moved from base `lo` (entry 0) to base `at` into `out`; `Malformed` unless they
-/// never decrease. Returns the last offset (not moved).
-fn rebaseOffsets(comptime T: type, offs: []const u8, len: usize, lo: usize, at: usize, out: []usize) Error!usize {
+/// caller) moved from base `lo` (entry 0) to base `at` into `out` (with non-temporal stores
+/// when `nt`); `Malformed` unless they never decrease. Returns the last offset (not moved).
+fn rebaseOffsets(comptime T: type, comptime nt: bool, offs: []const u8, len: usize, lo: usize, at: usize, out: []usize) Error!usize {
     const src = std.mem.bytesAsSlice(T, offs[0 .. (len + 1) * @sizeOf(T)]);
     // A decrease anywhere is caught after the loop (entry 0 is `lo` >= 0, so no decrease
     // also means no negative entry); `out` is garbage then.
@@ -2623,8 +2729,12 @@ fn rebaseOffsets(comptime T: type, offs: []const u8, len: usize, lo: usize, at: 
         const x: @Vector(L, T) = src[i + 1 ..][0..L].*;
         bad |= @select(u8, x < p, @as(@Vector(L, u8), @splat(1)), @as(@Vector(L, u8), @splat(0)));
         const wide: W = @intCast(x);
-        out[i..][0..L].* = @bitCast(wide +% shift);
+        if (nt) {
+            const v: [L]u64 = @bitCast(wide +% shift);
+            inline for (v, 0..) |w, k| streamStore(@ptrCast(&out[i + k]), w);
+        } else out[i..][0..L].* = @bitCast(wide +% shift);
     }
+    if (nt) streamFence();
     var tail_bad = @reduce(.Or, bad) != 0;
     for (src[i..len], src[i + 1 .. len + 1], out[i..len]) |p, x, *o| {
         tail_bad = tail_bad or x < p;

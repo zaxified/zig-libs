@@ -292,6 +292,7 @@ test "block paths: written bytes and read frames equal the cell paths', random f
         // Read both ways: the same frame, and the same bytes when written again.
         const got = try both(stream.readStream, .{ a, s[0], stream.ReadOptions{} });
         try expectSameFrames(got[1], got[0]);
+        try expectSameFrames(got[1], try readStreamed(a, s[0]));
         stream.test_force_cells = true;
         defer stream.test_force_cells = false;
         const again0 = try stream.writeStream(gpa, got[0], .{});
@@ -405,9 +406,9 @@ test "block paths: a code point split between two Utf8 cells is refused both way
     tc.bytes[tc.at] = 2;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    defer stream.test_force_cells = false;
-    for ([_]bool{ false, true }) |force| {
-        stream.test_force_cells = force;
+    defer resetMode();
+    for ([_]Mode{ .blocks, .streamed, .cells }) |m| {
+        setMode(m);
         try testing.expectError(error.InvalidUtf8, stream.readStream(arena_state.allocator(), tc.bytes, .{}));
     }
     // Writing: the same two cells, hand-built.
@@ -427,9 +428,9 @@ test "block paths: Utf8 offsets that run backwards are Malformed both ways" {
     tc.bytes[tc.at + 4] = 3; // 0, 4, 3
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    defer stream.test_force_cells = false;
-    for ([_]bool{ false, true }) |force| {
-        stream.test_force_cells = force;
+    defer resetMode();
+    for ([_]Mode{ .blocks, .streamed, .cells }) |m| {
+        setMode(m);
         try testing.expectError(error.Malformed, stream.readStream(arena_state.allocator(), tc.bytes, .{}));
     }
 }
@@ -486,6 +487,26 @@ fn readBoth(a: Allocator, bytes: []const u8) ![2]df.Frame {
     return both(stream.readStream, .{ a, bytes, stream.ReadOptions{} });
 }
 
+/// The block paths with every column copy streamed (`stream.test_stream_min = 0`; on a
+/// target without streaming stores the ordinary block paths again).
+fn readStreamed(a: Allocator, bytes: []const u8) !df.Frame {
+    stream.test_stream_min = 0;
+    defer stream.test_stream_min = null;
+    return stream.readStream(a, bytes, .{});
+}
+
+/// The reading modes an error case is checked in: block paths, streamed block paths, cells.
+const Mode = enum { blocks, streamed, cells };
+
+fn setMode(m: Mode) void {
+    stream.test_force_cells = m == .cells;
+    stream.test_stream_min = if (m == .streamed) 0 else null;
+}
+
+fn resetMode() void {
+    setMode(.blocks);
+}
+
 test "block paths: read storage keeps nulls zeroed and empty whatever the stream holds under them" {
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -501,8 +522,9 @@ test "block paths: read storage keeps nulls zeroed and empty whatever the stream
     // A value under the null Int64 cell, and the null Utf8 cell covering "c" (0, 2, 3, 4).
     try patch(bytes, &le64(&.{ 5, 0, 7 }), &le64(&.{ 5, 9, 7 }));
     try patch(bytes, &le32(&.{ 0, 2, 2, 4 }), &le32(&.{ 0, 2, 3, 4 }));
-    const got = try readBoth(a, bytes);
-    try expectSameFrames(got[1], got[0]);
+    const two = try readBoth(a, bytes);
+    try expectSameFrames(two[1], two[0]);
+    const got = [_]df.Frame{ two[0], two[1], try readStreamed(a, bytes) };
     for (got) |f| {
         try testing.expectEqualSlices(i64, &.{ 5, 0, 7 }, f.data[0].int.values);
         try testing.expectEqualSlices(usize, &.{ 0, 2, 2, 3 }, f.data[1].text.offsets);
@@ -522,9 +544,9 @@ test "block paths: a decreasing Utf8 offset among the first eight is Malformed b
     const bytes = try stream.writeStream(gpa, .{ .columns = &cols, .data = &data, .len = 20 }, .{});
     defer gpa.free(bytes);
     try patch(bytes, &le32(&.{ 0, 1, 2, 3, 4 }), &le32(&.{ 0, 1, 2, 1, 4 }));
-    defer stream.test_force_cells = false;
-    for ([_]bool{ false, true }) |force| {
-        stream.test_force_cells = force;
+    defer resetMode();
+    for ([_]Mode{ .blocks, .streamed, .cells }) |m| {
+        setMode(m);
         try testing.expectError(error.Malformed, stream.readStream(a, bytes, .{}));
     }
 }
@@ -571,8 +593,65 @@ test "block paths: a byte past 0x7f in a long Utf8 run is checked (writing and r
     const bytes = try stream.writeStream(gpa, .{ .columns = &cols, .data = &rdata, .len = 1 }, .{});
     defer gpa.free(bytes);
     try patch(bytes, &good, &bad);
-    for ([_]bool{ false, true }) |force| {
-        stream.test_force_cells = force;
+    defer resetMode();
+    for ([_]Mode{ .blocks, .streamed, .cells }) |m| {
+        setMode(m);
         try testing.expectError(error.InvalidUtf8, stream.readStream(a, bytes, .{}));
     }
+}
+
+test "block paths: streamed copies check every byte of a Utf8 run, at every position and alignment" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    defer resetMode();
+    // A leading cell of 0..7 bytes moves the long run's start against the 8-byte stores, so
+    // the bad byte lands in the unaligned head, the streamed middle and the tail.
+    for (0..8) |lead| {
+        const good: [70]u8 = @splat('a');
+        const cols = [_]Column{.{ .name = "t", .type = .text }};
+        const run = good ++ good;
+        const data = [_]ColumnData{.{ .text = .{ .offsets = &.{ 0, lead, lead + 70 }, .bytes = &run } }};
+        const bytes = try stream.writeStream(gpa, .{ .columns = &cols, .data = &data, .len = 2 }, .{});
+        defer gpa.free(bytes);
+        const at = std.mem.indexOf(u8, bytes, run[0 .. lead + 70]) orelse return error.TestUnexpectedResult;
+        // Clean: every mode reads it, the same.
+        setMode(.cells);
+        const want = try stream.readStream(a, bytes, .{});
+        setMode(.streamed);
+        try expectSameFrames(want, try stream.readStream(a, bytes, .{}));
+        for (0..lead + 70) |k| {
+            bytes[at + k] = 0xff;
+            defer bytes[at + k] = 'a';
+            try testing.expectError(error.InvalidUtf8, stream.readStream(a, bytes, .{}));
+        }
+    }
+}
+
+test "block paths: streaming stores only into pages already mapped" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const page = std.heap.pageSize();
+    // `mmap` itself: `Allocator.alloc` fills the memory with 0xaa in safe modes, which maps it.
+    const linux = std.os.linux;
+    const rc = linux.mmap(null, 4 * page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    const mem = @as([*]u8, @ptrFromInt(rc))[0 .. 4 * page];
+    defer _ = linux.munmap(mem.ptr, mem.len);
+    // Fresh anonymous pages: nothing mapped yet, so no streaming (the first touch zeroes
+    // them into the cache).
+    try testing.expect(!stream.test_mapped_already(mem));
+    try testing.expect(!stream.test_mapped_already(&.{}));
+    // Each of the three sampled pages (first, middle, last) decides on its own.
+    mem[0] = 1;
+    mem[3 * page] = 1;
+    try testing.expect(!stream.test_mapped_already(mem)); // middle (page 2) not mapped
+    try testing.expect(!stream.test_mapped_already(mem[2 * page ..])); // first (page 2) not mapped
+    mem[page] = 1;
+    try testing.expect(!stream.test_mapped_already(mem[0 .. 3 * page])); // last (page 2) not mapped
+    mem[2 * page] = 1;
+    try testing.expect(stream.test_mapped_already(mem));
+    try testing.expect(stream.test_mapped_already(mem[0 .. 3 * page]));
+    // A buffer within one touched page.
+    try testing.expect(stream.test_mapped_already(mem[10..20]));
 }
