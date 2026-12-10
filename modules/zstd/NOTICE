@@ -119,6 +119,14 @@ reproduced in full at the end, carries its own copyright and libzstd's:
                                       x86-64 BMI2 assembly (fast_block,
                                       dfast_block, their count / storeSeq
                                       macros)                               -> src/block_asm.zig
+  crates/zstd-native/src/seq_asm.rs   the decode half of the sequence loop,
+  (last changed in commit             x86-64 BMI1/BMI2 assembly: the
+  6224ab2d92bfb052e9ac4ee658811e83ae8930da)
+                                      sentinel-bit container, its reload,
+                                      the FSE states as cell pointers, the
+                                      repeat offsets in registers
+                                      (state_update, reload macros); the
+                                      execute half is this module's own     -> src/seq_fast.zig
 
 Each of those files says so in its first line
 (`SPDX-License-Identifier: BSD-3-Clause AND MIT`). `src/root.zig`, the tests

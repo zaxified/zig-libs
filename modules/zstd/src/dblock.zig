@@ -994,6 +994,123 @@ pub fn decompressBlock(st: *State, h: *const History, op: usize, capacity: usize
     return decompressSequences(st, h, op, seq_capacity, rest[seq_h_size..], nb_seq);
 }
 
+test "seq_fast: one sequence decodes as decodeSequence at the edges of the bit budget" {
+    // The assembly reads with a sentinel-bit container that holds 63 - b
+    // bits (b <= 7 after a reload): the mid reload at 31 extra bits is what
+    // keeps a sequence inside it, and the corpus frames never reach 31
+    // (offsets of 2^15 and up with long matches). Synthetic cells reach every
+    // count: all three states at their table's log (26 bits), extra bits
+    // around 31, b = 7, and repeat offsets with prev[0] = 1 (index 2 gives
+    // 0, which must turn into -1). The gates are shut (no literals, no
+    // output room), so the sequence comes back pending and nothing executes.
+    const R = struct {
+        // One random cell of a sequence table: a real code
+        // (its base and extra bits), `nb_bits` biased to the table's log (the
+        // largest state read), and a next state that keeps the next cell inside.
+        fn cell(rnd: std.Random, log: u5, base: []const u32, bits: []const u8, code_bias: ?u8) SeqSymbol {
+            const size: u32 = @as(u32, 1) << log;
+            const nb: u5 = if (rnd.boolean()) log else rnd.uintAtMost(u5, log);
+            const code: usize = if (code_bias != null and rnd.uintLessThan(u8, 4) == 0) code_bias.? else if (rnd.boolean()) base.len - 1 - rnd.uintLessThan(usize, 4) else rnd.uintLessThan(usize, base.len);
+            return .{
+                .next_state = @intCast(rnd.uintAtMost(u32, size - (@as(u32, 1) << nb))),
+                .nb_additional_bits = bits[code],
+                .nb_bits = nb,
+                .base_value = base[code],
+            };
+        }
+    };
+    if (!seq_fast.supported) return error.SkipZigTest;
+    var prng: std.Random.DefaultPrng = .init(0x5eed_0210);
+    const rnd = prng.random();
+    var ll: SeqTable = .{ .table_log = ll_fse_log };
+    var ml: SeqTable = .{ .table_log = ml_fse_log };
+    var of: SeqTable = .{ .table_log = off_fse_log };
+    var buf: [96]u8 = undefined;
+    var lit: [8]u8 = @splat(0);
+    var out: [8]u8 = @splat(0);
+    var edge: usize = 0; // 31 extra bits, 26 state bits, b = 7: 64 bits without the mid reload
+    var mid: usize = 0; // 31 or more extra bits
+    var neg: usize = 0; // repeat offset 0 turned into -1
+    for (0..200_000) |_| {
+        rnd.bytes(&buf);
+        const pos = 40 + rnd.uintLessThan(usize, buf.len - 8 - 40 + 1);
+        const b: u32 = if (rnd.boolean()) 7 else rnd.uintAtMost(u32, 7);
+        const s_ll = rnd.uintLessThan(usize, 1 << ll_fse_log);
+        const s_ml = rnd.uintLessThan(usize, 1 << ml_fse_log);
+        const s_of = rnd.uintLessThan(usize, 1 << off_fse_log);
+        ll.cells[s_ll] = R.cell(rnd, ll_fse_log, &ll_base, &seqs.ll_bits, 0);
+        ml.cells[s_ml] = R.cell(rnd, ml_fse_log, &ml_base, &seqs.ml_bits, null);
+        of.cells[s_of] = R.cell(rnd, off_fse_log, &of_base, &of_bits, if (rnd.boolean()) 0 else 1);
+        var prev: [3]usize = undefined;
+        for (&prev) |*v| v.* = if (rnd.uintLessThan(u8, 4) == 0) 1 else 1 + rnd.uintLessThan(usize, 1 << 20);
+
+        const c = &ll.cells[s_ll];
+        const m = &ml.cells[s_ml];
+        const o = &of.cells[s_of];
+        const extra: u32 = @as(u32, c.nb_additional_bits) + m.nb_additional_bits + o.nb_additional_bits;
+        const states: u32 = @as(u32, c.nb_bits) + m.nb_bits + o.nb_bits;
+        if (extra >= 31) mid += 1;
+        if (extra == 31 and b + 31 + states == 64) edge += 1;
+
+        var ss: SeqState = .{
+            .d = .{ .container = dbits.readLE64(&buf, pos), .bits_consumed = b, .buf = &buf, .ptr = pos, .start = 0 },
+            .ll = .{ .state = s_ll, .table = &ll },
+            .ml = .{ .state = s_ml, .table = &ml },
+            .of = .{ .state = s_of, .table = &of },
+            .prev = prev,
+        };
+        const seq = decodeSequence(&ss, false);
+        if (seq.offset == std.math.maxInt(usize)) neg += 1;
+
+        const base_addr = @intFromPtr(&buf);
+        var a: seq_fast.FastSeq = .{
+            .container = dbits.readLE64(&buf, pos),
+            .bits = b,
+            .ptr = base_addr + pos,
+            .limit = base_addr + seq_fast.stream_margin,
+            .ll_state = s_ll,
+            .ml_state = s_ml,
+            .of_state = s_of,
+            .ll_cells = @intFromPtr(&ll.cells),
+            .ml_cells = @intFromPtr(&ml.cells),
+            .of_cells = @intFromPtr(&of.cells),
+            .prev = .{ prev[0], prev[1], prev[2] },
+            .lit = @intFromPtr(&lit),
+            .lit_end = @intFromPtr(&lit),
+            .op = @intFromPtr(&out),
+            .oend_w = @intFromPtr(&out),
+            .prefix = @intFromPtr(&out),
+            .nb_seq = 2,
+            .seq_ll = 0,
+            .seq_ml = 0,
+            .seq_off = 0,
+            .status = .stopped,
+            .dec = @intFromPtr(&seq_fast.dec_tables),
+        };
+        seq_fast.run(&a);
+        try std.testing.expectEqual(seq_fast.Status.pending, a.status);
+        try std.testing.expectEqual(@as(u64, 1), a.nb_seq);
+        try std.testing.expectEqual(seq.lit_length, a.seq_ll);
+        try std.testing.expectEqual(seq.match_length, a.seq_ml);
+        try std.testing.expectEqual(seq.offset, a.seq_off);
+        try std.testing.expectEqual(ss.prev, a.prev);
+        try std.testing.expectEqual(ss.ll.state, a.ll_state);
+        try std.testing.expectEqual(ss.ml.state, a.ml_state);
+        try std.testing.expectEqual(ss.of.state, a.of_state);
+        // the same stream position, and a container read where it says
+        const a_pos = a.ptr - base_addr;
+        try std.testing.expectEqual(ss.d.ptr * 8 + 64 - ss.d.bits_consumed, a_pos * 8 + 64 - a.bits);
+        try std.testing.expectEqual(dbits.readLE64(&buf, a_pos), a.container);
+        // nothing was executed
+        try std.testing.expectEqual(@intFromPtr(&lit), a.lit);
+        try std.testing.expectEqual(@intFromPtr(&out), a.op);
+    }
+    // Teeth: every edge was reached.
+    try std.testing.expect(edge > 0);
+    try std.testing.expect(mid > 1000);
+    try std.testing.expect(neg > 0);
+}
+
 test "default sequence tables match libzstd's literal tables" {
     // spot checks against LL/OF/ML_defaultDTable in zstd_decompress_block.c
     try std.testing.expectEqual(@as(u32, 6), ll_default.table_log);
