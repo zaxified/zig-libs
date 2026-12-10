@@ -30,8 +30,9 @@
 //!   through `blackBox` the doc comment says the "constant-time" scalar-mul
 //!   paths depend on.
 //! * `mul` — `Secp256k1.mul`, the CONSTANT-TIME variable-base multiply
-//!   (`group.zig`, `mul` → `mulInner` → `mulWithTable`: a
-//!   65-window signed-digit multiply sharing the comb's recoding and masked
+//!   (`group.zig`, `mul` → `mulInner` → `mulGlvWithTable`: since 2026-12-10 the
+//!   GLV form — a constant-time split `splitCt`, then 2 × 33 windows of the
+//!   signed-digit multiply (65 windows before), sharing the comb's recoding and masked
 //!   gather; the 256-iteration ladder it replaced is `mulLadder`, which no
 //!   target drives), with the scalar tainted, over a point decoded AT RUNTIME
 //!   (A1 R2 — until then the comptime base point, whose per-call
@@ -60,7 +61,8 @@
 //! both halves were wrong — `rejectIdentity` is INLINED, so its own line
 //! never appears, and the majority of `sign`'s contexts are not it):
 //!
-//!   * `group.zig:347` — `mulWithTable`'s trailing `try acc.rejectIdentity()`,
+//!   * `group.zig:457` — `mulGlvWithTable`'s trailing `try acc.rejectIdentityOneBranch()`
+//!     (2026-12-10, `--stacks`, both lanes; before: `mulWithTable`'s, `group.zig:347`),
 //!     1 context (runtime point through `mulInner`; the same point
 //!     read 2 before `mulInner` existed, the base point 1; the ladder it
 //!     replaced read 2 at `group.zig:277`, LLVM having split the `z == 0` test

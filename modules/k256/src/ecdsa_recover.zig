@@ -295,7 +295,7 @@ pub fn recoverPubkey(hash32: [32]u8, r: [32]u8, s: [32]u8, recid: u2) RecoverErr
     const R = Secp256k1.fromAffineCoordinates(.{ .x = x, .y = y }) catch return error.InvalidPoint;
 
     const e = reduceToScalar(hash32);
-    const r_inv = scalarmod.invert(r_scalar);
+    const r_inv = scalarmod.invertPublic(r_scalar); // r is public: variable-time
     const coeff_g = e.neg().mul(r_inv); // coefficient of G
     const coeff_r = s_scalar.mul(r_inv); // coefficient of R
     return Secp256k1.mulDoubleBasePublic(Secp256k1.basePoint, coeff_g.toBytes(.big), R, coeff_r.toBytes(.big), .big) catch

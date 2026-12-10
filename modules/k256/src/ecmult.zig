@@ -345,10 +345,10 @@ pub fn splitToSignedHalves(s_raw: u256) ?[2]GlvHalf {
 /// The lattice basis `{(a1, b1), (a2, b2)}` of `{(x, y) : x + y·λ ≡ 0 (mod n)}`
 /// (Guide to ECC §3.5; `b1 = −glv_b1_neg`, `b2 = a1`, `a2 = a1 − b1`), and the
 /// rounded multipliers `g1 = round(2^384·b2/n)`, `g2 = round(2^384·(−b1)/n)`.
-const lat_a1: i320 = 64502973549206556628585045361533709077;
-const lat_b1: i320 = -303414439467246543595250775667605759171;
-const lat_a2: i320 = lat_a1 - lat_b1;
-const lat_b2: i320 = lat_a1;
+pub const lat_a1: i320 = 64502973549206556628585045361533709077;
+pub const lat_b1: i320 = -303414439467246543595250775667605759171;
+pub const lat_a2: i320 = lat_a1 - lat_b1;
+pub const lat_b2: i320 = lat_a1;
 
 /// `k = k1 + k2·λ (mod n)` for `0 < k < n`, exactly: `c_i = round(k·g_i /
 /// 2^384)`, `k2 = −c1·b1 − c2·b2`, `k1 = k − c1·a1 − c2·a2` over the integers
@@ -461,8 +461,11 @@ const p_tab_len = 1 << (p_window - 2);
 
 /// wNAF width for G's halves: the table is a comptime constant, so it can be
 /// wide (fewer additions per verify) at the price of `.rodata`:
-/// 2 tables × 2^(w−2) entries × 64 B.
-pub const g_window = 10;
+/// 2 tables × 2^(w−2) entries × 64 B. 12 since 2026-12-10 (O4, 128 KiB;
+/// libsecp256k1's default 15 is ~1 MiB): ECDSA verify 1.016× → 0.995×
+/// libsecp256k1 v0.8.0 in the bench shield (`bench-k256`, two A/B pairs);
+/// width 12 had read within the noise before the shield (0.95× vs 0.97×).
+pub const g_window = 12;
 const g_tab_len = 1 << (g_window - 2);
 
 /// `[0]`: `(2i+1)·G`, `[1]`: `φ` of the same, both truly affine.

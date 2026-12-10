@@ -620,250 +620,263 @@ pub const Fe = struct {
 // (MIT) — `divsteps_62_var`, `update_de_62`, `update_fg_62_var`,
 // `normalize_62` and the `modinv64_var` loop — with its bounds: `d, e` stay in
 // (−2p, p), the matrix entries satisfy `|u| + |v| ≤ 2^62`.
-const safegcd = struct {
-    const S62 = [5]i64;
-    const m62: u64 = std.math.maxInt(u64) >> 2;
-    /// `p = 2^256 − 2^32 − 977` as `−(2^32 + 977) + 256·2^248`.
-    const modulus: S62 = .{ -0x1000003D1, 0, 0, 0, 256 };
-    /// `p^−1 mod 2^62` by Newton's iteration (each step doubles the correct
-    /// low bits, starting from 1 bit: p is odd).
-    const modulus_inv62: u64 = blk: {
-        const pl: u64 = @truncate(field_order);
-        var x: u64 = 1;
-        for (0..6) |_| x = x *% (2 -% pl *% x);
-        break :blk x & m62;
-    };
-    const Trans = struct { u: i64, v: i64, q: i64, r: i64 };
+const safegcd = Safegcd62(field_order, .{ -0x1000003D1, 0, 0, 0, 256 });
 
-    fn fromInt(x: u256) S62 {
-        var out: S62 = undefined;
-        for (0..4) |i| out[i] = @intCast(@as(u64, @truncate(x >> @intCast(62 * i))) & m62);
-        out[4] = @intCast(x >> 248);
-        return out;
+/// The safegcd routines below over an odd 256-bit modulus `m`, given in
+/// libsecp256k1's signed-62 representation `repr` (its `modinfo` constants:
+/// the bounds analysis is the library's, for these limbs). `field.zig` uses
+/// it for `p`; `scalar.zig` for the group order `n` (variable-time inverse of
+/// PUBLIC scalars, `scalar.invertPublic`).
+pub fn Safegcd62(comptime modulus_int: u256, comptime repr: [5]i64) type {
+    comptime {
+        var v: i320 = 0;
+        for (0..5) |i| v += @as(i320, repr[i]) << (62 * i);
+        if (v != modulus_int) @compileError("Safegcd62: repr is not the modulus");
     }
+    return struct {
+        const S62 = [5]i64;
+        const m62: u64 = std.math.maxInt(u64) >> 2;
+        const modulus: S62 = repr;
+        /// `m^−1 mod 2^62` by Newton's iteration (each step doubles the correct
+        /// low bits, starting from 1 bit: m is odd).
+        pub const modulus_inv62: u64 = blk: {
+            const pl: u64 = @truncate(modulus_int);
+            var x: u64 = 1;
+            for (0..6) |_| x = x *% (2 -% pl *% x);
+            break :blk x & m62;
+        };
+        const Trans = struct { u: i64, v: i64, q: i64, r: i64 };
 
-    fn toInt(v: S62) u256 {
-        var x: u256 = 0;
-        for (0..5) |i| x |= @as(u256, @as(u64, @intCast(v[i]))) << @intCast(62 * i);
-        return x;
-    }
-
-    inline fn lo62(x: i128) i64 {
-        return @intCast(@as(u64, @truncate(@as(u128, @bitCast(x)))) & m62);
-    }
-
-    /// 62 divsteps on the low bits of `f` (odd) and `g`, returning the new
-    /// `eta = −delta` and the transition matrix scaled by 2^62.
-    fn divsteps62Var(eta_in: i64, f0: u64, g0: u64, t: *Trans) i64 {
-        var u: u64 = 1;
-        var v: u64 = 0;
-        var q: u64 = 0;
-        var r: u64 = 1;
-        var f = f0;
-        var g = g0;
-        var eta = eta_in;
-        var i: u32 = 62;
-        while (true) {
-            // Count zeros only up to i (sentinel bit at position i).
-            const zeros: u6 = @intCast(@ctz(g | (@as(u64, std.math.maxInt(u64)) << @intCast(i))));
-            g >>= zeros;
-            u <<= zeros;
-            v <<= zeros;
-            eta -= zeros;
-            i -= zeros;
-            if (i == 0) break;
-            var w: u64 = undefined;
-            if (eta < 0) {
-                // eta < 0: negate it and replace (f, g) with (g, −f).
-                eta = -eta;
-                const tf = f;
-                f = g;
-                g = 0 -% tf;
-                const tu = u;
-                u = q;
-                q = 0 -% tu;
-                const tv = v;
-                v = r;
-                r = 0 -% tv;
-                // Cancel up to 6 bits of g (no more than i, nor eta + 1).
-                const limit: u32 = @intCast(@min(eta + 1, @as(i64, i)));
-                const m = (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - limit)) & 63;
-                w = (f *% g *% (f *% f -% 2)) & m;
-            } else {
-                // Cancel up to 4 bits of g.
-                const limit: u32 = @intCast(@min(eta + 1, @as(i64, i)));
-                const m = (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - limit)) & 15;
-                w = f +% (((f +% 1) & 4) << 1);
-                w = ((0 -% w) *% g) & m;
-            }
-            g +%= f *% w;
-            q +%= u *% w;
-            r +%= v *% w;
+        fn fromInt(x: u256) S62 {
+            var out: S62 = undefined;
+            for (0..4) |i| out[i] = @intCast(@as(u64, @truncate(x >> @intCast(62 * i))) & m62);
+            out[4] = @intCast(x >> 248);
+            return out;
         }
-        t.* = .{ .u = @bitCast(u), .v = @bitCast(v), .q = @bitCast(q), .r = @bitCast(r) };
-        return eta;
-    }
 
-    /// `(d, e) ← (t·(d, e) + p·(md, me)) / 2^62`, with `md, me` chosen so the
-    /// division is exact and the results stay in (−2p, p).
-    fn updateDe(d: *S62, e: *S62, t: Trans) void {
-        const sd = d[4] >> 63;
-        const se = e[4] >> 63;
-        var md = (t.u & sd) + (t.v & se);
-        var me = (t.q & sd) + (t.r & se);
-        var cd: i128 = @as(i128, t.u) * d[0] + @as(i128, t.v) * e[0];
-        var ce: i128 = @as(i128, t.q) * d[0] + @as(i128, t.r) * e[0];
-        md -= @intCast((modulus_inv62 *% @as(u64, @truncate(@as(u128, @bitCast(cd)))) +% @as(u64, @bitCast(md))) & m62);
-        me -= @intCast((modulus_inv62 *% @as(u64, @truncate(@as(u128, @bitCast(ce)))) +% @as(u64, @bitCast(me))) & m62);
-        cd += @as(i128, modulus[0]) * md;
-        ce += @as(i128, modulus[0]) * me;
-        cd >>= 62;
-        ce >>= 62;
-        for (1..5) |i| {
-            cd += @as(i128, t.u) * d[i] + @as(i128, t.v) * e[i] + @as(i128, modulus[i]) * md;
-            ce += @as(i128, t.q) * d[i] + @as(i128, t.r) * e[i] + @as(i128, modulus[i]) * me;
-            d[i - 1] = lo62(cd);
-            e[i - 1] = lo62(ce);
+        fn toInt(v: S62) u256 {
+            var x: u256 = 0;
+            for (0..5) |i| x |= @as(u256, @as(u64, @intCast(v[i]))) << @intCast(62 * i);
+            return x;
+        }
+
+        inline fn lo62(x: i128) i64 {
+            return @intCast(@as(u64, @truncate(@as(u128, @bitCast(x)))) & m62);
+        }
+
+        /// 62 divsteps on the low bits of `f` (odd) and `g`, returning the new
+        /// `eta = −delta` and the transition matrix scaled by 2^62.
+        fn divsteps62Var(eta_in: i64, f0: u64, g0: u64, t: *Trans) i64 {
+            var u: u64 = 1;
+            var v: u64 = 0;
+            var q: u64 = 0;
+            var r: u64 = 1;
+            var f = f0;
+            var g = g0;
+            var eta = eta_in;
+            var i: u32 = 62;
+            while (true) {
+                // Count zeros only up to i (sentinel bit at position i).
+                const zeros: u6 = @intCast(@ctz(g | (@as(u64, std.math.maxInt(u64)) << @intCast(i))));
+                g >>= zeros;
+                u <<= zeros;
+                v <<= zeros;
+                eta -= zeros;
+                i -= zeros;
+                if (i == 0) break;
+                var w: u64 = undefined;
+                if (eta < 0) {
+                    // eta < 0: negate it and replace (f, g) with (g, −f).
+                    eta = -eta;
+                    const tf = f;
+                    f = g;
+                    g = 0 -% tf;
+                    const tu = u;
+                    u = q;
+                    q = 0 -% tu;
+                    const tv = v;
+                    v = r;
+                    r = 0 -% tv;
+                    // Cancel up to 6 bits of g (no more than i, nor eta + 1).
+                    const limit: u32 = @intCast(@min(eta + 1, @as(i64, i)));
+                    const m = (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - limit)) & 63;
+                    w = (f *% g *% (f *% f -% 2)) & m;
+                } else {
+                    // Cancel up to 4 bits of g.
+                    const limit: u32 = @intCast(@min(eta + 1, @as(i64, i)));
+                    const m = (@as(u64, std.math.maxInt(u64)) >> @intCast(64 - limit)) & 15;
+                    w = f +% (((f +% 1) & 4) << 1);
+                    w = ((0 -% w) *% g) & m;
+                }
+                g +%= f *% w;
+                q +%= u *% w;
+                r +%= v *% w;
+            }
+            t.* = .{ .u = @bitCast(u), .v = @bitCast(v), .q = @bitCast(q), .r = @bitCast(r) };
+            return eta;
+        }
+
+        /// `(d, e) ← (t·(d, e) + p·(md, me)) / 2^62`, with `md, me` chosen so the
+        /// division is exact and the results stay in (−2p, p).
+        fn updateDe(d: *S62, e: *S62, t: Trans) void {
+            const sd = d[4] >> 63;
+            const se = e[4] >> 63;
+            var md = (t.u & sd) + (t.v & se);
+            var me = (t.q & sd) + (t.r & se);
+            var cd: i128 = @as(i128, t.u) * d[0] + @as(i128, t.v) * e[0];
+            var ce: i128 = @as(i128, t.q) * d[0] + @as(i128, t.r) * e[0];
+            md -= @intCast((modulus_inv62 *% @as(u64, @truncate(@as(u128, @bitCast(cd)))) +% @as(u64, @bitCast(md))) & m62);
+            me -= @intCast((modulus_inv62 *% @as(u64, @truncate(@as(u128, @bitCast(ce)))) +% @as(u64, @bitCast(me))) & m62);
+            cd += @as(i128, modulus[0]) * md;
+            ce += @as(i128, modulus[0]) * me;
             cd >>= 62;
             ce >>= 62;
+            for (1..5) |i| {
+                cd += @as(i128, t.u) * d[i] + @as(i128, t.v) * e[i] + @as(i128, modulus[i]) * md;
+                ce += @as(i128, t.q) * d[i] + @as(i128, t.r) * e[i] + @as(i128, modulus[i]) * me;
+                d[i - 1] = lo62(cd);
+                e[i - 1] = lo62(ce);
+                cd >>= 62;
+                ce >>= 62;
+            }
+            d[4] = @intCast(cd);
+            e[4] = @intCast(ce);
         }
-        d[4] = @intCast(cd);
-        e[4] = @intCast(ce);
-    }
 
-    /// `(f, g) ← t·(f, g) / 2^62` over the first `len` limbs.
-    fn updateFgVar(len: usize, f: *S62, g: *S62, t: Trans) void {
-        var cf: i128 = @as(i128, t.u) * f[0] + @as(i128, t.v) * g[0];
-        var cg: i128 = @as(i128, t.q) * f[0] + @as(i128, t.r) * g[0];
-        cf >>= 62;
-        cg >>= 62;
-        for (1..len) |i| {
-            cf += @as(i128, t.u) * f[i] + @as(i128, t.v) * g[i];
-            cg += @as(i128, t.q) * f[i] + @as(i128, t.r) * g[i];
-            f[i - 1] = lo62(cf);
-            g[i - 1] = lo62(cg);
+        /// `(f, g) ← t·(f, g) / 2^62` over the first `len` limbs.
+        fn updateFgVar(len: usize, f: *S62, g: *S62, t: Trans) void {
+            var cf: i128 = @as(i128, t.u) * f[0] + @as(i128, t.v) * g[0];
+            var cg: i128 = @as(i128, t.q) * f[0] + @as(i128, t.r) * g[0];
             cf >>= 62;
             cg >>= 62;
-        }
-        f[len - 1] = @intCast(cf);
-        g[len - 1] = @intCast(cg);
-    }
-
-    /// Bring `r` from (−2p, p) to [0, p), negated first when `sign < 0`.
-    fn normalize62(r: *S62, sign: i64) void {
-        var cond_add = r[4] >> 63;
-        for (r, modulus) |*ri, mi| ri.* += mi & cond_add;
-        const cond_negate = sign >> 63;
-        for (r) |*ri| ri.* = (ri.* ^ cond_negate) - cond_negate;
-        for (0..4) |i| {
-            r[i + 1] += r[i] >> 62;
-            r[i] &= @as(i64, @intCast(m62));
-        }
-        cond_add = r[4] >> 63;
-        for (r, modulus) |*ri, mi| ri.* += mi & cond_add;
-        for (0..4) |i| {
-            r[i + 1] += r[i] >> 62;
-            r[i] &= @as(i64, @intCast(m62));
-        }
-    }
-
-    /// 59 CONSTANT-TIME divsteps (libsecp256k1 `secp256k1_modinv64_divsteps_59`):
-    /// every step runs the same instructions, the two conditions (`zeta < 0`,
-    /// `g` odd) are masks laundered through `blackBox` so LLVM cannot turn the
-    /// masked adds back into branches. `zeta = −(delta + 1/2)`; the matrix
-    /// starts at 8·I, so after 59 steps it is scaled by 2^62 like the
-    /// variable-time form's.
-    fn divsteps59(zeta_in: i64, f0: u64, g0: u64, t: *Trans) i64 {
-        var u: u64 = 8;
-        var v: u64 = 0;
-        var q: u64 = 0;
-        var r: u64 = 8;
-        var f = f0;
-        var g = g0;
-        var zeta = zeta_in;
-        for (3..62) |_| {
-            var mask1: u64 = blackBox(@bitCast(zeta >> 63));
-            const mask2: u64 = 0 -% blackBox(g & 1);
-            // x, y, z = f, u, v negated when zeta < 0.
-            const x = (f ^ mask1) -% mask1;
-            const y = (u ^ mask1) -% mask1;
-            const z = (v ^ mask1) -% mask1;
-            // Add them to g, q, r when g is odd.
-            g +%= x & mask2;
-            q +%= y & mask2;
-            r +%= z & mask2;
-            // Both conditions: zeta becomes −zeta − 2, else zeta − 1.
-            mask1 &= mask2;
-            zeta = (zeta ^ @as(i64, @bitCast(mask1))) -% 1;
-            // And (f, u, v) += (g, q, r).
-            f +%= g & mask1;
-            u +%= q & mask1;
-            v +%= r & mask1;
-            g >>= 1;
-            u <<= 1;
-            v <<= 1;
-        }
-        t.* = .{ .u = @bitCast(u), .v = @bitCast(v), .q = @bitCast(q), .r = @bitCast(r) };
-        return zeta;
-    }
-
-    /// `x^−1 mod p` for `x < p` (0 ↦ 0) in CONSTANT time: libsecp256k1's
-    /// `secp256k1_modinv64` — a fixed 10 × 59 = 590 divsteps (enough for any
-    /// 256-bit input), `update_de_62` and the full five-limb `update_fg_62`
-    /// every round (no limb dropping, no early exit), then `normalize_62` by
-    /// the sign of `f`, all of which are mask arithmetic.
-    fn inverseCt(x: u256) u256 {
-        var d: S62 = .{ 0, 0, 0, 0, 0 };
-        var e: S62 = .{ 1, 0, 0, 0, 0 };
-        var f: S62 = modulus;
-        var g: S62 = fromInt(x);
-        var zeta: i64 = -1; // zeta = −(delta + 1/2); delta starts at 1/2
-        for (0..10) |_| {
-            var t: Trans = undefined;
-            zeta = divsteps59(zeta, @bitCast(f[0]), @bitCast(g[0]), &t);
-            updateDe(&d, &e, t);
-            updateFgVar(5, &f, &g, t); // fixed length 5: the CT `update_fg_62`
-        }
-        normalize62(&d, f[4]);
-        return toInt(d);
-    }
-
-    /// `x^−1 mod p` for `x < p` (0 ↦ 0). Variable-time.
-    fn inverse(x: u256) u256 {
-        var d: S62 = .{ 0, 0, 0, 0, 0 };
-        var e: S62 = .{ 1, 0, 0, 0, 0 };
-        var f: S62 = modulus;
-        var g: S62 = fromInt(x);
-        var len: usize = 5;
-        var eta: i64 = -1; // eta = −delta; delta starts at 1
-        while (true) {
-            var t: Trans = undefined;
-            eta = divsteps62Var(eta, @bitCast(f[0]), @bitCast(g[0]), &t);
-            updateDe(&d, &e, t);
-            updateFgVar(len, &f, &g, t);
-            if (g[0] == 0) {
-                var cond: i64 = 0;
-                for (g[1..len]) |gi| cond |= gi;
-                if (cond == 0) break;
+            for (1..len) |i| {
+                cf += @as(i128, t.u) * f[i] + @as(i128, t.v) * g[i];
+                cg += @as(i128, t.q) * f[i] + @as(i128, t.r) * g[i];
+                f[i - 1] = lo62(cf);
+                g[i - 1] = lo62(cg);
+                cf >>= 62;
+                cg >>= 62;
             }
-            // Drop the top limb once both f and g fit in one fewer.
-            const fn_ = f[len - 1];
-            const gn = g[len - 1];
-            var cond: i64 = @as(i64, @intCast(len)) - 2;
-            cond >>= 63;
-            cond |= fn_ ^ (fn_ >> 63);
-            cond |= gn ^ (gn >> 63);
-            if (cond == 0) {
-                f[len - 2] |= @bitCast(@as(u64, @bitCast(fn_)) << 62);
-                g[len - 2] |= @bitCast(@as(u64, @bitCast(gn)) << 62);
-                len -= 1;
+            f[len - 1] = @intCast(cf);
+            g[len - 1] = @intCast(cg);
+        }
+
+        /// Bring `r` from (−2p, p) to [0, p), negated first when `sign < 0`.
+        fn normalize62(r: *S62, sign: i64) void {
+            var cond_add = r[4] >> 63;
+            for (r, modulus) |*ri, mi| ri.* += mi & cond_add;
+            const cond_negate = sign >> 63;
+            for (r) |*ri| ri.* = (ri.* ^ cond_negate) - cond_negate;
+            for (0..4) |i| {
+                r[i + 1] += r[i] >> 62;
+                r[i] &= @as(i64, @intCast(m62));
+            }
+            cond_add = r[4] >> 63;
+            for (r, modulus) |*ri, mi| ri.* += mi & cond_add;
+            for (0..4) |i| {
+                r[i + 1] += r[i] >> 62;
+                r[i] &= @as(i64, @intCast(m62));
             }
         }
-        // f = ±1 now; d·x ≡ f.
-        normalize62(&d, f[len - 1]);
-        return toInt(d);
-    }
-};
+
+        /// 59 CONSTANT-TIME divsteps (libsecp256k1 `secp256k1_modinv64_divsteps_59`):
+        /// every step runs the same instructions, the two conditions (`zeta < 0`,
+        /// `g` odd) are masks laundered through `blackBox` so LLVM cannot turn the
+        /// masked adds back into branches. `zeta = −(delta + 1/2)`; the matrix
+        /// starts at 8·I, so after 59 steps it is scaled by 2^62 like the
+        /// variable-time form's.
+        fn divsteps59(zeta_in: i64, f0: u64, g0: u64, t: *Trans) i64 {
+            var u: u64 = 8;
+            var v: u64 = 0;
+            var q: u64 = 0;
+            var r: u64 = 8;
+            var f = f0;
+            var g = g0;
+            var zeta = zeta_in;
+            for (3..62) |_| {
+                var mask1: u64 = blackBox(@bitCast(zeta >> 63));
+                const mask2: u64 = 0 -% blackBox(g & 1);
+                // x, y, z = f, u, v negated when zeta < 0.
+                const x = (f ^ mask1) -% mask1;
+                const y = (u ^ mask1) -% mask1;
+                const z = (v ^ mask1) -% mask1;
+                // Add them to g, q, r when g is odd.
+                g +%= x & mask2;
+                q +%= y & mask2;
+                r +%= z & mask2;
+                // Both conditions: zeta becomes −zeta − 2, else zeta − 1.
+                mask1 &= mask2;
+                zeta = (zeta ^ @as(i64, @bitCast(mask1))) -% 1;
+                // And (f, u, v) += (g, q, r).
+                f +%= g & mask1;
+                u +%= q & mask1;
+                v +%= r & mask1;
+                g >>= 1;
+                u <<= 1;
+                v <<= 1;
+            }
+            t.* = .{ .u = @bitCast(u), .v = @bitCast(v), .q = @bitCast(q), .r = @bitCast(r) };
+            return zeta;
+        }
+
+        /// `x^−1 mod p` for `x < p` (0 ↦ 0) in CONSTANT time: libsecp256k1's
+        /// `secp256k1_modinv64` — a fixed 10 × 59 = 590 divsteps (enough for any
+        /// 256-bit input), `update_de_62` and the full five-limb `update_fg_62`
+        /// every round (no limb dropping, no early exit), then `normalize_62` by
+        /// the sign of `f`, all of which are mask arithmetic.
+        fn inverseCt(x: u256) u256 {
+            var d: S62 = .{ 0, 0, 0, 0, 0 };
+            var e: S62 = .{ 1, 0, 0, 0, 0 };
+            var f: S62 = modulus;
+            var g: S62 = fromInt(x);
+            var zeta: i64 = -1; // zeta = −(delta + 1/2); delta starts at 1/2
+            for (0..10) |_| {
+                var t: Trans = undefined;
+                zeta = divsteps59(zeta, @bitCast(f[0]), @bitCast(g[0]), &t);
+                updateDe(&d, &e, t);
+                updateFgVar(5, &f, &g, t); // fixed length 5: the CT `update_fg_62`
+            }
+            normalize62(&d, f[4]);
+            return toInt(d);
+        }
+
+        /// `x^−1 mod m` for `x < m` (0 ↦ 0). Variable-time.
+        pub fn inverse(x: u256) u256 {
+            var d: S62 = .{ 0, 0, 0, 0, 0 };
+            var e: S62 = .{ 1, 0, 0, 0, 0 };
+            var f: S62 = modulus;
+            var g: S62 = fromInt(x);
+            var len: usize = 5;
+            var eta: i64 = -1; // eta = −delta; delta starts at 1
+            while (true) {
+                var t: Trans = undefined;
+                eta = divsteps62Var(eta, @bitCast(f[0]), @bitCast(g[0]), &t);
+                updateDe(&d, &e, t);
+                updateFgVar(len, &f, &g, t);
+                if (g[0] == 0) {
+                    var cond: i64 = 0;
+                    for (g[1..len]) |gi| cond |= gi;
+                    if (cond == 0) break;
+                }
+                // Drop the top limb once both f and g fit in one fewer.
+                const fn_ = f[len - 1];
+                const gn = g[len - 1];
+                var cond: i64 = @as(i64, @intCast(len)) - 2;
+                cond >>= 63;
+                cond |= fn_ ^ (fn_ >> 63);
+                cond |= gn ^ (gn >> 63);
+                if (cond == 0) {
+                    f[len - 2] |= @bitCast(@as(u64, @bitCast(fn_)) << 62);
+                    g[len - 2] |= @bitCast(@as(u64, @bitCast(gn)) << 62);
+                    len -= 1;
+                }
+            }
+            // f = ±1 now; d·x ≡ f.
+            normalize62(&d, f[len - 1]);
+            return toInt(d);
+        }
+    };
+}
 
 // ── tests: the field-level oracle differential vs std ───────────────────────
 

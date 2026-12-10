@@ -51,6 +51,47 @@ pub fn invert(s: Scalar) Scalar {
     return .{ .fe = (Fe{ .limbs = Safegcd.invert(plain) }).mul(r_mod_n) };
 }
 
+/// `s⁻¹ mod n` (`0` for `0`) for a PUBLIC scalar — VARIABLE-TIME: the
+/// safegcd of `field.Safegcd62` over `n` (libsecp256k1's
+/// `secp256k1_scalar_inverse_var`). The ECDSA verifier's `s⁻¹` and the
+/// recovery's `r⁻¹` are what it is for; never a nonce or a key (`invert`).
+pub fn invertPublic(s: Scalar) Scalar {
+    const Fe = @TypeOf(s.fe);
+    const to_plain = Fe{ .limbs = .{ 1, 0, 0, 0 } };
+    const r_mod_n = comptime Fe.fromInt(0 -% field_order) catch unreachable;
+    const plain: [4]u64 = s.fe.mul(to_plain).limbs;
+    var v: u256 = 0;
+    for (plain, 0..) |l, i| v |= @as(u256, l) << @intCast(64 * i);
+    const inv = SafegcdVarN.inverse(v);
+    var limbs: [4]u64 = undefined;
+    for (&limbs, 0..) |*l, i| l.* = @truncate(inv >> @intCast(64 * i));
+    return .{ .fe = (Fe{ .limbs = limbs }).mul(r_mod_n) };
+}
+
+/// libsecp256k1's `secp256k1_const_modinfo_scalar` limbs for `n`.
+const SafegcdVarN = @import("field.zig").Safegcd62(field_order, .{ 0x3FD25E8CD0364141, 0x2ABB739ABD2280EE, -0x15, 0, 256 });
+
+test "invertPublic == invert (constant-time) on edges and random scalars; modulus_inv62 is libsecp256k1's" {
+    try std.testing.expectEqual(@as(u64, 0x34F20099AA774EC1), SafegcdVarN.modulus_inv62);
+    var prng = std.Random.DefaultPrng.init(0x1a7e_5ca1);
+    const rand = prng.random();
+    const edges = [_]u256{ 0, 1, 2, 3, field_order - 1, field_order - 2, field_order >> 1, 1 << 128, (1 << 255) - 1, lambda };
+    const rounds: usize = if (@import("builtin").mode == .debug) 500 else 20_000;
+    for (0..edges.len + rounds) |i| {
+        var v: u256 = if (i < edges.len) edges[i] else rand.int(u256);
+        if (i >= edges.len and i % 3 == 1) v = rand.int(u64);
+        if (i >= edges.len and i % 3 == 2) v = field_order - 1 - rand.int(u128);
+        if (v >= field_order) v -= field_order;
+        var b: [32]u8 = undefined;
+        std.mem.writeInt(u256, &b, v, .big);
+        const sc = try Scalar.fromBytes(b, .big);
+        const want = invert(sc).toBytes(.big);
+        const got = invertPublic(sc).toBytes(.big);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+        if (v != 0) try std.testing.expect(invertPublic(sc).mul(sc).equivalent(Scalar.one));
+    }
+}
+
 // ── GLV endomorphism constants ──────────────────────────────────────────────
 //
 // secp256k1 admits the efficiently-computable endomorphism φ(x, y) = (β·x, y),

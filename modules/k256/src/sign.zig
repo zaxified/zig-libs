@@ -221,7 +221,9 @@ pub fn ecdsaVerifyPrehashed(pubkey_sec1: []const u8, digest: [32]u8, sig_rs: [64
 
     const e = reduceToScalar(digest);
 
-    const sinv = scalarmod.invert(s);
+    // `s` is public: the variable-time inverse (libsecp256k1's
+    // `secp256k1_scalar_inverse_var`), ~2 µs less than the constant-time one.
+    const sinv = scalarmod.invertPublic(s);
     const uu1 = e.mul(sinv);
     const uu2 = r.mul(sinv);
 
@@ -232,9 +234,53 @@ pub fn ecdsaVerifyPrehashed(pubkey_sec1: []const u8, digest: [32]u8, sig_rs: [64
         uu2.toBytes(.big),
         .big,
     ) catch return false;
-    // v = x(R) mod n; accept iff v == r.
-    const v = reduceToScalar(R.affineCoordinatesPublic().x.toBytes(.big));
-    return v.equivalent(r);
+    // Accept iff x(R) mod n == r, compared projectively (no field inversion).
+    return xModNEquals(R, sig_rs[0..32].*);
+}
+
+/// `x(R) mod n == r` for a PUBLIC non-identity `R` in homogeneous projective
+/// coordinates (`x = X/Z`) and `0 < r < n`, without the affine conversion:
+/// `r·Z == X`, or, since `x(R) < p < 2n`, `x(R) = r + n` — possible only when
+/// `r + n < p` — `(r + n)·Z == X`. libsecp256k1's `secp256k1_ecdsa_sig_verify`
+/// (`secp256k1_gej_eq_x_var`); the second case has probability ~2^-128 for
+/// an honest signature and is pinned by a constructed one in the tests.
+fn xModNEquals(R: Secp256k1, r_be: [32]u8) bool {
+    const p = @import("field.zig").field_order;
+    const n = scalarmod.field_order;
+    const r = Fe.fromBytes(r_be, .big) catch return false; // r < n < p
+    if (r.mul(R.z).equivalent(R.x)) return true;
+    const rv = std.mem.readInt(u256, &r_be, .big);
+    if (rv >= p - n) return false;
+    var rn_be: [32]u8 = undefined;
+    std.mem.writeInt(u256, &rn_be, rv + n, .big);
+    const rn = Fe.fromBytes(rn_be, .big) catch return false;
+    return rn.mul(R.z).equivalent(R.x);
+}
+
+test "ecdsaVerifyPrehashed: x(R) ≥ n (r = x(R) − n) verifies; a different r does not" {
+    const recover = @import("ecdsa_recover.zig");
+    // Construct the rare case: pick r with r + n a curve x, a digest and an
+    // s, and let recovery (recid 2/3: x = r + n) produce the key for which
+    // (r, s) is a valid signature with x(R) = r + n.
+    var digest: [32]u8 = undefined;
+    @memset(&digest, 0x5a);
+    var s_be: [32]u8 = undefined;
+    @memset(&s_be, 0x11);
+    var found: usize = 0;
+    var rv: u256 = 1;
+    while (found < 4 and rv < 200) : (rv += 1) {
+        var r_be: [32]u8 = undefined;
+        std.mem.writeInt(u256, &r_be, rv, .big);
+        const Q = recover.recoverPubkey(digest, r_be, s_be, 2) catch continue;
+        found += 1;
+        const q33 = Q.toCompressedSec1();
+        try std.testing.expect(ecdsaVerifyPrehashed(&q33, digest, r_be ++ s_be));
+        // The affine route agrees: x(R) mod n == r.
+        var bad_r = r_be;
+        bad_r[31] ^= 1;
+        try std.testing.expect(!ecdsaVerifyPrehashed(&q33, digest, bad_r ++ s_be));
+    }
+    try std.testing.expect(found >= 1);
 }
 
 /// `ecdsaVerify`, plus the low-S rule: a signature whose `s` exceeds `n/2` is

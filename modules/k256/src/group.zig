@@ -293,7 +293,11 @@ pub const Secp256k1 = struct {
     /// recoded into `comb_t` base-2^4 digits in `[−8, 7]` by `signedDigit`, a
     /// table `(1..8)·p` is built once per call (`varBaseTable`), and the result
     /// is evaluated high window first — four doublings and ONE add per window,
-    /// where the ladder paid one doubling and one add per BIT. Both
+    /// where the ladder paid one doubling and one add per BIT. Since
+    /// 2026-12-10 that multiply is `mulGlvWithTable`: the same recoding and
+    /// gather over the two ~128-bit GLV halves of the scalar (a constant-time
+    /// split), 32 windows of four doublings and TWO adds — half the
+    /// doublings; `mulWithTable`, the one-half form, is its oracle. Both
     /// secret-touching pieces, the recoding and the masked table select
     /// (`gatherSigned`), are the very code `combMulBaseWithTable` runs on the
     /// signing path; the table build and the loop are driven by public
@@ -335,13 +339,13 @@ pub const Secp256k1 = struct {
     noinline fn mulIntoInner(p: Secp256k1, out: *Secp256k1, s_: *const [32]u8, endian: std.builtin.Endian) IdentityElementError!void {
         errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
         const tab = p.varBaseTable();
-        out.* = try mulWithTable(&tab, s_.*, endian);
+        out.* = try mulGlvWithTable(&tab, s_.*, endian);
     }
 
     /// `mul`'s body, one frame down so `burnMulStack` can reach what it left.
     noinline fn mulInner(p: Secp256k1, s_: *const [32]u8, endian: std.builtin.Endian) IdentityElementError!Secp256k1 {
         const tab = p.varBaseTable();
-        return mulWithTable(&tab, s_.*, endian);
+        return mulGlvWithTable(&tab, s_.*, endian);
     }
 
     /// A1 k256 R1 (re-audit). The windowed multiply left the u256
@@ -409,6 +413,51 @@ pub const Secp256k1 = struct {
         // One jump, as the comb's endpoint: with the plain form LLVM split the
         // verdict into two jumps on `-mcpu=x86_64` (ctgrind `mul` 2 in-file
         // instead of 1); the verdict itself is the public outcome.
+        try acc.rejectIdentityOneBranch();
+        return acc;
+    }
+
+    /// `mul`'s multiply since 2026-12-10 (O4): the GLV endomorphism under
+    /// the same w = 4 signed-digit recoding and masked gather as
+    /// `mulWithTable`. The scalar is split CONSTANT-TIME (`splitCt`) into
+    /// `k ≡ k1 + k2·λ (mod n)` with `|k1|, |k2| < 2^128` (libsecp256k1's
+    /// `secp256k1_scalar_split_lambda` bound, proven in its `scalar_impl.h`,
+    /// lemmas 3 and 4: same lattice, same `g1`/`g2` rounding), so 32 windows
+    /// of four doublings and TWO additions replace 64 windows of four
+    /// doublings and one: half the doublings. `λ·P = (β·x, y, z)`, so the
+    /// second table is the first with `x` scaled by `β` (8 field
+    /// multiplies). A half's sign is XORed into each digit's negation bit.
+    /// Bit-exact at the affine level to `mulWithTable` (its oracle) and std.
+    /// `pub` for the positive-control test, as `mulWithTable`.
+    pub fn mulGlvWithTable(tab: *const VarBaseTable, s_: [32]u8, endian: std.builtin.Endian) IdentityElementError!Secp256k1 {
+        var tab_l: VarBaseTable = undefined;
+        for (tab, &tab_l) |t, *o| o.* = .{ .x = t.x.mul(glv_beta_fe), .y = t.y, .z = t.z };
+        var halves = splitCt(scalarValue(s_, endian));
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&halves));
+        // Secret-derived like `mulWithTable`'s digits: zeroed on the way out.
+        var mags: [2][glv_t]u8 = undefined;
+        var negs: [2][glv_t]u8 = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&mags));
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&negs));
+        for (&halves, &mags, &negs) |h, *hm, *hn| {
+            var carry: u64 = 0;
+            for (hm, hn, 0..) |*m, *ng, i| {
+                const d = signedDigit(h.mag, i, &carry);
+                m.* = @truncate(d.mag);
+                ng.* = @truncate(d.is_neg ^ h.neg);
+            }
+        }
+        // |k_i| < 2^128: the top window (bits 128..131) holds only the
+        // final carry, a digit in {0, 1}, and never carries out itself.
+        var acc = gatherSigned(tab, mags[0][glv_t - 1], negs[0][glv_t - 1])
+            .add(gatherSigned(&tab_l, mags[1][glv_t - 1], negs[1][glv_t - 1]));
+        var i: usize = glv_t - 1;
+        while (i > 0) {
+            i -= 1;
+            acc = acc.dbl().dbl().dbl().dbl();
+            acc = acc.add(gatherSigned(tab, mags[0][i], negs[0][i]));
+            acc = acc.add(gatherSigned(&tab_l, mags[1][i], negs[1][i]));
+        }
         try acc.rejectIdentityOneBranch();
         return acc;
     }
@@ -922,6 +971,66 @@ const comb_w: usize = 4;
 const comb_teeth: usize = 1 << (comb_w - 1); // 8
 /// Number of windows: 256/w low windows plus one to absorb the recoding carry.
 const comb_t: usize = (256 / comb_w) + 1; // 65
+/// `mulGlvWithTable`'s windows per GLV half: 128/w low windows plus one for
+/// the recoding carry (`|k_i| < 2^128`, see `splitCt`).
+const glv_t: usize = (128 / comb_w) + 1; // 33
+const glv_beta_fe = field.Fe.fromInt(scalarmod.beta) catch unreachable;
+
+/// One GLV half for the constant-time multiply: `|k_i|` and its sign as a
+/// 0/1 word (XORed into the digits' negation bits, never branched on).
+const CtHalf = struct { mag: u256, neg: u64 };
+
+/// CONSTANT-TIME GLV split of a raw scalar: reduce mod `n` with a masked
+/// subtract, then `ecmult.splitInteger`'s lattice arithmetic (fixed-width
+/// multiplies by public constants) with the signs taken as bits and the
+/// magnitudes as masked two's-complement negations. `splitToSignedHalves`
+/// (the verifier's) branches on the reduction and on `v < 0`; its halves
+/// are this function's oracle. `s ≡ 0 (mod n)` gives two zero halves, and
+/// the multiply's final identity check rejects it.
+fn splitCt(s_raw: u256) [2]CtHalf {
+    const n = scalarmod.field_order;
+    // 2^256 < 2n: one masked conditional subtract fully reduces.
+    const d = @subWithOverflow(s_raw, n);
+    const keep_raw: u256 = 0 -% @as(u256, d[1]); // all ones iff s_raw < n
+    const k = (s_raw & keep_raw) | (d[0] & ~keep_raw);
+    const t1 = std.math.mulWide(u256, k, scalarmod.glv_g1);
+    const t2 = std.math.mulWide(u256, k, scalarmod.glv_g2);
+    const c1: i320 = @as(u128, @truncate(t1 >> 384)) + @as(i320, @as(u1, @truncate(t1 >> 383)));
+    const c2: i320 = @as(u128, @truncate(t2 >> 384)) + @as(i320, @as(u1, @truncate(t2 >> 383)));
+    const k2 = -c1 * ecmult.lat_b1 - c2 * ecmult.lat_b2;
+    const k1 = @as(i320, k) - c1 * ecmult.lat_a1 - c2 * ecmult.lat_a2;
+    return .{ ctHalf(k1), ctHalf(k2) };
+}
+
+inline fn ctHalf(v: i320) CtHalf {
+    const u: u320 = @bitCast(v);
+    const neg: u1 = @truncate(u >> 319);
+    const m: u320 = 0 -% @as(u320, neg);
+    return .{ .mag = @truncate((u ^ m) -% m), .neg = neg };
+}
+
+test "splitCt: same halves as the verifier's split, |k_i| < 2^128, raw range above n" {
+    const n = scalarmod.field_order;
+    var prng = std.Random.DefaultPrng.init(0x0451_5911_7c7);
+    const rand = prng.random();
+    const edges = [_]u256{ 0, 1, 2, n - 1, n, n + 1, std.math.maxInt(u256), n >> 1, (n >> 1) + 1, scalarmod.lambda, n - scalarmod.lambda, 1 << 128, (1 << 128) - 1, 1 << 255 };
+    const rounds: usize = if (builtin.mode == .debug) 2000 else 200_000;
+    for (0..edges.len + rounds) |i| {
+        const k = if (i < edges.len) edges[i] else rand.int(u256);
+        const got = splitCt(k);
+        for (got) |h| try std.testing.expect(h.mag < (1 << 128));
+        if (ecmult.splitToSignedHalves(k)) |want| {
+            for (got, want) |g, w| {
+                try std.testing.expectEqual(w.mag, g.mag);
+                // A zero half has no sign to compare.
+                if (w.mag != 0) try std.testing.expectEqual(@intFromBool(w.negative), g.neg);
+            }
+        } else {
+            try std.testing.expectEqual(@as(u256, 0), got[0].mag);
+            try std.testing.expectEqual(@as(u256, 0), got[1].mag);
+        }
+    }
+}
 
 /// Fixed-base comb (`combMulBase`) window width in bits (it
 /// shared `mul`'s w = 4 projective layout before). `p256`'s fixed-base

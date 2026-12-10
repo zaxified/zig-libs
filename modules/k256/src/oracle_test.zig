@@ -570,6 +570,55 @@ test "F5 positive control: a corrupted per-point table DISAGREES with std (the d
     try std.testing.expect(disagreements * 10 > rounds * 9);
 }
 
+test "O4 positive control: a corrupted per-point table makes the GLV mul DISAGREE with std" {
+    var prng = std.Random.DefaultPrng.init(0x04_BAD_61F);
+    const rand = prng.random();
+    const rounds: usize = if (@import("builtin").mode == .debug) 32 else 500;
+    var disagreements: usize = 0;
+    var i: usize = 0;
+    while (i < rounds) : (i += 1) {
+        var rb: [32]u8 = undefined;
+        rand.bytes(&rb);
+        const p = Secp256k1.combMulBase(rb, .big) catch continue;
+        var tab = p.varBaseTable();
+        tab[4] = Secp256k1.identityElement; // 5·P (and so 5·λP) gone
+        var kb: [32]u8 = undefined;
+        rand.bytes(&kb);
+        const sp = (try stdOf(p)).mul(kb, .big) catch continue;
+        const kp = Secp256k1.mulGlvWithTable(&tab, kb, .big) catch {
+            disagreements += 1;
+            continue;
+        };
+        if (!std.mem.eql(u8, &kp.affineCoordinates().x.toBytes(.big), &sp.affineCoordinates().x.toBytes(.big))) disagreements += 1;
+    }
+    // 2 × 33 digits, each of magnitude 5 with probability 1/8.
+    try std.testing.expect(disagreements * 10 > rounds * 9);
+}
+
+test "O4: the GLV mul equals the windowed mul it replaced (mulWithTable), random + edges" {
+    const scalar = @import("scalar.zig");
+    const n = scalar.field_order;
+    var prng = std.Random.DefaultPrng.init(0x04_61F_E9);
+    const rand = prng.random();
+    const edges = [_]u256{ 1, 2, 3, n - 1, n + 1, n - 2, std.math.maxInt(u256), scalar.lambda, n - scalar.lambda, 1 << 128, (1 << 128) - 1, (1 << 128) + 1, 1 << 255 };
+    const rounds: usize = if (@import("builtin").mode == .debug) 64 else 2000;
+    for (0..edges.len + rounds) |i| {
+        var rb: [32]u8 = undefined;
+        rand.bytes(&rb);
+        const p = Secp256k1.combMulBase(rb, .big) catch continue;
+        var kb: [32]u8 = undefined;
+        if (i < edges.len) kb = beBytes(edges[i]) else rand.bytes(&kb);
+        const tab = p.varBaseTable();
+        const want = try Secp256k1.mulWithTable(&tab, kb, .big);
+        const got = try Secp256k1.mulGlvWithTable(&tab, kb, .big);
+        try std.testing.expect(want.equivalent(got));
+    }
+    const g = Secp256k1.basePoint;
+    const tab = g.varBaseTable();
+    try std.testing.expectError(error.IdentityElement, Secp256k1.mulGlvWithTable(&tab, beBytes(0), .big));
+    try std.testing.expectError(error.IdentityElement, Secp256k1.mulGlvWithTable(&tab, beBytes(n), .big));
+}
+
 test "F9: Fe.rejectNonCanonical actually rejects >= p and accepts < p" {
     const Fe = field.Fe;
     const p = field.field_order;

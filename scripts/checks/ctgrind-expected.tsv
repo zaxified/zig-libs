@@ -481,7 +481,7 @@ hqc	ReleaseFast	sampler	1	2	13e551c4fb95e099	b93fa60c89578576
 # k256 2026-11-13: source pins re-pinned for field.zig (reduceLimbs split into foldLimbs + finish,
 # same computation; new mulWeak/sqWeak used only by the public ecmult) and ecmult.zig (weak field
 # form). --check k256 measured every count unchanged before re-pinning.
-k256	ReleaseFast	field	1	0	1798731813210e82	4f13cccddea81376
+k256	ReleaseFast	field	1	0	9c5fdd3356dee680	4f13cccddea81376
 # k256, re-pin 2026-09-15, after F5 (1ce3087e: signed-window variable-base
 # mul) and the re-audit fixes in ff305abc.
 #   mul 2 -> 1   7/1/6/0. The one context is `rejectIdentity` at
@@ -492,19 +492,19 @@ k256	ReleaseFast	field	1	0	1798731813210e82	4f13cccddea81376
 #                base point, which let LLVM fold `mul`'s per-call table (not
 #                the ECDH binary).
 #   ecdsa 10 -> 11   16/11/5/0 (G7 19a05328, `sign` handles R.x >= n).
-k256	ReleaseFast	mul	1	1	21b449730908f1a4	2e85d4bddb851304
-k256	ReleaseFast	comb	1	1	21b449730908f1a4	cdfc5773d52775d3
-k256	ReleaseFast	sign	1	11	388a5b7d8b6f4c44	bb06c2ed85209b8d
+k256	ReleaseFast	mul	1	1	8b9b858dd97f1b51	6721fcb36b5e2ecd
+k256	ReleaseFast	comb	1	1	8b9b858dd97f1b51	cdfc5773d52775d3
+k256	ReleaseFast	sign	1	11	2c37d37ee6d37f69	bb06c2ed85209b8d
 # Zig 0.17.0 (2026-10-18): ecdsa 11 -> 10 (decrease). One of signInner's five own contexts
 # (ecdsa_recover.zig) is gone in the LLVM 22 build; every other context has the same shape (the
 # harness frame now prints as `ctgrind_harness.main`). Normalised --stacks diff vs B0.
-k256	ReleaseFast	ecdsa	1	10	d9b177eb2f74b6c0	8ff4812d21149442
+k256	ReleaseFast	ecdsa	1	10	7f7f149fae2ee443	8ff4812d21149442
 # k256 2026-11-21 — the blinded fixed-base paths (`Blinding`, libsecp256k1's context randomisation): scalar/key AND
 # the whole blinding state tainted. combblind = comb's one `rejectIdentityOneBranch` (on the final s·G); the
 # reduction of s + (n − b) is masked integer arithmetic (std's `Scalar.fromBytes64` read 2 more, removed).
-k256	ReleaseFast	combblind	1	1	21b449730908f1a4	31b63b5e1ab5d793
-k256	ReleaseFast	signblind	1	11	388a5b7d8b6f4c44	9bb769bcd1b73254
-k256	ReleaseFast	ecdsablind	1	10	d9b177eb2f74b6c0	cdc0d7699f169fcf
+k256	ReleaseFast	combblind	1	1	8b9b858dd97f1b51	31b63b5e1ab5d793
+k256	ReleaseFast	signblind	1	11	2c37d37ee6d37f69	9bb769bcd1b73254
+k256	ReleaseFast	ecdsablind	1	10	7f7f149fae2ee443	cdc0d7699f169fcf
 # montint — all three dispatch sizes clean, no residual. `small` (L=4) and
 # `portable` (L=16) were DEFECT rows at 7 and 5 when the harness was added:
 # ReleaseFast lowered `condSubTop`'s masked select, and `sub`'s masked add-back,
