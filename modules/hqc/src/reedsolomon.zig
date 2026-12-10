@@ -365,6 +365,13 @@ pub fn RS(comptime p: params.Params, comptime generator: [2 * p.delta + 1]u8) ty
         /// computing the exponent directly from `gf.exp` is byte-identical
         /// and the exponent arithmetic involves only PUBLIC loop indices.
         fn computeSyndromes(syndromes: *[2 * delta]u16, cdw: *const Codeword) void {
+            if (comptime syndromes_vec) return computeSyndromesVec(syndromes, cdw);
+            computeSyndromesScalar(syndromes, cdw);
+        }
+
+        /// The one-`gf.mul`-per-term form of step 1; the oracle for
+        /// `computeSyndromesVec`.
+        fn computeSyndromesScalar(syndromes: *[2 * delta]u16, cdw: *const Codeword) void {
             for (0..2 * delta) |i| {
                 for (1..n1) |j| {
                     const alpha_ij: u8 = @intCast(gf.exp[((i + 1) * j) % gf_mul_order]);
@@ -372,6 +379,52 @@ pub fn RS(comptime p: params.Params, comptime generator: [2 * p.delta + 1]u8) ty
                 }
                 syndromes[i] ^= cdw[0];
             }
+        }
+
+        /// Whether `computeSyndromes` runs all 2·delta syndromes as lanes of
+        /// one vector (`computeSyndromesVec`) instead of one `gf.mul` each.
+        const syndromes_vec = true;
+
+        /// alpha^((i+1)·j) for j in [1, n1) (row j-1) and i in [0, 2·delta)
+        /// (lane i): the reference's `alpha_ij_pow`, transposed so one row
+        /// is one vector. Public constants.
+        const alpha_rows: [n1 - 1]@Vector(2 * delta, u16) = blk: {
+            @setEvalBranchQuota(20 * n1 * delta + 1000);
+            var t: [n1 - 1]@Vector(2 * delta, u16) = undefined;
+            for (1..n1) |j| {
+                var row: [2 * delta]u16 = undefined;
+                for (0..2 * delta) |i| row[i] = gf.exp[((i + 1) * j) % gf_mul_order];
+                t[j - 1] = row;
+            }
+            break :blk t;
+        };
+
+        /// Step 1 with the 2·delta syndromes as vector lanes (O3 step 6,
+        /// 2026-12-10; the authors' `x86_64/avx256` `compute_syndromes` runs
+        /// them 16 lanes at a time with `gf_mul_vect`). Each received symbol
+        /// cdw[j] (secret) multiplies the public row alpha^((i+1)·j)
+        /// carrylessly: bit s of cdw[j] becomes an all-ones or all-zero lane
+        /// mask that ANDs row << s, so both arms always execute. The
+        /// unreduced products (degree ≤ 14) are XOR-summed and reduced once
+        /// at the end — reduction is linear, so the sum of reductions equals
+        /// the reduction of the sum. Byte-identical to the scalar loop
+        /// (differential test). No operand-dependent branch or index.
+        fn computeSyndromesVec(syndromes: *[2 * delta]u16, cdw: *const Codeword) void {
+            const V = @Vector(2 * delta, u16);
+            var acc: V = @splat(0);
+            for (alpha_rows, 1..) |row, j| {
+                const c: u16 = cdw[j];
+                inline for (0..8) |sh| {
+                    const m: V = @splat(0 -% ((c >> sh) & 1));
+                    acc ^= (row << @splat(sh)) & m;
+                }
+            }
+            inline for (0..2) |_| {
+                const hi = acc >> @splat(8);
+                acc = (acc & @as(V, @splat(0xff))) ^ hi ^ (hi << @splat(2)) ^ (hi << @splat(3)) ^ (hi << @splat(4));
+            }
+            const out: [2 * delta]u16 = acc ^ @as(V, @splat(cdw[0]));
+            for (syndromes, out) |*sy, o| sy.* ^= o;
         }
 
         /// Step 2 (reference: `compute_elp`): constant-time
@@ -831,4 +884,27 @@ test "RS128: encode is systematic (message bytes reappear verbatim as the codewo
     for (&msg, 0..) |*b, i| b.* = @intCast(i);
     const cdw = RS128.encode(msg);
     try t.expectEqualSlices(u8, &msg, cdw[RS128.redundancy..]);
+}
+
+test "RS: vector syndromes equal the one-mul-per-term loop (every set, random and edge codewords)" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_0003);
+    const random = prng.random();
+    inline for (.{ RS128, RS192, RS256 }) |R| {
+        for (0..200) |round| {
+            var cdw: R.Codeword = undefined;
+            switch (round) {
+                0 => cdw = @splat(0),
+                1 => cdw = @splat(0xff),
+                2 => cdw = @splat(0x80),
+                else => random.bytes(&cdw),
+            }
+            var seed: [R.redundancy]u16 = undefined;
+            for (&seed) |*w| w.* = random.int(u8);
+            var want = seed;
+            var got = seed;
+            R.computeSyndromesScalar(&want, &cdw);
+            R.computeSyndromesVec(&got, &cdw);
+            try std.testing.expectEqualSlices(u16, &want, &got);
+        }
+    }
 }

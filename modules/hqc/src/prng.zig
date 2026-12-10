@@ -280,6 +280,51 @@ pub fn sampleFixedWeightBiased(
         const buff: u64 = r;
         s.* = @intCast(idx + ((buff * (n - idx)) >> 32));
     }
+    if (comptime dedup_vec) dedupSupportVec(weight, support) else dedupSupportScalar(weight, support);
+}
+
+/// Whether the reverse pass of `sampleFixedWeightBiased` compares eight
+/// support entries per step (`dedupSupportVec`) instead of one.
+const dedup_vec = true;
+
+/// The reverse pass with eight u32 lanes per compare (O3 step 6,
+/// 2026-12-10; LLVM left the scalar loop as one `cmp`+`sete` per entry).
+/// Same rule as `dedupSupportScalar`: support[i] becomes i when any
+/// support[j], j > i, equals it. The tail is padded with maxInt(u32),
+/// which no entry (< n) equals; lanes at j ≤ i are masked off, so the
+/// vector start may sit below i + 1. The verdict per i is an OR-reduced
+/// lane mask blended in, as in the scalar form; the trip counts depend
+/// only on the public `weight` and i.
+fn dedupSupportVec(comptime weight: u16, support: *[weight]u32) void {
+    const lanes = 8;
+    const V = @Vector(lanes, u32);
+    const chunks = (@as(usize, weight) + lanes - 1) / lanes;
+    var buf: [chunks * lanes]u32 = @splat(std.math.maxInt(u32));
+    @memcpy(buf[0..weight], support);
+    const ones: V = @splat(std.math.maxInt(u32));
+    const zeros: V = @splat(0);
+    const lane_ix = std.simd.iota(u32, lanes);
+    var idx: usize = weight - 1;
+    while (idx > 0) {
+        idx -= 1;
+        const cur = buf[idx];
+        const cur_v: V = @splat(cur);
+        const idx_v: V = @splat(@intCast(idx));
+        var found: V = zeros;
+        for ((idx + 1) / lanes..chunks) |c| {
+            const v: V = buf[c * lanes ..][0..lanes].*;
+            const later = @select(u32, lane_ix + @as(V, @splat(@intCast(c * lanes))) > idx_v, ones, zeros);
+            found |= @select(u32, v == cur_v, ones, zeros) & later;
+        }
+        const mask: u32 = @reduce(.Or, found);
+        buf[idx] = (@as(u32, @intCast(idx)) & mask) | (cur & ~mask);
+    }
+    @memcpy(support, buf[0..weight]);
+}
+
+/// The one-entry-per-compare reverse pass, the reference's shape; the
+/// oracle for `dedupSupportVec`.
+fn dedupSupportScalar(comptime weight: u16, support: *[weight]u32) void {
     // Reverse pass: for i from weight-2 downto 0, replace support[i] with
     // i itself if it collides with any support[j], j > i. Full scan, no
     // early exit (constant access pattern, mirrors the reference).
@@ -720,5 +765,23 @@ test "sampleFixedWeightBiased: no duplicate and in range over thousands of strea
         }
         // The check has teeth only if streams with a duplicate of the first entry were in the sample.
         try t.expect(dup_with_first > 0);
+    }
+}
+
+test "dedupSupportVec equals the scalar reverse pass (dense collisions, every weight mod 8)" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_0006);
+    const random = prng.random();
+    inline for (.{ 1, 2, 7, 8, 9, 15, 16, 17, 66, 75, 100, 114, 131, 149 }) |w| {
+        for (0..100) |_| {
+            var s: [w]u32 = undefined;
+            // A small range forces many collisions, chains included.
+            const range: u32 = @max(1, w / 3);
+            for (&s) |*x| x.* = random.uintLessThan(u32, range);
+            var want = s;
+            var got = s;
+            dedupSupportScalar(w, &want);
+            dedupSupportVec(w, &got);
+            try std.testing.expectEqualSlices(u32, &want, &got);
+        }
     }
 }
