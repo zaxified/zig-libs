@@ -204,6 +204,29 @@ fn step(scenario: []const u8, failures: *usize, name: []const u8, ok: bool, c: *
     });
 }
 
+/// `obtainWith(.replaces = cert_id)` that rides out a race inside Pebble.
+/// Pebble v2.10.1 finalizes in a goroutine: `ca.CompleteOrder` marks the order
+/// valid, and only after it returns does `db.AddOrderByIssuedSerial` record the
+/// serial (wfe/wfe.go:2263-2267). A replacement order that arrives in between
+/// is refused with `serverInternal` "could not find an order for the given
+/// certificate" (wfe.go:1695-1697) — full CI 48455504146 lost that race once.
+/// Only that refusal is retried, for up to ~5 s; anything else
+/// (including `alreadyReplaced`) still fails the step.
+fn obtainReplacing(io: std.Io, client: *acme.Client, names: []const []const u8, cert_id: []const u8) !acme.Client.Certificate {
+    var attempt: usize = 0;
+    while (true) : (attempt += 1) {
+        return client.obtainWith(names, .{ .replaces = cert_id }) catch |err| {
+            const info = client.lastProblemInfo() orelse return err;
+            if (err != error.AcmeProblem or info.kind != .server_internal or attempt >= 50 or
+                std.mem.find(u8, info.detail, "could not find an order for the given certificate") == null)
+                return err;
+            std.debug.print("lifecycle: Pebble has not recorded the serial yet, retrying ({d})\n", .{attempt + 1});
+            try io.sleep(.fromMilliseconds(100), .awake);
+            continue;
+        };
+    }
+}
+
 /// The `lifecycle` scenario; returns the number of failed steps.
 fn lifecycle(
     gpa: std.mem.Allocator,
@@ -258,7 +281,7 @@ fn lifecycle(
     }
     const cert_id = try acme.x509.ariCertId(gpa, first_der);
     defer gpa.free(cert_id);
-    var second = try client.obtainWith(names, .{ .replaces = cert_id });
+    var second = try obtainReplacing(io, &client, names, cert_id);
     defer second.deinit(gpa);
     step("lifecycle", &failures, "renewal-replaces", chainOk(gpa, second.chain_pem, root_pem, names, std.Io.Clock.real.now(io).toSeconds()), &client);
 
