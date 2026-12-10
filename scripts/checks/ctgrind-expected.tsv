@@ -557,9 +557,9 @@ montint	ReleaseFast	dyn	1	2	d7efcc8a3def5808	94e445ba261b2dab
 montint	ReleaseFast	safeprime	1	7	a14ff9eee3b4bc0b	b093cf7657492911
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
 # 2026-10-14: p256 point formulas as generated asm (point_asm.zig; pattern gains it). Counts unchanged (comb 1 = rejectIdentity in group.zig per --stacks, sign <=12); comb output re-pinned because the harness prints raw projective coordinates and the CT mixed addition is now madd-2004-hmv (another representative of the same point; sign pk+sig digest unchanged). ctap2 digests re-pinned too: stale since 9fc3c70d (root.zig fuzz test only), counts 0/0.
-p256	ReleaseFast	comb	1	1	e021afb0ed28be3c	e3c458c38b8cf4a8
-p256	ReleaseFast	sign	1	<=12	bb5eb640bbc5834b	af4baed5c5134f3f
-p256	ReleaseFast	secpt	1	1	e021afb0ed28be3c	411b7e7b1b60cb61
+p256	ReleaseFast	comb	1	1	11d6793aafa4dd5a	e3c458c38b8cf4a8
+p256	ReleaseFast	sign	1	<=12	6fc80be456de9b84	af4baed5c5134f3f
+p256	ReleaseFast	secpt	1	1	11d6793aafa4dd5a	411b7e7b1b60cb61
 # p256 ecdh (2026-11-18) — `p256.ecdh` with the secret scalar tainted, peer 3G public:
 # the variable-base windowed multiply `mulCtWindowed` (recoding, `gatherSigned`,
 # the `started` blend) and the affine conversion of the secret product. Before
@@ -571,13 +571,13 @@ p256	ReleaseFast	secpt	1	1	e021afb0ed28be3c	411b7e7b1b60cb61
 # shared secret. Mutation 2026-11-18: dropping `gatherSigned`'s match-mask
 # barrier adds 4 contexts here (group.zig `mulCtWindowed` branches, 2 secret-indexed
 # loads); see the p256 SPEC audit paragraph.
-p256	ReleaseFast	ecdh	1	3	09e0fadbd6d01089	7746c55c1426e84a
+p256	ReleaseFast	ecdh	1	3	8ae1d36b2dab210e	7746c55c1426e84a
 # 2026-12-09: on BMI2+ADX the variable-base `mul` (secpt, ecdh) runs s2n-bignum's x86-64
 # `p256_montjscalarmul` (SPEC § s2n-bignum on x86-64): counts unchanged on every row (the table selects and
 # the sign are cmovs memcheck carries through without a context). The `secpt` output pin moved (raw
 # projective limbs, another Z for the same point; `ecdh` prints the shared secret and did not move).
 # cpu=x86_64 (D): no ADX, so the module's own ladder, whose limbs are the previous pin.
-p256	ReleaseFast	secpt	1	1	e021afb0ed28be3c	0202b342b562adc1	cpu=x86_64
+p256	ReleaseFast	secpt	1	1	11d6793aafa4dd5a	0202b342b562adc1	cpu=x86_64
 # rsa 2026-10-02 — the private path moved onto montint.DynModint (reduce of c
 # mod p/q, Garner, unblinding, F3). crt 213 -> 1: the 212 were std.crypto.ff's
 # reduce (shiftIn, compare-and-subtract) and montgomeryMul over the secret
@@ -1429,7 +1429,7 @@ noise	ReleaseFast	transport	1	6	86ab0e0b5902cb24	b4443cf65f6c3849
 # comb frame, Writer witness -- none in tlsclient/src, none from ML-DSA. kex output pins (both
 # CPUs) moved with the ClientHello (ML-DSA schemes offered first). The cv row does not sign
 # with ML-DSA (std's signer, measured by no row yet; harness comment).
-tlsclient	ReleaseFast	kex	1	3	7715ec9f3f51f162	f8f35ced2b3dfa6f
+tlsclient	ReleaseFast	kex	1	3	44a88559180c26ac	f8f35ced2b3dfa6f
 # 2026-10-13 (S2 R6) — cv 18 -> 32: the harness also signs a TLS 1.2
 # handshake-messages digest (`.digest` input) with the P-256 and P-384 keys
 # under ECDSA+SHA384. The 14 new contexts are std's Ecdsa(P256, Sha384)
@@ -2535,7 +2535,7 @@ ct25519	ReleaseFast	x25519	1	1	f3648fece5a6a4c9	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
 hpke	ReleaseFast	xwing_decap	1	1	bfd69803acd20391	a1bdb379c24261c4	cpu=x86_64
-tlsclient	ReleaseFast	kex	1	5	7715ec9f3f51f162	d66180e191a6dbb9	cpu=x86_64 control=1 trap=1
+tlsclient	ReleaseFast	kex	1	5	44a88559180c26ac	d66180e191a6dbb9	cpu=x86_64 control=1 trap=1
 tlsclient	ReleaseFast	cv	1	33	3e3575934d3b327e	a92e71f50313cf2b	cpu=x86_64
 tlsserver	ReleaseFast	hs	1	22	7b0694c728e759a0	18b712e147be54c3	cpu=x86_64
 tlsserver	ReleaseFast	ech	1	442	7b0694c728e759a0	c257fcbb1b68d8df	cpu=x86_64
@@ -2687,9 +2687,9 @@ olm	ReleaseFast	import	1	26	e958555f31383114	0f077aff30bc5272
 # stored signed-prekey signature (wNAF digits, table loads, small-order test, verdict) 30, plus std
 # curve25519.zig:119 (fromEdwards25519 of the public key just derived, x3dh.zig:672) 1: public keys and signatures,
 # tainted only because the harness derives them from the tainted seed.
-omemo	ReleaseFast	session	1	41	a395739c76e7134f	d43a69b6d8879432
-omemo	ReleaseFast	device	1	11	a395739c76e7134f	c1951299a7d78e2d
-omemo	ReleaseFast	codec	1	43	a395739c76e7134f	dd265277c8522b86
+omemo	ReleaseFast	session	1	41	69e51953e4fba015	d43a69b6d8879432
+omemo	ReleaseFast	device	1	11	69e51953e4fba015	c1951299a7d78e2d
+omemo	ReleaseFast	codec	1	43	69e51953e4fba015	dd265277c8522b86
 # olm, omemo — portable lane (CTGRIND_CPU=x86_64, 2026-12-06). Attributed context by context against the native
 # --stacks run of the same rows (legend above); nothing is a branch of these modules' own on a key:
 #   A1  std soft AES (no AES-NI): `Use of uninitialised value` loads at a tainted index in std's soft.zig, reached
@@ -2720,9 +2720,15 @@ omemo	ReleaseFast	codec	1	43	a395739c76e7134f	dd265277c8522b86
 #       free of doubleratchet `open` (std Allocator.zig:320, FixedBufferAllocator.zig:69/125, memcpy.zig size classes) x17.
 # control 0 -> 26 (20 in-file + 6 printHex): exactly the A2 group above, in the run with nothing tainted; the cause of the
 # rise (no declassified-run report before) was not traced with --track-origins. codec 9 has no control/trap run.
-olm	ReleaseFast	session	1	29	84fa0e7dfc15883c	8e0496527822e539	cpu=x86_64 control=26 trap=104
+olm	ReleaseFast	session	1	28	84fa0e7dfc15883c	8e0496527822e539	cpu=x86_64 control=25 trap=104
 olm	ReleaseFast	account	1	2	84fa0e7dfc15883c	1bcae6c72a3d33b1	cpu=x86_64
 olm	ReleaseFast	codec	1	9	84fa0e7dfc15883c	74c3f229b0650187	cpu=x86_64
+# 2026-12-10 (wave 15, main agent): portable olm session 29 -> 28 and its untainted control 26 -> 25: the control (nothing
+# tainted) lost the same one context, so it is the harness shape (a fourth target), not a secret. New row import (portable) 29 =
+# the native 26 with the std `mem.eql` byte loop out of line: the four stored-vs-derived public key verdicts (legacy.zig:316/327/
+# 333/340) and the duplicate-public-key refusal (assemble:115) each also report in eqlBytes (std/mem.zig:890) +4 (public values,
+# public verdicts); the public plaintext length through alloc/copy/free 12 -> 11 (memcpy size classes) -1.
+olm	ReleaseFast	import	1	29	e958555f31383114	0f077aff30bc5272	cpu=x86_64
 # 2026-12-08 (aesct adoption in the AES family, wave 2b): omemo portable in-file session 163 -> 41, codec 97 -> 45, device 14
 # unchanged; session control 0 -> 38, trap total 227 -> 161. A1 is gone (0 soft.zig frames); session equals the native row (41).
 # Per --stacks, session 41 (+ 8 printHex witness) =
@@ -2739,6 +2745,6 @@ olm	ReleaseFast	codec	1	9	84fa0e7dfc15883c	74c3f229b0650187	cpu=x86_64
 # codec 45 = the std Ed25519/X25519 internals over PUBLIC points only, as native 43 + 2: verifyTailStd through ct25519
 # verifyEd25519Dalek (Edwards25519.add / mulDoubleBasePublic / slide / fromBytes, ct25519 root.zig:1904-1939) 34, Device
 # keygen / x3dh Identity.fromSeedBody + verifyPreKey conversions, ladder x5 (device.zig:477/530, x3dh.zig:343, ratchet.zig:1309).
-omemo	ReleaseFast	session	1	41	a395739c76e7134f	d43a69b6d8879432	cpu=x86_64 control=38 trap=161
-omemo	ReleaseFast	device	1	14	a395739c76e7134f	c1951299a7d78e2d	cpu=x86_64
-omemo	ReleaseFast	codec	1	45	a395739c76e7134f	dd265277c8522b86	cpu=x86_64
+omemo	ReleaseFast	session	1	41	69e51953e4fba015	d43a69b6d8879432	cpu=x86_64 control=38 trap=161
+omemo	ReleaseFast	device	1	14	69e51953e4fba015	c1951299a7d78e2d	cpu=x86_64
+omemo	ReleaseFast	codec	1	45	69e51953e4fba015	dd265277c8522b86	cpu=x86_64
