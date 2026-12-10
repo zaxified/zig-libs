@@ -96,7 +96,7 @@ const Prime = struct {
     chain: Chain = .auto,
     ver: ?@TypeOf(@as(Client.ClientSession, .{}).verification) = null,
 
-    const Chain = enum { auto, selfsigned, leaf_only, none };
+    const Chain = enum { auto, selfsigned, leaf_only, none, pq_selfsigned, pq_expired, pq_forged };
 };
 
 fn prime(cache: *Client.SessionCache, p: Prime) *Client.ClientSession {
@@ -115,8 +115,12 @@ fn prime(cache: *Client.SessionCache, p: Prime) *Client.ClientSession {
     {
         var b1: [4096]u8 = undefined;
         var b2: [4096]u8 = undefined;
+        var b3: [8192]u8 = undefined;
         switch (p.chain) {
             .auto => {},
+            .pq_selfsigned => _ = e.setChain(&.{pemToDer(@embedFile("testdata/pq-selfsigned.pem"), &b3) catch unreachable}),
+            .pq_expired => _ = e.setChain(&.{pemToDer(@embedFile("testdata/pq-selfsigned-expired.pem"), &b3) catch unreachable}),
+            .pq_forged => _ = e.setChain(&.{pemToDer(@embedFile("testdata/pq-selfsigned-forged.pem"), &b3) catch unreachable}),
             .selfsigned => _ = e.setChain(&.{pemToDer(@embedFile("testdata/selfsigned.pem"), &b1) catch unreachable}),
             .leaf_only => _ = e.setChain(&.{pemToDer(@embedFile("testdata/leaf.pem"), &b2) catch unreachable}),
             .none => e.chain_count = 0,
@@ -922,6 +926,29 @@ test "offer under .self_signed: the kept leaf must verify against itself, within
     };
     for (cases) |c| {
         _ = prime(&cache, c.p);
+        const r = run("", .{ .cache = &cache, .self_signed = true, .now_s = c.now_s });
+        try testing.expectEqual(error.TlsConnectionTruncated, r.err.?);
+        const ext = findExt(r.out[5..], hello.ext_session_ticket).?;
+        try testing.expectEqual(c.offered, ext.len != 0);
+        _ = cache.drop(good_host);
+    }
+}
+
+test "offer under .self_signed (2026-12-10): a kept ML-DSA leaf std cannot read is verified by x509, not refused for being unreadable" {
+    var storage: [2]Client.ClientSession = undefined;
+    var cache = newCache(&storage);
+    defer cache.deinit();
+    // 2027-01-15: inside pq-selfsigned.pem's window (from 2026-12-09), past pq-selfsigned-expired.pem's (2020-01-01).
+    const now_pq: i64 = 1_800_000_000;
+    const Case = struct { chain: Prime.Chain, now_s: i64, offered: bool };
+    const cases = [_]Case{
+        .{ .chain = .pq_selfsigned, .now_s = now_pq, .offered = true },
+        .{ .chain = .pq_selfsigned, .now_s = now_fixture, .offered = false }, // not yet valid
+        .{ .chain = .pq_expired, .now_s = now_pq, .offered = false },
+        .{ .chain = .pq_forged, .now_s = now_pq, .offered = false }, // signed by another key
+    };
+    for (cases) |c| {
+        _ = prime(&cache, .{ .key = good_host, .chain = c.chain, .ver = .self_signed });
         const r = run("", .{ .cache = &cache, .self_signed = true, .now_s = c.now_s });
         try testing.expectEqual(error.TlsConnectionTruncated, r.err.?);
         const ext = findExt(r.out[5..], hello.ext_session_ticket).?;
