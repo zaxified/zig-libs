@@ -71,6 +71,7 @@ test {
     _ = stanza;
     _ = sce;
     _ = @import("stanza_test.zig");
+    _ = @import("stanza_delta_test.zig");
     _ = @import("omemo_test.zig");
     _ = @import("interop_test.zig");
     _ = @import("fuzz_test.zig");
