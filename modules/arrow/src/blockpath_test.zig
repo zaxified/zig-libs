@@ -5,7 +5,7 @@
 //! reader copies a chunk's bitmap, fixed-width values and null-free text the same way
 //! (`stream.writeRange`, `Reader.validity` / `raw` / `text`). Both must give exactly what
 //! the cell-by-cell paths give: here every frame is written and read both ways
-//! (`stream.test_force_cells`) and the bytes and frames compared, over random frames
+//! (`stream.test_hooks.force_cells`) and the bytes and frames compared, over random frames
 //! that include hand-built columns the block paths must hand back (short storage, a
 //! short bitmap, a null text cell holding bytes, offsets that run backwards).
 
@@ -191,10 +191,10 @@ fn expectSameFrames(want: df.Frame, got: df.Frame) !void {
 }
 
 fn both(comptime f: anytype, args: anytype) ![2]@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?).error_union.payload {
-    defer stream.test_force_cells = false;
-    stream.test_force_cells = false;
+    defer stream.test_hooks.force_cells = false;
+    stream.test_hooks.force_cells = false;
     const blocks = try @call(.auto, f, args);
-    stream.test_force_cells = true;
+    stream.test_hooks.force_cells = true;
     const cells = try @call(.auto, f, args);
     return .{ blocks, cells };
 }
@@ -263,8 +263,8 @@ test "block paths: written bytes and read frames equal the cell paths', random f
     var prng = std.Random.DefaultPrng.init(0x0a77_0b10);
     const r = prng.random();
     const gpa = testing.allocator;
-    stream.test_head_moves = 0;
-    defer testing.expectEqual(@as(usize, 0), stream.test_head_moves) catch @panic("a batch body was moved");
+    stream.test_hooks.head_moves = 0;
+    defer testing.expectEqual(@as(usize, 0), stream.test_hooks.head_moves) catch @panic("a batch body was moved");
     for (0..60) |round| {
         var arena_state = std.heap.ArenaAllocator.init(gpa);
         defer arena_state.deinit();
@@ -293,13 +293,13 @@ test "block paths: written bytes and read frames equal the cell paths', random f
         const got = try both(stream.readStream, .{ a, s[0], stream.ReadOptions{} });
         try expectSameFrames(got[1], got[0]);
         try expectSameFrames(got[1], try readStreamed(a, s[0]));
-        stream.test_force_cells = true;
-        defer stream.test_force_cells = false;
+        stream.test_hooks.force_cells = true;
+        defer stream.test_hooks.force_cells = false;
         const again0 = try stream.writeStream(gpa, got[0], .{});
         defer gpa.free(again0);
         const again1 = try stream.writeStream(gpa, got[1], .{});
         defer gpa.free(again1);
-        stream.test_force_cells = false;
+        stream.test_hooks.force_cells = false;
         try testing.expectEqualSlices(u8, again1, again0);
 
         // `StreamWriter` (declared types, batch by batch) over the flat columns.
@@ -316,7 +316,7 @@ test "block paths: every column kind's batch head is sized before its body, whic
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const f = try st.sampleFrame(arena_state.allocator());
-    stream.test_head_moves = 0;
+    stream.test_hooks.head_moves = 0;
     for ([_]usize{ 0, 1, 2, 3, 5 }) |per| {
         const opts: stream.WriteOptions = .{ .rows_per_batch = per };
         const s = try both(stream.writeStream, .{ gpa, f, opts });
@@ -340,7 +340,7 @@ test "block paths: every column kind's batch head is sized before its body, whic
     const nl = try both(stream.writeStream, .{ gpa, df.Frame{ .columns = &lcols, .data = &ldata, .len = 3 }, stream.WriteOptions{} });
     defer for (nl) |b| gpa.free(b);
     try testing.expectEqualSlices(u8, nl[1], nl[0]);
-    try testing.expectEqual(@as(usize, 0), stream.test_head_moves);
+    try testing.expectEqual(@as(usize, 0), stream.test_hooks.head_moves);
 }
 
 test "block paths: a mispredicted batch head moves the body and the bytes stay the cell paths'" {
@@ -348,10 +348,10 @@ test "block paths: a mispredicted batch head moves the body and the bytes stay t
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const f = try st.sampleFrame(arena_state.allocator());
-    defer stream.test_guess_skew = 0;
+    defer stream.test_hooks.guess_skew = 0;
     for ([_]isize{ -8, 8, 64 }) |skew| {
-        stream.test_guess_skew = skew;
-        stream.test_head_moves = 0;
+        stream.test_hooks.guess_skew = skew;
+        stream.test_hooks.head_moves = 0;
         const s = try both(stream.writeStream, .{ gpa, f, stream.WriteOptions{ .rows_per_batch = 2 } });
         defer for (s) |b| gpa.free(b);
         try testing.expectEqualSlices(u8, s[1], s[0]);
@@ -359,7 +359,7 @@ test "block paths: a mispredicted batch head moves the body and the bytes stay t
         defer for (fl) |b| gpa.free(b);
         try testing.expectEqualSlices(u8, fl[1], fl[0]);
         // Three dictionary batches and three record batches per write, both writes.
-        try testing.expectEqual(@as(usize, 12), stream.test_head_moves);
+        try testing.expectEqual(@as(usize, 12), stream.test_hooks.head_moves);
     }
 }
 
@@ -415,7 +415,7 @@ test "block paths: a code point split between two Utf8 cells is refused both way
     const cols = [_]Column{.{ .name = "t", .type = .text }};
     const data = [_]ColumnData{.{ .text = .{ .offsets = &.{ 0, 2, 5 }, .bytes = "a\xc3\xa9xb" } }};
     for ([_]bool{ false, true }) |force| {
-        stream.test_force_cells = force;
+        stream.test_hooks.force_cells = force;
         try testing.expectError(error.InvalidUtf8, stream.writeStream(gpa, .{ .columns = &cols, .data = &data, .len = 2 }, .{}));
     }
 }
@@ -437,7 +437,7 @@ test "block paths: Utf8 offsets that run backwards are Malformed both ways" {
 
 test "block paths: the LargeUtf8 threshold counts exactly the non-null cells' bytes" {
     const gpa = testing.allocator;
-    defer stream.test_force_cells = false;
+    defer stream.test_hooks.force_cells = false;
     const Case = struct { col: df.TextColumn, sum: u64 };
     const one_null = [_]u64{~@as(u64, 2)};
     const cases = [_]Case{
@@ -487,11 +487,11 @@ fn readBoth(a: Allocator, bytes: []const u8) ![2]df.Frame {
     return both(stream.readStream, .{ a, bytes, stream.ReadOptions{} });
 }
 
-/// The block paths with every column copy streamed (`stream.test_stream_min = 0`; on a
+/// The block paths with every column copy streamed (`stream.test_hooks.stream_min = 0`; on a
 /// target without streaming stores the ordinary block paths again).
 fn readStreamed(a: Allocator, bytes: []const u8) !df.Frame {
-    stream.test_stream_min = 0;
-    defer stream.test_stream_min = null;
+    stream.test_hooks.stream_min = 0;
+    defer stream.test_hooks.stream_min = null;
     return stream.readStream(a, bytes, .{});
 }
 
@@ -499,8 +499,8 @@ fn readStreamed(a: Allocator, bytes: []const u8) !df.Frame {
 const Mode = enum { blocks, streamed, cells };
 
 fn setMode(m: Mode) void {
-    stream.test_force_cells = m == .cells;
-    stream.test_stream_min = if (m == .streamed) 0 else null;
+    stream.test_hooks.force_cells = m == .cells;
+    stream.test_hooks.stream_min = if (m == .streamed) 0 else null;
 }
 
 fn resetMode() void {
@@ -582,12 +582,12 @@ test "block paths: a byte past 0x7f in a long Utf8 run is checked (writing and r
     @memset(&bad, 'a');
     bad[3] = 0xff;
     const wdata = [_]ColumnData{.{ .text = .{ .offsets = &.{ 0, 70 }, .bytes = &bad } }};
-    defer stream.test_force_cells = false;
+    defer stream.test_hooks.force_cells = false;
     for ([_]bool{ false, true }) |force| {
-        stream.test_force_cells = force;
+        stream.test_hooks.force_cells = force;
         try testing.expectError(error.InvalidUtf8, stream.writeStream(gpa, .{ .columns = &cols, .data = &wdata, .len = 1 }, .{}));
     }
-    stream.test_force_cells = false;
+    stream.test_hooks.force_cells = false;
     const good: [70]u8 = @splat('a');
     const rdata = [_]ColumnData{.{ .text = .{ .offsets = &.{ 0, 70 }, .bytes = &good } }};
     const bytes = try stream.writeStream(gpa, .{ .columns = &cols, .data = &rdata, .len = 1 }, .{});

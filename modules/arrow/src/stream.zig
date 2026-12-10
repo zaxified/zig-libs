@@ -410,7 +410,7 @@ const Writer = struct {
             @memset(locs, .{ .offset = 0, .length = 0 });
             // A body of length 0 drops the field from the table: guess a non-empty one.
             const len = ipc.headLen((try w.batchMeta(sel.len, nodes, locs, null, 8, dict_id, delta)).len);
-            if (@import("builtin").is_test) break :blk @as(usize, @intCast(@as(isize, @intCast(len)) + test_guess_skew));
+            if (@import("builtin").is_test) break :blk @as(usize, @intCast(@as(isize, @intCast(len)) + test_hooks.guess_skew));
             break :blk len;
         };
         try out.ensureUnusedCapacity(w.gpa, guess);
@@ -432,7 +432,7 @@ const Writer = struct {
         const meta = try w.batchMeta(sel.len, bo.nodes.items, bo.body.locs.items, null, @intCast(body_len), dict_id, delta);
         const head = ipc.headLen(meta.len);
         if (head != guess) {
-            if (@import("builtin").is_test) test_head_moves += 1;
+            if (@import("builtin").is_test) test_hooks.head_moves += 1;
             // Only an empty body (its length field left out) gets here, or a miscount in
             // `LayoutCounts`, which then costs a copy rather than a corrupt message.
             if (head > guess) {
@@ -872,22 +872,27 @@ fn lessText(_: void, x: []const u8, y: []const u8) bool {
 
 const native_endian = @import("builtin").cpu.arch.endian();
 
-/// Tests only (`blockpath_test.zig`): take the cell-by-cell writer and row-by-row reader
-/// even where a block copy applies, so the two can be compared byte for byte. Outside
-/// tests `blockPaths` is comptime true and the flag is never read.
-pub var test_force_cells = false;
-
-/// Tests only: how often `emitDirect` had to move a body because the message head came
-/// out longer or shorter than `LayoutCounts` predicted.
-pub var test_head_moves: usize = 0;
-
-/// Tests only: added to `emitDirect`'s predicted head length (a multiple of 8, at least
-/// -8), so the move a misprediction costs can be compared with the cell paths' bytes.
-pub var test_guess_skew: isize = 0;
+/// Tests only (`blockpath_test.zig`). An empty struct outside tests: a `pub var` at file
+/// level is a runtime value a consumer's reference walk cannot read at comptime
+/// (`check-testonly`, red full lane 2026-12-10).
+pub const test_hooks = if (@import("builtin").is_test) struct {
+    /// Take the cell-by-cell writer and row-by-row reader even where a block copy
+    /// applies, so the two can be compared byte for byte.
+    pub var force_cells = false;
+    /// How often `emitDirect` had to move a body because the message head came out
+    /// longer or shorter than `LayoutCounts` predicted.
+    pub var head_moves: usize = 0;
+    /// Added to `emitDirect`'s predicted head length (a multiple of 8, at least -8), so
+    /// the move a misprediction costs can be compared with the cell paths' bytes.
+    pub var guess_skew: isize = 0;
+    /// Replaces `stream_min_body` (0: every read streams its copies), so the streaming
+    /// stores are compared with the cell paths like the ordinary ones.
+    pub var stream_min: ?u64 = null;
+} else struct {};
 
 inline fn blockPaths() bool {
     if (comptime !@import("builtin").is_test) return native_endian == .little;
-    return native_endian == .little and !test_force_cells;
+    return native_endian == .little and !test_hooks.force_cells;
 }
 
 /// A read whose record-batch bodies add up to at least this many bytes stores its column
@@ -899,13 +904,9 @@ inline fn blockPaths() bool {
 /// no per-CPU dispatch.
 const stream_min_body: u64 = 4 << 20;
 
-/// Tests only: replaces `stream_min_body` (0: every read streams its copies), so the
-/// streaming stores are compared with the cell paths like the ordinary ones.
-pub var test_stream_min: ?u64 = null;
-
 fn streamStores(body: u64) bool {
     if (comptime @import("builtin").cpu.arch != .x86_64) return false;
-    const min = if (comptime @import("builtin").is_test) test_stream_min orelse stream_min_body else stream_min_body;
+    const min = if (comptime @import("builtin").is_test) test_hooks.stream_min orelse stream_min_body else stream_min_body;
     return body >= min;
 }
 
@@ -932,10 +933,10 @@ fn mappedAlready(buf: []const u8) bool {
 pub const test_mapped_already = mappedAlready;
 
 /// Whether this frame's copy into `buf` streams: a streaming read (`stream`) into pages
-/// already mapped. Tests that set `test_stream_min` stream whatever the pages.
+/// already mapped. Tests that set `test_hooks.stream_min` stream whatever the pages.
 fn streamInto(stream: bool, buf: []const u8) bool {
     if (!stream) return false;
-    if (comptime @import("builtin").is_test) if (test_stream_min != null) return true;
+    if (comptime @import("builtin").is_test) if (test_hooks.stream_min != null) return true;
     return mappedAlready(buf);
 }
 

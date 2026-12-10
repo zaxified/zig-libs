@@ -427,7 +427,7 @@ reads one batch on its own.
   `rebaseOffsets`, `zeroUnset`, `copyAscii`, `ipc.BodyBuilder.addSlot`): 56 mutants, 48 killed, 7 equivalent (a trailing
   `none` the run check rejects anyway; four capacity hints and a skip of full bitmap bytes, cost-only; `zeroUnset`'s
   lower bound and empty-range guard, unreachable), 1 unobservable (the Utf8 2 GiB cap, needs a > 2 GiB batch), 0 open.
-  New tests in `src/blockpath_test.zig`: random frames written and read both ways (`test_force_cells`) and compared
+  New tests in `src/blockpath_test.zig`: random frames written and read both ways (`test_hooks.force_cells`) and compared
   byte for byte and storage for storage, with hand-built short storage, short bitmaps, a null cell holding bytes,
   backward offsets, `.nulls` under a declared type; the LargeUtf8 threshold counted exactly; values and bytes under
   nulls in a stream not carried into the frame; a code point split between two cells and a decreasing offset refused
@@ -436,8 +436,8 @@ reads one batch on its own.
   `ipc.headLen` / `putHead` / `writeMessage`, `ipc.BodyBuilder.base` in `addSlot` / `addEmpty`): 24 mutants, 23 killed,
   1 equivalent (`emitDirect`'s errdefer that drops a half-written message: every caller discards the output on an
   error), 0 open. New tests in `src/blockpath_test.zig`: every column kind of `sampleFrame` plus an Arrow Null child,
-  written by `writeStream`, `writeFile` and `StreamWriter` both ways, with no body moved (`test_head_moves`); a
-  mispredicted head (`test_guess_skew` -8, +8, +64) moves the body and the bytes stay the cell paths'; a refused
+  written by `writeStream`, `writeFile` and `StreamWriter` both ways, with no body moved (`test_hooks.head_moves`); a
+  mispredicted head (`test_hooks.guess_skew` -8, +8, +64) moves the body and the bytes stay the cell paths'; a refused
   batch leaves the `StreamWriter`'s next message whole.
 - **Delta mutation 2026-12-10, streaming stores** (`streamStores`, `mappedAlready`, `streamInto`, `streamStore` /
   `streamFence` callers, `streamCopyAscii`, the streamed branch of `rebaseOffsets`, the body sum in `Reader.frame`):
@@ -446,7 +446,7 @@ reads one batch on its own.
   next check reads as not mapped anyway), 2 unobservable (each `sfence`: it would need another thread taking the frame
   through a plain, non-locked release store while the `movnti` stores are still in flight), 0 open. New tests in
   `src/blockpath_test.zig`: the differential test and the error cases read a third way with every copy streamed
-  (`test_stream_min = 0`); a bad byte at every position of a Utf8 run after leading cells of 0..7 bytes (the unaligned
+  (`test_hooks.stream_min = 0`); a bad byte at every position of a Utf8 run after leading cells of 0..7 bytes (the unaligned
   head, the streamed middle, the tail); `mappedAlready` on raw `mmap` pages, each of the three sampled pages deciding.
 - **Delta mutation 2026-11-25:** 51 mutants, 45 killed (one as a hang), 6 equivalent (`swapBuf` / `swapField` guards
   `checkBatch` makes unreachable; two operands that are themselves checked panics; `padded` is a multiple of 8 and
