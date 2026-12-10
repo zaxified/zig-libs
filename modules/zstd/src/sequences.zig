@@ -19,6 +19,9 @@ const hist = @import("hist.zig");
 pub const Error = error{ DstSizeTooSmall, Generic };
 
 pub const min_match = 3;
+/// Bytes the literal buffer keeps past a block's literals: `block_asm`'s
+/// literal copy writes up to 31 past a run (libzstd's `WILDCOPY_OVERLENGTH`).
+pub const lit_slack = 32;
 pub const rep_num = 3;
 pub const max_ll = 35;
 pub const max_ml = 52;
@@ -73,7 +76,8 @@ pub const of_default_norm = [default_max_off + 1]i16{
 };
 pub const of_default_norm_log = 5;
 
-pub const SeqDef = struct {
+/// `extern`: `block_asm` writes it by field offset (0, 4, 6).
+pub const SeqDef = extern struct {
     /// offset + rep_num, or repcode 1..3
     off_base: u32,
     lit_length: u16,

@@ -496,9 +496,11 @@ test "stable buffers leave the stream's own out of the workspace, as estimated" 
         try std.testing.expectEqual(try zstd.estimateStreamSize(opts), sizes[i]);
     }
     // the input buffer holds the window (the pledged 300 000 bytes) and a
-    // block; the output buffer a compressed block
-    try std.testing.expect(sizes[0] - sizes[1] >= 300_000 + (1 << 17));
-    try std.testing.expect(sizes[0] - sizes[2] >= 1 << 17);
+    // block; the output buffer a compressed block. Each total is rounded up
+    // to `workspace_alignment`, so a difference can come out that much short.
+    const slack = @import("frame.zig").workspace_alignment;
+    try std.testing.expect(sizes[0] - sizes[1] + slack >= 300_000 + (1 << 17));
+    try std.testing.expect(sizes[0] - sizes[2] + slack >= 1 << 17);
     try std.testing.expect(sizes[3] < sizes[1] and sizes[3] < sizes[2]);
 }
 

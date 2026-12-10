@@ -678,7 +678,9 @@ const Layout = struct {
         }
         l.seqs = place(&off, sequences.SeqDef, l.max_n_seq, @alignOf(sequences.SeqDef));
         l.codes = place(&off, u8, 3 * l.max_n_seq, 1);
-        l.lits = place(&off, u8, block_size_max, 1);
+        // + `lit_slack`: `block_asm` copies literals 16/32 bytes at a time,
+        // writing up to 31 bytes past the run (libzstd: WILDCOPY_OVERLENGTH)
+        l.lits = place(&off, u8, block_size_max + sequences.lit_slack, 1);
         // one window plus one block in, one compressed block out -- unless
         // the caller's buffers stand in (`stable_in_buffer`, `stable_out_buffer`)
         if (buffered and !opts.advanced.stable_in_buffer) {

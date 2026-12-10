@@ -18,6 +18,8 @@ const sequences = @import("sequences.zig");
 const lazy = @import("lazy.zig");
 const opt = @import("opt.zig");
 const ldm = @import("ldm.zig");
+const block_asm = @import("block_asm.zig");
+const builtin = @import("builtin");
 const SeqStore = sequences.SeqStore;
 
 /// `ZSTD_WINDOW_START_INDEX`.
@@ -825,7 +827,54 @@ fn fastBlock(ms: *MatchState, ss: *SeqStore, rep: *[3]u32, istart: u32, src_size
         }
     }
 
-    outer: while (true) {
+    // The whole loop in assembly where it is built (`block_asm`): it needs
+    // a valid first repcode, so a block that invalidated it takes the Zig
+    // loop below, which computes the same sequences.
+    const use_asm = block_asm.supported and asm_toggle.on and rep_offset1 != 0;
+    if (use_asm) {
+        const seq0 = @intFromPtr(ss.seqs.ptr);
+        var c: block_asm.FastCtx = .{
+            .prime = switch (mls) {
+                5 => prime5 << 24,
+                6 => prime6 << 16,
+                7 => prime7 << 8,
+                8 => prime8,
+                else => @as(u64, prime4) << 32,
+            },
+            .step_size = step_size,
+            .step = undefined,
+            .lim = undefined,
+            .next_step = undefined,
+            .anchor = w.addr +% anchor,
+            .iend = w.addr +% iend,
+            .ilimit = w.addr +% ilimit,
+            .prefix_start = w.addr +% prefix_start,
+            .lit_limit_w = w.addr +% (iend -| sequences.lit_slack),
+            .lit = @intFromPtr(ss.lits.ptr) + ss.n_lit,
+            .seq = seq0 + ss.n_seq * @sizeOf(sequences.SeqDef),
+            .rep1 = rep_offset1,
+            .rep2 = rep_offset2,
+            .llt = @backingInt(ss.long_length_type),
+            .llpos = seq0 + @as(usize, ss.long_length_pos) * @sizeOf(sequences.SeqDef),
+            .ip0 = w.addr +% ip0,
+            .hash_table = @intFromPtr(hash_table.ptr),
+            .base = w.addr,
+            .prefix_start_index = prefix_start_index,
+            .shift = 64 - hlog,
+            .dummy = block_asm.dummyAddr(),
+            .cur0 = undefined,
+        };
+        block_asm.fastBlock(&c);
+        anchor = c.anchor -% w.addr;
+        rep_offset1 = @intCast(c.rep1);
+        rep_offset2 = @intCast(c.rep2);
+        ss.n_lit = c.lit - @intFromPtr(ss.lits.ptr);
+        ss.n_seq = (c.seq - seq0) / @sizeOf(sequences.SeqDef);
+        ss.long_length_type = @fromBackingInt(@intCast(c.llt));
+        ss.long_length_pos = @intCast((c.llpos - seq0) / @sizeOf(sequences.SeqDef));
+    }
+
+    outer: while (!use_asm) {
         // _start
         step = step_size;
         next_step = ip0 + step_incr;
@@ -938,6 +987,24 @@ fn fastBlock(ms: *MatchState, ss: *SeqStore, rep: *[3]u32, istart: u32, src_size
     return iend - anchor;
 }
 
+/// Tests switch `block_asm` off to compare it with the Zig loops.
+const asm_toggle = if (builtin.is_test) struct {
+    var on: bool = true;
+} else struct {
+    const on: bool = true;
+};
+/// Void outside tests (a `@compileError` body would trip the gates that
+/// reference every public declaration).
+pub const setBlockAsmForTest = if (builtin.is_test) setBlockAsm else {};
+fn setBlockAsm(on: bool) void {
+    asm_toggle.on = on;
+}
+pub const block_asm_supported = block_asm.supported;
+pub const blockAsmEntriesForTest = if (builtin.is_test) blockAsmEntries else {};
+fn blockAsmEntries() [2]usize {
+    return .{ block_asm.entries.fast, block_asm.entries.dfast };
+}
+
 /// `ZSTD_compressBlock_doubleFast_noDict_generic`.
 fn dfastBlock(ms: *MatchState, ss: *SeqStore, rep: *[3]u32, istart: u32, src_size: u32, comptime mls: u32) usize {
     const w: Base = .of(ms);
@@ -989,7 +1056,54 @@ fn dfastBlock(ms: *MatchState, ss: *SeqStore, rep: *[3]u32, istart: u32, src_siz
         }
     }
 
-    outer: while (true) {
+    // The whole loop in assembly where it is built, as in `fastBlock`.
+    const use_asm = block_asm.supported and asm_toggle.on and offset_1 != 0;
+    if (use_asm) {
+        const seq0 = @intFromPtr(ss.seqs.ptr);
+        var c: block_asm.DfastCtx = .{
+            .prime_s = switch (mls) {
+                5 => prime5 << 24,
+                6 => prime6 << 16,
+                7 => prime7 << 8,
+                8 => prime8,
+                else => @as(u64, prime4) << 32,
+            },
+            .prime_l = prime8,
+            .shift_s = 64 - h_bits_s,
+            .shift_l = 64 - h_bits_l,
+            .low = prefix_lowest_index,
+            .rep_disp = 1 -% @as(usize, offset_1),
+            .step = undefined,
+            .lim = undefined,
+            .next_step = undefined,
+            .anchor = w.addr +% anchor,
+            .iend = w.addr +% iend,
+            .ilimit = w.addr +% ilimit,
+            .prefix_lowest = w.addr +% prefix_lowest,
+            .lit_limit_w = w.addr +% (iend -| sequences.lit_slack),
+            .lit = @intFromPtr(ss.lits.ptr) + ss.n_lit,
+            .seq = seq0 + ss.n_seq * @sizeOf(sequences.SeqDef),
+            .off1 = offset_1,
+            .off2 = offset_2,
+            .llt = @backingInt(ss.long_length_type),
+            .llpos = seq0 + @as(usize, ss.long_length_pos) * @sizeOf(sequences.SeqDef),
+            .curr_pos = undefined,
+            .ip = w.addr +% ip,
+            .hash_long = @intFromPtr(hash_long.ptr),
+            .hash_small = @intFromPtr(hash_small.ptr),
+            .base = w.addr,
+        };
+        block_asm.dfastBlock(&c);
+        anchor = c.anchor -% w.addr;
+        offset_1 = @intCast(c.off1);
+        offset_2 = @intCast(c.off2);
+        ss.n_lit = c.lit - @intFromPtr(ss.lits.ptr);
+        ss.n_seq = (c.seq - seq0) / @sizeOf(sequences.SeqDef);
+        ss.long_length_type = @fromBackingInt(@intCast(c.llt));
+        ss.long_length_pos = @intCast((c.llpos - seq0) / @sizeOf(sequences.SeqDef));
+    }
+
+    outer: while (!use_asm) {
         step = 1;
         next_step = ip + step_incr;
         ip1 = ip + step;

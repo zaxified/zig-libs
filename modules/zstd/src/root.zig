@@ -755,6 +755,7 @@ test {
     _ = @import("dctx_test.zig");
     _ = @import("copy_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("block_asm_test.zig");
     _ = @import("dict_builder.zig");
     _ = @import("zdict.zig");
     _ = @import("dict_golden_test.zig");
