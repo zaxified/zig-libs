@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 //! The whole public surface of `indicators` (every batch function, every
-//! `Lookback`, every streaming type, 237 TA-Lib functions and 36 more) under hostile inputs: NaN,
+//! `Lookback`, every streaming type, 237 TA-Lib functions and 37 more) under hostile inputs: NaN,
 //! +-inf, huge, denormal and -0 values, lengths 0 .. 600, every parameter at and
 //! beyond its range (0, 1, 100000, 100001, 2^30, usize max, signed -1, NaN
 //! floats), slice lengths that disagree, output slices too short or too long,
@@ -26,7 +26,7 @@
 //! parameters, so the harness body is not generic over the choice source.
 //!
 //! `INDICATORS_FUZZ=<runs>[,<seed>]` runs the deterministic driver (and prints
-//! `RF` lines: per function runs / batch ok / f32 ok / stream passes); 273 x 6
+//! `RF` lines: per function runs / batch ok / f32 ok / stream passes); 274 x 6
 //! forced runs, one at least with default parameters, are part of every test run,
 //! and they must get everywhere.
 
@@ -255,6 +255,7 @@ const rows = .{
     .{ "pwma", "iop", ind.pwma, ind.pwmaLookback, ind.PwmaStream },
     .{ "sinwma", "iop", ind.sinwma, ind.sinwmaLookback, ind.SinwmaStream },
     .{ "hwma", "iop", ind.hwma, ind.hwmaLookback, ind.HwmaStream },
+    .{ "hwc", "iooop", ind.hwc, ind.hwcLookback, ind.HwcStream },
     .{ "ssf", "iop", ind.ssf, ind.ssfLookback, ind.SsfStream },
     .{ "ssf3", "iop", ind.ssf3, ind.ssf3Lookback, ind.Ssf3Stream },
     .{ "hilo", "iiioop", ind.hilo, ind.hiloLookback, ind.HiloStream },
@@ -1103,7 +1104,7 @@ test "fuzz: the table covers the public surface" {
     try testing.expectEqual(@as(usize, n_rows), lb_count);
     try testing.expectEqual(@as(usize, n_rows), st_count);
     try testing.expectEqual(st_count, ts_count);
-    try testing.expectEqual(@as(usize, 237 + 36), n_entries); // TA-Lib's 237 and the 36 functions of extra_*.zig
+    try testing.expectEqual(@as(usize, 237 + 37), n_entries); // TA-Lib's 237 and the 37 functions of extra_*.zig
 }
 
 test "fuzz: every function, six forced runs each, and they get everywhere" {

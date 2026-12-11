@@ -12,6 +12,10 @@
 //!   - HWMA(na, nb, nc): level F, velocity V, acceleration A,
 //!     `F = (1-na)(F' + V' + A'/2) + na x`, `V = (1-nb)(V' + A') + nb (F - F')`, `A = (1-nc) A' + nc (V - V')`,
 //!     answer `F + V + A/2`; F starts at the first bar, V and A at 0 (pandas-ta `hwma`). Lookback 0.
+//!   - HWC(scalar, na, nb, nc, nd): Holt-Winter Channel (pandas-ta `hwc`): the HWMA as `middle`,
+//!     `upper` / `lower` = `middle +/- scalar * sqrt(var)`, `var = (1-nd) var' + nd (price' - middle')^2` updated after
+//!     the bar, so a bar uses the variance of the bars before it (zero width on bars 0 and 1). Lookback 0. pandas-ta's
+//!     width and %-position columns are `upper - lower` and `(close - lower) / (upper - lower + eps)`: not outputs here.
 //!   - SSF(p) / SSF3(p): Ehlers' two- and three-pole super smoother (published recurrences:
 //!     2 pole `a = exp(-sqrt2 pi/p)`, `c2 = 2 a cos(sqrt2 pi/p)`, `c3 = -a^2`, `c1 = 1 - c2 - c3`,
 //!     `y = c1 (x + x1)/2 + c2 y1 + c3 y2`; 3 pole `a = exp(-pi/p)`, `b = 2 a cos(1.738 pi/p)`,
@@ -140,6 +144,71 @@ const HwmaImpl = struct {
     }
 };
 pub const HwmaCore = X.Core(K.X, HwmaImpl);
+
+// ── HWC ─────────────────────────────────────────────────────────────────────
+
+pub const HwcParams = struct {
+    /// Channel half-width in standard deviations (pandas-ta `scalar`).
+    scalar: f64 = 1.0,
+    na: f64 = 0.2,
+    nb: f64 = 0.1,
+    nc: f64 = 0.1,
+    /// Smoothing of the variance of the one-bar-old residual `price - middle`.
+    nd: f64 = 0.1,
+};
+
+pub fn HwcOut(comptime T: type) type {
+    return struct { upper: T, middle: T, lower: T };
+}
+
+/// Holt-Winter Channel (pandas-ta `hwc`, from the MetaTrader 5 code): the HWMA recurrence as the middle band, and
+/// `middle +/- scalar * sqrt(var')` where `var' = (1-nd) var'' + nd (price' - middle')^2` runs one bar behind (the band
+/// at bar t uses the variance known before bar t, so the first two bars have zero width). Lookback 0.
+const HwcImpl = struct {
+    pub const Params = HwcParams;
+    pub const State = struct { f: f64 = 0.0, v: f64 = 0.0, a: f64 = 0.0, @"var": f64 = 0.0, price: f64 = 0.0, mid: f64 = 0.0 };
+    pub const windowed = false;
+    pub fn Outs(comptime T: type) type {
+        return HwcOut(T);
+    }
+    fn unit(x: f64) bool {
+        return x >= 0.0 and x <= 1.0;
+    }
+    pub fn validate(p: Params) Error!void {
+        if (!(unit(p.na) and unit(p.nb) and unit(p.nc) and unit(p.nd))) return error.BadParam;
+        if (!(p.scalar >= 0.0 and p.scalar <= 3e37)) return error.BadParam;
+    }
+    pub fn ringLen(_: Params) usize {
+        return 0;
+    }
+    pub fn lookback(_: Params) usize {
+        return 0;
+    }
+    pub fn init(_: Params) Error!State {
+        return .{};
+    }
+    pub fn step(s: *State, p: Params, _: anytype, n: usize, b: K.X(f64)) ?HwcOut(f64) {
+        if (n == 0) {
+            s.f = b.x;
+            s.price = b.x;
+            s.mid = b.x;
+        }
+        const f = (1.0 - p.na) * (s.f + s.v + 0.5 * s.a) + p.na * b.x;
+        const v = (1.0 - p.nb) * (s.v + s.a) + p.nb * (f - s.f);
+        const a = (1.0 - p.nc) * s.a + p.nc * (v - s.v);
+        const mid = f + v + 0.5 * a;
+        const dev = s.price - s.mid;
+        const sd = @sqrt(s.@"var");
+        s.@"var" = (1.0 - p.nd) * s.@"var" + p.nd * dev * dev;
+        s.f = f;
+        s.v = v;
+        s.a = a;
+        s.price = b.x;
+        s.mid = mid;
+        return .{ .upper = mid + p.scalar * sd, .middle = mid, .lower = mid - p.scalar * sd };
+    }
+};
+pub const HwcCore = X.Core(K.X, HwcImpl);
 
 // ── SSF / SSF3 ──────────────────────────────────────────────────────────────
 
@@ -392,6 +461,16 @@ pub fn hwma(comptime T: type, in: []const T, out: []T, p: HwmaParams) Error!usiz
 pub fn HwmaStream(comptime T: type) type {
     return K.SingleStream(T, HwmaCore);
 }
+pub fn hwcLookback(p: HwcParams) Error!usize {
+    try HwcCore.validate(p);
+    return HwcCore.lookback(p);
+}
+pub fn hwc(comptime T: type, in: []const T, upper: []T, middle: []T, lower: []T, p: HwcParams) Error!usize {
+    return K.batch(T, HwcCore, p, .{ .x = in }, .{ upper, middle, lower });
+}
+pub fn HwcStream(comptime T: type) type {
+    return K.Stream(T, HwcCore);
+}
 pub fn ssfLookback(p: SsfParams) Error!usize {
     try SsfCore.validate(p);
     return SsfCore.lookback(p);
@@ -467,6 +546,81 @@ test "fwma, pwma, sinwma: hand vectors" {
     try testing.expectApproxEqRel((s * 1.0 + 2.0 + s * 6.0) / (2.0 * s + 1.0), out[2], 1e-14);
     try testing.expectError(error.BadParam, fwma(f64, &[_]f64{ 1, 2 }, out[0..2], .{ .period = 1 }));
     try testing.expectError(error.BadParam, pwma(f64, &[_]f64{ 1, 2 }, out[0..2], .{ .period = 501 }));
+}
+
+test "hwc: hand vectors" {
+    var u: [4]f64 = undefined;
+    var m: [4]f64 = undefined;
+    var l: [4]f64 = undefined;
+    // Defaults, x = 10, 20, 20, 15. The middle is the HWMA (10, 12.21, 14.16054, 14.77221796); the variance of
+    // (price' - middle') is 0 after bars 0 and 1, so those bars have zero width. After bar 2: 0.1 * (20 - 12.21)^2 =
+    // 6.06841, so bar 3 is middle +/- sqrt(6.06841) = 14.77221796 +/- 2.463416...
+    try testing.expectEqual(@as(usize, 0), try hwc(f64, &[_]f64{ 10, 20, 20, 15 }, &u, &m, &l, .{}));
+    const mid = [_]f64{ 10.0, 12.21, 14.16054, 14.772217960000003 };
+    for (mid[0..3], 0..) |e, i| {
+        try testing.expectApproxEqAbs(e, m[i], 1e-12);
+        try testing.expectEqual(m[i], u[i]);
+        try testing.expectEqual(m[i], l[i]);
+    }
+    const sd = @sqrt(0.1 * 7.79 * 7.79);
+    try testing.expectApproxEqAbs(mid[3], m[3], 1e-12);
+    try testing.expectApproxEqAbs(mid[3] + sd, u[3], 1e-12);
+    try testing.expectApproxEqAbs(mid[3] - sd, l[3], 1e-12);
+    // pandas-ta `hwc` computed on the same input (its loop transcribed 1:1 in Python, no library run).
+    try testing.expectApproxEqAbs(@as(f64, 17.23563225727117), u[3], 1e-11);
+    try testing.expectApproxEqAbs(@as(f64, 12.308803662728835), l[3], 1e-11);
+    // Binary fractions: exact. na = .5, nb = .25, nc = .5, nd = .5, scalar 2; bar 1: F = 15, V = 1.25, A = .625.
+    _ = try hwc(f64, &[_]f64{ 10, 20, 20, 15 }, &u, &m, &l, .{ .scalar = 2.0, .na = 0.5, .nb = 0.25, .nc = 0.5, .nd = 0.5 });
+    try testing.expectEqual(@as(f64, 16.5625), m[1]);
+    try testing.expectEqual(@as(f64, 16.5625), u[1]);
+    try testing.expectApproxEqAbs(@as(f64, 25.194916249563764), u[3], 1e-11);
+    try testing.expectApproxEqAbs(@as(f64, 20.33355712890625), m[3], 1e-12);
+    try testing.expectApproxEqAbs(@as(f64, 15.472198008248736), l[3], 1e-11);
+    // bounds: factors in [0, 1], scalar >= 0
+    try testing.expectError(error.BadParam, hwc(f64, &[_]f64{1}, u[0..1], m[0..1], l[0..1], .{ .nd = 1.5 }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .scalar = -1.0 }));
+    try testing.expectEqual(@as(usize, 0), try hwcLookback(.{ .scalar = 0.0, .nd = 0.0, .na = 1.0 }));
+}
+
+test "hwc: the middle is hwma's answer; a constant series has no width; a walk equals a direct transcription" {
+    var xs: [120]f64 = undefined;
+    th.walk(&xs, 33);
+    var u: [120]f64 = undefined;
+    var m: [120]f64 = undefined;
+    var l: [120]f64 = undefined;
+    var w: [120]f64 = undefined;
+    _ = try hwc(f64, &xs, &u, &m, &l, .{ .scalar = 1.5, .nd = 0.2 });
+    _ = try hwma(f64, &xs, &w, .{});
+    for (xs, 0..) |_, i| try testing.expectEqual(w[i], m[i]);
+    // pandas-ta's loop, as written (lists of last values), on the same series
+    var la: f64 = 0;
+    var lv: f64 = 0;
+    var lvar: f64 = 0;
+    var lf = xs[0];
+    var lp = xs[0];
+    var lr = xs[0];
+    for (xs, 0..) |x, i| {
+        const F = (1.0 - 0.2) * (lf + lv + 0.5 * la) + 0.2 * x;
+        const V = (1.0 - 0.1) * (lv + la) + 0.1 * (F - lf);
+        const A = (1.0 - 0.1) * la + 0.1 * (V - lv);
+        const r = F + V + 0.5 * A;
+        const vr = (1.0 - 0.2) * lvar + 0.2 * (lp - lr) * (lp - lr);
+        const sd = @sqrt(lvar);
+        try testing.expectApproxEqRel(r + 1.5 * sd, u[i], 1e-13);
+        try testing.expectApproxEqRel(r - 1.5 * sd, l[i], 1e-13);
+        lp = x;
+        la = A;
+        lf = F;
+        lv = V;
+        lvar = vr;
+        lr = r;
+    }
+    var c: [6]f64 = @splat(7.0);
+    _ = try hwc(f64, &c, u[0..6], m[0..6], l[0..6], .{});
+    for (0..6) |i| {
+        try testing.expectApproxEqAbs(@as(f64, 7.0), u[i], 1e-9);
+        try testing.expectApproxEqAbs(@as(f64, 7.0), l[i], 1e-9);
+    }
 }
 
 test "hwma: hand vector" {
@@ -575,6 +729,7 @@ test "extra moving-average cores: batch == stream, peek == update" {
     try K.checkCore(PwmaCore, .{ .period = 6 }, .{ .x = &xs });
     try K.checkCore(SinwmaCore, .{ .period = 6 }, .{ .x = &xs });
     try K.checkCore(HwmaCore, .{}, .{ .x = &xs });
+    try K.checkCore(HwcCore, .{ .scalar = 2.0 }, .{ .x = &xs });
     try K.checkCore(SsfCore, .{ .period = 9 }, .{ .x = &xs });
     try K.checkCore(Ssf3Core, .{ .period = 9 }, .{ .x = &xs });
     try K.checkCore(HiloCore, .{ .high_length = 5, .low_length = 8 }, .{ .high = &h, .low = &l, .close = &c });
