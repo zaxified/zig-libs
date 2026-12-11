@@ -316,14 +316,17 @@ Run with `scripts/modtest df-elect` (`zig build test-df-elect`), offline.
 
 ## Backlog / deferred
 
-- *BOUNCED (owner):* **Directed fabric graph.** Let every Hello carry the set of nodes its sender
+- **Directed fabric graph** (owner decision 2026-12-11: keep the bounded black hole, as EVPN's DF-wait does;
+  build the graph). Let every Hello carry the set of nodes its sender
   hears (an adjacency LSP); each member can then compute which members the
   BUM sources reach and carve among those, replacing the deference heuristic
   and closing the known limit (a one-way failure deeper in the core). Open
   question: with the sets, the peers behind the intact side can tell that the
   deaf member is unreachable from them, but the deaf member never hears them,
-  so it keeps claiming every tag; the choice is between a bounded black hole
-  (today) and duplicate delivery for the frames sourced behind the cut.
+  so it keeps claiming every tag; the choice was between a bounded black hole
+  (today) and duplicate delivery for the frames sourced behind the cut. Decided:
+  the bounded black hole stays — duplicate BUM delivery in L2 is worse than a
+  short, bounded loss, which is why RFC 8584 / FRR carry a DF-wait timer.
 
 ## Anchoring
 
