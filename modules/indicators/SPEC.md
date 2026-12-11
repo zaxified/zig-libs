@@ -346,7 +346,7 @@ Every one has the usual surface: batch function, `<Name>Params`, `<Name>Lookback
 - **NaN input.** PVR answers NaN for a NaN close or volume, pandas-ta's `fillna(0)` ranks it. LAG with period 0 is refused (`BadParam`), tulip answers the input.
 - **Mutation audit.** The card's mutation score predates this alignment (ROUND, ENTROPY, MAD, HILO, PGO, PSL, PVR changed); a delta run is owed.
 
-**Function table.** `catalog.functions` lists all 273 functions (212 indicators, 61 patterns) at comptime: TA-Lib name, `Group` (overlap, momentum, volume, volatility, price, statistic, math_operator, math_transform, cycle, utility, pattern), input ports, output ports, parameters with their defaults, the lookback at the defaults. `catalog.find(name)`, `catalog.count`, `catalog.lookbackDefault(name)` and `catalog.lookbackWith(name, values)` (the lookback of a call by name, `BadParam` where the call would refuse) are the equivalents of TA-Lib's `TA_GetFuncInfo` / group listing. It is derived by reflection from the functions themselves, so it cannot drift from them; no global state.
+**Function table.** `catalog.functions` lists all 274 functions (213 indicators, 61 patterns) at comptime: TA-Lib name, `Group` (overlap, momentum, volume, volatility, price, statistic, math_operator, math_transform, cycle, utility, pattern), input ports, output ports, parameters with their defaults, the lookback at the defaults. `catalog.find(name)`, `catalog.count`, `catalog.lookbackDefault(name)` and `catalog.lookbackWith(name, values)` (the lookback of a call by name, `BadParam` where the call would refuse) are the equivalents of TA-Lib's `TA_GetFuncInfo` / group listing. It is derived by reflection from the functions themselves, so it cannot drift from them; no global state.
 
 **Stream `reset()`.** Every stream returns to the state of a fresh `init` with the same parameters (and the same caller buffer) without allocating; after `reset` it answers what a new stream answers. Pinned for every stream of the fuzz table.
 
@@ -433,6 +433,10 @@ ACOS / ASIN / ATAN / COSH / SINH / TANH by at most 1 ULP (2 for SINH / TANH). `m
 period / factor moved, all periods 0, all periods 20 with doubled factors, rotated range types with 1-2 bar periods) driven into TA-Lib with `TA_SetCandleSettings` and into ours as `CandleSettings`, which shows each setting is honoured, not only
 the defaults. The oracle prints per pattern how many compared values had a nonzero TA-Lib answer: all 61 reach at least 29 (TRISTAR 29, KICKING 33, STICKSANDWICH 38, MATHOLD 46, ... CDLBELTHOLD about 16000), so no pattern is compared on zeros alone. Not covered: patterns on
 inputs with NaN or infinite bars, settings with factors above 2 or periods above 20, other toolchains.
+
+### HWC (2026-12-11)
+
+`hwc` / `HwcStream` / `hwcLookback` (`src/extra_ma.zig`, volatility group in `catalog`): pandas-ta's Holt-Winter Channel, defined by its `hwc.py` (0.4.71b0, MIT; the HWMA recurrence plus a variance of the one-bar-old residual, bands `middle +/- scalar sqrt(var)`, so bars 0 and 1 have zero width). Outputs `upper`, `middle`, `lower`; lookback 0; parameters `scalar` 1, `na` .2, `nb` .1, `nc` .1, `nd` .1 (factors in [0, 1], scalar >= 0). Not outputs: pandas-ta's `channels` columns width (`upper - lower`) and %-position. Deviation: pandas-ta replaces a non-positive parameter by its default; here 0 is honoured. Anchor: hand-computed bars, and a direct transcription of pandas-ta's loop in the test; **not in the frozen-vector replay** (`tools/pandas_ta_oracle.py` was not re-run: no pandas-ta environment on this machine). Owed: add `hwc` to that driver and regenerate when the oracle environment (`tools/EXTRA_ORACLES.md`) is next set up.
 
 ### Beyond TA-Lib: foreign anchor, frozen
 
@@ -595,5 +599,5 @@ after the pre-check).
 
 ## Backlog / deferred
 
-- **HWC** (Holt-Winter Channel) and the pandas-ta functions listed under *What is deliberately not done* as unverifiable: when a definition is fetched.
+- The pandas-ta functions listed under *What is deliberately not done* as unverifiable (HWC is done, 2026-12-11): when a definition is fetched.
 - **Streaming of `catalog`-driven generic calls** (a runtime-typed `call(name, ...)`): the table is comptime reflection; a type-erased dispatcher is not part of parity and waits for a consumer that needs one.

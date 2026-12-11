@@ -100,7 +100,7 @@ const volume_names = [_][]const u8{
     "ad", "adosc", "cmf", "efi", "emv", "kvo", "marketfi", "nvi", "pvi", "obv", "pvt", "vwap", "rvol", "pvo", "vosc", "pvol", "pvr",
 };
 const volatility_names = [_][]const u8{
-    "trange", "atr", "natr", "adr", "bbw", "percentb", "cvi", "massi", "rogerssatchell", "rvi", "rvir", "volatility", "ui", "pdist",
+    "trange", "atr", "natr", "adr", "bbw", "percentb", "cvi", "massi", "rogerssatchell", "rvi", "rvir", "volatility", "ui", "pdist", "hwc",
 };
 const price_names = [_][]const u8{ "avgdev", "avgprice", "medprice", "typprice", "wclprice", "ha" };
 const statistic_names = [_][]const u8{
@@ -437,7 +437,7 @@ pub fn lookbackWith(name: []const u8, values: []const Value) Error!usize {
 const testing = std.testing;
 
 test "the table covers every function: indicators + 61 patterns, unique names, every group used" {
-    try testing.expectEqual(@as(usize, 237 + 36), functions.len);
+    try testing.expectEqual(@as(usize, 237 + 37), functions.len);
     for (functions, 0..) |f, i| {
         for (functions[0..i]) |g| {
             try testing.expect(!std.mem.eql(u8, f.name, g.name));

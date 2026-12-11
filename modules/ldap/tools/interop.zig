@@ -527,9 +527,6 @@ fn damage(a: Alloc, r: std.Random, f: []const u8) ![]const u8 {
 /// Where libldap and this module knowingly disagree on a filter's
 /// acceptance (SPEC.md § Anchoring); counted, not failed.
 const Divergence = enum {
-    /// RFC 4526 absolute true/false `(&)` / `(|)`: libldap encodes them,
-    /// this module refuses them (SPEC: strict RFC 4515).
-    absolute,
     /// Whitespace libldap skips around and between items; RFC 4515 has
     /// none, and this module refuses it.
     whitespace,
@@ -546,7 +543,6 @@ const Divergence = enum {
 };
 
 fn classify(f: []const u8, ours_ok: bool) ?Divergence {
-    if (!ours_ok and (std.mem.find(u8, f, "(&)") != null or std.mem.find(u8, f, "(|)") != null)) return .absolute;
     if (!ours_ok and std.mem.findAny(u8, f, " \t") != null) {
         // Only when the filter with the whitespace outside values removed is
         // one we accept.

@@ -174,8 +174,6 @@ test "slapd 2.6.10 session replay: binds, searches, references, limits, errors" 
 /// Fixed cases where libldap and this module knowingly differ on acceptance
 /// (SPEC.md § Anchoring), with this module's verdict.
 const divergent = [_]struct { []const u8, bool }{
-    .{ "(&)", false }, // RFC 4526 absolute true: libldap encodes it
-    .{ "(|)", false },
     .{ "( uid=alice)", false }, // whitespace libldap skips
     .{ "(&(uid=alice) (cn=x))", false },
     .{ "uid=alice", false }, // libldap adds the parentheses
