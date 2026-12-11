@@ -6,7 +6,7 @@
 
 **Scope:** parity — TA-Lib C 0.8.3, all 237 of its functions, the 36 functions of the competitor survey that are substantial and cheap (*Beyond TA-Lib*), the function table (`catalog`), stream `reset()` and the optional strict input layer (`validate`): the seed set (17), the Overlap Studies wave (27: every moving-average type, the bands / channels, SAR family, Supertrend, Ichimoku, Zig-Zag), the volume / volatility / price-transform / statistic / math-operator wave (50), the cycle wave (25: HT family, MAMA, three SWAK rows, 15 math transforms), the momentum wave (57: ADX family, AROON, ROC family, oscillators, KST / KDJ / STOCHRSI / CRSI / STC / SQZMOM, ...) and the 61 candlestick patterns (`candles.zig`). Remaining deviations from TA-Lib: LINEARREG_ANGLE, PSO and the math transforms (ACOS ... TANH) carry a 2-ULP bound (libm `atan` / `tanh` rounding); the Hilbert family and MAMA a column-relative 1e-13 bound (`atan`); RSI answers NaN where TA-Lib's NaN-poisoned state reads 50; batch and streaming MAX / MIN / MINMAX / MIDPOINT / MIDPRICE / WILLR / ICHIMOKU differ in the sign of a 0.0 / -0.0 tie and where a NaN is in the window, as TA-Lib's two tiers do (the batch is its block scan, the stream its automaton) (surveyed 2026-11-15 against `ta_func.h` and the function sources of the 0.8.3 tarball); competitors surveyed 2026-11-15 (kand, ta-rs, tulipindicators, pandas-ta, TA-Lib's abstract API), parity decided 2026-12-04: what the survey found and is not here has a factual reason in *What is deliberately not done* and *Backlog / deferred*
 
-**Audit:** review 2026-11-15 · mutation 2026-12-05 (1509/1709, 200 eq) · src 937b051a1e9dc841
+**Audit:** review 2026-11-15 · mutation 2026-12-11 (1858/2086, 228 eq) · src f7bfb8aebd44852b
 
 **Hardening:** fuzz 2026-11-15 (1,080,000 runs clean in three verdicts of 4 jobs, INDICATORS_FUZZ, ReleaseSafe; reach on every function: all 237 entries x f64 / f32 x stream, per-function counts printed; the whole surface — every batch function, `Lookback`, every streaming type with `bufLen` / `init` / `update` / `peek` / `value` / `clone` — under NaN / inf / -0 / denormal / huge data, lengths 0 .. 600, parameters at and beyond every range, mismatched slice lengths, short buffers, a failing allocator and in-place calls; batch == stream, `peek` == `update`, the NaN lead == the lookback, no unwritten output slot; the harness checked by 11 planted mutants) · ct n/a — no secret enters an indicator · panic 2026-11-15 (every entry point and every `@intFromFloat` / `@intCast` / `unreachable` / `.?` / allocation site swept, all 237 functions called by the fuzz harness: MEDIAN / PERCENTILE no longer index out of the sorted copy when the data holds a NaN; BBW / PERCENTB streams keep a ring as long as their average needs (KAMA / ZLEMA / VIDYA were wrong and `peek` differed from `update`); ZIGZAG's `pivot_idx` saturates at 2^31 - 1 instead of trapping)
 
@@ -466,6 +466,24 @@ The 36 functions of *Beyond TA-Lib* are anchored on two foreign libraries (not T
   leaves the caller's ring zeroed (checked for every stream type in the fuzz harness), a MACD line that overflows to
   -inf for several bars with signal 1 (a fused `0 * inf` would turn the copy into NaN), cancelling volumes in CMF,
   and catalog port, kind, default and name checks.
+- **Delta mutation 2026-12-11 (indicators-p2: the speed paths of the same day)** (`bands.zig` SMA steady path of
+  `bbLoop`, `candles_a.zig` / `candles_b.zig` branch-free joins, `mom_simple.zig` `rocBatch` and chunked `ultoscRun`,
+  `smooth.zig` `SmaCore` / `WmaCore` `steady` / `steadyRun`, `stoch.zig` `kSeriesVec` and its guards): 377 mutants (one
+  per candle term of the joins and per conjunct of their cheap prefix, one per guard x operator class elsewhere), 349
+  killed, 28 equivalent, 0 open. The first run left about 220 survivors, nearly all candle conditions: the lane had no
+  value check of the 61 patterns (the numbers were the TA-Lib oracle's, outside the lane). New tests: `candles_diff_test.zig`
+  runs every pattern in its former short-circuit form (`candles_ref_a_test.zig`, `candles_ref_b_test.zig`, the form
+  the oracle passed) against the joined one on the oracle's generator (`candle_gen_test.zig`, a copy of
+  `tools/candle_gen.zig`) under 16 settings tables, probes the neighbourhood of every firing window (single and
+  compound field moves onto, short of and past the window's other fields, colour flips) and runs windows built to
+  satisfy all but one price condition; plus `steadyRun` state continued by `step` (SMA / WMA), the STOCH vector path's
+  NaN, +-0 and 1e-14 flat-window guards, ULTOSC with the series ending flat at every lane remainder and at the
+  ring's edge (p3 = 256 / 257). Equivalents argued per mutant in the table: cost-only (a guard that only sends a bar
+  down the other path, `period <= vec_k_max`, `ultosc_ring`, the lane-loop bounds), state that nothing reads
+  (`null_run` clamp, the `n` of a p == 1 WMA), conditions implied by the others (17 colour / order conditions:
+  `c(0) < c(1) - body * pen` already forces the colour, found by an order search and argued by hand), and the
+  STOCH lows guard (35), where no input separating the scan from the automaton was found (flagged as argued by experiment).
+  Five survivors left after the compound probes were killed by hand-built windows (3STARSINSOUTH, 3WHITESOLDIERS, MATHOLD x3).
 
 ## What is deliberately not done
 

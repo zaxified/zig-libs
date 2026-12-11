@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 3.5.5 (surveyed 2026-10-13)
 
-**Audit:** review 2026-07-21 · mutation 2026-12-10 (323/411, 88 eq) · src 00c62f95e03722f2
+**Audit:** review 2026-07-21 · mutation 2026-12-11 (334/422, 88 eq) · src 0bbf51c558c832f6
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, P256_FUZZ) · ct 2026-09-28 (ctgrind) · panic 2026-10-30 (sweep + blind review: own Signature type with a total toDer (std's indexes an empty slice for r/s = 0), explicit identity-key reject; delta audit 11/12 + 1 eq)
 
@@ -453,6 +453,10 @@ start at `eta = 0`, one more cancelled bit in either branch, an unrefined multip
 invariants `d·x ≡ f`, `e·x ≡ g (mod m)` that `updateDE`/`updateFG` keep for any matrix the step loop returns, the loop
 ends only at `g = 0`, and the `min(i, …)` cap that bounds the matrix entries is untouched — only the step count changes.
 A 1.2 M-input probe per modulus (random, sparse, dense, small, 2^k neighbourhoods) agreed with `invert` under all five.
+**Delta mutation 2026-12-11 (indicators-p2 campaign: `Fe.sqrtCandidate`, the addition chain):** 11 mutants, one per kind of
+step (a multiply skipped or its operand wrong, one squaring less in a run of each of the six lengths, the last run one
+longer, the residue check of `sqrt` dropped), 11 killed, 0 equivalent, 0 open; the existing chain-versus-`powConst`
+test and the non-residue tests kill every one, no new test needed.
 
 ## Performance
 
