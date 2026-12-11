@@ -194,6 +194,15 @@ inline fn ancWord(k: u32, m: LiveMeta) ?u32 {
     };
 }
 
+/// The next instruction (into `i`, advancing `pc`) and its opcode, or `null`
+/// past the end (the program fell off without a `ret`: drop).
+inline fn next(prog: []const BpfInsn, pc: *usize, i: *BpfInsn) ?u16 {
+    if (pc.* >= prog.len) return null;
+    i.* = prog[pc.*];
+    pc.* += 1;
+    return i.code;
+}
+
 fn exec(comptime anc: bool, prog: []const BpfInsn, frame: []const u8, tci: LiveMeta) u32 {
     var A: u32 = 0;
     var X: u32 = 0;
@@ -204,108 +213,163 @@ fn exec(comptime anc: bool, prog: []const BpfInsn, frame: []const u8, tci: LiveM
     var mem_set: u16 = 0;
     var pc: usize = 0;
     // Terminates: every instruction advances `pc` by at least one and no
-    // classic-BPF jump goes backwards (offsets are unsigned), so the loop runs
-    // at most `prog.len` times.
-    while (pc < prog.len) {
-        const i = prog[pc];
-        pc += 1;
-        // One switch over the whole opcode (class | size | mode, or class |
-        // op | source): the kernel's own validity list, nothing else runs.
-        switch (i.code) {
-            op.ld | op.w | op.imm => A = i.k,
-            op.ldx | op.w | op.imm => X = i.k,
-            op.ld | op.w | op.len => A = @truncate(frame.len),
-            op.ldx | op.w | op.len => X = @truncate(frame.len),
-            op.ld | op.w | 0x60 => { // ld M[k]
-                if (i.k >= mem.len) return 0;
-                A = if (mem_set >> @intCast(i.k) & 1 != 0) mem[i.k] else 0;
-            },
-            op.ldx | op.w | 0x60 => {
-                if (i.k >= mem.len) return 0;
-                X = if (mem_set >> @intCast(i.k) & 1 != 0) mem[i.k] else 0;
-            },
-            op.ld | op.w | op.abs => A = (if (anc and i.k >= ancillary_base) ancWord(i.k, tci) else load32(frame, i.k)) orelse return 0,
-            op.ld | op.h | op.abs => A = (if (anc and i.k >= ancillary_base) ancWord(i.k, tci) else load16(frame, i.k)) orelse return 0,
-            op.ld | op.b | op.abs => A = (if (anc and i.k >= ancillary_base) ancWord(i.k, tci) else load8(frame, i.k)) orelse return 0,
-            op.ld | op.w | op.ind => A = load32(frame, X +% i.k) orelse return 0,
-            op.ld | op.h | op.ind => A = load16(frame, X +% i.k) orelse return 0,
-            op.ld | op.b | op.ind => A = load8(frame, X +% i.k) orelse return 0,
-            op.ldx | op.b | op.msh => X = ((load8(frame, i.k) orelse return 0) & 0x0f) * 4,
-            0x02 => { // st
-                if (i.k >= mem.len) return 0;
-                mem[i.k] = A;
-                mem_set |= @as(u16, 1) << @intCast(i.k);
-            },
-            0x03 => { // stx
-                if (i.k >= mem.len) return 0;
-                mem[i.k] = X;
-                mem_set |= @as(u16, 1) << @intCast(i.k);
-            },
-            inline op.alu | op.add | op.k,
-            op.alu | op.add | op.x,
-            op.alu | op.sub | op.k,
-            op.alu | op.sub | op.x,
-            op.alu | 0x20 | op.k, // mul
-            op.alu | 0x20 | op.x,
-            op.alu | op.@"or" | op.k,
-            op.alu | op.@"or" | op.x,
-            op.alu | op.@"and" | op.k,
-            op.alu | op.@"and" | op.x,
-            op.alu | 0xa0 | op.k, // xor
-            op.alu | 0xa0 | op.x,
-            op.alu | op.lsh | op.k,
-            op.alu | op.lsh | op.x,
-            op.alu | op.rsh | op.k,
-            op.alu | op.rsh | op.x,
-            => |c| {
-                const src = if (comptime c & op.x != 0) X else i.k;
-                switch (comptime c & 0xf0) {
-                    op.add => A +%= src,
-                    op.sub => A -%= src,
-                    0x20 => A *%= src,
-                    op.@"or" => A |= src,
-                    op.@"and" => A &= src,
-                    0xa0 => A ^= src,
-                    // The kernel masks a register shift count to five bits
-                    // (probed on Linux 7.0: 1 << 32 is 1) and refuses a
-                    // constant of 32 or more at attach time (`validate`).
-                    op.lsh => A = if (comptime c & op.x != 0) A << @intCast(src & 31) else if (src >= 32) return 0 else A << @intCast(src),
-                    op.rsh => A = if (comptime c & op.x != 0) A >> @intCast(src & 31) else if (src >= 32) return 0 else A >> @intCast(src),
-                    else => comptime unreachable,
-                }
-            },
-            op.alu | 0x30 | op.k, op.alu | 0x30 | op.x, op.alu | 0x90 | op.k, op.alu | 0x90 | op.x => { // div, mod
-                const src = if (i.code & op.x != 0) X else i.k;
-                if (src == 0) return 0;
-                A = if (i.code & 0xf0 == 0x30) A / src else A % src;
-            },
-            op.alu | 0x80 => A = 0 -% A, // neg
-            op.jmp | op.ja => pc = advance(usize, pc, i.k),
-            inline op.jmp | op.jeq | op.k,
-            op.jmp | op.jeq | op.x,
-            op.jmp | op.jgt | op.k,
-            op.jmp | op.jgt | op.x,
-            op.jmp | op.jge | op.k,
-            op.jmp | op.jge | op.x,
-            op.jmp | op.jset | op.k,
-            op.jmp | op.jset | op.x,
-            => |c| {
-                const src = if (comptime c & op.x != 0) X else i.k;
-                const taken = switch (comptime c & 0xf0) {
-                    op.jeq => A == src,
-                    op.jgt => A > src,
-                    op.jge => A >= src,
-                    op.jset => A & src != 0,
-                    else => comptime unreachable,
-                };
-                pc += if (taken) i.jt else i.jf;
-            },
-            op.ret | op.k => return i.k,
-            op.ret | op.a => return A,
-            op.misc | op.tax => X = A,
-            op.misc | op.txa => A = X,
-            else => return 0,
-        }
+    // classic-BPF jump goes backwards (offsets are unsigned), so the dispatch
+    // runs at most `prog.len` times.
+    // Threaded dispatch (O12, 2026-12-11): every arm ends in its own
+    // `continue :sw`, so each opcode gets its own indirect jump (and its own
+    // branch-predictor history), where one `switch` in a loop shared a single
+    // jump among all of them.
+    if (prog.len == 0) return 0;
+    var i = prog[0];
+    pc = 1;
+    // One switch over the whole opcode (class | size | mode, or class | op |
+    // source): the kernel's own validity list, nothing else runs.
+    sw: switch (i.code) {
+        op.ld | op.w | op.imm => {
+            A = i.k;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ldx | op.w | op.imm => {
+            X = i.k;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ld | op.w | op.len => {
+            A = @truncate(frame.len);
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ldx | op.w | op.len => {
+            X = @truncate(frame.len);
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ld | op.w | 0x60 => { // ld M[k]
+            if (i.k >= mem.len) return 0;
+            A = if (mem_set >> @intCast(i.k) & 1 != 0) mem[i.k] else 0;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ldx | op.w | 0x60 => {
+            if (i.k >= mem.len) return 0;
+            X = if (mem_set >> @intCast(i.k) & 1 != 0) mem[i.k] else 0;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ld | op.w | op.abs => {
+            A = (if (anc and i.k >= ancillary_base) ancWord(i.k, tci) else load32(frame, i.k)) orelse return 0;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ld | op.h | op.abs => {
+            A = (if (anc and i.k >= ancillary_base) ancWord(i.k, tci) else load16(frame, i.k)) orelse return 0;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ld | op.b | op.abs => {
+            A = (if (anc and i.k >= ancillary_base) ancWord(i.k, tci) else load8(frame, i.k)) orelse return 0;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ld | op.w | op.ind => {
+            A = load32(frame, X +% i.k) orelse return 0;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ld | op.h | op.ind => {
+            A = load16(frame, X +% i.k) orelse return 0;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ld | op.b | op.ind => {
+            A = load8(frame, X +% i.k) orelse return 0;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ldx | op.b | op.msh => {
+            X = ((load8(frame, i.k) orelse return 0) & 0x0f) * 4;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        0x02 => { // st
+            if (i.k >= mem.len) return 0;
+            mem[i.k] = A;
+            mem_set |= @as(u16, 1) << @intCast(i.k);
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        0x03 => { // stx
+            if (i.k >= mem.len) return 0;
+            mem[i.k] = X;
+            mem_set |= @as(u16, 1) << @intCast(i.k);
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        inline op.alu | op.add | op.k,
+        op.alu | op.add | op.x,
+        op.alu | op.sub | op.k,
+        op.alu | op.sub | op.x,
+        op.alu | 0x20 | op.k, // mul
+        op.alu | 0x20 | op.x,
+        op.alu | op.@"or" | op.k,
+        op.alu | op.@"or" | op.x,
+        op.alu | op.@"and" | op.k,
+        op.alu | op.@"and" | op.x,
+        op.alu | 0xa0 | op.k, // xor
+        op.alu | 0xa0 | op.x,
+        op.alu | op.lsh | op.k,
+        op.alu | op.lsh | op.x,
+        op.alu | op.rsh | op.k,
+        op.alu | op.rsh | op.x,
+        => |c| {
+            const src = if (comptime c & op.x != 0) X else i.k;
+            switch (comptime c & 0xf0) {
+                op.add => A +%= src,
+                op.sub => A -%= src,
+                0x20 => A *%= src,
+                op.@"or" => A |= src,
+                op.@"and" => A &= src,
+                0xa0 => A ^= src,
+                // The kernel masks a register shift count to five bits
+                // (probed on Linux 7.0: 1 << 32 is 1) and refuses a
+                // constant of 32 or more at attach time (`validate`).
+                op.lsh => A = if (comptime c & op.x != 0) A << @intCast(src & 31) else if (src >= 32) return 0 else A << @intCast(src),
+                op.rsh => A = if (comptime c & op.x != 0) A >> @intCast(src & 31) else if (src >= 32) return 0 else A >> @intCast(src),
+                else => comptime unreachable,
+            }
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.alu | 0x30 | op.k, op.alu | 0x30 | op.x, op.alu | 0x90 | op.k, op.alu | 0x90 | op.x => { // div, mod
+            const src = if (i.code & op.x != 0) X else i.k;
+            if (src == 0) return 0;
+            A = if (i.code & 0xf0 == 0x30) A / src else A % src;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.alu | 0x80 => { // neg
+            A = 0 -% A;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.jmp | op.ja => {
+            pc = advance(usize, pc, i.k);
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        inline op.jmp | op.jeq | op.k,
+        op.jmp | op.jeq | op.x,
+        op.jmp | op.jgt | op.k,
+        op.jmp | op.jgt | op.x,
+        op.jmp | op.jge | op.k,
+        op.jmp | op.jge | op.x,
+        op.jmp | op.jset | op.k,
+        op.jmp | op.jset | op.x,
+        => |c| {
+            const src = if (comptime c & op.x != 0) X else i.k;
+            const taken = switch (comptime c & 0xf0) {
+                op.jeq => A == src,
+                op.jgt => A > src,
+                op.jge => A >= src,
+                op.jset => A & src != 0,
+                else => comptime unreachable,
+            };
+            pc += if (taken) i.jt else i.jf;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.ret | op.k => return i.k,
+        op.ret | op.a => return A,
+        op.misc | op.tax => {
+            X = A;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        op.misc | op.txa => {
+            A = X;
+            continue :sw next(prog, &pc, &i) orelse return 0;
+        },
+        else => return 0,
     }
     return 0;
 }
