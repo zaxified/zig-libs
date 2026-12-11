@@ -197,7 +197,7 @@ declare -A TARGETS=(
     # reject loop. The measurement says otherwise: 16 of 133 contexts are the
     # sampler and 112 are `fpr.zig`, which the same SPEC calls branchless.
     # See modules/falcon/SPEC.md, rewritten in the same commit.
-    [falcon]="sign"
+    [falcon]="sign sign_expanded"
     # ── round 2, 2026-09-09 ────────────────────────────────────────────────
     [bls12_381]="field g1_scalarmul g2_scalarmul"
     [bip340]="sign"
@@ -617,6 +617,7 @@ declare -A PATTERN=(
     [slhdsa/seed]='engine[.]zig|address[.]zig'
     [slhdsa/prf]='engine[.]zig|address[.]zig'
     [falcon/sign]='fpr[.]zig|gaussian[.]zig|sign[.]zig|codec[.]zig'
+    [falcon/sign_expanded]='fpr[.]zig|gaussian[.]zig|sign[.]zig|codec[.]zig'
     # ── round 2, 2026-09-09 ────────────────────────────────────────────────
     [bls12_381/field]='fp[.]zig'
     [bls12_381/g1_scalarmul]='g1[.]zig|fp[.]zig|scalar[.]zig|field[.]zig|montint[.]zig|limbs[.]zig'
@@ -1089,6 +1090,7 @@ declare -A LABEL=(
     [slhdsa/seed]='slhdsa SK.seed'
     [slhdsa/prf]='slhdsa SK.prf'
     [falcon/sign]='falcon sign (fpr+sampler)'
+    [falcon/sign_expanded]='falcon ExpandedSigningKey.signRandomized (expanded key tainted)'
     [bolt8/dh]='bolt8 dh+k256'
     [bolt8/keygen]='bolt8 dh+k256'
     [bolt8/act3]='bolt8 hs+k256+std'

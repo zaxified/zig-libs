@@ -202,6 +202,18 @@ fn runVector(comptime Ring: type, comptime Codec: type, comptime Signer: type, s
 
     try std.testing.expectEqualSlices(u8, want_nonce, &nonce_out);
     try std.testing.expectEqualSlices(u8, want_sig, sig_out[0..len]);
+
+    // The expanded key (reference `expand_privkey` + `sign_tree`) replays
+    // the same randomness to the same bytes.
+    const ek = try gpa.create(falcon.ffsampling.Expanded(Ring));
+    defer gpa.destroy(ek);
+    falcon.ffsampling.expand(Ring, &tree, ek);
+    var fixed2 = FixedRng{ .buf = &rng_stream };
+    var nonce2: [falcon.nonce_length]u8 = undefined;
+    var sig2: [2000]u8 = undefined;
+    const len2 = try Signer.signWithRng(ek, msg, fixed2.random(), &nonce2, &sig2, sig_bound);
+    try std.testing.expectEqualSlices(u8, want_nonce, &nonce2);
+    try std.testing.expectEqualSlices(u8, want_sig, sig2[0..len2]);
     _ = Codec;
 }
 

@@ -85,22 +85,30 @@ fn parseTaint(s: []const u8) !Taint {
     return error.UnknownTaint;
 }
 
-fn parseTarget(s: []const u8) !void {
+const Target = enum { sign, sign_expanded };
+
+fn parseTarget(s: []const u8) !Target {
     // Exactly one target: the trapdoor entering `signRandomized`. Kept as an
     // explicit argv slot (rather than dropping it) to match this
     // collection's `<target> <yes|no>` calling convention, so
     // `scripts/checks/ctgrind.sh`'s per-module TARGETS/MODES/PATTERN table can name
     // "sign" the same way it names every other module's targets.
-    if (std.mem.eql(u8, s, "sign")) return;
+    // `sign_expanded` (2026-12-11): the same signer from an
+    // `ExpandedSigningKey`, the whole expanded key tainted.
+    if (std.mem.eql(u8, s, "sign")) return .sign;
+    if (std.mem.eql(u8, s, "sign_expanded")) return .sign_expanded;
     return error.UnknownTarget;
 }
+
+/// 56 KiB: static rather than on main's stack.
+var ek_storage: falcon.ExpandedSigningKey = undefined;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
     _ = it.next(); // argv[0]
     const target_arg = it.next() orelse return error.MissingTarget;
     const taint_arg = it.next() orelse return error.MissingTaint;
-    try parseTarget(target_arg);
+    const target = try parseTarget(target_arg);
     const t = try parseTaint(taint_arg);
 
     std.debug.print("valgrind_support={} target={s}\n", .{ builtin.valgrind_support, target_arg });
@@ -123,16 +131,31 @@ pub fn main(init: std.process.Init.Minimal) !void {
         return err;
     };
 
+    const msg = "ctgrind-falcon-harness-message-v1";
+    var nonce: [falcon.nonce_length]u8 = undefined;
+    var sig_buf: [falcon.max_sig_field_length]u8 = undefined;
+
+    if (target == .sign_expanded) {
+        // Expanded from the untainted key; then every byte of the expanded
+        // key (basis in FFT form + ffLDL tree) is tainted and signed from.
+        const ek = &ek_storage;
+        ek.fromSigningKey(&signing_key);
+        // Filled at run time on the heap: nothing for the compiler to fold.
+        if (t == .yes) std.valgrind.memcheck.makeMemUndefined(std.mem.asBytes(&ek.inner));
+        const len = ek.signRandomized(msg, rng, &nonce, &sig_buf) catch |err| {
+            std.debug.print("ExpandedSigningKey.signRandomized failed: {t}\n", .{err});
+            return err;
+        };
+        std.debug.print("nonce={x} sig={x}\n", .{ nonce, sig_buf[0..len] });
+        return;
+    }
+
     // Taint (or not) exactly the four arrays `sampleSignature` dereferences
     // through `sk.tree` — see the module doc's "What is tainted" section.
     taintAndReload(t, &signing_key.tree.f);
     taintAndReload(t, &signing_key.tree.g);
     taintAndReload(t, &signing_key.tree.big_f);
     taintAndReload(t, &signing_key.tree.big_g);
-
-    const msg = "ctgrind-falcon-harness-message-v1";
-    var nonce: [falcon.nonce_length]u8 = undefined;
-    var sig_buf: [falcon.max_sig_field_length]u8 = undefined;
 
     // The call under test: `signRandomized` -> `Signer.signWithRng` ->
     // `ffsampling.sampleSignature` -> `gaussian.samplerZ`/`gaussian0`/

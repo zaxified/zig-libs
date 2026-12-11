@@ -116,7 +116,10 @@ pub fn Signer(comptime Ring: type) type {
         /// signer and still terminates.
         pub const max_attempts: usize = 64;
 
-        /// Sign `msg` under the ffSampling tree `tree`. Writes a fresh
+        /// Sign `msg` under `key`: the secret basis (`*const
+        /// ffsampling.Tree(Ring)`, the tree rebuilt per signature) or an
+        /// expanded key (`*const ffsampling.Expanded(Ring)`); both give the
+        /// same bytes for the same `rng`. Writes a fresh
         /// nonce into `nonce_out` and the compressed signature field
         /// (header byte + compressed s2 — the same layout
         /// `root.zig`'s `PublicKey.verify` expects as `sig_field`) into
@@ -135,18 +138,18 @@ pub fn Signer(comptime Ring: type) type {
         /// Gram matrix, the FFT scratch, the ChaCha state, the candidate
         /// short vector) is zeroed (`burn.zig`).
         pub fn signWithRng(
-            tree: *const ffsampling.Tree(Ring),
+            key: anytype,
             msg: []const u8,
             rng: std.Random,
             nonce_out: *[nonce_length]u8,
             sig_out: []u8,
             sig_bound: u64,
         ) SignError!usize {
-            return burn.run(burn.by(Ring.logn, burn.sign_burn), SignError!usize, signBody, .{ tree, msg, rng, nonce_out, sig_out, sig_bound });
+            return burn.run(burn.by(Ring.logn, burn.sign_burn), SignError!usize, signBody, .{ key, msg, rng, nonce_out, sig_out, sig_bound });
         }
 
         fn signBody(
-            tree: *const ffsampling.Tree(Ring),
+            key: anytype,
             msg: []const u8,
             rng: std.Random,
             nonce_out: *[nonce_length]u8,
@@ -165,7 +168,7 @@ pub fn Signer(comptime Ring: type) type {
 
                 var samp: ffsampling.SignatureCandidate(Ring) = undefined;
                 defer std.crypto.secureZero(u8, std.mem.asBytes(&samp));
-                ffsampling.sampleSignature(Ring, tree, &c, rng, &samp);
+                ffsampling.sample(Ring, key, &c, rng, &samp);
 
                 var norm: u64 = 0;
                 for (samp.s1, samp.s2) |a, b| {

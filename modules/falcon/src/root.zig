@@ -341,6 +341,71 @@ fn Params(comptime logn_: u5, comptime sig_bound_: u64) type {
             out[0] = Self.padded_sig_header;
         }
 
+        /// `signPadded`'s body for `ExpandedSigningKey` (kept apart so the
+        /// plain key's entry point calls the burned signer directly).
+        fn signPaddedWith(key: anytype, msg: []const u8, rng: std.Random, out: *[Self.padded_sig_length]u8) Self.Signer.SignError!void {
+            var nonce: [nonce_length]u8 = undefined;
+            const body = out[nonce_length..];
+            const len = try Self.Signer.signWithRng(key, msg, rng, &nonce, body, Self.sig_bound);
+            @memset(body[len..], 0);
+            out[1..][0..nonce_length].* = nonce;
+            out[0] = Self.padded_sig_header;
+        }
+
+        /// A signing key expanded for repeated signing (the reference's
+        /// `falcon_expand_privkey` / `falcon_sign_tree`): the basis in FFT
+        /// form and the normalized ffLDL tree, computed once instead of in
+        /// every signature. Signing from it gives the SAME bytes as
+        /// `signRandomized` / `signPadded` under the `SigningKey` it came
+        /// from, for the same `rng`.
+        ///
+        /// Large — 56 KiB at Falcon-512, 120 KiB at Falcon-1024 — so it is
+        /// filled in place (`fromSigningKey`) in memory the caller owns. It
+        /// is secret: wipe it with `secureZero` when signing is done. A
+        /// wiped key, like a wiped `SigningKey`, signs nothing
+        /// (`error.TooManyRetries`).
+        pub const ExpandedSigningKey = struct {
+            const Ek = @This();
+
+            inner: ffsampling.Expanded(Ring),
+
+            /// Expand `sk` into `out`. The scratch runs one frame down and
+            /// the stack it dirtied is zeroed (`burn.zig`).
+            pub fn fromSigningKey(out: *Ek, sk: *const Self.SigningKey) void {
+                burn.run(burn.by(logn_, burn.sign_burn), void, expandBody, .{ out, sk });
+            }
+
+            fn expandBody(out: *Ek, sk: *const Self.SigningKey) void {
+                ffsampling.expand(Ring, &sk.tree, &out.inner);
+            }
+
+            /// `signRandomized` from the expanded key.
+            pub fn signRandomized(
+                ek: *const Ek,
+                msg: []const u8,
+                rng: std.Random,
+                nonce_out: *[nonce_length]u8,
+                sig_out: []u8,
+            ) Self.Signer.SignError!usize {
+                return Self.Signer.signWithRng(&ek.inner, msg, rng, nonce_out, sig_out, Self.sig_bound);
+            }
+
+            /// `signPadded` from the expanded key.
+            pub fn signPadded(
+                ek: *const Ek,
+                msg: []const u8,
+                rng: std.Random,
+                out: *[Self.padded_sig_length]u8,
+            ) Self.Signer.SignError!void {
+                return signPaddedWith(&ek.inner, msg, rng, out);
+            }
+
+            /// Zero the expanded key in place; idempotent.
+            pub fn secureZero(ek: *Ek) void {
+                std.crypto.secureZero(u8, std.mem.asBytes(&ek.inner));
+            }
+        };
+
         // Deliberately ABSENT: a seeded "deterministic" signing mode.
         //
         // This module used to expose `signDeterministic(sk, msg, seed)`,
@@ -415,6 +480,8 @@ pub const openNistSignedMessage = P512.openNistSignedMessage;
 
 /// A generated Falcon-512 signing key (NTRU basis + signing state).
 pub const SigningKey = P512.SigningKey;
+/// A Falcon-512 signing key expanded for repeated signing (see `Params.ExpandedSigningKey`).
+pub const ExpandedSigningKey = P512.ExpandedSigningKey;
 pub const KeygenError = P512.KeygenError;
 pub const generateKeyPair = P512.generateKeyPair;
 pub const signRandomized = P512.signRandomized;
@@ -443,6 +510,7 @@ pub const openNistSignedMessage1024 = P1024.openNistSignedMessage;
 
 /// A generated Falcon-1024 signing key (NTRU basis + signing state).
 pub const SigningKey1024 = P1024.SigningKey;
+pub const ExpandedSigningKey1024 = P1024.ExpandedSigningKey;
 pub const KeygenError1024 = P1024.KeygenError;
 pub const generateKeyPair1024 = P1024.generateKeyPair;
 pub const signRandomized1024 = P1024.signRandomized;

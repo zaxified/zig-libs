@@ -46,7 +46,7 @@ module doc).
 
 ## Not provided
 
-Expanded signing keys, a native-FP fast path and a deterministic signing mode:
+A native-FP fast path and a deterministic signing mode:
 see SPEC.md *What is deliberately not done* and *Backlog / deferred*. Signatures
 come in the compressed format the KATs use and in the padded (fixed-size) format
 of liboqs/PQClean `Falcon-padded-512/-1024`: `signPadded` / `signPadded1024`
@@ -96,6 +96,18 @@ var sig_buf: [falcon.max_sig_field_length]u8 = undefined;
 const len = try falcon.signRandomized(&signing_key, message, rng, &nonce_buf, &sig_buf);
 try public_key.verify(message, &nonce_buf, sig_buf[0..len]);
 // Falcon-1024: falcon.generateKeyPair1024 / signRandomized1024, same shape.
+
+// Many signatures under one key: expand it once (the reference's
+// falcon_expand_privkey). Same bytes as signRandomized for the same rng,
+// about twice as fast per signature. 56 KiB (120 KiB for Falcon-1024):
+// put it where the caller owns it, and wipe it when done.
+const ek = try allocator.create(falcon.ExpandedSigningKey);
+defer allocator.destroy(ek);
+ek.fromSigningKey(&signing_key);
+defer ek.secureZero();
+const len2 = try ek.signRandomized(message, rng, &nonce_buf, &sig_buf);
+try public_key.verify(message, &nonce_buf, sig_buf[0..len2]);
+// ek.signPadded(message, rng, &padded) for the padded format.
 ```
 
 ## Verify

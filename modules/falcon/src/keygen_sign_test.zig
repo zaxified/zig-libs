@@ -230,3 +230,64 @@ test "randomized keygen -> sign -> verify: a tampered message is rejected by Pub
         pk.verify("a different message entirely", &nonce, sig_buf[0..len]),
     );
 }
+
+fn expandedMatches(
+    comptime SK: type,
+    comptime EK: type,
+    comptime PK: type,
+    comptime gen: anytype,
+    comptime signR: anytype,
+    comptime signP: anytype,
+    comptime field_len: usize,
+    comptime padded_len: usize,
+    seed: u64,
+) !void {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const sk = try gpa.create(SK);
+    defer gpa.destroy(sk);
+    var pk: PK = undefined;
+    try gen(prng.random(), sk, &pk);
+    const ek = try gpa.create(EK);
+    defer gpa.destroy(ek);
+    ek.fromSigningKey(sk);
+
+    var msg_buf: [40]u8 = undefined;
+    for (0..12) |i| {
+        const msg = std.fmt.bufPrint(&msg_buf, "expanded key message {d}", .{i}) catch unreachable;
+        // Same rng stream for both forms -> same nonce, same signature.
+        var ra = std.Random.DefaultPrng.init(seed ^ (i + 1));
+        var rb = std.Random.DefaultPrng.init(seed ^ (i + 1));
+        var na: [falcon.nonce_length]u8 = undefined;
+        var nb: [falcon.nonce_length]u8 = undefined;
+        var sa: [field_len]u8 = undefined;
+        var sb: [field_len]u8 = undefined;
+        const la = try signR(sk, msg, ra.random(), &na, &sa);
+        const lb = try ek.signRandomized(msg, rb.random(), &nb, &sb);
+        try std.testing.expectEqualSlices(u8, &na, &nb);
+        try std.testing.expectEqualSlices(u8, sa[0..la], sb[0..lb]);
+        try pk.verify(msg, &nb, sb[0..lb]);
+
+        var pa: [padded_len]u8 = undefined;
+        var pb: [padded_len]u8 = undefined;
+        try signP(sk, msg, ra.random(), &pa);
+        try ek.signPadded(msg, rb.random(), &pb);
+        try std.testing.expectEqualSlices(u8, &pa, &pb);
+        try pk.verifyPadded(msg, &pb);
+    }
+
+    // A wiped expanded key signs nothing, and says so.
+    ek.secureZero();
+    for (std.mem.asBytes(ek)) |b| try std.testing.expectEqual(@as(u8, 0), b);
+    var n: [falcon.nonce_length]u8 = undefined;
+    var s: [field_len]u8 = undefined;
+    try std.testing.expectError(error.TooManyRetries, ek.signRandomized("after wipe", prng.random(), &n, &s));
+}
+
+test "ExpandedSigningKey (Falcon-512): same nonce and bytes as the SigningKey for the same rng, compressed and padded; wiped key refused" {
+    try expandedMatches(falcon.SigningKey, falcon.ExpandedSigningKey, falcon.PublicKey, falcon.generateKeyPair, falcon.signRandomized, falcon.signPadded, falcon.max_sig_field_length, falcon.padded_sig_length, 0xe4a9_0512);
+}
+
+test "ExpandedSigningKey (Falcon-1024): same nonce and bytes as the SigningKey for the same rng, compressed and padded; wiped key refused" {
+    try expandedMatches(falcon.SigningKey1024, falcon.ExpandedSigningKey1024, falcon.PublicKey1024, falcon.generateKeyPair1024, falcon.signRandomized1024, falcon.signPadded1024, falcon.max_sig_field_length_1024, falcon.padded_sig_length_1024, 0xe4a9_1024);
+}
