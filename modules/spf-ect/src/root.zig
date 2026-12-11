@@ -1571,6 +1571,54 @@ test "ECT: algorithm range, mask table, and a short BridgeID table" {
     try testing.expectError(error.MissingBridgeId, ectTree(testing.allocator, &g, 0, &ect));
 }
 
+test "ECT: ECT-MASK table equals RFC 6329 §12 (transcribed, not read back from the code)" {
+    // §12: ECT-MASK{1..16} = 0x00 0xFF 0x88 0x77 0x44 0x33 0xCC 0xBB 0x22 0x11 0x66 0x55 0xAA 0x99 0xDD 0xEE.
+    const rfc = [16]u8{ 0x00, 0xFF, 0x88, 0x77, 0x44, 0x33, 0xCC, 0xBB, 0x22, 0x11, 0x66, 0x55, 0xAA, 0x99, 0xDD, 0xEE };
+    try testing.expectEqualSlices(u8, &rfc, &ect_masks);
+    try testing.expectEqual(@as(u32, 0x0080C201), ect_algorithm_first);
+    try testing.expectEqual(@as(u32, 0x0080C210), ect_algorithm_last);
+}
+
+test "ECT: compareEct / compareEctAlloc order by the ascending masked-key lists, with duplicate and zero keys" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Mask 0 (00-80-C2-01): key == BridgeID. Nodes 1 and 2 share a BridgeID (outside the unique-ID
+    // contract, but the lists are multisets: [5,5] is a valid sorted list), node 0 has the key 0.
+    const ids = [_]u64{ 0, 5, 5, 7, 9 };
+    const ect = try Ect.fromAlgorithm(ect_algorithm_first, &ids);
+    const Case = struct { a: []const NodeId, b: []const NodeId, want: Order };
+    const cases = [_]Case{
+        // [0,5] < [5,7]: the zero key must be emitted, not skipped as "already seen".
+        .{ .a = &.{ 0, 1 }, .b = &.{ 2, 3 }, .want = .lt },
+        // [5,5] < [5,7] and [5,5] < [7,9]: a duplicate key counts twice.
+        .{ .a = &.{ 1, 2 }, .b = &.{ 1, 3 }, .want = .lt },
+        .{ .a = &.{ 1, 2 }, .b = &.{ 3, 4 }, .want = .lt },
+        // [5,5,7] < [5,7,9]; [5,7,9] > [5,5,7].
+        .{ .a = &.{ 1, 3, 4 }, .b = &.{ 1, 2, 3 }, .want = .gt },
+        .{ .a = &.{ 2, 1, 3 }, .b = &.{ 1, 3, 4 }, .want = .lt },
+        // [5,5,9] < [5,7,9]
+        .{ .a = &.{ 1, 4, 2 }, .b = &.{ 2, 3, 4 }, .want = .lt },
+        // Same key multiset, different paths: comparePaths decides (equal node multisets -> lexicographic).
+        .{ .a = &.{ 1, 2 }, .b = &.{ 2, 1 }, .want = .lt },
+        .{ .a = &.{ 2, 1 }, .b = &.{ 1, 2 }, .want = .gt },
+        // Fewer hops first, whatever the keys.
+        .{ .a = &.{ 4, 3 }, .b = &.{ 0, 1, 2 }, .want = .lt },
+        .{ .a = &.{ 0, 1, 2 }, .b = &.{ 4, 3 }, .want = .gt },
+        // Identical paths.
+        .{ .a = &.{ 1, 2, 3 }, .b = &.{ 1, 2, 3 }, .want = .eq },
+    };
+    for (cases) |c| {
+        try testing.expectEqual(c.want, compareEct(&ect, c.a, c.b));
+        try testing.expectEqual(c.want, try compareEctAlloc(&ect, arena, c.a, c.b));
+    }
+    // A zero key on the higher node ids: [0,5] < [3,5] although node 2 sorts after nodes 0 and 1.
+    const ids0 = [_]u64{ 3, 5, 0 };
+    const e0 = try Ect.fromAlgorithm(ect_algorithm_first, &ids0);
+    try testing.expectEqual(Order.lt, compareEct(&e0, &.{ 2, 1 }, &.{ 0, 1 }));
+    try testing.expectEqual(Order.gt, compareEct(&e0, &.{ 0, 1 }, &.{ 2, 1 }));
+}
+
 /// RFC 6329 §11 read literally, as the brute-force reference: fewer hops, then the lower masked BridgeID among
 /// the nodes one path has and the other has not. `null` when the RFC gives no verdict (same node set).
 fn rfcEctLess(ect: *const Ect, a: Path, b: Path) ?bool {
