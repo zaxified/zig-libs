@@ -187,7 +187,7 @@ declare -A TARGETS=(
     [ecvrf]="prove verify p256_tai p256_sswu"
     [ed448]="full ladder"
     [k256]="field mul comb sign ecdsa combblind signblind ecdsablind"
-    [montint]="small portable asmcore field ffcontrol dyn safeprime"
+    [montint]="small portable asmcore kara field ffcontrol dyn safeprime"
     # ── added 2026-09-09, A1 R2's first four ────────────────────────────────
     [p256]="comb sign secpt ecdh"
     [rsa]="crt crtbl crtcache noncrt keygen oaepnf pemenc pemdec"
@@ -587,6 +587,7 @@ declare -A PATTERN=(
     [montint/small]='montint[.]zig|limbs[.]zig|asm_core[.]zig'
     [montint/portable]='montint[.]zig|limbs[.]zig|asm_core[.]zig'
     [montint/asmcore]='montint[.]zig|limbs[.]zig|asm_core[.]zig'
+    [montint/kara]='montint[.]zig|limbs[.]zig|asm_core[.]zig'
     # `field` (2026-10-02): `Field(p)` over the bls12_381 scalar order, the
     # backend of `bls12_381.Fr`/`bn254.Fr`. `ffcontrol` is the positive control:
     # the replaced std.crypto.ff path on the same operands, counted in ff.zig only
@@ -1154,6 +1155,7 @@ declare -A LABEL=(
     [montint/small]='montint src'
     [montint/portable]='montint src'
     [montint/asmcore]='montint src'
+    [montint/kara]='montint src (Karatsuba block kernels, L=128)'
     [montint/field]='montint Field(r) (Fr backend)'
     [montint/ffcontrol]='montint ffcontrol (std.crypto.ff, positive control)'
     [montint/dyn]='montint DynModint (secret modulus)'

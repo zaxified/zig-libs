@@ -170,7 +170,7 @@ fn fixedDiff(comptime L: usize, rand: std.Random, trials: usize) !void {
     }
 }
 
-test "differential: fixed-L asm kernels (mul, sqr) == portable CIOS (L = 2, 8, 16, 24, 32, 48, 64)" {
+test "differential: fixed-L asm kernels (mul, sqr) == portable CIOS (L = 2, 8, 16, 24, 32, 48, 64, 128)" {
     if (!gate.asm_core_implemented) return error.SkipZigTest;
     if (!asm_core.supported) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0xF1_7ED_C105);
@@ -182,6 +182,8 @@ test "differential: fixed-L asm kernels (mul, sqr) == portable CIOS (L = 2, 8, 1
     try fixedDiff(32, rand, 1000);
     try fixedDiff(48, rand, 300);
     try fixedDiff(64, rand, 300);
+    // L = 128: both Karatsuba paths (`kara_mul_min_limbs`, `kara_sqr_min_limbs`).
+    try fixedDiff(128, rand, 60);
 }
 
 // ── 2a'. almost-Montgomery block kernels ────────────────────────
@@ -310,7 +312,7 @@ fn lazyBlockDiff(comptime L: usize, rand: std.Random, trials: usize) !void {
     try std.testing.expect(above_m > trials / 16);
 }
 
-test "differential: almost-Montgomery block kernels == exact REDC model (L = 16, 24, 32, 48, 64)" {
+test "differential: almost-Montgomery block kernels == exact REDC model (L = 16, 24, 32, 48, 64, 128)" {
     if (!gate.asm_core_implemented) return error.SkipZigTest;
     if (!asm_core.supported) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0xA1_0057_3017);
@@ -320,6 +322,7 @@ test "differential: almost-Montgomery block kernels == exact REDC model (L = 16,
     try lazyBlockDiff(32, rand, 1000);
     try lazyBlockDiff(48, rand, 300);
     try lazyBlockDiff(64, rand, 300);
+    try lazyBlockDiff(128, rand, 60);
 }
 
 // `powMont` (the lazy ladder where `lazy_ladder`) against a canonical
@@ -369,7 +372,7 @@ fn powLadderDiff(comptime L: usize, rand: std.Random, trials: usize) !void {
     }
 }
 
-test "differential: powMont (almost-Montgomery ladder) == canonical ladder (L = 16, 24, 32, 48, 64)" {
+test "differential: powMont (almost-Montgomery ladder) == canonical ladder (L = 16, 24, 32, 48, 64, 128)" {
     var prng = std.Random.DefaultPrng.init(0x9A_DDE2_1115);
     const rand = prng.random();
     try std.testing.expect(Modint(1024).lazy_ladder == (asm_core.supported and gate.asm_core_implemented and montint.asm_unroll));
@@ -378,6 +381,7 @@ test "differential: powMont (almost-Montgomery ladder) == canonical ladder (L = 
     try powLadderDiff(32, rand, 8);
     try powLadderDiff(48, rand, 4);
     try powLadderDiff(64, rand, 4);
+    try powLadderDiff(128, rand, 1);
 }
 
 fn randBelow(comptime M: type, rand: std.Random, m: *const M.Elem) M.Elem {

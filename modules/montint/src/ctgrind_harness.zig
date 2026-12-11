@@ -169,13 +169,14 @@ fn printElem(comptime M: type, name: []const u8, m: *const M, v: *const M.Elem) 
     std.debug.print("{s}={x}\n", .{ name, out });
 }
 
-const Target = enum { small, portable, asmcore, field, ffcontrol, dyn, safeprime };
+const Target = enum { small, portable, asmcore, kara, field, ffcontrol, dyn, safeprime };
 const Taint = enum { yes, no };
 
 fn parseTarget(s: []const u8) !Target {
     if (std.mem.eql(u8, s, "small")) return .small;
     if (std.mem.eql(u8, s, "portable")) return .portable;
     if (std.mem.eql(u8, s, "asmcore")) return .asmcore;
+    if (std.mem.eql(u8, s, "kara")) return .kara;
     if (std.mem.eql(u8, s, "field")) return .field;
     if (std.mem.eql(u8, s, "ffcontrol")) return .ffcontrol;
     if (std.mem.eql(u8, s, "dyn")) return .dyn;
@@ -516,6 +517,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
         .portable => try runPow(512, "portable", tainted),
         .asmcore => try runPow(2048, "asm", tainted),
+        // L = 128: the block kernels with their Karatsuba product and
+        // square (`asm_core.kara_mul_min_limbs` / `kara_sqr_min_limbs`),
+        // whose middle-term sign is a mask on a secret borrow.
+        .kara => try runPow(8192, "kara", tainted),
         .field => try runField(tainted),
         .ffcontrol => try runFfControl(tainted),
         .dyn => {

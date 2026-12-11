@@ -895,6 +895,57 @@ fn condSubFixedZig(comptime L: usize, z: *[L]u64, top: u64, m: *const [L]u64) vo
     }
 }
 
+test "karaProduct / karaSquare == productBlock / block square (L = 32, 64, 128), sign and carry edges" {
+    if (comptime !supported) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x4B_A2A_75B);
+    const rand = prng.random();
+    inline for (.{ 32, 64, 128 }) |L| {
+        const h = L / 2;
+        for (0..400) |t| {
+            var a: [L]u64 = undefined;
+            var b: [L]u64 = undefined;
+            for (&a, &b) |*x, *y| {
+                x.* = rand.int(u64);
+                y.* = rand.int(u64);
+            }
+            // Edges of the middle term: equal halves (|a0 − a1| = 0), halves
+            // that differ only in the lowest word (a borrow through every
+            // word), all-ones (the largest middle, top word 1), zero.
+            switch (t % 8) {
+                0 => @memcpy(a[h..], a[0..h]),
+                1 => {
+                    @memcpy(b[0..h], b[h..]);
+                    b[0] +%= 1;
+                },
+                2 => {
+                    a = @splat(~@as(u64, 0));
+                    b = @splat(~@as(u64, 0));
+                },
+                3 => b = @splat(0),
+                4 => {
+                    // a0 < a1 and b1 < b0: both differences negative, p added.
+                    a[L - 1] |= 1 << 63;
+                    a[h - 1] &= (1 << 63) - 1;
+                    b[h - 1] |= 1 << 63;
+                    b[L - 1] &= (1 << 63) - 1;
+                },
+                else => {},
+            }
+            var want: [2 * L]u64 = @splat(0);
+            var got: [2 * L]u64 = @splat(0);
+            productBlock(L, &want, &a, &b);
+            karaProduct(L, &got, &a, &b);
+            try std.testing.expectEqualSlices(u64, &want, &got);
+            want = @splat(0);
+            got = @splat(0);
+            crossBlock(L, &want, &a);
+            doubleDiag(L, &want, &a);
+            karaSquare(L, &got, &a);
+            try std.testing.expectEqualSlices(u64, &want, &got);
+        }
+    }
+}
+
 test "condSubFixed (asm) == condSubFixedZig at the decision edges" {
     if (comptime !supported) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0xC0D5_0B);
@@ -1338,13 +1389,150 @@ pub fn montMulBlockLazy(comptime L: usize, z: *[L]u64, a: *const [L]u64, b: *con
     mulBlockImpl(L, true, z, a, b, m, n0inv);
 }
 
+/// From this many limbs (and `L % 16 == 0`) the block multiply forms its
+/// product with one level of Karatsuba over `productBlock(L / 2)`
+/// (`karaProduct`) instead of `productBlock(L)`; the REDC is unchanged.
+pub const kara_mul_min_limbs: usize = 64;
+/// The same for the block square (`karaSquare`).
+pub const kara_sqr_min_limbs: usize = 128;
+
+fn useKaraMul(comptime L: usize) bool {
+    return L % 16 == 0 and L >= kara_mul_min_limbs and L >= 32;
+}
+fn useKaraSqr(comptime L: usize) bool {
+    return L % 16 == 0 and L >= kara_sqr_min_limbs and L >= 32;
+}
+
+/// `d = |x − y|` over `h` words; returns 1 iff `x < y`. Branch-free: the
+/// borrow becomes a mask (laundered, so LLVM cannot turn the negation back
+/// into a branch on it) and the negation is `(d ^ mask) + (mask & 1)`.
+fn absDiff(comptime h: usize, d: *[h]u64, x: *const [h]u64, y: *const [h]u64) u64 {
+    var borrow: u64 = 0;
+    for (0..h) |i| {
+        const s1 = @subWithOverflow(x[i], y[i]);
+        const s2 = @subWithOverflow(s1[0], borrow);
+        d[i] = s2[0];
+        borrow = @as(u64, s1[1]) | s2[1];
+    }
+    const mask = blackBox(0 -% borrow);
+    var c: u64 = mask & 1;
+    for (0..h) |i| {
+        const s = @addWithOverflow(d[i] ^ mask, c);
+        d[i] = s[0];
+        c = s[1];
+    }
+    return borrow;
+}
+
+/// `A[h ..][0..L+1-ish] += top·B^L + t`, the carry propagated to the end of
+/// `A` (2L words) over a fixed range, whatever the values.
+fn addMiddle(comptime L: usize, A: *[2 * L]u64, t: *const [L]u64, top: u64) void {
+    const h = L / 2;
+    var c: u64 = 0;
+    for (0..L) |i| {
+        const s1 = @addWithOverflow(A[h + i], t[i]);
+        const s2 = @addWithOverflow(s1[0], c);
+        A[h + i] = s2[0];
+        c = @as(u64, s1[1]) | s2[1];
+    }
+    var add: u64 = top +% c; // top ∈ {0, 1}, c ∈ {0, 1}: no wrap
+    for (h + L..2 * L) |i| {
+        const s = @addWithOverflow(A[i], add);
+        A[i] = s[0];
+        add = s[1];
+    }
+}
+
+/// `A = a·b` (A: 2L words, zeroed by the caller) by one level of subtractive
+/// Karatsuba: `z0 = a0·b0`, `z2 = a1·b1`, `p = |a0 − a1|·|b1 − b0|` (three
+/// `productBlock(L/2)`), middle `z0 + z2 ± p` with the sign `sa ^ sb` applied
+/// as a mask — no branch and no table on a secret. Every scratch word is wiped.
+fn karaProduct(comptime L: usize, A: *[2 * L]u64, a: *const [L]u64, b: *const [L]u64) void {
+    const h = L / 2;
+    productBlock(h, A[0..L], a[0..h], b[0..h]);
+    productBlock(h, A[L .. 2 * L], a[h..L], b[h..L]);
+    var da: [h]u64 = undefined;
+    var db: [h]u64 = undefined;
+    var p: [L]u64 = undefined;
+    var t: [L]u64 = undefined;
+    const sa = absDiff(h, &da, a[0..h], a[h..L]);
+    const sb = absDiff(h, &db, b[h..L], b[0..h]);
+    zeroWords(L, &p);
+    productBlock(h, &p, &da, &db);
+    // t = z0 + z2 (carry c1), then t += (p ^ mask) + neg: two's-complement
+    // subtraction of p when the product of the differences is negative.
+    var c1: u64 = 0;
+    for (0..L) |i| {
+        const s1 = @addWithOverflow(A[i], A[L + i]);
+        const s2 = @addWithOverflow(s1[0], c1);
+        t[i] = s2[0];
+        c1 = @as(u64, s1[1]) | s2[1];
+    }
+    const neg = sa ^ sb;
+    const mask = blackBox(0 -% neg);
+    var c: u64 = neg;
+    for (0..L) |i| {
+        const s1 = @addWithOverflow(t[i], p[i] ^ mask);
+        const s2 = @addWithOverflow(s1[0], c);
+        t[i] = s2[0];
+        c = @as(u64, s1[1]) | s2[1];
+    }
+    // The middle term a0·b1 + a1·b0 is < 2·B^L: its top word is 0 or 1.
+    addMiddle(L, A, &t, c1 +% mask +% c);
+    zeroWords(h, &da);
+    zeroWords(h, &db);
+    zeroWords(L, &p);
+    zeroWords(L, &t);
+}
+
+/// `X = x²` (X: 2h words, zeroed by the caller) through the block square's
+/// first two phases.
+fn sqrHalf(comptime h: usize, X: *[2 * h]u64, x: *const [h]u64) void {
+    crossBlock(h, X, x);
+    doubleDiag(h, X, x);
+}
+
+/// `A = a²` (A: 2L words, zeroed by the caller) by one level of Karatsuba:
+/// `z0 = a0²`, `z2 = a1²`, `p = (a0 − a1)²`, middle `z0 + z2 − p = 2·a0·a1`
+/// (never negative: no sign). Every scratch word is wiped.
+fn karaSquare(comptime L: usize, A: *[2 * L]u64, a: *const [L]u64) void {
+    const h = L / 2;
+    sqrHalf(h, A[0..L], a[0..h]);
+    sqrHalf(h, A[L .. 2 * L], a[h..L]);
+    var da: [h]u64 = undefined;
+    var p: [L]u64 = undefined;
+    var t: [L]u64 = undefined;
+    _ = absDiff(h, &da, a[0..h], a[h..L]);
+    zeroWords(L, &p);
+    sqrHalf(h, &p, &da);
+    var c1: u64 = 0;
+    for (0..L) |i| {
+        const s1 = @addWithOverflow(A[i], A[L + i]);
+        const s2 = @addWithOverflow(s1[0], c1);
+        t[i] = s2[0];
+        c1 = @as(u64, s1[1]) | s2[1];
+    }
+    var bw: u64 = 0;
+    for (0..L) |i| {
+        const s1 = @subWithOverflow(t[i], p[i]);
+        const s2 = @subWithOverflow(s1[0], bw);
+        t[i] = s2[0];
+        bw = @as(u64, s1[1]) | s2[1];
+    }
+    // 2·a0·a1 < 2·B^L: the top word c1 − bw is 0 or 1.
+    addMiddle(L, A, &t, c1 -% bw);
+    zeroWords(h, &da);
+    zeroWords(L, &p);
+    zeroWords(L, &t);
+}
+
 fn mulBlockImpl(comptime L: usize, comptime lazy: bool, z: *[L]u64, a: *const [L]u64, b: *const [L]u64, m: *const [L]u64, n0inv: u64) void {
     if (comptime supported) {
         comptime std.debug.assert(L % 8 == 0 and L >= block_min_limbs);
         var A: [2 * L]u64 = undefined;
         zeroWords(2 * L, &A);
         defer zeroWords(2 * L, &A);
-        productBlock(L, &A, a, b);
+        if (comptime useKaraMul(L)) karaProduct(L, &A, a, b) else productBlock(L, &A, a, b);
         const top = redcBlock(L, &A, m, n0inv);
         if (lazy) condSubTopInto(L, z, A[L..], top, m) else condSubInto(L, z, A[L..], top, m);
     } else {
@@ -1372,8 +1560,10 @@ fn sqrBlockImpl(comptime L: usize, comptime lazy: bool, z: *[L]u64, a: *const [L
         var A: [2 * L]u64 = undefined;
         zeroWords(2 * L, &A);
         defer zeroWords(2 * L, &A);
-        crossBlock(L, &A, a);
-        doubleDiag(L, &A, a);
+        if (comptime useKaraSqr(L)) karaSquare(L, &A, a) else {
+            crossBlock(L, &A, a);
+            doubleDiag(L, &A, a);
+        }
         const top = redcBlock(L, &A, m, n0inv);
         if (lazy) condSubTopInto(L, z, A[L..], top, m) else condSubInto(L, z, A[L..], top, m);
     } else {

@@ -215,10 +215,15 @@ a different regime (see its SPEC's reuse map).
   single-level Karatsuba full-product are shipped and mutually cross-checked
   (they are each other's anchor). CIOS itself is O(n²) interleaved — matching
   OpenSSL `mont5`, whose 2048/4096 win is `MULX/ADX`, **not** Karatsuba — so the
-  Karatsuba/schoolbook pair is the building block for the **deferred** large-size
-  SOS path (separate full multiply, then a Montgomery reduce), not wired into
-  the modmul yet. The threshold (`karatsuba_threshold = 16`) is descriptive; the
-  tuned crossover is a bench-time question.
+  portable Karatsuba/schoolbook pair stays a building block and an anchor
+  (`karatsuba_threshold = 16` is descriptive). The modmul's own large-size path
+  (2026-12-11) is the asm block engine's: `montMulBlock` at `L % 16 == 0`,
+  `L >= kara_mul_min_limbs` (64) and `montSqrBlock` at `L >= kara_sqr_min_limbs`
+  (128) form their product by one level of subtractive Karatsuba over
+  `productBlock(L/2)` (`karaProduct`: `z0 + z2 ± |a0 − a1|·|b1 − b0|`, the sign a
+  laundered mask) and the square over the half square (`karaSquare`:
+  `z0 + z2 − (a0 − a1)²`, no sign), then the unchanged asm REDC. Every scratch
+  word is wiped. See Speed for the measured crossover.
 
 ## The asm core
 
@@ -277,7 +282,7 @@ and the final subtract must stay a `CMOV`/masked select, not a `Jcc`.
 
 `scripts/checks/ctgrind.sh montint` (harness: [`src/ctgrind_harness.zig`](src/ctgrind_harness.zig)) measures the
 constant-time contract with valgrind/memcheck. Targets: `small` (`Modint(256)`, L=4), `portable` (`Modint(512)`, L=8),
-`asmcore` (`Modint(2048)`, L=32), `field`, `dyn` (secret modulus; L=16 and L=32), `safeprime` (2026-12-08: the kept
+`asmcore` (`Modint(2048)`, L=32), `kara` (2026-12-11: `Modint(8192)`, L=128, both Karatsuba block kernels; 0 in-file), `field`, `dyn` (secret modulus; L=16 and L=32), `safeprime` (2026-12-08: the kept
 prime's path of `prime.generateSafe` on a tainted safe-prime pair, Oakley group 2 — `sieveRejectsSafeCt(x)` and
 Miller-Rabin on `x` and `p` at 1023/1024 bits; 7 in-file, all verdicts: `fromLimbsBits`' one check, and per
 Miller-Rabin run the round verdict and the `s`-bounded squaring loop; the sieve adds none) and the positive control
@@ -583,7 +588,7 @@ Consumer build options (CONVENTIONS §4.2):
 - *BOUNCED (hardware):* **aarch64 asm core (`UMULH`/`ADCS`)** (survey 2026-09-30): arm64 servers and phones run the portable CIOS only (~1.5×
   slower than amd64 asm at 2048 bits, by the module's own ff→portable→asm ratios). Effort M-L, untestable without arm64
   CI. Fits §2.
-- *Measured 2026-12-05, not done:* **Large-size SOS + Karatsuba modmul path.** Best of 7 timing rounds, pinned core in the shield, ReleaseFast, full-width random modulus, ns per operation: `montMul` (asm CIOS, reduce included) vs the portable `limbs.mulSchoolbook` full product alone vs `limbs.mulKaratsuba` (one level, schoolbook sub-products): 1024 bit 233.7 / 166.2 / 319.0; 2048 bit 830.5 / 938.4 / 926.9; 4096 bit 3172 / 4144 / 3209; 8192 bit 12452 / 16169 / 12862; 16384 bit 49330 / 67319 / 50605. The product alone, before any Montgomery reduce, is no faster than the whole asm `montMul` at any size from 2048 to 16384 bits (the asm limb multiply-add runs at about 1.2 cycles, the portable `u128` one at about 2.6), so an SOS path built on the portable Karatsuba cannot win, however the crossover is tuned; two more Karatsuba levels would reach about 38 us at 16384 bits for the product plus a portable n^2 reduce (about 33 us) against 49 us. A win needs an asm full-product kernel (a different project: the `MULX/ADX` schoolbook with Karatsuba above it), so the item is closed as no-gain. `karatsuba_threshold` stays descriptive.
+- *Closed 2026-12-11:* **Large-size Karatsuba modmul path.** The 2026-12-05 measurement (portable Karatsuba product alone no faster than the whole asm `montMul`) held for the PORTABLE product; the asm block engine already had the asm full product (`productBlock`) and REDC, so one Karatsuba level over `productBlock(L/2)` was built there (see Karatsuba / large sizes). Best of 7, shield, ns: mul 4096 3155–3165 vs 3186–3263, 8192 11516–11645 vs 12340–12406 (−6 %), 16384 44409–44843 vs 48375–49129 (−9 %); sqr 4096 +3–4 % (so not used there), 8192 −1 %, 16384 −3 %; powMont 8192 −1–2 %, 16384 −3–5 %. At L = 32 the Karatsuba product was 5 % slower (mul_2048 962 vs 896–929 ns; exp_2048 +8 %), at L = 48 in noise. Kept crossovers: mul 64 limbs (card bench mul_4096 3334–3364 vs 3413–3419 ns, exp_4096 −1 %), sqr 128. ctgrind `kara` 0 in-file. A second Karatsuba level and an in-place middle (no `t` copy) are not measured.
 - *Closed 2026-12-09:* the stack probe of the safe-prime search. The two `secureZero` wipes in `isProbablePrimeBe` cannot be isolated by a probe (montint's callee frames keep copies of the candidate, as `generateSafe`'s doc says: the caller burns); what is probed is that contract, on the one consumer path: `threshold_ecdsa`'s `src/primes_stackprobe_test.zig` runs `aux_info.Primes.generate`'s body and burn at 256 bits per prime with the four primes as needles and the residue rule for every intermediate — clean, and removing the burn fails it (35 needle windows, 5 KB of residue). Under that burn the two wipes are equivalent (defence in depth for a caller that forgets to burn). The constant-time half was closed by ctgrind `safeprime` (2026-12-08).
 - *BOUNCED (hardware):* **Per-µarch tuning of the small-L cutoffs** (`asm_min_limbs`, `sqr_min_limbs`, `fixed_min_limbs` are single-host
   measurements).
