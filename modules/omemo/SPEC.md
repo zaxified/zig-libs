@@ -284,7 +284,6 @@ several chains, nor the per-message limit exactly at 1000).
 
 - XEdDSA verification for legacy peers: only with legacy 0.3, parked with it (2026-12-11).
 - **A second oracle against a non-Python implementation** (Dino's libomemo-c, GPL-3.0: run as a foreign oracle only, never read into the module, per the licence policy; its signing path is XEd25519 and its identity form differs, which the python oracle cannot exercise). Not byte-compared in this survey. Size: medium.
-- **Done 2026-12-09** (kept here as a pointer): XML + base64 codecs of the three payloads (`stanza.zig`) and the XEP-0420 envelope helpers (`sce.zig`); see "XML layer".
 
 ### Deliberately excluded (survey 2026-12-06)
 

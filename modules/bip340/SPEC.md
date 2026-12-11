@@ -367,27 +367,18 @@ What made it fast, all of it in `k256` (so its numbers move with `k256`):
 In this module: verify computes `s` and `−e` as plain integers, `verifyLifted` skips the square
 root, and `sign` is not charged a `verify` unless `self_verify` is set.
 
+Batch verification (per signature at 64 items, bench shield, 3 interleaved rounds, 2026-12-11): `verifyBatch` 29.0–30.5 µs,
+`verifyBatchLifted` 25.5–26.3 µs = 0.82–0.85× `verify` (30.4–31.5 µs); with 256-bit randomizers and no short split they were
+33.6–34.2 and 29.8–30.3 µs. The 2026-12-10 step before that (one ChaCha20 key per batch instead of a `randomSecure` call per
+item, plus `verifyBatchLifted`) took `verifyBatch` 36.3–36.8 → 33.7–34.3 µs and `verifyBatchLifted` to 29.7–30.7 µs against
+`verify` 30.0–30.6 µs. Per signature the two lifts cost 7.7 µs, `getrandom` 0.9 µs, the challenge hash 0.4 µs and the Straus
+multiply ~26 µs against ~30 µs for `verify`'s double-base multiply. 32 points per doubling chain instead of 16 gave nothing
+measurable (0.94–0.96× vs 0.95–0.97×) for twice the stack, so it was not kept. libsecp256k1 tried 128-bit randomizers only as
+a benchmark-only commit in PR #760 (~9 %); the decision to take them is in *Signing, verification and batch verification*. Pippenger does not beat Straus at 64
+items by an operation count.
+
 ## Backlog / deferred
 
-- ✅ **Batch verification ahead of `verify` (DONE 2026-12-11).** 128-bit randomizers (owner
-  2026-12-11) plus k256's short split in Straus: per signature at 64 items, shield, 3 interleaved
-  rounds, `verifyBatch` 33.6–34.2 → 29.0–30.5 µs, `verifyBatchLifted` 29.8–30.3 → 25.5–26.3 µs =
-  0.82–0.85× `verify` (30.4–31.5 µs). History of the finding below.
-- **(history) Batch verification at parity with `verify`, not ahead of it** (found 2026-12-10 as "`verifyBatch`
-  slower per signature than `verifyLifted`", measured the same day in the bench shield). The
-  finding compared a batch that lifts two square roots per item (~3.8 µs each) with a `verify`
-  row that lifts none. Measured per signature at 64 items: `getrandom` 0.9 µs, challenge hash
-  0.4 µs, the two lifts 7.7 µs, the Straus multiply ~26 µs against ~30 µs for `verify`'s own
-  double-base multiply. Done: one ChaCha20 key per batch instead of a `randomSecure` call per item,
-  and `verifyBatchLifted` for keys lifted beforehand: `verifyBatch` 36.3–36.8 → 33.7–34.3 µs,
-  `verifyBatchLifted` 29.7–30.7 µs against `verify` 30.0–30.6 µs (0.97–1.02×). 32 points per
-  doubling chain instead of 16 gave nothing measurable (0.94–0.96× vs 0.95–0.97×) for twice the
-  stack, so it was not kept. What is left is structural: the shared doubling chain saves about
-  what the `a_i·R_i` term adds, because BIP340 asks for 256-bit `a_i`. **Owner question:** 128-bit
-  randomizers (2^-128 forgery chance per batch, the curve's own security level; ed25519-dalek and
-  others do it) would halve that term, about 4 µs per signature. libsecp256k1 tried it only as a
-  benchmark-only commit in PR #760 (~9 %), noting that it departs from BIP340's batch algorithm.
-  Decided 2026-12-11 (owner: as the competition; PR #1134 ships 128-bit) → done above. Pippenger does not beat Straus at 64 items by an operation count.
 
 - **k256-side speed, all in `k256`** (verify is already 0.99–1.01× libsecp256k1, P2 met): the masked
   second folds of the weak form (~4 % against a branching form, rejected, see *What is deliberately not done*);

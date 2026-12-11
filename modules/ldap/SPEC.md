@@ -267,9 +267,7 @@ root DN unless noted:
 ## Backlog / deferred
 
 - RFC 4526 `(&)` / `(|)` if a consumer needs them.
-- `pg`'s service-entry parser (`config.parseLdapUrl`) is libpq's own manual reading (no
-  percent-escapes, exactly one attribute, libpq's error texts), not `ldap_url_parse`, so it was
-  not moved onto `ldap.url` (2026-12-05); revisit only if a consumer wants RFC 4516 semantics there.
+- Decided: `pg`'s service-entry parser (`config.parseLdapUrl`) stays libpq's own manual reading (no percent-escapes, exactly one attribute, libpq's error texts), not `ldap_url_parse`, so it was not moved onto `ldap.url` (2026-12-05); revisit only if a consumer wants RFC 4516 semantics there.
 
 ## Open
 

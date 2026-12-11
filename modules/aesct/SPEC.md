@@ -76,6 +76,12 @@ carries into the printed blocks; pinned as `control=`/`trap=` on the variant row
 `stackprobe_test.zig` (ReleaseFast). The by-value `init*` return a context holding the round keys by value;
 `*Into` writes it through the caller's pointer.
 
+**Adoption (done 2026-12-08):** `aesgcm` (generic backend + the stateless API on the software backend), `aescbc`, `aeskw`
+(KEK now expanded once per call), `aesccm`, `dtls`, `quic-crypto` (header protection), `zipstream`, `rsa` (openssh
+section) and `aeadframe` (`AesGcmChannel` on `aesgcm`) take the CT schedule. Their dead-stack burns are sized for the
+software backend (bodies ~20-26 KiB deep there). The remaining direct std AES key expansions in the collection are test
+oracles. Every module that takes `aesgcm` (tls*, hpke, noise, mls, ssh, ...) inherits the CT schedule.
+
 ## Limits and refusals
 
 Key sizes 16 and 32 bytes (the array types); AES-192 is `aes192`'s. No runtime check exists.
@@ -160,9 +166,4 @@ burn. Not a card figure.
 
 - **Scope survey** (SURVEY-PLAYBOOK.md): RustCrypto `aes` (fixsliced software backend, runtime AES-NI
   detection), BearSSL `aes_ct64`, Go `crypto/aes`. Needs one survey session.
-- **Adoption: done 2026-12-08.** `aesgcm` (generic backend + the stateless API on the software backend),
-  `aescbc`, `aeskw` (KEK now expanded once per call), `aesccm`, `dtls`, `quic-crypto` (header protection),
-  `zipstream`, `rsa` (openssh section), `aeadframe` (`AesGcmChannel` on `aesgcm`). Their dead-stack burns are sized
-  for the software backend (bodies ~20–26 KiB deep there; the probes were red before). The remaining direct std AES
-  key expansions in the collection are test oracles. Every module that takes `aesgcm` (tls*, hpke, noise, mls, ssh,
-  …) inherits the CT schedule. Open: a CI lane running the stack probes with `-Dcpu=x86_64` (none does today).
+- Open: a CI lane running the stack probes with `-Dcpu=x86_64` (none does today).

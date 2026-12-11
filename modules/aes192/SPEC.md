@@ -230,7 +230,7 @@ of EVP because the expansion runs in vector registers (*Design*) and the burn is
 
 ## Backlog / deferred
 
-- *(done 2026-12-08, moved to Performance)* Go `crypto/aes` key setup: measured, see Performance.
+None open.
 
 ## Open
 

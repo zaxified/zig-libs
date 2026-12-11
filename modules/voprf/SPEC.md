@@ -325,6 +325,8 @@ cross-checked: the same `DeriveKeyPair` key, byte-equal FullEvaluate outputs and
 blind scalar), our server's evaluation and proof finalized by CIRCL, CIRCL's finalized by us. The
 current figures, with their date, are the card's `**Performance:**` line; they are not repeated here.
 
+**`powC1` lever (kept 2026-12-11, O12):** `sqrt_ratio`'s `x^c1` runs a comptime sliding-window schedule (window 5, odd powers `x^1..x^31`) over the public exponent instead of square-and-multiply: one multiply per ~6 bits instead of one per set bit (P-256 ~127 multiplies to ~60, P-521 `c1 = 2^519 - 1` 518 to ~105). `bench-voprf` before/after on one loaded host: P-521 rows 0.93-0.98x their old time (OPRF client 0.926, POPRF client 0.946); P-256 and P-384 inside the run-to-run spread, as the operation count predicts (under 2 % of a row). Pinned by a differential test against the old square-and-multiply (edge elements and 128 hash_to_field outputs per curve) and the RFC 9380 vectors. Still constant time: the schedule, the table index and every multiply are fixed by the exponent.
+
 ## What is deliberately not done
 
 - **`GenerateKeyPair`/`RandomScalar` with an internal RNG** (§3.2/§2.1)
@@ -347,8 +349,6 @@ current figures, with their date, are the card's `**Performance:**` line; they a
 ## Backlog / deferred
 
 - **Performance leftovers (measured 2026-12-08, bench shield, one pinned core, ReleaseFast, 3 full runs of `bench-voprf`, other `hw` jobs running beside it):** ours/CIRCL v1.6.1, worst row per suite: ristretto255 0.69-0.79, P-256 0.85-1.00 (the 1.00 was one run of `p256_oprf_finalize`; the other two runs 0.85 and 0.86), P-384 0.49-0.58, P-521 0.20-0.21; best row 0.17-0.18. So every counted row is at or below CIRCL, and the worst row (P-256 OPRF finalize / blindEval) moves 0.84-1.00 between runs. Open lever, not needed for P2: the composite sums use one `mulPublic` per term instead of a multi-scalar multiply (the VOPRF/POPRF finalize and blindEval rows, 0.69-0.78 on P-256, are where it would show). "fastest" is unmeasured: facebook/voprf (Rust, crate `voprf` 0.5.0) would be the second implementation and needs a Rust harness with the same interop pre-checks as `tools/bench.zig`.
-
-- **`powC1` lever measured and kept (2026-12-11, O12):** `sqrt_ratio`'s `x^c1` now runs a comptime sliding-window schedule (window 5, odd powers `x^1..x^31`) over the public exponent instead of square-and-multiply: one multiply per ~6 bits instead of one per set bit (P-256 ~127 multiplies to ~60, P-521 `c1 = 2^519 - 1` 518 to ~105). `bench-voprf` before/after on one loaded host: P-521 rows 0.93-0.98x their old time (OPRF client 0.926, POPRF client 0.946); P-256 and P-384 inside the run-to-run spread, as the operation count predicts (under 2 % of a row). Pinned by a differential test against the old square-and-multiply (edge elements and 128 hash_to_field outputs per curve) and the RFC 9380 vectors. Still constant time: the schedule, the table index and every multiply are fixed by the exponent.
 
 ## Anchoring
 

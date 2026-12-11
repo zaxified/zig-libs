@@ -510,27 +510,13 @@ reads one batch on its own.
 - Compressed view batches (`prepare` splitting variadic buffers before an `inflate`) are tested only with
   raw-prefixed (-1) buffers: the writer never emits views and the `cpp-21.0.0` view goldens are uncompressed.
 
+## Performance
+
+The P line (measured 2026-12-10, bench shield, ReleaseFast, warm allocator both sides, pyarrow 26.0.0): `write` 6.1 ms against 6.0 ms (1.01-1.03x), `read` 3.5 ms against 3.3 ms (1.07-1.08x); it was 13.6x / 9.3x (2026-12-10 baseline, cold, 74.7 / 27.6 ms) before the block paths, `write` 7.3 ms (1.30x) before the body was built straight into the output (the head reserved from the node and buffer counts), and `read` 1.33x before the two steps below. The pyarrow side combines the chunks (`read_all().combine_chunks()`), so it copies every buffer as we do: no zero-copy on either side in the verdict.
+
+- The bench installs `fastmem` (2026-12-10): Zig 0.17.1's compiler_rt `memcpy` copies element by element, pyarrow's copies go through glibc's `rep movsb`. A/B: read 1.32x -> 1.19x, write 1.07x -> 1.01x. A consumer without libc and without `fastmem` keeps compiler_rt's copies for the bitmaps and, on writing, the column blocks.
+- Streaming stores (2026-12-10): with the rest at memory bandwidth (`perf`: Int64 and Float64 copies ~9 GB/s, the Utf8 bytes copy-and-check 7 GB/s, the offsets widened to `usize` 0.84 ms: 8 MB written against pyarrow's 4 MB), the lever left was the read-for-ownership of every destination line. A read whose bodies total 4 MiB or more copies fixed-width values, Utf8 bytes and the rebased offsets with `movnti` (x86-64) when the destination's pages are already mapped: read 1.19x -> 1.07-1.08x (A/B, three alternations). Into freshly mapped pages the kernel zeroes each page into the cache on the first touch and streaming would push it out again: unconditional streaming made the cold read 15.6-18.3 ms -> 20.8-21.0 ms, so Linux `mincore` on the destination's first, middle and last page decides (cold read with the check 18.3-18.6 ms, level with the ordinary stores). Tried and dropped: the ASCII check as a separate pass before or after a plain `@memcpy` (no gain), `vmovntdq` (needs 32-byte alignment the offsets do not have). Other targets keep ordinary stores (no measured host).
+
 ## Backlog / deferred
 
-- **Performance, the P line (measured 2026-12-10, bench shield, ReleaseFast, warm allocator both sides, pyarrow 26.0.0):**
-  `write` 6.1 ms against 6.0 ms (1.01-1.03x), `read` 3.5 ms against 3.3 ms (1.07-1.08x); was 13.6x / 9.3x (2026-12-10
-  baseline, cold, 74.7 / 27.6 ms) before the block paths, `write` 7.3 ms (1.30x) before the body was built straight into
-  the output (the head reserved from the node and buffer counts), and `read` 1.33x before the two steps below. The
-  pyarrow side combines the chunks (`read_all().combine_chunks()`), so it copies every buffer as we do: no zero-copy on
-  either side in the verdict.
-  - The bench installs `fastmem` (2026-12-10): Zig 0.17.1's compiler_rt `memcpy` copies element by element, pyarrow's
-    copies go through glibc's `rep movsb`. A/B: read 1.32x -> 1.19x, write 1.07x -> 1.01x. A consumer without libc and
-    without `fastmem` keeps compiler_rt's copies for the bitmaps and, on writing, the column blocks.
-  - Streaming stores (2026-12-10): with the rest at memory bandwidth (`perf`: Int64 and Float64 copies ~9 GB/s, the
-    Utf8 bytes copy-and-check 7 GB/s, the offsets widened to `usize` 0.84 ms: 8 MB written against pyarrow's 4 MB), the
-    lever left was the read-for-ownership of every destination line. A read whose bodies total 4 MiB or more copies
-    fixed-width values, Utf8 bytes and the rebased offsets with `movnti` (x86-64) when the destination's pages are
-    already mapped: read 1.19x -> 1.07-1.08x (A/B, three alternations). Into freshly mapped pages the kernel zeroes
-    each page into the cache on the first touch and streaming would push it out again: unconditional streaming made
-    the cold read 15.6-18.3 ms -> 20.8-21.0 ms, so Linux `mincore` on the destination's first, middle and last page
-    decides (cold read with the check 18.3-18.6 ms, level with the ordinary stores). Tried and dropped: the ASCII check
-    as a separate pass before or after a plain `@memcpy` (no gain), `vmovntdq` (needs 32-byte alignment the offsets do
-    not have). Other targets keep ordinary stores (no measured host).
-  - Left: `write` -- the column copies, the Utf8 rebase and ASCII check, the offsets' ordering check twice
-    (`textBytes`, `writeRange`, ~5 %); `read` -- the 4 MB of offsets widened to `usize` that pyarrow does not write
-    (`dataframe`'s layout).
+- Performance levers left: `write` -- the column copies, the Utf8 rebase and ASCII check, the offsets' ordering check twice (`textBytes`, `writeRange`, ~5 %); `read` -- the 4 MB of offsets widened to `usize` that pyarrow does not write (`dataframe`'s layout).

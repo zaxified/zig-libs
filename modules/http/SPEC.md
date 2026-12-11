@@ -642,6 +642,7 @@ under *Anchoring*.
   total is 712, not the 713 the delta sum prints). Survivors of the first pass became two test additions, both with
   expected values from RFC 3986 section 2.3: `escapeComponent` over all 256 octets against the unreserved set, and a
   one-leading-zero port (`:08`) on both authority forms. No defect.
+- **Test gaps the 2026-11-28 delta left as unobservable, closed 2026-12-09** (ids in that run's verdict table). `Client.zig`, `wave6:` tests: an h2 `Upload` aborted before `finish` sends RST_STREAM(CANCEL), leaves no stream state and leaves the connection serving the next request; an allocation failure in `open_stream` on a freshly dialed connection (a `FailingAllocator` sweep of `checkoutConn`) and `open_stream` declining there (a session that saw GOAWAY before its first stream; a server's `SETTINGS_MAX_CONCURRENT_STREAMS = 0` is not usable for this, because the client reads no frame between the preface and the first stream) both tear the connection down without a leak (`ConnectionClosed` for the decline). Deleting the guarded `destroy` or the reset fails the matching test. The wipe of `tls_listener.Session.joiner` in `destroy` is observed by `src/wipespy_test.zig` (`testkit.WipeSpy`, ReleaseFast only; deleting the wipe fails it). The `seed` in `create` was closed by a FIX, not a wipe test: `create` burned no stack and `DefaultCsprng.init`'s frames kept the CSPRNG's keystream; the body now runs under a 4 KiB burn (`src/burn.zig`) with the seed wiped by `defer`, and `src/stackprobe_test.zig` probes `create` (CSPRNG state as the needle, the residue rule for the seed; removing the burn fails it). The seed's own wipe sits inside the burned body and is equivalent under it.
 - **Source re-pin 2026-12-06 (no run):** since the 2026-12-04 mutation run the only change under `src/` is `h2_upstream.zig`: the test-only raw h2 origin `Wave4Origin` gained a `bad_content_length` script and one new test (`proxy over h2: a backend announcing a non-numeric content-length is a 502, never relayed`). No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 
 ## Hardening: ReleaseSafe vs ReleaseFast for the exposed binary (HD7)
@@ -765,14 +766,7 @@ Consumer build options (CONVENTIONS §4.2), for a server that never terminates T
 
 ## Backlog / deferred
 
-- **Test gaps the 2026-11-28 delta left as unobservable** (ids in that run's verdict table). Closed 2026-12-09 (`Client.zig`,
-  `wave6:` tests): an h2 `Upload` aborted before `finish` sends RST_STREAM(CANCEL), leaves no stream state and leaves
-  the connection serving the next request; an allocation failure in `open_stream` on a freshly dialed connection (a
-  `FailingAllocator` sweep of `checkoutConn`) and `open_stream` declining there (a session that saw GOAWAY before its
-  first stream; a server's `SETTINGS_MAX_CONCURRENT_STREAMS = 0` is not usable for this, because the client reads no
-  frame between the preface and the first stream) both tear the connection down without a leak (`ConnectionClosed` for
-  the decline). Deleting the guarded `destroy` or the reset fails the matching test. The wipe of `tls_listener.Session.joiner` in `destroy` is closed 2026-12-09 (`src/wipespy_test.zig`,
-  `testkit.WipeSpy`, ReleaseFast only; deleting the wipe fails it). The `seed` in `create` is closed 2026-12-09 by a FIX, not a wipe test: `create` burned no stack and `DefaultCsprng.init`'s frames kept the CSPRNG's keystream; the body now runs under a 4 KiB burn (`src/burn.zig`) with the seed wiped by `defer`, and `src/stackprobe_test.zig` probes `create` (CSPRNG state as the needle, the residue rule for the seed; removing the burn fails it). The seed's own wipe sits inside the burned body and is equivalent under it.
+None open.
 
 ## Anchoring
 

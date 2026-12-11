@@ -261,6 +261,18 @@ it pins the trapdoor sampler and keygen sampling, whose failure mode is
   KAT-pins NTRUSolve in isolation: solving from the vectors' own (f, g)
   reproduces the sk's F byte-exactly at both degrees.
 
+**Expanded (precomputed-tree) signing key (done 2026-12-11).** The reference offers it for repeated signing under one key;
+`SigningKey.tree` only holds the basis (f, g, F, G), so a plain signature rebuilds the basis FFTs (twice), the Gram matrix
+and the LDL tree inside `ffSamplingDyntree`. `ExpandedSigningKey` (`fromSigningKey`, `signRandomized`, `signPadded`,
+`secureZero`; 56 KiB / 120 KiB) keeps them, and `zig build bench-falcon` compares against the reference
+(Falcon-impl-20211101) in both FP modes. Bench shield, 3 rounds: Falcon-512 sign 3.46–3.50 ms → 1.70–1.72 ms expanded,
+Falcon-1024 7.64–7.67 → 3.66–3.73 ms (2.0–2.1×); expansion 1.47–1.50 / 3.25–3.29 ms (pays for itself at the first
+signature). Against the reference's FALCON_FPEMU build: sign 0.78–0.84×, sign_expanded 0.91–0.93×, expand 0.81–0.84×,
+keygen 0.84–0.95×, verify 0.96–1.04×. The profile that motivated it (2026-12-08, one pinned core, Falcon-512,
+`signRandomized` median 3.98–4.06 ms, `verify` 20 µs; `perf` cycles:u): `fpr.add` 38.9 % (the emulated FP, about 5× slower
+than native), `fft.fftRaw` 20.2 % (eight forward FFTs per signature, of which the basis rebuild is the avoidable part),
+`ffSamplingDyntree` 13.6 % (LDL inlined), `gaussian.samplerZ` 7.7 %, `ifftRaw` 4.5 %.
+
 ## Padded signature format
 
 `signPadded` / `signPadded1024` and `PublicKey.verifyPadded` implement the
@@ -310,30 +322,6 @@ publishes only hashes of its padded KAT responses.
   this module goes stale: expect a header-byte / domain-separation / pre-hash
   revision, not an NTT/math revision. Moderate, pure Zig. No
   Initial Public Draft as of 2026-11-21.
-- ✅ **Expanded (precomputed-tree) signing key — DONE 2026-12-11.** `ExpandedSigningKey`
-  (`fromSigningKey`, `signRandomized`, `signPadded`, `secureZero`; 56 KiB / 120 KiB) and the
-  comparative bench `zig build bench-falcon` against the reference (Falcon-impl-20211101) in both
-  FP modes. Bench shield, 3 rounds: Falcon-512 sign 3.46–3.50 ms → 1.70–1.72 ms expanded,
-  Falcon-1024 7.64–7.67 → 3.66–3.73 ms (2.0–2.1×); expansion 1.47–1.50 / 3.25–3.29 ms (pays for
-  itself at the first signature). Against the reference's FALCON_FPEMU build: sign 0.78–0.84×,
-  sign_expanded 0.91–0.93×, expand 0.81–0.84×, keygen 0.84–0.95×, verify 0.96–1.04×. History below.
-- *(history)* **Expanded (precomputed-tree) signing key.** The reference offers it for
-  repeated signing under one key; here `SigningKey.tree` only holds the basis
-  (f, g, F, G) and every signature rebuilds the basis FFTs (twice), the Gram
-  matrix and the LDL tree inside `ffSamplingDyntree`, and the integer-emulated FP
-  is already about 5x slower than native. Moderate, pure Zig; worth it only for a
-  signing-heavy consumer. **Measured 2026-12-08 (bench shield, one pinned core,
-  ReleaseFast, Falcon-512, 3 invocations x 9 batches of 2000 signatures, other `hw`
-  jobs running beside it):** `signRandomized` median 3.98-4.06 ms per signature
-  (batch min-max spread 2 %, 4 % and 25 %; the 25 % is one slow batch in the first run),
-  `verify` 20 us. `perf record -e cycles:u` of the same run: `fpr.add` 38.9 %
-  (the emulated FP), `fft.fftRaw` 20.2 % (eight forward FFTs per signature, of which
-  the basis rebuild is the avoidable part), `ffSamplingDyntree` 13.6 % (LDL
-  inlined), `gaussian.samplerZ` 7.7 %, `ifftRaw` 4.5 %. The share the precomputed
-  tree would save is not measurable without writing it (the LDL part is inlined
-  into the sampler and its `fpr.add` calls); the visible bound is the basis-FFT
-  part of the 20 % plus the Gram product. No second implementation was run (the
-  reference C is not on this host), so there is no ratio.
 
 ## Anchoring
 

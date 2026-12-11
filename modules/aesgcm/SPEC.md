@@ -368,7 +368,7 @@ byte-array to wider-lane vector `@bitCast` byte by byte.
 
 ## Backlog / deferred
 
-- *(done 2026-12-08, moved to Performance)* Go `crypto/cipher` AES-GCM: measured, see Performance; AWS-LC stays the fastest candidate.
+None open.
 
 ## Roadmap
 

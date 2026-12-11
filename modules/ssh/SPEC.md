@@ -822,14 +822,10 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 
 ## Backlog / deferred
 
-- **`sntrup761x25519-sha512`**, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers,
-  which also speak curve25519. (`ssh-mldsa44-ed25519` keys, the 2026-12-04 NEXT item here, are done — see
-  Design, with their certificate form.)
-- *(done 2026-12-09, Design § ssh-agent key management)* ssh-agent key management, `session-bind@openssh.com`
-  and client-side agent forwarding. Left: `ssh-mldsa44-ed25519` in `agent.Client.add` (no agent defines
-  its encoding yet), smartcard add/remove (§4.2.7, needs a PKCS#11 provider on the agent's side) and
-  the `restrict-destination-v00@openssh.com` constraint (`ssh-add -h`), which only matters to an agent
-  that also gets `session-bind`.
+- Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
+- ssh-agent key management (Design § ssh-agent key management), left: `ssh-mldsa44-ed25519` in `agent.Client.add` (no agent defines
+  its encoding yet), smartcard add/remove (§4.2.7, needs a PKCS#11 provider on the agent's side) and the
+  `restrict-destination-v00@openssh.com` constraint (`ssh-add -h`), which only matters to an agent that also gets `session-bind`.
 
 ## Roadmap
 

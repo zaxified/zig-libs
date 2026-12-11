@@ -251,4 +251,4 @@ inversions now run as safegcd).
 ## Backlog / deferred
 
 - **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `p384_montjdouble`/`p384_montjadd`, `bignum_montmul_p384`/`bignum_montsqr_p384`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
-- **Closed 2026-12-05: fastest in the field measured** (AWS-LC 5.5.0, `bench-p384`): worst row ECDH 1.10×, inside P1's 1.25×. What stays open: ECDH is the one row behind aws-lc's s2n-bignum code (spread 2.6 %); the arm64 path above would be measured on the CI's arm64 runners.
+- ECDH is the one row behind aws-lc's s2n-bignum code (1.10×, spread 2.6 %, inside P1's 1.25×; measured 2026-12-05); the arm64 path above would be measured on the CI's arm64 runners.

@@ -50,7 +50,8 @@ the release this module mirrors (PostgreSQL 19.0). Three things are kept against
   `PQgetCurrentTimeUSec`) is `subsumed` by std.Io: a C library cannot own the event loop, a Zig
   one runs on the caller's `Io`. Its tests fail when the ledger and the reference tables disagree.
 - **The sync ledger** (`libpq_sync`): every upstream commit that touched libpq between pins, with
-  what was done about it. Its test fails while one is `open`.
+  what was done about it. Its test fails while one is `open`, and so does `zig build interop-pg` (except under `--capture`, the
+  bump's own step; since 2026-12-05).
 
 **A bump of the pin** is `tools/libpq-bump.sh <tag>`, run from the repository root. It does the
 mechanical part:
@@ -750,7 +751,7 @@ there (0x00030002 for 3.2). `newest_version` holds that number, and the replay t
   a message; `Startup.begin` twice is `InvalidArgument`; a cancel token with lengths past its
   buffers is `InvalidCancelToken`; a wait over a year is clamped.
 
-**libpq's vulnerability classes → the tests that pin them** (feasibility study § 7):
+**libpq's vulnerability classes → the tests that pin them** (feasibility study § 7; every quoted test name checked against the sources on 2026-12-05, and the SCRAM iteration-count row, which named a test that did not exist, corrected):
 
 | Class | Here | Test |
 |---|---|---|
@@ -1704,8 +1705,4 @@ is gone from here.
 
 **Left from earlier phases:**
 
-- Tooling: a dry run of `tools/libpq-bump.sh` on the first minor release (REL_19_1; it waits for
-  that release). Done 2026-12-05: the sync ledger is a gate of `zig build interop-pg` (it
-  fails while an entry is `open`, except under `--capture`, the bump's own step), and the
-  index of libpq's historical CVEs against the tests that pin them is the table "libpq's
-  vulnerability classes → the tests that pin them" (every quoted test name checked against the sources on 2026-12-05; one, the SCRAM iteration-count row, named a test that did not exist and was corrected).
+- *BOUNCED (waits-external):* Tooling: a dry run of `tools/libpq-bump.sh` on the first minor release (REL_19_1; it waits for that release).

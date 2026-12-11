@@ -542,7 +542,7 @@ rule's `rule_del`. Plus: a monitor socket opens unprivileged on the host.
 
 ## Backlog / deferred
 
-- None open for performance: the "fastest" row is measured (card, 2026-12-05).
+None open.
 
 ## Anchoring
 

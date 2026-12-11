@@ -164,5 +164,4 @@ self-hosted backend, and arm64 (unaffected), keep the plain loop.
 
 ## Backlog / deferred
 
-- **Done 2026-12-11 — ahead of Go, not level with it.** The `crc32q` + PCLMULQDQ hybrid (*Algorithm*):
-  0.62–0.91× Go, 0.71–1.00× the faster of Go and google/crc32c.
+None open.
