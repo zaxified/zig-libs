@@ -401,8 +401,11 @@ SHA-1 `ssh-rsa`), so the Scope word is `parity`.
   keeps `pk`), checked live against OpenSSH 10.2's `ssh-agent` for every key type and for ed25519 and
   rsa certificates. The request is sized first (a counting writer), built in one exact allocation
   under `burn.sign_burn` and wiped after the write; the caller's writer buffer is wiped once a flush
-  drained it (`wipeDrained`; a fixed in-memory writer keeps its bytes). `ssh-mldsa44-ed25519` is
-  refused (`UnsupportedKeyType`): no agent defines its encoding. mpints strip leading zero bytes as
+  drained it (`wipeDrained`; a fixed in-memory writer keeps its bytes). `ssh-mldsa44-ed25519`
+  follows OpenSSH 10.6's `ssh_mldsa44_ed25519_serialize_private` (`string pk(1344)`, `string sk(64)`,
+  sk = the ML-DSA-44 seed then the Ed25519 seed; under a certificate only `sk` follows the blob),
+  checked live 2026-12-11: OpenSSH 10.6p2's `ssh-agent` (the interop image) accepted the key, listed
+  the same public key and signed with it (`ssh-add -T`). mpints strip leading zero bytes as
   OpenSSH's `BN_bn2bin` does, so the encoder's length depends on the key; a one-shot local write to
   the user's own agent, not a remote oracle. `remove`, `removeAll`, `lock`, `unlock`, `extension` and
   `roundTrip` (a raw frame) complete Go's `Client`. `sessionBind` sends OpenSSH's
@@ -823,8 +826,7 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 ## Backlog / deferred
 
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
-- ssh-agent key management (Design § ssh-agent key management), left: `ssh-mldsa44-ed25519` in `agent.Client.add` (no agent defines
-  its encoding yet), smartcard add/remove (§4.2.7, needs a PKCS#11 provider on the agent's side) and the
+- ssh-agent key management (Design § ssh-agent key management), left: smartcard add/remove (§4.2.7, needs a PKCS#11 provider on the agent's side) and the
   `restrict-destination-v00@openssh.com` constraint (`ssh-add -h`), which only matters to an agent that also gets `session-bind`.
 
 ## Roadmap
