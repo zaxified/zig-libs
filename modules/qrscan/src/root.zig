@@ -1941,7 +1941,7 @@ fn sampleBestDimension(b: *const Bitmap, c: Corners) Error!struct { found: Found
             const got = sample(b, candidate, g) catch continue;
             const score = timingScore(&got.matrix);
             const fmt_dist = qr.formatDistance(&got.matrix);
-            if (score > best_score or (score == best_score and fmt_dist < best_fmt)) {
+            if (betterSample(score, fmt_dist, best_score, best_fmt)) {
                 best_score = score;
                 best_fmt = fmt_dist;
                 best = got;
@@ -1955,6 +1955,13 @@ fn sampleBestDimension(b: *const Bitmap, c: Corners) Error!struct { found: Found
     // threshold here would reject reads that currently succeed. The score picks
     // between candidates; it does not get a veto.
     return .{ .found = best orelse return Error.NotFound, .score = best_score };
+}
+
+/// Whether a sample beats the best so far: by timing score first, and on an exact tie by
+/// the nearer format codeword. A tie in both keeps the earlier sample (the nearer
+/// dimension, the affine grid), and a worse timing score never wins on its format.
+fn betterSample(score: f32, fmt: u5, best_score: f32, best_fmt: u5) bool {
+    return score > best_score or (score == best_score and fmt < best_fmt);
 }
 
 /// How much of the two timing patterns alternates the way the standard says.
@@ -4587,4 +4594,51 @@ test "a version 14 at 5 pixels a module reads at every degree from 0 to 20 about
             try t.expectEqualStrings(text, got);
         }
     }
+}
+
+test "delta mutation 2026-12-11: a tie on timing and on format keeps the affine grid (documented: the simpler model wins)" {
+    const t = std.testing;
+    var pixels: [900 * 900]u8 = undefined;
+    var scratch: [scratchSize(900, 900)]u8 = undefined;
+    // (version, degrees): both grids sample perfect timing rows and an exact format field,
+    // yet differ in tens of data modules (the projective one is the better, the affine
+    // one the documented pick on a tie; error correction absorbs the difference).
+    for ([_]struct { u6, f32 }{ .{ 7, 10.0 }, .{ 10, 7.5 }, .{ 14, 6.0 } }) |case| {
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, "probe", .{ .ecc = .quartile, .version = case[0] });
+        var side: u32 = 0;
+        const img = renderProjective(&m, 5, case[1], true, &pixels, &side);
+        var ws = Workspace.carve(img, &scratch);
+        binarize(img, &ws.bits, ws.means);
+        const bits = &ws.bits;
+        var finders: [max_candidates]Finder = undefined;
+        var c = orient(locateFinders(bits, &finders, true, ws.runs)) orelse return error.NoCorners;
+        c.dimension = m.size;
+        const grids = refine(bits, c, gridFromCorners(c));
+        const affine = try sample(bits, c, grids.affine);
+        const proj = try sample(bits, c, grids.projective orelse return error.NoProjectiveGrid);
+        try t.expectEqual(timingScore(&affine.matrix), timingScore(&proj.matrix));
+        try t.expectEqual(qr.formatDistance(&affine.matrix), qr.formatDistance(&proj.matrix));
+        const found = try scan(img, &scratch);
+        try t.expectEqual(m.size, found.matrix.size);
+        var from_affine: u32 = 0;
+        var from_proj: u32 = 0;
+        for (0..m.size) |y| for (0..m.size) |x| {
+            const got = found.matrix.isDark(@intCast(x), @intCast(y));
+            if (got != affine.matrix.isDark(@intCast(x), @intCast(y))) from_affine += 1;
+            if (got != proj.matrix.isDark(@intCast(x), @intCast(y))) from_proj += 1;
+        };
+        try t.expectEqual(@as(u32, 0), from_affine);
+        try t.expect(from_proj > 0); // the scenario really separates the two grids
+    }
+}
+
+test "delta mutation 2026-12-11: betterSample ranks by timing, then format, and keeps the earlier on a full tie" {
+    const t = std.testing;
+    try t.expect(betterSample(0.9, 15, 0.8, 0)); // better timing wins whatever the format
+    try t.expect(!betterSample(0.8, 0, 0.9, 15)); // worse timing never wins on its format
+    try t.expect(betterSample(0.9, 1, 0.9, 2)); // a timing tie goes to the nearer codeword
+    try t.expect(!betterSample(0.9, 2, 0.9, 1));
+    try t.expect(!betterSample(0.9, 2, 0.9, 2)); // a full tie keeps the earlier
+    try t.expect(betterSample(0.0, 31, -1, 31)); // anything beats "nothing yet"
 }
