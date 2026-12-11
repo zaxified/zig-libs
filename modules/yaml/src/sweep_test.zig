@@ -128,3 +128,38 @@ test "a long %TAG prefix cannot be amplified through a bare Parser (sweep YS-8)"
     defer d.deinit();
     try testing.expectEqual(@as(usize, 2000), d.root.sequence.len);
 }
+
+fn probesOf(src: []const u8) !usize {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var s = scanner.Scanner.init(arena.allocator(), src);
+    while ((try s.next()).kind != .stream_end) {}
+    return s.key_probes;
+}
+
+test "1000 live keys on one line cost O(1) probes per token, not O(live keys) (O12)" {
+    const gpa = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    // Each `[` inside a flow sequence is a possible key of its level: 1000 of
+    // them alive for the next 1024 characters, which walked every one per token.
+    try src.appendNTimes(gpa, '[', 1000);
+    for (0..400) |_| try src.appendSlice(gpa, "a,");
+    try src.appendNTimes(gpa, ']', 1000);
+    // Measured 2026-12-11: 1 502 111 probes before (every live key per token),
+    // 5 599 after (the first live key, plus the cap prefix once per key).
+    try testing.expect(try probesOf(src.items) < 20_000);
+}
+
+test "a flow mapping over many lines walks its live keys once per line (O12, recorded bound)" {
+    const gpa = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendNTimes(gpa, '{', 500);
+    for (0..400) |_| try src.appendSlice(gpa, "a\n,");
+    try src.appendNTimes(gpa, '}', 500);
+    // Flow-mapping keys may span lines, so a new line walks every live key once:
+    // 132 398 probes measured 2026-12-11 (509 809 before); O(lines x live keys),
+    // the class the SPEC backlog records.
+    try testing.expect(try probesOf(src.items) < 300_000);
+}

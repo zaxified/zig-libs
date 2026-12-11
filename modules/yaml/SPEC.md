@@ -492,9 +492,14 @@ bare `Parser` and `max_heap_bytes = null`.
 
 ## Backlog / deferred
 
-- **Per-token scanner cost still scales with the number of *fresh* simple keys.** After YS-5 the checks walk only
-  the levels holding a possible key (each at most 1024 characters old), so the worst case is ~500 probes per
-  character on an input built to keep ~1000 keys alive, not 4096 per token on every deep document.
+- **A new line still walks every live simple key once.** Since 2026-12-11 (O12) the per-token checks are O(1)
+  amortized: the live keys' marks and token numbers ascend with the flow level (only the innermost level is ever
+  saved), so "may the head token go" looks at the first key only, and on an unchanged line the 1024-character cap
+  stales a prefix (`possible_head`). Measured with `key_probes` on 1000 open `[` and 400 entries on one line:
+  1 502 111 probes before, 5 599 after. A line break still walks all of them, because a flow-mapping key may span
+  lines and a flow-sequence one may not (`{` x 500 with 400 entries one per line: 509 809 before, 132 398 after,
+  O(lines x live keys)). Closing that needs a separate list of the line-sensitive keys (block level 0 and flow
+  sequences). Pinned in `sweep_test.zig`.
 
 ## Roadmap
 

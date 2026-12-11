@@ -126,6 +126,18 @@ pub const Scanner = struct {
     /// key -- which made a deeply nested document cost ~depth work per token
     /// (sweep YS-5). They walk this list instead.
     possible_levels: std.ArrayList(usize) = .empty,
+    /// `possible_levels[0..possible_head]` are keys already found stale by the
+    /// 1024-character cap and skipped (dropped at the next full walk).
+    ///
+    /// Why a prefix: only the innermost level is ever saved, so while a level
+    /// exists no outer level is saved again, and the live keys' marks and token
+    /// numbers ascend with the level. The cap therefore stales a prefix, and the
+    /// key that can hold the head token back is the first one (O12, 2026-12-11).
+    possible_head: usize = 0,
+    /// The line of the last full staleness walk. While the line and the flow
+    /// level stay as they were then, no key can be line-broken, and only the cap
+    /// prefix needs checking. `maxInt` forces a full walk.
+    stale_line: usize = std.math.maxInt(usize),
     /// Simple-key entries examined by the per-token checks above; a regression
     /// test pins the cost class on this number instead of a stopwatch.
     key_probes: usize = 0,
@@ -403,13 +415,14 @@ pub const Scanner = struct {
     fn needMoreTokens(self: *Self) bool {
         if (self.queueLen() == 0) return true;
         // A queued token may still be *before* a simple key that has not been
-        // resolved yet; in that case it cannot be handed out.
-        for (self.possible_levels.items) |i| {
-            self.key_probes += 1;
-            const sk = self.simple_keys.items[i];
-            if (sk.possible and sk.token_number == self.tokens_parsed) return true;
-        }
-        return false;
+        // resolved yet; in that case it cannot be handed out. The live keys'
+        // token numbers ascend with the level (see `possible_head`), so only the
+        // first can be the head token's.
+        const live = self.possible_levels.items[self.possible_head..];
+        if (live.len == 0) return false;
+        self.key_probes += 1;
+        const sk = self.simple_keys.items[live[0]];
+        return sk.possible and sk.token_number == self.tokens_parsed;
     }
 
     fn fetchMoreTokens(self: *Self) Error!void {
@@ -576,8 +589,27 @@ pub const Scanner = struct {
     // ── simple keys ─────────────────────────────────────────────────────────
 
     fn staleSimpleKeys(self: *Self) Error!void {
+        if (self.line == self.stale_line) {
+            // Same line and flow level as the last full walk: only the cap can
+            // stale a key, and it stales a prefix (see `possible_head`).
+            const items = self.possible_levels.items;
+            while (self.possible_head < items.len) {
+                self.key_probes += 1;
+                const sk = &self.simple_keys.items[items[self.possible_head]];
+                if (sk.possible) {
+                    if (sk.mark.index + 1024 >= self.pos) break;
+                    if (sk.required)
+                        return self.failAt("could not find expected ':'", self.mark());
+                    sk.possible = false;
+                }
+                self.possible_head += 1;
+            }
+            if (self.possible_head == items.len) self.resetPossible();
+            return;
+        }
+        self.stale_line = self.line;
         var kept: usize = 0;
-        for (self.possible_levels.items) |i| {
+        for (self.possible_levels.items[self.possible_head..]) |i| {
             self.key_probes += 1;
             const sk = &self.simple_keys.items[i];
             if (!sk.possible) continue;
@@ -610,14 +642,22 @@ pub const Scanner = struct {
             }
         }
         self.possible_levels.shrinkRetainingCapacity(kept);
+        self.possible_head = 0;
+    }
+
+    fn resetPossible(self: *Self) void {
+        self.possible_levels.clearRetainingCapacity();
+        self.possible_head = 0;
     }
 
     /// Mark the innermost level's key as no longer possible.
     fn clearTopKey(self: *Self) void {
         const top = self.simple_keys.items.len - 1;
         self.simple_keys.items[top].possible = false;
-        if (self.possible_levels.items.len > 0 and self.possible_levels.items[self.possible_levels.items.len - 1] == top)
+        if (self.possible_levels.items.len > self.possible_head and self.possible_levels.items[self.possible_levels.items.len - 1] == top) {
             _ = self.possible_levels.pop();
+            if (self.possible_levels.items.len == self.possible_head) self.resetPossible();
+        }
     }
 
     fn saveSimpleKey(self: *Self) Error!void {
@@ -632,7 +672,7 @@ pub const Scanner = struct {
             };
             const top = self.simple_keys.items.len - 1;
             self.simple_keys.items[top] = sk;
-            if (self.possible_levels.items.len == 0 or self.possible_levels.items[self.possible_levels.items.len - 1] != top)
+            if (self.possible_levels.items.len == self.possible_head or self.possible_levels.items[self.possible_levels.items.len - 1] != top)
                 try self.possible_levels.append(self.arena, top);
         }
     }
@@ -648,6 +688,8 @@ pub const Scanner = struct {
         if (self.flow_level >= max_depth) return self.fail("exceeded maximum flow nesting depth");
         try self.simple_keys.append(self.arena, .{});
         try self.flow_is_seq.append(self.arena, is_sequence);
+        // Level 0's key follows the one-line rule only at flow level 0.
+        if (self.flow_level == 0) self.stale_line = std.math.maxInt(usize);
         self.flow_level += 1;
     }
 
@@ -655,6 +697,7 @@ pub const Scanner = struct {
         if (self.flow_level > 0) {
             self.clearTopKey();
             self.flow_level -= 1;
+            if (self.flow_level == 0) self.stale_line = std.math.maxInt(usize); // see `increaseFlowLevel`
             _ = self.simple_keys.pop();
             _ = self.flow_is_seq.pop();
         }
@@ -772,7 +815,7 @@ pub const Scanner = struct {
             if (sk.required) return self.failAt("could not find expected ':'", self.mark());
             sk.possible = false;
         }
-        self.possible_levels.clearRetainingCapacity();
+        self.resetPossible();
         self.simple_key_allowed = false;
         const m = self.mark();
         self.stream_end_produced = true;
