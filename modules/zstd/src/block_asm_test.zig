@@ -17,7 +17,14 @@ fn frame(on: bool, src: []const u8, opts: zstd.Options) ![]u8 {
 }
 
 fn expectSame(src: []const u8, opts: zstd.Options) !void {
-    const a = try frame(true, src, opts);
+    const a = frame(true, src, opts) catch |e| {
+        // `-Dprofile=small` compiles only `fast` and `dfast`: a level that
+        // resolves past them for this input (level 4 on a small one is
+        // `greedy`) is refused, and there are no block loops to compare. The
+        // full lane's `small amd64` caught this (run 48742837038).
+        if (e == error.LevelUnsupported and !zstd.all_strategies) return;
+        return e;
+    };
     defer gpa.free(a);
     const b = try frame(false, src, opts);
     defer gpa.free(b);
