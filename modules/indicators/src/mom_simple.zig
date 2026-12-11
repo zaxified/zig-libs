@@ -107,6 +107,35 @@ pub fn RocCore(comptime kind: RocKind) type {
     };
 }
 
+/// The f64 batch of the MOM / ROC family: `RocCore.step`'s formula four bars at a time (each output reads only
+/// the input, so the lanes are independent), the same operations lane by lane; a lane whose prior is 0 takes the
+/// same 0.0 through a select.
+fn rocBatch(comptime kind: RocKind, in: []const f64, out: []f64, p: MomParams) Error!usize {
+    try RocCore(kind).validate(p);
+    try core.checkLen(in.len, &.{out.len});
+    const per = p.period;
+    const n = in.len;
+    const lead = @min(per, n);
+    for (out[0..lead]) |*o| o.* = std.math.nan(f64);
+    const V = @Vector(4, f64);
+    const zero: V = @splat(0.0);
+    var i = lead;
+    while (i + 4 <= n) : (i += 4) {
+        const x: V = in[i..][0..4].*;
+        const prior: V = in[i - per ..][0..4].*;
+        const nz = prior != zero;
+        out[i..][0..4].* = switch (kind) {
+            .mom => x - prior,
+            .roc => @select(f64, nz, (x / prior - @as(V, @splat(1.0))) * @as(V, @splat(100.0)), zero),
+            .rocp => @select(f64, nz, (x - prior) / prior, zero),
+            .rocr => @select(f64, nz, x / prior, zero),
+            .rocr100 => @select(f64, nz, x / prior * @as(V, @splat(100.0)), zero),
+        };
+    }
+    while (i < n) : (i += 1) out[i] = RocCore(kind).formula(in[i], in[i - per]);
+    return per;
+}
+
 pub const MOM = RocCore(.mom);
 pub const ROC = RocCore(.roc);
 pub const ROCP = RocCore(.rocp);
@@ -118,6 +147,7 @@ pub fn momLookback(p: MomParams) Error!usize {
     return MOM.lookback(p);
 }
 pub fn mom(comptime T: type, in: []const T, out: []T, p: MomParams) Error!usize {
+    if (T == f64) return rocBatch(.mom, in, out, p);
     return vs.batch(T, MOM, p, .{ .x = in }, .{out});
 }
 pub fn MomStream(comptime T: type) type {
@@ -128,6 +158,7 @@ pub fn rocLookback(p: MomParams) Error!usize {
     return ROC.lookback(p);
 }
 pub fn roc(comptime T: type, in: []const T, out: []T, p: MomParams) Error!usize {
+    if (T == f64) return rocBatch(.roc, in, out, p);
     return vs.batch(T, ROC, p, .{ .x = in }, .{out});
 }
 pub fn RocStream(comptime T: type) type {
@@ -138,6 +169,7 @@ pub fn rocpLookback(p: MomParams) Error!usize {
     return ROCP.lookback(p);
 }
 pub fn rocp(comptime T: type, in: []const T, out: []T, p: MomParams) Error!usize {
+    if (T == f64) return rocBatch(.rocp, in, out, p);
     return vs.batch(T, ROCP, p, .{ .x = in }, .{out});
 }
 pub fn RocpStream(comptime T: type) type {
@@ -148,6 +180,7 @@ pub fn rocrLookback(p: MomParams) Error!usize {
     return ROCR.lookback(p);
 }
 pub fn rocr(comptime T: type, in: []const T, out: []T, p: MomParams) Error!usize {
+    if (T == f64) return rocBatch(.rocr, in, out, p);
     return vs.batch(T, ROCR, p, .{ .x = in }, .{out});
 }
 pub fn RocrStream(comptime T: type) type {
@@ -158,6 +191,7 @@ pub fn rocr100Lookback(p: MomParams) Error!usize {
     return ROCR100.lookback(p);
 }
 pub fn rocr100(comptime T: type, in: []const T, out: []T, p: MomParams) Error!usize {
+    if (T == f64) return rocBatch(.rocr100, in, out, p);
     return vs.batch(T, ROCR100, p, .{ .x = in }, .{out});
 }
 pub fn Rocr100Stream(comptime T: type) type {
@@ -1962,7 +1996,8 @@ fn ultoscRun(high: []const f64, low: []const f64, close: []const f64, out: []f64
     const nan = std.math.nan(f64);
     if (n_bars > 0) out[0] = nan;
     var n: usize = 1;
-    while (n < n_bars) : (n += 1) {
+    // Warm-up: the sums fill, no output yet.
+    while (n < n_bars and n < l) : (n += 1) {
         const t = T.term(.{ .high = high[n], .low = low[n], .close = close[n] }, .{ .high = high[n - 1], .low = low[n - 1], .close = close[n - 1] });
         ring_a[n & mask] = t.cmtl;
         ring_b[n & mask] = t.tr;
@@ -1978,37 +2013,81 @@ fn ultoscRun(high: []const f64, low: []const f64, close: []const f64, out: []f64
         }
         a3 += t.cmtl;
         b3 += t.tr;
-        if (n < l) {
-            out[n] = nan;
-            continue;
+        out[n] = nan;
+    }
+    // Steady bars chunk by chunk: the six running sums (latency-bound chains, scalar) into chunk buffers, then the
+    // three ratios and the output four lanes at a time (the same operations lane by lane, the `> 0` tests as
+    // selects). In one loop each bar's divisions queue behind the sums.
+    const chunk = 128;
+    var sums: [6][chunk]f64 = undefined;
+    while (n < n_bars) {
+        const m = @min(chunk, n_bars - n);
+        for (0..m) |k| {
+            const nn = n + k;
+            const t = T.term(.{ .high = high[nn], .low = low[nn], .close = close[nn] }, .{ .high = high[nn - 1], .low = low[nn - 1], .close = close[nn - 1] });
+            ring_a[nn & mask] = t.cmtl;
+            ring_b[nn & mask] = t.tr;
+            const live = !(t.tr + @abs(t.cmtl) <= 0.0);
+            null_run = if (live) 0 else null_run + 1;
+            a1 += t.cmtl;
+            b1 += t.tr;
+            a2 += t.cmtl;
+            b2 += t.tr;
+            a3 += t.cmtl;
+            b3 += t.tr;
+            if (null_run >= p1) {
+                a1 = 0.0;
+                b1 = 0.0;
+            }
+            if (null_run >= p2) {
+                a2 = 0.0;
+                b2 = 0.0;
+            }
+            if (null_run >= p3) {
+                null_run = p3;
+                a3 = 0.0;
+                b3 = 0.0;
+            }
+            sums[0][k] = a1;
+            sums[1][k] = b1;
+            sums[2][k] = a2;
+            sums[3][k] = b2;
+            sums[4][k] = a3;
+            sums[5][k] = b3;
+            const q1 = (nn + 1 - p1) & mask;
+            const q2 = (nn + 1 - p2) & mask;
+            const q3 = (nn + 1 - p3) & mask;
+            a1 -= ring_a[q1];
+            b1 -= ring_b[q1];
+            a2 -= ring_a[q2];
+            b2 -= ring_b[q2];
+            a3 -= ring_a[q3];
+            b3 -= ring_b[q3];
         }
-        if (null_run >= p1) {
-            a1 = 0.0;
-            b1 = 0.0;
+        const V = @Vector(4, f64);
+        const zero: V = @splat(0.0);
+        var k: usize = 0;
+        while (k + 4 <= m) : (k += 4) {
+            const va1: V = sums[0][k..][0..4].*;
+            const vb1: V = sums[1][k..][0..4].*;
+            const va2: V = sums[2][k..][0..4].*;
+            const vb2: V = sums[3][k..][0..4].*;
+            const va3: V = sums[4][k..][0..4].*;
+            const vb3: V = sums[5][k..][0..4].*;
+            var o: V = zero;
+            o = @select(f64, vb1 > zero, o + @as(V, @splat(4.0)) * (va1 / vb1), o);
+            o = @select(f64, vb2 > zero, o + @as(V, @splat(2.0)) * (va2 / vb2), o);
+            o = @select(f64, vb3 > zero, o + va3 / vb3, o);
+            out[n + k ..][0..4].* = @as(V, @splat(100.0)) * (o / @as(V, @splat(7.0)));
         }
-        if (null_run >= p2) {
-            a2 = 0.0;
-            b2 = 0.0;
+        while (k < m) : (k += 1) {
+            var output: f64 = 0.0;
+            if (sums[1][k] > 0.0) output += 4.0 * (sums[0][k] / sums[1][k]);
+            if (sums[3][k] > 0.0) output += 2.0 * (sums[2][k] / sums[3][k]);
+            if (sums[5][k] > 0.0) output += sums[4][k] / sums[5][k];
+            out[n + k] = 100.0 * (output / 7.0);
         }
-        if (null_run >= p3) {
-            null_run = p3;
-            a3 = 0.0;
-            b3 = 0.0;
-        }
-        var output: f64 = 0.0;
-        if (b1 > 0.0) output += 4.0 * (a1 / b1);
-        if (b2 > 0.0) output += 2.0 * (a2 / b2);
-        if (b3 > 0.0) output += a3 / b3;
-        const q1 = (n + 1 - p1) & mask;
-        const q2 = (n + 1 - p2) & mask;
-        const q3 = (n + 1 - p3) & mask;
-        a1 -= ring_a[q1];
-        b1 -= ring_b[q1];
-        a2 -= ring_a[q2];
-        b2 -= ring_b[q2];
-        a3 -= ring_a[q3];
-        b3 -= ring_b[q3];
-        out[n] = 100.0 * (output / 7.0);
+        n += m;
     }
 }
 pub fn UltoscStream(comptime T: type) type {
@@ -2487,6 +2566,31 @@ test "mfi: the f32 batch is the f64 batch of the f32-rounded input, rounded once
                 const w: f64 = if (i < lb) std.math.nan(f64) else @as(f64, @as(f32, @floatCast(want[i])));
                 try std.testing.expect(thp.sameBits(@as(f64, got[i]), w));
             }
+        }
+    }
+}
+
+test "mom / roc family: the f64 vector batch equals the core's steps bit for bit (zero and NaN priors, periods)" {
+    const thp = @import("testhelp.zig");
+    var prng = std.Random.DefaultPrng.init(0x0C0C);
+    const r = prng.random();
+    const n = 203;
+    var x: [n]f64 = undefined;
+    for (&x, 0..) |*v, i| v.* = switch (i % 23) {
+        0 => 0.0,
+        7 => -0.0,
+        11 => std.math.nan(f64),
+        else => (r.float(f64) - 0.3) * 50.0,
+    };
+    inline for (.{ RocKind.mom, RocKind.roc, RocKind.rocp, RocKind.rocr, RocKind.rocr100 }) |kind| {
+        for ([_]usize{ 1, 3, 4, 10, 200, 203, 250 }) |per| {
+            var got: [n]f64 = undefined;
+            var want: [n]f64 = undefined;
+            const p = MomParams{ .period = per };
+            const lb = try rocBatch(kind, &x, &got, p);
+            const lb2 = try vs.batch(f64, RocCore(kind), p, .{ .x = @as([]const f64, &x) }, .{@as([]f64, &want)});
+            try std.testing.expectEqual(lb2, lb);
+            for (0..n) |i| try std.testing.expect(thp.sameBits(got[i], want[i]));
         }
     }
 }
