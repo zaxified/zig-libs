@@ -974,3 +974,60 @@ test "listfn: index and offset resolution" {
     try std.testing.expectEqual(B{ 0, 2 }, sliceBounds(-5, 3, 4));
     try std.testing.expectEqual(B{ 1, 3 }, sliceBounds(1, std.math.maxInt(usize), 3));
 }
+
+// ── the `map` namespace (`ColumnType.map`, polars `Expr.map.*`) ──────────────
+
+/// One `map.*` function of a map cell (a list of `{key, value}` records). A cell that is not
+/// a list (null, or any other kind) gives null.
+pub const MapOp = union(enum) {
+    /// The entry count, a repeated key counted every time (polars `map.len`, UInt32).
+    len,
+    /// The keys, in entry order, repeats included (a list).
+    keys,
+    /// The values, in entry order (a list).
+    values,
+    /// The entries as stored: a list of `{key, value}` records.
+    entries,
+    /// The value of the FIRST entry whose key is `key` (polars, probed on an Arrow map with a
+    /// repeated key); no such entry, or a null `key`: null.
+    get: Value,
+    /// Whether some entry has the key; a null `key` is false (polars: a null row stays null).
+    contains_key: Value,
+};
+
+/// `op` over the map cell `v`.
+pub fn mapCell(a: std.mem.Allocator, v: Value, op: MapOp) Error!Value {
+    if (v != .list) return .null;
+    const l = v.list;
+    const n = l.len();
+    switch (op) {
+        .len => return .{ .int = @intCast(n) }, // a view's length is a u32 difference
+        .entries => return v,
+        .keys, .values => {
+            const at: usize = if (op == .keys) 0 else 1;
+            const cells = try a.alloc(Value, n);
+            defer a.free(cells);
+            for (cells, 0..) |*c, i| {
+                const e = l.get(i);
+                c.* = if (e == .record and e.record.len() == 2) e.record.get(at) else .null;
+            }
+            return makeList(a, cells);
+        },
+        .get => |key| {
+            if (key == .null) return .null;
+            for (0..n) |i| {
+                const e = l.get(i);
+                if (e == .record and e.record.len() == 2 and matches(e.record.get(0), key)) return e.record.get(1);
+            }
+            return .null;
+        },
+        .contains_key => |key| {
+            if (key == .null) return .{ .bool = false };
+            for (0..n) |i| {
+                const e = l.get(i);
+                if (e == .record and e.record.len() == 2 and matches(e.record.get(0), key)) return .{ .bool = true };
+            }
+            return .{ .bool = false };
+        },
+    }
+}

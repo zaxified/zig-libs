@@ -47,7 +47,8 @@ pub const JsonOrient = enum {
 pub const JsonError = std.Io.Writer.Error;
 /// What `writeJson` returns: the writer's errors, and `BadOptions` for a frame the orient cannot
 /// write readably (`.table` of a frame with a column named `index`, which the table's own
-/// index field would duplicate; pandas refuses it too).
+/// index field would duplicate; pandas refuses it too; a map whose keys are not text, which a
+/// JSON object cannot hold: polars "JSON Map keys must be String, Categorical or Enum").
 pub const JsonDocError = JsonError || error{BadOptions};
 
 pub const JsonDateFormat = enum { iso, epoch };
@@ -156,6 +157,7 @@ fn newline(w: *std.Io.Writer, depth: usize, step: u8, at: usize, extra: *usize, 
 
 fn writeDoc(w: *std.Io.Writer, f: Frame, orient: JsonOrient, o: *const JsonWriteOptions) JsonDocError!void {
     if (o.double_precision) |p| if (p > 15) return error.BadOptions; // pandas: ValueError past 15
+    if (!mapKeysWritable(f)) return error.BadOptions;
     switch (orient) {
         .records => {
             try w.writeByte('[');
@@ -272,12 +274,41 @@ fn writeRow(w: *std.Io.Writer, f: Frame, ri: usize, o: *const JsonWriteOptions) 
     try w.writeByte(']');
 }
 
-/// One record per line, each ended by `\n` (the last too).
-pub fn writeNdjson(w: *std.Io.Writer, f: Frame) JsonError!void {
+/// One record per line, each ended by `\n` (the last too). `BadOptions` for a map whose keys are
+/// not text (as `writeJson`).
+pub fn writeNdjson(w: *std.Io.Writer, f: Frame) JsonDocError!void {
+    if (!mapKeysWritable(f)) return error.BadOptions;
     for (0..f.len) |ri| {
         try writeRecord(w, f, ri, &default_opts);
         try w.writeByte('\n');
     }
+}
+
+/// Whether every map of `f` has text keys, as a JSON object needs them (polars refuses any other
+/// key type, by the schema): a declared key type, at any nesting depth, must be text or
+/// categorical; a top-level map column that declares none has its key cells read.
+fn mapKeysWritable(f: Frame) bool {
+    for (f.columns, 0..) |c, ci| {
+        if (!declaredKeysText(c, 0)) return false;
+        if (c.type != .map or c.mapKey() != null) continue;
+        const col = f.columnAt(ci);
+        for (0..f.len) |ri| {
+            const v = col.get(ri);
+            if (v != .list) continue;
+            for (0..v.list.len()) |i| {
+                const e = v.list.get(i);
+                if (e == .record and e.record.len() == 2 and e.record.get(0) != .text) return false;
+            }
+        }
+    }
+    return true;
+}
+
+fn declaredKeysText(c: value.Column, depth: u8) bool {
+    if (depth >= value.max_nesting_depth) return true;
+    if (c.mapKey()) |k| if (k.type != .text and k.type != .categorical) return false;
+    for (c.inner) |x| if (!declaredKeysText(x, depth + 1)) return false;
+    return true;
 }
 
 fn writeRecord(w: *std.Io.Writer, f: Frame, ri: usize, o: *const JsonWriteOptions) JsonError!void {
@@ -372,7 +403,37 @@ fn writeValueO(w: *std.Io.Writer, v0: Value, col: ?value.Column, depth: u8, o: *
             std.base64.standard.Encoder.encodeWriter(w, t) catch return error.WriteFailed;
             try w.writeByte('"');
         } else try writeStringA(w, t, o.force_ascii),
-        .list => |l| {
+        .list => |l| if (ty == .map) {
+            // A map is a JSON object, its entries in order (a repeated key is written as many
+            // times as it is stored, as polars writes it). `writeJson` / `writeNdjson` refuse a
+            // map whose keys are not text first (`mapKeysWritable`); what still gets here (a
+            // nested map with no declared key type, `writeValue` for a CSV cell or
+            // `json_encode`) writes a number or bool key as its text.
+            const vcol: ?value.Column = if (col) |c| c.mapValue() else null;
+            try w.writeByte('{');
+            for (0..l.len()) |i| {
+                if (i != 0) try w.writeByte(',');
+                const e = l.get(i);
+                if (e != .record or e.record.len() != 2) {
+                    try w.writeAll("\"\":null");
+                    continue;
+                }
+                var kb: [textio.max_float_len + 8]u8 = undefined;
+                const k = e.record.get(0);
+                const ktext: []const u8 = switch (k) {
+                    .text => |t| t,
+                    .int => |n| std.fmt.bufPrint(&kb, "{d}", .{n}) catch "",
+                    .uint => |n| std.fmt.bufPrint(&kb, "{d}", .{n}) catch "",
+                    .bool => |b| if (b) "true" else "false",
+                    .float => |x| if (std.math.isFinite(x)) textio.formatFloat(kb[0..textio.max_float_len], x) else "",
+                    else => "",
+                };
+                try writeStringA(w, ktext, o.force_ascii);
+                try w.writeByte(':');
+                try writeValueO(w, e.record.get(1), vcol, depth + 1, o);
+            }
+            try w.writeByte('}');
+        } else {
             const elem: ?value.Column = if (col) |c| c.innerAt(0, "") else null;
             try w.writeByte('[');
             for (0..l.len()) |i| {

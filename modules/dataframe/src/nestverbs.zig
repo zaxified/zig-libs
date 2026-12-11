@@ -38,6 +38,9 @@ pub const max_explode_bytes: usize = 1 << 30;
 /// Whether `explode` takes the column: stored as lists, or declared a list or array with the
 /// storage of no element (all null) or of boxed cells.
 fn explodable(c: Column, d: ColumnData) bool {
+    // polars refuses `explode` of a Map (`operation not supported for dtype map[..]`): its
+    // entries are read through `map.entries` first.
+    if (c.type == .map) return false;
     const declared = c.type == .list or c.type == .array;
     return d == .list or (declared and (d == .nulls or d == .boxed));
 }
@@ -122,7 +125,7 @@ pub fn explodeAll(a: std.mem.Allocator, f: Frame) NestError!Frame {
     var names: std.ArrayList([]const u8) = .empty;
     defer names.deinit(a);
     for (f.columns, 0..) |c, ci| {
-        if (explodable(c, f.columnAt(ci)) or f.columnAt(ci) == .list) try names.append(a, c.name);
+        if (c.type != .map and (explodable(c, f.columnAt(ci)) or f.columnAt(ci) == .list)) try names.append(a, c.name);
     }
     return explode(a, f, names.items);
 }
@@ -136,6 +139,7 @@ pub fn flattenList(a: std.mem.Allocator, f: Frame, col: []const u8) NestError!Fr
     try core.checkRowsU32(f.len);
     const ci = f.columnIndex(col) orelse return error.NoSuchColumn;
     const d = f.columnAt(ci);
+    if (f.columns[ci].type == .map) return error.NotNested; // the `list` namespace refuses a Map
     if (d != .list) {
         if ((f.columns[ci].type != .list and f.columns[ci].type != .array) or d != .nulls) return error.NotNested;
         const cols = try a.alloc(Column, 1);

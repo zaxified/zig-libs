@@ -446,7 +446,14 @@ pub const Expr = union(enum) {
     /// `cast(pl.Array(inner, n))`: a row of another length is null here, where polars raises
     /// even with `strict=False`; an array of another width is `error.BadExpr`, polars'
     /// `InvalidOperationError`). The cells of a list or an array are kept as they are.
-    cast: struct { x: *const Expr, to: ColumnType, zone: ?[]const u8 = null, array_width: u32 = 0 },
+    ///
+    /// With `to = .map`: `x` is a list of two-field records (`{key, value}`, a key never null; a
+    /// row that is not one is null; a repeated key keeps the LAST value at the FIRST position,
+    /// polars' rule for the cast) or a map. `inner` is the declared entries column (its `inner`
+    /// the key and value columns): a map cast to another value type casts its values; another
+    /// key type, a map to anything but a list or a map, and anything but a list to a map are
+    /// `error.BadExpr` (polars refuses them). Without `inner` the source's is kept.
+    cast: struct { x: *const Expr, to: ColumnType, zone: ?[]const u8 = null, array_width: u32 = 0, inner: []const Column = &.{} },
     /// Literal text replacement, all occurrences.
     replace: struct { x: *const Expr, from: []const u8, to: []const u8 },
     // ── added after the move ──
@@ -572,6 +579,24 @@ pub const Expr = union(enum) {
     /// whose width the schema does not say is `error.BadExpr`. Elements of other types than the
     /// first part's are not refused (polars' dtype `SchemaError`): the cells keep their kinds.
     concat_arr: []const Expr,
+    // ── map (`ColumnType.map`, polars `Expr.map.*`) ──
+    /// polars `map.len()`: the entries of each map, a UInt32 (a repeated key counts every time).
+    /// `x` must be a map (a column of type `.map`, or an expression that keeps one: `error.BadExpr`
+    /// for a column of another type, polars' `InvalidOperationError`).
+    map_len: struct { x: *const Expr },
+    /// polars `map.keys()`: a list of the keys in entry order (the declared key type inside).
+    map_keys: struct { x: *const Expr },
+    /// polars `map.values()`: a list of the values in entry order.
+    map_values: struct { x: *const Expr },
+    /// polars `map.entries()`: a list of `{key, value}` records.
+    map_entries: struct { x: *const Expr },
+    /// polars `map.get(key)`: the value of the first entry with that key (the value type;
+    /// no such entry, or a null `key`: null). A key of another type than the declared key
+    /// column's is `error.BadExpr` (polars: "cannot look up a Int32 key in a Map with String keys").
+    map_get: struct { x: *const Expr, key: Value },
+    /// polars `map.contains_key(key)`: a bool; a null row is null, a null `key` false. The key
+    /// check of `map_get`.
+    map_contains_key: struct { x: *const Expr, key: Value },
     /// polars `struct.field(name)`: a record's field, null where the cell has none. Over a
     /// column whose declared fields lack `name`: `error.BadExpr` (polars'
     /// `StructFieldNotFoundError`).
@@ -850,6 +875,10 @@ const Inst = union(enum) {
     concat_list: u32,
     /// `cast` to an array of this width: a list of another length is null.
     cast_array: u32,
+    /// `cast` to a map: a list of `{key, value}` records or a map; `value_ty` casts the values,
+    /// `dedup` keeps the last value of a repeated key at its first position (a list source).
+    cast_map: struct { value_ty: ?ColumnType, dedup: bool },
+    map_cell: lf.MapOp,
     dot,
     /// Pops one value per entry of `is_array`.
     concat_arr: []const bool,
@@ -1009,6 +1038,10 @@ const Compiler = struct {
     visits: *usize,
     /// `Assign.nan_is_missing`, handed to every program this compiler (and the ones nested in it) makes.
     nim: bool = false,
+    /// The shapes `refuseMap` has worked out, by node: a chain of n list nodes asks for the
+    /// shape of each link, and `shapeOf` alone would walk the rest of the chain every time
+    /// (n^2 steps; sweep A-1). With the links remembered the whole chain costs n.
+    shape_memo: std.AutoHashMapUnmanaged(*const Expr, Shape) = .empty,
     code: std.ArrayList(Inst) = .empty,
     max: usize = 0,
     cur: usize = 0,
@@ -1184,6 +1217,55 @@ const Compiler = struct {
 
     /// A `fit` to the width type of `e`, when the schema says `e` is one (its cells may be of
     /// another width: the branches of an `if_else`, a literal with a Float32).
+    /// polars refuses every `list` namespace function (and `explode`) of a Map: its entries are
+    /// read through `map.entries` first. The schema says so for a column of one and for what
+    /// keeps one (`cast` to a map, a branch of `if_else`).
+    fn refuseMap(c: *Compiler, x: *const Expr) Error!void {
+        if ((try c.shape(x, 0)).map) return error.BadExpr;
+    }
+
+    /// `shapeOf(c.f, e)`, remembered per node through the links that pass a shape on (casts,
+    /// branches, the list and array operations, the map accessors); any other node is asked
+    /// of `shapeOf` once. A chain deeper than `max_depth` is refused by `go` anyway.
+    fn shape(c: *Compiler, e: *const Expr, depth: usize) Error!Shape {
+        if (c.shape_memo.get(e)) |s| return s;
+        if (depth >= max_depth) return error.ExprTooLarge;
+        const s: Shape = switch (e.*) {
+            .cast => |k| blk: {
+                const x = try c.shape(k.x, depth + 1);
+                break :blk .{
+                    .inner = if (k.to == .map and k.inner.len > 0) k.inner else x.inner,
+                    .typed = k.to == .list or k.to == .array or k.to == .map,
+                    .width = if (k.to == .array) k.array_width else null,
+                    .map = k.to == .map,
+                };
+            },
+            .if_else => |b| blk: {
+                const t = try c.shape(b.then, depth + 1);
+                const o = try c.shape(b.otherwise, depth + 1);
+                break :blk .{ .inner = if (t.inner.len > 0) t.inner else o.inner, .width = t.width orelse o.width, .map = t.map or o.map, .typed = t.map or o.map };
+            },
+            .list => |l| switch (l.op) {
+                .reverse, .sort, .unique, .drop_nulls, .slice, .head, .tail, .gather_every, .shift => asList(try c.shape(l.x, depth + 1)),
+                .get, .first, .last, .min, .max, .item => elementShape(try c.shape(l.x, depth + 1)),
+                else => .{},
+            },
+            .arr => |l| switch (l.op) {
+                .reverse, .sort, .shift => try c.shape(l.x, depth + 1),
+                .unique => asList(try c.shape(l.x, depth + 1)),
+                .get, .first, .last, .min, .max => elementShape(try c.shape(l.x, depth + 1)),
+                else => .{},
+            },
+            .list_set => |r| asList(try c.shape(r.x, depth + 1)),
+            .list_gather => |r| asList(try c.shape(r.x, depth + 1)),
+            .list_sample => |r| asList(try c.shape(r.x, depth + 1)),
+            .list_filter => |r| asList(try c.shape(r.x, depth + 1)),
+            else => shapeOf(c.f, e),
+        };
+        try c.shape_memo.put(c.a, e, s);
+        return s;
+    }
+
     fn fitWidth(c: *Compiler, e: *const Expr) Error!void {
         const t = numType(c.f, e) orelse return;
         // A Float64 meeting of a width (an Int64 with a UInt64 branch) turns the integers float.
@@ -1247,15 +1329,28 @@ const Compiler = struct {
                 const src_bin = binTypeOf(c.f, k.x) == .yes;
                 // polars casts Binary to String (valid UTF-8 only) and to Binary, nothing else.
                 if (src_bin and k.to != .binary and k.to != .text and k.to != .categorical) return error.BadExpr;
-                if (k.to == .array) {
+                if (k.to == .map) {
+                    try c.go(k.x, depth + 1);
+                    const sh = shapeOf(c.f, k.x);
+                    // Only a list of records or a map becomes a map (polars: a struct, a number,
+                    // text, an array are refused).
+                    if (k.x.* == .col) if (c.f.columnType(k.x.col)) |t| if (t != .map and t != .list) return error.BadExpr;
+                    if (sh.width != null) return error.BadExpr;
+                    const vt = try mapCastValueType(sh.inner, k.inner);
+                    try c.push(.{ .cast_map = .{ .value_ty = vt, .dedup = !sh.map } }, 1);
+                } else if (k.to == .array) {
                     try c.go(k.x, depth + 1);
                     // `go` first: its budget bounds the schema walk over a shared subtree.
-                    if (shapeOf(c.f, k.x).width) |w| if (w != k.array_width) return error.BadExpr;
+                    const sh = shapeOf(c.f, k.x);
+                    if (sh.map) return error.BadExpr;
+                    if (sh.width) |w| if (w != k.array_width) return error.BadExpr;
                     try c.push(.{ .cast_array = k.array_width }, 1);
                 } else {
                     try c.go(k.x, depth + 1);
                     if (src_bin and k.to != .binary) try c.push(.bin_to_text, 1);
                     const sh = shapeOf(c.f, k.x);
+                    // polars refuses a Map cast to anything but a list of its entries (text included).
+                    if (sh.map and k.to != .list) return error.BadExpr;
                     if ((k.to == .text or k.to == .categorical) and sh.inner.len > 0) {
                         // The operand's schema: a struct column's fields, else a list's element.
                         const is_struct = k.x.* == .col and c.f.columnType(k.x.col) == .@"struct";
@@ -1454,7 +1549,41 @@ const Compiler = struct {
             .list => |r| {
                 if (r.op == .gather_every and r.op.gather_every.n == 0) return error.BadExpr;
                 try c.go(r.x, depth + 1);
+                try c.refuseMap(r.x);
                 try c.push(.{ .list = r.op }, 1);
+            },
+            .map_len, .map_keys, .map_values, .map_entries, .map_get, .map_contains_key => {
+                const x: *const Expr = switch (e.*) {
+                    .map_len => |r| r.x,
+                    .map_keys => |r| r.x,
+                    .map_values => |r| r.x,
+                    .map_entries => |r| r.x,
+                    .map_get => |r| r.x,
+                    .map_contains_key => |r| r.x,
+                    else => unreachable, // the prong names these six
+                };
+                try c.go(x, depth + 1);
+                const sh = shapeOf(c.f, x);
+                // A column of another type, or an array, is no map (polars: "requires a Map dtype").
+                if (x.* == .col) if (c.f.columnType(x.col)) |t| if (t != .map) return error.BadExpr;
+                if (sh.width != null) return error.BadExpr;
+                switch (e.*) {
+                    .map_len => try c.push(.{ .map_cell = .len }, 1),
+                    .map_keys => try c.push(.{ .map_cell = .keys }, 1),
+                    .map_values => try c.push(.{ .map_cell = .values }, 1),
+                    .map_entries => try c.push(.{ .map_cell = .entries }, 1),
+                    .map_get => |r| {
+                        try mapKeyFits(sh.inner, r.key);
+                        try c.push(.{ .map_cell = .{ .get = r.key } }, 1);
+                        try c.fitWidth(e);
+                    },
+                    .map_contains_key => |r| {
+                        try mapKeyFits(sh.inner, r.key);
+                        try c.push(.{ .map_cell = .{ .contains_key = r.key } }, 1);
+                    },
+                    else => unreachable, // the prong names these six
+                }
+                if (e.* == .map_len) try c.fitWidth(e);
             },
             .concat_list => |xs| {
                 if (xs.len == 0) return error.BadExpr;
@@ -1468,7 +1597,7 @@ const Compiler = struct {
                     else => {},
                 }
                 try c.go(r.x, depth + 1);
-                _ = shapeOf(c.f, r.x).width orelse return error.BadExpr;
+                _ = shapeOf(c.f, r.x).width orelse return error.BadExpr; // a map is no array
                 try c.push(.{ .list = r.op }, 1);
             },
             .arr_to_struct => |r| {
@@ -1497,6 +1626,8 @@ const Compiler = struct {
             .list_dot => |r| {
                 try c.go(r.l, depth + 1);
                 try c.go(r.r, depth + 1);
+                try c.refuseMap(r.l);
+                try c.refuseMap(r.r);
                 try c.push(.dot, 2);
             },
             .concat_arr => |xs| {
@@ -1806,11 +1937,14 @@ const Compiler = struct {
             .list_set => |r| {
                 try c.go(r.x, depth + 1);
                 try c.go(r.y, depth + 1);
+                try c.refuseMap(r.x);
+                try c.refuseMap(r.y);
                 try c.push(.{ .list_set = r.op }, 2);
             },
             .list_gather => |r| {
                 try c.go(r.x, depth + 1);
                 try c.go(r.idx, depth + 1);
+                try c.refuseMap(r.x);
                 try c.push(.{ .list_gather = r.null_on_oob }, 2);
             },
             .repeat_by => |r| {
@@ -1823,6 +1957,7 @@ const Compiler = struct {
                 if (r.names.len > nv.max_unnest_fields) return error.TooLarge;
                 try noDuplicateNames(c.a, r.names);
                 try c.go(r.x, depth + 1);
+                try c.refuseMap(r.x);
                 try c.push(.{ .list_to_struct = r.names }, 1);
             },
             .list_sample => |r| {
@@ -1832,6 +1967,7 @@ const Compiler = struct {
                 const st = try c.a.create(lf.Sampler);
                 st.* = .{ .prng = std.Random.DefaultPrng.init(r.seed), .n = r.n, .fraction = r.fraction, .with_replacement = r.with_replacement, .shuffle = r.shuffle };
                 try c.go(r.x, depth + 1);
+                try c.refuseMap(r.x);
                 try c.push(.{ .list_sample = st }, 1);
             },
             .list_eval, .list_filter => {
@@ -1841,6 +1977,7 @@ const Compiler = struct {
                     else => unreachable, // the prong names these two
                 };
                 try c.go(r.x, depth + 1);
+                try c.refuseMap(r.x);
                 const decl = elementColumn(c.f, r.x);
                 const elem: Column = .{ .name = "", .type = if (decl) |d| d.type else .float, .inner = if (decl) |d| d.inner else &.{}, .time_zone = if (decl) |d| d.time_zone else null };
                 const cols = try c.a.alloc(Column, 1);
@@ -2465,6 +2602,83 @@ pub fn castValue(a: std.mem.Allocator, v: Value, to: ColumnType) Error!Value {
     return v.cast(to) orelse .null;
 }
 
+/// The type a cast to a map gives the values, or null for "keep them": the declared entries
+/// column `decl` (its `inner` the key and value columns) against the source's `src` (the
+/// entries column of a map, the element column of a list, when the schema says). A key type
+/// that differs from the source's is `error.BadExpr` (polars: "cannot cast Map key").
+fn mapCastValueType(src: []const Column, decl: []const Column) error{BadExpr}!?ColumnType {
+    if (decl.len == 0 or decl[0].inner.len != 2) return null;
+    const dk = decl[0].inner[0];
+    const dv = decl[0].inner[1];
+    if (src.len > 0 and src[0].inner.len == 2) {
+        if (src[0].inner[0].type != dk.type) return error.BadExpr;
+        return if (src[0].inner[1].type == dv.type) null else dv.type;
+    }
+    return dv.type;
+}
+
+/// Whether `key` can be looked up in a map whose declared entries column is `entries` (the
+/// schema's, empty when unknown): a text key in a text-like key column, a number in a numeric
+/// one, a bool in a bool one (a null key fits any). Another kind is `error.BadExpr` (polars:
+/// "cannot look up a Int32 key in a Map with String keys").
+fn mapKeyFits(entries: []const Column, key: Value) error{BadExpr}!void {
+    if (key == .null) return;
+    if (entries.len == 0 or entries[0].inner.len != 2) return;
+    const kt = entries[0].inner[0].type;
+    const ok = switch (key) {
+        .text => kt == .text or kt == .categorical or kt == .date or kt == .binary,
+        .int, .uint => dtype.isInteger(kt) or kt == .timestamp or kt == .duration or kt == .time,
+        .float => dtype.isFloat(kt),
+        .decimal => kt == .decimal,
+        .bool => kt == .bool,
+        .list, .record => kt == .list or kt == .@"struct" or kt == .array or kt == .map,
+        .null => true,
+    };
+    if (!ok) return error.BadExpr;
+}
+
+/// `v` as a map cell: a list of `{key, value}` records with no null key (any other cell is
+/// null); `value_ty` casts the values; `dedup` keeps the last value of a repeated key at the
+/// position of its first (polars' `cast` of a list to a map and its JSON read).
+pub fn castMapCell(a: std.mem.Allocator, v: Value, value_ty: ?ColumnType, dedup: bool) Error!Value {
+    if (v != .list) return .null;
+    const l = v.list;
+    if (!fm.isMapCell(l)) return .null;
+    if (value_ty == null and !dedup) return v;
+    const n = l.len();
+    const ks = try a.alloc(Value, n);
+    defer a.free(ks);
+    const vs = try a.alloc(Value, n);
+    defer a.free(vs);
+    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    defer seen.deinit(a);
+    var kb: std.ArrayList(u8) = .empty;
+    defer kb.deinit(a);
+    var m: usize = 0;
+    for (0..n) |i| {
+        const e = l.get(i).record;
+        var x = e.get(1);
+        if (value_ty) |t| x = try castValue(a, x, t);
+        if (dedup) {
+            kb.clearRetainingCapacity();
+            try keys.encode(a, &kb, e.get(0), .own);
+            const gop = try seen.getOrPut(a, kb.items);
+            if (gop.found_existing) {
+                vs[gop.value_ptr.*] = x;
+                continue;
+            }
+            gop.key_ptr.* = try a.dupe(u8, kb.items); // `kb` is reused
+            gop.value_ptr.* = m;
+        }
+        ks[m] = e.get(0);
+        vs[m] = x;
+        m += 1;
+    }
+    const ends = [1]u32{@intCast(m)}; // m <= n, a u32 difference
+    const col = try fm.mapStorage(a, &ends, null, ks[0..m], vs[0..m]);
+    return .{ .list = col.list.at(0).? };
+}
+
 /// Run the program on row `ri` of `f`. `stack` has `Program.stack` slots; `one` is a
 /// reusable key buffer.
 fn regexCell(a: std.mem.Allocator, r: RegexInst, t: []const u8) Error!Value {
@@ -2690,6 +2904,8 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 const v = stack[sp - 1];
                 if (v == .text and !std.unicode.utf8ValidateSlice(v.text)) stack[sp - 1] = .null;
             },
+            .map_cell => |op| stack[sp - 1] = try lf.mapCell(a, stack[sp - 1], op),
+            .cast_map => |m| stack[sp - 1] = try castMapCell(a, stack[sp - 1], m.value_ty, m.dedup),
             .cast_array => |w| stack[sp - 1] = if (stack[sp - 1] == .list and stack[sp - 1].list.len() == w) stack[sp - 1] else .null,
             .dot => {
                 stack[sp - 2] = lf.dot(stack[sp - 2], stack[sp - 1]);
@@ -3084,6 +3300,8 @@ const Shape = struct {
     /// Set when the expression is an array (`ColumnType.array`) of this width: the schema
     /// says so, as it does for a column's `array_width`.
     width: ?u32 = null,
+    /// Set when the expression is a map (`ColumnType.map`): `inner` is then its entries column.
+    map: bool = false,
 };
 
 /// One-element schemas of a scalar of each type: the `inner` of a `concat_arr` whose first
@@ -3110,7 +3328,7 @@ fn asList(s: Shape) Shape {
 /// The element of the array or list `s` names as a shape of its own.
 fn elementShape(s: Shape) Shape {
     const el = elementOfShape(s) orelse return .{};
-    return .{ .inner = el.inner, .typed = el.type == .list or el.type == .array, .width = if (el.type == .array) el.array_width else null };
+    return .{ .inner = el.inner, .typed = el.type == .list or el.type == .array or el.type == .map, .width = if (el.type == .array) el.array_width else null, .map = el.type == .map };
 }
 
 /// The inner columns a nested result declares: the source column's when the expression
@@ -3140,8 +3358,9 @@ fn shapeOf(f: Frame, e: *const Expr) Shape {
             const c = f.columns[ci];
             break :blk .{
                 .inner = c.inner,
-                .typed = c.type == .list or c.type == .array,
+                .typed = c.type == .list or c.type == .array or c.type == .map,
                 .width = if (c.type == .array) c.array_width else null,
+                .map = c.type == .map,
             };
         },
         // The element of a `list_eval` body is column 0 of its one-column scope.
@@ -3149,22 +3368,37 @@ fn shapeOf(f: Frame, e: *const Expr) Shape {
         .cast => |c| blk: {
             const x = shapeOf(f, c.x);
             break :blk .{
-                .inner = x.inner,
-                .typed = c.to == .list or c.to == .array,
+                .inner = if (c.to == .map and c.inner.len > 0) c.inner else x.inner,
+                .typed = c.to == .list or c.to == .array or c.to == .map,
                 .width = if (c.to == .array) c.array_width else null,
+                .map = c.to == .map,
             };
         },
         .if_else => |b| blk: {
             const t = shapeOf(f, b.then);
             const o = shapeOf(f, b.otherwise);
-            break :blk .{ .inner = if (t.inner.len > 0) t.inner else o.inner, .width = t.width orelse o.width };
+            break :blk .{ .inner = if (t.inner.len > 0) t.inner else o.inner, .width = t.width orelse o.width, .map = t.map or o.map, .typed = t.map or o.map };
         },
         .coalesce => |xs| blk: {
             for (xs) |*x| {
                 const sh = shapeOf(f, x);
-                if (sh.width != null) break :blk .{ .inner = sh.inner, .typed = true, .width = sh.width };
+                if (sh.width != null or sh.map) break :blk .{ .inner = sh.inner, .typed = true, .width = sh.width, .map = sh.map };
             }
             break :blk .{};
+        },
+        // The keys and the values of a map with a declared schema: a list of that column.
+        .map_keys => |r| blk: {
+            const x = shapeOf(f, r.x);
+            break :blk .{ .inner = if (x.inner.len > 0 and x.inner[0].inner.len == 2) x.inner[0].inner[0..1] else &.{}, .typed = true };
+        },
+        .map_values => |r| blk: {
+            const x = shapeOf(f, r.x);
+            break :blk .{ .inner = if (x.inner.len > 0 and x.inner[0].inner.len == 2) x.inner[0].inner[1..2] else &.{}, .typed = true };
+        },
+        .map_entries => |r| .{ .inner = shapeOf(f, r.x).inner, .typed = true },
+        .map_get => |r| blk: {
+            const x = shapeOf(f, r.x);
+            break :blk if (x.inner.len > 0 and x.inner[0].inner.len == 2) elementShape(.{ .inner = x.inner[0].inner[1..2], .typed = true }) else .{};
         },
         .list => |l| switch (l.op) {
             // A list of the same elements.
@@ -3285,6 +3519,7 @@ fn zoneOf(f: Frame, e: *const Expr) ?[]const u8 {
             else => null,
         },
         .field => |r| if (fieldColumn(f, r.x, r.name)) |c| (if (c.type == .timestamp) c.time_zone else null) else null,
+        .map_get => |r| if (mapValueOf(f, r.x)) |c| (if (c.type == .timestamp) c.time_zone else null) else null,
         // `min`/`max` of instants is one of them; the other folds are no instant.
         .fold => |r| blk: {
             if (r.op != .min and r.op != .max) break :blk null;
@@ -3359,6 +3594,7 @@ fn temporalType(f: Frame, e: *const Expr) ?ColumnType {
             else => null,
         },
         .field => |r| if (fieldColumn(f, r.x, r.name)) |c| temporalOf(c.type) else null,
+        .map_get => |r| if (mapValueOf(f, r.x)) |c| temporalOf(c.type) else null,
         .unary => |u| switch (u.op) {
             .neg, .abs => if (temporalType(f, u.x) == .duration) .duration else null,
             else => null,
@@ -3441,6 +3677,7 @@ fn binTypeB(f: Frame, e: *const Expr, steps: *usize) BinKind {
             else => .unknown,
         },
         .field => |r| if (fieldColumn(f, r.x, r.name)) |c| (if (c.type == .binary) BinKind.yes else .no) else .unknown,
+        .map_get => |r| if (mapValueOf(f, r.x)) |c| (if (c.type == .binary) BinKind.yes else .no) else .unknown,
         .if_else => |c| binMix(f, c.then, binTypeB(f, c.then, steps), c.otherwise, binTypeB(f, c.otherwise, steps)),
         .coalesce => |xs| blk: {
             if (xs.len == 0 or xs.len > 64) break :blk .unknown;
@@ -3741,8 +3978,21 @@ fn numTypeB(f: Frame, e: *const Expr, steps: *usize) ?ColumnType {
             .reinterpret => |q| q.to,
             else => null,
         },
+        // `map.len` is a UInt32 (polars); `map.get` keeps the declared value type of a column.
+        .map_len => return .uint32,
+        .map_get => |r| {
+            const vc = mapValueOf(f, r.x) orelse return null;
+            return if (dtype.isNumeric(vc.type)) vc.type else null;
+        },
         else => return null,
     }
+}
+
+/// The declared value column of the map column `e` names, when the schema says.
+fn mapValueOf(f: Frame, e: *const Expr) ?Column {
+    if (e.* != .col) return null;
+    const ci = f.columnIndex(e.col) orelse return null;
+    return f.columns[ci].mapValue();
 }
 
 /// The width type `a op b` is, when it is one (`dtype.isWidth`) and `op` is arithmetic;
@@ -4039,13 +4289,17 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
         if (v == .null) continue;
         if (v != .list or v.list.len() != sh.width.?) return error.BadExpr;
     };
-    if (any_list or any_record or arr_shape != null or (as.type != null and (as.type.? == .list or as.type.? == .@"struct"))) {
+    // An expression the schema says is a map (a column of one, `cast` to one, a branch of
+    // `if_else`) is a map column: its cells are lists of `{key, value}` records.
+    const is_map = (as.type == null and shapeOf(f, &as.expr).map) or (as.type != null and as.type.? == .map);
+    if (is_map and arr_shape != null) return error.BadExpr;
+    if (any_list or any_record or arr_shape != null or is_map or (as.type != null and (as.type.? == .list or as.type.? == .@"struct"))) {
         // Nested cells, carried over (a column, a branch of `if_else`): the column is
         // their kind, its declared inner columns the source's where the expression names one.
-        cols[at] = .{ .name = as.out, .type = as.type orelse if (arr_shape != null) .array else if (any_list) .list else .@"struct", .inner = nestedInner(f, &as.expr), .array_width = if (arr_shape) |sh| sh.width.? else 0 };
+        cols[at] = .{ .name = as.out, .type = as.type orelse if (is_map) .map else if (arr_shape != null) .array else if (any_list) .list else .@"struct", .inner = nestedInner(f, &as.expr), .array_width = if (arr_shape) |sh| sh.width.? else 0 };
         const data = try a.alloc(ColumnData, width);
         for (data[0..f.columns.len], 0..) |*d, ci| d.* = f.columnAt(ci);
-        data[at] = try fm.columnFromCells(a, vals);
+        data[at] = try fm.conformColumn(a, try fm.columnFromCells(a, vals), cols[at], f.len);
         return .{ .columns = cols, .data = data, .len = f.len };
     }
     var ty: ColumnType = as.type orelse if (any_text) .text else if (any_bool) .bool else if (any_float) .float else if (any_decimal) .decimal else if (any_int) .int else .float;
@@ -4175,6 +4429,14 @@ pub const CastSpec = struct {
     /// `astype("string")`). polars: a NaN is a value: `"NaN"` as text, unconvertible to an integer (null, or
     /// `CastFailed` under `.fail`; 0 under `.wrap`), NaN as a float.
     nan_is_missing: bool = false,
+    /// With `to = .map`: the declared entries column (its `inner` the key and value columns). A
+    /// map cast to another value type casts its values; a list of records takes it as its
+    /// schema. A key type other than the source's, a map cast to anything but a list or a map,
+    /// and any column but a list or a map cast to a map are `error.BadExpr` (polars refuses
+    /// them); a row that is no map (a record of another shape, a null key) is null, or
+    /// `error.CastFailed` under `.fail`. A repeated key of a list source keeps the last value at
+    /// the first position (polars' rule). Without `inner` the source's schema is kept.
+    inner: []const Column = &.{},
 };
 
 pub const CastError = Error || error{CastFailed};
@@ -4208,6 +4470,18 @@ pub fn cast(a: std.mem.Allocator, f: Frame, spec: CastSpec) CastError!Frame {
     const from_list_like = f.columns[ci].type == .list or f.columns[ci].type == .array;
     if (spec.to != f.columns[ci].type and !(list_like and from_list_like)) cols[ci].inner = &.{};
     cols[ci].array_width = if (spec.to == .array) spec.array_width else 0;
+    // A map is cast to a map or to the list of its entries, and a list to a map; polars
+    // refuses every other pair (text, struct, array, a number).
+    var map_value_ty: ?ColumnType = null;
+    if (f.columns[ci].type == .map or spec.to == .map) {
+        const ok = (f.columns[ci].type == .map and (spec.to == .map or spec.to == .list)) or (spec.to == .map and f.columns[ci].type == .list);
+        if (!ok) return error.BadExpr;
+        cols[ci].inner = f.columns[ci].inner;
+        if (spec.to == .map) {
+            map_value_ty = try mapCastValueType(f.columns[ci].inner, spec.inner);
+            if (spec.inner.len > 0) cols[ci].inner = spec.inner;
+        }
+    }
     if (spec.to == .array and f.columns[ci].type == .array and f.columns[ci].array_width != spec.array_width) return error.BadExpr;
     // A zone names the column's instants: a cast to a timestamp sets it (null: naive), any
     // other target has none.
@@ -4245,13 +4519,13 @@ pub fn cast(a: std.mem.Allocator, f: Frame, spec: CastSpec) CastError!Frame {
             defer out.deinit();
             jsonio.writeValue(&out.writer, src, f.columns[ci], 0) catch return error.OutOfMemory; // an Allocating writer fails only so
             break :blk Value{ .text = try out.toOwnedSlice() };
-        } else if (spec.to == .array) (if (src == .list and src.list.len() == spec.array_width) src else Value.null) else try castValue(a, src, spec.to);
+        } else if (spec.to == .array) (if (src == .list and src.list.len() == spec.array_width) src else Value.null) else if (spec.to == .map) try castMapCell(a, src, map_value_ty, from != .map) else try castValue(a, src, spec.to);
         if (spec.on_error == .fail and v == .null and src != .null) return error.CastFailed;
         o.* = if (spec.on_error == .wrap and v == .null and dtype.isInteger(spec.to)) wrapCell(src, spec.to) else v;
     }
     const data = try a.alloc(ColumnData, cols.len);
     for (data, 0..) |*d, i| d.* = f.columnAt(i);
-    data[ci] = try fm.conform(a, try fm.columnFromCells(a, vals), spec.to, f.len);
+    data[ci] = if (spec.to == .map) try fm.conformColumn(a, try fm.columnFromCells(a, vals), cols[ci], f.len) else try fm.conform(a, try fm.columnFromCells(a, vals), spec.to, f.len);
     if (spec.to == .categorical) {
         if (spec.categories) |cats| {
             const enc = catfn.encodeWith(a, data[ci], f.len, cats, spec.ordered) catch |e| return switch (e) {

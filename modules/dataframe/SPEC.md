@@ -522,7 +522,7 @@ a frame of all eight widths)). Design in one place: `src/dtype.zig` (predicates,
   UInt32); Float32 aggregates add in f64 and round once (within one f32 ulp of polars); the bin verbs give Int64/Float64
   interval ends. **Int64 sums:** `aggregate` `sum`/`prod` of an Int64 column storing ints is Int64,
   exact in an `i128`, null on overflow (the engines' answer; a float sum would lose 2^53 + 1).
-- Int128 is not provided (§ What is deliberately not done); Binary, fixed-size Array and the time-of-day type are in the parity close below.
+- Int128 is not provided (§ What is deliberately not done); Binary, fixed-size Array, Map and the time-of-day type are in the parity close below.
 
 **Limits** (all `CsvReadOptions` fields, each with its own error; a hostile input is an error, never
 a panic or an unbounded allocation): `max_bytes` 256 MiB (`InputTooLarge`), `max_columns` 65536
@@ -1066,8 +1066,8 @@ sort puts a null first ascending and descending; ours follows `SortSpec.missing`
 Survey rows 103 and 108 covered polars' `Expr` method list, the `arr`, `bin` and `ext`
 namespaces, the top-level function pages and pandas' input/output reference; what they hold is built
 (`jsonDecode`, `extract_many`/`find_many`, `readFwf`, `dateRanges`/
-`datetimeRanges`/`linearSpaces`/`timeRanges`, `toLatex`, `argWhere`, the time-of-day, Binary and
-fixed-size Array column types) or refused with its reason in § What this module is, and what it is
+`datetimeRanges`/`linearSpaces`/`timeRanges`, `toLatex`, `argWhere`, the time-of-day, Binary,
+fixed-size Array and Map column types) or refused with its reason in § What this module is, and what it is
 not. polars' `arg_sort_by` is `argSort` over several keys and `nth` is `Selector.by_index`.
 
 Engine answers frozen by `tools/oracle2k.py` (628 cases, polars 2.1 /
@@ -1142,6 +1142,34 @@ the reason).
   polars refuses). The expression schema carries the width, so an array-valued `mutate` is typed
   `.array`. JSON writes an array and `readJson` reads one with `types` (width checked; polars cannot
   read it), CSV writes its JSON text, the display is polars' `array[i64, 3]`.
+- *Map* (`ColumnType.map`, polars `Map(K, V)`, Arrow `map`; owner's decision 2026-12-11, O5): a list column
+  of `{key, value}` records — cells `Value.list` of `Value.record`, storage `ColumnData.list` over a
+  struct, `Column.inner[0]` the entries `.struct` whose `inner` declare the key and the value
+  (`Column.mapKey`/`mapValue`). Entries keep their order, a key may repeat (polars stores the repeat; an
+  Arrow map brings one), a key is never null (`frame.mapsConform`, `frame.isMapCell`); a verb that stores
+  a value of the caller into the column conforms it (`frame.conformColumn`: a cell that is no such list is
+  null). Equality, sort, distinct, group, join keys and `n_unique` compare entry by entry, order-sensitive
+  (`{a:1,b:2} != {b:2,a:1}`); `first`, `fill_null`, `shift`, `filter`, `concat` and `implode` (a list of
+  maps) keep the type. `cast`: a list of records to a map (a row that is no list of 2-field records or has
+  a null key is null, `CastFailed` with `.fail`; polars raises even with `strict=False`, and requires the
+  fields to be named `key` and `value`, which is not asked here; a repeated key keeps the last value at the
+  first position, as polars' cast does), a map to a list of its entries, a map to a map of another value
+  type (`CastSpec.inner`/`Expr.cast.inner`, the values cast); another key type, a map to anything else
+  and anything but a list to a map are `error.BadExpr`. `Expr.map_len` (UInt32), `map_keys`, `map_values`,
+  `map_entries` (lists), `map_get` (the value type; the FIRST entry of a repeated key; a missing or null
+  key is null) and `map_contains_key` (a null row is null, a null key false); a key of another type than
+  the declared key column's is `error.BadExpr` (polars' `InvalidOperationError`), as is a `map` function
+  over a column of another type. Every `list` and `arr` function, `explode`/`explodeAll`, `flattenList`,
+  `unnest` and `interpolate` refuse a map (`BadExpr`, `NotNested`, `BadArgument`). JSON writes an object
+  (a stored repeat is written as many times); a map whose keys are not text is `error.BadOptions` in
+  `writeJson`/`writeNdjson`, as polars refuses it ("JSON Map keys must be String, Categorical or Enum"): a
+  declared key type other than text or categorical at any depth, or key cells that are not text in a top-level
+  map with no declared key type (a nested map with none, and `writeValue` for a CSV cell or `json_encode`,
+  write such a key as its text); `readJson`/`readNdjson` with `types = .map` (`TypeOverride.value_type`, else each value by its
+  kind) read an object into its entries in document order, a repeated key once with the last value (needs
+  `duplicate_keys = .last`: the document-wide default refuses a repeat); CSV writes the JSON text (polars
+  refuses). The display is polars' `map[str, i64]` and `{"a": 1, "b": 2}`. Not done: polars' name check on
+  the entries (`key`/`value`).
 - *`interpolate` `quadratic`, `cubic`, `pchip`, `akima`* (pandas 3.1 over SciPy 1.18.1, 188 probed cases
   at 1e-12 relative): `quadratic`/`cubic` are SciPy `interp1d`'s splines (no value outside the first and
   last present x), `pchip` the Fritsch–Carlson monotone cubic (extrapolates with the end polynomial where

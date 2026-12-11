@@ -467,7 +467,7 @@ pub fn interpolate(a: std.mem.Allocator, f_in: Frame, spec: InterpolateSpec) Err
     // A text, bool, categorical, binary or nested column has no numbers to fill from (polars refuses
     // it too): not an all-null float column.
     switch (f.columns[ci].type) {
-        .text, .bool, .categorical, .binary, .list, .@"struct", .array => return error.BadArgument,
+        .text, .bool, .categorical, .binary, .list, .@"struct", .array, .map => return error.BadArgument,
         else => {},
     }
     const bi: ?usize = if (spec.by) |b| try mustIndex(f, b) else null;

@@ -131,16 +131,32 @@ pub const Column = struct {
         return if (ty == .timestamp and src.type == .timestamp) src.time_zone else null;
     }
 
-    /// `self` with the element column and width of `src` when both are `.array` columns: the
-    /// shape a verb that keeps an array column's type keeps with it (`array_width` is part of
-    /// the type, as `time_zone` is a timestamp's).
+    /// `self` with the element column and width of `src` when both are `.array` columns (the
+    /// entries column when both are `.map`): the shape a verb that keeps an array or map
+    /// column's type keeps with it (`array_width` is part of the type, as `time_zone` is a
+    /// timestamp's; the declared key and value columns are a map's).
     pub fn withShape(self: Column, src: Column) Column {
         var c = self;
         if (self.type == .array and src.type == .array) {
             c.inner = src.inner;
             c.array_width = src.array_width;
+        } else if (self.type == .map and src.type == .map) {
+            c.inner = src.inner;
         }
         return c;
+    }
+
+    /// The declared value column of a `.map` (`inner[0]` is the entries struct, whose `inner`
+    /// are the key and the value); null when the schema does not say.
+    pub fn mapValue(self: Column) ?Column {
+        if (self.type != .map or self.inner.len == 0 or self.inner[0].inner.len != 2) return null;
+        return self.inner[0].inner[1];
+    }
+
+    /// The declared key column of a `.map`; null when the schema does not say.
+    pub fn mapKey(self: Column) ?Column {
+        if (self.type != .map or self.inner.len == 0 or self.inner[0].inner.len != 2) return null;
+        return self.inner[0].inner[0];
     }
 
     /// The declared element column of a `.list`, or the field `i` of a `.struct` named

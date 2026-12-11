@@ -279,6 +279,7 @@ pub fn conform(a: std.mem.Allocator, col: ColumnData, ty: ColumnType, len: usize
 /// null, as a number out of its width's range is. Storage that already conforms comes back as
 /// it is, and any other type goes to `conform`.
 pub fn conformArray(a: std.mem.Allocator, col: ColumnData, c: Column, len: usize) std.mem.Allocator.Error!ColumnData {
+    if (c.type == .map) return conformMap(a, col, len);
     if (c.type != .array) return conform(a, col, c.type, len);
     switch (col) {
         .nulls => return col,
@@ -301,6 +302,54 @@ pub fn conformArray(a: std.mem.Allocator, col: ColumnData, c: Column, len: usize
         o.* = if (v == .list and v.list.len() == c.array_width) v else .null;
     }
     return columnFromCells(a, cells);
+}
+
+/// `conform` for a declared map column: every valid row is a list of `{key, value}` records
+/// with a non-null key (`isMapCell`); a cell that is not (a literal a verb put in, a list of
+/// anything else) is null. Storage that already conforms comes back as it is.
+fn conformMap(a: std.mem.Allocator, col: ColumnData, len: usize) std.mem.Allocator.Error!ColumnData {
+    switch (col) {
+        .nulls => return col,
+        .list => |l| {
+            var ok = true;
+            for (0..len) |ri| {
+                if (l.at(ri)) |v| if (!isMapCell(v)) {
+                    ok = false;
+                    break;
+                };
+            }
+            if (ok) return col;
+        },
+        else => {},
+    }
+    const cells = try a.alloc(Value, len);
+    defer a.free(cells);
+    for (cells, 0..) |*o, ri| {
+        const v = col.get(ri);
+        o.* = if (v == .list and isMapCell(v.list)) v else .null;
+    }
+    return columnFromCells(a, cells);
+}
+
+/// A map column's storage (a list of `{key, value}` records, `ColumnType.map`) from row
+/// ranges over flat entry arrays: row `i` holds entries `ends[i - 1]..ends[i]` (the first from
+/// 0); a row with its `valid` bit clear is null and holds none. The records are named `key`
+/// and `value`.
+pub fn mapStorage(a: std.mem.Allocator, ends: []const u32, valid: ?[]const u64, keys_in: []const Value, vals_in: []const Value) std.mem.Allocator.Error!ColumnData {
+    const offsets = try a.alloc(u32, ends.len + 1);
+    offsets[0] = 0;
+    @memcpy(offsets[1..], ends);
+    const children = try a.alloc(ColumnData, 2);
+    children[0] = try columnFromCells(a, keys_in);
+    children[1] = try columnFromCells(a, vals_in);
+    const names = try a.alloc([]const u8, 2);
+    names[0] = "key";
+    names[1] = "value";
+    const st = try a.create(StructColumn);
+    st.* = .{ .names = names, .children = children, .len = keys_in.len };
+    const items = try a.create(ColumnData);
+    items.* = .{ .@"struct" = st };
+    return .{ .list = .{ .offsets = offsets, .items = items, .valid = valid } };
 }
 
 /// `conformArray` for the verbs that put values of the caller or another column into a
@@ -476,7 +525,7 @@ pub fn encodeCategorical(a: std.mem.Allocator, col: ColumnData, len: usize) erro
 /// column, then store it as text) and every width column in its own array (`conform`). The frame's arrays are reused, its `data` replaced.
 pub fn encodeDeclared(a: std.mem.Allocator, f: Frame) error{ OutOfMemory, TooLarge }!Frame {
     var any = false;
-    for (f.columns) |c| any = any or c.type == .categorical or c.type == .array or dtype.isWidth(c.type);
+    for (f.columns) |c| any = any or c.type == .categorical or c.type == .array or c.type == .map or dtype.isWidth(c.type);
     if (!any) return f;
     const data = try a.alloc(ColumnData, f.columns.len);
     for (data, f.columns, 0..) |*d, c, ci| {

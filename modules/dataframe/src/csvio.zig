@@ -108,6 +108,10 @@ pub const TypeOverride = struct {
     /// With `type = .array` (`readJson` only; `readCsv` has no nesting): the length every row
     /// must have, else `error.BadValue`. polars cannot read an array from JSON at all.
     array_width: u32 = 0,
+    /// With `type = .map` (`readJson` only): the type of the values of the objects; null reads each
+    /// by its own kind (null, bool, integer or float number, text; a nested value as its source
+    /// text). The keys are text. Another `type`: ignored.
+    value_type: ?ColumnType = null,
 };
 
 /// `f` with the zone of every `types` entry that names one set on its (timestamp) column; the

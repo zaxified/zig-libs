@@ -290,7 +290,7 @@ pub const Selector = union(enum) {
     alphanumeric,
     /// Names of decimal digits only (polars `cs.digit()`, Unicode `Nd`): `٣٤٥`, `１２`; not `²`.
     digit,
-    /// `.list` and `.struct` columns (polars `cs.nested()`).
+    /// `.list`, `.array`, `.map` and `.struct` columns (polars `cs.nested()`).
     nested,
     not: *const Selector,
     any_of: []const Selector,
@@ -360,7 +360,7 @@ fn matches(f: Frame, ci: usize, s: Selector, depth: usize, budget: *usize, pats:
         .alpha => nameAll(c.name, nameAlpha),
         .alphanumeric => nameAll(c.name, nameAlnum),
         .digit => nameAll(c.name, ut.isDecimalCp),
-        .nested => c.type == .list or c.type == .array or c.type == .@"struct",
+        .nested => c.type == .list or c.type == .array or c.type == .map or c.type == .@"struct",
         .not => |inner| !try matches(f, ci, inner.*, depth + 1, budget, pats),
         .any_of => |xs| blk: {
             for (xs) |x| if (try matches(f, ci, x, depth + 1, budget, pats)) break :blk true;
@@ -643,6 +643,7 @@ pub fn transpose(a: std.mem.Allocator, f: Frame, spec: TransposeSpec) Error!Fram
     var out_ty: ColumnType = if (!mixed) (ty orelse .float) else if (all_num) meet else .text;
     // Arrays of one width stay an array column; of several widths they are lists.
     var arr_src: ?Column = null;
+    if (out_ty == .map and src.items.len > 0) arr_src = f.columns[src.items[0]]; // the first column's key and value
     if (out_ty == .array and src.items.len > 0) {
         arr_src = f.columns[src.items[0]];
         for (src.items[1..]) |ci| if (f.columns[ci].array_width != arr_src.?.array_width) {

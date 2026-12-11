@@ -763,7 +763,7 @@ pub fn matchToSchema(a: std.mem.Allocator, f: Frame, schema: []const Column, spe
         if (!spec.cast) return error.SchemaMismatch;
         const one_data = [1]ColumnData{f.columnAt(ci)};
         const one: Frame = .{ .columns = f.columns[ci..][0..1], .data = &one_data, .len = f.len };
-        const r = ex.cast(a, one, .{ .col = c.name, .to = c.type, .zone = c.time_zone, .array_width = c.array_width, .on_error = .fail }) catch |e| return switch (e) {
+        const r = ex.cast(a, one, .{ .col = c.name, .to = c.type, .zone = c.time_zone, .array_width = c.array_width, .inner = c.inner, .on_error = .fail }) catch |e| return switch (e) {
             error.CastFailed => error.CastFailed,
             error.OutOfMemory => error.OutOfMemory,
             else => error.SchemaMismatch,

@@ -90,6 +90,8 @@ fn cellText(a: std.mem.Allocator, v: Value, col: value.Column, null_text: []cons
         // names the fields), cut like any long cell.
         .list, .record => blk: {
             var out: std.Io.Writer.Allocating = .init(a);
+            // polars shows a map as `{"a": 1, "b": 2}` (an entry per `key: value`, `{}` empty).
+            if (v == .list and ty == .map) mapCellInto(&out.writer, v.list, col) catch return error.OutOfMemory else // an Allocating writer fails only so
             jsonio.writeValue(&out.writer, v, col, 0) catch return error.OutOfMemory; // an Allocating writer fails only so
             break :blk out.written();
         },
@@ -113,6 +115,23 @@ fn cellText(a: std.mem.Allocator, v: Value, col: value.Column, null_text: []cons
     };
     if (cut < s.len) try out.appendSlice(a, "…");
     return out.items;
+}
+
+/// A map cell as polars prints it: `{"a": 1, "b": 2}`, each key and value in its JSON form.
+fn mapCellInto(w: *std.Io.Writer, l: value.ListView, col: value.Column) jsonio.JsonError!void {
+    try w.writeByte('{');
+    for (0..l.len()) |i| {
+        if (i != 0) try w.writeAll(", ");
+        const e = l.get(i);
+        if (e != .record or e.record.len() != 2) {
+            try w.writeAll("null");
+            continue;
+        }
+        try jsonio.writeValue(w, e.record.get(0), col.mapKey(), 1);
+        try w.writeAll(": ");
+        try jsonio.writeValue(w, e.record.get(1), col.mapValue(), 1);
+    }
+    try w.writeByte('}');
 }
 
 fn isNumeric(ty: ColumnType) bool {

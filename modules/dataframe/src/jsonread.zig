@@ -1260,6 +1260,74 @@ const Fill = struct {
     }
 };
 
+/// A declared `.map` column of `read`: its cells arrive as the source text of a JSON object.
+const MapRead = struct { value_type: ?ColumnType };
+
+/// The entries one JSON token stands for: the value `t` read as `ty` (`TypeOverride.value_type`),
+/// or by its own kind: `null`, bool, an integer (else a float) number, a string as text, a
+/// nested value as its source text.
+fn mapValue(a: std.mem.Allocator, t: Tok, ty: ?ColumnType) JsonReadError!Value {
+    if (ty) |x| return (try convert(a, t, x)) orelse error.BadValue;
+    return switch (t) {
+        .null => .null,
+        .bool => |b| .{ .bool = b },
+        .string, .nested => |s| .{ .text = s },
+        .number => |s| if (std.fmt.parseInt(i64, s, 10)) |i| .{ .int = i } else |_| .{ .float = std.fmt.parseFloat(f64, s) catch return error.BadValue },
+    };
+}
+
+/// The storage and the declared entries column of a map column read from the source text of
+/// its objects (`src`: text or null cells). Each object is its entries in document order; a
+/// repeated key keeps the LAST value at the FIRST position (polars' JSON reader: `{"x":1,"x":2}`
+/// reads as `{x: 2}`). A cell that is no object is `error.BadValue`.
+fn decodeMapColumn(a: std.mem.Allocator, src: frame_mod.ColumnData, rows: usize, value_type: ?ColumnType, opts: *const JsonReadOptions) JsonReadError!struct { data: frame_mod.ColumnData, inner: []const Column } {
+    var ends: std.ArrayList(u32) = .empty;
+    var ks: std.ArrayList(Value) = .empty;
+    var vs: std.ArrayList(Value) = .empty;
+    var valid: std.ArrayList(u64) = .empty;
+    var nulls: usize = 0;
+    var seen: std.StringHashMapUnmanaged(usize) = .empty;
+    for (0..rows) |ri| {
+        const cell = src.get(ri);
+        const w = ri / 64;
+        while (valid.items.len <= w) try valid.append(a, 0);
+        if (cell == .null) {
+            nulls += 1;
+            try ends.append(a, @intCast(ks.items.len));
+            continue;
+        }
+        if (cell != .text) return error.BadValue;
+        var sc = Scanner.initCompleteInput(a, cell.text);
+        defer sc.deinit();
+        if (try peek(&sc) != .object_begin) return error.BadValue;
+        _ = try next(&sc);
+        seen.clearRetainingCapacity();
+        const base = ks.items.len;
+        while (try nextKey(a, &sc, opts.max_cell_bytes)) |key| {
+            const v = try mapValue(a, try readTok(a, &sc, opts.max_cell_bytes), value_type);
+            const gop = try seen.getOrPut(a, key);
+            if (gop.found_existing) {
+                vs.items[base + gop.value_ptr.*] = v;
+                continue;
+            }
+            gop.value_ptr.* = ks.items.len - base;
+            if (ks.items.len >= opts.max_cells or ks.items.len >= std.math.maxInt(u32)) return error.TooManyCells;
+            try ks.append(a, .{ .text = key });
+            try vs.append(a, v);
+        }
+        valid.items[w] |= @as(u64, 1) << @intCast(ri % 64);
+        try ends.append(a, @intCast(ks.items.len));
+    }
+    const data = try frame_mod.mapStorage(a, ends.items, if (nulls == 0) null else valid.items, ks.items, vs.items);
+    const fields = try a.alloc(Column, 2);
+    fields[0] = .{ .name = "key", .type = .text };
+    const vt: ColumnType = value_type orelse @import("nestverbs.zig").storageType(data.list.items.@"struct".children[1]);
+    fields[1] = .{ .name = "value", .type = vt };
+    const entries = try a.alloc(Column, 1);
+    entries[0] = .{ .name = "", .type = .@"struct", .inner = fields };
+    return .{ .data = if (rows == 0) .nulls else data, .inner = entries };
+}
+
 fn read(a: std.mem.Allocator, bytes: []const u8, opts: JsonReadOptions, shape: Shape) JsonReadError!Frame {
     if (bytes.len > opts.max_bytes) return error.InputTooLarge;
     var w: Walk = .{ .a = a, .opts = &opts };
@@ -1288,14 +1356,22 @@ fn read(a: std.mem.Allocator, bytes: []const u8, opts: JsonReadOptions, shape: S
         roots[oi] = infer.roots.items[ci];
         types[oi] = infer.nodes.items[roots[oi]].ty(opts.parse_dates);
     };
-    // An array is read as a list, then checked against its width.
+    // An array is read as a list, then checked against its width. A map is read as the source
+    // text of its object, then decoded into entries.
     const arr_w = try a.alloc(?u32, nsel);
     @memset(arr_w, null);
+    const map_of = try a.alloc(?MapRead, nsel);
+    @memset(map_of, null);
     for (opts.types) |t| {
         const ci = w.map.get(t.name) orelse return error.NoSuchColumn;
         if (out[ci]) |oi| {
-            types[oi] = if (t.type == .array) .list else t.type;
+            types[oi] = switch (t.type) {
+                .array => .list,
+                .map => .text,
+                else => t.type,
+            };
             arr_w[oi] = if (t.type == .array) t.array_width else null;
+            if (t.type == .map) map_of[oi] = .{ .value_type = t.value_type };
         }
     }
     // Every cell the frame will hold, nested levels included, against `max_cells`.
@@ -1331,6 +1407,11 @@ fn read(a: std.mem.Allocator, bytes: []const u8, opts: JsonReadOptions, shape: S
         while (fill.b[r].rows() < rows) try fill.appendNull(r);
         d.* = try fill.finish(r);
     }
+    for (map_of, data, cols) |maybe, *d, *c| if (maybe) |mr| {
+        const m = try decodeMapColumn(a, d.*, rows, mr.value_type, &opts);
+        d.* = m.data;
+        c.* = .{ .name = c.name, .type = .map, .inner = m.inner };
+    };
     for (arr_w, data) |maybe, d| if (maybe) |aw| switch (d) {
         .list => |lc| for (0..rows) |ri| {
             if (lc.at(ri)) |l| if (l.len() != aw) return error.BadValue;

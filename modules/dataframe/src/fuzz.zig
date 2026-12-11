@@ -287,6 +287,15 @@ fn expectArrays(what: []const u8, f: Frame) !void {
     return error.ArraysDoNotConform;
 }
 
+/// Every `.map` column of `f` holds, in each valid row, a list of `{key, value}` records with a
+/// non-null key (`frame.mapsConform`): what a verb that passes a map column on must keep.
+fn expectMaps(what: []const u8, f: Frame) !void {
+    if (oom_mode or fm.mapsConform(f)) return;
+    std.debug.print("{s}: a map column holds a row that is no map (len={d})\n", .{ what, f.len });
+    for (f.columns, 0..) |c, i| std.debug.print("  column {d} {s} {t} storage {t}\n", .{ i, c.name, c.type, f.columnAt(i) });
+    return error.MapsDoNotConform;
+}
+
 /// Every `.time` column of `f` holds only a time of day (an int in `[0, us_per_day)`) or null:
 /// whatever a verb does with one, the cell never leaves the day.
 fn expectTimes(what: []const u8, f: Frame) !void {
@@ -331,6 +340,8 @@ var input_conforms = true;
 
 /// Whether the frame a verb was handed held its arrays' widths.
 var input_arrays_conform = true;
+/// Whether the frame a verb was handed held maps (`frame.mapsConform`).
+var input_maps_conform = true;
 
 /// Results checked by `expectWidths` that held at least one width column (reach of the check).
 var width_checks: u64 = 0;
@@ -425,9 +436,9 @@ fn genValue(src: anytype, a: Allocator) Value {
 
 /// `int8`..`float32` are the fixed-width numbers (wave W11): a column of one of them holds its
 /// own array (`frame.conform`), its cells drawn from the width's edges.
-const Kind = enum { int, float, bool, decimal, text, date, timestamp, time, binary, boxed, nulls, list, record, int8, int16, int32, uint8, uint16, uint32, uint64, float32, array };
+const Kind = enum { int, float, bool, decimal, text, date, timestamp, time, binary, boxed, nulls, list, record, int8, int16, int32, uint8, uint16, uint32, uint64, float32, array, map };
 
-const base_kinds = [_]Kind{ .int, .float, .bool, .decimal, .text, .date, .timestamp, .time, .binary, .boxed, .nulls, .list, .record, .array };
+const base_kinds = [_]Kind{ .int, .float, .bool, .decimal, .text, .date, .timestamp, .time, .binary, .boxed, .nulls, .list, .record, .array, .map };
 const width_kinds = [_]Kind{ .int8, .int16, .int32, .uint8, .uint16, .uint32, .uint64, .float32 };
 
 /// One column in four or so is a width.
@@ -519,6 +530,32 @@ fn genArray(src: anytype, a: Allocator, w: u32) Value {
     return .{ .list = .{ .items = items, .start = 0, .end = w } };
 }
 
+/// A map cell (`ColumnType.map`): up to three `{key, value}` entries, keys text from the pool or
+/// small ints, never null; a key repeats one time in four (polars stores the repeat); values
+/// small ints or null.
+fn genMap(src: anytype, a: Allocator, int_keys: bool) Value {
+    const n = below(src, 4);
+    const ks = a.alloc(Value, n) catch return .null;
+    const vs = a.alloc(Value, n) catch return .null;
+    for (ks, vs, 0..) |*k, *v, i| {
+        k.* = if (i > 0 and chance(src, 25)) ks[below(src, i)] else if (int_keys) .{ .int = range(src, i64, -2, 2) } else .{ .text = pickOf(src, []const u8, &text_pool) };
+        v.* = if (chance(src, 15)) .null else .{ .int = range(src, i64, -3, 3) };
+    }
+    const ends = [1]u32{@intCast(n)};
+    const col = fm.mapStorage(a, &ends, null, ks, vs) catch return .null;
+    return .{ .list = col.list.at(0) orelse return .null };
+}
+
+/// The declared entries column of a generated map column: `{key, value: int}`.
+const map_text_fields = [_]Column{ .{ .name = "key", .type = .text }, .{ .name = "value", .type = .int } };
+const map_int_fields = [_]Column{ .{ .name = "key", .type = .int }, .{ .name = "value", .type = .int } };
+const map_text_entries = [_]Column{.{ .name = "", .type = .@"struct", .inner = &map_text_fields }};
+const map_int_entries = [_]Column{.{ .name = "", .type = .@"struct", .inner = &map_int_fields }};
+
+fn mapHasIntKeys(c: Column) bool {
+    return c.inner.len == 1 and c.inner[0].inner.len == 2 and c.inner[0].inner[0].type == .int;
+}
+
 const int_items = [_]Column{.{ .name = "", .type = .int }};
 
 const record_names = [_][]const u8{ "x", "y" };
@@ -550,6 +587,7 @@ fn kindType(k: Kind, src: anytype) ColumnType {
         .nulls => pickEnum(src, ColumnType),
         .list => .list,
         .array => .array,
+        .map => .map,
         .record => .@"struct",
         .int8, .int16, .int32, .uint8, .uint16, .uint32, .uint64, .float32 => widthOf(k).?,
     };
@@ -575,15 +613,16 @@ fn genCell(src: anytype, a: Allocator, k: Kind) Value {
         .nulls => .null,
         .list => genList(src, a, 0),
         .array => genArray(src, a, 0),
+        .map => genMap(src, a, false),
         .record => genRecord(src, a),
         .int8, .int16, .int32, .uint8, .uint16, .uint32, .uint64, .float32 => genWidthValue(src, widthOf(k).?, false),
     };
 }
 
-fn genColumn(src: anytype, a: Allocator, k: Kind, n: usize, array_width: u32) !ColumnData {
+fn genColumn(src: anytype, a: Allocator, k: Kind, n: usize, array_width: u32, int_keys: bool) !ColumnData {
     const null_pct: usize = pickOf(src, usize, &.{ 0, 0, 10, 50, 100 });
     const cells = try a.alloc(Value, n);
-    for (cells) |*c| c.* = if (chance(src, null_pct)) .null else if (k == .array) genArray(src, a, array_width) else genCell(src, a, k);
+    for (cells) |*c| c.* = if (chance(src, null_pct)) .null else if (k == .array) genArray(src, a, array_width) else if (k == .map) genMap(src, a, int_keys) else genCell(src, a, k);
     const col = try df.columnFromCells(a, cells);
     // A width column holds its own array, whatever the cells made.
     if (widthOf(k)) |ty| return fm.conform(a, col, ty, n);
@@ -615,7 +654,13 @@ fn genFrame(src: anytype, a: Allocator, first: usize, n_rows: usize) !Frame {
             c.array_width = @intCast(below(src, 5));
             c.inner = &int_items;
         }
-        d.* = try genColumn(src, a, k, n_rows, c.array_width);
+        // A map column: text or int keys, int values, as its declared entries.
+        var int_keys = false;
+        if (k == .map) {
+            int_keys = chance(src, 30);
+            c.inner = if (int_keys) &map_int_entries else &map_text_entries;
+        }
+        d.* = try genColumn(src, a, k, n_rows, c.array_width, int_keys);
     }
     return .{ .columns = cols, .data = data, .len = n_rows };
 }
@@ -642,7 +687,7 @@ fn kindOfType(t: ColumnType) Kind {
         .categorical => .text,
         .list => .list,
         .array => .array,
-        .map => .list, // O5 step 1 teaches the generator maps
+        .map => .map,
         .@"struct" => .record,
     };
 }
@@ -652,9 +697,9 @@ fn genFrameLike(src: anytype, a: Allocator, like: Frame, n_rows: usize) !Frame {
     const data = try a.alloc(ColumnData, like.columns.len);
     for (like.columns, data) |c, *d| {
         // An array column keeps its width: no mixed draw.
-        const k: Kind = if (c.type != .array and chance(src, 8)) .boxed else kindOfType(c.type);
+        const k: Kind = if (c.type != .array and c.type != .map and chance(src, 8)) .boxed else kindOfType(c.type);
         // A declared width keeps its array even when the draw was a mixed column.
-        d.* = try fm.conform(a, try genColumn(src, a, k, n_rows, c.array_width), c.type, n_rows);
+        d.* = try fm.conformColumn(a, try genColumn(src, a, k, n_rows, c.array_width, mapHasIntKeys(c)), c, n_rows);
     }
     return .{ .columns = like.columns, .data = data, .len = n_rows };
 }
@@ -941,7 +986,7 @@ fn pickStructCol(src: anytype, f: Frame) []const u8 {
 }
 
 fn genExprS2(src: anytype, a: Allocator, f: Frame, depth: usize, x: *const df.Expr) Allocator.Error!df.Expr {
-    return switch (below(src, 53)) {
+    return switch (below(src, 55)) {
         0 => .{ .round_sig_figs = .{ .x = x, .digits = pickOf(src, u32, &.{ 0, 1, 3, 15, 17, 400, std.math.maxInt(u32) }) } },
         1 => .{ .is_close = .{
             .l = x,
@@ -1074,7 +1119,46 @@ fn genExprS2(src: anytype, a: Allocator, f: Frame, depth: usize, x: *const df.Ex
         50 => .{ .list_dot = .{ .l = x, .r = try subExpr(src, a, f, depth, x) } },
         51 => .{ .concat_arr = try subList(src, a, f, depth, x, 3) },
         52 => .{ .cast = .{ .x = x, .to = .array, .array_width = @intCast(below(src, 5)) } },
+        // Maps: an operand that is one (a column, a cast of a list, a cast of a map) or not.
+        53 => try genMapExpr(src, a, f, x),
+        54 => .{ .cast = .{ .x = try genMapOperand(src, a, f, x), .to = pickOf(src, ColumnType, &.{ .map, .map, .list, .text, .array }), .array_width = @intCast(below(src, 3)) } },
         else => .{ .strftime = .{ .x = x, .format = pickOf(src, []const u8, &.{ "%Y-%m-%dT%H:%M:%S%.f", "%j %U %w", "%e %p %I", "%s %%", "%G-%V" }) } },
+    };
+}
+
+/// A map-valued operand for the `map` arms: a column of one (when the frame has any), a cast of
+/// `x` to a map, or `x` itself (the error path).
+fn genMapOperand(src: anytype, a: Allocator, f: Frame, x: *const df.Expr) Allocator.Error!*const df.Expr {
+    const e = try a.create(df.Expr);
+    var map_col: ?[]const u8 = null;
+    for (f.columns) |c| if (c.type == .map and map_col == null) {
+        map_col = c.name;
+    };
+    e.* = switch (below(src, 6)) {
+        0, 1, 2 => if (map_col) |n| .{ .col = n } else .{ .cast = .{ .x = x, .to = .map } },
+        3 => .{ .cast = .{ .x = x, .to = .map } },
+        else => return x,
+    };
+    expr_emitted[@backingInt(std.meta.activeTag(e.*))] += 1;
+    return e;
+}
+
+/// One of the six `map` namespace arms over a map-valued operand.
+fn genMapExpr(src: anytype, a: Allocator, f: Frame, x: *const df.Expr) Allocator.Error!df.Expr {
+    const m = try genMapOperand(src, a, f, x);
+    const key: df.Value = switch (below(src, 5)) {
+        0, 1 => .{ .text = pickOf(src, []const u8, &text_pool) },
+        2 => .{ .int = range(src, i64, -2, 2) },
+        3 => .null,
+        else => .{ .bool = true },
+    };
+    return switch (below(src, 6)) {
+        0 => .{ .map_len = .{ .x = m } },
+        1 => .{ .map_keys = .{ .x = m } },
+        2 => .{ .map_values = .{ .x = m } },
+        3 => .{ .map_entries = .{ .x = m } },
+        4 => .{ .map_get = .{ .x = m, .key = key } },
+        else => .{ .map_contains_key = .{ .x = m, .key = key } },
     };
 }
 
@@ -1420,6 +1504,7 @@ fn settle(comptime v: Verb, typed: anytype, cells: anytype) !?Frame {
         if (!oom_mode) try expectTimes(@tagName(v), f);
         if (!oom_mode) try expectBinary(@tagName(v), f);
         if (input_arrays_conform) try expectArrays(@tagName(v), f);
+        if (input_maps_conform) try expectMaps(@tagName(v), f);
         if (input_conforms and widthChecked(v)) {
             try expectWidths(@tagName(v), f);
             for (f.columns) |c| if (dtype.isWidth(c.type)) {
@@ -1445,6 +1530,7 @@ fn runVerb(src: anytype, a: Allocator, cur: Frame, v: Verb) !Frame {
     const f = cur;
     input_conforms = fm.widthsConform(cur);
     input_arrays_conform = fm.arraysConform(cur);
+    input_maps_conform = fm.mapsConform(cur);
     const next: ?Frame = switch (v) {
         .filter => blk: {
             const preds = try a.alloc(df.Predicate, range(src, usize, 0, 3));
@@ -2409,7 +2495,7 @@ fn csvChunked(src: anytype, a: Allocator, bytes: []const u8, o: csvio.CsvReadOpt
         }
         for (0..ch.len) |ri| {
             for (0..f.columns.len) |ci| {
-                if (f.columns[ci].type == .list or f.columns[ci].type == .array or f.columns[ci].type == .@"struct") continue;
+                if (f.columns[ci].type == .list or f.columns[ci].type == .array or f.columns[ci].type == .map or f.columns[ci].type == .@"struct") continue;
                 if (!chunkCellSame(f.columnAt(ci).get(row), ch.columnAt(ci).get(ri))) {
                     std.debug.print("csv chunked: row {d} column {d}: whole {any}, chunked {any}\n", .{ row, ci, f.columnAt(ci).get(row), ch.columnAt(ci).get(ri) });
                     return error.ChunkedDisagrees;
@@ -2476,14 +2562,45 @@ fn csvRoundTrip(a: Allocator, f: Frame, o: csvio.CsvReadOptions) !void {
 
 // ── writers ─────────────────────────────────────────────────────────────────
 
+/// The harness's own reading of "every map key is text": each declared key type and, at the
+/// top level, each stored key cell (generated maps nest nowhere).
+fn mapKeysText(f: Frame) bool {
+    for (f.columns, 0..) |c, ci| {
+        if (c.type != .map) continue;
+        if (c.mapKey()) |k| if (k.type != .text and k.type != .categorical) return false;
+        for (0..f.len) |ri| {
+            const v = f.columnAt(ci).get(ri);
+            if (v != .list) continue;
+            for (0..v.list.len()) |i| {
+                const e = v.list.get(i);
+                if (e == .record and e.record.get(0) != .text) return false;
+            }
+        }
+    }
+    return true;
+}
+
 fn writersTarget(src: anytype, a: Allocator) !void {
     driver.hit("writers");
     const f = try genFrame(src, a, below(src, 3), genRows(src));
+    // A map whose keys are not text has no JSON object: both writers refuse it (polars too),
+    // and nothing else here is refused.
+    if (!mapKeysText(f)) {
+        var aw: std.Io.Writer.Allocating = .init(a);
+        for ([_]df.JsonOrient{ .records, .columns, .split, .index, .values, .table }) |orient| {
+            if (df.writeJson(&aw.writer, f, orient)) |_| return error.MapKeyNotRefused else |e| if (e != error.BadOptions) return e;
+        }
+        if (df.writeNdjson(&aw.writer, f)) |_| return error.MapKeyNotRefused else |e| if (e != error.BadOptions) return e;
+        if (aw.written().len != 0) return error.MapKeyNotRefused;
+        driver.hit("json_map_key_refused");
+        return;
+    }
     for ([_]df.JsonOrient{ .records, .columns, .split, .index, .values, .table }) |orient| {
         var aw: std.Io.Writer.Allocating = .init(a);
         try df.writeJson(&aw.writer, f, orient);
         const bytes = try aw.toOwnedSlice();
-        const v = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch |err| {
+        const v = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .duplicate_field_behavior = .use_last }) catch |err| {
+            // `use_last`: a map column stores a repeated key and writes it as often as it is stored.
             if (err == error.OutOfMemory) return err;
             std.debug.print("writeJson {t}: output does not parse ({t}): {f}\n", .{ orient, err, std.zig.fmtString(bytes) });
             return error.BadJson;
@@ -2510,7 +2627,7 @@ fn writersTarget(src: anytype, a: Allocator) !void {
         var it = std.mem.splitScalar(u8, bytes, '\n');
         while (it.next()) |line| {
             if (line.len == 0) continue;
-            _ = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{}) catch |err| {
+            _ = std.json.parseFromSliceLeaky(std.json.Value, a, line, .{ .duplicate_field_behavior = .use_last }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 std.debug.print("writeNdjson: a line does not parse ({t}): {f}\n", .{ err, std.zig.fmtString(line) });
                 return error.BadJson;
@@ -2761,9 +2878,27 @@ test "fuzz harness: 300 seeds in every test run, and every verb gets called" {
         return error.HarnessDoesNotReach;
     };
     // The W10 and parity verbs also have to answer, not only be refused (specs that are all
-    // invalid would test nothing past the argument checks).
+    // invalid would test nothing past the argument checks). A verb is drawn from ~100 per step,
+    // so a rare one may come up twice in 300 seeds and be refused both times by a legitimate
+    // spec (2026-12-11: `bin_ranks` after the map kind shifted the stream): such a verb gets up
+    // to 200 seeds of its own on a fresh frame before the check fails.
     for (std.enums.values(Verb), 0..) |v, i| if (@backingInt(v) >= @backingInt(Verb.unstack) and verb_ok[i] == 0) {
-        std.debug.print("reach: verb {t} never answered in 300 seeds (refused {d})\n", .{ v, verb_err[i] });
+        for (0..200) |k| {
+            var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+            var prng = std.Random.DefaultPrng.init(1_000_000 + k);
+            var rng: driver.Rng = .{ .r = prng.random() };
+            const f = try genFrame(&rng, a, 0, genRows(&rng));
+            _ = runVerb(&rng, a, f, v) catch |e| {
+                std.debug.print("directed seed {d} for {t}: {t}\n", .{ 1_000_000 + k, v, e });
+                return e;
+            };
+            if (verb_ok[i] > 0) break;
+        }
+    };
+    for (std.enums.values(Verb), 0..) |v, i| if (@backingInt(v) >= @backingInt(Verb.unstack) and verb_ok[i] == 0) {
+        std.debug.print("reach: verb {t} never answered in 300 seeds and 200 of its own (refused {d})\n", .{ v, verb_err[i] });
         return error.HarnessDoesNotReach;
     };
     // The width check ran on real results: a verb handed a frame with a width column and
