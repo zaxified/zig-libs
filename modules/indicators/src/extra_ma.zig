@@ -582,6 +582,33 @@ test "hwc: hand vectors" {
     try testing.expectEqual(@as(usize, 0), try hwcLookback(.{ .scalar = 0.0, .nd = 0.0, .na = 1.0 }));
 }
 
+test "hwc: every parameter is range-checked (factors in [0, 1], scalar in [0, 3e37]); no history buffer" {
+    // each factor on its own, below 0 / above 1 / NaN, and both ends accepted
+    try testing.expectError(error.BadParam, hwcLookback(.{ .na = 1.5 }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .nb = -0.1 }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .nc = 1.5 }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .nd = -0.1 }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .na = nan }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .nb = nan }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .nc = nan }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .nd = nan }));
+    try testing.expectEqual(@as(usize, 0), try hwcLookback(.{ .na = 0.0, .nb = 0.0, .nc = 0.0, .nd = 1.0 }));
+    try testing.expectEqual(@as(usize, 0), try hwcLookback(.{ .na = 1.0, .nb = 1.0, .nc = 1.0, .nd = 0.0 }));
+    // scalar: 0 and 3e37 (the module's usual bound) accepted; above, NaN and infinity refused
+    try testing.expectEqual(@as(usize, 0), try hwcLookback(.{ .scalar = 3e37 }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .scalar = 3.1e37 }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .scalar = nan }));
+    try testing.expectError(error.BadParam, hwcLookback(.{ .scalar = std.math.inf(f64) }));
+    // the same refusal through the batch entry point
+    var u: [1]f64 = undefined;
+    var m: [1]f64 = undefined;
+    var l: [1]f64 = undefined;
+    try testing.expectError(error.BadParam, hwc(f64, &[_]f64{1}, &u, &m, &l, .{ .scalar = 3.1e37 }));
+    // a scalar-only walk needs no caller buffer: ringLen 0 (the pandas-ta recurrence keeps six numbers)
+    try testing.expectEqual(@as(usize, 0), try HwcStream(f64).bufLen(.{}));
+    try testing.expectError(error.BadParam, HwcStream(f64).bufLen(.{ .na = 2.0 }));
+}
+
 test "hwc: the middle is hwma's answer; a constant series has no width; a walk equals a direct transcription" {
     var xs: [120]f64 = undefined;
     th.walk(&xs, 33);
