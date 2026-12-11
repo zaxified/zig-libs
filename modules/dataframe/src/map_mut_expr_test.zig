@@ -532,9 +532,9 @@ test "castMapCell with dedup: a repeated key leaves one entry, the cell's length
     }
 }
 
-// kills mutant 294 (a map part leaves the elements undeclared: the entries struct is not
-// what an element of the result is)
-test "map: concat_list of map columns declares no element (no entries struct as the element)" {
+// kills mutant 294 (a map part must not make the entries struct the element of the result: the
+// element is the map itself, declared as one since 2026-12-11)
+test "map: concat_list of map columns declares the map as the element (not the entries struct)" {
     var ar = arena();
     defer ar.deinit();
     const a = ar.allocator();
@@ -543,5 +543,6 @@ test "map: concat_list of map columns declares no element (no entries struct as 
     const g = try mutate(a, f, .{ .concat_list = parts });
     const c = g.columns[g.columnIndex("o").?];
     try testing.expectEqual(ColumnType.list, c.type);
-    try testing.expectEqual(@as(usize, 0), c.inner.len);
+    try testing.expectEqual(@as(usize, 1), c.inner.len);
+    try testing.expectEqual(ColumnType.map, c.inner[0].type);
 }
