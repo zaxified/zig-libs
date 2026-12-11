@@ -721,7 +721,7 @@ bls12_381	ReleaseFast	g2_scalarmul	1	2	8603d8cf833d0d9b	7f4e15a241002b3f
 # `isOdd (field.zig) <- verify (root.zig)` is now `verify (root.zig)` (isOdd inlined) --
 # the step-10 self-check's `if (r_xy.y.isOdd()) return false` on the public R, same line, still
 # inside this row's pattern. Nothing else moved (normalised stack diff).
-bip340	ReleaseFast	sign	1	<=90	cf81b0ec9138576d	0ce3274dc49157be
+bip340	ReleaseFast	sign	1	<=90	50e0af33ba54c091	0ce3274dc49157be
 # blindrsa blind <=493 -> <=3 (2026-11-13): blind left std.math.big and
 # std.crypto.ff for montint on rsa.PublicKey.n_mont (safegcd inverse of m*r,
 # no mask, no big-int gcd). Left, diffed with --stacks: dyn.zig elemFromBytesBE's

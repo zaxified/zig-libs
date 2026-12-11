@@ -6,7 +6,7 @@
 
 **Scope:** core — libsecp256k1 v0.8.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-12-10 (500/560, 60 eq) · src 9455ccad7a9058e2
+**Audit:** review 2026-10-08 · mutation 2026-12-11 (503/564, 61 eq) · src edb871291cc6dbed
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, K256_FUZZ; mul at 1/4, sign at 1/4 of it) · ct 2026-09-15 (ctgrind)
 

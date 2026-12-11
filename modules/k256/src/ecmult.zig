@@ -342,6 +342,20 @@ pub fn splitToSignedHalves(s_raw: u256) ?[2]GlvHalf {
     return splitInteger(s);
 }
 
+/// `splitToSignedHalves`, except that a scalar already below 2^128 is taken
+/// as `s + 0·λ`: the lattice split rounds `c2` to 1 for about half of those
+/// and returns two ~128-bit halves instead of one. bip340's batch
+/// randomizers are such scalars (one wNAF string of additions instead of
+/// two). Public scalars only (it branches on the magnitude); the plain split
+/// stays the oracle of `splitCt`.
+fn splitShortOrSigned(s_raw: u256) ?[2]GlvHalf {
+    if (s_raw >> 128 == 0) {
+        if (s_raw == 0) return null;
+        return .{ .{ .mag = s_raw, .negative = false }, .{ .mag = 0, .negative = false } };
+    }
+    return splitToSignedHalves(s_raw);
+}
+
 /// The lattice basis `{(a1, b1), (a2, b2)}` of `{(x, y) : x + y·λ ≡ 0 (mod n)}`
 /// (Guide to ECC §3.5; `b1 = −glv_b1_neg`, `b2 = a1`, `a2 = a1 − b1`), and the
 /// rounded multipliers `g1 = round(2^384·b2/n)`, `g2 = round(2^384·(−b1)/n)`.
@@ -549,7 +563,7 @@ fn strauss(comptime max: usize, gt: *const GTables, g_scalar: u256, points: []co
     var scales: [max]F = undefined;
     for (points, scalars, 0..) |p, sc, j| {
         std.debug.assert(!p.inf);
-        const h = splitToSignedHalves(sc) orelse zero;
+        const h = splitShortOrSigned(sc) orelse zero;
         es[2 + 2 * j] = wnafDigits(p_window, h[0]);
         es[3 + 2 * j] = wnafDigits(p_window, h[1]);
         scales[j] = oddMultiplesGlobalZ(p_tab_len, Jw.of(p), &tabs[j][0]);
@@ -601,9 +615,10 @@ test "splitInteger == the splitScalar route on edges and random scalars, and rec
     const lam = scalarmod.Scalar.fromBytes(leInt(scalarmod.lambda), .little) catch unreachable;
     var prng = std.Random.DefaultPrng.init(0x5B117_1A3B);
     const rand = prng.random();
-    const edges = [_]u256{ 1, 2, n - 1, n - 2, n >> 1, (n >> 1) + 1, scalarmod.lambda, n - scalarmod.lambda, 1 << 128, (1 << 128) - 1, 1 << 255 };
+    const edges = [_]u256{ 1, 2, n - 1, n - 2, n >> 1, (n >> 1) + 1, scalarmod.lambda, n - scalarmod.lambda, 1 << 128, (1 << 128) - 1, (1 << 128) + 1, 1 << 127, 1 << 255 };
     for (0..4000 + edges.len) |i| {
-        var k: u256 = if (i < edges.len) edges[i] else rand.int(u256);
+        // Every 4th random k is 128-bit (bip340 batch randomizers).
+        var k: u256 = if (i < edges.len) edges[i] else if (i % 4 == 0) rand.int(u128) else rand.int(u256);
         if (k >= n) k -= n;
         if (k == 0) continue;
         const got = splitToSignedHalves(k).?;
@@ -612,6 +627,16 @@ test "splitInteger == the splitScalar route on edges and random scalars, and rec
             try std.testing.expectEqual(w.mag, g.mag);
             try std.testing.expectEqual(w.negative, g.negative);
             try std.testing.expect(g.mag < (1 << 129));
+        }
+        // The multi-base path's split: (k, 0) below 2^128, else the same.
+        const short = splitShortOrSigned(k).?;
+        if (k >> 128 == 0) {
+            try std.testing.expectEqual(k, short[0].mag);
+            try std.testing.expect(!short[0].negative);
+            try std.testing.expectEqual(@as(u256, 0), short[1].mag);
+        } else for (short, got) |a, b| {
+            try std.testing.expectEqual(b.mag, a.mag);
+            try std.testing.expectEqual(b.negative, a.negative);
         }
         // k1 + k2·λ ≡ k (mod n), with the signs applied.
         const k1 = scalarmod.Scalar.fromBytes(leInt(got[0].mag), .little) catch unreachable;
@@ -883,7 +908,9 @@ test "ecmult: mulMultiG == Σ double-and-add, 1..16 random points, z ≠ 1 and d
             rand.bytes(&kb);
             pts[j] = Secp256k1.basePoint.mulPublic(kb, .big) catch Secp256k1.basePoint;
             if (rand.boolean()) pts[j] = pts[j].add(Secp256k1.identityElement); // z ≠ 1
-            ss[j] = rand.int(u256);
+            // Every other scalar 128-bit (bip340's batch randomizers take the
+            // short split), the rest full width.
+            ss[j] = if ((it + j) % 2 == 0) rand.int(u128) else rand.int(u256);
         }
         if (k > 2) pts[1] = pts[0]; // a duplicated base
         try expectMultiSame(rand.int(u256), pts[0..k], ss[0..k]);
@@ -1018,6 +1045,11 @@ test "sK: F.isZero accepts exactly 0 and p, limb by limb" {
     try std.testing.expect(!F.isZero(.{ .v = 1 }));
     try std.testing.expect(!F.isZero(.{ .v = p_int - 1 }));
     try std.testing.expect(!F.isZero(.{ .v = p_int + 1 }));
+}
+
+test "sK: splitShortOrSigned maps 0 and n to null, as splitToSignedHalves" {
+    try std.testing.expect(splitShortOrSigned(0) == null);
+    try std.testing.expect(splitShortOrSigned(scalarmod.field_order) == null);
 }
 
 test "sK: splitToSignedHalves reduces mod n once, and maps 0 and n to null" {

@@ -6,7 +6,7 @@
 
 **Scope:** parity — libsecp256k1 v0.8.0 `schnorrsig` + `extrakeys` (BIP340) (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-12-10 (98/128, 30 eq) · src 97271b054b780525
+**Audit:** review 2026-10-08 · mutation 2026-12-11 (103/135, 32 eq) · src 51b794f2429a29d1
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, BIP340_FUZZ, forgery check) · ct 2026-09-09 (ctgrind) · panic 2026-11-13 (sweep of every pub entry point: decoders, hand-built `KeyPair`/`LiftedPublicKey`/`BatchItem`, `sign`/`verify`/`verifyLifted`/`verifyBatch`; one LOW: `verifyBatch` redrew a randomizer forever from an all-zero `io.randomSecure`, now `false` after 8 draws)
 
@@ -232,8 +232,16 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   multiplies) and rejects a hand-built or corrupted value like a bad key.
 - **`verifyBatch` / `verifyBatchLifted`** — the random-linear-combination equation with `a_1 = 1`
   and `a_2..a_u` from ChaCha20 (the CSPRNG BIP340 names as a safe choice), keyed by ONE 32-byte
-  `io.randomSecure` draw per batch after the whole `items` slice is bound; `a_i` is the wide
-  reduction of 48 bytes of keystream block 0 under the nonce `(attempt, i)`, non-zero by rejection.
+  `io.randomSecure` draw per batch after the whole `items` slice is bound; `a_i` is the 128-bit
+  integer in the first 16 bytes of keystream block 0 under the nonce `(attempt, i)`, non-zero by
+  rejection. **128-bit, not BIP340's [1, n−1] (owner 2026-12-11: "do it as the competition does"):**
+  libsecp256k1's batch module (bitcoin-core/secp256k1 PR #1134, `batch_add_impl.h`: "16 byte
+  randomizer is sufficient"; pulled in by Bitcoin Core's experimental block batch verification)
+  and ed25519-dalek use 128-bit randomizers. A batch holding an invalid signature passes with
+  probability at most 2^-128 per batch, the curve's own security level. The signs ride on the
+  points (`a_i·(−R_i)`), so the `R_i` scalars stay short, and k256's Straus multiply takes a scalar
+  below 2^128 whole instead of GLV-splitting it, so each `a_i·R_i` term costs one half-length wNAF
+  string of additions.
   (Until 2026-12-10 every `a_i` was its own `randomSecure` call, ~0.9 µs of `getrandom` per item.)
   BIP340 seeds its ChaCha20 from a hash of the inputs; the key here is drawn from the caller's
   CSPRNG instead, which is unpredictable to whoever supplied the signatures as well. The
@@ -305,6 +313,10 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Bench:** `zig build bench-bip340` (`tools/bench.zig`; see `tools/README.md`).
+- **Delta audit 2026-12-11 (128-bit randomizers):** 7 mutants: full-width and 15-byte `a_i`
+  (killed by the new `Randomizers.get` test), the three sign placements (killed: every valid batch
+  fails), 1 equivalent (a zero `a_i` accepted: 16 zero keystream bytes, p = 2^-128), 1 unobservable
+  (the 16-byte buffer's wipe, as the key's). k256's short split: 4 mutants, 3 killed, 1 cost-only.
 - **Delta audit 2026-12-10 (`verifyBatchLifted`, ChaCha20 randomizers):** 11 mutants over the new
   batch code (randomizer key and nonce, the all-zero key guard, the one-item shortcut, the lifted
   key's re-check, the key wipe, the RNG failure paths): 9 killed, 1 equivalent (the retry nonce
@@ -357,7 +369,11 @@ root, and `sign` is not charged a `verify` unless `self_verify` is set.
 
 ## Backlog / deferred
 
-- **Batch verification at parity with `verify`, not ahead of it** (found 2026-12-10 as "`verifyBatch`
+- ✅ **Batch verification ahead of `verify` (DONE 2026-12-11).** 128-bit randomizers (owner
+  2026-12-11) plus k256's short split in Straus: per signature at 64 items, shield, 3 interleaved
+  rounds, `verifyBatch` 33.6–34.2 → 29.0–30.5 µs, `verifyBatchLifted` 29.8–30.3 → 25.5–26.3 µs =
+  0.82–0.85× `verify` (30.4–31.5 µs). History of the finding below.
+- **(history) Batch verification at parity with `verify`, not ahead of it** (found 2026-12-10 as "`verifyBatch`
   slower per signature than `verifyLifted`", measured the same day in the bench shield). The
   finding compared a batch that lifts two square roots per item (~3.8 µs each) with a `verify`
   row that lifts none. Measured per signature at 64 items: `getrandom` 0.9 µs, challenge hash
@@ -371,7 +387,7 @@ root, and `sign` is not charged a `verify` unless `self_verify` is set.
   randomizers (2^-128 forgery chance per batch, the curve's own security level; ed25519-dalek and
   others do it) would halve that term, about 4 µs per signature. libsecp256k1 tried it only as a
   benchmark-only commit in PR #760 (~9 %), noting that it departs from BIP340's batch algorithm.
-  Not done without that decision. Pippenger does not beat Straus at 64 items by an operation count.
+  Decided 2026-12-11 (owner: as the competition; PR #1134 ships 128-bit) → done above. Pippenger does not beat Straus at 64 items by an operation count.
 
 - **k256-side speed, all in `k256`** (verify is already 0.99–1.01× libsecp256k1, P2 met): the masked
   second folds of the weak form (~4 % against a branching form, rejected, see *What is deliberately not done*);

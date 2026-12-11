@@ -763,8 +763,13 @@ pub const LiftedBatchItem = struct {
 /// 32-byte `io.randomSecure` draw per batch, made inside this call after
 /// the whole `items` slice is bound: BIP340 requires them unpredictable to
 /// whoever supplied the signatures and fixed only after every triple is.
-/// Each `a_i` is the wide reduction of 48 keystream bytes, non-zero by
-/// rejection. If the CSPRNG cannot deliver, or delivers an all-zero key
+/// Each `a_i` is a 128-bit integer (16 keystream bytes), non-zero by
+/// rejection: a batch of invalid signatures passes with probability at most
+/// 2^-128, the curve's own security level. This is what libsecp256k1's batch
+/// module (bitcoin-core/secp256k1 PR #1134, "16 byte randomizer is
+/// sufficient") and ed25519-dalek do; BIP340's text draws `a_i` from the
+/// whole of [1, n-1]. Short `a_i` halve the work of the `a_i·R_i` terms.
+/// If the CSPRNG cannot deliver, or delivers an all-zero key
 /// (a degenerate `io`), the batch is reported unverified (`false`) rather
 /// than checked against predictable randomizers.
 ///
@@ -816,17 +821,22 @@ const Randomizers = struct {
         return null;
     }
 
-    /// `a_i` for item `i` ≥ 1: non-zero, wide-reduced mod n. `null` only
-    /// if `max_draws` blocks in a row reduce to zero (never, for any key).
+    /// `a_i` for item `i` ≥ 1: a non-zero 128-bit integer (< 2^128 < n, so
+    /// no reduction). `null` only if `max_draws` blocks in a row give zero
+    /// (probability 2^-1024 for any key).
     fn get(self: *const Randomizers, i: usize) ?Scalar {
         var block: [64]u8 = undefined;
+        var wide: [32]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &wide);
         defer std.crypto.secureZero(u8, &block);
         for (0..max_draws) |t| {
             var nonce: [Cipher.nonce_length]u8 = @splat(0);
             nonce[0] = @intCast(t);
             std.mem.writeInt(u64, nonce[4..12], i, .little);
             Cipher.stream(&block, 0, self.key, nonce);
-            const a = Scalar.fromBytes48(block[0..48].*, .little);
+            wide[0..16].* = block[0..16].*;
+            // < 2^128 < n: always canonical.
+            const a = Scalar.fromBytes(wide, .little) catch unreachable;
             if (!a.isZero()) return a;
         }
         return null;
@@ -877,7 +887,10 @@ fn batchImpl(comptime Item: type, items: []const Item, io: std.Io) bool {
         .{ .key = @splat(0) };
     defer rand.deinit();
     // The equation as ONE multi-base sum that must vanish:
-    //   (sum_i a_i*s_i)*G + sum_i (-a_i)*R_i + sum_i (-a_i*e_i)*P_i == O
+    //   (sum_i a_i*s_i)*G + sum_i a_i*(-R_i) + sum_i (a_i*e_i)*(-P_i) == O
+    // The signs ride on the points, so the R_i scalars stay the 128-bit
+    // a_i and their wNAF strings stay half as long (negating a_i mod n
+    // would give a full-width scalar).
     // fed to k256's Straus multiply `batch_chunk` items (two bases each) at
     // a time; G and its scalar ride the last chunk, once every s_i is in.
     var lhs_scalar = Scalar.zero; // sum_i a_i * s_i (mod n)
@@ -910,10 +923,10 @@ fn batchImpl(comptime Item: type, items: []const Item, io: std.Io) bool {
 
         lhs_scalar = lhs_scalar.add(a.mul(s));
 
-        pts[filled] = r_point;
-        scs[filled] = a.neg().toBytes(.big);
-        pts[filled + 1] = p;
-        scs[filled + 1] = a.mul(e).neg().toBytes(.big);
+        pts[filled] = r_point.neg();
+        scs[filled] = a.toBytes(.big);
+        pts[filled + 1] = p.neg();
+        scs[filled + 1] = a.mul(e).toBytes(.big);
         filled += 2;
         const last = i + 1 == items.len;
         if (filled == pts.len or last) {
@@ -1478,4 +1491,29 @@ test "verifyBatch: a CSPRNG that cannot deliver makes the batch unverified, neve
     try std.testing.expect(!verifyBatch(&items, io));
     // One item needs no randomizer: still verified without the RNG.
     try std.testing.expect(verifyBatch(items[0..1], io));
+}
+
+test "Randomizers.get: 128-bit, non-zero, distinct per item and per key (owner 2026-12-11)" {
+    const bound: u256 = 1 << 128;
+    var seen: [64]u256 = undefined;
+    for ([_]u8{ 1, 0x5a, 0xff }) |fill| {
+        const rand: Randomizers = .{ .key = @splat(fill) };
+        for (1..seen.len + 1) |i| {
+            const a = rand.get(i) orelse return error.TestUnexpectedResult;
+            const v = std.mem.readInt(u256, &a.toBytes(.little), .little);
+            try std.testing.expect(v != 0);
+            try std.testing.expect(v < bound);
+            seen[i - 1] = v;
+            for (seen[0 .. i - 1]) |w| try std.testing.expect(w != v);
+        }
+        // Across 64 draws, the top byte of a 128-bit value is set somewhere:
+        // the full 16 bytes are used, not a shorter prefix.
+        var top = false;
+        for (seen) |v| top = top or (v >> 120) != 0;
+        try std.testing.expect(top);
+    }
+    // Another key, another sequence.
+    const r1: Randomizers = .{ .key = @splat(1) };
+    const r2: Randomizers = .{ .key = @splat(2) };
+    try std.testing.expect(!r1.get(1).?.equivalent(r2.get(1).?));
 }
