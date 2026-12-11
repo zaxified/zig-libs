@@ -3993,3 +3993,21 @@ test "formatDistance: 0 on a clean symbol, the nearer copy's distance when both 
     flipFormat(&m, 1, 0b100_0100_0100_0101);
     try std.testing.expectEqual(@as(u5, 2), formatDistance(&m));
 }
+
+test "delta mutation 2026-12-11: equidistant copies keep the first (primary) copy's codeword" {
+    var m: Matrix = undefined;
+    try encode(&m, "HELLO", .{ .ecc = .quartile });
+    const f = readFormatInfo(&m).?;
+    const a: u32 = (@as(u32, f.ecc.formatBits()) << 3) | f.mask;
+    const b: u32 = a ^ 1; // another legal value, at least 8 bits from a's codeword
+    const wa = ((a << 10) | bch(a, 0x537, 10)) ^ 0x5412;
+    const wb = ((b << 10) | bch(b, 0x537, 10)) ^ 0x5412;
+    // Copy 0 reads as a with 2 bit errors, copy 1 as b with 2 bit errors: both nearest
+    // codewords are 2 away, so the order of the copies decides, and copy 0 is the primary one.
+    flipFormat(&m, 0, 0b11);
+    flipFormat(&m, 1, @intCast((wa ^ wb) ^ 0b11));
+    try std.testing.expectEqual(@as(u5, 2), formatDistance(&m));
+    const got = readFormatInfo(&m).?;
+    try std.testing.expectEqual(f.ecc, got.ecc);
+    try std.testing.expectEqual(f.mask, got.mask);
+}

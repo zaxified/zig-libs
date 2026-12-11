@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** tests and a private helper: the sample-picking rule of `sampleBestDimension` (timing score first, then the nearer format codeword, a full tie keeps the earlier sample) is now the private `betterSample`, with a truth-table test, and a test pins that a tie on timing and format keeps the affine grid (tilts where the grids differ in tens of modules yet tie). From the 2026-12-11 delta mutation run.
+
 - **2026-12-11** — **Fix (tilt), NO API CHANGE:** a version 14 at 5 px a module failed at 8° of tilt about either axis (read 0-7° and 9-24°/29°). Cause, printed stage by stage: `refine` kept all 16 landmarks at 7°, 8° and 9° (the backlog's `dropOutliers` suspicion was wrong); at 8° the affine and the projective grid both sampled perfect timing rows (1.000), the tie went to the affine grid, which misread 171 modules including 10 format bits, while the projective grid misread none. A timing tie is now broken by the format information (`qr.formatDistance`, the other standard-fixed field). Version 14 now reads contiguously 0-24° / 0-29°. Two tests: the mechanism (tie, format distances > 3 vs 0, every module right) and a 0-20° one-degree sweep about both axes.
 
 - **2026-12-10** — **NO CONSUMER-VISIBLE CHANGE:** tests: killing tests from the 2026-12-10 delta mutation run (finder sizing, `orient` at 30°, the second outlier pass, `findAlignment` from every side and the nearer of two patterns, `axisChords` overflow); SPEC: measured limits, design notes, backlog, card.
