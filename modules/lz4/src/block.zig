@@ -559,8 +559,22 @@ const Sink = struct {
 
     /// The checked writer: the block's last sequence, and a sequence near
     /// the end of `dst`. Out of line, so the encoder's loop does not carry
-    /// its registers.
-    noinline fn sequence(s: *Sink, lits: []const u8, offset: ?u16, ml: usize) error{NoSpaceLeft}!void {
+    /// its registers. The out-of-line part gets the sink BY VALUE and hands
+    /// back the new position, so an encoder's own sink never has its address
+    /// taken and stays in registers: with `*Sink` passed out of line, `at`
+    /// and `dst` were reloaded from the stack on every match (2026-12-11,
+    /// default build: `runs` compress 1.05–1.08× → 1.00× liblz4).
+    inline fn sequence(s: *Sink, lits: []const u8, offset: ?u16, ml: usize) error{NoSpaceLeft}!void {
+        s.at = try sequenceAt(s.*, lits, offset, ml);
+    }
+
+    noinline fn sequenceAt(sink: Sink, lits: []const u8, offset: ?u16, ml: usize) error{NoSpaceLeft}!usize {
+        var t = sink;
+        try t.sequenceChecked(lits, offset, ml);
+        return t.at;
+    }
+
+    inline fn sequenceChecked(s: *Sink, lits: []const u8, offset: ?u16, ml: usize) error{NoSpaceLeft}!void {
         const ln: u8 = if (lits.len >= 15) 15 else @intCast(lits.len);
         const mcode = if (offset == null) 0 else ml - min_match;
         const mn: u8 = if (mcode >= 15) 15 else @intCast(mcode);
