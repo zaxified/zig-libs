@@ -155,6 +155,8 @@ to 7 nodes, and second-tree validity plus disjointness. A comparator that is
 merely *consistent* would pass a round-trip test; only the total-order laws and
 the brute-force oracle pin it.
 
+**Delta mutation 2026-12-11** (the 802.1aq ECT code: `Ect`, `compareEct`, `compareEctAlloc`, `SortedKeyCursor`, `ectTree`, `ectPath`): 53 mutants, 51 killed (3 by hang), 2 equivalent (ids 30, 33: adding 1 to every key's multiplicity in the sorted-key cursor cannot reorder lists of equal size). Two new tests: `ect_masks` pinned to the RFC 6329 §12 literals (the old test compared the table with itself; mask mutants were injected at the use site in `fromAlgorithm`, a change to the constant is caught by the literal test), and `compareEct`/`compareEctAlloc` on duplicate keys, a zero key, equal key lists and the fewer-hops rule. No defect in `src`.
+
 Every test that killed a mutant of the last mutation run is committed in the suite (builder rollback on a failed second arc, the edge key deciding a node-key tie ahead of forward order, `comparePaths` against `comparePathsAlloc` on arbitrary sequences, `comparePathsDisjoint` ranking by primary overlap first). Run it with `scripts/modtest spf-ect`. The card's `**Audit:**` line is the current mutation score.
 
 Provenance: clean-room from the public IEEE 802.1aq / RFC 6329 description of
