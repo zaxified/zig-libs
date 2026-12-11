@@ -3579,3 +3579,303 @@ test "ECT mode: an SPB-Metric of 0 counts as 1 (stated deviation: spf-ect weight
     defer t.deinit();
     try testing.expectEqual(@as(?Route, .{ .dest = b, .next_hop = b, .metric = 1 }), t.lookup(b));
 }
+
+// ── ECT mode, delta mutation 2026-12-11 (w17): the guards the first tests did not pin ────────────
+
+const W17Link = struct { nbr: [7]u8, spb: ?u24 = 1 };
+const W17Mt = struct { mt: u12, nbr: [7]u8, spb: u24 = 1 };
+const W17Cap = struct { mt: u12, subs: []const u8 };
+const W17Node = struct {
+    caps: []const W17Cap = &.{},
+    links: []const W17Link = &.{},
+    mt_links: []const W17Mt = &.{},
+    /// Old-style #2 neighbours (no sub-TLVs exist there).
+    old: []const [7]u8 = &.{},
+    frag: u8 = 0,
+};
+
+fn w17Inst(prio: u16, out: []u8) ![]const u8 {
+    return isis.spb.encodeSpbInstance(.{
+        .cist_root_id = @splat(0),
+        .cist_external_root_path_cost = 0,
+        .bridge_priority = prio,
+        .spsourceid_auto = false,
+        .spsourceid = 1,
+        .num_trees = 0,
+        .tuple_bytes = &.{},
+    }, &.{}, out);
+}
+
+fn w17Id(id: SystemId, circuit: u8) [7]u8 {
+    return id ++ [1]u8{circuit};
+}
+
+fn w17Insert(db: *lsdb.Lsdb, origin: SystemId, n: W17Node) !void {
+    var buf: [1400]u8 = undefined;
+    var b = try isis.pdu.LspBuilder.init(&buf, .{
+        .remaining_lifetime = 1000,
+        .lsp_id = .{ origin[0], origin[1], origin[2], origin[3], origin[4], origin[5], 0, n.frag },
+        .sequence_number = 1,
+        .flags = .{ .partition_repair = false, .attached = 0, .overload = false, .is_type = 1 },
+    });
+    for (n.caps) |c| try isis.spb.addMtCapability(&b.tlvs, isis.tlvs.code.mt_capability, false, c.mt, c.subs);
+    for (n.links) |l| {
+        var sb: [16]u8 = undefined;
+        const subs: []const u8 = if (l.spb) |m| try isis.spb.encodeSpbMetric(.{ .metric = m, .num_ports = 1, .port_id = 1 }, &sb) else &.{};
+        try isis.tlvs.addExtendedIsReach(&b.tlvs, l.nbr, 77, subs);
+    }
+    for (n.mt_links) |l| {
+        var sb: [16]u8 = undefined;
+        const subs = try isis.spb.encodeSpbMetric(.{ .metric = l.spb, .num_ports = 1, .port_id = 1 }, &sb);
+        try isis.tlvs.addMtIsReach(&b.tlvs, l.mt, l.nbr, 77, subs);
+    }
+    if (n.old.len != 0) {
+        var val: [1 + 4 * 11]u8 = undefined;
+        val[0] = 0;
+        for (n.old, 0..) |nb, i| {
+            val[1 + i * 11 ..][0..4].* = .{ 10, 0x80, 0x80, 0x80 };
+            val[1 + i * 11 + 4 ..][0..7].* = nb;
+        }
+        try b.tlvs.addTlv(isis.tlvs.code.is_neighbours_lsp, val[0 .. 1 + n.old.len * 11]);
+    }
+    _ = try db.insert(b.finishStamped(), null, 0);
+}
+
+const w17_ect: u32 = 0x0080C201;
+
+test "ECT mode: an #22 entry for a LAN pseudonode is not an SPB adjacency (point-to-point only)" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    var ib: [64]u8 = undefined;
+    const inst = try w17Inst(0, &ib);
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    // a names b through circuit 1 (a pseudonode b.01), b names a on a point-to-point circuit.
+    try w17Insert(&db, a, .{ .caps = &.{.{ .mt = 0, .subs = inst }}, .links = &.{.{ .nbr = w17Id(b, 1) }} });
+    try w17Insert(&db, b, .{ .caps = &.{.{ .mt = 0, .subs = inst }}, .links = &.{.{ .nbr = w17Id(a, 0) }} });
+    var t = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = w17_ect });
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 1), t.routes.len);
+    try testing.expectEqual(@as(?Route, null), t.lookup(b));
+}
+
+test "ECT mode: only 2^24-1 is 'not for SPB'; 2^24-2 is a legal SPB-LINK-METRIC (RFC 6329 §15.1)" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    var ib: [64]u8 = undefined;
+    const inst = try w17Inst(0, &ib);
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    try w17Insert(&db, a, .{ .caps = &.{.{ .mt = 0, .subs = inst }}, .links = &.{.{ .nbr = w17Id(b, 0), .spb = 0xFF_FFFE }} });
+    try w17Insert(&db, b, .{ .caps = &.{.{ .mt = 0, .subs = inst }}, .links = &.{.{ .nbr = w17Id(a, 0), .spb = 0xFF_FFFE }} });
+    var t = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = w17_ect });
+    defer t.deinit();
+    try testing.expectEqual(@as(?Route, .{ .dest = b, .next_hop = b, .metric = 0xFF_FFFE }), t.lookup(b));
+}
+
+test "ECT mode: an unknown ECT-ALGORITHM is refused even when the local system is no SPB bridge (empty table)" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    var ib: [64]u8 = undefined;
+    const inst = try w17Inst(0, &ib);
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    try w17Insert(&db, a, .{ .links = &.{.{ .nbr = w17Id(b, 0) }} });
+    try w17Insert(&db, b, .{ .caps = &.{.{ .mt = 0, .subs = inst }}, .links = &.{.{ .nbr = w17Id(a, 0) }} });
+    try testing.expectError(error.UnknownEctAlgorithm, computeWith(gpa, &db, a, 0, .{ .ect_algorithm = 0x0080C200 }));
+    try testing.expectError(error.UnknownEctAlgorithm, computeWith(gpa, &db, a, 0, .{ .ect_algorithm = 0x0080C211 }));
+    var t = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = w17_ect });
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 0), t.routes.len);
+}
+
+test "ECT mode: old-style #2 neighbours carry no SPB-Metric and are not used" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    const e = sysId(3);
+    var ib: [64]u8 = undefined;
+    const inst = try w17Inst(0, &ib);
+    const caps = [_]W17Cap{.{ .mt = 0, .subs = inst }};
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    try w17Insert(&db, a, .{ .caps = &caps, .links = &.{.{ .nbr = w17Id(e, 0) }}, .old = &.{w17Id(b, 0)} });
+    try w17Insert(&db, b, .{ .caps = &caps, .old = &.{w17Id(a, 0)} });
+    try w17Insert(&db, e, .{ .caps = &caps, .links = &.{.{ .nbr = w17Id(a, 0) }} });
+    var t = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = w17_ect });
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 2), t.routes.len);
+    try testing.expectEqual(@as(?Route, null), t.lookup(b));
+    var plain = try compute(gpa, &db, a, 0); // the old-style link IS used by ordinary SPF
+    defer plain.deinit();
+    try testing.expect(plain.lookup(b) != null);
+}
+
+test "ECT mode: ect_mt_id without ect_algorithm changes nothing; #22 is not read when ect_mt_id != 0" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    const c = sysId(3);
+    var ib: [64]u8 = undefined;
+    const inst = try w17Inst(0, &ib);
+    const caps = [_]W17Cap{ .{ .mt = 0, .subs = inst }, .{ .mt = 5, .subs = inst } };
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    // MT 0 (#22) links a-c; MT 5 (#222) links a-b.
+    try w17Insert(&db, a, .{ .caps = &caps, .links = &.{.{ .nbr = w17Id(c, 0) }}, .mt_links = &.{.{ .mt = 5, .nbr = w17Id(b, 0) }} });
+    try w17Insert(&db, b, .{ .caps = &caps, .mt_links = &.{.{ .mt = 5, .nbr = w17Id(a, 0) }} });
+    try w17Insert(&db, c, .{ .caps = &caps, .links = &.{.{ .nbr = w17Id(a, 0) }} });
+    var plain = try computeWith(gpa, &db, a, 0, .{ .ect_mt_id = 5 });
+    defer plain.deinit();
+    try testing.expectEqual(@as(usize, 2), plain.routes.len); // a, c: ordinary SPF over #22 only
+    try testing.expect(plain.lookup(c) != null);
+    try testing.expectEqual(@as(?Route, null), plain.lookup(b));
+    var t5 = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = w17_ect, .ect_mt_id = 5 });
+    defer t5.deinit();
+    try testing.expectEqual(@as(usize, 2), t5.routes.len);
+    try testing.expect(t5.lookup(b) != null);
+    try testing.expectEqual(@as(?Route, null), t5.lookup(c));
+    var t0 = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = w17_ect });
+    defer t0.deinit();
+    try testing.expect(t0.lookup(c) != null);
+    try testing.expectEqual(@as(?Route, null), t0.lookup(b));
+}
+
+test "ECT mode: #222 entries and capabilities of other MT-IDs in the same LSPs are ignored" {
+    const gpa = testing.allocator;
+    const n1 = sysId(1);
+    const n2 = sysId(2);
+    const n3 = sysId(3);
+    var ib: [64]u8 = undefined;
+    const inst = try w17Inst(0, &ib);
+    const caps = [_]W17Cap{ .{ .mt = 5, .subs = inst }, .{ .mt = 6, .subs = inst } };
+    var db = lsdb.Lsdb.init(gpa, cfgFor(n1));
+    defer db.deinit();
+    // MT 5: 1-2; MT 6: 1-3.
+    try w17Insert(&db, n1, .{ .caps = &caps, .mt_links = &.{ .{ .mt = 6, .nbr = w17Id(n3, 0) }, .{ .mt = 5, .nbr = w17Id(n2, 0) } } });
+    try w17Insert(&db, n2, .{ .caps = &caps, .mt_links = &.{.{ .mt = 5, .nbr = w17Id(n1, 0) }} });
+    try w17Insert(&db, n3, .{ .caps = &caps, .mt_links = &.{.{ .mt = 6, .nbr = w17Id(n1, 0) }} });
+    var t5 = try computeWith(gpa, &db, n1, 0, .{ .ect_algorithm = w17_ect, .ect_mt_id = 5 });
+    defer t5.deinit();
+    try testing.expectEqual(@as(usize, 2), t5.routes.len);
+    try testing.expect(t5.lookup(n2) != null);
+    var t6 = try computeWith(gpa, &db, n1, 0, .{ .ect_algorithm = w17_ect, .ect_mt_id = 6 });
+    defer t6.deinit();
+    try testing.expectEqual(@as(usize, 2), t6.routes.len);
+    try testing.expect(t6.lookup(n3) != null);
+}
+
+/// RFC 6329 §11's diamond 1-{2,6}-7 with `two_caps` / `two_subs` as :2's MT-Capability payload(s).
+fn w17Diamond(db: *lsdb.Lsdb, two: W17Node, six: ?W17Node) !void {
+    var ib: [64]u8 = undefined;
+    const inst = try w17Inst(0, &ib);
+    const caps = [_]W17Cap{.{ .mt = 0, .subs = inst }};
+    const l = struct {
+        fn of(n: u8) W17Link {
+            return .{ .nbr = w17Id(fig2(n), 0) };
+        }
+    }.of;
+    try w17Insert(db, fig2(1), .{ .caps = &caps, .links = &.{ l(2), l(6) } });
+    var t2 = two;
+    t2.links = &.{ l(1), l(7) };
+    try w17Insert(db, fig2(2), t2);
+    try w17Insert(db, fig2(6), six orelse W17Node{ .caps = &caps, .links = &.{ l(1), l(7) } });
+    try w17Insert(db, fig2(7), .{ .caps = &caps, .links = &.{ l(2), l(6) } });
+}
+
+test "ECT mode: the SPB Instance is taken from the MT-Capability of ect_mt_id, from the SPB Instance sub-TLV only, skipping a malformed one" {
+    const gpa = testing.allocator;
+    var ib0: [64]u8 = undefined;
+    var ib1: [64]u8 = undefined;
+    const inst0 = try w17Inst(0, &ib0);
+    const inst1 = try w17Inst(1, &ib1);
+    // (a) MT 5 listed first with priority 1, MT 0 second with priority 0: the MT-0 one counts → :2 stays.
+    {
+        var db = lsdb.Lsdb.init(gpa, cfgFor(fig2(1)));
+        defer db.deinit();
+        try w17Diamond(&db, .{ .caps = &.{ .{ .mt = 5, .subs = inst1 }, .{ .mt = 0, .subs = inst0 } } }, null);
+        try testing.expectEqual(@as(?SystemId, fig2(2)), try ectNextHop(gpa, &db, fig2(1), w17_ect, fig2(7)));
+    }
+    // (b) a decoy sub-TLV (type 3, same shape, priority 0xFFFF) before the SPB Instance is not an SPB Instance.
+    {
+        var decoy: [64]u8 = undefined;
+        var ib: [64]u8 = undefined;
+        const real = try w17Inst(0xFFFF, &ib);
+        @memcpy(decoy[0..real.len], real);
+        decoy[0] = isis.spb.sub.spbm_service_id;
+        var both: [128]u8 = undefined;
+        @memcpy(both[0..real.len], decoy[0..real.len]);
+        @memcpy(both[real.len..][0..inst0.len], inst0);
+        var db = lsdb.Lsdb.init(gpa, cfgFor(fig2(1)));
+        defer db.deinit();
+        try w17Diamond(&db, .{ .caps = &.{.{ .mt = 0, .subs = both[0 .. real.len + inst0.len] }} }, null);
+        try testing.expectEqual(@as(?SystemId, fig2(2)), try ectNextHop(gpa, &db, fig2(1), w17_ect, fig2(7)));
+    }
+    // (c) a too-short SPB Instance sub-TLV (type 1, 3 octets) followed by a good one: the good one counts,
+    // so :2 is a bridge and the 1..7 path stays on it.
+    {
+        var both: [128]u8 = undefined;
+        both[0..5].* = .{ isis.spb.sub.spb_instance, 3, 0, 0, 0 };
+        @memcpy(both[5..][0..inst0.len], inst0);
+        var db = lsdb.Lsdb.init(gpa, cfgFor(fig2(1)));
+        defer db.deinit();
+        try w17Diamond(&db, .{ .caps = &.{.{ .mt = 0, .subs = both[0 .. 5 + inst0.len] }} }, null);
+        try testing.expectEqual(@as(?SystemId, fig2(2)), try ectNextHop(gpa, &db, fig2(1), w17_ect, fig2(7)));
+    }
+}
+
+test "ECT mode with require_two_way = false: a one-way SPB adjacency is used at its one advertised metric" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    var ib: [64]u8 = undefined;
+    const inst = try w17Inst(0, &ib);
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    try w17Insert(&db, a, .{ .caps = &.{.{ .mt = 0, .subs = inst }}, .links = &.{.{ .nbr = w17Id(b, 0), .spb = 3 }} });
+    try w17Insert(&db, b, .{ .caps = &.{.{ .mt = 0, .subs = inst }} });
+    for ([_]SystemId{ a, b }) |local| {
+        var t = try computeInternal(gpa, &db, local, 0, .{ .require_two_way = false, .reject_asymmetric = false, .ect_algorithm = w17_ect });
+        defer t.deinit();
+        const other = if (std.mem.eql(u8, &local, &a)) b else a;
+        try testing.expectEqual(@as(?Route, .{ .dest = other, .next_hop = other, .metric = 3 }), t.lookup(other));
+    }
+    // With the default two-way rule b's silence drops the link.
+    var t = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = w17_ect });
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 1), t.routes.len);
+}
+
+test "ECT mode: BridgeID = Bridge Priority ‖ SYSID, the priority outranks any system-id and the id is big-endian (RFC 6329 §11)" {
+    const gpa = testing.allocator;
+    var ib0: [64]u8 = undefined;
+    var ib1: [64]u8 = undefined;
+    const inst0 = try w17Inst(0, &ib0);
+    const inst1 = try w17Inst(1, &ib1);
+    const one = sysId(1);
+    const dst = sysId(9);
+    // (a) X = 00..05 with priority 1, Y = FF..F0 with priority 0: BridgeID(Y) < BridgeID(X) → via Y.
+    // (b) X = 01 00 00 00 00 05, Y = 02 00 00 00 00 01, both priority 0: X < Y read big-endian → via X.
+    const cases = [_]struct { x: SystemId, y: SystemId, px: []const u8, py: []const u8, want_x: bool }{
+        .{ .x = sysId(5), .y = .{ 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xF0 }, .px = inst1, .py = inst0, .want_x = false },
+        .{ .x = .{ 1, 0, 0, 0, 0, 5 }, .y = .{ 2, 0, 0, 0, 0, 1 }, .px = inst0, .py = inst0, .want_x = true },
+    };
+    for (cases) |c| {
+        var db = lsdb.Lsdb.init(gpa, cfgFor(one));
+        defer db.deinit();
+        const l = struct {
+            fn of(id: SystemId) W17Link {
+                return .{ .nbr = w17Id(id, 0) };
+            }
+        }.of;
+        try w17Insert(&db, one, .{ .caps = &.{.{ .mt = 0, .subs = inst0 }}, .links = &.{ l(c.x), l(c.y) } });
+        try w17Insert(&db, c.x, .{ .caps = &.{.{ .mt = 0, .subs = c.px }}, .links = &.{ l(one), l(dst) } });
+        try w17Insert(&db, c.y, .{ .caps = &.{.{ .mt = 0, .subs = c.py }}, .links = &.{ l(one), l(dst) } });
+        try w17Insert(&db, dst, .{ .caps = &.{.{ .mt = 0, .subs = inst0 }}, .links = &.{ l(c.x), l(c.y) } });
+        const want = if (c.want_x) c.x else c.y;
+        try testing.expectEqual(@as(?SystemId, want), try ectNextHop(gpa, &db, one, w17_ect, dst));
+    }
+}
