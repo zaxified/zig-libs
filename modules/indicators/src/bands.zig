@@ -226,6 +226,27 @@ fn bbLoop(comptime T: type, cm_in: anytype, in: []const T, upper: []T, middle: [
     var i = head;
     while (i < in.len) {
         const m = @min(chunk, in.len - i);
+        if (comptime @TypeOf(cm.*) == smooth.SmaCore) {
+            if (T == f64 and cm.steady()) {
+                // SMA past its lookback: `SmaCore.step`'s add, read, drop with the sum in a register (no `?f64`).
+                std.debug.assert(cm.n == i);
+                const p_sma = cm.p;
+                const div = pf(p_sma);
+                var sum = cm.sum;
+                for (in[i..][0..m], mids[0..m], vars[0..m], i..) |x, *md, *vr, j| {
+                    sum += x;
+                    const t = sum;
+                    sum -= in[j + 1 - p_sma];
+                    md.* = t / div;
+                    vr.* = cv.steadyStep(sv, x);
+                }
+                cm.sum = sum;
+                cm.n += m;
+                bandsVec(mids[0..m], vars[0..m], upper[i..][0..m], middle[i..][0..m], lower[i..][0..m], p.dev_up, p.dev_dn);
+                i += m;
+                continue;
+            }
+        }
         var all = true;
         for (in[i..][0..m], mids[0..m], vars[0..m], has[0..m]) |x, *md, *vr, *h| {
             const xv: f64 = x;

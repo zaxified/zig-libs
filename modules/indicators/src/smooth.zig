@@ -204,6 +204,26 @@ pub const SmaCore = struct {
         self.sum -= src.at(n + 1 - self.p);
         return t / pf(self.p);
     }
+    /// True once `step` answers every bar (see `runCore`).
+    pub fn steady(self: *const SmaCore) bool {
+        return self.n + 1 >= self.p;
+    }
+    /// The steady `step` over bars `i..` (see `runCore`): the same add, read, drop, with the sum in a register.
+    pub fn steadyRun(self: *SmaCore, comptime T: type, in: []const T, out: []T, i: usize) void {
+        std.debug.assert(self.n == i);
+        const p = self.p;
+        const div = pf(p);
+        var sum = self.sum;
+        var j = i;
+        while (j < in.len) : (j += 1) {
+            sum += @as(f64, in[j]);
+            const t = sum;
+            sum -= @as(f64, in[j + 1 - p]);
+            out[j] = core.to(T, t / div);
+        }
+        self.sum = sum;
+        self.n = in.len;
+    }
 };
 
 pub fn smaLookback(p: SmaParams) Error!usize {
@@ -399,6 +419,53 @@ pub const WmaCore = struct {
         const out = self.sum / self.divider;
         self.sum -= self.sub;
         return out;
+    }
+    /// True once `step` answers every bar (see `runCore`).
+    pub fn steady(self: *const WmaCore) bool {
+        return self.p == 1 or self.n + 1 >= self.p;
+    }
+    /// `steadyStep` over bars `i..` (see `runCore`): the same operations in the same order, the state in locals.
+    pub fn steadyRun(self: *WmaCore, comptime T: type, in: []const T, out: []T, i: usize) void {
+        std.debug.assert(self.n == i);
+        const p = self.p;
+        if (p == 1) {
+            for (in[i..], out[i..]) |x, *o| o.* = core.to(T, @as(f64, x));
+            self.n = in.len;
+            return;
+        }
+        const pp = pf(p);
+        const divider = self.divider;
+        var sum = self.sum;
+        var sub = self.sub;
+        var trailing = self.trailing;
+        var since = self.since;
+        var j = i;
+        while (j < in.len) : (j += 1) {
+            const x: f64 = in[j];
+            sub += x;
+            sub -= trailing;
+            sum += x * pp;
+            since -= 1;
+            if (since == 0) {
+                since = 8 * p;
+                sub = 0.0;
+                sum = 0.0;
+                var rw: f64 = 1.0;
+                for (in[j + 1 - p .. j + 1]) |t| {
+                    sub += @as(f64, t);
+                    sum += @as(f64, t) * rw;
+                    rw += 1.0;
+                }
+            }
+            trailing = in[j + 1 - p];
+            out[j] = core.to(T, sum / divider);
+            sum -= sub;
+        }
+        self.sum = sum;
+        self.sub = sub;
+        self.trailing = trailing;
+        self.since = since;
+        self.n = in.len;
     }
 };
 
