@@ -642,6 +642,7 @@ fn kindOfType(t: ColumnType) Kind {
         .categorical => .text,
         .list => .list,
         .array => .array,
+        .map => .list, // O5 step 1 teaches the generator maps
         .@"struct" => .record,
     };
 }

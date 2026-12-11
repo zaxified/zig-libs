@@ -424,7 +424,7 @@ fn kindName(ty: ColumnType) []const u8 {
         .text, .date, .categorical, .binary => "text",
         .bool => "bool",
         .decimal => "decimal",
-        .list, .array => "list",
+        .list, .array, .map => "list",
         .@"struct" => "struct",
     };
 }
@@ -437,7 +437,7 @@ fn cellFits(ty: ColumnType, v: Value) bool {
         .text, .date, .categorical, .binary => v == .text,
         .bool => v == .bool,
         .decimal => v == .decimal,
-        .list, .array => v == .list,
+        .list, .array, .map => v == .list,
         .@"struct" => v == .record,
     };
 }

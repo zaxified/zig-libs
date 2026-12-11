@@ -52,6 +52,7 @@ EXPECT = [
     ("st", "struct<a: int64, b: string>", [{"a": 1, "b": "x"}, None, {"a": 3, "b": ""}, {"a": 4, "b": "yy"}, {"a": None, "b": "z"}]),
     ("lcat", "list<item: dictionary<values=string, indices=int32, ordered=0>>", [["q"], [], ["p", "q"], [], None]),
     ("nul", "string", [None] * 5),  # declared text over .nulls storage: Utf8, every row null
+    ("m", "map<string, int64>", [[("a", 1), ("b", 2)], None, [], [("a", 3), ("a", 4)], [("x", None)]]),
 ]
 
 import datetime
@@ -90,6 +91,8 @@ def check(path):
         if str(col.type) != typ:
             problems.append(f"{name}: type {col.type}, expected {typ}")
             continue
+        if name == "m" and (col.type.key_field.nullable or col.type.keys_sorted or col.type.key_field.name != "key"):
+            problems.append(f"m: key field {col.type.key_field}, keys_sorted {col.type.keys_sorted}")
         if name == "d":
             want = [day_value(x) for x in want]
         got = column_values(col)
@@ -150,6 +153,13 @@ def write_pyarrow_streams(d):
         with pa.ipc.new_stream(os.path.join(d, name + ".arrows"), schema, options=opts) as w:
             for b in batches:
                 w.write_batch(b)
+    # A Map under its own field names (k / v), keys sorted, a repeated key and a null value
+    # (`readPyarrowMap` in interop.zig): read as a `.map` column, names and entries as written.
+    mt = pa.map_(pa.field("k", pa.string(), nullable=False), pa.field("v", pa.int64()), keys_sorted=True)
+    m = pa.array([[("a", 1), ("b", None)], None, [], [("c", 3), ("c", 4)]], mt)
+    t = pa.table({"m": m})
+    with pa.ipc.new_file(os.path.join(d, "pa-map.ipc"), t.schema) as w:
+        w.write_table(t)
 
 
 def main():

@@ -660,7 +660,7 @@ pub fn parseAs(ty: ColumnType, s: []const u8) ?Value {
         .decimal => return .{ .decimal = textio.parseDecimalToken(textio.trimBlank(s)) orelse return null },
         // CSV has no nesting, and a JSON text is not parsed here (polars refuses a nested
         // type in `read_csv` too): only a null cell reads as one.
-        .list, .array, .@"struct" => return null,
+        .list, .array, .map, .@"struct" => return null,
         // Base64 decodes into fresh bytes: `parseBinary`, which every reader calls first.
         .binary => return null,
     }
@@ -1231,7 +1231,7 @@ const Acc = struct {
                 @memset(s.offsets, 0);
                 try s.bytes.ensureTotalCapacity(a, @min(s.text_cap, first_len *| n));
             },
-            .list, .array, .@"struct" => unreachable, // `putFixed` refuses every cell of these first
+            .list, .array, .map, .@"struct" => unreachable, // `putFixed` refuses every cell of these first
         }
         s.valid = try a.alloc(u64, n / 64 + 1);
         @memset(s.valid, 0);
@@ -1312,7 +1312,7 @@ const Acc = struct {
                 if (!s.ready) try s.setReady(a, x.text.len);
                 try s.bytes.appendSlice(a, x.text);
             },
-            .list, .array, .@"struct" => return error.BadValue, // `parseAs`'s rule
+            .list, .array, .map, .@"struct" => return error.BadValue, // `parseAs`'s rule
         }
         s.mark(ri);
     }
@@ -1384,7 +1384,7 @@ const Acc = struct {
             .bool => .{ .bool = .{ .values = s.bools[0..rows], .valid = valid } },
             .decimal => .{ .decimal = .{ .values = s.decs[0..rows], .valid = valid } },
             .text, .date, .categorical, .binary => .{ .text = .{ .offsets = s.offsets[0 .. rows + 1], .bytes = s.bytes.items, .valid = valid } },
-            .list, .array, .@"struct" => .nulls, // no cell was stored (`putFixed`)
+            .list, .array, .map, .@"struct" => .nulls, // no cell was stored (`putFixed`)
         };
     }
 };

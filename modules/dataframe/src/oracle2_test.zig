@@ -663,7 +663,7 @@ fn kindName(ty: ColumnType) []const u8 {
         .text, .date, .categorical, .binary => "text",
         .bool => "bool",
         .decimal => "decimal",
-        .list, .array => "list",
+        .list, .array, .map => "list",
         .@"struct" => "struct",
     };
 }

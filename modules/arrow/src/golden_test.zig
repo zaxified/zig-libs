@@ -293,7 +293,7 @@ const Oracle = struct {
             .binary
         else if (std.mem.eql(u8, name, "listview") or std.mem.eql(u8, name, "largelistview"))
             .list
-        else if (std.mem.eql(u8, name, "decimal")) .decimal else if (std.mem.eql(u8, name, "date")) .date else if (std.mem.eql(u8, name, "time")) .time else if (std.mem.eql(u8, name, "timestamp")) .timestamp else if (std.mem.eql(u8, name, "duration")) .duration else if (std.mem.eql(u8, name, "list") or std.mem.eql(u8, name, "largelist") or std.mem.eql(u8, name, "map")) .list else if (std.mem.eql(u8, name, "fixedsizelist")) .array else if (std.mem.eql(u8, name, "struct")) .@"struct" else return o.fail(field, "type {s} not in the mapping", .{name});
+        else if (std.mem.eql(u8, name, "decimal")) .decimal else if (std.mem.eql(u8, name, "date")) .date else if (std.mem.eql(u8, name, "time")) .time else if (std.mem.eql(u8, name, "timestamp")) .timestamp else if (std.mem.eql(u8, name, "duration")) .duration else if (std.mem.eql(u8, name, "list") or std.mem.eql(u8, name, "largelist")) .list else if (std.mem.eql(u8, name, "map")) .map else if (std.mem.eql(u8, name, "fixedsizelist")) .array else if (std.mem.eql(u8, name, "struct")) .@"struct" else return o.fail(field, "type {s} not in the mapping", .{name});
         if (col.type != want) return o.fail(field, "type {t}, want {t}", .{ col.type, want });
         if (want == .timestamp) {
             const zone: ?[]const u8 = if (get(t, "timezone")) |z| z.string else null;

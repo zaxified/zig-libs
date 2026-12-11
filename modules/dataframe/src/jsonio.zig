@@ -259,7 +259,7 @@ fn tableType(t: ColumnType) []const u8 {
         .duration => "duration",
         .time => "time",
         .list, .array => "array",
-        .@"struct" => "object",
+        .@"struct", .map => "object",
     };
 }
 

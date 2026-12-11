@@ -138,6 +138,12 @@ fn elementLabel(ty: ColumnType) []const u8 {
 
 /// `array[i64, 3]` (polars' repr) of an `.array` column, `typeLabel` of any other.
 fn columnLabel(a: std.mem.Allocator, c: value.Column) std.mem.Allocator.Error![]const u8 {
+    if (c.type == .map) {
+        // polars: `map[str, i64]`, the declared key and value types.
+        const kv: []const value.Column = if (c.inner.len > 0) c.inner[0].inner else &.{};
+        if (kv.len != 2) return "map";
+        return std.fmt.allocPrint(a, "map[{s}, {s}]", .{ elementLabel(kv[0].type), elementLabel(kv[1].type) });
+    }
     if (c.type != .array) return typeLabel(c.type);
     const el: []const u8 = if (c.inner.len > 0) elementLabel(c.inner[0].type) else "?";
     return std.fmt.allocPrint(a, "array[{s}, {d}]", .{ el, c.array_width });
@@ -574,6 +580,7 @@ fn glimpseType(a: std.mem.Allocator, t: value.Column) std.mem.Allocator.Error![]
             break :blk try std.fmt.allocPrint(a, "<list[{s}]>", .{e[1 .. e.len - 1]});
         } else "<list>",
         .array => try std.fmt.allocPrint(a, "<{s}>", .{try columnLabel(a, t)}),
+        .map => try std.fmt.allocPrint(a, "<{s}>", .{try columnLabel(a, t)}),
         .@"struct" => if (t.inner.len > 0) try std.fmt.allocPrint(a, "<struct[{d}]>", .{t.inner.len}) else "<struct>",
         .int8 => "<i8>",
         .int16 => "<i16>",

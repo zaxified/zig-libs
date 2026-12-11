@@ -255,7 +255,18 @@ test "the declared type picks the Arrow type; cells it cannot hold are Unsupport
     const boxed = [_]df.Value{ .{ .int = 1 }, .{ .text = "x" } };
     const items = try a.create(ColumnData);
     items.* = .{ .int = .{ .values = &.{ 1, 2, 3 } } };
+    // Map entries Arrow cannot hold: a null key, a null entry, an entry of one field.
+    const null_key = try mapItems(a, &.{ "a", null }, &.{ 1, 2 }, null);
+    const null_entry = try mapItems(a, &.{ "a", "b" }, &.{ 1, 2 }, try validBits(a, 2, &.{1}));
+    const one = try a.create(df.StructColumn);
+    one.* = .{ .names = &.{"k"}, .children = try a.dupe(ColumnData, &.{.{ .text = try textCol(a, &.{"a"}) }}), .len = 1 };
+    const one_field = try a.create(ColumnData);
+    one_field.* = .{ .@"struct" = one };
     const bad = [_]df.Frame{
+        .{ .columns = &.{.{ .name = "m", .type = .map }}, .data = &.{.{ .list = .{ .offsets = &.{ 0, 2 }, .items = null_key } }}, .len = 1 },
+        .{ .columns = &.{.{ .name = "m", .type = .map }}, .data = &.{.{ .list = .{ .offsets = &.{ 0, 2 }, .items = null_entry } }}, .len = 1 },
+        .{ .columns = &.{.{ .name = "m", .type = .map }}, .data = &.{.{ .list = .{ .offsets = &.{ 0, 1 }, .items = one_field } }}, .len = 1 },
+        .{ .columns = &.{.{ .name = "m", .type = .map }}, .data = &.{.{ .list = .{ .offsets = &.{ 0, 3 }, .items = items } }}, .len = 1 },
         .{ .columns = &.{.{ .name = "b", .type = .text }}, .data = &.{.{ .boxed = &boxed }}, .len = 2 },
         .{ .columns = &.{.{ .name = "i", .type = .int }}, .data = &.{.{ .text = try textCol(a, &.{"1"}) }}, .len = 1 },
         .{ .columns = &.{.{ .name = "d", .type = .date }}, .data = &.{.{ .text = try textCol(a, &.{"2023-02-29"}) }}, .len = 1 },
@@ -265,6 +276,51 @@ test "the declared type picks the Arrow type; cells it cannot hold are Unsupport
         .{ .columns = &.{.{ .name = "l", .type = .list }}, .data = &.{.{ .int = .{ .values = &.{1} } }}, .len = 1 },
     };
     for (bad) |b| try testing.expectError(error.Unsupported, stream.writeStream(testing.allocator, b, .{}));
+}
+
+/// Map entries `{k, v}` (text keys, int values) as list items; `valid` marks null entries.
+fn mapItems(a: Allocator, keys: []const ?[]const u8, vals: []const i64, valid: ?[]const u64) !*ColumnData {
+    const sc = try a.create(df.StructColumn);
+    sc.* = .{
+        .names = &.{ "k", "v" },
+        .children = try a.dupe(ColumnData, &.{ .{ .text = try textCol(a, keys) }, .{ .int = .{ .values = try a.dupe(i64, vals) } } }),
+        .len = keys.len,
+        .valid = valid,
+    };
+    const d = try a.create(ColumnData);
+    d.* = .{ .@"struct" = sc };
+    return d;
+}
+
+test "map: a .map column is written as an Arrow Map (entries, keys not nullable) and read back as .map" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // Rows: {a: 1, b: 2, a: 3} (a repeated key is kept, as polars keeps it), null, {}.
+    const items = try mapItems(a, &.{ "a", "b", "a" }, &.{ 1, 2, 3 }, null);
+    const f: df.Frame = .{
+        .columns = &.{.{ .name = "m", .type = .map }},
+        .data = &.{.{ .list = .{ .offsets = &.{ 0, 3, 3, 3 }, .items = items, .valid = try validBits(a, 3, &.{1}) } }},
+        .len = 3,
+    };
+    const bytes = try stream.writeStream(gpa, f, .{});
+    defer gpa.free(bytes);
+    const back = try stream.readStream(a, bytes, .{});
+    try testing.expectEqual(df.ColumnType.map, back.columns[0].type);
+    // No declared entries column: Arrow C++'s and polars' name; the key and value keep the storage's.
+    try testing.expectEqualStrings("entries", back.columns[0].inner[0].name);
+    try testing.expectEqualStrings("k", back.columns[0].inner[0].inner[0].name);
+    const r0 = back.columnAt(0).get(0).list;
+    try testing.expectEqual(@as(usize, 3), r0.len());
+    try testing.expectEqualStrings("a", r0.get(2).record.get(0).text);
+    try testing.expectEqual(@as(i64, 3), r0.get(2).record.get(1).int);
+    try testing.expect(back.columnAt(0).get(1) == .null);
+    try testing.expectEqual(@as(usize, 0), back.columnAt(0).get(2).list.len());
+    // The same through the file format.
+    const file = try stream.writeFile(gpa, f, .{});
+    defer gpa.free(file);
+    try expectSameFrame(back, try stream.readFile(a, file, .{}));
 }
 
 // ── hand-assembled streams ──────────────────────────────────────────────────
@@ -1652,7 +1708,7 @@ test "run-end encoded metadata: reported in the column's shape (the values' chil
     try check(bmd);
 }
 
-test "map: read as list<struct<key, value>> under the file's names; null entries or keys and bad map schemas are Malformed" {
+test "map: read as .map (list<struct<key, value>>) under the file's names; null entries or keys and bad map schemas are Malformed" {
     const gpa = testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -1690,7 +1746,7 @@ test "map: read as list<struct<key, value>> under the file's names; null entries
         defer gpa.free(bytes);
         const f = try stream.readStream(a, bytes, .{});
         const col = f.columns[0];
-        try testing.expectEqual(df.ColumnType.list, col.type);
+        try testing.expectEqual(df.ColumnType.map, col.type);
         try testing.expectEqualStrings("pairs", col.inner[0].name);
         try testing.expectEqual(df.ColumnType.@"struct", col.inner[0].type);
         try testing.expectEqualStrings("k", col.inner[0].inner[0].name);
@@ -1701,10 +1757,14 @@ test "map: read as list<struct<key, value>> under the file's names; null entries
         try testing.expect(r0.get(1).record.get(1) == .null);
         try testing.expect(f.columnAt(0).get(1) == .null);
         try testing.expectEqual(@as(i64, 3), f.columnAt(0).get(2).list.get(0).record.get(1).int);
-        // Written back as a List of Struct (the map tag is not kept), read back equal.
+        // Written back as a Map (`keysSorted` false) under the same names, read back equal.
         const back = try stream.writeStream(gpa, f, .{});
         defer gpa.free(back);
-        try expectSameFrame(f, try stream.readStream(a, back, .{}));
+        const again = try stream.readStream(a, back, .{});
+        try expectSameFrame(f, again);
+        try testing.expectEqual(df.ColumnType.map, again.columns[0].type);
+        try testing.expectEqualStrings("pairs", again.columns[0].inner[0].name);
+        try testing.expectEqualStrings("v", again.columns[0].inner[0].inner[1].name);
         // Map slots are charged like a list's: the column, its entries, keys and values.
         try testing.expectError(error.LimitExceeded, stream.readStream(a, bytes, .{ .max_cells = 11 }));
         _ = try stream.readStream(a, bytes, .{ .max_cells = 12 });

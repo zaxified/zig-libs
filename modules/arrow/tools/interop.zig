@@ -62,6 +62,20 @@ fn sampleFrame(a: Allocator) !df.Frame {
         .len = n,
         .valid = try validBits(a, n, &.{1}),
     };
+    // Map entries: {a: 1, b: 2}, null, {}, {a: 3, a: 4} (a repeated key, kept), {x: null}.
+    const msc = try a.create(df.StructColumn);
+    msc.* = .{
+        .names = &.{ "key", "value" },
+        .children = try a.dupe(ColumnData, &.{
+            .{ .text = try textCol(a, &.{ "a", "b", "a", "a", "x" }) },
+            .{ .int = .{ .values = &.{ 1, 2, 3, 4, 0 }, .valid = try validBits(a, 5, &.{4}) } },
+        }),
+        .len = 5,
+    };
+    const map_items = try a.create(ColumnData);
+    map_items.* = .{ .@"struct" = msc };
+    const kv_inner = [_]Column{ .{ .name = "key", .type = .text }, .{ .name = "value", .type = .int } };
+    const map_inner = [_]Column{.{ .name = "entries", .type = .@"struct", .inner = &kv_inner }};
     const int_inner = [_]Column{.{ .name = "item", .type = .int }};
     const float_inner = [_]Column{.{ .name = "item", .type = .float }};
     const cat_inner = [_]Column{.{ .name = "item", .type = .categorical }};
@@ -93,6 +107,7 @@ fn sampleFrame(a: Allocator) !df.Frame {
         .{ .name = "st", .type = .@"struct", .inner = &st_inner },
         .{ .name = "lcat", .type = .list, .inner = &cat_inner },
         .{ .name = "nul", .type = .text },
+        .{ .name = "m", .type = .map, .inner = &map_inner },
     };
     const data = [_]ColumnData{
         ints,
@@ -121,6 +136,7 @@ fn sampleFrame(a: Allocator) !df.Frame {
         .{ .@"struct" = sc },
         .{ .list = .{ .offsets = &.{ 0, 1, 1, 3, 3, 3 }, .items = cat_items, .valid = try validBits(a, n, &.{4}) } },
         .nulls,
+        .{ .list = .{ .offsets = &.{ 0, 2, 2, 2, 4, 5 }, .items = map_items, .valid = try validBits(a, n, &.{1}) } },
     };
     return .{ .columns = try a.dupe(Column, &columns), .data = try a.dupe(ColumnData, &data), .len = n };
 }
@@ -168,6 +184,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     if (code != 0) return code;
     try readPyarrowStreams(gpa, io, cwd);
+    try readPyarrowMap(gpa, io, cwd);
     return 0;
 }
 
@@ -203,6 +220,44 @@ fn writeIncremental(gpa: Allocator, a: Allocator, io: std.Io, cwd: std.Io.Dir) !
         const name = try std.fmt.allocPrint(a, "{s}/incr-{s}.arrows", .{ out_dir, @tagName(comp) });
         try cwd.writeFile(io, .{ .sub_path = name, .data = aw.written() });
     }
+}
+
+/// The Map file pyarrow wrote (`check_ours.py` `write_pyarrow_streams`): a `.map` column
+/// under pyarrow's field names, every entry as written (a repeated key kept).
+fn readPyarrowMap(gpa: Allocator, io: std.Io, cwd: std.Io.Dir) !void {
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bytes = try cwd.readFileAlloc(io, out_dir ++ "/pa-map.ipc", a, .limited(1 << 20));
+    const f = try arrow.readFile(a, bytes, .{});
+    const col = f.columns[0];
+    if (col.type != .map or f.len != 4) return error.WrongMapColumn;
+    const e = col.inner[0];
+    if (!std.mem.eql(u8, e.name, "entries") or !std.mem.eql(u8, e.inner[0].name, "k") or !std.mem.eql(u8, e.inner[1].name, "v")) return error.WrongMapNames;
+    const Entry = struct { []const u8, ?i64 };
+    const want = [_]?[]const Entry{ &.{ .{ "a", 1 }, .{ "b", null } }, null, &.{}, &.{ .{ "c", 3 }, .{ "c", 4 } } };
+    for (want, 0..) |w, r| {
+        const v = f.columnAt(0).get(r);
+        const entries = w orelse {
+            if (v != .null) return error.WrongMapNull;
+            continue;
+        };
+        if (v != .list or v.list.len() != entries.len) return error.WrongMapRow;
+        for (entries, 0..) |x, i| {
+            const rec = v.list.get(i).record;
+            if (!std.mem.eql(u8, rec.get(0).text, x[0])) return error.WrongMapKey;
+            const got = rec.get(1);
+            if (x[1]) |n| {
+                if (got != .int or got.int != n) return error.WrongMapValue;
+            } else if (got != .null) return error.WrongMapValue;
+        }
+    }
+    // Written back by us, read again by us: the same frame (pyarrow reads our maps in `check`).
+    const back = try arrow.writeFile(gpa, f, .{});
+    defer gpa.free(back);
+    const again = try arrow.readFile(a, back, .{});
+    if (again.columns[0].type != .map or !std.mem.eql(u8, again.columns[0].inner[0].inner[0].name, "k")) return error.WrongMapRoundTrip;
+    std.debug.print("ok   pa-map: our reader read pyarrow's Map (names k / v, a repeated key) as a .map column\n", .{});
 }
 
 /// The streams pyarrow wrote (`check_ours.py` `write_pyarrow_streams`), read batch by batch.

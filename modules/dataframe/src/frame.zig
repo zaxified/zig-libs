@@ -342,6 +342,33 @@ pub fn arraysConform(f: Frame) bool {
     return true;
 }
 
+/// Whether every `.map` column of `f` holds what a map is (polars `Map`, Arrow `map`): list
+/// storage (or none) whose rows are lists of two-field records with a non-null key. A
+/// repeated key is allowed (polars keeps the entries as they are).
+pub fn mapsConform(f: Frame) bool {
+    for (f.columns, 0..) |c, ci| {
+        if (c.type != .map) continue;
+        switch (f.columnAt(ci)) {
+            .nulls => {},
+            .list => |l| for (0..f.len) |ri| {
+                const v = l.at(ri) orelse continue;
+                if (!isMapCell(v)) return false;
+            },
+            else => return false,
+        }
+    }
+    return true;
+}
+
+/// A list whose every element is a `{key, value}` record with a non-null key.
+pub fn isMapCell(v: vm.ListView) bool {
+    for (0..v.len()) |i| {
+        const e = v.get(i);
+        if (e != .record or e.record.len() != 2 or e.record.get(0) == .null) return false;
+    }
+    return true;
+}
+
 /// `v` with the storage it borrows copied into `a` (text and every nested level), so it
 /// outlives the column it was read from; a nested value at `depth` past
 /// `max_nesting_depth` is null. What a boxed column stores.

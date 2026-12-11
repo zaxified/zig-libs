@@ -80,6 +80,14 @@ pub const ColumnType = enum {
     /// storage `ColumnData.list`, `Column.inner[0]` the element column and
     /// `Column.array_width` the length every valid row has (`frame.arraysConform`).
     array,
+    /// Key/value entries per row (polars `Map(K, V)`, Arrow `map`). It is a `.list` column
+    /// of two-field records, as Arrow lays a map out: the cell value is `Value.list` (each
+    /// element a `Value.record` `{key, value}`), the storage `ColumnData.list` whose items
+    /// are `ColumnData.@"struct"`, and `Column.inner[0]` the entries column (a `.struct` whose
+    /// `inner` declares the key and the value). Entries keep their order and a key may repeat
+    /// (polars stores them so: equality, order and keys compare entry by entry); a key is
+    /// never null (`frame.mapsConform`).
+    map,
 };
 
 pub const Column = struct {
@@ -577,7 +585,8 @@ pub const Value = union(enum) {
             // A text cell is its UTF-8 bytes (polars `cast(Binary)`); a number is refused.
             .binary => if (self == .text) self else null,
             // A nested cell keeps its kind; nothing else becomes one.
-            .list, .array => if (self == .list) self else null,
+            // A map cell is a list of `{key, value}` records; the column cast checks the entries.
+            .list, .array, .map => if (self == .list) self else null,
             .@"struct" => if (self == .record) self else null,
         };
     }

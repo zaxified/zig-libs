@@ -174,6 +174,8 @@ const WField = struct {
     width: u32 = 0,
     dict: ?usize = null,
     children: []WField = &.{},
+    /// False for a Map's entries and key fields (Schema.fbs: neither may be nullable).
+    nullable: bool = true,
 
     fn setInt(f: *WField, k: Kind, bits: u8, signed: bool) void {
         f.kind = k;
@@ -262,14 +264,27 @@ const Writer = struct {
                 f.arrow = .{ .time = .{ .unit = .microsecond, .bits = 64 } };
             },
             .categorical => return w.planDict(f, data, rows, depth),
-            .list, .array => {
+            .list, .array, .map => {
                 if (data != .list and data != .nulls) return error.Unsupported;
                 const inner: ?Column = if (decl) |d| (if (d.inner.len > 0) d.inner[0] else null) else null;
                 const items: ColumnData = if (data == .list) data.list.items.* else .nulls;
                 const kids = try w.arena.alloc(WField, 1);
-                kids[0] = try w.plan("item", inner, items, items.storedLen() orelse 0, depth + 1);
+                // A map's entries field keeps the name the column declares (what a read
+                // gave it), else Arrow C++'s and polars' `entries`.
+                const kid_name = if (ty == .map) (if (inner) |c| (if (c.name.len > 0) c.name else "entries") else "entries") else "item";
+                kids[0] = try w.plan(kid_name, inner, items, items.storedLen() orelse 0, depth + 1);
                 f.children = kids;
-                if (ty == .list) {
+                if (ty == .map) {
+                    // list<struct<key, value>> with the map tag: Int32 offsets, the entries and
+                    // the key not nullable, `keysSorted` false (nothing here sorts them). A
+                    // null entry or key is refused when the rows are written (`writeArray`).
+                    const e = &kids[0];
+                    if (e.kind != .struct_ or e.children.len != 2) return error.Unsupported;
+                    e.nullable = false;
+                    e.children[0].nullable = false;
+                    f.kind = .list32;
+                    f.arrow = .{ .map = false };
+                } else if (ty == .list) {
                     f.kind = .list32;
                     f.arrow = .list;
                 } else {
@@ -353,7 +368,7 @@ const Writer = struct {
     }
 
     fn toField(w: *Writer, wf: *const WField, md: ?FieldMetadata) Error!schema.Field {
-        var f: schema.Field = .{ .name = wf.name, .type = wf.arrow };
+        var f: schema.Field = .{ .name = wf.name, .type = wf.arrow, .nullable = wf.nullable };
         if (wf.dict) |di| f.dictionary = .{ .id = @intCast(di), .ordered = w.dicts.items[di].ordered };
         // Metadata for more children than the field has (a run-end encoded field read, now
         // written plain without its two children) no longer has their shape: the children's
@@ -694,8 +709,12 @@ const Writer = struct {
                         .null => if (is_fsl) try kids.appendNTimes(a, none, wf.width),
                         .list => |lv| {
                             if (is_fsl and lv.len() != wf.width) return error.Unsupported;
+                            const is_map = wf.arrow == .map;
                             var k: usize = lv.start;
-                            while (k < lv.end) : (k += 1) try kids.append(a, k);
+                            while (k < lv.end) : (k += 1) {
+                                if (is_map and !mapEntry(cellAt(wf.children[0].data, k))) return error.Unsupported;
+                                try kids.append(a, k);
+                            }
                         },
                         else => return error.Unsupported,
                     }
@@ -722,6 +741,11 @@ const Writer = struct {
         }
     }
 };
+
+/// A Map entry Arrow can hold: a record of the key and the value whose key is not null.
+fn mapEntry(e: df.Value) bool {
+    return e == .record and e.record.len() == 2 and e.record.get(0) != .null;
+}
 
 /// The nodes and buffers `writeArray` makes for a field (and its children), whatever its
 /// rows: the shape of a batch's metadata, which fixes its length.
@@ -1517,7 +1541,7 @@ const Reader = struct {
                     },
                     else => {
                         rf.kind = if (f.type == .large_list) .list64 else .list32; // a Map has Int32 offsets
-                        rf.col.type = .list;
+                        rf.col.type = if (f.type == .map) .map else .list;
                     },
                 }
                 ctr.bufs += bufs;
