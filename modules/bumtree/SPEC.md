@@ -6,7 +6,7 @@
 
 **Scope:** mvp — IEEE 802.1aq-2012 SPBM multicast trees (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-11-25 (41/41) · src 0f28747f7b329d49
+**Audit:** review 2026-08-06 · mutation 2026-12-11 (48/48) · src 118de63d7ac2639e
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — tree data structure (keyword review, 2026-10-07)
 
