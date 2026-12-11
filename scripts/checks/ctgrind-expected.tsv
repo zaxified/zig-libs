@@ -237,10 +237,10 @@ chachapoly	ReleaseSafe	poly1305	1	>=1	c9e4962406cd23b5	ff3ba8f00b851bdf
 # is consumed in Debug, and CONVENTIONS §7.1 narrowed the Debug CI lane to
 # compile-only in 2026-08-15 on the same kind of measurement. See
 # `scripts/checks/ctgrind.sh` § MODES.
-chachapoly	ReleaseFast	aead	1	6	a4d80079ab06b7b8	835447835c45afe8
-chachapoly	ReleaseFast	xaead	1	6	a4d80079ab06b7b8	b8e31007e13e23b8
-chachapoly	ReleaseSafe	aead	1	>=1	a4d80079ab06b7b8	835447835c45afe8
-chachapoly	ReleaseSafe	xaead	1	>=1	a4d80079ab06b7b8	b8e31007e13e23b8
+chachapoly	ReleaseFast	aead	1	6	268f4911e96c8907	835447835c45afe8
+chachapoly	ReleaseFast	xaead	1	6	268f4911e96c8907	b8e31007e13e23b8
+chachapoly	ReleaseSafe	aead	1	>=1	268f4911e96c8907	835447835c45afe8
+chachapoly	ReleaseSafe	xaead	1	>=1	268f4911e96c8907	b8e31007e13e23b8
 # oscore — added 2026-09-08. SPEC.md § "Threat model / limits" claims the key
 # material is routed ONLY through std's constant-time HMAC/AES-CCM, with no
 # comparison or branch on key bytes in this module's own code; until today that
@@ -1749,9 +1749,9 @@ base32	ReleaseFast	decode	1	8	f38db83bcf0db9e3	4b6a48f852c57125
 # the t == 0 verdict 2; client 8 = hashToGroup rejectIdentity 2 + the blind
 # canonical-scalar verdict 3 + the blind == 0 verdict 3; keygen 3 = the
 # constant-time skS == 0 verdict per mode.
-voprf	ReleaseFast	server	1	5	e56eaa26a6b25de4	985a5bcd0456a35f
-voprf	ReleaseFast	client	1	8	e56eaa26a6b25de4	82e99d9133134c5f
-voprf	ReleaseFast	keygen	1	3	e56eaa26a6b25de4	f2504d3c494735f2
+voprf	ReleaseFast	server	1	5	cb05adcb109658e1	985a5bcd0456a35f
+voprf	ReleaseFast	client	1	8	cb05adcb109658e1	82e99d9133134c5f
+voprf	ReleaseFast	keygen	1	3	cb05adcb109658e1	f2504d3c494735f2
 # voprf (2026-11-13): the protocol code moved from root.zig into protocol.zig/groups.zig/h2c.zig
 # (every RFC 9497 suite through one generic layer); PATTERN widened to those files. The three
 # ristretto255 rows above kept their counts (5/8/3, same contexts, same out digests).
@@ -1790,19 +1790,19 @@ voprf	ReleaseFast	keygen	1	3	e56eaa26a6b25de4	f2504d3c494735f2
 #                 it (main 2026-11-13); h2c now uses the sibling's `Fe.cMov` for p256 and p521
 #                 (re-measured: every count unchanged) and keeps its own laundered byte select
 #                 for p384, whose `Fe.cMov` still builds its mask from the bare bit.
-voprf	ReleaseFast	decaf448-server	1	21	e56eaa26a6b25de4	9543f02b1201b9cb
-voprf	ReleaseFast	decaf448-client	1	19	e56eaa26a6b25de4	969cd54fa62ca9e8
-voprf	ReleaseFast	decaf448-keygen	1	6	e56eaa26a6b25de4	d3f8144ee6d4be08
+voprf	ReleaseFast	decaf448-server	1	21	cb05adcb109658e1	9543f02b1201b9cb
+voprf	ReleaseFast	decaf448-client	1	19	cb05adcb109658e1	969cd54fa62ca9e8
+voprf	ReleaseFast	decaf448-keygen	1	6	cb05adcb109658e1	d3f8144ee6d4be08
 # voprf p256-server 59 -> 64 (2026-12-09, p256 wave 14: the vartime verify path on s2n point routines + `modinv.invertVar`): the 5 new contexts are all inside `mulPublic` over the server's public composite points (`Jac.addMixed`/`add` s2n z3 = 0 checks, `invertVar` in `batchToAffine`) -- the documented class "variable-time mulPublic on the public composite"; --stacks read, no context outside that tree. Native and cpu=x86_64 both 64.
-voprf	ReleaseFast	p256-server	1	64	e56eaa26a6b25de4	6afdfb7a486b2a85
-voprf	ReleaseFast	p256-client	1	27	e56eaa26a6b25de4	5d8dfb2d4afe8974
-voprf	ReleaseFast	p256-keygen	1	12	e56eaa26a6b25de4	d26dc23c71b4c631
-voprf	ReleaseFast	p384-server	1	30	e56eaa26a6b25de4	5ed6c2e0c382fda2
-voprf	ReleaseFast	p384-client	1	15	e56eaa26a6b25de4	ff25c1410ee44fb9
-voprf	ReleaseFast	p384-keygen	1	3	e56eaa26a6b25de4	c65d6fb0102b9c90
-voprf	ReleaseFast	p521-server	1	24	e56eaa26a6b25de4	5a0178ab968c5fe9
-voprf	ReleaseFast	p521-client	1	7	e56eaa26a6b25de4	c519de5273b05353
-voprf	ReleaseFast	p521-keygen	1	3	e56eaa26a6b25de4	517083316574f2e7
+voprf	ReleaseFast	p256-server	1	64	cb05adcb109658e1	6afdfb7a486b2a85
+voprf	ReleaseFast	p256-client	1	27	cb05adcb109658e1	5d8dfb2d4afe8974
+voprf	ReleaseFast	p256-keygen	1	12	cb05adcb109658e1	d26dc23c71b4c631
+voprf	ReleaseFast	p384-server	1	30	cb05adcb109658e1	5ed6c2e0c382fda2
+voprf	ReleaseFast	p384-client	1	15	cb05adcb109658e1	ff25c1410ee44fb9
+voprf	ReleaseFast	p384-keygen	1	3	cb05adcb109658e1	c65d6fb0102b9c90
+voprf	ReleaseFast	p521-server	1	24	cb05adcb109658e1	5a0178ab968c5fe9
+voprf	ReleaseFast	p521-client	1	7	cb05adcb109658e1	c519de5273b05353
+voprf	ReleaseFast	p521-keygen	1	3	cb05adcb109658e1	517083316574f2e7
 # smtp (2026-10-10) — auth: the password through plainResponse/loginResponse
 # at three tail lengths. FIX: std.base64 indexed its alphabet by the secret
 # and checkCredential branched per byte: 312 -> 6. The 6 = the one
@@ -2531,7 +2531,7 @@ opaque	ReleaseFast	serverke2_x25519	1	4	7e60eaec41dce5e4	28c4b4c908b2e302	cpu=x8
 # voprf p521-server (2026-11-24): portable 26 against native 24 -- the same classes, p521 group.zig's
 # variable-time addAffineVt (mulPublic on the PUBLIC composite scalars) reads 6 contexts without the
 # amd64 MULX field core (4 with it); nothing outside the documented classes.
-voprf	ReleaseFast	p521-server	1	26	e56eaa26a6b25de4	5a0178ab968c5fe9	cpu=x86_64
+voprf	ReleaseFast	p521-server	1	26	cb05adcb109658e1	5a0178ab968c5fe9	cpu=x86_64
 ct25519	ReleaseFast	x25519	1	1	f3648fece5a6a4c9	8af2fe8213b778aa	cpu=x86_64
 hpke	ReleaseFast	x25519_decap	1	1	dd2c9585ba4f7a67	c0cee0a8c6bf72c3	cpu=x86_64
 hpke	ReleaseFast	x25519_authdecap	1	2	dd2c9585ba4f7a67	05af25d1d0e3943d	cpu=x86_64
@@ -2568,7 +2568,7 @@ paillier	ReleaseFast	keygen	1	<=270	80237e39343e1793	61a35e2d95a376cf	cpu=x86_64
 # only as consequences of k. The secret `k` goes through `mulSecret` (protocol.zig `computeCompositesFast`), which is not
 # involved. On native the same table load is attributed to addAffineVt (-2), because the asm field
 # mul is inlined there.
-voprf	ReleaseFast	p384-server	1	32	e56eaa26a6b25de4	5ed6c2e0c382fda2	cpu=x86_64
+voprf	ReleaseFast	p384-server	1	32	cb05adcb109658e1	5ed6c2e0c382fda2	cpu=x86_64
 acme	ReleaseFast	pem	1	41	707306bdb1c491d4	e3f3e71bec825dd7	cpu=x86_64
 acme	ReleaseFast	pem384	1	41	707306bdb1c491d4	5eb84a3bc4959381	cpu=x86_64
 acme	ReleaseFast	pkcs8	1	43	707306bdb1c491d4	b26448f1c577ca4e	cpu=x86_64

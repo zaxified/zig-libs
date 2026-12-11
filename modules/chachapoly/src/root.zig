@@ -1016,8 +1016,10 @@ const aead_short_burn = 1024;
 /// The x/crypto engine's frames: its entry's 440-byte frame and six saved
 /// registers, the body's call, `xcryptoOpen`/`Seal`'s state and argument block,
 /// the body frame above them (`stackprobe2_test.zig` measures it and goes red when
-/// it outgrows this).
-pub const xcrypto_burn = 1536;
+/// it outgrows this). Measured 2026-12-11 (ReleaseFast, AVX2): the unburned engine
+/// reaches 943 B (seal) / 975 B (open) below a burn that starts 143 / 255 B down,
+/// so 1 KiB leaves 224-304 B; it was 1536 B, about 1 % of a 1420-byte call (O10).
+pub const xcrypto_burn = 1024;
 
 /// Test-only (`void` outside a test build): skip `ChaCha20Poly1305`'s burn, so
 /// a probe can measure how deep the unburned body reaches. With the burn on,
