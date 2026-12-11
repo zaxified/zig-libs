@@ -248,6 +248,9 @@ pub fn conform(a: std.mem.Allocator, col: ColumnData, ty: ColumnType, len: usize
         // A time of day: Int64 storage of microseconds inside one day (`Value.cast(.time)`
         // converts a float or text cell); anything else null (fuzz seed 457: `map` with
         // `out_type = .time` stored its float results under the time column).
+        // A map: every valid row a list of `{key, value}` records with a non-null key, any other
+        // cell null (a callback result, an unpivot or concat that met a list under `.map`).
+        .map => conformMap(a, col, len),
         .time => blk: {
             if (col == .nulls) break :blk col;
             if (col == .int) {

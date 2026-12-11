@@ -982,6 +982,16 @@ fn unpivotImpl(a: std.mem.Allocator, f: Frame, spec: sp.UnpivotSpec, typed: bool
     var value_type = meltedType(f, vals);
     // Arrays of one width melt into an array column; of several widths into a list.
     var arr_first: ?Column = null;
+    // Maps melt into a map column, keeping the first one's entries declaration; with any other
+    // type among them into a list (a map cell is a list of records), as arrays of other widths.
+    if (value_type == .map) {
+        arr_first = f.columns[vals[0]];
+        for (vals[1..]) |vi| if (f.columns[vi].type != .map) {
+            value_type = .list;
+            arr_first = null;
+            break;
+        };
+    }
     if (value_type == .array) {
         arr_first = f.columns[vals[0]];
         for (vals[1..]) |vi| if (f.columns[vi].type != .array or f.columns[vi].array_width != arr_first.?.array_width) {

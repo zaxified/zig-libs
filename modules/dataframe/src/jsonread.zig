@@ -35,6 +35,7 @@
 //! here: they are `jsonshape`'s (RFC 9535 queries, column key paths, depth and work limits).
 
 const std = @import("std");
+const dtype = @import("dtype.zig");
 const value = @import("value.zig");
 const frame_mod = @import("frame.zig");
 const csvio = @import("csvio.zig");
@@ -1323,6 +1324,13 @@ fn decodeMapColumn(a: std.mem.Allocator, src: frame_mod.ColumnData, rows: usize,
     fields[0] = .{ .name = "key", .type = .text };
     const vt: ColumnType = value_type orelse @import("nestverbs.zig").storageType(data.list.items.@"struct".children[1]);
     fields[1] = .{ .name = "value", .type = vt };
+    // A declared width (`value_type = .int8` ...) gets its own array, as a top-level column does
+    // (`mapStorage` built the children just now, so they are ours to replace).
+    if (dtype.isWidth(vt)) {
+        const sc = data.list.items.@"struct";
+        const kids = @constCast(sc.children);
+        kids[1] = try frame_mod.conform(a, kids[1], vt, sc.len);
+    }
     const entries = try a.alloc(Column, 1);
     entries[0] = .{ .name = "", .type = .@"struct", .inner = fields };
     return .{ .data = if (rows == 0) .nulls else data, .inner = entries };

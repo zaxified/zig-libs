@@ -2064,7 +2064,13 @@ const Reader = struct {
                     const e = &rf.children[0];
                     if (c.rb.nodes[e.node_ix].null_count != 0 or c.rb.nodes[e.children[0].node_ix].null_count != 0) return error.Malformed;
                 };
-                break :blk try r.list(rf, chunks, n, valid);
+                const d = try r.list(rf, chunks, n, valid);
+                // A key the decoding turned null (a `lossy` read of a Date64 key past year 9999,
+                // say) leaves an entry no map may hold: the read is refused, lossy or not.
+                if (rf.map and d == .list) for (0..n) |ri| if (d.list.at(ri)) |v| {
+                    for (0..v.len()) |i| if (!mapEntry(v.get(i))) return error.Unsupported;
+                };
+                break :blk d;
             },
             .view => try r.viewColumn(rf, chunks, n, valid),
             .lview32, .lview64 => try r.listView(rf, chunks, n, valid),

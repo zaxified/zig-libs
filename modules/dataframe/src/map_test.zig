@@ -666,3 +666,98 @@ fn litList(a: std.mem.Allocator) !Value {
     const f = try df.readJson(a, "[{\"l\":[1,2]}]", .{});
     return f.cell(0, "l").?;
 }
+
+// ── review findings 2026-12-11 (O5 independent review) ─────────────────────
+
+test "map review F1: conform to .map nulls a cell that is no map (a callback or verb result declared .map)" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const ints = [_]Value{ .{ .int = 1 }, .{ .int = 2 } };
+    const items = try a.create(fm.ColumnData);
+    items.* = try fm.columnFromCells(a, &ints);
+    const not_maps: fm.ColumnData = .{ .list = .{ .offsets = try a.dupe(u32, &.{ 0, 2, 2 }), .items = items } };
+    const d = try fm.conform(a, not_maps, .map, 2);
+    try testing.expect(d.get(0) == .null);
+    // Storage that is a map already comes back as it is.
+    const f = try fixture(a);
+    const m = f.columnAt(f.columnIndex("m").?);
+    const same = try fm.conform(a, m, .map, f.len);
+    try testing.expectEqual(m.list.offsets.ptr, same.list.offsets.ptr);
+}
+
+test "map review F2: unpivot of maps keeps the map declaration; a map with a list melts into a list" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const base = try fixture(a);
+    const two = try mutate(a, base, .{ .col = "m" });
+    const u = try df.unpivot(a, two, .{ .id_cols = &.{"k"}, .value_cols = &.{ "m", "o" } });
+    try testing.expectEqual(ColumnType.map, typeOf(u, "value"));
+    const vc = u.columns[u.columnIndex("value").?];
+    try testing.expect(vc.mapKey() != null);
+    try testing.expect(fm.mapsConform(u));
+    const with_list = try mutate(a, base, .{ .map_keys = .{ .x = try col(a, "m") } });
+    const l = try df.unpivot(a, with_list, .{ .id_cols = &.{"k"}, .value_cols = &.{ "m", "o" } });
+    try testing.expectEqual(ColumnType.list, typeOf(l, "value"));
+    try testing.expect(fm.mapsConform(l));
+}
+
+test "map review F3: concat_list of maps is a list of maps, a null map one null element (polars List(Map))" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const f = try fixture(a);
+    const parts = try a.dupe(Expr, &.{ .{ .col = "m" }, .{ .col = "m" } });
+    const g = try mutate(a, f, .{ .concat_list = parts });
+    const o = g.columnAt(g.columnIndex("o").?);
+    // Row 0: [{a: 1, b: 2}, {a: 1, b: 2}]; row 1 (null map): [null, null]; row 2: [{}, {}].
+    const r0 = o.get(0).list;
+    try testing.expectEqual(@as(usize, 2), r0.len());
+    try expectMap(r0.get(1), &.{ .{ .k = "a", .v = 1 }, .{ .k = "b", .v = 2 } });
+    const r1 = o.get(1).list;
+    try testing.expectEqual(@as(usize, 2), r1.len());
+    try testing.expect(r1.get(0) == .null and r1.get(1) == .null);
+    try testing.expectEqual(@as(usize, 0), o.get(2).list.get(0).list.len());
+}
+
+test "map review F4: a map reached through a struct field is a map (list functions refuse it, map ones take it)" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const f = try fixture(a);
+    const fields = try a.dupe(ex.NamedExpr, &.{.{ .name = "m", .x = .{ .col = "m" } }});
+    var s = try ex.mutate(a, f, &.{.{ .out = "s", .expr = .{ .struct_of = fields } }});
+    // Declared as a reader gives it (Arrow `struct<m: map<string, int64>>`): the field is a map.
+    const scols = try a.dupe(Column, s.columns);
+    const si = s.columnIndex("s").?;
+    scols[si].inner = try a.dupe(Column, &.{.{ .name = "m", .type = .map, .inner = &text_entries }});
+    s.columns = scols;
+    const sx = try a.create(Expr);
+    sx.* = .{ .col = "s" };
+    const fld = try a.create(Expr);
+    fld.* = .{ .field = .{ .x = sx, .name = "m" } };
+    try testing.expectError(error.BadExpr, mutate(a, s, .{ .list = .{ .x = fld, .op = .reverse } }));
+    const n = try mutate(a, s, .{ .map_len = .{ .x = fld } });
+    try expectInts(n, "o", &.{ 2, null, 0, 1 });
+    // A struct field that is a list is no map.
+    const lf2 = try a.dupe(ex.NamedExpr, &.{.{ .name = "l", .x = .{ .map_keys = .{ .x = try col(a, "m") } } }});
+    var sl = try ex.mutate(a, f, &.{.{ .out = "s", .expr = .{ .struct_of = lf2 } }});
+    const lcols = try a.dupe(Column, sl.columns);
+    const text_item = [_]Column{.{ .name = "", .type = .text }};
+    lcols[sl.columnIndex("s").?].inner = try a.dupe(Column, &.{.{ .name = "l", .type = .list, .inner = &text_item }});
+    sl.columns = lcols;
+    const fl = try a.create(Expr);
+    fl.* = .{ .field = .{ .x = sx, .name = "l" } };
+    try testing.expectError(error.BadExpr, mutate(a, sl, .{ .map_len = .{ .x = fl } }));
+}
+
+test "map review: readJson with a width value_type stores the values as that width" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const f = try df.readJson(a, doc, .{ .types = &.{.{ .name = "m", .type = .map, .value_type = .int8 }} });
+    const m = f.columnAt(f.columnIndex("m").?);
+    try testing.expect(m.list.items.@"struct".children[1] == .int8);
+    try expectMap(m.get(0), &.{ .{ .k = "a", .v = 1 }, .{ .k = "b", .v = 2 } });
+}

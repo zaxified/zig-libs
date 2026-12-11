@@ -153,7 +153,9 @@ fn fit(v: Value, ty: ColumnType) ?Value {
         .text, .date, .categorical, .binary => if (v == .text) v else null,
         .bool => if (v == .bool) v else null,
         .decimal => if (v == .decimal) v else null,
-        .list, .array, .map => if (v == .list) v else null,
+        .list, .array => if (v == .list) v else null,
+        // A map result is a list of `{key, value}` records with a non-null key.
+        .map => if (v == .list and fm.isMapCell(v.list)) v else null,
         .@"struct" => if (v == .record) v else null,
     };
 }

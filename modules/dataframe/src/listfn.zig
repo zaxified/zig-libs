@@ -490,6 +490,30 @@ pub fn makeList(a: std.mem.Allocator, cells: []const Value) Error!Value {
     return .{ .list = .{ .items = items, .start = 0, .end = @intCast(cells.len) } };
 }
 
+/// `concatList` where `maps[i]` marks a map part: polars puts a map in as ONE element (a null
+/// map a null element, so it does not null the row), every other part as `concatList` does.
+pub fn concatListMaps(a: std.mem.Allocator, parts: []const Value, maps: []const bool) Error!Value {
+    var total: usize = 0;
+    for (parts, maps) |p, m| {
+        if (m) {
+            total += 1;
+            continue;
+        }
+        if (p == .null) return .null;
+        total += if (p == .list) p.list.len() else 1;
+    }
+    if (total > std.math.maxInt(u32)) return error.TooLarge;
+    var b: fm.ColBuilder = .{ .a = a, .hint = total, .depth = 1 };
+    for (parts, maps) |p, m| {
+        if (!m and p == .list) {
+            for (0..p.list.len()) |i| try b.append(p.list.get(i));
+        } else try b.append(p);
+    }
+    const items = try a.create(fm.ColumnData);
+    items.* = b.finish();
+    return .{ .list = .{ .items = items, .start = 0, .end = @intCast(total) } };
+}
+
 /// polars `concat_list`: the elements of each part in order, a part that is not a list
 /// one element; a null part makes the result null (polars).
 pub fn concatList(a: std.mem.Allocator, parts: []const Value) Error!Value {

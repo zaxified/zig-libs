@@ -1810,6 +1810,32 @@ test "map: read as .map (list<struct<key, value>>) under the file's names; null 
     try testing.expectError(error.Malformed, stream.readStream(a, bad, .{}));
 }
 
+test "map: a key the read turns null (a lossy Date64 key past year 9999) is Unsupported, lossy or not" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const kv = [_]schema.Field{
+        .{ .name = "key", .nullable = false, .type = .{ .date = .millisecond } },
+        .{ .name = "value", .type = .{ .int = .{ .bits = 32, .signed = true } } },
+    };
+    const entries = [_]schema.Field{.{ .name = "entries", .nullable = false, .type = .@"struct", .children = &kv }};
+    const fs = [_]schema.Field{.{ .name = "m", .type = .{ .map = false }, .children = &entries }};
+    const nd = struct {
+        fn f(len: i64) ipc.FieldNode {
+            return .{ .length = len, .null_count = 0 };
+        }
+    }.f;
+    // One row, one entry: the key 400 000 years after the epoch, in milliseconds.
+    const far: i64 = 400_000 * 365 * 86_400_000;
+    const bytes = try hand(gpa, &fs, &.{.{ .length = 1, .nodes = &.{ nd(1), nd(1), nd(1), nd(1) }, .bufs = &.{
+        "", bytesOf(i32, &.{ 0, 1 }), "", "", bytesOf(i64, &.{far}), "", bytesOf(i32, &.{7}),
+    } }});
+    defer gpa.free(bytes);
+    try testing.expectError(error.Unsupported, stream.readStream(a, bytes, .{}));
+    try testing.expectError(error.Unsupported, stream.readStream(a, bytes, .{ .lossy = true }));
+}
+
 /// A 16-byte BinaryView / Utf8View: inline when `data` holds 12 bytes or fewer, else
 /// `len` bytes at `offset` of data buffer `index` (`data` is then the referenced bytes).
 pub fn view(data: []const u8, index: i32, offset: i32) [16]u8 {

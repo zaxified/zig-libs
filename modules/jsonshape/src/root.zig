@@ -74,8 +74,8 @@ pub const Error = error{
 
 /// What `shape` returns: `Error`, and a refusal that only a column list can cause.
 pub const ShapeError = Error || error{
-    /// A declared column is `.array` (a fixed width the spec cannot carry). Checked before
-    /// any cell is read.
+    /// A declared column is `.array` (a fixed width the spec cannot carry) or `.map` (its
+    /// entries' types the spec cannot carry either). Checked before any cell is read.
     UnsupportedColumnType,
     /// `ShapeSpec.strict` only. The path text is not a well-formed path (the
     /// engine otherwise degrades it to no rows).
@@ -228,7 +228,7 @@ fn checkNodes(bytes: []const u8, max: u64) Error!void {
 /// A `.list` or `.@"struct"` declared column holds the nodes that are arrays (objects):
 /// each is read back through `dataframe.jsonDecode`, so its element (its fields) are
 /// inferred as `readNdjson` infers them, and any other node, or a missing one, is null.
-/// A `.array` declared column (it needs a width the spec cannot give) is
+/// A `.array` declared column (it needs a width the spec cannot give) or a `.map` one is
 /// `error.UnsupportedColumnType`.
 pub fn shape(a: std.mem.Allocator, bytes: []const u8, spec: ShapeSpec) ShapeError!Frame {
     const root = try parseDocument(a, bytes, .{ .max_depth = spec.max_depth, .max_nodes = spec.max_nodes, .duplicate_keys = spec.duplicate_keys });
@@ -245,7 +245,7 @@ pub fn shape(a: std.mem.Allocator, bytes: []const u8, spec: ShapeSpec) ShapeErro
     // not read before it.
     var nested: usize = 0;
     for (spec.columns) |jc| {
-        if (jc.type == .array) return error.UnsupportedColumnType;
+        if (jc.type == .array or jc.type == .map) return error.UnsupportedColumnType;
         if (isNested(jc.type)) nested += 1;
     }
     const cols = try a.alloc(Column, spec.columns.len);
@@ -1805,7 +1805,7 @@ fn jsonToValue(a: std.mem.Allocator, work: *Work, jv: std.json.Value, want: Colu
         else => {},
     }
     return switch (want) {
-        .list, .array, .@"struct" => unreachable, // `shape` builds them through `nestedText`, `.array` it refuses
+        .list, .array, .map, .@"struct" => unreachable, // `shape` builds them through `nestedText`, `.array` and `.map` it refuses
         .int => .{ .int = jsonToInt(jv) orelse return .null },
         .float => .{ .float = jsonToFloat(jv) orelse return .null },
         // dataframe's width types (W11): the integer (a UInt64 above maxInt(i64) arrives as a
@@ -3035,6 +3035,7 @@ test "shape: a categorical column is stored encoded, a duration parses, list and
     try std.testing.expectEqual(@as(i64, 5), f.columnAt(1).get(1).int); // a number is already in the unit
     try std.testing.expect(f.columnAt(1).get(2) == .null);
     try std.testing.expectError(error.UnsupportedColumnType, shape(a, "[]", .{ .columns = &.{.{ .name = "n", .key = "n", .type = .array }} }));
+    try std.testing.expectError(error.UnsupportedColumnType, shape(a, "[]", .{ .columns = &.{.{ .name = "m", .key = "m", .type = .map }} }));
 }
 
 test "declared .list and .struct columns decode the arrays and objects, null for anything else" {

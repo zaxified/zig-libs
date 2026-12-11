@@ -873,6 +873,8 @@ const Inst = union(enum) {
     /// null when either side is, `error.TooLarge` past `max_text_result`.
     bin_concat,
     concat_list: u32,
+    /// `concat_list` with a map among the parts: one flag per part, a map part is one element.
+    concat_list_maps: []const bool,
     /// `cast` to an array of this width: a list of another length is null.
     cast_array: u32,
     /// `cast` to a map: a list of `{key, value}` records or a map; `value_ty` casts the values,
@@ -1567,6 +1569,9 @@ const Compiler = struct {
                 // A column of another type, or an array, is no map (polars: "requires a Map dtype").
                 if (x.* == .col) if (c.f.columnType(x.col)) |t| if (t != .map) return error.BadExpr;
                 if (sh.width != null) return error.BadExpr;
+                // An expression the schema types as a list or a struct field of another type is no
+                // map either (one it does not type is read by its cells).
+                if (sh.typed and !sh.map) return error.BadExpr;
                 switch (e.*) {
                     .map_len => try c.push(.{ .map_cell = .len }, 1),
                     .map_keys => try c.push(.{ .map_cell = .keys }, 1),
@@ -1589,7 +1594,14 @@ const Compiler = struct {
                 if (xs.len == 0) return error.BadExpr;
                 if (xs.len > max_nodes) return error.ExprTooLarge;
                 for (xs) |*x| try c.go(x, depth + 1);
-                try c.push(.{ .concat_list = @intCast(xs.len) }, xs.len);
+                // polars: a map part is one element of the result (List(Map)), not its entries.
+                var any_map = false;
+                for (xs) |*x| any_map = any_map or (try c.shape(x, depth + 1)).map;
+                if (any_map) {
+                    const mask = try c.a.alloc(bool, xs.len);
+                    for (xs, mask) |*x, *m| m.* = (try c.shape(x, depth + 1)).map;
+                    try c.push(.{ .concat_list_maps = mask }, xs.len);
+                } else try c.push(.{ .concat_list = @intCast(xs.len) }, xs.len);
             },
             .arr => |r| {
                 switch (r.op) {
@@ -2930,6 +2942,11 @@ fn eval(tmp: std.mem.Allocator, last: std.mem.Allocator, one_a: std.mem.Allocato
                 stack[base] = try lf.concatList(a, stack[base..sp]);
                 sp = base + 1;
             },
+            .concat_list_maps => |mask| {
+                const base = sp - mask.len;
+                stack[base] = try lf.concatListMaps(a, stack[base..sp], mask);
+                sp = base + 1;
+            },
             .field => |name| stack[sp - 1] = lf.field(stack[sp - 1], name),
             .struct_of => |names| {
                 const base = sp - names.len;
@@ -3438,17 +3455,21 @@ fn shapeOf(f: Frame, e: *const Expr) Shape {
         .list_gather => |r| asList(shapeOf(f, r.x)),
         .list_sample => |r| asList(shapeOf(f, r.x)),
         .list_filter => |r| asList(shapeOf(f, r.x)),
-        .field => |r| if (fieldColumn(f, r.x, r.name)) |c| .{ .inner = c.inner, .typed = c.type == .list or c.type == .array, .width = if (c.type == .array) c.array_width else null } else .{},
+        .field => |r| if (fieldColumn(f, r.x, r.name)) |c| .{ .inner = c.inner, .typed = c.type == .list or c.type == .array or c.type == .map, .width = if (c.type == .array) c.array_width else null, .map = c.type == .map } else .{},
         // The element type of the first part that declares one: a list part's element, or a
         // plain column part's own type (polars `concat_list` of a Datetime column is
         // List[Datetime]; without it a cast to text wrote raw microseconds, mutation 2026-11-28).
         // A zone is not carried (the instant is, written in UTC), as `concat_arr` does.
         .concat_list => |xs| .{
+            // A map part is one element (`concat_list_maps`): the elements are not declared then
+            // (polars says List(Map); here a list read by its storage, lists of records).
             .inner = for (xs) |*x| {
+                if (shapeOf(f, x).map) break &.{};
+            } else for (xs) |*x| {
                 const t = shapeOf(f, x).inner;
                 if (t.len > 0) break t;
                 if (x.* == .col) if (f.columnType(x.col)) |ct| switch (ct) {
-                    .list, .array, .@"struct" => {},
+                    .list, .array, .map, .@"struct" => {},
                     else => break scalarItem(ct),
                 };
             } else &.{},
