@@ -683,6 +683,8 @@ test {
     _ = @import("binary_test.zig");
     _ = @import("array_test.zig");
     _ = @import("map_test.zig");
+    _ = @import("map_mut_expr_test.zig");
+    _ = @import("map_mut_rest_test.zig");
     _ = @import("parity_c_test.zig");
     _ = @import("s2par_oracle_test.zig");
     _ = @import("nested_test.zig");
