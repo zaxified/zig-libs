@@ -26,6 +26,7 @@ const keys = @import("keys.zig");
 const transport = @import("transport.zig");
 const connection = @import("connection.zig");
 const certs = @import("certs.zig");
+const mldsa_ed25519 = @import("mldsa_ed25519.zig");
 const burn = @import("burn.zig");
 const rsa = @import("rsa");
 
@@ -104,9 +105,6 @@ pub const AddOptions = struct {
 };
 
 pub const AddError = Error || error{
-    /// `ssh-mldsa44-ed25519`: no agent to encode it for (OpenSSH has no such
-    /// agent key type; SPEC § Backlog).
-    UnsupportedKeyType,
     /// `AddOptions.certificate` does not parse or certifies another key.
     CertificateMismatch,
 };
@@ -184,7 +182,6 @@ pub const Client = struct {
     /// request is encoded in a buffer of its own, wiped after the write, and
     /// the encoding runs under a dead-stack burn.
     pub fn add(self: *Client, gpa: std.mem.Allocator, key: *const userauth.AuthKey, opts: AddOptions) AddError!void {
-        if (key.* == .mldsa44_ed25519) return error.UnsupportedKeyType;
         if (opts.certificate) |cb| try checkCertificate(gpa, key, cb);
         return burn.run(burn.sign_burn, AddError!void, addBody, .{ self, gpa, key, &opts });
     }
@@ -429,8 +426,15 @@ fn encodePrivateKey(w: *std.Io.Writer, key: *const userauth.AuthKey, certificate
             sk.q.toBytes(&b, .big) catch unreachable;
             try messages.writeMpint(w, &b);
         },
-        // Refused by `add` before encoding.
-        .mldsa44_ed25519 => unreachable,
+        // OpenSSH 10.6 `ssh_mldsa44_ed25519_serialize_private`: `string pk(1344)` (left out
+        // under a certificate) then `string sk(64)`, sk = mldsa_seed || ed25519_seed.
+        .mldsa44_ed25519 => |*kp| {
+            if (!cert) {
+                try messages.writeString(w, mldsa_ed25519.name);
+                try messages.writeString(w, &kp.public_key);
+            }
+            try messages.writeString(w, &kp.seed);
+        },
     }
 }
 
@@ -797,7 +801,7 @@ test "add: ed25519 request bytes (OpenSSH agent encoding), SUCCESS; constraints 
     }
 }
 
-test "add: FAILURE is AgentFailure; mldsa and a foreign certificate are refused before a byte is written" {
+test "add: FAILURE is AgentFailure; a foreign certificate is refused before a byte is written" {
     const key = testKey(0x22);
     var sent: [512]u8 = undefined;
     {
@@ -821,14 +825,55 @@ test "add: FAILURE is AgentFailure; mldsa and a foreign certificate are refused 
         try tt.expectError(error.CertificateMismatch, c.add(tt.allocator, &key, .{ .certificate = "garbage" }));
         try tt.expectEqual(@as(usize, 0), w.buffered().len);
     }
+}
+
+test "add: ssh-mldsa44-ed25519 as OpenSSH 10.6 encodes it (string pk(1344), string sk(64)); under a certificate only sk" {
+    const seed: [mldsa_ed25519.seed_length]u8 = @splat(0x31);
+    const mk: userauth.AuthKey = .{ .mldsa44_ed25519 = try mldsa_ed25519.KeyPair.fromSeed(&seed) };
+    const sent = try tt.allocator.alloc(u8, 8192);
+    defer tt.allocator.free(sent);
     {
-        var mk: userauth.AuthKey = .{ .mldsa44_ed25519 = undefined };
-        mk.mldsa44_ed25519.seed = @splat(1);
-        var r: std.Io.Reader = .fixed("");
-        var w: std.Io.Writer = .fixed(&sent);
+        var r: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, msg.success });
+        var w: std.Io.Writer = .fixed(sent);
         var c = Client.init(&r, &w);
-        try tt.expectError(error.UnsupportedKeyType, c.add(tt.allocator, &mk, .{}));
-        try tt.expectEqual(@as(usize, 0), w.buffered().len);
+        try c.add(tt.allocator, &mk, .{ .comment = "pq" });
+        const out = w.buffered();
+        try tt.expectEqual(@as(u32, @intCast(out.len - 4)), std.mem.readInt(u32, out[0..4], .big));
+        try tt.expectEqual(msg.add_identity, out[4]);
+        var cur = Cursor{ .b = out[5..] };
+        try tt.expectEqualStrings("ssh-mldsa44-ed25519", try cur.string());
+        const pk = try cur.string();
+        try tt.expectEqual(@as(usize, 1344), pk.len);
+        try tt.expectEqualSlices(u8, &mk.mldsa44_ed25519.public_key, pk);
+        const sk = try cur.string();
+        try tt.expectEqual(@as(usize, 64), sk.len);
+        try tt.expectEqualSlices(u8, &seed, sk);
+        try tt.expectEqualStrings("pq", try cur.string());
+        try tt.expectEqual(cur.b.len, cur.i);
+        // The same public key the key's own blob carries (`string name || string pk`).
+        const blob = try mk.publicBlob(tt.allocator);
+        defer tt.allocator.free(blob);
+        var bc = Cursor{ .b = blob };
+        _ = try bc.string();
+        try tt.expectEqualSlices(u8, pk, try bc.string());
+    }
+    {
+        // Certified by an ed25519 CA: certificate type and blob, then sk alone.
+        const ca = testKey(0x27);
+        const blob = try mk.publicBlob(tt.allocator);
+        defer tt.allocator.free(blob);
+        const cert = try certs.sign(tt.allocator, try keys.PublicKey.parse(blob), .{ .nonce = "n", .cert_type = .user }, &ca, null);
+        defer tt.allocator.free(cert);
+        var r: std.Io.Reader = .fixed(&.{ 0, 0, 0, 1, msg.success });
+        var w: std.Io.Writer = .fixed(sent);
+        var c = Client.init(&r, &w);
+        try c.add(tt.allocator, &mk, .{ .certificate = cert, .comment = "c" });
+        var cur = Cursor{ .b = w.buffered()[5..] };
+        try tt.expectEqualStrings("ssh-mldsa44-ed25519-cert", try cur.string());
+        try tt.expectEqualSlices(u8, cert, try cur.string());
+        try tt.expectEqualSlices(u8, &seed, try cur.string());
+        try tt.expectEqualStrings("c", try cur.string());
+        try tt.expectEqual(cur.b.len, cur.i);
     }
 }
 
