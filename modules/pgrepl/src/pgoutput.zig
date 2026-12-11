@@ -493,9 +493,26 @@ fn lsnOf(r: anytype) Error!Lsn {
 /// Owned copies of the Relation messages seen, by OID: a row names its
 /// relation only by OID, and the server sends a Relation message before the
 /// first row of a relation in each session (and again when it changes).
+///
+/// Unbounded by default, as the protocol requires: the server sends a relation's
+/// description once per session ("the protocol assumes that the client is capable
+/// of remembering this metadata for as many relations as needed", PostgreSQL docs,
+/// Logical Streaming Replication Protocol), so an evicted entry could never be
+/// described again and its rows could not be decoded. `max_entries` is therefore a
+/// fuse, not a cache policy: past it a NEW relation is refused with
+/// `error.TooManyRelations` and the consumer restarts the stream (a new session
+/// describes every relation again) or raises the limit. `remove` drops a relation
+/// the consumer knows is gone.
 pub const RelationCache = struct {
     gpa: Allocator,
     map: std.AutoHashMapUnmanaged(u32, Entry) = .empty,
+    /// The most relations kept; `null` (default) = no limit. Set after `init`.
+    max_entries: ?u32 = null,
+
+    pub const PutError = Allocator.Error || error{
+        /// A new relation OID past `max_entries` (a re-description of a kept OID is always accepted).
+        TooManyRelations,
+    };
 
     pub const Entry = struct {
         oid: u32,
@@ -530,7 +547,10 @@ pub const RelationCache = struct {
     }
 
     /// Keeps a copy of `rel`, replacing what was kept for its OID.
-    pub fn put(c: *RelationCache, rel: *const Relation) Allocator.Error!void {
+    pub fn put(c: *RelationCache, rel: *const Relation) PutError!void {
+        if (c.max_entries) |max| {
+            if (c.map.count() >= max and !c.map.contains(rel.oid)) return error.TooManyRelations;
+        }
         var total: usize = rel.namespace.len + rel.name.len;
         var it = rel.columns();
         while (it.next()) |col| total += col.name.len;
@@ -551,9 +571,22 @@ pub const RelationCache = struct {
         gop.value_ptr.* = .{ .oid = rel.oid, .namespace = ns, .name = name, .replica_identity = rel.replica_identity, .columns = cols, .bytes = bytes };
     }
 
-    /// Valid until the next `put` (which may move or replace every entry).
+    /// Valid until the next `put` or `remove` (which may move or replace every entry).
     pub fn get(c: *const RelationCache, oid: u32) ?*const Entry {
         return c.map.getPtr(oid);
+    }
+
+    /// Forgets `oid`; false when it was not kept.
+    pub fn remove(c: *RelationCache, oid: u32) bool {
+        const kv = c.map.fetchRemove(oid) orelse return false;
+        var e = kv.value;
+        e.deinit(c.gpa);
+        return true;
+    }
+
+    /// How many relations are kept.
+    pub fn count(c: *const RelationCache) usize {
+        return c.map.count();
     }
 
     fn copyInto(bytes: []u8, at: *usize, s: []const u8) []const u8 {
