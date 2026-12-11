@@ -282,15 +282,15 @@ several chains, nor the per-message limit exactly at 1000).
 
 ## Backlog / deferred
 
-- XEdDSA verification for legacy peers, only if legacy 0.3 is ever taken on.
+- XEdDSA verification for legacy peers: only with legacy 0.3, parked with it (2026-12-11).
 - **A second oracle against a non-Python implementation** (Dino's libomemo-c, GPL-3.0: run as a foreign oracle only, never read into the module, per the licence policy; its signing path is XEd25519 and its identity form differs, which the python oracle cannot exercise). Not byte-compared in this survey. Size: medium.
 - **Done 2026-12-09** (kept here as a pointer): XML + base64 codecs of the three payloads (`stanza.zig`) and the XEP-0420 envelope helpers (`sce.zig`); see "XML layer".
 
 ### Deliberately excluded (survey 2026-12-06)
 
-- **A session manager** (device list cache, PEP publish and fetch, fan-out to all recipient devices, automatic empty reply and bundle refresh, scheduled signed-prekey rotation, MUC member handling): it needs an XMPP connection and a storage policy, i.e. I/O and decisions that belong to the XMPP library; this repository's rule is pure Zig engine with bytes at the edge. The module provides every primitive the manager calls.
+- **A session manager** (PARKED 2026-12-11, owner: the whole XMPP/OMEMO direction waits for the communication-platform survey — no spec-conformant Rust/Go OMEMO library exists to measure compatibility against; field check 2026-12-11: meszmate/xmpp-go encrypts the payload with AES-GCM, off-spec; jim-ww/omemo-go is GPL-3.0, 2026-08, no interop tests; xmpp.rs has 0.3 types only) (device list cache, PEP publish and fetch, fan-out to all recipient devices, automatic empty reply and bundle refresh, scheduled signed-prekey rotation, MUC member handling): it needs an XMPP connection and a storage policy, i.e. I/O and decisions that belong to the XMPP library; this repository's rule is pure Zig engine with bytes at the edge. The module provides every primitive the manager calls.
 - **Trust decisions** (BTBV, fingerprint verification UI): XEP-0384 makes it a client MUST and a UI concern; `Device.fingerprint` and `identityKey` are the inputs.
-- **Legacy OMEMO 0.3:** different wire (libsignal protocol versions 2/3, Curve25519-signed prekeys with XEdDSA verification, different HKDF info). Smack's OMEMO supports only this variant (verified from its namespace constants), libomemo-c supports both, and python has the separate `python-oldmemo`; clients that have not moved to OMEMO 2 cannot talk to this module. Not done because it is a second protocol, not a mode of this one.
+- **Legacy OMEMO 0.3** (PARKED 2026-12-11, owner: the whole XMPP/OMEMO direction waits for the communication-platform survey — no spec-conformant Rust/Go OMEMO library exists to measure compatibility against; python `oldmemo` is AGPL-3.0-only): different wire (libsignal protocol versions 2/3, Curve25519-signed prekeys with XEdDSA verification, different HKDF info). Smack's OMEMO supports only this variant (verified from its namespace constants), libomemo-c supports both, and python has the separate `python-oldmemo`; clients that have not moved to OMEMO 2 cannot talk to this module. Not done because it is a second protocol, not a mode of this one.
 - **Configurable skipped-key limits:** the XEP fixes MAX_SKIP at 1000; both limits are 1000 in the comptime suite.
 
 ## Anchoring
