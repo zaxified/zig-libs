@@ -10,6 +10,8 @@
 //! network. Run from the repository root; the zones go to `.zig-cache/interop-dnssec/`. Exit 0 = every zone was
 //! accepted and every tampered zone refused. Then `unbound.zig`: `dnssec.walk` against libunbound (`unbound-host`) on a
 //! signed three-zone hierarchy (skipped when `unbound-host` is not installed).
+//! Last `rfc5011.zig`: `dnssec.rollover` against the Unbound daemon's RFC 5011 tracker on a real-time timeline
+//! (podman image `unbound5011.Containerfile`; skipped when podman or the image is missing).
 
 const std = @import("std");
 const dnssec = @import("dnssec");
@@ -180,6 +182,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     failures += try @import("unbound.zig").run(arena, io);
+    failures += try @import("rfc5011.zig").run(init.gpa, io);
     return if (failures == 0) 0 else 1;
 }
 

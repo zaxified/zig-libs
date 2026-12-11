@@ -179,6 +179,18 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
   tampered answer, a stranger's DS, DNSKEY, DS signer or NSEC signer, a missing DS with no denial, a lying NSEC bitmap,
   the wrong anchor and every RRSIG window edge; `root_anchors` are checked against the IANA root KSK DNSKEYs
   (tags 20326 and 38696). Against a foreign validator (`tools/unbound.zig`, run by `zig build interop-dnssec`): a signed three-zone hierarchy built with `sign.zig` (root, `lab`, `example.lab`, Ed25519, an unsigned delegation `insecure.lab`, NSEC denials) is served to libunbound (`unbound-host -v`, `auth-zone` files, a network namespace without interfaces) and to the walker; secure, insecure delegation, an A record altered after signing and a DS of another key get the same verdict from both (skipped when `unbound-host` is missing). Against real Internet answers it is not run (*Open*).
+- **RFC 5011 against Unbound (2026-12-11):** `tools/rfc5011.zig` (run by `zig build interop-dnssec`; podman image
+  `tools/unbound5011.Containerfile`, Unbound 1.26.2 from Debian's snapshot 2026-12-03; skipped when podman or the
+  image is missing) runs the Unbound daemon as an RFC 5011 tracker of `lab.`, served from an `auth-zone` file signed
+  with `sign.zig`. The timeline is real time, shrunk with Unbound's own knobs rather than a fake clock (DNSKEY TTL 10 s,
+  a probe every 5 s, `add-holddown` = `del-holddown` = 20 s, `permit-small-holddown`; libfaketime, the owner's first
+  choice, is in the image but was not needed). After each of its 32 probes the tracker observes the RRset that probe
+  saw at the probe's time, and every key's state and state-entry time are compared: add hold-down, an add interrupted
+  and restarted, a valid key missing and back, a revocation without and with the self-signature, the remove
+  hold-down, a key revoked while pending, and that key published again. The first run disagreed twice and
+  `rollover.zig` now follows Unbound: a hold-down expires when strictly more than it has elapsed (was: at exactly
+  it), and a revoked record without the key's own signature counts as the key's absence (`valid` → `missing`;
+  was: ignored, the key stayed `valid`). All 32 probes agree since.
 - **Published vectors:** the RFC 8080 §6.2 Ed448 examples (`src/rfc8080_test.zig`), the RFC 4034 Appendix B key tag.
 - **Fuzz** (`src/fuzz_test.zig` and the harnesses beside their corpora): the parsers and `validate` under testkit's
   deterministic driver as `DNSSEC_FUZZ`; a genuine RRset is secure, a damaged signature bogus, damaged wire never
@@ -199,13 +211,6 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
 **What the tests actually contain.** oracle_vectors.zig: real zones signed by ldns-signzone, accepted by ldns-verify-zone
 
 ## Backlog / deferred
-
-- **RFC 5011 oracle:** `rollover.zig` (the add / remove hold-down state machine over `(algorithm, public key)`) is
-  tested against the RFC's rules with hand-built timelines only; Unbound's and Hickory's behaviour was not compared. The
-  caller owns the DNSKEY fetch, the validation of the RRset against `Tracker.isTrusted` keys, the `self_signed`
-  determination and persistence. Unbound is not installed and its autotrust (the reference implementation) takes its clock from the process, so a hold-down timeline can only be replayed in real time (30 days) or by patching the daemon; Hickory has no RFC 5011 tracker to compare against *(inferred)*. A comparison needs an Unbound build with an injectable clock. **Owner decision 2026-12-11: build it** — Unbound (BSD) run under libfaketime (accelerated clock, no source patch) as a local oracle in `tools/`; a patch only if libfaketime cannot drive its timers.
-
-## Open
 
 - **Chain walker against real answers:** the walker agrees with libunbound on a local signed hierarchy with NSEC (`tools/unbound.zig`); NSEC3 and Opt-Out responses, answers from the live DNS and a root KSK rollover are not run against a foreign validator.
 - **Plain-NSEC denial proof not `ldns`-oracle-verified:** `nsec.proveDenial` is unit-tested against the RFC 4034

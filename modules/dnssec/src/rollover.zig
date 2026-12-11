@@ -9,18 +9,24 @@
 //! list of `TrackedKey`; `restore` puts one back).
 //!
 //! Rules implemented (RFC 5011 §2):
-//!   * a SEP key not yet tracked and not revoked enters `add_pend` (§2.2); seen continuously for `add_hold_down`
-//!     it becomes `valid` (§2.4.1); missing from the RRset while `add_pend` it is forgotten (the clock restarts if
+//!   * a SEP key not yet tracked and not revoked enters `add_pend` (§2.2); seen continuously for more than
+//!     `add_hold_down` it becomes `valid` (§2.4.1); missing from the RRset while `add_pend` it is forgotten (the clock restarts if
 //!     it reappears);
 //!   * a `valid` key missing from the RRset becomes `missing` and stays trusted (§2.4.2), and is `valid` again when
 //!     seen;
 //!   * a key with the REVOKE bit set whose RRset also carries a signature by that key (`self_signed`) becomes
-//!     `revoked` (§2.1) and is dropped after `remove_hold_down` (§2.4.3); a revoked `add_pend` key is dropped at
-//!     once; a revoked key is never trusted again;
+//!     `revoked` (§2.1) and is dropped once more than `remove_hold_down` has passed (§2.4.3); a revoked `add_pend`
+//!     key is dropped at once; a revoked key is never trusted again while it is tracked (a dropped one published
+//!     again unrevoked starts over in `add_pend`); a revoked record WITHOUT that self-signature counts as the
+//!     key's absence (a `valid` key goes `missing`, an `add_pend` one is forgotten);
 //!   * keys are identified by `(algorithm, public key)`, not by key tag (setting REVOKE changes the tag).
 //!
 //! RFC 5011 §2.4.1 sets the add hold-down to 30 days or the DNSKEY RRset's TTL if longer ("the longest of
 //! 30 days ..."): pass the larger in `Options.add_hold_down`.
+//!
+//! The boundaries follow Unbound's autotrust, the reference implementation, compared on a real-time timeline by
+//! `tools/rfc5011.zig`: a hold-down has expired when strictly more than it has elapsed, and an unsigned
+//! revocation is ignored as a record rather than read as a sighting of the key.
 
 const std = @import("std");
 const rdata = @import("rdata.zig");
@@ -30,9 +36,10 @@ pub const flag_revoke: u16 = 0x0080;
 pub const State = enum { add_pend, valid, missing, revoked };
 
 pub const Options = struct {
-    /// Seconds a new key must be seen continuously before it is trusted (RFC 5011 §2.4.1: 30 days minimum).
+    /// A new key is trusted once it has been seen continuously for more than this many seconds (RFC 5011 §2.4.1:
+    /// 30 days minimum).
     add_hold_down: u32 = 30 * 86400,
-    /// Seconds a revoked key is remembered before it is dropped (§2.4.3).
+    /// A revoked key is dropped once more than this many seconds have passed since its revocation (§2.4.3).
     remove_hold_down: u32 = 30 * 86400,
 };
 
@@ -115,13 +122,15 @@ pub const Tracker = struct {
         var i: usize = 0;
         while (i < self.keys.items.len) {
             const k = &self.keys.items[i];
+            // A revoked record without its own signature proves nothing and counts as absent (Unbound's autotrust).
             const o: ?Observed = for (observed) |c| {
+                if (c.revoked and !c.self_signed) continue;
                 if (c.algorithm == k.algorithm and std.mem.eql(u8, c.public_key, k.public_key)) break c;
             } else null;
             var drop = false;
             if (o) |seen| {
                 if (seen.revoked) {
-                    if (seen.self_signed and k.state != .revoked) {
+                    if (k.state != .revoked) {
                         if (k.state == .add_pend) {
                             drop = true;
                         } else {
@@ -130,7 +139,7 @@ pub const Tracker = struct {
                         }
                     }
                 } else switch (k.state) {
-                    .add_pend => if (elapsed(now, k.since) >= self.options.add_hold_down) {
+                    .add_pend => if (elapsed(now, k.since) > self.options.add_hold_down) {
                         k.state = .valid;
                         k.since = now;
                     },
@@ -148,7 +157,7 @@ pub const Tracker = struct {
                 },
                 .missing, .revoked => {},
             }
-            if (k.state == .revoked and elapsed(now, k.since) >= self.options.remove_hold_down) drop = true;
+            if (k.state == .revoked and elapsed(now, k.since) > self.options.remove_hold_down) drop = true;
             if (drop) {
                 self.gpa.free(k.public_key);
                 _ = self.keys.orderedRemove(i);
@@ -184,7 +193,10 @@ test "a new SEP key is trusted only after the add hold-down, seen continuously" 
     try testing.expect(!t.isTrusted(13, "new"));
     try t.observe(129 * day, &.{ key("old"), key("new") });
     try testing.expect(!t.isTrusted(13, "new"));
+    // Exactly the hold-down is not enough: the key must have been seen for MORE than it (Unbound's autotrust).
     try t.observe(130 * day, &.{ key("old"), key("new") });
+    try testing.expect(!t.isTrusted(13, "new"));
+    try t.observe(130 * day + 1, &.{ key("old"), key("new") });
     try testing.expectEqual(State.valid, t.stateOf(13, "new").?);
     try testing.expect(t.isTrusted(13, "new"));
     try testing.expectEqual(@as(usize, 2), t.trustedCount());
@@ -198,9 +210,9 @@ test "an add_pend key that disappears is forgotten and its hold-down restarts" {
     try t.observe(115 * day, &.{key("old")});
     try testing.expectEqual(@as(?State, null), t.stateOf(13, "new"));
     try t.observe(120 * day, &.{ key("old"), key("new") });
-    try t.observe(149 * day, &.{ key("old"), key("new") });
-    try testing.expect(!t.isTrusted(13, "new"));
     try t.observe(150 * day, &.{ key("old"), key("new") });
+    try testing.expect(!t.isTrusted(13, "new"));
+    try t.observe(150 * day + 1, &.{ key("old"), key("new") });
     try testing.expect(t.isTrusted(13, "new"));
 }
 
@@ -215,7 +227,7 @@ test "a valid key missing from the RRset stays trusted and is valid again when s
     try testing.expectEqual(State.valid, t.stateOf(13, "a").?);
 }
 
-test "a self-signed revocation retires the key after the remove hold-down; an unsigned one does nothing" {
+test "a self-signed revocation retires the key after the remove hold-down; an unsigned one counts as the key's absence" {
     var t = Tracker.init(testing.allocator, .{});
     defer t.deinit();
     try t.restore(13, "a", .valid, 0);
@@ -224,13 +236,17 @@ test "a self-signed revocation retires the key after the remove hold-down; an un
         .{ .algorithm = 13, .public_key = "a", .revoked = true, .self_signed = false },
         .{ .algorithm = 13, .public_key = "b", .revoked = true, .self_signed = true },
     });
-    try testing.expectEqual(State.valid, t.stateOf(13, "a").?);
+    // `a`'s revoked record is unsigned by `a`: as if `a` were not in the RRset (Unbound: MISSING, still trusted).
+    try testing.expectEqual(State.missing, t.stateOf(13, "a").?);
+    try testing.expect(t.isTrusted(13, "a"));
     try testing.expectEqual(State.revoked, t.stateOf(13, "b").?);
     try testing.expect(!t.isTrusted(13, "b"));
     // A revoked key cannot be un-revoked by a later unrevoked sighting.
     try t.observe(20 * day, &.{ key("a"), key("b") });
     try testing.expectEqual(State.revoked, t.stateOf(13, "b").?);
     try t.observe(40 * day, &.{key("a")});
+    try testing.expectEqual(State.revoked, t.stateOf(13, "b").?);
+    try t.observe(40 * day + 1, &.{key("a")});
     try testing.expectEqual(@as(?State, null), t.stateOf(13, "b"));
 }
 
@@ -271,9 +287,9 @@ test "mutation 2026-11-25: since is stamped at every transition; a valid key is 
     try testing.expect(t.isTrusted(13, "old"));
     try testing.expectEqual(State.add_pend, t.stateOf(13, "new").?);
     // add_pend -> valid stamps the promotion time.
-    try t.observe(130 * day, &.{ key("old"), key("new") });
+    try t.observe(131 * day, &.{ key("old"), key("new") });
     try testing.expectEqual(State.valid, t.stateOf(13, "new").?);
-    try testing.expectEqual(130 * day, t.find(13, "new").?.since);
+    try testing.expectEqual(131 * day, t.find(13, "new").?.since);
     // valid -> missing stamps; a missing key is trusted and counted.
     try t.observe(140 * day, &.{key("old")});
     try testing.expectEqual(State.missing, t.stateOf(13, "new").?);
@@ -312,6 +328,8 @@ test "mutation 2026-11-25: a revoked key's hold-down runs from the first revocat
     try t.observe(129 * day, &.{ revoked_a, key("b"), key("c") });
     try testing.expect(t.stateOf(13, "a") != null);
     try t.observe(130 * day, &.{ revoked_a, key("b"), key("c") });
+    try testing.expect(t.stateOf(13, "a") != null);
+    try t.observe(130 * day + 1, &.{ revoked_a, key("b"), key("c") });
     try testing.expect(t.stateOf(13, "a") == null);
     // The drop keeps the order of the others.
     try testing.expectEqual(@as(usize, 2), t.keys.items.len);
