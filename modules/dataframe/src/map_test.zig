@@ -752,6 +752,73 @@ test "map review F4: a map reached through a struct field is a map (list functio
     try testing.expectError(error.BadExpr, mutate(a, sl, .{ .map_len = .{ .x = fl } }));
 }
 
+test "map decl: concat_list of maps declares a list of maps, a list function on its element is refused like on a map" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const f = try fixture(a);
+    const parts = try a.dupe(Expr, &.{ .{ .col = "m" }, .{ .col = "m" } });
+    const g = try mutate(a, f, .{ .concat_list = parts });
+    const oc = g.columns[g.columnIndex("o").?];
+    try testing.expectEqual(ColumnType.list, oc.type);
+    try testing.expectEqual(@as(usize, 1), oc.inner.len);
+    try testing.expectEqual(ColumnType.map, oc.inner[0].type);
+    // The entries are the source map's own declaration.
+    const src = f.columns[f.columnIndex("m").?];
+    try testing.expectEqual(src.inner.len, oc.inner[0].inner.len);
+    // The element of the declared list is a map: `list.reverse` is refused on it, `map_len` is not.
+    const ox = try col(a, "o");
+    const first = try a.create(Expr);
+    first.* = .{ .list = .{ .x = ox, .op = .first } };
+    try testing.expectError(error.BadExpr, mutate(a, g, .{ .list = .{ .x = first, .op = .reverse } }));
+    _ = try mutate(a, g, .{ .map_len = .{ .x = first } });
+    // A list function on the list itself is still fine (it is a list of maps), and keeps the declaration.
+    const rev = try mutate(a, g, .{ .list = .{ .x = ox, .op = .reverse } });
+    try testing.expectEqual(ColumnType.map, rev.columns[rev.columnIndex("o").?].inner[0].type);
+    // Plain parts declare no map.
+    const k2 = try a.dupe(Expr, &.{ .{ .col = "k" }, .{ .col = "k" } });
+    const plain = try mutate(a, f, .{ .concat_list = k2 });
+    try testing.expect(plain.columns[plain.columnIndex("o").?].inner[0].type != .map);
+    // In one expression the same: the first element is a map, `list.reverse` of it is refused.
+    const cl = try a.create(Expr);
+    cl.* = .{ .concat_list = parts };
+    const first2 = try a.create(Expr);
+    first2.* = .{ .list = .{ .x = cl, .op = .first } };
+    try testing.expectError(error.BadExpr, mutate(a, f, .{ .list = .{ .x = first2, .op = .reverse } }));
+}
+
+test "map decl: struct_of with a map field declares the field as a map, the others as they are" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const f = try fixture(a);
+    const fields = try a.dupe(ex.NamedExpr, &.{ .{ .name = "k", .x = .{ .col = "k" } }, .{ .name = "m", .x = .{ .col = "m" } } });
+    const s = try ex.mutate(a, f, &.{.{ .out = "s", .expr = .{ .struct_of = fields } }});
+    const sc = s.columns[s.columnIndex("s").?];
+    try testing.expectEqual(ColumnType.@"struct", sc.type);
+    try testing.expectEqual(@as(usize, 2), sc.inner.len);
+    try testing.expectEqualStrings("k", sc.inner[0].name);
+    try testing.expectEqual(ColumnType.int, sc.inner[0].type);
+    try testing.expectEqualStrings("m", sc.inner[1].name);
+    try testing.expectEqual(ColumnType.map, sc.inner[1].type);
+    // A `list` function on the field is refused, a `map` one takes it (as with a plain map column).
+    const sx = try col(a, "s");
+    const fld = try a.create(Expr);
+    fld.* = .{ .field = .{ .x = sx, .name = "m" } };
+    try testing.expectError(error.BadExpr, mutate(a, s, .{ .list = .{ .x = fld, .op = .reverse } }));
+    const n = try mutate(a, s, .{ .map_len = .{ .x = fld } });
+    try expectInts(n, "o", &.{ 2, null, 0, 1 });
+    // The other field is still reachable by name.
+    const kf = try a.create(Expr);
+    kf.* = .{ .field = .{ .x = sx, .name = "k" } };
+    const k = try mutate(a, s, kf.*);
+    try expectInts(k, "o", &.{ 1, 2, 3, 4 });
+    // No map field: nothing is declared (read by storage, as before).
+    const plain = try a.dupe(ex.NamedExpr, &.{.{ .name = "k", .x = .{ .col = "k" } }});
+    const p = try ex.mutate(a, f, &.{.{ .out = "s", .expr = .{ .struct_of = plain } }});
+    try testing.expectEqual(@as(usize, 0), p.columns[p.columnIndex("s").?].inner.len);
+}
+
 test "map review: readJson with a width value_type stores the values as that width" {
     var ar = arena();
     defer ar.deinit();

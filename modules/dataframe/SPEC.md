@@ -1169,7 +1169,7 @@ the reason).
   kind) read an object into its entries in document order, a repeated key once with the last value (needs
   `duplicate_keys = .last`: the document-wide default refuses a repeat); CSV writes the JSON text (polars
   refuses). The display is polars' `map[str, i64]` and `{"a": 1, "b": 2}`. `concat_list` puts a map part in as ONE element
-  (polars List(Map); a null map a null element), the result's elements undeclared (lists of records). `unpivot`
+  (polars List(Map); a null map a null element); the result column declares its element as a map (with the first map part's entries), so a `list` function on `list.first` of it is refused as on a map column and an Arrow writer writes `list<map>`. A `struct_of` with a map field declares its fields (the map as `.map`, a column part as that column, any other by its storage), so `field` of it is a map and the Arrow writer writes `struct<m: map>`; a `struct_of` with no map field declares nothing, as before. `unpivot`
   of maps keeps the first one's declaration, a map with any other type melts into a list; whatever is stored
   under a `.map` declaration goes through `conform`, which nulls a cell that is no map. A map reached through a
   declared struct field is a map for the `list`/`map` functions. Not done: polars' name check on the entries
@@ -1377,7 +1377,6 @@ the end cell with 0).
 
 ## Backlog / deferred
 
-- **`struct_of` / `concat_list` declare no map inside** (O5 review, 2026-12-11): a map field of a `struct_of` result and the elements of a `concat_list` of maps are declared by their storage (lists of records), not as maps: `Shape` carries no allocator to build the declaration. Reads the same, but a later `list` function is not refused on them and a writer sees lists.
 - **NaN/null semantics to polars (owner 2026-11-29): defaults and the `nan_is_missing` options landed** (§ Reference roles). The option on the verbs W3 left landed the same day (§ Reference roles, "Added 2026-11-29"; the JSON writers, `upsample`, `toMarkdown` and `glimpse` need none, reasons there). Left: polars APIs the replay needs (a mode returning every value, polars' 1-based `cum_count`, the box-table repr); the 64 pandas-side known entries in `src/oracle_nan_test.zig` (pandas raising where the module answers null, `ewm` over a missing row, Python-repr names in pivot/dummies, …). Under `nan_is_missing` the columns a verb reads come back with a null where the input held a NaN (pandas has one missing value; the module spells it null).
 
 Open items only; everything here is LOW unless marked, and none is a known wrong answer without a refusal or a note in the sections above.

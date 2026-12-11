@@ -1262,6 +1262,14 @@ const Compiler = struct {
             .list_gather => |r| asList(try c.shape(r.x, depth + 1)),
             .list_sample => |r| asList(try c.shape(r.x, depth + 1)),
             .list_filter => |r| asList(try c.shape(r.x, depth + 1)),
+            // A list of maps (polars `List(Map)`): the element is declared as a map.
+            .concat_list => |xs| blk: {
+                for (xs) |*x| {
+                    const sh = try c.shape(x, depth + 1);
+                    if (sh.map) break :blk .{ .inner = try mapElementInner(c.a, sh), .typed = true };
+                }
+                break :blk shapeOf(c.f, e);
+            },
             else => shapeOf(c.f, e),
         };
         try c.shape_memo.put(c.a, e, s);
@@ -3482,6 +3490,56 @@ fn shapeOf(f: Frame, e: *const Expr) Shape {
     };
 }
 
+/// The one-column `inner` of a `concat_list` whose map part has shape `map_part`: the element
+/// is a map (polars `List(Map)`) declared with that part's entries.
+fn mapElementInner(a: std.mem.Allocator, map_part: Shape) Error![]const Column {
+    const el = try a.alloc(Column, 1);
+    el[0] = .{ .name = "", .type = .map, .inner = map_part.inner };
+    return el;
+}
+
+/// The inner columns of the nested result `data` of `e`, where the expression holds a map the
+/// storage alone cannot declare: a `struct_of` with a map field declares its fields (the map
+/// as `.map` with its entries, a column's own declaration, any other by its storage), a
+/// `concat_list` with a map part declares a list of maps. Anything else keeps `current`
+/// (`shapeOf`'s). Mirrors polars, whose result keeps the dtype of the inner field.
+fn mapDeclaredInner(a: std.mem.Allocator, f: Frame, e: *const Expr, data: ColumnData, current: []const Column) Error![]const Column {
+    switch (e.*) {
+        .concat_list => |xs| {
+            for (xs) |*x| {
+                const sh = shapeOf(f, x);
+                if (sh.map) return mapElementInner(a, sh);
+            }
+            return current;
+        },
+        .struct_of => |fs| {
+            if (data != .@"struct" or data.@"struct".names.len != fs.len or data.@"struct".children.len != fs.len) return current;
+            var any = false;
+            for (fs) |*nf| any = any or shapeOf(f, &nf.x).map;
+            if (!any) return current;
+            const out = try a.alloc(Column, fs.len);
+            for (out, fs, data.@"struct".names, data.@"struct".children) |*o, *nf, sn, child| {
+                if (!std.mem.eql(u8, sn, nf.name)) return current;
+                const sh = shapeOf(f, &nf.x);
+                o.* = if (sh.map)
+                    .{ .name = nf.name, .type = .map, .inner = sh.inner }
+                else if (nf.x == .col and f.columnIndex(nf.x.col) != null) blk: {
+                    var c = f.columns[f.columnIndex(nf.x.col).?];
+                    c.name = nf.name;
+                    break :blk c;
+                } else .{
+                    .name = nf.name,
+                    .type = if (sh.width != null) .array else nv.storageType(child),
+                    .inner = sh.inner,
+                    .array_width = sh.width orelse 0,
+                };
+            }
+            return out;
+        },
+        else => return current,
+    }
+}
+
 /// The declared element column of the list `e` evaluates to, when its schema says.
 fn elementColumn(f: Frame, e: *const Expr) ?Column {
     return elementOfShape(shapeOf(f, e));
@@ -4321,6 +4379,8 @@ fn mutateOne(a: std.mem.Allocator, f: Frame, as: Assign, typed: bool) Error!Fram
         const data = try a.alloc(ColumnData, width);
         for (data[0..f.columns.len], 0..) |*d, ci| d.* = f.columnAt(ci);
         data[at] = try fm.conformColumn(a, try fm.columnFromCells(a, vals), cols[at], f.len);
+        // A `struct_of` with a map field and a `concat_list` of maps declare the map inside.
+        if (as.type == null) cols[at].inner = try mapDeclaredInner(a, f, &as.expr, data[at], cols[at].inner);
         return .{ .columns = cols, .data = data, .len = f.len };
     }
     var ty: ColumnType = as.type orelse if (any_text) .text else if (any_bool) .bool else if (any_float) .float else if (any_decimal) .decimal else if (any_int) .int else .float;

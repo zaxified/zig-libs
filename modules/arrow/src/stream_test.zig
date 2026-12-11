@@ -335,6 +335,40 @@ test "map: a .map column is written as an Arrow Map (entries, keys not nullable)
     try testing.expect(ent.children[1].nullable);
 }
 
+test "map: struct_of with a map field and concat_list of maps write the map as an Arrow Map" {
+    const gpa = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const items = try mapItems(a, &.{ "a", "b", "a" }, &.{ 1, 2, 3 }, null);
+    const base: df.Frame = .{
+        .columns = &.{.{ .name = "m", .type = .map }},
+        .data = &.{.{ .list = .{ .offsets = &.{ 0, 3, 3, 3 }, .items = items, .valid = try validBits(a, 3, &.{1}) } }},
+        .len = 3,
+    };
+    const fields = try a.dupe(df.NamedExpr, &.{.{ .name = "m", .x = .{ .col = "m" } }});
+    const parts = try a.dupe(df.Expr, &.{ .{ .col = "m" }, .{ .col = "m" } });
+    const f = try df.mutate(a, base, &.{
+        .{ .out = "s", .expr = .{ .struct_of = fields } },
+        .{ .out = "l", .expr = .{ .concat_list = parts } },
+    });
+    try testing.expectEqual(df.ColumnType.map, f.columns[f.columnIndex("s").?].inner[0].type);
+    try testing.expectEqual(df.ColumnType.map, f.columns[f.columnIndex("l").?].inner[0].type);
+    const bytes = try stream.writeStream(gpa, f, .{});
+    defer gpa.free(bytes);
+    var pos: usize = 0;
+    const m = try ipc.readMessage(bytes, &pos);
+    const s = try schema.decodeSchema(a, m.msg.header.?);
+    // struct<m: map>, list<item: map>: the declared map, not lists of records.
+    try testing.expect(s.fields[1].type == .@"struct");
+    try testing.expect(s.fields[1].children[0].type == .map);
+    try testing.expect(s.fields[2].type == .list);
+    try testing.expect(s.fields[2].children[0].type == .map);
+    const back = try stream.readStream(a, bytes, .{});
+    try testing.expectEqual(df.ColumnType.map, back.columns[back.columnIndex("s").?].inner[0].type);
+    try testing.expectEqual(df.ColumnType.map, back.columns[back.columnIndex("l").?].inner[0].type);
+}
+
 test "map: a declared entries struct of other than two fields is Unsupported, with no rows too" {
     const gpa = testing.allocator;
     // No entry is ever written, so only the plan can see the shape.
