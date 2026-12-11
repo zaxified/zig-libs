@@ -6,7 +6,7 @@
 
 **Scope:** core — Apache Arrow C++ / pyarrow (apache/arrow 26.0.1; arrow-rs `arrow-ipc` 60.1.0 as the closest-shaped permissive one) (surveyed 2026-11-17)
 
-**Audit:** review 2026-11-17 · mutation 2026-12-10 (584/645, 57 eq) · src 35b743f6a9cd5d6a
+**Audit:** review 2026-11-17 · mutation 2026-12-11 (599/661, 58 eq) · src b462b84e6d174d1e
 
 **Hardening:** fuzz 2026-11-17 (ARROW_FUZZ, harness `read`: 350k seeds, clean, re-run after the review fixes; again after the metadata / projection / Decimal32-256 / RunEndEncoded / view-type wave: 200k seeds in 24 s ReleaseSafe, clean; again after Map on read and the run-end metadata fold: 200k seeds in 35 s ReleaseSafe, clean, the Map golden reached; again after dictionary replacement and nested dictionaries: 200k seeds in 28 s ReleaseSafe, clean, the nested and shared dictionary goldens and a replacement stream reached; again after LZ4_FRAME and the dictionary-before-batch rule: 200k seeds in 19 s ReleaseSafe, clean, both LZ4 goldens and lz4-written streams in the corpus, the LZ4 stream and file goldens reached; again after the LZ4 level mapping and the ZSTD declared-0 rule: 200k seeds in 20 s ReleaseSafe, clean; reach: frames, files, batches, every error kind incl. InvalidUtf8 and UnknownColumn, frames from compressed inputs, projected frames, metadata reads, frames from the custom_metadata, Decimal32, Decimal256, RunEndEncoded, BinaryView/Utf8View, ListView, Map, nested and shared dictionary goldens, a dictionary replacement stream, LZ4 stream and file goldens; resource shapes the driver cannot make are in `src/hostile_test.zig`) · panic 2026-11-21 (sweep of the IPC reader and writer, then read again from scratch the same day by a second agent that had not written it, scope `fb`, `ipc`, `schema` in full and the whole reader and the writer's size and offset arithmetic of `stream`, nothing further found: every `unreachable` / `assert` / `.?` / `@intCast` / unchecked slice on attacker bytes or a caller-supplied frame in `fb`, `ipc`, `schema`, `stream`; the reader's offsets, vtables, lengths, counts and buffer ranges were already checked before use; `fb.Builder` and `ipc.writeMessage` contract asserts are now checked panics with a message, a `pushOffset` and `writeMessage` size edge is `OutOfMemory`, two length sums saturate; no other finding) · ct n/a — parses and writes data files, holds no secret
 
@@ -422,6 +422,11 @@ reads one batch on its own.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it (schemata over `fb.zig`, `schema.zig`, `ipc.zig`, `stream.zig`; the coverage-guided
   `testing.fuzz` entry point is skipped in the mutation copy).
+- **Delta mutation 2026-12-11** (the Map write and read: the entries name, the plan's two-field and nullability
+  settings, `keysSorted`, `mapEntry` on write and after a lossy read, the `.map` tag on read): 16 mutants, 15 killed,
+  1 equivalent (`mapEntry`'s `len() == 2`: the plan refuses entries of other than two fields on write and the schema
+  check refuses them on read). Two new tests: the written schema's `keysSorted`/nullability, and a declared
+  three-field entries struct with no rows.
 - **Delta mutation 2026-12-10** (the block paths: `writeRange`, `rangeBits`, `contiguousStart`, `zeroNullSlots`,
   `textBytes`'s span, the reused batch body and the output sizing, `Reader.validity` / `raw` / `text` block copies,
   `rebaseOffsets`, `zeroUnset`, `copyAscii`, `ipc.BodyBuilder.addSlot`): 56 mutants, 48 killed, 7 equivalent (a trailing
