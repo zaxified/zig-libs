@@ -26,6 +26,7 @@ directory.
 
 ### Collection-wide notes (belong to no single module)
 
+- **`parquet` dropped from `NEW-MODULES.md` (2026-12-11), now a README non-goal:** `akeating/zig-parquet` already reads and writes Parquet in Zig (nested schemas, all standard page formats and codecs, Zig 0.17); no consumer asks for it.
 - **`dkg` is merged into [`threshold_ecdsa`](modules/threshold_ecdsa) (2026-12-07) — BREAKING for its consumers.**
   `threshold_ecdsa` is now CGGMP24 as the Rust crate cggmp24 0.7.0 builds it (its GG18/GG20 layer is
   removed, its `cggmp24` namespace is the module root), and `dkg`'s key maintenance lives there:

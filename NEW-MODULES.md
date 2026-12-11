@@ -15,10 +15,4 @@ set the parity bar), **Notes** (dependencies, open decisions, effort).
 
 ## Open
 
-### parquet — Apache Parquet over `dataframe.Frame`
-- **Origin:** named as planned in `dataframe`'s SPEC; the same consumer request asks for it
-  "later".
-- **Scope:** read and write, plain + dictionary + RLE/bit-packed encodings, Snappy/ZSTD/GZIP
-  pages, nested schemas through repetition/definition levels, statistics in the footer.
-- **Expected:** pyarrow `parquet`, polars `read_parquet`/`write_parquet`, parquet-rs.
-- **Notes:** after `arrow` (shares the type mapping). Effort XL.
+(none)
