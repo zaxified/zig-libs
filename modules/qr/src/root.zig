@@ -1368,11 +1368,20 @@ pub fn decodePart(m: *const Matrix, out: []u8) DecodeError!Part {
     return .{ .data = text, .sequence = seq, .eci = eci };
 }
 
+/// How far the sampled format information is from a legal one: the smallest
+/// Hamming distance between either 15-bit copy and any of the 32 valid format
+/// codewords (0 = a copy is exactly valid; the BCH(15,5) code corrects up to 3).
+/// A reader can use it as a referee between candidate grids, because the
+/// format field is fixed by the standard up to which of 32 values it holds.
+pub fn formatDistance(m: *const Matrix) u5 {
+    return nearestFormat(m).dist;
+}
+
 /// Both copies of the format information are read and the nearer valid codeword
 /// wins. There are only 32 legal values, so "nearest by Hamming distance" is
 /// exact rather than a heuristic, and it recovers the 3-bit errors the BCH code
 /// is specified to survive without implementing BCH decoding at all.
-fn readFormatInfo(m: *const Matrix) ?struct { ecc: Ecc, mask: u3 } {
+fn nearestFormat(m: *const Matrix) struct { dist: u5, value: u5 } {
     const side = m.size;
     var copies: [2]u32 = .{ 0, 0 };
     for (0..15) |k| {
@@ -1408,6 +1417,13 @@ fn readFormatInfo(m: *const Matrix) ?struct { ecc: Ecc, mask: u3 } {
             }
         }
     }
+    return .{ .dist = @intCast(best_dist), .value = best };
+}
+
+fn readFormatInfo(m: *const Matrix) ?struct { ecc: Ecc, mask: u3 } {
+    const near = nearestFormat(m);
+    const best_dist = near.dist;
+    const best = near.value;
     if (best_dist > 3) return null; // beyond what the code can correct
 
     const ecc: Ecc = switch (@as(u2, @intCast(best >> 3))) {
@@ -3966,4 +3982,14 @@ test "mutation 2026-11-25: a kanji structured-append chunk is limited by capacit
     try t.expectEqual(@as(usize, 1), one.len);
     const two = try encodeSequence(&ms, text[0..282], .{ .mode = .kanji, .version = 9, .ecc = .low });
     try t.expectEqual(@as(usize, 2), two.len);
+}
+
+test "formatDistance: 0 on a clean symbol, the nearer copy's distance when both are damaged" {
+    var m: Matrix = undefined;
+    try encode(&m, "HELLO", .{ .ecc = .quartile });
+    try std.testing.expectEqual(@as(u5, 0), formatDistance(&m));
+    // Copy 0 two bits off, copy 1 five bits off: the nearer copy decides.
+    flipFormat(&m, 0, 0b000_0000_0010_0001);
+    flipFormat(&m, 1, 0b100_0100_0100_0101);
+    try std.testing.expectEqual(@as(u5, 2), formatDistance(&m));
 }

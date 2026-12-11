@@ -30,7 +30,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [makiuchi-d/gozxing](https://github.com/makiuchi-d/gozxing) | Go | Apache-2.0 per its LICENSE *(API says NOASSERTION; inferred)* | 672 | pushed 2025-07-20 (no releases) | Go port of ZXing, all symbologies *(inferred)*. |
 | Zig ecosystem / `std` | Zig | — | — | — | No QR reader found: `gh search repos` for zig + "qr scanner"/"qr reader" returned nothing relevant; `std` has none. |
 
-**Where we are ahead:** the only pure-Zig QR reader found; allocation-free with one caller-owned scratch buffer (`scratchSize`), luma plus explicit `stride` so a V4L2 plane is read in place; Reed-Solomon decode is in the sibling `qr` module; a fuzzed and damage-tested pipeline; inverted (light-on-dark) and mirrored symbols through `scanAny`. **Where we are behind:** tilt: a version 6 reads to 40° about either axis like ZXing (2026-12-10), but version 1 (no alignment pattern) stops at 14–16°, version 9 at 33° about the vertical axis and version 14 not even at 8° in the in-repo render sweep (*Verification*); in the zxing-cpp differential 53 of 61 against ZXing's 57, with no curvature model, a three-pixel-per-module floor, and none of Micro QR / Model 1 / rMQR.
+**Where we are ahead:** the only pure-Zig QR reader found; allocation-free with one caller-owned scratch buffer (`scratchSize`), luma plus explicit `stride` so a V4L2 plane is read in place; Reed-Solomon decode is in the sibling `qr` module; a fuzzed and damage-tested pipeline; inverted (light-on-dark) and mirrored symbols through `scanAny`. **Where we are behind:** tilt: a version 6 reads to 40° about either axis like ZXing (2026-12-10), but version 1 (no alignment pattern) stops at 14–16°, version 9 at 33° about the vertical axis and version 14 (5 px) at 24°/29° in the in-repo render sweep (*Verification*); in the zxing-cpp differential 53 of 61 against ZXing's 57, with no curvature model, a three-pixel-per-module floor, and none of Micro QR / Model 1 / rMQR.
 
 ## Design & invariants
 
@@ -288,8 +288,8 @@ detection success.
 **Measured limits** (six pixels per module, tilt about each axis, rendered by
 `renderProjective`): version 6 reads every angle to 40° about both axes (one-degree steps from 0°, at 6 and at 4 pixels per
 module, 2026-12-10; it was 26°/30° on 2026-12-05 and 25°/15° before). Same sweep, other sizes (vertical/horizontal,
-contiguous from 0°): version 3 to 40°/41°, version 9 to 33°/39°, version 14 (5 px) to 7°/7° — it fails at 8° on both
-axes, a gap that predates this and is in the backlog — and version 19 (4 px) to 18°/20°; version 13 to 15°/20° (2026-12-05); version 1 to 14°/16° (it has no alignment
+contiguous from 0°): version 3 to 40°/41°, version 9 to 33°/39°, version 14 (5 px) to 24°/29° (2026-12-11; it was 7°/7° with a hole at 8°: both grids sampled perfect timing rows, the
+affine one won the tie and misread the format field — ties now go to the grid nearer a valid format codeword, `qr.formatDistance`) — and version 19 (4 px) to 18°/20°; version 13 to 15°/20° (2026-12-05); version 1 to 14°/16° (it has no alignment
 patterns, so nothing a projective fit could be built from). The zxing-cpp differential (`tools/README.md`, vertical axis
 only, 5° steps to 30° and then 40°) reads version 1 to 25°, version 4 to 40° and version 15 to 25°; ZXing reads all three to 40°. Curvature is not modelled:
 a version 1 reads wrapped on a cylinder 18 modules across, a version 6 to 45, a version
@@ -405,10 +405,6 @@ perspective** (2026-12-10: `v6_t40` now reads; still missed: `v1_t30`, `v1_t40`,
 
 ## Backlog / deferred
 
-- **Version 14 (73 modules, 5 px a module) fails at 8° of tilt about either axis, and reads again from 9° to 24°/29°.**
-  Found by the 2026-12-10 sweep, the same on the tree before that day's fix. Not diagnosed; the first thing to print is
-  which of the six alignment patterns `refine` keeps at 7°, 8° and 9° (version 14 is the first size whose patterns sit
-  on a 3x3 lattice, so this is where `dropOutliers` judges for real).
 - **Tilt past 33° about the vertical axis at version 9, past 20° at version 13, past 25° at version 15**
   (`tools/README.md`: `v13_t30`, `v13_t40` are a version 15). The version 6 limits (2026-12-10, closed: the lone pattern dropped as an outlier, the row-only finder
   size, the single module size in the alignment search) were each found by printing the stage; start the same way —
