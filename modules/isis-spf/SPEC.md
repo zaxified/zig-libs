@@ -49,7 +49,11 @@ ECT-ALGORITHM (00-80-C2-01 .. 00-80-C2-10), per RFC 6329: links cost their SPB-L
 or with 2^24-1 is left out (§15.1); a node's BridgeID is the Bridge Priority of its SPB Instance (MT-Capability
 #144, MT-ID 0, lowest fragment carrying one) ‖ its system-id (§11); a system without an SPB Instance takes no
 part (a local one gets an empty table); equal-cost ties go to `spf-ect.ectTree` with that algorithm's mask
-(§11-12). Old-style #2 and LAN (pseudonode) adjacencies are not used in this mode. `max_paths > 1` is refused
+(§11-12). Old-style #2 and LAN (pseudonode) adjacencies are not used in this mode. `ect_mt_id` (default 0)
+names the SPB instance's Multi-Topology (§4.1): 0 reads #22 and the MT-ID-0 MT-Capability, any other value
+#222 and the MT-Capability of that MT-ID. Stated deviations: an SPB-Metric of 0 counts as 1 (`spf-ect` weights
+are positive); several entries for one neighbour keep the lowest per direction before the ends' larger value
+(§15.1 allows one metric per link); `prefixes`/`attached_default` still select IP routes over the ECT tree. `max_paths > 1` is refused
 (`error.EctWithEcmp`), an algorithm outside the 16 is `error.UnknownEctAlgorithm`. One computation per
 algorithm; `spbfib.buildSet` turns them into one FIB per B-VID.
 

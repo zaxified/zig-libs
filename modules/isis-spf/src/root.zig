@@ -216,8 +216,8 @@ pub const Options = struct {
     ///   - a link's cost is its SPB-LINK-METRIC (sub-TLV 29 of the #22 entry, `isis.spb.SpbMetric`),
     ///     the larger of the two ends' values in both directions (§11, §15.1); an adjacency without
     ///     SPB-Metric, or with the value 2^24-1, carries no SPB traffic and is left out (§15.1);
-    ///   - a node's BridgeID is the Bridge Priority of its SPB Instance sub-TLV (MT-Capability #144,
-    ///     MT-ID 0; the lowest-numbered fragment that carries one) ‖ its system-id (§11). A system that
+    ///   - a node's BridgeID is the Bridge Priority of its SPB Instance sub-TLV (MT-Capability #144 of
+    ///     MT-ID `ect_mt_id`; the lowest-numbered fragment that carries one) ‖ its system-id (§11). A system that
     ///     advertises no SPB Instance is not an SPB bridge and takes no part; a local system without
     ///     one gets an empty table;
     ///   - equal-cost ties go to `spf-ect`'s `ectTree` under that algorithm's mask (§11-12).
@@ -225,7 +225,16 @@ pub const Options = struct {
     /// `null` (default): ordinary IS-IS SPF as described above. One table per ECT-ALGORITHM; a
     /// bridge with several B-VIDs calls this once per algorithm its ECT-VID tuples use.
     /// Needs `max_paths <= 1` (an ECT selects one path; `error.EctWithEcmp` otherwise).
+    /// Deviations, stated: an SPB-Metric of 0 counts as 1 (`spf-ect` weights are positive); several
+    /// entries for one neighbour keep the lowest per direction before the two ends' larger value is
+    /// taken (§15.1 allows one metric per link, so this only matters to a misconfigured bridge);
+    /// `prefixes`/`attached_default` still select IP routes over the ECT tree when set.
     ect_algorithm: ?u32 = null,
+    /// The SPB instance's Multi-Topology ID (RFC 6329 §4.1: SPB items are correlated by MT ID). 0 (default):
+    /// adjacencies from #22 and the SPB Instance of MT-Capability MT-ID 0. Otherwise: adjacencies from
+    /// MT IS Neighbours #222 of this MT-ID and the SPB Instance of the MT-Capability with this MT-ID.
+    /// Used only with `ect_algorithm`.
+    ect_mt_id: u12 = 0,
 };
 
 /// `computeWith` fails for these reasons only.
@@ -410,6 +419,7 @@ pub fn computeWith(
         .level2 = opts.level2,
         .attached_default = opts.attached_default,
         .ect_algorithm = opts.ect_algorithm,
+        .ect_mt_id = opts.ect_mt_id,
     });
 }
 
@@ -438,7 +448,22 @@ const InternalOptions = struct {
     level2: bool = false,
     attached_default: bool = false,
     ect_algorithm: ?u32 = null,
+    ect_mt_id: u12 = 0,
 };
+
+/// ECT mode: one SPB adjacency of `from` (an #22 or #222 entry). RFC 6329 §15.1: SPB runs on the
+/// SPB-LINK-METRIC; no sub-TLV 29, or 2^24-1, means no SPB traffic on this adjacency. Point-to-point only.
+fn addSpbAdjacency(
+    gpa: Allocator,
+    directed: *std.AutoHashMapUnmanaged([12]u8, spf.Weight),
+    from: SystemId,
+    e: isis.tlvs.ExtIsReachEntry,
+) Allocator.Error!void {
+    if (e.neighbour_id[6] != 0) return;
+    const m = isis.spb.SpbMetric.find(e.sub_tlvs) orelse return;
+    if (m.metric == isis.spb.SpbMetric.max_metric) return;
+    try addDirected(gpa, directed, from, e.neighbour_id[0..6].*, m.metric);
+}
 
 /// A system's SPB Bridge Priority and the LSP fragment it came from (the lowest wins).
 const BridgePrio = struct { frag: u8, prio: u16 };
@@ -537,12 +562,7 @@ fn computeInternal(
                 var eit = isis.tlvs.ExtIsReachIterator.init(t.value);
                 while (eit.next() catch break) |e| {
                     if (ect_mode) {
-                        // RFC 6329 §15.1: SPB runs on the SPB-LINK-METRIC; no sub-TLV 29, or
-                        // 2^24-1, means no SPB traffic on this adjacency. Point-to-point only.
-                        if (e.neighbour_id[6] != 0) continue;
-                        const m = isis.spb.SpbMetric.find(e.sub_tlvs) orelse continue;
-                        if (m.metric == isis.spb.SpbMetric.max_metric) continue;
-                        try addDirected(gpa, &directed, from, e.neighbour_id[0..6].*, m.metric);
+                        if (opts.ect_mt_id == 0) try addSpbAdjacency(gpa, &directed, from, e);
                         continue;
                     }
                     // RFC 5305 §3 max-link-metric: this direction MUST NOT be
@@ -572,10 +592,17 @@ fn computeInternal(
                     try addDirected(gpa, &directed, from, e.neighbour_id[0..6].*, e.default_metric & 0x3f);
                 }
             },
+            isis.tlvs.code.mt_is_reachability => {
+                if (!ect_mode or opts.ect_mt_id == 0) continue;
+                const mv = isis.tlvs.MtValue.split(t.value) catch continue;
+                if (mv.mt_id != opts.ect_mt_id) continue;
+                var mit = mv.isReach();
+                while (mit.next() catch break) |e| try addSpbAdjacency(gpa, &directed, from, e);
+            },
             isis.tlvs.code.mt_capability => {
                 if (!ect_mode) continue;
                 const cap = isis.spb.MtCapability.decode(t.value) catch continue;
-                if (cap.mt_id != 0) continue;
+                if (cap.mt_id != opts.ect_mt_id) continue;
                 var sit = cap.subTlvIterator();
                 while (sit.next() catch break) |s| {
                     if (s.code != isis.spb.sub.spb_instance) continue;
@@ -3488,4 +3515,67 @@ test "ECT mode: an unknown ECT-ALGORITHM and ECT with ECMP are refused" {
     // max_paths 1 (and 0, which means 1) is fine.
     var t = try computeWith(gpa, &db, fig2(1), 0, .{ .ect_algorithm = 0x0080C210, .max_paths = 1 });
     t.deinit();
+}
+
+/// `insertSpbNode` for an SPB instance in Multi-Topology `mt_id` (≠ 0): adjacencies in MT IS Neighbours
+/// #222, the SPB Instance in the MT-Capability of that MT-ID.
+fn insertSpbNodeMt(db: *lsdb.Lsdb, origin: SystemId, prio: u16, links: []const SpbLink, mt_id: u12) !void {
+    var buf: [1024]u8 = undefined;
+    var b = try isis.pdu.LspBuilder.init(&buf, .{
+        .remaining_lifetime = 1000,
+        .lsp_id = .{ origin[0], origin[1], origin[2], origin[3], origin[4], origin[5], 0, 0 },
+        .sequence_number = 1,
+        .flags = .{ .partition_repair = false, .attached = 0, .overload = false, .is_type = 1 },
+    });
+    var sub_buf: [64]u8 = undefined;
+    const inst_tlv = try isis.spb.encodeSpbInstance(.{
+        .cist_root_id = @splat(0),
+        .cist_external_root_path_cost = 0,
+        .bridge_priority = prio,
+        .spsourceid_auto = false,
+        .spsourceid = origin[5],
+        .num_trees = 0,
+        .tuple_bytes = &.{},
+    }, &.{}, &sub_buf);
+    try isis.spb.addMtCapability(&b.tlvs, isis.tlvs.code.mt_capability, false, mt_id, inst_tlv);
+    for (links) |l| {
+        var mb: [16]u8 = undefined;
+        const sub_tlvs = try isis.spb.encodeSpbMetric(.{ .metric = l.spb.?, .num_ports = 1, .port_id = 1 }, &mb);
+        try isis.tlvs.addMtIsReach(&b.tlvs, mt_id, .{ l.nbr[0], l.nbr[1], l.nbr[2], l.nbr[3], l.nbr[4], l.nbr[5], 0 }, l.isis_metric, sub_tlvs);
+    }
+    _ = try db.insert(b.finishStamped(), null, 0);
+}
+
+test "ECT mode: an SPB instance in MT-ID 5 is read from #222 and the MT-ID-5 MT-Capability, and only with ect_mt_id = 5" {
+    const gpa = testing.allocator;
+    // §11's diamond 1-{2,6}-7 in MT-ID 5; :2's priority raised, so 1..7 goes via :6.
+    var db = lsdb.Lsdb.init(gpa, cfgFor(fig2(1)));
+    defer db.deinit();
+    try insertSpbNodeMt(&db, fig2(1), 0, &.{ .{ .nbr = fig2(2), .spb = 1 }, .{ .nbr = fig2(6), .spb = 1 } }, 5);
+    try insertSpbNodeMt(&db, fig2(2), 1, &.{ .{ .nbr = fig2(1), .spb = 1 }, .{ .nbr = fig2(7), .spb = 1 } }, 5);
+    try insertSpbNodeMt(&db, fig2(6), 0, &.{ .{ .nbr = fig2(1), .spb = 1 }, .{ .nbr = fig2(7), .spb = 1 } }, 5);
+    try insertSpbNodeMt(&db, fig2(7), 0, &.{ .{ .nbr = fig2(2), .spb = 1 }, .{ .nbr = fig2(6), .spb = 1 } }, 5);
+    var t = try computeWith(gpa, &db, fig2(1), 0, .{ .ect_algorithm = 0x0080C201, .ect_mt_id = 5 });
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 4), t.routes.len);
+    try testing.expectEqual(@as(?Route, .{ .dest = fig2(7), .next_hop = fig2(6), .metric = 2 }), t.lookup(fig2(7)));
+    // MT-ID 0 (default) or another MT-ID: no SPB instance there, so no table.
+    for ([_]u12{ 0, 6 }) |mt| {
+        var none = try computeWith(gpa, &db, fig2(1), 0, .{ .ect_algorithm = 0x0080C201, .ect_mt_id = mt });
+        defer none.deinit();
+        try testing.expectEqual(@as(usize, 0), none.routes.len);
+    }
+}
+
+test "ECT mode: an SPB-Metric of 0 counts as 1 (stated deviation: spf-ect weights are positive)" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    try insertSpbNode(&db, a, 0, &.{.{ .nbr = b, .spb = 0 }}, 0);
+    try insertSpbNode(&db, b, 0, &.{.{ .nbr = a, .spb = 0 }}, 0);
+    var t = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = 0x0080C201 });
+    defer t.deinit();
+    try testing.expectEqual(@as(?Route, .{ .dest = b, .next_hop = b, .metric = 1 }), t.lookup(b));
 }

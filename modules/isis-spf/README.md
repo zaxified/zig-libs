@@ -87,7 +87,8 @@ Old-style #2 metrics use the low 6 bits of the default-metric octet.
 that ECT-ALGORITHM (RFC 6329): links cost their SPB-LINK-METRIC (sub-TLV 29, the larger end both ways; none or
 2^24-1 = no SPB link), BridgeID = the SPB Instance's Bridge Priority ‖ system-id, equal-cost ties by
 `spf-ect.ectTree` with the algorithm's mask. Systems without an SPB Instance take no part; `#2` and LAN
-adjacencies are not used. One table per algorithm — `spbfib.buildSet` makes one FIB per B-VID from them.
+adjacencies are not used; an SPB instance in another Multi-Topology is read from #222 with
+`ect_mt_id`. An SPB-Metric of 0 counts as 1. One table per algorithm — `spbfib.buildSet` makes one FIB per B-VID from them.
 RFC 6329 Figure 2 (§5, §6) is reproduced from an LSDB.
 
 ## API sketch
