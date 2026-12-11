@@ -510,6 +510,22 @@ fn lengthCodeScan(offsets: *const [24]u32, nbits: *const [24]u5, len: u32) ?LenC
 // ---------------------------------------------------------------------------
 // Prefix codes: per-symbol bit patterns, already in stream (LSB-first) order.
 
+/// The first index `>= i` where `xs` is not zero, or `xs.len`. Zero runs are
+/// passed eight elements at a time: a prefix code's counts and lengths are
+/// mostly zeros on the command alphabet (704 symbols), and the loops that
+/// stepped through them one by one were a third of building the three codes
+/// of a small `.q1` block (4 KiB: 1.29x google's time, 2026-12-11).
+inline fn nextNonZero(comptime T: type, xs: []const T, i_in: usize) usize {
+    var i = i_in;
+    if (i < xs.len and xs[i] != 0) return i;
+    while (i + 8 <= xs.len) : (i += 8) {
+        const v: @Vector(8, T) = xs[i..][0..8].*;
+        if (@reduce(.Or, v != @as(@Vector(8, T), @splat(0)))) break;
+    }
+    while (i < xs.len and xs[i] == 0) i += 1;
+    return i;
+}
+
 const Code = struct {
     bits: []u16,
     len: []u8,
@@ -588,25 +604,36 @@ fn assignLengths(
     lengths: []u8,
 ) std.mem.Allocator.Error!usize {
     @memset(lengths, 0);
-    var m: usize = 0;
-    for (counts) |c| {
-        if (c != 0) m += 1;
-    }
-    if (m <= 1) return m;
-
-    // Every alphabet but a large window's distances fits the stack.
+    // The used symbols in one pass over the counts (zero runs skipped). Every
+    // alphabet but a large window's distances fits the stack.
     var stack: [max_stack_symbols]u64 = undefined;
-    const keys = if (m <= max_stack_symbols) stack[0..m] else try gpa.alloc(u64, m);
-    defer if (m > max_stack_symbols) gpa.free(keys);
+    const big = counts.len > max_stack_symbols;
+    const keys_all = if (!big) stack[0..counts.len] else try gpa.alloc(u64, counts.len);
+    defer if (big) gpa.free(keys_all);
+    var m: usize = 0;
     {
-        var k: usize = 0;
-        for (counts, 0..) |c, s| {
-            if (c != 0) {
-                keys[k] = @as(u64, c) << 32 | s;
-                k += 1;
-            }
+        var s = nextNonZero(u32, counts, 0);
+        while (s < counts.len) : (s = nextNonZero(u32, counts, s + 1)) {
+            keys_all[m] = @as(u64, counts[s]) << 32 | s;
+            m += 1;
         }
     }
+    if (m <= 1) return m;
+    try assignLengthsKeys(gpa, keys_all[0..m], limit, lengths);
+    return m;
+}
+
+/// `assignLengths` from the used symbols' keys (`count << 32 | symbol`, at
+/// least two, in any order; sorted here) into `lengths`, which the caller
+/// has zeroed.
+fn assignLengthsKeys(
+    gpa: std.mem.Allocator,
+    keys: []u64,
+    limit: u5,
+    lengths: []u8,
+) std.mem.Allocator.Error!void {
+    const m = keys.len;
+    std.debug.assert(m >= 2);
     // Ascending by count, ties by symbol: the order a stable sort of the
     // symbols by count gives (a block sort through an index array until
     // 15 % of `.q1`'s cycles). max(count, floor) is monotone
@@ -618,15 +645,15 @@ fn assignLengths(
     var left_s: [2 * max_stack_symbols]u32 = undefined;
     var right_s: [2 * max_stack_symbols]u32 = undefined;
     var depth_s: [2 * max_stack_symbols]u8 = undefined;
-    const big = m > max_stack_symbols;
-    const wt = if (!big) wt_s[0..cap] else try gpa.alloc(u64, cap);
-    defer if (big) gpa.free(wt);
-    const left = if (!big) left_s[0..cap] else try gpa.alloc(u32, cap);
-    defer if (big) gpa.free(left);
-    const right = if (!big) right_s[0..cap] else try gpa.alloc(u32, cap);
-    defer if (big) gpa.free(right);
-    const depth = if (!big) depth_s[0..cap] else try gpa.alloc(u8, cap);
-    defer if (big) gpa.free(depth);
+    const big_m = m > max_stack_symbols;
+    const wt = if (!big_m) wt_s[0..cap] else try gpa.alloc(u64, cap);
+    defer if (big_m) gpa.free(wt);
+    const left = if (!big_m) left_s[0..cap] else try gpa.alloc(u32, cap);
+    defer if (big_m) gpa.free(left);
+    const right = if (!big_m) right_s[0..cap] else try gpa.alloc(u32, cap);
+    defer if (big_m) gpa.free(right);
+    const depth = if (!big_m) depth_s[0..cap] else try gpa.alloc(u8, cap);
+    defer if (big_m) gpa.free(depth);
 
     var floor: u64 = 1;
     while (true) : (floor *= 2) {
@@ -659,7 +686,7 @@ fn assignLengths(
         for (0..m) |j| maxd = @max(maxd, depth[j]);
         if (maxd <= limit) {
             for (keys, 0..) |k, j| lengths[@as(u32, @truncate(k))] = depth[j];
-            return m;
+            return;
         }
     }
 }
@@ -703,12 +730,17 @@ fn canonicalCode(gpa: std.mem.Allocator, lengths: []const u8) GiveUp!Code {
 
 /// `canonicalCode`'s bit patterns into `bits` (`lengths.len` of them).
 fn canonicalBits(lengths: []const u8, bits: []u16) GiveUp!void {
+    // Only the non-zero lengths are counted: zero runs are skipped (one
+    // counter for them made every increment wait on the one before).
     var count = @as([16]u32, @splat(0));
-    for (lengths) |l| {
-        if (l > 15) return error.EncoderInvariant;
-        count[l] += 1;
+    {
+        var s = nextNonZero(u8, lengths, 0);
+        while (s < lengths.len) : (s = nextNonZero(u8, lengths, s + 1)) {
+            const l = lengths[s];
+            if (l > 15) return error.EncoderInvariant;
+            count[l] += 1;
+        }
     }
-    count[0] = 0;
     var kraft: u32 = 0;
     for (count[1..], 1..) |c, l| kraft += c << @intCast(15 - l);
     if (kraft != 1 << 15) return error.EncoderInvariant;
@@ -718,15 +750,47 @@ fn canonicalBits(lengths: []const u8, bits: []u16) GiveUp!void {
         code = (code + count[l - 1]) << 1;
         next[l] = code;
     }
-    for (lengths, bits) |l, *b| {
-        if (l == 0) {
-            b.* = 0;
-            continue;
-        }
+    @memset(bits, 0);
+    var s = nextNonZero(u8, lengths, 0);
+    while (s < lengths.len) : (s = nextNonZero(u8, lengths, s + 1)) {
+        const l = lengths[s];
         const c = next[l];
         next[l] += 1;
-        b.* = @intCast(@as(u32, @bitReverse(@as(u16, @intCast(c)))) >> @intCast(16 - @as(u5, @intCast(l))));
+        bits[s] = @intCast(@as(u32, @bitReverse(@as(u16, @intCast(c)))) >> @intCast(16 - @as(u5, @intCast(l))));
     }
+}
+
+/// `canonicalCode` for `lengths` whose non-zero entries are exactly at
+/// `used` (ascending): the passes over the alphabet become passes over the
+/// used symbols.
+fn canonicalCodeUsed(gpa: std.mem.Allocator, lengths: []const u8, used: []const u16) GiveUp!Code {
+    var count = @as([16]u32, @splat(0));
+    for (used) |s| {
+        const l = lengths[s];
+        if (l == 0 or l > 15) return error.EncoderInvariant;
+        count[l] += 1;
+    }
+    var kraft: u32 = 0;
+    for (count[1..], 1..) |c, l| kraft += c << @intCast(15 - l);
+    if (kraft != 1 << 15) return error.EncoderInvariant;
+    var next: [16]u32 = undefined;
+    var code: u32 = 0;
+    for (1..16) |l| {
+        code = (code + count[l - 1]) << 1;
+        next[l] = code;
+    }
+    const bits = try gpa.alloc(u16, lengths.len);
+    errdefer gpa.free(bits);
+    @memset(bits, 0);
+    for (used) |s| {
+        const l = lengths[s];
+        const c = next[l];
+        next[l] += 1;
+        bits[s] = @intCast(@as(u32, @bitReverse(@as(u16, @intCast(c)))) >> @intCast(16 - @as(u5, @intCast(l))));
+    }
+    const len = try gpa.alloc(u8, lengths.len);
+    @memcpy(len, lengths);
+    return .{ .bits = bits, .len = len };
 }
 
 /// Pick the cheaper of the next unused leaf and the next unused internal node.
@@ -793,20 +857,17 @@ fn rleCodeLengths(
     lengths: []const u8,
     out: *std.ArrayListUnmanaged(RleItem),
 ) std.mem.Allocator.Error!void {
-    var last: usize = 0;
-    var any = false;
-    for (lengths, 0..) |l, i| {
-        if (l != 0) {
-            last = i;
-            any = true;
-        }
-    }
-    if (!any) return;
+    var last = lengths.len;
+    while (last >= 8 and std.mem.readInt(u64, lengths[last - 8 ..][0..8], .little) == 0) last -= 8;
+    while (last > 0 and lengths[last - 1] == 0) last -= 1;
+    if (last == 0) return;
+    last -= 1;
 
     var i: usize = 0;
     while (i <= last) {
         const v = lengths[i];
-        var j = i;
+        // A zero run ends at the next used symbol (`lengths[last]` is one).
+        var j = if (v == 0) nextNonZero(u8, lengths[0 .. last + 1], i) else i;
         while (j <= last and lengths[j] == v) j += 1;
         var run = j - i;
         if (v == 0) {
@@ -1050,12 +1111,24 @@ fn buildAndWriteCodeLimited(
     simple_alphabet: u32,
     limit: u5,
 ) GiveUp!Code {
+    // The used symbols, gathered once (zero runs skipped) for the Huffman
+    // build and the canonical patterns; an alphabet past the stack (a large
+    // window's distances) takes `assignLengths`' own path.
+    var used_s: [max_stack_symbols]u16 = undefined;
+    var keys_s: [max_stack_symbols]u64 = undefined;
+    const on_stack = counts.len <= max_stack_symbols;
     var used: [4]u16 = undefined;
     var m: usize = 0;
-    for (counts, 0..) |c, s| {
-        if (c == 0) continue;
-        if (m < 4) used[m] = @intCast(s);
-        m += 1;
+    {
+        var s = nextNonZero(u32, counts, 0);
+        while (s < counts.len) : (s = nextNonZero(u32, counts, s + 1)) {
+            if (m < 4) used[m] = @intCast(s);
+            if (on_stack) {
+                used_s[m] = @intCast(s);
+                keys_s[m] = @as(u64, counts[s]) << 32 | s;
+            }
+            m += 1;
+        }
     }
     if (m == 0) return error.EncoderInvariant;
 
@@ -1090,11 +1163,18 @@ fn buildAndWriteCodeLimited(
         return codeFromTable(gpa, &table, alphabet_size);
     }
 
-    const lengths = try gpa.alloc(u8, alphabet_size);
-    defer gpa.free(lengths);
-    _ = try assignLengths(gpa, counts, limit, lengths);
+    var lengths_s: [max_stack_symbols]u8 = undefined;
+    const lengths = if (on_stack and alphabet_size <= max_stack_symbols) lengths_s[0..alphabet_size] else try gpa.alloc(u8, alphabet_size);
+    defer if (lengths.ptr != &lengths_s) gpa.free(lengths);
+    if (!on_stack) {
+        _ = try assignLengths(gpa, counts, limit, lengths);
+        try writeComplexCode(gpa, w, lengths);
+        return canonicalCode(gpa, lengths);
+    }
+    @memset(lengths, 0);
+    try assignLengthsKeys(gpa, keys_s[0..m], limit, lengths);
     try writeComplexCode(gpa, w, lengths);
-    return canonicalCode(gpa, lengths);
+    return canonicalCodeUsed(gpa, lengths, used_s[0..m]);
 }
 
 // ---------------------------------------------------------------------------
