@@ -228,6 +228,7 @@ Each of these was measured when it was made; the dead ends are in *What is delib
 
 - **ChaCha20 8-block group:** the 8×8 transpose is register shuffles (`transpose8`), not scalar inserts; `noReassoc` (an empty-asm barrier, LLVM/x86 only) stops LLVM rewriting `rotl(x ^ y, 16|8)` into two `vpshufb`; `chachaCore` is inlined so its 16 vectors do not round-trip through memory; on AVX2 `fourRounds` issues one operation of all four quarter rounds, then the next (the baseline target keeps the eight separate calls).
 - **Poly1305 lane engine:** the accumulator stays in `@Vector(L, u64)` across the lane loop; the message limbs come from 64-bit words (`loadBlocks64`, which lands blocks in the order `laneBlock` maps, and the fold table follows it); `opaque64` keeps the `& 0xffffffff` mask behind an empty-asm barrier so the backend still selects `vpmuludq` instead of emulating 64×64 multiplies; the power table `r^2..r^8` is built by doubling (3 dependent multiplies, not 7), in registers, with one carry pass per product.
+- **1420/1424 B against Go x/crypto (O10, 2026-12-11):** 1.02–1.04× (the card's line; it read 1.07–1.09× on 2026-11-08, and the same host gave 1.025–1.036× on 2026-12-11 BEFORE this change, so most of that gap had already closed with the toolchain). On the x/crypto path (`bench-chachapoly -Djcc-safe -- 142`, 3–7 rounds): the 1536 B burn as it was 1.025–1.036×; the burn cut to 1 KiB (`xcrypto_burn`, what the stack probe allows with a 224–304 B margin) 1.002–1.021× and 1.013–1.026× (7 rounds); the same 1 KiB through 32-byte `vmovdqu` stores in asm instead of `rep stosb` 1.011–1.023× (7 rounds, 0.3 % from `rep stosb`: not kept); no burn at all, as a bound only, 1.002–1.020×. So the burn is about 1 % of a 1420-byte call and the rest is inside the run-to-run spread: ≤ 1.0× is not reachable through the burn. The call chain and the per-call state setup (`xcryptoState`, its `secureZero`) are each below the noise on this host. 16 KiB is at the card's figure.
 - **Dead-stack burn:** `rep stosb` on x86-64 LLVM builds, 16-byte volatile vector stores elsewhere (`burnStack`); the short AEAD has its own 1 KiB burn (`aead_short_burn`).
 
 ## The x/crypto amd64 engine
@@ -510,20 +511,7 @@ ends. A larger frame turns it red rather than printing. The margin is small on x
 
 ## Backlog / deferred
 
-- **Performance, 1420/1424 B (O10, 2026-12-11):** 1.02–1.04× Go x/crypto (the card's line; it
-  read 1.07–1.09× on 2026-11-08, and the same host gave 1.025–1.036× today BEFORE this change, so most
-  of that gap had already closed with the toolchain). Measured today on the x/crypto path
-  (`bench-chachapoly -Djcc-safe -- 142`, 3–7 rounds): the 1536 B burn as it was 1.025–1.036×; the
-  burn cut to 1 KiB (`xcrypto_burn`, what the stack probe allows with a 224–304 B margin) 1.002–1.021×
-  and 1.013–1.026× (7 rounds); the same 1 KiB through 32-byte `vmovdqu` stores in asm instead of
-  `rep stosb` 1.011–1.023× (7 rounds, 0.3 % from `rep stosb`: not kept); no burn at all, as a bound
-  only, 1.002–1.020×. So the burn is now about 1 % of a 1420-byte call and the rest is inside the
-  run-to-run spread: ≤ 1.0× is not reachable through the burn. Left: the call chain and the per-call
-  state setup (`xcryptoState`, its `secureZero`), each below the noise on this host.
-  16 KiB is at the card's figure; fewer ChaCha20 spills (about 183 `vmovdqa` per 8-block
-  core), the L = 8 Poly1305 loop's spills (16 ymm registers for 10 accumulator halves plus the
-  r/5r tables) and a carry chain split into two parallel halves (as OpenSSL's) are unmeasured
-  levers.
+- Unmeasured levers for the 1420 B row: fewer ChaCha20 spills (about 183 `vmovdqa` per 8-block core), the L = 8 Poly1305 loop's spills (16 ymm registers for 10 accumulator halves plus the r/5r tables) and a carry chain split into two parallel halves (as OpenSSL's).
 
 ## Anchoring
 

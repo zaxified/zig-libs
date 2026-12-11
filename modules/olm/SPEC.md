@@ -344,13 +344,13 @@ vodozemac).
 
 - **Export to libolm / vodozemac pickles** (the import is done, 2026-12-09). Only needed for a rollback to those libraries; vodozemac writes the libolm account layout (`to_libolm_pickle`) but no session. Size: small for the JSON form and the encrypted envelope (`pickle_env.seal` exists), medium for libolm sessions (the engine state has to be turned back into libolm's sender chain / newest-first receiver chains).
 - **libolm pickles older than account version 4 / session version 1** (libolm 2.x and the `0x80000001` session pickles) are refused with `UnsupportedVersion`, as in vodozemac. Add only if a real migration needs them.
-- Candidate sibling modules, not part of `olm`: Matrix SAS verification and the `pk`/ECIES scheme (both are in vodozemac and libolm; neither is Olm).
+- Matrix SAS verification and `pk`/ECIES key backup: planned as sibling modules `matrix-sas` / `matrix-backup` of a `matrix-*` client family (owner 2026-12-11: family approved, implementation parked behind the backlog).
 
 ### Deliberately excluded (survey 2026-12-06)
 
 - **Session config v2 / version-4 messages (full MAC):** behind vodozemac's `experimental-session-config` feature, off by default, and absent from `olm.md`; implementing it would fork the wire format from what Element and libolm speak.
 - **Low-level API:** hazmat (`next_message_key`, root-key sessions) behind `low-level-api`, off by default in the reference; no user of the standard protocol needs it.
-- **`olm_session_describe`, `olm_sha256`:** a debug string and a hash `std.crypto` already provides.
+- Decided: no `olm_session_describe` and `olm_sha256`: a debug string and a hash `std.crypto` already provides.
 
 ## Anchoring
 

@@ -1670,6 +1670,7 @@ vector; deleting the `rejectExternalCommitFraming` call from `processCommit`
 the function itself is tested directly (`group.zig`); and `parentHash`'s
 §7.9.1 wording (Part 8), which no test distinguishes.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
+- **Heap wipes before `free` (closed 2026-12-09):** the wipes found by the 2026-11-25 delta (mutants 22-24, 69, 87, 105, 108) are observed by `src/wipespy_test.zig` (`testkit.WipeSpy`, ReleaseFast/ReleaseSmall only). Deleting all seven wipes fails the tests of all seven. The `EpochTree` view is three tests (node array 22, application ratchet 23, handshake ratchet 24); deleting each wipe alone fails exactly its own test in ReleaseFast.
 
 ## Performance
 
@@ -1787,9 +1788,4 @@ Gaps that are unverified rather than unbuilt:
 
 ## Backlog / deferred
 
-- **Post-quantum cipher suites** (PQ audit 2026-12-03): ✅ 2026-12-09 all eleven — the KEM half `0x0010`-`0x0017` and the ML-DSA suites `0x0020`-`0x0022` (§ Post-quantum cipher suites, § Post-quantum signature suites; std's ML-DSA behind burn wrappers, owner 2026-12-09: no fork). Still open: (a) interop against an implementation once one ships these code points (OpenMLS #2348); (b) moving them into `suite.supported` once IANA assigns the values; (c) hedged signing through `SignWithLabel` (needs an `Io` on the signing path; deterministic today, as for every suite).
-
-- *Closed 2026-12-09:* the heap wipes before `free` (2026-11-25 delta mutants 22-24, 69, 87, 105, 108) are observed by
-  `src/wipespy_test.zig` (`testkit.WipeSpy`, ReleaseFast/ReleaseSmall only). Deleting all seven wipes fails the tests of all seven.
-  2026-12-09: the `EpochTree` view is three tests (node array 22, application ratchet 23, handshake ratchet 24); deleting
-  each wipe alone fails exactly its own test in ReleaseFast.
+- **Post-quantum cipher suites, open remainder** (PQ audit 2026-12-03; the eleven suites themselves exist since 2026-12-09, § Post-quantum cipher suites, § Post-quantum signature suites): (a) interop against an implementation once one ships these code points (OpenMLS #2348); (b) moving them into `suite.supported` once IANA assigns the values; (c) hedged signing through `SignWithLabel` (needs an `Io` on the signing path; deterministic today, as for every suite).

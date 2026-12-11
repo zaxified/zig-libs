@@ -41,7 +41,8 @@ GSSAPI and the legacy mechanisms, deliberately (below).
 The mechanisms' messages, both sides, as pure functions and small state machines: no
 I/O, no allocation in SCRAM (fixed buffers sized for SHA-512), raw messages. A protocol
 module (`smtp`, `pg`, …) does the framing, base64, mechanism choice and its own policy
-(which mechanisms it allows without TLS, whether it requires -PLUS). What a reader might
+(which mechanisms it allows without TLS, whether it requires -PLUS). Consumers beyond `smtp` and `pg`: `imap` (AUTHENTICATE),
+`ldap` (SASL bind), `mqtt` 5 enhanced authentication. What a reader might
 expect and will not find:
 
 - **GSSAPI / Kerberos** — refused here: every implementation links a system Kerberos;
@@ -200,4 +201,4 @@ See *What this module is, and what it is not*.
 
 ## Backlog / deferred
 
-- Consumers: `imap` (AUTHENTICATE), `ldap` (SASL bind), `mqtt` 5 enhanced authentication.
+None open.

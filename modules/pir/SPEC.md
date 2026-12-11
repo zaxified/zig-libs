@@ -762,7 +762,7 @@ Without them the STAT test would prove nothing about its own sensitivity.
 
 ## Backlog / deferred
 
-- *(none open)*
+None open.
 
 ### Performance note: wide word loads/stores (2026-12-05, shield, ReleaseFast)
 

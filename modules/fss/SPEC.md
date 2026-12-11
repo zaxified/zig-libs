@@ -568,7 +568,7 @@ does not observe `α` itself; for `α` the guarantee is by construction.
 
 ## Backlog / deferred
 
-- *(none open)*
+None open.
 
 ### Performance note: wide integer loads/stores (2026-12-05, shield, ReleaseFast)
 

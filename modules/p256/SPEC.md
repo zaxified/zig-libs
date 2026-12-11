@@ -124,7 +124,9 @@ over the modulus so the scalar field shares it. The Fermat inverse `a^(p−2)`
 (`Fe.invertFermat`) stays as the oracle the differential pins it to and as the
 gate-off fallback. Square roots use
 `a^((p+1)/4)` (valid because `p ≡ 3 (mod 4)`); they are only reached by
-compressed-point decoding, so they stay on the exponentiation.
+compressed-point decoding, so they stay on the exponentiation, as a branch-free addition chain
+(`Fe.sqrtCandidate`, 2026-12-11: exponent `(p+1)/4 = 2^254 − 2^222 + 2^190 + 2^94`, 31 mul + 253 sq; estimated ≈ −2 µs per
+decode, not measured). `powConst` stays as the test oracle.
 
 ## Point representation & scalar multiplication
 
@@ -368,7 +370,7 @@ the stack probes stay clean) and the dispatch (cost-only: `mulCtWindowed` gives 
 
 ## s2n-bignum on x86-64 (2026-12-09)
 
-**Why.** ECDH was the one workload behind the reference (1.054× OpenSSL 3.5.5, Backlog "ECDH lever — the uop cache"):
+**Why.** ECDH was the one workload behind the reference (1.054× OpenSSL 3.5.5, this section):
 the generated point programs are straight-line and `mulUnburned` took 97 % of its µops from the legacy decoder, where
 nistz256 calls one shared routine. s2n-bignum's x86-64 `p256_montjscalarmul` (MULX/ADX, proved in HOL Light) has
 exactly that shape: one main loop calling two local subroutines (`p256_montjadd`, `p256_montjdouble`). The source is the
@@ -507,13 +509,6 @@ formulas in nistz256's operation order, the Jacobian windowed multiply and comb)
 ## Backlog / deferred
 
 - **arm64, what is left after § s2n-bignum on aarch64 (2026-12-09):** variable-base `mul` is on s2n's `p256_montjscalarmul`. Still on the portable field on aarch64: the fixed-base comb (`combMulBase`: signing, key generation), verification (`mulDoubleBasePublic`) and the field core itself (a `umulh` product with the existing reduction, or s2n's `bignum_montmul_p256`). Source stays s2n-bignum (owner, 2026-12-04). Also open: a speed row on an arm64 machine against AWS-LC.
-- *(done 2026-12-09, § s2n-bignum on x86-64)* **ECDH lever — the uop cache.** ECDH was 1.054× OpenSSL 3.5.5 with
-  97 % of `mulUnburned`'s µops from the legacy decoder; the call-shaped s2n-bignum routine brings it to 0.95×. The
-  module's own `point_asm` programs stay for the comb, signing and verification, and for CPUs without ADX.
-- *(done 2026-12-09, § Performance)* **Fastest in the field:** AWS-LC side in `bench-p256`; fastest 1.17× (verify), P1.
-- *(done 2026-12-09, § Verify on s2n-bignum point routines)* **Verify toward AWS-LC:** 1.17× → 0.99× (verify_std 1.01×).
-- *(done 2026-12-11)* **`sqrt` addition chain** (`Fe.sqrtCandidate`, exponent `(p+1)/4 = 2^254 − 2^222 + 2^190 + 2^94`, 31 mul +
-  253 sq, branch-free) for compressed-key decoding; estimated ≈ −2 µs, not yet measured. `powConst` stays as the test oracle.
 - **Smaller levers**, each estimated: comb w = 7 (37 windows, 151 KB table) ≈ −3 µs on sign for +63 KB. std's `EcdsaP256Sha256.sign` spends ~8 µs over `ecdsaSign` in its generic nonce
   derivation and codecs, which this module cannot reach.
 ## Anchoring

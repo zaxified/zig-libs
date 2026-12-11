@@ -42,6 +42,8 @@ are wider by construction (verdict in "Parity verdicts").
 | [golang/sys](https://github.com/golang/sys) (`unix.Statfs`) | Go | BSD-3-Clause | 1.4k | push 2026-09-29 | Raw `Statfs_t` per architecture, no mount parsing; the Go-side analogue of our transcribed kernel structs. |
 | Zig `std` | Zig | MIT | — | 0.16.0 | Nothing: no `statfs`/`statvfs`, no `/proc/self/mounts` reader (`rg -in 'statfs|statvfs'` over `lib/std/os/linux.zig`, `posix.zig`, `Io/Dir.zig` hit nothing). |
 
+**`table.readTable` has no like-for-like reference** (measured 2026-12-05, not a gap to close): the Go idiom for `df`, gopsutil v4.26.11 `disk.Partitions(false)` + one `disk.Usage` per partition, selects a different set of rows — 54 on this host against this module's 63 (`df` rules: covered and duplicate mounts, `-a` pseudo filesystems), `df` itself listing 10 and `df -a` 82 — so a paired row cannot agree on its output and the table row stays informational (ours ≈ 300 µs; gopsutil ≈ 370 µs for its 54 rows). A faster mount reader in another language (Rust `procfs`, C libmount) is still not measured, hence the card's `fastest ?`.
+
 **Where we are ahead:** the only Zig implementation; no libc, no fork of `df`/`findmnt`; `statfs`/`statfs64` structs
 transcribed per architecture and live-checked through qemu-user on mips, mipsel, arm, mips64, mips64el and s390x; `f_bfree` vs `f_bavail` kept apart on purpose; octal-escaped
 mount paths decoded; parsers are pure and fuzzed; reading is as fast as moby's (0.93–0.98×). **Where we are behind:**
@@ -401,4 +403,4 @@ reads of the host; GNU `df`, namespaces and Go are needed only by the by-hand in
 
 ## Backlog / deferred
 
-- **`table.readTable` has no like-for-like reference** (measured 2026-12-05, not a gap to close): the Go idiom for `df`, gopsutil v4.26.11 `disk.Partitions(false)` + one `disk.Usage` per partition, selects a different set of rows — 54 on this host against this module's 63 (`df` rules: covered and duplicate mounts, `-a` pseudo filesystems), `df` itself listing 10 and `df -a` 82 — so a paired row cannot agree on its output and the table row stays informational (ours ≈ 300 µs; gopsutil ≈ 370 µs for its 54 rows). A faster mount reader in another language (Rust `procfs`, C libmount) is still not measured, hence the card's `fastest ?`.
+None open.

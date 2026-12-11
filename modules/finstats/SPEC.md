@@ -310,7 +310,7 @@ function: it computes win rate, payoff, profit factor, Kelly and tail ratio) and
 
 ## Backlog / deferred
 
-- (none)
+None open.
 
 ## Anchoring
 

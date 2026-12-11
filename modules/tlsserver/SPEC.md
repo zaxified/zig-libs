@@ -61,7 +61,7 @@ result with a fix found by it.
 A TLS 1.3 (RFC 8446) server for the collection, built as a buffer-driven (sans-I/O) core with
 a blocking wrapper on top, on the `tls13` handshake building blocks (key schedule,
 CertificateVerify, key exchange, transcript) and the collection's AEADs (`aesgcm`,
-`chachapoly`). It is built to replace the web-server consumer's fork of a third-party TLS server.
+`chachapoly`). It is built to replace the web-server consumer's fork of a third-party TLS server; the consumer switched to this module on 2026-10-22, after the tlsfuzzer comparison and its own before/after lanes, and deleted the fork (the differential run against the fork, M3, closed 2026-12-05).
 
 **What it does:** `Server`, a sans-I/O full handshake — ClientHello → ServerHello, compatibility CCS,
 EncryptedExtensions, Certificate, CertificateVerify, Finished → the client's Finished — then
@@ -1012,8 +1012,7 @@ records (the per-record 4 KiB burn).
 
 ## Backlog / deferred
 
-- None open. (M3, the differential run against the fork, closed 2026-12-05: the web-server consumer switched to this
-  module on 2026-10-22 after the tlsfuzzer comparison above and its own before/after lanes, and deleted the fork.)
+None open.
 
 ## Open
 

@@ -254,10 +254,8 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
 
 ## Backlog / deferred
 
-- **KEM-only PQNoise patterns** (`Noise_pqXX_MLKEM768_…`, Clatter / go-clatter naming) if a consumer or a
-  specification asks; the HFS hybrid covers the deployed use (libp2p).
-
-- *(done 2026-12-09, see § Hybrid forward secrecy)* **Post-quantum handshake** (PQ audit 2026-12-03): the `hfs` modifier with ML-KEM, anchored on the libp2p PQ Noise vectors.
+- Decided: KEM-only PQNoise patterns (`Noise_pqXX_MLKEM768_…`, Clatter / go-clatter naming) are built only on a consumer's or a
+  specification's request; the HFS hybrid covers the deployed use (libp2p).
 
 ## Anchoring
 
