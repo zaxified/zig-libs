@@ -321,6 +321,31 @@ test "map: a .map column is written as an Arrow Map (entries, keys not nullable)
     const file = try stream.writeFile(gpa, f, .{});
     defer gpa.free(file);
     try expectSameFrame(back, try stream.readFile(a, file, .{}));
+    // The schema as written: `keysSorted` false (nothing here sorts the keys), the entries
+    // and the key not nullable, the value nullable.
+    var pos: usize = 0;
+    const m = try ipc.readMessage(bytes, &pos);
+    const s = try schema.decodeSchema(a, m.msg.header.?);
+    try testing.expect(s.fields[0].type == .map);
+    try testing.expectEqual(false, s.fields[0].type.map);
+    try testing.expect(s.fields[0].nullable);
+    const ent = s.fields[0].children[0];
+    try testing.expect(!ent.nullable);
+    try testing.expect(!ent.children[0].nullable);
+    try testing.expect(ent.children[1].nullable);
+}
+
+test "map: a declared entries struct of other than two fields is Unsupported, with no rows too" {
+    const gpa = testing.allocator;
+    // No entry is ever written, so only the plan can see the shape.
+    const three = [_]df.Column{ .{ .name = "k", .type = .text }, .{ .name = "v", .type = .int }, .{ .name = "w", .type = .int } };
+    const entries = [_]df.Column{.{ .name = "entries", .type = .@"struct", .inner = &three }};
+    const f: df.Frame = .{
+        .columns = &.{.{ .name = "m", .type = .map, .inner = &entries }},
+        .data = &.{.nulls},
+        .len = 2,
+    };
+    try testing.expectError(error.Unsupported, stream.writeStream(gpa, f, .{}));
 }
 
 // ── hand-assembled streams ──────────────────────────────────────────────────
