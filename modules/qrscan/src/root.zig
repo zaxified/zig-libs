@@ -1899,6 +1899,7 @@ fn isDarkAt(b: *const Bitmap, x: i32, y: i32, axis: Axis, at: i32) bool {
 fn sampleBestDimension(b: *const Bitmap, c: Corners) Error!struct { found: Found, score: f32 } {
     var best: ?Found = null;
     var best_score: f32 = -1;
+    var best_fmt: u5 = 31;
 
     // Nearest first, so an exact tie keeps the measured dimension.
     for ([_]i32{ 0, -4, 4, -8, 8 }) |delta| {
@@ -1924,12 +1925,25 @@ fn sampleBestDimension(b: *const Bitmap, c: Corners) Error!struct { found: Found
         // timing patterns are a coarse referee — 40-odd modules at version 7.
         // When the evidence does not distinguish the two models, the simpler
         // one is the answer.
+        //
+        // A tie on the timing patterns is broken by the format information,
+        // the other field whose content the standard fixes (one of 32 BCH
+        // codewords): the grid whose sample lies nearer a valid codeword wins.
+        // Measured 2026-12-11: a version 14 tilted 8 degrees samples perfect
+        // timing rows under BOTH grids — the rows run along the edges, where
+        // the affine error is smallest — while the affine grid misreads 171
+        // modules, ten of them format bits, and the projective grid none. The
+        // timing tie handed it to the affine grid and the read failed with a
+        // format error; at 9 degrees the affine timing dropped to 0.94 and the
+        // projective grid won on timing alone.
         for ([_]?Grid{ grids.affine, grids.projective }) |maybe_grid| {
             const g = maybe_grid orelse continue;
             const got = sample(b, candidate, g) catch continue;
             const score = timingScore(&got.matrix);
-            if (score > best_score) {
+            const fmt_dist = qr.formatDistance(&got.matrix);
+            if (score > best_score or (score == best_score and fmt_dist < best_fmt)) {
                 best_score = score;
+                best_fmt = fmt_dist;
                 best = got;
             }
         }
@@ -4512,5 +4526,65 @@ test "a symbol tilted about the horizontal axis reads well past 25 degrees" {
         const found = try scan(img, &scratch);
         var fm = found.matrix;
         try std.testing.expectEqualStrings(text, try qr.decode(&fm, &out));
+    }
+}
+
+test "a version 14 tilted 8 degrees: both grids tie on timing, and the format field picks the projective one" {
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "probe", .{ .ecc = .quartile, .version = 14 });
+    var pixels: [900 * 900]u8 = undefined;
+    var scratch: [scratchSize(900, 900)]u8 = undefined;
+    var side: u32 = 0;
+    const img = renderProjective(&m, 5, 8, true, &pixels, &side);
+    var ws = Workspace.carve(img, &scratch);
+    binarize(img, &ws.bits, ws.means);
+    const bits = &ws.bits;
+    var finders: [max_candidates]Finder = undefined;
+    var c = orient(locateFinders(bits, &finders, true, ws.runs)) orelse return error.NoCorners;
+    c.dimension = m.size;
+    const grids = refine(bits, c, gridFromCorners(c));
+    const affine = try sample(bits, c, grids.affine);
+    const proj = try sample(bits, c, grids.projective orelse return error.NoProjectiveGrid);
+    // The timing rows run along the edges, where the affine error is smallest: no verdict there.
+    try t.expectEqual(@as(f32, 1.0), timingScore(&affine.matrix));
+    try t.expectEqual(@as(f32, 1.0), timingScore(&proj.matrix));
+    // The format field is: the affine sample is beyond what BCH(15,5) corrects, the projective one exact.
+    try t.expect(qr.formatDistance(&affine.matrix) > 3);
+    try t.expectEqual(@as(u5, 0), qr.formatDistance(&proj.matrix));
+    // And the scan takes the projective grid: every module right.
+    const found = try scan(img, &scratch);
+    try t.expectEqual(m.size, found.matrix.size);
+    var wrong: u32 = 0;
+    for (0..m.size) |y| for (0..m.size) |x| {
+        if (m.isDark(@intCast(x), @intCast(y)) != found.matrix.isDark(@intCast(x), @intCast(y))) wrong += 1;
+    };
+    try t.expectEqual(@as(u32, 0), wrong);
+}
+
+test "a version 14 at 5 pixels a module reads at every degree from 0 to 20 about both axes" {
+    const t = std.testing;
+    var pixels: [900 * 900]u8 = undefined;
+    var scratch: [scratchSize(900, 900)]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var m: qr.Matrix = undefined;
+    const text = "version fourteen, the first size with a 3x3 lattice of alignment patterns";
+    try qr.encode(&m, text, .{ .ecc = .quartile, .version = 14 });
+    for ([_]bool{ true, false }) |vertical_axis| {
+        var deg: f32 = 0;
+        while (deg <= 20) : (deg += 1) {
+            var side: u32 = 0;
+            const img = renderProjective(&m, 5, deg, vertical_axis, &pixels, &side);
+            const found = scan(img, &scratch) catch |e| {
+                std.debug.print("v14 tilt {d} deg, vertical={}: scan {s}\n", .{ deg, vertical_axis, @errorName(e) });
+                return e;
+            };
+            var fm = found.matrix;
+            const got = qr.decode(&fm, &out) catch |e| {
+                std.debug.print("v14 tilt {d} deg, vertical={}: decode {s}\n", .{ deg, vertical_axis, @errorName(e) });
+                return e;
+            };
+            try t.expectEqualStrings(text, got);
+        }
     }
 }
