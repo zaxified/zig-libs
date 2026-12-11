@@ -12,13 +12,30 @@
 //! One op = one CRC of a 64 B / 1 KiB / 64 KiB / 1 MiB slice of the same
 //! random buffer (`.zig-cache/bench-crc32c/data.bin`, fixed seed). Both sides
 //! double the batch until it takes over 100 ms and keep the best of five, and
-//! report the CRC itself, which must agree. google/crc32c (the other reference
-//! in the survey) is not measured here, so the fastest stays unrecorded.
+//! report the CRC itself, which must agree. The field, through
+//! `tools/c_bench/foreign_bench.c` (built with `zig cc -O3 -march=native`):
+//! - google/crc32c 1.1.2 (`crc32c_value`), when `GOOGLE_CRC32C_SO` names a shared
+//!   library built from the 1.1.2 tag (or the default below exists). Recipe, from
+//!   the repository root:
+//!     git clone --depth 1 --branch 1.1.2 https://github.com/google/crc32c \
+//!       .zig-cache/foreign/google-crc32c
+//!     cd .zig-cache/foreign/google-crc32c && mkdir -p gen/crc32c
+//!     # gen/crc32c/crc32c_config.h: crc32c_config.h.in with HAVE_SSE42,
+//!     # HAVE_BUILTIN_PREFETCH, HAVE_MM_PREFETCH = 1, every other switch 0
+//!     zig c++ -O3 -march=native -shared -fPIC -Iinclude -Igen -o libcrc32c.so \
+//!       src/crc32c.cc src/crc32c_portable.cc src/crc32c_sse42.cc
+//! - Abseil's CRC-32C engine (`absl::ComputeCrc32c`, the successor of
+//!   google/crc32c) from the system `libabsl_crc32c` (`ABSL_CRC32C_SO` /
+//!   `ABSL_CRC32C_SYM` override the Debian path and mangled name). Debian builds
+//!   it for baseline x86-64, so it runs the portable table there (about 2 GB/s),
+//!   not its `crc32q` + PCLMULQDQ path: printed, never the fastest.
 
 const std = @import("std");
 const crc32c = @import("crc32c");
+const benchkit = @import("benchkit");
 
 const work_dir = ".zig-cache/bench-crc32c";
+const default_google = ".zig-cache/foreign/google-crc32c/libcrc32c.so";
 const names = [_][]const u8{ "crc_64", "crc_1k", "crc_64k", "crc_1m" };
 const sizes = [_]usize{ 64, 1024, 65536, 1 << 20 };
 
@@ -90,22 +107,45 @@ pub fn main(init: std.process.Init) !u8 {
     std.debug.print("bench-crc32c: Go hash/crc32 Castagnoli ...\n", .{});
     const go = foreign(arena, io, &env, &.{ "go", "run", ".", abs }, "modules/crc32c/tools/go_bench") catch return 1;
 
+    const cexe = benchkit.buildForeign(arena, io, "bench-crc32c", &.{ "zig", "cc" }, abs, "modules/crc32c/tools/c_bench/foreign_bench.c", &.{}) catch return 1;
+    std.debug.print("bench-crc32c: Abseil crc32c (system library) ...\n", .{});
+    const absl = foreign(arena, io, &env, &.{ cexe, abs, "absl" }, null) catch return 1;
+    if (env.get("GOOGLE_CRC32C_SO") == null) {
+        if (cwd.access(io, default_google, .{})) |_| {
+            try env.put("GOOGLE_CRC32C_SO", try cwd.realPathFileAlloc(io, default_google, arena));
+        } else |_| {}
+    }
+    const google: ?std.StringHashMapUnmanaged(Row) = if (env.get("GOOGLE_CRC32C_SO") != null) blk: {
+        std.debug.print("bench-crc32c: google/crc32c ...\n", .{});
+        break :blk foreign(arena, io, &env, &.{ cexe, abs, "google" }, null) catch return 1;
+    } else blk: {
+        std.debug.print("bench-crc32c: google/crc32c not built (GOOGLE_CRC32C_SO unset): fastest = Go only\n", .{});
+        break :blk null;
+    };
+
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const w = &stdout.interface;
-    try w.print("{s:<8} {s:>12} {s:>12} {s:>8}  crc\n", .{ "workload", "ours ns/op", "go ns/op", "ours/go" });
+    try w.print("{s:<8} {s:>12} {s:>12} {s:>12} {s:>12} {s:>8} {s:>8}  crc\n", .{ "workload", "ours ns/op", "go ns/op", "google ns/op", "absl ns/op", "ours/go", "/fast" });
     var worst: f64 = 0;
     var best: f64 = std.math.inf(f64);
+    var fworst: f64 = 0;
+    var fbest: f64 = std.math.inf(f64);
     var mismatch = false;
     for (names, sizes) |name, size| {
         const ours = timeIt(io, data[0..size]);
         const g = go.get(name) orelse return error.MissingRow;
+        const a = absl.get(name) orelse return error.MissingRow;
         const r = ours.ns / g.ns;
+        const gg: ?Row = if (google) |m| m.get(name) orelse return error.MissingRow else null;
+        const fr = ours.ns / @min(g.ns, if (gg) |x| x.ns else g.ns);
         worst = @max(worst, r);
         best = @min(best, r);
-        const same = ours.count == g.count;
+        fworst = @max(fworst, fr);
+        fbest = @min(fbest, fr);
+        const same = ours.count == g.count and ours.count == a.count and (gg == null or ours.count == gg.?.count);
         if (!same) mismatch = true;
-        try w.print("{s:<8} {d:>12.1} {d:>12.1} {d:>8.2}  {x:0>8}{s}\n", .{ name, ours.ns, g.ns, r, ours.count, if (same) "" else " ≠" });
+        try w.print("{s:<8} {d:>12.1} {d:>12.1} {d:>12.1} {d:>12.1} {d:>8.2} {d:>8.2}  {x:0>8}{s}\n", .{ name, ours.ns, g.ns, if (gg) |x| x.ns else 0, a.ns, r, fr, ours.count, if (same) "" else " ≠" });
         try w.flush();
     }
     if (mismatch) {
@@ -113,8 +153,8 @@ pub fn main(init: std.process.Init) !u8 {
         try w.flush();
         return 1;
     }
-    try w.print("\nworst ours/go = {d:.2} (best {d:.2})\n", .{ worst, best });
-    try w.print("card: **Performance:** ref {d:.2}–{d:.2}× Go hash/crc32 Castagnoli · fastest ? (measured <today>)\n", .{ best, worst });
+    try w.print("\nworst ours/go = {d:.2} (best {d:.2}); worst ours/fastest = {d:.2} (best {d:.2})\n", .{ worst, best, fworst, fbest });
+    try w.print("card: **Performance:** ref {d:.2}–{d:.2}× Go hash/crc32 Castagnoli · fastest {d:.2}–{d:.2}× (faster of Go and google/crc32c 1.1.2, per row) (measured <today>)\n", .{ best, worst, fbest, fworst });
     try w.flush();
     return 0;
 }

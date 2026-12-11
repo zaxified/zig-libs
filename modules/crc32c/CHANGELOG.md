@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-11** — **Changed (performance):** on x86-64 (LLVM builds) with PCLMULQDQ, inputs of 14 KiB and more run three `crc32q` chains over 2 KiB blocks and, in the same asm loop, fold an 8 KiB block with `pclmulqdq`; the parts join through the shift tables. bench-crc32c: 0.62–0.91× Go `hash/crc32`, 0.71–1.00× the faster of Go and google/crc32c 1.1.2 (new column, library built from source, path in `GOOGLE_CRC32C_SO`; the bench also prints Abseil when given). Same results: new test against the three-stream path and the table over 1–3 spans and odd offsets, `CRC32C_FUZZ=200000` ReleaseSafe clean, baseline `-Dcpu=x86_64` build green.
+
 - **2026-10-20** — **Changed (performance):** on x86-64 with LLVM the three-stream SSE4.2 loop is one inline-asm block behind `.p2align 5` (end-of-block bases, negative index, `add`+`jnz`), so Intel's JCC-erratum microcode no longer turns it into a code-layout lottery: bench-crc32c 0.45–1.38× → 0.38–0.98× Go `hash/crc32`. Same results (every-length test against std and the table path, `CRC32C_FUZZ=20000` ReleaseSafe clean); the self-hosted backend keeps the plain loop.
 
 - **2026-10-19** — **NO CONSUMER-VISIBLE CHANGE:** the ARMv8 run-time detection reads `std.elf.AT.HWCAP` (Zig 0.17 made `std.elf.AT` a per-OS namespace; `AT_HWCAP` is gone). Cross-built and run for aarch64-linux-musl under qemu.

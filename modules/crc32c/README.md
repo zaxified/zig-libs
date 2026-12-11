@@ -52,6 +52,13 @@ GB/s, best of 5, ReleaseFast, one core of the development notebook
 
 A build for baseline x86-64 measured the same within noise (6.7–20.0).
 
+Since 2026-12-11, on a CPU with PCLMULQDQ, inputs of 14 KiB and more fold a
+quarter of each block with carry-less multiplies beside the three `crc32q`
+chains. Against Go `hash/crc32` and google/crc32c 1.1.2 (`zig build
+bench-crc32c`, time ratio, lower is faster): 0.62–0.91× Go, and 0.71–1.00×
+the faster of the two per row (64 B 0.91, 1 KiB 1.00, 64 KiB 0.83, 1 MiB
+0.71–0.75).
+
 Provenance: original work of the zig-libs authors (MIT). The polynomial and
 check values are public (RFC 3720, the reveng CRC catalogue); the
 three-stream split and the GF(2) multiply follow published descriptions

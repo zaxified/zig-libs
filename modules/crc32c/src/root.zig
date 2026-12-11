@@ -14,7 +14,8 @@
 //! - **x86-64 SSE4.2** `crc32` instruction, three streams interleaved over
 //!   8 KiB and 256-byte blocks and joined by precomputed shift tables
 //!   (the construction of Intel's "Fast CRC Computation for iSCSI Polynomial
-//!   Using CRC32 Instruction", 2011);
+//!   Using CRC32 Instruction", 2011); with PCLMULQDQ, inputs of 14 KiB and
+//!   more also fold a fourth block with carry-less multiplies in parallel;
 //! - **ARMv8** `crc32cx`, the same three-stream construction;
 //! - **slicing-by-8** tables, eight bytes per step, anywhere else.
 //!
@@ -32,13 +33,13 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const meta = .{
-    .doc = "CRC-32C (Castagnoli) — SSE4.2 and ARMv8 CRC instructions picked at run time (three interleaved streams), slicing-by-8 fallback; streaming, extend, combine.",
+    .doc = "CRC-32C (Castagnoli) — SSE4.2 and ARMv8 CRC instructions picked at run time (three interleaved streams, plus PCLMULQDQ folding on long x86-64 inputs), slicing-by-8 fallback; streaming, extend, combine.",
     .platform_note = "any (x86-64 SSE4.2 / arm64 CRC asm + portable fallback)",
     .targets = .{.linux64},
     .platform = .any,
     .role = .util,
     .concurrency = .reentrant,
-    .model_after = "Go hash/crc32 (Castagnoli, SSE4.2 three-way) / zlib crc32_combine; Intel iSCSI CRC32 white paper",
+    .model_after = "Go hash/crc32 (Castagnoli, SSE4.2 three-way) / zlib crc32_combine; Intel iSCSI CRC32 white paper; Intel PCLMULQDQ CRC folding white paper",
     .deps = .{},
 };
 
@@ -178,7 +179,7 @@ fn hwcapCrc32() bool {
 fn raw(b: Backend, reg: u32, bytes: []const u8) u32 {
     return switch (b) {
         .table => tableUpdate(reg, bytes),
-        .sse42 => if (sse42_emittable) threeWay(X86, reg, bytes) else unreachable,
+        .sse42 => if (sse42_emittable) sse42(reg, bytes) else unreachable,
         .armv8 => if (builtin.cpu.arch == .aarch64) threeWay(Arm, reg, bytes) else unreachable,
     };
 }
@@ -393,6 +394,189 @@ fn threeWay(comptime Isa: type, reg: u32, bytes: []const u8) u32 {
     // The last few bytes by table: the byte-wide instruction is the one the
     // self-hosted x86 backend's assembler cannot encode (Zig 0.16, Debug).
     return tableUpdate(@truncate(tail), p);
+}
+
+// ── crc32q streams + PCLMULQDQ folding, side by side ─────────────────────────
+//
+// `crc32q` runs on one port at one instruction (8 bytes) a cycle, which three
+// streams already reach; carry-less multiplication runs on another. So past
+// `hybrid_span` bytes, each iteration of one asm loop feeds the three `crc32q`
+// streams 16 bytes each (blocks A, B, C of `hybrid_n` bytes) and folds 64 bytes
+// of a fourth block D (`hybrid_m` = 4 x `hybrid_n` bytes) into four 128-bit
+// accumulators (the Intel "Fast CRC Computation Using PCLMULQDQ" fold, as
+// Abseil's and Chromium's CRC-32C do), D's register starting at 0.
+//
+// The fold, reflected CRC-32C, for a 128-bit value X = (lo, hi) followed by d
+// bytes: clmul(lo, x^(8d+31) mod P) ^ clmul(hi, x^(8d-33) mod P) is a 128-bit Y
+// with crc(Y) = crc(X ‖ 0^d) (register update from 0; the exponents checked by
+// brute force against the bytewise CRC, 2026-12-11). So D's register is the
+// four accumulators folded onto the last one, then two `crc32q` over its two
+// halves; A..D are joined by the same shift maps as `threeWay`.
+
+const hybrid_n = 2048;
+const hybrid_m = 4 * hybrid_n;
+const hybrid_span = 3 * hybrid_n + hybrid_m;
+const shift_hn = shiftTables(hybrid_n);
+comptime {
+    std.debug.assert(hybrid_m == long_block); // D's shift map is `shift_long`
+}
+
+/// x^e mod P, reflected (x⁰ is the top bit).
+fn xPowBits(comptime e: u64) u32 {
+    @setEvalBranchQuota(100_000);
+    var p: u32 = 1 << 31;
+    var k: usize = 0;
+    var rest = e;
+    while (rest != 0) : (rest >>= 1) {
+        if (rest & 1 != 0) p = multModP(x2n[k], p);
+        k += 1;
+    }
+    return p;
+}
+
+/// The fold constants for a distance of `d` bytes: (low qword, high qword).
+fn foldK(comptime d: u64) @Vector(2, u64) {
+    return .{ xPowBits(8 * d + 31), xPowBits(8 * d - 33) };
+}
+
+/// CPUID.01H:ECX.PCLMULQDQ[bit 1], or a target that guarantees it.
+fn hasPclmul() bool {
+    if (comptime builtin.cpu.arch != .x86_64) return false;
+    if (comptime std.Target.x86.featureSetHas(builtin.cpu.features, .pclmul)) return true;
+    const cached = pclmul_detected.load(.monotonic);
+    if (cached != 0) return cached == 2;
+    var eax: u32 = undefined;
+    var ebx: u32 = undefined;
+    var ecx: u32 = undefined;
+    var edx: u32 = undefined;
+    asm volatile ("cpuid"
+        : [_] "={eax}" (eax),
+          [_] "={ebx}" (ebx),
+          [_] "={ecx}" (ecx),
+          [_] "={edx}" (edx),
+        : [_] "{eax}" (@as(u32, 1)),
+          [_] "{ecx}" (@as(u32, 0)),
+    );
+    const has = (ecx >> 1) & 1 == 1;
+    pclmul_detected.store(if (has) 2 else 1, .monotonic);
+    return has;
+}
+var pclmul_detected: std.atomic.Value(u8) = .init(0);
+
+/// Test-only: route `.sse42` around the hybrid (to compare the two paths).
+var test_no_hybrid: if (builtin.is_test) bool else void = if (builtin.is_test) false else {};
+
+/// The hybrid runs only through LLVM (the asm below), on a CPU with PCLMULQDQ.
+const hybrid_emittable = builtin.cpu.arch == .x86_64 and builtin.zig_backend == .stage2_llvm;
+
+fn sse42(reg: u32, bytes: []const u8) u32 {
+    var c = reg;
+    var p = bytes;
+    if (comptime hybrid_emittable) {
+        if (p.len >= hybrid_span and !(builtin.is_test and test_no_hybrid) and hasPclmul()) {
+            while (p.len >= hybrid_span) : (p = p[hybrid_span..]) c = hybridBlock(c, p.ptr);
+        }
+    }
+    return threeWay(X86, c, p);
+}
+
+fn clmulLo(a: @Vector(2, u64), k: @Vector(2, u64)) @Vector(2, u64) {
+    return asm ("pclmulqdq $0x00, %[k], %[a]"
+        : [a] "=x" (-> @Vector(2, u64)),
+        : [_] "0" (a),
+          [k] "x" (k),
+    );
+}
+
+fn clmulHi(a: @Vector(2, u64), k: @Vector(2, u64)) @Vector(2, u64) {
+    return asm ("pclmulqdq $0x11, %[k], %[a]"
+        : [a] "=x" (-> @Vector(2, u64)),
+        : [_] "0" (a),
+          [k] "x" (k),
+    );
+}
+
+fn fold(x: @Vector(2, u64), comptime d: u64) @Vector(2, u64) {
+    const k = comptime foldK(d);
+    return clmulLo(x, k) ^ clmulHi(x, k);
+}
+
+/// One `hybrid_span` block at `p`, from register `reg`: A, B, C by `crc32q`,
+/// D folded, in one loop of `hybrid_n / 16` iterations.
+fn hybridBlock(reg: u32, p: [*]const u8) u32 {
+    var a: u64 = reg;
+    var b: u64 = 0;
+    var d: u64 = 0;
+    var x0: @Vector(2, u64) = @splat(0);
+    var x1: @Vector(2, u64) = @splat(0);
+    var x2: @Vector(2, u64) = @splat(0);
+    var x3: @Vector(2, u64) = @splat(0);
+    var i: isize = -@as(isize, hybrid_n);
+    var v: [*]const u8 = undefined;
+    const k64 = comptime foldK(64);
+    // `v` is an early-clobber output set from `e2` inside: as a "+r" operand
+    // starting at p + 3n it was given the SAME register as the input `e2`
+    // (equal values, ReleaseFast), which the loop then advanced (2026-12-11).
+    // Each accumulator: X = fold64(X) ^ next 16 bytes of D (fold of 0 is 0, so
+    // the first pass just loads). `.p2align 5` and the `add`+`jnz` pair as in
+    // `X86.block3` (the JCC erratum).
+    asm volatile (
+        \\ mov %[e2], %[v]
+        \\ .p2align 5
+        \\ 1:
+        \\ crc32q (%[e0],%[i]), %[a]
+        \\ movdqa %[x0], %%xmm8
+        \\ pclmulqdq $0x00, %[k], %[x0]
+        \\ crc32q (%[e1],%[i]), %[b]
+        \\ pclmulqdq $0x11, %[k], %%xmm8
+        \\ movdqa %[x1], %%xmm9
+        \\ crc32q (%[e2],%[i]), %[d]
+        \\ pclmulqdq $0x00, %[k], %[x1]
+        \\ pclmulqdq $0x11, %[k], %%xmm9
+        \\ crc32q 8(%[e0],%[i]), %[a]
+        \\ movdqa %[x2], %%xmm10
+        \\ pclmulqdq $0x00, %[k], %[x2]
+        \\ crc32q 8(%[e1],%[i]), %[b]
+        \\ pclmulqdq $0x11, %[k], %%xmm10
+        \\ movdqa %[x3], %%xmm11
+        \\ crc32q 8(%[e2],%[i]), %[d]
+        \\ pclmulqdq $0x00, %[k], %[x3]
+        \\ pclmulqdq $0x11, %[k], %%xmm11
+        \\ movdqu (%[v]), %%xmm12
+        \\ movdqu 16(%[v]), %%xmm13
+        \\ pxor %%xmm8, %[x0]
+        \\ pxor %%xmm12, %[x0]
+        \\ movdqu 32(%[v]), %%xmm12
+        \\ pxor %%xmm9, %[x1]
+        \\ pxor %%xmm13, %[x1]
+        \\ movdqu 48(%[v]), %%xmm13
+        \\ pxor %%xmm10, %[x2]
+        \\ pxor %%xmm12, %[x2]
+        \\ pxor %%xmm11, %[x3]
+        \\ pxor %%xmm13, %[x3]
+        \\ addq $64, %[v]
+        \\ addq $16, %[i]
+        \\ jnz 1b
+        : [a] "+r" (a),
+          [b] "+r" (b),
+          [d] "+r" (d),
+          [i] "+r" (i),
+          [v] "=&r" (v),
+          [x0] "+x" (x0),
+          [x1] "+x" (x1),
+          [x2] "+x" (x2),
+          [x3] "+x" (x3),
+        : [e0] "r" (p + hybrid_n),
+          [e1] "r" (p + 2 * hybrid_n),
+          [e2] "r" (p + 3 * hybrid_n),
+          [k] "x" (k64),
+        : .{ .cc = true, .memory = true, .xmm8 = true, .xmm9 = true, .xmm10 = true, .xmm11 = true, .xmm12 = true, .xmm13 = true });
+    // D's register: fold the accumulators onto the last one, then the 16 bytes.
+    const y = fold(x0, 48) ^ fold(x1, 32) ^ fold(x2, 16) ^ x3;
+    const cd: u32 = @truncate(X86.step8(X86.step8(0, y[0]), y[1]));
+    var c = shift(&shift_hn, @truncate(a)) ^ @as(u32, @truncate(b));
+    c = shift(&shift_hn, c) ^ @as(u32, @truncate(d));
+    return shift(&shift_long, c) ^ cd;
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -651,4 +835,37 @@ test "the shift tables are the zero-byte operator they claim to be" {
 test {
     _ = @import("count.zig");
     _ = @import("sweep_test.zig");
+}
+
+test "the crc32q + PCLMULQDQ hybrid equals the three-stream path and the table" {
+    if (!available(.sse42) or !hybrid_emittable or !hasPclmul()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const buf = try gpa.alloc(u8, 3 * hybrid_span + 64);
+    defer gpa.free(buf);
+    var prng = std.Random.DefaultPrng.init(0xc7c3_2c11);
+    prng.random().bytes(buf);
+    // Around one, two and three spans, at several alignments, and from a
+    // non-trivial register (the first block's start value).
+    const lens = [_]usize{ hybrid_span - 1, hybrid_span, hybrid_span + 1, hybrid_span + 8, hybrid_span + 255, 2 * hybrid_span - 7, 2 * hybrid_span, 2 * hybrid_span + 4095, 3 * hybrid_span };
+    var hybrid_runs: usize = 0;
+    for (lens) |n| {
+        for ([_]usize{ 0, 1, 7, 13, 64 }) |off| {
+            if (off + n > buf.len) continue;
+            const s = buf[off..][0..n];
+            for ([_]u32{ 0xffff_ffff, 0x1234_5678 }) |reg| {
+                const want = tableUpdate(reg, s);
+                test_no_hybrid = true;
+                const three = raw(.sse42, reg, s);
+                test_no_hybrid = false;
+                const got = raw(.sse42, reg, s);
+                try testing.expectEqual(want, three);
+                try testing.expectEqual(want, got);
+                if (n >= hybrid_span) hybrid_runs += 1;
+            }
+        }
+    }
+    try testing.expect(hybrid_runs > 20);
+    // All-ones data: every fold constant's bits matter.
+    @memset(buf, 0xff);
+    try testing.expectEqual(tableUpdate(0, buf[0 .. 2 * hybrid_span]), raw(.sse42, 0, buf[0 .. 2 * hybrid_span]));
 }
