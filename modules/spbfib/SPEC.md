@@ -6,7 +6,7 @@
 
 **Scope:** mvp — IEEE 802.1aq / RFC 6329 SPBM FIB derivation; no open reference implementation (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-11-25 (47/50, 3 eq) · src 11b2002204297865
+**Audit:** review 2026-08-06 · mutation 2026-12-11 (67/71, 4 eq) · src 81798c72ab5e84f7
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — SPB FIB lookup (keyword review, 2026-10-07)
 
@@ -211,6 +211,9 @@ Run: `scripts/modtest spbfib`. Offline only: pure logic, no live-interop surface
   the delta runs after it.
 - **Delta mutation 2026-11-25:** 24 mutants, 22 killed, 2 equivalent (the on-tree guard: an off-tree node with no
   replication target and no delivery already returns null), 0 open.
+- **Delta mutation 2026-12-11 (`buildSet`, `FibSet.forVid`/`lookup`/`deinit`):** 21 mutants, 20 killed, 1 equivalent (`<=` vs
+  `<` in the B-VID sort: equal Base VIDs are refused before sorting), 0 open; the wave-16 tests already killed all others
+  (leaks in `deinit` and the allocation-failure path included), no test added.
 
 ## Part C — multicast FDB entry and egress ports
 

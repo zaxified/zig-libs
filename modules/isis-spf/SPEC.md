@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd SPF (10.7, `isis_spf.c` behaviour) and holo-isis `spf.rs` (v0.9.0), ISO 10589 §7.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-11-17 (78/92, 14 eq) · src 753f91ae18785583
+**Audit:** review 2026-09-03 · mutation 2026-12-11 (117/135, 18 eq) · src 9e04447a71617655
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_SPF_FUZZ) · ct n/a — SPF computation (keyword review, 2026-10-07)
 
@@ -332,6 +332,15 @@ Test classes (`src/root.zig` unless noted):
 - **Constant time:** n/a, SPF over public data.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **Delta mutation 2026-12-11 (802.1aq ECT mode):** 43 mutants over `addSpbAdjacency`, the `ect_*` branches of `computeInternal`
+  (#22/#222/#2/MT-Capability extraction, the SPB-bridge arc filter, the larger-end weight, the local self route, the BridgeID
+  build) and the `computeWith` option pass-through; 39 killed, 4 equivalent, 0 open. 17 survived the first tests of wave 16
+  (a LAN-pseudonode #22 entry, 2^24-2, an unknown ECT-ALGORITHM with a non-bridge local system, old-style #2, `ect_mt_id`
+  without `ect_algorithm`, #222/capabilities of other MT-IDs, a decoy or malformed SPB Instance sub-TLV, the one-way weight,
+  the priority shift and the byte order of the BridgeID); 13 of them now have a test (`w17*` fixtures at the end of `root.zig`), the other 4 are
+  equivalent: swapping from/to of an adjacency (the weight is the larger end both ways), the `#222` MT-ID-0 guard
+  (`MtValue.split` rejects MT-ID 0), registering priorities outside ECT mode (read only under `ect_mode`), and `<=` vs `<` on
+  the fragment of two SPB Instances in one fragment (malformed; first wins).
 
 ## Open
 

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — holo-isis packet layer (holo v0.9.0), behaviour cross-checked against FRR isisd 10.7 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-14 · mutation 2026-11-18 (577/589, 12 eq) · src 284eb8a6ccafbbda
+**Audit:** review 2026-09-14 · mutation 2026-12-11 (589/601, 12 eq) · src faf1125f593080dd
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_FUZZ) · ct 2026-11-19 (ctgrind; auth sign+verify HMAC-MD5 and HMAC-SHA-256 plain + strict, key tainted: 0 in-file)
 
@@ -262,6 +262,9 @@ Offline only: a pure codec with no live-interop surface here. Run: `scripts/modt
 - **Mutation:** whole-module over every non-test line of `checksum.zig`, `header.zig`, `tlv.zig`, `tlvs.zig`, `pdu.zig`, `spb.zig` and the dispatch in `root.zig` (one mutant per condition and class; not mutated: comptime constants, the `catch unreachable` after a checked length, formatting, doc comments), plus a delta run over `auth.zig`. `src/mutation_test.zig` holds the tests added to kill survivors (exact-fit and one-short buffers, the fixed-header edge, byte orders, flag bits, partial trailing records, dispatch arms). The equivalent mutants: an exact 255-octet scratch fit no loop value can reach, redundant area-length tests, an iterator end test on a position that never exceeds the length, the PDU-length zeroing writes in the builders' `init` (`finish` overwrites the field), a byte-order mutant on a value only compared with zero, two guards in `encodeSpbInstance` that the builder repeats. No survivor sits in the checksum arithmetic, `verify`, the zero-checksum test or any auth or length check.
 - **ctgrind** (`src/ctgrind_harness.zig`): targets `md5` and `sha256` (plain and strict RFC 5310 key preparation), key tainted, ReleaseFast: 0 contexts in module files on x86_64 native and on the portable build; rows in `scripts/checks/ctgrind-expected.tsv`. The harness also has a `clear` arm (cleartext password) that is not a ctgrind target: its taint reaches no reported context, so a row would measure nothing, and a cleartext password travels in the PDU anyway.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-12-11 (`SpbMetric`, sub-TLV 29):** 12 mutants over `decode`, `find` and `encodeSpbMetric`, 12 killed,
+  0 equivalent, 0 open. Two survived the Wireshark-anchored goldens (a 5-octet value accepted by a weakened length guard; a
+  short first SPB-Metric skipped for a later one); both have a test, as do the first-wins rule, 2^24-1 and the too-small buffer.
 
 ## What is deliberately not done
 
