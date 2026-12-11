@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** SPEC R18: the parallel speed-up's flattening at 2.3–2.6× is the bench host (three physical cores with hyper-threading, ~15 % from a sibling; 8 jobs over 3 workers; shared cache), measured per topology — not a code gap. Docs only.
 - **2026-12-11** — **Performance:** a prefix code is built from its used symbols, gathered once: the count, Huffman, canonical-pattern and run-length passes no longer step through the whole alphabet one symbol at a time (zero runs are skipped eight at a time; the lengths buffer is on the stack). `.q1` on a 4 KiB input 1.30× → 1.05× google/brotli 1.2.0 (−16 % cycles, R19); every R19 row is within 1.1× now. Output byte-identical. No API change.
 - **2026-12-08** — **NO CONSUMER-VISIBLE CHANGE:** bench tooling: `bench-brotli -- --sizes` adds the `c_<effort>_json{4k,16k,64k,1m}` rows (4 KiB – 1 MiB inputs, against both reference sides), `-- --parallel` measures `parallel.compress` wall time with 1–8 workers on 5–8 MB inputs (`BENCH_JOB_SIZE`). Measured in the shield: the former quiet-host rows R18/R19 are numbers in SPEC now (only `.q1` on 4 KiB, 1.30× google/brotli, is outside 1.1×; the parallel speed-up flattens at 2.3–2.6×). Tool only.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** killing tests for the custom-distance and parallel compressPart options (delta mutation run 2026-11-25).
