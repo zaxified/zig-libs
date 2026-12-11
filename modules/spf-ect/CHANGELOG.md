@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-11** — **ADDED (additive):** the 16 IEEE 802.1aq ECT-ALGORITHMs (RFC 6329 §11–12): `Ect` (`fromAlgorithm`, `key`), `ect_masks`, `ect_algorithm_first`/`_last`, `compareEct`, `ectTree`, `ectPath`, `EctTreeError`. Fewest hops, then the lowest masked BridgeID; RFC 6329 Figure 2 reproduced, brute force against §11 for all 16 masks.
 - **2026-10-05** — Mutation run: 29 of 33 killed, 4 equivalent; 4 tests added (`addEdge`
   rollback, edge key before forward order, `comparePaths` ≡ `comparePathsAlloc` on
   arbitrary sequences, `comparePathsDisjoint` overlap key). No code change.

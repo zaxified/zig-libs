@@ -108,6 +108,12 @@ pub const Options = struct {
     /// permanent test, that pruning is load-bearing.
     prune: bool = true,
 
+    /// The 802.1aq ECT-ALGORITHM of the B-VID this tree is computed for (`spf.Ect`: its mask and every
+    /// node's BridgeID), so the tree agrees with any other SPB bridge running that algorithm. `null`
+    /// (default) keeps `spf-ect`'s own reversal-invariant comparator (`comparePaths`), which agrees only
+    /// with itself.
+    ect: ?*const spf.Ect = null,
+
     /// Test-only instrumentation: when non-null, incremented once per visit
     /// of the member-pruning walk's `while (true)` body (i.e. once per
     /// `has_member[cur]` check in `buildWith`). Lets a test assert the walk
@@ -208,13 +214,22 @@ pub fn build(
     source: NodeId,
     members: []const NodeId,
 ) Allocator.Error!BumTree {
-    return buildWith(gpa, graph, source, members, .{});
+    return buildWith(gpa, graph, source, members, .{}) catch |e| switch (e) {
+        error.MissingBridgeId => unreachable, // no `ect` in the default options
+        error.OutOfMemory => |oom| return oom,
+    };
 }
+
+pub const BuildError = Allocator.Error || error{
+    /// `opts.ect.bridge_ids` has fewer entries than the graph has nodes.
+    MissingBridgeId,
+};
 
 /// `build` with explicit `Options`.
 ///
 /// Algorithm:
-///   1. `spf-ect.shortestPathTree(graph, source)` → the SPT rooted at `source`.
+///   1. `spf-ect.shortestPathTree(graph, source)` (or `spf-ect.ectTree` under
+///      `opts.ect`) → the SPT rooted at `source`.
 ///      `tree.pred[N]` is `N`'s next hop toward `source`; `N`'s children are
 ///      `{ C : pred[C] == N }`.
 ///   2. **Member pruning** — for each member, walk its predecessor chain up to
@@ -243,7 +258,7 @@ pub fn buildWith(
     source: NodeId,
     members: []const NodeId,
     opts: Options,
-) Allocator.Error!BumTree {
+) BuildError!BumTree {
     const n = graph.nodeCount();
 
     // Source not in the graph → defined empty result.
@@ -257,7 +272,7 @@ pub fn buildWith(
         };
     }
 
-    var tree = try spf.shortestPathTree(gpa, graph, source);
+    var tree = if (opts.ect) |ect| try spf.ectTree(gpa, graph, source, ect) else try spf.shortestPathTree(gpa, graph, source);
     defer tree.deinit();
 
     // ── membership + subtree marking ─────────────────────────────────────────
@@ -383,6 +398,20 @@ pub fn buildAll(
     graph: *const spf.Graph,
     isid_members: []const []const NodeId,
 ) Allocator.Error!AllTrees {
+    return buildAllWith(gpa, graph, isid_members, .{}) catch |e| switch (e) {
+        error.MissingBridgeId => unreachable, // no `ect` in the default options
+        error.OutOfMemory => |oom| return oom,
+    };
+}
+
+/// `buildAll` with explicit `Options` for every tree: one call per B-VID, each with its own `opts.ect`.
+pub fn buildAllWith(
+    gpa: Allocator,
+    graph: *const spf.Graph,
+    isid_members: []const []const NodeId,
+    opts: Options,
+) BuildError!AllTrees {
+    if (opts.ect) |ect| if (ect.bridge_ids.len < graph.nodeCount()) return error.MissingBridgeId;
     const n = graph.nodeCount();
     const trees = try gpa.alloc(BumTree, @as(usize, n) * isid_members.len);
     errdefer gpa.free(trees);
@@ -391,7 +420,7 @@ pub fn buildAll(
     var source: NodeId = 0;
     while (source < n) : (source += 1) {
         for (isid_members) |members| {
-            trees[built] = try build(gpa, graph, source, members);
+            trees[built] = try buildWith(gpa, graph, source, members, opts);
             built += 1;
         }
     }

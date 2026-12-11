@@ -701,6 +701,119 @@ fn dijkstraWithTieBreak(gpa: Allocator, graph: *const Graph, root: NodeId, tie_b
     return .{ .gpa = gpa, .root = root, .dist = dist, .pred = pred };
 }
 
+// ── IEEE 802.1aq ECT-ALGORITHMs (RFC 6329 §11–12) ─────────────────────────
+
+/// `ECT-MASK{1..16}` of RFC 6329 §12, index 0 here = ECT-ALGORITHM 00-80-C2-01.
+pub const ect_masks = [16]u8{ 0x00, 0xFF, 0x88, 0x77, 0x44, 0x33, 0xCC, 0xBB, 0x22, 0x11, 0x66, 0x55, 0xAA, 0x99, 0xDD, 0xEE };
+
+/// The first and last standard ECT-ALGORITHM values (OUI 00-80-C2 ‖ index), as `isis` decodes them from the
+/// SPB TLVs.
+pub const ect_algorithm_first: u32 = 0x0080C201;
+pub const ect_algorithm_last: u32 = 0x0080C210;
+
+/// One of the 16 standard 802.1aq tie-breaks over a graph whose nodes carry Bridge Identifiers.
+///
+/// RFC 6329 §11: among equal-cost (sub)paths the one with the fewest hops between the fork and join points
+/// wins; among those, the one through the intermediate node with the lower BridgeID; §12: ECT-ALGORITHM
+/// 00-80-C2-0n compares `BridgeID XOR (ECT-MASK{n} repeated over all 8 bytes)` instead. The BridgeID is the
+/// 8-byte `BridgePriority (16 bits) ‖ SYSID (48 bits)`, so the priority is masked too and still dominates.
+///
+/// For two paths between the same endpoints with the same hop count, "lowest BridgeID among the nodes one
+/// path has and the other has not" is the same verdict as comparing the two paths' ascending-sorted
+/// BridgeID lists lexicographically (the common nodes cancel), which is the form computed here: it is
+/// reversal-invariant and extension-consistent, so `comparePaths`' Dijkstra argument carries over.
+/// Bridges must agree on the link costs (§11: the larger of the two advertised metrics, which is the
+/// graph builder's job) and have unique BridgeIDs; where two candidates visit the same node set (equal
+/// BridgeID lists), RFC 6329 gives no verdict and `comparePaths`' edge key decides.
+pub const Ect = struct {
+    /// XOR mask byte of the algorithm (`ect_masks[index - 1]`).
+    mask: u8,
+    /// `bridge_ids[node]` = BridgePriority ‖ SYSID of `node`; at least `nodeCount()` entries.
+    bridge_ids: []const u64,
+
+    pub const Error = error{UnknownEctAlgorithm};
+
+    /// From the 32-bit ECT-ALGORITHM value (00-80-C2-01 .. 00-80-C2-10).
+    pub fn fromAlgorithm(algorithm: u32, bridge_ids: []const u64) Error!Ect {
+        if (algorithm < ect_algorithm_first or algorithm > ect_algorithm_last) return error.UnknownEctAlgorithm;
+        return .{ .mask = ect_masks[algorithm - ect_algorithm_first], .bridge_ids = bridge_ids };
+    }
+
+    /// The BridgeID with the mask applied byte by byte.
+    pub fn key(self: *const Ect, node: NodeId) u64 {
+        return self.bridge_ids[node] ^ (@as(u64, self.mask) * 0x0101_0101_0101_0101);
+    }
+};
+
+/// The ECT order between two equal-cost candidates with the same endpoints: fewer hops first, then the
+/// ascending masked BridgeID lists (see `Ect`), then `comparePaths` (only where the BridgeID lists tie).
+/// Every node of both paths must have a BridgeID in `ect`.
+pub fn compareEct(ect: *const Ect, a: Path, b: Path) Order {
+    const by_hops = std.math.order(a.len, b.len);
+    if (by_hops != .eq) return by_hops;
+    // Equal lengths: the sorted lists have the same size, so no padding convention is involved. Streamed
+    // with `SortedKeyCursor` (no allocator) as `orderItemMultisets` does for node ids.
+    var ca: SortedKeyCursor = .{ .ect = ect, .p = a };
+    var cb: SortedKeyCursor = .{ .ect = ect, .p = b };
+    while (ca.next()) |x| {
+        const y = cb.next().?;
+        if (x != y) return std.math.order(x, y);
+    }
+    return comparePaths(a, b);
+}
+
+/// `compareEct` for the hot path: sorts the two key lists in `arena` (O(len log len)).
+fn compareEctAlloc(ect: *const Ect, arena: Allocator, a: Path, b: Path) Allocator.Error!Order {
+    const by_hops = std.math.order(a.len, b.len);
+    if (by_hops != .eq) return by_hops;
+    const sa = try arena.alloc(u64, a.len);
+    const sb = try arena.alloc(u64, b.len);
+    for (sa, a) |*k, n| k.* = ect.key(n);
+    for (sb, b) |*k, n| k.* = ect.key(n);
+    std.mem.sort(u64, sa, {}, std.sort.asc(u64));
+    std.mem.sort(u64, sb, {}, std.sort.asc(u64));
+    const by_ids = std.mem.order(u64, sa, sb);
+    if (by_ids != .eq) return by_ids;
+    return comparePathsAlloc(arena, a, b);
+}
+
+/// Ascending masked BridgeIDs of a path, with duplicates, without materialising them.
+const SortedKeyCursor = struct {
+    ect: *const Ect,
+    p: Path,
+    emitted_any: bool = false,
+    cur: u64 = 0,
+    dup: usize = 0,
+
+    fn next(self: *SortedKeyCursor) ?u64 {
+        if (self.dup > 0) {
+            self.dup -= 1;
+            return self.cur;
+        }
+        var best: ?u64 = null;
+        var copies: usize = 0;
+        for (self.p) |n| {
+            const v = self.ect.key(n);
+            if (self.emitted_any and v <= self.cur) continue;
+            if (best == null or v < best.?) {
+                best = v;
+                copies = 1;
+            } else if (v == best.?) {
+                copies += 1;
+            }
+        }
+        self.cur = best orelse return null;
+        self.dup = copies - 1;
+        self.emitted_any = true;
+        return self.cur;
+    }
+};
+
+fn compareEctAdapter(ctx: ?*anyopaque, arena: Allocator, a: Path, b: Path) Allocator.Error!Order {
+    const ect: *const Ect = @ptrCast(@alignCast(ctx.?));
+    return compareEctAlloc(ect, arena, a, b);
+}
+
 // ── public entry points ──────────────────────────────────────────────────
 
 /// Build the single-source shortest-path tree rooted at `root`, using
@@ -734,6 +847,26 @@ pub fn disjointTrees(gpa: Allocator, graph: *const Graph, root: NodeId) Allocato
         .compare = comparePathsDisjointAdapter,
     });
     return .{ primary, secondary };
+}
+
+pub const EctTreeError = Allocator.Error || error{MissingBridgeId};
+
+/// The shortest-path tree rooted at `root` under one 802.1aq ECT-ALGORITHM (`Ect`, `compareEct`): the tree
+/// every SPB bridge running that algorithm over the same link costs and BridgeIDs computes. `ect.bridge_ids`
+/// must cover every node of `graph` (`error.MissingBridgeId` otherwise, before any work).
+pub fn ectTree(gpa: Allocator, graph: *const Graph, root: NodeId, ect: *const Ect) EctTreeError!Tree {
+    if (ect.bridge_ids.len < graph.nodeCount()) return error.MissingBridgeId;
+    return dijkstraWithTieBreak(gpa, graph, root, .{
+        .ctx = @ptrCast(@constCast(ect)),
+        .compare = compareEctAdapter,
+    });
+}
+
+/// `root..target` under `ect` (see `ectTree`), caller-owned.
+pub fn ectPath(gpa: Allocator, graph: *const Graph, a: NodeId, b: NodeId, ect: *const Ect) (EctTreeError || Tree.PathError)![]NodeId {
+    var tree = try ectTree(gpa, graph, a, ect);
+    defer tree.deinit();
+    return tree.pathTo(gpa, b);
 }
 
 // ── tests: graph builder (no tie-break involved) ────────────────────────
@@ -1340,4 +1473,166 @@ test "comparePathsDisjoint: fewer primary-tree edges wins over the plain order" 
     try testing.expectEqual(Order.lt, comparePaths(&via1, &via2));
     try testing.expectEqual(Order.gt, comparePathsDisjoint(&primary, &via1, &via2));
     try testing.expectEqual(Order.lt, comparePathsDisjoint(&primary, &via2, &via1));
+}
+
+// ── tests: 802.1aq ECT-ALGORITHMs ───────────────────────────────────────────
+
+/// RFC 6329 Figure 2 (the 7-node SPBM example): node `:n` is `NodeId` n (0 stays isolated), all costs 1.
+fn rfc6329Figure2(gpa: Allocator) !Graph {
+    var g = Graph.init(gpa);
+    errdefer g.deinit();
+    const links = [_][2]NodeId{ .{ 1, 4 }, .{ 1, 2 }, .{ 1, 6 }, .{ 4, 5 }, .{ 4, 2 }, .{ 2, 5 }, .{ 2, 3 }, .{ 2, 6 }, .{ 2, 7 }, .{ 5, 3 }, .{ 6, 7 }, .{ 7, 3 } };
+    for (links) |l| try g.addEdge(l[0], l[1], 1);
+    return g;
+}
+
+test "ECT: RFC 6329 Figure 2 — the 2-hop paths and node :1's SPT of ECT-ALGORITHM 00-80-C2-01" {
+    const gpa = testing.allocator;
+    var g = try rfc6329Figure2(gpa);
+    defer g.deinit();
+    // Bridge Priority 0, SYSID ending in the node number (the RFC's B-MACs 4455-6677-000n).
+    var ids: [8]u64 = undefined;
+    for (&ids, 0..) |*id, n| id.* = 0x4455_6677_0000 | n;
+    const ect = try Ect.fromAlgorithm(0x0080C201, &ids);
+    // §5: "{ 1-2-3, 1-2-5, 1-2-7, 6-2-5, 4-2-7, 4-1-6, 5-2-7, 6-2-3, 4-2-3 }", symmetric.
+    const two_hop = [_][3]NodeId{ .{ 1, 2, 3 }, .{ 1, 2, 5 }, .{ 1, 2, 7 }, .{ 6, 2, 5 }, .{ 4, 2, 7 }, .{ 4, 1, 6 }, .{ 5, 2, 7 }, .{ 6, 2, 3 }, .{ 4, 2, 3 } };
+    for (two_hop) |want| {
+        const fwd = try ectPath(gpa, &g, want[0], want[2], &ect);
+        defer gpa.free(fwd);
+        try testing.expectEqualSlices(NodeId, &want, fwd);
+        const bwd = try ectPath(gpa, &g, want[2], want[0], &ect);
+        defer gpa.free(bwd);
+        try testing.expectEqualSlices(NodeId, &.{ want[2], want[1], want[0] }, bwd);
+    }
+    // §6: node :1's SPT "{ 1->4, 1->6, 1->2->3, 1->2->5, 1->2->7 }".
+    var t = try ectTree(gpa, &g, 1, &ect);
+    defer t.deinit();
+    const want_pred = [_]?NodeId{ null, null, 1, 2, 1, 2, 1, 2 };
+    try testing.expectEqualSlices(?NodeId, &want_pred, t.pred);
+}
+
+test "ECT: the mask picks other paths; the Bridge Priority overrides the SYSID (RFC 6329 §11–12)" {
+    const gpa = testing.allocator;
+    var g = try rfc6329Figure2(gpa);
+    defer g.deinit();
+    var ids: [8]u64 = undefined;
+    for (&ids, 0..) |*id, n| id.* = n;
+    // 00-80-C2-02 (mask 0xFF) inverts the BridgeID: the highest intermediate node wins.
+    const high = try Ect.fromAlgorithm(0x0080C202, &ids);
+    try testing.expectEqual(@as(u8, 0xFF), high.mask);
+    const p46 = try ectPath(gpa, &g, 4, 6, &high);
+    defer gpa.free(p46);
+    try testing.expectEqualSlices(NodeId, &.{ 4, 2, 6 }, p46);
+    const p15 = try ectPath(gpa, &g, 1, 5, &high);
+    defer gpa.free(p15);
+    try testing.expectEqualSlices(NodeId, &.{ 1, 4, 5 }, p15);
+    // §11's example: raising :2's Bridge Priority above :6's moves 1..7 onto :6.
+    ids[2] |= @as(u64, 1) << 48;
+    const low = try Ect.fromAlgorithm(0x0080C201, &ids);
+    const p17 = try ectPath(gpa, &g, 1, 7, &low);
+    defer gpa.free(p17);
+    try testing.expectEqualSlices(NodeId, &.{ 1, 6, 7 }, p17);
+    // The mask covers the priority bytes too: under 0x88 a priority of 0x0001 reads 0x8889, above 0x8888.
+    const m88 = try Ect.fromAlgorithm(0x0080C203, &ids);
+    try testing.expectEqual(@as(u64, 0x8889_8888_8888_888A), m88.key(2));
+}
+
+test "ECT: fewer hops beat a lower BridgeID at equal cost" {
+    const gpa = testing.allocator;
+    var g = Graph.init(gpa);
+    defer g.deinit();
+    // 0-5-3 costs 2+2 over 2 hops; 0-1-2-3 costs 1+1+2 over 3 hops through lower BridgeIDs.
+    try g.addEdge(0, 5, 2);
+    try g.addEdge(5, 3, 2);
+    try g.addEdge(0, 1, 1);
+    try g.addEdge(1, 2, 1);
+    try g.addEdge(2, 3, 2);
+    const ids = [_]u64{ 0, 1, 2, 3, 4, 5 };
+    const ect = try Ect.fromAlgorithm(0x0080C201, &ids);
+    const p = try ectPath(gpa, &g, 0, 3, &ect);
+    defer gpa.free(p);
+    try testing.expectEqualSlices(NodeId, &.{ 0, 5, 3 }, p);
+}
+
+test "ECT: algorithm range, mask table, and a short BridgeID table" {
+    const ids = [_]u64{ 1, 2 };
+    for (ect_masks, 0..) |m, i| {
+        const e = try Ect.fromAlgorithm(ect_algorithm_first + @as(u32, @intCast(i)), &ids);
+        try testing.expectEqual(m, e.mask);
+    }
+    try testing.expectError(error.UnknownEctAlgorithm, Ect.fromAlgorithm(0x0080C200, &ids));
+    try testing.expectError(error.UnknownEctAlgorithm, Ect.fromAlgorithm(0x0080C211, &ids));
+    try testing.expectError(error.UnknownEctAlgorithm, Ect.fromAlgorithm(0x0080C101, &ids));
+
+    var g = Graph.init(testing.allocator);
+    defer g.deinit();
+    try g.addEdge(0, 2, 1);
+    const ect = try Ect.fromAlgorithm(ect_algorithm_first, &ids);
+    try testing.expectError(error.MissingBridgeId, ectTree(testing.allocator, &g, 0, &ect));
+}
+
+/// RFC 6329 §11 read literally, as the brute-force reference: fewer hops, then the lower masked BridgeID among
+/// the nodes one path has and the other has not. `null` when the RFC gives no verdict (same node set).
+fn rfcEctLess(ect: *const Ect, a: Path, b: Path) ?bool {
+    if (a.len != b.len) return a.len < b.len;
+    var min_a: ?u64 = null;
+    var min_b: ?u64 = null;
+    for (a) |n| if (std.mem.indexOfScalar(NodeId, b, n) == null) {
+        min_a = if (min_a) |m| @min(m, ect.key(n)) else ect.key(n);
+    };
+    for (b) |n| if (std.mem.indexOfScalar(NodeId, a, n) == null) {
+        min_b = if (min_b) |m| @min(m, ect.key(n)) else ect.key(n);
+    };
+    if (min_a == null and min_b == null) return null;
+    return min_a.? < min_b.?;
+}
+
+test "property: ECT trees match RFC 6329 §11 by brute force, for all 16 algorithms, and are symmetric" {
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0xEC7_8021A9);
+    const rand = prng.random();
+    var graph_idx: u32 = 0;
+    while (graph_idx < 24) : (graph_idx += 1) {
+        const n = 3 + (graph_idx % 5); // 3..7 nodes
+        var g = try randomGraph(gpa, 0xEC7_000 + graph_idx, n, 60, 2);
+        defer g.deinit();
+        var ids: [7]u64 = undefined;
+        for (&ids, 0..) |*id, i| {
+            // A small random priority over unique SYSIDs whose bytes all vary.
+            id.* = (@as(u64, rand.uintLessThan(u16, 3)) << 48) | (rand.int(u48) & ~@as(u64, 0x7)) | i;
+        }
+        for (0..16) |alg| {
+            const ect = try Ect.fromAlgorithm(ect_algorithm_first + @as(u32, @intCast(alg)), ids[0..n]);
+            var a: NodeId = 0;
+            while (a < n) : (a += 1) {
+                var b: NodeId = a + 1;
+                while (b < n) : (b += 1) {
+                    var candidates: std.ArrayList([]NodeId) = .empty;
+                    defer {
+                        for (candidates.items) |p| gpa.free(p);
+                        candidates.deinit(gpa);
+                    }
+                    try enumerateSimplePaths(gpa, &g, a, b, &candidates);
+                    if (candidates.items.len == 0) continue;
+                    var min_cost: Distance = unreachable_dist;
+                    for (candidates.items) |p| min_cost = @min(min_cost, pathCost(&g, p));
+
+                    const got = try ectPath(gpa, &g, a, b, &ect);
+                    defer gpa.free(got);
+                    try testing.expectEqual(min_cost, pathCost(&g, got));
+                    for (candidates.items) |p| {
+                        if (pathCost(&g, p) != min_cost or std.mem.eql(NodeId, got, p)) continue;
+                        // No equal-cost candidate is better by the RFC's rule; the sorted-list form agrees.
+                        if (rfcEctLess(&ect, p, got)) |p_wins| try testing.expect(!p_wins);
+                        try testing.expectEqual(Order.gt, compareEct(&ect, p, got));
+                    }
+                    const back = try ectPath(gpa, &g, b, a, &ect);
+                    defer gpa.free(back);
+                    const back_rev = try reversedAlloc(gpa, back);
+                    defer gpa.free(back_rev);
+                    try testing.expectEqualSlices(NodeId, got, back_rev);
+                }
+            }
+        }
+    }
 }

@@ -170,12 +170,6 @@ Offline only — pure logic, no live-interop surface; the RFC 6329 example (Anch
 
 ## Backlog / deferred
 
-- **802.1aq ECT-mask tie-break *(Unblocked 2026-12-11, owner: no IEEE text needed — the 16 ECT masks and the low-PATHID rule are public (Wikipedia "IEEE 802.1aq", RFC 6329 ECT-ALGORITHM codes); `ale-nsa-team/8021aqView` (MIT, Alcatel-Lucent Enterprise) is a readable oracle and settles whether the mask applies to the Bridge Identifier or the SysID.)* in `spf-ect` (or a variant hook in `bumtree.build`)** (survey 2026-09-30): two SPB bridges only agree on the tree if they run the same ECT algorithm; a network with a non-Zig bridge needs the standard's, not ours. Effort M (needs the standard's algorithm text; no public vectors, see Anchoring). Fits CONVENTIONS §2 (pure Zig).
-
-## Anchoring
-
-**Anchor grade:** class A · oracle EXTERNAL
-
 - **Class A** — wire/interop format — other implementations must byte-agree with it.
 - **Oracle EXTERNAL** — published vectors, goldens captured from a foreign implementation, or a test run against a live foreign peer.
 
@@ -201,4 +195,4 @@ Offline only — pure logic, no live-interop surface; the RFC 6329 example (Anch
 - **Figure 3/4 U rows and Figure 6's wildcard-DA column** — unicast B-MAC FIB is `spbfib`. Figure 6 is reproduced as the per-source SPT (all nodes members), which is what its rows encode.
 - **Node :1's rows for the other sources in Figure 3** — the RFC prints none (not transit); the corresponding leaf behaviour is asserted from the text instead.
 - **Nodes other than :1 and :2** — the RFC prints no FDB for them.
-- The RFC's ECT tie-break (fewest hops between fork/join, then lower BridgeID) is *not* `spf-ect`'s (a reversal-invariant sorted-node-multiset order). They agree on every tie in this network; the general equivalence, and the other 15 ECT-MASK algorithms, are not shown (Backlog: 802.1aq ECT-mask tie-break).
+- The RFC's ECT tie-break (fewest hops between fork/join, then lower BridgeID) is *not* `spf-ect`'s default (a reversal-invariant sorted-node-multiset order). They agree on every tie in this network. Since 2026-12-11 `Options.ect` builds the tree under any of the 16 standard ECT-ALGORITHMs (`spf-ect.ectTree`); Figure 4's rows are re-asserted under 00-80-C2-01 and 00-80-C2-02's tree is pinned (`rfc6329_example_test.zig`).

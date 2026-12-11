@@ -178,3 +178,64 @@ test "RFC 6329 Figure 7: node :2 SPBV multicast rows (4) for group ..:f" {
     // VID 0107: in if/05, {if/1,if/3}
     try expectRow(&g, 7, &spbv_members, 2, 5, &.{ 1, 3 });
 }
+
+/// BridgeIDs of Figure 2: Bridge Priority 0, SYSID ending in the node label (B-MAC 4455-6677-000n).
+fn figureBridgeIds() [7]u64 {
+    var ids: [7]u64 = undefined;
+    for (&ids, 0..) |*id, i| id.* = 0x4455_6677_0000 | (i + 1);
+    return ids;
+}
+
+test "RFC 6329 Figure 4 again under spf-ect's ECT-ALGORITHM 00-80-C2-01: every M row of node :2 unchanged" {
+    var g = try buildGraph(testing.allocator);
+    defer g.deinit();
+    const ids = figureBridgeIds();
+    const ect = try spf.Ect.fromAlgorithm(0x0080C201, &ids);
+    // (source, IN/IF at :2, OUT/IFs at :2) — Figure 4's four M rows.
+    const rows = [_]struct { src: u8, in_if: u8, out: []const u8 }{
+        .{ .src = 1, .in_if = 1, .out = &.{ 2, 3, 5 } },
+        .{ .src = 3, .in_if = 2, .out = &.{1} },
+        .{ .src = 5, .in_if = 3, .out = &.{ 1, 5 } },
+        .{ .src = 7, .in_if = 5, .out = &.{ 1, 3 } },
+    };
+    for (rows) |r| {
+        var m: [4]bum.NodeId = undefined;
+        for (spbm_members, 0..) |x, i| m[i] = x - 1;
+        var t = try bum.buildWith(testing.allocator, &g, r.src - 1, &m, .{ .ect = &ect });
+        defer t.deinit();
+        try testing.expectEqual(r.in_if, ifToward(2, @intCast(t.rpfIngress(1).? + 1)));
+        var out: [8]u8 = undefined;
+        var n: usize = 0;
+        for (t.replicateTo(1)) |c| {
+            out[n] = ifToward(2, @intCast(c + 1));
+            n += 1;
+        }
+        std.mem.sort(u8, out[0..n], {}, std.sort.asc(u8));
+        try testing.expectEqualSlices(u8, r.out, out[0..n]);
+    }
+}
+
+test "ECT-ALGORITHM 00-80-C2-02 (mask 0xFF) spreads node :1's I-SID 1 tree over all three of its links" {
+    var g = try buildGraph(testing.allocator);
+    defer g.deinit();
+    const ids = figureBridgeIds();
+    const ect = try spf.Ect.fromAlgorithm(0x0080C202, &ids);
+    var m: [4]bum.NodeId = undefined;
+    for (spbm_members, 0..) |x, i| m[i] = x - 1;
+    var t = try bum.buildWith(testing.allocator, &g, 0, &m, .{ .ect = &ect });
+    defer t.deinit();
+    // :3 only via :2; :5 now via :4 (the higher BridgeID), :7 via :6.
+    var out: [8]u8 = undefined;
+    var n: usize = 0;
+    for (t.replicateTo(0)) |c| {
+        out[n] = ifToward(1, @intCast(c + 1));
+        n += 1;
+    }
+    std.mem.sort(u8, out[0..n], {}, std.sort.asc(u8));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, out[0..n]);
+    // A BridgeID table shorter than the graph is refused, also by buildAllWith.
+    const short = try spf.Ect.fromAlgorithm(0x0080C201, ids[0..3]);
+    try testing.expectError(error.MissingBridgeId, bum.buildWith(testing.allocator, &g, 0, &m, .{ .ect = &short }));
+    const sets = [_][]const bum.NodeId{&m};
+    try testing.expectError(error.MissingBridgeId, bum.buildAllWith(testing.allocator, &g, &sets, .{ .ect = &short }));
+}

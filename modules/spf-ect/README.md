@@ -49,7 +49,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [mitchellh/zig-graph](https://github.com/mitchellh/zig-graph) | Zig | MIT | 124 | pushed 2022-09-13 (Zig 0.9; unmaintained) | DFS, cycle detection, SCC; its own TODO lists Dijkstra as unimplemented (README). The only Zig graph library found. |
 | [holo-routing/holo](https://github.com/holo-routing/holo) `holo-isis` `spf.rs` / [FRRouting/frr](https://github.com/FRRouting/frr) `isisd` | Rust / C | MIT / GPL-2.0-or-later (docs only) | 541 / 4.3k | v0.9.0 / frr-10.7.1 | Production IS-IS SPFs keep *multiple* parents per vertex (holo: `max_paths`, verified in `spf.rs`; FRR *inferred*) instead of breaking ties; no SPB ECT. |
 
-**Where we are ahead:** the only Zig shortest-path with a documented, total, reversal-invariant tie-break (`path(A,B) == reverse(path(B,A))`, brute-force checked on every graph up to 7 nodes), a directed-arc engine that carries ISO 10589 per-direction metrics, and a disjointness-minimising second tree (PRP); the Zig ecosystem otherwise has no Dijkstra at all (zig-graph lists it as TODO). **Where we are behind:** the tie-break is this module's own comparator (node multiset, edge multiset) — there is no ECT-ALGORITHM parameter and no XOR-mask variants (`rg -i 'mask|xor' spf-ect/src/root.zig` is empty), so it can agree with itself but is not shown to match another 802.1aq implementation's choice (whether the base algorithm coincides with mask 0 is *inferred*, untested); one tree per call, no multi-parent/ECMP output; only Dijkstra (no negative weights, A*, k-shortest, all-pairs); no incremental update; dense node ids capped at 2^20 (→ Backlog).
+**Where we are ahead:** the only Zig shortest-path with a documented, total, reversal-invariant tie-break (`path(A,B) == reverse(path(B,A))`, brute-force checked on every graph up to 7 nodes), a directed-arc engine that carries ISO 10589 per-direction metrics, and a disjointness-minimising second tree (PRP); the Zig ecosystem otherwise has no Dijkstra at all (zig-graph lists it as TODO). **Where we are behind:** no open 802.1aq implementation was run against the 16 ECT-ALGORITHMs (`ectTree`; anchored on RFC 6329's worked example and §11–12's text, see *802.1aq ECT-ALGORITHMs*); the default `comparePaths` is this module's own order (node multiset, edge multiset) and agrees only with itself — it prefers a longer equal-cost path where 802.1aq prefers fewer hops; one tree per call, no multi-parent/ECMP output; only Dijkstra (no negative weights, A*, k-shortest, all-pairs); no incremental update; dense node ids capped at 2^20 (→ Backlog).
 
 ## Use
 
@@ -86,6 +86,30 @@ primary-tree overlap key for the second tree.
 
 Adjacency is kept sorted by neighbor id, so relaxation order is deterministic
 and a run does not depend on insertion order.
+
+## 802.1aq ECT-ALGORITHMs
+
+`ectTree(gpa, graph, root, &ect)` / `ectPath` build the tree of one standard ECT-ALGORITHM
+(00-80-C2-01 .. 00-80-C2-10; `Ect.fromAlgorithm(value, bridge_ids)`), the tree every SPB bridge
+running that algorithm computes. The order is RFC 6329 §11–12: equal cost, then the fewest hops,
+then the lowest `BridgeID XOR (ECT-MASK repeated over its 8 bytes)` among the nodes one candidate has
+and the other has not. The BridgeID is `BridgePriority (16 bits) ‖ SYSID (48 bits)`, so the priority is
+masked as well and still dominates. With equal hop counts that "lowest of the difference" verdict is
+the lexicographic order of the two ascending BridgeID lists (the shared nodes cancel), which is what
+`compareEct` computes. That form is reversal-invariant and extension-consistent, so the Dijkstra
+argument of `comparePaths` holds unchanged. Two candidates over the same node set get no verdict
+from the RFC; `comparePaths`' edge key decides there.
+
+The caller supplies the costs as the bridges agree on them (§11: the larger of the two advertised
+metrics) and unique BridgeIDs; `bridge_ids` shorter than the graph is `error.MissingBridgeId`.
+
+Evidence: RFC 6329 Figure 2's nine 2-hop paths and node :1's SPT (§5–6) reproduced exactly; §11's
+priority example; for all 16 masks on random graphs, a brute force over every simple path against
+§11 read literally (the set-difference form), plus symmetry. `ale-nsa-team/8021aqView` (MIT, Python)
+was read but not run as an oracle: it compares the minimum of each BridgeID byte position on its own
+(byte 0 over all differing nodes, then byte 1, …), which is not RFC 6329's "lower BridgeID" whenever
+the minimum of one byte and of the next come from different nodes; its hop and mask rules are the
+ones above.
 
 ## Node ids are dense, and that is enforced
 
@@ -138,7 +162,6 @@ ECT — no third-party source ported or studied, so the module has no `NOTICE` o
 
 ## Backlog / deferred
 
-- **802.1aq ECT-ALGORITHM selection (mask 0x00 base + the 15 variants) with a conformance vector.** Why: two SPB bridges must compute the same tree; today `comparePaths` cannot be shown to agree with a foreign bridge, and `isis` already decodes the ECT-VID tuples that name the algorithm. Effort: ~1 week including finding published vectors (the standard has worked examples; no open implementation to diff against). Fits §2: yes.
 - **Multi-parent (ECMP) tree output.** Why: `isis-spf` cannot offer IP-style ECMP or node-exclusion without it; gonum's `AllShortest` and every production IS-IS SPF keep all equal-cost parents. Effort: ~2–3 days. Fits §2: yes.
 - **Transit-exclusion hook for a node (overload bit).** Why: `isis-spf` SPEC §6 defers overload handling solely because the graph has no such hook. Effort: ~1 day. Fits §2: yes.
 - **Incremental SPF on edge change.** Why: large LSDBs recompute fully on every LSP today; holo/FRR use partial/incremental runs. Effort: ~1 week. Fits §2: yes. Priority low.
