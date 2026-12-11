@@ -163,3 +163,215 @@ test "a flow mapping over many lines walks its live keys once per line (O12, rec
     // the class the SPEC backlog records.
     try testing.expect(try probesOf(src.items) < 300_000);
 }
+
+// ── delta mutation audit of the O12 simple-key bookkeeping (2026-12-11) ─────
+//
+// Each test below kills mutants of `needMoreTokens`, `staleSimpleKeys`,
+// `clearTopKey`, `saveSimpleKey` or the flow-level pair that no earlier test
+// told apart. A premature release of a token ahead of a live key shows as an
+// integer underflow in `fetchValue` (`token_number - tokens_parsed`), which
+// the safe-mode test binary turns into a failure.
+
+const Kind = scanner.TokenKind;
+
+const Scan = struct {
+    kinds: []const Kind,
+    failed: bool,
+    problem: []const u8,
+    problem_line: usize,
+};
+
+fn scanKinds(arena: std.mem.Allocator, src: []const u8) !Scan {
+    var s = scanner.Scanner.init(arena, src);
+    var kinds: std.ArrayList(Kind) = .empty;
+    var failed = false;
+    while (true) {
+        const t = s.next() catch |e| {
+            if (e != error.InvalidYaml) return e;
+            failed = true;
+            break;
+        };
+        try kinds.append(arena, t.kind);
+        if (t.kind == .stream_end) break;
+    }
+    return .{ .kinds = kinds.items, .failed = failed, .problem = s.problem, .problem_line = @intCast(s.problem_mark.line) };
+}
+
+fn blanks(arena: std.mem.Allocator, n: usize) ![]u8 {
+    const b = try arena.alloc(u8, n);
+    @memset(b, ' ');
+    return b;
+}
+
+test "a key past the 1024-character cap is neither resolved nor kept when the cap prefix is stale (O12 delta)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The cap stales `[a`'s keys before the `:`: the value has no key.
+    {
+        const src = try std.mem.concat(arena, u8, &.{ "[a", try blanks(arena, 1100), ": x]" });
+        const r = try scanKinds(arena, src);
+        try testing.expect(!r.failed);
+        try testing.expectEqualSlices(Kind, &.{ .stream_start, .flow_sequence_start, .scalar, .value, .scalar, .flow_sequence_end, .stream_end }, r.kinds);
+    }
+    // Every stale key is marked, not only the innermost one: the outer `[`
+    // must not become a key of the `:` after the `]`.
+    {
+        const src = try std.mem.concat(arena, u8, &.{ "[a", try blanks(arena, 1100), "]: x" });
+        const r = try scanKinds(arena, src);
+        try testing.expect(r.failed);
+        try testing.expectEqualStrings("mapping values are not allowed in this context", r.problem);
+    }
+    // A required key that outgrows the cap says so (the message, not just
+    // that the scan fails somewhere later).
+    {
+        const src = try std.mem.concat(arena, u8, &.{ "a: 1\n", try xs(arena, 1025), ": 2\n" });
+        const r = try scanKinds(arena, src);
+        try testing.expect(r.failed);
+        try testing.expectEqualStrings("could not find expected ':'", r.problem);
+    }
+}
+
+fn xs(arena: std.mem.Allocator, n: usize) ![]u8 {
+    const b = try arena.alloc(u8, n);
+    @memset(b, 'x');
+    return b;
+}
+
+test "a live key behind a cap-staled prefix still holds back its token (O12 delta)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `[`#0 is stale at the `]` (1026 > 1024), `[`#1 (column 5) is not: its
+    // token must wait for the `:` and get the KEY in front of it.
+    {
+        const src = try std.mem.concat(arena, u8, &.{ "[", try blanks(arena, 4), "[", try blanks(arena, 1020), "]: v ]" });
+        const r = try scanKinds(arena, src);
+        try testing.expect(!r.failed);
+        try testing.expectEqualSlices(Kind, &.{ .stream_start, .flow_sequence_start, .key, .flow_sequence_start, .flow_sequence_end, .value, .scalar, .flow_sequence_end, .stream_end }, r.kinds);
+    }
+    // The same in a flow mapping across a line break: the full walk that
+    // follows the fast path must carry the surviving key to the list's head.
+    {
+        const src = try std.mem.concat(arena, u8, &.{ "{", try blanks(arena, 4), "{", try blanks(arena, 1019), "a\n}: v }" });
+        const r = try scanKinds(arena, src);
+        try testing.expect(!r.failed);
+        try testing.expectEqualSlices(Kind, &.{ .stream_start, .flow_mapping_start, .key, .flow_mapping_start, .scalar, .flow_mapping_end, .value, .scalar, .flow_mapping_end, .stream_end }, r.kinds);
+    }
+}
+
+test "the cap of a key that spans lines is exactly 1024 characters in the full walk (O12 delta)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `:` at index 1025 is 1024 characters after the key `a` (index 1): a key.
+    {
+        const src = try std.mem.concat(arena, u8, &.{ "{a\n", try blanks(arena, 1022), ": v}" });
+        const r = try scanKinds(arena, src);
+        try testing.expect(!r.failed);
+        try testing.expectEqualSlices(Kind, &.{ .stream_start, .flow_mapping_start, .key, .scalar, .value, .scalar, .flow_mapping_end, .stream_end }, r.kinds);
+    }
+    // One character further, it is not.
+    {
+        const src = try std.mem.concat(arena, u8, &.{ "{a\n", try blanks(arena, 1023), ": v}" });
+        const r = try scanKinds(arena, src);
+        try testing.expect(!r.failed);
+        try testing.expectEqualSlices(Kind, &.{ .stream_start, .flow_mapping_start, .scalar, .value, .scalar, .flow_mapping_end, .stream_end }, r.kinds);
+    }
+}
+
+test "a token behind a key that is not at the queue head is released at once (O12 delta)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `d e` is a possible (required) key one token behind the BLOCK-END that
+    // `unrollIndent` queued; the BLOCK-END is handed out before the scan
+    // goes on to the line break that rejects the key.
+    const r = try scanKinds(arena, "a:\n  b: c\nd e\n");
+    try testing.expect(r.failed);
+    try testing.expectEqualStrings("could not find expected ':'", r.problem);
+    try testing.expectEqualSlices(Kind, &.{
+        .stream_start,        .block_mapping_start, .key,    .scalar, .value,
+        .block_mapping_start, .key,                 .scalar, .value,  .scalar,
+        .block_end,
+    }, r.kinds);
+}
+
+test "the first key of a flow collection is not line-broken inside the collection, but at its end (O12 delta)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `[` at the block indent is a required key. Lines inside the collection
+    // do not break it; the line after `]` does, and only then is it refused.
+    const r = try scanKinds(arena, "a: 1\n[b,\n c]\n");
+    try testing.expect(r.failed);
+    try testing.expectEqualStrings("could not find expected ':'", r.problem);
+    try testing.expectEqual(@as(usize, 3), r.problem_line);
+}
+
+test "a full walk that drops outer keys keeps the surviving ones in the list (O12 delta)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Line 1 breaks the key of `{` (inside a sequence) and keeps the key of
+    // the inner `[` (inside a mapping): the list loses its first entry and
+    // the `[` moves to the head, where it holds its token back until the `:`.
+    {
+        const r = try scanKinds(arena, "k: [ {[\n  x]: v}\n  ]\n");
+        try testing.expect(!r.failed);
+        try testing.expectEqualSlices(Kind, &.{
+            .stream_start,        .block_mapping_start, .key,                .scalar,
+            .value,               .flow_sequence_start, .flow_mapping_start, .key,
+            .flow_sequence_start, .scalar,              .flow_sequence_end,  .value,
+            .scalar,              .flow_mapping_end,    .flow_sequence_end,  .block_end,
+            .stream_end,
+        }, r.kinds);
+    }
+    // Two broken keys below one survivor: the list is cut to the survivors,
+    // so the entry of the closed level is gone with its level.
+    {
+        const r = try scanKinds(arena, "k: [ [ {a\n  }\n  ]\n  ]\n");
+        try testing.expect(!r.failed);
+        try testing.expectEqualSlices(Kind, &.{
+            .stream_start, .block_mapping_start, .key,                 .scalar,
+            .value,        .flow_sequence_start, .flow_sequence_start, .flow_mapping_start,
+            .scalar,       .flow_mapping_end,    .flow_sequence_end,   .flow_sequence_end,
+            .block_end,    .stream_end,
+        }, r.kinds);
+    }
+}
+
+test "a closed flow mapping does not leave its kind behind for the next collection of that level (O12 delta)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The inner `[c` is a sequence at level 2 where `{a: b}` was a mapping:
+    // its key does not span the line break, so `c` gets no KEY.
+    const r = try scanKinds(arena, "[{a: b}, [c\n: d]]");
+    try testing.expect(!r.failed);
+    try testing.expectEqualSlices(Kind, &.{
+        .stream_start, .flow_sequence_start, .flow_mapping_start, .key,
+        .scalar,       .value,               .scalar,             .flow_mapping_end,
+        .flow_entry,   .flow_sequence_start, .scalar,             .value,
+        .scalar,       .flow_sequence_end,   .flow_sequence_end,  .stream_end,
+    }, r.kinds);
+}
+
+test "the probe counter counts every examined key: an exact pin on the 1000-bracket document (O12 delta)" {
+    const gpa = testing.allocator;
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(gpa);
+    try src.appendNTimes(gpa, '[', 1000);
+    for (0..400) |_| try src.appendSlice(gpa, "a,");
+    try src.appendNTimes(gpa, ']', 1000);
+    // The three counting sites (the head check, the cap prefix, the full
+    // walk) each contribute to this number; measured 2026-12-11.
+    try testing.expectEqual(@as(usize, 5599), try probesOf(src.items));
+}

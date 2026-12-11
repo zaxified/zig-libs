@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go `hash/crc32` Castagnoli + google/crc32c 1.1.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-20 (56/60, 3 eq) · src 1cd289aadcbe6255
+**Audit:** review 2026-10-04 · mutation 2026-12-11 (70/74, 3 eq) · src 12efec9102bb3393
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, CRC32C_FUZZ) · ct n/a — checksum only (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: nothing to fix; edge cases pinned)
 

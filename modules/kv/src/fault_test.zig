@@ -902,3 +902,205 @@ test "preallocate: the reservation is cut before sealing and on close" {
     defer testing.allocator.free(v);
     try testing.expectEqualStrings("v1", v);
 }
+
+// ── what `Options.preallocate` asks of the backend (O12 mutation audit) ──────
+//
+// The sweeps above check that nothing is lost; these check the calls the store
+// makes, which the simulator cannot show (it maps `syncData` to `sync` and
+// treats a redundant `allocate`/`truncate` as a no-op): a `Storage` decorator
+// over `SimStorage` that counts and logs them.
+
+const Spy = struct {
+    inner: kv.Storage,
+    /// What the next `allocate` does.
+    allocate_mode: enum { pass, refuse, fail } = .pass,
+    allocs: u32 = 0,
+    alloc_len: [8]u64 = @splat(0),
+    syncs: u32 = 0,
+    sync_datas: u32 = 0,
+    /// The last write: where it ended is where the data of that file ends.
+    w_off: u64 = 0,
+    w_len: u64 = 0,
+    ops: [64]Op = undefined,
+    n_ops: usize = 0,
+
+    const Op = enum { sync, sync_data, truncate, allocate };
+    const S = kv.Storage;
+
+    fn storage(self: *Spy) S {
+        return .{ .ctx = self, .vtable = &vtable };
+    }
+    fn cast(ctx: *anyopaque) *Spy {
+        return @ptrCast(@alignCast(ctx));
+    }
+    fn log(self: *Spy, op: Op) void {
+        if (self.n_ops < self.ops.len) {
+            self.ops[self.n_ops] = op;
+            self.n_ops += 1;
+        }
+    }
+    fn tail(self: *const Spy, n: usize) []const Op {
+        return self.ops[self.n_ops - n .. self.n_ops];
+    }
+
+    const vtable: S.VTable = .{
+        .open = vOpen,
+        .size = vSize,
+        .pread = vPread,
+        .writeAll = vWriteAll,
+        .sync = vSync,
+        .truncate = vTruncate,
+        .close = vClose,
+        .rename = vRename,
+        .delete = vDelete,
+        .syncDir = vSyncDir,
+        .tryLockExclusive = vLockEx,
+        .allocate = vAllocate,
+        .syncData = vSyncData,
+        .tryLockShared = vLockSh,
+    };
+
+    fn vOpen(ctx: *anyopaque, path: []const u8, mode: S.OpenMode) S.Error!S.Handle {
+        return cast(ctx).inner.open(path, mode);
+    }
+    fn vSize(ctx: *anyopaque, h: S.Handle) S.Error!u64 {
+        return cast(ctx).inner.size(h);
+    }
+    fn vPread(ctx: *anyopaque, h: S.Handle, buf: []u8, off: u64) S.Error!usize {
+        return cast(ctx).inner.pread(h, buf, off);
+    }
+    fn vWriteAll(ctx: *anyopaque, h: S.Handle, bytes: []const u8, off: u64) S.Error!void {
+        const self = cast(ctx);
+        self.w_off = off;
+        self.w_len = bytes.len;
+        return self.inner.writeAll(h, bytes, off);
+    }
+    fn vSync(ctx: *anyopaque, h: S.Handle) S.Error!void {
+        const self = cast(ctx);
+        self.syncs += 1;
+        self.log(.sync);
+        return self.inner.sync(h);
+    }
+    fn vSyncData(ctx: *anyopaque, h: S.Handle) S.Error!void {
+        const self = cast(ctx);
+        self.sync_datas += 1;
+        self.log(.sync_data);
+        return self.inner.syncData(h);
+    }
+    fn vTruncate(ctx: *anyopaque, h: S.Handle, len: u64) S.Error!void {
+        const self = cast(ctx);
+        self.log(.truncate);
+        return self.inner.truncate(h, len);
+    }
+    fn vClose(ctx: *anyopaque, h: S.Handle) void {
+        cast(ctx).inner.close(h);
+    }
+    fn vRename(ctx: *anyopaque, a: []const u8, b: []const u8) S.Error!void {
+        return cast(ctx).inner.rename(a, b);
+    }
+    fn vDelete(ctx: *anyopaque, p: []const u8) S.Error!void {
+        return cast(ctx).inner.delete(p);
+    }
+    fn vSyncDir(ctx: *anyopaque) S.Error!void {
+        return cast(ctx).inner.syncDir();
+    }
+    fn vLockEx(ctx: *anyopaque, h: S.Handle) S.Error!bool {
+        return cast(ctx).inner.tryLockExclusive(h);
+    }
+    fn vLockSh(ctx: *anyopaque, h: S.Handle) S.Error!bool {
+        return cast(ctx).inner.tryLockShared(h);
+    }
+    fn vAllocate(ctx: *anyopaque, h: S.Handle, len: u64) S.Error!bool {
+        const self = cast(ctx);
+        if (self.allocs < self.alloc_len.len) self.alloc_len[self.allocs] = len;
+        self.allocs += 1;
+        self.log(.allocate);
+        switch (self.allocate_mode) {
+            .pass => return self.inner.allocate(h, len),
+            .refuse => return false,
+            .fail => return error.NoSpaceLeft,
+        }
+    }
+};
+
+fn spyPut(db: *Db, value_len: usize) !void {
+    var v: [200]u8 = @splat('v');
+    try db.put("k", v[0..value_len]);
+}
+
+test "preallocate: default options never reserve and never data-sync" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var spy: Spy = .{ .inner = sim.storage() };
+    var db = try Db.open(testing.allocator, spy.storage(), db_name, .{ .clock = test_clock });
+    defer db.close();
+    const s0 = spy.syncs;
+    for (0..3) |_| try spyPut(&db, 10);
+    try testing.expectEqual(@as(u32, 0), spy.allocs);
+    try testing.expectEqual(@as(u32, 0), spy.sync_datas);
+    try testing.expectEqual(s0 + 3, spy.syncs);
+}
+
+test "preallocate: the reservation is sized from the record, used up to its last byte, then extended; appends into it sync data only" {
+    const P = 100;
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var spy: Spy = .{ .inner = sim.storage() };
+    var db = try Db.open(testing.allocator, spy.storage(), db_name, .{ .clock = test_clock, .preallocate = P });
+    defer db.close();
+    const s0 = spy.syncs;
+    try spyPut(&db, 10);
+    try testing.expectEqual(@as(u32, 1), spy.allocs);
+    // The new length is the record's end plus the reservation.
+    try testing.expectEqual(spy.w_off + spy.w_len + P, spy.alloc_len[0]);
+    // A record that ends exactly at the reserved end still fits: no new allocate.
+    const fixed = spy.w_len - 10;
+    try spyPut(&db, P - fixed);
+    try testing.expectEqual(@as(u64, P), spy.w_len);
+    try testing.expectEqual(@as(u32, 1), spy.allocs);
+    // One byte more does not.
+    try spyPut(&db, 10);
+    try testing.expectEqual(@as(u32, 2), spy.allocs);
+    try testing.expectEqual(spy.w_off + spy.w_len + P, spy.alloc_len[1]);
+    // Every one of them synced the data only, never the full file.
+    try testing.expectEqual(@as(u32, 3), spy.sync_datas);
+    try testing.expectEqual(s0, spy.syncs);
+}
+
+test "preallocate: a backend that refuses is asked once and then left alone" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var spy: Spy = .{ .inner = sim.storage(), .allocate_mode = .refuse };
+    var db = try Db.open(testing.allocator, spy.storage(), db_name, .{ .clock = test_clock, .preallocate = 100 });
+    defer db.close();
+    const s0 = spy.syncs;
+    for (0..3) |_| try spyPut(&db, 10);
+    try testing.expectEqual(@as(u32, 1), spy.allocs);
+    try testing.expectEqual(@as(u32, 0), spy.sync_datas);
+    try testing.expectEqual(s0 + 3, spy.syncs);
+}
+
+test "preallocate: a failing allocate poisons the store" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var spy: Spy = .{ .inner = sim.storage(), .allocate_mode = .fail };
+    var db = try Db.open(testing.allocator, spy.storage(), db_name, .{ .clock = test_clock, .preallocate = 100 });
+    defer db.close();
+    try testing.expectError(error.NoSpaceLeft, spyPut(&db, 10));
+    spy.allocate_mode = .pass;
+    try testing.expectError(error.Poisoned, spyPut(&db, 10));
+}
+
+test "preallocate: close cuts the reservation exactly at the data and syncs the cut" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    var spy: Spy = .{ .inner = sim.storage() };
+    {
+        var db = try Db.open(testing.allocator, spy.storage(), db_name, .{ .clock = test_clock, .preallocate = 4096 });
+        defer db.close();
+        try spyPut(&db, 10);
+        try testing.expect(sim.fileContent(db_name).?.len > 4096);
+    }
+    try testing.expectEqual(spy.w_off + spy.w_len, sim.fileContent(db_name).?.len);
+    try testing.expectEqualSlices(Spy.Op, &.{ .truncate, .sync }, spy.tail(2));
+}

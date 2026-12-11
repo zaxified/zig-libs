@@ -3142,6 +3142,51 @@ test "run: kernel semantics at the edges" {
     try testing.expectEqual(@as(u32, 60), run(&msh, &.{0x4f}));
 }
 
+// O12 delta mutation audit (2026-12-11): every arm of the threaded dispatch ends
+// in its own `continue :sw next(...) orelse return 0`, so the fall-off-the-end
+// drop is a separate piece of code per opcode. One instruction per arm, with
+// operands that do not drop on their own, and nothing after it.
+test "run: a program that ends on any instruction but a ret drops the frame, whatever the last opcode (O12 delta)" {
+    const frame = "abcdefgh";
+    const last = [_]BpfInsn{
+        .{ .code = op.ld | op.w | op.imm, .jt = 0, .jf = 0, .k = 1 },
+        .{ .code = op.ldx | op.w | op.imm, .jt = 0, .jf = 0, .k = 1 },
+        .{ .code = op.ld | op.w | op.len, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.ldx | op.w | op.len, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.ld | op.w | 0x60, .jt = 0, .jf = 0, .k = 0 }, // ld M[0]
+        .{ .code = op.ldx | op.w | 0x60, .jt = 0, .jf = 0, .k = 0 }, // ldx M[0]
+        .{ .code = op.ld | op.w | op.abs, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.ld | op.h | op.abs, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.ld | op.b | op.abs, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.ld | op.w | op.ind, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.ld | op.h | op.ind, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.ld | op.b | op.ind, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.ldx | op.b | op.msh, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = 0x02, .jt = 0, .jf = 0, .k = 0 }, // st M[0]
+        .{ .code = 0x03, .jt = 0, .jf = 0, .k = 0 }, // stx M[0]
+        .{ .code = op.alu | op.add | op.k, .jt = 0, .jf = 0, .k = 1 },
+        .{ .code = op.alu | op.rsh | op.x, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.alu | 0x30 | op.k, .jt = 0, .jf = 0, .k = 1 }, // div
+        .{ .code = op.alu | 0x90 | op.k, .jt = 0, .jf = 0, .k = 1 }, // mod
+        .{ .code = op.alu | 0x80, .jt = 0, .jf = 0, .k = 0 }, // neg
+        .{ .code = op.jmp | op.ja, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.jmp | op.jeq | op.k, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.jmp | op.jset | op.x, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.misc | op.tax, .jt = 0, .jf = 0, .k = 0 },
+        .{ .code = op.misc | op.txa, .jt = 0, .jf = 0, .k = 0 },
+    };
+    for (last, 0..) |insn, n| {
+        const prog = [_]BpfInsn{insn};
+        testing.expectEqual(@as(u32, 0), run(&prog, frame)) catch |e| {
+            std.debug.print("a one-instruction program ending on entry {d} did not drop\n", .{n});
+            return e;
+        };
+        // The same behind an instruction that falls through to it.
+        const two = [_]BpfInsn{ .{ .code = op.ld | op.w | op.imm, .jt = 0, .jf = 0, .k = 1 }, insn };
+        try testing.expectEqual(@as(u32, 0), run(&two, frame));
+    }
+}
+
 test "run: every ALU and jump opcode, both sources, against hand-worked values" {
     // A = 12 (0b1100), operand 10 (0b1010), each op's result returned.
     const alu = [_]struct { u16, u32 }{
