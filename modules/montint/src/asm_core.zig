@@ -946,6 +946,62 @@ test "karaProduct / karaSquare == productBlock / block square (L = 32, 64, 128),
     }
 }
 
+test "karaProduct / karaSquare: carry-of-carry, borrow-of-borrow and multi-word middle carry (L = 32)" {
+    // Random and all-ones inputs never reach these paths (delta mutation
+    // 2026-12-11: 9, 10, 15, 19, 23 survived them). Each case was found by an
+    // exhaustive search over halves/operands of the form c·B^k and B^k − 1 − c:
+    //  - product, z0 + z2: a0 = 1, a1 = B² − 1, b0 = b1 = 1 → word 1 sums to
+    //    all-ones with a carry in (the `s2` carry of `c1`);
+    //  - square, z0 + z2: a0 = 2·B, a1 = B² − 2 (the same in `karaSquare`);
+    //  - square, t − p: a0 = 1, a1 = B² − 4 (the `s2` borrow of `bw`);
+    //  - middle term carrying past the first word above h + L: a = B^L − 1 −
+    //    B^31, b = B^L − 1 − B^17 (product), a = B^L − 1 − B^24 (square).
+    if (comptime !supported) return error.SkipZigTest;
+    const L = 32;
+    const h = L / 2;
+    const ones = ~@as(u64, 0);
+    const Case = struct { a: [L]u64, b: [L]u64 };
+    var cases: [5]Case = undefined;
+    for (&cases) |*c| {
+        c.a = @splat(0);
+        c.b = @splat(0);
+    }
+    // product carry-of-carry
+    cases[0].a[0] = 1;
+    cases[0].a[h] = ones;
+    cases[0].a[h + 1] = ones;
+    cases[0].b[0] = 1;
+    cases[0].b[h] = 1;
+    // square carry-of-carry (b unused)
+    cases[1].a[1] = 2;
+    cases[1].a[h] = ones - 1;
+    cases[1].a[h + 1] = ones;
+    // square borrow-of-borrow
+    cases[2].a[0] = 1;
+    cases[2].a[h] = ones - 3;
+    cases[2].a[h + 1] = ones;
+    // multi-word middle carry, product and square
+    cases[3].a = @splat(ones);
+    cases[3].a[31] = ones - 1;
+    cases[3].b = @splat(ones);
+    cases[3].b[17] = ones - 1;
+    cases[4].a = @splat(ones);
+    cases[4].a[24] = ones - 1;
+    for (cases) |c| {
+        var want: [2 * L]u64 = @splat(0);
+        var got: [2 * L]u64 = @splat(0);
+        productBlock(L, &want, &c.a, &c.b);
+        karaProduct(L, &got, &c.a, &c.b);
+        try std.testing.expectEqualSlices(u64, &want, &got);
+        want = @splat(0);
+        got = @splat(0);
+        crossBlock(L, &want, &c.a);
+        doubleDiag(L, &want, &c.a);
+        karaSquare(L, &got, &c.a);
+        try std.testing.expectEqualSlices(u64, &want, &got);
+    }
+}
+
 test "condSubFixed (asm) == condSubFixedZig at the decision edges" {
     if (comptime !supported) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0xC0D5_0B);
