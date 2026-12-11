@@ -240,4 +240,4 @@ release, contended loans and a query through the pool (*Performance*); not claim
 
 ## Backlog / deferred
 
-- A per-acquire hook for borrowers' metadata.
+- Decided 2026-12-11: per-acquire metadata (a borrower tag passed to `check`): not in pgxpool/psycopg_pool/deadpool's hooks; not built until a consumer asks (would break `Hook.run`). pgx's `BeforeAcquire` / `AfterRelease` are `Options.check` / `Options.reset`.

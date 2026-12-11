@@ -404,6 +404,46 @@ test "check hook: runs before an idle connection is handed out; false closes it 
     b.release();
 }
 
+test "hooks: check runs once per acquire of an idle connection, a refusal hands out another session; a refused reset shrinks the pool" {
+    const io = testing.io;
+    var sv: Server = .{ .gpa = testing.allocator };
+    defer sv.deinit();
+    const cfg = configFor(&sv);
+    var h: Hooks = .{};
+    var o = quiet;
+    o.check = .{ .ctx = &h, .run = Hooks.check };
+    o.reset = .{ .ctx = &h, .run = Hooks.reset };
+    const p = try pgpool.init(testing.allocator, io, &cfg, o);
+    defer p.deinit();
+    // pgx's BeforeAcquire / AfterRelease are `check` / `reset`.
+    const a = try p.acquire(.{}); // new: not checked
+    const first = a.conn;
+    a.release();
+    try testing.expectEqual(@as(u32, 1), h.resets);
+    var i: u32 = 0;
+    while (i < 3) : (i += 1) {
+        const x = try p.acquire(.{});
+        try testing.expect(x.conn == first); // the same idle connection, once checked per acquire
+        try testing.expectEqual(i + 1, h.checks);
+        x.release();
+    }
+    try testing.expectEqual(@as(usize, 1), sv.sessions.items.len);
+    try testing.expectEqual(@as(u32, 1), p.stats().total);
+
+    // check refuses: the idle connection is closed, a different one is handed out.
+    h.accept = false;
+    const b = try p.acquire(.{});
+    try testing.expectEqual(@as(usize, 2), sv.sessions.items.len);
+    try testing.expect(sv.sessions.items[0].closed);
+    try testing.expect(!sv.sessions.items[1].closed);
+    try testing.expectEqual(@as(u32, 1), p.stats().total);
+    // reset refuses on release: closed instead of returned, the pool is empty.
+    b.release();
+    try testing.expect(sv.sessions.items[1].closed);
+    try testing.expectEqual(@as(u32, 0), p.stats().total);
+    try testing.expectEqual(@as(u32, 0), p.stats().idle);
+}
+
 test "server down: the pool is made, acquire fails with the connect's error, lastConnectFailure says why until a connect succeeds" {
     const io = testing.io;
     var sv: Server = .{ .gpa = testing.allocator, .down = true };

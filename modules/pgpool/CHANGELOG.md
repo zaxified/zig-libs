@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** a test (`src/pg_test.zig`) for the hooks together: `check` runs once per acquire of an idle connection (not for a new one), a refusal closes it and hands out another session, a refused `reset` closes the connection on release and the pool shrinks. The backlog bullet "per-acquire hook for borrowers' metadata" is closed as covered by `check` / `reset` (pgx's `BeforeAcquire` / `AfterRelease`); a borrower tag is Decided against until a consumer asks.
 - **2026-12-03** — Faster under contention: the pool spins briefly before it sleeps on its lock
   (`std.Io.Mutex` sleeps at the first contention, and the pool holds the lock for a few dozen
   instructions). 8 tasks over 4 connections: 0.65 ms per 4000 loans, was 1.46 ms. A comparative
