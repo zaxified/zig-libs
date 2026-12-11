@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** tests only: `SpbMetric` decode/find/encode pinned from the delta mutation (5-octet value, first sub-TLV 29 wins, a short first one is not skipped, 2^24-1 and the type code 29 as constants, a too-small buffer).
+
 - **2026-12-11** — **ADDITIVE:** SPB Link Metric sub-TLV 29 (RFC 6329 §15.1) of an Extended IS Reachability entry: `spb.SpbMetric` (`decode`, `find` over an entry's `sub_tlvs`, `max_metric` = 2^24-1), `spb.encodeSpbMetric`, `spb.ext_is_sub.spb_metric`. Golden 10 (LSP with a #22 entry carrying SPB-Metric) pinned against Wireshark 4.6 via `scripts/gen/dissect.py`.
 
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE (constant-time):** the private byte-slice comparison (an xor loop through a volatile pointer) is replaced by a length check and `std.crypto.timing_safe.compare(u8, a, b, .big) == .eq` (duplicate-code pass); same verdicts.

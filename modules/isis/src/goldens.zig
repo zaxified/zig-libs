@@ -796,3 +796,28 @@ test "golden LSP + SPB-Metric sub-TLV 29 (Wireshark-anchored): decode recovers e
     const m2 = spb.SpbMetric.find(&.{ 0xfa, 0x01, 0x00, 0x1d, 0x06, 0x00, 0x00, 0x07, 0x00, 0x00, 0x02 }).?;
     try testing.expectEqual(@as(u24, 7), m2.metric);
 }
+
+test "SPB-Metric sub-TLV 29 (RFC 6329 §15.1): value layout 3+1+2, the first one wins, a short one reads as absent" {
+    try testing.expectEqual(@as(u8, 29), spb.ext_is_sub.spb_metric);
+    try testing.expectEqual(@as(usize, 6), spb.SpbMetric.len);
+    // "2^24-1": the link Must Not be used for carrying SPB traffic.
+    try testing.expectEqual(@as(u24, 0xFF_FFFF), spb.SpbMetric.max_metric);
+    // Exactly the 6 octets decode; 5 are short.
+    const ok = try spb.SpbMetric.decode(&.{ 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 });
+    try testing.expectEqual(@as(u24, 0x010203), ok.metric);
+    try testing.expectEqual(@as(u8, 4), ok.num_ports);
+    try testing.expectEqual(@as(u16, 0x0506), ok.port_id);
+    try testing.expectError(error.BadLength, spb.SpbMetric.decode(&.{ 0x01, 0x02, 0x03, 0x04, 0x05 }));
+    // A 5-octet SPB-Metric sub-TLV reads as absent (and does not run off the value).
+    try testing.expectEqual(@as(?spb.SpbMetric, null), spb.SpbMetric.find(&.{ 0x1d, 0x05, 0x00, 0x00, 0x14, 0x01, 0x80 }));
+    // The first SPB-Metric decides: a short first one is not skipped for a later good one, and of two good ones the first wins.
+    try testing.expectEqual(@as(?spb.SpbMetric, null), spb.SpbMetric.find(&.{ 0x1d, 0x03, 0x00, 0x00, 0x14, 0x1d, 0x06, 0x00, 0x00, 0x07, 0x01, 0x80, 0x01 }));
+    const first = spb.SpbMetric.find(&.{ 0x1d, 0x06, 0x00, 0x00, 0x07, 0x01, 0x80, 0x01, 0x1d, 0x06, 0x00, 0x00, 0x09, 0x01, 0x80, 0x01 }).?;
+    try testing.expectEqual(@as(u24, 7), first.metric);
+    // The maximum encodes as ff ff ff and a too-small buffer is an error, not a truncated sub-TLV.
+    var out: [8]u8 = undefined;
+    const bytes = try spb.encodeSpbMetric(.{ .metric = spb.SpbMetric.max_metric, .num_ports = 2, .port_id = 0x0102 }, &out);
+    try testing.expectEqualSlices(u8, &.{ 0x1d, 0x06, 0xff, 0xff, 0xff, 0x02, 0x01, 0x02 }, bytes);
+    var small: [7]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, spb.encodeSpbMetric(.{ .metric = 1, .num_ports = 1, .port_id = 1 }, &small));
+}
