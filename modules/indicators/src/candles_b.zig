@@ -24,11 +24,10 @@ pub const Cdlmatchinglow = struct {
     pub const lb_sets = [_]SetId{.equal};
     pub const lb_add = 1;
     pub fn eval(w: anytype) i32 {
-        if (w.color(1) == -1 and
-            w.color(0) == -1 and
-            w.c(0) <= w.c(1) + w.avg(.equal, 1) and
-            w.c(0) >= w.c(1) - w.avg(.equal, 1)) return 100;
-        return 0;
+        if (!(w.color(1) == -1 and w.color(0) == -1)) return 0;
+        const ok = @intFromBool(w.c(0) <= w.c(1) + w.avg(.equal, 1)) &
+            @intFromBool(w.c(0) >= w.c(1) - w.avg(.equal, 1));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -38,14 +37,11 @@ pub const Cdlmorningdojistar = struct {
     pub const lb_sets = [_]SetId{ .body_doji, .body_long, .body_short };
     pub const lb_add = 2;
     pub fn eval(w: anytype) i32 {
-        if (w.color(2) == -1 and
-            w.color(0) == 1 and
-            w.bodyGapDown(1, 2) and
-            w.c(0) > @mulAdd(f64, w.body(2), w.pen, w.c(2)) and
-            w.body(2) > w.avg(.body_long, 2) and
-            w.body(1) <= w.avg(.body_doji, 1) and
-            w.body(0) > w.avg(.body_short, 0)) return 100;
-        return 0;
+        if (!(w.color(2) == -1 and w.color(0) == 1 and w.bodyGapDown(1, 2) and w.c(0) > @mulAdd(f64, w.body(2), w.pen, w.c(2)))) return 0;
+        const ok = @intFromBool(w.body(2) > w.avg(.body_long, 2)) &
+            @intFromBool(w.body(1) <= w.avg(.body_doji, 1)) &
+            @intFromBool(w.body(0) > w.avg(.body_short, 0));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -55,14 +51,11 @@ pub const Cdlmorningstar = struct {
     pub const lb_sets = [_]SetId{ .body_short, .body_long };
     pub const lb_add = 2;
     pub fn eval(w: anytype) i32 {
-        if (w.color(2) == -1 and
-            w.color(0) == 1 and
-            w.bodyGapDown(1, 2) and
-            w.c(0) > @mulAdd(f64, w.body(2), w.pen, w.c(2)) and
-            w.body(2) > w.avg(.body_long, 2) and
-            w.body(1) <= w.avg(.body_short, 1) and
-            w.body(0) > w.avg(.body_short, 0)) return 100;
-        return 0;
+        if (!(w.color(2) == -1 and w.color(0) == 1 and w.bodyGapDown(1, 2) and w.c(0) > @mulAdd(f64, w.body(2), w.pen, w.c(2)))) return 0;
+        const ok = @intFromBool(w.body(2) > w.avg(.body_long, 2)) &
+            @intFromBool(w.body(1) <= w.avg(.body_short, 1)) &
+            @intFromBool(w.body(0) > w.avg(.body_short, 0));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -71,13 +64,11 @@ pub const Cdlonneck = struct {
     pub const lb_sets = [_]SetId{ .equal, .body_long };
     pub const lb_add = 1;
     pub fn eval(w: anytype) i32 {
-        if (w.color(1) == -1 and
-            w.body(1) > w.avg(.body_long, 1) and
-            w.color(0) == 1 and
-            w.o(0) < w.l(1) and
-            w.c(0) <= w.l(1) + w.avg(.equal, 1) and
-            w.c(0) >= w.l(1) - w.avg(.equal, 1)) return -100;
-        return 0;
+        if (!(w.color(1) == -1 and w.color(0) == 1 and w.o(0) < w.l(1))) return 0;
+        const ok = @intFromBool(w.body(1) > w.avg(.body_long, 1)) &
+            @intFromBool(w.c(0) <= w.l(1) + w.avg(.equal, 1)) &
+            @intFromBool(w.c(0) >= w.l(1) - w.avg(.equal, 1));
+        return @as(i32, ok) * -100;
     }
 };
 
@@ -86,14 +77,10 @@ pub const Cdlpiercing = struct {
     pub const lb_sets = [_]SetId{.body_long};
     pub const lb_add = 1;
     pub fn eval(w: anytype) i32 {
-        if (w.color(1) == -1 and
-            w.body(1) > w.avg(.body_long, 1) and
-            w.color(0) == 1 and
-            w.body(0) > w.avg(.body_long, 0) and
-            w.o(0) < w.l(1) and
-            w.c(0) < w.o(1) and
-            w.c(0) > @mulAdd(f64, w.body(1), 0.5, w.c(1))) return 100;
-        return 0;
+        if (!(w.color(1) == -1 and w.color(0) == 1 and w.o(0) < w.l(1) and w.c(0) < w.o(1) and w.c(0) > @mulAdd(f64, w.body(1), 0.5, w.c(1)))) return 0;
+        const ok = @intFromBool(w.body(1) > w.avg(.body_long, 1)) &
+            @intFromBool(w.body(0) > w.avg(.body_long, 0));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -102,12 +89,11 @@ pub const Cdlrickshawman = struct {
     pub const lb_sets = [_]SetId{ .body_doji, .shadow_long, .near };
     pub const lb_add = 0;
     pub fn eval(w: anytype) i32 {
-        if (w.body(0) <= w.avg(.body_doji, 0) and
-            w.lower(0) > w.avg(.shadow_long, 0) and
-            w.upper(0) > w.avg(.shadow_long, 0) and
-            (w.minOc(0) <= w.l(0) + (w.h(0) - w.l(0)) / 2.0 + w.avg(.near, 0) and
-                w.maxOc(0) >= w.l(0) + (w.h(0) - w.l(0)) / 2.0 - w.avg(.near, 0))) return 100;
-        return 0;
+        const ok = @intFromBool(w.body(0) <= w.avg(.body_doji, 0)) &
+            @intFromBool(w.lower(0) > w.avg(.shadow_long, 0)) &
+            @intFromBool(w.upper(0) > w.avg(.shadow_long, 0)) &
+            @intFromBool((w.minOc(0) <= w.l(0) + (w.h(0) - w.l(0)) / 2.0 + w.avg(.near, 0) and w.maxOc(0) >= w.l(0) + (w.h(0) - w.l(0)) / 2.0 - w.avg(.near, 0)));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -117,23 +103,12 @@ pub const Cdlmathold = struct {
     pub const lb_sets = [_]SetId{ .body_short, .body_long };
     pub const lb_add = 4;
     pub fn eval(w: anytype) i32 {
-        if (w.color(4) == 1 and
-            w.color(3) == -1 and
-            w.color(0) == 1 and
-            w.bodyGapUp(3, 4) and
-            w.minOc(2) < w.c(4) and
-            w.minOc(1) < w.c(4) and
-            w.minOc(2) > w.c(4) - w.body(4) * w.pen and
-            w.minOc(1) > w.c(4) - w.body(4) * w.pen and
-            w.maxOc(2) < w.o(3) and
-            w.maxOc(1) < w.maxOc(2) and
-            w.o(0) > w.c(1) and
-            w.c(0) > @max(@max(w.h(3), w.h(2)), w.h(1)) and
-            w.body(4) > w.avg(.body_long, 4) and
-            w.body(3) < w.avg(.body_short, 3) and
-            w.body(2) < w.avg(.body_short, 2) and
-            w.body(1) < w.avg(.body_short, 1)) return 100;
-        return 0;
+        if (!(w.color(4) == 1 and w.color(3) == -1 and w.color(0) == 1 and w.bodyGapUp(3, 4) and w.minOc(2) < w.c(4) and w.minOc(1) < w.c(4) and w.minOc(2) > w.c(4) - w.body(4) * w.pen and w.minOc(1) > w.c(4) - w.body(4) * w.pen and w.maxOc(2) < w.o(3) and w.maxOc(1) < w.maxOc(2) and w.o(0) > w.c(1) and w.c(0) > @max(@max(w.h(3), w.h(2)), w.h(1)))) return 0;
+        const ok = @intFromBool(w.body(4) > w.avg(.body_long, 4)) &
+            @intFromBool(w.body(3) < w.avg(.body_short, 3)) &
+            @intFromBool(w.body(2) < w.avg(.body_short, 2)) &
+            @intFromBool(w.body(1) < w.avg(.body_short, 1));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -186,11 +161,11 @@ pub const Cdlshootingstar = struct {
     pub const lb_sets = [_]SetId{ .body_short, .shadow_long, .shadow_very_short };
     pub const lb_add = 1;
     pub fn eval(w: anytype) i32 {
-        if (w.bodyGapUp(0, 1) and
-            w.body(0) < w.avg(.body_short, 0) and
-            w.upper(0) > w.avg(.shadow_long, 0) and
-            w.lower(0) < w.avg(.shadow_very_short, 0)) return -100;
-        return 0;
+        if (!(w.bodyGapUp(0, 1))) return 0;
+        const ok = @intFromBool(w.body(0) < w.avg(.body_short, 0)) &
+            @intFromBool(w.upper(0) > w.avg(.shadow_long, 0)) &
+            @intFromBool(w.lower(0) < w.avg(.shadow_very_short, 0));
+        return @as(i32, ok) * -100;
     }
 };
 
@@ -226,19 +201,14 @@ pub const Cdlstalledpattern = struct {
     pub const lb_sets = [_]SetId{ .body_long, .body_short, .shadow_very_short, .near };
     pub const lb_add = 2;
     pub fn eval(w: anytype) i32 {
-        if (w.color(2) == 1 and
-            w.color(1) == 1 and
-            w.color(0) == 1 and
-            w.c(0) > w.c(1) and
-            w.c(1) > w.c(2) and
-            w.body(2) > w.avg(.body_long, 2) and
-            w.body(1) > w.avg(.body_long, 1) and
-            w.upper(1) < w.avg(.shadow_very_short, 1) and
-            w.o(1) > w.o(2) and
-            w.o(1) <= w.c(2) + w.avg(.near, 2) and
-            w.body(0) < w.avg(.body_short, 0) and
-            w.o(0) >= w.c(1) - w.body(0) - w.avg(.near, 1)) return -100;
-        return 0;
+        if (!(w.color(2) == 1 and w.color(1) == 1 and w.color(0) == 1 and w.c(0) > w.c(1) and w.c(1) > w.c(2) and w.o(1) > w.o(2))) return 0;
+        const ok = @intFromBool(w.body(2) > w.avg(.body_long, 2)) &
+            @intFromBool(w.body(1) > w.avg(.body_long, 1)) &
+            @intFromBool(w.upper(1) < w.avg(.shadow_very_short, 1)) &
+            @intFromBool(w.o(1) <= w.c(2) + w.avg(.near, 2)) &
+            @intFromBool(w.body(0) < w.avg(.body_short, 0)) &
+            @intFromBool(w.o(0) >= w.c(1) - w.body(0) - w.avg(.near, 1));
+        return @as(i32, ok) * -100;
     }
 };
 
@@ -247,13 +217,10 @@ pub const Cdlsticksandwich = struct {
     pub const lb_sets = [_]SetId{.equal};
     pub const lb_add = 2;
     pub fn eval(w: anytype) i32 {
-        if (w.color(2) == -1 and
-            w.color(1) == 1 and
-            w.color(0) == -1 and
-            w.l(1) > w.c(2) and
-            w.c(0) <= w.c(2) + w.avg(.equal, 2) and
-            w.c(0) >= w.c(2) - w.avg(.equal, 2)) return 100;
-        return 0;
+        if (!(w.color(2) == -1 and w.color(1) == 1 and w.color(0) == -1 and w.l(1) > w.c(2))) return 0;
+        const ok = @intFromBool(w.c(0) <= w.c(2) + w.avg(.equal, 2)) &
+            @intFromBool(w.c(0) >= w.c(2) - w.avg(.equal, 2));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -262,10 +229,10 @@ pub const Cdltakuri = struct {
     pub const lb_sets = [_]SetId{ .body_doji, .shadow_very_short, .shadow_very_long };
     pub const lb_add = 0;
     pub fn eval(w: anytype) i32 {
-        if (w.body(0) <= w.avg(.body_doji, 0) and
-            w.upper(0) < w.avg(.shadow_very_short, 0) and
-            w.lower(0) > w.avg(.shadow_very_long, 0)) return 100;
-        return 0;
+        const ok = @intFromBool(w.body(0) <= w.avg(.body_doji, 0)) &
+            @intFromBool(w.upper(0) < w.avg(.shadow_very_short, 0)) &
+            @intFromBool(w.lower(0) > w.avg(.shadow_very_long, 0));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -299,13 +266,10 @@ pub const Cdlthrusting = struct {
     pub const lb_sets = [_]SetId{ .equal, .body_long };
     pub const lb_add = 1;
     pub fn eval(w: anytype) i32 {
-        if (w.color(1) == -1 and
-            w.body(1) > w.avg(.body_long, 1) and
-            w.color(0) == 1 and
-            w.o(0) < w.l(1) and
-            w.c(0) > w.c(1) + w.avg(.equal, 1) and
-            w.c(0) <= @mulAdd(f64, w.body(1), 0.5, w.c(1))) return -100;
-        return 0;
+        if (!(w.color(1) == -1 and w.color(0) == 1 and w.o(0) < w.l(1) and w.c(0) <= @mulAdd(f64, w.body(1), 0.5, w.c(1)))) return 0;
+        const ok = @intFromBool(w.body(1) > w.avg(.body_long, 1)) &
+            @intFromBool(w.c(0) > w.c(1) + w.avg(.equal, 1));
+        return @as(i32, ok) * -100;
     }
 };
 
@@ -332,16 +296,10 @@ pub const Cdlunique3river = struct {
     pub const lb_sets = [_]SetId{ .body_short, .body_long };
     pub const lb_add = 2;
     pub fn eval(w: anytype) i32 {
-        if (w.color(2) == -1 and
-            w.color(1) == -1 and
-            w.color(0) == 1 and
-            w.c(1) > w.c(2) and
-            w.o(1) <= w.o(2) and
-            w.l(1) < w.l(2) and
-            w.o(0) > w.l(1) and
-            w.body(2) > w.avg(.body_long, 2) and
-            w.body(0) < w.avg(.body_short, 0)) return 100;
-        return 0;
+        if (!(w.color(2) == -1 and w.color(1) == -1 and w.color(0) == 1 and w.c(1) > w.c(2) and w.o(1) <= w.o(2) and w.l(1) < w.l(2) and w.o(0) > w.l(1))) return 0;
+        const ok = @intFromBool(w.body(2) > w.avg(.body_long, 2)) &
+            @intFromBool(w.body(0) < w.avg(.body_short, 0));
+        return @as(i32, ok) * 100;
     }
 };
 
@@ -350,16 +308,10 @@ pub const Cdlupsidegap2crows = struct {
     pub const lb_sets = [_]SetId{ .body_short, .body_long };
     pub const lb_add = 2;
     pub fn eval(w: anytype) i32 {
-        if (w.color(2) == 1 and
-            w.body(2) > w.avg(.body_long, 2) and
-            w.color(1) == -1 and
-            w.body(1) <= w.avg(.body_short, 1) and
-            w.bodyGapUp(1, 2) and
-            w.color(0) == -1 and
-            w.o(0) > w.o(1) and
-            w.c(0) < w.c(1) and
-            w.c(0) > w.c(2)) return -100;
-        return 0;
+        if (!(w.color(2) == 1 and w.color(1) == -1 and w.bodyGapUp(1, 2) and w.color(0) == -1 and w.o(0) > w.o(1) and w.c(0) < w.c(1) and w.c(0) > w.c(2))) return 0;
+        const ok = @intFromBool(w.body(2) > w.avg(.body_long, 2)) &
+            @intFromBool(w.body(1) <= w.avg(.body_short, 1));
+        return @as(i32, ok) * -100;
     }
 };
 
