@@ -1164,6 +1164,19 @@ pub const Options = struct {
     /// that large.
     max_file_size: u64 = default_max_file_size,
 
+    /// Reserve this many bytes past the active data file's end whenever an
+    /// append reaches the reserved end (`Storage.allocate`: the size is
+    /// extended, the blocks read as zeros), and sync with `Storage.syncData`
+    /// while the file has a reservation. Appends into reserved space change
+    /// no metadata, so a durable put costs a data-only sync: on NVMe ext4,
+    /// 800-910 synced appends/s against ~305/s growing the file (SPEC §
+    /// "Optional preallocation"). The reservation is cut off before the file
+    /// is sealed and on `close`; after a crash, `open`'s tail rule cuts it
+    /// (zeros are not a record). `0` (the default) never reserves. A backend
+    /// or filesystem that cannot preallocate turns it off for the `Db`'s
+    /// lifetime, without an error.
+    preallocate: u64 = 0,
+
     /// Open as a reader of a store another `Db` — in this process or
     /// another — may be writing (Bitcask's read-only `open/1`). Takes no
     /// lock, creates, deletes, truncates and writes nothing, and sees the
@@ -1295,6 +1308,8 @@ pub const Db = struct {
     /// would reclaim this much).
     dead_bytes: u64,
     poisoned: bool,
+    /// `Options.preallocate` met a backend or filesystem without it.
+    prealloc_off: bool = false,
     /// Serializes writers (`put`, `delete`, `compact`, `sync`) for their
     /// whole duration, fsync included. Readers never take it.
     lock: Lock,
@@ -1330,6 +1345,9 @@ pub const Db = struct {
         /// Hint entries collected while this file is a merge output being
         /// written; empty otherwise (see `finishOutput`).
         hint: std.ArrayListUnmanaged(u8) = .empty,
+        /// The file's length after `Options.preallocate` extended it (more
+        /// than `size`), or 0 with no reservation. Writer-only.
+        reserved: u64 = 0,
         /// Live `Iterator`s whose snapshot points into this file. A merge or
         /// compaction that retires a pinned file deletes its name but keeps
         /// the handle open (`Db.retired`) until the last unpin.
@@ -1755,6 +1773,15 @@ pub const Db = struct {
     /// been `deinit`ed; the `Db` must not be used afterwards.
     pub fn close(self: *Db) void {
         if (self.unsynced and !self.poisoned) self.store.sync(self.active().handle) catch {};
+        if (!self.poisoned and !self.options.read_only) {
+            // Leave no reservation at rest (a later `open` would cut it too).
+            const act = self.active();
+            if (act.reserved > act.size) {
+                if (self.store.truncate(act.handle, act.size)) |_| {
+                    self.store.sync(act.handle) catch {};
+                } else |_| {}
+            }
+        }
         self.freeFiles();
         if (self.lock_file) |lh| self.store.close(lh);
         self.freeKeydir();
@@ -2070,6 +2097,14 @@ pub const Db = struct {
             };
         const act = self.active();
         const off = act.size;
+        if (self.options.preallocate != 0 and !self.prealloc_off and off + rec.len > act.reserved) {
+            const want = off + rec.len + self.options.preallocate;
+            const got = self.store.allocate(act.handle, want) catch |e| {
+                self.poisoned = true;
+                return e;
+            };
+            if (got) act.reserved = want else self.prealloc_off = true;
+        }
         self.store.writeAll(act.handle, rec, off) catch |e| {
             self.poisoned = true;
             return e;
@@ -2093,7 +2128,11 @@ pub const Db = struct {
     fn rotateLocked(self: *Db, version: u32) (Allocator.Error || Storage.Error)!void {
         // Seal: everything in the old file durable before a newer file can
         // exist — what lets `open` treat a bad record in a sealed file as rot.
-        try self.store.sync(self.active().handle);
+        // A reservation's zeros would be such a bad record: cut them first.
+        const old = self.active();
+        if (old.reserved > old.size) try self.store.truncate(old.handle, old.size);
+        old.reserved = 0;
+        try self.store.sync(old.handle);
         self.markSynced();
 
         if (self.next_file_id >= max_next_file_id) return error.NoSpaceLeft; // file id space used up
@@ -2148,7 +2187,10 @@ pub const Db = struct {
     }
 
     fn syncLocked(self: *Db) MutateError!void {
-        self.store.sync(self.active().handle) catch |e| {
+        const act = self.active();
+        // Into reserved space no metadata changed but what `allocate` did,
+        // and a data-only sync carries the size it set.
+        (if (act.reserved != 0) self.store.syncData(act.handle) else self.store.sync(act.handle)) catch |e| {
             self.poisoned = true;
             return e;
         };

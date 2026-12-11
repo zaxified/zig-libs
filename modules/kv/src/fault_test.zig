@@ -843,3 +843,62 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+// ── the same sweeps with `Options.preallocate` (O12, 2026-12-11) ─────────────
+//
+// A reservation small enough that most appends extend it, under rotations: the
+// zeros past the data must never reach a sealed file (`open` refuses a bad
+// record there), a crash must lose nothing acknowledged through a data-only sync
+// (the simulator's `allocate` is volatile until a sync, like a growing write),
+// and the reopened store must cut the zeros and append after its data.
+
+const prealloc_multi: kv.Options = .{ .clock = test_clock, .max_file_size = 64, .preallocate = 40 };
+
+test "fault-injection sweep, preallocated: SyncPolicy.none over rotations" {
+    try sweepNoSync(.{ .clock = test_clock, .sync = .none, .preallocate = 40 });
+    try sweepNoSync(.{ .clock = test_clock, .sync = .none, .max_file_size = 64, .preallocate = 40 });
+}
+
+test "fault-injection sweep, preallocated: partial merges and expiry" {
+    _ = try sweepAll(&merge_script, prealloc_multi, "prealloc merge");
+    _ = try sweepAll(&expiry_script, prealloc_multi, "prealloc multi-file expiry");
+}
+
+test "fault-injection sweep, preallocated: atomic batches over rotations and merges" {
+    batch_seen = .{};
+    try testing.expect(try sweepAll(&batch_script, .{ .clock = test_clock, .preallocate = 40 }, "prealloc batch") > 0);
+    try testing.expect(try sweepAll(&batch_script, prealloc_multi, "prealloc batch multi-file") > 0);
+    _ = try sweepAll(&batch_merge_script, prealloc_multi, "prealloc batch merge");
+    try expectBatchTeeth();
+}
+
+test "preallocate: the reservation is cut before sealing and on close" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    const st = sim.storage();
+    {
+        var db = try Db.open(testing.allocator, st, db_name, .{ .clock = test_clock, .max_file_size = 200, .preallocate = 4096 });
+        defer db.close();
+        try db.put("k1", "v1");
+        // Reserved: the file is longer than its data while the store is open.
+        try testing.expect(sim.fileContent(db_name).?.len > 4096);
+        for (0..20) |i| {
+            var key: [8]u8 = undefined;
+            try db.put(try std.fmt.bufPrint(&key, "key{d}", .{i}), "some value bytes");
+        }
+    }
+    // Every data file at rest ends at its last record: no zeros, sealed or not.
+    var names: usize = 0;
+    for ([_][]const u8{ db_name ++ ".0.data", db_name ++ ".1.data", db_name ++ ".2.data", db_name ++ ".3.data" }) |n| {
+        const f = sim.fileContent(n) orelse continue;
+        names += 1;
+        try testing.expect(f.len < 4096);
+        try testing.expect(!std.mem.endsWith(u8, f, &@as([13]u8, @splat(0))));
+    }
+    try testing.expect(names >= 2); // it rotated
+    var db = try Db.open(testing.allocator, st, db_name, .{ .clock = test_clock });
+    defer db.close();
+    const v = (try db.get(testing.allocator, "k1")).?;
+    defer testing.allocator.free(v);
+    try testing.expectEqualStrings("v1", v);
+}

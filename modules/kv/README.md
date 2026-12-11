@@ -301,6 +301,12 @@ both, an append-and-sync loop into reserved space ran 2.7× faster on ext4 than
 growing the file. `FsStorage` has them on Linux; `SimStorage` models reserved
 zeros faithfully across all four crash modes. See `SPEC.md`.
 
+`Db` uses them itself with `Options.preallocate = <bytes>` (default 0, off):
+durable puts (`SyncPolicy.always`) went from about 320/s to about 970/s on NVMe
+ext4 with 1 MiB, 0.32× rosedb's time for the same 100 fsynced puts. The
+reservation never reaches a sealed file or one at rest; after a crash `open`
+cuts it like a torn tail.
+
 ## VOPR extras: pluggable fault scheduling + failing-seed search
 
 Beyond the fixed sweep, `vopr.zig` runs thousands of *randomized* fault

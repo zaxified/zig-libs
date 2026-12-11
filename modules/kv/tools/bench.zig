@@ -44,7 +44,8 @@
 //! (`tools/nutsdb_bench`). Fastest = ours / min(rosedb, bitcask, nutsdb) per
 //! row, worst over the timed rows. Their sources were swept before the first
 //! build (cgo, unsafe, exec, net, init; recorded in SPEC.md § Performance).
-//! `BENCH_FIELD=0` skips them.
+//! `BENCH_FIELD=0` skips them. `BENCH_PREALLOC=<bytes>` runs `put_sync_100`
+//! with `Options.preallocate` (the card's row is without it).
 //! Result count = hits + value bytes read (gets, scan), puts + value bytes
 //! written (write rows), keys indexed (open). Each side times the same way
 //! (double the batch until it takes over 100 ms, best of five); the sides
@@ -136,6 +137,9 @@ fn setupData(arena: std.mem.Allocator) !Data {
     }
     return d;
 }
+
+/// `Options.preallocate` for the `put_sync_100` row (`BENCH_PREALLOC`).
+var prealloc: u64 = 0;
 
 /// One store under test and the cursors of the write rows.
 const Live = struct {
@@ -241,6 +245,9 @@ fn oursRow(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, d: *const Data
         // Loaded without fsyncs; the timed writes fsync each.
         l.db.close();
         l.options.sync = .always;
+        // `BENCH_PREALLOC=<bytes>`: the same row with `Options.preallocate`
+        // (data-only syncs into reserved space; default 0, the plain store).
+        l.options.preallocate = prealloc;
         l.db = try kv.Db.open(gpa, l.store, file, l.options);
     }
     if (w == 5) l.db.close();
@@ -267,6 +274,7 @@ pub fn main(init: std.process.Init) !u8 {
     _ = .{fastmem};
 
     const exe = try bench.goBuild(arena, io, bench_name, init.environ_map, .{ .exe = "go", .dir = go_dir, .abs = abs });
+    prealloc = if (init.environ_map.get("BENCH_PREALLOC")) |v| try std.fmt.parseInt(u64, v, 10) else 0;
     const use_field = if (init.environ_map.get("BENCH_FIELD")) |v| !std.mem.eql(u8, v, "0") else true;
     var field_exe: [field.len][]const u8 = undefined;
     if (use_field) for (field, &field_exe) |f, *e| {
