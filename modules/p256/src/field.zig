@@ -570,9 +570,25 @@ pub const Fe = struct {
     /// Square root via `a^((p+1)/4)` (valid because `p ≡ 3 (mod 4)` for P-256),
     /// returning `error.NotSquare` if `a` is not a quadratic residue.
     pub fn sqrt(a: Fe) NotSquareError!Fe {
-        const x = a.powConst((fe_order + 1) / 4);
+        const x = a.sqrtCandidate();
         if (x.sq().equivalent(a)) return x;
         return error.NotSquare;
+    }
+
+    /// `a^((p+1)/4)` by a fixed addition chain. With
+    /// `p = 2^256 − 2^224 + 2^192 + 2^96 − 1`,
+    /// `(p+1)/4 = 2^254 − 2^222 + 2^190 + 2^94`: 32 ones (bits 222..253),
+    /// then single ones at bits 190 and 94. 31 mul + 253 sq, no data-dependent
+    /// branch (only `sq`/`mul`), against ~255 sq + ~127 mul for `powConst`.
+    fn sqrtCandidate(a: Fe) Fe {
+        const x2 = a.sq().mul(a); //                  2^2  − 1
+        const x4 = x2.sqn(2).mul(x2); //              2^4  − 1
+        const x8 = x4.sqn(4).mul(x4); //              2^8  − 1
+        const x16 = x8.sqn(8).mul(x8); //             2^16 − 1
+        const x32 = x16.sqn(16).mul(x16); //          2^32 − 1  (bits 222..253)
+        const t1 = x32.sqn(32).mul(a); //             ... bit 190
+        const t2 = t1.sqn(96).mul(a); //              ... bit 94
+        return t2.sqn(94);
     }
 };
 
@@ -695,6 +711,24 @@ test "differential vs std.Fe: sqrt agrees on residues and non-residues" {
         } else |_| {
             try std.testing.expectError(error.NotSquare, a.k.sqrt());
         }
+    }
+}
+
+test "sqrt addition chain == powConst((p+1)/4), random + edges" {
+    // The old generic square-and-multiply form is the oracle for the chain.
+    const e = (fe_order + 1) / 4;
+    try std.testing.expectEqual(@as(u256, (1 << 254) - (1 << 222) + (1 << 190) + (1 << 94)), e);
+    try std.testing.expect(Fe.zero.sqrtCandidate().equivalent(Fe.zero.powConst(e)));
+    try std.testing.expect(Fe.one.sqrtCandidate().equivalent(Fe.one));
+    var prng = std.Random.DefaultPrng.init(0x5C41_7256);
+    const rand = prng.random();
+    var i: usize = 0;
+    while (i < 2000) : (i += 1) {
+        const a = randFe(rand).k;
+        try std.testing.expect(a.sqrtCandidate().equivalent(a.powConst(e)));
+        // a residue (a·a) and its sqrt through the public API
+        const r = try a.sq().sqrt();
+        try std.testing.expect(r.sq().equivalent(a.sq()));
     }
 }
 

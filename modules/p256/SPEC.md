@@ -508,8 +508,9 @@ formulas in nistz256's operation order, the Jacobian windowed multiply and comb)
   module's own `point_asm` programs stay for the comb, signing and verification, and for CPUs without ADX.
 - *(done 2026-12-09, § Performance)* **Fastest in the field:** AWS-LC side in `bench-p256`; fastest 1.17× (verify), P1.
 - *(done 2026-12-09, § Verify on s2n-bignum point routines)* **Verify toward AWS-LC:** 1.17× → 0.99× (verify_std 1.01×).
-- **Smaller levers**, each estimated: comb w = 7 (37 windows, 151 KB table) ≈ −3 µs on sign for +63 KB; an addition chain for
-  `sqrt` (compressed-key decoding) ≈ −2 µs. std's `EcdsaP256Sha256.sign` spends ~8 µs over `ecdsaSign` in its generic nonce
+- *(done 2026-12-11)* **`sqrt` addition chain** (`Fe.sqrtCandidate`, exponent `(p+1)/4 = 2^254 − 2^222 + 2^190 + 2^94`, 31 mul +
+  253 sq, branch-free) for compressed-key decoding; estimated ≈ −2 µs, not yet measured. `powConst` stays as the test oracle.
+- **Smaller levers**, each estimated: comb w = 7 (37 windows, 151 KB table) ≈ −3 µs on sign for +63 KB. std's `EcdsaP256Sha256.sign` spends ~8 µs over `ecdsaSign` in its generic nonce
   derivation and codecs, which this module cannot reach.
 ## Anchoring
 
