@@ -989,6 +989,7 @@ test {
     _ = candles_;
     _ = @import("candles_core.zig");
     _ = @import("candles_test.zig");
+    _ = @import("candles_diff_test.zig");
     // END candles tests
     _ = @import("testhelp.zig");
     _ = @import("vs_kit.zig");

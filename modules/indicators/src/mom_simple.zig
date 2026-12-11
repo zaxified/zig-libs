@@ -2594,3 +2594,41 @@ test "mom / roc family: the f64 vector batch equals the core's steps bit for bit
         }
     }
 }
+
+test "ultosc: the f64 batch equals the core's steps when the series ends flat (scalar lanes of the chunk), and at the ring's edge" {
+    const thp = @import("testhelp.zig");
+    var prng = std.Random.DefaultPrng.init(0x0175_F1A7);
+    const r = prng.random();
+    const n_max = 760;
+    var h: [n_max]f64 = undefined;
+    var l: [n_max]f64 = undefined;
+    var c: [n_max]f64 = undefined;
+    var m: f64 = 100.0;
+    for (0..n_max) |i| {
+        m *= 1.0 + (r.float(f64) - 0.5) * 0.04;
+        h[i] = m * 1.001;
+        l[i] = m * 0.999;
+        c[i] = l[i] + (h[i] - l[i]) * r.float(f64);
+    }
+    const params = [_]UltoscParams{ .{}, .{ .period1 = 1, .period2 = 1, .period3 = 1 }, .{ .period1 = 3, .period2 = 5, .period3 = 9 }, .{ .period1 = 5, .period2 = 50, .period3 = 256 }, .{ .period1 = 5, .period2 = 50, .period3 = 257 }, .{ .period1 = 2, .period2 = 255, .period3 = 258 } };
+    // lengths with every remainder of the lane width of four, the last stretch exactly flat (all terms zero)
+    for ([_]usize{ 400, 401, 402, 403, 700, 701, 702, 703, 760 }) |n| {
+        var hh = h;
+        var ll = l;
+        var cc = c;
+        for (n - 70..n) |i| {
+            hh[i] = cc[n - 71];
+            ll[i] = cc[n - 71];
+            cc[i] = cc[n - 71];
+        }
+        const ins = .{ .high = @as([]const f64, hh[0..n]), .low = @as([]const f64, ll[0..n]), .close = @as([]const f64, cc[0..n]) };
+        for (params) |p| {
+            var got: [n_max]f64 = undefined;
+            var want: [n_max]f64 = undefined;
+            const lb = try ultosc(f64, hh[0..n], ll[0..n], cc[0..n], got[0..n], p);
+            const lb2 = try vs.batch(f64, ULTOSC, p, ins, .{@as([]f64, want[0..n])});
+            try std.testing.expectEqual(lb2, lb);
+            for (0..n) |i| try std.testing.expect(thp.sameBits(got[i], want[i]));
+        }
+    }
+}

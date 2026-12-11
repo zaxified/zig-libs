@@ -645,3 +645,67 @@ test "kSeriesSplit vector window path is bit for bit kSeries (finite, non-zero b
         for (want, got) |a, b| try testing.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
     }
 }
+
+test "kSeriesSplit: a NaN high or low is left to the automaton; the flat-window tolerance is 1e-14 of the extremes" {
+    const n = 203;
+    var h: [n]f64 = undefined;
+    var l: [n]f64 = undefined;
+    var c: [n]f64 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x570C_1E14);
+    const rand = prng.random();
+    for (&h, &l, &c, 0..) |*hv, *lv, *cv, i| {
+        // stretches of 20 bars whose high - low is 5e-10, 5e-12 (5e-14 of the price), 5e-13 (5e-15) and 0
+        const width: f64 = switch (i / 20 % 4) {
+            0 => 5e-10,
+            1 => 5e-12,
+            2 => 5e-13,
+            else => 0.0,
+        };
+        lv.* = 100.0 + @as(f64, @floatFromInt(i / 80));
+        hv.* = lv.* + width * (0.5 + 0.5 * rand.float(f64));
+        cv.* = lv.* + (hv.* - lv.*) * rand.float(f64);
+    }
+    var want: [n]f64 = undefined;
+    var got: [n]f64 = undefined;
+    var tmp: [n]f64 = undefined;
+    for ([_]usize{ 1, 2, 5, 14 }) |period| {
+        kSeries(f64, &h, &l, &c, &want, period);
+        kSeriesSplit(f64, &h, &l, &c, &got, &tmp, period);
+        for (want, got) |a, b| try testing.expect((std.math.isNan(a) and std.math.isNan(b)) or @as(u64, @bitCast(a)) == @as(u64, @bitCast(b)));
+    }
+    // a NaN in the highs, then in the lows: the vector scan would skip it, the automaton does not
+    for ([_]usize{ 0, 1 }) |which| {
+        var h2 = h;
+        var l2 = l;
+        if (which == 0) h2[90] = std.math.nan(f64) else l2[110] = std.math.nan(f64);
+        for ([_]usize{ 3, 14 }) |period| {
+            kSeries(f64, &h2, &l2, &c, &want, period);
+            kSeriesSplit(f64, &h2, &l2, &c, &got, &tmp, period);
+            for (want, got) |a, b| try testing.expect((std.math.isNan(a) and std.math.isNan(b)) or @as(u64, @bitCast(a)) == @as(u64, @bitCast(b)));
+        }
+    }
+}
+
+test "kSeriesSplit: zeros of both signs among the highs or lows are left to the automaton (an extremum's sign is not order-free)" {
+    const n = 64;
+    var want: [n]f64 = undefined;
+    var got: [n]f64 = undefined;
+    var tmp: [n]f64 = undefined;
+    var h: [n]f64 = undefined;
+    var l: [n]f64 = undefined;
+    var c: [n]f64 = undefined;
+    for ([_]usize{ 0, 1 }) |which| {
+        for (0..n) |i| {
+            const z: f64 = if (i % 2 == 0) 0.0 else -0.0;
+            // lows: a zero of either sign is the minimum of every window; highs: the same mirrored below zero
+            l[i] = if (which == 0) z else -5.0 - @as(f64, @floatFromInt(i % 3));
+            h[i] = if (which == 0) 5.0 + @as(f64, @floatFromInt(i % 3)) else z;
+            c[i] = if (i % 3 == 0) -0.0 else 0.0;
+        }
+        for ([_]usize{ 2, 3, 5, 16 }) |period| {
+            kSeries(f64, &h, &l, &c, &want, period);
+            kSeriesSplit(f64, &h, &l, &c, &got, &tmp, period);
+            for (want, got) |a, b| try testing.expect((std.math.isNan(a) and std.math.isNan(b)) or @as(u64, @bitCast(a)) == @as(u64, @bitCast(b)));
+        }
+    }
+}

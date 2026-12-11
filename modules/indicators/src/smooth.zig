@@ -876,3 +876,28 @@ test "sma/wma: a NaN enters the running sums and poisons everything after it (as
     try testing.expectApproxEqAbs(@as(f64, 5.0 / 3.0), out[1], 1e-15);
     for (out[2..]) |v| try testing.expect(std.math.isNan(v));
 }
+
+test "SmaCore / WmaCore: steadyRun leaves the state `step` would have left (continued with step afterwards)" {
+    var prng = std.Random.DefaultPrng.init(0x57EA_D1);
+    const r = prng.random();
+    const n = 160;
+    var x: [n]f64 = undefined;
+    for (&x) |*v| v.* = 100.0 + (r.float(f64) - 0.5) * 30.0;
+    const src = SliceSrc(f64){ .xs = &x };
+    inline for (.{ SmaCore, WmaCore }) |C| {
+        for ([_]usize{ 1, 2, 3, 5, 13 }) |per| {
+            // splits: inside the warm-up tail, just after it, and after the WMA's first re-anchor (8 * period bars)
+            for ([_]usize{ per + 1, per + 9, 8 * per + per + 2 }) |split| {
+                if (split >= n) continue;
+                var a = try C.init(.{ .period = per });
+                var b = try C.init(.{ .period = per });
+                var got: [n]f64 = undefined;
+                var want: [n]f64 = undefined;
+                runCore(f64, &a, x[0..split], got[0..split], false);
+                for (split..n) |i| got[i] = a.step(src, x[i]) orelse std.math.nan(f64);
+                for (0..n) |i| want[i] = b.step(src, x[i]) orelse std.math.nan(f64);
+                for (got, want) |g, w| try testing.expectEqual(@as(u64, @bitCast(w)), @as(u64, @bitCast(g)));
+            }
+        }
+    }
+}
