@@ -471,6 +471,48 @@ test "RelationCache: every field is copied, nothing leaks when an allocation fai
     }
 }
 
+test "RelationCache: max_entries refuses a new OID, never a re-description; remove and count" {
+    var d: Decoder = .{};
+    var cache: pgoutput.RelationCache = .init(testing.allocator);
+    defer cache.deinit();
+    cache.max_entries = 2;
+    var oid: u32 = 100;
+    while (oid < 103) : (oid += 1) {
+        var b: B = .{};
+        _ = b.u8_('R').int(u32, oid).cstr("public").cstr("t").u8_('d').int(i16, 1);
+        _ = b.u8_(1).cstr("id").int(u32, 23).int(i32, -1);
+        const rel = (try d.decode(b.get())).relation;
+        if (oid < 102) {
+            try cache.put(&rel);
+        } else {
+            try testing.expectError(error.TooManyRelations, cache.put(&rel));
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), cache.count());
+    try testing.expectEqual(@as(?*const pgoutput.RelationCache.Entry, null), cache.get(102));
+    // A kept OID described again (the server does so after ALTER TABLE) is always accepted at the limit.
+    {
+        var b: B = .{};
+        _ = b.u8_('R').int(u32, 101).cstr("public").cstr("t2").u8_('d').int(i16, 0);
+        try cache.put(&(try d.decode(b.get())).relation);
+        try testing.expectEqualStrings("t2", cache.get(101).?.name);
+    }
+    // remove frees a slot (and the entry's memory: the testing allocator checks).
+    try testing.expect(cache.remove(100));
+    try testing.expect(!cache.remove(100));
+    try testing.expectEqual(@as(usize, 1), cache.count());
+    var b: B = .{};
+    _ = b.u8_('R').int(u32, 102).cstr("public").cstr("t3").u8_('d').int(i16, 0);
+    try cache.put(&(try d.decode(b.get())).relation);
+    try testing.expectEqual(@as(usize, 2), cache.count());
+    // null = no limit.
+    cache.max_entries = null;
+    b = .{};
+    _ = b.u8_('R').int(u32, 103).cstr("public").cstr("t4").u8_('d').int(i16, 0);
+    try cache.put(&(try d.decode(b.get())).relation);
+    try testing.expectEqual(@as(usize, 3), cache.count());
+}
+
 test "Truncate: cascade and restart-identity are separate bits" {
     var d: Decoder = .{};
     var b: B = .{};

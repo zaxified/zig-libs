@@ -114,6 +114,11 @@ decodes what travels inside the stream.
   A stream per connection.
 - `TRUNCATE … RESTART IDENTITY` makes the server send the Relation messages again before the
   Truncate (the relation cache was invalidated). `RelationCache.put` replaces the entry.
+  The cache is unbounded by default because the protocol is ("the protocol assumes that the client is
+  capable of remembering this metadata for as many relations as needed"; a relation is described once per
+  session, so eviction would make its rows undecodable). `RelationCache.max_entries` is an opt-in fuse: a new
+  OID past it is `error.TooManyRelations` (a re-description of a kept OID is always accepted) and the consumer
+  restarts the stream or raises it; `remove` drops a relation the consumer knows is gone, `count` reports the size.
 - A transaction known to be aborted before decoding reaches it is not streamed at all (PostgreSQL
   16+ drops it in the reorder buffer); Stream Abort appears for a transaction aborted while it
   streams.
@@ -180,5 +185,4 @@ See *What this module is, and what it is not*.
 
 ## Backlog / deferred
 
-- `RelationCache` grows with every distinct relation OID the server describes (bounded by the
-  publication in practice).
+None.
