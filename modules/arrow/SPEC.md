@@ -52,9 +52,8 @@ deterministic fuzz driver, with a read that ends in an error and never in a cras
 golden files compared with their JSON through an oracle written from the JSON's own encoding; pure Zig with
 ZSTD and LZ4_FRAME built in both ways, no C, no `libarrow`. Nothing here is a measured lead, so the scope is not `ahead`.
 **Where we are behind** (→ *Backlog / deferred*, *What is deliberately not done*): the types the format has and `dataframe` has no column for (Union,
-Interval) are refused; Map is read as a list of its entries struct, so a write-back loses the "map" tag (Arrow C++,
-arrow-rs and polars 2.x keep a map type of their own); the view types, RunEndEncoded, Map and Decimal32/64/256 are
-read but never written; LZ4_FRAME is written only at LZ4's fast levels (liblz4's
+Interval) are refused, as `dataframe`'s reference polars refuses them (*What is deliberately not done*); the view
+types, RunEndEncoded and Decimal32/64/256 are read but never written; LZ4_FRAME is written only at LZ4's fast levels (liblz4's
 levels 3..12, LZ4 HC, are refused: the `lz4` module has no HC); there is no
 zero-copy or memory-mapped read (the incremental `StreamReader` / `StreamWriter` over `std.Io` exist, for the
 stream format only: no incremental file); the writer's output is read by pyarrow (`tools/interop.zig`, 12 files agree) and it is
@@ -77,8 +76,8 @@ hostile stream ends in an error, within the limits below, never in a crash or an
 storage and copies every buffer — no zero-copy views over the input), Parquet, the JSON integration format as an
 output, and the types `dataframe` has no column for (Interval, Union) — those are refused
 (`Unsupported`). RunEndEncoded is read expanded into a plain column, BinaryView / Utf8View as `binary` /
-`text`, ListView / LargeListView as `list`, Map as a `list` of its entries `struct`, Decimal32 / Decimal64 /
-Decimal256 as `decimal`; none of them is written.
+`text`, ListView / LargeListView as `list`, Decimal32 / Decimal64 / Decimal256 as `decimal`; none of them is
+written. A Map reads into `dataframe`'s `map` column and is written back as a Map.
 
 ## Incremental stream IO
 
@@ -191,14 +190,15 @@ declared length sizes the output buffer (`lz4.decompressInto`), so a frame that 
 | `boxed` storage | `Unsupported` (no Arrow type short of a dense union) | — |
 | (the values' column) | — | RunEndEncoded (Int16/32/64 run ends) → the values' type, runs expanded |
 | `text` / `binary` / `list` | — | Utf8View / BinaryView (inline or variadic-buffer views, copied) / ListView, LargeListView (offsets + sizes, copied) |
-| `list` of `struct` (key, value) | — | Map: a list of its entries struct under the file's own field names (`entries` / `key` / `value` when canonical), `keysSorted` dropped; written back as a List of Struct (the "map" tag is lost) |
+| `map` (entries `struct` of key, value) | Map (Int32 offsets; entries field as declared, else `entries`; entries and key not nullable; `keysSorted` false) | Map under the file's own field names (`entries` / `key` / `value` when canonical), `keysSorted` dropped |
 
-**Map (owner decision).** `dataframe` has no map column, so a Map reads as what it physically is,
-`list<struct<key, value>>` — what polars read it as until 1.39 (`DataType::List` of the entries field;
-polars-core `datatypes/field.rs`) and still does without its `dtype-map` feature, and what pandas gets from
-pyarrow (a list of `(key, value)` tuples). Arrow C++ (`MapType`), arrow-rs (`DataType::Map`) and polars 2.x
-(`dtype-map`, on in its Python build) keep a map type of their own; a write-back from this module is a List of
-Struct. Field names are kept as the file gives them, as arrow-rs does (`ipc/convert.rs`); Arrow C++ renames the
+**Map.** Read into `dataframe`'s `map` column (since 2026-12-11; before, a `list` of its entries struct, written back
+as a List of Struct), as Arrow C++ (`MapType`), arrow-rs (`DataType::Map`) and polars 2.1 (`Map(K, V)`, measured:
+it round-trips a Map as `map<large_string, …>`) keep a map type of their own; a `map` column is written as a Map,
+so a Map read and written back stays one. Entries keep their order and a repeated key is kept (polars stores
+them so). On write the entries field takes the name the column declares (what a read gave it), else `entries`,
+and the entries and key fields are not nullable; a null entry, a null key or an entry that is not a two-field
+record is `error.Unsupported`; `keysSorted` is written false (nothing here sorts or checks the keys). Field names are kept as the file gives them, as arrow-rs does (`ipc/convert.rs`); Arrow C++ renames the
 key and value fields to `key` / `value` on read and writes the entries as `entries`. The rules both C++
 (`ipc/metadata_internal.cc`, `MapArray::ValidateChildData`) and arrow-rs (`MapArray::try_new`) enforce, as
 Schema.fbs states them ("neither the entries field nor the key field may be nullable"), are `error.Malformed`
@@ -351,7 +351,7 @@ hostile shape with `fb.Builder` and reads it under a byte-capped allocator; `src
 - **View types:** a `variadicBufferCounts` list or buffer count that does not fit the view fields, a view outside
   its batch's variadic buffers or whose 4-byte prefix is not the data's start, and a list view's offset or size outside
   its batch's child are `error.Malformed` (see *View types and ListView*).
-- Refused on read (`Unsupported`): Interval, Union,
+- Refused on read (`Unsupported`): Interval, Union (*What is deliberately not done*),
   tensors. Every structural defect — a buffer shorter than its node, offsets running backwards or past the data, an
   index outside its dictionary, node or buffer counts not matching the schema, a column length not the batch's —
   is `error.Malformed`.
@@ -369,7 +369,7 @@ Sets: `custom_metadata`, `dictionary`, `dictionary_unsigned`, `duplicate_fieldna
 struct dictionary whose two fields share one), from `4.0.0-shareddict` `shared_dict` (two columns, one
 dictionary), and from `2.0.0-compression` `zstd`, `uncompressible_zstd`, `lz4` and `uncompressible_lz4`
 (ZSTD and LZ4_FRAME body compression), from `cpp-21.0.0` `decimal32`, `decimal64`, `run_end_encoded`, `binary_view` and
-`list_view`, and `map` and `map_non_canonical` (a Map as a list of its entries; the latter's `.stream`, written
+`list_view`, and `map` and `map_non_canonical` (a Map as a `map` column; the latter's `.stream`, written
 by Arrow C++, carries the canonical `entries` / `key` / `value` names, its `.arrow_file` the JSON's own, and
 either is accepted as the file's); `datetime`, `decimal` and (from
 `cpp-21.0.0`) `decimal256` are `Unsupported` by default and compared under `lossy` (the Decimal256 oracle parses
@@ -462,7 +462,9 @@ reads one batch on its own.
   against 7.3 / 4.0 ms warm). pyarrow's zero-copy `read_all` is printed for information (83x warm).
 - **Foreign reader over our bytes** (`zig build interop-arrow`, `tools/interop.zig` + `tools/check_ours.py`): the sample frame
   written as stream and as file, uncompressed / ZSTD / LZ4_FRAME, one batch and three, 12 files, each read by pyarrow 26.0.1 and
-  compared column by column (Arrow type string and values); needs `python3 -m venv tools/arrow-venv && tools/arrow-venv/bin/pip install pyarrow`.
+  compared column by column (Arrow type string and values; since 2026-12-11 a `map` column too, its key field not nullable
+  and `keys_sorted` false); and the other way, a Map pyarrow writes under its own field names (`k` / `v`, a repeated key)
+  read by ours as a `map` column and written back (`readPyarrowMap`); needs `python3 -m venv tools/arrow-venv && tools/arrow-venv/bin/pip install pyarrow`.
 - **Big endian** (`src/golden_test.zig`, `1.0.0-bigendian`): 18 sets and a refused one (Interval), the same data as the little-endian
   sets stored big endian, read and compared with the same integration JSON.
 - **No-panic sweep** (`src/sweep_test.zig`): every reading entry point (`readStream`, `readFile`, `openFile` + `readBatch`) over every
@@ -481,9 +483,16 @@ reads one batch on its own.
 - **Feather V1** — deprecated upstream since 25.0; not planned.
 - **LZ4 HC levels (liblz4 3..12) on write — superseded by something external:** `error.Unsupported` until the
   `lz4` module has HC (its Backlog B2); the fast levels are written.
-- **Reading the types `dataframe` has no column for, as themselves.** Interval and Union stay `Unsupported` until
-  `dataframe` has column kinds for them (→ Backlog). RunEndEncoded, the view types and Map are read only as the plain
-  columns they encode — Map as a list of its entries struct; writing them would need column kinds of their own.
+- **Interval and Union — never, unless `dataframe`'s reference gains them.** `dataframe` follows polars for its
+  types (its SPEC, § Reference roles; owner 2026-11-29), and where polars has nothing, pandas; this module's behaviour
+  follows the reference too (owner 2026-11-17). Measured 2026-12-11 against polars 2.1.0 and pandas 3.1.0
+  (`~/CML/active/20261211-o5-map/probe*.py`): **Union** (dense and sparse) is refused by both ("cannot create series
+  from Union"; "No known equivalent Pandas block"). **Interval** is refused by polars in all three units — MONTH_DAY_NANO
+  only behind its environment switch `POLARS_IMPORT_INTERVAL_AS_STRUCT`, which its own message calls unstable (a
+  struct of months, days, nanoseconds), and YEAR_MONTH / DAY_TIME not even then; pandas reads MONTH_DAY_NANO as
+  Python `DateOffset` objects, a cell kind no column here has. So both stay `error.Unsupported` on read, lossy or not.
+- **RunEndEncoded, the view types, Decimal32/64/256 on write.** Read as the plain columns they encode; writing them
+  would need column kinds of their own, which `dataframe` (polars) does not have.
 
 ## Open
 
@@ -498,13 +507,6 @@ reads one batch on its own.
 
 ## Backlog / deferred
 
-- **Keep the "map" tag.** Needs a map column kind in `dataframe` (or a tag on a `list` column); then a Map would read
-  into it and be written back as a Map, as Arrow C++, arrow-rs and polars 2.x round-trip it. Today the write-back is a
-  List of Struct. Waits for `dataframe`.
-- **Union (dense and sparse).** Needs a `dataframe` column kind (`boxed` has no stable meaning on the wire); same for
-  the writer. Not here until `dataframe` has one.
-- **Interval (YEAR_MONTH, DAY_TIME, MONTH_DAY_NANO).** No `dataframe` column; reading as an int or a struct would lose
-  the type. Needs a column kind first.
 - **Performance, the P line (measured 2026-12-10, bench shield, ReleaseFast, warm allocator both sides, pyarrow 26.0.0):**
   `write` 6.1 ms against 6.0 ms (1.01-1.03x), `read` 3.5 ms against 3.3 ms (1.07-1.08x); was 13.6x / 9.3x (2026-12-10
   baseline, cold, 74.7 / 27.6 ms) before the block paths, `write` 7.3 ms (1.30x) before the body was built straight into
