@@ -239,3 +239,45 @@ test "ECT-ALGORITHM 00-80-C2-02 (mask 0xFF) spreads node :1's I-SID 1 tree over 
     const sets = [_][]const bum.NodeId{&m};
     try testing.expectError(error.MissingBridgeId, bum.buildAllWith(testing.allocator, &g, &sets, .{ .ect = &short }));
 }
+
+test "buildAllWith: every (source, I-SID) tree is the ECT tree of that source; an exactly sized table is accepted" {
+    var g = try buildGraph(testing.allocator);
+    defer g.deinit();
+    const ids = figureBridgeIds(); // exactly one BridgeID per node: no slack
+    const ect = try spf.Ect.fromAlgorithm(0x0080C202, &ids);
+    var m: [4]bum.NodeId = undefined;
+    for (spbm_members, 0..) |x, i| m[i] = x - 1;
+    const sets = [_][]const bum.NodeId{ &m, &.{} };
+    var all = try bum.buildAllWith(testing.allocator, &g, &sets, .{ .ect = &ect });
+    defer all.deinit();
+    try testing.expectEqual(@as(usize, 7 * 2), all.trees.len);
+    // The same fixed expectation as above (RFC 6329 §12, mask 0xFF): node :1 forwards over all three links.
+    var out: [8]u8 = undefined;
+    var n: usize = 0;
+    for (all.get(0, 0).?.replicateTo(0)) |c| {
+        out[n] = ifToward(1, @intCast(c + 1));
+        n += 1;
+    }
+    std.mem.sort(u8, out[0..n], {}, std.sort.asc(u8));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, out[0..n]);
+    // The precondition holds for the whole call, also when there is no tree to build (no I-SIDs): one entry
+    // short is an error, not an empty result.
+    const one_short = try spf.Ect.fromAlgorithm(0x0080C202, ids[0..6]);
+    try testing.expectError(error.MissingBridgeId, bum.buildAllWith(testing.allocator, &g, &.{}, .{ .ect = &one_short }));
+    var empty = try bum.buildAllWith(testing.allocator, &g, &.{}, .{ .ect = &ect });
+    empty.deinit();
+    // Every source agrees with the single-tree entry point under the same options.
+    var source: bum.NodeId = 0;
+    while (source < 7) : (source += 1) {
+        for (sets, 0..) |members, isid| {
+            var one = try bum.buildWith(testing.allocator, &g, source, members, .{ .ect = &ect });
+            defer one.deinit();
+            const t = all.get(source, isid).?;
+            var node: bum.NodeId = 0;
+            while (node < 7) : (node += 1) {
+                try testing.expectEqualSlices(bum.NodeId, one.replicateTo(node), t.replicateTo(node));
+                try testing.expectEqual(one.rpfIngress(node), t.rpfIngress(node));
+            }
+        }
+    }
+}

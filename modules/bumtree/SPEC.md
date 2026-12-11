@@ -6,7 +6,7 @@
 
 **Scope:** mvp — IEEE 802.1aq-2012 SPBM multicast trees (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-11-25 (41/41) · src 0f28747f7b329d49
+**Audit:** review 2026-08-06 · mutation 2026-12-11 (48/48) · src 118de63d7ac2639e
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — tree data structure (keyword review, 2026-10-07)
 
@@ -157,6 +157,7 @@ Offline only — pure logic, no live-interop surface; the RFC 6329 example (Anch
   untrusted input (the card's Hardening line).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
+- **Delta mutation 2026-12-11** (`Options.ect`, `buildAllWith`, `MissingBridgeId`): 7 mutants, 7 killed (2 only after a new test: the up-front BridgeID-table size check in `buildAllWith`, masked by `ectTree`'s own check unless no tree is built — exact-size and one-short tables, an empty I-SID list).
 - **Delta mutation 2026-11-25:** 17 mutants, 17 killed, 0 open.
 
 ## What is deliberately not done
