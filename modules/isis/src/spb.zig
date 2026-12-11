@@ -205,6 +205,64 @@ pub fn encodeSpbInstance(inst: SpbInstance, tuples: []const VidTuple, out: []u8)
     return b.written();
 }
 
+// ── SPB Link Metric sub-TLV (type 29, inside Extended IS Reachability #22) ────
+
+/// Sub-TLV type numbers carried within an Extended IS Reachability (#22) or
+/// MT IS Neighbours (#222) entry, per RFC 6329 §15.1.
+pub const ext_is_sub = struct {
+    pub const spb_metric: u8 = 29;
+};
+
+/// The SPB Link Metric ("SPB-Metric", sub-TLV 29) of one adjacency
+/// (RFC 6329 §15.1): the link's SPB cost, separate from the IS-IS metric.
+/// An adjacency without it carries no SPB traffic; `metric == max_metric`
+/// means SPB parameters disagree across the link and it Must Not be used.
+pub const SpbMetric = struct {
+    /// SPB-LINK-METRIC, 24-bit.
+    metric: u24,
+    /// Num of Ports.
+    num_ports: u8,
+    /// The IEEE port identifier of this link.
+    port_id: u16,
+
+    /// Value length: 3 (metric) + 1 (num ports) + 2 (port identifier).
+    pub const len: usize = 6;
+    /// 2^24 - 1: "the link Must Not be used for carrying SPB traffic".
+    pub const max_metric: u24 = 0xFF_FFFF;
+
+    pub fn decode(value: []const u8) ParseError!SpbMetric {
+        if (value.len < len) return error.BadLength;
+        return .{
+            .metric = std.mem.readInt(u24, value[0..3], .big),
+            .num_ports = value[3],
+            .port_id = std.mem.readInt(u16, value[4..6], .big),
+        };
+    }
+
+    /// The first SPB-Metric in an entry's sub-TLV bytes
+    /// (`ExtIsReachEntry.sub_tlvs`), or null when there is none. A malformed
+    /// sub-TLV stream or a short SPB-Metric reads as absent.
+    pub fn find(sub_tlvs: []const u8) ?SpbMetric {
+        var it = tlv.TlvIterator.init(sub_tlvs);
+        while (it.next() catch return null) |t| {
+            if (t.code == ext_is_sub.spb_metric) return decode(t.value) catch null;
+        }
+        return null;
+    }
+};
+
+/// Builds an SPB-Metric (type 29) sub-TLV into `out`, returning the filled
+/// prefix; pass it as the `sub_tlvs` of `tlvs.addExtendedIsReach`.
+pub fn encodeSpbMetric(m: SpbMetric, out: []u8) tlv.BuildError![]const u8 {
+    var v: [SpbMetric.len]u8 = undefined;
+    std.mem.writeInt(u24, v[0..3], m.metric, .big);
+    v[3] = m.num_ports;
+    std.mem.writeInt(u16, v[4..6], m.port_id, .big);
+    var b = tlv.Builder.init(out);
+    try b.addTlv(ext_is_sub.spb_metric, &v);
+    return b.written();
+}
+
 // ── SPBM Service Identifier and Unicast Address sub-TLV (type 3) ──────────────
 
 /// One I-SID membership entry of an SPBM-SI sub-TLV (4 octets): the T/R bits

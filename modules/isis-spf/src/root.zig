@@ -211,9 +211,24 @@ pub const Options = struct {
     /// rather than a correct-but-asymmetric table it cannot use. Either way
     /// `RouteTable.asymmetric_links` reports the count.
     reject_asymmetric: bool = false,
+    /// Compute the table an IEEE 802.1aq (SPB) bridge computes for one ECT-ALGORITHM
+    /// (00-80-C2-01 .. 00-80-C2-10, as `isis.spb.VidTuple.ect_algorithm` carries it), per RFC 6329:
+    ///   - a link's cost is its SPB-LINK-METRIC (sub-TLV 29 of the #22 entry, `isis.spb.SpbMetric`),
+    ///     the larger of the two ends' values in both directions (§11, §15.1); an adjacency without
+    ///     SPB-Metric, or with the value 2^24-1, carries no SPB traffic and is left out (§15.1);
+    ///   - a node's BridgeID is the Bridge Priority of its SPB Instance sub-TLV (MT-Capability #144,
+    ///     MT-ID 0; the lowest-numbered fragment that carries one) ‖ its system-id (§11). A system that
+    ///     advertises no SPB Instance is not an SPB bridge and takes no part; a local system without
+    ///     one gets an empty table;
+    ///   - equal-cost ties go to `spf-ect`'s `ectTree` under that algorithm's mask (§11-12).
+    /// Old-style #2 and LAN (pseudonode) adjacencies carry no SPB-Metric here and are not used.
+    /// `null` (default): ordinary IS-IS SPF as described above. One table per ECT-ALGORITHM; a
+    /// bridge with several B-VIDs calls this once per algorithm its ECT-VID tuples use.
+    /// Needs `max_paths <= 1` (an ECT selects one path; `error.EctWithEcmp` otherwise).
+    ect_algorithm: ?u32 = null,
 };
 
-/// `computeWith` fails for three reasons only.
+/// `computeWith` fails for these reasons only.
 pub const Error = Allocator.Error || error{
     /// A link was advertised in both directions with **different** metrics,
     /// and `Options.reject_asymmetric` was set. The engine represents this
@@ -226,6 +241,10 @@ pub const Error = Allocator.Error || error{
     /// flooded/forged LSDB. Surfaced rather than turned into a multi-gigabyte
     /// allocation.
     NodeIdTooLarge,
+    /// `Options.ect_algorithm` is not one of 00-80-C2-01 .. 00-80-C2-10.
+    UnknownEctAlgorithm,
+    /// `Options.ect_algorithm` with `max_paths > 1`.
+    EctWithEcmp,
 };
 
 /// The computed forwarding table — routes sorted ascending by destination
@@ -355,6 +374,8 @@ pub fn compute(gpa: Allocator, db: *const lsdb.Lsdb, local: SystemId, now: Time)
         // want to tell the two apart call `computeWith`, whose error set names
         // it.
         error.NodeIdTooLarge => error.OutOfMemory,
+        // Unreachable by construction: only `ect_algorithm` raises them.
+        error.UnknownEctAlgorithm, error.EctWithEcmp => unreachable,
     };
 }
 
@@ -388,6 +409,7 @@ pub fn computeWith(
         .prefixes = opts.prefixes,
         .level2 = opts.level2,
         .attached_default = opts.attached_default,
+        .ect_algorithm = opts.ect_algorithm,
     });
 }
 
@@ -415,7 +437,11 @@ const InternalOptions = struct {
     prefixes: bool = false,
     level2: bool = false,
     attached_default: bool = false,
+    ect_algorithm: ?u32 = null,
 };
+
+/// A system's SPB Bridge Priority and the LSP fragment it came from (the lowest wins).
+const BridgePrio = struct { frag: u8, prio: u16 };
 
 fn computeInternal(
     gpa: Allocator,
@@ -424,6 +450,15 @@ fn computeInternal(
     now: Time,
     opts: InternalOptions,
 ) Error!RouteTable {
+    const ect_mode = opts.ect_algorithm != null;
+    if (opts.ect_algorithm) |alg| {
+        _ = try spf.Ect.fromAlgorithm(alg, &.{});
+        if (opts.max_paths > 1) return error.EctWithEcmp;
+    }
+    // ECT mode: each SPB bridge's Bridge Priority (its BridgeID's upper 16 bits).
+    var bridge_prio: std.AutoHashMapUnmanaged(SystemId, BridgePrio) = .empty;
+    defer bridge_prio.deinit(gpa);
+
     // ── 1. extract directed advertisements + the set of LSP origins ──────────
     // directed: (from ++ to) → best (minimum) advertised metric, from ⟶ to.
     var directed: std.AutoHashMapUnmanaged([12]u8, spf.Weight) = .empty;
@@ -501,6 +536,15 @@ fn computeInternal(
             isis.tlvs.code.extended_is_reachability => {
                 var eit = isis.tlvs.ExtIsReachIterator.init(t.value);
                 while (eit.next() catch break) |e| {
+                    if (ect_mode) {
+                        // RFC 6329 §15.1: SPB runs on the SPB-LINK-METRIC; no sub-TLV 29, or
+                        // 2^24-1, means no SPB traffic on this adjacency. Point-to-point only.
+                        if (e.neighbour_id[6] != 0) continue;
+                        const m = isis.spb.SpbMetric.find(e.sub_tlvs) orelse continue;
+                        if (m.metric == isis.spb.SpbMetric.max_metric) continue;
+                        try addDirected(gpa, &directed, from, e.neighbour_id[0..6].*, m.metric);
+                        continue;
+                    }
                     // RFC 5305 §3 max-link-metric: this direction MUST NOT be
                     // considered during normal SPF. Excluded outright — not
                     // added as an edge at all — rather than admitted at its
@@ -516,6 +560,7 @@ fn computeInternal(
                 }
             },
             isis.tlvs.code.is_neighbours_lsp => {
+                if (ect_mode) continue; // no SPB-Metric in an old-style entry
                 var iit = isis.tlvs.IsReachIterator.init(t.value) catch continue;
                 while (iit.next() catch break) |e| {
                     // Old-style default metric: the value is the low 6 bits; the
@@ -525,6 +570,20 @@ fn computeInternal(
                         continue;
                     }
                     try addDirected(gpa, &directed, from, e.neighbour_id[0..6].*, e.default_metric & 0x3f);
+                }
+            },
+            isis.tlvs.code.mt_capability => {
+                if (!ect_mode) continue;
+                const cap = isis.spb.MtCapability.decode(t.value) catch continue;
+                if (cap.mt_id != 0) continue;
+                var sit = cap.subTlvIterator();
+                while (sit.next() catch break) |s| {
+                    if (s.code != isis.spb.sub.spb_instance) continue;
+                    const inst = isis.spb.SpbInstance.decode(s.value) catch continue;
+                    const frag = lsp.lsp_id[7];
+                    const gop = try bridge_prio.getOrPut(gpa, from);
+                    if (!gop.found_existing or frag < gop.value_ptr.frag) gop.value_ptr.* = .{ .frag = frag, .prio = inst.bridge_priority };
+                    break;
                 }
             },
             isis.tlvs.code.protocols_supported => {
@@ -596,6 +655,8 @@ fn computeInternal(
 
         // §7.2.8.2: both ISs must report the link, or it is not used at all.
         if (opts.require_two_way and rev == null) continue;
+        // ECT mode: only links between two SPB bridges.
+        if (ect_mode and !(bridge_prio.contains(a) and bridge_prio.contains(b))) continue;
 
         // Report the asymmetry once per unordered pair (at the lower id's
         // entry). The metrics themselves are NOT reconciled — each arc keeps
@@ -608,7 +669,9 @@ fn computeInternal(
         var key: [12]u8 = undefined;
         key[0..6].* = a;
         key[6..12].* = b;
-        try arcs.put(gpa, key, fwd);
+        // RFC 6329 §11: SPB uses the larger of the two advertised SPB-LINK-METRICs both ways.
+        const weight = if (ect_mode) @max(fwd, rev orelse fwd) else fwd;
+        try arcs.put(gpa, key, weight);
 
         // Positive-control path only (`require_two_way = false`): a link
         // reported by just one endpoint has no metric for the other
@@ -650,7 +713,7 @@ fn computeInternal(
             try id_set.put(gpa, kv.key_ptr[0..6].*, {});
             try id_set.put(gpa, kv.key_ptr[6..12].*, {});
         }
-        if (origins.contains(local)) try id_set.put(gpa, local, {});
+        if (origins.contains(local) and (!ect_mode or bridge_prio.contains(local))) try id_set.put(gpa, local, {});
     }
 
     // Local not in the graph → degenerate empty table (documented).
@@ -694,7 +757,18 @@ fn computeInternal(
     }
 
     const local_node = id_to_node.get(local).?;
-    var tree = try spf.shortestPathTree(gpa, &graph, local_node);
+    var tree = if (opts.ect_algorithm) |alg| ect: {
+        // BridgeID = Bridge Priority ‖ SYSID (RFC 6329 §11); every node here has a priority,
+        // since ECT mode admits only arcs between SPB bridges and the local one needs one too.
+        const bids = try gpa.alloc(u64, node_count);
+        defer gpa.free(bids);
+        for (node_to_id, bids) |id, *bid| bid.* = (@as(u64, bridge_prio.get(id).?.prio) << 48) | std.mem.readInt(u48, &id, .big);
+        const ect = try spf.Ect.fromAlgorithm(alg, bids);
+        break :ect spf.ectTree(gpa, &graph, local_node, &ect) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.MissingBridgeId => unreachable, // bids.len == node_count == graph.nodeCount()
+        };
+    } else try spf.shortestPathTree(gpa, &graph, local_node);
     defer tree.deinit();
 
     // ── 5. first hops per reachable node ─────────────────────────────────────
@@ -2369,6 +2443,10 @@ const spf_seeds = [_][]const u8{
     seed("160C" ++ "0000000000" ++ "0A" ++ "00" ++ "00000A" ++ "0000"), // a length one octet past the 11-octet record
     seed("16FF" ++ "0000000000" ++ "0A" ++ "00" ++ "00000A" ++ "00"), // a TLV length that lies about the region
     seed("831B010614010003001B0384AABBCCDDEEFF0703800000070000D7"), // a whole LSP as the region: the front door, not the traversal
+    // SPB: an SPB Instance (priority 0x8000) and two #22 entries with SPB-Metric 5, so ECT mode builds a tree.
+    seed("9017" ++ "0000" ++ "0113" ++ "8000000000000001" ++ "00000000" ++ "8000" ++ "00000001" ++ "00" ++
+        "1613" ++ "00000000000A00" ++ "00000A" ++ "08" ++ "1D06000005010001" ++
+        "1613" ++ "00000000000B00" ++ "00000A" ++ "08" ++ "1D06000005010001"),
     seed("DEADBEEF"), // four octets that are not a TLV
     seed(""), // the empty region
 };
@@ -2413,14 +2491,22 @@ fn driveSpf(gpa: std.mem.Allocator, input: []const u8) !usize {
     rt.deinit();
 
     var rt2 = computeWith(gpa, &db, local, 0, .{ .reject_asymmetric = true }) catch |e| switch (e) {
-        error.OutOfMemory, error.AsymmetricMetric, error.NodeIdTooLarge => return routes,
+        error.OutOfMemory, error.AsymmetricMetric, error.NodeIdTooLarge, error.UnknownEctAlgorithm, error.EctWithEcmp => return routes,
     };
     rt2.deinit();
+
+    // ECT mode over the same bytes (an LSDB without SPB TLVs yields an empty table, never a crash).
+    const alg = spf.ect_algorithm_first + @as(u32, if (input.len != 0) input[0] & 0x0f else 0);
+    var rt3 = computeWith(gpa, &db, local, 0, .{ .ect_algorithm = alg }) catch |e| switch (e) {
+        error.OutOfMemory, error.AsymmetricMetric, error.NodeIdTooLarge, error.UnknownEctAlgorithm, error.EctWithEcmp => return routes,
+    };
+    if (rt3.routes.len > 1) ComputeMark.mark(.ect_tree);
+    rt3.deinit();
     return routes;
 }
 
 const fz = @import("fuzz_test.zig");
-const ComputeMark = fz.Marker(enum { empty, edges, self_only, front_door_stored });
+const ComputeMark = fz.Marker(enum { empty, edges, self_only, front_door_stored, ect_tree });
 const ModelMark = fz.Marker(enum { reachable_agrees, unreachable_agrees, one_way_dropped, max_metric_dropped, multi_hop });
 
 fn fuzzComputeOverLsdbSmith(_: void, smith: *testing.Smith) anyerror!void {
@@ -2566,8 +2652,8 @@ test "corpus: every SPF seed reaches the graph builder, and the route count is p
         if (n > 1) with_edges += 1; // more than the local self route
     }
     try testing.expectEqual(spf_seeds.len - 1, nonempty); // the empty region is deliberate
-    try testing.expectEqual(@as(usize, 8), routes);
-    try testing.expectEqual(@as(usize, 2), with_edges);
+    try testing.expectEqual(@as(usize, 10), routes);
+    try testing.expectEqual(@as(usize, 3), with_edges);
 
     // The "before", executable rather than written in a comment: what the
     // collapsed draw produced for EVERY seed, since it handed `driveSpf` a
@@ -3191,4 +3277,215 @@ test "attached default: nearest attached system, per supported family, only for 
 test {
     _ = leak;
     _ = @import("bench.zig");
+}
+
+// ── IEEE 802.1aq ECT mode (`Options.ect_algorithm`, RFC 6329 §11-12, §15.1) ─────
+
+const SpbLink = struct {
+    nbr: SystemId,
+    /// SPB-LINK-METRIC (sub-TLV 29); `null` leaves the sub-TLV out.
+    spb: ?u24,
+    /// The ordinary IS-IS metric of the #22 entry, which ECT mode must ignore.
+    isis_metric: u24 = 77,
+};
+
+/// One SPB bridge's LSP: an SPB Instance with `prio` (none when `null`) in MT-Capability #144
+/// (MT-ID 0), and one #22 entry per link carrying its SPB-Metric.
+fn insertSpbNode(db: *lsdb.Lsdb, origin: SystemId, prio: ?u16, links: []const SpbLink, fragment: u8) !void {
+    var buf: [1024]u8 = undefined;
+    var b = try isis.pdu.LspBuilder.init(&buf, .{
+        .remaining_lifetime = 1000,
+        .lsp_id = .{ origin[0], origin[1], origin[2], origin[3], origin[4], origin[5], 0, fragment },
+        .sequence_number = 1,
+        .flags = .{ .partition_repair = false, .attached = 0, .overload = false, .is_type = 1 },
+    });
+    if (prio) |p| {
+        var sub_buf: [64]u8 = undefined;
+        const inst_tlv = try isis.spb.encodeSpbInstance(.{
+            .cist_root_id = @splat(0),
+            .cist_external_root_path_cost = 0,
+            .bridge_priority = p,
+            .spsourceid_auto = false,
+            .spsourceid = origin[5],
+            .num_trees = 0,
+            .tuple_bytes = &.{},
+        }, &.{}, &sub_buf);
+        try isis.spb.addMtCapability(&b.tlvs, isis.tlvs.code.mt_capability, false, 0, inst_tlv);
+    }
+    for (links) |l| {
+        var sub_buf: [16]u8 = undefined;
+        const sub_tlvs: []const u8 = if (l.spb) |m| try isis.spb.encodeSpbMetric(.{ .metric = m, .num_ports = 1, .port_id = 0x8001 }, &sub_buf) else &.{};
+        try isis.tlvs.addExtendedIsReach(&b.tlvs, .{ l.nbr[0], l.nbr[1], l.nbr[2], l.nbr[3], l.nbr[4], l.nbr[5], 0 }, l.isis_metric, sub_tlvs);
+    }
+    _ = try db.insert(b.finishStamped(), null, 0);
+}
+
+/// RFC 6329 Figure 2's node `:n` (B-MAC 4455-6677-000n used as the SYSID).
+fn fig2(n: u8) SystemId {
+    return .{ 0x44, 0x55, 0x66, 0x77, 0x00, n };
+}
+
+/// RFC 6329 Figure 2: 7 bridges, 12 links, all SPB costs 1; Bridge Priority `prios[n]` for `:n`.
+fn fig2Db(gpa: Allocator, local: u8, prios: [8]u16) !lsdb.Lsdb {
+    var db = lsdb.Lsdb.init(gpa, cfgFor(fig2(local)));
+    errdefer db.deinit();
+    const links = [_][2]u8{ .{ 1, 4 }, .{ 1, 2 }, .{ 1, 6 }, .{ 4, 5 }, .{ 4, 2 }, .{ 2, 5 }, .{ 2, 3 }, .{ 2, 6 }, .{ 2, 7 }, .{ 5, 3 }, .{ 6, 7 }, .{ 7, 3 } };
+    var n: u8 = 1;
+    while (n <= 7) : (n += 1) {
+        var mine: [8]SpbLink = undefined;
+        var k: usize = 0;
+        for (links) |l| {
+            const other = if (l[0] == n) l[1] else if (l[1] == n) l[0] else continue;
+            mine[k] = .{ .nbr = fig2(other), .spb = 1 };
+            k += 1;
+        }
+        try insertSpbNode(&db, fig2(n), prios[n], mine[0..k], 0);
+    }
+    return db;
+}
+
+fn ectNextHop(gpa: Allocator, db: *const lsdb.Lsdb, local: SystemId, alg: u32, dest: SystemId) !?SystemId {
+    var t = try computeWith(gpa, db, local, 0, .{ .ect_algorithm = alg });
+    defer t.deinit();
+    return t.nextHop(dest);
+}
+
+test "ECT mode: RFC 6329 Figure 2 — node :1's SPT (§6) and the §5 two-hop paths, from an LSDB" {
+    const gpa = testing.allocator;
+    const zero: [8]u16 = @splat(0);
+    {
+        var db = try fig2Db(gpa, 1, zero);
+        defer db.deinit();
+        var t = try computeWith(gpa, &db, fig2(1), 0, .{ .ect_algorithm = 0x0080C201 });
+        defer t.deinit();
+        // §6: "{ 1->4, 1->6, 1->2->3, 1->2->5, 1->2->7 }"; costs are the SPB-Metric 1, not the IS-IS 77.
+        const want = [_]struct { d: u8, nh: u8, m: u64 }{
+            .{ .d = 1, .nh = 1, .m = 0 }, .{ .d = 2, .nh = 2, .m = 1 }, .{ .d = 3, .nh = 2, .m = 2 },
+            .{ .d = 4, .nh = 4, .m = 1 }, .{ .d = 5, .nh = 2, .m = 2 }, .{ .d = 6, .nh = 6, .m = 1 },
+            .{ .d = 7, .nh = 2, .m = 2 },
+        };
+        try testing.expectEqual(want.len, t.routes.len);
+        for (want, t.routes) |w, r| {
+            try testing.expectEqual(fig2(w.d), r.dest);
+            try testing.expectEqual(fig2(w.nh), r.next_hop);
+            try testing.expectEqual(w.m, r.metric);
+        }
+    }
+    // §5: "{ 1-2-3, 1-2-5, 1-2-7, 6-2-5, 4-2-7, 4-1-6, 5-2-7, 6-2-3, 4-2-3 }", in both directions.
+    const two_hop = [_][3]u8{ .{ 1, 2, 3 }, .{ 1, 2, 5 }, .{ 1, 2, 7 }, .{ 6, 2, 5 }, .{ 4, 2, 7 }, .{ 4, 1, 6 }, .{ 5, 2, 7 }, .{ 6, 2, 3 }, .{ 4, 2, 3 } };
+    for (two_hop) |p| {
+        for ([_][2]u8{ .{ p[0], p[2] }, .{ p[2], p[0] } }) |ends| {
+            var db = try fig2Db(gpa, ends[0], zero);
+            defer db.deinit();
+            try testing.expectEqual(@as(?SystemId, fig2(p[1])), try ectNextHop(gpa, &db, fig2(ends[0]), 0x0080C201, fig2(ends[1])));
+        }
+    }
+}
+
+test "ECT mode: the mask and the Bridge Priority pick the other paths (RFC 6329 §11-12)" {
+    const gpa = testing.allocator;
+    var prios: [8]u16 = @splat(0);
+    {
+        var db = try fig2Db(gpa, 1, prios);
+        defer db.deinit();
+        // 00-80-C2-02 inverts the BridgeID: the larger intermediate wins — 1..5 via :4, not :2.
+        try testing.expectEqual(@as(?SystemId, fig2(4)), try ectNextHop(gpa, &db, fig2(1), 0x0080C202, fig2(5)));
+        // 1..7 under the default rule: via :2 (§11 example).
+        try testing.expectEqual(@as(?SystemId, fig2(2)), try ectNextHop(gpa, &db, fig2(1), 0x0080C201, fig2(7)));
+    }
+    {
+        var db = try fig2Db(gpa, 4, prios);
+        defer db.deinit();
+        try testing.expectEqual(@as(?SystemId, fig2(2)), try ectNextHop(gpa, &db, fig2(4), 0x0080C202, fig2(6)));
+    }
+    // §11: "raising the Bridge Priority of node :2 above that of node :6" moves 1..7 onto :6.
+    prios[2] = 1;
+    var db = try fig2Db(gpa, 1, prios);
+    defer db.deinit();
+    try testing.expectEqual(@as(?SystemId, fig2(6)), try ectNextHop(gpa, &db, fig2(1), 0x0080C201, fig2(7)));
+    // Plain IS-IS SPF on the same database ignores SPB entirely: IS-IS metric 77 per hop.
+    var plain = try compute(gpa, &db, fig2(1), 0);
+    defer plain.deinit();
+    try testing.expectEqual(@as(?Route, .{ .dest = fig2(7), .next_hop = fig2(2), .metric = 154 }), plain.lookup(fig2(7)));
+}
+
+test "ECT mode: the larger SPB-LINK-METRIC of the two ends is used both ways (RFC 6329 §11, §15.1)" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    const c = sysId(3);
+    // a-b advertised 1 by a and 9 by b → 9 both ways; a-c-b costs 4+4 = 8 < 9.
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    try insertSpbNode(&db, a, 0, &.{ .{ .nbr = b, .spb = 1 }, .{ .nbr = c, .spb = 4 } }, 0);
+    try insertSpbNode(&db, b, 0, &.{ .{ .nbr = a, .spb = 9 }, .{ .nbr = c, .spb = 4 } }, 0);
+    try insertSpbNode(&db, c, 0, &.{ .{ .nbr = a, .spb = 4 }, .{ .nbr = b, .spb = 4 } }, 0);
+    for ([_]SystemId{ a, b }) |local| {
+        var t = try computeWith(gpa, &db, local, 0, .{ .ect_algorithm = 0x0080C201 });
+        defer t.deinit();
+        const other = if (std.mem.eql(u8, &local, &a)) b else a;
+        try testing.expectEqual(@as(?Route, .{ .dest = other, .next_hop = c, .metric = 8 }), t.lookup(other));
+        try testing.expectEqual(@as(u32, 1), t.asymmetric_links);
+    }
+    try testing.expectError(error.AsymmetricMetric, computeWith(gpa, &db, a, 0, .{ .ect_algorithm = 0x0080C201, .reject_asymmetric = true }));
+}
+
+test "ECT mode: no SPB-Metric, the 2^24-1 SPB-Metric, and a bridge without an SPB Instance take no part" {
+    const gpa = testing.allocator;
+    const a = sysId(1);
+    const b = sysId(2);
+    const c = sysId(3);
+    const d = sysId(4);
+    const e = sysId(5);
+    var db = lsdb.Lsdb.init(gpa, cfgFor(a));
+    defer db.deinit();
+    // a-b: b's end has no sub-TLV 29. a-c: c's end says 2^24-1. a-d: d has no SPB Instance.
+    // a-e: a proper SPB link. Plain SPF uses all four (IS-IS metric 77).
+    try insertSpbNode(&db, a, 0, &.{ .{ .nbr = b, .spb = 1 }, .{ .nbr = c, .spb = 1 }, .{ .nbr = d, .spb = 1 }, .{ .nbr = e, .spb = 1 } }, 0);
+    try insertSpbNode(&db, b, 0, &.{.{ .nbr = a, .spb = null }}, 0);
+    try insertSpbNode(&db, c, 0, &.{.{ .nbr = a, .spb = isis.spb.SpbMetric.max_metric }}, 0);
+    try insertSpbNode(&db, d, null, &.{.{ .nbr = a, .spb = 1 }}, 0);
+    try insertSpbNode(&db, e, 0, &.{.{ .nbr = a, .spb = 1 }}, 0);
+    var t = try computeWith(gpa, &db, a, 0, .{ .ect_algorithm = 0x0080C201 });
+    defer t.deinit();
+    try testing.expectEqual(@as(usize, 2), t.routes.len);
+    try testing.expectEqual(a, t.routes[0].dest);
+    try testing.expectEqual(@as(?Route, .{ .dest = e, .next_hop = e, .metric = 1 }), t.lookup(e));
+    var plain = try compute(gpa, &db, a, 0);
+    defer plain.deinit();
+    try testing.expectEqual(@as(usize, 5), plain.routes.len);
+    // A local system without an SPB Instance: empty table.
+    var td = try computeWith(gpa, &db, d, 0, .{ .ect_algorithm = 0x0080C201 });
+    defer td.deinit();
+    try testing.expectEqual(@as(usize, 0), td.routes.len);
+}
+
+test "ECT mode: a bridge's priority comes from its lowest fragment that carries an SPB Instance" {
+    const gpa = testing.allocator;
+    // Diamond 1-{2,6}-7 (Figure 2's §11 fork): :2 says priority 0 in fragment 1 and 5 in fragment 3;
+    // fragment 1 wins, so 1..7 still goes via :2. With fragment 1 saying 5, it goes via :6.
+    for ([_][2]u16{ .{ 0, 5 }, .{ 5, 0 } }) |pp| {
+        var db = lsdb.Lsdb.init(gpa, cfgFor(fig2(1)));
+        defer db.deinit();
+        try insertSpbNode(&db, fig2(1), 0, &.{ .{ .nbr = fig2(2), .spb = 1 }, .{ .nbr = fig2(6), .spb = 1 } }, 0);
+        try insertSpbNode(&db, fig2(2), null, &.{ .{ .nbr = fig2(1), .spb = 1 }, .{ .nbr = fig2(7), .spb = 1 } }, 0);
+        try insertSpbNode(&db, fig2(2), pp[1], &.{}, 3);
+        try insertSpbNode(&db, fig2(2), pp[0], &.{}, 1);
+        try insertSpbNode(&db, fig2(6), 0, &.{ .{ .nbr = fig2(1), .spb = 1 }, .{ .nbr = fig2(7), .spb = 1 } }, 0);
+        try insertSpbNode(&db, fig2(7), 0, &.{ .{ .nbr = fig2(2), .spb = 1 }, .{ .nbr = fig2(6), .spb = 1 } }, 0);
+        const want = if (pp[0] == 0) fig2(2) else fig2(6);
+        try testing.expectEqual(@as(?SystemId, want), try ectNextHop(gpa, &db, fig2(1), 0x0080C201, fig2(7)));
+    }
+}
+
+test "ECT mode: an unknown ECT-ALGORITHM and ECT with ECMP are refused" {
+    const gpa = testing.allocator;
+    var db = try fig2Db(gpa, 1, @splat(0));
+    defer db.deinit();
+    try testing.expectError(error.UnknownEctAlgorithm, computeWith(gpa, &db, fig2(1), 0, .{ .ect_algorithm = 0x0080C200 }));
+    try testing.expectError(error.UnknownEctAlgorithm, computeWith(gpa, &db, fig2(1), 0, .{ .ect_algorithm = 0x0080C211 }));
+    try testing.expectError(error.EctWithEcmp, computeWith(gpa, &db, fig2(1), 0, .{ .ect_algorithm = 0x0080C201, .max_paths = 2 }));
+    // max_paths 1 (and 0, which means 1) is fine.
+    var t = try computeWith(gpa, &db, fig2(1), 0, .{ .ect_algorithm = 0x0080C210, .max_paths = 1 });
+    t.deinit();
 }

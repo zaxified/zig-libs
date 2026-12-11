@@ -81,6 +81,15 @@ turns that into an error for callers who need it. A zero metric is clamped to 1
 (`spf-ect` rejects a zero weight, which could form a predecessor cycle).
 Old-style #2 metrics use the low 6 bits of the default-metric octet.
 
+## SPB / 802.1aq ECT mode
+
+`computeWith(..., .{ .ect_algorithm = 0x0080C201 .. 0x0080C210 })` computes the table an SPB bridge computes for
+that ECT-ALGORITHM (RFC 6329): links cost their SPB-LINK-METRIC (sub-TLV 29, the larger end both ways; none or
+2^24-1 = no SPB link), BridgeID = the SPB Instance's Bridge Priority ‖ system-id, equal-cost ties by
+`spf-ect.ectTree` with the algorithm's mask. Systems without an SPB Instance take no part; `#2` and LAN
+adjacencies are not used. One table per algorithm — `spbfib.buildSet` makes one FIB per B-VID from them.
+RFC 6329 Figure 2 (§5, §6) is reproduced from an LSDB.
+
 ## API sketch
 
 ```zig

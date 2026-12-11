@@ -246,6 +246,81 @@ fn lessEntry(_: void, a: Entry, b: Entry) bool {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Part A2 — one FIB per B-VID (the ECT-VID tuples of the SPB Instance)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One ECT-VID tuple's input to `buildSet`: its Base VID, its ECT-ALGORITHM, and the route table
+/// computed under that algorithm (`isis_spf.computeWith(..., .{ .ect_algorithm = ect_algorithm,
+/// .reject_asymmetric = true })`). B-VIDs that share an algorithm may share one table.
+pub const VidTable = struct {
+    base_vid: u12,
+    ect_algorithm: u32,
+    routes: *const spf.RouteTable,
+};
+
+/// One B-VID's unicast FIB in a `FibSet`.
+pub const VidFib = struct {
+    base_vid: u12,
+    ect_algorithm: u32,
+    fib: Fib,
+};
+
+/// The unicast FIBs of every B-VID a bridge uses (RFC 6329 §3.5.2 ECT-VID tuples): a real SPBM
+/// fabric spreads services over two or more B-VIDs, each forwarding on the paths its own
+/// ECT-ALGORITHM selects. `fibs` is sorted by `base_vid`. Caller-owned; free with `deinit`.
+pub const FibSet = struct {
+    gpa: Allocator,
+    fibs: []VidFib,
+
+    pub fn deinit(self: *FibSet) void {
+        for (self.fibs) |*v| v.fib.deinit();
+        self.gpa.free(self.fibs);
+        self.* = undefined;
+    }
+
+    /// The FIB of `base_vid`, or null when the set has no such B-VID.
+    pub fn forVid(self: *const FibSet, base_vid: u12) ?*const Fib {
+        for (self.fibs) |*v| if (v.base_vid == base_vid) return &v.fib;
+        return null;
+    }
+
+    /// The entry for a frame on B-VID `base_vid` with DA `dest_bmac`.
+    pub fn lookup(self: *const FibSet, base_vid: u12, dest_bmac: BMac) ?Entry {
+        const f = self.forVid(base_vid) orelse return null;
+        return f.lookup(dest_bmac);
+    }
+};
+
+pub const FibSetError = Allocator.Error || error{
+    /// Two inputs name the same Base VID.
+    DuplicateBaseVid,
+};
+
+/// One `build` per `tables` entry, keyed by its Base VID. Every FIB uses the same `bmac_map`
+/// (a node's B-MAC does not depend on the B-VID).
+pub fn buildSet(gpa: Allocator, tables: []const VidTable, bmac_map: []const BmacEntry) FibSetError!FibSet {
+    for (tables, 0..) |t, i| {
+        for (tables[0..i]) |u| if (u.base_vid == t.base_vid) return error.DuplicateBaseVid;
+    }
+    const fibs = try gpa.alloc(VidFib, tables.len);
+    var made: usize = 0;
+    errdefer {
+        for (fibs[0..made]) |*v| v.fib.deinit();
+        gpa.free(fibs);
+    }
+    for (tables) |t| {
+        fibs[made] = .{ .base_vid = t.base_vid, .ect_algorithm = t.ect_algorithm, .fib = try build(gpa, t.routes, bmac_map) };
+        made += 1;
+    }
+    std.mem.sort(VidFib, fibs, {}, struct {
+        fn less(_: void, a: VidFib, b: VidFib) bool {
+            return a.base_vid < b.base_vid;
+        }
+    }.less);
+    return .{ .gpa = gpa, .fibs = fibs };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Part B — the SPBM group multicast-DA
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -933,4 +1008,61 @@ test "mutation 2026-11-25: buildMcast carries spsourceid and isid through, and a
     var leaf = (try buildMcast(testing.allocator, &tree, 1, 0x04001, 0x123456, 100, &map)).?;
     defer leaf.deinit(testing.allocator);
     try testing.expectEqual(@as(?BMac, bmac(0)), leaf.rpf_ingress_bmac);
+}
+
+test "buildSet: sorted by B-VID, per-VID lookup, a duplicate B-VID refused, an empty set" {
+    const gpa = testing.allocator;
+    const a: SystemId = .{ 0, 0, 0, 0, 0, 1 };
+    const b: SystemId = .{ 0, 0, 0, 0, 0, 2 };
+    const c: SystemId = .{ 0, 0, 0, 0, 0, 3 };
+    var r1 = [_]spf.Route{ .{ .dest = a, .next_hop = a, .metric = 0 }, .{ .dest = c, .next_hop = b, .metric = 2 } };
+    var r2 = [_]spf.Route{ .{ .dest = a, .next_hop = a, .metric = 0 }, .{ .dest = c, .next_hop = c, .metric = 5 } };
+    const t1: spf.RouteTable = .{ .gpa = gpa, .routes = &r1 };
+    const t2: spf.RouteTable = .{ .gpa = gpa, .routes = &r2 };
+    const map = [_]BmacEntry{
+        .{ .system_id = a, .b_mac = .{ 2, 0, 0, 0, 0, 0xA } },
+        .{ .system_id = b, .b_mac = .{ 2, 0, 0, 0, 0, 0xB } },
+        .{ .system_id = c, .b_mac = .{ 2, 0, 0, 0, 0, 0xC } },
+    };
+    var set = try buildSet(gpa, &.{
+        .{ .base_vid = 20, .ect_algorithm = 0x0080C202, .routes = &t2 },
+        .{ .base_vid = 10, .ect_algorithm = 0x0080C201, .routes = &t1 },
+    }, &map);
+    defer set.deinit();
+    try testing.expectEqual(@as(usize, 2), set.fibs.len);
+    try testing.expectEqual(@as(u12, 10), set.fibs[0].base_vid);
+    try testing.expectEqual(@as(u32, 0x0080C201), set.fibs[0].ect_algorithm);
+    try testing.expectEqual(@as(u12, 20), set.fibs[1].base_vid);
+    try testing.expectEqual(map[1].b_mac, set.lookup(10, map[2].b_mac).?.next_hop_bmac);
+    try testing.expectEqual(map[2].b_mac, set.lookup(20, map[2].b_mac).?.next_hop_bmac);
+    try testing.expectEqual(@as(u64, 5), set.lookup(20, map[2].b_mac).?.metric);
+    try testing.expectEqual(@as(?Entry, null), set.lookup(30, map[2].b_mac));
+    try testing.expectEqual(@as(?*const Fib, null), set.forVid(11));
+    try testing.expect(set.forVid(20).? == &set.fibs[1].fib);
+
+    try testing.expectError(error.DuplicateBaseVid, buildSet(gpa, &.{
+        .{ .base_vid = 10, .ect_algorithm = 0x0080C201, .routes = &t1 },
+        .{ .base_vid = 10, .ect_algorithm = 0x0080C202, .routes = &t2 },
+    }, &map));
+    var empty = try buildSet(gpa, &.{}, &map);
+    defer empty.deinit();
+    try testing.expectEqual(@as(usize, 0), empty.fibs.len);
+}
+
+test "buildSet: an allocation failure part-way frees what was built" {
+    const a: SystemId = .{ 0, 0, 0, 0, 0, 1 };
+    var r = [_]spf.Route{.{ .dest = a, .next_hop = a, .metric = 0 }};
+    const t: spf.RouteTable = .{ .gpa = testing.allocator, .routes = &r };
+    const map = [_]BmacEntry{.{ .system_id = a, .b_mac = .{ 2, 0, 0, 0, 0, 1 } }};
+    const tables = [_]VidTable{
+        .{ .base_vid = 1, .ect_algorithm = 0x0080C201, .routes = &t },
+        .{ .base_vid = 2, .ect_algorithm = 0x0080C201, .routes = &t },
+        .{ .base_vid = 3, .ect_algorithm = 0x0080C201, .routes = &t },
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator, ts: []const VidTable, m: []const BmacEntry) !void {
+            var s = try buildSet(gpa, ts, m);
+            s.deinit();
+        }
+    }.run, .{ &tables, &map });
 }

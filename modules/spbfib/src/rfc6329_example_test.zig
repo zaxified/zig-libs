@@ -12,15 +12,13 @@
 //!
 //! What is NOT reproduced (not spbfib's job): the IN/IF and OUT/IF sets of the
 //! M rows (that is the per-source tree, `bumtree`, which asserts them in its
-//! own `rfc6329_example_test.zig`) and the BVID column (spbfib is a single-VID
-//! FIB, see SPEC "Backlog").
+//! own `rfc6329_example_test.zig`).
 //!
-//! Input caveat: `spbfib` consumes an `isis-spf` `RouteTable`, but `isis-lsdb`
-//! is not a dependency of this module, so the route tables are built from the
-//! RFC's own normative path list (p.12: the 2-hop shortest paths
-//! `{1-2-3, 1-2-5, 1-2-7, 6-2-5, 4-2-7, 4-1-6, 5-2-7, 6-2-3, 4-2-3}`; every
-//! other pair is a direct link). The SPF itself is anchored on the same figure
-//! in `bumtree` (over `spf-ect`, which `isis-spf` runs).
+//! Two inputs: the route tables built from the RFC's own normative path list
+//! (p.12: the 2-hop shortest paths `{1-2-3, 1-2-5, 1-2-7, 6-2-5, 4-2-7, 4-1-6,
+//! 5-2-7, 6-2-3, 4-2-3}`; every other pair is a direct link), and, at the end,
+//! the same figure as an IS-IS LSDB run through `isis-spf`'s ECT mode — which
+//! must yield exactly those tables at every node (end to end).
 
 const std = @import("std");
 const testing = std.testing;
@@ -207,4 +205,114 @@ test "RFC 6329 Figures 3/4: multicast group DA (SPSourceID = low 20 bits of B-MA
         try testing.expectEqual(sp, back.spsourceid);
         try testing.expectEqual(@as(u24, 1), back.isid);
     }
+}
+
+// ── End to end: LSDB → isis-spf (ECT mode) → spbfib ─────────────────────────────
+//
+// The same Figure 2 network as IS-IS LSPs: each node advertises an SPB Instance (Bridge Priority 0,
+// MT-Capability #144) and one #22 entry per link with SPB-Metric 1 (sub-TLV 29). `isis-spf` in ECT
+// mode must then produce exactly the route tables the RFC's path list implies (`routeTableFor`).
+
+const isis = @import("isis");
+const lsdb = @import("isis-lsdb");
+
+fn figure2Lsdb(gpa: std.mem.Allocator, local: u8) !lsdb.Lsdb {
+    var db = lsdb.Lsdb.init(gpa, .{ .local_system_id = bmacOf(local), .interface_count = 2, .capacity = 64 });
+    errdefer db.deinit();
+    var n: u8 = 1;
+    while (n <= 7) : (n += 1) {
+        const id = bmacOf(n);
+        var buf: [1024]u8 = undefined;
+        var b = try isis.pdu.LspBuilder.init(&buf, .{
+            .remaining_lifetime = 1000,
+            .lsp_id = id ++ [2]u8{ 0, 0 },
+            .sequence_number = 1,
+            .flags = .{ .partition_repair = false, .attached = 0, .overload = false, .is_type = 1 },
+        });
+        var inst_buf: [64]u8 = undefined;
+        const tuples = [_]isis.spb.VidTuple{.{ .use = true, .mode_spbm = true, .agreement = false, .ect_algorithm = 0x0080C201, .base_vid = 100, .spvid = 0 }};
+        const inst = try isis.spb.encodeSpbInstance(.{
+            .cist_root_id = @splat(0),
+            .cist_external_root_path_cost = 0,
+            .bridge_priority = 0,
+            .spsourceid_auto = false,
+            .spsourceid = 0x70000 | @as(u20, n),
+            .num_trees = 0,
+            .tuple_bytes = &.{},
+        }, &tuples, &inst_buf);
+        try isis.spb.addMtCapability(&b.tlvs, isis.tlvs.code.mt_capability, false, 0, inst);
+        var other: u8 = 1;
+        while (other <= 7) : (other += 1) {
+            const port = ifToward(n, other) orelse continue;
+            var sub_buf: [16]u8 = undefined;
+            const sub = try isis.spb.encodeSpbMetric(.{ .metric = 1, .num_ports = 1, .port_id = port }, &sub_buf);
+            // IS-IS metric 10: ECT mode must cost the links by the SPB-Metric, so the totals are hop counts.
+            try isis.tlvs.addExtendedIsReach(&b.tlvs, bmacOf(other) ++ [1]u8{0}, 10, sub);
+        }
+        _ = try db.insert(b.finishStamped(), null, 0);
+    }
+    return db;
+}
+
+fn ectTable(gpa: std.mem.Allocator, local: u8, alg: u32) !spf.RouteTable {
+    var db = try figure2Lsdb(gpa, local);
+    defer db.deinit();
+    return spf.computeWith(gpa, &db, bmacOf(local), 0, .{ .ect_algorithm = alg, .reject_asymmetric = true });
+}
+
+test "end to end: isis-spf in ECT mode over the Figure 2 LSDB yields the RFC's route table at every node" {
+    const gpa = testing.allocator;
+    var root: u8 = 1;
+    while (root <= 7) : (root += 1) {
+        var got = try ectTable(gpa, root, 0x0080C201);
+        defer got.deinit();
+        var want = try routeTableFor(gpa, root);
+        defer want.deinit();
+        try testing.expectEqualSlices(spf.Route, want.routes, got.routes);
+    }
+}
+
+test "end to end: Figures 3 and 4 unicast rows on B-VID 100 through a FibSet" {
+    const gpa = testing.allocator;
+    var map: [7]fib_mod.BmacEntry = undefined;
+    for (&map, 0..) |*e, i| e.* = .{ .system_id = bmacOf(@intCast(i + 1)), .b_mac = bmacOf(@intCast(i + 1)) };
+    const figs = [_]struct { root: u8, rows: [6][2]u8 }{
+        .{ .root = 1, .rows = .{ .{ 2, 2 }, .{ 3, 2 }, .{ 4, 1 }, .{ 5, 2 }, .{ 6, 3 }, .{ 7, 2 } } },
+        .{ .root = 2, .rows = .{ .{ 1, 1 }, .{ 3, 2 }, .{ 4, 4 }, .{ 5, 3 }, .{ 6, 6 }, .{ 7, 5 } } },
+    };
+    for (figs) |f| {
+        var table = try ectTable(gpa, f.root, 0x0080C201);
+        defer table.deinit();
+        var set = try fib_mod.buildSet(gpa, &.{.{ .base_vid = 100, .ect_algorithm = 0x0080C201, .routes = &table }}, &map);
+        defer set.deinit();
+        for (f.rows) |r| {
+            const e = set.lookup(100, bmacOf(r[0])).?;
+            try testing.expectEqual(r[1], ifToward(f.root, e.next_hop_bmac[5]).?);
+        }
+        try testing.expectEqual(@as(?fib_mod.Entry, null), set.lookup(101, bmacOf(3)));
+    }
+}
+
+test "end to end: two B-VIDs on two ECT-ALGORITHMs forward :1 → :5 on different paths (RFC 6329 §12)" {
+    const gpa = testing.allocator;
+    var map: [7]fib_mod.BmacEntry = undefined;
+    for (&map, 0..) |*e, i| e.* = .{ .system_id = bmacOf(@intCast(i + 1)), .b_mac = bmacOf(@intCast(i + 1)) };
+    var low = try ectTable(gpa, 1, 0x0080C201);
+    defer low.deinit();
+    var high = try ectTable(gpa, 1, 0x0080C202);
+    defer high.deinit();
+    var set = try fib_mod.buildSet(gpa, &.{
+        .{ .base_vid = 101, .ect_algorithm = 0x0080C202, .routes = &high },
+        .{ .base_vid = 100, .ect_algorithm = 0x0080C201, .routes = &low },
+    }, &map);
+    defer set.deinit();
+    try testing.expectEqual(@as(u12, 100), set.fibs[0].base_vid);
+    try testing.expectEqual(@as(u12, 101), set.fibs[1].base_vid);
+    // 1..5: {1-2-5, 1-4-5}. 00-80-C2-01 takes the lower BridgeID (:2), 00-80-C2-02 inverts it (:4).
+    try testing.expectEqual(bmacOf(2), set.lookup(100, bmacOf(5)).?.next_hop_bmac);
+    try testing.expectEqual(bmacOf(4), set.lookup(101, bmacOf(5)).?.next_hop_bmac);
+    // 1..7: {1-2-7, 1-6-7} → :2 and :6.
+    try testing.expectEqual(bmacOf(2), set.lookup(100, bmacOf(7)).?.next_hop_bmac);
+    try testing.expectEqual(bmacOf(6), set.lookup(101, bmacOf(7)).?.next_hop_bmac);
+    try testing.expectEqual(@as(u64, 2), set.lookup(101, bmacOf(5)).?.metric);
 }

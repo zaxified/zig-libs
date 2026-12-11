@@ -104,6 +104,19 @@ if (fib.lookup(dest_bmac)) |e| {
 
 // The group DA for a BUM frame this node sources on an I-SID:
 const da = spbfib.groupDa(my_spsourceid, isid);
+
+// Several B-VIDs (the ECT-VID tuples of this bridge's SPB Instance): one route table per
+// ECT-ALGORITHM from isis-spf's ECT mode, one FIB per B-VID.
+var low = try spf.computeWith(gpa, &lsdb, local_system_id, now, .{ .ect_algorithm = 0x0080C201, .reject_asymmetric = true });
+defer low.deinit();
+var high = try spf.computeWith(gpa, &lsdb, local_system_id, now, .{ .ect_algorithm = 0x0080C202, .reject_asymmetric = true });
+defer high.deinit();
+var set = try spbfib.buildSet(gpa, &.{
+    .{ .base_vid = 100, .ect_algorithm = 0x0080C201, .routes = &low },
+    .{ .base_vid = 101, .ect_algorithm = 0x0080C202, .routes = &high },
+}, &bmac_map);
+defer set.deinit();
+_ = set.lookup(101, dest_bmac);
 ```
 
 `build` uses correct destination-B-MAC keying; `buildWith(..., .{
@@ -118,8 +131,7 @@ consumes that table read-only.
 
 ## Not provided
 
-No TLV parsing (the caller extracts the B-MAC map and SPSourceIDs from the SPB sub-TLVs via `isis/spb`), no per-B-VID
-FIB set, no multicast FDB, no port mapping, no programming of a bridge, no I-SID membership. What is refused on purpose
+No TLV parsing (the caller extracts the B-MAC map and SPSourceIDs from the SPB sub-TLVs via `isis/spb`), no programming of a bridge, no I-SID membership. What is refused on purpose
 is in `SPEC.md` *What is deliberately not done*; what is open is in *Backlog / deferred*.
 
 ## Verify

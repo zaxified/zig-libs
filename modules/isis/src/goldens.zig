@@ -737,3 +737,62 @@ test "golden L2 PSNP (Wireshark-anchored): decode recovers the L2 type code and 
     const e = (try ei.next()).?;
     try testing.expectEqual(@as(u32, 5), e.sequence_number);
 }
+
+// ── Golden 10: L1 LSP whose Extended IS Reachability entry carries SPB-Metric ──
+//
+// Command:
+//   scripts/gen/dissect.py --frame llc --fields '83 1b 01 06 12 01 00 03 00 30 04
+//   b0 00 00 00 00 00 01 00 00 00 00 00 01 00 00 01 16 13 00 00 00 00 00 02 00
+//   00 00 0a 08 1d 06 00 00 14 01 80 01'
+//
+// Wireshark 4.6 printed:
+//   frame.protocols == "eth:llc:osi:isis:isis.lsp"
+//   isis.lsp.ext_is_reachability.is_neighbor_id == 0000.0000.0002.00
+//   isis.lsp.ext_is_reachability.metric == 10
+//   isis.lsp.ext_is_reachability.subclvs_length == 8
+//   isis.lsp.ext_is_reachability.code == 29 = Code: SPB-Metric (29)
+//   isis.lsp.ext_is_reachability.length == 6
+//   isis.lsp.spb.link_metric == 0x000014 (20)
+//   isis.lsp.spb.port_count == 1
+//   isis.lsp.spb.port_id == 0x8001 (32769)
+const golden_lsp_spb_metric = [_]u8{
+    0x83, 0x1b, 0x01, 0x06, 0x12, 0x01, 0x00, 0x03,
+    0x00, 0x30, 0x04, 0xb0, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x01, 0x16, 0x13, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0a, 0x08,
+    0x1d, 0x06, 0x00, 0x00, 0x14, 0x01, 0x80, 0x01,
+};
+
+test "golden LSP + SPB-Metric sub-TLV 29 (Wireshark-anchored): builder reproduces the exact bytes" {
+    var sub_buf: [16]u8 = undefined;
+    const sub_tlv = try spb.encodeSpbMetric(.{ .metric = 20, .num_ports = 1, .port_id = 0x8001 }, &sub_buf);
+    var buf: [128]u8 = undefined;
+    var b = try pdu.LspBuilder.init(&buf, .{
+        .remaining_lifetime = 1200,
+        .lsp_id = .{ 0, 0, 0, 0, 0, 1, 0, 0 },
+        .sequence_number = 1,
+        .flags = .{ .partition_repair = false, .attached = 0, .overload = false, .is_type = 1 },
+        .max_area_addresses = 3,
+    });
+    try tlvs.addExtendedIsReach(&b.tlvs, .{ 0, 0, 0, 0, 0, 2, 0 }, 10, sub_tlv);
+    try testing.expectEqualSlices(u8, &golden_lsp_spb_metric, b.finish());
+}
+
+test "golden LSP + SPB-Metric sub-TLV 29 (Wireshark-anchored): decode recovers every field" {
+    const p = try pdu.Lsp.decode(&golden_lsp_spb_metric);
+    var ei = tlvs.ExtIsReachIterator.init((try tlv.findFirst(p.tlv_bytes, tlvs.code.extended_is_reachability)).?);
+    const e = (try ei.next()).?;
+    try testing.expectEqual(@as(u24, 10), e.metric);
+    const m = spb.SpbMetric.find(e.sub_tlvs).?;
+    try testing.expectEqual(@as(u24, 20), m.metric);
+    try testing.expectEqual(@as(u8, 1), m.num_ports);
+    try testing.expectEqual(@as(u16, 0x8001), m.port_id);
+    // Absent, short, and behind a malformed sub-TLV: no metric.
+    try testing.expectEqual(@as(?spb.SpbMetric, null), spb.SpbMetric.find(&.{}));
+    try testing.expectEqual(@as(?spb.SpbMetric, null), spb.SpbMetric.find(&.{ 0x1d, 0x03, 0x00, 0x00, 0x14 }));
+    try testing.expectEqual(@as(?spb.SpbMetric, null), spb.SpbMetric.find(&.{ 0x1d, 0x09, 0x00 }));
+    // Another sub-TLV first, then SPB-Metric.
+    const m2 = spb.SpbMetric.find(&.{ 0xfa, 0x01, 0x00, 0x1d, 0x06, 0x00, 0x00, 0x07, 0x00, 0x00, 0x02 }).?;
+    try testing.expectEqual(@as(u24, 7), m2.metric);
+}

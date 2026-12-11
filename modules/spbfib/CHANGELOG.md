@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-11** — **ADDITIVE:** one FIB per B-VID: `buildSet` (`VidTable` → `FibSet` of `VidFib`, sorted by Base VID; `forVid`, `lookup(vid, bmac)`; `error.DuplicateBaseVid`), fed by `isis-spf`'s new `Options.ect_algorithm` (one route table per ECT-ALGORITHM). Test-only dependencies `isis`/`isis-lsdb`: RFC 6329 Figure 2 now runs end to end (LSDB → `isis-spf` ECT mode → FIB) at all 7 nodes, Figures 3/4 through a `FibSet` on B-VID 100, and two B-VIDs on 00-80-C2-01/-02 forwarding :1 → :5 and :1 → :7 on different paths. Closes the Backlog item "Per-B-VID FIB set" and the Open item "End-to-end LSDB → isis-spf → spbfib is not tested".
+
 - **2026-11-21** — **NEW (additive API; new dependency on `bumtree`):** `buildMcast` (the multicast FDB entry of one node from a `bumtree` tree: group DA, RPF ingress B-MAC, pruned egress B-MACs, local delivery; `McastEntry`, `NodeBmac`, `error.UnknownBmac`), and `PortBinding` / `portFor` (a next-hop B-MAC to the caller's egress interface). The unicast FIB is unchanged.
 - **2026-10-05** — Mutation run: 25 of 26 killed, 1 equivalent; 1 test added (only
   metric 0 is a local route). No code change.

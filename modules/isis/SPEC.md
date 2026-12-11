@@ -131,6 +131,11 @@ against the IANA IS-IS TLV and sub-TLV code-point registries:
   (of 144): 6-octet B-MAC, 2-octet `Res(4) | Base-VID(12)`, then N × 4-octet
   I-SID entries `T|R|Res(6) · I-SID(24)`. T = transmit-allowed, R =
   receive-allowed.
+- **SPB Link Metric ("SPB-Metric") = sub-TLV 29** of an Extended IS Reachability
+  (#22) or MT IS Neighbours (#222) entry (RFC 6329 §15.1): 3-octet SPB-LINK-METRIC,
+  1-octet Num of Ports, 2-octet Port Identifier (`spb.SpbMetric`, `SpbMetric.find`
+  over an entry's `sub_tlvs`, `encodeSpbMetric`). 2^24-1 (`SpbMetric.max_metric`)
+  means the link Must Not carry SPB traffic. Pinned against Wireshark 4.6 in golden 10.
 
 The bit orderings (V bit at position 20 of the SPB-Inst word; Base-VID in the
 **low** 12 bits of the SPBM-SI 2-octet field; T/R as the two MSBs of each I-SID

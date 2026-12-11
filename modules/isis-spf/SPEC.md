@@ -43,6 +43,16 @@ no I/O, no clock (time is only forwarded to `isis-lsdb` so lifetimes age to the
 caller's `now`). Point-to-point links and LAN segments (via the LSP of the pseudonode,
 §3.2b) are routed; IP prefixes, ECMP, overload and the attached default are opt-in or default-on options of `Options`; out of scope: *What is deliberately not done*.
 
+**ECT mode (`Options.ect_algorithm`, 2026-12-11).** The table an IEEE 802.1aq (SPB) bridge computes for one
+ECT-ALGORITHM (00-80-C2-01 .. 00-80-C2-10), per RFC 6329: links cost their SPB-LINK-METRIC (sub-TLV 29 of the
+#22 entry), the larger of the two ends' values in both directions (§11, §15.1); an adjacency without SPB-Metric
+or with 2^24-1 is left out (§15.1); a node's BridgeID is the Bridge Priority of its SPB Instance (MT-Capability
+#144, MT-ID 0, lowest fragment carrying one) ‖ its system-id (§11); a system without an SPB Instance takes no
+part (a local one gets an empty table); equal-cost ties go to `spf-ect.ectTree` with that algorithm's mask
+(§11-12). Old-style #2 and LAN (pseudonode) adjacencies are not used in this mode. `max_paths > 1` is refused
+(`error.EctWithEcmp`), an algorithm outside the 16 is `error.UnknownEctAlgorithm`. One computation per
+algorithm; `spbfib.buildSet` turns them into one FIB per B-VID.
+
 ## 2. What each dependency provides
 
 - **`isis`** (codec) — `Lsp.decode` exposing `lsp_id [8]`, `tlv_bytes`, and
@@ -298,6 +308,12 @@ Test classes (`src/root.zig` unless noted):
 - **Robustness and degenerate cases:** a malformed reachability TLV skipped with the rest still routing, a
   dangling neighbour unreachable, empty LSDB, local absent, local isolated; a leak check under
   `std.testing.allocator`; determinism (identical databases give byte-identical, sorted tables).
+- **ECT mode:** RFC 6329 Figure 2 as LSPs (SPB Instance + SPB-Metric 1, IS-IS metric 77 that must be ignored):
+  node :1's SPT from §6 with SPB costs, every §5 two-hop path in both directions; the 00-80-C2-02 mask and a
+  raised Bridge Priority (§11's own example) moving paths; the larger SPB-Metric used both ways and
+  `reject_asymmetric` honoured; no SPB-Metric / 2^24-1 / no SPB Instance leaving a link or a bridge out; the
+  lowest fragment's priority winning; unknown algorithm and ECT with ECMP refused. `spbfib`'s
+  `rfc6329_example_test.zig` runs the same figure LSDB → this module → FIB at all 7 nodes.
 - **Asymmetric metrics:** each direction relaxes at its own metric, `asymmetric_links` counts and does not
   fire on a symmetric database, `reject_asymmetric` refuses.
 - **FRR anchor:** a five-router topology (an asymmetric link, an equal-cost tie) computed once by a real
@@ -306,6 +322,8 @@ Test classes (`src/root.zig` unless noted):
 - **Fuzz:** two harnesses run by testkit's deterministic driver as `ISIS_SPF_FUZZ` (`src/fuzz_test.zig`):
   `isis-spf-compute` (hostile TLV regions spliced into stamped LSPs, both `compute` entry points) and
   `isis-spf-model` (random two-way graphs against a Floyd-Warshall model), each with a fixed seed loop and
+  reach checks (`ect_tree`: ECT mode over the same bytes built a tree; an SPB seed carries an SPB Instance and
+  SPB-Metric entries; 200 000 runs 2026-12-11, 3 374 `ect_tree`, no failure),
   reach checks in every test run, and a corpus test that pins that the seeds reach the graph builder.
 - **Constant time:** n/a, SPF over public data.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
