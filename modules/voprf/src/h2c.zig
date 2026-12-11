@@ -136,9 +136,65 @@ pub fn Nist(
             return r;
         }
 
-        /// `x^c1` by left-to-right square-and-multiply over the PUBLIC
-        /// exponent's bits (the branch is on a comptime constant only).
+        /// One step of `powC1`'s schedule: square `sq` times, then multiply by
+        /// `x^(2*idx+1)` when `mul`.
+        const PowStep = struct { sq: u16, idx: u8, mul: bool };
+        const pow_window = 5;
+
+        /// Left-to-right sliding-window schedule of the PUBLIC exponent `c1`,
+        /// computed at comptime: each window is at most `pow_window` bits, starts
+        /// and ends on a set bit, and becomes one multiply by an odd power.
+        /// Square-and-multiply took one multiply per set bit: 127 for P-256,
+        /// 518 for P-521 (`c1 = 2^519 - 1`); this takes about one per 6 bits.
+        const pow_schedule = blk: {
+            @setEvalBranchQuota(200_000);
+            const e: comptime_int = c1;
+            var steps: [1024]PowStep = undefined;
+            var n: usize = 0;
+            var i: comptime_int = @as(comptime_int, 1024 - @clz(@as(u1024, c1))) - 1;
+            var pending: u16 = 0;
+            while (i >= 0) {
+                if ((e >> i) & 1 == 0) {
+                    pending += 1;
+                    i -= 1;
+                    continue;
+                }
+                var j: comptime_int = @max(i - pow_window + 1, 0);
+                while ((e >> j) & 1 == 0) j += 1;
+                const len = i - j + 1;
+                const val = (e >> j) & ((1 << len) - 1);
+                steps[n] = .{ .sq = pending + len, .idx = val >> 1, .mul = true };
+                n += 1;
+                pending = 0;
+                i = j - 1;
+            }
+            if (pending > 0) {
+                steps[n] = .{ .sq = pending, .idx = 0, .mul = false };
+                n += 1;
+            }
+            break :blk steps[0..n].*;
+        };
+
+        /// `x^c1` by the comptime sliding-window schedule above: the table index,
+        /// the square counts and every multiply are fixed by the public exponent,
+        /// so nothing branches or indexes on `x`.
         fn powC1(x: Fe) Fe {
+            var t: [1 << (pow_window - 1)]Fe = undefined; // t[k] = x^(2k+1)
+            t[0] = x;
+            const x2 = x.sq();
+            for (1..t.len) |k| t[k] = t[k - 1].mul(x2);
+            // The top window starts the result (its squares would square one).
+            var r = t[pow_schedule[0].idx];
+            inline for (pow_schedule[1..]) |s| {
+                for (0..s.sq) |_| r = r.sq();
+                if (s.mul) r = r.mul(t[s.idx]);
+            }
+            return r;
+        }
+
+        /// The square-and-multiply `powC1` replaced 2026-12-11 (O12): the
+        /// oracle of the differential test.
+        fn powC1Ref(x: Fe) Fe {
             const e: u1024 = c1;
             const bits = comptime 1024 - @clz(e);
             var r = Fe.one;
@@ -150,6 +206,11 @@ pub fn Nist(
             }
             return r;
         }
+
+        pub const test_hooks = if (@import("builtin").is_test) struct {
+            pub const pow = powC1;
+            pub const powRef = powC1Ref;
+        } else struct {};
 
         /// Appendix F.2.1.2 `sqrt_ratio(u, v)` for `q = 3 (mod 4)`.
         fn sqrtRatio(u: Fe, v: Fe, y_out: *Fe) u1 {

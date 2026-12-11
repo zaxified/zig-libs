@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-11** — **NO CONSUMER-VISIBLE CHANGE:** hash-to-curve's `sqrt_ratio` exponentiation (`powC1`, P-256/P-384/P-521) uses a comptime sliding-window schedule instead of square-and-multiply; same results (differential test against the old one), P-521 OPRF/VOPRF/POPRF rows 2-7 % faster.
+
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `h2c.expandMessageXof` (pub signature unchanged) now calls `sha2.expandMessageXof` instead of its own SHAKE256 copy; same bytes.
 
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep: a `testkit.stackprobe` probe of the public secret entry points no probe called — the batch evaluators and the three servers' `blindEvaluateBatch`, every group (`src/stackprobe2_test.zig`). Clean. Test only.

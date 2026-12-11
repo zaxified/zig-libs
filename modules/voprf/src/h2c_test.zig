@@ -88,3 +88,24 @@ test "mapToCurve lands on the curve for u = 0 (the exceptional tv2 == 0 case)" {
         try testing.expect(q.y.sq().equivalent(rhs));
     }
 }
+
+fn powDiff(comptime B: type) !void {
+    const H = B.hash_to_curve;
+    const Fe = H.Fe;
+    // Edge elements, then field elements from hash_to_field over random messages.
+    const edges = [_]Fe{ Fe.zero, Fe.one, Fe.one.neg(), H.Z, H.c2 };
+    for (edges) |x| try testing.expect(H.test_hooks.pow(x).equivalent(H.test_hooks.powRef(x)));
+    var prng = std.Random.DefaultPrng.init(0x0012_c1c1);
+    var msg: [40]u8 = undefined;
+    for (0..64) |_| {
+        prng.random().bytes(&msg);
+        const u = H.hashToField(2, &.{&msg}, "voprf powC1 differential");
+        for (u) |x| try testing.expect(H.test_hooks.pow(x).equivalent(H.test_hooks.powRef(x)));
+    }
+}
+
+test "powC1: the sliding-window chain equals square-and-multiply (P-256, P-384, P-521)" {
+    try powDiff(groups.P256Sha256);
+    try powDiff(groups.P384Sha384);
+    try powDiff(groups.P521Sha512);
+}
