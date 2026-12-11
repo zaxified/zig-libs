@@ -819,6 +819,53 @@ test "map decl: struct_of with a map field declares the field as a map, the othe
     try testing.expectEqual(@as(usize, 0), p.columns[p.columnIndex("s").?].inner.len);
 }
 
+test "map decl: struct_of declares every field by its kind (map first, renamed column, date, list, array), only without an explicit type" {
+    var ar = arena();
+    defer ar.deinit();
+    const a = ar.allocator();
+    const types = [_]df.TypeOverride{ .{ .name = "m", .type = .map, .value_type = .int }, .{ .name = "d", .type = .date } };
+    const f = try df.readJson(a, "[{\"k\":1,\"d\":\"2024-01-02\",\"m\":{\"a\":1}},{\"k\":2,\"d\":\"2024-02-03\",\"m\":null}]", .{ .types = &types });
+    const mcol = try col(a, "m");
+    const kk = try a.dupe(Expr, &.{ .{ .col = "k" }, .{ .col = "k" } });
+    const fields = try a.dupe(ex.NamedExpr, &.{
+        // a map that is not a plain column: the cast's own entries, first so that a later non-map field must not hide it
+        .{ .name = "mm", .x = .{ .cast = .{ .x = mcol, .to = .map, .inner = &float_entries } } },
+        .{ .name = "kk", .x = .{ .col = "k" } },
+        .{ .name = "dd", .x = .{ .col = "d" } },
+        .{ .name = "ll", .x = .{ .cast = .{ .x = mcol, .to = .list } } },
+        .{ .name = "aa", .x = .{ .concat_arr = kk } },
+    });
+    const s = try ex.mutate(a, f, &.{.{ .out = "s", .expr = .{ .struct_of = fields } }});
+    const sc = s.columns[s.columnIndex("s").?];
+    try testing.expectEqual(ColumnType.@"struct", sc.type);
+    try testing.expectEqual(@as(usize, 5), sc.inner.len);
+    try testing.expectEqualStrings("mm", sc.inner[0].name);
+    try testing.expectEqual(ColumnType.map, sc.inner[0].type);
+    // the entries are the cast's: float values
+    try testing.expectEqual(@as(usize, 1), sc.inner[0].inner.len);
+    try testing.expectEqual(ColumnType.float, sc.inner[0].inner[0].inner[1].type);
+    // a column keeps its own declaration under the field's name
+    try testing.expectEqualStrings("kk", sc.inner[1].name);
+    try testing.expectEqual(ColumnType.int, sc.inner[1].type);
+    try testing.expectEqualStrings("dd", sc.inner[2].name);
+    try testing.expectEqual(ColumnType.date, sc.inner[2].type);
+    // a list cast: a list with its entries declared; an array expression: an array of its width
+    try testing.expectEqualStrings("ll", sc.inner[3].name);
+    try testing.expectEqual(ColumnType.list, sc.inner[3].type);
+    try testing.expect(sc.inner[3].inner.len > 0);
+    try testing.expectEqualStrings("aa", sc.inner[4].name);
+    try testing.expectEqual(ColumnType.array, sc.inner[4].type);
+    try testing.expectEqual(@as(u32, 2), sc.inner[4].array_width);
+    // An explicit type keeps the column as the caller declared it: nothing is inferred inside.
+    const t = try ex.mutate(a, f, &.{.{ .out = "s", .expr = .{ .struct_of = fields }, .type = .@"struct" }});
+    try testing.expectEqual(@as(usize, 0), t.columns[t.columnIndex("s").?].inner.len);
+    // No rows: nothing to declare from, and nothing breaks.
+    var z = f;
+    z.len = 0;
+    const zs = try ex.mutate(a, z, &.{.{ .out = "s", .expr = .{ .struct_of = fields } }});
+    try testing.expectEqual(@as(usize, 0), zs.len);
+}
+
 test "map review: readJson with a width value_type stores the values as that width" {
     var ar = arena();
     defer ar.deinit();
