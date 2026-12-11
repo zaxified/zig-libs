@@ -6853,6 +6853,41 @@ test "canonicalCode: the decoder's table reads the same patterns" {
     }
     // An incomplete code is refused, as the table refuses it.
     try testing.expectError(error.EncoderInvariant, canonicalCode(testing.allocator, &.{ 1, 2, 0, 3 }));
+    // A length past 15 is refused, not counted (delta mutation 2026-12-11).
+    try testing.expectError(error.EncoderInvariant, canonicalCode(testing.allocator, &.{ 1, 16, 1 }));
+}
+
+test "canonicalCodeUsed: canonicalCode's arrays from the used symbols (delta mutation 2026-12-11)" {
+    // Memory that is not zero, so unused symbols' patterns must be cleared.
+    var buf: [4096]u8 = @splat(0xff);
+    var prng = std.Random.DefaultPrng.init(0x0711);
+    const r = prng.random();
+    var counts: [tables.num_command_symbols]u32 = undefined;
+    var lengths: [tables.num_command_symbols]u8 = undefined;
+    var used: [tables.num_command_symbols]u16 = undefined;
+    for (0..50) |_| {
+        const n: usize = 2 + r.uintLessThan(usize, counts.len - 1);
+        var m: usize = 0;
+        for (counts[0..n], 0..) |*c, s| {
+            c.* = if (r.uintLessThan(u8, 3) != 0) 0 else 1 + r.uintLessThan(u32, 1000);
+            if (s == 0 or s == n - 1) c.* = 1;
+            if (c.* != 0) {
+                used[m] = @intCast(s);
+                m += 1;
+            }
+        }
+        _ = try assignLengths(testing.allocator, counts[0..n], tables.max_code_length, lengths[0..n]);
+        var want = try canonicalCode(testing.allocator, lengths[0..n]);
+        defer want.deinit(testing.allocator);
+        @memset(&buf, 0xff);
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        const got = try canonicalCodeUsed(fba.allocator(), lengths[0..n], used[0..m]);
+        try testing.expectEqualSlices(u8, want.len, got.len);
+        try testing.expectEqualSlices(u16, want.bits, got.bits);
+    }
+    // A used symbol without a length is refused, though the other lengths
+    // are a complete code.
+    try testing.expectError(error.EncoderInvariant, canonicalCodeUsed(testing.allocator, &.{ 1, 1, 0 }, &.{ 0, 1, 2 }));
 }
 
 test "DistRing keeps the decoder's last four distances in order" {
