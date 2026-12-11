@@ -379,6 +379,25 @@ test "filter: long-form lengths" {
     try testing.expectEqual(@as(usize, 3 + 153), w.buffered().len);
 }
 
+test "filter: RFC 4526 absolute true and false" {
+    // `(&)` = [0] AND with an empty SET = a0 00; `(|)` = [1] OR, empty = a1 00.
+    try expectFilter("(&)", "a0 00");
+    try expectFilter("(|)", "a1 00");
+    // nested: `(!(&))` = a2 02 a0 00; `(&(|)(cn=*))` = a0 06 a1 00 87 02 63 6e
+    try expectFilter("(!(&))", "a2 02 a0 00");
+    try expectFilter("(&(|)(cn=*))", "a0 06 a1 00 87 02 63 6e");
+    try expectFilter("(|(&)(|))", "a1 04 a0 00 a1 00");
+    // round trip through the module's own BER reader: tag, then zero content
+    var buf: [16]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try ldap.writeFilter(&w, "(&)");
+    var r = ldap.ber.Reader.init(w.buffered());
+    const e = try r.next();
+    try testing.expectEqual(@as(u8, 0xa0), e.tag);
+    try testing.expectEqual(@as(usize, 0), e.content.len);
+    try testing.expect(r.atEnd());
+}
+
 test "filter: refusals" {
     try expectBadFilter("");
     try expectBadFilter("cn=a"); // no parentheses
@@ -392,8 +411,12 @@ test "filter: refusals" {
     try expectBadFilter("( cn=a)");
     try expectBadFilter("((cn=a))");
     try expectBadFilter("()");
-    try expectBadFilter("(&)"); // 1*filter
-    try expectBadFilter("(|)");
+    try expectBadFilter("(&"); // RFC 4526 `(&)` needs its parenthesis
+    try expectBadFilter("(|");
+    try expectBadFilter("(&)x");
+    try expectBadFilter("(& )"); // no whitespace
+    try expectBadFilter("(&x)");
+    try expectBadFilter("(&(cn=a)(|)x)");
     try expectBadFilter("(!)");
     try expectBadFilter("(&(cn=a)"); // unbalanced composite
     try expectBadFilter("(&(cn=a)x)");

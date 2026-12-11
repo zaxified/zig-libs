@@ -60,11 +60,11 @@ requests.
 - **Filters.** `writeFilter` validates the whole text with a counting pass before writing,
   so an invalid filter leaves the writer untouched; work is O(length x depth); nesting is
   capped at 64. Strict RFC 4515: parentheses required, no whitespace, `&`/`|` need one or
-  more operands, `*` only in equality filters, `\XX` escapes (not LDAPv2's `\*`), attribute
+  more operands (except RFC 4526's `(&)` true and `(|)` false, an empty SET), `*` only in equality filters, `\XX` escapes (not LDAPv2's `\*`), attribute
   descriptions per RFC 4512 §2.5 and matching rules as `oid`s. Tolerances: leading zeros in a
   numericoid (as libldap), raw bytes >= 0x80
   pass through unvalidated, an empty `any` piece (`a**b`) is skipped. `(&)` / `(|)`
-  (RFC 4526 absolute true/false) are refused.
+  (RFC 4526 absolute true/false) encode as an `and` / `or` with an empty SET, as libldap and go-ldap do.
 - **`derefAliases`** is `SearchRequest.deref_aliases` (`never`, `in_searching`, `finding_base_obj`,
   `always`, RFC 4511 §4.5.1.3), default `never` as in libldap, go-ldap and ldap3; the server does
   the following of aliases.
@@ -141,8 +141,7 @@ comparisons) and seed 7 with `--cases 1500` (1569 cases, 1415 comparisons), no d
 one defect — attribute descriptions were not validated (`(.5.4.4=x)` was sent; libldap refuses
 it) — fixed the same day.
 
-**Divergences (counted by the program as `x_<class>`, not failed):** libldap reads `(&)` / `(|)`
-(RFC 4526), whitespace around and between items, a filter without its outer parentheses, and
+**Divergences (counted by the program as `x_<class>`, not failed):** libldap reads whitespace around and between items, a filter without its outer parentheses, and
 LDAPv2's backslash-before-the-character escapes (`\*`, `\(`, `\)`, `\\`); RFC 4515 has none of
 these and this module refuses them (go-ldap refuses them too). libldap refuses an empty `any`
 piece (`a**b`), which this module skips (the tolerance in Design decisions).
@@ -266,7 +265,6 @@ root DN unless noted:
 
 ## Backlog / deferred
 
-- RFC 4526 `(&)` / `(|)` if a consumer needs them.
 - `pg`'s service-entry parser (`config.parseLdapUrl`) is libpq's own manual reading (no
   percent-escapes, exactly one attribute, libpq's error texts), not `ldap_url_parse`, so it was
   not moved onto `ldap.url` (2026-12-05); revisit only if a consumer wants RFC 4516 semantics there.

@@ -3,7 +3,9 @@
 //! RFC 4515 string filters → the RFC 4511 §4.5.1 `Filter` BER encoding.
 //!
 //! Grammar (RFC 4515 §3), strictly: every filter is parenthesised, no
-//! whitespace is allowed anywhere, `and`/`or` need at least one operand, an
+//! whitespace is allowed anywhere, `and`/`or` need at least one operand (but
+//! the RFC 4526 absolute filters `(&)` true and `(|)` false, which encode as
+//! an `and`/`or` with an empty SET, are accepted), an
 //! assertion value escapes `( ) * \ NUL` as `\XX` (two hex digits, either
 //! case; any byte may be escaped), a raw `*` is a wildcard only in an equality
 //! filter. Departures from the letter of the grammar, all on the tolerant
@@ -124,7 +126,8 @@ fn item(w: ?*Writer, s: []const u8, i: *usize, depth: usize) Err!usize {
             const start = i.*;
             var content: usize = 0;
             while (i.* < s.len and s[i.*] == '(') content += try item(null, s, i, depth + 1);
-            if (i.* == start) return error.InvalidFilter; // 1*filter
+            // RFC 4526 absolute true `(&)` / false `(|)`: an empty SET OF.
+            if (i.* == start and (i.* >= s.len or s[i.*] != ')')) return error.InvalidFilter;
             if (w) |wr| {
                 try ber.writeHeader(wr, t, content);
                 i.* = start;
