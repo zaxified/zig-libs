@@ -101,6 +101,11 @@ fn kSeriesSplit(comptime T: type, hs: []const T, ls: []const T, cs: []const T, o
     const n = hs.len;
     const lead = @min(period - 1, n);
     for (out[0..lead]) |*o| o.* = std.math.nan(f64);
+    if (T == f64) {
+        if (period <= vec_k_max and window.allFiniteNonzero(hs) and window.allFiniteNonzero(ls)) {
+            return kSeriesVec(hs, ls, cs, out, period, lead);
+        }
+    }
     var hr = HiCore.Run{ .p = period, .idx1 = 0, .val = 0.0 };
     var lr = LoCore.Run{ .p = period, .idx1 = 0, .val = 0.0 };
     var i = lead;
@@ -120,6 +125,45 @@ fn kSeriesSplit(comptime T: type, hs: []const T, ls: []const T, cs: []const T, o
         out[i..][0..4].* = @select(f64, flat, @as(V, @splat(0.0)), (close - ll) / range * @as(V, @splat(100.0)));
     }
     while (i < n) : (i += 1) out[i] = kOf(out[i], tmp[i], cs[i]);
+}
+
+/// Widest `fastk` window that `kSeriesVec` scans directly (one vector load per window slot and bar group).
+const vec_k_max = 16;
+
+/// `kSeriesSplit` for finite, non-zero highs and lows and a short window: each group of four bars takes its window
+/// extremes as `period` unaligned vector loads and compare-selects, then the %K arithmetic, in one pass with no
+/// scratch. With no NaN and no zero of either sign, every tie is between equal bits, so an extremum is one exact value
+/// and the order of the scan does not matter: bit for bit the automaton's answer (the rule `window.rollExt` relies on).
+fn kSeriesVec(hs: []const f64, ls: []const f64, cs: []const f64, out: []f64, period: usize, lead: usize) void {
+    const V = @Vector(4, f64);
+    const n = hs.len;
+    var i = lead;
+    while (i + 4 <= n) : (i += 4) {
+        const b = i + 1 - period;
+        var hh: V = hs[b..][0..4].*;
+        var ll: V = ls[b..][0..4].*;
+        var j: usize = 1;
+        while (j < period) : (j += 1) {
+            const h: V = hs[b + j ..][0..4].*;
+            const l: V = ls[b + j ..][0..4].*;
+            hh = @select(f64, h > hh, h, hh);
+            ll = @select(f64, l < ll, l, ll);
+        }
+        const close: V = cs[i..][0..4].*;
+        const range = hh - ll;
+        const flat = @abs(range) <= @as(V, @splat(0.00000000000001)) * (@abs(hh) + @abs(ll));
+        out[i..][0..4].* = @select(f64, flat, @as(V, @splat(0.0)), (close - ll) / range * @as(V, @splat(100.0)));
+    }
+    while (i < n) : (i += 1) {
+        const b = i + 1 - period;
+        var hh = hs[b];
+        var ll = ls[b];
+        for (hs[b + 1 .. i + 1], ls[b + 1 .. i + 1]) |h, l| {
+            if (h > hh) hh = h;
+            if (l < ll) ll = l;
+        }
+        out[i] = kOf(hh, ll, cs[i]);
+    }
 }
 
 /// Raw %K from the window's extremes (`KCore.step`'s arithmetic).
@@ -574,5 +618,30 @@ test "stoch family: f32 output is the f64 result of the f32-rounded input, round
             try testing.expect(th.sameBits(@as(f64, k32[i]), if (i < lb) std.math.nan(f64) else @as(f64, @as(f32, @floatCast(k64[i])))));
             try testing.expect(th.sameBits(@as(f64, d32[i]), if (i < lb) std.math.nan(f64) else @as(f64, @as(f32, @floatCast(d64[i])))));
         }
+    }
+}
+
+test "kSeriesSplit vector window path is bit for bit kSeries (finite, non-zero bars)" {
+    var prng = std.Random.DefaultPrng.init(0x570C_4EC7);
+    const rand = prng.random();
+    const n = 203; // not a multiple of 4: the scalar tail runs too
+    var h: [n]f64 = undefined;
+    var l: [n]f64 = undefined;
+    var c: [n]f64 = undefined;
+    for (&h, &l, &c, 0..) |*hv, *lv, *cv, i| {
+        // Coarse prices so windows hold ties; every 17th bar a flat window.
+        const base = 50.0 + @as(f64, @floatFromInt(rand.intRangeAtMost(i32, -40, 40))) * 0.25;
+        hv.* = base + @as(f64, @floatFromInt(rand.intRangeAtMost(i32, 0, 8))) * 0.25;
+        lv.* = base - @as(f64, @floatFromInt(rand.intRangeAtMost(i32, 0, 8))) * 0.25;
+        cv.* = if (i % 17 == 0) lv.* else base;
+        if (i % 17 == 0) hv.* = lv.*;
+    }
+    var want: [n]f64 = undefined;
+    var got: [n]f64 = undefined;
+    var tmp: [n]f64 = undefined;
+    for ([_]usize{ 1, 2, 3, 5, 8, 14, 16, 17 }) |period| {
+        kSeries(f64, &h, &l, &c, &want, period);
+        kSeriesSplit(f64, &h, &l, &c, &got, &tmp, period);
+        for (want, got) |a, b| try testing.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
     }
 }
