@@ -184,7 +184,9 @@ pub fn validateRrset(
         const c = try climb(gpa, arena, fetcher, anchors, q, &starts, n, zone_labels, anchor_zone, upto, options);
         const v: root.ValidationResult = switch (c) {
             .verdict => |v| v,
-            .reached => |r| if (nsec.namesEqual(r.zone, signer) and try verifiedBy(gpa, set.?, r.zone, r.keys, options)) .secure else .bogus,
+            // `verifiedBy` wants an RRSIG whose signer is the zone reached, and that zone, an ancestor of the query name at
+            // or below the anchor, is a candidate of its own: no need to demand that it is this signer.
+            .reached => |r| if (try verifiedBy(gpa, set.?, r.zone, r.keys, options)) .secure else .bogus,
         };
         if (v == .secure) any_secure = true;
         if (v != .insecure) all_insecure = false;
@@ -628,6 +630,40 @@ test "walk: one signer with many RRSIGs is one climb" {
     const before = c.w.fetches;
     try testing.expectEqual(root.ValidationResult.secure, try c.run("www.example.org", 1));
     try testing.expectEqual(@as(usize, 1 + 1 + 4), c.w.fetches - before);
+}
+
+test "walk: at most eight signers are climbed to, however many RRSIGs name ancestors" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const q = "l0.l1.l2.l3.l4.l5.l6.l7.l8.l9.org";
+    const recs = try a.dupe(dns.Record, &[_]dns.Record{.{ .name = q, .ty = .a, .class = .in, .ttl = 300, .data = .{ .a = .{ 192, 0, 2, 1 } } }});
+    // One RRSIG per ancestor of the query name (eleven names, the query name included), every one a candidate.
+    var sigs: std.ArrayList([]const u8) = .empty;
+    var name: []const u8 = q;
+    var seed: u8 = 1;
+    while (true) : (seed += 1) {
+        try sigs.append(a, (try signRecords(a, recs, q, try TestZone.init(a, name, seed))).rrsigs[0]);
+        const dot = std.mem.findScalar(u8, name, '.') orelse break;
+        name = name[dot + 1 ..];
+    }
+    try testing.expectEqual(@as(usize, 11), sigs.items.len);
+    const Fixed = struct {
+        set: Rrset,
+        fetches: usize = 0,
+        fn fetch(ctx: *anyopaque, n: []const u8, ty: u16) FetchError![]const Rrset {
+            const f: *@This() = @ptrCast(@alignCast(ctx));
+            f.fetches += 1;
+            if (ty == 1 and std.ascii.eqlIgnoreCase(n, q)) return @as([*]const Rrset, @ptrCast(&f.set))[0..1];
+            return &.{};
+        }
+    };
+    var fixed: Fixed = .{ .set = .{ .records = recs, .rrsigs = sigs.items } };
+    const anchor: chain.TrustAnchor = .{ .dnskey_rdata = (try TestZone.init(a, "", 99)).dnskey };
+    const r = try validateRrset(testing.allocator, .{ .context = &fixed, .fetchFn = Fixed.fetch }, &.{anchor}, q, 1, .{ .now = now });
+    try testing.expectEqual(root.ValidationResult.bogus, r);
+    // The RRset, then the anchor zone's DNSKEY once per climb: eight climbs.
+    try testing.expectEqual(@as(usize, 1 + 8), fixed.fetches);
 }
 
 test "walk: an RRset inside a child zone signed by the parent zone is accepted, as libunbound does" {
