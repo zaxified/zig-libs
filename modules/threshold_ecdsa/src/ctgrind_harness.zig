@@ -38,8 +38,13 @@
 //! **`sign`** — `signing.Signer`, two signers, full signing: x_0, the Paillier primes, k, γ,
 //! a, b, ν, ρ, the MtA values, the presignature (with `pi_enc_elg`, `pi_aff_g`, `pi_elog`).
 //!
-//! **`aux`** — `aux_info.Party`, two parties: p, q, p̂, q̂, λ, φ (with `pi_prm`, `pi_mod`,
-//! `pi_fac`). `pi_enc` is used by no protocol and has no target.
+//! **`aux`** — everything one `aux_info.Party` computes from a secret, without the peer's
+//! public work: `Party.init` (p, q, p̂, q̂, λ, φ, `pi_prm`), then `pi_mod.prove` and
+//! `pi_fac.prove` as round 3 calls them. `pi_enc` is used by no protocol and has no target.
+//!
+//! **`auxparty`** — two whole `aux_info.Party`s, every round. Most of it is the clean peer
+//! and the verification of public proofs, over 20 min under valgrind: run by hand
+//! (`<harness> auxparty yes`), not a row of `ctgrind-expected.tsv`.
 //!
 //! The composed `refresh.Party` / `reshare.Party` have none of their own: they run the
 //! `refresh` / `reshare` layer beside an `aux_info.Party`.
@@ -60,7 +65,10 @@ const CoreKeyShare = protocol.CoreKeyShare;
 const num = @import("num.zig");
 const common = @import("common.zig");
 const limits = @import("params.zig");
+const encode = @import("encode.zig");
 const keygen = @import("keygen.zig");
+const pi_fac = @import("pi_fac.zig");
+const pi_mod = @import("pi_mod.zig");
 const aux_info = @import("aux_info.zig");
 const signing = @import("signing.zig");
 const share_refresh = @import("share_refresh.zig");
@@ -361,6 +369,32 @@ fn runSign(allocator: std.mem.Allocator, tainted: bool) !void {
 }
 
 fn runAux(allocator: std.mem.Allocator, tainted: bool) !void {
+    var prng = std.Random.DefaultPrng.init(0x617578); // "aux"
+    var wrapper: TaintAll = .{ .inner = prng.random(), .tainted = tainted };
+    const rnd = wrapper.random();
+    var pr: [1]aux_info.Primes = undefined;
+    try loadPrimes(allocator, &pr);
+    secret(tainted, &pr[0]);
+    const sid = "ctgrind aux";
+    var p: aux_info.Party = undefined;
+    try aux_info.Party.init(allocator, 0, 2, sid, &pr[0], rnd, &p);
+    defer p.deinit();
+    sent(p.own); // the party's own decommitment: public from round 2 on
+    const rho: [32]u8 = @splat(0x5a); // public: the XOR of every party's contribution
+
+    const ss_mod = try encode.auxProofMod(sid, &rho, 0);
+    var mod_proof: pi_mod.Proof = undefined;
+    try pi_mod.prove(ss_mod.slice(), &.{ .n = p.own.n }, &.{}, &.{ .p = p.p, .q = p.q }, rnd, &mod_proof);
+    std.debug.print("ctgrind_result={x}\n", .{mod_proof.commitment.w.v[0]});
+    const ss_fac = try encode.auxProofFac(sid, &rho, 0);
+    const aux = try p.own.pedersen().aux(); // public parameters; a peer's in the protocol
+    const data = try pi_fac.Data.init(&p.own.n);
+    var fac_proof: pi_fac.Proof = undefined;
+    try pi_fac.prove(ss_fac.slice(), &aux, &data, &.{}, &.{ .p = p.p, .q = p.q }, rnd, &fac_proof);
+    std.debug.print("ctgrind_result={x}\n", .{fac_proof.v.v[0]});
+}
+
+fn runAuxParty(allocator: std.mem.Allocator, tainted: bool) !void {
     const n = 2;
     var prng = std.Random.DefaultPrng.init(0x617578); // "aux"
     var wrapper: TaintAll = .{ .inner = prng.random(), .tainted = tainted };
@@ -395,7 +429,7 @@ fn runAux(allocator: std.mem.Allocator, tainted: bool) !void {
     }
 }
 
-const Target = enum { prims, keygen, refresh, sign, aux, reshare };
+const Target = enum { prims, keygen, refresh, sign, aux, auxparty, reshare };
 const Taint = enum { yes, no };
 
 fn parseTarget(s: []const u8) !Target {
@@ -425,6 +459,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .refresh => runRefresh(gpa, tainted),
         .sign => runSign(gpa, tainted),
         .aux => runAux(gpa, tainted),
+        .auxparty => runAuxParty(gpa, tainted),
         .reshare => runReshare(gpa, tainted),
     };
 }

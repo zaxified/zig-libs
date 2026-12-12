@@ -339,7 +339,7 @@ phase names below (P1 … P5, A5) are those of the campaign that built the port;
     bounds and validations, so whatever `read` accepts `codec.encode` can encode; radix
     other than 16, `"-0"` (the binary codec refuses −0; the crate's serde, GMP's radix
     printing, never writes it), another curve, `vss_setup.I` other than 1..n, duplicate keys
-    and more than `max_json_len` (1 MiB) are refused. `parse` copies every string into its
+    and more than `max_json_len` (1 MiB), or nesting deeper than `max_json_depth` (64), are refused. `parse` copies every string into its
     arena, which `deinit` frees without wiping: after reading key material, free the tree
     with `deinitSecret`, which wipes every string first (the input text is the caller's). Tests (`interop_test.zig`, the crate's transcripts
     in `testdata/serde.json` written by `tools/cggmp24/emit_serde_fixture.py` from the
@@ -402,7 +402,7 @@ by party (own slot ignored), no I/O, the caller's allocator. A failed check retu
 reason as an error with the blamed parties (a bitmask, bit j = party j) and is **final**: secrets
 wiped, stage `failed`, every further call `WrongStage`. `InvalidInput`, `WrongStage` and
 `OutOfMemory` are caller errors, checked before anything moves, and leave the stage as it was
-(so does `reshare.Party.confirm`'s `ConfirmationMissing`). The
+(so do `reshare.Party.confirm`'s `ConfirmationMissing` and `ConfirmationMismatch`). The
 secret entry points burn their stack (`burn.zig`) and secrets cross the API by pointer.
 
 ### Share refresh (`share_refresh.zig`, `refresh.shares`): UPSTREAM WIP
@@ -572,7 +572,10 @@ byte-exact on its own; the composition is not compared against anything.
   abort), not `hat_p` / `hat_q`; the caller wipes its `Primes` after `init`.
 - **No confirmation round.** The former `dkg.EcdsaRefresh` (a Feldman re-deal over the old
   GG18/GG20 key shares, before 2026-12-07) ended with one; it was dropped with that design. Each part's echo round makes every party see the same broadcasts; a party whose last
-  messages are lost aborts while the others finish, as in either crate. Rerun to bring it in.
+  messages are lost, or one that a malicious party sent a bad masked share or proof, aborts while
+  the others finish, as in either crate. `finish` here says nothing about the others, so the caller
+  collects an acknowledgement from every party before anyone erases. Until then a rerun from the old
+  shares brings that party in; after it, its old share fits nobody's.
 - **Presignatures.** Presignatures of the old shares must not be used after the refresh: with
   `presignature_store`, bind presignatures to `keyEpoch(new share)` (it
   hashes the public shares, which the refresh changes; tested), so the store refuses one bound to
@@ -634,12 +637,19 @@ in the new committee with fresh primes, and a confirmation round.
 - **Confirmation.** SHA-256 over the session id, the parameters (`paramsDigest`), every dealer's
   commitments and the new public-share table. Every process, old-only ones included, reaches
   `.done` only when all `n'` new parties sent its own digest — the only point after which old
-  dealers may erase their old shares. A present but different confirmation aborts (terminal) with
-  that party blamed (`blame_new`; the disagreeing party, not necessarily the equivocator). A
-  missing one is not an abort: `confirm` returns `ConfirmationMissing` (`blame_new` names the
-  missing parties), the stage stays `.finished` and the new party keeps its outputs; call `confirm`
-  again when it arrives. Never treat a timeout as final and never erase on it. A dealer that
-  equivocates its broadcast splits the digests and so aborts everyone.
+  dealers may erase their old shares. A different confirmation is `ConfirmationMismatch`, a
+  missing one `ConfirmationMissing`; `blame_new` names the parties (on a mismatch the disagreeing
+  ones, not necessarily the equivocator). Neither is an abort: the stage stays `.finished`, a new
+  party keeps its outputs, and `confirm` can be called again. Never treat a timeout as final and
+  never erase on either. A dealer that equivocates its broadcast splits the digests, so nobody
+  reaches `.done`.
+  *Why a mismatch is not terminal (review 2026-12-12; it was before):* the confirmation is the
+  last message, so no later one can expose an equivocation. One malicious new party could send the
+  right digest to the dealers, which then erase, and a wrong one to an honest new party, which then
+  wiped its good share; with `n' − t' = 1` withholding its own share would have destroyed the key.
+  An echo of the confirmations only moves the same attack one message later. So the party that sees
+  the mismatch keeps its share, asks the others, and if one is `.done` calls `confirm` again with
+  the confirmation that process received.
 - **Reused moduli.** `Params.old_moduli` (`OldModuli.of(&old_aux)` at any old party; null when the
   old committee has none): a new party presenting one of them is refused, its own at `init`, a
   peer's in `round3` with blame. A process in both committees may pass its own old aux info
@@ -649,10 +659,14 @@ in the new committee with fresh primes, and a confirmation round.
   unique per run. `paramsDigest` is total (lengths hashed as u64, nothing indexed);
   `confirmationDigest` is internal (validated inputs). `Dealing` and `DealtShare` carry no session
   id: the transport must authenticate each sender AND bind each message to this session. A stale
-  dealing from another run fails the checks and blames an honest dealer — denial of service, not
-  a key compromise.
+  dealing mixed with fresh ones fails the checks and blames an honest dealer (denial of service).
+  The complete set of dealings and dealt shares of an earlier run with the same old table, dealers
+  and `t'` is consistent in itself: a new committee that a replaying transport gives it confirms
+  that run's shares. Nothing leaks, but the committee is back on the earlier generation, which is
+  what a proactive resharing was to replace. A dealer of the current run sees
+  `ConfirmationMismatch` from every new party and does not erase.
 - **Abort and OOM.** Every protocol error is terminal (secrets wiped); `InvalidInput`,
-  `WrongStage` and `ConfirmationMissing` leave the stage. `OutOfMemory` comes only from `init`
+  `WrongStage`, `ConfirmationMissing` and `ConfirmationMismatch` leave the stage. `OutOfMemory` comes only from `init`
   (`out` untouched) and `finish` (kept, retry): the dealer's `deal` and aux_info's `echo`,
   `round2`, `round3` do not allocate.
 - **Caller's duty.** While the resharing runs nothing else uses the key (no presigning, signing or
@@ -660,7 +674,7 @@ in the new committee with fresh primes, and a confirmation round.
   not `hat_p` / `hat_q`; the caller wipes its `Primes` after `init`.
 - **Ids and blame.** Dealings and dealt shares are indexed by OLD index, aux messages and
   confirmations by NEW index; `blame_old` names dealers, `blame_new` new parties; `failed_part` is
-  `dealing`, `aux_info`, `reused_modulus` or `confirmation`.
+  `dealing`, `aux_info` or `reused_modulus`.
 - **Presignatures** of the old shares must not be used after and cannot combine with new shares:
   discard them, or bind presignatures to `presignature_store.keyEpoch(new share)` (tested: the
   epoch changes).

@@ -54,8 +54,12 @@
 //! changes, so the store refuses one bound to the old epoch); a presignature kept outside
 //! the store carries no epoch and is the caller's to discard. When every party holds its
 //! new share and aux info, erase the old ones (the old Paillier primes included); on an
-//! abort, keep them. There is no confirmation round: a party whose last messages are
-//! lost aborts while others finish (as in either crate); rerun to bring it in.
+//! abort, keep them. There is no confirmation round (nor in either crate), and `finish`
+//! succeeding here says nothing about the others: a party whose last messages are lost, or
+//! one a malicious party sent a bad masked share or proof, aborts while the others finish.
+//! So the caller collects an acknowledgement from EVERY party before anyone erases; until
+//! then a rerun from the old shares brings that party in. Once the others have erased, its
+//! old share fits nobody's and only a reshare to a new committee can replace it.
 //!
 //! Transport: every broadcast reaches every party unchanged (both parts' echo rounds
 //! detect a split but do not repair it); `Round3Unicast` needs an authenticated channel,
