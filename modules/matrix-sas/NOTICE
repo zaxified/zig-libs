@@ -1,0 +1,11 @@
+matrix-sas — third-party attribution
+
+The 64 emoji and their English names in `src/emoji.zig` are data of the Matrix
+specification (`data-definitions/sas-emoji.json`,
+https://github.com/matrix-org/matrix-spec, Apache License 2.0): the table every
+client has to show. No source code was ported; vodozemac, matrix-sdk-crypto and
+matrix-sdk-qrcode (Apache-2.0) were read for behaviour and the first and last
+run as oracles.
+
+**Copyleft:** NONE-SHIPPED — the oracle's crates are vendored on demand into a
+git-ignored `tools/vodozemac/vendor/` and never committed.

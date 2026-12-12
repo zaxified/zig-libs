@@ -44,6 +44,7 @@ modules/jwe/src/enc.zig	1
 modules/jwt/src/cache.zig	1
 modules/jwt/src/pem.zig	1
 modules/jwt/src/root.zig	1
+modules/matrix-sas/src/sas.zig	2
 modules/mcp/src/root.zig	1
 modules/megolm/src/cipher.zig	1
 modules/megolm/src/pickle.zig	1
