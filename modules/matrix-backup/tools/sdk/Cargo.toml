@@ -1,0 +1,17 @@
+# Differential oracle for modules/matrix-backup: matrix-sdk-crypto as the other
+# client of secret storage, key backup and key export. See README.md.
+[package]
+name = "backup-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+matrix-sdk-crypto = { version = "=0.20.0", default-features = false }
+ruma = { version = "0.18.0", features = ["events"] }
+hex = "0.4"
+serde_json = { version = "1", features = ["raw_value"] }
+
+[profile.release]
+debug = false

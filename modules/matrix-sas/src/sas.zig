@@ -102,7 +102,7 @@ pub const Ephemeral = struct {
     fn establishBody(self: *Ephemeral, their_public: *const [32]u8, out: *Established) EstablishError!void {
         defer std.crypto.secureZero(u8, &self.secret);
         out.* = .{ .prk = @splat(0), .our_public = self.public, .their_public = their_public.* };
-        if (std.crypto.timing_safe.eql([32]u8, self.secret, @splat(0))) return error.AlreadyUsed;
+        if (public(std.crypto.timing_safe.eql([32]u8, self.secret, @splat(0)))) return error.AlreadyUsed;
         var shared = X25519.scalarmult(self.secret, their_public.*) catch return error.NonContributoryKey;
         defer std.crypto.secureZero(u8, &shared);
         HmacSha256.create(&out.prk, &shared, ""); // HKDF-Extract without a salt
@@ -327,14 +327,23 @@ pub const Established = struct {
     }
 };
 
+/// A verdict computed from the secret, which the contract makes public. Without
+/// `-fvalgrind` the identity; with it, ctgrind is told so.
+inline fn public(verdict: bool) bool {
+    var x = verdict;
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&x));
+    return x;
+}
+
 fn macText(arena: Allocator, mac: *const [32]u8) Allocator.Error!Value {
+    std.valgrind.memcheck.makeMemDefined(mac); // it is sent
     return .{ .string = try arena.dupe(u8, &matrix_json.signing.encodeBase64(32, mac)) };
 }
 
 fn checkMac(want: *const [32]u8, received: Value) error{ Malformed, MismatchedMac }!void {
     if (received != .string) return error.Malformed;
     const got = matrix_json.signing.decodeBase64(32, received.string) orelse return error.MismatchedMac;
-    if (!std.crypto.timing_safe.eql([32]u8, want.*, got)) return error.MismatchedMac;
+    if (!public(std.crypto.timing_safe.eql([32]u8, want.*, got))) return error.MismatchedMac;
 }
 
 /// The first block of HKDF-Expand over the joined `info`.

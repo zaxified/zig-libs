@@ -27,7 +27,7 @@
 //! payload and the carry loops run a value-dependent number of iterations
 //! (ctgrind, bip32 `xprv` target before 2026-10-18: 12 contexts in
 //! `encode`). They stay for public data (addresses, xpub). Key material goes
-//! through `checkEncodeSecret`/`checkDecodeSecret` (2026-10-18): the same
+//! through `encodeSecret`/`decodeSecret` and their `check` forms: the same
 //! strings and verdicts, with no table index, branch or loop bound on a
 //! secret digit — see "constant-time Base58Check" below.
 
@@ -411,19 +411,17 @@ pub fn checkEncodeSecret(payload: []const u8, out: []u8) Error![]const u8 {
     return encodeSecret(buf[0 .. payload.len + checksum_len], out);
 }
 
-/// `checkDecode` for a SECRET string (WIF, xprv): the same payload and the
-/// same error for every input, computed in time and memory-access pattern
-/// that depend only on `s.len`. The decoded length becomes public once (see
-/// the section comment), then the checksum verdict.
-pub fn checkDecodeSecret(s: []const u8, out: []u8) CheckError![]const u8 {
+/// The width of the secret decoders' staging buffer, that of `checkDecode`'s, so
+/// both reject the same strings as too long.
+const secret_width = max_payload_len + checksum_len;
+
+/// The bytes of a SECRET string to the end of `b256`; returns how many. 58^180
+/// < 256^132, so a valid-character string never overflows it; the flag is kept
+/// anyway, as a verdict input.
+inline fn decodeSecretInto(s: []const u8, b256: *[secret_width]u8) Error!usize {
+    const w = secret_width;
     if (s.len > max_encoded_len) return error.InputTooLong;
-    // The width of `checkDecode`'s staging buffer, so both reject the same
-    // strings as too long. 58^180 < 256^132, so a valid-character string
-    // never overflows it; the flag is kept anyway, as a verdict input.
-    const w = max_payload_len + checksum_len;
-    var b256: [w]u8 = undefined;
-    defer std.crypto.secureZero(u8, &b256); // Z1: the decoded payload
-    @memset(&b256, 0);
+    @memset(b256, 0);
 
     var valid: u8 = 0xff;
     var overflow: u32 = 0;
@@ -457,9 +455,34 @@ pub fn checkDecodeSecret(s: []const u8, out: []u8) CheckError![]const u8 {
     // len)` bytes in front of the value are its zeros).
     const len = public(usize, z + (w - lzb));
     if (public(u32, overflow) != 0 or len > w) return error.BufferTooSmall;
+    return len;
+}
+
+/// `decode` for a SECRET string without a checksum: the same bytes, computed in
+/// time and memory-access pattern that depend only on `s.len`. The decoded
+/// length and whether every character is in the alphabet become public. More
+/// than `max_payload_len + checksum_len` bytes are `error.BufferTooSmall`
+/// whatever `out` holds.
+pub fn decodeSecret(s: []const u8, out: []u8) Error![]const u8 {
+    var b256: [secret_width]u8 = undefined;
+    defer std.crypto.secureZero(u8, &b256); // Z1: the decoded payload
+    const len = try decodeSecretInto(s, &b256);
+    if (len > out.len) return error.BufferTooSmall;
+    @memcpy(out[0..len], b256[secret_width - len ..]);
+    return out[0..len];
+}
+
+/// `checkDecode` for a SECRET string (WIF, xprv): the same payload and the
+/// same error for every input, computed in time and memory-access pattern
+/// that depend only on `s.len`. The decoded length becomes public once (see
+/// the section comment), then the checksum verdict.
+pub fn checkDecodeSecret(s: []const u8, out: []u8) CheckError![]const u8 {
+    var b256: [secret_width]u8 = undefined;
+    defer std.crypto.secureZero(u8, &b256); // Z1: the decoded payload
+    const len = try decodeSecretInto(s, &b256);
     if (len < checksum_len) return error.TooShort;
 
-    const decoded = b256[w - len ..];
+    const decoded = b256[secret_width - len ..];
     const payload = decoded[0 .. len - checksum_len];
     var h: [32]u8 = undefined;
     defer std.crypto.secureZero(u8, &h);
@@ -687,6 +710,9 @@ fn expectSecretMatchesOracle(payload: []const u8) !void {
     const want_raw = try encode(payload, &enc_a);
     const got_raw = try encodeSecret(payload, &enc_b);
     try testing.expectEqualStrings(want_raw, got_raw);
+    var raw: [max_payload_len]u8 = undefined;
+    try testing.expectEqualSlices(u8, payload, try decodeSecret(got_raw, raw[0..payload.len]));
+    if (payload.len > 0) try testing.expectError(error.BufferTooSmall, decodeSecret(got_raw, raw[0 .. payload.len - 1]));
     if (payload.len + checksum_len > max_payload_len) return;
 
     const want = try checkEncode(payload, &enc_a);
@@ -708,6 +734,11 @@ fn expectSameDecodeVerdict(s: []const u8) !void {
         try testing.expectEqualSlices(u8, pa, try b);
     } else |ea| {
         try testing.expectError(ea, b);
+    }
+    if (decode(s, &dec_a)) |raw| {
+        try testing.expectEqualSlices(u8, raw, try decodeSecret(s, &dec_b));
+    } else |err| {
+        try testing.expectError(err, decodeSecret(s, &dec_b));
     }
 }
 

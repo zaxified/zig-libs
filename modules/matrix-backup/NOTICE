@@ -1,0 +1,11 @@
+matrix-backup — third-party attribution
+
+`src/backup_test.zig` contains test vectors from matrix-sdk-crypto
+(https://github.com/matrix-org/matrix-rust-sdk, Apache License 2.0, Copyright
+The Matrix.org Foundation C.I.C.): a recovery key, two secret storage key
+descriptions, one backed-up room key and one key export file. They are data that
+clients wrote. No source code was ported; matrix-sdk-crypto and vodozemac
+(Apache-2.0) were read for behaviour and run as an oracle.
+
+**Copyleft:** NONE-SHIPPED — the oracle's crates are vendored on demand into a
+git-ignored `tools/sdk/vendor/` and never committed.
