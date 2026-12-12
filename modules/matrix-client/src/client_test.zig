@@ -1036,7 +1036,7 @@ test "what an upload refuses before it sends anything, and the server's limit" {
     defer r.deinit();
     const a = r.arena.allocator();
     var src: std.Io.Reader = .fixed("abc");
-    for ([_][]const u8{ "", "image", "image/png\r\nX: y", "/" }) |bad| {
+    for ([_][]const u8{ "", "image", "image/png\r\nX: y", "/", "text/plain;\r\nX-Evil: 1" }) |bad| {
         try testing.expectError(error.InvalidArgument, r.c.upload(a, null, bad, &src, 3, &r.refusal));
     }
     try testing.expectError(error.InvalidArgument, r.c.upload(a, "\xff", "image/png", &src, 3, &r.refusal));
