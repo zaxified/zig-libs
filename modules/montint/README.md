@@ -21,8 +21,8 @@ holds.
 ## What is in the module
 
 - `Modint(max_bits)` — the fixed-width Montgomery type used in the example below: comptime width, normal- and
-  Montgomery-domain elements, `mul`, `add`/`sub`/`neg`, `eql`/`isZero`, constant-time `powMont` and `powMontBits`.
-- `Field(p)` — GF(p) for a comptime prime, Montgomery-resident, with Fermat `inv`.
+  Montgomery-domain elements, `mul`, `add`/`sub`/`neg`, `eql`/`isZero`/`isOne`, `isOdd` and three-way `compare` of the VALUES (constant-time, both leave the Montgomery domain first), constant-time `powMont` and `powMontBits`.
+- `Field(p)` — GF(p) for a comptime prime, Montgomery-resident, with Fermat `inv`, `isOdd` (the `sgn0`/point-compression sign bit), `isOne` and `compare`.
 - `DynModint(max_bits)` — an odd modulus whose value and limb count are chosen at run time: constant-time
   `pow`/`powBits`, variable-time `powPublic`, `inverse`/`inverseOfModulus`, `sqrt` modulo a prime, `divExact`,
   Miller-Rabin `isProbablePrime`, element predicates and `compare`.

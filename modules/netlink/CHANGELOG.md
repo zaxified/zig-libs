@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — **CONSUMER-VISIBLE (additive source, but):** new `KindData` variants `ip6gre` (ip6gre/ip6gretap), `ip6tnl`, `vti` (vti/vti6), `xfrm`, `bareudp`, `netkit` and new `KindInfo` variants of the same names plus `can` (read side), so an exhaustive `switch` over either stops compiling; new `ext.Ip6Gre`/`Ip6tnl`/`Vti`/`Xfrm`/`Bareudp`/`Netkit` specs, `encode*` functions and `*Info` records, `IFLA_*` / `IP6_TNL_F` constants. Each sent attribute matches iproute2 6.19 byte for byte and reads back identically through `ip -d -j`. `ifb`/`vcan` take `KindData.none`. "vti" refuses 16-byte and "vti6" 4-byte addresses (`error.InvalidAddressLength`): measured, the kernel reads four bytes of a 16-byte address for "vti" without an error, and rejects 4 bytes for "vti6".
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** first whole-module mutation run (1411/1420, 9 eq); 61 tests in `src/mutation_test.zig` and `src/root.zig`. Test only.
 - **2026-11-20** — New `Filter.max_records` (default null = `max_dump_records`): a lower dump cap for `addresses`/`routes`/`neighbors`/`rules`, counted as the default cap is; past it the dump is `error.TooManyMessages`. Additive.
 - **2026-11-08** — **NEW:** `codec.appendAttrU64` (host-order u64 rtattr), next to `appendAttrU32`; tc and devlink had private copies (duplicate-code pass).

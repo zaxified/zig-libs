@@ -519,13 +519,13 @@ k256	ReleaseFast	ecdsablind	1	10	7f7f149fae2ee443	cdc0d7699f169fcf
 # `portable` moved from Modint(1024) to Modint(512) (L=8) because L=16 left the
 # portable bodies, so its output pin was re-taken (different modulus, different
 # printed result); the L=16 kernel is measured by `dyn` (2 in-file, unchanged).
-montint	ReleaseFast	small	1	0	d0502e19f8c048ed	4e9f8c0b1ac8efe3
-montint	ReleaseFast	portable	1	0	d0502e19f8c048ed	a65d399a02be7ebb
-montint	ReleaseFast	asmcore	1	0	d0502e19f8c048ed	51c0595ca47bd7cc
+montint	ReleaseFast	small	1	0	9db7da0c598705ba	4e9f8c0b1ac8efe3
+montint	ReleaseFast	portable	1	0	9db7da0c598705ba	a65d399a02be7ebb
+montint	ReleaseFast	asmcore	1	0	9db7da0c598705ba	51c0595ca47bd7cc
 # `kara` (2026-12-11): powMont at L=128 (8192 bits), where the block multiply and square form their product
 # by one level of Karatsuba (`asm_core.karaProduct`/`karaSquare`); the middle term's sign is a mask on a secret
 # borrow (`absDiff`, laundered through `blackBox`). 0 in-file, as `asmcore`.
-montint	ReleaseFast	kara	1	0	d0502e19f8c048ed	0569c297f28c8a8b
+montint	ReleaseFast	kara	1	0	9db7da0c598705ba	0569c297f28c8a8b
 # `field` (2026-10-02): `Field(r)` for the bls12_381 scalar order — the backend of
 # both pairing modules' `Fr`. Operands, exponent and a 64-byte reduce input
 # tainted; the one in-file context is `inv`'s zero check (`NotInvertible`).
@@ -534,7 +534,7 @@ montint	ReleaseFast	kara	1	0	d0502e19f8c048ed	0569c297f28c8a8b
 # extra-reduction select, the pow window select, toBytes). If it reads zero,
 # std fixed ff or the instrument went blind; `field`'s 1 means nothing until
 # that is understood.
-montint	ReleaseFast	field	1	1	e875d5aa8c9565f5	efbe5c72b7a484c2
+montint	ReleaseFast	field	1	1	96dda143ac0fe445	efbe5c72b7a484c2
 # Zig 0.17.0 (2026-10-18): ffcontrol 27 -> 28, still the positive control (>=1). 0.17 std
 # rewrote ff pow's window select: the old `eql` contexts in montgomeryMul/pow (15) became 16 in
 # `cmov` (ff.zig, `ct.select` per table entry, unswitched into a jump) under
@@ -549,7 +549,7 @@ montint	ReleaseFast	ffcontrol	1	>=1	NO-OWN-SRC	e5fa1af501069bfb
 # against a secret EVEN value, both widths, operands coprime to the modulus so
 # the success path runs (results = Python pow(x, -1, m)); still 2 in-file —
 # the divsteps and the Hensel step add no context, their verdicts are witness.
-montint	ReleaseFast	dyn	1	2	2b91bfba0e9212fb	94e445ba261b2dab
+montint	ReleaseFast	dyn	1	2	9afdffb2eb795946	94e445ba261b2dab
 # montint safeprime (2026-12-08): the kept prime's path of `prime.generateSafe` on
 # a tainted safe-prime pair (Oakley group 2, p = 2x + 1): `sieveRejectsSafeCt(x)`
 # and Miller-Rabin on x (1023 bits) and p (1024 bits) through DynModint(1024).
@@ -558,7 +558,7 @@ montint	ReleaseFast	dyn	1	2	2b91bfba0e9212fb	94e445ba261b2dab
 # x2) and its squaring loop `j < split.t` (dyn.zig:719, x2; s = v2(m-1) is
 # documented as observable). The sieve adds none (its bool reaches only the
 # printing). Outputs: sieve_rejects=false x_prime=true p_prime=true.
-montint	ReleaseFast	safeprime	1	7	486283e74f35f979	b093cf7657492911
+montint	ReleaseFast	safeprime	1	7	04224f28c82caae1	b093cf7657492911
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
 # 2026-10-14: p256 point formulas as generated asm (point_asm.zig; pattern gains it). Counts unchanged (comb 1 = rejectIdentity in group.zig per --stacks, sign <=12); comb output re-pinned because the harness prints raw projective coordinates and the CT mixed addition is now madd-2004-hmv (another representative of the same point; sign pk+sig digest unchanged). ctap2 digests re-pinned too: stale since 9fc3c70d (root.zig fuzz test only), counts 0/0.
 p256	ReleaseFast	comb	1	1	047e748b8f5ee0f1	e3c458c38b8cf4a8
@@ -2626,9 +2626,9 @@ rescue	ReleaseFast	sboxinv	1	0	84392a52cb56cee6	1b4260a7113d9ce0
 # hashdigest (2026-11-21) — keyed: blake3Keyed under a tainted 32-byte key over data of 0/63/64/1500 bytes and outputs of 16/32/100;
 # derive: blake3DeriveKey with tainted material (0/32/2000 bytes); blake2b: blake2bVar with a tainted 1/32/64-byte key. All 0 in-file
 # (std's BLAKE3 and our BLAKE2b are in the pattern).
-hashdigest	ReleaseFast	keyed	1	0	0e1e86fe2e2d2033	702d2a054e07d5b9
-hashdigest	ReleaseFast	derive	1	0	0e1e86fe2e2d2033	6b9f207e61359ff1
-hashdigest	ReleaseFast	blake2b	1	0	0e1e86fe2e2d2033	374fd3c007d2890b
+hashdigest	ReleaseFast	keyed	1	0	eafcbb3ef551c8c9	702d2a054e07d5b9
+hashdigest	ReleaseFast	derive	1	0	eafcbb3ef551c8c9	6b9f207e61359ff1
+hashdigest	ReleaseFast	blake2b	1	0	eafcbb3ef551c8c9	374fd3c007d2890b
 
 # pg (2026-11-30) — the password: SCRAM-SHA-256 (PBKDF2, the keys, the proof
 # declassified where it goes on the wire, the server-signature verdict

@@ -159,7 +159,7 @@ test "new parsers: attribute-framed random payloads never panic (parity sweep)" 
     var prng = std.Random.DefaultPrng.init(0x6e65_746c);
     const r = prng.random();
     var buf: [512]u8 = undefined;
-    const kinds = [_][]const u8{ "vxlan", "macvlan", "macvtap", "ipvlan", "ipvtap", "vrf", "bond", "bridge", "gre", "gretap", "ipip", "sit", "geneve", "vlan", "veth", "" };
+    const kinds = [_][]const u8{ "vxlan", "macvlan", "macvtap", "ipvlan", "ipvtap", "vrf", "bond", "bridge", "gre", "gretap", "ipip", "sit", "geneve", "vlan", "veth", "ip6gre", "ip6gretap", "ip6tnl", "vti", "vti6", "xfrm", "bareudp", "netkit", "can", "" };
     var hops: [ext.max_route_hops]ext.RouteHop = undefined;
     for (0..20_000) |_| {
         const n = genPayload(r, &buf);

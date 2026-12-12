@@ -137,6 +137,16 @@ pub fn main(init: std.process.Init) !u8 {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, work_dir);
 
+    // DNSSEC_INTEROP_ONLY=<unbound|nsec_denial|rfc5011|...> runs just that program (the signing part is skipped).
+    const only: []const u8 = init.environ_map.get("DNSSEC_INTEROP_ONLY") orelse "";
+    var failures: usize = 0;
+    if (only.len != 0) {
+        if (std.mem.eql(u8, only, "unbound")) failures += try @import("unbound.zig").run(arena, io);
+        if (std.mem.eql(u8, only, "nsec_denial")) failures += try @import("nsec_denial.zig").run(arena, io);
+        if (std.mem.eql(u8, only, "rfc5011")) failures += try @import("rfc5011.zig").run(init.gpa, io);
+        return if (failures == 0) 0 else 1;
+    }
+
     const probe = std.process.run(arena, io, .{ .argv = &.{ "ldns-verify-zone", "-v" } }) catch {
         std.debug.print("interop-dnssec: ldns-verify-zone not found (package ldnsutils)\n", .{});
         return 2;
@@ -163,7 +173,6 @@ pub fn main(init: std.process.Init) !u8 {
         .{ .name = "ed448", .algorithm = 16, .key = .{ .ed448 = &keys.ed448 }, .public_key = &keys.ed448.public_key.toBytes() },
     };
 
-    var failures: usize = 0;
     for (cases) |c| {
         for ([_]bool{ false, true }) |tamper| {
             // For `tamper` one A record of the signed zone is changed in the text, so the RRSIG no longer covers it.
@@ -182,6 +191,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
     failures += try @import("unbound.zig").run(arena, io);
+    failures += try @import("nsec_denial.zig").run(arena, io);
     failures += try @import("rfc5011.zig").run(init.gpa, io);
     return if (failures == 0) 0 else 1;
 }

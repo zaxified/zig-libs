@@ -93,6 +93,10 @@ const r = try diskusage.scanPath(gpa, io, path, .{
 });
 ```
 
+`on_file` adds `du -a`'s lines: it is called once per counted non-directory entry (with that entry's
+own `Totals` and its `FileKind`), before the directory that holds it. Entries that are not counted
+(hard-link duplicates, other filesystems, pruned directories) are not reported.
+
 Directories arrive **post-order** — every child before its parent, the scan
 root last, at depth 0, with a subtotal equal to `Report.total`. That is `du`'s
 own output order and falls out of the traversal rather than being sorted
@@ -132,7 +136,7 @@ default; with none, the run is merely sequential). The `Report` and the root
 total are identical to the sequential walk's. What may differ: the order of
 sibling directories at `on_directory`, and — for a file with hard links in
 *several* directories — which directory it is attributed to. Post-order still
-holds, and every callback (`on_directory`, `on_error`, `should_descend`) still
+holds, and every callback (`on_directory`, `on_file`, `on_error`, `should_descend`) still
 runs one at a time, so a sink needs no lock. `Report.directories_pruned` counts
 what the predicate turned away. The speed-up is not measured in this module;
 see SPEC.md "Parallel traversal" for the design and its bounds.

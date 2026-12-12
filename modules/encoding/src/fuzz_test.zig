@@ -17,7 +17,7 @@ const fuzz_driver = testkit.fuzz.driver;
 const encoding = @import("root.zig");
 const core = @import("core.zig");
 
-pub const Label = enum { nonempty, high_bytes, replacement, cjk, round_trip, utf32, utf32_replacement, utf32_round_trip };
+pub const Label = enum { extra_pages, extra_encode_fatal, nonempty, high_bytes, replacement, cjk, round_trip, utf32, utf32_replacement, utf32_round_trip };
 var reach: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
 fn mark(comptime l: Label) void {
@@ -186,6 +186,95 @@ pub fn cjkHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
     if (whole.len != 0) mark(.cjk);
 }
 
+/// Drive any page type (`Custom` / `Custom256`) in pieces: `room` bytes of
+/// output per call, the input cut into `step`-byte pieces (`last` only on the
+/// final one).
+fn encodePieces(comptime P: type, a: std.mem.Allocator, input: []const u8, step: usize, room: usize, mode: encoding.Unmappable) !?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var r: usize = 0;
+    while (true) {
+        var tmp: [48]u8 = undefined;
+        const end = @min(input.len, r + step);
+        const last = end == input.len;
+        const p = P.encodeInto(input[r..end], tmp[0..room], last, mode);
+        try out.appendSlice(a, tmp[0..p.written]);
+        r += p.read;
+        switch (p.status) {
+            .unmappable => {
+                out.deinit(a);
+                return null;
+            },
+            .input_empty => if (last and r == input.len) break else if (p.read == 0 and !last) {
+                // a sequence cut by the piece end: widen the piece
+                out.deinit(a);
+                return try encodePieces(P, a, input, step + 1, room, mode);
+            },
+            .output_full => if (p.read == 0 and p.written == 0) return error.Stuck,
+        }
+    }
+    return try out.toOwnedSlice(a);
+}
+
+/// The opt-in pages (`encoding.pages`): no panic on arbitrary bytes; decoding
+/// whole, byte-at-a-time room and any output room give one answer; the output
+/// is valid UTF-8; encoding arbitrary bytes agrees across piece sizes and
+/// output rooms in every mode; a decoded page's text encodes back to the input
+/// bytes (the pages are bijections on their defined bytes).
+pub fn extraPagesHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var buf: [256]u8 = undefined;
+    const len = src.slice(&buf);
+    if (len < 3) return;
+    const room = core.max_substitute + buf[1] % 30;
+    const step = 1 + buf[2] % 7;
+    const input = buf[3..len];
+    const mode: encoding.Unmappable = @fromBackingInt(@intCast(buf[2] / 7 % 4));
+    const names = .{ "cp855", "cp858", "cp860", "cp862", "cp863", "cp865", "ibm037", "ibm1047", "ibm1140" };
+    switch (buf[0] % names.len) {
+        inline 0...names.len - 1 => |idx| {
+            const P = @field(encoding.pages, names[idx]);
+            mark(.extra_pages);
+            // decode: whole vs small rooms
+            var whole: std.ArrayList(u8) = .empty;
+            defer whole.deinit(gpa);
+            try whole.resize(gpa, input.len * 3);
+            const pw = P.decodeToUtf8(input, whole.items, false);
+            try testing.expectEqual(core.Status.input_empty, pw.status);
+            whole.shrinkRetainingCapacity(pw.written);
+            try testing.expect(std.unicode.utf8ValidateSlice(whole.items));
+            var small: std.ArrayList(u8) = .empty;
+            defer small.deinit(gpa);
+            var r: usize = 0;
+            while (r < input.len) {
+                var tmp: [4]u8 = undefined;
+                const p = P.decodeToUtf8(input[r..], &tmp, false);
+                try small.appendSlice(gpa, tmp[0..p.written]);
+                r += p.read;
+                if (p.status == .input_empty) break;
+                if (p.read == 0 and p.written == 0) return error.Stuck;
+            }
+            try testing.expectEqualStrings(whole.items, small.items);
+            // text -> bytes -> text is the identity on what the page defines
+            const back = (try encodePieces(P, gpa, whole.items, whole.items.len + 1, 48, .question_mark)).?;
+            defer gpa.free(back);
+            try testing.expectEqual(input.len, back.len);
+            // arbitrary bytes as UTF-8 text: pieces and rooms agree
+            const ref = try encodePieces(P, gpa, input, input.len + 1, 48, mode);
+            const alt = try encodePieces(P, gpa, input, step, room, mode);
+            if (ref) |a| {
+                defer gpa.free(a);
+                const b = alt.?;
+                defer gpa.free(b);
+                try testing.expectEqualSlices(u8, a, b);
+            } else {
+                try testing.expect(alt == null);
+                mark(.extra_encode_fatal);
+            }
+        },
+        else => unreachable,
+    }
+}
+
 fn decodePieces(a: std.mem.Allocator, kind: encoding.Decoder.Kind, input: []const u8, room: usize, cut: usize) ![]u8 {
     var d: encoding.Decoder = .init(kind, .{});
     var out: std.ArrayList(u8) = .empty;
@@ -208,6 +297,7 @@ test "fuzz driver: ENCODING_FUZZ" {
     try fuzz_driver.runAll(.{
         .{ codecHarness, .{ .prefix = "ENCODING_FUZZ", .name = "encoding" } },
         .{ cjkHarness, .{ .prefix = "ENCODING_FUZZ", .name = "encoding-cjk" } },
+        .{ extraPagesHarness, .{ .prefix = "ENCODING_FUZZ", .name = "encoding-extra-pages" } },
     });
 }
 
@@ -222,6 +312,10 @@ test "fuzz harness: 500 seeds in every test run, and they get everywhere" {
         };
         cjkHarness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
             std.debug.print("encoding cjk seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+        extraPagesHarness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("encoding extra pages seed {d}: {t}\n", .{ seed, err });
             return err;
         };
     }

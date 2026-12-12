@@ -138,3 +138,11 @@ fetched 2026-09-09):
     not be used in advertising or otherwise to promote the sale, use or other
     dealings in these Data Files or Software without prior written
     authorization of the copyright holder.
+
+## go-playground/validator — `src/postcode_table.zig`
+
+The per-country postcode patterns are copied verbatim from `postcode_regexes.go`
+of go-playground/validator v10.30.5 (MIT License, Copyright (c) 2015 Dean Karn,
+https://github.com/go-playground/validator), and the verdicts in
+`src/go_postcode_vectors.zig` are that library's. The licence text is that of
+the MIT License; the copyright notice above must be preserved with the table.

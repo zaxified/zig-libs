@@ -361,3 +361,27 @@ test "common_ancestor_semantic/direct: hand values in the 4-leaf tree, and they 
         };
     }
 }
+
+test "common_ancestor_semantic/direct: every node pair of every full tree up to 64 leaves equals a brute-force interval reference" {
+    // Reference independent of parent/left/right/direct_path: node `a` of level k covers the array
+    // interval [a - (2^k - 1), a + (2^k - 1)]; the common ancestor is the node of least level whose
+    // interval contains both x and y (the root's interval covers the whole tree).
+    var n: usize = 1;
+    while (n <= 64) : (n *= 2) {
+        const w = node_width(n);
+        for (0..w) |x| for (0..w) |y| {
+            var best: usize = w; // sentinel: none found
+            for (0..w) |a| {
+                const k = level(a);
+                const reach = (@as(usize, 1) << @intCast(k)) - 1;
+                const lo = a -| reach;
+                const hi = a + reach;
+                if (x < lo or x > hi or y < lo or y > hi) continue;
+                if (best == w or level(a) < level(best)) best = a;
+            }
+            try testing.expect(best < w);
+            try testing.expectEqual(best, try common_ancestor_semantic(x, y, n));
+            try testing.expectEqual(best, common_ancestor_direct(x, y));
+        };
+    }
+}

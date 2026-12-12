@@ -85,8 +85,9 @@ const range_divergences = [_]RangeDivergence{
     .{ .range = "bytes=50-10", .go = 416, .ours = 200, .why = "an invalid range-spec (last < first): a server MAY ignore or reject it (RFC 9110 §14.2); we ignore, Go rejects" },
     .{ .range = "bytes=abc", .go = 416, .ours = 200, .why = "as bytes=50-10" },
     .{ .range = "bytes=-", .go = 416, .ours = 200, .why = "as bytes=50-10" },
-    .{ .range = "bytes=0-9,20-29", .go = 206, .ours = 200, .why = "several ranges: Go answers multipart/byteranges, this module serves the whole representation (documented; a server MAY ignore Range)" },
-    .{ .range = "bytes=0-9,5-14", .go = 206, .ours = 200, .why = "as bytes=0-9,20-29 (overlapping)" },
+    .{ .range = "bytes=0-9,abc", .go = 416, .ours = 200, .why = "as bytes=50-10: one invalid spec in a set" },
+    .{ .range = "bytes=0-9,50-10", .go = 416, .ours = 200, .why = "as bytes=50-10: one invalid spec in a set" },
+    .{ .range = "bytes=0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-7,8-8,9-9,10-10,11-11,12-12,13-13,14-14,15-15,16-16", .go = 206, .ours = 200, .why = "17 ranges: Go has no cap, this module's Options.max_ranges (at most 16) ignores the Range" },
 };
 
 fn rangeOf(c: vectors.Case) ?[]const u8 {
@@ -156,6 +157,7 @@ const Response = struct {
     location: ?[]const u8 = null,
     content_range: ?[]const u8 = null,
     content_length: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
     chunked: bool = false,
     body: []const u8 = "",
 };
@@ -173,6 +175,7 @@ fn parseResponse(raw: []const u8, body_buf: []u8) !Response {
         if (std.ascii.eqlIgnoreCase(name, "Location")) r.location = value;
         if (std.ascii.eqlIgnoreCase(name, "Content-Range")) r.content_range = value;
         if (std.ascii.eqlIgnoreCase(name, "Content-Length")) r.content_length = value;
+        if (std.ascii.eqlIgnoreCase(name, "Content-Type")) r.content_type = value;
         if (std.ascii.eqlIgnoreCase(name, "Transfer-Encoding") and std.ascii.findIgnoreCase(value, "chunked") != null) r.chunked = true;
     }
     const rest = raw[end + 4 ..];
@@ -215,6 +218,69 @@ fn eqlOpt(a: ?[]const u8, b: ?[]const u8) bool {
     return mem.eql(u8, a.?, b.?);
 }
 
+const Part = struct { content_range: []const u8, content_type: []const u8, data: []const u8 };
+const max_parts = 32;
+
+/// Split a multipart/byteranges body made with `boundary` into its parts.
+fn partsOf(body: []const u8, boundary: []const u8, out: *[max_parts]Part) ?[]const Part {
+    var delim_buf: [96]u8 = undefined;
+    const delim = std.fmt.bufPrint(&delim_buf, "--{s}", .{boundary}) catch return null;
+    var n: usize = 0;
+    var pos: usize = 0;
+    while (true) {
+        if (!mem.startsWith(u8, body[pos..], delim)) return null;
+        pos += delim.len;
+        if (mem.startsWith(u8, body[pos..], "--\r\n")) return if (pos + 4 == body.len) out[0..n] else null;
+        if (!mem.startsWith(u8, body[pos..], "\r\n")) return null;
+        pos += 2;
+        const head_end = mem.findPos(u8, body, pos, "\r\n\r\n") orelse return null;
+        var part: Part = .{ .content_range = "", .content_type = "", .data = "" };
+        var lines = mem.splitSequence(u8, body[pos..head_end], "\r\n");
+        while (lines.next()) |line| {
+            const colon = mem.findScalar(u8, line, ':') orelse return null;
+            const v = mem.trim(u8, line[colon + 1 ..], " ");
+            if (std.ascii.eqlIgnoreCase(line[0..colon], "Content-Range")) part.content_range = v;
+            if (std.ascii.eqlIgnoreCase(line[0..colon], "Content-Type")) part.content_type = v;
+        }
+        pos = head_end + 4;
+        var next_buf: [100]u8 = undefined;
+        const next = std.fmt.bufPrint(&next_buf, "\r\n{s}", .{delim}) catch return null;
+        const data_end = mem.findPos(u8, body, pos, next) orelse return null;
+        part.data = body[pos..data_end];
+        if (n == max_parts) return null;
+        out[n] = part;
+        n += 1;
+        pos = data_end + 2;
+    }
+}
+
+fn boundaryOf(content_type: ?[]const u8) ?[]const u8 {
+    const ct = content_type orelse return null;
+    const prefix = "multipart/byteranges; boundary=";
+    if (!mem.startsWith(u8, ct, prefix)) return null;
+    return ct[prefix.len..];
+}
+
+/// Go answered multipart/byteranges: ours must too, with the same parts (the
+/// boundary is random on both sides and the part headers' order and the
+/// Content-Length differ with it, so parts are compared parsed).
+fn multipartAgrees(c: vectors.Case, r: Response) bool {
+    const mine = boundaryOf(r.content_type) orelse return false;
+    const goes = boundaryOf(c.content_type) orelse return false;
+    var a_buf: [max_parts]Part = undefined;
+    var b_buf: [max_parts]Part = undefined;
+    const ours = partsOf(r.body, mine, &a_buf) orelse return false;
+    const theirs = partsOf(c.body, goes, &b_buf) orelse return false;
+    if (ours.len != theirs.len) return false;
+    for (ours, theirs) |x, y| {
+        if (!mem.eql(u8, x.content_range, y.content_range) or !mem.eql(u8, x.content_type, y.content_type) or !mem.eql(u8, x.data, y.data)) return false;
+    }
+    // Our own framing must be exact (Go's length is for its longer boundary).
+    var len_buf: [20]u8 = undefined;
+    const want = std.fmt.bufPrint(&len_buf, "{d}", .{r.body.len}) catch return false;
+    return r.content_length != null and mem.eql(u8, r.content_length.?, want);
+}
+
 fn agrees(c: vectors.Case, r: Response) bool {
     if (r.status != c.status) return false;
     if (c.status >= 300 and c.status < 400) {
@@ -223,6 +289,15 @@ fn agrees(c: vectors.Case, r: Response) bool {
         if (c.location == null or r.location == null) return eqlOpt(c.location, r.location);
         return mem.eql(u8, resolve(&b1, c.target, c.location.?), resolve(&b2, c.target, r.location.?));
     }
+    if (c.content_type != null and mem.eql(u8, c.method, "HEAD")) {
+        // Headers only: the length differs with the boundary (Go's has 60
+        // characters, ours 32, once per delimiter), so check the shape; the
+        // exact length is checked against the GET bodies above.
+        const gl = std.fmt.parseInt(u64, c.content_length orelse return false, 10) catch return false;
+        const ol = std.fmt.parseInt(u64, r.content_length orelse return false, 10) catch return false;
+        return r.status == 206 and boundaryOf(r.content_type) != null and r.body.len == 0 and gl > ol and (gl - ol) % 28 == 0;
+    }
+    if (c.content_type != null) return r.status == 206 and r.content_range == null and multipartAgrees(c, r);
     if (c.area == .cond) {
         if (!eqlOpt(c.content_range, r.content_range)) return false;
         if (c.status == 200 or c.status == 206) {

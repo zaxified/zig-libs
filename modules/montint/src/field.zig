@@ -144,6 +144,24 @@ pub fn Field(comptime p: comptime_int) type {
             return acc == 0;
         }
 
+        /// Whether the element's VALUE (in `[0, p)`) is odd: the sign bit of
+        /// several encodings (compressed points, `sgn0`). One `montMul` takes it
+        /// out of the Montgomery domain; constant-time.
+        pub fn isOdd(self: Self) bool {
+            return modulus.isOdd(&self.mont);
+        }
+
+        /// Whether the element is 1; constant-time.
+        pub fn isOne(self: Self) bool {
+            return modulus.isOne(&self.mont);
+        }
+
+        /// Order of the two VALUES in `[0, p)`; constant-time up to the returned
+        /// verdict. Two `montMul`s (both operands leave the Montgomery domain).
+        pub fn compare(a: Self, b: Self) std.math.Order {
+            return modulus.compare(&a.mont, &b.mont);
+        }
+
         pub fn add(a: Self, b: Self) Self {
             return .{ .mont = modulus.add(&a.mont, &b.mont) };
         }
@@ -283,4 +301,34 @@ test "Field edges: canonical check, zero/one, pow 0, inv 0, reduce of p and shor
     try testing.expect(m1.pow(&[_]u8{}).eql(F.one));
     try testing.expectError(error.NotInvertible, F.zero.inv());
     try testing.expect(F.zero.toBytesBE()[31] == 0 and F.one.toBytesBE()[31] == 1);
+}
+
+test "Field isOdd/isOne/compare: the value, against std.crypto.ff and integers (bls12_381 r)" {
+    const F = Field(bls_r);
+    var prng = std.Random.DefaultPrng.init(0xF1E1D);
+    const rnd = prng.random();
+    var seen_odd = false;
+    var seen_even = false;
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        var ab: [32]u8 = undefined;
+        var bb: [32]u8 = undefined;
+        rnd.bytes(&ab);
+        rnd.bytes(&bb);
+        const a = F.reduceBytesBE(&ab);
+        const b = F.reduceBytesBE(&bb);
+        const va = std.mem.readInt(u256, &a.toBytesBE(), .big);
+        const vb = std.mem.readInt(u256, &b.toBytesBE(), .big);
+        try testing.expectEqual(va & 1 == 1, a.isOdd());
+        try testing.expectEqual(std.math.order(va, vb), a.compare(b));
+        try testing.expectEqual(std.math.order(va, vb) == .eq, a.eql(b));
+        seen_odd = seen_odd or a.isOdd();
+        seen_even = seen_even or !a.isOdd();
+    }
+    try testing.expect(seen_odd and seen_even);
+    try testing.expect(F.one.isOne() and F.one.isOdd() and !F.zero.isOne() and !F.zero.isOdd());
+    try testing.expectEqual(std.math.Order.lt, F.zero.compare(F.one));
+    try testing.expectEqual(std.math.Order.gt, F.one.neg().compare(F.one)); // p − 1 > 1
+    try testing.expect(!F.one.neg().isOdd()); // p − 1 is even (p odd)
+    try testing.expect(F.one.add(F.one).add(F.one).isOdd() and !F.one.add(F.one).isOdd());
 }

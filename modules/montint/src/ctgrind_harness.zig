@@ -256,6 +256,9 @@ fn runField(tainted: bool) !void {
     // `NotInvertible`) — 1 in-file context by design.
     std.debug.print("inv={x}\n", .{(try ar.inv()).toBytesBE()});
     std.debug.print("reduce={x}\n", .{F.reduceBytesBE(&wr).toBytesBE()});
+    // Element predicates: verdicts, branches expected as for `eql`.
+    std.debug.print("isodd={} isone={}\n", .{ ar.isOdd(), ar.isOne() });
+    std.debug.print("compare={}\n", .{ar.compare(br)});
 }
 
 /// POSITIVE CONTROL: the `std.crypto.ff` path `Field` replaced in

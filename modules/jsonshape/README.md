@@ -132,6 +132,8 @@ honoring the column's declared `ColumnType`, including JSON's
 
 ## API
 
+Custom functions and located-node helpers (2026-12-12): `compileWith(a, text, diag, fns)` takes `[]const Function` (`name`, `params: []const FnType`, `result`, `ctx`, `call`); types `value`/`logical`/`nodes` as in RFC 9535 §2.4, checked when the path is compiled. `sortLocated`, `deduplicateLocated(a, list)` and `compareNormalizedPaths` order and dedupe `queryLocated` results as theory/jsonpath does. See SPEC *Custom functions*.
+
 ```zig
 const jsonshape = @import("jsonshape");
 
@@ -170,4 +172,4 @@ Benchmark: `zig build bench-jsonshape`, see `tools/README.md`.
 
 ## Not provided
 
-Streaming or bounded-memory parsing, JSON-to-JSON reshaping (a jq-style language), schema inference, a custom-function registry and editing a document through a path are not built; a declared `.list`/`.struct` column is decoded through `dataframe.jsonDecode` (element and fields inferred), `.array` is refused (`UnsupportedColumnType`). SPEC's *What is deliberately not done* gives the reasons and *Backlog / deferred* what is open.
+Streaming or bounded-memory parsing, JSON-to-JSON reshaping (a jq-style language), schema inference, and editing a document through a path are not built (custom functions: `compileWith`); a declared `.list`/`.struct` column is decoded through `dataframe.jsonDecode` (element and fields inferred), `.array` is refused (`UnsupportedColumnType`). SPEC's *What is deliberately not done* gives the reasons and *Backlog / deferred* what is open.
