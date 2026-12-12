@@ -12,7 +12,8 @@ const netaddr = @import("netaddr");
 /// Longest user ID, room ID, room alias or event ID, sigil and server included.
 pub const max_id_length = 255;
 
-/// Longest server name: a 255-byte host, a colon, five digits.
+/// Longest server name `ServerName.parse` accepts: a 255-byte host, a colon, five
+/// digits. For sizing buffers; each part has its own check.
 pub const max_server_name_length = 261;
 
 pub const IdError = error{
@@ -36,7 +37,7 @@ pub const ServerName = struct {
     port: ?u16,
 
     pub fn parse(text: []const u8) error{InvalidServerName}!ServerName {
-        if (text.len == 0 or text.len > max_server_name_length) return error.InvalidServerName;
+        if (text.len == 0) return error.InvalidServerName;
         const host_len = if (text[0] == '[') blk: {
             const close = std.mem.findScalar(u8, text, ']') orelse return error.InvalidServerName;
             if (netaddr.parseIp6(text[1..close]) == null) return error.InvalidServerName;
@@ -234,9 +235,9 @@ test "server names: the specification's examples, split" {
         try testing.expectEqual(c[2], s.port);
     }
     const bad = [_][]const u8{
-        "",     ":8448",  "a:",     "a:65536", "a:000080",  "a:+80", "a:8a",    "a b", "a_b",
+        "",     ":8448",  "a:",       "a:65536", "a:000080", "a:+80",     "a:8a", "a b",     "a_b",
         "é.org",
-        "[::1", "[::1]x", "[::1]:", "[]",      "[1.2.3.4]", "a/b",   "a:80:80",
+        "[::1", "[::1]x", "[::1]x80", "[::1]:",  "[]",       "[1.2.3.4]", "a/b",  "a:80:80",
     };
     for (bad) |text| try testing.expectError(error.InvalidServerName, ServerName.parse(text));
     _ = try ServerName.parse(&@as([255]u8, @splat('a')));
@@ -318,4 +319,26 @@ test "namespaced and opaque identifier grammars" {
     const full: [255]u8 = @splat('a');
     try testing.expect(isNamespacedId(&full) and isOpaqueId(&full));
     try testing.expect(!isNamespacedId(full ++ "a") and !isOpaqueId(full ++ "a"));
+}
+
+test "character sets: every byte" {
+    const digits = "0123456789";
+    const lower = "abcdefghijklmnopqrstuvwxyz";
+    const upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    for (0..128) |i| {
+        const c: u8 = @intCast(i);
+        const in = struct {
+            fn in(set: []const u8, byte: u8) bool {
+                return std.mem.findScalar(u8, set, byte) != null;
+            }
+        }.in;
+        try testing.expectEqual(in(lower ++ digits ++ "-_.", c), isNamespacedId(&.{ 'a', c }));
+        try testing.expectEqual(in(lower, c), isNamespacedId(&.{c}));
+        try testing.expectEqual(in(lower ++ upper ++ digits ++ "-._~", c), isOpaqueId(&.{c}));
+        if (UserId.parse(&.{ '@', c, ':', 'b' })) |id| {
+            try testing.expectEqual(in(lower ++ digits ++ "-.=_/+", c), id.isConforming());
+        } else |_| try testing.expect(c == 0 or c == ':');
+        try testing.expectEqual(in(lower ++ upper ++ digits ++ "-.", c), if (ServerName.parse(&.{ 'a', c, 'b' })) |_| true else |_| false);
+        try testing.expectEqual(in(lower ++ upper ++ digits ++ "-_", c), if (MxcUri.parse(&("mxc://a/".* ++ .{c}))) |_| true else |_| false);
+    }
 }

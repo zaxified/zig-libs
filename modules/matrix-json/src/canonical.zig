@@ -383,6 +383,10 @@ test "parseInteger: exact values and the range ends" {
         .{ "1.", error.InvalidNumber },                          .{ ".5", error.InvalidNumber },
         .{ "1e", error.InvalidNumber },                          .{ "1e+", error.InvalidNumber },
         .{ "1 ", error.InvalidNumber },                          .{ "0x1", error.InvalidNumber },
+        // The exponent saturates, and so do the sums with the digit counts.
+        .{ "1.25e-999999999999999999999", error.NotAnInteger },  .{ "100e999999999999999999999", error.IntegerOutOfRange },
+        // More digits than the accumulator holds.
+        .{ &@as([60]u8, @splat('9')), error.IntegerOutOfRange },
     };
     for (bad) |c| try testing.expectError(c[1], parseInteger(c[0]));
 }
@@ -399,13 +403,30 @@ test "a number without a canonical form parses, and fails only where it is writt
     try expectCanonicalError(error.IntegerOutOfRange, "[9007199254740992]");
 }
 
+test "parse: exact numbers at every level, nothing borrowed from the text" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var text = "{\"key\":[\"text\",1e1,2.5,{\"n\":-0}]}".*;
+    const value = try parse(arena.allocator(), &text, .{});
+    @memset(&text, 'x');
+    const items = value.object.get("key").?.array.items;
+    try testing.expectEqualStrings("text", items[0].string);
+    try testing.expectEqual(@as(i64, 10), items[1].integer);
+    try testing.expectEqualStrings("2.5", items[2].number_string);
+    try testing.expectEqual(@as(i64, 0), items[3].object.get("n").?.integer);
+}
+
 test "omit applies to the outermost object only" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const value = try parse(arena.allocator(), "{\"b\":{\"x\":1},\"x\":2,\"a\":[{\"x\":3}]}", .{});
+    const value = try parse(arena.allocator(), "{\"b\":{\"x\":1},\"x\":2,\"a\":[{\"x\":3}],\"xy\":4}", .{});
     const got = try toOwnedSlice(testing.allocator, value, .{ .omit = &.{"x"} });
     defer testing.allocator.free(got);
-    try testing.expectEqualStrings("{\"a\":[{\"x\":3}],\"b\":{\"x\":1}}", got);
+    try testing.expectEqualStrings("{\"a\":[{\"x\":3}],\"b\":{\"x\":1},\"xy\":4}", got);
+    // An array has no members to leave out, and its elements are not outermost.
+    const array = try toOwnedSlice(testing.allocator, value.object.get("a").?, .{ .omit = &.{"x"} });
+    defer testing.allocator.free(array);
+    try testing.expectEqualStrings("[{\"x\":3}]", array);
 }
 
 test "values built by the caller: floats, range, text and depth are checked" {
@@ -420,6 +441,10 @@ test "values built by the caller: floats, range, text and depth are checked" {
     try testing.expectError(error.InvalidNumber, toOwnedSlice(gpa, .{ .float = std.math.nan(f64) }, .{}));
     try testing.expectError(error.InvalidNumber, toOwnedSlice(gpa, .{ .float = std.math.inf(f64) }, .{}));
     try testing.expectError(error.IntegerOutOfRange, toOwnedSlice(gpa, .{ .float = 9007199254740992.0 }, .{}));
+    try testing.expectError(error.IntegerOutOfRange, toOwnedSlice(gpa, .{ .float = -1e300 }, .{}));
+    const largest = try toOwnedSlice(gpa, .{ .float = 9007199254740991.0 }, .{});
+    defer gpa.free(largest);
+    try testing.expectEqualStrings("9007199254740991", largest);
     try testing.expectError(error.IntegerOutOfRange, toOwnedSlice(gpa, .{ .integer = max_integer + 1 }, .{}));
     try testing.expectError(error.IntegerOutOfRange, toOwnedSlice(gpa, .{ .integer = std.math.minInt(i64) }, .{}));
     try testing.expectError(error.InvalidNumber, toOwnedSlice(gpa, .{ .number_string = "1x" }, .{}));
@@ -427,6 +452,11 @@ test "values built by the caller: floats, range, text and depth are checked" {
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
+    var bad_key: std.json.ObjectMap = .empty;
+    try bad_key.put(arena.allocator(), "\xff", .null);
+    try testing.expectError(error.InvalidUtf8, toOwnedSlice(gpa, .{ .object = bad_key }, .{}));
+    const objects = try parse(arena.allocator(), "{\"a\":{}}", .{});
+    try testing.expectError(error.TooDeep, toOwnedSlice(gpa, objects, .{ .max_depth = 1 }));
     const nested = try parse(arena.allocator(), "[{\"a\":[]}]", .{});
     const three = try toOwnedSlice(gpa, nested, .{ .max_depth = 3 });
     gpa.free(three);

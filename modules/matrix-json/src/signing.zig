@@ -212,6 +212,20 @@ test "addSignature keeps other signatures and replaces its own" {
     try testing.expectEqualStrings(want, got);
 }
 
+test "addSignature keeps nothing of the caller's names" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var entity = "domain".*;
+    var key_id = "ed25519:1".*;
+    var object = try canonical.parse(arena.allocator(), "{}", .{});
+    try addSignature(arena.allocator(), &object, &entity, &key_id, &@splat(0));
+    @memset(&entity, 'x');
+    @memset(&key_id, 'x');
+    const added = object.object.get("signatures").?.object;
+    try testing.expectEqualStrings("domain", added.keys()[0]);
+    try testing.expectEqualStrings("ed25519:1", added.values()[0].object.keys()[0]);
+}
+
 test "every refusal of signatureBy, addSignature and verify has its own error" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
