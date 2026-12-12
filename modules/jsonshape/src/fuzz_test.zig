@@ -36,6 +36,9 @@ pub const Label = enum {
     shape_agrees,
     slice_model,
     regex_model,
+    fn_accepted,
+    fn_refused,
+    fn_queried,
 };
 var reach: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -132,7 +135,7 @@ fn checkPath(a: std.mem.Allocator, root: J, doc: []const u8, text: []const u8, w
     const opts: js.QueryOptions = .{ .max_work = work };
     const nodes = js.query(a, root, path, opts) catch |e| switch (e) {
         error.OutOfMemory => return e,
-        error.WorkLimit, error.DepthLimit, error.NodeLimit, error.TooManyMatches, error.BadJson => {
+        error.WorkLimit, error.DepthLimit, error.NodeLimit, error.TooManyMatches, error.BadJson, error.FunctionFailed => {
             mark(.query_limit);
             return;
         },
@@ -296,6 +299,103 @@ fn genExpr(c: *Choices, a: std.mem.Allocator, out: *std.ArrayList(u8), depth: u3
     }
 }
 
+// ── custom functions: a well-typedness model ────────────────────────────────
+
+const fn_test = @import("function_test.zig");
+
+/// What an argument is, by RFC 9535 §2.4.3's categories, written by hand and
+/// independent of the parser: the harness checks that the compiler accepts a
+/// call exactly when the parameter's type takes the argument's.
+const ArgKind = enum { literal, singular, nonsingular, value_call, comparison, test_query, logical_call, nodes_call };
+const Arg = struct { text: []const u8, kind: ArgKind };
+const fn_args = [_]Arg{
+    .{ .text = "1", .kind = .literal },
+    .{ .text = "'x'", .kind = .literal },
+    .{ .text = "null", .kind = .literal },
+    .{ .text = "@.a", .kind = .singular },
+    .{ .text = "$.b", .kind = .singular },
+    .{ .text = "@[0]", .kind = .singular },
+    .{ .text = "@", .kind = .singular },
+    .{ .text = "@.a[*]", .kind = .nonsingular },
+    .{ .text = "@..a", .kind = .nonsingular },
+    .{ .text = "$.*", .kind = .nonsingular },
+    .{ .text = "@[0:2]", .kind = .nonsingular },
+    .{ .text = "double(@.a)", .kind = .value_call },
+    .{ .text = "answer()", .kind = .value_call },
+    .{ .text = "length(@.a)", .kind = .value_call },
+    .{ .text = "count(@.*)", .kind = .value_call },
+    .{ .text = "value(@.a)", .kind = .value_call },
+    .{ .text = "@.a>1", .kind = .comparison },
+    .{ .text = "@.a==@.b", .kind = .comparison },
+    .{ .text = "!@.a", .kind = .comparison },
+    .{ .text = "(@.a||@.b)", .kind = .comparison },
+    .{ .text = "@.a&&@.b", .kind = .comparison },
+    .{ .text = "match(@.a,'x')", .kind = .logical_call },
+    .{ .text = "search(@.a,'x')", .kind = .logical_call },
+    .{ .text = "startswith(@.a,'x')", .kind = .logical_call },
+    .{ .text = "both(@.a,@.b)", .kind = .logical_call },
+    .{ .text = "boom()", .kind = .logical_call },
+    .{ .text = "tail(@.a)", .kind = .nodes_call },
+    .{ .text = "many()", .kind = .nodes_call },
+};
+
+fn takes(param: js.FnType, k: ArgKind) bool {
+    return switch (param) {
+        .value => k == .literal or k == .singular or k == .value_call,
+        // a nodelist converts to LogicalType (existence); a literal, a value call and a bare function of ValueType do not
+        .logical => k == .comparison or k == .test_query or k == .logical_call or k == .nodes_call or k == .singular or k == .nonsingular,
+        .nodes => k == .singular or k == .nonsingular or k == .nodes_call,
+    };
+}
+
+/// Well-typedness: a compiled call is one the model accepts, a refused one is not.
+pub fn functionHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var buf: [16]u8 = undefined;
+    const len: usize = src.slice(&buf);
+    var c: Choices = .{ .bytes = buf[0..len] };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const arg = fn_args[c.pick(fn_args.len)];
+    const Shape = struct { param: js.FnType, pre: []const u8, post: []const u8 };
+    const shapes = [_]Shape{
+        .{ .param = .value, .pre = "$[?double(", .post = ")==1]" },
+        .{ .param = .logical, .pre = "$[?both(", .post = ",@.a)]" },
+        .{ .param = .nodes, .pre = "$[?mylen(", .post = ")==1]" },
+    };
+    const sh = shapes[c.pick(shapes.len)];
+    const text = try std.fmt.allocPrint(a, "{s}{s}{s}", .{ sh.pre, arg.text, sh.post });
+    const expect_ok = takes(sh.param, arg.kind);
+    const path = js.compileWith(a, text, null, &fn_test.test_fns) catch |e| switch (e) {
+        error.InvalidPath => {
+            mark(.fn_refused);
+            if (expect_ok) {
+                std.debug.print("refused, the model accepts: {s}\n", .{text});
+                return error.ModelDisagrees;
+            }
+            return;
+        },
+        else => return e,
+    };
+    mark(.fn_accepted);
+    if (!expect_ok) {
+        std.debug.print("accepted, the model refuses: {s}\n", .{text});
+        return error.ModelDisagrees;
+    }
+    // Without the registry the same text is refused.
+    try testing.expectError(error.InvalidPath, js.compile(a, text, null));
+    // Evaluated over a document with every shape the arguments look at: only declared errors.
+    const root = try js.parseDocument(a, "[{\"a\":[1,2],\"b\":1},{\"a\":1},[3,4],\"s\",null,{}]", .{});
+    _ = js.query(a, root, path, .{ .max_work = fuzz_work }) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.WorkLimit, error.DepthLimit, error.NodeLimit, error.TooManyMatches, error.BadJson, error.FunctionFailed => {
+            mark(.fn_queried);
+            return;
+        },
+    };
+    mark(.fn_queried);
+}
+
 // ── models ──────────────────────────────────────────────────────────────────
 
 /// Which indices `[start:end:step]` selects, by RFC 9535's membership wording,
@@ -389,6 +489,7 @@ fn regexModel(c: *Choices, a: std.mem.Allocator) !void {
 test "fuzz driver: JSONSHAPE_FUZZ" {
     try fuzz_driver.runAll(.{
         .{ pathHarness, .{ .prefix = "JSONSHAPE_FUZZ", .name = "jsonshape-path" } },
+        .{ functionHarness, .{ .prefix = "JSONSHAPE_FUZZ", .name = "jsonshape-functions" } },
     });
 }
 
@@ -399,6 +500,10 @@ test "fuzz harness: 2000 seeds in every test run, and they get everywhere" {
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
         pathHarness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
             std.debug.print("jsonshape seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+        functionHarness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("jsonshape functions seed {d}: {t}\n", .{ seed, err });
             return err;
         };
     }
