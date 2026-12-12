@@ -11,6 +11,7 @@ const account = @import("account.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
 const outbox = @import("outbox.zig");
+const public = @import("public.zig");
 const record = @import("record.zig");
 const request = @import("request.zig");
 const room_key = @import("room_key.zig");
@@ -264,14 +265,14 @@ fn open(t: *Txn, io: std.Io, now_ms: i64, sender_key: *const [32]u8, message_typ
             return null;
         },
     };
-    return .{ .plaintext = made.plaintext, .key = key, .session = session, .created_ms = now_ms, .account = ours };
+    return .{ .plaintext = public.text(&t.state, made.plaintext), .key = key, .session = session, .created_ms = now_ms, .account = ours };
 }
 
 fn decrypt(t: *Txn, io: std.Io, session: *olm.Session, message: *const olm.OlmMessage) Allocator.Error!?[]const u8 {
-    return session.decrypt(t.arena(), message, io) catch |err| switch (err) {
+    return public.text(&t.state, session.decrypt(t.arena(), message, io) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
-    };
+    });
 }
 
 /// What an honest message says. Points into the step's memory.
@@ -367,6 +368,7 @@ pub fn encrypt(t: *Txn, user: []const u8, r: *const DeviceRecord, event_type: []
         error.MessageTooLong => return error.TooLarge,
         else => return error.CorruptStore, // a session that cannot send is not one we made
     };
+    public.message(&message);
     const body = message.toBase64(a) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.MessageTooLong => return error.TooLarge,

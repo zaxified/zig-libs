@@ -7,6 +7,7 @@ const std = @import("std");
 const matrix_json = @import("matrix-json");
 const olm = @import("olm");
 const json = @import("json.zig");
+const public = @import("public.zig");
 const request = @import("request.zig");
 const txn = @import("txn.zig");
 const machine = @import("machine.zig");
@@ -46,9 +47,19 @@ pub fn keyId(arena: Allocator, algorithm: []const u8, device: []const u8) Alloca
     return std.mem.concat(arena, u8, &.{ algorithm, ":", device });
 }
 
+const Signer = struct {
+    account: *const olm.Account,
+
+    pub fn sign(s: *const Signer, message: []const u8, out: *[64]u8) void {
+        s.account.sign(message, out);
+        public.bytes(out);
+    }
+};
+
 fn sign(arena: Allocator, m: *const Machine, object: *Value) Allocator.Error!void {
     const id = try keyId(arena, "ed25519", m.device_id);
-    matrix_json.sign(arena, object, m.user_id, id, &m.account) catch |err| switch (err) {
+    const signer: Signer = .{ .account = &m.account };
+    matrix_json.sign(arena, object, m.user_id, id, &signer) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable, // an object built here, of strings checked at `open`
     };
@@ -56,10 +67,10 @@ fn sign(arena: Allocator, m: *const Machine, object: *Value) Allocator.Error!voi
 
 /// This device's signed keys, as other users see them.
 pub fn deviceKeys(arena: Allocator, m: *const Machine) Allocator.Error!Value {
-    const public = m.account.identityKeys();
+    const ours = m.account.identityKeys();
     var keys: std.json.ObjectMap = .empty;
-    try keys.put(arena, try keyId(arena, "curve25519", m.device_id), .{ .string = try json.base64(arena, 32, &public.curve25519) });
-    try keys.put(arena, try keyId(arena, "ed25519", m.device_id), .{ .string = try json.base64(arena, 32, &public.ed25519) });
+    try keys.put(arena, try keyId(arena, "curve25519", m.device_id), .{ .string = try json.base64(arena, 32, &ours.curve25519) });
+    try keys.put(arena, try keyId(arena, "ed25519", m.device_id), .{ .string = try json.base64(arena, 32, &ours.ed25519) });
     var list: std.json.Array = try .initCapacity(arena, 2);
     list.appendAssumeCapacity(.{ .string = algorithms.olm_v1 });
     list.appendAssumeCapacity(.{ .string = algorithms.megolm_v1 });
@@ -73,8 +84,8 @@ pub fn deviceKeys(arena: Allocator, m: *const Machine) Allocator.Error!Value {
     return object;
 }
 
-fn signedKey(arena: Allocator, m: *const Machine, public: *const [32]u8, is_fallback: ?bool) Allocator.Error!Value {
-    var object = try json.build(arena, .{ .key = try json.base64(arena, 32, public), .fallback = is_fallback });
+fn signedKey(arena: Allocator, m: *const Machine, key: *const [32]u8, is_fallback: ?bool) Allocator.Error!Value {
+    var object = try json.build(arena, .{ .key = try json.base64(arena, 32, key), .fallback = is_fallback });
     try sign(arena, m, &object);
     return object;
 }

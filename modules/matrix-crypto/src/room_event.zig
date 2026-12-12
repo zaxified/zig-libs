@@ -8,6 +8,7 @@ const megolm = @import("megolm");
 const account = @import("account.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
+const public = @import("public.zig");
 const room_key = @import("room_key.zig");
 const txn = @import("txn.zig");
 const users = @import("users.zig");
@@ -98,11 +99,11 @@ pub fn decrypt(t: *Txn, arena: Allocator, room: []const u8, event: Value, option
     };
 
     var found = try find(t, room, session_id, sender, message.message_index);
-    const plaintext = (found.session.decrypt(a, &message) catch |err| return switch (err) {
+    const plaintext = public.text(&t.state, (found.session.decrypt(a, &message) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.MessageIndexTooOld => error.UnknownMessageIndex,
         else => error.InvalidMessage,
-    }).plaintext;
+    }).plaintext);
     const payload = matrix_json.parse(a, plaintext, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.MalformedEvent,

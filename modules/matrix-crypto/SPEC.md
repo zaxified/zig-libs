@@ -8,7 +8,7 @@
 
 **Audit:** review none · mutation none · src ?
 
-**Hardening:** fuzz none · ct none
+**Hardening:** fuzz none · ct 2026-12-13 (ctgrind, native and x86_64 baseline: account, Olm and Megolm secrets tainted in the store and in memory)
 
 **Performance:** not measured
 
@@ -135,6 +135,19 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 ## Verification
 
 `scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
+
+Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over a store that taints the secrets in every value it returns. No context is a branch on a key:
+
+| Target | In-file contexts | What they are |
+|---|---|---|
+| `upload` (device and one-time keys signed) | 1 | std's refusal of the identity point in Ed25519 signing |
+| `share` (a stored room key to a new member in a stored Olm session) | 12 | the stored public key compared with the derived one 3, signing 3, the X25519 identity check 1, std's JSON writer over the room key's base64 5: it takes the same way for every character base64 has |
+| `receive` (a room key in a pre-key message) | 17 | X25519 identity checks 3, MAC and padding verdicts 2, the length of the opened text (its allocation, copy and free) 12 |
+| `room` (a room message both ways) | 20 | stored keys checked when read 4, signing 2, MAC and padding verdicts 2, the length of the opened text 12 |
+
+The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share` and 23 in `room`: comparisons of public keys in two steps instead of one, and one more step in copying the opened text.
+
+`src/public.zig` names what is declared public: signatures, encrypted messages, and the text of an opened message with its length. That text is JSON, which no parser reads in constant time; it holds the room key when it is an `m.room_key`, so what `json` and `base64` do with that key once is not covered. The copy in the store and everything computed from it is.
 
 ## Open
 

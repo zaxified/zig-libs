@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** constant-time measurement (ctgrind) of the
+  account, Olm and room keys; signatures and encrypted messages are marked public for it.
 - **2026-12-13** — A room whose message limit was raised goes on with the session it has;
   the settings of the last `prepareRoom` decide, not those the session was made with.
 - **2026-12-12** — `prepareRoom`, `encrypt`, `discardRoomKey`: the room's key goes
