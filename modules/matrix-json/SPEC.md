@@ -25,11 +25,11 @@ Surveyed 2026-12-12 per `SURVEY-PLAYBOOK.md`, by reading ruma's sources and runn
 | [ruma/ruma](https://github.com/ruma/ruma) (`ruma-common`, `ruma-signatures`) — **reference** | Rust | MIT | — | ruma-common 0.21.0 (pushed 2026-12-12) | Typed owned and borrowed identifiers, `matrix:` and `matrix.to` links, event hashing, signing and redaction per room version, PKCS#8 key pairs. |
 | Zig ecosystem | Zig | — | — | — | No Matrix library found (GitHub search, 2026-12-11). |
 
-**Where we are ahead:** exact integers in any spelling, as the specification's example requires; duplicate keys refused by default; strict signature verification. **Where we are behind:** no `matrix:` / `matrix.to` links (Backlog); the homeserver's half (see *What is deliberately not done*).
+**Where we are ahead:** exact integers in any spelling, as the specification's example requires; duplicate keys refused by default; strict signature verification. **Where we are behind:** the homeserver's half (see *What is deliberately not done*).
 
 ## What this module is, and what it is not
 
-Three pieces: `canonical.zig` (text → `std.json.Value` → canonical bytes), `signing.zig` (signatures carried inside an object) and `ids.zig` (identifier views). It holds no state, opens nothing and sees no private key. It does not model events, keys or API bodies: those are the sibling `matrix-*` modules' work.
+Four pieces: `canonical.zig` (text → `std.json.Value` → canonical bytes), `signing.zig` (signatures carried inside an object), `ids.zig` (identifier views) and `uri.zig` (`matrix:` URIs and `matrix.to` links). It holds no state, opens nothing and sees no private key. It does not model events, keys or API bodies: those are the sibling `matrix-*` modules' work.
 
 ## Wire format / algorithm
 
@@ -40,9 +40,13 @@ Specification v1.19, appendices.
 - **Signed JSON:** Ed25519 over the canonical form without the outermost `signatures` and `unsigned`; the signature is unpadded base64 under `signatures.<entity>.<algorithm>:<key name>`.
 - **Verification:** `ct25519.verifyEd25519Dalek`, the check vodozemac applies to every Matrix signature: cofactorless, refusing small-order keys and commitments and unreduced scalars.
 
+## Links (`uri.zig`)
+
+Specification v1.19 "URIs". `parseUri(arena, text)` reads `matrix:[//authority/]type/id[/e/id][?via=…&action=…][#fragment]` (scheme in any case; authority and fragment reserved and ignored; the retired types `user`, `room`, `event` read as `u`, `r`, `e`). `parseMatrixTo` reads `https://matrix.to/#/identifier[/event][?via=…]`, encoded or not (older clients did not encode). Both give a `Link` (`entity`: user, room, alias or event in a room; `via`; `action`), whose parts are percent-decoded copies in the caller's allocator and every identifier is checked by `ids.zig`. `writeUri` and `writeMatrixTo` encode as ruma does (controls, non-ASCII, space and `"#<>?`{}/\`) plus `%`; a `matrix.to` link has no `action`, so writing one is `error.ActionNotInMatrixTo`. An event in a room named by alias is deprecated since v1.11: read and written all the same. Query items other than `via` and `action` are refused, as ruma refuses them, although the specification allows custom items: the `Link` has nowhere to put them.
+
 ## Departures from ruma
 
-Each is a kind `x-…` in `src/testdata/ruma.jsonl`, where the test requires the two sides to differ.
+JSON and identifiers: each is a kind `x-…` in `src/testdata/ruma.jsonl`, where the test requires the two sides to differ.
 
 | Input | ruma | here | Why |
 |---|---|---|---|
@@ -51,6 +55,16 @@ Each is a kind `x-…` in `src/testdata/ruma.jsonl`, where the test requires the
 | port `+80`, or more than five digits | accepted | refused | grammar `1*5DIGIT` |
 | host longer than 255 bytes | accepted up to 261 with the port | refused | grammar `1*255dns-char` |
 | `!` and `$` alone, `$…` over 255 bytes or with NUL, `mxc://a/` | accepted | refused | an empty or over-long identifier; the specification's 255-byte limit |
+
+Links: `uri_test.zig` replays `src/testdata/matrix_uri.jsonl` (890 cases); a departure is recognised by our error and what ruma made of the input, and each row must occur in the file.
+
+| Input | ruma | here | Why |
+|---|---|---|---|
+| a `%` in a link that is no escape (`%zz`, `%4` at the end) | kept as it is | refused | RFC 3986; the identifier would differ from what the sender meant |
+| a `matrix:` URI with a space or control character | trims and strips them | refused | not a URI |
+| `matrix:e/ev/roomid/r:b`, `…/$e/!r:b` (event first) | accepted | refused | the specification puts the room first |
+| a link holding `!` or `$` alone | accepted | refused | an empty identifier, as above |
+| `%` and an unknown `action` value when writing | unencoded | encoded | ruma's own link does not read back (`@a%41:b` reads as `@aA:b`) |
 
 Signatures: ruma verifies with dalek's `verify`, this module with the stricter `verify_strict` the client side (vodozemac) uses.
 
@@ -64,14 +78,14 @@ Signatures: ruma verifies with dalek's `verify`, this module with the stricter `
 
 ## Anchoring
 
-- **External anchor:** the specification's canonical JSON examples and JSON signing vectors (`canonical.zig`, `signing.zig`); ruma's verdict on 619 cases (`src/ruma_test.zig`, produced by `tools/ruma/`).
+- **External anchor:** the specification's canonical JSON examples and JSON signing vectors (`canonical.zig`, `signing.zig`); ruma's verdict on 619 cases (`src/ruma_test.zig`) and on 890 link cases (`src/uri_test.zig`), produced by `tools/ruma/`; the specification's link examples (`uri.zig`).
 - **Re-derived:** the fuzz harness's second writer over a sorted tree (`src/fuzz_test.zig`).
 
 **Anchor grade:** class A · oracle EXTERNAL
 
 ## Verification
 
-`scripts/modtest matrix-json`. Unit tests beside the code (specification examples, number ranges, every refusal by its own error, allocation failures), the ruma replay, and four fuzz harnesses (`MATRIX_JSON_FUZZ=<runs>`): canonical form against the model, damaged text, signed objects with one change, identifiers. The card's `**Audit:**` line is the current review and mutation score.
+`scripts/modtest matrix-json`. Unit tests beside the code (specification examples, number ranges, every refusal by its own error, allocation failures), the ruma replay, and five fuzz harnesses (`MATRIX_JSON_FUZZ=<runs>`): canonical form against the model, damaged text, signed objects with one change, identifiers, links (text near the grammar never traps and reads back as itself; links of awkward identifiers round-trip). The card's `**Audit:**` line is the current review and mutation score.
 
 **Mutation 2026-12-12** (whole module, ReleaseSafe schemata): the first pass left 26 of 188 open; 22 became tests (nested exact numbers, saturated exponents, borrowed names, every byte of the character sets). The four equivalents: `std.json.Value` copies its strings whatever `allocate` says, and the three digit-count bounds in `parseInteger` moved by one, where the range check after them gives the same error.
 
@@ -83,4 +97,4 @@ Signatures: ruma verifies with dalek's `verify`, this module with the stricter `
 
 ## Backlog / deferred
 
-- **`matrix:` URIs and `matrix.to` links** (specification "URIs"): parse and write, with `via` and `action`. ruma has them in `ruma-common`; a client with a user interface needs them, the protocol does not.
+None open.

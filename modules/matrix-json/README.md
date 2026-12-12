@@ -56,17 +56,28 @@ const uri = try matrix_json.MxcUri.parse("mxc://example.org/SEsfnsuifSDFSSEF");
 Views into your text, nothing is allocated. Historical user IDs are accepted;
 `UserId.isConforming` tells whether one follows today's grammar.
 
+## Links
+
+```zig
+const link = try matrix_json.uri.parseUri(arena, "matrix:roomid/r:example.org/e/ev?via=a.org&action=join");
+// link.entity.event.room.id.raw == "!r:example.org", link.via[0].host == "a.org", link.action.? == .join
+var w: std.Io.Writer.Allocating = .init(gpa);
+try matrix_json.uri.writeMatrixTo(&w.writer, .{ .entity = link.entity, .via = link.via });
+// https://matrix.to/#/!r:example.org/$ev?via=a.org
+```
+
+`parseUri` and `parseMatrixTo` put the percent-decoded parts in the allocator you give them (an arena) and check every identifier; `writeUri` and `writeMatrixTo` encode them again.
+
 ## Not provided
 
-Event hashing, event signing and redaction (homeserver work), `matrix:` and
-`matrix.to` links. See [SPEC.md](SPEC.md).
+Event hashing, event signing and redaction (homeserver work). See [SPEC.md](SPEC.md).
 
 ## Verification
 
 `scripts/modtest matrix-json`. The specification's vectors, and ruma's verdict on
-619 cases (`tools/ruma/`).
+619 cases and on 890 link cases (`tools/ruma/`).
 
-DATA: `src/testdata/ruma.jsonl` is the output of our own program linked against
+DATA: `src/testdata/ruma.jsonl` and `src/testdata/matrix_uri.jsonl` are the output of our own program linked against
 ruma (MIT) over inputs our own generator made; no ruma code or data is copied.
 
 Provenance: clean-room from the Matrix specification (Apache-2.0 text; the test
