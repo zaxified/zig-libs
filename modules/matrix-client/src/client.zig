@@ -302,6 +302,8 @@ pub const Client = struct {
             if (req.authenticated) header = try c.authorization(&epoch);
             return attempt.run(header) catch |err| {
                 if (err != error.Refused) return err;
+                // A refusal is about the token only when that request carried it.
+                if (@hasDecl(@TypeOf(attempt), "foreign") and attempt.foreign()) return err;
                 if (refusal.status == 429) if (refusal.retry_after_ms) |ms| {
                     if (retries == c.options.rate_limit_retries or ms > c.options.max_retry_wait_ms) return err;
                     retries += 1;
@@ -352,6 +354,9 @@ pub const Client = struct {
     const max_media_redirects = 3;
     /// The most of an error answer that is read.
     const max_error_body = 64 * 1024;
+    /// The longest redirect target: what servers commonly take as a request line
+    /// (a presigned CDN URL carries a long token).
+    const max_location = 8 * 1024;
 
     /// Streams the content behind an `mxc://` URI to `out`, at most `max_bytes`
     /// of it (`error.TooLarge` otherwise: a `Content-Length` over the limit is
@@ -415,15 +420,22 @@ pub const Client = struct {
             out: *std.Io.Writer,
             max_bytes: u64,
             refusal: *Refusal,
+            /// Set when the refusal came from a host that was never sent the token.
+            from_foreign: *bool,
             const Result = media.Content;
             fn run(g: @This(), header: ?[]const u8) Error!media.Content {
-                return g.c.fetchOnce(g.arena, g.req, header, g.out, g.max_bytes, g.refusal);
+                g.from_foreign.* = false;
+                return g.c.fetchOnce(g.arena, g.req, header, g.out, g.max_bytes, g.refusal, g.from_foreign);
+            }
+            pub fn foreign(g: @This()) bool {
+                return g.from_foreign.*;
             }
         };
-        return c.authorized(arena, req, refusal, Get{ .c = c, .arena = arena, .req = req, .out = out, .max_bytes = max_bytes, .refusal = refusal });
+        var from_foreign = false;
+        return c.authorized(arena, req, refusal, Get{ .c = c, .arena = arena, .req = req, .out = out, .max_bytes = max_bytes, .refusal = refusal, .from_foreign = &from_foreign });
     }
 
-    fn fetchOnce(c: *Client, arena: Allocator, req: *const api.Request, header: ?[]const u8, out: *std.Io.Writer, max_bytes: u64, refusal: *Refusal) Error!media.Content {
+    fn fetchOnce(c: *Client, arena: Allocator, req: *const api.Request, header: ?[]const u8, out: *std.Io.Writer, max_bytes: u64, refusal: *Refusal, from_foreign: *bool) Error!media.Content {
         const home = http.Url.parse(c.base_url) catch unreachable; // checked in `init`
         var url_text = try std.mem.concat(c.gpa, u8, &.{ c.base_url, req.target });
         defer c.gpa.free(url_text);
@@ -443,7 +455,7 @@ pub const Client = struct {
                 const location = res.header("location") orelse return error.BadRedirect;
                 // `resolveLocation` reads a scheme it does not know as a path.
                 if (hasScheme(location) and !std.ascii.startsWithIgnoreCase(location, "https://") and !std.ascii.startsWithIgnoreCase(location, "http://")) return error.BadRedirect;
-                var buf: [2048]u8 = undefined;
+                var buf: [max_location]u8 = undefined;
                 const here = http.Url.parse(url_text) catch return error.BadRedirect;
                 const resolved = http.resolveLocation(here, location, &buf) catch return error.BadRedirect;
                 const next = http.Url.parse(resolved) catch return error.BadRedirect;
@@ -461,6 +473,7 @@ pub const Client = struct {
             if (res.status != 200) {
                 const body = try res.readAllAllocTimeout(arena, max_error_body, c.options.body_timeout_ms);
                 refusal.* = try .parse(arena, res.status, res.header("retry-after"), body);
+                from_foreign.* = !send_token;
                 return error.Refused;
             }
             if (res.header("content-length")) |text_length| {

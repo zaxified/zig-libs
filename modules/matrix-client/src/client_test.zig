@@ -1045,3 +1045,63 @@ test "what an upload refuses before it sends anything, and the server's limit" {
     try testing.expectEqual(null, try r.c.uploadLimit(a, &r.refusal));
     try r.script.done();
 }
+
+test "a refusal from a host that never got the token says nothing about the token" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307, .headers = location("https://cdn.example.org/1") },
+        .{ .path = "/1", .host = "cdn.example.org", .status = 401, .answer = unknown_token },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307, .headers = location("https://cdn.example.org/2") },
+        .{ .path = "/2", .host = "cdn.example.org", .status = 429, .headers = &.{.{ .name = "Retry-After", .value = "1" }}, .answer = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"retry_after_ms\":1}" },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    // No /refresh request is in the script: one would fail it.
+    try testing.expectError(error.Refused, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    try testing.expectEqual(401, r.refusal.status);
+    try testing.expect(r.refusal.is("M_UNKNOWN_TOKEN"));
+    try r.expectTokens("A1", "R1");
+    // Nor does it decide how long this task sleeps: one request, no retry.
+    try testing.expectError(error.Refused, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    try testing.expectEqual(429, r.refusal.status);
+    try testing.expectEqual(0, out.written().len);
+    try r.script.done();
+}
+
+test "the homeserver's own refusal, also after a redirect on its origin, still renews the token" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307, .headers = location("/base/other") },
+        .{ .path = "/base/other", .token = "A1", .status = 401, .answer = unknown_token },
+        .{ .method = .post, .path = base ++ "refresh", .answer = "{\"access_token\":\"A2\",\"refresh_token\":\"R2\"}" },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A2", .status = 307, .headers = location("/base/other") },
+        .{ .path = "/base/other", .token = "A2", .answer = "ok" },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try r.c.download(r.arena.allocator(), "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal);
+    try testing.expectEqualStrings("ok", out.written());
+    try r.script.done();
+}
+
+const long_tail: [4000]u8 = @splat('q');
+
+test "a redirect target of several kilobytes is followed" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307, .headers = location("https://cdn.example.org/" ++ long_tail) },
+        .{ .path = "/" ++ long_tail, .host = "cdn.example.org", .answer = "far" },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    _ = try r.c.download(r.arena.allocator(), "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal);
+    try testing.expectEqualStrings("far", out.written());
+    try r.script.done();
+}

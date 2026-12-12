@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — BEHAVIOURAL: a refusal to a media download that comes from a host the token was never sent to
+  (after a cross-origin redirect) is returned as `error.Refused` as it is: no token renewal, no logout, no wait for
+  its `Retry-After`. A redirect target may be 8 KiB (was 2 KiB).
 - **2026-12-12** — Authenticated media: `Client.download`, `thumbnail`, `upload`, `uploadLimit` (streamed to a writer
   with a size limit / from a reader of known length), `api.download/thumbnail/upload/mediaConfig`, and `media`
   (content type, disposition and a safe file name). New errors: `TooLarge`, `SourceTooShort`, `SourceFailed`.

@@ -385,3 +385,16 @@ test "a writer that cannot take the download ends it" {
     var out: std.Io.Writer = .fixed(&small);
     try testing.expectError(error.WriteFailed, r.c.download(r.arena.allocator(), "mxc://example.org/a", .{}, &out, 100, &r.refusal));
 }
+
+test "a body shorter than its Content-Length is an error, not a download" {
+    var r: Rig = undefined;
+    try r.start(&.{"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\nabc"});
+    defer r.stop();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const got = r.c.download(r.arena.allocator(), "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal);
+    if (got) |ok| {
+        std.debug.print("accepted a short body: size {d}\n", .{ok.size});
+        return error.TestUnexpectedResult;
+    } else |_| {}
+}
