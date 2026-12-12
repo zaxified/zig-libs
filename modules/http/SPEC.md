@@ -764,14 +764,23 @@ Consumer build options (CONVENTIONS §4.2), for a server that never terminates T
   front, or a caller that runs its own TLS and hands the stream to `serveStream`/`serveByAlpn`,
   still works.
 
-## Backlog / deferred
+## Client body stall limit (2026-12-13)
 
-- **A stall timeout for a streamed response body.** `total_timeout_ms` ends with the head and
-  `readAllAllocTimeout` bounds only a body read in one piece, so a caller that streams a large body
-  through `Response.reader()` has no limit on a peer that stops sending. reqwest has `read_timeout`
-  (restarted by every successful read); Go leaves it to the request's context. Wanted: a per-read
-  limit on the reader, reported as `error.Timeout` by `readFailure`, the connection not reused.
-  `matrix-client`'s media download is written without it (marker in its `client.zig`).
+`Options.body_read_timeout_ms` / `RequestOptions.body_read_timeout_ms` (null = the client's, 0 = off; off by default)
+limit how long ONE socket read of a streamed response body may block; every read that returns restarts the clock
+(reqwest's `read_timeout`; Go leaves this to the request context). It covers a Content-Length, chunked (data, trailer
+section) and until-close body, gzip (`uncompressed`) over it, plain and TLS, and not the head (`total_timeout_ms`), an
+upgraded 101 connection, nor the total duration of a body that trickles (`readAllAllocTimeout`).
+
+- **Mechanism:** after the head, `makeResponse` swaps `sr.interface.vtable` for a timed one whose `readVec` is a
+  one-operation `std.Io.Batch` with a timeout (a poll in `Io.Threaded`: no task, so it also works with
+  `inline_blocking`); `retire` puts the std vtable back before a connection is pooled. Off = the vtable is never touched.
+  An `Io` that cannot run the batch (`ConcurrencyUnavailable`) reads unbounded.
+- **Failure:** a stalled read is `error.ReadFailed` from `Response.reader()`, `Response.readFailure()` says `error.Timeout`
+  (`Conn.read_timed_out`, checked before the parked `Canceled`), the connection is never pooled. A cancelation during the
+  read is recorded in `sr.err` as std does and stays `error.Canceled`.
+
+## Backlog / deferred
 
 ## Anchoring
 
