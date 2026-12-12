@@ -242,6 +242,10 @@ pub const Room = struct {
         }
         for (0..try d.count(member_min)) |_| try r.decodeMember(d);
         for (0..try d.count(state_min)) |_| try r.decodeState(d);
+        // The one field whose loss costs confidentiality: a room whose state
+        // says it is encrypted, and which is no preview, was marked so by `apply`.
+        const preview_only = r.membership == .invited or r.membership == .knocked;
+        if (!preview_only and r.encryption == null and r.state.contains(.{ .kind = "m.room.encryption", .key = "" })) return error.Corrupt;
     }
 
     fn decodeMember(r: *Room, d: *Dec) RestoreError!void {

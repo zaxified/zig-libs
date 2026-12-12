@@ -301,6 +301,8 @@ test "a snapshot that is not taken" {
         .{ "\x04@b:e\x00\x01\x02al", "\x04xb:e\x00\x01\x02al" },
         .{ "\x02Cc", "\x03\xe2\x80\x8b" },
         .{ "\x01\x09mxc://e/a", "\x01\x00" },
+        // Encryption in the state of a joined room, none in the field: "m.megolm..." has no name left.
+        .{ "\x01\x14m.megolm.v1.aes-sha2", "\x00" },
         // State: twice, a member among it, a key that is not there.
         .{ "\x03t.b\x00", "\x03t.a\x00" },
         .{ "\x0cm.room.topic", "\x0dm.room.member" },
@@ -415,4 +417,19 @@ test "a snapshot and its reading run out of memory at every point" {
         break;
     }
     try testing.expect(n >= 3);
+}
+
+test "an invitation that shows encryption is no encrypted room, and is read back so" {
+    var s: Rooms = try .init(testing.allocator, me);
+    defer s.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const text = "{\"next_batch\":\"n\",\"rooms\":{\"invite\":{\"!i:e\":{\"invite_state\":{\"events\":[" ++ comptime ev("m.room.encryption", "", "{\"algorithm\":\"x\"}") ++ "]}}}}}";
+    try s.apply(try sync.parse(arena.allocator(), try matrix_json.parse(arena.allocator(), text, .{})));
+    try testing.expectEqual(null, s.get("!i:e").?.encryption);
+    const bytes = try take(&s);
+    defer testing.allocator.free(bytes);
+    var back = try Rooms.restore(testing.allocator, me, bytes);
+    defer back.deinit();
+    try expectSame(&s, &back);
 }
