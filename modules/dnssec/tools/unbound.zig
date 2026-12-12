@@ -297,6 +297,10 @@ const Scenario = struct {
     kind: Kind = .answer,
     alter_a: bool = false,
     wrong_ds: bool = false,
+    /// The A record of www carries no RRSIG (a stripped signature).
+    strip_sig: bool = false,
+    /// An extra `up.example.lab` A record inside the child zone, signed by its PARENT zone `lab`.
+    parent_signed: bool = false,
     root: RootCfg = .{},
     /// NSEC3 below the root (`lab` and `example.lab`) instead of NSEC.
     nsec3: ?Nsec3Cfg = null,
@@ -371,11 +375,13 @@ const scenarios = [_]Scenario{
     iterNx(151, .insecure, null),
     iterNx(500, .insecure, null),
     iterNx(2501, .insecure, null),
-    // A positive answer in a zone whose NSEC3 count is over the limit: libunbound validates it with the zone's keys
-    // (the RRSIG names the zone) and never reads the NSEC3; the walker asks for the DS of every label below the zone
-    // it has reached, so it consults the NSEC3 of `www.example.lab` and refuses the proof (RFC 9276 §3.2 allows
-    // "insecure when processing NSEC3 records"). Measured, reported as an open design question in SPEC.md.
-    .{ .name = "NSEC3: 200 iterations, positive answer (the walker reads the NSEC3, libunbound does not)", .qname = "www.example.lab", .want = .insecure, .kind = .none, .nsec3 = .{ .iterations = 200 }, .unbound_differs = .secure },
+    // A positive answer in a zone whose NSEC3 count is over the limit is secure: the RRSIG names the zone, and no NSEC3 is
+    // read (RFC 9276 §3.2 is about processing NSEC3 records). An unsigned one still needs the proof label by label.
+    .{ .name = "NSEC3: 200 iterations, positive answer", .qname = "www.example.lab", .want = .secure, .nsec3 = .{ .iterations = 200 } },
+    .{ .name = "NSEC3: 200 iterations, signature stripped from the answer", .qname = "www.example.lab", .want = .insecure, .kind = .none, .nsec3 = .{ .iterations = 200 }, .strip_sig = true },
+    .{ .name = "signature stripped from the answer", .qname = "www.example.lab", .want = .bogus, .kind = .none, .strip_sig = true },
+    .{ .name = "NSEC3: signature stripped from the answer", .qname = "www.example.lab", .want = .bogus, .kind = .none, .nsec3 = plain, .strip_sig = true },
+    .{ .name = "answer inside a child zone signed by the parent zone (above a real cut)", .qname = "up.example.lab", .want = .secure, .parent_signed = true },
 };
 
 fn iterNx(comptime n: u16, comptime want: Verdict, comptime differs: ?Verdict) Scenario {
@@ -444,7 +450,8 @@ fn build(w: *World, sc: Scenario, z: *Zones) !void {
     try putReg(w, ez, "ns.example.lab", 1, &ns_a, ez_s, null);
     const www_a: []const u8 = if (sc.alter_a) &.{ 192, 0, 2, 66 } else &.{ 192, 0, 2, 1 };
     if (sc.alter_a) w.sign_raws = &.{&.{ 192, 0, 2, 1 }};
-    try putReg(w, ez, "www.example.lab", 1, &.{www_a}, ez_s, null);
+    try putReg(w, ez, "www.example.lab", 1, &.{www_a}, if (sc.strip_sig) &.{} else ez_s, null);
+    if (sc.parent_signed) try putReg(w, ez, "up.example.lab", 1, &.{www_a}, tz_s, null);
 
     if (sc.nsec3) |cfg| {
         const t_name = sc.tamper_name;
@@ -491,7 +498,7 @@ fn build(w: *World, sc: Scenario, z: *Zones) !void {
 fn verdictOfUnbound(out: []const u8) ?Verdict {
     if (std.mem.find(u8, out, "(secure)") != null) return .secure;
     if (std.mem.find(u8, out, "(insecure)") != null) return .insecure;
-    if (std.mem.find(u8, out, "BOGUS") != null or std.mem.find(u8, out, "validation failure") != null) return .bogus;
+    if (std.mem.find(u8, out, "BOGUS") != null or std.mem.find(u8, out, "validation failure") != null or std.mem.find(u8, out, "SERVFAIL") != null) return .bogus;
     return null;
 }
 

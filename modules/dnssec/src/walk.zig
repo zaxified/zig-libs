@@ -134,18 +134,95 @@ pub fn validateRrset(
     // itself included (it may be a zone apex), except that a DS RRset is owned by the parent.
     const last = if (qtype == rdata.rr_type.ds) n - 1 else n;
 
+    // A SIGNED answer names its zone: the RRSIG's signer (RFC 4035 §5.3.1: it "MUST be the name of the zone that
+    // contains the RRset"). The chain is then built to exactly that signer, every cut on the way proved, and the labels
+    // between the signer and the query name are not asked about (libunbound does the same; tools/unbound.zig). An
+    // unsigned answer, or one whose RRSIGs name no usable signer, climbs label by label to the query name, so that a
+    // stripped signature stays bogus: insecurity has to be proved at a cut. A bogus answer cannot be made insecure by
+    // an RRSIG naming a deeper signer: an insecure verdict comes from a cut that is an ancestor of the signer, hence
+    // of the query name, which the label-by-label climb meets first as well.
+    const resp = try fetcher.fetch(q, qtype);
+    const set = findRrset(resp, q, qtype);
+
+    const max_signers = 8;
+    var signers: [max_signers][]const u8 = undefined;
+    var n_signers: usize = 0;
+    if (set) |st| {
+        for (st.rrsigs) |raw_sig| {
+            if (n_signers == max_signers) break;
+            const sig = rdata.parseRrsig(gpa, raw_sig) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer gpa.free(sig.signer_name);
+            const signer = canonical.stripDot(sig.signer_name);
+            if (sig.type_covered != qtype) continue;
+            if (!nsec.isNameOrDescendant(signer, anchor_zone) or !nsec.isNameOrDescendant(q, signer)) continue;
+            var seen = false;
+            for (signers[0..n_signers]) |t| seen = seen or nsec.namesEqual(t, signer);
+            if (seen) continue;
+            signers[n_signers] = try arena.dupe(u8, signer);
+            n_signers += 1;
+        }
+    }
+
+    if (n_signers == 0) {
+        const c = try climb(gpa, arena, fetcher, anchors, q, &starts, n, zone_labels, anchor_zone, last, options);
+        const reached = switch (c) {
+            .reached => |r| r,
+            .verdict => |v| return v,
+        };
+        const final = set orelse return .bogus;
+        return if (try verifiedBy(gpa, final, reached.zone, reached.keys, options)) .secure else .bogus;
+    }
+
+    // One climb per distinct signer (bounded by `max_signers`): secure when one is, insecure when all are, else bogus.
+    var any_secure = false;
+    var all_insecure = true;
+    for (signers[0..n_signers]) |signer| {
+        const upto = @min(last, labelCount(signer));
+        const c = try climb(gpa, arena, fetcher, anchors, q, &starts, n, zone_labels, anchor_zone, upto, options);
+        const v: root.ValidationResult = switch (c) {
+            .verdict => |v| v,
+            .reached => |r| if (nsec.namesEqual(r.zone, signer) and try verifiedBy(gpa, set.?, r.zone, r.keys, options)) .secure else .bogus,
+        };
+        if (v == .secure) any_secure = true;
+        if (v != .insecure) all_insecure = false;
+    }
+    if (any_secure) return .secure;
+    return if (all_insecure) .insecure else .bogus;
+}
+
+const Reached = struct { zone: []const u8, keys: []const []const u8 };
+const Climb = union(enum) { reached: Reached, verdict: root.ValidationResult };
+
+/// Authenticate the chain from the anchors down to the names of the first `upto` labels of `q`: the DS RRset of each name
+/// (verified under the zone above, then the child's DNSKEY set against it) or its denial. Ends at the last zone reached.
+fn climb(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    fetcher: Fetcher,
+    anchors: []const chain.TrustAnchor,
+    q: []const u8,
+    starts: []const u8,
+    n: usize,
+    zone_labels: usize,
+    anchor_zone: []const u8,
+    upto: usize,
+    options: Options,
+) WalkError!Climb {
     var zone: []const u8 = try arena.dupe(u8, anchor_zone);
     var zone_keys: []const []const u8 = switch (try establishKeys(gpa, arena, fetcher, zone, anchors, options)) {
         .keys => |k| k,
-        .verdict => |v| return v,
+        .verdict => |v| return .{ .verdict = v },
     };
 
     var k = zone_labels + 1;
-    while (k <= last) : (k += 1) {
+    while (k <= upto) : (k += 1) {
         const name = q[starts[n - k]..];
         const resp = try fetcher.fetch(name, rdata.rr_type.ds);
         if (findRrset(resp, name, rdata.rr_type.ds)) |ds_set| {
-            if (!try verifiedBy(gpa, ds_set, zone, zone_keys, options)) return .bogus;
+            if (!try verifiedBy(gpa, ds_set, zone, zone_keys, options)) return .{ .verdict = .bogus };
             var candidates: std.ArrayList(chain.TrustAnchor) = .empty;
             for (ds_set.records) |r| {
                 const raw = rawOf(r) orelse continue;
@@ -157,25 +234,22 @@ pub fn validateRrset(
                     .digest = try arena.dupe(u8, parsed.digest),
                 } });
             }
-            if (candidates.items.len == 0) return .bogus;
+            if (candidates.items.len == 0) return .{ .verdict = .bogus };
             const next_zone = try arena.dupe(u8, name);
             zone_keys = switch (try establishKeys(gpa, arena, fetcher, next_zone, candidates.items, options)) {
                 .keys => |keys_| keys_,
-                .verdict => |v| return v,
+                .verdict => |v| return .{ .verdict = v },
             };
             zone = next_zone;
         } else {
             switch (try proveNoDs(gpa, arena, resp, name, zone, zone_keys, options)) {
-                .insecure => return .insecure,
+                .insecure => return .{ .verdict = .insecure },
                 .no_data => {},
-                else => return .bogus,
+                else => return .{ .verdict = .bogus },
             }
         }
     }
-
-    const resp = try fetcher.fetch(q, qtype);
-    const set = findRrset(resp, q, qtype) orelse return .bogus;
-    return if (try verifiedBy(gpa, set, zone, zone_keys, options)) .secure else .bogus;
+    return .{ .reached = .{ .zone = zone, .keys = zone_keys } };
 }
 
 const Established = union(enum) {
@@ -472,7 +546,7 @@ const Chain = struct {
         const ins_nsec = try nsecRdata(a, "j.org", &.{ 2, rdata.rr_type.rrsig, rdata.rr_type.nsec });
         try w.put("insecure.org", rdata.rr_type.ds, try oneSet(a, try signedSet(a, "insecure.org", rdata.rr_type.nsec, &.{ins_nsec}, c.org)));
         const sub = [_]dns.Record{.{ .name = "www.insecure.org", .ty = .a, .class = .in, .ttl = 300, .data = .{ .a = .{ 192, 0, 2, 9 } } }};
-        try w.put("www.insecure.org", 1, &.{.{ .records = try a.dupe(dns.Record, &sub) }});
+        try w.put("www.insecure.org", 1, try oneSet(a, .{ .records = try a.dupe(dns.Record, &sub) }));
         return c;
     }
 
@@ -486,10 +560,88 @@ test "walk: root to leaf, three zones, secure; fetches stay bounded" {
     defer arena.deinit();
     const c = try Chain.init(arena.allocator());
     try testing.expectEqual(root.ValidationResult.secure, try c.run("www.example.org", 1));
-    // root DNSKEY + (DS, DNSKEY) x 2 + DS(www) + the RRset.
-    try testing.expectEqual(@as(usize, 1 + 4 + 1 + 1), c.w.fetches);
+    // The RRset first (its RRSIG names example.org), then root DNSKEY + (DS, DNSKEY) x 2: no DS query for www, which is
+    // no cut (the signer names the zone).
+    try testing.expectEqual(@as(usize, 1 + 4 + 1), c.w.fetches);
     // A trailing dot and another case do not matter.
     try testing.expectEqual(root.ValidationResult.secure, try c.run("WWW.Example.ORG.", 1));
+}
+
+/// `www.example.org A` of the chain with its RRSIGs replaced by `sigs` (RDATA).
+fn withSigs(c: *Chain, a: std.mem.Allocator, sigs: []const []const u8) !void {
+    var set = (try c.w.fetcher().fetch("www.example.org", 1))[0];
+    set.rrsigs = sigs;
+    try c.w.put("www.example.org", 1, try oneSet(a, set));
+}
+
+/// The RRSIG of `www.example.org A` by `signer`'s key under the signer name `name`.
+fn sigNamed(c: *Chain, a: std.mem.Allocator, signer: TestZone, name: []const u8) ![]const u8 {
+    var named = signer;
+    named.name = name;
+    const set = (try c.w.fetcher().fetch("www.example.org", 1))[0];
+    return (try signRecords(a, set.records, "www.example.org", named)).rrsigs[0];
+}
+
+test "walk: the zone comes from the RRSIG signer; a stripped signature stays bogus" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = try Chain.init(a);
+    const good = (try c.w.fetcher().fetch("www.example.org", 1))[0].rrsigs[0];
+
+    // No RRSIG at all: nothing names the zone, the climb goes label by label and the RRset cannot verify.
+    try withSigs(c, a, &.{});
+    try testing.expectEqual(root.ValidationResult.bogus, try c.run("www.example.org", 1));
+
+    // The genuine RRSIG next to extra ones naming other signers (a name below the query name, a name outside its
+    // ancestry): they are no candidates, and the genuine one carries the climb.
+    const deeper = try sigNamed(c, a, c.example, "evil.www.example.org");
+    const stranger = try sigNamed(c, a, c.example, "other.net");
+    try withSigs(c, a, &.{ deeper, stranger, good });
+    try testing.expectEqual(root.ValidationResult.secure, try c.run("www.example.org", 1));
+
+    // Only the extra ones: no candidate signer, so the climb goes label by label to the query name and meets RRSIGs that
+    // name other zones.
+    try withSigs(c, a, &.{ deeper, stranger });
+    try testing.expectEqual(root.ValidationResult.bogus, try c.run("www.example.org", 1));
+    try withSigs(c, a, &.{stranger});
+    try testing.expectEqual(root.ValidationResult.bogus, try c.run("www.example.org", 1));
+
+    // The signer is the zone's name even when it is not a cut: a signer that is no zone (`www.example.org` signing with
+    // the example.org key) cannot be reached.
+    const www_signer = try sigNamed(c, a, c.example, "www.example.org");
+    try withSigs(c, a, &.{www_signer});
+    try testing.expectEqual(root.ValidationResult.bogus, try c.run("www.example.org", 1));
+}
+
+test "walk: one signer with many RRSIGs is one climb" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = try Chain.init(a);
+    const good = (try c.w.fetcher().fetch("www.example.org", 1))[0].rrsigs[0];
+
+    // Twelve RRSIGs of the same signer.
+    var many: [12][]const u8 = undefined;
+    for (&many) |*m| m.* = good;
+    try withSigs(c, a, &many);
+    const before = c.w.fetches;
+    try testing.expectEqual(root.ValidationResult.secure, try c.run("www.example.org", 1));
+    try testing.expectEqual(@as(usize, 1 + 1 + 4), c.w.fetches - before);
+}
+
+test "walk: an RRset inside a child zone signed by the parent zone is accepted, as libunbound does" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = try Chain.init(a);
+    // RFC 4035 §5.3.1 says the signer MUST be the zone that contains the RRset, but the parent zone controls the
+    // delegation (it could swap the DS) and signs what it likes: libunbound validates such an answer as secure
+    // (tools/unbound.zig, "answer inside a child zone signed by the parent zone"), and so does the walk, which climbs
+    // to the signer and not past it.
+    const up = [_]dns.Record{.{ .name = "up.example.org", .ty = .a, .class = .in, .ttl = 300, .data = .{ .a = .{ 192, 0, 2, 7 } } }};
+    try c.w.put("up.example.org", 1, try oneSet(a, try signRecords(a, try a.dupe(dns.Record, &up), "up.example.org", c.org)));
+    try testing.expectEqual(root.ValidationResult.secure, try c.run("up.example.org", 1));
 }
 
 test "walk: DNSKEY and DS RRsets as the query" {
