@@ -31,6 +31,16 @@ const sb = @import("sb_tables.zig");
 /// a program that never uses them carries none of their ~300 KB of tables.
 pub const cjk = @import("cjk.zig");
 
+/// Opt-in DOS and EBCDIC code pages beyond the `Encoding` enum (CP855, 858,
+/// 860, 862, 863, 865; EBCDIC 037, 1047, 1140): `Custom` / `Custom256` pages
+/// that are compiled only when named, so they cost a program nothing unless it
+/// uses them. See `extra_pages.zig`.
+pub const pages = @import("extra_pages.zig");
+
+/// A single-byte page whose low half is not ASCII (EBCDIC); the interface of
+/// `Custom`. See `wide_page.zig`.
+pub const Custom256 = pages.Custom256;
+
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
@@ -879,6 +889,55 @@ pub fn utf8ToLatin1Lossy(alloc: std.mem.Allocator, utf8: []const u8) ![]u8 {
     return encodeFromUtf8(alloc, utf8, .iso_8859_1);
 }
 
+// ── Latin-1 <-> UTF-16 (encoding_rs `mem`) ───────────────────────────────
+
+/// ISO-8859-1 bytes to UTF-16 code units: byte N is unit N (encoding_rs
+/// `convert_latin1_to_utf16`; the identity page, not windows-1252). Writes
+/// `src.len` units to `dst` and returns that count; `error.ShortBuffer` (nothing
+/// written) when `dst` is shorter than `src` — encoding_rs panics there.
+pub fn latin1ToUtf16(src: []const u8, dst: []u16) error{ShortBuffer}!usize {
+    if (dst.len < src.len) return error.ShortBuffer;
+    for (src, dst[0..src.len]) |b, *o| o.* = b;
+    return src.len;
+}
+
+/// `latin1ToUtf16` into a fresh slice. Caller owns the result.
+pub fn latin1ToUtf16Alloc(alloc: std.mem.Allocator, src: []const u8) std.mem.Allocator.Error![]u16 {
+    const out = try alloc.alloc(u16, src.len);
+    for (src, out) |b, *o| o.* = b;
+    return out;
+}
+
+/// UTF-16 code units to ISO-8859-1 bytes by TRUNCATION: every unit keeps only
+/// its low byte (encoding_rs `convert_utf16_to_latin1_lossy`), so a unit above
+/// U+00FF silently becomes a different character. Check with `isUtf16Latin1`
+/// first when that matters. (`utf8ToLatin1Lossy` differs on purpose and writes
+/// `?`: it is the module's encoder; this is the `mem` converter.) Writes
+/// `src.len` bytes to `dst` and returns that count; `error.ShortBuffer`
+/// (nothing written) when `dst` is shorter than `src`.
+pub fn utf16ToLatin1Lossy(src: []const u16, dst: []u8) error{ShortBuffer}!usize {
+    if (dst.len < src.len) return error.ShortBuffer;
+    for (src, dst[0..src.len]) |u, *o| o.* = @truncate(u);
+    return src.len;
+}
+
+/// True when every UTF-16 code unit is at most U+00FF, so `utf16ToLatin1Lossy`
+/// loses nothing (encoding_rs `is_utf16_latin1`).
+pub fn isUtf16Latin1(src: []const u16) bool {
+    var acc: u16 = 0;
+    for (src) |u| acc |= u;
+    return acc <= 0xFF;
+}
+
+/// True when `s` is well-formed UTF-8 whose every code point is at most U+00FF
+/// (encoding_rs `is_utf8_latin1`; ill-formed input is false).
+pub fn isUtf8Latin1(s: []const u8) bool {
+    if (!core.validUtf8(s)) return false;
+    // In well-formed UTF-8 a code point above U+00FF has a lead byte >= 0xC4.
+    for (s) |b| if (b >= 0xC4) return false;
+    return true;
+}
+
 // ── custom single-byte pages (x/text `charmap.Charmap`, Python `charmap_build`) ──
 
 /// A single-byte page of your own: `decode_table[i]` is the code point of byte
@@ -968,6 +1027,45 @@ pub fn encodeCustom(alloc: std.mem.Allocator, utf8: []const u8, comptime Page: t
 
 // ── tests ────────────────────────────────────────────────────────────────
 const testing = std.testing;
+
+test "latin1 <-> utf16 (CPython bytes.decode('latin-1') / str.encode('utf-16-le'))" {
+    // every byte 0..255: the identity
+    var all: [256]u8 = undefined;
+    for (&all, 0..) |*b, i| b.* = @intCast(i);
+    var u: [256]u16 = undefined;
+    try testing.expectEqual(@as(usize, 256), try latin1ToUtf16(&all, &u));
+    for (u, 0..) |x, i| try testing.expectEqual(@as(u16, @intCast(i)), x);
+    const heap = try latin1ToUtf16Alloc(testing.allocator, "caf\xe9 \x80\xff");
+    defer testing.allocator.free(heap);
+    try testing.expectEqualSlices(u16, &.{ 0x63, 0x61, 0x66, 0xE9, 0x20, 0x80, 0xFF }, heap);
+    // back: truncation, as encoding_rs convert_utf16_to_latin1_lossy
+    var b: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), try utf16ToLatin1Lossy(&.{ 0x41, 0xE9, 0x20AC, 0x1234 }, &b));
+    try testing.expectEqualSlices(u8, &.{ 0x41, 0xE9, 0xAC, 0x34 }, &b);
+    // short buffers are errors, nothing written
+    var small: [2]u8 = .{ 7, 7 };
+    try testing.expectError(error.ShortBuffer, utf16ToLatin1Lossy(&.{ 1, 2, 3 }, &small));
+    try testing.expectEqualSlices(u8, &.{ 7, 7 }, &small);
+    var smallu: [1]u16 = .{7};
+    try testing.expectError(error.ShortBuffer, latin1ToUtf16("ab", &smallu));
+    try testing.expectEqual(@as(u16, 7), smallu[0]);
+    // empty
+    try testing.expectEqual(@as(usize, 0), try latin1ToUtf16("", &u));
+}
+
+test "isUtf16Latin1 / isUtf8Latin1 (encoding_rs is_utf16_latin1 / is_utf8_latin1)" {
+    try testing.expect(isUtf16Latin1(&.{}));
+    try testing.expect(isUtf16Latin1(&.{ 0x41, 0xFF, 0x00 }));
+    try testing.expect(!isUtf16Latin1(&.{ 0x41, 0x100 }));
+    try testing.expect(!isUtf16Latin1(&.{0x8000}));
+    try testing.expect(isUtf8Latin1(""));
+    try testing.expect(isUtf8Latin1("caf\u{e9} \u{ff}")); // U+00E9, U+00FF
+    try testing.expect(!isUtf8Latin1("\u{100}")); // U+0100 is C4 80
+    try testing.expect(!isUtf8Latin1("\u{20AC}"));
+    try testing.expect(!isUtf8Latin1("\u{1F600}"));
+    try testing.expect(!isUtf8Latin1("a\xe9")); // a raw Latin-1 byte is ill-formed UTF-8
+    try testing.expect(!isUtf8Latin1("\xc3")); // cut
+}
 
 fn expectDecode(enc: Encoding, bytes: []const u8, want: []const u8) !void {
     const got = try decodeToUtf8(testing.allocator, bytes, enc);
@@ -1196,6 +1294,7 @@ test {
     _ = @import("api_test.zig");
     _ = @import("utf8_simd.zig");
     _ = @import("extra_test.zig");
+    _ = @import("extra_pages_test.zig");
     _ = @import("cjk.zig");
     _ = @import("cjk_test.zig");
     _ = @import("mutation_test.zig");
