@@ -30,6 +30,15 @@ land there, so put `wipealloc` under it.
    token) and call `completed` with the answer, or `failed`. Requests repeat,
    with the same id, until one of the two is called.
 
+## Other people's devices
+
+`trackUsers` names the members of encrypted rooms; from then on `outgoing` asks
+for their devices whenever `/sync` says they changed. `device`, `devices` and
+`identity` show what is known and how far it is trusted. When
+`identity(user).pin_violation` or `.verification_violation` is set, somebody made
+a new identity for that user: show it, then `pin` or `withdrawVerification` when
+your user accepts it.
+
 ## The store
 
 `Store` is three functions over an ordered key/value store; `commit` has to be

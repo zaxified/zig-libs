@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — `trackUsers`, `/keys/query`, `device`, `devices`,
+  `identity`, `setLocalTrust`, `pin`, `withdrawVerification`: whose devices are
+  known and how far they are trusted. `completed` returns `Completed`: what
+  changed and which keys were refused.
 - **2026-12-12** — New module, first part: the store interface with an
   in-memory store, the device account, and the upload of device, one-time and
   fallback keys. Checked against matrix-sdk-crypto 0.20.

@@ -29,6 +29,11 @@ pub const store = @import("store.zig");
 pub const Machine = machine.Machine;
 pub const Owner = machine.Owner;
 pub const SyncChanges = machine.SyncChanges;
+pub const Completed = machine.Completed;
+pub const Refused = machine.Refused;
+pub const Device = machine.Device;
+pub const Identity = machine.Identity;
+pub const LocalTrust = machine.LocalTrust;
 pub const Request = request.Request;
 pub const RequestId = request.RequestId;
 pub const Store = store.Store;
@@ -39,4 +44,5 @@ test {
     _ = store;
     _ = request;
     _ = @import("account_test.zig");
+    _ = @import("users_test.zig");
 }

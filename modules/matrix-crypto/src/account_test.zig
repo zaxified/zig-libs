@@ -47,7 +47,7 @@ const World = struct {
 
     fn upload(w: *World) !?Value {
         const out = try w.m.outgoing(w.arena.allocator(), w.fixed.io(), t0);
-        return if (out.len == 0) null else out[0].body;
+        return if (out.len == 0 or out[0].kind != .keys_upload) null else out[0].body;
     }
 
     fn sync(w: *World, now_ms: i64, counts: ?[]const u8, fallback: ?[]const []const u8) !void {
@@ -66,7 +66,7 @@ test "the first upload carries signed device keys and 50 signed one-time keys" {
     defer w.deinit();
     const a = w.arena.allocator();
     const out = try w.m.outgoing(a, w.fixed.io(), t0);
-    try testing.expectEqual(1, out.len);
+    try testing.expectEqual(2, out.len); // and a question about our own devices
     try testing.expectEqual(.POST, out[0].method);
     try testing.expectEqualStrings("/_matrix/client/v3/keys/upload", out[0].target);
     const keys = json.object(out[0].body, "device_keys").?;
@@ -90,7 +90,7 @@ test "the first upload carries signed device keys and 50 signed one-time keys" {
     // An answer without counts is not an answer.
     try testing.expectError(error.MalformedResponse, w.m.completed(a, w.fixed.io(), t0, &out[0].id, json.emptyObject()));
     try testing.expectError(error.UnknownRequest, w.m.completed(a, w.fixed.io(), t0, &@as([32]u8, @splat('0')), json.emptyObject()));
-    try testing.expectEqual(1, try harness.pump(&w.server, &w.m, w.fixed.io(), t0));
+    try testing.expectEqual(2, try harness.pump(&w.server, &w.m, w.fixed.io(), t0));
     try testing.expectError(error.UnknownRequest, w.m.completed(a, w.fixed.io(), t0, &out[0].id, json.emptyObject()));
 }
 
@@ -129,7 +129,7 @@ test "one-time keys are refilled to 50, and only when none wait for upload" {
         try w.sync(t0, counts, null);
         try testing.expectEqual(50, json.object((try w.upload()).?, "one_time_keys").?.object.count());
         const r = try w.m.outgoing(w.arena.allocator(), w.fixed.io(), t0);
-        try w.m.completed(w.arena.allocator(), w.fixed.io(), t0, &r[0].id, try harness.parse(w.arena.allocator(), "{\"one_time_key_counts\":{\"signed_curve25519\":9999999}}"));
+        _ = try w.m.completed(w.arena.allocator(), w.fixed.io(), t0, &r[0].id, try harness.parse(w.arena.allocator(), "{\"one_time_key_counts\":{\"signed_curve25519\":9999999}}"));
         try testing.expectEqual(null, try w.upload());
     }
 }

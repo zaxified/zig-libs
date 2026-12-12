@@ -183,8 +183,9 @@ pub const Server = struct {
     pub fn upload(s: *Server, user: []const u8, device: []const u8, body: Value) !Value {
         const a = s.arena;
         if (json.object(body, "device_keys")) |keys| {
-            const entry = try s.devices.getOrPutValue(a, user, json.emptyObject());
-            try entry.value_ptr.object.put(a, device, keys);
+            // The names belong to the machine, which may be closed before the server.
+            const entry = try s.devices.getOrPutValue(a, try a.dupe(u8, user), json.emptyObject());
+            try entry.value_ptr.object.put(a, try a.dupe(u8, device), keys);
         }
         const at = try s.address(user, device);
         const stock = (try s.one_time.getOrPutValue(a, at, json.emptyObject())).value_ptr;
@@ -255,7 +256,7 @@ pub fn pump(s: *Server, m: *machine.Machine, io: std.Io, now_ms: i64) !usize {
 
 pub fn send(s: *Server, m: *machine.Machine, io: std.Io, now_ms: i64, r: request.Request) !void {
     const body = if (r.kind == .to_device) try toDeviceBody(s.arena, r) else r.body;
-    try m.completed(s.arena, io, now_ms, &r.id, try s.answer(m.user, m.device, @tagName(r.kind), body));
+    _ = try m.completed(s.arena, io, now_ms, &r.id, try s.answer(m.user_id, m.device_id, @tagName(r.kind), body));
 }
 
 /// `/sendToDevice/<type>/<id>` and the body as the one object the peer uses.
@@ -298,3 +299,102 @@ pub const Sdk = struct {
         _ = try c.p.call(.{ .op = "sent", .m = c.m, .id = json.string(r, "id").?, .kind = kind, .response = response });
     }
 };
+
+/// A key of a made-up user, as `matrix_json.sign` wants it.
+pub const Key = struct {
+    pair: Ed25519.KeyPair,
+
+    const Ed25519 = std.crypto.sign.Ed25519;
+
+    pub fn init(seed: u8) Key {
+        return .{ .pair = Ed25519.KeyPair.generateDeterministic(@splat(seed)) catch unreachable };
+    }
+
+    pub fn public(k: *const Key) [32]u8 {
+        return k.pair.public_key.toBytes();
+    }
+
+    pub fn sign(k: *const Key, message: []const u8, out: *[64]u8) void {
+        out.* = (k.pair.sign(message, null) catch unreachable).toBytes();
+    }
+};
+
+/// A user with cross-signing keys and devices that exist only on the server.
+pub const Person = struct {
+    s: *Server,
+    user: []const u8,
+    /// Seeds of the keys: the master key has `keys`, the others the two after it.
+    keys: u8,
+
+    pub fn master(p: Person) Key {
+        return .init(p.keys);
+    }
+    pub fn selfSigning(p: Person) Key {
+        return .init(p.keys + 1);
+    }
+    pub fn userSigning(p: Person) Key {
+        return .init(p.keys + 2);
+    }
+
+    /// Put the three cross-signing keys on the server.
+    pub fn publish(p: Person) !void {
+        const a = p.s.arena;
+        const msk = p.master();
+        for ([3]Key{ msk, p.selfSigning(), p.userSigning() }, [3][]const u8{ "master", "self_signing", "user_signing" }, &p.s.cross_signing, 0..) |k, usage, *map, i| {
+            var v = try crossSigningKey(a, p.user, usage, &k);
+            if (i != 0) try matrix_json.sign(a, &v, p.user, try keyName(a, &msk), &msk);
+            try map.put(a, p.user, v);
+        }
+    }
+
+    /// Put a device on the server whose ed25519 key is made from `seed`.
+    pub fn device(p: Person, id: []const u8, seed: u8, cross_signed: bool) !void {
+        const a = p.s.arena;
+        var v = try deviceKeys(a, p.user, id, seed, &.{ "m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2" });
+        const ssk = p.selfSigning();
+        if (cross_signed) try matrix_json.sign(a, &v, p.user, try keyName(a, &ssk), &ssk);
+        const entry = try p.s.devices.getOrPutValue(a, p.user, json.emptyObject());
+        try entry.value_ptr.object.put(a, id, v);
+    }
+
+    pub fn removeDevice(p: Person, id: []const u8) void {
+        _ = p.s.devices.getPtr(p.user).?.object.orderedRemove(id);
+    }
+
+    /// Sign `other`'s master key on the server with our user-signing key.
+    pub fn signUser(p: Person, other: []const u8) !void {
+        const a = p.s.arena;
+        const usk = p.userSigning();
+        const v = p.s.cross_signing[0].getPtr(other).?;
+        v.* = try json.clone(a, v.*);
+        try matrix_json.sign(a, v, p.user, try keyName(a, &usk), &usk);
+    }
+};
+
+pub fn keyName(a: Allocator, k: *const Key) ![]u8 {
+    return a.print("ed25519:{s}", .{&matrix_json.signing.encodeBase64(32, &k.public())});
+}
+
+pub fn crossSigningKey(a: Allocator, user: []const u8, usage: []const u8, k: *const Key) !Value {
+    var keys: std.json.ObjectMap = .empty;
+    try keys.put(a, try keyName(a, k), .{ .string = try json.base64(a, 32, &k.public()) });
+    return json.build(a, .{ .user_id = user, .usage = try strings(a, &.{usage}), .keys = Value{ .object = keys } });
+}
+
+/// Signed device keys. The curve25519 key is made from `seed` too.
+pub fn deviceKeys(a: Allocator, user: []const u8, id: []const u8, seed: u8, algorithms: []const []const u8) !Value {
+    const k: Key = .init(seed);
+    const curve = std.crypto.dh.X25519.recoverPublicKey(@splat(seed));
+    var keys: std.json.ObjectMap = .empty;
+    try keys.put(a, try a.print("curve25519:{s}", .{id}), .{ .string = try json.base64(a, 32, &curve) });
+    try keys.put(a, try a.print("ed25519:{s}", .{id}), .{ .string = try json.base64(a, 32, &k.public()) });
+    var v = try json.build(a, .{ .user_id = user, .device_id = id, .algorithms = try strings(a, algorithms), .keys = Value{ .object = keys } });
+    try matrix_json.sign(a, &v, user, try a.print("ed25519:{s}", .{id}), &k);
+    return v;
+}
+
+pub fn strings(a: Allocator, items: []const []const u8) !Value {
+    var out: std.json.Array = .init(a);
+    for (items) |s| try out.append(.{ .string = s });
+    return .{ .array = out };
+}

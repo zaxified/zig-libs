@@ -29,6 +29,24 @@ Specification: client-server API v1.19, "End-to-end encryption". "SDK" is matrix
 - **A stale machine stops.** Every commit checks and raises a generation number; a second machine on the same store makes the first one fail with `error.Conflict`.
 - **Requests repeat until answered.** One-time keys keep their ids and bytes over a restart, so a repeated upload is the same upload.
 
+### Devices and identities
+
+A followed user is *dirty* until an answer of `/keys/query` covers the last reason for asking: the mark carries the generation that set it, and an answer clears only the mark it was asked for. A user is in one unanswered request at a time, so answers cannot overtake each other (both are the specification's "MUST guard", section "Tracking the device list for a user"). A user the server has no answer for is asked about again after 15 s, then after twice as long, up to 15 min. Users in `device_lists.left` are no longer followed; their keys and pins stay.
+
+| What the server lists | What happens |
+|---|---|
+| a device | kept if it names this user and device and is signed with its own ed25519 key |
+| a known device id with another ed25519 key | refused; the known device stays |
+| this device | kept only with exactly our keys; never removed |
+| a device missing from the answer | removed |
+| a cross-signing key | kept if it has the one right usage, one key under its own name, and (all but the master key) the master key's signature; a user's keys change together or not at all |
+| a user's first master key | accepted ("pinned") |
+| another master key later | `pin_violation` until `pin`, and, if the user was ever verified, `verification_violation` until verified again or `withdrawVerification` |
+
+A user is verified when our own identity is verified and our user-signing key signed the user's master key; a device, when its owner is verified and signed it, or when the caller said so (`setLocalTrust`). These are stored facts, computed again when one of the keys they rest on changes. What was refused is reported in `Completed.refused`.
+
+The limit of trust on first use: a server that shows a false master key from the beginning is found only by verifying the user.
+
 | Crash between | After the restart | Cost |
 |---|---|---|
 | the `/sync` response and the commit of `receiveSync` | the old position and the old sessions | the server sends the same events again; none lost, none handled twice |
@@ -46,6 +64,9 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 
 - User ids: the specification's grammar, 255 bytes. Device ids: 1 to 255 bytes of UTF-8.
 - One-time keys: 50 on the server, whatever count it reports.
+- Users per `/keys/query`: 250. Answers for users who were not asked about are ignored.
+- Devices of one user: 5 000; with more, the answer for that user is dropped and the old list stays.
+- `device_display_name` is not signed; `Device.display_name` is whatever the server says.
 
 ## Anchoring
 
@@ -55,11 +76,11 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 
 ## Verification
 
-`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
+`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
 
 ## Open
 
-- `/keys/query`, device lists and identities; Olm sessions; room keys and messages; cross-signing; key requests and secret sharing; verification; backup; attachments.
+- Olm sessions; room keys and messages; cross-signing; key requests and secret sharing; verification; backup; attachments.
 
 ## Backlog / deferred
 

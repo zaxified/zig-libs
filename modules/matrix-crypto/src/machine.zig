@@ -13,7 +13,9 @@ const record = @import("record.zig");
 const request = @import("request.zig");
 const store = @import("store.zig");
 const account = @import("account.zig");
+const identity_keys = @import("identity.zig");
 const txn = @import("txn.zig");
+const users = @import("users.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -22,6 +24,10 @@ const Request = request.Request;
 const RequestId = request.RequestId;
 
 pub const Error = txn.Error;
+
+pub const Device = users.Device;
+pub const Identity = users.Identity;
+pub const LocalTrust = identity_keys.LocalTrust;
 
 pub const Owner = struct {
     pub const version = 1;
@@ -46,14 +52,15 @@ pub const SyncChanges = struct {
 pub const Machine = struct {
     gpa: Allocator,
     store: store.Store,
-    user: []const u8,
-    device: []const u8,
+    user_id: []const u8,
+    device_id: []const u8,
     /// Holds the private keys of the device.
     account: olm.Account,
     info: txn.AccountRecord.Info,
     generation: u64,
     next_batch: ?[]const u8,
     upload: ?account.Upload = null,
+    queries: users.Queries = .empty,
 
     pub const OpenError = Error || error{
         /// The store belongs to another user or device.
@@ -77,15 +84,15 @@ pub const Machine = struct {
         _ = matrix_json.UserId.parse(owner.user) catch return error.InvalidUserId;
         if (owner.device.len == 0 or owner.device.len > matrix_json.ids.max_id_length or !std.unicode.utf8ValidateSlice(owner.device))
             return error.InvalidDeviceId;
-        const user = try gpa.dupe(u8, owner.user);
-        errdefer gpa.free(user);
-        const device = try gpa.dupe(u8, owner.device);
-        errdefer gpa.free(device);
+        const user_id = try gpa.dupe(u8, owner.user);
+        errdefer gpa.free(user_id);
+        const device_id = try gpa.dupe(u8, owner.device);
+        errdefer gpa.free(device_id);
         m.* = .{
             .gpa = gpa,
             .store = s,
-            .user = user,
-            .device = device,
+            .user_id = user_id,
+            .device_id = device_id,
             .account = undefined,
             .info = .{},
             .generation = try txn.storedGeneration(gpa, s),
@@ -100,6 +107,7 @@ pub const Machine = struct {
         defer t.end();
         try account.refill(&t, io);
         try t.put(.meta, "owner", owner);
+        try users.track(&t, &.{owner.user});
         try t.commit(.durable);
     }
 
@@ -109,7 +117,7 @@ pub const Machine = struct {
         t.begin(m);
         defer t.end();
         const owner = try t.get(Owner, .meta, "owner") orelse return error.CorruptStore;
-        if (!std.mem.eql(u8, owner.user, m.user) or !std.mem.eql(u8, owner.device, m.device)) return error.WrongOwner;
+        if (!std.mem.eql(u8, owner.user, m.user_id) or !std.mem.eql(u8, owner.device, m.device_id)) return error.WrongOwner;
         const stored = try t.get(txn.AccountRecord, .meta, "account") orelse return error.CorruptStore;
         if (try t.get(txn.SyncRecord, .meta, "sync")) |sync| m.next_batch = try m.gpa.dupe(u8, sync.next_batch);
         errdefer if (m.next_batch) |n| m.gpa.free(n);
@@ -123,9 +131,10 @@ pub const Machine = struct {
     /// Wipes the private keys in memory. The store stays as it is.
     pub fn deinit(m: *Machine) void {
         m.account.deinit(m.gpa);
+        users.deinitQueries(m);
         if (m.next_batch) |n| m.gpa.free(n);
-        m.gpa.free(m.user);
-        m.gpa.free(m.device);
+        m.gpa.free(m.user_id);
+        m.gpa.free(m.device_id);
         m.* = undefined;
     }
 
@@ -153,6 +162,7 @@ pub const Machine = struct {
         defer t.end();
         if (changes.one_time_keys) |counts| try account.serverHas(&t, io, counts);
         try account.rotateFallback(&t, io, now_ms, changes.unused_fallback_keys != null);
+        try users.listsChanged(&t, changes.devices_changed, changes.devices_left);
         t.next_batch = changes.next_batch;
         try t.commit(.durable);
     }
@@ -160,9 +170,9 @@ pub const Machine = struct {
     /// Everything that waits to be sent, in the order to send it. A request is
     /// repeated, with the same id, until `completed` or `failed` is called for it.
     pub fn outgoing(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64) Error![]const Request {
-        _ = now_ms;
         var out: std.ArrayList(Request) = .empty;
         if (try account.outgoing(arena, io, m)) |r| try out.append(arena, r);
+        try users.outgoing(arena, io, now_ms, m, &out);
         return out.items;
     }
 
@@ -175,12 +185,11 @@ pub const Machine = struct {
     };
 
     /// The server answered the request `id` with success and the JSON `response`.
-    pub fn completed(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, id: *const RequestId, response: Value) CompleteError!void {
-        return burn.run(burn.machine_burn, CompleteError!void, completedBody, .{ m, arena, io, now_ms, id, response });
+    pub fn completed(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, id: *const RequestId, response: Value) CompleteError!Completed {
+        return burn.run(burn.machine_burn, CompleteError!Completed, completedBody, .{ m, arena, io, now_ms, id, response });
     }
 
-    fn completedBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, id: *const RequestId, response: Value) CompleteError!void {
-        _ = arena;
+    fn completedBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, id: *const RequestId, response: Value) CompleteError!Completed {
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
@@ -188,20 +197,107 @@ pub const Machine = struct {
             try account.uploaded(&t, io, now_ms, response);
             try t.commit(.durable);
             m.upload = null;
-            return;
+            return .{};
         };
+        if (users.findQuery(m, id)) |i| {
+            var outcome: users.Outcome = .{ .arena = arena };
+            try users.answered(&t, now_ms, &m.queries.items[i], response, &outcome);
+            try t.commit(.durable);
+            users.forgetQuery(m, i);
+            return .{ .changed_users = outcome.changed.items, .refused = outcome.refused.items };
+        }
         return error.UnknownRequest;
     }
 
-    /// The request got no answer, or an error. It will be made again.
+    /// The request got no answer, an error, or an answer `completed` refused. It
+    /// will be made again by the next `outgoing`: waiting before that is the caller's part.
     pub fn failed(m: *Machine, now_ms: i64, id: *const RequestId) CompleteError!void {
         _ = now_ms;
         if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
             m.upload = null;
             return;
         };
+        if (users.findQuery(m, id)) |i| return users.forgetQuery(m, i);
         return error.UnknownRequest;
     }
+
+    /// Follow the devices of `members` (the members of an encrypted room) from
+    /// now on. `outgoing` asks for them. What is not a user id is left out.
+    pub fn trackUsers(m: *Machine, members: []const []const u8) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try users.track(&t, members);
+        try t.commit(.durable);
+    }
+
+    /// One device, null if it is not known (yet).
+    pub fn device(m: *Machine, arena: Allocator, user: []const u8, id: []const u8) Error!?Device {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return users.device(&t, arena, user, id);
+    }
+
+    /// The known devices of `user`, ours among them, in the order of their ids' length, then text.
+    pub fn devices(m: *Machine, arena: Allocator, user: []const u8) Error![]const Device {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return users.devices(&t, arena, user);
+    }
+
+    /// The cross-signing identity of `user`, null if there is none or it is not known (yet).
+    pub fn identity(m: *Machine, user: []const u8) Error!?Identity {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return users.identityOf(&t, user);
+    }
+
+    /// What the user decided about a device. This device itself stays verified.
+    pub fn setLocalTrust(m: *Machine, user: []const u8, id: []const u8, trust: LocalTrust) (Error || error{UnknownDevice})!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try users.setLocalTrust(&t, user, id, trust);
+        try t.commit(.durable);
+    }
+
+    /// The user accepts the changed identity of `user` without verifying it. A
+    /// `verification_violation` stays.
+    pub fn pin(m: *Machine, user: []const u8) (Error || error{UnknownUser})!void {
+        return m.accept(user, false);
+    }
+
+    /// The user accepts the identity of `user` and that it is no longer a verified one.
+    pub fn withdrawVerification(m: *Machine, user: []const u8) (Error || error{UnknownUser})!void {
+        return m.accept(user, true);
+    }
+
+    fn accept(m: *Machine, user: []const u8, forget: bool) (Error || error{UnknownUser})!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try users.accept(&t, user, forget);
+        try t.commit(.durable);
+    }
+};
+
+/// What an answer changed.
+pub const Completed = struct {
+    /// Users whose devices or identity are not as they were.
+    changed_users: []const []const u8 = &.{},
+    /// Keys in the answer that were not accepted: a broken client, or a server
+    /// that makes keys up. The keys known before stay.
+    refused: []const Refused = &.{},
+};
+
+pub const Refused = struct {
+    user: []const u8,
+    /// The device id, or the usage of the cross-signing key.
+    key: []const u8,
+    why: identity_keys.Refusal,
 };
 
 /// A fresh request id. It has to be unique, not secret.

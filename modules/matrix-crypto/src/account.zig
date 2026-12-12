@@ -47,8 +47,8 @@ pub fn keyId(arena: Allocator, algorithm: []const u8, device: []const u8) Alloca
 }
 
 fn sign(arena: Allocator, m: *const Machine, object: *Value) Allocator.Error!void {
-    const id = try keyId(arena, "ed25519", m.device);
-    matrix_json.sign(arena, object, m.user, id, &m.account) catch |err| switch (err) {
+    const id = try keyId(arena, "ed25519", m.device_id);
+    matrix_json.sign(arena, object, m.user_id, id, &m.account) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => unreachable, // an object built here, of strings checked at `open`
     };
@@ -58,16 +58,16 @@ fn sign(arena: Allocator, m: *const Machine, object: *Value) Allocator.Error!voi
 pub fn deviceKeys(arena: Allocator, m: *const Machine) Allocator.Error!Value {
     const public = m.account.identityKeys();
     var keys: std.json.ObjectMap = .empty;
-    try keys.put(arena, try keyId(arena, "curve25519", m.device), .{ .string = try json.base64(arena, 32, &public.curve25519) });
-    try keys.put(arena, try keyId(arena, "ed25519", m.device), .{ .string = try json.base64(arena, 32, &public.ed25519) });
+    try keys.put(arena, try keyId(arena, "curve25519", m.device_id), .{ .string = try json.base64(arena, 32, &public.curve25519) });
+    try keys.put(arena, try keyId(arena, "ed25519", m.device_id), .{ .string = try json.base64(arena, 32, &public.ed25519) });
     var list: std.json.Array = try .initCapacity(arena, 2);
     list.appendAssumeCapacity(.{ .string = algorithms.olm_v1 });
     list.appendAssumeCapacity(.{ .string = algorithms.megolm_v1 });
     var object = try json.build(arena, .{
         .algorithms = Value{ .array = list },
-        .device_id = try arena.dupe(u8, m.device),
+        .device_id = try arena.dupe(u8, m.device_id),
         .keys = Value{ .object = keys },
-        .user_id = try arena.dupe(u8, m.user),
+        .user_id = try arena.dupe(u8, m.user_id),
     });
     try sign(arena, m, &object);
     return object;
