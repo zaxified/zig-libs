@@ -812,7 +812,7 @@ pub fn encodeGeneve(gpa: Allocator, list: *std.ArrayList(u8), g: Geneve) BuildEr
     try codec.nestEnd(list, d);
 }
 
-// ── link kinds, wave 18: IPv6 tunnels, vti, xfrm, bareudp, netkit ───────────
+// ── link kinds: IPv6 tunnels, vti, xfrm, bareudp, netkit ────────────────────
 
 fn check6(a: ?[]const u8) BuildError!void {
     const x = a orelse return;
@@ -877,8 +877,8 @@ pub const Ip6tnl = struct {
     fwmark: ?u32 = null,
 };
 
-/// "vti" (IPv4 addresses) and "vti6" (IPv6 addresses): the IPsec virtual
-/// tunnel interface. Keys are the `ip … key K` / `ikey` / `okey` values. The
+/// "vti" (4-byte addresses) and "vti6" (16-byte addresses; the other length is
+/// `error.InvalidAddressLength`): the IPsec virtual tunnel interface. Keys are the `ip … key K` / `ikey` / `okey` values. The
 /// lower device is `LinkAddSpec.parent`, sent as `IFLA_VTI_LINK`.
 pub const Vti = struct {
     local: ?[]const u8 = null,
@@ -964,8 +964,17 @@ pub fn encodeIp6tnl(gpa: Allocator, list: *std.ArrayList(u8), t: Ip6tnl, link: ?
     try codec.nestEnd(list, d);
 }
 
-pub fn encodeVti(gpa: Allocator, list: *std.ArrayList(u8), v: Vti, link: ?u32) BuildError!void {
-    _ = try merge(try merge(null, v.local), v.remote);
+/// `v6` is the kind: "vti6" takes 16-byte addresses, "vti" 4-byte ones. The
+/// kernel does not enforce it for "vti" (its attribute policy is a minimum
+/// length: a 16-byte address is accepted and its first four bytes used), so
+/// this refuses the mismatch with `error.InvalidAddressLength`.
+pub fn encodeVti(gpa: Allocator, list: *std.ArrayList(u8), v: Vti, link: ?u32, v6: bool) BuildError!void {
+    try checkAddr(v.local, !v6);
+    try checkAddr(v.remote, !v6);
+    if (v6) {
+        try check6(v.local);
+        try check6(v.remote);
+    }
     const d = try dataBegin(gpa, list);
     if (link) |l| try codec.appendAttrU32(gpa, list, IFLA_VTI.LINK, l);
     if (v.ikey) |k| try codec.appendAttrBe32(gpa, list, IFLA_VTI.IKEY, k);

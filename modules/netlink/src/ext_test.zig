@@ -516,7 +516,7 @@ test "nexthop: an FDB group is accepted and carries both attributes; groups pass
     try testing.expectEqual(@as(u16, 2), n.group_count);
 }
 
-// ── wave 18 kinds: IPv6 tunnels, vti, xfrm, bareudp, netkit, can ─────────────
+// ── IPv6 tunnels, vti, xfrm, bareudp, netkit, can ────────────────────────────
 //
 // The `gold_*` payloads are the `IFLA_INFO_DATA` of the `RTM_NEWLINK` that
 // iproute2 (6.19) put on the wire, captured with
@@ -582,10 +582,10 @@ test "kinds: ip6gre, ip6tnl, vti, vti6 send bytes iproute2 sends" {
     try expectSubset(try dataOf(list.items), gold_ip6tnl);
 
     list.clearRetainingCapacity();
-    try e.encodeVti(gpa, &list, .{ .local = &.{ 10, 0, 0, 1 }, .remote = &.{ 10, 0, 0, 2 }, .ikey = 5, .okey = 6, .fwmark = 0 }, 1);
+    try e.encodeVti(gpa, &list, .{ .local = &.{ 10, 0, 0, 1 }, .remote = &.{ 10, 0, 0, 2 }, .ikey = 5, .okey = 6, .fwmark = 0 }, 1, false);
     try expectSubset(try dataOf(list.items), gold_vti);
     list.clearRetainingCapacity();
-    try e.encodeVti(gpa, &list, .{ .local = &v6a, .remote = &v6b, .ikey = 5, .okey = 6, .fwmark = 0 }, null);
+    try e.encodeVti(gpa, &list, .{ .local = &v6a, .remote = &v6b, .ikey = 5, .okey = 6, .fwmark = 0 }, null, true);
     try expectSubset(try dataOf(list.items), gold_vti6);
 }
 
@@ -633,7 +633,7 @@ test "kinds: the new kinds round-trip through parseKindInfo" {
     try testing.expectEqual(@as(u8, 0), t.remote.len);
 
     list.clearRetainingCapacity();
-    try e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &.{ 5, 6, 7, 8 }, .ikey = 0xdeadbeef, .okey = 2, .fwmark = 9 }, 6);
+    try e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &.{ 5, 6, 7, 8 }, .ikey = 0xdeadbeef, .okey = 2, .fwmark = 9 }, 6, false);
     const v = (try e.parseKindInfo("vti", try dataOf(list.items))).vti;
     try testing.expectEqual(@as(u32, 6), v.link);
     try testing.expectEqual(@as(u32, 0xdeadbeef), v.ikey);
@@ -722,9 +722,10 @@ test "kinds: new encoders refuse specs the kernel would mis-read" {
     // IPv6-only kinds take 16-byte addresses only.
     try testing.expectError(error.InvalidAddressLength, e.encodeIp6Gre(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 } }, null));
     try testing.expectError(error.InvalidAddressLength, e.encodeIp6tnl(gpa, &list, .{ .remote = &.{ 1, 2, 3, 4 } }, null));
-    // vti: one family per device.
-    try testing.expectError(error.MixedFamilies, e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &v6a }, null));
-    try testing.expectError(error.InvalidAddressLength, e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3 } }, null));
+    // vti / vti6: one family per kind, either side.
+    try testing.expectError(error.InvalidAddressLength, e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &v6a }, null, false));
+    try testing.expectError(error.InvalidAddressLength, e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &v6a }, null, true));
+    try testing.expectError(error.InvalidAddressLength, e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3 } }, null, false));
     // bareudp needs both port and ethertype.
     try testing.expectError(error.InvalidKindData, e.encodeBareudp(gpa, &list, .{ .port = 0, .ethertype = 0x800 }));
     try testing.expectError(error.InvalidKindData, e.encodeBareudp(gpa, &list, .{ .port = 1, .ethertype = 0 }));
@@ -847,7 +848,7 @@ const ExtCorpus = struct {
         }
         {
             var list: std.ArrayList(u8) = .empty;
-            try e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &.{ 5, 6, 7, 8 }, .ikey = 1, .okey = 2 }, 3);
+            try e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &.{ 5, 6, 7, 8 }, .ikey = 1, .okey = 2 }, 3, false);
             self.push(list.items[codec.attr_header_len..]);
         }
         {
