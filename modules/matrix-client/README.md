@@ -84,9 +84,15 @@ One `Client` may be used from several tasks; `Rooms` belongs to one.
 A failed connection is not retried: repeat a `sendEvent` with the **same**
 transaction ID and the event is made once.
 
+Media (authenticated, v1.11 paths): `client.download` and `thumbnail` stream to
+your writer with a size limit that holds while streaming; `upload` streams from a
+reader of known length. The token goes only to the homeserver, also across a
+307/308 to a CDN. The file name the server suggests is reported, never used as a
+path (`media.zig`).
+
 ## Not provided
 
-Encryption, media, OAuth 2.0 login, registration, sliding sync, a store on
+Encryption, OAuth 2.0 login, registration, sliding sync, a store on
 disk. See [SPEC.md](SPEC.md).
 
 ## Verification

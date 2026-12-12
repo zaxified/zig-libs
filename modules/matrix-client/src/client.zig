@@ -9,6 +9,7 @@ const matrix_json = @import("matrix-json");
 const WipingAllocator = @import("wipealloc").WipingAllocator;
 const api = @import("api.zig");
 const sync = @import("sync.zig");
+const media = @import("media.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -113,6 +114,14 @@ pub const Error = http.Client.Error || api.Error || error{
     MalformedAnswer,
     /// `Request.wait_ms` over `Options.max_wait_ms`.
     WaitTooLong,
+    /// A download is longer than the limit given. What came before the limit was
+    /// written.
+    TooLarge,
+    /// An upload's source ended before `length` bytes. The request is dropped;
+    /// the server stores nothing of a body it did not get whole.
+    SourceTooShort,
+    /// An upload's source failed.
+    SourceFailed,
 };
 
 /// May be used from several tasks: a token is renewed once for all of them.
@@ -267,6 +276,22 @@ pub const Client = struct {
     /// be repeated is for its sender to know (one with a transaction ID may).
     pub fn call(c: *Client, arena: Allocator, req: *const api.Request, refusal: *Refusal) Error!Value {
         if (req.wait_ms > c.options.max_wait_ms) return error.WaitTooLong;
+        const Exchange = struct {
+            c: *Client,
+            arena: Allocator,
+            req: *const api.Request,
+            refusal: *Refusal,
+            const Result = Value;
+            fn run(e: @This(), header: ?[]const u8) Error!Value {
+                return e.c.exchange(e.arena, e.arena, e.req, header, e.refusal);
+            }
+        };
+        return c.authorized(arena, req, refusal, Exchange{ .c = c, .arena = arena, .req = req, .refusal = refusal });
+    }
+
+    /// The rules for tokens and rate limits around one attempt (`attempt.run`
+    /// with the `Authorization` value, or null for a request without a session).
+    fn authorized(c: *Client, arena: Allocator, req: *const api.Request, refusal: *Refusal, attempt: anytype) Error!@TypeOf(attempt).Result {
         var retries: u8 = 0;
         var renewed = false;
         // Who the request is sent as; a repetition goes out as nobody else.
@@ -275,7 +300,7 @@ pub const Client = struct {
             var header: ?[]u8 = null;
             defer if (header) |h| c.wipeFree(h);
             if (req.authenticated) header = try c.authorization(&epoch);
-            return c.exchange(arena, arena, req, header, refusal) catch |err| {
+            return attempt.run(header) catch |err| {
                 if (err != error.Refused) return err;
                 if (refusal.status == 429) if (refusal.retry_after_ms) |ms| {
                     if (retries == c.options.rate_limit_retries or ms > c.options.max_retry_wait_ms) return err;
@@ -319,6 +344,184 @@ pub const Client = struct {
     /// A transaction ID this client has not used.
     pub fn newTxnId(c: *Client, buf: *[txn_id_length]u8) []const u8 {
         return std.fmt.bufPrint(buf, "{x:0>16}.{x:0>16}", .{ c.txn_prefix, c.txn_next.fetchAdd(1, .monotonic) }) catch unreachable;
+    }
+
+    // ── media ───────────────────────────────────────────────────────────────
+
+    /// A CDN answers with one redirect; more is a loop.
+    const max_media_redirects = 3;
+    /// The most of an error answer that is read.
+    const max_error_body = 64 * 1024;
+
+    /// Streams the content behind an `mxc://` URI to `out`, at most `max_bytes`
+    /// of it (`error.TooLarge` otherwise: a `Content-Length` over the limit is
+    /// refused before anything is written, a longer body after `max_bytes`).
+    /// Redirects are followed as the specification allows (307 and 308, at most
+    /// three, never to a plain `http://` from `https://`), and the access token
+    /// goes only to the homeserver's own origin. The body is not under a timeout:
+    /// it is as slow as `out` and the network; cancel the task to stop it.
+    // zig-libs request: http — a streamed response body read with a stall timeout
+    pub fn download(c: *Client, arena: Allocator, mxc: []const u8, d: api.Download, out: *std.Io.Writer, max_bytes: u64, refusal: *Refusal) Error!media.Content {
+        var req = try api.download(c.gpa, mxc, d);
+        defer req.deinit(c.gpa);
+        return c.fetch(arena, &req, out, max_bytes, refusal);
+    }
+
+    /// `download` of a thumbnail.
+    pub fn thumbnail(c: *Client, arena: Allocator, mxc: []const u8, t: api.Thumbnail, out: *std.Io.Writer, max_bytes: u64, refusal: *Refusal) Error!media.Content {
+        var req = try api.thumbnail(c.gpa, mxc, t);
+        defer req.deinit(c.gpa);
+        return c.fetch(arena, &req, out, max_bytes, refusal);
+    }
+
+    /// Streams exactly `length` bytes of `source` to the content repository and
+    /// gives the `mxc://` URI. `content_type` is the media type the file will be
+    /// served with. A reader cannot be replayed, so an expired token is renewed
+    /// and `error.Refused` (`M_UNKNOWN_TOKEN`) returned for the caller to upload
+    /// again with a fresh reader; so is a rate limit (`refusal.retry_after_ms`).
+    pub fn upload(c: *Client, arena: Allocator, file_name: ?[]const u8, content_type: []const u8, source: *std.Io.Reader, length: u64, refusal: *Refusal) Error![]const u8 {
+        if (std.mem.findAny(u8, content_type, "\r\n") != null or std.mem.findScalar(u8, http.body.checkMediaType(content_type).media_type, '/') == null) return error.InvalidArgument;
+        var req = try api.upload(c.gpa, file_name);
+        defer req.deinit(c.gpa);
+        var epoch: ?u64 = null;
+        const header = try c.authorization(&epoch);
+        defer c.wipeFree(header);
+        return c.uploadOnce(arena, &req, header, content_type, source, length, refusal) catch |err| {
+            if (err != error.Refused or !refusal.is("M_UNKNOWN_TOKEN")) return err;
+            const original = refusal.*;
+            if (!try c.renew(arena, header, refusal)) return c.loggedOut(header, refusal);
+            refusal.* = original;
+            return err;
+        };
+    }
+
+    /// `m.upload.size` of the server: the largest upload, or null when it does
+    /// not say.
+    pub fn uploadLimit(c: *Client, arena: Allocator, refusal: *Refusal) Error!?u64 {
+        var req = try api.mediaConfig(c.gpa);
+        defer req.deinit(c.gpa);
+        const value = try c.call(arena, &req, refusal);
+        if (value != .object) return error.MalformedAnswer;
+        const size = value.object.get("m.upload.size") orelse return null;
+        return if (size == .integer) std.math.cast(u64, size.integer) else null;
+    }
+
+    fn fetch(c: *Client, arena: Allocator, req: *const api.Request, out: *std.Io.Writer, max_bytes: u64, refusal: *Refusal) Error!media.Content {
+        if (req.wait_ms > c.options.max_wait_ms) return error.WaitTooLong;
+        const Get = struct {
+            c: *Client,
+            arena: Allocator,
+            req: *const api.Request,
+            out: *std.Io.Writer,
+            max_bytes: u64,
+            refusal: *Refusal,
+            const Result = media.Content;
+            fn run(g: @This(), header: ?[]const u8) Error!media.Content {
+                return g.c.fetchOnce(g.arena, g.req, header, g.out, g.max_bytes, g.refusal);
+            }
+        };
+        return c.authorized(arena, req, refusal, Get{ .c = c, .arena = arena, .req = req, .out = out, .max_bytes = max_bytes, .refusal = refusal });
+    }
+
+    fn fetchOnce(c: *Client, arena: Allocator, req: *const api.Request, header: ?[]const u8, out: *std.Io.Writer, max_bytes: u64, refusal: *Refusal) Error!media.Content {
+        const home = http.Url.parse(c.base_url) catch unreachable; // checked in `init`
+        var url_text = try std.mem.concat(c.gpa, u8, &.{ c.base_url, req.target });
+        defer c.gpa.free(url_text);
+        var send_token = header != null;
+        var hops: u8 = 0;
+        while (true) {
+            var headers: [1]http.Header = undefined;
+            if (send_token) headers[0] = .{ .name = "Authorization", .value = header.? };
+            var res = try c.http_client.request(.get, url_text, .{
+                .headers = headers[0..@intFromBool(send_token)],
+                .follow_redirects = false,
+            });
+            defer res.deinit();
+            if (res.status == 307 or res.status == 308) {
+                if (hops == max_media_redirects) return error.TooManyRedirects;
+                hops += 1;
+                const location = res.header("location") orelse return error.BadRedirect;
+                // `resolveLocation` reads a scheme it does not know as a path.
+                if (hasScheme(location) and !std.ascii.startsWithIgnoreCase(location, "https://") and !std.ascii.startsWithIgnoreCase(location, "http://")) return error.BadRedirect;
+                var buf: [2048]u8 = undefined;
+                const here = http.Url.parse(url_text) catch return error.BadRedirect;
+                const resolved = http.resolveLocation(here, location, &buf) catch return error.BadRedirect;
+                const next = http.Url.parse(resolved) catch return error.BadRedirect;
+                // A token or a file does not go back to clear text.
+                if (here.scheme == .https and next.scheme != .https) return error.RedirectRefused;
+                if (next.scheme != .https and !c.options.allow_plain_http) return error.RedirectRefused;
+                // The CDN is not the homeserver: it gets no token, and never
+                // gets one again on this chain.
+                if (!sameOrigin(home, next)) send_token = false;
+                const copy = try c.gpa.dupe(u8, resolved);
+                c.gpa.free(url_text);
+                url_text = copy;
+                continue;
+            }
+            if (res.status != 200) {
+                const body = try res.readAllAllocTimeout(arena, max_error_body, c.options.body_timeout_ms);
+                refusal.* = try .parse(arena, res.status, res.header("retry-after"), body);
+                return error.Refused;
+            }
+            if (res.header("content-length")) |text_length| {
+                if (std.fmt.parseInt(u64, text_length, 10)) |n| {
+                    if (n > max_bytes) return error.TooLarge;
+                } else |_| {}
+            }
+            const content_type = try media.contentType(arena, res.header("content-type"));
+            const disposed = try media.disposition(arena, res.header("content-disposition"));
+            const body = res.reader();
+            var written: u64 = 0;
+            while (written < max_bytes) {
+                written += body.stream(out, .limited64(max_bytes - written)) catch |err| switch (err) {
+                    error.EndOfStream => break,
+                    error.ReadFailed => return res.readFailure(),
+                    error.WriteFailed => return error.WriteFailed,
+                };
+            }
+            if (written == max_bytes) {
+                // Whole, or cut at the limit?
+                _ = body.peekByte() catch |err| switch (err) {
+                    error.EndOfStream => return .{ .content_type = content_type, .disposition = disposed.disposition, .file_name = disposed.file_name, .size = written },
+                    error.ReadFailed => return res.readFailure(),
+                };
+                return error.TooLarge;
+            }
+            return .{ .content_type = content_type, .disposition = disposed.disposition, .file_name = disposed.file_name, .size = written };
+        }
+    }
+
+    fn uploadOnce(c: *Client, arena: Allocator, req: *const api.Request, header: []const u8, content_type: []const u8, source: *std.Io.Reader, length: u64, refusal: *Refusal) Error![]const u8 {
+        const url = try std.mem.concat(c.gpa, u8, &.{ c.base_url, req.target });
+        defer c.gpa.free(url);
+        const headers = [_]http.Header{
+            .{ .name = "Authorization", .value = header },
+            .{ .name = "Content-Type", .value = content_type },
+        };
+        var up = try c.http_client.requestStreaming(.post, url, .{ .headers = &headers, .follow_redirects = false }, length);
+        source.streamExact64(up.writer(), length) catch |err| {
+            up.abort();
+            return switch (err) {
+                error.EndOfStream => error.SourceTooShort,
+                error.ReadFailed => error.SourceFailed,
+                error.WriteFailed => error.WriteFailed,
+            };
+        };
+        var res = try up.finish();
+        defer res.deinit();
+        const body = try res.readAllAllocTimeout(arena, max_error_body, c.options.body_timeout_ms);
+        if (res.status != 200) {
+            refusal.* = try .parse(arena, res.status, res.header("retry-after"), body);
+            return error.Refused;
+        }
+        const value = matrix_json.parse(arena, body, .{ .duplicate_keys = .last }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.MalformedAnswer,
+        };
+        if (value != .object) return error.MalformedAnswer;
+        const uri = text(value.object, "content_uri") orelse return error.MalformedAnswer;
+        _ = matrix_json.MxcUri.parse(uri) catch return error.MalformedAnswer;
+        return uri;
     }
 
     // ── inside ──────────────────────────────────────────────────────────────
@@ -457,6 +660,19 @@ pub fn wellKnownBase(arena: Allocator, body: []const u8) (Allocator.Error || err
     const url = http.Url.parse(base) catch return error.BadWellKnown;
     if (url.scheme != .https or std.mem.findAny(u8, base, "?#") != null) return error.BadWellKnown;
     return std.mem.trimEnd(u8, base, "/");
+}
+
+/// Whether a URL reference starts with `scheme:` (RFC 3986 §4.2: a colon
+/// before any `/`, `?` or `#`, and a scheme before it).
+fn hasScheme(ref: []const u8) bool {
+    const colon = std.mem.findAny(u8, ref, ":/?#") orelse return false;
+    if (colon == 0 or ref[colon] != ':' or !std.ascii.isAlphabetic(ref[0])) return false;
+    for (ref[0..colon]) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '+' and ch != '-' and ch != '.') return false;
+    return true;
+}
+
+fn sameOrigin(a: http.Url, b: http.Url) bool {
+    return a.scheme == b.scheme and a.port == b.port and std.ascii.eqlIgnoreCase(a.host, b.host);
 }
 
 fn text(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {

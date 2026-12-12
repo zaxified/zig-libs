@@ -26,6 +26,7 @@ pub const meta = .{
 pub const api = @import("api.zig");
 pub const sync = @import("sync.zig");
 pub const rooms = @import("rooms.zig");
+pub const media = @import("media.zig");
 pub const client = @import("client.zig");
 
 pub const Client = client.Client;
@@ -39,5 +40,6 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("snapshot_test.zig");
     _ = @import("sdk_base_test.zig");
+    _ = @import("media_test.zig");
     _ = @import("homeserver_interop.zig");
 }

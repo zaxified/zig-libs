@@ -63,7 +63,6 @@ pub const Summary = struct {
     invited: ?u64 = null,
 };
 
-/// Null: not said, so unchanged.
 /// What the server counts as unread; a count it leaves out, or the whole object,
 /// is 0 (as matrix-sdk-base reads it).
 pub const Unread = struct { highlights: u64 = 0, notifications: u64 = 0 };

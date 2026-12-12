@@ -7,6 +7,7 @@ const api = @import("api.zig");
 const sync = @import("sync.zig");
 const rooms = @import("rooms.zig");
 const client = @import("client.zig");
+const media = @import("media.zig");
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -447,6 +448,8 @@ const Script = struct {
         method: http.Method = .get,
         path: []const u8,
         token: ?[]const u8 = null,
+        /// The host the request goes to, when it is not the homeserver's.
+        host: ?[]const u8 = null,
         status: u16 = 200,
         headers: []const http.Header = &.{},
         answer: []const u8 = "{}",
@@ -473,6 +476,7 @@ const Script = struct {
         try testing.expectEqual(step.method, req.method);
         try testing.expectEqual(http.Url.Scheme.https, req.url.scheme);
         try testing.expectEqualStrings(step.path, req.url.path);
+        if (step.host) |h| try testing.expectEqualStrings(h, req.url.host);
         var token: ?[]const u8 = null;
         var json = false;
         for (req.headers) |h| {
@@ -846,4 +850,198 @@ test "the published address of a homeserver" {
     try testing.expectError(error.BadWellKnown, client.discover(&h, a, "example.org"));
     try testing.expectError(error.InvalidServerName, client.discover(&h, a, "example.org/x"));
     try script.done();
+}
+
+// ── media ───────────────────────────────────────────────────────────────────
+
+const media_base = "/base/_matrix/client/v1/media/";
+
+fn location(comptime url: []const u8) []const http.Header {
+    return &.{.{ .name = "Location", .value = url }};
+}
+
+test "a download is streamed, and what it says about itself is read" {
+    const steps = [_]Script.Step{.{
+        .path = media_base ++ "download/example.org/AbC-_9",
+        .token = "A1",
+        .headers = &.{
+            .{ .name = "Content-Type", .value = "Image/PNG; charset=binary" },
+            .{ .name = "Content-Disposition", .value = "inline; filename=\"../cat.png\"" },
+        },
+        .answer = "12345",
+    }};
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const got = try r.c.download(r.arena.allocator(), "mxc://example.org/AbC-_9", .{}, &out.writer, 100, &r.refusal);
+    try testing.expectEqualStrings("12345", out.written());
+    try testing.expectEqual(5, got.size);
+    try testing.expectEqualStrings("image/png", got.content_type);
+    try testing.expectEqual(media.Disposition.@"inline", got.disposition);
+    // The directory in front of the name is cut off.
+    try testing.expectEqualStrings("cat.png", got.file_name.?);
+    try testing.expect(got.showable());
+    try r.script.done();
+}
+
+test "a download longer than the limit is refused, one that fits exactly is not" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .answer = "12345" },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .answer = "12345" },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .answer = "" },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.TooLarge, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 4, &r.refusal));
+    // The length said so before a byte was read.
+    try testing.expectEqual(0, out.written().len);
+    const got = try r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 5, &r.refusal);
+    try testing.expectEqual(5, got.size);
+    // No header: octet-stream, an attachment, no name; nothing to show.
+    const none = try r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 0, &r.refusal);
+    try testing.expectEqual(0, none.size);
+    try testing.expectEqualStrings("application/octet-stream", none.content_type);
+    try testing.expectEqual(media.Disposition.attachment, none.disposition);
+    try testing.expectEqual(null, none.file_name);
+    try testing.expect(!none.showable());
+    try r.script.done();
+}
+
+test "a download the server refuses" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 504, .answer = "{\"errcode\":\"M_NOT_YET_UPLOADED\",\"error\":\"wait\"}" },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 404, .answer = "<html>" },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 301, .headers = location("https://cdn.example.org/x") },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.Refused, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    try testing.expectEqual(504, r.refusal.status);
+    try testing.expect(r.refusal.is("M_NOT_YET_UPLOADED"));
+    try testing.expectError(error.Refused, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    try testing.expectEqual(404, r.refusal.status);
+    try testing.expectEqualStrings("", r.refusal.errcode);
+    // Only 307 and 308 are redirects of the specification.
+    try testing.expectError(error.Refused, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    try testing.expectEqual(301, r.refusal.status);
+    try testing.expectEqual(0, out.written().len);
+    try r.script.done();
+}
+
+test "a fourth redirect is one too many; a same-origin one keeps the token" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307, .headers = location("/base/other") },
+        .{ .path = "/base/other", .token = "A1", .status = 308, .headers = location("https://cdn.example.org/blob?x=1") },
+        .{ .path = "/blob", .host = "cdn.example.org", .status = 307, .headers = location("/again") },
+        .{ .path = "/again", .host = "cdn.example.org", .status = 308, .headers = location("https://hs.example.org/last") },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.TooManyRedirects, r.c.download(r.arena.allocator(), "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    try r.script.done();
+}
+
+test "a download redirected three times arrives; the token does not follow it away, nor back" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307, .headers = location("https://cdn.example.org/1") },
+        .{ .path = "/1", .host = "cdn.example.org", .status = 307, .headers = location("/2") },
+        .{ .path = "/2", .host = "cdn.example.org", .status = 308, .headers = location("https://hs.example.org/3") },
+        .{ .path = "/3", .host = "hs.example.org", .answer = "blob", .headers = &.{.{ .name = "Content-Type", .value = "text/plain" }} },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const got = try r.c.download(r.arena.allocator(), "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal);
+    try testing.expectEqualStrings("blob", out.written());
+    try testing.expectEqualStrings("text/plain", got.content_type);
+    try r.script.done();
+}
+
+test "redirects the specification does not allow" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307 },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307, .headers = location("http://cdn.example.org/clear") },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 307, .headers = location("ftp://cdn.example.org/x") },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.BadRedirect, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    try testing.expectError(error.RedirectRefused, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    // Another scheme is no path on the homeserver.
+    try testing.expectError(error.BadRedirect, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal));
+    try r.script.done();
+}
+
+test "an expired token is renewed for a download too" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "download/example.org/a", .token = "A1", .status = 401, .answer = unknown_token },
+        .{ .method = .post, .path = base ++ "refresh", .answer = "{\"access_token\":\"A2\",\"refresh_token\":\"R2\"}" },
+        .{ .path = media_base ++ "download/example.org/a", .token = "A2", .answer = "x" },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const got = try r.c.download(r.arena.allocator(), "mxc://example.org/a", .{}, &out.writer, 100, &r.refusal);
+    try testing.expectEqual(1, got.size);
+    try r.script.done();
+}
+
+test "a thumbnail is streamed like a download" {
+    const steps = [_]Script.Step{.{
+        .path = media_base ++ "thumbnail/example.org/a",
+        .token = "A1",
+        .headers = &.{ .{ .name = "Content-Type", .value = "image/jpeg" }, .{ .name = "Content-Disposition", .value = "inline; filename=\"thumbnail.jpg\"" } },
+        .answer = "jpg",
+    }};
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const got = try r.c.thumbnail(r.arena.allocator(), "mxc://example.org/a", .{ .width = 32, .height = 32, .method = .crop }, &out.writer, 10, &r.refusal);
+    try testing.expectEqualStrings("jpg", out.written());
+    try testing.expectEqualStrings("thumbnail.jpg", got.file_name.?);
+    try r.script.done();
+}
+
+test "what an upload refuses before it sends anything, and the server's limit" {
+    const steps = [_]Script.Step{
+        .{ .path = media_base ++ "config", .token = "A1", .answer = "{\"m.upload.size\":50000000}" },
+        .{ .path = media_base ++ "config", .token = "A1", .answer = "{}" },
+        .{ .path = media_base ++ "config", .token = "A1", .answer = "{\"m.upload.size\":-1}" },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    var src: std.Io.Reader = .fixed("abc");
+    for ([_][]const u8{ "", "image", "image/png\r\nX: y", "/" }) |bad| {
+        try testing.expectError(error.InvalidArgument, r.c.upload(a, null, bad, &src, 3, &r.refusal));
+    }
+    try testing.expectError(error.InvalidArgument, r.c.upload(a, "\xff", "image/png", &src, 3, &r.refusal));
+    try testing.expectEqual(50_000_000, (try r.c.uploadLimit(a, &r.refusal)).?);
+    try testing.expectEqual(null, try r.c.uploadLimit(a, &r.refusal));
+    try testing.expectEqual(null, try r.c.uploadLimit(a, &r.refusal));
+    try r.script.done();
 }
