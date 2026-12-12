@@ -6,7 +6,7 @@
 
 **Scope:** core — ruma-common 0.21.0 canonical_json and identifiers, ruma-signatures 0.23.0, the client's part (surveyed 2026-12-12)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-12 (184/188, 4 eq) · src d8f6a0d2afa02e21
+**Audit:** review 2026-12-12 · mutation 2026-12-13 (316/321, 5 eq) · src 299e3e9e4932c390
 
 **Hardening:** fuzz 2026-12-12 (200,000 seeds per harness, 20,000 for signed, ReleaseSafe, clean, MATRIX_JSON_FUZZ; every reach label hit) · ct n/a — no secret enters the module: the caller signs, and keys, signatures and documents are public
 
