@@ -1077,7 +1077,32 @@ tfhe	ReleaseFast	noise	1	0	bf2fd88be74b1e41	57f844d8aeb1660a
 # (commitments, X_i), and the verdicts `CoreKeyShare.validate` (x_i·G = X_i,
 # protocol.zig:313; reshare.zig `init`/`finish`), `jointCommitments` and
 # `newPublicShares` (reshare.zig). No branch inside the arithmetic. Bound kept.
-threshold_ecdsa	ReleaseFast	reshare	1	<=110	bbaa63dda3d4a744	2d7bccb3fa55f5a8
+# 2026-12-12: 85 in-file (re-measured; same classes).
+threshold_ecdsa	ReleaseFast	reshare	1	<=110	fa0b650869ac7c49	2d7bccb3fa55f5a8
+# 2026-12-12: rows for the protocol parties (grade evidence). One party (index 0) with its
+# secrets and every byte it draws tainted, clean peers; what it broadcasts is declassified
+# where it is finished (`common.declassify`). Measured in-file: prims 4, keygen 48, refresh 57,
+# sign 166, aux 109. Every context was read and is one of:
+#   - rejection sampling and its verdicts: `hashrng.scalar` (a zero draw), `randomBelow`,
+#     `inMultGroup` in `sampleUnit`, the Jacobi test of a discarded Pi-mod `w`; they tell
+#     that a draw was thrown away, not the one that was kept;
+#   - a range / canonical-form / validity verdict of the party's own data that an honest run
+#     passes: `absAtMost`, `elemBelow`, `toElem`, std `Scalar.fromBytes` / `reduce48`,
+#     `isSecretPrimeSize`, `AuxInfo.validate`, `CoreKeyShare.validate`, the unit checks after
+#     `powSecret` / `inverse`;
+#   - std secp256k1's identity check after a secret `mul`, and `toSec1` / `pointEql` on the
+#     resulting public point;
+#   - `bitLen` of p, q (fixed at 1536 by `isSecretPrimeSize`) in Pi-mod's `PrimeCtx.init`.
+# No branch or index inside the secret arithmetic. Two were found and fixed on the way: the
+# early-exit zero test in `hashrng.scalar`, and the sum of the MtA shares in
+# `signing.computeRound3` (std scalar addition compiled to a `je` on the carry).
+# `aux` leaves the peer's public work out (a whole two-party run takes ~35 min here; target
+# `auxparty`, by hand: 2026-12-12). `aux` ~10 min and `sign` ~5 min per run, three runs each.
+threshold_ecdsa	ReleaseFast	prims	1	4	291176b0d41a7ee2	0000000000000000
+threshold_ecdsa	ReleaseFast	keygen	1	<=60	291176b0d41a7ee2	0000000000000000
+threshold_ecdsa	ReleaseFast	refresh	1	<=70	291176b0d41a7ee2	0000000000000000
+threshold_ecdsa	ReleaseFast	sign	1	<=190	291176b0d41a7ee2	0000000000000000
+threshold_ecdsa	ReleaseFast	aux	1	<=125	291176b0d41a7ee2	0000000000000000
 # aescbc — the two padding strippers, the only place this module does its own
 # arithmetic over a secret. ⭐ The claim these rows test is NOT "zero": both
 # functions END in `if (invalid != 0) return error.InvalidPadding` and return

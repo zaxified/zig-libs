@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-//! ctgrind_harness — this module's `SPEC.md`/`README.md` make NO constant-time claim.
-//! The harness measures where its own code branches on secrets anyway, with numbers, so
-//! the posture is recorded rather than assumed (rows in `scripts/checks/ctgrind-expected.tsv`).
+//! ctgrind_harness — measures where the module's own code branches on secrets. The rows and
+//! the classes of what remains are in `scripts/checks/ctgrind-expected.tsv`, the claim they
+//! support in `SPEC.md` (Threat model, "Constant time").
 //!
 //! Run via `zig build ctgrind -Dctgrind-module=threshold_ecdsa -Dctgrind-valgrind=true
 //! -Doptimize=ReleaseFast` (`-Dctgrind-valgrind=false` for the trap row), then
