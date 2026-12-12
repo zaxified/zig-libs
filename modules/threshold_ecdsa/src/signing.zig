@@ -315,7 +315,8 @@ pub fn issuePartialSignature(presig: *Presignature, data: DataToSign, out: *[32]
     if (presig.used) return error.PresignatureUsed;
     defer presig.wipe();
     const r = issueBody(presig, &data.scalar, out);
-    burn.stack(8 * 1024);
+    // The frames reach 8.3 KB with the probe's target (`stackprobe_protocol_test.zig`).
+    burn.stack(16 * 1024);
     return r;
 }
 
@@ -622,7 +623,7 @@ pub const Signer = struct {
         defer k_pm.wipe();
         const ve = out.v.toElem() catch unreachable;
         const re = out.rho.toElem() catch unreachable;
-        const m1: Round1a = blk: {
+        var m1: Round1a = blk: {
             var y = common.sampleScalar(random);
             defer std.crypto.secureZero(u8, &y);
             const big_y = protocol.gTimes(&y);
@@ -638,6 +639,7 @@ pub const Signer = struct {
                 .b2 = common.toSec1(common.mulSecret(big_y, &out.b).add(protocol.gTimes(&out.gamma))),
             };
         };
+        common.declassify(&m1);
         out.r1a[i] = m1;
         out1a.* = m1;
 
@@ -730,6 +732,7 @@ pub const Signer = struct {
         const own = &self.r1a[i];
         const g_sec1 = common.toSec1(Secp256k1.basePoint);
         self.gamma_i = common.toSec1(protocol.gTimes(&self.gamma));
+        common.declassify(&self.gamma_i);
         var tilde: pi_elog.Proof = undefined;
         {
             const ss = encode.proofElog(self.sid, i, false) catch unreachable;
@@ -742,7 +745,8 @@ pub const Signer = struct {
         defer gamma_pm.wipe();
         var x_pm = protocol.scalarToPm(&self.x_i);
         defer x_pm.wipe();
-        const big_xi = common.toSec1(protocol.gTimes(&self.x_i));
+        var big_xi = common.toSec1(protocol.gTimes(&self.x_i));
+        common.declassify(&big_xi);
         const j_range = Int.pow2(params.ell_prime);
         var beta_sum = Fq.zero;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&beta_sum));
@@ -786,6 +790,7 @@ pub const Signer = struct {
             o.hat_d = try affine(kj, &kje, &x_pm, &neg_hat_beta, &hat_s);
             o.hat_f = try encryptInt(&self.dec.key, &neg_hat_beta, &hat_r);
             o.tilde_psi = tilde;
+            inline for (.{ &o.d, &o.f, &o.hat_d, &o.hat_f }) |ct| common.declassify(ct);
 
             const ss = encode.proofPsi(self.sid, i, false) catch unreachable;
             var s1: pi_aff_g.Secret = .{ .x = gamma_pm, .y = neg_beta, .nonce = s_ij, .nonce_y = r_ij };
@@ -860,23 +865,26 @@ pub const Signer = struct {
         }
         if (common.isIdentity(gamma)) return error.InternalError;
         self.big_gamma = common.toSec1(gamma);
-        var alpha = Fq.zero;
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&alpha));
-        var hat_alpha = Fq.zero;
-        defer std.crypto.secureZero(u8, std.mem.asBytes(&hat_alpha));
+        // Σ α and Σ α̂ over the integers (|α| ≤ N/2, at most `max_parties` of them: far inside
+        // `Int`), reduced once. A running sum mod q would go through std's scalar addition,
+        // whose final select LLVM compiles to a branch on the secret carry here.
+        var alpha_sum = Int.zero;
+        defer alpha_sum.wipe();
+        var hat_alpha_sum = Int.zero;
+        defer hat_alpha_sum.wipe();
         var plain: Int = undefined;
         defer plain.wipe();
         for (r2, 0..) |m, j| {
             if (j == i) continue;
             self.dec.decrypt(&m.d, &plain) catch return error.InternalError;
-            var a1 = protocol.scalar(&common.intToScalar(&plain)) catch unreachable;
-            defer std.crypto.secureZero(u8, std.mem.asBytes(&a1));
-            alpha = alpha.add(a1);
+            alpha_sum = alpha_sum.add(&plain);
             self.dec.decrypt(&m.hat_d, &plain) catch return error.InternalError;
-            var a2 = protocol.scalar(&common.intToScalar(&plain)) catch unreachable;
-            defer std.crypto.secureZero(u8, std.mem.asBytes(&a2));
-            hat_alpha = hat_alpha.add(a2);
+            hat_alpha_sum = hat_alpha_sum.add(&plain);
         }
+        var alpha = protocol.scalar(&common.intToScalar(&alpha_sum)) catch unreachable;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&alpha));
+        var hat_alpha = protocol.scalar(&common.intToScalar(&hat_alpha_sum)) catch unreachable;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&hat_alpha));
         var gs = protocol.scalar(&self.gamma) catch unreachable;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&gs));
         var ks = protocol.scalar(&self.k) catch unreachable;
@@ -894,6 +902,7 @@ pub const Signer = struct {
             .s = common.toSec1(common.mulSecret(gamma, &self.chi_i)),
             .big_delta = common.toSec1(common.mulSecret(gamma, &self.k)),
         };
+        common.declassify(&self.r3[i]);
     }
 
     /// Presignature output (`signing.rs:1397-1467`): verifies every ψ′_j, checks

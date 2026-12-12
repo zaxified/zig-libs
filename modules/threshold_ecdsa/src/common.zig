@@ -30,6 +30,13 @@ pub const ProveError = error{
     InvalidParams,
 };
 
+/// Marks `*x`, computed from secrets but public by the protocol (it is about to be sent, or
+/// is `N = p·q`), as defined for ctgrind: a branch on it afterwards is not a leak. Call it
+/// only on a finished value the party publishes. A no-op without `-fvalgrind`.
+pub inline fn declassify(x: anytype) void {
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(x));
+}
+
 // ── ring-Pedersen parameters ───────────────────────────────────────────────────────
 
 /// The verifier's ring-Pedersen parameters `(N̂, s, t)` (crate `paillier_zk::Aux`).

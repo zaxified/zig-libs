@@ -124,6 +124,7 @@ noinline fn proveWithNoncesUnburned(shared_state: []const u8, data: *const Data,
     out.commitment.a = common.toSec1(common.mulSecret(Secp256k1.basePoint, &nonces.alpha));
     out.commitment.n = common.toSec1(common.mulSecret(Secp256k1.basePoint, &nonces.m).add(common.mulSecret(x, &nonces.alpha)));
     out.commitment.b = common.toSec1(common.mulSecret(h, &nonces.m));
+    common.declassify(&out.commitment);
     const e = Fq.fromBytes(challenge(shared_state, data, &out.commitment), .big) catch unreachable;
     out.z = alpha.add(e.mul(lambda)).toBytes(.big);
     out.u = m.add(e.mul(y)).toBytes(.big);

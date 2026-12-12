@@ -200,6 +200,7 @@ noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, d
     defer std.crypto.secureZero(u64, &t_r);
     out.commitment.t = Int.fromElem(&aux.hat_n.mul(&q_alpha, &t_r));
 
+    common.declassify(&out.commitment);
     const e = challenge(shared_state, aux, data, security, &out.commitment);
     var t = e.mul(&secret.p);
     defer t.wipe();

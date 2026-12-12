@@ -106,7 +106,9 @@ pub fn genBits(src: anytype, nbits: usize) Int {
 /// draw is below `B`. `B > 0`.
 pub fn randomBelow(src: anytype, bound: *const Int) Int {
     std.debug.assert(!bound.isNeg() and !bound.isZero());
-    const nbits = bound.bitLen();
+    // The bit length of a secret bound (φ) is the public key size: defined for ctgrind.
+    var nbits = bound.bitLen();
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&nbits));
     if (Int.pow2(nbits - 1).eql(bound)) return genBits(src, nbits - 1);
     while (true) {
         const n = genBits(src, nbits);
@@ -152,7 +154,11 @@ pub fn scalar(src: anytype) [32]u8 {
         var b: [48]u8 = undefined;
         src.fill(&b);
         const s = Secp256k1.scalar.reduce48(b, .big);
-        if (!std.mem.allEqual(u8, &s, 0)) return s;
+        // No early exit: `s` may be a secret (a nonce, a share), and `allEqual` would stop at
+        // its first non-zero octet.
+        var acc: u8 = 0;
+        for (s) |o| acc |= o;
+        if (acc != 0) return s;
     }
     @panic("cggmp24: hash-to-scalar produced zero 100 times");
 }

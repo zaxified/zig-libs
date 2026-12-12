@@ -223,6 +223,7 @@ noinline fn proveWithNoncesUnburned(shared_state: []const u8, aux: *const Aux, d
     out.commitment.f = Int.fromElem(&(try aux.combineSecret(&nonces.beta, ly_eps + 1, &nonces.delta, lx_eps + hat_bits)));
     out.commitment.t = Int.fromElem(&(try aux.combineSecret(&secret.y, security.l_y + 1, &nonces.mu, security.l_x + hat_bits)));
 
+    common.declassify(&out.commitment);
     const e = challenge(shared_state, aux, data, security, &out.commitment);
     var t = e.mul(&secret.x);
     defer t.wipe();
