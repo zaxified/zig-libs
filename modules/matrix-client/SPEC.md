@@ -43,6 +43,14 @@ Client-server API v1.19.
 - **Rate limits:** status 429 with `Retry-After` in seconds or `retry_after_ms` is waited out, up to `Options.rate_limit_retries` times and `max_retry_wait_ms` each.
 - **Redirects** are followed for `/.well-known` only.
 
+## The snapshot of `Rooms`
+
+`snapshot` writes the account, `next_batch` and every room (membership, encryption, name, alias, counts, heroes, `prev_batch`, members, state); `restore` reads it back. Format v1: `MXRS`, a version byte, a body of LEB128 lengths, numbers and flags, the CRC-32 of all before it. Members' folded names and the name counts are recomputed, not stored, and the state is written in sorted order, so the same rooms give the same bytes. Why not a pickle as in `olm`/`megolm`: those are fixed-size records of secrets sealed with a key; rooms vary in size and hold nothing the server did not say. Why not JSON: the state is text already, and a bounded binary reader needs no depth limit.
+
+- **Untrusted file:** every length is checked against the bytes left, a count against the least size of its element, so memory stays proportional to the file; the checksum is only against a torn write. What `apply` can never make (an empty room name, a member in the state map, an empty folded name, two entries under one key, a hero who is the user, a user or room ID that does not parse) is `error.Corrupt`. `UnsupportedVersion` and `WrongAccount` are their own errors.
+- **Encryption** is written and read like any field: a snapshot with it removed is a snapshot of a room that was not encrypted; the file is as trusted as the disk it is on, which is the same trust the client places in the directory of its session.
+- A room's state content is kept as text and parsed on use (`stateContent`), so a content that is not JSON is read as absent, never trapped on.
+
 ## Limits and refusals
 
 - A malformed event or room in `/sync` is left out and counted (`Response.skipped`); without `next_batch` the whole response is refused.
@@ -59,7 +67,7 @@ Client-server API v1.19.
 
 ## Verification
 
-`scripts/modtest matrix-client`: every request byte for byte, a scripted homeserver for the session rules, running out of memory at every point of `Rooms.apply` followed by a second attempt, two fuzz harnesses (`MATRIX_CLIENT_FUZZ=<runs>`). `tools/tuwunel.sh <binary>`: login, invitation, conversation, long poll, history, encryption flag, redaction, to-device, expired token, logout.
+`scripts/modtest matrix-client`: every request byte for byte, a scripted homeserver for the session rules, running out of memory at every point of `Rooms.apply` followed by a second attempt, a frozen snapshot laid out by hand (CRC from zlib), running out of memory at every point of `snapshot` and `restore`, every cut and every changed byte of a snapshot, three fuzz harnesses (`MATRIX_CLIENT_FUZZ=<runs>`). `tools/tuwunel.sh <binary>`: login, invitation, conversation, long poll, history, encryption flag, redaction, to-device, expired token, logout.
 
 ## What is deliberately not done
 
@@ -71,6 +79,5 @@ Client-server API v1.19.
 
 - **Authenticated media:** download, thumbnail and upload need bodies that are not JSON, streamed.
 - **OAuth 2.0 login** (server metadata, client registration, authorization code with PKCE, the device grant of `oauthdevice`, renewal at the token endpoint): tuwunel without an OIDC setup answers 404, so it needs another oracle.
-- **A snapshot of `Rooms`:** after a restart the first sync has to fetch everything.
 - **Comparison with matrix-sdk-base:** room names and state for the same responses, case by case.
 - **Simplified sliding sync (MSC4186):** not in specification v1.19.

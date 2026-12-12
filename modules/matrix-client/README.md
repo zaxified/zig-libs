@@ -61,8 +61,11 @@ it adds the user ID when two members use one name, also in another case or with
 invisible characters. Names may hold control characters, which a terminal
 program has to filter.
 
-Start with an empty `Rooms` after a restart. Continuing from a stored
-`next_batch` would leave out what was known before, such as encryption.
+After a restart, `Rooms.restore(gpa, user_id, bytes)` reads what `rooms.snapshot(writer)`
+wrote, `next_batch` included, so the first sync is an increment. Without a
+snapshot start with an empty `Rooms`: a stored `next_batch` alone would leave out
+what was known before, such as encryption. The bytes are checked, not trusted:
+a damaged file is `error.Corrupt`; write it atomically (temporary file, rename).
 
 ## Everything else
 

@@ -37,5 +37,6 @@ pub const discover = client.discover;
 test {
     _ = @import("client_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("snapshot_test.zig");
     _ = @import("homeserver_interop.zig");
 }
