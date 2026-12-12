@@ -766,7 +766,12 @@ Consumer build options (CONVENTIONS §4.2), for a server that never terminates T
 
 ## Backlog / deferred
 
-None open.
+- **A stall timeout for a streamed response body.** `total_timeout_ms` ends with the head and
+  `readAllAllocTimeout` bounds only a body read in one piece, so a caller that streams a large body
+  through `Response.reader()` has no limit on a peer that stops sending. reqwest has `read_timeout`
+  (restarted by every successful read); Go leaves it to the request's context. Wanted: a per-read
+  limit on the reader, reported as `error.Timeout` by `readFailure`, the connection not reused.
+  `matrix-client`'s media download is written without it (marker in its `client.zig`).
 
 ## Anchoring
 

@@ -322,7 +322,7 @@ conntrack-tools adds. The delete path is additionally proven end-to-end by the l
 
 ## Backlog / deferred
 
-- **A live-dump comparison row** against ti-mo (and florianl) in a netns -- a kernel tie, so the expected ratio is about 1; not measured, because no runner exists (checked 2026-12-08: `tools/` holds the pure-decode `bench.zig` and `go_bench`, whose header excludes a live dump). What is missing: `tools/livedump.zig` (inside `unshare -rn`, which needs no root: insert N = a few thousand flows through our `insert`, then time our `dump`), a second mode of `tools/go_bench` doing the same with ti-mo's `Conn.Dump`, and the same flows on both sides; florianl/go-conntrack is not in the offline Go module cache, so ti-mo is the only second side available. Effort: small (two programs, no `src/` change).
+- **Live-dump speed row:** the runner exists (2026-12-12): `zig build install-bench-conntrack`, then `unshare -rn zig-out/bench/bench-conntrack live 4000` (`tools/livedump.zig`; the Go side is the `live_dump` workload of `tools/go_bench`, ti-mo `Conn.Dump`). It inserts N flows through our `insert`, so both sides dump the same table, and checks that both add up the same flows (proved on N = 1000 and 4000). The ratio for the card (a kernel tie is expected; the first run, on a busy machine, is not a figure) is still to be measured on a quiet CPU. florianl/go-conntrack is not in the offline Go module cache, so ti-mo is the only second side.
 
 ## Roadmap
 

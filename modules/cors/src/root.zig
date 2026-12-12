@@ -212,6 +212,14 @@ pub const Options = struct {
     /// nowhere. The handler's own `Vary` replaces the preflight `Vary`, the
     /// same hazard as for actual requests (SPEC.md "Threat model").
     preflight_passthrough: bool = false,
+    /// Status of an intercepted preflight answer (rs/cors
+    /// `OptionsSuccessStatus`, expressjs `optionsSuccessStatus`): 204 by
+    /// default; a few legacy clients (old browsers, some proxies) choke on a
+    /// 204 and want `200`. Only 2xx is accepted (`init` returns
+    /// `InvalidPreflightStatus` otherwise): a redirect or an error status is
+    /// not "success" and a browser would fail the preflight on it. Does not
+    /// apply with `preflight_passthrough` (the handler picks the status).
+    preflight_status: u16 = 204,
 };
 
 pub const InitError = error{
@@ -240,6 +248,8 @@ pub const InitError = error{
     /// host labels after it (`https://*.com` is refused: it would grant a
     /// whole public suffix).
     InvalidOriginPattern,
+    /// `preflight_status` is outside 200..299.
+    InvalidPreflightStatus,
 };
 
 // Digits of maxInt(u32) — the precomputed Access-Control-Max-Age value.
@@ -321,6 +331,8 @@ pub const Cors = struct {
         }
         if (options.allow_unconditional_wildcard and options.allowed_origins != .any)
             return error.UnconditionalWildcardRequiresAnyOrigin;
+        if (options.preflight_status < 200 or options.preflight_status > 299)
+            return error.InvalidPreflightStatus;
         if (options.allowed_methods.len == 0)
             return error.EmptyAllowedMethods;
         for (options.allowed_methods) |m| if (m == .other) return error.UnnamedAllowedMethod;
@@ -392,7 +404,7 @@ pub const Cors = struct {
     /// head (status included). The caller ends the response and must not
     /// run a handler afterwards — a preflight is answered, never routed.
     pub fn applyPreflight(c: *const Cors, req: *const http.Server.Request, res: *http.Server.ResponseWriter) http.Server.ResponseWriter.SetHeaderError!void {
-        res.setStatus(204);
+        res.setStatus(c.options.preflight_status);
         return c.writePreflightHeaders(PreflightIn.gather(req), res);
     }
 
@@ -742,7 +754,7 @@ fn middlewareRun(state: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerr
                 return next.run(ctx);
             }
             // short-circuit: next is never called
-            ctx.res.setStatus(204);
+            ctx.res.setStatus(c.options.preflight_status);
             return c.writePreflightHeaders(in, ctx.res);
         }
     }
@@ -791,6 +803,9 @@ pub const StaticOptions = struct {
     max_age_s: u32 = 86_400,
     /// `Access-Control-Expose-Headers` on actual responses; null omits.
     expose_headers: ?[]const u8 = null,
+    /// Status of the preflight answer (see `Options.preflight_status`);
+    /// 2xx only, checked at compile time.
+    preflight_status: u16 = 204,
 };
 
 /// True for a real preflight: `OPTIONS` carrying
@@ -818,7 +833,7 @@ pub fn applyActualStatic(comptime o: StaticOptions, res: *http.Server.ResponseWr
 /// own slice through the validating `setHeader`.
 pub fn applyPreflightStatic(comptime o: StaticOptions, req: *const http.Server.Request, res: *http.Server.ResponseWriter) http.Server.ResponseWriter.SetHeaderError!void {
     comptime validateStatic(o);
-    res.setStatus(204);
+    res.setStatus(o.preflight_status);
     try res.setHeaderStatic("Access-Control-Allow-Origin", o.allow_origin);
     try res.setHeaderStatic("Access-Control-Allow-Methods", o.allow_methods);
     if (comptime o.allow_headers) |h| {
@@ -854,6 +869,9 @@ pub fn applyPreflightStatic(comptime o: StaticOptions, req: *const http.Server.R
 }
 
 fn validateStatic(comptime o: StaticOptions) void {
+    if (o.preflight_status < 200 or o.preflight_status > 299) @compileError(
+        "cors.StaticOptions.preflight_status must be a 2xx status.",
+    );
     // Value bytes and header-name rules are enforced by setHeaderStatic's
     // own compile errors; what it cannot know is that an empty grant or
     // method list is never what a CORS policy means.
@@ -3119,4 +3137,94 @@ test "what cors owns needs no header-copy room: a full store still gets the whol
             try expectHeaderLine(actual, "Vary: Origin");
         }
     }
+}
+
+// ── tests (preflight_status — rs/cors OptionsSuccessStatus) ─────────────────
+
+test "preflight_status: 200 answers the intercepted preflight (middleware); default stays 204" {
+    var c: Cors = try .init(testing.allocator, .{
+        .allowed_origins = .{ .list = &.{"https://app.example"} },
+        .preflight_status = 200,
+    });
+    defer c.deinit();
+    var flag: Flag = .{};
+    var r = try testRouter(&c, &flag);
+    defer r.deinit();
+    var buf: [2048]u8 = undefined;
+    const got = runWire(&r, preflight_wire, &buf);
+    try expectStatus(got, "200 OK");
+    try expectHeaderLine(got, "Access-Control-Allow-Origin: https://app.example");
+    try testing.expect(!flag.hit);
+    // A failed gate keeps the configured status too (rs/cors: always the option).
+    const bad = runWire(&r, wire("OPTIONS", "/t", "Origin: https://evil.example\r\n" ++
+        "Access-Control-Request-Method: GET\r\n"), &buf);
+    try expectStatus(bad, "200 OK");
+    try expectNoHeader(bad, "Access-Control-Allow-Origin");
+
+    var d: Cors = try .init(testing.allocator, .{ .allowed_origins = .{ .list = &.{"https://app.example"} } });
+    defer d.deinit();
+    var r2 = try testRouter(&d, null);
+    defer r2.deinit();
+    try expectStatus(runWire(&r2, preflight_wire, &buf), "204 No Content");
+}
+
+test "preflight_status: applyPreflight (router-free) and the unconditional wildcard use it" {
+    var c: Cors = try .init(testing.allocator, .{
+        .allowed_origins = .{ .list = &.{"https://app.example"} },
+        .preflight_status = 202,
+    });
+    defer c.deinit();
+    var buf: [2048]u8 = undefined;
+    const got = runWireBare(&c, preflight_wire, &buf);
+    try expectStatus(got, "202 Accepted");
+
+    var w: Cors = try .init(testing.allocator, .{
+        .allowed_origins = .any,
+        .allow_unconditional_wildcard = true,
+        .preflight_status = 200,
+    });
+    defer w.deinit();
+    var r = try testRouter(&w, null);
+    defer r.deinit();
+    try expectStatus(runWire(&r, wire("OPTIONS", "/t", ""), &buf), "200 OK");
+}
+
+test "preflight_status: only 2xx is accepted at init" {
+    for ([_]u16{ 0, 100, 199, 300, 302, 400, 500, 999, 65535 }) |s| {
+        try testing.expectError(error.InvalidPreflightStatus, Cors.init(testing.allocator, .{
+            .allowed_origins = .any,
+            .preflight_status = s,
+        }));
+    }
+    for ([_]u16{ 200, 204, 299 }) |s| {
+        var c: Cors = try .init(testing.allocator, .{ .allowed_origins = .any, .preflight_status = s });
+        c.deinit();
+    }
+}
+
+fn staticStatusHandler(req: *http.Server.Request, res: *http.Server.ResponseWriter) anyerror!void {
+    const o: StaticOptions = .{ .preflight_status = 200 };
+    if (isPreflight(req)) return applyPreflightStatic(o, req, res);
+    try applyActualStatic(o, res);
+    try res.end();
+}
+
+test "preflight_status: static posture" {
+    var in: Reader = .fixed(preflight_wire);
+    var buf: [2048]u8 = undefined;
+    var out: Writer = .fixed(&buf);
+    var head_buf: [2048]u8 = undefined;
+    var request_body_buf: [256]u8 = undefined;
+    var response_body_buf: [512]u8 = undefined;
+    var chunk_buf: [128]u8 = undefined;
+    http.Server.serveStream(.{
+        .handler = staticStatusHandler,
+        .server_name = null,
+    }, &in, &out, .{
+        .head = &head_buf,
+        .request_body = &request_body_buf,
+        .response_body = &response_body_buf,
+        .chunk = &chunk_buf,
+    });
+    try expectStatus(out.buffered(), "200 OK");
 }

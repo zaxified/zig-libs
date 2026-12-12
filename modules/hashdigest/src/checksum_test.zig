@@ -50,7 +50,7 @@ test "golden: every digest equals Python hashlib (OpenSSL) on generated messages
         }
         checked += 1;
     }
-    try testing.expectEqual(@as(usize, 180), checked);
+    try testing.expectEqual(@as(usize, 252), checked);
 }
 
 test "xof: prefix property, empty and long output; BLAKE3 empty-input vector" {

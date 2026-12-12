@@ -257,9 +257,9 @@ chachapoly	ReleaseSafe	xaead	1	>=1	268f4911e96c8907	b8e31007e13e23b8
 # `crypto.timing_safe.eql` two lines above it. Branching on the answer is the
 # API; the comparison that produced it is the constant-time one. It is here and
 # not in the other two because only `unprotect` verifies a tag.
-oscore	ReleaseFast	derive	1	0	5348e0af1901ba83	2f7c17dad79da56d
-oscore	ReleaseFast	protect	1	0	5348e0af1901ba83	6eac6a90e3479ab8
-oscore	ReleaseFast	unprotect	1	1	5348e0af1901ba83	ed85db89e3d7e9fd
+oscore	ReleaseFast	derive	1	0	79c729b992a3b834	2f7c17dad79da56d
+oscore	ReleaseFast	protect	1	0	79c729b992a3b834	6eac6a90e3479ab8
+oscore	ReleaseFast	unprotect	1	1	79c729b992a3b834	ed85db89e3d7e9fd
 # ssh dh / ffpow (2026-10-02). `dh`: the MODP DH secret x through
 # dhPowModPrime (montint powMont) in group14 and group16 — 0 contexts in
 # montint; the 4 in-file are stripLeadingZeros on e (public) and on K, twice:
@@ -2383,13 +2383,11 @@ saml	ReleaseFast	sign	1	45	9a05391d73ffba44	88075a41bcf0b2bb
 # A1/A2 -- std soft AES: secret-indexed masked S-box loads in the key expansion (A1); where
 # control/trap are pinned, std's undefined bitsliced padding (A2, untainted). Measured 2026-11-18,
 # -mcpu=x86_64.
-oscore	ReleaseFast	protect	1	80	5348e0af1901ba83	6eac6a90e3479ab8	cpu=x86_64 control=2 trap=2
-oscore	ReleaseFast	unprotect	1	81	5348e0af1901ba83	ed85db89e3d7e9fd	cpu=x86_64 control=1 trap=1
 fss	ReleaseFast	gen	1	0	abcfd100c5c206d4	b40b02f9cf423f05	cpu=x86_64 control=4 trap=4
 fss	ReleaseFast	eval	1	0	abcfd100c5c206d4	da79011b1ab46d96	cpu=x86_64 control=2 trap=2
 # 2026-12-08: aesgcm/aesccm/quic-crypto/aeskw/aeadframe build their AES-128/256 schedules through `aesct`;
 #   on cpu=x86_64 std's `soft.zig` sbox_lookup contexts are gone and each in-file count equals the module's
-#   AES-NI row (aesgcm 226->6, aesccm 192->8, quic-crypto aes 84->4, aeskw 694->12, aeadframe aes 157->5).
+#   AES-NI row (oscore 80/81 -> 0/1 on 2026-12-12, when it moved to aesccm, so its cpu= rows are gone; aesgcm 226->6, aesccm 192->8, quic-crypto aes 84->4, aeskw 694->12, aeadframe aes 157->5).
 #   aeskw's 12 are the unwrap integrity-result branches, as on AES-NI.
 aesgcm	ReleaseFast	generic	1	6	da19e0e1cf3f90e4	b60805fea700d105	cpu=x86_64 control=8 trap=8
 # aesccm on x86_64 (2026-11-21, full CI 44922862032 ctgrind-portable; read with --stacks and
@@ -2628,9 +2626,9 @@ rescue	ReleaseFast	sboxinv	1	0	84392a52cb56cee6	1b4260a7113d9ce0
 # hashdigest (2026-11-21) — keyed: blake3Keyed under a tainted 32-byte key over data of 0/63/64/1500 bytes and outputs of 16/32/100;
 # derive: blake3DeriveKey with tainted material (0/32/2000 bytes); blake2b: blake2bVar with a tainted 1/32/64-byte key. All 0 in-file
 # (std's BLAKE3 and our BLAKE2b are in the pattern).
-hashdigest	ReleaseFast	keyed	1	0	0e1e86fe2e2d2033	702d2a054e07d5b9
-hashdigest	ReleaseFast	derive	1	0	0e1e86fe2e2d2033	6b9f207e61359ff1
-hashdigest	ReleaseFast	blake2b	1	0	0e1e86fe2e2d2033	374fd3c007d2890b
+hashdigest	ReleaseFast	keyed	1	0	eafcbb3ef551c8c9	702d2a054e07d5b9
+hashdigest	ReleaseFast	derive	1	0	eafcbb3ef551c8c9	6b9f207e61359ff1
+hashdigest	ReleaseFast	blake2b	1	0	eafcbb3ef551c8c9	374fd3c007d2890b
 
 # pg (2026-11-30) — the password: SCRAM-SHA-256 (PBKDF2, the keys, the proof
 # declassified where it goes on the wire, the server-signature verdict
@@ -2785,9 +2783,9 @@ omemo	ReleaseFast	codec	1	45	69e51953e4fba015	dd265277c8522b86	cpu=x86_64
 # they are returned; with that declaration compiled out the rows read recovery 2, storage 1, passphrase 3, backup 13.
 matrix-sas	ReleaseFast	exchange	1	1	e0b7c81f5433a68a	ad5fa13cb92b46a6
 matrix-sas	ReleaseFast	macs	1	0	e0b7c81f5433a68a	411c1585a2183f21
-matrix-backup	ReleaseFast	recovery	1	0	e8dbc02f4691b5f2	57f2db7316c07447
-matrix-backup	ReleaseFast	storage	1	0	e8dbc02f4691b5f2	d1751baebd8273c5
-matrix-backup	ReleaseFast	passphrase	1	0	e8dbc02f4691b5f2	d1751baebd8273c5
-matrix-backup	ReleaseFast	backup	1	3	e8dbc02f4691b5f2	d1751baebd8273c5
+matrix-backup	ReleaseFast	recovery	1	0	e4e239ca83262493	57f2db7316c07447
+matrix-backup	ReleaseFast	storage	1	0	e4e239ca83262493	d1751baebd8273c5
+matrix-backup	ReleaseFast	passphrase	1	0	e4e239ca83262493	d1751baebd8273c5
+matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5
 # portable: equal except std's software AES in the untainted control and the no-valgrind trap, as in the rows of megolm and olm.
-matrix-backup	ReleaseFast	backup	1	3	e8dbc02f4691b5f2	d1751baebd8273c5	cpu=x86_64 control=3 trap=36
+matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5	cpu=x86_64 control=3 trap=36

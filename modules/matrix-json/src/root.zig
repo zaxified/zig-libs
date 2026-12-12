@@ -9,13 +9,15 @@
 //!     base64 of Matrix's binary values.
 //!   - `ids.zig` — `UserId`, `RoomId`, `RoomAlias`, `EventId`, `ServerName`,
 //!     `MxcUri`, `KeyId`.
+//!   - `uri.zig` — `matrix:` URIs and `matrix.to` links: `parseUri`,
+//!     `parseMatrixTo`, `writeUri`, `writeMatrixTo`.
 //!
 //! Values are `std.json.Value`, so a caller mixes this with `std.json` freely.
 
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "Matrix JSON layer: canonical JSON (exact integers, duplicate keys refused), signed JSON (sign, add, strict verify) and the identifier grammar (user, room, event, alias, server name, mxc, key IDs).",
+    .doc = "Matrix JSON layer: canonical JSON (exact integers, duplicate keys refused), signed JSON (sign, add, strict verify) and the identifier grammar (user, room, event, alias, server name, mxc, key IDs), and matrix: URIs / matrix.to links.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -30,6 +32,7 @@ pub const meta = .{
 pub const canonical = @import("canonical.zig");
 pub const signing = @import("signing.zig");
 pub const ids = @import("ids.zig");
+pub const uri = @import("uri.zig");
 
 pub const parse = canonical.parse;
 pub const sign = signing.sign;
@@ -47,6 +50,8 @@ test {
     _ = canonical;
     _ = signing;
     _ = ids;
+    _ = uri;
     _ = @import("ruma_test.zig");
+    _ = @import("uri_test.zig");
     _ = @import("fuzz_test.zig");
 }

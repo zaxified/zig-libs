@@ -79,6 +79,8 @@ fn detect(bytes, more_follows: bool) Detection;                    // .utf8_bom/
 fn decode32(alloc, bytes, fallback: Encoding) !Decoded;          // `decode` that honours a UTF-32 BOM too
 // Decoder/Encoder .init(.{ .utf32 = .le }, .{ .bom = true })
 fn utf8ValidUpTo(s) usize;  fn isAscii(s) bool;  fn asciiValidUpTo(s) usize;   // vector
+fn latin1ToUtf16(src: []const u8, dst: []u16) error{ShortBuffer}!usize;  fn utf16ToLatin1Lossy(src: []const u16, dst: []u8) error{ShortBuffer}!usize; // truncates; + latin1ToUtf16Alloc, isUtf16Latin1, isUtf8Latin1
+const P = encoding.pages.cp855;  // also cp858 cp860 cp862 cp863 cp865 (Custom) and ibm037 ibm1047 ibm1140 (Custom256, EBCDIC); linked only when named
 fn latin1ToUtf8(alloc, bytes) ![]u8;  fn utf8ToLatin1Lossy(alloc, utf8) ![]u8; // identity page, not windows-1252
 const Toy = encoding.Custom(my_decode_table);                    // comptime [128]u16, 0xFFFF = hole
 fn decodeCustom(alloc, bytes, Toy) ![]u8;  fn encodeCustom(alloc, utf8, Toy, .question_mark) ![]u8;

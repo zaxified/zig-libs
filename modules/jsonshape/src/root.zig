@@ -29,6 +29,17 @@ const df = @import("dataframe");
 const regex = @import("regex");
 const jsontext = @import("jsontext");
 const iregexp = @import("iregexp.zig");
+const functions = @import("functions.zig");
+
+// Custom functions (RFC 9535 §2.4 extension point): see `functions.zig`.
+pub const FnType = functions.FnType;
+pub const FnValue = functions.FnValue;
+pub const FnError = functions.FnError;
+pub const FnEnv = functions.FnEnv;
+pub const CallFn = functions.CallFn;
+pub const Function = functions.Function;
+pub const MAX_FN_PARAMS = functions.MAX_FN_PARAMS;
+pub const MAX_FUNCTIONS = functions.MAX_FUNCTIONS;
 const Frame = df.Frame;
 const Column = df.Column;
 const ColumnType = df.ColumnType;
@@ -70,6 +81,9 @@ pub const Error = error{
     /// The document holds more values than `max_nodes` allows (opt-in; see
     /// `ShapeSpec.max_nodes`). Valid JSON, refused before it is parsed.
     NodeLimit,
+    /// A custom function (`compileWith`) returned `error.Failed`, or a result
+    /// that is not of its declared type.
+    FunctionFailed,
 };
 
 /// What `shape` returns: `Error`, and a refusal that only a column list can cause.
@@ -373,6 +387,14 @@ pub const CompileError = error{
     OutOfMemory,
 };
 
+/// What `compileWith` returns: `CompileError` and a registry that cannot be one.
+pub const CompileWithError = CompileError || error{
+    /// The functions are not a valid registry (`functions.validate`: a name that
+    /// is not an RFC 9535 `function-name`, a built-in's name, a duplicate, too
+    /// many functions or parameters).
+    InvalidRegistry,
+};
+
 pub const Diagnostic = struct {
     /// Byte offset of the failure in the path text. 0 when the text is not
     /// UTF-8 or does not start with `$`.
@@ -381,9 +403,28 @@ pub const Diagnostic = struct {
 
 /// Parse `text` strictly: RFC 9535's grammar and nothing else, unlike
 /// `ShapeSpec.path`, which keeps its permissive names and degrades a bad path
-/// to no rows. All of RFC 9535 §2.4's functions; no function extension point.
+/// to no rows. All of RFC 9535 §2.4's functions; `compileWith` adds your own.
 pub fn compile(a: std.mem.Allocator, text: []const u8, diag: ?*Diagnostic) CompileError!Path {
-    var p: Parser = .{ .a = a, .s = text, .strict = true };
+    return compileWith(a, text, diag, &.{}) catch |e| switch (e) {
+        error.InvalidRegistry => unreachable, // no functions given
+        else => |c| c,
+    };
+}
+
+/// `compile` with custom functions (RFC 9535 §2.4, the extension point; see
+/// `functions.zig` for what a function is and is not allowed). Each call of one
+/// is checked against its signature by §2.4.3 while the path is parsed: a
+/// `ValueType` parameter takes a literal, a singular query or a call returning
+/// `ValueType`; a `LogicalType` parameter a logical expression (a comparison, a
+/// test, `&&`/`||`/`!`, a call returning `LogicalType`) or a nodelist, which
+/// converts to "not empty"; a `NodesType` parameter any filter query or a call
+/// returning `NodesType`. A `ValueType` result is an operand of a comparison
+/// and nothing else; a `LogicalType` or `NodesType` result a test.
+/// A signature mismatch is `error.InvalidPath`, as is a name not in `fns`.
+/// The path copies what it needs of `fns`; the `ctx` pointers stay the caller's.
+pub fn compileWith(a: std.mem.Allocator, text: []const u8, diag: ?*Diagnostic, fns: []const Function) CompileWithError!Path {
+    if (!functions.validate(fns)) return error.InvalidRegistry;
+    var p: Parser = .{ .a = a, .s = text, .strict = true, .fns = fns };
     if (text.len > 0 and text[0] == '$' and std.unicode.utf8ValidateSlice(text)) {
         p.i = 1;
         if (parseSegs(&p, false)) |segs| {
@@ -435,6 +476,149 @@ pub fn queryLocated(a: std.mem.Allocator, root: std.json.Value, path: Path, opts
     var ctx: Ctx = .{ .a = a, .root = root, .located = &out, .trail = &trail, .limit = opts.max_matches, .work = &work };
     try evalSegs(&ctx, root, path.segs, 0);
     return out.toOwnedSlice(a);
+}
+
+// ── Normalized Path order (theory/jsonpath `Sort`, `Deduplicate`) ────────────
+
+/// A cursor over a Normalized Path (`$['a'][0]`, RFC 9535 §2.7) as `queryLocated`
+/// writes it. Text that is not that form ends the walk at the first byte that
+/// does not fit: no panic, no read past the string.
+const PathCur = struct {
+    s: []const u8,
+    i: usize,
+
+    const Kind = enum { end, index, name };
+
+    fn init(s: []const u8) PathCur {
+        return .{ .s = s, .i = if (s.len > 0 and s[0] == '$') 1 else 0 };
+    }
+
+    /// What starts here, leaving `i` at its first byte (the digit, or the first
+    /// byte after the opening quote).
+    fn kind(c: *PathCur) Kind {
+        const s = c.s;
+        if (c.i + 1 < s.len and s[c.i] == '[') {
+            if (s[c.i + 1] == '\'') {
+                c.i += 2;
+                return .name;
+            }
+            if (std.ascii.isDigit(s[c.i + 1])) {
+                c.i += 1;
+                return .index;
+            }
+        }
+        return .end;
+    }
+
+    /// The digits of the index at `i`, past its `]`.
+    fn digits(c: *PathCur) []const u8 {
+        const start = c.i;
+        while (c.i < c.s.len and std.ascii.isDigit(c.s[c.i])) c.i += 1;
+        const d = c.s[start..c.i];
+        if (c.i < c.s.len and c.s[c.i] == ']') c.i += 1;
+        // Leading zeros do not change the number.
+        var z: usize = 0;
+        while (z + 1 < d.len and d[z] == '0') z += 1;
+        return d[z..];
+    }
+
+    /// The next byte of the unescaped name, or null at its closing quote (which
+    /// and the `]` after it are then consumed) or at the end of the text.
+    fn nameByte(c: *PathCur) ?u8 {
+        const s = c.s;
+        if (c.i >= s.len) return null;
+        const b = s[c.i];
+        if (b == '\'') {
+            c.i += 1;
+            if (c.i < s.len and s[c.i] == ']') c.i += 1;
+            return null;
+        }
+        c.i += 1;
+        if (b != '\\' or c.i >= s.len) return b;
+        const e = s[c.i];
+        c.i += 1;
+        switch (e) {
+            'b' => return 0x08,
+            't' => return 0x09,
+            'n' => return 0x0a,
+            'f' => return 0x0c,
+            'r' => return 0x0d,
+            'u' => {
+                if (c.i + 4 <= s.len) if (std.fmt.parseInt(u16, s[c.i..][0..4], 16)) |v| {
+                    c.i += 4;
+                    return @truncate(v);
+                } else |_| {};
+                return 'u';
+            },
+            else => return e, // `\\`, `\'`
+        }
+    }
+};
+
+/// Order of two Normalized Paths as theory/jsonpath's `NormalizedPath.Compare`
+/// has it: segment by segment; an index sorts before a name, indices by value,
+/// names by their unescaped bytes; a path that is a prefix of another sorts
+/// first. Text that is not a Normalized Path compares as far as it parses.
+pub fn compareNormalizedPaths(a: []const u8, b: []const u8) std.math.Order {
+    var ca = PathCur.init(a);
+    var cb = PathCur.init(b);
+    while (true) {
+        const ka = ca.kind();
+        const kb = cb.kind();
+        if (ka == .end or kb == .end) {
+            if (ka == kb) return .eq;
+            return if (ka == .end) .lt else .gt;
+        }
+        if (ka != kb) return if (ka == .index) .lt else .gt;
+        if (ka == .index) {
+            const da = ca.digits();
+            const db = cb.digits();
+            if (da.len != db.len) return std.math.order(da.len, db.len);
+            const o = std.mem.order(u8, da, db);
+            if (o != .eq) return o;
+        } else {
+            while (true) {
+                const x = ca.nameByte();
+                const y = cb.nameByte();
+                if (x == null or y == null) {
+                    if (x == null and y == null) break;
+                    return if (x == null) .lt else .gt;
+                }
+                if (x.? != y.?) return std.math.order(x.?, y.?);
+            }
+        }
+    }
+}
+
+/// Sort located nodes by Normalized Path (theory/jsonpath `LocatedNodeList.Sort`;
+/// `compareNormalizedPaths`). In place; not stable, but two nodes of one query
+/// never share a path unless the list holds duplicates, which are equal anyway.
+pub fn sortLocated(list: []Located) void {
+    std.sort.pdq(Located, list, {}, struct {
+        fn lessThan(_: void, x: Located, y: Located) bool {
+            return compareNormalizedPaths(x.path, y.path) == .lt;
+        }
+    }.lessThan);
+}
+
+/// Drop every node whose Normalized Path an earlier node already has
+/// (theory/jsonpath `LocatedNodeList.Deduplicate`; the first stays, order is
+/// kept). Compacts `list` in place and returns the kept prefix; the allocator is
+/// used for the set of paths and everything it allocated is freed again. A union
+/// selector (`$[0,0]`) and a descendant query (`$..[?@.a]` over nested matches)
+/// are what produce duplicates.
+pub fn deduplicateLocated(a: std.mem.Allocator, list: []Located) error{OutOfMemory}![]Located {
+    if (list.len <= 1) return list;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen.deinit(a);
+    try seen.ensureTotalCapacity(a, @intCast(list.len));
+    var n: usize = 0;
+    for (list) |l| {
+        if ((seen.getOrPutAssumeCapacity(l.path)).found_existing) continue;
+        list[n] = l;
+        n += 1;
+    }
+    return list[0..n];
 }
 
 /// A column key, parsed once: a plain field name, or a path (see `JsonCol.key`).
@@ -644,7 +828,21 @@ const Comparable = union(enum) {
     count: Query,
     /// `value(q)`: the node, when `q` selects exactly one; else Nothing.
     value: Query,
+    /// A custom function returning `ValueType`.
+    call: *const Call,
 };
+
+/// A call of a custom function, type-checked at parse time against `f`.
+const Call = struct { f: *const Function, args: []const Arg };
+
+/// An argument, in the form its parameter's type takes (RFC 9535 §2.4.3).
+const Arg = union(FnType) {
+    value: Comparable,
+    logical: *const Expr,
+    nodes: NodesArg,
+};
+
+const NodesArg = union(enum) { query: Query, call: *const Call };
 
 const Expr = union(enum) {
     /// n-ary (a flat list, evaluated by a loop): a chain `a||b||c||…` of any
@@ -657,6 +855,9 @@ const Expr = union(enum) {
     cmp: struct { l: Comparable, op: CmpOp, r: Comparable },
     /// `match()` (`full`) or `search()`.
     regex: struct { subject: Comparable, pattern: Pattern, full: bool },
+    /// A custom function returning `LogicalType` (its value) or `NodesType`
+    /// (a test: true when the nodelist is not empty).
+    call: *const Call,
 };
 
 const Pattern = union(enum) {
@@ -821,6 +1022,8 @@ const Parser = struct {
     strict: bool = false,
     regexes: u32 = 0,
     regex_scratch: ?*RegexScratch = null,
+    /// Custom functions (`compileWith`); empty for `shape` and `compile`.
+    fns: []const Function = &.{},
 
     fn peek(p: *const Parser) ?u8 {
         return if (p.i < p.s.len) p.s[p.i] else null;
@@ -1121,6 +1324,8 @@ fn parseBasic(p: *Parser) ParseError!Expr {
             inner.* = try parseParen(p);
         } else if (try parseRegexCall(p)) |call| {
             inner.* = call;
+        } else if (try parseTestCall(p)) |call| {
+            inner.* = call;
         } else {
             // `!` applies to a test (an existence query), never to a comparison.
             const q = try parseQuery(p) orelse return error.Syntax;
@@ -1130,6 +1335,7 @@ fn parseBasic(p: *Parser) ParseError!Expr {
     }
     if (p.peek() == '(') return parseParen(p);
     if (try parseRegexCall(p)) |call| return call;
+    if (try parseTestCall(p)) |call| return call;
     if (try parseQuery(p)) |q| {
         p.skipWs();
         const op = parseOp(p) orelse return .{ .exists = q };
@@ -1235,7 +1441,67 @@ fn parseComparable(p: *Parser) ParseError!Comparable {
             return out;
         }
     }
+    if (peekUserCall(p)) |f| {
+        if (f.result != .value) return error.Syntax; // only a ValueType is an operand
+        return .{ .call = try parseUserCall(p, f) };
+    }
     return error.Syntax;
+}
+
+/// The custom function `name(` at `p.i` names, without consuming it: RFC 9535
+/// `function-name`, then `(` with nothing between.
+fn peekUserCall(p: *Parser) ?*const Function {
+    if (p.fns.len == 0) return null;
+    var j = p.i;
+    while (j < p.s.len and (std.ascii.isLower(p.s[j]) or (j > p.i and (std.ascii.isDigit(p.s[j]) or p.s[j] == '_')))) j += 1;
+    if (j == p.i or j >= p.s.len or p.s[j] != '(') return null;
+    return functions.find(p.fns, p.s[p.i..j]);
+}
+
+/// A call of a custom function used as a test (LogicalType or NodesType
+/// result), or null (nothing consumed) when the text is not one.
+fn parseTestCall(p: *Parser) ParseError!?Expr {
+    const f = peekUserCall(p) orelse return null;
+    if (f.result == .value) return null; // an operand: the comparison parser takes it
+    return .{ .call = try parseUserCall(p, f) };
+}
+
+/// `name(args)` with `p.i` at `name`; the arguments are checked against `f.params`.
+fn parseUserCall(p: *Parser, f: *const Function) ParseError!*const Call {
+    p.i += f.name.len + 1;
+    try p.enter();
+    defer p.depth -= 1;
+    const args = try p.a.alloc(Arg, f.params.len);
+    for (f.params, 0..) |pt, i| {
+        p.skipWs();
+        if (i != 0) {
+            if (!p.eat(",")) return error.Syntax;
+            p.skipWs();
+        }
+        args[i] = switch (pt) {
+            .value => .{ .value = try parseComparable(p) },
+            .logical => blk: {
+                const e = try p.a.create(Expr);
+                e.* = try parseOr(p);
+                break :blk .{ .logical = e };
+            },
+            .nodes => if (try parseQuery(p)) |q|
+                .{ .nodes = .{ .query = q } }
+            else if (peekUserCall(p)) |g| blk: {
+                if (g.result != .nodes) return error.Syntax;
+                break :blk .{ .nodes = .{ .call = try parseUserCall(p, g) } };
+            } else return error.Syntax,
+        };
+    }
+    p.skipWs();
+    if (!p.eat(")")) return error.Syntax;
+    const copy = try p.a.create(Function);
+    copy.* = f.*;
+    copy.params = try p.a.dupe(FnType, f.params);
+    copy.name = try p.a.dupe(u8, f.name);
+    const call = try p.a.create(Call);
+    call.* = .{ .f = copy, .args = args };
+    return call;
 }
 
 /// A JSON number (RFC 8259 grammar): `-? (0 | [1-9][0-9]*) (.[0-9]+)? ([eE][+-]?[0-9]+)?`.
@@ -1514,6 +1780,11 @@ fn evalExpr(ctx: *Ctx, cur: J, e: *const Expr, depth: u32) Error!bool {
         },
         .not => |inner| !try evalExpr(ctx, cur, inner, depth),
         .exists => |q| (try runQuery(ctx, cur, q, 1, depth)).n > 0,
+        .call => |c| switch (try evalCall(ctx, cur, c, depth)) {
+            .logical => |b| b,
+            .nodes => |n| n.len > 0,
+            .value => unreachable, // parseTestCall refuses a ValueType call as a test
+        },
         .cmp => |c| blk: {
             // A query (never empty here: `@` alone is the generic path) against a
             // literal, the commonest filter: the node stays a pointer into the
@@ -1637,6 +1908,51 @@ fn singularFound(ctx: *Ctx, cur: J, q: Query, depth: u32) Error!?J {
     return node;
 }
 
+/// Call a custom function: evaluate its arguments in the form their parameters
+/// take, charge the work, call, and refuse a result that is not of the declared
+/// type. The result of a `LogicalType` or `NodesType` call is a test; a
+/// `NodesType` result longer than `max_matches` is `TooManyMatches`.
+fn evalCall(ctx: *Ctx, cur: J, c: *const Call, depth: u32) Error!FnValue {
+    try ctx.work.charge(1);
+    if (depth > MAX_PATH_DEPTH) return Error.DepthLimit;
+    var buf: [MAX_FN_PARAMS]FnValue = undefined;
+    for (c.args, 0..) |arg, i| {
+        buf[i] = switch (arg) {
+            .value => |cmp| .{ .value = try evalComparable(ctx, cur, cmp, depth + 1) },
+            .logical => |e| .{ .logical = try evalExpr(ctx, cur, e, depth + 1) },
+            .nodes => |na| blk: {
+                const list_nodes: []const J = switch (na) {
+                    .query => |q| inner: {
+                        var list: std.ArrayList(J) = .empty;
+                        errdefer list.deinit(ctx.a);
+                        var sub: Ctx = .{ .a = ctx.a, .root = ctx.root, .out = &list, .limit = ctx.limit, .work = ctx.work };
+                        try evalSegs(&sub, if (q.absolute) ctx.root else cur, q.segs, depth + 1);
+                        // Not freed: a function may return it, or part of it.
+                        break :inner try list.toOwnedSlice(ctx.a);
+                    },
+                    .call => |g| switch (try evalCall(ctx, cur, g, depth + 1)) {
+                        .nodes => |n| n,
+                        else => return Error.FunctionFailed,
+                    },
+                };
+                try ctx.work.charge(list_nodes.len);
+                break :blk .{ .nodes = list_nodes };
+            },
+        };
+    }
+    var env: FnEnv = .{ .a = ctx.a };
+    const r = c.f.call(c.f.ctx, &env, buf[0..c.args.len]) catch |e| switch (e) {
+        error.OutOfMemory => return Error.OutOfMemory,
+        error.Failed => return Error.FunctionFailed,
+    };
+    if (std.meta.activeTag(r) != c.f.result) return Error.FunctionFailed;
+    if (r == .nodes) {
+        if (r.nodes.len > ctx.limit) return Error.TooManyMatches;
+        try ctx.work.charge(r.nodes.len);
+    }
+    return r;
+}
+
 /// A comparable's value; null is RFC 9535's "Nothing" (no node), distinct
 /// from a JSON `null`.
 fn evalComparable(ctx: *Ctx, cur: J, c: Comparable, depth: u32) Error!?J {
@@ -1659,6 +1975,10 @@ fn evalComparable(ctx: *Ctx, cur: J, c: Comparable, depth: u32) Error!?J {
             else => null,
         },
         .count => |q| J{ .integer = @intCast((try runQuery(ctx, cur, q, std.math.maxInt(usize), depth)).n) },
+        .call => |cl| switch (try evalCall(ctx, cur, cl, depth)) {
+            .value => |v| v,
+            else => unreachable, // parseComparable refuses a call that is not ValueType
+        },
         .value => |q| blk: {
             const r = try runQuery(ctx, cur, q, 2, depth);
             break :blk if (r.n == 1) r.found else null;
@@ -2923,6 +3243,7 @@ test {
     _ = @import("query_test.zig");
     _ = @import("mutation_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("function_test.zig");
 }
 
 const sf_scale = df.decimal_scale;
