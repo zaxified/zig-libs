@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-12 · mutation 2026-12-12 (184/188, 4 eq) · src d8f6a0d2afa02e21
 
-**Hardening:** fuzz 2026-12-12 (200,000 seeds per harness, 20,000 for signed, ReleaseSafe, clean, MATRIX_JSON_FUZZ; every reach label hit) · ct n/a — no secret enters the module: the caller signs, and keys, signatures and documents are public
+**Hardening:** fuzz 2026-12-12 (200,000 seeds per harness, 20,000 for signed, ReleaseSafe, clean, MATRIX_JSON_FUZZ; every reach label hit) · ct n/a — no secret enters the module: the caller signs, and keys, signatures and documents are public · panic 2026-12-13 (every pub function read against hostile text, IDs, signatures and caller-built values: depth, exponent and digit counts, `@intCast`, base64 lengths and the signature entry points have no panic path; memory is the one limit: parse holds 27-93x the text, so the caller bounds the text and budgets the allocator)
 
 **Performance:** not measured
 
@@ -56,7 +56,7 @@ Signatures: ruma verifies with dalek's `verify`, this module with the stricter `
 
 ## Limits and refusals
 
-- Nesting: 127 by default for parsing and writing (serde_json's limit); the caller's `max_depth` bounds the recursion of both. The size of the text is the caller's to bound.
+- Nesting: 127 by default for parsing and writing (serde_json's limit); the caller's `max_depth` bounds the recursion of both. The size of the text is the caller's to bound, and the tree costs far more than the text: 27x for `[[],…]`, 56x for `[{"a":1},…]`, 93x for `[0,0,…]` (std's JSON tree; peak resident, measured 2026-12-13), so a peer's text also needs a memory budget on the allocator (`matrix-client` has one).
 - A signature covers a number's value, not its spelling (`1`, `1.0`): act on the parsed value, never on the received text.
 - Identifiers: 255 bytes with sigil and server; server name 255-byte host, 261 bytes in all.
 - Media IDs: `A-Z a-z 0-9 - _` only, so one placed in a request path cannot leave its segment.
