@@ -267,7 +267,7 @@ pub const Established = struct {
         if (content != .object) return error.Malformed;
         const mac = content.object.get("mac") orelse return error.Malformed;
         const list = content.object.get("keys") orelse return error.Malformed;
-        if (mac != .object or list != .string) return error.Malformed;
+        if (mac != .object) return error.Malformed;
 
         const names = try gpa.dupe([]const u8, mac.object.keys());
         defer gpa.free(names);

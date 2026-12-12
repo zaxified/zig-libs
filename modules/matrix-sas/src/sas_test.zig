@@ -51,7 +51,7 @@ test "both devices show the same string and accept each other's MACs" {
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const content = try pair.alice.macContent(arena.allocator(), &alice_flow, &.{ master_key, device_key });
-    var verified: [3]bool = undefined;
+    var verified: [3]bool = @splat(true);
     const unrelated: sas.Key = .{ .id = "ed25519:OTHER", .public = @splat(3) };
     try pair.bob.verifyMacContent(testing.allocator, &bob_flow, content, &.{ device_key, unrelated, master_key }, &verified);
     try testing.expectEqual([3]bool{ true, false, true }, verified);
@@ -159,6 +159,18 @@ test "verifyMacContent: a changed event verifies nothing" {
     try testing.expectError(error.NoKnownKey, pair.bob.verifyMacContent(testing.allocator, &bob_flow, empty, &known, &verified));
 }
 
+test "macContent keeps nothing of the caller's names" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var id = "ed25519:AAAAAAAAAA".*;
+    const content = try pair.alice.macContent(arena.allocator(), &alice_flow, &.{.{ .id = &id, .public = device_key.public }});
+    @memset(&id, 'x');
+    try testing.expectEqualStrings(device_key.id, content.object.get("mac").?.object.keys()[0]);
+}
+
 test "one key ID for two keys is refused on both sides" {
     var pair: Pair = undefined;
     try pair.init();
@@ -193,7 +205,10 @@ test "the starter's exchange needs the commitment to the key and the whole start
     try establish(&key, &text, start);
     try establish(&key, &text ++ "=", start);
     try testing.expectError(error.MismatchedCommitment, establish(&@splat(8), &text, start));
-    for ([_][]const u8{ "", "AAAA", text[0..42], &@as([43]u8, @splat('A')) }) |bad| {
+    var digest = matrix_json.signing.decodeBase64(32, &text).?;
+    digest[31] ^= 1;
+    const last_bit = matrix_json.signing.encodeBase64(32, &digest);
+    for ([_][]const u8{ "", "AAAA", text[0..42], &last_bit }) |bad| {
         try testing.expectError(error.MismatchedCommitment, establish(&key, bad, start));
     }
     try start.object.put(arena.allocator(), "transaction_id", .{ .string = "x" });

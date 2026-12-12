@@ -162,6 +162,7 @@ test "decode: every refusal by its own error" {
     }
     for (0..good) |len| try testing.expectError(if (len < 91) error.Truncated else error.SecretTooShort, Payload.decode(buf[0..len]));
     try testing.expectError(error.NotMatrix, Payload.decode("MATX"));
+    try testing.expectError(error.UnsupportedVersion, Payload.decode("MATRIX\x03"));
 }
 
 test "encode refuses what decode would" {
