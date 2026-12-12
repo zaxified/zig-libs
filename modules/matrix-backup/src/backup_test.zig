@@ -93,6 +93,11 @@ test "recovery key: every wrong character, length and prefix is refused" {
     try refused(sdk_text[1..]);
     try refused(sdk_text ++ "1");
     try refused("1" ++ sdk_text);
+    // Neighbours of the white space characters.
+    for ([_][]const u8{ "\x08", "\x0e", "\x1f", "!", "\xa0" }) |other| {
+        var buf: [sdk_text.len + 1]u8 = undefined;
+        try refused(try std.fmt.bufPrint(&buf, "{s}{s}", .{ sdk_text, other }));
+    }
     try refused(&repeat('1', 48));
 
     // The right parity over a wrong prefix, in either byte.
@@ -171,6 +176,14 @@ test "secret storage: what a description may and may not say" {
     try testing.expectError(error.Malformed, Key.unlock(try f.without(good, "algorithm"), word, .{}, &key));
     try testing.expectError(error.UnsupportedAlgorithm, Key.unlock(try f.with(good, "algorithm", .{ .string = "m.other" }), word, .{}, &key));
     try testing.expectError(error.Malformed, Key.unlock(.null, word, .{}, &key));
+    // The right recovery key does not make a broken description good.
+    var text: [recovery_key.text_length]u8 = undefined;
+    try testing.expectEqual(.confirmed, try Key.unlock(good, word, .{}, &key));
+    recovery_key.encode(&key.bytes, &text);
+    var unlimited = try f.with(good, "mac", .null);
+    unlimited = try f.with(unlimited, "passphrase", .null);
+    try testing.expectError(error.Malformed, Key.unlock(unlimited, &text, .{}, &key));
+    try testing.expectError(error.UnsupportedAlgorithm, Key.unlock(try f.with(good, "algorithm", .{ .string = "m.other" }), &text, .{ .max_iterations = 1 }, &key));
     try testing.expectError(error.Malformed, key.check(.null));
 
     const info = good.object.get("passphrase").?;
@@ -294,6 +307,7 @@ test "backup: matrix-sdk-crypto's stored room key is opened" {
 
     // The MAC is of the key alone: it catches a wrong key, not a changed ciphertext.
     try testing.expectError(error.DecryptionFailed, key.open(testing.allocator, try f.flipped(data, "mac", 63)));
+    try testing.expectError(error.DecryptionFailed, key.open(testing.allocator, try f.flipped(data, "mac", 0)));
     try testing.expectError(error.DecryptionFailed, key.open(testing.allocator, try f.flipped(data, "ephemeral", 8)));
     const changed = try key.open(testing.allocator, try f.flipped(data, "ciphertext", 0));
     testing.allocator.free(changed);
@@ -365,6 +379,9 @@ test "export: the file another client wrote" {
     try testing.expectError(error.AuthenticationFailed, key_export.open(gpa, "12345", sdk_export, .{}));
     const again = try key_export.open(gpa, "1234", "\r\n " ++ sdk_export ++ "\n\n", .{ .max_rounds = 1 });
     gpa.free(again);
+    // With the line ends of another system.
+    const other = try std.mem.replaceOwned(u8, f.arena.allocator(), sdk_export, "\n", " \t\r\n");
+    gpa.free(try key_export.open(gpa, "1234", other, .{}));
 }
 
 /// The text of an export with `raw` inside.
@@ -389,6 +406,7 @@ test "export: a new file, and every change to it refused" {
         var bytes: std.ArrayList(u8) = .empty;
         while (lines.next()) |line| {
             if (std.mem.startsWith(u8, line, "--")) break;
+            try testing.expect(line.len == 76 or std.mem.startsWith(u8, lines.rest(), "--"));
             try testing.expect(line.len > 0 and line.len <= 76);
             try bytes.appendSlice(a, line);
         } else return error.NoLastLine;

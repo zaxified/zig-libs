@@ -156,7 +156,6 @@ const Keys = struct {
     okm: [32 + 32 + 16]u8,
 
     fn derive(self: *Keys, secret: *const [32]u8, public: *const [32]u8) error{NonContributoryKey}!void {
-        @memset(&self.okm, 0);
         var shared = X25519.scalarmult(secret.*, public.*) catch return error.NonContributoryKey;
         defer std.crypto.secureZero(u8, &shared);
         var prk = HkdfSha256.extract("", &shared);
