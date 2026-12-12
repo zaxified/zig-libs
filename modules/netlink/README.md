@@ -137,11 +137,14 @@ const l = try nl.linkByName("eth0");                           // no full dump
 try nl.linkAdd(.{ .name = "vx0", .kind = "vxlan", .parent = a,
     .kind_data = .{ .vxlan = .{ .vni = 42, .port = 4789 } } }, .{});
 // l.info is .vxlan / .macvlan / .ipvlan / .vrf / .bond / .bridge / .gre / .iptun / .geneve
+//        / .ip6gre / .ip6tnl / .vti / .xfrm / .bareudp / .netkit / .can
 ```
 
 Kinds typed in `KindData`: veth, vlan, vxlan, macvlan/macvtap, ipvlan/ipvtap,
-vrf, bond, gre/gretap, ipip/sit, geneve; any other kind through
-`KindData.raw` (attributes as given). `Route.hops` keeps the first four hops
+vrf, bond, gre/gretap, ipip/sit, geneve, ip6gre/ip6gretap, ip6tnl, vti/vti6,
+xfrm, bareudp, netkit; ifb and vcan have no attributes (`.none`); "can" is read
+back (`Link.info.can`) but cannot be created (only hardware drivers make it);
+any other kind through `KindData.raw` (attributes as given). `Route.hops` keeps the first four hops
 inline and counts the rest in `hop_count` (`MultipathIterator` walks all of
 them from the raw bytes). `netlink.builders.route(...)` and its siblings build a
 request without sending it, for a caller with its own transport. Rules take

@@ -143,6 +143,85 @@ pub const IFLA_GENEVE = struct {
     pub const UDP_CSUM: u16 = 8;
 };
 
+/// `IFLA_GRE_*` beyond the IPv4 set, used by ip6gre/ip6gretap
+/// (linux/if_tunnel.h).
+pub const IFLA_GRE6 = struct {
+    pub const ENCAP_LIMIT: u16 = 11;
+    pub const FLOWINFO: u16 = 12;
+    pub const FLAGS: u16 = 13;
+    pub const FWMARK: u16 = 20;
+};
+
+/// `IFLA_IPTUN_*` beyond the IPv4 set, used by ip6tnl (linux/if_tunnel.h).
+pub const IFLA_IP6TNL = struct {
+    pub const ENCAP_LIMIT: u16 = 6;
+    pub const FLOWINFO: u16 = 7;
+    pub const FLAGS: u16 = 8;
+    pub const PROTO: u16 = 9;
+    pub const FWMARK: u16 = 20;
+};
+
+/// `IP6_TNL_F_*` (linux/ip6_tunnel.h): `IFLA_GRE_FLAGS` / `IFLA_IPTUN_FLAGS`
+/// of the IPv6 tunnels.
+pub const IP6_TNL_F = struct {
+    pub const IGN_ENCAP_LIMIT: u32 = 0x1;
+    pub const USE_ORIG_TCLASS: u32 = 0x2;
+    pub const USE_ORIG_FLOWLABEL: u32 = 0x4;
+    pub const MIP6_DEV: u32 = 0x8;
+    pub const RCV_DSCP_COPY: u32 = 0x10;
+    pub const USE_ORIG_FWMARK: u32 = 0x20;
+    pub const ALLOW_LOCAL_REMOTE: u32 = 0x40;
+};
+
+/// `IFLA_VTI_*` (linux/if_tunnel.h) — vti and vti6.
+pub const IFLA_VTI = struct {
+    pub const LINK: u16 = 1;
+    pub const IKEY: u16 = 2;
+    pub const OKEY: u16 = 3;
+    pub const LOCAL: u16 = 4;
+    pub const REMOTE: u16 = 5;
+    pub const FWMARK: u16 = 6;
+};
+
+/// `IFLA_XFRM_*` (linux/if_link.h).
+pub const IFLA_XFRM = struct {
+    pub const LINK: u16 = 1;
+    pub const IF_ID: u16 = 2;
+};
+
+/// `IFLA_BAREUDP_*` (linux/if_link.h).
+pub const IFLA_BAREUDP = struct {
+    pub const PORT: u16 = 1;
+    pub const ETHERTYPE: u16 = 2;
+    pub const SRCPORT_MIN: u16 = 3;
+    pub const MULTIPROTO_MODE: u16 = 4;
+};
+
+/// `IFLA_NETKIT_*` (linux/if_link.h).
+pub const IFLA_NETKIT = struct {
+    pub const PEER_INFO: u16 = 1;
+    pub const PRIMARY: u16 = 2;
+    pub const POLICY: u16 = 3;
+    pub const PEER_POLICY: u16 = 4;
+    pub const MODE: u16 = 5;
+    pub const SCRUB: u16 = 6;
+    pub const PEER_SCRUB: u16 = 7;
+    pub const HEADROOM: u16 = 8;
+    pub const TAILROOM: u16 = 9;
+};
+
+/// `IFLA_CAN_*` (linux/can/netlink.h).
+pub const IFLA_CAN = struct {
+    pub const BITTIMING: u16 = 1;
+    pub const CLOCK: u16 = 3;
+    pub const STATE: u16 = 4;
+    pub const CTRLMODE: u16 = 5;
+    pub const RESTART_MS: u16 = 6;
+    pub const BERR_COUNTER: u16 = 8;
+    pub const DATA_BITTIMING: u16 = 9;
+    pub const TERMINATION: u16 = 11;
+};
+
 /// `IFLA_BR_*` beyond the ones `bridge.IFLA_BR` already names.
 pub const IFLA_BR = struct {
     pub const HELLO_TIME: u16 = 2;
@@ -733,6 +812,209 @@ pub fn encodeGeneve(gpa: Allocator, list: *std.ArrayList(u8), g: Geneve) BuildEr
     try codec.nestEnd(list, d);
 }
 
+// ── link kinds, wave 18: IPv6 tunnels, vti, xfrm, bareudp, netkit ───────────
+
+fn check6(a: ?[]const u8) BuildError!void {
+    const x = a orelse return;
+    if (x.len != 16) return error.InvalidAddressLength;
+}
+
+/// tclass (8 bits) and flow label (20 bits) as the kernel's one `__be32`
+/// flowinfo word (`ip … tclass T flowlabel L`).
+fn flowinfo(tclass: ?u8, flowlabel: ?u20) ?u32 {
+    if (tclass == null and flowlabel == null) return null;
+    return (@as(u32, tclass orelse 0) << 20) | @as(u32, flowlabel orelse 0);
+}
+
+/// "ip6gre" and "ip6gretap": GRE over IPv6 (16-byte addresses). The lower
+/// device is `LinkAddSpec.parent`, sent as `IFLA_GRE_LINK`. A key sets the
+/// matching `GRE_KEY` flag, as `ip` does. Unset members are not sent, and the
+/// kernel's own default then applies. Measured on Linux 7.0: hop limit 0
+/// (taken from the route), **encapsulation limit 0** (an option with value 0
+/// is added to every packet), no flow label. `ip` sends `ttl` 64 and
+/// `encap_limit` 4 when not told otherwise; set them for that behaviour, or
+/// `flags = IP6_TNL_F.IGN_ENCAP_LIMIT` for `encaplimit none`.
+pub const Ip6Gre = struct {
+    local: ?[]const u8 = null,
+    remote: ?[]const u8 = null,
+    /// Hop limit.
+    ttl: ?u8 = null,
+    encap_limit: ?u8 = null,
+    tclass: ?u8 = null,
+    flowlabel: ?u20 = null,
+    ikey: ?u32 = null,
+    okey: ?u32 = null,
+    /// `IP6_TNL_F_*` (`IFLA_GRE_FLAGS`).
+    flags: ?u32 = null,
+    fwmark: ?u32 = null,
+};
+
+/// `IFLA_IPTUN_PROTO` of an ip6tnl device: what it carries (`ip … mode`).
+pub const Ip6tnlProto = enum(u8) {
+    any = 0,
+    /// "ipip6": IPv4 in IPv6.
+    ipip6 = 4,
+    /// "ip6ip6": IPv6 in IPv6.
+    ip6ip6 = 41,
+    /// "mplsip6".
+    mplsip6 = 137,
+};
+
+/// "ip6tnl": IPv4/IPv6/MPLS over IPv6. The lower device is
+/// `LinkAddSpec.parent`, sent as `IFLA_IPTUN_LINK`. Unset members are not
+/// sent: the kernel then uses `proto = any`, hop limit 0 and encapsulation
+/// limit 0 (measured on Linux 7.0; `ip` sends `ip6ip6`, 64 and 4).
+pub const Ip6tnl = struct {
+    proto: ?Ip6tnlProto = null,
+    local: ?[]const u8 = null,
+    remote: ?[]const u8 = null,
+    ttl: ?u8 = null,
+    encap_limit: ?u8 = null,
+    tclass: ?u8 = null,
+    flowlabel: ?u20 = null,
+    /// `IP6_TNL_F_*` (`IFLA_IPTUN_FLAGS`).
+    flags: ?u32 = null,
+    fwmark: ?u32 = null,
+};
+
+/// "vti" (IPv4 addresses) and "vti6" (IPv6 addresses): the IPsec virtual
+/// tunnel interface. Keys are the `ip … key K` / `ikey` / `okey` values. The
+/// lower device is `LinkAddSpec.parent`, sent as `IFLA_VTI_LINK`.
+pub const Vti = struct {
+    local: ?[]const u8 = null,
+    remote: ?[]const u8 = null,
+    ikey: ?u32 = null,
+    okey: ?u32 = null,
+    fwmark: ?u32 = null,
+};
+
+/// "xfrm": an XFRM interface (`ip link add … type xfrm dev D if_id N`). The
+/// lower device is required: `LinkAddSpec.parent`, sent as `IFLA_XFRM_LINK`.
+pub const Xfrm = struct {
+    if_id: u32,
+};
+
+/// "bareudp": UDP tunnel carrying a bare L3 payload (MPLS, IP). The kernel
+/// requires both `port` and `ethertype`.
+pub const Bareudp = struct {
+    /// UDP destination port, host order.
+    port: u16,
+    /// Payload EtherType, host order (0x8847 MPLS unicast, 0x0800 IPv4).
+    ethertype: u16,
+    /// Lowest source port the device picks from.
+    srcport_min: ?u16 = null,
+    /// Also carry the sibling protocol (IPv4+IPv6, MPLS uc+mc).
+    multiproto: bool = false,
+};
+
+pub const NetkitMode = enum(u32) { l2 = 0, l3 = 1 };
+
+/// What a netkit device does with a packet when no BPF program decides:
+/// `NETKIT_PASS` / `NETKIT_DROP`.
+pub const NetkitPolicy = enum(u32) { forward = 0, blackhole = 2 };
+
+pub const NetkitScrub = enum(u32) { none = 0, default = 1 };
+
+/// "netkit": a BPF-programmable device pair (`ip link add … type netkit
+/// [mode l2|l3] [peer name N]`). Both ends are created by the one request.
+pub const Netkit = struct {
+    /// Name of the peer device (1..15 characters); null lets the kernel pick.
+    peer: ?[]const u8 = null,
+    mode: ?NetkitMode = null,
+    policy: ?NetkitPolicy = null,
+    peer_policy: ?NetkitPolicy = null,
+    scrub: ?NetkitScrub = null,
+    peer_scrub: ?NetkitScrub = null,
+    headroom: ?u16 = null,
+    tailroom: ?u16 = null,
+};
+
+pub fn encodeIp6Gre(gpa: Allocator, list: *std.ArrayList(u8), g: Ip6Gre, link: ?u32) BuildError!void {
+    try check6(g.local);
+    try check6(g.remote);
+    const d = try dataBegin(gpa, list);
+    if (link) |l| try codec.appendAttrU32(gpa, list, IFLA_GRE.LINK, l);
+    if (g.ikey != null) try codec.appendAttrBe16(gpa, list, IFLA_GRE.IFLAGS, GRE_KEY);
+    if (g.okey != null) try codec.appendAttrBe16(gpa, list, IFLA_GRE.OFLAGS, GRE_KEY);
+    if (g.ikey) |k| try codec.appendAttrBe32(gpa, list, IFLA_GRE.IKEY, k);
+    if (g.okey) |k| try codec.appendAttrBe32(gpa, list, IFLA_GRE.OKEY, k);
+    if (g.local) |a| try put(gpa, list, IFLA_GRE.LOCAL, a);
+    if (g.remote) |a| try put(gpa, list, IFLA_GRE.REMOTE, a);
+    if (g.ttl) |v| try codec.appendAttrU8(gpa, list, IFLA_GRE.TTL, v);
+    if (g.encap_limit) |v| try codec.appendAttrU8(gpa, list, IFLA_GRE6.ENCAP_LIMIT, v);
+    if (flowinfo(g.tclass, g.flowlabel)) |v| try codec.appendAttrBe32(gpa, list, IFLA_GRE6.FLOWINFO, v);
+    if (g.flags) |v| try codec.appendAttrU32(gpa, list, IFLA_GRE6.FLAGS, v);
+    if (g.fwmark) |v| try codec.appendAttrU32(gpa, list, IFLA_GRE6.FWMARK, v);
+    try codec.nestEnd(list, d);
+}
+
+pub fn encodeIp6tnl(gpa: Allocator, list: *std.ArrayList(u8), t: Ip6tnl, link: ?u32) BuildError!void {
+    try check6(t.local);
+    try check6(t.remote);
+    const d = try dataBegin(gpa, list);
+    if (link) |l| try codec.appendAttrU32(gpa, list, IFLA_IPTUN.LINK, l);
+    if (t.proto) |p| try codec.appendAttrU8(gpa, list, IFLA_IP6TNL.PROTO, @backingInt(p));
+    if (t.local) |a| try put(gpa, list, IFLA_IPTUN.LOCAL, a);
+    if (t.remote) |a| try put(gpa, list, IFLA_IPTUN.REMOTE, a);
+    if (t.ttl) |v| try codec.appendAttrU8(gpa, list, IFLA_IPTUN.TTL, v);
+    if (t.encap_limit) |v| try codec.appendAttrU8(gpa, list, IFLA_IP6TNL.ENCAP_LIMIT, v);
+    if (flowinfo(t.tclass, t.flowlabel)) |v| try codec.appendAttrBe32(gpa, list, IFLA_IP6TNL.FLOWINFO, v);
+    if (t.flags) |v| try codec.appendAttrU32(gpa, list, IFLA_IP6TNL.FLAGS, v);
+    if (t.fwmark) |v| try codec.appendAttrU32(gpa, list, IFLA_IP6TNL.FWMARK, v);
+    try codec.nestEnd(list, d);
+}
+
+pub fn encodeVti(gpa: Allocator, list: *std.ArrayList(u8), v: Vti, link: ?u32) BuildError!void {
+    _ = try merge(try merge(null, v.local), v.remote);
+    const d = try dataBegin(gpa, list);
+    if (link) |l| try codec.appendAttrU32(gpa, list, IFLA_VTI.LINK, l);
+    if (v.ikey) |k| try codec.appendAttrBe32(gpa, list, IFLA_VTI.IKEY, k);
+    if (v.okey) |k| try codec.appendAttrBe32(gpa, list, IFLA_VTI.OKEY, k);
+    if (v.local) |a| try put(gpa, list, IFLA_VTI.LOCAL, a);
+    if (v.remote) |a| try put(gpa, list, IFLA_VTI.REMOTE, a);
+    if (v.fwmark) |m| try codec.appendAttrU32(gpa, list, IFLA_VTI.FWMARK, m);
+    try codec.nestEnd(list, d);
+}
+
+pub fn encodeXfrm(gpa: Allocator, list: *std.ArrayList(u8), x: Xfrm, link: ?u32) BuildError!void {
+    const d = try dataBegin(gpa, list);
+    try codec.appendAttrU32(gpa, list, IFLA_XFRM.IF_ID, x.if_id);
+    if (link) |l| try codec.appendAttrU32(gpa, list, IFLA_XFRM.LINK, l);
+    try codec.nestEnd(list, d);
+}
+
+pub fn encodeBareudp(gpa: Allocator, list: *std.ArrayList(u8), b: Bareudp) BuildError!void {
+    if (b.port == 0 or b.ethertype == 0) return error.InvalidKindData;
+    const d = try dataBegin(gpa, list);
+    try codec.appendAttrBe16(gpa, list, IFLA_BAREUDP.PORT, b.port);
+    try codec.appendAttrBe16(gpa, list, IFLA_BAREUDP.ETHERTYPE, b.ethertype);
+    if (b.srcport_min) |p| try codec.appendAttrU16(gpa, list, IFLA_BAREUDP.SRCPORT_MIN, p);
+    if (b.multiproto) try put(gpa, list, IFLA_BAREUDP.MULTIPROTO_MODE, &.{});
+    try codec.nestEnd(list, d);
+}
+
+/// `peer` is the `ifinfomsg` + `IFLA_IFNAME` body of `IFLA_NETKIT_PEER_INFO`,
+/// the same shape as veth's `VETH_INFO_PEER`.
+pub fn encodeNetkit(gpa: Allocator, list: *std.ArrayList(u8), n: Netkit) BuildError!void {
+    if (n.peer) |p| if (p.len == 0 or p.len > 15) return error.InvalidName;
+    const d = try dataBegin(gpa, list);
+    if (n.mode) |m| try codec.appendAttrU32(gpa, list, IFLA_NETKIT.MODE, @backingInt(m));
+    if (n.peer) |p| {
+        const peer = try codec.nestBegin(gpa, list, IFLA_NETKIT.PEER_INFO);
+        const zero: [16]u8 = @splat(0); // struct ifinfomsg, all zero
+        try codec.appendPadded(gpa, list, &zero);
+        try codec.appendAttrString(gpa, list, root.IFLA_IFNAME, p);
+        try codec.nestEnd(list, peer);
+    }
+    if (n.policy) |v| try codec.appendAttrU32(gpa, list, IFLA_NETKIT.POLICY, @backingInt(v));
+    if (n.peer_policy) |v| try codec.appendAttrU32(gpa, list, IFLA_NETKIT.PEER_POLICY, @backingInt(v));
+    if (n.scrub) |v| try codec.appendAttrU32(gpa, list, IFLA_NETKIT.SCRUB, @backingInt(v));
+    if (n.peer_scrub) |v| try codec.appendAttrU32(gpa, list, IFLA_NETKIT.PEER_SCRUB, @backingInt(v));
+    if (n.headroom) |v| try codec.appendAttrU16(gpa, list, IFLA_NETKIT.HEADROOM, v);
+    if (n.tailroom) |v| try codec.appendAttrU16(gpa, list, IFLA_NETKIT.TAILROOM, v);
+    try codec.nestEnd(list, d);
+}
+
 pub fn encodeRaw(gpa: Allocator, list: *std.ArrayList(u8), attrs: []const RawAttr) BuildError!void {
     if (attrs.len > max_raw_attrs) return error.TooManyAttrs;
     if (attrs.len == 0) return;
@@ -832,6 +1114,123 @@ pub const GeneveInfo = struct {
     udp_csum: bool = false,
 };
 
+pub const Ip6GreInfo = struct {
+    link: u32 = 0,
+    local: IpAddr = .{},
+    remote: IpAddr = .{},
+    ttl: u8 = 0,
+    encap_limit: u8 = 0,
+    tclass: u8 = 0,
+    flowlabel: u20 = 0,
+    /// Host order; valid when the `GRE_KEY` bit is in `iflags`/`oflags`.
+    ikey: u32 = 0,
+    okey: u32 = 0,
+    iflags: u16 = 0,
+    oflags: u16 = 0,
+    flags: u32 = 0,
+    fwmark: u32 = 0,
+};
+
+pub const Ip6tnlInfo = struct {
+    link: u32 = 0,
+    /// `IFLA_IPTUN_PROTO` as the kernel sent it (see `Ip6tnlProto`).
+    proto: u8 = 0,
+    local: IpAddr = .{},
+    remote: IpAddr = .{},
+    ttl: u8 = 0,
+    encap_limit: u8 = 0,
+    tclass: u8 = 0,
+    flowlabel: u20 = 0,
+    flags: u32 = 0,
+    fwmark: u32 = 0,
+};
+
+/// vti and vti6. Keys in host order.
+pub const VtiInfo = struct {
+    link: u32 = 0,
+    local: IpAddr = .{},
+    remote: IpAddr = .{},
+    ikey: u32 = 0,
+    okey: u32 = 0,
+    fwmark: u32 = 0,
+};
+
+pub const XfrmInfo = struct {
+    link: u32 = 0,
+    if_id: u32 = 0,
+};
+
+pub const BareudpInfo = struct {
+    port: u16 = 0,
+    ethertype: u16 = 0,
+    srcport_min: u16 = 0,
+    multiproto: bool = false,
+};
+
+/// The raw numbers are kept (`NetkitMode`, `NetkitPolicy`, `NetkitScrub`
+/// values); an unknown one is not an error.
+pub const NetkitInfo = struct {
+    mode: u32 = 0,
+    /// `IFLA_NETKIT_PRIMARY`: this end is the primary one.
+    primary: bool = false,
+    policy: u32 = 0,
+    peer_policy: u32 = 0,
+    scrub: u32 = 0,
+    peer_scrub: u32 = 0,
+    headroom: u16 = 0,
+    tailroom: u16 = 0,
+};
+
+/// `struct can_bittiming` (linux/can/netlink.h), 8 × u32.
+pub const CanBitTiming = struct {
+    bitrate: u32 = 0,
+    sample_point: u32 = 0,
+    tq: u32 = 0,
+    prop_seg: u32 = 0,
+    phase_seg1: u32 = 0,
+    phase_seg2: u32 = 0,
+    sjw: u32 = 0,
+    brp: u32 = 0,
+
+    pub const wire_len = 32;
+
+    fn parse(data: []const u8) codec.Error!CanBitTiming {
+        if (data.len != wire_len) return error.BadLength;
+        var f: [8]u32 = undefined;
+        for (&f, 0..) |*x, i| x.* = std.mem.readInt(u32, data[i * 4 ..][0..4], native_endian);
+        return .{
+            .bitrate = f[0],
+            .sample_point = f[1],
+            .tq = f[2],
+            .prop_seg = f[3],
+            .phase_seg1 = f[4],
+            .phase_seg2 = f[5],
+            .sjw = f[6],
+            .brp = f[7],
+        };
+    }
+};
+
+/// A CAN device's `IFLA_INFO_DATA` (kind "can"; "vcan" has none). Read side
+/// only: the kernel creates "can" devices through hardware drivers, never
+/// through `RTM_NEWLINK`.
+pub const CanInfo = struct {
+    bittiming: CanBitTiming = .{},
+    data_bittiming: CanBitTiming = .{},
+    /// `IFLA_CAN_CTRLMODE`: `mask` of the supported/changed bits and `flags`.
+    ctrlmode_mask: u32 = 0,
+    ctrlmode_flags: u32 = 0,
+    restart_ms: u32 = 0,
+    /// `can_state` (0 error-active … 5 sleeping).
+    state: u32 = 0,
+    /// Clock frequency, Hz.
+    clock: u32 = 0,
+    txerr: u16 = 0,
+    rxerr: u16 = 0,
+    /// Bus termination, ohms (0 = off).
+    termination: u16 = 0,
+};
+
 /// A link's decoded `IFLA_INFO_DATA`, selected by its `IFLA_INFO_KIND`
 /// ("vlan" keeps its own `Link.vlan_id`/`vlan_protocol`; veth has no data).
 pub const KindInfo = union(enum) {
@@ -845,6 +1244,13 @@ pub const KindInfo = union(enum) {
     gre: GreInfo,
     iptun: IptunInfo,
     geneve: GeneveInfo,
+    ip6gre: Ip6GreInfo,
+    ip6tnl: Ip6tnlInfo,
+    vti: VtiInfo,
+    xfrm: XfrmInfo,
+    bareudp: BareudpInfo,
+    netkit: NetkitInfo,
+    can: CanInfo,
 };
 
 fn eql(a: []const u8, b: []const u8) bool {
@@ -973,6 +1379,120 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
             else => {},
         };
         return .{ .geneve = v };
+    }
+    if (eql(kind, "ip6gre") or eql(kind, "ip6gretap")) {
+        var v: Ip6GreInfo = .{};
+        while (try it.next()) |a| switch (a.type) {
+            IFLA_GRE.LINK => v.link = try a.asU32(),
+            IFLA_GRE.IFLAGS => v.iflags = try a.asBe16(),
+            IFLA_GRE.OFLAGS => v.oflags = try a.asBe16(),
+            IFLA_GRE.IKEY => v.ikey = try a.asBe32(),
+            IFLA_GRE.OKEY => v.okey = try a.asBe32(),
+            IFLA_GRE.LOCAL => v.local = IpAddr.fromAttr(a.data),
+            IFLA_GRE.REMOTE => v.remote = IpAddr.fromAttr(a.data),
+            IFLA_GRE.TTL => v.ttl = try a.asU8(),
+            IFLA_GRE6.ENCAP_LIMIT => v.encap_limit = try a.asU8(),
+            IFLA_GRE6.FLOWINFO => {
+                const w = try a.asBe32();
+                v.tclass = @truncate(w >> 20);
+                v.flowlabel = @truncate(w);
+            },
+            IFLA_GRE6.FLAGS => v.flags = try a.asU32(),
+            IFLA_GRE6.FWMARK => v.fwmark = try a.asU32(),
+            else => {},
+        };
+        return .{ .ip6gre = v };
+    }
+    if (eql(kind, "ip6tnl")) {
+        var v: Ip6tnlInfo = .{};
+        while (try it.next()) |a| switch (a.type) {
+            IFLA_IPTUN.LINK => v.link = try a.asU32(),
+            IFLA_IPTUN.LOCAL => v.local = IpAddr.fromAttr(a.data),
+            IFLA_IPTUN.REMOTE => v.remote = IpAddr.fromAttr(a.data),
+            IFLA_IPTUN.TTL => v.ttl = try a.asU8(),
+            IFLA_IP6TNL.ENCAP_LIMIT => v.encap_limit = try a.asU8(),
+            IFLA_IP6TNL.FLOWINFO => {
+                const w = try a.asBe32();
+                v.tclass = @truncate(w >> 20);
+                v.flowlabel = @truncate(w);
+            },
+            IFLA_IP6TNL.FLAGS => v.flags = try a.asU32(),
+            IFLA_IP6TNL.PROTO => v.proto = try a.asU8(),
+            IFLA_IP6TNL.FWMARK => v.fwmark = try a.asU32(),
+            else => {},
+        };
+        return .{ .ip6tnl = v };
+    }
+    if (eql(kind, "vti") or eql(kind, "vti6")) {
+        var v: VtiInfo = .{};
+        while (try it.next()) |a| switch (a.type) {
+            IFLA_VTI.LINK => v.link = try a.asU32(),
+            IFLA_VTI.IKEY => v.ikey = try a.asBe32(),
+            IFLA_VTI.OKEY => v.okey = try a.asBe32(),
+            IFLA_VTI.LOCAL => v.local = IpAddr.fromAttr(a.data),
+            IFLA_VTI.REMOTE => v.remote = IpAddr.fromAttr(a.data),
+            IFLA_VTI.FWMARK => v.fwmark = try a.asU32(),
+            else => {},
+        };
+        return .{ .vti = v };
+    }
+    if (eql(kind, "xfrm")) {
+        var v: XfrmInfo = .{};
+        while (try it.next()) |a| switch (a.type) {
+            IFLA_XFRM.LINK => v.link = try a.asU32(),
+            IFLA_XFRM.IF_ID => v.if_id = try a.asU32(),
+            else => {},
+        };
+        return .{ .xfrm = v };
+    }
+    if (eql(kind, "bareudp")) {
+        var v: BareudpInfo = .{};
+        while (try it.next()) |a| switch (a.type) {
+            IFLA_BAREUDP.PORT => v.port = try a.asBe16(),
+            IFLA_BAREUDP.ETHERTYPE => v.ethertype = try a.asBe16(),
+            IFLA_BAREUDP.SRCPORT_MIN => v.srcport_min = try a.asU16(),
+            IFLA_BAREUDP.MULTIPROTO_MODE => v.multiproto = true,
+            else => {},
+        };
+        return .{ .bareudp = v };
+    }
+    if (eql(kind, "netkit")) {
+        var v: NetkitInfo = .{};
+        while (try it.next()) |a| switch (a.type) {
+            IFLA_NETKIT.PRIMARY => v.primary = try readBool(a),
+            IFLA_NETKIT.POLICY => v.policy = try a.asU32(),
+            IFLA_NETKIT.PEER_POLICY => v.peer_policy = try a.asU32(),
+            IFLA_NETKIT.MODE => v.mode = try a.asU32(),
+            IFLA_NETKIT.SCRUB => v.scrub = try a.asU32(),
+            IFLA_NETKIT.PEER_SCRUB => v.peer_scrub = try a.asU32(),
+            IFLA_NETKIT.HEADROOM => v.headroom = try a.asU16(),
+            IFLA_NETKIT.TAILROOM => v.tailroom = try a.asU16(),
+            else => {},
+        };
+        return .{ .netkit = v };
+    }
+    if (eql(kind, "can")) {
+        var v: CanInfo = .{};
+        while (try it.next()) |a| switch (a.type) {
+            IFLA_CAN.BITTIMING => v.bittiming = try CanBitTiming.parse(a.data),
+            IFLA_CAN.DATA_BITTIMING => v.data_bittiming = try CanBitTiming.parse(a.data),
+            IFLA_CAN.CTRLMODE => {
+                if (a.data.len != 8) return error.BadLength;
+                v.ctrlmode_mask = std.mem.readInt(u32, a.data[0..4], native_endian);
+                v.ctrlmode_flags = std.mem.readInt(u32, a.data[4..8], native_endian);
+            },
+            IFLA_CAN.RESTART_MS => v.restart_ms = try a.asU32(),
+            IFLA_CAN.STATE => v.state = try a.asU32(),
+            IFLA_CAN.CLOCK => v.clock = try a.asU32(),
+            IFLA_CAN.BERR_COUNTER => {
+                if (a.data.len != 4) return error.BadLength;
+                v.txerr = std.mem.readInt(u16, a.data[0..2], native_endian);
+                v.rxerr = std.mem.readInt(u16, a.data[2..4], native_endian);
+            },
+            IFLA_CAN.TERMINATION => v.termination = try a.asU16(),
+            else => {},
+        };
+        return .{ .can = v };
     }
     return .none;
 }

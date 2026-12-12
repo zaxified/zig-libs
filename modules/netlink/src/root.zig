@@ -555,7 +555,8 @@ pub const Link = struct {
     /// other end lives in another namespace); null when absent.
     link_netnsid: ?i32 = null,
     /// The decoded `IFLA_INFO_DATA` of vxlan, macvlan/macvtap, ipvlan/ipvtap,
-    /// vrf, bond, bridge, gre/gretap, ipip/sit and geneve links; `.none`
+    /// vrf, bond, bridge, gre/gretap, ipip/sit, geneve, ip6gre/ip6gretap,
+    /// ip6tnl, vti/vti6, xfrm, bareudp, netkit and can links; `.none`
     /// for other kinds (a "vlan" keeps `vlan_id`/`vlan_protocol`).
     info: ext.KindInfo = .none,
 
@@ -1414,9 +1415,21 @@ pub const KindData = union(enum) {
     iptun: ext.Iptun,
     /// `type geneve`.
     geneve: ext.Geneve,
+    /// `type ip6gre` / `ip6gretap` over IPv6.
+    ip6gre: ext.Ip6Gre,
+    /// `type ip6tnl`.
+    ip6tnl: ext.Ip6tnl,
+    /// `type vti` (IPv4 addresses) / `vti6` (IPv6 addresses).
+    vti: ext.Vti,
+    /// `type xfrm dev D if_id N`; needs `parent`.
+    xfrm: ext.Xfrm,
+    /// `type bareudp`.
+    bareudp: ext.Bareudp,
+    /// `type netkit`: both ends are created by the one request.
+    netkit: ext.Netkit,
     /// Any other kind: the attributes of its `IFLA_INFO_DATA`, sent as given
-    /// (the escape hatch for kinds this module does not type: bareudp, ifb,
-    /// ip6gre, ip6tnl, vti, xfrm, netkit, …). `kind` is free.
+    /// (the escape hatch for kinds this module does not type: erspan, fou
+    /// tunnels, …). `kind` is free. "ifb" and "vcan" have no data: `.none`.
     raw: []const ext.RawAttr,
 
     fn accepts(d: KindData, kind: []const u8) bool {
@@ -1433,6 +1446,12 @@ pub const KindData = union(enum) {
             .gre => eq(u8, kind, "gre") or eq(u8, kind, "gretap"),
             .iptun => eq(u8, kind, "ipip") or eq(u8, kind, "sit"),
             .geneve => eq(u8, kind, "geneve"),
+            .ip6gre => eq(u8, kind, "ip6gre") or eq(u8, kind, "ip6gretap"),
+            .ip6tnl => eq(u8, kind, "ip6tnl"),
+            .vti => eq(u8, kind, "vti") or eq(u8, kind, "vti6"),
+            .xfrm => eq(u8, kind, "xfrm"),
+            .bareudp => eq(u8, kind, "bareudp"),
+            .netkit => eq(u8, kind, "netkit"),
         };
     }
 
@@ -1440,7 +1459,7 @@ pub const KindData = union(enum) {
     /// the top-level `IFLA_LINK`.
     fn parentInData(d: KindData) bool {
         return switch (d) {
-            .vxlan, .gre, .iptun => true,
+            .vxlan, .gre, .iptun, .ip6gre, .ip6tnl, .vti, .xfrm => true,
             else => false,
         };
     }
@@ -1872,6 +1891,8 @@ fn buildLinkAddRequest(
     if (!spec.kind_data.accepts(spec.kind)) return error.KindDataMismatch;
     switch (spec.kind_data) {
         .none, .vxlan, .vrf, .bond, .gre, .iptun, .geneve, .raw => {},
+        .ip6gre, .ip6tnl, .vti, .bareudp, .netkit => {},
+        .xfrm => if (spec.parent == null) return error.ParentRequired,
         .macvlan, .ipvlan => if (spec.parent == null) return error.ParentRequired,
         .veth => |v| try checkName(v.peer),
         .vlan => |v| {
@@ -1923,6 +1944,12 @@ fn buildLinkAddRequest(
         .gre => |v| try ext.encodeGre(gpa, &list, v, spec.parent),
         .iptun => |v| try ext.encodeIptun(gpa, &list, v, spec.parent),
         .geneve => |v| try ext.encodeGeneve(gpa, &list, v),
+        .ip6gre => |v| try ext.encodeIp6Gre(gpa, &list, v, spec.parent),
+        .ip6tnl => |v| try ext.encodeIp6tnl(gpa, &list, v, spec.parent),
+        .vti => |v| try ext.encodeVti(gpa, &list, v, spec.parent),
+        .xfrm => |v| try ext.encodeXfrm(gpa, &list, v, spec.parent),
+        .bareudp => |v| try ext.encodeBareudp(gpa, &list, v),
+        .netkit => |v| try ext.encodeNetkit(gpa, &list, v),
         .raw => |v| try ext.encodeRaw(gpa, &list, v),
     }
     try codec.nestEnd(&list, nest);
@@ -7040,9 +7067,38 @@ test "linkAdd: vxlan keeps its lower device in its own data, macvlan at the top 
     const gn = try linkRoundTrip(.{ .name = "gn0", .kind = "geneve", .kind_data = .{ .geneve = .{ .vni = 3 } } });
     try testing.expectEqual(@as(u32, 3), gn.info.geneve.vni);
     // The raw escape hatch: a kind this module has no type for.
-    const raw = try linkRoundTrip(.{ .name = "x0", .kind = "bareudp", .kind_data = .{ .raw = &.{.{ .attr_type = 1, .data = &.{ 0x12, 0xb5 } }} } });
-    try testing.expectEqualStrings("bareudp", raw.kind());
+    const raw = try linkRoundTrip(.{ .name = "x0", .kind = "ip6erspan", .kind_data = .{ .raw = &.{.{ .attr_type = 1, .data = &.{ 0x12, 0xb5 } }} } });
+    try testing.expectEqualStrings("ip6erspan", raw.kind());
     try testing.expectEqual(KindInfo.none, raw.info);
+}
+
+test "linkAdd: wave 18 kinds check their kind and their lower device" {
+    const gpa = testing.allocator;
+    const f = (Create{}).flags();
+    try testing.expectError(error.KindDataMismatch, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "gre", .kind_data = .{ .ip6gre = .{} } }));
+    try testing.expectError(error.KindDataMismatch, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "ip6tnl", .kind_data = .{ .vti = .{} } }));
+    try testing.expectError(error.KindDataMismatch, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "netkit", .kind_data = .{ .bareudp = .{ .port = 1, .ethertype = 2 } } }));
+    try testing.expectError(error.ParentRequired, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "xfrm", .kind_data = .{ .xfrm = .{ .if_id = 1 } } }));
+
+    // The lower device travels in the data, never as a top-level IFLA_LINK.
+    const g = try linkRoundTrip(.{ .name = "g6", .kind = "ip6gre", .parent = 9, .kind_data = .{ .ip6gre = .{ .ttl = 3 } } });
+    try testing.expectEqual(@as(u32, 0), g.parent);
+    try testing.expectEqual(@as(u32, 9), g.info.ip6gre.link);
+    const t = try linkRoundTrip(.{ .name = "t6", .kind = "ip6tnl", .parent = 8, .kind_data = .{ .ip6tnl = .{ .proto = .ipip6 } } });
+    try testing.expectEqual(@as(u32, 8), t.info.ip6tnl.link);
+    try testing.expectEqual(@as(u8, 4), t.info.ip6tnl.proto);
+    const v = try linkRoundTrip(.{ .name = "v6", .kind = "vti6", .parent = 7, .kind_data = .{ .vti = .{ .ikey = 1 } } });
+    try testing.expectEqual(@as(u32, 7), v.info.vti.link);
+    try testing.expectEqual(@as(u32, 0), v.parent);
+    const x = try linkRoundTrip(.{ .name = "x0", .kind = "xfrm", .parent = 6, .kind_data = .{ .xfrm = .{ .if_id = 5 } } });
+    try testing.expectEqual(@as(u32, 0), x.parent);
+    try testing.expectEqual(@as(u32, 6), x.info.xfrm.link);
+    const n = try linkRoundTrip(.{ .name = "n0", .kind = "netkit", .kind_data = .{ .netkit = .{ .mode = .l2, .headroom = 4 } } });
+    try testing.expectEqual(@as(u16, 4), n.info.netkit.headroom);
+    // ifb / vcan: no data at all.
+    const ifb = try linkRoundTrip(.{ .name = "ifb0", .kind = "ifb" });
+    try testing.expectEqualStrings("ifb", ifb.kind());
+    try testing.expectEqual(KindInfo.none, ifb.info);
 }
 
 test "linkAdd: kind data must match the kind, lower-device kinds need a parent" {
@@ -7690,6 +7746,86 @@ fn netnsParityOn(nl: *Socket) !void {
         const l = (try findLink(nl, "g2gn")) orelse return error.TestGeneveMissing;
         if (l.info != .geneve or l.info.geneve.vni != 9 or l.info.geneve.port != 6081) return error.TestGeneve;
         made += 1;
+    }
+    // Wave 18 kinds: created in the namespace, read back by the kernel's own
+    // answer; each skipped alone when the driver is missing.
+    {
+        const a6: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        const b6: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+        var made18: u32 = 0;
+        if (try tryLinkAdd(nl, .{
+            .name = "g3gre6",
+            .kind = "ip6gretap",
+            .kind_data = .{ .ip6gre = .{ .local = &a6, .remote = &b6, .ttl = 9, .ikey = 5, .okey = 6, .encap_limit = 7, .tclass = 0x10, .flowlabel = 0x1234 } },
+        })) {
+            const l = (try findLink(nl, "g3gre6")) orelse return error.TestIp6greMissing;
+            if (l.info != .ip6gre) return error.TestIp6greInfo;
+            const g = l.info.ip6gre;
+            if (g.ttl != 9 or g.encap_limit != 7 or g.tclass != 0x10 or g.flowlabel != 0x1234) return error.TestIp6gre;
+            if (g.ikey != 5 or g.okey != 6 or g.iflags & ext.GRE_KEY == 0) return error.TestIp6greKeys;
+            if (!std.mem.eql(u8, g.local.bytes(), &a6) or !std.mem.eql(u8, g.remote.bytes(), &b6)) return error.TestIp6greAddr;
+            made18 += 1;
+        }
+        if (try tryLinkAdd(nl, .{ .name = "g3gre6a", .kind = "ip6gre", .parent = d0.index, .kind_data = .{ .ip6gre = .{ .local = &a6, .remote = &b6 } } })) {
+            const l = (try findLink(nl, "g3gre6a")) orelse return error.TestIp6greMissing;
+            if (l.info != .ip6gre or l.info.ip6gre.link != d0.index) return error.TestIp6greLink;
+            made18 += 1;
+        }
+        if (try tryLinkAdd(nl, .{
+            .name = "g3tnl6",
+            .kind = "ip6tnl",
+            .kind_data = .{ .ip6tnl = .{ .proto = .ip6ip6, .local = &a6, .remote = &b6, .ttl = 9, .encap_limit = 7, .tclass = 0x10, .flowlabel = 0x1234 } },
+        })) {
+            const l = (try findLink(nl, "g3tnl6")) orelse return error.TestIp6tnlMissing;
+            if (l.info != .ip6tnl) return error.TestIp6tnlInfo;
+            const t = l.info.ip6tnl;
+            if (t.proto != 41 or t.ttl != 9 or t.encap_limit != 7 or t.tclass != 0x10 or t.flowlabel != 0x1234) return error.TestIp6tnl;
+            if (!std.mem.eql(u8, t.remote.bytes(), &b6)) return error.TestIp6tnlRemote;
+            made18 += 1;
+        }
+        if (try tryLinkAdd(nl, .{ .name = "g3vti", .kind = "vti", .kind_data = .{ .vti = .{ .local = &.{ 10, 30, 0, 1 }, .remote = &.{ 10, 30, 0, 2 }, .ikey = 5, .okey = 6 } } })) {
+            const l = (try findLink(nl, "g3vti")) orelse return error.TestVtiMissing;
+            if (l.info != .vti or l.info.vti.ikey != 5 or l.info.vti.okey != 6) return error.TestVti;
+            if (!std.mem.eql(u8, l.info.vti.remote.bytes(), &.{ 10, 30, 0, 2 })) return error.TestVtiRemote;
+            made18 += 1;
+        }
+        if (try tryLinkAdd(nl, .{ .name = "g3vti6", .kind = "vti6", .kind_data = .{ .vti = .{ .local = &a6, .remote = &b6, .ikey = 7, .okey = 8 } } })) {
+            const l = (try findLink(nl, "g3vti6")) orelse return error.TestVti6Missing;
+            if (l.info != .vti or l.info.vti.ikey != 7 or l.info.vti.okey != 8 or l.info.vti.remote.len != 16) return error.TestVti6;
+            made18 += 1;
+        }
+        if (try tryLinkAdd(nl, .{ .name = "g3xfrm", .kind = "xfrm", .parent = d0.index, .kind_data = .{ .xfrm = .{ .if_id = 77 } } })) {
+            const l = (try findLink(nl, "g3xfrm")) orelse return error.TestXfrmMissing;
+            if (l.info != .xfrm or l.info.xfrm.if_id != 77 or l.info.xfrm.link != d0.index) return error.TestXfrm;
+            made18 += 1;
+        }
+        if (try tryLinkAdd(nl, .{ .name = "g3bu", .kind = "bareudp", .kind_data = .{ .bareudp = .{ .port = 6635, .ethertype = 0x8847, .srcport_min = 1000, .multiproto = true } } })) {
+            const l = (try findLink(nl, "g3bu")) orelse return error.TestBareudpMissing;
+            if (l.info != .bareudp) return error.TestBareudpInfo;
+            const b = l.info.bareudp;
+            if (b.port != 6635 or b.ethertype != 0x8847 or b.srcport_min != 1000 or !b.multiproto) return error.TestBareudp;
+            made18 += 1;
+        }
+        if (try tryLinkAdd(nl, .{ .name = "g3nk", .kind = "netkit", .kind_data = .{ .netkit = .{ .peer = "g3nkp", .mode = .l3, .policy = .blackhole, .peer_policy = .forward, .peer_scrub = .none } } })) {
+            const l = (try findLink(nl, "g3nk")) orelse return error.TestNetkitMissing;
+            if (l.info != .netkit) return error.TestNetkitInfo;
+            const n = l.info.netkit;
+            if (n.mode != 1 or n.policy != 2 or n.peer_policy != 0 or n.peer_scrub != 0 or !n.primary) return error.TestNetkit;
+            // The one request made the peer, too.
+            const peer = (try findLink(nl, "g3nkp")) orelse return error.TestNetkitPeerMissing;
+            if (peer.info != .netkit or peer.info.netkit.primary) return error.TestNetkitPeer;
+            made18 += 1;
+        }
+        // ifb and vcan have no data: `.none` creates them, the kind names them.
+        for ([_][]const u8{ "ifb", "vcan" }) |k| {
+            if (try tryLinkAdd(nl, .{ .name = "g3none", .kind = k })) {
+                const l = (try findLink(nl, "g3none")) orelse return error.TestNoneKindMissing;
+                if (!std.mem.eql(u8, l.kind(), k) or l.info != .none) return error.TestNoneKind;
+                try nl.linkDel(l.index);
+                made18 += 1;
+            }
+        }
+        if (verboseSkip()) std.debug.print("netns wave 18: {d} of 10 link kinds available here\n", .{made18});
     }
     netnsStep("bridgeAdd(options)");
     nl.bridgeAdd(.{ .name = "g2br", .hello_time = 300, .max_age = 2500, .group_fwd_mask = 8, .mcast_snooping = false }, .{}) catch |err| switch (err) {
