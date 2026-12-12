@@ -72,9 +72,12 @@ pub const CgroupStart = union(enum) {
     /// The default cgroup v2 root (both header fields zero). For a cgroup v1
     /// hierarchy the header says to pass a `fd` explicitly.
     root,
-    /// An open directory of the cgroup filesystem.
+    /// An open directory of the cgroup filesystem. Must be above 0: the
+    /// kernel ABI reads 0 as "not given" and would walk the default root, so
+    /// `buildLinkInfo` refuses it (`dup` the fd if it happens to be 0).
     fd: i32,
-    /// A cgroup id (the inode number of its cgroupfs directory).
+    /// A cgroup id (the inode number of its cgroupfs directory). Must be
+    /// non-zero: 0 means "not given" in the ABI, `buildLinkInfo` refuses it.
     id: u64,
 };
 
@@ -83,11 +86,13 @@ pub const CgroupStart = union(enum) {
 pub const TaskSelect = union(enum) {
     /// Every task of the system.
     all,
-    /// One thread.
+    /// One thread. Must be non-zero: 0 means "not given" in the ABI (every
+    /// task), `buildLinkInfo` refuses it.
     tid: u32,
-    /// Every thread of one process.
+    /// Every thread of one process. Non-zero, as `tid`.
     pid: u32,
-    /// Like `pid`, by a pidfd.
+    /// Like `pid`, by a pidfd. Must be above 0 (fd 0 reads as "not given";
+    /// `dup` it first), `buildLinkInfo` refuses 0.
     pid_fd: i32,
 };
 
@@ -95,7 +100,8 @@ pub const TaskSelect = union(enum) {
 pub const Target = union(enum) {
     /// An iterator that takes none.
     none,
-    /// `iter/bpf_map_elem` and `iter/sockmap`: the map to walk.
+    /// `iter/bpf_map_elem` and `iter/sockmap`: the map to walk. fd 0 is
+    /// refused (the ABI cannot tell it from "not given"; `dup` the fd).
     map: i32,
     /// `iter/cgroup`.
     cgroup: struct { order: CgroupOrder, start: CgroupStart = .root },
@@ -112,7 +118,8 @@ pub const LinkInfo = extern union {
 };
 
 pub const BuildError = error{
-    /// An fd below zero.
+    /// An fd below zero, or a 0 the ABI would read as "not given" and so
+    /// widen the walk (fd 0, id 0, tid 0, pid 0).
     InvalidTarget,
 };
 
@@ -123,7 +130,7 @@ pub fn buildLinkInfo(target: Target) BuildError!?LinkInfo {
     switch (target) {
         .none => return null,
         .map => |fd| {
-            if (fd < 0) return error.InvalidTarget;
+            if (fd <= 0) return error.InvalidTarget;
             info.map.map_fd = @intCast(fd);
         },
         .cgroup => |c| {
@@ -131,18 +138,27 @@ pub fn buildLinkInfo(target: Target) BuildError!?LinkInfo {
             switch (c.start) {
                 .root => {},
                 .fd => |fd| {
-                    if (fd < 0) return error.InvalidTarget;
+                    if (fd <= 0) return error.InvalidTarget;
                     info.cgroup.cgroup_fd = @intCast(fd);
                 },
-                .id => |id| info.cgroup.cgroup_id = id,
+                .id => |id| {
+                    if (id == 0) return error.InvalidTarget;
+                    info.cgroup.cgroup_id = id;
+                },
             }
         },
         .task => |t| switch (t) {
             .all => {},
-            .tid => |v| info.task.tid = v,
-            .pid => |v| info.task.pid = v,
+            .tid => |v| {
+                if (v == 0) return error.InvalidTarget;
+                info.task.tid = v;
+            },
+            .pid => |v| {
+                if (v == 0) return error.InvalidTarget;
+                info.task.pid = v;
+            },
             .pid_fd => |fd| {
-                if (fd < 0) return error.InvalidTarget;
+                if (fd <= 0) return error.InvalidTarget;
                 info.task.pid_fd = @intCast(fd);
             },
         },
@@ -356,6 +372,13 @@ test "buildLinkInfo: one member per target, the rest zero" {
     try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .map = -1 }));
     try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .cgroup = .{ .order = .self_only, .start = .{ .fd = -3 } } }));
     try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .task = .{ .pid_fd = -1 } }));
+    // Zero reads as "not given" in the ABI: each of these would widen the walk.
+    try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .map = 0 }));
+    try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .cgroup = .{ .order = .self_only, .start = .{ .fd = 0 } } }));
+    try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .cgroup = .{ .order = .self_only, .start = .{ .id = 0 } } }));
+    try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .task = .{ .tid = 0 } }));
+    try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .task = .{ .pid = 0 } }));
+    try testing.expectError(error.InvalidTarget, buildLinkInfo(.{ .task = .{ .pid_fd = 0 } }));
 }
 
 test "Iter.read: bytes, end of stream, and an interrupted-free error path" {
