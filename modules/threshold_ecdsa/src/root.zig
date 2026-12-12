@@ -168,6 +168,7 @@ test {
     _ = @import("refresh_reshare_test.zig");
     _ = @import("reshare_fuzz_test.zig");
     _ = @import("stackprobe_test.zig");
+    _ = @import("stackprobe_protocol_test.zig");
     _ = @import("audit_refresh_test.zig");
     _ = @import("audit_proofs_test.zig");
     _ = @import("audit_proofs2_test.zig");
