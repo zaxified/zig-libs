@@ -31,13 +31,12 @@
 //!
 //! ## Zig std recon (verify against std 0.16 source before relying on it)
 //!
-//! - `std.crypto.aead.aes_ccm.Aes128Ccm8` is `AesCcm(Aes128, tag_len=8,
-//!   nonce_len=13)` — **exactly** OSCORE's AES-CCM-16-64-128: 128-bit key
-//!   (`Aes128Ccm8.key_length == 16`), 13-byte nonce (`.nonce_length ==
-//!   13`), 8-byte/64-bit tag (`.tag_length == 8`). Its API —
-//!   `encrypt(c, tag: *[8]u8, m, ad, npub: [13]u8, key: [16]u8) void` /
-//!   `decrypt(m, c, tag: [8]u8, ad, npub: [13]u8, key: [16]u8)
-//!   AuthenticationError!void` — is a SEPARATE-tag-out-param shape (not
+//! - `aesccm.Aes128Ccm8Nonce13` (sibling module; std's `Aes128Ccm8` was the
+//!   AEAD until 2026-12-13) is `Ccm(Aes128, tag_len=8, nonce_len=13)` —
+//!   **exactly** OSCORE's AES-CCM-16-64-128: 128-bit key, 13-byte nonce,
+//!   8-byte/64-bit tag. Its API — `encrypt(c, tag: *[8]u8, m, ad, npub: [13]u8,
+//!   key: [16]u8) Error!void` / `decrypt(m, c, tag: [8]u8, ad, npub: [13]u8,
+//!   key: [16]u8) OpenError!void` — is a SEPARATE-tag-out-param shape (not
 //!   ciphertext-appended-tag internally; `protect`/`unprotect` below are
 //!   responsible for the COSE ciphertext-then-tag wire convention, RFC
 //!   8152 §5.2). So the AEAD itself is NOT a gap — the crypto work this
@@ -76,6 +75,7 @@
 //! member).
 
 const std = @import("std");
+const aesccm = @import("aesccm");
 const burn = @import("burn.zig");
 
 pub const meta = .{
@@ -96,9 +96,12 @@ pub const meta = .{
     // `bolt8.Transport`, not the fully-immutable-value shape of
     // `bip340`/`adaptor`'s keys.
     .concurrency = .single_owner,
-    .model_after = "RFC 8613 (OSCORE) \u{2014} AES-CCM-16-64-128 (COSE algorithm 10, RFC 8152 \u{a7}10.2) mandatory-to-implement AEAD + HKDF-SHA-256 (RFC 5869) context derivation; std.crypto.aead.aes_ccm.Aes128Ccm8 supplies the exact AEAD, std.crypto.kdf.hkdf.HkdfSha256 the KDF",
-    .deps = .{}, // std only — deliberately NOT depending on the sibling `coap` module, see the module doc comment's "Scope / non-goals"
+    .model_after = "RFC 8613 (OSCORE) \u{2014} AES-CCM-16-64-128 (COSE algorithm 10, RFC 8152 \u{a7}10.2) mandatory-to-implement AEAD + HKDF-SHA-256 (RFC 5869) context derivation; the sibling aesccm module (Aes128Ccm8Nonce13) supplies the exact AEAD, std.crypto.kdf.hkdf.HkdfSha256 the KDF",
+    .deps = .{"aesccm"}, // aesccm (the AEAD) and std — deliberately NOT depending on the sibling `coap` module, see the module doc comment's "Scope / non-goals"
 };
+
+/// AES-CCM-16-64-128 from the sibling `aesccm` module (13-byte nonce, 8-byte tag).
+const Ccm = aesccm.Aes128Ccm8Nonce13;
 
 // ── algorithm constants (AES-CCM-16-64-128 only — RFC 8613 §3.2's default) ──
 
@@ -108,11 +111,11 @@ pub const Algorithm = enum(i16) {
     aes_ccm_16_64_128 = 10,
 };
 
-/// `std.crypto.aead.aes_ccm.Aes128Ccm8.key_length` — 128-bit AEAD key.
+/// `aesccm.Aes128Ccm8Nonce13.key_length` — 128-bit AEAD key.
 pub const key_length: usize = 16;
-/// `std.crypto.aead.aes_ccm.Aes128Ccm8.nonce_length` — 13-byte AEAD nonce.
+/// `aesccm.Aes128Ccm8Nonce13.nonce_length` — 13-byte AEAD nonce.
 pub const nonce_length: usize = 13;
-/// `std.crypto.aead.aes_ccm.Aes128Ccm8.tag_length` — 8-byte/64-bit AEAD tag.
+/// `aesccm.Aes128Ccm8Nonce13.tag_length` — 8-byte/64-bit AEAD tag.
 pub const tag_length: usize = 8;
 
 /// §5.2 Figure 8's "nonce length minus 6 bytes" ID_PIV field width — at
@@ -134,7 +137,7 @@ pub const max_partial_iv: u64 = (1 << 40) - 1;
 /// spends `L = 15 - nonce_length` bytes of its B_0 block on the message
 /// length; at `nonce_length == 13` that is `L = 2`, so ONE AEAD invocation
 /// covers at most `2^16 - 1 = 65 535` bytes of plaintext. `std`'s
-/// `Aes128Ccm8` states this bound only as a debug `assert` on the
+/// std's `Aes128Ccm8` stated this bound only as a debug `assert` on the
 /// ENCRYPT path (nothing at all on decrypt), so `protect`/`unprotect`
 /// enforce it themselves, before any AEAD work: in Debug/ReleaseSafe the
 /// unguarded decrypt path panicked in `formatB0Block`'s `@intCast` BEFORE
@@ -1183,7 +1186,7 @@ pub const Protected = struct {
 ///    fixed-size stack buffer, `error.AadTooLarge` if it does not fit —
 ///    no allocation, unlike the rest of this function).
 /// 4. `ciphertext`: allocate `plaintext.len + tag_length` bytes;
-///    `std.crypto.aead.aes_ccm.Aes128Ccm8.encrypt(ciphertext[0..plaintext.len],
+///    `aesccm.Aes128Ccm8Nonce13.encrypt(ciphertext[0..plaintext.len],
 ///    ciphertext[plaintext.len..][0..tag_length], plaintext, full_aad,
 ///    nonce, ctx.sender.key)` — this module's target AEAD (see the
 ///    module doc comment's std-recon finding); tag appended after the
@@ -1228,14 +1231,15 @@ fn protectBody(
     const full_aad = buildAad(&aad_buf, aad) catch return error.AadTooLarge;
 
     const ciphertext = try allocator.alloc(u8, plaintext.len + tag_length);
-    std.crypto.aead.aes_ccm.Aes128Ccm8.encrypt(
+    // The plaintext bound was checked above, so the only error `aesccm` has is out of reach.
+    Ccm.encrypt(
         ciphertext[0..plaintext.len],
         ciphertext[plaintext.len..][0..tag_length],
         plaintext,
         full_aad,
         nonce,
         ctx.sender.key,
-    );
+    ) catch unreachable;
 
     // Only after a successful encrypt — a failure before this point must
     // not burn a nonce (§3.2.2/§7.2.1).
@@ -1322,7 +1326,7 @@ pub const UnprotectError = error{
 /// 5. Split `ciphertext` into `body = ciphertext[0..ciphertext.len -
 ///    tag_length]` / `tag = ciphertext[ciphertext.len - tag_length..]`;
 ///    `plaintext`: allocate `body.len` bytes;
-///    `std.crypto.aead.aes_ccm.Aes128Ccm8.decrypt(plaintext, body, tag.*,
+///    `aesccm.Aes128Ccm8Nonce13.decrypt(plaintext, body, tag.*,
 ///    full_aad, nonce, ctx.recipient.key)`; map
 ///    `error.AuthenticationFailed` through unchanged (same error name,
 ///    both sets define it).
@@ -1389,7 +1393,7 @@ fn unprotectBody(
 
     const plaintext = try allocator.alloc(u8, body.len);
     errdefer allocator.free(plaintext);
-    std.crypto.aead.aes_ccm.Aes128Ccm8.decrypt(
+    Ccm.decrypt(
         plaintext,
         body,
         tag,
@@ -1418,8 +1422,9 @@ test {
     _ = @import("fuzz_test.zig");
 }
 
-test "meta.deps is empty (coap-agnostic — see module doc comment)" {
-    try std.testing.expectEqual(0, meta.deps.len);
+test "meta.deps is aesccm alone (coap-agnostic — see module doc comment)" {
+    try std.testing.expectEqual(1, meta.deps.len);
+    try std.testing.expectEqualStrings("aesccm", meta.deps[0]);
 }
 
 test "algorithm/wire size constants match AES-CCM-16-64-128" {
@@ -1799,7 +1804,7 @@ fn fuzzOscoreExchange(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     const nonce = try computeNonce(server.common.common_iv, cid, seq);
     var sealed: [33 + tag_length]u8 = undefined;
     var aad_buf: [max_aad_len]u8 = undefined;
-    std.crypto.aead.aes_ccm.Aes128Ccm8.encrypt(sealed[0..reply.len], sealed[reply.len..][0..tag_length], reply, try buildAad(&aad_buf, aad), nonce, server.sender.key);
+    try Ccm.encrypt(sealed[0..reply.len], sealed[reply.len..][0..tag_length], reply, try buildAad(&aad_buf, aad), nonce, server.sender.key);
     const bare: OscoreOption = .{ .partial_iv = null, .kid = null, .kid_context = null };
     const src_nonce: NonceSource = .{ .id = cid, .partial_iv = seq };
     var sealed_bad = sealed;
