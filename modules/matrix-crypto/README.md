@@ -1,0 +1,50 @@
+# matrix-crypto
+
+End-to-end encryption for a [Matrix](https://spec.matrix.org/) client, as a
+state machine that does no I/O: the equivalent of matrix-rust-sdk's
+`OlmMachine`. It takes what `/sync` and the key requests returned, says what to
+send, and keeps everything in a store the caller supplies. Works with
+`matrix-client` or any other client-server API client.
+
+Status: gap. Model-after: matrix-rust-sdk (`matrix-sdk-crypto` 0.20).
+
+```zig
+const matrix_crypto = @import("matrix-crypto");
+
+var machine: matrix_crypto.Machine = undefined;
+try machine.open(gpa, io, now_ms, store, .{ .user = "@alice:example.org", .device = device_id });
+defer machine.deinit();
+```
+
+`io` is used for randomness only. `now_ms` is the Unix time in milliseconds.
+Results are allocated in the `arena` of the call; decrypted text and secrets
+land there, so put `wipealloc` under it.
+
+## The loop
+
+1. Start `/sync` from `machine.nextBatch()`, not from a token of your own: the
+   server deletes to-device events once a sync starts after them.
+2. Pass the response to `receiveSync`. After an error nothing of it happened:
+   pass it again.
+3. Send every request of `outgoing` (`method`, `target`, `body`, with the access
+   token) and call `completed` with the answer, or `failed`. Requests repeat,
+   with the same id, until one of the two is called.
+
+## The store
+
+`Store` is three functions over an ordered key/value store; `commit` has to be
+atomic and, when asked for `.durable`, on stable storage when it returns. Values
+hold private keys. One machine at a time may use a store: a second one gets
+`error.Conflict` instead of using a key twice.
+
+⚠ **Never restore an old copy of a store.** The machine would encrypt with keys
+it already used. A lost store means a new device.
+
+`MemoryStore` is for tests and for clients that log out when they end.
+
+## Verification
+
+`scripts/modtest matrix-crypto`. Conversations recorded with matrix-sdk-crypto as
+the other client (`tools/sdk/`), replayed without it. See [SPEC.md](SPEC.md).
+
+Provenance: clean-room from the Matrix specification; see [NOTICE](NOTICE).

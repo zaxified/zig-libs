@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MIT
+
+//! An HTTP request the caller is asked to send, as data.
+
+const std = @import("std");
+const json = @import("json.zig");
+
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+
+/// Identifies a request to `Machine.completed` and `Machine.failed`, and is the
+/// transaction id where the endpoint has one.
+pub const RequestId = [32]u8;
+
+pub const Request = struct {
+    id: RequestId,
+    kind: Kind,
+    method: Method,
+    /// Path and query, to be put behind the homeserver's base URL.
+    target: []const u8,
+    /// The body, JSON. All these requests need the access token.
+    body: Value,
+
+    pub const Method = enum { POST, PUT };
+    pub const Kind = enum { keys_upload, keys_query, keys_claim, to_device };
+};
+
+pub fn keysUpload(id: RequestId, body: Value) Request {
+    return .{ .id = id, .kind = .keys_upload, .method = .POST, .target = "/_matrix/client/v3/keys/upload", .body = body };
+}
+
+pub fn keysQuery(id: RequestId, body: Value) Request {
+    return .{ .id = id, .kind = .keys_query, .method = .POST, .target = "/_matrix/client/v3/keys/query", .body = body };
+}
+
+pub fn keysClaim(id: RequestId, body: Value) Request {
+    return .{ .id = id, .kind = .keys_claim, .method = .POST, .target = "/_matrix/client/v3/keys/claim", .body = body };
+}
+
+/// `messages`: user → device → content.
+pub fn toDevice(arena: Allocator, id: RequestId, event_type: []const u8, messages: Value) Allocator.Error!Request {
+    return .{
+        .id = id,
+        .kind = .to_device,
+        .method = .PUT,
+        .target = try arena.print("/_matrix/client/v3/sendToDevice/{f}/{s}", .{ PathSegment{ .text = event_type }, &id }),
+        .body = try json.build(arena, .{ .messages = messages }),
+    };
+}
+
+/// Percent-encodes everything but the unreserved characters.
+pub const PathSegment = struct {
+    text: []const u8,
+
+    pub fn format(s: PathSegment, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        for (s.text) |c| switch (c) {
+            'a'...'z', 'A'...'Z', '0'...'9', '-', '.', '_', '~' => try w.writeByte(c),
+            else => try w.print("%{X:0>2}", .{c}),
+        };
+    }
+};
+
+test "a path segment cannot leave its place" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const r = try toDevice(arena.allocator(), @splat('0'), "m.room/../x?y#z", .null);
+    try std.testing.expectEqualStrings("/_matrix/client/v3/sendToDevice/m.room%2F..%2Fx%3Fy%23z/00000000000000000000000000000000", r.target);
+}

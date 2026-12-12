@@ -1,0 +1,10 @@
+matrix-crypto — third-party attribution
+
+`src/testdata/*.jsonl` are recordings of our own program `tools/sdk`, linked
+against matrix-sdk-crypto (https://github.com/matrix-org/matrix-rust-sdk,
+Apache License 2.0, Copyright The Matrix.org Foundation C.I.C.), over our own
+inputs. No source code was ported; matrix-sdk-crypto was read for behaviour and
+run as an oracle.
+
+**Copyleft:** NONE-SHIPPED — the oracle's crates are vendored on demand into a
+git-ignored directory and never committed.

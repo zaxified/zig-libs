@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MIT
+
+//! matrix-crypto — end-to-end encryption for a Matrix client, as a state
+//! machine that does no I/O: `Machine` takes what `/sync` and the other
+//! requests returned and says what to send.
+//!
+//! Everything it knows is in the caller's `Store`, written in one step before
+//! anything that depends on it leaves the machine.
+
+const std = @import("std");
+
+pub const meta = .{
+    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys and encrypted messages, over a caller-supplied transactional store.",
+    .platform_note = "any",
+    .targets = .{.linux64},
+    .platform = .any,
+    .role = .client,
+    .concurrency = .single_owner,
+    .model_after = "matrix-sdk-crypto 0.20 (OlmMachine); Matrix specification v1.19",
+    // matrix-json: signed and canonical JSON, identifiers; olm: sessions between
+    // devices; wipealloc: the memory of a step.
+    .deps = .{ "matrix-json", "olm", "wipealloc" },
+};
+
+pub const machine = @import("machine.zig");
+pub const request = @import("request.zig");
+pub const store = @import("store.zig");
+
+pub const Machine = machine.Machine;
+pub const Owner = machine.Owner;
+pub const SyncChanges = machine.SyncChanges;
+pub const Request = request.Request;
+pub const RequestId = request.RequestId;
+pub const Store = store.Store;
+pub const MemoryStore = store.MemoryStore;
+
+test {
+    _ = @import("record.zig");
+    _ = store;
+    _ = request;
+    _ = @import("account_test.zig");
+}
