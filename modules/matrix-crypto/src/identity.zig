@@ -47,6 +47,8 @@ pub const DeviceRecord = struct {
     /// It knows `m.olm.v1…` and `m.megolm.v1…`.
     olm: bool,
     megolm: bool,
+    /// Says of itself that nobody runs it: it only collects what is sent to it.
+    dehydrated: bool,
     trust: LocalTrust,
     first_seen_ms: i64,
     /// Its owner's self-signing key, as stored now, signed it.
@@ -141,6 +143,7 @@ pub fn checkDevice(arena: Allocator, user: []const u8, device: []const u8, v: Va
         .curve25519 = json.key(keys, try account.keyId(arena, "curve25519", device)),
         .olm = json.lists(v, "algorithms", account.algorithms.olm_v1),
         .megolm = json.lists(v, "algorithms", account.algorithms.megolm_v1),
+        .dehydrated = if (json.get(v, "dehydrated")) |d| d == .bool and d.bool else false,
         .trust = .unset,
         .first_seen_ms = 0,
         .cross_signed = false,

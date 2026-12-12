@@ -15,6 +15,7 @@ const outbox = @import("outbox.zig");
 const request = @import("request.zig");
 const room_event = @import("room_event.zig");
 const room_key = @import("room_key.zig");
+const share = @import("share.zig");
 const store = @import("store.zig");
 const todo = @import("todo.zig");
 const account = @import("account.zig");
@@ -37,6 +38,10 @@ pub const Trust = identity_keys.Trust;
 pub const ToDevice = olm_channel.ToDevice;
 pub const RoomKeyInfo = room_key.Info;
 pub const Withheld = room_key.Withheld;
+pub const RoomSettings = share.RoomSettings;
+pub const Prepared = share.Prepared;
+pub const Blocked = share.Blocked;
+pub const LeftOut = share.LeftOut;
 
 pub const Owner = struct {
     pub const version = 1;
@@ -75,6 +80,9 @@ pub const Machine = struct {
     next_batch: ?[]const u8,
     upload: ?account.Upload = null,
     pending: todo.List = .empty,
+    /// Rooms `prepareRoom` found in order. A step that changes what is known of
+    /// anybody's devices empties it (`Txn.commit`).
+    ready: std.array_hash_map.String(void) = .empty,
 
     pub const OpenError = Error || error{
         /// The store belongs to another user or device.
@@ -146,10 +154,18 @@ pub const Machine = struct {
     pub fn deinit(m: *Machine) void {
         m.account.deinit(m.gpa);
         todo.deinit(m);
+        m.forgetReady();
+        m.ready.deinit(m.gpa);
         if (m.next_batch) |n| m.gpa.free(n);
         m.gpa.free(m.user_id);
         m.gpa.free(m.device_id);
         m.* = undefined;
+    }
+
+    /// No room is ready any more. Cannot fail.
+    pub fn forgetReady(m: *Machine) void {
+        for (m.ready.keys()) |room| m.gpa.free(room);
+        m.ready.clearRetainingCapacity();
     }
 
     pub fn identityKeys(m: *const Machine) olm.account.PublicIdentity {
@@ -246,7 +262,8 @@ pub const Machine = struct {
             todo.forget(m, i);
             return .{ .changed_users = outcome.changed.items, .refused = outcome.refused.items };
         }
-        if (try outbox.remove(&t, id)) {
+        if (try outbox.remove(&t, id)) |sent| {
+            try share.settled(&t, id, &sent, .taken);
             try t.commit(.relaxed); // lost: sent again, with the same id
             return .{};
         }
@@ -255,7 +272,8 @@ pub const Machine = struct {
 
     /// The request got no answer, an error, or an answer `completed` refused. It
     /// will be made again by the next `outgoing`: waiting before that is the
-    /// caller's part. Only a to-device message the server refused is dropped.
+    /// caller's part. Only a to-device message the server refused is dropped; if
+    /// it carried a room key, `prepareRoom` makes a new one for the same devices.
     pub fn failed(m: *Machine, id: *const RequestId, why: Failure) CompleteError!void {
         if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
             m.upload = null;
@@ -265,8 +283,10 @@ pub const Machine = struct {
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
-        if (!try outbox.remove(&t, id)) return error.UnknownRequest;
-        if (why == .refused) try t.commit(.durable);
+        const sent = try outbox.remove(&t, id) orelse return error.UnknownRequest;
+        if (why == .retry) return;
+        try share.settled(&t, id, &sent, .refused);
+        try t.commit(.durable);
     }
 
     /// Follow the devices of `members` (the members of an encrypted room) from
@@ -311,6 +331,68 @@ pub const Machine = struct {
         };
         _ = try outbox.addOne(&t, io, "m.room.encrypted", user, id, encrypted);
         try t.commit(.durable);
+    }
+
+    pub const PrepareError = share.PrepareError;
+    pub const EncryptRoomError = share.EncryptError;
+
+    /// Get the key of `room` to everybody who is to read the next message. Call
+    /// it before each one, until it says `ready`:
+    ///
+    /// `members` are all users who can read the room now, joined and invited.
+    /// Only the caller knows them: when somebody joins, leaves or is invited,
+    /// `encrypt` goes on for the old members until this is called again. When
+    /// one of those named before is missing, the room gets a new session. A user
+    /// who came and went between two calls is seen by the caller alone:
+    /// `discardRoomKey` then.
+    ///
+    /// Nothing waits for a device or server that does not answer: after one try
+    /// it is in `Prepared.left_out`, and it is tried again later. Its key then
+    /// opens what is written from that time on.
+    pub fn prepareRoom(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, members: []const []const u8, settings: RoomSettings) PrepareError!Prepared {
+        return burn.run(burn.machine_burn, PrepareError!Prepared, prepareRoomBody, .{ m, arena, io, now_ms, room, members, settings });
+    }
+
+    fn prepareRoomBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, members: []const []const u8, settings: RoomSettings) PrepareError!Prepared {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        if (m.ready.fetchSwapRemove(room)) |old| m.gpa.free(old.key);
+        const out = try share.prepare(&t, arena, io, now_ms, room, members, settings);
+        const name = try m.gpa.dupe(u8, room);
+        errdefer m.gpa.free(name);
+        try m.ready.ensureUnusedCapacity(m.gpa, 1);
+        try t.commit(.durable);
+        if (out.state == .ready) m.ready.putAssumeCapacityNoClobber(name, {}) else m.gpa.free(name);
+        return out;
+    }
+
+    /// The content of an `m.room.encrypted` event that carries an event of
+    /// `event_type` with `content`. The message's place in the session is used up
+    /// when this returns, whether it is sent or not.
+    pub fn encrypt(m: *Machine, arena: Allocator, now_ms: i64, room: []const u8, event_type: []const u8, content: Value) EncryptRoomError!Value {
+        return burn.run(burn.machine_burn, EncryptRoomError!Value, encryptBody, .{ m, arena, now_ms, room, event_type, content });
+    }
+
+    fn encryptBody(m: *Machine, arena: Allocator, now_ms: i64, room: []const u8, event_type: []const u8, content: Value) EncryptRoomError!Value {
+        var t: Txn = undefined;
+        if (!m.ready.contains(room)) return error.RoomNotReady;
+        t.begin(m);
+        defer t.end();
+        const out = try json.clone(arena, try share.encrypt(&t, now_ms, room, event_type, content));
+        try t.commit(.durable);
+        return out;
+    }
+
+    /// The next message in `room` needs a new key. Call it when somebody left
+    /// whom no `prepareRoom` had among the members.
+    pub fn discardRoomKey(m: *Machine, room: []const u8) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try share.discard(&t, room);
+        try t.commit(.durable);
+        if (m.ready.fetchSwapRemove(room)) |old| m.gpa.free(old.key);
     }
 
     pub const DecryptOptions = room_event.DecryptOptions;

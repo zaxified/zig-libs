@@ -66,11 +66,32 @@ The limit of trust on first use: a server that shows a false master key from the
 - `m.relates_to` outside the encrypted part is copied into the content unless the sender wrote one inside.
 - `m.room_key.withheld` is not encrypted, so it only explains (`withheld`). It is kept from followed users, until the key arrives.
 
+### Writing to a room
+
+`prepareRoom` finds the next missing step and says `ready`, `send_outgoing` or `blocked`; the requests come from `outgoing`. `encrypt` works only in a room that is ready. Ready is kept in memory and ends with every stored change of followed users, devices, identities or local trust, with the key's last message or its age, and with the machine; then `encrypt` returns `error.RoomNotReady`. Membership is the caller's knowledge: the recipients are the `members` of the last call.
+
+| Step | Waits for | Ends when |
+|---|---|---|
+| ask for the devices of members (`/keys/query`) | the first answer after the last change of each member | the server has nothing for a user: left out (`unknown_devices`), asked again as above |
+| ask for one-time keys (`/keys/claim`) | the first answer for each device that needs the key and has no session | no usable key: left out (`no_session`), asked again as above |
+| send the key | every to-device request with this session's key | the server refuses one: its devices are left out (`refused`) and tried again after 15 s, doubling to 15 min |
+
+A device that is served late gets the session from its current place, not from the first message.
+
+- **Recipients** (`RoomSettings.recipients`): devices signed by their owner (default), all, verified ones, or all except that a verified user's unsigned device blocks. Our own other devices are always among them; their signatures count only once our own identity is verified, because the server could have made it. A dehydrated device needs its owner's signature in every mode. `setLocalTrust` goes before the mode: `blacklisted` never, `verified` and `ignored` always.
+- **Blocked**: a member's identity is in `pin_violation` or `verification_violation`, or the mode asks about an unsigned device. `ignore_pin_violations` lifts the first, and with `all_devices` and `only_verified` the second too.
+- **A new session** when: there is none; the period (an hour or more, default a week) or the number of messages (1 to 10 000, default 100) is reached; the clock is before the session's beginning; the history visibility changes between one that lets later members read and one that does not; a user who was a member while it was used is missing; a device that was sent the key is gone or may not have it any more; `discardRoomKey`. A refused request counts as sent here, because the refusal is only the server's word.
+- **The key again** to a device that made a new Olm session with us, or has another curve25519 key.
+- **`m.room_key.withheld`** tells a device why: `m.blacklisted` or `m.unverified` once per session, `m.no_olm` without room and session, once until a key could be sent to it.
+- What each device was sent (`Table.shares`) is written with the request and becomes `sent` with the server's answer.
+
 | Crash between | After the restart | Cost |
 |---|---|---|
 | the `/sync` response and the commit of `receiveSync` | the old position and the old sessions | the server sends the same events again; none lost, none handled twice |
 | making keys and sending `/keys/upload` | the private halves are stored, the keys marked as not uploaded | the same keys are uploaded again |
 | writing a to-device message and sending it, or its answer | the encrypted request is in the store | sent again with the same transaction id; the server delivers it once |
+| sharing a key and the server's answer | the requests and, for each device, that the key is on its way | the same requests again; `prepareRoom` makes no second ones and waits for them |
+| `encrypt` and sending the event | the place in the session is used up | a gap, which readers do not mind; no place is used twice |
 | `decrypt` and the next durable commit | the message's place may be forgotten | decrypting it again writes it again |
 | `receiveSync` and the caller's handling of `SyncResult` | keys and sessions are stored | the client's own to-device events of that sync are lost |
 | the answer of `/keys/query` or `/keys/claim` and `completed` | the question is still open | asked again; one one-time key of the other device is lost |
@@ -86,6 +107,10 @@ The limit of trust on first use: a server that shows a false master key from the
 6. **Replayed room messages are refused here** (section "`m.megolm.v1.aes-sha2`": "Clients must guard against replay attacks"). The SDK returns the message index and leaves the check to its user.
 7. **A room event whose `sender` is not the owner of the session is an error.** The SDK returns the text with the state `MismatchedSender` when the caller asked for no trust.
 8. **A room key under a wrong `session_id` is refused.** The SDK ignores the claimed id.
+9. **Only devices their owner signed get room keys by default** (section "Recommended client behaviour": SHOULD NOT by default send them to others). The SDK's default is every device: `.recipients = .all_devices`. The SDK's strategy of that kind refuses to send while our own identity is missing or unverified; here the message goes out and our own other devices are left out.
+10. **A changed identity of a member stops writing until the user accepts it** (same section: SHOULD prevent sending without acknowledging the change). The SDK stops only for users who were verified, and not in every strategy: `.ignore_pin_violations = true`.
+11. **`setLocalTrust` decides about a device in every mode.** The SDK's `IdentityBasedStrategy` does not look at it.
+12. **A user who leaves ends the session also when no device of that user got the key** (section "`m.megolm.v1.aes-sha2`", since v1.19: assume that the user has it from somebody else).
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -95,6 +120,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 - One-time keys: 50 on the server, whatever count it reports.
 - Users per `/keys/query`: 250. Answers for users who were not asked about are ignored.
 - Devices per `/keys/claim`: 250. Olm sessions per sender key: 5. New sessions with a device that cannot be understood: one an hour.
+- Devices per to-device request: 250. Text of an event to encrypt: what fits into 65 536 bytes of base64.
 - Base64 text of an Olm message: 128 KiB; of a room message: 65 536 bytes.
 - Not limited: the number of room keys and of withheld notices. A cap would lose messages, and whoever can send one kind can send the other; `Table.inbound` takes about 600 bytes a key, `Table.replays` about 100 bytes a message.
 - Devices of one user: 5 000; with more, the answer for that user is dropped and the old list stays.
@@ -108,12 +134,13 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 
 ## Verification
 
-`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events and from a device that gets one field wrong at a time, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
+`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
 
 ## Open
 
-- Sending room messages; cross-signing; key requests and secret sharing; verification; backup; attachments.
+- Cross-signing; key requests and secret sharing; verification; backup; attachments.
 
 ## Backlog / deferred
 
+- **`prepareRoom` reads the devices of all members from the store each time**, also when nothing changed: with thousands of members that is the larger part of writing a message. Needs a measurement first.
 - **Room keys shared on invitation** (section "Sharing keys between users", v1.19): needs attachments and media upload.

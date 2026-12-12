@@ -39,6 +39,10 @@ pub const SyncResult = machine.SyncResult;
 pub const ToDevice = machine.ToDevice;
 pub const RoomKeyInfo = machine.RoomKeyInfo;
 pub const Withheld = machine.Withheld;
+pub const RoomSettings = machine.RoomSettings;
+pub const Prepared = machine.Prepared;
+pub const Blocked = machine.Blocked;
+pub const LeftOut = machine.LeftOut;
 pub const Request = request.Request;
 pub const RequestId = request.RequestId;
 pub const Store = store.Store;
@@ -52,4 +56,5 @@ test {
     _ = @import("users_test.zig");
     _ = @import("olm_test.zig");
     _ = @import("room_test.zig");
+    _ = @import("share_test.zig");
 }

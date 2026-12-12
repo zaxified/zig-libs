@@ -184,6 +184,11 @@ pub const Txn = struct {
         std.mem.writeInt(u64, &after, t.m.generation + 1, .little);
         try t.putBytes(.meta, generation_key, &after);
 
+        var recipients_changed = false;
+        for (t.writes.keys()) |k| switch (@as(Table, @fromBackingInt(k[0]))) {
+            .users, .dirty, .devices, .identities => recipients_changed = true,
+            else => {},
+        };
         const ops = try a.alloc(store.Store.Op, t.writes.count());
         for (ops, t.writes.keys(), t.writes.values()) |*op, k, v|
             op.* = .{ .table = @fromBackingInt(k[0]), .key = k[1..], .value = v };
@@ -200,6 +205,7 @@ pub const Txn = struct {
         t.committed = true;
         t.m.generation += 1;
         t.m.info = t.info;
+        if (recipients_changed) t.m.forgetReady();
         if (t.account) |new| {
             t.m.account.deinit(t.m.gpa);
             t.m.account = new.*;

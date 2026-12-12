@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — `prepareRoom`, `encrypt`, `discardRoomKey`: the room's key goes
+  to the members' devices, is replaced when it has to be, and nobody is left out
+  without a word (`Prepared.left_out`, `Prepared.blocked`).
 - **2026-12-12** — `decrypt` for room events, room keys from `m.room_key`
   (`ToDevice.room_key`), `withheld`. The keys of the store changed their form.
 - **2026-12-12** — Olm: `receiveSync` returns `SyncResult` with every to-device

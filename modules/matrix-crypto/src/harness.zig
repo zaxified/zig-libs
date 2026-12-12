@@ -163,7 +163,7 @@ pub const Server = struct {
         if (std.mem.eql(u8, kind, "to_device")) {
             const messages = json.object(owned, "messages").?.object;
             for (messages.keys(), messages.values()) |to, by_device| for (by_device.object.keys(), by_device.object.values()) |d, content| {
-                const event = try json.build(a, .{ .sender = user, .type = json.string(owned, "event_type").?, .content = content });
+                const event = try json.build(a, .{ .sender = try a.dupe(u8, user), .type = json.string(owned, "event_type").?, .content = content });
                 if (std.mem.eql(u8, d, "*")) {
                     if (s.devices.get(to)) |all| for (all.object.keys()) |each| try s.deliver(to, each, event);
                 } else try s.deliver(to, d, event);
@@ -418,6 +418,26 @@ pub const Person = struct {
         try entry.value_ptr.object.put(a, id, v);
     }
 
+    /// Sign a device that is on the server already with our self-signing key.
+    pub fn signDevice(p: Person, id: []const u8) !void {
+        const a = p.s.arena;
+        const ssk = p.selfSigning();
+        const v = p.s.devices.getPtr(p.user).?.object.getPtr(id).?;
+        v.* = try json.clone(a, v.*);
+        try matrix_json.sign(a, v, p.user, try keyName(a, &ssk), &ssk);
+    }
+
+    /// Give a device made by `device` from `seed` one one-time key.
+    pub fn oneTimeKey(p: Person, id: []const u8, seed: u8) !void {
+        const a = p.s.arena;
+        const k: Key = .init(seed);
+        var v = try json.build(a, .{ .key = try json.base64(a, 32, &std.crypto.dh.X25519.recoverPublicKey(@splat(seed))) });
+        try matrix_json.sign(a, &v, p.user, try a.print("ed25519:{s}", .{id}), &k);
+        var one: std.json.ObjectMap = .empty;
+        try one.put(a, "signed_curve25519:AAAAAQ", v);
+        try p.s.one_time.put(a, try p.s.address(p.user, id), .{ .object = one });
+    }
+
     pub fn removeDevice(p: Person, id: []const u8) void {
         _ = p.s.devices.getPtr(p.user).?.object.orderedRemove(id);
     }
@@ -542,6 +562,32 @@ pub const World = struct {
     /// The number of stored entries in `table`.
     pub fn stored(w: *World, table: store.Table) !usize {
         return (try w.memory.store().scan(w.a(), table, "", null, 1000)).len;
+    }
+};
+
+/// A second machine of this module, for what needs no foreign witness.
+pub const Other = struct {
+    w: *World,
+    memory: store.MemoryStore,
+    m: machine.Machine,
+
+    pub fn init(o: *Other, w: *World, user: []const u8, device: []const u8) !void {
+        o.w = w;
+        o.memory = .init(testing.allocator);
+        errdefer o.memory.deinit();
+        try o.m.open(testing.allocator, w.fixed.io(), t0, o.memory.store(), .{ .user = user, .device = device });
+        _ = try pump(&w.server, &o.m, w.fixed.io(), t0);
+    }
+
+    pub fn deinit(o: *Other) void {
+        o.m.deinit();
+        o.memory.deinit();
+    }
+
+    /// Read what the server has for it.
+    pub fn sync(o: *Other) ![]const machine.ToDevice {
+        const events = try o.w.server.take(o.m.user_id, o.m.device_id);
+        return (try o.m.receiveSync(o.w.a(), o.w.fixed.io(), t0, .{ .to_device = events, .next_batch = "s" })).to_device;
     }
 };
 

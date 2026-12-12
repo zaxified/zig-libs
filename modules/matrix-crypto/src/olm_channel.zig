@@ -319,8 +319,7 @@ fn check(t: *Txn, sender: []const u8, sender_key: *const [32]u8, plaintext: []co
         if (!std.mem.eql(u8, &known.record.ed25519, &signing_key)) return .{ .refused = .misattributed };
         device = known;
     }
-    if (device) |d| if (json.get(try identity.parseStored(a, d.record.keys), "dehydrated")) |v| if (v == .bool and v.bool)
-        return .{ .refused = .dehydrated_device };
+    if (device) |d| if (d.record.dehydrated) return .{ .refused = .dehydrated_device };
     return .{ .ok = .{ .event_type = event_type, .content = content, .signing_key = signing_key, .device = device } };
 }
 

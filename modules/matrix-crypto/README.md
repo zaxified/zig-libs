@@ -49,6 +49,39 @@ device is not signed by its owner. On `error.MissingRoomKey` keep the event and
 try again when `receiveSync` reports a `room_key` for its session; `withheld` may
 say why there is none.
 
+## Writing to rooms
+
+Before each message call `prepareRoom` with the room's members, joined and
+invited, until it says `.ready`, then `encrypt`:
+
+```zig
+while (true) {
+    const p = try machine.prepareRoom(arena, io, now_ms, room, members, settings);
+    switch (p.state) {
+        .ready => break,
+        .send_outgoing => {}, // send all of machine.outgoing(), report the answers
+        .blocked => return askUser(p.blocked),
+    }
+}
+const content = try machine.encrypt(arena, now_ms, room, "m.room.message", message);
+```
+
+- `Prepared.left_out` names every device that will not be able to read the
+  message, with the reason. A device or server that does not answer holds
+  nobody up; it is tried again later.
+- `error.RoomNotReady` from `encrypt`: somebody's devices changed, or the key is
+  used up. Call `prepareRoom` again.
+- By default only devices their owner has signed get the key, and a member whose
+  identity changed blocks the room until your user accepts it (`pin`).
+  `.recipients = .all_devices, .ignore_pin_violations = true` is what
+  matrix-rust-sdk does by default.
+- `rotation_period_ms`, `rotation_period_msgs` and the history visibility come
+  from the room's state. When somebody leaves, the next `prepareRoom` makes a new
+  session. Somebody who was invited and left between two calls is seen only by
+  you: call `discardRoomKey`.
+
+`example/main.zig` is a whole conversation.
+
 ## The store
 
 `Store` is three functions over an ordered key/value store; `commit` has to be
