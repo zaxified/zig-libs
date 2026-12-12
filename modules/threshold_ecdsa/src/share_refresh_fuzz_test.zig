@@ -180,7 +180,7 @@ fn world() !*const World {
         .failed => return error.WorldBuildFailed,
         .none => {},
     }
-    world_storage.build(std.heap.page_allocator) catch |e| {
+    world_storage.build(std.heap.page_allocator) catch |e| { // global-alloc-ok: the honest run is built once per process and outlives every testing.allocator
         world_state = .failed;
         return e;
     };
@@ -587,7 +587,7 @@ pub fn harness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     if (dmg_r1 or dmg_echo or dmg_dec or dmg_fin) Mark.mark(.ignored_damage) else Mark.mark(.honest);
 }
 
-fn smithEntry(_: void, smith: *testing.Smith) !void {
+fn smithRefreshShares(_: void, smith: *testing.Smith) !void {
     try harness(testing.Smith, smith, testing.allocator);
 }
 
@@ -605,5 +605,5 @@ test "fuzz harness: refresh shares party, seeds in every test run, reaches every
 
 test "fuzz: refresh.shares.Party on damaged peer messages never panics and never accepts a change" {
     var zero: [8]u8 = @splat(0);
-    try testing.fuzz({}, smithEntry, .{ .corpus = &.{&zero} });
+    try testing.fuzz({}, smithRefreshShares, .{ .corpus = &.{&zero} });
 }

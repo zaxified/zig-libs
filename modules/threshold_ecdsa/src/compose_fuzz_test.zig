@@ -60,7 +60,7 @@ const slots = n + 1;
 const peers_of = [n]Blame{ 0b110, 0b101, 0b011 };
 
 /// Worlds live here and are never freed.
-const wa = std.heap.page_allocator;
+const wa = std.heap.page_allocator; // global-alloc-ok: the honest runs are built once per process and outlive every testing.allocator
 
 /// Set by the driver tests (and only while they run): build and use tier 1.
 var heavy_enabled = false;
