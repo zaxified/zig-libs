@@ -1009,8 +1009,13 @@ pub const Handler = struct {
                 return;
             },
             .multiple => {
-                if (applied.ranges.len > h.options.max_ranges) {
-                    rw.setStatus(200); // too many ranges: ignore the Range
+                // A staged Content-Encoding (a precompressed variant) names the
+                // coding of the body; a multipart body's framing is not coded,
+                // so its parts cannot carry that label. The variant is served
+                // whole instead. (Go leaves the header on the multipart
+                // response; `serveContent` only skips Content-Length for it.)
+                if (applied.ranges.len > h.options.max_ranges or rw.getHeader("Content-Encoding") != null) {
+                    rw.setStatus(200); // too many ranges, or an encoded body: ignore the Range
                 } else {
                     return sendMultipart(h, opened.file, req, rw, applied.ranges);
                 }
@@ -1047,7 +1052,10 @@ pub const Handler = struct {
         const w = rw.writer();
         for (ranges) |r| {
             try mp.writePartHeader(w, r);
-            try streamRange(h.io, file, rw, r.start, r.len());
+            // A file that shrank since it was measured: stop at the first
+            // short part, so no later bytes land in a part they do not belong
+            // to (the short body then fails the Content-Length framing).
+            if (try streamRangeCounted(h.io, file, rw, r.start, r.len()) != r.len()) return;
             try w.writeAll("\r\n");
         }
         try mp.writeClose(w);
@@ -1400,6 +1408,12 @@ fn failUnsafeResponse(rw: *http.Server.ResponseWriter) Writer.Error!void {
 /// reading positionally in bounded chunks (never buffers the whole file). A
 /// read failure after the head is on the wire aborts the connection.
 fn streamRange(io: Io, file: File, rw: *http.Server.ResponseWriter, start: u64, length: u64) Writer.Error!void {
+    _ = try streamRangeCounted(io, file, rw, start, length);
+}
+
+/// `streamRange`, returning how many bytes were written (fewer than `length`
+/// when the file ended early).
+fn streamRangeCounted(io: Io, file: File, rw: *http.Server.ResponseWriter, start: u64, length: u64) Writer.Error!u64 {
     var buf: [64 * 1024]u8 = undefined;
     const w = rw.writer();
     var off = start;
@@ -1412,6 +1426,7 @@ fn streamRange(io: Io, file: File, rw: *http.Server.ResponseWriter, start: u64, 
         off += n;
         remaining -= n;
     }
+    return length - remaining;
 }
 
 // ── precompressed variants (shared by `Handler` and `Snapshot`) ─────────────
@@ -3769,6 +3784,80 @@ test "serve: multi-range honours If-Range, and is never compressed" {
     try testing.expectEqual(@as(u16, 206), statusOf(resp));
     try testing.expect(headerOf(resp, "Content-Encoding") == null);
     try testing.expect(mem.find(u8, bodyOf(resp), "\r\n\r\nhel\r\n") != null);
+}
+
+test "multi-range on a precompressed variant: the whole variant as 200, never a multipart body labelled Content-Encoding (Handler and Snapshot)" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root = try variantRoot(&tmp);
+    defer root.close(testing.io);
+    var h = Handler.init(testing.io, root, .{ .precompressed = .{} });
+    var b: [4096]u8 = undefined;
+    const ae = "Accept-Encoding: gzip\r\nRange: bytes=0-1,4-5\r\n";
+    var resp = sendReq(&h, "GET", "/app.js", ae, &b);
+    try testing.expectEqual(@as(u16, 200), statusOf(resp));
+    try testing.expectEqualStrings("GZ-BYTES", bodyOf(resp));
+    try testing.expectEqualStrings("gzip", headerOf(resp, "content-encoding").?);
+    try testing.expectEqualStrings("Accept-Encoding", headerOf(resp, "vary").?);
+    try testing.expect(headerOf(resp, "etag") != null);
+    try testing.expect(headerOf(resp, "content-range") == null);
+    try testing.expect(boundaryOf(resp) == null);
+    // A single range over the variant is unchanged: 206 of its bytes.
+    resp = sendReq(&h, "GET", "/app.js", "Accept-Encoding: gzip\r\nRange: bytes=0-1\r\n", &b);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    try testing.expectEqualStrings("GZ", bodyOf(resp));
+    // The identity file of the same name still answers multipart.
+    resp = sendReq(&h, "GET", "/app.js", "Range: bytes=0-1,4-5\r\n", &b);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    try testing.expect(boundaryOf(resp) != null);
+
+    var snap = try Snapshot.open(testing.allocator, testing.io, root, .{});
+    defer snap.deinit(testing.io);
+    const ctx: SnapshotCtx = .{ .snap = &snap };
+    resp = snapGet(&ctx, "/app.js", ae, &b);
+    try testing.expectEqual(@as(u16, 200), statusOf(resp));
+    try testing.expectEqualStrings("GZ-BYTES", bodyOf(resp));
+    try testing.expectEqualStrings("gzip", headerOf(resp, "content-encoding").?);
+    try testing.expectEqualStrings("Accept-Encoding", headerOf(resp, "vary").?);
+    try testing.expect(boundaryOf(resp) == null);
+    resp = snapGet(&ctx, "/app.js", "Accept-Encoding: gzip\r\nRange: bytes=0-1\r\n", &b);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    try testing.expectEqualStrings("GZ", bodyOf(resp));
+    resp = snapGet(&ctx, "/app.js", "Range: bytes=0-1,4-5\r\n", &b);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    try testing.expect(boundaryOf(resp) != null);
+}
+
+test "multi-range: a file truncated after the Snapshot measured it ends the response at the first short part" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const io = testing.io;
+    var root = try tmp.dir.createDirPathOpen(io, "root", .{ .open_options = .{ .iterate = true } });
+    defer root.close(io);
+    var data: [3000]u8 = undefined;
+    for (&data, 0..) |*c, i| c.* = 'a' + @as(u8, @intCast(i / 1000));
+    try root.writeFile(io, .{ .sub_path = "f.txt", .data = &data });
+    var snap = try Snapshot.open(testing.allocator, io, root, .{});
+    defer snap.deinit(io);
+    const ctx: SnapshotCtx = .{ .snap = &snap };
+    const range = "Range: bytes=0-999,1000-1999,2000-2999\r\n";
+    var b: [16384]u8 = undefined;
+    // Control: untouched, three whole parts and the closing delimiter.
+    var resp = snapGet(&ctx, "/f.txt", range, &b);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    try testing.expect(mem.find(u8, resp, "bytes 2000-2999/3000") != null);
+    try testing.expect(mem.endsWith(u8, resp, "--\r\n"));
+
+    const f = try root.openFile(io, "f.txt", .{ .mode = .read_write });
+    defer f.close(io);
+    try f.setLength(io, 1500); // the second part (1000-1999) is now 500 bytes short
+    resp = snapGet(&ctx, "/f.txt", range, &b);
+    // The server core cannot keep its Content-Length, so the answer is cut
+    // off (or replaced); what matters is that nothing after the short part
+    // went out: no third part, no closing delimiter, no stray CRLF.
+    try testing.expect(mem.find(u8, resp, "bytes 2000-2999/3000") == null);
+    try testing.expect(!mem.endsWith(u8, resp, "--\r\n"));
+    try testing.expect(!mem.endsWith(u8, resp, "\r\n"));
 }
 
 test "serve: directory listing (opt-in) escapes names, off = 403" {
