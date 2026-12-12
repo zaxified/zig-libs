@@ -1497,25 +1497,23 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
         SMark.mark(.caller_error);
     }
     if (misuse) try pr.wrongCalls(&p);
-    if (bent != 0) {
-        try expectErr(p.confirm(conf[0..new_n]), error.ConfirmationMismatch, "a bent confirmation");
-        try pr.terminal(&p, .confirmation, 0, bent, "confirmation blame");
-        SMark.mark(.confirm_mismatch);
-        return;
-    }
-    if (missing != 0) {
-        try expectErr(p.confirm(conf[0..new_n]), error.ConfirmationMissing, "a missing confirmation");
-        try need(p.stage == .finished and p.failed_part == null and p.blame_new == missing, "ConfirmationMissing moved the party or misnamed the missing");
-        if (nj != null) try need(p.new_share != null and p.new_aux != null, "a missing confirmation dropped the outputs");
-        SMark.mark(.confirm_missing);
-        // the full set arrives (the own slot, if any, is ignored)
-        for (0..new_n) |j| if (conf[j] == null) {
-            conf[j] = .{ .digest = w.expected };
-        };
+    if (bent != 0 or missing != 0) {
+        // neither is an abort: the party stays at `.finished` with its outputs
+        if (bent != 0) {
+            try expectErr(p.confirm(conf[0..new_n]), error.ConfirmationMismatch, "a bent confirmation");
+            SMark.mark(.confirm_mismatch);
+        } else {
+            try expectErr(p.confirm(conf[0..new_n]), error.ConfirmationMissing, "a missing confirmation");
+            SMark.mark(.confirm_missing);
+        }
+        try need(p.stage == .finished and p.failed_part == null and p.blame_old == 0 and p.blame_new == (if (bent != 0) bent else missing), "a refused confirmation moved the party or misnamed the senders");
+        if (nj != null) try need(p.new_share != null and p.new_aux != null, "a refused confirmation dropped the outputs");
+        // the honest full set arrives (the own slot, if any, is ignored)
+        for (conf[0..new_n]) |*c| c.* = .{ .digest = w.expected };
         if (!hashEql(p.expected, w.expected)) {
             try expectErr(p.confirm(conf[0..new_n]), error.ConfirmationMismatch, "a late dealing change: every honest confirmation differs");
             const all = if (nj) |me| peers_of[me] else @as(Blame, 0b111);
-            try pr.terminal(&p, .confirmation, 0, all, "late confirmation blame");
+            try need(p.stage == .finished and p.failed_part == null and p.blame_new == all, "late confirmation blame");
             SMark.mark(.confirm_mismatch);
             return;
         }
