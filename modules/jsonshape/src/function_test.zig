@@ -407,3 +407,128 @@ test "deduplicateLocated frees what it allocated" {
     try testing.expectEqual(@as(usize, 2), d.len);
     try testing.expectEqualStrings("$[1]", d[1].path);
 }
+
+// ── delta mutation 2026-12-13: what the first pass of mutants left open ─────
+
+test "compareNormalizedPaths: text that is no Normalized Path compares as far as it parses" {
+    const o = js.compareNormalizedPaths;
+    // no leading `$`: the cursor starts at the first byte
+    try testing.expectEqual(std.math.Order.lt, o("[1]", "[2]"));
+    try testing.expectEqual(std.math.Order.eq, o("['a']", "['a']"));
+    // a byte that is no `[` ends the walk, whatever follows it
+    try testing.expectEqual(std.math.Order.eq, o("$a0", "$a1"));
+    // the `]` of an index is consumed, so the next segment is read
+    try testing.expectEqual(std.math.Order.lt, o("$[1][2]", "$[1][3]"));
+    // `\b \t \n \f \r` are U+0008, U+0009, U+000A, U+000C, U+000D (RFC 9535 §2.7)
+    try testing.expectEqual(std.math.Order.eq, o("$['\\b']", "$['\\u0008']"));
+    try testing.expectEqual(std.math.Order.eq, o("$['\\t']", "$['\\u0009']"));
+    try testing.expectEqual(std.math.Order.eq, o("$['\\n']", "$['\\u000a']"));
+    try testing.expectEqual(std.math.Order.eq, o("$['\\f']", "$['\\u000c']"));
+    try testing.expectEqual(std.math.Order.eq, o("$['\\r']", "$['\\u000d']"));
+    // `\u` takes four hex digits, even when they end the text
+    try testing.expectEqual(std.math.Order.eq, o("$['\\u0041", "$['A"));
+    try testing.expectEqual(std.math.Order.lt, o("$['\\u0041", "$['B"));
+    // and when it does not have them it reads as the letter `u`, no panic
+    try testing.expectEqual(std.math.Order.eq, o("$['\\uZZZZ']", "$['uZZZZ']"));
+    try testing.expectEqual(std.math.Order.eq, o("$['\\u41']", "$['u41']"));
+}
+
+test "a custom function name: digits and underscores after the first letter, 64 bytes at most" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try js.parseDocument(a, "[1,2]", .{});
+    const names = [_][]const u8{ "d2", "to_x", "a_1_b" };
+    for (names) |n| {
+        const fns = [_]js.Function{.{ .name = n, .params = &.{.value}, .result = .value, .call = fnDouble }};
+        const text = try std.fmt.allocPrint(a, "$[?{s}(@)==4]", .{n});
+        const p = try js.compileWith(a, text, null, &fns);
+        const got = try js.query(a, doc, p, .{});
+        try testing.expectEqual(@as(usize, 1), got.len);
+    }
+    // a name of exactly 64 bytes is valid, 65 is not
+    var long: [65]u8 = undefined;
+    @memset(&long, 'a');
+    const ok = [_]js.Function{.{ .name = long[0..64], .params = &.{.value}, .result = .value, .call = fnDouble }};
+    _ = try js.compileWith(a, "$", null, &ok);
+    const bad = [_]js.Function{.{ .name = long[0..65], .params = &.{.value}, .result = .value, .call = fnDouble }};
+    try testing.expectError(error.InvalidRegistry, js.compileWith(a, "$", null, &bad));
+    // a name that is not followed by `(` is no call, wherever the text ends
+    var e = Env.init();
+    defer e.deinit();
+    try e.refused("$[?double");
+    try e.refused("$[?double 1) == 2]");
+}
+
+test "a registry of exactly 256 functions is valid, 257 is not" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fns = try a.alloc(js.Function, 257);
+    for (fns, 0..) |*f, i| f.* = .{ .name = try std.fmt.allocPrint(a, "f{d}", .{i}), .params = &.{.value}, .result = .value, .call = fnDouble };
+    _ = try js.compileWith(a, "$", null, fns[0..256]);
+    try testing.expectError(error.InvalidRegistry, js.compileWith(a, "$", null, fns));
+}
+
+test "a nodelist result of exactly max_matches nodes is allowed; one node is a true test" {
+    var e = Env.init();
+    defer e.deinit();
+    // `many` returns five nodes
+    try testing.expectEqualStrings("$[0]", try e.runOpts("[1]", "$[?many()]", .{ .max_matches = 5 }));
+    // `tail` of two nodes is one node: not empty, so true
+    try testing.expectEqualStrings("$[0]", try e.run("[{\"i\":[1,2]}]", "$[?tail(@.i[*])]"));
+}
+
+/// The least `max_work` with which `path` over `doc` runs.
+fn leastWork(e: *Env, doc: []const u8, path: []const u8) !usize {
+    var lo: usize = 1;
+    var hi: usize = 1 << 22;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (e.runOpts(doc, path, .{ .max_work = mid })) |_| hi = mid else |err| {
+            if (err != error.WorkLimit) return err;
+            lo = mid + 1;
+        }
+    }
+    return lo;
+}
+
+test "the nodes handed to a function and the nodes it returns are charged to the work budget" {
+    var e = Env.init();
+    defer e.deinit();
+    const a = e.arena.allocator();
+    const n = 1000;
+    var doc: std.ArrayList(u8) = .empty;
+    try doc.appendSlice(a, "[{\"i\":[");
+    for (0..n) |i| try doc.print(a, "{s}{d}", .{ if (i == 0) "" else ",", i });
+    try doc.appendSlice(a, "]}]");
+    // the same walk of `@.i[*]`, with the nodes only counted, then handed to a function
+    const plain = try leastWork(&e, doc.items, "$[?count(@.i[*])==1000]");
+    const handed = try leastWork(&e, doc.items, "$[?mylen(@.i[*])==1000]");
+    try testing.expect(handed >= plain + n / 2);
+    // `tail` hands n back as n - 1 nodes more
+    const returned = try leastWork(&e, doc.items, "$[?tail(@.i[*])]");
+    const first_only = try leastWork(&e, doc.items, "$[?first(@.i[*])==0]");
+    try testing.expect(returned >= first_only + n / 2);
+}
+
+test "call nesting as deep as a path may be nests all the way down" {
+    var e = Env.init();
+    defer e.deinit();
+    const a = e.arena.allocator();
+    var deepest: usize = 0;
+    for (1..40) |n| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(a, "$[?");
+        for (0..n) |_| try text.appendSlice(a, "double(");
+        try text.appendSlice(a, "@");
+        for (0..n) |_| try text.append(a, ')');
+        try text.appendSlice(a, ">0]");
+        const p = js.compileWith(a, text.items, null, &test_fns) catch continue;
+        deepest = n;
+        const root = try js.parseDocument(a, "[1]", .{});
+        // whatever the path accepts, the query runs it
+        _ = try js.query(a, root, p, .{});
+    }
+    try testing.expect(deepest >= 8);
+}
