@@ -4,9 +4,10 @@
 //! `postcode_iso3166_alpha2_field` (`postcode_regexes.go`, v10.30.5, MIT,
 //! Copyright (c) 2015 Dean Karn), in `postcode_table.zig`.
 //!
-//! The module does not depend on `regex`, so the patterns are compiled here at
-//! compile time, by a small compiler for exactly the regex dialect the table
-//! uses (literals, `\d`, `[...]` classes with ranges and escapes, `( )`,
+//! The patterns are compiled here at compile time, by a small compiler for
+//! exactly the regex dialect the table uses (the collection's `regex` module
+//! was built and measured instead, and costs a program that has no other use
+//! for it about 35 s of compile time and 150 KB more: SPEC.md *Postcodes*) (literals, `\d`, `[...]` classes with ranges and escapes, `( )`,
 //! `(?: )`, `|`, `?` `*` `+` `{n}` `{n,}` `{n,m}`, `^`, `$`) into a program for
 //! a Pike VM: linear time in the input, no backtracking, no allocation, a
 //! bounded stack. `matches` answers as Go's `regexp.MatchString` does, which

@@ -271,8 +271,9 @@ allocation, never a panic.
 - **Bounds compare as f64** — exact for integers up to 2^53.
 
 Known limits: `pattern` is literal/prefix/suffix/charset and the other string
-shapes only — **there is no regex engine in this module** (pass the caller's
-as `Pattern.matcher`; the repo's `regex` module is not a dependency yet). A JSON array root needs `validateJsonRoot` or a
+shapes only — **there is no general regex engine in this module** (pass the caller's
+as `Pattern.matcher`; the repo's `regex` module is not a dependency, see SPEC *Postcodes*; only
+`validate.postcode` carries a small engine of its own, for its country table). A JSON array root needs `validateJsonRoot` or a
 `[]const T` body (the field-rule schema describes objects). The go-playground
 tag list (~170) is not matched one-for-one — see SPEC *Where we are behind*.
 `min`/`max` are f64, so a bound past 2^53 is the nearest double (`maxInt(i64)` is 2^63); an
