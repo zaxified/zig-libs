@@ -11,6 +11,7 @@ const std = @import("std");
 const entropy = @import("entropy");
 const matrix_json = @import("matrix-json");
 const burn = @import("burn.zig");
+const pbkdf2 = @import("pbkdf2.zig");
 const recovery_key = @import("recovery_key.zig");
 const util = @import("util.zig");
 
@@ -18,7 +19,6 @@ const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
 const CtrHmac = util.CtrHmac;
 const HkdfSha256 = std.crypto.kdf.hkdf.HkdfSha256;
-const HmacSha512 = std.crypto.auth.hmac.sha2.HmacSha512;
 
 pub const algorithm = "m.secret_storage.v1.aes-hmac-sha2";
 /// The one way of making the key from a passphrase.
@@ -116,7 +116,7 @@ pub const Key = struct {
     }
 
     fn passphraseBody(passphrase: []const u8, info: *const Passphrase, out: *Key) void {
-        std.crypto.pwhash.pbkdf2(&out.bytes, passphrase, info.salt, info.iterations, HmacSha512) catch unreachable;
+        pbkdf2.pbkdf2(&out.bytes, passphrase, info.salt, info.iterations) catch unreachable;
     }
 
     /// What the user typed, against the description: a recovery key, or the

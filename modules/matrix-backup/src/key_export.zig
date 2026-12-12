@@ -7,11 +7,11 @@
 const std = @import("std");
 const entropy = @import("entropy");
 const burn = @import("burn.zig");
+const pbkdf2 = @import("pbkdf2.zig");
 const util = @import("util.zig");
 
 const Allocator = std.mem.Allocator;
 const CtrHmac = util.CtrHmac;
-const HmacSha512 = std.crypto.auth.hmac.sha2.HmacSha512;
 
 const header = "-----BEGIN MEGOLM SESSION DATA-----";
 const footer = "-----END MEGOLM SESSION DATA-----";
@@ -124,6 +124,6 @@ fn derive(passphrase: []const u8, salt: *const [16]u8, rounds: u32, out: *CtrHma
 fn deriveBody(passphrase: []const u8, salt: *const [16]u8, rounds: u32, out: *CtrHmac) void {
     var both: [64]u8 = undefined;
     defer std.crypto.secureZero(u8, &both);
-    std.crypto.pwhash.pbkdf2(&both, passphrase, salt, rounds, HmacSha512) catch unreachable;
+    pbkdf2.pbkdf2(&both, passphrase, salt, rounds) catch unreachable;
     out.* = .{ .aes = both[0..32].*, .mac = both[32..].* };
 }
