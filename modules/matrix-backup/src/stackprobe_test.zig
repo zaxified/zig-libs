@@ -9,6 +9,7 @@ const testing = std.testing;
 const sp = @import("testkit").stackprobe;
 const backup = @import("backup.zig");
 const key_export = @import("key_export.zig");
+const pbkdf2 = @import("pbkdf2.zig");
 const recovery_key = @import("recovery_key.zig");
 const secret_storage = @import("secret_storage.zig");
 const util = @import("util.zig");
@@ -32,6 +33,8 @@ var shared: [32]u8 = undefined;
 var backup_prk: [32]u8 = undefined;
 var backup_okm: [80]u8 = undefined;
 var export_okm: [64]u8 = undefined;
+var pbkdf2_dk: [64]u8 = undefined;
+var pbkdf2_pad: [128]u8 = undefined;
 var description: std.json.Value = undefined;
 var encrypted: std.json.Value = undefined;
 var session_data: std.json.Value = undefined;
@@ -77,6 +80,9 @@ fn callBackupSeal() void {
     var fba = scratch();
     _ = backup.seal(fba.allocator(), testing.io, &backup_key.public, plain) catch unreachable;
 }
+fn callPbkdf2() void {
+    pbkdf2.pbkdf2(&pbkdf2_dk, passphrase, "salt", 2) catch unreachable;
+}
 fn callExportOpen() void {
     var fba = scratch();
     _ = key_export.open(fba.allocator(), passphrase, file, .{}) catch unreachable;
@@ -121,5 +127,9 @@ test "STACKPROBE: no secret left under any entry point" {
     _ = try P.run("DecryptionKey.init", callBackupInit, .{}, &.{&key.bytes}, .{});
     _ = try P.run("DecryptionKey.open", callBackupOpen, .{}, &.{ &key.bytes, &shared, &backup_prk, &backup_okm, plain }, .{ .residue = false });
     _ = try P.run("backup.seal", callBackupSeal, .{}, &.{plain}, .{ .residue = false });
+    // `pbkdf2` alone, without the burn wrapper of its callers: it wipes the keyed pad and the block it accumulates. (Copies of
+    // the SHA-512 states that std's compression leaves below are the burn's to scrub, so they are no needles here.)
+    pbkdf2_pad = HmacSha512.init(passphrase).o_key_pad;
+    _ = try P.run("pbkdf2.pbkdf2", callPbkdf2, .{}, &.{ passphrase, &pbkdf2_pad, &pbkdf2_dk }, .{ .residue = false });
     _ = try P.run("key_export.open", callExportOpen, .{}, &.{ passphrase, &export_okm, plain }, .{ .residue = false });
 }

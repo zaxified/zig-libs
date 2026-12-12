@@ -6,7 +6,7 @@
 
 **Scope:** core — matrix-sdk-crypto 0.20.0 `secret_storage`, `backups/keys`, `file_encryption/key_export`; vodozemac `pk_encryption` (surveyed 2026-12-12)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-12 (78/93, 15 eq) · src ab934b200c4b5806
+**Audit:** review 2026-12-12 · mutation 2026-12-13 (113/136, 23 eq) · src 5d8b7cea8dc7a9f9
 
 **Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_BACKUP_FUZZ; every reach label hit; dead-stack probe of every secret entry point in ReleaseFast) · ct 2026-12-12 (ctgrind, native and x86_64 baseline: keys, passphrase and plaintext tainted)
 
