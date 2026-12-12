@@ -13,6 +13,8 @@ const record = @import("record.zig");
 const olm_channel = @import("olm_channel.zig");
 const outbox = @import("outbox.zig");
 const request = @import("request.zig");
+const room_event = @import("room_event.zig");
+const room_key = @import("room_key.zig");
 const store = @import("store.zig");
 const todo = @import("todo.zig");
 const account = @import("account.zig");
@@ -33,6 +35,8 @@ pub const Identity = users.Identity;
 pub const LocalTrust = identity_keys.LocalTrust;
 pub const Trust = identity_keys.Trust;
 pub const ToDevice = olm_channel.ToDevice;
+pub const RoomKeyInfo = room_key.Info;
+pub const Withheld = room_key.Withheld;
 
 pub const Owner = struct {
     pub const version = 1;
@@ -307,6 +311,39 @@ pub const Machine = struct {
         };
         _ = try outbox.addOne(&t, io, "m.room.encrypted", user, id, encrypted);
         try t.commit(.durable);
+    }
+
+    pub const DecryptOptions = room_event.DecryptOptions;
+    pub const DecryptError = room_event.DecryptError;
+    pub const Decrypted = room_event.Decrypted;
+
+    /// Decrypt `event`, an `m.room.encrypted` event of `room` as `/sync` or
+    /// `/messages` has it. Look at `Decrypted.trust` before showing the text as
+    /// the words of its `sender`.
+    ///
+    /// The message's place in its session is remembered with the event's id: the
+    /// same event can be decrypted again, another one with the same text cannot.
+    pub fn decrypt(m: *Machine, arena: Allocator, room: []const u8, event: Value, options: DecryptOptions) DecryptError!Decrypted {
+        return burn.run(burn.machine_burn, DecryptError!Decrypted, decryptBody, .{ m, arena, room, event, options });
+    }
+
+    fn decryptBody(m: *Machine, arena: Allocator, room: []const u8, event: Value, options: DecryptOptions) DecryptError!Decrypted {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const out = try room_event.decrypt(&t, arena, room, event, options);
+        // A mark that is lost in a crash is made again by the next decryption.
+        try t.commit(.relaxed);
+        return out;
+    }
+
+    /// Who said that they keep the key of a session from us, and why. Anybody on
+    /// the way can have written that.
+    pub fn withheld(m: *Machine, arena: Allocator, room: []const u8, session_id: []const u8) Error![]const Withheld {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return room_key.whyWithheld(&t, arena, room, session_id);
     }
 
     /// One device, null if it is not known (yet).

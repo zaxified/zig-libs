@@ -52,26 +52,40 @@ The limit of trust on first use: a server that shows a false master key from the
 - A pre-key message opens the session it names, or makes a new one; a normal message is tried on every session of its sender key. Five sessions are kept per sender key (the specification asks for four or more); the one used for receiving the longest time ago goes first.
 - After decryption the five checks of "Validation of incoming decrypted events" apply. A message that fails one changes nothing: no session is stored and the one-time key stays. A sender whose device is not known *yet* fails nothing: the message is delivered with the trust `unknown_device`.
 - What no session opens is lost. If the device is known, a new session is planned (`claims`), unless one was made with it within the last hour; the device is told with `m.dummy`.
-- `m.room_key`, `m.forwarded_room_key` and `m.secret.send` without encryption are dropped.
+- `m.room_key`, `m.forwarded_room_key` and `m.secret.send` without encryption are dropped. Encrypted, they go into the store; the caller sees which session arrived, never the key.
 - A to-device request is stored, encrypted, together with the advanced session, and goes out under the same transaction id until the server takes it.
 - Events handed to the caller are not in the store: after a crash between `receiveSync` and their handling they are gone (its doc comment says which).
+
+### Room keys and room events
+
+- A room key is kept only if its claimed `session_id` is the signing key inside it. Records belong to a session **and** the user who sent the key over Olm, so a member who passes on a copy of somebody's key first does not take the sender's place; the copy opens only events that name that member as `sender`. Nothing is looked up by `sender_key` or `device_id` of an event (the specification forbids it).
+- A second key for the same session and user: the lower first index wins if both are the same ratchet; if not, the first key stays. Trust never falls.
+- `Decrypted.trust` is what is known of the sending device through cross-signing: `unknown_device`, `unsigned_device`, `verification_violation`, `unverified_user`, `verified`. It is looked up again at every decryption until it is `verified`. `setLocalTrust` does not enter, because it can be taken back and the stored trust cannot. `DecryptOptions.require = .cross_signed` refuses everything below `unverified_user`.
+- The text's `room_id` must be the room. The event's `sender` must be the user who gave the key.
+- The place of each message in its session is stored with a hash of the event's id and time stamp: another event with the same place is `error.Replayed`, the same event can be decrypted any number of times.
+- `m.relates_to` outside the encrypted part is copied into the content unless the sender wrote one inside.
+- `m.room_key.withheld` is not encrypted, so it only explains (`withheld`). It is kept from followed users, until the key arrives.
 
 | Crash between | After the restart | Cost |
 |---|---|---|
 | the `/sync` response and the commit of `receiveSync` | the old position and the old sessions | the server sends the same events again; none lost, none handled twice |
 | making keys and sending `/keys/upload` | the private halves are stored, the keys marked as not uploaded | the same keys are uploaded again |
 | writing a to-device message and sending it, or its answer | the encrypted request is in the store | sent again with the same transaction id; the server delivers it once |
+| `decrypt` and the next durable commit | the message's place may be forgotten | decrypting it again writes it again |
 | `receiveSync` and the caller's handling of `SyncResult` | keys and sessions are stored | the client's own to-device events of that sync are lost |
 | the answer of `/keys/query` or `/keys/claim` and `completed` | the question is still open | asked again; one one-time key of the other device is lost |
-| the server's answer of `/keys/upload` and `completed` | as above | the same upload again; if another device claimed one of those keys meanwhile, a second claim of it fails once |
+| the server's answer of `/keys/upload` and `completed` | the keys still marked as not uploaded | the same upload again; if another device claimed one of those keys meanwhile, a second claim of it fails once |
 
 ### Where this differs from the SDK
 
 1. **The account and the sessions are written in one step.** The SDK writes them separately; a crash in between leaves a used one-time key behind.
 2. **A replaced fallback key is dropped one hour after the new one is uploaded** (section "One-time and fallback keys": remove it "such as after an hour"). The SDK keeps it until the next replacement, a week later.
-3. **A decrypted message that fails the sender or recipient checks leaves no trace.** The SDK keeps the new session and spends the one-time key, so anybody can make it do so with a relabelled message.
+3. **A decrypted message that fails the sender or recipient checks leaves no trace.** The SDK keeps the new session and spends the one-time key.
 4. **Messages are written with the session that received last**, as section "`m.olm.v1.curve25519-aes-sha2`" asks; the SDK takes the one created last.
 5. **No table of seen Olm messages.** The SDK uses one to tell a repeated message from a broken session. Here a repeated message can cause one new session an hour.
+6. **Replayed room messages are refused here** (section "`m.megolm.v1.aes-sha2`": "Clients must guard against replay attacks"). The SDK returns the message index and leaves the check to its user.
+7. **A room event whose `sender` is not the owner of the session is an error.** The SDK returns the text with the state `MismatchedSender` when the caller asked for no trust.
+8. **A room key under a wrong `session_id` is refused.** The SDK ignores the claimed id.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -81,7 +95,8 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 - One-time keys: 50 on the server, whatever count it reports.
 - Users per `/keys/query`: 250. Answers for users who were not asked about are ignored.
 - Devices per `/keys/claim`: 250. Olm sessions per sender key: 5. New sessions with a device that cannot be understood: one an hour.
-- Base64 text of an Olm message: 128 KiB.
+- Base64 text of an Olm message: 128 KiB; of a room message: 65 536 bytes.
+- Not limited: the number of room keys and of withheld notices. A cap would lose messages, and whoever can send one kind can send the other; `Table.inbound` takes about 600 bytes a key, `Table.replays` about 100 bytes a message.
 - Devices of one user: 5 000; with more, the answer for that user is dropped and the old list stays.
 - `device_display_name` is not signed; `Device.display_name` is whatever the server says.
 
@@ -93,11 +108,11 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 
 ## Verification
 
-`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK and from a device that gets one field wrong at a time, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
+`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events and from a device that gets one field wrong at a time, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
 
 ## Open
 
-- Room keys and messages; cross-signing; key requests and secret sharing; verification; backup; attachments.
+- Sending room messages; cross-signing; key requests and secret sharing; verification; backup; attachments.
 
 ## Backlog / deferred
 

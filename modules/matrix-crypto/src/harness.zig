@@ -226,6 +226,27 @@ pub const Server = struct {
         });
     }
 
+    /// `/keys/device_signing/upload`.
+    pub fn uploadSigningKeys(s: *Server, user: []const u8, body: Value) !void {
+        for (kinds, &s.cross_signing) |kind, *map|
+            try map.put(s.arena, user, json.get(body, try s.arena.print("{s}_key", .{kind})).?);
+    }
+
+    /// `/keys/signatures/upload`: the signatures go to the key or device they are for.
+    pub fn uploadSignatures(s: *Server, body: Value) !void {
+        const a = s.arena;
+        for (body.object.keys(), body.object.values()) |user, by_key| for (by_key.object.keys(), by_key.object.values()) |name, signed| {
+            const target = if (s.devices.getPtr(user).?.object.getPtr(name)) |d| d else for (&s.cross_signing) |*map| {
+                const k = map.getPtr(user) orelse continue;
+                if (std.mem.endsWith(u8, json.get(k.*, "keys").?.object.keys()[0], name)) break k;
+            } else return error.NoSuchKey;
+            target.* = try json.clone(a, target.*);
+            const new = json.get(signed, "signatures").?.object;
+            for (new.keys(), new.values()) |signer, list| for (list.object.keys(), list.object.values()) |id, signature|
+                try json.putNested(a, &target.object.getPtr("signatures").?.object, signer, id, signature);
+        };
+    }
+
     pub fn claim(s: *Server, body: Value) !Value {
         const a = s.arena;
         var out: std.json.ObjectMap = .empty;
@@ -275,6 +296,28 @@ fn toDeviceBody(a: Allocator, r: request.Request) !Value {
 
 /// One `OlmMachine` of the other client.
 pub const Sdk = struct {
+    /// Make a cross-signing identity and sign the device with it.
+    pub fn bootstrap(c: Sdk) !void {
+        const r = try c.p.call(.{ .op = "bootstrap", .m = c.m, .reset = false });
+        if (json.object(r, "keys_upload")) |u| try c.send(u);
+        try c.s.uploadSigningKeys(c.user, json.get(r, "signing_keys").?);
+        try c.s.uploadSignatures(json.get(r, "signatures").?);
+    }
+
+    /// Give `users` the key of `room`.
+    pub fn share(c: Sdk, room: []const u8, to: []const []const u8) !void {
+        const list = try strings(c.p.arena, to);
+        const missing = try c.p.call(.{ .op = "missing_sessions", .m = c.m, .users = list });
+        if (missing != .null) try c.send(missing);
+        for ((try c.p.call(.{ .op = "share", .m = c.m, .room = room, .users = list, .strategy = "all" })).array.items) |r| try c.send(r);
+    }
+
+    /// The encrypted event for `content`, as the server would pass it on.
+    pub fn say(c: Sdk, room: []const u8, id: []const u8, content: Value) !Value {
+        const encrypted = try c.p.call(.{ .op = "encrypt", .m = c.m, .room = room, .type = "m.room.message", .content = content });
+        return roomEvent(c.p.arena, c.user, room, id, encrypted);
+    }
+
     p: *Peer,
     s: *Server,
     m: []const u8,
@@ -501,6 +544,21 @@ pub const World = struct {
         return (try w.memory.store().scan(w.a(), table, "", null, 1000)).len;
     }
 };
+
+pub fn roomEvent(a: Allocator, sender: []const u8, room: []const u8, id: []const u8, content: Value) !Value {
+    return json.build(a, .{ .type = "m.room.encrypted", .sender = sender, .room_id = room, .event_id = id, .origin_server_ts = t0, .content = content });
+}
+
+/// The SDK's `VerificationState` as our trust.
+pub fn sdkTrust(state: Value) !machine.Trust {
+    if (state == .string) return if (std.mem.eql(u8, state.string, "Verified")) .verified else error.UnknownState;
+    const why = json.get(state, "Unverified") orelse return error.UnknownState;
+    if (why == .object) return .unknown_device; // { "None": … }
+    const names = [_][]const u8{ "UnsignedDevice", "VerificationViolation", "UnverifiedIdentity" };
+    for (names, [_]machine.Trust{ .unsigned_device, .verification_violation, .unverified_user }) |n, t|
+        if (std.mem.eql(u8, why.string, n)) return t;
+    return error.UnknownState;
+}
 
 /// A device whose messages the test writes itself, right or wrong.
 pub const Fake = struct {

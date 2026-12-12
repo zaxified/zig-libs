@@ -60,7 +60,7 @@ pub const Txn = struct {
     next_batch: ?[]const u8 = null,
     committed: bool = false,
     /// To-device requests made in this step.
-    queued: u16 = 0,
+    queued: u32 = 0,
     /// Our signed device keys, made once.
     device_keys: ?std.json.Value = null,
 

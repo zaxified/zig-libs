@@ -26,9 +26,10 @@ const Record = struct {
 /// The id sorts after every earlier one.
 pub fn add(t: *Txn, io: std.Io, event_type: []const u8, messages: Value) Allocator.Error!request.RequestId {
     var bytes: [16]u8 = undefined;
-    std.mem.writeInt(u64, bytes[0..8], (t.m.generation + 1) << 16 | t.queued, .big);
-    t.queued += 1;
-    io.random(bytes[8..]);
+    std.mem.writeInt(u48, bytes[0..6], @intCast(t.m.generation + 1), .big);
+    std.mem.writeInt(u32, bytes[6..10], t.queued, .big);
+    t.queued += 1; // each one takes memory: 2^32 do not fit
+    io.random(bytes[10..]);
     const id = std.fmt.bytesToHex(bytes, .lower);
     try t.put(.outbox, &id, Record{ .event_type = event_type, .messages = try json.text(t.arena(), messages) });
     return id;

@@ -41,6 +41,14 @@ for their devices whenever `/sync` says they changed. `device`, `devices` and
 a new identity for that user: show it, then `pin` or `withdrawVerification` when
 your user accepts it.
 
+## Reading rooms
+
+`decrypt` takes an `m.room.encrypted` event as the server sent it. Show the text
+together with `Decrypted.trust`; `.require = .cross_signed` refuses senders whose
+device is not signed by its owner. On `error.MissingRoomKey` keep the event and
+try again when `receiveSync` reports a `room_key` for its session; `withheld` may
+say why there is none.
+
 ## The store
 
 `Store` is three functions over an ordered key/value store; `commit` has to be

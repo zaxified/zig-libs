@@ -281,9 +281,11 @@ pub fn deviceByKey(t: *Txn, user: []const u8, curve25519: *const [32]u8) txn.Err
 }
 
 /// What can be said of a message from `r`, a device of `user`; null: no such device.
-pub fn trustOf(t: *Txn, user: []const u8, r: ?*const DeviceRecord) txn.Error!identity.Trust {
+/// `.cross_signing` leaves `setLocalTrust` out: for what is stored and stays
+/// when the local decision is taken back.
+pub fn trustOf(t: *Txn, user: []const u8, r: ?*const DeviceRecord, by: enum { anything, cross_signing }) txn.Error!identity.Trust {
     const d = r orelse return .unknown_device;
-    if (d.trust == .verified) return .verified;
+    if (by == .anything and d.trust == .verified) return .verified;
     if (!d.cross_signed) return .unsigned_device;
     if (try userVerified(t, user)) return .verified;
     const i = try t.get(IdentityRecord, .identities, user) orelse return .unsigned_device;

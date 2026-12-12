@@ -13,6 +13,7 @@ const json = @import("json.zig");
 const outbox = @import("outbox.zig");
 const record = @import("record.zig");
 const request = @import("request.zig");
+const room_key = @import("room_key.zig");
 const store = @import("store.zig");
 const todo = @import("todo.zig");
 const txn = @import("txn.zig");
@@ -44,6 +45,9 @@ const SessionRecord = struct {
 /// What became of one to-device event.
 pub const ToDevice = union(enum) {
     decrypted: Decrypted,
+    /// `m.room_key`: messages that could not be decrypted may be readable now.
+    /// The key itself is only in the store.
+    room_key: room_key.Info,
     /// Came without encryption: anybody on the way may have written it.
     plaintext: Value,
     /// An Olm message that no session opens. A new session is made, at most one
@@ -81,6 +85,8 @@ pub const ToDevice = union(enum) {
         misattributed,
         /// Dehydrated devices only receive.
         dehydrated_device,
+        /// A forwarded key or a secret nobody here asked for.
+        not_requested,
     };
 };
 
@@ -94,6 +100,7 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
     _ = matrix_json.UserId.parse(sender) catch return ignored(event, .malformed);
     if (!std.mem.eql(u8, event_type, "m.room.encrypted")) {
         for (secret_types) |s| if (std.mem.eql(u8, s, event_type)) return ignored(event, .not_encrypted);
+        if (std.mem.eql(u8, event_type, "m.room_key.withheld")) try room_key.withheld(t, sender, content);
         return .{ .plaintext = event };
     }
     const algorithm = json.string(content, "algorithm") orelse return ignored(event, .malformed);
@@ -113,14 +120,28 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
     // Nothing is kept of a message that is not what it says: not the session,
     // and the one-time key stays usable for the one it was meant for.
     errdefer opened.drop(t);
-    switch (try check(t, arena, sender, &sender_key, opened.plaintext)) {
+    switch (try check(t, sender, &sender_key, opened.plaintext)) {
         .refused => |why| {
             opened.drop(t);
             return ignored(event, why);
         },
-        .ok => |d| {
+        .ok => |m| {
             try opened.keep(t, sender, &sender_key);
-            return .{ .decrypted = d };
+            if (std.mem.eql(u8, m.event_type, "m.room_key")) {
+                const key_algorithm = json.string(m.content, "algorithm") orelse "";
+                if (!std.mem.eql(u8, key_algorithm, account.algorithms.megolm_v1)) return ignored(event, .unsupported_algorithm);
+                const info = try room_key.receive(t, arena, sender, &sender_key, &m.signing_key, if (m.device) |*d| d else null, m.content) orelse
+                    return ignored(event, .malformed);
+                return .{ .room_key = info };
+            }
+            // Key material no part of this module asked for.
+            for (secret_types) |s| if (std.mem.eql(u8, s, m.event_type)) return ignored(event, .not_requested);
+            return .{ .decrypted = .{
+                .event = try json.clone(arena, try json.build(t.arena(), .{ .type = m.event_type, .sender = sender, .content = m.content })),
+                .sender_key = sender_key,
+                .sender_device = if (m.device) |d| try arena.dupe(u8, d.name) else null,
+                .sender_trust = try users.trustOf(t, sender, if (m.device) |*d| &d.record else null, .anything),
+            } };
         },
     }
 }
@@ -253,12 +274,21 @@ fn decrypt(t: *Txn, io: std.Io, session: *olm.Session, message: *const olm.OlmMe
     };
 }
 
-const Checked = union(enum) { ok: ToDevice.Decrypted, refused: ToDevice.Reason };
+/// What an honest message says. Points into the step's memory.
+const Content = struct {
+    event_type: []const u8,
+    content: Value,
+    /// The ed25519 key of the sending device.
+    signing_key: [32]u8,
+    device: ?users.Found,
+};
+
+const Checked = union(enum) { ok: Content, refused: ToDevice.Reason };
 
 /// Section "Validation of incoming decrypted events". A sender whose device is
 /// not known (yet) passes as `unknown_device`: that is a fact about our list,
 /// not about the message.
-fn check(t: *Txn, arena: Allocator, sender: []const u8, sender_key: *const [32]u8, plaintext: []const u8) txn.Error!Checked {
+fn check(t: *Txn, sender: []const u8, sender_key: *const [32]u8, plaintext: []const u8) txn.Error!Checked {
     const a = t.arena();
     const payload = matrix_json.parse(a, plaintext, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -291,12 +321,7 @@ fn check(t: *Txn, arena: Allocator, sender: []const u8, sender_key: *const [32]u
     }
     if (device) |d| if (json.get(try identity.parseStored(a, d.record.keys), "dehydrated")) |v| if (v == .bool and v.bool)
         return .{ .refused = .dehydrated_device };
-    return .{ .ok = .{
-        .event = try json.clone(arena, try json.build(a, .{ .type = event_type, .sender = sender, .content = content })),
-        .sender_key = sender_key.*,
-        .sender_device = if (device) |d| try arena.dupe(u8, d.name) else null,
-        .sender_trust = try users.trustOf(t, sender, if (device) |*d| &d.record else null),
-    } };
+    return .{ .ok = .{ .event_type = event_type, .content = content, .signing_key = signing_key, .device = device } };
 }
 
 /// No session opens what this device sends: plan a new one, unless there is a young one.

@@ -93,13 +93,13 @@ pub const Store = struct {
 /// reach into the next, and a key of the first parts is a prefix of the whole.
 pub fn join(gpa: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
     var n: usize = 0;
-    for (parts) |p| n += 2 + p.len;
+    for (parts) |p| n += 4 + p.len;
     const out = try gpa.alloc(u8, n);
     var pos: usize = 0;
     for (parts) |p| {
-        std.mem.writeInt(u16, out[pos..][0..2], @intCast(p.len), .big);
-        @memcpy(out[pos + 2 ..][0..p.len], p);
-        pos += 2 + p.len;
+        std.mem.writeInt(u32, out[pos..][0..4], @intCast(p.len), .big);
+        @memcpy(out[pos + 4 ..][0..p.len], p);
+        pos += 4 + p.len;
     }
     return out;
 }
@@ -108,11 +108,11 @@ pub fn join(gpa: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
 pub fn part(key: []const u8, index: usize) error{CorruptStore}![]const u8 {
     var rest = key;
     var i: usize = 0;
-    while (rest.len >= 2) : (i += 1) {
-        const n = std.mem.readInt(u16, rest[0..2], .big);
-        if (n > rest.len - 2) break;
-        if (i == index) return rest[2..][0..n];
-        rest = rest[2 + n ..];
+    while (rest.len >= 4) : (i += 1) {
+        const n = std.mem.readInt(u32, rest[0..4], .big);
+        if (n > rest.len - 4) break;
+        if (i == index) return rest[4..][0..n];
+        rest = rest[4 + n ..];
     }
     return error.CorruptStore;
 }
@@ -223,7 +223,7 @@ test "keys: a part keeps to itself, and the first parts are a prefix" {
     const a = testing.allocator;
     const k = try join(a, &.{ "ab", "", "c" });
     defer a.free(k);
-    try testing.expectEqualSlices(u8, "\x00\x02ab\x00\x00\x00\x01c", k);
+    try testing.expectEqualSlices(u8, "\x00\x00\x00\x02ab\x00\x00\x00\x00\x00\x00\x00\x01c", k);
     const other = try join(a, &.{ "a", "b\x00\x00", "c" });
     defer a.free(other);
     try testing.expect(!std.mem.eql(u8, k, other));

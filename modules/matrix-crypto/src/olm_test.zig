@@ -24,17 +24,6 @@ const bob = "@bob:example.org";
 const t0 = harness.t0;
 const hour = 3600 * 1000;
 
-/// The SDK's `VerificationState` as our trust.
-fn sdkTrust(state: Value) !identity.Trust {
-    if (state == .string) return if (std.mem.eql(u8, state.string, "Verified")) .verified else error.UnknownState;
-    const why = json.get(state, "Unverified") orelse return error.UnknownState;
-    if (why == .object) return .unknown_device; // { "None": … }
-    const names = [_][]const u8{ "UnsignedDevice", "VerificationViolation", "UnverifiedIdentity" };
-    for (names, [_]identity.Trust{ .unsigned_device, .verification_violation, .unverified_user }) |n, t|
-        if (std.mem.eql(u8, why.string, n)) return t;
-    return error.UnknownState;
-}
-
 fn ping(a: std.mem.Allocator, n: i64) !Value {
     return json.build(a, .{ .n = n });
 }
@@ -50,25 +39,13 @@ test "messages go both ways between this machine and matrix-sdk-crypto" {
     _ = try sdk.pump();
     _ = try peer.call(.{ .op = "track", .m = "bob", .users = try harness.strings(a, &.{alice.user}) });
     _ = try sdk.pump();
-    const alice_only = try harness.strings(a, &.{alice.user});
-    const Share = struct {
-        fn do(p: *harness.Peer, s: harness.Sdk, room: []const u8, users: Value) !void {
-            const requests = (try p.call(.{ .op = "share", .m = "bob", .room = room, .users = users, .strategy = "all" })).array.items;
-            try testing.expectEqual(1, requests.len);
-            for (requests) |r| try s.send(r);
-        }
-    };
-
     // He starts: a pre-key message from somebody we do not follow.
-    try sdk.send(try peer.call(.{ .op = "missing_sessions", .m = "bob", .users = alice_only }));
-    try Share.do(&peer, sdk, "!one:example.org", alice_only);
-    const first = (try w.receive(t0))[0].decrypted;
-    try testing.expectEqualStrings("m.room_key", json.string(first.event, "type").?);
-    try testing.expectEqualStrings(bob, json.string(first.event, "sender").?);
-    try testing.expectEqualStrings("!one:example.org", json.string(json.get(first.event, "content").?, "room_id").?);
+    try sdk.share("!one:example.org", &.{alice.user});
+    const first = (try w.receive(t0))[0].room_key;
+    try testing.expectEqualStrings(bob, first.sender.?);
+    try testing.expectEqualStrings("!one:example.org", first.room);
     // He sends his device keys along, so the device is known although nobody asked for it.
-    try testing.expectEqual(.unsigned_device, first.sender_trust);
-    try testing.expectEqualStrings("BOBDEVICE", first.sender_device.?);
+    try testing.expectEqual(.unsigned_device, first.trust);
     try testing.expectEqual(49, w.m.account.one_time_keys.items.len);
 
     // We answer on the same session, twice, and the messages overtake each other.
@@ -86,14 +63,14 @@ test "messages go both ways between this machine and matrix-sdk-crypto" {
         const event = json.get(e, "decrypted").?;
         try testing.expectEqualStrings("org.example.ping", json.string(event, "type").?);
         try testing.expectEqual(n, json.integer(json.get(event, "content").?, "n").?);
-        try testing.expectEqual(.unsigned_device, try sdkTrust(json.get(e, "state").?));
+        try testing.expectEqual(.unsigned_device, try harness.sdkTrust(json.get(e, "state").?));
     }
     // Both sides have received now: normal messages from here on.
-    try Share.do(&peer, sdk, "!two:example.org", alice_only);
+    try sdk.share("!two:example.org", &.{alice.user});
     const waiting = w.server.inboxes.get("@alice:example.org ALICEDEVICE").?.items;
     const text = json.get(json.get(waiting[0], "content").?, "ciphertext").?.object.values()[0];
     try testing.expectEqual(1, json.integer(text, "type").?);
-    try testing.expectEqualStrings("!two:example.org", json.string(json.get((try w.receive(t0))[0].decrypted.event, "content").?, "room_id").?);
+    try testing.expectEqualStrings("!two:example.org", (try w.receive(t0))[0].room_key.room);
     try testing.expectEqual(1, try w.stored(.olm_sessions));
 
     // Our side loses the session: his next message is lost, and a new session replaces it.
@@ -104,7 +81,7 @@ test "messages go both ways between this machine and matrix-sdk-crypto" {
         for (try t.scan(.olm_sessions, "")) |e| try t.delete(.olm_sessions, e.key);
         try t.commit(.durable);
     }
-    try Share.do(&peer, sdk, "!three:example.org", alice_only);
+    try sdk.share("!three:example.org", &.{alice.user});
     try testing.expect((try w.receive(t0))[0] == .undecryptable);
     const claims = try w.outgoing(t0);
     try testing.expectEqual(1, claims.len);
