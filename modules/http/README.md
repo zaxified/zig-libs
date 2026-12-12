@@ -837,7 +837,9 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   an `Upload.finish`. `body_read_timeout_ms` (client and per request, off by
   default) limits one socket read of a streamed response body, restarted by
   every read that returns: a stall is `error.ReadFailed` from the reader and
-  `Response.readFailure()` says `error.Timeout`, the connection is not pooled.
+  `Response.readFailure()` says `error.Timeout`, the connection is not pooled
+  (over h2 the limit is per stream: that stream is canceled, the connection
+  and its other streams carry on).
   **Not** bounded: the total time of a body read through
   `Response.reader` (the caller drives those reads), an `H2Session` past its
   dial, and anything at all on an `Io` that cannot supply a unit of

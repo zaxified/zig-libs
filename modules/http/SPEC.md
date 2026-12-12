@@ -197,7 +197,9 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   failure was the cancelation (the `Client` reads the socket reader's error), else a failed read latches the session
   as `ConnectionClosed`. Over TLS a read canceled inside a record may leave the record layer unusable, which then
   fails the session: an h2 request's `total_timeout_ms` firing while it is the reader can cost the other requests on
-  that connection (Go avoids this with its dedicated read loop).
+  that connection (Go avoids this with its dedicated read loop). The body stall limit (`body_read_timeout_ms`) is not
+  like that: its read gives up between two reads of the record layer without consuming a byte, so it fails only its own
+  stream (§ Client body stall limit).
 - *Client (`Options.http2`):* an h2 connection stays in the pool while exchanges run on it: a checkout that finds one
   pins it (a reference), opens an exchange `Conn` on it (own head and body buffers, `parent` = the connection,
   `H2Stream` = the stream's state) and drops the pin; a dialed one goes into the pool the same way. A connection is
@@ -776,6 +778,19 @@ upgraded 101 connection, nor the total duration of a body that trickles (`readAl
   one-operation `std.Io.Batch` with a timeout (a poll in `Io.Threaded`: no task, so it also works with
   `inline_blocking`); `retire` puts the std vtable back before a connection is pooled. Off = the vtable is never touched.
   An `Io` that cannot run the batch (`ConcurrencyUnavailable`) reads unbounded.
+- **h2 (shared connection):** the limit is per STREAM, not per socket: `Session.setStallLimit(sid, ms)`, enforced in
+  `waitBody`. The stream's clock restarts on any frame that lands on that stream (HEADERS, DATA incl. an empty one,
+  trailers), never on the socket's or other streams' traffic. A follower waits on `progress` with its own deadline, so
+  it ends on time whatever the leader is doing (even a leader with no limit parked in a blocking read), and its
+  RST_STREAM CANCEL goes out under the session lock without waiting for the leader. A leader reads the transport with
+  the time that REMAINS until its own deadline (`Sync.read_deadline`; the timed socket reader is armed once, by
+  `Sync.read_arm`, under the lock, when a leader first has a deadline). If that read gives up, nothing is latched:
+  the TLS reader fails a read it could not complete without consuming or flagging anything (a record cut in the
+  middle stays buffered and the next read resumes it, `tlsclient` `readIndirect`), and the h2 state machine takes bytes
+  in any chunking. So even a stall in the middle of a record or frame fails only that stream (`error.Timeout`,
+  `h2_client.Error.Timeout`), the connection stays pooled and usable, and the next waiter takes over the read. Not
+  covered on h2: a head wait (`total_timeout_ms`) and a single-owner `Session` (no `Sync`, no clock; the limit has no
+  effect there).
 - **Failure:** a stalled read is `error.ReadFailed` from `Response.reader()`, `Response.readFailure()` says `error.Timeout`
   (`Conn.read_timed_out`, checked before the parked `Canceled`), the connection is never pooled. A cancelation during the
   read is recorded in `sr.err` as std does and stays `error.Canceled`.

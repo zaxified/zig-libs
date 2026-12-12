@@ -200,7 +200,12 @@ pub const Options = struct {
     /// stalled read ends in `error.ReadFailed` from `Response.reader()` and
     /// `Response.readFailure` names it `error.Timeout`; the connection is
     /// closed, never pooled. 0 (default) = no limit. Overridden per request
-    /// by `RequestOptions.body_read_timeout_ms`. The head is bounded by
+    /// by `RequestOptions.body_read_timeout_ms`. Over h2 (`Options.http2`)
+    /// the limit is the STREAM's own: nothing at all (a head, DATA or
+    /// trailer frame) arriving on that stream for the limit cancels it
+    /// (RST_STREAM CANCEL); the other streams and the connection carry on,
+    /// and other streams' traffic does not keep a stalled one alive. The
+    /// head is bounded by
     /// `total_timeout_ms` and is not covered; neither is an upgraded (101)
     /// connection. Needs no task: the read is a `std.Io` batch with a
     /// timeout (a poll), so it also works with `inline_blocking`; an `Io`
@@ -377,6 +382,9 @@ pub const Http2 = struct {
         upload_writer: *const fn (conn: *Conn) *std.Io.Writer,
         finish_upload: *const fn (conn: *Conn) Error!h1.ResponseHead,
         setup_body: *const fn (conn: *Conn, method: http.Method) void,
+        /// `Options.body_read_timeout_ms` for an h2 exchange: the stream's
+        /// own stall limit (`h2_client.Session.setStallLimit`).
+        arm_stall: *const fn (conn: *Conn, ms: u32) void,
         drained: *const fn (conn: *const Conn) bool,
         read_failure: *const fn (conn: *const Conn) ?Error,
         trailer: *const fn (conn: *const Conn, name: []const u8) ?[]const u8,
@@ -1359,7 +1367,7 @@ fn retire(c: *Client, conn: *Conn) void {
     else
         conn.keep_alive_eligible and isBodyDrained(conn);
     // A pooled connection reads its next head untimed again.
-    conn.disarmBodyTimeout();
+    if (conn.h2 == null) conn.disarmBodyTimeout();
     if (c.options.pool.enabled and reusable) {
         c.pool.release(conn, c.nowMs());
     } else {
@@ -1448,8 +1456,9 @@ fn makeResponse(c: *Client, conn: *Conn, method: http.Method, head: h1.ResponseH
     // Stall limit on the body's socket reads (h1; see `armBodyTimeout`). Not
     // for an upgraded connection: it is not a body, and a client-wide limit
     // must not time the protocol that follows a 101.
-    if (read_timeout_ms != 0 and conn.h2 == null and head.status != 101 and conn.body != .none and !conn.synthetic)
-        conn.armBodyTimeout(read_timeout_ms);
+    if (read_timeout_ms != 0 and head.status != 101 and conn.body != .none and !conn.synthetic) {
+        if (conn.h2 == null) conn.armBodyTimeout(read_timeout_ms) else c.options.http2.?.vt.arm_stall(conn, read_timeout_ms);
+    }
     var res: Response = .{ .status = head.status, .reason = head.reason, .head = head, .conn = conn };
     if (asked_gzip and has_body) if (head.header("content-encoding")) |ce| {
         if (std.ascii.eqlIgnoreCase(ce, "gzip")) {
@@ -2271,6 +2280,9 @@ const Conn = struct {
     const timed_sr_vtable: std.Io.Reader.VTable = .{ .stream = timedStream, .readVec = timedReadVec };
 
     fn timedStream(io_r: *std.Io.Reader, io_w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const r: *net.Stream.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+        const conn: *Conn = @alignCast(@fieldParentPtr("sr", r));
+        if (conn.h2 != null and conn.h2.?.sync.read_deadline == null) return conn.sr_vtable.?.stream(io_r, io_w, limit);
         const dest = limit.slice(try io_w.writableSliceGreedy(1));
         var data: [1][]u8 = .{dest};
         const n = try timedReadVec(io_r, &data);
@@ -2287,6 +2299,12 @@ const Conn = struct {
         const r: *net.Stream.Reader = @alignCast(@fieldParentPtr("interface", io_r));
         const conn: *Conn = @alignCast(@fieldParentPtr("sr", r));
         const io = r.io;
+        // An h2 connection is shared: the timeout is the leader's own
+        // stream's (`Session.Sync.read_deadline`); no deadline = the std read.
+        const timeout: std.Io.Timeout = if (conn.h2) |h| t: {
+            const d = h.sync.read_deadline orelse return conn.sr_vtable.?.readVec(io_r, data);
+            break :t .{ .deadline = d };
+        } else .{ .duration = .{ .raw = .fromMilliseconds(conn.body_read_timeout_ms), .clock = .awake } };
         var iovecs: [8][]u8 = undefined;
         const dest_n, const data_size = try io_r.writableVector(&iovecs, data);
         const dest = iovecs[0..dest_n];
@@ -2300,12 +2318,17 @@ const Conn = struct {
         var batch: std.Io.Batch = .init(&storage);
         defer batch.cancel(io);
         batch.addAt(0, op);
-        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(conn.body_read_timeout_ms), .clock = .awake } };
         const result = res: {
             batch.awaitConcurrent(io, timeout) catch |err| switch (err) {
                 error.Timeout => {
-                    conn.read_timed_out = true;
-                    conn.keep_alive_eligible = false;
+                    if (conn.h2) |h| {
+                        // Only the leader's stream is out of time: the
+                        // session is intact (`Session.pumpUntil`).
+                        h.sync.read_timed_out = true;
+                    } else {
+                        conn.read_timed_out = true;
+                        conn.keep_alive_eligible = false;
+                    }
                     return error.ReadFailed;
                 },
                 error.Canceled => {
@@ -2444,6 +2467,7 @@ const h2glue = struct {
         .upload_writer = uploadWriter,
         .finish_upload = finishUpload,
         .setup_body = setupBodyH2,
+        .arm_stall = armStall,
         .drained = drained,
         .read_failure = readFailure,
         .trailer = trailer,
@@ -2468,7 +2492,24 @@ const h2glue = struct {
             return mapError(conn, err);
         h.session.share(&h.sync);
         h.sync.read_canceled = .{ .ctx = conn, .func = readCanceled };
+        h.sync.read_arm = .{ .ctx = conn, .func = armRead };
         conn.h2 = h;
+    }
+
+    /// A leader with a stall deadline is about to read the socket (under the
+    /// session lock, no read running): put the timed reader in place. It
+    /// stays; without a deadline it hands every read to std's.
+    fn armRead(ctx: *anyopaque) void {
+        const conn: *Conn = @ptrCast(@alignCast(ctx));
+        if (conn.sr_vtable == null) conn.armBodyTimeout(0);
+    }
+
+    /// Give the exchange's stream its stall limit.
+    fn armStall(conn: *Conn, ms: u32) void {
+        const st = conn.h2_stream.?;
+        st.shared.sync.lock();
+        defer unlock(st.shared);
+        st.shared.session.setStallLimit(st.sid.?, ms);
     }
 
     /// The reader's failure was its task's cancelation, not the socket's:
@@ -2770,6 +2811,8 @@ const h2glue = struct {
             error.BodyTooLarge => error.BodyTooLarge,
             // A task canceled while it waited on the shared session.
             error.Canceled => error.Canceled,
+            // This stream's `body_read_timeout_ms` (`Session.setStallLimit`).
+            error.Timeout => error.Timeout,
             error.OutOfMemory => error.OutOfMemory,
             // `readBody` with an empty buffer; the body reader never passes one.
             error.EmptyBuffer => error.ReadFailed,

@@ -489,3 +489,229 @@ test "body_read_timeout_ms: over TLS one record per half limit does not time out
         .{ .bytes = "ef", .delay_ms = 150 },
     }, 300, tlsTrickle);
 }
+
+// ── over h2 (TLS, ALPN) ─────────────────────────────────────────────────────
+
+const Server = @import("Server.zig");
+const http = @import("root.zig");
+const h2 = @import("h2.zig");
+const hpack = @import("hpack.zig");
+
+/// A `Writer` in front of the socket writer that, when `split_next` is set,
+/// delivers the next write in two halves with a pause between: a TLS record
+/// cut in the middle on the wire.
+const SplitWriter = struct {
+    io: std.Io,
+    inner: *std.Io.Writer,
+    split_next: std.atomic.Value(bool) = .init(false),
+    pause_ms: u32 = 700,
+    w: std.Io.Writer,
+
+    fn init(io: std.Io, inner: *std.Io.Writer, buffer: []u8) SplitWriter {
+        return .{ .io = io, .inner = inner, .w = .{ .vtable = &.{ .drain = drain }, .buffer = buffer } };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const s: *SplitWriter = @alignCast(@fieldParentPtr("w", w));
+        var total: usize = w.end;
+        try s.put(w.buffer[0..w.end]);
+        for (data[0 .. data.len - 1]) |d| {
+            try s.put(d);
+            total += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            try s.put(last);
+            total += last.len;
+        }
+        s.inner.flush() catch return error.WriteFailed;
+        return w.consume(total);
+    }
+
+    fn put(s: *SplitWriter, bytes: []const u8) std.Io.Writer.Error!void {
+        if (bytes.len > 8 and s.split_next.swap(false, .acq_rel)) {
+            const half = bytes.len / 2;
+            s.inner.writeAll(bytes[0..half]) catch return error.WriteFailed;
+            s.inner.flush() catch return error.WriteFailed;
+            s.io.sleep(.fromMilliseconds(s.pause_ms), .awake) catch {};
+            s.inner.writeAll(bytes[half..]) catch return error.WriteFailed;
+            return;
+        }
+        s.inner.writeAll(bytes) catch return error.WriteFailed;
+    }
+};
+
+/// A raw h2 origin over TLS (`h2.Connection` in server role): `/stall`
+/// answers HEADERS + "abc" and then nothing, anything else a whole "ok".
+/// Records the RST_STREAM it receives.
+const H2Peer = struct {
+    io: std.Io,
+    server: net.Server,
+    ck: tlsserver.CertifiedKey,
+    rst_cancel: std.atomic.Value(u32) = .init(0),
+    requests: std.atomic.Value(u32) = .init(0),
+
+    fn run(o: *H2Peer) void {
+        o.serve() catch {};
+    }
+
+    fn serve(o: *H2Peer) !void {
+        const gpa = testing.allocator;
+        const ck = o.ck;
+        var prng = std.Random.DefaultPrng.init(0x302);
+        const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &ck }, .random = prng.random(), .alpn_protocols = &.{http.alpn_h2} };
+        const stream = try o.server.accept(o.io);
+        defer stream.close(o.io);
+        const in_buf = try gpa.alloc(u8, tlsserver.record.max_record_len);
+        defer gpa.free(in_buf);
+        const out_buf = try gpa.alloc(u8, tlsserver.server.minOutputLen(&cfg, &ck));
+        defer gpa.free(out_buf);
+        const joiner = try gpa.alloc(u8, tlsserver.inbound.Joiner.bufferLen(tlsserver.inbound.default_max_message));
+        defer gpa.free(joiner);
+        var sr = stream.reader(o.io, in_buf);
+        var sw = stream.writer(o.io, out_buf);
+        var split = SplitWriter.init(o.io, &sw.interface, try gpa.alloc(u8, out_buf.len));
+        defer gpa.free(split.w.buffer);
+        var conn = tlsserver.Connection.init(&cfg, &sr.interface, &split.w, joiner);
+        defer conn.deinit();
+        try conn.handshake();
+
+        var srv = h2.Connection.init(gpa, .server, .{});
+        defer srv.deinit();
+        var wire: std.ArrayList(u8) = .empty;
+        defer wire.deinit(gpa);
+        var events: std.ArrayList(h2.Event) = .empty;
+        defer {
+            for (events.items) |*ev| ev.deinit(gpa);
+            events.deinit(gpa);
+        }
+        try srv.sendPreface(&wire);
+        try conn.writeAll(wire.items);
+        wire.clearRetainingCapacity();
+        const ok_fields = [_]hpack.Field{.{ .name = ":status", .value = "200" }};
+        while (true) {
+            const data = (conn.read() catch return) orelse return;
+            try srv.recv(data, &wire, &events);
+            for (events.items) |*ev| {
+                switch (ev.*) {
+                    .headers => |hd| {
+                        _ = o.requests.fetchAdd(1, .release);
+                        var path: []const u8 = "";
+                        for (hd.headers.fields) |f| if (std.mem.eql(u8, f.name, ":path")) {
+                            path = f.value;
+                        };
+                        if (std.mem.eql(u8, path, "/stall")) {
+                            try srv.sendHeaders(&wire, hd.stream_id, &ok_fields, false);
+                            try srv.sendData(&wire, hd.stream_id, "abc", false);
+                        } else if (std.mem.eql(u8, path, "/split")) {
+                            // The head whole, then one DATA record cut in
+                            // the middle on the wire, its second half late.
+                            try srv.sendHeaders(&wire, hd.stream_id, &ok_fields, false);
+                            try conn.writeAll(wire.items);
+                            wire.clearRetainingCapacity();
+                            try srv.sendData(&wire, hd.stream_id, "split-body-split-body", true);
+                            split.split_next.store(true, .release);
+                        } else {
+                            try srv.sendHeaders(&wire, hd.stream_id, &ok_fields, false);
+                            try srv.sendData(&wire, hd.stream_id, "ok", true);
+                        }
+                    },
+                    .stream_reset => |r| if (r.code == .cancel) {
+                        _ = o.rst_cancel.fetchAdd(1, .release);
+                    },
+                    else => {},
+                }
+                ev.deinit(gpa);
+            }
+            events.clearRetainingCapacity();
+            if (wire.items.len != 0) {
+                try conn.writeAll(wire.items);
+                wire.clearRetainingCapacity();
+            }
+        }
+    }
+};
+
+test "body_read_timeout_ms: over h2 a stalled stream ends in Timeout, the connection stays usable and pooled" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, gpa, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(gpa);
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const l = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    var origin: H2Peer = .{ .io = io, .server = l, .ck = pair.certifiedKey() };
+    defer origin.server.socket.close(io);
+    const port = l.socket.address.getPort();
+    const t = try std.Thread.spawn(.{}, H2Peer.run, .{&origin});
+    defer t.join();
+
+    var client = Client.init(io, gpa, .{ .tls = .{ .verify = .insecure_no_verify }, .http2 = .alpn(), .body_read_timeout_ms = 250 });
+    defer client.deinit();
+    var ub: [64]u8 = undefined;
+    const base = try std.mem.print(&ub, "https://127.0.0.1:{d}", .{port});
+    var url_a: [80]u8 = undefined;
+    {
+        var res = try client.request(.get, try std.mem.print(&url_a, "{s}/stall", .{base}), .{});
+        defer res.deinit();
+        try testing.expect(res.proto() == .http2);
+        var fx: Fixture = undefined;
+        fx.io = io;
+        try expectStalled(&fx, &res, 250);
+    }
+    // Only that stream was given up: the connection serves the next request, no second dial.
+    var url_b: [80]u8 = undefined;
+    var res = try client.request(.get, try std.mem.print(&url_b, "{s}/ok", .{base}), .{ .body_read_timeout_ms = 0 });
+    defer res.deinit();
+    const body = try res.readAllAlloc(gpa, 64);
+    defer gpa.free(body);
+    try testing.expectEqualStrings("ok", body);
+    try testing.expectEqual(@as(usize, 1), client.dialCount());
+    // The stalled stream was reset with CANCEL, on the wire.
+    try testing.expectEqual(@as(u32, 1), origin.rst_cancel.load(.acquire));
+}
+
+test "body_read_timeout_ms: over h2 a stall in the middle of a TLS record fails only that stream; the record is completed later and the connection carries on" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, gpa, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(gpa);
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const l = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    var origin: H2Peer = .{ .io = io, .server = l, .ck = pair.certifiedKey() };
+    defer origin.server.socket.close(io);
+    const port = l.socket.address.getPort();
+    const t = try std.Thread.spawn(.{}, H2Peer.run, .{&origin});
+    defer t.join();
+
+    var client = Client.init(io, gpa, .{ .tls = .{ .verify = .insecure_no_verify }, .http2 = .alpn(), .body_read_timeout_ms = 250 });
+    defer client.deinit();
+    var ub: [64]u8 = undefined;
+    const base = try std.mem.print(&ub, "https://127.0.0.1:{d}", .{port});
+    var url_a: [80]u8 = undefined;
+    {
+        var res = try client.request(.get, try std.mem.print(&url_a, "{s}/split", .{base}), .{});
+        defer res.deinit();
+        var fx: Fixture = undefined;
+        fx.io = io;
+        try expectStalled(&fx, &res, 250);
+    }
+    // The rest of the cut record arrives now (700 ms after its first half)
+    // and is read through; then the next request is answered on the same
+    // connection. Had the cut record been lost, the TLS stream would be out of
+    // step and this would fail.
+    var url_b: [80]u8 = undefined;
+    var res = try client.request(.get, try std.mem.print(&url_b, "{s}/ok", .{base}), .{ .body_read_timeout_ms = 0 });
+    defer res.deinit();
+    const body = try res.readAllAlloc(gpa, 64);
+    defer gpa.free(body);
+    try testing.expectEqualStrings("ok", body);
+    try testing.expectEqual(@as(usize, 1), client.dialCount());
+}
