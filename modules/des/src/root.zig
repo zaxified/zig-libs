@@ -3,10 +3,10 @@
 //! des — the DES block cipher (FIPS 46-3) and Triple DES / TDEA with three
 //! keys, EDE (NIST SP 800-67 Rev. 2, keying option 1), plus ECB and CBC.
 //!
-//! LEGACY ONLY. Its one purpose is reading old files: OpenSSL's encrypted PEM
+//! LEGACY ONLY. It exists for old data: reading OpenSSL's encrypted PEM
 //! keys (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: DES-EDE3-CBC,<iv>`) written by
-//! `openssl genrsa -des3` and old guides. Nothing new should be encrypted with
-//! it: 64-bit blocks (Sweet32), 112 bits of effective TDEA strength, and
+//! `openssl genrsa -des3` and old guides, and writing the same formats for a
+//! reader that still needs them. Nothing new should be protected with it: 64-bit blocks (Sweet32), 112 bits of effective TDEA strength, and
 //! NIST disallows TDEA encryption after 2023. The encrypting entry points
 //! (`encryptCbc`, `Cbc.encrypt`, `encryptEcb`, `encryptBlock`) exist for data
 //! a legacy reader still requires and for the test vectors; ECB leaks the
