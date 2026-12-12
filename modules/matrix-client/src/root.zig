@@ -1,0 +1,41 @@
+// SPDX-License-Identifier: MIT
+
+//! matrix-client — the client-server API of Matrix, from the client's side:
+//!
+//!   - `api.zig` — requests as data.
+//!   - `sync.zig` — the answer of `/sync` and `/messages`.
+//!   - `rooms.zig` — what the client knows about its rooms.
+//!   - `client.zig` — sends the requests over `http`, keeps the session.
+//!
+//! The first three do no I/O. Message encryption is not here.
+
+const std = @import("std");
+
+pub const meta = .{
+    .doc = "Matrix client-server API: requests, login and token renewal, /sync parsing, room state with display names; a driver over http.",
+    .platform_note = "any",
+    .targets = .{.linux64},
+    .platform = .any,
+    .role = .client,
+    .concurrency = .threadsafe,
+    .model_after = "matrix-rust-sdk (matrix-sdk, matrix-sdk-base); Matrix specification v1.19",
+    // wipealloc: answers that hold tokens.
+    .deps = .{ "http", "matrix-json", "wipealloc" },
+};
+
+pub const api = @import("api.zig");
+pub const sync = @import("sync.zig");
+pub const rooms = @import("rooms.zig");
+pub const client = @import("client.zig");
+
+pub const Client = client.Client;
+pub const Session = client.Session;
+pub const Refusal = client.Refusal;
+pub const Rooms = rooms.Rooms;
+pub const discover = client.discover;
+
+test {
+    _ = @import("client_test.zig");
+    _ = @import("fuzz_test.zig");
+    _ = @import("homeserver_interop.zig");
+}
