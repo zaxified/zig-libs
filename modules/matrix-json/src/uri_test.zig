@@ -3,7 +3,7 @@
 //! Differential test of `uri.zig` against ruma 0.21 (`tools/ruma/`, `gen_uri_cases.py`):
 //! every line of `testdata/matrix_uri.jsonl` is `["kind","input",null | [shape, id,
 //! event id, [via…], action, what ruma writes back]]`. Both sides must agree on acceptance,
-//! on the parts and on the written form. Kinds starting with `x-` are the documented departures
+//! on the parts and on the written form, except in the documented departures
 //! (SPEC, "Departures from ruma"): each is recognised by our error and by what ruma made of the
 //! input, and each must occur at least once in the file.
 
@@ -14,6 +14,19 @@ const testing = std.testing;
 const Allocator = std.mem.Allocator;
 
 const Kind = enum { muri, mto };
+
+/// A query item whose name is neither `via` nor (in a `matrix:` URI) `action`.
+fn hasCustomItem(input: []const u8, kind: Kind) bool {
+    const end = if (kind == .muri) std.mem.findScalar(u8, input, '#') orelse input.len else input.len;
+    const q = std.mem.findScalar(u8, input[0..end], '?') orelse return false;
+    var items = std.mem.splitScalar(u8, input[q + 1 .. end], '&');
+    while (items.next()) |item| {
+        const name = item[0 .. std.mem.findScalar(u8, item, '=') orelse item.len];
+        if (item.len == 0 or std.mem.eql(u8, name, "via") or (kind == .muri and std.mem.eql(u8, name, "action"))) continue;
+        return true;
+    }
+    return false;
+}
 
 fn hasSpaceOrControl(text: []const u8) bool {
     for (text) |c| if (c <= ' ' or c == 0x7f) return true;
@@ -33,6 +46,8 @@ const Departure = enum {
     event_first,
     /// ruma accepts an identifier with nothing after the sigil (`!`, `$`).
     empty_id,
+    /// ruma refuses a custom query item (`?foo=bar`); the specification allows them.
+    custom_item,
     /// Same parts; ruma writes `%` and an unknown `action` unencoded, so its own link does not read back.
     write_encoding,
 };
@@ -122,6 +137,7 @@ test "ruma agrees on every case, except in the documented departures" {
         }
 
         var departure: ?Departure = null;
+        if (theirs == null and link != null and hasCustomItem(input, kind)) departure = .custom_item;
         const agree = if (theirs) |t| blk: {
             if (link == null) {
                 departure = if (is(err, error.InvalidEscape)) .bad_escape else if ((is(err, error.InvalidUrl) or is(err, error.WrongScheme)) and kind == .muri and hasSpaceOrControl(input)) .raw_space else if (is(err, error.UnknownIdentifierPair) and std.mem.eql(u8, t[0].string, "event")) .event_first else if (is(err, error.Empty)) .empty_id else null;
@@ -131,7 +147,7 @@ test "ruma agrees on every case, except in the documented departures" {
             if (std.mem.eql(u8, t[5].string, written)) break :blk true;
             departure = .write_encoding;
             break :blk std.mem.eql(u8, t[5].string, try inRumaStyle(a, written));
-        } else link == null;
+        } else link == null or departure == .custom_item;
         if (departure) |d| departed.getPtr(d).* += 1;
         if (!agree) {
             std.debug.print("{t}\n input  {s}\n ruma   {s}\n ours   {?} {s} {s}\n", .{ kind, input, line[std.mem.lastIndexOf(u8, line, ",[").?..], err, parts, written });

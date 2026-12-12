@@ -42,7 +42,7 @@ Specification v1.19, appendices.
 
 ## Links (`uri.zig`)
 
-Specification v1.19 "URIs". `parseUri(arena, text)` reads `matrix:[//authority/]type/id[/e/id][?via=…&action=…][#fragment]` (scheme in any case; authority and fragment reserved and ignored; the retired types `user`, `room`, `event` read as `u`, `r`, `e`). `parseMatrixTo` reads `https://matrix.to/#/identifier[/event][?via=…]`, encoded or not (older clients did not encode). Both give a `Link` (`entity`: user, room, alias or event in a room; `via`; `action`), whose parts are percent-decoded copies in the caller's allocator and every identifier is checked by `ids.zig`. `writeUri` and `writeMatrixTo` encode as ruma does (controls, non-ASCII, space and `"#<>?`{}/\`) plus `%`; a `matrix.to` link has no `action`, so writing one is `error.ActionNotInMatrixTo`. An event in a room named by alias is deprecated since v1.11: read and written all the same. Query items other than `via` and `action` are refused, as ruma refuses them, although the specification allows custom items: the `Link` has nowhere to put them.
+Specification v1.19 "URIs". `parseUri(arena, text)` reads `matrix:[//authority/]type/id[/e/id][?via=…&action=…][#fragment]` (scheme in any case; authority and fragment reserved and ignored; the retired types `user`, `room`, `event` read as `u`, `r`, `e`). `parseMatrixTo` reads `https://matrix.to/#/identifier[/event][?via=…]`, encoded or not (older clients did not encode). Both give a `Link` (`entity`: user, room, alias or event in a room; `via`; `action`), whose parts are percent-decoded copies in the caller's allocator and every identifier is checked by `ids.zig`. `writeUri` and `writeMatrixTo` encode as ruma does (controls, non-ASCII, space and `"#<>?`{}/\`) plus `%`; a `matrix.to` link has no `action`, so writing one is `error.ActionNotInMatrixTo`. An event in a room named by alias is deprecated since v1.11: read and written all the same. Custom query items (`name=value`, name of `1*unreserved`) are skipped, their values still checked for bad escapes; the `Link` has no field for them. An item without a name, or with other characters in it, is `error.InvalidQueryItem`.
 
 ## Departures from ruma
 
@@ -64,6 +64,7 @@ Links: `uri_test.zig` replays `src/testdata/matrix_uri.jsonl` (890 cases); a dep
 | a `matrix:` URI with a space or control character | trims and strips them | refused | not a URI |
 | `matrix:e/ev/roomid/r:b`, `…/$e/!r:b` (event first) | accepted | refused | the specification puts the room first |
 | a link holding `!` or `$` alone | accepted | refused | an empty identifier, as above |
+| a custom query item (`?foo=bar`; in a `matrix.to` link also `action`) | refused | skipped | the grammar's `custom-query-item` (appendix "Matrix URI scheme"; custom parameters "can be specified") |
 | `%` and an unknown `action` value when writing | unencoded | encoded | ruma's own link does not read back (`@a%41:b` reads as `@aA:b`) |
 
 Signatures: ruma verifies with dalek's `verify`, this module with the stricter `verify_strict` the client side (vodozemac) uses.

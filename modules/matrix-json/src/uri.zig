@@ -35,8 +35,8 @@ pub const ParseError = ids.IdError || Allocator.Error || error{
     UnknownIdentifier,
     /// An event without its room.
     MissingRoom,
-    /// A query item other than `via` and `action`, or a second `action`.
-    UnknownQueryItem,
+    /// A query item without a name, or with a name outside `1*unreserved`.
+    InvalidQueryItem,
     TooManyActions,
 };
 
@@ -77,6 +77,8 @@ const to_base = "https://matrix.to/#/";
 /// and the fragment are reserved by the specification and ignored. The old
 /// types `user`, `room`, `event` are read as `u`, `r`, `e`. An event is
 /// `room/…/e/…`, the room first. Spaces and control characters are refused.
+/// Custom query items (`name=value`, name of unreserved characters) are
+/// skipped, their values checked for bad escapes; there is no field for them.
 pub fn parseUri(a: Allocator, text: []const u8) ParseError!Link {
     if (text.len < uri_scheme.len or !std.ascii.eqlIgnoreCase(text[0..uri_scheme.len], uri_scheme)) return error.WrongScheme;
     for (text) |c| if (c <= ' ' or c == 0x7f) return error.InvalidUrl;
@@ -112,7 +114,8 @@ pub fn parseUri(a: Allocator, text: []const u8) ParseError!Link {
 
 /// `https://matrix.to/#/identifier[/event][?via=server&…]`, identifiers with
 /// their sigils, percent-encoded or not (older clients did not encode). The
-/// room comes first.
+/// room comes first. Query items other than `via`, custom ones as for `parseUri`
+/// (an `action` included), are skipped.
 pub fn parseMatrixTo(a: Allocator, text: []const u8) ParseError!Link {
     if (!std.mem.startsWith(u8, text, to_base)) return error.WrongBaseUrl;
     var rest = text[to_base.len..];
@@ -207,16 +210,25 @@ fn parseQuery(a: Allocator, query: []const u8, link: *Link, form: Form) ParseErr
     while (items.next()) |item| {
         if (item.len == 0) continue;
         const eq = std.mem.findScalar(u8, item, '=');
-        const key = try decode(a, item[0 .. eq orelse item.len], 0);
+        const raw_key = item[0 .. eq orelse item.len];
+        const key = try decode(a, raw_key, 0);
         const value = try decode(a, if (eq) |i| item[i + 1 ..] else "", 0);
         if (std.mem.eql(u8, key, "via")) {
             try via.append(a, try ServerName.parse(value));
         } else if (form == .uri and std.mem.eql(u8, key, "action")) {
             if (link.action != null) return error.TooManyActions;
             link.action = if (std.mem.eql(u8, value, "join")) .join else if (std.mem.eql(u8, value, "chat")) .chat else .{ .other = value };
-        } else return error.UnknownQueryItem;
+        } else if (!isCustomName(raw_key)) return error.InvalidQueryItem;
+        // Any other item with a well-formed name is a custom one: skipped.
     }
     link.via = try via.toOwnedSlice(a);
+}
+
+/// `custom-item-name = 1*unreserved`.
+fn isCustomName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '-' and c != '.' and c != '_' and c != '~') return false;
+    return true;
 }
 
 /// `prefix` (when not 0) followed by `text` with `%XX` decoded.
@@ -432,7 +444,9 @@ test "refusals, each by its error" {
         .{ "matrix:u/%zz:b", error.InvalidEscape },
         .{ "matrix:u/a:b%4", error.InvalidEscape },
         .{ "matrix:u/%FF:b", error.InvalidCharacter },
-        .{ "matrix:u/a:b?foo=1", error.UnknownQueryItem },
+        .{ "matrix:u/a:b?=x", error.InvalidQueryItem },
+        .{ "matrix:u/a:b?fo%6F=1", error.InvalidQueryItem },
+        .{ "matrix:u/a:b?foo=%zz", error.InvalidEscape },
         .{ "matrix:u/a:b?via", error.InvalidServerName },
         .{ "matrix:u/a:b?via=a%2", error.InvalidEscape },
         .{ "matrix:u/a:b?action=join&action=chat", error.TooManyActions },
@@ -453,11 +467,22 @@ test "refusals, each by its error" {
         .{ "https://matrix.to/#//$e", error.MissingRoom },
         .{ "https://matrix.to/#///$e", error.UnknownIdentifierPair },
         .{ "https://matrix.to/#/@a:b?via=x?y", error.InvalidUrl },
-        .{ "https://matrix.to/#/@a:b?action=join", error.UnknownQueryItem },
+        .{ "https://matrix.to/#/@a:b?=x", error.InvalidQueryItem },
         .{ "https://matrix.to/#/@a:b?via=a b", error.InvalidServerName },
         .{ "https://matrix.to/#/@a:b%", error.InvalidEscape },
     };
     for (to) |c| try testing.expectError(c[1], parseMatrixTo(a, c[0]));
+}
+
+test "custom query items are skipped" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const l = try arenaParse(parseUri, "matrix:u/a:b?org.example.x=1%262&via=c.org&flag&action=chat&_~-.=", &arena);
+    try testing.expectEqual(@as(usize, 1), l.via.len);
+    try testing.expect(l.action.? == .chat);
+    const t = try arenaParse(parseMatrixTo, "https://matrix.to/#/@a:b?foo=bar&via=c.org&action=join", &arena);
+    try testing.expectEqualStrings("c.org", t.via[0].raw);
+    try testing.expect(t.action == null);
 }
 
 test "allocation failure frees what it took" {
