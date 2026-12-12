@@ -110,6 +110,14 @@ pub fn proveDenial(qname: []const u8, qtype: u16, nsec_set: NsecSet) DenialResul
     // (RFC 4034 §6.1), wrap-around included — proving qname does not exist.
     const cover = coverNsec(set, qname) orelse return .bogus;
 
+    // (2a) Empty non-terminal: an NSEC whose Next Domain Name lies below the qname proves the qname exists (the next
+    // name that exists is its descendant, and the qname sorts before every descendant), with no RRset of its own:
+    // NODATA for every type, and no wildcard applies to an existing name (RFC 4035 §3.1.3.2 "SNAME corresponds to
+    // an empty non-terminal", RFC 7129 §5.5). Without this the covering NSEC would read as NXDOMAIN, or, when the
+    // ENT has a wildcard child, as a wildcard answer. libunbound agrees (tools/nsec_denial.zig).
+    const q = stripDot(qname);
+    if (q.len != 0 and isNameOrDescendant(cover.rdata.next_domain_name, q) and !namesEqual(cover.rdata.next_domain_name, q)) return .no_data;
+
     // (3) Closest encloser (RFC 7129 §5.5): the longer of the label-suffixes
     // that the covering NSEC's owner and next names share with the qname. The
     // wildcard that could have synthesized an answer is `*.<closest encloser>`.

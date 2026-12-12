@@ -111,6 +111,7 @@ test {
     _ = @import("oracle_test.zig");
     _ = @import("rfc8080_test.zig");
     _ = @import("rfc6605_test.zig");
+    _ = @import("nsec_oracle_test.zig");
     _ = @import("audit_test.zig");
     _ = @import("stackprobe_test.zig");
 }

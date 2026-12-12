@@ -1,0 +1,53 @@
+C lab del.lab 2,6,46,47,48
+C del.lab mail.lab 2,46,47
+C mail.lab ns.lab 15,46,47
+C ns.lab *.wild.lab 1,46,47
+C *.wild.lab www.lab 1,46,47
+C www.lab x.y.lab 1,46,47
+C x.y.lab lab 1,46,47
+Q www.lab 1 exact positive
+Q mail.lab 15 exact positive
+Q www.lab 15 nodata nodata
+N www.lab x.y.lab 1,46,47
+Q lab 16 nodata nodata
+N lab del.lab 2,6,46,47,48
+Q WwW.LaB 16 nodata nodata
+N WwW.LaB x.y.lab 1,46,47
+Q y.lab 1 nodata nodata
+N www.lab x.y.lab 1,46,47
+Q wild.lab 1 nodata nodata
+N ns.lab *.wild.lab 1,46,47
+Q foo.wild.lab 1 wildcard positive
+N *.wild.lab www.lab 1,46,47
+Q a.b.wild.lab 1 wildcard positive
+N *.wild.lab www.lab 1,46,47
+Q foo.wild.lab 15 nodata nodata
+N *.wild.lab www.lab 1,46,47
+Q aaa.lab 1 nxdomain nxdomain
+N lab del.lab 2,6,46,47,48
+Q dzz.lab 1 nxdomain nxdomain
+N del.lab mail.lab 2,46,47
+N lab del.lab 2,6,46,47,48
+Q nope.lab 1 nxdomain nxdomain
+N mail.lab ns.lab 15,46,47
+N lab del.lab 2,6,46,47,48
+Q zzz.lab 1 nxdomain nxdomain
+N x.y.lab lab 1,46,47
+N lab del.lab 2,6,46,47,48
+Q a.www.lab 1 nxdomain nxdomain
+N www.lab x.y.lab 1,46,47
+Q q.y.lab 1 nxdomain nxdomain
+N www.lab x.y.lab 1,46,47
+N lab del.lab 2,6,46,47,48
+Q z.y.lab 1 incomplete bogus
+N x.y.lab lab 1,46,47
+N lab del.lab 2,6,46,47,48
+Q a.x.y.lab 1 nxdomain nxdomain
+N x.y.lab lab 1,46,47
+Q other.lab 1 nxdomain nxdomain
+N ns.lab *.wild.lab 1,46,47
+N lab del.lab 2,6,46,47,48
+Q del.lab 43 ds_insecure nodata
+N del.lab mail.lab 2,46,47
+Q www.lab 43 nodata nodata
+N www.lab x.y.lab 1,46,47
