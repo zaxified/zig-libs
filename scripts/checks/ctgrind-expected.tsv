@@ -1096,13 +1096,13 @@ threshold_ecdsa	ReleaseFast	reshare	1	<=110	fa0b650869ac7c49	2d7bccb3fa55f5a8
 # No branch or index inside the secret arithmetic. Two were found and fixed on the way: the
 # early-exit zero test in `hashrng.scalar`, and the sum of the MtA shares in
 # `signing.computeRound3` (std scalar addition compiled to a `je` on the carry).
-# `aux` leaves the peer's public work out (a whole two-party run takes ~35 min here; target
-# `auxparty`, by hand: 2026-12-12). `aux` ~10 min and `sign` ~5 min per run, three runs each.
-threshold_ecdsa	ReleaseFast	prims	1	4	291176b0d41a7ee2	0000000000000000
-threshold_ecdsa	ReleaseFast	keygen	1	<=60	291176b0d41a7ee2	0000000000000000
-threshold_ecdsa	ReleaseFast	refresh	1	<=70	291176b0d41a7ee2	0000000000000000
-threshold_ecdsa	ReleaseFast	sign	1	<=190	291176b0d41a7ee2	0000000000000000
-threshold_ecdsa	ReleaseFast	aux	1	<=125	291176b0d41a7ee2	0000000000000000
+# `aux` leaves the peer's public work out (a whole two-party run takes ~33 min here; target
+# `auxparty`, by hand, 2026-12-12: 115 contexts, the same classes). `aux` ~10 min and `sign` ~5 min per run, three runs each.
+threshold_ecdsa	ReleaseFast	prims	1	4	291176b0d41a7ee2	78a8046a1e0205d7
+threshold_ecdsa	ReleaseFast	keygen	1	<=60	291176b0d41a7ee2	088bc4e9906e8505
+threshold_ecdsa	ReleaseFast	refresh	1	<=70	291176b0d41a7ee2	90c521a32c157100
+threshold_ecdsa	ReleaseFast	sign	1	<=190	291176b0d41a7ee2	e580dc5bbf4e20f5
+threshold_ecdsa	ReleaseFast	aux	1	<=125	291176b0d41a7ee2	6cf803c908ed8914
 # aescbc — the two padding strippers, the only place this module does its own
 # arithmetic over a secret. ⭐ The claim these rows test is NOT "zero": both
 # functions END in `if (invalid != 0) return error.InvalidPadding` and return
