@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — **BEHAVIOURAL, not breaking:** `Room.naming`: a room nobody else is in, when the
+  server named no heroes, takes those who left or were banned as heroes ("Empty room (was Alice)").
 - **2026-12-12** — `Rooms.snapshot` and `Rooms.restore` (`RestoreError`): the rooms and the
   sync token to bytes and back, versioned, checksummed, bounded against damaged input.
 - **2026-12-12** — New module: the Matrix client-server API without encryption.

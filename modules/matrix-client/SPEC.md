@@ -51,6 +51,15 @@ Client-server API v1.19.
 - **Encryption** is written and read like any field: a snapshot with it removed is a snapshot of a room that was not encrypted; the file is as trusted as the disk it is on, which is the same trust the client places in the directory of its session.
 - A room's state content is kept as text and parsed on use (`stateContent`), so a content that is not JSON is read as absent, never trapped on.
 
+## Compared with matrix-sdk-base
+
+`tools/sdk-base` feeds 58 cases (about 200 rooms and members) of `/sync` responses to matrix-sdk-base 0.20.0; `src/sdk_base_test.zig` replays its answers. Agreeing: membership of every room and member, names, aliases, encryption, counts, the kind of the room's name and its text with heroes (the SDK's wording put in order). The differences, each decided from specification v1.19, are listed in the test with the reason:
+
+- **Ours follows the spec where the SDK does not:** the alias is shown as given (`#team:e`; the SDK shows `team`); a member without a display name is the user ID (the SDK, the localpart); heroes in a room's name are disambiguated; a name is not trimmed; the answer to a join replaces what the invitation said (the SDK keeps the invited room's name); a member who left with the name of a present member is not unique.
+- **Ours is stricter on purpose:** names are compared without case, white space and invisible characters, and a name with `@` always shows the user ID; a room with `m.room.encryption` and no algorithm is encrypted.
+- **Ours is behind:** look-alike letters of other scripts (backlog). Found by this comparison and fixed: a room nobody else is in, with no heroes from the server, names those who left or were banned ("Empty room (was Alice)") as the SDK and the spec's example do.
+- **Choices the spec leaves open:** heroes stay in the server's order (the SDK sorts them); a count missing from a response stays (the SDK sets it to 0); the "others" of a room's name do not count the user (the SDK's do).
+
 ## Limits and refusals
 
 - A malformed event or room in `/sync` is left out and counted (`Response.skipped`); without `next_batch` the whole response is refused.
@@ -79,5 +88,5 @@ Client-server API v1.19.
 
 - **Authenticated media:** download, thumbnail and upload need bodies that are not JSON, streamed.
 - **OAuth 2.0 login** (server metadata, client registration, authorization code with PKCE, the device grant of `oauthdevice`, renewal at the token endpoint): tuwunel without an OIDC setup answers 404, so it needs another oracle.
-- **Comparison with matrix-sdk-base:** room names and state for the same responses, case by case.
+- **Look-alike letters** (Latin `a`, Cyrillic `а`) in display names: matrix-sdk-base finds them with a confusables table (`decancer`); ours would need that table's data, which is large for one check.
 - **Simplified sliding sync (MSC4186):** not in specification v1.19.

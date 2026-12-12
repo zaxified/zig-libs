@@ -111,7 +111,8 @@ pub const Room = struct {
     const max_heroes = 5;
 
     /// What to call the room, for an application that puts it in its own words.
-    /// `buf` holds user IDs for a server that names no heroes.
+    /// `buf` holds user IDs for a server that names no heroes (those who left,
+    /// for a room nobody else is in).
     pub fn naming(r: *const Room, own_user_id: []const u8, buf: *[max_heroes][]const u8) Naming {
         if (r.name) |n| return .{ .given = n };
         if (r.canonical_alias) |a| return .{ .given = a };
@@ -129,6 +130,16 @@ pub const Room = struct {
         const total = (r.joined_count orelse joined) +| (r.invited_count orelse invited);
         // The user counts as one of them.
         const rest = total -| 1;
+        // Alone, and the server named no heroes: those who were here, as the
+        // example "Empty Room (was Alice)" has it.
+        if (rest == 0 and r.heroes == null and n == 0) {
+            for (r.members.keys(), r.members.values()) |user_id, m| {
+                if (n == buf.len) break;
+                if ((m.membership != .leave and m.membership != .ban) or std.mem.eql(u8, user_id, own_user_id)) continue;
+                buf[n] = user_id;
+                n += 1;
+            }
+        }
         const heroes = r.heroes orelse buf[0..n];
         const people: Naming.People = .{ .heroes = heroes, .others = rest -| heroes.len };
         return if (rest == 0) .{ .empty = people } else .{ .members = people };
