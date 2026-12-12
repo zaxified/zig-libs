@@ -68,7 +68,7 @@ pub const CTA_EXPECT_NAT = struct {
 };
 
 /// `NF_CT_EXPECT_*` — bits of `CTA_EXPECT_FLAGS`.
-pub const EXPECT_FLAG = struct {
+pub const NF_CT_EXPECT = struct {
     pub const PERMANENT: u32 = 1;
     pub const INACTIVE: u32 = 2;
     pub const USERSPACE: u32 = 4;
@@ -475,7 +475,7 @@ pub const ExpectSpec = struct {
     zone: ?u16 = null,
     /// Expectation class inside the helper's policy.
     class: ?u32 = null,
-    /// `EXPECT_FLAG.*` bits.
+    /// `NF_CT_EXPECT.*` bits.
     flags: ?u32 = null,
     /// Name of a registered expectation callback (`CTA_EXPECT_FN`), 1.. bytes
     /// without a NUL; the kernel refuses a name nobody registered.
@@ -1015,7 +1015,7 @@ const full_spec: ExpectSpec = .{
     .helper = "zzlive",
     .zone = 7,
     .class = 2,
-    .flags = EXPECT_FLAG.USERSPACE,
+    .flags = NF_CT_EXPECT.USERSPACE,
     .fn_name = "zzfn",
     .nat = .{ .dir = 1, .tuple = tcpTuple(.{ 9, 9, 9, 9 }, .{ 5, 6, 7, 8 }, 1234, 30000) },
 };
