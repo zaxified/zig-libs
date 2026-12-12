@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go `crypto/sha256` + `crypto/sha512` + `crypto/sha3` + `encoding/hex` and RustCrypto `sha2`/`sha3`/`blake2`/`digest` (surveyed 2026-11-02)
 
-**Audit:** review 2026-07-18 · mutation 2026-12-04 (157/165, 8 eq) · src a632269272c2c4f9
+**Audit:** review 2026-07-18 · mutation 2026-12-13 (166/174, 8 eq) · src 8d1c701d007ed05a
 
 **Hardening:** fuzz 2026-11-02 (checksum-file parser: 3,000,000 runs clean in ReleaseSafe, `HASHDIGEST_FUZZ`, every reach label hit) · ct 2026-11-21 (ctgrind: `blake3Keyed` under a tainted key, `blake3DeriveKey` with tainted material and `blake2bVar` under a tainted key, 0 in-file each, std's BLAKE3 and our BLAKE2b in the pattern; digests, XOFs and `verifyEntry` handle public data) · burn 2026-11-02 (stackprobe of `blake3Keyed`/`blake3DeriveKey` clean at 16 KiB; red at 8 KiB for derive and with the burn removed) · panic 2026-11-02 (sweep HD-3: new inputs; the 2026-10-30 sweep predates the new code and the vectorised BLAKE2b)
 
