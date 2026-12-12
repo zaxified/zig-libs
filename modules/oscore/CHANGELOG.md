@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-13** — `protect`/`unprotect` seal and open with the sibling `aesccm`
+- **2026-12-12** — `protect`/`unprotect` seal and open with the sibling `aesccm`
   module (`Aes128Ccm8Nonce13`) instead of std's `Aes128Ccm8`; new dependency row
   `aesccm`. Same bytes on the wire (RFC vectors unchanged). ctgrind rows: same
   counts natively, and 80/81 -> 0/1 on `-mcpu=x86_64` (no soft-AES S-box in the key

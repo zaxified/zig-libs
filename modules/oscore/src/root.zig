@@ -32,7 +32,7 @@
 //! ## Zig std recon (verify against std 0.16 source before relying on it)
 //!
 //! - `aesccm.Aes128Ccm8Nonce13` (sibling module; std's `Aes128Ccm8` was the
-//!   AEAD until 2026-12-13) is `Ccm(Aes128, tag_len=8, nonce_len=13)` —
+//!   AEAD until 2026-12-12) is `Ccm(Aes128, tag_len=8, nonce_len=13)` —
 //!   **exactly** OSCORE's AES-CCM-16-64-128: 128-bit key, 13-byte nonce,
 //!   8-byte/64-bit tag. Its API — `encrypt(c, tag: *[8]u8, m, ad, npub: [13]u8,
 //!   key: [16]u8) Error!void` / `decrypt(m, c, tag: [8]u8, ad, npub: [13]u8,

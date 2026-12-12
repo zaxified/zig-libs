@@ -50,7 +50,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   MANDATORY-to-implement ciphersuite is in scope: AES-CCM-16-64-128 (COSE
   algorithm 10) for the AEAD, HKDF-SHA-256 for §3.2.1 key derivation —
   `Algorithm` has exactly one member.
-- **`aesccm.Aes128Ccm8Nonce13` (sibling module; std's `Aes128Ccm8` until 2026-12-13) IS the exact target AEAD**:
+- **`aesccm.Aes128Ccm8Nonce13` (sibling module; std's `Aes128Ccm8` until 2026-12-12) IS the exact target AEAD**:
   `Ccm(Aes128, tag_len=8, nonce_len=13)` — 128-bit key, 13-byte nonce,
   8-byte tag, matching RFC 8152 §10.2's AES-CCM-16-64-128 definition
   field-for-field. `std.crypto.kdf.hkdf.HkdfSha256` supplies RFC 5869's
@@ -322,7 +322,7 @@ always correct.
   lines after the `crypto.timing_safe.eql` that produced `ok`. Branching on
   the answer is the API; the comparison is the constant-time one. It appears
   only here because only `unprotect` verifies a tag. The same counts hold on `CTGRIND_CPU=x86_64` (no AES-NI): with std's CCM that run
-  read 80 and 81, std's soft-AES key expansion indexing its S-box by the key; `aesct` has none of that (2026-12-13).
+  read 80 and 81, std's soft-AES key expansion indexing its S-box by the key; `aesct` has none of that (2026-12-12).
 
   **Limit:** memcheck sees branches and addresses, not cache timing.
 

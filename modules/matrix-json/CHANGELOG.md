@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-13** — `uri.zig`: `matrix:` URIs and `matrix.to` links, parsed and
+- **2026-12-12** — `uri.zig`: `matrix:` URIs and `matrix.to` links, parsed and
   written (`parseUri`, `parseMatrixTo`, `writeUri`, `writeMatrixTo`; users, rooms
   by ID or alias, events, `via`, `action`). Checked against ruma's `matrix_uri`
   on 890 cases and by a fifth fuzz harness.
