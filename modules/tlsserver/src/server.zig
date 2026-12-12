@@ -549,12 +549,13 @@ pub const Config = struct {
     /// still follows `groups`.
     prioritize_chacha: bool = false,
     /// Seal and open every record under the dead-stack burn
-    /// (`burn.record_burn`, 4 KiB of zeroing, ~80 ns per record). It
+    /// (2.5 KiB of zeroing per AES-GCM record, 1 KiB per ChaCha20-Poly1305
+    /// record besides that AEAD's own; `burn.zig`). It
     /// protects against the AES key schedule and GHASH residue the AEAD
     /// leaves in the dead stack below the caller between records. A caller
     /// that scrubs the whole stack itself, e.g. at connection close, may turn
-    /// it off: the residue then lives until that scrub, for ~80 ns per
-    /// record. Handshake steps always burn. Default on.
+    /// it off: the residue then lives until that scrub. Handshake steps
+    /// always burn. Default on.
     record_burn: bool = true,
     /// The largest record content sent, in [`outbound.min_fragment`, 2^14]
     /// (rustls `max_fragment_size`, BoringSSL `SSL_set_max_send_fragment`);

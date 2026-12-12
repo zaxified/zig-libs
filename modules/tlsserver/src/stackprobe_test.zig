@@ -214,3 +214,65 @@ test "STACKPROBE: no private-key residue after CertKeyPair.fromPemDelegated" {
         pair.deinit(gpa);
     }
 }
+
+// ── the size of the record burns ────────────────────────────────────────
+
+const aesgcm = @import("aesgcm");
+const burn = @import("burn.zig");
+const builtin = @import("builtin");
+
+/// One call per measurement: a second `open` of the same buffer fails.
+const PReach = sp.Probe(.{ .window = 32 * 1024, .repeats = 1 });
+
+const RecordOp = enum { seal, open, open_bad_tag };
+
+/// The stack picture of one record call, with the burn on or off.
+fn recordReport(op: RecordOp, len: usize, burn_on: bool) !sp.Report {
+    const quiet: sp.Expect = .{ .burn = false, .residue = false, .quiet = true };
+    prot.burn_records = burn_on;
+    fill(buf[record.header_len..][0..len], "record probe content");
+    prot.seq = 0;
+    if (op == .seal)
+        return PReach.run("reach seal", record.Protection.seal, .{ &prot, &buf, len, .application_data, 0 }, &.{}, quiet);
+    const rec = try record.Protection.seal(&prot, &buf, len, .application_data, 0);
+    if (op == .open_bad_tag) rec[rec.len - 1] ^= 1;
+    prot.seq = 0;
+    const r = try PReach.run("reach open", record.Protection.open, .{ &prot, rec }, &.{}, quiet);
+    try std.testing.expectEqual(@as(u64, @intFromBool(op == .open)), prot.seq); // the branch we meant
+    return r;
+}
+
+// The probes above cannot see a record burn that is too short for
+// ChaCha20-Poly1305: the AEAD's own burn is then the longest zero run, and the
+// residue between the two lies above it. This measures the reach itself: what
+// the burn must cover, per suite, operation and length, against its size.
+// ReleaseSafe too (its frames are deeper); Debug's are not the shipped ones.
+test "STACKPROBE: the record burns cover the reach of every seal and open with a quarter to spare" {
+    if (builtin.mode == .debug) return error.SkipZigTest;
+    // Software AES is out of scope (CONVENTIONS §2.1.1).
+    const hw_aes = if (builtin.cpu.arch == .x86_64) aesgcm.available(.aesni) else std.crypto.core.aes.has_hardware_support;
+    fill(&secret32, "record probe secret 32");
+    fill(&secret48, "record probe secret 48");
+    for ([_]record.CipherSuite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }) |suite| {
+        const aes = suite != .chacha20_poly1305_sha256;
+        if (aes and !hw_aes) continue;
+        const size: usize = if (aes) burn.record_aes_burn else burn.record_chacha_burn;
+        try record.Protection.init(&prot, suite, if (suite == .aes_256_gcm_sha384) &secret48 else &secret32);
+        for (std.enums.values(RecordOp)) |op| {
+            for ([_]usize{ 0, 1, 15, 16, 33, 64, 100, 128, 200, 256, 480, 1024, 4096, record.max_plaintext_len }) |len| {
+                const on = try recordReport(op, len, true);
+                const off = try recordReport(op, len, false);
+                // AES-GCM: everything below the burn's top. ChaCha20-Poly1305:
+                // down to the top of its own burn, which takes over there.
+                const end = if (aes) off.dirty_depth else off.burn_top;
+                errdefer std.debug.print("{t} {t}, {d} bytes: burn {d}, {d} of zeros from {d}; the body needs it to {d}\n", .{ suite, op, len, size, on.burn_len, on.burn_top, end });
+                try std.testing.expect(end > on.burn_top); // else: nothing was measured
+                try std.testing.expect((end - on.burn_top) * 5 <= size * 4);
+                try std.testing.expect(on.burn_len >= size);
+                // A gap above the AEAD's own burn would move the top down to it.
+                if (!aes) try std.testing.expect(on.burn_top + size > off.burn_top);
+            }
+        }
+    }
+    prot.wipe();
+}

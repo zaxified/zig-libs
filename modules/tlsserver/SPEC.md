@@ -616,9 +616,21 @@ extension types and lengths, the client's plaintext the server parses anyway, no
 
 Dead stack (`CONVENTIONS.md` §2.1.1): secrets in by `*const`, key state held in the caller's
 `Protection`, wiped by `Protection.wipe`. `init` / `initKeyIv` run under a 1 KiB burn (their
-HKDF and AES key expansion burn their own 8 KiB below); `seal` / `open` under 4 KiB
-(`burn.record_burn`; AES-GCM in place reaches 1.2–1.4 KiB, ChaCha20-Poly1305 burns its own).
-`Config.record_burn = false` (default true) skips the `seal` / `open` burn (~80 ns per record)
+HKDF and AES key expansion burn their own 8 KiB below); `seal` / `open` under a
+burn sized by the suite: 2.5 KiB for AES-GCM (`burn.record_aes_burn`), 1 KiB for
+ChaCha20-Poly1305 (`burn.record_chacha_burn`), which burns the rest itself. Until 2026-12-12 it was
+4 KiB for both, and that was the hottest function of a server of small records (qap, 480 B
+responses: 1,050 of 8,000 user cycles a request, ~150 ns a record, since every connection burns a
+stack of its own and the pages do not stay in L2).
+*How the sizes were found:* `stackprobe_test.zig` measures the reach of `seal`, `open` and `open`
+with a bad tag, 0 to 16 KiB, in ReleaseFast and ReleaseSafe. The depth depends on what the
+compiler inlines, which differs between programs linked from the same source, so it was taken in
+several builds (whole test binary, probes alone, the CI's v3 CPU, arm64 cortex_a76 under qemu).
+Deepest, bytes below the burn's top: AES-GCM 1,744 (592 in the shallowest build), ChaCha20-Poly1305 752. The
+sizes are ~1.4x that, and the test fails above 4/5 of a size. It also covers what the plain probe cannot
+see: after a ChaCha20-Poly1305 record the longest run of zeros is the AEAD's own burn, so a record
+burn that is too short went unnoticed. Software AES is out of scope (`CONVENTIONS.md` §2.1.1).
+`Config.record_burn = false` (default true) skips the `seal` / `open` burn
 for a caller that scrubs the whole stack itself, e.g. at connection close; `Protection.burn_records`
 carries it, set by `installTx` / `installRx`, and `init` resets it to true. `Protection.wipe`
 zeroes with the vector `zeroize` (volatile stores, as `burn.stack`).
@@ -1029,16 +1041,12 @@ The rustls side
 ECDSA nonces, RSA-PSS salts and ephemeral keys from its own RNG — so each of its handshake ops is
 a fresh rustls client and server in memory with only the server's calls timed (the meter stops
 around the client's work); its bulk rows run on a live connection renewed every 2048 records, the
-renewal's server handshake timed, as on the other sides.Not measured: ChaCha20-Poly1305 and P-384 rows, small
-records (the per-record 4 KiB burn).
+renewal's server handshake timed, as on the other sides. Not measured: ChaCha20-Poly1305 and P-384 rows, small
+records (where the per-record burn weighs most).
 
 ## Backlog / deferred
 
-- **`record_burn` is dear on small records.** Measured in qap (2026-12-12, i7-7920HQ, 256 saturated keep-alive
-  connections, 480 B responses, two records a request): `burn.stack` was the server's hottest function, 1,050 of 8,000
-  user cycles a request, ~150 ns a record against the ~80 ns estimated on warm memory: each connection burns a stack of
-  its own, and 4 KiB apiece does not stay in L2. qap turned it off (its engine scrubs the stack at close). For a
-  consumer that cannot: the bodies reach 1.2 / 1.4 KiB, so 2 KiB (1.4x, `stackprobe_test.zig` holds it) would halve the cost.
+Empty (2026-12-12: the record burn was sized per suite, see *Dead stack*).
 
 ## Open
 
