@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — **BEHAVIOURAL, not breaking:** `sync.Unread` counts are `u64`: 0 when the server leaves one out, or
+  the whole `unread_notifications`; `Room.highlights` and `notifications` take them at every response, as
+  matrix-sdk-base does (a count that stayed could keep a badge for good).
 - **2026-12-12** — **BEHAVIOURAL, not breaking:** `Room.naming`: a room nobody else is in, when the
   server named no heroes, takes those who left or were banned as heroes ("Empty room (was Alice)").
 - **2026-12-12** — `Rooms.snapshot` and `Rooms.restore` (`RestoreError`): the rooms and the

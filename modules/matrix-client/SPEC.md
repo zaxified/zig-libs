@@ -58,7 +58,7 @@ Client-server API v1.19.
 - **Ours follows the spec where the SDK does not:** the alias is shown as given (`#team:e`; the SDK shows `team`); a member without a display name is the user ID (the SDK, the localpart); heroes in a room's name are disambiguated; a name is not trimmed; the answer to a join replaces what the invitation said (the SDK keeps the invited room's name); a member who left with the name of a present member is not unique.
 - **Ours is stricter on purpose:** names are compared without case, white space and invisible characters, and a name with `@` always shows the user ID; a room with `m.room.encryption` and no algorithm is encrypted.
 - **Ours is behind:** look-alike letters of other scripts (backlog). Found by this comparison and fixed: a room nobody else is in, with no heroes from the server, names those who left or were banned ("Empty room (was Alice)") as the SDK and the spec's example do.
-- **Choices the spec leaves open:** heroes stay in the server's order (the SDK sorts them); a count missing from a response stays (the SDK sets it to 0); the "others" of a room's name do not count the user (the SDK's do).
+- **Choices the spec leaves open:** heroes stay in the server's order (the SDK sorts them); the "others" of a room's name do not count the user (the SDK's do).
 
 ## Limits and refusals
 

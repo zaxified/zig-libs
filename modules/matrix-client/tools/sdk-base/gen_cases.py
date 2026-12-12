@@ -159,5 +159,10 @@ case("unread", sync(join(state=me_in(), unread={"highlight_count": 1, "notificat
 case("unread-partial", sync(join(state=me_in(), unread={"highlight_count": 1, "notification_count": 7})),
      sync(join(state=[], unread={"notification_count": 2})))
 
+case("unread-absent", sync(join(state=me_in(), unread={"highlight_count": 1, "notification_count": 7})),
+     sync(join(state=[])))
+case("unread-zero", sync(join(state=me_in(), unread={"highlight_count": 1, "notification_count": 7})),
+     sync(join(state=[], unread={})))
+
 for cs in cases:
     print(json.dumps(cs, ensure_ascii=False, separators=(",", ":")))

@@ -379,8 +379,8 @@ pub const Room = struct {
         if (u.summary.heroes) |heroes| try r.setHeroes(heroes, own_user_id);
         if (u.summary.joined) |n| r.joined_count = n;
         if (u.summary.invited) |n| r.invited_count = n;
-        if (u.unread.highlights) |n| r.highlights = n;
-        if (u.unread.notifications) |n| r.notifications = n;
+        r.highlights = u.unread.highlights;
+        r.notifications = u.unread.notifications;
         // After a gap the older token no longer leads to the missing events.
         if (u.timeline.prev_batch) |token| {
             if (r.prev_batch == null or u.timeline.limited) try r.setText(&r.prev_batch, token);

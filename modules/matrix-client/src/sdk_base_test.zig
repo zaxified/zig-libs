@@ -46,7 +46,6 @@ const reason = struct {
     const invite = "joining drops what the invitation said, the response of the join is the whole state; the SDK keeps the invited room's name";
     const trim = "the name as the room gave it (spec: use the name given by that field); the SDK trims it";
     const alias = "the alias as given, with # and server (spec); the SDK shows the part between # and :";
-    const counts = "a count the server leaves out of a response stays; the SDK sets it to 0";
 };
 
 const Known = struct { id: []const u8, aspect: []const u8, why: []const u8 };
@@ -76,7 +75,6 @@ const differences = [_]Known{
     .{ .id = "invited-then-joined", .aspect = "display-kind", .why = reason.invite },
     .{ .id = "invited-then-joined", .aspect = "display-text", .why = reason.invite },
     .{ .id = "name-padded", .aspect = "display-text", .why = reason.trim },
-    .{ .id = "unread-partial", .aspect = "highlights", .why = reason.counts },
 };
 
 const Diff = struct { id: []const u8, aspect: []const u8, ours: []const u8, sdk: []const u8 };

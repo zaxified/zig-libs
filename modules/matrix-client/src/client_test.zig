@@ -359,16 +359,22 @@ test "an encrypted room stays encrypted" {
     try testing.expectEqualStrings("", other.room().encryption.?);
 }
 
-test "counts stay until they change, and a forgotten room is gone" {
+test "counts are what the last response says, a missing one is 0" {
     var w: World = try .init();
     defer w.deinit();
     try w.joined("{\"unread_notifications\":{\"highlight_count\":2,\"notification_count\":3}}");
-    try w.joined("{\"unread_notifications\":{\"notification_count\":4}}");
     try testing.expectEqual(2, w.room().highlights);
-    try testing.expectEqual(4, w.room().notifications);
-    try w.joined("{\"unread_notifications\":{\"highlight_count\":0}}");
+    try testing.expectEqual(3, w.room().notifications);
+    try w.joined("{\"unread_notifications\":{\"notification_count\":4}}");
     try testing.expectEqual(0, w.room().highlights);
     try testing.expectEqual(4, w.room().notifications);
+    try w.joined("{\"unread_notifications\":{\"highlight_count\":5}}");
+    try testing.expectEqual(5, w.room().highlights);
+    try testing.expectEqual(0, w.room().notifications);
+    // No object at all: nothing is unread.
+    try w.joined("{}");
+    try testing.expectEqual(0, w.room().highlights);
+    try testing.expectEqual(0, w.room().notifications);
     w.rooms.forget("!other:example.org");
     w.rooms.forget(room_id);
     try testing.expectEqual(null, w.rooms.get(room_id));
