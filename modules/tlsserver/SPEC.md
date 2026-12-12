@@ -1012,13 +1012,19 @@ records (the per-record 4 KiB burn).
 
 ## Backlog / deferred
 
-None open.
+- **`record_burn` is dear on small records.** Measured in qap (2026-12-12, i7-7920HQ, 256 saturated keep-alive
+  connections, 480 B responses, two records a request): `burn.stack` was the server's hottest function, 1,050 of 8,000
+  user cycles a request, ~150 ns a record against the ~80 ns estimated on warm memory: each connection burns a stack of
+  its own, and 4 KiB apiece does not stay in L2. qap turned it off (its engine scrubs the stack at close). For a
+  consumer that cannot: the bodies reach 1.2 / 1.4 KiB, so 2 KiB (1.4x, `stackprobe_test.zig` holds it) would halve the cost.
+- **Connection plumbing on small records.** With the burn off the same lane still spends ~0.3 us of user time a request
+  more than qap's former TLS fork (3.0 against 2.7 us; 32 KiB bodies are level). The profile puts it in
+  `Connection.step` / `flushOut` / `emit` / `pull` / `renew` and `Server.writeSlot` (~1,000 cycles, the fork's reader and
+  writer ~750) and in `memcpy`; one 6 s profile a side, so find the cause with a finer one before changing anything.
 
 ## Open
 
 - The KeyUpdate path holds only pointers in its own frames (HKDF and record setup burn their own) and is not in the stack probe.
 - `tlsserver-server` drives `Server` only through recorded clients (plus the resealed Finished); a model client that builds
   ClientHellos from fields, as `tlsserver-hello` does, is not there.
-- The cost of the per-record 4 KiB burn on small records is not measured (the bulk rows against OpenSSL libssl are 16 KiB
-  records, *Performance*).
 
