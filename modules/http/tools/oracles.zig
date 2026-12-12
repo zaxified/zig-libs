@@ -425,7 +425,7 @@ pub fn ssePhase(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, en
         try w.writeAll(", .id = ");
         try optStr(w, c.ev.id);
         try w.writeAll(", .data = ");
-        try zigStr(w, c.ev.data);
+        try zigStr(w, c.ev.data.?); // every case dispatches, so every case has data
         if (c.ev.retry) |r| try w.print(", .retry = {d}", .{r});
         try w.writeAll(" },\n");
     }

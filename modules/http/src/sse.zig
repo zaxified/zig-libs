@@ -52,7 +52,11 @@ pub const Event = struct {
     id: ?[]const u8 = null,
     /// The `data:` payload. An embedded LF (`\n`) is emitted as an additional
     /// `data:` line per the spec; CR is normalized so it cannot desync framing.
-    data: []const u8 = "",
+    /// An empty slice still dispatches an event (with empty data). Null ⇒ no
+    /// `data:` line at all: the client takes over `retry` and `id` but
+    /// dispatches nothing (WHATWG HTML §9.2.6), so `.{ .retry = 3000, .data =
+    /// null }` sets the reconnection time alone.
+    data: ?[]const u8 = "",
     /// The `retry:` reconnection time in milliseconds; null ⇒ omit.
     retry: ?u32 = null,
 };
@@ -98,20 +102,22 @@ pub fn writeEvent(w: *Writer, ev: Event) SendError!void {
     // followed by '\n' counts as one break) and emit one data: line per
     // segment — including a trailing empty segment when the data ends
     // with a newline, and exactly one "data:\n" for empty data.
-    var rest = ev.data;
-    while (true) {
-        if (std.mem.findAny(u8, rest, "\r\n")) |i| {
-            try writeDataLine(w, rest[0..i]);
-            var next = i + 1;
-            if (rest[i] == '\r' and next < rest.len and rest[next] == '\n') next += 1;
-            rest = rest[next..];
-        } else {
-            try writeDataLine(w, rest);
-            break;
+    if (ev.data) |payload| {
+        var rest = payload;
+        while (true) {
+            if (std.mem.findAny(u8, rest, "\r\n")) |i| {
+                try writeDataLine(w, rest[0..i]);
+                var next = i + 1;
+                if (rest[i] == '\r' and next < rest.len and rest[next] == '\n') next += 1;
+                rest = rest[next..];
+            } else {
+                try writeDataLine(w, rest);
+                break;
+            }
         }
     }
 
-    try w.writeByte('\n'); // blank line dispatches the event
+    try w.writeByte('\n'); // blank line ends (and, with data, dispatches) the event
 }
 
 fn writeDataLine(w: *Writer, line: []const u8) Writer.Error!void {
@@ -142,7 +148,8 @@ pub const EventStream = struct {
     /// and `X-Accel-Buffering: no` (defeat proxy buffering that would defeat
     /// streaming). Does not write the head yet — the first `send` does. Sets no
     /// Content-Length; the body streams chunked. To prime the client's
-    /// reconnection time, set `Event.retry` on the first event you send.
+    /// reconnection time before the first event, send
+    /// `.{ .retry = ms, .data = null }`: it reaches no event listener.
     pub fn start(rw: *Server.ResponseWriter) StartError!EventStream {
         rw.setStatus(200);
         try rw.setHeader("Content-Type", "text/event-stream");
@@ -292,10 +299,10 @@ test "sse: invalid event/id/comment fields are rejected before writing" {
 // string, set the data buffer and the event type buffer to the empty string
 // and return"*, the step that actually drops an event — never fires; the
 // event dispatches with `data` trimmed back to `""`. `writeDataLine`'s
-// `line.len == 0` branch means `writeEvent` always emits exactly one `data:`
-// line, even for `Event{ .data = "" }`, so this module can never produce the
-// shape the early return is actually for (an event with ZERO `data:` lines
-// at all, e.g. only `event:`/`id:`). **G10 is refuted, not a defect.**
+// `line.len == 0` branch means `writeEvent` emits exactly one `data:` line for
+// `Event{ .data = "" }`. The shape the early return is actually for (ZERO
+// `data:` lines) comes only from an explicit `.data = null` (2026-12-12).
+// **G10 is refuted, not a defect.**
 /// A minimal client-side re-implementation of the WHATWG "dispatch the
 /// event" bookkeeping (HTML §9.2.6) — just enough to answer one question:
 /// given the wire bytes one `writeEvent` call produced, does a conformant
@@ -335,10 +342,17 @@ test "sse G10: writeEvent's mandatory empty `data:` line makes an empty-data eve
     try testing.expectEqual(@as(usize, 0), dispatched.?); // data == ""
 }
 
-test "sse G10: an event with NO data field at all is what the spec's early return is actually for" {
-    // `writeEvent` cannot produce this shape (it always emits a data: line);
-    // this only pins the reference simulator against the early-return
-    // branch G10 mistook `Event{ .data = "" }` for.
-    const wire = "event: ping\r\nid: 7\r\n\r\n";
-    try testing.expect(clientDispatchedDataLen(wire) == null);
+test "sse: null data writes no `data:` line, so a retry or id reaches the client without an event" {
+    const cases = [_]struct { ev: Event, wire: []const u8 }{
+        .{ .ev = .{ .retry = 3000, .data = null }, .wire = "retry: 3000\n\n" },
+        .{ .ev = .{ .id = "7", .data = null }, .wire = "id: 7\n\n" },
+        .{ .ev = .{ .event = "ping", .id = "7", .data = null }, .wire = "event: ping\nid: 7\n\n" },
+    };
+    for (cases) |c| {
+        var buf: [64]u8 = undefined;
+        var w: Writer = .fixed(&buf);
+        try writeEvent(&w, c.ev);
+        try testing.expectEqualStrings(c.wire, w.buffered());
+        try testing.expect(clientDispatchedDataLen(w.buffered()) == null);
+    }
 }

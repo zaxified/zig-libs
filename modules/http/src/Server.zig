@@ -1519,18 +1519,35 @@ fn serveMulti(s: *Server) ServeError!void {
 }
 
 /// Best-effort core pinning (Linux `sched_setaffinity`; a no-op elsewhere).
-/// `cpu` is taken modulo the online CPU count so more listeners than cores
-/// still spread deterministically instead of failing.
+/// `cpu` indexes the CPUs this process may run on (a container's or service's
+/// cpuset need not start at CPU 0), modulo their count so more listeners than
+/// cores still spread deterministically instead of failing.
 fn pinToCpu(cpu: usize) void {
     if (builtin.os.tag != .linux) return;
-    const ncpu = std.Thread.getCpuCount() catch return;
-    if (ncpu == 0) return;
-    const target = cpu % ncpu;
-    var set = std.mem.zeroes(std.os.linux.cpu_set_t);
-    const bits = @bitSizeOf(usize);
-    if (target / bits >= set.len) return; // beyond cpu_set_t's 1024 CPUs: leave unpinned
-    set[target / bits] |= @as(usize, 1) << @intCast(target % bits);
+    const allowed = std.posix.sched_getaffinity(0) catch return;
+    const set = nthAllowedCpu(allowed, cpu) orelse return;
     std.os.linux.sched_setaffinity(0, &set) catch {};
+}
+
+/// The set holding only the `n`-th (modulo their count) CPU of `allowed`;
+/// null when `allowed` is empty.
+fn nthAllowedCpu(allowed: std.os.linux.cpu_set_t, n: usize) ?std.os.linux.cpu_set_t {
+    const count: usize = std.os.linux.CPU_COUNT(allowed);
+    if (count == 0) return null;
+    var left = n % count;
+    for (allowed, 0..) |word, i| {
+        const here: usize = @popCount(word);
+        if (left >= here) {
+            left -= here;
+            continue;
+        }
+        var bits = word;
+        while (left > 0) : (left -= 1) bits &= bits - 1; // drop the lowest set bit
+        var set = std.mem.zeroes(std.os.linux.cpu_set_t);
+        set[i] = bits & (~bits + 1);
+        return set;
+    }
+    unreachable;
 }
 
 /// Best-effort `TCP_NODELAY` on a socket fd — disables Nagle so a completed
@@ -12936,18 +12953,29 @@ test "wave3: pinToCpu pins the calling thread to exactly the chosen CPU" {
     var after = std.mem.zeroes(linux.cpu_set_t);
     const th = try std.Thread.spawn(.{}, T.run, .{ &before, &after });
     th.join();
-    const ncpu = try std.Thread.getCpuCount();
-    const target = 1 % ncpu;
-    const bits = @bitSizeOf(usize);
-    const bit = @as(usize, 1) << @intCast(target % bits);
-    var count_before: usize = 0;
-    for (before) |w| count_before += @popCount(w);
-    // A runner already confined to one CPU, or one that excludes the target, proves nothing.
-    if (count_before < 2 or before[target / bits] & bit == 0) return error.SkipZigTest;
-    var count_after: usize = 0;
-    for (after) |w| count_after += @popCount(w);
-    try testing.expectEqual(@as(usize, 1), count_after);
-    try testing.expect(after[target / bits] & bit != 0);
+    // A runner confined to one CPU proves nothing.
+    if (linux.CPU_COUNT(before) < 2) return error.SkipZigTest;
+    const want = nthAllowedCpu(before, 1).?;
+    try testing.expectEqualSlices(usize, &want, &after);
+}
+
+test "nthAllowedCpu counts only the allowed CPUs, wraps, and refuses an empty set" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var allowed = std.mem.zeroes(std.os.linux.cpu_set_t);
+    try testing.expect(nthAllowedCpu(allowed, 0) == null);
+    allowed[0] = 0b0100_0100; // CPUs 2 and 6: a cpuset without CPU 0
+    allowed[1] = 0b1000; // and the fourth CPU of the next word
+    const want = [_]struct { word: usize, bits: usize }{
+        .{ .word = 0, .bits = 0b0000_0100 },
+        .{ .word = 0, .bits = 0b0100_0000 },
+        .{ .word = 1, .bits = 0b1000 },
+        .{ .word = 0, .bits = 0b0000_0100 }, // wraps
+    };
+    for (want, 0..) |w, n| {
+        var set = std.mem.zeroes(std.os.linux.cpu_set_t);
+        set[w.word] = w.bits;
+        try testing.expectEqualSlices(usize, &set, &nthAllowedCpu(allowed, n).?);
+    }
 }
 
 test "wave3: reaperTickMs is a tenth of the shortest timeout; the h2c lifetime counts only with h2c on" {
