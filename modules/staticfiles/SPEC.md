@@ -197,7 +197,9 @@ Delegated to `http.range.apply`. `Accept-Ranges: bytes` is always set.
 | No (or malformed) `Range` | **200**, `Content-Length: <size>`, full body. |
 | Single satisfiable range | **206**, `Content-Range: bytes s-e/total`, `Content-Length: <range len>`, the range bytes (streamed positionally). |
 | Unsatisfiable range | **416**, `Content-Range: bytes */total`, empty body. |
-| Multiple ranges | **200**, full body (multi-range served as a whole; RFC 7233 §6.1 permits ignoring `Range`). |
+| Multiple satisfiable ranges | **206**, `Content-Type: multipart/byteranges; boundary=<32 random hex>`, one part per range in request order (each with the file'"'"'s `Content-Type` and its `Content-Range`), exact `Content-Length`; HEAD sends the same headers and no body. Never gzip-encoded. |
+| Ranges that add up to more bytes than the file, or more than `Options.max_ranges` (default and ceiling 16) | **200**, full body: the `Range` is ignored (RFC 9110 §14.2). The sum rule is Go'"'"'s; the count cap is nginx'"'"'s `max_ranges` idea (Go has none, and answers 17 one-byte ranges with a 206). |
+| Several ranges, only one satisfiable | **206**, a single range as above (Go: the same). None satisfiable: **416**. |
 
 Body bytes are streamed positionally in 64 KiB chunks (`readPositionalAll`) — the whole file is
 never buffered, so large files cost bounded memory. A `HEAD` sets the same framing headers and
@@ -317,8 +319,7 @@ is resolved by the same `resolveForServe` as a request: sanitizing, no-follow wa
 containment under `follow_symlinks`; a fallback that is missing, refused, a symlink under
 no-follow, or a directory with no index leaves the ordinary 404 (a directory WITH an index serves
 the index). An extension is any `.` in the last segment, so `/missing.js` and `/v1.2` stay 404s: a
-broken asset link is never answered with HTML. Other methods keep 405. The multi-range
-`multipart/byteranges` item stays refused.
+broken asset link is never answered with HTML. Other methods keep 405. 
 
 ## 3.7. Content tags, and `Live` — a snapshot that follows its directory
 
@@ -394,7 +395,7 @@ module's own weak and strong size-mtime tags (If-Match, If-None-Match, If-Modifi
 If-Unmodified-Since, If-Range by tag and date, 22 Range shapes, HEAD). 39 path cases and 8 Range
 shapes are listed divergences, each judged: Go serves dotfiles, listings, symlinks out of root and
 every method, cleans encoded dot-segments, and on Range rejects unknown units and `BYTES`, answers
-`bytes=-0` with an invalid `Content-Range`, and does multipart (we serve 200). Before that, and still
+`bytes=-0` with an invalid `Content-Range`, and answers an invalid spec inside a set with 416 (we ignore the header; 3 more listed Range divergences: two invalid-in-a-set, one 17-range set past our cap). Multipart itself now agrees with Go part by part (22 shapes x 3 If-Range states x 2 etags, plus HEAD). Before that, and still
 present: starlette.staticfiles as a black-box Range/ETag oracle (src/root.zig `interop (starlette
 oracle)`). Self only: `Snapshot`/`Live` rescans and content tags, precompressed variant choice, the
 MIME table and the listing markup.
@@ -421,7 +422,7 @@ The bench is `zig build bench-staticfiles` (`BENCH_ROUNDS=5`, ReleaseFast); the 
 ## What is deliberately not done
 
 - **A check of `Live`'s descriptors against `RLIMIT_NOFILE`.** Up to `(max_retired + 1) × max_files` descriptors can be open at once (documented on `LiveOptions.max_retired`); neither Go nor nginx checks its descriptor budget against the limit, and the caller who raises `max_files` or `max_retired` owns `ulimit -n`.
-- **Multi-range `multipart/byteranges`.** Go and nginx serve it; here a multi-range request answers 200 with the full body, which RFC 7233 §6.1 permits. A known amplification vector; not a backlog item unless a consumer asks.
+- **`multipart/byteranges` for more than `Options.max_ranges` (16) ranges.** The parser (`http.range`) holds 16 specs; Go has no cap. A set past it is answered 200 with the whole file, which RFC 9110 §14.2 allows; raising the ceiling is a change in `http.range`, not here.
 - **Content sniffing of unknown extensions.** Go sniffs the first 512 bytes; here an unlisted extension is `application/octet-stream` (the embedded table covers the common web types, `Options.mime_overrides` adds more) and `nosniff` tells the browser not to guess.
 - **A content-hash `ETag` in `Handler`.** It would turn every conditional GET into a full read; `Snapshot`/`Live` hash once per file at `open`.
 - **Staleness and size checks of precompressed siblings.** A `.gz`/`.br`/`.zst` older than its source, or larger than it, is served as is, as nginx `gzip_static` does; the deploy tool owns consistency.

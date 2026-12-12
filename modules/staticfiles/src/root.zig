@@ -21,9 +21,10 @@
 //!   `If-Unmodified-Since` → **412**, no body.
 //! - Byte ranges (RFC 7233) via the `http.range` helper: a single range →
 //!   **206** + `Content-Range`, an unsatisfiable range → **416**,
-//!   `Accept-Ranges: bytes` always. A multi-range request is served as a full
-//!   **200** (RFC 7233 §6.1 permits ignoring `Range`; multipart/byteranges is
-//!   deliberately out of scope — it is a documented amplification vector).
+//!   `Accept-Ranges: bytes` always. Several ranges → **206**
+//!   `multipart/byteranges` (as Go's `ServeContent`), guarded against
+//!   amplification: ranges adding up to more than the file, or more than
+//!   `Options.max_ranges` of them, are ignored (a plain **200**).
 //! - An `index` file (`index.html` by default) for a directory request;
 //!   directory listing is **off by default** (opt-in, HTML-escaped when on).
 //! - `Cache-Control` when configured (`Options.cache_control`, verbatim).
@@ -155,6 +156,13 @@ pub const Options = struct {
     cache_control: ?[]const u8 = null,
     /// Extension→type overrides, consulted before the embedded table.
     mime_overrides: []const MimeOverride = &.{},
+    /// Most ranges a multi-range request may ask for and still get a
+    /// `206 multipart/byteranges`; more than this (or more than 16, the
+    /// parser's own ceiling) and the `Range` is ignored: a plain `200` with the
+    /// whole file, as RFC 9110 §14.2 allows. `1` turns multipart off (a
+    /// multi-range request is answered `200`; a single range stays `206`).
+    /// Go's `http.ServeContent` has no such cap; nginx's `max_ranges` does.
+    max_ranges: u8 = http.range.default_max_ranges,
     /// `Content-Type` when the extension matches nothing.
     default_mime: []const u8 = "application/octet-stream",
     /// Emit `ETag` as a STRONG validator (`"<size:hex>-<mtime_seconds:hex>"`,
@@ -963,14 +971,18 @@ pub const Handler = struct {
         // a 500 — the primary guard already held.
         rw.setHeader("X-Content-Type-Options", "nosniff") catch {};
 
-        // Range resolution (RFC 7233): single range → 206 + Content-Range,
-        // unsatisfiable → 416, multi-range → fall back to a full 200.
+        // Range resolution (RFC 9110 §14): one range → 206 + Content-Range,
+        // several → 206 multipart/byteranges, unsatisfiable → 416.
         //
         // `If-Range` (RFC 9110 §13.1.5) gates the whole range path: when the
         // client's validator no longer matches this file, its copy is stale
         // and it wants the entire resource, so the `Range` is ignored and the
         // full 200 below is exactly the right answer. Skipping `range.apply`
         // also keeps `Content-Range` off the response.
+        //
+        // Amplification (as Go's `ServeContent`): ranges whose lengths add up
+        // to more than the file are ignored, and a request with more than
+        // `Options.max_ranges` of them is too (200, whole file).
         var start: u64 = 0;
         var length: u64 = total;
         var rbuf: [http.range.default_max_ranges]http.range.ResolvedRange = undefined;
@@ -982,7 +994,7 @@ pub const Handler = struct {
         // would authorize a range across two versions; then only an entity
         // tag may (`strongLastModified`).
         const applied = if (http.conditional.ifRangeAllows(req, .{ .etag = etag, .last_modified = if (isStrongLastModified(h.io, opened.stat.mtime)) mtime_s else null }))
-            http.range.apply(req, rw, total, &rbuf) catch return failUnsafeResponse(rw)
+            http.range.applyBounded(req, rw, total, &rbuf, total) catch return failUnsafeResponse(rw)
         else
             http.range.Applied{ .outcome = .no_range, .ranges = &.{} };
 
@@ -997,14 +1009,48 @@ pub const Handler = struct {
                 return;
             },
             .multiple => {
-                // Multi-range unsupported — serve the whole thing as 200.
-                rw.setStatus(200);
+                if (applied.ranges.len > h.options.max_ranges) {
+                    rw.setStatus(200); // too many ranges: ignore the Range
+                } else {
+                    return sendMultipart(h, opened.file, req, rw, applied.ranges);
+                }
             },
         }
 
         setContentLength(rw, length);
         if (req.method == .head) return; // headers only
         return streamRange(h.io, opened.file, rw, start, length);
+    }
+
+    /// `206 multipart/byteranges` (RFC 9110 §14.6): per part a `Content-Type`
+    /// (the file's own) and `Content-Range`, the bytes read from the file.
+    /// `Content-Type` was staged as the file's type by the caller; it is
+    /// replaced by the multipart one (the part headers carry the file's).
+    fn sendMultipart(h: *const Handler, file: File, req: *http.Server.Request, rw: *http.Server.ResponseWriter, ranges: []const http.range.ResolvedRange) Writer.Error!void {
+        // A copy: setting the multipart Content-Type below replaces the header
+        // this slice points into.
+        var type_buf: [256]u8 = undefined;
+        const staged = rw.getHeader("Content-Type") orelse return failUnsafeResponse(rw);
+        if (staged.len > type_buf.len) return failUnsafeResponse(rw);
+        @memcpy(type_buf[0..staged.len], staged);
+        const part_type = type_buf[0..staged.len];
+        // The boundary must not occur in the file; a random 128-bit token makes
+        // that a 2^-128-per-position event (RFC 2046 §5.1.1, as Go does).
+        var rnd: [16]u8 = undefined;
+        h.io.random(&rnd);
+        var boundary: [32]u8 = undefined;
+        _ = std.fmt.bufPrint(&boundary, "{x}", .{&rnd}) catch unreachable;
+        const mp: http.range.MultipartRanges = .{ .boundary = &boundary, .content_type = part_type };
+        mp.setContentType(rw) catch return failUnsafeResponse(rw);
+        setContentLength(rw, mp.bodyLen(ranges));
+        if (req.method == .head) return;
+        const w = rw.writer();
+        for (ranges) |r| {
+            try mp.writePartHeader(w, r);
+            try streamRange(h.io, file, rw, r.start, r.len());
+            try w.writeAll("\r\n");
+        }
+        try mp.writeClose(w);
     }
 
     /// A directory with no index file: list it (opt-in, HTML-escaped) or 403.
@@ -3564,16 +3610,165 @@ test "serve: ETag reaches the wire weak when the response is actually gzip-compr
     try testing.expectEqualStrings(plain_tag, gzipped[gzip_tag_at..gzip_tag_end]);
 }
 
-test "serve: multi-range request falls back to a full 200, not a 206/416" {
+/// The boundary out of a `multipart/byteranges` response's Content-Type.
+fn boundaryOf(resp: []const u8) ?[]const u8 {
+    const ct = headerOf(resp, "Content-Type") orelse return null;
+    const prefix = "multipart/byteranges; boundary=";
+    if (!mem.startsWith(u8, ct, prefix)) return null;
+    return ct[prefix.len..];
+}
+
+fn rangeReq(h: *Handler, extra: []const u8, method: []const u8, ranges: []const u8, out: []u8) []const u8 {
+    var wire_buf: [512]u8 = undefined;
+    const wire = std.mem.print(&wire_buf, "{s} /hello.txt HTTP/1.1\r\nHost: t\r\n{s}Range: {s}\r\nConnection: close\r\n\r\n", .{ method, extra, ranges }) catch unreachable;
+    return runRequest(h, wire, out);
+}
+
+test "serve: multi-range request answers 206 multipart/byteranges, byte for byte" {
     var fx = try Fixture.init();
     defer fx.deinit();
     var h = Handler.init(testing.io, fx.root, .{});
     var out: [4096]u8 = undefined;
-    // Two disjoint ranges — RFC 7233 permits ignoring Range entirely here.
-    const resp = runRequest(&h, "GET /hello.txt HTTP/1.1\r\nHost: t\r\nRange: bytes=0-2,4-6\r\nConnection: close\r\n\r\n", &out);
+    const resp = rangeReq(&h, "", "GET", "bytes=0-2,6-8", &out);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    const b = boundaryOf(resp).?;
+    try testing.expectEqual(@as(usize, 32), b.len);
+    try testing.expect(headerOf(resp, "Content-Range") == null); // per part, not on the response
+    // RFC 9110 §14.6 / RFC 2046 layout, written out by hand.
+    var want_buf: [512]u8 = undefined;
+    const want = std.mem.print(&want_buf, "--{0s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 0-2/11\r\n\r\nhel\r\n" ++
+        "--{0s}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Range: bytes 6-8/11\r\n\r\nwor\r\n--{0s}--\r\n", .{b}) catch unreachable;
+    try testing.expectEqualStrings(want, bodyOf(resp));
+    var len_buf: [20]u8 = undefined;
+    try testing.expectEqualStrings(std.mem.print(&len_buf, "{d}", .{want.len}) catch unreachable, headerOf(resp, "Content-Length").?);
+    try testing.expectEqualStrings("bytes", headerOf(resp, "Accept-Ranges").?);
+
+    // The boundary is drawn per response.
+    var out2: [4096]u8 = undefined;
+    const resp2 = rangeReq(&h, "", "GET", "bytes=0-2,6-8", &out2);
+    try testing.expect(!mem.eql(u8, b, boundaryOf(resp2).?));
+
+    // HEAD: the same headers (and length), no body.
+    var out3: [4096]u8 = undefined;
+    const head = rangeReq(&h, "", "HEAD", "bytes=0-2,6-8", &out3);
+    try testing.expectEqual(@as(u16, 206), statusOf(head));
+    try testing.expectEqualStrings(headerOf(resp, "Content-Length").?, headerOf(head, "Content-Length").?);
+    try testing.expectEqual(@as(usize, 0), bodyOf(head).len);
+}
+
+test "serve: multi-range ranges are served in request order, overlaps and repeats included" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var h = Handler.init(testing.io, fx.root, .{});
+    var out: [4096]u8 = undefined;
+    const resp = rangeReq(&h, "", "GET", "bytes=6-8,0-4,3-5", &out);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    const body = bodyOf(resp);
+    const p1 = mem.find(u8, body, "bytes 6-8/11\r\n\r\nwor\r\n").?;
+    const p2 = mem.find(u8, body, "bytes 0-4/11\r\n\r\nhello\r\n").?;
+    const p3 = mem.find(u8, body, "bytes 3-5/11\r\n\r\nlo \r\n").?;
+    try testing.expect(p1 < p2 and p2 < p3);
+}
+
+test "serve: multi-range spanning the 64 KiB read chunk reads the right bytes" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    const io = testing.io;
+    const data = try testing.allocator.alloc(u8, 200_000);
+    defer testing.allocator.free(data);
+    for (data, 0..) |*c, i| c.* = @truncate((i * 7 + i / 251) % 256);
+    try fx.root.writeFile(io, .{ .sub_path = "big.bin", .data = data });
+    var h = Handler.init(io, fx.root, .{});
+    const out = try testing.allocator.alloc(u8, 400_000);
+    defer testing.allocator.free(out);
+    const resp = runRequest(&h, "GET /big.bin HTTP/1.1\r\nHost: t\r\nRange: bytes=65530-65540,130000-199999\r\nConnection: close\r\n\r\n", out);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    const body = bodyOf(resp);
+    const hd1 = "bytes 65530-65540/200000\r\n\r\n";
+    const at1 = mem.find(u8, body, hd1).? + hd1.len;
+    try testing.expectEqualSlices(u8, data[65530..65541], body[at1..][0..11]);
+    const hd2 = "bytes 130000-199999/200000\r\n\r\n";
+    const at2 = mem.find(u8, body, hd2).? + hd2.len;
+    try testing.expectEqualSlices(u8, data[130000..], body[at2..][0..70000]);
+    var len_buf: [20]u8 = undefined;
+    try testing.expectEqualStrings(std.mem.print(&len_buf, "{d}", .{body.len}) catch unreachable, headerOf(resp, "Content-Length").?);
+}
+
+test "serve: multi-range amplification guards: sum over the size, and the range-count cap" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var out: [4096]u8 = undefined;
+    var h = Handler.init(testing.io, fx.root, .{});
+    // 11 + 11 > 11 bytes: Go ignores the Range (200, whole file); so do we.
+    var resp = rangeReq(&h, "", "GET", "bytes=0-10,0-10", &out);
     try testing.expectEqual(@as(u16, 200), statusOf(resp));
-    try testing.expect(mem.find(u8, resp, "Content-Range:") == null);
-    try testing.expect(mem.endsWith(u8, resp, "hello world")); // full body, not a slice
+    try testing.expect(headerOf(resp, "Content-Range") == null);
+    try testing.expectEqualStrings("hello world", bodyOf(resp));
+    // 11 bytes in two ranges is fine (sum == size).
+    resp = rangeReq(&h, "", "GET", "bytes=0-4,5-10", &out);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+
+    // Options.max_ranges: 2 ranges pass a cap of 2, 3 do not; 1 turns it off.
+    var h2 = Handler.init(testing.io, fx.root, .{ .max_ranges = 2 });
+    try testing.expectEqual(@as(u16, 206), statusOf(rangeReq(&h2, "", "GET", "bytes=0-0,2-2", &out)));
+    resp = rangeReq(&h2, "", "GET", "bytes=0-0,2-2,4-4", &out);
+    try testing.expectEqual(@as(u16, 200), statusOf(resp));
+    try testing.expectEqualStrings("hello world", bodyOf(resp));
+    var h1 = Handler.init(testing.io, fx.root, .{ .max_ranges = 1 });
+    resp = rangeReq(&h1, "", "GET", "bytes=0-2,4-6", &out);
+    try testing.expectEqual(@as(u16, 200), statusOf(resp));
+    try testing.expect(headerOf(resp, "Content-Range") == null);
+    try testing.expectEqualStrings("hello world", bodyOf(resp));
+    // A single range still answers 206 with the cap at 1.
+    try testing.expectEqual(@as(u16, 206), statusOf(rangeReq(&h1, "", "GET", "bytes=0-2", &out)));
+
+    // Past the parser's ceiling of 16 the Range is ignored whatever the option.
+    resp = rangeReq(&h, "", "GET", "bytes=0-0,1-1,2-2,3-3,4-4,5-5,6-6,7-7,8-8,9-9,10-10,0-0,1-1,2-2,3-3,4-4,5-5", &out);
+    try testing.expectEqual(@as(u16, 200), statusOf(resp));
+}
+
+test "serve: multi-range with an unsatisfiable member, or only unsatisfiable ones" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var h = Handler.init(testing.io, fx.root, .{});
+    var out: [4096]u8 = undefined;
+    // One satisfiable range left: a plain single 206 (Go: the same).
+    var resp = rangeReq(&h, "", "GET", "bytes=0-2,50-60", &out);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    try testing.expectEqualStrings("bytes 0-2/11", headerOf(resp, "Content-Range").?);
+    try testing.expectEqualStrings("hel", bodyOf(resp));
+    // None satisfiable: 416 with the size.
+    resp = rangeReq(&h, "", "GET", "bytes=50-60,70-80", &out);
+    try testing.expectEqual(@as(u16, 416), statusOf(resp));
+    try testing.expectEqualStrings("bytes */11", headerOf(resp, "Content-Range").?);
+}
+
+test "serve: multi-range honours If-Range, and is never compressed" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var h = Handler.init(testing.io, fx.root, .{ .strong_etag = true });
+    var out: [4096]u8 = undefined;
+    const first = get(&h, "/hello.txt", &out);
+    var tag_buf: [64]u8 = undefined;
+    const tag = std.fmt.bufPrint(&tag_buf, "{s}", .{headerOf(first, "ETag").?}) catch unreachable;
+    var extra_buf: [128]u8 = undefined;
+    // Current validator: multipart.
+    var extra: []const u8 = std.mem.print(&extra_buf, "If-Range: {s}\r\n", .{tag}) catch unreachable;
+    var out2: [4096]u8 = undefined;
+    var resp = rangeReq(&h, extra, "GET", "bytes=0-2,6-8", &out2);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    try testing.expect(boundaryOf(resp) != null);
+    // Stale validator: the Range is ignored, the client gets the whole file.
+    extra = "If-Range: \"stale\"\r\n";
+    resp = rangeReq(&h, extra, "GET", "bytes=0-2,6-8", &out2);
+    try testing.expectEqual(@as(u16, 200), statusOf(resp));
+    try testing.expect(boundaryOf(resp) == null);
+    try testing.expectEqualStrings("hello world", bodyOf(resp));
+    // A client that accepts gzip still gets raw parts.
+    resp = rangeReq(&h, "Accept-Encoding: gzip\r\n", "GET", "bytes=0-2,6-8", &out2);
+    try testing.expectEqual(@as(u16, 206), statusOf(resp));
+    try testing.expect(headerOf(resp, "Content-Encoding") == null);
+    try testing.expect(mem.find(u8, bodyOf(resp), "\r\n\r\nhel\r\n") != null);
 }
 
 test "serve: directory listing (opt-in) escapes names, off = 403" {
@@ -3727,18 +3922,11 @@ fn extractHeader(resp: []const u8, prefix: []const u8) ?[]const u8 {
 //    non-compliant side of this divergence. NOT adopted; we keep the
 //    RFC-mandated ignore→200. See the divergence test below.
 //
-// 3. Multi-range requests. Starlette's `FileResponse` fully implements
-//    `multipart/byteranges` (RFC 7233 §4.1) for a request with more than
-//    one satisfiable range — captured: two disjoint ranges → 206,
-//    `Content-Type: multipart/byteranges; boundary=...`, a real multipart
-//    body. This module deliberately does NOT implement multipart ranges
-//    (see the module doc: "a documented amplification vector... out of
-//    scope") — RFC 7233 §6.1 explicitly permits ignoring `Range` entirely
-//    in this case, which is what "serve: multi-range request falls back to
-//    a full 200" (above) already tests. Scoped down per campaign policy
-//    ("do not adopt behaviour we do not implement") — no golden to freeze
-//    for functionality we don't have; starlette's fuller implementation is
-//    simply out of our scope, not a bug on either side.
+// 3. Multi-range requests. Starlette's `FileResponse` and this module both
+//    answer `multipart/byteranges` (RFC 9110 §14.6) for a request with more
+//    than one satisfiable range; the byte-for-byte checks live in the
+//    "serve: multi-range" tests above and against Go in `go_oracle_test.zig`.
+//    Starlette has no sum-over-size or range-count guard; we do (SPEC.md).
 //
 // 4. `If-Match` / `If-Unmodified-Since` (412 Precondition Failed).
 //    Starlette's `StaticFiles.is_not_modified` implements ONLY the
