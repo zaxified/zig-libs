@@ -10,7 +10,8 @@
 //! correct on size-0 virtual files (e.g. `/proc/*`, `/sys/*`) whose
 //! `stat().size == 0` but which still yield bytes. Never trust the reported size.
 //!
-//! Algorithms: SHA-224/256/384/512, SHA-512/256, SHA3-256/512, BLAKE2b-256,
+//! Algorithms: SHA-224/256/384/512, SHA-512/224, SHA-512/256, SHA3-256/512, Keccak-256/512
+//! (original padding), BLAKE2b-256, BLAKE2s-256,
 //! BLAKE3 — SHA-2 from `sha2`, SHA-3/BLAKE3 from `std.crypto.hash`, BLAKE2b-256
 //! from `blake2b.zig` (byte-identical to std's, tested). Also checksum files
 //! (`checksum`: `sha256sum -c` parse/verify), SHAKE/BLAKE3 XOF and BLAKE3 keyed/derive.
@@ -173,6 +174,17 @@ pub const Algorithm = enum {
     sha3_512,
     blake2b256,
     blake3,
+    /// NIST SHA-512/224 (FIPS 180-4 distinct IV; Go `New512_224`) — not the
+    /// plain-truncation `Sha512T224`.
+    sha512_224,
+    /// BLAKE2s-256 (RFC 7693), unkeyed — `std.crypto.hash.blake2.Blake2s256`.
+    blake2s256,
+    /// Keccak-256 with the ORIGINAL (pre-NIST, `0x01`) padding, as used by
+    /// Ethereum and Go `sha3.NewLegacyKeccak256`. NOT SHA3-256: same
+    /// permutation, different domain padding, different digests.
+    keccak256,
+    /// Keccak-512, original padding (see `keccak256`); NOT SHA3-512.
+    keccak512,
 
     /// The underlying hash type for `algo` (comptime): `sha2`, `std.crypto.hash` or this module's BLAKE2b.
     pub fn Impl(comptime algo: Algorithm) type {
@@ -186,6 +198,10 @@ pub const Algorithm = enum {
             .sha3_512 => std.crypto.hash.sha3.Sha3_512,
             .blake2b256 => Blake2b256Impl,
             .blake3 => std.crypto.hash.Blake3,
+            .sha512_224 => Sha2Lib.Sha512_224,
+            .blake2s256 => std.crypto.hash.blake2.Blake2s256,
+            .keccak256 => std.crypto.hash.sha3.Keccak256,
+            .keccak512 => std.crypto.hash.sha3.Keccak512,
         };
     }
 };
@@ -272,6 +288,10 @@ pub const MultiHasher = struct {
         sha3_512: Algorithm.Impl(.sha3_512),
         blake2b256: Algorithm.Impl(.blake2b256),
         blake3: Algorithm.Impl(.blake3),
+        sha512_224: Algorithm.Impl(.sha512_224),
+        blake2s256: Algorithm.Impl(.blake2s256),
+        keccak256: Algorithm.Impl(.keccak256),
+        keccak512: Algorithm.Impl(.keccak512),
     };
 
     pub fn init(algo: Algorithm) MultiHasher {
@@ -653,6 +673,30 @@ const kat = [_]struct { algo: Algorithm, empty: []const u8, abc: []const u8 }{
         .empty = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
         .abc = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85",
     },
+    // FIPS 180-4 / NIST example values (SHA-512/224), RFC 7693 appendix B
+    // (BLAKE2s-256 "abc"), the Keccak team's original-padding values.
+    .{
+        .algo = .sha512_224,
+        .empty = "6ed0dd02806fa89e25de060c19d3ac86cabb87d6a0ddd05c333b84f4",
+        .abc = "4634270f707b6a54daae7530460842e20e37ed265ceee9a43e8924aa",
+    },
+    .{
+        .algo = .blake2s256,
+        .empty = "69217a3079908094e11121d042354a7c1f55b6482ca1a51e1b250dfd1ed0eef9",
+        .abc = "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982",
+    },
+    .{
+        .algo = .keccak256,
+        .empty = "c5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470",
+        .abc = "4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45",
+    },
+    .{
+        .algo = .keccak512,
+        .empty = "0eab42de4c3ceb9235fc91acffe746b29c29a8c366b7c60e4e67c466f36a4304" ++
+            "c00fa9caf9d87976ba469bcbe06713b435f091ef2769fb160cdab33d3670680e",
+        .abc = "18587dc2ea106b9a1563e32b3312421ca164c7f1f07bc922a9c83d77cea3a1e5" ++
+            "d0c69910739025372dc14ac9642629379540c17e2a65b19d77aa511a9d00bb96",
+    },
 };
 
 test "hex: known-answer vectors, all algorithms, lowercase" {
@@ -687,11 +731,24 @@ test "digestLength / hexLength / max_hex_len" {
     try std.testing.expectEqual(@as(usize, 64), digestLength(.sha3_512));
     try std.testing.expectEqual(@as(usize, 32), digestLength(.blake2b256));
     try std.testing.expectEqual(@as(usize, 32), digestLength(.blake3));
+    try std.testing.expectEqual(@as(usize, 28), digestLength(.sha512_224));
+    try std.testing.expectEqual(@as(usize, 32), digestLength(.blake2s256));
+    try std.testing.expectEqual(@as(usize, 32), digestLength(.keccak256));
+    try std.testing.expectEqual(@as(usize, 64), digestLength(.keccak512));
     for (std.enums.values(Algorithm)) |a| {
         try std.testing.expectEqual(digestLength(a) * 2, hexLength(a));
         try std.testing.expect(hexLength(a) <= max_hex_len);
     }
     try std.testing.expectEqual(@as(usize, 128), max_hex_len);
+}
+
+test "keccak is not sha3, sha512/224 is not a truncated sha512/256 or sha512 (distinct IV / padding)" {
+    try std.testing.expect(!std.mem.eql(u8, &hexOf(.keccak256, "abc"), &hexOf(.sha3_256, "abc")));
+    try std.testing.expect(!std.mem.eql(u8, &hexOf(.keccak512, "abc"), &hexOf(.sha3_512, "abc")));
+    const full = hexOf(.sha512, "abc");
+    try std.testing.expect(!std.mem.eql(u8, &hexOf(.sha512_224, "abc"), full[0..56]));
+    const b2b = hexOf(.blake2b256, "abc");
+    try std.testing.expect(!std.mem.eql(u8, &hexOf(.blake2s256, "abc"), &b2b));
 }
 
 test "hexOf comptime form: fixed array, matches runtime hex" {

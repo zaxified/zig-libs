@@ -2,7 +2,7 @@
 
 Streaming digest helpers — one-shot, incremental, and **file** hashing that is
 correct on size-0 virtual files (`/proc`, `/sys`). SHA-256 has dedicated
-shortcuts; a runtime-selectable `Algorithm` (SHA-2 family, SHA-3, BLAKE2b-256,
+shortcuts; a runtime-selectable `Algorithm` (SHA-2 family incl. SHA-512/224, SHA-3, Keccak-256/512, BLAKE2b-256, BLAKE2s-256,
 BLAKE3) goes through `hex`/`MultiHasher`/`hashFile`.
 
 - One-shot (`sha256Hex`, `matches`), incremental,
@@ -76,4 +76,4 @@ and random chunkings). On x86-64 SHA-2 comes from the sibling `sha2` module, els
 
 ## Not provided
 
-MD5, SHA-1, further algorithms, HMAC/HKDF and a writer adapter are refused or left to sibling modules and std; the in-module BLAKE2b engine stays unkeyed 256-bit (`blake2bVar` covers key, salt, personalisation and size on std's engine). See SPEC *What is deliberately not done* and *Backlog / deferred*.
+MD5, SHA-1, Whirlpool, HMAC/HKDF and a writer adapter are refused or left to sibling modules and std; the in-module BLAKE2b engine stays unkeyed 256-bit (`blake2bVar` covers key, salt, personalisation and size on std's engine). See SPEC *What is deliberately not done* and *Backlog / deferred*.

@@ -7,7 +7,7 @@ module directory:  python3 tools/gen_golden.py
 
 Messages are generated, not downloaded: byte i of a message is (i*31+7) & 255.
 golden.tsv rows: <algo> <TAB> <len> <TAB> <hex>, digests from Python hashlib
-(OpenSSL) -- SHA-2, SHA-3, BLAKE2b-256, and SHAKE128/256 with 100 output bytes.
+(OpenSSL) -- SHA-2 (incl. SHA-512/224), SHA-3, Keccak-256/512 (OpenSSL CLI), BLAKE2b-256, BLAKE2s-256, and SHAKE128/256 with 100 output bytes.
 sums.txt is the output of GNU coreutils 9.x (gnusha256sum...) and uutils coreutils (sha256sum...) -- each block's comment line names the tool and version -- (plain,
 --binary, --tag) over files whose name ends in the message length, including
 names that need the backslash escape; each block starts with a '# algo=' comment line. The Zig test regenerates the contents.
@@ -32,6 +32,12 @@ for n in LENS:
     rows.append(("blake2b256", n, hashlib.blake2b(m, digest_size=32).hexdigest()))
     rows.append(("shake128", n, hashlib.shake_128(m).hexdigest(100)))
     rows.append(("shake256", n, hashlib.shake_256(m).hexdigest(100)))
+    rows.append(("sha512_224", n, hashlib.new("sha512_224", m).hexdigest()))
+    rows.append(("blake2s256", n, hashlib.blake2s(m).hexdigest()))
+    # Keccak with the pre-NIST 0x01 padding: Python's hashlib has none, OpenSSL's CLI does.
+    for bits in (256, 512):
+        o = subprocess.run(["openssl", "dgst", f"-keccak-{bits}", "-r"], input=m, capture_output=True, check=True)
+        rows.append((f"keccak{bits}", n, o.stdout.decode().split()[0]))
 with open(os.path.join(here, "golden.tsv"), "w") as f:
     for a, n, h in rows:
         f.write(f"{a}\t{n}\t{h}\n")

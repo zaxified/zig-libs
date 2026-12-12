@@ -100,6 +100,10 @@ const tags = [_]struct { tag: []const u8, algo: Algorithm }{
     .{ .tag = "SHA3-512", .algo = .sha3_512 },
     .{ .tag = "BLAKE2b-256", .algo = .blake2b256 },
     .{ .tag = "BLAKE3", .algo = .blake3 },
+    .{ .tag = "SHA512/224", .algo = .sha512_224 },
+    .{ .tag = "BLAKE2s-256", .algo = .blake2s256 },
+    .{ .tag = "KECCAK-256", .algo = .keccak256 },
+    .{ .tag = "KECCAK-512", .algo = .keccak512 },
 };
 
 /// The checksum-file tag for `algo` (what `--tag` prints).
