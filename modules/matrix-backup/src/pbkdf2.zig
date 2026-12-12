@@ -30,8 +30,10 @@ pub fn pbkdf2(dk: []u8, password: []const u8, salt: []const u8, rounds: u32) Err
         std.crypto.secureZero(u8, std.mem.asBytes(&outer));
     }
 
-    var block: u32 = 0;
-    while (block * mac_length < dk.len) : (block += 1) {
+    var offset: usize = 0;
+    while (offset < dk.len) : (offset += mac_length) {
+        // At most 2^32 - 1 blocks: the guard above.
+        const block: u32 = @intCast(offset / mac_length);
         var u: [mac_length]u8 = undefined;
         var acc: [mac_length]u8 = undefined;
         defer {
@@ -60,7 +62,7 @@ pub fn pbkdf2(dk: []u8, password: []const u8, salt: []const u8, rounds: u32) Err
             oh.final(&u);
             for (&acc, u) |*a, b| a.* ^= b;
         }
-        const out = dk[block * mac_length ..];
+        const out = dk[offset..];
         @memcpy(out[0..@min(out.len, mac_length)], acc[0..@min(out.len, mac_length)]);
     }
 }
