@@ -261,7 +261,7 @@ off` can remove; `attachXdpAuto` is the opt-in link-preferring variant.
 `iter.create(link)` is `BPF_ITER_CREATE`, and the returned `Iter` has `read` / `readAll(gpa, max)`.
 Load the program with `tracing.loadTracing(gpa, .iter, "task", …)`; pin the link with `objPin` and
 `cat` the path to run it. Attaching is explicit: no section-name auto-attach. The attr bytes are pinned to
-`<linux/bpf.h>` and to what libbpf sends; no iterator has run against a live kernel here (SPEC).
+`<linux/bpf.h>` and to what libbpf sends; a parameterless task iterator has run live in the VM lane; the parameterised targets have not (SPEC).
 
 ### BTF: `fentry` / `fexit` / `tp_btf` / LSM attach **by name**
 

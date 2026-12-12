@@ -38,10 +38,11 @@
 //!
 //! The bytes of both attrs and of `LinkInfo` are pinned to `<linux/bpf.h>`
 //! (`tools/uapi_layout.c`) and to what libbpf's `bpf_link_create` and
-//! `bpf_iter_create` put on the wire (read with `strace`, see SPEC). **No
-//! iterator has been attached or read against a live kernel here**: loading
-//! the program needs `CAP_BPF` + `CAP_PERFMON`, which the development machine's
-//! user lacks. `scripts/vm/run.sh ebpf debian` runs the privileged layer.
+//! `bpf_iter_create` put on the wire (read with `strace`, see SPEC). The
+//! `LIVE:` test ran as root in the Debian 13 VM (`scripts/vm/run.sh ebpf
+//! debian`): load, attach, create and read of an `iter/task` program with no
+//! parameter. **Not yet run live:** the targets with a parameter (map, cgroup,
+//! task selectors) and a program that writes records.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -410,8 +411,8 @@ test "Iter.read: bytes, end of stream, and an interrupted-free error path" {
 test "LIVE: load, attach, create and read a task iterator" {
     // Needs CAP_BPF + CAP_PERFMON and a kernel with BTF; skips without them. The program is
     // `iter/task` doing nothing (`r0 = 0; exit`), so the read must end at once with 0 bytes:
-    // the point is that load, attach, create and read all succeed on a kernel. NOT RUN on
-    // the development machine (no capabilities); `scripts/vm/run.sh ebpf debian` is where.
+    // the point is that load, attach, create and read all succeed on a kernel. Passes as root in
+    // the VM lane (`scripts/vm/run.sh ebpf debian`); skips on the unprivileged development machine.
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     if (linux.geteuid() != 0) return testkit.skip("LIVE ebpf iter test: needs CAP_BPF (uid {d})", .{linux.geteuid()});
     const gpa = testing.allocator;
