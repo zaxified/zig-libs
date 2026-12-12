@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-12 · mutation 2026-12-13 (400/413, 13 eq) · src e39b62f63bb5e5e7
 
-**Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_CLIENT_FUZZ; every reach label hit) · ct none
+**Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_CLIENT_FUZZ; every reach label hit) · ct n/a — the client holds access and refresh tokens but computes nothing on them: it copies them into a header and wipes them; the one comparison (a token against the header made from it, to see whether another task already renewed) is between two local copies that no outsider chooses or times · panic 2026-12-13 (every pub entry point and every unreachable, `.?`, `@intCast` and assert read against hostile answers, hostile snapshots and wrong calls; out of memory at every allocation of a whole session, discovery, every request builder and every reader; found and fixed: a 64 MiB answer cost ~6 GB (`max_answer_memory`), a logout ending a newer login, a request body with text that is not UTF-8 or a non-finite float written as wrong JSON, `Event.text` on a hand-built event)
 
 **Performance:** not measured
 
@@ -75,9 +75,10 @@ Client-server API v1.19.
 ## Limits and refusals
 
 - A malformed event or room in `/sync` is left out and counted (`Response.skipped`); without `next_batch` the whole response is refused.
-- An answer larger than `Options.max_response` (64 MiB), or arriving for longer than `body_timeout_ms`, fails.
+- An answer larger than `Options.max_response` (64 MiB), or arriving for longer than `body_timeout_ms`, fails. The text is not what costs: std's JSON tree takes 27x (empty arrays) to 93x (`[0,0,…]`) of it in resident memory (measured 2026-12-13, ReleaseSafe, 16 MiB of text), so a server could make one 64 MiB answer cost about 6 GB. `Options.max_answer_memory` (512 MiB) bounds what the parse of one answer may hold (`error.AnswerTooBig`, never `OutOfMemory`); an ordinary answer is a single-digit multiple of its text. The typed views `sync.parse` makes afterwards (a few times the text) are not counted. An error answer is read up to 64 KiB only; a longer one is a `Refusal` with the status and no text.
+- Threads: `Client` is safe to use from several tasks (one renewal for all of them; a `logout` ends only the session it started with). `Rooms` is not: one task at a time.
 - `http://` only with `Options.allow_plain_http`; never from a published address.
-- Memory for rooms grows with their state; members who left are kept, so that their old messages keep a name, and so are rooms that were left, until `Rooms.forget`.
+- Server-chosen keys (user IDs, display names, state keys, room IDs) go into hash maps with std's fixed, unseeded hash: a server that grinds colliding keys can make lookups linear (not shown, not guarded; neither CONVENTIONS.md nor a sibling module has a rule or a seeded map for it; `jwt` keys its own cache with SipHash). Memory for rooms grows with their state; members who left are kept, so that their old messages keep a name, and so are rooms that were left, until `Rooms.forget`.
 - `discover` takes a server's word for where the homeserver is; `api.versions` should be asked before a password is sent.
 
 ## Anchoring

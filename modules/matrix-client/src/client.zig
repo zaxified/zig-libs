@@ -10,6 +10,7 @@ const WipingAllocator = @import("wipealloc").WipingAllocator;
 const api = @import("api.zig");
 const sync = @import("sync.zig");
 const media = @import("media.zig");
+const Budget = @import("budget.zig").Budget;
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -68,8 +69,17 @@ pub const Options = struct {
     /// Accept an `http://` homeserver. The access token and passwords then
     /// cross the network in clear: for a server on this machine.
     allow_plain_http: bool = false,
-    /// The largest answer read.
+    /// The largest answer read (its text; the parse takes far more, see
+    /// `max_answer_memory`). An error answer is read up to 64 KiB only.
     max_response: usize = 64 * 1024 * 1024,
+    /// What the parse of one answer may hold, in bytes (`error.AnswerTooBig`
+    /// beyond it). std's JSON tree takes about 30 to 90 times the text of an
+    /// answer made of small values (`[0,0,…]` 93x, small objects 56x), and a
+    /// real `/sync` answer a single-digit multiple; the default, 512 MiB,
+    /// lets a 64 MiB answer of the ordinary kind through and stops one made to
+    /// exhaust memory. The typed views of `sync.parse` are made after the parse
+    /// in the caller's arena and are not counted: a few times the text.
+    max_answer_memory: usize = 512 * 1024 * 1024,
     /// How long one answer may take to arrive once it has started.
     body_timeout_ms: u32 = 120_000,
     /// Added to the time a request may wait at the server (`Request.wait_ms`).
@@ -112,6 +122,8 @@ pub const Error = http.Client.Error || api.Error || error{
     NotLoggedIn,
     /// The answer is not what the specification says.
     MalformedAnswer,
+    /// Reading the answer would take more than `Options.max_answer_memory`.
+    AnswerTooBig,
     /// `Request.wait_ms` over `Options.max_wait_ms`.
     WaitTooLong,
     /// A download is longer than the limit given. What came before the limit was
@@ -257,13 +269,16 @@ pub const Client = struct {
     pub fn logout(c: *Client, arena: Allocator, refusal: *Refusal) Error!void {
         var req = try api.logout(c.gpa);
         defer req.deinit(c.gpa);
+        // Only the session this call started with ends: another task may have
+        // logged in while the request was on the wire.
+        const started = try c.currentEpoch();
         _ = c.call(arena, &req, refusal) catch |err| switch (err) {
             error.LoggedOut, error.SoftLogout => {},
             else => |e| return e,
         };
         try c.lock.lock(c.io);
         defer c.lock.unlock(c.io);
-        c.enter(null);
+        if (c.epoch == started) c.enter(null);
     }
 
     // ── calls ───────────────────────────────────────────────────────────────
@@ -551,9 +566,17 @@ pub const Client = struct {
         return std.mem.concat(c.gpa, u8, &.{ bearer, s.access_token });
     }
 
+    fn currentEpoch(c: *Client) std.Io.Cancelable!u64 {
+        try c.lock.lock(c.io);
+        defer c.lock.unlock(c.io);
+        return c.epoch;
+    }
+
     /// Whether `header`'s token is still the one in use. With `lock` held.
     fn inUse(c: *Client, header: []const u8) bool {
         const s = c.current orelse return false;
+        // Not constant-time on purpose: both sides are this client's own copies
+        // of one token, and no outsider chooses either or can see the time.
         return std.mem.eql(u8, s.access_token, header[bearer.len..]);
     }
 
@@ -626,13 +649,19 @@ pub const Client = struct {
             .follow_redirects = false,
         });
         defer res.deinit();
-        const body = try res.readAllAllocTimeout(scratch, c.options.max_response, c.options.body_timeout_ms);
         if (res.status != 200) {
+            // An error answer is short; one that is not has no text to read.
+            const body = res.readAllAllocTimeout(scratch, max_error_body, c.options.body_timeout_ms) catch |err| switch (err) {
+                error.BodyTooLarge => "",
+                else => |e| return e,
+            };
             refusal.* = try .parse(arena, res.status, res.header("retry-after"), body);
             return error.Refused;
         }
-        return matrix_json.parse(scratch, body, .{ .duplicate_keys = .last }) catch |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
+        var budget: Budget = .init(scratch, c.options.max_answer_memory);
+        const body = res.readAllAllocTimeout(budget.allocator(), c.options.max_response, c.options.body_timeout_ms) catch |err| return if (err == error.OutOfMemory and budget.exceeded) error.AnswerTooBig else err;
+        return matrix_json.parse(budget.allocator(), body, .{ .duplicate_keys = .last }) catch |err| switch (err) {
+            error.OutOfMemory => if (budget.exceeded) error.AnswerTooBig else error.OutOfMemory,
             else => error.MalformedAnswer,
         };
     }

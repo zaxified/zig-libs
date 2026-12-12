@@ -3,8 +3,10 @@
 //! Requests of the client-server API (specification v1.19) as data: method,
 //! target and JSON body. Nothing is sent here.
 //!
-//! Text inside a `Value` must be UTF-8; std writes any other as an array of
-//! numbers.
+//! A `Value` given by the caller is checked before it is written: text in
+//! strings and keys must be UTF-8 (std would write any other as an array of
+//! numbers), a float must be finite, a `number_string` a JSON number, and the
+//! nesting at most `max_value_depth`; anything else is `error.InvalidArgument`.
 //!
 //! Every part of a path that comes from outside is percent-encoded, so a room
 //! alias with `/` or `#` in it cannot reach another endpoint.
@@ -37,7 +39,8 @@ pub const Request = struct {
     }
 };
 
-/// `InvalidArgument`: an empty or dot-only path part, or text that is not UTF-8.
+/// `InvalidArgument`: an empty or dot-only path part, text that is not UTF-8, or
+/// a `Value` that has no JSON text (see `checkValue`).
 pub const Error = Allocator.Error || error{InvalidArgument};
 
 // ── without an account ──────────────────────────────────────────────────────
@@ -142,10 +145,12 @@ pub fn sync(gpa: Allocator, s: Sync) Error!Request {
 }
 
 pub fn createFilter(gpa: Allocator, user_id: []const u8, filter: Value) Error!Request {
+    try checkValue(filter);
     return send(gpa, .post, &.{ .{ .lit = v3 ++ "user/" }, .{ .seg = user_id }, .{ .lit = "/filter" } }, filter);
 }
 
 pub fn setAccountData(gpa: Allocator, user_id: []const u8, kind: []const u8, content: Value) Error!Request {
+    try checkValue(content);
     return send(gpa, .put, &.{ .{ .lit = v3 ++ "user/" }, .{ .seg = user_id }, .{ .lit = "/account_data/" }, .{ .seg = kind } }, content);
 }
 
@@ -155,6 +160,7 @@ pub fn accountData(gpa: Allocator, user_id: []const u8, kind: []const u8) Error!
 
 /// `to`: user ID → device ID → content.
 pub fn sendToDevice(gpa: Allocator, kind: []const u8, txn_id: []const u8, to: Value) Error!Request {
+    try checkValue(to);
     return send(gpa, .put, &.{ .{ .lit = v3 ++ "sendToDevice/" }, .{ .seg = kind }, .{ .lit = "/" }, .{ .seg = txn_id } }, .{ .messages = to });
 }
 
@@ -163,6 +169,7 @@ pub fn sendToDevice(gpa: Allocator, kind: []const u8, txn_id: []const u8, to: Va
 /// `options` is the body as the specification gives it (`name`, `invite`,
 /// `preset`, `initial_state`, …).
 pub fn createRoom(gpa: Allocator, options: Value) Error!Request {
+    try checkValue(options);
     return send(gpa, .post, &.{.{ .lit = v3 ++ "createRoom" }}, options);
 }
 
@@ -191,10 +198,12 @@ pub fn invite(gpa: Allocator, room_id: []const u8, user_id: []const u8) Error!Re
 
 /// Sending the same `txn_id` again makes no second event.
 pub fn sendEvent(gpa: Allocator, room_id: []const u8, kind: []const u8, txn_id: []const u8, content: Value) Error!Request {
+    try checkValue(content);
     return send(gpa, .put, &.{ .{ .lit = v3 ++ "rooms/" }, .{ .seg = room_id }, .{ .lit = "/send/" }, .{ .seg = kind }, .{ .lit = "/" }, .{ .seg = txn_id } }, content);
 }
 
 pub fn sendState(gpa: Allocator, room_id: []const u8, kind: []const u8, state_key: []const u8, content: Value) Error!Request {
+    try checkValue(content);
     if (state_key.len == 0) return send(gpa, .put, &.{ .{ .lit = v3 ++ "rooms/" }, .{ .seg = room_id }, .{ .lit = "/state/" }, .{ .seg = kind } }, content);
     return send(gpa, .put, &.{ .{ .lit = v3 ++ "rooms/" }, .{ .seg = room_id }, .{ .lit = "/state/" }, .{ .seg = kind }, .{ .lit = "/" }, .{ .seg = state_key } }, content);
 }
@@ -395,6 +404,63 @@ fn encode(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
         'A'...'Z', 'a'...'z', '0'...'9', '-', '.', '_', '~' => try w.writeByte(c),
         else => try w.print("%{X:0>2}", .{c}),
     };
+}
+
+/// The deepest nesting of a `Value` handed to a builder.
+pub const max_value_depth = 128;
+
+/// Whether `value` has a JSON text: what `std.json` would turn into an array of
+/// numbers (text that is not UTF-8), into `nan`, or into broken JSON (a
+/// `number_string` that is no number) is refused, and so is a tree deeper than
+/// `max_value_depth`, which no server takes.
+fn checkValue(value: Value) error{InvalidArgument}!void {
+    return checkDepth(value, max_value_depth);
+}
+
+fn checkDepth(value: Value, depth: usize) error{InvalidArgument}!void {
+    switch (value) {
+        .null, .bool, .integer => {},
+        .float => |f| if (!std.math.isFinite(f)) return error.InvalidArgument,
+        .number_string => |t| if (!isJsonNumber(t)) return error.InvalidArgument,
+        .string => |t| try utf8(&.{t}),
+        .array => |a| {
+            if (depth == 0) return error.InvalidArgument;
+            for (a.items) |item| try checkDepth(item, depth - 1);
+        },
+        .object => |o| {
+            if (depth == 0) return error.InvalidArgument;
+            for (o.keys(), o.values()) |key, item| {
+                try utf8(&.{key});
+                try checkDepth(item, depth - 1);
+            }
+        },
+    }
+}
+
+/// RFC 8259 `number`.
+fn isJsonNumber(t: []const u8) bool {
+    var i: usize = 0;
+    if (i < t.len and t[i] == '-') i += 1;
+    if (i == t.len) return false;
+    if (t[i] == '0') {
+        i += 1;
+    } else if (std.ascii.isDigit(t[i])) {
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+    } else return false;
+    if (i < t.len and t[i] == '.') {
+        i += 1;
+        const start = i;
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+        if (i == start) return false;
+    }
+    if (i < t.len and (t[i] == 'e' or t[i] == 'E')) {
+        i += 1;
+        if (i < t.len and (t[i] == '+' or t[i] == '-')) i += 1;
+        const start = i;
+        while (i < t.len and std.ascii.isDigit(t[i])) i += 1;
+        if (i == start) return false;
+    }
+    return i == t.len;
 }
 
 /// `std.json` writes text that is not UTF-8 as an array of numbers.

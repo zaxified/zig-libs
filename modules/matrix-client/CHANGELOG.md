@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — No-panic sweep. **BEHAVIOURAL, not breaking:** `Options.max_answer_memory` (512 MiB) bounds
+  what the parse of one answer holds, `error.AnswerTooBig` beyond it (std's JSON tree takes up to 93x the text, so
+  a 64 MiB answer could cost ~6 GB); an error answer is read up to 64 KiB only; `logout` ends only the session it
+  started with (a login made by another task meanwhile stays); `api.sendEvent`, `sendState`, `createRoom`,
+  `setAccountData`, `createFilter`, `sendToDevice` give `error.InvalidArgument` for a `Value` with text that is
+  not UTF-8, a non-finite float, a `number_string` that is no JSON number, or nesting past `api.max_value_depth`
+  (it was written as an array of numbers, `nan`, or broken JSON); `Event.text` of a hand-built event with no
+  object content is null.
 - **2026-12-12** — BEHAVIOURAL: a refusal to a media download that comes from a host the token was never sent to
   (after a cross-origin redirect) is returned as `error.Refused` as it is: no token renewal, no logout, no wait for
   its `Retry-After`. A redirect target may be 8 KiB (was 2 KiB).

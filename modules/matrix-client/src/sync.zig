@@ -42,8 +42,10 @@ pub const Event = struct {
         };
     }
 
-    /// A text field of the content.
+    /// A text field of the content; null when there is none, or when this
+    /// event was built by hand with a content that is no object.
     pub fn text(e: Event, name: []const u8) ?[]const u8 {
+        if (e.content != .object) return null;
         return string(e.content.object.get(name));
     }
 };
