@@ -11,6 +11,7 @@ const identity = @import("identity.zig");
 const json = @import("json.zig");
 const olm_channel = @import("olm_channel.zig");
 const outbox = @import("outbox.zig");
+const public = @import("public.zig");
 const record = @import("record.zig");
 const request = @import("request.zig");
 const room_event = @import("room_event.zig");
@@ -139,7 +140,7 @@ pub const LeftOut = struct {
     };
 };
 
-const Outbound = struct {
+pub const Outbound = struct {
     pub const version = 1;
     /// Private: `megolm.OutboundSession`.
     pickle: []const u8,
@@ -167,7 +168,7 @@ const Outbound = struct {
 /// What a device was sent of a session (table `shares`, key room, session,
 /// user, device). Written before the request leaves; only the server's answer
 /// makes it `sent`.
-const Share = struct {
+pub const Share = struct {
     pub const version = 1;
     state: State,
     /// The last request with it.
@@ -299,10 +300,11 @@ pub fn prepare(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: []const
     var seen: std.array_hash_map.String(void) = .empty;
     var rotate = true;
     if (current) |o| {
-        rotate = o.used >= settings.messages() or o.shared_history != settings.history_visibility.sharesHistory();
+        // The room's settings may be others than when it was made.
         var now = o;
         now.period_ms = settings.period();
-        if (now.expired(now_ms)) rotate = true;
+        now.max_messages = settings.messages();
+        rotate = now.expired(now_ms) or o.shared_history != settings.history_visibility.sharesHistory();
         const prefix = try t.key(&.{ room, o.session_id });
         for (try t.scan(.shares, prefix)) |e| {
             const u = try partOf(e.key, 2);
@@ -557,9 +559,9 @@ pub fn encrypt(t: *Txn, now_ms: i64, room: []const u8, event_type: []const u8, c
     var o = try t.get(Outbound, .outbound, room) orelse return error.RoomNotReady;
     if (o.expired(now_ms)) return error.RoomNotReady;
     const plaintext = try json.text(a, try json.build(a, .{ .type = event_type, .content = content, .room_id = room }));
-    if (plaintext.len > room_event.max_ciphertext_length) return error.TooLarge;
     const session = try o.load(t);
     const message = try must(session.encrypt(a, plaintext));
+    public.message(&message);
     const text = try message.toBase64(a);
     if (text.len > room_event.max_ciphertext_length) return error.TooLarge;
     o.pickle = try pickled(a, session);

@@ -285,27 +285,37 @@ test "of two keys for one session the earlier one is kept, if they are the same 
     const e0 = try p.b.event("$0", try p.b.text(room, "zero"));
     const at1 = try p.b.key();
     const e1 = try p.b.event("$1", try p.b.text(room, "one"));
-    const late = (try p.give(&p.b, at1)).room_key;
+    const late = (try p.give(&p.b, try set(a, at1, &.{"shared_history"}, .{ .bool = true }))).room_key;
     try testing.expectEqual(1, late.first_index);
+    try testing.expect((try p.w.roomKey(room, late.session_id, bob)).shared_history);
     try testing.expectError(error.UnknownMessageIndex, m.decrypt(a, room, e0, .{}));
     try expectBody("one", try m.decrypt(a, room, e1, .{}));
     try testing.expect(!(try p.give(&p.b, at1)).room_key.new);
+    // An earlier one that is another ratchet under the same signing key, and the
+    // right one from another of his devices: the first one stays.
+    var forged: megolm.OutboundSession = undefined;
+    megolm.OutboundSession.init(p.w.fixed.io(), &forged);
+    const real = p.b.out;
+    p.b.out.ratchet = forged.ratchet;
+    const wrong = (try p.give(&p.b, try p.b.key())).room_key;
+    p.b.out = real;
+    var b2: Member = undefined;
+    try b2.init(&p.w, bob, "BOB2");
+    for ([_]machine.RoomKeyInfo{ wrong, (try p.give(&b2, at0)).room_key }) |k| {
+        try testing.expect(!k.new);
+        try testing.expectEqual(1, k.first_index);
+    }
+    try testing.expectError(error.UnknownMessageIndex, m.decrypt(a, room, e0, .{}));
+    try expectBody("one", try m.decrypt(a, room, e1, .{}));
     const early = (try p.give(&p.b, at0)).room_key;
+    // Not everybody who had the later one may pass it on.
+    try testing.expect(!(try p.w.roomKey(room, late.session_id, bob)).shared_history);
     try testing.expect(early.new);
     try testing.expectEqual(0, early.first_index);
     try expectBody("zero", try m.decrypt(a, room, e0, .{}));
     const again = (try p.give(&p.b, at1)).room_key;
     try testing.expect(!again.new);
     try testing.expectEqual(0, again.first_index);
-    try expectBody("zero", try m.decrypt(a, room, e0, .{}));
-
-    // The same signing key with another ratchet: the first one stays.
-    var forged: megolm.OutboundSession = undefined;
-    megolm.OutboundSession.init(p.w.fixed.io(), &forged);
-    const real = p.b.out;
-    p.b.out.ratchet = forged.ratchet;
-    try testing.expect(!(try p.give(&p.b, try p.b.key())).room_key.new);
-    p.b.out = real;
     try expectBody("zero", try m.decrypt(a, room, e0, .{}));
 
     // Keys that are none.
@@ -321,6 +331,62 @@ test "of two keys for one session the earlier one is kept, if they are the same 
         try p.b.f.send(t, at0);
         try testing.expectEqual(.not_requested, (try p.w.receive(t0))[0].ignored.why);
     }
+}
+
+test "a room key is trusted by its sender's signatures alone, and as far as it ever was" {
+    var p: Pair = undefined;
+    try p.init();
+    defer p.w.deinit();
+    const w = &p.w;
+    const a = w.a();
+    const m = &w.m;
+    const me = w.person(alice.user, 50);
+    try me.publish();
+    const b = w.person(bob, 10);
+    try b.publish();
+    try b.signDevice("BOBDEVICE");
+    try m.trackUsers(&.{bob});
+    try w.pumpAll();
+    _ = try w.refresh(alice.user);
+    try w.trustOwn();
+    // What the user said of the device can be taken back, so it is not kept here.
+    try m.setLocalTrust(bob, "BOBDEVICE", .verified);
+    const at0 = try p.b.key();
+    _ = try p.b.event("$0", try p.b.text(room, "zero"));
+    try testing.expectEqual(.unverified_user, (try p.give(&p.b, try p.b.key())).room_key.trust);
+    const e1 = try p.b.event("$1", try p.b.text(room, "one"));
+    // He gets a new identity, which has not signed the device. The decision about it stays.
+    try w.person(bob, 13).publish();
+    const unsigned = w.server.devices.getPtr(bob).?.object.getPtr("BOBDEVICE").?;
+    unsigned.* = try p.b.f.keys();
+    _ = try w.refresh(bob);
+    const d = (try m.device(a, bob, "BOBDEVICE")).?;
+    try testing.expect(!d.cross_signed);
+    try testing.expectEqual(.verified, d.local_trust);
+    try testing.expectEqual(.unverified_user, (try m.decrypt(a, room, e1, .{})).trust);
+    const early = (try p.give(&p.b, at0)).room_key;
+    try testing.expect(early.new);
+    try testing.expectEqual(.unverified_user, early.trust);
+    // That he is verified says nothing about a device he did not sign.
+    try me.signUser(bob);
+    _ = try w.refresh(bob);
+    megolm.OutboundSession.init(w.fixed.io(), &p.b.out);
+    try testing.expectEqual(.unsigned_device, (try p.give(&p.b, try p.b.key())).room_key.trust);
+
+    // A signed device that claims the curve25519 key of another one is not the sender.
+    var eve: Member = undefined;
+    try eve.init(w, "@eve:example.org", "EVEDEVICE");
+    try testing.expectEqual(.unsigned_device, (try p.give(&eve, try eve.key())).room_key.trust);
+    const person = w.person("@eve:example.org", 70);
+    try person.publish();
+    try person.deviceWith("EVEDEVICE", 77, &eve.f.account.curve25519Key());
+    try person.signDevice("EVEDEVICE");
+    try m.trackUsers(&.{"@eve:example.org"});
+    try w.pumpAll();
+    const listed = (try m.device(a, "@eve:example.org", "EVEDEVICE")).?;
+    try testing.expect(listed.cross_signed);
+    try testing.expectEqual(eve.f.account.curve25519Key(), listed.curve25519.?);
+    try testing.expectEqual(.unsigned_device, (try m.decrypt(a, room, try eve.event("$e", try eve.text(room, "x")), .{})).trust);
 }
 
 test "a withheld key says why, until the key comes" {
@@ -350,6 +416,8 @@ test "a withheld key says why, until the key comes" {
     try p.w.pumpAll();
     for ([_][]const u8{ "algorithm", "code", "room_id", "session_id" }) |name|
         try testing.expectEqual(0, (try tell(&p.w, try set(a, notice, &.{ "content", name }, null))).len);
+    const long: [65]u8 = @splat('m');
+    try testing.expectEqual(0, (try tell(&p.w, try set(a, notice, &.{ "content", "code" }, .{ .string = &long }))).len);
     const told = try tell(&p.w, notice);
     try testing.expectEqual(1, told.len);
     try testing.expectEqualStrings("m.unverified", told[0].code);

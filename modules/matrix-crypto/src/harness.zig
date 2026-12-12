@@ -17,7 +17,9 @@ const matrix_json = @import("matrix-json");
 const json = @import("json.zig");
 const machine = @import("machine.zig");
 const olm = @import("olm");
+const record = @import("record.zig");
 const request = @import("request.zig");
+const room_key = @import("room_key.zig");
 const store = @import("store.zig");
 const txn = @import("txn.zig");
 const users = @import("users.zig");
@@ -418,6 +420,18 @@ pub const Person = struct {
         try entry.value_ptr.object.put(a, id, v);
     }
 
+    /// A device whose keys have nothing to do with each other.
+    pub fn deviceWith(p: Person, id: []const u8, seed: u8, curve25519: *const [32]u8) !void {
+        const a = p.s.arena;
+        const k: Key = .init(seed);
+        var v = try deviceKeys(a, p.user, id, seed, &.{ "m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2" });
+        const name = try a.print("curve25519:{s}", .{id});
+        v.object.getPtr("keys").?.object.getPtr(name).?.* = .{ .string = try json.base64(a, 32, curve25519) };
+        _ = v.object.orderedRemove("signatures");
+        try matrix_json.sign(a, &v, p.user, try a.print("ed25519:{s}", .{id}), &k);
+        try p.s.devices.getPtr(p.user).?.object.put(a, id, v);
+    }
+
     /// Sign a device that is on the server already with our self-signing key.
     pub fn signDevice(p: Person, id: []const u8) !void {
         const a = p.s.arena;
@@ -557,6 +571,11 @@ pub const World = struct {
 
     pub fn pumpAll(w: *World) !void {
         _ = try pump(&w.server, &w.m, w.fixed.io(), t0);
+    }
+
+    pub fn roomKey(w: *World, room: []const u8, session_id: []const u8, sender: []const u8) !room_key.Record {
+        const bytes = try w.memory.store().get(w.a(), .inbound, try store.join(w.a(), &.{ room, session_id, sender }));
+        return record.decode(room_key.Record, w.a(), bytes.?);
     }
 
     /// The number of stored entries in `table`.

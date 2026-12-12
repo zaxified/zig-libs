@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — A room whose message limit was raised goes on with the session it has;
+  the settings of the last `prepareRoom` decide, not those the session was made with.
 - **2026-12-12** — `prepareRoom`, `encrypt`, `discardRoomKey`: the room's key goes
   to the members' devices, is replaced when it has to be, and nobody is left out
   without a word (`Prepared.left_out`, `Prepared.blocked`).

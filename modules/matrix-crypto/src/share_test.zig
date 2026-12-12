@@ -7,9 +7,12 @@ const json = @import("json.zig");
 const harness = @import("harness.zig");
 const identity = @import("identity.zig");
 const machine = @import("machine.zig");
+const record = @import("record.zig");
 const request = @import("request.zig");
 const room_event = @import("room_event.zig");
 const share = @import("share.zig");
+const store = @import("store.zig");
+const txn = @import("txn.zig");
 
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
@@ -310,6 +313,23 @@ const Trio = struct {
         return r;
     }
 
+    /// `o` loses its Olm sessions and starts a new one with alice.
+    fn newSession(p: *Trio, o: *Other) !void {
+        const io = p.w.fixed.io();
+        var t: txn.Txn = undefined;
+        t.begin(&o.m);
+        for (try t.scan(.olm_sessions, "")) |e| try t.delete(.olm_sessions, e.key);
+        try t.commit(.durable);
+        t.end();
+        try o.m.trackUsers(&.{alice.user});
+        _ = try harness.pump(&p.w.server, &o.m, io, t0);
+        try testing.expectError(error.NoSession, o.m.sendToDevice(io, alice.user, alice.device, "x", json.emptyObject()));
+        _ = try harness.pump(&p.w.server, &o.m, io, t0);
+        try o.m.sendToDevice(io, alice.user, alice.device, "x", json.emptyObject());
+        _ = try harness.pump(&p.w.server, &o.m, io, t0);
+        try testing.expect((try p.w.receive(t0))[0] == .decrypted);
+    }
+
     fn reopen(p: *Trio) !void {
         p.w.m.deinit();
         try p.w.m.open(testing.allocator, p.w.fixed.io(), t0, p.w.memory.store(), alice);
@@ -334,6 +354,11 @@ test "a session is used until it is old, used up, or somebody who had it is gone
         _ = try prepare(w, now, room, members, settings);
         const before = try say(w, now, room, "$1", "one");
         _ = try say(w, now, room, "$2", "two");
+        const shares = try w.stored(.shares);
+        // Asked again with nothing new: nothing is written.
+        const generation = w.m.generation;
+        _ = try prepare(w, now, room, members, settings);
+        try testing.expectEqual(generation, w.m.generation);
         switch (case) {
             .nothing, .restart => new = false,
             .joined => {
@@ -366,12 +391,20 @@ test "a session is used until it is old, used up, or somebody who had it is gone
             .discarded => {
                 try w.m.discardRoomKey(room);
                 try testing.expectError(error.RoomNotReady, w.m.encrypt(w.a(), now, room, "m.x", json.emptyObject()));
+                try testing.expectEqual(0, try w.stored(.shares));
             },
         }
         if (case == .restart) try p.reopen();
         const r = try prepare(w, now, room, members, settings);
         try testing.expectEqual(.ready, r.result.state);
+        if (case == .longer) try testing.expectError(error.RoomNotReady, w.m.encrypt(w.a(), now + 1, room, "m.x", json.emptyObject()));
         const after = try say(w, now, room, "$3", "three");
+        if (case == .longer) try testing.expectError(error.RoomNotReady, w.m.encrypt(w.a(), now, room, "m.x", json.emptyObject()));
+        // Of the old session nothing is kept, of the new one the same.
+        switch (case) {
+            .count, .time, .clock, .visibility, .discarded => try testing.expectEqual(shares, try w.stored(.shares)),
+            else => {},
+        }
         try testing.expectEqual(new, !std.mem.eql(u8, sessionOf(before), sessionOf(after)));
         // Bob has every session, and nobody is sent one twice.
         try expectRead(&p.b, before, 0);
@@ -386,15 +419,51 @@ test "a session is used until it is old, used up, or somebody who had it is gone
     }
 }
 
+test "who leaves ends also a session that nobody had to be sent" {
+    var p: Trio = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    try w.m.trackUsers(&.{carol});
+    try w.pumpAll();
+    try w.m.setLocalTrust(carol, "CAROLDEVICE", .blacklisted);
+    var settings = everyone;
+    settings.rotation_period_msgs = 1;
+    _ = try prepare(w, t0, room, &.{carol}, settings);
+    _ = try say(w, t0, room, "$1", "one");
+    // The second session needs no key sent, so one call is enough.
+    try testing.expectEqual(.ready, (try w.m.prepareRoom(w.a(), w.fixed.io(), t0, room, &.{carol}, settings)).state);
+    const with_her = try say(w, t0, room, "$2", "two");
+    settings.rotation_period_msgs = null;
+    _ = try prepare(w, t0, room, &.{}, settings);
+    try testing.expect(!std.mem.eql(u8, sessionOf(with_her), sessionOf(try say(w, t0, room, "$3", "three"))));
+}
+
+test "a session that was used up goes on when the room allows more" {
+    var p: Trio = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    var settings = everyone;
+    settings.rotation_period_msgs = 1;
+    _ = try prepare(w, t0, room, &.{bob}, settings);
+    const first = try say(w, t0, room, "$1", "one");
+    settings.rotation_period_msgs = 2;
+    _ = try prepare(w, t0, room, &.{bob}, settings);
+    try testing.expectEqualStrings(sessionOf(first), sessionOf(try say(w, t0, room, "$2", "two")));
+}
+
 test "defaults and bounds of the rotation" {
     var p: Trio = undefined;
     try p.init();
     defer p.deinit();
     const w = &p.w;
     for ([_]struct { ?i64, u32 }{ .{ null, 100 }, .{ 0, 1 }, .{ -5, 1 }, .{ 3, 3 }, .{ std.math.maxInt(i64), 10_000 } }, 0..) |c, i| {
-        if (c[1] > 1000) continue;
         const in = try w.a().print("!r{d}:example.org", .{i});
         _ = try prepare(w, t0, in, &.{}, .{ .history_visibility = .shared, .rotation_period_msgs = c[0] });
+        const stored = (try w.memory.store().get(w.a(), .outbound, in)).?;
+        try testing.expectEqual(c[1], (try record.decode(share.Outbound, w.a(), stored)).max_messages);
+        if (c[1] > 1000) continue;
         for (0..c[1]) |_| _ = try w.m.encrypt(w.a(), t0, in, "m.x", json.emptyObject());
         try testing.expectError(error.RoomNotReady, w.m.encrypt(w.a(), t0, in, "m.x", json.emptyObject()));
     }
@@ -456,16 +525,18 @@ test "ready goes stale when somebody's devices change, not otherwise" {
     try stale(&p, false);
     // A new Olm session from a device: it may have lost the key, and gets it again.
     const before = try say(w, t0, room, "$2", "y");
-    try p.b.m.trackUsers(&.{alice.user});
-    _ = try harness.pump(&w.server, &p.b.m, io, t0);
-    try testing.expectError(error.NoSession, p.b.m.sendToDevice(io, alice.user, alice.device, "x", json.emptyObject()));
-    _ = try harness.pump(&w.server, &p.b.m, io, t0);
-    try p.b.m.sendToDevice(io, alice.user, alice.device, "x", json.emptyObject());
-    _ = try harness.pump(&w.server, &p.b.m, io, t0);
-    try testing.expect((try w.receive(t0))[0] == .decrypted);
+    try p.newSession(&p.b);
     try stale(&p, true);
     try testing.expectEqualStrings("@bob:example.org BOBDEVICE key", try (try p.ready(t0)).who(a));
     try testing.expectEqualStrings(sessionOf(before), sessionOf(try say(w, t0, room, "$3", "z")));
+    // Once more, after his device was signed meanwhile.
+    const b = w.person(bob, 10);
+    try b.publish();
+    try b.signDevice("BOBDEVICE");
+    _ = try w.refresh(bob);
+    try testing.expectEqualStrings("", try (try p.ready(t0)).who(a));
+    try p.newSession(&p.b);
+    try testing.expectEqualStrings("@bob:example.org BOBDEVICE key", try (try p.ready(t0)).who(a));
     // A failed call leaves the room not ready.
     try testing.expectEqual(.send_outgoing, (try w.m.prepareRoom(a, io, t0, room, &.{ bob, carol, dave }, everyone)).state);
     try stale(&p, true);
@@ -480,7 +551,7 @@ test "what is stored before a key is known to have arrived: crash, retry, restar
     const io = w.fixed.io();
     try w.m.trackUsers(&Trio.members);
     _ = try harness.pump(&w.server, &w.m, io, t0);
-    try testing.expectEqual(.send_outgoing, (try w.m.prepareRoom(a, io, t0, room, &Trio.members, everyone)).state);
+    for (0..2) |_| try testing.expectEqual(.send_outgoing, (try w.m.prepareRoom(a, io, t0, room, &Trio.members, everyone)).state);
     try harness.send(&w.server, &w.m, io, t0, (try w.outgoing(t0))[0]); // claims
     try testing.expectEqual(.send_outgoing, (try w.m.prepareRoom(a, io, t0, room, &Trio.members, everyone)).state);
     const first = try w.outgoing(t0);
@@ -513,6 +584,35 @@ test "what is stored before a key is known to have arrived: crash, retry, restar
     try testing.expectEqual(.own, own.source);
     try testing.expectEqual(.verified, own.trust);
     try testing.expectEqualStrings(alice.device, own.sender_device.?);
+}
+
+test "only the newest request with a key counts" {
+    for ([_]bool{ true, false }) |taken| {
+        var p: Trio = undefined;
+        try p.init();
+        defer p.deinit();
+        const w = &p.w;
+        const io = w.fixed.io();
+        const members = [_][]const u8{bob};
+        try w.m.trackUsers(&members);
+        try w.pumpAll();
+        _ = try w.m.prepareRoom(w.a(), io, t0, room, &members, everyone);
+        try harness.send(&w.server, &w.m, io, t0, (try w.outgoing(t0))[0]);
+        _ = try w.m.prepareRoom(w.a(), io, t0, room, &members, everyone);
+        const old = (try w.outgoing(t0))[0];
+        // Before the answer the device starts again, and is sent the key again.
+        try p.newSession(&p.b);
+        try testing.expectEqual(.send_outgoing, (try w.m.prepareRoom(w.a(), io, t0, room, &members, everyone)).state);
+        const both = try w.outgoing(t0);
+        try testing.expectEqual(2, both.len);
+        try testing.expectEqualStrings(&old.id, &both[0].id);
+        if (taken) try harness.send(&w.server, &w.m, io, t0, old) else try w.m.failed(&old.id, .refused);
+        try testing.expectEqual(.send_outgoing, (try w.m.prepareRoom(w.a(), io, t0, room, &members, everyone)).state);
+        try harness.send(&w.server, &w.m, io, t0, both[1]);
+        const r = try w.m.prepareRoom(w.a(), io, t0, room, &members, everyone);
+        try testing.expectEqual(.ready, r.state);
+        try testing.expectEqual(0, r.left_out.len);
+    }
 }
 
 test "a refused request: its devices do not have the key, the room goes on, and they are tried again" {
@@ -556,6 +656,14 @@ test "a refused request: its devices do not have the key, the room goes on, and 
     try testing.expectEqualStrings(sessionOf(only_bob), sessionOf(event));
     try expectRead(&p.c, event, 2);
     try testing.expectError(error.UnknownMessageIndex, p.c.m.decrypt(a, room, missed, .{}));
+    const key = try store.join(a, &.{ room, sessionOf(event), carol, "CAROLDEVICE" });
+    const kept = try record.decode(share.Share, a, (try w.memory.store().get(a, .shares, key)).?);
+    try testing.expectEqual(2, kept.index);
+    // A later refusal is the first one again: 15 seconds.
+    _ = try p.c.sync();
+    try p.newSession(&p.c);
+    try testing.expectEqualStrings("@carol:example.org CAROLDEVICE refused", try refuse(&p, now));
+    try testing.expectEqualStrings("@carol:example.org CAROLDEVICE key", try (try prepare(w, now + 15 * second, room, &Trio.members, everyone)).who(a));
     // The server may have lied: when she leaves, she is counted as one who had it.
     _ = try prepare(w, now, "!two:example.org", &.{bob}, everyone);
     var q = try w.m.prepareRoom(a, io, now, "!two:example.org", &Trio.members, everyone);
@@ -566,6 +674,21 @@ test "a refused request: its devices do not have the key, the room goes on, and 
     const x = try say(w, now, "!two:example.org", "$3", "x");
     _ = try prepare(w, now, "!two:example.org", &.{bob}, everyone);
     try testing.expect(!std.mem.eql(u8, sessionOf(x), sessionOf(try say(w, now, "!two:example.org", "$4", "y"))));
+}
+
+test "a refused request is tried again when the clock was set back" {
+    var p: Trio = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    _ = try prepare(w, t0, room, &.{bob}, everyone);
+    try w.m.trackUsers(&.{carol});
+    try w.pumpAll();
+    while ((try w.m.prepareRoom(w.a(), w.fixed.io(), t0 + 9 * second, room, &Trio.members, everyone)).state != .ready) for (try w.outgoing(t0 + 9 * second)) |r| {
+        if (r.kind == .to_device) try w.m.failed(&r.id, .refused) else try harness.send(&w.server, &w.m, w.fixed.io(), t0 + 9 * second, r);
+    };
+    try testing.expectEqualStrings("", try (try prepare(w, t0 + 9 * second, room, &Trio.members, everyone)).who(w.a()));
+    try testing.expectEqualStrings("@carol:example.org CAROLDEVICE key", try (try prepare(w, t0 + 8 * second, room, &Trio.members, everyone)).who(w.a()));
 }
 
 test "a device or server that does not answer stops nobody and is tried again" {
@@ -611,6 +734,16 @@ test "a device or server that does not answer stops nobody and is tried again" {
     try testing.expectEqualStrings(sessionOf(first), sessionOf(event));
     try expectRead(&later, event, 1);
     try testing.expectError(error.UnknownMessageIndex, later.m.decrypt(a, room, first, .{}));
+    // Dave's device comes back with another curve25519 key: the messages so far
+    // are lost to it. Unreachable again, it is told again; then it gets the key again.
+    try d.deviceWith("D1", 40, &std.crypto.dh.X25519.recoverPublicKey(@splat(41)));
+    _ = try w.refresh(dave);
+    const lost = try prepare(w, now, room, &members, everyone);
+    try testing.expectEqualStrings("@dave:example.org D1 no_session", try lost.leftOut(a));
+    try testing.expectEqualStrings("@dave:example.org D1 m.no_olm", try lost.who(a));
+    try d.oneTimeKey("D1", 40);
+    for (try w.outgoing(now + 15 * second)) |q| try harness.send(&w.server, &w.m, w.fixed.io(), now + 15 * second, q);
+    try testing.expectEqualStrings("@dave:example.org D1 key", try (try prepare(w, now + 15 * second, room, &members, everyone)).who(a));
 }
 
 test "nothing is written while a member's identity is in question" {
@@ -745,6 +878,30 @@ test "a device that is not to have the key is told once for each session" {
     try testing.expectEqualStrings(sessionOf(last), sessionOf(now_both));
     try expectRead(&p.c, now_both, 1);
     try expectRead(&second_device, now_both, 1);
+}
+
+test "a refused notice is sent again later, and then later still" {
+    var p: Trio = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const tell = struct {
+        /// The notices sent at `now`, all refused.
+        fn f(q: *World, now: i64) !usize {
+            var n: usize = 0;
+            while ((try q.m.prepareRoom(q.a(), q.fixed.io(), now, room, &.{bob}, signed)).state != .ready) for (try q.outgoing(now)) |r| try harness.send(&q.server, &q.m, q.fixed.io(), now, r);
+            for (try q.outgoing(now)) |r| {
+                n += 1;
+                try q.m.failed(&r.id, .refused);
+            }
+            return n;
+        }
+    }.f;
+    try testing.expectEqual(1, try tell(w, t0));
+    try testing.expectEqual(0, try tell(w, t0 + 15 * second - 1));
+    try testing.expectEqual(1, try tell(w, t0 + 15 * second));
+    try testing.expectEqual(0, try tell(w, t0 + 45 * second - 1));
+    try testing.expectEqual(1, try tell(w, t0 + 45 * second));
 }
 
 test "which devices get the key" {
