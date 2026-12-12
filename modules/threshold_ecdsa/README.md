@@ -119,6 +119,8 @@ committee's aux rounds (`echo`, `round2`, `round3`), `finish` (new parties broad
 `Confirmation`), `confirm` (every process) and `takeKeyShare` (new parties). Old parties erase
 their shares only when `confirm` reaches `.done` (all `n'` confirmations equal); a confirmation
 not yet arrived is `ConfirmationMissing` — call `confirm` again, never treat a timeout as final.
+One that differs is `ConfirmationMismatch`: a new party keeps its share, asks the others, and
+calls `confirm` again if one of them is `.done` (a malicious member can send you a wrong one alone).
 `Dealing` / `DealtShare` carry no session id: the transport authenticates senders and binds
 messages to the session. While it runs nothing else may use the key; afterwards bind
 presignatures to `presignature_store.keyEpoch(new_share)`. Wipe your `Primes` after `init`.

@@ -8,7 +8,9 @@
 //! Driver: `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects a
 //! harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented there). Harness names: the
 //! binary decoders of `codec.zig` are `tecdsa-cggmp24-<kind>` (`codec_test.zig`); the
-//! resharing receiver is `tecdsa-reshare-receive` (`reshare_fuzz_test.zig`).
+//! resharing receiver is `tecdsa-reshare-receive` (`reshare_fuzz_test.zig`); the party state
+//! machines are `tecdsa-refresh-shares` (`share_refresh_fuzz_test.zig`), `tecdsa-refresh-party` and
+//! `tecdsa-reshare-party` (`compose_fuzz_test.zig`).
 
 const std = @import("std");
 const testing = std.testing;

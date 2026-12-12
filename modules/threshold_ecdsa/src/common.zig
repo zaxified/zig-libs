@@ -19,8 +19,8 @@ pub const Fq = Secp256k1.scalar.Scalar;
 
 /// Dead-stack burn of every proof's prove entry point (CONVENTIONS §2.1.1 D3). Sized from
 /// `Dm.stack_bytes` (114 KiB for `DynModint(6144)`, the bound of one exponentiation) plus
-/// the proof's own `Int`/`Elem` locals (≤ 64 KiB). Not yet pinned by `stackprobe_test.zig`
-/// (P5 adds the cggmp24 entry points to the probe).
+/// the proof's own `Int`/`Elem` locals (≤ 64 KiB). Checked by the dead-stack probes
+/// (`stackprobe_test.zig`, `stackprobe_protocol_test.zig`).
 pub const prove_stack_burn = 512 * 1024;
 
 pub const ProveError = error{
@@ -29,6 +29,13 @@ pub const ProveError = error{
     /// The verifier's parameters are unusable (even, too small, not units).
     InvalidParams,
 };
+
+/// Marks `*x`, computed from secrets but public by the protocol (it is about to be sent, or
+/// is `N = p·q`), as defined for ctgrind: a branch on it afterwards is not a leak. Call it
+/// only on a finished value the party publishes. A no-op without `-fvalgrind`.
+pub inline fn declassify(x: anytype) void {
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(x));
+}
 
 // ── ring-Pedersen parameters ───────────────────────────────────────────────────────
 

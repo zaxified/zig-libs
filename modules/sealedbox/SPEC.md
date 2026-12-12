@@ -230,7 +230,7 @@ Go and C sides reuse a buffer). Median [min-max] of 7 runs, one shielded core, o
 
 ## Backlog / deferred
 
-- RustCrypto `crypto_box` (`seal` feature) is not measured: it needs a new third-party dependency (crate set not used elsewhere in the repository), pending the owner's approval. Pure-Rust Salsa20 and `x25519-dalek` are not expected to beat libsodium's, so the card's `fastest` is libsodium's figure until that is measured.
+None open.
 
 ## Anchoring
 

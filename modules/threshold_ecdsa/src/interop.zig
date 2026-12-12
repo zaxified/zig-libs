@@ -51,6 +51,10 @@ const Writer = std.Io.Writer;
 /// round-3 message (about 210 KB); an `AuxInfo` of 64 parties is about 230 KB.
 pub const max_json_len: usize = 1 << 20;
 
+/// Deepest nesting of arrays and objects `parse` accepts (the crate's types stay below 10).
+/// It bounds the recursion of `deinitSecret`.
+pub const max_json_depth: usize = 64;
+
 pub const Options = struct {
     /// The keygen shape (`keygen.Round2Broad` only): `.off` writes no `chain_code` field
     /// (the crate without its `hd-wallet` feature), the other shapes write it, `null` when
@@ -73,7 +77,7 @@ pub const WriteError = Writer.Error || error{
 };
 
 pub const ReadError = error{
-    /// Not JSON, longer than `max_json_len`, or not the crate's shape of the requested
+    /// Not JSON, longer than `max_json_len`, nested deeper than `max_json_depth`, or not the crate's shape of the requested
     /// type (a missing field, a wrong type, a value out of range — see the file comment).
     InvalidJson,
     /// A value that parses but fails validation: a secret type (`readSecret`), or the
@@ -82,16 +86,42 @@ pub const ReadError = error{
     OutOfMemory,
 };
 
-/// Parses `json` (at most `max_json_len` bytes) into a `std.json.Value` tree owned by the
+/// Parses `json` (at most `max_json_len` bytes, `max_json_depth` levels) into a `std.json.Value` tree owned by the
 /// result. Duplicate object keys are refused. Every string of the tree is a copy in the
 /// result's arena (std's `Value` parser always copies), which `deinit` frees WITHOUT
 /// wiping: after reading key material (`readSecret`), free it with `deinitSecret`.
 pub fn parse(allocator: Allocator, json: []const u8) ReadError!std.json.Parsed(Value) {
-    if (json.len > max_json_len) return error.InvalidJson;
+    if (json.len > max_json_len or tooDeep(json)) return error.InvalidJson;
     return std.json.parseFromSlice(Value, allocator, json, .{ .duplicate_field_behavior = .@"error" }) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidJson,
     };
+}
+
+/// Whether `json` nests more than `max_json_depth` arrays and objects. Brackets inside
+/// strings do not count; on text that is not JSON the answer does not matter, the parser
+/// refuses it.
+fn tooDeep(json: []const u8) bool {
+    var depth: usize = 0;
+    var in_string = false;
+    var i: usize = 0;
+    while (i < json.len) : (i += 1) {
+        const c = json[i];
+        if (in_string) {
+            if (c == '\\') i += 1 else if (c == '"') in_string = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            '[', '{' => {
+                depth += 1;
+                if (depth > max_json_depth) return true;
+            },
+            ']', '}' => depth -|= 1,
+            else => {},
+        }
+    }
+    return false;
 }
 
 /// Wipes every string of a `parse` result (keys and values: the hex of x, p, q sits in
@@ -658,6 +688,23 @@ const In = struct {
 
     pub fn ignored(_: *In, comptime _: []const u8) E!void {}
 };
+
+test "cggmp24 interop: parse refuses JSON nested deeper than max_json_depth" {
+    const a = std.testing.allocator;
+    const open: [max_json_depth + 1]u8 = @splat('[');
+    const close: [max_json_depth + 1]u8 = @splat(']');
+    // at the bound: accepted, and deinitSecret walks it
+    var p = try parse(a, open[1..] ++ close[1..]);
+    deinitSecret(&p);
+    try std.testing.expectError(error.InvalidJson, parse(a, &(open ++ close)));
+    // objects count too
+    const objs = "{\"k\":" ++ open[1..] ++ close[1..] ++ "}";
+    try std.testing.expectError(error.InvalidJson, parse(a, objs));
+    // siblings do not add up, and brackets in strings (also after an escaped quote) are text
+    const pairs: [4 * (max_json_depth + 1)]u8 = @bitCast(@as([max_json_depth + 1][4]u8, @splat("[ ],".*)));
+    var q = try parse(a, "[" ++ pairs ++ "\"\\\"" ++ open ++ "\"]");
+    deinitSecret(&q);
+}
 
 test "cggmp24 interop: deinitSecret wipes every parsed string" {
     const json = "{\"x\":\"00ab\",\"l\":[\"cd\",{\"y\":\"ef\"}]}";

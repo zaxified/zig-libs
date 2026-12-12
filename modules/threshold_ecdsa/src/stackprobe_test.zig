@@ -6,8 +6,9 @@
 //! `refresh.shares.Party.init` / `round3` / `finish` and the composed `refresh.Party`
 //! (`init` / `round3` / `finish`) and `reshare.Party` (`init` / `round1` / `round3` /
 //! `finish` / `takeKeyShare`), each for every party of a three-party run; the aux-info
-//! safe primes (`Primes.generate`) in `primes_stackprobe_test.zig`. NOT yet covered (the
-//! cggmp24 campaign's grade-evidence phase): the keygen / aux-info / signing parties.
+//! safe primes (`Primes.generate`) in `primes_stackprobe_test.zig`; the keygen / aux-info /
+//! signing parties and the trusted dealer in `stackprobe_protocol_test.zig`, which reuses this
+//! file's machinery.
 //! `echo`, `round2` and `confirm` of the refresh / reshare parties hold only public data
 //! and are not measured.
 //!
@@ -30,19 +31,19 @@ const feldman = @import("reshare_feldman.zig");
 const Fq = protocol.Fq;
 const CoreKeyShare = protocol.CoreKeyShare;
 
-const WINDOW = 4 * 1024 * 1024;
+pub const WINDOW = 4 * 1024 * 1024;
 
 /// true: print every call's copies and dirty depth (to size a burn). A
 /// passing test must print nothing: the lane counts stderr as a FAIL.
-const verbose = false;
+pub const verbose = false;
 /// Set around the positive control, whose one copy is expected.
-var quiet = false;
+pub var quiet = false;
 
 // ── recording RNG ────────────────────────────────────────────────────────
 
-const Draw = struct { at: usize, len: usize, ret: usize };
+pub const Draw = struct { at: usize, len: usize, ret: usize };
 
-const Recorder = struct {
+pub const Recorder = struct {
     csprng: std.Random.DefaultCsprng,
     log: std.ArrayList(u8) = .empty,
     draws: std.ArrayList(Draw) = .empty,
@@ -54,23 +55,23 @@ const Recorder = struct {
         self.log.appendSlice(std.heap.page_allocator, buf) catch @panic("probe OOM"); // global-alloc-ok: the probe's recorder and needle index must not allocate from the allocator of the call it measures (testing.allocator), and live outside any test block
     }
 
-    fn random(self: *Recorder) std.Random {
+    pub fn random(self: *Recorder) std.Random {
         return .{ .ptr = self, .fillFn = fill };
     }
 };
 
-var recorder: Recorder = undefined;
+pub var recorder: Recorder = undefined;
 
 // ── stack window ─────────────────────────────────────────────────────────
 
-const PAD = 2048;
+pub const PAD = 2048;
 
-var region_lo: usize = 0;
-var snap: [WINDOW]u8 = undefined;
+pub var region_lo: usize = 0;
+pub var snap: [WINDOW]u8 = undefined;
 
 /// An address inside a frame called from the probe, at the depth
 /// `paint`/`shim`/`snapshot` start at.
-noinline fn stackHere() usize {
+pub noinline fn stackHere() usize {
     var x: u8 = 0;
     std.mem.doNotOptimizeAway(&x);
     return @intFromPtr(&x);
@@ -116,7 +117,7 @@ inline fn scrubCalleeSaved() void {
 }
 
 /// `inline`: as its own frame it would run the call deeper than the region top.
-inline fn measure(call: *const fn () void) void {
+pub inline fn measure(call: *const fn () void) void {
     scrubCalleeSaved();
     paint();
     shim(call);
@@ -131,20 +132,20 @@ inline fn measure(call: *const fn () void) void {
 
 const Loc = struct { src: u16, off: u32 };
 
-const Needles = struct {
+pub const Needles = struct {
     arena: std.heap.ArenaAllocator,
     names: std.ArrayList([]const u8) = .empty,
     map: std.AutoHashMapUnmanaged(u128, Loc) = .empty,
 
-    fn init() Needles {
+    pub fn init() Needles {
         return .{ .arena = .init(std.heap.page_allocator) }; // global-alloc-ok: the probe's recorder and needle index must not allocate from the allocator of the call it measures (testing.allocator), and live outside any test block
     }
 
-    fn deinit(self: *Needles) void {
+    pub fn deinit(self: *Needles) void {
         self.arena.deinit();
     }
 
-    fn add(self: *Needles, name: []const u8, bytes: []const u8) void {
+    pub fn add(self: *Needles, name: []const u8, bytes: []const u8) void {
         const a = self.arena.allocator();
         const src: u16 = @intCast(self.names.items.len);
         self.names.append(a, name) catch @panic("probe OOM");
@@ -157,7 +158,7 @@ const Needles = struct {
         }
     }
 
-    fn addSecret(self: *Needles, name: []const u8, be: *const [32]u8) void {
+    pub fn addSecret(self: *Needles, name: []const u8, be: *const [32]u8) void {
         var le: [32]u8 = undefined;
         for (be, 0..) |b, i| le[31 - i] = b;
         const s = Fq.fromBytes(be.*, .big) catch Fq.zero;
@@ -167,19 +168,19 @@ const Needles = struct {
         self.add(a.print("{s} mem", .{name}) catch @panic("probe OOM"), a.dupe(u8, std.mem.asBytes(&s)) catch @panic("probe OOM"));
     }
 
-    fn addRaw(self: *Needles, name: []const u8, bytes: []const u8) void {
+    pub fn addRaw(self: *Needles, name: []const u8, bytes: []const u8) void {
         self.add(name, self.arena.allocator().dupe(u8, bytes) catch @panic("probe OOM"));
     }
 
     /// Drops every needle window that also occurs in `public` — bytes the
     /// call publishes. Fiat-Shamir responses like Πfac's `z1 = e·p + α`
     /// carry the top bytes of a mask wider than `e·p` verbatim, by design.
-    fn dropPublic(self: *Needles, public: []const u8) void {
+    pub fn dropPublic(self: *Needles, public: []const u8) void {
         if (public.len < 16) return;
         for (0..public.len - 15) |off| _ = self.map.remove(std.mem.readInt(u128, public[off..][0..16], .little));
     }
 
-    fn addRng(self: *Needles) void {
+    pub fn addRng(self: *Needles) void {
         self.add("RNG stream", recorder.log.items);
     }
 };
@@ -194,14 +195,14 @@ fn highEntropy(w: *const [16]u8) bool {
     return distinct >= 10;
 }
 
-const Report = struct {
+pub const Report = struct {
     /// Stack offsets where a needle window starts, counted once per run of
     /// consecutive matches (one copy of a 32-byte secret = 17 windows).
     copies: usize = 0,
     depth: usize = 0,
 };
 
-fn analyse(label: []const u8, needles: *const Needles) Report {
+pub fn analyse(label: []const u8, needles: *const Needles) Report {
     var rep: Report = .{ .depth = dirtyDepth() };
     var prev: ?Loc = null;
     var i: usize = 0;
@@ -231,7 +232,7 @@ fn analyse(label: []const u8, needles: *const Needles) Report {
 }
 
 /// Where in `recorder.log` the current "RNG stream" needle source starts.
-var rng_base: usize = 0;
+pub var rng_base: usize = 0;
 
 /// Symbol the `ret` offsets above are relative to (for `addr2line`).
 noinline fn anchor() void {
@@ -240,16 +241,16 @@ noinline fn anchor() void {
 
 // ── controls ─────────────────────────────────────────────────────────────
 
-const innocent_in: [32]u8 = @splat(0x11);
-var leak_src: [32]u8 = undefined;
+pub const innocent_in: [32]u8 = @splat(0x11);
+pub var leak_src: [32]u8 = undefined;
 
-noinline fn callInnocent() void {
+pub noinline fn callInnocent() void {
     var out: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(&innocent_in, &out, .{});
     std.mem.doNotOptimizeAway(&out);
 }
 
-noinline fn callLeaky() void {
+pub noinline fn callLeaky() void {
     var local: [512]u8 = undefined;
     @memset(&local, 0);
     local[100..132].* = leak_src;
@@ -368,7 +369,15 @@ test "STACKPROBE: no secret on the dead stack after any reshare dealer or receiv
     try std.testing.expectEqual(@as(usize, 0), total);
 }
 
-fn probePlain(label: []const u8, comptime call: fn () void, comptime fill: fn (*Needles) void) usize {
+pub fn probePlain(label: []const u8, comptime call: fn () void, comptime fill: fn (*Needles) void) usize {
+    return probePublic(label, call, fill, noPublic);
+}
+
+pub fn noPublic(_: *Needles) void {}
+
+/// `probePlain` plus `public`, run after the call's RNG stream is added to the needles: it
+/// drops the windows of bytes the call publishes (a decommitment draw, a proof response).
+pub fn probePublic(label: []const u8, comptime call: fn () void, comptime fill: fn (*Needles) void, comptime public: fn (*Needles) void) usize {
     const start_at = recorder.log.items.len;
     region_lo = stackHere() - PAD - WINDOW;
     measure(call);
@@ -376,6 +385,7 @@ fn probePlain(label: []const u8, comptime call: fn () void, comptime fill: fn (*
     defer n.deinit();
     fill(&n);
     n.add("RNG stream (this call)", recorder.log.items[start_at..]);
+    public(&n);
     rng_base = start_at;
     defer rng_base = 0;
     return analyse(label, &n).copies;
@@ -404,7 +414,7 @@ const Primes = aux_info.Primes;
 const prime_bytes = 192;
 
 /// A prime's in-memory limb image and big-endian bytes (as `primes_stackprobe_test.zig`).
-fn addInt(nd: *Needles, name: []const u8, x: *const Int) void {
+pub fn addInt(nd: *Needles, name: []const u8, x: *const Int) void {
     const a = nd.arena.allocator();
     const le = a.dupe(u8, std.mem.asBytes(&x.v)[0..prime_bytes]) catch @panic("probe OOM");
     const be = a.alloc(u8, prime_bytes) catch @panic("probe OOM");
@@ -827,9 +837,9 @@ test "STACKPROBE: no secret on the dead stack after any composed reshare.Party c
 // to 4 KiB passed the needle probe and failed this rule. A snapshot without
 // such a run (a call that does not burn) is not judged. Failures print here
 // and are asserted by the last test in this file.
-var residue_failures: usize = 0;
+pub var residue_failures: usize = 0;
 /// Measured calls that are plain copies or wipes with no burn by design (burn-presence survey 2026-11-26).
-const no_burn_calls = [_]*const fn () void{};
+pub var no_burn_calls: []const *const fn () void = &.{};
 var burn_expected = true;
 fn burnsByDesign(call: *const fn () void) bool {
     for (no_burn_calls) |c| if (c == call) return false;

@@ -200,6 +200,7 @@ noinline fn proveWithCommitmentUnburned(shared_state: []const u8, data: *const D
     defer std.crypto.secureZero(u64, &e_b);
 
     out.commitment = .{ .w = w.* };
+    common.declassify(&out.commitment);
     var ch: Challenge = undefined;
     ch.init(shared_state, data, security, &out.commitment, &dn);
     for (&out.points) |*pt| {

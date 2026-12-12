@@ -115,6 +115,7 @@ noinline fn proveUnburned(shared_state: []const u8, data: *const Data, security:
         a.* = hashrng.randomBelow(&src, &secret.phi);
         big_a.* = Int.fromElem(&(num.powSecret(&dn, &te, a, phi_bits) catch return error.InvalidParams));
     }
+    common.declassify(&out.commitment);
     var es: [params.m]bool = undefined;
     challenge(shared_state, data, security, &out.commitment, &es);
     for (&out.zs, es) |*z, e| {

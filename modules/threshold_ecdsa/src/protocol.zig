@@ -158,7 +158,8 @@ pub const PaillierSecret = struct {
     pub const Error = error{InvalidInput};
 
     pub fn init(p: *const Int, q: *const Int, out: *PaillierSecret) Error!void {
-        const n = p.mul(q);
+        var n = p.mul(q);
+        common.declassify(&n);
         out.key = num.PaillierKey.fromInt(&n) catch return error.InvalidInput;
         const one = Int.fromU64(1);
         out.phi = p.sub(&one).mul(&q.sub(&one));

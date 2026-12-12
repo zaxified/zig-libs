@@ -43,8 +43,17 @@
 //! **Erase the old share only at `.done`.** Every process — old-only ones included —
 //! reaches `.done` only when all `n'` new parties confirmed the digest it computed itself:
 //! the new committee holds shares that fit together, of the old key. A confirmation that
-//! has not arrived yet is `ConfirmationMissing`, not an end: never treat a timeout as
-//! final, and never erase on it. On an abort the old shares still form the key.
+//! has not arrived yet is `ConfirmationMissing`, one that differs is
+//! `ConfirmationMismatch`; neither is an end and neither wipes anything. Never treat a
+//! timeout as final, and never erase on either. On an abort the old shares still form the
+//! key.
+//!
+//! The confirmation is the last message, so nothing after it can show that a malicious new
+//! party sent one digest to the old dealers and another one to a new party: the dealers may
+//! be `.done`, and erase, while that new party sees a mismatch. It therefore keeps its new
+//! share and aux info. Before giving up on it (`deinit`), ask the other processes: if one is
+//! `.done`, call `confirm` again with the blamed party's confirmation as that process
+//! received it.
 //!
 //! **The caller's duty** (as for `refresh.Party`): while the resharing runs, nothing else
 //! uses the key — no presigning, no signing, no refresh. Presignatures of the old shares
@@ -56,8 +65,8 @@
 //!
 //! **Abort.** Every protocol error is final: secrets wiped, `stage = .failed`,
 //! `failed_part` names the part, `blame_old` the dealers (old indices) and `blame_new` the
-//! new parties. `InvalidInput`, `WrongStage` and `ConfirmationMissing` leave the stage as
-//! it was. `OutOfMemory` can come only from `init` (`out` untouched) and `finish` (what is
+//! new parties. `InvalidInput`, `WrongStage`, `ConfirmationMissing` and
+//! `ConfirmationMismatch` leave the stage as it was. `OutOfMemory` can come only from `init` (`out` untouched) and `finish` (what is
 //! done is kept; retry `finish`): the sub-protocols' `echo`, `round2`, `round3` and the
 //! dealer's `deal` do not allocate.
 //!
@@ -65,8 +74,12 @@
 //! proofs bind the resharing's parameters; the confirmation hashes `sid` and the
 //! parameters. `sid` must be unique per run. `Dealing` and `DealtShare` carry no session
 //! id: the transport must authenticate each sender AND bind each message to this session
-//! (a stale dealing from another run fails the checks and blames an honest dealer — a
-//! denial of service, not a key compromise). Transport: reliable broadcast, a confidential
+//! (a stale dealing mixed with fresh ones fails the checks and blames an honest dealer, a
+//! denial of service; the COMPLETE set of dealings and dealt shares of an earlier run with
+//! the same old table, dealers and `t'` passes them, and a new committee that gets it
+//! confirms that run's shares: the key is not exposed, but the new committee is back on the
+//! earlier shares. Only a dealer of this run notices, by `ConfirmationMismatch` from every
+//! new party). Transport: reliable broadcast, a confidential
 //! channel for the dealt shares (the aux p2p messages carry proofs, nothing secret).
 
 const std = @import("std");
@@ -101,7 +114,8 @@ pub const Error = feldman.Error || aux_info.Error || error{
     ReusedModulus,
     /// A new party's confirmation differs from this process's own digest (blamed in
     /// `blame_new`; it names the disagreeing party, not necessarily the one that
-    /// equivocated). Terminal.
+    /// equivocated). Not an abort: the stage stays `.finished` and nothing is wiped, as the
+    /// others may be `.done` already (see "Erase the old share only at `.done`").
     ConfirmationMismatch,
     /// Some new party's confirmation has not arrived (named in `blame_new`). Not an abort:
     /// the stage stays `.finished`; call `confirm` again when it arrives.
@@ -109,7 +123,7 @@ pub const Error = feldman.Error || aux_info.Error || error{
 };
 
 /// Which part of the composition failed.
-pub const Part = enum { dealing, aux_info, reused_modulus, confirmation };
+pub const Part = enum { dealing, aux_info, reused_modulus };
 
 /// `round1` for every process; `echo`, `round2`, `round3` only for a new party (an
 /// old-only process goes from `round1` to `finish`); then `finish`, `confirm`.
@@ -462,11 +476,12 @@ pub const Party = struct {
     }
 
     /// Every process: `confirmations[j]` is what new party j sent (`new_n` slots, own slot
-    /// ignored; null: nothing arrived yet). A present confirmation that differs from this
-    /// process's digest is terminal (`ConfirmationMismatch`, abort). If none differs but
-    /// some are null, returns `ConfirmationMissing` (`blame_new` names them) and changes
-    /// nothing: call `confirm` again with the full set when they arrive. A timeout is NOT a
-    /// reason to treat the resharing as final. Only at `.done` (all `n'` confirmations
+    /// ignored; null: nothing arrived yet). If some present confirmation differs from this
+    /// process's digest, returns `ConfirmationMismatch`; if none differs but some are null,
+    /// `ConfirmationMissing`. `blame_new` names them; nothing else changes and nothing is
+    /// wiped: call `confirm` again with the full set. A new party must not drop its share
+    /// on a mismatch alone (see the file comment), and a timeout is NOT a reason to treat
+    /// the resharing as final. Only at `.done` (all `n'` confirmations
     /// equal) may an old party erase its old share; a new party then takes its outputs.
     pub fn confirm(self: *Party, confirmations: []const ?Confirmation) Error!void {
         if (self.stage != .finished) return error.WrongStage;
@@ -481,7 +496,7 @@ pub const Party = struct {
         }
         if (bent != 0) {
             self.blame_new = bent;
-            return self.abort(.confirmation, error.ConfirmationMismatch);
+            return error.ConfirmationMismatch;
         }
         if (missing != 0) {
             self.blame_new = missing;

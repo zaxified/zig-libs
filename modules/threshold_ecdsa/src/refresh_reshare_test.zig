@@ -429,7 +429,8 @@ test "reshare.Party (3,5) → (2,3): old-only, both-role and new-only processes;
     try run.finish(prng.random());
 
     // process 1 (old 2) misses new party 1's confirmation: retryable, then the full set
-    // confirms; process 0 (old 0) gets a bent one: terminal, even with a null beside it
+    // confirms; process 0 (old 0) gets a bent one, with a null beside it: refused, nothing
+    // lost, and the right set still confirms
     {
         var c = run.conf;
         c[1] = null;
@@ -448,9 +449,24 @@ test "reshare.Party (3,5) → (2,3): old-only, both-role and new-only processes;
         c[1] = null;
         try testing.expectError(error.ConfirmationMismatch, run.xs[0].confirm(c[0..3]));
         try testing.expectEqual(protocol.bit(2), run.xs[0].blame_new);
-        try testing.expectEqual(ers.Part.confirmation, run.xs[0].failed_part.?);
-        try testing.expectEqual(ers.Stage.failed, run.xs[0].stage);
-        try testing.expectError(error.WrongStage, run.xs[0].confirm(run.conf[0..3]));
+        try testing.expect(run.xs[0].failed_part == null);
+        try testing.expectEqual(ers.Stage.finished, run.xs[0].stage);
+        try run.xs[0].confirm(run.conf[0..3]);
+        try testing.expectEqual(ers.Stage.done, run.xs[0].stage);
+        try testing.expectEqual(@as(protocol.Blame, 0), run.xs[0].blame_new);
+    }
+    // a malicious new party 2 sends the right digest to the dealers (which are `.done` now
+    // and may erase) and a wrong one to new party 0: that party must keep its share
+    {
+        var c = run.conf;
+        c[2].?.digest[0] ^= 1;
+        try testing.expectError(error.ConfirmationMismatch, run.xs[2].confirm(c[0..3]));
+        try testing.expectEqual(protocol.bit(2), run.xs[2].blame_new);
+        try testing.expectEqual(ers.Stage.finished, run.xs[2].stage);
+        try testing.expect(run.xs[2].new_share != null and run.xs[2].new_aux != null);
+        var s0: CoreKeyShare = undefined;
+        var a0: AuxInfo = undefined;
+        try testing.expectError(error.WrongStage, run.xs[2].takeKeyShare(&s0, &a0));
     }
     // a new party missing a confirmation keeps its outputs until the full set arrives
     {

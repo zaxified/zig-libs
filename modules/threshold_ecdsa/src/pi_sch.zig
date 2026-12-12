@@ -84,6 +84,7 @@ noinline fn proveWithNonceUnburned(st: *const Statement, secret: *const Secret, 
     var r = common.scalarFromBytes(&nonce.r) catch return error.InvalidInput;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&r));
     out.a = common.toSec1(common.mulSecret(Secp256k1.basePoint, &nonce.r));
+    common.declassify(&out.a);
     const e = try (Fq.fromBytes(challenge(st, &out.a), .big) catch error.InvalidInput);
     out.z = r.add(e.mul(x)).toBytes(.big);
 }

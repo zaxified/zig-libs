@@ -154,6 +154,7 @@ pub const RingPedersen = struct {
     /// On error `out` holds no secret.
     pub fn generate(hat_p: *const Int, hat_q: *const Int, random: std.Random, out: *RingPedersen) error{InvalidInput}!void {
         out.params.hat_n = hat_p.mul(hat_q);
+        common.declassify(&out.params.hat_n);
         const dn = common.modulusDm(&out.params.hat_n) orelse return error.InvalidInput;
         const one = Int.fromU64(1);
         out.phi = hat_p.sub(&one).mul(&hat_q.sub(&one));
@@ -175,6 +176,7 @@ pub const RingPedersen = struct {
         defer std.crypto.secureZero(u64, &se);
         out.params.t = Int.fromElem(&te);
         out.params.s = Int.fromElem(&se);
+        common.declassify(&out.params);
     }
 
     pub fn wipe(self: *RingPedersen) void {
@@ -347,6 +349,7 @@ pub const Party = struct {
         errdefer allocator.free(ped);
 
         own.n = primes.p.mul(&primes.q);
+        common.declassify(&own.n);
         if (!num.inModulusRange(&own.n)) return error.InvalidInput;
 
         // generate_pedersen_params (cggmp24/src/utils.rs:179-207)
@@ -362,6 +365,7 @@ pub const Party = struct {
         var secret: pi_prm.Secret = .{ .phi = rp.phi, .lambda = rp.lambda };
         defer std.crypto.secureZero(u8, std.mem.asBytes(&secret));
         pi_prm.prove(ss.slice(), &data, &.{}, &secret, random, &own.params_proof) catch return error.InvalidInput;
+        common.declassify(&own.params_proof);
         random.bytes(&own.rho_bytes);
         random.bytes(&own.decommit);
 

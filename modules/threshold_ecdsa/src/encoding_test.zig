@@ -245,6 +245,31 @@ test "cggmp24 P1: hash-to-scalar (Scalar::from_hash) and DataToSign::digest" {
     try testing.expectEqualSlices(u8, &tv.fixed(32, d, &.{"scalar"}), &hashrng.dataToSign(tv.str(d, &.{"message_ascii"})));
 }
 
+/// Serves the given blocks, one per `fill`.
+const BlockSource = struct {
+    blocks: []const [48]u8,
+    used: usize = 0,
+
+    pub fn fill(self: *BlockSource, out: []u8) void {
+        @memcpy(out, &self.blocks[self.used]);
+        self.used += 1;
+    }
+};
+
+test "cggmp24 P1: scalar redraws exactly a zero result, whichever octet is non-zero" {
+    const zero: [48]u8 = @splat(0);
+    // q itself reduces to zero as well
+    var q: [48]u8 = @splat(0);
+    std.mem.writeInt(u256, q[16..], Secp256k1.scalar.field_order, .big);
+    for (0..32) |k| {
+        var want: [32]u8 = @splat(0);
+        want[k] = 1;
+        var src: BlockSource = .{ .blocks = &.{ zero, q, @as([16]u8, @splat(0)) ++ want } };
+        try testing.expectEqualSlices(u8, &want, &hashrng.scalar(&src));
+        try testing.expectEqual(@as(usize, 3), src.used);
+    }
+}
+
 test "cggmp24 P1: sampling rules (±q/2 challenge, Πfac ±2^ℓ, mult group, Πprm bits)" {
     var v = try tv.Vectors.load(testing.allocator);
     defer v.deinit();
