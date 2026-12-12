@@ -6,7 +6,7 @@
 
 **Scope:** core — LFDT-Lockness cggmp24 0.7.0 (re-scoped 2026-12-07: the GG18/GG20 layer and its tss-lib reference were deleted, `cggmp24` became the module root and the `dkg` module's share refresh and resharing were merged in; the gaps a user can hit are under Backlog) (surveyed 2026-09-30)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-12 (630/747, 85 eq) · src dec1042f6cf84e1d
+**Audit:** review 2026-12-12 · mutation 2026-12-12 (630/747, 85 eq) · src c6cf9a2892b8b934
 
 **Hardening:** fuzz 2026-12-12 (party state machines: `tecdsa-refresh-shares` 75,000, `tecdsa-refresh-party` and `tecdsa-reshare-party` 330 runs each clean; decoders 2026-12-06: 21 `tecdsa-cggmp24-<kind>` × 15,000 and `tecdsa-reshare-receive` × 50,000 clean; TECDSA_FUZZ) · ct 2026-12-12 (ctgrind prims/keygen/refresh/sign/aux/reshare: verdict branches only, native and `cpu=x86_64`)
 
