@@ -207,6 +207,11 @@ const rules = [_]validate.Rule{
 | `excluded_with` / `excluded_without` | absent when ANY named sibling is present / absent | `excluded` |
 | `excluded_with_all` / `excluded_without_all` | absent when EVERY named sibling is present / absent | `excluded` |
 
+`match_field` (code `field_match`) holds when `Cross.match(sibling_text, value)` is true: go-playground's
+`postcode_iso3166_alpha2_field` is `.{ .op = .match_field, .other = "country", .match = validate.postcode.matches }`.
+`validate.postcode` (a table of 161 countries' postcode patterns, in the binary only of a program that names it) also
+gives the fixed form: `.pattern = .{ .matcher = validate.postcode.matcher("US") }`, or `validate.postcode.matches("US", "12345")`.
+
 "Present" is key presence (an explicit `null` is present). A comparison runs on a present, non-null field
 that passed its own type gate; a missing sibling fails `eq` and the orderings, and passes `ne`. For a typed
 body put them in `T.validate_rules` (the derived rules carry none). `validateQuery` / `validateParams` run them

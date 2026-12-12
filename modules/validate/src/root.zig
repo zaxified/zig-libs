@@ -77,6 +77,10 @@ const http = @import("http");
 const netaddr = @import("netaddr");
 const fmtx = @import("formats_extra.zig");
 const case_tables = @import("case_tables.zig");
+
+/// Postcode patterns per country (`postcode_iso3166_alpha2`); a program that never
+/// names this declaration does not contain its table. See `postcode.zig`.
+pub const postcode = @import("postcode.zig");
 const datefmt = @import("datefmt");
 
 pub const meta = .{
@@ -579,6 +583,15 @@ pub const CrossOp = enum {
     gte_field,
     lt_field,
     lte_field,
+    /// The field, a string, must satisfy `Cross.match` applied to the text of the
+    /// sibling `other` (code `field_match`): "this value is valid FOR that
+    /// sibling's value". go-playground's `postcode_iso3166_alpha2_field` is
+    /// `.{ .op = .match_field, .other = "country", .match = postcode.matches }`.
+    /// A missing or non-string sibling, a non-string field and an entry with no
+    /// `match` all fail (go: a missing sibling fails, a non-string one panics).
+    /// Evaluated on a present field only; the code that names the function is
+    /// the only thing linked in. (`isPostcodeByIso3166Alpha2Field`, line 1493.)
+    match_field,
     /// The field is required (`missing`) when EVERY `required_if` entry's
     /// sibling holds `value`. (`requiredIf`, line 2120.)
     required_if,
@@ -638,6 +651,8 @@ pub const Cross = struct {
     /// parsed), a boolean as `"true"` (anything else means false), `null`
     /// as `"null"`. Arrays and objects never match. Ignored by other ops.
     value: []const u8 = "",
+    /// `match_field` only: `match(sibling_text, field_text)`. Ignored by other ops.
+    match: ?*const fn (other: []const u8, value: []const u8) bool = null,
 };
 
 // ── the error shape ─────────────────────────────────────────────────────────
@@ -1401,6 +1416,7 @@ fn crossOpPhrase(op: CrossOp) []const u8 {
         .gte_field => "be greater than or equal to",
         .lt_field => "be less than",
         .lte_field => "be less than or equal to",
+        .match_field => "be valid for",
         else => unreachable,
     };
 }
@@ -1413,6 +1429,7 @@ fn crossOpCode(op: CrossOp) []const u8 {
         .gte_field => "greater_than_equal_field",
         .lt_field => "less_than_field",
         .lte_field => "less_than_equal_field",
+        .match_field => "field_match",
         else => unreachable,
     };
 }
@@ -1575,6 +1592,18 @@ fn checkCross(b: *Builder, path: []const u8, rule: *const Rule, self: CrossSlot,
                     .lt_field => o == .lt,
                     else => o != .gt,
                 };
+            },
+            .match_field => blk: {
+                const f = c.match orelse break :blk false;
+                const mine = switch (self) {
+                    .scalar => |v| if (v == .string) v.string else break :blk false,
+                    else => break :blk false,
+                };
+                const theirs = switch (lookup.get(c.other)) {
+                    .scalar => |v| if (v == .string) v.string else break :blk false,
+                    else => break :blk false,
+                };
+                break :blk f(theirs, mine);
             },
             else => true,
         };
@@ -10006,6 +10035,7 @@ test {
     _ = @import("go_format_test.zig");
     _ = @import("go_rule_test.zig");
     _ = @import("go_cross_test.zig");
+    _ = @import("go_postcode_test.zig");
     _ = @import("formats_extra_test.zig");
 }
 
