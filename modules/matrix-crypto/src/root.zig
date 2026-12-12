@@ -34,6 +34,9 @@ pub const Refused = machine.Refused;
 pub const Device = machine.Device;
 pub const Identity = machine.Identity;
 pub const LocalTrust = machine.LocalTrust;
+pub const Trust = machine.Trust;
+pub const SyncResult = machine.SyncResult;
+pub const ToDevice = machine.ToDevice;
 pub const Request = request.Request;
 pub const RequestId = request.RequestId;
 pub const Store = store.Store;
@@ -45,4 +48,5 @@ test {
     _ = request;
     _ = @import("account_test.zig");
     _ = @import("users_test.zig");
+    _ = @import("olm_test.zig");
 }

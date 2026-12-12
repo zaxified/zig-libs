@@ -12,6 +12,7 @@ const machine = @import("machine.zig");
 const record = @import("record.zig");
 const request = @import("request.zig");
 const store = @import("store.zig");
+const todo = @import("todo.zig");
 const txn = @import("txn.zig");
 
 const Allocator = std.mem.Allocator;
@@ -21,68 +22,11 @@ const Txn = txn.Txn;
 const DeviceRecord = identity.DeviceRecord;
 const IdentityRecord = identity.IdentityRecord;
 
-/// Users asked about in one request.
-pub const max_users_per_query = 250;
 /// A user with more devices keeps the old list. Each costs a signature check.
 pub const max_devices = 5000;
-/// A user the server had no answer for is asked about again after this, then
-/// after twice as long, up to the second number.
-pub const min_retry_ms = 15 * 1000;
-pub const max_retry_ms = 15 * 60 * 1000;
-
 const Tracked = struct {
     pub const version = 1;
 };
-
-/// A followed user whose devices have to be asked for.
-const Dirty = struct {
-    pub const version = 1;
-    /// The generation that marked the user: an answer to a question asked
-    /// before that does not count.
-    since: u64,
-    /// Questions the server had no answer to.
-    failures: u8,
-    retry_at_ms: i64,
-
-    fn due(d: Dirty, now_ms: i64) bool {
-        // Further away than the longest wait: the clock was set back.
-        return now_ms >= d.retry_at_ms or d.retry_at_ms -| now_ms > max_retry_ms;
-    }
-};
-
-/// A `/keys/query` that was handed out and not answered yet.
-pub const Query = struct {
-    id: request.RequestId,
-    users: []const Asked,
-
-    const Asked = struct { user: []const u8, since: u64 };
-
-    fn deinit(q: Query, gpa: Allocator) void {
-        for (q.users) |u| gpa.free(u.user);
-        gpa.free(q.users);
-    }
-
-    fn asks(q: Query, user: []const u8) bool {
-        for (q.users) |u| if (std.mem.eql(u8, u.user, user)) return true;
-        return false;
-    }
-};
-
-pub const Queries = std.ArrayList(Query);
-
-pub fn deinitQueries(m: *Machine) void {
-    for (m.queries.items) |q| q.deinit(m.gpa);
-    m.queries.deinit(m.gpa);
-}
-
-pub fn findQuery(m: *const Machine, id: *const request.RequestId) ?usize {
-    for (m.queries.items, 0..) |q, i| if (std.mem.eql(u8, &q.id, id)) return i;
-    return null;
-}
-
-pub fn forgetQuery(m: *Machine, index: usize) void {
-    m.queries.orderedRemove(index).deinit(m.gpa);
-}
 
 /// Follow `users` from now on. Those already followed stay as they are; what is
 /// not a user id is left out.
@@ -91,7 +35,7 @@ pub fn track(t: *Txn, users: []const []const u8) txn.Error!void {
         _ = matrix_json.UserId.parse(user) catch continue;
         if (try isTracked(t, user)) continue;
         try t.put(.users, user, Tracked{});
-        try markDirty(t, user);
+        try todo.mark(t, .dirty, user, false);
     }
 }
 
@@ -99,14 +43,10 @@ pub fn isTracked(t: *Txn, user: []const u8) txn.Error!bool {
     return try t.getBytes(.users, user) != null;
 }
 
-fn markDirty(t: *Txn, user: []const u8) txn.Error!void {
-    try t.put(.dirty, user, Dirty{ .since = t.m.generation + 1, .failures = 0, .retry_at_ms = std.math.minInt(i64) });
-}
-
 /// `device_lists` of a sync response. Users who left are no longer followed;
 /// what is known of them stays, so a changed identity is noticed on return.
 pub fn listsChanged(t: *Txn, changed: []const []const u8, left: []const []const u8) txn.Error!void {
-    for (changed) |user| if (try isTracked(t, user)) try markDirty(t, user);
+    for (changed) |user| if (try isTracked(t, user)) try todo.mark(t, .dirty, user, false);
     for (left) |user| {
         if (std.mem.eql(u8, user, t.m.user_id) or !try isTracked(t, user)) continue;
         try t.delete(.users, user);
@@ -114,43 +54,11 @@ pub fn listsChanged(t: *Txn, changed: []const []const u8, left: []const []const 
     }
 }
 
-/// The requests that wait for an answer, after adding one for every followed
-/// user who has to be asked about and is in none of them.
-pub fn outgoing(arena: Allocator, io: std.Io, now_ms: i64, m: *Machine, out: *std.ArrayList(request.Request)) txn.Error!void {
-    var after: ?[]const u8 = null;
-    while (true) {
-        const page = try m.store.scan(arena, .dirty, "", after, max_users_per_query);
-        var due: std.ArrayList(Query.Asked) = .empty;
-        next: for (page) |e| {
-            const d = try record.decode(Dirty, arena, e.value);
-            if (!d.due(now_ms)) continue;
-            for (m.queries.items) |q| if (q.asks(e.key)) continue :next;
-            try due.append(arena, .{ .user = e.key, .since = d.since });
-        }
-        if (due.items.len != 0) try addQuery(m, machine.newId(io), due.items);
-        if (page.len < max_users_per_query) break;
-        after = page[page.len - 1].key;
-    }
-    for (m.queries.items) |q| {
-        var wanted: std.json.ObjectMap = .empty;
-        for (q.users) |u| try wanted.put(arena, try arena.dupe(u8, u.user), .{ .array = .init(arena) });
-        try out.append(arena, request.keysQuery(q.id, try json.build(arena, .{ .device_keys = Value{ .object = wanted } })));
-    }
-}
-
-fn addQuery(m: *Machine, id: request.RequestId, asked: []const Query.Asked) Allocator.Error!void {
-    const gpa = m.gpa;
-    const users = try gpa.alloc(Query.Asked, asked.len);
-    var n: usize = 0;
-    errdefer {
-        for (users[0..n]) |u| gpa.free(u.user);
-        gpa.free(users);
-    }
-    for (asked) |u| {
-        users[n] = .{ .user = try gpa.dupe(u8, u.user), .since = u.since };
-        n += 1;
-    }
-    try m.queries.append(gpa, .{ .id = id, .users = users });
+/// The `/keys/query` of `p`.
+pub fn query(arena: Allocator, p: *const todo.Pending) Allocator.Error!request.Request {
+    var wanted: std.json.ObjectMap = .empty;
+    for (p.items) |u| try wanted.put(arena, try arena.dupe(u8, u.key), .{ .array = .init(arena) });
+    return request.keysQuery(p.id, try json.build(arena, .{ .device_keys = Value{ .object = wanted } }));
 }
 
 /// What an answer changed.
@@ -164,21 +72,13 @@ pub const Outcome = struct {
     }
 };
 
-/// The answer to `q`. Only users it asked about are looked at.
-pub fn answered(t: *Txn, now_ms: i64, q: *const Query, response: Value, out: *Outcome) (txn.Error || error{MalformedResponse})!void {
+/// The answer to `p`. Only users it asked about are looked at.
+pub fn answered(t: *Txn, now_ms: i64, p: *const todo.Pending, response: Value, out: *Outcome) (txn.Error || error{MalformedResponse})!void {
     if (response != .object) return error.MalformedResponse;
     // Our own first: whether the others are verified depends on it.
-    for ([_]bool{ true, false }) |ours| for (q.users) |asked| {
-        if (std.mem.eql(u8, asked.user, t.m.user_id) != ours) continue;
-        const ok = try answerFor(t, now_ms, asked.user, response, out);
-        const d = try t.get(Dirty, .dirty, asked.user) orelse continue; // no longer followed
-        if (d.since != asked.since) continue; // changed while we asked
-        if (ok) {
-            try t.delete(.dirty, asked.user);
-        } else {
-            const wait: i64 = @min(max_retry_ms, @as(i64, min_retry_ms) << @min(d.failures, 10));
-            try t.put(.dirty, asked.user, Dirty{ .since = d.since, .failures = d.failures +| 1, .retry_at_ms = now_ms +| wait });
-        }
+    for ([_]bool{ true, false }) |ours| for (p.items) |asked| {
+        if (std.mem.eql(u8, asked.key, t.m.user_id) != ours) continue;
+        try todo.answered(t, now_ms, .dirty, asked, try answerFor(t, now_ms, asked.key, response, out));
     };
 }
 
@@ -288,7 +188,13 @@ pub fn ownKeysChanged(t: *Txn) txn.Error!void {
     }
 }
 
-/// Whether `r`'s owner signed it with `signer`.
+/// Whether `user` signed device keys with the self-signing key stored now.
+pub fn crossSignedNow(t: *Txn, user: []const u8, keys: Value) txn.Error!bool {
+    const i = try t.get(IdentityRecord, .identities, user) orelse return false;
+    return crossSigned(t, user, keys, i.self_signing_key);
+}
+
+/// Whether the owner of `keys` signed them with `signer`.
 fn crossSigned(t: *Txn, user: []const u8, keys: Value, signer: ?[32]u8) Allocator.Error!bool {
     const key = signer orelse return false;
     return identity.signedBy(t.arena(), keys, user, &identity.crossSigningKeyId(&key), &key);
@@ -326,6 +232,7 @@ fn updateDevices(t: *Txn, now_ms: i64, user: []const u8, listed: Value, out: *Ou
             if (std.mem.eql(u8, old.keys, new.keys)) continue;
             new.trust = old.trust;
             new.first_seen_ms = old.first_seen_ms;
+            new.new_sessions = old.new_sessions;
         } else {
             new.first_seen_ms = now_ms;
         }
@@ -354,6 +261,33 @@ fn updateDevices(t: *Txn, now_ms: i64, user: []const u8, listed: Value, out: *Ou
 
 pub fn isThisDevice(m: *const Machine, user: []const u8, name: []const u8) bool {
     return std.mem.eql(u8, user, m.user_id) and std.mem.eql(u8, name, m.device_id);
+}
+
+pub const Found = struct {
+    /// In the table `devices`.
+    key: []const u8,
+    name: []const u8,
+    record: DeviceRecord,
+};
+
+/// The device of `user` with this curve25519 key.
+pub fn deviceByKey(t: *Txn, user: []const u8, curve25519: *const [32]u8) txn.Error!?Found {
+    for (try t.scan(.devices, try t.key(&.{user}))) |e| {
+        const r = try record.decode(DeviceRecord, t.arena(), e.value);
+        const k = r.curve25519 orelse continue;
+        if (std.mem.eql(u8, &k, curve25519)) return .{ .key = e.key, .name = try store.part(e.key, 1), .record = r };
+    }
+    return null;
+}
+
+/// What can be said of a message from `r`, a device of `user`; null: no such device.
+pub fn trustOf(t: *Txn, user: []const u8, r: ?*const DeviceRecord) txn.Error!identity.Trust {
+    const d = r orelse return .unknown_device;
+    if (d.trust == .verified) return .verified;
+    if (!d.cross_signed) return .unsigned_device;
+    if (try userVerified(t, user)) return .verified;
+    const i = try t.get(IdentityRecord, .identities, user) orelse return .unsigned_device;
+    return if (i.previously_verified) .verification_violation else .unverified_user;
 }
 
 /// A device as the caller sees it.

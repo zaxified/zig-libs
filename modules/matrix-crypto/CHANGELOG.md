@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — Olm: `receiveSync` returns `SyncResult` with every to-device
+  event decrypted and checked; `sendToDevice`, `/keys/claim`, new sessions in
+  place of broken ones. `failed` takes the reason and no time.
 - **2026-12-12** — `trackUsers`, `/keys/query`, `device`, `devices`,
   `identity`, `setLocalTrust`, `pin`, `withdrawVerification`: whose devices are
   known and how far they are trusted. `completed` returns `Completed`: what

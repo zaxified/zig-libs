@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: MIT
+
+//! To-device requests that are not known to have reached the server. They are
+//! in the store, encrypted, before they are handed out, and go out with the
+//! same id until the server takes them, so a repetition reaches nobody twice.
+
+const std = @import("std");
+const identity = @import("identity.zig");
+const json = @import("json.zig");
+const machine = @import("machine.zig");
+const record = @import("record.zig");
+const request = @import("request.zig");
+const txn = @import("txn.zig");
+
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Txn = txn.Txn;
+
+const Record = struct {
+    pub const version = 1;
+    event_type: []const u8,
+    /// user → device → content, JSON.
+    messages: []const u8,
+};
+
+/// The id sorts after every earlier one.
+pub fn add(t: *Txn, io: std.Io, event_type: []const u8, messages: Value) Allocator.Error!request.RequestId {
+    var bytes: [16]u8 = undefined;
+    std.mem.writeInt(u64, bytes[0..8], (t.m.generation + 1) << 16 | t.queued, .big);
+    t.queued += 1;
+    io.random(bytes[8..]);
+    const id = std.fmt.bytesToHex(bytes, .lower);
+    try t.put(.outbox, &id, Record{ .event_type = event_type, .messages = try json.text(t.arena(), messages) });
+    return id;
+}
+
+/// One message to one device.
+pub fn addOne(t: *Txn, io: std.Io, event_type: []const u8, user: []const u8, device: []const u8, content: Value) Allocator.Error!request.RequestId {
+    var messages: std.json.ObjectMap = .empty;
+    try json.putNested(t.arena(), &messages, user, device, content);
+    return add(t, io, event_type, .{ .object = messages });
+}
+
+pub fn collect(arena: Allocator, m: *machine.Machine, out: *std.ArrayList(request.Request)) txn.Error!void {
+    const page = 64;
+    var after: ?[]const u8 = null;
+    while (true) {
+        const entries = try m.store.scan(arena, .outbox, "", after, page);
+        for (entries) |e| {
+            if (e.key.len != @sizeOf(request.RequestId)) return error.CorruptStore;
+            const r = try record.decode(Record, arena, e.value);
+            try out.append(arena, try request.toDevice(arena, e.key[0..32].*, r.event_type, try identity.parseStored(arena, r.messages)));
+        }
+        if (entries.len < page) return;
+        after = entries[entries.len - 1].key;
+    }
+}
+
+/// Take `id` out; false if it is not in.
+pub fn remove(t: *Txn, id: *const request.RequestId) txn.Error!bool {
+    if (try t.getBytes(.outbox, id) == null) return false;
+    try t.delete(.outbox, id);
+    return true;
+}

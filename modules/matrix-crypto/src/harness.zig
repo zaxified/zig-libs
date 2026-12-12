@@ -16,7 +16,11 @@ const testkit = @import("testkit");
 const matrix_json = @import("matrix-json");
 const json = @import("json.zig");
 const machine = @import("machine.zig");
+const olm = @import("olm");
 const request = @import("request.zig");
+const store = @import("store.zig");
+const txn = @import("txn.zig");
+const users = @import("users.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -293,6 +297,20 @@ pub const Sdk = struct {
         }
     }
 
+    /// Read what the server has for this client.
+    pub fn sync(c: Sdk, changed: []const []const u8) !Value {
+        const a = c.p.arena;
+        return c.p.call(.{
+            .op = "sync",
+            .m = c.m,
+            .to_device = Value{ .array = .fromOwnedSlice(a, try c.s.take(c.user, c.device)) },
+            .device_lists = .{ .changed = try strings(a, changed) },
+            .counts = try c.s.count(c.user, c.device),
+            .fallback = Value{ .array = .init(a) },
+            .require = "untrusted",
+        });
+    }
+
     pub fn send(c: Sdk, r: Value) !void {
         const kind = json.string(r, "kind").?;
         const response = try c.s.answer(c.user, c.device, kind, json.get(r, "body").?);
@@ -398,3 +416,164 @@ pub fn strings(a: Allocator, items: []const []const u8) !Value {
     for (items) |s| try out.append(.{ .string = s });
     return .{ .array = out };
 }
+
+pub const alice: machine.Owner = .{ .user = "@alice:example.org", .device = "ALICEDEVICE" };
+pub const t0: i64 = 1_800_000_000_000;
+
+/// Our machine and its server.
+pub const World = struct {
+    arena: std.heap.ArenaAllocator,
+    fixed: FixedIo,
+    memory: store.MemoryStore,
+    server: Server,
+    m: machine.Machine,
+
+    /// The machine has uploaded its keys and knows its own devices.
+    pub fn init(w: *World) !void {
+        w.arena = .init(testing.allocator);
+        w.fixed = .init(2);
+        w.memory = .init(testing.allocator);
+        w.server = .{ .arena = w.arena.allocator() };
+        try w.m.open(testing.allocator, w.fixed.io(), t0, w.memory.store(), alice);
+        _ = try pump(&w.server, &w.m, w.fixed.io(), t0);
+    }
+
+    pub fn deinit(w: *World) void {
+        w.m.deinit();
+        w.memory.deinit();
+        w.arena.deinit();
+    }
+
+    pub fn a(w: *World) std.mem.Allocator {
+        return w.arena.allocator();
+    }
+
+    pub fn person(w: *World, user: []const u8, keys: u8) Person {
+        return .{ .s = &w.server, .user = user, .keys = keys };
+    }
+
+    pub fn sync(w: *World, changed: []const []const u8, left: []const []const u8) !void {
+        _ = try w.m.receiveSync(w.a(), w.fixed.io(), t0, .{ .devices_changed = changed, .devices_left = left, .next_batch = "s" });
+    }
+
+    pub fn outgoing(w: *World, now_ms: i64) ![]const request.Request {
+        return w.m.outgoing(w.a(), w.fixed.io(), now_ms);
+    }
+
+    /// The users asked about now, in all waiting requests.
+    pub fn asked(w: *World, now_ms: i64) ![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        for (try w.outgoing(now_ms)) |r| {
+            try testing.expectEqualStrings("/_matrix/client/v3/keys/query", r.target);
+            for (json.object(r.body, "device_keys").?.object.keys()) |u| try out.print(w.a(), "{s} ", .{u});
+        }
+        return out.items;
+    }
+
+    /// Say that `user` changed, and answer what the machine asks then.
+    pub fn refresh(w: *World, user: []const u8) !machine.Completed {
+        try w.sync(&.{user}, &.{});
+        const r = try w.outgoing(t0);
+        try testing.expectEqual(1, r.len);
+        return w.m.completed(w.a(), w.fixed.io(), t0, &r[0].id, try w.server.query(alice.user, r[0].body));
+    }
+
+    pub fn trustOwn(w: *World) !void {
+        var t: txn.Txn = undefined;
+        t.begin(&w.m);
+        defer t.end();
+        try users.trustOwnIdentity(&t);
+        try t.commit(.durable);
+    }
+
+    /// The machine reads what the server has for it.
+    pub fn receive(w: *World, now_ms: i64) ![]const machine.ToDevice {
+        const events = try w.server.take(alice.user, alice.device);
+        return (try w.m.receiveSync(w.a(), w.fixed.io(), now_ms, .{ .to_device = events, .next_batch = "s" })).to_device;
+    }
+
+    pub fn pumpAll(w: *World) !void {
+        _ = try pump(&w.server, &w.m, w.fixed.io(), t0);
+    }
+
+    /// The number of stored entries in `table`.
+    pub fn stored(w: *World, table: store.Table) !usize {
+        return (try w.memory.store().scan(w.a(), table, "", null, 1000)).len;
+    }
+};
+
+/// A device whose messages the test writes itself, right or wrong.
+pub const Fake = struct {
+    s: *Server,
+    io: std.Io,
+    user: []const u8,
+    device: []const u8,
+    account: olm.Account,
+    session: olm.Session = undefined,
+
+    pub fn init(f: *Fake, s: *Server, io: std.Io, user: []const u8, device: []const u8) !void {
+        f.* = .{ .s = s, .io = io, .user = user, .device = device, .account = undefined };
+        olm.Account.init(io, &f.account);
+        const entry = try s.devices.getOrPutValue(s.arena, user, json.emptyObject());
+        try entry.value_ptr.object.put(s.arena, device, try f.keys());
+    }
+
+    pub fn keys(f: *const Fake) !Value {
+        const a = f.s.arena;
+        var map: std.json.ObjectMap = .empty;
+        try map.put(a, try a.print("curve25519:{s}", .{f.device}), .{ .string = try json.base64(a, 32, &f.account.curve25519Key()) });
+        try map.put(a, try a.print("ed25519:{s}", .{f.device}), .{ .string = try json.base64(a, 32, &f.account.ed25519Key()) });
+        var v = try json.build(a, .{
+            .user_id = f.user,
+            .device_id = f.device,
+            .algorithms = try strings(a, &.{ "m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2" }),
+            .keys = Value{ .object = map },
+        });
+        try matrix_json.sign(a, &v, f.user, try a.print("ed25519:{s}", .{f.device}), &f.account);
+        return v;
+    }
+
+    /// Start a new session with a one-time key of alice's from the server.
+    pub fn connect(f: *Fake) !void {
+        const a = f.s.arena;
+        const answer = try f.s.claim(try parse(a, "{\"one_time_keys\":{\"@alice:example.org\":{\"ALICEDEVICE\":\"signed_curve25519\"}}}"));
+        const one = json.get(json.get(json.get(answer, "one_time_keys").?, alice.user).?, alice.device).?.object.values()[0];
+        try olm.Session.initOutbound(&f.account, &try f.aliceKey("curve25519"), &json.key(one, "key").?, f.io, &f.session);
+    }
+
+    pub fn aliceKey(f: *const Fake, algorithm: []const u8) ![32]u8 {
+        const listed = f.s.devices.get(alice.user).?.object.get(alice.device).?;
+        return json.key(json.get(listed, "keys").?, try f.s.arena.print("{s}:{s}", .{ algorithm, alice.device })).?;
+    }
+
+    /// What an honest client puts into a message to alice.
+    pub fn payload(f: *const Fake, event_type: []const u8, content: Value) !Value {
+        const a = f.s.arena;
+        return json.build(a, .{
+            .type = event_type,
+            .content = content,
+            .sender = f.user,
+            .recipient = alice.user,
+            .recipient_keys = .{ .ed25519 = try json.base64(a, 32, &try f.aliceKey("ed25519")) },
+            .keys = .{ .ed25519 = try json.base64(a, 32, &f.account.ed25519Key()) },
+            .sender_device_keys = try f.keys(),
+        });
+    }
+
+    /// The event that carries `text` to alice.
+    pub fn seal(f: *Fake, text: []const u8) !Value {
+        const a = f.s.arena;
+        const message = try f.session.encrypt(a, text);
+        var texts: std.json.ObjectMap = .empty;
+        try texts.put(a, try json.base64(a, 32, &try f.aliceKey("curve25519")), try json.build(a, .{ .type = message.messageType(), .body = try message.toBase64(a) }));
+        return json.build(a, .{ .type = "m.room.encrypted", .sender = f.user, .content = .{
+            .algorithm = "m.olm.v1.curve25519-aes-sha2",
+            .sender_key = try json.base64(a, 32, &f.account.curve25519Key()),
+            .ciphertext = Value{ .object = texts },
+        } });
+    }
+
+    pub fn send(f: *Fake, event_type: []const u8, content: Value) !void {
+        try f.s.deliver(alice.user, alice.device, try f.seal(try json.text(f.s.arena, try f.payload(event_type, content))));
+    }
+};

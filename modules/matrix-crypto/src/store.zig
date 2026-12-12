@@ -32,6 +32,8 @@ pub const Table = enum(u8) {
     withheld = 11,
     gossip = 12,
     secrets = 13,
+    /// Devices that need an Olm session.
+    claims = 14,
 };
 
 pub const Durability = enum {

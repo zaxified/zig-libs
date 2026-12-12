@@ -10,8 +10,11 @@ const olm = @import("olm");
 const burn = @import("burn.zig");
 const json = @import("json.zig");
 const record = @import("record.zig");
+const olm_channel = @import("olm_channel.zig");
+const outbox = @import("outbox.zig");
 const request = @import("request.zig");
 const store = @import("store.zig");
+const todo = @import("todo.zig");
 const account = @import("account.zig");
 const identity_keys = @import("identity.zig");
 const txn = @import("txn.zig");
@@ -28,6 +31,8 @@ pub const Error = txn.Error;
 pub const Device = users.Device;
 pub const Identity = users.Identity;
 pub const LocalTrust = identity_keys.LocalTrust;
+pub const Trust = identity_keys.Trust;
+pub const ToDevice = olm_channel.ToDevice;
 
 pub const Owner = struct {
     pub const version = 1;
@@ -49,6 +54,11 @@ pub const SyncChanges = struct {
     next_batch: []const u8,
 };
 
+pub const SyncResult = struct {
+    /// What became of each event of `SyncChanges.to_device`, in their order.
+    to_device: []const ToDevice,
+};
+
 pub const Machine = struct {
     gpa: Allocator,
     store: store.Store,
@@ -60,7 +70,7 @@ pub const Machine = struct {
     generation: u64,
     next_batch: ?[]const u8,
     upload: ?account.Upload = null,
-    queries: users.Queries = .empty,
+    pending: todo.List = .empty,
 
     pub const OpenError = Error || error{
         /// The store belongs to another user or device.
@@ -131,7 +141,7 @@ pub const Machine = struct {
     /// Wipes the private keys in memory. The store stays as it is.
     pub fn deinit(m: *Machine) void {
         m.account.deinit(m.gpa);
-        users.deinitQueries(m);
+        todo.deinit(m);
         if (m.next_batch) |n| m.gpa.free(n);
         m.gpa.free(m.user_id);
         m.gpa.free(m.device_id);
@@ -151,20 +161,29 @@ pub const Machine = struct {
 
     /// Process one `/sync` response. All of it is stored in one step: after an
     /// error nothing of it happened, and the response has to be passed again.
-    pub fn receiveSync(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, changes: SyncChanges) Error!void {
-        return burn.run(burn.machine_burn, Error!void, receiveSyncBody, .{ m, arena, io, now_ms, changes });
+    ///
+    /// The server does not send a to-device event twice. Everything the machine
+    /// itself uses (keys, sessions) is in the store when this returns, but the
+    /// events in `SyncResult.to_device` are only in `arena`: a client that
+    /// crashes before it has handled them cannot get them again. That concerns
+    /// the `decrypted` and `plaintext` events of the client's own types; store
+    /// them, if they matter, before the next call.
+    pub fn receiveSync(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, changes: SyncChanges) Error!SyncResult {
+        return burn.run(burn.machine_burn, Error!SyncResult, receiveSyncBody, .{ m, arena, io, now_ms, changes });
     }
 
-    fn receiveSyncBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, changes: SyncChanges) Error!void {
-        _ = arena;
+    fn receiveSyncBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, changes: SyncChanges) Error!SyncResult {
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
+        const events = try arena.alloc(ToDevice, changes.to_device.len);
+        for (events, changes.to_device) |*out, event| out.* = try olm_channel.receive(&t, arena, io, now_ms, event);
         if (changes.one_time_keys) |counts| try account.serverHas(&t, io, counts);
         try account.rotateFallback(&t, io, now_ms, changes.unused_fallback_keys != null);
         try users.listsChanged(&t, changes.devices_changed, changes.devices_left);
         t.next_batch = changes.next_batch;
         try t.commit(.durable);
+        return .{ .to_device = events };
     }
 
     /// Everything that waits to be sent, in the order to send it. A request is
@@ -172,9 +191,22 @@ pub const Machine = struct {
     pub fn outgoing(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64) Error![]const Request {
         var out: std.ArrayList(Request) = .empty;
         if (try account.outgoing(arena, io, m)) |r| try out.append(arena, r);
-        try users.outgoing(arena, io, now_ms, m, &out);
+        try todo.collect(arena, io, now_ms, m, .dirty);
+        try todo.collect(arena, io, now_ms, m, .claims);
+        for (m.pending.items) |*p| try out.append(arena, switch (p.table) {
+            .dirty => try users.query(arena, p),
+            else => try olm_channel.claim(arena, p),
+        });
+        try outbox.collect(arena, m, &out);
         return out.items;
     }
+
+    pub const Failure = enum {
+        /// No answer, a 5xx status, or `M_LIMIT_EXCEEDED`.
+        retry,
+        /// The server will not take this request: another 4xx status.
+        refused,
+    };
 
     pub const CompleteError = Error || error{
         /// Not a request of this machine, or one already completed.
@@ -199,26 +231,38 @@ pub const Machine = struct {
             m.upload = null;
             return .{};
         };
-        if (users.findQuery(m, id)) |i| {
+        if (todo.find(m, id)) |i| {
+            const p = &m.pending.items[i];
             var outcome: users.Outcome = .{ .arena = arena };
-            try users.answered(&t, now_ms, &m.queries.items[i], response, &outcome);
+            switch (p.table) {
+                .dirty => try users.answered(&t, now_ms, p, response, &outcome),
+                else => try olm_channel.claimed(&t, io, now_ms, p, response),
+            }
             try t.commit(.durable);
-            users.forgetQuery(m, i);
+            todo.forget(m, i);
             return .{ .changed_users = outcome.changed.items, .refused = outcome.refused.items };
+        }
+        if (try outbox.remove(&t, id)) {
+            try t.commit(.relaxed); // lost: sent again, with the same id
+            return .{};
         }
         return error.UnknownRequest;
     }
 
     /// The request got no answer, an error, or an answer `completed` refused. It
-    /// will be made again by the next `outgoing`: waiting before that is the caller's part.
-    pub fn failed(m: *Machine, now_ms: i64, id: *const RequestId) CompleteError!void {
-        _ = now_ms;
+    /// will be made again by the next `outgoing`: waiting before that is the
+    /// caller's part. Only a to-device message the server refused is dropped.
+    pub fn failed(m: *Machine, id: *const RequestId, why: Failure) CompleteError!void {
         if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
             m.upload = null;
             return;
         };
-        if (users.findQuery(m, id)) |i| return users.forgetQuery(m, i);
-        return error.UnknownRequest;
+        if (todo.find(m, id)) |i| return todo.forget(m, i);
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        if (!try outbox.remove(&t, id)) return error.UnknownRequest;
+        if (why == .refused) try t.commit(.durable);
     }
 
     /// Follow the devices of `members` (the members of an encrypted room) from
@@ -228,6 +272,40 @@ pub const Machine = struct {
         t.begin(m);
         defer t.end();
         try users.track(&t, members);
+        try t.commit(.durable);
+    }
+
+    /// Encrypt an event of the client's own for one device; `outgoing` has it
+    /// then. `error.NoSession`: there is no session with the device yet, and
+    /// `outgoing` now asks for one; complete that and call again.
+    ///
+    /// The caller chose the device: look at its trust first.
+    pub fn sendToDevice(m: *Machine, io: std.Io, user: []const u8, id: []const u8, event_type: []const u8, content: Value) SendError!void {
+        return burn.run(burn.machine_burn, SendError!void, sendToDeviceBody, .{ m, io, user, id, event_type, content });
+    }
+
+    pub const SendError = olm_channel.EncryptError || error{
+        UnknownDevice,
+        /// The device has no keys for Olm.
+        UnsupportedDevice,
+        NoSession,
+    };
+
+    fn sendToDeviceBody(m: *Machine, io: std.Io, user: []const u8, id: []const u8, event_type: []const u8, content: Value) SendError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const key = try t.key(&.{ user, id });
+        const r = try t.get(identity_keys.DeviceRecord, .devices, key) orelse return error.UnknownDevice;
+        if (users.isThisDevice(m, user, id) or !r.olm or r.curve25519 == null) return error.UnsupportedDevice;
+        const encrypted = try olm_channel.encrypt(&t, user, &r, event_type, content) orelse {
+            if (try t.getBytes(.claims, key) == null) {
+                try todo.mark(&t, .claims, key, false);
+                try t.commit(.durable);
+            }
+            return error.NoSession;
+        };
+        _ = try outbox.addOne(&t, io, "m.room.encrypted", user, id, encrypted);
         try t.commit(.durable);
     }
 

@@ -24,6 +24,19 @@ pub const LocalTrust = enum(u8) {
     ignored = 3,
 };
 
+/// How sure it is that a message came from the user it names, worst first.
+pub const Trust = enum(u8) {
+    /// We do not know the device that sent it. Its owner may be somebody else.
+    unknown_device = 0,
+    /// The server lists the device for the user, who did not sign it.
+    unsigned_device = 1,
+    /// The user signed the device, but has another identity than the one that was verified.
+    verification_violation = 2,
+    /// The user signed the device. We never verified the user.
+    unverified_user = 3,
+    verified = 4,
+};
+
 pub const DeviceRecord = struct {
     pub const version = 1;
     /// The device keys as they were signed, canonical JSON.
@@ -38,6 +51,9 @@ pub const DeviceRecord = struct {
     first_seen_ms: i64,
     /// Its owner's self-signing key, as stored now, signed it.
     cross_signed: bool,
+    /// How often the device started a new Olm session with us. It may have lost
+    /// what it got before.
+    new_sessions: u32,
 };
 
 pub const IdentityRecord = struct {
@@ -128,6 +144,7 @@ pub fn checkDevice(arena: Allocator, user: []const u8, device: []const u8, v: Va
         .trust = .unset,
         .first_seen_ms = 0,
         .cross_signed = false,
+        .new_sessions = 0,
     } };
 }
 

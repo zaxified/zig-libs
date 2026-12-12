@@ -47,16 +47,31 @@ A user is verified when our own identity is verified and our user-signing key si
 
 The limit of trust on first use: a server that shows a false master key from the beginning is found only by verifying the user.
 
+### Olm sessions and to-device events
+
+- A pre-key message opens the session it names, or makes a new one; a normal message is tried on every session of its sender key. Five sessions are kept per sender key (the specification asks for four or more); the one used for receiving the longest time ago goes first.
+- After decryption the five checks of "Validation of incoming decrypted events" apply. A message that fails one changes nothing: no session is stored and the one-time key stays. A sender whose device is not known *yet* fails nothing: the message is delivered with the trust `unknown_device`.
+- What no session opens is lost. If the device is known, a new session is planned (`claims`), unless one was made with it within the last hour; the device is told with `m.dummy`.
+- `m.room_key`, `m.forwarded_room_key` and `m.secret.send` without encryption are dropped.
+- A to-device request is stored, encrypted, together with the advanced session, and goes out under the same transaction id until the server takes it.
+- Events handed to the caller are not in the store: after a crash between `receiveSync` and their handling they are gone (its doc comment says which).
+
 | Crash between | After the restart | Cost |
 |---|---|---|
 | the `/sync` response and the commit of `receiveSync` | the old position and the old sessions | the server sends the same events again; none lost, none handled twice |
 | making keys and sending `/keys/upload` | the private halves are stored, the keys marked as not uploaded | the same keys are uploaded again |
-| the server's answer and `completed` | as above | the same upload again; if another device claimed one of those keys meanwhile, a second claim of it fails once |
+| writing a to-device message and sending it, or its answer | the encrypted request is in the store | sent again with the same transaction id; the server delivers it once |
+| `receiveSync` and the caller's handling of `SyncResult` | keys and sessions are stored | the client's own to-device events of that sync are lost |
+| the answer of `/keys/query` or `/keys/claim` and `completed` | the question is still open | asked again; one one-time key of the other device is lost |
+| the server's answer of `/keys/upload` and `completed` | as above | the same upload again; if another device claimed one of those keys meanwhile, a second claim of it fails once |
 
 ### Where this differs from the SDK
 
 1. **The account and the sessions are written in one step.** The SDK writes them separately; a crash in between leaves a used one-time key behind.
 2. **A replaced fallback key is dropped one hour after the new one is uploaded** (section "One-time and fallback keys": remove it "such as after an hour"). The SDK keeps it until the next replacement, a week later.
+3. **A decrypted message that fails the sender or recipient checks leaves no trace.** The SDK keeps the new session and spends the one-time key, so anybody can make it do so with a relabelled message.
+4. **Messages are written with the session that received last**, as section "`m.olm.v1.curve25519-aes-sha2`" asks; the SDK takes the one created last.
+5. **No table of seen Olm messages.** The SDK uses one to tell a repeated message from a broken session. Here a repeated message can cause one new session an hour.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -65,6 +80,8 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 - User ids: the specification's grammar, 255 bytes. Device ids: 1 to 255 bytes of UTF-8.
 - One-time keys: 50 on the server, whatever count it reports.
 - Users per `/keys/query`: 250. Answers for users who were not asked about are ignored.
+- Devices per `/keys/claim`: 250. Olm sessions per sender key: 5. New sessions with a device that cannot be understood: one an hour.
+- Base64 text of an Olm message: 128 KiB.
 - Devices of one user: 5 000; with more, the answer for that user is dropped and the old list stays.
 - `device_display_name` is not signed; `Device.display_name` is whatever the server says.
 
@@ -76,11 +93,11 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 
 ## Verification
 
-`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
+`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK and from a device that gets one field wrong at a time, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
 
 ## Open
 
-- Olm sessions; room keys and messages; cross-signing; key requests and secret sharing; verification; backup; attachments.
+- Room keys and messages; cross-signing; key requests and secret sharing; verification; backup; attachments.
 
 ## Backlog / deferred
 

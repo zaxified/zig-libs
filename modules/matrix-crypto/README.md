@@ -26,7 +26,9 @@ land there, so put `wipealloc` under it.
    server deletes to-device events once a sync starts after them.
 2. Pass the response to `receiveSync`. After an error nothing of it happened:
    pass it again.
-3. Send every request of `outgoing` (`method`, `target`, `body`, with the access
+3. `SyncResult.to_device` says what became of each to-device event. Handle your
+   own event types at once: nobody has them a second time.
+4. Send every request of `outgoing` (`method`, `target`, `body`, with the access
    token) and call `completed` with the answer, or `failed`. Requests repeat,
    with the same id, until one of the two is called.
 

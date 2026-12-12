@@ -9,82 +9,17 @@ const harness = @import("harness.zig");
 const identity = @import("identity.zig");
 const store = @import("store.zig");
 const machine = @import("machine.zig");
-const txn = @import("txn.zig");
 const users = @import("users.zig");
 
 const testing = std.testing;
 const Value = std.json.Value;
 const Machine = machine.Machine;
-const alice: machine.Owner = .{ .user = "@alice:example.org", .device = "ALICEDEVICE" };
+const alice = harness.alice;
 const bob = "@bob:example.org";
-const t0: i64 = 1_800_000_000_000;
+const t0 = harness.t0;
 const second = 1000;
 
-const World = struct {
-    arena: std.heap.ArenaAllocator,
-    fixed: harness.FixedIo,
-    memory: store.MemoryStore,
-    server: harness.Server,
-    m: Machine,
-
-    /// The machine has uploaded its keys and knows its own devices.
-    fn init(w: *World) !void {
-        w.arena = .init(testing.allocator);
-        w.fixed = .init(2);
-        w.memory = .init(testing.allocator);
-        w.server = .{ .arena = w.arena.allocator() };
-        try w.m.open(testing.allocator, w.fixed.io(), t0, w.memory.store(), alice);
-        _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0);
-    }
-
-    fn deinit(w: *World) void {
-        w.m.deinit();
-        w.memory.deinit();
-        w.arena.deinit();
-    }
-
-    fn a(w: *World) std.mem.Allocator {
-        return w.arena.allocator();
-    }
-
-    fn person(w: *World, user: []const u8, keys: u8) harness.Person {
-        return .{ .s = &w.server, .user = user, .keys = keys };
-    }
-
-    fn sync(w: *World, changed: []const []const u8, left: []const []const u8) !void {
-        try w.m.receiveSync(w.a(), w.fixed.io(), t0, .{ .devices_changed = changed, .devices_left = left, .next_batch = "s" });
-    }
-
-    fn outgoing(w: *World, now_ms: i64) ![]const @import("request.zig").Request {
-        return w.m.outgoing(w.a(), w.fixed.io(), now_ms);
-    }
-
-    /// The users asked about now, in all waiting requests.
-    fn asked(w: *World, now_ms: i64) ![]const u8 {
-        var out: std.ArrayList(u8) = .empty;
-        for (try w.outgoing(now_ms)) |r| {
-            try testing.expectEqualStrings("/_matrix/client/v3/keys/query", r.target);
-            for (json.object(r.body, "device_keys").?.object.keys()) |u| try out.print(w.a(), "{s} ", .{u});
-        }
-        return out.items;
-    }
-
-    /// Say that `user` changed, and answer what the machine asks then.
-    fn refresh(w: *World, user: []const u8) !machine.Completed {
-        try w.sync(&.{user}, &.{});
-        const r = try w.outgoing(t0);
-        try testing.expectEqual(1, r.len);
-        return w.m.completed(w.a(), w.fixed.io(), t0, &r[0].id, try w.server.query(alice.user, r[0].body));
-    }
-
-    fn trustOwn(w: *World) !void {
-        var t: txn.Txn = undefined;
-        t.begin(&w.m);
-        defer t.end();
-        try users.trustOwnIdentity(&t);
-        try t.commit(.durable);
-    }
-};
+const World = harness.World;
 
 test "users are asked about when they are followed or change, until the server answers" {
     var w: World = undefined;
@@ -114,7 +49,7 @@ test "users are asked about when they are followed or change, until the server a
     try testing.expect(!std.mem.eql(u8, &first.id, &again.id));
     try testing.expectError(error.UnknownRequest, w.m.completed(w.a(), io, t0, &first.id, answer));
     // No answer: the same users in a new request, and a late answer to the old one is refused.
-    try w.m.failed(t0, &again.id);
+    try w.m.failed(&again.id, .retry);
     const third = (try w.outgoing(t0))[0];
     try testing.expectError(error.UnknownRequest, w.m.completed(w.a(), io, t0, &again.id, answer));
     try testing.expectError(error.MalformedResponse, w.m.completed(w.a(), io, t0, &third.id, .null));
@@ -383,15 +318,7 @@ test "matrix-sdk-crypto sees the same devices, identities and violations in the 
         fn both(s: @This(), changed: []const []const u8) !void {
             try s.w.sync(changed, &.{});
             _ = try harness.pump(&s.w.server, &s.w.m, s.w.fixed.io(), t0);
-            _ = try s.peer.call(.{
-                .op = "sync",
-                .m = "sdk",
-                .to_device = Value{ .array = .init(s.w.a()) },
-                .device_lists = .{ .changed = try harness.strings(s.w.a(), changed) },
-                .counts = .{ .signed_curve25519 = 50 },
-                .fallback = Value{ .array = .init(s.w.a()) },
-                .require = "untrusted",
-            });
+            _ = try s.sdk.sync(changed);
             _ = try s.sdk.pump();
             for ([_][]const u8{ alice.user, bob }) |u| try expectAgreement(s.w, s.peer, u);
         }

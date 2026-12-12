@@ -59,6 +59,10 @@ pub const Txn = struct {
     info: AccountRecord.Info,
     next_batch: ?[]const u8 = null,
     committed: bool = false,
+    /// To-device requests made in this step.
+    queued: u16 = 0,
+    /// Our signed device keys, made once.
+    device_keys: ?std.json.Value = null,
 
     /// `t` must not move. `end` it in any case.
     pub fn begin(t: *Txn, m: *Machine) void {
@@ -80,12 +84,23 @@ pub const Txn = struct {
 
     /// The account, to be changed. The machine's own stays as it is.
     pub fn accountMut(t: *Txn) Allocator.Error!*olm.Account {
-        if (t.account) |a| return a;
+        if (t.account == null) t.account = try t.accountCopy();
+        return t.account.?;
+    }
+
+    /// A copy of the account for something that may turn out wrong: either
+    /// `adopt` it or `deinit` it with the machine's `gpa`.
+    pub fn accountCopy(t: *Txn) Allocator.Error!*olm.Account {
         const a = try t.arena().create(olm.Account);
-        a.* = t.m.account;
-        a.one_time_keys = try t.m.account.one_time_keys.clone(t.m.gpa);
-        t.account = a;
+        const now = t.accountNow();
+        a.* = now.*;
+        a.one_time_keys = try now.one_time_keys.clone(t.m.gpa);
         return a;
+    }
+
+    pub fn adopt(t: *Txn, a: *olm.Account) void {
+        if (t.account) |old| old.deinit(t.m.gpa);
+        t.account = a;
     }
 
     pub fn accountNow(t: *const Txn) *const olm.Account {
