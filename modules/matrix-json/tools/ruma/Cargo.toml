@@ -1,0 +1,16 @@
+# Differential oracle for modules/matrix-json: runs ruma (MIT) over the cases of
+# gen_cases.py and writes its verdicts. See README.md.
+[package]
+name = "ruma-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+ruma-common = "=0.21.0"
+ruma-signatures = "=0.23.0"
+serde_json = "1"
+
+[profile.release]
+debug = false
