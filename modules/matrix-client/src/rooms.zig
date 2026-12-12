@@ -266,6 +266,8 @@ pub const Room = struct {
         var m: Member = .{ .membership = std.enums.fromInt(T, try d.byte()) orelse return error.Corrupt };
         const name = try d.optStr();
         const avatar = try d.optStr();
+        // Text from `apply` is valid UTF-8 (it came out of JSON).
+        if (name) |t| if (!std.unicode.utf8ValidateSlice(t)) return error.Corrupt;
         if (r.members.contains(user_id)) return error.Corrupt;
         errdefer r.freeMember(m);
         if (name) |t| {

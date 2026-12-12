@@ -398,3 +398,28 @@ test "a body shorter than its Content-Length is an error, not a download" {
         return error.TestUnexpectedResult;
     } else |_| {}
 }
+
+test "a refusal that was kept from before is not read into an upload that failed for another reason" {
+    var r: Rig = undefined;
+    try r.start(&.{answer("200 OK", "{}")});
+    defer r.stop();
+    r.refusal = .{ .status = 401, .errcode = "M_UNKNOWN_TOKEN" };
+    var src: std.Io.Reader = .fixed("abc");
+    try testing.expectError(error.SourceTooShort, r.c.upload(r.arena.allocator(), null, "text/plain", &src, 10, &r.refusal));
+    const s = (try r.c.session()).?;
+    defer r.c.freeSession(s);
+    try testing.expectEqualStrings("A1", s.access_token);
+}
+
+test "an upload is not redirected" {
+    var r: Rig = undefined;
+    try r.start(&.{
+        "HTTP/1.1 307 Temporary Redirect\r\nConnection: close\r\nLocation: /elsewhere\r\nContent-Length: 0\r\n\r\n",
+        answer("200 OK", "{\"content_uri\":\"mxc://e/x\"}"),
+    });
+    defer r.stop();
+    var src: std.Io.Reader = .fixed("abc");
+    try testing.expectError(error.Refused, r.c.upload(r.arena.allocator(), null, "text/plain", &src, 3, &r.refusal));
+    try testing.expectEqual(307, r.refusal.status);
+    try testing.expectEqual(1, r.loop.served.load(.acquire));
+}

@@ -675,13 +675,12 @@ pub fn wellKnownBase(arena: Allocator, body: []const u8) (Allocator.Error || err
     return std.mem.trimEnd(u8, base, "/");
 }
 
-/// Whether a URL reference starts with `scheme:` (RFC 3986 §4.2: a colon
-/// before any `/`, `?` or `#`, and a scheme before it).
+/// Whether a URL reference opens with a colon before any `/`, `?` or `#`: a
+/// scheme (RFC 3986 §4.2), or text that is no relative reference either (its
+/// first path segment may not hold one). Both are refused unless `http(s)`.
 fn hasScheme(ref: []const u8) bool {
     const colon = std.mem.findAny(u8, ref, ":/?#") orelse return false;
-    if (colon == 0 or ref[colon] != ':' or !std.ascii.isAlphabetic(ref[0])) return false;
-    for (ref[0..colon]) |ch| if (!std.ascii.isAlphanumeric(ch) and ch != '+' and ch != '-' and ch != '.') return false;
-    return true;
+    return ref[colon] == ':';
 }
 
 fn sameOrigin(a: http.Url, b: http.Url) bool {

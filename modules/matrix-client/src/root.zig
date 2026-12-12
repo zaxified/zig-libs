@@ -41,5 +41,6 @@ test {
     _ = @import("snapshot_test.zig");
     _ = @import("sdk_base_test.zig");
     _ = @import("media_test.zig");
+    _ = @import("audit_test.zig");
     _ = @import("homeserver_interop.zig");
 }
