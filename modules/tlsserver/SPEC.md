@@ -613,6 +613,11 @@ RSA, P-384, Ed25519) through `Connection.handshake` in ReleaseFast; the client C
 unburned (they touch no secret; their verifier frames reach deep), so the mTLS cases are probed for needles only
 (`Expect.residue = false`, `src/interop_replay_test.zig`).
 
+The rest of a small record's cost here is cold memory, not computation: with many busy connections each one's state
+has left the core's caches by its next record. Grouping the hot fields, dropping the `config` reads and the division in
+`Outbound.slot` from the data path (tried 2026-12-12, 5 cache lines fewer) did not move qap's user time a request; having
+its scheduler prefetch the next connection's stack did (3.12 -> 2.80 us).
+
 The receive side branches only on framing values (record types, lengths, the handshake header,
 the alert octets). Decrypted application data stays in the caller's buffer; joined handshake
 messages stay in the joiner's buffer until `Inbound.wipe`, which zeroes every octet the joiner
@@ -1017,10 +1022,6 @@ records (the per-record 4 KiB burn).
   user cycles a request, ~150 ns a record against the ~80 ns estimated on warm memory: each connection burns a stack of
   its own, and 4 KiB apiece does not stay in L2. qap turned it off (its engine scrubs the stack at close). For a
   consumer that cannot: the bodies reach 1.2 / 1.4 KiB, so 2 KiB (1.4x, `stackprobe_test.zig` holds it) would halve the cost.
-- **Connection plumbing on small records.** With the burn off the same lane still spends ~0.3 us of user time a request
-  more than qap's former TLS fork (3.0 against 2.7 us; 32 KiB bodies are level). The profile puts it in
-  `Connection.step` / `flushOut` / `emit` / `pull` / `renew` and `Server.writeSlot` (~1,000 cycles, the fork's reader and
-  writer ~750) and in `memcpy`; one 6 s profile a side, so find the cause with a finer one before changing anything.
 
 ## Open
 
