@@ -559,14 +559,14 @@ pub fn harnessRefresh(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
             2 => sf.flipByte(S, src, std.mem.sliceAsBytes(d.y[0..@max(d.yl, 1)])),
             3 => sf.flipByte(S, src, std.mem.sliceAsBytes(d.a[0..@max(d.al, 1)])),
             4 => d.sl = if (src.index(2) == 0) 0 else d.s.len, // a list of the wrong length
-            5 => d.yl = if (src.index(2) == 0) 0 else d.yl + 1,
+            5 => d.yl = if (src.index(2) == 0) 0 else @min(d.yl + 1, d.y.len),
             6 => sl[j].sh = honest_sh[otherParty(S, src, j)], // another sender's share part
             7 => {
                 sl[j].sh = sf.Dec.of(wb.r2[j].share); // the same sender, another session
                 replay = replay or j != i;
             },
             8, 9 => { // the aux part: one flipped leaf of a private copy, or another sender's, or another session's
-                const c = try gpa.create(aux_info.Round2);
+                const c = owned[j] orelse try gpa.create(aux_info.Round2);
                 owned[j] = c;
                 c.* = w.r2[j].aux.*;
                 switch (src.index(3)) {
@@ -699,11 +699,11 @@ pub fn harnessRefresh(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
             5 => uns[j].c = @splat(0xff),
             6 => bcs[j] = honest_bc[otherParty(S, src, j)],
             7, 8, 9 => { // the aux part: a flipped leaf of a copy, another sender's, the one j sent to another recipient
-                const c = try gpa.create(aux_info.Round3);
+                const c = ax_owned[j] orelse try gpa.create(aux_info.Round3);
                 ax_owned[j] = c;
                 c.* = w.aux3[j * n + i];
                 switch (src.index(3)) {
-                    0 => damageAny(S, src, c),
+                    0 => if (src.index(2) == 0) damageAny(S, src, &c.fac_proof) else damageAny(S, src, &c.mod_proof),
                     1 => c.* = w.aux3[otherParty(S, src, j) * n + i],
                     else => {
                         var k = src.index(n);
@@ -714,7 +714,7 @@ pub fn harnessRefresh(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
                 ax_in[j] = c;
             },
             else => { // a damaged own slot, which must be ignored
-                const c = try gpa.create(aux_info.Round3);
+                const c = ax_owned[i] orelse try gpa.create(aux_info.Round3);
                 ax_owned[i] = c;
                 c.* = w.aux3[((i + 1) % n) * n + i];
                 damageAny(S, src, c);
@@ -1386,12 +1386,12 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
         if (dmg_aux) for (0..1 + src.index(2)) |_| {
             const mode = src.index(4);
             const j = if (mode == 3) me else src.index(new_n); // mode 3: the own slot, which must be ignored
-            const c = try gpa.create(aux_info.Round3);
-            if (ax_owned[j]) |old| gpa.destroy(old);
+            const c = ax_owned[j] orelse try gpa.create(aux_info.Round3);
             ax_owned[j] = c;
             c.* = w.aux3[((if (j == me) (me + 1) % new_n else j) * new_n) + me];
             switch (mode) {
-                0, 3 => damageAny(S, src, c),
+                0 => if (src.index(2) == 0) damageAny(S, src, &c.fac_proof) else damageAny(S, src, &c.mod_proof),
+                3 => damageAny(S, src, c),
                 1 => c.* = w.aux3[otherParty(S, src, j) * new_n + me],
                 else => {
                     var k = src.index(new_n);

@@ -438,8 +438,8 @@ pub fn harness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
                 0 => d.sl = if (src.index(2) == 0) 0 else d.s.len,
                 1 => d.yl = switch (src.index(3)) {
                     0 => 0,
-                    1 => d.yl - 1,
-                    else => d.yl + 1,
+                    1 => @max(d.yl, 1) - 1,
+                    else => @min(d.yl + 1, d.y.len),
                 },
                 else => d.al = if (src.index(2) == 0) 0 else d.a.len,
             },
