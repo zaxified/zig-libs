@@ -527,6 +527,17 @@ test "proveDenial: insecure delegation — DS NODATA with NS set, no SOA, no DS"
     try testing.expectEqual(DenialResult.no_data, proveDenial("child.example", 1, .{ .records = &set }));
 }
 
+test "proveDenial: the root is no empty non-terminal of a name below it" {
+    // `z.example` NSEC wraps to `example`: the root name sorts before `example`, so the record covers it, and its next name
+    // is a descendant of the root. The root has no ancestor that could hide it: the ENT rule (a next name below the qname)
+    // must not turn this into NODATA, so the denial stays the plain NXDOMAIN of the cover.
+    var b: [34]u8 = undefined;
+    const set = [_]NsecRecord{
+        .{ .owner = "z.example", .rdata = .{ .next_domain_name = "example", .types = buildTbm(&b, &.{1}) } },
+    };
+    try testing.expect(proveDenial("", 1, .{ .records = &set }) != DenialResult.no_data);
+}
+
 test "proveDenial: empty set and malformed qname fail closed to bogus (no panic)" {
     const empty: NsecSet = .{ .records = &[_]NsecRecord{} };
     try testing.expectEqual(DenialResult.bogus, proveDenial("www.example", 1, empty));

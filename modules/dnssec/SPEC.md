@@ -6,7 +6,7 @@
 
 **Scope:** core — Unbound validator / ldns-verify semantics (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-12 · mutation 2026-12-11 (458/489, 31 eq) · src a2491073ae82594f
+**Audit:** review 2026-09-12 · mutation 2026-12-12 (515/551, 36 eq) · src ec4bd62d3c89c3f9
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (oracle-validate at 1/5 scale), DNSSEC_FUZZ) · ct n/a — public key verification (keyword review, 2026-10-07)
 
@@ -205,6 +205,7 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
   the delta runs after it.
 - **Delta mutation 2026-11-25:** 127 mutants over the files added since 2026-11-17 (`sign.zig`, `rollover.zig`, `walk.zig`, each whole) and the 2026-11-27 `signRrset` burn; 121 killed, 6 equivalent (unreachable or cost-only). The burn mutants are killed by the ReleaseFast stack probe.
 - **Delta mutation 2026-12-11:** 38 mutants over `Tracker.observe` whole after the Unbound-boundary change (d3eb32c0a: strictly-greater add and remove hold-downs, the unsigned-revoked filter, the drop of the `self_signed` test in the revoked branch); 37 killed, 1 hang (index advance skipped), 0 equivalent, 0 open. Both hold-down comparisons are killed in the `>=` and `+1` directions by the exact-boundary assertions, the filter by all five operator variants. No new test was needed.
+- **Delta mutation 2026-12-12:** 62 mutants over everything changed since `ab7f40bea`: `nsec.proveDenial` (type and CNAME checks, the DS-delegation conjuncts, the empty-non-terminal step, the wildcard checks and covers, the verdict arms), `nsec3.proveDenial` (iteration cap both ways, record filters, the same checks, both Opt-Out guards, the closest-encloser loop end), `walk.validateRrset` (every guard, the signer filter and its cap, the signer-less path, the verdict combination) and `walk.climb`. One schemata build, strict verdicts: 57 killed (one by a hang), 5 equivalent, 0 open. The first run left 12 open; new assertions killed seven of them (the root as a would-be empty non-terminal, a cut at the query name itself, a DS query answered without an RRset, a non-cut label followed by a cut, an RRSIG over another type, a signer that is no ancestor, a signer above the anchor) and the five that remain are equivalent: the DS-bitmap term in `nsec` and `nsec3` (a bitmap holding DS already returned bogus for a DS query), `!namesEqual(next, qname)` in the empty-non-terminal step (a cover is strict), the `max_labels` guard (253 bytes hold at most 127 labels) and `labelCount(signer)` in place of `@min(last, labelCount(signer))` (differs only for a DS query signed by the name itself; it costs one more climb, `any_secure` decides the verdict).
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Anchoring

@@ -680,6 +680,48 @@ test "walk: an RRset inside a child zone signed by the parent zone is accepted, 
     try testing.expectEqual(root.ValidationResult.secure, try c.run("up.example.org", 1));
 }
 
+test "walk: names no RRSIG vouches for climb label by label, and meet a cut at the query name itself" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const c = try Chain.init(a);
+    const w = &c.w;
+
+    // `insecure.org A` itself (the cut is the query name, no RRset): the climb includes the query name's own DS.
+    try testing.expectEqual(root.ValidationResult.insecure, try c.run("insecure.org", 1));
+    // A DS query is answered by the parent: its RRset is absent here, so nothing is left to validate (the cut's own DS is
+    // not consulted).
+    try testing.expectEqual(root.ValidationResult.bogus, try c.run("insecure.org", rdata.rr_type.ds));
+
+    // `a.www.example.org`: www is no cut (NODATA for DS, the walk continues), `a.www` is an unsigned delegation.
+    const a_nsec = try nsecRdata(a, "b.www.example.org", &.{ 2, rdata.rr_type.rrsig, rdata.rr_type.nsec });
+    try w.put("a.www.example.org", rdata.rr_type.ds, try oneSet(a, try signedSet(a, "a.www.example.org", rdata.rr_type.nsec, &.{a_nsec}, c.example)));
+    const deep = [_]dns.Record{.{ .name = "a.www.example.org", .ty = .a, .class = .in, .ttl = 300, .data = .{ .a = .{ 192, 0, 2, 3 } } }};
+    try w.put("a.www.example.org", 1, try oneSet(a, .{ .records = try a.dupe(dns.Record, &deep) }));
+    try testing.expectEqual(root.ValidationResult.insecure, try c.run("a.www.example.org", 1));
+
+    // An RRSIG over another type, or by a signer that is no ancestor of the name, names no zone for this RRset: the
+    // unsigned answer at the insecure cut stays insecure (a signer taken from them would make it bogus).
+    const txt = try signedSet(a, "www.insecure.org", 16, &.{"\x01x"}, c.org);
+    const sub_recs = (try w.fetcher().fetch("www.insecure.org", 1))[0].records;
+    var net = c.org;
+    net.name = "net";
+    const foreign = (try signRecords(a, sub_recs, "www.insecure.org", net)).rrsigs[0];
+    try w.put("www.insecure.org", 1, try oneSet(a, .{ .records = sub_recs, .rrsigs = txt.rrsigs }));
+    try testing.expectEqual(root.ValidationResult.insecure, try c.run("www.insecure.org", 1));
+    try w.put("www.insecure.org", 1, try oneSet(a, .{ .records = sub_recs, .rrsigs = &.{foreign} }));
+    try testing.expectEqual(root.ValidationResult.insecure, try c.run("www.insecure.org", 1));
+
+    // Below an anchor that is not the root, a signer above the anchor is no candidate either.
+    var rootz = c.root_zone;
+    rootz.name = "";
+    const above = (try signRecords(a, sub_recs, "www.insecure.org", rootz)).rrsigs[0];
+    try w.put("www.insecure.org", 1, try oneSet(a, .{ .records = sub_recs, .rrsigs = &.{above} }));
+    const org_anchor: chain.TrustAnchor = .{ .dnskey_rdata = c.org.dnskey };
+    const r = try validateRrset(testing.allocator, w.fetcher(), &.{org_anchor}, "www.insecure.org", 1, .{ .now = now, .anchor_zone = "org" });
+    try testing.expectEqual(root.ValidationResult.insecure, r);
+}
+
 test "walk: DNSKEY and DS RRsets as the query" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
