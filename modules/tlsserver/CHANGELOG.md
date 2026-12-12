@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — **Added:** `Config.prioritize_chacha` (default `false`): the server's suite order as with `server_suite_order`, except that a client whose own first suite (GREASE and the signalling values aside) is a ChaCha20-Poly1305 one gets TLS_CHACHA20_POLY1305_SHA256 when the server enables it (OpenSSL `SSL_OP_PRIORITIZE_CHACHA`). The group, the other options and every default are unchanged.
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** test-only vector helpers replaced by `testkit.hex` (a test dependency); same bytes, no change outside tests.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in tlsserver's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 delta mutation run.

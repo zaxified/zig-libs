@@ -135,7 +135,9 @@ those the key can make and the client offers); the suite is the client's first e
 group is the client's first `supported_groups` entry the server enables (with
 `Config.server_order`, suite and group go by the server's lists instead, BoringSSL
 `SSL_OP_CIPHER_SERVER_PREFERENCE`; `Config.server_suite_order` does that for the suite only,
-so the group still follows the client and costs no HelloRetryRequest) — every one of these without a match
+so the group still follows the client and costs no HelloRetryRequest, and
+`Config.prioritize_chacha` does the same but for a client with ChaCha20 in front: *Suite order*
+below) — every one of these without a match
 is `handshake_failure`; compression other than exactly null is `illegal_parameter`; no
 `key_share` is `handshake_failure`, two shares of one group or a share that does not exchange
 (`kex`: wrong length, low order) `illegal_parameter`, no share for the chosen group
@@ -154,6 +156,19 @@ data flows. Early data is taken only with `Config.early_data` (*0-RTT* below); o
 the client sent under a 0-RTT key are skipped (up to 2^14 octets, or `EarlyData.max_size`). Every refusal queues its alert in `pendingOutput` (sealed once the server
 sends protected) and leaves the connection dead (`error.Closed` afterwards); every key and secret
 is wiped at that moment. `close` queues close_notify and keeps reading.
+
+**Suite order** (`Config.prioritize_chacha`, opt-in; OpenSSL `SSL_OP_PRIORITIZE_CHACHA` with
+`SSL_OP_CIPHER_SERVER_PREFERENCE`). The server's order decides, unless the client's own first
+suite is a ChaCha20-Poly1305 one: that client has no AES hardware and gets
+TLS_CHACHA20_POLY1305_SHA256, if it offers that and `cipher_suites` has it (wherever in it).
+The client's first suite is the first that is neither GREASE nor one of the signalling values
+0x00ff and 0x5600; RFC 7905's TLS 1.2 suites (0xcca8–0xccae) count, as in OpenSSL. OpenSSL also
+skips suites it does not know; here an unknown one is the client's preference, since what a
+client puts before ChaCha20 (AEGIS, AES-CCM) is AES-based. Go decides by the same signal from the
+other side (AES-GCM first or not). The choice is made once: after a HelloRetryRequest the
+ServerHello keeps the suite it named, and the second ClientHello must list the same suites in
+the same order. A ticket resumes only under the suite it was issued under, so one from before the
+client changed its order costs a full handshake, its binder unchecked.
 
 **Resumption** (RFC 8446 §2.2, §4.2.11, §4.6.1; rustls 0.23 rules, `Config.tickets`). After
 the client's Finished the server sends `Tickets.count` (2) NewSessionTickets packed into one
@@ -730,7 +745,9 @@ The receive side's refusals are the table under *Wire format*. Record protection
   `--capture` records every octet both ways into `src/interop_vectors.zig`;
   `src/interop_replay_test.zig` drives a server with the same seed through `Connection` over
   OpenSSL's recorded octets and requires the recorded answer byte for byte (and refuses the
-  recording with one octet flipped), in every test lane.
+  recording with one octet flipped), in every test lane. Live only (`live_only`, not captured):
+  `prioritize_chacha` with `s_client -ciphersuites` ChaCha20 first (new session, resumed, resumed
+  after a HelloRetryRequest, and with a SHA-384 ticket it must not resume) and in its own order.
 - **External (foreign implementation):** Go 1.26.8 crypto/tls client (`tools/go_client/main.go`,
   built by the same tool with `GOTOOLCHAIN=local`), twelve more sessions in the same tool and the
   same capture: Go's defaults (X25519MLKEM768, TLS_AES_128_GCM_SHA256), TLS_AES_256_GCM_SHA384

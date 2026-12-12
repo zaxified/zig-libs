@@ -22,7 +22,8 @@
 //!   (`certverify.canSign`: a 1024-bit RSA key has no `rsa_pss_rsae_sha512`;
 //!   `handshake_failure` if none, or no `signature_algorithms` at all);
 //! - **cipher suite** the client's first that the server enables
-//!   (`Config.server_suite_order` or `Config.server_order`: the server's
+//!   (`Config.server_suite_order`, `Config.server_order` or
+//!   `Config.prioritize_chacha`: the server's
 //!   first that the client offers);
 //! - **group** the client's first `supported_groups` entry the server
 //!   enables (`Config.server_order`: the server's first the client
@@ -537,6 +538,16 @@ pub const Config = struct {
     /// still follows the client unless `server_order`, so no needless
     /// HelloRetryRequest. `server_order` implies it.
     server_suite_order: bool = false,
+    /// `server_suite_order`, except that a client whose own first suite is
+    /// a ChaCha20-Poly1305 one gets TLS_CHACHA20_POLY1305_SHA256 (when
+    /// `cipher_suites` has it, wherever in it): such a client has no AES
+    /// hardware, and AES-GCM in software would cost it several times as
+    /// much (OpenSSL `SSL_OP_PRIORITIZE_CHACHA` beside
+    /// `SSL_OP_CIPHER_SERVER_PREFERENCE`; Go and BoringSSL judge the client
+    /// by its order too). Implies `server_suite_order`, so every other
+    /// client gets the server's order; beside `server_order` the group
+    /// still follows `groups`.
+    prioritize_chacha: bool = false,
     /// Seal and open every record under the dead-stack burn
     /// (`burn.record_burn`, 4 KiB of zeroing, ~80 ns per record). It
     /// protects against the AES key schedule and GHASH residue the AEAD
@@ -3210,7 +3221,11 @@ pub const Server = struct {
 
     /// The first suite in the deciding order that both sides enable.
     fn chooseSuite(cfg: *const Config, ch: *const hello.ClientHello) ?record.CipherSuite {
-        if (cfg.server_order or cfg.server_suite_order) {
+        if (cfg.server_order or cfg.server_suite_order or cfg.prioritize_chacha) {
+            const chacha: record.CipherSuite = .chacha20_poly1305_sha256;
+            if (cfg.prioritize_chacha and prefersChacha(ch) and
+                std.mem.indexOfScalar(record.CipherSuite, cfg.cipher_suites, chacha) != null and
+                ch.cipherSuites().contains(@backingInt(chacha))) return chacha;
             // An unknown enabled suite (the enum is open) is never chosen.
             for (cfg.cipher_suites) |c| if (c.hashLen() != null and ch.cipherSuites().contains(@backingInt(c))) return c;
             return null;
@@ -3221,6 +3236,22 @@ pub const Server = struct {
             if (cand.hashLen() != null and std.mem.indexOfScalar(record.CipherSuite, cfg.cipher_suites, cand) != null) return cand;
         }
         return null;
+    }
+
+    /// Whether the client's most preferred suite is a ChaCha20-Poly1305 one,
+    /// of TLS 1.3 or (a client that lists those first) RFC 7905's TLS 1.2
+    /// ones, as OpenSSL judges it. GREASE and the two signalling values
+    /// (RFC 5746, RFC 7507) are no preference. An unknown suite is one:
+    /// OpenSSL skips it, but what precedes ChaCha20 there is AES-based
+    /// (AEGIS, CCM) or tells nothing.
+    fn prefersChacha(ch: *const hello.ClientHello) bool {
+        var cs = ch.cipherSuites();
+        while (cs.next()) |c| switch (c) {
+            0x00ff, 0x5600 => {},
+            0x1303, 0xcca8...0xccae => return true,
+            else => if (!fingerprint.isGrease(c)) return false,
+        };
+        return false;
     }
 
     /// The first group in the deciding order that both sides support.
@@ -4820,6 +4851,190 @@ test "server_suite_order: the suite in the server's order, the group in the clie
         try testing.expectEqual(@as(u16, 0x001d), s.negotiatedGroup().?);
         try testing.expect(!s.usedHelloRetryRequest());
     }
+}
+
+test "prioritize_chacha: ChaCha20 for a client that puts it first, the server's suite order for the others" {
+    const Suite = record.CipherSuite;
+    const aes_first: []const Suite = &.{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 };
+    const no_chacha: []const Suite = &.{ .aes_128_gcm_sha256, .aes_256_gcm_sha384 };
+    const Case = struct { offer: []const u16, enabled: []const Suite = aes_first, want: Suite };
+    const cases = [_]Case{
+        // The client's first suite decides, ChaCha20 or not.
+        .{ .offer = &.{ 0x1303, 0x1302, 0x1301 }, .want = .chacha20_poly1305_sha256 },
+        .{ .offer = &.{ 0x1302, 0x1303, 0x1301 }, .want = .aes_128_gcm_sha256 },
+        .{ .offer = &.{ 0x1302, 0x1303 }, .want = .aes_256_gcm_sha384 },
+        // GREASE and the signalling values say nothing about the client.
+        .{ .offer = &.{ 0x3a3a, 0x00ff, 0x5600, 0x1303, 0x1301 }, .want = .chacha20_poly1305_sha256 },
+        .{ .offer = &.{ 0x3a3a, 0x1301, 0x1303 }, .want = .aes_128_gcm_sha256 },
+        .{ .offer = &.{ 0xfafa, 0x1302, 0x1303 }, .want = .aes_256_gcm_sha384 },
+        // AEGIS (0x1307), AES-CCM (0x1304): AES hardware, served or not.
+        .{ .offer = &.{ 0x1307, 0x1303, 0x1301 }, .want = .aes_128_gcm_sha256 },
+        .{ .offer = &.{ 0x1304, 0x1303, 0x1301 }, .want = .aes_128_gcm_sha256 },
+        // TLS 1.2's ChaCha20 suites first: the same client (RFC 7905).
+        .{ .offer = &.{ 0xcca8, 0xc02f, 0x1301, 0x1303 }, .want = .chacha20_poly1305_sha256 },
+        .{ .offer = &.{ 0xccae, 0x1301, 0x1303 }, .want = .chacha20_poly1305_sha256 },
+        .{ .offer = &.{ 0xcca7, 0x1301, 0x1303 }, .want = .aes_128_gcm_sha256 },
+        .{ .offer = &.{ 0xccaf, 0x1301, 0x1303 }, .want = .aes_128_gcm_sha256 },
+        // No ChaCha20 for TLS 1.3 on one side: the server's order.
+        .{ .offer = &.{ 0xcca8, 0x1302, 0x1301 }, .want = .aes_128_gcm_sha256 },
+        .{ .offer = &.{ 0x1303, 0x1302, 0x1301 }, .enabled = no_chacha, .want = .aes_128_gcm_sha256 },
+    };
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    var out: [32 * 1024]u8 = undefined;
+    for (cases, 0..) |c, i| for ([_]bool{ false, true }) |suite_order| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var prng = std.Random.DefaultPrng.init(1);
+        const cfg: Config = .{
+            .certificate = .{ .fixed = testKey() },
+            .cipher_suites = c.enabled,
+            .groups = &.{ 0x0017, 0x001d },
+            .server_suite_order = suite_order,
+            .prioritize_chacha = true,
+            .random = prng.random(),
+        };
+        var s: Server = undefined;
+        try accept(&s, &cfg, &joiner, &out, .{ .suites = c.offer, .groups = &.{ 0x001d, 0x0017 }, .shares = &.{.{ 0x001d, "" }} });
+        defer s.deinit();
+        try testing.expectEqual(c.want, s.cipherSuite().?);
+        // Only the suite: the group still follows the client.
+        try testing.expectEqual(@as(u16, 0x001d), s.negotiatedGroup().?);
+        try testing.expect(!s.usedHelloRetryRequest());
+    };
+    // Off (the default), `server_suite_order` does not look at the client,
+    // and the client's order alone is the client's order.
+    for ([_]struct { bool, Suite }{ .{ true, .aes_128_gcm_sha256 }, .{ false, .chacha20_poly1305_sha256 } }) |c| {
+        var prng = std.Random.DefaultPrng.init(1);
+        const cfg: Config = .{ .certificate = .{ .fixed = testKey() }, .cipher_suites = aes_first, .server_suite_order = c[0], .random = prng.random() };
+        try testing.expect(!cfg.prioritize_chacha);
+        var s: Server = undefined;
+        try accept(&s, &cfg, &joiner, &out, .{ .suites = &.{ 0x1303, 0x1301 } });
+        defer s.deinit();
+        try testing.expectEqual(c[1], s.cipherSuite().?);
+    }
+}
+
+/// A `Ticketer` with one ticket, `id`: the state of a session under `suite`
+/// (issued at time 0, age_add 0, no client certificate, SNI or ALPN).
+const OneTicket = struct {
+    const id = "one ticket";
+    const nonce = "\x05";
+    suite: record.CipherSuite,
+
+    fn rms(comptime L: usize) [L]u8 {
+        return @splat(0x6d);
+    }
+
+    fn seal(_: *const anyopaque, _: []const u8, _: [12]u8, _: []u8) ?[]u8 {
+        return null;
+    }
+
+    fn open(ctx: *const anyopaque, blob: []const u8, _: i64, out: []u8) ?[]u8 {
+        const t: *const OneTicket = @ptrCast(@alignCast(ctx));
+        if (!std.mem.eql(u8, blob, id)) return null;
+        return switch (t.suite) {
+            .aes_256_gcm_sha384 => t.state(48, out),
+            else => t.state(32, out),
+        };
+    }
+
+    fn state(t: *const OneTicket, comptime L: usize, out: []u8) []u8 {
+        const S = tlsresume.select.SessionState(L);
+        const head = S.wireLen(nonce.len);
+        const st: S = .{ .resumption_master_secret = rms(L), .ticket_nonce = nonce, .issued_at_ms = 0, .ticket_age_add = 0 };
+        _ = st.serialize(out[0..head]) catch unreachable;
+        var buf: [TicketFields.head_max + TicketFields.tail_len]u8 = undefined;
+        const tail = (TicketFields{ .sni = null, .alpn = null, .peer = null, .suite = @backingInt(t.suite) }).writeAround(&buf, TicketFields.head_max);
+        @memcpy(out[head..][0..tail.len], tail);
+        return out[0 .. head + tail.len];
+    }
+
+    fn tickets(t: *const OneTicket) Tickets {
+        return .{ .ticketer = .{ .ctx = t, .seal = seal, .open = open }, .clock = .{ .now_ms = NoTickets.now }, .count = 0 };
+    }
+
+    /// `rec` (a `buildRecord` hello offering `id` alone) with its binder,
+    /// for a SHA-256 ticket, after the messages `before` hashed.
+    fn bind(rec: []u8, before: std.crypto.hash.sha2.Sha256) void {
+        const H = std.crypto.hash.sha2.Sha256;
+        const Hkdf = std.crypto.kdf.hkdf.HkdfSha256;
+        var h = before;
+        h.update(rec[5 .. rec.len - 35]); // less the binders list: u16, u8, 32 octets
+        // With std's HKDF-Expand-Label, not this module's.
+        const expand = std.crypto.tls.hkdfExpandLabel;
+        const psk = expand(Hkdf, rms(32), "resumption", nonce, 32);
+        const early = Hkdf.extract(&@as([32]u8, @splat(0)), &psk);
+        var empty: [32]u8 = undefined;
+        H.hash("", &empty, .{});
+        const key = expand(Hkdf, early, "res binder", &empty, 32);
+        const fin = expand(Hkdf, key, "finished", "", 32);
+        std.crypto.auth.hmac.sha2.HmacSha256.create(rec[rec.len - 32 ..][0..32], &h.finalResult(), &fin);
+    }
+};
+
+test "prioritize_chacha: the HelloRetryRequest's suite holds for the second hello, and a ticket resumes only under it" {
+    const cha: record.CipherSuite = .chacha20_poly1305_sha256;
+    const Case = struct { offer: []const u16, ticket: record.CipherSuite, want: record.CipherSuite, resumed: bool };
+    const cases = [_]Case{
+        .{ .offer = &.{ 0x1303, 0x1302, 0x1301 }, .ticket = cha, .want = cha, .resumed = true },
+        // The same client with AES back in front: the server's order again,
+        // and the ChaCha20 ticket, though of the same hash, is left.
+        .{ .offer = &.{ 0x1302, 0x1303, 0x1301 }, .ticket = cha, .want = .aes_128_gcm_sha256, .resumed = false },
+        // Tickets of AES suites, of this hash and of the other, once
+        // ChaCha20 is chosen: a full handshake, no binder checked.
+        .{ .offer = &.{ 0x1303, 0x1302, 0x1301 }, .ticket = .aes_128_gcm_sha256, .want = cha, .resumed = false },
+        .{ .offer = &.{ 0x1303, 0x1302, 0x1301 }, .ticket = .aes_256_gcm_sha384, .want = cha, .resumed = false },
+    };
+    var joiner: [inbound.Joiner.bufferLen(inbound.default_max_message)]u8 = undefined;
+    var out: [32 * 1024]u8 = undefined;
+    for (cases, 0..) |c, i| for ([_]bool{ false, true }) |hrr| {
+        errdefer std.debug.print("case {d}, retry {}\n", .{ i, hrr });
+        const one: OneTicket = .{ .suite = c.ticket };
+        const tickets = one.tickets();
+        var prng = std.Random.DefaultPrng.init(1);
+        const cfg: Config = .{
+            .certificate = .{ .fixed = testKey() },
+            .cipher_suites = &.{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, cha },
+            .groups = &.{0x0017},
+            .prioritize_chacha = true,
+            .random = prng.random(),
+            .tickets = &tickets,
+        };
+        var s: Server = .init(&cfg, &joiner, &out);
+        defer s.deinit();
+        var h: Hello = .{ .suites = c.offer, .groups = &.{ 0x001d, 0x0017 }, .shares = &.{.{ 0x001d, "" }}, .psk_modes = &.{psk_dhe_ke}, .psk_ids = &.{OneTicket.id} };
+        var th: std.crypto.hash.sha2.Sha256 = .init(.{});
+        if (hrr) {
+            const rec = try buildRecord(testing.allocator, h);
+            defer testing.allocator.free(rec);
+            OneTicket.bind(rec, th);
+            try testing.expect((try s.feed(rec)).event == .need_more);
+            try testing.expectEqual(State.client_hello_retry, s.state);
+            try testing.expectEqual(c.want, s.suite);
+            // RFC 8446 §4.4.1: message_hash, then the HelloRetryRequest —
+            // the suite is the last octets before its compression method.
+            const p = s.pendingOutput();
+            const msg = p[5..][0..std.mem.readInt(u16, p[3..5], .big)];
+            try testing.expectEqual(@backingInt(c.want), std.mem.readInt(u16, msg[4 + 2 + 32 + 1 ..][0..2], .big));
+            var first: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(rec[5..], &first, .{});
+            th.update(&.{ 254, 0, 0, 32 });
+            th.update(&first);
+            th.update(msg);
+            s.discardOutput(p.len);
+        }
+        h.shares = &.{.{ 0x0017, "" }};
+        const rec = try buildRecord(testing.allocator, h);
+        defer testing.allocator.free(rec);
+        OneTicket.bind(rec, th);
+        try testing.expect((try s.feed(rec)).event == .need_more);
+        try testing.expectEqual(State.client_finished, s.state);
+        try testing.expectEqual(c.want, s.cipherSuite().?);
+        try testing.expectEqual(c.resumed, s.isResumed());
+        // The ServerHello's suite, with a HelloRetryRequest the one it named.
+        const sh = s.pendingOutput();
+        const at: usize = if (sh[0] == 20) 6 else 0; // the CCS after the HRR
+        try testing.expectEqual(@backingInt(c.want), std.mem.readInt(u16, sh[at + 5 + 4 + 2 + 32 + 1 ..][0..2], .big));
+    };
 }
 
 test "record_burn: Config reaches both directions' protections, default on" {
