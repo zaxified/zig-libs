@@ -133,6 +133,10 @@ test "Custom256 encode: ill-formed UTF-8 is U+FFFD (unmappable), a cut sequence 
     var p = P.encodeInto("a\xffb", &out, true, .question_mark);
     try testing.expectEqualSlices(u8, "\x81\x6f\x82", out[0..p.written]);
     try testing.expect(p.replaced);
+    // a lone continuation byte (0x80, the first byte past ASCII) is ill-formed too, not U+0080 (which the page maps)
+    p = P.encodeInto("\x80", &out, true, .question_mark);
+    try testing.expectEqualSlices(u8, "\x6f", out[0..p.written]);
+    try testing.expect(p.replaced);
     // fatal: stops before the ill-formed byte and names U+FFFD
     p = P.encodeInto("a\xffb", &out, true, .fatal);
     try testing.expectEqual(@as(@TypeOf(p.status), .unmappable), p.status);

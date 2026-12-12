@@ -6,7 +6,7 @@
 
 **Scope:** parity — WHATWG Encoding Standard, encoding_rs 0.8, Go x/text, Python codecs: every WHATWG encoding (29 single-byte pages + x-user-defined, UTF-8, UTF-16, the seven CJK encodings in `encoding.cjk`, `replacement`), plus UTF-32, DOS CP437/850/852 and the opt-in pages `encoding.pages` (DOS CP855/858/860/862/863/865, EBCDIC 037/1047/1140); labels, BOM sniffing, fatal mode, streaming decoders and encoders, caller-buffer API, unmappable modes, custom pages; deliberately not: statistical encoding detection (R13, later), normalization/IDNA/UTF-7 (R14, other charters) (surveyed 2026-10-20; raised from core)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-05 (1280/1468, 188 eq) · src abcba87aa978f0da
+**Audit:** review 2026-10-04 · mutation 2026-12-13 (1319/1508, 189 eq) · src c85b03fbdb04f859
 
 **Hardening:** fuzz 2026-10-20 (200,000-run budget per harness clean, ENCODING_FUZZ; every page, any cut and output room against the whole-buffer answer, byte-by-byte input against the UTF state machines, `validUtf8` against std) · ct n/a — charset codecs (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: caller-buffer encoder carry fixed (unreachable on a 10–12-byte dst), ASCII scan bounded by the dst room (was quadratic), fatal-mode read past the unmappable code point; delta audit 19/21 + 2 eq)
 
@@ -100,6 +100,7 @@ Limits a consumer relies on: decode output is at most 3 bytes per input byte (pl
   table builders, mask tables and the generated table data are not mutated. No defect found. 50 new tests
   (`mutation_test.zig`, `mutation_cjk_test.zig`); expected values from the WHATWG Standard, the anchored index
   tables and `std.unicode`.
+- **Delta mutation 2026-12-13:** 40 mutants over the five Latin-1 / UTF-16 converters in `root.zig` and the run-time functions of `wide_page.zig` (`Custom256`: `decodeByte`, `encodeCp`, `decodeToUtf8`, `encodeInto`; the comptime table builders are not mutated): 39 killed, 1 equivalent, 0 open. One new assertion: a lone `0x80` is ill-formed UTF-8 and encodes as the page's `?`, not as U+0080 (the first pass left `b0 < 0x80` to `<=` open). The equivalent: `cp > 0xFFFF` to `>=`, since U+FFFF is the table sentinel and no page maps it.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
