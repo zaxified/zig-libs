@@ -6,7 +6,7 @@
 
 **Scope:** core — RFC 8613 MTI suite; libOSCORE, aiocoap (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-11-17 (274/292, 18 eq) · src 02201765b462de69
+**Audit:** review 2026-09-11 · mutation 2026-12-13 (311/331, 20 eq) · src cc072604f6b45a9b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OSCORE_FUZZ; exchange at 1/2 of it) · ct 2026-09-08 (ctgrind)
 
@@ -401,6 +401,7 @@ material.
   survivor.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
+- **Delta mutation 2026-12-13** (`protect` and `unprotect` whole, after the move to `aesccm`; 39 mutants, ReleaseSafe schemata): 37 killed, 2 equivalent, 0 open; no new test was needed. Every guard (both ceilings and both off-by-one directions, the sequence-number check, the nonce source, the replay check and its two operands, the sub-tag length, the key and AAD arguments of both calls, the sequence increment, the option fields) is killed by the vectors and the beyond-Appendix-C tests. The equivalents: the explicit `piv > max_partial_iv` check, which `computeNonce` repeats and the next arm maps to the same `SequenceNumberExhausted`, and that arm itself, which is unreachable after the check.
 
 ## What is deliberately not done
 
