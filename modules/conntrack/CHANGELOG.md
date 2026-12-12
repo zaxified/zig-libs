@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-12** — Additive: expectation writes. `Socket.createExpect(family, ExpectSpec)`, `.deleteExpect(family, ExpectKey)`, `.flushExpect(family)`; `ext.buildExpectNew`/`buildExpectDelete`/`buildExpectFlush`, `ExpectSpec`/`ExpectKey`/`ExpectNat`, `CTA_EXPECT_NAT`, `EXPECT_FLAG`; `Expect.nat` is now decoded (new field, defaulted). `BuildError` gains `InvalidName` (a helper or function name that is empty, over 15 bytes for a helper, or has a NUL): a `switch` over `BuildError` without `else` needs a new prong. Builders refuse a header family that is not v4/v6, a tuple whose addresses are of another family, ICMP/ICMPv6 on the wrong family and a tuple missing its protocol's fields. Checked against the frames ti-mo/conntrack and florianl/go-conntrack send (byte-identical / attribute-identical) and against a live kernel in `unshare -rn`.
 
 - **2026-11-19** — Additive: `FlowQuery.max_flows` also bounds `Socket.dumpEachWith`: after that many delivered flows the next is not visited, the dump is read to its DONE and `error.TooManyMessages` returned (socket usable). Null (default) and `dumpEach` are unchanged.
 - **2026-11-03** — Grade 2. Performance line in the card's format; `check-uapi` now also checks `src/ext.zig` (143 constants matched, 0 mismatches).
