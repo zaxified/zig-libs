@@ -184,6 +184,8 @@ pub const attachCgroupAuto = attach.attachCgroupAuto;
 pub const detachCgroup = attach.detachCgroup;
 
 pub const bpflink = @import("bpflink.zig");
+/// `bpf_iter` programs: attach, `BPF_ITER_CREATE`, read — see `iter.zig`.
+pub const iter = @import("iter.zig");
 /// A `bpf(BPF_LINK_CREATE)` link — see `bpflink.zig`.
 pub const BpfLinkHandle = bpflink.LinkHandle;
 pub const BpfLinkType = bpflink.LinkType;

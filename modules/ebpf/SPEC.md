@@ -41,8 +41,8 @@ programs need no clang at all; every malformed-object path is a typed error. **W
 behind:** everything libbpf's loader does is implemented, but little of the privileged half (creating maps and
 loading programs with sub-programs, externs, map-in-map, struct_ops, a downgraded BTF) has run against a live kernel in
 this repository's own tests (no `CAP_BPF` on the development machine): the structural checks (attrs, instruction streams,
-value layouts, BTF rewrites) are golden-tested, the syscalls are not. iterators and the libbpf-only convenience API
-(`bpf_object__*` accessors, `bpf_program__attach` by section) are not provided.
+value layouts, BTF rewrites) are golden-tested, the syscalls are not. The libbpf-only convenience API
+(`bpf_object__*` accessors, `bpf_program__attach` by section) is not provided; `bpf_iter` attach, create and read exist but have not run on a kernel here (*bpf_iter*).
 
 ## Threat model / what can go wrong
 
@@ -587,6 +587,14 @@ has 1060 `btf_trace_*` **typedefs** and zero `btf_trace_*` funcs):
 | LSM | `FUNC` | `bpf_lsm_<hook>` |
 | iter | `FUNC` | `bpf_iter_<name>` |
 
+## `bpf_iter` (`src/iter.zig`)
+
+`attachIter(prog_fd, target)` → `BPF_LINK_CREATE { prog_fd, target_fd = 0, attach_type = BPF_TRACE_ITER, flags = 0, iter_info, iter_info_len }`; `iter.create(link)` → `BPF_ITER_CREATE { link_fd, flags = 0 }`; `Iter.read` / `readAll`. `Target` has one variant per parameter of `union bpf_iter_link_info` (`map.map_fd`; `cgroup.order` + at most one of `cgroup_fd` / `cgroup_id`; `task.tid` / `pid` / `pid_fd`) and `.none` for an iterator without one (`iter_info = NULL`, length 0); an fd below zero is `error.InvalidTarget` (it would otherwise become a huge `u32` that names some other fd). The union is always sent whole (16 bytes), as libbpf and cilium do for the targets that take one. The program itself loads through `tracing.loadTracing(.iter, "<target>", …)`, which already knew `bpf_iter_<name>`. Pinning is `bpfsys.objPin` on the link fd, and reading the pinned path runs the walk, as `bpftool iter pin` does.
+
+- *Checked against.* `<linux/bpf.h>` of Linux 7.0: the offsets and sizes of `link_create.iter_info` (16) / `iter_info_len` (24) / `target_fd` (4) / `flags` (12), `iter_create`, `union bpf_iter_link_info` (size 16, members at 0 / 0,4,8 / 0,4,8) and the enum values (`BPF_TRACE_ITER` 28, `BPF_ITER_CREATE` 33, the six `bpf_cgroup_iter_order` values) from `tools/uapi_layout.c` compiled with gcc. libbpf 1.6.3 (`libbpf.so.1`, installed here; BSD-2-Clause OR LGPL-2.1, used as a black box) driven through `ctypes` with `bpf_link_create(…, BPF_TRACE_ITER, opts)` and `bpf_iter_create`, read with `strace -f -e trace=bpf -x`: `target_fd = 0`, `flags = 0`, `iter_info` a pointer and `iter_info_len` the caller's value, and `iter_create = { link_fd, flags = 0 }` with attr size 8. libbpf's link-create layer forwards whatever `iter_info` it is given, so this confirms *where* the fields go, not what a given target wants inside the union. The syscalls failed there too (`EINVAL`: no capability), which is why the strace shows arguments only.
+- *Not run.* Loading an `iter/*` program needs `CAP_BPF` and `CAP_PERFMON`, and the development machine's user has neither, so **no iterator was attached, created or read against a kernel here**; neither was cilium/ebpf's `link.AttachIter` compared (it is not in the offline module cache), and `bpftool iter pin` cannot get past `BPF_PROG_LOAD`. The `LIVE:` test in `iter.zig` (load `iter/task` doing nothing, attach, check the link type, create, read to end) is compiled and skips; run it with `scripts/vm/run.sh ebpf debian`. Not asserted: how the kernel treats `BPF_CGROUP_ITER_ORDER_UNSPEC`, and whether it refuses more than one of `tid` / `pid` / `pid_fd`; the API makes the second unrepresentable and leaves the first to the caller.
+- *Not offered.* `bpf_iter_link_info` for the iterators that take a *program* or a *task type* hint in newer kernels, beyond the three families the header declares; BPF open-coded iterators in programs (`bpf_iter_num_*` kfuncs) are program-side and need no userspace support.
+
 ## CO-RE: what is implemented, and what is not
 
 Implemented and tested against genuine `clang -target bpf -O2 -g` output
@@ -1122,9 +1130,9 @@ guards, and bitfield-of-array members clang never emits. The privileged lane (th
   vmlinux BTF only (`error.StructOpsTypeNotFound` otherwise); `LINUX_HAS_BPF_COOKIE` / `LINUX_HAS_SYSCALL_WRAPPER` need a
   feature probe per kernel and are strong-`ExternNotFound`; a non-zero BTF `map_extra` is `UnknownMapMember` (the `__ulong`
   encoding is a 64-bit element count that this parser does not read).
-- **Iterators and a `bpf_object__*`-style convenience API.** `bpf_iter` programs have no consumer; libbpf's
+- **A `bpf_object__*`-style convenience API.** libbpf's
   `bpf_program__attach(section)` auto-attach is not offered because attaching is explicit in this module (`attach.zig`,
-  `bpflink.zig`).
+  `bpflink.zig`, `iter.zig`).
 - **A fourth *program* builder**: the builder surface is exactly `kprobe-counter` / `xdp-filter` / `ringbuf-emit`;
   tc/classifier programs remain additive rather than a redesign. The live perf-buffer test's `bpf_perf_event_output`
   producer is test-local for the same reason: a public builder would need its own clang-derived golden vector.

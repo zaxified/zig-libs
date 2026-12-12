@@ -15,5 +15,12 @@ int main(void){
  P(union bpf_attr, link_create.tcx.relative_fd); P(union bpf_attr, link_create.tcx.expected_revision);
  P(union bpf_attr, link_create.netkit.relative_fd);P(union bpf_attr, link_create.netkit.expected_revision);
  P(union bpf_attr, link_create.flags);
+ P(union bpf_attr, link_create.iter_info); P(union bpf_attr, link_create.iter_info_len); P(union bpf_attr, link_create.target_fd);
+ P(union bpf_attr, iter_create.link_fd); P(union bpf_attr, iter_create.flags);
+ printf("bpf_iter_link_info size %zu\n", sizeof(union bpf_iter_link_info));
+ P(union bpf_iter_link_info, map.map_fd); P(union bpf_iter_link_info, cgroup.order); P(union bpf_iter_link_info, cgroup.cgroup_fd); P(union bpf_iter_link_info, cgroup.cgroup_id);
+ P(union bpf_iter_link_info, task.tid); P(union bpf_iter_link_info, task.pid); P(union bpf_iter_link_info, task.pid_fd);
+ printf("BPF_TRACE_ITER %d BPF_LINK_CREATE %d BPF_ITER_CREATE %d\n", BPF_TRACE_ITER, BPF_LINK_CREATE, BPF_ITER_CREATE);
+ printf("cgroup order %d %d %d %d %d %d\n", BPF_CGROUP_ITER_ORDER_UNSPEC, BPF_CGROUP_ITER_SELF_ONLY, BPF_CGROUP_ITER_DESCENDANTS_PRE, BPF_CGROUP_ITER_DESCENDANTS_POST, BPF_CGROUP_ITER_ANCESTORS_UP, BPF_CGROUP_ITER_CHILDREN);
  printf("prog_info btf_id ok\n");
  return 0;}
