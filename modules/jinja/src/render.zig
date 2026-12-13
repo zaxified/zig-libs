@@ -146,6 +146,7 @@ const RecursiveLoop = struct {
     keep_context: bool,
     ae: bool,
     self_ns: ?*value.Namespace,
+    caller: ?Value,
 };
 
 /// A macro with no parameters and no body of its own — the shape `self.x()`
@@ -887,6 +888,7 @@ const Renderer = struct {
                 .keep_context = !self.in_module,
                 .ae = self.ae,
                 .self_ns = self.self_ns,
+                .caller = self.caller,
             };
             loop.rec = rec;
         }
@@ -918,15 +920,18 @@ const Renderer = struct {
         const saved_ctx = self.context;
         const saved_ae = self.ae;
         const saved_self = self.self_ns;
+        const saved_caller = self.caller;
         if (!rec_def.keep_context) self.context = .{ .map = .{ .pairs = &.{} } };
         self.ae = rec_def.ae;
         self.self_ns = rec_def.self_ns;
+        self.caller = rec_def.caller;
         const saved_frames = self.swapFrames(frames);
         defer {
             _ = self.swapFrames(saved_frames);
             self.context = saved_ctx;
             self.ae = saved_ae;
             self.self_ns = saved_self;
+            self.caller = saved_caller;
         }
 
         var aw: std.Io.Writer.Allocating = .init(self.arena);

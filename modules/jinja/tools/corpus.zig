@@ -1252,6 +1252,7 @@ pub const cases = [_]Case{
     .{ .name = "loop_value_inner_name_not_visible", .template = "{% for a in [1] recursive %}{% set outer = loop %}<{{ a }}{{ b }}{% for b in [7] %}{% if a == 1 %}{{ outer([2]) }}{% endif %}{% endfor %}>{% endfor %}" },
     .{ .name = "loop_value_through_imported_macro", .template = "{% from 'mac' import m %}{% for b in [9] %}{% for a in [1] recursive %}<{{ b }}{{ a }}{% if a == 1 %}{{ m(loop) }}{% endif %}>{% endfor %}{% endfor %}", .templates = &.{.{ .name = "mac", .source = "{% macro m(l) %}{{ l([2]) }}{% endmacro %}" }} },
     .{ .name = "loop_value_after_its_loop_ended", .template = "{% set ns = namespace(l=none) %}{% for a in [1] recursive %}{% set ns.l = loop %}<{{ a }}>{% endfor %}|{{ ns.l([5]) }}" },
+    .{ .name = "loop_value_keeps_its_caller", .template = "{% macro m(l) %}{{ l([2]) }}{% endmacro %}{% macro o() %}{% for a in [1] recursive %}<{{ a }}{{ caller() }}{% if a == 1 %}{{ m(loop) }}{% endif %}>{% endfor %}{% endmacro %}{% call o() %}C{% endcall %}" },
     .{ .name = "host_sort_error", .template = "{{ [h_ident, h_echo]|sort }}", .expect_error = true, .host = true },
     .{ .name = "host_groupby_error", .template = "{{ [h_ident, h_echo]|groupby('x') }}", .expect_error = true, .host = true },
     .{ .name = "host_length_error", .template = "{{ h_echo|length }}", .expect_error = true, .host = true },
