@@ -901,18 +901,21 @@ const Renderer = struct {
         defer self.call_depth -= 1;
 
         const items = try value.iterate(self.arena, args.pos[0]);
+        // Everything that can fail with `try` comes BEFORE `self.out` points at
+        // the stack sink below: a host function may catch this error (`Ctx.call`)
+        // and the render goes on, so `out` must never be left dangling.
+        try self.pushFrame();
+        defer self.pop();
 
         var aw: std.Io.Writer.Allocating = .init(self.arena);
         var sink: Counting = .{ .inner = &aw.writer, .limit = self.out.limit, .written = self.out.written };
         const saved_out = self.out;
         self.out = &sink;
 
-        try self.pushFrame();
         const result = if (items.len == 0)
             self.renderNodes(rec.def.empty)
         else
             self.runLoop(rec.def, items, rec.depth + 1);
-        self.pop();
 
         self.out = saved_out;
         self.out.written = sink.written;
@@ -1073,7 +1076,9 @@ const Renderer = struct {
                 const fn_ptr = self.lookup.test_fn(self.lookup.ctx, t.name) orelse
                     return self.fail(t.line, "unknown test '{s}'", .{t.name}, error.UnknownFilter);
                 var ctx = self.filterCtx();
+                const mark = self.diagMark();
                 const res = fn_ptr(&ctx, input, args) catch |err| return self.opError(t.line, err);
+                self.diagRestore(mark);
                 return .{ .boolean = if (t.negated) !res else res };
             },
             .call => |c| return self.evalCall(c),
@@ -1103,6 +1108,21 @@ const Renderer = struct {
             .getattr => |g| if (std.mem.eql(u8, g.name, "super")) (superDepth(g.obj) orelse return null) + 1 else null,
             else => null,
         };
+    }
+
+    /// The diagnostic is empty while a render runs normally and holds the FIRST
+    /// failure once one is travelling up. Host code (a function, a filter, a test)
+    /// may catch an error from `Ctx.call` and succeed; then the failure it
+    /// caught is not the render's, so the state from before the call comes back.
+    const DiagMark = struct { len: usize, line: usize };
+
+    fn diagMark(self: *const Renderer) DiagMark {
+        return .{ .len = self.diag.len, .line = self.diag.line };
+    }
+
+    fn diagRestore(self: *Renderer, m: DiagMark) void {
+        self.diag.len = m.len;
+        self.diag.line = m.line;
     }
 
     fn opError(self: *Renderer, line: usize, err: Error) Error {
@@ -1176,17 +1196,23 @@ const Renderer = struct {
         const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
         const fn_ptr = self.lookup.test_fn(self.lookup.ctx, name) orelse return error.BadArgument;
         var sub = self.filterCtx();
-        return fn_ptr(&sub, input, args);
+        const mark = self.diagMark();
+        const res = try fn_ptr(&sub, input, args);
+        self.diagRestore(mark);
+        return res;
     }
 
     fn applyFilter(self: *Renderer, name: []const u8, input: Value, args: filters.Args, line: usize) Error!Value {
         const fn_ptr = self.lookup.filter(self.lookup.ctx, name) orelse
             return self.fail(line, "unknown filter '{s}'", .{name}, error.UnknownFilter);
         var ctx = self.filterCtx();
-        return fn_ptr(&ctx, input, args) catch |err| {
+        const mark = self.diagMark();
+        const res = fn_ptr(&ctx, input, args) catch |err| {
             if (self.diag.len == 0) self.diag.set(line, "filter '{s}': {s}", .{ name, @errorName(err) });
             return err;
         };
+        self.diagRestore(mark);
+        return res;
     }
 
     fn evalCall(self: *Renderer, c: anytype) Error!Value {
@@ -1235,6 +1261,7 @@ const Renderer = struct {
             .macro => |m| return self.callMacro(m, args, line),
             .function => |f| return self.callFunction(f, args, line),
             .gadget => |g| return self.callGadget(g, args, line),
+            .loop => return self.recurseLoop(args, line),
             else => return self.fail(line, "'{s}' object is not callable", .{callee.typeName()}, error.NotCallable),
         }
     }
@@ -1267,7 +1294,8 @@ const Renderer = struct {
 
         self.host_msg_len = 0;
         var ctx = self.filterCtx();
-        return f.func(f.user, &ctx, args) catch |err| {
+        const mark = self.diagMark();
+        const res = f.func(f.user, &ctx, args) catch |err| {
             if (self.diag.len == 0) {
                 if (self.host_msg_len != 0)
                     self.diag.set(line, "function '{s}': {s}", .{ f.name, self.host_msg[0..self.host_msg_len] })
@@ -1276,6 +1304,8 @@ const Renderer = struct {
             }
             return err;
         };
+        self.diagRestore(mark);
+        return res;
     }
 
     fn callValueThunk(ctx: *filters.Ctx, callee: Value, args: filters.Args) filters.Error!Value {

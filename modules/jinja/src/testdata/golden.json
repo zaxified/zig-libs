@@ -1,5 +1,5 @@
 {
- "captured": "2026-12-13T01:42:49Z",
+ "captured": "2026-12-13T01:49:25Z",
  "cases": [
   {
    "autoescape": false,
@@ -8900,6 +8900,85 @@
    "trim_blocks": false
   },
   {
+   "autoescape": true,
+   "context": "{}",
+   "expect_error": false,
+   "host": true,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "host_try_nested_everything",
+   "out": "<Acaught[caught]|(caught(caught7)(caught8)1&)(caught(caught7)(caught8)1&);(caught(caught7)(caught8)2&)(caught(caught7)(caught8)2&);after &lt;b&gt;>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'base' %}{% block a %}{{ super() }}[{{ h_try(bad) }}]{% endblock %}",
+   "templates": {
+    "base": "{% macro bad() %}{{ 1 // 0 }}{% endmacro %}<{% block a %}A{{ h_try(bad) }}{% endblock %}|{% for i in [1, 2] %}{% call h_twice() %}({{ h_try(bad) }}{% include 'inc' %}{{ i }}&){% endcall %};{% endfor %}after {{ '<b>' }}>",
+    "inc": "{% for j in [7, 8] %}{% macro m() %}{{ 1 // 0 }}{% endmacro %}({{ h_try(m) }}{{ j }}){% endfor %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": true,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "host_try_too_deep_then_normal",
+   "out": "caughtcaught|OK|5",
+   "status": "ok",
+   "strict": false,
+   "template": "{% macro r(n) %}{{ r(n + 1) }}{% endmacro %}{% macro ok() %}OK{% endmacro %}{{ h_try(r, 0) }}{{ h_try(r, 0) }}|{{ ok() }}|{{ h_ident(5) }}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": true,
+   "host": true,
+   "keep_trailing_newline": false,
+   "kind": "ValueError",
+   "lstrip_blocks": false,
+   "msg": "boom",
+   "name": "host_try_then_later_failure",
+   "status": "error",
+   "strict": false,
+   "template": "{% macro bad() %}{{ 1 // 0 }}{% endmacro %}{{ h_try(bad) }}\n\n{{ h_fail(1) }}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": true,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "host_try_loop_call",
+   "out": "<1<3><4>><2>after|caught",
+   "status": "ok",
+   "strict": false,
+   "template": "{% for x in [1, 2] recursive %}<{{ x }}{% if x < 2 %}{{ h_try(loop, [3, 4]) }}{% endif %}>{% endfor %}after|{% for x in [1] recursive %}{{ h_try(loop, 5) }}{% endfor %}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": true,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "host_loop_is_callable_value",
+   "out": "TrueTrue2",
+   "status": "ok",
+   "strict": false,
+   "template": "{% for x in [1] recursive %}{{ loop is callable }}{{ h_call(loop, [2]) if x == 1 else x }}{% endfor %}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
    "autoescape": false,
    "context": "{}",
    "expect_error": true,
@@ -9035,7 +9114,7 @@
    "keep_trailing_newline": false,
    "kind": "TemplateRuntimeError",
    "lstrip_blocks": false,
-   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x709c179005c0>.",
+   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x7b03106edf30>.",
    "name": "host_map_name_error",
    "status": "error",
    "strict": false,

@@ -89,6 +89,14 @@ pub const Ctx = struct {
     /// the same slot of `max_call_depth` and the same count of `max_host_calls`
     /// as a call written in the template, so recursion through here ends in
     /// `error.TooDeep`. A value is valid only for the render that produced it.
+    ///
+    /// The caller may CATCH the error and carry on; the render then goes on
+    /// too. What holds afterwards: the renderer's own state (output sink,
+    /// scopes, depth and call counters) is as before the call; the diagnostic
+    /// is as before the call once the function, filter or test returns
+    /// successfully; the render budget stays spent (`max_render_bytes` and
+    /// `max_host_calls` are never refunded), so a catch can delay a limit but
+    /// not escape it.
     pub fn call(self: *Ctx, callee: Value, args: Args) Error!Value {
         return self.callValue(self, callee, args);
     }

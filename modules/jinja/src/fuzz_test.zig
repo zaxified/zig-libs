@@ -754,6 +754,7 @@ const template_seeds = [_][]const u8{
     seedPair("{{ h_sum(*range(100000)) }}{{ hf(1, 2, k=3) }}", ""), // a huge argument list, a function from the context
     seedPair("{% macro m(n) %}{{ h_call(m, n + 1) }}{% endmacro %}{{ m(0) }}", ""), // recursion through a host function
     seedPair("{% call h_twice() %}{{ h_fail(s) }}{% endcall %}{{ h_ident() }}", "x"), // failures inside a call block, wrong arity
+    seedPair("{% macro m(n) %}{{ h_try(m, n + 1) }}{% endmacro %}{{ h_try(m, 0) }}{{ h_try(loop, 3) }}", ""), // errors caught by a host function: recursion to TooDeep, a non-callable
     seedPair("{{ 1 + }}", ""), // an unterminated expression
     seedPair("{% wat %}", ""), // an unknown tag
     seedPair("{{ s|nosuchfilter }}", "x"), // an unknown filter is a compile error
@@ -876,11 +877,12 @@ test "corpus: every template seed reaches the compiler, and what it rendered is 
     // the pinned number is octets: an acceptance count was already 36 of 36
     // while the harness compiled nothing at all.
     // 36 / 10 / 30 / 27 / 1004463 after; 2026-12-13 three host-function seeds: 39 / 11 / 33 / 28 / 1004474
-    // (the huge-argument seed adds `4999950000` + `3`; the recursion and the failing call block are refused).
+    // (the huge-argument seed adds `4999950000` + `3`; the recursion and the failing call block are refused);
+    // a fourth, with every error caught by `h_try`: 40 / 11 / 34 / 29 / 1004486 (`caughtcaught`).
     try std.testing.expectEqual(@as(usize, 11), data_nonempty);
-    try std.testing.expectEqual(@as(usize, 33), compiled);
-    try std.testing.expectEqual(@as(usize, 28), rendered);
-    try std.testing.expectEqual(@as(usize, 1_004_474), out_octets);
+    try std.testing.expectEqual(@as(usize, 34), compiled);
+    try std.testing.expectEqual(@as(usize, 29), rendered);
+    try std.testing.expectEqual(@as(usize, 1_004_486), out_octets);
 }
 
 test "corpus: every whitespace seed reaches the compiler, and what it rendered is pinned" {

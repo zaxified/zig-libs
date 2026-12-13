@@ -89,6 +89,8 @@ pub fn registerHost(env: *jinja.Environment) !void {
     try env.addFunction("h_ident", hIdent, null);
     try env.addFunction("h_call", hCall, null);
     try env.addFunction("h_twice", hTwice, null);
+    try env.addFunction("h_try", hTry, null);
+    try env.addFunction("h_try_name", hTryName, null);
     try env.addFunction("lipsum", hConst, null);
 }
 
@@ -154,6 +156,22 @@ fn hTwice(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
     if (a != .string or b != .string) return error.BadArgument;
     const joined = std.mem.concat(ctx.arena, u8, &.{ a.string.bytes, b.string.bytes }) catch return error.OutOfMemory;
     return .{ .string = .{ .bytes = joined, .safe = a.string.safe and b.string.safe } };
+}
+
+/// `h_try(f, *a)`: `f(*a)`, or "caught" when it fails with anything. The render
+/// goes on after a caught failure; Python twin: `except Exception`.
+fn hTry(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    if (args.pos.len == 0 or args.kw.len != 0) return error.BadArgument;
+    return ctx.call(args.pos[0], .{ .pos = args.pos[1..] }) catch return Value.str("caught");
+}
+
+/// As `h_try`, naming the error ("caught:OutOfMemory"); no Python twin.
+fn hTryName(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    if (args.pos.len == 0 or args.kw.len != 0) return error.BadArgument;
+    return ctx.call(args.pos[0], .{ .pos = args.pos[1..] }) catch |e|
+        return Value.str(std.mem.concat(ctx.arena, u8, &.{ "caught:", @errorName(e) }) catch return error.OutOfMemory);
 }
 
 fn hConst(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {

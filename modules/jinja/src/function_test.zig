@@ -464,3 +464,217 @@ test "an error that passes through Ctx.call keeps its kind" {
     try conform.registerHost(&env);
     try testing.expectError(error.BadArgument, render(gpa, &env, "{{ h_call(h_ident) }}", none_ctx, null));
 }
+
+// ── a host function that catches the error of what it calls ─────────────────
+
+test "after a caught error the diagnostic is as before; a later failure carries its own reason and line" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try conform.registerHost(&env);
+    try env.addFilter("failfilter", failFilter);
+    try env.addTest("failtest", failTest);
+    const bad = "{% macro bad() %}{{ 1 // 0 }}{% endmacro %}";
+    var diag: jinja.Diagnostic = .{};
+    try testing.expectError(error.HostFailed, render(gpa, &env, bad ++ "{{ h_try(bad) }}\n\n{{ h_fail(1) }}", none_ctx, &diag));
+    try testing.expectEqualStrings("function 'h_fail': boom 1", diag.message());
+    try testing.expectEqual(@as(usize, 3), diag.line);
+    // The same through a filter and through a test that fail afterwards.
+    try testing.expectError(error.BadArgument, render(gpa, &env, bad ++ "{{ h_try(bad) }}\n{{ 1|failfilter }}", none_ctx, &diag));
+    try testing.expectEqualStrings("filter 'failfilter': BadArgument", diag.message());
+    try testing.expectEqual(@as(usize, 2), diag.line);
+    try testing.expectError(error.BadArgument, render(gpa, &env, bad ++ "{{ h_try(bad) }}\n\n{{ 1 is failtest }}", none_ctx, &diag));
+    try testing.expectEqual(@as(usize, 3), diag.line);
+    // Nothing is left in the diagnostic when everything that failed was caught.
+    const out = try render(gpa, &env, bad ++ "{{ h_try(bad) }}{{ h_try_name(bad) }}", none_ctx, &diag);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("caughtcaught:DivisionByZero", out);
+    try testing.expectEqual(@as(usize, 0), diag.len);
+    try testing.expectEqual(@as(usize, 0), diag.line);
+}
+
+fn failFilter(ctx: *Ctx, input: Value, args: Args) Error!Value {
+    _ = ctx;
+    _ = input;
+    _ = args;
+    return error.BadArgument;
+}
+
+fn failTest(ctx: *Ctx, input: Value, args: Args) Error!bool {
+    _ = ctx;
+    _ = input;
+    _ = args;
+    return error.BadArgument;
+}
+
+fn tryFilter(ctx: *Ctx, input: Value, args: Args) Error!Value {
+    _ = args;
+    return ctx.call(input, .{}) catch Value.str("caught");
+}
+
+test "a filter that catches the error of what it calls leaves the diagnostic alone, and a later failure is its own" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try conform.registerHost(&env);
+    try env.addFilter("tryit", tryFilter);
+    var diag: jinja.Diagnostic = .{};
+    try testing.expectError(error.HostFailed, render(gpa, &env, "{% macro bad() %}{{ 1 // 0 }}{% endmacro %}{{ bad|tryit }}\n{{ h_fail(2) }}", none_ctx, &diag));
+    try testing.expectEqualStrings("function 'h_fail': boom 1", diag.message());
+    try testing.expectEqual(@as(usize, 2), diag.line);
+}
+
+test "a caught TooDeep gives the depth back: a normal call works right after, any number of times" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{ .max_call_depth = 6 });
+    defer env.deinit();
+    try conform.registerHost(&env);
+    const out = try render(gpa, &env, "{% macro r(n) %}{{ r(n + 1) }}{% endmacro %}{% macro ok(n) %}{% if n > 0 %}{{ ok(n - 1) }}{% endif %}k{% endmacro %}{{ h_try_name(r, 0) }}|{{ ok(5) }}|{{ h_try_name(r, 0) }}|{{ h_call(ok, 4) }}", none_ctx, null);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("caught:TooDeep|kkkkkk|caught:TooDeep|kkkkk", out);
+    // And through host functions only: recursion that is caught at the top.
+    var env2 = try jinja.Environment.init(gpa, .{ .max_call_depth = 5 });
+    defer env2.deinit();
+    try env2.addFunction("rec", recFn, null);
+    try conform.registerHost(&env2);
+    rec_depth = 0;
+    const out2 = try render(gpa, &env2, "{{ h_try_name(rec) }}{{ h_try_name(rec) }}", none_ctx, null);
+    defer gpa.free(out2);
+    try testing.expectEqualStrings("caught:TooDeepcaught:TooDeep", out2);
+    try testing.expectEqual(@as(usize, 0), rec_depth);
+}
+
+test "a caught budget error: the next call still works, the budget stays spent" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{ .max_render_bytes = 1 << 20, .max_host_calls = 5 });
+    defer env.deinit();
+    try conform.registerHost(&env);
+    try env.addFunction("big", bigFn, null);
+    const out = try render(gpa, &env, "{{ h_try_name(big) }}|{{ h_ident(1) }}", none_ctx, null);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("caught:OutOfMemory|1", out);
+    // The count of host calls is never refunded, caught or not: the sixth call is
+    // refused (the catch hides that), and so is every one after it.
+    const out3 = try render(gpa, &env, "{{ h_try(h_ident, 1) }}{{ h_try(h_ident, 1) }}{{ h_try(h_ident, 1) }}", none_ctx, null);
+    defer gpa.free(out3);
+    try testing.expectEqualStrings("11caught", out3);
+    try testing.expectError(error.RenderBudgetExceeded, render(gpa, &env, "{{ h_try(h_ident, 1) }}{{ h_try(h_ident, 1) }}{{ h_try(h_ident, 1) }}{{ h_ident(1) }}", none_ctx, null));
+}
+
+const render_mod = @import("render.zig");
+
+/// Fails the `fail_at`-th allocation (counting from 0) and NO other — unlike
+/// `std.testing.FailingAllocator`, which fails every allocation from its index
+/// on, and so can never show a render that goes on after one failure.
+const OneShot = struct {
+    parent: std.mem.Allocator,
+    fail_at: usize,
+    n: usize = 0,
+    failed: bool = false,
+
+    fn allocator(self: *OneShot) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *OneShot = @ptrCast(@alignCast(ctx));
+        defer self.n += 1;
+        if (self.n == self.fail_at) {
+            self.failed = true;
+            return null;
+        }
+        return self.parent.rawAlloc(len, a, ra);
+    }
+
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const self: *OneShot = @ptrCast(@alignCast(ctx));
+        return self.parent.rawResize(m, a, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const self: *OneShot = @ptrCast(@alignCast(ctx));
+        return self.parent.rawRemap(m, a, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const self: *OneShot = @ptrCast(@alignCast(ctx));
+        self.parent.rawFree(m, a, ra);
+    }
+};
+
+fn noFilter(ctx: *const anyopaque, name: []const u8) ?filters.Fn {
+    _ = ctx;
+    _ = name;
+    return null;
+}
+
+fn noTest(ctx: *const anyopaque, name: []const u8) ?filters.TestFn {
+    _ = ctx;
+    _ = name;
+    return null;
+}
+
+fn tryOnly(ctx: *const anyopaque, name: []const u8) ?*const jinja.Function {
+    _ = ctx;
+    return if (std.mem.eql(u8, name, "h_try")) &try_function else null;
+}
+
+fn noCompile(ctx: *const anyopaque, arena: std.mem.Allocator, source: []const u8, diag: *jinja.Diagnostic) @import("parser.zig").Error!@import("ast.zig").Parsed {
+    _ = ctx;
+    _ = arena;
+    _ = source;
+    _ = diag;
+    return error.TemplateSyntaxError;
+}
+
+fn tryFn(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    return ctx.call(args.pos[0], .{ .pos = args.pos[1..] }) catch Value.str("caught");
+}
+
+const try_function: jinja.Function = .{ .name = "h_try", .func = tryFn };
+
+test "ONE failed allocation anywhere inside a recursive loop that a function wraps in a catch: the render goes on correctly" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    var tmpl = try env.compile("{% for x in [1, 2] recursive %}<{{ x }}{% if x < 2 %}{{ h_try(loop, [3, 4]) }}{% endif %}>{% endfor %}after", null);
+    defer tmpl.deinit();
+    const full = "<1<3><4>><2>after";
+    var saw_caught = false;
+    var i: usize = 0;
+    var sweep_done = false;
+    while (i < 2000) : (i += 1) {
+        var backing: std.heap.ArenaAllocator = .init(gpa);
+        defer backing.deinit();
+        var fa: OneShot = .{ .parent = backing.allocator(), .fail_at = i };
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        var diag: jinja.Diagnostic = .{};
+        render_mod.render(fa.allocator(), tmpl.parsed, none_ctx, .{}, .{
+            .ctx = &env,
+            .filter = noFilter,
+            .test_fn = noTest,
+            .function = tryOnly,
+            .compile = noCompile,
+        }, &aw.writer, &diag) catch |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            continue;
+        };
+        const out = aw.written();
+        if (std.mem.eql(u8, out, full)) {
+            // The failing index lay past the last allocation: the sweep is complete.
+            if (!fa.failed) {
+                sweep_done = true;
+                break;
+            }
+            continue;
+        }
+        // A failure that a function caught: what follows it is still the template's own.
+        try testing.expect(std.mem.find(u8, out, "caught") != null);
+        try testing.expectEqualStrings("<1caught><2>after", out);
+        saw_caught = true;
+    }
+    try testing.expect(sweep_done);
+    try testing.expect(saw_caught);
+}

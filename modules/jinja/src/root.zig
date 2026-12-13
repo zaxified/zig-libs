@@ -246,11 +246,13 @@ pub const Environment = struct {
     }
 
     /// Register (or replace) a filter. `name` is borrowed and must outlive the
-    /// environment.
+    /// environment. Not while a render of this environment is running: the
+    /// registries are read without a lock by every render.
     pub fn addFilter(self: *Environment, name: []const u8, func: FilterFn) error{OutOfMemory}!void {
         try self.filters.put(self.gpa, name, func);
     }
 
+    /// As `addFilter`: `name` is borrowed; not while a render is running.
     pub fn addTest(self: *Environment, name: []const u8, func: TestFn) error{OutOfMemory}!void {
         try self.tests.put(self.gpa, name, func);
     }
@@ -258,7 +260,10 @@ pub const Environment = struct {
     /// Register (or replace) a host function callable as `{{ name(…) }}`.
     /// `user` is handed to `func` on every call, from every render, possibly
     /// from several threads at once: the pointee must be safe for that.
-    /// `name` is borrowed and must outlive the environment. Registering a
+    /// Like `addFilter`/`addTest` it may not run while a render of this
+    /// environment does (the table is read without a lock), and a name already
+    /// registered keeps its `*Function`, so a `functionValue` taken earlier
+    /// stays valid and sees the replacement. `name` is borrowed and must outlive the environment. Registering a
     /// built-in global's name (`range`, `dict`, …) replaces it for templates.
     pub fn addFunction(self: *Environment, name: []const u8, func: HostFn, user: ?*anyopaque) error{OutOfMemory}!void {
         const gop = try self.functions.getOrPut(self.gpa, name);

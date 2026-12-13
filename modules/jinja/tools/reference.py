@@ -69,6 +69,12 @@ def host_functions() -> dict:
     def h_call(f, *a):
         return f(*a)
 
+    def h_try(f, *a):
+        try:
+            return f(*a)
+        except Exception:  # noqa: BLE001 - the twin of the Zig side's catch-all
+            return "caught"
+
     def h_twice(*, caller):
         return caller() + caller()
 
@@ -80,6 +86,7 @@ def host_functions() -> dict:
         "h_ident": h_ident,
         "h_call": h_call,
         "h_twice": h_twice,
+        "h_try": h_try,
         # Replaces a built-in global, as `env.globals.update` does.
         "lipsum": lambda *a, **k: "L",
     }
