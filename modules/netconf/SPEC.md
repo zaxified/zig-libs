@@ -170,9 +170,9 @@ own default (`1 << 20`): measured with the default, a 4.00 MiB `<a/>`-repeated `
 — comfortably under the 16 MiB `max_message` default — cost **529.2 MiB of live bytes, a 132x
 amplification over the wire**; the lower constant keeps the worst case in the same order of
 magnitude as `Limits.max_message`'s own default rather than two orders above it. The value
-is a fixed guard constant, not a per-session option: there is no consumer today to need a
-different number, and threading an `xml.Options` through three public parse functions is a
-signature change reserved for when one does.
+is a fixed guard constant, not a per-session option: a hardening limit is not something a
+session tunes, and threading an `xml.Options` through three public parse functions would be a
+signature change.
 
 ### Schema discovery (RFC 6022)
 

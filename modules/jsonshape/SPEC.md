@@ -283,7 +283,7 @@ pattern precompiled here against a compile per node on the foreign sides, a desi
   complete `Frame`, not a row iterator); a bounded-memory consumer is a different API shape (rows produced as
   found, from a token reader) and belongs in a separate module, not a retrofit here.
 - **A configurable `MAX_PATH_DEPTH` (64).** It is a stack bound, and the trail of `queryLocated` is sized by it.
-  A document deeper than that under `..` is `DepthLimit`. Refused until a consumer meets one.
+  A document deeper than that under `..` is `DepthLimit`. Refused: it is a stack bound, not a tuning knob.
 
 ## Backlog / deferred
 

@@ -264,8 +264,7 @@ Run: `scripts/modtest jwe`. Tests sit beside the code (`src/root.zig`, `enc.zig`
 
 - **RSA1_5** (RSAES-PKCS1-v1_5) — not offered, following `rsa`'s "What is deliberately not done". A JWE
   producer can always choose RSA-OAEP, unlike the SAML IdPs that force `xmlenc` into `rsa-1_5`, and
-  RFC 8725 §3.2 advises against RSA1_5. Revisited only if a consumer's peer cannot be changed; it would
-  then be off by default and with implicit rejection, as in `xmlenc`.
+  RFC 8725 §3.2 advises against RSA1_5. go-jose offers it; here it would be off by default and with implicit rejection, as in `xmlenc`.
 - **`zip` (DEFLATE) compression** — refused outright (`UnsupportedZip`), see *Threat model*; go-jose
   implements it, this module takes the anti-zip-bomb stance.
 
