@@ -76,6 +76,7 @@ pub const Txn = struct {
     // once for every event of a `/sync`. Each belongs to the file it is named after.
     verifications: ?std.ArrayList(verification.Head) = null,
     waiting_requests: ?gossip.Waiting = null,
+    waiting_cancels: ?usize = null,
     listed_devices: std.array_hash_map.String([]const users.Listed) = .empty,
 
     /// `t` must not move. `end` it in any case.

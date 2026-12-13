@@ -576,9 +576,11 @@ pub const Machine = struct {
     }
 
     /// `code`: the bytes of the QR code the other device shows. An error leaves the
-    /// verification as it was, so that the user can try again. If the code holds
-    /// other keys than those known here, the verification is cancelled, with
-    /// `m.key_mismatch`: look at the state afterwards.
+    /// verification as it was, so that the user can try again.
+    ///
+    /// No error does not mean that the code was right: if it holds other keys than
+    /// those known here, the verification is cancelled, with `m.key_mismatch`. Look at
+    /// `verification` afterwards: `scanned`, or `cancelled`, which deserves a warning.
     pub fn scanVerificationCode(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, code: []const u8) ScanVerificationCodeError!void {
         return burn.run(burn.machine_burn, ScanVerificationCodeError!void, scanBody, .{ m, io, now_ms, user, id, code });
     }

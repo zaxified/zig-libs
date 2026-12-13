@@ -291,6 +291,7 @@ test "which requests in a room are for us" {
         .{ &.{"event_id"}, null },
         .{ &.{"event_id"}, .{ .string = "" } },
         .{ &.{"event_id"}, .{ .string = long } },
+        .{ &.{"event_id"}, .{ .string = "$\xff" } }, // a `Value` need not be what a parser let in
         .{ &.{"origin_server_ts"}, null },
         .{ &.{"origin_server_ts"}, .{ .integer = t0 - 10 * min - 1 } },
         .{ &.{"origin_server_ts"}, .{ .integer = t0 + 5 * min + 1 } },
@@ -385,14 +386,18 @@ test "another device of ours answers a request in a room" {
             try r.w.pumpAll();
         }
     }
-    // Two requests the server gave one id: the answer ends one of them, the other stays.
-    _ = (try r.give(room, try r.asks("$twice"))).?;
-    _ = (try r.give(room, try set(a, try r.asks("$twice"), &.{"sender"}, .{ .string = "@carol:example.org" }))).?;
-    const both = try r.says(alice.user, "ready", "$answer", "$twice", try json.build(a, .{ .from_device = "SECOND" }));
-    try testing.expectEqualStrings("@carol:example.org", (try r.give(room, both)).?.user);
-    try r.expectNothing(room, both);
-    try testing.expect((try r.w.m.verification(a, bob, "$twice")).?.state == .asked);
-    try r.w.m.cancelVerification(r.w.fixed.io(), t0, bob, "$twice", .user);
+    // The server gave two requests one id: the answer does not say which it is for, so
+    // neither ends, until only one is left.
+    const carol = "@carol:example.org";
+    for ([_][2][]const u8{ .{ bob, carol }, .{ carol, bob } }, [_][]const u8{ "$twice", "$again" }) |order, id| {
+        const both = try r.says(alice.user, "ready", "$answer", id, try json.build(a, .{ .from_device = "SECOND" }));
+        _ = (try r.give(room, try r.asks(id))).?;
+        _ = (try r.give(room, try set(a, try r.asks(id), &.{"sender"}, .{ .string = carol }))).?;
+        try r.expectNothing(room, both);
+        try r.w.m.cancelVerification(r.w.fixed.io(), t0, order[0], id, .user);
+        try testing.expectEqualStrings(order[1], (try r.give(room, both)).?.user);
+        try r.expectNothing(room, both);
+    }
     try r.w.pumpAll();
     // What this device has accepted is its own.
     _ = (try r.give(room, try r.asks("$mine"))).?;
@@ -489,7 +494,7 @@ test "our request in a room" {
     try testing.expectEqualStrings(alice.device, json.string(content, "from_device").?);
 
     // An answer without an event id is none: the request stays.
-    for ([_]Value{ json.emptyObject(), try json.build(a, .{ .event_id = "" }), try json.build(a, .{ .event_id = @as([]const u8, &long) }), try json.build(a, .{ .event_id = 1 }) }) |bad|
+    for ([_]Value{ json.emptyObject(), try json.build(a, .{ .event_id = "" }), try json.build(a, .{ .event_id = @as([]const u8, &long) }), try json.build(a, .{ .event_id = 1 }), try json.build(a, .{ .event_id = @as([]const u8, "$\xff") }) }) |bad|
         try testing.expectError(error.MalformedResponse, m.completed(a, io, t0, &id, bad));
     try testing.expectEqualStrings(&id, &(try r.w.outgoing(t0))[0].id);
     try testing.expectEqual(0, try r.w.stored(.verifications));
@@ -529,6 +534,46 @@ test "our request in a room" {
     for (0..verification.max_per_user - 3) |_| _ = try m.requestVerification(io, t0, bob, null);
     try testing.expectError(error.TooManyVerifications, m.requestRoomVerification(io, t0, room, bob));
     _ = try m.requestRoomVerification(io, t0 + verification.lifetime_ms, room, bob); // they are over
+}
+
+test "our request in a room under two event ids" {
+    var r: Reader = undefined;
+    try r.init();
+    defer r.w.deinit();
+    const a = r.w.a();
+    const io = r.w.fixed.io();
+    const m = &r.w.m;
+    for ([_]bool{ false, true }, [_][]const u8{ "$shown", "$gone" }) |ended, name| {
+        const id = try m.requestRoomVerification(io, t0, room, bob);
+        const q = for (try r.w.outgoing(t0)) |q| {
+            if (std.mem.eql(u8, &q.id, &id)) break q;
+        } else unreachable;
+        const echo = try json.build(a, .{ .type = "m.room.message", .sender = alice.user, .event_id = name, .origin_server_ts = t0, .content = q.body });
+        try testing.expectEqualStrings(name, (try r.give(room, echo)).?.id);
+        try r.expectNothing(room, try set(a, echo, &.{"event_id"}, .{ .string = "$again" }));
+        const still = for (try r.w.outgoing(t0)) |again| {
+            if (std.mem.eql(u8, &again.id, &id)) break again;
+        } else return error.Unexpected; // it goes out until it is answered
+        try testing.expectEqualStrings(try json.text(a, q.body), try json.text(a, still.body));
+        try testing.expectEqualStrings(q.target, still.target);
+        // One request is one verification: the one that came first, also when it is over.
+        if (ended) try m.cancelVerification(io, t0, bob, name, .user);
+        const before = (try m.verifications(a)).len;
+        const v = (try m.completed(a, io, t0, &id, try json.build(a, .{ .event_id = "$answered" }))).verification.?;
+        try testing.expectEqualStrings(name, v.id);
+        try testing.expectEqual(ended, v.state == .cancelled);
+        try testing.expectEqual(before, (try m.verifications(a)).len);
+    }
+    // Long over and forgotten: it is not begun again.
+    const id = try m.requestRoomVerification(io, t0, room, bob);
+    const content = for (try r.w.outgoing(t0)) |q| {
+        if (std.mem.eql(u8, &q.id, &id)) break q.body;
+    } else unreachable;
+    _ = (try r.give(room, try json.build(a, .{ .type = "m.room.message", .sender = alice.user, .event_id = "$old", .origin_server_ts = t0, .content = content }))).?;
+    _ = try r.w.outgoing(t0 + verification.lifetime_ms);
+    _ = try r.w.outgoing(t0 + 2 * verification.lifetime_ms);
+    try testing.expectEqual(null, try m.verification(a, bob, "$old"));
+    try testing.expectEqual(null, (try m.completed(a, io, t0 + 2 * verification.lifetime_ms, &id, try json.build(a, .{ .event_id = "$old" }))).verification);
 }
 
 test "our request in a room when the places are taken meanwhile" {

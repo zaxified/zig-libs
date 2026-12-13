@@ -91,7 +91,7 @@ switch (v.state) {
     .done => |d| {}, // d.device, d.user: what is verified now; warn when d.user is .other_identity
     .cancelled => |c| {}, // c.code; `m.key_mismatch` and `m.mismatched_sas` deserve a warning
     .confirm_scan => {}, // ask: "does the other device say that it worked?" → confirmVerification or cancelVerification
-    .scanned => {}, // show that it worked; the other user is asked about it
+    .scanned => {}, // the code was right: show that, the other user is asked about it
     .requested, .exchanging, .confirmed => {}, // wait
 }
 ```
@@ -112,7 +112,8 @@ without an event: a dialog that is open reads the state again.
 **QR codes.** Set `machine.shows_codes` and `machine.scans_codes` to what the client
 can do. With `ways.show_code`, draw what `verificationCode` returns as one segment
 in byte mode (the module `qr` does); with `ways.scan_code`, give what the camera
-saw to `scanVerificationCode`, and look at the state afterwards. Offer all ways at
+saw to `scanVerificationCode`, and look at the state afterwards: a wrong key in the
+code is no error but a cancelled verification. Offer all ways at
 once; one of the two users picks. The answer to `.confirm_scan` is what verifies
 the other side, so let the user look before the button can be pressed.
 

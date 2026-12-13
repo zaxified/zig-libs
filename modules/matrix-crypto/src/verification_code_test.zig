@@ -141,7 +141,6 @@ test "both scan" {
         try start(&p, other, if (same_user) .public else .private);
         defer p.deinit();
         try meet(&p);
-        const io = p.w.fixed.io();
         var codes: [2][]const u8 = undefined;
         for (&codes, 0..) |*c, shower| {
             try (Step{ .shower = @intCast(shower), .n = 0 }).click(&p);
@@ -153,16 +152,43 @@ test "both scan" {
         }
         for ([_]u1{ 0, 1 }) |role| try p.pump(p.side(role));
         for ([_]u1{ 0, 1 }) |role| _ = try p.sync(p.side(role));
-        // "@alice" is smaller than "@bob", "ALICEDEVICE" than "SECOND": her scan counts.
-        try testing.expectEqual(.scanned, try p.state(0));
-        try testing.expectEqual(.confirm_scan, try p.state(1));
-        try p.b.m.confirmVerification(io, t0, alice.user, p.id);
-        for ([_]u1{ 1, 0, 1 }) |role| {
-            _ = try p.sync(p.side(role));
-            try p.pump(p.side(role));
-        }
+        // Each has found the right keys by itself: nobody is asked.
         const want = results(same_user);
         for ([_]u1{ 0, 1 }) |role| try testing.expectEqual(Verification.State{ .done = want[role] }, try p.state(role));
+        for ([_]u1{ 1, 0, 1 }) |role| {
+            try p.pump(p.side(role));
+            _ = try p.sync(p.side(role));
+        }
+        for ([_]u1{ 0, 1 }) |role| try testing.expectEqual(Verification.State{ .done = want[role] }, try p.state(role));
+    }
+}
+
+test "a start that does not show that both scanned" {
+    const a_code = "AAAAAAAAAAA"; // not the secret of any code here
+    for ([_]struct { bool, []const u8, []const u8, []const u8 }{
+        .{ true, flow.of_bob[1], "m.reciprocate.v1", code.key_mismatch },
+        .{ false, flow.of_bob[1], "m.reciprocate.v1", code.unexpected_message },
+        .{ true, "ANOTHER", "m.reciprocate.v1", code.unexpected_message },
+        .{ true, flow.of_bob[1], "m.sas.v1", code.unexpected_message },
+    }) |case| {
+        const shown_too, const from, const method, const why = case;
+        var p: Pair = undefined;
+        try start(&p, flow.of_bob, .private);
+        defer p.deinit();
+        try meet(&p);
+        const io = p.w.fixed.io();
+        if (shown_too) _ = try p.w.m.verificationCode(p.w.a(), io, t0, bob, p.id);
+        try (Step{ .shower = 1, .n = 0 }).click(&p);
+        try (Step{ .shower = 1, .n = 1 }).click(&p);
+        try testing.expectEqual(.scanned, try p.state(0));
+        const e = try json.build(p.w.a(), .{ .sender = bob, .type = "m.key.verification.start", .content = .{
+            .transaction_id = p.id,
+            .from_device = from,
+            .method = method,
+            .secret = @as([]const u8, a_code),
+        } });
+        _ = try p.w.m.receiveSync(p.w.a(), io, t0, .{ .to_device = &.{e}, .next_batch = "s" });
+        try p.expectCancelled(0, why, true);
     }
 }
 
@@ -618,12 +644,12 @@ test "matrix-sdk-crypto's new devices and ours verify each other with codes" {
     }
 
     // It has the private keys now, and our device is the new one.
-    for ([_][]const u8{ "WESHOW", "WESCAN" }, [_]bool{ true, false }) |name, we_show| {
+    for ([_][]const u8{ "WESHOW", "WESCAN", "WEBOTH" }, [_]bool{ true, false, true }, [_]bool{ false, true, true }) |name, we_show, we_scan| {
         var b: harness.Other = undefined;
         try b.init(&w, alice.user, name);
         defer b.deinit();
         b.m.shows_codes = we_show;
-        b.m.scans_codes = !we_show;
+        b.m.scans_codes = we_scan;
         _ = try last.sync(&.{alice.user});
         _ = try last.pump();
         const id = try b.m.requestVerification(io, now, alice.user, last.device);
@@ -631,8 +657,16 @@ test "matrix-sdk-crypto's new devices and ours verify each other with codes" {
         _ = try last.sync(&.{});
         const it: flow.Theirs = .{ .c = last, .user = alice.user, .id = &id };
         try it.actWith("accept", try offers(a), null);
-        try testing.expectEqual(Methods{ .sas = true, .show_code = we_show, .scan_code = !we_show }, (try flow.one(&w, &b.m, now)).state.ready);
-        if (we_show) {
+        try testing.expectEqual(Methods{ .sas = true, .show_code = we_show, .scan_code = we_scan }, (try flow.one(&w, &b.m, now)).state.ready);
+        if (we_show and we_scan) {
+            const theirs = try shown(it);
+            try scan(it, try b.m.verificationCode(a, io, now, alice.user, &id));
+            try b.m.scanVerificationCode(io, now, alice.user, &id, theirs);
+            _ = try harness.pump(&w.server, &b.m, io, now);
+            _ = try last.sync(&.{});
+            try testing.expect(!try it.done()); // our `start` is nothing to it
+            _ = try flow.read(&w, &b.m, now);
+        } else if (we_show) {
             try scan(it, try b.m.verificationCode(a, io, now, alice.user, &id));
             try testing.expectEqual(.confirm_scan, (try flow.one(&w, &b.m, now)).state);
             try b.m.confirmVerification(io, now, alice.user, &id);
@@ -678,7 +712,7 @@ test "matrix-sdk-crypto's user and ours verify each other with codes, or do not"
     try w.m.trackUsers(&.{bob});
     try w.pumpAll();
 
-    const Case = enum { it_sees_no_success, we_see_no_success, wrong_code_for_us, wrong_code_for_it, we_scan, it_scans, we_show_but_start };
+    const Case = enum { it_sees_no_success, we_see_no_success, wrong_code_for_us, wrong_code_for_it, we_scan, it_scans, both_scan, we_show_but_start };
     for (std.enums.values(Case)) |case| {
         const we_scan = case == .it_sees_no_success or case == .we_scan or case == .wrong_code_for_us;
         const id = try a.dupe(u8, &try w.m.requestVerification(io, now, bob, null));
@@ -731,6 +765,18 @@ test "matrix-sdk-crypto's user and ours verify each other with codes, or do not"
                 _ = try friend.sync(&.{});
                 _ = try friend.pump();
                 try it.expectSame(try flow.one(&w, &w.m, now));
+                continue;
+            }
+            if (case == .both_scan) {
+                const theirs = try shown(it);
+                try scan(it, ours);
+                try w.m.scanVerificationCode(io, now, bob, id, theirs);
+                try testing.expect((try flow.one(&w, &w.m, now)).state == .done);
+                try w.pumpAt(now);
+                _ = try friend.sync(&.{});
+                try testing.expect(try it.done());
+                _ = try friend.pump();
+                _ = try flow.read(&w, &w.m, now); // its `done`
                 continue;
             }
             try scan(it, ours);

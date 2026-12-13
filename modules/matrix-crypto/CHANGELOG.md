@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — From a review of verification with codes and in rooms. **Behaviour:** when
+  both sides have scanned the other's code, both are `done` at once (with
+  matrix-sdk-crypto neither was); two requests in a room under one event id are kept
+  apart; one request of ours stays one verification when the server shows it under one
+  event id and answers with another; what others make us refuse leaves 32 messages at most
+  for a server that does not take them; ids that are not UTF-8 are refused.
 - **2026-12-13** — Verification with QR codes and in rooms. **New:** `verificationCode`,
   `scanVerificationCode` (both off until `shows_codes`, `scans_codes` are set);
   `requestRoomVerification`, `receiveRoomVerification`, `Completed.verification`;

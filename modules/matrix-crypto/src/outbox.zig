@@ -28,6 +28,8 @@ const Record = struct {
     share: ?Share = null,
     /// Empty but for a message in a room.
     room: []const u8 = "",
+    /// The event the server has shown for it before it answered.
+    shown_as: []const u8 = "",
 };
 
 pub const Kind = enum(u8) { to_device = 0, signatures = 1, room_message = 2 };
@@ -35,7 +37,7 @@ pub const Kind = enum(u8) { to_device = 0, signatures = 1, room_message = 2 };
 /// The session whose key, or whose withholding, a request carries.
 pub const Share = struct { room: []const u8, session_id: []const u8 };
 
-pub const Sent = struct { kind: Kind, event_type: []const u8, body: Value, share: ?Share, room: []const u8 };
+pub const Sent = struct { kind: Kind, event_type: []const u8, body: Value, share: ?Share, room: []const u8, shown_as: []const u8 };
 
 pub fn add(t: *Txn, io: std.Io, event_type: []const u8, messages: Value, share: ?Share) Allocator.Error!request.RequestId {
     return put(t, io, .{ .kind = .to_device, .event_type = event_type, .body = try json.text(t.arena(), messages), .share = share });
@@ -59,11 +61,32 @@ pub fn addVerificationRequest(t: *Txn, io: std.Io, room: []const u8, user: []con
     return id;
 }
 
-/// The content of that request, null if none waits.
+/// The content of that request, null if none waits that the server has not shown yet.
 pub fn waitingRequest(t: *Txn, room: []const u8, user: []const u8) txn.Error!?Value {
     const id = try t.getBytes(.meta, try requestKey(t, room, user)) orelse return null;
     const r = try t.get(Record, .outbox, id) orelse return error.CorruptStore;
     return try identity.parseStored(t.arena(), r.body);
+}
+
+/// The server has shown what `waitingRequest` gave as `event_id`.
+pub fn shownAs(t: *Txn, room: []const u8, user: []const u8, event_id: []const u8) txn.Error!void {
+    const key = try requestKey(t, room, user);
+    const id = (try t.getBytes(.meta, key)).?;
+    var r = (try t.get(Record, .outbox, id)).?;
+    r.shown_as = event_id;
+    try t.put(.outbox, id, r);
+    try t.delete(.meta, key);
+}
+
+/// How many messages that end a verification wait. `verification.zig` keeps it right.
+pub fn waitingCancels(t: *Txn) txn.Error!usize {
+    if (t.waiting_cancels) |n| return n;
+    var n: usize = 0;
+    for (try t.scan(.outbox, "")) |e| {
+        if (std.mem.eql(u8, (try record.decode(Record, t.arena(), e.value)).event_type, "m.key.verification.cancel")) n += 1;
+    }
+    t.waiting_cancels = n;
+    return n;
 }
 
 fn requestKey(t: *Txn, room: []const u8, user: []const u8) Allocator.Error![]const u8 {
@@ -119,5 +142,5 @@ pub fn remove(t: *Txn, id: *const request.RequestId) txn.Error!?Sent {
         const key = try requestKey(t, r.room, user);
         if (try t.getBytes(.meta, key)) |last| if (std.mem.eql(u8, last, id)) try t.delete(.meta, key);
     };
-    return .{ .kind = r.kind, .event_type = r.event_type, .body = body, .share = r.share, .room = r.room };
+    return .{ .kind = r.kind, .event_type = r.event_type, .body = body, .share = r.share, .room = r.room, .shown_as = r.shown_as };
 }
