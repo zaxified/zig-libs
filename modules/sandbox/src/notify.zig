@@ -92,7 +92,13 @@ pub const SizeError = error{
 /// `kernelSizes`, accepted only when the structs can be served (see the
 /// module comment). Larger-than-ours is fine.
 pub fn checkedSizes() SizeError!Sizes {
-    const s = kernelSizes() orelse return error.Unsupported;
+    return validateSizes(kernelSizes() orelse return error.Unsupported);
+}
+
+/// The size policy of `checkedSizes` on given sizes (pure, so it is testable
+/// for kernels this host is not): at least what is read here, at most
+/// `buf_cap`.
+pub fn validateSizes(s: Sizes) SizeError!Sizes {
     if (s.notif < @sizeOf(linux.SECCOMP.notif) or s.notif_resp < @sizeOf(linux.SECCOMP.notif_resp) or
         s.data < @sizeOf(linux.SECCOMP.data)) return error.SizeMismatch;
     if (s.notif > buf_cap or s.notif_resp > buf_cap) return error.SizeMismatch;
@@ -349,7 +355,8 @@ pub const Notifier = struct {
         if (!self.idValid(req.id)) return error.TargetGone;
         var got: usize = 0;
         while (got < buf.len) {
-            const rc = linux.pread(fd, buf[got..].ptr, buf.len - got, @intCast(addr + got));
+            const dst = buf[got..]; // never asks for more than the room left
+            const rc = linux.pread(fd, dst.ptr, dst.len, @intCast(addr + got));
             switch (linux.errno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,

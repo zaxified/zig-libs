@@ -27,14 +27,14 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [seccomp/libseccomp](https://github.com/seccomp/libseccomp) — **reference** (seccomp) | C | LGPL-2.1 (API; source not read) | 934 | v2.6.1 (2026-07-01) | "Conventional function-call" filter API over many architectures (README: list of supported architectures). Not read in detail: per-rule argument comparisons, per-rule actions, several architectures in one filter, `USER_NOTIF`, BPF export *(all inferred from libseccomp's known API)*. This module builds an allow-list by syscall number with one deny action, one arch, and one argument-checked preset (W^X on `mmap`/`mprotect`/`pkey_mprotect`). |
+| [seccomp/libseccomp](https://github.com/seccomp/libseccomp) — **reference** (seccomp) | C | LGPL-2.1 (API; source not read) | 934 | v2.6.1 (2026-07-01) | "Conventional function-call" filter API over many architectures (README: list of supported architectures). Not read in detail: per-rule argument comparisons, per-rule actions, several architectures in one filter, BPF export *(all inferred from libseccomp's known API)*. This module builds an allow-list by syscall number with one deny action, one arch, and one argument-checked preset (W^X on `mmap`/`mprotect`/`pkey_mprotect`). |
 | [landlock-lsm/rust-landlock](https://github.com/landlock-lsm/rust-landlock) | Rust | MIT OR Apache-2.0 (LICENSE-MIT and LICENSE-APACHE present; API says NOASSERTION) | 314 | v0.4.7 (2026-07-27) | Official Rust Landlock crate; ABI negotiation and best-effort compatibility, filesystem and network rules *(inferred from crate docs, README read only for the intro)*. This module negotiates the ABI and degrades on old kernels, but is filesystem-only. |
 | [landlock-lsm/go-landlock](https://github.com/landlock-lsm/go-landlock) | Go | MIT | 360 | v0.10.1 (2026-09-13) | Its README: Landlock restricts "filesystem access, some network operations, some IPC operations". This module covers the first only. |
 | [elastic/go-seccomp-bpf](https://github.com/elastic/go-seccomp-bpf) | Go | Apache-2.0 | 101 | v1.6.0 (2025-06-20) | Pure-Go filter builder (no libseccomp) with YAML policies and per-syscall actions *(inferred)*. |
 | [google/minijail](https://github.com/google/minijail) | C | BSD-3-Clause | 386 | linux-v18 (2023-05-23); push 2026-09-28 | Whole-process sandbox launcher (namespaces, caps, uid/gid, seccomp policy files, chroot/pivot_root) *(inferred)*: a superset in the OS-isolation direction; this module is in-process only. |
 | Zig `std` / Zig ecosystem | Zig | — | — | — | `std.os.linux` has raw syscalls and constants but no seccomp/Landlock/priv-drop helpers (this module's README, not re-checked). `gh search` for Zig seccomp/Landlock found only tiny projects (zbox 1 star; secwrap 0, an exec wrapper); none is a library. |
 
-**Where we are ahead:** the only Zig library for any of this, in pure Zig with no libseccomp/libcap/libc; hardening decisions enforced rather than documented (order-safe `dropPrivileges` with read-back of real/effective/saved ids, mandatory arch guard, `Action.errno` bounds, Landlock symlink refusal, `installTsync` returning `ThreadSyncFailed` instead of a misread success); one package for all five steps; a `.u32` argument width that compares what the kernel acts on for an `int` parameter, and an x32 kill in every rules program. **Where we are behind:** no `USER_NOTIF`/`TRACE` actions, no x32 rules, no Landlock UDP rights or `ADD_RULE_QUIET` (ABI 10+) (→ Backlog / deferred); `RESOLVE_UNIX` (ABI 9) is handled, but its enforcement is untested on an ABI 9 kernel (→ Open). Linux-only by design (→ What is deliberately not done). One secondary ABI (i386 on x86-64) and an opt-in binary-tree dispatch exist.
+**Where we are ahead:** the only Zig library for any of this, in pure Zig with no libseccomp/libcap/libc; hardening decisions enforced rather than documented (order-safe `dropPrivileges` with read-back of real/effective/saved ids, mandatory arch guard, `Action.errno` bounds, Landlock symlink refusal, `installTsync` returning `ThreadSyncFailed` instead of a misread success); one package for all five steps; a `.u32` argument width that compares what the kernel acts on for an `int` parameter, and an x32 kill in every rules program. **Where we are behind:** no `TRACE` action, no x32 rules, no Landlock UDP rights or `ADD_RULE_QUIET` (ABI 10+) (→ Backlog / deferred); `RESOLVE_UNIX` (ABI 9) is handled, but its enforcement is untested on an ABI 9 kernel (→ Open). Linux-only by design (→ What is deliberately not done). One secondary ABI (i386 on x86-64) and an opt-in binary-tree dispatch exist.
 
 
 ## UAPI citation (why no NOTICE entry)
@@ -385,12 +385,58 @@ the downloaded module and crate compared with the copies read; their provenance 
   Not in the kernel and UAPI header this was built against (7.0, ABI 8); UDP stays unrestricted on a kernel that has
   those rights. Add with one. Effort small each.
 
+## Seccomp user notification (2026-12-13)
+
+The supervisor side of `SECCOMP_RET_USER_NOTIF`, built from `seccomp_unotify(2)`, `seccomp(2)`, the UAPI header
+and libseccomp's public header (its LGPL source was not read; the kernel's was not read for code).
+`Action.user_notif`, `seccomp.installListener` (`NEW_LISTENER`, `TSYNC | TSYNC_ESRCH`, `WAIT_KILLABLE_RECV`),
+`seccomp.notify.Notifier` (recv, respond, idValid, addFd with the atomic send, wait, readTarget, takeFrom,
+findListenerFd), `sendFd`/`recvFd`. Decisions:
+
+- **Sizes.** The kernel's `seccomp_notif`/`_resp` sizes are asked (`SECCOMP_GET_NOTIF_SIZES`) and RECV/SEND numbers
+  built from them; buffers are zeroed and 512 bytes, so a kernel with larger structs works. Smaller than what is
+  read, or above 512, is `SizeMismatch`, checked before the irreversible install.
+- **TSYNC + NEW_LISTENER** needs `TSYNC_ESRCH` (the kernel refuses the combination without it, EINVAL: the return
+  value is the descriptor); a failed sync is `ESRCH`, mapped to `ThreadSyncFailed`.
+- **Race rules** (the module comment of `notify.zig`): open `/proc/<pid>/mem`, validate the id, read at most the
+  caller's buffer, validate again, wipe on failure; `unsafe_continue` is not a decision; supervisor death is `ENOSYS`
+  for the target and needs every copy of the descriptor closed; a killed or interrupted target is `TargetGone`; one
+  answer per id; the supervisor must not run under its own filter.
+- **Hand-over trap.** Under a default of `user_notif` the target's `sendmsg` is notified and nobody can answer:
+  the supervisor takes the descriptor with `pidfd_getfd` (`findListenerFd` + `takeFrom`), or the filter allows
+  `sendmsg`. Both are tested.
+- **Memory of an untrusted process:** bounded by the caller's buffer, a partial read is reported, no string helper.
+
+Evidence: `scripts/modtest sandbox` (each race rule has a test in which the broken behaviour happens: a CONTINUE
+that opens the swapped path while the emulated answer holds, the deadlocked `sendmsg`, `ENOSYS` after a closed or
+killed supervisor, `EINTR` and `SIGKILL` of the target, the ESRCH sync failure, the partial read at a hole), all with
+unprivileged forked targets; `zig build interop-sandbox` drives libseccomp's `seccomp_notify_*` through its public API
+in both directions (`tools/notif_interop.zig`, `tools/c_oracle/noracle.c`): a libseccomp target answered by this
+module and this module's target answered by libseccomp, value / errno / CONTINUE / a killed target, struct sizes and the
+action word. Not verified: kernels older than 5.14 (`addFd` with `send`), 5.19 (`WAIT_KILLABLE_RECV`), a non-x86-64
+host, a supervisor under Yama `ptrace_scope` 2 (`takeFrom` and `readTarget` need ptrace permission).
+
+### Mutation record, user notification (2026-12-13)
+
+16 hand-written mutants of `notify.zig` and `installListener` (tables in the wave-18 campaign directory; each run
+as one `scripts/modtest sandbox`): 13 killed at once, 3 survived and were dealt with. The first-`idValid` removal in
+`readTarget` is equivalent (the final check catches a dead target; only a reused pid tells them apart, which no
+test can arrange). The `pread` length `buf.len - got` became a slice length (`dst.len`) that cannot be wrong.
+The size floor of `checkedSizes` had no test on this kernel, so the policy became a pure `validateSizes` with one
+(the mutant is now killed). Left open: `recv`'s `ENOENT` mapping, reachable only by a target vanishing between
+`poll` and the ioctl. This is a sample of the new code, not a full delta of the module: the card's mutation figure
+is not updated.
+
+Finding from the libseccomp comparison: `seccomp_notify_respond` reports a failed ioctl as `-ECANCELED` with the
+cause in `errno` (its man page), so a late answer is `-ECANCELED`/`ENOENT` there and `error.TargetGone` here;
+and a variadic C `syscall()` call with plain `int` arguments leaves the upper half of the six-argument registers
+undefined (the oracle passes `long`).
+
 ## Roadmap
 
-- **`SECCOMP_RET_TRACE`, `USER_NOTIF`.** A supervisor process answering syscalls is a different module's worth of
-  protocol (the notify fd, `SECCOMP_IOCTL_NOTIF_*`). Effort large.
-  Size: weeks (a notify-fd supervisor with `SECCOMP_IOCTL_NOTIF_RECV/SEND/ID_VALID/ADDFD`, its race rules and a child-process test rig).
-  libseccomp offers it (`seccomp_notify_*`); needs a privileged-free test environment with a second process.
+- **`SECCOMP_RET_TRACE`.** Needs a ptrace tracer, a different module's worth of protocol. Effort large.
+- **`SECCOMP_IOCTL_NOTIF_SET_FLAGS`** (`SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP`, Linux 6.7; from `seccomp_unotify(2)`): a
+  scheduling hint for supervisors that answer at once. Not built; untestable as a behaviour, only as an accepted ioctl.
 
 ## Anchoring
 

@@ -194,6 +194,21 @@ test "notify: struct sizes match the kernel's, and the ioctl numbers follow the 
     try testing.expect(notify.ioctlNumber(0, 88) != linux.SECCOMP.IOCTL_NOTIF.RECV);
 }
 
+test "notify.validateSizes: larger kernel structs are served, smaller or oversized ones refused" {
+    const S = notify.Sizes;
+    const ok = S{ .notif = 80, .notif_resp = 24, .data = 64 };
+    try testing.expectEqual(ok, try notify.validateSizes(ok));
+    // A newer kernel's structs grew: fine, up to the buffer.
+    _ = try notify.validateSizes(.{ .notif = 88, .notif_resp = 32, .data = 72 });
+    _ = try notify.validateSizes(.{ .notif = 512, .notif_resp = 512, .data = 64 });
+    try testing.expectError(error.SizeMismatch, notify.validateSizes(.{ .notif = 513, .notif_resp = 24, .data = 64 }));
+    try testing.expectError(error.SizeMismatch, notify.validateSizes(.{ .notif = 80, .notif_resp = 513, .data = 64 }));
+    // Smaller than what is read: refused.
+    try testing.expectError(error.SizeMismatch, notify.validateSizes(.{ .notif = 79, .notif_resp = 24, .data = 64 }));
+    try testing.expectError(error.SizeMismatch, notify.validateSizes(.{ .notif = 80, .notif_resp = 23, .data = 64 }));
+    try testing.expectError(error.SizeMismatch, notify.validateSizes(.{ .notif = 80, .notif_resp = 24, .data = 63 }));
+}
+
 test "notify: Reply.errno is 1..4095, checked before the kernel is asked" {
     const dead: Notifier = .{ .fd = -1, .sizes = .{ .notif = 80, .notif_resp = 24, .data = 64 } };
     try testing.expectError(error.InvalidReply, dead.respond(1, .{ .errno = 0 }));
@@ -732,9 +747,19 @@ fn childEsrch() void {
     linux.exit_group(0);
 }
 
+/// `uname` release is at least `major.minor`.
+fn kernelAtLeast(major: u32, minor: u32) bool {
+    var u: linux.utsname = undefined;
+    if (linux.errno(linux.uname(&u)) != .SUCCESS) return false;
+    var it = std.mem.tokenizeAny(u8, std.mem.sliceTo(&u.release, 0), ".-+");
+    const a = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
+    const b = std.fmt.parseInt(u32, it.next() orelse return false, 10) catch return false;
+    return a > major or (a == major and b >= minor);
+}
+
 test "notify: TSYNC with a listener fails with ThreadSyncFailed (ESRCH) when a thread has its own filter" {
     try requireNotif();
-    // TSYNC_ESRCH: Linux 5.7.
+    if (!kernelAtLeast(5, 7)) return error.SkipZigTest; // TSYNC_ESRCH
     const prog = try buildRules(&.{}, .allow);
     defer testing.allocator.free(prog);
     g_allow_prog = prog;
@@ -744,7 +769,6 @@ test "notify: TSYNC with a listener fails with ThreadSyncFailed (ESRCH) when a t
     const pid: i32 = @intCast(@as(isize, @bitCast(rc)));
     const st = try reap(pid);
     if (exitedWith(st, 120)) return error.SkipZigTest; // no threads here
-    if (exitedWith(st, 112)) return error.SkipZigTest; // before 5.7 the flag is EINVAL
     try testing.expect(linux.W.IFEXITED(st));
     try testing.expectEqual(@as(u8, 0), linux.W.EXITSTATUS(st));
 }

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **Evidence + ADDITIVE:** `tools/notif_interop.zig` (+ `tools/c_oracle/noracle.c`, run by `zig build interop-sandbox`) drives libseccomp's `seccomp_notify_*` through its public API in both directions (a libseccomp target answered by `seccomp.notify`, this module's target answered by libseccomp: value, errno, CONTINUE, a killed target, struct sizes, the `SCMP_ACT_NOTIFY` word): 78 checks, 0 mismatches. `notify.validateSizes` is the pure size policy behind `checkedSizes`; `readTarget` reads into the slice left instead of computing a length.
 - **2026-12-13** — **ADDITIVE + one BREAKING edge (`Action`):** seccomp user notification, the supervisor side (`SECCOMP_RET_USER_NOTIF`, Linux 5.0+).
   - `seccomp.Action.user_notif` (BREAKING only for an exhaustive `switch` over `Action`, which needs the new arm); `build`/`buildRules` accept it as a rule or default action.
   - `seccomp.installListener(prog, .{ .tsync, .killable_recv })` installs with `NEW_LISTENER` (+ `TSYNC | TSYNC_ESRCH`: a failed sync is `error.ThreadSyncFailed`, never a tid read as a descriptor) and returns a `seccomp.notify.Notifier`; it checks the kernel's struct sizes BEFORE the irreversible install.
