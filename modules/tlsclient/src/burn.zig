@@ -32,8 +32,9 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
     return r;
 }
 
-/// `signCertificateVerify`: std ECDSA P-256 dirtied 7.3 KiB, P-384 7.1 KiB,
-/// Ed25519 6.1 KiB in ReleaseFast (2026-10-09).
+/// `signCertificateVerify`: std's Ed25519 dirtied 9.8 KiB in ReleaseFast
+/// (2026-12-13, probe frames included); `p256`, `p384` and `rsa` burn their own
+/// frames, this one covers ours above them.
 pub const sign_burn = 16 * 1024;
 
 /// `Client.init` / `initInto`: the body's own frame is 181 KiB (`sub

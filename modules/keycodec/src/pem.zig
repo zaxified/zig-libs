@@ -7,7 +7,10 @@
 //! a body to a Boyer-Moore-Horspool search (`std.mem.find`), whose skip table
 //! is indexed by the text's characters. A body is crossed by a scan for its
 //! END line's first `-`, a compare that is false on every base64 character,
-//! so the walk depends on the body's length, not on its characters. The body
+//! so the walk depends on the body's length, not on its characters. The
+//! search for a BEGIN line is such a search, so text that is a private key's
+//! DER (a caller that takes PEM or DER tries PEM first) is recognised by its
+//! first octets and not walked at all (`isKeyDer`). The body
 //! is decoded by `b64ct`, in constant time. (Moved here from
 //! `tlsserver/src/keys.zig` `BlockIterator` and `acme/src/x509.zig`
 //! `pemBlockStart`, ctgrind 2026-10-18.)
@@ -110,8 +113,10 @@ pub const Iterator = struct {
     text: []const u8,
     pos: usize = 0,
 
+    /// DER is not PEM: over the DER of a private key the walk starts at its
+    /// end, so no search reads the key's octets.
     pub fn init(text: []const u8) Iterator {
-        return .{ .text = text };
+        return .{ .text = text, .pos = if (isKeyDer(text)) text.len else 0 };
     }
 
     pub fn next(it: *Iterator) Error!?Block {
@@ -168,6 +173,26 @@ pub const Iterator = struct {
         return .{ .label = label, .body = it.text[body_start..body_end], .headers = headers };
     }
 };
+
+/// Whether `text` is, by its first octets and its length, the DER of a private
+/// key: one SEQUENCE that fills it exactly and starts with a one-octet INTEGER
+/// version (PKCS#8, SEC1 and PKCS#1 all do; an EncryptedPrivateKeyInfo, a
+/// certificate or an SPKI holds no plain secret and does not). A '0' that
+/// starts ordinary text is no such header. Reads no octet after the version's
+/// length.
+fn isKeyDer(text: []const u8) bool {
+    if (text.len < 4 or text[0] != 0x30) return false;
+    var head: usize = 2;
+    var len: usize = text[1];
+    if (len >= 0x80) {
+        const n = len & 0x7f;
+        if (n == 0 or n > 4 or text.len < head + n) return false;
+        len = 0;
+        for (text[head..][0..n]) |b| len = len << 8 | b;
+        head += n;
+    }
+    return text.len - head == len and std.mem.startsWith(u8, text[head..], &.{ 0x02, 0x01 });
+}
 
 /// `Proc-Type:` / `DEK-Info:` style: a non-empty token of letters, digits
 /// and '-', then ':'. Over a body line this reads no character unless the
@@ -309,6 +334,48 @@ test "iterator: blocks in order, other text ignored, END must match" {
         var it2: Iterator = .init(bad);
         try t.expectError(error.InvalidPem, it2.next());
     }
+}
+
+test "iterator: a private key's DER is not walked; PEM behind any other text is" {
+    const vectors = @import("vectors.zig");
+    var buf: [8192]u8 = undefined;
+    for (vectors.cases) |c| {
+        // PEM, and PEM with text before it (one that starts like a SEQUENCE).
+        var it: Iterator = .init(c.pem);
+        const b = (try it.next()).?;
+        var lead_buf: [12 * 1024]u8 = undefined;
+        for ([_][]const u8{ "key of the test\n", "0\x82\x01\x00\x02\x01\x00\n", "0" }) |lead| {
+            const text = try std.fmt.bufPrint(&lead_buf, "{s}{s}", .{ lead, c.pem });
+            var lit: Iterator = .init(text);
+            try std.testing.expectEqualStrings(b.body, (try lit.next()).?.body);
+        }
+        // The DER: no block, and the walk already stands at its end. One octet
+        // more or less and it is ordinary text again.
+        const der = try b.decode(&buf);
+        var dit: Iterator = .init(der);
+        try std.testing.expectEqual(der.len, dit.pos);
+        try std.testing.expectEqual(@as(?Block, null), try dit.next());
+        buf[der.len] = 0;
+        try std.testing.expectEqual(@as(usize, 0), Iterator.init(buf[0 .. der.len + 1]).pos);
+        try std.testing.expectEqual(@as(usize, 0), Iterator.init(der[0 .. der.len - 1]).pos);
+    }
+}
+
+test "isKeyDer: the header forms, at the lengths where they change" {
+    const yes = [_][]const u8{ "\x30\x03\x02\x01\x00", "\x30\x81\x03\x02\x01\x00", "\x30\x84\x00\x00\x00\x03\x02\x01\x00" };
+    for (yes) |text| try t.expect(isKeyDer(text));
+    const no = [_][]const u8{
+        "", "0", "\x30\x03\x02", // too short
+        "\x31\x03\x02\x01\x00", // a SET
+        "\x30\x80\x02\x01\x00", // indefinite length
+        "\x30\x85\x00\x00\x00\x00\x03\x02\x01\x00", // five length octets
+        "\x30\x84\x00\x00", // the length runs past the text
+        "\x30\x03\x30\x01\x00", // no version first
+        "\x30\x03\x02\x02\x00", // a two-octet INTEGER
+        "\x30\x04\x02\x01\x00",
+        "\x30\x02\x02\x01\x00",
+    };
+    for (no) |text| try t.expect(!isKeyDer(text));
 }
 
 test "tokenMask classifies every byte" {

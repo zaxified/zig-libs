@@ -39,8 +39,8 @@ const certs = @import("certs.zig");
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 const Sha384 = std.crypto.hash.sha2.Sha384;
-const P256 = std.crypto.ecc.P256;
-const P384 = std.crypto.ecc.P384;
+const P256 = @import("p256").P256;
+const P384 = @import("p384").P384;
 const p521 = @import("p521");
 const EcdsaP521 = p521.EcdsaP521Sha512;
 const Aes128 = std.crypto.core.aes.Aes128;
@@ -1978,7 +1978,9 @@ fn isCurve25519Kex(name: []const u8) bool {
 
 // ── NIST ECDH (RFC 5656 §4: ecdh-sha2-nistp256 / -nistp384) ─────────────────
 
-/// One `ecdh-sha2-nist*` method: the curve (std's, constant-time `mul`) and
+/// One `ecdh-sha2-nist*` method: the curve (the `p256`, `p384`, `p521`
+/// modules' constant-time `mul`; not std's, whose table select an optimizer
+/// may turn into branches on the scalar) and
 /// the exchange-hash function RFC 5656 §6.2.1 pairs with it. `pub` so the
 /// server role (`server.ecdhNistKexServer`) uses the same table.
 pub const EcdhNist = enum {

@@ -272,7 +272,7 @@ pub const module_list = [_]Module{
     .{ .name = "sealedbox", .libs = &.{"crypto"}, .deps = &.{ "ct25519", "b64ct", "chachapoly" }, .test_deps = &.{"testkit"} },
     .{ .name = "rsa", .libs = &.{ "crypto", "net", "web" }, .deps = &.{ "asn1ber", "montint", "aescbc", "aes192", "b64ct", "keycodec", "aesct" }, .test_deps = &.{"testkit"}, .heavy = true }, // aesct: the OpenSSH aes256-ctr/cbc key schedule (table-free on std's software AES backend)
     .{ .name = "blindrsa", .libs = &.{"crypto"}, .deps = &.{"rsa"}, .test_deps = &.{"testkit"} },
-    .{ .name = "ssh", .libs = &.{"net"}, .deps = &.{ "rsa", "montint", "aes192", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
+    .{ .name = "ssh", .libs = &.{"net"}, .deps = &.{ "rsa", "montint", "aes192", "p256", "p384", "p521", "keycodec", "aesgcm", "mlkem", "netaddr", "des" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
     .{ .name = "netconf", .libs = &.{"net"}, .deps = &.{ "ssh", "xml" }, .test_deps = &.{"testkit"} },
     .{ .name = "nftables", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"}, .netns = true },
     .{ .name = "trie", .libs = &.{"storage"}, .test_deps = &.{"testkit"} },
@@ -376,9 +376,9 @@ pub const module_list = [_]Module{
     .{ .name = "opcua", .libs = &.{"net"}, .deps = &.{ "rsa", "x509" }, .test_deps = &.{"testkit"}, .heavy = true, .live = true },
     .{ .name = "noise", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "mlkem" }, .test_deps = &.{"testkit"} },
     .{ .name = "x509", .libs = &.{ "crypto", "net" }, .deps = &.{ "rsa", "slhdsa", "p521", "p256", "netaddr" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} },
-    .{ .name = "ocsp", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "p256", "datefmt" }, .heavy = true, .test_deps = &.{"testkit"} },
+    .{ .name = "ocsp", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "p256", "p384", "datefmt" }, .heavy = true, .test_deps = &.{"testkit"} },
     .{ .name = "ocspcache", .libs = &.{"crypto"}, .deps = &.{ "ocsp", "http", "x509" }, .test_deps = &.{"testkit"}, .timing = true, .loopback = true },
-    .{ .name = "dnssec", .libs = &.{"net"}, .deps = &.{ "dns", "rsa", "base32", "ed448" }, .test_deps = &.{"testkit"} },
+    .{ .name = "dnssec", .libs = &.{"net"}, .deps = &.{ "dns", "rsa", "p256", "p384", "base32", "ed448" }, .test_deps = &.{"testkit"} },
     .{ .name = "dnp3", .libs = &.{"net"}, .deps = &.{ "aeskw", "aesgcm" }, .test_deps = &.{"testkit"} },
     .{ .name = "slhdsa", .libs = &.{"crypto"}, .test_deps = &.{"testkit"}, .heavy = true },
     .{ .name = "falcon", .libs = &.{"crypto"}, .test_deps = &.{"testkit"} },
@@ -386,7 +386,7 @@ pub const module_list = [_]Module{
     .{ .name = "dtls", .libs = &.{"crypto"}, .deps = &.{ "rsa", "x509", "chachapoly", "aesgcm", "aesccm", "tls13", "mlkem", "tlsresume", "aesct" }, .test_deps = &.{"testkit"} },
     .{ .name = "tlsclient", .libs = &.{ "crypto", "net" }, .deps = &.{ "x509", "p256", "p384", "p521", "rsa", "tlsresume", "ct25519", "mlkem", "aesgcm", "hpke", "keycodec", "tls13" }, .test_deps = &.{"testkit"}, .loopback = true }, // x509: RFC 5280 chain verification + DER guard; aesgcm: AES-GCM records
     .{ .name = "tls13", .libs = &.{"crypto"}, .deps = &.{ "x509", "rsa", "ct25519", "p256", "p384", "p521", "mlkem", "montint" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"benchkit"} }, // shared TLS 1.3 core of dtls and (planned) tlsserver
-    .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
+    .{ .name = "tlsserver", .libs = &.{ "crypto", "net" }, .deps = &.{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, .test_deps = &.{ "testkit", "tlsclient" }, .bench_deps = &.{"tlsclient"} }, // TLS 1.3 server (rustls scope incl. QUIC mode)
     .{ .name = "tlsresume", .libs = &.{"crypto"}, .deps = &.{"aesgcm"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"tlsserver"} },
     .{ .name = "quic-crypto", .libs = &.{"crypto"}, .deps = &.{ "chachapoly", "aesgcm", "aesct" }, .test_deps = &.{"testkit"} }, // aesct: the header-protection AES key schedule (table-free on std's software AES backend)
     .{ .name = "sandbox", .libs = &.{"os"} },

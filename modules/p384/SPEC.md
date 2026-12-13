@@ -142,6 +142,8 @@ retry bit (a candidate ≥ n, probability < 2^−190 per signature).
 `Fe.fromBytes`/`fromSec1` (one branch on a public encoding's verdict); `Fe.sqrt` (decompression
 of a public point).
 
+**Known gap, open:** `mont.zig` `condSub`'s mask has no optimization barrier (see *Backlog / deferred*).
+
 **Dead stack** (CONVENTIONS.md §2.1.1): every secret entry point runs under `burn.run`
 (`mul_burn` 24 KiB, `sign_burn` 24 KiB, p521's sizes); `stackprobe_test.zig` (testkit) probes
 generate/fromSecretKey/sign/ecdh/mul in ReleaseFast: green.
@@ -250,5 +252,13 @@ inversions now run as safegcd).
 
 ## Backlog / deferred
 
+- **`condSub` needs the barrier `Fe.cMov` has (found 2026-12-13, not fixed).** In a ReleaseSafe build with
+  `valgrind = true` LLVM compiles the last select of the Montgomery product (`src/mont.zig`, `condSub`) to a jump: 3
+  contexts in a signature, 2 in an ECDH. Two of the places always go the same way; the third, the reduction of the
+  ECDSA scalar, depends on about one fixed bit of the static key. A normal build shows none of it: in ReleaseFast and
+  ReleaseSafe without Valgrind requests (the default of every optimized build) the same programs have no jump there,
+  counted in the disassembly, and the ctgrind rows are ReleaseFast. So this is hardening, as `Fe.cMov`'s barrier was.
+  The fix is one helper and one line: `keep` through `blackBox`, as in p256. To re-measure with it: the p384 ctgrind
+  rows on skylake and `x86_64`, the digests of every module whose harness links p384, and sign / ECDH in the bench.
 - **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `p384_montjdouble`/`p384_montjadd`, `bignum_montmul_p384`/`bignum_montsqr_p384`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
 - ECDH is the one row behind aws-lc's s2n-bignum code (1.10×, spread 2.6 %, inside P1's 1.25×; measured 2026-12-05); the arm64 path above would be measured on the CI's arm64 runners.

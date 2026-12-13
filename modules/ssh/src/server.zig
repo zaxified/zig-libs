@@ -45,6 +45,8 @@ const burn = @import("burn.zig");
 const Ed25519 = std.crypto.sign.Ed25519;
 const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+const p256_mod = @import("p256");
+const p384_mod = @import("p384");
 const EcdsaP521 = @import("p521").EcdsaP521Sha512;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Sha512 = std.crypto.hash.sha2.Sha512;
@@ -114,6 +116,12 @@ pub const HostKey = union(enum) {
     /// `ecdsa-sha2-nistp256` (RFC 5656). Included because
     /// `std.crypto.sign.ecdsa.EcdsaP256Sha256.KeyPair` already exists and the
     /// shape mirrors `ed25519` exactly — no extra parsing machinery needed.
+    /// The type is std's, the secret work is not: loading and signing go
+    /// through the `p256` / `p384` modules, because std's base-point
+    /// multiplication can branch on the secret (see `ecdsaPairFromScalar`).
+    /// A caller that builds the pair itself with std's
+    /// `KeyPair.fromSecretKey` / `generate` has that branch in its own
+    /// program; `ecdsaPairFromScalar` is the way around it.
     ecdsa_p256: EcdsaP256.KeyPair,
     /// `ecdsa-sha2-nistp384` (RFC 5656), the same shape on P-384 / SHA-384.
     ecdsa_p384: EcdsaP384.KeyPair,
@@ -373,9 +381,13 @@ pub const HostKey = union(enum) {
                 messages.writeString(&w, self.algorithmNameFor(rsa_hash)) catch unreachable;
                 messages.writeString(&w, raw) catch unreachable;
             },
-            .ecdsa_p256 => |*kp| signEcdsa(kp, "ecdsa-sha2-nistp256", data, &w),
-            .ecdsa_p384 => |*kp| signEcdsa(kp, "ecdsa-sha2-nistp384", data, &w),
-            .ecdsa_p521 => |*kp| signEcdsa(kp, "ecdsa-sha2-nistp521", data, &w),
+            .ecdsa_p256 => |*kp| signEcdsa(p256_mod.EcdsaP256Sha256, &kp.secret_key.bytes, "ecdsa-sha2-nistp256", data, &w),
+            .ecdsa_p384 => |*kp| signEcdsa(p384_mod.EcdsaP384Sha384, &kp.secret_key.bytes, "ecdsa-sha2-nistp384", data, &w),
+            .ecdsa_p521 => |*kp| {
+                const sig = kp.sign(data, null) catch
+                    @panic("ecdsa host-key signing failed on a validated key");
+                writeEcdsaSig("ecdsa-sha2-nistp521", &sig.r, &sig.s, &w);
+            },
             .mldsa44_ed25519 => |*kp| signHybrid(kp, data, &w),
         }
         return w.buffered();
@@ -394,15 +406,56 @@ noinline fn signHybrid(kp: *const mldsa_ed25519.KeyPair, data: []const u8, w: *s
     messages.writeString(w, &sig) catch unreachable;
 }
 
+/// Signs through the sibling curve module `S` with the scalar of a std pair.
+fn signEcdsa(comptime S: type, scalar: *const [S.SecretKey.encoded_length]u8, comptime name: []const u8, data: []const u8, w: *std.Io.Writer) void {
+    var sk: S.SecretKey = .{ .bytes = scalar.* };
+    defer std.crypto.secureZero(u8, &sk.bytes);
+    var sig: S.Signature = undefined;
+    S.signWithSecretKey(&sig, &sk, data, null) catch
+        @panic("ecdsa host-key signing failed on a validated key");
+    writeEcdsaSig(name, &sig.r, &sig.s, w);
+}
+
+/// The std ECDSA key pair `E.KeyPair` (P-256 or P-384) of the big-endian
+/// private scalar `scalar`, its public point computed by the `p256` / `p384`
+/// module. Use this instead of `E.KeyPair.fromSecretKey`: in a program that
+/// multiplies only the base point, std's field addition is compiled to a
+/// branch on a borrow bit of the unblinded intermediate point.
+/// `error.InvalidPrivateKey` for a scalar outside [1, n - 1]; `out` is then
+/// zeroed.
+pub fn ecdsaPairFromScalar(comptime E: type, out: *E.KeyPair, scalar: *const [E.SecretKey.encoded_length]u8) error{InvalidPrivateKey}!void {
+    burn.run(burn.sign_burn, error{InvalidPrivateKey}!void, ecdsaPairBody, .{ E, out, scalar }) catch |e| {
+        std.crypto.secureZero(u8, std.mem.asBytes(out));
+        return e;
+    };
+}
+
+fn ecdsaPairBody(comptime E: type, out: *E.KeyPair, scalar: *const [E.SecretKey.encoded_length]u8) error{InvalidPrivateKey}!void {
+    const S, const order = switch (E) {
+        EcdsaP256 => .{ p256_mod.EcdsaP256Sha256, p256_mod.P256.scalar },
+        EcdsaP384 => .{ p384_mod.EcdsaP384Sha384, p384_mod.P384.scalar },
+        else => @compileError("ecdsaPairFromScalar: std's ECDSA P-256 or P-384"),
+    };
+    // p256 and std take a scalar >= n here and refuse it only when signing.
+    order.rejectNonCanonical(scalar.*, .big) catch return error.InvalidPrivateKey;
+    var sk: S.SecretKey = .{ .bytes = scalar.* };
+    defer std.crypto.secureZero(u8, &sk.bytes);
+    var pair: S.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+    S.KeyPair.fromSecretKeyInto(&pair, &sk) catch return error.InvalidPrivateKey;
+    out.secret_key.bytes = scalar.*;
+    const sec1 = pair.public_key.toUncompressedSec1();
+    std.valgrind.memcheck.makeMemDefined(&sec1); // ctgrind: the public key is public
+    out.public_key = E.PublicKey.fromSec1(&sec1) catch return error.InvalidPrivateKey;
+}
+
 /// RFC 5656 §3.1.2 signature blob: `string name || string(mpint r || mpint s)`
 /// (NOT the fixed-width form; `transport.verifyEcdsa` reads it back).
-fn signEcdsa(kp: anytype, comptime name: []const u8, data: []const u8, w: *std.Io.Writer) void {
-    const sig = kp.sign(data, null) catch
-        @panic("ecdsa host-key signing failed on a validated key");
+fn writeEcdsaSig(name: []const u8, r: []const u8, s: []const u8, w: *std.Io.Writer) void {
     var inner_buf: [160]u8 = undefined; // P-521: 2 x (4 + 1 + 66)
     var iw: std.Io.Writer = .fixed(&inner_buf);
-    messages.writeMpint(&iw, &sig.r) catch unreachable;
-    messages.writeMpint(&iw, &sig.s) catch unreachable;
+    messages.writeMpint(&iw, r) catch unreachable;
+    messages.writeMpint(&iw, s) catch unreachable;
     messages.writeString(w, name) catch unreachable;
     messages.writeString(w, iw.buffered()) catch unreachable;
 }
@@ -668,8 +721,10 @@ fn parseEcdsaBody(
     @memcpy(scalar[scalar.len - trimmed.len ..], trimmed);
     defer std.crypto.secureZero(u8, &scalar);
 
-    const sk = E.SecretKey.fromBytes(scalar) catch return error.InvalidPrivateKey;
-    out.* = E.KeyPair.fromSecretKey(sk) catch return error.InvalidPrivateKey;
+    if (E == EcdsaP521) {
+        const sk = E.SecretKey.fromBytes(scalar) catch return error.InvalidPrivateKey;
+        out.* = E.KeyPair.fromSecretKey(sk) catch return error.InvalidPrivateKey;
+    } else try ecdsaPairBody(E, out, &scalar);
     // Do not trust the parsed `d` (or the container's own `Q`, which is never
     // even read into a value above): rebuild K_S through publicBlob and
     // require it to equal the container's plaintext public blob byte for
@@ -3692,6 +3747,7 @@ const ContainerParts = struct {
     priv_pub_flip: bool = false, // ed25519: damage the public half of priv
     pad: enum { normal, full_block, bad_byte } = .normal,
     d: ?[]const u8 = null, // p256: the private scalar's wire bytes
+    q_of: [32]u8 = @splat(0x42), // p256: the scalar the public point belongs to
 
     fn build(p: ContainerParts, bin: *[1024]u8) ![]const u8 {
         var pub_blob_buf: [256]u8 = undefined;
@@ -3715,7 +3771,7 @@ const ContainerParts = struct {
                 try messages.writeString(&pw, priv[0 .. 64 + p.priv_extra.len]);
             },
             .p256 => {
-                const d: [32]u8 = @splat(0x42);
+                const d = p.q_of;
                 const kp = try EcdsaP256.KeyPair.fromSecretKey(try EcdsaP256.SecretKey.fromBytes(d));
                 const q = kp.public_key.toUncompressedSec1();
                 try messages.writeString(&pbw, "ecdsa-sha2-nistp256");
@@ -3798,6 +3854,73 @@ test "parseContainerHeader / parseEd25519Body / parseEcdsaBody: each framing rul
         switch (c.p.kind) {
             .ed25519 => try t.expectError(c.err, parseEd25519Body(&kp, b, "")),
             .p256 => try t.expectError(c.err, parseEcdsaP256Body(&ep, b, "")),
+        }
+    }
+}
+
+test "ecdsa host key: a scalar >= n is refused at load, even when its public point matches" {
+    const t = std.testing;
+    var bin: [1024]u8 = undefined;
+    var one: [32]u8 = @splat(0);
+    one[31] = 1;
+    // d = n + 1 gives the same point as d = 1, so only the range tells them apart.
+    // Accepted here, it would stop the first signature with a panic.
+    var d: [32]u8 = undefined;
+    std.mem.writeInt(u256, &d, p256_mod.P256.scalar.field_order + 1, .big);
+    var ep: EcdsaP256.KeyPair = undefined;
+    const good = try (ContainerParts{ .kind = .p256, .d = &one, .q_of = one }).build(&bin);
+    try parseEcdsaP256Body(&ep, good, "");
+    try t.expectEqualSlices(u8, &one, &ep.secret_key.bytes);
+    const bad = try (ContainerParts{ .kind = .p256, .d = &d, .q_of = one }).build(&bin);
+    try t.expectError(error.InvalidPrivateKey, parseEcdsaP256Body(&ep, bad, ""));
+}
+
+test "ecdsaPairFromScalar: std's own pair on P-256 and P-384; 0, n and n + 1 refused, out zeroed" {
+    const t = std.testing;
+    var prng: std.Random.DefaultPrng = .init(0x5fa1);
+    inline for (.{ EcdsaP256, EcdsaP384 }, .{ p256_mod.P256, p384_mod.P384 }) |E, C| {
+        const N = E.SecretKey.encoded_length;
+        for (0..8) |_| {
+            var d: [N]u8 = undefined;
+            prng.random().bytes(&d);
+            d[0] &= 0x7f;
+            const want = try E.KeyPair.fromSecretKey(try E.SecretKey.fromBytes(d));
+            var got: E.KeyPair = undefined;
+            try ecdsaPairFromScalar(E, &got, &d);
+            try t.expectEqualSlices(u8, &want.secret_key.bytes, &got.secret_key.bytes);
+            try t.expectEqualSlices(u8, &want.public_key.toUncompressedSec1(), &got.public_key.toUncompressedSec1());
+        }
+        var n: [N]u8 = undefined;
+        std.mem.writeInt(@Int(.unsigned, 8 * N), &n, C.scalar.field_order, .big);
+        var n1 = n; // n + 1 (n is odd): a valid point, so only the range tells it from 1
+        n1[N - 1] += 1;
+        for ([_][N]u8{ @splat(0), n, n1 }) |bad| {
+            var got: E.KeyPair = undefined;
+            @memset(std.mem.asBytes(&got), 0xaa);
+            try t.expectError(error.InvalidPrivateKey, ecdsaPairFromScalar(E, &got, &bad));
+            try t.expect(std.mem.allEqual(u8, std.mem.asBytes(&got), 0));
+        }
+    }
+}
+
+test "ecdsa host-key signatures: P-256 byte-identical to std's, P-384 the p384 module's RFC 6979 one, both verify under std" {
+    const t = std.testing;
+    inline for (.{ fixture_ecdsa_p256_key, fixture_ecdsa_p384_key }, .{ "ecdsa_p256", "ecdsa_p384" }, .{ EcdsaP256, EcdsaP384 }) |text, field, E| {
+        var hk: HostKey = undefined;
+        try HostKey.fromOpenSSH(&hk, text, null);
+        const kp = &@field(hk, field);
+        for ([_][]const u8{ "", "exchange hash", &@as([200]u8, @splat(0xc3)) }) |msg| {
+            const blob = try hk.sign(t.allocator, msg);
+            defer t.allocator.free(blob);
+            const want: E.Signature = if (E == EcdsaP256) try kp.sign(msg, null) else blk: {
+                const pair = try p384_mod.EcdsaP384Sha384.KeyPair.fromSecretKey(.{ .bytes = kp.secret_key.bytes });
+                break :blk .fromBytes((try pair.sign(msg, null)).toBytes());
+            };
+            try want.verify(msg, kp.public_key);
+            var buf: [256]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            writeEcdsaSig(hk.algorithmName(), &want.r, &want.s, &w);
+            try t.expectEqualSlices(u8, w.buffered(), blob);
         }
     }
 }
@@ -4320,6 +4443,13 @@ const load_probe = struct {
     fn ecdsa384() HostKey.FromOpenSSHError!void {
         return parseEcdsaP384OpenSSH(&p384, bin[2], "");
     }
+    var scalar: [48]u8 = undefined;
+    fn pair256() void {
+        ecdsaPairFromScalar(EcdsaP256, &p256, scalar[0..32]) catch unreachable;
+    }
+    fn pair384() void {
+        ecdsaPairFromScalar(EcdsaP384, &p384, &scalar) catch unreachable;
+    }
 };
 
 test "STACKPROBE: the container parsers, called directly, leave no key residue" {
@@ -4333,6 +4463,13 @@ test "STACKPROBE: the container parsers, called directly, leave no key residue" 
     _ = try load_probe.P.run("parseEd25519OpenSSH", load_probe.ed25519, .{}, &.{&load_probe.ed.secret_key.bytes}, .{});
     _ = try load_probe.P.run("parseEcdsaP256OpenSSH", load_probe.ecdsa256, .{}, &.{&load_probe.p256.secret_key.bytes}, .{});
     _ = try load_probe.P.run("parseEcdsaP384OpenSSH", load_probe.ecdsa384, .{}, &.{&load_probe.p384.secret_key.bytes}, .{});
+}
+
+test "STACKPROBE: ecdsaPairFromScalar leaves no scalar on the dead stack" {
+    try load_probe.sp.skipUnlessOptimized();
+    std.crypto.hash.sha2.Sha384.hash("ssh probe scalar", &load_probe.scalar, .{});
+    _ = try load_probe.P.run("ecdsaPairFromScalar p256", load_probe.pair256, .{}, &.{load_probe.scalar[0..32]}, .{});
+    _ = try load_probe.P.run("ecdsaPairFromScalar p384", load_probe.pair384, .{}, &.{&load_probe.scalar}, .{});
 }
 
 test "checkHostCertificate: the key must be one of host_keys (by address), the certificate a host certificate for it" {

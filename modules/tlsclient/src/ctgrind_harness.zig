@@ -23,6 +23,8 @@
 //!  * `cv` — `Client.signCertificateVerify` (the module's TLS 1.3
 //!    client-certificate addition) with the client private key tainted, for
 //!    all three key types (P-256, P-384, Ed25519).
+//!  * `load` — `ClientKeyPair.fromPem` with the private scalar of the P-256
+//!    and the P-384 key tainted (`load` below).
 //!
 //! The in-file pattern is this module's own files; std's X25519/ML-KEM/
 //! P-256/P-384/AES-GCM/HKDF carry their own constant-time story and are
@@ -49,7 +51,7 @@ const K = std.crypto.kdf.hkdf.Hkdf(HmacT);
 const Aead = std.crypto.aead.aes_gcm.Aes128Gcm;
 const Es256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
-const Target = enum { kex, cv };
+const Target = enum { kex, cv, load };
 const Taint = enum { yes, no };
 
 fn derive(comptime tag: []const u8, comptime len: usize) [len]u8 {
@@ -264,6 +266,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("valgrind_support={} target={t}\n", .{ builtin.valgrind_support, target });
 
     switch (target) {
+        .load => try load(taint),
         .kex => {
             entropy = derive("tls-kex-entropy", Client.Options.entropy_len);
             try buildFlight();
@@ -320,4 +323,30 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+// ── the client key's load (`load`) ──────────────────────────────────────────
+
+/// `ClientKeyPair.fromPem` of the P-256 and P-384 DER keys with the private
+/// scalar's octets tainted: the DER walk, the scalar's range verdict and the
+/// public point compared with the leaf's (`keypair.ecMatches`).
+fn load(taint: Taint) !void {
+    const ClientKeyPair = @import("keypair.zig").ClientKeyPair;
+    inline for (.{ "p256", "p384" }, .{ 32, 48 }) |curve, n| {
+        var buf: [1 << 16]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        const gpa = fba.allocator();
+        const chain = @embedFile("testdata/client-" ++ curve ++ ".pem");
+        const der = try gpa.dupe(u8, @embedFile("testdata/client-" ++ curve ++ ".key.der"));
+        // SEC1: SEQUENCE { INTEGER 1, OCTET STRING scalar, ... }.
+        const at = std.mem.find(u8, der, &.{ 0x02, 0x01, 0x01, 0x04, n }).? + 5;
+        if (taint == .yes) std.valgrind.memcheck.makeMemUndefined(der[at..][0..n]);
+        var kp: ClientKeyPair = undefined;
+        try ClientKeyPair.fromPem(&kp, gpa, chain, der, null);
+        switch (kp.key) {
+            .ecdsa_secp256r1_sha256 => |s| std.debug.print("p256 ctgrind_result={x}\n", .{s}),
+            .ecdsa_secp384r1_sha384 => |s| std.debug.print("p384 ctgrind_result={x}\n", .{s}),
+            else => unreachable,
+        }
+    }
 }

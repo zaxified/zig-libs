@@ -36,8 +36,10 @@ const x509 = @import("x509");
 const Client = @import("Client.zig");
 const burn = @import("burn.zig");
 
-const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
-const EcdsaP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+// Not std's: this module multiplies only the base point by the key's scalar
+// (`ecMatches`), and std's code for that case branches on it.
+const EcdsaP256 = @import("p256").EcdsaP256Sha256;
+const EcdsaP384 = @import("p384").EcdsaP384Sha384;
 const Ed25519 = std.crypto.sign.Ed25519;
 const PrivateKey = Client.ClientAuth.PrivateKey;
 
@@ -69,7 +71,9 @@ pub const Error = error{
 };
 
 /// The burn of `fromPem`'s body: the key DER buffer (16 KiB), PBKDF2 and the
-/// EC public-key derivation for the match check below it.
+/// EC public-key derivation for the match check below it. An EC key dirties
+/// 38 KiB in ReleaseFast (2026-12-13) above the `p256` / `p384` frames, which
+/// those modules burn.
 const key_burn = 64 * 1024;
 
 /// The burn of an ML-DSA key's expansion from its seed (std's
@@ -594,4 +598,27 @@ test "mutation 2026-12-03: keycodec's seed and expanded-key lengths are std's, s
     var kd2: DerBuf = .{};
     const short_both = mldsaKeyDer(&kd2, &mldsa44_oid, &seed, &@as([100]u8, @splat(1)));
     try testing.expectError(error.MissingPrivateKey, kp.fromPem(testing.allocator, cert_pem, short_both, null));
+}
+
+test "STACKPROBE: ClientKeyPair.fromPem leaves no EC scalar on the dead stack" {
+    const sp = @import("testkit").stackprobe;
+    try sp.skipUnlessOptimized();
+    const P = sp.Probe(.{ .window = 256 * 1024 });
+    const S = struct {
+        var pair: ClientKeyPair = undefined;
+        fn load(chain: []const u8, key: []const u8) void {
+            ClientKeyPair.fromPem(&pair, testing.allocator, chain, key, null) catch unreachable;
+            pair.deinit(testing.allocator);
+        }
+    };
+    inline for (.{ "p256", "p384" }, .{ 32, 48 }) |curve, n| {
+        const der = @embedFile("testdata/client-" ++ curve ++ ".key.der");
+        // SEC1: SEQUENCE { INTEGER 1, OCTET STRING scalar, ... }.
+        const at = std.mem.find(u8, der, &.{ 0x02, 0x01, 0x01, 0x04, n }).? + 5;
+        var buf: [1024]u8 = undefined;
+        const pem_text = derToPem(&buf, "EC PRIVATE KEY", der);
+        const chain = @embedFile("testdata/client-" ++ curve ++ ".pem");
+        _ = try P.run("fromPem " ++ curve ++ " DER", S.load, .{ chain, der }, &.{der[at..][0..n]}, .{});
+        _ = try P.run("fromPem " ++ curve ++ " PEM", S.load, .{ chain, pem_text }, &.{der[at..][0..n]}, .{});
+    }
 }

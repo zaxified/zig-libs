@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
-//! Dead-stack probe (`testkit.stackprobe`) for `sign.signRrset`, the one
-//! entry point that holds a zone signing key: per algorithm, the secret
-//! scalar / seed as needles and a burn required below the call (residue
-//! rule). ReleaseFast only (`skipUnlessOptimized`).
+//! Dead-stack probe (`testkit.stackprobe`) for the two entry points that hold a
+//! zone signing key, `sign.signRrset` (per algorithm) and
+//! `sign.ecdsaPairFromScalar`: the secret scalar / seed as needles and a burn
+//! required below the call (residue rule). ReleaseFast only
+//! (`skipUnlessOptimized`).
 
 const std = @import("std");
 const dns = @import("dns");
@@ -60,4 +61,20 @@ test "STACKPROBE: signRrset leaves no zone signing key on the dead stack" {
     _ = try P.run("signRrset ed25519", signFree, .{sign.SigningKey{ .ed25519 = &kped }}, &.{kped.secret_key.bytes[0..32]}, .{});
     _ = try P.run("signRrset ed448", signFree, .{sign.SigningKey{ .ed448 = &kp448 }}, &.{&seed448}, .{});
     _ = try P.run("signRrset rsa_sha256", signFree, .{sign.SigningKey{ .rsa_sha256 = &kprsa.secret_key }}, &.{}, .{});
+}
+
+test "STACKPROBE: ecdsaPairFromScalar leaves no scalar on the dead stack" {
+    try sp.skipUnlessOptimized();
+    const S = struct {
+        var d: [48]u8 = undefined;
+        fn p256() void {
+            sign.ecdsaPairFromScalar(EcdsaP256, &kp256, d[0..32]) catch unreachable;
+        }
+        fn p384() void {
+            sign.ecdsaPairFromScalar(EcdsaP384, &kp384, &d) catch unreachable;
+        }
+    };
+    std.crypto.hash.sha2.Sha384.hash("dnssec probe scalar", &S.d, .{});
+    _ = try P.run("ecdsaPairFromScalar p256", S.p256, .{}, &.{S.d[0..32]}, .{});
+    _ = try P.run("ecdsaPairFromScalar p384", S.p384, .{}, &.{&S.d}, .{});
 }

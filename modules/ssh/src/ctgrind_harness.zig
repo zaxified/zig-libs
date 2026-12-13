@@ -4,7 +4,7 @@
 //! `group16-sha512`).
 //!
 //! Usage: ctgrind-ssh <target> <yes|no>
-//!   targets: dh | ffpow | ecdh | gex | pem | pemstd
+//!   targets: dh | ffpow | ecdh | gex | pem | pemstd | ecload | ecsign
 //!
 //! * `dh` — taints the DH secret `x` and computes `e = g^x` and `K = f^x` in
 //!   both groups through `dhPowModPrime` (montint `powMont`).
@@ -14,7 +14,7 @@
 //!   the leak, and the `dh` zero means nothing until it is understood.
 //! * `ecdh` — `ecdh-sha2-nistp256` / `-nistp384`: taints the
 //!   ephemeral scalar and runs our key-pair construction (`fromScalar`), the
-//!   shared secret against a peer point (`ecdhNistShared`, std's `mul`) and
+//!   shared secret against a peer point (`ecdhNistShared`) and
 //!   `K`'s encoding plus the exchange hash (`ecdhNistFinish`). `fromScalar`'s
 //!   zero-test verdict is declassified at its source: while it
 //!   was counted, an early-exit zero test moved that one context from the
@@ -34,6 +34,10 @@
 //!   (`std.mem.findPos` = Boyer-Moore-Horspool for the END line,
 //!   `std.base64.standard.Decoder`; its whitespace branch is left out, see
 //!   `pem`). Its row must stay non-zero in the `std.mem` and `std.base64` sources.
+//!
+//! * `ecload`, `ecsign` — the ECDSA host keys on P-256 and P-384: the scalar
+//!   tainted in the container and parsed, and tainted in the loaded key and
+//!   signed with (see `hostKeyTarget`).
 //!
 //! `K` is printed as `ctgrind_result=` (the witness and the output pin). The
 //! one in-file context `dh` keeps is `stripLeadingZeros` on `K`: an SSH mpint
@@ -77,6 +81,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (std.mem.eql(u8, target, "pem") or std.mem.eql(u8, target, "pemstd")) {
         return pem(std.mem.eql(u8, target, "pemstd"), t);
     }
+
+    if (std.meta.stringToEnum(HostTarget, target)) |h| return hostKeyTarget(h, t);
 
     if (std.mem.eql(u8, target, "gex")) {
         for (groups) |name| try gex(name, random, t);
@@ -224,4 +230,62 @@ fn pem(control: bool, t: Taint) !void {
     const dlen = try dec.calcSizeForSlice(b64[0..n]);
     try dec.decode(out2[0..dlen], b64[0..n]);
     std.debug.print("seed_chars={d} ctgrind_result={x}\n", .{ last - first, out2[seed_off..][0..32] });
+}
+
+// ── ECDSA host keys (`ecload`, `ecsign`) ────────────────────────────────────
+//
+// `parseEcdsaP256OpenSSH` / `parseEcdsaP384OpenSSH` with the private scalar's
+// octets tainted in the container, and `HostKey.sign` with the loaded scalar
+// tainted. The secret work belongs to the `p256` / `p384` modules. With std's
+// curves instead, both rows jump in the field addition (`cmovznzU64`) of every
+// window of the base-point multiplication; such a program must hold no other
+// multiplication by std's `mul`, or the generic copy is measured, which has no
+// jump. Nothing in this harness calls std's P-256 / P-384 `mul` (`ecdh` runs
+// on the same modules), so these rows see that case.
+
+const server = root.server;
+const vectors = @import("hostkey_vectors.zig");
+const HostTarget = enum { ecload, ecsign };
+const Es256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+const Es384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+
+/// The openssh-key-v1 container of a PEM host key.
+fn container(text: []const u8, out: []u8) ![]u8 {
+    var b64: [8192]u8 = undefined;
+    var n: usize = 0;
+    const bs = (std.mem.find(u8, text, pem_begin) orelse return error.NoPem) + pem_begin.len;
+    const be = std.mem.findPos(u8, text, bs, pem_end) orelse return error.NoPem;
+    for (text[bs..be]) |c| if (!isPemSpace(c)) {
+        b64[n] = c;
+        n += 1;
+    };
+    const len = try std.base64.standard.Decoder.calcSizeForSlice(b64[0..n]);
+    try std.base64.standard.Decoder.decode(out[0..len], b64[0..n]);
+    return out[0..len];
+}
+
+fn hostKeyTarget(h: HostTarget, t: Taint) !void {
+    inline for (.{ Es256, Es384 }, .{ vectors.ecdsa_p256_key, vectors.ecdsa_p384_key }, .{ "ecdsa_p256", "ecdsa_p384" }) |E, text, field| {
+        var hk: server.HostKey = undefined;
+        try server.HostKey.fromOpenSSH(&hk, text, null);
+        const d: *[E.SecretKey.encoded_length]u8 = &@field(hk, field).secret_key.bytes;
+        switch (h) {
+            .ecload => {
+                var bin_buf: [4096]u8 = undefined;
+                const bin = try container(text, &bin_buf);
+                const at = std.mem.find(u8, bin, d) orelse return error.NoScalar;
+                if (t == .yes) std.valgrind.memcheck.makeMemUndefined(bin[at..][0..d.len]);
+                var kp: E.KeyPair = undefined;
+                try (if (E == Es256) server.parseEcdsaP256OpenSSH(&kp, bin, "") else server.parseEcdsaP384OpenSSH(&kp, bin, ""));
+                std.debug.print("{s} ctgrind_result={x}\n", .{ field, kp.secret_key.bytes });
+            },
+            .ecsign => {
+                if (t == .yes) std.valgrind.memcheck.makeMemUndefined(d);
+                var buf: [4096]u8 = undefined;
+                var fba: std.heap.FixedBufferAllocator = .init(&buf);
+                const sig = try hk.sign(fba.allocator(), "exchange hash");
+                std.debug.print("{s} ctgrind_result={x} {x}\n", .{ field, sig, d.* });
+            },
+        }
+    }
 }

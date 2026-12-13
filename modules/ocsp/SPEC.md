@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-03 · mutation 2026-11-25 (422/448, 26 eq) · src 912ae70c311406c5
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OCSP_FUZZ) · ct n/a — public OCSP codec (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OCSP_FUZZ) · ct 2026-12-13 (ctgrind: ECDSA P-384 signing and key pair, `sign` 0 / `pair` 0 in-file; the codec is public data)
 
 **Performance:** not measured
 
@@ -62,7 +62,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   `createResponse(gpa, entries, key, opts)` builds a successful `OCSPResponse` with one `SingleResponse` per
   `ResponseEntry` (issuer certificate, serial, `CertStatus`, thisUpdate, optional nextUpdate, CertID hash — answer with
   the request's), `responseExtensions` carrying the request's nonce, and the signature of a `SigningKey`: RSA PKCS#1
-  v1.5 with SHA-256/384/512, ECDSA P-256 with SHA-256 (RFC 6979, no RNG), ECDSA P-384 with SHA-384, Ed25519. The
+  v1.5 with SHA-256/384/512, ECDSA P-256 with SHA-256 (RFC 6979, no RNG), ECDSA P-384 with SHA-384 (RFC 6979), Ed25519. The
   `ResponderID` is the responder certificate's name (OpenSSL's default) or key hash (Go's, OpenSSL's
   `OCSP_RESPID_KEY`); `embed_certs` fills `certs` (a delegate's certificate; OpenSSL embeds the signer by default, Go
   `template.Certificate`). `errorResponse(status)` is the five-byte `OCSPResponse` of RFC 6960 §2.3. `verify` accepts
@@ -294,6 +294,12 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
   (`OCSP_FUZZ=<runs>[,<first seed>]`, `OCSP_FUZZ_ONLY=parse|verify`); shared plumbing in
   `src/fuzz_test.zig`.
 - Run: `scripts/modtest ocsp`. No interop step; the oracles are the goldens above.
+- **Constant time (ctgrind):** rows `sign` (`createResponse` with a tainted P-384 scalar) and `pair`
+  (`p384PairFromScalar`), in a harness that multiplies the base point only (CONVENTIONS.md § 7.1); counts in
+  `scripts/checks/ctgrind-expected.tsv`. RSA and P-256 are measured in `rsa` and `p256`; Ed25519 is std's and not
+  measured here.
+- **Dead stack:** a ReleaseFast probe of `createResponse` (P-256, P-384) and `p384PairFromScalar` finds no scalar; the
+  curve modules burn their own frames.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 80 mutants over the responder side added since 2026-11-17 (purely additive, ~21 % of production lines, so a delta rather than a whole-module run); 79 killed, 1 equivalent (the `year > 9999` guard, redundant with the 15-byte GeneralizedTime buffer); four new tests in `src/responder_test.zig` built on hand-assembled DER requests.
 
@@ -312,7 +318,9 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
 
 ## Backlog / deferred
 
-None open.
+- **`createResponse` with an Ed25519 key has no dead-stack burn (found 2026-12-13).** The module has no `burn.zig`: `p256`,
+  `p384` and `rsa` burn their own frames, std's Ed25519 does not. The probe found no copy of the seed, 8.7 KiB stay
+  dirty after the call; the expanded key was not searched for. CONVENTIONS.md § 2.1.1 asks for a burn at the entry point.
 
 ## Anchoring
 

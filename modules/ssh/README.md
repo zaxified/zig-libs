@@ -82,9 +82,10 @@ no skips.
   (DH group exchange / group14/16 modexp); `p521` (ecdsa-sha2-nistp521 and
   ecdh-sha2-nistp521); `aes192` (`aes192-ctr`); `keycodec` (the host-key PEM
   block walk and its constant-time base64); `aesgcm` (`aes{128,256}-gcm@openssh.com`
-  packets).
-- **Crypto:** Zig `std.crypto` — X25519 (KEX; ML-KEM-768 from the `mlkem` module), Ed25519/P-256/P-384
-  (signatures), ChaCha20-Poly1305 / AES-CTR (ciphers; AES-GCM via the `aesgcm` module), SHA-2 /
+  packets); `p256` and `p384` (ecdsa-sha2-nistp256/384 signing and key load,
+  ecdh-sha2-nistp256/384).
+- **Crypto:** Zig `std.crypto` — X25519 (KEX; ML-KEM-768 from the `mlkem` module), Ed25519 (signatures),
+  P-256/P-384 (signature verification), ChaCha20-Poly1305 / AES-CTR (ciphers; AES-GCM via the `aesgcm` module), SHA-2 /
   HMAC-SHA2-256/512.
 
 ## Provenance
@@ -98,8 +99,8 @@ framing and `aes-gcm`-family framing follow the OpenSSH
 documentation of OpenSSH's own protocol extensions, not OpenSSH source.
 Design reference: ringtailsoftware/misshod (MIT) — architecture SHAPE only,
 no source copied. Crypto primitives come from Zig `std.crypto` (X25519,
-Ed25519, ChaCha20-Poly1305, P-256, SHA-2, HMAC) plus this repo's own `rsa`
-module for rsa-sha2 (RFC 8332) host-key verification. Rekeying follows
+Ed25519, ChaCha20-Poly1305, SHA-2, HMAC, ECDSA verification) plus this repo's own
+modules: `rsa` for rsa-sha2 (RFC 8332), `p256` / `p384` / `p521` for ECDH and ECDSA signing. Rekeying follows
 RFC 4253 §9, strict KEX the OpenSSH `PROTOCOL` note (§1.9), and
 `keyboard-interactive` RFC 4256. No GPL/LGPL source consulted or copied
 anywhere in this module.
