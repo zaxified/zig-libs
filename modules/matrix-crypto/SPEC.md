@@ -163,9 +163,10 @@ Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over 
 | `upload` (device and one-time keys signed) | 1 | std's refusal of the identity point in Ed25519 signing |
 | `share` (a stored room key to a new member in a stored Olm session) | 12 | the stored public key compared with the derived one 3, signing 3, the X25519 identity check 1, std's JSON writer over the room key's base64 5: it takes the same way for every character base64 has |
 | `receive` (a room key in a pre-key message) | 17 | X25519 identity checks 3, MAC and padding verdicts 2, the length of the opened text (its allocation, copy and free) 12 |
+| `signing` (cross-signing keys offered, taken, exported, imported, used) | 64 | at each of the places that need a public key, std's refusal of the identity point and of its encoding; at each signature that and the comparison of the public key with the derived one. The seeds reach nothing else |
 | `room` (a room message both ways) | 20 | stored keys checked when read 4, signing 2, MAC and padding verdicts 2, the length of the opened text 12 |
 
-The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share` and 23 in `room`: comparisons of public keys in two steps instead of one, and one more step in copying the opened text.
+The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share`, 23 in `room` and 66 in `signing`: comparisons of public keys in two steps instead of one, and one more step in copying the opened text.
 
 `src/public.zig` names what is declared public: signatures, encrypted messages, and the text of an opened message with its length. That text is JSON, which no parser reads in constant time; it holds the room key when it is an `m.room_key`, so what `json` and `base64` do with that key once is not covered. The copy in the store and everything computed from it is.
 
