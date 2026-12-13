@@ -25,6 +25,10 @@ pub const Refusal = struct {
     /// The session still exists: log in again with the same device ID.
     soft_logout: bool = false,
     retry_after_ms: ?u64 = null,
+    /// The whole answer if it was a JSON object, else null. A 401 that asks for
+    /// User-Interactive Authentication has its `session` and `flows` here: send
+    /// the request again with `auth` in the body, which names the session.
+    answer: Value = .null,
 
     pub fn is(r: Refusal, errcode: []const u8) bool {
         return std.mem.eql(u8, r.errcode, errcode);
@@ -36,6 +40,7 @@ pub const Refusal = struct {
         var r: Refusal = .{ .status = status };
         if (matrix_json.parse(arena, body, .{ .duplicate_keys = .last, .max_depth = 16 })) |value| {
             if (value == .object) {
+                r.answer = value;
                 const o = value.object;
                 if (o.get("errcode")) |v| if (v == .string) {
                     r.errcode = v.string;

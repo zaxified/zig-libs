@@ -546,6 +546,37 @@ const unknown_token = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"x\"}";
 const unknown_token_soft = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"x\",\"soft_logout\":true}";
 const session: client.Session = .{ .user_id = me, .device_id = "DEV", .access_token = "A1", .refresh_token = "R1" };
 
+test "a request that asks for User-Interactive Authentication" {
+    const ask = "{\"flows\":[{\"stages\":[\"m.login.password\"]}],\"params\":{},\"session\":\"s1\"}";
+    const path = base ++ "keys/device_signing/upload";
+    const steps = [_]Script.Step{
+        .{ .method = .post, .path = path, .token = "A1", .status = 401, .answer = ask },
+        .{ .method = .post, .path = path, .token = "A1", .status = 401, .answer = "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"Wrong.\",\"completed\":[]," ++ ask[1..] },
+        .{ .method = .post, .path = path, .token = "A1", .status = 401, .answer = "[1]" },
+        .{ .method = .post, .path = path, .token = "A1" },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    var body = "{}".*;
+    var target = "/_matrix/client/v3/keys/device_signing/upload".*;
+    const req: api.Request = .{ .method = .post, .target = &target, .body = &body };
+    for ([_][]const u8{ "", "M_FORBIDDEN" }) |errcode| {
+        try testing.expectError(error.Refused, r.c.call(a, &req, &r.refusal));
+        try testing.expectEqual(401, r.refusal.status);
+        try testing.expectEqualStrings(errcode, r.refusal.errcode);
+        const answer = r.refusal.answer.object;
+        try testing.expectEqualStrings("s1", answer.get("session").?.string);
+        try testing.expectEqualStrings("m.login.password", answer.get("flows").?.array.items[0].object.get("stages").?.array.items[0].string);
+    }
+    try testing.expectError(error.Refused, r.c.call(a, &req, &r.refusal));
+    try testing.expectEqual(.null, std.meta.activeTag(r.refusal.answer));
+    _ = try r.c.call(a, &req, &r.refusal);
+    try r.expectTokens("A1", "R1"); // no renewal, no logout
+    try r.script.done();
+}
+
 test "login, sync, send, logout" {
     const steps = [_]Script.Step{
         .{ .method = .post, .path = base ++ "login", .answer = "{\"user_id\":\"@me:example.org\",\"device_id\":\"DEV\",\"access_token\":\"A1\",\"refresh_token\":\"R1\",\"expires_in_ms\":1}" },

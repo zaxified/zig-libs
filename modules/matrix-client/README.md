@@ -78,6 +78,12 @@ defer req.deinit(gpa);
 _ = try client.call(arena, &req, &refusal);
 ```
 
+Some requests (new cross-signing keys, the deletion of a device) ask for the
+password again: the call is `error.Refused` with status 401, and `refusal.answer`
+holds the `session` and `flows` of User-Interactive Authentication. Send the
+request again with a member `auth` in its body:
+`{"type":"m.login.password","session":…,"identifier":{"type":"m.id.user","user":…},"password":…}`.
+
 `api`, `sync` and `rooms` do no I/O, so they work with another HTTP client too.
 One `Client` may be used from several tasks; `Rooms` belongs to one.
 

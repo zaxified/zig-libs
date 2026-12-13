@@ -263,7 +263,7 @@ Dead stack: `src/stackprobe_test.zig` (ReleaseFast) looks for every private key 
 
 **Mutation 2026-12-13** (whole module, schemata, ReleaseSafe): 1 687 mutants over conditions, boundaries, early returns, optional values and statements of every file but `burn.zig` and `root.zig`; 1 626 killed, 61 equivalent or unobservable, 0 open. The first run left 170 alive; the tests written for them found two things: a one-time key of a device that had lost its Olm key was asked for without end, and one value was stored for nobody. Of the 61, 15 cost time or memory and change no answer, 6 choose among things the specification does not order, 29 are stood in for by another check on the same way, 11 are asserts on the caller's contract or notes for valgrind.
 
-**Review 2026-12-13**: three rounds by a reader who had not written the code, up to verification by code and in rooms; backup, key files, attachments and `SealedStore` were then read once by a second reader. What they found is fixed, each with a test that failed before.
+**Review 2026-12-13**: three rounds by a reader who had not written the code, up to verification by code and in rooms; backup, key files, attachments and `SealedStore` were then read once by a second reader, and so were the last changes (claims for a device without a key, damaged records). What they found is fixed, each with a test that failed before.
 
 Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over a store that taints the secrets in every value it returns. No context is a branch on a key:
 
