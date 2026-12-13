@@ -78,6 +78,7 @@ The limit of trust on first use: a server that shows a false master key from the
 - A room key is kept only if its claimed `session_id` is the signing key inside it. Records belong to a session **and** the user who sent the key over Olm, so a member who passes on a copy of somebody's key first does not take the sender's place; the copy opens only events that name that member as `sender`. Nothing is looked up by `sender_key` or `device_id` of an event (the specification forbids it).
 - A second key for the same session and user: the lower first index wins if both are the same ratchet; if not, the first key stays. Trust never falls.
 - `Decrypted.trust` is what is known of the sending device through cross-signing: `unknown_device`, `unsigned_device`, `verification_violation`, `unverified_user`, `verified`. It is looked up again at every decryption until it is `verified`. `setLocalTrust` does not enter, because it can be taken back and the stored trust cannot. `DecryptOptions.require = .cross_signed` refuses everything below `unverified_user`.
+- `Decrypted.sender_device` is the device that gave the key first, not proof of who wrote the message. `m.relates_to` can come from outside the encryption, where the server can write it.
 - The text's `room_id` must be the room. The event's `sender` must be the user who gave the key.
 - The place of each message in its session is stored with a hash of the event's id and time stamp: another event with the same place is `error.Replayed`, the same event can be decrypted any number of times.
 - `m.relates_to` outside the encrypted part is copied into the content unless the sender wrote one inside.
@@ -106,7 +107,7 @@ A device that is served late gets the session from its current place, not from t
 
 - **Recipients** (`RoomSettings.recipients`): devices signed by their owner (default), all, verified ones, or all except that a verified user's unsigned device blocks. Our own other devices are always among them; their signatures count only once our own identity is verified, because the server could have made it. A dehydrated device needs its owner's signature in every mode. `setLocalTrust` goes before the mode: `blacklisted` never, `verified` and `ignored` always.
 - **Blocked**: a member's identity is in `pin_violation` or `verification_violation`, or the mode asks about an unsigned device. `ignore_pin_violations` lifts the first, and with `all_devices` and `only_verified` the second too.
-- **A new session** when: there is none; the period (an hour or more, default a week) or the number of messages (1 to 10 000, default 100) is reached; the clock is before the session's beginning; the history visibility changes between one that lets later members read and one that does not; a user who was a member while it was used is missing; a device that was sent the key is gone or may not have it any more; `discardRoomKey`. A refused request counts as sent here, because the refusal is only the server's word.
+- **A new session** when: there is none; the period (an hour or more and no upper limit, as in the SDK; default a week) or the number of messages (1 to 10 000, default 100) is reached; the clock is before the session's beginning; the history visibility changes between one that lets later members read and one that does not; a user who was a member while it was used is missing; a device that was sent the key is gone or may not have it any more; `discardRoomKey`. A refused request counts as sent here, because the refusal is only the server's word.
 - **The key again** to a device that made a new Olm session with us, or has another curve25519 key.
 - **`m.room_key.withheld`** tells a device why: `m.blacklisted` or `m.unverified` once per session, `m.no_olm` without room and session, once until a key could be sent to it.
 - What each device was sent (`Table.shares`) is written with the request and becomes `sent` with the server's answer.
@@ -159,6 +160,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 - Devices per to-device request: 250. Text of an event to encrypt: what fits into 65 536 bytes of base64.
 - Base64 text of an Olm message: 128 KiB; of a room message: 65 536 bytes.
 - Requests of other devices that wait: 64 of one device, 512 in all. A secret: 16 KiB of UTF-8.
+- Not limited: the number of Olm sessions with devices we do not know. Whoever has a one-time or fallback key of ours can make one under any sender key, about 400 bytes each; see the backlog.
 - Not limited: the number of room keys and of withheld notices. A cap would lose messages, and whoever can send one kind can send the other; `Table.inbound` takes about 600 bytes a key, `Table.replays` about 100 bytes a message.
 - Devices of one user: 5 000; with more, the answer for that user is dropped and the old list stays.
 - `device_display_name` is not signed; `Device.display_name` is whatever the server says.
@@ -193,5 +195,6 @@ The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share`, 23 in `room` and 66
 
 ## Backlog / deferred
 
+- **A limit for the Olm sessions with unknown devices.** One that drops the oldest of them when there are too many, and never one of a device the server lists for a followed user. What it has to weigh: an unknown device may be known after the next `/keys/query`.
 - **`prepareRoom` reads the devices of all members from the store each time**, also when nothing changed: with thousands of members that is the larger part of writing a message. Needs a measurement first.
 - **Room keys shared on invitation** (section "Sharing keys between users", v1.19): needs attachments and media upload.

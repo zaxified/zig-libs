@@ -125,6 +125,7 @@ test "a broken session is repaired whoever else claims the key of the device" {
     const w = &p.w;
     const io = w.fixed.io();
     try p.device("EVEDEV", 77);
+    try p.device("EVESECOND", 78);
     try w.m.trackUsers(&.{ bob, p.e.user });
     try w.pumpAll();
     // A session with Eve's device, just made.
@@ -135,14 +136,14 @@ test "a broken session is repaired whoever else claims the key of the device" {
     var texts: std.json.ObjectMap = .empty;
     const ours = try json.base64(a, 32, &w.m.identityKeys().curve25519);
     try texts.put(a, ours, try json.build(a, .{ .type = 1, .body = "AAAA" }));
-    for ([_][]const u8{ bob, p.e.user }, [_]usize{ 1, 1 }) |sender, claims| {
+    for ([_][]const u8{ bob, p.e.user }, [_]usize{ 1, 2 }) |sender, claims| {
         try w.server.deliver(alice.user, alice.device, try json.build(a, .{ .type = "m.room.encrypted", .sender = sender, .content = .{
             .algorithm = "m.olm.v1.curve25519-aes-sha2",
             .sender_key = try json.base64(a, 32, &p.b.m.identityKeys().curve25519),
             .ciphertext = Value{ .object = texts },
         } }));
         try testing.expect((try w.receive(t0))[0] == .undecryptable);
-        // Bob's device gets a new session; with Eve's there is one already.
+        // Bob's device gets a new session, and Eve's second one; with her first there is a young one.
         try testing.expectEqual(claims, try w.stored(.claims));
     }
 }

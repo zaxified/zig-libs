@@ -63,7 +63,7 @@ pub const Recipients = enum {
 
 pub const RoomSettings = struct {
     /// `rotation_period_ms` of `m.room.encryption`; null when it has none.
-    /// Less than an hour counts as an hour.
+    /// Less than an hour counts as an hour; there is no upper limit, as in the SDK.
     rotation_period_ms: ?i64 = null,
     /// `rotation_period_msgs`; null when it has none. Held within 1 and `max_messages`.
     rotation_period_msgs: ?i64 = null,

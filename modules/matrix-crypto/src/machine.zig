@@ -495,7 +495,11 @@ pub const Machine = struct {
     /// Get the key of `room` to everybody who is to read the next message. Call
     /// it before each one, until it says `ready`:
     ///
-    /// `members` are all users who can read the room now, joined and invited.
+    /// `members` are all users who may read the room now: the joined ones, and the
+    /// invited ones unless the history visibility is `joined`. Then an invited
+    /// user may not read this message, and the key would let them; nothing here
+    /// can tell the two apart.
+    ///
     /// Only the caller knows them: when somebody joins, leaves or is invited,
     /// `encrypt` goes on for the old members until this is called again. When
     /// one of those named before is missing, the room gets a new session. A user
@@ -557,7 +561,8 @@ pub const Machine = struct {
 
     /// Decrypt `event`, an `m.room.encrypted` event of `room` as `/sync` or
     /// `/messages` has it. Look at `Decrypted.trust` before showing the text as
-    /// the words of its `sender`.
+    /// the words of its `sender`. `event` has to come from a parser with a limit on
+    /// nesting, as everything given to the machine (`matrix_json.parse` has one).
     ///
     /// The message's place in its session is remembered with the event's id: the
     /// same event can be decrypted again, another one with the same text cannot.

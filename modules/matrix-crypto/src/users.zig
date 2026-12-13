@@ -330,6 +330,8 @@ pub const Device = struct {
     /// Its owner signed it with the user's cross-signing keys.
     cross_signed: bool,
     /// `local_trust` is `.verified`, or it is cross-signed and its owner verified.
+    /// So a device can be `blacklisted` and `verified`: for who may get keys look
+    /// at `local_trust` first.
     verified: bool,
     first_seen_ms: i64,
 };

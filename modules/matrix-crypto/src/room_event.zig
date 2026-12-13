@@ -29,7 +29,9 @@ pub const DecryptOptions = struct {
     pub const Require = enum {
         /// `Decrypted.trust` says what is known; the caller shows it.
         anything,
-        /// A device its owner signed: at least `unverified_user`.
+        /// A device its owner signed: at least `unverified_user`. The owner's
+        /// identity may be another one than the user accepted
+        /// (`Identity.pin_violation`).
         cross_signed,
     };
 };
@@ -58,10 +60,12 @@ pub const DecryptError = txn.Error || error{
 pub const Decrypted = struct {
     /// `type` and `content` as the sender wrote them, with the event's own
     /// `sender`, `event_id`, `origin_server_ts`, `room_id` and `unsigned`,
-    /// which the server can change.
+    /// which the server can change. Also `m.relates_to` can be the server's:
+    /// the sender may leave it outside the encrypted part.
     event: Value,
     trust: Trust,
-    /// Null if the device is not known.
+    /// The device that gave us the key first: that of the sender, or another one
+    /// of the same user. Null if it is not known.
     sender_device: ?[]const u8,
     session_id: []const u8,
     message_index: u32,

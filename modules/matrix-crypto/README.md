@@ -25,7 +25,8 @@ land there, so put `wipealloc` under it.
 1. Start `/sync` from `machine.nextBatch()`, not from a token of your own: the
    server deletes to-device events once a sync starts after them.
 2. Pass the response to `receiveSync`. After an error nothing of it happened:
-   pass it again.
+   pass it again. Parse responses with a limit on nesting (`matrix_json.parse` has
+   one): the machine walks the values it is given.
 3. `SyncResult.to_device` says what became of each to-device event. Handle your
    own event types at once: nobody has them a second time.
 4. Send every request of `outgoing` (`method`, `target`, `body`, with the access
@@ -45,7 +46,9 @@ your user accepts it.
 
 `decrypt` takes an `m.room.encrypted` event as the server sent it. Show the text
 together with `Decrypted.trust`; `.require = .cross_signed` refuses senders whose
-device is not signed by its owner. On `error.MissingRoomKey` keep the event and
+device is not signed by its owner. It does not refuse a sender whose identity
+changed: `trust` is `verification_violation` if your user had verified it, and
+`identity(user).pin_violation` tells the rest. On `error.MissingRoomKey` keep the event and
 try again when `receiveSync` reports a `room_key` for its session; `withheld` may
 say why there is none.
 
@@ -61,11 +64,14 @@ answered after it.
 
 ## Writing to rooms
 
-Before each message call `prepareRoom` with the room's members, joined and
-invited, until it says `.ready`, then `encrypt`:
+Before each message call `prepareRoom` with everybody who may read the room,
+until it says `.ready`, then `encrypt`. That is the joined members and, unless the
+room's history visibility is `joined`, the invited ones; the machine cannot tell
+them apart:
 
 ```zig
 while (true) {
+    // members: joined, and invited unless settings.history_visibility is .joined
     const p = try machine.prepareRoom(arena, io, now_ms, room, members, settings);
     switch (p.state) {
         .ready => break,

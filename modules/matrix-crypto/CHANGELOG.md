@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `prepareRoom` says which users are its
+  `members`: not the invited ones when the history visibility is `joined`. More on what
+  `Decrypted` and `Device.verified` do not say.
 - **2026-12-13** — What `setLocalTrust` decided holds also when the server leaves the device
   out of an answer and lists it again.
 - **2026-12-13** — Olm sessions belong to a device (user and both keys), not to a curve25519
