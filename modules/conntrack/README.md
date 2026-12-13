@@ -90,8 +90,12 @@ while (true) {
   retried and refused with a filter; `FlowQuery.max_flows` bounds the flows returned (`dumpWith`) or delivered to the visitor (`dumpEachWith`, then `error.TooManyMessages` once the dump is drained).
 - `Socket.nextExpectEvents()` — `nextEvents` for `Group.CONNTRACK_EXP_*` (`ExpectEventIterator`).
 - `Socket.statsCpu()` / `.statsGlobal()` / `.statsExpect()` — `conntrack -S`, `-C`, `-S expect`.
-- `Socket.dumpExpect(family) DumpError![]Expect` — the expectation table (`conntrack -L expect`),
-  read-only.
+- `Socket.dumpExpect(family) DumpError![]Expect` — the expectation table (`conntrack -L expect`).
+- `Socket.createExpect(family, ExpectSpec)` / `.deleteExpect(family, ExpectKey)` /
+  `.flushExpect(family)` — `conntrack -I/-D/-F expect`. Creating needs a master flow that has a
+  helper, so on a host without a loaded helper module (`nf_conntrack_ftp`, …) it answers
+  `error.NotSupported`; the builders refuse a tuple of the wrong family or without the fields its
+  protocol needs before the kernel sees it. Delete and flush are separate names, as for flows.
 - `Socket.setRecvBuffer(bytes)` / `.recvBufferSize()` — a bigger event-socket buffer postpones
   `error.Overrun`. `NETLINK_NO_ENOBUFS` is deliberately not offered: it would turn lost events
   into a quiet stream.
@@ -132,7 +136,7 @@ Two kernel behaviours worth knowing, both verified live and covered by tests:
 
 ## Not provided
 
-No filtered flush, expectation create/delete, label writes, `CTA_NAT_*`/`CTA_SECCTX`/`CTA_FILTER` attributes or `NETLINK_NO_ENOBUFS`, and no `nfnetlink_cttimeout`/`cthelper`/`acct`: the reasons are in SPEC *What is deliberately not done*, the open items in *Backlog / deferred*.
+No filtered flush, expectation update and delete-by-helper, label writes, `CTA_NAT_*`/`CTA_SECCTX`/`CTA_FILTER` attributes or `NETLINK_NO_ENOBUFS`, and no `nfnetlink_cttimeout`/`cthelper`/`acct`: the reasons are in SPEC *What is deliberately not done*, the open items in *Backlog / deferred*.
 
 ## Verify
 

@@ -38,9 +38,7 @@ See `src/oracle_test.zig` + `src/oracle_vectors.zig`.
 ## Not provided
 
 No resolver (`walk.zig` climbs the delegation chain over the caller's fetcher, it fetches nothing itself), RFC 5011 rollover only as a pure state machine (`rollover.zig`), no key generation (`sign.zig` signs RRsets and builds DNSKEY / DS data) and no whole-zone signer, and no choice of the strongest algorithm among several signatures
-(RFC 6840 §5.11): the resolver's job. The plain-NSEC denial proof (`nsec.proveDenial`) is unit-tested but not yet
-checked against `ldns` the way the NSEC3 proof is. Details and open work: `SPEC.md` *Threat model*, *Backlog /
-deferred*, *Open*.
+(RFC 6840 §5.11): the resolver's job. Details and open work: `SPEC.md` *Threat model*, *Backlog / deferred*.
 
 ## Layout
 

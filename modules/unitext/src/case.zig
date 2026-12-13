@@ -17,13 +17,14 @@ const ucd = @import("ucd.zig");
 const utf8 = @import("utf8.zig");
 const t = @import("tables.zig");
 const common = @import("common.zig");
+const wordbreak = @import("wordbreak.zig");
 
 pub const Options = common.Options;
 pub const Error = common.Error;
 pub const WriteError = common.WriteError;
 const Emitter = common.Emitter;
 
-pub const Mode = enum { lower, upper, title, capitalize, swapcase, casefold };
+pub const Mode = enum { lower, upper, title, word_title, capitalize, swapcase, casefold };
 
 const Kind = enum { lower, upper, title, fold };
 
@@ -154,6 +155,8 @@ pub fn mapTo(comptime mode: Mode, out: anytype, s: []const u8, policy: utf8.Inva
     var ctx_cased = false; // the last non-case-ignorable code point was Cased (Final_Sigma context)
     var prev_cased = false; // Python title(): the previous code point was Cased
     var first = true;
+    var word_end: usize = 0; // word_title: where the current UAX #29 word ends
+    var word_titled = false; // word_title: its first cased code point is done
     // lower / upper / casefold carry no state but `ctx_cased` (lower only): a fast path
     // below takes ASCII runs and well-formed two- and three-byte sequences with a plain
     // simple mapping; everything else (Σ, special casing, other lengths, invalid bytes)
@@ -239,11 +242,19 @@ pub fn mapTo(comptime mode: Mode, out: anytype, s: []const u8, policy: utf8.Inva
         }
         const c = u.cp;
         const fl = ucd.flags(c);
+        if (mode == .word_title and i >= word_end) {
+            word_end = try wordbreak.wordEnd(s, i, policy);
+            word_titled = false;
+        }
         switch (mode) {
             .lower => try emitLower(&em, s, next, c, ctx_cased),
             .upper => try emitFull(.upper, &em, c),
             .casefold => try emitFull(.fold, &em, c),
             .title => if (prev_cased) try emitLower(&em, s, next, c, ctx_cased) else try emitFull(.title, &em, c),
+            .word_title => if (!word_titled and fl & ucd.f_cased != 0) {
+                try emitFull(.title, &em, c);
+                word_titled = true;
+            } else try emitLower(&em, s, next, c, ctx_cased),
             .capitalize => if (first) try emitFull(.title, &em, c) else try emitLower(&em, s, next, c, ctx_cased),
             .swapcase => if (fl & ucd.f_upper != 0)
                 try emitLower(&em, s, next, c, ctx_cased)
@@ -306,6 +317,21 @@ pub fn title(a: std.mem.Allocator, s: []const u8, opts: Options) Error![]u8 {
 /// Writer form of `title`; allocates nothing.
 pub fn titleTo(w: *std.Io.Writer, s: []const u8, opts: Options) WriteError!void {
     return toWriter(.title, w, s, opts);
+}
+
+/// Titlecase by words (Unicode Standard §3.13 `toTitlecase`; Go `cases.Title`, ICU's
+/// titlecasing with a word break iterator): cut the text into UAX #29 words, titlecase
+/// (full mapping) the first Cased code point of each word and lowercase the rest of it
+/// (with Final_Sigma). `they're` -> `They're` (the apostrophe does not end the word),
+/// `1st` becomes `1St` (a digit does not end a word, the first *cased* code point is the
+/// `s`); `title` (CPython's rule) gives `They'Re` for the first. Ill-formed bytes follow `opts.invalid_utf8` and each stretch is a
+/// word of its own.
+pub fn titleWords(a: std.mem.Allocator, s: []const u8, opts: Options) Error![]u8 {
+    return toOwned(.word_title, a, s, opts);
+}
+/// Writer form of `titleWords`; allocates nothing.
+pub fn titleWordsTo(w: *std.Io.Writer, s: []const u8, opts: Options) WriteError!void {
+    return toWriter(.word_title, w, s, opts);
 }
 
 /// Python `str.capitalize()` (3.8+): the first code point titlecased (`ǆ` -> `ǅ`, `ß` ->

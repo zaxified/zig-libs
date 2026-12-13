@@ -212,6 +212,9 @@ pub const Config = struct {
     /// (speed, flags, MAC address). Served by default; `null` withholds it.
     /// It is read-only: `Set_Attribute_Single` on it is `service_not_supported`.
     ethernet_link: ?stdobj.EthLinkConfig = .{},
+    /// The **Port** object (class 0xF4, instance 1: type, number, link
+    /// object). Served by default; `null` withholds it.
+    port: ?stdobj.PortConfig = .{},
     /// The user-defined types the **Template Object** (class 0x6C) serves,
     /// one instance each (`Udt.id`): `Get_Attribute_List` of attributes 1, 2,
     /// 4 and 5 and `Read Tag` of the member definitions, which is how a
@@ -1085,6 +1088,12 @@ pub const Adapter = struct {
         if (class != null and class.? == @backingInt(cip.ClassCode.ethernet_link)) {
             return self.ethLinkGet(req, (epath.findLogical(req.path, .attribute) catch null), out);
         }
+        if (class != null and class.? == @backingInt(cip.ClassCode.message_router)) {
+            return self.routerGet(req, (epath.findLogical(req.path, .attribute) catch null), out);
+        }
+        if (class != null and class.? == @backingInt(cip.ClassCode.port)) {
+            return self.portGet(req, (epath.findLogical(req.path, .attribute) catch null), out);
+        }
         if (class != null and class.? == @backingInt(cip.ClassCode.assembly) and
             self.cfg.assemblies.len != 0)
         {
@@ -1187,6 +1196,80 @@ pub const Adapter = struct {
             break :blk stdobj.ethLinkAttribute(cfg, @intCast(a), &body) orelse
                 return errorReply(req.service, .attribute_not_supported, out);
         };
+        return (cip.Reply{
+            .service = req.service,
+            .general_status = .success,
+            .additional_status = &.{},
+            .data = body[0..n],
+        }).encode(out) catch error.BufferTooSmall;
+    }
+
+    /// The classes this adapter answers, in class-code order: the Message
+    /// Router object's Object List.
+    fn servedClasses(self: *const Adapter, buf: *[16]u16) []const u16 {
+        var n: usize = 0;
+        const C = cip.ClassCode;
+        const cand = [_]struct { c: u16, on: bool }{
+            .{ .c = @backingInt(C.identity), .on = true },
+            .{ .c = @backingInt(C.message_router), .on = true },
+            .{ .c = @backingInt(C.assembly), .on = self.cfg.assemblies.len != 0 },
+            .{ .c = @backingInt(C.connection_manager), .on = true },
+            .{ .c = @backingInt(C.program_name), .on = true },
+            .{ .c = pccc.class_code, .on = true },
+            .{ .c = @backingInt(C.symbol), .on = true },
+            .{ .c = @backingInt(C.template), .on = self.cfg.udts.len != 0 },
+            .{ .c = @backingInt(C.port), .on = self.cfg.port != null },
+            .{ .c = @backingInt(C.tcp_ip_interface), .on = self.cfg.tcpip != null },
+            .{ .c = @backingInt(C.ethernet_link), .on = self.cfg.ethernet_link != null },
+        };
+        for (cand) |e| {
+            if (e.on) {
+                buf[n] = e.c;
+                n += 1;
+            }
+        }
+        return buf[0..n];
+    }
+
+    /// The Message Router object (class 0x02, instance 1): attributes 1 to 3,
+    /// `Get_Attribute_Single` only.
+    fn routerGet(self: *Adapter, req: cip.Request, attr: ?u32, out: []u8) Error![]const u8 {
+        const instance = (epath.findLogical(req.path, .instance) catch null) orelse 0;
+        if (instance != 1) return errorReply(req.service, .path_destination_unknown, out);
+        const a = attr orelse return errorReply(req.service, .path_segment_error, out);
+        if (a > std.math.maxInt(u16)) return errorReply(req.service, .attribute_not_supported, out);
+        var active: u16 = 0;
+        for (self.connections) |c| {
+            if (c.in_use) active += 1;
+        }
+        var classes: [16]u16 = undefined;
+        var body: [40]u8 = undefined;
+        const n = (stdobj.messageRouterAttribute(
+            self.servedClasses(&classes),
+            .{ .number_available = @intCast(self.connections.len), .number_active = active },
+            @intCast(a),
+            &body,
+        ) catch return error.BufferTooSmall) orelse
+            return errorReply(req.service, .attribute_not_supported, out);
+        return (cip.Reply{
+            .service = req.service,
+            .general_status = .success,
+            .additional_status = &.{},
+            .data = body[0..n],
+        }).encode(out) catch error.BufferTooSmall;
+    }
+
+    /// The Port object (class 0xF4, instance 1): attributes 1 to 3.
+    fn portGet(self: *Adapter, req: cip.Request, attr: ?u32, out: []u8) Error![]const u8 {
+        const cfg = self.cfg.port orelse
+            return errorReply(req.service, .path_destination_unknown, out);
+        const instance = (epath.findLogical(req.path, .instance) catch null) orelse 0;
+        if (instance != 1) return errorReply(req.service, .path_destination_unknown, out);
+        const a = attr orelse return errorReply(req.service, .path_segment_error, out);
+        if (a > std.math.maxInt(u16)) return errorReply(req.service, .attribute_not_supported, out);
+        var body: [8]u8 = undefined;
+        const n = stdobj.portAttribute(cfg, @intCast(a), &body) orelse
+            return errorReply(req.service, .attribute_not_supported, out);
         return (cip.Reply{
             .service = req.service,
             .general_status = .success,

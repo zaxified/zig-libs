@@ -117,6 +117,7 @@ pub const CreateExtra = extern union {
     iter: extern struct {
         info: u64,
         info_len: u32,
+        _pad: u32 = 0,
     },
     /// `BPF_PERF_EVENT`: an opaque value the program reads back with
     /// `bpf_get_attach_cookie()`. The whole reason perf links exist.

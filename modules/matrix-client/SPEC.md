@@ -6,7 +6,7 @@
 
 **Scope:** core — matrix-rust-sdk `matrix-sdk` (login, sync, sending) and `matrix-sdk-base` (room state), with authenticated media, without encryption, OAuth and stores (surveyed 2026-12-12 from the specification and the crates' documentation)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-13 (400/413, 13 eq; stale: production lines changed after it, delta owed) · src e39b62f63bb5e5e7
+**Audit:** review 2026-12-12 · mutation 2026-12-13 (400/413, 13 eq) · src e39b62f63bb5e5e7
 
 **Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_CLIENT_FUZZ; every reach label hit) · ct n/a — the client holds access and refresh tokens but computes nothing on them: it copies them into a header and wipes them; the one comparison (a token against the header made from it, to see whether another task already renewed) is between two local copies that no outsider chooses or times · panic 2026-12-13 (every pub entry point and every unreachable, `.?`, `@intCast` and assert read against hostile answers, hostile snapshots and wrong calls; out of memory at every allocation of a whole session, discovery, every request builder and every reader; found and fixed: a 64 MiB answer cost ~6 GB (`max_answer_memory`), a logout ending a newer login, a request body with text that is not UTF-8 or a non-finite float written as wrong JSON, `Event.text` on a hand-built event)
 

@@ -122,6 +122,20 @@ the Standard has no DOS pages), read by `tools/gen_tables.py` into
 `src/sb_tables.zig`, and the anchor `sb_tables_test.zig` checks each page against.
 `src/sb_tables.zig` stays a MODIFIED rendering (arrays, an inverse table added).
 
+`src/testdata/CP855.TXT`, `CP860.TXT`, `CP862.TXT`, `CP863.TXT`, `CP865.TXT` (from
+.../VENDORS/MICSFT/PC/) and `CP037.TXT` (from .../VENDORS/MICSFT/EBCDIC/) were added
+2026-12-12 on the same terms: vendored verbatim (each ends with a DOS ^Z), same table
+version and Unicode.org data-file status as the three above. They are the sources of
+the opt-in pages `encoding.pages.{cp855,cp860,cp862,cp863,cp865,ibm037}`, and of the
+derived `cp858` (cp850 with U+20AC at 0xD5), `ibm1140` (ibm037 with U+20AC at 0x9F)
+and `ibm1047` (ibm037 with six bytes changed) — see `tools/gen_extra_pages.py`, which
+writes `src/extra_tables.zig` (a MODIFIED, reformatted rendering). The derived pages
+are not published by Unicode.org; `src/extra_pages_test.zig` anchors every page to
+`src/testdata/extra_pages_oracle.tsv`, the answers of golang.org/x/text `charmap`
+(BSD-3-Clause; its data tables were queried through `go run`, no code or table is
+copied), glibc `iconv` and CPython codecs, which agree on every byte (recipe
+`tools/gen_extra_oracle.py`).
+
 Under the Unicode License v3, reproduced verbatim and in full from
 https://www.unicode.org/license.txt (fetched 2026-09-09) because clause (a)
 asks that this very notice appear with all copies of the Data Files:

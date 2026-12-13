@@ -37,7 +37,7 @@ Encryption and decryption of values the caller fetched: `secret_storage.zig`, `b
 Specification v1.19, "Secrets", "Server-side key backups", "Key exports", appendix "Cryptographic key representation".
 
 - **Recovery key:** `8B 01` ‖ key ‖ XOR of those 34 bytes, base58; always 48 digits.
-- **Secret storage:** HKDF-SHA-256 (no salt, info = the secret's name, empty for the key check) gives an AES key and a MAC key; AES-256-CTR with a random counter block whose bit 63 is zero; HMAC-SHA-256 over the ciphertext. The key check is the MAC of 32 encrypted zeros. A passphrase goes through PBKDF2-HMAC-SHA-512.
+- **Secret storage:** HKDF-SHA-256 (no salt, info = the secret's name, empty for the key check) gives an AES key and a MAC key; AES-256-CTR with a random counter block whose bit 63 is zero; HMAC-SHA-256 over the ciphertext. The key check is the MAC of 32 encrypted zeros. A passphrase goes through PBKDF2-HMAC-SHA-512 (`pbkdf2.zig`: the two keyed pad states are kept, so an iteration is two SHA-512 compressions where std's is four; std's result is the oracle in the tests).
 - **Backup:** X25519 of an ephemeral key and the backup's public key; HKDF-SHA-256 (no salt, no info) gives AES key, MAC key and IV; AES-256-CBC with PKCS#7. The MAC is the first 8 bytes of HMAC-SHA-256 **over an empty string**, as libolm computed it; it tells a wrong key, not a changed ciphertext.
 - **Export:** `01` ‖ salt 16 ‖ IV 16 ‖ rounds u32 BE ‖ AES-256-CTR ciphertext ‖ HMAC-SHA-256 over all before it; keys from PBKDF2-HMAC-SHA-512; padded base64 in lines of 76 between the header and footer lines.
 
@@ -79,4 +79,4 @@ Base64 is read with and without padding, written without (the export file: with)
 
 ## Backlog / deferred
 
-- **PBKDF2 at half the cost:** `std.crypto.pwhash.pbkdf2` hashes both HMAC pads again in every iteration; keeping the two states would save half of the compressions. Unmeasured; matters only for how long a user waits.
+None open.

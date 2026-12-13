@@ -4,6 +4,7 @@ use std::io::{self, BufRead, Write};
 
 use ruma_common::{
     canonical_json::{CanonicalJsonObject, CanonicalJsonValue},
+    matrix_uri::{MatrixId, MatrixToUri, MatrixUri, UriAction},
     EventId, MxcUri, RoomAliasId, RoomId, ServerName, UserId,
 };
 use ruma_signatures::{sign_json, to_canonical_json_string_for_signing, Ed25519KeyPair};
@@ -59,7 +60,38 @@ fn run(kind: &str, input: &str, key: &Ed25519KeyPair) -> Option<String> {
     }
 }
 
+/// `matrix:` URIs and `matrix.to` links: [shape, id, event id or "", [via…], action label or null, what
+/// ruma writes back]. A panic inside ruma counts as a refusal and is reported on stderr.
+fn uri(kind: &str, input: &str) -> Option<Value> {
+    let parsed = std::panic::catch_unwind(|| match kind {
+        "muri" => MatrixUri::parse(input).ok().map(|u| (u.id().clone(), u.via().to_vec(), u.action().cloned(), u.to_string())),
+        _ => MatrixToUri::parse(input).ok().map(|u| (u.id().clone(), u.via().to_vec(), None, u.to_string())),
+    });
+    let (id, via, action, written) = match parsed {
+        Ok(r) => r?,
+        Err(_) => {
+            eprintln!("ruma panicked on {kind} {input:?}");
+            return None;
+        }
+    };
+    let (shape, a, b) = match &id {
+        MatrixId::Room(r) => ("room", r.to_string(), String::new()),
+        MatrixId::RoomAlias(r) => ("alias", r.to_string(), String::new()),
+        MatrixId::User(u) => ("user", u.to_string(), String::new()),
+        MatrixId::Event(r, e) => ("event", r.to_string(), e.to_string()),
+        _ => panic!("new MatrixId variant"),
+    };
+    let action = action.map(|a| match a {
+        UriAction::Join => "join",
+        UriAction::Chat => "chat",
+        _ => "other",
+    });
+    let via: Vec<String> = via.iter().map(|s| s.to_string()).collect();
+    Some(serde_json::json!([shape, a, b, via, action, written]))
+}
+
 fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
     let mut der = vec![
         0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
     ];
@@ -69,6 +101,11 @@ fn main() {
     for line in io::stdin().lock().lines() {
         let line = line.expect("read");
         let case: [String; 2] = serde_json::from_str(&line).expect("case");
+        let uri_kind = case[0].strip_prefix("x-").unwrap_or(&case[0]);
+        if uri_kind == "muri" || uri_kind == "mto" {
+            writeln!(out, "{}", serde_json::json!([case[0], case[1], uri(uri_kind, &case[1])])).expect("write");
+            continue;
+        }
         let result = run(&case[0], &case[1], &key);
         writeln!(out, "{}", serde_json::json!([case[0], case[1], result])).expect("write");
     }

@@ -235,7 +235,13 @@ pub fn proveDenial(qname: []const u8, qtype: u16, nsec3_set: Nsec3Set, salt: []c
     const wildcard = wildcardName(closest_encloser, &wc_buf) orelse return .bogus;
     if (matchDecoded(decoded, wildcard, salt, iterations)) |wm| {
         // The wildcard exists: NODATA if it lacks the type, else a positive
-        // wildcard answer (RFC 5155 §8.7 / §8.8).
+        // wildcard answer (RFC 5155 §8.7 / §8.8). With Opt-Out on the cover of
+        // the next closer name the closest encloser proof does not hold
+        // (RFC 5155 §9.2: such a proof must not set AD): the next closer name
+        // may exist as an unsigned delegation that pre-empts the wildcard, so
+        // the verdict is `.insecure`, as for NXDOMAIN below (libunbound agrees,
+        // tools/unbound.zig).
+        if (opt_out) return .insecure;
         if (wm.types.contains(qtype) or wm.types.contains(cname_type)) return .wildcard_answer;
         return .no_data;
     }

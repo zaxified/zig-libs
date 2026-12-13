@@ -253,6 +253,16 @@ handle converts to the uniform `ebpf.Link` via `.link()`.
 what `ip link show` / `bpftool net` display and what `ip link set dev X xdp
 off` can remove; `attachXdpAuto` is the opt-in link-preferring variant.
 
+### `bpf_iter`: attach, create, read
+
+`ebpf.iter` — `attachIter(prog_fd, target)` is `BPF_LINK_CREATE` with `BPF_TRACE_ITER` and a
+`bpf_iter_link_info` (`Target`: `.none`, `.map = fd`, `.cgroup = .{ .order, .start = .root | .fd | .id }`,
+`.task = .all | .tid | .pid | .pid_fd`; the combinations the header forbids cannot be spelled),
+`iter.create(link)` is `BPF_ITER_CREATE`, and the returned `Iter` has `read` / `readAll(gpa, max)`.
+Load the program with `tracing.loadTracing(gpa, .iter, "task", …)`; pin the link with `objPin` and
+`cat` the path to run it. Attaching is explicit: no section-name auto-attach. The attr bytes are pinned to
+`<linux/bpf.h>` and to what libbpf sends; a parameterless task iterator has run live in the VM lane; the parameterised targets have not (SPEC).
+
 ### BTF: `fentry` / `fexit` / `tp_btf` / LSM attach **by name**
 
 The kernel matches these hooks by BTF type id, not by string. Parsing
@@ -626,7 +636,7 @@ generate large or many programs.
 ## Not provided
 
 Kernel-module `struct_ops`, libbpf's probed virtual externs (`LINUX_HAS_*`),
-BTF `map_extra`, `bpf_iter` consumers and a `bpf_object__*`-style convenience
+BTF `map_extra` and a `bpf_object__*`-style convenience
 API; perf AUX/ITRACE areas, DWARF/line lookup and symbol demangling, and
 tc/classifier program builders. Every malformed-object path is a typed error.
 `SPEC.md` *What is deliberately not done* says why the rest is left out; the
