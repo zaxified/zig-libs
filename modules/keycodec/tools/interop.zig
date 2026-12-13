@@ -12,7 +12,7 @@
 //! in hex, both sides' bytes) or an oracle failure.
 //!
 //! Keys: one fresh key per kind from `openssl genpkey` (Ed25519, X25519,
-//! Ed448, X448, EC P-256/P-384/P-521/secp256k1, RSA 2048, ML-DSA-44, ML-KEM-768;
+//! Ed448, X448, EC P-256/P-384/P-521/secp256k1, RSA 2048, ML-DSA-44, ML-KEM-768, SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-256f;
 //! a kind this OpenSSL cannot generate is skipped and named). Cases come from
 //! a fixed PRNG seed: a key kind, a password (1..40 bytes: ASCII, spaces,
 //! multi-byte UTF-8, now and then a raw 0x80..0xff byte), and a PBES2 variant:
@@ -64,6 +64,8 @@ const kinds = [_]KeyKind{
     .{ .name = "rsa2048", .genpkey = &.{ "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048" } },
     .{ .name = "ml-dsa-44", .genpkey = &.{ "-algorithm", "ML-DSA-44" } },
     .{ .name = "ml-kem-768", .genpkey = &.{ "-algorithm", "ML-KEM-768" } },
+    .{ .name = "slh-dsa-sha2-128s", .genpkey = &.{ "-algorithm", "SLH-DSA-SHA2-128s" } },
+    .{ .name = "slh-dsa-shake-256f", .genpkey = &.{ "-algorithm", "SLH-DSA-SHAKE-256f" } },
 };
 
 const prf_names = [_][]const u8{ "hmacWithSHA1", "hmacWithSHA224", "hmacWithSHA256", "hmacWithSHA384", "hmacWithSHA512" };
