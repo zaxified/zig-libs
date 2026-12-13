@@ -122,6 +122,10 @@ const Unit = struct {
     parsed: ast.Parsed,
 };
 
+/// The templates whose blocks resolve together, most derived first.
+const Chain = std.ArrayList(*Unit);
+const empty_chain: Chain = .empty;
+
 /// The scope a macro carries with it, allocated in the render arena so it
 /// outlives the statement that created it. `render.zig` owns every cast of
 /// `value.MacroRef.impl` to this type.
@@ -132,8 +136,12 @@ const MacroImpl = struct {
     /// Whether the render context is still visible. `{% import %}` without
     /// context hides it; a locally defined macro keeps it.
     keep_context: bool,
-    /// A block rendered through `self.name()` — it must not be re-entered as a
-    /// chain block, and it has no parameters.
+    /// The chain of the template the macro is written in: `self` in its body
+    /// is that template's, not the caller's.
+    chain: *const Chain,
+    /// A block rendered through `self.name()`: it has no parameters, and its
+    /// `super()` starts at this definition.
+    block: ?BlockFrame = null,
     block_body: ?[]const Node = null,
 };
 
@@ -145,8 +153,8 @@ const RecursiveLoop = struct {
     captured: []const *Frame,
     keep_context: bool,
     ae: bool,
-    self_ns: ?*value.Namespace,
-    caller: ?Value,
+    chain: *const Chain,
+    prelude: bool,
 };
 
 /// A macro with no parameters and no body of its own — the shape `self.x()`
@@ -217,11 +225,11 @@ const Renderer = struct {
     /// Bound while a `{% filter %}`/`{% set %}` block's chain is evaluated.
     block_input: ?Value = null,
     /// The inheritance chain, most-derived first. Empty until a unit renders.
-    chain: []const *Unit = &.{},
+    /// Held by pointer, so what captured it (a macro, a recursive loop) sees the
+    /// parents the chain gains after the capture, like the reference's blocks.
+    chain: *const Chain = &empty_chain,
     /// Which block definitions are currently on the stack, for `super()`.
     block_stack: std.ArrayList(BlockFrame) = .empty,
-    /// The `{% call %}` body available to the macro being rendered.
-    caller: ?Value = null,
     /// Per-render template cache: a name is loaded and compiled at most once.
     cache: std.StringHashMapUnmanaged(*Unit) = .empty,
     template_depth: usize = 0,
@@ -233,8 +241,11 @@ const Renderer = struct {
     host_msg: [filters.Ctx.message_cap]u8 = undefined,
     host_msg_len: usize = 0,
     loads: usize = 0,
-    /// Set while a child template's top-level nodes run for their side effects
-    /// only — output goes nowhere and block positions are skipped.
+    /// Set once `{% extends %}` has run, while the rest of the child's top-level
+    /// nodes run for their side effects: their own text and `{{ … }}` go
+    /// nowhere and block positions are skipped. It belongs to the place the
+    /// nodes are written in, so a macro body or a `{% set %}` block run from
+    /// there still produces its text.
     prelude: bool = false,
     /// Lazily built `self` object.
     self_ns: ?*value.Namespace = null,
@@ -332,33 +343,16 @@ const Renderer = struct {
                 try self.assign(s.target, v, 0);
             },
             .set_block => |s| {
-                var aw: std.Io.Writer.Allocating = .init(self.arena);
-                var sub: Counting = .{ .inner = &aw.writer, .limit = self.out.limit };
-                const saved = self.out;
-                self.out = &sub;
-                self.renderNodes(s.body) catch |e| {
-                    self.out = saved;
-                    return e;
+                const v = blk: {
+                    // Its text is wanted even where the top level prints nothing.
+                    const saved_prelude = self.prelude;
+                    self.prelude = false;
+                    defer self.prelude = saved_prelude;
+                    break :blk try self.captureBlock(s.body, s.filter);
                 };
-                self.out = saved;
-                var v: Value = .{ .string = .{ .bytes = aw.written(), .safe = self.ae } };
-                if (s.filter) |chain| v = try self.evalWithBlockInput(chain, v);
                 try self.assign(s.target, v, 0);
             },
-            .filter_block => |fb| {
-                var aw: std.Io.Writer.Allocating = .init(self.arena);
-                var sub: Counting = .{ .inner = &aw.writer, .limit = self.out.limit };
-                const saved = self.out;
-                self.out = &sub;
-                self.renderNodes(fb.body) catch |e| {
-                    self.out = saved;
-                    return e;
-                };
-                self.out = saved;
-                const input: Value = .{ .string = .{ .bytes = aw.written(), .safe = self.ae } };
-                const v = try self.evalWithBlockInput(fb.filter, input);
-                try self.emit(v, 0);
-            },
+            .filter_block => |fb| try self.emit(try self.captureBlock(fb.body, fb.filter), 0),
             .with => |wth| {
                 try self.pushFrame();
                 defer self.pop();
@@ -373,17 +367,21 @@ const Renderer = struct {
                 const saved = self.ae;
                 self.ae = on;
                 defer self.ae = saved;
+                // A scope of its own: what is set inside is not seen after it.
+                try self.pushFrame();
+                defer self.pop();
                 try self.renderNodes(a.body);
             },
             .do => |d| _ = try self.eval(d.expr, d.line),
 
             // ── composition ────────────────────────────────────────────────
             .extends => |e| {
-                // Only ever reached inside a prelude pass; `renderUnit` has
-                // already decided the template extends something, and the name
-                // is evaluated HERE so it can depend on a `{% set %}` above it.
+                // The name is evaluated HERE so it can depend on a `{% set %}`
+                // above it. What stands above has printed already, as in the
+                // reference; from here on only the parent prints.
                 const name = try self.eval(e.name, e.line);
                 self.pending_parent = try self.templateName(name, e.line);
+                self.prelude = true;
             },
             .block => |b| {
                 if (self.prelude) return;
@@ -468,31 +466,37 @@ const Renderer = struct {
 
         const saved_chain = self.chain;
         defer self.chain = saved_chain;
+        // Nested in a child's own top level (`{% include %}`), this must not
+        // take the parent that child has already named.
+        const saved_prelude = self.prelude;
+        const saved_parent = self.pending_parent;
+        self.prelude = false;
+        defer {
+            self.prelude = saved_prelude;
+            self.pending_parent = saved_parent;
+        }
 
         if (entry.parsed.extends == null) {
-            const one = try self.arena.alloc(*Unit, 1);
-            one[0] = entry;
+            const one = try self.arena.create(Chain);
+            one.* = .empty;
+            try one.append(self.arena, entry);
             self.chain = one;
             return self.renderNodes(entry.parsed.nodes);
         }
 
-        var chain: std.ArrayList(*Unit) = .empty;
+        const chain = try self.arena.create(Chain);
+        chain.* = .empty;
         try chain.append(self.arena, entry);
+        self.chain = chain;
 
         var cur = entry;
         while (cur.parsed.extends != null) {
-            // The prelude runs the child's top-level statements for effect.
-            const was_prelude = self.prelude;
-            self.prelude = true;
+            self.prelude = false;
             self.pending_parent = null;
-            self.renderNodes(cur.parsed.nodes) catch |e| {
-                self.prelude = was_prelude;
-                return e;
-            };
-            self.prelude = was_prelude;
-
-            const parent_name = self.pending_parent orelse
-                return self.fail(0, "template extends something that never resolved", .{}, error.TemplateNotFound);
+            try self.renderNodes(cur.parsed.nodes);
+            // An `{% extends %}` in an untaken branch: the template has printed
+            // itself and has no parent.
+            const parent_name = self.pending_parent orelse return;
             self.pending_parent = null;
 
             for (chain.items) |seen| if (std.mem.eql(u8, seen.name, parent_name))
@@ -502,18 +506,20 @@ const Renderer = struct {
 
             const parent = try self.requireUnit(parent_name, 0);
             try chain.append(self.arena, parent);
+            // `self` built before the parent was known has only the child's blocks.
+            self.self_ns = null;
             cur = parent;
         }
 
-        self.chain = chain.items;
+        self.prelude = false;
         try self.renderNodes(cur.parsed.nodes);
     }
 
     /// The most derived definition of `name`, as an index into `chain`.
     fn resolveBlock(self: *Renderer, name: []const u8, from: usize) ?struct { idx: usize, def: ast.BlockDef } {
         var i = from;
-        while (i < self.chain.len) : (i += 1) {
-            for (self.chain[i].parsed.blocks) |b| {
+        while (i < self.chain.items.len) : (i += 1) {
+            for (self.chain.items[i].parsed.blocks) |b| {
                 if (std.mem.eql(u8, b.name, name)) return .{ .idx = i, .def = b };
             }
         }
@@ -585,7 +591,7 @@ const Renderer = struct {
         if (self.self_ns) |ns| return ns;
         const ns = try self.arena.create(value.Namespace);
         ns.* = .{};
-        for (self.chain) |u| {
+        for (self.chain.items) |u| {
             for (u.parsed.blocks) |b| {
                 if (ns.get(b.name) != null) continue;
                 const found = self.resolveBlock(b.name, 0) orelse continue;
@@ -594,6 +600,8 @@ const Renderer = struct {
                     .def = &empty_macro_def,
                     .captured = try self.arena.dupe(*Frame, self.frames.items[0..1]),
                     .keep_context = true,
+                    .chain = self.chain,
+                    .block = .{ .name = b.name, .chain_index = found.idx },
                     .block_body = found.def.body,
                 };
                 try ns.set(self.arena, b.name, .{ .macro = .{ .name = b.name, .impl = impl } });
@@ -725,6 +733,7 @@ const Renderer = struct {
             // does.
             .captured = try self.arena.dupe(*Frame, self.frames.items),
             .keep_context = !self.in_module,
+            .chain = self.chain,
             .block_body = block_body,
         };
         return .{ .macro = .{ .name = def.name, .impl = impl } };
@@ -746,19 +755,25 @@ const Renderer = struct {
 
         const frames = try self.framesFrom(impl.captured);
         const params_frame = frames.items[frames.items.len - 1];
+        if (impl.block) |b| try self.block_stack.append(self.arena, b);
 
         const saved_ctx = self.context;
-        const saved_caller = self.caller;
+        const saved_chain = self.chain;
+        const saved_prelude = self.prelude;
         const saved_self = self.self_ns;
         const saved_ae = self.ae;
         if (!def.in_autoescape_region) self.ae = self.opts.autoescape;
         if (!impl.keep_context) self.context = .{ .map = .{ .pairs = &.{} } };
+        self.chain = impl.chain;
+        self.prelude = false;
         self.self_ns = null;
         const saved_frames = self.swapFrames(frames);
         defer {
             _ = self.swapFrames(saved_frames);
+            if (impl.block != null) _ = self.block_stack.pop();
             self.context = saved_ctx;
-            self.caller = saved_caller;
+            self.chain = saved_chain;
+            self.prelude = saved_prelude;
             self.self_ns = saved_self;
             self.ae = saved_ae;
         }
@@ -837,6 +852,22 @@ const Renderer = struct {
         try self.emit(v, c.line);
     }
 
+    /// The text of `body` as a value, passed through `filter`. The body has a
+    /// scope of its own, which the filter's arguments still see.
+    fn captureBlock(self: *Renderer, body: []const Node, filter: ?*const Expr) Error!Value {
+        try self.pushFrame();
+        defer self.pop();
+        var aw: std.Io.Writer.Allocating = .init(self.arena);
+        var sub: Counting = .{ .inner = &aw.writer, .limit = self.out.limit };
+        const saved = self.out;
+        self.out = &sub;
+        const result = self.renderNodes(body);
+        self.out = saved;
+        try result;
+        const text: Value = .{ .string = .{ .bytes = aw.written(), .safe = self.ae } };
+        return if (filter) |f| self.evalWithBlockInput(f, text) else text;
+    }
+
     fn evalWithBlockInput(self: *Renderer, chain: *const Expr, input: Value) Error!Value {
         const saved = self.block_input;
         self.block_input = input;
@@ -887,8 +918,8 @@ const Renderer = struct {
                 .captured = try self.arena.dupe(*Frame, self.frames.items),
                 .keep_context = !self.in_module,
                 .ae = self.ae,
-                .self_ns = self.self_ns,
-                .caller = self.caller,
+                .chain = self.chain,
+                .prelude = self.prelude,
             };
             loop.rec = rec;
         }
@@ -920,18 +951,21 @@ const Renderer = struct {
         const saved_ctx = self.context;
         const saved_ae = self.ae;
         const saved_self = self.self_ns;
-        const saved_caller = self.caller;
+        const saved_chain = self.chain;
+        const saved_prelude = self.prelude;
         if (!rec_def.keep_context) self.context = .{ .map = .{ .pairs = &.{} } };
         self.ae = rec_def.ae;
-        self.self_ns = rec_def.self_ns;
-        self.caller = rec_def.caller;
+        self.chain = rec_def.chain;
+        self.prelude = rec_def.prelude;
+        self.self_ns = null;
         const saved_frames = self.swapFrames(frames);
         defer {
             _ = self.swapFrames(saved_frames);
             self.context = saved_ctx;
             self.ae = saved_ae;
             self.self_ns = saved_self;
-            self.caller = saved_caller;
+            self.chain = saved_chain;
+            self.prelude = saved_prelude;
         }
 
         var aw: std.Io.Writer.Allocating = .init(self.arena);

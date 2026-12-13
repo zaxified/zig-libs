@@ -1,5 +1,5 @@
 {
- "captured": "2026-12-13T07:47:45Z",
+ "captured": "2026-12-13T08:24:18Z",
  "cases": [
   {
    "autoescape": false,
@@ -9259,6 +9259,835 @@
   {
    "autoescape": false,
    "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_loop_first_use",
+   "out": "X<2M>|X",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% import 'mod' as mo %}{{ mo.ns.l([2]) }}|{{ self.b() }}",
+   "templates": {
+    "mod": "{% block b %}M{% endblock %}{% set ns = namespace(l=none) %}{% for a in [1] recursive %}{% set ns.l = loop %}<{{ a }}{{ self.b() }}>{% endfor %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_macro_mod",
+   "out": "X<M>|X",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% import 'mod' as mo %}{{ mo.m() }}|{{ self.b() }}",
+   "templates": {
+    "mod": "{% block b %}M{% endblock %}{% macro m() %}<{{ self.b() }}>{% endmacro %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_macro_mod_from",
+   "out": "X<M>|X",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% from 'mod' import m %}{{ m() }}|{{ self.b() }}",
+   "templates": {
+    "mod": "{% block b %}M{% endblock %}{% macro m() %}<{{ self.b() }}>{% endmacro %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_nested_self",
+   "out": "X[X]<(M)>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% block c %}[{{ self.b() }}]{% endblock %}{% import 'mod' as mo %}{{ mo.m() }}",
+   "templates": {
+    "mod": "{% block b %}M{% endblock %}{% block c %}({{ self.b() }}){% endblock %}{% macro m() %}<{{ self.c() }}>{% endmacro %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_child_macro",
+   "out": "B|<B>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% macro m() %}<{{ self.b() }}>{% endmacro %}{% block c %}{{ m() }}{% endblock %}{% block b %}B{% endblock %}",
+   "templates": {
+    "p": "{% block b %}P{% endblock %}|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_child_macro_parent_block",
+   "out": "P|<P>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% macro m() %}<{{ self.b() }}>{% endmacro %}{% block c %}{{ m() }}{% endblock %}",
+   "templates": {
+    "p": "{% block b %}P{% endblock %}|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_child_set_self",
+   "out": "B|B",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set x = self.b() %}{% block c %}{{ x }}{% endblock %}{% block b %}B{% endblock %}",
+   "templates": {
+    "p": "{% block b %}P{% endblock %}|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_mod_extends_macro",
+   "out": "X<BP>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% import 'mod' as mo %}{{ mo.m() }}",
+   "templates": {
+    "mod": "{% extends 'p' %}{% macro m() %}<{{ self.b() }}>{% endmacro %}{% block b %}B{{ super() }}{% endblock %}",
+    "p": "{% block b %}P{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_mod_extends_macro_pb",
+   "out": "X<P>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% import 'mod' as mo %}{{ mo.m() }}",
+   "templates": {
+    "mod": "{% extends 'p' %}{% macro m() %}<{{ self.b() }}>{% endmacro %}",
+    "p": "{% block b %}P{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_caller_self",
+   "out": "X<MX>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% import 'mod' as mo %}{% call mo.m() %}{{ self.b() }}{% endcall %}",
+   "templates": {
+    "mod": "{% block b %}M{% endblock %}{% macro m() %}<{{ self.b() }}{{ caller() }}>{% endmacro %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_self_obj_passed",
+   "out": "X[X]<[X]>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% block c %}[{{ self.b() }}]{% endblock %}{% import 'mod' as mo %}{{ mo.m(self) }}",
+   "templates": {
+    "mod": "{% block b %}M{% endblock %}{% macro m(s) %}<{{ s.c() }}>{% endmacro %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_super_via_self_passed",
+   "out": "BP|<BP>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% block c %}{% import 'mod' as mo %}{{ mo.m(self) }}{% endblock %}{% block b %}B{{ super() }}{% endblock %}",
+   "templates": {
+    "mod": "{% block b %}M{% endblock %}{% macro m(s) %}<{{ s.b() }}>{% endmacro %}",
+    "p": "{% block b %}P{% endblock %}|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_include_macro",
+   "out": "XI<X>I",
+   "status": "ok",
+   "strict": false,
+   "template": "{% block b %}X{% endblock %}{% macro m() %}<{{ self.b() }}>{% endmacro %}{% include 'i' %}",
+   "templates": {
+    "i": "{% block b %}I{% endblock %}{{ m() }}{{ self.b() }}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_child_loop",
+   "out": "B|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set ns = namespace(l=none) %}{% for a in [1] recursive %}{% set ns.l = loop %}{{ a }}<{{ self.b() }}>{% endfor %}{% block c %}{{ ns.l([2]) }}{% endblock %}{% block b %}B{% endblock %}",
+   "templates": {
+    "p": "{% block b %}P{% endblock %}|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "self_chain_mod_ctx",
+   "out": "<MW>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% set v='V' %}{% import 'mod' as mo %}{{ mo.m() }}",
+   "templates": {
+    "mod": "{% set w='W' %}{% block b %}M{{ v }}{{ w }}{% endblock %}{% macro m() %}<{{ self.b() }}>{% endmacro %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_set_macro_result",
+   "out": "|M",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% macro m() %}M{% endmacro %}{% set x = m() %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_set_block",
+   "out": "|a1",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set x %}a{{ 1 }}{% endset %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_set_block_filter",
+   "out": "|A1",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set x | upper %}a{{ 1 }}{% endset %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_set_block_call",
+   "out": "|Mq",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% macro m() %}M{{ caller() }}{% endmacro %}{% set x %}{% call m() %}q{% endcall %}{% endset %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_imported_macro",
+   "out": "|MM",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% import 'i' as i %}{% block c %}{{ i.m() }}{{ i.x }}{% endblock %}",
+   "templates": {
+    "i": "{% macro m() %}M{% endmacro %}{% set x = m() %}I",
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_loop_in_macro",
+   "out": "|12",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set ns = namespace(l=none) %}{% macro m() %}{% for a in [1] recursive %}{% set ns.l = loop %}{{ a }}{% endfor %}{% endmacro %}{% set x = m() %}{% block c %}{{ x }}{{ ns.l([2]) }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_set_block_include",
+   "out": "|I",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set x %}{% include 'i' %}{% endset %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "i": "{% macro m() %}M{% endmacro %}{% set x = m() %}I",
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_set_block_block",
+   "out": "|D",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set x %}{% block d %}D{% endblock %}{% endset %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_include",
+   "out": "I|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% include 'i' %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "i": "{% macro m() %}M{% endmacro %}{% set x = m() %}I",
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_include_child",
+   "out": "qK|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% include 'k' %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "k": "{% extends 'q' %}{% block e %}K{% endblock %}",
+    "p": "|{% block c %}{% endblock %}",
+    "q": "q{% block e %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_filter_block",
+   "out": "|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}a{% filter upper %}b{{ 1 }}{% endfilter %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_call",
+   "out": "Mq|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% macro m() %}M{{ caller() }}{% endmacro %}{% call m() %}q{% endcall %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_for",
+   "out": "|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% for a in [1] %}t{{ a }}{% endfor %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_if_set",
+   "out": "|Q",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% if true %}t{% set x %}Q{% endset %}{% endif %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_set_block_for",
+   "out": "|t1t2",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set x %}{% for a in [1,2] %}t{{ a }}{% endfor %}{% endset %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_with_include",
+   "out": "I|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% with %}{% include 'i' %}{% endwith %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "i": "{% macro m() %}M{% endmacro %}{% set x = m() %}I",
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_before_extends_text",
+   "out": "T|Q",
+   "status": "ok",
+   "strict": false,
+   "template": "T{% set x %}Q{% endset %}{% extends 'p' %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_macro_called_in_for",
+   "out": "|MM",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% macro m() %}M{% endmacro %}{% set ns = namespace(v='') %}{% for a in [1,2] %}{% set ns.v = ns.v ~ m() %}{% endfor %}{% block c %}{{ ns.v }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_autoescape_set",
+   "out": "|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% autoescape true %}{% set x %}<{{ '<' }}{% endset %}{% endautoescape %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_set_block_self",
+   "out": "|D",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% set x %}{{ self.d() }}{% endset %}{% block d %}D{% endblock %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_call_in_set_macro_include",
+   "out": "|I",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% macro m() %}{% include 'i' %}{% endmacro %}{% set x = m() %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "i": "{% macro m() %}M{% endmacro %}{% set x = m() %}I",
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_top_filter_with_set",
+   "out": "|",
+   "status": "ok",
+   "strict": false,
+   "template": "{% extends 'p' %}{% filter upper %}{% set y = 1 %}b{% endfilter %}{% block c %}{{ x }}{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_text_and_block_before",
+   "out": "T1C|C",
+   "status": "ok",
+   "strict": false,
+   "template": "T{{ 1 }}{% block c %}C{% endblock %}{% extends 'p' %}",
+   "templates": {
+    "p": "|{% block c %}P{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_conditional_not_taken",
+   "out": "ZC",
+   "status": "ok",
+   "strict": false,
+   "template": "{% if v %}{% extends 'p' %}{% endif %}Z{% block c %}C{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}P{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_loop_before",
+   "out": "t1t2|P",
+   "status": "ok",
+   "strict": false,
+   "template": "{% for a in [1,2] %}t{{ a }}{% endfor %}{% extends 'p' %}",
+   "templates": {
+    "p": "|{% block c %}P{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_inside_if",
+   "out": "a|C",
+   "status": "ok",
+   "strict": false,
+   "template": "{% if true %}a{% extends 'p' %}b{% endif %}c{% block c %}C{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}P{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{\"v\": 1}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "child_top_conditional_taken",
+   "out": "|C",
+   "status": "ok",
+   "strict": false,
+   "template": "{% if v %}{% extends 'p' %}{% endif %}Z{% block c %}C{% endblock %}",
+   "templates": {
+    "p": "|{% block c %}P{% endblock %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "set_scope_autoescape",
+   "out": "[]",
+   "status": "ok",
+   "strict": false,
+   "template": "{% autoescape true %}{% set x=1 %}{% endautoescape %}[{{ x }}]",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "set_scope_autoescape_shadow",
+   "out": "1[0]",
+   "status": "ok",
+   "strict": false,
+   "template": "{% set x=0 %}{% autoescape true %}{% set x=1 %}{{ x }}{% endautoescape %}[{{ x }}]",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "set_scope_autoescape_macro",
+   "out": "[False]",
+   "status": "ok",
+   "strict": false,
+   "template": "{% autoescape true %}{% macro m() %}M{% endmacro %}{% endautoescape %}[{{ m is defined }}]",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "set_scope_filter_block",
+   "out": "A[]",
+   "status": "ok",
+   "strict": false,
+   "template": "{% filter upper %}{% set x='a' %}{{ x }}{% endfilter %}[{{ x }}]",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "set_scope_set_block",
+   "out": "[]",
+   "status": "ok",
+   "strict": false,
+   "template": "{% set y %}{% set x='a' %}{{ x }}{% endset %}[{{ x }}]",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "set_scope_set_block_filter_sees_the_body",
+   "out": "[b]",
+   "status": "ok",
+   "strict": false,
+   "template": "{% set y | replace('a', x) %}{% set x='b' %}a{% endset %}[{{ y }}{{ x }}]",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "set_scope_filter_block_filter_sees_the_body",
+   "out": "b[]",
+   "status": "ok",
+   "strict": false,
+   "template": "{% filter replace('a', x) %}{% set x='b' %}a{% endfilter %}[{{ x }}]",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
    "expect_error": true,
    "host": true,
    "keep_trailing_newline": false,
@@ -9392,7 +10221,7 @@
    "keep_trailing_newline": false,
    "kind": "TemplateRuntimeError",
    "lstrip_blocks": false,
-   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x71d28091d0c0>.",
+   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x77fb2a48da60>.",
    "name": "host_map_name_error",
    "status": "error",
    "strict": false,
