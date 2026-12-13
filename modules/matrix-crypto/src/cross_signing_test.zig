@@ -198,6 +198,11 @@ test "new keys are the identity when the server has them, not before" {
     // Again: nothing new, the same request.
     try w.m.bootstrapCrossSigning(io, .missing);
     try testing.expectEqualStrings(&first.id, &(try only(&w, .signing_keys_upload)).id);
+    // Also when the server has to be asked about our user once more.
+    try w.sync(&.{alice.user}, &.{});
+    try w.m.bootstrapCrossSigning(io, .missing);
+    for (try w.outgoing(t0)) |q| if (q.kind == .keys_query) try harness.send(&w.server, &w.m, io, t0, q);
+    try testing.expectEqualStrings(&first.id, &(try only(&w, .signing_keys_upload)).id);
     // "Who are you?" is not "yes".
     const asks = try json.build(w.a(), .{ .flows = Value{ .array = .init(w.a()) }, .session = "x" });
     for ([_]Value{ asks, .null }) |no| try testing.expectError(error.MalformedResponse, w.m.completed(w.a(), io, t0, &first.id, no));
@@ -229,6 +234,8 @@ test "new keys are the identity when the server has them, not before" {
     try testing.expect(!std.mem.eql(u8, text, try json.text(w.a(), other.body)));
     const done = try w.m.completed(w.a(), io, t0, &other.id, try w.server.answer(alice.user, alice.device, "signing_keys_upload", other.body));
     try testing.expectEqualStrings(alice.user, done.changed_users[0]);
+    try testing.expectError(error.UnknownRequest, w.m.completed(w.a(), io, t0, &other.id, json.emptyObject()));
+    try testing.expectError(error.UnknownRequest, w.m.failed(&other.id, .retry));
     try testing.expect((try identityOf(&w, alice.user)).verified);
     try w.pumpAll();
     try expectHeld(&w, true, true, true);
@@ -237,6 +244,31 @@ test "new keys are the identity when the server has them, not before" {
     const before = w.m.generation;
     try w.m.bootstrapCrossSigning(io, .missing);
     try testing.expectEqual(before, w.m.generation);
+}
+
+test "the answer to an upload says nothing of the keys made after it" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const io = w.fixed.io();
+    try w.m.bootstrapCrossSigning(io, .missing);
+    const first = try only(&w, .signing_keys_upload);
+    const late = try w.server.answer(alice.user, alice.device, "signing_keys_upload", first.body);
+    try w.sync(&.{alice.user}, &.{}); // the server shows them before that answer comes
+    for (try w.outgoing(t0)) |q| if (q.kind == .keys_query) try harness.send(&w.server, &w.m, io, t0, q);
+    try expectHeld(&w, true, true, true);
+    const before = (try identityOf(&w, alice.user)).master_key;
+    try w.m.bootstrapCrossSigning(io, .reset);
+    try testing.expectError(error.UnknownRequest, w.m.completed(w.a(), io, t0, &first.id, late));
+    try testing.expectEqual(before, (try identityOf(&w, alice.user)).master_key);
+    try testing.expect((try w.m.crossSigningStatus()).uploading);
+}
+
+test "the status is complete with all three keys" {
+    for (0..8) |n| {
+        const s: machine.CrossSigningStatus = .{ .master = n & 1 != 0, .self_signing = n & 2 != 0, .user_signing = n & 4 != 0, .uploading = false };
+        try testing.expectEqual(n == 7, s.complete());
+    }
 }
 
 test "without entropy no keys are made" {

@@ -169,4 +169,11 @@ test "a record survives the trip; every shorter, longer or changed-version text 
         bad[c[0]] = c[1];
         try testing.expectError(error.CorruptStore, decode(Sample, a, bad));
     }
+    // A list at the end, of the smallest elements there are, and an empty one.
+    const Last = struct {
+        pub const version = 1;
+        list: []const bool,
+    };
+    for ([_][]const bool{ &.{}, &.{ true, false, true } }) |list|
+        try testing.expectEqualSlices(bool, list, (try decode(Last, a, try encode(a, Last{ .list = list }))).list);
 }

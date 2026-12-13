@@ -266,6 +266,7 @@ test "the requests of a backup" {
     const same = (try w.outgoing(t0))[0];
     try testing.expectEqualStrings(try json.text(a, old.body), try json.text(a, same.body));
     try m.failed(&same.id, .retry);
+    try testing.expectError(error.UnknownRequest, m.completed(a, io, t0, &same.id, try json.build(a, .{ .version = "0" })));
     try testing.expectEqualStrings(try json.text(a, old.body), try json.text(a, (try w.outgoing(t0))[0].body));
     // Another one takes its place, and an answer to the old one counts no more.
     const waits = (try w.outgoing(t0))[0];
@@ -305,8 +306,16 @@ test "the requests of a backup" {
         if (q.kind == .backup_version) break q;
     } else unreachable;
     try m.failed(&unwanted.id, .refused);
+    try testing.expectError(error.UnknownRequest, m.failed(&unwanted.id, .refused));
     for (try w.outgoing(t0)) |q| try testing.expect(q.kind != .backup_version);
     try expectStatus(m, &w, "7 b", true, 1);
+
+    // The longest name a backup may have.
+    try m.createBackup(io);
+    for (try w.outgoing(t0)) |q| if (q.kind == .backup_version) {
+        _ = try m.completed(a, io, t0, &q.id, try json.build(a, .{ .version = @as([]const u8, long[0..255]) }));
+    };
+    try testing.expectEqualStrings(long[0..255], (try m.backup(a)).?.version);
 
     // Where to ask for what is in it.
     for ([_]backup.Part{ .all, .{ .room = "!a/b" }, .{ .session = .{ .room = "!a", .id = "x+/y" } } }, [_][]const u8{ "", "/%21a%2Fb", "/%21a/x%2B%2Fy" }) |part, path|
@@ -360,6 +369,11 @@ test "whose backup it is" {
     try t.f(bare, error.UntrustedBackup);
     try t.f(by_us, null);
     try t.f(by_master, null);
+    const long: [256]u8 = @splat('1');
+    try t.f(try set(a, by_us, &.{"version"}, .{ .string = &long }), error.UnsupportedBackup);
+    try t.f(try set(a, by_us, &.{"version"}, .{ .string = "" }), error.UnsupportedBackup);
+    try m.useBackup(io, try set(a, by_us, &.{"version"}, .{ .string = long[0..255] }), null);
+    try m.stopBackup();
     // The signature of another key, and one under another name or for another user.
     const other = try set(a, by_us, &.{ "auth_data", "public_key" }, .{ .string = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo" });
     try t.f(other, error.UntrustedBackup);
@@ -421,12 +435,12 @@ test "whose backup it is" {
     try lonely.useBackup(io, try Sign.by(a, bare, alice.user, "ed25519:" ++ alice.device, &lonely.account), null);
 
     // What is no backup we know.
-    const long: [256]u8 = @splat('1');
+    const longer: [256]u8 = @splat('1');
     for ([_]struct { []const []const u8, ?Value }{
         .{ &.{"version"}, null },
         .{ &.{"version"}, .{ .integer = 1 } },
         .{ &.{"version"}, .{ .string = "" } },
-        .{ &.{"version"}, .{ .string = &long } },
+        .{ &.{"version"}, .{ .string = &longer } },
         .{ &.{"algorithm"}, null },
         .{ &.{"algorithm"}, .{ .string = "org.matrix.msc3270.v1.aes-hmac-sha2" } },
         .{ &.{"auth_data"}, null },
@@ -774,6 +788,34 @@ test "which key of a session is kept elsewhere" {
     }
 }
 
+test "whether a key was shared with later members is the word of all that is passed on" {
+    const Case = struct { whole: bool, claimed: bool, want: bool };
+    for ([_]Case{
+        .{ .whole = true, .claimed = true, .want = true },
+        .{ .whole = true, .claimed = false, .want = false },
+        // It adds nothing: what its sender said counts.
+        .{ .whole = false, .claimed = false, .want = true },
+    }) |c| {
+        var r: Restore = undefined;
+        try r.init();
+        defer r.p.w.deinit();
+        const w = &r.p.w;
+        const a = w.a();
+        const b = &r.p.b;
+        const early = try exportedKey(b);
+        _ = try b.event("$0", try b.text(room, "zero"));
+        const late = try exportedKey(b);
+        _ = try r.p.give(&b.f, "m.room_key", try set(a, try b.key(), &.{"shared_history"}, .{ .bool = true }));
+        const other = try set(a, if (c.whole) early else late, &.{"sender_key"}, .{ .string = gossip_test.backup_key });
+        _ = try r.import(try b.sessionId(), try r.sealed(try set(a, other, &.{"shared_history"}, .{ .bool = c.claimed })));
+        try testing.expectEqual(2, try w.stored(.inbound));
+        const file = try w.m.exportRoomKeys(a, w.fixed.io(), "pass", .{ .rounds = 1 });
+        const key = (try harness.parse(a, try matrix_backup.key_export.open(a, "pass", file, .{}))).array.items[0];
+        try testing.expectEqualStrings(json.string(if (c.whole) early else late, "session_key").?, json.string(key, "session_key").?);
+        try testing.expectEqual(c.want, json.get(key, "shared_history").?.bool);
+    }
+}
+
 test "a key whose maker nobody names" {
     var r: Restore = undefined;
     try r.init();
@@ -913,69 +955,70 @@ test "the private key of the backup from another device" {
 test "running out of memory around a backup leaves everything as it was" {
     const Step = enum { create, created, refused, use, stop, status, upload, uploaded, upload_refused, import, write, read };
     for (std.enums.values(Step)) |step| {
+        var r: Restore = undefined;
+        try r.init();
+        defer r.p.w.deinit();
+        const w = &r.p.w;
+        const a = w.a();
+        const io = w.fixed.io();
+        const m = &w.m;
+        const b = &r.p.b;
+        const other = &r.p.other;
+        _ = try r.p.give(&b.f, "m.room_key", try b.key());
+        const content = try exportedKey(other);
+        const id = try other.sessionId();
+        const entry = try r.sealed(content);
+        const text = try matrix_backup.key_export.seal(a, io, "pass", 1, try a.print("[{s}]", .{try json.text(a, try set(a, try set(a, content, &.{"room_id"}, .{ .string = room }), &.{"session_id"}, .{ .string = id }))}));
+        var rid: request.RequestId = undefined;
+        switch (step) {
+            .created, .refused => {
+                try m.createBackup(io);
+                for (try w.outgoing(t0)) |q| if (q.kind == .backup_version) {
+                    rid = q.id;
+                };
+            },
+            .uploaded, .upload_refused => rid = (try upload(w)).id,
+            else => {},
+        }
+        const seed: [32]u8 = @splat(7);
+        const info = try json.build(a, .{ .version = "2", .algorithm = "m.megolm_backup.v1.curve25519-aes-sha2", .auth_data = try matrix_backup.backup.authData(a, &r.key.public) });
+        const version = try json.build(a, .{ .version = "3" });
+        const taken = try json.build(a, .{ .etag = "1", .count = 1 });
+        const Do = struct {
+            w: *World,
+            step: Step,
+            rid: *const request.RequestId,
+            info: Value,
+            version: Value,
+            taken: Value,
+            entry: Value,
+            id: []const u8,
+            text: []const u8,
+            fn f(d: @This(), key: *const [32]u8) !void {
+                const n = &d.w.m;
+                const i = d.w.fixed.io();
+                const al = d.w.a();
+                switch (d.step) {
+                    .create => try n.createBackup(i),
+                    .created => _ = try n.completed(al, i, t0, d.rid, d.version),
+                    .refused, .upload_refused => try n.failed(d.rid, .refused),
+                    .use => try n.useBackup(i, d.info, key),
+                    .stop => try n.stopBackup(),
+                    .status => try testing.expectEqual(1, (try n.backup(al)).?.waiting),
+                    .upload => _ = try upload(d.w),
+                    .uploaded => _ = try n.completed(al, i, t0, d.rid, d.taken),
+                    .import => try testing.expectEqual(1, (try n.importBackup(al, i, .{ .session = .{ .room = room, .id = d.id } }, d.entry)).keys.len),
+                    .write => _ = try n.exportRoomKeys(al, i, "pass", .{ .rounds = 1 }),
+                    .read => try testing.expectEqual(1, (try n.importRoomKeys(al, i, "pass", d.text, .{})).keys.len),
+                }
+            }
+        };
+        const do: Do = .{ .w = w, .step = step, .rid = &rid, .info = info, .version = version, .taken = taken, .entry = entry, .id = id, .text = text };
+        const before = m.generation;
+        // One machine for all: what a failed call left behind would show in the next.
         var fail_index: usize = 0;
         var done = false;
         while (!done) : (fail_index += 1) {
-            var r: Restore = undefined;
-            try r.init();
-            defer r.p.w.deinit();
-            const w = &r.p.w;
-            const a = w.a();
-            const io = w.fixed.io();
-            const m = &w.m;
-            const b = &r.p.b;
-            const other = &r.p.other;
-            _ = try r.p.give(&b.f, "m.room_key", try b.key());
-            const content = try exportedKey(other);
-            const id = try other.sessionId();
-            const entry = try r.sealed(content);
-            const text = try matrix_backup.key_export.seal(a, io, "pass", 1, try a.print("[{s}]", .{try json.text(a, try set(a, try set(a, content, &.{"room_id"}, .{ .string = room }), &.{"session_id"}, .{ .string = id }))}));
-            var rid: request.RequestId = undefined;
-            switch (step) {
-                .created, .refused => {
-                    try m.createBackup(io);
-                    for (try w.outgoing(t0)) |q| if (q.kind == .backup_version) {
-                        rid = q.id;
-                    };
-                },
-                .uploaded, .upload_refused => rid = (try upload(w)).id,
-                else => {},
-            }
-            const seed: [32]u8 = @splat(7);
-            const info = try json.build(a, .{ .version = "2", .algorithm = "m.megolm_backup.v1.curve25519-aes-sha2", .auth_data = try matrix_backup.backup.authData(a, &r.key.public) });
-            const version = try json.build(a, .{ .version = "3" });
-            const taken = try json.build(a, .{ .etag = "1", .count = 1 });
-            const Do = struct {
-                w: *World,
-                step: Step,
-                rid: *const request.RequestId,
-                info: Value,
-                version: Value,
-                taken: Value,
-                entry: Value,
-                id: []const u8,
-                text: []const u8,
-                fn f(d: @This(), key: *const [32]u8) !void {
-                    const n = &d.w.m;
-                    const i = d.w.fixed.io();
-                    const al = d.w.a();
-                    switch (d.step) {
-                        .create => try n.createBackup(i),
-                        .created => _ = try n.completed(al, i, t0, d.rid, d.version),
-                        .refused, .upload_refused => try n.failed(d.rid, .refused),
-                        .use => try n.useBackup(i, d.info, key),
-                        .stop => try n.stopBackup(),
-                        .status => try testing.expectEqual(1, (try n.backup(al)).?.waiting),
-                        .upload => _ = try upload(d.w),
-                        .uploaded => _ = try n.completed(al, i, t0, d.rid, d.taken),
-                        .import => try testing.expectEqual(1, (try n.importBackup(al, i, .{ .session = .{ .room = room, .id = d.id } }, d.entry)).keys.len),
-                        .write => _ = try n.exportRoomKeys(al, i, "pass", .{ .rounds = 1 }),
-                        .read => try testing.expectEqual(1, (try n.importRoomKeys(al, i, "pass", d.text, .{})).keys.len),
-                    }
-                }
-            };
-            const do: Do = .{ .w = w, .step = step, .rid = &rid, .info = info, .version = version, .taken = taken, .entry = entry, .id = id, .text = text };
-            const before = m.generation;
             var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
             m.gpa = failing.allocator();
             w.memory.gpa = failing.allocator();
@@ -985,10 +1028,9 @@ test "running out of memory around a backup leaves everything as it was" {
             if (result) |_| done = true else |err| {
                 try testing.expectEqual(error.OutOfMemory, err);
                 try testing.expectEqual(before, m.generation);
-                try do.f(&seed);
             }
-            try testing.expectEqual(before + @intFromBool(step != .status and step != .upload and step != .write), m.generation);
         }
+        try testing.expectEqual(before + @intFromBool(step != .status and step != .upload and step != .write), m.generation);
         try testing.expect(fail_index > 1);
     }
 }

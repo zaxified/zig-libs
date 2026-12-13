@@ -7,6 +7,8 @@ const json = @import("json.zig");
 const harness = @import("harness.zig");
 const machine = @import("machine.zig");
 const olm_channel = @import("olm_channel.zig");
+const store = @import("store.zig");
+const txn = @import("txn.zig");
 
 const testing = std.testing;
 const Value = std.json.Value;
@@ -175,6 +177,7 @@ test "of the one-time keys offered for one device three are looked at" {
         try json.putNested(a, &answer, bob, "D1", .{ .object = keys });
         _ = try w.m.completed(a, w.fixed.io(), t0, &q.id, try json.build(a, .{ .one_time_keys = Value{ .object = answer } }));
         try testing.expectEqual(@as(usize, if (bad < 3) 1 else 0), try w.stored(.olm_sessions));
+        try testing.expectEqual(@as(usize, if (bad < 3) 0 else 1), try w.stored(.claims)); // asked again
     }
 }
 
@@ -395,17 +398,44 @@ test "a session stays with the keys it began with, also while the device is not 
     try testing.expectEqual(1, try w.stored(.olm_sessions));
 }
 
+test "a step sees what it wrote between what was stored, in order" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var t: txn.Txn = undefined;
+    t.begin(&w.m);
+    for ([_][]const u8{ "p1", "p3", "p5", "q" }) |k| try t.putBytes(.meta, k, "old");
+    try t.commit(.durable);
+    t.end();
+    t.begin(&w.m);
+    defer t.end();
+    for ([_][]const u8{ "p4", "p0", "p3", "q0" }) |k| try t.putBytes(.meta, k, "new");
+    try t.delete(.meta, "p5");
+    const got = try t.scan(.meta, "p");
+    for ([_][]const u8{ "p0", "p1", "p3", "p4" }, [_][]const u8{ "new", "old", "new", "new" }, got) |k, v, e| {
+        try testing.expectEqualStrings(k, e.key);
+        try testing.expectEqualStrings(v, e.value);
+    }
+}
+
 test "a store that counted further than a request's id can is refused" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
     const gpa = testing.allocator;
-    const t = &w.memory.tables[@backingInt(@import("store.zig").Table.meta)];
+    const t = &w.memory.tables[@backingInt(store.Table.meta)];
     const e = for (t.items) |*e| {
         if (std.mem.eql(u8, e.key, "generation")) break e;
     } else unreachable;
     const good = try gpa.dupe(u8, e.value);
     defer gpa.free(good);
+    for ([_][]const u8{ "", good[0..7], try w.a().print("{s}\x00", .{good}) }) |n| {
+        var damaged: store.MemoryStore = .init(gpa);
+        defer damaged.deinit();
+        try damaged.store().commit(.{ .table = .meta, .key = "generation", .value = null }, &.{.{ .table = .meta, .key = "generation", .value = n }}, .durable);
+        var m: machine.Machine = undefined;
+        try testing.expectError(error.CorruptStore, m.open(gpa, w.fixed.io(), t0, damaged.store(), alice));
+    }
     for ([_]u64{ 1 << 47, std.math.maxInt(u64), (1 << 47) - 2 }) |n| {
         std.mem.writeInt(u64, @constCast(e.value)[0..8], n, .little);
         var m: machine.Machine = undefined;

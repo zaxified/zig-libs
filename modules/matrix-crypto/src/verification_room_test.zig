@@ -315,6 +315,10 @@ test "which requests in a room are for us" {
     }
     for ([_][]const u8{ "", "!", "between:example.org", try a.print("!{s}", .{long[0..255]}) }) |in| try r.expectNothing(in, good);
     try testing.expectEqual(0, try r.w.stored(.verifications));
+    // The longest names of both.
+    try testing.expect((try r.give(try a.print("!{s}", .{long[0..254]}), try r.asks(long[1..]))).?.state == .asked);
+    try r.w.m.cancelVerification(r.w.fixed.io(), t0, bob, long[1..], .user);
+    try r.w.pumpAll();
 
     // At the edges of the time, and for one whose device we do not know.
     for ([_]i64{ t0 - 9 * min, t0 + 5 * min }, [_][]const u8{ "$old", "$ahead" }) |at, id| {
@@ -368,6 +372,7 @@ test "another device of ours answers a request in a room" {
         .{ "cancel", try json.build(a, .{ .code = "m.timeout" }), code.timeout },
         .{ "cancel", json.emptyObject(), code.user },
         .{ "cancel", try json.build(a, .{ .code = long }), code.user },
+        .{ "cancel", try json.build(a, .{ .code = long[1..] }), long[1..] },
         .{ "start", try json.build(a, .{ .from_device = "SECOND" }), null },
         .{ "done", json.emptyObject(), null },
     }, 0..) |answer, i| {
@@ -528,12 +533,21 @@ test "our request in a room" {
     try testing.expectEqualStrings(&other, &(try r.w.outgoing(t0))[0].id);
     try m.failed(&other, .refused);
     try testing.expectEqual(0, (try r.w.outgoing(t0)).len);
-    try r.expectNothing("!other:example.org", echo);
+    try r.expectNothing("!other:example.org", try set(a, echo, &.{"event_id"}, .{ .string = "$other" }));
+    // Two at once, and the server takes only the later one, which it shows first.
+    const refused = try m.requestRoomVerification(io, t0, "!other:example.org", bob);
+    const later = try m.requestRoomVerification(io, t0, "!other:example.org", bob);
+    try m.failed(&refused, .refused);
+    try testing.expectEqualStrings("$shown", (try r.give("!other:example.org", try set(a, echo, &.{"event_id"}, .{ .string = "$shown" }))).?.id);
+    try m.failed(&later, .refused);
+    try m.cancelVerification(io, t0, bob, "$shown", .user);
+    for (try r.w.outgoing(t0)) |o| try m.failed(&o.id, .refused);
+    const known = (try m.verifications(a)).len;
     // Two at once: each gets its own, in any order.
     const two = [_]@import("request.zig").RequestId{ try m.requestRoomVerification(io, t0, room, bob), try m.requestRoomVerification(io, t0, room, bob) };
     for ([_]usize{ 1, 0 }, [_][]const u8{ "$second", "$first" }) |i, name|
         try testing.expectEqualStrings(name, (try m.completed(a, io, t0, &two[i], try json.build(a, .{ .event_id = name }))).verification.?.id);
-    try testing.expectEqual(3, (try m.verifications(a)).len);
+    try testing.expectEqual(known + 2, (try m.verifications(a)).len);
     for (0..verification.max_per_user - 3) |_| _ = try m.requestVerification(io, t0, bob, null);
     try testing.expectError(error.TooManyVerifications, m.requestRoomVerification(io, t0, room, bob));
     _ = try m.requestRoomVerification(io, t0 + verification.lifetime_ms, room, bob); // they are over
@@ -661,6 +675,16 @@ test "a verification in a room ends in time" {
         try testing.expectEqual(null, json.get(c, "transaction_id"));
         try p.expectCancelled(role, code.timeout, true);
     }
+    // Also when the request itself is read again.
+    try p.run(2);
+    const request_event = for (p.w.server.timeline.items) |e| {
+        if (std.mem.eql(u8, json.string(e, "event_id").?, p.id)) break e;
+    } else unreachable;
+    const over = (try p.side(1).receiveRoomVerification(a, io, late, room, request_event)).?;
+    try testing.expectEqualStrings(code.timeout, over.state.cancelled.code);
+    try p.side(0).cancelVerification(io, t0, bob, p.id, .user);
+    for ([_]u1{ 0, 1 }) |role| try p.pump(p.side(role));
+    for ([_]u1{ 0, 1 }) |role| _ = try p.sync(p.side(role));
     // Also when a message is what comes next, and then it is forgotten.
     try p.run(2);
     _ = try p.sync(&p.w.m);

@@ -498,13 +498,15 @@ pub fn claimed(t: *Txn, io: std.Io, now_ms: i64, p: *const todo.Pending, respons
         const user = try store.part(item.key, 0);
         const name = try store.part(item.key, 1);
         const wanted = try t.get(todo.Todo, .claims, item.key) orelse continue;
-        const r = try t.get(DeviceRecord, .devices, item.key) orelse {
-            try t.delete(.claims, item.key); // the device is gone
+        const device = try t.get(DeviceRecord, .devices, item.key);
+        const peer = if (device) |*r| Peer.of(user, r) else null;
+        if (peer == null) {
+            try t.delete(.claims, item.key); // the device is gone, or its key
             continue;
-        };
+        }
         const offered = json.object(json.get(keys, user) orelse .null, name) orelse .null;
-        const ok = try start(t, io, now_ms, user, name, &r, offered);
-        if (ok and wanted.unwedge) if (encrypt(t, user, &r, "m.dummy", json.emptyObject()) catch |err| switch (err) {
+        const ok = try start(t, io, now_ms, &peer.?, name, offered);
+        if (ok and wanted.unwedge) if (encrypt(t, user, &device.?, "m.dummy", json.emptyObject()) catch |err| switch (err) {
             error.TooLarge => unreachable,
             else => |e| return e,
         }) |content| {
@@ -516,9 +518,8 @@ pub fn claimed(t: *Txn, io: std.Io, now_ms: i64, p: *const todo.Pending, respons
 
 /// Make a session from the one-time key in `offered`; false if it has none that
 /// the device signed.
-fn start(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, name: []const u8, r: *const DeviceRecord, offered: Value) txn.Error!bool {
+fn start(t: *Txn, io: std.Io, now_ms: i64, peer: *const Peer, name: []const u8, offered: Value) txn.Error!bool {
     const a = t.arena();
-    const peer = Peer.of(user, r) orelse return false;
     if (offered != .object) return false;
     var tried: usize = 0;
     for (offered.object.keys(), offered.object.values()) |id, v| {
@@ -526,10 +527,10 @@ fn start(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, name: []const u8, r
         tried += 1;
         if (tried > max_offered_keys) return false;
         const one_time = json.key(v, "key") orelse continue;
-        if (!try identity.signedBy(a, v, user, try account.keyId(a, "ed25519", name), &r.ed25519)) continue;
+        if (!try identity.signedBy(a, v, peer.user, try account.keyId(a, "ed25519", name), &peer.ed25519)) continue;
         const session = try a.create(olm.Session);
         olm.Session.initOutbound(t.accountNow(), &peer.curve25519, &one_time, io, session) catch continue;
-        try putNewest(t, &peer, session, now_ms);
+        try putNewest(t, peer, session, now_ms);
         return true;
     }
     return false;

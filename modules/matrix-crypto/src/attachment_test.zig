@@ -203,6 +203,7 @@ test "what the event says about a file" {
         .{ k, k ++ "A", malformed },
         .{ k, k ++ "AA", malformed },
         .{ k, "Voq2nkPme/x8no5+Tjq/laDAdxE6iDbxnlQXxwFPgE4", malformed }, // the other alphabet
+        .{ k, "Voq2nkPme_x8no5-Tjq_laDAdxE6iDbxnlQXxwFP", malformed }, // 30 bytes
         .{ k, k[0..42] ++ "5", malformed }, // unused bits
         .{ "\"k\"", "\"K\"", malformed },
         .{ "\"key\"", "\"KEY\"", malformed },

@@ -772,7 +772,6 @@ const Flow = struct {
             .method = reciprocate_method,
             .secret = try json.base64Slice(a, theirs.secret),
         }));
-        f.r.we_started = true;
         f.r.stage = .scanned;
         try f.save();
     }

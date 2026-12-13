@@ -353,7 +353,47 @@ test "one curve25519 key has 25 sessions, whatever devices it says it is, and li
             try testing.expectEqual(1, try under(&w, prefix, &real));
             try testing.expectEqual(max, try w.stored(.olm_sessions));
         }
+        // A key that is none, in the store.
+        const s = w.memory.store();
+        const any = (try s.scan(a, .olm_sessions, "", null, 1))[0];
+        const generation = (try s.get(a, .meta, "generation")).?;
+        try s.commit(.{ .table = .meta, .key = "generation", .value = generation }, &.{.{ .table = .olm_sessions, .key = try store.join(a, &.{ &f.account.curve25519Key(), bob, "short", "x" }), .value = any.value }}, .durable);
+        try f.connect();
+        try testing.expectError(error.CorruptStore, claiming(&w, &f, t0, &other.public()));
     }
+}
+
+test "of listed devices under one curve25519 key the oldest session goes, never one of the writer's" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const max = olm_channel.max_sessions_of_key;
+    var f: harness.Fake = undefined;
+    try f.init(&w.server, w.fixed.io(), bob, "BOBDEVICE");
+    const curve = f.account.curve25519Key();
+    const b = w.person(bob, 10);
+    for (0..max) |i| try b.deviceWith(try a.print("D{d}", .{i}), @intCast(100 + i), &curve);
+    try w.m.trackUsers(&.{bob});
+    const claim = struct {
+        fn claim(world: *World, fake: *harness.Fake, i: usize, at: i64) !void {
+            try world.pumpAll();
+            try fake.connect();
+            try testing.expect(try claiming(world, fake, at, &harness.Key.init(@intCast(100 + i)).public()) == .decrypted);
+        }
+    }.claim;
+    const has = struct {
+        fn has(world: *World, i: usize) !usize {
+            var n: usize = 0;
+            for (try world.memory.store().scan(world.a(), .olm_sessions, "", null, 1000)) |e| n += @intFromBool(std.mem.eql(u8, try store.part(e.key, 2), &harness.Key.init(@intCast(100 + i)).public()));
+            return n;
+        }
+    }.has;
+    // The first device has the oldest of all, then one for each: the fourth is the oldest of those.
+    for (0..max) |i| try claim(&w, &f, i, if (i == 0) t0 - 10 else if (i == 4) t0 - 5 else t0 + @as(i64, @intCast(i)));
+    try claim(&w, &f, 0, t0 + 100);
+    try testing.expectEqual(2, try has(&w, 0));
+    for (1..max) |i| try testing.expectEqual(@intFromBool(i != 4), try has(&w, i));
 }
 
 test "a message under another curve25519 key is not from the device it names" {
