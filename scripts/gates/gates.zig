@@ -2159,6 +2159,10 @@ fn scanSpdx(b: *Build, io: std.Io, dir_path: []const u8, depth: u8, failed: *boo
         switch (e.kind) {
             .directory => {
                 if (isBuildScratchDir(e.name)) continue;
+                // `cargo` output beside its Cargo.toml is gitignored foreign code, never
+                // shipped: the same skip as in `scanShippedForCopyleft`.
+                if (std.mem.eql(u8, e.name, "target") or std.mem.eql(u8, e.name, "vendor"))
+                    if (dir.access(io, "Cargo.toml", .{})) |_| continue else |_| {};
                 scanSpdx(b, io, path, depth + 1, failed);
             },
             .file => {
