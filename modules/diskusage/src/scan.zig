@@ -1537,3 +1537,43 @@ test "on_file: a failing sink stops the scan with SinkFailed, sequential and par
         try testing.expect(d.items.items[0].is_dir and d.items.items[0].path.len == 0);
     }
 }
+
+test "on_file alone is enough to get paths: no other sink is needed to name the entries" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var f = try Fixture.init(threaded.io());
+    defer f.deinit();
+    for ([_]u32{ 1, 3 }) |threads| {
+        var c: FileCollect = .{ .gpa = testing.allocator };
+        defer c.deinit();
+        _ = try scanFixture(testing.allocator, &f, .{
+            .threads = threads,
+            .on_file = .{ .context = &c, .func = FileCollect.onFile },
+        });
+        try testing.expect(c.indexOf("plain/data.bin", false) != null);
+        try testing.expect(c.indexOf("odd/pipe", false) != null);
+    }
+}
+
+test "on_file: once a call has failed the sink is never called again (SPEC: callbacks stop being called)" {
+    const Counter = struct {
+        calls: usize = 0,
+        fn onFile(context: ?*anyopaque, _: []const u8, _: u32, _: FileKind, _: Totals) SinkError!void {
+            const self: *@This() = @ptrCast(@alignCast(context.?));
+            self.calls += 1;
+            if (self.calls == 3) return error.SinkFailed;
+        }
+    };
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var f = try Fixture.init(threaded.io());
+    defer f.deinit();
+    for ([_]u32{ 1, 3 }) |threads| {
+        var c: Counter = .{};
+        try testing.expectError(error.SinkFailed, scanFixture(testing.allocator, &f, .{
+            .threads = threads,
+            .on_file = .{ .context = &c, .func = Counter.onFile },
+        }));
+        try testing.expectEqual(@as(usize, 3), c.calls);
+    }
+}

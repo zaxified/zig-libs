@@ -6,7 +6,7 @@
 
 **Scope:** core — GNU coreutils du 9.12 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-04 · mutation 2026-11-17 (312/350, 38 eq) · src 7aa6925859d8e5ee
+**Audit:** review 2026-09-04 · mutation 2026-12-13 (331/369, 38 eq) · src 64c407a05e925989
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DISKUSAGE_FUZZ) · ct n/a — filesystem walking (keyword review, 2026-10-07)
 
@@ -517,7 +517,7 @@ Run: `scripts/modtest diskusage` (the module's tests, in `src/stat.zig`, `src/sc
   devices, a `getdents` failure inside a walk, a name beyond `NAME_MAX`, cancelation of the calling task)
   need an environment the tests cannot construct.
 - **ctgrind:** n/a, no secret material.
-- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it. Delta run 2026-12-13 over `Options.on_file`: `scan.fileKind`, the `on_file` block of `scanAt`, `Run.emitFileLocked`, the `track_paths` guard of `walk` and the `on_file` block of `scanNode`: 19 mutants in one ReleaseSafe schemata build, 19 killed (one by hang, one by panic: the dropped lock and unlock), none equivalent. Two lived in the first suite: the `aborted` guard of `emitFileLocked` and the `on_file` term of `track_paths`; the tests `once a call has failed the sink is never called again` and `on_file alone is enough to get paths` kill them.
 
 ## Open
 
