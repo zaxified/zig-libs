@@ -541,16 +541,28 @@ fn liveOffset(gpa: std.mem.Allocator, type_name: []const u8, field: []const u8) 
 }
 
 fn liveLoad(gpa: std.mem.Allocator, target_name: []const u8, insns: []const BPF.Insn) !tracing.LoadedTracing {
+    // Only a missing feature is a skip: no permission (refused before any verification), no
+    // kernel BTF file, or no iterator target of this name in it. Anything else, a verifier
+    // rejection above all, is a defect of the program or of the module: print the log, fail.
     var log: [16384]u8 = undefined;
-    return tracing.loadTracing(gpa, .iter, target_name, insns, .{ .log = &log }) catch |e|
-        return testkit.skip("LIVE ebpf iter test: loading iter/{s} refused ({s}): {s}", .{ target_name, @errorName(e), std.mem.sliceTo(&log, 0) });
+    log[0] = 0;
+    return tracing.loadTracing(gpa, .iter, target_name, insns, .{ .log = &log }) catch |e| {
+        if (e == error.PermissionDenied or e == error.AttachTargetNotFound or std.mem.eql(u8, @errorName(e), "FileNotFound"))
+            return testkit.skip("LIVE ebpf iter test: iter/{s} unavailable ({s}): needs CAP_BPF and a kernel with BTF and the bpf_iter_{s} target", .{ target_name, @errorName(e), target_name });
+        std.debug.print("LIVE ebpf iter: loading iter/{s} failed ({s}); verifier log:\n{s}\n", .{ target_name, @errorName(e), std.mem.sliceTo(&log, 0) });
+        return e;
+    };
 }
 
 /// Attach `prog_fd` with `target`, create the iterator, read it to the end and tear it down.
-/// A kernel that refuses the attach for this target is a skip naming the feature.
 fn liveRun(gpa: std.mem.Allocator, prog_fd: linux.fd_t, target: Target, feature: []const u8) ![]u8 {
-    var link = attachIter(prog_fd, target) catch |e|
-        return testkit.skip("LIVE ebpf iter test: BPF_LINK_CREATE refused ({s}); needs {s}", .{ @errorName(e), feature });
+    // EINVAL / EOPNOTSUPP (`LinkNotSupported`) is what a kernel answers for an order or a
+    // target it does not know; every other refusal is a failure.
+    var link = attachIter(prog_fd, target) catch |e| {
+        if (e == error.LinkNotSupported)
+            return testkit.skip("LIVE ebpf iter test: BPF_LINK_CREATE answered EINVAL/EOPNOTSUPP; the kernel lacks {s}", .{feature});
+        return e;
+    };
     defer link.detach();
     var it = try create(link);
     defer it.close();
@@ -684,11 +696,56 @@ test "LIVE: an iter/task iterator limited to the test's own tid or pid returns t
     }
 }
 
-test "LIVE: an iter/cgroup iterator walks a cgroup tree in each order, ids equal the directories' inode numbers" {
-    try liveRoot("cgroup target");
-    const gpa = testing.allocator;
-    if (liveInode("/sys/fs/cgroup/cgroup.controllers") == null)
-        return testkit.skip("LIVE ebpf iter cgroup test: needs cgroup v2 mounted at /sys/fs/cgroup", .{});
+/// `/sys/fs/cgroup/zl-iter-<pid>` with two children, `a` and `b`; the ids are the inode numbers
+/// of the directories, which is what the kernel's cgroup id is.
+const LiveTree = struct {
+    pb_top: [96:0]u8 = undefined,
+    pb_a: [112:0]u8 = undefined,
+    pb_b: [112:0]u8 = undefined,
+    top: [:0]const u8 = undefined,
+    a: [:0]const u8 = undefined,
+    b: [:0]const u8 = undefined,
+    id_top: u64 = 0,
+    id_a: u64 = 0,
+    id_b: u64 = 0,
+    id_root: u64 = 0,
+    top_fd: i32 = -1,
+    made: u2 = 0,
+
+    fn init(self: *LiveTree) !void {
+        self.* = .{};
+        if (liveInode("/sys/fs/cgroup/cgroup.controllers") == null)
+            return testkit.skip("LIVE ebpf iter cgroup test: needs cgroup v2 mounted at /sys/fs/cgroup", .{});
+        self.top = try std.fmt.bufPrintSentinel(&self.pb_top, "/sys/fs/cgroup/zl-iter-{d}", .{linux.getpid()}, 0);
+        self.a = try std.fmt.bufPrintSentinel(&self.pb_a, "{s}/a", .{self.top}, 0);
+        self.b = try std.fmt.bufPrintSentinel(&self.pb_b, "{s}/b", .{self.top}, 0);
+        if (linux.errno(linux.mkdir(self.top.ptr, 0o755)) != .SUCCESS)
+            return testkit.skip("LIVE ebpf iter cgroup test: cannot create a cgroup under /sys/fs/cgroup", .{});
+        errdefer self.deinit();
+        self.made = 1;
+        if (linux.errno(linux.mkdir(self.a.ptr, 0o755)) != .SUCCESS) return error.TestUnexpectedResult;
+        self.made = 2;
+        if (linux.errno(linux.mkdir(self.b.ptr, 0o755)) != .SUCCESS) return error.TestUnexpectedResult;
+        self.made = 3;
+        self.id_top = liveInode(self.top.ptr) orelse return error.TestUnexpectedResult;
+        self.id_a = liveInode(self.a.ptr) orelse return error.TestUnexpectedResult;
+        self.id_b = liveInode(self.b.ptr) orelse return error.TestUnexpectedResult;
+        self.id_root = liveInode("/sys/fs/cgroup") orelse return error.TestUnexpectedResult;
+        const rc = linux.open(self.top.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return error.TestUnexpectedResult;
+        self.top_fd = @intCast(rc);
+    }
+
+    fn deinit(self: *LiveTree) void {
+        if (self.top_fd >= 0) _ = linux.close(self.top_fd);
+        if (self.made >= 3) _ = linux.rmdir(self.b.ptr);
+        if (self.made >= 2) _ = linux.rmdir(self.a.ptr);
+        if (self.made >= 1) _ = linux.rmdir(self.top.ptr);
+    }
+};
+
+/// The `iter/cgroup` program: one 8-byte record per cgroup, its id (`cgroup->kn->id`).
+fn liveCgroupProg(gpa: std.mem.Allocator) !tracing.LoadedTracing {
     const kn_off = try liveOffset(gpa, "cgroup", "kn");
     const id_off = try liveOffset(gpa, "kernfs_node", "id");
     const R = BPF.Insn.Reg;
@@ -709,31 +766,23 @@ test "LIVE: an iter/cgroup iterator walks a cgroup tree in each order, ids equal
         I.mov(R.r0, 0),
         I.exit(),
     };
-    var prog = try liveLoad(gpa, "cgroup", &insns);
+    return liveLoad(gpa, "cgroup", &insns);
+}
+
+test "LIVE: an iter/cgroup iterator walks a cgroup tree in each order, ids equal the directories' inode numbers" {
+    try liveRoot("cgroup target");
+    const gpa = testing.allocator;
+    var prog = try liveCgroupProg(gpa);
     defer prog.close();
 
-    // base/zl-iter-<pid> with two children, a and b.
-    var p_top: [96:0]u8 = undefined;
-    var p_a: [112:0]u8 = undefined;
-    var p_b: [112:0]u8 = undefined;
-    const top = try std.fmt.bufPrintSentinel(&p_top, "/sys/fs/cgroup/zl-iter-{d}", .{linux.getpid()}, 0);
-    const pa = try std.fmt.bufPrintSentinel(&p_a, "{s}/a", .{top}, 0);
-    const pb = try std.fmt.bufPrintSentinel(&p_b, "{s}/b", .{top}, 0);
-    if (linux.errno(linux.mkdir(top.ptr, 0o755)) != .SUCCESS)
-        return testkit.skip("LIVE ebpf iter cgroup test: cannot create a cgroup under /sys/fs/cgroup", .{});
-    defer _ = linux.rmdir(top.ptr);
-    if (linux.errno(linux.mkdir(pa.ptr, 0o755)) != .SUCCESS or linux.errno(linux.mkdir(pb.ptr, 0o755)) != .SUCCESS)
-        return error.TestUnexpectedResult;
-    defer _ = linux.rmdir(pa.ptr);
-    defer _ = linux.rmdir(pb.ptr);
-    const id_top = liveInode(top.ptr) orelse return error.TestUnexpectedResult;
-    const id_a = liveInode(pa.ptr) orelse return error.TestUnexpectedResult;
-    const id_b = liveInode(pb.ptr) orelse return error.TestUnexpectedResult;
-    const id_root = liveInode("/sys/fs/cgroup") orelse return error.TestUnexpectedResult;
-    const fd_rc = linux.open(top.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
-    if (linux.errno(fd_rc) != .SUCCESS) return error.TestUnexpectedResult;
-    const top_fd: i32 = @intCast(fd_rc);
-    defer _ = linux.close(top_fd);
+    var tree: LiveTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const id_top = tree.id_top;
+    const id_a = tree.id_a;
+    const id_b = tree.id_b;
+    const id_root = tree.id_root;
+    const top_fd = tree.top_fd;
     const endian = builtin.cpu.arch.endian();
 
     const Case = struct { order: CgroupOrder, start: CgroupStart, first: []const u64, any_order: []const u64, last: ?u64, feature: []const u8 };
@@ -743,14 +792,13 @@ test "LIVE: an iter/cgroup iterator walks a cgroup tree in each order, ids equal
         .{ .order = .self_only, .start = .root, .first = &.{id_root}, .any_order = &.{}, .last = null, .feature = "cgroup iterator, default root" },
         .{ .order = .descendants_pre, .start = .{ .fd = top_fd }, .first = &.{id_top}, .any_order = &.{ id_a, id_b }, .last = null, .feature = "cgroup iterator, descendants pre-order" },
         .{ .order = .descendants_post, .start = .{ .fd = top_fd }, .first = &.{}, .any_order = &.{ id_a, id_b }, .last = id_top, .feature = "cgroup iterator, descendants post-order" },
-        .{ .order = .children, .start = .{ .fd = top_fd }, .first = &.{}, .any_order = &.{ id_a, id_b }, .last = null, .feature = "cgroup iterator, BPF_CGROUP_ITER_CHILDREN order" },
     };
     for (cases) |c| {
         const got = try liveRun(gpa, prog.fd, .{ .cgroup = .{ .order = c.order, .start = c.start } }, c.feature);
         defer gpa.free(got);
         const n = got.len / 8;
         try testing.expectEqual(@as(usize, 0), got.len % 8);
-        try testing.expectEqual(c.first.len + c.any_order.len, n);
+        try testing.expectEqual(c.first.len + c.any_order.len + @intFromBool(c.last != null), n);
         for (c.first, 0..) |want, i| try testing.expectEqual(want, std.mem.readInt(u64, got[i * 8 ..][0..8], endian));
         // The rest, in whatever order the kernel walks siblings.
         var rest: [2]u64 = undefined;
@@ -769,4 +817,20 @@ test "LIVE: an iter/cgroup iterator walks a cgroup tree in each order, ids equal
     try testing.expectEqual(id_a, std.mem.readInt(u64, up[0..8], endian));
     try testing.expectEqual(id_top, std.mem.readInt(u64, up[8..16], endian));
     try testing.expectEqual(id_root, std.mem.readInt(u64, up[16..24], endian));
+}
+
+test "LIVE: an iter/cgroup iterator in BPF_CGROUP_ITER_CHILDREN order returns the children only" {
+    try liveRoot("cgroup children order");
+    const gpa = testing.allocator;
+    var prog = try liveCgroupProg(gpa);
+    defer prog.close();
+    var tree: LiveTree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const got = try liveRun(gpa, prog.fd, .{ .cgroup = .{ .order = .children, .start = .{ .fd = tree.top_fd } } }, "BPF_CGROUP_ITER_CHILDREN");
+    defer gpa.free(got);
+    try testing.expectEqual(@as(usize, 16), got.len);
+    const x = std.mem.readInt(u64, got[0..8], builtin.cpu.arch.endian());
+    const y = std.mem.readInt(u64, got[8..16], builtin.cpu.arch.endian());
+    try testing.expect((x == tree.id_a and y == tree.id_b) or (x == tree.id_b and y == tree.id_a));
 }
