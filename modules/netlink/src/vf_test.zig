@@ -590,3 +590,82 @@ test "parse: the list's ethertype applies only to the same id and QoS" {
     try testing.expectEqual(@as(u16, 0x8100), d.vlan.?.ethertype);
     try testing.expectEqual(@as(u16, 100), d.vlan.?.id);
 }
+
+test "parse: NUM_VF of the wrong width is refused, deinit leaves an empty list" {
+    const gpa = testing.allocator;
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try codec.appendAttr(gpa, &buf, vf.IFLA_NUM_VF, &.{ 1, 0, 0 });
+    try testing.expect(std.meta.isError(vf.parseVfList(gpa, buf.items)));
+    var l = try vf.parseVfList(gpa, "");
+    l.num_vf = 9;
+    l.vfs = try gpa.alloc(vf.VfInfo, 2);
+    l.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), l.num_vf);
+    try testing.expectEqual(@as(usize, 0), l.vfs.len);
+}
+
+/// `n` empty IFLA_VF_INFO entries (4 bytes each, so 4097 fit one 16-bit
+/// attribute length), then `tail`.
+fn manyVfs(gpa: std.mem.Allocator, buf: *std.ArrayList(u8), n: usize, tail: []const u8) !void {
+    const outer = try codec.nestBegin(gpa, buf, vf.IFLA_VFINFO_LIST);
+    var i: usize = 0;
+    while (i < n) : (i += 1) try codec.appendAttr(gpa, buf, 1, "");
+    try buf.appendSlice(gpa, tail);
+    try codec.nestEnd(buf, outer);
+}
+
+test "parse: at most max_vfs entries are decoded, and the rest of the list is not even walked" {
+    const gpa = testing.allocator;
+    try testing.expectEqual(@as(usize, 4096), vf.max_vfs);
+    for ([_]usize{ 4095, 4096, 4097 }) |n| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(gpa);
+        try manyVfs(gpa, &buf, n, "");
+        var l = try vf.parseVfList(gpa, buf.items);
+        defer l.deinit(gpa);
+        try testing.expectEqual(@min(n, 4096), l.vfs.len);
+    }
+    // A 4097th entry, then a header that claims more bytes than the list has:
+    // the walk stops at the limit and never reaches the broken tail.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try manyVfs(gpa, &buf, 4097, &.{ 200, 0, 1, 0 });
+    var l = try vf.parseVfList(gpa, buf.items);
+    defer l.deinit(gpa);
+    try testing.expectEqual(@as(usize, 4096), l.vfs.len);
+    // Exactly 4096 entries leave the tail to be read: an error.
+    var buf1: std.ArrayList(u8) = .empty;
+    defer buf1.deinit(gpa);
+    try manyVfs(gpa, &buf1, 4096, &.{ 200, 0, 1, 0 });
+    try testing.expect(std.meta.isError(vf.parseVfList(gpa, buf1.items)));
+    // The same broken tail after fewer entries is an error.
+    var buf2: std.ArrayList(u8) = .empty;
+    defer buf2.deinit(gpa);
+    try manyVfs(gpa, &buf2, 3, &.{ 200, 0, 1, 0 });
+    try testing.expect(std.meta.isError(vf.parseVfList(gpa, buf2.items)));
+}
+
+test "parse: with two list entries the first one gives the ethertype" {
+    const gpa = testing.allocator;
+    var vl: [12]u8 = undefined;
+    std.mem.writeInt(u32, vl[0..4], 1, native_endian);
+    std.mem.writeInt(u32, vl[4..8], 100, native_endian);
+    std.mem.writeInt(u32, vl[8..12], 3, native_endian);
+    var e1: [16]u8 = @splat(0);
+    std.mem.writeInt(u32, e1[4..8], 100, native_endian);
+    std.mem.writeInt(u32, e1[8..12], 3, native_endian);
+    std.mem.writeInt(u16, e1[12..14], 0x88a8, .big);
+    var e2 = e1;
+    std.mem.writeInt(u16, e2[12..14], 0x8100, .big);
+    var lst: std.ArrayList(u8) = .empty;
+    defer lst.deinit(gpa);
+    try codec.appendAttr(gpa, &lst, 1, &e1);
+    try codec.appendAttr(gpa, &lst, 1, &e2);
+    const v = try walk(gpa, &.{ .{ .t = 2, .d = &vl }, .{ .t = 12, .d = lst.items } });
+    try testing.expectEqual(@as(u16, 0x88a8), v.vlan.?.ethertype);
+    try testing.expectEqual(@as(u16, 2), v.vlan_list_count);
+    // Without the plain attribute the first entry is the VLAN.
+    const w = try walk(gpa, &.{.{ .t = 12, .d = lst.items }});
+    try testing.expectEqual(@as(u16, 0x88a8), w.vlan.?.ethertype);
+}

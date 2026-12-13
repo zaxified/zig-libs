@@ -5313,6 +5313,8 @@ const ScriptedTransport = struct {
     /// being skipped as stale.
     pid: u32,
     seq: u32,
+    /// When set, every receive fails with this instead of delivering.
+    fail: ?StrictRecvError = null,
 
     fn nextSeq(self: *ScriptedTransport) u32 {
         return self.seq;
@@ -5337,6 +5339,7 @@ const ScriptedTransport = struct {
         return self.filler orelse error.RecvFailed;
     }
     fn recvDatagramStrict(self: *ScriptedTransport) StrictRecvError![]const u8 {
+        if (self.fail) |e| return e;
         return self.recvDatagram();
     }
 };
@@ -7897,6 +7900,22 @@ test "linkVfsOver: errors, DONE, OVERRUN, short and broken payloads, an odd type
     try testing.expectEqual(@as(usize, 0), t2.requests);
 }
 
+test "linkVfsOver: an ifinfomsg alone is an empty list, one byte less is malformed" {
+    const gpa = testing.allocator;
+    const z: [ifinfomsg_len]u8 = @splat(0);
+    const ok = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, &z);
+    defer gpa.free(ok);
+    var t: ScriptedTransport = .{ .script = &.{ok}, .pid = 7, .seq = 42 };
+    var l = try linkVfsOver(&t, gpa, 5, null);
+    defer l.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), l.vfs.len);
+    try testing.expectEqual(@as(u32, 0), l.num_vf);
+    const short = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, z[0 .. ifinfomsg_len - 1]);
+    defer gpa.free(short);
+    var t2: ScriptedTransport = .{ .script = &.{short}, .pid = 7, .seq = 42 };
+    try testing.expectError(error.MalformedReply, linkVfsOver(&t2, gpa, 5, null));
+}
+
 test "linkVfsOver: a kernel that never answers ends at the message budget" {
     const gpa = testing.allocator;
     const noop = try lookupDatagram(gpa, codec.NLMSG_NOOP, 42, 7, &.{});
@@ -7904,6 +7923,70 @@ test "linkVfsOver: a kernel that never answers ends at the message budget" {
     var t: ScriptedTransport = .{ .filler = noop, .pid = 7, .seq = 42 };
     try testing.expectError(error.RecvFailed, linkVfsOver(&t, gpa, 5, null));
     try testing.expectEqual(@as(usize, max_await_messages), t.recvs);
+}
+
+/// A `ScriptedTransport` that counts extended-ACK captures.
+const CountingTransport = struct {
+    inner: ScriptedTransport,
+    /// Read by `linkVfsOver` as the request's sequence number.
+    seq: u32,
+    ext_acks: usize = 0,
+    fn nextSeq(self: *CountingTransport) u32 {
+        return self.inner.nextSeq();
+    }
+    fn portId(self: *const CountingTransport) u32 {
+        return self.inner.portId();
+    }
+    fn captureExtAck(self: *CountingTransport, _: codec.Message) void {
+        self.ext_acks += 1;
+    }
+    fn send(self: *CountingTransport, m: []const u8) SendError!void {
+        return self.inner.send(m);
+    }
+    fn recvDatagramStrict(self: *CountingTransport) StrictRecvError![]const u8 {
+        return self.inner.recvDatagramStrict();
+    }
+};
+
+test "linkVfsOver: receive errors are mapped, an error reply's extended ACK is captured once" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { e: StrictRecvError, want: anyerror }{
+        .{ .e = error.Overrun, .want = error.SystemResources },
+        .{ .e = error.WouldBlock, .want = error.RecvFailed },
+        .{ .e = error.ForeignDatagramLimit, .want = error.RecvFailed },
+        .{ .e = error.RecvFailed, .want = error.RecvFailed },
+    };
+    for (cases) |c| {
+        var t: ScriptedTransport = .{ .pid = 7, .seq = 42, .fail = c.e };
+        try testing.expectError(c.want, linkVfsOver(&t, gpa, 5, null));
+    }
+    // An out-of-memory while decoding is OutOfMemory, never a malformed reply,
+    // and nothing leaks whichever allocation fails (testing.allocator checks).
+    const payload = try vfLinkPayload(gpa, 3, 2);
+    defer gpa.free(payload);
+    const good = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, payload);
+    defer gpa.free(good);
+    var idx: usize = 0;
+    var saw_oom = false;
+    while (idx < 12) : (idx += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = idx });
+        var t: ScriptedTransport = .{ .script = &.{good}, .pid = 7, .seq = 42 };
+        if (linkVfsOver(&t, fa.allocator(), 5, null)) |l| {
+            var l2 = l;
+            l2.deinit(fa.allocator());
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try testing.expect(saw_oom);
+
+    // An NLMSG_ERROR hands its extended ACK to the transport, exactly once.
+    const e = try lookupDatagram(gpa, codec.NLMSG_ERROR, 42, 7, &.{ 0xed, 0xff, 0xff, 0xff });
+    defer gpa.free(e);
+    var ct: CountingTransport = .{ .inner = .{ .script = &.{e}, .pid = 7, .seq = 42 }, .seq = 42 };
+    try testing.expectError(error.NoSuchDevice, linkVfsOver(&ct, gpa, 5, null));
+    try testing.expectEqual(@as(usize, 1), ct.ext_acks);
 }
 
 /// One datagram of one message, for the scripted lookups.
