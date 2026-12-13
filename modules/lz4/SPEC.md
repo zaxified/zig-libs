@@ -258,7 +258,7 @@ and python3 with python-lz4, `tools/README.md`) and `zig build bench-lz4` are th
   search loop alone as an aligned asm block (its fused `cmp`+`je` crossed a 32-byte boundary in the default build) moved
   nothing — the legacy-decoder µops are spread over back/forward extension and the sequence writer — and was dropped. (b) Frames and blocks of 65547 bytes and more keep the 4-byte hash into 4096 u32 positions; liblz4's
   `byU32` path hashes 5 bytes on 64-bit targets (`LZ4_hash5`), which changes frame output and was not measured.
-    (c) No corpus beyond the three generated payloads (no Silesia-like files).
+  (c) No corpus beyond the three generated payloads (no Silesia-like files).
 - **B7** A strict decoder option that enforces end-of-block rules 2 and 3 (see Behaviour choices). liblz4's safe loop
   enforces them relative to its output capacity; lz4_flex does not. Size: S. External test: the blocks that
   `tools/interop.zig` lists as refused by liblz4 and accepted here are refused with the option on, and every block

@@ -158,7 +158,7 @@ Design decisions of `mul`/`genRelinKey`/`relinearize`/`noiseBudget` and the nois
   "verifiability risk" caveat below for these parameters: the depth anchor is
   deterministic teeth, not a lucky seed.
 
-**Fast RNS step for the multiply's input lift (measured 2026-12-05, not done).** (Halevi–Polyakov base conversion instead of `reconstruct` + `> q/2` + per-modulus reduce). The lift costs 8.7 ns/coefficient (L=2, hoisted `reconstruct`, `BFV_BENCH=1`, ReleaseFast, shield) for 4 inputs x N coefficients, i.e. about 5 % of one HomMul at N=256 and about 2-3 % at N=8192/L=4 (26 ms; the NTTs dominate). The fast form is approximate (floating-point `alpha`, wrong by one `q` for values within epsilon of 0 or `q`), so exactness needs SEAL's correction analysis plus a boundary test set; a rewrite of a correctness-critical path for at most a few percent. Not worth it; reopen only if the tensor NTTs get much faster.
+**Fast RNS step for the multiply's input lift (measured 2026-12-05, not done).** The candidate is Halevi–Polyakov base conversion instead of `reconstruct` + `> q/2` + per-modulus reduce. The lift costs 8.7 ns/coefficient (L=2, hoisted `reconstruct`, `BFV_BENCH=1`, ReleaseFast, shield) for 4 inputs x N coefficients, i.e. about 5 % of one HomMul at N=256 and about 2-3 % at N=8192/L=4 (26 ms; the NTTs dominate). The fast form is approximate (floating-point `alpha`, wrong by one `q` for values within epsilon of 0 or `q`), so exactness needs SEAL's correction analysis plus a boundary test set; a rewrite of a correctness-critical path for at most a few percent. Not worth it; reopen only if the tensor NTTs get much faster.
 
 ## External-reference anchoring
 
