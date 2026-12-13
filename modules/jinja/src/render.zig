@@ -81,6 +81,11 @@ pub const Options = struct {
     /// gives the same picks. The reference uses Python's unseeded global
     /// `random`, so no output can be pinned to it.
     random_seed: u64 = 0,
+    /// How many host-function calls one render may make (the template's own
+    /// and those made through `Ctx.call`). It counts calls; it does NOT bound
+    /// the time spent inside one, so with untrusted templates every registered
+    /// function must be cheap or bound itself.
+    max_host_calls: usize = 1 << 20,
 };
 
 /// How the renderer reaches the environment's filter/test registries without
@@ -89,6 +94,8 @@ pub const Lookup = struct {
     ctx: *const anyopaque,
     filter: *const fn (ctx: *const anyopaque, name: []const u8) ?filters.Fn,
     test_fn: *const fn (ctx: *const anyopaque, name: []const u8) ?filters.TestFn,
+    /// The environment's host functions (`Environment.addFunction`).
+    function: *const fn (ctx: *const anyopaque, name: []const u8) ?*const filters.Function,
     /// Where `{% extends %}`/`{% include %}`/`{% import %}` get their bytes.
     /// `null` makes every composition tag `error.NoLoader` — a template that
     /// names another template on an environment with no loader is a mistake
@@ -130,10 +137,16 @@ const MacroImpl = struct {
     block_body: ?[]const Node = null,
 };
 
-/// The state a `{% for … recursive %}` body needs so `loop()` can re-enter it.
+/// What a `recursive` loop value needs to re-enter its body from anywhere: the
+/// loop itself and the scope it stands in, captured like a macro's
+/// (`MacroImpl`), because the reference's `loop(...)` is a closure over it.
 const RecursiveLoop = struct {
     def: ast.For,
-    depth: usize,
+    captured: []const *Frame,
+    keep_context: bool,
+    ae: bool,
+    self_ns: ?*value.Namespace,
+    caller: ?Value,
 };
 
 /// A macro with no parameters and no body of its own — the shape `self.x()`
@@ -209,12 +222,16 @@ const Renderer = struct {
     block_stack: std.ArrayList(BlockFrame) = .empty,
     /// The `{% call %}` body available to the macro being rendered.
     caller: ?Value = null,
-    /// The loop a `{% for … recursive %}` body may re-enter via `loop()`.
-    recursive: ?RecursiveLoop = null,
     /// Per-render template cache: a name is loaded and compiled at most once.
     cache: std.StringHashMapUnmanaged(*Unit) = .empty,
     template_depth: usize = 0,
     call_depth: usize = 0,
+    /// Host calls made so far, against `Options.max_host_calls`.
+    host_calls: usize = 0,
+    /// The reason a host function gave through `Ctx.failWith` (valid until the
+    /// call returns).
+    host_msg: [filters.Ctx.message_cap]u8 = undefined,
+    host_msg_len: usize = 0,
     loads: usize = 0,
     /// Set while a child template's top-level nodes run for their side effects
     /// only — output goes nowhere and block positions are skipped.
@@ -265,6 +282,8 @@ const Renderer = struct {
             .namespace => |ns| if (ns.get(name)) |v| return v,
             else => {},
         }
+        if (self.lookup.function(self.lookup.ctx, name)) |f|
+            return .{ .function = .{ .name = f.name, .impl = f } };
         if (std.mem.eql(u8, name, "self")) {
             if (self.selfObject()) |ns| return .{ .namespace = ns } else |_| {}
         }
@@ -730,20 +749,16 @@ const Renderer = struct {
 
         const saved_ctx = self.context;
         const saved_caller = self.caller;
-        const saved_recursive = self.recursive;
         const saved_self = self.self_ns;
         const saved_ae = self.ae;
         if (!def.in_autoescape_region) self.ae = self.opts.autoescape;
         if (!impl.keep_context) self.context = .{ .map = .{ .pairs = &.{} } };
-        // A macro body is not inside the caller's loop.
-        self.recursive = null;
         self.self_ns = null;
         const saved_frames = self.swapFrames(frames);
         defer {
             _ = self.swapFrames(saved_frames);
             self.context = saved_ctx;
             self.caller = saved_caller;
-            self.recursive = saved_recursive;
             self.self_ns = saved_self;
             self.ae = saved_ae;
         }
@@ -862,11 +877,22 @@ const Renderer = struct {
     fn runLoop(self: *Renderer, f: ast.For, items: []const Value, depth: usize) Error!void {
         const loop = try self.arena.create(value.Loop);
         loop.* = .{ .items = items, .depth0 = depth };
+        // A recursive loop value remembers its own body, so `loop(...)` and a
+        // copy of it (`{% set outer = loop %}`) re-enter the loop it came from,
+        // not whichever one is innermost where it is called.
+        if (f.recursive) {
+            const rec = try self.arena.create(RecursiveLoop);
+            rec.* = .{
+                .def = f,
+                .captured = try self.arena.dupe(*Frame, self.frames.items),
+                .keep_context = !self.in_module,
+                .ae = self.ae,
+                .self_ns = self.self_ns,
+                .caller = self.caller,
+            };
+            loop.rec = rec;
+        }
         try self.define("loop", .{ .loop = loop });
-
-        const saved_recursive = self.recursive;
-        defer self.recursive = saved_recursive;
-        self.recursive = if (f.recursive) .{ .def = f, .depth = depth } else null;
 
         for (items, 0..) |item, i| {
             loop.index0 = i;
@@ -876,9 +902,9 @@ const Renderer = struct {
     }
 
     /// `{{ loop(children) }}` inside a `{% for … recursive %}` body.
-    fn recurseLoop(self: *Renderer, args: filters.Args, line: usize) Error!Value {
-        const rec = self.recursive orelse
-            return self.fail(line, "loop() is only callable inside a `{{% for … recursive %}}` body", .{}, error.NotCallable);
+    fn recurseLoop(self: *Renderer, l: *value.Loop, args: filters.Args, line: usize) Error!Value {
+        const rec_def: *const RecursiveLoop = @ptrCast(@alignCast(l.rec orelse
+            return self.fail(line, "loop() is only callable inside a `{{% for … recursive %}}` body", .{}, error.NotCallable)));
         if (args.pos.len != 1) return self.fail(line, "loop() takes exactly one sequence", .{}, error.BadCall);
         if (self.call_depth >= self.opts.max_call_depth)
             return self.fail(line, "recursive loop deeper than {d}", .{self.opts.max_call_depth}, error.TooDeep);
@@ -886,18 +912,37 @@ const Renderer = struct {
         defer self.call_depth -= 1;
 
         const items = try value.iterate(self.arena, args.pos[0]);
+        // Everything that can fail with `try` comes BEFORE `self.out` points at
+        // the stack sink below: a host function may catch this error (`Ctx.call`)
+        // and the render goes on, so `out` must never be left dangling.
+        // The body runs in the scope the loop stands in, not in the caller's.
+        const frames = try self.framesFrom(rec_def.captured);
+        const saved_ctx = self.context;
+        const saved_ae = self.ae;
+        const saved_self = self.self_ns;
+        const saved_caller = self.caller;
+        if (!rec_def.keep_context) self.context = .{ .map = .{ .pairs = &.{} } };
+        self.ae = rec_def.ae;
+        self.self_ns = rec_def.self_ns;
+        self.caller = rec_def.caller;
+        const saved_frames = self.swapFrames(frames);
+        defer {
+            _ = self.swapFrames(saved_frames);
+            self.context = saved_ctx;
+            self.ae = saved_ae;
+            self.self_ns = saved_self;
+            self.caller = saved_caller;
+        }
 
         var aw: std.Io.Writer.Allocating = .init(self.arena);
         var sink: Counting = .{ .inner = &aw.writer, .limit = self.out.limit, .written = self.out.written };
         const saved_out = self.out;
         self.out = &sink;
 
-        try self.pushFrame();
         const result = if (items.len == 0)
-            self.renderNodes(rec.def.empty)
+            self.renderNodes(rec_def.def.empty)
         else
-            self.runLoop(rec.def, items, rec.depth + 1);
-        self.pop();
+            self.runLoop(rec_def.def, items, l.depth0 + 1);
 
         self.out = saved_out;
         self.out.written = sink.written;
@@ -1058,7 +1103,9 @@ const Renderer = struct {
                 const fn_ptr = self.lookup.test_fn(self.lookup.ctx, t.name) orelse
                     return self.fail(t.line, "unknown test '{s}'", .{t.name}, error.UnknownFilter);
                 var ctx = self.filterCtx();
+                const mark = self.diagMark();
                 const res = fn_ptr(&ctx, input, args) catch |err| return self.opError(t.line, err);
+                self.diagRestore(mark);
                 return .{ .boolean = if (t.negated) !res else res };
             },
             .call => |c| return self.evalCall(c),
@@ -1069,8 +1116,11 @@ const Renderer = struct {
                 {
                     if (superDepth(m.obj)) |d| return self.doSuperN(d + 1, m.line);
                 }
+                const pending = self.pending_caller;
+                self.pending_caller = null;
                 const obj = try self.eval(m.obj, m.line);
                 const args = try self.evalArgs(m.args, m.line);
+                self.pending_caller = pending;
                 return self.callMethod(obj, m.name, args, m.line);
             },
         }
@@ -1085,6 +1135,21 @@ const Renderer = struct {
             .getattr => |g| if (std.mem.eql(u8, g.name, "super")) (superDepth(g.obj) orelse return null) + 1 else null,
             else => null,
         };
+    }
+
+    /// The diagnostic is empty while a render runs normally and holds the FIRST
+    /// failure once one is travelling up. Host code (a function, a filter, a test)
+    /// may catch an error from `Ctx.call` and succeed; then the failure it
+    /// caught is not the render's, so the state from before the call comes back.
+    const DiagMark = struct { len: usize, line: usize };
+
+    fn diagMark(self: *const Renderer) DiagMark {
+        return .{ .len = self.diag.len, .line = self.diag.line };
+    }
+
+    fn diagRestore(self: *Renderer, m: DiagMark) void {
+        self.diag.len = m.len;
+        self.diag.line = m.line;
     }
 
     fn opError(self: *Renderer, line: usize, err: Error) Error {
@@ -1134,6 +1199,8 @@ const Renderer = struct {
             .hasFilter = hasFilterThunk,
             .hasTest = hasTestThunk,
             .prng = &self.prng,
+            .callValue = callValueThunk,
+            .setMessage = setMessageThunk,
         };
     }
 
@@ -1149,7 +1216,144 @@ const Renderer = struct {
 
     fn callFilterThunk(ctx: *filters.Ctx, name: []const u8, input: Value, args: filters.Args) filters.Error!Value {
         const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
-        return self.applyFilter(name, input, args, 0) catch |e| switch (e) {
+        return self.applyFilter(name, input, args, 0) catch |e| narrowError(e);
+    }
+
+    fn callTestThunk(ctx: *filters.Ctx, name: []const u8, input: Value, args: filters.Args) filters.Error!bool {
+        const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
+        const fn_ptr = self.lookup.test_fn(self.lookup.ctx, name) orelse return error.BadArgument;
+        var sub = self.filterCtx();
+        const mark = self.diagMark();
+        const res = try fn_ptr(&sub, input, args);
+        self.diagRestore(mark);
+        return res;
+    }
+
+    fn applyFilter(self: *Renderer, name: []const u8, input: Value, args: filters.Args, line: usize) Error!Value {
+        const fn_ptr = self.lookup.filter(self.lookup.ctx, name) orelse
+            return self.fail(line, "unknown filter '{s}'", .{name}, error.UnknownFilter);
+        var ctx = self.filterCtx();
+        const mark = self.diagMark();
+        const res = fn_ptr(&ctx, input, args) catch |err| {
+            if (self.diag.len == 0) self.diag.set(line, "filter '{s}': {s}", .{ name, @errorName(err) });
+            return err;
+        };
+        self.diagRestore(mark);
+        return res;
+    }
+
+    fn evalCall(self: *Renderer, c: anytype) Error!Value {
+        // The `{% call %}` body belongs to THIS call, not to a call inside its
+        // callee expression or arguments: take it away while those evaluate
+        // (`{% call m(i(1)) %}`: `i` must not receive `caller`).
+        const pending = self.pending_caller;
+        self.pending_caller = null;
+        if (c.callee.* == .name) {
+            const name = c.callee.name;
+            const args = try self.evalArgs(c.args, c.line);
+            self.pending_caller = pending;
+            if (std.mem.eql(u8, name, "super") and self.block_stack.items.len != 0)
+                return self.doSuper(c.line);
+            const bound = self.resolve(name);
+            // Lookup order is the reference's: locals and the context first,
+            // the built-in globals last. A name the template or the context
+            // binds to anything shadows a built-in of that name, so
+            // `{% set range = 3 %}{{ range(2) }}` is "'int' object is not
+            // callable" there and here, not a call of the built-in.
+            if (bound == .macro) return self.callMacro(bound.macro, args, c.line);
+            if (bound == .gadget) return self.callGadget(bound.gadget, args, c.line);
+            if (bound == .loop) return self.recurseLoop(bound.loop, args, c.line);
+            if (bound == .function) return self.callFunction(bound.function, args, c.line);
+            if (bound != .undef)
+                return self.fail(c.line, "'{s}' object ('{s}') is not callable", .{ bound.typeName(), name }, error.NotCallable);
+            if (std.mem.eql(u8, name, "loop"))
+                return self.fail(c.line, "loop() is only callable inside a `{{% for … recursive %}}` body", .{}, error.NotCallable);
+            if (std.mem.eql(u8, name, "range")) return self.globalRange(args, c.line);
+            if (std.mem.eql(u8, name, "dict")) return self.globalDict(args);
+            if (std.mem.eql(u8, name, "namespace")) return self.globalNamespace(args);
+            if (std.mem.eql(u8, name, "cycler")) return self.globalCycler(args, c.line);
+            if (std.mem.eql(u8, name, "joiner")) return self.globalJoiner(args, c.line);
+            if (std.mem.eql(u8, name, "lipsum")) return self.globalLipsum(args, c.line);
+            return self.fail(c.line, "'{s}' is not callable", .{name}, error.NotCallable);
+        }
+        // Any other callee expression: `fns[0](1)`, `m['f'](1)`, `(f)(1)`.
+        const callee = try self.eval(c.callee, c.line);
+        const args = try self.evalArgs(c.args, c.line);
+        self.pending_caller = pending;
+        return self.callValue(callee, args, c.line);
+    }
+
+    /// Call a macro or a host function value; anything else is not callable.
+    fn callValue(self: *Renderer, callee: Value, args: filters.Args, line: usize) Error!Value {
+        switch (callee) {
+            .macro => |m| return self.callMacro(m, args, line),
+            .function => |f| return self.callFunction(f, args, line),
+            .gadget => |g| return self.callGadget(g, args, line),
+            .loop => |l| return self.recurseLoop(l, args, line),
+            else => return self.fail(line, "'{s}' object is not callable", .{callee.typeName()}, error.NotCallable),
+        }
+    }
+
+    /// One host-function call. It takes a `call_depth` slot for its duration
+    /// (so recursion through `Ctx.call` ends in `TooDeep`) and one of
+    /// `max_host_calls`. A `{% call f() %}` body arrives as the keyword
+    /// `caller`, as in the reference.
+    fn callFunction(self: *Renderer, ref: value.FunctionRef, args0: filters.Args, line: usize) Error!Value {
+        const f: *const filters.Function = @ptrCast(@alignCast(ref.impl));
+        const supplied_caller = self.pending_caller;
+        self.pending_caller = null;
+        if (self.host_calls >= self.opts.max_host_calls)
+            return self.fail(line, "render exceeded max_host_calls ({d}) at '{s}'", .{ self.opts.max_host_calls, f.name }, error.RenderBudgetExceeded);
+        if (self.call_depth >= self.opts.max_call_depth)
+            return self.fail(line, "function recursion deeper than {d} — '{s}'", .{ self.opts.max_call_depth, f.name }, error.TooDeep);
+        self.host_calls += 1;
+        self.call_depth += 1;
+        defer self.call_depth -= 1;
+
+        var args = args0;
+        if (supplied_caller) |c| {
+            for (args0.kw) |k| if (std.mem.eql(u8, k.name, "caller"))
+                return self.fail(line, "function '{s}' got multiple values for keyword argument 'caller'", .{f.name}, error.BadCall);
+            const kw = try self.arena.alloc(filters.Kwarg, args0.kw.len + 1);
+            @memcpy(kw[0..args0.kw.len], args0.kw);
+            kw[args0.kw.len] = .{ .name = "caller", .value = c };
+            args.kw = kw;
+        }
+
+        self.host_msg_len = 0;
+        var ctx = self.filterCtx();
+        const mark = self.diagMark();
+        const res = f.func(f.user, &ctx, args) catch |err| {
+            if (self.diag.len == 0) {
+                if (self.host_msg_len != 0)
+                    self.diag.set(line, "function '{s}': {s}", .{ f.name, self.host_msg[0..self.host_msg_len] })
+                else
+                    self.diag.set(line, "function '{s}': {s}", .{ f.name, @errorName(err) });
+            }
+            return err;
+        };
+        self.diagRestore(mark);
+        return res;
+    }
+
+    fn callValueThunk(ctx: *filters.Ctx, callee: Value, args: filters.Args) filters.Error!Value {
+        const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
+        // No `{% call %}` body can be pending here: `evalCall` hands it to the
+        // callee before any host code runs, and the callee consumes it.
+        return self.callValue(callee, args, 0) catch |e| narrowError(e);
+    }
+
+    fn setMessageThunk(ctx: *filters.Ctx, text: []const u8) void {
+        const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
+        const n = @min(text.len, self.host_msg.len);
+        @memcpy(self.host_msg[0..n], text[0..n]);
+        self.host_msg_len = n;
+    }
+
+    /// The renderer's errors that the filter/function ABI has no word for
+    /// collapse to `BadArgument`; the diagnostic carries the real reason.
+    fn narrowError(e: Error) filters.Error {
+        return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.UndefinedValue => error.UndefinedValue,
             error.TypeMismatch => error.TypeMismatch,
@@ -1157,49 +1361,12 @@ const Renderer = struct {
             error.OutOfRange => error.OutOfRange,
             error.BadArgument => error.BadArgument,
             error.Unsupported => error.Unsupported,
-            // Everything a nested filter can raise that the filter ABI has no
-            // word for collapses to BadArgument; the diagnostic already carries
-            // the real reason.
+            error.HostFailed => error.HostFailed,
+            error.TooDeep => error.TooDeep,
+            error.RenderBudgetExceeded => error.RenderBudgetExceeded,
+            error.NotCallable => error.NotCallable,
             else => error.BadArgument,
         };
-    }
-
-    fn callTestThunk(ctx: *filters.Ctx, name: []const u8, input: Value, args: filters.Args) filters.Error!bool {
-        const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
-        const fn_ptr = self.lookup.test_fn(self.lookup.ctx, name) orelse return error.BadArgument;
-        var sub = self.filterCtx();
-        return fn_ptr(&sub, input, args);
-    }
-
-    fn applyFilter(self: *Renderer, name: []const u8, input: Value, args: filters.Args, line: usize) Error!Value {
-        const fn_ptr = self.lookup.filter(self.lookup.ctx, name) orelse
-            return self.fail(line, "unknown filter '{s}'", .{name}, error.UnknownFilter);
-        var ctx = self.filterCtx();
-        return fn_ptr(&ctx, input, args) catch |err| {
-            if (self.diag.len == 0) self.diag.set(line, "filter '{s}': {s}", .{ name, @errorName(err) });
-            return err;
-        };
-    }
-
-    fn evalCall(self: *Renderer, c: anytype) Error!Value {
-        if (c.callee.* == .name) {
-            const name = c.callee.name;
-            const args = try self.evalArgs(c.args, c.line);
-            if (std.mem.eql(u8, name, "super") and self.block_stack.items.len != 0)
-                return self.doSuper(c.line);
-            const bound = self.resolve(name);
-            if (bound == .macro) return self.callMacro(bound.macro, args, c.line);
-            if (std.mem.eql(u8, name, "loop")) return self.recurseLoop(args, c.line);
-            if (std.mem.eql(u8, name, "range")) return self.globalRange(args, c.line);
-            if (std.mem.eql(u8, name, "dict")) return self.globalDict(args);
-            if (std.mem.eql(u8, name, "namespace")) return self.globalNamespace(args);
-            if (bound == .gadget) return self.callGadget(bound.gadget, args, c.line);
-            if (std.mem.eql(u8, name, "cycler")) return self.globalCycler(args, c.line);
-            if (std.mem.eql(u8, name, "joiner")) return self.globalJoiner(args, c.line);
-            if (std.mem.eql(u8, name, "lipsum")) return self.globalLipsum(args, c.line);
-            return self.fail(c.line, "'{s}' is not callable", .{name}, error.NotCallable);
-        }
-        return self.fail(c.line, "only the built-in globals are callable in this module (see SPEC.md)", .{}, error.NotCallable);
     }
 
     /// `lipsum(n=5, html=True, min=20, max=100)`.
@@ -1454,9 +1621,13 @@ const Renderer = struct {
         switch (obj) {
             .namespace => |ns| if (ns.get(name)) |v| {
                 if (v == .macro) return self.callMacro(v.macro, args, line);
+                if (v == .function) return self.callFunction(v.function, args, line);
+                if (v == .loop) return self.recurseLoop(v.loop, args, line);
             },
             .map => |m| if (m.get(name)) |v| {
                 if (v == .macro) return self.callMacro(v.macro, args, line);
+                if (v == .function) return self.callFunction(v.function, args, line);
+                if (v == .loop) return self.recurseLoop(v.loop, args, line);
             },
             else => {},
         }

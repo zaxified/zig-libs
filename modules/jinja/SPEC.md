@@ -280,7 +280,7 @@ or a documented, tested behaviour.
 | D12 | `round(x, p)` falls back to scaled arithmetic when the exact integer form would exceed `u128` (roughly `|p| > 22`) | silent, beyond f64 precision |
 | D13 | `max_output_bytes` (64 MiB), a 4 Mi-element cap on `range()`/`'x' * n`, and `max_nesting_depth` (256) have no reference equivalent. The reference has no explicit nesting bound either, but CPython's recursion limit gives it an implicit one that is *tighter* for nested source: Jinja2 3.1.6 raises `RecursionError` for `{{ ((…1…)) }}` between 50 and 100 parentheses | extra refusal |
 | D14 | A loader is explicit: without one, a composition tag is `error.NoLoader`. There is no implicit filesystem access and no default search path | API |
-| D15 | Calling a name that is not a macro and not one of the three built-in globals is `error.NotCallable`; the reference would call any callable in the context | **runtime error** |
+| D15 | Host functions: the reference calls any Python callable in the context or in `env.globals`; here a callable is a macro, a gadget (`joiner`), or a **host function** registered with `Environment.addFunction` / placed in the context with `functionValue` (§6.3). A context value that is a plain Zig/JSON value is never callable (`error.NotCallable`, as there: `'int' object is not callable`); a Zig function is not wrapped by its signature, it receives `Args` and checks them itself | by design |
 | D16 | `super.super()` (and `super.super.super()` …) reaches that many definitions up, as in the reference; one past the oldest definition is `error.BlockError` | none |
 | D17 | A template name a loader *refuses* (an escape attempt) is `error.LoaderFailed` even under `ignore missing` — only genuine absence is ignorable | deliberate, stricter |
 | D18 | `wordcount` counts runs of `\w`, as the reference does, but its notion of a word character is ASCII alphanumerics, `_`, and every byte >= 0x80. Letters agree (`ěščř` is one word in both); non-ASCII *punctuation* does not (`a—b` is 2 there, 1 here) — the same residue as D4 | silent, ASCII-identical |
@@ -291,7 +291,8 @@ or a documented, tested behaviour.
 | D23 | `groupby` yields plain 2-tuples `(grouper, list)` (their `repr` is the reference's, `_GroupTuple.__repr__ = tuple.__repr__`); this model has no named tuples, so any 2-tuple whose second item is a list answers `.grouper` and `.list`, where the reference answers undefined for other tuples | silent, more permissive |
 | D24 | `groupby` is case-insensitive by default, and the grouper of a group is the **first member's own attribute value** (`A, a` group as `A` when `A` comes first; the group `a, A` prints `a`), not the lower-cased sort key. Implemented and pinned by `s3_groupby_case_insensitive` | none (matches the reference) |
 | D25 | `format` follows Python's `%` for `s r d i u x X o c e E f F g G %`, flags, width, precision and `*` (each case in the corpus, `s3_format_*`); `%a` is an error. `wordwrap` returns a plain string — **confirmed by the oracle**: the reference joins with `str.join`, so a `Markup` input is escaped on output (`s3_wordwrap_markup_in`) | runtime error (`%a`) |
-| D26 | `sameas` on empty containers is false (they have no distinguishable identity in this value model; Python is true only for the same object). `callable` is true for macros and `loop` only: `range`, `dict` and `namespace` are not first-class values here, so `range is callable` is false where the reference answers true | silent |
+| D26 | `sameas` on empty containers is false (they have no distinguishable identity in this value model; Python is true only for the same object). `callable` is true for macros, `loop`, `joiner` and host functions: `range`, `dict`, `namespace`, `cycler`, `lipsum` are not first-class values here (a bare `range` is undefined unless a host function or the context binds the name), so `range is callable` / `range is defined` are false where the reference answers true | silent |
+| D27 | A host function's printed form is `<function 'name'>` (also inside `[f]`, `{k: f}`, `\|string`, `\|upper`, `\|join`); the reference prints `<function name at 0x7f…>`, whose address is not reproducible. Everything that does not depend on the address matches the oracle and is pinned by `host_identity_*`, `host_*_error` cases: `f == f` true, `f == g` false, `f in [f]`, `{f: 1}[f]`, `unique` (by identity), `first`, `int` (0), `f.x` (undefined); `sort`, `groupby`, `length`, `list`, `first` over it, `join` over it, `tojson`, `f + 1`, `map(f)` fail. Not matched: the reference's Python attributes of a function (`f.__name__` answers the name there, an empty undefined here) and `f\|attr('x')` (the `attr` filter is not implemented, D-table above) | silent |
 
 ### 6.1 Builtin filters, tests and globals against Jinja2 3.1.x
 
@@ -361,6 +362,54 @@ including its chunker (`wordsep_re` hyphen and em-dash rules, written out by han
 folding unless `case_sensitive`, then groups equal neighbours; keys of mixed kinds are `error.TypeMismatch` as the reference's
 `sorted` raises `TypeError`. The result is a list of `(grouper, list)` tuples (D23, D24).
 
+### 6.3 Host functions (D15)
+
+`Environment.addFunction(name, func, user)` registers a host function — the role of the reference's `env.globals`;
+`jinja.functionValue(&fn)` puts one into a context (a struct field, a map, a list; `valueFrom` passes a `Value` through).
+`HostFn = fn (user: ?*anyopaque, ctx: *FilterCtx, args: FilterArgs) FilterError!Value`: `args.pos` / `args.kw` are what the
+template wrote (`*`/`**` expanded), `ctx.arena` is the budgeted render arena (a returned string must live in it or be static),
+`ctx.toStr` honours the undefined policy, `args.expect(min, max)` is the usual arity check. Everything below is pinned by
+the oracle (`host_*`, `shadow_*` corpus cases, Jinja2 3.1.6 with the same function set in `tools/reference.py`) unless it says
+"ours".
+
+- **Name order** (as the reference): locals (`{% set %}`, `for` targets, macros) > render context > host functions > built-in
+  globals (`range`, `dict`, `namespace`, `cycler`, `joiner`, `lipsum`) > undefined. A name bound to a non-callable at any earlier
+  level is `NotCallable` (`'int' object is not callable`) even when a built-in of that name exists; a host function named like
+  a built-in replaces it (`host_replaces_builtin_lipsum`). A bare `{{ f }}` of a registered function is the function value.
+- **Callee shapes:** `f()`, `m.f()`, `m['f']()`, `l[0]()`, `(f)()`, `ns.f()`, a function from a loop variable.
+  `{% call f(…) %}…{% endcall %}` passes the body as the keyword `caller` (a second `caller=` is a syntax error in both).
+  Functions are visible inside `{% include %}`d and `{% import %}`ed templates (with and without context) but are not
+  re-exported as module attributes.
+- **Results and escaping:** the result goes through the ordinary output path: `Value.str` text is escaped under autoescape,
+  `Value.markup` is not, and a filter applied afterwards behaves as on any other string (`host_result_*`, `host_arg_*`).
+  Arguments keep their safe flag; an undefined argument arrives as `.undef` (strict: `ctx.toStr` refuses it, as `str()` of a
+  `StrictUndefined` does there).
+- **Errors (ours, the reference rethrows the Python exception):** the function returns an error of the `FilterError` set:
+  `BadArgument` (arity, kind), `OutOfRange`, `TypeMismatch`, `Unsupported`, `OutOfMemory`, and `HostFailed` for its own
+  reason, with `ctx.failWith(err, fmt, args)` giving the text. The render error is that error unchanged; the diagnostic is
+  `function 'name': <text or error name>` at the line of the call **in the template the call is in** (included, imported or
+  macro body). `failWith` text is formatted into a 200-byte buffer, cut on a UTF-8 boundary, never an error of its own. A
+  `Diagnostic` handed to `render` is reset first; a failed render leaves nothing behind in the environment.
+  The diagnostic is the FIRST failure while one travels up; a function, filter or test that returns success (having caught
+  an error of `Ctx.call`) leaves the diagnostic as it was before the call, so a later failure carries its own reason and
+  line. `loop` of a recursive `for` is a callable value: `loop(x)`, `h_call(loop, x)` and a copy (`{% set outer = loop %}`)
+  re-enter the loop the value came from, not the innermost one (oracle: `loop_value_reenters_its_own_loop`), in the scope, context and autoescape state the loop stands in, also when passed to a macro or called after the loop ended (oracle: `loop_value_*`).
+- **Bounds (ours):** a call takes one slot of `max_call_depth` for its duration and one of `Options.max_host_calls` (default
+  1 048 576 per render; `error.RenderBudgetExceeded` at the next one). It counts calls; **it does not bound the time inside a
+  call**: with untrusted templates every function must be cheap or bound itself. Arguments are arena-allocated and charged to
+  `max_render_bytes` (`h_sum(*range(4000000))` under an 8 MiB budget is `RenderBudgetExceeded`, no panic); results count
+  against `max_output_bytes`. `TooDeep`, `RenderBudgetExceeded` and `NotCallable` are part of `FilterError` so that a function
+  passes them on unchanged.
+- **Re-entry:** `ctx.call(value, args)` calls a macro or function value (the `caller`, a macro handed in as argument, a
+  function found in a map) from a function, a filter or a test, under the same depth and count rules, so recursion through it
+  ends in `TooDeep` (test: `recursion through Ctx.call`). A `Value` a function receives (above all a macro) is valid only during
+  that render; do not keep it. The reference's `@pass_context` (access to the template scope) is not offered: a function sees
+  its arguments and `ctx`, not the template's variables.
+- **Concurrency:** the table is read-only while rendering; `user` is shared by every concurrent render of the environment,
+  so what it points to must be safe for that.
+- **Differences:** D15 (no signature wrapping), D26 (bare built-ins are not first-class), D27 (printed form, Python function
+  attributes), exceptions mapped to a fixed error set.
+
 ## Verification
 
 The anchor is **Python Jinja2 3.1.6**, the reference implementation, and the
@@ -378,6 +427,23 @@ is not, so the two are not the same file.
   `zig build check-interop` compiles it without running it.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-12-13 (host functions, the name-order fix, the call-block `caller` fix: `evalCall`,
+  `callValue`, `callFunction`, `narrowError`, `failWith`, `cutUtf8`, `Args.expect`, `addFunction`, the
+  `renderTo` diagnostic reset):** 61 mutants (schemata, one ReleaseSafe build, one run each), 59 killed,
+  2 equivalent, 0 open. Expected values come from Jinja2 3.1.6 (`host_*`, `shadow_*`, `call_block_*` corpus cases) or from the
+  bound the code states (`function_test.zig`). Equivalent: (1) `@min(text.len, self.host_msg.len)` in the message sink: the
+  only producer is `failWith`, whose buffer is `message_cap` bytes, the size of `host_msg`, so the minimum is always
+  `text.len`; (2) `back < 4` in `cutUtf8`: a lead byte found on the fourth step of the walk starts a 4-byte
+  sequence that is complete, which the loop would return unchanged anyway. The run found three gaps, now
+  tested: `failWith` text that ends exactly on a character boundary hid the cut (a 1-byte prefix now
+  misaligns it), `BadArgument` passing through `Ctx.call`, and `evalCall` taking a `{% call %}` body into a
+  nested call (a defect, fixed: `call_block_nested_call_in_args`).
+- **Delta mutation 2026-12-13, second round (catch safety: `recurseLoop` ordering, `diagMark`/`diagRestore`, `loop` as a
+  value):** 71 mutants, 68 killed, 3 equivalent, 0 open. New equivalents: `diagMark` taking `len = 0` (the diagnostic is
+  empty on every path that reaches a successful return, by first-failure-wins). The run found that the `is`-test and
+  `select('test')` paths did not restore the diagnostic and that `recurseLoop` frame removal was untested; both now
+  have tests (`function_test.zig`, `recursive_loop_restores_parent_scope`). Nested recursive loops through a stored
+  `loop` value were found by review, not by a mutant, and fixed (`Loop.rec`).
 - **Delta mutation 2026-11-27 (code since the 2026-11-17 card: delimiters, line statements, urlize,
   pprint, lorem):** 406 mutants, 379 killed, 24 equivalent, 3 unobservable, 0 open. Expected values in
   `src/mutation_test.zig` come from Jinja2 3.1.6 / CPython 3.14 `pprint`, never from this module. The
@@ -485,8 +551,8 @@ Two untrusted inputs, treated differently.
 
 **The context is data.** It is never parsed as template syntax — `{{` in a
 rendered value is bytes. There is no `eval`-equivalent: `{{ x() }}` reaches only
-the three built-in globals, and anything else is `error.NotCallable` at render
-time.
+macros, the built-in globals and the host functions the embedder registered or
+placed in the context; anything else is `error.NotCallable` at render time.
 
 **The template is code.** A template can read anything in the context it is
 given and can loop; it cannot open files (no loader), reach the environment, or
@@ -698,10 +764,6 @@ makes these bound tests rather than "it errored eventually" tests.
 - **i18n (`{% trans %}`, `{% pluralize %}`, `{% endtrans %}`).** In the reference these exist only with the `jinja2.ext.i18n`
   extension and a gettext-style callable installed in the environment; the core does not have them. A compile error naming
   the tag is kept, as for any tag outside the core.
-- **Callables in the context (D15).** The value model has no function kind: a context is data converted eagerly, and
-  calling anything but a macro or a built-in global is `error.NotCallable`. A host function would need a new `Value` variant
-  and a registration API; the reference allows it because Python values are objects, not because templates are meant to
-  call host code. Filters and tests are the registration point for host functions (`Environment`).
 - **A lazy context adapter (§2).** The context is converted eagerly by design (bounded work, no host re-entry during a render);
   no context too large to convert has been met, and a lazy one would put host callbacks inside the renderer.
 - **A caller-owned or environment-level compiled-template cache (§9).**

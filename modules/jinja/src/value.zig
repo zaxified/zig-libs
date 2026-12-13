@@ -27,6 +27,17 @@ pub const Error = error{
     /// Reached a corner this engine deliberately does not implement; the
     /// divergence table in SPEC.md names every one.
     Unsupported,
+    /// A host function (`Environment.addFunction`) failed for a reason of its
+    /// own: not a bad argument, not an arithmetic fault, just "no".
+    HostFailed,
+    /// A depth cap was hit: template nesting, macro calls, host calls, `loop()`.
+    /// Part of this set (not only the renderer's) so that a host function that
+    /// re-enters the template through `Ctx.call` can pass it on unchanged.
+    TooDeep,
+    /// The render exceeded `max_render_bytes` or `max_host_calls`. Same reason.
+    RenderBudgetExceeded,
+    /// A value that is not a macro or a host function was called.
+    NotCallable,
 };
 
 /// A string plus the one bit markupsafe carries: whether it is already markup
@@ -90,6 +101,9 @@ pub const Loop = struct {
     index0: usize = 0,
     depth0: usize = 0,
     last_changed: ?[]const Value = null,
+    /// The `ast.For` of a `recursive` loop (what `loop(...)` re-enters); null
+    /// for any other loop. Type-erased: the value layer sits below the syntax tree.
+    rec: ?*const anyopaque = null,
 };
 
 /// The two stateful callable globals of Jinja2 3.1, `cycler(*items)` and
@@ -130,6 +144,15 @@ pub const MacroRef = struct {
     impl: *const anyopaque,
 };
 
+/// A host function (`Environment.addFunction`, or a function placed in the
+/// context). The payload is opaque for the reason `MacroRef`'s is: the real
+/// type (`filters.Function`) names `filters.Ctx`, which sits above this file.
+/// `root.zig` converts both ways.
+pub const FunctionRef = struct {
+    name: []const u8,
+    impl: *const anyopaque,
+};
+
 pub const Value = union(enum) {
     undef: Undefined,
     none,
@@ -147,6 +170,7 @@ pub const Value = union(enum) {
     loop: *Loop,
     macro: MacroRef,
     gadget: *Gadget,
+    function: FunctionRef,
 
     pub const empty_string: Value = .{ .string = .{ .bytes = "" } };
 
@@ -177,7 +201,7 @@ pub const Value = union(enum) {
             .map => |m| m.pairs.len != 0,
             .namespace => true,
             .loop => |l| l.items.len != 0,
-            .macro, .gadget => true,
+            .macro, .gadget, .function => true,
         };
     }
 
@@ -193,6 +217,7 @@ pub const Value = union(enum) {
             .list => "list",
             .tuple => "tuple",
             .macro => "macro",
+            .function => "function",
             .gadget => |g| if (g.kind == .cycler) "Cycler" else "Joiner",
             .map, .namespace, .loop => "dict",
         };
@@ -384,6 +409,11 @@ fn reprToDepth(writer: *std.Io.Writer, v: Value, depth: usize) Error!void {
         .namespace => |ns| try reprPairs(writer, ns.pairs.items, depth + 1),
         .loop => try w(writer, "<loop>"),
         .gadget => |g| try w(writer, if (g.kind == .cycler) "<Cycler>" else "<Joiner>"),
+        .function => |f| {
+            try w(writer, "<function '");
+            try w(writer, f.name);
+            try w(writer, "'>");
+        },
         .macro => |m| {
             try w(writer, "<Macro '");
             try w(writer, m.name);
@@ -838,6 +868,7 @@ pub fn valueEql(a: Value, b: Value) bool {
         .loop => |l| b == .loop and l == b.loop,
         .gadget => |g| b == .gadget and g == b.gadget,
         .macro => |m| b == .macro and m.impl == b.macro.impl,
+        .function => |f| b == .function and f.impl == b.function.impl,
         else => false,
     };
 }

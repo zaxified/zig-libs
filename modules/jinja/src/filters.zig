@@ -35,6 +35,12 @@ pub const Args = struct {
         return null;
     }
 
+    /// `error.BadArgument` unless between `min` and `max` positional arguments
+    /// were given and no keyword (the shape of most host functions).
+    pub fn expect(self: Args, min: usize, max: usize) Error!void {
+        if (self.pos.len < min or self.pos.len > max or self.kw.len != 0) return error.BadArgument;
+    }
+
     pub fn byName(self: Args, name: []const u8) ?Value {
         for (self.kw) |k| if (std.mem.eql(u8, k.name, name)) return k.value;
         return null;
@@ -56,6 +62,55 @@ pub const Ctx = struct {
     hasTest: *const fn (ctx: *Ctx, name: []const u8) bool = noName,
     /// The render's seeded PRNG (`random`); null outside a render.
     prng: ?*std.Random.DefaultPrng = null,
+    /// `Ctx.call`'s implementation; outside a render there is nothing to call.
+    callValue: *const fn (ctx: *Ctx, callee: Value, args: Args) Error!Value = noCall,
+    /// `Ctx.failWith`'s sink: stores the (already bounded) text as the reason
+    /// the renderer will put in the diagnostic. Outside a render: dropped.
+    setMessage: *const fn (ctx: *Ctx, text: []const u8) void = noMessage,
+
+    /// Longest reason text `failWith` keeps; longer text is cut.
+    pub const message_cap = 200;
+
+    fn noCall(ctx: *Ctx, callee: Value, args: Args) Error!Value {
+        _ = ctx;
+        _ = callee;
+        _ = args;
+        return error.NotCallable;
+    }
+
+    fn noMessage(ctx: *Ctx, text: []const u8) void {
+        _ = ctx;
+        _ = text;
+    }
+
+    /// Call a macro or a host function value — the `caller` of a
+    /// `{% call f() %}` block, a macro handed to `f` as an argument, a function
+    /// found in a map. Works from a filter or a test as well. The call takes
+    /// the same slot of `max_call_depth` and the same count of `max_host_calls`
+    /// as a call written in the template, so recursion through here ends in
+    /// `error.TooDeep`. A value is valid only for the render that produced it.
+    ///
+    /// The caller may CATCH the error and carry on; the render then goes on
+    /// too. What holds afterwards: the renderer's own state (output sink,
+    /// scopes, depth and call counters) is as before the call; the diagnostic
+    /// is as before the call once the function, filter or test returns
+    /// successfully; the render budget stays spent (`max_render_bytes` and
+    /// `max_host_calls` are never refunded), so a catch can delay a limit but
+    /// not escape it.
+    pub fn call(self: *Ctx, callee: Value, args: Args) Error!Value {
+        return self.callValue(self, callee, args);
+    }
+
+    /// Record why the function is about to fail, then return `err` for the
+    /// caller to `return`. The text may be built from template data: it is
+    /// formatted into a fixed buffer, cut at `message_cap` bytes on a UTF-8
+    /// boundary, never an error of its own.
+    pub fn failWith(self: *Ctx, err: Error, comptime fmt: []const u8, args: anytype) Error {
+        var buf: [message_cap]u8 = undefined;
+        const s = std.mem.print(&buf, fmt, args) catch buf[0..];
+        self.setMessage(self, cutUtf8(s));
+        return err;
+    }
 
     fn noName(ctx: *Ctx, name: []const u8) bool {
         _ = ctx;
@@ -69,6 +124,34 @@ pub const Ctx = struct {
         if (v == .undef and self.strict) return error.UndefinedValue;
         return value.strAlloc(self.arena, v);
     }
+};
+
+/// `s` without a trailing partial UTF-8 sequence (a cut in the middle of a
+/// code point). Bytes that are not UTF-8 at all are kept as they are.
+pub fn cutUtf8(s: []const u8) []const u8 {
+    var i = s.len;
+    var back: usize = 0;
+    while (i > 0 and back < 4) : (back += 1) {
+        i -= 1;
+        const b = s[i];
+        if (b & 0xC0 == 0x80) continue; // continuation byte: keep looking for its lead
+        const need: usize = if (b >= 0xF0) 4 else if (b >= 0xE0) 3 else if (b >= 0xC0) 2 else 1;
+        return if (s.len - i < need) s[0..i] else s;
+    }
+    return s;
+}
+
+/// A host function: what a template reaches by calling a name (`{{ f(1, k=2) }}`).
+/// `user` is the pointer given at registration. The result must be a Value that
+/// lives as long as the render (`ctx.arena`, a static, or a context value); a
+/// string is unsafe text unless it is built with `Value.markup`. The function
+/// checks its own arguments (`BadArgument` for a wrong count or kind).
+pub const HostFn = *const fn (user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value;
+
+pub const Function = struct {
+    name: []const u8,
+    func: HostFn,
+    user: ?*anyopaque = null,
 };
 
 pub const Fn = *const fn (ctx: *Ctx, input: Value, args: Args) Error!Value;
@@ -1571,7 +1654,7 @@ fn jsonWrite(ctx: *Ctx, w: *std.Io.Writer, v: Value, indent: ?usize, depth: usiz
             if (pairs.len != 0 and indent != null) try jsonSep(w, indent, depth, true);
             w.writeAll("}") catch return error.OutOfMemory;
         },
-        .loop, .macro, .gadget => return error.BadArgument,
+        .loop, .macro, .gadget, .function => return error.BadArgument,
     }
 }
 
@@ -1884,7 +1967,7 @@ fn tCallable(ctx: *Ctx, input: Value, args: Args) Error!bool {
     _ = args;
     // A macro (and the `loop` object, whose `__call__` always exists) are the
     // only callables a value can be here.
-    return input == .macro or input == .loop or (input == .gadget and input.gadget.kind == .joiner);
+    return input == .macro or input == .loop or input == .function or (input == .gadget and input.gadget.kind == .joiner);
 }
 
 /// `is sameas`: Python `is`. `None`, booleans and small scalars are
@@ -1907,6 +1990,7 @@ fn tSameas(ctx: *Ctx, input: Value, args: Args) Error!bool {
         .loop => |n| other == .loop and n == other.loop,
         .gadget => |g| other == .gadget and g == other.gadget,
         .macro => |m| other == .macro and m.impl == other.macro.impl,
+        .function => |g| other == .function and g.impl == other.function.impl,
     };
 }
 

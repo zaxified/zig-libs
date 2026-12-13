@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const jinja = @import("root.zig");
+const conform = @import("conform.zig");
 const testkit_fuzz = @import("testkit").fuzz;
 const testing = std.testing;
 pub const fuzz_driver = testkit_fuzz.driver;
@@ -142,14 +143,26 @@ fn drawSource(smith: *std.testing.Smith, buf: []u8) []const u8 {
 /// cliff) and `s` is now fuzzer-drawn bytes instead of the literal `"text"`,
 /// so a defect reachable only via hostile context data (F2/F3/F5's shape)
 /// is now in the sweep's reach, not just template-*syntax* defects.
+/// A function that lives in the context rather than in the environment.
+const host_probe: jinja.Function = .{ .name = "hf", .func = probeFn };
+
+fn probeFn(user: ?*anyopaque, ctx: *jinja.FilterCtx, args: jinja.FilterArgs) jinja.FilterError!jinja.Value {
+    _ = user;
+    _ = ctx;
+    return .{ .integer = @intCast(args.pos.len + args.kw.len) };
+}
+
 const CompileMark = Marker(enum { compiled, compile_refused, rendered, render_refused });
 
 fn fuzzCompileAndRender(comptime S: type, smith: *S, gpa: std.mem.Allocator) anyerror!void {
     var buf: [fuzz_template_buf_len]u8 = undefined;
     const src = drawFrom(S, smith, &buf, &template_seeds);
 
-    var env = try jinja.Environment.init(gpa, .{ .undefined_policy = .lenient });
+    // The host-function set rides along: a template is attacker data, and so
+    // are its calls (arity, `*` over a huge range, recursion through `h_call`).
+    var env = try jinja.Environment.init(gpa, .{ .undefined_policy = .lenient, .max_host_calls = 20_000 });
     defer env.deinit();
+    try conform.registerHost(&env);
 
     var diag: jinja.Diagnostic = .{};
     var tmpl = env.compile(src, &diag) catch {
@@ -173,6 +186,7 @@ fn fuzzCompileAndRender(comptime S: type, smith: *S, gpa: std.mem.Allocator) any
         .s = sbuf[0..sn],
         .l = [_]i64{ 1, 2, 3 },
         .d = .{ .k = "v" },
+        .hf = jinja.functionValue(&host_probe),
     });
 
     const out = tmpl.render(gpa, ctx, &diag) catch {
@@ -737,6 +751,10 @@ const template_seeds = [_][]const u8{
     seedPair("{% macro m(x) %}[{{ x }}]{% endmacro %}{{ m(s) }}", "arg"),
     seedPair("{% filter upper %}{{ s }}{% endfilter %}", "shout"),
     seedPair("{% raw %}{{ not a tag }}{% endraw %}", ""),
+    seedPair("{{ h_sum(*range(100000)) }}{{ hf(1, 2, k=3) }}", ""), // a huge argument list, a function from the context
+    seedPair("{% macro m(n) %}{{ h_call(m, n + 1) }}{% endmacro %}{{ m(0) }}", ""), // recursion through a host function
+    seedPair("{% call h_twice() %}{{ h_fail(s) }}{% endcall %}{{ h_ident() }}", "x"), // failures inside a call block, wrong arity
+    seedPair("{% macro m(n) %}{{ h_try(m, n + 1) }}{% endmacro %}{{ h_try(m, 0) }}{{ h_try(loop, 3) }}", ""), // errors caught by a host function: recursion to TooDeep, a non-callable
     seedPair("{{ 1 + }}", ""), // an unterminated expression
     seedPair("{% wat %}", ""), // an unknown tag
     seedPair("{{ s|nosuchfilter }}", "x"), // an unknown filter is a compile error
@@ -830,8 +848,9 @@ test "corpus: every template seed reaches the compiler, and what it rendered is 
         const sn = smith.slice(&sbuf);
         if (sn != 0) data_nonempty += 1;
 
-        var env = try jinja.Environment.init(gpa, .{ .undefined_policy = .lenient });
+        var env = try jinja.Environment.init(gpa, .{ .undefined_policy = .lenient, .max_host_calls = 20_000 });
         defer env.deinit();
+        try conform.registerHost(&env);
         var diag: jinja.Diagnostic = .{};
         var tmpl = env.compile(src, &diag) catch continue;
         defer tmpl.deinit();
@@ -844,6 +863,7 @@ test "corpus: every template seed reaches the compiler, and what it rendered is 
             .s = sbuf[0..sn],
             .l = [_]i64{ 1, 2, 3 },
             .d = .{ .k = "v" },
+            .hf = jinja.functionValue(&host_probe),
         });
         const out = tmpl.render(gpa, ctx, &diag) catch continue;
         defer gpa.free(out);
@@ -856,11 +876,13 @@ test "corpus: every template seed reaches the compiler, and what it rendered is 
     // the empty template does both, producing 0 octets. That is exactly why
     // the pinned number is octets: an acceptance count was already 36 of 36
     // while the harness compiled nothing at all.
-    // 36 / 10 / 30 / 27 / 1004463 after.
-    try std.testing.expectEqual(@as(usize, 10), data_nonempty);
-    try std.testing.expectEqual(@as(usize, 30), compiled);
-    try std.testing.expectEqual(@as(usize, 27), rendered);
-    try std.testing.expectEqual(@as(usize, 1_004_463), out_octets);
+    // 36 / 10 / 30 / 27 / 1004463 after; 2026-12-13 three host-function seeds: 39 / 11 / 33 / 28 / 1004474
+    // (the huge-argument seed adds `4999950000` + `3`; the recursion and the failing call block are refused);
+    // a fourth, with every error caught by `h_try`: 40 / 11 / 34 / 29 / 1004486 (`caughtcaught`).
+    try std.testing.expectEqual(@as(usize, 11), data_nonempty);
+    try std.testing.expectEqual(@as(usize, 34), compiled);
+    try std.testing.expectEqual(@as(usize, 29), rendered);
+    try std.testing.expectEqual(@as(usize, 1_004_486), out_octets);
 }
 
 test "corpus: every whitespace seed reaches the compiler, and what it rendered is pinned" {

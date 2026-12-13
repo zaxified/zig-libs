@@ -167,6 +167,7 @@ test "new parsers: attribute-framed random payloads never panic (parity sweep)" 
         for (kinds) |k| _ = ext.parseKindInfo(k, p) catch {};
         _ = ext.parseMultipath(p, &hops) catch {};
         _ = ext.parseNexthop(p) catch {};
+        _ = ext.parseNexthopBucket(p) catch {};
         _ = ext.parseMetrics(p) catch {};
         _ = root.parseLink(p) catch {};
         _ = root.parseRoute(p) catch {};
