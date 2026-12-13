@@ -4,9 +4,10 @@
 //! `IFLA_VFINFO_LIST` > `IFLA_VF_INFO` > `IFLA_VF_*` (linux/if_link.h — ABI
 //! facts only, see NOTICE), builder and decoder as pure functions.
 //!
-//! The kernel only honours these on a device whose driver has SR-IOV ops, so
-//! the live round trip needs hardware (see SPEC); the bytes are diffed against
-//! iproute2 6.19.0 (`vf_test.zig`).
+//! The kernel only honours these on a device whose driver has SR-IOV ops; the
+//! live round trip ran on `netdevsim` in the VM lane (see SPEC). The request
+//! bytes are diffed against iproute2 6.19.0 and a real reply is frozen
+//! (`vf_test.zig`).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -207,7 +208,17 @@ pub const VfIterator = struct {
             if (a.type != IFLA_VF_INFO) continue;
             var v: VfInfo = .{};
             var inner = a.nested();
-            while (try inner.next()) |x| readOne(&v, x);
+            var first_listed: ?VfSpec.Vlan = null;
+            while (try inner.next()) |x| readOne(&v, x, &first_listed);
+            // A kernel reports the same VLAN twice: `IFLA_VF_VLAN` (id and QoS
+            // only) and `IFLA_VF_VLAN_LIST` (with the ethertype). When the list's
+            // first entry names the same id and QoS, its ethertype is the VF's
+            // (seen on netdevsim: an 802.1ad VLAN reads back as 0x88a8).
+            if (v.vlan) |*p| {
+                if (first_listed) |l| if (l.id == p.id and l.qos == p.qos) {
+                    p.ethertype = l.ethertype;
+                };
+            }
             return v;
         }
         return null;
@@ -218,7 +229,7 @@ fn word(d: []const u8, i: usize) u32 {
     return std.mem.readInt(u32, d[i * 4 ..][0..4], native_endian);
 }
 
-fn readOne(v: *VfInfo, x: codec.Attr) void {
+fn readOne(v: *VfInfo, x: codec.Attr, first_listed: *?VfSpec.Vlan) void {
     const d = x.data;
     switch (x.type) {
         IFLA_VF.MAC => if (d.len == 4 + vf_addr_len) {
@@ -236,11 +247,13 @@ fn readOne(v: *VfInfo, x: codec.Attr) void {
             var it = x.nested();
             while (it.next() catch null) |e| if (e.type == IFLA_VF_VLAN_INFO and e.data.len >= 14) {
                 v.vlan_list_count +|= 1;
-                if (v.vlan == null) v.vlan = .{
+                const entry: VfSpec.Vlan = .{
                     .id = @truncate(word(e.data, 1)),
                     .qos = @truncate(word(e.data, 2)),
                     .ethertype = std.mem.readInt(u16, e.data[12..14], .big),
                 };
+                if (first_listed.* == null) first_listed.* = entry;
+                if (v.vlan == null) v.vlan = entry;
             };
         },
         IFLA_VF.TX_RATE => if (d.len == 8) {

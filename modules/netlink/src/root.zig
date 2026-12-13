@@ -2792,45 +2792,9 @@ pub const Socket = struct {
     /// that is null, by `ifindex`. A device without VFs gives an empty list
     /// (`num_vf` 0); free the result with `VfList.deinit`.
     pub fn linkVfs(self: *Socket, ifindex: u32, name: ?[]const u8) LookupError!vf.VfList {
-        const req = try buildLinkVfGetRequest(self.gpa, self.nextSeq(), ifindex, name);
-        defer self.gpa.free(req);
-        const seq = self.seq;
-        try self.send(req);
         self.ext_ack_len = 0;
         self.last_errno = 0;
-        var msgs: u32 = 0;
-        while (true) {
-            if (msgs >= max_await_messages) return error.RecvFailed;
-            const dgram = self.recvDatagramStrict() catch |err| switch (err) {
-                error.Overrun => return error.SystemResources,
-                error.WouldBlock, error.ForeignDatagramLimit => return error.RecvFailed,
-                else => |e| return e,
-            };
-            msgs += 1;
-            var it: codec.MessageIterator = .{ .buf = dgram };
-            while (it.next() catch return error.MalformedReply) |m| {
-                if (m.pid != self.portId() or m.seq != seq) continue;
-                if (m.type == RTM_NEWLINK) {
-                    if (m.payload.len < ifinfomsg_len) return error.MalformedReply;
-                    return vf.parseVfList(self.gpa, m.payload[ifinfomsg_len..]) catch |err| switch (err) {
-                        error.OutOfMemory => error.OutOfMemory,
-                        else => error.MalformedReply,
-                    };
-                }
-                switch (m.type) {
-                    codec.NLMSG_ERROR => {
-                        const code = m.errorCode() catch return error.MalformedReply;
-                        self.captureExtAck(m);
-                        if (code == 0) return error.NotFound;
-                        return writeErrorFromCode(code);
-                    },
-                    codec.NLMSG_OVERRUN => return error.SystemResources,
-                    codec.NLMSG_DONE => return error.NotFound,
-                    codec.NLMSG_NOOP => {},
-                    else => return error.MalformedReply,
-                }
-            }
-        }
+        return linkVfsOver(self, self.gpa, ifindex, name);
     }
 
     /// Create a nexthop object (`ip nexthop add id N …`, `RTM_NEWNEXTHOP`;
@@ -3460,6 +3424,50 @@ pub const Socket = struct {
 // precisely so it satisfies the shapes below; the `ScriptedTransport` fixture
 // in the tests satisfies the same shapes without a real socket, which is the
 // only way to drive the restart and message-budget paths deterministically.
+
+/// The engine behind `Socket.linkVfs`, over any transport with the shapes
+/// of `ScriptedTransport` (so the reply discipline is testable without a
+/// kernel): send the request, take the `RTM_NEWLINK` of our sequence number,
+/// map an `NLMSG_ERROR` / `NLMSG_DONE` to the typed error.
+fn linkVfsOver(transport: anytype, gpa: std.mem.Allocator, ifindex: u32, name: ?[]const u8) LookupError!vf.VfList {
+    const req = try buildLinkVfGetRequest(gpa, transport.nextSeq(), ifindex, name);
+    defer gpa.free(req);
+    const seq = transport.seq;
+    try transport.send(req);
+    var msgs: u32 = 0;
+    while (true) {
+        if (msgs >= max_await_messages) return error.RecvFailed;
+        const dgram = transport.recvDatagramStrict() catch |err| switch (err) {
+            error.Overrun => return error.SystemResources,
+            error.WouldBlock, error.ForeignDatagramLimit => return error.RecvFailed,
+            else => |e| return e,
+        };
+        msgs += 1;
+        var it: codec.MessageIterator = .{ .buf = dgram };
+        while (it.next() catch return error.MalformedReply) |m| {
+            if (m.pid != transport.portId() or m.seq != seq) continue;
+            if (m.type == RTM_NEWLINK) {
+                if (m.payload.len < ifinfomsg_len) return error.MalformedReply;
+                return vf.parseVfList(gpa, m.payload[ifinfomsg_len..]) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.MalformedReply,
+                };
+            }
+            switch (m.type) {
+                codec.NLMSG_ERROR => {
+                    const code = m.errorCode() catch return error.MalformedReply;
+                    transport.captureExtAck(m);
+                    if (code == 0) return error.NotFound;
+                    return writeErrorFromCode(code);
+                },
+                codec.NLMSG_OVERRUN => return error.SystemResources,
+                codec.NLMSG_DONE => return error.NotFound,
+                codec.NLMSG_NOOP => {},
+                else => return error.MalformedReply,
+            }
+        }
+    }
+}
 
 /// The body of `Socket.awaitAckStrict`, bounded by `max_await_messages`.
 /// `transport` must offer `recvDatagramStrict()`, `portId()` and
@@ -7821,6 +7829,81 @@ test "getOver: NLMSG_DONE or an unasked-for type ends the wait instead of blocki
     var t2: ScriptedTransport = .{ .script = &.{odd}, .pid = 7, .seq = 42 };
     try testing.expectError(error.MalformedReply, getOver(Link, parseLink, &t2, 42, RTM_NEWLINK));
     try testing.expectEqual(@as(usize, 1), t2.recvs);
+}
+
+/// A `RTM_NEWLINK` payload: a zero `ifinfomsg`, `IFLA_NUM_VF` and one VF with
+/// a MAC, for the `linkVfsOver` tests.
+fn vfLinkPayload(gpa: std.mem.Allocator, num_vf: u32, vf_index: u32) ![]u8 {
+    var l: std.ArrayList(u8) = .empty;
+    errdefer l.deinit(gpa);
+    try l.appendNTimes(gpa, 0, ifinfomsg_len);
+    try codec.appendAttrU32(gpa, &l, vf.IFLA_NUM_VF, num_vf);
+    try vf.appendVfInfoList(gpa, &l, .{ .vf = vf_index, .mac = &.{ 0, 1, 2, 3, 4, 5 } });
+    return l.toOwnedSlice(gpa);
+}
+
+test "linkVfsOver: the reply of our sequence number decodes, foreign ones are skipped, one request goes out" {
+    const gpa = testing.allocator;
+    const payload = try vfLinkPayload(gpa, 3, 2);
+    defer gpa.free(payload);
+    const other_seq = try lookupDatagram(gpa, RTM_NEWLINK, 41, 7, payload);
+    defer gpa.free(other_seq);
+    const other_pid = try lookupDatagram(gpa, RTM_NEWLINK, 42, 8, payload);
+    defer gpa.free(other_pid);
+    const noop = try lookupDatagram(gpa, codec.NLMSG_NOOP, 42, 7, &.{});
+    defer gpa.free(noop);
+    const good = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, payload);
+    defer gpa.free(good);
+    var t: ScriptedTransport = .{ .script = &.{ other_seq, other_pid, noop, good }, .pid = 7, .seq = 42 };
+    var l = try linkVfsOver(&t, gpa, 5, null);
+    defer l.deinit(gpa);
+    try testing.expectEqual(@as(u32, 3), l.num_vf);
+    try testing.expectEqual(@as(usize, 1), l.vfs.len);
+    try testing.expectEqual(@as(u32, 2), l.vfs[0].vf);
+    try testing.expectEqual(@as(usize, 1), t.requests);
+    try testing.expectEqual(@as(usize, 4), t.recvs);
+}
+
+test "linkVfsOver: errors, DONE, OVERRUN, short and broken payloads, an odd type" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { t: u16, payload: []const u8, want: anyerror }{
+        .{ .t = codec.NLMSG_ERROR, .payload = &.{ 0xed, 0xff, 0xff, 0xff }, .want = error.NoSuchDevice }, // -19 ENODEV
+        .{ .t = codec.NLMSG_ERROR, .payload = &.{ 0xf3, 0xff, 0xff, 0xff }, .want = error.AccessDenied }, // -13 EACCES
+        .{ .t = codec.NLMSG_ERROR, .payload = &.{ 0, 0, 0, 0 }, .want = error.NotFound }, // an ACK is not a link
+        .{ .t = codec.NLMSG_ERROR, .payload = &.{ 1, 2 }, .want = error.MalformedReply },
+        .{ .t = codec.NLMSG_DONE, .payload = &.{}, .want = error.NotFound },
+        .{ .t = codec.NLMSG_OVERRUN, .payload = &.{}, .want = error.SystemResources },
+        .{ .t = RTM_NEWLINK, .payload = &.{ 0, 0, 0 }, .want = error.MalformedReply }, // shorter than an ifinfomsg
+        .{ .t = RTM_NEWADDR, .payload = &.{}, .want = error.MalformedReply },
+    };
+    for (cases) |c| {
+        const d = try lookupDatagram(gpa, c.t, 42, 7, c.payload);
+        defer gpa.free(d);
+        var t: ScriptedTransport = .{ .script = &.{d}, .pid = 7, .seq = 42 };
+        try testing.expectError(c.want, linkVfsOver(&t, gpa, 5, "x0"));
+        try testing.expectEqual(@as(usize, 1), t.recvs);
+    }
+    // An attribute that overruns its frame is a malformed reply, not a partial list.
+    var bad: [ifinfomsg_len + 4]u8 = @splat(0);
+    std.mem.writeInt(u16, bad[ifinfomsg_len..][0..2], 200, native_endian);
+    const d = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, &bad);
+    defer gpa.free(d);
+    var t: ScriptedTransport = .{ .script = &.{d}, .pid = 7, .seq = 42 };
+    try testing.expectError(error.MalformedReply, linkVfsOver(&t, gpa, 5, null));
+    // A bad name never reaches the wire.
+    var t2: ScriptedTransport = .{ .script = &.{}, .pid = 7, .seq = 42 };
+    const long: [16]u8 = @splat('a');
+    try testing.expectError(error.InvalidName, linkVfsOver(&t2, gpa, 0, &long));
+    try testing.expectEqual(@as(usize, 0), t2.requests);
+}
+
+test "linkVfsOver: a kernel that never answers ends at the message budget" {
+    const gpa = testing.allocator;
+    const noop = try lookupDatagram(gpa, codec.NLMSG_NOOP, 42, 7, &.{});
+    defer gpa.free(noop);
+    var t: ScriptedTransport = .{ .filler = noop, .pid = 7, .seq = 42 };
+    try testing.expectError(error.RecvFailed, linkVfsOver(&t, gpa, 5, null));
+    try testing.expectEqual(@as(usize, max_await_messages), t.recvs);
 }
 
 /// One datagram of one message, for the scripted lookups.
