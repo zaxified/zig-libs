@@ -21,6 +21,7 @@ const native_endian = builtin.cpu.arch.endian();
 
 const codec = @import("codec.zig");
 const root = @import("root.zig");
+const encap = @import("encap.zig");
 const BuildError = root.BuildError;
 const Allocator = std.mem.Allocator;
 
@@ -30,6 +31,9 @@ const Allocator = std.mem.Allocator;
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
+/// Resilient-group bucket messages (linux/rtnetlink.h).
+pub const RTM_NEWNEXTHOPBUCKET: u16 = 116;
+pub const RTM_GETNEXTHOPBUCKET: u16 = 118;
 
 /// `struct nhmsg` (linux/nexthop.h): family, scope, protocol, resvd (u8
 /// each), flags (u32).
@@ -65,6 +69,23 @@ pub const NHA = struct {
     pub const GATEWAY: u16 = 6;
     pub const MASTER: u16 = 10;
     pub const FDB: u16 = 11;
+    pub const RES_GROUP: u16 = 12;
+    pub const RES_BUCKET: u16 = 13;
+};
+
+/// `NHA_RES_GROUP_*`.
+const NHA_RES_GROUP = struct {
+    const BUCKETS: u16 = 1;
+    const IDLE_TIMER: u16 = 2;
+    const UNBALANCED_TIMER: u16 = 3;
+    const UNBALANCED_TIME: u16 = 4;
+};
+
+/// `NHA_RES_BUCKET_*`.
+const NHA_RES_BUCKET = struct {
+    const INDEX: u16 = 1;
+    const IDLE_TIME: u16 = 2;
+    const NH_ID: u16 = 3;
 };
 
 pub const IFLA_VXLAN = struct {
@@ -306,11 +327,63 @@ pub const RouteHop = struct {
     weight: u16 = 1,
     gateway: [16]u8 = @splat(0),
     gateway_len: u8 = 0,
+    /// `RTA_VIA` of the hop (`nexthop via inet6 …`); `via_len` 0 when absent.
+    via_family: u16 = 0,
+    via: [16]u8 = @splat(0),
+    via_len: u8 = 0,
+    /// `RTA_ENCAP` of the hop (`nexthop encap mpls …`); `.none` when absent.
+    encap: encap.EncapInfo = .none,
 
     pub fn gatewayBytes(h: *const RouteHop) []const u8 {
         return h.gateway[0..h.gateway_len];
     }
+
+    pub fn viaBytes(h: *const RouteHop) []const u8 {
+        return h.via[0..h.via_len];
+    }
 };
+
+/// `RTA_VIA` (`struct rtvia`: u16 family, then the address): a next-hop
+/// address whose family may differ from the route's.
+pub const Via = struct {
+    /// `AF.INET` (4-byte address) or `AF.INET6` (16 bytes).
+    family: u8,
+    addr: []const u8,
+};
+
+/// Refuse a `Via` the kernel would: a family other than INET/INET6 or an
+/// address of the wrong length for it.
+pub fn checkVia(v: Via) BuildError!void {
+    const want: usize = switch (v.family) {
+        root.AF.INET => 4,
+        root.AF.INET6 => 16,
+        else => return error.InvalidAddressLength,
+    };
+    if (v.addr.len != want) return error.InvalidAddressLength;
+}
+
+/// Append `RTA_VIA` (checks its own input).
+pub fn appendVia(gpa: Allocator, list: *std.ArrayList(u8), v: Via) BuildError!void {
+    try checkVia(v);
+    var buf: [2 + 16]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], v.family, native_endian);
+    @memcpy(buf[2..][0..v.addr.len], v.addr);
+    try put(gpa, list, root.RTA.VIA, buf[0 .. 2 + v.addr.len]);
+}
+
+/// A decoded `RTA_VIA`: the family and the first 16 bytes of the address.
+pub const ViaRead = struct { family: u16, addr: [16]u8, len: u8 };
+
+/// Decode an `RTA_VIA` payload: needs the family and at least one address
+/// byte; an address longer than 16 bytes keeps its first 16.
+pub fn parseVia(data: []const u8) ?ViaRead {
+    if (data.len < 3) return null;
+    var v: ViaRead = .{ .family = std.mem.readInt(u16, data[0..2], native_endian), .addr = @splat(0), .len = 0 };
+    const n = @min(data.len - 2, 16);
+    @memcpy(v.addr[0..n], data[2..][0..n]);
+    v.len = @intCast(n);
+    return v;
+}
 
 /// Walks the `struct rtnexthop` list inside an `RTA_MULTIPATH` attribute.
 /// Every length is checked against what remains; a step advances at least
@@ -332,12 +405,23 @@ pub const MultipathIterator = struct {
             .oif = @bitCast(std.mem.readInt(i32, rest[4..8], native_endian)),
         };
         var ai: codec.AttrIterator = .{ .buf = rest[rtnh_len..len] };
+        var encap_type: u16 = 0;
+        var encap_payload: ?[]const u8 = null;
         while (try ai.next()) |a| {
+            if (a.type == root.RTA.ENCAP_TYPE) encap_type = a.asU16() catch 0;
+            if (a.type == root.RTA.ENCAP) encap_payload = a.data;
             if (a.type == root.RTA.GATEWAY and (a.data.len == 4 or a.data.len == 16)) {
                 @memcpy(h.gateway[0..a.data.len], a.data);
                 h.gateway_len = @intCast(a.data.len);
+            } else if (a.type == root.RTA.VIA) {
+                if (parseVia(a.data)) |v| {
+                    h.via_family = v.family;
+                    h.via = v.addr;
+                    h.via_len = v.len;
+                }
             }
         }
+        if (encap_payload) |p| h.encap = encap.parseEncap(encap_type, p);
         it.off += @min(codec.alignUp(len), rest.len);
         return h;
     }
@@ -361,6 +445,10 @@ pub const HopSpec = struct {
     /// Output interface; 0 = let the kernel resolve it from the gateway.
     oif: u32 = 0,
     gateway: ?[]const u8 = null,
+    /// `RTA_VIA` of the hop; excludes `gateway`.
+    via: ?Via = null,
+    /// `RTA_ENCAP` of the hop (`nexthop encap mpls 100 via …`).
+    encap: ?encap.Encap = null,
     /// 1…256.
     weight: u16 = 1,
     /// `RTNH_F_ONLINK`: the gateway is on-link even when no prefix says so.
@@ -374,7 +462,11 @@ pub fn hopsFamily(hops: []const HopSpec) BuildError!?u8 {
     var fam: ?u8 = null;
     for (hops) |h| {
         if (h.weight < 1 or h.weight > 256) return error.InvalidHop;
-        if (h.gateway == null and h.oif == 0) return error.InvalidHop;
+        if (h.gateway == null and h.via == null and h.oif == 0) return error.InvalidHop;
+        if (h.via) |v| {
+            try checkVia(v);
+            if (h.gateway != null) return error.InvalidHop;
+        }
         fam = try merge(fam, h.gateway);
     }
     return fam;
@@ -393,9 +485,13 @@ pub fn appendMultipath(gpa: Allocator, list: *std.ArrayList(u8), hops: []const H
         hdr[3] = @intCast(h.weight - 1);
         std.mem.writeInt(i32, hdr[4..8], @bitCast(h.oif), native_endian);
         try list.appendSlice(gpa, &hdr);
+        if (h.encap) |e| try encap.appendEncap(gpa, list, e);
         if (h.gateway) |g| try put(gpa, list, root.RTA.GATEWAY, g);
+        if (h.via) |v| try appendVia(gpa, list, v);
         // rtnh_len covers the header and the attributes, which are 4-aligned.
-        std.mem.writeInt(u16, list.items[start..][0..2], @intCast(list.items.len - start), native_endian);
+        // `rtnh_len` is a u16: a hop (an encap of tens of KiB) can outgrow it.
+        const hop_len = std.math.cast(u16, list.items.len - start) orelse return error.AttrTooLong;
+        std.mem.writeInt(u16, list.items[start..][0..2], hop_len, native_endian);
     }
     try codec.nestEnd(list, nest);
 }
@@ -457,6 +553,8 @@ pub const Nexthop = struct {
     fdb: bool = false,
     /// `NHA_GROUP_TYPE`: 0 = hash-threshold multipath, 1 = resilient.
     group_type: u16 = 0,
+    /// `NHA_RES_GROUP` of a resilient group (`group_type == 1`).
+    res: ?ResilientInfo = null,
     group: [max_group_members]GroupMember = @splat(.{ .id = 0 }),
     /// Number of members of ALL the group (>= those in `group`).
     group_count: u16 = 0,
@@ -466,6 +564,88 @@ pub const Nexthop = struct {
         return n.group[0..@min(n.group_count, max_group_members)];
     }
 };
+
+/// `NHA_RES_GROUP` of a resilient group as the kernel reports it.
+pub const ResilientInfo = struct {
+    buckets: u16 = 0,
+    /// Idle timer and unbalanced timer, in `USER_HZ` ticks (1/100 s).
+    idle_timer: u32 = 0,
+    unbalanced_timer: u32 = 0,
+    /// Ticks since the group was last found unbalanced (0 = balanced).
+    unbalanced_time: u64 = 0,
+};
+
+/// A host-order u64 attribute; 0 when the width is wrong.
+fn u64Of(a: codec.Attr) u64 {
+    if (a.data.len != 8) return 0;
+    return std.mem.readInt(u64, a.data[0..8], native_endian);
+}
+
+fn parseResilient(data: []const u8) ResilientInfo {
+    var r: ResilientInfo = .{};
+    var it: codec.AttrIterator = .{ .buf = data };
+    while (it.next() catch null) |a| switch (a.type) {
+        NHA_RES_GROUP.BUCKETS => r.buckets = a.asU16() catch 0,
+        NHA_RES_GROUP.IDLE_TIMER => r.idle_timer = a.asU32() catch 0,
+        NHA_RES_GROUP.UNBALANCED_TIMER => r.unbalanced_timer = a.asU32() catch 0,
+        NHA_RES_GROUP.UNBALANCED_TIME => r.unbalanced_time = u64Of(a),
+        else => {},
+    };
+    return r;
+}
+
+/// One bucket of a resilient group (`RTM_NEWNEXTHOPBUCKET`).
+pub const NexthopBucket = struct {
+    /// The group the bucket belongs to (`NHA_ID`).
+    group_id: u32,
+    index: u16 = 0,
+    /// The nexthop the bucket currently points at.
+    nh_id: u32 = 0,
+    /// Ticks (1/100 s) since the bucket last carried traffic.
+    idle_time: u64 = 0,
+};
+
+/// Decode an `RTM_NEWNEXTHOPBUCKET` payload; null without `NHA_ID`.
+pub fn parseNexthopBucket(payload: []const u8) codec.Error!?NexthopBucket {
+    if (payload.len < nhmsg_len) return error.Truncated;
+    var b: NexthopBucket = .{ .group_id = 0 };
+    var have_id = false;
+    var it: codec.AttrIterator = .{ .buf = payload[nhmsg_len..] };
+    while (try it.next()) |a| switch (a.type) {
+        NHA.ID => {
+            b.group_id = try a.asU32();
+            have_id = true;
+        },
+        NHA.RES_BUCKET => {
+            var inner = a.nested();
+            while (inner.next() catch null) |x| switch (x.type) {
+                NHA_RES_BUCKET.INDEX => b.index = x.asU16() catch 0,
+                NHA_RES_BUCKET.IDLE_TIME => b.idle_time = u64Of(x),
+                NHA_RES_BUCKET.NH_ID => b.nh_id = x.asU32() catch 0,
+                else => {},
+            };
+        },
+        else => {},
+    };
+    if (!have_id) return null;
+    return b;
+}
+
+/// `RTM_GETNEXTHOPBUCKET` for one bucket (`ip nexthop bucket get id G index I`).
+pub fn buildNexthopBucketGet(gpa: Allocator, seq: u32, group_id: u32, index: u16) BuildError![]u8 {
+    if (group_id == 0) return error.InvalidNexthop;
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, RTM_GETNEXTHOPBUCKET, codec.NLM_F_REQUEST, seq, 0);
+    const fixed: [nhmsg_len]u8 = @splat(0);
+    try codec.appendPadded(gpa, &list, &fixed);
+    try codec.appendAttrU32(gpa, &list, NHA.ID, group_id);
+    const nest = try codec.nestBegin(gpa, &list, NHA.RES_BUCKET | codec.NLA_F_NESTED);
+    try codec.appendAttrU16(gpa, &list, NHA_RES_BUCKET.INDEX, index);
+    try codec.nestEnd(&list, nest);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
 
 /// Decode an `RTM_NEWNEXTHOP` payload.
 pub fn parseNexthop(payload: []const u8) codec.Error!?Nexthop {
@@ -498,6 +678,7 @@ pub fn parseNexthop(payload: []const u8) codec.Error!?Nexthop {
             }
         },
         NHA.GROUP_TYPE => n.group_type = try a.asU16(),
+        NHA.RES_GROUP => n.res = parseResilient(a.data),
         NHA.BLACKHOLE => n.blackhole = true,
         NHA.OIF => n.oif = try a.asU32(),
         NHA.GATEWAY => n.gateway = IpAddr.fromAttr(a.data),
@@ -507,6 +688,16 @@ pub fn parseNexthop(payload: []const u8) codec.Error!?Nexthop {
     if (!have_id) return null;
     return n;
 }
+
+/// `type resilient …` of a nexthop group.
+pub const ResilientSpec = struct {
+    /// Number of buckets (`buckets N`); the kernel needs one at creation.
+    buckets: ?u16 = null,
+    /// `idle_timer` / `unbalanced_timer` in `USER_HZ` ticks (1/100 s: `idle_timer 60`
+    /// of `ip` is 6000 here).
+    idle_timer: ?u32 = null,
+    unbalanced_timer: ?u32 = null,
+};
 
 /// A nexthop object to install (`ip nexthop add id N …`).
 pub const NexthopSpec = struct {
@@ -519,6 +710,8 @@ pub const NexthopSpec = struct {
     /// `fdb`: a nexthop for bridge/VXLAN FDB entries.
     fdb: bool = false,
     onlink: bool = false,
+    /// Make the group resilient (`type resilient buckets N idle_timer T unbalanced_timer T`); needs `group`.
+    resilient: ?ResilientSpec = null,
     /// A group of other nexthops (hash-threshold multipath). Excludes
     /// gateway, oif and blackhole; with `fdb` it is an FDB group (its
     /// members must be FDB nexthops).
@@ -536,6 +729,10 @@ pub fn nexthopFamily(spec: NexthopSpec) BuildError!u8 {
     const has_group = spec.group.len != 0;
     if (spec.blackhole and (spec.gateway != null or spec.oif != null or has_group)) return error.InvalidNexthop;
     if (has_group and (spec.gateway != null or spec.oif != null)) return error.InvalidNexthop;
+    if (spec.resilient) |r| {
+        if (!has_group or spec.fdb) return error.InvalidNexthop;
+        if (r.buckets) |b| if (b == 0) return error.InvalidNexthop;
+    }
     if (spec.group.len > max_spec_hops) return error.TooManyHops;
     for (spec.group) |g| {
         if (g.id == 0 or g.weight < 1 or g.weight > 256) return error.InvalidNexthop;
@@ -580,6 +777,14 @@ pub fn buildNexthopRequest(gpa: Allocator, seq: u32, msg_type: u16, flags: u16, 
                 try list.appendSlice(gpa, &e);
             }
             try codec.nestEnd(&list, nest);
+            if (spec.resilient) |r| {
+                const rn = try codec.nestBegin(gpa, &list, NHA.RES_GROUP | codec.NLA_F_NESTED);
+                if (r.buckets) |b| try codec.appendAttrU16(gpa, &list, NHA_RES_GROUP.BUCKETS, b);
+                if (r.idle_timer) |t| try codec.appendAttrU32(gpa, &list, NHA_RES_GROUP.IDLE_TIMER, t);
+                if (r.unbalanced_timer) |t| try codec.appendAttrU32(gpa, &list, NHA_RES_GROUP.UNBALANCED_TIMER, t);
+                try codec.nestEnd(&list, rn);
+                try codec.appendAttrU16(gpa, &list, NHA.GROUP_TYPE, 1);
+            }
         }
         if (spec.blackhole) try put(gpa, &list, NHA.BLACKHOLE, &.{});
         if (spec.oif) |o| try codec.appendAttrU32(gpa, &list, NHA.OIF, o);

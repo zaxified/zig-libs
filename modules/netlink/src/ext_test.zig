@@ -915,6 +915,11 @@ fn extHarness(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
             ExtMark.mark(.nexthop);
         }
     } else |_| {}
+    // Buckets share the nexthop framing; no mark of their own (the harness's
+    // outcome list is pinned), the walker only has to stop.
+    if (e.parseNexthopBucket(payload)) |v| {
+        if (v != null) any = true;
+    } else |_| {}
     if (e.parseMetrics(payload)) |m| {
         if (m.mtu != 0 or m.advmss != 0 or m.hoplimit != 0) {
             any = true;
@@ -1040,4 +1045,113 @@ test "fuzz driver: NETLINK_FUZZ (rtnetlink extensions)" {
 
 test "fuzz harness: rtnetlink extensions, 300 seeds, reaches every outcome" {
     try ExtMark.reach(extHarness, "netlink-ext", 300);
+}
+
+const gold_res_group = "580000006800050601000000000000000000000000000000080001000a00000014000200010000000200000002000000000000001c000c800600010008000000080002007017000008000300307500000600030001000000";
+const gold_res_buckets = "480000006800050601000000000000000000000000000000080001000a00000014000200010000000000000002000000000000000c000c8006000100100000000600030001000000";
+const gold_bucket_get = "2c0000007600010001000000000000000000000000000000080001000a0000000c000d800600010002000000";
+// The kernel's reply to `ip nexthop bucket get id 10 index 2` (bucket 2 of
+// group 10 points at nexthop 1, idle for 30 ticks), only seq/pid as captured.
+const gold_bucket_reply = "4000000074000000010000006b771e000000000000000000080001000a00000020000d80060001000200000008000300010000000c0002001e00000000000000";
+
+fn fromHex(comptime h: []const u8) [h.len / 2]u8 {
+    var out: [h.len / 2]u8 = undefined;
+    _ = std.fmt.hexToBytes(&out, h) catch unreachable;
+    return out;
+}
+
+test "build: RTM_NEWNEXTHOP == `ip nexthop add id 10 group 1,3/2,1 type resilient buckets 8 idle_timer 60 unbalanced_timer 300` (iproute2 6.19.0)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const want = fromHex(gold_res_group);
+    const got = try e.buildNexthopRequest(testing.allocator, 1, e.RTM_NEWNEXTHOP, (root.Create{}).flags(), .{
+        .id = 10,
+        .group = &.{ .{ .id = 1, .weight = 3 }, .{ .id = 2 } },
+        .resilient = .{ .buckets = 8, .idle_timer = 6000, .unbalanced_timer = 30000 },
+    });
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, &want, got);
+    // And the decoder reads it back.
+    const n = (try e.parseNexthop(got[16..])).?;
+    try testing.expectEqual(@as(u16, 1), n.group_type);
+    try testing.expectEqual(@as(u16, 8), n.res.?.buckets);
+    try testing.expectEqual(@as(u32, 6000), n.res.?.idle_timer);
+    try testing.expectEqual(@as(u32, 30000), n.res.?.unbalanced_timer);
+    try testing.expectEqual(@as(u16, 3), n.group[0].weight);
+}
+
+test "build: RTM_NEWNEXTHOP == `ip nexthop add id 10 group 1/2 type resilient buckets 16`" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const want = fromHex(gold_res_buckets);
+    const got = try e.buildNexthopRequest(testing.allocator, 1, e.RTM_NEWNEXTHOP, (root.Create{}).flags(), .{
+        .id = 10,
+        .group = &.{ .{ .id = 1 }, .{ .id = 2 } },
+        .resilient = .{ .buckets = 16 },
+    });
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, &want, got);
+    const n = (try e.parseNexthop(got[16..])).?;
+    try testing.expectEqual(@as(u32, 0), n.res.?.idle_timer);
+}
+
+test "build: RTM_GETNEXTHOPBUCKET == `ip nexthop bucket get id 10 index 2`; the reply decodes" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const want = fromHex(gold_bucket_get);
+    const got = try e.buildNexthopBucketGet(testing.allocator, 1, 10, 2);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, &want, got);
+    const reply = fromHex(gold_bucket_reply);
+    const b = (try e.parseNexthopBucket(reply[16..])).?;
+    try testing.expectEqual(@as(u32, 10), b.group_id);
+    try testing.expectEqual(@as(u16, 2), b.index);
+    try testing.expectEqual(@as(u32, 1), b.nh_id);
+    try testing.expectEqual(@as(u64, 30), b.idle_time);
+    // Hostile: every truncation is an error or a value.
+    var n: usize = 16;
+    while (n <= reply.len) : (n += 1) _ = e.parseNexthopBucket(reply[16..n]) catch {};
+    try testing.expectError(error.InvalidNexthop, e.buildNexthopBucketGet(testing.allocator, 1, 0, 0));
+}
+
+test "build: resilient needs a group, not fdb, and buckets other than 0" {
+    const gpa = testing.allocator;
+    try testing.expectError(error.InvalidNexthop, e.buildNexthopRequest(gpa, 1, e.RTM_NEWNEXTHOP, 0, .{ .id = 1, .resilient = .{ .buckets = 8 } }));
+    try testing.expectError(error.InvalidNexthop, e.buildNexthopRequest(gpa, 1, e.RTM_NEWNEXTHOP, 0, .{ .id = 3, .group = &.{.{ .id = 1 }}, .fdb = true, .resilient = .{} }));
+    try testing.expectError(error.InvalidNexthop, e.buildNexthopRequest(gpa, 1, e.RTM_NEWNEXTHOP, 0, .{ .id = 3, .group = &.{.{ .id = 1 }}, .resilient = .{ .buckets = 0 } }));
+    const ok = try e.buildNexthopRequest(gpa, 1, e.RTM_NEWNEXTHOP, 0, .{ .id = 3, .group = &.{.{ .id = 1 }}, .resilient = .{} });
+    gpa.free(ok);
+}
+
+test "parse: NHA_RES_GROUP reads the unbalanced time; a nine-byte u64 is ignored" {
+    var inner: [4 + 8 + 4 + 9 + 3]u8 = undefined;
+    var n: usize = 0;
+    var hdr: [4]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], 12, native_endian);
+    std.mem.writeInt(u16, hdr[2..4], 4, native_endian); // NHA_RES_GROUP_UNBALANCED_TIME
+    @memcpy(inner[n..][0..4], &hdr);
+    n += 4;
+    std.mem.writeInt(u64, inner[n..][0..8], 4242, native_endian);
+    n += 8;
+    var payload: [8 + 4 + inner.len]u8 = @splat(0);
+    std.mem.writeInt(u16, payload[8..10], @intCast(4 + n), native_endian);
+    std.mem.writeInt(u16, payload[10..12], 12, native_endian); // NHA_RES_GROUP
+    @memcpy(payload[12..][0..n], inner[0..n]);
+    // Needs an NHA_ID to be a nexthop at all.
+    var full: [8 + 8 + 4 + 4 + 8]u8 = @splat(0);
+    std.mem.writeInt(u16, full[8..10], 8, native_endian);
+    std.mem.writeInt(u16, full[10..12], 1, native_endian);
+    std.mem.writeInt(u32, full[12..16], 77, native_endian);
+    std.mem.writeInt(u16, full[16..18], @intCast(4 + n), native_endian);
+    std.mem.writeInt(u16, full[18..20], 12, native_endian);
+    @memcpy(full[20..][0..n], inner[0..n]);
+    const nh = (try e.parseNexthop(full[0 .. 20 + n])).?;
+    try testing.expectEqual(@as(u64, 4242), nh.res.?.unbalanced_time);
+    // The same attribute with 9 data bytes is not a u64.
+    var wide: [8 + 8 + 4 + 4 + 9 + 3]u8 = @splat(0);
+    @memcpy(wide[0..16], full[0..16]);
+    std.mem.writeInt(u16, wide[16..18], 4 + 4 + 9, native_endian);
+    std.mem.writeInt(u16, wide[18..20], 12, native_endian);
+    std.mem.writeInt(u16, wide[20..22], 4 + 9, native_endian);
+    std.mem.writeInt(u16, wide[22..24], 4, native_endian);
+    @memset(wide[24..33], 0xff);
+    const nh2 = (try e.parseNexthop(wide[0..36])).?;
+    try testing.expectEqual(@as(u64, 0), nh2.res.?.unbalanced_time);
 }
