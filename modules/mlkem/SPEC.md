@@ -78,6 +78,8 @@ byte string the API produces or consumes is FIPS 203's.
 - **KEM**: G = SHA3-512, H = SHA3-256, J = SHAKE256 (std). Decaps re-encrypts and selects K′ or
   J(z ‖ c) with a mask hidden from the optimiser by an empty `asm` barrier.
 
+**A faster scalar Keccak-f[1600] than std's (measured 2026-12-05, no gain).** a faster scalar Keccak-f[1600] than std's. Candidate: fully scalar-register round (theta/rho-pi/chi written out, 2 rounds per loop iteration, `~b & b` chi) checked byte-exact against `std.crypto.core.keccak.KeccakF(1600)` on 1000 random states; interleaved ABAB, 7 rounds, 2e6 permutations each, shield, ReleaseFast: std 360.3 ns/perm [345.5-370.3] vs candidate 350.0 [345.3-372.5] (3 %, inside the spread); the same code fully unrolled over all 24 rounds is slower, 395.3 [391.8-408.9] vs std 371.0 [364.8-386.3]. std's 3-round `inline` body is already at the scalar limit on this CPU (BMI1 `andn` makes lane complementing pointless; it would only help baseline x86-64). The lever for H(ek)/J(z || c) is therefore not the single-state permutation; it stays std's.
+
 ## Constant-time contract
 
 Secret: the seed d ‖ z, σ, s, e, the encapsulation randomness m and r, y, e1, e2, the decrypted
@@ -178,4 +180,4 @@ input. `decaps` cannot fail (implicit rejection).
 
 ## Backlog / deferred
 
-- *Measured 2026-12-05, no gain:* a faster scalar Keccak-f[1600] than std's. Candidate: fully scalar-register round (theta/rho-pi/chi written out, 2 rounds per loop iteration, `~b & b` chi) checked byte-exact against `std.crypto.core.keccak.KeccakF(1600)` on 1000 random states; interleaved ABAB, 7 rounds, 2e6 permutations each, shield, ReleaseFast: std 360.3 ns/perm [345.5-370.3] vs candidate 350.0 [345.3-372.5] (3 %, inside the spread); the same code fully unrolled over all 24 rounds is slower, 395.3 [391.8-408.9] vs std 371.0 [364.8-386.3]. std's 3-round `inline` body is already at the scalar limit on this CPU (BMI1 `andn` makes lane complementing pointless; it would only help baseline x86-64). The lever for H(ek)/J(z || c) is therefore not the single-state permutation; it stays std's.
+None open.
