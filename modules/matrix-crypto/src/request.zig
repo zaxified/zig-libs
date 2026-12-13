@@ -51,7 +51,8 @@ pub const Request = struct {
     /// for `room.event_type`. It stays the same request: a repetition may be
     /// encrypted anew, and the server takes only one.
     pub fn encrypted(r: *const Request, arena: Allocator, content: Value) Allocator.Error!Request {
-        return roomMessage(arena, r.id, r.room.?.id, "m.room.encrypted", content);
+        const room = r.room orelse @panic("matrix-crypto: Request.encrypted: not a room_message");
+        return roomMessage(arena, r.id, room.id, "m.room.encrypted", content);
     }
 };
 

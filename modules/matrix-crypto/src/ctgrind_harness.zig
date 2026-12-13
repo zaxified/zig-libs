@@ -25,6 +25,9 @@
 //! - **`backup`** — a new backup, its stored private key at work: a stored room
 //!   key goes there, and another machine takes it out with the private key.
 //! - **`file`** — the same with a file under a passphrase.
+//! - **`attachment`** — a file encrypted, its key into an event and out of it, and
+//!   the file decrypted. The key is tainted.
+//! - **`sealed`** — values through a `SealedStore` whose key is tainted.
 //!
 //! Public by contract (`public.zig`): signatures, encrypted messages, and the
 //! text of a decrypted message, because it is JSON; the emoji and numbers to compare.
@@ -283,7 +286,7 @@ fn object(arena: Allocator, name: []const u8, value: Value) !Value {
     return .{ .object = map };
 }
 
-const Target = enum { upload, share, receive, room, signing, sas, code, backup, file };
+const Target = enum { upload, share, receive, room, signing, sas, code, backup, file, attachment, sealed };
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
@@ -309,9 +312,48 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("ctgrind_result={x}\n", .{written.items});
 }
 
+/// What went through these is public: the encrypted bytes. The file itself is not,
+/// and nothing here reads it.
+fn attachment(taint: bool, arena: Allocator, io: std.Io, written: *std.ArrayList(u8)) !void {
+    const File = root.attachment.File;
+    var data: [300]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i);
+    var file: File = undefined;
+    if (taint) taintHere(&data);
+    try root.attachment.encrypt(&file, io, &data);
+    if (taint) taintHere(&file.key);
+    const content = try file.content(arena, "mxc://example.org/abc");
+    var back: File = undefined;
+    try back.parse(content);
+    var d: root.attachment.Decryptor = undefined;
+    d.init(&back);
+    for ([_][2]usize{ .{ 0, 5 }, .{ 5, 280 }, .{ 280, 300 } }) |at| d.update(data[at[0]..at[1]], data[at[0]..at[1]]);
+    try d.finish();
+    try written.appendSlice(arena, &data);
+}
+
+fn sealed(taint: bool, gpa: Allocator, io: std.Io, written: *std.ArrayList(u8)) !void {
+    var memory: store.MemoryStore = .init(gpa);
+    defer memory.deinit();
+    var key: [root.SealedStore.key_length]u8 = @splat(9);
+    if (taint) taintHere(&key);
+    var s: root.SealedStore = undefined;
+    s.init(memory.store(), gpa, io, &key);
+    defer s.deinit();
+    var value: [100]u8 = @splat('v');
+    if (taint) taintHere(&value);
+    const it = s.store();
+    try it.commit(.{ .table = .meta, .key = "generation", .value = null }, &.{.{ .table = .secrets, .key = "s", .value = &value }}, .durable);
+    const back = (try it.get(gpa, .secrets, "s")) orelse return error.NothingStored;
+    defer gpa.free(back);
+    try written.appendSlice(gpa, back);
+}
+
 fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []const *Party, written: *std.ArrayList(u8)) !void {
     const gpa = std.heap.page_allocator; // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
     const alice, const bob, const carol = people[0..3].*;
+    if (target == .attachment) return attachment(taint, arena, io, written);
+    if (target == .sealed) return sealed(taint, gpa, io, written);
     for (people) |p| {
         try p.open(gpa, io);
         if (target == .upload) {

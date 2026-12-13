@@ -10,7 +10,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys, encrypted messages, verification by emoji or QR code, and the backup and export of room keys, over a caller-supplied transactional store.",
+    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys, encrypted messages, verification by emoji or QR code, the backup and export of room keys, and encrypted files, over a caller-supplied transactional store.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -20,10 +20,12 @@ pub const meta = .{
     // matrix-json: signed and canonical JSON, identifiers; matrix-sas: the
     // calculations of a verification; matrix-backup: the encryption of the backup and of
     // key files; olm: sessions between devices; megolm: the keys of rooms;
+    // aesct, aes192 (AES-256-CTR), sha2: attachments; chachapoly: `SealedStore`;
     // b64ct: secrets as text; wipealloc: the memory of a step.
-    .deps = .{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "b64ct", "wipealloc" },
+    .deps = .{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "aesct", "aes192", "sha2", "chachapoly", "b64ct", "wipealloc" },
 };
 
+pub const attachment = @import("attachment.zig");
 pub const machine = @import("machine.zig");
 pub const request = @import("request.zig");
 pub const store = @import("store.zig");
@@ -57,6 +59,7 @@ pub const Request = request.Request;
 pub const RequestId = request.RequestId;
 pub const Store = store.Store;
 pub const MemoryStore = store.MemoryStore;
+pub const SealedStore = @import("sealed_store.zig").SealedStore;
 
 test {
     _ = @import("record.zig");
@@ -75,5 +78,7 @@ test {
     _ = @import("verification_code_test.zig");
     _ = @import("verification_room_test.zig");
     _ = @import("backup_test.zig");
+    _ = @import("attachment_test.zig");
+    _ = @import("sealed_store_test.zig");
     _ = @import("fuzz_test.zig");
 }

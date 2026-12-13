@@ -106,6 +106,19 @@ The limit of verifying a user: the master key is taken from the word of the devi
 - **What comes out** of a backup or a file names nobody, like a forwarded key: anybody who knows the public key can write an entry, and the server knows it. `trust` is `unknown_device`, one message counts once whoever it is said to be from, and the members beside the encrypted part (`first_message_index`, `is_verified`) are not looked at. If a key of the same device is here and the entry opens nothing more, nothing is kept of it: not even when it is another key under the same name. What was restored does not go back to the backup unless there is a better key here.
 - **Key files** (section "Key exports") have each session once, like the backup.
 
+### Files for encrypted rooms
+
+- `attachment` needs no machine (section "Sending encrypted attachments"). Each file has a key and a counter block of its own from `io.randomSecure`; the lower half of the block starts at zero. What comes back, `File`, is the secret: its JSON belongs into an event that is encrypted.
+- **The hash is checked before anything is decrypted** by `decrypt`, which has the whole file. `Decryptor` takes a file that is too large for that in pieces, like the SDK's; it can say only at the end whether the file is the right one, and until then what came out is not to be used.
+- **The counter block counts as one number of 128 bits**, as in the SDK. The specification has a counter of 64 bits; the two differ after 2^64 blocks, or for a sender who does not start at zero as it demands.
+- A member of the JSON Web Key that is not what the specification says is an error, the same ones as in the SDK. A `v` that is not `v2` is `error.UnsupportedFile`: files from before it exist, and what their counter does is not written down.
+
+### `SealedStore`
+
+A `Store` around another one, for a medium others can read. A value is nonce ‖ ciphertext ‖ tag of XChaCha20-Poly1305 under a key the caller keeps elsewhere; the nonce is 24 random bytes, and the table and the name of the entry are authenticated with it. What it does not hide or prevent is in its doc comment: names, numbers and sizes of entries, and an old value put back. A value that does not open is `error.StoreFailed`; `opens` tells a wrong key from a damaged store beforehand.
+
+The guard of a commit is compared after decryption, and the inner store then gets the sealed bytes that were read as its guard: if somebody else wrote in between, also the same value, it is a conflict.
+
 ### Verification of devices and users
 
 `requestVerification` or the other side's request → `ready` → one side starts → keys are exchanged → both users compare the string → `confirmVerification` → `done`. With a QR code: `ready` → one side shows `verificationCode`, the other one scans it (`scanVerificationCode`) and says so → the user on the side that shows it confirms that the scan worked → `done`. The calculations are `matrix-sas`'s; `verification.zig` is the order of the messages, what is verified in the end, and when to stop. None of the messages is trusted, encrypted or not: whoever writes to-device messages or into the room can end a verification, only the two users can make it succeed.
@@ -195,6 +208,8 @@ A device that is served late gets the session from its current place, not from t
 30. **A backup that is not our user's cannot be used.** The SDK tells the caller what the signatures say (`verify_backup`), and `enable_backup_v1` takes any.
 31. **The key of the backup from another device is checked, and ours is given away only if it fits.** The SDK hands every received key to the caller, and gives away the one it has stored.
 32. **The server's refusal of room keys ends the use of the backup.** The SDK makes the same request again.
+33. **Base64 with unused bits set is refused**, also in the file of an event (RFC 4648 section 3.5 leaves the choice). The SDK reads it.
+34. **`SealedStore` does not hide names.** The SDK's SQLite store keeps a keyed hash of them. The machine reads users, rooms and session ids out of the names when it goes through a table; a store that hashes them has to keep them in the value as well, which the one who writes the store can do.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -225,7 +240,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 
 ## Verification
 
-`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, keys and secrets asked for and given both ways with the SDK, a backup that it restores and adds to and one of its own that we write to and read, key files both ways, entries of a backup with one thing wrong at a time, every way to sign a backup rightly and wrongly, verifications with the SDK, by emoji and by code, by to-device messages and in a room, in which either side asks, starts, shows, scans, refuses or sees another string, with keys that change at each step, with every message out of its turn and with each member wrong, and with a restart after each step, requests and answers with one thing wrong at a time, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards, the memory taken for hostile events with full tables, every limit and what gives way at it. `tools/sdk/README.md` says how to record again.
+`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, keys and secrets asked for and given both ways with the SDK, a backup that it restores and adds to and one of its own that we write to and read, key files both ways, files both ways with the SDK, in pieces and damaged, entries of a backup with one thing wrong at a time, a store whose values are sealed, moved, changed and raced for, every way to sign a backup rightly and wrongly, verifications with the SDK, by emoji and by code, by to-device messages and in a room, in which either side asks, starts, shows, scans, refuses or sees another string, with keys that change at each step, with every message out of its turn and with each member wrong, and with a restart after each step, requests and answers with one thing wrong at a time, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards, the memory taken for hostile events with full tables, every limit and what gives way at it. `tools/sdk/README.md` says how to record again.
 
 Fuzzing: `MATRIX_CRYPTO_FUZZ=<runs>`, two harnesses over a machine that waits for a room key and for secrets, or stands at any step of a verification with another user or device, as either side. `matrix-crypto-input` damages to-device events, the JSON inside Olm messages (room keys, forwarded keys, secrets, requests), room events and the server's answers, while our user goes on; it holds that the only errors are the documented ones, that a refused call changes nothing, that every device key and identity is the one its owner signed, that nothing is verified without the genuine `mac`, the secret of our code or a scan of theirs with the right keys, that no secret and no text is another than the genuine one, that room keys go only into the genuine backup or one whose private key we have, that a key out of a backup names nobody as its maker, and that the machine opens again. `matrix-crypto-store` damages the store's records: `CorruptStore` or another answer, never a crash. Faults planted in the MAC verdict, the keys in a scanned code, the secret of our own code, the device signature, the comparison of received cross-signing secrets, the record lengths, the generation's range, a JSON kind check, the comparison of the backup's private key, the trust in a backup nobody of us signed and the trust in an imported key are each found.
 
@@ -242,17 +257,15 @@ Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over 
 | `room` (a room message both ways) | 20 | stored keys checked when read 4, signing 2, MAC and padding verdicts 2, the length of the opened text 12 |
 | `backup` (a new backup, a stored room key into it and out of it on another device) | 17 | checks of public points 6, the stored room key read back 2, the padding verdict 1, std's UTF-8 check and JSON writer over a key's base64 8: they take the same way for every character base64 has |
 | `file` (a stored room key into a file under a passphrase and out of it) | 6 | the stored room key read back 2, std's JSON writer over its base64 4 |
+| `attachment` (a file encrypted, its key into an event and out of it, the file decrypted in pieces) | 0 | |
+| `sealed` (a value through a `SealedStore`) | 1 | the tag verdict |
 
 The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share`, 23 in `room`, 69 in `signing` and 33 in `code`: comparisons of public keys in two steps instead of one, and one more step in copying the opened text.
 
 `src/public.zig` names what is declared public: signatures, encrypted messages, the emoji and numbers two users compare, and the text of an opened message with its length. That text is JSON, which no parser reads in constant time; it holds the room key when it is an `m.room_key`, so what `json` and `base64` do with that key once is not covered. The copy in the store and everything computed from it is.
 
-## Open
-
-- Attachments.
-
 ## Backlog / deferred
 
 - **A limit for the Olm sessions with unknown devices.** One that drops the oldest of them when there are too many, and never one of a device the server lists for a followed user. What it has to weigh: an unknown device may be known after the next `/keys/query`.
 - **`prepareRoom` reads the devices of all members from the store each time**, also when nothing changed: with thousands of members that is the larger part of writing a message. Needs a measurement first.
-- **Room keys shared on invitation** (section "Sharing keys between users", v1.19): needs attachments and media upload.
+- **Room keys shared on invitation** (section "Sharing keys between users", v1.19): needs the upload of a file with the keys (`attachment`) and a message to each invited device.
