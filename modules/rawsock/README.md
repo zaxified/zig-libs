@@ -82,7 +82,7 @@ const mask = try rawsock.ipv4Netmask(inj.fd, idx);  // [4]u8
   tcpdump-style expression → classic BPF for `Options.filter`, same meaning as
   libpcap's (checked against `tcpdump -r` on a frame corpus); `filter.run(prog,
   frame)` executes any classic-BPF program in userspace, with the kernel's
-  semantics (`and`/`or` share one precedence level, left to right, as in pcap-filter(7)). Besides protocol/port/net/host primitives it takes IPv6 `host`/`net`, bare `host`/`net` (IP, ARP, RARP), `portrange`, `less`/`greater`/`len`, `broadcast`/`multicast` and offset expressions (`ip[6:2] & 0x1fff = 0`, `tcp[13] & 2 != 0`); the language and what is refused is in `src/filter.zig`'s header.
+  semantics (`and`/`or` share one precedence level, left to right, as in pcap-filter(7)). Besides protocol/port/net/host primitives it takes IPv6 `host`/`net`, bare `host`/`net` (IP, ARP, RARP), `portrange`, `less`/`greater`/`len`, `broadcast`/`multicast` offset expressions (`ip[6:2] & 0x1fff = 0`, `tcp[13] & 2 != 0`) and the LLC, OSI and legacy Ethernet words (`llc ui`, `stp`, `iso`, `l1`, `ipx`, `atalk`, `decnet`, ...); the language and what is refused is in `src/filter.zig`'s header.
 - `pcap.writeHeader` / `pcap.writeRecord` / `pcap.Reader` — classic `.pcap`
   savefiles (µs or ns), byte-compatible with `tcpdump -w`/`-r`.
 - `pcapng.writeHeader` / `pcapng.writeRecord` / `pcapng.Reader` — pcapng savefiles (Wireshark's default): the reader takes either byte order, several sections and interfaces, `if_tsresol`/`if_tsoffset`, and skips blocks it has no use for.
