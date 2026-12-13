@@ -773,3 +773,371 @@ test "model: random add/get/done/delay sequences agree with a dirty/processing m
         q.assertInvariants();
     }
 }
+
+// ── model test: every operation and the clock, against plain lists ──────────
+//
+// The model is what section 9 of SPEC.md and the file's header say, with no
+// heap and no slots: per key a few flags, a deadline and a failure count, the
+// queue as a list in order. It is driven by a fixed-seed PRNG over `add`,
+// `addAfter`, `addRateLimited`, `forget`, `get`, `done` and `shutDown` with a
+// clock that only moves forward, and every observable is compared after every
+// step. Two keys never wait for the same instant (a step that would make them
+// do so is skipped): the order of equal deadlines is not part of the contract.
+
+const ModelKey = struct {
+    dirty: bool = false,
+    processing: bool = false,
+    queued: bool = false,
+    waiting: bool = false,
+    due: u64 = 0,
+    failures: u32 = 0,
+
+    fn tracked(m: ModelKey) bool {
+        return m.dirty or m.processing or m.queued or m.waiting or m.failures != 0;
+    }
+};
+
+const Model = struct {
+    const keys = 24;
+    k: [keys]ModelKey = @splat(.{}),
+    order: [keys]u8 = undefined,
+    n: usize = 0,
+    shut: bool = false,
+    capacity: u32,
+    base: u64,
+    max: u64,
+
+    fn trackedCount(m: *const Model) u32 {
+        var c: u32 = 0;
+        for (m.k) |s| c += @intFromBool(s.tracked());
+        return c;
+    }
+
+    /// A key that is not tracked needs a free slot.
+    fn full(m: *const Model, key: u8) bool {
+        return !m.k[key].tracked() and m.trackedCount() >= m.capacity;
+    }
+
+    fn addSlot(m: *Model, key: u8) void {
+        const s = &m.k[key];
+        if (s.dirty) return;
+        s.dirty = true;
+        if (s.processing) return;
+        s.queued = true;
+        m.order[m.n] = key;
+        m.n += 1;
+    }
+
+    /// base * 2^failures, at most max.
+    fn backoff(m: *const Model, failures: u32) u64 {
+        if (m.base == 0) return 0;
+        var d: u128 = m.base;
+        for (0..@min(failures, 70)) |_| d *= 2;
+        return @intCast(@min(d, m.max));
+    }
+
+    fn nextDue(m: *const Model) ?u64 {
+        var best: ?u64 = null;
+        for (m.k) |s| {
+            if (s.waiting and (best == null or s.due < best.?)) best = s.due;
+        }
+        return best;
+    }
+
+    fn promote(m: *Model, now: u64) u32 {
+        var moved: u32 = 0;
+        while (true) {
+            var pick: ?u8 = null;
+            for (m.k, 0..) |s, i| {
+                if (!s.waiting or s.due > now) continue;
+                if (pick == null or s.due < m.k[pick.?].due) pick = @intCast(i);
+            }
+            const p = pick orelse return moved;
+            m.k[p].waiting = false;
+            m.addSlot(p);
+            moved += 1;
+        }
+    }
+
+    /// Another key already waits for exactly this instant.
+    fn collides(m: *const Model, key: u8, due: u64) bool {
+        for (m.k, 0..) |s, i| {
+            if (i != key and s.waiting and s.due == due) return true;
+        }
+        return false;
+    }
+
+    fn delay(m: *Model, key: u8, due: u64) void {
+        const s = &m.k[key];
+        if (s.waiting) {
+            if (due < s.due) s.due = due;
+            return;
+        }
+        s.waiting = true;
+        s.due = due;
+    }
+};
+
+fn runModel(seed: u64, deepest: *u32) !void {
+    const keys = Model.keys;
+    var prng = std.Random.DefaultPrng.init(0x7a3c_0000 + seed);
+    const rnd = prng.random();
+    const capacity: u32 = if (seed % 2 == 0) 16 else keys;
+    const base: u64 = if (seed % 3 == 0) 0 else 7000;
+    var epoch: usize = 0;
+    while (epoch < 12) : (epoch += 1) {
+        var q = try Q.init(testing.allocator, .{ .capacity = capacity, .base_delay_ns = base, .max_delay_ns = 500_000 });
+        defer q.deinit();
+        var m: Model = .{ .capacity = capacity, .base = base, .max = 500_000 };
+        // Every fourth epoch runs against the end of the clock, where a deadline saturates.
+        var now: u64 = if (epoch % 4 == 3) std.math.maxInt(u64) - 3_000_000 else 0;
+        const steps: usize = 400;
+        for (0..steps) |step| {
+            if (rnd.boolean()) now +|= rnd.uintLessThan(u64, 4_000);
+            if (rnd.uintLessThan(u8, 100) == 0) now +|= 70_000;
+            const key = rnd.uintLessThan(u8, keys);
+            const draw = rnd.uintLessThan(u8, 100);
+            const d: u64 = switch (rnd.uintLessThan(u8, 12)) {
+                0 => 0,
+                1 => std.math.maxInt(u64),
+                2 => 1,
+                else => 1 + rnd.uintLessThan(u64, 60_000),
+            };
+            if (draw < 15) {
+                if (m.shut) {
+                    try q.add(key);
+                } else if (m.full(key)) {
+                    try testing.expectError(error.AtCapacity, q.add(key));
+                } else {
+                    try q.add(key);
+                    m.addSlot(key);
+                }
+            } else if (draw < 37) {
+                if (m.shut) {
+                    try q.addAfter(key, now, d);
+                } else if (d == 0) {
+                    if (m.full(key)) {
+                        try testing.expectError(error.AtCapacity, q.addAfter(key, now, d));
+                    } else {
+                        try q.addAfter(key, now, d);
+                        m.addSlot(key);
+                    }
+                } else if (m.full(key)) {
+                    try testing.expectError(error.AtCapacity, q.addAfter(key, now, d));
+                } else if (!m.collides(key, now +| d)) {
+                    try q.addAfter(key, now, d);
+                    m.delay(key, now +| d);
+                }
+            } else if (draw < 52) {
+                if (m.full(key)) {
+                    try testing.expectError(error.AtCapacity, q.addRateLimited(key, now));
+                } else {
+                    const wait = m.backoff(m.k[key].failures);
+                    const due = now +| wait;
+                    if (m.shut) {
+                        try q.addRateLimited(key, now);
+                        m.k[key].failures +|= 1;
+                    } else if (wait == 0) {
+                        try q.addRateLimited(key, now);
+                        m.k[key].failures +|= 1;
+                        m.addSlot(key);
+                    } else if (!m.collides(key, due)) {
+                        try q.addRateLimited(key, now);
+                        m.k[key].failures +|= 1;
+                        m.delay(key, due);
+                    }
+                }
+            } else if (draw < 72) {
+                if (rnd.uintLessThan(u8, 4) == 0) {
+                    try testing.expectEqual(m.promote(now), q.promoteDue(now));
+                } else {
+                    _ = m.promote(now);
+                }
+                const r = q.get(now);
+                if (m.n == 0) {
+                    try testing.expect(if (m.shut) r == .shutdown else r == .empty);
+                } else {
+                    try testing.expect(r == .item);
+                    try testing.expectEqual(m.order[0], r.item);
+                    const got = m.order[0];
+                    std.mem.copyForwards(u8, m.order[0 .. m.n - 1], m.order[1..m.n]);
+                    m.n -= 1;
+                    m.k[got].queued = false;
+                    m.k[got].processing = true;
+                    m.k[got].dirty = false;
+                }
+            } else if (draw < 86) {
+                q.done(key);
+                const s = &m.k[key];
+                if (s.processing) {
+                    s.processing = false;
+                    if (s.dirty) {
+                        s.queued = true;
+                        m.order[m.n] = key;
+                        m.n += 1;
+                    }
+                }
+            } else if (draw < 98) {
+                q.forget(key);
+                m.k[key].failures = 0;
+            } else if (step > steps / 2 and !m.shut and rnd.uintLessThan(u8, 3) == 0) {
+                q.shutDown();
+                m.shut = true;
+                for (&m.k) |*s| s.waiting = false;
+            }
+            try testing.expectEqual(@as(u32, @intCast(m.n)), q.len());
+            var waiting: u32 = 0;
+            for (m.k, 0..) |s, i| {
+                waiting += @intFromBool(s.waiting);
+                try testing.expectEqual(s.failures, q.numRequeues(@intCast(i)));
+            }
+            try testing.expectEqual(waiting, q.delayed());
+            deepest.* = @max(deepest.*, waiting);
+            try testing.expectEqual(m.nextDue(), q.nextDue());
+            const sleep: ?u64 = if (m.n > 0) 0 else if (m.nextDue()) |nd| nd -| now else null;
+            try testing.expectEqual(sleep, q.sleepFor(now));
+            try testing.expectEqual(m.shut, q.shuttingDown());
+            try testing.expectEqual(m.trackedCount(), q.tracked);
+            q.assertInvariants();
+        }
+    }
+}
+
+test "model: every operation and the clock agree with plain lists (SPEC section 9), 12 seeds" {
+    var deepest: u32 = 0;
+    for (0..12) |seed| try runModel(seed, &deepest);
+    // The generator must keep a real heap (several levels) waiting, or the sifts are not tested.
+    try testing.expect(deepest >= 12);
+}
+
+fn expectedBackoff(base: u64, max: u64, failures: usize) u64 {
+    // client-go: base * 2^failures, at most max, however many failures.
+    const d: u128 = @as(u128, base) << @intCast(@min(failures, 100));
+    return @intCast(@min(d, max));
+}
+
+test "rate limiter: base * 2^failures capped at the maximum, for every failure count up to 70 and for bases that are not powers of two" {
+    const configs = [_]struct { base: u64, max: u64 }{
+        .{ .base = 0, .max = 1000 },
+        .{ .base = 1000, .max = 3_000_000 },
+        .{ .base = 7812, .max = 500_000 }, // 500000 >> 6 == 7812, but 7812 << 6 != 500000
+        .{ .base = 500_000, .max = 500_000 },
+        .{ .base = 1, .max = std.math.maxInt(u64) },
+    };
+    for (configs) |c| {
+        var q = try Q.init(testing.allocator, .{ .capacity = 2, .base_delay_ns = c.base, .max_delay_ns = c.max });
+        defer q.deinit();
+        for (0..70) |n| {
+            try q.addRateLimited(1, 0);
+            const want = expectedBackoff(c.base, c.max, n);
+            try testing.expectEqual(@as(?Instant, if (want == 0) null else want), q.nextDue());
+            try testing.expectEqual(@as(u32, @intCast(n + 1)), q.numRequeues(1));
+            try expectItem(&q, std.math.maxInt(u64), 1);
+            q.done(1);
+        }
+    }
+}
+
+test "keys with the same deadline are handed out in the order they were delayed; an earlier time counts from when it was set, a repeat changes nothing" {
+    {
+        var q = try Q.init(testing.allocator, .{ .capacity = 16 });
+        defer q.deinit();
+        const first = [_]u8{ 7, 3, 9, 1, 5, 2, 8, 4, 6 };
+        for (first) |k| try q.addAfter(k, 0, 10 * ms);
+        // The same instant, reached from another `now`, after all of those.
+        try q.addAfter(11, 5 * ms, 5 * ms);
+        try q.addAfter(10, 0, 10 * ms);
+        for (first ++ [_]u8{ 11, 10 }) |want| {
+            try expectItem(&q, 10 * ms, want);
+            q.done(want);
+        }
+        try expectEmpty(&q, 10 * ms);
+    }
+    {
+        // A repeat with the same or a later time changes nothing, not even the place among equals.
+        var q = try Q.init(testing.allocator, .{ .capacity = 4 });
+        defer q.deinit();
+        try q.addAfter(1, 0, 10 * ms);
+        try q.addAfter(2, 0, 10 * ms);
+        try q.addAfter(1, 0, 10 * ms);
+        try q.addAfter(1, 0, 50 * ms);
+        try expectItem(&q, 10 * ms, 1);
+        try expectItem(&q, 10 * ms, 2);
+    }
+    {
+        // A key moved earlier counts as delayed at that moment: after the key already waiting there.
+        var q = try Q.init(testing.allocator, .{ .capacity = 4 });
+        defer q.deinit();
+        try q.addAfter(3, 0, 30 * ms);
+        try q.addAfter(4, 0, 10 * ms);
+        try q.addAfter(3, 0, 10 * ms);
+        try expectItem(&q, 10 * ms, 4);
+        try expectItem(&q, 10 * ms, 3);
+    }
+}
+
+test "a deadline at the end of the clock saturates instead of overflowing" {
+    var q = try Q.init(testing.allocator, .{ .capacity = 4, .base_delay_ns = 7000, .max_delay_ns = 500_000 });
+    defer q.deinit();
+    const end = std.math.maxInt(u64);
+    try q.addAfter(1, end - 10, 5000);
+    try testing.expectEqual(@as(?Instant, end), q.nextDue());
+    try q.addRateLimited(2, end - 10);
+    try testing.expectEqual(@as(u32, 2), q.delayed());
+    try expectItem(&q, end, 1);
+    try expectItem(&q, end, 2);
+}
+
+fn permute(arr: *[7]u8, k: usize, count: *usize) !void {
+    if (k == arr.len) {
+        count.* += 1;
+        var q = try Q.init(testing.allocator, .{ .capacity = 8 });
+        defer q.deinit();
+        // Deadlines of 1..7 ms, delayed in this order: every shape of the waiting set.
+        for (arr) |key| try q.addAfter(key, 0, @as(u64, key) * ms);
+        try testing.expectEqual(@as(u32, 1), q.promoteDue(1 * ms)); // only the earliest is due
+        try testing.expectEqual(@as(u32, 6), q.promoteDue(100 * ms));
+        for (1..8) |want| {
+            try expectItem(&q, 100 * ms, @intCast(want));
+            q.done(@intCast(want));
+        }
+        try expectEmpty(&q, 100 * ms);
+        return;
+    }
+    for (k..arr.len) |i| {
+        std.mem.swap(u8, &arr[k], &arr[i]);
+        try permute(arr, k + 1, count);
+        std.mem.swap(u8, &arr[k], &arr[i]);
+    }
+}
+
+test "delayed keys leave in deadline order whatever order they were delayed in (all 5040 orders of seven)" {
+    var arr = [_]u8{ 1, 2, 3, 4, 5, 6, 7 };
+    var count: usize = 0;
+    try permute(&arr, 0, &count);
+    try testing.expectEqual(@as(usize, 5040), count);
+}
+
+test "delayed keys leave in deadline order for larger waiting sets, whatever order they were delayed in" {
+    var prng = std.Random.DefaultPrng.init(0x4e6f_1234);
+    const rnd = prng.random();
+    inline for (.{ 15, 31, 60 }) |n| {
+        for (0..400) |_| {
+            var keys: [n]u8 = undefined;
+            for (&keys, 0..) |*k, i| k.* = @intCast(i + 1);
+            rnd.shuffle(u8, &keys);
+            var q = try Q.init(testing.allocator, .{ .capacity = n });
+            defer q.deinit();
+            for (keys) |key| try q.addAfter(key, 0, @as(u64, key) * ms);
+            // Some leave early (the shape then changes under removals), the rest together.
+            const early = rnd.uintLessThan(u8, n / 2);
+            try testing.expectEqual(@as(u32, early), q.promoteDue(@as(u64, early) * ms));
+            try testing.expectEqual(@as(u32, n - early), q.promoteDue(1000 * ms));
+            for (1..n + 1) |want| {
+                try expectItem(&q, 1000 * ms, @intCast(want));
+                q.done(@intCast(want));
+            }
+            q.assertInvariants();
+        }
+    }
+}
