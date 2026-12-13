@@ -465,6 +465,9 @@ consumer needing bignums has the exact text and can parse it itself.
 - **Integers beyond `i64` as numbers** — the text stays a string; a consumer needing bignums parses it (§9).
 - **New `Value` variants for `!!binary` / `!!timestamp`** — the tagged scalar is validated and kept as its text, with
   `yaml.decodeBinary` and `yaml.parseTimestamp` for the contents (§6).
+- **Comment-preserving round trip.** The reference (libyaml) and PyYAML/saphyr discard comments; only the
+  edit-oriented eemeli/yaml, goccy/go-yaml and go-yaml keep them, at the cost of comment tokens through scanner,
+  parser and `Value` plus a style-keeping emitter (weeks).
 - **Vendoring the yaml-test-suite** — it is fetched, so the oracle is never a stale copy (*Verification*).
 
 ## Anchoring
@@ -503,6 +506,4 @@ bare `Parser` and `max_heap_bytes = null`.
 
 ## Roadmap
 
-- **Comment-preserving round trip.** eemeli/yaml, goccy/go-yaml and go-yaml keep comments for edit-in-place tools. Needs
-  comment tokens through scanner, parser and `Value`, plus an emitter: a large change for tools no consumer has. Effort:
-  large. Low priority. Size: weeks (a comment token through scanner, parser, `Value` and a style-keeping emitter).
+None open.

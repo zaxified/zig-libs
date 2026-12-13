@@ -135,7 +135,7 @@ approximation, not a crash).
   SHA-256 pinned in `checksums.txt`); a fresher release means bumping the pin and regenerating. There is nothing to
   point at a tzdata directory, and no version accessor to add.
 - **RFC 9557 `[Zone]` suffix / ZonedDateTime** (R6): a date-time layer, not an offset lookup; not in `tz`.
-- **Windows zone names / mapping** (R12): no consumer.
+- **Windows zone names / mapping** (R12): the mapping is CLDR's `windowsZones.xml`; none of the references in *Scope* (glibc, Python `zoneinfo`, Go `time`, chrono-tz) has it.
 
 ## Verification
 

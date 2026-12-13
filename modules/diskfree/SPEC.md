@@ -307,7 +307,6 @@ Not applicable — no secret material is handled anywhere in this module.
 - Filesystem-type-magic → name mapping. The kernel's magic-number list is
   long, undocumented in one canonical machine-readable place, and grows;
   duplicating it here would drift. `Usage.fs_type_magic` is exposed raw.
-
 - Human/SI size formatting (`df -h`): presentation, the caller's; no sibling module owns it and
   `totalBytes()` etc. are the inputs.
 - Deduplication by device / hiding bind mounts of one filesystem (GNU `df`'s default): policy.
