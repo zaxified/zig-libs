@@ -5209,3 +5209,353 @@ test "a tilted symbol that cannot be read is still reported with the grid of the
     try t.expectEqual(m.size, found.matrix.size);
     try t.expect(!readable(&found.matrix));
 }
+
+// ── delta mutation 2026-12-13: the finders' own edges ───────────────────────
+
+const EdgeScene = struct {
+    var pixels: [1200 * 1200]u8 = undefined;
+    var scratch: [scratchSize(1200, 1200)]u8 = undefined;
+};
+
+/// How many modules of `b` differ from `a` (same size).
+fn gridDiff(a: *const qr.Matrix, b: *const qr.Matrix) u32 {
+    var wrong: u32 = 0;
+    for (0..a.size) |y| for (0..a.size) |x| {
+        if (a.isDark(@intCast(x), @intCast(y)) != b.isDark(@intCast(x), @intCast(y))) wrong += 1;
+    };
+    return wrong;
+}
+
+/// The three finder quads that `sampleByEdges` takes for `c`.
+fn edgeQuads(b: *const Bitmap, c: Corners) ?[3]Quad {
+    const span: f32 = @floatFromInt(c.dimension - 7);
+    const u = [2]f32{ (c.tr.x - c.tl.x) / span, (c.tr.y - c.tl.y) / span };
+    const v = [2]f32{ (c.bl.x - c.tl.x) / span, (c.bl.y - c.tl.y) / span };
+    var quads: [3]Quad = undefined;
+    for (&quads, [_]Finder{ c.tl, c.tr, c.bl }) |*q, f| q.* = finderQuad(b, .{ f.x, f.y }, u, v) orelse return null;
+    return quads;
+}
+
+/// Concentric squares round (`cx`, `cy`): dark to half-width `r3`, light inside `r2`, dark inside `r1` (pixels).
+fn paintRings(b: *Bitmap, cx: f32, cy: f32, r1: f32, r2: f32, r3: f32) void {
+    for (0..b.height) |y| for (0..b.width) |x| {
+        const d = @max(@abs(@as(f32, @floatFromInt(x)) + 0.5 - cx), @abs(@as(f32, @floatFromInt(y)) + 0.5 - cy));
+        b.set(@intCast(x), @intCast(y), (d < r3 and d >= r2) or d < r1);
+    };
+}
+
+test "delta mutation 2026-12-13: scanAll gives the painted grid of a 45 degree symbol, module for module" {
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "STEEP", .{ .ecc = .quartile, .version = 6 });
+    var side: u32 = 0;
+    const img = renderProjective(&m, 5, 45, true, &EdgeScene.pixels, &side);
+    var found: [4]Found = undefined;
+    const got = try scanAll(img, &EdgeScene.scratch, &found, .{});
+    try t.expectEqual(@as(usize, 1), got.found.len);
+    try t.expectEqual(m.size, got.found[0].matrix.size);
+    try t.expectEqual(@as(u32, 0), gridDiff(&m, &got.found[0].matrix));
+}
+
+test "delta mutation 2026-12-13: scanAny keeps a tilted symbol read through its edges over an inverted one beside it" {
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "TILTED ONE", .{ .ecc = .quartile, .version = 6 });
+    var side: u32 = 0;
+    const tilted = renderProjective(&m, 5, 45, true, &EdgeScene.pixels, &side);
+    var other: qr.Matrix = undefined;
+    try qr.encode(&other, "INVERTED", .{ .ecc = .quartile, .version = 3 });
+    var small: [160 * 160]u8 = undefined;
+    const up = render(&other, 4, &small);
+    const w = side + up.width;
+    var comb: [520 * 370]u8 = undefined;
+    @memset(comb[0 .. w * side], 255);
+    for (0..side) |y| @memcpy(comb[y * w ..][0..side], EdgeScene.pixels[y * side ..][0..side]);
+    for (0..up.height) |y| for (0..up.width) |x| {
+        comb[y * w + side + x] = 255 - small[y * up.width + x];
+    };
+    var scratch: [scratchSize(520, 370)]u8 = undefined;
+    const img: Image = .{ .luma = comb[0 .. w * side], .width = w, .height = side, .stride = w };
+    _ = tilted;
+    const got = try scanAny(img, &scratch, .{});
+    try t.expect(got.transform == .none);
+    try t.expectEqual(m.size, got.found.matrix.size);
+    var out: [64]u8 = undefined;
+    var gm = got.found.matrix;
+    try t.expectEqualStrings("TILTED ONE", try qr.decode(&gm, &out));
+}
+
+test "delta mutation 2026-12-13: scanByEdges looks at the eight squarest triples and not at a ninth" {
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "RANKED", .{ .ecc = .quartile, .version = 6 });
+    var side: u32 = 0;
+    const img = renderProjective(&m, 5, 45, true, &EdgeScene.pixels, &side);
+    var ws = Workspace.carve(img, &EdgeScene.scratch);
+    binarize(img, &ws.bits, ws.means);
+    var finders: [max_candidates]Finder = undefined;
+    const located = locateFinders(&ws.bits, &finders, true, ws.runs);
+    try t.expectEqual(@as(usize, 3), located.len);
+    const real = [3]Finder{ located[0], located[1], located[2] };
+    const ref = tripleScore(real).?;
+
+    // Decoys: the fourth corner that would make a perfect square with each pair of finders.
+    var cand: [12]Finder = undefined;
+    var nc: usize = 0;
+    for ([_][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 } }) |pair| for ([_][2]usize{ pair, .{ pair[1], pair[0] } }) |ab| {
+        const a = real[ab[0]];
+        const b = real[ab[1]];
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        for ([_]f32{ 1, -1 }) |sgn| {
+            cand[nc] = a;
+            cand[nc].x = a.x - sgn * dy;
+            cand[nc].y = a.y + sgn * dx;
+            nc += 1;
+        }
+    };
+    const ranked = struct {
+        fn better(list: []const Finder, ref_score: f32) usize {
+            var n: usize = 0;
+            for (0..list.len) |i| for (i + 1..list.len) |j| for (j + 1..list.len) |k| {
+                const s = tripleScore(.{ list[i], list[j], list[k] }) orelse continue;
+                if (s < ref_score) n += 1;
+            };
+            return n;
+        }
+    };
+    for ([_]usize{ 7, 8 }) |target| {
+        var list: [max_candidates]Finder = undefined;
+        @memcpy(list[0..3], &real);
+        var n: usize = 3;
+        for (cand[0..nc]) |d| {
+            list[n] = d;
+            if (ranked.better(list[0 .. n + 1], ref) <= target) n += 1;
+        }
+        // the premise: exactly `target` triples are squarer than the real one
+        try t.expectEqual(target, ranked.better(list[0..n], ref));
+        var corners: Corners = undefined;
+        const got = scanByEdges(&ws.bits, list[0..n], &corners);
+        if (target == max_edge_triples - 1) {
+            try t.expectEqual(m.size, (got orelse return error.EighthTripleNotTried).matrix.size);
+        } else {
+            try t.expect(got == null); // the real one is the ninth
+        }
+    }
+}
+
+test "delta mutation 2026-12-13: fitLine needs three points and keeps working with exactly three" {
+    const t = std.testing;
+    var three = [_][2]f32{ .{ 0, 1 }, .{ 4, 1 }, .{ 9, 1 } };
+    const l3 = fitLine(&three, 1) orelse return error.NoLine;
+    try t.expectApproxEqAbs(@as(f64, 1), @abs(l3.ny), 1e-9);
+    try t.expectApproxEqAbs(@as(f64, 1), @abs(l3.d), 1e-9);
+    // two points 4 off the line either side at the mean x leave the line where it is; both are dropped, three remain
+    const c = 13.0 / 3.0;
+    var five = [_][2]f32{ .{ 0, 1 }, .{ 4, 1 }, .{ 9, 1 }, .{ c, 5 }, .{ c, -3 } };
+    const l5 = fitLine(&five, 1) orelse return error.NoLine;
+    try t.expectApproxEqAbs(@as(f64, 1), @abs(l5.ny), 1e-6);
+    try t.expectApproxEqAbs(@as(f64, 1), @abs(l5.d), 1e-6);
+}
+
+test "delta mutation 2026-12-13: intersect on the edge of its parallel guard, and for sides that both lean" {
+    const t = std.testing;
+    const vertical: Line = .{ .nx = 1, .ny = 0, .d = 4 };
+    // sin of the angle between the normals is exactly 0.2: still a corner; below it, none
+    const at_limit = intersect(vertical, .{ .nx = 0, .ny = 0.2, .d = 0.6 }) orelse return error.NoCorner;
+    try t.expectApproxEqAbs(@as(f32, 4), at_limit[0], 1e-5);
+    try t.expectApproxEqAbs(@as(f32, 3), at_limit[1], 1e-5);
+    try t.expect(intersect(vertical, .{ .nx = 0, .ny = 0.1999, .d = 0.6 }) == null);
+    try t.expect(intersect(vertical, .{ .nx = 0, .ny = 0.3, .d = 0.9 }) != null);
+    // 0.6x + 0.8y = 5 and -0.8x + 0.6y = 1 cross at (2.2, 4.6)
+    const p = intersect(.{ .nx = 0.6, .ny = 0.8, .d = 5 }, .{ .nx = -0.8, .ny = 0.6, .d = 1 }) orelse return error.NoCorner;
+    try t.expectApproxEqAbs(@as(f32, 2.2), p[0], 1e-5);
+    try t.expectApproxEqAbs(@as(f32, 4.6), p[1], 1e-5);
+}
+
+test "delta mutation 2026-12-13: walkRun counts modules to the first pixel of the other colour, and the limit is inclusive" {
+    const t = std.testing;
+    var mem: [24 * 12 / 8 + 1]u8 = undefined;
+    @memset(&mem, 0);
+    var b: Bitmap = .{ .bits = &mem, .width = 24, .height = 12 };
+    for (0..8) |x| b.set(@intCast(x), 5, true); // dark for x = 0..7, light from x = 8
+    // a module is 4 px: the step is a sixteenth of one, the run 8 px = 2 modules, the light pixel met exactly at t = 2
+    const run = walkRun(&b, .{ 0, 5.5 }, .{ 4, 0 }, true, 2.0) orelse return error.NoRun;
+    try t.expectApproxEqAbs(@as(f32, 2.0 - 1.0 / 32.0), run, 1e-6);
+    try t.expect(walkRun(&b, .{ 0, 5.5 }, .{ 4, 0 }, true, 1.9) == null); // still dark at the limit
+    // starting on the other colour is a run of nothing, not of a negative length
+    try t.expectEqual(@as(?f32, 0), walkRun(&b, .{ 10.5, 5.5 }, .{ 4, 0 }, true, 2.0));
+}
+
+test "delta mutation 2026-12-13: finderQuad takes dark 1.5, light 1, dark 1 and nothing else" {
+    const t = std.testing;
+    const side = 200;
+    var mem: [side * side / 8]u8 = undefined;
+    var b: Bitmap = .{ .bits = &mem, .width = side, .height = side };
+    const u = [2]f32{ 10, 0 };
+    const v = [2]f32{ 0, 10 };
+    // the pattern itself, 10 px a module: corners at 100 -+ 35
+    paintRings(&b, 100, 100, 15, 25, 35);
+    const q = finderQuad(&b, .{ 100, 100 }, u, v) orelse return error.NoQuad;
+    for (q, Quad{ .{ 65, 65 }, .{ 135, 65 }, .{ 135, 135 }, .{ 65, 135 } }) |got, w| for (0..2) |a| try t.expectApproxEqAbs(w[a], got[a], 0.6);
+    // a centre block three modules wide, a light gap three modules wide, a border 2.6 modules thick
+    paintRings(&b, 100, 100, 30, 40, 50);
+    try t.expect(finderQuad(&b, .{ 100, 100 }, u, v) == null);
+    paintRings(&b, 100, 100, 15, 45, 55);
+    try t.expect(finderQuad(&b, .{ 100, 100 }, u, v) == null);
+    paintRings(&b, 100, 100, 15, 25, 51);
+    try t.expect(finderQuad(&b, .{ 100, 100 }, u, v) == null);
+}
+
+test "delta mutation 2026-12-13: finderQuad does not follow dark that runs on past the border beside the walks" {
+    const t = std.testing;
+    const side = 200;
+    var mem: [side * side / 8]u8 = undefined;
+    var b: Bitmap = .{ .bits = &mem, .width = side, .height = side };
+    paintRings(&b, 100, 100, 15, 25, 35);
+    // a dark block on top of the border, one and a half modules high, over the walks right of the centre column
+    for (50..65) |y| for (105..130) |x| b.set(@intCast(x), @intCast(y), true);
+    const q = finderQuad(&b, .{ 100, 100 }, .{ 10, 0 }, .{ 0, 10 }) orelse return error.NoQuad;
+    for (q, Quad{ .{ 65, 65 }, .{ 135, 65 }, .{ 135, 135 }, .{ 65, 135 } }) |got, w| for (0..2) |a| try t.expectApproxEqAbs(w[a], got[a], 0.6);
+}
+
+test "delta mutation 2026-12-13: a finder whose right border is lost at nine of eleven walks is refused" {
+    const t = std.testing;
+    const side = 200;
+    var mem: [side * side / 8]u8 = undefined;
+    var b: Bitmap = .{ .bits = &mem, .width = side, .height = side };
+    paintRings(&b, 100, 100, 15, 25, 35);
+    // the walks to the right start at x = 130 and 5 px apart in y; light specks on nine of them
+    for ([_]usize{ 75, 80, 85, 90, 95, 110, 115, 120, 125 }) |y| for (y - 3..y + 3) |yy| for (126..134) |x| b.set(@intCast(x), @intCast(yy), false);
+    try t.expect(finderQuad(&b, .{ 100, 100 }, .{ 10, 0 }, .{ 0, 10 }) == null);
+}
+
+test "delta mutation 2026-12-13: refineProjective uses patterns within a module and a half of the map, and only those" {
+    const t = std.testing;
+    for ([_]u6{ 3, 13 }) |version| {
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, "REFINE", .{ .ecc = .quartile, .version = version });
+        var side: u32 = 0;
+        const img = renderProjective(&m, 5, 30, true, &EdgeScene.pixels, &side);
+        var ws = Workspace.carve(img, &EdgeScene.scratch);
+        binarize(img, &ws.bits, ws.means);
+        var finders: [max_candidates]Finder = undefined;
+        var c = orient(locateFinders(&ws.bits, &finders, true, ws.runs)) orelse return error.NoCorners;
+        c.dimension = m.size;
+        const quads = edgeQuads(&ws.bits, c) orelse return error.NoQuads;
+        var marks: [max_edge_landmarks]Landmark = undefined;
+        cornerLandmarks(&quads, c.dimension, &marks);
+        for ([_]f32{ 1.0, 3.0 }) |shift| {
+            // version 13 has patterns enough that a stray one can match three modules off
+            if (shift == 3.0 and version != 3) continue;
+            // a map that is wrong by `shift` modules along x
+            var wrong = marks;
+            for (wrong[0..12]) |*l| l.mx += shift;
+            const bad = fitProjective(wrong[0..12]) orelse return error.NoFit;
+            var buf = marks;
+            const got = refineProjective(&ws.bits, c, bad, &buf);
+            if (shift == 1.0) {
+                const s = try sample(&ws.bits, c, got);
+                try t.expectEqual(@as(u32, 0), gridDiff(&m, &s.matrix));
+            } else {
+                // out of reach: no pattern is taken, the map comes back as it was
+                for ([_][2]f32{ .{ 3, 3 }, .{ 20, 9 } }) |at| {
+                    const a = bad.at(at[0], at[1]);
+                    const g = got.at(at[0], at[1]);
+                    try t.expectEqual(a[0], g[0]);
+                    try t.expectEqual(a[1], g[1]);
+                }
+            }
+        }
+    }
+}
+
+test "delta mutation 2026-12-13: a missing alignment pattern is left out of the fit, not entered at the origin" {
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "BLANK", .{ .ecc = .quartile, .version = 13 });
+    var side: u32 = 0;
+    const img = renderProjective(&m, 5, 30, true, &EdgeScene.pixels, &side);
+    var ws = Workspace.carve(img, &EdgeScene.scratch);
+    binarize(img, &ws.bits, ws.means);
+    var finders: [max_candidates]Finder = undefined;
+    var c = orient(locateFinders(&ws.bits, &finders, true, ws.runs)) orelse return error.NoCorners;
+    c.dimension = m.size;
+    const quads = edgeQuads(&ws.bits, c) orelse return error.NoQuads;
+    var marks: [max_edge_landmarks]Landmark = undefined;
+    cornerLandmarks(&quads, c.dimension, &marks);
+    const map = fitProjective(marks[0..12]) orelse return error.NoFit;
+    // white out the pattern centred on module (34, 34), and a little round it
+    const at = map.at(34, 34);
+    for (0..ws.bits.height) |y| for (0..ws.bits.width) |x| {
+        if (@abs(@as(f32, @floatFromInt(x)) - at[0]) < 16 and @abs(@as(f32, @floatFromInt(y)) - at[1]) < 16) ws.bits.set(@intCast(x), @intCast(y), false);
+    };
+    const got = refineProjective(&ws.bits, c, map, &marks);
+    const s = try sample(&ws.bits, c, got);
+    try t.expect(readable(&s.matrix));
+}
+
+test "delta mutation 2026-12-13: a version 40 symbol tilted 45 degrees reads, its size being the largest one tried" {
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "BIGGEST", .{ .ecc = .low, .version = 40 });
+    var side: u32 = 0;
+    const img = renderProjective(&m, 4, 45, false, &EdgeScene.pixels, &side);
+    const found = try scan(img, &EdgeScene.scratch);
+    try t.expectEqual(m.size, found.matrix.size);
+    try t.expect(readable(&found.matrix));
+}
+
+test "delta mutation 2026-12-13: scanAll reads the painted grid past 45 degrees, not an affine one from lopsided finders" {
+    const t = std.testing;
+    // 45 to 55 degrees: the three finder centres no longer make a square; the grid sampled from them
+    // alone reads (error correction hides its mistakes) but is not the symbol that was painted.
+    for ([_]struct { u6, f32, bool }{ .{ 9, 55, false }, .{ 25, 55, false }, .{ 29, 45, true } }) |case| {
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, "SWEEP", .{ .ecc = .low, .version = case[0] });
+        var side: u32 = 0;
+        const img = renderProjective(&m, 4, case[1], case[2], &EdgeScene.pixels, &side);
+        errdefer std.debug.print("version {d} at {d} degrees, vertical={}\n", .{ case[0], case[1], case[2] });
+        var found: [4]Found = undefined;
+        const got = try scanAll(img, &EdgeScene.scratch, &found, .{});
+        try t.expectEqual(@as(usize, 1), got.found.len);
+        try t.expectEqual(m.size, got.found[0].matrix.size);
+        try t.expectEqual(@as(u32, 0), gridDiff(&m, &got.found[0].matrix));
+    }
+}
+
+test "delta mutation 2026-12-13: the edge path takes ringed finders only; a tilted symbol with broken rings is not read through it" {
+    // Documented in `scanBits`: the edges are tried on the strict pass's finders, whose rings are whole.
+    // Light discs on every finder's ring (two on the top side, two on the bottom) break the ring of
+    // two of the three; the relaxed pass still sees them and is not given the edge path.
+    const t = std.testing;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "NOTCH", .{ .ecc = .quartile, .version = 6 });
+    var side: u32 = 0;
+    const img = renderProjective(&m, 6, 45, true, &EdgeScene.pixels, &side);
+    var ws = Workspace.carve(img, &EdgeScene.scratch);
+    binarize(img, &ws.bits, ws.means);
+    var finders: [max_candidates]Finder = undefined;
+    const located = locateFinders(&ws.bits, &finders, true, ws.runs);
+    try t.expectEqual(@as(usize, 3), located.len);
+    var corners: Corners = undefined;
+    _ = scanByEdges(&ws.bits, located, &corners) orelse return error.NotRead; // the premise: intact, it reads
+    const span: f32 = @floatFromInt(m.size - 7);
+    const u = [2]f32{ (corners.tr.x - corners.tl.x) / span, (corners.tr.y - corners.tl.y) / span };
+    const v = [2]f32{ (corners.bl.x - corners.tl.x) / span, (corners.bl.y - corners.tl.y) / span };
+    for ([_]Finder{ corners.tl, corners.tr, corners.bl }) |f| for ([_][2]f32{ .{ -1.75, -3 }, .{ 1.75, -3 }, .{ -1.75, 3 }, .{ 1.75, 3 } }) |d| {
+        const px = f.x + d[0] * u[0] + d[1] * v[0];
+        const py = f.y + d[0] * u[1] + d[1] * v[1];
+        for (0..side) |y| for (0..side) |x| {
+            const dx = @as(f32, @floatFromInt(x)) + 0.5 - px;
+            const dy = @as(f32, @floatFromInt(y)) + 0.5 - py;
+            if (dx * dx + dy * dy < 9) EdgeScene.pixels[y * side + x] = 255;
+        };
+    };
+    ws = Workspace.carve(img, &EdgeScene.scratch);
+    binarize(img, &ws.bits, ws.means);
+    var strict: [max_candidates]Finder = undefined;
+    try t.expect(locateFinders(&ws.bits, &strict, true, ws.runs).len < 3); // the premise: the rings are broken
+    var all: [4]Found = undefined;
+    try t.expectError(Error.NotFound, scanAll(img, &EdgeScene.scratch, &all, .{}));
+}
