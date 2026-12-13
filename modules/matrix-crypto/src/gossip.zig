@@ -31,6 +31,12 @@ const DeviceRecord = identity.DeviceRecord;
 /// Requests of one device, and of all, that are kept until they can be answered.
 pub const max_waiting_per_device = 64;
 pub const max_waiting = 512;
+/// Room keys we ask for at one time, in one room and in all. A member of a room can
+/// write events with sessions that do not exist, and nobody ever answers for those.
+pub const max_asked_per_room = 64;
+pub const max_asked = 512;
+/// The oldest question that is older than this gives way to a new one.
+pub const min_asked_ms = 60 * 60 * 1000;
 const max_request_id_length = 255;
 const max_name_length = 255;
 /// Of a secret given to `Machine.setSecret`, or sent to us.
@@ -95,6 +101,7 @@ const Out = struct {
     id: []const u8,
     /// Of a room key: the message it has to open.
     index: u32,
+    asked_ms: i64,
 };
 
 /// What another device asked for: `gossip["in", device, request id]`.
@@ -112,16 +119,52 @@ const In = struct {
 
 // ---- what we ask for ----
 
+pub const AskError = txn.Error || error{
+    /// `max_asked_per_room` or `max_asked` keys are asked for, the oldest for less than `min_asked_ms`.
+    TooManyRequests,
+};
+
+/// Ask our other devices for a room key that opens the message `index`.
+pub fn askForKey(t: *Txn, io: std.Io, now_ms: i64, room: []const u8, session_id: []const u8, index: u32, again: bool) AskError!void {
+    const what: What = .{ .room_key = .{ .room = room, .session_id = session_id } };
+    if (try t.getBytes(.gossip, try what.key(t)) == null) {
+        const asked = try t.scan(.gossip, try t.key(&.{"key"}));
+        const here = try t.scan(.gossip, try t.key(&.{ "key", room }));
+        for ([_][]const store.Store.Entry{ here, asked }, [_]usize{ max_asked_per_room, max_asked }) |list, max| {
+            if (list.len < max) continue;
+            try giveWay(t, io, now_ms, list);
+            break; // what went was one of all
+        }
+    }
+    return ask(t, io, now_ms, what, index, again);
+}
+
+/// Take the oldest of the questions `list` back.
+fn giveWay(t: *Txn, io: std.Io, now_ms: i64, list: []const store.Store.Entry) AskError!void {
+    var oldest: usize = undefined;
+    var since: i64 = std.math.maxInt(i64);
+    for (list, 0..) |e, i| {
+        const r = try record.decode(Out, t.arena(), e.value);
+        // From the future: the clock was set back, and nothing is known of its age.
+        const asked_ms = if (r.asked_ms > now_ms) std.math.minInt(i64) else r.asked_ms;
+        if (asked_ms < since) oldest, since = .{ i, asked_ms };
+    }
+    if (now_ms -| since < min_asked_ms) return error.TooManyRequests;
+    const key = list[oldest].key;
+    try stopAsking(t, io, .{ .room_key = .{ .room = try store.part(key, 1), .session_id = try store.part(key, 2) } });
+}
+
 /// Ask our other devices. If they were asked already: nothing, or with `again` the
 /// old request is taken back and a new one made.
-pub fn ask(t: *Txn, io: std.Io, what: What, index: u32, again: bool) txn.Error!void {
+fn ask(t: *Txn, io: std.Io, now_ms: i64, what: What, index: u32, again: bool) txn.Error!void {
     const a = t.arena();
     const key = try what.key(t);
-    var new: Out = .{ .id = undefined, .index = index };
+    var new: Out = .{ .id = undefined, .index = index, .asked_ms = now_ms };
     if (try t.get(Out, .gossip, key)) |old| {
         new.index = @min(index, old.index);
         if (!again) {
             new.id = old.id;
+            new.asked_ms = old.asked_ms;
             if (new.index != old.index) try t.put(.gossip, key, new);
             return;
         }
@@ -177,7 +220,7 @@ pub fn arrived(t: *Txn, io: std.Io, info: *const room_key.Info) txn.Error!void {
 fn fromOurs(t: *Txn, m: *const olm_channel.Content) txn.Error!bool {
     // Only a device the server lists now: one that logged out has no say.
     if (m.device) |*d| if (d.key.len != 0) return mayShare(t, &d.record);
-    try todo.mark(t, .dirty, t.m.user_id, false);
+    try todo.remind(t, .dirty, t.m.user_id);
     return false;
 }
 
@@ -245,9 +288,9 @@ fn crossSigningSeed(k: *cross_signing.PrivateKeys, name: []const u8) ?*?[32]u8 {
 }
 
 /// Ask for the private cross-signing keys and the backup key, as far as they are missing.
-pub fn askMissing(t: *Txn, io: std.Io, again: bool) txn.Error!void {
+pub fn askMissing(t: *Txn, io: std.Io, now_ms: i64, again: bool) txn.Error!void {
     for (cross_signing_secrets ++ [_][]const u8{backup_secret}) |name|
-        if (try secret(t, name) == null) try ask(t, io, .{ .secret = name }, 0, again);
+        if (try secret(t, name) == null) try ask(t, io, now_ms, .{ .secret = name }, 0, again);
 }
 
 /// The text `m.secret.send` carries.
@@ -277,6 +320,44 @@ pub fn setSecret(t: *Txn, io: std.Io, name: []const u8, value: ?[]const u8) SetS
 
 // ---- what others ask for ----
 
+/// How many requests wait, counted once in a step.
+pub const Waiting = struct {
+    all: usize = 0,
+    by_device: std.array_hash_map.String(usize) = .empty,
+
+    fn of(t: *Txn) txn.Error!*Waiting {
+        if (t.waiting_requests) |*w| return w;
+        var w: Waiting = .{};
+        for (try t.scan(.gossip, try t.key(&.{"in"}))) |e| try w.add(t, try store.part(e.key, 1));
+        t.waiting_requests = w;
+        return &t.waiting_requests.?;
+    }
+
+    fn add(w: *Waiting, t: *Txn, device: []const u8) Allocator.Error!void {
+        const kept = t.kept.allocator();
+        if (!w.by_device.contains(device)) try w.by_device.put(kept, try kept.dupe(u8, device), 0);
+        w.by_device.getPtr(device).?.* += 1;
+        w.all += 1;
+    }
+};
+
+/// False if too many wait.
+fn keepWaiting(t: *Txn, key: []const u8, device: []const u8, r: In) txn.Error!bool {
+    const w = try Waiting.of(t);
+    if (w.all >= max_waiting or (w.by_device.get(device) orelse 0) >= max_waiting_per_device) return false;
+    try w.add(t, device);
+    try t.put(.gossip, key, r);
+    return true;
+}
+
+fn stopWaiting(t: *Txn, key: []const u8, device: []const u8) txn.Error!void {
+    try t.delete(.gossip, key);
+    if (t.waiting_requests) |*w| {
+        w.all -= 1;
+        w.by_device.getPtr(device).?.* -= 1;
+    }
+}
+
 /// `m.room_key_request` or `m.secret.request`, which are not encrypted: who sent it
 /// is the server's word. It decides nothing, because the answer is
 /// encrypted for a device we know ourselves. Null: not a request of another device of ours.
@@ -291,7 +372,7 @@ pub fn requested(t: *Txn, arena: Allocator, io: std.Io, sender: []const u8, even
     const key = try t.key(&.{ "in", device, id });
     const known = try t.getBytes(.gossip, key) != null;
     if (std.mem.eql(u8, action, "request_cancellation")) {
-        if (known) try t.delete(.gossip, key);
+        if (known) try stopWaiting(t, key, device);
         return null;
     }
     if (!std.mem.eql(u8, action, "request")) return null;
@@ -310,9 +391,8 @@ pub fn requested(t: *Txn, arena: Allocator, io: std.Io, sender: []const u8, even
     const what = wanted.what();
     var answer = try serve(t, io, device, id, what);
     if (answer == .waiting or answer == .unverified_device) {
-        if (!known and ((try t.scan(.gossip, try t.key(&.{ "in", device }))).len >= max_waiting_per_device or
-            (try t.scan(.gossip, try t.key(&.{"in"}))).len >= max_waiting)) answer = .too_many else try t.put(.gossip, key, wanted);
-    } else if (known) try t.delete(.gossip, key);
+        if (known) try t.put(.gossip, key, wanted) else if (!try keepWaiting(t, key, device, wanted)) answer = .too_many;
+    } else if (known) try stopWaiting(t, key, device);
     return .{ .device = try arena.dupe(u8, device), .what = try what.clone(arena), .answer = answer };
 }
 
@@ -326,7 +406,7 @@ pub fn serveWaiting(t: *Txn, io: std.Io, listed: bool) txn.Error!void {
         if (gone or switch (try serve(t, io, device, try store.part(e.key, 2), r.what())) {
             .waiting, .unverified_device => false,
             else => true,
-        }) try t.delete(.gossip, e.key);
+        }) try stopWaiting(t, e.key, device);
     }
 }
 
@@ -339,7 +419,7 @@ fn serve(t: *Txn, io: std.Io, name: []const u8, id: []const u8, what: What) txn.
     const key = try t.key(&.{ t.m.user_id, name });
     const r = try t.get(DeviceRecord, .devices, key) orelse {
         // Not an answer that is on its way: it may be older than the device.
-        try todo.mark(t, .dirty, t.m.user_id, false);
+        try todo.remind(t, .dirty, t.m.user_id);
         return .waiting;
     };
     if (r.trust == .blacklisted) return .blacklisted;

@@ -95,8 +95,8 @@ const Template = struct {
             try p.other.event("$2", try p.other.text(room, "genuine")),
         });
         _ = try w.m.decrypt(a, room, rooms[1], .{});
-        try w.m.requestRoomKey(io, room, rooms[0], false);
-        try w.m.requestMissingSecrets(io, false);
+        try w.m.requestRoomKey(io, t0, room, rooms[0], false);
+        try w.m.requestMissingSecrets(io, t0, false);
         try w.pumpAll();
         var sealed: std.ArrayList(Sealed) = .empty;
         const asked = try w.server.take(alice.user, "SECOND");
@@ -336,7 +336,7 @@ const Run = struct {
         if (r.start.rooms.len == 0) return r.user(src);
         const event = try perhaps(src, r.a, r.start.rooms[src.index(r.start.rooms.len)]);
         if (src.index(4) == 0) {
-            return r.m.requestRoomKey(r.fixed.io(), room, event, src.value(bool)) catch |err| allowed(err);
+            return r.m.requestRoomKey(r.fixed.io(), r.now_ms, room, event, src.value(bool)) catch |err| allowed(err);
         }
         const before = r.m.generation;
         const d = r.m.decrypt(r.a, room, event, .{}) catch |err| {

@@ -42,7 +42,7 @@ pub const max_per_user = 8;
 pub const max_with_others = 32;
 const max_id_length = 255;
 const max_code_length = 255;
-const max_start_length = 16 * 1024;
+const max_start_length = 4 * 1024;
 /// Devices in one request.
 const max_per_request = 250;
 
@@ -117,6 +117,10 @@ pub const Verification = struct {
         pub const User = enum {
             /// The other device said nothing of its user's identity.
             not_vouched,
+            /// It vouched for another identity than the one known here, or none is known
+            /// here. The device is verified, so this is its word: the server may show a
+            /// false identity. Warn our user. (Or the identity was changed a moment ago.)
+            other_identity,
             /// The identity is right, but we have no private key to sign it with, or ours is not verified.
             not_signed,
             /// Signed: `Identity.verified` when the server shows it.
@@ -180,9 +184,9 @@ pub const Record = struct {
     const Ephemeral = struct { secret: [32]u8, public: [32]u8 };
     const Shared = struct { prk: [32]u8, ours: [32]u8, theirs: [32]u8 };
     /// Their message authentication codes were right for these.
-    const Vouched = struct { device: bool, master: bool };
+    const Vouched = struct { device: bool, master: bool, other_master: bool };
     const Verified = struct { device: bool = false, user: UserTag = .not_vouched };
-    const UserTag = enum(u8) { not_vouched, not_signed, signed, verified };
+    const UserTag = enum(u8) { not_vouched, not_signed, signed, verified, other_identity };
 };
 
 /// The keys the verification is about, as they were when it began. What is
@@ -231,6 +235,29 @@ const Flow = struct {
 
     fn save(f: *const Flow) Allocator.Error!void {
         try f.t.put(.verifications, try f.key(), f.r);
+        const known = if (f.t.verifications) |*l| l else return;
+        for (known.items) |*h| if (h.is(f.user, f.id)) {
+            h.stage = f.r.stage;
+            h.until_ms = f.r.until_ms;
+            return;
+        };
+        try known.append(f.t.kept.allocator(), try Head.of(f.user, f.id, &f.r).keep(f.t));
+    }
+
+    /// Its time is over. Further away than it can be: the clock was set back.
+    fn late(f: *const Flow) bool {
+        return Head.of(f.user, f.id, &f.r).late(f.now_ms);
+    }
+
+    /// End it, because it is `late`. False: nothing is left of it.
+    fn expired(f: *Flow) txn.Error!bool {
+        // The others may be at it: a question nobody answered just goes away.
+        if (f.r.stage.over() or f.r.stage == .asked) {
+            try forget(f.t, f.user, f.id);
+            return false;
+        }
+        try f.cancel(code.timeout);
+        return true;
     }
 
     fn own(f: *const Flow) bool {
@@ -522,7 +549,12 @@ const Flow = struct {
             error.MismatchedMac, error.AmbiguousKeyId, error.NoKnownKey => f.cancel(code.key_mismatch),
             error.LengthMismatch => unreachable,
         };
-        f.r.vouched = .{ .device = good[0], .master = good.len > 1 and good[1] };
+        f.r.vouched = .{ .device = good[0], .master = good.len > 1 and good[1], .other_master = false };
+        // The names are under a MAC of their own, so they are what the other device wrote.
+        if (!f.r.vouched.?.master) for (json.get(content, "mac").?.object.keys()) |id| {
+            const at = std.mem.cutPrefix(u8, id, "ed25519:") orelse continue;
+            if (!std.mem.eql(u8, at, f.device()) and matrix_json.signing.decodeBase64(32, at) != null) f.r.vouched.?.other_master = true;
+        };
         if (f.r.stage == .confirmed) return f.finish();
         try f.save();
     }
@@ -552,7 +584,7 @@ const Flow = struct {
         if (!try f.unchanged()) return f.cancel(code.key_mismatch);
         const keys = f.r.keys.?;
         const vouched = f.r.vouched.?;
-        var out: Record.Verified = .{ .device = vouched.device };
+        var out: Record.Verified = .{ .device = vouched.device, .user = if (vouched.other_master) .other_identity else .not_vouched };
         if (vouched.master) out.user = f.verifyUser(&keys.master.?) catch |err| switch (err) {
             error.UnknownUser, error.UnknownDevice, error.KeyChanged, error.DeviceNamedLikeKey => return f.cancel(code.key_mismatch),
             error.MissingPrivateKey, error.OwnIdentityNotVerified => .not_signed,
@@ -582,7 +614,7 @@ const Flow = struct {
         }
         if (!(try users.ownIdentity(f.t)).?.own_verified) try cross_signing.verifyUser(f.t, f.io, f.user, master);
         // That device gives them away now; it may have refused before.
-        try gossip.askMissing(f.t, f.io, true);
+        try gossip.askMissing(f.t, f.io, f.now_ms, true);
         return .verified;
     }
 
@@ -651,6 +683,47 @@ fn offersSas(start: Value) bool {
 
 // ---- in the store ----
 
+/// What counting and choosing needs of a verification.
+pub const Head = struct {
+    user: []const u8,
+    id: []const u8,
+    /// The one that asked, if the other side did.
+    asked_by: ?[]const u8,
+    stage: Stage,
+    until_ms: i64,
+
+    fn of(user: []const u8, id: []const u8, r: *const Record) Head {
+        return .{ .user = user, .id = id, .asked_by = if (r.we_asked) null else r.devices[0], .stage = r.stage, .until_ms = r.until_ms };
+    }
+
+    /// A copy that stays as long as the step.
+    fn keep(h: Head, t: *Txn) Allocator.Error!Head {
+        const kept = t.kept.allocator();
+        var out = h;
+        out.user = try kept.dupe(u8, h.user);
+        out.id = try kept.dupe(u8, h.id);
+        if (h.asked_by) |d| out.asked_by = try kept.dupe(u8, d);
+        return out;
+    }
+
+    fn is(h: *const Head, user: []const u8, id: []const u8) bool {
+        return std.mem.eql(u8, h.user, user) and std.mem.eql(u8, h.id, id);
+    }
+
+    fn late(h: Head, now_ms: i64) bool {
+        return now_ms >= h.until_ms or h.until_ms -| now_ms > lifetime_ms;
+    }
+};
+
+/// Of all verifications, read once in a step; `Flow.save` and `forget` keep it right.
+fn heads(t: *Txn) txn.Error!*std.ArrayList(Head) {
+    if (t.verifications) |*l| return l;
+    var known: std.ArrayList(Head) = .empty;
+    for (try all(t, undefined, 0)) |*f| try known.append(t.kept.allocator(), try Head.of(f.user, f.id, &f.r).keep(t));
+    t.verifications = known;
+    return &t.verifications.?;
+}
+
 fn load(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) txn.Error!?Flow {
     const r = try t.get(Record, .verifications, try t.key(&.{ user, id })) orelse return null;
     if (r.devices.len == 0) return error.CorruptStore;
@@ -664,34 +737,58 @@ fn all(t: *Txn, io: std.Io, now_ms: i64) txn.Error![]Flow {
     return out;
 }
 
+fn forget(t: *Txn, user: []const u8, id: []const u8) txn.Error!void {
+    try t.delete(.verifications, try t.key(&.{ user, id }));
+    const known = if (t.verifications) |*l| l else return;
+    for (known.items, 0..) |*h, i| if (h.is(user, id)) {
+        _ = known.orderedRemove(i);
+        return;
+    };
+}
+
 /// End what has taken too long, forget what ended long ago.
 pub fn expire(t: *Txn, io: std.Io, now_ms: i64) txn.Error!void {
-    for (try all(t, io, now_ms)) |*f| {
-        // Further away than it can be: the clock was set back.
-        if (now_ms < f.r.until_ms and f.r.until_ms -| now_ms <= lifetime_ms) continue;
-        // The others may be at it: a question nobody answered just goes away.
-        if (f.r.stage.over() or f.r.stage == .asked) try t.delete(.verifications, try f.key()) else try f.cancel(code.timeout);
+    const known = try heads(t);
+    var i: usize = 0;
+    while (i < known.items.len) {
+        const h = known.items[i];
+        i += 1;
+        if (!h.late(now_ms)) continue;
+        var f = (try load(t, io, now_ms, h.user, h.id)).?;
+        if (!try f.expired()) i -= 1;
     }
 }
 
 /// Forget one that is over if there are too many; false if none of them is. What
-/// strangers ask does not keep our user from asking somebody else.
-fn makeRoom(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, we_ask: bool) txn.Error!bool {
+/// strangers ask does not keep our user from asking somebody else, or somebody
+/// our user follows from asking.
+fn makeRoom(t: *Txn, user: []const u8, we_ask: bool) txn.Error!bool {
     const own = we_ask or std.mem.eql(u8, user, t.m.user_id);
     var with_user: usize = 0;
     var with_others: usize = 0;
-    var oldest: ?*Flow = null;
-    var oldest_of_user: ?*Flow = null;
-    for (try all(t, io, now_ms)) |*f| {
-        const same = std.mem.eql(u8, f.user, user);
-        if (!f.own()) with_others += 1;
+    var oldest: ?Head = null;
+    var oldest_of_user: ?Head = null;
+    const known = (try heads(t)).items;
+    for (known) |h| {
+        const same = std.mem.eql(u8, h.user, user);
+        const ours = std.mem.eql(u8, h.user, t.m.user_id);
+        if (!ours) with_others += 1;
         if (same) with_user += 1;
-        if (!f.r.stage.over()) continue;
-        if (!f.own() and (oldest == null or f.r.until_ms < oldest.?.r.until_ms)) oldest = f;
-        if (same and (oldest_of_user == null or f.r.until_ms < oldest_of_user.?.r.until_ms)) oldest_of_user = f;
+        if (!h.stage.over()) continue;
+        if (!ours and (oldest == null or h.until_ms < oldest.?.until_ms)) oldest = h;
+        if (same and (oldest_of_user == null or h.until_ms < oldest_of_user.?.until_ms)) oldest_of_user = h;
     }
-    const gone = if (with_user >= max_per_user) oldest_of_user else if (!own and with_others >= max_with_others) oldest else return true;
-    try t.delete(.verifications, try (gone orelse return false).key());
+    if (with_user < max_per_user and (own or with_others < max_with_others)) return true;
+    var gone = if (with_user >= max_per_user) oldest_of_user else oldest;
+    if (gone == null and with_user < max_per_user and try users.isTracked(t, user)) {
+        // Nobody has answered it, so it goes without a word, as it would a little
+        // later. Our own user is always followed.
+        for (known) |h| if (h.stage == .asked and (gone == null or h.until_ms < gone.?.until_ms) and !try users.isTracked(t, h.user)) {
+            gone = h;
+        };
+    }
+    const h = gone orelse return false;
+    try forget(t, h.user, h.id);
     return true;
 }
 
@@ -710,12 +807,15 @@ pub fn received(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, sender: []co
     const kind = std.meta.stringToEnum(Kind, event_type[prefix.len..]) orelse return null;
     const id = json.string(content, "transaction_id") orelse return .{ .refused = .malformed };
     if (id.len == 0 or id.len > max_id_length) return .{ .refused = .malformed };
-    try expire(t, io, now_ms);
     if (try load(t, io, now_ms, sender, id)) |found| {
         var f = found;
-        if (!f.r.stage.over()) try f.step(kind, content);
-        return .{ .ok = try f.view(arena) };
+        if (!f.late() or try f.expired()) {
+            if (!f.r.stage.over()) try f.step(kind, content);
+            return .{ .ok = try f.view(arena) };
+        }
     }
+    // From here on it is about the others too. A message of no verification does
+    // not come this far, so that it costs nothing to refuse it.
     switch (kind) {
         .request, .start => {},
         else => return .{ .refused = .unknown_verification },
@@ -743,13 +843,15 @@ pub fn received(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, sender: []co
         if (f.r.start.len > max_start_length) return .{ .refused = .malformed };
     }
     f.r.until_ms = @min(f.r.began_ms +| lifetime_ms, now_ms +| prompt_ms);
-    if (!try makeRoom(t, io, now_ms, sender, false)) return .{ .refused = .too_many_verifications };
+    try expire(t, io, now_ms);
+    if (!try makeRoom(t, sender, false)) return .{ .refused = .too_many_verifications };
 
     // "When the same device attempts to initiate multiple verification
     // attempts, the recipient should cancel all attempts with that device."
     var several = false;
-    for (try all(t, io, now_ms)) |*other| {
-        if (other.r.stage.over() or other.r.we_asked or !std.mem.eql(u8, other.user, sender) or !std.mem.eql(u8, other.device(), from)) continue;
+    for ((try heads(t)).items) |h| {
+        if (h.stage.over() or !std.mem.eql(u8, h.user, sender) or !std.mem.eql(u8, h.asked_by orelse continue, from)) continue;
+        var other = (try load(t, io, now_ms, h.user, h.id)).?;
         try other.cancel(code.unexpected_message);
         several = true;
     }
@@ -760,7 +862,7 @@ pub fn received(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, sender: []co
     } else {
         try f.save();
         if (try t.getBytes(.devices, try t.key(&.{ sender, from })) == null and try users.isTracked(t, sender))
-            try todo.mark(t, .dirty, sender, false);
+            try todo.remind(t, .dirty, sender);
     }
     return .{ .ok = try f.view(arena) };
 }
@@ -770,7 +872,6 @@ pub fn received(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, sender: []co
 /// The id of the new verification.
 pub fn request(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, device: ?[]const u8) RequestError!@import("request.zig").RequestId {
     const a = t.arena();
-    try expire(t, io, now_ms);
     var to: std.ArrayList([]const u8) = .empty;
     for (try t.scan(.devices, try t.key(&.{user}))) |e| {
         const name = try store.part(e.key, 1);
@@ -780,7 +881,7 @@ pub fn request(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, device: ?[]co
         try to.append(a, name);
     }
     if (to.items.len == 0) return error.UnknownDevice;
-    if (!try makeRoom(t, io, now_ms, user, true)) return error.TooManyVerifications;
+    if (!try makeRoom(t, user, true)) return error.TooManyVerifications;
     const id = machine.newId(io);
     const f: Flow = .{ .t = t, .io = io, .now_ms = now_ms, .user = user, .id = &id, .r = .{
         .stage = .requested,
@@ -813,7 +914,6 @@ pub const CancelReason = enum {
 };
 
 pub fn act(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, what: Act) StepError!void {
-    try expire(t, io, now_ms);
     var f = try load(t, io, now_ms, user, id) orelse return error.UnknownVerification;
     const needed: Stage = switch (what) {
         .accept => .asked,

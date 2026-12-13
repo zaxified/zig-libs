@@ -52,12 +52,6 @@ pub const Pending = struct {
         for (p.items) |i| gpa.free(i.key);
         gpa.free(p.items);
     }
-
-    fn has(p: Pending, table: store.Table, key: []const u8) bool {
-        if (p.table != table) return false;
-        for (p.items) |i| if (std.mem.eql(u8, i.key, key)) return true;
-        return false;
-    }
 };
 
 pub const List = std.ArrayList(Pending);
@@ -81,6 +75,14 @@ pub fn mark(t: *Txn, table: store.Table, key: []const u8, unwedge: bool) Allocat
     try t.put(table, key, Todo{ .since = t.m.generation + 1, .unwedge = unwedge });
 }
 
+/// Ask for `key`, also when an answer is on its way, which may be too old. Unlike
+/// `mark` it waits as long as the failures before it say: it is for what others can cause.
+pub fn remind(t: *Txn, table: store.Table, key: []const u8) txn.Error!void {
+    var d = try t.get(Todo, table, key) orelse return mark(t, table, key, false);
+    d.since = t.m.generation + 1;
+    try t.put(table, key, d);
+}
+
 /// The server answered `item`, or (`ok` false) had nothing usable for it.
 pub fn answered(t: *Txn, now_ms: i64, table: store.Table, item: Pending.Item, ok: bool) txn.Error!void {
     var d = try t.get(Todo, table, item.key) orelse return; // no longer wanted
@@ -95,13 +97,14 @@ pub fn answered(t: *Txn, now_ms: i64, table: store.Table, item: Pending.Item, ok
 /// Make requests for what is due in `table` and in no request yet.
 pub fn collect(arena: Allocator, io: std.Io, now_ms: i64, m: *Machine, table: store.Table) txn.Error!void {
     var after: ?[]const u8 = null;
+    var pending: std.array_hash_map.String(void) = .empty;
+    for (m.pending.items) |p| if (p.table == table) for (p.items) |i| try pending.put(arena, i.key, {});
     while (true) {
         const page = try m.store.scan(arena, table, "", after, max_per_request);
         var due: std.ArrayList(Pending.Item) = .empty;
-        next: for (page) |e| {
+        for (page) |e| {
             const d = try record.decode(Todo, arena, e.value);
-            if (!d.due(now_ms)) continue;
-            for (m.pending.items) |p| if (p.has(table, e.key)) continue :next;
+            if (!d.due(now_ms) or pending.contains(e.key)) continue;
             try due.append(arena, .{ .key = e.key, .since = d.since });
         }
         if (due.items.len != 0) try add(m, machine.newId(io), table, due.items);

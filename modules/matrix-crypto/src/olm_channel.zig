@@ -252,6 +252,10 @@ fn put(t: *Txn, key: []const u8, session: *const olm.Session, created_ms: i64, r
     try t.put(.olm_sessions, key, SessionRecord{ .pickle = pickle, .created_ms = created_ms, .rank = rank });
 }
 
+/// Sessions of a user under one curve25519 key, whatever ed25519 keys are claimed
+/// with it. Each message under that key is tried on all of them.
+pub const max_sessions_of_key = 25;
+
 /// Store a session as the newest one with `peer` and drop the one too many.
 fn putNewest(t: *Txn, peer: *const Peer, session: *const olm.Session, created_ms: i64) txn.Error!void {
     const key = try peer.key(t, &session.sessionId());
@@ -265,7 +269,25 @@ fn putNewest(t: *Txn, peer: *const Peer, session: *const olm.Session, created_ms
             known = true;
         } else if (oldest == null or s.record.rank < oldest.?.record.rank) oldest = s;
     }
-    if (!known and all.len >= max_sessions) try t.delete(.olm_sessions, oldest.?.key);
+    if (known) return;
+    if (all.len >= max_sessions) return t.delete(.olm_sessions, oldest.?.key);
+    // A device has one ed25519 key. Who has the private half of the curve25519 key
+    // can claim others; the sessions of those that no listed device has go first.
+    const under_key = try sessions(t, try t.key(&.{ &peer.curve25519, peer.user }));
+    if (under_key.len <= max_sessions_of_key) return;
+    oldest = null;
+    var listed = true;
+    for (under_key) |*s| {
+        const ed25519 = try store.part(s.key, 2);
+        if (std.mem.eql(u8, ed25519, &peer.ed25519)) continue;
+        if (ed25519.len != 32) return error.CorruptStore;
+        const is_listed = try users.deviceByKeys(t, peer.user, &peer.curve25519, ed25519[0..32]) != null;
+        if (oldest == null or (listed and !is_listed) or (listed == is_listed and s.record.created_ms < oldest.?.record.created_ms)) {
+            oldest = s;
+            listed = is_listed;
+        }
+    }
+    try t.delete(.olm_sessions, oldest.?.key); // `peer` alone has fewer
 }
 
 /// A message that was decrypted, before anything of it is kept.
@@ -387,15 +409,18 @@ fn check(t: *Txn, sender: []const u8, sender_key: *const [32]u8, opened: *const 
     }
     if (try users.deviceByKeys(t, sender, sender_key, &signing_key)) |known| {
         device = known;
-    } else if ((try users.devicesWithKey(t, sender, sender_key)).len != 0) return .{ .refused = .misattributed };
+    } else if ((try users.devicesWithKey(t, sender, sender_key, 1)).len != 0) return .{ .refused = .misattributed };
     if (device) |d| if (d.record.dehydrated) return .{ .refused = .dehydrated_device };
     return .{ .ok = .{ .event_type = event_type, .content = content, .signing_key = signing_key, .device = device } };
 }
 
+/// Devices of one user with the same curve25519 key that get a new session after one message.
+pub const max_wedged = 8;
+
 /// No session opens what this device sends: plan a new one, unless there is a young one.
 fn wedged(t: *Txn, now_ms: i64, sender: []const u8, sender_key: *const [32]u8) txn.Error!void {
     // More than one only if the server added some: the message does not say which one it is from.
-    next: for (try users.devicesWithKey(t, sender, sender_key)) |device| {
+    next: for (try users.devicesWithKey(t, sender, sender_key, max_wedged)) |device| {
         if (users.isThisDevice(t.m, sender, device.name) or !device.record.olm) continue;
         for (try sessions(t, try Peer.of(sender, &device.record).?.prefix(t))) |s| {
             // A session from the future: the clock was set back, and nothing is known of its age.
@@ -423,7 +448,7 @@ pub fn encrypt(t: *Txn, user: []const u8, r: *const DeviceRecord, event_type: []
     const peer = Peer.of(user, r) orelse return null;
     const use = newest(try sessions(t, try peer.prefix(t))) orelse return null;
     const session = try use.load(t);
-    if (t.device_keys == null) t.device_keys = try account.deviceKeys(a, t.m);
+    if (t.device_keys == null) t.device_keys = try account.deviceKeys(t.kept.allocator(), t.m);
     const payload = try json.text(a, try json.build(a, .{
         .type = event_type,
         .content = content,

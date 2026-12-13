@@ -579,11 +579,74 @@ test "a side that vouches for its identity alone" {
     try testing.expectEqual(.unset, (try p.w.m.device(a, bob, "BOBDEVICE")).?.local_trust);
 }
 
+test "the other device says that the server shows a false identity" {
+    const Named = enum { other_key, unknown_key, device, nothing };
+    for ([_][2][]const u8{ of_bob, of_alice }) |other| for (std.enums.values(Named)) |named| {
+        const same_user = std.mem.eql(u8, other[0], alice.user);
+        if (same_user and named == .unknown_key) continue; // ours is always known
+        var p: Pair = undefined;
+        try p.init(other[0], other[1], if (named == .unknown_key) .none else .public);
+        defer p.deinit();
+        const a = p.w.a();
+        try p.run(8);
+        const it = (try p.stored(1)).shared.?;
+        const shared: matrix_sas.Established = .{ .prk = it.prk, .our_public = it.ours, .their_public = it.theirs };
+        const key = p.w.person(other[0], 80).master();
+        const id = switch (named) {
+            .other_key, .unknown_key => try harness.keyName(a, &key),
+            .device => "ed25519:THIRDDEVICE",
+            .nothing => "curve25519:THIRDDEVICE",
+        };
+        const content = try shared.macContent(a, &.{
+            .starter = .{ .user_id = alice.user, .device_id = alice.device },
+            .accepter = .{ .user_id = other[0], .device_id = other[1] },
+            .transaction_id = p.id,
+            .we_are = .accepter,
+        }, &.{
+            .{ .id = try a.print("ed25519:{s}", .{other[1]}), .public = p.b.m.account.ed25519Key() },
+            .{ .id = id, .public = key.public() },
+        });
+        const e = try json.build(a, .{ .sender = other[0], .type = "m.key.verification.mac", .content = content });
+        const got = try give(&p.w, t0, try set(a, e, &.{ "content", "transaction_id" }, .{ .string = p.id }));
+        const want: Verification.State = .{ .done = .{ .device = true, .user = if (named == .other_key or named == .unknown_key) .other_identity else .not_vouched } };
+        try testing.expectEqual(want, got.verification.state);
+        try testing.expectEqual(want, try p.state(0));
+        if (!same_user) if (try p.w.m.identity(bob)) |i| try testing.expect(!i.verified);
+    };
+}
+
+test "a device whose id looks like a key is not an identity" {
+    var p: Pair = undefined;
+    try p.init(bob, &matrix_json.signing.encodeBase64(32, &harness.Key.init(80).public()), .public);
+    defer p.deinit();
+    try p.run(Pair.last_step + 1);
+    try testing.expectEqual(Verification.State{ .done = .{ .device = true, .user = .not_vouched } }, try p.state(0));
+}
+
+test "a call that is refused ends what is too late all the same" {
+    const late = t0 + verification.lifetime_ms;
+    for (0..2) |i| {
+        var p: Pair = undefined;
+        try p.init(bob, "BOBDEVICE", .public);
+        defer p.deinit();
+        const a = p.w.a();
+        const io = p.w.fixed.io();
+        try p.run(4);
+        if (i == 0) {
+            try testing.expectError(error.UnknownVerification, p.w.m.confirmSas(io, late, bob, "other"));
+        } else try testing.expectError(error.UnknownDevice, p.w.m.requestVerification(io, late, bob, "other"));
+        try p.expectCancelled(0, verification.code.timeout, true);
+        var told: usize = 0;
+        for (try p.w.m.outgoing(a, io, late)) |r| told += @intFromBool(std.mem.find(u8, r.target, "/m.key.verification.cancel/") != null);
+        try testing.expectEqual(1, told);
+    }
+}
+
 test "a new device asks for the secrets once more when it is verified" {
     var p: Pair = undefined;
     try p.init(alice.user, "SECOND", .public);
     defer p.deinit();
-    try p.b.m.requestMissingSecrets(p.w.fixed.io(), false);
+    try p.b.m.requestMissingSecrets(p.w.fixed.io(), t0, false);
     try p.pump(&p.b.m);
     try p.run(8);
     _ = try read(&p.w, &p.b.m, t0);
@@ -896,6 +959,8 @@ test "which requests reach the user" {
     // The two that are asked at once have to be answered in time too.
     _ = try give(&w, t0, good);
     try testing.expectError(error.UnknownVerification, w.m.acceptVerification(w.fixed.io(), t0 + 2 * min, bob, "a"));
+    try testing.expectEqual(0, try w.stored(.verifications)); // gone for good, though the call was refused
+    _ = try give(&w, t0, good);
     try w.m.acceptVerification(w.fixed.io(), t0 + 2 * min - 1, bob, "a");
     try testing.expectEqualStrings("D1 ready -\n", try sending(&w, t0 + 2 * min));
     try w.m.cancelVerification(w.fixed.io(), t0, bob, "a", .user);
@@ -940,6 +1005,7 @@ test "a device that is not known is asked for, and cannot be accepted before" {
         const a = w.a();
         const io = w.fixed.io();
         if (followed) {
+            try w.person(bob, 10).device("D0", 20, false);
             try w.m.trackUsers(&.{bob});
             try w.pumpAll();
         }
@@ -1017,14 +1083,70 @@ test "how many verifications are remembered" {
     try w.m.cancelVerification(io, t0 + 18, alice.user, "X0", .user);
     try testing.expectEqual(.too_many_verifications, (try stranger(&w, t0 + 18, "x3")).ignored.why);
     _ = try w.m.requestVerification(io, t0 + 18, bob, "D1");
-    for ([_][]const u8{ "@u20:example.org", "@u9:example.org", "@u21:example.org" }, 18..) |user, at| try w.m.cancelVerification(io, t0 + @as(i64, @intCast(at)), user, "a", .user);
+    for ([_][]const u8{ "@u20:example.org", "@u12:example.org", "@u21:example.org" }, 18..) |user, at| try w.m.cancelVerification(io, t0 + @as(i64, @intCast(at)), user, "a", .user);
     try testing.expect(try stranger(&w, t0 + 21, "x3") == .verification);
     try testing.expectEqual(null, try w.m.verification(a, "@u20:example.org", "a"));
-    try testing.expect(try w.m.verification(a, "@u9:example.org", "a") != null);
+    try testing.expect(try w.m.verification(a, "@u12:example.org", "a") != null);
 
     // What nobody answered in time makes room too.
     try testing.expectError(error.TooManyVerifications, w.m.requestVerification(io, t0 + 22, bob, "D1"));
     _ = try w.m.requestVerification(io, t0 + verification.prompt_ms + 22, bob, "D1");
+}
+
+test "a user we follow gets the place of a stranger" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const io = w.fixed.io();
+    const gone = "@gone:example.org";
+    for ([_][]const u8{ bob, gone }, 21..) |user, seed| try w.person(user, 10).device("D", @intCast(seed), false);
+    try w.m.trackUsers(&.{ bob, gone, "@dave:example.org", "@erin:example.org" });
+    try w.pumpAll();
+    const Asks = struct {
+        w: *World,
+        fn ask(q: @This(), at: i64, user: []const u8) !bool {
+            const got = try give(q.w, at, try request(q.w.a(), user, "D", "a", at));
+            if (got == .ignored) try testing.expectEqual(.too_many_verifications, got.ignored.why);
+            return got != .ignored;
+        }
+        fn known(q: @This(), user: []const u8) !bool {
+            return try q.w.m.verification(q.w.a(), user, "a") != null;
+        }
+        fn count(q: @This()) !usize {
+            return (try q.w.m.verifications(q.w.a())).len;
+        }
+    };
+    const q: Asks = .{ .w = &w };
+    // One we are in the middle of, with a user who is not followed any more. It ends before the others.
+    try testing.expect(try q.ask(t0, gone));
+    try w.m.acceptVerification(io, t0, gone, "a");
+    try w.sync(&.{}, &.{gone});
+    const now = t0 + 9 * 60 * 1000;
+    const max = verification.max_with_others;
+    for (1..max) |i| try testing.expect(try q.ask(now + @as(i64, if (i == 12) 0 else @intCast(i)), try a.print("@u{d}:example.org", .{i})));
+    try testing.expect(!try q.ask(now + 40, "@late:example.org"));
+    // What our user asks takes nobody's place.
+    _ = try w.m.requestVerification(io, now + 40, bob, null);
+    try testing.expectEqual(max + 1, try q.count());
+    // The question that would end first goes.
+    try testing.expect(try q.ask(now + 41, "@dave:example.org"));
+    try testing.expect(!try q.known("@u12:example.org"));
+    try testing.expectEqual(max + 1, try q.count());
+    // One that is over goes before any question.
+    try w.m.cancelVerification(io, now + 42, "@u20:example.org", "a", .user);
+    try testing.expect(try q.ask(now + 43, "@erin:example.org"));
+    try testing.expect(!try q.known("@u20:example.org"));
+    try testing.expectEqual(max + 1, try q.count());
+    for ([_][]const u8{ gone, "@dave:example.org" }) |user| try testing.expect(try q.known(user));
+    // Those who are followed have no place to give away.
+    for (0..max) |i| {
+        const user = try a.print("@f{d}:example.org", .{i});
+        try w.m.trackUsers(&.{user});
+        if (!try q.ask(now + 44, user)) break;
+    } else return error.Unlimited;
+    try testing.expectEqual(max + 1, try q.count());
+    for ([_][]const u8{ gone, "@dave:example.org", "@erin:example.org", "@f0:example.org" }) |user| try testing.expect(try q.known(user));
 }
 
 test "a request to all devices is for the first that answers" {

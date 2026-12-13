@@ -133,7 +133,7 @@ test "matrix-sdk-crypto gets keys and secrets from us, and we from it" {
     _ = try peer.call(trust_us);
     _ = try w.receive(t0);
     try testing.expectError(error.MissingRoomKey, w.m.decrypt(a, there, theirs, .{}));
-    try w.m.requestRoomKey(io, there, theirs, false);
+    try w.m.requestRoomKey(io, t0, there, theirs, false);
     try w.pumpAll();
     _ = try second.sync(&.{});
     _ = try second.pump();
@@ -159,7 +159,7 @@ test "matrix-sdk-crypto gets keys and secrets from us, and we from it" {
     try w.pumpAll();
     try testing.expect(!(try w.m.crossSigningStatus()).master);
     try w.m.verifyUser(io, alice.user, &(try w.m.identity(alice.user)).?.master_key);
-    try w.m.requestMissingSecrets(io, false);
+    try w.m.requestMissingSecrets(io, t0, false);
     try testing.expectEqual(3, try w.stored(.gossip)); // the backup key is here
     try w.pumpAll();
     _ = try second.sync(&.{});
@@ -237,8 +237,8 @@ test "a device gets what it asks for when our verified identity has signed it, n
     defer p.deinit();
     const w = &p.w;
     const io = w.fixed.io();
-    try p.b.m.requestMissingSecrets(io, false);
-    try p.b.m.requestMissingSecrets(io, false); // asked already
+    try p.b.m.requestMissingSecrets(io, t0, false);
+    try p.b.m.requestMissingSecrets(io, t0, false); // asked already
     try p.pumpOther();
     const refused = "SECOND m.cross_signing.master unverified_device\nSECOND m.cross_signing.self_signing unverified_device\n" ++
         "SECOND m.cross_signing.user_signing unverified_device\nSECOND m.megolm_backup.v1 unverified_device\n";
@@ -247,7 +247,7 @@ test "a device gets what it asks for when our verified identity has signed it, n
     try testing.expectEqual(0, (try w.outgoing(t0)).len);
     // What our user said of it here alone is not enough for secrets.
     try w.m.setLocalTrust(alice.user, "SECOND", .verified);
-    try p.b.m.requestMissingSecrets(io, true);
+    try p.b.m.requestMissingSecrets(io, t0, true);
     try p.pumpOther();
     try testing.expectEqualStrings(refused, try answers(w, try w.receive(t0)));
     try testing.expectEqual(4, try w.stored(.gossip)); // the old ones were taken back
@@ -265,7 +265,7 @@ test "a device gets what it asks for when our verified identity has signed it, n
     try testing.expectEqual(own(w.person(alice.user, 50)), keys);
     // It asks for the backup key only now; we have it and answer at once.
     try w.m.setSecret(io, "m.megolm_backup.v1", backup_key);
-    try p.b.m.requestMissingSecrets(io, true);
+    try p.b.m.requestMissingSecrets(io, t0, true);
     try p.pumpOther();
     try testing.expectEqualStrings("SECOND m.megolm_backup.v1 sent\n", try answers(w, try w.receive(t0)));
     try w.pumpAll();
@@ -273,6 +273,29 @@ test "a device gets what it asks for when our verified identity has signed it, n
     try testing.expectEqualStrings(backup_key, (try p.b.m.secret(w.a(), "m.megolm_backup.v1")).?);
     try p.pumpOther();
     try testing.expectEqualStrings("", try answers(w, try w.receive(t0)));
+}
+
+test "two answers in one sync" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const a = w.a();
+    try p.verifySecond();
+    try p.b.m.requestMissingSecrets(w.fixed.io(), t0, false);
+    try p.pumpOther();
+    _ = try w.receive(t0);
+    try w.pumpAll(); // a session, and the answers
+    try testing.expectEqual(3, std.mem.count(u8, try p.secrets(), " "));
+    const asked = [_]Value{
+        try request(a, "SECOND", "r1", .{ .secret = "m.cross_signing.master" }),
+        try request(a, "SECOND", "r2", .{ .secret = "m.cross_signing.self_signing" }),
+    };
+    for ((try w.m.receiveSync(a, w.fixed.io(), t0, .{ .to_device = &asked, .next_batch = "s" })).to_device) |e| try testing.expectEqual(.sent, e.request.answer);
+    try w.pumpAll();
+    const got = try p.b.sync();
+    try testing.expectEqual(2, got.len);
+    for (got) |e| try testing.expectEqual(.not_requested, e.ignored.why); // they can be read, but nobody asked
 }
 
 test "secrets of the client's own making" {
@@ -304,7 +327,7 @@ test "secrets of the client's own making" {
     const seed: [32]u8 = @splat(50);
     try testing.expectEqualStrings(&matrix_json.signing.encodeBase64(32, &seed), (try w.m.secret(a, "m.cross_signing.master")).?);
     // What was found elsewhere is not asked for any longer.
-    try w.m.requestMissingSecrets(io, false);
+    try w.m.requestMissingSecrets(io, t0, false);
     try testing.expectEqual(1, try w.stored(.gossip));
     try w.m.setSecret(io, "m.megolm_backup.v1", backup_key);
     try testing.expectEqual(0, try w.stored(.gossip));
@@ -565,19 +588,19 @@ test "a forwarded key is taken if we asked, from our verified device, for the se
     const sender_from_2 = try p.b.key();
     try p.refused(second, kind, from_0, .not_requested);
 
-    try testing.expectError(error.MalformedEvent, m.requestRoomKey(io, room, .null, false));
-    try m.requestRoomKey(io, room, event_1, false);
+    try testing.expectError(error.MalformedEvent, m.requestRoomKey(io, t0, room, .null, false));
+    try m.requestRoomKey(io, t0, room, event_1, false);
     const first = try p.sent();
     try testing.expect(std.mem.startsWith(u8, first, "m.room_key_request request "));
     const id = first["m.room_key_request request ".len..][0..32];
-    try m.requestRoomKey(io, room, event_1, false);
+    try m.requestRoomKey(io, t0, room, event_1, false);
     try testing.expectEqualStrings("", try p.sent());
     // Again: the old question goes, a new one comes. Also after a restart.
     m.deinit();
     try m.open(testing.allocator, io, t0, p.w.memory.store(), alice);
-    try m.requestRoomKey(io, room, event_1, false);
+    try m.requestRoomKey(io, t0, room, event_1, false);
     try testing.expectEqualStrings("", try p.sent());
-    try m.requestRoomKey(io, room, event_1, true);
+    try m.requestRoomKey(io, t0, room, event_1, true);
     const again = try p.sent();
     const taken_back = try a.print("m.room_key_request request_cancellation {s}\nm.room_key_request request ", .{id});
     try testing.expectEqualStrings(taken_back, again[0..taken_back.len]);
@@ -626,8 +649,8 @@ test "a forwarded key is taken if we asked, from our verified device, for the se
     try testing.expectEqual(.sender, (try p.give(&p.b.f, "m.room_key", sender_from_2)).room_key.source);
     try testing.expectError(error.UnknownMessageIndex, m.decrypt(a, room, event_1, .{}));
     // An older message of the session: the same question, for more.
-    try m.requestRoomKey(io, room, event_0, false);
-    try m.requestRoomKey(io, room, event_1, false); // and it stays the question for more
+    try m.requestRoomKey(io, t0, room, event_0, false);
+    try m.requestRoomKey(io, t0, room, event_1, false); // and it stays the question for more
     // The claim of who made it differs; it is the same key all the same.
     const claim = try json.base64(a, 32, &p.other.f.account.curve25519Key());
     const better = (try p.give(second, kind, try set(a, from_1, &.{"sender_key"}, .{ .string = claim }))).room_key;
@@ -649,7 +672,7 @@ test "a forwarded key is taken if we asked, from our verified device, for the se
     try testing.expectEqual(null, d.sender_device);
     try testing.expectError(error.SenderNotTrusted, m.decrypt(a, room, event_0, .{ .require = .cross_signed }));
     // Nothing to ask for, and nothing taken that was not asked for.
-    try m.requestRoomKey(io, room, event_0, true);
+    try m.requestRoomKey(io, t0, room, event_0, true);
     try testing.expectEqualStrings("", try p.sent());
     try p.refused(second, kind, from_0, .not_requested);
 }
@@ -660,7 +683,7 @@ test "the sender's own key ends the search too" {
     defer p.w.deinit();
     const key = try p.b.key();
     const event = try p.b.event("$0", try p.b.text(room, "zero"));
-    try p.w.m.requestRoomKey(p.w.fixed.io(), room, event, false);
+    try p.w.m.requestRoomKey(p.w.fixed.io(), t0, room, event, false);
     _ = try p.sent();
     _ = try p.give(&p.b.f, "m.room_key", key);
     try testing.expect(std.mem.startsWith(u8, try p.sent(), "m.room_key_request request_cancellation "));
@@ -681,7 +704,7 @@ test "a key that names nobody opens each message once, whoever the server says i
         const real = try p.b.event("$0", try p.b.text(room, "zero"));
         const copy = try set(a, real, &.{"sender"}, .{ .string = eve });
         const again = try set(a, real, &.{"event_id"}, .{ .string = "$other" });
-        try m.requestRoomKey(io, room, real, false);
+        try m.requestRoomKey(io, t0, room, real, false);
         _ = try p.give(&p.second, "m.forwarded_room_key", forwarded);
 
         const seen, const hidden = if (real_first) .{ real, copy } else .{ copy, real };
@@ -711,7 +734,7 @@ test "a key that starts too late does not hide the other one" {
         const zero = try p.b.event("$0", try p.b.text(room, "zero"));
         const late: [2]Value = .{ try forwardedKey(&p.b), try p.b.key() };
         const one = try p.b.event("$1", try p.b.text(room, "one"));
-        try m.requestRoomKey(p.w.fixed.io(), room, zero, false);
+        try m.requestRoomKey(p.w.fixed.io(), t0, room, zero, false);
         _ = try p.give(&p.second, "m.forwarded_room_key", if (named_is_late) early[0] else late[0]);
         _ = try p.give(&p.b.f, "m.room_key", if (named_is_late) late[1] else early[1]);
         try testing.expectEqual(2, try p.w.stored(.inbound));
@@ -776,7 +799,7 @@ test "which key is passed on, and what is said of it" {
     const expect: Expect = .{ .p = &p, .wants = wants };
     try testing.expectEqual(.missing, (try ask(&p.w, wants)).request.answer);
     // One that another device of ours gave us, with what it claimed.
-    try m.requestRoomKey(p.w.fixed.io(), room, zero, false);
+    try m.requestRoomKey(p.w.fixed.io(), t0, room, zero, false);
     _ = try p.give(&p.second, "m.forwarded_room_key", try set(a, forwarded_0, &.{"sender_key"}, .{ .string = try json.base64(a, 32, &p.other.f.account.curve25519Key()) }));
     _ = try p.w.server.take(alice.user, "SECOND");
     {
@@ -820,8 +843,8 @@ test "a secret is taken if we asked, from our verified device, and if it is the 
     const m = &p.w.m;
     const second = &p.second;
     const event = try p.b.event("$0", try p.b.text(room, "zero"));
-    try m.requestRoomKey(io, room, event, false);
-    try m.requestMissingSecrets(io, false);
+    try m.requestRoomKey(io, t0, room, event, false);
+    try m.requestMissingSecrets(io, t0, false);
     try p.w.pumpAll();
     var ids: [5][]const u8 = undefined; // the room key, master, self-signing, user-signing, backup
     const asked = try p.w.server.take(alice.user, "SECOND");
@@ -876,7 +899,7 @@ test "a secret is taken if we asked, from our verified device, and if it is the 
     const back = try p.sent();
     for (ids[1..]) |id| try testing.expect(std.mem.find(u8, back, try a.print("m.secret.request request_cancellation {s}\n", .{id})) != null);
     // All here: nothing to ask for.
-    try m.requestMissingSecrets(io, true);
+    try m.requestMissingSecrets(io, t0, true);
     try testing.expectEqualStrings("", try p.sent());
 }
 
@@ -903,8 +926,8 @@ test "running out of memory while asking and answering leaves everything as it w
             const wants = try request(a, "SECOND", "r", .{ .secret = "m.cross_signing.master" });
             switch (step) {
                 .ask_key, .ask_secrets => {},
-                .ask_again => try m.requestRoomKey(io, room, event, false),
-                .set, .get => try m.requestMissingSecrets(io, false),
+                .ask_again => try m.requestRoomKey(io, t0, room, event, false),
+                .set, .get => try m.requestMissingSecrets(io, t0, false),
                 .request_waits => events = &.{try set(a, wants, &.{ "content", "requesting_device_id" }, .{ .string = "NEW" })},
                 .request_sent => events = &.{wants},
                 .listed, .claimed => {
@@ -926,12 +949,12 @@ test "running out of memory while asking and answering leaves everything as it w
                     id = r.id;
                 },
                 .key => {
-                    try m.requestRoomKey(io, room, event, false);
+                    try m.requestRoomKey(io, t0, room, event, false);
                     try p.second.send("m.forwarded_room_key", key);
                 },
                 .secret => {
                     try m.forgetMasterKey();
-                    try m.requestMissingSecrets(io, false);
+                    try m.requestMissingSecrets(io, t0, false);
                     try w.pumpAll();
                     const c = json.get((try w.server.take(alice.user, "SECOND"))[0], "content").?;
                     _ = try w.server.take(alice.user, alice.device);
@@ -946,9 +969,9 @@ test "running out of memory while asking and answering leaves everything as it w
                     const i = q.w.fixed.io();
                     const al = q.w.a();
                     switch (s) {
-                        .ask_key => try n.requestRoomKey(i, room, ev, false),
-                        .ask_again => try n.requestRoomKey(i, room, ev, true),
-                        .ask_secrets => try n.requestMissingSecrets(i, false),
+                        .ask_key => try n.requestRoomKey(i, t0, room, ev, false),
+                        .ask_again => try n.requestRoomKey(i, t0, room, ev, true),
+                        .ask_secrets => try n.requestMissingSecrets(i, t0, false),
                         .set => try n.setSecret(i, gossip.backup_secret, backup_key),
                         .get => _ = (try n.secret(al, "m.cross_signing.master")).?,
                         .listed, .claimed => _ = try n.completed(al, i, t0, rid, response),

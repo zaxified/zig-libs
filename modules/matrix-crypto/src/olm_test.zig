@@ -370,6 +370,7 @@ test "five sessions are kept, and the one that received last is written with" {
             try testing.expectEqual(i == j, ok);
         }
     }
+    try testing.expectEqual(olm_channel.max_sessions, try p.w.stored(.olm_sessions));
     // Session 1 is the oldest one read now: the next new one takes its place.
     try p.f.connect();
     try p.f.send("org.example.ping", try ping(a, 1));

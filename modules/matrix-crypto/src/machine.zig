@@ -211,7 +211,10 @@ pub const Machine = struct {
         t.begin(m);
         defer t.end();
         const events = try arena.alloc(ToDevice, changes.to_device.len);
-        for (events, changes.to_device) |*out, event| out.* = try olm_channel.receive(&t, arena, io, now_ms, event);
+        for (events, changes.to_device) |*out, event| {
+            out.* = try olm_channel.receive(&t, arena, io, now_ms, event);
+            t.nextEvent();
+        }
         if (changes.one_time_keys) |counts| try account.serverHas(&t, io, counts);
         try account.rotateFallback(&t, io, now_ms, changes.unused_fallback_keys != null);
         try users.listsChanged(&t, changes.devices_changed, changes.devices_left);
@@ -475,6 +478,7 @@ pub const Machine = struct {
     }
 
     fn requestVerificationBody(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, to: ?[]const u8) RequestVerificationError!RequestId {
+        try m.expireVerifications(io, now_ms);
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
@@ -511,6 +515,8 @@ pub const Machine = struct {
     }
 
     fn actBody(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, what: verification_flow.Act) VerificationError!void {
+        // A step of its own: what is over stays over when this call is refused.
+        try m.expireVerifications(io, now_ms);
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
@@ -678,21 +684,25 @@ pub const Machine = struct {
         return out;
     }
 
-    pub const RequestKeyError = room_event.DecryptError;
+    pub const RequestKeyError = room_event.DecryptError || gossip.AskError;
 
     /// Ask our user's other devices for the key of `event`, an event of `room`
     /// that `decrypt` had no key for. Once for each session; with `again` the
     /// question is put anew. The answer is a `ToDevice.room_key`.
-    pub fn requestRoomKey(m: *Machine, io: std.Io, room: []const u8, event: Value, again: bool) RequestKeyError!void {
-        return burn.run(burn.machine_burn, RequestKeyError!void, requestRoomKeyBody, .{ m, io, room, event, again });
+    ///
+    /// `error.TooManyRequests`: 64 keys of this room or 512 in all are asked for. A
+    /// member can write events nobody has a key for; the message cannot be read now,
+    /// and after an hour the oldest question gives way to a new one.
+    pub fn requestRoomKey(m: *Machine, io: std.Io, now_ms: i64, room: []const u8, event: Value, again: bool) RequestKeyError!void {
+        return burn.run(burn.machine_burn, RequestKeyError!void, requestRoomKeyBody, .{ m, io, now_ms, room, event, again });
     }
 
-    fn requestRoomKeyBody(m: *Machine, io: std.Io, room: []const u8, event: Value, again: bool) RequestKeyError!void {
+    fn requestRoomKeyBody(m: *Machine, io: std.Io, now_ms: i64, room: []const u8, event: Value, again: bool) RequestKeyError!void {
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
         const it = try room_event.missing(&t, room, event) orelse return;
-        try gossip.ask(&t, io, .{ .room_key = .{ .room = room, .session_id = it.session_id } }, it.index, again);
+        try gossip.askForKey(&t, io, now_ms, room, it.session_id, it.index, again);
         try t.commit(.durable);
     }
 
@@ -700,15 +710,15 @@ pub const Machine = struct {
     /// of the backup, as far as they are not here. They answer when they have
     /// verified this device, so ask after that. Once for each; with `again` anew.
     /// What comes is a `ToDevice.secret`.
-    pub fn requestMissingSecrets(m: *Machine, io: std.Io, again: bool) Error!void {
-        return burn.run(burn.machine_burn, Error!void, requestSecretsBody, .{ m, io, again });
+    pub fn requestMissingSecrets(m: *Machine, io: std.Io, now_ms: i64, again: bool) Error!void {
+        return burn.run(burn.machine_burn, Error!void, requestSecretsBody, .{ m, io, now_ms, again });
     }
 
-    fn requestSecretsBody(m: *Machine, io: std.Io, again: bool) Error!void {
+    fn requestSecretsBody(m: *Machine, io: std.Io, now_ms: i64, again: bool) Error!void {
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
-        try gossip.askMissing(&t, io, again);
+        try gossip.askMissing(&t, io, now_ms, again);
         try t.commit(.durable);
     }
 

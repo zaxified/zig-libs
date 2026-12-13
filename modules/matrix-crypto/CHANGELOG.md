@@ -5,6 +5,16 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — From a review. **Memory:** events of a `/sync` no longer cost a
+  multiple of what is stored: 1 000 tiny `m.key.verification.cancel` took 1 GB.
+  **API:** `requestRoomKey` and `requestMissingSecrets` take `now_ms`; `requestRoomKey`
+  can return `error.TooManyRequests` (64 open questions in a room, 512 in all, the
+  oldest gives way after an hour); `Verification.State.done.user` can be
+  `.other_identity`: the verified device vouched for another identity than the server
+  shows. **Behaviour:** a message from an unknown device does not shorten the wait
+  before the next `/keys/query`; 25 Olm sessions at most under one curve25519 key;
+  a followed user can ask for a verification when strangers hold all places; calls
+  about verifications that are refused still end what took too long.
 - **2026-12-13** — A store whose generation is 2^47 or more is `error.CorruptStore` in
   `open`; the next request made the program panic. Two fuzz harnesses, which found it
   (and the memory error in matrix-json's `decodeBase64`). `Store`'s parameter `key` is

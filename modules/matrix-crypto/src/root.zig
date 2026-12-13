@@ -66,6 +66,7 @@ test {
     _ = @import("cross_signing_test.zig");
     _ = @import("gossip_test.zig");
     _ = @import("review_test.zig");
+    _ = @import("bounds_test.zig");
     _ = @import("verification_test.zig");
     _ = @import("fuzz_test.zig");
 }
