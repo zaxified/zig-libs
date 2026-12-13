@@ -489,20 +489,21 @@ test "a download that stops in the middle is a Timeout, not a short file" {
 }
 
 test "a slow but moving download passes: every read restarts the clock" {
-    // 6 pieces of 1 byte, 120 ms apart: 600 ms in all, three times the 200 ms stall limit.
+    // 6 pieces of 1 byte, 250 ms apart: 1.5 s in all, above the 1000 ms stall limit, and
+    // every pause four times below it, so a loaded runner does not eat the margin.
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     var refusal: client.Refusal = undefined;
     const pieces = [_]Paced.Piece{
         .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n" },
-        .{ .bytes = "a", .pause_ms = 120 },
-        .{ .bytes = "b", .pause_ms = 120 },
-        .{ .bytes = "c", .pause_ms = 120 },
-        .{ .bytes = "d", .pause_ms = 120 },
-        .{ .bytes = "e", .pause_ms = 120 },
-        .{ .bytes = "f", .pause_ms = 120 },
+        .{ .bytes = "a", .pause_ms = 250 },
+        .{ .bytes = "b", .pause_ms = 250 },
+        .{ .bytes = "c", .pause_ms = 250 },
+        .{ .bytes = "d", .pause_ms = 250 },
+        .{ .bytes = "e", .pause_ms = 250 },
+        .{ .bytes = "f", .pause_ms = 250 },
     };
-    const got = try pacedDownload(200, &pieces, &out.writer, &refusal);
+    const got = try pacedDownload(1000, &pieces, &out.writer, &refusal);
     try testing.expectEqual(6, got.size);
     try testing.expectEqualStrings("abcdef", out.written());
 }
