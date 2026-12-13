@@ -465,7 +465,7 @@ client sends.
 | O3 | `SendRRData` with timeout 10 | reply timeout 0 | reply echoes the timeout | the field has no meaning in a reply; cpppo's capture echoes too |
 | O4 | `Get_Attributes_All` on a class object | answers (content varies by class) | `0x08` | optional; the class attributes are readable singly |
 | O5 | optional instance attributes: Identity 8 (State), Message Router 1 and 2 | `0x14` | served | optional attributes; the Object List is what a browsing tool reads |
-| O6 | class attribute 7 of Identity, Message Router | 7, 0 | 8, 3 | it is the highest instance attribute *served* |
+| O6 | class attribute 7 of Identity, Message Router | 7, 0 | 8, 3 | it is the highest instance attribute *served*. TCP/IP (13) and Ethernet Link (11) equal OpENer's; this adapter reports 3 for an Ethernet Link without `EthLinkConfig.extended` (the fixture has it), where OpENer always says 11 |
 | O7 | `Reset` with one extra octet | success | `0x15` too much data | the service data is exactly the parameter |
 | O8 | `Multiple_Service_Packet` | `0x08` | served | OpENer 2.3 does not implement it |
 | O9 | Assembly class attribute 2 | 6 (the count) | 154 (the largest instance number) | the attribute is the largest instance number; OpENer reports the count |

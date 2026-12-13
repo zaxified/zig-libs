@@ -241,6 +241,8 @@ const probes = [_]Probe{
     .{ .name = "TcpIp GAS i0 a2", .hex = "0e 03 20 f5 24 00 30 02" },
     .{ .name = "TcpIp GAS i0 a3", .hex = "0e 03 20 f5 24 00 30 03" },
     .{ .name = "TcpIp GAS i0 a6", .hex = "0e 03 20 f5 24 00 30 06" },
+    .{ .name = "TcpIp GAS i0 a7", .hex = "0e 03 20 f5 24 00 30 07" },
+    .{ .name = "EthLink GAS i0 a7", .hex = "0e 03 20 f6 24 00 30 07" },
     .{ .name = "TcpIp GAS i2 a1", .hex = "0e 03 20 f5 24 02 30 01" },
     .{ .name = "TcpIp SAS i1 a6 host name", .hex = "10 03 20 f5 24 01 30 06 03 00 61 62 63" },
     .{ .name = "TcpIp SAS i1 a3 control", .hex = "10 03 20 f5 24 01 30 03 00 00 00 00" },

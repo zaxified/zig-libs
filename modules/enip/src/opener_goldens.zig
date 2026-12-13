@@ -458,13 +458,13 @@ test "regression: class objects of the TCP/IP Interface and Ethernet Link object
     var out: [64]u8 = undefined;
     var req_buf: [32]u8 = undefined;
     // Revision 4 for both, highest instance 1, one instance, highest class
-    // attribute 7, highest instance attribute 6 and 3.
+    // attribute 7, highest instance attribute 13 and 3 (11 with extended).
     const cases = [_]struct { path: []const u8, attr: u8, value: u8 }{
         .{ .path = "20 f5 24 00", .attr = 1, .value = 4 },
         .{ .path = "20 f5 24 00", .attr = 2, .value = 1 },
         .{ .path = "20 f5 24 00", .attr = 3, .value = 1 },
         .{ .path = "20 f5 24 00", .attr = 6, .value = 7 },
-        .{ .path = "20 f5 24 00", .attr = 7, .value = 6 },
+        .{ .path = "20 f5 24 00", .attr = 7, .value = 13 },
         .{ .path = "20 f6 24 00", .attr = 1, .value = 4 },
         .{ .path = "20 f6 24 00", .attr = 7, .value = 3 },
     };
@@ -490,4 +490,29 @@ test "regression: RegisterSession refuses an unknown revision or option flags wi
         try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, msg.data);
         try testing.expectEqual(@as(u32, 0), a.session_handle);
     }
+}
+
+fn classAttr7(a: *Adapter, class_segment: []const u8) !u16 {
+    var out: [64]u8 = undefined;
+    var req_buf: [32]u8 = undefined;
+    var hex_buf: [48]u8 = undefined;
+    const hex = try std.fmt.bufPrint(&hex_buf, "0e 03 20 {s} 24 00 30 07", .{class_segment});
+    const reply = try a.messageRouter(parseHex(hex, &req_buf), &out);
+    try testing.expectEqual(@as(usize, 6), reply.len);
+    return std.mem.readInt(u16, reply[4..6], .little);
+}
+
+test "regression: TCP/IP class attribute 7 is the highest instance attribute served (13, as OpENer)" {
+    var a = Adapter.init(.{ .tcpip = .{} }, &.{});
+    try testing.expectEqual(@as(u16, 13), try classAttr7(&a, "f5"));
+}
+
+test "regression: Ethernet Link class attribute 7 follows the optional attributes (11 with extended, 3 without)" {
+    var plain = Adapter.init(.{ .ethernet_link = .{} }, &.{});
+    try testing.expectEqual(@as(u16, 3), try classAttr7(&plain, "f6"));
+    var ext = Adapter.init(.{ .ethernet_link = .{ .extended = .{
+        .interface_counters = @splat(0),
+        .media_counters = @splat(0),
+    } } }, &.{});
+    try testing.expectEqual(@as(u16, 11), try classAttr7(&ext, "f6"));
 }

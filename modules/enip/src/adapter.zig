@@ -757,11 +757,11 @@ pub const Adapter = struct {
             @backingInt(C.message_router) => .{ .revision = 1, .max_instance = 1, .instances = 1, .max_instance_attribute = 3 },
             connmgr.class_code => .{ .revision = 1, .max_instance = 1, .instances = 1, .max_instance_attribute = 0 },
             @backingInt(C.tcp_ip_interface) => if (self.cfg.tcpip != null)
-                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = 6 }
+                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = 13 }
             else
                 null,
             @backingInt(C.ethernet_link) => if (self.cfg.ethernet_link != null)
-                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = 3 }
+                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = if (self.cfg.ethernet_link.?.extended != null) 11 else 3 }
             else
                 null,
             else => null,

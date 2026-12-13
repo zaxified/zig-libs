@@ -181,6 +181,7 @@ test {
     _ = client;
     _ = adapter;
     _ = goldens;
+    _ = opener_goldens;
 }
 
 // ── tests: the whole stack, client against adapter ─────────────────────────
