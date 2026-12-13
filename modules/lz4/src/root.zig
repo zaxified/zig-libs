@@ -40,6 +40,11 @@ pub const BlockOptions = block.CompressOptions;
 /// Decode one block into `dst`; returns the decoded length. `dst.len` is the
 /// output budget. No history: every match must stay inside `dst`.
 pub const decompressBlock = block.decompress;
+/// `decompressBlock` with options: `.strict = true` also enforces the block
+/// format's end-of-block rules 2 and 3 (`error.EndOfBlockRule`).
+pub const decompressBlockWith = block.decompressWith;
+pub const BlockDecodeOptions = block.DecodeOptions;
+pub const BlockStrictError = block.StrictError;
 /// Compress `src` as one block into `dst` (`compressBlockBound(src.len)`
 /// bytes always fit; with less, `error.NoSpaceLeft`).
 pub const compressBlock = block.compress;
@@ -102,4 +107,5 @@ test {
     _ = @import("golden_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("mutation_test.zig");
+    _ = @import("strict_test.zig");
 }

@@ -62,6 +62,7 @@ const diskfree = @import("diskfree");
 // statfs(2): total/free/available bytes, inodes, block size, fs type magic.
 const u = try diskfree.query("/var/log");
 // or: diskfree.statfs.query(...) — same function, submodule path.
+// For an already-open file or directory: diskfree.fstatfs(fd) — same Usage, same errors.
 std.log.info("{d} MB available of {d} MB", .{
     u.availableBytes() / (1024 * 1024),
     u.totalBytes() / (1024 * 1024),
@@ -141,7 +142,7 @@ unreadable `/proc` file returns `null`, not an error.
 ## Not provided
 
 Filesystem-type-magic → name resolution (`Usage.fs_type_magic` is exposed raw), `/proc/<pid>/mounts`
-for another process (`mountinfo.readMountinfoOf` covers `/proc/<pid>/mountinfo`), `fstatfs`, human/SI
+for another process (`mountinfo.readMountinfoOf` covers `/proc/<pid>/mountinfo`), human/SI
 size formatting, a mount-tree builder, hiding bind mounts of one device (`df`'s policy), non-Linux
 platforms and the `x32` ABI (refused at compile time) are left out; see SPEC *What is deliberately
 not done* and *Backlog / deferred*.
