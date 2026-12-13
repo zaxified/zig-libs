@@ -136,6 +136,12 @@ fn build(cur: *fuzzseed.Cursor, p: *Parts) kc.PrivateKey {
                 k.expanded = p.expanded[0..a.expandedLen().?];
             },
         }
+    } else if (a.isSlh()) {
+        // RFC 9909: the public key is the private key's last 2n bytes.
+        const sl = a.secretLen().?;
+        fill(cur, p.secret[0..sl]);
+        k.secret = p.secret[0..sl];
+        if (flags & 4 != 0) k.public = p.secret[sl - a.publicLen().? .. sl];
     } else {
         fill(cur, p.secret[0..a.secretLen().?]);
         k.secret = p.secret[0..a.secretLen().?];

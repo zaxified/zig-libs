@@ -98,8 +98,7 @@ pub const TrustedDealer = struct {
     }
 };
 
-/// Stack burn of the core dealer (scalars, a few point multiplications).
-const stack_burn = 64 * 1024;
+const stack_burn = common.point_stack_burn;
 
 noinline fn generateCoreSharesBody(self: TrustedDealer, allocator: Allocator, random: std.Random, out_shares: []CoreKeyShare) Error!void {
     const n = self.n;

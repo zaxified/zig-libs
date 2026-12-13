@@ -37,6 +37,7 @@ const er = @import("refresh.zig");
 const ers = @import("reshare.zig");
 const sr = @import("share_refresh.zig");
 const feldman = @import("reshare_feldman.zig");
+const confirmation = @import("confirmation.zig");
 const Shapes = @import("shapes_test.zig").Shapes;
 const pt = @import("protocol_test.zig");
 const sf = @import("share_refresh_fuzz_test.zig");
@@ -197,7 +198,40 @@ fn cloneEr(a: Allocator, s: *const er.Party) !er.Party {
     c.share = try cloneSr(a, &s.share, c.share_sid);
     c.aux = try cloneAux(a, &s.aux, c.aux_sid);
     c.old_moduli = try a.dupe(Int, s.old_moduli);
+    c.new_table = try a.dupe([33]u8, s.new_table);
     return c;
+}
+
+/// One to three damages of a set of confirmations (or none): a flipped octet of any field, a
+/// missing one, another party's, a digest of nothing.
+fn damageConfirmations(comptime S: type, src: *S, c: *[n]?confirmation.Confirmation) void {
+    if (src.index(2) == 0) return;
+    const honest = c.*;
+    for (0..1 + src.index(3)) |_| {
+        const j = src.index(n);
+        switch (src.index(6)) {
+            0 => if (c[j]) |*x| sf.flipByte(S, src, &x.digest),
+            1 => if (c[j]) |*x| sf.flipByte(S, src, &x.r),
+            2 => if (c[j]) |*x| sf.flipByte(S, src, &x.z),
+            3 => c[j] = null,
+            4 => c[j] = honest[otherParty(S, src, j)],
+            else => if (c[j]) |*x| {
+                x.digest = @splat(0);
+            },
+        }
+    }
+}
+
+/// The oracle: every octet of a confirmation is bound, so a slot is right only unchanged.
+fn verdictOf(c: *const [n]?confirmation.Confirmation, honest: *const [n]?confirmation.Confirmation, own: ?usize) struct { bent: Blame, missing: Blame } {
+    var bent: Blame = 0;
+    var missing: Blame = 0;
+    for (c, honest, 0..) |x, h, j| if (own == null or own.? != j) {
+        if (x) |y| {
+            if (!std.meta.eql(y, h.?)) bent |= protocol.bit(j);
+        } else missing |= protocol.bit(j);
+    };
+    return .{ .bent = bent, .missing = missing };
 }
 
 // ═════════════════════════════════════════════════════════════════════════════════════
@@ -220,13 +254,15 @@ const RLabel = enum {
     proof_refused,
     mod_refused,
     fac_refused,
+    confirm_mismatch,
+    confirm_missing,
     terminal,
     skipped_heavy,
 };
 const RMark = fz.Marker(RLabel);
-const r_heavy_labels = [_]RLabel{ .honest, .ignored_damage, .prm_refused, .masked_refused, .proof_refused, .mod_refused, .fac_refused, .skipped_heavy };
+const r_heavy_labels = [_]RLabel{ .honest, .ignored_damage, .prm_refused, .masked_refused, .proof_refused, .mod_refused, .fac_refused, .confirm_mismatch, .confirm_missing, .skipped_heavy };
 
-const ROut = struct { share: CoreKeyShare, aux: AuxInfo, rid: [32]u8 };
+const ROut = struct { share: CoreKeyShare, aux: AuxInfo, rid: [32]u8, conf: er.Confirmation };
 
 /// One run of the three parties under one `sid`.
 const RWorld = struct {
@@ -293,7 +329,9 @@ const RWorld = struct {
             var ax: [n]*const aux_info.Round3 = undefined;
             self.finishArgs(i, &bc, &un, &ax);
             var o: ROut = undefined;
-            o.rid = try c.finish(&bc, &un, &ax, &o.share, &o.aux);
+            var prng = std.Random.DefaultPrng.init(self.seed ^ (0xc0_4f00 + i));
+            o.conf = try c.finish(&bc, &un, &ax, prng.random(), &o.share, &o.aux);
+            o.rid = c.rid;
             try o.share.validate();
             try o.aux.validate();
             self.outs[i] = o;
@@ -350,6 +388,10 @@ const RProbe = struct {
             0 => try expectErr(p.echo(&w.r1), error.WrongStage, "echo out of order"),
             1 => try expectErr(p.round2(&w.ec), error.WrongStage, "round2 out of order"),
             2 => try expectErr(p.round3(&w.r2, prng.random(), &proofs, &uni, &ptrs), error.WrongStage, "round3 out of order"),
+            4 => {
+                const cf: [n]?er.Confirmation = @splat(null);
+                try expectErr(p.confirm(&cf), error.WrongStage, "confirm out of order");
+            },
             else => {
                 var bc: [n]sr.Round3Broadcast = undefined;
                 var un: [n]sr.Round3Unicast = undefined;
@@ -359,7 +401,7 @@ const RProbe = struct {
                     un[j] = uni[j];
                     ax[j] = &sc[0];
                 }
-                try expectErr(p.finish(&bc, &un, &ax, &os, &oa), error.WrongStage, "finish out of order");
+                try expectErr(p.finish(&bc, &un, &ax, prng.random(), &os, &oa), error.WrongStage, "finish out of order");
             },
         }
         try need(p.stage == stage and p.blame == blame and p.failed_part == part, "a wrong-stage call moved the party");
@@ -373,9 +415,10 @@ const RProbe = struct {
             .echoed => 1,
             .decommitted => 2,
             .sent => 3,
+            .finished => 4,
             .done, .failed => null,
         };
-        for (0..4) |k| if (right == null or right.? != k) try self.wrongCall(p, k);
+        for (0..5) |k| if (right == null or right.? != k) try self.wrongCall(p, k);
     }
 
     fn terminal(self: RProbe, p: *er.Party, part: er.Part, blame: Blame, what: []const u8) !void {
@@ -742,15 +785,15 @@ pub fn harnessRefresh(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     if (misuse) try pr.wrongCalls(&p);
     if (len_at == 3) {
         for ([_]usize{ 0, n - 1, n + 1 }) |l| {
-            try expectErr(p.finish(bviews[0..l], uns[0..n], ax_in[0..n], &os, &oa), error.InvalidInput, "finish with wrong-length broadcasts");
-            try expectErr(p.finish(bviews[0..n], uns[0..l], ax_in[0..n], &os, &oa), error.InvalidInput, "finish with wrong-length unicasts");
-            try expectErr(p.finish(bviews[0..n], uns[0..n], ax_in[0..l], &os, &oa), error.InvalidInput, "finish with wrong-length aux messages");
+            try expectErr(p.finish(bviews[0..l], uns[0..n], ax_in[0..n], prng.random(), &os, &oa), error.InvalidInput, "finish with wrong-length broadcasts");
+            try expectErr(p.finish(bviews[0..n], uns[0..l], ax_in[0..n], prng.random(), &os, &oa), error.InvalidInput, "finish with wrong-length unicasts");
+            try expectErr(p.finish(bviews[0..n], uns[0..n], ax_in[0..l], prng.random(), &os, &oa), error.InvalidInput, "finish with wrong-length aux messages");
         }
         try need(p.stage == .sent and sf.sentinelUntouched(&os) and auxUntouched(&oa), "InvalidInput moved the stage or wrote out");
         RMark.mark(.caller_error);
     }
     if (bu != 0 or bb != 0 or bm != 0 or bf != 0) {
-        const f = p.finish(bviews[0..n], uns[0..n], ax_in[0..n], &os, &oa);
+        const f = p.finish(bviews[0..n], uns[0..n], ax_in[0..n], prng.random(), &os, &oa);
         if (bu != 0) {
             try expectErr(f, error.InvalidMaskedShare, "a damaged masked share");
             try pr.terminal(&p, .share_refresh, bu, "finish masked-share blame");
@@ -773,11 +816,11 @@ pub fn harnessRefresh(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     }
 
     // ── success: exactly the honest result ────────────────────────────────────────
-    const rid = try p.finish(bviews[0..n], uns[0..n], ax_in[0..n], &os, &oa);
+    const cf = try p.finish(bviews[0..n], uns[0..n], ax_in[0..n], prng.random(), &os, &oa);
     defer os.deinit();
     defer oa.deinit();
     const h = try w.honestOut(i);
-    try need(hashEql(rid, h.rid), "rid differs from the honest run");
+    try need(hashEql(p.rid, h.rid), "rid differs from the honest run");
     try need(hashEql(os.x, h.share.x) and os.i == h.share.i and os.t == h.share.t, "share differs from the honest run");
     try need(std.mem.eql(u8, &os.shared_public_key, &h.share.shared_public_key), "key moved");
     try need(std.mem.eql(u8, std.mem.sliceAsBytes(os.public_shares), std.mem.sliceAsBytes(h.share.public_shares)), "public table differs from the honest run");
@@ -787,10 +830,33 @@ pub fn harnessRefresh(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     for (oa.pedersen, h.aux.pedersen) |*x, *y| try need(std.meta.eql(x.*, y.*), "ring-Pedersen parameters differ from the honest run");
     try os.validate();
     try oa.validate();
-    try need(p.stage == .done and sf.Probe.secretsWiped(&p.share) and p.aux.p.isZero() and p.aux.q.isZero(), "finish left the party live or unwiped");
+    try need(p.stage == .finished and sf.Probe.secretsWiped(&p.share) and p.aux.p.isZero() and p.aux.q.isZero(), "finish left the party live or unwiped");
     var ptrs = [_]*const CoreKeyShare{ &os, &(try w.honestOut((i + 1) % n)).share };
     var sk: [32]u8 = undefined;
     try spof.reconstructSecretKey(&ptrs, &sk);
+    try pr.wrongCalls(&p);
+
+    // ── confirm ───────────────────────────────────────────────────────────────────
+    try need(hashEql(cf.digest, h.conf.digest), "the confirmation digest differs from the honest run");
+    var honest_conf: [n]?er.Confirmation = undefined;
+    for (&honest_conf, 0..) |*c, j| c.* = (try w.honestOut(j)).conf;
+    var conf = honest_conf;
+    damageConfirmations(S, src, &conf);
+    const v = verdictOf(&conf, &honest_conf, i);
+    if (v.bent != 0 or v.missing != 0) {
+        if (v.bent != 0) {
+            try expectErr(p.confirm(&conf), error.ConfirmationMismatch, "a bent confirmation");
+            RMark.mark(.confirm_mismatch);
+        } else {
+            try expectErr(p.confirm(&conf), error.ConfirmationMissing, "a missing confirmation");
+            RMark.mark(.confirm_missing);
+        }
+        try need(p.stage == .finished and p.failed_part == null and p.blame == (if (v.bent != 0) v.bent else v.missing), "a refused confirmation moved the party or misnamed the senders");
+        conf = honest_conf;
+    }
+    try expectErr(p.confirm(conf[0 .. n - 1]), error.InvalidInput, "confirm with a short slice");
+    try p.confirm(&conf);
+    try need(p.stage == .done and p.blame == 0, "confirm did not finish");
     try pr.wrongCalls(&p);
     if (dmg_r1 or dmg_echo or dmg_dec or dmg_fin) RMark.mark(.ignored_damage) else RMark.mark(.honest);
 }
@@ -857,6 +923,7 @@ fn cloneRs(a: Allocator, s: *const ers.Party) !ers.Party {
     c.sid = try a.dupe(u8, s.sid);
     c.aux_sid = try a.dupe(u8, s.aux_sid);
     c.old_moduli = try a.dupe(Int, s.old_moduli);
+    c.new_table = try a.dupe([33]u8, s.new_table);
     if (s.dealer) |d| {
         var x = d;
         x.allocator = a;
@@ -887,6 +954,7 @@ const SLabel = enum {
     reused_refused,
     params_refused,
     prm_refused,
+    wrong_session,
     dealing_refused,
     share_refused,
     mod_refused,
@@ -916,6 +984,8 @@ const SWorld = struct {
     r2: [new_n]*const aux_info.Round2 = undefined,
     decom: [4]ers.Party = undefined,
     expected: [32]u8 = undefined,
+    /// every new party's confirmation (the shares are the dealt ones combined: no aux work)
+    conf: [new_n]?ers.Confirmation = undefined,
     heavy: bool = false,
     proved: [4]ers.Party = undefined,
     aux3: []aux_info.Round3 = &.{},
@@ -934,8 +1004,8 @@ const SWorld = struct {
             },
             .old_moduli = er.OldModuli.of(&self.kw.aux[0]),
         };
-        self.dealings = @splat(.{ .commitments = &.{} });
-        self.shares = @splat(@splat(.{ .s = @splat(0) }));
+        self.dealings = @splat(.{ .session = @splat(0), .commitments = &.{} });
+        self.shares = @splat(@splat(.{ .session = @splat(0), .s = @splat(0) }));
         for (procs, 0..) |pr, p| {
             var prng = std.Random.DefaultPrng.init(self.seed + p);
             const seat: ?ers.NewSeat = if (pr.new) |j| .{ .index = j, .primes = &self.kw.fresh[j], .old_aux = if (pr.old) |o| &self.kw.aux[o] else null } else null;
@@ -959,8 +1029,22 @@ const SWorld = struct {
         // the old-only dealer's table digest is every honest confirmation
         var c0 = try cloneRs(wa, &self.r1p[0]);
         defer c0.deinit();
-        try need((try c0.finish(&self.dealings, &.{}, &.{})) == null, "an old-only finish returned a confirmation");
+        var prng = std.Random.DefaultPrng.init(self.seed ^ 0xc0_4f);
+        try need((try c0.finish(&self.dealings, &.{}, &.{}, prng.random())) == null, "an old-only finish returned a confirmation");
         self.expected = c0.expected;
+        for (&self.conf, 0..) |*c, j| {
+            var rx: feldman.Receiver = undefined;
+            try feldman.Receiver.init(wa, &self.params.feldman, self.sid, @intCast(j), &rx);
+            defer rx.deinit();
+            var mine: [old_n]feldman.DealtShare = undefined;
+            for (&mine, 0..) |*m, o| m.* = self.shares[o][j];
+            var share: CoreKeyShare = undefined;
+            try rx.finish(&self.dealings, &mine, &share);
+            defer share.deinit();
+            var x: ers.Confirmation = undefined;
+            try confirmation.make(&self.expected, new_n, @intCast(j), &share.x, &share.public_shares[j], prng.random(), &x);
+            c.* = x;
+        }
     }
 
     fn buildHeavy(self: *SWorld) !void {
@@ -990,10 +1074,10 @@ const SWorld = struct {
             var mine: [old_n]feldman.DealtShare = undefined;
             var ax: [new_n]*const aux_info.Round3 = undefined;
             self.finishArgs(j, &mine, &ax);
-            const cf = (try c.finish(&self.dealings, &mine, &ax)).?;
+            var prng = std.Random.DefaultPrng.init(self.seed ^ (0xc0_5000 + j));
+            const cf = (try c.finish(&self.dealings, &mine, &ax, prng.random())).?;
             try need(hashEql(cf.digest, self.expected), "an honest new party's digest differs from the dealer's");
-            var all: [new_n]?ers.Confirmation = @splat(.{ .digest = self.expected });
-            try c.confirm(&all);
+            try c.confirm(&self.conf);
             var o: SOut = undefined;
             try c.takeKeyShare(&o.share, &o.aux);
             try o.share.validate();
@@ -1030,7 +1114,7 @@ const SProbe = struct {
         const w = self.w;
         const stage = p.stage;
         const snap = .{ p.blame_old, p.blame_new, p.failed_part };
-        var shares_out: [new_n]feldman.DealtShare = @splat(.{ .s = @splat(0xab) });
+        var shares_out: [new_n]feldman.DealtShare = @splat(.{ .session = @splat(0xab), .s = @splat(0xab) });
         var prng = std.Random.DefaultPrng.init(1);
         const sc = try scratchOut();
         var ptrs: [new_n]*aux_info.Round3 = .{ &sc[0], &sc[1], &sc[2] };
@@ -1045,7 +1129,7 @@ const SProbe = struct {
             1 => try expectErr(p.echo(&w.aux_r1), error.WrongStage, "echo out of order"),
             2 => try expectErr(p.round2(&w.ec), error.WrongStage, "round2 out of order"),
             3 => try expectErr(p.round3(&w.r2, prng.random(), &ptrs), error.WrongStage, "round3 out of order"),
-            4 => try expectErr(p.finish(&w.dealings, &mine, &ax), error.WrongStage, "finish out of order"),
+            4 => try expectErr(p.finish(&w.dealings, &mine, &ax, prng.random()), error.WrongStage, "finish out of order"),
             5 => try expectErr(p.confirm(&cf), error.WrongStage, "confirm out of order"),
             else => try expectErr(p.takeKeyShare(&os, &oa), error.WrongStage, "takeKeyShare out of order"),
         }
@@ -1084,6 +1168,7 @@ const SProbe = struct {
 };
 
 const DB = struct {
+    session: [32]u8,
     c: [new_t + 2][33]u8,
     l: usize,
 
@@ -1091,11 +1176,12 @@ const DB = struct {
         var b = std.mem.zeroes(DB);
         @memcpy(b.c[0..d.commitments.len], d.commitments);
         b.l = d.commitments.len;
+        b.session = d.session;
         return b;
     }
 
     fn view(self: *const DB) feldman.Dealing {
-        return .{ .commitments = self.c[0..self.l] };
+        return .{ .session = self.session, .commitments = self.c[0..self.l] };
     }
 
     fn same(a: *const DB, b: *const DB) bool {
@@ -1135,7 +1221,6 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     const dmg_deal = src.index(2) == 0;
     const dmg_share = src.index(3) == 0;
     const dmg_aux = src.index(3) == 0;
-    const dmg_conf = src.index(2) == 0;
     const len_at = src.index(8);
     const misuse = src.index(3) == 0;
     var replay = false;
@@ -1345,8 +1430,8 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     }
     db[old_n] = DB.of(w.dealings[0]);
     var sh_in: [old_n + 1]feldman.DealtShare = undefined;
-    for (0..old_n) |o| sh_in[o] = if (nj) |me| w.shares[o][me] else .{ .s = @splat(0) };
-    sh_in[old_n] = .{ .s = @splat(0xee) };
+    for (0..old_n) |o| sh_in[o] = if (nj) |me| w.shares[o][me] else .{ .session = @splat(0), .s = @splat(0) };
+    sh_in[old_n] = .{ .session = @splat(0xee), .s = @splat(0xee) };
     if (dmg_deal) for (0..1 + src.index(3)) |_| {
         const o = src.index(old_n);
         const d = &db[o];
@@ -1402,6 +1487,22 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
             ax_in[j] = c;
         };
     }
+    // another run's session id in some slots: refused before anything else, without an abort
+    if (src.index(3) == 0) for (0..1 + src.index(2)) |_| {
+        const o = src.index(old_n);
+        const other = feldman.sessionId("another run", &w.params.feldman);
+        switch (src.index(4)) {
+            0 => db[o].session = other,
+            1 => sf.flipByte(S, src, &db[o].session),
+            2 => sh_in[o].session = other,
+            else => sf.flipByte(S, src, &sh_in[o].session),
+        }
+    };
+    const session = feldman.sessionId(w.sid, &w.params.feldman);
+    var bsess: Blame = 0;
+    for (dealer_ids) |o| if (oi == null or oi.? != o) {
+        if (!hashEql(db[o].session, session) or (nj != null and !hashEql(sh_in[o].session, session))) bsess |= protocol.bit(o);
+    };
     // the oracle: a dealer's slot is refused when its dealing is unusable, then (new party)
     // when its dealing or its share differs, then the aux messages by sender
     var bdeal: Blame = 0; // unusable dealings (every receiver)
@@ -1427,17 +1528,30 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     const shares_arg: []const feldman.DealtShare = if (nj != null) sh_in[0..old_n] else &empty_shares;
     const aux_arg: []const *const aux_info.Round3 = if (nj != null) ax_in[0..new_n] else &empty_aux;
     if (len_at == 4) {
-        try expectErr(p.finish(dviews[0 .. old_n - 1], shares_arg, aux_arg), error.InvalidInput, "finish with a short dealing slice");
-        try expectErr(p.finish(dviews[0 .. old_n + 1], shares_arg, aux_arg), error.InvalidInput, "finish with a long dealing slice");
+        var len_prng = std.Random.DefaultPrng.init(4);
+        try expectErr(p.finish(dviews[0 .. old_n - 1], shares_arg, aux_arg, len_prng.random()), error.InvalidInput, "finish with a short dealing slice");
+        try expectErr(p.finish(dviews[0 .. old_n + 1], shares_arg, aux_arg, len_prng.random()), error.InvalidInput, "finish with a long dealing slice");
         if (nj != null) {
-            try expectErr(p.finish(dviews[0..old_n], sh_in[0 .. old_n - 1], aux_arg), error.InvalidInput, "finish with a short share slice");
-            try expectErr(p.finish(dviews[0..old_n], shares_arg, ax_in[0 .. new_n - 1]), error.InvalidInput, "finish with a short aux slice");
+            try expectErr(p.finish(dviews[0..old_n], sh_in[0 .. old_n - 1], aux_arg, len_prng.random()), error.InvalidInput, "finish with a short share slice");
+            try expectErr(p.finish(dviews[0..old_n], shares_arg, ax_in[0 .. new_n - 1], len_prng.random()), error.InvalidInput, "finish with a short aux slice");
         }
         try need(p.stage == .proved, "InvalidInput moved the stage");
         SMark.mark(.caller_error);
     }
     if (misuse) try pr.wrongCalls(&p);
-    const fin = p.finish(dviews[0..old_n], shares_arg, aux_arg);
+    var prng = std.Random.DefaultPrng.init(0x7ec6_0000 + pi);
+    if (bsess != 0) {
+        try expectErr(p.finish(dviews[0..old_n], shares_arg, aux_arg, prng.random()), error.WrongSession, "a message of another session");
+        try need(p.stage == .proved and p.failed_part == null and p.blame_old == bsess and p.new_share == null, "WrongSession moved the party or misnamed the slots");
+        SMark.mark(.wrong_session);
+        // the caller drops them and waits for this run's
+        for (db[0..old_n], dviews[0..old_n], sh_in[0..old_n]) |*d, *v, *x| {
+            d.session = session;
+            x.session = session;
+            v.* = d.view();
+        }
+    }
+    const fin = p.finish(dviews[0..old_n], shares_arg, aux_arg, prng.random());
     if (bdeal != 0) {
         try expectErr(fin, error.InvalidDealing, "an unusable dealing");
         try pr.terminal(&p, .dealing, bdeal, 0, "finish dealing blame");
@@ -1470,27 +1584,15 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     if (cf) |c| try need(hashEql(c.digest, p.expected), "the returned confirmation is not the digest");
 
     // ── confirm ───────────────────────────────────────────────────────────────────
-    var conf: [new_n + 1]?ers.Confirmation = @splat(.{ .digest = w.expected });
+    var conf: [new_n + 1]?ers.Confirmation = undefined;
+    conf[0..new_n].* = w.conf;
     conf[new_n] = null;
-    if (dmg_conf) for (0..1 + src.index(3)) |_| {
-        const j = src.index(new_n);
-        switch (src.index(4)) {
-            0 => if (conf[j]) |*c| sf.flipByte(S, src, &c.digest),
-            1 => conf[j] = null,
-            2 => conf[j] = .{ .digest = @splat(0) },
-            else => if (conf[j]) |*c| {
-                c.digest = w.expected;
-                c.digest[0] ^= 1;
-            },
-        }
-    };
-    var bent: Blame = 0;
-    var missing: Blame = 0;
-    for (0..new_n) |j| if (nj == null or j != nj.?) {
-        if (conf[j]) |c| {
-            if (!hashEql(c.digest, p.expected)) bent |= protocol.bit(j);
-        } else missing |= protocol.bit(j);
-    };
+    damageConfirmations(S, src, conf[0..new_n]);
+    const v = verdictOf(conf[0..new_n], &w.conf, nj);
+    const missing = v.missing;
+    // with a changed dealing this process expects another digest: every present one is wrong
+    const everyone = if (nj) |me| peers_of[me] else @as(Blame, 0b111);
+    const bent = if (hashEql(p.expected, w.expected)) v.bent else everyone & ~missing;
     if (len_at == 5) {
         for ([_]usize{ 0, new_n - 1, new_n + 1 }) |l| try expectErr(p.confirm(conf[0..l]), error.InvalidInput, "confirm with a wrong-length slice");
         try need(p.stage == .finished, "InvalidInput moved the stage");
@@ -1509,11 +1611,10 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
         try need(p.stage == .finished and p.failed_part == null and p.blame_old == 0 and p.blame_new == (if (bent != 0) bent else missing), "a refused confirmation moved the party or misnamed the senders");
         if (nj != null) try need(p.new_share != null and p.new_aux != null, "a refused confirmation dropped the outputs");
         // the honest full set arrives (the own slot, if any, is ignored)
-        for (conf[0..new_n]) |*c| c.* = .{ .digest = w.expected };
+        conf[0..new_n].* = w.conf;
         if (!hashEql(p.expected, w.expected)) {
             try expectErr(p.confirm(conf[0..new_n]), error.ConfirmationMismatch, "a late dealing change: every honest confirmation differs");
-            const all = if (nj) |me| peers_of[me] else @as(Blame, 0b111);
-            try need(p.stage == .finished and p.failed_part == null and p.blame_new == all, "late confirmation blame");
+            try need(p.stage == .finished and p.failed_part == null and p.blame_new == everyone, "late confirmation blame");
             SMark.mark(.confirm_mismatch);
             return;
         }
@@ -1542,7 +1643,7 @@ pub fn harnessReshare(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
         try spof.reconstructSecretKey(&ptrs, &sk);
     }
     try pr.wrongCalls(&p);
-    if (dmg_deal or dmg_share or dmg_aux or dmg_conf) SMark.mark(.ignored_damage) else SMark.mark(.honest);
+    if (dmg_deal or dmg_share or dmg_aux or bsess != 0 or bent != 0 or missing != 0) SMark.mark(.ignored_damage) else SMark.mark(.honest);
 }
 
 /// Cost in ReleaseSafe (measured): the reshare tier-0 world adds about 3 s; the seeds are cheap runs.

@@ -10,7 +10,8 @@
 //! * `aux_info` — the aux-info generation of cggmp24 0.7.0, with
 //!   fresh primes;
 //!
-//! plus a refusal of reused moduli. Upstream has no driver that composes the two (its
+//! plus a refusal of reused moduli and a closing confirmation round (`confirmation.zig`).
+//! Upstream has no driver that composes the two (its
 //! non-threshold `key_refresh` does both in one protocol, for additive shares only), so
 //! this composition is not byte-exact against anything; each part is.
 //!
@@ -25,7 +26,12 @@
 //!           broadcast  ψ̂ (share Schnorr proofs)
 //!           p2p        c_ji (share), {Πmod, Πfac} (aux)
 //! finish    share finish, aux finish → CoreKeyShare + AuxInfo (and the epoch id rid)
+//!           digest = H(aux session id, rid, new public shares, every new N, N̂, s, t)
+//!           broadcast  Confirmation {digest, proof that the sender holds its new share}
+//! confirm   every party's Confirmation verifies against the own digest and table → done
 //! ```
+//!
+//! The confirmation round is ours; the crates' own rounds keep their bytes.
 //!
 //! Each part runs under its own session id derived from the caller's `sid`, which must be
 //! unique per run: the share part under `share_sid_label ++ sid` (what a Rust party
@@ -54,12 +60,35 @@
 //! changes, so the store refuses one bound to the old epoch); a presignature kept outside
 //! the store carries no epoch and is the caller's to discard. When every party holds its
 //! new share and aux info, erase the old ones (the old Paillier primes included); on an
-//! abort, keep them. There is no confirmation round (nor in either crate), and `finish`
-//! succeeding here says nothing about the others: a party whose last messages are lost, or
-//! one a malicious party sent a bad masked share or proof, aborts while the others finish.
-//! So the caller collects an acknowledgement from EVERY party before anyone erases; until
-//! then a rerun from the old shares brings that party in. Once the others have erased, its
-//! old share fits nobody's and only a reshare to a new committee can replace it.
+//! abort, keep them.
+//!
+//! **Until `.done`.** `finish` succeeding here says nothing about the others: a party whose
+//! last messages are lost, or one a malicious party sent a bad masked share or proof, aborts
+//! while the others finish. A party confirms only what it holds, so the invariant of the last
+//! round is: **if any party is `.done`, every party had produced its new share before it
+//! confirmed.** Hence, in this order:
+//!
+//! 1. After `finish`, write the new share, the new aux info and the own confirmation to
+//!    durable storage BESIDE the old share. Only then send the confirmation: from that moment
+//!    others may erase, and a party that then loses its new share is out of the key.
+//! 2. Before `.done` neither erase the old share nor sign with the new one.
+//! 3. At `.done` the new share is the key share: erase the old one. Keep the set of
+//!    confirmations and give it to every party that asks; one that got none, or a bent one,
+//!    from a malicious party can check a forwarded one itself.
+//! 4. After a restart `checkConfirmations` gives the verdict of `confirm` from the persisted
+//!    share and confirmation.
+//!
+//! `ConfirmationMissing` and `ConfirmationMismatch` are not aborts: nothing is wiped and
+//! `confirm` can be called again. They cannot tell a slow party from one that aborted, and the
+//! blame on a missing confirmation is a local accusation. **The price** is that both shares
+//! exist until `.done`, so a party that stalls this round lengthens the time in which the old
+//! share can be stolen. The caller needs a deadline (its own; none is final by itself) and
+//! then one of two decisions: pass on the confirmations others hold, or give the refresh up
+//! and repeat it from the old shares. Give up only when EVERY party has said that it is not
+//! `.done` and will not become so (each then erases its new share): one that is `.done` may
+//! have erased its old share already, and it has the confirmations that bring the rest there.
+//! With a party that will say neither, keep both shares; if it is lost for good, the others
+//! reshare to a committee without it.
 //!
 //! Transport: every broadcast reaches every party unchanged (both parts' echo rounds
 //! detect a split but do not repair it); `Round3Unicast` needs an authenticated channel,
@@ -70,6 +99,7 @@ const burn = @import("burn.zig");
 const sr = @import("share_refresh.zig");
 const protocol = @import("protocol.zig");
 const aux_info = @import("aux_info.zig");
+const confirmation = @import("confirmation.zig");
 const common = @import("common.zig");
 const Int = @import("num.zig").Int;
 const Allocator = std.mem.Allocator;
@@ -96,12 +126,29 @@ pub const Error = sr.Error || aux_info.Error || error{
     /// `init`, a peer's in `round3`, blamed), or a new prime equals one of this party's
     /// old Paillier primes (`init`).
     ReusedModulus,
+    /// A confirmation that is present is not that party's for this run: another digest, or its
+    /// proof does not verify (`blame`; it names whose slot it is, not who bent it on the way).
+    /// Not an abort: the stage stays `.finished`.
+    ConfirmationMismatch,
+    /// Some party's confirmation has not arrived (named in `blame`). Not an abort: call
+    /// `confirm` again when it does.
+    ConfirmationMissing,
 };
+
+/// "I hold my new share of this refresh", broadcast after `finish`. Public.
+pub const Confirmation = confirmation.Confirmation;
+
+/// The verdict of `Party.confirm` without a `Party`, for a process that restarted after
+/// `finish`: `checkConfirmations(&own.digest, new_share.public_shares, new_share.i, set,
+/// &blame)`. The same code as `confirm`.
+pub const checkConfirmations = confirmation.check;
 
 /// Which part of the composition failed.
 pub const Part = enum { share_refresh, aux_info, reused_modulus };
 
-pub const Stage = enum { round1, echoed, decommitted, sent, done, failed };
+/// `finished`: the new share is out, the others' confirmations are not all in. `done`: they
+/// are, and the old share may be erased.
+pub const Stage = enum { round1, echoed, decommitted, sent, finished, done, failed };
 
 pub const Round1 = struct {
     share: sr.Round1,
@@ -193,7 +240,29 @@ pub fn peerReuse(aux: *const aux_info.Party, decommitments: []const *const aux_i
     return blame;
 }
 
-/// One party of a refresh. `init`, `round1`, `echo`, `round2`, `round3`, `finish`; every
+/// What every confirmation of one refresh carries: SHA-256 over a label, the aux part's session
+/// id (the label of that part, `keyDigest` of the old share and the caller's `sid`), the epoch
+/// id `rid`, the new public-share table and every party's new aux parameters. Public values.
+fn confirmationDigest(aux_sid: []const u8, rid: *const [32]u8, share: *const CoreKeyShare, aux: *const AuxInfo) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("zig-libs threshold_ecdsa refresh confirm v1");
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, aux_sid.len, .big);
+    h.update(&b);
+    h.update(aux_sid);
+    h.update(rid);
+    std.mem.writeInt(u64, &b, share.public_shares.len, .big);
+    h.update(&b);
+    for (share.public_shares) |*x| h.update(x);
+    var m: [384]u8 = undefined;
+    for (aux.n, aux.pedersen) |*n, *p| for ([_]*const Int{ n, &p.hat_n, &p.s, &p.t }) |x| {
+        x.toBytesBE(&m) catch unreachable; // below a 3072-bit modulus: `aux_info` checked it
+        h.update(&m);
+    };
+    return h.finalResult();
+}
+
+/// One party of a refresh. `init`, `round1`, `echo`, `round2`, `round3`, `finish`, `confirm`; every
 /// received slice is indexed by party (`n` slots, the own one ignored).
 pub const Party = struct {
     allocator: Allocator,
@@ -214,7 +283,12 @@ pub const Party = struct {
     /// Outputs held between a part's finish and the hand-over (an `OutOfMemory` retry).
     new_share: ?CoreKeyShare,
     new_aux: ?AuxInfo,
+    /// The epoch id, from `finish` on.
     rid: [32]u8,
+    /// The digest every confirmation must carry, and the new public-share table its proof is
+    /// checked against (`n` entries). Set by `finish`; public.
+    expected: [32]u8,
+    new_table: [][33]u8,
 
     /// `share` (validated, `CoreKeyShare.validate`) and `old_aux` are this party's current
     /// key share and aux info (`old_aux.n.len` = the share's `n`); `primes` its FRESH primes
@@ -237,6 +311,8 @@ pub const Party = struct {
         errdefer allocator.free(share_sid);
         const aux_sid = try std.mem.concat(allocator, u8, &.{ aux_sid_label, &keyDigest(share), sid });
         errdefer allocator.free(aux_sid);
+        const new_table = try allocator.alloc([33]u8, n);
+        errdefer allocator.free(new_table);
         out.* = .{
             .allocator = allocator,
             .i = share.i,
@@ -253,6 +329,8 @@ pub const Party = struct {
             .new_share = null,
             .new_aux = null,
             .rid = undefined,
+            .expected = undefined,
+            .new_table = new_table,
         };
         sr.Party.init(allocator, share, share_sid, random, &out.share) catch |e| {
             out.* = undefined;
@@ -273,6 +351,7 @@ pub const Party = struct {
         self.allocator.free(self.share_sid);
         self.allocator.free(self.aux_sid);
         self.allocator.free(self.old_moduli);
+        self.allocator.free(self.new_table);
         self.* = undefined;
     }
 
@@ -356,15 +435,17 @@ pub const Party = struct {
 
     /// Output: the share part's finish (`broadcasts`, `unis` as in `share_refresh`), the aux
     /// part's (`aux_received[j]` = what party j sent), then hands over the new key share
-    /// and aux info (the caller `deinit`s both) and returns the epoch id rid. On error the
-    /// outputs are untouched.
-    pub fn finish(self: *Party, broadcasts: []const sr.Round3Broadcast, unis: []const sr.Round3Unicast, aux_received: []const *const aux_info.Round3, out_share: *CoreKeyShare, out_aux: *AuxInfo) Error![32]u8 {
-        const r = self.finishBody(broadcasts, unis, aux_received, out_share, out_aux);
+    /// and aux info (the caller `deinit`s both) and returns the confirmation to broadcast once
+    /// both are in durable storage (see "Until `.done`"). `random` is a CSPRNG (the nonce of the
+    /// confirmation's proof). `rid` is the epoch id from here on. On error the outputs are
+    /// untouched.
+    pub fn finish(self: *Party, broadcasts: []const sr.Round3Broadcast, unis: []const sr.Round3Unicast, aux_received: []const *const aux_info.Round3, random: std.Random, out_share: *CoreKeyShare, out_aux: *AuxInfo) Error!Confirmation {
+        const r = self.finishBody(broadcasts, unis, aux_received, random, out_share, out_aux);
         burn.stack(stack_burn);
         return r;
     }
 
-    noinline fn finishBody(self: *Party, broadcasts: []const sr.Round3Broadcast, unis: []const sr.Round3Unicast, aux_received: []const *const aux_info.Round3, out_share: *CoreKeyShare, out_aux: *AuxInfo) Error![32]u8 {
+    noinline fn finishBody(self: *Party, broadcasts: []const sr.Round3Broadcast, unis: []const sr.Round3Unicast, aux_received: []const *const aux_info.Round3, random: std.Random, out_share: *CoreKeyShare, out_aux: *AuxInfo) Error!Confirmation {
         if (self.stage != .sent) return error.WrongStage;
         const n = self.n;
         if (broadcasts.len != n or unis.len != n or aux_received.len != n) return error.InvalidInput;
@@ -384,6 +465,12 @@ pub const Party = struct {
             };
             self.new_aux = a;
         }
+        const s = &self.new_share.?;
+        @memcpy(self.new_table, s.public_shares);
+        self.expected = confirmationDigest(self.aux_sid, &self.rid, s, &self.new_aux.?);
+        var out: Confirmation = undefined;
+        // the share part validated the share
+        confirmation.make(&self.expected, n, self.i, &s.x, &self.new_table[self.i], random, &out) catch unreachable;
         out_share.* = self.new_share.?;
         out_aux.* = self.new_aux.?;
         self.new_share = null;
@@ -391,7 +478,47 @@ pub const Party = struct {
         // the aux party keeps a copy of p, q until deinit: wipe it now
         self.aux.p.wipe();
         self.aux.q.wipe();
+        self.stage = .finished;
+        return out;
+    }
+
+    /// `confirmations[j]` is what party j sent (`n` slots, the own one ignored; null: nothing
+    /// arrived yet). All right: `.done`, and only now may the old share be erased and the new
+    /// one be used. Otherwise `ConfirmationMismatch` (some present one is wrong) or
+    /// `ConfirmationMissing`, `blame` naming the slots; nothing is wiped and the stage stays
+    /// `.finished`: call again with a fuller set. See "Until `.done`".
+    pub fn confirm(self: *Party, confirmations: []const ?Confirmation) Error!void {
+        if (self.stage != .finished) return error.WrongStage;
+        try confirmation.check(&self.expected, self.new_table, self.i, confirmations, &self.blame);
         self.stage = .done;
-        return self.rid;
     }
 };
+
+// ── tests ────────────────────────────────────────────────────────────────────────────
+
+test "refresh: the confirmation digest, computed independently, and every input counts" {
+    const testing = std.testing;
+    var table = [2][33]u8{ @splat(2), @splat(3) };
+    const share: CoreKeyShare = .{ .allocator = testing.allocator, .i = 0, .t = 2, .shared_public_key = @splat(2), .public_shares = &table, .x = @splat(1) };
+    var n = [2]Int{ Int.fromU64(0x0102), Int.fromU64(0x0304) };
+    var ped: [2]protocol.PedersenParams = undefined;
+    for (&ped, 0..) |*p, j| p.* = .{ .hat_n = Int.fromU64(0x10 + j), .s = Int.fromU64(0x20 + j), .t = Int.fromU64(0x30 + j) };
+    const aux: AuxInfo = .{ .allocator = testing.allocator, .p = Int.zero, .q = Int.zero, .n = &n, .pedersen = &ped };
+    const rid: [32]u8 = @splat(7);
+    const base = confirmationDigest("aux", &rid, &share, &aux);
+
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("zig-libs threshold_ecdsa refresh confirm v1");
+    h.update(&.{ 0, 0, 0, 0, 0, 0, 0, 3 });
+    h.update("aux");
+    h.update(&rid);
+    h.update(&.{ 0, 0, 0, 0, 0, 0, 0, 2 });
+    h.update(&table[0]);
+    h.update(&table[1]);
+    const low = [2][4]u16{ .{ 0x0102, 0x10, 0x20, 0x30 }, .{ 0x0304, 0x11, 0x21, 0x31 } };
+    for (low) |party| for (party) |x| {
+        h.update(&@as([382]u8, @splat(0)));
+        h.update(&.{ @intCast(x >> 8), @truncate(x) });
+    };
+    try testing.expectEqualSlices(u8, &h.finalResult(), &base);
+}
