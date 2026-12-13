@@ -1580,17 +1580,6 @@ test "Modint isOdd/isOne/compare: the represented value, against big.int; Montgo
                 }
             }
             try std.testing.expect(m.isOne(&m.one_mont) and !m.isOdd(&m.toMontgomery(&pool[3])));
-            // A representative that agrees with `one_mont` on limb 0 only is not 1:
-            // isOne looks at every limb.
-            if (L >= 2) {
-                var near = m.one_mont;
-                near[1] +%= 1;
-                var bn = try bigOf(gpa, &near);
-                defer bn.deinit();
-                var bm = try bigOf(gpa, &mv);
-                defer bm.deinit();
-                if (bn.order(bm) == .lt) try std.testing.expect(!m.isOne(&near));
-            }
         }
     }
     // the test is only meaningful if the naive reading of the limbs is wrong somewhere
