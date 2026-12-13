@@ -2206,11 +2206,17 @@ test "live: insert -> get -> dump -> delete round-trip (needs a netns)" {
     );
 }
 
-/// Whether `/proc/sys/net/netfilter/nf_conntrack_events` reads `0` (conntrack event
-/// delivery is off in this namespace).
+/// Whether conntrack event delivery is off in this namespace: the sysctl
+/// `/proc/sys/net/netfilter/nf_conntrack_events` reads `0`, or it does not exist (the file is
+/// there only when the kernel has `CONFIG_NF_CONNTRACK_EVENTS`, so a missing one means no
+/// event is ever sent). Any other failure to open it counts as "not disabled".
 fn eventsDisabled() bool {
     const fd_rc = linux.open("/proc/sys/net/netfilter/nf_conntrack_events", .{ .CLOEXEC = true }, 0);
-    if (linux.errno(fd_rc) != .SUCCESS) return false;
+    switch (linux.errno(fd_rc)) {
+        .SUCCESS => {},
+        .NOENT => return true,
+        else => return false,
+    }
     const fd: i32 = @intCast(fd_rc);
     defer _ = linux.close(fd);
     var b: [1]u8 = undefined;
