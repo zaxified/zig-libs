@@ -294,7 +294,7 @@ declare -A TARGETS=(
     # ── 2026-12-12: Matrix verification and key backup ──
     [matrix-sas]="exchange macs"
     [matrix-backup]="recovery storage passphrase backup"
-    [matrix-crypto]="upload share receive room signing sas"
+    [matrix-crypto]="upload share receive room signing sas code"
     # ── 2026-10-10: ct-wave: MLS key schedule, secret tree, PrivateMessage ──
     [mls]="ks tree priv group mldsa"
     # ── 2026-10-10: ct-wave: OTP shared secret, codes, otpauth URI ──
@@ -872,6 +872,7 @@ declare -A PATTERN=(
     [matrix-crypto/room]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [matrix-crypto/signing]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [matrix-crypto/sas]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
+    [matrix-crypto/code]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [olm/session]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
     [olm/account]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
     [olm/codec]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
@@ -1341,6 +1342,7 @@ declare -A LABEL=(
     [matrix-crypto/room]='matrix-crypto room message both ways (outbound and inbound room key tainted)'
     [matrix-crypto/signing]='matrix-crypto cross-signing keys made, used, exported, imported (account and cross-signing seeds tainted)'
     [matrix-crypto/sas]='matrix-crypto verification by emoji, both sides (account, ephemeral and shared secrets tainted)'
+    [matrix-crypto/code]='matrix-crypto verification by QR code, both sides (account, cross-signing seeds and the secret of the code tainted)'
     [olm/session]='olm 3DH + ratchet both ways, pre-key and normal messages (identity, one-time, ratchet secrets tainted)'
     [olm/account]='olm Account sign/verify, key generation, one-time key lookup/removal (secrets tainted)'
     [olm/codec]='olm Account/Session toBytes/fromBytes (every secret tainted)'

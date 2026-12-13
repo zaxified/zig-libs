@@ -179,6 +179,45 @@ test "a sync of many small events costs memory for what it says, not for what is
     }
 }
 
+test "events of a room that are not for this device cost what they say" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const room = "!r:example.org";
+    for (0..verification.max_with_others) |i| {
+        const v = try w.m.receiveRoomVerification(a, w.fixed.io(), t0, room, try json.build(a, .{
+            .type = "m.room.message",
+            .sender = try a.print("@u{d}:example.org", .{i}),
+            .event_id = try a.print("$asks {d}", .{i}),
+            .origin_server_ts = t0,
+            .content = .{ .msgtype = "m.key.verification.request", .to = alice.user, .from_device = "D", .methods = try json.strings(a, &.{"m.sas.v1"}) },
+        }));
+        try testing.expect(v.?.state == .asked);
+    }
+    // Who answers: nobody we know, or another device of our user; to what: nothing, or
+    // something in another room.
+    for ([_][]const u8{ bob, "@u1:example.org", alice.user }) |sender| for ([_][]const u8{ "$nothing", "$asks 1" }) |id| for ([_][]const u8{ "ready", "cancel", "mac" }) |kind| {
+        const event = try json.build(a, .{
+            .type = try a.print("m.key.verification.{s}", .{kind}),
+            .sender = sender,
+            .event_id = "$e",
+            .content = .{ .from_device = "D", .@"m.relates_to" = .{ .rel_type = "m.reference", .event_id = id } },
+        });
+        var meter: Meter = .{};
+        w.m.gpa = meter.allocator();
+        w.memory.gpa = meter.allocator();
+        defer w.m.gpa = testing.allocator;
+        defer w.memory.gpa = testing.allocator;
+        var arena: std.heap.ArenaAllocator = .init(meter.allocator());
+        defer arena.deinit();
+        try testing.expectEqual(null, try w.m.receiveRoomVerification(arena.allocator(), w.fixed.io(), t0, "!elsewhere:example.org", event));
+        errdefer std.debug.print("{s} {s} {s}: {any}\n", .{ sender, id, kind, meter });
+        try testing.expect(meter.total <= 16 * (try json.text(a, event)).len);
+    };
+    try testing.expectEqual(verification.max_with_others, try w.stored(.verifications));
+}
+
 /// A message of `f` whose sender says that its ed25519 key is `claimed`.
 fn claiming(w: *World, f: *harness.Fake, now_ms: i64, claimed: *const [32]u8) !machine.ToDevice {
     const a = w.a();

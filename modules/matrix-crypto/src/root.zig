@@ -10,7 +10,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys, encrypted messages and verification by emoji, over a caller-supplied transactional store.",
+    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys, encrypted messages and verification by emoji or QR code, over a caller-supplied transactional store.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -49,6 +49,7 @@ pub const Prepared = machine.Prepared;
 pub const Blocked = machine.Blocked;
 pub const LeftOut = machine.LeftOut;
 pub const Verification = machine.Verification;
+pub const VerificationMethods = machine.VerificationMethods;
 pub const Request = request.Request;
 pub const RequestId = request.RequestId;
 pub const Store = store.Store;
@@ -68,5 +69,7 @@ test {
     _ = @import("review_test.zig");
     _ = @import("bounds_test.zig");
     _ = @import("verification_test.zig");
+    _ = @import("verification_code_test.zig");
+    _ = @import("verification_room_test.zig");
     _ = @import("fuzz_test.zig");
 }
