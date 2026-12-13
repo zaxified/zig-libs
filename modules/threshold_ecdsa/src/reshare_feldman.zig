@@ -72,8 +72,7 @@ pub const Blame = protocol.Blame;
 pub const ChainCode = hd.ChainCode;
 const max_parties = protocol.max_parties;
 
-/// Stack burn of the secret entry points (scalar and point work only).
-const stack_burn = 64 * 1024;
+const stack_burn = common.point_stack_burn;
 
 pub const Error = error{
     /// `Params` that fail `Params.validate`, an index out of range, a slice of the wrong

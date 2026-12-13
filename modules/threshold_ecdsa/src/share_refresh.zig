@@ -72,8 +72,7 @@ pub const upstream_rev = "04e1dd42afe3aad5d72348db730b0937411f7f66";
 
 const prefix = "dfns.cggmp24.key_refresh.threshold.";
 
-/// Stack burn of the secret entry points (scalar and point work only, as keygen).
-const stack_burn = 64 * 1024;
+const stack_burn = common.point_stack_burn;
 
 pub const Error = error{
     /// An execution id longer than 256 bytes, or a received slice whose length is not `n`.

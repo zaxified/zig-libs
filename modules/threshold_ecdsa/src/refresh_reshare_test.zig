@@ -120,9 +120,9 @@ const RefreshRun = struct {
     }
 
     /// Rounds 3 and finish; outputs to `out_s`, `out_a`, every party's confirmation to `conf`.
-    /// `cheat`: that party sends `victim` a bent masked share. The victim aborts, and every
+    /// `cheat`: that party sends `victim` a bent masked share, or a bent Πfac proof. The victim aborts, and every
     /// party before it in the order has its outputs (the victim must be the last one).
-    fn finish(r: *RefreshRun, random: std.Random, out_s: []CoreKeyShare, out_a: []AuxInfo, cheat: ?struct { from: usize, victim: usize }) !void {
+    fn finish(r: *RefreshRun, random: std.Random, out_s: []CoreKeyShare, out_a: []AuxInfo, cheat: ?struct { from: usize, victim: usize, what: enum { masked_share, fac_proof } = .masked_share }) !void {
         const n = r.n;
         const t: usize = r.parties[0].t;
         const a = testing.allocator;
@@ -152,8 +152,17 @@ const RefreshRun = struct {
             }
             if (cheat) |c| if (i == c.victim) {
                 std.debug.assert(i == n - 1);
-                u[c.from].c[31] ^= 1;
-                try testing.expectError(error.InvalidMaskedShare, p.finish(b[0..n], u[0..n], recv[0..n], random, &out_s[i], &out_a[i]));
+                switch (c.what) {
+                    .masked_share => {
+                        u[c.from].c[31] ^= 1;
+                        try testing.expectError(error.InvalidMaskedShare, p.finish(b[0..n], u[0..n], recv[0..n], random, &out_s[i], &out_a[i]));
+                    },
+                    .fac_proof => {
+                        const z1 = &aux3[c.from * n + i].fac_proof.z1;
+                        z1.* = z1.add(&Int.fromU64(1));
+                        try testing.expectError(error.InvalidFacProof, p.finish(b[0..n], u[0..n], recv[0..n], random, &out_s[i], &out_a[i]));
+                    },
+                }
                 return;
             };
             r.conf[i] = try p.finish(b[0..n], u[0..n], recv[0..n], random, &out_s[i], &out_a[i]);
@@ -385,6 +394,46 @@ test "refresh.Party: one bad masked share stops every party before .done; nobody
     // are still there and still the key; the refresh is repeated from them
     for (run.parties[0..n]) |*p| try testing.expect(p.stage != .done);
     try testing.expectEqualSlices(u8, &(try secretOf(key.shares[0..n])), &(try secretOf(&.{ key.shares[2], key.shares[0] })));
+}
+
+test "refresh.Party: a bad Πfac proof to one party blames its sender, gives out nothing and stops every party before .done" {
+    const n = 3;
+    var key: Key = .{};
+    try key.deal(n, 2, 0, 0x7e_f600);
+    defer key.deinit();
+    var fresh: [n]Primes = undefined;
+    try loadPrimes(&fresh, n);
+    defer for (&fresh) |*p| p.wipe();
+    var prng = std.Random.DefaultPrng.init(0x7e_f601);
+    const random = prng.random();
+    var run: RefreshRun = .{ .n = n };
+    defer run.deinit();
+    try run.start(&key, &fresh, "zig-libs dkg ecdsa_test: bad fac", random);
+    try run.echoAndDecommit();
+    var new_s: [n]CoreKeyShare = undefined;
+    var new_a: [n]AuxInfo = undefined;
+    // Everything else party 1 sends is honest, its Πmod proof and its masked share included.
+    // The share part of party 2 has finished by the time the proof is looked at.
+    @memset(std.mem.asBytes(&new_s[2]), 0x5a);
+    @memset(std.mem.asBytes(&new_a[2]), 0x5a);
+    try run.finish(random, &new_s, &new_a, .{ .from = 1, .victim = 2, .what = .fac_proof });
+    defer for (new_s[0..2], new_a[0..2]) |*s, *x| {
+        s.deinit();
+        x.deinit();
+    };
+    const victim = &run.parties[2];
+    try testing.expectEqual(er.Stage.failed, victim.stage);
+    try testing.expectEqual(er.Part.aux_info, victim.failed_part.?);
+    try testing.expectEqual(protocol.bit(1), victim.blame);
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&new_s[2]), 0x5a));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&new_a[2]), 0x5a));
+    try testing.expectError(error.WrongStage, victim.confirm(run.conf[0..n]));
+    // and without its confirmation nobody else erases the old share
+    for (run.parties[0..2]) |*p| {
+        try testing.expectError(error.ConfirmationMissing, p.confirm(run.conf[0..n]));
+        try testing.expectEqual(protocol.bit(2), p.blame);
+        try testing.expectEqual(er.Stage.finished, p.stage);
+    }
 }
 
 test "refresh.Party: a confirmation withheld from or bent for one party is settled by a forwarded one; a restart reaches the same verdict" {

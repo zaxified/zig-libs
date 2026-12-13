@@ -1078,7 +1078,14 @@ tfhe	ReleaseFast	noise	1	0	bf2fd88be74b1e41	57f844d8aeb1660a
 # protocol.zig:313; reshare.zig `init`/`finish`), `jointCommitments` and
 # `newPublicShares` (reshare.zig). No branch inside the arithmetic. Bound kept.
 # 2026-12-12: 85 in-file (re-measured; same classes).
-threshold_ecdsa	ReleaseFast	reshare	1	<=110	c5453e40478ddc43	2d7bccb3fa55f5a8
+# 2026-12-13, every threshold_ecdsa row on `k256` (was std's secp256k1), measured native /
+# `-Dcpu=x86_64`, same bounds: prims 4/4, keygen 41/43, refresh 49/51, sign 166/166, aux 109/109,
+# reshare 80/85, confirm 7/7. Read by innermost frames on both CPUs: where std's `rejectIdentity`
+# stood there is now one jump of `k256`'s (group.zig `rejectIdentityOneBranch`); the classes are
+# those listed here and below. The portable extras: the echo-hash compare in `round2` (`mem.eql`,
+# public, +2 in keygen and refresh) and `k256`'s `rejectIdentity` split in two on a public point
+# (`glvCombine`, +5 in reshare). No context in a table select.
+threshold_ecdsa	ReleaseFast	reshare	1	<=110	42b7a05dd4995e2d	2d7bccb3fa55f5a8
 # 2026-12-12: rows for the protocol parties (grade evidence). One party (index 0) with its
 # secrets and every byte it draws tainted, clean peers; what it broadcasts is declassified
 # where it is finished (`common.declassify`). Measured in-file: prims 4, keygen 48, refresh 57,
@@ -1098,24 +1105,22 @@ threshold_ecdsa	ReleaseFast	reshare	1	<=110	c5453e40478ddc43	2d7bccb3fa55f5a8
 # `signing.computeRound3` (std scalar addition compiled to a `je` on the carry).
 # `aux` leaves the peer's public work out (a whole two-party run takes ~33 min here; target
 # `auxparty`, by hand, 2026-12-12: 115 contexts, the same classes). `aux` ~10 min and `sign` ~5 min per run, three runs each.
-threshold_ecdsa	ReleaseFast	prims	1	4	471b0113a59cca1e	78a8046a1e0205d7
-threshold_ecdsa	ReleaseFast	keygen	1	<=60	471b0113a59cca1e	088bc4e9906e8505
-threshold_ecdsa	ReleaseFast	refresh	1	<=70	471b0113a59cca1e	90c521a32c157100
-threshold_ecdsa	ReleaseFast	sign	1	<=190	471b0113a59cca1e	e580dc5bbf4e20f5
-threshold_ecdsa	ReleaseFast	aux	1	<=125	471b0113a59cca1e	6cf803c908ed8914
+threshold_ecdsa	ReleaseFast	prims	1	4	a37d1c0650c2961d	78a8046a1e0205d7
+threshold_ecdsa	ReleaseFast	keygen	1	<=60	a37d1c0650c2961d	088bc4e9906e8505
+threshold_ecdsa	ReleaseFast	refresh	1	<=70	a37d1c0650c2961d	90c521a32c157100
+threshold_ecdsa	ReleaseFast	sign	1	<=190	a37d1c0650c2961d	e580dc5bbf4e20f5
+threshold_ecdsa	ReleaseFast	aux	1	<=125	a37d1c0650c2961d	6cf803c908ed8914
 # 2026-12-13: `confirm` = `confirmation.make`, the proof of the new share that closes a refresh or a
 # reshare (the share, the nonce and its randomness tainted; `R` and the response are published).
-# Measured in-file: 8 native, 9 at `-Dcpu=x86_64`. The 8 were read and are of the classes above:
-# std `Scalar.fromBytes` on the share and on the nonce, std `reduce48` x2 and the zero-draw verdict
-# in `hashrng.scalar`, std secp256k1's identity check after the secret `mul` x2, `toSec1` on `R`.
-# No context at the response `k + e*x`.
-# The ninth is NOT one of those classes: a branch on a secret. At baseline x86_64 LLVM turns std's
-# bitmask select `cmovznzU64` (in `pcSelect`, the constant-time table lookup of
-# `Secp256k1.mul`) into `test $0x100 / je` for one limb, taken by whether a nibble of the secret
-# scalar is 1 (read in the disassembly). `pcMul16` is one function shared by every target, so
-# every secret `common.mulSecret` of that build has it. Native (AVX2 host) does not. OPEN, see
-# the module's SPEC § Backlog.
-threshold_ecdsa	ReleaseFast	confirm	1	<=12	04a64489bace9a3d	8f3b868dfa91d624
+# Measured in-file: 7 native, 7 at `-Dcpu=x86_64`, all of the classes above: std
+# `Scalar.fromBytes` on the share and on the nonce, std `reduce48` x2 and the zero-draw verdict in
+# `hashrng.scalar`, `k256`'s identity check after the secret `mul`, `toSec1` on `R`. No context at
+# the response `k + e*x`.
+# On std's secp256k1 (until 2026-12-13) the portable run had one more, and it was a branch on a
+# secret: LLVM turned std's bitmask select `cmovznzU64` (in `pcSelect`, the table lookup of `mul`)
+# into `test $0x100 / je` for one limb, taken by whether a nibble of the secret scalar is 1 (read
+# in the disassembly). That is why the module multiplies on `k256`.
+threshold_ecdsa	ReleaseFast	confirm	1	<=12	5d4d169d14d51b48	8f3b868dfa91d624
 # aescbc — the two padding strippers, the only place this module does its own
 # arithmetic over a secret. ⭐ The claim these rows test is NOT "zero": both
 # functions END in `if (invalid != 0) return error.InvalidPadding` and return

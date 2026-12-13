@@ -53,9 +53,10 @@ pub const meta = .{
     // between parties or global.
     .concurrency = .single_owner,
     .model_after = "LFDT-Lockness cggmp24 0.7.0 (Rust; CGGMP24, IACR ePrint 2021/060) byte for byte; share refresh after the upstream-WIP cggmp24-key-refresh 0.7.0-alpha.4; resharing after Desmedt-Jajodia (1997) / Wong-Wang-Wing (2002), structured like bnb-chain/tss-lib resharing",
-    // `montint`: the constant-time Montgomery arithmetic under `num.Int` (Paillier,
-    // ring-Pedersen and the proofs' moduli).
-    .deps = .{"montint"},
+    // `k256`: the secp256k1 point type, for its constant-time `mul`. `montint`: the
+    // constant-time Montgomery arithmetic under `num.Int` (Paillier, ring-Pedersen and
+    // the proofs' moduli).
+    .deps = .{ "k256", "montint" },
 };
 
 // ── protocols ──────────────────────────────────────────────────────────────────────────

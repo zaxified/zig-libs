@@ -740,13 +740,13 @@ declare -A PATTERN=(
     [tfhe/decrypt]='tfhe[.]zig|torus[.]zig|poly[.]zig|ntt[.]zig'
     [tfhe/bootstrap]='tfhe[.]zig|gadget[.]zig|poly[.]zig|torus[.]zig|ntt[.]zig'
     [tfhe/noise]='noise[.]zig|tfhe[.]zig'
-    [threshold_ecdsa/prims]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/keygen]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/refresh]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/sign]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/aux]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/confirm]='confirmation[.]zig|common[.]zig|hashrng[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/reshare]='reshare_feldman[.]zig|protocol[.]zig|common[.]zig|keygen[.]zig|secp256k1[.]zig|scalar[.]zig'
+    [threshold_ecdsa/prims]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/keygen]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/refresh]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/sign]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/aux]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/confirm]='confirmation[.]zig|common[.]zig|hashrng[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/reshare]='reshare_feldman[.]zig|protocol[.]zig|common[.]zig|keygen[.]zig|group[.]zig|scalar[.]zig'
     # ⛔ `fmt[.]zig` is DELIBERATELY ABSENT even though `bytesToHex`/`hexToBytes`
     # live there and ARE the subject of the hex rows. It is also in WITNESS, and
     # PATTERN is tested first against the WHOLE paragraph, so listing it would
