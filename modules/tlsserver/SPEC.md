@@ -135,7 +135,9 @@ those the key can make and the client offers); the suite is the client's first e
 group is the client's first `supported_groups` entry the server enables (with
 `Config.server_order`, suite and group go by the server's lists instead, BoringSSL
 `SSL_OP_CIPHER_SERVER_PREFERENCE`; `Config.server_suite_order` does that for the suite only,
-so the group still follows the client and costs no HelloRetryRequest) — every one of these without a match
+so the group still follows the client and costs no HelloRetryRequest, and
+`Config.prioritize_chacha` does the same but for a client with ChaCha20 in front: *Suite order*
+below) — every one of these without a match
 is `handshake_failure`; compression other than exactly null is `illegal_parameter`; no
 `key_share` is `handshake_failure`, two shares of one group or a share that does not exchange
 (`kex`: wrong length, low order) `illegal_parameter`, no share for the chosen group
@@ -154,6 +156,19 @@ data flows. Early data is taken only with `Config.early_data` (*0-RTT* below); o
 the client sent under a 0-RTT key are skipped (up to 2^14 octets, or `EarlyData.max_size`). Every refusal queues its alert in `pendingOutput` (sealed once the server
 sends protected) and leaves the connection dead (`error.Closed` afterwards); every key and secret
 is wiped at that moment. `close` queues close_notify and keeps reading.
+
+**Suite order** (`Config.prioritize_chacha`, opt-in; OpenSSL `SSL_OP_PRIORITIZE_CHACHA` with
+`SSL_OP_CIPHER_SERVER_PREFERENCE`). The server's order decides, unless the client's own first
+suite is a ChaCha20-Poly1305 one: that client has no AES hardware and gets
+TLS_CHACHA20_POLY1305_SHA256, if it offers that and `cipher_suites` has it (wherever in it).
+The client's first suite is the first that is neither GREASE nor one of the signalling values
+0x00ff and 0x5600; RFC 7905's TLS 1.2 suites (0xcca8–0xccae) count, as in OpenSSL. OpenSSL also
+skips suites it does not know; here an unknown one is the client's preference, since what a
+client puts before ChaCha20 (AEGIS, AES-CCM) is AES-based. Go decides by the same signal from the
+other side (AES-GCM first or not). The choice is made once: after a HelloRetryRequest the
+ServerHello keeps the suite it named, and the second ClientHello must list the same suites in
+the same order. A ticket resumes only under the suite it was issued under, so one from before the
+client changed its order costs a full handshake, its binder unchecked.
 
 **Resumption** (RFC 8446 §2.2, §4.2.11, §4.6.1; rustls 0.23 rules, `Config.tickets`). After
 the client's Finished the server sends `Tickets.count` (2) NewSessionTickets packed into one
@@ -601,9 +616,21 @@ extension types and lengths, the client's plaintext the server parses anyway, no
 
 Dead stack (`CONVENTIONS.md` §2.1.1): secrets in by `*const`, key state held in the caller's
 `Protection`, wiped by `Protection.wipe`. `init` / `initKeyIv` run under a 1 KiB burn (their
-HKDF and AES key expansion burn their own 8 KiB below); `seal` / `open` under 4 KiB
-(`burn.record_burn`; AES-GCM in place reaches 1.2–1.4 KiB, ChaCha20-Poly1305 burns its own).
-`Config.record_burn = false` (default true) skips the `seal` / `open` burn (~80 ns per record)
+HKDF and AES key expansion burn their own 8 KiB below); `seal` / `open` under a
+burn sized by the suite: 2.5 KiB for AES-GCM (`burn.record_aes_burn`), 1 KiB for
+ChaCha20-Poly1305 (`burn.record_chacha_burn`), which burns the rest itself. Until 2026-12-12 it was
+4 KiB for both, and that was the hottest function of a server of small records (qap, 480 B
+responses: 1,050 of 8,000 user cycles a request, ~150 ns a record, since every connection burns a
+stack of its own and the pages do not stay in L2).
+*How the sizes were found:* `stackprobe_test.zig` measures the reach of `seal`, `open` and `open`
+with a bad tag, 0 to 16 KiB, in ReleaseFast and ReleaseSafe. The depth depends on what the
+compiler inlines, which differs between programs linked from the same source, so it was taken in
+several builds (whole test binary, probes alone, the CI's v3 CPU, arm64 cortex_a76 under qemu).
+Deepest, bytes below the burn's top: AES-GCM 1,744 (592 in the shallowest build), ChaCha20-Poly1305 752. The
+sizes are ~1.4x that, and the test fails above 4/5 of a size. It also covers what the plain probe cannot
+see: after a ChaCha20-Poly1305 record the longest run of zeros is the AEAD's own burn, so a record
+burn that is too short went unnoticed. Software AES is out of scope (`CONVENTIONS.md` §2.1.1).
+`Config.record_burn = false` (default true) skips the `seal` / `open` burn
 for a caller that scrubs the whole stack itself, e.g. at connection close; `Protection.burn_records`
 carries it, set by `installTx` / `installRx`, and `init` resets it to true. `Protection.wipe`
 zeroes with the vector `zeroize` (volatile stores, as `burn.stack`).
@@ -730,7 +757,9 @@ The receive side's refusals are the table under *Wire format*. Record protection
   `--capture` records every octet both ways into `src/interop_vectors.zig`;
   `src/interop_replay_test.zig` drives a server with the same seed through `Connection` over
   OpenSSL's recorded octets and requires the recorded answer byte for byte (and refuses the
-  recording with one octet flipped), in every test lane.
+  recording with one octet flipped), in every test lane. Live only (`live_only`, not captured):
+  `prioritize_chacha` with `s_client -ciphersuites` ChaCha20 first (new session, resumed, resumed
+  after a HelloRetryRequest, and with a SHA-384 ticket it must not resume) and in its own order.
 - **External (foreign implementation):** Go 1.26.8 crypto/tls client (`tools/go_client/main.go`,
   built by the same tool with `GOTOOLCHAIN=local`), twelve more sessions in the same tool and the
   same capture: Go's defaults (X25519MLKEM768, TLS_AES_128_GCM_SHA256), TLS_AES_256_GCM_SHA384
@@ -1012,16 +1041,12 @@ The rustls side
 ECDSA nonces, RSA-PSS salts and ephemeral keys from its own RNG — so each of its handshake ops is
 a fresh rustls client and server in memory with only the server's calls timed (the meter stops
 around the client's work); its bulk rows run on a live connection renewed every 2048 records, the
-renewal's server handshake timed, as on the other sides.Not measured: ChaCha20-Poly1305 and P-384 rows, small
-records (the per-record 4 KiB burn).
+renewal's server handshake timed, as on the other sides. Not measured: ChaCha20-Poly1305 and P-384 rows, small
+records (where the per-record burn weighs most).
 
 ## Backlog / deferred
 
-- **`record_burn` is dear on small records.** Measured in qap (2026-12-12, i7-7920HQ, 256 saturated keep-alive
-  connections, 480 B responses, two records a request): `burn.stack` was the server's hottest function, 1,050 of 8,000
-  user cycles a request, ~150 ns a record against the ~80 ns estimated on warm memory: each connection burns a stack of
-  its own, and 4 KiB apiece does not stay in L2. qap turned it off (its engine scrubs the stack at close). For a
-  consumer that cannot: the bodies reach 1.2 / 1.4 KiB, so 2 KiB (1.4x, `stackprobe_test.zig` holds it) would halve the cost.
+Empty (2026-12-12: the record burn was sized per suite, see *Dead stack*).
 
 ## Open
 
