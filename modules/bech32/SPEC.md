@@ -6,7 +6,7 @@
 
 **Scope:** core — BIP173/BIP350 reference codec + Bitcoin Core `base58.cpp` / rust-bitcoin `Address` layer (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-14 · mutation 2026-12-04 (395/411, 16 eq) · src df446abacc037390
+**Audit:** review 2026-09-14 · mutation 2026-12-13 (414/432, 18 eq) · src 730b034f03197be5
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BECH32_FUZZ) · ct 2026-09-06 (ctgrind) · panic 2026-12-04
 
@@ -225,6 +225,7 @@ property, not cryptographic unforgeability.
   truncated; the existing exact-ceil test covers only the accepted lengths, where the constant's last digit never shows.
   Constant-time rows that read `base58.zig` (`bip32` xprv, `btcaddr` wif): `ctgrind.sh --check` counts unchanged, digests
   untouched (they cover the consumer's own source). No defect.
+- **Delta mutation 2026-12-13** (`base58.decodeSecret` and its staging decoder `decodeSecretInto`): 21 mutants (both bounds of the length and result guards, the digit and carry arithmetic, the zero-run accounting, the copy window and the returned slice), 19 killed, 2 equivalent, 0 open. The equivalents are the overflow flag (`overflow |= carry` and the `overflow != 0` test): 58^180 < 256^132, the 180-character cap and the alphabet check come first, so no string reaches the flag. The wipes are not mutated (the dead-stack probe covers them).
 
 ## No-panic sweep (2026-12-04)
 
