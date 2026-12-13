@@ -137,6 +137,17 @@ const MacroImpl = struct {
     block_body: ?[]const Node = null,
 };
 
+/// What a `recursive` loop value needs to re-enter its body from anywhere: the
+/// loop itself and the scope it stands in, captured like a macro's
+/// (`MacroImpl`), because the reference's `loop(...)` is a closure over it.
+const RecursiveLoop = struct {
+    def: ast.For,
+    captured: []const *Frame,
+    keep_context: bool,
+    ae: bool,
+    self_ns: ?*value.Namespace,
+};
+
 /// A macro with no parameters and no body of its own — the shape `self.x()`
 /// needs, where the body comes from `MacroImpl.block_body`.
 const empty_macro_def: ast.MacroDef = .{ .name = "block", .params = &.{}, .body = &.{} };
@@ -869,9 +880,15 @@ const Renderer = struct {
         // copy of it (`{% set outer = loop %}`) re-enter the loop it came from,
         // not whichever one is innermost where it is called.
         if (f.recursive) {
-            const def = try self.arena.create(ast.For);
-            def.* = f;
-            loop.rec = def;
+            const rec = try self.arena.create(RecursiveLoop);
+            rec.* = .{
+                .def = f,
+                .captured = try self.arena.dupe(*Frame, self.frames.items),
+                .keep_context = !self.in_module,
+                .ae = self.ae,
+                .self_ns = self.self_ns,
+            };
+            loop.rec = rec;
         }
         try self.define("loop", .{ .loop = loop });
 
@@ -884,7 +901,7 @@ const Renderer = struct {
 
     /// `{{ loop(children) }}` inside a `{% for … recursive %}` body.
     fn recurseLoop(self: *Renderer, l: *value.Loop, args: filters.Args, line: usize) Error!Value {
-        const rec_def: *const ast.For = @ptrCast(@alignCast(l.rec orelse
+        const rec_def: *const RecursiveLoop = @ptrCast(@alignCast(l.rec orelse
             return self.fail(line, "loop() is only callable inside a `{{% for … recursive %}}` body", .{}, error.NotCallable)));
         if (args.pos.len != 1) return self.fail(line, "loop() takes exactly one sequence", .{}, error.BadCall);
         if (self.call_depth >= self.opts.max_call_depth)
@@ -896,8 +913,21 @@ const Renderer = struct {
         // Everything that can fail with `try` comes BEFORE `self.out` points at
         // the stack sink below: a host function may catch this error (`Ctx.call`)
         // and the render goes on, so `out` must never be left dangling.
-        try self.pushFrame();
-        defer self.pop();
+        // The body runs in the scope the loop stands in, not in the caller's.
+        const frames = try self.framesFrom(rec_def.captured);
+        const saved_ctx = self.context;
+        const saved_ae = self.ae;
+        const saved_self = self.self_ns;
+        if (!rec_def.keep_context) self.context = .{ .map = .{ .pairs = &.{} } };
+        self.ae = rec_def.ae;
+        self.self_ns = rec_def.self_ns;
+        const saved_frames = self.swapFrames(frames);
+        defer {
+            _ = self.swapFrames(saved_frames);
+            self.context = saved_ctx;
+            self.ae = saved_ae;
+            self.self_ns = saved_self;
+        }
 
         var aw: std.Io.Writer.Allocating = .init(self.arena);
         var sink: Counting = .{ .inner = &aw.writer, .limit = self.out.limit, .written = self.out.written };
@@ -905,9 +935,9 @@ const Renderer = struct {
         self.out = &sink;
 
         const result = if (items.len == 0)
-            self.renderNodes(rec_def.empty)
+            self.renderNodes(rec_def.def.empty)
         else
-            self.runLoop(rec_def.*, items, l.depth0 + 1);
+            self.runLoop(rec_def.def, items, l.depth0 + 1);
 
         self.out = saved_out;
         self.out.written = sink.written;
@@ -1587,10 +1617,12 @@ const Renderer = struct {
             .namespace => |ns| if (ns.get(name)) |v| {
                 if (v == .macro) return self.callMacro(v.macro, args, line);
                 if (v == .function) return self.callFunction(v.function, args, line);
+                if (v == .loop) return self.recurseLoop(v.loop, args, line);
             },
             .map => |m| if (m.get(name)) |v| {
                 if (v == .macro) return self.callMacro(v.macro, args, line);
                 if (v == .function) return self.callFunction(v.function, args, line);
+                if (v == .loop) return self.recurseLoop(v.loop, args, line);
             },
             else => {},
         }

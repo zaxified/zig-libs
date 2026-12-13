@@ -393,7 +393,7 @@ the oracle (`host_*`, `shadow_*` corpus cases, Jinja2 3.1.6 with the same functi
   The diagnostic is the FIRST failure while one travels up; a function, filter or test that returns success (having caught
   an error of `Ctx.call`) leaves the diagnostic as it was before the call, so a later failure carries its own reason and
   line. `loop` of a recursive `for` is a callable value: `loop(x)`, `h_call(loop, x)` and a copy (`{% set outer = loop %}`)
-  re-enter the loop the value came from, not the innermost one (oracle: `loop_value_reenters_its_own_loop`).
+  re-enter the loop the value came from, not the innermost one (oracle: `loop_value_reenters_its_own_loop`), in the scope, context and autoescape state the loop stands in, also when passed to a macro or called after the loop ended (oracle: `loop_value_*`).
 - **Bounds (ours):** a call takes one slot of `max_call_depth` for its duration and one of `Options.max_host_calls` (default
   1 048 576 per render; `error.RenderBudgetExceeded` at the next one). It counts calls; **it does not bound the time inside a
   call**: with untrusted templates every function must be cheap or bound itself. Arguments are arena-allocated and charged to

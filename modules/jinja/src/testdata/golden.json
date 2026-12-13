@@ -1,5 +1,5 @@
 {
- "captured": "2026-12-13T05:12:56Z",
+ "captured": "2026-12-13T05:18:09Z",
  "cases": [
   {
    "autoescape": false,
@@ -9042,6 +9042,68 @@
   {
    "autoescape": false,
    "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "loop_value_through_macro",
+   "out": "<91<92>>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% macro m(l) %}{{ l([2]) }}{% endmacro %}{% for b in [9] %}{% for a in [1] recursive %}<{{ b }}{{ a }}{% if a == 1 %}{{ m(loop) }}{% endif %}>{% endfor %}{% endfor %}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "loop_value_inner_name_not_visible",
+   "out": "<1<2>>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% for a in [1] recursive %}{% set outer = loop %}<{{ a }}{{ b }}{% for b in [7] %}{% if a == 1 %}{{ outer([2]) }}{% endif %}{% endfor %}>{% endfor %}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "loop_value_through_imported_macro",
+   "out": "<91<92>>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% from 'mac' import m %}{% for b in [9] %}{% for a in [1] recursive %}<{{ b }}{{ a }}{% if a == 1 %}{{ m(loop) }}{% endif %}>{% endfor %}{% endfor %}",
+   "templates": {
+    "mac": "{% macro m(l) %}{{ l([2]) }}{% endmacro %}"
+   },
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "loop_value_after_its_loop_ended",
+   "out": "<1>|<5>",
+   "status": "ok",
+   "strict": false,
+   "template": "{% set ns = namespace(l=none) %}{% for a in [1] recursive %}{% set ns.l = loop %}<{{ a }}>{% endfor %}|{{ ns.l([5]) }}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
    "expect_error": true,
    "host": true,
    "keep_trailing_newline": false,
@@ -9175,7 +9237,7 @@
    "keep_trailing_newline": false,
    "kind": "TemplateRuntimeError",
    "lstrip_blocks": false,
-   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x77452182ee50>.",
+   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x729f975f7690>.",
    "name": "host_map_name_error",
    "status": "error",
    "strict": false,
