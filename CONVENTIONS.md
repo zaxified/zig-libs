@@ -737,6 +737,11 @@ the wrong line. This is why `scripts/checks/ctgrind.sh` measures no module in De
 the two blind oracles that make this easy to misdiagnose, in `scripts/README.md`
 § "Constant-time harnesses (ctgrind)".
 
+**Secret base-point work is measured in a program that does only that.** std 0.17's P-256 / P-384 field addition is
+compiled to a branch on a secret bit only where every point multiplication in the program is a base-point one. A
+ctgrind row whose harness also multiplies another point (ECDH, a verify) can therefore be clean while a key load or a
+signature alone is not.
+
 **A note worth passing to integrators** (belongs in module docs where a parser is
 exposed, not enforced here): every parser that touches bytes it did not produce is
 held to a "never panic on arbitrary input" threat model, backed by **526 fuzz
