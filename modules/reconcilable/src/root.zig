@@ -68,6 +68,7 @@ const types = @import("types.zig");
 const queue = @import("queue.zig");
 const reconciler = @import("reconciler.zig");
 const rollback = @import("rollback.zig");
+const workqueue = @import("workqueue.zig");
 
 // ── public API ──────────────────────────────────────────────────────────────
 
@@ -89,6 +90,12 @@ pub const Reconciler = reconciler.Reconciler;
 /// useful on its own (a scheduler that is not a reconciler).
 pub const WorkQueue = queue.WorkQueue;
 
+/// A standalone queue shaped after client-go's `workqueue` (`Add` / `Get` /
+/// `Done` / `AddAfter` / `AddRateLimited` / `Forget` / `NumRequeues` /
+/// `ShutDown`), for a caller that owns its loop and its clock.
+pub const RateLimitingQueue = workqueue.RateLimitingQueue;
+pub const RateLimitingQueueOptions = workqueue.Options;
+
 /// Confirm-or-revert timer for changes that can sever their own control path.
 pub const RollbackTimer = rollback.RollbackTimer;
 
@@ -103,6 +110,7 @@ test {
     _ = queue;
     _ = reconciler;
     _ = rollback;
+    _ = workqueue;
     _ = @import("props.zig");
 }
 
