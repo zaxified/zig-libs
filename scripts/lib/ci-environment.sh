@@ -684,6 +684,18 @@ if needs dtls; then
 bash modules/dtls/tools/mbedtls.sh >/dev/null 2>&1 \
     && echo "mbedtls 3.6.7 (dtls peer): OK" || echo "mbedtls 3.6.7 (dtls peer): build failed"
 else not_needed dtls; fi
+# enip's live adapter, OpENer 2.3 (pinned commit + sha256, black-box peer only).
+if needs enip; then
+bash modules/enip/tools/opener.sh >/tmp/enip-opener.log 2>&1 \
+    && echo "OpENer 2.3 (enip peer): OK" || { echo "OpENer 2.3 (enip peer): build failed"; tail -20 /tmp/enip-opener.log; }
+else not_needed enip; fi
+# matrix-crypto's homeserver (tuwunel, release binary + sha256) and matrix-sdk-crypto's
+# program (cargo, committed Cargo.lock); kept between runs by its marker, like Pebble.
+if needs matrix-crypto; then
+bash modules/matrix-crypto/tools/peers.sh >/tmp/matrix-peers.log 2>&1 \
+    && echo "tuwunel, crypto-oracle (matrix-crypto peers): OK" \
+    || { echo "tuwunel, crypto-oracle (matrix-crypto peers): failed"; tail -20 /tmp/matrix-peers.log; }
+else not_needed matrix-crypto; fi
 # regex's Unicode tables are unitext's (ranges_gen.py): compare the generator against UCD
 # 16.0.0 (regex-syntax 0.8.11's version, the rules check) and 18.0.0 (the tables' version)
 # text files (gitignored, fetched from unicode.org by unitext's fetch.sh).

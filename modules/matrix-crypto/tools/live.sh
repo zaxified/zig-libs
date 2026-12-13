@@ -4,7 +4,8 @@
 #
 #   modules/matrix-crypto/tools/live.sh <tuwunel binary> [zig build options]
 #
-# Needs the program of tools/sdk (its README). Run it through `hw run`.
+# Needs the program of tools/sdk (its README), or another build of it named by
+# MATRIX_CRYPTO_ORACLE. tools/peers.sh makes both peers. Run it through `hw run`.
 #
 # The binary: a release of https://github.com/matrix-construct/tuwunel
 # (Apache-2.0), `*-x86_64-v1-linux-gnu-tuwunel.zst`, unpacked; run with v2.1.0.
@@ -14,8 +15,8 @@ set -euo pipefail
 binary=$(realpath "$1")
 shift
 cd "$(dirname "$0")/../../.."
-oracle=$PWD/modules/matrix-crypto/tools/sdk/target/release/crypto-oracle
-[ -x "$oracle" ] || { echo "no $oracle: see modules/matrix-crypto/tools/sdk/README.md" >&2; exit 2; }
+oracle=$(realpath -m "${MATRIX_CRYPTO_ORACLE:-modules/matrix-crypto/tools/sdk/target/release/crypto-oracle}")
+[ -x "$oracle" ] || { echo "no $oracle: see modules/matrix-crypto/tools/peers.sh" >&2; exit 2; }
 port=${MATRIX_CRYPTO_PORT:-18009}
 dir=$(mktemp -d .zig-cache/tuwunel.XXXXXX)
 url=http://127.0.0.1:$port

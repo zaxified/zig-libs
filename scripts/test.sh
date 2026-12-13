@@ -2591,7 +2591,8 @@ cmd_interop() {
     # 66 takes ran one after another for 24 minutes on a 4-vCPU runner (full CI
     # 45468661097), most of it waiting on a peer. `interop_exclusive` lists the
     # programs that stay one at a time AFTER the pool: a fixed port (Pebble on
-    # 14000 for acme/acmedns, opcua 4841/4842, the TLS peers on 4433, the
+    # 14000 for acme/acmedns, opcua 4841/4842, the TLS peers on 4433,
+    # matrix-crypto's homeserver on 18009, the
     # websocket oracle on 19000, cookies' on 18740, ssh's sshd on 23471-23474,
     # the browser oracles and http's fixed-port Go peers), a podman container
     # (mqtt, opcua), or a timing claim a loaded host could bend (pathmtu,
@@ -2601,7 +2602,7 @@ cmd_interop() {
     local -A interop_exclusive=(
         [acme]=1 [acmedns]=1 [opcua]=1 [mqtt]=1 [tlsserver]=1 [tlsresume]=1
         [websocket]=1 [cors]=1 [security-headers]=1 [http]=1 [cookies]=1 [ssh]=1
-        [pathmtu]=1 [traceroute]=1 [sntp]=1 [syslog]=1
+        [pathmtu]=1 [traceroute]=1 [sntp]=1 [syslog]=1 [matrix-crypto]=1
     )
     local jobs="${ZIGLIBS_INTEROP_JOBS:-1}" pooled=() serial=()
     for m in "${progs[@]}"; do
@@ -2703,6 +2704,16 @@ interop_take_one() {
     # with the ports. Called bare, the program only prints its usage.
     if [[ "$m" == acmedns ]]; then
         ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-$m" timeout -k 10 900 modules/acmedns/tools/interop.sh
+        return 0
+    fi
+    # matrix-crypto's program needs a homeserver with two accounts and the
+    # SDK's program; tools/live.sh starts them. tools/peers.sh does nothing
+    # when both are already built.
+    if [[ "$m" == matrix-crypto ]]; then
+        ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-matrix-peers" timeout -k 10 1200 modules/matrix-crypto/tools/peers.sh
+        MATRIX_CRYPTO_ORACLE=.interop-peers/matrix/bin/crypto-oracle \
+            ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-$m" timeout -k 10 900 modules/matrix-crypto/tools/live.sh \
+            .interop-peers/matrix/bin/tuwunel "${EXTRA_ZIG_ARGS[@]}"
         return 0
     fi
     # `timeout`: a program whose peer never answers must fail by name, not

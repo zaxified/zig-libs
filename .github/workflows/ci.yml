@@ -1310,6 +1310,7 @@ jobs:
             ~/.local/share/zig-libs/oracle-bin/ta-lib-0.8.3
             ~/.local/share/zig-libs/oracles/ta-lib-0.8.3
             .zig-cache/mqtt-interop/driver
+            .interop-peers/matrix/bin
           key: interop-peers-${{ runner.arch }}-none
           restore-keys: interop-peers-${{ runner.arch }}-
       - name: Close the environment gaps the gate reports
@@ -1350,7 +1351,7 @@ jobs:
         if: ${{ !cancelled() && matrix.cmd == 'interop' && env.ZIGLIBS_DRY_RUN != '1' }}
         run: |
           d=""
-          for f in ~/.local/share/zig-libs/oracle-bin/{pebble,h2spec,ta-lib-0.8.3}/.zig-libs-built .zig-cache/mqtt-interop/driver/.zig-libs-built; do
+          for f in ~/.local/share/zig-libs/oracle-bin/{pebble,h2spec,ta-lib-0.8.3}/.zig-libs-built {.zig-cache/mqtt-interop/driver,.interop-peers/matrix/bin}/.zig-libs-built; do
             if [[ -f "$f" ]]; then d+="${f##*/zig-libs/}"$'\t'"$(cat "$f")"$'\n'; fi
           done
           if [[ -n "$d" ]]; then
@@ -1368,6 +1369,7 @@ jobs:
             ~/.local/share/zig-libs/oracle-bin/ta-lib-0.8.3
             ~/.local/share/zig-libs/oracles/ta-lib-0.8.3
             .zig-cache/mqtt-interop/driver
+            .interop-peers/matrix/bin
           key: ${{ steps.peerkey.outputs.key }}
       - name: Test (${{ matrix.name }})
         env:
