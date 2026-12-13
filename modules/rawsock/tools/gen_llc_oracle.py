@@ -132,6 +132,10 @@ for b in bases:
     for cap in range(10, 25):
         add(b, cap)
 
+# a SAP test at the edge of the length field (`ether proto 1500` is an LLC SAP test, 1501 an EtherType)
+add(eth(d, 0x05dc, llc(0xdc, 0xdc, 0x03, bytes(35))))
+add(eth(d, 0x05dd, llc(0xdc, 0xdc, 0x03, bytes(35))))
+
 pcap = struct.pack('<IHHiIII', 0xa1b2c3d4, 2, 4, 0, 0, 262144, 1)
 for i, (b, cap) in enumerate(frames):
     pcap += struct.pack('<IIII', 1000 + i, 0, cap, len(b)) + b[:cap]
@@ -159,19 +163,20 @@ EXPRS += [
     'fddi proto 0x800', 'tr proto 0x806', 'fddi proto \\stp', 'fddi host 00:11:22:33:44:55', 'fddi src 00:11:22:33:44:55', 'tr dst host ff:ff:ff:ff:ff:ff',
     'fddi broadcast', 'tr multicast', 'fddi multicast and not llc', 'tr src host 00:11:22:33:44:55 and llc', 'fddi dst 01:80:c2:00:00:00',
     'fddi proto \\decnet or tr proto \\lat',
+    'stp && llc', 'stp || ipx', 'llc && stp', 'llc || stp', 'ether proto 1500', 'ether proto 1501',
     'host 10.0.0.1 or llc', 'host 10.0.0.1 or stp', 'tcp or llc', 'ip proto 6 or l1',
 ]
 REFUSED = [  # libpcap refuses these (an error from the compiler, not a syntax error)
     'llc foo', 'llc 3x', 'stp proto 5', 'l1 proto 5', 'ipx host 5', 'aarp src 1', 'atalk proto 1', 'iso src 1', 'iso host 1',
     'decnet proto 6', 'clnp proto 5', 'iso proto \\foo', 'ether proto \\isis', 'ether proto \\clnp', 'ether proto \\llc', 'ether proto \\l1',
-    'mpls and stp', 'mpls and decnet',
+    'mpls and stp', 'mpls and decnet', 'pppoes and llc',
 ]
 SYNTAX = [  # libpcap's parser rejects these
     'stp ip', 'llc ip', 'llc host 1.2.3.4', 'llc 3', 'llc rr rr', 'STP', 'Llc', 'IPX', 'DECNET', 'L1', 'ether stp', 'ether llc', 'ip llc',
     'iso proto', 'llc ui sabme', 'lat src', 'decnet less 5', 'fddi stp', 'ether iso', 'llc not', 'fddi', 'tr', 'ether',
 ]
 NOT_BUILT = [  # libpcap compiles these; this compiler does not build them (DECnet addresses, other links)
-    'decnet host 1.5', 'decnet src 1.5', 'decnet dst host 1.5', 'decnet net 1', 'mpls and llc',
+    'decnet host 1.5', 'decnet src 1.5', 'decnet dst host 1.5', 'decnet net 1', 'mpls and llc', 'pppoes and stp', 'geneve and stp', 'pppoes and ether proto 5', 'geneve and ether proto 5', 'geneve and llc',
 ]
 
 
