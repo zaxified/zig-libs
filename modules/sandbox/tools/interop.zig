@@ -228,6 +228,7 @@ fn word(a: seccomp.Action) u32 {
         .kill_thread => 0,
         .errno => |e| 0x0005_0000 | @as(u32, e),
         .trap => 0x0003_0000,
+        .user_notif => 0x7fc0_0000,
         .log => 0x7ffc_0000,
         .allow => 0x7fff_0000,
     };
@@ -630,7 +631,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     var ctx: Ctx = .{ .gpa = gpa, .peer = &peer, .prng = .init(seed), .n_inputs = 64, .exe = exe };
     for (std.enums.values(Family)) |f| try family(&ctx, f, 400 * scale);
 
-    var total_fail: usize = 0;
+    var total_fail: usize = try @import("notif_interop.zig").run(gpa, io);
     std.debug.print("\n{s:<8} {s:>8} {s:>9}\n", .{ "family", "checks", "mismatch" });
     for (std.enums.values(Family)) |f| {
         std.debug.print("{t:<8} {d:>8} {d:>9}\n", .{ f, checks.get(f), failures.get(f) });
