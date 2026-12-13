@@ -423,3 +423,99 @@ test "an upload is not redirected" {
     try testing.expectEqual(307, r.refusal.status);
     try testing.expectEqual(1, r.loop.served.load(.acquire));
 }
+
+// ── a body that stops, and one that is slow ─────────────────────────────────
+
+/// A homeserver that answers one connection with `pieces`, each after its pause,
+/// and then holds the connection open (without closing it) until the client
+/// hangs up.
+const Paced = struct {
+    io: std.Io,
+    server: net.Server,
+    pieces: []const Piece,
+
+    const Piece = struct { bytes: []const u8, pause_ms: u32 = 0 };
+
+    fn run(p: *Paced) void {
+        const s = p.server.accept(p.io) catch return;
+        defer s.close(p.io);
+        var rbuf: [4096]u8 = undefined;
+        var wbuf: [512]u8 = undefined;
+        var sr = s.reader(p.io, &rbuf);
+        var sw = s.writer(p.io, &wbuf);
+        while (true) {
+            const line = sr.interface.takeDelimiterInclusive('\n') catch return;
+            if (line.len <= 2) break;
+        }
+        for (p.pieces) |piece| {
+            if (piece.pause_ms != 0) p.io.sleep(.fromMilliseconds(piece.pause_ms), .awake) catch return;
+            sw.interface.writeAll(piece.bytes) catch return;
+            sw.interface.flush() catch return;
+        }
+        // Silent from here on: wait for the client to hang up.
+        _ = sr.interface.takeByte() catch return;
+    }
+};
+
+fn pacedDownload(stall_ms: u32, pieces: []const Paced.Piece, out: *std.Io.Writer, refusal: *client.Refusal) !media.Content {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var listener = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    defer listener.socket.close(io);
+    const port = listener.socket.address.getPort();
+    var paced: Paced = .{ .io = io, .server = listener, .pieces = pieces };
+    const thread = try std.Thread.spawn(.{}, Paced.run, .{&paced});
+    defer thread.join();
+    var url: [48]u8 = undefined;
+    var c: client.Client = try .init(io, testing.allocator, try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/hs", .{port}), .{ .allow_plain_http = true, .media_stall_ms = stall_ms });
+    defer c.deinit();
+    try c.restore(.{ .user_id = "@me:example.org", .device_id = "DEV", .access_token = "A1" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    return c.download(arena.allocator(), "mxc://example.org/a", .{}, out, 1000, refusal);
+}
+
+const ten_head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+
+test "a download that stops in the middle is a Timeout, not a short file" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var refusal: client.Refusal = undefined;
+    try testing.expectError(error.Timeout, pacedDownload(200, &.{.{ .bytes = ten_head ++ "01234" }}, &out.writer, &refusal));
+    // What arrived stays in the writer.
+    try testing.expectEqualStrings("01234", out.written());
+}
+
+test "a slow but moving download passes: every read restarts the clock" {
+    // 6 pieces of 1 byte, 250 ms apart: 1.5 s in all, above the 1000 ms stall limit, and
+    // every pause four times below it, so a loaded runner does not eat the margin.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var refusal: client.Refusal = undefined;
+    const pieces = [_]Paced.Piece{
+        .{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n" },
+        .{ .bytes = "a", .pause_ms = 250 },
+        .{ .bytes = "b", .pause_ms = 250 },
+        .{ .bytes = "c", .pause_ms = 250 },
+        .{ .bytes = "d", .pause_ms = 250 },
+        .{ .bytes = "e", .pause_ms = 250 },
+        .{ .bytes = "f", .pause_ms = 250 },
+    };
+    const got = try pacedDownload(1000, &pieces, &out.writer, &refusal);
+    try testing.expectEqual(6, got.size);
+    try testing.expectEqualStrings("abcdef", out.written());
+}
+
+test "with the stall limit off a download waits for the body" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var refusal: client.Refusal = undefined;
+    const pieces = [_]Paced.Piece{
+        .{ .bytes = ten_head ++ "01234" },
+        .{ .bytes = "56789", .pause_ms = 400 },
+    };
+    const got = try pacedDownload(0, &pieces, &out.writer, &refusal);
+    try testing.expectEqual(10, got.size);
+}
