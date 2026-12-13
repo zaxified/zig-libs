@@ -313,3 +313,120 @@ test "a function replacing a built-in global wins over it; a bound name wins ove
     try testing.expectEqualStrings("A", out);
     try testing.expectError(error.NotCallable, render(gpa, &env, "{% set range = 1 %}{{ range(3) }}", none_ctx, null));
 }
+
+// ── the corners the mutation run asked for ──────────────────────────────────
+
+fn kwNames(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    var aw: std.Io.Writer.Allocating = .init(ctx.arena);
+    for (args.kw, 0..) |k, i| {
+        if (i != 0) aw.writer.writeAll(",") catch return error.OutOfMemory;
+        aw.writer.writeAll(k.name) catch return error.OutOfMemory;
+    }
+    return Value.str(aw.written());
+}
+
+fn weird(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    _ = args;
+    // Records a reason, then does not fail: nothing may leak into a later failure.
+    ctx.failWith(error.HostFailed, "stale reason", .{}) catch {};
+    return Value.str("w");
+}
+
+test "a call block hands the body over as the keyword caller after the written keywords" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try env.addFunction("kwnames", kwNames, null);
+    const out = try render(gpa, &env, "{% call kwnames(a=1, b=2) %}x{% endcall %}|{{ kwnames(z=1) }}|{{ kwnames() }}", none_ctx, null);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("a,b,caller|z|", out);
+}
+
+test "a reason recorded by a call that did not fail does not reach a later failure" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try conform.registerHost(&env);
+    try env.addFunction("weird", weird, null);
+    var diag: jinja.Diagnostic = .{};
+    try testing.expectError(error.BadArgument, render(gpa, &env, "{{ weird() }}{{ h_ident() }}", none_ctx, &diag));
+    try testing.expectEqualStrings("function 'h_ident': BadArgument", diag.message());
+}
+
+test "the diagnostic is the first failure: an outer function does not overwrite it" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try conform.registerHost(&env);
+    var diag: jinja.Diagnostic = .{};
+    try testing.expectError(error.HostFailed, render(gpa, &env, "{% macro m() %}\n{{ h_fail(1) }}{% endmacro %}{{ h_call(m) }}", none_ctx, &diag));
+    try testing.expectEqualStrings("function 'h_fail': boom 1", diag.message());
+    try testing.expectEqual(@as(usize, 2), diag.line);
+    // The error kind passes through the outer function unchanged, too.
+    try testing.expectError(error.HostFailed, render(gpa, &env, "{{ h_call(h_fail, 1) }}", none_ctx, null));
+}
+
+test "a Ctx.call from a filter while a call block is pending does not take the caller" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try env.addFilter("callit", callFilter);
+    const out = try render(gpa, &env, "{% macro n() %}N{% endmacro %}{% macro m(a) %}{{ caller() }}{{ a }}{% endmacro %}{% call m(n|callit) %}body{% endcall %}", none_ctx, null);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("bodyN", out);
+}
+
+test "Args.expect bounds the positional count and refuses keywords" {
+    const v: Value = .{ .integer = 1 };
+    const two = [_]Value{ v, v };
+    const kw = [_]jinja.FilterKwarg{.{ .name = "k", .value = v }};
+    try (Args{ .pos = &two }).expect(2, 2);
+    try (Args{ .pos = &two }).expect(0, 3);
+    try testing.expectError(error.BadArgument, (Args{ .pos = &two }).expect(3, 4));
+    try testing.expectError(error.BadArgument, (Args{ .pos = &two }).expect(0, 1));
+    try testing.expectError(error.BadArgument, (Args{ .pos = &two, .kw = &kw }).expect(0, 5));
+    try (Args{}).expect(0, 0);
+}
+
+test "failWith keeps an ASCII message of any length at the cap, and cutUtf8 reads every lead byte" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try env.addFunction("fail_text", failText, null);
+    var diag: jinja.Diagnostic = .{};
+    try testing.expectError(error.HostFailed, render(gpa, &env, "{{ fail_text('a' * 1000) }}", none_ctx, &diag));
+    const prefix = "function 'fail_text': bad: ";
+    try testing.expectEqual(prefix.len + filters.Ctx.message_cap - "bad: ".len, diag.message().len);
+
+    try testing.expectEqualStrings("a", filters.cutUtf8("a\xe0\xa0")); // 0xE0 leads a 3-byte sequence
+    try testing.expectEqualStrings("a\xe0\xa0\x80", filters.cutUtf8("a\xe0\xa0\x80"));
+    try testing.expectEqualStrings("a", filters.cutUtf8("a\xc0")); // 0xC0 leads a 2-byte sequence
+    try testing.expectEqualStrings("a\xc0\x80", filters.cutUtf8("a\xc0\x80"));
+    try testing.expectEqualStrings("a", filters.cutUtf8("a\xf0")); // 0xF0 leads a 4-byte sequence
+    try testing.expectEqualStrings("a", filters.cutUtf8("a\xf0\x90"));
+}
+
+test "a Diagnostic reused after a failure is clean after a render that succeeds" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try conform.registerHost(&env);
+    var diag: jinja.Diagnostic = .{};
+    try testing.expectError(error.HostFailed, render(gpa, &env, "\n\n{{ h_fail(1) }}", none_ctx, &diag));
+    try testing.expectEqual(@as(usize, 3), diag.line);
+    const out = try render(gpa, &env, "fine", none_ctx, &diag);
+    gpa.free(out);
+    try testing.expectEqual(@as(usize, 0), diag.line);
+    try testing.expectEqual(@as(usize, 0), diag.len);
+}
+
+test "loop() outside a recursive for names the reason" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    var diag: jinja.Diagnostic = .{};
+    try testing.expectError(error.NotCallable, render(gpa, &env, "{{ loop(1) }}", none_ctx, &diag));
+    try testing.expect(std.mem.find(u8, diag.message(), "recursive") != null);
+}
