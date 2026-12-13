@@ -2139,6 +2139,28 @@ test "live: insert -> get -> dump -> delete round-trip (needs a netns)" {
     // From here on the entry exists and must be cleaned up on any failure.
     errdefer sock.delete(.ipv4, .orig, orig, null) catch {};
 
+    // `insert` is create-and-exclusive (`NLM_F_EXCL`): the same tuple again is EEXIST.
+    try testing.expectError(error.Exists, sock.insert(.ipv4, spec));
+
+    // `update` carries an ACK request and changes the entry in place: the mark and the
+    // timeout of the live entry follow, and the call returns (a missing `NLM_F_ACK` makes
+    // the kernel stay silent and the wait time out).
+    var upd = spec;
+    upd.timeout = 30;
+    try sock.update(.ipv4, upd);
+    const after = (try sock.get(.ipv4, .orig, orig)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0x5a5a), after.mark.?);
+    try testing.expect(after.timeout.? <= 30);
+
+    // A reason left over from an earlier failed request must not survive a request that
+    // succeeds: `get` and `statsGlobal` both clear it before they wait.
+    sock.nl.ext_ack_len = 3;
+    _ = (try sock.get(.ipv4, .orig, orig)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 0), sock.lastErrorMessage().len);
+    sock.nl.ext_ack_len = 3;
+    _ = try sock.statsGlobal();
+    try testing.expectEqual(@as(usize, 0), sock.lastErrorMessage().len);
+
     // 1) get it back by its original tuple.
     const got = (try sock.get(.ipv4, .orig, orig)) orelse return error.TestUnexpectedResult;
     try testing.expect(got.orig.src.?.eql(orig.src.?));
@@ -2184,6 +2206,18 @@ test "live: insert -> get -> dump -> delete round-trip (needs a netns)" {
     );
 }
 
+/// Whether `/proc/sys/net/netfilter/nf_conntrack_events` reads `0` (conntrack event
+/// delivery is off in this namespace).
+fn eventsDisabled() bool {
+    const fd_rc = linux.open("/proc/sys/net/netfilter/nf_conntrack_events", .{ .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return false;
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var b: [1]u8 = undefined;
+    const n = linux.read(fd, &b, 1);
+    return linux.errno(n) == .SUCCESS and n == 1 and b[0] == '0';
+}
+
 test "live: an event socket sees the flow another socket creates" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var events = Socket.openEvents(testing.allocator, Group.all_conntrack) catch |err|
@@ -2216,8 +2250,13 @@ test "live: an event socket sees the flow another socket creates" {
     var found = false;
     var datagrams: usize = 0;
     while (datagrams < 8 and !found) : (datagrams += 1) {
-        var it = events.nextEvents() catch |err|
-            return testkit.skip("LIVE conntrack event test: no event datagram ({s}).", .{@errorName(err)});
+        var it = events.nextEvents() catch |err| {
+            // An insert that succeeded queued a NEW event for a socket subscribed to the
+            // conntrack groups; its absence is a failure unless the namespace has events
+            // switched off (`net.netfilter.nf_conntrack_events = 0`).
+            if (!eventsDisabled()) return err;
+            return testkit.skip("LIVE conntrack event test: nf_conntrack_events is 0 ({s}).", .{@errorName(err)});
+        };
         while (try it.next()) |ev| {
             if (ev.flow.orig.src_port == 59421 and ev.kind == .new) found = true;
         }
