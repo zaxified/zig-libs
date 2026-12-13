@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-12 · mutation 2026-12-12 (630/747, 85 eq) · src c6cf9a2892b8b934
 
-**Hardening:** fuzz 2026-12-12 (party state machines: `tecdsa-refresh-shares` 75,000, `tecdsa-refresh-party` and `tecdsa-reshare-party` 330 runs each clean; decoders 2026-12-06: 21 `tecdsa-cggmp24-<kind>` × 15,000 and `tecdsa-reshare-receive` × 50,000 clean; TECDSA_FUZZ) · ct 2026-12-12 (ctgrind prims/keygen/refresh/sign/aux/reshare: verdict branches only, native and `cpu=x86_64`)
+**Hardening:** fuzz 2026-12-12 (party state machines: `tecdsa-refresh-shares` 75,000, `tecdsa-refresh-party` and `tecdsa-reshare-party` 330 runs each clean; decoders 2026-12-06: 21 `tecdsa-cggmp24-<kind>` × 15,000 and `tecdsa-reshare-receive` × 50,000 clean; TECDSA_FUZZ) · ct 2026-12-12 (ctgrind prims/keygen/refresh/sign/aux/reshare, 2026-12-13 confirm: verdict branches only, native; at `cpu=x86_64` std's table select branches on a secret nibble, see Backlog)
 
 **Performance:** not measured
 
@@ -314,7 +314,8 @@ phase names below (P1 … P5, A5) are those of the campaign that built the port;
     (64 parties, with a chain code), Round2Uni 34, Round3 34; signing Round1a 1 703,
     Round1b 5 194, Echo 34, Round2 13 584, Round3 263, Round4 34; PresignaturePublicData
     4 261; KeyInfo 2 184; PublicAuxInfo 98 310; CoreKeyShare (secret) 2 218; AuxInfo
-    (secret) 98 694; Primes (secret) 770. No sibling module fits (`keycodec` is DER/PEM key
+    (secret) 98 694; Primes (secret) 770. Key maintenance (our own messages): Confirmation 99,
+    reshare Dealing 2 148, reshare DealtShare (secret, private channel) 66. No sibling module fits (`keycodec` is DER/PEM key
     files, `cbor`/`protobuf` self-describing). Tests (`codec_test.zig`): every kind from
     the committed fixtures round-trips byte for byte, the size table, and each malformed
     shape refused for every kind (trailing byte, truncation, version, kind, oversize) plus
@@ -395,6 +396,11 @@ COMPOSITIONS. Their domain-separation labels still read `zig-libs dkg …` (`ref
 `refresh.aux_sid_label`, `reshare.aux_sid_label`, the key/params/confirm digests): changing
 them would change every message for no gain, so they stay as they were.
 
+**What is ours and what is the crates'.** The rounds of `aux_info` and `refresh.shares` keep their
+bytes inside the compositions, so fixtures and oracle are unchanged. Ours alone, known to no
+other implementation: the two drivers, all of `reshare.feldman` (its messages carry a session
+digest), the confirmation round that ends both drivers, and the codec kinds of these messages.
+
 ### Conventions shared by every driver
 
 As the protocols above: caller-driven, one function per round, received messages as slices indexed
@@ -402,7 +408,8 @@ by party (own slot ignored), no I/O, the caller's allocator. A failed check retu
 reason as an error with the blamed parties (a bitmask, bit j = party j) and is **final**: secrets
 wiped, stage `failed`, every further call `WrongStage`. `InvalidInput`, `WrongStage` and
 `OutOfMemory` are caller errors, checked before anything moves, and leave the stage as it was
-(so do `reshare.Party.confirm`'s `ConfirmationMissing` and `ConfirmationMismatch`). The
+(so do the `confirm` errors `ConfirmationMissing` and `ConfirmationMismatch`, and resharing's
+`WrongSession`). The
 secret entry points burn their stack (`burn.zig`) and secrets cross the API by pointer.
 
 ### Share refresh (`share_refresh.zig`, `refresh.shares`): UPSTREAM WIP
@@ -545,7 +552,8 @@ byte-exact on its own; the composition is not compared against anything.
 | `echo` | echo | echo | broadcast both |
 | `round2` | decommitment | decommitment | broadcast both |
 | `round3` | Schnorr proofs, masked shares | Πmod, Πfac | between the two: a peer's opened aux decommitment whose N or N̂ equals ANY old modulus → `ReusedModulus`, blamed |
-| `finish` | x*, X*, rid | `AuxInfo` | hands over the new `CoreKeyShare` and `AuxInfo` |
+| `finish` | x*, X*, rid | `AuxInfo` | hands over the new `CoreKeyShare` and `AuxInfo`; broadcast `Confirmation` |
+| `confirm` | — | — | every party's confirmation verifies → `.done` (our addition, below) |
 
 - **Session ids.** The caller's `sid` must be unique per run. Each part runs under its own id
   derived from it: the share part under `share_sid_label ++ sid` (a Rust party running the crate
@@ -568,12 +576,42 @@ byte-exact on its own; the composition is not compared against anything.
   aborts (aux_info and share_refresh both leave their state untouched on OOM).
 - **Primes.** `init` borrows `primes`: the aux part copies `p` and `q` (wiped at the end or on
   abort), not `hat_p` / `hat_q`; the caller wipes its `Primes` after `init`.
-- **No confirmation round.** The former `dkg.EcdsaRefresh` (a Feldman re-deal over the old
-  GG18/GG20 key shares, before 2026-12-07) ended with one; it was dropped with that design. Each part's echo round makes every party see the same broadcasts; a party whose last
-  messages are lost, or one that a malicious party sent a bad masked share or proof, aborts while
-  the others finish, as in either crate. `finish` here says nothing about the others, so the caller
-  collects an acknowledgement from every party before anyone erases. Until then a rerun from the old
-  shares brings that party in; after it, its old share fits nobody's.
+- **Confirmation round (our addition; `confirmation.zig`).** One malicious party can send one victim
+  a bad masked share or proof: the victim aborts, the others finish. If they erase then, the
+  victim's share is gone and `t − 1` more such runs lose the key. So `finish` returns a
+  `Confirmation`, and `confirm` reaches `.done` only with every party's.
+  - *Content:* `digest ‖ R ‖ z`. The digest is SHA-256 over the aux session id (which binds `sid`
+    and the old key), `rid`, the new public-share table and every party's new `N`, `N̂`, `s`, `t`.
+    `(R, z)` is a Schnorr proof of knowledge of the sender's new share x*_j, with challenge
+    SHA-512(`confirmation.tag` ‖ digest ‖ n ‖ j ‖ X*_j ‖ R) mod q. The nonce is fresh per call and
+    wiped.
+  - *Why a proof:* the digest is a hash of public values, so anyone could state it for another
+    party. With the proof the statement is party j's own, whoever delivers it. That makes it safe
+    to forward, and a party that aborted cannot be confirmed for: it has no x*_j, and fewer
+    than `t` others cannot compute it (`t` colluding parties can, but they hold the key anyway).
+  - *Domain separation:* the tag belongs to this proof alone, and the crates' Schnorr proofs take
+    their challenge from SHA-256 over the crate's encoding. Neither passes for the other (tested).
+  - **Invariant: if any party is `.done`, every party had produced its new share before it
+    confirmed.** Tested from the attack: with one bad masked share no party reaches `.done`,
+    whatever the malicious party sends next.
+  - *A lie in the confirmation.* A malicious party can send a good one to some parties and a bent
+    one, or none, to another. The first group is `.done` and may erase; the other sees
+    `ConfirmationMismatch` / `ConfirmationMissing`, loses nothing, and calls `confirm` again with the
+    copy any `.done` party hands it. An echo round would only move the same lie one message later.
+  - *Blame* names the slot whose confirmation is bent or absent. It is a local accusation: the
+    message may have been bent or lost on the way. Exclude nobody on it alone.
+  - *A crash.* After `finish` the caller writes the new share, the new aux info and its own
+    confirmation to durable storage beside the old ones, and only then sends the confirmation. After a
+    restart `checkConfirmations` gives the verdict of `confirm` from those records; both are
+    the one function `confirmation.check`. A party that crashed before it persisted has sent
+    nothing, so nobody is `.done`: the refresh is repeated from the old shares.
+  - **What the caller must not do before `.done`:** erase the old share, or sign with the new one.
+  - **The cost.** Until `.done` both shares exist, so a stalled confirmation round lengthens the time
+    in which the old one can be stolen. The module has no clock. The caller sets a deadline and
+    then decides: forward the confirmations others hold, or repeat the refresh from the old shares.
+    The second only when every party has said that it is not `.done` and will not become so, since a
+    `.done` party may have erased already. If one party will say neither, keep both shares; if it
+    is lost for good, the others reshare to a committee without it.
 - **Presignatures.** Presignatures of the old shares must not be used after the refresh: with
   `presignature_store`, bind presignatures to `keyEpoch(new share)` (it
   hashes the public shares, which the refresh changes; tested), so the store refuses one bound to
@@ -600,8 +638,15 @@ Plain Feldman VSS suffices (no Pedersen phase): the dealt secrets are fixed, so 
 bias. `Params` carries the old table (`validate` checks it interpolates to the key, as the public
 half of `CoreKeyShare.validate`), the dealer list, `t'`, `n'` and the chain code, which every new
 share inherits. `newPublicShares` gives anyone the new table from the dealings (it validates
-`params` itself). `Dealing` / `DealtShare` carry no session id: the transport binds them to the
-resharing (see `reshare.Party`, Binding).
+`params` itself).
+
+**Session.** `Dealing` and `DealtShare` carry `sessionId(sid, params)`: SHA-256 over a label of its
+own, `paramsDigest` and `sid`. Without it the complete dealings of an earlier run with the same old
+table, dealers and `t'` are consistent in themselves, and a transport that replays them puts the new
+committee back on that run's shares, which is the generation a proactive resharing is to replace.
+A message of another run is `WrongSession`: no abort, nothing is wiped, `finish` can be called again
+with the right messages. `blame` then names the SLOTS, not culprits: an honest dealer's old dealing
+is public and anyone on the network can replay it, so exclude nobody on this error alone.
 
 **Deviation from the old module and from tss-lib's details:** no complaint / defense round. A bad
 share (`InvalidShare`, a local accusation: only its recipient can check it) or a bad dealing
@@ -632,8 +677,10 @@ in the new committee with fresh primes, and a confirmation round.
 - A process is an old dealer, a new party or both (`init(…, ?*const CoreKeyShare, ?NewSeat, …)`);
   newcomers need no share. A process in both committees takes its own dealing and its own share
   from itself.
-- **Confirmation.** SHA-256 over the session id, the parameters (`paramsDigest`), every dealer's
-  commitments and the new public-share table. Every process, old-only ones included, reaches
+- **Confirmation.** The digest is SHA-256 over the session id, the parameters (`paramsDigest`), every
+  dealer's commitments and the new public-share table. It travels with a proof of knowledge of the
+  sender's new share, as in `refresh.Party` (same type, same check, same rules on persisting before
+  sending, on blame, on forwarding and on the deadline). Every process, old-only ones included, reaches
   `.done` only when all `n'` new parties sent its own digest — the only point after which old
   dealers may erase their old shares. A different confirmation is `ConfirmationMismatch`, a
   missing one `ConfirmationMissing`; `blame_new` names the parties (on a mismatch the disagreeing
@@ -655,16 +702,11 @@ in the new committee with fresh primes, and a confirmation round.
   `refresh.Party`. Equality only (the gcd check is in the backlog).
 - **Binding.** The aux part runs under `aux_sid_label ++ paramsDigest ++ sid`; `sid` must be
   unique per run. `paramsDigest` is total (lengths hashed as u64, nothing indexed);
-  `confirmationDigest` is internal (validated inputs). `Dealing` and `DealtShare` carry no session
-  id: the transport must authenticate each sender AND bind each message to this session. A stale
-  dealing mixed with fresh ones fails the checks and blames an honest dealer (denial of service).
-  The complete set of dealings and dealt shares of an earlier run with the same old table, dealers
-  and `t'` is consistent in itself: a new committee that a replaying transport gives it confirms
-  that run's shares. Nothing leaks, but the committee is back on the earlier generation, which is
-  what a proactive resharing was to replace. A dealer of the current run sees
-  `ConfirmationMismatch` from every new party and does not erase.
+  `confirmationDigest` is internal (validated inputs). `Dealing` and `DealtShare` carry
+  `feldman.sessionId(sid, params)`, so a dealing of another run is refused before it is used
+  (`WrongSession`, see Session above). The transport still authenticates each sender.
 - **Abort and OOM.** Every protocol error is terminal (secrets wiped); `InvalidInput`,
-  `WrongStage`, `ConfirmationMissing` and `ConfirmationMismatch` leave the stage. `OutOfMemory` comes only from `init`
+  `WrongStage`, `WrongSession`, `ConfirmationMissing` and `ConfirmationMismatch` leave the stage. `OutOfMemory` comes only from `init`
   (`out` untouched) and `finish` (kept, retry): the dealer's `deal` and aux_info's `echo`,
   `round2`, `round3` do not allocate.
 - **Caller's duty.** While the resharing runs nothing else uses the key (no presigning, signing or
@@ -690,9 +732,9 @@ by value. Burns: `share_refresh` and `reshare` 64 KiB (scalar and point work), t
 
 - **Secret residue on the dead stack.** Wiping named buffers does not keep secrets off the stack: compiler copies, by-value parameters and results, and callee frames leave them in dead stack memory. As `bip32`/`k256`: every public entry point that touches a secret runs its body one frame down (`noinline`) and then zeroes, at that depth, a region deeper than the body reaches (`burn.zig`), and a secret never crosses the API by value (secret parameters are pointers, secret results go to an out-parameter). The provers burn `common.prove_stack_burn`. The dead-stack probe (`src/stackprobe_test.zig`, ReleaseFast) measures the Feldman resharing layer, `refresh.shares.Party`, `refresh.Party` and `reshare.Party` (entry points and needles under Verification); `src/stackprobe_protocol_test.zig` does the same for the keygen, aux-info and signing parties and the trusted dealer.
 - **`spof` is a single point of failure by design.** The trusted dealer sees the secret key and every share (and with `generateKeyShares` every party's Paillier factors); `reconstructSecretKey` rebuilds the key. For key import/export, tests and recovery, never as the way to create a fresh key.
-- **Transport is the caller's.** Reliable broadcast with identical bytes to every receiver (the echo rounds detect a split but do not repair it), authenticated senders, every message bound to its session (`reshare` messages carry no session id), confidential channels for the secret unicasts (keygen σ_ij, `DealtShare`); `refresh.shares`'s unicasts need only authentication.
+- **Transport is the caller's.** Reliable broadcast with identical bytes to every receiver (the echo rounds detect a split but do not repair it), authenticated senders, confidential channels for the secret unicasts (keygen σ_ij, `DealtShare`); `refresh.shares`'s unicasts need only authentication.
 - **One presignature per message, ever.** `issuePartialSignature` consumes it; a persisted copy is the caller's to protect (`presignature_store`'s store contract). Presignatures of replaced shares (refresh, reshare) are void: bind them to `presignature_store.keyEpoch`.
-- **Constant time.** The secret-dependent arithmetic goes through `num.powSecret`, `montint` and std's secp256k1 (see "Secrets" above). Measured with ctgrind in ReleaseFast, native and `cpu=x86_64`, one party with its secrets and all its randomness tainted: no branch or index inside the secret arithmetic. What remains are verdicts: a rejected random draw, the range and validity checks an honest run passes, the identity check after a point multiplication, the fixed bit length of p and q (classes and counts in `scripts/checks/ctgrind-expected.tsv`). Not covered: generating primes (`Primes.generate`, its search time depends on the candidates), reading JSON (`interop`), `spof.reconstructSecretKey`, and signing with three or more signers (the rows run two; the sum over signers is the same code).
+- **Constant time.** The secret-dependent arithmetic goes through `num.powSecret`, `montint` and std's secp256k1 (see "Secrets" above). Measured with ctgrind in ReleaseFast, native, one party with its secrets and all its randomness tainted: no branch or index inside the secret arithmetic. A build for baseline `cpu=x86_64` has one: the table select of std's secp256k1 `mul` (see Backlog). What remains are verdicts: a rejected random draw, the range and validity checks an honest run passes, the identity check after a point multiplication, the fixed bit length of p and q (classes and counts in `scripts/checks/ctgrind-expected.tsv`). Not covered: generating primes (`Primes.generate`, its search time depends on the candidates), reading JSON (`interop`), `spof.reconstructSecretKey`, and signing with three or more signers (the rows run two; the sum over signers is the same code).
 - **No independent cryptographic audit.** The evidence is byte-exactness against the reference crate and the reject tests; the compositions (`refresh.Party`, `reshare`) have no foreign implementation to compare against.
 
 ## What is deliberately not done
@@ -707,8 +749,7 @@ by value. Burns: `share_refresh` and `reshare` 64 KiB (scalar and point work), t
 
 ## Backlog / deferred
 
-- **`refresh.Party`: an acknowledgement round (review 2026-12-12).** One malicious party can make a single victim abort while the others finish; today the caller must collect every party's acknowledgement before anyone erases. A `confirm` as in `reshare.Party` would put that into the state machine. It is an addition to the crate's protocol, so it waits for a consumer.
-- **`reshare`: bind dealings to the session (review 2026-12-12).** `Dealing` / `DealtShare` carry no session id, so a replayed complete set of an earlier run passes the new committee's checks (see "Binding"). A digest of `sid` and the parameters in `Dealing` would refuse it without relying on the transport; it changes the `reshare` messages.
+- **A branch on a secret nibble in builds for baseline `x86_64`** (found 2026-12-13 with ctgrind, read in the disassembly). `common.mulSecret` uses std's `Secp256k1.mul`; LLVM compiles the bitmask select of its table lookup (`cmovznzU64` in `pcSelect`) for one limb into `test`/`je`, taken by whether a nibble of the secret scalar is 1. One shared function, so every secret point multiplication of such a build has it: key shares, nonces, the closing proof. Native builds on an AVX2 host do not show it; arm64 was not measured. Ways out: std's select with the mask laundered (as `p521` does for its `cMov`), or the constant-time `mul` of the sibling `k256`. Until then build for a newer CPU model than the baseline and measure that build.
 - **n-out-of-n variants** (keygen, refresh; see "What is deliberately not done"): only with a consumer, as a second key type.
 - **hd: path commitment (hardening beyond the crate).** A signer on another derivation path is blamed only when it is signer 0; otherwise the run fails with `InvalidPsi` against the honest signer 0 or `MismatchedDelta` with no blame (the crate behaves the same). Hashing the path into the sid or the echo would name the deviating signer, at the cost of byte-exactness with the crate's transcripts.
 - **shapes: what CI does not run** (A5). The committed fixture holds one of the four (6, 4) signer views and no aux-info proofs for n ≠ 3 (budget ≤ 400 KB); the Zig-only (5, 3) and (6, 4) runs (aux info with 5 and 6 parties) are opt-in for CI time. All of it runs with `CGGMP24_SHAPES_FULL` / `CGGMP24_ZIG_TRANSCRIPT` (`tools/cggmp24/README.md` § A5); a scheduled lane could set them once the fixture is regenerated there (≈ 15 min of oracle time).
@@ -721,22 +762,22 @@ by value. Burns: `share_refresh` and `reshare` 64 KiB (scalar and point work), t
 - **Negative tests from the mutation audit** (`audit_*_test.zig`, 94 tests): each feeds one corrupted field of an honest message, proof, share or record and asserts the exact error (and blame). `audit_proofs*` cover the ZK proofs, `num`, `common`, `hashrng`, `hd`, `spof` and the schema checks, partly with local forgers that re-derive the Fiat–Shamir challenge over the forged commitment. `audit_protocol*` cover keygen, aux info, signing, share refresh, `protocol` and `codec`. `audit_refresh` covers `refresh`, `reshare`, `reshare.feldman` and the presignature store. Some of these tests build a dishonest message from the honest parties' polynomials, which only a test can see. They reach a defensive guard; they are not protocol attacks.
 - **Against the crate, both directions** (`tools/cggmp24/README.md` per phase): P1 encodings and PRG (`encoding_test.zig`), P2 proofs (`pi_*.zig`, `transcript_test.zig`), P3 protocols (`protocol_test.zig` crate → Zig, `zig_run_test.zig` + `reverse` Zig → crate), P5 hd (`hd_test.zig`, `hd-reverse`), data to sign (`data_to_sign_test.zig`), `spof` (`spof_test.zig`), A5 shapes (`shapes_test.zig`, `reverse-shapes`), serde (`interop_test.zig`, `codec_test.zig`), share refresh (`share_refresh_test.zig`, `refresh-reverse`). Own: `sim_test.zig`, `presig_store_test.zig`, the reject and bound tests in each file.
 - **Key maintenance:** `share_refresh_test.zig` (above), the Feldman resharing tests in `reshare_feldman.zig`, and `refresh_reshare_test.zig` for `refresh.Party` and `reshare.Party` end to end (the outputs sign with `sim` and verify; primes from `testdata/shapes.json`, which holds the oracle's `primes.json` parties 0..5).
-- **Fuzz:** the deterministic driver, `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented there), never `zig build --fuzz`; plumbing in `src/fuzz_test.zig`. Harnesses: `tecdsa-cggmp24-<kind>` (`codec_test.zig`, one per binary decoder, the kind with dashes: `aux-round1` … `primes-secret`, 21), whose oracle is also canonicality — whatever decodes re-encodes to the same bytes; verdict 2026-12-06 after the review fixes: `TECDSA_FUZZ=15000`, 21 × 15 000 runs clean in 46.8 s, every harness both decodes and refuses. `tecdsa-reshare-receive` (`reshare_fuzz_test.zig`, was `dkg-reshare-receive`): a delta over an honest (2,3) → (2,3) dealing into `reshare.feldman.Receiver.finish`; damage that leaves every dealer's used bytes intact yields exactly the honest share, any change to them is refused with blame naming only dealers whose bytes changed, the abort terminal; 50,000 runs clean (2026-12-06, under `DKG_FUZZ`); after the merge 2026-12-07 `TECDSA_FUZZ=380000 TECDSA_FUZZ_ONLY=tecdsa-reshare-receive` (the harness scales by 40): 9,500 runs clean in 68.8 s, one job, every outcome reached; 60 seeds run in every test run and must reach every outcome.
+- **Fuzz:** the deterministic driver, `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects a harness by name, `_MS`, `_SEEDFILE`, `_INPUT` as documented there), never `zig build --fuzz`; plumbing in `src/fuzz_test.zig`. Harnesses: `tecdsa-cggmp24-<kind>` (`codec_test.zig`, one per binary decoder, the kind with dashes: `aux-round1` … `primes-secret`, 24 with the three key-maintenance messages), whose oracle is also canonicality — whatever decodes re-encodes to the same bytes; verdict 2026-12-06 after the review fixes: `TECDSA_FUZZ=15000`, 21 × 15 000 runs clean in 46.8 s, every harness both decodes and refuses. `tecdsa-reshare-receive` (`reshare_fuzz_test.zig`, was `dkg-reshare-receive`): a delta over an honest (2,3) → (2,3) dealing into `reshare.feldman.Receiver.finish`; damage that leaves every dealer's used bytes intact yields exactly the honest share, any change to them is refused with blame naming only dealers whose bytes changed, the abort terminal; 50,000 runs clean (2026-12-06, under `DKG_FUZZ`); after the merge 2026-12-07 `TECDSA_FUZZ=380000 TECDSA_FUZZ_ONLY=tecdsa-reshare-receive` (the harness scales by 40): 9,500 runs clean in 68.8 s, one job, every outcome reached; 60 seeds run in every test run and must reach every outcome. 2026-12-13, with the session digest: 9,500 runs clean in 64 s, `wrong_session` among the outcomes; `confirmation`, `reshare-dealing` and `reshare-dealt-share` 20,000 runs each clean.
 - **Fuzz, the party state machines (2026-12-12):** `tecdsa-refresh-shares` (`share_refresh_fuzz_test.zig`), `tecdsa-refresh-party` and `tecdsa-reshare-party` (`compose_fuzz_test.zig`). Each input is a delta over one honest (2, 3) run: a changed byte in any field of any received message, swapped senders, a message of another party, recipient or session, a wrong-length slice, a damaged own slot, a peer that forges its decommitment consistently, calls out of order and after an abort. Oracles: damage to ignored bytes gives the honest output; damage to used bytes is refused with blame exactly the damaged senders; an abort is terminal and wipes; a refused confirmation loses nothing; success keeps the key.
-  - Verdict runs clean: `refresh-shares` 75,000 runs, `refresh-party` 330, `reshare-party` 330. The composed ones carry 3072-bit proofs: about 0.5 s a run and 25–35 s to build the honest run, so they need `TECDSA_FUZZ_MS=120000`. Every outcome was reached.
+  - Verdict runs clean: `refresh-shares` 75,000 runs, `refresh-party` 330, `reshare-party` 330. The composed ones carry 3072-bit proofs: about 0.5 s a run and 25–35 s to build the honest run, so they need `TECDSA_FUZZ_MS=120000`. Every outcome was reached. 2026-12-13, with the confirmation round and the session digest: `reshare-party` 400 runs clean, every outcome reached; `refresh-party` 200 clean, all but the Πfac refusal reached. The first `reshare-party` run found a defect: after a refused foreign dealing the successful retry kept `blame_old`, so a finished run still accused an honest dealer (fixed before release, tested).
   - The ordinary test run takes 300 + 150 + 150 seeds (about 8 s). It stops before the Paillier work, so the outcomes behind it (the Πprm, Πmod and Πfac refusals, the honest end of a composed run) are the driver's only.
 
   **Fuzz-reach exemption:** STRUCTURED via smithRefreshShares, smithRefresh, smithReshare
   These harnesses draw a shape (which message, which damage, which call order), not a byte string that could be drawn first. The runs that count are the deterministic driver's, whose choices come from a seeded PRNG and replay exactly from the seed; the ordinary seeds assert that every cheap outcome is reached. The `testing.fuzz` entries only keep the harnesses compiling and running under `Smith`.
   - Sensitivity: 7 planted faults (a dropped check, a wrong blame, a missing wipe), all found.
-- **ctgrind (2026-12-12):** `src/ctgrind_harness.zig`, targets `prims keygen refresh sign aux reshare` (rows and the classes of the remaining contexts in `scripts/checks/ctgrind-expected.tsv`). `aux` leaves out the peer's public work; `auxparty`, two whole parties, is run by hand. Two leaks were found and fixed: `hashrng.scalar` tested a sampled secret scalar for zero with an early exit, so the time told its number of leading zero octets; and `signing.computeRound3` summed the MtA shares with std's scalar addition, compiled there to a branch on the secret carry.
+- **ctgrind (2026-12-12):** `src/ctgrind_harness.zig`, targets `prims keygen refresh sign aux reshare confirm` (rows and the classes of the remaining contexts in `scripts/checks/ctgrind-expected.tsv`). `aux` leaves out the peer's public work; `auxparty`, two whole parties, is run by hand. Two leaks were found and fixed: `hashrng.scalar` tested a sampled secret scalar for zero with an early exit, so the time told its number of leading zero octets; and `signing.computeRound3` summed the MtA shares with std's scalar addition, compiled there to a branch on the secret carry.
 - **Dead-stack residue:** `src/stackprobe_test.zig` (see Threat model). 2026-12-09 (wave 9), ReleaseFast, three parties (t = 2), every call of every party, residue rule and burn presence on each; no finding, no code change needed. Needles are the call's RNG stream plus the named secrets; the controls (NEG finds 0, POS finds the planted copy) run in the same binary.
   - `refresh.shares.Party.init` (burn 64 KiB), `round3` (64 KiB), `finish` (64 KiB): old share x_i, y_ij, s_ik (coefficients), tau_ik, the DH points y_ij·Y_ji, the masks rho (both directions), the shares z_ij = φ_i(I(j)), the refreshed x'_i (`finish`). `echo` / `round2` hold commitments and echo hashes only.
   - `refresh.Party.init` / `round3` / `finish` (burn `prove_stack_burn` = 512 KiB): the same, plus the fresh Paillier and ring-Pedersen primes p, q, p̂, q̂ (little-endian limb image and big-endian bytes) and the old aux p, q.
   - `reshare.Party.init` / `round1` / `round3` / `finish` (burn 512 KiB) and `takeKeyShare` (burn 2 KiB): old x_i, dealer coefficients, dealt shares, new x'_j, the fresh primes; `echo` / `round2` / `confirm` hold public data only.
   - Sensitivity checked (not committed): `share_refresh.zig` burn cut to 256 B plus a by-value copy of `self.x` in `finishBody` → 70 copies and "burn missing" on the `refresh.shares` rows; `refresh.zig` burn 256 B → fresh p, q, p̂ and old q found below the burn in `refresh.Party` init / finish; `reshare.zig` burn 256 B → fresh p, q found in `reshare.Party` init / finish.
 - **Dead-stack residue of the protocol parties (2026-12-12):** `src/stackprobe_protocol_test.zig`, ReleaseFast, the same method and controls. Every call that touches a secret of `keygen.Party` (`init`, `round2`, `round3`, `finish`), `aux_info.Party` (`init`, `round3`, `finish`), `signing.Signer` in both signing paths, `issuePartialSignature` and `spof.TrustedDealer`. Needles: the call's random stream and the named secrets (listed in the file header), minus what the call publishes. No residue. `issuePartialSignature`'s frames reached within 16 B of its 8 KiB burn, so it burns 16 KiB now. Sensitivity: each party's burns cut to 256 B turn its rows red, except `aux_info.Party.init`, whose own wipes and the burn inside `pi_prm.prove` already cover it. Not probed: `reconstructSecretKey`.
-- **Independent review 2026-12-12** (read-only, of the merged module and the timing fixes): nothing high. Fixed: a `ConfirmationMismatch` in `reshare.Party.confirm` wiped a good share (see "Confirmation"); `interop.deinitSecret` recursed as deep as the JSON nested (now `max_json_depth`). Documented and in the backlog: replay of a whole earlier resharing, no acknowledgement round in `refresh.Party`.
+- **Independent review 2026-12-12** (read-only, of the merged module and the timing fixes): nothing high. Fixed: a `ConfirmationMismatch` in `reshare.Party.confirm` wiped a good share (see "Confirmation"); `interop.deinitSecret` recursed as deep as the JSON nested (now `max_json_depth`). Its two design items (replay of a whole earlier resharing, no acknowledgement round in `refresh.Party`) were closed the same day: the session digest in `Dealing` / `DealtShare` and the confirmation round.
 - **Mutation:** whole module, 2026-12-08: 715 mutants in mutant schemata (`scripts/mutation/insert.py`, switch `TECDSA_MUT`).
   - **Result:** 601 killed and 82 equivalent, which includes 25 that change only a secret wipe and cannot be observed. The other 32 are open residuals. No defect was found.
   - **How they were killed:** 271 by the existing suites. The other 330 by the `audit_*` negative tests, each confirmed by a re-run against the final test files.

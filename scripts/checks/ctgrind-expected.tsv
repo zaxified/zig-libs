@@ -1078,7 +1078,7 @@ tfhe	ReleaseFast	noise	1	0	bf2fd88be74b1e41	57f844d8aeb1660a
 # protocol.zig:313; reshare.zig `init`/`finish`), `jointCommitments` and
 # `newPublicShares` (reshare.zig). No branch inside the arithmetic. Bound kept.
 # 2026-12-12: 85 in-file (re-measured; same classes).
-threshold_ecdsa	ReleaseFast	reshare	1	<=110	fa0b650869ac7c49	2d7bccb3fa55f5a8
+threshold_ecdsa	ReleaseFast	reshare	1	<=110	c5453e40478ddc43	2d7bccb3fa55f5a8
 # 2026-12-12: rows for the protocol parties (grade evidence). One party (index 0) with its
 # secrets and every byte it draws tainted, clean peers; what it broadcasts is declassified
 # where it is finished (`common.declassify`). Measured in-file: prims 4, keygen 48, refresh 57,
@@ -1098,11 +1098,24 @@ threshold_ecdsa	ReleaseFast	reshare	1	<=110	fa0b650869ac7c49	2d7bccb3fa55f5a8
 # `signing.computeRound3` (std scalar addition compiled to a `je` on the carry).
 # `aux` leaves the peer's public work out (a whole two-party run takes ~33 min here; target
 # `auxparty`, by hand, 2026-12-12: 115 contexts, the same classes). `aux` ~10 min and `sign` ~5 min per run, three runs each.
-threshold_ecdsa	ReleaseFast	prims	1	4	291176b0d41a7ee2	78a8046a1e0205d7
-threshold_ecdsa	ReleaseFast	keygen	1	<=60	291176b0d41a7ee2	088bc4e9906e8505
-threshold_ecdsa	ReleaseFast	refresh	1	<=70	291176b0d41a7ee2	90c521a32c157100
-threshold_ecdsa	ReleaseFast	sign	1	<=190	291176b0d41a7ee2	e580dc5bbf4e20f5
-threshold_ecdsa	ReleaseFast	aux	1	<=125	291176b0d41a7ee2	6cf803c908ed8914
+threshold_ecdsa	ReleaseFast	prims	1	4	471b0113a59cca1e	78a8046a1e0205d7
+threshold_ecdsa	ReleaseFast	keygen	1	<=60	471b0113a59cca1e	088bc4e9906e8505
+threshold_ecdsa	ReleaseFast	refresh	1	<=70	471b0113a59cca1e	90c521a32c157100
+threshold_ecdsa	ReleaseFast	sign	1	<=190	471b0113a59cca1e	e580dc5bbf4e20f5
+threshold_ecdsa	ReleaseFast	aux	1	<=125	471b0113a59cca1e	6cf803c908ed8914
+# 2026-12-13: `confirm` = `confirmation.make`, the proof of the new share that closes a refresh or a
+# reshare (the share, the nonce and its randomness tainted; `R` and the response are published).
+# Measured in-file: 8 native, 9 at `-Dcpu=x86_64`. The 8 were read and are of the classes above:
+# std `Scalar.fromBytes` on the share and on the nonce, std `reduce48` x2 and the zero-draw verdict
+# in `hashrng.scalar`, std secp256k1's identity check after the secret `mul` x2, `toSec1` on `R`.
+# No context at the response `k + e*x`.
+# The ninth is NOT one of those classes: a branch on a secret. At baseline x86_64 LLVM turns std's
+# bitmask select `cmovznzU64` (in `pcSelect`, the constant-time table lookup of
+# `Secp256k1.mul`) into `test $0x100 / je` for one limb, taken by whether a nibble of the secret
+# scalar is 1 (read in the disassembly). `pcMul16` is one function shared by every target, so
+# every secret `common.mulSecret` of that build has it. Native (AVX2 host) does not. OPEN, see
+# the module's SPEC § Backlog.
+threshold_ecdsa	ReleaseFast	confirm	1	<=12	04a64489bace9a3d	8f3b868dfa91d624
 # aescbc — the two padding strippers, the only place this module does its own
 # arithmetic over a secret. ⭐ The claim these rows test is NOT "zero": both
 # functions END in `if (invalid != 0) return error.InvalidPadding` and return

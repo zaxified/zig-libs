@@ -42,12 +42,15 @@
 //! public work: `Party.init` (p, q, p̂, q̂, λ, φ, `pi_prm`), then `pi_mod.prove` and
 //! `pi_fac.prove` as round 3 calls them. `pi_enc` is used by no protocol and has no target.
 //!
+//! **`confirm`** — `confirmation.make`: the new share x*_j and the nonce of the proof that ends
+//! a `refresh.Party` or `reshare.Party` run. Verification takes public values only.
+//!
 //! **`auxparty`** — two whole `aux_info.Party`s, every round. Most of it is the clean peer
 //! and the verification of public proofs, over 20 min under valgrind: run by hand
 //! (`<harness> auxparty yes`), not a row of `ctgrind-expected.tsv`.
 //!
 //! The composed `refresh.Party` / `reshare.Party` have none of their own: they run the
-//! `refresh` / `reshare` layer beside an `aux_info.Party`.
+//! `refresh` / `reshare` layer beside an `aux_info.Party`, then `confirm`.
 //!
 //! ## Rows
 //!
@@ -66,6 +69,7 @@ const num = @import("num.zig");
 const common = @import("common.zig");
 const limits = @import("params.zig");
 const encode = @import("encode.zig");
+const confirmation = @import("confirmation.zig");
 const keygen = @import("keygen.zig");
 const pi_fac = @import("pi_fac.zig");
 const pi_mod = @import("pi_mod.zig");
@@ -123,12 +127,12 @@ fn runReshare(allocator: std.mem.Allocator, tainted: bool) !void {
     var dealings: [3]feldman.Dealing = undefined;
     while (made < 3) : (made += 1) {
         // the old share's x passes CoreKeyShare.validate inside init (x·G = X_i, x ≠ 0)
-        try feldman.Dealer.init(allocator, &old[made], &params, wrapper.random(), &dealers[made]);
+        try feldman.Dealer.init(allocator, &old[made], &params, "ctgrind reshare", wrapper.random(), &dealers[made]);
         dealings[made] = try dealers[made].deal(&shares[made]);
     }
     for (0..3) |j| {
         var r: feldman.Receiver = undefined;
-        try feldman.Receiver.init(allocator, &params, @intCast(j), &r);
+        try feldman.Receiver.init(allocator, &params, "ctgrind reshare", @intCast(j), &r);
         defer r.deinit();
         var mine: [3]feldman.DealtShare = undefined;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&mine));
@@ -138,6 +142,20 @@ fn runReshare(allocator: std.mem.Allocator, tainted: bool) !void {
         defer out.deinit();
         std.debug.print("ctgrind_result={x}\n", .{out.x});
     }
+}
+
+fn runConfirm(tainted: bool) !void {
+    var prng = std.Random.DefaultPrng.init(0x636f6e66); // "conf"
+    var wrapper: TaintAll = .{ .inner = prng.random(), .tainted = tainted };
+    var x = common.sampleScalar(prng.random());
+    var big_x = common.toSec1(common.mulSecret(common.Secp256k1.basePoint, &x));
+    secret(tainted, &x);
+    const digest: [32]u8 = @splat(0x5a);
+    var c: confirmation.Confirmation = undefined;
+    try confirmation.make(&digest, 3, 1, &x, &big_x, wrapper.random(), &c);
+    sent(&c);
+    if (!confirmation.verify(&digest, 3, 1, &big_x, &c)) return error.ConfirmationInvalid;
+    std.debug.print("ctgrind_result={x}\n", .{c.z});
 }
 
 /// Marks `*x` undefined if `on`.
@@ -429,7 +447,7 @@ fn runAuxParty(allocator: std.mem.Allocator, tainted: bool) !void {
     }
 }
 
-const Target = enum { prims, keygen, refresh, sign, aux, auxparty, reshare };
+const Target = enum { prims, keygen, refresh, sign, aux, auxparty, reshare, confirm };
 const Taint = enum { yes, no };
 
 fn parseTarget(s: []const u8) !Target {
@@ -461,5 +479,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .aux => runAux(gpa, tainted),
         .auxparty => runAuxParty(gpa, tainted),
         .reshare => runReshare(gpa, tainted),
+        .confirm => runConfirm(tainted),
     };
 }

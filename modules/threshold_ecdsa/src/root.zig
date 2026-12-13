@@ -26,7 +26,7 @@
 //! * `refresh` — proactive refresh of a key's shares and aux info. `refresh.shares` is the
 //!   UPSTREAM WORK-IN-PROGRESS crate `cggmp24-key-refresh` (byte-exact at a pinned commit;
 //!   upstream: "Do not use it in production"); `refresh.Party` is OUR OWN COMPOSITION of
-//!   it with fresh aux info.
+//!   it with fresh aux info and a closing confirmation round.
 //! * `reshare` — OUR OWN COMPOSITION: redistribution of a key to a new committee
 //!   (`(t, n)` → `(t', n')`, same key), `reshare.Party` with fresh aux info and a
 //!   confirmation round, over the Feldman layer `reshare.feldman`.
@@ -95,7 +95,8 @@ pub const interop = @import("interop.zig");
 // ── key maintenance ────────────────────────────────────────────────────────────────────
 
 /// Proactive refresh over the same committee. `refresh.Party` (OUR OWN COMPOSITION):
-/// `refresh.shares` + `aux_info` with fresh primes + a refusal of reused moduli → new
+/// `refresh.shares` + `aux_info` with fresh primes + a refusal of reused moduli + a
+/// confirmation round (no party erases before all hold their new share) → new
 /// `CoreKeyShare` AND `AuxInfo`. `refresh.shares`: threshold share refresh, byte-exact
 /// against the UPSTREAM WORK-IN-PROGRESS crate `cggmp24-key-refresh` 0.7.0-alpha.4 at a
 /// pinned commit (`refresh.shares.upstream_rev`; upstream says not to use it in production
@@ -146,6 +147,7 @@ test {
     _ = sim;
     _ = presignature_store;
     _ = codec;
+    _ = @import("confirmation.zig");
     _ = interop;
     _ = refresh;
     _ = reshare;

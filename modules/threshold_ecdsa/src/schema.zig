@@ -373,7 +373,7 @@ pub fn releaseSlices(comptime T: type, allocator: std.mem.Allocator, x: *T) void
     }
     if (@hasField(T, "public_shares")) allocator.free(x.public_shares);
     if (@hasField(T, "commitments")) {
-        if (@TypeOf(x.commitments) == []signing.PresignatureCommitment) allocator.free(x.commitments);
+        if (@TypeOf(x.commitments) == []signing.PresignatureCommitment or @TypeOf(x.commitments) == []const [33]u8) allocator.free(x.commitments);
     }
     if (@hasField(T, "pedersen")) {
         if (@TypeOf(x.pedersen) == []protocol.PedersenParams) {
@@ -390,7 +390,7 @@ pub fn clearSlices(comptime T: type, x: *T) void {
     }
     if (@hasField(T, "public_shares")) x.public_shares = &.{};
     if (@hasField(T, "commitments")) {
-        if (@TypeOf(x.commitments) == []signing.PresignatureCommitment) x.commitments = &.{};
+        if (@TypeOf(x.commitments) == []signing.PresignatureCommitment or @TypeOf(x.commitments) == []const [33]u8) x.commitments = &.{};
     }
     if (@hasField(T, "pedersen")) {
         if (@TypeOf(x.pedersen) == []protocol.PedersenParams) {

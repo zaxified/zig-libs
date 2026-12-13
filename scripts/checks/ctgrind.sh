@@ -204,7 +204,7 @@ declare -A TARGETS=(
     [blindrsa]="blind sign"
     # 2026-12-07: the GG20 targets went with the old layer; `reshare` is the former dkg
     # target (reshare.feldman Dealer/Receiver over cggmp24 types).
-    [threshold_ecdsa]="prims keygen refresh sign aux reshare"
+    [threshold_ecdsa]="prims keygen refresh sign aux reshare confirm"
     # ── round 3, 2026-09-09 ────────────────────────────────────────────────
     [bulletproofs]="rangeproof ipa party"
     [paillier]="crt noncrt mul addm keygen"
@@ -745,6 +745,7 @@ declare -A PATTERN=(
     [threshold_ecdsa/refresh]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
     [threshold_ecdsa/sign]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
     [threshold_ecdsa/aux]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
+    [threshold_ecdsa/confirm]='confirmation[.]zig|common[.]zig|hashrng[.]zig|secp256k1[.]zig|scalar[.]zig'
     [threshold_ecdsa/reshare]='reshare_feldman[.]zig|protocol[.]zig|common[.]zig|keygen[.]zig|secp256k1[.]zig|scalar[.]zig'
     # ⛔ `fmt[.]zig` is DELIBERATELY ABSENT even though `bytesToHex`/`hexToBytes`
     # live there and ARE the subject of the hex rows. It is also in WITNESS, and
@@ -1233,6 +1234,7 @@ declare -A LABEL=(
     [threshold_ecdsa/refresh]='threshold_ecdsa refresh.shares.Party: x_0, y, coefficients, masks of one party'
     [threshold_ecdsa/sign]='threshold_ecdsa signing.Signer: x_0, primes, k, gamma, MtA values, presignature of one signer'
     [threshold_ecdsa/aux]='threshold_ecdsa aux_info.Party: p, q, p^, q^, lambda of one party'
+    [threshold_ecdsa/confirm]='threshold_ecdsa confirmation.make: the new share and the nonce of the closing proof'
     [threshold_ecdsa/reshare]='threshold_ecdsa reshare.feldman Dealer/Receiver: old shares + dealer randomness -> new shares'
     # ⭐ Were 8/7/43/47 with std's tables; now table-free. The parsers keep ONE
     # context each and a pin of 0 would be WRONG there -- see the .tsv rows.
