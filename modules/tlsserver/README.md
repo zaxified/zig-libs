@@ -71,6 +71,12 @@ while (try conn.read()) |data| try conn.writeAll(data); // echo until close_noti
 try conn.close();
 ```
 
+**Cipher suite order.** By default the client's order decides. `.server_suite_order = true` takes
+the first of `cipher_suites` the client offers instead; `.prioritize_chacha = true` does that too,
+but gives a client that puts ChaCha20-Poly1305 first (no AES hardware) its ChaCha20 — with
+`.cipher_suites = &.{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }` every
+other client gets AES-128. `.server_order = true` applies the server's order to the groups as well.
+
 The record layer alone (`tlsserver.record.Protection`: `init` from a traffic secret, `seal` and
 `open` in place) is shown in `example/main.zig`.
 

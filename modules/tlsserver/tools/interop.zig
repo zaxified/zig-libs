@@ -69,6 +69,11 @@ const Case = struct {
     seed: u8,
     suites: []const record.CipherSuite = &tlsserver.server.default_cipher_suites,
     groups: []const u16 = &tlsserver.server.default_groups,
+    /// `Config.prioritize_chacha`.
+    prioritize_chacha: bool = false,
+    /// Run live only, never written by `--capture` (the replay does not
+    /// know its configuration).
+    live_only: bool = false,
     alpn: []const []const u8 = &.{},
     /// Extra client arguments (`s_client`'s, or go-client's flags).
     args: []const []const u8 = &.{},
@@ -188,6 +193,13 @@ const cases = [_]Case{
     .{ .name = "resume-hrr", .why = "resumption after a HelloRetryRequest (the binder over message_hash and the HRR)", .seed = 17, .tickets = true, .resumed = true, .brief = false, .groups = &.{tlsserver.server.default_groups[2]}, .args = &.{ "-sess_in", "openssl.sess", "-groups", "X25519:P-256" }, .expect = &.{ "Reused, TLSv1.3", "Peer Temp Key: ECDH, prime256v1" } },
     .{ .name = "resume-aes128-new", .why = "tickets under TLS_AES_128_GCM_SHA256", .seed = 18, .tickets = true, .brief = false, .args = &.{ "-sess_out", "openssl-aes128.sess", "-ciphersuites", "TLS_AES_128_GCM_SHA256" }, .expect = &.{"New, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256"} },
     .{ .name = "resume-aes128", .why = "resumption under TLS_AES_128_GCM_SHA256", .seed = 19, .tickets = true, .resumed = true, .brief = false, .args = &.{ "-sess_in", "openssl-aes128.sess", "-ciphersuites", "TLS_AES_128_GCM_SHA256" }, .expect = &.{"Reused, TLSv1.3, Cipher is TLS_AES_128_GCM_SHA256"} },
+    // The server's AES-128 first, but for a client with ChaCha20 in front:
+    // its ticket, a retry, the ticket of the other hash, AES in front again.
+    .{ .name = "chacha-first-new", .why = "prioritize_chacha: s_client puts ChaCha20 first and saves the session", .seed = 120, .suites = aes_then_chacha, .prioritize_chacha = true, .live_only = true, .tickets = true, .brief = false, .args = &.{ "-sess_out", "openssl-chacha.sess", "-ciphersuites", chacha_first }, .expect = &.{"New, TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256"} },
+    .{ .name = "chacha-first-resume", .why = "prioritize_chacha: the ChaCha20 ticket resumes", .seed = 121, .suites = aes_then_chacha, .prioritize_chacha = true, .live_only = true, .tickets = true, .resumed = true, .brief = false, .args = &.{ "-sess_in", "openssl-chacha.sess", "-ciphersuites", chacha_first }, .expect = &.{"Reused, TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256"} },
+    .{ .name = "chacha-first-resume-hrr", .why = "prioritize_chacha: the same after a HelloRetryRequest (the suite it named, the binder over it)", .seed = 122, .suites = aes_then_chacha, .prioritize_chacha = true, .live_only = true, .tickets = true, .resumed = true, .brief = false, .groups = &.{tlsserver.server.default_groups[2]}, .args = &.{ "-sess_in", "openssl-chacha.sess", "-ciphersuites", chacha_first, "-groups", "X25519:P-256" }, .expect = &.{ "Reused, TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256", "Peer Temp Key: ECDH, prime256v1" } },
+    .{ .name = "chacha-first-sha384-ticket", .why = "prioritize_chacha: a SHA-384 ticket from a client now with ChaCha20 first gets a full handshake", .seed = 123, .suites = aes_then_chacha, .prioritize_chacha = true, .live_only = true, .tickets = true, .brief = false, .args = &.{ "-sess_in", "openssl.sess", "-ciphersuites", chacha_first }, .expect = &.{"New, TLSv1.3, Cipher is TLS_CHACHA20_POLY1305_SHA256"} },
+    .{ .name = "aes-first-prioritize", .why = "prioritize_chacha: s_client's own order (AES-256 first) gets the server's first suite", .seed = 124, .suites = aes_then_chacha, .prioritize_chacha = true, .live_only = true, .expect = &.{"Ciphersuite: TLS_AES_128_GCM_SHA256"} },
     // 0-RTT: a ticket that allows early data, then s_client's early data
     // taken (answered half-RTT), then refused by a server that takes none.
     .{ .name = "early-new", .why = "tickets with early_data (max_early_data_size)", .seed = 72, .tickets = true, .early_data = true, .brief = false, .args = &.{ "-sess_out", "openssl-early.sess" }, .expect = &.{ "New, TLSv1.3", "Max Early Data: 16384" } },
@@ -251,6 +263,9 @@ const cases = [_]Case{
     .{ .name = "go-ech-resume", .client = .go, .why = "resumption inside the encrypted inner hello", .seed = 93, .ech = true, .tickets = true, .resumed = true, .args = &.{ "-sess-in", "go-ech.sess" }, .expect = &.{ "ech: true", "resumed: true" } },
     .{ .name = "go-mtls-resume", .client = .go, .why = "resumption with a mandatory client certificate: the ticket's identity", .seed = 54, .tickets = true, .resumed = true, .client_auth = .mandatory, .client_cert = .p256, .args = &.{ "-sess-in", "go-mtls.sess" }, .expect = &.{"resumed: true"} },
 };
+
+const aes_then_chacha: []const record.CipherSuite = &.{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 };
+const chacha_first = "TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256";
 
 fn interopNow(_: ?*anyopaque) i64 {
     return interop_clock_ms;
@@ -628,6 +643,7 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, work: std.Io.Dir, keys: *const Ke
         .certificate = .{ .fixed = &ck },
         .cipher_suites = c.suites,
         .groups = c.groups,
+        .prioritize_chacha = c.prioritize_chacha,
         .alpn_protocols = c.alpn,
         .random = csprng.random(),
         .tickets = if (c.tickets) &tickets else null,
@@ -1284,7 +1300,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             continue;
         };
         std.debug.print("  ok (client {d} octets, server {d})\n", .{ rec.client.items.len, rec.server.items.len });
-        try done.append(gpa, .{ c, rec });
+        if (!c.live_only) try done.append(gpa, .{ c, rec });
     }
     if (failed != 0) {
         std.debug.print("{d} case(s) failed\n", .{failed});

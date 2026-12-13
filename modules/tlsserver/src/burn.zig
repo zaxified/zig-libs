@@ -40,11 +40,18 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// (`aesgcm`, 8 KiB burn) below it clean up after themselves.
 pub const init_burn = 1024;
 
-/// `Protection.seal` / `open`, once per record: AES-GCM in place reaches
-/// 1.2 / 1.4 KiB (AES-128 / AES-256, 32 B and 16 KiB records alike);
-/// ChaCha20-Poly1305 burns its own (2–4 KiB). ~3x the deepest, ~80 ns of
-/// zeroing per record.
-pub const record_burn = 4 * 1024;
+/// `Protection.seal` / `open` under AES-GCM, once per record: the record body
+/// and the in-place GCM below it. How deep they reach depends on what the
+/// compiler inlines, which differs between programs linked from this same
+/// source: 0.6 to 1.75 KiB below the burn's top over six builds (2026-12-12,
+/// ReleaseFast and ReleaseSafe, x86-64 and arm64, both key sizes, 0 B to
+/// 16 KiB). ~1.45x the deepest; `stackprobe_test.zig` fails above 4/5 of it.
+pub const record_aes_burn = 2560;
+
+/// The same under ChaCha20-Poly1305, which burns its own 1-4 KiB: only the
+/// record body's frame above that burn is left (the nonce, the copied tag,
+/// spilled registers), 752 bytes at most over the same builds. ~1.35x.
+pub const record_chacha_burn = 1024;
 
 /// `Server` handshake steps (ClientHello → first flight, client Finished):
 /// their own frames hold hashes, the kex output and finished keys, and,
