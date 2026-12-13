@@ -10,7 +10,7 @@
 
 **Hardening:** fuzz 2026-11-05 (24,000,000 runs clean, KEYCODEC_FUZZ, ReleaseSafe, 8 jobs in 44 s; all 10 reach labels hit in the 2000 seeds of every test run; oracles: round trip of random parts, an independent big-integer scalar-range model, write/read fixpoint of every accepted mutated DER and PEM) · ct 2026-11-06 (ctgrind, ReleaseFast: der 2 / write 4 / pem 3 in-file, every one the public scalar-range verdict or a scan false on every base64 character) · panic 2026-11-05 (sweep of every pub entry point by the author + the independent review's panic pass: every `.?`/`unreachable`/assert guarded by an earlier check, DER and PEM arithmetic bounded incl. 32-bit; `pem.encodedLen` made saturating; random-mutation sweep over all 33 vectors in `tests.zig`)
 
-**Performance:** n/a — a key file is read once per process start or reload; no consumer or rival treats key decoding as a hot path (2026-11-05)
+**Performance:** n/a — a key file is read once per process start or reload; it is not a hot path (2026-11-05)
 
 **Known defects:** none recorded
 
@@ -79,9 +79,9 @@ refuse that form, as `tlsserver` does); the RSA numbers (the `rsa` module).
   and encryption).
 - *Explicit EC parameters, DSA, DH, brainpool, P-224, RSA-OAEP / ecDH /
   ecMQV key OIDs, SLH-DSA*: `UnsupportedAlgorithm`. P-224 (Go reads it) is
-  **not now**: 112-bit security, no consumer, no curve module here. Explicit parameters are **never** (RFC 5480 §2.1.1
-  forbids them in PKIX; Go refuses them). SLH-DSA private keys (RFC 9909) are
-  **not now**: no consumer signs with SLH-DSA.
+  **not done**: 112-bit security and no curve module here. Explicit parameters are **never** (RFC 5480 §2.1.1
+  forbids them in PKIX; Go refuses them). SLH-DSA private keys (RFC 9909) are in the
+  Backlog.
 
 ## Wire format
 
@@ -333,7 +333,7 @@ never), no explicit EC parameters (never). Each of these is refused with its rea
 - **Camellia, ARIA, SM4:** OpenSSL only.
 - **PBKDF2 PRFs hmacWithSHA512-224 and -256:** OpenSSL only, no std HMAC.
 - **PKCS#12:** never, a container format with its own MAC and encryption.
-- **P-224 and SLH-DSA private keys:** not now (§ What this module is, and what it is not).
+- **P-224:** not done (§ What this module is, and what it is not).
 
 ## Open
 
@@ -353,5 +353,7 @@ never), no explicit EC parameters (never). Each of these is refused with its rea
 
 ## Backlog / deferred
 
-None open.
+- **SLH-DSA private keys (RFC 9909).** OpenSSL 3.5+ reads and writes them; the sibling `slhdsa` module already has the
+  key arithmetic, so the codec is glue. Size: S. External test: PKCS#8 files written by `openssl genpkey` read back to the
+  same key and re-encode byte for byte, and files this module writes load in `openssl pkey`.
 

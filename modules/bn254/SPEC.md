@@ -155,7 +155,7 @@ multi-scalar multiplication (`msm.zig`) and a compressed point codec in
   `h2`/cofactor-clearing: BN254 has no standardized hash-to-`G2` used by
   EIP-197 precompile semantics or Groth16 verification (both only ever
   consume caller-supplied `G2` points, never hash an arbitrary message
-  onto the twist), so cofactor clearing has no consumer in this arc —
+  onto the twist), so cofactor clearing is never called in this arc —
   see `g2.zig`'s module doc comment. `subgroupCheck` alone (no
   clearing) is sufficient and IS exercised: a constructed on-twist,
   non-subgroup point (`x = u`) is verified to FAIL it (see `g2.zig`'s

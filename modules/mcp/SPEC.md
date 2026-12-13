@@ -572,10 +572,9 @@ teeth pass where a tampered file must be refused. Taken 2026-11-25: 87 checks, 0
 - **Logging** (`logging/setLevel`, `notifications/message`, a per-request `logLevel`): spec 2026-07-28 logging.mdx says
   "New implementations SHOULD NOT adopt it" (SEP-2577); stderr or OpenTelemetry instead.
 - **The tasks extension** (`io.modelcontextprotocol/tasks`): no SDK has it in core and the TypeScript SDK v2 removed
-  task interception; reopened only if a consumer asks.
+  task interception.
 - **Sampling-with-tools** (`tools`/`toolChoice`, tool-use and tool-result messages), `includeContext` and sampling
-  `metadata`: sampling is deprecated (SEP-2577/2596). It is the largest unbuilt piece, reopened only if a consumer
-  asks; `SamplingResult.parse` refuses an array content block rather than half-decoding it.
+  `metadata`: sampling is deprecated (SEP-2577/2596). It is the largest unbuilt piece; `SamplingResult.parse` refuses an array content block rather than half-decoding it.
 - **Roots:** deprecated in 2026-07-28 and never implemented; `roots/list` is not offered as an input request.
 - **The client role** and host role.
 - **Legacy HTTP+SSE** and **JSON-RPC batching** (MCP does not use batches; an array is -32600).
@@ -595,7 +594,7 @@ teeth pass where a tampered file must be refused. Taken 2026-11-25: 87 checks, 0
   by construction (no backtracking: each variable is one scan plus one substring search, and a failed scan ends the match),
   so one adversarial template costs at most the uri length times its longest literal, and the caps (8 KiB template, 64 KiB
   uri) bound that; no input makes it super-polynomial (analysed, not measured).
-- **Removing the session path:** both eras stay until no consumer's client needs the old one and the spec's own window
+- **Removing the session path:** both eras stay until the spec's own window
   for what it deprecates has passed.
 
 ## Backlog / deferred

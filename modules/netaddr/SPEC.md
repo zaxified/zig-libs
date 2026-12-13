@@ -128,7 +128,7 @@ dependency of a widely consumed module (`set_build` is already well below Go).
 
 ## What is deliberately not done
 
-- **Longest-prefix match with values.** Go `netip`/`netipx` have none (a set answers membership, not "which entry"), ipnet neither; a prefix → value table is a routing-table type (a trie), not an address-set operation, and no consumer has asked.
+- **Longest-prefix match with values.** Go `netip`/`netipx` have none (a set answers membership, not "which entry"), ipnet neither; a prefix → value table is a routing-table type (a trie), not an address-set operation.
 - **Resolving a zone name to an interface** (zones are carried as opaque text by `ZonedIp`/`AddrPort`,
   rejected by the zone-less `parseIp*`, passed through untouched by `parseHostPort`; `AddrPort.toStd`
   maps a numeric zone only and refuses a name with `ZoneNotNumeric`), **DNS resolution** and

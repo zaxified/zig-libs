@@ -360,10 +360,10 @@ design); registers and the red zone below the stack pointer.
   scrypt (both shipped as opt-in adapters); a caller who wants another writes the
   `Ksf` callback. A default is refused by design (see KSF section).
 - **HMQV / SIGMA-I instantiations** (Appendix B): sketches only in the
-  RFC, no vectors, no consumer.
-- **`randomized_password` backup login** (§10.13): storage-side
-  feature for clients with persistent secret state; adds API surface
-  without a consumer.
+  RFC, no vectors.
+- **`randomized_password` backup login** (§10.13): a deployment option for
+  clients with persistent secret state, described in RFC 9807 §10.13 as something the client "can" do, not as a
+  protocol step, and without a vector.
 - **The fake-record policy** (answering unknown users with one persistent fake record,
   §6.3.2.2): the server application's job; `generateKE2` works unchanged with a fake record.
 

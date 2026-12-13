@@ -362,8 +362,7 @@ pattern again, not a dynamic offset:
   *CPUMAP steering* argues against it for a LibreQoS-style shaper; the scratch map is a single slot.
 
 - **PPPoE sessions** (EtherType `0x8864`, an 8-byte header): LibreQoS's README, the design reference, documents VLAN, VXLAN and MPLS
-  classification and says nothing of PPPoE, no other surveyed source offers it, and no consumer asks (a BNG-side deployment
-  would be the first). The shape is known if it is asked for: one more constant cursor advance of 8 after the VLAN levels,
+  classification and says nothing of PPPoE, and no other surveyed source offers it. The shape is known: one more constant cursor advance of 8 after the VLAN levels,
   the PPP protocol word (`0x0021` / `0x0057`) read where the EtherType would be.
 - **The `tc` half of the pipeline** (xdp-cpumap-tc's TC BPF program that sets `queue_mapping` and the class handle): this module
   emits the XDP half; the `tc` module attaches classic-bytecode filters and typed qdiscs but not eBPF objects, and generating

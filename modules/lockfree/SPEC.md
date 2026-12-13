@@ -985,8 +985,7 @@ bench did not change it.
 - **`unprotected()` and guard-tied `Shared` pointers** — Zig has no lifetimes to
   tie them to (§4a.1).
 - **Detecting a double `release` of an inner guard** — no per-guard state (§4a.1).
-- **A lock-free hash map.** crossbeam (the reference) has none (`crossbeam-skiplist` is a separate ordered map); no consumer
-  needs keyed concurrent state. Reopen with one.
+- **A lock-free hash map.** crossbeam (the reference) has none (`crossbeam-skiplist` is a separate ordered map).
 - **Hazard-pointer reclamation.** crossbeam offers EBR only (§2 weighs the two); of the surveyed libraries only `ck` and
   `folly` have hazard pointers. A consumer needing bounded per-node reclamation latency would add them beside `ebr.zig`
   behind the same `Retired` callback shape.
