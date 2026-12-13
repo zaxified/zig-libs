@@ -247,8 +247,6 @@ and python3 with python-lz4, `tools/README.md`) and `zig build bench-lz4` are th
   noisy text 2 bytes longer of 4.6 MB); the last probes before a block's end follow a different
   rule (ours probes every position up to `end − 12`, liblz4 stops when the next one would pass
   `end − 11`), so the bytes are not pinned against liblz4 and no test claims they are equal.
-- **Enforcing end-of-block rules 2 and 3 in the decoder** — not now (see Behaviour choices); a
-  strict mode could be added if a consumer needs to refuse what liblz4 refuses.
 - **Writing legacy frames** — never: `lz4 -l` exists for old Linux kernels' boot images; reading
   them is enough.
 
@@ -261,6 +259,10 @@ and python3 with python-lz4, `tools/README.md`) and `zig build bench-lz4` are th
   nothing — the legacy-decoder µops are spread over back/forward extension and the sequence writer — and was dropped. (b) Frames and blocks of 65547 bytes and more keep the 4-byte hash into 4096 u32 positions; liblz4's
   `byU32` path hashes 5 bytes on 64-bit targets (`LZ4_hash5`), which changes frame output and was not measured.
   (c) No corpus beyond the three generated payloads (no Silesia-like files).
+- **B7** A strict decoder option that enforces end-of-block rules 2 and 3 (see Behaviour choices). liblz4's safe loop
+  enforces them relative to its output capacity; lz4_flex does not. Size: S. External test: the blocks that
+  `tools/interop.zig` lists as refused by liblz4 and accepted here are refused with the option on, and every block
+  liblz4 accepts still decodes.
 
 ## Open
 

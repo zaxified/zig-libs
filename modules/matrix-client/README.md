@@ -85,7 +85,8 @@ A failed connection is not retried: repeat a `sendEvent` with the **same**
 transaction ID and the event is made once.
 
 Media (authenticated, v1.11 paths): `client.download` and `thumbnail` stream to
-your writer with a size limit that holds while streaming; `upload` streams from a
+your writer with a size limit that holds while streaming and a stall limit
+(`Options.media_stall_ms`, 60 s of silence is `error.Timeout`); `upload` streams from a
 reader of known length. The token goes only to the homeserver, also across a
 307/308 to a CDN. The file name the server suggests is reported, never used as a
 path (`media.zig`).

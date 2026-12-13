@@ -164,8 +164,7 @@ Run: `scripts/modtest argsafe`; the foreign verdicts are re-taken with `tools/or
   unchanged (oracle bit WIN). `cmd.exe` metacharacters are out of scope.
 - **Opt-in shell-word quoting for `sh -c`.** Rejected: a quoter replaces "refuse" with "escape", and quoting bugs are
   the injection class this module exists to remove; Python `shlex.quote` and Rust `shlex` own that job. Sibling `uci`
-  keeps a private `shellQuote` for the uci batch format; if a second consumer needs one, it is a new module, not a
-  flag here.
+  keeps a private `shellQuote` for the uci batch format; a shell quoter would be a new module, not a flag here.
 - **Environment-variable injection.** Argv only (see *Threat model*).
 
 ## Backlog / deferred

@@ -938,7 +938,8 @@ protocol modules: bytes in, bytes out, and the transport is the integrator's.
   detects a lying server; it does not recover the record, say which server
   lied, or bind answers to a published database (authenticated PIR). `k` tag
   channels would compose the same way for a verified `Multi(k)`; nothing new
-  cryptographically, deferred until a consumer wants it.
+  cryptographically. The reference (google/distributed_point_functions) has no malicious-server detection at
+  all, so `Verified` is already beyond it.
 - **Keyword resolution beyond the public hash.** A published injective mapping
   needs an out-of-band publishing pipeline this no-I/O module cannot provide;
   cuckoo/multi-slot placement is rejected in `fss` with a stated trigger (a

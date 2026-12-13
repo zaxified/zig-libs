@@ -189,15 +189,10 @@ which is what makes the RPO half of this module grade 1 at the constant level.)
 * **Non-canonical `[0, 2^64)` field representation** (plonky2, Winterfell): the
   canonical one buys trivial equality and serialisation (next section).
 
-* **RPX (Rescue-Prime eXtension) hasher.** Conditional on a consumer: miden-crypto ships `Rpx256`
-  next to `Rpo256`, but no user of this module reads RPX-hashed commitments. A second round function
-  over the same Goldilocks field with its own vectors; miden-crypto is Apache-2.0, so its tests are
-  not readable under the survey playbook's MIT rule and the specification would come from the
-  paper (`eprint 2023/1045`). Added when a consumer appears.
 * **SIMD S-box layers / packed or arch-specific permutation.** Conditional on Rescue being on a hot
   path here; it is not (no in-repo consumer), so the scalar constant-time path stays.
 
-RPX and a SIMD permutation are not refused, only not built, for the reasons above.
+A SIMD permutation is not refused, only not built, for the reason above.
 
 ## The Goldilocks field is in-module on purpose
 
@@ -356,6 +351,11 @@ Test classes:
   covered by ctgrind, see *Constant time*, not by a value test).
 
 ## Backlog / deferred
+
+- **RPX (Rescue-Prime eXtension) hasher.** miden-crypto (the reference) ships `Rpx256` next to `Rpo256`. A second
+  round function over the same Goldilocks field with its own vectors. miden-crypto is Apache-2.0, so its tests are
+  not readable under the survey playbook's MIT rule: the specification would come from the paper
+  (`eprint 2023/1045`) and vectors need a black-box run of miden-crypto. Size: M.
 
 - **Recover Winterfell's constant-generation invocation** and turn
   `xlix_constants.zig` into a derivation (divergence 4). Blocked on something outside this

@@ -187,8 +187,8 @@ anchor.
 ## What is deliberately not done
 
 - Rust's `optimize_for_size` variants (heapsort-only unstable, plain merge
-  sort stable). Not now: no consumer asks for size, and the zig-libs
-  build-option mechanism (CONVENTIONS §4.2) is where it would go.
+  sort stable). Not done: of the surveyed sorts only Rust's std has them, and the zig-libs
+  build-option mechanism (CONVENTIONS §4.2) is where a size knob would go.
 - Panicking on a detected order violation, as Rust does. Never: see
   "Algorithm", point 1.
 - **`sort_by_cached_key`.** In Zig it is a caller-side two-liner (compute the keys into an array, sort

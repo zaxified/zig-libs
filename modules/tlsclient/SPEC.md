@@ -571,7 +571,7 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 - **A build option for a smaller algorithm set** (CONVENTIONS §4.2: a knob only for ~100 KB or a consumer
   request): measured 2026-11-21 on the HTTPS size probe (`modules/http/sizeprobe`, x86_64-linux-musl
   ReleaseSmall, `nm -S`), the candidates to drop link P-521 6.5 KB, AEGIS 4.3 KB and client authentication
-  9.9 KB — about 21 KB together. No consumer has asked; revisit on a request.
+  9.9 KB — about 21 KB together, below the ~100 KB a knob has to save (CONVENTIONS §4.2).
 - **Revocation (OCSP/CRL) and certificate transparency:** std has neither and adding them is not this
   module's job; a stapled OCSP response and SCTs are requested and exposed, not verified (Go verifies
   neither).
@@ -606,5 +606,4 @@ rustls + aws-lc-rs on the primitives a client handshake uses; BoringSSL is not i
 ## Backlog / deferred
 
 - *BOUNCED (waits-external):* **Stack requirement checked at run time**: `init` documents about 400 KiB; a caller on a small fibre stack
-  overflows. A check needs the thread's stack bounds (no std API); revisit if a consumer runs clients on
-  small stacks.
+  overflows. A check needs the thread's stack bounds (no std API).

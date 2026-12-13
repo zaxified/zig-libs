@@ -610,4 +610,4 @@ after the pre-check).
 ## Backlog / deferred
 
 - The pandas-ta functions listed under *What is deliberately not done* as unverifiable (HWC is done, 2026-12-11): when a definition is fetched.
-- **Streaming of `catalog`-driven generic calls** (a runtime-typed `call(name, ...)`): the table is comptime reflection; a type-erased dispatcher is not part of parity and waits for a consumer that needs one.
+- **Streaming of `catalog`-driven generic calls** (a runtime-typed `call(name, ...)`): the table is comptime reflection; TA-Lib's abstract API (`TA_CallFunc`) has it, so it needs a type-erased dispatcher over the 274 functions. Size: M. External test: every function called through `call` equals its typed call, and TA-Lib's abstract call agrees on the 237 TA-Lib functions.

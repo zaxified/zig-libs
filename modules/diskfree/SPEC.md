@@ -307,11 +307,6 @@ Not applicable — no secret material is handled anywhere in this module.
 - Filesystem-type-magic → name mapping. The kernel's magic-number list is
   long, undocumented in one canonical machine-readable place, and grows;
   duplicating it here would drift. `Usage.fs_type_magic` is exposed raw.
-- `fstatfs` (the file-descriptor-based sibling of `statfs`) — `query` takes
-  a path, which covers "what does this directory's filesystem look like"
-  without requiring the caller to already have an open fd, and no competitor in
-  the comparison table exposes it (gopsutil and nix `statvfs` take paths). Adding `fstatfs`
-  is a small, symmetric extension if a consumer holds only an fd.
 - Human/SI size formatting (`df -h`): presentation, the caller's; no sibling module owns it and
   `totalBytes()` etc. are the inputs.
 - Deduplication by device / hiding bind mounts of one filesystem (GNU `df`'s default): policy.
@@ -403,4 +398,4 @@ reads of the host; GNU `df`, namespaces and Go are needed only by the by-hand in
 
 ## Backlog / deferred
 
-None open.
+- **`fstatfs` (the file-descriptor sibling of `statfs`).** `query` takes a path; nix has `statvfs::fstatvfs(fd)`, gopsutil takes paths only. A small, symmetric extension. Size: S. External test: `fstatfs` on an fd opened on a directory equals `query` on the same path, field by field.

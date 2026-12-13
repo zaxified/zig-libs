@@ -124,7 +124,7 @@ and the sparse map. `Reader` returns names and link targets verbatim (it is a co
 `checkArchive` above are how a caller extracting to the filesystem refuses `../` escapes, absolute
 paths, symlink/hard-link escapes and special files before creating anything. Out of scope: pax
 global ('g') headers (skipped: `go doc archive/tar.TypeXGlobalHeader` says Go "does not currently
-support persisting the global state across files" either; rejected, no consumer needs it) and the pax records beyond
+support persisting the global state across files" either; rejected the same way) and the pax records beyond
 `path`/`linkpath`/`size`/`uid`/`gid`/`mtime`/`uname`/`gname` and `GNU.sparse.*` (xattrs and ACLs: no
 bounded representation), per-file compression other than the
 whole-stream gzip, encryption/signing, writing sparse members or special files (fifo/dev/socket —
@@ -226,7 +226,7 @@ of a member to disk and a sparse header of a few hundred bytes can declare a lar
   the check every extractor needs and can get wrong (`checkPath`/`checkEntry`/`checkArchive`). The check is lexical: an
   extractor must itself refuse to write through a symlink an earlier entry created (`openat2` with
   `RESOLVE_BENEATH`, or no link following).
-- **pax 'g' global headers:** skipped; Go parses them but does not apply them across files, and no consumer needs them.
+- **pax 'g' global headers:** skipped; Go parses them but does not apply them across files either.
 - **Arbitrary pax records** (xattrs, ACLs): parsed past; surfacing them needs an unbounded allocation per entry, which
   the Reader avoids by design (bounded memory).
 - **Per-file compression** other than the whole-stream gzip, **encryption/signing**, **special files** (fifo, device,

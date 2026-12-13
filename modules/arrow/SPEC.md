@@ -484,7 +484,7 @@ reads one batch on its own.
   than memory. The speed comparison does not need it: the reference side combines chunks, i.e. copies, too
   (survey of pyarrow, polars, arrow-rs and arrow-go, 2026-12-10, kept with the O1 campaign notes).
 - **The C data interface, tensors / sparse tensors, Flight, compute kernels — never here.** Separate concerns
-  (in-process FFI, RPC, compute) for separate modules if a consumer ever needs them.
+  (in-process FFI, RPC, compute) for separate modules.
 - **Feather V1** — deprecated upstream since 25.0; not planned.
 - **LZ4 HC levels (liblz4 3..12) on write — superseded by something external:** `error.Unsupported` until the
   `lz4` module has HC (its Backlog B2); the fast levels are written.

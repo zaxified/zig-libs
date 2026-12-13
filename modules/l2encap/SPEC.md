@@ -199,7 +199,7 @@ does not claim, per-frame authentication (see deferred list).
 - **Fragmentation & encryption** — downstream (`ethfrag`, `wireguard`); this
   module hands them a plain `[]u8` and imports neither.
 - **Per-frame authentication** beyond WireGuard's tunnel-level guarantees.
-- **A header-flags extension point** — the 7 reserved flag bits and the version byte are the only room, so an extension would be a v2; Geneve's option TLVs live in the separate Geneve codec (next item), not in this header, and no consumer asked.
+- **A header-flags extension point** — the 7 reserved flag bits and the version byte are the only room, so an extension would be a v2; Geneve's option TLVs live in the separate Geneve codec (next item), not in this header.
 
 ## Verification
 

@@ -399,7 +399,7 @@ modules/spake2plus/`; constant time `scripts/checks/ctgrind.sh spake2plus --chec
 - **No prover/verifier state objects**, only the eight functions.
 - **The other RFC 9383 §4 ciphersuites** (P-256/SHA-512, P-384/SHA-512, P-521/SHA-512, edwards25519/SHA-256,
   edwards448/SHA-512, the AES-CMAC MAC): the module's references, BoringSSL `spake2plus` and the Matter SDK, ship only
-  P-256/SHA-256/HMAC (the Matter suite), and no consumer asks for another.
+  P-256/SHA-256/HMAC (the Matter suite).
 
 ## Anchoring
 
