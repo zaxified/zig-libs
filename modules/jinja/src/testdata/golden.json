@@ -1,5 +1,5 @@
 {
- "captured": "2026-12-13T01:34:44Z",
+ "captured": "2026-12-13T01:39:42Z",
  "cases": [
   {
    "autoescape": false,
@@ -8857,6 +8857,36 @@
   {
    "autoescape": false,
    "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "call_block_nested_call_in_args",
+   "out": "body1",
+   "status": "ok",
+   "strict": false,
+   "template": "{% macro i(x) %}{{ x }}{% endmacro %}{% macro m(a) %}{{ caller() }}{{ a }}{% endmacro %}{% call m(i(1)) %}body{% endcall %}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "call_block_method_call",
+   "out": "body2",
+   "status": "ok",
+   "strict": false,
+   "template": "{% macro m(a) %}{{ caller() }}{{ a }}{% endmacro %}{% set d = {'k': m} %}{% call d.k(2) %}body{% endcall %}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
    "expect_error": true,
    "host": true,
    "keep_trailing_newline": false,
@@ -8990,7 +9020,7 @@
    "keep_trailing_newline": false,
    "kind": "TemplateRuntimeError",
    "lstrip_blocks": false,
-   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x707e130fc0f0>.",
+   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x7bec3defc460>.",
    "name": "host_map_name_error",
    "status": "error",
    "strict": false,

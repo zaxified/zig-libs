@@ -265,7 +265,7 @@ test "failWith text built from the template is bounded and cut on a UTF-8 bounda
     try env.addFunction("fail_text", failText, null);
     var diag: jinja.Diagnostic = .{};
     // 300 bytes of three-byte code points: the 200-byte buffer ends mid-character.
-    try testing.expectError(error.HostFailed, render(gpa, &env, "{{ fail_text('€' * 100) }}", none_ctx, &diag));
+    try testing.expectError(error.HostFailed, render(gpa, &env, "{{ fail_text('x' + '€' * 100) }}", none_ctx, &diag));
     const prefix = "function 'fail_text': bad: ";
     try testing.expect(std.mem.startsWith(u8, diag.message(), prefix));
     try testing.expect(std.unicode.utf8ValidateSlice(diag.message()));
@@ -429,4 +429,28 @@ test "loop() outside a recursive for names the reason" {
     var diag: jinja.Diagnostic = .{};
     try testing.expectError(error.NotCallable, render(gpa, &env, "{{ loop(1) }}", none_ctx, &diag));
     try testing.expect(std.mem.find(u8, diag.message(), "recursive") != null);
+}
+
+test "a call inside the arguments of a call block's callee does not take the caller" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try conform.registerHost(&env);
+    try env.addFunction("kwnames", kwNames, null);
+    // `h_ident(1)` is evaluated first and takes only `x`; it must not be handed `caller`.
+    const out = try render(gpa, &env, "{% call kwnames(k=h_ident(1)) %}x{% endcall %}", none_ctx, null);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("k,caller", out);
+    // A method call: the receiver and arguments are evaluated without it too.
+    const out2 = try render(gpa, &env, "{% set d = {'f': kwnames} %}{% call d.f(k=h_ident(1)) %}x{% endcall %}", none_ctx, null);
+    defer gpa.free(out2);
+    try testing.expectEqualStrings("k,caller", out2);
+}
+
+test "an error that passes through Ctx.call keeps its kind" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try conform.registerHost(&env);
+    try testing.expectError(error.BadArgument, render(gpa, &env, "{{ h_call(h_ident) }}", none_ctx, null));
 }

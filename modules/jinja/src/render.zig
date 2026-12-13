@@ -1084,8 +1084,11 @@ const Renderer = struct {
                 {
                     if (superDepth(m.obj)) |d| return self.doSuperN(d + 1, m.line);
                 }
+                const pending = self.pending_caller;
+                self.pending_caller = null;
                 const obj = try self.eval(m.obj, m.line);
                 const args = try self.evalArgs(m.args, m.line);
+                self.pending_caller = pending;
                 return self.callMethod(obj, m.name, args, m.line);
             },
         }
@@ -1187,9 +1190,15 @@ const Renderer = struct {
     }
 
     fn evalCall(self: *Renderer, c: anytype) Error!Value {
+        // The `{% call %}` body belongs to THIS call, not to a call inside its
+        // callee expression or arguments: take it away while those evaluate
+        // (`{% call m(i(1)) %}`: `i` must not receive `caller`).
+        const pending = self.pending_caller;
+        self.pending_caller = null;
         if (c.callee.* == .name) {
             const name = c.callee.name;
             const args = try self.evalArgs(c.args, c.line);
+            self.pending_caller = pending;
             if (std.mem.eql(u8, name, "super") and self.block_stack.items.len != 0)
                 return self.doSuper(c.line);
             const bound = self.resolve(name);
@@ -1216,6 +1225,7 @@ const Renderer = struct {
         // Any other callee expression: `fns[0](1)`, `m['f'](1)`, `(f)(1)`.
         const callee = try self.eval(c.callee, c.line);
         const args = try self.evalArgs(c.args, c.line);
+        self.pending_caller = pending;
         return self.callValue(callee, args, c.line);
     }
 
