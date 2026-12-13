@@ -1188,12 +1188,20 @@ const Renderer = struct {
             if (std.mem.eql(u8, name, "super") and self.block_stack.items.len != 0)
                 return self.doSuper(c.line);
             const bound = self.resolve(name);
+            // Lookup order is the reference's: locals and the context first,
+            // the built-in globals last. A name the template or the context
+            // binds to anything shadows a built-in of that name, so
+            // `{% set range = 3 %}{{ range(2) }}` is "'int' object is not
+            // callable" there and here, not a call of the built-in.
             if (bound == .macro) return self.callMacro(bound.macro, args, c.line);
+            if (bound == .gadget) return self.callGadget(bound.gadget, args, c.line);
+            if (bound == .loop) return self.recurseLoop(args, c.line);
+            if (bound != .undef)
+                return self.fail(c.line, "'{s}' object ('{s}') is not callable", .{ bound.typeName(), name }, error.NotCallable);
             if (std.mem.eql(u8, name, "loop")) return self.recurseLoop(args, c.line);
             if (std.mem.eql(u8, name, "range")) return self.globalRange(args, c.line);
             if (std.mem.eql(u8, name, "dict")) return self.globalDict(args);
             if (std.mem.eql(u8, name, "namespace")) return self.globalNamespace(args);
-            if (bound == .gadget) return self.callGadget(bound.gadget, args, c.line);
             if (std.mem.eql(u8, name, "cycler")) return self.globalCycler(args, c.line);
             if (std.mem.eql(u8, name, "joiner")) return self.globalJoiner(args, c.line);
             if (std.mem.eql(u8, name, "lipsum")) return self.globalLipsum(args, c.line);
