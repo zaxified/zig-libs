@@ -512,3 +512,261 @@ test "attachIter: a descriptor that is no program is a mapped error, never a lin
         else => return err,
     }
 }
+
+// ── LIVE: iterators with a real target ───────────────────────────────────────
+//
+// Root and a kernel with BTF only (the VM lane: `scripts/vm/run.sh ebpf debian`); every test
+// skips, naming what is missing, otherwise. The programs write raw bytes with `bpf_seq_write`,
+// so what a read returns is what the program saw, and the expected values come from what the
+// test put into the kernel (a map's keys) or from /proc and /sys (thread ids, thread count,
+// the inode numbers of cgroup directories), never from the reader's own output.
+
+const live_btf = @import("btf.zig");
+
+fn liveRoot(what: []const u8) !void {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (linux.geteuid() != 0) return testkit.skip("LIVE ebpf iter {s} test: needs CAP_BPF (uid {d})", .{ what, linux.geteuid() });
+}
+
+/// Offset of `field` in the kernel's `struct <type_name>`, or a skip naming the missing BTF.
+fn liveOffset(gpa: std.mem.Allocator, type_name: []const u8, field: []const u8) !i16 {
+    var k = live_btf.loadKernel(gpa) catch |e|
+        return testkit.skip("LIVE ebpf iter test: no kernel BTF (/sys/kernel/btf/vmlinux: {s})", .{@errorName(e)});
+    defer k.deinit();
+    const id = k.findByName(type_name) orelse
+        return testkit.skip("LIVE ebpf iter test: kernel BTF has no struct {s}", .{type_name});
+    const f = (k.findMember(id, field) catch null) orelse
+        return testkit.skip("LIVE ebpf iter test: struct {s} has no member {s} in kernel BTF", .{ type_name, field });
+    return @intCast(f.byteOffset());
+}
+
+fn liveLoad(gpa: std.mem.Allocator, target_name: []const u8, insns: []const BPF.Insn) !tracing.LoadedTracing {
+    var log: [16384]u8 = undefined;
+    return tracing.loadTracing(gpa, .iter, target_name, insns, .{ .log = &log }) catch |e|
+        return testkit.skip("LIVE ebpf iter test: loading iter/{s} refused ({s}): {s}", .{ target_name, @errorName(e), std.mem.sliceTo(&log, 0) });
+}
+
+/// Attach `prog_fd` with `target`, create the iterator, read it to the end and tear it down.
+/// A kernel that refuses the attach for this target is a skip naming the feature.
+fn liveRun(gpa: std.mem.Allocator, prog_fd: linux.fd_t, target: Target, feature: []const u8) ![]u8 {
+    var link = attachIter(prog_fd, target) catch |e|
+        return testkit.skip("LIVE ebpf iter test: BPF_LINK_CREATE refused ({s}); needs {s}", .{ @errorName(e), feature });
+    defer link.detach();
+    var it = try create(link);
+    defer it.close();
+    return it.readAll(gpa, 1 << 16);
+}
+
+fn liveReadFile(path: [*:0]const u8, buf: []u8) ?[]u8 {
+    const rc = linux.open(path, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const n = linux.read(fd, buf.ptr, buf.len);
+    if (linux.errno(n) != .SUCCESS) return null;
+    return buf[0..n];
+}
+
+fn liveInode(path: [*:0]const u8) ?u64 {
+    var sx: linux.Statx = undefined;
+    const rc = linux.statx(linux.AT.FDCWD, path, 0, .{ .INO = true }, &sx);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    return sx.ino;
+}
+
+test "LIVE: an iter/bpf_map_elem iterator over a map target returns exactly the map's keys" {
+    try liveRoot("map target");
+    const gpa = testing.allocator;
+    const R = BPF.Insn.Reg;
+    const I = BPF.Insn;
+    const insns = [_]I{
+        I.mov(R.r6, R.r1),
+        I.ldx(.double_word, R.r7, R.r6, 16), // ctx->key, NULL after the last element
+        I.jeq(R.r7, 0, 8),
+        I.ldx(.word, R.r2, R.r7, 0),
+        I.stx(.word, R.r10, -4, R.r2),
+        I.ldx(.double_word, R.r1, R.r6, 0), // ctx->meta
+        I.ldx(.double_word, R.r1, R.r1, 0), // meta->seq
+        I.mov(R.r2, R.r10),
+        I.add(R.r2, -4),
+        I.mov(R.r3, 4),
+        I.call(.seq_write),
+        I.mov(R.r0, 0),
+        I.exit(),
+    };
+    var prog = try liveLoad(gpa, "bpf_map_elem", &insns);
+    defer prog.close();
+
+    const map_fd = BPF.map_create(.hash, 4, 4, 16) catch |e|
+        return testkit.skip("LIVE ebpf iter map test: creating a hash map refused ({s})", .{@errorName(e)});
+    defer _ = linux.close(map_fd);
+    const m = try @import("map.zig").Map.fromFd(map_fd);
+    const keys = [_]u32{ 3, 17, 255, 1000, 0x01020304 };
+    for (keys) |k| try m.update(std.mem.asBytes(&k), std.mem.asBytes(&k), .any, 1);
+
+    const got = try liveRun(gpa, prog.fd, .{ .map = map_fd }, "iter/bpf_map_elem with a map target");
+    defer gpa.free(got);
+    try testing.expectEqual(keys.len * 4, got.len);
+    var seen: [keys.len]u32 = undefined;
+    for (&seen, 0..) |*s, i| s.* = std.mem.readInt(u32, got[i * 4 ..][0..4], builtin.cpu.arch.endian());
+    std.mem.sort(u32, &seen, {}, std.sort.asc(u32));
+    var want = keys;
+    std.mem.sort(u32, &want, {}, std.sort.asc(u32));
+    try testing.expectEqualSlices(u32, &want, &seen);
+}
+
+test "LIVE: an iter/task iterator limited to the test's own tid or pid returns that task or its threads only" {
+    try liveRoot("task target");
+    const gpa = testing.allocator;
+    const pid_off = try liveOffset(gpa, "task_struct", "pid");
+    const tgid_off = try liveOffset(gpa, "task_struct", "tgid");
+    const R = BPF.Insn.Reg;
+    const I = BPF.Insn;
+    const insns = [_]I{
+        I.mov(R.r6, R.r1),
+        I.ldx(.double_word, R.r7, R.r6, 8), // ctx->task, NULL after the last one
+        I.jeq(R.r7, 0, 10),
+        I.ldx(.word, R.r2, R.r7, pid_off),
+        I.stx(.word, R.r10, -8, R.r2),
+        I.ldx(.word, R.r2, R.r7, tgid_off),
+        I.stx(.word, R.r10, -4, R.r2),
+        I.ldx(.double_word, R.r1, R.r6, 0),
+        I.ldx(.double_word, R.r1, R.r1, 0),
+        I.mov(R.r2, R.r10),
+        I.add(R.r2, -8),
+        I.mov(R.r3, 8),
+        I.call(.seq_write),
+        I.mov(R.r0, 0),
+        I.exit(),
+    };
+    var prog = try liveLoad(gpa, "task", &insns);
+    defer prog.close();
+    const endian = builtin.cpu.arch.endian();
+    const tid: u32 = @intCast(linux.gettid());
+    const tgid: u32 = @intCast(linux.getpid());
+
+    // One thread: its tid and its thread group, nothing else.
+    {
+        const got = try liveRun(gpa, prog.fd, .{ .task = .{ .tid = tid } }, "iter/task with a tid target");
+        defer gpa.free(got);
+        try testing.expectEqual(@as(usize, 8), got.len);
+        try testing.expectEqual(tid, std.mem.readInt(u32, got[0..4], endian));
+        try testing.expectEqual(tgid, std.mem.readInt(u32, got[4..8], endian));
+    }
+
+    // The whole thread group: one record per thread (Threads: in /proc/self/status), all of
+    // this process, and this thread among them. A task limited by pid_fd sees the same set.
+    var status_buf: [4096]u8 = undefined;
+    const status = liveReadFile("/proc/self/status", &status_buf) orelse
+        return testkit.skip("LIVE ebpf iter task test: /proc/self/status unreadable", .{});
+    const at = std.mem.find(u8, status, "Threads:") orelse return error.TestUnexpectedResult;
+    const line = std.mem.sliceTo(status[at + "Threads:".len ..], '\n');
+    const threads = try std.fmt.parseInt(usize, std.mem.trim(u8, line, " \t"), 10);
+
+    const pidfd_rc = linux.pidfd_open(@intCast(tgid), 0);
+    const pidfd: ?i32 = if (linux.errno(pidfd_rc) == .SUCCESS) @intCast(pidfd_rc) else null;
+    defer if (pidfd) |f| {
+        _ = linux.close(f);
+    };
+    const targets = [_]?Target{ .{ .task = .{ .pid = tgid } }, if (pidfd) |f| .{ .task = .{ .pid_fd = f } } else null };
+    for (targets) |maybe| {
+        const t = maybe orelse continue;
+        const got = try liveRun(gpa, prog.fd, t, "iter/task with a pid or pid_fd target");
+        defer gpa.free(got);
+        try testing.expectEqual(threads * 8, got.len);
+        var found_self = false;
+        var i: usize = 0;
+        while (i < got.len) : (i += 8) {
+            try testing.expectEqual(tgid, std.mem.readInt(u32, got[i + 4 ..][0..4], endian));
+            if (std.mem.readInt(u32, got[i..][0..4], endian) == tid) found_self = true;
+        }
+        try testing.expect(found_self);
+    }
+}
+
+test "LIVE: an iter/cgroup iterator walks a cgroup tree in each order, ids equal the directories' inode numbers" {
+    try liveRoot("cgroup target");
+    const gpa = testing.allocator;
+    if (liveInode("/sys/fs/cgroup/cgroup.controllers") == null)
+        return testkit.skip("LIVE ebpf iter cgroup test: needs cgroup v2 mounted at /sys/fs/cgroup", .{});
+    const kn_off = try liveOffset(gpa, "cgroup", "kn");
+    const id_off = try liveOffset(gpa, "kernfs_node", "id");
+    const R = BPF.Insn.Reg;
+    const I = BPF.Insn;
+    const insns = [_]I{
+        I.mov(R.r6, R.r1),
+        I.ldx(.double_word, R.r7, R.r6, 8), // ctx->cgroup, NULL after the last one
+        I.jeq(R.r7, 0, 9),
+        I.ldx(.double_word, R.r8, R.r7, kn_off),
+        I.ldx(.double_word, R.r2, R.r8, id_off),
+        I.stx(.double_word, R.r10, -8, R.r2),
+        I.ldx(.double_word, R.r1, R.r6, 0),
+        I.ldx(.double_word, R.r1, R.r1, 0),
+        I.mov(R.r2, R.r10),
+        I.add(R.r2, -8),
+        I.mov(R.r3, 8),
+        I.call(.seq_write),
+        I.mov(R.r0, 0),
+        I.exit(),
+    };
+    var prog = try liveLoad(gpa, "cgroup", &insns);
+    defer prog.close();
+
+    // base/zl-iter-<pid> with two children, a and b.
+    var p_top: [96:0]u8 = undefined;
+    var p_a: [112:0]u8 = undefined;
+    var p_b: [112:0]u8 = undefined;
+    const top = try std.fmt.bufPrintSentinel(&p_top, "/sys/fs/cgroup/zl-iter-{d}", .{linux.getpid()}, 0);
+    const pa = try std.fmt.bufPrintSentinel(&p_a, "{s}/a", .{top}, 0);
+    const pb = try std.fmt.bufPrintSentinel(&p_b, "{s}/b", .{top}, 0);
+    if (linux.errno(linux.mkdir(top.ptr, 0o755)) != .SUCCESS)
+        return testkit.skip("LIVE ebpf iter cgroup test: cannot create a cgroup under /sys/fs/cgroup", .{});
+    defer _ = linux.rmdir(top.ptr);
+    if (linux.errno(linux.mkdir(pa.ptr, 0o755)) != .SUCCESS or linux.errno(linux.mkdir(pb.ptr, 0o755)) != .SUCCESS)
+        return error.TestUnexpectedResult;
+    defer _ = linux.rmdir(pa.ptr);
+    defer _ = linux.rmdir(pb.ptr);
+    const id_top = liveInode(top.ptr) orelse return error.TestUnexpectedResult;
+    const id_a = liveInode(pa.ptr) orelse return error.TestUnexpectedResult;
+    const id_b = liveInode(pb.ptr) orelse return error.TestUnexpectedResult;
+    const id_root = liveInode("/sys/fs/cgroup") orelse return error.TestUnexpectedResult;
+    const fd_rc = linux.open(top.ptr, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(fd_rc) != .SUCCESS) return error.TestUnexpectedResult;
+    const top_fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(top_fd);
+    const endian = builtin.cpu.arch.endian();
+
+    const Case = struct { order: CgroupOrder, start: CgroupStart, first: []const u64, any_order: []const u64, last: ?u64, feature: []const u8 };
+    const cases = [_]Case{
+        .{ .order = .self_only, .start = .{ .fd = top_fd }, .first = &.{id_top}, .any_order = &.{}, .last = null, .feature = "cgroup iterator, self order" },
+        .{ .order = .self_only, .start = .{ .id = id_top }, .first = &.{id_top}, .any_order = &.{}, .last = null, .feature = "cgroup iterator started by cgroup id" },
+        .{ .order = .self_only, .start = .root, .first = &.{id_root}, .any_order = &.{}, .last = null, .feature = "cgroup iterator, default root" },
+        .{ .order = .descendants_pre, .start = .{ .fd = top_fd }, .first = &.{id_top}, .any_order = &.{ id_a, id_b }, .last = null, .feature = "cgroup iterator, descendants pre-order" },
+        .{ .order = .descendants_post, .start = .{ .fd = top_fd }, .first = &.{}, .any_order = &.{ id_a, id_b }, .last = id_top, .feature = "cgroup iterator, descendants post-order" },
+        .{ .order = .children, .start = .{ .fd = top_fd }, .first = &.{}, .any_order = &.{ id_a, id_b }, .last = null, .feature = "cgroup iterator, BPF_CGROUP_ITER_CHILDREN order" },
+    };
+    for (cases) |c| {
+        const got = try liveRun(gpa, prog.fd, .{ .cgroup = .{ .order = c.order, .start = c.start } }, c.feature);
+        defer gpa.free(got);
+        const n = got.len / 8;
+        try testing.expectEqual(@as(usize, 0), got.len % 8);
+        try testing.expectEqual(c.first.len + c.any_order.len, n);
+        for (c.first, 0..) |want, i| try testing.expectEqual(want, std.mem.readInt(u64, got[i * 8 ..][0..8], endian));
+        // The rest, in whatever order the kernel walks siblings.
+        var rest: [2]u64 = undefined;
+        for (rest[0..c.any_order.len], 0..) |*r, i| r.* = std.mem.readInt(u64, got[(c.first.len + i) * 8 ..][0..8], endian);
+        if (c.any_order.len == 2) {
+            const ok = (rest[0] == c.any_order[0] and rest[1] == c.any_order[1]) or (rest[0] == c.any_order[1] and rest[1] == c.any_order[0]);
+            try testing.expect(ok);
+        }
+        if (c.last) |l| try testing.expectEqual(l, std.mem.readInt(u64, got[(n - 1) * 8 ..][0..8], endian));
+    }
+
+    // Upwards from a: a, its parent, then the cgroup root.
+    const up = try liveRun(gpa, prog.fd, .{ .cgroup = .{ .order = .ancestors_up, .start = .{ .id = id_a } } }, "cgroup iterator, ancestors order, started by cgroup id");
+    defer gpa.free(up);
+    try testing.expectEqual(@as(usize, 24), up.len);
+    try testing.expectEqual(id_a, std.mem.readInt(u64, up[0..8], endian));
+    try testing.expectEqual(id_top, std.mem.readInt(u64, up[8..16], endian));
+    try testing.expectEqual(id_root, std.mem.readInt(u64, up[16..24], endian));
+}
