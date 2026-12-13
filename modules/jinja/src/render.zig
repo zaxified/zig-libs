@@ -137,12 +137,6 @@ const MacroImpl = struct {
     block_body: ?[]const Node = null,
 };
 
-/// The state a `{% for … recursive %}` body needs so `loop()` can re-enter it.
-const RecursiveLoop = struct {
-    def: ast.For,
-    depth: usize,
-};
-
 /// A macro with no parameters and no body of its own — the shape `self.x()`
 /// needs, where the body comes from `MacroImpl.block_body`.
 const empty_macro_def: ast.MacroDef = .{ .name = "block", .params = &.{}, .body = &.{} };
@@ -216,8 +210,6 @@ const Renderer = struct {
     block_stack: std.ArrayList(BlockFrame) = .empty,
     /// The `{% call %}` body available to the macro being rendered.
     caller: ?Value = null,
-    /// The loop a `{% for … recursive %}` body may re-enter via `loop()`.
-    recursive: ?RecursiveLoop = null,
     /// Per-render template cache: a name is loaded and compiled at most once.
     cache: std.StringHashMapUnmanaged(*Unit) = .empty,
     template_depth: usize = 0,
@@ -745,20 +737,16 @@ const Renderer = struct {
 
         const saved_ctx = self.context;
         const saved_caller = self.caller;
-        const saved_recursive = self.recursive;
         const saved_self = self.self_ns;
         const saved_ae = self.ae;
         if (!def.in_autoescape_region) self.ae = self.opts.autoescape;
         if (!impl.keep_context) self.context = .{ .map = .{ .pairs = &.{} } };
-        // A macro body is not inside the caller's loop.
-        self.recursive = null;
         self.self_ns = null;
         const saved_frames = self.swapFrames(frames);
         defer {
             _ = self.swapFrames(saved_frames);
             self.context = saved_ctx;
             self.caller = saved_caller;
-            self.recursive = saved_recursive;
             self.self_ns = saved_self;
             self.ae = saved_ae;
         }
@@ -877,11 +865,15 @@ const Renderer = struct {
     fn runLoop(self: *Renderer, f: ast.For, items: []const Value, depth: usize) Error!void {
         const loop = try self.arena.create(value.Loop);
         loop.* = .{ .items = items, .depth0 = depth };
+        // A recursive loop value remembers its own body, so `loop(...)` and a
+        // copy of it (`{% set outer = loop %}`) re-enter the loop it came from,
+        // not whichever one is innermost where it is called.
+        if (f.recursive) {
+            const def = try self.arena.create(ast.For);
+            def.* = f;
+            loop.rec = def;
+        }
         try self.define("loop", .{ .loop = loop });
-
-        const saved_recursive = self.recursive;
-        defer self.recursive = saved_recursive;
-        self.recursive = if (f.recursive) .{ .def = f, .depth = depth } else null;
 
         for (items, 0..) |item, i| {
             loop.index0 = i;
@@ -891,9 +883,9 @@ const Renderer = struct {
     }
 
     /// `{{ loop(children) }}` inside a `{% for … recursive %}` body.
-    fn recurseLoop(self: *Renderer, args: filters.Args, line: usize) Error!Value {
-        const rec = self.recursive orelse
-            return self.fail(line, "loop() is only callable inside a `{{% for … recursive %}}` body", .{}, error.NotCallable);
+    fn recurseLoop(self: *Renderer, l: *value.Loop, args: filters.Args, line: usize) Error!Value {
+        const rec_def: *const ast.For = @ptrCast(@alignCast(l.rec orelse
+            return self.fail(line, "loop() is only callable inside a `{{% for … recursive %}}` body", .{}, error.NotCallable)));
         if (args.pos.len != 1) return self.fail(line, "loop() takes exactly one sequence", .{}, error.BadCall);
         if (self.call_depth >= self.opts.max_call_depth)
             return self.fail(line, "recursive loop deeper than {d}", .{self.opts.max_call_depth}, error.TooDeep);
@@ -913,9 +905,9 @@ const Renderer = struct {
         self.out = &sink;
 
         const result = if (items.len == 0)
-            self.renderNodes(rec.def.empty)
+            self.renderNodes(rec_def.empty)
         else
-            self.runLoop(rec.def, items, rec.depth + 1);
+            self.runLoop(rec_def.*, items, l.depth0 + 1);
 
         self.out = saved_out;
         self.out.written = sink.written;
@@ -1235,11 +1227,12 @@ const Renderer = struct {
             // callable" there and here, not a call of the built-in.
             if (bound == .macro) return self.callMacro(bound.macro, args, c.line);
             if (bound == .gadget) return self.callGadget(bound.gadget, args, c.line);
-            if (bound == .loop) return self.recurseLoop(args, c.line);
+            if (bound == .loop) return self.recurseLoop(bound.loop, args, c.line);
             if (bound == .function) return self.callFunction(bound.function, args, c.line);
             if (bound != .undef)
                 return self.fail(c.line, "'{s}' object ('{s}') is not callable", .{ bound.typeName(), name }, error.NotCallable);
-            if (std.mem.eql(u8, name, "loop")) return self.recurseLoop(args, c.line);
+            if (std.mem.eql(u8, name, "loop"))
+                return self.fail(c.line, "loop() is only callable inside a `{{% for … recursive %}}` body", .{}, error.NotCallable);
             if (std.mem.eql(u8, name, "range")) return self.globalRange(args, c.line);
             if (std.mem.eql(u8, name, "dict")) return self.globalDict(args);
             if (std.mem.eql(u8, name, "namespace")) return self.globalNamespace(args);
@@ -1261,7 +1254,7 @@ const Renderer = struct {
             .macro => |m| return self.callMacro(m, args, line),
             .function => |f| return self.callFunction(f, args, line),
             .gadget => |g| return self.callGadget(g, args, line),
-            .loop => return self.recurseLoop(args, line),
+            .loop => |l| return self.recurseLoop(l, args, line),
             else => return self.fail(line, "'{s}' object is not callable", .{callee.typeName()}, error.NotCallable),
         }
     }

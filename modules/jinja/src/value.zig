@@ -101,6 +101,9 @@ pub const Loop = struct {
     index0: usize = 0,
     depth0: usize = 0,
     last_changed: ?[]const Value = null,
+    /// The `ast.For` of a `recursive` loop (what `loop(...)` re-enters); null
+    /// for any other loop. Type-erased: the value layer sits below the syntax tree.
+    rec: ?*const anyopaque = null,
 };
 
 /// The two stateful callable globals of Jinja2 3.1, `cycler(*items)` and

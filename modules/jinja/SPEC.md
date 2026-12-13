@@ -390,6 +390,10 @@ the oracle (`host_*`, `shadow_*` corpus cases, Jinja2 3.1.6 with the same functi
   `function 'name': <text or error name>` at the line of the call **in the template the call is in** (included, imported or
   macro body). `failWith` text is formatted into a 200-byte buffer, cut on a UTF-8 boundary, never an error of its own. A
   `Diagnostic` handed to `render` is reset first; a failed render leaves nothing behind in the environment.
+  The diagnostic is the FIRST failure while one travels up; a function, filter or test that returns success (having caught
+  an error of `Ctx.call`) leaves the diagnostic as it was before the call, so a later failure carries its own reason and
+  line. `loop` of a recursive `for` is a callable value: `loop(x)`, `h_call(loop, x)` and a copy (`{% set outer = loop %}`)
+  re-enter the loop the value came from, not the innermost one (oracle: `loop_value_reenters_its_own_loop`).
 - **Bounds (ours):** a call takes one slot of `max_call_depth` for its duration and one of `Options.max_host_calls` (default
   1 048 576 per render; `error.RenderBudgetExceeded` at the next one). It counts calls; **it does not bound the time inside a
   call**: with untrusted templates every function must be cheap or bound itself. Arguments are arena-allocated and charged to
@@ -434,6 +438,12 @@ is not, so the two are not the same file.
   tested: `failWith` text that ends exactly on a character boundary hid the cut (a 1-byte prefix now
   misaligns it), `BadArgument` passing through `Ctx.call`, and `evalCall` taking a `{% call %}` body into a
   nested call (a defect, fixed: `call_block_nested_call_in_args`).
+- **Delta mutation 2026-12-13, second round (catch safety: `recurseLoop` ordering, `diagMark`/`diagRestore`, `loop` as a
+  value):** 71 mutants, 68 killed, 3 equivalent, 0 open. New equivalents: `diagMark` taking `len = 0` (the diagnostic is
+  empty on every path that reaches a successful return, by first-failure-wins). The run found that the `is`-test and
+  `select('test')` paths did not restore the diagnostic and that `recurseLoop` frame removal was untested; both now
+  have tests (`function_test.zig`, `recursive_loop_restores_parent_scope`). Nested recursive loops through a stored
+  `loop` value were found by review, not by a mutant, and fixed (`Loop.rec`).
 - **Delta mutation 2026-11-27 (code since the 2026-11-17 card: delimiters, line statements, urlize,
   pprint, lorem):** 406 mutants, 379 killed, 24 equivalent, 3 unobservable, 0 open. Expected values in
   `src/mutation_test.zig` come from Jinja2 3.1.6 / CPython 3.14 `pprint`, never from this module. The

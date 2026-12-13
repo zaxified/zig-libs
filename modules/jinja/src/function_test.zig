@@ -678,3 +678,31 @@ test "ONE failed allocation anywhere inside a recursive loop that a function wra
     try testing.expect(sweep_done);
     try testing.expect(saw_caught);
 }
+
+fn tryTest(ctx: *Ctx, input: Value, args: Args) Error!bool {
+    _ = args;
+    _ = ctx.call(input, .{}) catch return true;
+    return false;
+}
+
+test "a test that catches the error of what it calls (directly and through select) leaves the diagnostic alone" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try conform.registerHost(&env);
+    try env.addTest("tryit", tryTest);
+    const bad = "{% macro bad() %}{{ 1 // 0 }}{% endmacro %}";
+    var diag: jinja.Diagnostic = .{};
+    // `is` directly: the failure of `bad` was swallowed, the next one is the template's own.
+    try testing.expectError(error.HostFailed, render(gpa, &env, bad ++ "{{ bad is tryit }}\n{{ h_fail(3) }}", none_ctx, &diag));
+    try testing.expectEqualStrings("function 'h_fail': boom 1", diag.message());
+    try testing.expectEqual(@as(usize, 2), diag.line);
+    // Through a built-in filter that runs the test by name.
+    try testing.expectError(error.HostFailed, render(gpa, &env, bad ++ "{{ [bad]|select('tryit')|length }}\n{{ h_fail(3) }}", none_ctx, &diag));
+    try testing.expectEqualStrings("function 'h_fail': boom 1", diag.message());
+    try testing.expectEqual(@as(usize, 2), diag.line);
+    const out = try render(gpa, &env, bad ++ "{{ bad is tryit }}{{ [bad]|select('tryit')|length }}", none_ctx, &diag);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("True1", out);
+    try testing.expectEqual(@as(usize, 0), diag.len);
+}
