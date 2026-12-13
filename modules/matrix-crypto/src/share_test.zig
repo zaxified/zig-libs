@@ -3,6 +3,7 @@
 //! Who gets the key of a room, when it is replaced, and what is written with it.
 
 const std = @import("std");
+const matrix_json = @import("matrix-json");
 const json = @import("json.zig");
 const harness = @import("harness.zig");
 const identity = @import("identity.zig");
@@ -880,6 +881,38 @@ test "a device that is not to have the key is told once for each session" {
     try expectRead(&second_device, now_both, 1);
 }
 
+test "a notice that still waits holds nothing up" {
+    var p: Trio = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const io = w.fixed.io();
+    // His device is not signed.
+    while ((try w.m.prepareRoom(w.a(), io, t0, room, &.{bob}, signed)).state != .ready) try w.pumpAll();
+    try testing.expectEqual(1, (try w.outgoing(t0)).len);
+    try testing.expectEqual(.ready, (try w.m.prepareRoom(w.a(), io, t0, room, &.{bob}, signed)).state);
+    try testing.expectEqual(1, (try w.outgoing(t0)).len);
+}
+
+test "a device without a key to write to it is left out" {
+    var p: Trio = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const a = w.a();
+    const k: harness.Key = .init(77);
+    var v = try harness.deviceKeys(a, bob, "NOCURVE", 77, &.{ "m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2" });
+    _ = v.object.getPtr("keys").?.object.orderedRemove("curve25519:NOCURVE");
+    _ = v.object.orderedRemove("signatures");
+    try matrix_json.sign(a, &v, bob, "ed25519:NOCURVE", &k);
+    try w.server.devices.getPtr(bob).?.object.put(a, "NOCURVE", v);
+    try w.server.devices.getPtr(bob).?.object.put(a, "NOOLM", try harness.deviceKeys(a, bob, "NOOLM", 78, &.{"m.megolm.v1.aes-sha2"}));
+    const r = try prepare(w, t0, room, &.{bob}, everyone);
+    try testing.expectEqualStrings("@bob:example.org BOBDEVICE key\n@bob:example.org NOCURVE m.no_olm\n@bob:example.org NOOLM m.no_olm", try r.who(a));
+    try testing.expectEqualStrings("@bob:example.org NOCURVE no_session\n@bob:example.org NOOLM no_session", try r.leftOut(a));
+    try testing.expectEqual(0, try w.stored(.claims));
+}
+
 test "a refused notice is sent again later, and then later still" {
     var p: Trio = undefined;
     try p.init();
@@ -1004,6 +1037,29 @@ test "what encrypt takes and makes" {
     try testing.expectEqual(at.message_index + 1, (try w.m.decrypt(a, room, try say(w, t0, room, "$3", "next"), .{})).message_index);
 }
 
+test "the longest message that a reader takes" {
+    var p: Trio = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const a = w.a();
+    const settings: Settings = .{ .history_visibility = .shared, .recipients = .all_devices, .rotation_period_msgs = 1000 };
+    try testing.expectEqual(.ready, (try prepare(w, t0, room, &.{bob}, settings)).result.state);
+    // From the 128th message on the index takes two bytes, and one can have exactly that length.
+    for (0..128) |_| _ = try w.m.encrypt(a, t0, room, "m.x", json.emptyObject());
+    const long = try a.alloc(u8, room_event.max_ciphertext_length / 4 * 3);
+    @memset(long, 'x');
+    var n = long.len;
+    const content = while (n > 0) : (n -= 1) {
+        break w.m.encrypt(a, t0, room, "m.x", try json.build(a, .{ .body = long[0..n] })) catch |err| {
+            try testing.expectEqual(error.TooLarge, err);
+            continue;
+        };
+    } else unreachable;
+    try testing.expectEqual(room_event.max_ciphertext_length, json.string(content, "ciphertext").?.len);
+    try expectRead(&p.b, try harness.roomEvent(a, alice.user, room, "$1", content), 128);
+}
+
 test "running out of memory while preparing or encrypting leaves everything as it was" {
     for ([_]bool{ true, false }) |preparing| {
         var fail_index: usize = 0;
@@ -1022,13 +1078,16 @@ test "running out of memory while preparing or encrypting leaves everything as i
                 try harness.send(&w.server, &w.m, io, t0, (try w.outgoing(t0))[0]);
             } else _ = try p.ready(t0);
             const before = w.m.generation;
+            // So long that no block taken before has room for a copy.
+            const long = try a.alloc(u8, 20_000);
+            @memset(long, 'x');
             var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
             w.m.gpa = failing.allocator();
             w.memory.gpa = failing.allocator();
             const result: (share.PrepareError || share.EncryptError)!void = if (preparing)
                 (if (w.m.prepareRoom(a, io, t0, room, &.{bob}, everyone)) |_| {} else |err| err)
             else
-                (if (w.m.encrypt(a, t0, room, "m.x", json.emptyObject())) |_| {} else |err| err);
+                (if (w.m.encrypt(a, t0, room, "m.x", try json.build(a, .{ .body = long }))) |_| {} else |err| err);
             w.m.gpa = testing.allocator;
             w.memory.gpa = testing.allocator;
             if (result) |_| {

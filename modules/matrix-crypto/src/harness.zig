@@ -382,17 +382,22 @@ pub fn pump(s: *Server, m: *machine.Machine, io: std.Io, now_ms: i64) !usize {
 }
 
 pub fn send(s: *Server, m: *machine.Machine, io: std.Io, now_ms: i64, r: request.Request) !void {
+    const answer = answerTo(s, m, r) catch |err| switch (err) {
+        error.WrongBackupVersion => return m.failed(&r.id, .refused),
+        else => |e| return e,
+    };
+    _ = try m.completed(s.arena, io, now_ms, &r.id, answer);
+}
+
+/// What the server says to a request of `m`.
+pub fn answerTo(s: *Server, m: *const machine.Machine, r: request.Request) !Value {
     const body = switch (r.kind) {
         .to_device => try toDeviceBody(s.arena, r),
         .room_message => try json.build(s.arena, .{ .room_id = r.room.?.id, .type = r.room.?.event_type, .content = r.body }),
         .backup_keys => try json.build(s.arena, .{ .version = try backupOf(s.arena, r), .rooms = json.object(r.body, "rooms").? }),
         else => r.body,
     };
-    const answer = s.answer(m.user_id, m.device_id, @tagName(r.kind), body) catch |err| switch (err) {
-        error.WrongBackupVersion => return m.failed(&r.id, .refused),
-        else => |e| return e,
-    };
-    _ = try m.completed(s.arena, io, now_ms, &r.id, answer);
+    return s.answer(m.user_id, m.device_id, @tagName(r.kind), body);
 }
 
 fn backupOf(a: Allocator, r: request.Request) ![]u8 {

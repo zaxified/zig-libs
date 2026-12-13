@@ -9,6 +9,7 @@ const harness = @import("harness.zig");
 const identity = @import("identity.zig");
 const machine = @import("machine.zig");
 const olm_channel = @import("olm_channel.zig");
+const room_test = @import("room_test.zig");
 const todo = @import("todo.zig");
 const txn = @import("txn.zig");
 
@@ -162,6 +163,26 @@ test "a sender we do not know yet is not a failed check: the message is kept, an
     try Expect.trust(&p, text, .verification_violation);
 }
 
+test "a device that is not listed yet, signed by its owner" {
+    var p: Pair = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const him = p.w.person(bob, 10);
+    try him.publish();
+    const ssk = him.selfSigning();
+    him.removeDevice("BOBDEVICE");
+    try p.follow();
+    for ([_]bool{ false, true }, [_]identity.Trust{ .unsigned_device, .unverified_user }) |signed, want| {
+        var payload = try p.f.payload("org.example.ping", try ping(a, 1));
+        if (signed) try matrix_json.sign(a, payload.object.getPtr("sender_device_keys").?, bob, try harness.keyName(a, &ssk), &ssk);
+        try p.w.server.deliver(alice.user, alice.device, try p.f.seal(try json.text(a, payload)));
+        const d = (try p.w.receive(t0))[0].decrypted;
+        try testing.expectEqual(want, d.sender_trust);
+        try testing.expectEqualStrings("BOBDEVICE", d.sender_device.?);
+    }
+}
+
 test "a message that names another sender, recipient or key is dropped, and nothing of it is kept" {
     const eve_user = "@eve:example.org";
     const Change = enum { sender, recipient, recipient_key, signing_key, no_signing_key, device_keys_user, device_keys_signature, device_keys_curve, device_keys_ed, dehydrated, not_json, duplicate, no_type, no_content, known_key };
@@ -267,6 +288,31 @@ test "events that are not encrypted for us" {
         try p.w.server.deliver(alice.user, alice.device, try harness.parse(a, c[0]));
         try testing.expectEqual(c[1], (try p.w.receive(t0))[0].ignored.why);
     }
+    const largest = try a.print("{{\"type\":\"m.room.encrypted\",\"sender\":\"@bob:example.org\",\"content\":{{\"algorithm\":\"m.olm.v1.curve25519-aes-sha2\",\"sender_key\":\"{s}\",\"ciphertext\":{{\"{s}\":{{\"type\":0,\"body\":\"{s}\"}}}}}}}}", .{ ours, ours, big[1..] });
+    try p.w.server.deliver(alice.user, alice.device, try harness.parse(a, largest));
+    try testing.expect((try p.w.receive(t0))[0] == .undecryptable);
+    // One that seems to be from this device asks nobody for a new session.
+    try testing.expect((try p.w.m.device(a, alice.user, alice.device)) != null);
+    try p.w.server.deliver(alice.user, alice.device, try room_test.set(a, try harness.parse(a, largest), &.{"sender"}, .{ .string = alice.user }));
+    try testing.expect((try p.w.receive(t0))[0] == .undecryptable);
+    try testing.expectEqual(0, try p.w.stored(.claims));
+    // Nor does one from a device that does not know Olm.
+    const b = p.w.person(bob, 10);
+    const theirs = p.f.account.curve25519Key();
+    b.removeDevice("BOBDEVICE");
+    for ([_][]const u8{ "m.megolm.v1.aes-sha2", "m.olm.v1.curve25519-aes-sha2" }, 0..) |algorithm, n| {
+        var v = try harness.deviceKeys(a, bob, "OTHER", 33, &.{algorithm});
+        try v.object.getPtr("keys").?.object.put(a, "curve25519:OTHER", .{ .string = try json.base64(a, 32, &theirs) });
+        _ = v.object.orderedRemove("signatures");
+        try matrix_json.sign(a, &v, bob, "ed25519:OTHER", &harness.Key.init(33));
+        try p.w.server.devices.getPtr(bob).?.object.put(a, "OTHER", v);
+        try p.w.m.trackUsers(&.{bob});
+        try p.w.pumpAll();
+        _ = try p.w.refresh(bob);
+        try p.w.server.deliver(alice.user, alice.device, try room_test.set(a, try harness.parse(a, largest), &.{ "content", "sender_key" }, .{ .string = try json.base64(a, 32, &theirs) }));
+        try testing.expect((try p.w.receive(t0))[0] == .undecryptable);
+        try testing.expectEqual(n, try p.w.stored(.claims));
+    }
     const plain = try harness.parse(a, "{\"type\":\"org.example.ping\",\"sender\":\"@bob:example.org\",\"content\":{}}");
     try p.w.server.deliver(alice.user, alice.device, plain);
     try testing.expectEqualStrings("org.example.ping", json.string((try p.w.receive(t0))[0].plaintext, "type").?);
@@ -330,6 +376,47 @@ test "a device that cannot be understood gets one new session an hour" {
     try testing.expectEqual(0, try send.claims(&p, at + hour));
     try send.broken(&p, at + hour + 1);
     try testing.expectEqual(1, try send.claims(&p, at + hour + 1));
+    // Without a new one nothing is said in the old one, which he may not have.
+    _ = try harness.pump(&p.w.server, &p.w.m, p.w.fixed.io(), at + hour + 1);
+    try testing.expectEqual(0, (try p.w.server.take(bob, "BOBDEVICE")).len);
+    const again = at + hour + 1 + todo.min_retry_ms;
+    // A clock that was set back does not hold it up.
+    try upload(&p, &made.created[1], &p.f.account);
+    _ = try harness.pump(&p.w.server, &p.w.m, p.w.fixed.io(), again);
+    try testing.expectEqual(2, try p.w.stored(.olm_sessions));
+    try send.broken(&p, again + 1);
+    try testing.expectEqual(0, try send.claims(&p, again + 1));
+    try send.broken(&p, at - 1);
+    try testing.expectEqual(1, try send.claims(&p, at - 1));
+}
+
+test "a device that is gone or lost its key is not asked about when the answer comes" {
+    for ([_]bool{ true, false }) |gone| {
+        var p: Pair = undefined;
+        try p.init();
+        defer p.deinit();
+        const a = p.w.a();
+        const io = p.w.fixed.io();
+        try p.follow();
+        try testing.expectError(error.NoSession, p.w.m.sendToDevice(io, bob, "BOBDEVICE", "x", .null));
+        const claim = (try p.w.outgoing(t0))[0];
+        try testing.expectEqual(.keys_claim, claim.kind);
+        const listed = &p.w.server.devices.getPtr(bob).?.object;
+        if (gone) {
+            _ = listed.orderedRemove("BOBDEVICE");
+        } else {
+            var v = try json.clone(a, listed.get("BOBDEVICE").?);
+            _ = v.object.getPtr("keys").?.object.orderedRemove("curve25519:BOBDEVICE");
+            _ = v.object.orderedRemove("signatures");
+            try matrix_json.sign(a, &v, bob, "ed25519:BOBDEVICE", &p.f.account);
+            try listed.put(a, "BOBDEVICE", v);
+        }
+        try p.w.sync(&.{bob}, &.{});
+        for (try p.w.outgoing(t0)) |r| if (r.kind == .keys_query) try harness.send(&p.w.server, &p.w.m, io, t0, r);
+        try testing.expectEqual(1, try p.w.stored(.claims));
+        try harness.send(&p.w.server, &p.w.m, io, t0, claim);
+        try testing.expectEqual(0, try p.w.stored(.claims));
+    }
 }
 
 test "five sessions are kept, and the one that received last is written with" {
@@ -417,11 +504,21 @@ test "a message waits in the store until the server has it" {
     const left = try p.w.outgoing(t0);
     try testing.expectEqual(1, left.len);
     try testing.expectEqualStrings(&after[1].id, &left[0].id);
+    // More than the machine reads of them at once.
+    for (0..70) |n| try p.w.m.sendToDevice(io, bob, "BOBDEVICE", "x", try ping(a, @intCast(n)));
+    const many = try p.w.outgoing(t0);
+    try testing.expectEqual(71, many.len);
+    for (many[1..]) |r| _ = try p.w.m.completed(a, io, t0, &r.id, json.emptyObject());
     // A text too long for Olm is refused and costs nothing.
     const huge = try a.alloc(u8, 1 << 20);
     @memset(huge, 'x');
     try testing.expectError(error.TooLarge, p.w.m.sendToDevice(io, bob, "BOBDEVICE", "x", .{ .string = huge }));
     try testing.expectEqual(1, (try p.w.outgoing(t0)).len);
+    // A name that is no id, in the store.
+    const s = p.w.memory.store();
+    const generation = (try s.get(a, .meta, "generation")).?;
+    try s.commit(.{ .table = .meta, .key = "generation", .value = generation }, &.{.{ .table = .outbox, .key = "short", .value = (try s.scan(a, .outbox, "", null, 1))[0].value }}, .durable);
+    try testing.expectError(error.CorruptStore, p.w.outgoing(t0));
 }
 
 test "running out of memory while reading or writing a message leaves everything as it was" {

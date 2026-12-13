@@ -102,6 +102,13 @@ test "a restart before the answer repeats the same keys; after it there is nothi
     const before = try harness.canonical(a, (try w.upload()).?);
     try w.reopen();
     try testing.expectEqualStrings(before, try harness.canonical(a, (try w.upload()).?));
+    // No answer: the same keys in a new request, and the old one is over.
+    const old = (try w.m.outgoing(a, w.fixed.io(), t0))[0];
+    try w.m.failed(&old.id, .retry);
+    try testing.expectError(error.UnknownRequest, w.m.failed(&old.id, .retry));
+    const new = (try w.m.outgoing(a, w.fixed.io(), t0))[0];
+    try testing.expect(!std.mem.eql(u8, &old.id, &new.id));
+    try testing.expectEqualStrings(before, try harness.canonical(a, new.body));
     _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0);
     try w.reopen();
     try testing.expectEqual(null, try w.upload());
@@ -122,7 +129,10 @@ test "one-time keys are refilled to 50, and only when none wait for upload" {
     try testing.expectEqual(null, json.get(body, "device_keys"));
     try w.sync(t0, "{\"other\":50}", null); // none of ours left: still the three
     try testing.expectEqual(3, json.object((try w.upload()).?, "one_time_keys").?.object.count());
+    try testing.expectEqual(53, w.m.account.one_time_keys.items.len);
     _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0);
+    try testing.expectEqualStrings("s1", w.m.nextBatch().?);
+    try w.reopen();
     try testing.expectEqualStrings("s1", w.m.nextBatch().?);
     // A server that claims nonsense gets no more than 50.
     for ([_][]const u8{ "{\"signed_curve25519\":-7}", "{\"signed_curve25519\":\"x\"}" }) |counts| {
@@ -148,6 +158,8 @@ test "fallback keys: made when the server knows them, replaced after a week, the
     try matrix_json.verify(a, first.values()[0], alice.user, "ed25519:ALICEDEVICE", &w.m.identityKeys().ed25519);
     _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0);
     const week = 7 * 24 * hour;
+    try w.sync(t0, full, &.{}); // in the same millisecond
+    try testing.expectEqual(null, try w.upload());
     // Used, but young.
     try w.sync(t0 + week, full, &.{});
     try testing.expectEqual(null, try w.upload());
@@ -167,6 +179,30 @@ test "fallback keys: made when the server knows them, replaced after a week, the
     try testing.expect(json.object((try w.upload()).?, "fallback_keys") != null);
 }
 
+test "a fallback key that waits for its upload is not replaced, and the one before it stays until then" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const full = "{\"signed_curve25519\":50}";
+    _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0);
+    try w.sync(t0, full, &.{"signed_curve25519"});
+    const first = w.m.account.fallback.?.public;
+    const week = 7 * 24 * hour;
+    try w.sync(t0 + 2 * week, full, &.{"signed_curve25519"});
+    try testing.expectEqual(first, w.m.account.fallback.?.public);
+
+    // Uploaded late: half an hour later the second one is old, and the first may still be in use.
+    _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0 + 2 * week);
+    const t1 = t0 + 2 * week + 1;
+    try w.sync(t1, full, null);
+    const second = w.m.account.fallback.?.public;
+    _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t1 + week - hour / 2);
+    try w.sync(t1 + week + 1, full, null);
+    try testing.expectEqual(second, w.m.account.previous_fallback.?.public);
+    try w.sync(t1 + week + hour, full, null);
+    try testing.expectEqual(second, w.m.account.previous_fallback.?.public);
+}
+
 test "a store belongs to one device" {
     var w: World = undefined;
     try w.init();
@@ -179,6 +215,11 @@ test "a store belongs to one device" {
     try testing.expectError(error.InvalidUserId, other.open(testing.allocator, io, t0, s, .{ .user = "alice", .device = "D" }));
     for ([_][]const u8{ "", "\xff", &@as([256]u8, @splat('d')) }) |device|
         try testing.expectError(error.InvalidDeviceId, other.open(testing.allocator, io, t0, s, .{ .user = alice.user, .device = device }));
+    var empty: store.MemoryStore = .init(testing.allocator);
+    defer empty.deinit();
+    const longest: [255]u8 = @splat('d');
+    try other.open(testing.allocator, io, t0, empty.store(), .{ .user = alice.user, .device = &longest });
+    other.deinit();
     // A second machine on the same store makes the first one stale.
     try other.open(testing.allocator, io, t0, s, alice);
     defer other.deinit();

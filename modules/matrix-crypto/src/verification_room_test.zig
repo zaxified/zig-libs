@@ -4,11 +4,14 @@
 //! plain text and encrypted, and which events of a room count.
 
 const std = @import("std");
+const matrix_sas = @import("matrix-sas");
 const harness = @import("harness.zig");
 const json = @import("json.zig");
 const machine = @import("machine.zig");
+const record = @import("record.zig");
 const request = @import("request.zig");
 const room_test = @import("room_test.zig");
+const store = @import("store.zig");
 const txn = @import("txn.zig");
 const verification = @import("verification.zig");
 const codes = @import("verification_code_test.zig");
@@ -312,6 +315,10 @@ test "which requests in a room are for us" {
     }
     for ([_][]const u8{ "", "!", "between:example.org", try a.print("!{s}", .{long[0..255]}) }) |in| try r.expectNothing(in, good);
     try testing.expectEqual(0, try r.w.stored(.verifications));
+    // The longest names of both.
+    try testing.expect((try r.give(try a.print("!{s}", .{long[0..254]}), try r.asks(long[1..]))).?.state == .asked);
+    try r.w.m.cancelVerification(r.w.fixed.io(), t0, bob, long[1..], .user);
+    try r.w.pumpAll();
 
     // At the edges of the time, and for one whose device we do not know.
     for ([_]i64{ t0 - 9 * min, t0 + 5 * min }, [_][]const u8{ "$old", "$ahead" }) |at, id| {
@@ -365,6 +372,7 @@ test "another device of ours answers a request in a room" {
         .{ "cancel", try json.build(a, .{ .code = "m.timeout" }), code.timeout },
         .{ "cancel", json.emptyObject(), code.user },
         .{ "cancel", try json.build(a, .{ .code = long }), code.user },
+        .{ "cancel", try json.build(a, .{ .code = long[1..] }), long[1..] },
         .{ "start", try json.build(a, .{ .from_device = "SECOND" }), null },
         .{ "done", json.emptyObject(), null },
     }, 0..) |answer, i| {
@@ -525,12 +533,21 @@ test "our request in a room" {
     try testing.expectEqualStrings(&other, &(try r.w.outgoing(t0))[0].id);
     try m.failed(&other, .refused);
     try testing.expectEqual(0, (try r.w.outgoing(t0)).len);
-    try r.expectNothing("!other:example.org", echo);
+    try r.expectNothing("!other:example.org", try set(a, echo, &.{"event_id"}, .{ .string = "$other" }));
+    // Two at once, and the server takes only the later one, which it shows first.
+    const refused = try m.requestRoomVerification(io, t0, "!other:example.org", bob);
+    const later = try m.requestRoomVerification(io, t0, "!other:example.org", bob);
+    try m.failed(&refused, .refused);
+    try testing.expectEqualStrings("$shown", (try r.give("!other:example.org", try set(a, echo, &.{"event_id"}, .{ .string = "$shown" }))).?.id);
+    try m.failed(&later, .refused);
+    try m.cancelVerification(io, t0, bob, "$shown", .user);
+    for (try r.w.outgoing(t0)) |o| try m.failed(&o.id, .refused);
+    const known = (try m.verifications(a)).len;
     // Two at once: each gets its own, in any order.
     const two = [_]@import("request.zig").RequestId{ try m.requestRoomVerification(io, t0, room, bob), try m.requestRoomVerification(io, t0, room, bob) };
     for ([_]usize{ 1, 0 }, [_][]const u8{ "$second", "$first" }) |i, name|
         try testing.expectEqualStrings(name, (try m.completed(a, io, t0, &two[i], try json.build(a, .{ .event_id = name }))).verification.?.id);
-    try testing.expectEqual(3, (try m.verifications(a)).len);
+    try testing.expectEqual(known + 2, (try m.verifications(a)).len);
     for (0..verification.max_per_user - 3) |_| _ = try m.requestVerification(io, t0, bob, null);
     try testing.expectError(error.TooManyVerifications, m.requestRoomVerification(io, t0, room, bob));
     _ = try m.requestRoomVerification(io, t0 + verification.lifetime_ms, room, bob); // they are over
@@ -658,6 +675,16 @@ test "a verification in a room ends in time" {
         try testing.expectEqual(null, json.get(c, "transaction_id"));
         try p.expectCancelled(role, code.timeout, true);
     }
+    // Also when the request itself is read again.
+    try p.run(2);
+    const request_event = for (p.w.server.timeline.items) |e| {
+        if (std.mem.eql(u8, json.string(e, "event_id").?, p.id)) break e;
+    } else unreachable;
+    const over = (try p.side(1).receiveRoomVerification(a, io, late, room, request_event)).?;
+    try testing.expectEqualStrings(code.timeout, over.state.cancelled.code);
+    try p.side(0).cancelVerification(io, t0, bob, p.id, .user);
+    for ([_]u1{ 0, 1 }) |role| try p.pump(p.side(role));
+    for ([_]u1{ 0, 1 }) |role| _ = try p.sync(p.side(role));
     // Also when a message is what comes next, and then it is forgotten.
     try p.run(2);
     _ = try p.sync(&p.w.m);
@@ -704,12 +731,149 @@ test "a stored verification without the other device" {
         var r = try p.stored(0);
         try testing.expectEqual(.ready, r.stage);
         r.devices = &.{};
-        var t: txn.Txn = undefined;
-        t.begin(&p.w.m);
-        defer t.end();
-        try t.put(.verifications, try t.key(&.{ bob, p.id }), r);
-        try t.commit(.durable);
-        try testing.expectError(error.CorruptStore, p.w.m.verification(p.w.a(), bob, p.id));
-        try testing.expectError(error.CorruptStore, p.w.m.startSas(p.w.fixed.io(), t0, bob, p.id));
+        for ([_]@TypeOf(r.stage){ r.stage, .requested, .cancelled }) |stage| for ([_]bool{ true, false }) |we_asked| {
+            r.stage = stage;
+            r.we_asked = we_asked;
+            {
+                var t: txn.Txn = undefined;
+                t.begin(&p.w.m);
+                defer t.end();
+                try t.put(.verifications, try t.key(&.{ bob, p.id }), r);
+                try t.commit(.durable);
+            }
+            // Our question to a room is the one that may stay without an answer.
+            if (in_room and we_asked and stage != .ready) {
+                try testing.expectEqual(null, (try p.w.m.verification(p.w.a(), bob, p.id)).?.device);
+                continue;
+            }
+            try testing.expectError(error.CorruptStore, p.w.m.verification(p.w.a(), bob, p.id));
+            try testing.expectError(error.CorruptStore, p.w.m.startSas(p.w.fixed.io(), t0, bob, p.id));
+        };
+    }
+}
+
+test "questions of strangers in a room make way for two others at once" {
+    var r: Reader = undefined;
+    try r.init();
+    defer r.w.deinit();
+    const a = r.w.a();
+    for (0..verification.max_with_others) |i| {
+        const id = try a.print("$ask{d}", .{i});
+        const e = try set(a, try r.asks(id), &.{"sender"}, .{ .string = try a.print("@u{d}:example.org", .{i}) });
+        try testing.expect((try r.give(room, e)).?.state == .asked);
+    }
+    try r.w.sync(&.{}, &.{});
+    const before = try r.w.stored(.meta);
+    const two = [_]Value{ try flow.request(a, bob, "D1", "a", t0), try flow.request(a, bob, "D2", "b", t0) };
+    const got = try r.w.m.receiveSync(a, r.w.fixed.io(), t0, .{ .to_device = &two, .next_batch = "s" });
+    for (got.to_device) |e| try testing.expect(e.verification.state == .asked);
+    try testing.expectEqual(verification.max_with_others, try r.w.stored(.verifications));
+    try testing.expectEqual(before - 2, try r.w.stored(.meta)); // nothing is left of their questions
+}
+
+test "a stored verification that lacks what its step needs" {
+    const Field = enum { none, ephemeral, shared, vouched, vouched_master, keys, own, master, device, devices };
+    for ([_][2][]const u8{ flow.of_bob, flow.of_alice }) |other| {
+        var p: Pair = undefined;
+        try p.init(other[0], other[1], .public);
+        defer p.deinit();
+        p.useCodes();
+        try p.run(2);
+        const m = &p.w.m;
+        _ = try p.sync(m);
+        const a = p.w.a();
+        const io = p.w.fixed.io();
+
+        // A record that has everything.
+        const key: [32]u8 = @splat(9);
+        var full = try p.stored(0);
+        full.keys = .{ .device = key, .master = key, .own = key, .own_verified = true };
+        full.ephemeral = .{ .secret = key, .public = key };
+        full.shared = .{ .prk = key, .ours = key, .theirs = key };
+        full.vouched = .{ .device = true, .master = true, .other_master = false };
+        full.code_secret = @splat(7);
+        full.start = "{}";
+        full.commitment = "AAAA";
+        full.methods = .{ .sas = true, .show_code = true, .scan_code = true };
+        const two = [_][]const u8{ other[1], "OTHER" };
+        full.devices = two[0..1];
+        const name = try store.join(a, &.{ other[0], p.id });
+        const screen = try (matrix_sas.QrPayload{ .mode = if (other[0].ptr == alice.user.ptr) .self_trusted else .other_user, .flow_id = p.id, .first_key = key, .second_key = key, .secret = "12345678" }).encode(try a.alloc(u8, 256));
+
+        for (std.enums.values(@TypeOf(full.stage))) |stage| for (std.enums.values(Field)) |gone| {
+            var r = full;
+            r.stage = stage;
+            switch (gone) {
+                .none => {},
+                .ephemeral => r.ephemeral = null,
+                .shared => r.shared = null,
+                .vouched => r.vouched = null,
+                .vouched_master => r.vouched.?.master = false,
+                .keys => r.keys = null,
+                .own => r.keys.?.own = null,
+                .master => r.keys.?.master = null,
+                .device => r.devices = &.{},
+                .devices => r.devices = &two,
+            }
+            const needs = switch (stage) {
+                .requested, .done, .cancelled => gone == .device,
+                .asked => gone == .device or gone == .devices,
+                .ready, .started => switch (gone) {
+                    .keys, .own, .master, .device, .devices => true,
+                    else => false,
+                },
+                .accepted, .key_sent => switch (gone) {
+                    .keys, .own, .master, .device, .devices, .ephemeral => true,
+                    else => false,
+                },
+                .compare, .confirmed => switch (gone) {
+                    .keys, .own, .master, .device, .devices, .shared => true,
+                    else => false,
+                },
+                .confirm_scan, .scanned => switch (gone) {
+                    .keys, .own, .master, .device, .devices, .vouched => true,
+                    else => false,
+                },
+            };
+            errdefer std.debug.print("{t} without {t}\n", .{ stage, gone });
+            const bytes = try record.encode(a, r);
+            const text = [_]Value{ .null, .{ .string = "x" } };
+            const calls = 8 + 8 * text.len;
+            for (0..calls) |n| {
+                // Whatever the call before did to it.
+                try p.w.memory.store().commit(.{ .table = .meta, .key = "absent", .value = null }, &.{.{ .table = .verifications, .key = name, .value = bytes }}, .durable);
+                const result: anyerror!void = switch (n) {
+                    0 => if (m.verification(a, other[0], p.id)) |_| {} else |err| err,
+                    1 => if (m.verifications(a)) |_| {} else |err| err,
+                    2 => m.acceptVerification(io, t0, other[0], p.id),
+                    3 => m.startSas(io, t0, other[0], p.id),
+                    4 => m.confirmVerification(io, t0, other[0], p.id),
+                    5 => m.cancelVerification(io, t0, other[0], p.id, .user),
+                    6 => if (m.verificationCode(a, io, t0, other[0], p.id)) |_| {} else |err| err,
+                    7 => m.scanVerificationCode(io, t0, other[0], p.id, screen),
+                    else => blk: {
+                        const kinds = [_][]const u8{ "request", "ready", "start", "accept", "key", "mac", "done", "cancel" };
+                        const any = text[(n - 8) % text.len];
+                        break :blk if (m.receiveSync(a, io, t0, .{ .next_batch = "s", .to_device = &.{try json.build(a, .{
+                            .type = try a.print("m.key.verification.{s}", .{kinds[(n - 8) / text.len]}),
+                            .sender = other[0],
+                            .content = .{
+                                .transaction_id = p.id,
+                                .from_device = other[1],
+                                .timestamp = t0,
+                                .method = any,
+                                .key = "hSDwCYkwp1R0i33ctD73Wg2/Og0mOBr066SpjqqbTmo",
+                                .commitment = any,
+                                .secret = any,
+                                .mac = .{ .x = any },
+                                .keys = any,
+                                .code = any,
+                            },
+                        })} })) |_| {} else |err| err;
+                    },
+                };
+                if (needs) try testing.expectError(error.CorruptStore, result) else result catch |err| if (err == error.CorruptStore) return err;
+            }
+        };
     }
 }

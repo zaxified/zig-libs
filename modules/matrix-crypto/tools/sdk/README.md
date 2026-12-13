@@ -30,3 +30,8 @@ it draws random bytes. The other client's keys are its own random ones: every
 recording is new, and consistent only as a whole. The test binary embeds the
 recordings, so the replay needs a second run. `rustc-wrapper.sh` opens a feature
 gate for compilers before 1.95.
+
+## Against a homeserver
+
+`tools/live.sh <tuwunel binary>` starts a homeserver on 127.0.0.1 and runs `tools/interop.zig`:
+our machine under `matrix-client` talks to this program as another user and as a second device.

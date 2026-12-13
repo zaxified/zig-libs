@@ -564,15 +564,15 @@ test "keys that change while the users compare are not verified" {
         // From the step in which the keys are fixed to the one before its last.
         const first: usize, const end: usize = if (role == 0) .{ 2, Pair.last_step - 1 } else .{ 1, Pair.last_step - 2 };
         for (first..end) |n| {
+            // Only alice's first device can make new keys for its user here.
+            if (change == .our_reset and role != asker) continue;
+            if (n != end - 1 and (n != first or asker != 0)) continue;
             var p: Pair = undefined;
             try p.init(other[0], other[1], if (same_user) .public else .private);
             defer p.deinit();
             p.asker = asker;
             const m = p.side(role);
             const to = p.side(~role);
-            // Only alice's first device can make new keys for its user here.
-            if (change == .our_reset and m != &p.w.m) continue;
-            if (n != end - 1 and (n != first or asker != 0)) continue;
             try p.run(n + 1);
             const there: harness.Person = p.w.person(to.user_id, if (std.mem.eql(u8, to.user_id, alice.user)) 50 else 10);
             switch (change) {
@@ -616,6 +616,44 @@ test "an identity that changes or appears ends the verification of a device too"
             try testing.expectEqual(Verification.State{ .done = .{ .device = true, .user = .not_vouched } }, try p.state(0));
         }
     };
+    // A device that is named like the identity, which does not vouch here.
+    var p: Pair = undefined;
+    try p.init(bob, "BOBDEVICE", .public);
+    defer p.deinit();
+    try p.run(7);
+    const b = p.w.person(bob, 10);
+    try b.device(&matrix_json.signing.encodeBase64(32, &b.master().public()), 91, false);
+    try p.hear(&p.w.m, bob);
+    try p.expectKeyMismatch();
+}
+
+test "a user without an identity says first that both show the same" {
+    var p: Pair = undefined;
+    try p.init(bob, "BOBDEVICE", .none);
+    defer p.deinit();
+    p.asker = 1;
+    try p.run(8);
+    _ = try p.sync(&p.w.m);
+    // His device vouched, and there is no identity it could have vouched for.
+    try testing.expect((try p.stored(1)).vouched != null);
+    try testing.expect(try p.state(1) == .compare);
+    for (8..Pair.last_step + 1) |n| try p.step(n);
+    try testing.expectEqual(Verification.State{ .done = .{ .device = true, .user = .not_vouched } }, try p.state(1));
+}
+
+test "how long a reason may be" {
+    for ([_]usize{ 255, 256 }) |len| {
+        var p: Pair = undefined;
+        try p.init(bob, "BOBDEVICE", .none);
+        defer p.deinit();
+        const a = p.w.a();
+        const why = try a.alloc(u8, len);
+        @memset(why, 'x');
+        try p.run(2);
+        try p.w.server.deliver(alice.user, alice.device, try json.build(a, .{ .sender = bob, .type = "m.key.verification.cancel", .content = .{ .transaction_id = p.id, .code = why } }));
+        _ = try p.sync(&p.w.m);
+        try p.expectCancelled(0, if (len == 255) why else verification.code.invalid_message, false);
+    }
 }
 
 test "a side that vouches for its identity alone" {
@@ -1003,6 +1041,17 @@ test "which requests reach the user" {
     _ = try w.outgoing(t0);
     try testing.expectEqual(before, w.m.generation);
 
+    // The longest names.
+    for ([_][]const u8{ "transaction_id", "from_device" }) |name| {
+        const before_it = try w.stored(.meta);
+        const e = try set(a, good, &.{ "content", "transaction_id" }, .{ .string = "names" });
+        const v = (try give(&w, t0, try set(a, e, &.{ "content", name }, .{ .string = long[1..] }))).verification;
+        try testing.expect(v.state == .asked);
+        try testing.expectEqual(before_it, try w.stored(.meta)); // that is for rooms
+        try w.m.cancelVerification(w.fixed.io(), t0, bob, v.id, .user);
+        try w.pumpAll();
+    }
+
     // The limits themselves are good. An old one ends with its ten minutes, others after two.
     const ages = [_]struct { i64, i64 }{ .{ -10 * min, 0 }, .{ -9 * min, min }, .{ -8 * min, 2 * min }, .{ 0, 2 * min }, .{ 5 * min, 2 * min } };
     for (ages, 0..) |age, i| {
@@ -1017,9 +1066,10 @@ test "which requests reach the user" {
         try testing.expectEqual(null, try w.m.verification(a, bob, id));
     }
     // The two that are asked at once have to be answered in time too.
+    const others = try w.stored(.verifications);
     _ = try give(&w, t0, good);
     try testing.expectError(error.UnknownVerification, w.m.acceptVerification(w.fixed.io(), t0 + 2 * min, bob, "a"));
-    try testing.expectEqual(0, try w.stored(.verifications)); // gone for good, though the call was refused
+    try testing.expectEqual(others, try w.stored(.verifications)); // gone for good, though the call was refused
     _ = try give(&w, t0, good);
     try w.m.acceptVerification(w.fixed.io(), t0 + 2 * min - 1, bob, "a");
     try testing.expectEqualStrings("D1 ready -\n", try sending(&w, t0 + 2 * min));
@@ -1336,6 +1386,15 @@ test "a start without a request, as old clients send it" {
     @memset(long, 'x');
     try p.w.server.deliver(bob, "BOBDEVICE", try set(a, unknown, &.{ "content", "x" }, .{ .string = long }));
     try testing.expectError(error.Unexpected, read(&p.w, &p.b.m, t0));
+    // 4096 bytes are what is kept of one.
+    const padded = try set(a, try set(a, unknown, &.{ "content", "x" }, .{ .string = "" }), &.{ "content", "transaction_id" }, .{ .string = "long" });
+    const room_left = 4096 - (try json.text(a, json.get(padded, "content").?)).len;
+    try p.w.server.deliver(bob, "BOBDEVICE", try set(a, padded, &.{ "content", "x" }, .{ .string = long[0 .. room_left + 1] }));
+    try testing.expectError(error.Unexpected, read(&p.w, &p.b.m, t0));
+    try p.w.server.deliver(bob, "BOBDEVICE", try set(a, padded, &.{ "content", "x" }, .{ .string = long[0..room_left] }));
+    try testing.expect((try one(&p.w, &p.b.m, t0)).state == .asked);
+    try p.b.m.cancelVerification(io, t0, alice.user, "long", .user);
+    for (try p.b.m.outgoing(a, io, t0)) |r| try p.b.m.failed(&r.id, .refused);
 
     try p.w.server.deliver(bob, "BOBDEVICE", start);
     const v = try one(&p.w, &p.b.m, t0);

@@ -201,6 +201,7 @@ test "a room event that is not what it says is refused" {
         .{ &.{ "content", "ciphertext" }, .{ .string = broken }, error.InvalidMessage },
         .{ &.{ "content", "ciphertext" }, .{ .string = "AA" }, error.InvalidMessage },
         .{ &.{ "content", "ciphertext" }, .{ .string = big }, error.TooLarge },
+        .{ &.{ "content", "ciphertext" }, .{ .string = big[1..] }, error.InvalidMessage },
     }) |c| try testing.expectError(c[2], m.decrypt(a, room, try set(a, good, c[0], c[1]), .{}));
     // In another room the key is not found, and where somebody put it there, the text gives it away.
     try testing.expectError(error.MissingRoomKey, m.decrypt(a, "!other:example.org", good, .{}));
@@ -329,6 +330,89 @@ test "of two keys for one session the earlier one is kept, if they are the same 
     try testing.expectEqual(.unsupported_algorithm, (try p.give(&p.b, try set(a, at0, &.{"algorithm"}, .{ .string = "x" }))).ignored.why);
 }
 
+test "what is known of a session when its sender gives the key twice" {
+    // Only what both say was shared with later members was.
+    for (0..4) |n| {
+        var p: Pair = undefined;
+        try p.init();
+        defer p.w.deinit();
+        const a = p.w.a();
+        const at0 = try p.b.key();
+        _ = try p.b.event("$0", try p.b.text(room, "zero"));
+        _ = try p.give(&p.b, try set(a, try p.b.key(), &.{"shared_history"}, .{ .bool = n & 1 != 0 }));
+        const k = (try p.give(&p.b, try set(a, at0, &.{"shared_history"}, .{ .bool = n & 2 != 0 }))).room_key;
+        try testing.expect(k.new);
+        try testing.expectEqual(n == 3, (try p.w.roomKey(room, k.session_id, bob)).shared_history);
+    }
+    {
+        // A word that is neither yes nor no, then a message that does not name its device.
+        var p: Pair = undefined;
+        try p.init();
+        defer p.w.deinit();
+        const a = p.w.a();
+        const at0 = try p.b.key();
+        const e0 = try p.b.event("$0", try p.b.text(room, "zero"));
+        const k = (try p.give(&p.b, try set(a, try p.b.key(), &.{"shared_history"}, .{ .string = "yes" }))).room_key;
+        try testing.expect(!(try p.w.roomKey(room, k.session_id, bob)).shared_history);
+        p.w.person(bob, 10).removeDevice("BOBDEVICE");
+        const bare = try set(a, try p.b.f.payload("m.room_key", at0), &.{"sender_device_keys"}, null);
+        try p.w.server.deliver(alice.user, alice.device, try p.b.f.seal(try json.text(a, bare)));
+        try testing.expectEqual(0, (try p.w.receive(t0))[0].room_key.first_index);
+        try testing.expectEqualStrings("BOBDEVICE", (try p.w.roomKey(room, k.session_id, bob)).sender_device.?);
+        try expectBody("zero", try p.w.m.decrypt(a, room, e0, .{}));
+    }
+    {
+        // Its device is known later, and gone again after a message was read.
+        var p: Pair = undefined;
+        try p.init();
+        defer p.w.deinit();
+        const a = p.w.a();
+        const bare = try set(a, try p.b.f.payload("m.room_key", try p.b.key()), &.{"sender_device_keys"}, null);
+        try p.w.server.deliver(alice.user, alice.device, try p.b.f.seal(try json.text(a, bare)));
+        const k = (try p.w.receive(t0))[0].room_key;
+        try testing.expectEqual(.unknown_device, k.trust);
+        try p.w.m.trackUsers(&.{bob});
+        try p.w.pumpAll();
+        for ([_][]const u8{ "$0", "$1" }) |id| {
+            const d = try p.w.m.decrypt(a, room, try p.b.event(id, try p.b.text(room, "x")), .{});
+            try testing.expectEqual(.unsigned_device, d.trust);
+            try testing.expectEqualStrings("BOBDEVICE", d.sender_device.?);
+            p.w.person(bob, 10).removeDevice("BOBDEVICE");
+            _ = try p.w.refresh(bob);
+        }
+    }
+    // The second one brings trust, and fewer messages: both are kept.
+    var p: Pair = undefined;
+    try p.init();
+    defer p.w.deinit();
+    const a = p.w.a();
+    const at0 = try p.b.key();
+    const e0 = try p.b.event("$0", try p.b.text(room, "zero"));
+    const id = try p.b.sessionId();
+    try testing.expectEqual(.unsigned_device, (try p.give(&p.b, at0)).room_key.trust);
+    const b = p.w.person(bob, 10);
+    try b.publish();
+    try b.signDevice("BOBDEVICE");
+    try p.w.m.trackUsers(&.{bob});
+    try p.w.pumpAll();
+    // But not one that is another key, whoever signed the device since.
+    var forged: megolm.OutboundSession = undefined;
+    megolm.OutboundSession.init(p.w.fixed.io(), &forged);
+    const real = p.b.out;
+    p.b.out.ratchet = forged.ratchet;
+    const wrong = (try p.give(&p.b, try p.b.key())).room_key;
+    p.b.out = real;
+    try testing.expect(!wrong.new);
+    try testing.expectEqual(.unsigned_device, wrong.trust);
+    try testing.expectEqual(.unsigned_device, (try p.w.roomKey(room, id, bob)).trust);
+    const second = (try p.give(&p.b, try p.b.key())).room_key;
+    try testing.expect(second.new);
+    try testing.expectEqual(.unverified_user, second.trust);
+    try testing.expectEqual(0, second.first_index);
+    try testing.expectEqual(.unverified_user, (try p.w.roomKey(room, id, bob)).trust);
+    try expectBody("zero", try p.w.m.decrypt(a, room, e0, .{}));
+}
+
 test "a room key is trusted by its sender's signatures alone, and as far as it ever was" {
     var p: Pair = undefined;
     try p.init();
@@ -412,8 +496,19 @@ test "a withheld key says why, until the key comes" {
     try p.w.pumpAll();
     for ([_][]const u8{ "algorithm", "code", "room_id", "session_id" }) |name|
         try testing.expectEqual(0, (try tell(&p.w, try set(a, notice, &.{ "content", name }, null))).len);
-    const long: [65]u8 = @splat('m');
-    try testing.expectEqual(0, (try tell(&p.w, try set(a, notice, &.{ "content", "code" }, .{ .string = &long }))).len);
+    const long: [256]u8 = @splat('m');
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "algorithm", "m.megolm.v2.aes-sha2" },
+        .{ "code", long[0..65] },
+        .{ "room_id", "room" },
+        .{ "session_id", "" },
+        .{ "session_id", &long },
+    }) |c| {
+        _ = try tell(&p.w, try set(a, notice, &.{ "content", c[0] }, .{ .string = c[1] }));
+        try testing.expectEqual(0, try p.w.stored(.withheld));
+    }
+    try testing.expectEqual(1, (try tell(&p.w, try set(a, notice, &.{ "content", "session_id" }, .{ .string = long[0..255] }))).len);
+    try testing.expectEqualStrings(long[0..64], (try tell(&p.w, try set(a, notice, &.{ "content", "code" }, .{ .string = long[0..64] })))[0].code);
     const told = try tell(&p.w, notice);
     try testing.expectEqual(1, told.len);
     try testing.expectEqualStrings("m.unverified", told[0].code);

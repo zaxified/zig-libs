@@ -4,6 +4,7 @@
 //! matrix-sdk-crypto draws the same conclusions from the same answers.
 
 const std = @import("std");
+const matrix_json = @import("matrix-json");
 const json = @import("json.zig");
 const harness = @import("harness.zig");
 const identity = @import("identity.zig");
@@ -45,6 +46,7 @@ test "users are asked about when they are followed or change, until the server a
     const done = try w.m.completed(w.a(), io, t0, &first.id, answer);
     try testing.expectEqualStrings(bob, done.changed_users[0]);
     try testing.expectEqual(1, (try w.m.devices(w.a(), bob)).len);
+    try testing.expectEqual(t0, (try w.m.device(w.a(), bob, "D1")).?.first_seen_ms);
     const again = (try w.outgoing(t0))[0];
     try testing.expect(!std.mem.eql(u8, &first.id, &again.id));
     try testing.expectError(error.UnknownRequest, w.m.completed(w.a(), io, t0, &first.id, answer));
@@ -58,9 +60,25 @@ test "users are asked about when they are followed or change, until the server a
     try w.m.open(testing.allocator, io, t0, w.memory.store(), alice);
     try testing.expectEqualStrings("@bob:example.org ", try w.asked(t0));
     const last = (try w.outgoing(t0))[0];
-    try testing.expectEqual(0, (try w.m.completed(w.a(), io, t0, &last.id, answer)).changed_users.len);
+    try testing.expectEqual(0, (try w.m.completed(w.a(), io, t0 + 1, &last.id, answer)).changed_users.len);
+    try testing.expectEqual(t0, (try w.m.device(w.a(), bob, "D1")).?.first_seen_ms);
     try testing.expectEqualStrings("", try w.asked(t0));
 
+    // Who left is not asked about, also if he changed before.
+    try w.sync(&.{bob}, &.{});
+    try w.sync(&.{}, &.{bob});
+    try testing.expectEqualStrings("", try w.asked(t0));
+    try w.m.trackUsers(&.{bob});
+    _ = try harness.pump(&w.server, &w.m, io, t0);
+    // An answer that says nothing of identities, for a user who has none; then his device is gone.
+    const bare = try json.build(w.a(), .{ .device_keys = json.get(answer, "device_keys").? });
+    for ([_]Value{ bare, try json.build(w.a(), .{ .device_keys = try json.build(w.a(), .{ .@"@bob:example.org" = json.emptyObject() }) }) }, 0..) |says, n| {
+        try w.sync(&.{bob}, &.{});
+        const q = (try w.outgoing(t0))[0];
+        try testing.expectEqual(n, (try w.m.completed(w.a(), io, t0, &q.id, says)).changed_users.len);
+        try testing.expectEqual(1 - n, (try w.m.devices(w.a(), bob)).len);
+    }
+    _ = try w.refresh(bob);
     // He leaves our last room, then comes back: asked again. We cannot leave ourselves.
     try w.sync(&.{}, &.{ bob, alice.user });
     try w.sync(&.{ bob, alice.user }, &.{});
@@ -142,6 +160,7 @@ test "keys that are not what they say are refused, and the known ones stay" {
     const good = w.server.devices.get(bob).?.object.get("D1").?;
     const listed = &w.server.devices.getPtr(bob).?.object;
     const olm_only = [_][]const u8{"m.olm.v1.curve25519-aes-sha2"};
+    const long: [256]u8 = @splat('d');
     const before = (try w.m.device(a, bob, "D1")).?;
     try testing.expect(before.cross_signed and !before.verified);
 
@@ -153,7 +172,8 @@ test "keys that are not what they say are refused, and the known ones stay" {
         .{ .name = "D1", .keys = .null, .why = .malformed },
         .{ .name = "D2", .keys = good, .why = .wrong_owner },
         .{ .name = "D2", .keys = try harness.deviceKeys(a, "@eve:example.org", "D2", 22, &olm_only), .why = .wrong_owner },
-        .{ .name = "", .keys = try with(a, good, &.{"device_id"}, .{ .string = "" }), .why = .malformed },
+        .{ .name = "", .keys = try with(a, try with(a, good, &.{"device_id"}, .{ .string = "" }), &.{ "keys", "ed25519:" }, .{ .string = try json.base64(a, 32, &harness.Key.init(22).public()) }), .why = .malformed },
+        .{ .name = &long, .keys = try harness.deviceKeys(a, bob, &long, 22, &olm_only), .why = .malformed },
         .{ .name = "D2", .keys = try with(a, try harness.deviceKeys(a, bob, "D2", 22, &olm_only), &.{ "keys", "ed25519:D2" }, .{ .string = "AAAA" }), .why = .malformed },
         .{ .name = "D2", .keys = try with(a, try harness.deviceKeys(a, bob, "D2", 22, &olm_only), &.{"unsigned"}, .{ .float = 0.5 }), .why = .malformed },
     }) |c| {
@@ -171,6 +191,7 @@ test "keys that are not what they say are refused, and the known ones stay" {
 
     // Cross-signing keys.
     const id_before = (try w.m.identity(bob)).?;
+    try testing.expect(!id_before.verified); // we have no identity to say so
     const eve: harness.Key = .init(99);
     const other: harness.Person = .{ .s = &w.server, .user = bob, .keys = 30 };
     const CrossCase = struct { which: usize, keys: Value, why: identity.Refusal };
@@ -184,6 +205,7 @@ test "keys that are not what they say are refused, and the known ones stay" {
         .{ .which = 0, .keys = try with(a, msk, &.{"user_id"}, .{ .string = "@eve:example.org" }), .why = .wrong_owner },
         .{ .which = 0, .keys = try with(a, msk, &.{"usage"}, try harness.strings(a, &.{ "master", "self_signing" })), .why = .malformed },
         .{ .which = 0, .keys = try with(a, msk, &.{"usage"}, try harness.strings(a, &.{"self_signing"})), .why = .malformed },
+        .{ .which = 0, .keys = try with(a, msk, &.{"usage"}, .{ .string = "master" }), .why = .malformed },
         .{ .which = 0, .keys = two_names, .why = .malformed },
         .{ .which = 0, .keys = misnamed, .why = .malformed },
         // A new master key alone does not sign the old self-signing key.
@@ -198,6 +220,7 @@ test "keys that are not what they say are refused, and the known ones stay" {
         try w.server.cross_signing[c.which].put(a, bob, c.keys);
         const r = try w.refresh(bob);
         try testing.expectEqual(1, r.refused.len);
+        try testing.expectEqual(0, r.changed_users.len);
         try testing.expectEqual(c.why, r.refused[0].why);
         try testing.expectEqualStrings(if (c.which == 0) "master" else "self_signing", r.refused[0].key);
         try testing.expectEqualDeep(id_before, (try w.m.identity(bob)).?);
@@ -208,11 +231,162 @@ test "keys that are not what they say are refused, and the known ones stay" {
     try testing.expectEqualDeep(id_before, (try w.m.identity(bob)).?);
 
     // More devices than anybody has: the whole answer for him is dropped.
-    for (0..users.max_devices) |i| try listed.put(a, try a.print("X{d}", .{i}), .null);
+    for (0..users.max_devices - 1) |i| try listed.put(a, try a.print("X{d}", .{i}), .null);
+    try testing.expectEqual(users.max_devices - 1, (try w.refresh(bob)).refused.len);
+    try listed.put(a, "one more", .null);
+    try testing.expectEqual(0, try w.stored(.dirty));
     const r = try w.refresh(bob);
+    try testing.expectEqual(1, try w.stored(.dirty)); // so it is no answer, and he is asked about again
     try testing.expectEqual(.too_many_devices, r.refused[0].why);
     try testing.expectEqual(1, r.refused.len);
     try testing.expectEqual(1, (try w.m.devices(a, bob)).len);
+}
+
+test "a device that cannot have a message gets none" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const io = w.fixed.io();
+    const longest: [255]u8 = @splat('d');
+    const both = try harness.strings(a, &.{ "m.olm.v1.curve25519-aes-sha2", "m.megolm.v1.aes-sha2" });
+    for ([_]struct { []const u8, Value, bool, bool }{
+        .{ &longest, both, true, true },
+        .{ "NOCURVE", both, false, false },
+        .{ "NOOLM", try harness.strings(a, &.{"m.megolm.v1.aes-sha2"}), true, false },
+        .{ "TEXT", .{ .string = "m.olm.v1.curve25519-aes-sha2" }, true, false },
+        .{ "NUMBERS", try harness.parse(a, "[1,2]"), true, false },
+        .{ "MIXED", try harness.parse(a, "[1,\"m.olm.v1.curve25519-aes-sha2\"]"), true, true },
+    }, 20..) |c, seed| {
+        const id, const algorithms, const curve, const can = c;
+        const k: harness.Key = .init(@intCast(seed));
+        var v = try harness.deviceKeys(a, bob, id, @intCast(seed), &.{});
+        try v.object.put(a, "algorithms", algorithms);
+        if (!curve) _ = v.object.getPtr("keys").?.object.orderedRemove(try a.print("curve25519:{s}", .{id}));
+        _ = v.object.orderedRemove("signatures");
+        try matrix_json.sign(a, &v, bob, try a.print("ed25519:{s}", .{id}), &k);
+        try (try w.server.devices.getOrPutValue(a, bob, json.emptyObject())).value_ptr.object.put(a, id, v);
+        if (seed == 20) {
+            try w.m.trackUsers(&.{bob});
+        } else {
+            try w.sync(&.{bob}, &.{});
+        }
+        const q = for (try w.outgoing(t0)) |r| {
+            if (r.kind == .keys_query) break r;
+        } else unreachable;
+        try testing.expectEqual(0, (try w.m.completed(a, io, t0, &q.id, try w.server.query(alice.user, q.body))).refused.len);
+        try testing.expectEqual(curve, (try w.m.device(a, bob, id)).?.curve25519 != null);
+        try testing.expectError(if (can) error.NoSession else error.UnsupportedDevice, w.m.sendToDevice(io, bob, id, "m.x", .null));
+    }
+}
+
+test "another self-signing key, and a device signed by it" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const b = w.person(bob, 10);
+    try b.publish();
+    var keys = try harness.deviceKeys(a, bob, "D1", 20, &.{"m.olm.v1.curve25519-aes-sha2"});
+    try keys.object.put(a, "unsigned", try json.build(a, .{ .device_display_name = "his phone" }));
+    try (try w.server.devices.getOrPutValue(a, bob, json.emptyObject())).value_ptr.object.put(a, "D1", keys);
+    try w.m.trackUsers(&.{bob});
+    _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0);
+    const before = (try w.m.device(a, bob, "D1")).?;
+    try testing.expect(!before.cross_signed);
+    try testing.expectEqualStrings("his phone", before.display_name.?);
+    try b.signDevice("D1");
+    try w.sync(&.{bob}, &.{});
+    _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0 + second);
+    const signed = (try w.m.device(a, bob, "D1")).?;
+    try testing.expect(signed.cross_signed);
+    try testing.expectEqual(t0, signed.first_seen_ms);
+    // His master key signs another one. It did not sign the device.
+    const other: harness.Key = .init(99);
+    const master = b.master();
+    var ssk = try harness.crossSigningKey(a, bob, "self_signing", &other);
+    try matrix_json.sign(a, &ssk, bob, try harness.keyName(a, &master), &master);
+    try w.server.cross_signing[1].put(a, bob, ssk);
+    try testing.expectEqual(1, (try w.refresh(bob)).changed_users.len);
+    const now = (try w.m.identity(bob)).?;
+    try testing.expectEqual(other.public(), now.self_signing_key);
+    try testing.expect(!now.pin_violation);
+    try testing.expect(!(try w.m.device(a, bob, "D1")).?.cross_signed);
+}
+
+test "what our identity vouched for while it was another one" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const me = w.person(alice.user, 50);
+    const b = w.person(bob, 10);
+    try me.publish();
+    try b.publish();
+    try b.device("D1", 20, true);
+    _ = try w.refresh(alice.user);
+    try testing.expectEqual(0, (try w.refresh(alice.user)).changed_users.len); // the same
+    try w.m.importCrossSigning(w.fixed.io(), &.{ .master = @splat(50), .self_signing = @splat(51), .user_signing = @splat(52) });
+    try w.pumpAll();
+    var right: [3]Value = undefined;
+    for (&right, w.server.cross_signing) |*v, map| v.* = try json.clone(a, map.get(alice.user).?);
+    // The server shows another master key that has signed our user-signing key.
+    const other: harness.Person = .{ .s = &w.server, .user = alice.user, .keys = 60 };
+    try other.publish();
+    const usk = me.userSigning();
+    const master = other.master();
+    var signed = try harness.crossSigningKey(a, alice.user, "user_signing", &usk);
+    try matrix_json.sign(a, &signed, alice.user, try harness.keyName(a, &master), &master);
+    try w.server.cross_signing[2].put(a, alice.user, signed);
+    _ = try w.refresh(alice.user);
+    try testing.expect(!(try w.m.identity(alice.user)).?.verified);
+    try w.m.trackUsers(&.{bob});
+    _ = try harness.pump(&w.server, &w.m, w.fixed.io(), t0);
+    try me.signUser(bob);
+    _ = try w.refresh(bob);
+    try testing.expect(!(try w.m.identity(bob)).?.verified);
+    // Ours is back: bob is verified, and it is remembered that he was.
+    for (&w.server.cross_signing, right) |*map, v| try map.put(a, alice.user, v);
+    _ = try w.refresh(alice.user);
+    try testing.expect((try w.m.identity(alice.user)).?.verified);
+    try testing.expect((try w.m.identity(bob)).?.verified);
+    // Not forgotten while it is true.
+    try w.m.withdrawVerification(bob);
+    try w.person(bob, 13).publish();
+    _ = try w.refresh(bob);
+    try testing.expect((try w.m.identity(bob)).?.verification_violation);
+    try w.m.withdrawVerification(bob);
+    try testing.expect(!(try w.m.identity(bob)).?.verification_violation);
+}
+
+test "our own identity is another one now" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const me = w.person(alice.user, 50);
+    const b = w.person(bob, 10);
+    try me.publish();
+    try b.publish();
+    try b.device("D1", 20, true);
+    try me.signUser(bob);
+    try w.m.trackUsers(&.{bob});
+    try w.pumpAll();
+    _ = try w.refresh(alice.user);
+    try w.trustOwn();
+    _ = try w.refresh(bob);
+    try testing.expect((try w.m.identity(bob)).?.verified);
+    // What the old one said of bob counts no more.
+    try w.person(alice.user, 60).publish();
+    const done = try w.refresh(alice.user);
+    try testing.expectEqual(1, done.changed_users.len);
+    try testing.expectEqualStrings(alice.user, done.changed_users[0]);
+    const own = (try w.m.identity(alice.user)).?;
+    try testing.expect(!own.verified and own.verification_violation);
+    try testing.expect(!own.pin_violation); // only our user can say that it is right, and does so by verifying it
+    try w.trustOwn();
+    try testing.expect((try w.m.identity(alice.user)).?.verified);
+    try testing.expect(!(try w.m.identity(bob)).?.verified);
+    try testing.expect((try w.m.identity(bob)).?.verification_violation);
 }
 
 test "our own device keeps our keys, whatever the server lists" {
@@ -243,6 +417,30 @@ test "our own device keeps our keys, whatever the server lists" {
     const done = try m.completed(a, w.fixed.io(), t0, &out[1].id, try w.server.query(alice.user, out[1].body));
     try testing.expectEqual(.not_our_keys, done.refused[0].why);
     try testing.expectEqual(null, try m.device(a, alice.user, alice.device));
+    // One of the two keys is ours, the other is not, or is missing.
+    const ours = m.identityKeys();
+    const stranger: harness.Key = .init(41);
+    for (0..3) |n| {
+        var v = try harness.deviceKeys(a, alice.user, alice.device, 41, &.{"m.olm.v1.curve25519-aes-sha2"});
+        _ = v.object.orderedRemove("signatures");
+        const keys = &v.object.getPtr("keys").?.object;
+        const name = "ed25519:" ++ alice.device;
+        if (n == 0) {
+            try keys.put(a, "curve25519:" ++ alice.device, .{ .string = try json.base64(a, 32, &ours.curve25519) });
+            try matrix_json.sign(a, &v, alice.user, name, &stranger);
+        } else {
+            if (n == 1) _ = keys.orderedRemove("curve25519:" ++ alice.device);
+            try keys.put(a, name, .{ .string = try json.base64(a, 32, &ours.ed25519) });
+            try matrix_json.sign(a, &v, alice.user, name, &m.account);
+        }
+        try w.server.devices.getPtr(alice.user).?.object.put(a, alice.device, v);
+        _ = try m.receiveSync(a, w.fixed.io(), t0, .{ .devices_changed = &.{alice.user}, .next_batch = "s" });
+        const q = for (try m.outgoing(a, w.fixed.io(), t0)) |r_| {
+            if (r_.kind == .keys_query) break r_;
+        } else unreachable;
+        try testing.expectEqual(.not_our_keys, (try m.completed(a, w.fixed.io(), t0, &q.id, try w.server.query(alice.user, q.body))).refused[0].why);
+        try testing.expectEqual(null, try m.device(a, alice.user, alice.device));
+    }
 }
 
 test "running out of memory in an answer leaves the machine and the store as they were" {

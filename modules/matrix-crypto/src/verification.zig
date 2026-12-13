@@ -772,7 +772,6 @@ const Flow = struct {
             .method = reciprocate_method,
             .secret = try json.base64Slice(a, theirs.secret),
         }));
-        f.r.we_started = true;
         f.r.stage = .scanned;
         try f.save();
     }
@@ -987,16 +986,35 @@ fn heads(t: *Txn) txn.Error!*std.ArrayList(Head) {
     return &t.verifications.?;
 }
 
+/// Whether `r` has what the steps take for granted in its stage. No other is ever
+/// written, so one that has not was damaged.
+fn sound(r: *const Record) bool {
+    if (r.devices.len == 0) return r.we_asked and r.room.len != 0 and (r.stage == .requested or r.stage.over());
+    if (r.stage == .requested or r.stage.over()) return true;
+    if (r.devices.len != 1) return false;
+    if (r.stage == .asked) return true;
+    const keys = &(r.keys orelse return false);
+    if (keys.own_verified and keys.own == null) return false;
+    if (r.vouched) |v| if (v.master and keys.master == null) return false;
+    return switch (r.stage) {
+        .ready, .started => true,
+        .accepted, .key_sent => r.ephemeral != null,
+        .compare, .confirmed => r.shared != null,
+        .confirm_scan, .scanned => r.vouched != null,
+        .requested, .asked, .done, .cancelled => unreachable, // above
+    };
+}
+
 fn load(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) txn.Error!?Flow {
     const r = try t.get(Record, .verifications, try t.key(&.{ user, id })) orelse return null;
-    if (r.devices.len == 0 and !(r.we_asked and r.room.len != 0 and (r.stage == .requested or r.stage.over()))) return error.CorruptStore;
+    if (!sound(&r)) return error.CorruptStore;
     return .{ .t = t, .io = io, .now_ms = now_ms, .user = user, .id = id, .r = r };
 }
 
 fn all(t: *Txn, io: std.Io, now_ms: i64) txn.Error![]Flow {
     const entries = try t.scan(.verifications, "");
     const out = try t.arena().alloc(Flow, entries.len);
-    for (out, entries) |*f, e| f.* = (try load(t, io, now_ms, try store.part(e.key, 0), try store.part(e.key, 1))).?;
+    for (out, entries) |*f, e| f.* = try load(t, io, now_ms, try store.part(e.key, 0), try store.part(e.key, 1)) orelse return error.CorruptStore;
     return out;
 }
 
@@ -1018,7 +1036,7 @@ pub fn expire(t: *Txn, io: std.Io, now_ms: i64) txn.Error!void {
         const h = known.items[i];
         i += 1;
         if (!h.late(now_ms)) continue;
-        var f = (try load(t, io, now_ms, h.user, h.id)).?;
+        var f = try load(t, io, now_ms, h.user, h.id) orelse return error.CorruptStore;
         if (!try f.expired()) i -= 1;
     }
 }
@@ -1120,7 +1138,7 @@ fn asked(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, sender: []const u8,
     var several = false;
     for ((try heads(t)).items) |h| {
         if (h.stage.over() or !std.mem.eql(u8, h.user, sender) or !std.mem.eql(u8, h.asked_by orelse continue, from)) continue;
-        var other = (try load(t, io, now_ms, h.user, h.id)).?;
+        var other = try load(t, io, now_ms, h.user, h.id) orelse return error.CorruptStore;
         try other.cancel(code.unexpected_message);
         several = true;
     }

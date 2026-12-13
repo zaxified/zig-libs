@@ -367,6 +367,7 @@ test "requests that are none, that nobody answers, and that are too many" {
     @memset(long, 'x');
     const Case = struct { Value, []const []const u8, ?Value };
     for ([_]Case{
+        .{ good, &.{"type"}, .{ .string = "m.secret.demand" } },
         .{ good, &.{"sender"}, .{ .string = bob } },
         .{ good, &.{ "content", "requesting_device_id" }, .{ .string = alice.device } }, // our own comes back to us
         .{ good, &.{ "content", "requesting_device_id" }, .{ .string = long } },
@@ -386,6 +387,20 @@ test "requests that are none, that nobody answers, and that are too many" {
         .{ key, &.{ "content", "body", "session_id" }, null },
     }) |c| try testing.expect(try ask(w, try set(a, c[0], c[1], c[2])) == .plaintext);
     try testing.expectEqual(0, try w.stored(.gossip));
+    // One character less, and they are.
+    for ([_]Case{
+        .{ good, &.{ "content", "requesting_device_id" }, .{ .string = long[1..] } },
+        .{ good, &.{ "content", "request_id" }, .{ .string = long[1..] } },
+        .{ good, &.{ "content", "name" }, .{ .string = long[1..] } },
+    }) |c| {
+        const e = try set(a, c[0], c[1], c[2]);
+        const want: gossip.Asked.Answer = if (std.mem.eql(u8, c[1][1], "requesting_device_id")) .waiting else .unverified_device;
+        try testing.expectEqual(want, (try ask(w, e)).request.answer);
+        try testing.expectEqual(1, try w.stored(.gossip));
+        _ = try ask(w, try set(a, e, &.{ "content", "action" }, .{ .string = "request_cancellation" }));
+        try testing.expectEqual(0, try w.stored(.gossip));
+    }
+    try w.pumpAll();
     try testing.expectEqual(.unverified_device, (try ask(w, good)).request.answer);
     // Another one with the same id takes its place; only its sender's device takes it back.
     const asked = (try ask(w, key)).request;
@@ -429,14 +444,23 @@ test "requests that are none, that nobody answers, and that are too many" {
 
     // A device without Olm keys cannot be answered.
     const me = w.person(alice.user, 50);
-    var plain = try harness.deviceKeys(a, alice.user, "PLAIN", 61, &.{"m.megolm.v1.aes-sha2"});
     const ssk = me.selfSigning();
-    try matrix_json.sign(a, &plain, alice.user, try harness.keyName(a, &ssk), &ssk);
-    try w.server.devices.getPtr(alice.user).?.object.put(a, "PLAIN", plain);
-    try w.sync(&.{alice.user}, &.{});
-    try w.pumpAll();
-    try w.pumpAll();
-    try testing.expectEqual(.missing, (try ask(w, try set(a, good, &.{ "content", "requesting_device_id" }, .{ .string = "PLAIN" }))).request.answer);
+    for ([_][]const u8{ "PLAIN", "NOCURVE" }) |id| {
+        const olm_key = id.len == "NOCURVE".len;
+        const k: harness.Key = .init(61);
+        var plain = try harness.deviceKeys(a, alice.user, id, 61, &.{if (olm_key) "m.olm.v1.curve25519-aes-sha2" else "m.megolm.v1.aes-sha2"});
+        if (olm_key) {
+            _ = plain.object.getPtr("keys").?.object.orderedRemove("curve25519:NOCURVE");
+            _ = plain.object.orderedRemove("signatures");
+            try matrix_json.sign(a, &plain, alice.user, "ed25519:NOCURVE", &k);
+        }
+        try matrix_json.sign(a, &plain, alice.user, try harness.keyName(a, &ssk), &ssk);
+        try w.server.devices.getPtr(alice.user).?.object.put(a, id, plain);
+        try w.sync(&.{alice.user}, &.{});
+        try w.pumpAll();
+        try w.pumpAll();
+        try testing.expectEqual(.missing, (try ask(w, try set(a, good, &.{ "content", "requesting_device_id" }, .{ .string = id }))).request.answer);
+    }
 
     // So many of one device, and of all.
     try me.device("D0", 62, false);
@@ -886,6 +910,7 @@ test "a secret is taken if we asked, from our verified device, and if it is the 
     for ([_][]const u8{ try send.seed(51), "", "????", "AAAA", long }) |wrong|
         try p.refused(second, "m.secret.send", try send.f(ids[1], wrong), .wrong_secret);
     try p.refused(second, "m.secret.send", try send.f(ids[4], long), .too_large);
+    try p.refused(second, "m.secret.send", try send.f(ids[4], long[1..]), .wrong_secret);
     try testing.expectEqual(5, try p.w.stored(.gossip));
     try testing.expect(!(try m.crossSigningStatus()).master);
 
@@ -906,82 +931,83 @@ test "a secret is taken if we asked, from our verified device, and if it is the 
 test "running out of memory while asking and answering leaves everything as it was" {
     const Step = enum { ask_key, ask_again, ask_secrets, set, get, request_waits, request_sent, listed, claimed, key, secret };
     for (std.enums.values(Step)) |step| {
+        var p: Asking = undefined;
+        try p.init();
+        defer p.w.deinit();
+        const w = &p.w;
+        const a = w.a();
+        const io = w.fixed.io();
+        const m = &w.m;
+        const key = try forwardedKey(&p.b);
+        const event = try p.b.event("$0", try p.b.text(room, "zero"));
+        try m.importCrossSigning(io, &own(w.person(alice.user, 50)));
+        try w.pumpAll();
+        var events: []const Value = &.{};
+        var id: root_request.RequestId = undefined;
+        var answer: Value = json.emptyObject();
+        const wants = try request(a, "SECOND", "r", .{ .secret = "m.cross_signing.master" });
+        switch (step) {
+            .ask_key, .ask_secrets => {},
+            .ask_again => try m.requestRoomKey(io, t0, room, event, false),
+            .set, .get => try m.requestMissingSecrets(io, t0, false),
+            .request_waits => events = &.{try set(a, wants, &.{ "content", "requesting_device_id" }, .{ .string = "NEW" })},
+            .request_sent => events = &.{wants},
+            .listed, .claimed => {
+                var f: Fake = undefined;
+                try f.init(&w.server, io, alice.user, "NEW");
+                try w.person(alice.user, 50).signDevice("NEW");
+                var one = try json.build(a, .{ .key = try json.base64(a, 32, &std.crypto.dh.X25519.recoverPublicKey(@splat(9))) });
+                try matrix_json.sign(a, &one, alice.user, "ed25519:NEW", &f.account);
+                var stock = json.emptyObject();
+                try stock.object.put(a, "signed_curve25519:AAAAAQ", one);
+                try w.server.one_time.put(a, "@alice:example.org NEW", stock);
+                _ = try ask(w, try set(a, wants, &.{ "content", "requesting_device_id" }, .{ .string = "NEW" }));
+                var r = (try w.outgoing(t0))[0];
+                if (step == .claimed) {
+                    _ = try m.completed(a, io, t0, &r.id, try w.server.query(alice.user, r.body));
+                    r = (try w.outgoing(t0))[0];
+                    answer = try w.server.claim(r.body);
+                } else answer = try w.server.query(alice.user, r.body);
+                id = r.id;
+            },
+            .key => {
+                try m.requestRoomKey(io, t0, room, event, false);
+                try p.second.send("m.forwarded_room_key", key);
+            },
+            .secret => {
+                try m.forgetMasterKey();
+                try m.requestMissingSecrets(io, t0, false);
+                try w.pumpAll();
+                const c = json.get((try w.server.take(alice.user, "SECOND"))[0], "content").?;
+                _ = try w.server.take(alice.user, alice.device);
+                try p.second.send("m.secret.send", try json.build(a, .{ .request_id = json.string(c, "request_id").?, .secret = try json.base64(a, 32, &@as([32]u8, @splat(50))) }));
+            },
+        }
+        if (step == .key or step == .secret) events = try w.server.take(alice.user, alice.device);
+        const before = m.generation;
+        const Do = struct {
+            fn f(q: *Asking, s: Step, ev: Value, in: []const Value, rid: *const root_request.RequestId, response: Value) !void {
+                const n = &q.w.m;
+                const i = q.w.fixed.io();
+                const al = q.w.a();
+                switch (s) {
+                    .ask_key => try n.requestRoomKey(i, t0, room, ev, false),
+                    .ask_again => try n.requestRoomKey(i, t0, room, ev, true),
+                    .ask_secrets => try n.requestMissingSecrets(i, t0, false),
+                    .set => try n.setSecret(i, gossip.backup_secret, backup_key),
+                    .get => _ = (try n.secret(al, "m.cross_signing.master")).?,
+                    .listed, .claimed => _ = try n.completed(al, i, t0, rid, response),
+                    .request_waits, .request_sent, .key, .secret => {
+                        const e = (try n.receiveSync(al, i, t0, .{ .to_device = in, .next_batch = "t" })).to_device[0];
+                        if (e == .ignored or e == .undecryptable) return error.Unexpected;
+                    },
+                }
+            }
+        };
+        // One machine for all: what a failed call left behind would show in the next.
         var fail_index: usize = 0;
         var done = false;
         while (!done) : (fail_index += 1) {
-            var p: Asking = undefined;
-            try p.init();
-            defer p.w.deinit();
-            const w = &p.w;
-            const a = w.a();
-            const io = w.fixed.io();
-            const m = &w.m;
-            const key = try forwardedKey(&p.b);
-            const event = try p.b.event("$0", try p.b.text(room, "zero"));
-            try m.importCrossSigning(io, &own(w.person(alice.user, 50)));
-            try w.pumpAll();
-            var events: []const Value = &.{};
-            var id: root_request.RequestId = undefined;
-            var answer: Value = json.emptyObject();
-            const wants = try request(a, "SECOND", "r", .{ .secret = "m.cross_signing.master" });
-            switch (step) {
-                .ask_key, .ask_secrets => {},
-                .ask_again => try m.requestRoomKey(io, t0, room, event, false),
-                .set, .get => try m.requestMissingSecrets(io, t0, false),
-                .request_waits => events = &.{try set(a, wants, &.{ "content", "requesting_device_id" }, .{ .string = "NEW" })},
-                .request_sent => events = &.{wants},
-                .listed, .claimed => {
-                    var f: Fake = undefined;
-                    try f.init(&w.server, io, alice.user, "NEW");
-                    try w.person(alice.user, 50).signDevice("NEW");
-                    var one = try json.build(a, .{ .key = try json.base64(a, 32, &std.crypto.dh.X25519.recoverPublicKey(@splat(9))) });
-                    try matrix_json.sign(a, &one, alice.user, "ed25519:NEW", &f.account);
-                    var stock = json.emptyObject();
-                    try stock.object.put(a, "signed_curve25519:AAAAAQ", one);
-                    try w.server.one_time.put(a, "@alice:example.org NEW", stock);
-                    _ = try ask(w, try set(a, wants, &.{ "content", "requesting_device_id" }, .{ .string = "NEW" }));
-                    var r = (try w.outgoing(t0))[0];
-                    if (step == .claimed) {
-                        _ = try m.completed(a, io, t0, &r.id, try w.server.query(alice.user, r.body));
-                        r = (try w.outgoing(t0))[0];
-                        answer = try w.server.claim(r.body);
-                    } else answer = try w.server.query(alice.user, r.body);
-                    id = r.id;
-                },
-                .key => {
-                    try m.requestRoomKey(io, t0, room, event, false);
-                    try p.second.send("m.forwarded_room_key", key);
-                },
-                .secret => {
-                    try m.forgetMasterKey();
-                    try m.requestMissingSecrets(io, t0, false);
-                    try w.pumpAll();
-                    const c = json.get((try w.server.take(alice.user, "SECOND"))[0], "content").?;
-                    _ = try w.server.take(alice.user, alice.device);
-                    try p.second.send("m.secret.send", try json.build(a, .{ .request_id = json.string(c, "request_id").?, .secret = try json.base64(a, 32, &@as([32]u8, @splat(50))) }));
-                },
-            }
-            if (step == .key or step == .secret) events = try w.server.take(alice.user, alice.device);
-            const before = m.generation;
-            const Do = struct {
-                fn f(q: *Asking, s: Step, ev: Value, in: []const Value, rid: *const root_request.RequestId, response: Value) !void {
-                    const n = &q.w.m;
-                    const i = q.w.fixed.io();
-                    const al = q.w.a();
-                    switch (s) {
-                        .ask_key => try n.requestRoomKey(i, t0, room, ev, false),
-                        .ask_again => try n.requestRoomKey(i, t0, room, ev, true),
-                        .ask_secrets => try n.requestMissingSecrets(i, t0, false),
-                        .set => try n.setSecret(i, gossip.backup_secret, backup_key),
-                        .get => _ = (try n.secret(al, "m.cross_signing.master")).?,
-                        .listed, .claimed => _ = try n.completed(al, i, t0, rid, response),
-                        .request_waits, .request_sent, .key, .secret => {
-                            const e = (try n.receiveSync(al, i, t0, .{ .to_device = in, .next_batch = "t" })).to_device[0];
-                            if (e == .ignored or e == .undecryptable) return error.Unexpected;
-                        },
-                    }
-                }
-            };
             var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
             m.gpa = failing.allocator();
             w.memory.gpa = failing.allocator();
@@ -991,10 +1017,9 @@ test "running out of memory while asking and answering leaves everything as it w
             if (result) |_| done = true else |err| {
                 try testing.expectEqual(error.OutOfMemory, err);
                 try testing.expectEqual(before, m.generation);
-                try Do.f(&p, step, event, events, &id, answer); // the same once more
             }
-            try testing.expectEqual(before + @intFromBool(step != .get), m.generation);
         }
+        try testing.expectEqual(before + @intFromBool(step != .get), m.generation);
         try testing.expect(fail_index > 1);
     }
 }

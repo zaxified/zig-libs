@@ -299,7 +299,7 @@ declare -A TARGETS=(
     # ── 2026-12-12: Matrix verification and key backup ──
     [matrix-sas]="exchange macs"
     [matrix-backup]="recovery storage passphrase backup"
-    [matrix-crypto]="upload share receive room signing sas code backup file attachment sealed"
+    [matrix-crypto]="upload share receive room signing sas code gossip backup file attachment sealed"
     # ── 2026-10-10: ct-wave: MLS key schedule, secret tree, PrivateMessage ──
     [mls]="ks tree priv group mldsa"
     # ── 2026-10-10: ct-wave: OTP shared secret, codes, otpauth URI ──
@@ -889,6 +889,7 @@ declare -A PATTERN=(
     [matrix-crypto/signing]='account[.]zig|attachment[.]zig|backup[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|key_file[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|sealed_store[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [matrix-crypto/sas]='account[.]zig|attachment[.]zig|backup[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|key_file[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|sealed_store[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [matrix-crypto/code]='account[.]zig|attachment[.]zig|backup[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|key_file[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|sealed_store[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
+    [matrix-crypto/gossip]='account[.]zig|attachment[.]zig|backup[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|key_file[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|sealed_store[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [matrix-crypto/backup]='account[.]zig|attachment[.]zig|backup[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|key_file[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|sealed_store[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [matrix-crypto/file]='account[.]zig|attachment[.]zig|backup[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|key_file[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|sealed_store[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [matrix-crypto/attachment]='account[.]zig|attachment[.]zig|backup[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|key_file[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|sealed_store[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
@@ -1372,6 +1373,7 @@ declare -A LABEL=(
     [matrix-crypto/signing]='matrix-crypto cross-signing keys made, used, exported, imported (account and cross-signing seeds tainted)'
     [matrix-crypto/sas]='matrix-crypto verification by emoji, both sides (account, ephemeral and shared secrets tainted)'
     [matrix-crypto/code]='matrix-crypto verification by QR code, both sides (account, cross-signing seeds and the secret of the code tainted)'
+    [matrix-crypto/gossip]='matrix-crypto cross-signing keys from one device to another (account, verification secrets and the seeds tainted)'
     [matrix-crypto/backup]='matrix-crypto room key into a new backup and out of it (account, room keys and the private key of the backup tainted)'
     [matrix-crypto/file]='matrix-crypto room key into a file and out of it (account, room keys and the passphrase tainted)'
     [matrix-crypto/attachment]='matrix-crypto file encrypted, its key as JSON, and decrypted (file and key tainted)'

@@ -19,6 +19,8 @@
 //!   secrets and the stored shared secret at work.
 //! - **`code`** — a verification with a QR code: the stored secret of the code
 //!   drawn once more, and compared with what the other device has read.
+//! - **`gossip`** — the same by emoji between two devices of one user; the new one
+//!   asks for the private keys, and the other one gives them away.
 //! - **`signing`** — new cross-signing keys offered and taken, this device and
 //!   another user signed, the private keys given out and taken back.
 //!
@@ -35,13 +37,10 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const megolm = @import("megolm");
-const olm = @import("olm");
 const gossip = @import("gossip.zig");
-const record = @import("record.zig");
 const root = @import("root.zig");
+const stored_secrets = @import("stored_secrets.zig");
 const store = root.store;
-const verification = @import("verification.zig");
 
 const memcheck = std.valgrind.memcheck;
 const Allocator = std.mem.Allocator;
@@ -111,75 +110,15 @@ const TaintStore = struct {
     }
 };
 
-/// Taint every place in `bytes` where `secret` stands. `clean` is an untainted copy.
-fn taintEach(bytes: []u8, clean: []const u8, secret: []const u8) void {
-    var from: usize = 0;
-    while (std.mem.findPos(u8, clean, from, secret)) |at| : (from = at + secret.len)
-        memcheck.makeMemUndefined(bytes[at..][0..secret.len]);
-    if (from == 0) @panic("the secret is not in the record");
+fn taintRecord(table: store.Table, key: []const u8, v: []u8) void {
+    var copy: [1 << 14]u8 = undefined;
+    const clean = copy[0..v.len];
+    @memcpy(clean, v);
+    stored_secrets.each(table, key, clean, v, taintAt);
 }
 
-fn taintRecord(table: store.Table, key: []const u8, v: []u8) void {
-    if (table == .meta and std.mem.startsWith(u8, key, "cross_signing")) {
-        // Version, then three optional seeds.
-        var at: usize = 1;
-        for (0..3) |_| {
-            const here = v[at] == 1;
-            at += 1;
-            if (!here) continue;
-            memcheck.makeMemUndefined(v[at..][0..32]);
-            at += 32;
-        }
-        return;
-    }
-    if (table == .meta and std.mem.startsWith(u8, key, "backup_new")) return memcheck.makeMemUndefined(v[1..]);
-    if (table == .secrets) return memcheck.makeMemUndefined(v);
-    if (table == .verifications) {
-        var copy: [1 << 12]u8 = undefined;
-        const clean = copy[0..v.len];
-        @memcpy(clean, v);
-        var heap: [1 << 13]u8 = undefined;
-        var fixed: std.heap.FixedBufferAllocator = .init(&heap);
-        const r = record.decode(verification.Record, fixed.allocator(), clean) catch unreachable;
-        if (r.ephemeral) |*e| taintEach(v, clean, &e.secret);
-        if (r.shared) |*x| taintEach(v, clean, &x.prk);
-        if (r.code_secret) |*x| taintEach(v, clean, x);
-        return;
-    }
-    switch (table) {
-        .outbound, .inbound, .olm_sessions => {},
-        else => return,
-    }
-    // Every record of the three starts: version, length of the pickle, pickle.
-    const pickle = v[5..][0..std.mem.readInt(u32, v[1..5], .little)];
-    var copy: [1 << 13]u8 = undefined;
-    const clean = copy[0..pickle.len];
-    @memcpy(clean, pickle);
-    switch (table) {
-        .outbound => {
-            var s: megolm.OutboundSession = undefined;
-            megolm.OutboundSession.fromPickle(clean, &s) catch unreachable;
-            taintEach(pickle, clean, &s.ratchet.data);
-            taintEach(pickle, clean, &s.signing_key.secret_key.seed());
-        },
-        .inbound => {
-            var s: megolm.InboundGroupSession = undefined;
-            megolm.InboundGroupSession.fromPickle(clean, &s) catch unreachable;
-            taintEach(pickle, clean, &s.initial_ratchet.data);
-            taintEach(pickle, clean, &s.latest_ratchet.data);
-        },
-        else => {
-            var heap: [1 << 14]u8 = undefined;
-            var fixed: std.heap.FixedBufferAllocator = .init(&heap);
-            var s: olm.Session = undefined;
-            olm.Session.fromBytes(fixed.allocator(), clean, &s) catch unreachable;
-            const r = &s.ratchet;
-            taintEach(pickle, clean, &r.dhs.secret_key);
-            taintEach(pickle, clean, &r.rk);
-            if (r.cks) |*c| taintEach(pickle, clean, c);
-            if (r.ckr) |*c| taintEach(pickle, clean, c);
-        },
-    }
+fn taintAt(v: []u8, at: usize, len: usize) void {
+    memcheck.makeMemUndefined(v[at..][0..len]);
 }
 
 /// The whole of the homeserver: what one machine uploaded, and the last
@@ -231,8 +170,10 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
             return object(arena, "one_time_key_counts", try object(arena, "signed_curve25519", .{ .integer = @intCast(from.one_time_keys.count()) }));
         },
         .keys_query => {
-            for (people) |p| if (sent.get("device_keys").?.object.contains(p.user))
-                try found.object.put(arena, p.user, try object(arena, p.device, p.keys));
+            for (people) |p| if (p.keys != .null and sent.get("device_keys").?.object.contains(p.user)) {
+                const user = try found.object.getOrPutValue(arena, p.user, .{ .object = .empty });
+                try user.value_ptr.object.put(arena, p.device, p.keys);
+            };
             var out = try object(arena, "device_keys", found);
             for ([_][]const u8{ "master_keys", "self_signing_keys", "user_signing_keys" }, 0..) |name, i| {
                 var list: std.json.ObjectMap = .empty;
@@ -242,7 +183,7 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
             return out;
         },
         .keys_claim => {
-            for (people) |p| if (sent.get("one_time_keys").?.object.contains(p.user)) {
+            for (people) |p| if (sent.get("one_time_keys").?.object.get(p.user)) |of_user| if (of_user.object.contains(p.device)) {
                 const k = p.one_time_keys.pop().?;
                 try found.object.put(arena, p.user, try object(arena, p.device, try object(arena, k.key, k.value)));
             };
@@ -255,7 +196,7 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
                 _ = path.next();
                 var event = try object(arena, "type", .{ .string = path.next().? });
                 try event.object.put(arena, "sender", .{ .string = from.user });
-                try event.object.put(arena, "content", by_device.object.get(p.device) orelse continue);
+                try event.object.put(arena, "content", by_device.object.get(p.device) orelse by_device.object.get("*") orelse continue);
                 try p.inbox.append(arena, event);
             };
             return found;
@@ -264,7 +205,15 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
             from.cross_signing = .{ sent.get("master_key").?, sent.get("self_signing_key").?, sent.get("user_signing_key").? };
             return found;
         },
-        .signatures_upload => return found,
+        .signatures_upload => {
+            // Only between two devices of one user does somebody look at them.
+            if (people[0].user.ptr == people[1].user.ptr) for (people) |p| if (sent.get(p.user)) |of_user| if (of_user.object.get(p.device)) |signed| {
+                const signatures = p.keys.object.getPtr("signatures").?.object.getPtr(p.user).?;
+                const new = signed.object.get("signatures").?.object.get(from.user).?.object;
+                for (new.keys(), new.values()) |name, v| try signatures.object.put(arena, name, v);
+            };
+            return found;
+        },
         .room_message => return error.NoRoom,
         .backup_version => {
             from.backup = try object(arena, "version", .{ .string = "1" });
@@ -286,7 +235,7 @@ fn object(arena: Allocator, name: []const u8, value: Value) !Value {
     return .{ .object = map };
 }
 
-const Target = enum { upload, share, receive, room, signing, sas, code, backup, file, attachment, sealed };
+const Target = enum { upload, share, receive, room, signing, sas, code, gossip, backup, file, attachment, sealed };
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
@@ -304,6 +253,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var alice: Party = .{ .user = "@alice:example.org", .device = "ALICE", .stored = undefined };
     var bob: Party = .{ .user = "@bob:example.org", .device = "BOB", .stored = undefined };
     var carol: Party = .{ .user = "@carol:example.org", .device = "CAROL", .stored = undefined };
+    // The other device of one user takes the place of Bob.
+    if (target == .gossip) bob = .{ .user = alice.user, .device = "SECOND", .stored = undefined };
     const people = [_]*Party{ &alice, &bob, &carol };
     // Printed at the end: the witness that the taint went all the way, and the
     // bytes the expected table pins.
@@ -381,7 +332,12 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         return pump(arena, io, people, alice);
     }
 
-    if (target == .sas or target == .code) {
+    if (target == .sas or target == .code or target == .gossip) {
+        if (target == .gossip) {
+            try alice.machine.bootstrapCrossSigning(io, .missing);
+            try pump(arena, io, people, alice);
+            for ([_]*Party{ alice, bob }) |p| try hear(arena, io, people, p);
+        }
         if (target == .code) for ([_]*Party{ alice, bob }) |p| {
             p.machine.shows_codes = p == alice;
             p.machine.scans_codes = p == bob;
@@ -394,7 +350,7 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
             if (taint) p.taint();
             p.stored.written = written;
         }
-        const id = try alice.machine.requestVerification(io, now, bob.user, null);
+        const id = try alice.machine.requestVerification(io, now, bob.user, bob.device);
         const step = struct {
             fn f(al: Allocator, i: std.Io, all: []const *Party, p: *Party, flow: []const u8, peer: []const u8) !root.Verification.State {
                 try pump(al, i, all, if (p == all[0]) all[1] else all[0]);
@@ -430,6 +386,14 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         _ = try step(arena, io, people, bob, &id, alice.user);
         try bob.machine.confirmVerification(io, now, alice.user, &id);
         if (try step(arena, io, people, alice, &id, bob.user) != .done) return error.NotDone;
+        if (target == .gossip) {
+            // Both hear of the signatures; only then are the keys given away.
+            for (0..8) |_| for ([_]*Party{ bob, alice }) |p| {
+                try pump(arena, io, people, p);
+                try hear(arena, io, people, p);
+            };
+            if (!(try bob.machine.crossSigningStatus()).complete()) return error.KeysMissing;
+        }
         return;
     }
 
@@ -502,6 +466,13 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
 fn pump(arena: Allocator, io: std.Io, people: []const *Party, p: *Party) !void {
     for (try p.machine.outgoing(arena, io, now)) |r|
         _ = try p.machine.completed(arena, io, now, &r.id, try answer(arena, people, p, r));
+}
+
+/// What came for `p`, and that the devices of its user changed.
+fn hear(arena: Allocator, io: std.Io, people: []const *Party, p: *Party) !void {
+    _ = try p.machine.receiveSync(arena, io, now, .{ .to_device = p.inbox.items, .devices_changed = &.{p.user}, .next_batch = "s" });
+    p.inbox.clearRetainingCapacity();
+    try pump(arena, io, people, p);
 }
 
 fn prepare(arena: Allocator, io: std.Io, people: []const *Party, p: *Party, members: []const []const u8) !void {
