@@ -2319,28 +2319,45 @@ const Conn = struct {
         defer batch.cancel(io);
         batch.addAt(0, op);
         const result = res: {
+            var gave_up: enum { no, timeout, canceled } = .no;
             batch.awaitConcurrent(io, timeout) catch |err| switch (err) {
-                error.Timeout => {
-                    if (conn.h2) |h| {
-                        // Only the leader's stream is out of time: the
-                        // session is intact (`Session.pumpUntil`).
-                        h.sync.read_timed_out = true;
-                    } else {
-                        conn.read_timed_out = true;
-                        conn.keep_alive_eligible = false;
-                    }
-                    return error.ReadFailed;
-                },
-                error.Canceled => {
-                    r.err = error.Canceled;
-                    return error.ReadFailed;
-                },
+                error.Timeout => gave_up = .timeout,
+                error.Canceled => gave_up = .canceled,
                 // No poll-based batch in this `Io`: the std read, unbounded.
                 error.ConcurrencyUnavailable => break :res r.stream.readWithControl(io, dest, r.control_buffer[r.control_len..]) catch |e| {
                     r.err = e;
                     return error.ReadFailed;
                 },
             };
+            if (gave_up != .no) {
+                // The operation may have completed all the same (std.Io.Batch:
+                // it is then found by `next` after `cancel`). Those bytes are
+                // consumed from the socket: dropping them would corrupt a
+                // shared h2 connection, so a completed read counts as a read
+                // that did not stall; for a cancelation it is returned and the
+                // cancel request re-armed for the next cancelation point.
+                batch.cancel(io);
+                if (batch.next()) |done| {
+                    if (gave_up == .canceled) io.recancel();
+                    break :res done.result.net_read catch |e| {
+                        r.err = e;
+                        return error.ReadFailed;
+                    };
+                }
+                if (gave_up == .canceled) {
+                    r.err = error.Canceled;
+                    return error.ReadFailed;
+                }
+                if (conn.h2) |h| {
+                    // Only the leader's stream is out of time: the
+                    // session is intact (`Session.pumpUntil`).
+                    h.sync.read_timed_out = true;
+                } else {
+                    conn.read_timed_out = true;
+                    conn.keep_alive_eligible = false;
+                }
+                return error.ReadFailed;
+            }
             const completion = batch.next().?;
             break :res completion.result.net_read catch |e| {
                 r.err = e;
@@ -10937,4 +10954,51 @@ test "wave6: http2: open_stream declining on a freshly dialed connection is Conn
     // test if it was not freed.
     try testing.expectEqual(@as(usize, 0), client.pool.idle.items.len);
     try testing.expectEqual(@as(usize, 1), client.dialCount());
+}
+
+// A `std.Io` whose batch wait reports `Timeout` although the read completed: the
+// race `std.Io.Batch` documents (an operation "may have successfully
+// completed regardless"). Bytes already taken from the socket must not be lost.
+var fake_real_await: *const fn (?*anyopaque, *std.Io.Batch, std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void = undefined;
+
+fn fakeAwaitTimesOutAfterCompleting(ud: ?*anyopaque, b: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+    try fake_real_await(ud, b, .none); // the read completes ...
+    return error.Timeout; // ... and the wait says it gave up
+}
+
+test "timedReadVec: a read that completed while the wait reported Timeout is not lost, and is not a stall" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const real = threaded.io();
+    var vt = real.vtable.*;
+    fake_real_await = vt.batchAwaitConcurrent;
+    vt.batchAwaitConcurrent = fakeAwaitTimesOutAfterCompleting;
+    const io: std.Io = .{ .userdata = real.userdata, .vtable = &vt };
+
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var l = addr.listen(real, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    defer l.deinit(real);
+    const port = l.socket.address.getPort();
+    const peer = try net.IpAddress.parse("127.0.0.1", port);
+    const cs = try peer.connect(real, .{ .mode = .stream });
+    defer cs.close(real);
+    const ss = try l.accept(real);
+    defer ss.close(real);
+    var wbuf: [16]u8 = undefined;
+    var sw = ss.writer(real, &wbuf);
+    try sw.interface.writeAll("hello");
+    try sw.interface.flush();
+
+    var conn: Conn = undefined;
+    conn.h2 = null;
+    conn.sr_vtable = null;
+    conn.body_read_timeout_ms = 200;
+    conn.read_timed_out = false;
+    conn.keep_alive_eligible = true;
+    var rbuf: [64]u8 = undefined;
+    conn.sr = cs.reader(io, &rbuf);
+    conn.sr.interface.vtable = &Conn.timed_sr_vtable;
+    try testing.expectEqualStrings("hello", try conn.sr.interface.take(5));
+    try testing.expect(!conn.read_timed_out);
+    try testing.expect(conn.keep_alive_eligible);
 }
