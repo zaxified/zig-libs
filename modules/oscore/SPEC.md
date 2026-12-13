@@ -408,7 +408,7 @@ material.
 - **Glue to the sibling `coap` message type** (extracting Class E options, building the outer message): left to
   the caller by design, as libOSCORE leaves it to a CoAP-library adapter; see *Threat model / limits* and the
   README. A `coap` + `oscore` integration example would be the natural place.
-- **Other AEAD algorithms** (ChaCha20-Poly1305, COSE 24; AES-GCM): the reference, liboscore, is "RFC 8613 only" (*Compared with*), and RFC 8613 makes only AES-CCM-16-64-128 mandatory; no consumer asks for another. `Algorithm` keeps its one member, so the AEAD nonce, the ID width and the 8-byte tag stay constants of the module.
+- **Other AEAD algorithms** (ChaCha20-Poly1305, COSE 24; AES-GCM): the reference, liboscore, is "RFC 8613 only" (*Compared with*), and RFC 8613 makes only AES-CCM-16-64-128 mandatory. `Algorithm` keeps its one member, so the AEAD nonce, the ID width and the 8-byte tag stay constants of the module.
 
 ## Backlog / deferred
 

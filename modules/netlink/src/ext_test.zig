@@ -689,7 +689,16 @@ test "kinds: can reads struct can_bittiming / can_ctrlmode / can_berr_counter" {
     std.mem.writeInt(u16, be[2..4], 6, native_endian);
     try codec.appendAttr(gpa, &list, e.IFLA_CAN.BERR_COUNTER, &be);
     try codec.appendAttrU16(gpa, &list, e.IFLA_CAN.TERMINATION, 120);
+    var dbt: [32]u8 = undefined;
+    for (0..8) |i| std.mem.writeInt(u32, dbt[i * 4 ..][0..4], @as(u32, @intCast(i + 1)) * 7, native_endian);
+    try codec.appendAttr(gpa, &list, e.IFLA_CAN.DATA_BITTIMING, &dbt);
     const c = (try e.parseKindInfo("can", list.items)).can;
+    // can_bittiming: bitrate, sample_point, tq, prop_seg, phase_seg1, phase_seg2, sjw, brp.
+    const want = [8]u32{ 1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000 };
+    const got = [8]u32{ c.bittiming.bitrate, c.bittiming.sample_point, c.bittiming.tq, c.bittiming.prop_seg, c.bittiming.phase_seg1, c.bittiming.phase_seg2, c.bittiming.sjw, c.bittiming.brp };
+    try testing.expectEqualSlices(u32, &want, &got);
+    const dgot = [8]u32{ c.data_bittiming.bitrate, c.data_bittiming.sample_point, c.data_bittiming.tq, c.data_bittiming.prop_seg, c.data_bittiming.phase_seg1, c.data_bittiming.phase_seg2, c.data_bittiming.sjw, c.data_bittiming.brp };
+    try testing.expectEqualSlices(u32, &.{ 7, 14, 21, 28, 35, 42, 49, 56 }, &dgot);
     try testing.expectEqual(@as(u32, 1000), c.bittiming.bitrate);
     try testing.expectEqual(@as(u32, 2000), c.bittiming.sample_point);
     try testing.expectEqual(@as(u32, 6000), c.bittiming.phase_seg2);

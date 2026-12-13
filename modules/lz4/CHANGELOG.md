@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **ADDED:** `decompressBlockWith(src, dst, BlockDecodeOptions)` (and `block.decompressWith`, `StrictError`): `.strict = true` enforces end-of-block rules 2 and 3 of the block format (`error.EndOfBlockRule`), against the decoded length; the default is `decompressBlock`, unchanged. Checked against liblz4 1.10.0 at capacity = decoded length (frozen table `src/testdata/strict_cases.zig`, 352 cases, and `tools/interop.zig`, 7 628 checks). Delta mutation: not yet run.
+
 - **2026-12-11** — **Performance:** the block encoder's checked sequence writer takes the sink by value, so the encoder keeps its output position in registers instead of reloading it from the stack per match. Default build, shield: `runs` compress 1.05–1.08× → 1.00–1.04× liblz4, `text`/`noisy` unchanged (0.95–0.99×). Same output for every input.
 - **2026-12-08** — **Behaviour change (compressed bytes at levels 10–12 only):** the optimal parser takes a match without weighing it only when it is LONGER than the level's target (`>`; level 12's target 4095), as liblz4's `LZ4HC_compress_optimal` does (`firstMatch.len > sufficientLen`); it used `>=`, which forced a match of exactly 64 (level 10) or 128 (level 11) bytes that liblz4 weighs. Output stays valid LZ4 either way; it can now be shorter on such inputs.
 - **2026-12-08** — Tests only: `src/mutation_test.zig` pins that the optimal parser takes a match of exactly the level's target length without weighing it (kills the last two open mutants of the 2026-11-25 audit; no behaviour change).

@@ -192,7 +192,7 @@ in constant time instead of attempting an astronomical allocation. Round-trippin
 ## What is deliberately not done
 
 - **`Infinity`/`NaN`, signed zero, a GDA context/trap/flag register** (R8–R12 of the 2026-10-20 survey): the contract is typed errors (`Overflow`, `DivisionByZero`, ...) and per-call `{inexact, rounded}`.
-- **A scale carried in `Decimal`:** the fixed `DECIMAL(38,12)` shape is the point of the type; variable scale is `BigDecimal`. The survey's other not-doing items: serde, an allocation helper and parse extras (grouping/locale: the caller strips separators); serde stays optional if a consumer asks.
+- **A scale carried in `Decimal`:** the fixed `DECIMAL(38,12)` shape is the point of the type; variable scale is `BigDecimal`. The survey's other not-doing items: serde (the reference, Python `decimal`, has none), an allocation helper and parse extras (grouping/locale: the caller strips separators).
 - **The IBM General Decimal Arithmetic test cases:** they carry "Copyright (c) IBM ... All rights reserved" with no licence grant, so they are not used; our own generated vectors (expected values from Python `decimal`) replace them. The IBM *specification* stays a design reference only.
 - **`remainder` raising `Division_impossible`:** see the GDA divergence in the BigDecimal section.
 - **Defensive checks that are dead by invariant:** the 2026-11-27 mutation run found them; `BigDecimal.power`'s `shift >= 0` branch was removed (2026-11-28), the others are kept on purpose and argued equivalent (`pow10_256`'s `e >= 61` fallback loop, `power`'s `abs_y == 0` guard, `exactPowerCandidate`'s `have < prec` branch, `decideInterval`'s exp10 check, `scaleToFixed`'s align-shift checks, sqrt's three i32 range checks, `expFixed`'s `dg > wt + 10`), because their deadness rests on invariants that other functions keep and, without them, a broken invariant would become an out-of-bounds index or an `@intCast` UB in ReleaseFast instead of a correct fallback or an error.
@@ -203,7 +203,7 @@ in constant time instead of attempting an astronomical allocation. Round-trippin
 
 ## Roadmap
 
-- **Wider or option-sized caps:** `max_coeff_digits`/`max_parse_digits` are consts; a sub-quadratic `toString` (divide and conquer) would let them grow; make them options if a consumer needs wider numbers. Size: every operation reads these constants, so options mean a context object (precision and limits, as in GDA) threaded through the whole `BigDecimal` API, and a sub-quadratic `toString` and division underneath so that a wider cap is not a CPU amplifier.
+- **Wider or option-sized caps:** `max_coeff_digits`/`max_parse_digits` are consts; a sub-quadratic `toString` (divide and conquer) would let them grow; they can become options then. Size: every operation reads these constants, so options mean a context object (precision and limits, as in GDA) threaded through the whole `BigDecimal` API, and a sub-quadratic `toString` and division underneath so that a wider cap is not a CPU amplifier.
 
 ## Anchoring
 

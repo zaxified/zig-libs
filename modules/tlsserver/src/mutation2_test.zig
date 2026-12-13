@@ -198,3 +198,15 @@ test "wave 4: inbound: an undecryptable record is not skipped as refused early d
     const r = try in.next(&rec);
     try testing.expect(r.event == .need_more);
 }
+
+test "record burns: each suite's burn keeps a quarter over the deepest reach measured on the builds the probe cannot run here" {
+    // `burn.zig` records the deepest dirty stack of the record body over six
+    // builds (ReleaseFast and ReleaseSafe, x86-64 and arm64, both key sizes,
+    // 0 B to 16 KiB records): 1.75 KiB below the burn's top under AES-GCM and
+    // 752 B above ChaCha20-Poly1305's own burn. The probe measures only the
+    // build it runs in (here a shallower one), so a burn cut below the
+    // others' reach passes it; the constants are what must keep the margin.
+    const burn = @import("burn.zig");
+    try testing.expect(burn.record_aes_burn * 4 >= 1792 * 5);
+    try testing.expect(burn.record_chacha_burn * 4 >= 752 * 5);
+}

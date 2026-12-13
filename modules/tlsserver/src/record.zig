@@ -146,7 +146,7 @@ pub const Protection = struct {
     /// The next record's sequence number (RFC 8446 §5.3). Public; the engine
     /// reads it to decide when to KeyUpdate.
     seq: u64 = 0,
-    /// Run `seal` / `open` under `burn.record_burn` (the default; `init` and
+    /// Run `seal` / `open` under the record burn (the default; `init` and
     /// `initKeyIv` reset it to true). `Config.record_burn` turns it off for
     /// the connection's protections; set after `init`.
     burn_records: bool = true,
@@ -263,14 +263,25 @@ pub const Protection = struct {
         return n;
     }
 
+    /// Zero what `sealBody` / `openBody` left below the caller, at their depth
+    /// (`inline`: `burn.stack` must be called from the frame that called them).
+    /// The suite is public; each has its own depth.
+    inline fn burnRecord(self: *const Protection) void {
+        switch (self.aead) {
+            .aes128, .aes256 => burn.stack(burn.record_aes_burn),
+            .chacha => burn.stack(burn.record_chacha_burn),
+        }
+    }
+
     /// Seal one record in place. On entry `buf[header_len..][0..content_len]`
     /// holds the content; on return `buf[0..n]` is the complete record (header
     /// ‖ ciphertext ‖ tag) with `n = header_len + content_len + 1 + pad +
     /// tag_len`, and the sequence number has advanced. `pad` zero octets of
     /// padding follow the content type (RFC 8446 §5.4).
     pub fn seal(self: *Protection, buf: []u8, content_len: usize, content_type: ContentType, pad: usize) SealError![]u8 {
-        if (!self.burn_records) return sealBody(self, buf, content_len, content_type, pad);
-        return burn.run(burn.record_burn, SealError![]u8, sealBody, .{ self, buf, content_len, content_type, pad });
+        const r = @call(.never_inline, sealBody, .{ self, buf, content_len, content_type, pad });
+        if (self.burn_records) self.burnRecord();
+        return r;
     }
 
     fn sealBody(self: *Protection, buf: []u8, content_len: usize, content_type: ContentType, pad: usize) SealError![]u8 {
@@ -303,8 +314,9 @@ pub const Protection = struct {
     /// type; padding is stripped. On `BadRecordMac` the ciphertext is zeroed.
     /// The sequence number advances only on success.
     pub fn open(self: *Protection, record: []u8) OpenError!Opened {
-        if (!self.burn_records) return openBody(self, record);
-        return burn.run(burn.record_burn, OpenError!Opened, openBody, .{ self, record });
+        const r = @call(.never_inline, openBody, .{ self, record });
+        if (self.burn_records) self.burnRecord();
+        return r;
     }
 
     fn openBody(self: *Protection, record: []u8) OpenError!Opened {

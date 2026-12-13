@@ -80,16 +80,16 @@ takes the tilt from the top edge and corrects for it.
 
 ## Limits, stated plainly
 
-- **Tilt is handled to about 15–30°, not to 60.** A symbol photographed
+- **Tilt is handled to 45°**, the largest angle measured: a symbol photographed
   off-axis is a projective image and gets a projective grid, fitted to the
-  alignment patterns. Measured at six pixels per module: a version 6 reads to
-  26° about the vertical axis and 30° about the horizontal (one-degree steps),
-  a version 13 to 15°/20° (measured before the 2026-12-05 alignment-pattern
-  check, not repeated), a version 1 to 10° — it has no alignment patterns at all, so there is
-  nothing a projective fit could be built from. Before there was a projective
-  grid, those were 5°, 0° and 10°. The zxing-cpp differential
-  (`tools/README.md`, its own pinhole renders, vertical axis only) measured
-  more: 25° at versions 1 and 15, 30° at version 4.
+  alignment patterns or, when that does not read, to the twelve corners of the
+  three finders (version 1 has no alignment pattern at all). The fifteen
+  versions swept between 1 and 25 read, at three to six pixels per module, at every degree from 0 to 45 about either
+  axis in the module's own renders, and the verdicts match zxing-cpp on every
+  image of `tools/README.md`.
+- **Heavy pixel noise is a weak spot.** With ±60 of noise on every pixel of a
+  tilted, blurred render it reads about a fifth of what zxing-cpp does (SPEC,
+  Backlog).
 - **Curvature is not modelled**, and matters less than you would think: a
   version 1 still reads wrapped on a cylinder 18 modules across, a version 6
   down to 45 and a version 13 down to 200. A label on a can is fine; a large

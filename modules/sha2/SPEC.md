@@ -364,7 +364,7 @@ one instruction per word.
 - **SHA-NI kernel of our own** — not now: std already uses SHA-NI when the
   target has it, and this module defers to std there (`.stdlib`). A kernel of
   our own could only be tested on a CPU this project does not have.
-- **AVX-512 (`vprorq`, 16/8 lanes)** — not now: no consumer CPU with it.
+- **AVX-512 (`vprorq`, 16/8 lanes)** — not done: the development machine has no AVX-512, so a path could be neither tested nor measured (BOUNCED, hardware).
 - **Reaching OpenSSL's IPC with our own Zig rounds.** For the same ~1 800 instructions per SHA-256 block, our Zig rounds
   alone run at 3.0 IPC; the assembly runs the whole block, schedule included, at 3.5. Three attempts to get there in
   Zig failed: a software pipeline of the next batch's schedule between the rounds, the one-block schedule for every

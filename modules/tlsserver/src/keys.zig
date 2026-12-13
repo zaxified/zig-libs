@@ -267,9 +267,11 @@ fn loadKey(out: *PrivateKey, gpa: std.mem.Allocator, text: []const u8) Error!voi
         .ml_dsa_44 => try loadMlDsa(.mldsa44, out, gpa, &k),
         .ml_dsa_65 => try loadMlDsa(.mldsa65, out, gpa, &k),
         .ml_dsa_87 => try loadMlDsa(.mldsa87, out, gpa, &k),
-        // secp256k1, Ed448, X25519/X448, RSASSA-PSS keys, ML-KEM: no
+        // secp256k1, Ed448, X25519/X448, RSASSA-PSS keys, ML-KEM, SLH-DSA: no
         // TLS 1.3 server signature with them here.
         .ec_secp256k1, .ed448, .x25519, .x448, .rsa_pss, .ml_kem_512, .ml_kem_768, .ml_kem_1024 => return error.UnsupportedKey,
+        .slh_dsa_sha2_128s, .slh_dsa_sha2_128f, .slh_dsa_sha2_192s, .slh_dsa_sha2_192f, .slh_dsa_sha2_256s, .slh_dsa_sha2_256f => return error.UnsupportedKey,
+        .slh_dsa_shake_128s, .slh_dsa_shake_128f, .slh_dsa_shake_192s, .slh_dsa_shake_192f, .slh_dsa_shake_256s, .slh_dsa_shake_256f => return error.UnsupportedKey,
     }
 }
 
@@ -522,6 +524,13 @@ test "refusals: no blocks, encrypted keys, other curves, expanded-only ML-DSA, d
     try testing.expectError(error.MissingPrivateKey, CertKeyPair.fromPem(&pair, gpa, c.cert_pem, c.cert_pem));
     try testing.expectError(error.UnsupportedKey, CertKeyPair.fromPem(&pair, gpa, c.cert_pem, key_vectors.encrypted_pem));
     try testing.expectError(error.UnsupportedKey, CertKeyPair.fromPem(&pair, gpa, c.cert_pem, key_vectors.k256_pem));
+    // A TEST key of SLH-DSA-SHA2-128s as OpenSSL 3.5 writes it: keycodec reads it, no TLS 1.3 scheme here signs with it.
+    try testing.expectError(error.UnsupportedKey, CertKeyPair.fromPem(&pair, gpa, c.cert_pem,
+        \\-----BEGIN PRIVATE KEY-----
+        \\MFICAQAwCwYJYIZIAWUDBAMUBEBR7Lu74Y7e7GNGgmqYc5kFT1M63ZqGZiMzCOaL
+        \\iGVrMbjU8VzFdT/G5YJpo+kH0ZmSheqxSxLoGnw8+evwthSY
+        \\-----END PRIVATE KEY-----
+    ));
     for (key_vectors.cases) |m| if (m.kind == .mldsa44) {
         try testing.expectError(error.UnsupportedKey, CertKeyPair.fromPem(&pair, gpa, m.cert_pem, key_vectors.mldsa44_expanded_pem));
     };

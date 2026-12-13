@@ -781,3 +781,33 @@ test "CT contract note" {
     // The amd64 core inherits the same contract (see SPEC.md "Constant-time").
     try std.testing.expect(!(montint.asm_active and !asm_core.supported));
 }
+
+test "Modint.isOne reads every limb: a representative equal to one_mont in limb 0 only is not 1" {
+    var prng = std.Random.DefaultPrng.init(0x150E);
+    const rnd = prng.random();
+    inline for (.{ 2, 4, 16, 32 }) |L| {
+        const M = Modint(L * 64);
+        for (0..4) |_| {
+            var mv: [L]u64 = undefined;
+            for (&mv) |*w| w.* = rnd.int(u64);
+            mv[0] |= 1;
+            mv[L - 1] |= 1 << 63;
+            const m = try M.fromElem(mv);
+            try std.testing.expect(m.isOne(&m.one_mont));
+            // one_mont + 2^64: the same low limb, a different number.
+            var near = m.one_mont;
+            near[1] +%= 1;
+            var below = false; // near < modulus, so it is a valid representative
+            var i: usize = L;
+            while (i > 0) {
+                i -= 1;
+                if (near[i] != mv[i]) {
+                    below = near[i] < mv[i];
+                    break;
+                }
+            }
+            try std.testing.expect(near[0] == m.one_mont[0]);
+            if (below) try std.testing.expect(!m.isOne(&near));
+        }
+    }
+}

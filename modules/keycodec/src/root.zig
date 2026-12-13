@@ -3,8 +3,8 @@
 //! Key encodings: PKCS#8 (RFC 5958), SEC1 `ECPrivateKey` (RFC 5915), PKCS#1
 //! (RFC 8017), SubjectPublicKeyInfo (RFC 5280 §4.1.2.7) and their PEM armour
 //! (RFC 7468), for EC (P-256, P-384, P-521, secp256k1), Ed25519/Ed448 and
-//! X25519/X448 (RFC 8410), RSA and RSASSA-PSS, ML-DSA (RFC 9881) and ML-KEM
-//! (RFC 9935).
+//! X25519/X448 (RFC 8410), RSA and RSASSA-PSS, ML-DSA (RFC 9881), ML-KEM
+//! (RFC 9935) and SLH-DSA (RFC 9909).
 //!
 //! Type-agnostic: a parsed key is its algorithm plus slices of the input --
 //! the EC scalar, the Ed/X key, the PKCS#1 DER, the ML seed and/or expanded
@@ -35,7 +35,7 @@ pub const pbes2 = @import("pbes2.zig");
 const burn = @import("burn.zig");
 
 pub const meta = .{
-    .doc = "Key encodings: PKCS#8, SEC1, PKCS#1, SPKI and PEM for EC, Ed/X25519/448, RSA, ML-DSA, ML-KEM; type-agnostic, constant-time PEM",
+    .doc = "Key encodings: PKCS#8, SEC1, PKCS#1, SPKI and PEM for EC, Ed/X25519/448, RSA, ML-DSA, ML-KEM, SLH-DSA; type-agnostic, constant-time PEM",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -64,6 +64,18 @@ pub const Algorithm = enum {
     ml_kem_512,
     ml_kem_768,
     ml_kem_1024,
+    slh_dsa_sha2_128s,
+    slh_dsa_sha2_128f,
+    slh_dsa_sha2_192s,
+    slh_dsa_sha2_192f,
+    slh_dsa_sha2_256s,
+    slh_dsa_sha2_256f,
+    slh_dsa_shake_128s,
+    slh_dsa_shake_128f,
+    slh_dsa_shake_192s,
+    slh_dsa_shake_192f,
+    slh_dsa_shake_256s,
+    slh_dsa_shake_256f,
 
     pub fn isEc(a: Algorithm) bool {
         return switch (a) {
@@ -76,6 +88,26 @@ pub const Algorithm = enum {
         return a == .rsa or a == .rsa_pss;
     }
 
+    /// SLH-DSA (RFC 9909, FIPS 205), any of the twelve parameter sets: the
+    /// private key is one fixed-size string (`4n` bytes, whose last `2n` are
+    /// the public key), no seed/expanded choice.
+    pub fn isSlh(a: Algorithm) bool {
+        return switch (a) {
+            .slh_dsa_sha2_128s, .slh_dsa_sha2_128f, .slh_dsa_sha2_192s, .slh_dsa_sha2_192f, .slh_dsa_sha2_256s, .slh_dsa_sha2_256f, .slh_dsa_shake_128s, .slh_dsa_shake_128f, .slh_dsa_shake_192s, .slh_dsa_shake_192f, .slh_dsa_shake_256s, .slh_dsa_shake_256f => true,
+            else => false,
+        };
+    }
+
+    /// SLH-DSA: the security parameter n in bytes (16, 24 or 32); null otherwise.
+    pub fn slhN(a: Algorithm) ?usize {
+        return switch (a) {
+            .slh_dsa_sha2_128s, .slh_dsa_sha2_128f, .slh_dsa_shake_128s, .slh_dsa_shake_128f => 16,
+            .slh_dsa_sha2_192s, .slh_dsa_sha2_192f, .slh_dsa_shake_192s, .slh_dsa_shake_192f => 24,
+            .slh_dsa_sha2_256s, .slh_dsa_sha2_256f, .slh_dsa_shake_256s, .slh_dsa_shake_256f => 32,
+            else => null,
+        };
+    }
+
     /// ML-DSA or ML-KEM: a private key with a seed and an expanded form.
     pub fn isPq(a: Algorithm) bool {
         return switch (a) {
@@ -85,7 +117,8 @@ pub const Algorithm = enum {
     }
 
     /// EC: the order's length (an RFC 5915 scalar's length); Ed/X: the raw
-    /// private key; ML: the seed. Null for RSA.
+    /// private key; ML: the seed; SLH-DSA: the whole private key (`4n`:
+    /// SK.seed, SK.prf, PK.seed, PK.root). Null for RSA.
     pub fn secretLen(a: Algorithm) ?usize {
         return switch (a) {
             .ec_p256, .ec_secp256k1, .ed25519, .x25519, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87 => 32,
@@ -95,6 +128,7 @@ pub const Algorithm = enum {
             .x448 => 56,
             .ml_kem_512, .ml_kem_768, .ml_kem_1024 => 64,
             .rsa, .rsa_pss => null,
+            else => 4 * a.slhN().?,
         };
     }
 
@@ -128,6 +162,7 @@ pub const Algorithm = enum {
             .ml_kem_768 => 1184,
             .ml_kem_1024 => 1568,
             .rsa, .rsa_pss => null,
+            else => 2 * a.slhN().?,
         };
     }
 
@@ -151,6 +186,18 @@ pub const Algorithm = enum {
             .ml_kem_512 => &oid.ml_kem_512,
             .ml_kem_768 => &oid.ml_kem_768,
             .ml_kem_1024 => &oid.ml_kem_1024,
+            .slh_dsa_sha2_128s => &oid.slh_dsa_sha2_128s,
+            .slh_dsa_sha2_128f => &oid.slh_dsa_sha2_128f,
+            .slh_dsa_sha2_192s => &oid.slh_dsa_sha2_192s,
+            .slh_dsa_sha2_192f => &oid.slh_dsa_sha2_192f,
+            .slh_dsa_sha2_256s => &oid.slh_dsa_sha2_256s,
+            .slh_dsa_sha2_256f => &oid.slh_dsa_sha2_256f,
+            .slh_dsa_shake_128s => &oid.slh_dsa_shake_128s,
+            .slh_dsa_shake_128f => &oid.slh_dsa_shake_128f,
+            .slh_dsa_shake_192s => &oid.slh_dsa_shake_192s,
+            .slh_dsa_shake_192f => &oid.slh_dsa_shake_192f,
+            .slh_dsa_shake_256s => &oid.slh_dsa_shake_256s,
+            .slh_dsa_shake_256f => &oid.slh_dsa_shake_256f,
         };
     }
 
@@ -162,7 +209,7 @@ pub const Algorithm = enum {
     }
 
     fn fromKeyOid(o: []const u8) ?Algorithm {
-        inline for (.{ .ed25519, .ed448, .x25519, .x448, .rsa, .rsa_pss, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87, .ml_kem_512, .ml_kem_768, .ml_kem_1024 }) |a| {
+        inline for (.{ .ed25519, .ed448, .x25519, .x448, .rsa, .rsa_pss, .ml_dsa_44, .ml_dsa_65, .ml_dsa_87, .ml_kem_512, .ml_kem_768, .ml_kem_1024, .slh_dsa_sha2_128s, .slh_dsa_sha2_128f, .slh_dsa_sha2_192s, .slh_dsa_sha2_192f, .slh_dsa_sha2_256s, .slh_dsa_sha2_256f, .slh_dsa_shake_128s, .slh_dsa_shake_128f, .slh_dsa_shake_192s, .slh_dsa_shake_192f, .slh_dsa_shake_256s, .slh_dsa_shake_256f }) |a| {
             if (std.mem.eql(u8, o, (comptime @as(Algorithm, a)).oidBytes())) return a;
         }
         return null;
@@ -200,6 +247,18 @@ pub const oid = struct {
     pub const ml_kem_512 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x01 }; // 2.16.840.1.101.3.4.4.1
     pub const ml_kem_768 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x02 }; // 2.16.840.1.101.3.4.4.2
     pub const ml_kem_1024 = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x04, 0x03 }; // 2.16.840.1.101.3.4.4.3
+    pub const slh_dsa_sha2_128s = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x14 }; // 2.16.840.1.101.3.4.3.20 (RFC 9909)
+    pub const slh_dsa_sha2_128f = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x15 }; // 2.16.840.1.101.3.4.3.21 (RFC 9909)
+    pub const slh_dsa_sha2_192s = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x16 }; // 2.16.840.1.101.3.4.3.22 (RFC 9909)
+    pub const slh_dsa_sha2_192f = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x17 }; // 2.16.840.1.101.3.4.3.23 (RFC 9909)
+    pub const slh_dsa_sha2_256s = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x18 }; // 2.16.840.1.101.3.4.3.24 (RFC 9909)
+    pub const slh_dsa_sha2_256f = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x19 }; // 2.16.840.1.101.3.4.3.25 (RFC 9909)
+    pub const slh_dsa_shake_128s = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x1a }; // 2.16.840.1.101.3.4.3.26 (RFC 9909)
+    pub const slh_dsa_shake_128f = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x1b }; // 2.16.840.1.101.3.4.3.27 (RFC 9909)
+    pub const slh_dsa_shake_192s = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x1c }; // 2.16.840.1.101.3.4.3.28 (RFC 9909)
+    pub const slh_dsa_shake_192f = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x1d }; // 2.16.840.1.101.3.4.3.29 (RFC 9909)
+    pub const slh_dsa_shake_256s = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x1e }; // 2.16.840.1.101.3.4.3.30 (RFC 9909)
+    pub const slh_dsa_shake_256f = [_]u8{ 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x1f }; // 2.16.840.1.101.3.4.3.31 (RFC 9909)
 };
 
 fn beBytes(comptime T: type, comptime v: anytype) [@divExact(@bitSizeOf(T), 8)]u8 {
@@ -223,7 +282,7 @@ const order_p521 = beBytes(u528, 0x01fffffffffffffffffffffffffffffffffffffffffff
 pub const ParseError = error{
     MalformedKey,
     /// Well-formed, but an algorithm or curve outside `Algorithm` (DSA,
-    /// brainpool, explicit EC parameters, SLH-DSA, ...).
+    /// brainpool, explicit EC parameters, ...).
     UnsupportedAlgorithm,
 };
 
@@ -420,6 +479,14 @@ pub fn parsePkcs8(bytes: []const u8) ParseError!PrivateKey {
             try alg.end(); // RFC 9881 §2, RFC 9935 §2: parameters MUST be absent
             try parsePq(&k, private);
             if (public_v2) |p| if (p.len != a.publicLen().?) return error.MalformedKey;
+        },
+        .slh_dsa_sha2_128s, .slh_dsa_sha2_128f, .slh_dsa_sha2_192s, .slh_dsa_sha2_192f, .slh_dsa_sha2_256s, .slh_dsa_sha2_256f, .slh_dsa_shake_128s, .slh_dsa_shake_128f, .slh_dsa_shake_192s, .slh_dsa_shake_192f, .slh_dsa_shake_256s, .slh_dsa_shake_256f => {
+            try alg.end(); // RFC 9909 §3: parameters MUST be absent
+            // The privateKey OCTET STRING holds the raw 4n-byte key, no inner
+            // wrapper (RFC 9909 §5; OpenSSL 3.5 writes the same).
+            if (private.len != a.secretLen().?) return error.MalformedKey;
+            k.secret = private;
+            if (public_v2) |p| try checkSlhPublic(a, private, p);
         },
     }
     if (public_v2) |p| if (a.isRsa()) try checkPkcs1Public(p);
@@ -1055,6 +1122,9 @@ fn checkWritable(k: PrivateKey) WriteError!void {
             .both => if (k.secret.len != a.secretLen().? or k.expanded.len != a.expandedLen().?) return error.MalformedKey,
         }
         if (k.public) |p| if (p.len != a.publicLen().?) return error.MalformedKey;
+    } else if (a.isSlh()) {
+        if (k.secret.len != a.secretLen().?) return error.MalformedKey;
+        if (k.public) |p| checkSlhPublic(a, k.secret, p) catch return error.MalformedKey;
     } else {
         if (k.secret.len != a.secretLen().?) return error.MalformedKey;
         if (k.public) |p| if (p.len != a.publicLen().?) return error.MalformedKey;
@@ -1065,7 +1135,7 @@ fn checkWritable(k: PrivateKey) WriteError!void {
 fn privateFieldLen(k: PrivateKey) usize {
     const a = k.algorithm;
     if (a.isEc()) return der.tlvLen(ecPrivateKeyContentLen(k, false));
-    if (a.isRsa()) return k.secret.len;
+    if (a.isRsa() or a.isSlh()) return k.secret.len;
     if (a.isPq()) return switch (k.pq_form.?) {
         .seed, .expanded => der.tlvLen(k.secret.len),
         .both => der.tlvLen(der.tlvLen(k.secret.len) + der.tlvLen(k.expanded.len)),
@@ -1076,7 +1146,7 @@ fn privateFieldLen(k: PrivateKey) usize {
 fn writePrivateField(w: *der.Writer, k: PrivateKey) void {
     const a = k.algorithm;
     if (a.isEc()) return writeEcPrivateKey(w, k, false);
-    if (a.isRsa()) return w.bytes(k.secret);
+    if (a.isRsa() or a.isSlh()) return w.bytes(k.secret);
     if (a.isPq()) return switch (k.pq_form.?) {
         .seed => w.tlv(0x80, k.secret),
         .expanded => w.tlv(0x04, k.secret),
@@ -1119,6 +1189,15 @@ fn writeEcPrivateKey(w: *der.Writer, k: PrivateKey, with_params: bool) void {
     }
 }
 
+/// RFC 9909 §5: the private key ends with the public key (PK.seed ||
+/// PK.root, the last 2n bytes), so a v2 `publicKey` that differs is a
+/// key whose halves belong to different pairs.
+fn checkSlhPublic(a: Algorithm, secret: []const u8, public: []const u8) ParseError!void {
+    const n2 = a.publicLen().?;
+    if (public.len != n2 or secret.len != a.secretLen().?) return error.MalformedKey;
+    if (!std.mem.eql(u8, secret[secret.len - n2 ..], public)) return error.MalformedKey;
+}
+
 fn parsePq(k: *PrivateKey, private: []const u8) ParseError!void {
     const a = k.algorithm;
     var r = der.Reader.init(private);
@@ -1156,5 +1235,6 @@ test {
     _ = @import("legacy_test.zig");
     _ = @import("fuzz.zig");
     _ = @import("mlkem_test.zig");
+    _ = @import("slh_test.zig");
     _ = @import("stackprobe_test.zig");
 }

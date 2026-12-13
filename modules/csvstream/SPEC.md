@@ -282,7 +282,7 @@ Ids are those of the scope survey; the card's Scope line cites them.
   most 64 lines; a caller who sets `max_quoted_lines` and `max_record_len` both huge asks for per-line rescans up to the record cap
   (*Threat model / Limits*). The references have no bound at all (Go and csv-core swallow the rest of the file at an unbalanced
   quote), so this module's bound is already the stricter one; remembering "no closer before X" per chunk would add state to every
-  scan for a setting nobody needs.
+  scan for a setting no reference offers.
 - **`QuoteStyle.NonNumeric`** (rust-csv, Python `QUOTE_NONNUMERIC`): it needs a caller-supplied "is number" hint, so
   `quote_style` ships `.necessary`, `.always` and `.never`.
 

@@ -32,8 +32,7 @@ const Allocator = std.mem.Allocator;
 
 const prefix = "dfns.cggmp24.keygen.threshold.";
 
-/// Stack burn of the secret entry points (scalar and point work only).
-const stack_burn = 64 * 1024;
+const stack_burn = common.point_stack_burn;
 
 pub const Error = error{
     /// `n < 2`, `n > 64`, `i ≥ n`, `t ∉ 2..n`, an execution id too long to encode.

@@ -1,0 +1,407 @@
+// SPDX-License-Identifier: MIT
+
+//! ctgrind_harness — constant-time evidence for matrix-crypto, driven by
+//! `scripts/checks/ctgrind.sh`; run by hand as `xeddsa`'s harness documents.
+//!
+//! Two machines talk over a `Store` that taints the secrets in every value it
+//! hands out: the private halves in stored Olm sessions, the Megolm ratchets
+//! and signing keys in stored room keys. The private keys of the account are
+//! tainted in place.
+//!
+//! - **`upload`** — the device's keys and one-time keys signed for the server.
+//! - **`share`** — a member is added: the stored room key goes out in a stored
+//!   Olm session.
+//! - **`receive`** — `receiveSync` with that message: a new Olm session from
+//!   the account's one-time key, the room key stored.
+//! - **`room`** — `encrypt` with the stored outbound key, `decrypt` with the
+//!   stored inbound one.
+//! - **`sas`** — a verification by emoji, on both sides: the stored ephemeral
+//!   secrets and the stored shared secret at work.
+//! - **`signing`** — new cross-signing keys offered and taken, this device and
+//!   another user signed, the private keys given out and taken back.
+//!
+//! Public by contract (`public.zig`): signatures, encrypted messages, and the
+//! text of a decrypted message, because it is JSON; the emoji and numbers to compare.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const megolm = @import("megolm");
+const olm = @import("olm");
+const record = @import("record.zig");
+const root = @import("root.zig");
+const store = root.store;
+const verification = @import("verification.zig");
+
+const memcheck = std.valgrind.memcheck;
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const now: i64 = 1_800_000_000_000;
+const room = "!room:example.org";
+
+/// Reproducible "random" bytes, untainted: public keys are derived from them.
+const FixedIo = struct {
+    prng: std.Random.ChaCha = .init(@splat(7)),
+    vtable: std.Io.VTable = undefined,
+
+    fn io(f: *FixedIo, inner: std.Io) std.Io {
+        f.vtable = inner.vtable.*;
+        f.vtable.random = random;
+        f.vtable.randomSecure = randomSecure;
+        f.vtable.swapCancelProtection = swap;
+        return .{ .userdata = f, .vtable = &f.vtable };
+    }
+    fn random(ctx: ?*anyopaque, out: []u8) void {
+        const f: *FixedIo = @ptrCast(@alignCast(ctx.?));
+        f.prng.fill(out);
+    }
+    fn randomSecure(ctx: ?*anyopaque, out: []u8) std.Io.RandomSecureError!void {
+        random(ctx, out);
+    }
+    fn swap(_: ?*anyopaque, _: std.Io.CancelProtection) std.Io.CancelProtection {
+        return .unblocked;
+    }
+};
+
+/// `MemoryStore` that taints what it hands out. At rest the values are defined,
+/// so that the store's own bookkeeping adds nothing.
+const TaintStore = struct {
+    memory: store.MemoryStore,
+    on: bool = false,
+    /// The records with secrets that were written, as they came: still tainted.
+    written: ?*std.ArrayList(u8) = null,
+
+    const vtable: store.Store.VTable = .{ .get = get, .scan = scan, .commit = commit };
+
+    fn it(s: *TaintStore) store.Store {
+        return .{ .ctx = s, .vtable = &vtable };
+    }
+    fn get(ctx: *anyopaque, gpa: Allocator, table: store.Table, key: []const u8) store.Store.GetError!?[]u8 {
+        const s: *TaintStore = @ptrCast(@alignCast(ctx));
+        const v = try s.memory.store().get(gpa, table, key) orelse return null;
+        if (s.on) taintRecord(table, key, v);
+        return v;
+    }
+    fn scan(ctx: *anyopaque, arena: Allocator, table: store.Table, prefix: []const u8, after: ?[]const u8, limit: usize) store.Store.GetError![]store.Store.Entry {
+        const s: *TaintStore = @ptrCast(@alignCast(ctx));
+        const entries = try s.memory.store().scan(arena, table, prefix, after, limit);
+        if (s.on) for (entries) |e| taintRecord(table, e.key, @constCast(e.value));
+        return entries;
+    }
+    fn commit(ctx: *anyopaque, guard: store.Store.Guard, ops: []const store.Store.Op, durability: store.Durability) store.Store.CommitError!void {
+        const s: *TaintStore = @ptrCast(@alignCast(ctx));
+        for (ops) |op| if (op.value) |v| {
+            if (s.written) |w| switch (op.table) {
+                .meta, .outbound, .inbound, .olm_sessions, .verifications => try w.appendSlice(std.heap.page_allocator, v), // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
+                else => {},
+            };
+            memcheck.makeMemDefined(v);
+        };
+        return s.memory.store().commit(guard, ops, durability);
+    }
+};
+
+/// Taint every place in `bytes` where `secret` stands. `clean` is an untainted copy.
+fn taintEach(bytes: []u8, clean: []const u8, secret: []const u8) void {
+    var from: usize = 0;
+    while (std.mem.findPos(u8, clean, from, secret)) |at| : (from = at + secret.len)
+        memcheck.makeMemUndefined(bytes[at..][0..secret.len]);
+    if (from == 0) @panic("the secret is not in the record");
+}
+
+fn taintRecord(table: store.Table, key: []const u8, v: []u8) void {
+    if (table == .meta and std.mem.startsWith(u8, key, "cross_signing")) {
+        // Version, then three optional seeds.
+        var at: usize = 1;
+        for (0..3) |_| {
+            const here = v[at] == 1;
+            at += 1;
+            if (!here) continue;
+            memcheck.makeMemUndefined(v[at..][0..32]);
+            at += 32;
+        }
+        return;
+    }
+    if (table == .verifications) {
+        var copy: [1 << 12]u8 = undefined;
+        const clean = copy[0..v.len];
+        @memcpy(clean, v);
+        var heap: [1 << 13]u8 = undefined;
+        var fixed: std.heap.FixedBufferAllocator = .init(&heap);
+        const r = record.decode(verification.Record, fixed.allocator(), clean) catch unreachable;
+        if (r.ephemeral) |*e| taintEach(v, clean, &e.secret);
+        if (r.shared) |*x| taintEach(v, clean, &x.prk);
+        return;
+    }
+    switch (table) {
+        .outbound, .inbound, .olm_sessions => {},
+        else => return,
+    }
+    // Every record of the three starts: version, length of the pickle, pickle.
+    const pickle = v[5..][0..std.mem.readInt(u32, v[1..5], .little)];
+    var copy: [1 << 13]u8 = undefined;
+    const clean = copy[0..pickle.len];
+    @memcpy(clean, pickle);
+    switch (table) {
+        .outbound => {
+            var s: megolm.OutboundSession = undefined;
+            megolm.OutboundSession.fromPickle(clean, &s) catch unreachable;
+            taintEach(pickle, clean, &s.ratchet.data);
+            taintEach(pickle, clean, &s.signing_key.secret_key.seed());
+        },
+        .inbound => {
+            var s: megolm.InboundGroupSession = undefined;
+            megolm.InboundGroupSession.fromPickle(clean, &s) catch unreachable;
+            taintEach(pickle, clean, &s.initial_ratchet.data);
+            taintEach(pickle, clean, &s.latest_ratchet.data);
+        },
+        else => {
+            var heap: [1 << 14]u8 = undefined;
+            var fixed: std.heap.FixedBufferAllocator = .init(&heap);
+            var s: olm.Session = undefined;
+            olm.Session.fromBytes(fixed.allocator(), clean, &s) catch unreachable;
+            const r = &s.ratchet;
+            taintEach(pickle, clean, &r.dhs.secret_key);
+            taintEach(pickle, clean, &r.rk);
+            if (r.cks) |*c| taintEach(pickle, clean, c);
+            if (r.ckr) |*c| taintEach(pickle, clean, c);
+        },
+    }
+}
+
+/// The whole of the homeserver: what one machine uploaded, and the last
+/// to-device message for it.
+const Party = struct {
+    user: []const u8,
+    device: []const u8,
+    stored: TaintStore,
+    machine: root.Machine = undefined,
+    keys: Value = .null,
+    one_time_keys: std.json.ObjectMap = .empty,
+    inbox: std.ArrayList(Value) = .empty,
+    /// Master, self-signing, user-signing.
+    cross_signing: ?[3]Value = null,
+
+    fn open(p: *Party, gpa: Allocator, io: std.Io) !void {
+        p.stored = .{ .memory = .init(gpa) };
+        try p.machine.open(gpa, io, now, p.stored.it(), .{ .user = p.user, .device = p.device });
+    }
+
+    fn taint(p: *Party) void {
+        p.stored.on = true;
+        const a = &p.machine.account;
+        taintHere(&a.identity.secret_key);
+        taintHere(a.signing.secret_key.bytes[0..32]); // the second half is the public key
+        for (a.one_time_keys.items) |*k| taintHere(&k.secret);
+        for ([_]*?@TypeOf(a.fallback.?){ &a.fallback, &a.previous_fallback }) |f| if (f.*) |*k| taintHere(&k.secret);
+    }
+};
+
+/// Undefined from here on, and no defined copy from before in a register.
+fn taintHere(bytes: []u8) void {
+    memcheck.makeMemUndefined(bytes);
+    for (bytes) |*b| {
+        const v: *volatile u8 = b;
+        v.* = v.*;
+    }
+}
+
+fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Request) !Value {
+    const sent = r.body.object;
+    var found: Value = .{ .object = .empty };
+    switch (r.kind) {
+        .keys_upload => {
+            if (sent.get("device_keys")) |k| from.keys = k;
+            if (sent.get("one_time_keys")) |k| from.one_time_keys = k.object;
+            return object(arena, "one_time_key_counts", try object(arena, "signed_curve25519", .{ .integer = @intCast(from.one_time_keys.count()) }));
+        },
+        .keys_query => {
+            for (people) |p| if (sent.get("device_keys").?.object.contains(p.user))
+                try found.object.put(arena, p.user, try object(arena, p.device, p.keys));
+            var out = try object(arena, "device_keys", found);
+            for ([_][]const u8{ "master_keys", "self_signing_keys", "user_signing_keys" }, 0..) |name, i| {
+                var list: std.json.ObjectMap = .empty;
+                for (people) |p| if (p.cross_signing) |keys| try list.put(arena, p.user, keys[i]);
+                try out.object.put(arena, name, .{ .object = list });
+            }
+            return out;
+        },
+        .keys_claim => {
+            for (people) |p| if (sent.get("one_time_keys").?.object.contains(p.user)) {
+                const k = p.one_time_keys.pop().?;
+                try found.object.put(arena, p.user, try object(arena, p.device, try object(arena, k.key, k.value)));
+            };
+            return object(arena, "one_time_keys", found);
+        },
+        .to_device => {
+            for (people) |p| if (sent.get("messages").?.object.get(p.user)) |by_device| {
+                // …/sendToDevice/<type>/<transaction id>
+                var path = std.mem.splitBackwardsScalar(u8, r.target, '/');
+                _ = path.next();
+                var event = try object(arena, "type", .{ .string = path.next().? });
+                try event.object.put(arena, "sender", .{ .string = from.user });
+                try event.object.put(arena, "content", by_device.object.get(p.device) orelse continue);
+                try p.inbox.append(arena, event);
+            };
+            return found;
+        },
+        .signing_keys_upload => {
+            from.cross_signing = .{ sent.get("master_key").?, sent.get("self_signing_key").?, sent.get("user_signing_key").? };
+            return found;
+        },
+        .signatures_upload => return found,
+    }
+}
+
+fn object(arena: Allocator, name: []const u8, value: Value) !Value {
+    var map: std.json.ObjectMap = .empty;
+    try map.put(arena, name, value);
+    return .{ .object = map };
+}
+
+const Target = enum { upload, share, receive, room, signing, sas };
+
+pub fn main(init: std.process.Init.Minimal) !void {
+    var it = init.args.iterate();
+    _ = it.next();
+    const target = std.meta.stringToEnum(Target, it.next() orelse return error.MissingTarget) orelse return error.UnknownTarget;
+    const taint = std.mem.eql(u8, it.next() orelse return error.MissingTaint, "yes");
+    std.debug.print("valgrind_support={}\n", .{builtin.valgrind_support});
+
+    var threaded: std.Io.Threaded = .init_single_threaded;
+    var fixed_io: FixedIo = .{};
+    const io = fixed_io.io(threaded.io());
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator); // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
+    const arena = arena_state.allocator();
+
+    var alice: Party = .{ .user = "@alice:example.org", .device = "ALICE", .stored = undefined };
+    var bob: Party = .{ .user = "@bob:example.org", .device = "BOB", .stored = undefined };
+    var carol: Party = .{ .user = "@carol:example.org", .device = "CAROL", .stored = undefined };
+    const people = [_]*Party{ &alice, &bob, &carol };
+    // Printed at the end: the witness that the taint went all the way, and the
+    // bytes the expected table pins.
+    var written: std.ArrayList(u8) = .empty;
+    try run(target, taint, arena, io, &people, &written);
+    std.debug.print("ctgrind_result={x}\n", .{written.items});
+}
+
+fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []const *Party, written: *std.ArrayList(u8)) !void {
+    const gpa = std.heap.page_allocator; // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
+    const alice, const bob, const carol = people[0..3].*;
+    for (people) |p| {
+        try p.open(gpa, io);
+        if (target == .upload) {
+            if (taint) p.taint();
+            p.stored.written = written;
+        }
+        try pump(arena, io, people, p);
+        if (target == .upload) return;
+    }
+
+    if (target == .signing) {
+        try bob.machine.bootstrapCrossSigning(io, .missing);
+        try pump(arena, io, people, bob);
+        try alice.machine.trackUsers(&.{bob.user});
+        try pump(arena, io, people, alice);
+        if (taint) alice.taint();
+        alice.stored.written = written;
+        try alice.machine.bootstrapCrossSigning(io, .missing);
+        for (0..2) |_| try pump(arena, io, people, alice);
+        try alice.machine.verifyUser(io, bob.user, &(try alice.machine.identity(bob.user)).?.master_key);
+        var keys: root.CrossSigningKeys = .{};
+        try alice.machine.exportCrossSigning(&keys);
+        try alice.machine.importCrossSigning(io, &keys);
+        if (!(try alice.machine.crossSigningStatus()).complete()) return error.KeysMissing;
+        return pump(arena, io, people, alice);
+    }
+
+    if (target == .sas) {
+        for ([_]*Party{ alice, bob }, [_]*Party{ bob, alice }) |p, other| {
+            try p.machine.trackUsers(&.{other.user});
+            try pump(arena, io, people, p);
+            if (taint) p.taint();
+            p.stored.written = written;
+        }
+        const id = try alice.machine.requestVerification(io, now, bob.user, null);
+        const step = struct {
+            fn f(al: Allocator, i: std.Io, all: []const *Party, p: *Party, flow: []const u8, peer: []const u8) !root.Verification.State {
+                try pump(al, i, all, if (p == all[0]) all[1] else all[0]);
+                _ = try p.machine.receiveSync(al, i, now, .{ .to_device = p.inbox.items, .next_batch = "s" });
+                p.inbox.clearRetainingCapacity();
+                return (try p.machine.verification(al, peer, flow)).?.state;
+            }
+        }.f;
+        _ = try step(arena, io, people, bob, &id, alice.user);
+        try bob.machine.acceptVerification(io, now, alice.user, &id);
+        _ = try step(arena, io, people, alice, &id, bob.user);
+        try alice.machine.startSas(io, now, bob.user, &id);
+        for (0..2) |_| {
+            _ = try step(arena, io, people, bob, &id, alice.user);
+            _ = try step(arena, io, people, alice, &id, bob.user);
+        }
+        const ours = (try alice.machine.verification(arena, bob.user, &id)).?.state.compare;
+        const theirs = (try bob.machine.verification(arena, alice.user, &id)).?.state.compare;
+        if (!std.mem.eql(u16, &ours.decimals.?, &theirs.decimals.?)) return error.NotTheSame;
+        try alice.machine.confirmSas(io, now, bob.user, &id);
+        _ = try step(arena, io, people, bob, &id, alice.user);
+        try bob.machine.confirmSas(io, now, alice.user, &id);
+        if (try step(arena, io, people, alice, &id, bob.user) != .done) return error.NotDone;
+        return;
+    }
+
+    try prepare(arena, io, people, alice, &.{ alice.user, bob.user });
+    const content = try object(arena, "body", .{ .string = "hello" });
+    if (target == .share) {
+        // A session with Carol, so that what is measured is a stored one at work.
+        try alice.machine.trackUsers(&.{carol.user});
+        try pump(arena, io, people, alice);
+        for (0..2) |_| {
+            alice.machine.sendToDevice(io, carol.user, carol.device, "m.dummy", .{ .object = .empty }) catch |err| switch (err) {
+                error.NoSession => try pump(arena, io, people, alice), // claims a key
+                else => return err,
+            };
+        }
+        try pump(arena, io, people, alice);
+        if (taint) alice.taint();
+        alice.stored.written = written;
+        try prepare(arena, io, people, alice, &.{ alice.user, bob.user, carol.user });
+        return;
+    }
+    if (target == .receive) {
+        if (taint) bob.taint();
+        bob.stored.written = written;
+    }
+    const synced = try bob.machine.receiveSync(arena, io, now, .{ .to_device = bob.inbox.items, .next_batch = "s1" });
+    if (synced.to_device.len != 1 or synced.to_device[0] != .room_key) return error.NoRoomKey;
+    if (target == .receive) return;
+
+    for ([_]*Party{ alice, bob }) |p| {
+        if (taint) p.taint();
+        p.stored.written = written;
+    }
+    for ([_][]const u8{ "$1", "$2" }) |id| {
+        var event = try object(arena, "type", .{ .string = "m.room.encrypted" });
+        try event.object.put(arena, "sender", .{ .string = alice.user });
+        try event.object.put(arena, "event_id", .{ .string = id });
+        try event.object.put(arena, "origin_server_ts", .{ .integer = now });
+        try event.object.put(arena, "content", try alice.machine.encrypt(arena, now, room, "m.room.message", content));
+        const read = try bob.machine.decrypt(arena, room, event, .{});
+        if (!std.mem.eql(u8, read.event.object.get("content").?.object.get("body").?.string, "hello")) return error.WrongText;
+    }
+}
+
+fn pump(arena: Allocator, io: std.Io, people: []const *Party, p: *Party) !void {
+    for (try p.machine.outgoing(arena, io, now)) |r|
+        _ = try p.machine.completed(arena, io, now, &r.id, try answer(arena, people, p, r));
+}
+
+fn prepare(arena: Allocator, io: std.Io, people: []const *Party, p: *Party, members: []const []const u8) !void {
+    for (0..8) |_| {
+        const r = try p.machine.prepareRoom(arena, io, now, room, members, .{ .history_visibility = .shared, .recipients = .all_devices });
+        switch (r.state) {
+            .ready => return if (r.left_out.len != 0) error.LeftOut,
+            .send_outgoing => try pump(arena, io, people, p),
+            .blocked => return error.Blocked,
+        }
+    }
+    return error.NeverReady;
+}

@@ -9,13 +9,16 @@ backbone lifecycle in an L2VPN fabric, or "the `tc`/XDP plan I want" versus
 sharp edges (deduplication, backoff, bounded memory, fairness) already handled.
 
 The shape follows **Kubernetes controller-runtime**, because that is the
-best-documented statement of the level-triggered control loop. Three pieces:
+best-documented statement of the level-triggered control loop. Four pieces:
 
 - **`Reconciler(Key, Ctx)`** — a bounded, deduplicating work queue plus a
   caller-driven `tick(now)` that runs an **idempotent** reconcile pass per
   ready key and re-schedules whatever did not converge.
 - **`WorkQueue(Key)`** — that queue on its own: dedup, an intrusive ready FIFO
   and an indexed timer heap, all in a fixed-size slot arena.
+- **`RateLimitingQueue(Key)`** — a queue shaped after client-go's `workqueue` (`add` / `get` / `done` /
+  `addAfter` / `addRateLimited` / `forget` / `shutDown`), its dedup and re-add-while-processing order
+  checked against client-go; the caller passes the time.
 - **`RollbackTimer`** — arm / confirm / overdue, for the change that can sever
   its own control path. Apply, start a timer, and roll back automatically
   unless someone confirms in time (Juniper `commit confirmed` semantics).
@@ -46,7 +49,7 @@ because the module's outcome semantics and queue behaviour are modelled on them
 behaviour only, no source copied). The rollback timer follows the documented
 confirm-or-revert behaviour of Juniper `commit confirmed` and Cisco IOS-XE
 `configure replace ... commit timeout` — vendor documentation of a configuration
-workflow, not anyone's code.
+workflow, not anyone's code. The only committed data is the probe program in `tools/workqueue-probe` (our own test data and tooling, written by us: it calls client-go's public workqueue API as a black-box oracle and prints the orders the tests expect; no client-go source or test is copied).
 
 ## Use
 

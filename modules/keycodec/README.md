@@ -9,7 +9,8 @@ own copy.
 Algorithms: EC on P-256, P-384, P-521 and secp256k1; Ed25519, Ed448, X25519,
 X448 (RFC 8410); RSA and RSASSA-PSS; ML-DSA-44/65/87 (RFC 9881) and
 ML-KEM-512/768/1024 (RFC 9935) in all three private-key forms (`seed`,
-`expandedKey`, `both`).
+`expandedKey`, `both`); all twelve SLH-DSA parameter sets (RFC 9909: raw `4n`-byte private
+key, `2n`-byte public key).
 
 **Type-agnostic.** A parsed key is its algorithm plus slices of your buffer:
 the EC scalar, the Ed/X key, the PKCS#1 DER, the ML seed and expanded key, and

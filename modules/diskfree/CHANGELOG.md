@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **ADDED:** `statfs.fstatfs(fd)` (and `diskfree.fstatfs`): `statfs` by open file descriptor, the same `Usage` as `query`; `StatfsError.BadFileDescriptor` (`EBADF`, `fstatfs` only). `query` and `fstatfs` now share one syscall path (`run`). Delta mutation: not yet run.
+
 
 - **2026-11-19** — **ADDED:** `lookup.Index` and `lookup.containingIndexed`: `containing` over mountinfo entries through a parent-id index built once, so a hostile saved table with a parent cycle costs O(n log n) instead of O(n^2) per lookup; `table.collectWith` with `Options.tree` uses one index for all candidates (previously up to `max_mounts` quadratic walks). Same answers as `containing` on every table; `containing` is unchanged. Delta mutation 16/17 killed, 1 equivalent (cost-only).
 

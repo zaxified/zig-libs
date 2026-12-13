@@ -133,6 +133,11 @@ pub fn decodeBase64(comptime n: usize, text: []const u8) ?[n]u8 {
     if (text.len == bare) {
         std.base64.standard_no_pad.Decoder.decode(&out, text) catch return null;
     } else if (text.len == padded) {
+        // The length does not say how many of the last characters are padding:
+        // without any, the text decodes to more than `n` bytes, past `out`;
+        // with one too many, to fewer, and the last byte of `out` stays
+        // undefined.
+        if ((codecs.Decoder.calcSizeForSlice(text) catch return null) != n) return null;
         codecs.Decoder.decode(&out, text) catch return null;
     } else return null;
     return out;
@@ -281,6 +286,27 @@ test "base64: both paddings in, unpadded out, no spare bits" {
     for ([_][]const u8{ "Zm9vYg=", "Zm9vYh", "Zm9vYh==", "Zm9vY-", "Zm9v", "Zm9vYmE", "" }) |bad| {
         try testing.expect(decodeBase64(4, bad) == null);
     }
+}
+
+test "base64: a text of the padded length that decodes to another size" {
+    // More bytes than asked for, which were written past the output.
+    try testing.expect(decodeBase64(4, "Zm9vYmFy") == null);
+    try testing.expect(decodeBase64(32, &@as([44]u8, @splat('A'))) == null); // a key
+    try testing.expect(decodeBase64(64, &@as([88]u8, @splat('A'))) == null); // a signature
+    try testing.expect(decodeBase64(64, &(@as([87]u8, @splat('A')) ++ "=".*)) == null);
+    // Fewer, which left the last byte undefined.
+    try testing.expect(decodeBase64(2, "QQ==") == null);
+    try testing.expect(decodeBase64(32, &(@as([42]u8, @splat('A')) ++ "==".*)) == null);
+    // The right ones.
+    try testing.expect(decodeBase64(32, &(@as([43]u8, @splat('A')) ++ "=".*)) != null);
+    try testing.expect(decodeBase64(64, &(@as([86]u8, @splat('A')) ++ "==".*)) != null);
+}
+
+test "a key or a signature of the padded length without padding is refused" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const object = try canonical.parse(arena.allocator(), "{\"signatures\":{\"d\":{\"ed25519:1\":\"" ++ &@as([88]u8, @splat('A')) ++ "\"}}}", .{});
+    try testing.expectError(error.MalformedSignature, signatureBy(object, "d", "ed25519:1"));
 }
 
 test "sign and verify under allocation failure" {

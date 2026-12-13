@@ -9034,3 +9034,139 @@ fn hasNexthop(list: []const Nexthop, id: u32) bool {
     for (list) |n| if (n.id == id) return true;
     return false;
 }
+
+test "link kinds: every member of the IPv6 tunnels, vti, xfrm, bareudp and netkit builds and reads back" {
+    const gpa = testing.allocator;
+    const a6: [16]u8 = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const b6: [16]u8 = .{ 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 };
+    const f = (Create{}).flags();
+
+    // Values are those of the iproute2 / kernel attributes (linux/if_tunnel.h,
+    // linux/if_link.h); flowinfo is tclass << 20 | flow label.
+    const g = try linkRoundTrip(.{ .name = "g6", .kind = "ip6gretap", .parent = 9, .kind_data = .{ .ip6gre = .{
+        .local = &a6,
+        .remote = &b6,
+        .ttl = 11,
+        .encap_limit = 12,
+        .tclass = 0xA5,
+        .flowlabel = 0x54321,
+        .ikey = 0x01020304,
+        .okey = 0x0a0b0c0d,
+        .flags = 0x44,
+        .fwmark = 0xdeadbeef,
+    } } });
+    const gi = g.info.ip6gre;
+    try testing.expectEqual(@as(u32, 0), g.parent);
+    try testing.expectEqual(@as(u32, 9), gi.link);
+    try testing.expectEqualSlices(u8, &a6, gi.local.bytes());
+    try testing.expectEqualSlices(u8, &b6, gi.remote.bytes());
+    try testing.expectEqual(@as(u8, 11), gi.ttl);
+    try testing.expectEqual(@as(u8, 12), gi.encap_limit);
+    try testing.expectEqual(@as(u8, 0xA5), gi.tclass);
+    try testing.expectEqual(@as(u20, 0x54321), gi.flowlabel);
+    try testing.expectEqual(@as(u32, 0x01020304), gi.ikey);
+    try testing.expectEqual(@as(u32, 0x0a0b0c0d), gi.okey);
+    try testing.expectEqual(@as(u16, 0x2000), gi.iflags);
+    try testing.expectEqual(@as(u16, 0x2000), gi.oflags);
+    try testing.expectEqual(@as(u32, 0x44), gi.flags);
+    try testing.expectEqual(@as(u32, 0xdeadbeef), gi.fwmark);
+    // No key given: no GRE_KEY flag.
+    const g0 = try linkRoundTrip(.{ .name = "g6", .kind = "ip6gre", .kind_data = .{ .ip6gre = .{ .ttl = 1 } } });
+    try testing.expectEqual(@as(u16, 0), g0.info.ip6gre.iflags);
+    try testing.expectEqual(@as(u16, 0), g0.info.ip6gre.oflags);
+
+    const t = try linkRoundTrip(.{ .name = "t6", .kind = "ip6tnl", .parent = 8, .kind_data = .{ .ip6tnl = .{
+        .proto = .mplsip6,
+        .local = &a6,
+        .remote = &b6,
+        .ttl = 13,
+        .encap_limit = 14,
+        .tclass = 0x5A,
+        .flowlabel = 0x0abcd,
+        .flags = 0x42,
+        .fwmark = 0x01020304,
+    } } });
+    const ti = t.info.ip6tnl;
+    try testing.expectEqual(@as(u32, 0), t.parent);
+    try testing.expectEqual(@as(u32, 8), ti.link);
+    try testing.expectEqual(@as(u8, 137), ti.proto);
+    try testing.expectEqualSlices(u8, &a6, ti.local.bytes());
+    try testing.expectEqualSlices(u8, &b6, ti.remote.bytes());
+    try testing.expectEqual(@as(u8, 13), ti.ttl);
+    try testing.expectEqual(@as(u8, 14), ti.encap_limit);
+    try testing.expectEqual(@as(u8, 0x5A), ti.tclass);
+    try testing.expectEqual(@as(u20, 0x0abcd), ti.flowlabel);
+    try testing.expectEqual(@as(u32, 0x42), ti.flags);
+    try testing.expectEqual(@as(u32, 0x01020304), ti.fwmark);
+
+    // A 4-byte address is no IPv6 address, on either side.
+    const a4: []const u8 = &.{ 10, 0, 0, 1 };
+    try testing.expectError(error.InvalidAddressLength, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "ip6gre", .kind_data = .{ .ip6gre = .{ .local = a4 } } }));
+    try testing.expectError(error.InvalidAddressLength, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "ip6gre", .kind_data = .{ .ip6gre = .{ .remote = a4 } } }));
+    try testing.expectError(error.InvalidAddressLength, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "ip6tnl", .kind_data = .{ .ip6tnl = .{ .local = a4 } } }));
+    try testing.expectError(error.InvalidAddressLength, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "ip6tnl", .kind_data = .{ .ip6tnl = .{ .remote = a4 } } }));
+    // Only a flow label, or only a traffic class, still sets the one word.
+    const fl = try linkRoundTrip(.{ .name = "t6", .kind = "ip6tnl", .kind_data = .{ .ip6tnl = .{ .flowlabel = 0x12345 } } });
+    try testing.expectEqual(@as(u20, 0x12345), fl.info.ip6tnl.flowlabel);
+    try testing.expectEqual(@as(u8, 0), fl.info.ip6tnl.tclass);
+    const tc = try linkRoundTrip(.{ .name = "t6", .kind = "ip6tnl", .kind_data = .{ .ip6tnl = .{ .tclass = 0x7f } } });
+    try testing.expectEqual(@as(u8, 0x7f), tc.info.ip6tnl.tclass);
+    try testing.expectEqual(@as(u20, 0), tc.info.ip6tnl.flowlabel);
+
+    const v = try linkRoundTrip(.{ .name = "v4", .kind = "vti", .parent = 7, .kind_data = .{ .vti = .{
+        .local = a4,
+        .remote = &.{ 10, 0, 0, 2 },
+        .ikey = 0x11223344,
+        .okey = 0x55667788,
+        .fwmark = 0x99aabbcc,
+    } } });
+    const vi = v.info.vti;
+    try testing.expectEqual(@as(u32, 0), v.parent);
+    try testing.expectEqual(@as(u32, 7), vi.link);
+    try testing.expectEqualSlices(u8, a4, vi.local.bytes());
+    try testing.expectEqualSlices(u8, &.{ 10, 0, 0, 2 }, vi.remote.bytes());
+    try testing.expectEqual(@as(u32, 0x11223344), vi.ikey);
+    try testing.expectEqual(@as(u32, 0x55667788), vi.okey);
+    try testing.expectEqual(@as(u32, 0x99aabbcc), vi.fwmark);
+    const v6 = try linkRoundTrip(.{ .name = "v6", .kind = "vti6", .kind_data = .{ .vti = .{ .local = &a6, .remote = &b6 } } });
+    try testing.expectEqualSlices(u8, &a6, v6.info.vti.local.bytes());
+    try testing.expectEqualSlices(u8, &b6, v6.info.vti.remote.bytes());
+
+    const x = try linkRoundTrip(.{ .name = "x0", .kind = "xfrm", .parent = 6, .kind_data = .{ .xfrm = .{ .if_id = 0x01020304 } } });
+    try testing.expectEqual(@as(u32, 0x01020304), x.info.xfrm.if_id);
+    try testing.expectEqual(@as(u32, 6), x.info.xfrm.link);
+
+    // bareudp and netkit keep their lower device as the top-level IFLA_LINK.
+    const b = try linkRoundTrip(.{ .name = "b0", .kind = "bareudp", .parent = 3, .kind_data = .{ .bareudp = .{ .port = 6635, .ethertype = 0x8847, .srcport_min = 1000, .multiproto = true } } });
+    try testing.expectEqual(@as(u32, 3), b.parent);
+    try testing.expectEqual(@as(u16, 6635), b.info.bareudp.port);
+    try testing.expectEqual(@as(u16, 0x8847), b.info.bareudp.ethertype);
+    try testing.expectEqual(@as(u16, 1000), b.info.bareudp.srcport_min);
+    try testing.expect(b.info.bareudp.multiproto);
+    const b1 = try linkRoundTrip(.{ .name = "b0", .kind = "bareudp", .kind_data = .{ .bareudp = .{ .port = 1, .ethertype = 2 } } });
+    try testing.expect(!b1.info.bareudp.multiproto);
+    try testing.expectError(error.InvalidKindData, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "bareudp", .kind_data = .{ .bareudp = .{ .port = 0, .ethertype = 2 } } }));
+    try testing.expectError(error.InvalidKindData, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "bareudp", .kind_data = .{ .bareudp = .{ .port = 2, .ethertype = 0 } } }));
+
+    const n = try linkRoundTrip(.{ .name = "n0", .kind = "netkit", .parent = 3, .kind_data = .{ .netkit = .{
+        .peer = "123456789012345",
+        .mode = .l3,
+        .policy = .blackhole,
+        .peer_policy = .blackhole,
+        .scrub = .default,
+        .peer_scrub = .default,
+        .headroom = 0x0102,
+        .tailroom = 0x0304,
+    } } });
+    const ni = n.info.netkit;
+    try testing.expectEqual(@as(u32, 3), n.parent);
+    try testing.expectEqual(@as(u32, 1), ni.mode);
+    try testing.expectEqual(@as(u32, 2), ni.policy);
+    try testing.expectEqual(@as(u32, 2), ni.peer_policy);
+    try testing.expectEqual(@as(u32, 1), ni.scrub);
+    try testing.expectEqual(@as(u32, 1), ni.peer_scrub);
+    try testing.expectEqual(@as(u16, 0x0102), ni.headroom);
+    try testing.expectEqual(@as(u16, 0x0304), ni.tailroom);
+    try testing.expectError(error.InvalidName, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "netkit", .kind_data = .{ .netkit = .{ .peer = "1234567890123456" } } }));
+    try testing.expectError(error.InvalidName, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "netkit", .kind_data = .{ .netkit = .{ .peer = "" } } }));
+}

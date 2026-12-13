@@ -1637,7 +1637,7 @@ pglogrepl and Npgsql's replication API) — and query-level tracing (`trace.Even
   example the connection-option defaults), never from PostgreSQL's source files. *Never.*
 - **A built-in Kerberos V5 / GSSAPI implementation.** GSS authentication and `gssencmode` go
   through the caller's provider (`Config.gss`), so a consumer that needs Kerberos brings its own
-  implementation and dependency. *Not now:* only when a consumer needs a built-in one.
+  implementation and dependency. *Not done:* libpq calls the system GSS library and pgx takes a caller-supplied interface, as `Config.gss` does here.
 - **SSPI** as a built-in: a Windows OS API. The provider covers it.
 - **OpenSSL handle access** (`PQgetssl`, `PQsslStruct`, `PQinitOpenSSL`): there is no OpenSSL. The
   TLS session view of `tlsclient` takes its place. *Never.*
@@ -1654,7 +1654,7 @@ pglogrepl and Npgsql's replication API) — and query-level tracing (`trace.Even
   the PGresult whole, single-row and chunked modes included), and neither has pgx, rust-postgres,
   sqlx, psycopg or asyncpg. A value is bounded by the message limit (`Config.max_message_len`);
   bulk data has two streaming paths already, `copyOut` (a `std.Io.Reader`) and large objects
-  (`largeobject`, read in pieces). *Not now:* only when a consumer needs it.
+  (`largeobject`, read in pieces). *Not done.*
 - **Queries checked against a database at compile time** (sqlx's `query!`): a build that needs a
   live server (or a cached description of one), a tool beside the client rather than part of it.
   Here a `Statement` describes its parameters and columns at run time, and `pgtypes.bindFor`

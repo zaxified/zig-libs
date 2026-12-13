@@ -65,6 +65,9 @@
 //!   works alone and combined (`vlan and ip`, `vlan 5 and tcp port 80`) and
 //!   is kernel-only: `run` drops negative-offset loads, `runLive` answers them
 //!   from the `Frame.vlan_tci` metadata (see `usesAncillary`).
+//! * The LLC, OSI and legacy Ethernet words (Ethernet only): `llc [type]`, `stp`, `netbeui`, `iso [proto N]`,
+//!   `clnp esis isis`, `l1 l2 iih lsp snp csnp psnp`, `ipx atalk aarp`, `decnet lat moprc mopdl sca`; `fddi` and `tr`
+//!   are spellings of `ether`. `ether proto N` up to 1500 is an LLC SAP test, as in libpcap (see the SPEC).
 //! * `Options.link`: `.ethernet` (default), `.linux_sll` (a `tcpdump -i any`
 //!   savefile: offsets +2), `.linux_sll2` (cooked v2, +6, the protocol field
 //!   first: what tcpdump 4.99 captures `-i any` as), `.raw` (no link header:
@@ -1214,8 +1217,22 @@ const NamedValue = struct { []const u8, u32 };
 /// (packet metadata) in the kernel, not a byte of the frame.
 pub const ancillary_base: u32 = 0xfffff000;
 
+const osi_proto_names = [_]NamedValue{ .{ "clnp", 0x81 }, .{ "esis", 0x82 }, .{ "isis", 0x83 } };
+
+/// The keywords `legacy` builds (pcap-filter(7): protocols that need no argument).
+fn legacyWord(w: []const u8) bool {
+    const words = [_][]const u8{ "stp", "netbeui", "iso", "clnp", "esis", "isis", "l1", "l2", "iih", "lsp", "snp", "csnp", "psnp", "ipx", "atalk", "aarp", "decnet", "lat", "moprc", "mopdl", "sca" };
+    for (words) |x| if (eql(x, w)) return true;
+    return false;
+}
+
 fn etherProtoName(w: []const u8) ?u16 {
-    const table = [_]NamedValue{ .{ "ip", 0x0800 }, .{ "ip6", 0x86dd }, .{ "arp", 0x0806 }, .{ "rarp", 0x8035 }, .{ "lldp", 0x88cc } };
+    const table = [_]NamedValue{
+        .{ "ip", 0x0800 },    .{ "ip6", 0x86dd },    .{ "arp", 0x0806 },   .{ "rarp", 0x8035 }, .{ "lldp", 0x88cc },
+        .{ "stp", 0x42 },     .{ "iso", 0xfe },      .{ "netbeui", 0xf0 }, .{ "ipx", 0xe0 },    .{ "atalk", 0x809b },
+        .{ "aarp", 0x80f3 },  .{ "decnet", 0x6003 }, .{ "lat", 0x6004 },   .{ "sca", 0x6007 },  .{ "moprc", 0x6002 },
+        .{ "mopdl", 0x6001 },
+    };
     return if (named(&table, w)) |v| @intCast(v) else null;
 }
 
@@ -1405,7 +1422,10 @@ const Parser = struct {
 
     fn primitive(p: *Parser, first: []const u8) CompileError!*const Node {
         if (std.mem.findScalar(u8, first, '[')) |_| return p.offsetExpr(first);
-        if (eql(first, "ether")) {
+        if (legacyWord(first)) return p.legacy(first);
+        if (eql(first, "llc")) return p.llc();
+        // `fddi` and `tr` are `ether` on every link type here: libpcap reads the three alike on Ethernet.
+        if (eql(first, "ether") or eql(first, "fddi") or eql(first, "tr")) {
             const what = try p.expectWord();
             if (eql(what, "proto")) {
                 const w = try p.expectWord();
@@ -1415,6 +1435,10 @@ const Parser = struct {
             if (eql(what, "broadcast")) return p.etherAddr(.dst, @splat(0xff));
             if (eql(what, "multicast")) return p.multicast();
             const dir: Dir = if (eql(what, "src")) .src else if (eql(what, "dst")) .dst else if (eql(what, "host")) .either else return error.UnsupportedExpression;
+            // `ether src host MAC`: the `host` after the direction is optional, as in libpcap.
+            if (dir != .either) if (try p.lex.peek()) |nxt| if (eql(nxt, "host")) {
+                _ = try p.lex.next();
+            };
             const mac = root.parseHwaddr(try p.expectWord()) orelse return error.Syntax;
             return p.etherAddr(dir, mac);
         }
@@ -1824,7 +1848,115 @@ const Parser = struct {
         return p.relation(.{ .size = size, .off = 14 + off, .ind = true, .k = 0 }, cond);
     }
 
+    /// What may follow a keyword that takes no argument: nothing, a connective or a closing
+    /// parenthesis. libpcap refuses `stp ip` (syntax) and `ipx host 5` ("not implemented") alike.
+    fn bare(p: *Parser) CompileError!void {
+        const nxt = (try p.lex.peek()) orelse return;
+        if (eql(nxt, "and") or eql(nxt, "or") or eql(nxt, "&&") or eql(nxt, "||") or eql(nxt, ")")) return;
+        return error.UnsupportedExpression;
+    }
+
+    /// The protocol words that need no argument. Those of the OSI family are 802.3 frames with the
+    /// OSI LLC header (DSAP and SSAP 0xFE) and the NLPID at 17; the rest are `ether proto` under a
+    /// name (`etherType` knows how libpcap reads each). Over `mpls`, `pppoes` and `geneve` the
+    /// OSI words are another program in libpcap (or none), so they are refused.
+    fn legacy(p: *Parser, name: []const u8) CompileError!*const Node {
+        const isis_types = [_]struct { []const u8, []const u8 }{
+            .{ "l1", &.{ 0x1a, 0x18, 0x12, 0x0f, 0x11 } },
+            .{ "l2", &.{ 0x1b, 0x19, 0x14, 0x10, 0x11 } },
+            .{ "iih", &.{ 0x11, 0x0f, 0x10 } },
+            .{ "lsp", &.{ 0x12, 0x14 } },
+            .{ "snp", &.{ 0x1b, 0x1a, 0x18, 0x19 } },
+            .{ "csnp", &.{ 0x18, 0x19 } },
+            .{ "psnp", &.{ 0x1a, 0x1b } },
+        };
+        if (eql(name, "iso")) {
+            const iso = try p.etherType(0xfe);
+            const nxt = (try p.lex.peek()) orelse return iso;
+            if (!eql(nxt, "proto")) {
+                try p.bare();
+                return iso;
+            }
+            _ = try p.lex.next();
+            const w = try p.expectWord();
+            const n: u32 = if (w.len > 1 and w[0] == '\\') (named(&osi_proto_names, w[1..]) orelse return error.Syntax) else parseNum(u32, w) orelse return error.Syntax;
+            return p.both(.@"and", iso, try p.t(.{ .size = .b, .off = 17, .k = n }));
+        }
+        try p.bare(); // `decnet host 1.5`, `ipx host 5` and the like are not built (or not libpcap's either)
+        if (etherProtoName(name)) |ty| return p.etherType(ty);
+        const iso = try p.etherType(0xfe);
+        if (named(&osi_proto_names, name)) |nlpid| return p.both(.@"and", iso, try p.t(.{ .size = .b, .off = 17, .k = nlpid }));
+        for (isis_types) |e| if (eql(e[0], name)) {
+            var any: ?*const Node = null;
+            for (e[1]) |v| {
+                const leaf = try p.t(.{ .size = .b, .off = 21, .k = v });
+                any = if (any) |a| try p.both(.@"or", a, leaf) else leaf;
+            }
+            return p.both(.@"and", try p.both(.@"and", iso, try p.t(.{ .size = .b, .off = 17, .k = 0x83 })), any.?);
+        };
+        unreachable;
+    }
+
+    /// `ether proto N` for the values libpcap does not read as an EtherType: up to 1500 is an LLC
+    /// SAP (an 802.3 frame, whose length field is at most 1500, with that DSAP; the SAPs of IPX,
+    /// NetBEUI and OSI have their own forms), and AppleTalk and AARP also ride SNAP. Ethernet
+    /// only: on the other links libpcap builds other programs, and over `mpls`, `pppoes` and
+    /// `geneve` too.
+    fn sapType(p: *Parser, ty: u16) CompileError!*const Node {
+        try p.ethernetOnly();
+        if (p.in_mpls or p.in_pppoes or p.geneve) return error.UnsupportedExpression;
+        if (ty == 0x809b or ty == 0x80f3) {
+            // The EtherType, or else a length field and a SNAP header with this protocol (libpcap reads
+            // the word at 18, the last two OUI bytes and the protocol, then the word at 14: DSAP, SSAP,
+            // control and the first OUI byte; a frame too short for the first is dropped before the second).
+            const snap_pid: u32 = if (ty == 0x809b) 0x7809b else 0x80f3;
+            const snap_head: u32 = if (ty == 0x809b) 0xaaaa0308 else 0xaaaa0300;
+            const snap = try p.both(.@"and", try p.t(.{ .size = .w, .off = 18, .k = snap_pid }), try p.t(.{ .size = .w, .off = 14, .k = snap_head }));
+            return p.both(.@"or", try p.t(.{ .size = .h, .off = 12, .ety = true, .k = ty }), try p.both(.@"and", try p.lengthField(), snap));
+        }
+        const len = try p.lengthField();
+        return switch (ty) {
+            0xe0 => blk: { // IPX: the EtherType 0x8137, the SNAP form, raw 802.3 (0xFFFF first) or 802.2 (SAP 0xE0)
+                const snap = try p.both(.@"and", try p.t(.{ .size = .w, .off = 18, .k = 0x8137 }), try p.t(.{ .size = .w, .off = 14, .k = 0xaaaa0300 }));
+                const rest = try p.both(.@"or", snap, try p.both(.@"or", try p.t(.{ .size = .b, .off = 14, .k = 0xe0 }), try p.t(.{ .size = .h, .off = 14, .k = 0xffff })));
+                break :blk try p.both(.@"or", try p.t(.{ .size = .h, .off = 12, .ety = true, .k = 0x8137 }), try p.both(.@"and", len, rest));
+            },
+            0xf0, 0xfe => p.both(.@"and", len, try p.t(.{ .size = .h, .off = 14, .k = @as(u32, ty) * 0x101 })), // NetBEUI, OSI: both SAPs
+            else => p.both(.@"and", len, try p.t(.{ .size = .b, .off = 14, .k = ty })),
+        };
+    }
+
+    /// The type/length field is a length (at most 1500): an 802.3 frame with an LLC header.
+    fn lengthField(p: *Parser) CompileError!*const Node {
+        return p.node(.{ .not = try p.t(.{ .size = .h, .off = 12, .ety = true, .kind = .gt, .k = 0x5dc }) });
+    }
+
+    /// `llc [type]`: an 802.2 frame (a length field, and not the raw 802.3 form of IPX whose first
+    /// two bytes are 0xFFFF), optionally with the kind of its control field.
+    fn llc(p: *Parser) CompileError!*const Node {
+        if (p.opts.link != .ethernet) return error.UnsupportedExpression; // libpcap: "'llc' not supported" off Ethernet
+        if (p.in_mpls or p.in_pppoes or p.geneve) return error.UnsupportedExpression;
+        const base = try p.both(.@"and", try p.lengthField(), try p.node(.{ .not = try p.t(.{ .size = .h, .off = 14, .k = 0xffff }) }));
+        const nxt = (try p.lex.peek()) orelse return base;
+        if (eql(nxt, "and") or eql(nxt, "or") or eql(nxt, "&&") or eql(nxt, "||") or eql(nxt, ")")) return base;
+        _ = try p.lex.next();
+        var lower: [8]u8 = undefined;
+        if (nxt.len > lower.len) return error.UnsupportedExpression;
+        const kind = std.ascii.lowerString(&lower, nxt);
+        // The control field is at 16: bit 0 clear is an information frame, `x1` a supervisory one,
+        // `11` an unnumbered one; the named ones are matched under the mask that drops the poll bit.
+        if (eql(kind, "i")) return p.both(.@"and", base, try p.node(.{ .not = try p.t(.{ .size = .b, .off = 16, .kind = .set, .k = 0x01 }) }));
+        const forms = [_]struct { []const u8, u32, u32 }{
+            .{ "s", 0x03, 0x01 },    .{ "u", 0x03, 0x03 },   .{ "rr", 0x0f, 0x01 },   .{ "rnr", 0x0f, 0x05 }, .{ "rej", 0x0f, 0x09 },
+            .{ "ui", 0xef, 0x03 },   .{ "ua", 0xef, 0x63 },  .{ "disc", 0xef, 0x43 }, .{ "dm", 0xef, 0x0f },  .{ "sabme", 0xef, 0x6f },
+            .{ "test", 0xef, 0xe3 }, .{ "xid", 0xef, 0xaf }, .{ "frmr", 0xef, 0x87 },
+        };
+        for (forms) |f| if (eql(f[0], kind)) return p.both(.@"and", base, try p.t(.{ .size = .b, .off = 16, .mask = f[1], .k = f[2] }));
+        return error.UnsupportedExpression; // libpcap: unknown LLC type name
+    }
+
     fn etherType(p: *Parser, ty: u16) !*const Node {
+        if (ty <= 0x5dc or ty == 0x809b or ty == 0x80f3) return p.sapType(ty);
         if (p.in_mpls) {
             // Over MPLS: the label's bottom-of-stack bit (the byte before the shifted payload) and the IP version nibble.
             const nibble: u32 = switch (ty) {
@@ -1842,6 +1974,7 @@ const Parser = struct {
                 0x86dd => 0x0057,
                 0x8847 => 0x0281,
                 0x8848 => 0x0283,
+                0x6003 => 0x0027, // DECnet
                 else => ty,
             };
             return p.t(.{ .size = .h, .off = 12, .k = ppp });
@@ -1873,13 +2006,19 @@ const Parser = struct {
             // The protocol is the first field of the cooked-v2 header.
             .linux_sll2 => return p.t(.{ .size = .h, .off = 0, .fixed = true, .k = ty }),
             // PPP: the protocol field after the address and control bytes, in place of the EtherType (IPv4 0x0021, IPv6 0x0057, MPLS 0x0281 / 0x0283; ARP and the rest as they are, as libpcap compiles them).
-            .ppp => return p.t(.{ .size = .h, .off = 2, .fixed = true, .k = switch (ty) {
-                0x0800 => 0x0021,
-                0x86dd => 0x0057,
-                0x8847 => 0x0281,
-                0x8848 => 0x0283,
-                else => ty,
-            } }),
+            .ppp => return p.t(.{
+                .size = .h,
+                .off = 2,
+                .fixed = true,
+                .k = switch (ty) {
+                    0x0800 => 0x0021,
+                    0x86dd => 0x0057,
+                    0x8847 => 0x0281,
+                    0x8848 => 0x0283,
+                    0x6003 => 0x0027, // DECnet
+                    else => ty,
+                },
+            }),
             .ethernet, .linux_sll => return p.t(.{ .size = .h, .off = 12, .ety = true, .k = ty }),
         }
     }
@@ -2884,7 +3023,69 @@ test "runLiveMeta answers the kernel's ancillary words from the metadata, and th
     }
     // The live ancillary vlan form around them has no form for them either.
     try testing.expectError(error.UnsupportedExpression, compileOpts(testing.allocator, "vlan and mpls and ip", .{ .vlan_ancillary = true }));
-    for ([_][]const u8{ "ifname x", "rnr 1", "decnet", "lane" }) |e| try testing.expectError(error.UnsupportedExpression, compile(testing.allocator, e));
+    for ([_][]const u8{ "ifname x", "rnr 1", "decnet host 1.5", "lane" }) |e| try testing.expectError(error.UnsupportedExpression, compile(testing.allocator, e));
+}
+
+const llc_oracle = @import("testdata/llc_oracle.zig");
+
+test "compile: the LLC, OSI and legacy Ethernet words select the frames tcpdump selects, and the refusals match" {
+    var got: std.ArrayList(usize) = .empty;
+    defer got.deinit(testing.allocator);
+    const corpus = hex(llc_oracle.corpus);
+    var nonempty: usize = 0;
+    for (llc_oracle.oracle) |o| {
+        const prog = compile(testing.allocator, o[0]) catch |e| {
+            std.debug.print("expression: {s}\n", .{o[0]});
+            return e;
+        };
+        defer testing.allocator.free(prog);
+        try validate(prog);
+        try verdictsOf(prog, &corpus, &got);
+        testing.expectEqualSlices(usize, o[1], got.items) catch |e| {
+            std.debug.print("expression: {s}\n", .{o[0]});
+            return e;
+        };
+        if (got.items.len != 0) nonempty += 1;
+    }
+    // Not vacuous: nearly every row selects something, and the corpus has the truncated frames.
+    try testing.expect(nonempty * 10 > llc_oracle.oracle.len * 9);
+    // What libpcap refuses is an error here too (its syntax errors as `Syntax` or `UnsupportedExpression`).
+    for ([_][]const []const u8{ &llc_oracle.refused, &llc_oracle.syntax }) |list| for (list) |e| {
+        if (compile(testing.allocator, e)) |prog| {
+            testing.allocator.free(prog);
+            std.debug.print("compiled: {s}\n", .{e});
+            return error.TestUnexpectedResult;
+        } else |err| switch (err) {
+            error.Syntax, error.UnsupportedExpression => {},
+            else => return err,
+        }
+    };
+    // What libpcap builds and this compiler does not: DECnet addresses, `llc` over MPLS.
+    for (llc_oracle.not_built) |e| try testing.expectError(error.UnsupportedExpression, compile(testing.allocator, e));
+    // Ethernet only: on the other links libpcap builds other programs (or none), and these are refused.
+    for ([_]Link{ .linux_sll, .linux_sll2, .raw, .ppp, .bsd_null }) |l| {
+        for ([_][]const u8{ "llc", "stp", "ipx", "iso", "l1", "ether proto 0x42", "ether proto \\atalk" }) |e| {
+            try testing.expectError(error.UnsupportedExpression, compileOpts(testing.allocator, e, .{ .link = l }));
+        }
+    }
+    // Over a live vlan (ancillary) program the words load through the run-time shift like every other primitive.
+    const live = try compileOpts(testing.allocator, "vlan and stp", .{ .vlan_ancillary = true });
+    defer testing.allocator.free(live);
+    try validate(live);
+}
+
+test "compile: decnet reads the protocol field of the other links as libpcap does" {
+    // `tcpdump -y PPP -d decnet`: ldh [2]; jeq #0x27. `-y LINUX_SLL`: ldh [14]; jeq #0x6003.
+    // `-y RAW` and `-y NULL`: refused ("expression rejects all packets").
+    const ppp = try compileOpts(testing.allocator, "decnet", .{ .link = .ppp });
+    defer testing.allocator.free(ppp);
+    try testing.expect(run(ppp, "\xff\x03\x00\x27\x01") != 0);
+    try testing.expect(run(ppp, "\xff\x03\x60\x03\x01") == 0);
+    const sll = try compileOpts(testing.allocator, "decnet", .{ .link = .linux_sll });
+    defer testing.allocator.free(sll);
+    try testing.expect(run(sll, "\x00\x00\x00\x01\x00\x06\x00\x11\x22\x33\x44\x55\x00\x00\x60\x03") != 0);
+    try testing.expect(run(sll, "\x00\x00\x00\x01\x00\x06\x00\x11\x22\x33\x44\x55\x00\x00\x08\x00") == 0);
+    for ([_]Link{ .raw, .bsd_null }) |l| try testing.expectError(error.UnsupportedExpression, compileOpts(testing.allocator, "decnet", .{ .link = l }));
 }
 
 const mpls_oracle = @import("testdata/mpls_oracle.zig");
