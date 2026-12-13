@@ -41,6 +41,19 @@ pub const TcpIpAttr = struct {
     pub const physical_link_object: u16 = 4;
     pub const interface_configuration: u16 = 5;
     pub const host_name: u16 = 6;
+    /// Optional, served singly: TTL value and multicast configuration (the
+    /// addresses I/O connections are given), and the encapsulation inactivity
+    /// timeout. The others (7, 10, 11, 12) are only in `Get_Attributes_All`.
+    pub const ttl_value: u16 = 8;
+    pub const mcast_config: u16 = 9;
+    pub const encapsulation_inactivity_timeout: u16 = 13;
+};
+
+/// What attribute 9 (multicast configuration) reports: the pool the adapter
+/// hands I/O multicast groups from (`Config.io_multicast`).
+pub const McastConfig = struct {
+    start: [4]u8 = .{ 239, 192, 1, 0 },
+    count: u16 = 32,
 };
 
 /// Bit of the Status attribute: an interface configuration change waits for a
@@ -76,6 +89,11 @@ pub const TcpIpConfig = struct {
     domain_name: []const u8 = "",
     /// Attribute 6.
     host_name: []const u8 = "",
+    /// Attribute 8, the time to live of multicast packets.
+    ttl_value: u8 = 1,
+    /// Attribute 13, seconds of silence after which a TCP session is closed
+    /// (what the value says; the adapter does not time sessions out).
+    inactivity_timeout_s: u16 = 120,
 };
 
 /// What a successful `Set_Attribute_Single` changed. Starts as "nothing
@@ -142,10 +160,28 @@ pub fn tcpipAttribute(
     cfg: TcpIpConfig,
     st: *const TcpIpState,
     settable: bool,
+    mcast: McastConfig,
     attr: u16,
     buf: []u8,
 ) Error!?usize {
     switch (attr) {
+        TcpIpAttr.ttl_value => {
+            buf[0] = cfg.ttl_value;
+            return 1;
+        },
+        // Allocation control 0 (the default algorithm), a reserved octet,
+        // the number of groups and the first one.
+        TcpIpAttr.mcast_config => {
+            buf[0] = 0;
+            buf[1] = 0;
+            putU16(buf[2..], mcast.count);
+            putU32(buf[4..], std.mem.readInt(u32, &mcast.start, .big));
+            return 8;
+        },
+        TcpIpAttr.encapsulation_inactivity_timeout => {
+            putU16(buf, cfg.inactivity_timeout_s);
+            return 2;
+        },
         TcpIpAttr.status => {
             putU32(buf, cfg.status | if (st.pending) status_config_pending else 0);
             return 4;
@@ -183,14 +219,27 @@ pub fn tcpipAttribute(
     }
 }
 
-/// The attributes a `Get_Attributes_All` returns, in numeric order: the six
-/// Vol 2 marks required (1 to 6). Returns the total length.
-pub fn tcpipAll(cfg: TcpIpConfig, st: *const TcpIpState, settable: bool, buf: []u8) Error!usize {
+/// What a `Get_Attributes_All` returns: attributes 1 to 6, then the layout
+/// OpENer 2.3 answers (measured, row O10 of SPEC.md): attribute 7 (Safety
+/// Network Number, 6 octets), 8, 9, 10 (Select ACD, 1), 11 (Last Conflict
+/// Detected, 35: activity, remote MAC, ARP PDU 28) and 12 (Quick Connect, 1),
+/// then 13. The octets of 7, 10, 11 and 12 are zero: those features are not
+/// implemented (no safety network number, ACD off, no conflict seen, quick
+/// connect off), and a `Get_Attribute_Single` of them is `attribute_not_supported`
+/// as on OpENer. Returns the total length.
+pub fn tcpipAll(cfg: TcpIpConfig, st: *const TcpIpState, settable: bool, mcast: McastConfig, buf: []u8) Error!usize {
     var off: usize = 0;
     var attr: u16 = TcpIpAttr.status;
     while (attr <= TcpIpAttr.host_name) : (attr += 1) {
-        off += (try tcpipAttribute(cfg, st, settable, attr, buf[off..])).?;
+        off += (try tcpipAttribute(cfg, st, settable, mcast, attr, buf[off..])).?;
     }
+    @memset(buf[off..][0..6], 0); // 7
+    off += 6;
+    off += (try tcpipAttribute(cfg, st, settable, mcast, TcpIpAttr.ttl_value, buf[off..])).?;
+    off += (try tcpipAttribute(cfg, st, settable, mcast, TcpIpAttr.mcast_config, buf[off..])).?;
+    @memset(buf[off..][0 .. 1 + 35 + 1], 0); // 10, 11, 12
+    off += 1 + 35 + 1;
+    off += (try tcpipAttribute(cfg, st, settable, mcast, TcpIpAttr.encapsulation_inactivity_timeout, buf[off..])).?;
     return off;
 }
 
@@ -323,6 +372,54 @@ pub const EthLinkAttr = struct {
     pub const interface_speed: u16 = 1;
     pub const interface_flags: u16 = 2;
     pub const physical_address: u16 = 3;
+    /// Served only with `EthLinkConfig.extended`.
+    pub const interface_counters: u16 = 4;
+    pub const media_counters: u16 = 5;
+    pub const interface_control: u16 = 6;
+    pub const interface_type: u16 = 7;
+    pub const interface_state: u16 = 8;
+    pub const admin_state: u16 = 9;
+    pub const interface_label: u16 = 10;
+    pub const interface_capability: u16 = 11;
+};
+
+/// One speed/duplex pair of the interface capability (attribute 11).
+pub const SpeedDuplex = struct {
+    /// Mbit/s.
+    speed: u16,
+    /// 0 half, 1 full.
+    duplex: u8,
+};
+
+/// The optional attributes 4 to 11 of the Ethernet Link object. **All values
+/// are the caller's**: the adapter has no counters of its own, and with this
+/// field absent (the default) attributes 4 to 11 are `attribute_not_supported`
+/// and `Get_Attributes_All` stops at 3. Present, `Get_Attributes_All` returns
+/// 1 to 11 in order (the layout OpENer 2.3 answers, SPEC row O12).
+pub const EthLinkExtended = struct {
+    /// Attribute 4: In_Octets, In_Ucast_Packets, In_NUcast_Packets,
+    /// In_Discards, In_Errors, In_Unknown_Protos, Out_Octets,
+    /// Out_Ucast_Packets, Out_NUcast_Packets, Out_Discards, Out_Errors.
+    interface_counters: [11]u32,
+    /// Attribute 5: Alignment_Errors, FCS_Errors, Single_Collisions,
+    /// Multiple_Collisions, SQE_Test_Errors, Deferred_Transmissions,
+    /// Late_Collisions, Excessive_Collisions, MAC_Transmit_Errors,
+    /// Carrier_Sense_Errors, Frame_Too_Long, MAC_Receive_Errors.
+    media_counters: [12]u32,
+    /// Attribute 6: control bits (bit 0 autonegotiate, bit 1 forced duplex)
+    /// and the forced speed in Mbit/s.
+    control_bits: u16 = 0,
+    forced_speed: u16 = 0,
+    /// Attributes 7, 8, 9: interface type, interface state, admin state
+    /// (0 = unknown / unknown / unknown).
+    interface_type: u8 = 0,
+    interface_state: u8 = 0,
+    admin_state: u8 = 0,
+    /// Attribute 10, at most 64 octets.
+    label: []const u8 = "",
+    /// Attribute 11: capability bits and the speed/duplex pairs (at most 8).
+    capability_bits: u32 = 0,
+    speed_duplex: []const SpeedDuplex = &.{},
 };
 
 /// What the Ethernet Link object (instance 1) reports: the three attributes
@@ -340,6 +437,8 @@ pub const EthLinkConfig = struct {
     /// Attribute 3, six octets in transmission order. The default is a
     /// locally administered address, a placeholder to be set.
     physical_address: [6]u8 = .{ 0x02, 0x00, 0x00, 0x00, 0x00, 0x01 },
+    /// Attributes 4 to 11, from the caller. `null`: not served.
+    extended: ?EthLinkExtended = null,
 };
 
 /// Writes attribute `attr` of the Ethernet Link object into `buf` and returns
@@ -358,15 +457,68 @@ pub fn ethLinkAttribute(cfg: EthLinkConfig, attr: u16, buf: []u8) ?usize {
             @memcpy(buf[0..6], &cfg.physical_address);
             return 6;
         },
+        else => {},
+    }
+    const x = cfg.extended orelse return null;
+    switch (attr) {
+        EthLinkAttr.interface_counters => {
+            for (x.interface_counters, 0..) |v, i| putU32(buf[4 * i ..], v);
+            return 44;
+        },
+        EthLinkAttr.media_counters => {
+            for (x.media_counters, 0..) |v, i| putU32(buf[4 * i ..], v);
+            return 48;
+        },
+        EthLinkAttr.interface_control => {
+            putU16(buf, x.control_bits);
+            putU16(buf[2..], x.forced_speed);
+            return 4;
+        },
+        EthLinkAttr.interface_type => {
+            buf[0] = x.interface_type;
+            return 1;
+        },
+        EthLinkAttr.interface_state => {
+            buf[0] = x.interface_state;
+            return 1;
+        },
+        EthLinkAttr.admin_state => {
+            buf[0] = x.admin_state;
+            return 1;
+        },
+        EthLinkAttr.interface_label => {
+            const n = @min(x.label.len, max_eth_label);
+            buf[0] = @intCast(n);
+            @memcpy(buf[1..][0..n], x.label[0..n]);
+            return 1 + n;
+        },
+        EthLinkAttr.interface_capability => {
+            putU32(buf, x.capability_bits);
+            const n = @min(x.speed_duplex.len, max_speed_duplex);
+            buf[4] = @intCast(n);
+            for (x.speed_duplex[0..n], 0..) |sd, i| {
+                putU16(buf[5 + 3 * i ..], sd.speed);
+                buf[7 + 3 * i] = sd.duplex;
+            }
+            return 5 + 3 * n;
+        },
         else => return null,
     }
 }
 
-/// `Get_Attributes_All`: attributes 1 to 3 in order.
+/// Longest interface label and most speed/duplex pairs served; a buffer of
+/// `eth_link_buffer` octets holds any attribute and `Get_Attributes_All`.
+pub const max_eth_label: usize = 64;
+pub const max_speed_duplex: usize = 8;
+pub const eth_link_buffer: usize = 14 + 44 + 48 + 4 + 3 + (1 + max_eth_label) + (5 + 3 * max_speed_duplex);
+
+/// `Get_Attributes_All`: attributes 1 to 3 in order, and 4 to 11 when the
+/// caller supplied `extended`.
 pub fn ethLinkAll(cfg: EthLinkConfig, buf: []u8) usize {
     var off: usize = 0;
     var attr: u16 = EthLinkAttr.interface_speed;
-    while (attr <= EthLinkAttr.physical_address) : (attr += 1) {
+    const last: u16 = if (cfg.extended != null) EthLinkAttr.interface_capability else EthLinkAttr.physical_address;
+    while (attr <= last) : (attr += 1) {
         off += ethLinkAttribute(cfg, attr, buf[off..]).?;
     }
     return off;
@@ -706,11 +858,11 @@ test "tcpip attributes: encodings of the six required ones" {
     };
     const st: TcpIpState = .{};
     var b: [256]u8 = undefined;
-    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, false, 1, &b)).?]);
-    try testing.expectEqualSlices(u8, &.{ 4, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, false, 2, &b)).?]);
-    try testing.expectEqualSlices(u8, &.{ 0x14, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, true, 2, &b)).?]);
-    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, false, 3, &b)).?]);
-    try testing.expectEqualSlices(u8, &.{ 2, 0, 0x20, 0xF6, 0x24, 1 }, b[0..(try tcpipAttribute(cfg, &st, false, 4, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, false, .{}, 1, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 4, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, false, .{}, 2, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 0x14, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, true, .{}, 2, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, false, .{}, 3, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0x20, 0xF6, 0x24, 1 }, b[0..(try tcpipAttribute(cfg, &st, false, .{}, 4, &b)).?]);
     try testing.expectEqualSlices(u8, &.{
         10, 1, 0xA8, 0xC0, // ip
         0, 255, 255, 255, // mask... little-endian of 0xFFFFFF00
@@ -719,40 +871,96 @@ test "tcpip attributes: encodings of the six required ones" {
         4, 4, 8,   8, // ns 2
         3, 0, 'l', 'a',
         'n', 0, // odd length: padded
-    }, b[0..(try tcpipAttribute(cfg, &st, false, 5, &b)).?]);
-    try testing.expectEqualSlices(u8, &.{ 5, 0, 'p', 'l', 'c', '0', '1', 0 }, b[0..(try tcpipAttribute(cfg, &st, false, 6, &b)).?]);
-    try testing.expectEqual(@as(?usize, null), try tcpipAttribute(cfg, &st, false, 7, &b));
-    try testing.expectEqual(@as(?usize, null), try tcpipAttribute(cfg, &st, false, 0, &b));
+    }, b[0..(try tcpipAttribute(cfg, &st, false, .{}, 5, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 5, 0, 'p', 'l', 'c', '0', '1', 0 }, b[0..(try tcpipAttribute(cfg, &st, false, .{}, 6, &b)).?]);
+    try testing.expectEqual(@as(?usize, null), try tcpipAttribute(cfg, &st, false, .{}, 7, &b));
+    try testing.expectEqual(@as(?usize, null), try tcpipAttribute(cfg, &st, false, .{}, 0, &b));
     // no physical link: empty path
     var nolink = cfg;
     nolink.physical_link_instance = 0;
-    try testing.expectEqualSlices(u8, &.{ 0, 0 }, b[0..(try tcpipAttribute(nolink, &st, false, 4, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, b[0..(try tcpipAttribute(nolink, &st, false, .{}, 4, &b)).?]);
     // even-length strings carry no pad
     var even = cfg;
     even.host_name = "ab";
-    try testing.expectEqualSlices(u8, &.{ 2, 0, 'a', 'b' }, b[0..(try tcpipAttribute(even, &st, false, 6, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 'a', 'b' }, b[0..(try tcpipAttribute(even, &st, false, .{}, 6, &b)).?]);
     // over-long strings are refused rather than truncated
     var long = cfg;
     const a65: [65]u8 = @splat('a');
     long.host_name = &a65;
-    try testing.expectError(error.TooLong, tcpipAttribute(long, &st, false, 6, &b));
+    try testing.expectError(error.TooLong, tcpipAttribute(long, &st, false, .{}, 6, &b));
     long.host_name = a65[0..64];
-    try testing.expectEqual(@as(?usize, 66), try tcpipAttribute(long, &st, false, 6, &b));
+    try testing.expectEqual(@as(?usize, 66), try tcpipAttribute(long, &st, false, .{}, 6, &b));
     long.domain_name = a65[0..49];
-    try testing.expectError(error.TooLong, tcpipAttribute(long, &st, false, 5, &b));
+    try testing.expectError(error.TooLong, tcpipAttribute(long, &st, false, .{}, 5, &b));
     long.domain_name = a65[0..48];
-    try testing.expectEqual(@as(?usize, 20 + 2 + 48), try tcpipAttribute(long, &st, false, 5, &b));
+    try testing.expectEqual(@as(?usize, 20 + 2 + 48), try tcpipAttribute(long, &st, false, .{}, 5, &b));
 }
 
-test "tcpipAll concatenates attributes 1 to 6" {
-    const cfg: TcpIpConfig = .{ .host_name = "h" };
+test "tcpipAll: attributes 1 to 13 in the layout OpENer answers" {
+    const cfg: TcpIpConfig = .{ .host_name = "h", .ttl_value = 4, .inactivity_timeout_s = 0x0102 };
     const st: TcpIpState = .{};
     var b: [256]u8 = undefined;
-    const n = try tcpipAll(cfg, &st, false, &b);
-    // 4+4+4 + (2+4) + (20+2) + (2+1+1)
-    try testing.expectEqual(@as(usize, 12 + 6 + 22 + 4), n);
+    const mc: McastConfig = .{ .start = .{ 239, 192, 1, 32 }, .count = 1 };
+    const n = try tcpipAll(cfg, &st, false, mc, &b);
+    // 1..6: 12 + 6 + 22 + 4; 7: 6; 8: 1; 9: 8; 10..12: 37; 13: 2
+    try testing.expectEqual(@as(usize, 44 + 6 + 1 + 8 + 37 + 2), n);
     try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, b[0..12]);
-    try testing.expectEqualSlices(u8, &.{ 1, 0, 'h', 0 }, b[n - 4 .. n]);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 'h', 0 }, b[40..44]);
+    try testing.expectEqualSlices(u8, &@as([6]u8, @splat(0)), b[44..50]);
+    try testing.expectEqual(@as(u8, 4), b[50]);
+    // allocation control, reserved, number (LE), start address (LE of the big-endian number)
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 1, 0, 32, 1, 192, 239 }, b[51..59]);
+    try testing.expectEqualSlices(u8, &@as([37]u8, @splat(0)), b[59..96]);
+    try testing.expectEqualSlices(u8, &.{ 0x02, 0x01 }, b[96..98]);
+}
+
+test "tcpip attributes 8, 9 and 13 singly; 7, 10, 11, 12 stay unsupported" {
+    const cfg: TcpIpConfig = .{};
+    const st: TcpIpState = .{};
+    var b: [64]u8 = undefined;
+    const mc: McastConfig = .{ .start = .{ 239, 1, 2, 3 }, .count = 9 };
+    try testing.expectEqualSlices(u8, &.{1}, b[0..(try tcpipAttribute(cfg, &st, false, mc, 8, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 9, 0, 3, 2, 1, 239 }, b[0..(try tcpipAttribute(cfg, &st, false, mc, 9, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 120, 0 }, b[0..(try tcpipAttribute(cfg, &st, false, mc, 13, &b)).?]);
+    for ([_]u16{ 7, 10, 11, 12, 14 }) |a| {
+        try testing.expectEqual(@as(?usize, null), try tcpipAttribute(cfg, &st, false, mc, a, &b));
+    }
+}
+
+test "ethernet link extended: absent means 4..11 unsupported, present serves them in order" {
+    var b: [eth_link_buffer]u8 = undefined;
+    var cfg: EthLinkConfig = .{};
+    for (4..12) |a| try testing.expectEqual(@as(?usize, null), ethLinkAttribute(cfg, @intCast(a), &b));
+    try testing.expectEqual(@as(usize, 14), ethLinkAll(cfg, &b));
+
+    var ic: [11]u32 = undefined;
+    for (&ic, 0..) |*v, i| v.* = @intCast(i + 1);
+    var mcn: [12]u32 = @splat(0);
+    mcn[11] = 0x01020304;
+    const sd = [_]SpeedDuplex{.{ .speed = 100, .duplex = 1 }};
+    cfg.extended = .{
+        .interface_counters = ic,
+        .media_counters = mcn,
+        .control_bits = 3,
+        .forced_speed = 10,
+        .interface_type = 2,
+        .interface_state = 1,
+        .admin_state = 1,
+        .label = "eth0",
+        .capability_bits = 1,
+        .speed_duplex = &sd,
+    };
+    try testing.expectEqual(@as(?usize, 44), ethLinkAttribute(cfg, 4, &b));
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 2, 0, 0, 0 }, b[0..8]);
+    try testing.expectEqual(@as(?usize, 48), ethLinkAttribute(cfg, 5, &b));
+    try testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1 }, b[44..48]);
+    try testing.expectEqualSlices(u8, &.{ 3, 0, 10, 0 }, b[0..(ethLinkAttribute(cfg, 6, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 4, 'e', 't', 'h', '0' }, b[0..(ethLinkAttribute(cfg, 10, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0, 1, 100, 0, 1 }, b[0..(ethLinkAttribute(cfg, 11, &b)).?]);
+    try testing.expectEqual(@as(?usize, null), ethLinkAttribute(cfg, 12, &b));
+    const n = ethLinkAll(cfg, &b);
+    try testing.expectEqual(@as(usize, 14 + 44 + 48 + 4 + 3 + 5 + 8), n);
+    try testing.expectEqualSlices(u8, &.{ 2, 1, 1 }, b[110..113]);
 }
 
 test "tcpipSet: refused unless enabled, and the refusal order" {
@@ -857,7 +1065,7 @@ test "tcpipSet attribute 6: host name length, label rule, and the status bit" {
     try testing.expectEqualStrings("b", st.host(cfg));
     var b: [256]u8 = undefined;
     // the status attribute now reports the pending bit
-    try testing.expectEqualSlices(u8, &.{ 0x11, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, true, 1, &b)).?]);
+    try testing.expectEqualSlices(u8, &.{ 0x11, 0, 0, 0 }, b[0..(try tcpipAttribute(cfg, &st, true, .{}, 1, &b)).?]);
     // the 64-octet name fits
     var full: [66]u8 = undefined;
     putU16(&full, 64);

@@ -259,9 +259,19 @@ layout never depends on Zig's bitfield-packing rules.
   value `invalid_attribute_value`; a successful 5 or 6 raises the status
   "interface configuration pending" bit and enabling the Set adds the
   "configuration settable" capability bit. Deviation from OpENer: it rejects the
-  DNS-enable bit of attribute 3, Vol 2 allows it. Not served: the optional
-  attributes 7 to 13 (safety network number, TTL, multicast, ACD, quick connect,
-  encapsulation inactivity timeout); OpENer 2.3 serves 8 (TTL) and 9 (multicast configuration), and its `Get_Attributes_All` goes on past 6 (row O10).
+  DNS-enable bit of attribute 3, Vol 2 allows it. Optional attributes: 8 (TTL,
+  `TcpIpConfig.ttl_value`, default 1), 9 (multicast configuration: allocation
+  control 0, reserved octet, number and start address of `Config.io_multicast`,
+  the pool the I/O connections draw from) and 13 (encapsulation inactivity
+  timeout, `TcpIpConfig.inactivity_timeout_s`, default 120; reported, not enforced)
+  are served singly. 7 (safety network number), 10 (select ACD), 11 (last
+  conflict detected) and 12 (quick connect) are `attribute_not_supported`
+  singly, as on OpENer. `Get_Attributes_All` is 1 to 13 in the layout OpENer 2.3
+  answers (row O10): after the host name six octets for 7, then 8, 9, one octet
+  for 10, 35 for 11 (activity, remote MAC, ARP PDU 28) and one for 12, then 13.
+  The octets of 7, 10, 11 and 12 are zero, the defaults of features the adapter
+  does not implement (no safety network, ACD off, no conflict seen, quick
+  connect off); that is a statement of "not implemented", not a measurement.
 
   The **Message Router object** (class `0x02`, instance 1; `Config` needs nothing) serves, by `Get_Attribute_Single` only, attribute 1 Object List (`UINT` count, then the `UINT` class codes the adapter actually answers: Identity, Message Router, Assembly when configured, Connection Manager, Program Name, PCCC, Symbol, Template when `Config.udts` is non-empty, Port, TCP/IP and Ethernet Link unless withheld), attribute 2 Number Available (the adapter's connection slots, 4) and attribute 3 Number Active (slots in use). The **Port object** (class `0xF4`, instance 1, `Config.port`, `null` withholds) serves attribute 1 port type (4, TCP/IP), 2 port number (default 2, the caller's) and 3 link object (`UINT` size 2 then `20 F6 24 <n>`, the same encoding the TCP/IP object's attribute 4 carries; size 0 when `link_instance` is 0). Anchoring: the expected octets are **re-derived from the object descriptions, not captured from a foreign stack**; the only independent check is that Port attribute 3 equals the TCP/IP object's attribute 4 byte for byte. Defaults such as port number 2 are conventions of this module, not requirements.
 
@@ -272,8 +282,20 @@ layout never depends on Zig's bitfield-packing rules.
   hardware fault) and the physical address (six octets, no length prefix),
   from `Config.ethernet_link` (defaults 100 Mbit/s, flags `0x0F`, a locally
   administered placeholder MAC; `null` withholds the object). The optional
-  attributes (interface and media counters 4 and 5, interface control 6, type,
-  state, admin state, label) are `attribute_not_supported`; instance 0 is the class
+  attributes 4 to 11 (interface counters, media counters, interface control,
+  type, state, admin state, label, capability) are served only when
+  `EthLinkConfig.extended` is set, **every value from the caller**: the
+  adapter counts no frames and never reports a zero it did not get. Absent
+  (the default) they are `attribute_not_supported` and `Get_Attributes_All`
+  stops at 3. Present, `Get_Attributes_All` is 1 to 11 in order (row O12): the
+  11 interface counters (In_Octets, In_Ucast, In_NUcast, In_Discards,
+  In_Errors, In_Unknown_Protos, Out_Octets, Out_Ucast, Out_NUcast,
+  Out_Discards, Out_Errors), the 12 media counters (Alignment, FCS, Single
+  and Multiple Collision, SQE Test, Deferred Tx, Late and Excessive
+  Collision, MAC Tx Error, Carrier Sense, Frame Too Long, MAC Rx Error), the
+  control bits and forced speed, three octets (type, state, admin state), the
+  label as a `SHORT_STRING`, and the capability (bits `UDINT`, a count and
+  speed `UINT` / duplex `USINT` pairs); instance 0 is the class
   object (revision `4`, read singly), any other instance `path_destination_unknown`. The object is read-only here and
   has no `Set_Attribute_Single` (`service_not_supported`), as OpENer builds it
   unless its interface-control option is on. Encodings as OpENer and the
@@ -428,7 +450,7 @@ client sends.
 
 **Nothing of the machine is in the capture.** OpENer puts the interface's MAC address, IPv4 configuration and host name into its replies. The run uses a dummy interface with a made-up MAC (`02:00:00:00:0e:01`), address (`10.99.0.2/24`) and host name (`opener-peer`), set up inside `unshare -rnu`, so there is nothing to substitute, and `src/opener_goldens.zig` asserts the three values are in the frozen octets (a capture taken elsewhere would fail). The serial number `123456789` is the sample application's constant.
 
-**What runs.** (1) 155 requests (encapsulation commands, then `Get_Attributes_All`, `Get_Attribute_Single` and `Set_Attribute_Single` on every object OpENer has, its assemblies, refusals, malformed paths) go to OpENer over TCP and to an `Adapter` configured as the sample application (`opener_goldens.config`); the replies are compared octet by octet, the session handle aside. 126 are identical; 29 differ and each is covered by one of the rows below (an unlisted difference, and a listed one that stops differing, both fail the run). OpENer's octets must equal `src/testdata/opener_replies.zig`, which `src/opener_goldens.zig` replays offline against the adapter, so a different OpENer build is noticed and the comparison runs on every machine. (2) Our `Client`: ListIdentity over TCP and over UDP (the same device), ListServices, RegisterSession, attribute reads, a `Set_Attribute_Single` read back, the refusals with their statuses, `Forward_Open` and `Forward_Close` of an explicit connection and a connected request over it, then again with the same serial. (3) A Class 1 I/O connection to the sample application's Exclusive Owner connection point (`20 04 24 97 2C 96 2C 64`: configuration 151, output 150, input 100), cyclic at 100 ms, point-to-point both ways, the T to O destination named in a Sockaddr Info item: our `implicit.Connection` as the originator sends 32 octets under a Run header and receives 32 octets; 15 datagrams each way in 1.5 s, OpENer's output assembly then holds what we sent and the sample application hands it back as its input assembly, and nothing arrives after `Forward_Close`. The originator side is the interop program's (the `Forward_Open` codec plus the symmetric engine); the module has no originator helper and `Client.forwardOpen` opens Class 3 connections only. Class 0 was not exercised: the sample application's connections are Class 1 only (its EDS), and input-only, listen-only and multicast connections were not exercised.
+**What runs.** (1) 156 requests (encapsulation commands, then `Get_Attributes_All`, `Get_Attribute_Single` and `Set_Attribute_Single` on every object OpENer has, its assemblies, refusals, malformed paths) go to OpENer over TCP and to an `Adapter` configured as the sample application (`opener_goldens.config`); the replies are compared octet by octet, the session handle aside. 126 are identical; 29 differ and each is covered by one of the rows below (an unlisted difference, and a listed one that stops differing, both fail the run). OpENer's octets must equal `src/testdata/opener_replies.zig`, which `src/opener_goldens.zig` replays offline against the adapter, so a different OpENer build is noticed and the comparison runs on every machine. (2) Our `Client`: ListIdentity over TCP and over UDP (the same device), ListServices, RegisterSession, attribute reads, a `Set_Attribute_Single` read back, the refusals with their statuses, `Forward_Open` and `Forward_Close` of an explicit connection and a connected request over it, then again with the same serial. (3) A Class 1 I/O connection to the sample application's Exclusive Owner connection point (`20 04 24 97 2C 96 2C 64`: configuration 151, output 150, input 100), cyclic at 100 ms, point-to-point both ways, the T to O destination named in a Sockaddr Info item: our `implicit.Connection` as the originator sends 32 octets under a Run header and receives 32 octets; 15 datagrams each way in 1.5 s, OpENer's output assembly then holds what we sent and the sample application hands it back as its input assembly, and nothing arrives after `Forward_Close`. The originator side is the interop program's (the `Forward_Open` codec plus the symmetric engine); the module has no originator helper and `Client.forwardOpen` opens Class 3 connections only. Class 0 was not exercised: the sample application's connections are Class 1 only (its EDS), and input-only, listen-only and multicast connections were not exercised.
 
 **What OpENer 2.3 serves (measured).** Identity (attributes 1-7; class attributes 1, 2, 3, 6, 7; `Get_Attributes_All` on instance and class); Message Router (class attributes only; no instance attribute, no `Get_Attributes_All`, no `Multiple_Service_Packet`); Assembly (instances 100 and 150 and 154 of 32 octets, 151 of 10, 152 and 153 of none; `Get_Attribute_Single` and `Set_Attribute_Single` only, and a Set is accepted on any of them, the input assembly included; class attribute 2 is the *count*, 6); TCP/IP Interface (attributes 1-6, 8 and 9 singly, 7 and 10-12 refused `0x14`, `Get_Attributes_All` runs further; Set accepted on attribute 3, `0x0E` on 6; domain name `#`); Ethernet Link (1-3 and 11, counters only inside `Get_Attributes_All`; no Set); Connection Manager (class attributes; no instance attribute). **Not served:** Connection (0x05), Connection Configuration (0xF3) and Port (0xF4) answer `0x05`; Program Name (0x64) likewise. ListInterfaces is not implemented (the TCP connection is closed). A `RegisterSession` with a protocol version other than 1, or with non-zero option flags, is refused `0x69` with version 1 in the reply data.
 
@@ -443,13 +465,13 @@ client sends.
 | O3 | `SendRRData` with timeout 10 | reply timeout 0 | reply echoes the timeout | the field has no meaning in a reply; cpppo's capture echoes too |
 | O4 | `Get_Attributes_All` on a class object | answers (content varies by class) | `0x08` | optional; the class attributes are readable singly |
 | O5 | optional instance attributes: Identity 8 (State), Message Router 1 and 2 | `0x14` | served | optional attributes; the Object List is what a browsing tool reads |
-| O6 | class attribute 7 of Identity, Message Router | 7, 0 | 8, 3 | it is the highest instance attribute *served* |
+| O6 | class attribute 7 of Identity, Message Router | 7, 0 | 8, 3 | it is the highest instance attribute *served*. TCP/IP (13) and Ethernet Link (11) equal OpENer's; this adapter reports 3 for an Ethernet Link without `EthLinkConfig.extended` (the fixture has it), where OpENer always says 11 |
 | O7 | `Reset` with one extra octet | success | `0x15` too much data | the service data is exactly the parameter |
 | O8 | `Multiple_Service_Packet` | `0x08` | served | OpENer 2.3 does not implement it |
 | O9 | Assembly class attribute 2 | 6 (the count) | 154 (the largest instance number) | the attribute is the largest instance number; OpENer reports the count |
-| O10 | TCP/IP attributes 8 (TTL), 9 (multicast configuration) and `Get_Attributes_All` past attribute 6 | served | `0x14`, stops at 6 | a gap: the adapter's multicast pool (`Config.io_multicast`) cannot be read back by a scanner. Backlog |
+| O10 | TCP/IP attributes 8 (TTL), 9 (multicast configuration), 13 and `Get_Attributes_All` past attribute 6 | served | served, byte for byte equal (the fixture's pool is the one OpENer reports) | closed 2026-12-13; no difference is left. The octets of attributes 7, 10, 11, 12 are the declared zeros of features not implemented |
 | O11 | `Set_Attribute_Single` on TCP/IP attribute 3 and the read-back | accepted | `0x0E` | one switch (`allow_tcpip_set`) covers 3, 5 and 6, and the run keeps it off to match OpENer's refusal of 6 |
-| O12 | Ethernet Link `Get_Attributes_All`, attribute 11 | counters and capability served | 1 to 3 only | optional attributes; individually 4 to 10 are `0x14` in both |
+| O12 | Ethernet Link attributes 4 to 10 singly | `0x14` (they are only inside `Get_Attributes_All`) | served when the caller supplies `EthLinkConfig.extended` | `Get_Attributes_All` (1 to 11) and attribute 11 equal OpENer's byte for byte. OpENer counts nothing and reports zeros; the fixture declares the same zeros as the caller's values, not as measurements |
 | O13 | a request too short for its path (empty, one octet, path size past the data) | `0x26` (path size invalid), `0x04` | `0x24` (message format error) | both refuse; the status table does not say which a message with no path at all takes |
 | O14 | a path with no instance, or no attribute | `0x14` | `0x05`, `0x04` | a path that names no instance addresses nothing (`0x05`); one that names no attribute is a path error (`0x04`) |
 | O15 | a symbolic (ANSI extended) segment | `0x04` | `0x05` | the adapter serves Logix symbols, so a valid symbol that names nothing is "destination unknown" |
@@ -594,7 +616,6 @@ containment, not confidentiality or integrity against an active attacker:
 
 ## Backlog / deferred
 
-- **TCP/IP Interface attributes 8 (TTL) and 9 (multicast configuration), and the rest of OpENer's `Get_Attributes_All` list (row O10).** The adapter hands out multicast groups from `Config.io_multicast` but a scanner cannot read them back; attribute 9 (allocation control, number, start address) is that pool.
 
 None.
 

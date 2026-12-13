@@ -120,7 +120,21 @@ pub fn config(assemblies: []const stdobj.Assembly) adapter_mod.Config {
         },
         .allow_tcpip_set = false,
         .allow_reset = true,
-        .ethernet_link = .{ .interface_speed = 100, .interface_flags = 0x0f, .physical_address = peer_mac },
+        .ethernet_link = .{
+            .interface_speed = 100,
+            .interface_flags = 0x0f,
+            .physical_address = peer_mac,
+            // The counters are the caller's; this fixture declares the zeros
+            // OpENer reports (it counts nothing), they are not measurements.
+            .extended = .{
+                .interface_counters = @splat(0),
+                .media_counters = @splat(0),
+                .capability_bits = 1,
+                .speed_duplex = &.{.{ .speed = 100, .duplex = 1 }},
+            },
+        },
+        // Measured: OpENer's attribute 9 reports one group at 239.192.1.32.
+        .io_multicast = .{ .start = .{ 239, 192, 1, 32 }, .count = 1 },
         // OpENer 2.3 has no Port object (0xF4 answers 0x05).
         .port = null,
         .assemblies = assemblies,
@@ -154,13 +168,15 @@ pub const known = [_]Known{
     .{ .prefix = "Identity Reset two octets", .id = "O7" },
     .{ .prefix = "MsgRouter Multiple_Service_Packet", .id = "O8" },
     .{ .prefix = "Assembly GAS i0 a2", .id = "O9" },
-    .{ .prefix = "TcpIp GAA i1", .id = "O10" },
-    .{ .prefix = "TcpIp GAS i1 a8", .id = "O10" },
-    .{ .prefix = "TcpIp GAS i1 a9", .id = "O10" },
     .{ .prefix = "TcpIp SAS i1 a3", .id = "O11" },
     .{ .prefix = "TcpIp GAS i1 a3 after set", .id = "O11" },
-    .{ .prefix = "EthLink GAA i1", .id = "O12" },
-    .{ .prefix = "EthLink GAS i1 a11", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a4", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a5", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a6", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a7", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a8", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a9", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a10", .id = "O12" },
     .{ .prefix = "empty CIP request", .id = "O13" },
     .{ .prefix = "one octet CIP request", .id = "O13" },
     .{ .prefix = "path size beyond the data", .id = "O13" },
@@ -442,13 +458,13 @@ test "regression: class objects of the TCP/IP Interface and Ethernet Link object
     var out: [64]u8 = undefined;
     var req_buf: [32]u8 = undefined;
     // Revision 4 for both, highest instance 1, one instance, highest class
-    // attribute 7, highest instance attribute 6 and 3.
+    // attribute 7, highest instance attribute 13 and 3 (11 with extended).
     const cases = [_]struct { path: []const u8, attr: u8, value: u8 }{
         .{ .path = "20 f5 24 00", .attr = 1, .value = 4 },
         .{ .path = "20 f5 24 00", .attr = 2, .value = 1 },
         .{ .path = "20 f5 24 00", .attr = 3, .value = 1 },
         .{ .path = "20 f5 24 00", .attr = 6, .value = 7 },
-        .{ .path = "20 f5 24 00", .attr = 7, .value = 6 },
+        .{ .path = "20 f5 24 00", .attr = 7, .value = 13 },
         .{ .path = "20 f6 24 00", .attr = 1, .value = 4 },
         .{ .path = "20 f6 24 00", .attr = 7, .value = 3 },
     };
@@ -474,4 +490,29 @@ test "regression: RegisterSession refuses an unknown revision or option flags wi
         try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, msg.data);
         try testing.expectEqual(@as(u32, 0), a.session_handle);
     }
+}
+
+fn classAttr7(a: *Adapter, class_segment: []const u8) !u16 {
+    var out: [64]u8 = undefined;
+    var req_buf: [32]u8 = undefined;
+    var hex_buf: [48]u8 = undefined;
+    const hex = try std.fmt.bufPrint(&hex_buf, "0e 03 20 {s} 24 00 30 07", .{class_segment});
+    const reply = try a.messageRouter(parseHex(hex, &req_buf), &out);
+    try testing.expectEqual(@as(usize, 6), reply.len);
+    return std.mem.readInt(u16, reply[4..6], .little);
+}
+
+test "regression: TCP/IP class attribute 7 is the highest instance attribute served (13, as OpENer)" {
+    var a = Adapter.init(.{ .tcpip = .{} }, &.{});
+    try testing.expectEqual(@as(u16, 13), try classAttr7(&a, "f5"));
+}
+
+test "regression: Ethernet Link class attribute 7 follows the optional attributes (11 with extended, 3 without)" {
+    var plain = Adapter.init(.{ .ethernet_link = .{} }, &.{});
+    try testing.expectEqual(@as(u16, 3), try classAttr7(&plain, "f6"));
+    var ext = Adapter.init(.{ .ethernet_link = .{ .extended = .{
+        .interface_counters = @splat(0),
+        .media_counters = @splat(0),
+    } } }, &.{});
+    try testing.expectEqual(@as(u16, 11), try classAttr7(&ext, "f6"));
 }

@@ -181,6 +181,7 @@ test {
     _ = client;
     _ = adapter;
     _ = goldens;
+    _ = opener_goldens;
 }
 
 // ── tests: the whole stack, client against adapter ─────────────────────────
@@ -2886,6 +2887,13 @@ test "tcpip object: Get_Attributes_All and every attribute, request octets to re
         0, 0, 0, 0, // name server 2
         3, 0, 'l', 'a', 'n', 0, // domain name, padded
         5, 0, 'p', 'l', 'c', '0', '1', 0, // host name, padded
+        0, 0, 0, 0, 0, 0, // 7, safety network number: not implemented
+        1, // 8, TTL
+        0, 0, 32, 0, 0, 1, 0xC0, 0xEF, // 9: control 0, reserved, 32 groups from 239.192.1.0
+        0, // 10, select ACD
+    } ++ @as([35]u8, @splat(0)) ++ [_]u8{
+        0, // 12, quick connect
+        120, 0, // 13, encapsulation inactivity timeout
     };
     try testing.expectEqualSlices(u8, &expect_all, all.data);
 
@@ -2899,7 +2907,17 @@ test "tcpip object: Get_Attributes_All and every attribute, request octets to re
         try testing.expectEqualSlices(u8, expect_all[off..][0..w], r.data);
         off += w;
     }
-    try testing.expectEqual(expect_all.len, off);
+    // 8, 9 and 13 singly; 7, 10, 11 and 12 only inside Get_Attributes_All.
+    for ([_]struct { a: u32, at: usize, len: usize }{
+        .{ .a = 8, .at = 52 + 6, .len = 1 },
+        .{ .a = 9, .at = 52 + 6 + 1, .len = 8 },
+        .{ .a = 13, .at = expect_all.len - 2, .len = 2 },
+    }) |c| {
+        const r = try routed(&target, try cip.getAttributeSingle(class, 1, c.a, &rb), &keep);
+        try testing.expectEqual(cip.GeneralStatus.success, r.general_status);
+        try testing.expectEqualSlices(u8, expect_all[c.at..][0..c.len], r.data);
+    }
+    try testing.expectEqual(@as(usize, 52), off);
     // None of this counts as an identity request.
     try testing.expectEqual(@as(usize, 0), target.identity_requests);
 }
@@ -2911,7 +2929,7 @@ test "tcpip object: refusals" {
     const class = @backingInt(ClassCode.tcp_ip_interface);
 
     // Unknown attributes: 0x14, including 0x14 itself and one past 16 bits.
-    for ([_]u32{ 0x14, 7, 0, 13, 0x10001, 0x1_0000 }) |a| {
+    for ([_]u32{ 0x14, 7, 0, 10, 11, 12, 14, 0x10001, 0x1_0000 }) |a| {
         const r = try routed(&target, try cip.getAttributeSingle(class, 1, a, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.attribute_not_supported, r.general_status);
         try testing.expectEqual(@as(usize, 0), r.data.len);
@@ -3027,7 +3045,7 @@ test "tcpip object: round trip through the client with Set enabled" {
     // The pending bit shows in the status, and Get_Attributes_All sees all of it.
     try testing.expectEqualSlices(u8, &.{ 0x11, 0, 0, 0 }, try c.getAttributeSingle(class, 1, 1));
     const all = try c.getAttributesAll(class, 1);
-    try testing.expectEqual(@as(usize, 12 + 6 + 22 + 6), all.len);
+    try testing.expectEqual(@as(usize, 12 + 6 + 22 + 6 + 6 + 1 + 8 + 37 + 2), all.len);
     try testing.expectEqualSlices(u8, data[0..22], all[18..40]);
     // A bad value is refused and changes nothing.
     try testing.expectError(error.CipError, c.setAttributeSingle(class, 1, 6, &.{ 1, 0, '-', 0 }));

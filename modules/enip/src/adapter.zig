@@ -757,11 +757,11 @@ pub const Adapter = struct {
             @backingInt(C.message_router) => .{ .revision = 1, .max_instance = 1, .instances = 1, .max_instance_attribute = 3 },
             connmgr.class_code => .{ .revision = 1, .max_instance = 1, .instances = 1, .max_instance_attribute = 0 },
             @backingInt(C.tcp_ip_interface) => if (self.cfg.tcpip != null)
-                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = 6 }
+                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = 13 }
             else
                 null,
             @backingInt(C.ethernet_link) => if (self.cfg.ethernet_link != null)
-                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = 3 }
+                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = if (self.cfg.ethernet_link.?.extended != null) 11 else 3 }
             else
                 null,
             else => null,
@@ -1251,6 +1251,10 @@ pub const Adapter = struct {
         }).encode(out) catch error.BufferTooSmall;
     }
 
+    fn mcastConfig(self: *const Adapter) stdobj.McastConfig {
+        return .{ .start = self.cfg.io_multicast.start, .count = self.cfg.io_multicast.count };
+    }
+
     /// The TCP/IP Interface object (class 0xF5, instance 1). `attr == null`
     /// is `Get_Attributes_All`; a `Get_Attribute_Single` without an attribute
     /// segment is told apart by the caller passing the service.
@@ -1267,12 +1271,12 @@ pub const Adapter = struct {
         var body: [256]u8 = undefined;
         const n: usize = blk: {
             if (req.service == @backingInt(cip.Service.get_attributes_all)) {
-                break :blk stdobj.tcpipAll(cfg, &self.tcpip_state, self.cfg.allow_tcpip_set, &body) catch
+                break :blk stdobj.tcpipAll(cfg, &self.tcpip_state, self.cfg.allow_tcpip_set, self.mcastConfig(), &body) catch
                     return error.BufferTooSmall;
             }
             const a = attr orelse return errorReply(req.service, .path_segment_error, out);
             if (a > std.math.maxInt(u16)) return errorReply(req.service, .attribute_not_supported, out);
-            const got = stdobj.tcpipAttribute(cfg, &self.tcpip_state, self.cfg.allow_tcpip_set, @intCast(a), &body) catch
+            const got = stdobj.tcpipAttribute(cfg, &self.tcpip_state, self.cfg.allow_tcpip_set, self.mcastConfig(), @intCast(a), &body) catch
                 return error.BufferTooSmall;
             break :blk got orelse return errorReply(req.service, .attribute_not_supported, out);
         };
@@ -1293,7 +1297,7 @@ pub const Adapter = struct {
             return errorReply(req.service, .service_not_supported, out);
         }
         if (instance != 1) return errorReply(req.service, .path_destination_unknown, out);
-        var body: [16]u8 = undefined;
+        var body: [stdobj.eth_link_buffer]u8 = undefined;
         const n: usize = blk: {
             if (req.service == @backingInt(cip.Service.get_attributes_all)) {
                 break :blk stdobj.ethLinkAll(cfg, &body);
