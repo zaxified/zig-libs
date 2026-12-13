@@ -151,6 +151,9 @@ request without sending it, for a caller with its own transport. Rules take
 `tos`, `goto`, `suppress_prefixlength`, `l3mdev`, `uidrange`, `ipproto`,
 `sport`/`dport`; addresses take `preferred_lft`/`valid_lft`; `linkSet` takes
 `group`, `alias`, `netns_fd`/`netns_pid`. Nexthop objects need Linux 5.3.
+`RouteSpec.via` / `HopSpec.via` (`RTA_VIA`: an IPv4 route through an IPv6 next hop, `ip route add … via inet6 …`) and
+`RouteSpec.src`/`src_prefixlen` (`RTA_SRC`, `ip -6 route add … from …`) are read back as `Route.via*` / `Route.src*`
+/ `RouteHop.via*`.
 
 ### Bridges (AF_BRIDGE)
 

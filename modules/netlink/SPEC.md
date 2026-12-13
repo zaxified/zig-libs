@@ -391,7 +391,7 @@ The untrusted input is the kernel's reply bytes; the codec treats them as hostil
 accordingly. Unprivileged: RTM_GET\* dumps need no root; writes need CAP_NET_ADMIN. Out of scope
 (deliberate, additive extension points): qdiscs/classes/filters (the sibling `tc` module;
 classful qdiscs = a separate task), conntrack (`NETLINK_NETFILTER`, separate module),
-typed `IFLA_INFO_DATA` for kinds other than bridge, veth, VLAN, vxlan, macvlan/macvtap, ipvlan/ipvtap, vrf, bond, gre/gretap, ipip/sit, geneve, ip6gre/ip6gretap, ip6tnl, vti/vti6, xfrm, bareudp, netkit and (read side) can (any other kind goes through `KindData.raw`), resilient nexthop groups, MPLS/SRv6/ip6 encap routes (`RTA_ENCAP`, `RTA_VIA`) and `RTA_SRC`.
+typed `IFLA_INFO_DATA` for kinds other than bridge, veth, VLAN, vxlan, macvlan/macvtap, ipvlan/ipvtap, vrf, bond, gre/gretap, ipip/sit, geneve, ip6gre/ip6gretap, ip6tnl, vti/vti6, xfrm, bareudp, netkit and (read side) can (any other kind goes through `KindData.raw`), resilient nexthop groups, MPLS/SRv6/ip6 encap routes (`RTA_ENCAP`).
 
 Monitor sockets read notifications the kernel multicasts; their bytes go through the same
 fuzzed walker and parsers as dumps. A notification stream can lose messages when the socket buffer
@@ -531,20 +531,20 @@ rule's `rule_del`. Plus: a monitor socket opens unprivileged on the host.
 - **Resilient nexthop groups** (`NHA_RES_GROUP`) — need a bucket model, no consumer.
 - **`can` as a write-side kind** — the kernel creates a "can" device only through a hardware driver, never by `RTM_NEWLINK` (measured: `ip link add type can` answers "Operation not supported"); the settings (`ip link set can0 type can bitrate …`) are an `RTM_NEWLINK` on an existing index with `IFLA_INFO_DATA`, and `LinkChange` carries no kind data. `can` is therefore read-only here (`KindInfo.can`), as in vishvananda/netlink. `vcan` and `ifb` have no attributes: `KindData.none`.
 - **Other link kinds as typed data** (ip6erspan/erspan, the FOU/GUE `ENCAP_*` attributes and `IFLA_*_COLLECT_METADATA` of the tunnels, ipoib, hsr, macsec, wireguard's link kind (module `wireguard`), …) — reachable through `KindData.raw`; their attribute sets are not yet modelled.
-- **SR-IOV VF configuration, XDP attach, `RTA_ENCAP` (MPLS/SRv6/BPF), `RTA_VIA`, `RTA_SRC`** — no consumer; other modules own BPF (`ebpf`).
+- **SR-IOV VF configuration, XDP attach, `RTA_ENCAP` (MPLS/SRv6/BPF)** — no consumer; other modules own BPF (`ebpf`).
 - **Qdisc/class/filter, conntrack** — owned by the siblings `tc`, `conntrack`, `nftables`; **xfrm, ipset, inet_diag** have no module and are refused here (other netlink protocols).
 - **A portable (non-Linux) fallback** — raw-syscall nature; the Linux-only ceiling is an accepted design choice, grouped with icmp/rawsock/wireguard/l2disco/procnet.
 
 ## Open
 
-- **Builder bytes of the newer messages** (multipath, nexthop, the link kinds vxlan…geneve, the rule selectors beyond the captured ones, address lifetimes) are not diffed against `strace` of iproute2; the kernel accepted and read back every one in the netns test instead. The kinds added 2026-12-12 (ip6gre/ip6gretap, ip6tnl, vti/vti6, xfrm, bareudp, netkit) are diffed: every attribute they send is byte-identical to one iproute2 6.19 sends (`ext_test.zig` `gold_*`).
+- **Builder bytes of the newer messages** (multipath, nexthop, the link kinds vxlan…geneve, the rule selectors beyond the captured ones, address lifetimes) are not diffed against `strace` of iproute2; the kernel accepted and read back every one in the netns test instead. The route attributes `RTA_VIA` and `RTA_SRC` (2026-12-13) are diffed too: `ext_test.zig`/`root.zig` goldens are iproute2 6.19.0 bytes (`ip route add … via inet6 …`, `ip -6 route add … from … via …`, `ip route add … nexthop via inet6 … nexthop via inet6 …`; only `nlmsg_seq` normalised), and the netns test creates and reads each back (the source-specific route only where the kernel has `CONFIG_IPV6_SUBTREES`). The kinds added 2026-12-12 (ip6gre/ip6gretap, ip6tnl, vti/vti6, xfrm, bareudp, netkit) are diffed: every attribute they send is byte-identical to one iproute2 6.19 sends (`ext_test.zig` `gold_*`).
 - **Single absolute deadline across foreign datagrams** — needs a clock read + setsockopt on the foreign path; not done. The worst case is bounded at 64 × `SO_RCVTIMEO` (`max_foreign_datagrams`; past it `error.ForeignDatagramLimit`).
 - **32-bit targets: `Message.errorAttrs` (`4 + echoed`, `alignUp`) can wrap `usize`** when the echoed `nlmsg_len` of an extended ACK is near `0xffffffff`. Harmless on 64-bit (the sum cannot overflow, the bounds check follows); a 32-bit fix (compare `echoed` against `payload.len - 4` before adding) has no killing test on the 64-bit CI host, so it is parked until a 32-bit lane exists.
 
 ## Backlog / deferred
 
 - **Tunnel extras** (2026-12-12): `IFLA_*_ENCAP_*` (FOU/GUE) and `COLLECT_METADATA` of gre/ip6gre/ip6tnl/ipip/sit, ip6erspan/erspan, and `LinkChange` with kind data (needed to *configure* an existing "can" device). Known gap; the raw hatch covers it.
-- **Resilient nexthop groups, SR-IOV VFs, `RTA_ENCAP`/`RTA_VIA`/`RTA_SRC`** — see *What is deliberately not done*.
+- **Resilient nexthop groups, SR-IOV VFs, `RTA_ENCAP`** — see *What is deliberately not done*.
 
 ## Anchoring
 

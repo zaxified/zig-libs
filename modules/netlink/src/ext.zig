@@ -306,11 +306,61 @@ pub const RouteHop = struct {
     weight: u16 = 1,
     gateway: [16]u8 = @splat(0),
     gateway_len: u8 = 0,
+    /// `RTA_VIA` of the hop (`nexthop via inet6 …`); `via_len` 0 when absent.
+    via_family: u16 = 0,
+    via: [16]u8 = @splat(0),
+    via_len: u8 = 0,
 
     pub fn gatewayBytes(h: *const RouteHop) []const u8 {
         return h.gateway[0..h.gateway_len];
     }
+
+    pub fn viaBytes(h: *const RouteHop) []const u8 {
+        return h.via[0..h.via_len];
+    }
 };
+
+/// `RTA_VIA` (`struct rtvia`: u16 family, then the address): a next-hop
+/// address whose family may differ from the route's.
+pub const Via = struct {
+    /// `AF.INET` (4-byte address) or `AF.INET6` (16 bytes).
+    family: u8,
+    addr: []const u8,
+};
+
+/// Refuse a `Via` the kernel would: a family other than INET/INET6 or an
+/// address of the wrong length for it.
+pub fn checkVia(v: Via) BuildError!void {
+    const want: usize = switch (v.family) {
+        root.AF.INET => 4,
+        root.AF.INET6 => 16,
+        else => return error.InvalidAddressLength,
+    };
+    if (v.addr.len != want) return error.InvalidAddressLength;
+}
+
+/// Append `RTA_VIA` (checks its own input).
+pub fn appendVia(gpa: Allocator, list: *std.ArrayList(u8), v: Via) BuildError!void {
+    try checkVia(v);
+    var buf: [2 + 16]u8 = undefined;
+    std.mem.writeInt(u16, buf[0..2], v.family, native_endian);
+    @memcpy(buf[2..][0..v.addr.len], v.addr);
+    try put(gpa, list, root.RTA.VIA, buf[0 .. 2 + v.addr.len]);
+}
+
+/// A decoded `RTA_VIA`: the family and the first 16 bytes of the address.
+pub const ViaRead = struct { family: u16, addr: [16]u8, len: u8 };
+
+/// Decode an `RTA_VIA` payload: needs the family and at least one address
+/// byte; an address longer than 16 bytes keeps its first 16.
+pub fn parseVia(data: []const u8) ?ViaRead {
+    if (data.len < 3) return null;
+    var v: ViaRead = .{ .family = std.mem.readInt(u16, data[0..2], native_endian), .addr = @splat(0), .len = 0 };
+    const n = @min(data.len - 2, 16);
+    @memcpy(v.addr[0..n], data[2..][0..n]);
+    v.len = @intCast(n);
+    return v;
+}
 
 /// Walks the `struct rtnexthop` list inside an `RTA_MULTIPATH` attribute.
 /// Every length is checked against what remains; a step advances at least
@@ -336,6 +386,12 @@ pub const MultipathIterator = struct {
             if (a.type == root.RTA.GATEWAY and (a.data.len == 4 or a.data.len == 16)) {
                 @memcpy(h.gateway[0..a.data.len], a.data);
                 h.gateway_len = @intCast(a.data.len);
+            } else if (a.type == root.RTA.VIA) {
+                if (parseVia(a.data)) |v| {
+                    h.via_family = v.family;
+                    h.via = v.addr;
+                    h.via_len = v.len;
+                }
             }
         }
         it.off += @min(codec.alignUp(len), rest.len);
@@ -361,6 +417,8 @@ pub const HopSpec = struct {
     /// Output interface; 0 = let the kernel resolve it from the gateway.
     oif: u32 = 0,
     gateway: ?[]const u8 = null,
+    /// `RTA_VIA` of the hop; excludes `gateway`.
+    via: ?Via = null,
     /// 1…256.
     weight: u16 = 1,
     /// `RTNH_F_ONLINK`: the gateway is on-link even when no prefix says so.
@@ -374,7 +432,11 @@ pub fn hopsFamily(hops: []const HopSpec) BuildError!?u8 {
     var fam: ?u8 = null;
     for (hops) |h| {
         if (h.weight < 1 or h.weight > 256) return error.InvalidHop;
-        if (h.gateway == null and h.oif == 0) return error.InvalidHop;
+        if (h.gateway == null and h.via == null and h.oif == 0) return error.InvalidHop;
+        if (h.via) |v| {
+            try checkVia(v);
+            if (h.gateway != null) return error.InvalidHop;
+        }
         fam = try merge(fam, h.gateway);
     }
     return fam;
@@ -394,6 +456,7 @@ pub fn appendMultipath(gpa: Allocator, list: *std.ArrayList(u8), hops: []const H
         std.mem.writeInt(i32, hdr[4..8], @bitCast(h.oif), native_endian);
         try list.appendSlice(gpa, &hdr);
         if (h.gateway) |g| try put(gpa, list, root.RTA.GATEWAY, g);
+        if (h.via) |v| try appendVia(gpa, list, v);
         // rtnh_len covers the header and the attributes, which are 4-aligned.
         std.mem.writeInt(u16, list.items[start..][0..2], @intCast(list.items.len - start), native_endian);
     }

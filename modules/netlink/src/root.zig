@@ -104,6 +104,7 @@ pub const bridge = @import("bridge.zig");
 pub const ext = @import("ext.zig");
 pub const RouteHop = ext.RouteHop;
 pub const HopSpec = ext.HopSpec;
+pub const Via = ext.Via;
 pub const MultipathIterator = ext.MultipathIterator;
 pub const Nexthop = ext.Nexthop;
 pub const NexthopSpec = ext.NexthopSpec;
@@ -664,6 +665,18 @@ pub const Route = struct {
     /// `RTA_PREFSRC` (`src` in `ip route`); `prefsrc_len` 0 when absent.
     prefsrc: [16]u8 = @splat(0),
     prefsrc_len: u8 = 0,
+    /// `rtm_src_len` and `RTA_SRC` (`from PREFIX` of a source-specific route);
+    /// `src_len` 0 when there is no `RTA_SRC`.
+    src_prefixlen: u8 = 0,
+    src: [16]u8 = @splat(0),
+    src_len: u8 = 0,
+    /// `RTA_VIA` (`via inet6 ADDR` of an IPv4 route, or any family): the
+    /// address family (`AF.INET`/`AF.INET6`, or another value the kernel
+    /// reports, e.g. `AF_PACKET` for MPLS) and the first 16 bytes of the
+    /// address; `via_len` 0 when there is no `RTA_VIA`.
+    via_family: u16 = 0,
+    via: [16]u8 = @splat(0),
+    via_len: u8 = 0,
     /// `rtm_tos` and `rtm_flags` (`RTM_F_*`; `RTNH_F_ONLINK` etc. of a
     /// single-nexthop route).
     tos: u8 = 0,
@@ -696,6 +709,14 @@ pub const Route = struct {
 
     pub fn gatewayBytes(r: *const Route) []const u8 {
         return r.gateway[0..r.gateway_len];
+    }
+
+    pub fn srcBytes(r: *const Route) []const u8 {
+        return r.src[0..r.src_len];
+    }
+
+    pub fn viaBytes(r: *const Route) []const u8 {
+        return r.via[0..r.via_len];
     }
 };
 
@@ -897,6 +918,7 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
     var r: Route = .{
         .family = payload[0],
         .dst_prefixlen = payload[1],
+        .src_prefixlen = payload[2],
         .protocol = payload[5],
         .scope = payload[6],
         .rtype = payload[7],
@@ -913,6 +935,15 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
         RTA.GATEWAY => if (ipLen(a.data.len)) {
             @memcpy(r.gateway[0..a.data.len], a.data);
             r.gateway_len = @intCast(a.data.len);
+        },
+        RTA.SRC => if (ipLen(a.data.len)) {
+            @memcpy(r.src[0..a.data.len], a.data);
+            r.src_len = @intCast(a.data.len);
+        },
+        RTA.VIA => if (ext.parseVia(a.data)) |v| {
+            r.via_family = v.family;
+            r.via = v.addr;
+            r.via_len = v.len;
         },
         RTA.OIF => r.oif = @bitCast(try a.asI32()),
         RTA.PRIORITY => r.priority = try a.asU32(),
@@ -1280,6 +1311,15 @@ pub const RouteSpec = struct {
     /// `RTA_GATEWAY` — a via-address; omit for a directly connected route
     /// (then `scope` is normally `RT_SCOPE.LINK`).
     gateway: ?[]const u8 = null,
+    /// `RTA_VIA` — a via-address of ANY of the two IP families, independent of
+    /// the route's own (`ip route add 10.9.0.0/24 via inet6 fe80::1 dev d0`).
+    /// Excludes `gateway`, `hops` and `nhid` (`error.RouteConflict`).
+    via: ?Via = null,
+    /// `RTA_SRC` — `from SRC/src_prefixlen`, a source-specific route (IPv6;
+    /// the kernel refuses it for IPv4). `rtm_src_len` is `src_prefixlen`, by
+    /// default the full address length.
+    src: ?[]const u8 = null,
+    src_prefixlen: ?u8 = null,
     /// `RTA_PREFSRC` — preferred source address for locally generated traffic.
     prefsrc: ?[]const u8 = null,
     /// `RTA_OIF` — output interface index.
@@ -1778,7 +1818,12 @@ fn buildRouteRequest(
     family = try mergeFamily(family, spec.dst);
     family = try mergeFamily(family, spec.gateway);
     family = try mergeFamily(family, spec.prefsrc);
+    family = try mergeFamily(family, spec.src);
     if (spec.nhid != null and (spec.gateway != null or spec.oif != null)) return error.RouteConflict;
+    if (spec.via) |v| {
+        try ext.checkVia(v);
+        if (spec.gateway != null or spec.nhid != null or spec.hops.len != 0) return error.RouteConflict;
+    }
     if (spec.hops.len != 0) {
         if (spec.gateway != null or spec.oif != null or spec.nhid != null) return error.RouteConflict;
         if (try ext.hopsFamily(spec.hops)) |hf| {
@@ -1789,6 +1834,9 @@ fn buildRouteRequest(
     const fam = family orelse return error.FamilyRequired;
     const max_prefix: u8 = if (fam == AF.INET6) 128 else 32;
     if (spec.dst_prefixlen > max_prefix) return error.InvalidAddressLength;
+    const src_len: u8 = if (spec.src != null) spec.src_prefixlen orelse max_prefix else 0;
+    if (spec.src == null and spec.src_prefixlen != null) return error.RouteConflict;
+    if (src_len > max_prefix) return error.InvalidAddressLength;
 
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
@@ -1797,7 +1845,7 @@ fn buildRouteRequest(
     var fixed: [rtmsg_len]u8 = @splat(0);
     fixed[0] = fam;
     fixed[1] = spec.dst_prefixlen;
-    // fixed[2] = src_len stays 0 (RTA_SRC is not modelled).
+    fixed[2] = src_len;
     fixed[3] = spec.tos;
     fixed[4] = if (spec.table <= 255) @intCast(spec.table) else @intCast(RT_TABLE.UNSPEC);
     fixed[5] = spec.protocol;
@@ -1807,7 +1855,9 @@ fn buildRouteRequest(
     try codec.appendPadded(gpa, &list, &fixed);
 
     if (spec.dst) |d| try appendAttrChecked(gpa, &list, RTA.DST, d);
+    if (spec.src) |s| try appendAttrChecked(gpa, &list, RTA.SRC, s);
     if (spec.gateway) |g| try appendAttrChecked(gpa, &list, RTA.GATEWAY, g);
+    if (spec.via) |v| try ext.appendVia(gpa, &list, v);
     if (spec.oif) |o| try codec.appendAttrU32(gpa, &list, RTA.OIF, o);
     if (spec.prefsrc) |p| try appendAttrChecked(gpa, &list, RTA.PREFSRC, p);
     if (spec.priority) |p| try codec.appendAttrU32(gpa, &list, RTA.PRIORITY, p);
@@ -4061,6 +4111,117 @@ test "build: RTM_NEWROUTE == `ip route add 10.99.0.0/24 dev lo scope link`" {
     });
 }
 
+test "build: RTM_NEWROUTE == `ip route add 10.9.0.0/24 via inet6 fe80::1 dev d0` (RTA_VIA, bytes from iproute2 6.19.0)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const fe80_1 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
+        .dst = &.{ 10, 9, 0, 0 },
+        .dst_prefixlen = 24,
+        .via = .{ .family = AF.INET6, .addr = &fe80_1 },
+        .oif = 11,
+    });
+    defer testing.allocator.free(req);
+    try expectRequestBytes(req, &.{ 0x44, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x18, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x0a, 0x09, 0x00, 0x00, 0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00 });
+}
+
+test "build: RTM_NEWROUTE == `ip -6 route add 2001:db8:5::/48 from 2001:db8:1::/48 via 2001:db8::1 dev d0` (RTA_SRC, rtm_src_len)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const dst = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const src = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const gw = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
+        .dst = &dst,
+        .dst_prefixlen = 48,
+        .src = &src,
+        .src_prefixlen = 48,
+        .gateway = &gw,
+        .oif = 11,
+    });
+    defer testing.allocator.free(req);
+    try expectRequestBytes(req, &.{ 0x60, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x30, 0x30, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x01, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x02, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x05, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00 });
+}
+
+test "build: RTA_VIA argument checks and conflicts" {
+    const gpa = testing.allocator;
+    const a6: [16]u8 = @splat(0);
+    const base: RouteSpec = .{ .dst = &.{ 10, 9, 0, 0 }, .dst_prefixlen = 24, .oif = 1 };
+    var s = base;
+    s.via = .{ .family = AF.INET6, .addr = a6[0..4] };
+    try testing.expectError(error.InvalidAddressLength, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    s.via = .{ .family = AF.INET, .addr = &a6 };
+    try testing.expectError(error.InvalidAddressLength, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    s.via = .{ .family = 99, .addr = a6[0..4] };
+    try testing.expectError(error.InvalidAddressLength, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    s.via = .{ .family = AF.INET, .addr = a6[0..4] };
+    s.gateway = &.{ 1, 2, 3, 4 };
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    s.gateway = null;
+    s.nhid = 5;
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    // `src_prefixlen` without `src`, and a prefix wider than the family.
+    var t = base;
+    t.src_prefixlen = 8;
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, t));
+    t.src = &.{ 10, 0, 0, 0 };
+    t.src_prefixlen = 33;
+    try testing.expectError(error.InvalidAddressLength, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, t));
+    // The source family must agree with the route's.
+    t.src = &a6;
+    t.src_prefixlen = null;
+    try testing.expectError(error.MixedFamilies, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, t));
+}
+
+test "build: multipath hops with RTA_VIA == `ip route add 10.9.0.0/24 nexthop via inet6 fe80::1 dev d0 weight 1 nexthop via inet6 fe80::2 dev d0 weight 3`" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const g1 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const g2 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    const hops = [_]HopSpec{
+        .{ .oif = 11, .via = .{ .family = AF.INET6, .addr = &g1 }, .weight = 1 },
+        .{ .oif = 11, .via = .{ .family = AF.INET6, .addr = &g2 }, .weight = 3 },
+    };
+    const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
+        .dst = &.{ 10, 9, 0, 0 },
+        .dst_prefixlen = 24,
+        .hops = &hops,
+    });
+    defer testing.allocator.free(req);
+    try expectRequestBytes(req, &.{ 0x68, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x18, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x0a, 0x09, 0x00, 0x00, 0x44, 0x00, 0x09, 0x00, 0x20, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x20, 0x00, 0x00, 0x02, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00 });
+    // And the decoder reads the same bytes back.
+    const route = (try parseRoute(req[16..])).?;
+    try testing.expectEqual(@as(u16, 2), route.hop_count);
+    const h = route.hopSlice();
+    try testing.expectEqual(@as(u16, 3), h[1].weight);
+    try testing.expectEqual(@as(u16, AF.INET6), h[1].via_family);
+    try testing.expectEqualSlices(u8, &g2, h[1].viaBytes());
+    try testing.expectEqual(@as(u8, 0), h[1].gateway_len);
+}
+
+test "parse: RTA_VIA / RTA_SRC on a route, short and long vias" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try list.appendSlice(gpa, &.{ AF.INET6, 64, 48, 0, 254, 3, 0, 1, 0, 0, 0, 0 });
+    try codec.appendAttr(gpa, &list, RTA.SRC, &.{ 0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    // family AF_INET + 4 bytes
+    try codec.appendAttr(gpa, &list, RTA.VIA, &.{ 2, 0, 1, 2, 3, 4 });
+    var r = (try parseRoute(list.items)).?;
+    try testing.expectEqual(@as(u8, 48), r.src_prefixlen);
+    try testing.expectEqual(@as(u8, 16), r.src_len);
+    try testing.expectEqual(@as(u16, 2), r.via_family);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, r.viaBytes());
+    // A via longer than 16 address bytes keeps the first 16; a via with no
+    // address byte is ignored.
+    list.shrinkRetainingCapacity(12 + 20);
+    try codec.appendAttr(gpa, &list, RTA.VIA, &(.{ 17, 0 } ++ @as([20]u8, @splat(9))));
+    r = (try parseRoute(list.items)).?;
+    try testing.expectEqual(@as(u8, 16), r.via_len);
+    try testing.expectEqual(@as(u16, 17), r.via_family);
+    list.shrinkRetainingCapacity(12 + 20);
+    try codec.appendAttr(gpa, &list, RTA.VIA, &.{ 2, 0 });
+    r = (try parseRoute(list.items)).?;
+    try testing.expectEqual(@as(u8, 0), r.via_len);
+}
+
 test "build: RTM_NEWROUTE == `ip route add 10.98.0.0/24 via 10.11.12.9 dev lo`" {
     if (native_endian != .little) return error.SkipZigTest;
     const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
@@ -4536,6 +4697,23 @@ fn driveBuilders(comptime S: type, smith: *S, run: *BuilderRun, gpa: std.mem.All
         run.built[1] = true;
         gpa.free(req);
     } else |_| {}
+    // The same bytes as a source prefix and as a via address of either family.
+    for ([_]u8{ AF.INET, AF.INET6 }) |vf| {
+        if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{
+            .dst = a,
+            .dst_prefixlen = prefix,
+            .src = a,
+            .src_prefixlen = prefix,
+            .hops = &.{.{ .oif = 1, .via = .{ .family = vf, .addr = a } }},
+        })) |req| gpa.free(req) else |_| {}
+        if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{
+            .dst = a,
+            .dst_prefixlen = prefix,
+            .src = a,
+            .src_prefixlen = prefix,
+            .via = .{ .family = vf, .addr = a },
+        })) |req| gpa.free(req) else |_| {}
+    }
     if (buildNeighborRequest(gpa, 1, RTM_NEWNEIGH, 0, .{
         .ifindex = ifindex,
         .dst = a,
@@ -4644,7 +4822,7 @@ const ParserCorpus = struct {
     scratch: [4096]u8 = undefined,
     store: [4096]u8 = undefined,
     used: usize = 0,
-    entries: [9][]const u8 = undefined,
+    entries: [10][]const u8 = undefined,
     n: usize = 0,
 
     fn push(self: *ParserCorpus, frame: []const u8) void {
@@ -4711,6 +4889,29 @@ const ParserCorpus = struct {
             try codec.appendAttrU32(gpa, &list, RTA.OIF, 2);
             try codec.appendAttrU32(gpa, &list, RTA.PRIORITY, 100);
             try codec.appendAttrU32(gpa, &list, RTA.TABLE, RT_TABLE.MAIN);
+            self.push(list.items);
+        }
+        // A source-specific IPv6 route (RTA_SRC, rtm_src_len) and an IPv4 route
+        // through an IPv6 next hop (RTA_VIA), one plain and one inside a hop.
+        {
+            var f: [rtmsg_len]u8 = @splat(0);
+            f[0] = AF.INET;
+            f[1] = 24;
+            f[2] = 48;
+            f[4] = @intCast(RT_TABLE.MAIN);
+            f[7] = RTN.UNICAST;
+            var list: std.ArrayList(u8) = .empty;
+            try codec.appendPadded(gpa, &list, &f);
+            try codec.appendAttr(gpa, &list, RTA.SRC, &@as([16]u8, @splat(0x20)));
+            var via: [18]u8 = @splat(1);
+            std.mem.writeInt(u16, via[0..2], AF.INET6, native_endian);
+            try codec.appendAttr(gpa, &list, RTA.VIA, &via);
+            const nest = try codec.nestBegin(gpa, &list, RTA.MULTIPATH);
+            var hop: [8]u8 = @splat(0);
+            std.mem.writeInt(u16, hop[0..2], 8 + 4 + 20, native_endian);
+            try list.appendSlice(gpa, &hop);
+            try codec.appendAttr(gpa, &list, RTA.VIA, &via);
+            try codec.nestEnd(&list, nest);
             self.push(list.items);
         }
         // A reachable neighbour with both a destination and a link-layer addr.
@@ -4816,7 +5017,7 @@ test "corpus: every parser seed reaches the parsers, and the accepted count is p
     // of nothing but refusals would exercise nothing but the refusal path.
     //
     // Four parsers over one payload, so the number is per (seed, parser) pair
-    // out of 9 x 4 = 36 — an rtnetlink payload is legal input to more than one
+    // out of 10 x 4 = 40 — an rtnetlink payload is legal input to more than one
     // of them, and pinning the total notices any of the four changing.
     var corpus: ParserCorpus = .{};
     const entries = try corpus.build();
@@ -4843,7 +5044,7 @@ test "corpus: every parser seed reaches the parsers, and the accepted count is p
         } else |_| {}
     }
     try testing.expectEqual(entries.len, nonempty);
-    try testing.expectEqual(@as(usize, 10), parsed);
+    try testing.expectEqual(@as(usize, 12), parsed);
 }
 
 // ── reply-engine regression tests (scripted transport, no kernel) ──────────
@@ -7606,6 +7807,52 @@ fn netnsParityOn(nl: *Socket) !void {
             if (r.mtu != 1400) return error.TestRouteMtu;
         };
         if (!found) return error.TestMultipathMissing;
+    }
+    // RTA_VIA (an IPv4 route through an IPv6 next hop), a hop with RTA_VIA,
+    // and RTA_SRC (a source-specific IPv6 route), created and read back.
+    netnsStep("routeAdd(via, src)");
+    {
+        const ll1 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        const ll2 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+        try nl.routeAdd(.{ .dst = &.{ 10, 97, 0, 0 }, .dst_prefixlen = 24, .via = .{ .family = AF.INET6, .addr = &ll1 }, .oif = d0.index }, .{});
+        try nl.routeAdd(.{
+            .dst = &.{ 10, 96, 0, 0 },
+            .dst_prefixlen = 24,
+            .hops = &.{
+                .{ .oif = d0.index, .via = .{ .family = AF.INET6, .addr = &ll1 } },
+                .{ .oif = d1.index, .via = .{ .family = AF.INET6, .addr = &ll2 }, .weight = 2 },
+            },
+        }, .{});
+        const dst6 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const src6 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const subtrees = nl.routeAdd(.{ .dst = &dst6, .dst_prefixlen = 48, .src = &src6, .src_prefixlen = 48, .gateway = &ll1, .oif = d0.index }, .{});
+        const rs = try nl.routes(.{ .family = AF.INET });
+        defer gpa.free(rs);
+        var seen_via = false;
+        var seen_hops = false;
+        for (rs) |r| if (r.dst_len == 4 and r.dstBytes()[1] == 97) {
+            seen_via = true;
+            if (r.via_family != AF.INET6 or !std.mem.eql(u8, r.viaBytes(), &ll1) or r.gateway_len != 0) return error.TestRouteVia;
+        } else if (r.dst_len == 4 and r.dstBytes()[1] == 96) {
+            seen_hops = true;
+            if (r.hop_count != 2 or r.hops[1].weight != 2 or r.hops[1].via_family != AF.INET6 or
+                !std.mem.eql(u8, r.hops[1].viaBytes(), &ll2)) return error.TestHopVia;
+        };
+        if (!seen_via or !seen_hops) return error.TestViaMissing;
+        if (subtrees) {
+            const rs6 = try nl.routes(.{ .family = AF.INET6 });
+            defer gpa.free(rs6);
+            var seen_src = false;
+            for (rs6) |r| if (r.dst_prefixlen == 48 and r.dst_len == 16 and r.dst[5] == 5) {
+                seen_src = true;
+                if (r.src_prefixlen != 48 or !std.mem.eql(u8, r.srcBytes(), &src6)) return error.TestRouteSrc;
+            };
+            if (!seen_src) return error.TestSrcMissing;
+        } else |err| switch (err) {
+            // Kernel built without CONFIG_IPV6_SUBTREES.
+            error.NotSupported, error.InvalidRequest => {},
+            else => return err,
+        }
     }
     netnsStep("routeGet");
     const via = try nl.routeGet(.{ .dst = &.{ 10, 20, 0, 77 } });
