@@ -603,6 +603,10 @@ test "stream modes: empty buffer is a no-op; wipe zeroes the secret state; point
     ctr.wipe();
     try testing.expect(std.mem.allEqual(u8, &cfb.reg, 0) and std.mem.allEqual(u8, &cfb.ks, 0));
     try testing.expect(std.mem.allEqual(u8, &ofb.reg, 0) and std.mem.allEqual(u8, &ctr.ks, 0));
+    // After a wipe the next byte starts a fresh keystream block (no leftover position).
+    try testing.expectEqual(@as(u8, 8), cfb.pos);
+    try testing.expectEqual(@as(u8, 8), ofb.pos);
+    try testing.expectEqual(@as(u8, 8), ctr.pos);
 }
 
 test "CFB and OFB: first block is E(IV) xor plaintext; CFB feeds ciphertext back, OFB does not" {

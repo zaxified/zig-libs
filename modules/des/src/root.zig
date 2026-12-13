@@ -513,7 +513,7 @@ pub const Cfb = struct {
         self.pos = 0;
     }
 
-    /// Zero the register and the keystream block (the keystream is secret).
+    /// Zero the register and the keystream block (the keystream is secret); the next byte would start a fresh block.
     pub fn wipe(self: *Cfb) void {
         std.crypto.secureZero(u8, &self.reg);
         std.crypto.secureZero(u8, &self.ks);
