@@ -85,6 +85,7 @@ const std = @import("std");
 const x509 = @import("x509");
 const rsa = @import("rsa");
 const p256 = @import("p256");
+const p384 = @import("p384");
 const datefmt = @import("datefmt");
 
 const ext = x509.extensions;
@@ -114,7 +115,7 @@ pub const meta = .{
     .role = .util, // pure request-build + response-verify logic; no I/O, no wire framing
     .concurrency = .reentrant, // no shared/global state; value-in / value-out
     .model_after = "RFC 6960 (OCSP); built on x509 (DER + EKU), rsa (PKCS#1), p256 (ECDSA)",
-    .deps = .{ "x509", "rsa", "p256", "datefmt" },
+    .deps = .{ "x509", "rsa", "p256", "p384", "datefmt" },
 };
 
 // ── OID content octets (tag/length stripped) ────────────────────────────────
@@ -736,7 +737,8 @@ pub fn parseRequest(bytes: []const u8) ParseError!Request {
 
 /// The key a response is signed with; the signature algorithm follows from it
 /// (RFC 6960 §4.2.1 / RFC 5758 / RFC 8410): RSA PKCS#1 v1.5 with `hash`,
-/// ECDSA P-256 with SHA-256 (RFC 6979 deterministic), ECDSA P-384 with SHA-384, Ed25519.
+/// ECDSA P-256 with SHA-256 (RFC 6979 deterministic), ECDSA P-384 with SHA-384
+/// (RFC 6979 deterministic), Ed25519.
 pub const SigningKey = union(enum) {
     rsa: struct {
         key: *const rsa.SecretKey,
@@ -744,9 +746,32 @@ pub const SigningKey = union(enum) {
     },
     /// The 32-byte P-256 private scalar.
     ecdsa_p256: *const [32]u8,
-    ecdsa_p384: *const std.crypto.sign.ecdsa.EcdsaP384Sha384.KeyPair,
+    /// std's type, signed with the `p384` module. Build it with
+    /// `p384PairFromScalar`, not with std's `KeyPair.fromSecretKey` or
+    /// `generate`: those multiply the base point by the secret in your own
+    /// program, where std's code can branch on it.
+    ecdsa_p384: *const StdP384.KeyPair,
     ed25519: *const std.crypto.sign.Ed25519.KeyPair,
 };
+
+const StdP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+const EcdsaP384 = p384.EcdsaP384Sha384;
+
+/// The std P-384 key pair of the big-endian private scalar `scalar`, its
+/// public point computed by the `p384` module (see `SigningKey.ecdsa_p384`).
+/// `error.InvalidKey` for a scalar outside [1, n - 1]; `out` is then zeroed.
+pub fn p384PairFromScalar(out: *StdP384.KeyPair, scalar: *const [48]u8) error{InvalidKey}!void {
+    errdefer std.crypto.secureZero(u8, std.mem.asBytes(out));
+    var sk: EcdsaP384.SecretKey = .{ .bytes = scalar.* };
+    defer std.crypto.secureZero(u8, &sk.bytes);
+    var pair: EcdsaP384.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+    EcdsaP384.KeyPair.fromSecretKeyInto(&pair, &sk) catch return error.InvalidKey;
+    const sec1 = pair.public_key.toUncompressedSec1();
+    std.valgrind.memcheck.makeMemDefined(&sec1); // ctgrind: the public key is public
+    out.public_key = StdP384.PublicKey.fromSec1(&sec1) catch return error.InvalidKey;
+    out.secret_key.bytes = scalar.*;
+}
 
 /// One `SingleResponse` to create: the status of one certificate.
 pub const ResponseEntry = struct {
@@ -901,8 +926,11 @@ pub fn createResponse(
             sig_alg = try b.seq(&.{try b.oid(&oid_ecdsa_sha256)});
         },
         .ecdsa_p384 => |kp| {
-            const sig = kp.sign(tbs, null) catch return error.Malformed;
-            var buf: [@TypeOf(sig).der_encoded_length_max]u8 = undefined;
+            var sk: EcdsaP384.SecretKey = .{ .bytes = kp.secret_key.bytes };
+            defer std.crypto.secureZero(u8, &sk.bytes);
+            var sig: EcdsaP384.Signature = undefined;
+            EcdsaP384.signWithSecretKey(&sig, &sk, tbs, null) catch return error.Malformed;
+            var buf: [EcdsaP384.Signature.der_encoded_length_max]u8 = undefined;
             sigval = try b.bitString(sig.toDer(&buf));
             sig_alg = try b.seq(&.{try b.oid(&oid_ecdsa_sha384)});
         },
