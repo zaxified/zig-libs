@@ -113,6 +113,7 @@ pub const encap = @import("encap.zig");
 pub const vf = @import("vf.zig");
 pub const VfSpec = vf.VfSpec;
 pub const VfInfo = vf.VfInfo;
+pub const VfList = vf.VfList;
 pub const Encap = encap.Encap;
 pub const EncapInfo = encap.EncapInfo;
 pub const MultipathIterator = ext.MultipathIterator;
@@ -2105,6 +2106,22 @@ fn buildLinkGetRequest(gpa: std.mem.Allocator, seq: u32, ifindex: u32, name: ?[]
     return list.toOwnedSlice(gpa);
 }
 
+/// Build the `RTM_GETLINK` request that asks for one link with its SR-IOV
+/// VF list: `IFLA_EXT_MASK = RTEXT_FILTER_VF | RTEXT_FILTER_SKIP_STATS` (9,
+/// what `ip -d link show dev X` sends) first, then the name when given.
+/// Verified against an iproute2 6.19.0 capture.
+fn buildLinkVfGetRequest(gpa: std.mem.Allocator, seq: u32, ifindex: u32, name: ?[]const u8) BuildError![]u8 {
+    if (name) |n| try checkName(n);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, RTM_GETLINK, codec.NLM_F_REQUEST, seq, 0);
+    try appendIfinfomsg(gpa, &list, ifindex, 0, 0);
+    try codec.appendAttrU32(gpa, &list, vf.IFLA_EXT_MASK, vf.RTEXT_FILTER_VF | vf.RTEXT_FILTER_SKIP_STATS);
+    if (name) |n| try appendAttrStringChecked(gpa, &list, ifla_ifname, n);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
 /// Build an `RTM_NEWRULE`/`RTM_DELRULE` request: nlmsghdr | fib_rule_hdr |
 /// FRA_SRC | FRA_DST | FRA_IIFNAME | FRA_OIFNAME | FRA_FWMARK | FRA_FWMASK |
 /// FRA_PRIORITY | FRA_TABLE (each only when set). Verified against
@@ -2255,6 +2272,7 @@ pub const builders = struct {
     pub const neighbor = buildNeighborRequest;
     pub const routeGet = buildRouteGetRequest;
     pub const linkGet = buildLinkGetRequest;
+    pub const linkVfGet = buildLinkVfGetRequest;
 };
 
 // ── errno mapping ───────────────────────────────────────────────────────────
@@ -2766,6 +2784,53 @@ pub const Socket = struct {
     /// One link by index; `error.NoSuchDevice` when there is none.
     pub fn linkByIndex(self: *Socket, ifindex: u32) LookupError!Link {
         return self.getOp(Link, parseLink, try buildLinkGetRequest(self.gpa, self.nextSeq(), ifindex, null), RTM_NEWLINK);
+    }
+
+    /// The SR-IOV VF list of one device (`ip -d link show dev NAME`'s
+    /// "vf N" lines): `RTM_GETLINK` with `IFLA_EXT_MASK = RTEXT_FILTER_VF`,
+    /// decoded from `IFLA_VFINFO_LIST`. Look the device up by `name` or, when
+    /// that is null, by `ifindex`. A device without VFs gives an empty list
+    /// (`num_vf` 0); free the result with `VfList.deinit`.
+    pub fn linkVfs(self: *Socket, ifindex: u32, name: ?[]const u8) LookupError!vf.VfList {
+        const req = try buildLinkVfGetRequest(self.gpa, self.nextSeq(), ifindex, name);
+        defer self.gpa.free(req);
+        const seq = self.seq;
+        try self.send(req);
+        self.ext_ack_len = 0;
+        self.last_errno = 0;
+        var msgs: u32 = 0;
+        while (true) {
+            if (msgs >= max_await_messages) return error.RecvFailed;
+            const dgram = self.recvDatagramStrict() catch |err| switch (err) {
+                error.Overrun => return error.SystemResources,
+                error.WouldBlock, error.ForeignDatagramLimit => return error.RecvFailed,
+                else => |e| return e,
+            };
+            msgs += 1;
+            var it: codec.MessageIterator = .{ .buf = dgram };
+            while (it.next() catch return error.MalformedReply) |m| {
+                if (m.pid != self.portId() or m.seq != seq) continue;
+                if (m.type == RTM_NEWLINK) {
+                    if (m.payload.len < ifinfomsg_len) return error.MalformedReply;
+                    return vf.parseVfList(self.gpa, m.payload[ifinfomsg_len..]) catch |err| switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        else => error.MalformedReply,
+                    };
+                }
+                switch (m.type) {
+                    codec.NLMSG_ERROR => {
+                        const code = m.errorCode() catch return error.MalformedReply;
+                        self.captureExtAck(m);
+                        if (code == 0) return error.NotFound;
+                        return writeErrorFromCode(code);
+                    },
+                    codec.NLMSG_OVERRUN => return error.SystemResources,
+                    codec.NLMSG_DONE => return error.NotFound,
+                    codec.NLMSG_NOOP => {},
+                    else => return error.MalformedReply,
+                }
+            }
+        }
     }
 
     /// Create a nexthop object (`ip nexthop add id N …`, `RTM_NEWNEXTHOP`;
@@ -4805,11 +4870,10 @@ fn driveBuilders(comptime S: type, smith: *S, run: *BuilderRun, gpa: std.mem.All
             if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = a, .dst_prefixlen = prefix, .hops = &.{.{ .oif = 1, .encap = e }} })) |req| gpa.free(req) else |_| {}
         }
     }
-    // The same bytes as a VF address, broadcast and VLAN.
+    // The same bytes as a VF address and VLAN.
     if (buildLinkSetRequest(gpa, 1, ifindex, .{ .vf = .{
         .vf = ifindex,
         .mac = a,
-        .broadcast = a,
         .vlan = .{ .id = @truncate(run.table), .qos = @truncate(prefix), .ethertype = if (prefix & 1 == 0) 0x8100 else 0x88a8 },
     } })) |req| gpa.free(req) else |_| {}
     // The same bytes as a source prefix and as a via address of either family.
@@ -7909,6 +7973,18 @@ fn netnsParityOn(nl: *Socket) !void {
     netnsStep("waitOperUp");
     try waitOperUp(nl, d0.index);
     try waitOperUp(nl, d1.index);
+    netnsStep("linkVfs(dummy)");
+    {
+        // A dummy device has no VFs: the reply parses and the list is empty,
+        // by name and by index, and an absent device is NoSuchDevice.
+        var a = try nl.linkVfs(0, "g20");
+        defer a.deinit(gpa);
+        var b = try nl.linkVfs(d0.index, null);
+        defer b.deinit(gpa);
+        try testing.expectEqual(@as(u32, 0), a.num_vf);
+        try testing.expectEqual(@as(usize, 0), b.vfs.len);
+        try testing.expectError(error.NoSuchDevice, nl.linkVfs(0, "nonexist0"));
+    }
     netnsStep("addressAdd(lifetimes)");
     try nl.addressAdd(.{ .ifindex = d0.index, .local = &.{ 10, 20, 0, 1 }, .prefixlen = 24, .preferred_lft = 1800, .valid_lft = 3600 }, .{});
     try nl.addressAdd(.{ .ifindex = d1.index, .local = &.{ 10, 21, 0, 1 }, .prefixlen = 24 }, .{});

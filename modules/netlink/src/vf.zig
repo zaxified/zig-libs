@@ -34,7 +34,7 @@ const IFLA_VF = struct {
     const BROADCAST: u16 = 13;
 };
 const IFLA_VF_VLAN_INFO: u16 = 1;
-/// `struct ifla_vf_mac` / `ifla_vf_broadcast` carry a 32-byte address field.
+/// `struct ifla_vf_mac` / `ifla_vf_broadcast` (reported only) carry a 32-byte address field.
 pub const vf_addr_len = 32;
 pub const max_vlan = 4095;
 
@@ -61,8 +61,9 @@ pub const VfSpec = struct {
     /// `query_rss on|off`.
     rss_query_en: ?bool = null,
     trust: ?bool = null,
-    /// `IFLA_VF_BROADCAST` (1…32 bytes).
-    broadcast: ?[]const u8 = null,
+    // No `broadcast`: `IFLA_VF_BROADCAST` is report-only (`VfInfo.broadcast`).
+    // The kernel's `do_setvfinfo` has no case for it and iproute2 has no
+    // option to set it, so a field here would be accepted and do nothing.
 
     pub const Vlan = struct {
         id: u16,
@@ -77,14 +78,13 @@ pub const VfSpec = struct {
 /// spec that sets nothing.
 pub fn check(s: VfSpec) BuildError!void {
     if (s.mac) |m| if (m.len == 0 or m.len > vf_addr_len) return error.InvalidLinkAddress;
-    if (s.broadcast) |m| if (m.len == 0 or m.len > vf_addr_len) return error.InvalidLinkAddress;
     if (s.vlan) |v| {
         if (v.id > max_vlan or v.qos > 7) return error.InvalidVf;
         if (v.ethertype != 0x8100 and v.ethertype != 0x88a8) return error.InvalidVf;
     }
     if (s.mac == null and s.vlan == null and s.tx_rate == null and s.min_tx_rate == null and
         s.max_tx_rate == null and s.spoofchk == null and s.link_state == null and
-        s.rss_query_en == null and s.trust == null and s.broadcast == null) return error.NothingToChange;
+        s.rss_query_en == null and s.trust == null) return error.NothingToChange;
 }
 
 fn u32s(comptime n: usize, vals: [n]u32) [n * 4]u8 {
@@ -124,11 +124,6 @@ pub fn appendVfInfoList(gpa: Allocator, list: *std.ArrayList(u8), s: VfSpec) Bui
     if (s.link_state) |st| try codec.appendAttr(gpa, list, IFLA_VF.LINK_STATE, &u32s(2, .{ s.vf, @backingInt(st) }));
     if (s.rss_query_en) |b| try codec.appendAttr(gpa, list, IFLA_VF.RSS_QUERY_EN, &u32s(2, .{ s.vf, @intFromBool(b) }));
     if (s.trust) |b| try codec.appendAttr(gpa, list, IFLA_VF.TRUST, &u32s(2, .{ s.vf, @intFromBool(b) }));
-    if (s.broadcast) |m| {
-        var buf: [vf_addr_len]u8 = @splat(0);
-        @memcpy(buf[0..m.len], m);
-        try codec.appendAttr(gpa, list, IFLA_VF.BROADCAST, &buf);
-    }
     try codec.nestEnd(list, inner);
     try codec.nestEnd(list, outer);
 }
@@ -154,6 +149,48 @@ pub const VfInfo = struct {
     trust: ?bool = null,
     broadcast: ?[vf_addr_len]u8 = null,
 };
+
+/// `RTEXT_FILTER_*` bits of `IFLA_EXT_MASK` (linux/rtnetlink.h).
+pub const RTEXT_FILTER_VF: u32 = 1;
+pub const RTEXT_FILTER_SKIP_STATS: u32 = 8;
+/// `IFLA_EXT_MASK`.
+pub const IFLA_EXT_MASK: u16 = 29;
+/// Most VFs one `linkVfs` reply is decoded into; more are ignored (the
+/// kernel's own limit is far below, `IFLA_NUM_VF` still reports the real count).
+pub const max_vfs: usize = 4096;
+
+/// The VF view of one link reply: `IFLA_NUM_VF` and the `IFLA_VFINFO_LIST`.
+pub const VfList = struct {
+    /// `IFLA_NUM_VF` (0 when the attribute is absent).
+    num_vf: u32 = 0,
+    vfs: []VfInfo = &.{},
+
+    pub fn deinit(self: *VfList, gpa: std.mem.Allocator) void {
+        gpa.free(self.vfs);
+        self.* = .{};
+    }
+};
+
+/// Decode the attributes of one `RTM_NEWLINK` (the bytes after the
+/// `ifinfomsg`) into its VF list. Bounded by `max_vfs`.
+pub fn parseVfList(gpa: std.mem.Allocator, attrs: []const u8) (codec.Error || error{OutOfMemory})!VfList {
+    var out: std.ArrayList(VfInfo) = .empty;
+    errdefer out.deinit(gpa);
+    var n: u32 = 0;
+    var it: codec.AttrIterator = .{ .buf = attrs };
+    while (try it.next()) |a| switch (a.type) {
+        IFLA_NUM_VF => n = try a.asU32(),
+        IFLA_VFINFO_LIST => {
+            var vi = VfIterator.init(a.data);
+            while (try vi.next()) |v| {
+                if (out.items.len >= max_vfs) break;
+                try out.append(gpa, v);
+            }
+        },
+        else => {},
+    };
+    return .{ .num_vf = n, .vfs = try out.toOwnedSlice(gpa) };
+}
 
 /// Walks the payload of `IFLA_VFINFO_LIST`; each step is one `IFLA_VF_INFO`.
 /// A malformed inner attribute (wrong width) is skipped, a malformed frame

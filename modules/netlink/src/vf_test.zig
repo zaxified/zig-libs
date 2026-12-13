@@ -76,7 +76,6 @@ test "build: VfSpec refusals" {
     const cases = [_]vf.VfSpec{
         .{ .vf = 0, .mac = &.{} },
         .{ .vf = 0, .mac = &long },
-        .{ .vf = 0, .broadcast = &long },
         .{ .vf = 0, .vlan = .{ .id = 4096 } },
         .{ .vf = 0, .vlan = .{ .id = 1, .qos = 8 } },
         .{ .vf = 0, .vlan = .{ .id = 1, .ethertype = 0x0800 } },
@@ -85,7 +84,7 @@ test "build: VfSpec refusals" {
     try testing.expectError(error.NothingToChange, root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 3 } }));
     // The bounds themselves are accepted.
     const m32: [32]u8 = @splat(2);
-    const ok = try root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 0xffff_ffff, .mac = &m32, .broadcast = &m32, .vlan = .{ .id = 4095, .qos = 7 } } });
+    const ok = try root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 0xffff_ffff, .mac = &m32, .vlan = .{ .id = 4095, .qos = 7 } } });
     gpa.free(ok);
 }
 
@@ -101,8 +100,7 @@ fn firstVf(req: []const u8) !vf.VfInfo {
 
 test "parse: what the builder sends reads back, setting by setting" {
     const gpa = testing.allocator;
-    const m32: [32]u8 = @splat(7);
-    const spec: vf.VfSpec = .{ .vf = 9, .mac = &mac6, .vlan = .{ .id = 100, .qos = 5, .ethertype = 0x88a8 }, .tx_rate = 11, .min_tx_rate = 12, .max_tx_rate = 13, .spoofchk = true, .link_state = .disable, .rss_query_en = false, .trust = true, .broadcast = &m32 };
+    const spec: vf.VfSpec = .{ .vf = 9, .mac = &mac6, .vlan = .{ .id = 100, .qos = 5, .ethertype = 0x88a8 }, .tx_rate = 11, .min_tx_rate = 12, .max_tx_rate = 13, .spoofchk = true, .link_state = .disable, .rss_query_en = false, .trust = true };
     const req = try root.builders.linkSet(gpa, 1, 11, .{ .vf = spec });
     defer gpa.free(req);
     const v = try firstVf(req);
@@ -119,7 +117,7 @@ test "parse: what the builder sends reads back, setting by setting" {
     try testing.expectEqual(@as(?vf.LinkState, .disable), v.link_state);
     try testing.expectEqual(@as(?bool, false), v.rss_query_en);
     try testing.expectEqual(@as(?bool, true), v.trust);
-    try testing.expectEqualSlices(u8, &m32, &v.broadcast.?);
+    try testing.expect(v.broadcast == null); // never sent, see VfSpec
     // The plain VLAN attribute reads back with the default ethertype.
     const req2 = try root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 1, .vlan = .{ .id = 7 } } });
     defer gpa.free(req2);
@@ -149,11 +147,27 @@ test "parse: wrong-width settings are skipped, truncations never crash" {
     }
 }
 
-test "build: VfSpec with only a broadcast or only a minimum rate is complete; an empty broadcast is refused" {
+test "read: a reported IFLA_VF_BROADCAST decodes; a VfSpec has no way to send one" {
     const gpa = testing.allocator;
-    try testing.expect(std.meta.isError(root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 0, .broadcast = &.{} } })));
-    const b = try root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 0, .broadcast = &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } } });
-    defer gpa.free(b);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    const outer = try codec.nestBegin(gpa, &buf, vf.IFLA_VFINFO_LIST);
+    const inner = try codec.nestBegin(gpa, &buf, 1);
+    var addr: [32]u8 = @splat(0);
+    @memset(addr[0..6], 0xff);
+    try codec.appendAttr(gpa, &buf, 13, &addr); // IFLA_VF_BROADCAST
+    try codec.nestEnd(&buf, inner);
+    try codec.nestEnd(&buf, outer);
+    var it: codec.AttrIterator = .{ .buf = buf.items };
+    const a = (try it.next()).?;
+    var vi = vf.VfIterator.init(a.data);
+    const got = (try vi.next()).?;
+    try testing.expectEqualSlices(u8, &addr, &got.broadcast.?);
+    try testing.expect(!@hasField(vf.VfSpec, "broadcast"));
+}
+
+test "build: a minimum rate alone is complete" {
+    const gpa = testing.allocator;
     // Minimum rate alone is sent as IFLA_VF_RATE with a zero maximum.
     const r = try root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 4, .min_tx_rate = 7 } });
     defer gpa.free(r);
@@ -218,4 +232,48 @@ test "parse: widths are strict, plain VLAN beats the list, a short list entry is
     const s = try walk(gpa, &.{.{ .t = 12, .d = short.items }});
     try testing.expect(s.vlan == null);
     try testing.expectEqual(@as(u16, 0), s.vlan_list_count);
+}
+
+// `ip link show dev d0` (iproute2 6.19.0): RTM_GETLINK by name with
+// IFLA_EXT_MASK = RTEXT_FILTER_VF | RTEXT_FILTER_SKIP_STATS (9) first.
+test "read side: the request is what iproute2 sends" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const want = hex("30000000120001000100000000000000" ++ "00000000000000000000000000000000" ++ "08001d00" ++ "09000000" ++ "07000300" ++ "64300000");
+    const got = try root.builders.linkVfGet(testing.allocator, 1, 0, "d0");
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, &want, got);
+    // By index: the same message without the name, the index in ifinfomsg.
+    const byi = try root.builders.linkVfGet(testing.allocator, 1, 11, null);
+    defer testing.allocator.free(byi);
+    try testing.expectEqual(@as(usize, 32 + 8), byi.len);
+    try testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, byi[20..24], .little));
+    const long: [16]u8 = @splat('a');
+    try testing.expectError(error.InvalidName, root.builders.linkVfGet(testing.allocator, 1, 0, &long));
+}
+
+test "read side: NUM_VF and the VF list decode, a missing list is empty, junk is refused" {
+    const gpa = testing.allocator;
+    // A link reply's attributes: IFLA_NUM_VF, then the list the builder makes
+    // for a VF with a VLAN, a MAC and a trust flag.
+    const spec: vf.VfSpec = .{ .vf = 2, .mac = &mac6, .vlan = .{ .id = 7, .qos = 1 }, .trust = true };
+    const req = try root.builders.linkSet(gpa, 1, 11, .{ .vf = spec });
+    defer gpa.free(req);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try codec.appendAttrU32(gpa, &buf, vf.IFLA_NUM_VF, 3);
+    try buf.appendSlice(gpa, req[32..]);
+    var l = try vf.parseVfList(gpa, buf.items);
+    defer l.deinit(gpa);
+    try testing.expectEqual(@as(u32, 3), l.num_vf);
+    try testing.expectEqual(@as(usize, 1), l.vfs.len);
+    try testing.expectEqual(@as(u32, 2), l.vfs[0].vf);
+    try testing.expectEqual(@as(u16, 7), l.vfs[0].vlan.?.id);
+    try testing.expectEqual(@as(?bool, true), l.vfs[0].trust);
+
+    var none = try vf.parseVfList(gpa, "");
+    defer none.deinit(gpa);
+    try testing.expectEqual(@as(u32, 0), none.num_vf);
+    try testing.expectEqual(@as(usize, 0), none.vfs.len);
+    // A truncated frame is an error, and nothing leaks (testing.allocator).
+    try testing.expectError(error.Truncated, vf.parseVfList(gpa, buf.items[0 .. buf.items.len - 3]));
 }

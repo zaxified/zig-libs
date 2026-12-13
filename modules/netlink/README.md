@@ -159,7 +159,7 @@ stacks, SRv6 `seg6` (every mode; the SRH is built for you) and `seg6local` (ever
 other lightweight tunnel (BPF, ILA…) goes through `Encap.raw` with the nested attributes encoded by the caller. They read
 back as `Route.encap` / `RouteHop.encap` (`EncapInfo`, segments in `ip route` order). MPLS needs the kernel's MPLS
 modules, which a plain container often lacks.
-`LinkChange.vf` (`VfSpec`) sets SR-IOV settings of one virtual function (`ip link set dev PF vf N mac|vlan|qos|proto|rate|min_tx_rate|max_tx_rate|spoofchk|state|trust|query_rss …`); `netlink.vf.VfIterator` decodes an
+`LinkChange.vf` (`VfSpec`) sets SR-IOV settings of one virtual function (`ip link set dev PF vf N mac|vlan|qos|proto|rate|min_tx_rate|max_tx_rate|spoofchk|state|trust|query_rss …`); `Socket.linkVfs(ifindex, name)` reads a device's VF list (`ip -d link show`); `netlink.vf.VfIterator` decodes an
 `IFLA_VFINFO_LIST`. The kernel only accepts them on a device whose driver has SR-IOV ops.
 `NexthopSpec.resilient` makes a nexthop group resilient (`type resilient buckets N idle_timer T unbalanced_timer T`,
 timers in 1/100 s); `Nexthop.res` reads the arguments back and `nexthopBucketGet` / `nexthopBuckets` read the buckets.
