@@ -248,7 +248,8 @@ as "decodes to nothing" rather than as anything pointing at orientation.
 best finder triple, samples it and keeps it if `qr.decode` can read the grid, then drops the finders that
 lie inside that symbol's area (its own, and the false 1:1:3:1:1 hits in its data) and takes the next best
 triple; a triple that does not read is skipped and the search goes on (the triples are ranked once, in one pass, and the best
-`max_triple_tries` = 16 are tried per list; the list is ranked again after each symbol taken). The strict pass runs first and the relaxed one after it for what the strict pass missed, so a symbol
+`max_triple_tries` = 16 are tried per list; the list is ranked again after each symbol taken). A triple counts only if it measures a
+symbol (`cornersOf`), and those with a timing pattern between their finders (`timingEvidence` >= `min_timing_evidence`, see "Labels on a sheet") are listed first. The strict pass runs first and the relaxed one after it for what the strict pass missed, so a symbol
 is not found twice. At most `min(out.len, max_symbols = 16)` readable symbols come back, in the order found,
 all under the first transform (`ScanOptions`, as `scanAny`) that yields any; unlike `scan` and `scanAny` an
 unreadable best-effort grid is never returned, since with several symbols there is no "the" grid. quirc, rqrr
@@ -349,6 +350,23 @@ version-40-sized data field 411M / 405M / 434M (+7 %). So the relaxed list costs
 further guard was added. A frame with three or more whole finder patterns pays for the edge fits themselves: a 3x3 grid of
 decoys 64.6M / 71.9M, 5x5 65.4M / 78.8M (+20 %), the bound being `max_edge_triples` (8) fits of about 1.7M each, independent of
 the frame; the raised limit changes none of these numbers.
+
+**Labels on a sheet** (2026-12-13; `tilt sheet 3`, ZXing through `zx_dir.py`). A sheet of g x g labels of one or mixed versions (3 px a module),
+upright or turned 30 degrees, 1 to g*g/2 of them wrecked (lower right quadrant inverted: whole finders and timing, no readable data),
+6 seeds, 264 frames, 2784 readable labels. Found: ZXing 2784; 64 tries ranked by score 1708; 16 tries by score 1346 (363 lost against
+64); 16 tries ranked by timing evidence first 2426, none lost against 64. Cause: finders of the SAME corner of three different labels of
+one size are a perfect square with longer legs, so they score as well as a label's own triple (identical labels tie exactly) and fill the
+list: 3 x 3 turned equal labels read 0 of 120 with 64 tries and with 16. `timingEvidence` is the share of neighbouring modules along row 6
+and column 6 (affine grid of the finder centres, no refinement) that differ; in the sheets every label's own triple has 1.0 and the cross
+squares are mostly under 0.4 (13638 failed triples: 2881 at 1.0, the wrecked labels). Parity of the modules (`timingScore`) was measured
+first and is the wrong test here: a large symbol read at 0.35 through the unrefined grid, the neighbour differences at 0.83. Triples that
+read had 0.6 at the lowest (turned 60 degrees); nothing is dropped below the limit, those triples only stand behind the plausible ones.
+Instructions per `scanAll` (cachegrind, I(2) - I(1)), 16 tries by score / now: noise 640x480 2.33 G / 2.31 G; 5 x 5 decoys 5.11 G / 5.13 G;
+gradient 5.87 G / 5.89 G; 9 equal labels turned, 2 wrecked 7.34 G / 0.09 G; 25 mixed labels, 6 wrecked 6.70 G / 7.39 G (reads more);
+25 equal labels, 12 wrecked 2.73 G / 2.73 G; 64 tries: 5 x 5 decoys 16.3 G. Not done: twelve wrecked of 25 equal labels still lose
+about a third of the readable ones (the wrecked ones are tried again after every symbol read; remembering them gave 10 of 13 instead of
+7 on one case and nothing on another, so it was left out), `scan` takes only the best triple of each pass (a sheet of identical labels
+can give it a cross square), and the edge path (`scanByEdges`) still ranks by score alone.
 
 **`scanAll` on a frame without a symbol** (2026-12-13). It tries up to four transforms, two passes each, and used to walk up to 64
 failing triples per pass, each costing a grid fit and an alignment search, with the whole cubic triple search repeated for each:

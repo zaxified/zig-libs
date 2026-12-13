@@ -269,6 +269,48 @@ thread-sync failure the raw return value is the tid of the first thread that
 couldn't sync, not a negated errno, so `installTsync` distinguishes
 `error.ThreadSyncFailed` from a plain `error.SeccompFailed`.
 
+### seccomp user notification (supervisor)
+
+`Action.user_notif` suspends the calling thread inside the syscall and hands
+it to a supervisor (Linux 5.0+). `seccomp.installListener(prog, .{})` installs
+the filter and returns a `seccomp.notify.Notifier`:
+
+```zig
+var n = try seccomp.installListener(prog, .{}); // in the target, after noNewPrivs()
+// ... hand n.fd to the supervisor: notify.sendFd / notify.recvFd, or let the
+// supervisor take it (Notifier.findListenerFd + takeFrom, pidfd_getfd) ...
+while (true) {
+    const req = n.recv() catch |e| switch (e) {
+        error.Interrupted => continue, // EINTR: call again
+        error.TargetGone => continue, // gone before it was received
+        else => return e,
+    };
+    var path: [256]u8 = undefined;
+    const got = n.readTarget(&req, req.args[1], &path) catch |e| switch (e) {
+        error.TargetGone => continue, // nothing to answer: the target left
+        else => { try n.respond(req.id, .{ .errno = 14 }); continue; },
+    };
+    // decide on path[0..got], then EMULATE: open the file yourself and inject
+    // it with n.addFd(req.id, fd, .{ .send = true }); do not answer
+    // `.unsafe_continue` for a decision, the target can change the path after you looked.
+}
+```
+
+`respond` takes `.value`, `.errno` (1..4095) or `.unsafe_continue`; `addFd`
+installs a descriptor into the target (close-on-exec by default, `.send` makes
+the install and the answer one step). The race rules are in the module
+comment of `notify.zig`: `readTarget` opens `/proc/<pid>/mem`, validates the
+id, reads at most the buffer, validates again and wipes the bytes when the
+target is gone; CONTINUE is not a security decision; a supervisor that closes
+or dies makes the target's call fail with `ENOSYS` (close every other copy of
+the descriptor first); a target killed or interrupted leaves an invalid id
+(`error.TargetGone`, not a fault); a default of `user_notif` makes the
+target's own `sendmsg` a notified call, so the listener has to be taken by the
+supervisor or `sendmsg` allowed in the filter. `recv` may be called by several
+supervisor threads at once. The kernel's struct sizes are read at install
+time and the ioctl numbers are built from them, so a newer kernel with larger
+structs works; a smaller one is `error.SizeMismatch`.
+
 ## Testing
 
 The real enforcement tests **fork a child**, apply the restriction, attempt the
@@ -336,7 +378,7 @@ sudo zig build test-sandbox                     # adds the priv-drop tests
 ## Not provided
 
 Linux only (no `pledge`/`unveil`, no Capsicum, by design). Not built: seccomp
-`USER_NOTIF` / `TRACE` actions, x32 rules and secondary ABIs other than i386 on
+`TRACE` action, `SECCOMP_IOCTL_NOTIF_SET_FLAGS`, x32 rules and secondary ABIs other than i386 on
 x86-64, Landlock UDP rights and the other ABI 10+ additions. `FS_RESOLVE_UNIX`
 (ABI 9) is in `access.all`, masked off below ABI 9, so `initExact(.everything)`
 there is `PartiallySupported`. See SPEC.md *What is deliberately not done* and
