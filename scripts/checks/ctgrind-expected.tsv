@@ -2781,8 +2781,8 @@ omemo	ReleaseFast	codec	1	45	69e51953e4fba015	dd265277c8522b86	cpu=x86_64
 # the X25519 ladder's final identity check (curve25519.zig:77; sas 1, backup 2: key derivation and opening) and `unpadPkcs7`'s
 # accept/reject (aescbc root.zig:755; backup 1). MACs and stored bytes are declared public where they are sent, verdicts where
 # they are returned; with that declaration compiled out the rows read recovery 2, storage 1, passphrase 3, backup 13.
-matrix-sas	ReleaseFast	exchange	1	1	e0b7c81f5433a68a	ad5fa13cb92b46a6
-matrix-sas	ReleaseFast	macs	1	0	e0b7c81f5433a68a	411c1585a2183f21
+matrix-sas	ReleaseFast	exchange	1	1	f28298acad76005c	ad5fa13cb92b46a6
+matrix-sas	ReleaseFast	macs	1	0	f28298acad76005c	411c1585a2183f21
 matrix-backup	ReleaseFast	recovery	1	0	e4e239ca83262493	57f2db7316c07447
 matrix-backup	ReleaseFast	storage	1	0	e4e239ca83262493	d1751baebd8273c5
 matrix-backup	ReleaseFast	passphrase	1	0	e4e239ca83262493	d1751baebd8273c5

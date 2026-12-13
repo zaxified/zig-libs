@@ -5,5 +5,24 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — No-panic sweep. **BEHAVIOURAL, not breaking:** `Options.max_answer_memory` (512 MiB) bounds what the parse of one answer holds (bytes requested, none counted back; `error.AnswerTooBig` beyond it). std's JSON tree takes up to 93x the text of a hostile answer and an ordinary `/sync` counts about 17.5x its text, so the default passes about 29 MiB of one and `max_response` is not reachable with it: raise the limit to about 18x the text wanted, or filter; an error answer is read up to 64 KiB only; `logout` ends only the session it
+  started with (a login made by another task meanwhile stays); `api.sendEvent`, `sendState`, `createRoom`,
+  `setAccountData`, `createFilter`, `sendToDevice` give `error.InvalidArgument` for a `Value` with text that is
+  not UTF-8, a non-finite float, a `number_string` that is no JSON number, or nesting past `api.max_value_depth`
+  (it was written as an array of numbers, `nan`, or broken JSON); `Event.text` of a hand-built event with no
+  object content is null.
+- **2026-12-12** — BEHAVIOURAL: a refusal to a media download that comes from a host the token was never sent to
+  (after a cross-origin redirect) is returned as `error.Refused` as it is: no token renewal, no logout, no wait for
+  its `Retry-After`. A redirect target may be 8 KiB (was 2 KiB).
+- **2026-12-12** — Authenticated media: `Client.download`, `thumbnail`, `upload`, `uploadLimit` (streamed to a writer
+  with a size limit / from a reader of known length), `api.download/thumbnail/upload/mediaConfig`, and `media`
+  (content type, disposition and a safe file name). New errors: `TooLarge`, `SourceTooShort`, `SourceFailed`.
+- **2026-12-12** — **BEHAVIOURAL, not breaking:** `sync.Unread` counts are `u64`: 0 when the server leaves one out, or
+  the whole `unread_notifications`; `Room.highlights` and `notifications` take them at every response, as
+  matrix-sdk-base does (a count that stayed could keep a badge for good).
+- **2026-12-12** — **BEHAVIOURAL, not breaking:** `Room.naming`: a room nobody else is in, when the
+  server named no heroes, takes those who left or were banned as heroes ("Empty room (was Alice)").
+- **2026-12-12** — `Rooms.snapshot` and `Rooms.restore` (`RestoreError`): the rooms and the
+  sync token to bytes and back, versioned, checksummed, bounded against damaged input.
 - **2026-12-12** — New module: the Matrix client-server API without encryption.
   Login and token renewal, `/sync`, room state with display names, sending.

@@ -60,6 +60,21 @@ test "both devices show the same string and accept each other's MACs" {
     try testing.expectError(error.MismatchedMac, pair.alice.verifyMacContent(testing.allocator, &alice_flow, content, &.{device_key}, verified[0..1]));
 }
 
+test "verifyMacContent: lists of different lengths are an error, in both directions, and nothing is written" {
+    var pair: Pair = undefined;
+    try pair.init();
+    defer pair.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const content = try pair.alice.macContent(arena.allocator(), &alice_flow, &.{device_key});
+    var verified: [2]bool = @splat(true);
+    try testing.expectError(error.LengthMismatch, pair.bob.verifyMacContent(testing.allocator, &bob_flow, content, &.{device_key}, &verified));
+    try testing.expectEqual([2]bool{ true, true }, verified);
+    try testing.expectError(error.LengthMismatch, pair.bob.verifyMacContent(testing.allocator, &bob_flow, content, &.{ device_key, master_key }, verified[0..1]));
+    try testing.expectEqual(true, verified[0]);
+    try testing.expectError(error.LengthMismatch, pair.bob.verifyMacContent(testing.allocator, &bob_flow, content, &.{}, verified[0..1]));
+}
+
 test "every part of the flow is bound into the string and the MACs" {
     var pair: Pair = undefined;
     try pair.init();

@@ -463,6 +463,30 @@ test "no leak when an allocation fails" {
     try testing.checkAllAllocationFailures(testing.allocator, Run.all, .{ &key, &backup_key, encrypted, data });
 }
 
+test "the builders and the unlock run out of memory at every allocation and leak nothing" {
+    const Run = struct {
+        fn all(gpa: std.mem.Allocator) !void {
+            var arena: std.heap.ArenaAllocator = .init(gpa);
+            defer arena.deinit();
+            const a = arena.allocator();
+            var key: Key = .{ .bytes = sdk_key };
+            const description = try key.describe(a, io);
+            const info: secret_storage.Passphrase = .{ .salt = "salt", .iterations = 1 };
+            var with_passphrase = try key.describe(a, io);
+            try with_passphrase.object.put(a, "passphrase", try info.toValue(a));
+            var out: Key = undefined;
+            if (Key.unlock(with_passphrase, "pw", .{}, &out)) |_| {} else |err| if (err != error.WrongKey) return err;
+            _ = description;
+            _ = try backup.authData(a, &sdk_key);
+            var text: [recovery_key.text_length]u8 = undefined;
+            recovery_key.encode(&sdk_key, &text);
+            var back: [32]u8 = undefined;
+            try recovery_key.decode(&text, &back);
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, Run.all, .{});
+}
+
 // Only ReleaseFast shows a missing wipe: in safe modes `free` overwrites.
 test "freed memory holds no room key" {
     var key: backup.DecryptionKey = undefined;
