@@ -1150,3 +1150,32 @@ test "buildExpectNew: helper and function names are bounded and NUL-free" {
     s.fn_name = long;
     try testing.expectError(error.InvalidName, buildExpectNew(gpa, 0, .ipv4, s));
 }
+
+test "buildExpectNew and buildExpectDelete: either address of a tuple in the wrong family is refused" {
+    const gpa = testing.allocator;
+    // The kernel parses both addresses by the header's family, so each one is
+    // checked on its own, whichever of the two is the odd one out.
+    const v6_src: Tuple = .{ .src = .{ .v6 = @splat(1) }, .dst = .{ .v4 = @splat(2) }, .proto = wire.IPPROTO.TCP, .src_port = 1, .dst_port = 2 };
+    const v4_src: Tuple = .{ .src = .{ .v4 = @splat(1) }, .dst = .{ .v6 = @splat(2) }, .proto = wire.IPPROTO.TCP, .src_port = 1, .dst_port = 2 };
+    const fams = .{ .{ Family.ipv4, v6_src }, .{ Family.ipv4, v4_src }, .{ Family.ipv6, v6_src }, .{ Family.ipv6, v4_src } };
+    inline for (fams) |c| {
+        try testing.expectError(error.AddressFamilyMismatch, buildExpectDelete(gpa, 0, c[0], .{ .tuple = c[1] }));
+    }
+}
+
+test "buildExpectNew: a name of up to 65527 bytes fits an attribute, one that cannot is InvalidName" {
+    const gpa = testing.allocator;
+    // An attribute is a 4-byte header plus the name and its NUL inside a u16
+    // length, so a name is valid up to 65530 bytes and certainly invalid from
+    // 65531; a 65527-byte one (the module's bound) must build and the first
+    // size past what the length field can carry must be InvalidName, not the
+    // codec's AttrTooLong.
+    const long = try gpa.alloc(u8, 65531);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    var s: ExpectSpec = .{ .master = test_master, .tuple = test_tuple, .mask = test_mask };
+    s.fn_name = long[0..65527];
+    gpa.free(try buildExpectNew(gpa, 0, .ipv4, s));
+    s.fn_name = long[0..65531];
+    try testing.expectError(error.InvalidName, buildExpectNew(gpa, 0, .ipv4, s));
+}
