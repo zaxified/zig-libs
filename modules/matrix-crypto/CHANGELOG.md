@@ -11,6 +11,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   apart; one request of ours stays one verification when the server shows it under one
   event id and answers with another; what others make us refuse leaves 32 messages at most
   for a server that does not take them; ids that are not UTF-8 are refused.
+- **2026-12-13** — The backup of room keys and key files. **New:** `createBackup`, `useBackup`,
+  `stopBackup`, `backup`, `importBackup`, `exportRoomKeys`, `importRoomKeys`,
+  `request.backupPath`; requests of the kinds `backup_version` and `backup_keys`.
+  **Behaviour:** a backup key that another device sends is refused when it does not open
+  the backup in use; without a backup in use it has to be a key.
 - **2026-12-13** — Verification with QR codes and in rooms. **New:** `verificationCode`,
   `scanVerificationCode` (both off until `shows_codes`, `scans_codes` are set);
   `requestRoomVerification`, `receiveRoomVerification`, `Completed.verification`;

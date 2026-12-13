@@ -72,6 +72,8 @@ pub const Txn = struct {
     queued: u32 = 0,
     /// Our signed device keys, made once.
     device_keys: ?std.json.Value = null,
+    /// Whether there is a backup that new room keys have to go to; null: not looked up yet.
+    backs_up: ?bool = null,
     // What is counted or searched in a whole table is read once in a step, not
     // once for every event of a `/sync`. Each belongs to the file it is named after.
     verifications: ?std.ArrayList(verification.Head) = null,

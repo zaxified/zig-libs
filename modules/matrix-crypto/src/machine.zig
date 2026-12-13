@@ -7,10 +7,12 @@
 const std = @import("std");
 const matrix_json = @import("matrix-json");
 const olm = @import("olm");
+const backup_glue = @import("backup.zig");
 const burn = @import("burn.zig");
 const cross_signing = @import("cross_signing.zig");
 const gossip = @import("gossip.zig");
 const json = @import("json.zig");
+const key_file = @import("key_file.zig");
 const record = @import("record.zig");
 const olm_channel = @import("olm_channel.zig");
 const outbox = @import("outbox.zig");
@@ -51,6 +53,9 @@ pub const Blocked = share.Blocked;
 pub const LeftOut = share.LeftOut;
 pub const Verification = verification_flow.Verification;
 pub const VerificationMethods = verification_flow.Methods;
+pub const BackupStatus = backup_glue.Status;
+pub const BackupPart = backup_glue.Part;
+pub const Imported = backup_glue.Imported;
 
 pub const Owner = struct {
     pub const version = 1;
@@ -90,6 +95,8 @@ pub const Machine = struct {
     upload: ?account.Upload = null,
     /// The request that carries new cross-signing keys, once it was handed out.
     signing_upload: ?RequestId = null,
+    /// The same for a new backup.
+    backup_creation: ?RequestId = null,
     pending: todo.List = .empty,
     /// Rooms `prepareRoom` found in order. A step that changes what is known of
     /// anybody's devices empties it (`Txn.commit`).
@@ -241,11 +248,14 @@ pub const Machine = struct {
         if (try cross_signing.outgoing(arena, io, m)) |r| try out.append(arena, r);
         try todo.collect(arena, io, now_ms, m, .dirty);
         try todo.collect(arena, io, now_ms, m, .claims);
-        for (m.pending.items) |*p| try out.append(arena, switch (p.table) {
-            .dirty => try users.query(arena, p),
-            else => try olm_channel.claim(arena, p),
-        });
+        for (m.pending.items) |*p| switch (p.table) {
+            .dirty => try out.append(arena, try users.query(arena, p)),
+            .backup => {}, // after what others wait for
+            else => try out.append(arena, try olm_channel.claim(arena, p)),
+        };
         try outbox.collect(arena, m, &out);
+        if (try backup_glue.outgoing(arena, io, m)) |r| try out.append(arena, r);
+        if (try backup_glue.upload(arena, io, m)) |r| try out.append(arena, r);
         return out.items;
     }
 
@@ -296,11 +306,18 @@ pub const Machine = struct {
             m.signing_upload = null;
             return .{ .changed_users = changed };
         }
+        if (m.isBackupCreation(id)) {
+            try backup_glue.created(&t, io, response);
+            try t.commit(.durable);
+            m.backup_creation = null;
+            return .{};
+        }
         var outcome: users.Outcome = .{ .arena = arena };
         if (todo.find(m, id)) |i| {
             const p = &m.pending.items[i];
             switch (p.table) {
                 .dirty => try users.answered(&t, now_ms, p, response, &outcome),
+                .backup => try backup_glue.uploaded(&t, now_ms, p, response),
                 else => try olm_channel.claimed(&t, io, now_ms, p, response),
             }
             if (outcome.new_own_keys) try cross_signing.signThisDevice(&t, io);
@@ -324,19 +341,35 @@ pub const Machine = struct {
 
     /// The request got no answer, an error, or an answer `completed` refused. It
     /// will be made again by the next `outgoing`: waiting before that is the
-    /// caller's part. Dropped is only what the server refused of three kinds: a
+    /// caller's part. Dropped is only what the server refused of these kinds: a
     /// to-device or room message (if it carried a room key, `prepareRoom` makes a new
-    /// one for the same devices), signatures, and new cross-signing keys, also when
-    /// the user did not consent: `bootstrapCrossSigning` offers keys again.
+    /// one for the same devices), signatures, new cross-signing keys, also when
+    /// the user did not consent: `bootstrapCrossSigning` offers keys again, and a new
+    /// backup. When it refused room keys for the backup, that one is gone or no longer
+    /// the newest: `backup` is null then; ask the server and call `useBackup`.
     pub fn failed(m: *Machine, id: *const RequestId, why: Failure) CompleteError!void {
         if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
             m.upload = null;
             return;
         };
-        if (todo.find(m, id)) |i| return todo.forget(m, i);
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
+        if (todo.find(m, id)) |i| {
+            if (why == .refused and m.pending.items[i].table == .backup) {
+                try backup_glue.uploadRefused(&t, &m.pending.items[i]);
+                try t.commit(.durable);
+            }
+            return todo.forget(m, i);
+        }
+        if (m.isBackupCreation(id)) {
+            if (why == .refused) {
+                try backup_glue.refused(&t);
+                try t.commit(.durable);
+            }
+            m.backup_creation = null;
+            return;
+        }
         if (m.isSigningUpload(id)) {
             if (why == .refused) {
                 try cross_signing.refused(&t);
@@ -353,6 +386,10 @@ pub const Machine = struct {
 
     fn isSigningUpload(m: *const Machine, id: *const RequestId) bool {
         return if (m.signing_upload) |up| std.mem.eql(u8, &up, id) else false;
+    }
+
+    fn isBackupCreation(m: *const Machine, id: *const RequestId) bool {
+        return if (m.backup_creation) |b| std.mem.eql(u8, &b, id) else false;
     }
 
     pub const BootstrapWhen = cross_signing.When;
@@ -845,6 +882,122 @@ pub const Machine = struct {
         defer t.end();
         try gossip.setSecret(&t, io, name, value);
         try t.commit(.durable);
+    }
+
+    pub const CreateBackupError = Error || std.Io.RandomSecureError;
+    pub const UseBackupError = backup_glue.UseError;
+    pub const ImportBackupError = backup_glue.ImportError;
+
+    /// Make a new backup of the room keys on the server, with a new private key.
+    /// `outgoing` has the request for it and, when the server has answered that, all
+    /// room keys, a hundred in each request. It takes the place of the one that was there.
+    ///
+    /// Then put the private key (`secret` of `m.megolm_backup.v1`) into secret storage:
+    /// it is the only thing that can read the backup.
+    pub fn createBackup(m: *Machine, io: std.Io) CreateBackupError!void {
+        return burn.run(burn.machine_burn, CreateBackupError!void, createBackupBody, .{ m, io });
+    }
+
+    fn createBackupBody(m: *Machine, io: std.Io) CreateBackupError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try backup_glue.create(&t, io);
+        try t.commit(.durable);
+        m.backup_creation = null; // it had another key
+    }
+
+    /// Use the backup that is on the server: `info` is the answer of
+    /// `GET /_matrix/client/v3/room_keys/version`. Call it at the start and when the
+    /// server refused keys for the old one.
+    ///
+    /// `key` is its private key, if the user typed it in or it came from secret
+    /// storage. Without it the one that is here already or came from another device is
+    /// taken if it fits, and otherwise a signature of ours has to be on the backup,
+    /// which is enough for writing to it.
+    pub fn useBackup(m: *Machine, io: std.Io, info: Value, key: ?*const [32]u8) UseBackupError!void {
+        return burn.run(burn.machine_burn, UseBackupError!void, useBackupBody, .{ m, io, info, key });
+    }
+
+    fn useBackupBody(m: *Machine, io: std.Io, info: Value, key: ?*const [32]u8) UseBackupError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try backup_glue.use(&t, io, info, key);
+        try t.commit(.durable);
+    }
+
+    /// No key goes to the backup any more. The server keeps it until the caller
+    /// deletes it there, and this machine its private key: `setSecret` forgets that.
+    pub fn stopBackup(m: *Machine) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try backup_glue.stop(&t);
+        try t.commit(.durable);
+    }
+
+    /// The backup in use, null if there is none.
+    pub fn backup(m: *Machine, arena: Allocator) Error!?BackupStatus {
+        return burn.run(burn.machine_burn, Error!?BackupStatus, backupBody, .{ m, arena });
+    }
+
+    fn backupBody(m: *Machine, arena: Allocator) Error!?BackupStatus {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return backup_glue.status(&t, arena);
+    }
+
+    /// Take room keys out of the backup in use. `response` is what the server answers to
+    /// a GET of `request.backupPath` for the same `what`. All of a large backup at once takes
+    /// many times the memory of its text; go through it room by room then.
+    ///
+    /// Who made these keys is not proven: what they open has the trust `unknown_device`.
+    pub fn importBackup(m: *Machine, arena: Allocator, io: std.Io, what: BackupPart, response: Value) ImportBackupError!Imported {
+        return burn.run(burn.machine_burn, ImportBackupError!Imported, importBackupBody, .{ m, arena, io, what, response });
+    }
+
+    fn importBackupBody(m: *Machine, arena: Allocator, io: std.Io, what: BackupPart, response: Value) ImportBackupError!Imported {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const out = try backup_glue.import(&t, arena, io, what, response);
+        try t.commit(.durable);
+        return out;
+    }
+
+    pub const ExportKeysOptions = key_file.ExportOptions;
+    pub const ImportKeysLimits = key_file.ReadLimits;
+    pub const ImportKeysError = key_file.ReadError;
+
+    /// The text of a file with the room keys under `passphrase`, which other clients
+    /// can read. Whoever has both reads all these rooms. It takes a good part of a
+    /// second: `ExportKeysOptions.rounds`.
+    pub fn exportRoomKeys(m: *Machine, arena: Allocator, io: std.Io, passphrase: []const u8, options: ExportKeysOptions) Error![]const u8 {
+        return burn.run(burn.machine_burn, Error![]const u8, exportKeysBody, .{ m, arena, io, passphrase, options });
+    }
+
+    fn exportKeysBody(m: *Machine, arena: Allocator, io: std.Io, passphrase: []const u8, options: ExportKeysOptions) Error![]const u8 {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return key_file.write(&t, arena, io, passphrase, options);
+    }
+
+    /// Take the room keys out of such a file. Nothing is taken when it returns an error.
+    /// Whoever wrote the file knew the passphrase; who made the keys is not proven.
+    pub fn importRoomKeys(m: *Machine, arena: Allocator, io: std.Io, passphrase: []const u8, text: []const u8, limits: ImportKeysLimits) ImportKeysError!Imported {
+        return burn.run(burn.machine_burn, ImportKeysError!Imported, importKeysBody, .{ m, arena, io, passphrase, text, limits });
+    }
+
+    fn importKeysBody(m: *Machine, arena: Allocator, io: std.Io, passphrase: []const u8, text: []const u8, limits: ImportKeysLimits) ImportKeysError!Imported {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const out = try key_file.read(&t, arena, io, passphrase, text, limits);
+        try t.commit(.durable);
+        return out;
     }
 
     /// Who said that they keep the key of a session from us, and why. Anybody on

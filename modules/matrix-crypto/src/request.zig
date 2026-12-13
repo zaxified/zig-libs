@@ -3,6 +3,7 @@
 //! An HTTP request the caller is asked to send, as data.
 
 const std = @import("std");
+const backup = @import("backup.zig");
 const json = @import("json.zig");
 
 const Allocator = std.mem.Allocator;
@@ -40,6 +41,10 @@ pub const Request = struct {
         /// `body` is the content of an event for the room `room`. If that room is
         /// encrypted, send `encrypted` in its place.
         room_message,
+        /// Makes a new backup of room keys (`Machine.createBackup`).
+        backup_version,
+        /// Puts room keys into the backup.
+        backup_keys,
     };
 
     /// This `room_message` with the content that `Machine.encrypt` made of `body`
@@ -89,6 +94,31 @@ pub fn roomMessage(arena: Allocator, id: RequestId, room: []const u8, event_type
         .target = try arena.print("/_matrix/client/v3/rooms/{f}/send/{f}/{s}", .{ PathSegment{ .text = room }, PathSegment{ .text = event_type }, &id }),
         .body = content,
         .room = .{ .id = room, .event_type = event_type },
+    };
+}
+
+pub fn backupVersion(id: RequestId, body: Value) Request {
+    return .{ .id = id, .kind = .backup_version, .method = .POST, .target = "/_matrix/client/v3/room_keys/version", .body = body };
+}
+
+pub fn backupKeys(arena: Allocator, id: RequestId, version: []const u8, body: Value) Allocator.Error!Request {
+    return .{
+        .id = id,
+        .kind = .backup_keys,
+        .method = .PUT,
+        .target = try backupPath(arena, version, .all),
+        .body = body,
+    };
+}
+
+/// Where to GET keys of the backup `version` (`Machine.backup`) for `Machine.importBackup`.
+pub fn backupPath(arena: Allocator, version: []const u8, what: backup.Part) Allocator.Error![]const u8 {
+    const base = "/_matrix/client/v3/room_keys/keys";
+    const v: PathSegment = .{ .text = version };
+    return switch (what) {
+        .all => arena.print(base ++ "?version={f}", .{v}),
+        .room => |room| arena.print(base ++ "/{f}?version={f}", .{ PathSegment{ .text = room }, v }),
+        .session => |s| arena.print(base ++ "/{f}/{f}?version={f}", .{ PathSegment{ .text = s.room }, PathSegment{ .text = s.id }, v }),
     };
 }
 

@@ -4,6 +4,8 @@
 //! event of a hostile `/sync`, sessions, questions to our other devices.
 
 const std = @import("std");
+const matrix_backup = @import("matrix-backup");
+const backup_test = @import("backup_test.zig");
 const harness = @import("harness.zig");
 const gossip = @import("gossip.zig");
 const json = @import("json.zig");
@@ -621,4 +623,46 @@ test "what is counted once in a step stays right inside it" {
     for (fresh[1..2]) |e| try testing.expectEqualStrings("m.unexpected_message", e.verification.state.cancelled.code);
     try testing.expect(fresh[2].verification.state == .asked); // both before it are over
     try testing.expectEqual(1 + 3, try w.stored(.verifications)); // and number 1, which ended a moment ago
+}
+
+test "a backup the server made up costs what it says" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const io = w.fixed.io();
+    var maker: room_test.Member = undefined;
+    try maker.init(&w, bob, "BOBDEVICE");
+    const seed: [32]u8 = @splat(7);
+    var key: matrix_backup.backup.DecryptionKey = undefined;
+    key.init(&seed);
+    try w.m.useBackup(io, try json.build(a, .{ .version = "1", .algorithm = matrix_backup.backup.algorithm, .auth_data = try matrix_backup.backup.authData(a, &key.public) }), &seed);
+    const sealed = struct {
+        fn f(al: Allocator, i: std.Io, public: *const [32]u8, text: []const u8) !Value {
+            return json.build(al, .{ .session_data = try matrix_backup.backup.seal(al, i, public, text) });
+        }
+    }.f;
+    const id = try maker.sessionId();
+    const genuine = try sealed(a, io, &key.public, try json.text(a, try backup_test.exportedKey(&maker)));
+    // Entries that are nothing, that hold nothing, and one key for a room each.
+    for ([_]Value{ json.emptyObject(), try sealed(a, io, &key.public, "[[[[[[[[]]]]]]]]"), genuine }, [_]usize{ 0, 0, 1 }) |e, new| for ([_]usize{ 200, 400 }) |n| {
+        var rooms = json.emptyObject();
+        var sessions = json.emptyObject();
+        try sessions.object.put(a, id, e);
+        for (0..n) |i| try rooms.object.put(a, try a.print("!{d} {d}", .{ n, i }), try json.build(a, .{ .sessions = sessions }));
+        const response = try json.build(a, .{ .rooms = rooms });
+        const input = (try json.text(a, response)).len;
+        var meter: Meter = .{};
+        w.m.gpa = meter.allocator();
+        w.memory.gpa = meter.allocator();
+        defer w.m.gpa = testing.allocator;
+        defer w.memory.gpa = testing.allocator;
+        var arena: std.heap.ArenaAllocator = .init(meter.allocator());
+        defer arena.deinit();
+        const got = try w.m.importBackup(arena.allocator(), io, .all, response);
+        try testing.expectEqual(new * n, got.keys.len);
+        try testing.expectEqual(n - new * n, got.refused);
+        errdefer std.debug.print("{d} entries, {d} bytes: {any}\n", .{ n, input, meter });
+        try testing.expect(meter.most <= 3 * input);
+    };
 }

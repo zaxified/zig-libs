@@ -164,6 +164,39 @@ const content = try machine.encrypt(arena, now_ms, room, "m.room.message", messa
 
 `example/main.zig` is a whole conversation.
 
+## The backup of room keys
+
+A new device can read old messages only with their keys. The backup on the server
+has them, encrypted to a key that only your user has.
+
+```zig
+// At the start, and whenever machine.backup(arena) is null: what
+// GET /_matrix/client/v3/room_keys/version answers, if it is not 404.
+machine.useBackup(io, info, null) catch |err| switch (err) {
+    // Not signed by a device of the user that is known to be right. With the private
+    // key (from secret storage, `matrix-backup`) it can be used all the same.
+    error.UntrustedBackup => return askForRecoveryKey(),
+    else => |e| return e,
+};
+// No backup yet: try machine.createBackup(io). When `outgoing` is empty, put
+// machine.secret(arena, "m.megolm_backup.v1") into secret storage.
+
+const b = (try machine.backup(arena)).?; // b.waiting: keys that are not there yet
+if (b.readable) {
+    const path = try matrix_crypto.request.backupPath(arena, b.version, .{ .room = room });
+    const got = try machine.importBackup(arena, io, .{ .room = room }, try get(path));
+    // got.keys: these sessions can be read now, try their events again.
+}
+```
+
+`outgoing` has the requests that keep the backup complete. If `readable` is false, the
+private key is missing here: `requestMissingSecrets` asks your user's other devices.
+A server can write entries of its own into a backup, so messages read with a restored
+key have the trust `unknown_device`.
+
+`exportRoomKeys` and `importRoomKeys` are the same for a file under a passphrase.
+Both derive a key from it for a good part of a second: not in the thread that draws.
+
 ## The store
 
 `Store` is three functions over an ordered key/value store; `commit` has to be

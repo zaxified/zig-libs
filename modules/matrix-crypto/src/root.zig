@@ -10,7 +10,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys, encrypted messages and verification by emoji or QR code, over a caller-supplied transactional store.",
+    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys, encrypted messages, verification by emoji or QR code, and the backup and export of room keys, over a caller-supplied transactional store.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -18,10 +18,10 @@ pub const meta = .{
     .concurrency = .single_owner,
     .model_after = "matrix-sdk-crypto 0.20 (OlmMachine); Matrix specification v1.19",
     // matrix-json: signed and canonical JSON, identifiers; matrix-sas: the
-    // calculations of a verification; olm: sessions between devices;
-    // megolm: the keys of rooms; b64ct: secrets as text; wipealloc: the memory of
-    // a step.
-    .deps = .{ "matrix-json", "matrix-sas", "olm", "megolm", "b64ct", "wipealloc" },
+    // calculations of a verification; matrix-backup: the encryption of the backup and of
+    // key files; olm: sessions between devices; megolm: the keys of rooms;
+    // b64ct: secrets as text; wipealloc: the memory of a step.
+    .deps = .{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "b64ct", "wipealloc" },
 };
 
 pub const machine = @import("machine.zig");
@@ -50,6 +50,9 @@ pub const Blocked = machine.Blocked;
 pub const LeftOut = machine.LeftOut;
 pub const Verification = machine.Verification;
 pub const VerificationMethods = machine.VerificationMethods;
+pub const BackupStatus = machine.BackupStatus;
+pub const BackupPart = machine.BackupPart;
+pub const Imported = machine.Imported;
 pub const Request = request.Request;
 pub const RequestId = request.RequestId;
 pub const Store = store.Store;
@@ -71,5 +74,6 @@ test {
     _ = @import("verification_test.zig");
     _ = @import("verification_code_test.zig");
     _ = @import("verification_room_test.zig");
+    _ = @import("backup_test.zig");
     _ = @import("fuzz_test.zig");
 }

@@ -28,11 +28,11 @@ const room = "!room:example.org";
 const everyone: machine.RoomSettings = .{ .history_visibility = .shared, .recipients = .all_devices };
 pub const backup_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
-fn own(person: harness.Person) machine.CrossSigningKeys {
+pub fn own(person: harness.Person) machine.CrossSigningKeys {
     return .{ .master = @splat(person.keys), .self_signing = @splat(person.keys + 1), .user_signing = @splat(person.keys + 2) };
 }
 
-fn prepare(w: *World, m: *machine.Machine, members: []const []const u8) !void {
+pub fn prepare(w: *World, m: *machine.Machine, members: []const []const u8) !void {
     for (0..6) |_| {
         const r = try m.prepareRoom(w.a(), w.fixed.io(), t0, room, members, everyone);
         if (r.state == .ready) return;
@@ -41,13 +41,13 @@ fn prepare(w: *World, m: *machine.Machine, members: []const []const u8) !void {
     return error.NotReady;
 }
 
-fn say(w: *World, m: *machine.Machine, id: []const u8, text: []const u8) !Value {
+pub fn say(w: *World, m: *machine.Machine, id: []const u8, text: []const u8) !Value {
     const a = w.a();
     const content = try m.encrypt(a, t0, room, "m.room.message", try json.build(a, .{ .msgtype = "m.text", .body = text }));
     return harness.roomEvent(a, m.user_id, room, id, content);
 }
 
-fn expectBody(want: []const u8, d: machine.Machine.Decrypted) !void {
+pub fn expectBody(want: []const u8, d: machine.Machine.Decrypted) !void {
     try testing.expectEqualStrings(want, json.string(json.get(d.event, "content").?, "body").?);
 }
 
@@ -178,11 +178,11 @@ test "matrix-sdk-crypto gets keys and secrets from us, and we from it" {
 
 /// Alice with an identity that the device under test has the keys of, and her
 /// second device, another machine, which nobody verified.
-const Two = struct {
+pub const Two = struct {
     w: World,
     b: Other,
 
-    fn init(p: *Two) !void {
+    pub fn init(p: *Two) !void {
         try p.w.init();
         errdefer p.w.deinit();
         try p.b.init(&p.w, alice.user, "SECOND");
@@ -197,17 +197,17 @@ const Two = struct {
         try p.pumpOther();
     }
 
-    fn deinit(p: *Two) void {
+    pub fn deinit(p: *Two) void {
         p.b.deinit();
         p.w.deinit();
     }
 
-    fn pumpOther(p: *Two) !void {
+    pub fn pumpOther(p: *Two) !void {
         _ = try harness.pump(&p.w.server, &p.b.m, p.w.fixed.io(), t0);
     }
 
     /// Every device of alice hears that her devices changed.
-    fn listed(p: *Two) !void {
+    pub fn listed(p: *Two) !void {
         _ = try p.w.refresh(alice.user);
         try p.w.pumpAll();
         _ = try p.b.m.receiveSync(p.w.a(), p.w.fixed.io(), t0, .{ .devices_changed = &.{alice.user}, .next_batch = "s" });
@@ -215,7 +215,7 @@ const Two = struct {
     }
 
     /// The names of the secrets that came to the second device.
-    fn secrets(p: *Two) ![]const u8 {
+    pub fn secrets(p: *Two) ![]const u8 {
         var out: std.ArrayList(u8) = .empty;
         for (try p.b.sync()) |e| switch (e) {
             .secret => |name| try out.print(p.w.a(), "{s} ", .{name}),
@@ -225,7 +225,7 @@ const Two = struct {
         return out.items;
     }
 
-    fn verifySecond(p: *Two) !void {
+    pub fn verifySecond(p: *Two) !void {
         try p.w.m.verifyDevice(p.w.fixed.io(), "SECOND", &p.b.m.account.ed25519Key());
         try p.w.pumpAll();
     }
@@ -542,18 +542,18 @@ pub const Asking = struct {
         _ = try w.server.take(alice.user, "SECOND");
     }
 
-    fn give(p: *Asking, from: *Fake, event_type: []const u8, content: Value) !machine.ToDevice {
+    pub fn give(p: *Asking, from: *Fake, event_type: []const u8, content: Value) !machine.ToDevice {
         try from.send(event_type, content);
         const events = try p.w.receive(t0); // our own requests come back to us, too
         return events[events.len - 1];
     }
 
-    fn refused(p: *Asking, from: *Fake, event_type: []const u8, content: Value, why: machine.ToDevice.Reason) !void {
+    pub fn refused(p: *Asking, from: *Fake, event_type: []const u8, content: Value, why: machine.ToDevice.Reason) !void {
         try testing.expectEqual(why, (try p.give(from, event_type, content)).ignored.why);
     }
 
     /// The requests and cancellations that go out now, as "action id" lines.
-    fn sent(p: *Asking) ![]const u8 {
+    pub fn sent(p: *Asking) ![]const u8 {
         const a = p.w.a();
         var out: std.ArrayList(u8) = .empty;
         try p.w.pumpAll();

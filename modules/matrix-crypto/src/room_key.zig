@@ -9,6 +9,7 @@ const std = @import("std");
 const matrix_json = @import("matrix-json");
 const megolm = @import("megolm");
 const account = @import("account.zig");
+const backup = @import("backup.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
 const record = @import("record.zig");
@@ -135,22 +136,13 @@ fn sharedHistory(content: Value) bool {
 /// The content of an `m.forwarded_room_key` we believe the giver of: what it says
 /// about the maker of the key is still only a claim. Null if it is not one.
 pub fn receiveForwarded(t: *Txn, arena: Allocator, content: Value) txn.Error!?Info {
-    const a = t.arena();
     const room = json.string(content, "room_id") orelse return null;
     const session_id = json.string(content, "session_id") orelse return null;
     const text = json.string(content, "session_key") orelse return null;
     if (!validNames(room, session_id)) return null;
     const sender_key = json.key(content, "sender_key") orelse return null;
     const sender_ed25519 = json.key(content, "sender_claimed_ed25519_key") orelse return null;
-    const key = try a.create(megolm.ExportedSessionKey);
-    megolm.ExportedSessionKey.fromBase64(a, text, key) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => null,
-    };
-    const session = try a.create(megolm.InboundGroupSession);
-    megolm.InboundGroupSession.fromExportedKey(key, session) catch return null;
-    if (!std.mem.eql(u8, session_id, try session.sessionId(a))) return null;
-    return try add(t, arena, room, session_id, "", session, .{
+    return addExported(t, arena, room, session_id, text, .{
         .pickle = undefined,
         .source = .forwarded,
         .sender_key = sender_key,
@@ -161,40 +153,129 @@ pub fn receiveForwarded(t: *Txn, arena: Allocator, content: Value) txn.Error!?In
     });
 }
 
+/// A session from the backup or a key file: what `exported` makes. All of it is a claim.
+pub fn receiveExported(t: *Txn, arena: Allocator, room: []const u8, session_id: []const u8, content: Value, source: Source) txn.Error!?Info {
+    const algorithm = json.string(content, "algorithm") orelse return null;
+    if (!std.mem.eql(u8, algorithm, account.algorithms.megolm_v1) or !validNames(room, session_id)) return null;
+    const text = json.string(content, "session_key") orelse return null;
+    const sender_key = json.key(content, "sender_key") orelse return null;
+    const claimed = json.object(content, "sender_claimed_keys") orelse json.emptyObject();
+    const sender_ed25519 = json.key(claimed, "ed25519");
+    if (sender_ed25519 == null and json.get(claimed, "ed25519") != null) return null;
+    return addExported(t, arena, room, session_id, text, .{
+        .pickle = undefined,
+        .source = source,
+        .sender_key = sender_key,
+        .sender_ed25519 = sender_ed25519,
+        .sender_device = null,
+        .trust = .unknown_device,
+        .shared_history = sharedHistory(content),
+    });
+}
+
+/// Null when `text` is not the key of `session_id`.
+fn addExported(t: *Txn, arena: Allocator, room: []const u8, session_id: []const u8, text: []const u8, r: Record) txn.Error!?Info {
+    const a = t.arena();
+    const key = try a.create(megolm.ExportedSessionKey);
+    megolm.ExportedSessionKey.fromBase64(a, text, key) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    const session = try a.create(megolm.InboundGroupSession);
+    megolm.InboundGroupSession.fromExportedKey(key, session) catch return null;
+    if (!std.mem.eql(u8, session_id, try session.sessionId(a))) return null;
+    if (try here(t, arena, room, session_id, session, &r)) |known| return known;
+    return try add(t, arena, room, session_id, "", session, r);
+}
+
+/// What is here of the device that `claim` names, mostly from itself, if `session` opens
+/// nothing more. A whole backup comes back when one key is missing.
+fn here(t: *Txn, arena: Allocator, room: []const u8, session_id: []const u8, session: *megolm.InboundGroupSession, claim: *const Record) txn.Error!?Info {
+    for (try t.scan(.inbound, try t.key(&.{ room, session_id }))) |e| {
+        const r = try record.decode(Record, t.arena(), e.value);
+        // Others can pass on a key as if it was theirs: that one is not in the way.
+        if (!std.mem.eql(u8, &r.sender_key, &claim.sender_key)) continue;
+        const ours = try r.load(t);
+        if (session.firstKnownIndex() < ours.firstKnownIndex()) continue;
+        return try infoOf(arena, room, session_id, try store.part(e.key, 2), &r, ours.firstKnownIndex(), false);
+    }
+    return null;
+}
+
+const Chosen = struct { record: Record, session: *megolm.InboundGroupSession };
+
+/// Of the keys under one name the one to pass on: the word of the sender before a
+/// claim, then the surest, then the oldest.
+fn choose(t: *Txn, records: []const store.Store.Entry, with_ed25519: bool) txn.Error!?Chosen {
+    var best: ?Chosen = null;
+    for (records) |e| {
+        const r = try record.decode(Record, t.arena(), e.value);
+        if (with_ed25519 and r.sender_ed25519 == null) continue;
+        const s = try r.load(t);
+        if (best) |b| {
+            if (b.record.source.namesSender() != r.source.namesSender()) {
+                if (b.record.source.namesSender()) continue;
+            } else if (b.record.trust != r.trust) {
+                if (@backingInt(b.record.trust) > @backingInt(r.trust)) continue;
+            } else if (b.session.firstKnownIndex() <= s.firstKnownIndex()) continue;
+        }
+        best = .{ .record = r, .session = s };
+    }
+    return best;
+}
+
+fn fromFirst(a: Allocator, session: *megolm.InboundGroupSession) Allocator.Error![]const u8 {
+    const key = try a.create(megolm.ExportedSessionKey);
+    if (!session.exportAt(session.firstKnownIndex(), key)) unreachable;
+    return key.toBase64(a);
+}
+
 /// `m.forwarded_room_key` for the session, from its first known message on; null if
 /// there is no key, or nothing known of who made it.
 pub fn forward(t: *Txn, room: []const u8, session_id: []const u8) txn.Error!?Value {
     const a = t.arena();
-    var best: ?Record = null;
-    var session: *megolm.InboundGroupSession = undefined;
-    for (try t.scan(.inbound, try t.key(&.{ room, session_id }))) |e| {
-        const r = try record.decode(Record, a, e.value);
-        if (r.sender_ed25519 == null) continue;
-        const s = try r.load(t);
-        if (best) |b| {
-            // The word of the sender before a claim, then the surest, then the oldest.
-            if (b.source.namesSender() != r.source.namesSender()) {
-                if (b.source.namesSender()) continue;
-            } else if (b.trust != r.trust) {
-                if (@backingInt(b.trust) > @backingInt(r.trust)) continue;
-            } else if (session.firstKnownIndex() <= s.firstKnownIndex()) continue;
-        }
-        best = r;
-        session = s;
-    }
-    const r = best orelse return null;
-    const key = try a.create(megolm.ExportedSessionKey);
-    if (!session.exportAt(session.firstKnownIndex(), key)) unreachable;
+    const it = try choose(t, try t.scan(.inbound, try t.key(&.{ room, session_id })), true) orelse return null;
     return try json.build(a, .{
         .algorithm = account.algorithms.megolm_v1,
         .room_id = room,
         .session_id = session_id,
-        .session_key = try key.toBase64(a),
-        .sender_key = try json.base64(a, 32, &r.sender_key),
-        .sender_claimed_ed25519_key = try json.base64(a, 32, &r.sender_ed25519.?),
+        .session_key = try fromFirst(a, it.session),
+        .sender_key = try json.base64(a, 32, &it.record.sender_key),
+        .sender_claimed_ed25519_key = try json.base64(a, 32, &it.record.sender_ed25519.?),
         .forwarding_curve25519_key_chain = Value{ .array = .init(a) },
-        .shared_history = r.shared_history,
+        .shared_history = it.record.shared_history,
     });
+}
+
+pub const Exported = struct { content: Value, first_index: u32, source: Source };
+
+/// The session for the backup or a key file, null if there is no key. One is all
+/// that is kept there, so it has the first message that any key of the same ratchet opens.
+pub fn exported(t: *Txn, room: []const u8, session_id: []const u8) txn.Error!?Exported {
+    const a = t.arena();
+    const records = try t.scan(.inbound, try t.key(&.{ room, session_id }));
+    const it = try choose(t, records, false) orelse return null;
+    var session = it.session;
+    var shared = it.record.shared_history;
+    for (records) |e| {
+        const r = try record.decode(Record, a, e.value);
+        const s = try r.load(t);
+        if (s.firstKnownIndex() >= session.firstKnownIndex() or !try connected(t, s, it.session)) continue;
+        session = s;
+        shared = shared and r.shared_history;
+    }
+    return .{
+        .content = try json.build(a, .{
+            .algorithm = account.algorithms.megolm_v1,
+            .session_key = try fromFirst(a, session),
+            .sender_key = try json.base64(a, 32, &it.record.sender_key),
+            .sender_claimed_keys = .{ .ed25519 = if (it.record.sender_ed25519) |*k| @as(?[]const u8, try json.base64(a, 32, k)) else null },
+            .forwarding_curve25519_key_chain = Value{ .array = .init(a) },
+            .shared_history = shared,
+        }),
+        .first_index = session.firstKnownIndex(),
+        .source = it.record.source,
+    };
 }
 
 /// Keep `session` unless a key at least as good is here. `sender` is empty when
@@ -229,7 +310,12 @@ pub fn add(t: *Txn, arena: Allocator, room: []const u8, session_id: []const u8, 
     if (better) {
         try t.put(.inbound, k, r);
         for (try t.scan(.withheld, try t.key(&.{ room, session_id }))) |e| try t.delete(.withheld, e.key);
+        try backup.changed(t, room, session_id);
     }
+    return try infoOf(arena, room, session_id, sender, &r, first, better);
+}
+
+fn infoOf(arena: Allocator, room: []const u8, session_id: []const u8, sender: []const u8, r: *const Record, first: u32, new: bool) Allocator.Error!Info {
     return .{
         .room = try arena.dupe(u8, room),
         .session_id = try arena.dupe(u8, session_id),
@@ -237,7 +323,7 @@ pub fn add(t: *Txn, arena: Allocator, room: []const u8, session_id: []const u8, 
         .first_index = first,
         .trust = r.trust,
         .source = r.source,
-        .new = better,
+        .new = new,
     };
 }
 

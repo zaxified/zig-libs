@@ -18,7 +18,7 @@ const Fake = harness.Fake;
 const alice = harness.alice;
 const bob = "@bob:example.org";
 const t0 = harness.t0;
-const room = "!room:example.org";
+pub const room = "!room:example.org";
 
 fn body(a: std.mem.Allocator, text: []const u8) !Value {
     return json.build(a, .{ .msgtype = "m.text", .body = text });

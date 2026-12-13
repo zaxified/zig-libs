@@ -14,7 +14,11 @@ use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent::{
     Decrypted, Invalid, PlainText, UnableToDecrypt,
 };
 use matrix_sdk_crypto::{
-    types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest}, CollectStrategy, CrossSigningKeyExport, DecryptionSettings,
+    backups::MegolmV1BackupKey,
+    decrypt_room_key_export, encrypt_room_key_export,
+    olm::ExportedRoomKey,
+    store::types::BackupDecryptionKey,
+    types::{requests::{AnyOutgoingRequest, OutgoingVerificationRequest}, RoomKeyBackupInfo}, CollectStrategy, CrossSigningKeyExport, DecryptionSettings,
     EncryptionSettings, EncryptionSyncChanges, LocalTrust, OlmMachine, QrVerificationState, TrustRequirement,
     UserIdentity, Verification, VerificationRequestState,
     matrix_sdk_qrcode::QrVerificationData,
@@ -22,6 +26,7 @@ use matrix_sdk_crypto::{
 use ruma::{
     api::{
         client::{
+            backup::{add_backup_keys::v3 as add_backup_keys, KeyBackupData, RoomKeyBackup},
             keys::{
                 claim_keys::v3 as claim, get_keys::v3 as query, upload_keys::v3 as upload,
                 upload_signatures::v3 as signatures,
@@ -37,7 +42,7 @@ use ruma::{
     },
     exports::http,
     serde::Base64,
-    DeviceId, EventId, OwnedUserId, RoomId, TransactionId, UserId,
+    DeviceId, EventId, OwnedRoomId, OwnedUserId, RoomId, TransactionId, UserId,
 };
 use serde_json::{from_value, json, to_value, value::to_raw_value, Value};
 
@@ -142,6 +147,7 @@ impl Peer {
                     "to_device" => m.mark_request_as_sent(id, &parsed::<to_device::Response>(body)?).await?,
                     "room_message" => m.mark_request_as_sent(id, &parsed::<room_message::Response>(body)?).await?,
                     "signatures" => m.mark_request_as_sent(id, &parsed::<signatures::Response>(body)?).await?,
+                    "backup_keys" => m.mark_request_as_sent(id, &parsed::<add_backup_keys::Response>(body)?).await?,
                     other => return Err(format!("no request kind {other}").into()),
                 }
                 Ok(Value::Null)
@@ -438,6 +444,69 @@ impl Peer {
                     })
                     .await?;
                 Ok(json!([status.has_master, status.has_self_signing, status.has_user_signing]))
+            }
+            // A new backup, signed, as the body for the server.
+            "backup_create" => {
+                let key = BackupDecryptionKey::new();
+                let mut info = key.to_backup_info();
+                m.backup_machine().sign_backup(&mut info).await?;
+                Ok(json!({ "info": info, "key": key.to_base64() }))
+            }
+            "backup_enable" => {
+                let version = text(c, "version")?.to_owned();
+                let public = match c["key"].as_str() {
+                    None => MegolmV1BackupKey::from_base64(text(c, "public_key")?)?,
+                    Some(k) => {
+                        let key = BackupDecryptionKey::from_base64(k)?;
+                        let public = key.megolm_v1_public_key();
+                        m.backup_machine().save_decryption_key(Some(key), Some(version.clone())).await?;
+                        public
+                    }
+                };
+                public.set_version(version);
+                m.backup_machine().enable_backup_v1(public).await?;
+                Ok(Value::Null)
+            }
+            "backup_verify" => {
+                let info: RoomKeyBackupInfo = from_value(c["info"].clone())?;
+                let v = m.backup_machine().verify_backup(info, false).await?;
+                Ok(json!({ "trusted": v.trusted(), "device": v.device_signature.trusted(),
+                           "identity": v.user_identity_signature.trusted() }))
+            }
+            "backup" => Ok(match m.backup_machine().backup().await? {
+                None => Value::Null,
+                Some((id, r)) => {
+                    json!({ "id": id, "kind": "backup_keys", "body": { "version": r.version, "rooms": r.rooms } })
+                }
+            }),
+            "backup_counts" => {
+                let n = m.backup_machine().room_key_counts().await?;
+                Ok(json!({ "total": n.total, "backed_up": n.backed_up }))
+            }
+            // What `GET /room_keys/keys` answered, opened and taken in.
+            "backup_import" => {
+                let key = BackupDecryptionKey::from_base64(text(c, "key")?)?;
+                let rooms: BTreeMap<OwnedRoomId, RoomKeyBackup> = from_value(c["rooms"].clone())?;
+                let mut keys = Vec::new();
+                for (room, sessions) in rooms {
+                    for (id, data) in sessions.sessions {
+                        let data: KeyBackupData = data.deserialize()?;
+                        let opened = key.decrypt_session_data(data.session_data)?;
+                        keys.push(ExportedRoomKey::from_backed_up_room_key(room.clone(), id, opened));
+                    }
+                }
+                let r = m.store().import_room_keys(keys, Some(text(c, "version")?), |_, _| {}).await?;
+                Ok(json!({ "new": r.imported_count, "all": r.total_count }))
+            }
+            "export_keys" => {
+                let keys = m.store().export_room_keys(|_| true).await?;
+                let rounds = c["rounds"].as_u64().unwrap_or(1000) as u32;
+                Ok(json!(encrypt_room_key_export(&keys, text(c, "passphrase")?, rounds)?))
+            }
+            "import_keys" => {
+                let keys = decrypt_room_key_export(text(c, "text")?.as_bytes(), text(c, "passphrase")?)?;
+                let r = m.store().import_exported_room_keys(keys, |_, _| {}).await?;
+                Ok(json!({ "new": r.imported_count, "all": r.total_count }))
             }
             other => Err(format!("no operation {other}").into()),
         }

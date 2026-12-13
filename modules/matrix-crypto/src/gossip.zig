@@ -9,6 +9,7 @@ const b64 = @import("b64ct").standard_no_pad;
 const matrix_json = @import("matrix-json");
 const megolm = @import("megolm");
 const account = @import("account.zig");
+const backup = @import("backup.zig");
 const cross_signing = @import("cross_signing.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
@@ -247,13 +248,15 @@ pub fn secretSent(t: *Txn, arena: Allocator, io: std.Io, sender: []const u8, m: 
     const keys = try t.arena().create(cross_signing.PrivateKeys);
     keys.* = .{};
     if (crossSigningSeed(keys, name)) |seed| {
-        seed.* = try decodeSeed(t.arena(), value) orelse return .{ .refused = .wrong_secret };
+        seed.* = (try decodeKey(t.arena(), value) orelse return .{ .refused = .wrong_secret }).*;
         cross_signing.import(t, io, keys) catch |err| return switch (err) {
             error.WrongKeys, error.OwnIdentityUnknown => .{ .refused = .wrong_secret },
             else => |e| e,
         };
     } else {
         if (value.len > max_secret_length) return .{ .refused = .too_large };
+        // The only other one we ask for is `backup_secret`.
+        if (!try backup.opens(t, value)) return .{ .refused = .wrong_secret };
         try t.putBytes(.secrets, name, value);
     }
     try stopAsking(t, io, .{ .secret = name });
@@ -269,11 +272,16 @@ fn askedAs(t: *Txn, id: []const u8) txn.Error!?[]const u8 {
     return null;
 }
 
-fn decodeSeed(a: Allocator, text: []const u8) Allocator.Error!?[32]u8 {
+/// A private key as these messages carry it. `a` has to wipe.
+pub fn encodeKey(a: Allocator, key: *const [32]u8) Allocator.Error![]const u8 {
+    return b64.encode(try a.alloc(u8, b64.encodedLen(key.len)), key);
+}
+
+pub fn decodeKey(a: Allocator, text: []const u8) Allocator.Error!?*const [32]u8 {
     if ((b64.decodedLen(text) catch return null) != 32) return null;
     const out = try a.create([32]u8);
     _ = b64.decode(out, text) catch return null;
-    return out.*;
+    return out;
 }
 
 // ---- secrets ----
@@ -289,8 +297,9 @@ fn crossSigningSeed(k: *cross_signing.PrivateKeys, name: []const u8) ?*?[32]u8 {
 
 /// Ask for the private cross-signing keys and the backup key, as far as they are missing.
 pub fn askMissing(t: *Txn, io: std.Io, now_ms: i64, again: bool) txn.Error!void {
-    for (cross_signing_secrets ++ [_][]const u8{backup_secret}) |name|
+    for (cross_signing_secrets) |name|
         if (try secret(t, name) == null) try ask(t, io, now_ms, .{ .secret = name }, 0, again);
+    if (try backup.keyMissing(t)) try ask(t, io, now_ms, .{ .secret = backup_secret }, 0, again);
 }
 
 /// The text `m.secret.send` carries.
@@ -298,9 +307,7 @@ pub fn secret(t: *Txn, name: []const u8) txn.Error!?[]const u8 {
     const keys = try t.arena().create(cross_signing.PrivateKeys);
     const seed = crossSigningSeed(keys, name) orelse return t.getBytes(.secrets, name);
     try cross_signing.@"export"(t, keys);
-    const s = &(seed.* orelse return null);
-    const out = try t.arena().alloc(u8, b64.encodedLen(s.len));
-    return b64.encode(out, s);
+    return try encodeKey(t.arena(), &(seed.* orelse return null));
 }
 
 pub const SetSecretError = txn.Error || error{
@@ -428,7 +435,7 @@ fn serve(t: *Txn, io: std.Io, name: []const u8, id: []const u8, what: What) txn.
         .room_key => |k| .{ "m.forwarded_room_key", try room_key.forward(t, k.room, k.session_id) orelse return .missing },
         .secret => |s| .{ "m.secret.send", try json.build(t.arena(), .{
             .request_id = id,
-            .secret = try secret(t, s) orelse return .missing,
+            .secret = if (std.mem.eql(u8, s, backup_secret) and try backup.keyMissing(t)) return .missing else try secret(t, s) orelse return .missing,
         }) },
     };
     const encrypted = (olm_channel.encrypt(t, t.m.user_id, &r, event_type, content) catch |err| switch (err) {

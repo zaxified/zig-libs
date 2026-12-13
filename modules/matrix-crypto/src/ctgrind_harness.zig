@@ -22,6 +22,10 @@
 //! - **`signing`** — new cross-signing keys offered and taken, this device and
 //!   another user signed, the private keys given out and taken back.
 //!
+//! - **`backup`** — a new backup, its stored private key at work: a stored room
+//!   key goes there, and another machine takes it out with the private key.
+//! - **`file`** — the same with a file under a passphrase.
+//!
 //! Public by contract (`public.zig`): signatures, encrypted messages, and the
 //! text of a decrypted message, because it is JSON; the emoji and numbers to compare.
 //! The harness declares the code public where the camera sees it.
@@ -30,6 +34,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const megolm = @import("megolm");
 const olm = @import("olm");
+const gossip = @import("gossip.zig");
 const record = @import("record.zig");
 const root = @import("root.zig");
 const store = root.store;
@@ -94,7 +99,7 @@ const TaintStore = struct {
         const s: *TaintStore = @ptrCast(@alignCast(ctx));
         for (ops) |op| if (op.value) |v| {
             if (s.written) |w| switch (op.table) {
-                .meta, .outbound, .inbound, .olm_sessions, .verifications => try w.appendSlice(std.heap.page_allocator, v), // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
+                .meta, .outbound, .inbound, .olm_sessions, .verifications, .secrets => try w.appendSlice(std.heap.page_allocator, v), // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
                 else => {},
             };
             memcheck.makeMemDefined(v);
@@ -124,6 +129,8 @@ fn taintRecord(table: store.Table, key: []const u8, v: []u8) void {
         }
         return;
     }
+    if (table == .meta and std.mem.startsWith(u8, key, "backup_new")) return memcheck.makeMemUndefined(v[1..]);
+    if (table == .secrets) return memcheck.makeMemUndefined(v);
     if (table == .verifications) {
         var copy: [1 << 12]u8 = undefined;
         const clean = copy[0..v.len];
@@ -184,6 +191,8 @@ const Party = struct {
     inbox: std.ArrayList(Value) = .empty,
     /// Master, self-signing, user-signing.
     cross_signing: ?[3]Value = null,
+    backup: Value = .null,
+    backed_up: Value = .null,
 
     fn open(p: *Party, gpa: Allocator, io: std.Io) !void {
         p.stored = .{ .memory = .init(gpa) };
@@ -254,6 +263,17 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
         },
         .signatures_upload => return found,
         .room_message => return error.NoRoom,
+        .backup_version => {
+            from.backup = try object(arena, "version", .{ .string = "1" });
+            for ([_][]const u8{ "algorithm", "auth_data" }) |name| try from.backup.object.put(arena, name, sent.get(name).?);
+            return object(arena, "version", .{ .string = "1" });
+        },
+        .backup_keys => {
+            from.backed_up = r.body;
+            var out = try object(arena, "etag", .{ .string = "1" });
+            try out.object.put(arena, "count", .{ .integer = 1 });
+            return out;
+        },
     }
 }
 
@@ -263,7 +283,7 @@ fn object(arena: Allocator, name: []const u8, value: Value) !Value {
     return .{ .object = map };
 }
 
-const Target = enum { upload, share, receive, room, signing, sas, code };
+const Target = enum { upload, share, receive, room, signing, sas, code, backup, file };
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
@@ -387,6 +407,31 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         if (taint) alice.taint();
         alice.stored.written = written;
         try prepare(arena, io, people, alice, &.{ alice.user, bob.user, carol.user });
+        return;
+    }
+    if (target == .backup or target == .file) {
+        for ([_]*Party{ alice, bob }) |p| {
+            if (taint) p.taint();
+            p.stored.written = written;
+        }
+        const got = if (target == .backup) blk: {
+            try alice.machine.createBackup(io);
+            for (0..2) |_| try pump(arena, io, people, alice);
+            // The base64 of the key, as the user's other device would get it.
+            const text = (try alice.machine.secret(arena, "m.megolm_backup.v1")).?;
+            const key = (try gossip.decodeKey(arena, text)).?;
+            try bob.machine.useBackup(io, alice.backup, key);
+            break :blk try bob.machine.importBackup(arena, io, .all, alice.backed_up);
+        } else blk: {
+            const passphrase = try arena.dupe(u8, "correct horse battery");
+            if (taint) taintHere(passphrase);
+            const text = try alice.machine.exportRoomKeys(arena, io, passphrase, .{ .rounds = 2 });
+            try written.appendSlice(arena, text);
+            // The module gives the file away as public: what it was made from shows the taint.
+            for (try alice.stored.it().scan(arena, .inbound, "", null, 1)) |e| try written.appendSlice(arena, e.value);
+            break :blk try bob.machine.importRoomKeys(arena, io, passphrase, text, .{});
+        };
+        if (got.keys.len != 1) return error.NoRoomKey;
         return;
     }
     if (target == .receive) {
