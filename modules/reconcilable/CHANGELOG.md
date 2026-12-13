@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `src/workqueue.zig` gained tests only (a model over every operation and the clock, the backoff cap, equal-deadline order, the end of the clock, heap shapes); the SPEC now states the order of equal deadlines that the queue already kept.
+
 - **2026-12-13** — **ADDED:** `RateLimitingQueue(Key)` (`src/workqueue.zig`, exported with `RateLimitingQueueOptions`): a standalone queue shaped after client-go's `workqueue` (`add`, `get(now)`, `done`, `len`, `addAfter`, `addRateLimited`, `forget`, `numRequeues`, `shutDown`, `nextDue`, `sleepFor`), bounded, no clock, no thread. Expected orders from running client-go v0.37.0 (`tools/workqueue-probe`). `Reconciler` and `WorkQueue` are unchanged. Delta mutation: not yet run.
 
 - **2026-10-18** — Ported to Zig 0.17.0. `assertPlainKey` iterates `field_types` of struct/union. Also: comptime `strRepeat` helper quota raised.
