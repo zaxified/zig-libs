@@ -25,6 +25,10 @@
 //	/frag          the server sends a 4096-byte text message in fragments,
 //	               then echoes; the client sends it back
 //	/frag-deflate  the same, compressed
+//	/takeover      /echo with permessage-deflate WITH context takeover (coder only:
+//	               gorilla v1.5.3 has none, its offer and response name both
+//	               no_context_takeover parameters unconditionally)
+//	/frag-takeover /frag with context takeover (coder only)
 //
 // An echo handler records `closed=<code> msgs=<n> proto=<p|-> ext=<0|1>`
 // (`closed=err:<text>` when the connection ended without a close frame).
@@ -36,6 +40,8 @@
 //	deflate        the suite with permessage-deflate offered
 //	frag           one 4096-byte text message written in four fragments
 //	frag-deflate   the same with permessage-deflate offered
+//	takeover       the suite plus six repetitive/random messages (one > 32 KiB), context takeover
+//	frag-takeover  frag with context takeover
 //	ping           a ping, its pong awaited, then close 1000
 //	sping          (on /ping) the server's ping answered, its "ping-ok" read
 //	close          close with 4001 "zl-client-bye", the echo checked
@@ -91,6 +97,51 @@ func suite() []msg {
 		out = append(out, msg{true, pattern(n, true)}, msg{false, pattern(n, false)})
 	}
 	out = append(out, msg{true, []byte("žluťoučký kůň úpěl ďábelské ódy — 😀 €")})
+	return out
+}
+
+// The extra messages of the takeover scenarios, same recipe as
+// takeover_oracle.py and interop.zig: repetitive text from a 16-word pool and
+// xorshift32 bytes, so that messages refer to earlier ones and one is larger
+// than the 32 KiB window.
+var takeoverWords = []string{"alpha", "beta", "gamma", "delta", "{\"id\":", "\"name\":", "42,", "true", "null", "\"x\"",
+	"hello", "world", "payload", "stream", "window", "deflate"}
+
+func xs(x uint32) uint32 {
+	x ^= x << 13
+	x ^= x >> 17
+	x ^= x << 5
+	return x
+}
+
+func genText(n int, seed uint32) []byte {
+	var out []byte
+	x := seed
+	for len(out) < n {
+		x = xs(x)
+		out = append(out, takeoverWords[x%16]...)
+		out = append(out, ' ')
+	}
+	return out[:n]
+}
+
+func genRand(n int, seed uint32) []byte {
+	out := make([]byte, n)
+	x := seed
+	for i := range out {
+		x = xs(x)
+		out[i] = byte(x >> 8)
+	}
+	return out
+}
+
+// suiteFor is suite() plus, for the takeover scenarios, the extra messages.
+func suiteFor(scenario string) []msg {
+	out := suite()
+	if strings.HasSuffix(scenario, "takeover") {
+		out = append(out, msg{true, genText(600, 3)}, msg{false, genRand(33000, 5)}, msg{true, genText(600, 3)},
+			msg{true, genText(40000, 8)}, msg{false, genRand(5000, 6)}, msg{true, []byte{}})
+	}
 	return out
 }
 
@@ -183,6 +234,9 @@ func coderHandler(rep *reports) http.HandlerFunc {
 		if strings.HasSuffix(r.URL.Path, "deflate") {
 			opts.CompressionMode = coder.CompressionNoContextTakeover
 		}
+		if strings.HasSuffix(r.URL.Path, "takeover") {
+			opts.CompressionMode = coder.CompressionContextTakeover
+		}
 		c, err := coder.Accept(w, r, opts)
 		if err != nil {
 			rep.put(id, "accept:"+strings.ReplaceAll(err.Error(), " ", "_"))
@@ -194,7 +248,7 @@ func coderHandler(rep *reports) http.HandlerFunc {
 		defer cancel()
 		tail := fmt.Sprintf(" proto=%s ext=%s", orDash(c.Subprotocol()), extFlag(w.Header()))
 		switch p := r.URL.Path; {
-		case p == "/echo" || p == "/deflate":
+		case p == "/echo" || p == "/deflate" || p == "/takeover":
 			rep.put(id, coderEcho(ctx, c, 0)+tail)
 		case p == "/ping":
 			done := make(chan string, 1)
@@ -216,7 +270,7 @@ func coderHandler(rep *reports) http.HandlerFunc {
 			} else {
 				rep.put(id, "closed=ok"+tail)
 			}
-		case p == "/frag" || p == "/frag-deflate":
+		case p == "/frag" || p == "/frag-deflate" || p == "/frag-takeover":
 			// coder's Writer sends every Write as one frame (compressed
 			// ones as the flate writer flushes), the fin frame on Close.
 			mw, err := c.Writer(ctx, coder.MessageText)
@@ -378,6 +432,9 @@ func coderClient(url, scenario string) string {
 	if strings.HasSuffix(scenario, "deflate") {
 		opts.CompressionMode = coder.CompressionNoContextTakeover
 	}
+	if strings.HasSuffix(scenario, "takeover") {
+		opts.CompressionMode = coder.CompressionContextTakeover
+	}
 	if scenario == "subproto" {
 		opts.Subprotocols = []string{"chat", "echo"}
 	}
@@ -389,8 +446,8 @@ func coderClient(url, scenario string) string {
 	c.SetReadLimit(4 << 20)
 	ext := "ext=" + extFlag(resp.Header)
 	switch scenario {
-	case "echo", "deflate":
-		for i, m := range suite() {
+	case "echo", "deflate", "takeover":
+		for i, m := range suiteFor(scenario) {
 			typ := coder.MessageBinary
 			if m.text {
 				typ = coder.MessageText
@@ -409,8 +466,8 @@ func coderClient(url, scenario string) string {
 		if err := c.Close(coder.StatusNormalClosure, ""); err != nil {
 			return "err close: " + err.Error()
 		}
-		return fmt.Sprintf("ok msgs=%d %s", len(suite()), ext)
-	case "frag", "frag-deflate":
+		return fmt.Sprintf("ok msgs=%d %s", len(suiteFor(scenario)), ext)
+	case "frag", "frag-deflate", "frag-takeover":
 		mw, err := c.Writer(ctx, coder.MessageText)
 		if err != nil {
 			return "err writer: " + err.Error()

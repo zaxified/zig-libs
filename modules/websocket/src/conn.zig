@@ -57,13 +57,31 @@ pub const Hooks = struct {
 pub const Deflate = struct {
     /// Receiving: see `Connection.compressed_buf`.
     compressed_buf: []u8,
-    window: *deflate.Window,
-    /// Sending: messages of at least `min_size` bytes go through it
-    /// (coder/websocket's threshold without context takeover is 512).
-    compressor: *deflate.Compressor,
-    /// Room for one compressed message; a message that would not fit, or
-    /// would not shrink, is sent uncompressed.
+    /// What the handshake agreed on (`ServerAccept.deflate` /
+    /// `ClientVerifyResult.deflate`). The default is no context takeover
+    /// in either direction, the only mode before `deflate.Takeover` existed.
+    params: deflate.Params = .{},
+    /// Receiving when the peer does not keep its context (the default):
+    /// the decoder's window, which may be shared between connections that
+    /// never receive at the same time.
+    window: ?*deflate.Window = null,
+    /// Receiving when the peer keeps its context (`params.peerKeepsContext`):
+    /// this connection's own decoder state.
+    inflater: ?*deflate.Inflater = null,
+    /// Sending when we do not keep our context (the default): messages of
+    /// at least `min_size` bytes go through it.
+    compressor: ?*deflate.Compressor = null,
+    /// Sending when we keep our context (`params.weKeepContext`): this
+    /// connection's own compressor.
+    context_compressor: ?*deflate.ContextCompressor = null,
+    /// Room for one compressed message. Without context takeover a message
+    /// that would not fit or would not shrink is sent uncompressed; with it
+    /// a message is sent uncompressed only when `out_buf` is shorter than
+    /// `deflate.compressBound` of it (a message that did not shrink is sent
+    /// compressed all the same, the context has to see it).
     out_buf: []u8,
+    /// coder/websocket's threshold is 512 without context takeover and 128
+    /// with it.
     min_size: usize = 512,
     level: u4 = 1,
 };
@@ -94,11 +112,24 @@ pub const InitError = error{
     /// `opts.deflate.compressed_buf` is not longer than
     /// `deflate.inflate_tail.len` (see `Connection.enableDeflate`).
     BufferTooSmall,
+    /// The negotiated `opts.deflate.params` need state the options do not
+    /// carry: an `inflater` when the peer keeps its context, a `window`
+    /// when it does not, a `context_compressor` when we keep ours, a
+    /// `compressor` when we do not. Starting anyway would corrupt every
+    /// message after the first.
+    MissingInflater,
+    MissingWindow,
+    MissingContextCompressor,
+    MissingCompressor,
 };
 
 /// What `Conn.writeMessage` can fail with: `WriteError`, or an opcode that is
 /// not `.text` or `.binary`.
 pub const WriteMessageError = WriteError || error{
+    /// A context-keeping compressor (`Deflate.context_compressor`) failed
+    /// half way: the peer cannot follow the stream any more, end the
+    /// connection. Sticky.
+    ContextBroken,
     /// `writeMessage` sends data messages only: a control or continuation
     /// opcode (ping and close have their own calls, `ping` and `close`).
     InvalidOpcode,
@@ -139,7 +170,12 @@ pub const Conn = struct {
             .conn = .init(role, message_buf, opts.max_frame_size),
             .opts = opts,
         };
-        if (opts.deflate) |d| try c.conn.enableDeflate(d.compressed_buf, d.window);
+        if (opts.deflate) |d| {
+            try c.conn.enableDeflateParams(d.compressed_buf, d.params, d.window, d.inflater);
+            if (d.params.weKeepContext(role)) {
+                if (d.context_compressor == null) return error.MissingContextCompressor;
+            } else if (d.compressor == null) return error.MissingCompressor;
+        }
         return c;
     }
 
@@ -282,8 +318,12 @@ pub const Conn = struct {
     pub fn writeMessage(c: *Conn, opcode: frame.Opcode, payload: []const u8) WriteMessageError!void {
         if (opcode != .text and opcode != .binary) return error.InvalidOpcode;
         if (c.opts.deflate) |d| if (payload.len >= d.min_size) {
-            if (d.compressor.compressMessage(payload, d.out_buf, d.level)) |z| {
-                try frame.writeFrame(c.writer, .{ .opcode = opcode, .payload = z, .mask_key = c.maskKey(), .compressed = true });
+            const z = if (d.params.weKeepContext(c.conn.role))
+                try d.context_compressor.?.compressMessage(payload, d.out_buf, d.level)
+            else
+                d.compressor.?.compressMessage(payload, d.out_buf, d.level);
+            if (z) |zz| {
+                try frame.writeFrame(c.writer, .{ .opcode = opcode, .payload = zz, .mask_key = c.maskKey(), .compressed = true });
                 return c.writer.flush();
             }
         };

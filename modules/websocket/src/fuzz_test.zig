@@ -6,7 +6,7 @@
 //! `handshake.zig` (`response`, `response-mutated`, `request`, `request-mutated`),
 //! `frame.zig` (`frame`, `close`), `connection.zig` (`connection`) and
 //! `deflate.zig` (`extensions`, `inflate`, `deflate-connection`), `conn.zig`
-//! (`conn-direct`). A
+//! (`conn-direct`), `takeover_test.zig` (`takeover-roundtrip`, `takeover-hostile`). A
 //! `-mutated` twin takes one corpus seed and flips a few octets, because
 //! random octets never parse as an HTTP head.
 //!
@@ -44,6 +44,12 @@ pub const Label = enum {
     conn_direct_frame,
     conn_stream_ended,
     conn_stream_failed,
+    takeover_plain_message,
+    takeover_message_ok,
+    takeover_too_large,
+    takeover_poisoned_refused,
+    takeover_hostile_refused,
+    takeover_hostile_accepted,
 };
 var reach: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 

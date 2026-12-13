@@ -68,7 +68,7 @@ const go_dir = "modules/websocket/tools/go_oracle";
 const frag_len = 4096;
 const capture_dir = "modules/websocket/src/testdata/interop";
 /// The scenarios `--capture` keeps (each also names its `/path`).
-const captured = [_][]const u8{ "deflate", "frag", "frag-deflate", "sping", "ping", "close", "servclose" };
+const captured = [_][]const u8{ "deflate", "frag", "frag-deflate", "sping", "ping", "close", "servclose", "takeover", "frag-takeover" };
 
 fn isCaptured(scenario: []const u8) bool {
     for (captured) |c| if (std.mem.eql(u8, c, scenario)) return true;
@@ -124,10 +124,66 @@ const suite_utf8 = "žluťoučký kůň úpěl ďábelské ódy — 😀 €";
 const suite_count = suite_lens.len * 2 + 1;
 
 /// The i-th message of the suite (the Go side's `suite()`), into `buf`.
-fn suiteMsg(i: usize, buf: []u8) struct { opcode: frame.Opcode, data: []const u8 } {
+const Msg = struct { opcode: frame.Opcode, data: []const u8 };
+
+fn suiteMsg(i: usize, buf: []u8) Msg {
     if (i == suite_count - 1) return .{ .opcode = .text, .data = suite_utf8 };
     const text = i % 2 == 0;
     return .{ .opcode = if (text) .text else .binary, .data = pattern(buf[0..suite_lens[i / 2]], text) };
+}
+
+/// The takeover scenarios' extra messages (the Go side's `suiteFor`; recipe
+/// of `tools/takeover_oracle.py`): repetitive text from a 16-word pool and
+/// xorshift32 bytes, so that messages refer to earlier ones, one is larger
+/// than the 32 KiB window and one is empty.
+const takeover_extra = 6;
+
+fn xs(x_in: u32) u32 {
+    var x = x_in;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    return x;
+}
+
+fn genText(buf: []u8, seed: u32) []u8 {
+    const words = [16][]const u8{ "alpha", "beta", "gamma", "delta", "{\"id\":", "\"name\":", "42,", "true", "null", "\"x\"", "hello", "world", "payload", "stream", "window", "deflate" };
+    var x = seed;
+    var at: usize = 0;
+    while (at < buf.len) {
+        x = xs(x);
+        for (words[x % 16]) |c| {
+            if (at == buf.len) break;
+            buf[at] = c;
+            at += 1;
+        }
+        if (at < buf.len) {
+            buf[at] = ' ';
+            at += 1;
+        }
+    }
+    return buf;
+}
+
+fn genRand(buf: []u8, seed: u32) []u8 {
+    var x = seed;
+    for (buf) |*b| {
+        x = xs(x);
+        b.* = @truncate(x >> 8);
+    }
+    return buf;
+}
+
+/// Message `i` of the takeover suite: the plain suite, then the extras.
+fn takeoverMsg(i: usize, buf: []u8) Msg {
+    if (i < suite_count) return suiteMsg(i, buf);
+    return switch (i - suite_count) {
+        0, 2 => .{ .opcode = .text, .data = genText(buf[0..600], 3) },
+        1 => .{ .opcode = .binary, .data = genRand(buf[0..33000], 5) },
+        3 => .{ .opcode = .text, .data = genText(buf[0..40000], 8) },
+        4 => .{ .opcode = .binary, .data = genRand(buf[0..5000], 6) },
+        else => .{ .opcode = .text, .data = buf[0..0] },
+    };
 }
 
 // ── the watchdog ───────────────────────────────────────────────────────────
@@ -201,19 +257,31 @@ fn queryValue(query: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-/// The deflate state one side of a connection needs (`conn.Deflate`).
+/// The deflate state one side of a connection needs (`conn.Deflate`): what
+/// the negotiated `params` ask for, and the per-message pair besides.
 const DeflateState = struct {
     cbuf: []u8,
+    params: deflate.Params,
     window: *deflate.Window,
     compressor: *deflate.Compressor,
+    inflater: *deflate.Inflater,
+    context_compressor: *deflate.ContextCompressor,
     out: []u8,
 
-    fn init(gpa: std.mem.Allocator) !DeflateState {
+    fn init(gpa: std.mem.Allocator, params: deflate.Params) !DeflateState {
+        const inflater = try gpa.create(deflate.Inflater);
+        inflater.init();
+        const cc = try gpa.create(deflate.ContextCompressor);
+        cc.init();
         return .{
             .cbuf = try gpa.alloc(u8, max_msg),
+            .params = params,
             .window = try gpa.create(deflate.Window),
             .compressor = try gpa.create(deflate.Compressor),
-            .out = try gpa.alloc(u8, max_msg),
+            .inflater = inflater,
+            .context_compressor = cc,
+            // Room for the 1 MiB suite message with a kept context: its bound.
+            .out = try gpa.alloc(u8, deflate.compressBound(max_msg)),
         };
     }
 
@@ -221,13 +289,29 @@ const DeflateState = struct {
         gpa.free(d.cbuf);
         gpa.destroy(d.window);
         gpa.destroy(d.compressor);
+        gpa.destroy(d.inflater);
+        gpa.destroy(d.context_compressor);
         gpa.free(d.out);
     }
 
     fn opts(d: DeflateState) websocket.conn.Deflate {
-        return .{ .compressed_buf = d.cbuf, .window = d.window, .compressor = d.compressor, .out_buf = d.out };
+        return .{
+            .compressed_buf = d.cbuf,
+            .params = d.params,
+            .window = d.window,
+            .compressor = d.compressor,
+            .inflater = d.inflater,
+            .context_compressor = d.context_compressor,
+            .out_buf = d.out,
+            // coder's thresholds: 512 without context takeover, 128 with it.
+            .min_size = if (d.params.server_no_context_takeover and d.params.client_no_context_takeover) 512 else 128,
+        };
     }
 };
+
+fn isTakeover(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, "takeover");
+}
 
 /// Echo until the peer closes; the record has the Go handlers' shape.
 fn serverEcho(c: *Conn, msgs_in: usize, buf: []u8) []const u8 {
@@ -250,10 +334,16 @@ fn serverEcho(c: *Conn, msgs_in: usize, buf: []u8) []const u8 {
 fn writeFragmented(c: *Conn, body: []const u8, d: ?DeflateState, mask: ?std.Random) !void {
     var data = body;
     var compressed = false;
-    if (d) |ds| if (ds.compressor.compressMessage(body, ds.out, 1)) |z| {
-        data = z;
-        compressed = true;
-    };
+    if (d) |ds| {
+        const z = if (ds.params.weKeepContext(c.conn.role))
+            try ds.context_compressor.compressMessage(body, ds.out, 1)
+        else
+            ds.compressor.compressMessage(body, ds.out, 1);
+        if (z) |zz| {
+            data = zz;
+            compressed = true;
+        }
+    }
     const q = data.len / 4;
     for (0..4) |i| {
         const part = data[i * q .. if (i == 3) data.len else (i + 1) * q];
@@ -278,8 +368,13 @@ fn ourHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerr
     const obs: *Obs = @ptrCast(@alignCast(req.context.?));
     const id = queryValue(req.query, "case") orelse "-";
     const path = req.path;
-    const deflating = std.mem.endsWith(u8, path, "deflate");
-    const accept = handshake.acceptHandshake(req.head, .{ .protocols = &.{ "chat", "echo" }, .permessage_deflate = deflating }) catch |err| {
+    const takeover = isTakeover(path);
+    const deflating = std.mem.endsWith(u8, path, "deflate") or takeover;
+    const accept = handshake.acceptHandshake(req.head, .{
+        .protocols = &.{ "chat", "echo" },
+        .permessage_deflate = deflating,
+        .deflate_takeover = .{ .server = takeover, .client = takeover },
+    }) catch |err| {
         obs.put(id, "accept:{t}", .{err});
         return rw.writeError(400, "bad websocket handshake");
     };
@@ -289,9 +384,9 @@ fn ourHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerr
     const msg_buf = try gpa.alloc(u8, max_msg);
     defer gpa.free(msg_buf);
     var ds: ?DeflateState = null;
-    if (accept.deflate != null) ds = try DeflateState.init(gpa);
+    if (accept.deflate) |dp| ds = try DeflateState.init(gpa, dp);
     defer if (ds) |d| d.deinit(gpa);
-    var tap_buf: [16 * 1024]u8 = undefined;
+    var tap_buf: [64 * 1024]u8 = undefined;
     var tap: Tap = .init(up.reader, gpa, &tap_buf);
     defer tap.log.deinit(gpa);
     const scenario = queryValue(req.query, "sc") orelse "";
@@ -305,7 +400,7 @@ fn ourHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerr
     const tail_proto = accept.protocol orelse "-";
     const tail_ext: u8 = if (accept.deflate != null) '1' else '0';
 
-    if (std.mem.eql(u8, path, "/echo") or std.mem.eql(u8, path, "/deflate")) {
+    if (std.mem.eql(u8, path, "/echo") or std.mem.eql(u8, path, "/deflate") or std.mem.eql(u8, path, "/takeover")) {
         obs.put(id, "{s} proto={s} ext={c}", .{ serverEcho(&c, 0, &line), tail_proto, tail_ext });
     } else if (std.mem.startsWith(u8, path, "/close/")) {
         const code = std.fmt.parseInt(u16, path["/close/".len..], 10) catch 1000;
@@ -319,7 +414,7 @@ fn ourHandler(req: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerr
                 break;
             };
         }
-    } else if (std.mem.eql(u8, path, "/frag") or std.mem.eql(u8, path, "/frag-deflate")) {
+    } else if (std.mem.eql(u8, path, "/frag") or std.mem.eql(u8, path, "/frag-deflate") or std.mem.eql(u8, path, "/frag-takeover")) {
         var body: [frag_len]u8 = undefined;
         _ = pattern(&body, true);
         writeFragmented(&c, &body, ds, null) catch |err| {
@@ -384,6 +479,8 @@ fn scenarioPath(scenario: []const u8) []const u8 {
     if (std.mem.eql(u8, scenario, "deflate")) return "/deflate";
     if (std.mem.eql(u8, scenario, "frag")) return "/frag";
     if (std.mem.eql(u8, scenario, "frag-deflate")) return "/frag-deflate";
+    if (std.mem.eql(u8, scenario, "takeover")) return "/takeover";
+    if (std.mem.eql(u8, scenario, "frag-takeover")) return "/frag-takeover";
     if (std.mem.eql(u8, scenario, "sping")) return "/ping";
     if (std.mem.eql(u8, scenario, "servclose")) return "/close/4002";
     return "/echo";
@@ -401,28 +498,30 @@ fn ourClientInner(env: *Env, port: u16, scenario: []const u8, id: []const u8) ![
     const addr = try std.Io.net.IpAddress.parse("127.0.0.1", port);
     const s = try addr.connect(io, .{ .mode = .stream });
     defer s.close(io);
-    var rbuf: [16 * 1024]u8 = undefined;
+    var rbuf: [64 * 1024]u8 = undefined;
     var wbuf: [8192]u8 = undefined;
     var sr = s.reader(io, &rbuf);
     var sw = s.writer(io, &wbuf);
 
     const rnd = env.prng.random();
     const key = handshake.generateKey(rnd);
-    const offer_deflate = std.mem.endsWith(u8, scenario, "deflate");
+    const takeover = isTakeover(scenario);
+    const offer_deflate = std.mem.endsWith(u8, scenario, "deflate") or takeover;
+    const want: deflate.Takeover = .{ .server = takeover, .client = takeover };
     const protocols: []const []const u8 = if (std.mem.eql(u8, scenario, "subproto")) &.{ "chat", "echo" } else &.{};
     const host = try arena.print("127.0.0.1:{d}", .{port});
     const target = try arena.print("{s}?case={s}", .{ scenarioPath(scenario), id });
-    try handshake.writeRequest(&sw.interface, .{ .host = host, .target = target, .key = &key, .protocols = protocols, .permessage_deflate = offer_deflate });
+    try handshake.writeRequest(&sw.interface, .{ .host = host, .target = target, .key = &key, .protocols = protocols, .permessage_deflate = offer_deflate, .deflate_takeover = want });
     try sw.interface.flush();
     var head_buf: [4096]u8 = undefined;
     const head = try http.h1.ResponseHead.parse(try http.h1.readHead(&sr.interface, &head_buf));
-    const v = try handshake.verifyResponseWith(head, &key, .{ .protocols = protocols, .permessage_deflate = offer_deflate });
+    const v = try handshake.verifyResponseWith(head, &key, .{ .protocols = protocols, .permessage_deflate = offer_deflate, .deflate_takeover = want });
     const ext: u8 = if (v.deflate != null) '1' else '0';
 
     var ds: ?DeflateState = null;
-    if (v.deflate != null) ds = try DeflateState.init(arena);
+    if (v.deflate) |dp| ds = try DeflateState.init(arena, dp);
     const msg_buf = try arena.alloc(u8, max_msg);
-    var tap_buf: [16 * 1024]u8 = undefined;
+    var tap_buf: [64 * 1024]u8 = undefined;
     var tap: Tap = .init(&sr.interface, arena, &tap_buf);
     const tapping = env.capture and isCaptured(scenario);
     defer if (tapping) tap.save(io, id);
@@ -432,17 +531,18 @@ fn ourClientInner(env: *Env, port: u16, scenario: []const u8, id: []const u8) ![
         .max_frame_size = max_msg,
     });
 
-    if (std.mem.eql(u8, scenario, "echo") or std.mem.eql(u8, scenario, "deflate")) {
+    if (std.mem.eql(u8, scenario, "echo") or std.mem.eql(u8, scenario, "deflate") or std.mem.eql(u8, scenario, "takeover")) {
         const buf = try arena.alloc(u8, 1 << 20);
-        for (0..suite_count) |i| {
-            const m = suiteMsg(i, buf);
+        const total: usize = if (takeover) suite_count + takeover_extra else suite_count;
+        for (0..total) |i| {
+            const m = takeoverMsg(i, buf);
             try c.writeMessage(m.opcode, m.data);
             const r = c.readMessage() catch |err| return arena.print("err read {d}: {t}", .{ i, err });
             if (r.opcode != m.opcode or !std.mem.eql(u8, r.payload, m.data))
                 return arena.print("err echo {d} differs (len {d}, want {d})", .{ i, r.payload.len, m.data.len });
         }
         try closeNormally(&c, 1000, "");
-        return arena.print("ok msgs={d} ext={c}", .{ suite_count, ext });
+        return arena.print("ok msgs={d} ext={c}", .{ total, ext });
     }
     if (std.mem.startsWith(u8, scenario, "frag")) {
         var body: [frag_len]u8 = undefined;
@@ -836,6 +936,10 @@ const ks_server_scenarios = [_][]const u8{ "echo", "frag", "ping", "close", "ser
 
 const client_scenarios = [_][]const u8{ "echo", "deflate", "frag", "frag-deflate", "sping", "close", "servclose", "subproto" };
 const server_scenarios = [_][]const u8{ "echo", "deflate", "frag", "frag-deflate", "ping", "close", "servclose", "subproto" };
+/// Context takeover, against coder only: gorilla v1.5.3 never takes it
+/// (`client.go:239`, `server.go:228` write both no_context_takeover
+/// parameters unconditionally), the ks library cannot compress at all.
+const takeover_scenarios = [_][]const u8{ "takeover", "frag-takeover" };
 
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
@@ -940,6 +1044,10 @@ pub fn main(init: std.process.Init) !u8 {
     var ours = http.Server.init(io, init.gpa, .{
         .handler = ourHandler,
         .context = &obs,
+        // A message that did not shrink is still sent compressed under
+        // context takeover (33000 random bytes in the takeover suite), and a
+        // compressed frame has to fit the reader's buffer whole.
+        .read_buffer_size = 64 * 1024,
     });
     defer ours.deinit();
     try ours.bind();
@@ -972,7 +1080,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     // client: this module's client vs the Go servers; the judge is the
     // server library's own client.
-    for ([_]Impl{ .coder, .gorilla }) |srv| for (client_scenarios) |sc| {
+    for ([_]Impl{ .coder, .gorilla }) |srv| for (client_scenarios ++ takeover_scenarios) |sc| {
+        if (srv == .gorilla and isTakeover(sc)) continue;
         const id = try arena.print("client-{s}@{t}", .{ sc, srv });
         if (!matches(filters, id)) continue;
         caseStart(io, id);
@@ -994,7 +1103,8 @@ pub fn main(init: std.process.Init) !u8 {
 
     // server: the Go clients vs this module's server; the judge is the same
     // client against its own library's server.
-    for ([_]Impl{ .coder, .gorilla }) |cli| for (server_scenarios) |sc| {
+    for ([_]Impl{ .coder, .gorilla }) |cli| for (server_scenarios ++ takeover_scenarios) |sc| {
+        if (cli == .gorilla and isTakeover(sc)) continue;
         const id = try arena.print("server-{s}@{t}", .{ sc, cli });
         if (!matches(filters, id)) continue;
         caseStart(io, id);
