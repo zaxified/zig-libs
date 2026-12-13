@@ -263,6 +263,7 @@ const Rs = struct {
     const old_n = 3;
     const new_n = 3;
     const dealer_ids = [_]u16{ 0, 2 };
+    const sid = "zig-libs stackprobe: feldman";
     var old: [old_n]CoreKeyShare = undefined;
     var params: feldman.Params = undefined;
     var dealers: [dealer_ids.len]feldman.Dealer = undefined;
@@ -270,14 +271,14 @@ const Rs = struct {
     var coefs: [dealer_ids.len][2][32]u8 = undefined;
     /// shares[old][new]
     var shares: [old_n][new_n]feldman.DealtShare = undefined;
-    var dealings: [old_n]feldman.Dealing = @splat(.{ .commitments = &.{} });
+    var dealings: [old_n]feldman.Dealing = @splat(.{ .session = @splat(0), .commitments = &.{} });
     var mine: [old_n]feldman.DealtShare = undefined;
     var receiver: feldman.Receiver = undefined;
     var new: [new_n]CoreKeyShare = undefined;
     var cur: usize = 0;
 
     noinline fn dealerInit() void {
-        feldman.Dealer.init(std.testing.allocator, &old[dealer_ids[cur]], &params, recorder.random(), &dealers[cur]) catch @panic("Dealer.init");
+        feldman.Dealer.init(std.testing.allocator, &old[dealer_ids[cur]], &params, sid, recorder.random(), &dealers[cur]) catch @panic("Dealer.init");
     }
     noinline fn deal() void {
         const i = dealer_ids[cur];
@@ -358,7 +359,7 @@ test "STACKPROBE: no secret on the dead stack after any reshare dealer or receiv
     defer for (Rs.new[0..finished]) |*s| s.deinit();
     for (0..Rs.new_n) |j| {
         Rs.cur = j;
-        try feldman.Receiver.init(allocator, &Rs.params, @intCast(j), &Rs.receiver);
+        try feldman.Receiver.init(allocator, &Rs.params, Rs.sid, @intCast(j), &Rs.receiver);
         defer Rs.receiver.deinit();
         for (0..Rs.old_n) |i| Rs.mine[i] = Rs.shares[i][j];
         total += probePlain(try std.mem.print(&label_buf, "Receiver.finish {d}", .{j}), Rs.finish, Rs.fillNew);
@@ -449,6 +450,7 @@ fn Run(comptime composed: bool) type {
         var new_s: [n]CoreKeyShare = undefined;
         var new_a: [n]AuxInfo = undefined;
         var rid: [32]u8 = undefined;
+        var conf: [n]?er.Confirmation = @splat(null);
         var cur: usize = 0;
         /// Copies of the secrets, taken after `init` (round 3 wipes tau, finish y / coefs / x).
         var x_old: [n][32]u8 = @splat(@splat(0));
@@ -486,7 +488,7 @@ fn Run(comptime composed: bool) type {
         noinline fn finishCall() void {
             const p = &parties[cur];
             if (composed) {
-                rid = p.finish(&fin_b, &fin_u, &recv, &new_s[cur], &new_a[cur]) catch @panic("Party.finish");
+                conf[cur] = p.finish(&fin_b, &fin_u, &recv, recorder.random(), &new_s[cur], &new_a[cur]) catch @panic("Party.finish");
             } else {
                 rid = p.finish(&fin_b, &fin_u, &new_s[cur]) catch @panic("Party.finish");
             }
@@ -634,6 +636,7 @@ fn Run(comptime composed: bool) type {
                 total += probePlain(try std.mem.print(&label_buf, "{s} finish {d}", .{ label_prefix, i }), finishCall, fillFinish);
                 finished += 1;
             }
+            if (composed) for (&parties) |*p| try p.confirm(&conf);
             // the run really refreshed: the new shares differ from the old and validate
             for (&new_s, &old) |*s, *o| {
                 try s.validate();
@@ -677,7 +680,7 @@ const Rsh = struct {
     var params: ers.Params = undefined;
     var parties: [procs.len]ers.Party = undefined;
     var shares: [old_n][new_n]feldman.DealtShare = undefined;
-    var dealings: [old_n]feldman.Dealing = @splat(.{ .commitments = &.{} });
+    var dealings: [old_n]feldman.Dealing = @splat(.{ .session = @splat(0), .commitments = &.{} });
     var round1_msg: ers.Round1 = undefined;
     var aux_r1: [new_n]aux_info.Round1 = undefined;
     var ec: [new_n]aux_info.Echo = undefined;
@@ -710,7 +713,7 @@ const Rsh = struct {
     }
 
     noinline fn finishCall() void {
-        const c = parties[cur].finish(&dealings, &mine, &recv) catch @panic("reshare.Party.finish");
+        const c = parties[cur].finish(&dealings, &mine, &recv, recorder.random()) catch @panic("reshare.Party.finish");
         conf[cur] = c.?;
     }
 

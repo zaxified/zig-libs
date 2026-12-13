@@ -113,6 +113,9 @@ pub const client = @import("client.zig");
 pub const adapter = @import("adapter.zig");
 /// Byte-exact frames captured from third-party traffic.
 pub const goldens = @import("goldens.zig");
+/// Replies of OpENer 2.3 (a second third-party adapter), frozen next to this
+/// module's own for the same requests.
+pub const opener_goldens = @import("opener_goldens.zig");
 
 // ── top-level names (the ones a consumer actually types) ────────────────────
 
@@ -178,6 +181,7 @@ test {
     _ = client;
     _ = adapter;
     _ = goldens;
+    _ = opener_goldens;
 }
 
 // ── tests: the whole stack, client against adapter ─────────────────────────
@@ -2371,7 +2375,8 @@ test "adapter handle: output limits, statuses and session bookkeeping" {
     const v2 = try (encap.RegisterSessionData{ .version = 2 }).encode(&rd);
     const refused = (try target.handle(tapFrame(.register_session, 0, v2, &rb), &ob)).?;
     try testing.expectEqual(@as(u32, 0x69), std.mem.readInt(u32, refused[8..12], .little));
-    try testing.expectEqual(@as(usize, 24), refused.len);
+    // The refusal carries the revision this end speaks (version 1, no options).
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, refused[24..]);
     try testing.expectEqual(@as(u32, 0), target.session_handle);
     const garbage = (try target.handle(tapFrame(.register_session, 0, &.{1}, &rb), &ob)).?;
     try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, garbage[8..12], .little));
@@ -2882,6 +2887,13 @@ test "tcpip object: Get_Attributes_All and every attribute, request octets to re
         0, 0, 0, 0, // name server 2
         3, 0, 'l', 'a', 'n', 0, // domain name, padded
         5, 0, 'p', 'l', 'c', '0', '1', 0, // host name, padded
+        0, 0, 0, 0, 0, 0, // 7, safety network number: not implemented
+        1, // 8, TTL
+        0, 0, 32, 0, 0, 1, 0xC0, 0xEF, // 9: control 0, reserved, 32 groups from 239.192.1.0
+        0, // 10, select ACD
+    } ++ @as([35]u8, @splat(0)) ++ [_]u8{
+        0, // 12, quick connect
+        120, 0, // 13, encapsulation inactivity timeout
     };
     try testing.expectEqualSlices(u8, &expect_all, all.data);
 
@@ -2895,7 +2907,17 @@ test "tcpip object: Get_Attributes_All and every attribute, request octets to re
         try testing.expectEqualSlices(u8, expect_all[off..][0..w], r.data);
         off += w;
     }
-    try testing.expectEqual(expect_all.len, off);
+    // 8, 9 and 13 singly; 7, 10, 11 and 12 only inside Get_Attributes_All.
+    for ([_]struct { a: u32, at: usize, len: usize }{
+        .{ .a = 8, .at = 52 + 6, .len = 1 },
+        .{ .a = 9, .at = 52 + 6 + 1, .len = 8 },
+        .{ .a = 13, .at = expect_all.len - 2, .len = 2 },
+    }) |c| {
+        const r = try routed(&target, try cip.getAttributeSingle(class, 1, c.a, &rb), &keep);
+        try testing.expectEqual(cip.GeneralStatus.success, r.general_status);
+        try testing.expectEqualSlices(u8, expect_all[c.at..][0..c.len], r.data);
+    }
+    try testing.expectEqual(@as(usize, 52), off);
     // None of this counts as an identity request.
     try testing.expectEqual(@as(usize, 0), target.identity_requests);
 }
@@ -2907,14 +2929,14 @@ test "tcpip object: refusals" {
     const class = @backingInt(ClassCode.tcp_ip_interface);
 
     // Unknown attributes: 0x14, including 0x14 itself and one past 16 bits.
-    for ([_]u32{ 0x14, 7, 0, 13, 0x10001, 0x1_0000 }) |a| {
+    for ([_]u32{ 0x14, 7, 0, 10, 11, 12, 14, 0x10001, 0x1_0000 }) |a| {
         const r = try routed(&target, try cip.getAttributeSingle(class, 1, a, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.attribute_not_supported, r.general_status);
         try testing.expectEqual(@as(usize, 0), r.data.len);
         try testing.expectEqual(@as(u8, 0x0E), r.service);
     }
     // Unknown instances, for each service.
-    for ([_]u32{ 0, 2, 255 }) |inst| {
+    for ([_]u32{ 2, 255 }) |inst| {
         const g = try routed(&target, try cip.getAttributeSingle(class, inst, 1, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, g.general_status);
         const ga = try routed(&target, try cip.getAttributesAll(class, inst, &rb), &keep);
@@ -2922,6 +2944,15 @@ test "tcpip object: refusals" {
         const s = try routed(&target, try cip.setAttributeSingle(class, inst, 6, &.{ 1, 0, 'a', 0 }, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, s.general_status);
     }
+    // Instance 0 is the class object: its attributes are read singly (revision
+    // 4), it has neither Get_Attributes_All nor Set_Attribute_Single.
+    const rev = try routed(&target, try cip.getAttributeSingle(class, 0, 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.success, rev.general_status);
+    try testing.expectEqualSlices(u8, &.{ 4, 0 }, rev.data);
+    const cga = try routed(&target, try cip.getAttributesAll(class, 0, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.service_not_supported, cga.general_status);
+    const cs = try routed(&target, try cip.setAttributeSingle(class, 0, 6, &.{ 1, 0, 'a', 0 }, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.service_not_supported, cs.general_status);
     // A path with no instance at all (`20 F5 30 06`).
     var pb: [8]u8 = undefined;
     var b = epath.Builder.init(&pb);
@@ -3014,7 +3045,7 @@ test "tcpip object: round trip through the client with Set enabled" {
     // The pending bit shows in the status, and Get_Attributes_All sees all of it.
     try testing.expectEqualSlices(u8, &.{ 0x11, 0, 0, 0 }, try c.getAttributeSingle(class, 1, 1));
     const all = try c.getAttributesAll(class, 1);
-    try testing.expectEqual(@as(usize, 12 + 6 + 22 + 6), all.len);
+    try testing.expectEqual(@as(usize, 12 + 6 + 22 + 6 + 6 + 1 + 8 + 37 + 2), all.len);
     try testing.expectEqualSlices(u8, data[0..22], all[18..40]);
     // A bad value is refused and changes nothing.
     try testing.expectError(error.CipError, c.setAttributeSingle(class, 1, 6, &.{ 1, 0, '-', 0 }));
@@ -3074,12 +3105,19 @@ test "ethernet link object: refusals" {
         try testing.expectEqual(@as(usize, 0), r.data.len);
         try testing.expectEqual(@as(u8, 0x0E), r.service);
     }
-    for ([_]u32{ 0, 2, 255 }) |inst| {
+    for ([_]u32{ 2, 255 }) |inst| {
         const g = try routed(&target, try cip.getAttributeSingle(class, inst, 1, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, g.general_status);
         const ga = try routed(&target, try cip.getAttributesAll(class, inst, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, ga.general_status);
     }
+    // Instance 0 is the class object (revision 4); Get_Attributes_All is not
+    // one of its services.
+    const rev = try routed(&target, try cip.getAttributeSingle(class, 0, 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.success, rev.general_status);
+    try testing.expectEqualSlices(u8, &.{ 4, 0 }, rev.data);
+    const cga = try routed(&target, try cip.getAttributesAll(class, 0, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.service_not_supported, cga.general_status);
     var pb: [8]u8 = undefined;
     var b = epath.Builder.init(&pb);
     try b.class(class);
@@ -3212,8 +3250,11 @@ test "message router and port objects: refusals follow the Ethernet Link object'
         const noattr = try (cip.Request{ .service = 0x0E, .path = b2.bytes(), .data = &.{} }).encode(&rq);
         const ra = try routed(&target, noattr, &keep);
         try testing.expectEqual(cip.GeneralStatus.path_segment_error, ra.general_status);
+        // Instance 0: the Message Router has a class object (revision 1), the
+        // Port object has none.
         const inst0 = try routed(&target, try cip.getAttributeSingle(class, 0, 1, &rb), &keep);
-        try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, inst0.general_status);
+        const want: cip.GeneralStatus = if (class == @backingInt(ClassCode.message_router)) .success else .path_destination_unknown;
+        try testing.expectEqual(want, inst0.general_status);
     }
 }
 

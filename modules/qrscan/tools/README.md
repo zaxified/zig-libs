@@ -65,9 +65,31 @@ cd <scratch> && <repo>/.zig-cache/o1-qrscan/venv/bin/python3 <repo>/modules/qrsc
   Of the four remaining perspective misses (`v1_t30`, `v1_t40`, `v13_t30`, `v13_t40` — the last two a version 15),
   `v1_t40` is now located and declined as unreadable instead of not located, and `v13_t30` is located as a version 15
   instead of a version 8.
+- **Re-run 2026-12-13** after the finders' own edges became a second source of perspective (zxing-cpp 3.2.1): the four remaining
+  perspective misses read. Identical verdicts on all 61 images: **ZXing 57/61, qrscan 57/61**; the four mutual misses are the
+  broken transform of `gen2.py` above.
+- **Re-run 2026-12-13** after the edge limit 2.0, the relaxed finders on the edge path and the ranked triples of `scanAll`: unchanged, **ZXing 57/61, qrscan 57/61**.
 
 **Licences, verified at the installed package's own metadata (`pip show <pkg>`):**
 zxing-cpp 3.1.1 → `License-Expression: Apache-2.0` (Apache License 2.0 text also
 shipped under the wheel's `licenses/` directory); segno 1.6.6 → BSD License
 (classifier); Pillow 12.3.0 → `License-Expression: MIT-CMU`. All permissive, no
 copyleft obligation. ZBar (LGPL) is never installed or invoked by anything here.
+
+## Tilt, rings, false positives, cost (2026-12-13)
+
+`tilt.zig` renders the frames itself (a pinhole projection of a symbol painted with `qr`, about either axis, with an optional
+in-plane turn; light discs on the finder rings; damage patches; noise, text-like, barcode, gradient, decoy and data-only frames
+without a symbol) and scans them through the public API, one TSV row per frame. `zx_dir.py` reads the same frames, dumped as PGM,
+with zxing-cpp. The expected text is the painted one, the expected grid the painted grid. Cost is counted, not timed.
+
+```bash
+V=.zig-cache/o1-qrscan/venv/bin/python3   # the venv above
+zig build-exe --cache-dir <scratch>/zc -OReleaseSafe -femit-bin=<scratch>/tilt --dep qrscan --dep qr \
+  -Mmain=modules/qrscan/tools/tilt.zig --dep qr -Mqrscan=modules/qrscan/src/root.zig -Mqr=modules/qr/src/root.zig
+<scratch>/tilt sweep 4 <scratch>/imgs > sweep.tsv          # also: sweep 6, fine, ring, dmg, dmg2, neg
+$V -I modules/qrscan/tools/zx_dir.py <scratch>/imgs zx.tsv  # the foreign verdict, joined on the name
+valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null <scratch>/tilt cost noise scan 1   # and 4: (I4 - I1) / 3
+```
+
+Results are in the SPEC ("Past 45 degrees, and rings broken by a tilt").

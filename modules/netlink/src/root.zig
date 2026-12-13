@@ -104,8 +104,22 @@ pub const bridge = @import("bridge.zig");
 pub const ext = @import("ext.zig");
 pub const RouteHop = ext.RouteHop;
 pub const HopSpec = ext.HopSpec;
+pub const Via = ext.Via;
+
+/// Lightweight-tunnel encapsulation of routes and hops (MPLS, SRv6).
+pub const encap = @import("encap.zig");
+
+/// SR-IOV virtual-function settings (`ip link set dev PF vf N …`).
+pub const vf = @import("vf.zig");
+pub const VfSpec = vf.VfSpec;
+pub const VfInfo = vf.VfInfo;
+pub const VfList = vf.VfList;
+pub const Encap = encap.Encap;
+pub const EncapInfo = encap.EncapInfo;
 pub const MultipathIterator = ext.MultipathIterator;
 pub const Nexthop = ext.Nexthop;
+pub const NexthopBucket = ext.NexthopBucket;
+pub const ResilientSpec = ext.ResilientSpec;
 pub const NexthopSpec = ext.NexthopSpec;
 pub const GroupMember = ext.GroupMember;
 pub const KindInfo = ext.KindInfo;
@@ -233,6 +247,8 @@ pub const RTA = struct {
     pub const TABLE: u16 = 15;
     pub const MARK: u16 = 16;
     pub const VIA: u16 = 18;
+    pub const ENCAP_TYPE: u16 = 21;
+    pub const ENCAP: u16 = 22;
     pub const EXPIRES: u16 = 23;
     pub const NH_ID: u16 = 30;
 };
@@ -664,6 +680,20 @@ pub const Route = struct {
     /// `RTA_PREFSRC` (`src` in `ip route`); `prefsrc_len` 0 when absent.
     prefsrc: [16]u8 = @splat(0),
     prefsrc_len: u8 = 0,
+    /// `rtm_src_len` and `RTA_SRC` (`from PREFIX` of a source-specific route);
+    /// `src_len` 0 when there is no `RTA_SRC`.
+    src_prefixlen: u8 = 0,
+    src: [16]u8 = @splat(0),
+    src_len: u8 = 0,
+    /// `RTA_VIA` (`via inet6 ADDR` of an IPv4 route, or any family): the
+    /// address family (`AF.INET`/`AF.INET6`, or another value the kernel
+    /// reports, e.g. `AF_PACKET` for MPLS) and the first 16 bytes of the
+    /// address; `via_len` 0 when there is no `RTA_VIA`.
+    via_family: u16 = 0,
+    via: [16]u8 = @splat(0),
+    via_len: u8 = 0,
+    /// `RTA_ENCAP`, decoded (`.none` when absent).
+    encap: encap.EncapInfo = .none,
     /// `rtm_tos` and `rtm_flags` (`RTM_F_*`; `RTNH_F_ONLINK` etc. of a
     /// single-nexthop route).
     tos: u8 = 0,
@@ -696,6 +726,14 @@ pub const Route = struct {
 
     pub fn gatewayBytes(r: *const Route) []const u8 {
         return r.gateway[0..r.gateway_len];
+    }
+
+    pub fn srcBytes(r: *const Route) []const u8 {
+        return r.src[0..r.src_len];
+    }
+
+    pub fn viaBytes(r: *const Route) []const u8 {
+        return r.via[0..r.via_len];
     }
 };
 
@@ -897,6 +935,7 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
     var r: Route = .{
         .family = payload[0],
         .dst_prefixlen = payload[1],
+        .src_prefixlen = payload[2],
         .protocol = payload[5],
         .scope = payload[6],
         .rtype = payload[7],
@@ -905,6 +944,8 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
         .flags = std.mem.readInt(u32, payload[8..12], native_endian),
     };
     var it: codec.AttrIterator = .{ .buf = payload[rtmsg_len..] };
+    var encap_type: u16 = 0;
+    var encap_payload: ?[]const u8 = null;
     while (try it.next()) |a| switch (a.type) {
         RTA.DST => if (ipLen(a.data.len)) {
             @memcpy(r.dst[0..a.data.len], a.data);
@@ -914,6 +955,17 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
             @memcpy(r.gateway[0..a.data.len], a.data);
             r.gateway_len = @intCast(a.data.len);
         },
+        RTA.SRC => if (ipLen(a.data.len)) {
+            @memcpy(r.src[0..a.data.len], a.data);
+            r.src_len = @intCast(a.data.len);
+        },
+        RTA.VIA => if (ext.parseVia(a.data)) |v| {
+            r.via_family = v.family;
+            r.via = v.addr;
+            r.via_len = v.len;
+        },
+        RTA.ENCAP_TYPE => encap_type = a.asU16() catch 0,
+        RTA.ENCAP => encap_payload = a.data,
         RTA.OIF => r.oif = @bitCast(try a.asI32()),
         RTA.PRIORITY => r.priority = try a.asU32(),
         RTA.TABLE => r.table = try a.asU32(),
@@ -938,6 +990,7 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
         },
         else => {},
     };
+    if (encap_payload) |p| r.encap = encap.parseEncap(encap_type, p);
     return r;
 }
 
@@ -1170,6 +1223,10 @@ fn matchRoute(r: Route, f: Filter) bool {
     return true;
 }
 
+fn matchAnyBucket(_: NexthopBucket, _: Filter) bool {
+    return true;
+}
+
 fn matchAnyNexthop(_: Nexthop, _: Filter) bool {
     return true;
 }
@@ -1280,6 +1337,17 @@ pub const RouteSpec = struct {
     /// `RTA_GATEWAY` — a via-address; omit for a directly connected route
     /// (then `scope` is normally `RT_SCOPE.LINK`).
     gateway: ?[]const u8 = null,
+    /// `RTA_VIA` — a via-address of ANY of the two IP families, independent of
+    /// the route's own (`ip route add 10.9.0.0/24 via inet6 fe80::1 dev d0`).
+    /// Excludes `gateway`, `hops` and `nhid` (`error.RouteConflict`).
+    via: ?Via = null,
+    /// `RTA_ENCAP` / `RTA_ENCAP_TYPE`: `ip route add … encap mpls|seg6|seg6local …`.
+    encap: ?Encap = null,
+    /// `RTA_SRC` — `from SRC/src_prefixlen`, a source-specific route (IPv6;
+    /// the kernel refuses it for IPv4). `rtm_src_len` is `src_prefixlen`, by
+    /// default the full address length.
+    src: ?[]const u8 = null,
+    src_prefixlen: ?u8 = null,
     /// `RTA_PREFSRC` — preferred source address for locally generated traffic.
     prefsrc: ?[]const u8 = null,
     /// `RTA_OIF` — output interface index.
@@ -1363,6 +1431,9 @@ pub const LinkChange = struct {
     /// `IFLA_IFALIAS` (`ip link set … alias TEXT`), at most 255 bytes; the
     /// empty string clears it.
     alias: ?[]const u8 = null,
+    /// SR-IOV settings of ONE virtual function (`ip link set dev PF vf N …`),
+    /// `IFLA_VFINFO_LIST`; needs a driver with SR-IOV ops.
+    vf: ?VfSpec = null,
     /// Raw IFF_* values to apply, gated by `flags_mask`.
     flags: u32 = 0,
     /// Raw `ifi_change` bits — which IFF_* bits `flags` may change.
@@ -1644,6 +1715,12 @@ pub const BuildError = error{
     /// A multipath hop without a gateway and an interface, or a weight
     /// outside 1…256.
     InvalidHop,
+    /// A `VfSpec` the kernel would refuse (VLAN above 4095, QoS above 7, an
+    /// ethertype other than 802.1Q / 802.1ad).
+    InvalidVf,
+    /// An `Encap` the kernel would refuse: no or too many MPLS labels or SRH
+    /// segments, a label above 20 bits, a raw attribute list that is not one.
+    InvalidEncap,
     /// More hops (or group members) than `ext.max_spec_hops`.
     TooManyHops,
     /// A route that mixes `hops`, `nhid`, `gateway` and `oif` — the kernel
@@ -1778,7 +1855,12 @@ fn buildRouteRequest(
     family = try mergeFamily(family, spec.dst);
     family = try mergeFamily(family, spec.gateway);
     family = try mergeFamily(family, spec.prefsrc);
+    family = try mergeFamily(family, spec.src);
     if (spec.nhid != null and (spec.gateway != null or spec.oif != null)) return error.RouteConflict;
+    if (spec.via) |v| {
+        try ext.checkVia(v);
+        if (spec.gateway != null or spec.nhid != null or spec.hops.len != 0) return error.RouteConflict;
+    }
     if (spec.hops.len != 0) {
         if (spec.gateway != null or spec.oif != null or spec.nhid != null) return error.RouteConflict;
         if (try ext.hopsFamily(spec.hops)) |hf| {
@@ -1789,6 +1871,9 @@ fn buildRouteRequest(
     const fam = family orelse return error.FamilyRequired;
     const max_prefix: u8 = if (fam == AF.INET6) 128 else 32;
     if (spec.dst_prefixlen > max_prefix) return error.InvalidAddressLength;
+    const src_len: u8 = if (spec.src != null) spec.src_prefixlen orelse max_prefix else 0;
+    if (spec.src == null and spec.src_prefixlen != null) return error.RouteConflict;
+    if (src_len > max_prefix) return error.InvalidAddressLength;
 
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
@@ -1797,7 +1882,7 @@ fn buildRouteRequest(
     var fixed: [rtmsg_len]u8 = @splat(0);
     fixed[0] = fam;
     fixed[1] = spec.dst_prefixlen;
-    // fixed[2] = src_len stays 0 (RTA_SRC is not modelled).
+    fixed[2] = src_len;
     fixed[3] = spec.tos;
     fixed[4] = if (spec.table <= 255) @intCast(spec.table) else @intCast(RT_TABLE.UNSPEC);
     fixed[5] = spec.protocol;
@@ -1807,7 +1892,11 @@ fn buildRouteRequest(
     try codec.appendPadded(gpa, &list, &fixed);
 
     if (spec.dst) |d| try appendAttrChecked(gpa, &list, RTA.DST, d);
+    if (spec.src) |s| try appendAttrChecked(gpa, &list, RTA.SRC, s);
+    // iproute2 puts the encapsulation before the next hop.
+    if (spec.encap) |e| try encap.appendEncap(gpa, &list, e);
     if (spec.gateway) |g| try appendAttrChecked(gpa, &list, RTA.GATEWAY, g);
+    if (spec.via) |v| try ext.appendVia(gpa, &list, v);
     if (spec.oif) |o| try codec.appendAttrU32(gpa, &list, RTA.OIF, o);
     if (spec.prefsrc) |p| try appendAttrChecked(gpa, &list, RTA.PREFSRC, p);
     if (spec.priority) |p| try codec.appendAttrU32(gpa, &list, RTA.PRIORITY, p);
@@ -1831,6 +1920,7 @@ fn buildLinkSetRequest(
     if (change.name) |n| try checkName(n);
     if (change.mac) |m| try checkLinkAddr(m);
     if (change.alias) |a| if (a.len > 255) return error.InvalidName;
+    if (change.vf) |v| try vf.check(v);
 
     var mask: u32 = change.flags_mask;
     var value: u32 = change.flags & change.flags_mask;
@@ -1840,7 +1930,8 @@ fn buildLinkSetRequest(
     }
     const has_attrs = change.mtu != null or change.name != null or
         change.mac != null or change.txqlen != null or change.master != null or
-        change.netns_fd != null or change.netns_pid != null or change.group != null or change.alias != null;
+        change.netns_fd != null or change.netns_pid != null or change.group != null or change.alias != null or
+        change.vf != null;
     if (mask == 0 and !has_attrs) return error.NothingToChange;
 
     var list: std.ArrayList(u8) = .empty;
@@ -1864,6 +1955,7 @@ fn buildLinkSetRequest(
     if (change.master) |m| try codec.appendAttrU32(gpa, &list, IFLA_MASTER, m);
     if (change.group) |g| try codec.appendAttrU32(gpa, &list, IFLA_GROUP, g);
     if (change.alias) |a| try appendAttrStringChecked(gpa, &list, IFLA_IFALIAS, a);
+    if (change.vf) |v| try vf.appendVfInfoList(gpa, &list, v);
     if (change.netns_fd) |fd| {
         try codec.appendAttrU32(gpa, &list, IFLA_NET_NS_FD, @bitCast(fd));
     } else if (change.netns_pid) |pid| {
@@ -2009,6 +2101,22 @@ fn buildLinkGetRequest(gpa: std.mem.Allocator, seq: u32, ifindex: u32, name: ?[]
     errdefer list.deinit(gpa);
     const hdr = try codec.appendHeader(gpa, &list, RTM_GETLINK, codec.NLM_F_REQUEST, seq, 0);
     try appendIfinfomsg(gpa, &list, ifindex, 0, 0);
+    if (name) |n| try appendAttrStringChecked(gpa, &list, ifla_ifname, n);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
+/// Build the `RTM_GETLINK` request that asks for one link with its SR-IOV
+/// VF list: `IFLA_EXT_MASK = RTEXT_FILTER_VF | RTEXT_FILTER_SKIP_STATS` (9,
+/// what `ip -d link show dev X` sends) first, then the name when given.
+/// Verified against an iproute2 6.19.0 capture.
+fn buildLinkVfGetRequest(gpa: std.mem.Allocator, seq: u32, ifindex: u32, name: ?[]const u8) BuildError![]u8 {
+    if (name) |n| try checkName(n);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, RTM_GETLINK, codec.NLM_F_REQUEST, seq, 0);
+    try appendIfinfomsg(gpa, &list, ifindex, 0, 0);
+    try codec.appendAttrU32(gpa, &list, vf.IFLA_EXT_MASK, vf.RTEXT_FILTER_VF | vf.RTEXT_FILTER_SKIP_STATS);
     if (name) |n| try appendAttrStringChecked(gpa, &list, ifla_ifname, n);
     codec.finishHeader(&list, hdr);
     return list.toOwnedSlice(gpa);
@@ -2164,6 +2272,7 @@ pub const builders = struct {
     pub const neighbor = buildNeighborRequest;
     pub const routeGet = buildRouteGetRequest;
     pub const linkGet = buildLinkGetRequest;
+    pub const linkVfGet = buildLinkVfGetRequest;
 };
 
 // ── errno mapping ───────────────────────────────────────────────────────────
@@ -2677,6 +2786,17 @@ pub const Socket = struct {
         return self.getOp(Link, parseLink, try buildLinkGetRequest(self.gpa, self.nextSeq(), ifindex, null), RTM_NEWLINK);
     }
 
+    /// The SR-IOV VF list of one device (`ip -d link show dev NAME`'s
+    /// "vf N" lines): `RTM_GETLINK` with `IFLA_EXT_MASK = RTEXT_FILTER_VF`,
+    /// decoded from `IFLA_VFINFO_LIST`. Look the device up by `name` or, when
+    /// that is null, by `ifindex`. A device without VFs gives an empty list
+    /// (`num_vf` 0); free the result with `VfList.deinit`.
+    pub fn linkVfs(self: *Socket, ifindex: u32, name: ?[]const u8) LookupError!vf.VfList {
+        self.ext_ack_len = 0;
+        self.last_errno = 0;
+        return linkVfsOver(self, self.gpa, ifindex, name);
+    }
+
     /// Create a nexthop object (`ip nexthop add id N …`, `RTM_NEWNEXTHOP`;
     /// needs Linux 5.3 and `CAP_NET_ADMIN`). Routes use it with
     /// `RouteSpec.nhid`.
@@ -2706,6 +2826,29 @@ pub const Socket = struct {
             codec.NLM_F_REQUEST,
             .{ .id = id },
         ), ext.RTM_NEWNEXTHOP);
+    }
+
+    /// One bucket of a resilient nexthop group (`ip nexthop bucket get id G
+    /// index I`); `error.NotFound` when there is none.
+    pub fn nexthopBucketGet(self: *Socket, group_id: u32, index: u16) LookupError!NexthopBucket {
+        return self.getOp(NexthopBucket, ext.parseNexthopBucket, try ext.buildNexthopBucketGet(
+            self.gpa,
+            self.nextSeq(),
+            group_id,
+            index,
+        ), ext.RTM_NEWNEXTHOPBUCKET);
+    }
+
+    /// Dump the buckets of every resilient group (`ip nexthop bucket show`),
+    /// or only those of `group_id` (filtered here).
+    pub fn nexthopBuckets(self: *Socket, group_id: ?u32) DumpError![]NexthopBucket {
+        const all = try self.dump(NexthopBucket, ext.parseNexthopBucket, matchAnyBucket, ext.RTM_GETNEXTHOPBUCKET, ext.RTM_NEWNEXTHOPBUCKET, ext.nhmsg_len, .{});
+        const want = group_id orelse return all;
+        defer self.gpa.free(all);
+        var kept: std.ArrayList(NexthopBucket) = .empty;
+        errdefer kept.deinit(self.gpa);
+        for (all) |b| if (b.group_id == want) try kept.append(self.gpa, b);
+        return kept.toOwnedSlice(self.gpa);
     }
 
     /// Dump the nexthop objects (`ip nexthop show`); `filter.family` applies
@@ -3281,6 +3424,50 @@ pub const Socket = struct {
 // precisely so it satisfies the shapes below; the `ScriptedTransport` fixture
 // in the tests satisfies the same shapes without a real socket, which is the
 // only way to drive the restart and message-budget paths deterministically.
+
+/// The engine behind `Socket.linkVfs`, over any transport with the shapes
+/// of `ScriptedTransport` (so the reply discipline is testable without a
+/// kernel): send the request, take the `RTM_NEWLINK` of our sequence number,
+/// map an `NLMSG_ERROR` / `NLMSG_DONE` to the typed error.
+fn linkVfsOver(transport: anytype, gpa: std.mem.Allocator, ifindex: u32, name: ?[]const u8) LookupError!vf.VfList {
+    const req = try buildLinkVfGetRequest(gpa, transport.nextSeq(), ifindex, name);
+    defer gpa.free(req);
+    const seq = transport.seq;
+    try transport.send(req);
+    var msgs: u32 = 0;
+    while (true) {
+        if (msgs >= max_await_messages) return error.RecvFailed;
+        const dgram = transport.recvDatagramStrict() catch |err| switch (err) {
+            error.Overrun => return error.SystemResources,
+            error.WouldBlock, error.ForeignDatagramLimit => return error.RecvFailed,
+            else => |e| return e,
+        };
+        msgs += 1;
+        var it: codec.MessageIterator = .{ .buf = dgram };
+        while (it.next() catch return error.MalformedReply) |m| {
+            if (m.pid != transport.portId() or m.seq != seq) continue;
+            if (m.type == RTM_NEWLINK) {
+                if (m.payload.len < ifinfomsg_len) return error.MalformedReply;
+                return vf.parseVfList(gpa, m.payload[ifinfomsg_len..]) catch |err| switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.MalformedReply,
+                };
+            }
+            switch (m.type) {
+                codec.NLMSG_ERROR => {
+                    const code = m.errorCode() catch return error.MalformedReply;
+                    transport.captureExtAck(m);
+                    if (code == 0) return error.NotFound;
+                    return writeErrorFromCode(code);
+                },
+                codec.NLMSG_OVERRUN => return error.SystemResources,
+                codec.NLMSG_DONE => return error.NotFound,
+                codec.NLMSG_NOOP => {},
+                else => return error.MalformedReply,
+            }
+        }
+    }
+}
 
 /// The body of `Socket.awaitAckStrict`, bounded by `max_await_messages`.
 /// `transport` must offer `recvDatagramStrict()`, `portId()` and
@@ -4061,6 +4248,145 @@ test "build: RTM_NEWROUTE == `ip route add 10.99.0.0/24 dev lo scope link`" {
     });
 }
 
+test "build: RTM_NEWROUTE == `ip route add 10.9.0.0/24 via inet6 fe80::1 dev d0` (RTA_VIA, bytes from iproute2 6.19.0)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const fe80_1 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
+        .dst = &.{ 10, 9, 0, 0 },
+        .dst_prefixlen = 24,
+        .via = .{ .family = AF.INET6, .addr = &fe80_1 },
+        .oif = 11,
+    });
+    defer testing.allocator.free(req);
+    try expectRequestBytes(req, &.{ 0x44, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x18, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x0a, 0x09, 0x00, 0x00, 0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00 });
+}
+
+test "build: RTM_NEWROUTE == `ip -6 route add 2001:db8:5::/48 from 2001:db8:1::/48 via 2001:db8::1 dev d0` (RTA_SRC, rtm_src_len)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const dst = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const src = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const gw = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
+        .dst = &dst,
+        .dst_prefixlen = 48,
+        .src = &src,
+        .src_prefixlen = 48,
+        .gateway = &gw,
+        .oif = 11,
+    });
+    defer testing.allocator.free(req);
+    try expectRequestBytes(req, &.{ 0x60, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x30, 0x30, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x01, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x02, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x05, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00 });
+}
+
+test "build: RTM_NEWROUTE == `ip -6 route add 2001:db8:5::/48 via inet 10.0.0.1 dev d0` (RTA_VIA of the other family)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const dst = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
+        .dst = &dst,
+        .dst_prefixlen = 48,
+        .via = .{ .family = AF.INET, .addr = &.{ 10, 0, 0, 1 } },
+        .oif = 11,
+    });
+    defer testing.allocator.free(req);
+    const want = [_]u8{ 0x44, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x30, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x01, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x12, 0x00, 0x02, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00 };
+    try expectRequestBytes(req, &want);
+}
+
+test "build: RTA_VIA conflicts with nhid and hops on their own; a hop takes via or gateway, not both, and via alone is a hop" {
+    const gpa = testing.allocator;
+    const a4 = [4]u8{ 1, 2, 3, 4 };
+    const dst = [4]u8{ 10, 9, 0, 0 };
+    // No `oif`, no `gateway`: only the via/nhid and via/hops rules can refuse.
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .via = .{ .family = AF.INET, .addr = &a4 }, .nhid = 5 }));
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .via = .{ .family = AF.INET, .addr = &a4 }, .hops = &.{.{ .oif = 1 }} }));
+    try testing.expectError(error.InvalidHop, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .hops = &.{.{ .oif = 1, .gateway = &a4, .via = .{ .family = AF.INET, .addr = &a4 } }} }));
+    // A hop with only a via (no interface, no gateway) is complete.
+    const ok = try buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .hops = &.{.{ .via = .{ .family = AF.INET, .addr = &a4 } }} });
+    gpa.free(ok);
+}
+
+test "build: RTA_VIA argument checks and conflicts" {
+    const gpa = testing.allocator;
+    const a6: [16]u8 = @splat(0);
+    const base: RouteSpec = .{ .dst = &.{ 10, 9, 0, 0 }, .dst_prefixlen = 24, .oif = 1 };
+    var s = base;
+    s.via = .{ .family = AF.INET6, .addr = a6[0..4] };
+    try testing.expectError(error.InvalidAddressLength, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    s.via = .{ .family = AF.INET, .addr = &a6 };
+    try testing.expectError(error.InvalidAddressLength, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    s.via = .{ .family = 99, .addr = a6[0..4] };
+    try testing.expectError(error.InvalidAddressLength, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    s.via = .{ .family = AF.INET, .addr = a6[0..4] };
+    s.gateway = &.{ 1, 2, 3, 4 };
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    s.gateway = null;
+    s.nhid = 5;
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, s));
+    // `src_prefixlen` without `src`, and a prefix wider than the family.
+    var t = base;
+    t.src_prefixlen = 8;
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, t));
+    t.src = &.{ 10, 0, 0, 0 };
+    t.src_prefixlen = 33;
+    try testing.expectError(error.InvalidAddressLength, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, t));
+    // The source family must agree with the route's.
+    t.src = &a6;
+    t.src_prefixlen = null;
+    try testing.expectError(error.MixedFamilies, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, t));
+}
+
+test "build: multipath hops with RTA_VIA == `ip route add 10.9.0.0/24 nexthop via inet6 fe80::1 dev d0 weight 1 nexthop via inet6 fe80::2 dev d0 weight 3`" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const g1 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const g2 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+    const hops = [_]HopSpec{
+        .{ .oif = 11, .via = .{ .family = AF.INET6, .addr = &g1 }, .weight = 1 },
+        .{ .oif = 11, .via = .{ .family = AF.INET6, .addr = &g2 }, .weight = 3 },
+    };
+    const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
+        .dst = &.{ 10, 9, 0, 0 },
+        .dst_prefixlen = 24,
+        .hops = &hops,
+    });
+    defer testing.allocator.free(req);
+    try expectRequestBytes(req, &.{ 0x68, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x18, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x00, 0x0a, 0x09, 0x00, 0x00, 0x44, 0x00, 0x09, 0x00, 0x20, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x20, 0x00, 0x00, 0x02, 0x0b, 0x00, 0x00, 0x00, 0x16, 0x00, 0x12, 0x00, 0x0a, 0x00, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00 });
+    // And the decoder reads the same bytes back.
+    const route = (try parseRoute(req[16..])).?;
+    try testing.expectEqual(@as(u16, 2), route.hop_count);
+    const h = route.hopSlice();
+    try testing.expectEqual(@as(u16, 3), h[1].weight);
+    try testing.expectEqual(@as(u16, AF.INET6), h[1].via_family);
+    try testing.expectEqualSlices(u8, &g2, h[1].viaBytes());
+    try testing.expectEqual(@as(u8, 0), h[1].gateway_len);
+}
+
+test "parse: RTA_VIA / RTA_SRC on a route, short and long vias" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try list.appendSlice(gpa, &.{ AF.INET6, 64, 48, 0, 254, 3, 0, 1, 0, 0, 0, 0 });
+    try codec.appendAttr(gpa, &list, RTA.SRC, &.{ 0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    // family AF_INET + 4 bytes
+    try codec.appendAttr(gpa, &list, RTA.VIA, &.{ 2, 0, 1, 2, 3, 4 });
+    var r = (try parseRoute(list.items)).?;
+    try testing.expectEqual(@as(u8, 48), r.src_prefixlen);
+    try testing.expectEqual(@as(u8, 16), r.src_len);
+    try testing.expectEqual(@as(u16, 2), r.via_family);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4 }, r.viaBytes());
+    // A via longer than 16 address bytes keeps the first 16; a via with no
+    // address byte is ignored.
+    list.shrinkRetainingCapacity(12 + 20);
+    try codec.appendAttr(gpa, &list, RTA.VIA, &(.{ 17, 0 } ++ @as([20]u8, @splat(9))));
+    r = (try parseRoute(list.items)).?;
+    try testing.expectEqual(@as(u8, 16), r.via_len);
+    try testing.expectEqual(@as(u16, 17), r.via_family);
+    list.shrinkRetainingCapacity(12 + 20);
+    try codec.appendAttr(gpa, &list, RTA.VIA, &.{ 2, 0 });
+    r = (try parseRoute(list.items)).?;
+    try testing.expectEqual(@as(u8, 0), r.via_len);
+    try testing.expectEqual(@as(u16, 0), r.via_family);
+}
+
 test "build: RTM_NEWROUTE == `ip route add 10.98.0.0/24 via 10.11.12.9 dev lo`" {
     if (native_endian != .little) return error.SkipZigTest;
     const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
@@ -4536,6 +4862,45 @@ fn driveBuilders(comptime S: type, smith: *S, run: *BuilderRun, gpa: std.mem.All
         run.built[1] = true;
         gpa.free(req);
     } else |_| {}
+    // The same bytes as an MPLS label stack, an SRH segment list, a raw
+    // attribute list and an `seg6local` next hop.
+    {
+        const labels = [_]u32{ ifindex, run.table };
+        const segs: []const [16]u8 = if (a.len == 16) &.{a[0..16].*} else &.{};
+        const specs = [_]Encap{
+            .{ .mpls = .{ .labels = &labels, .ttl = @truncate(ifindex) } },
+            .{ .seg6 = .{ .mode = .inline_, .segments = segs, .tag = @truncate(ifindex) } },
+            .{ .seg6local = .{ .action = .end_b6, .srh = segs, .nh6 = if (a.len == 16) a[0..16].* else null, .nh4 = if (a.len == 4) a[0..4].* else null } },
+            .{ .raw = .{ .encap_type = @truncate(ifindex), .attrs = a } },
+        };
+        for (specs) |e| {
+            if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = a, .dst_prefixlen = prefix, .oif = ifindex, .encap = e })) |req| gpa.free(req) else |_| {}
+            if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = a, .dst_prefixlen = prefix, .hops = &.{.{ .oif = 1, .encap = e }} })) |req| gpa.free(req) else |_| {}
+        }
+    }
+    // The same bytes as a VF address and VLAN.
+    if (buildLinkSetRequest(gpa, 1, ifindex, .{ .vf = .{
+        .vf = ifindex,
+        .mac = a,
+        .vlan = .{ .id = @truncate(run.table), .qos = @truncate(prefix), .ethertype = if (prefix & 1 == 0) 0x8100 else 0x88a8 },
+    } })) |req| gpa.free(req) else |_| {}
+    // The same bytes as a source prefix and as a via address of either family.
+    for ([_]u8{ AF.INET, AF.INET6 }) |vfam| {
+        if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{
+            .dst = a,
+            .dst_prefixlen = prefix,
+            .src = a,
+            .src_prefixlen = prefix,
+            .hops = &.{.{ .oif = 1, .via = .{ .family = vfam, .addr = a } }},
+        })) |req| gpa.free(req) else |_| {}
+        if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{
+            .dst = a,
+            .dst_prefixlen = prefix,
+            .src = a,
+            .src_prefixlen = prefix,
+            .via = .{ .family = vfam, .addr = a },
+        })) |req| gpa.free(req) else |_| {}
+    }
     if (buildNeighborRequest(gpa, 1, RTM_NEWNEIGH, 0, .{
         .ifindex = ifindex,
         .dst = a,
@@ -4644,7 +5009,7 @@ const ParserCorpus = struct {
     scratch: [4096]u8 = undefined,
     store: [4096]u8 = undefined,
     used: usize = 0,
-    entries: [9][]const u8 = undefined,
+    entries: [11][]const u8 = undefined,
     n: usize = 0,
 
     fn push(self: *ParserCorpus, frame: []const u8) void {
@@ -4711,6 +5076,48 @@ const ParserCorpus = struct {
             try codec.appendAttrU32(gpa, &list, RTA.OIF, 2);
             try codec.appendAttrU32(gpa, &list, RTA.PRIORITY, 100);
             try codec.appendAttrU32(gpa, &list, RTA.TABLE, RT_TABLE.MAIN);
+            self.push(list.items);
+        }
+        // A source-specific IPv6 route (RTA_SRC, rtm_src_len) and an IPv4 route
+        // through an IPv6 next hop (RTA_VIA), one plain and one inside a hop.
+        {
+            var f: [rtmsg_len]u8 = @splat(0);
+            f[0] = AF.INET;
+            f[1] = 24;
+            f[2] = 48;
+            f[4] = @intCast(RT_TABLE.MAIN);
+            f[7] = RTN.UNICAST;
+            var list: std.ArrayList(u8) = .empty;
+            try codec.appendPadded(gpa, &list, &f);
+            try codec.appendAttr(gpa, &list, RTA.SRC, &@as([16]u8, @splat(0x20)));
+            var via: [18]u8 = @splat(1);
+            std.mem.writeInt(u16, via[0..2], AF.INET6, native_endian);
+            try codec.appendAttr(gpa, &list, RTA.VIA, &via);
+            const nest = try codec.nestBegin(gpa, &list, RTA.MULTIPATH);
+            var hop: [8]u8 = @splat(0);
+            std.mem.writeInt(u16, hop[0..2], 8 + 4 + 20, native_endian);
+            try list.appendSlice(gpa, &hop);
+            try codec.appendAttr(gpa, &list, RTA.VIA, &via);
+            try codec.nestEnd(&list, nest);
+            self.push(list.items);
+        }
+        // An IPv6 route with an SRv6 encapsulation: type, then the nested SRH
+        // (mode + `ipv6_sr_hdr` + two segments), and a hop with an MPLS stack.
+        {
+            var f: [rtmsg_len]u8 = @splat(0);
+            f[0] = AF.INET6;
+            f[1] = 64;
+            f[4] = @intCast(RT_TABLE.MAIN);
+            f[7] = RTN.UNICAST;
+            var list: std.ArrayList(u8) = .empty;
+            try codec.appendPadded(gpa, &list, &f);
+            try encap.appendEncap(gpa, &list, .{ .seg6 = .{ .segments = &.{ @as([16]u8, @splat(1)), @as([16]u8, @splat(2)) } } });
+            const nest = try codec.nestBegin(gpa, &list, RTA.MULTIPATH);
+            var hop: [8]u8 = @splat(0);
+            std.mem.writeInt(u16, hop[0..2], 8 + 12 + 8, native_endian);
+            try list.appendSlice(gpa, &hop);
+            try encap.appendEncap(gpa, &list, .{ .mpls = .{ .labels = &.{100} } });
+            try codec.nestEnd(&list, nest);
             self.push(list.items);
         }
         // A reachable neighbour with both a destination and a link-layer addr.
@@ -4804,6 +5211,11 @@ fn fuzzParsers(comptime S: type, smith: *S, gpa: std.mem.Allocator) anyerror!voi
             ParseMark.mark(.neighbor);
         }
     } else |_| {}
+    {
+        // The VF list walker over the same bytes (it must stop, never crash).
+        var vit = vf.VfIterator.init(payload);
+        while (vit.next() catch null) |_| {}
+    }
     if (!any) ParseMark.mark(.rejected);
 }
 
@@ -4816,7 +5228,7 @@ test "corpus: every parser seed reaches the parsers, and the accepted count is p
     // of nothing but refusals would exercise nothing but the refusal path.
     //
     // Four parsers over one payload, so the number is per (seed, parser) pair
-    // out of 9 x 4 = 36 — an rtnetlink payload is legal input to more than one
+    // out of 11 x 4 = 44 — an rtnetlink payload is legal input to more than one
     // of them, and pinning the total notices any of the four changing.
     var corpus: ParserCorpus = .{};
     const entries = try corpus.build();
@@ -4842,8 +5254,21 @@ test "corpus: every parser seed reaches the parsers, and the accepted count is p
             if (v != null) parsed += 1;
         } else |_| {}
     }
+    // The encap seed really decodes through the parsers it is meant for.
+    var seg6_seeds: usize = 0;
+    var mpls_hops: usize = 0;
+    for (entries) |sd| {
+        var smith: std.testing.Smith = .{ .in = sd };
+        var raw: [256]u8 = undefined;
+        const len: usize = smith.slice(&raw);
+        const rt = (parseRoute(raw[0..len]) catch null) orelse continue;
+        if (rt.encap == .seg6 and rt.encap.seg6.count == 2) seg6_seeds += 1;
+        if (rt.hop_count == 1 and rt.hops[0].encap == .mpls) mpls_hops += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), seg6_seeds);
+    try testing.expectEqual(@as(usize, 1), mpls_hops);
     try testing.expectEqual(entries.len, nonempty);
-    try testing.expectEqual(@as(usize, 10), parsed);
+    try testing.expectEqual(@as(usize, 15), parsed);
 }
 
 // ── reply-engine regression tests (scripted transport, no kernel) ──────────
@@ -4888,6 +5313,8 @@ const ScriptedTransport = struct {
     /// being skipped as stale.
     pid: u32,
     seq: u32,
+    /// When set, every receive fails with this instead of delivering.
+    fail: ?StrictRecvError = null,
 
     fn nextSeq(self: *ScriptedTransport) u32 {
         return self.seq;
@@ -4912,6 +5339,7 @@ const ScriptedTransport = struct {
         return self.filler orelse error.RecvFailed;
     }
     fn recvDatagramStrict(self: *ScriptedTransport) StrictRecvError![]const u8 {
+        if (self.fail) |e| return e;
         return self.recvDatagram();
     }
 };
@@ -6538,6 +6966,8 @@ test {
     _ = bridge;
     _ = ext;
     _ = @import("ext_test.zig");
+    _ = @import("encap_test.zig");
+    _ = @import("vf_test.zig");
     _ = fz;
     _ = @import("sweep_test.zig");
     _ = @import("mutation_test.zig");
@@ -7404,6 +7834,173 @@ test "getOver: NLMSG_DONE or an unasked-for type ends the wait instead of blocki
     try testing.expectEqual(@as(usize, 1), t2.recvs);
 }
 
+/// A `RTM_NEWLINK` payload: a zero `ifinfomsg`, `IFLA_NUM_VF` and one VF with
+/// a MAC, for the `linkVfsOver` tests.
+fn vfLinkPayload(gpa: std.mem.Allocator, num_vf: u32, vf_index: u32) ![]u8 {
+    var l: std.ArrayList(u8) = .empty;
+    errdefer l.deinit(gpa);
+    try l.appendNTimes(gpa, 0, ifinfomsg_len);
+    try codec.appendAttrU32(gpa, &l, vf.IFLA_NUM_VF, num_vf);
+    try vf.appendVfInfoList(gpa, &l, .{ .vf = vf_index, .mac = &.{ 0, 1, 2, 3, 4, 5 } });
+    return l.toOwnedSlice(gpa);
+}
+
+test "linkVfsOver: the reply of our sequence number decodes, foreign ones are skipped, one request goes out" {
+    const gpa = testing.allocator;
+    const payload = try vfLinkPayload(gpa, 3, 2);
+    defer gpa.free(payload);
+    const other_seq = try lookupDatagram(gpa, RTM_NEWLINK, 41, 7, payload);
+    defer gpa.free(other_seq);
+    const other_pid = try lookupDatagram(gpa, RTM_NEWLINK, 42, 8, payload);
+    defer gpa.free(other_pid);
+    const noop = try lookupDatagram(gpa, codec.NLMSG_NOOP, 42, 7, &.{});
+    defer gpa.free(noop);
+    const good = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, payload);
+    defer gpa.free(good);
+    var t: ScriptedTransport = .{ .script = &.{ other_seq, other_pid, noop, good }, .pid = 7, .seq = 42 };
+    var l = try linkVfsOver(&t, gpa, 5, null);
+    defer l.deinit(gpa);
+    try testing.expectEqual(@as(u32, 3), l.num_vf);
+    try testing.expectEqual(@as(usize, 1), l.vfs.len);
+    try testing.expectEqual(@as(u32, 2), l.vfs[0].vf);
+    try testing.expectEqual(@as(usize, 1), t.requests);
+    try testing.expectEqual(@as(usize, 4), t.recvs);
+}
+
+test "linkVfsOver: errors, DONE, OVERRUN, short and broken payloads, an odd type" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { t: u16, payload: []const u8, want: anyerror }{
+        .{ .t = codec.NLMSG_ERROR, .payload = &.{ 0xed, 0xff, 0xff, 0xff }, .want = error.NoSuchDevice }, // -19 ENODEV
+        .{ .t = codec.NLMSG_ERROR, .payload = &.{ 0xf3, 0xff, 0xff, 0xff }, .want = error.AccessDenied }, // -13 EACCES
+        .{ .t = codec.NLMSG_ERROR, .payload = &.{ 0, 0, 0, 0 }, .want = error.NotFound }, // an ACK is not a link
+        .{ .t = codec.NLMSG_ERROR, .payload = &.{ 1, 2 }, .want = error.MalformedReply },
+        .{ .t = codec.NLMSG_DONE, .payload = &.{}, .want = error.NotFound },
+        .{ .t = codec.NLMSG_OVERRUN, .payload = &.{}, .want = error.SystemResources },
+        .{ .t = RTM_NEWLINK, .payload = &.{ 0, 0, 0 }, .want = error.MalformedReply }, // shorter than an ifinfomsg
+        .{ .t = RTM_NEWADDR, .payload = &.{}, .want = error.MalformedReply },
+    };
+    for (cases) |c| {
+        const d = try lookupDatagram(gpa, c.t, 42, 7, c.payload);
+        defer gpa.free(d);
+        var t: ScriptedTransport = .{ .script = &.{d}, .pid = 7, .seq = 42 };
+        try testing.expectError(c.want, linkVfsOver(&t, gpa, 5, "x0"));
+        try testing.expectEqual(@as(usize, 1), t.recvs);
+    }
+    // An attribute that overruns its frame is a malformed reply, not a partial list.
+    var bad: [ifinfomsg_len + 4]u8 = @splat(0);
+    std.mem.writeInt(u16, bad[ifinfomsg_len..][0..2], 200, native_endian);
+    const d = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, &bad);
+    defer gpa.free(d);
+    var t: ScriptedTransport = .{ .script = &.{d}, .pid = 7, .seq = 42 };
+    try testing.expectError(error.MalformedReply, linkVfsOver(&t, gpa, 5, null));
+    // A bad name never reaches the wire.
+    var t2: ScriptedTransport = .{ .script = &.{}, .pid = 7, .seq = 42 };
+    const long: [16]u8 = @splat('a');
+    try testing.expectError(error.InvalidName, linkVfsOver(&t2, gpa, 0, &long));
+    try testing.expectEqual(@as(usize, 0), t2.requests);
+}
+
+test "linkVfsOver: an ifinfomsg alone is an empty list, one byte less is malformed" {
+    const gpa = testing.allocator;
+    const z: [ifinfomsg_len]u8 = @splat(0);
+    const ok = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, &z);
+    defer gpa.free(ok);
+    var t: ScriptedTransport = .{ .script = &.{ok}, .pid = 7, .seq = 42 };
+    var l = try linkVfsOver(&t, gpa, 5, null);
+    defer l.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), l.vfs.len);
+    try testing.expectEqual(@as(u32, 0), l.num_vf);
+    const short = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, z[0 .. ifinfomsg_len - 1]);
+    defer gpa.free(short);
+    var t2: ScriptedTransport = .{ .script = &.{short}, .pid = 7, .seq = 42 };
+    try testing.expectError(error.MalformedReply, linkVfsOver(&t2, gpa, 5, null));
+}
+
+test "linkVfs forgets the previous call's error code and extended-ACK text" {
+    // No socket behind it (fd -1): the send fails, but the stale state of the
+    // call before is already cleared by then.
+    var buf: [0]u8 = .{};
+    var s: Socket = .{ .gpa = testing.allocator, .fd = -1, .portid = 0, .seq = 0, .buf = &buf };
+    s.ext_ack_len = 3;
+    s.last_errno = -99;
+    try testing.expect(std.meta.isError(s.linkVfs(5, null)));
+    try testing.expectEqual(@as(i32, 0), s.lastErrorCode());
+    try testing.expectEqual(@as(usize, 0), s.lastErrorMessage().len);
+}
+
+test "linkVfsOver: a kernel that never answers ends at the message budget" {
+    const gpa = testing.allocator;
+    const noop = try lookupDatagram(gpa, codec.NLMSG_NOOP, 42, 7, &.{});
+    defer gpa.free(noop);
+    var t: ScriptedTransport = .{ .filler = noop, .pid = 7, .seq = 42 };
+    try testing.expectError(error.RecvFailed, linkVfsOver(&t, gpa, 5, null));
+    try testing.expectEqual(@as(usize, max_await_messages), t.recvs);
+}
+
+/// A `ScriptedTransport` that counts extended-ACK captures.
+const CountingTransport = struct {
+    inner: ScriptedTransport,
+    /// Read by `linkVfsOver` as the request's sequence number.
+    seq: u32,
+    ext_acks: usize = 0,
+    fn nextSeq(self: *CountingTransport) u32 {
+        return self.inner.nextSeq();
+    }
+    fn portId(self: *const CountingTransport) u32 {
+        return self.inner.portId();
+    }
+    fn captureExtAck(self: *CountingTransport, _: codec.Message) void {
+        self.ext_acks += 1;
+    }
+    fn send(self: *CountingTransport, m: []const u8) SendError!void {
+        return self.inner.send(m);
+    }
+    fn recvDatagramStrict(self: *CountingTransport) StrictRecvError![]const u8 {
+        return self.inner.recvDatagramStrict();
+    }
+};
+
+test "linkVfsOver: receive errors are mapped, an error reply's extended ACK is captured once" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { e: StrictRecvError, want: anyerror }{
+        .{ .e = error.Overrun, .want = error.SystemResources },
+        .{ .e = error.WouldBlock, .want = error.RecvFailed },
+        .{ .e = error.ForeignDatagramLimit, .want = error.RecvFailed },
+        .{ .e = error.RecvFailed, .want = error.RecvFailed },
+    };
+    for (cases) |c| {
+        var t: ScriptedTransport = .{ .pid = 7, .seq = 42, .fail = c.e };
+        try testing.expectError(c.want, linkVfsOver(&t, gpa, 5, null));
+    }
+    // An out-of-memory while decoding is OutOfMemory, never a malformed reply,
+    // and nothing leaks whichever allocation fails (testing.allocator checks).
+    const payload = try vfLinkPayload(gpa, 3, 2);
+    defer gpa.free(payload);
+    const good = try lookupDatagram(gpa, RTM_NEWLINK, 42, 7, payload);
+    defer gpa.free(good);
+    var idx: usize = 0;
+    var saw_oom = false;
+    while (idx < 12) : (idx += 1) {
+        var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = idx });
+        var t: ScriptedTransport = .{ .script = &.{good}, .pid = 7, .seq = 42 };
+        if (linkVfsOver(&t, fa.allocator(), 5, null)) |l| {
+            var l2 = l;
+            l2.deinit(fa.allocator());
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try testing.expect(saw_oom);
+
+    // An NLMSG_ERROR hands its extended ACK to the transport, exactly once.
+    const e = try lookupDatagram(gpa, codec.NLMSG_ERROR, 42, 7, &.{ 0xed, 0xff, 0xff, 0xff });
+    defer gpa.free(e);
+    var ct: CountingTransport = .{ .inner = .{ .script = &.{e}, .pid = 7, .seq = 42 }, .seq = 42 };
+    try testing.expectError(error.NoSuchDevice, linkVfsOver(&ct, gpa, 5, null));
+    try testing.expectEqual(@as(usize, 1), ct.ext_acks);
+}
+
 /// One datagram of one message, for the scripted lookups.
 fn lookupDatagram(gpa: std.mem.Allocator, msg_type: u16, seq: u32, pid: u32, payload: []const u8) ![]u8 {
     var l: std.ArrayList(u8) = .empty;
@@ -7554,6 +8151,18 @@ fn netnsParityOn(nl: *Socket) !void {
     netnsStep("waitOperUp");
     try waitOperUp(nl, d0.index);
     try waitOperUp(nl, d1.index);
+    netnsStep("linkVfs(dummy)");
+    {
+        // A dummy device has no VFs: the reply parses and the list is empty,
+        // by name and by index, and an absent device is NoSuchDevice.
+        var a = try nl.linkVfs(0, "g20");
+        defer a.deinit(gpa);
+        var b = try nl.linkVfs(d0.index, null);
+        defer b.deinit(gpa);
+        try testing.expectEqual(@as(u32, 0), a.num_vf);
+        try testing.expectEqual(@as(usize, 0), b.vfs.len);
+        try testing.expectError(error.NoSuchDevice, nl.linkVfs(0, "nonexist0"));
+    }
     netnsStep("addressAdd(lifetimes)");
     try nl.addressAdd(.{ .ifindex = d0.index, .local = &.{ 10, 20, 0, 1 }, .prefixlen = 24, .preferred_lft = 1800, .valid_lft = 3600 }, .{});
     try nl.addressAdd(.{ .ifindex = d1.index, .local = &.{ 10, 21, 0, 1 }, .prefixlen = 24 }, .{});
@@ -7607,6 +8216,103 @@ fn netnsParityOn(nl: *Socket) !void {
         };
         if (!found) return error.TestMultipathMissing;
     }
+    // RTA_VIA (an IPv4 route through an IPv6 next hop), a hop with RTA_VIA,
+    // and RTA_SRC (a source-specific IPv6 route), created and read back.
+    netnsStep("routeAdd(via, src)");
+    {
+        const ll1 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+        const ll2 = [16]u8{ 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+        try nl.routeAdd(.{ .dst = &.{ 10, 97, 0, 0 }, .dst_prefixlen = 24, .via = .{ .family = AF.INET6, .addr = &ll1 }, .oif = d0.index }, .{});
+        try nl.routeAdd(.{
+            .dst = &.{ 10, 96, 0, 0 },
+            .dst_prefixlen = 24,
+            .hops = &.{
+                .{ .oif = d0.index, .via = .{ .family = AF.INET6, .addr = &ll1 } },
+                .{ .oif = d1.index, .via = .{ .family = AF.INET6, .addr = &ll2 }, .weight = 2 },
+            },
+        }, .{});
+        const dst6 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const src6 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        const subtrees = nl.routeAdd(.{ .dst = &dst6, .dst_prefixlen = 48, .src = &src6, .src_prefixlen = 48, .gateway = &ll1, .oif = d0.index }, .{});
+        const rs = try nl.routes(.{ .family = AF.INET });
+        defer gpa.free(rs);
+        var seen_via = false;
+        var seen_hops = false;
+        for (rs) |r| if (r.dst_len == 4 and r.dstBytes()[1] == 97) {
+            seen_via = true;
+            if (r.via_family != AF.INET6 or !std.mem.eql(u8, r.viaBytes(), &ll1) or r.gateway_len != 0) return error.TestRouteVia;
+        } else if (r.dst_len == 4 and r.dstBytes()[1] == 96) {
+            seen_hops = true;
+            if (r.hop_count != 2 or r.hops[1].weight != 2 or r.hops[1].via_family != AF.INET6 or
+                !std.mem.eql(u8, r.hops[1].viaBytes(), &ll2)) return error.TestHopVia;
+        };
+        if (!seen_via or !seen_hops) return error.TestViaMissing;
+        if (subtrees) {
+            const rs6 = try nl.routes(.{ .family = AF.INET6 });
+            defer gpa.free(rs6);
+            var seen_src = false;
+            for (rs6) |r| if (r.dst_prefixlen == 48 and r.dst_len == 16 and r.dst[5] == 5) {
+                seen_src = true;
+                if (r.src_prefixlen != 48 or !std.mem.eql(u8, r.srcBytes(), &src6)) return error.TestRouteSrc;
+            };
+            if (!seen_src) return error.TestSrcMissing;
+        } else |err| switch (err) {
+            // Kernel built without CONFIG_IPV6_SUBTREES.
+            error.NotSupported, error.InvalidRequest => {},
+            else => return err,
+        }
+    }
+    // SRv6 encapsulation routes (seg6, seg6local), created and read back.
+    netnsStep("routeAdd(seg6)");
+    seg6: {
+        const s10 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10 };
+        const s11 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11 };
+        const nh = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5 };
+        const base: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        var e1 = base;
+        e1[15] = 1;
+        var e2 = base;
+        e2[15] = 2;
+        var e3 = base;
+        e3[15] = 3;
+        nl.routeAdd(.{ .dst = &base, .dst_prefixlen = 64, .oif = d0.index, .encap = .{ .seg6 = .{ .mode = .encap, .segments = &.{ s10, s11 } } } }, .{}) catch |err| switch (err) {
+            error.NotSupported, error.InvalidRequest => break :seg6, // no CONFIG_IPV6_SEG6_LWTUNNEL
+            else => return err,
+        };
+        try nl.routeAdd(.{ .dst = &e1, .dst_prefixlen = 128, .oif = d0.index, .encap = .{ .seg6local = .{ .action = .end_x, .nh6 = nh } } }, .{});
+        try nl.routeAdd(.{ .dst = &e2, .dst_prefixlen = 128, .oif = d0.index, .encap = .{ .seg6local = .{ .action = .end_t, .table = 100 } } }, .{});
+        try nl.routeAdd(.{ .dst = &e3, .dst_prefixlen = 128, .oif = d0.index, .encap = .{ .seg6local = .{ .action = .end_dx6, .nh6 = nh, .counters = true } } }, .{});
+        const rs6 = try nl.routes(.{ .family = AF.INET6 });
+        defer gpa.free(rs6);
+        var seen: u8 = 0;
+        for (rs6) |r| if (r.dst_len == 16 and r.dst[5] == 0x0c and r.dst[4] == 0) {
+            switch (r.encap) {
+                .seg6 => |e| {
+                    if (r.dst[15] != 0 or e.mode != 1 or e.count != 2 or e.tag != 0) return error.TestSeg6;
+                    // `ip` order: the first segment visited first.
+                    if (!std.mem.eql(u8, &e.segments[0], &s10) or !std.mem.eql(u8, &e.segments[1], &s11)) return error.TestSeg6Segments;
+                    seen |= 1;
+                },
+                .seg6local => |e| switch (r.dst[15]) {
+                    1 => {
+                        if (e.action != 2 or !std.mem.eql(u8, &e.nh6.?, &nh)) return error.TestEndX;
+                        seen |= 2;
+                    },
+                    2 => {
+                        if (e.action != 3 or e.table != 100) return error.TestEndT;
+                        seen |= 4;
+                    },
+                    3 => {
+                        if (e.action != 5 or !e.counters) return error.TestEndDx6;
+                        seen |= 8;
+                    },
+                    else => {},
+                },
+                else => return error.TestEncapKind,
+            }
+        };
+        if (seen != 15) return error.TestSeg6Missing;
+    }
     netnsStep("routeGet");
     const via = try nl.routeGet(.{ .dst = &.{ 10, 20, 0, 77 } });
     if (via.oif != d0.index or !std.mem.eql(u8, via.prefsrcBytes(), &.{ 10, 20, 0, 1 })) return error.TestRouteGet;
@@ -7623,6 +8329,28 @@ fn netnsParityOn(nl: *Socket) !void {
         try nl.nexthopAdd(.{ .id = 2, .gateway = &.{ 10, 21, 0, 9 }, .oif = d1.index }, .{});
         netnsStep("nexthopAdd(group)");
         try nl.nexthopAdd(.{ .id = 3, .group = &.{ .{ .id = 1 }, .{ .id = 2, .weight = 4 } } }, .{});
+        netnsStep("nexthopAdd(resilient)");
+        resilient: {
+            nl.nexthopAdd(.{ .id = 30, .group = &.{ .{ .id = 1, .weight = 3 }, .{ .id = 2 } }, .resilient = .{ .buckets = 8, .idle_timer = 6000, .unbalanced_timer = 30000 } }, .{}) catch |err| switch (err) {
+                error.NotSupported, error.InvalidRequest => break :resilient, // kernel before 5.13
+                else => return err,
+            };
+            const rg = try nl.nexthopGet(30);
+            const info = rg.res orelse return error.TestResilientMissing;
+            if (rg.group_type != 1 or info.buckets != 8 or info.idle_timer != 6000 or info.unbalanced_timer != 30000) return error.TestResilientArgs;
+            const bs = try nl.nexthopBuckets(30);
+            defer gpa.free(bs);
+            if (bs.len != 8) return error.TestBucketCount;
+            var on1: usize = 0;
+            for (bs, 0..) |b, i| {
+                if (b.group_id != 30 or b.index != i) return error.TestBucketIndex;
+                if (b.nh_id == 1) on1 += 1 else if (b.nh_id != 2) return error.TestBucketNh;
+            }
+            // Weight 3:1 over 8 buckets: 6 of them on nexthop 1.
+            if (on1 != 6) return error.TestBucketWeights;
+            const one = try nl.nexthopBucketGet(30, 5);
+            if (one.index != 5 or one.group_id != 30 or one.nh_id != bs[5].nh_id) return error.TestBucketGet;
+        }
         netnsStep("nexthopAdd(blackhole)");
         try nl.nexthopAdd(.{ .id = 4, .blackhole = true }, .{});
         netnsStep("nexthopAdd(fdb)");

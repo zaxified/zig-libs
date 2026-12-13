@@ -12,6 +12,8 @@
 //!   - an input that changes a dealer's used bytes is refused (`InvalidDealing` or
 //!     `InvalidShare`), the blame names only dealers whose bytes changed, and the receiver is
 //!     terminally `.failed` (a second `finish` is `WrongStage`).
+//!   - a message with another session's id is refused first (`WrongSession`), keeps the stage
+//!     and names its slot; the same call with the right id then goes on as above.
 //! Driver: `TECDSA_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY` selects by
 //! harness name). Harness name: tecdsa-reshare-receive.
 
@@ -35,8 +37,9 @@ const dealers = [_]u16{ 0, 2 };
 const max_c = new_t + 1;
 const slot_len = 1 + max_c * 33 + 32;
 const image_len = old_n * slot_len;
+const sid = "tecdsa-reshare-receive";
 
-const Label = enum { honest, ignored_damage, refused_dealing, refused_share, terminal };
+const Label = enum { honest, ignored_damage, wrong_session, refused_dealing, refused_share, terminal };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -56,6 +59,7 @@ const World = struct {
     commitments: [old_n][max_c][33]u8,
     shares: [old_n][new_n]feldman.DealtShare,
     params: feldman.Params,
+    session: [32]u8,
 
     fn build(self: *World, gpa: std.mem.Allocator) !void {
         var prng = std.Random.DefaultPrng.init(0xd6_f022);
@@ -71,11 +75,12 @@ const World = struct {
             .new_t = new_t,
             .new_n = new_n,
         };
+        self.session = feldman.sessionId(sid, &self.params);
         self.commitments = @splat(@splat(@splat(0)));
-        self.shares = @splat(@splat(.{ .s = @splat(0) }));
+        self.shares = @splat(@splat(.{ .session = self.session, .s = @splat(0) }));
         for (dealers) |i| {
             var d: feldman.Dealer = undefined;
-            try feldman.Dealer.init(gpa, &self.old[i], &self.params, prng.random(), &d);
+            try feldman.Dealer.init(gpa, &self.old[i], &self.params, sid, prng.random(), &d);
             defer d.deinit();
             const dealing = try d.deal(&self.shares[i]);
             for (dealing.commitments, 0..) |c, k| self.commitments[i][k] = c;
@@ -116,6 +121,12 @@ fn drawDelta(comptime S: type, src: *S, delta: *[image_len]u8) void {
     for (0..src.valueRangeAtMost(u8, 1, 3)) |_| span[src.index(span.len)] ^= src.value(u8) | 1;
 }
 
+/// The next choice below `n`, taken off a full-width draw.
+fn take(pick: *u64, n: usize) usize {
+    defer pick.* /= n;
+    return @intCast(pick.* % n);
+}
+
 fn harness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var world: World = undefined;
     try world.build(gpa);
@@ -123,7 +134,7 @@ fn harness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
 
     var delta: [image_len]u8 = undefined;
     drawDelta(S, src, &delta);
-    const j: u16 = @intCast(src.index(new_n));
+    const j: u16 = @intCast(src.value(u64) % new_n);
 
     // Apply the delta; note which dealers' USED bytes changed.
     var commitments = world.commitments;
@@ -140,25 +151,26 @@ fn harness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
             commitments[k][c][b] ^= x;
             if (c < len and x != 0) changed = true;
         };
+        shares[k].session = world.session;
         for (0..32) |b| {
             const x = d[1 + max_c * 33 + b];
             shares[k].s[b] = world.shares[k][j].s[b] ^ x;
             if (x != 0) changed = true;
         }
-        dealings[k] = .{ .commitments = commitments[k][0..len] };
+        dealings[k] = .{ .session = world.session, .commitments = commitments[k][0..len] };
         if (changed and isDealer(k)) touched |= protocol.bit(@intCast(k));
     }
 
     var honest: CoreKeyShare = undefined;
     {
         var rx: feldman.Receiver = undefined;
-        try feldman.Receiver.init(gpa, &world.params, j, &rx);
+        try feldman.Receiver.init(gpa, &world.params, sid, j, &rx);
         defer rx.deinit();
         var honest_dealings: [old_n]feldman.Dealing = undefined;
         var honest_shares: [old_n]feldman.DealtShare = undefined;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&honest_shares));
         for (0..old_n) |k| {
-            honest_dealings[k] = .{ .commitments = world.commitments[k][0..new_t] };
+            honest_dealings[k] = .{ .session = world.session, .commitments = world.commitments[k][0..new_t] };
             honest_shares[k] = world.shares[k][j];
         }
         try rx.finish(&honest_dealings, &honest_shares, &honest);
@@ -166,9 +178,33 @@ fn harness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     defer honest.deinit();
 
     var rx: feldman.Receiver = undefined;
-    try feldman.Receiver.init(gpa, &world.params, j, &rx);
+    try feldman.Receiver.init(gpa, &world.params, sid, j, &rx);
     defer rx.deinit();
     var got: CoreKeyShare = undefined;
+
+    // First with another session's id in one or two slots: refused before anything is looked
+    // at (whatever the damage), the stage kept, exactly those slots named; then again without.
+    // The choices come from one full-width draw: `Smith` answers a bounded draw with the
+    // range's minimum, so each `--fuzz` seed would take the same foreign dealing.
+    var pick = src.value(u64);
+    if (take(&pick, 4) == 0) {
+        const other = feldman.sessionId("another run", &world.params);
+        var foreign_dealings = dealings;
+        var foreign_shares = shares;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&foreign_shares));
+        var slots: u64 = 0;
+        for (0..1 + take(&pick, 2)) |_| {
+            const d = dealers[take(&pick, dealers.len)];
+            slots |= protocol.bit(d);
+            if (take(&pick, 2) == 0) foreign_dealings[d].session = other else foreign_shares[d].session = other;
+        }
+        if (rx.finish(&foreign_dealings, &foreign_shares, &got)) |_| {
+            got.deinit();
+            return error.ForeignSessionAccepted;
+        } else |e| if (e != error.WrongSession) return error.ForeignSessionNotNamed;
+        if (rx.blame != slots or rx.stage != .ready) return error.ForeignSessionMovedTheReceiver;
+        mark(.wrong_session);
+    }
     if (rx.finish(&dealings, &shares, &got)) |_| {
         defer got.deinit();
         if (touched != 0) return error.DamagedDealingAccepted;

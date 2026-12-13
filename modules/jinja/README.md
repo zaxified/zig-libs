@@ -343,6 +343,27 @@ try env.addFilter("netmask", struct {
 `env.addTest` takes the same shape returning `bool`. Register before compiling —
 name resolution happens at compile time.
 
+### Host functions
+
+A template can call a Zig function: `env.addFunction("lookup", fnPtr, &state)` makes
+`{{ lookup('eth0', mtu=9000) }}` work (the role of Jinja2's `env.globals`), and
+`jinja.functionValue(&f)` puts one into the context (`{{ obj.f(1) }}`, `{{ fs[0]() }}`,
+`{% call f() %}…{% endcall %}` hands the body over as `caller`).
+
+```zig
+fn lookup(user: ?*anyopaque, ctx: *jinja.FilterCtx, args: jinja.FilterArgs) jinja.FilterError!jinja.Value {
+    const table: *const Table = @ptrCast(@alignCast(user.?));
+    try args.expect(1, 1); // BadArgument otherwise, reported with the template line
+    const name = switch (args.pos[0]) { .string => |s| s.bytes, else => return error.BadArgument };
+    const v = table.find(name) orelse return ctx.failWith(error.HostFailed, "no such interface: {s}", .{name});
+    return jinja.Value.str(try ctx.arena.dupe(u8, v)); // unsafe text: autoescape applies; Value.markup(...) opts out
+}
+```
+
+Order of names, escaping, errors and the bounds (`Options.max_host_calls` counts calls, it does not
+bound the time inside one) are in `SPEC.md` §6.3; `ctx.call(value, args)` lets a function call a macro it
+was handed.
+
 ## Tests
 
 `boolean` · `callable` · `defined` · `divisibleby` · `eq` · `equalto` · `escaped` · `even` ·
@@ -402,7 +423,7 @@ and the render arena are gone.
 
 ## Not provided
 
-i18n (`{% trans %}`), arbitrary-precision integers, callables in the context and the
+i18n (`{% trans %}`), arbitrary-precision integers and the
 `attr` filter are absent; the reasons are in `SPEC.md` *What is deliberately
 not done*, what may still come in *Backlog / deferred*.
 

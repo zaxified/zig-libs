@@ -13,6 +13,9 @@ const protocol = @import("protocol.zig");
 const aux_info = @import("aux_info.zig");
 const keygen = @import("keygen.zig");
 const signing = @import("signing.zig");
+const confirmation = @import("confirmation.zig");
+const feldman = @import("reshare_feldman.zig");
+const spof = @import("spof.zig");
 const codec = @import("codec.zig");
 const interop = @import("interop.zig");
 const pt = @import("protocol_test.zig");
@@ -50,6 +53,9 @@ pub fn TypeOf(comptime k: Kind) type {
         .core_key_share_secret => protocol.CoreKeyShare,
         .aux_info_secret => protocol.AuxInfo,
         .primes_secret => aux_info.Primes,
+        .confirmation => confirmation.Confirmation,
+        .reshare_dealing => feldman.Dealing,
+        .reshare_dealt_share => feldman.DealtShare,
     };
 }
 
@@ -76,6 +82,8 @@ pub fn release(comptime k: Kind, allocator: Allocator, x: *TypeOf(k)) void {
     const T = TypeOf(k);
     switch (T) {
         keygen.Round2Broad => allocator.free(x.f),
+        feldman.Dealing => allocator.free(x.commitments),
+        feldman.DealtShare => std.crypto.secureZero(u8, std.mem.asBytes(x)),
         signing.PresignaturePublicData, codec.KeyInfo, codec.PublicAuxInfo, protocol.CoreKeyShare, protocol.AuxInfo => x.deinit(),
         aux_info.Primes => x.wipe(),
         else => {},
@@ -191,7 +199,30 @@ pub const Samples = struct {
         var primes = pt.primes(root, 2);
         defer primes.wipe();
         s.put(.primes_secret, try encodeKind(.primes_secret, allocator, &primes));
+        try s.putMaintenance(allocator);
         return s;
+    }
+
+    /// Our own messages: a dealing (t' = 3), a dealt share and a confirmation over a
+    /// trusted-dealer (2, 2) key.
+    fn putMaintenance(s: *Samples, allocator: Allocator) !void {
+        var old: [2]protocol.CoreKeyShare = undefined;
+        var prng = std.Random.DefaultPrng.init(0xc0_dec);
+        const key: spof.TrustedDealer = .{ .n = 2, .t = 2 };
+        try key.generateCoreShares(allocator, prng.random(), &old);
+        defer for (&old) |*x| x.deinit();
+        var c: confirmation.Confirmation = undefined;
+        try confirmation.make(&@as([32]u8, @splat(0x77)), 2, 1, &old[1].x, &old[1].public_shares[1], prng.random(), &c);
+        s.put(.confirmation, try codec.encodeAlloc(allocator, &c));
+        const params_: feldman.Params = .{ .old_t = 2, .old_public_shares = old[0].public_shares, .shared_public_key = old[0].shared_public_key, .dealers = &.{ 0, 1 }, .new_t = 3, .new_n = 3 };
+        var d: feldman.Dealer = undefined;
+        try feldman.Dealer.init(allocator, &old[0], &params_, "codec_test", prng.random(), &d);
+        defer d.deinit();
+        var out: [3]feldman.DealtShare = undefined;
+        defer std.crypto.secureZero(u8, std.mem.asBytes(&out));
+        const dealing = try d.deal(&out);
+        s.put(.reshare_dealing, try codec.encodeAlloc(allocator, &dealing));
+        s.put(.reshare_dealt_share, try codec.encodeAlloc(allocator, &out[1]));
     }
 
     fn putSerde(s: *Samples, allocator: Allocator, comptime k: Kind, root: Value, comptime proto: []const u8, variant: []const u8) !void {
@@ -223,7 +254,7 @@ test "cggmp24 codec: every kind round-trips byte for byte; fixed kinds have thei
         try testing.expectEqualSlices(u8, b, again);
     }
     // fixed-size kinds are exactly their maximum
-    inline for (.{ Kind.aux_round1, .aux_echo, .aux_round2, .aux_round3, .keygen_round1, .keygen_echo, .keygen_round2_uni, .keygen_round3, .signing_round1a, .signing_round1b, .signing_echo, .signing_round2, .signing_round3, .signing_round4, .primes_secret }) |k| {
+    inline for (.{ Kind.aux_round1, .aux_echo, .aux_round2, .aux_round3, .keygen_round1, .keygen_echo, .keygen_round2_uni, .keygen_round3, .signing_round1a, .signing_round1b, .signing_echo, .signing_round2, .signing_round3, .signing_round4, .primes_secret, .confirmation, .reshare_dealt_share }) |k| {
         try testing.expectEqual(codec.maxLen(TypeOf(k)), s.get(k).len);
     }
 }
@@ -235,6 +266,7 @@ test "cggmp24 codec: the size table (documented in SPEC)" {
         .{ signing.Round2, 13584 },                .{ signing.Round3, 263 },     .{ signing.Round4, 34 },
         .{ signing.PresignaturePublicData, 4261 }, .{ codec.KeyInfo, 2184 },     .{ codec.PublicAuxInfo, 98310 },
         .{ protocol.CoreKeyShare, 2218 },          .{ protocol.AuxInfo, 98694 }, .{ aux_info.Primes, 770 },
+        .{ confirmation.Confirmation, 99 },        .{ feldman.Dealing, 2148 },   .{ feldman.DealtShare, 66 },
     };
     inline for (want) |w| try testing.expectEqual(@as(usize, w[1]), codec.maxLen(w[0]));
 }
@@ -419,6 +451,62 @@ test "cggmp24 codec: scalars, points, bools, lists, options" {
         const ped_cnt = b[4 + n * 384 ..][0..2];
         std.mem.writeInt(u16, ped_cnt, n - 1, .big);
         try expectRefused(.public_aux_info, b[0 .. b.len - 3 * 384]);
+    }
+}
+
+test "codec: the key-maintenance messages: layout, refused points, scalars and counts" {
+    const alloc = testing.allocator;
+    var s = try Samples.build(alloc);
+    defer s.deinit(alloc);
+    // confirmation = digest ‖ R ‖ z
+    {
+        const b = try alloc.dupe(u8, s.get(.confirmation));
+        defer alloc.free(b);
+        var c: confirmation.Confirmation = undefined;
+        try codec.decode(confirmation.Confirmation, alloc, b, &c);
+        try testing.expectEqualSlices(u8, b[2..34], &c.digest);
+        try testing.expectEqualSlices(u8, b[34..67], &c.r);
+        try testing.expectEqualSlices(u8, b[67..99], &c.z);
+        const keep = b[34..67].*;
+        @memset(b[34..67], 0); // R = the identity
+        try expectRefused(.confirmation, b);
+        b[34..67].* = keep;
+        b[34] = 0x04;
+        try expectRefused(.confirmation, b);
+        b[34] = keep[0];
+        b[67..99].* = params.q_be;
+        try expectRefused(.confirmation, b);
+    }
+    // dealt share = session ‖ s
+    {
+        const b = try alloc.dupe(u8, s.get(.reshare_dealt_share));
+        defer alloc.free(b);
+        var d: feldman.DealtShare = undefined;
+        try codec.decode(feldman.DealtShare, alloc, b, &d);
+        try testing.expectEqualSlices(u8, b[2..34], &d.session);
+        try testing.expectEqualSlices(u8, b[34..66], &d.s);
+        b[34..66].* = params.q_be;
+        try expectRefused(.reshare_dealt_share, b);
+    }
+    // dealing = session ‖ count ‖ points
+    {
+        const b = try alloc.dupe(u8, s.get(.reshare_dealing));
+        defer alloc.free(b);
+        var d: feldman.Dealing = undefined;
+        try codec.decode(feldman.Dealing, alloc, b, &d);
+        defer alloc.free(d.commitments);
+        try testing.expectEqualSlices(u8, b[2..34], &d.session);
+        try testing.expectEqual(@as(usize, 3), d.commitments.len);
+        try testing.expectEqualSlices(u8, b[36..], std.mem.sliceAsBytes(d.commitments));
+        for ([_]u16{ 0, 1, 2, 4, 65, 0xffff }) |c| {
+            std.mem.writeInt(u16, b[34..36], c, .big);
+            try expectRefused(.reshare_dealing, b);
+        }
+        std.mem.writeInt(u16, b[34..36], 1, .big); // one point, the length right
+        try expectRefused(.reshare_dealing, b[0 .. 36 + 33]);
+        std.mem.writeInt(u16, b[34..36], 3, .big);
+        b[36 + 33] = 0x07;
+        try expectRefused(.reshare_dealing, b);
     }
 }
 
@@ -652,6 +740,9 @@ test "fuzz driver: TECDSA_FUZZ (cggmp24 codec, one harness per kind)" {
         .{ Harness(.core_key_share_secret).run, Harness(.core_key_share_secret).options },
         .{ Harness(.aux_info_secret).run, Harness(.aux_info_secret).options },
         .{ Harness(.primes_secret).run, Harness(.primes_secret).options },
+        .{ Harness(.confirmation).run, Harness(.confirmation).options },
+        .{ Harness(.reshare_dealing).run, Harness(.reshare_dealing).options },
+        .{ Harness(.reshare_dealt_share).run, Harness(.reshare_dealt_share).options },
     });
 }
 

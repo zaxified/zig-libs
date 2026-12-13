@@ -12,7 +12,7 @@
 //!
 //! Driver: `QRSCAN_FUZZ=<runs>[,<first seed>]` (testkit's fuzz driver; `_ONLY`
 //! selects a harness). Harness names: `qrscan-scan`, `qrscan-damaged`,
-//! `qrscan-roundtrip`.
+//! `qrscan-roundtrip`, `qrscan-tilted`.
 
 const std = @import("std");
 const testing = std.testing;

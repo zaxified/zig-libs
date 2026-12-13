@@ -52,15 +52,17 @@ pub fn main() !void {
         .new_n = 5,
     };
 
+    const sid = "custody: customer 42 reshare 2026-12"; // unique per resharing, the same at every node
+
     // ── the old nodes deal (shares go over confidential channels) ──────────────────
     var shares: [3][5]feldman.DealtShare = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&shares));
-    var dealings: [3]feldman.Dealing = @splat(.{ .commitments = &.{} });
+    var dealings: [3]feldman.Dealing = @splat(.{ .session = @splat(0), .commitments = &.{} });
     var dealer_state: [dealers.len]feldman.Dealer = undefined;
     var made: usize = 0;
     defer for (dealer_state[0..made]) |*d| d.deinit();
     for (dealers, 0..) |i, k| {
-        try feldman.Dealer.init(gpa, &old[i], &params, random, &dealer_state[k]);
+        try feldman.Dealer.init(gpa, &old[i], &params, sid, random, &dealer_state[k]);
         made += 1;
         dealings[i] = try dealer_state[k].deal(&shares[i]);
     }
@@ -71,7 +73,7 @@ pub fn main() !void {
     defer for (new[0..done]) |*s| s.deinit();
     for (0..5) |j| {
         var rx: feldman.Receiver = undefined;
-        try feldman.Receiver.init(gpa, &params, @intCast(j), &rx);
+        try feldman.Receiver.init(gpa, &params, sid, @intCast(j), &rx);
         defer rx.deinit();
         var mine: [3]feldman.DealtShare = undefined;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&mine));

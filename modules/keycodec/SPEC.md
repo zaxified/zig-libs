@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go 1.26 `crypto/x509` key codecs + `encoding/pem`, RustCrypto `pkcs8`/`sec1`/`spki`, OpenSSL 3.5.5 (surveyed 2026-11-05; both gaps of the survey, encrypted PKCS#8 and PEM headers on encode, closed 2026-11-07)
 
-**Audit:** review 2026-11-05 · mutation 2026-12-04 (667/706, 39 eq) · src 3b731d41fe463923
+**Audit:** review 2026-11-05 · mutation 2026-12-13 (736/777, 41 eq) · src 6cf37e0eb2b77eac
 
 **Hardening:** fuzz 2026-11-05 (24,000,000 runs clean, KEYCODEC_FUZZ, ReleaseSafe, 8 jobs in 44 s; all 10 reach labels hit in the 2000 seeds of every test run; oracles: round trip of random parts, an independent big-integer scalar-range model, write/read fixpoint of every accepted mutated DER and PEM) · ct 2026-11-06 (ctgrind, ReleaseFast: der 2 / write 4 / pem 3 in-file, every one the public scalar-range verdict or a scan false on every base64 character) · panic 2026-11-05 (sweep of every pub entry point by the author + the independent review's panic pass: every `.?`/`unreachable`/assert guarded by an earlier check, DER and PEM arithmetic bounded incl. 32-bit; `pem.encodedLen` made saturating; random-mutation sweep over all 33 vectors in `tests.zig`)
 
@@ -78,10 +78,28 @@ refuse that form, as `tlsserver` does); the RSA numbers (the `rsa` module).
   *PKCS#12*: **never** in this module (a container format with its own MAC
   and encryption).
 - *Explicit EC parameters, DSA, DH, brainpool, P-224, RSA-OAEP / ecDH /
-  ecMQV key OIDs, SLH-DSA*: `UnsupportedAlgorithm`. P-224 (Go reads it) is
+  ecMQV key OIDs*: `UnsupportedAlgorithm`. P-224 (Go reads it) is
   **not done**: 112-bit security and no curve module here. Explicit parameters are **never** (RFC 5480 §2.1.1
-  forbids them in PKIX; Go refuses them). SLH-DSA private keys (RFC 9909) are in the
-  Backlog.
+  forbids them in PKIX; Go refuses them). SLH-DSA (RFC 9909) is read and
+  written, all twelve parameter sets (§ SLH-DSA below); the 2.16.840.1.101.3.4.3.32 and
+  up OIDs, and the pre-hash HashSLH-DSA OIDs of FIPS 205, are not assigned to key types here
+  and answer `UnsupportedAlgorithm`.
+
+## SLH-DSA (RFC 9909)
+
+`Algorithm` has twelve members `slh_dsa_{sha2,shake}_{128,192,256}{s,f}`
+(OIDs 2.16.840.1.101.3.4.3.20..31), `isSlh()` and `slhN()` (n = 16/24/32). Wire shape,
+as RFC 9909 §3-§5 and OpenSSL 3.5.5 write it: the AlgorithmIdentifier has no parameters
+(present = `MalformedKey`); the PKCS#8 `privateKey` OCTET STRING holds the raw `4n`-byte
+private key (SK.seed, SK.prf, PK.seed, PK.root) with **no inner OCTET STRING** (unlike
+Ed25519), so `PrivateKey.secret` is those `4n` bytes and `secretLen()` is `4n`; the SPKI
+BIT STRING holds the raw `2n`-byte public key (`publicLen()`). The private key ends with
+the public key, so a PKCS#8 v2 `publicKey` that is not that tail is `MalformedKey` (parse
+and write alike). There is no seed/expanded choice (`pq_form` stays null; `isPq()` is false)
+and no cryptography here: the `slhdsa` module takes the bytes. Checked against
+OpenSSL 3.5.5: its twelve keys parse to the parts `openssl pkey -text` prints and write
+back byte for byte (`src/vectors_slh.zig`, recipe `tools/vectors_slh.py`), and
+`interop-keycodec` round-trips two of them through `openssl pkcs8`.
 
 ## Wire format
 
@@ -220,7 +238,7 @@ with a trailing comment) and then classifies all of them before the `:`
 with masks, no early exit. **Machine-checked** (ctgrind, ReleaseFast,
 `src/ctgrind_harness.zig`, seven OpenSSL keys, RSA left to `rsa`): `der` 2 in-file
 contexts with only the secret octets tainted, both the scalar range verdict
-(`scalarInRange`); `write` 4, the same verdict in `checkWritable`;
+(`scalarInRange`); `write` 4 (2 with `-mcpu=x86_64`), the same verdict in `checkWritable`;
 `pem` 3 with the whole base64 body tainted, the END-line scan and `startsHeader`'s two
 scans, each a compare false on every base64 character; b64ct and
 the DER walk over secret octets none. Itemised in `scripts/checks/ctgrind-expected.tsv`.
@@ -260,7 +278,7 @@ P-384, Ed25519, X25519, ML-KEM-768, ML-DSA-44) equal OpenSSL's SPKI.
 
 **Encrypted keys:** `src/vectors_enc.zig`, 15 files written by `openssl pkcs8 -topk8` 3.5.5 (`tools/vectors.py --encrypted`): PBKDF2 with each of the five PRFs, AES-128/192/256, iteration counts 1, 2048 and 32768 (the last needs a leading zero octet), scrypt at OpenSSL's default and two other (N, r, p); Ed25519, P-256 and RSA-2048 keys. Each file decrypts to the PKCS#8 `openssl pkcs8 -nocrypt` writes from it, and **re-encrypting that key with the salt and IV found in the file reproduces the file byte for byte** (DER and PEM) — which is what "OpenSSL reads our output" comes to: same inputs, same bytes.
 
-**Live oracle:** `tools/interop.zig` (`zig build interop-keycodec`; needs `openssl` 3.x on PATH, exit 2 otherwise): from a fixed seed, 80 cases over eleven key kinds `openssl genpkey` makes (Ed25519, X25519, Ed448, X448, P-256/384/521, secp256k1, RSA-2048, ML-DSA-44, ML-KEM-768) and random PBES2 variants (the five PBKDF2 PRFs with 1..~100 000 iterations or scrypt N 2^1..2^14, AES-128/192/256-CBC, salts of 1..64 bytes, 1..40 byte passwords incl. UTF-8 and raw high bytes): (a) keycodec encrypts and `openssl pkcs8 -topk8 -nocrypt -passin` gives back the PKCS#8 `genpkey` wrote, (b) `openssl pkcs8 -topk8 -v2 .. | -scrypt ..` encrypts and keycodec names the parameters asked for and decrypts to the original key, (c) a wrong password is refused by both. Verdict run 2026-11-07 against OpenSSL 3.5.5: 80/80 agree (the empty password is not in the cases, no unambiguous oracle).
+**Live oracle:** `tools/interop.zig` (`zig build interop-keycodec`; needs `openssl` 3.x on PATH, exit 2 otherwise): from a fixed seed, 80 cases over thirteen key kinds `openssl genpkey` makes (Ed25519, X25519, Ed448, X448, P-256/384/521, secp256k1, RSA-2048, ML-DSA-44, ML-KEM-768, SLH-DSA-SHA2-128s, SLH-DSA-SHAKE-256f) and random PBES2 variants (the five PBKDF2 PRFs with 1..~100 000 iterations or scrypt N 2^1..2^14, AES-128/192/256-CBC, salts of 1..64 bytes, 1..40 byte passwords incl. UTF-8 and raw high bytes): (a) keycodec encrypts and `openssl pkcs8 -topk8 -nocrypt -passin` gives back the PKCS#8 `genpkey` wrote, (b) `openssl pkcs8 -topk8 -v2 .. | -scrypt ..` encrypts and keycodec names the parameters asked for and decrypts to the original key, (c) a wrong password is refused by both. Verdict run 2026-11-07 against OpenSSL 3.5.5: 80/80 agree (the empty password is not in the cases, no unambiguous oracle).
 
 **Anchor grade:** class A · oracle EXTERNAL
 
@@ -317,6 +335,7 @@ dead-stack probe, which skips in unoptimised builds. The vectors' recipe is `too
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation
   run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 7 mutants, 7 killed, 0 open.
+- **Delta mutation 2026-12-13** (SLH-DSA keys, RFC 9909: `isSlh`, `slhN`, `secretLen` / `publicLen` for the twelve sets, `oidBytes` and `fromKeyOid` per parameter set, the `parsePkcs8` branch, `checkSlhPublic`, the SLH branch of `checkWritable`, `privateFieldLen`, `writePrivateField`, and the SPKI length guards SLH now reaches): 71 mutants, 69 killed, 2 equivalent, 0 open. Every one of the twelve names was taken out of `isSlh`, `slhN`, `fromKeyOid` and pointed at the next set's OID once; all die in the OpenSSL 3.5.5 vectors of all twelve sets (`slh_test.zig`), so no test was added. Not mutated: the OID byte tables and the enum list (comptime constants: a runtime switch cannot reach them; the twelve OpenSSL keys pin each OID to its set). Equivalent: in `checkSlhPublic` the `public.len != n2` guard (`std.mem.eql` compares lengths first, the next line refuses the same way) and the `secret.len` guard (both callers have refused another length already).
 - **Delta audit 2026-12-04 (the DER header code moved onto `asn1ber`):** 18 mutants over `Reader.expect` (identifier compare and its guard, the `readLength` window `r.pos + 1`, the three rule sets: 4 length octets, `.ber` policy; the header size added to `at`, the content bound `>` / `>=` and its drop, the cursor advance), `tlvLen` and `Writer.header` (the 16 MiB bound at `>=` and at 32 bits and its flag, the identifier, the length, the write). 18 killed, 0 equivalent, 0 open, no test needed (the tests added with the move already pin the 3-octet bound, the cursor on a refused element and the 0x80 / 0x1000000 boundaries). `ctgrind` source pins unchanged.
 
 ## What is deliberately not done
@@ -353,7 +372,5 @@ never), no explicit EC parameters (never). Each of these is refused with its rea
 
 ## Backlog / deferred
 
-- **SLH-DSA private keys (RFC 9909).** OpenSSL 3.5+ reads and writes them; the sibling `slhdsa` module already has the
-  key arithmetic, so the codec is glue. Size: S. External test: PKCS#8 files written by `openssl genpkey` read back to the
-  same key and re-encode byte for byte, and files this module writes load in `openssl pkey`.
+None open.
 

@@ -3088,6 +3088,18 @@ test "compile: decnet reads the protocol field of the other links as libpcap doe
     for ([_]Link{ .raw, .bsd_null }) |l| try testing.expectError(error.UnsupportedExpression, compileOpts(testing.allocator, "decnet", .{ .link = l }));
 }
 
+test "compile: decnet over pppoes is the PPP protocol 0x0027, as libpcap compiles it" {
+    // `tcpdump -d 'pppoes and decnet'`: ldh [12]; jeq #0x8864; ldh [20]; jeq #0x27 (`ether proto 0x6003` is the same program).
+    for ([_][]const u8{ "pppoes and decnet", "pppoes and ether proto 0x6003" }) |e| {
+        const prog = try compile(testing.allocator, e);
+        defer testing.allocator.free(prog);
+        const head = "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x88\x64\x11\x00\x00\x01\x00\x02";
+        try testing.expect(run(prog, head ++ "\x00\x27") != 0);
+        try testing.expect(run(prog, head ++ "\x60\x03") == 0);
+        try testing.expect(run(prog, head ++ "\x00\x21") == 0);
+    }
+}
+
 const mpls_oracle = @import("testdata/mpls_oracle.zig");
 
 test "compile: mpls and pppoes combined with IP, IPv6 and what rides on them select the frames tcpdump selects" {
