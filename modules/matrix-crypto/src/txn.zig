@@ -9,7 +9,10 @@ const olm = @import("olm");
 const wipealloc = @import("wipealloc");
 const record = @import("record.zig");
 const store = @import("store.zig");
+const gossip = @import("gossip.zig");
 const machine = @import("machine.zig");
+const users = @import("users.zig");
+const verification = @import("verification.zig");
 
 const Allocator = std.mem.Allocator;
 const Machine = machine.Machine;
@@ -52,10 +55,16 @@ const generation_key = "generation";
 pub const Txn = struct {
     m: *Machine,
     wiping: wipealloc.WipingAllocator,
+    /// `arena`.
     state: std.heap.ArenaAllocator,
-    /// table byte ‖ key → new value, null to delete.
+    /// What lives as long as the step.
+    kept: std.heap.ArenaAllocator,
+    /// table byte ‖ key → new value, null to delete. The keys are in `kept`; a value
+    /// is a block of its own, so that one that is replaced does not stay.
     writes: std.array_hash_map.String(?[]const u8) = .empty,
     account: ?*olm.Account = null,
+    /// Where `account` is or will be.
+    account_place: ?*olm.Account = null,
     info: AccountRecord.Info,
     next_batch: ?[]const u8 = null,
     committed: bool = false,
@@ -63,34 +72,54 @@ pub const Txn = struct {
     queued: u32 = 0,
     /// Our signed device keys, made once.
     device_keys: ?std.json.Value = null,
+    // What is counted or searched in a whole table is read once in a step, not
+    // once for every event of a `/sync`. Each belongs to the file it is named after.
+    verifications: ?std.ArrayList(verification.Head) = null,
+    waiting_requests: ?gossip.Waiting = null,
+    listed_devices: std.array_hash_map.String([]const users.Listed) = .empty,
 
     /// `t` must not move. `end` it in any case.
     pub fn begin(t: *Txn, m: *Machine) void {
-        t.* = .{ .m = m, .wiping = .init(m.gpa), .state = undefined, .info = m.info };
+        t.* = .{ .m = m, .wiping = .init(m.gpa), .state = undefined, .kept = undefined, .info = m.info };
         t.state = .init(t.wiping.allocator());
+        t.kept = .init(t.wiping.allocator());
     }
 
     /// Wipes and frees what the step made; without `commit`, drops it.
     pub fn end(t: *Txn) void {
         if (!t.committed) if (t.account) |a| a.deinit(t.m.gpa);
+        for (t.writes.values()) |v| t.free(v);
         t.state.deinit();
+        t.kept.deinit();
         t.* = undefined;
     }
 
-    /// Memory until `end`, wiped then.
+    fn free(t: *Txn, value: ?[]const u8) void {
+        if (value) |v| t.wiping.allocator().free(v);
+    }
+
+    /// Memory until `nextEvent` or `end`, wiped then. What was read from the store
+    /// is in it too.
     pub fn arena(t: *Txn) Allocator {
         return t.state.allocator();
     }
 
+    /// One event of many is done: what it needed goes, what it changed stays.
+    /// Without this a `/sync` of many small events would hold memory for all of them.
+    pub fn nextEvent(t: *Txn) void {
+        _ = t.state.reset(.free_all);
+    }
+
     /// The account, to be changed. The machine's own stays as it is.
     pub fn accountMut(t: *Txn) Allocator.Error!*olm.Account {
-        if (t.account == null) t.account = try t.accountCopy();
+        if (t.account == null) t.adopt(try t.accountCopy());
         return t.account.?;
     }
 
     /// A copy of the account for something that may turn out wrong: either
     /// `adopt` it or `deinit` it with the machine's `gpa`.
     pub fn accountCopy(t: *Txn) Allocator.Error!*olm.Account {
+        if (t.account_place == null) t.account_place = try t.kept.allocator().create(olm.Account);
         const a = try t.arena().create(olm.Account);
         const now = t.accountNow();
         a.* = now.*;
@@ -100,7 +129,8 @@ pub const Txn = struct {
 
     pub fn adopt(t: *Txn, a: *olm.Account) void {
         if (t.account) |old| old.deinit(t.m.gpa);
-        t.account = a;
+        t.account_place.?.* = a.*;
+        t.account = t.account_place;
     }
 
     pub fn accountNow(t: *const Txn) *const olm.Account {
@@ -119,7 +149,7 @@ pub const Txn = struct {
     }
 
     pub fn getBytes(t: *Txn, table: Table, k: []const u8) Error!?[]const u8 {
-        if (t.writes.get(try t.tagged(table, k))) |v| return v;
+        if (t.writes.get(try t.tagged(table, k))) |v| return if (v) |value| try t.arena().dupe(u8, value) else null;
         return t.m.store.get(t.arena(), table, k);
     }
 
@@ -128,15 +158,26 @@ pub const Txn = struct {
     }
 
     pub fn put(t: *Txn, table: Table, k: []const u8, value: anytype) Allocator.Error!void {
-        return t.putBytes(table, k, try record.encode(t.arena(), value));
+        return t.write(table, k, try record.encode(t.wiping.allocator(), value));
     }
 
     pub fn putBytes(t: *Txn, table: Table, k: []const u8, value: []const u8) Allocator.Error!void {
-        try t.writes.put(t.arena(), try t.tagged(table, k), value);
+        return t.write(table, k, try t.wiping.allocator().dupe(u8, value));
     }
 
     pub fn delete(t: *Txn, table: Table, k: []const u8) Allocator.Error!void {
-        try t.writes.put(t.arena(), try t.tagged(table, k), null);
+        return t.write(table, k, null);
+    }
+
+    /// Takes `value`, also when it fails.
+    fn write(t: *Txn, table: Table, k: []const u8, value: ?[]const u8) Allocator.Error!void {
+        errdefer t.free(value);
+        const kept = t.kept.allocator();
+        const name = try t.tagged(table, k);
+        if (t.writes.getPtr(name)) |old| {
+            t.free(old.*);
+            old.* = value;
+        } else try t.writes.put(kept, try kept.dupe(u8, name), value);
     }
 
     /// Every entry under `prefix` as this step sees it, in key order.
@@ -154,7 +195,7 @@ pub const Txn = struct {
         const stored = out.items.len;
         for (t.writes.keys(), t.writes.values()) |k, v| {
             if (k[0] != @backingInt(table) or !std.mem.startsWith(u8, k[1..], prefix)) continue;
-            if (v) |value| try out.append(a, .{ .key = k[1..], .value = value });
+            if (v) |value| try out.append(a, .{ .key = try a.dupe(u8, k[1..]), .value = try a.dupe(u8, value) });
         }
         if (out.items.len != stored) std.mem.sort(store.Store.Entry, out.items, {}, struct {
             fn before(_: void, x: store.Store.Entry, y: store.Store.Entry) bool {

@@ -273,6 +273,7 @@ fn updateDevices(t: *Txn, now_ms: i64, user: []const u8, listed: Value, out: *Ou
         try t.delete(.devices, e.key);
         changed = true;
     }
+    if (changed) _ = t.listed_devices.swapRemove(user);
     return changed;
 }
 
@@ -287,22 +288,43 @@ pub const Found = struct {
     record: DeviceRecord,
 };
 
+/// The public keys of a device in the store.
+pub const Listed = struct { name: []const u8, curve25519: [32]u8, ed25519: [32]u8 };
+
+/// The devices of `user` that can do Olm, read once in a step.
+fn listedDevices(t: *Txn, user: []const u8) txn.Error![]const Listed {
+    if (t.listed_devices.get(user)) |known| return known;
+    const kept = t.kept.allocator();
+    var out: std.ArrayList(Listed) = .empty;
+    for (try t.scan(.devices, try t.key(&.{user}))) |e| {
+        const r = try record.decode(DeviceRecord, t.arena(), e.value);
+        const curve25519 = r.curve25519 orelse continue;
+        try out.append(kept, .{ .name = try kept.dupe(u8, try store.part(e.key, 1)), .curve25519 = curve25519, .ed25519 = r.ed25519 });
+    }
+    try t.listed_devices.put(kept, try kept.dupe(u8, user), out.items);
+    return out.items;
+}
+
 /// The device of `user` with these keys.
 pub fn deviceByKeys(t: *Txn, user: []const u8, curve25519: *const [32]u8, ed25519: *const [32]u8) txn.Error!?Found {
-    for (try devicesWithKey(t, user, curve25519)) |d| if (std.mem.eql(u8, &d.record.ed25519, ed25519)) return d;
+    for (try listedDevices(t, user)) |*d| if (std.mem.eql(u8, &d.curve25519, curve25519) and std.mem.eql(u8, &d.ed25519, ed25519)) return try found(t, user, d);
     return null;
 }
 
-/// The devices listed for `user` with this curve25519 key. One, unless the server
-/// made another one up.
-pub fn devicesWithKey(t: *Txn, user: []const u8, curve25519: *const [32]u8) txn.Error![]const Found {
+/// The first `limit` devices listed for `user` with this curve25519 key. One, unless
+/// the server made another one up.
+pub fn devicesWithKey(t: *Txn, user: []const u8, curve25519: *const [32]u8, limit: usize) txn.Error![]const Found {
     var out: std.ArrayList(Found) = .empty;
-    for (try t.scan(.devices, try t.key(&.{user}))) |e| {
-        const r = try record.decode(DeviceRecord, t.arena(), e.value);
-        const k = r.curve25519 orelse continue;
-        if (std.mem.eql(u8, &k, curve25519)) try out.append(t.arena(), .{ .key = e.key, .name = try store.part(e.key, 1), .record = r });
+    for (try listedDevices(t, user)) |*d| {
+        if (out.items.len == limit) break;
+        if (std.mem.eql(u8, &d.curve25519, curve25519)) try out.append(t.arena(), try found(t, user, d));
     }
     return out.items;
+}
+
+fn found(t: *Txn, user: []const u8, d: *const Listed) txn.Error!Found {
+    const key = try t.key(&.{ user, d.name });
+    return .{ .key = key, .name = d.name, .record = (try t.get(DeviceRecord, .devices, key)).? };
 }
 
 /// What can be said of a message from `r`, a device of `user`; null: no such device.

@@ -33,6 +33,12 @@ land there, so put `wipealloc` under it.
 4. Send every request of `outgoing` (`method`, `target`, `body`, with the access
    token) and call `completed` with the answer, or `failed`. Requests repeat,
    with the same id, until one of the two is called.
+5. Look at what `completed` returns. `Completed.refused` names what the server
+   said that cannot be right, and what it did not take: nothing else tells that it
+   lists this device with other keys than its own, or shows a known device with a
+   new key. Show at least what concerns your own user. `Completed.changed_users`
+   are those whose devices or identity are not what they were: read them again for
+   what is on the screen.
 
 ## Other people's devices
 
@@ -40,8 +46,14 @@ land there, so put `wipealloc` under it.
 for their devices whenever `/sync` says they changed. `device`, `devices` and
 `identity` show what is known and how far it is trusted. When
 `identity(user).pin_violation` or `.verification_violation` is set, somebody made
-a new identity for that user: show it, then `pin` or `withdrawVerification` when
-your user accepts it.
+a new identity for that user: show it, then `pin` (no verification wanted) or
+`withdrawVerification` (the user was verified, and no longer has to be) when your
+user accepts it; verifying the user again ends both.
+
+`setLocalTrust` is your user's word about one device, on this device only:
+`.blacklisted` gets no keys from us, `.verified` and `.ignored` get them whatever
+else is known. `verifyUser` and `verifyDevice` are for keys that were compared in
+another way than with the verification below, for example read aloud.
 
 ## Reading rooms
 
@@ -56,7 +68,8 @@ say why there is none.
 ## Keys from your user's other devices
 
 When `decrypt` has no key, `requestRoomKey` asks the other devices; the key comes
-as a `ToDevice.room_key`. After this device was verified, `requestMissingSecrets`
+as a `ToDevice.room_key`. `error.TooManyRequests` means that many questions are open
+already: leave the message unread, and ask again when your user looks at it later. After this device was verified, `requestMissingSecrets`
 asks for the cross-signing keys and the key of the backup (`ToDevice.secret`, then
 `secret` returns it). The other way round the machine answers by itself, but only
 devices that your user's verified identity signed. `ToDevice.request` with
@@ -75,7 +88,7 @@ switch (v.state) {
     .asked => |q| {}, // ask: "verify with v.user?" → acceptVerification or cancelVerification
     .ready => try machine.startSas(io, now_ms, v.user, v.id),
     .compare => |s| {}, // show s.emoji or s.decimals → confirmSas, or cancelVerification(…, .mismatched_sas)
-    .done => |d| {}, // d.device, d.user: what is verified now
+    .done => |d| {}, // d.device, d.user: what is verified now; warn when d.user is .other_identity
     .cancelled => |c| {}, // c.code; `m.key_mismatch` and `m.mismatched_sas` deserve a warning
     .requested, .exchanging, .confirmed => {}, // wait
 }
@@ -84,6 +97,10 @@ switch (v.state) {
 Send what `outgoing` has after each step, and call it now and then while one is
 open: it ends what takes longer than ten minutes. `asked.device_known` is false
 for users you do not follow: `trackUsers`, send `outgoing`, then accept.
+
+`.other_identity` is the only sign of a server that shows a false identity: the
+device that was just verified says that its user has another one. For your own user
+it means that this device was given a false one of yourself.
 
 Show with every question which user and which device it is about (`v.user`,
 `v.device`). A request that came unencrypted proves nothing about its sender
