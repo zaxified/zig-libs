@@ -120,7 +120,21 @@ pub fn config(assemblies: []const stdobj.Assembly) adapter_mod.Config {
         },
         .allow_tcpip_set = false,
         .allow_reset = true,
-        .ethernet_link = .{ .interface_speed = 100, .interface_flags = 0x0f, .physical_address = peer_mac },
+        .ethernet_link = .{
+            .interface_speed = 100,
+            .interface_flags = 0x0f,
+            .physical_address = peer_mac,
+            // The counters are the caller's; this fixture declares the zeros
+            // OpENer reports (it counts nothing), they are not measurements.
+            .extended = .{
+                .interface_counters = @splat(0),
+                .media_counters = @splat(0),
+                .capability_bits = 1,
+                .speed_duplex = &.{.{ .speed = 100, .duplex = 1 }},
+            },
+        },
+        // Measured: OpENer's attribute 9 reports one group at 239.192.1.32.
+        .io_multicast = .{ .start = .{ 239, 192, 1, 32 }, .count = 1 },
         // OpENer 2.3 has no Port object (0xF4 answers 0x05).
         .port = null,
         .assemblies = assemblies,
@@ -154,13 +168,15 @@ pub const known = [_]Known{
     .{ .prefix = "Identity Reset two octets", .id = "O7" },
     .{ .prefix = "MsgRouter Multiple_Service_Packet", .id = "O8" },
     .{ .prefix = "Assembly GAS i0 a2", .id = "O9" },
-    .{ .prefix = "TcpIp GAA i1", .id = "O10" },
-    .{ .prefix = "TcpIp GAS i1 a8", .id = "O10" },
-    .{ .prefix = "TcpIp GAS i1 a9", .id = "O10" },
     .{ .prefix = "TcpIp SAS i1 a3", .id = "O11" },
     .{ .prefix = "TcpIp GAS i1 a3 after set", .id = "O11" },
-    .{ .prefix = "EthLink GAA i1", .id = "O12" },
-    .{ .prefix = "EthLink GAS i1 a11", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a4", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a5", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a6", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a7", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a8", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a9", .id = "O12" },
+    .{ .prefix = "EthLink GAS i1 a10", .id = "O12" },
     .{ .prefix = "empty CIP request", .id = "O13" },
     .{ .prefix = "one octet CIP request", .id = "O13" },
     .{ .prefix = "path size beyond the data", .id = "O13" },
