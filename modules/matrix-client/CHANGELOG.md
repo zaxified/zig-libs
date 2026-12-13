@@ -6,6 +6,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 ## Unreleased
 
 - **2026-12-13** — **Delta mutation of the no-panic-sweep code: 76/77 killed, 1 equivalent, 0 open**; tests for `Budget` resize/remap, the rate-limit wait boundary and non-429 `retry_after_ms`, non-200 2xx answers, repeated keys, value depth and `number_string`, and the login between `logout`'s epoch read and its request. No code change.
+- **2026-12-13** — **BEHAVIOURAL, not breaking:** `Options.media_stall_ms` (60 s, 0 = off): a `download` or `thumbnail`
+  body that stays silent for that long ends with `error.Timeout` (it waited without a limit); a slow body that keeps
+  moving is not cut off. Uses `http`'s `body_read_timeout_ms`; the `zig-libs request: http` marker is gone.
 - **2026-12-13** — No-panic sweep. **BEHAVIOURAL, not breaking:** `Options.max_answer_memory` (512 MiB) bounds what the parse of one answer holds (bytes requested, none counted back; `error.AnswerTooBig` beyond it). std's JSON tree takes up to 93x the text of a hostile answer and an ordinary `/sync` counts about 17.5x its text, so the default passes about 29 MiB of one and `max_response` is not reachable with it: raise the limit to about 18x the text wanted, or filter; an error answer is read up to 64 KiB only; `logout` ends only the session it
   started with (a login made by another task meanwhile stays); `api.sendEvent`, `sendState`, `createRoom`,
   `setAccountData`, `createFilter`, `sendToDevice` give `error.InvalidArgument` for a `Value` with text that is
