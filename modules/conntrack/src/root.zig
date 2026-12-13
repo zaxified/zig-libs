@@ -2405,6 +2405,28 @@ test "live: expectation create, delete and flush against the kernel (needs a net
     try testing.expectEqual(@as(usize, 0), left.len);
 }
 
+test "live: without CAP_NET_ADMIN every expectation write is AccessDenied (EPERM from the kernel)" {
+    var sock = try liveSocket("expectation EPERM");
+    defer sock.close();
+    const t: Tuple = .{
+        .src = .{ .v4 = .{ 198, 51, 100, 31 } },
+        .dst = .{ .v4 = .{ 203, 0, 113, 31 } },
+        .proto = IPPROTO.TCP,
+        .src_port = 0,
+        .dst_port = 40001,
+    };
+    // A privileged socket (the `unshare -rn` run) answers ENOENT for a delete
+    // of nothing; the checks below are for the run where it answers EPERM.
+    sock.deleteExpect(.ipv4, .{ .tuple = t }) catch |err| switch (err) {
+        error.AccessDenied => {},
+        error.NotFound => return testkit.skip("LIVE conntrack expectation EPERM test: the socket has CAP_NET_ADMIN.", .{}),
+        else => return err,
+    };
+    try testing.expectError(error.AccessDenied, sock.deleteExpect(.ipv4, .{ .tuple = t }));
+    try testing.expectError(error.AccessDenied, sock.flushExpect(.ipv4));
+    try testing.expectError(error.AccessDenied, sock.createExpect(.ipv4, .{ .master = t, .tuple = t, .mask = t }));
+}
+
 // ── deterministic fuzz driver ───────────────────────────────────
 // Shared plumbing and the notes on `CONNTRACK_FUZZ` are in `fuzz_test.zig`.
 // `parsed` here is "the dump completed", `rejected` "it ended in an error".
