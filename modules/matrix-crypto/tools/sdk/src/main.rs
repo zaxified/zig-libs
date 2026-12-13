@@ -6,7 +6,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
-    io::{stdin, stdout, BufRead, Write},
+    io::{stdin, stdout, BufRead, Read, Write},
     time::Duration,
 };
 
@@ -14,6 +14,7 @@ use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent::{
     Decrypted, Invalid, PlainText, UnableToDecrypt,
 };
 use matrix_sdk_crypto::{
+    AttachmentDecryptor, AttachmentEncryptor, MediaEncryptionInfo,
     backups::MegolmV1BackupKey,
     decrypt_room_key_export, encrypt_room_key_export,
     olm::ExportedRoomKey,
@@ -121,6 +122,22 @@ impl Peer {
         if op == "now" {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
             return Ok(json!(now.as_millis() as u64));
+        }
+        if op == "file_encrypt" {
+            let data: Base64 = Base64::parse(text(c, "data")?)?;
+            let mut reader = data.as_bytes();
+            let mut encryptor = AttachmentEncryptor::new(&mut reader);
+            let mut out = Vec::new();
+            encryptor.read_to_end(&mut out)?;
+            return Ok(json!({ "data": Base64::<ruma::serde::base64::Standard, _>::new(out), "file": encryptor.finish() }));
+        }
+        if op == "file_decrypt" {
+            let data: Base64 = Base64::parse(text(c, "data")?)?;
+            let info: MediaEncryptionInfo = from_value(c["file"].clone())?;
+            let mut reader = data.as_bytes();
+            let mut out = Vec::new();
+            AttachmentDecryptor::new(&mut reader, info)?.read_to_end(&mut out)?;
+            return Ok(json!(Base64::<ruma::serde::base64::Standard, _>::new(out)));
         }
         let name = text(c, "m")?;
         if op == "new" {

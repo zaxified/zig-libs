@@ -35,3 +35,6 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
 /// covers the records, JSON and keys handled between them
 /// (sized by `stackprobe_test.zig`).
 pub const machine_burn = 32 * 1024;
+
+/// AES-256 key schedule and key stream of `attachment.zig`.
+pub const attachment_burn = 8 * 1024;

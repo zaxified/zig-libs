@@ -197,6 +197,27 @@ key have the trust `unknown_device`.
 `exportRoomKeys` and `importRoomKeys` are the same for a file under a passphrase.
 Both derive a key from it for a good part of a second: not in the thread that draws.
 
+## Files
+
+In an encrypted room a file goes to the media repository encrypted, and its key into
+the event. This needs no machine:
+
+```zig
+var file: matrix_crypto.attachment.File = undefined;
+defer file.wipe();
+try matrix_crypto.attachment.encrypt(&file, io, data); // in its place
+const url = try upload(data); // mxc://…
+const content = try file.content(arena, url); // the member `file` of the m.room.message
+
+// And back, with the member `file` of a decrypted event:
+try file.parse(content);
+try matrix_crypto.attachment.decrypt(&file, data); // error.WrongHash: not the file that was sent
+```
+
+`Encryptor` and `Decryptor` do the same in pieces. What a `Decryptor` gives is not
+checked before its `finish`: write it where nothing reads it until then. Give a
+thumbnail a key of its own.
+
 ## The store
 
 `Store` is three functions over an ordered key/value store; `commit` has to be
@@ -206,6 +227,10 @@ hold private keys. One machine at a time may use a store: a second one gets
 
 ⚠ **Never restore an old copy of a store.** The machine would encrypt with keys
 it already used. A lost store means a new device.
+
+`SealedStore` goes around a store and encrypts the values with a key of 32 bytes
+that you keep elsewhere, for instance in the keyring of the system. Names (users,
+rooms, devices) stay readable.
 
 `MemoryStore` is for tests and for clients that log out when they end.
 
