@@ -201,8 +201,7 @@ fn find(t: *Txn, room: []const u8, session_id: []const u8, sender: []const u8, i
 /// The device may be known now, or signed, or its owner verified.
 fn raiseTrust(t: *Txn, sender: []const u8, c: *Candidate) txn.Error!void {
     if (c.record.source != .sender or c.record.trust == .verified) return;
-    const d = try users.deviceByKey(t, sender, &c.record.sender_key) orelse return;
-    if (c.record.sender_ed25519 == null or !std.mem.eql(u8, &d.record.ed25519, &c.record.sender_ed25519.?)) return;
+    const d = try users.deviceByKeys(t, sender, &c.record.sender_key, &(c.record.sender_ed25519 orelse return)) orelse return;
     const trust = try users.trustOf(t, sender, &d.record, .cross_signing);
     if (@backingInt(trust) <= @backingInt(c.record.trust)) return;
     c.record.trust = trust;

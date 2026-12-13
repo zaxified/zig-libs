@@ -331,7 +331,7 @@ pub fn prepare(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: []const
             continue;
         };
         if (d.record.olm and d.record.curve25519 != null) {
-            if (try olm_channel.hasSession(t, &d.record)) {
+            if (try olm_channel.hasSession(t, d.user, &d.record)) {
                 try send.append(a, d);
                 continue;
             }

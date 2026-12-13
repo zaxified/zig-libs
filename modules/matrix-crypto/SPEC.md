@@ -65,7 +65,8 @@ The limit of trust on first use: a server that shows a false master key from the
 
 ### Olm sessions and to-device events
 
-- A pre-key message opens the session it names, or makes a new one; a normal message is tried on every session of its sender key. Five sessions are kept per sender key (the specification asks for four or more); the one used for receiving the longest time ago goes first.
+- A pre-key message opens the session it names, or makes a new one; a normal message is tried on every session the sender has under its sender key. Five sessions are kept with one device (the specification asks for four or more); the one used for receiving the longest time ago goes first.
+- **A session belongs to a device: user, curve25519 and ed25519 key.** The curve25519 key alone names nobody, because everybody can list the key of somebody else's device as their own. Writing, the limit of five and the repair of broken sessions look only at the sessions of that device. Such a second device is not refused: the server could use a refusal to keep the real one out.
 - After decryption the five checks of "Validation of incoming decrypted events" apply. A message that fails one changes nothing: no session is stored and the one-time key stays. A sender whose device is not known *yet* fails nothing: the message is delivered with the trust `unknown_device`.
 - What no session opens is lost. If the device is known, a new session is planned (`claims`), unless one was made with it within the last hour; the device is told with `m.dummy`.
 - `m.room_key`, `m.forwarded_room_key` and `m.secret.send` without encryption are dropped. Encrypted, they go into the store; the caller sees which session arrived, never the key.
@@ -144,6 +145,7 @@ A device that is served late gets the session from its current place, not from t
 16. **Room keys and secrets go only to devices our verified identity signed.** The SDK also takes a local `Verified` for that, gives a room key again to a device that had it before, and gives both to a blacklisted device that is signed.
 17. **A request from a device that is not verified yet is kept** and answered when our user verifies it. The SDK drops it, so the device has to ask again.
 18. **A key that is not for the message we asked for does not end the question.** The SDK cancels with the first key that is new.
+19. **Sessions are kept by device, not by curve25519 key alone.** In the SDK a room member who lists another device's curve25519 key can have the room key for that device encrypted with a session of their own, which the device cannot read.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -152,7 +154,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 - User ids: the specification's grammar, 255 bytes. Device ids: 1 to 255 bytes of UTF-8.
 - One-time keys: 50 on the server, whatever count it reports.
 - Users per `/keys/query`: 250. Answers for users who were not asked about are ignored.
-- Devices per `/keys/claim`: 250. Olm sessions per sender key: 5. New sessions with a device that cannot be understood: one an hour.
+- Devices per `/keys/claim`: 250. One-time keys looked at for one device: 3. Olm sessions per device: 5. New sessions with a device that cannot be understood: one an hour.
 - Devices per to-device request: 250. Text of an event to encrypt: what fits into 65 536 bytes of base64.
 - Base64 text of an Olm message: 128 KiB; of a room message: 65 536 bytes.
 - Requests of other devices that wait: 64 of one device, 512 in all. A secret: 16 KiB of UTF-8.

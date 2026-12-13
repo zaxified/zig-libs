@@ -26,13 +26,38 @@ const Value = std.json.Value;
 const Txn = txn.Txn;
 const DeviceRecord = identity.DeviceRecord;
 
-/// Sessions kept with one device (specification: at least 4). The one that was
+/// Sessions kept with one `Peer` (specification: at least 4). The one that was
 /// used for receiving the longest time ago goes first.
 pub const max_sessions = 5;
 /// No second new session with a device that cannot be understood within this time.
 pub const unwedge_interval_ms = 3600 * 1000;
 /// The base64 text of an Olm message.
 pub const max_ciphertext_length = 128 * 1024;
+
+/// Verifying costs time, and a device has no reason to offer more than one key.
+const max_offered_keys = 3;
+
+/// Who a session is with. Its curve25519 key alone does not say it: anybody can
+/// list the key of somebody else's device as their own, and a session made for
+/// them must not be used to write to the real owner.
+/// Table `olm_sessions`: `curve25519, user, ed25519, session id`.
+const Peer = struct {
+    user: []const u8,
+    curve25519: [32]u8,
+    ed25519: [32]u8,
+
+    fn of(user: []const u8, r: *const DeviceRecord) ?Peer {
+        return .{ .user = user, .curve25519 = r.curve25519 orelse return null, .ed25519 = r.ed25519 };
+    }
+
+    fn prefix(p: *const Peer, t: *Txn) Allocator.Error![]u8 {
+        return t.key(&.{ &p.curve25519, p.user, &p.ed25519 });
+    }
+
+    fn key(p: *const Peer, t: *Txn, session_id: []const u8) Allocator.Error![]u8 {
+        return t.key(&.{ &p.curve25519, p.user, &p.ed25519, session_id });
+    }
+};
 
 const SessionRecord = struct {
     pub const version = 1;
@@ -127,20 +152,20 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
     const message_type = std.math.cast(u8, json.integer(ciphertext, "type") orelse return ignored(event, .malformed)) orelse return ignored(event, .malformed);
     if (body.len > max_ciphertext_length) return ignored(event, .too_large);
 
-    var opened = try open(t, io, now_ms, &sender_key, message_type, body) orelse {
+    var opened = try open(t, io, now_ms, sender, &sender_key, message_type, body) orelse {
         try wedged(t, now_ms, sender, &sender_key);
         return .{ .undecryptable = event };
     };
     // Nothing is kept of a message that is not what it says: not the session,
     // and the one-time key stays usable for the one it was meant for.
     errdefer opened.drop(t);
-    switch (try check(t, sender, &sender_key, opened.plaintext)) {
+    switch (try check(t, sender, &sender_key, &opened)) {
         .refused => |why| {
             opened.drop(t);
             return ignored(event, why);
         },
         .ok => |m| {
-            try opened.keep(t, sender, &sender_key);
+            try opened.keep(t, &.{ .user = sender, .curve25519 = sender_key, .ed25519 = m.signing_key });
             if (std.mem.eql(u8, m.event_type, "m.room_key")) {
                 const key_algorithm = json.string(m.content, "algorithm") orelse "";
                 if (!std.mem.eql(u8, key_algorithm, account.algorithms.megolm_v1)) return ignored(event, .unsupported_algorithm);
@@ -171,9 +196,9 @@ fn ignored(event: Value, why: ToDevice.Reason) ToDevice {
     return .{ .ignored = .{ .event = event, .why = why } };
 }
 
-/// The sessions with the device whose curve25519 key is `their_key`.
-fn sessions(t: *Txn, their_key: *const [32]u8) txn.Error![]Stored {
-    const entries = try t.scan(.olm_sessions, try t.key(&.{their_key}));
+/// The sessions whose keys in the store start with `prefix`.
+fn sessions(t: *Txn, prefix: []const u8) txn.Error![]Stored {
+    const entries = try t.scan(.olm_sessions, prefix);
     const out = try t.arena().alloc(Stored, entries.len);
     for (out, entries) |*s, e| s.* = .{ .key = e.key, .record = try record.decode(SessionRecord, t.arena(), e.value) };
     return out;
@@ -207,9 +232,10 @@ fn put(t: *Txn, key: []const u8, session: *const olm.Session, created_ms: i64, r
     try t.put(.olm_sessions, key, SessionRecord{ .pickle = pickle, .created_ms = created_ms, .rank = rank });
 }
 
-/// Store a session as the newest one and drop the one too many.
-fn putNewest(t: *Txn, their_key: *const [32]u8, key: []const u8, session: *const olm.Session, created_ms: i64) txn.Error!void {
-    const all = try sessions(t, their_key);
+/// Store a session as the newest one with `peer` and drop the one too many.
+fn putNewest(t: *Txn, peer: *const Peer, session: *const olm.Session, created_ms: i64) txn.Error!void {
+    const key = try peer.key(t, &session.sessionId());
+    const all = try sessions(t, try peer.prefix(t));
     const top = if (newest(all)) |s| s.record.rank else 0;
     try put(t, key, session, created_ms, top + 1);
     var known = false;
@@ -225,7 +251,8 @@ fn putNewest(t: *Txn, their_key: *const [32]u8, key: []const u8, session: *const
 /// A message that was decrypted, before anything of it is kept.
 const Opened = struct {
     plaintext: []const u8,
-    key: []const u8,
+    /// Where the session is stored; null: a new one.
+    key: ?[]const u8,
     session: *olm.Session,
     created_ms: i64,
     /// Of a new session: the account without the one-time key it used.
@@ -236,10 +263,10 @@ const Opened = struct {
         o.account = null;
     }
 
-    fn keep(o: *Opened, t: *Txn, sender: []const u8, sender_key: *const [32]u8) txn.Error!void {
-        try putNewest(t, sender_key, o.key, o.session, o.created_ms);
+    fn keep(o: *Opened, t: *Txn, peer: *const Peer) txn.Error!void {
+        try putNewest(t, peer, o.session, o.created_ms);
         const a = o.account orelse return;
-        if (try users.deviceByKey(t, sender, sender_key)) |found| {
+        if (try users.deviceByKeys(t, peer.user, &peer.curve25519, &peer.ed25519)) |found| {
             var r = found.record;
             r.new_sessions +|= 1;
             try t.put(.devices, found.key, r);
@@ -249,14 +276,14 @@ const Opened = struct {
     }
 };
 
-/// Null if no session opens it.
-fn open(t: *Txn, io: std.Io, now_ms: i64, sender_key: *const [32]u8, message_type: u8, body: []const u8) txn.Error!?Opened {
+/// Null if no session with a device of `sender` opens it.
+fn open(t: *Txn, io: std.Io, now_ms: i64, sender: []const u8, sender_key: *const [32]u8, message_type: u8, body: []const u8) txn.Error!?Opened {
     const a = t.arena();
     const message = olm.OlmMessage.fromBase64(a, message_type, body) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
-    const all = try sessions(t, sender_key);
+    const all = try sessions(t, try t.key(&.{ sender_key, sender }));
     const pre = switch (message) {
         .normal => {
             for (all) |s| {
@@ -269,11 +296,11 @@ fn open(t: *Txn, io: std.Io, now_ms: i64, sender_key: *const [32]u8, message_typ
         .prekey => |*p| p,
     };
     const ids: olm.SessionKeys = .{ .identity_key = pre.identity_key, .base_key = pre.base_key, .one_time_key = pre.one_time_key };
-    const key = try t.key(&.{ sender_key, &ids.sessionId() });
-    for (all) |s| if (std.mem.eql(u8, s.key, key)) {
+    const id = ids.sessionId();
+    for (all) |s| if (std.mem.eql(u8, try store.part(s.key, 3), &id)) {
         const session = try s.load(t);
         const plaintext = try decrypt(t, io, session, &message) orelse return null;
-        return .{ .plaintext = plaintext, .key = key, .session = session, .created_ms = s.record.created_ms };
+        return .{ .plaintext = plaintext, .key = s.key, .session = session, .created_ms = s.record.created_ms };
     };
     const ours = try t.accountCopy();
     errdefer ours.deinit(t.m.gpa);
@@ -285,7 +312,7 @@ fn open(t: *Txn, io: std.Io, now_ms: i64, sender_key: *const [32]u8, message_typ
             return null;
         },
     };
-    return .{ .plaintext = public.text(&t.state, made.plaintext), .key = key, .session = session, .created_ms = now_ms, .account = ours };
+    return .{ .plaintext = public.text(&t.state, made.plaintext), .key = null, .session = session, .created_ms = now_ms, .account = ours };
 }
 
 fn decrypt(t: *Txn, io: std.Io, session: *olm.Session, message: *const olm.OlmMessage) Allocator.Error!?[]const u8 {
@@ -309,9 +336,9 @@ const Checked = union(enum) { ok: Content, refused: ToDevice.Reason };
 /// Section "Validation of incoming decrypted events". A sender whose device is
 /// not known (yet) passes as `unknown_device`: that is a fact about our list,
 /// not about the message.
-fn check(t: *Txn, sender: []const u8, sender_key: *const [32]u8, plaintext: []const u8) txn.Error!Checked {
+fn check(t: *Txn, sender: []const u8, sender_key: *const [32]u8, opened: *const Opened) txn.Error!Checked {
     const a = t.arena();
-    const payload = matrix_json.parse(a, plaintext, .{}) catch |err| switch (err) {
+    const payload = matrix_json.parse(a, opened.plaintext, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .refused = .malformed },
     };
@@ -323,6 +350,8 @@ fn check(t: *Txn, sender: []const u8, sender_key: *const [32]u8, plaintext: []co
     const signing_key = json.key(json.get(payload, "keys") orelse .null, "ed25519") orelse return .{ .refused = .malformed };
     if (!std.mem.eql(u8, inner_sender, sender) or !std.mem.eql(u8, recipient, t.m.user_id) or
         !std.mem.eql(u8, &recipient_key, &t.m.account.ed25519Key())) return .{ .refused = .misattributed };
+    // A session is with the device that started it, or that it was started for.
+    if (opened.key) |k| if (!std.mem.eql(u8, try store.part(k, 2), &signing_key)) return .{ .refused = .misattributed };
 
     var device: ?users.Found = null;
     if (json.get(payload, "sender_device_keys")) |keys| {
@@ -336,29 +365,30 @@ fn check(t: *Txn, sender: []const u8, sender_key: *const [32]u8, plaintext: []co
         r.cross_signed = try users.crossSignedNow(t, sender, keys);
         device = .{ .key = "", .name = name, .record = r };
     }
-    if (try users.deviceByKey(t, sender, sender_key)) |known| {
-        if (!std.mem.eql(u8, &known.record.ed25519, &signing_key)) return .{ .refused = .misattributed };
+    if (try users.deviceByKeys(t, sender, sender_key, &signing_key)) |known| {
         device = known;
-    }
+    } else if ((try users.devicesWithKey(t, sender, sender_key)).len != 0) return .{ .refused = .misattributed };
     if (device) |d| if (d.record.dehydrated) return .{ .refused = .dehydrated_device };
     return .{ .ok = .{ .event_type = event_type, .content = content, .signing_key = signing_key, .device = device } };
 }
 
 /// No session opens what this device sends: plan a new one, unless there is a young one.
 fn wedged(t: *Txn, now_ms: i64, sender: []const u8, sender_key: *const [32]u8) txn.Error!void {
-    const device = try users.deviceByKey(t, sender, sender_key) orelse return;
-    if (users.isThisDevice(t.m, sender, device.name) or !device.record.olm) return;
-    for (try sessions(t, sender_key)) |s| {
-        // A session from the future: the clock was set back, and nothing is known of its age.
-        if (now_ms >= s.record.created_ms and now_ms -| s.record.created_ms <= unwedge_interval_ms) return;
+    // More than one only if the server added some: the message does not say which one it is from.
+    next: for (try users.devicesWithKey(t, sender, sender_key)) |device| {
+        if (users.isThisDevice(t.m, sender, device.name) or !device.record.olm) continue;
+        for (try sessions(t, try Peer.of(sender, &device.record).?.prefix(t))) |s| {
+            // A session from the future: the clock was set back, and nothing is known of its age.
+            if (now_ms >= s.record.created_ms and now_ms -| s.record.created_ms <= unwedge_interval_ms) continue :next;
+        }
+        if (try t.get(todo.Todo, .claims, device.key)) |d| if (d.unwedge) continue;
+        try todo.mark(t, .claims, device.key, true);
     }
-    if (try t.get(todo.Todo, .claims, device.key)) |d| if (d.unwedge) return;
-    try todo.mark(t, .claims, device.key, true);
 }
 
-pub fn hasSession(t: *Txn, r: *const DeviceRecord) txn.Error!bool {
-    const key = r.curve25519 orelse return false;
-    return (try sessions(t, &key)).len != 0;
+pub fn hasSession(t: *Txn, user: []const u8, r: *const DeviceRecord) txn.Error!bool {
+    const peer = Peer.of(user, r) orelse return false;
+    return (try sessions(t, try peer.prefix(t))).len != 0;
 }
 
 pub const EncryptError = txn.Error || error{
@@ -370,8 +400,8 @@ pub const EncryptError = txn.Error || error{
 /// no session with it. The advanced session is part of the step.
 pub fn encrypt(t: *Txn, user: []const u8, r: *const DeviceRecord, event_type: []const u8, content: Value) EncryptError!?Value {
     const a = t.arena();
-    const their_key = r.curve25519 orelse return null;
-    const use = newest(try sessions(t, &their_key)) orelse return null;
+    const peer = Peer.of(user, r) orelse return null;
+    const use = newest(try sessions(t, try peer.prefix(t))) orelse return null;
     const session = try use.load(t);
     if (t.device_keys == null) t.device_keys = try account.deviceKeys(a, t.m);
     const payload = try json.text(a, try json.build(a, .{
@@ -395,7 +425,7 @@ pub fn encrypt(t: *Txn, user: []const u8, r: *const DeviceRecord, event_type: []
     };
     try put(t, use.key, session, use.record.created_ms, use.record.rank);
     var texts: std.json.ObjectMap = .empty;
-    try texts.put(a, try json.base64(a, 32, &their_key), try json.build(a, .{ .type = message.messageType(), .body = body }));
+    try texts.put(a, try json.base64(a, 32, &peer.curve25519), try json.build(a, .{ .type = message.messageType(), .body = body }));
     return try json.build(a, .{
         .algorithm = account.algorithms.olm_v1,
         .sender_key = try json.base64(a, 32, &t.m.account.curve25519Key()),
@@ -443,15 +473,18 @@ pub fn claimed(t: *Txn, io: std.Io, now_ms: i64, p: *const todo.Pending, respons
 /// the device signed.
 fn start(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, name: []const u8, r: *const DeviceRecord, offered: Value) txn.Error!bool {
     const a = t.arena();
-    const their_key = r.curve25519 orelse return false;
+    const peer = Peer.of(user, r) orelse return false;
     if (offered != .object) return false;
+    var tried: usize = 0;
     for (offered.object.keys(), offered.object.values()) |id, v| {
         if (!std.mem.startsWith(u8, id, account.key_algorithm ++ ":")) continue;
+        tried += 1;
+        if (tried > max_offered_keys) return false;
         const one_time = json.key(v, "key") orelse continue;
         if (!try identity.signedBy(a, v, user, try account.keyId(a, "ed25519", name), &r.ed25519)) continue;
         const session = try a.create(olm.Session);
-        olm.Session.initOutbound(t.accountNow(), &their_key, &one_time, io, session) catch continue;
-        try putNewest(t, &their_key, try t.key(&.{ &their_key, &session.sessionId() }), session, now_ms);
+        olm.Session.initOutbound(t.accountNow(), &peer.curve25519, &one_time, io, session) catch continue;
+        try putNewest(t, &peer, session, now_ms);
         return true;
     }
     return false;

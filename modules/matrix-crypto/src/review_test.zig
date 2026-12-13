@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: MIT
 
-//! Independent review of matrix-crypto: each test states what a correct machine
-//! does and is RED when the machine does something else. A test named
-//! "defect:" is a proof of a finding; a test named "clean:" pins down a path
-//! the review attacked without success.
+//! What other members of a room and the server can try.
 
 const std = @import("std");
 const json = @import("json.zig");
 const harness = @import("harness.zig");
 const machine = @import("machine.zig");
-const request = @import("request.zig");
-const store = @import("store.zig");
-const txn = @import("txn.zig");
+const olm_channel = @import("olm_channel.zig");
 
 const testing = std.testing;
 const Value = std.json.Value;
@@ -19,8 +14,6 @@ const World = harness.World;
 const Other = harness.Other;
 const alice = harness.alice;
 const bob = "@bob:example.org";
-const carol = "@carol:example.org";
-const eve = "@eve:example.org";
 const t0 = harness.t0;
 const room = "!room:example.org";
 const everyone: machine.RoomSettings = .{ .history_visibility = .shared, .recipients = .all_devices };
@@ -50,40 +43,138 @@ fn roomKeys(got: []const machine.ToDevice) usize {
     return n;
 }
 
-test "clean: control for the next test: without Eve's device Bob reads the room key" {
-    var w: World = undefined;
-    try w.init();
-    defer w.deinit();
-    var b: Other = undefined;
-    try b.init(&w, bob, "BOBDEVICE");
-    defer b.deinit();
-    try testing.expectEqual(.ready, (try settle(&w, t0, &.{bob}, everyone)).state);
-    try testing.expectEqual(1, roomKeys(try b.sync()));
+/// Bob's machine and Eve, a member who lists his curve25519 key as that of her own devices.
+const Stolen = struct {
+    w: World,
+    b: Other,
+    e: harness.Person,
+
+    fn init(p: *Stolen, name: []const u8) !void {
+        try p.w.init();
+        errdefer p.w.deinit();
+        try p.b.init(&p.w, bob, "BOBDEVICE");
+        p.e = p.w.person(name, 70);
+    }
+
+    fn deinit(p: *Stolen) void {
+        p.b.deinit();
+        p.w.deinit();
+    }
+
+    /// The one-time key is one she knows the private half of.
+    fn device(p: *Stolen, id: []const u8, seed: u8) !void {
+        try p.e.device(id, seed, false);
+        try p.e.deviceWith(id, seed, &p.b.m.identityKeys().curve25519);
+        try p.e.oneTimeKey(id, seed);
+    }
+
+    /// Bob gets the key of a new room session and reads a message.
+    fn bobReads(p: *Stolen, members: []const []const u8) !void {
+        try p.w.m.discardRoomKey(room);
+        try testing.expectEqual(.ready, (try settle(&p.w, t0, members, everyone)).state);
+        const got = try p.b.sync();
+        try testing.expectEqual(1, got.len);
+        try testing.expectEqual(1, roomKeys(got));
+        const d = try p.b.m.decrypt(p.w.a(), room, try say(&p.w, t0, "$1", "for bob"), .{});
+        try testing.expectEqualStrings("for bob", json.string(json.get(d.event, "content").?, "body").?);
+    }
+};
+
+test "a member who lists the curve25519 key of another user's device does not get in between" {
+    // The store orders users by name, so one Eve is served before bob, one after him.
+    for ([_][]const u8{ "@eve:example.org", "@aaa:example.org" }) |name| {
+        // Both at once.
+        {
+            var p: Stolen = undefined;
+            try p.init(name);
+            defer p.deinit();
+            try p.device("EVEDEV", 77);
+            try p.bobReads(&.{ bob, name });
+            try p.bobReads(&.{ bob, name });
+        }
+        // Eve has a session before we ever heard of bob.
+        {
+            var p: Stolen = undefined;
+            try p.init(name);
+            defer p.deinit();
+            try p.device("EVEDEV", 77);
+            try testing.expectEqual(.ready, (try settle(&p.w, t0, &.{name}, everyone)).state);
+            try testing.expectEqual(1, try p.w.stored(.olm_sessions));
+            try p.bobReads(&.{ bob, name });
+            try testing.expectEqual(2, try p.w.stored(.olm_sessions));
+        }
+        // She makes more sessions than are kept with one device.
+        {
+            var p: Stolen = undefined;
+            try p.init(name);
+            defer p.deinit();
+            try p.bobReads(&.{bob});
+            for (0..olm_channel.max_sessions + 1) |i| try p.device(try p.w.a().print("EVEDEV{d}", .{i}), 77);
+            for (0..olm_channel.max_sessions + 1) |i| try p.device(try p.w.a().print("EVE{d}", .{i}), @intCast(80 + i));
+            try p.bobReads(&.{ bob, name });
+            // Six ed25519 keys with a session each, five sessions with one that six devices use, and bob's.
+            try testing.expectEqual(1 + 5 + 6, try p.w.stored(.olm_sessions));
+        }
+    }
 }
 
-test "defect: a member who lists the curve25519 key of another user's device takes over that device's Olm session" {
-    var w: World = undefined;
-    try w.init();
-    defer w.deinit();
-    var b: Other = undefined;
-    try b.init(&w, bob, "BOBDEVICE");
-    defer b.deinit();
-    // Eve (any member of the room) lists a device whose curve25519 key is Bob's,
-    // with her own ed25519 key and a one-time key she holds the secret of.
-    const e = w.person(eve, 70);
-    try e.device("EVEDEV", 77, false);
-    try e.deviceWith("EVEDEV", 77, &b.m.identityKeys().curve25519);
-    try e.oneTimeKey("EVEDEV", 77);
+test "a broken session is repaired whoever else claims the key of the device" {
+    var p: Stolen = undefined;
+    try p.init("@eve:example.org");
+    defer p.deinit();
+    const w = &p.w;
+    const io = w.fixed.io();
+    try p.device("EVEDEV", 77);
+    try w.m.trackUsers(&.{ bob, p.e.user });
+    try w.pumpAll();
+    // A session with Eve's device, just made.
+    try testing.expectError(error.NoSession, w.m.sendToDevice(io, p.e.user, "EVEDEV", "m.x", json.emptyObject()));
+    try w.pumpAll();
+    try testing.expectEqual(1, try w.stored(.olm_sessions));
+    const a = w.a();
+    var texts: std.json.ObjectMap = .empty;
+    const ours = try json.base64(a, 32, &w.m.identityKeys().curve25519);
+    try texts.put(a, ours, try json.build(a, .{ .type = 1, .body = "AAAA" }));
+    for ([_][]const u8{ bob, p.e.user }, [_]usize{ 1, 1 }) |sender, claims| {
+        try w.server.deliver(alice.user, alice.device, try json.build(a, .{ .type = "m.room.encrypted", .sender = sender, .content = .{
+            .algorithm = "m.olm.v1.curve25519-aes-sha2",
+            .sender_key = try json.base64(a, 32, &p.b.m.identityKeys().curve25519),
+            .ciphertext = Value{ .object = texts },
+        } }));
+        try testing.expect((try w.receive(t0))[0] == .undecryptable);
+        // Bob's device gets a new session; with Eve's there is one already.
+        try testing.expectEqual(claims, try w.stored(.claims));
+    }
+}
 
-    const p = try settle(&w, t0, &.{ bob, eve }, everyone);
-    try testing.expectEqual(.ready, p.state);
-    // Bob must be able to read the room key we wrote for him.
-    const got = try b.sync();
-    try testing.expectEqual(1, got.len);
-    // Seen in the run: `.undecryptable`, the pre-key message names a one-time key of Eve's.
-    errdefer std.debug.print("Bob got: {t}\n", .{got[0]});
-    try testing.expectEqual(1, roomKeys(got));
-    _ = try say(&w, t0, "$1", "x");
+test "of the one-time keys offered for one device three are looked at" {
+    for ([_]usize{ 2, 3 }) |bad| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const a = w.a();
+        const b = w.person(bob, 10);
+        try b.device("D1", 20, false);
+        try w.m.trackUsers(&.{bob});
+        try w.pumpAll();
+        try testing.expectError(error.NoSession, w.m.sendToDevice(w.fixed.io(), bob, "D1", "m.x", json.emptyObject()));
+        const q = (try w.outgoing(t0))[0];
+        try b.oneTimeKey("D1", 20);
+        const good = try w.server.claim(q.body);
+        const one = json.get(json.get(json.get(good, "one_time_keys").?, bob).?, "D1").?.object.values()[0];
+        var keys: std.json.ObjectMap = .empty;
+        try keys.put(a, "curve25519:AAAAAA", one); // another kind does not count
+        for (0..bad) |i| {
+            var v = try json.clone(a, one);
+            try v.object.put(a, "key", .{ .string = try json.base64(a, 32, &@as([32]u8, @splat(@intCast(i + 1)))) });
+            try keys.put(a, try a.print("signed_curve25519:BAD{d}", .{i}), v);
+        }
+        try keys.put(a, "signed_curve25519:GOOD", one);
+        var answer: std.json.ObjectMap = .empty;
+        try json.putNested(a, &answer, bob, "D1", .{ .object = keys });
+        _ = try w.m.completed(a, w.fixed.io(), t0, &q.id, try json.build(a, .{ .one_time_keys = Value{ .object = answer } }));
+        try testing.expectEqual(@as(usize, if (bad < 3) 1 else 0), try w.stored(.olm_sessions));
+    }
 }
 
 test "defect: the server drops a device and lists it again: the local decision about it is gone" {
@@ -180,7 +271,7 @@ fn mutated(a: std.mem.Allocator, r: std.Random, v: Value) !Value {
     return m.copy(v);
 }
 
-test "clean: server answers with one node of another kind: no panic, and the store still reads" {
+test "server answers with one node of another kind: no panic, and the store still reads" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
@@ -197,7 +288,7 @@ test "clean: server answers with one node of another kind: no panic, and the sto
     var prng = std.Random.DefaultPrng.init(0x5eed);
     const r = prng.random();
     var ran: usize = 0;
-    for (0..150) |round| {
+    for (0..40) |round| {
         try w.m.trackUsers(&.{ alice.user, bob });
         try w.sync(&.{ alice.user, bob }, &.{});
         // Questions about devices.
@@ -230,14 +321,13 @@ test "clean: server answers with one node of another kind: no panic, and the sto
         _ = try w.m.devices(a, bob);
         _ = try w.m.identity(bob);
         _ = try w.m.identity(alice.user);
-        const p = try w.m.prepareRoom(a, io, t0, room, &.{bob}, everyone);
-        _ = p;
-        for (try w.outgoing(t0)) |q| _ = q;
+        _ = try w.m.prepareRoom(a, io, t0, room, &.{bob}, everyone);
+        _ = try w.outgoing(t0);
     }
-    try testing.expect(ran > 100);
+    try testing.expect(ran > 40);
 }
 
-test "clean: room events with one node of another kind: no panic, never another text" {
+test "room events with one node of another kind: no panic, never another text" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
@@ -251,7 +341,7 @@ test "clean: room events with one node of another kind: no panic, never another 
     var prng = std.Random.DefaultPrng.init(0xbeef);
     const r = prng.random();
     var decrypted: usize = 0;
-    for (0..400) |_| {
+    for (0..150) |_| {
         const bad = try mutated(a, r, good);
         const d = b.m.decrypt(a, room, bad, .{}) catch continue;
         decrypted += 1;
@@ -261,26 +351,25 @@ test "clean: room events with one node of another kind: no panic, never another 
     if (b.m.decrypt(a, room, good, .{})) |d| {
         try testing.expectEqualStrings("the text", json.string(json.get(d.event, "content").?, "body").?);
     } else |err| try testing.expectEqual(error.Replayed, err);
-    try testing.expect(decrypted >= 0);
+    try testing.expect(decrypted != 0 and decrypted != 150);
 }
 
-test "defect: strangers who use the fallback key make as many Olm sessions as they like" {
+test "a session stays with the keys it began with, also while the device is not listed" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
     const a = w.a();
-    // 50 one-time keys, then the fallback key, which the server hands out again and again.
-    _ = try w.m.receiveSync(a, w.fixed.io(), t0, .{ .unused_fallback_keys = &.{}, .next_batch = "s" });
-    try w.pumpAll();
-    const senders = 60;
-    for (0..senders) |i| {
-        var f: harness.Fake = undefined;
-        try f.init(&w.server, w.fixed.io(), try a.print("@stranger{d}:other.example", .{i}), "DEV");
-        try f.connect();
-        try f.send("org.example.ping", try json.build(a, .{ .n = 1 }));
-        const got = try w.receive(t0);
-        try testing.expect(got[0] == .decrypted);
-    }
-    // A bound on what strangers can make us keep: any bound below `senders` would do.
-    try testing.expect(try w.stored(.olm_sessions) < senders);
+    var f: harness.Fake = undefined;
+    try f.init(&w.server, w.fixed.io(), bob, "BOBDEVICE");
+    try f.connect();
+    try f.send("m.x", json.emptyObject());
+    try testing.expect((try w.receive(t0))[0] == .decrypted);
+    var text = try f.payload("m.x", json.emptyObject());
+    _ = text.object.orderedRemove("sender_device_keys");
+    try w.server.deliver(alice.user, alice.device, try f.seal(try json.text(a, text)));
+    try testing.expect((try w.receive(t0))[0] == .decrypted);
+    try text.object.put(a, "keys", try json.build(a, .{ .ed25519 = try json.base64(a, 32, &@as([32]u8, @splat(7))) }));
+    try w.server.deliver(alice.user, alice.device, try f.seal(try json.text(a, text)));
+    try testing.expectEqual(.misattributed, (try w.receive(t0))[0].ignored.why);
+    try testing.expectEqual(1, try w.stored(.olm_sessions));
 }

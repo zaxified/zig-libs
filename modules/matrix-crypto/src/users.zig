@@ -286,14 +286,22 @@ pub const Found = struct {
     record: DeviceRecord,
 };
 
-/// The device of `user` with this curve25519 key.
-pub fn deviceByKey(t: *Txn, user: []const u8, curve25519: *const [32]u8) txn.Error!?Found {
+/// The device of `user` with these keys.
+pub fn deviceByKeys(t: *Txn, user: []const u8, curve25519: *const [32]u8, ed25519: *const [32]u8) txn.Error!?Found {
+    for (try devicesWithKey(t, user, curve25519)) |d| if (std.mem.eql(u8, &d.record.ed25519, ed25519)) return d;
+    return null;
+}
+
+/// The devices listed for `user` with this curve25519 key. One, unless the server
+/// made another one up.
+pub fn devicesWithKey(t: *Txn, user: []const u8, curve25519: *const [32]u8) txn.Error![]const Found {
+    var out: std.ArrayList(Found) = .empty;
     for (try t.scan(.devices, try t.key(&.{user}))) |e| {
         const r = try record.decode(DeviceRecord, t.arena(), e.value);
         const k = r.curve25519 orelse continue;
-        if (std.mem.eql(u8, &k, curve25519)) return .{ .key = e.key, .name = try store.part(e.key, 1), .record = r };
+        if (std.mem.eql(u8, &k, curve25519)) try out.append(t.arena(), .{ .key = e.key, .name = try store.part(e.key, 1), .record = r });
     }
-    return null;
+    return out.items;
 }
 
 /// What can be said of a message from `r`, a device of `user`; null: no such device.

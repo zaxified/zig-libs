@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — Olm sessions belong to a device (user and both keys), not to a curve25519
+  key: a room member who listed the key of another user's device took over the writing to it,
+  and could push its sessions out. Of the one-time keys a server offers for a device at
+  most three are verified. The keys of the store changed their form.
 - **2026-12-13** — `requestRoomKey`, `requestMissingSecrets`, `secret`, `setSecret`: room
   keys and secrets between the user's devices; those of others are answered
   (`ToDevice.request`, `.secret`, two more `ToDevice.Reason`). A message opened with a key
