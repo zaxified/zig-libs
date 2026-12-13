@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-12 · mutation 2026-12-12 (78/93, 15 eq) · src ab934b200c4b5806
 
-**Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_BACKUP_FUZZ; every reach label hit; dead-stack probe of every secret entry point in ReleaseFast) · ct 2026-12-12 (ctgrind, native and x86_64 baseline: keys, passphrase and plaintext tainted)
+**Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_BACKUP_FUZZ; every reach label hit; dead-stack probe of every secret entry point in ReleaseFast) · ct 2026-12-12 (ctgrind, native and x86_64 baseline: keys, passphrase and plaintext tainted) · panic 2026-12-13 (every pub function read against a hostile server's session data, descriptions, export files and recovery-key text, and against wrong calls: no `unreachable` or `.?` on file or server data, every length checked before it is used, passphrase and export work bounded by `Limits`; the two documented `@panic`s for a count of zero stay, as CONVENTIONS §8 allows for a caller-contract violation; nothing found)
 
 **Performance:** not measured
 
