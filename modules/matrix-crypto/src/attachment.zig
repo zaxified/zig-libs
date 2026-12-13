@@ -41,6 +41,10 @@ pub const File = struct {
     /// The `EncryptedFile` object for an event (`file`, `thumbnail_file`), with
     /// `url` as the server gave it. Holds the key as text, in `arena`.
     pub fn content(f: *const File, arena: Allocator, url: []const u8) Allocator.Error!Value {
+        return burn.run(burn.attachment_burn, Allocator.Error!Value, contentBody, .{ f, arena, url });
+    }
+
+    fn contentBody(f: *const File, arena: Allocator, url: []const u8) Allocator.Error!Value {
         const k = try KeyText.encodeAlloc(arena, &f.key);
         return json.build(arena, .{
             .url = url,
@@ -61,6 +65,11 @@ pub const File = struct {
     /// Of an `EncryptedFile` object in a decrypted event. Its `url` is left to
     /// the caller.
     pub fn parse(out: *File, v: Value) ParseError!void {
+        return burn.run(burn.attachment_burn, ParseError!void, parseBody, .{ out, &v });
+    }
+
+    fn parseBody(out: *File, event: *const Value) ParseError!void {
+        const v = event.*;
         if (!std.mem.eql(u8, json.string(v, "v") orelse return error.MalformedFile, "v2")) return error.UnsupportedFile;
         const key = json.object(v, "key") orelse return error.MalformedFile;
         if (!std.mem.eql(u8, json.string(key, "kty") orelse "", key_type)) return error.MalformedFile;
@@ -140,6 +149,10 @@ pub const Encryptor = struct {
 
     /// What opens the file. `e` is over.
     pub fn finish(e: *Encryptor, out: *File) void {
+        burn.run(burn.attachment_burn, void, finishBody, .{ e, out });
+    }
+
+    fn finishBody(e: *Encryptor, out: *File) void {
         e.sha.final(&e.file.sha256);
         out.* = e.file;
         e.wipe();
