@@ -31,6 +31,8 @@ const testing = std.testing;
 /// `std.testing.io` with random bytes that are the same in every run.
 pub const FixedIo = struct {
     prng: std.Random.ChaCha,
+    /// Draws of `randomSecure` until it has no entropy any more. `random` goes on.
+    secure_draws: usize = std.math.maxInt(usize),
     vtable: std.Io.VTable = undefined,
 
     pub fn init(seed: u8) FixedIo {
@@ -51,6 +53,9 @@ pub const FixedIo = struct {
     }
 
     fn randomSecure(ctx: ?*anyopaque, out: []u8) std.Io.RandomSecureError!void {
+        const f: *FixedIo = @ptrCast(@alignCast(ctx.?));
+        if (f.secure_draws == 0) return error.EntropyUnavailable;
+        f.secure_draws -= 1;
         random(ctx, out);
     }
 

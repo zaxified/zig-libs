@@ -232,6 +232,24 @@ test "new keys are the identity when the server has them, not before" {
     try testing.expectEqual(before, w.m.generation);
 }
 
+test "without entropy no keys are made" {
+    for ([_]machine.Machine.BootstrapWhen{ .missing, .reset }) |when| for (0..3) |draws| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const io = w.fixed.io();
+        const before = w.m.generation;
+        w.fixed.secure_draws = draws;
+        try testing.expectError(error.EntropyUnavailable, w.m.bootstrapCrossSigning(io, when));
+        try testing.expectEqual(before, w.m.generation);
+        try testing.expectEqual(null, try w.memory.store().get(w.a(), .meta, "cross_signing_new"));
+        try testing.expectEqual(0, (try w.outgoing(t0)).len);
+        w.fixed.secure_draws = 3;
+        try w.m.bootstrapCrossSigning(io, when);
+        _ = try only(&w, .signing_keys_upload);
+    };
+}
+
 test "the answer to the upload is lost: what the server shows decides" {
     for ([_]bool{ true, false }) |again| {
         var w: World = undefined;

@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — `bootstrapCrossSigning` draws the keys with `std.Io.randomSecure` and
+  fails with `error.EntropyUnavailable` or `error.Canceled` instead of making weak ones.
 - **2026-12-13** — Cross-signing keys of our own user: `bootstrapCrossSigning`,
   `importCrossSigning`, `exportCrossSigning`, `crossSigningStatus`, `forgetMasterKey`,
   `verifyUser`, `verifyDevice`. `outgoing` has two more kinds of request,

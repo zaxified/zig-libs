@@ -155,7 +155,7 @@ pub const BootstrapError = txn.Error || error{
     /// Our user has one, but not all of its private keys are here: get them from another
     /// device or from secret storage (`importCrossSigning`), or `reset`.
     IdentityExists,
-};
+} || std.Io.RandomSecureError; // nothing was made
 
 pub fn bootstrap(t: *Txn, io: std.Io, when: When) BootstrapError!void {
     if (when == .missing) {
@@ -165,7 +165,7 @@ pub fn bootstrap(t: *Txn, io: std.Io, when: When) BootstrapError!void {
         if (try t.getBytes(.dirty, t.m.user_id) != null) return error.OwnIdentityUnknown;
     }
     const seeds = try t.arena().create([3][32]u8);
-    for (seeds) |*s| io.random(s);
+    for (seeds) |*s| try io.randomSecure(s);
     try t.put(.meta, waiting, New{
         .keys = .{ .master = seeds[0], .self_signing = seeds[1], .user_signing = seeds[2] },
         .offered = true,
