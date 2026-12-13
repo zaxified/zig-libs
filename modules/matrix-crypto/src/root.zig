@@ -63,4 +63,5 @@ test {
     _ = @import("share_test.zig");
     _ = @import("cross_signing_test.zig");
     _ = @import("gossip_test.zig");
+    _ = @import("review_test.zig");
 }
