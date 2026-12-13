@@ -60,6 +60,8 @@ const Server = struct {
                 };
                 return .{ .object = .empty };
             },
+            // What these two never ask for: cross-signing, verification in a room, the backup.
+            .signing_keys_upload, .signatures_upload, .room_message, .backup_version, .backup_keys => return error.NotServed,
         }
     }
 };
