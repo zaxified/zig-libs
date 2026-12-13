@@ -601,6 +601,11 @@ exit 0, with `conn.zig`'s whole suite absent.
 `modules/<m>/src/**/*.zig` against the `(N total)` field of that module's
 run-test line in `--summary all`, and requires them to be **equal**.
 
+`scripts/modtest <m>` runs the same comparison on its own log after an
+unfiltered, uncached run (since 2026-12-13): eleven enip tests had been dark
+through two green local runs, because only the lanes of `scripts/test.sh` that
+run module tests called this script.
+
 Two details are the whole check:
 
 - **`(N total)`, not the pass count.** `run test 38 pass 3 skipped (41 total)` —

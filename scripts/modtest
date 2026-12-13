@@ -463,6 +463,18 @@ if [[ "$mode" == lane && "$rc" == 0 ]]; then
     stderr_on_success=$(awk '/^Build Summary:/ { exit } { print }' "$log" 2>/dev/null | head -n 20)
     [[ -n "$stderr_on_success" ]] && final_rc=1
 fi
+# ⛔ A TEST FILE NOBODY REFERENCES PASSES HERE AND FAILS THE FULL LANE (2026-12-13).
+# Zig collects tests only from analysed files; a new test file that `root.zig`
+# re-exports but does not name in its `test {}` block runs nothing, and the
+# pass count looks fine (enip: eleven replay and regression tests, reported as
+# green twice). scripts/test.sh has this check, but only in the lanes that run
+# a module's tests, which nobody runs locally. Same script, same log, no second
+# run. Not with a filter (a subset is the point) and not for a cached run step
+# (it prints no count).
+dark_tests=""
+if [[ "$mode" == lane && "$rc" == 0 && "$has_filter" == 0 ]] && grep -aqE "run test .*\([0-9]+ total\)" "$log" 2>/dev/null; then
+    dark_tests=$("$REPO_ROOT/scripts/lib/dark-tests.sh" --summary "$log" "$module" 2>&1) && dark_tests="" || final_rc=1
+fi
 fuzz_block=""
 if [[ "$mode" == fuzz ]]; then
     # Read the maps only now: the sweep above has stopped anything that could
@@ -576,6 +588,10 @@ else
         echo "⛔ modtest $module: OK-but-stderr -> FAIL. A passing test wrote to stderr; every full CI lane" >&2
         echo "   fails on that. Print only on a failure. First lines:" >&2
         printf '%s\n' "$stderr_on_success" | sed 's/^/   | /' >&2
+    fi
+    if [[ -n "$dark_tests" ]]; then
+        echo "⛔ modtest $module: tests on disk that never ran -> FAIL. Name the file in root.zig's test {} block." >&2
+        printf '%s\n' "$dark_tests" | sed 's/^/   | /' >&2
     fi
 fi
 exit "$final_rc"
