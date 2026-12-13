@@ -515,7 +515,7 @@ pub fn mlDsaPrivateKeyFromPem(out: *MlDsaKeyPair, text: []const u8) KeyPemError!
         inline else => |s| if (!burn.run(mlDsaBurn(s, .key), bool, MlOps(s).bothMatches, .{ out, k.expanded }))
             return error.MalformedKey,
     };
-    burn.stack(burn.pem_write_burn);
+    burn.stack(burn.pem_read_burn);
 }
 
 // ── RFC 8737 TLS-ALPN-01 validation certificate ─────────────────────────────

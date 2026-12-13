@@ -45,6 +45,14 @@ pub const key_burn = 8 * 1024;
 /// wave 2, finding W2-F2), past `key_burn`.
 pub const pem_write_burn = 16 * 1024;
 
+/// `mlDsaPrivateKeyFromPem`: the entry point's own frame holds the 16 KiB DER
+/// buffer (`keycodec.max_private_der_len`, wiped by its `defer`), and `keycodec`'s
+/// PEM and PKCS#8 readers run below it. Longer than that buffer, as `keycodec`'s
+/// own `pem_write_burn`: the stack probe takes the longest zeroed run for the burn,
+/// and with both at 16 KiB it took the buffer, and the saved registers between the
+/// two for residue (ReleaseFast, 2026-12-13).
+pub const pem_read_burn = 16 * 1024 + 4 * 1024;
+
 /// The three signing entry points that build and sign a document on the heap
 /// (`jws.sign`, `x509.csrDer`, `x509.tlsAlpnCertDer`): JSON/DER assembly, then
 /// `p256`'s own (burned) ECDSA. One order step each, not per byte; sized

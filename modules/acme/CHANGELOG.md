@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `x509.mlDsaPrivateKeyFromPem` clears 20 KiB of dead stack (was 16 KiB), more than its own 16 KiB DER buffer, so the stack probe can tell the two apart. No secret was left behind before: the bytes the probe reported are saved registers between the two.
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** the ML-DSA burn sizes are measured in this module (`src/stackprobe4_test.zig`, ReleaseFast, 3 MiB window: `publicKey`, `csrDer`, `generateMlDsaKeyPair`, `mlDsaPrivateKeyFromPem`, `Manager.checkPair` over ML-DSA-44/65/87; no seed needle, no residue below the burns), and the ML-DSA-44 CSR is pinned byte-exact in `src/testdata/mldsa44_csr.zig` after `openssl req -verify` (3.5.5) accepted it. Tests and a comment only.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only wipe-spy allocator in acme's tests is `testkit.WipeSpy` (duplicate-code pass #23).
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the test-only DER TLV builder(s) in acme's tests are `testkit.der` (duplicate-code pass #3); fixtures that wrote a non-minimal `0x82` length below 256 now get the minimal form.
