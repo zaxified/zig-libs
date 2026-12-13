@@ -431,3 +431,84 @@ test "LIVE: load, attach, create and read a task iterator" {
     var buf: [256]u8 = undefined;
     try testing.expectEqual(@as(usize, 0), try it.read(&buf));
 }
+
+test "Iter.read: an empty non-blocking descriptor is WouldBlock (EAGAIN), not a failure" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })));
+    var rd: Iter = .{ .fd = fds[0] };
+    defer rd.close();
+    defer _ = linux.close(fds[1]);
+    var b: [4]u8 = undefined;
+    try testing.expectError(error.WouldBlock, rd.read(&b));
+}
+
+test "Iter.readAll: max_bytes is a limit on the whole stream, and a stream of exactly max_bytes fits" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // 5000 bytes arrive as two reads of the 4096-byte chunk: the second one is what crosses 4500.
+    var data: [5000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i);
+    const caps = [_]struct { max: usize, ok: bool }{ .{ .max = 5000, .ok = true }, .{ .max = 4999, .ok = false }, .{ .max = 4500, .ok = false } };
+    for (caps) |c| {
+        var fds: [2]i32 = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+        var rd: Iter = .{ .fd = fds[0] };
+        defer rd.close();
+        try testing.expectEqual(data.len, linux.write(fds[1], &data, data.len));
+        _ = linux.close(fds[1]);
+        if (c.ok) {
+            const got = try rd.readAll(testing.allocator, c.max);
+            defer testing.allocator.free(got);
+            try testing.expectEqualSlices(u8, &data, got);
+        } else {
+            try testing.expectError(error.StreamTooLong, rd.readAll(testing.allocator, c.max));
+        }
+    }
+}
+
+test "Iter.close: the descriptor is released, and a second close cannot touch a reused number" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var fds: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })));
+    defer _ = linux.close(fds[1]);
+    var it: Iter = .{ .fd = fds[0] };
+    const old = fds[0];
+    it.close();
+    try testing.expect(linux.errno(linux.fcntl(old, linux.F.GETFD, 0)) != .SUCCESS);
+    // The kernel hands out the lowest free number: the next descriptor reuses `old`.
+    var again: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&again, .{ .CLOEXEC = true })));
+    defer _ = linux.close(again[0]);
+    defer _ = linux.close(again[1]);
+    if (again[0] != old) return error.SkipZigTest; // another thread took the number
+    it.close();
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fcntl(old, linux.F.GETFD, 0)));
+}
+
+test "create: a descriptor that is no link is a mapped error, never a descriptor" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // Unprivileged the kernel says EPERM (bpf() disabled for the caller) and the call is
+    // `PermissionDenied`; with the capability it says EBADF, `InvalidTarget`.
+    const r = create(.{ .fd = -1, .attach_type = .trace_iter });
+    if (r) |*it| {
+        var x = it.*;
+        x.close();
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.PermissionDenied, error.InvalidTarget => {},
+        else => return err,
+    }
+}
+
+test "attachIter: a descriptor that is no program is a mapped error, never a link" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    // EPERM unprivileged (`PermissionDenied`), EBADF with the capability (`InvalidTarget`).
+    if (attachIter(-1, .none)) |*l| {
+        var x = l.*;
+        x.detach();
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.PermissionDenied, error.InvalidTarget => {},
+        else => return err,
+    }
+}

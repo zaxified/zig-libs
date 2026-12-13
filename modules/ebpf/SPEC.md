@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libbpf 1.7.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-11-27 (1922/2172, 250 eq) · src b85c8021c5ead778
+**Audit:** review 2026-09-02 · mutation 2026-12-13 (1955/2209, 254 eq) · src ab88e030b4b8a8c8
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, EBPF_FUZZ) · ct n/a — bpf program loader (keyword review, 2026-10-07)
 
@@ -1107,7 +1107,7 @@ the `perf_event_open` pid/cpu/flags, the ring-buffer mmap layout and `BPF_OBJ_GE
 and the errno-to-error mapping of the privileged calls), file-size ceilings (64 MiB string table, 256 MiB blob), `fd == 0`
 guards, and bitfield-of-array members clang never emits. The privileged lane (the `LIVE:` tests) is where they belong.
 
-- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it. Delta run 2026-12-13 over `iter.zig` whole (`buildLinkInfo` incl. the refusal of id/fd 0, `buildAttachAttr`, `attachIter`, `create`, `Iter.read`/`readAll`/`close`): 37 mutants in one ReleaseSafe schemata build, 33 killed (one by hang), 4 unobservable here (counted in the card's `eq`): the link-info address of a successful attach with a target, the descriptor of a successful `BPF_ITER_CREATE` (both need root and an iterator program; the privileged `LIVE:` test attaches `.none` only), the `EINTR` retry of `read` (needs a signal during a blocked read) and `close` of a descriptor numbered 0. Nine lived in the first suite and are killed by the tests `Iter.read: an empty non-blocking descriptor is WouldBlock`, `Iter.readAll: max_bytes is a limit on the whole stream`, `Iter.close` (two) and the two error-mapping tests of `create` and `attachIter`.
 - **Delta mutation 2026-11-27 (two waves, everything since the 2026-11-18 card):** the six new files
   (`kconfig`, `usdt`, `btfsanitize`, `skeleton`, `map`, `bpfsys`), the new `bpflink` arms and the touched
   functions of `btfext.zig` and `object.zig` (struct_ops, externs, kconfig/ksym resolution, module BTF, map-in-map,
