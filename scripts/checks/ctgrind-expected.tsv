@@ -2823,21 +2823,26 @@ matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5	cpu=x86_6
 # room 20 = the stored keys read back 4 (as above, and the consistency verdict pickle.zig:263), the signature 2, the MAC and
 #   padding verdicts 2, the length of the opened text 12 (megolm cipher.zig:132-138, session.zig:359).
 # public.zig declares public: signatures, encrypted messages, the text of an opened one (JSON, read byte by byte) and its length.
-matrix-crypto	ReleaseFast	upload	1	1	22f2b6c91491babe	0ef1a428f2313267
-matrix-crypto	ReleaseFast	share	1	12	22f2b6c91491babe	7bdbbe16b2f366d9
-matrix-crypto	ReleaseFast	receive	1	17	22f2b6c91491babe	08df7fa7ede98eb4
-matrix-crypto	ReleaseFast	room	1	20	22f2b6c91491babe	124a775c5b19c24d
-# 2026-12-13 -- signing 64 = std Ed25519 on public points only, at each call site: `rejectIdentity` and the encoding check when a public
+matrix-crypto	ReleaseFast	upload	1	1	eb2def53cfe32c45	0ef1a428f2313267
+matrix-crypto	ReleaseFast	share	1	12	eb2def53cfe32c45	7bdbbe16b2f366d9
+matrix-crypto	ReleaseFast	receive	1	17	eb2def53cfe32c45	08df7fa7ede98eb4
+matrix-crypto	ReleaseFast	room	1	20	eb2def53cfe32c45	124a775c5b19c24d
+# 2026-12-13 -- signing 66 = std Ed25519 on public points only, at each call site: `rejectIdentity` and the encoding check when a public
 #   key is derived from a seed (ed25519.zig:324, :330), the same and the public-key comparison (:376) when something is signed.
-matrix-crypto	ReleaseFast	signing	1	64	22f2b6c91491babe	19aab06911148179
+matrix-crypto	ReleaseFast	signing	1	66	eb2def53cfe32c45	19aab06911148179
 # 2026-12-13 -- sas 2 = the ladder's identity check in the key exchange, once on each side. public.zig declares the seven emoji and three
 #   numbers public: both users read them out. The same in the portable build.
-matrix-crypto	ReleaseFast	sas	1	2	22f2b6c91491babe	f5259371b9e58f26
-# portable: share +2, room +2 and signing +2 = `std.mem.eql` of a derived public key, one context natively and two in SSE2 code (loop and caller);
+matrix-crypto	ReleaseFast	sas	1	2	eb2def53cfe32c45	1f25bbe477f35e55
+# 2026-12-13 -- code 32 = std Ed25519 on public points as in `signing` 10 (the keys of the code derived from the stored seeds, the signature on
+#   the other user's key), and 22 reads of std's base64 table by the stored secret of the code, when the one that came back is compared
+#   (matrix-sas qr.zig `secretMatches`): that secret stands on the screen and no key depends on it.
+matrix-crypto	ReleaseFast	code	1	32	eb2def53cfe32c45	73acba77970252bc
+# portable: share +2, room +2, signing +3 and code +1 = `std.mem.eql` of a derived public key, one context natively and two in SSE2 code (loop and caller);
 # room +1 = one more step of memcpy over the opened text. std's software AES is the untainted control and the no-valgrind trap, as in
 # the rows of megolm and olm; valgrind stops counting at 1000.
-matrix-crypto	ReleaseFast	share	1	14	22f2b6c91491babe	7bdbbe16b2f366d9	cpu=x86_64 trap=31
-matrix-crypto	ReleaseFast	receive	1	17	22f2b6c91491babe	08df7fa7ede98eb4	cpu=x86_64 trap=970
-matrix-crypto	ReleaseFast	room	1	23	22f2b6c91491babe	124a775c5b19c24d	cpu=x86_64 control=15 trap=1000
-matrix-crypto	ReleaseFast	signing	1	66	22f2b6c91491babe	19aab06911148179	cpu=x86_64
-matrix-crypto	ReleaseFast	sas	1	2	22f2b6c91491babe	f5259371b9e58f26	cpu=x86_64
+matrix-crypto	ReleaseFast	share	1	14	eb2def53cfe32c45	7bdbbe16b2f366d9	cpu=x86_64 trap=31
+matrix-crypto	ReleaseFast	receive	1	17	eb2def53cfe32c45	08df7fa7ede98eb4	cpu=x86_64 trap=970
+matrix-crypto	ReleaseFast	room	1	23	eb2def53cfe32c45	124a775c5b19c24d	cpu=x86_64 control=15 trap=1000
+matrix-crypto	ReleaseFast	signing	1	69	eb2def53cfe32c45	19aab06911148179	cpu=x86_64
+matrix-crypto	ReleaseFast	sas	1	2	eb2def53cfe32c45	1f25bbe477f35e55	cpu=x86_64
+matrix-crypto	ReleaseFast	code	1	33	eb2def53cfe32c45	73acba77970252bc	cpu=x86_64

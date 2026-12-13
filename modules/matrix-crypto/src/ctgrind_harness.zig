@@ -347,6 +347,7 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         if (target == .code) {
             const first = try alice.machine.verificationCode(arena, io, now, bob.user, &id);
             const seen = try alice.machine.verificationCode(arena, io, now, bob.user, &id);
+            try written.appendSlice(arena, seen);
             for ([_][]const u8{ first, seen }) |c| memcheck.makeMemDefined(c);
             if (!std.mem.eql(u8, first, seen)) return error.NotTheSame;
             try bob.machine.scanVerificationCode(io, now, alice.user, &id, seen);

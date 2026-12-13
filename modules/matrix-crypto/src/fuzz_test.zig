@@ -59,6 +59,8 @@ const Start = struct {
     code: []const u8 = "",
     /// The genuine `mac` or code was read, or will be taken as read.
     vouched: bool = false,
+    /// How many of `events` and `timeline` the machine has read.
+    seen: [2]usize = .{ 0, 0 },
 };
 
 const Template = struct {
@@ -186,6 +188,7 @@ const Template = struct {
             if (code) |c| try c.do(p) else if (shower != null and n == 2) {
                 for ([_]u1{ 0, 1 }) |x| _ = try p.sync(p.side(x));
             } else try p.step(n);
+            const seen = events.items.len;
             if ((if (code) |c| c.role() else Pair.actor(n)) != role) {
                 if (p.w.server.inboxes.getPtr(alice.user ++ " " ++ alice.device)) |inbox| try events.appendSlice(a, inbox.items);
             }
@@ -195,6 +198,7 @@ const Template = struct {
                 .server = &p.w.server,
                 .vouched = if (r) |x| x.vouched != null or x.stage == .done else false,
                 .codes = p.codes,
+                .seen = .{ seen, p.read_to[0] },
             });
         }
         if (p.in_room) try events.append(a, try gossip_test.request(a, "SECOND", "r1", .{ .secret = "m.cross_signing.master" }));
@@ -304,10 +308,14 @@ fn damage(src: anytype, a: Allocator, v: *Value) Allocator.Error!void {
     };
 }
 
-/// A copy of `v`, damaged up to three times, as it is in every third run.
+/// A copy of `v`, damaged up to three times, as it is in every fourth run. Half
+/// of the damage to an event is in its content.
 fn perhaps(src: anytype, a: Allocator, v: Value) !Value {
     var out = try json.clone(a, v);
-    for (0..src.index(4)) |_| try damage(src, a, &out);
+    for (0..src.index(4)) |_| {
+        const content = if (out == .object) out.object.getPtr("content") else null;
+        try damage(src, a, if (content != null and src.value(bool)) content.? else &out);
+    }
     return out;
 }
 
@@ -321,6 +329,14 @@ const Run = struct {
     vouched: bool,
     /// What is being delivered holds another secret than the genuine one.
     wrong_secret: bool = false,
+    seen: [2]usize,
+
+    /// Mostly the next message of the conversation, otherwise any.
+    fn pick(r: *Run, src: anytype, which: u1, from: []const Value) Value {
+        if (r.seen[which] >= from.len or src.index(4) == 0) return from[src.index(from.len)];
+        defer r.seen[which] += 1;
+        return from[r.seen[which]];
+    }
 
     fn deliver(r: *Run, event: Value) !void {
         for ((try r.m.receiveSync(r.a, r.fixed.io(), r.now_ms, .{ .to_device = &.{event}, .next_batch = "n" })).to_device) |e| switch (e) {
@@ -341,7 +357,7 @@ const Run = struct {
     }
 
     fn plain(r: *Run, src: anytype) !void {
-        const genuine = r.start.events[src.index(r.start.events.len)];
+        const genuine = r.pick(src, 0, r.start.events);
         const event = try perhaps(src, r.a, genuine);
         r.vouches(genuine, event);
         return r.deliver(event);
@@ -357,8 +373,7 @@ const Run = struct {
 
     /// A message of a verification in a room.
     fn timeline(r: *Run, src: anytype) !void {
-        if (r.start.timeline.len == 0) return r.plain(src);
-        const genuine = r.start.timeline[src.index(r.start.timeline.len)];
+        const genuine = r.pick(src, 1, r.start.timeline);
         const event = try perhaps(src, r.a, genuine);
         r.vouches(genuine, event);
         const in = if (src.index(16) == 0) words[src.index(words.len)] else Pair.room;
@@ -391,7 +406,6 @@ const Run = struct {
     /// Damage inside the encryption: only a device that is part of the
     /// conversation can do that.
     fn sealed(r: *Run, src: anytype) !void {
-        if (r.start.sealed.len == 0) return r.plain(src);
         const s = r.start.sealed[src.index(r.start.sealed.len)];
         var from = s.from.*;
         var server = r.start.server.*;
@@ -408,7 +422,6 @@ const Run = struct {
     }
 
     fn roomEvent(r: *Run, src: anytype) !void {
-        if (r.start.rooms.len == 0) return r.user(src);
         const event = try perhaps(src, r.a, r.start.rooms[src.index(r.start.rooms.len)]);
         if (src.index(4) == 0) {
             return r.m.requestRoomKey(r.fixed.io(), r.now_ms, room, event, src.value(bool)) catch |err| allowed(err);
@@ -565,6 +578,7 @@ fn fuzzInput(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
         .a = arena.allocator(),
         .start = start,
         .vouched = start.vouched,
+        .seen = start.seen,
     };
     defer r.memory.deinit();
     try r.m.open(gpa, r.fixed.io(), t0, r.memory.store(), alice);
@@ -573,8 +587,8 @@ fn fuzzInput(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     r.m.scans_codes = start.codes;
     for (0..1 + src.index(6)) |_| switch (src.valueRangeAtMost(u8, 0, 11)) {
         0...3 => if (start.timeline.len != 0) try r.timeline(src) else try r.plain(src),
-        4, 5 => try r.sealed(src),
-        6, 7 => try r.roomEvent(src),
+        4, 5 => if (start.sealed.len != 0) try r.sealed(src) else try r.user(src),
+        6, 7 => if (start.rooms.len != 0) try r.roomEvent(src) else try r.user(src),
         8, 9 => try r.answer(src),
         10 => try r.user(src),
         else => r.now_ms += src.valueRangeAtMost(i64, -60_000, 200_000),
