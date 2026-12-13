@@ -13,7 +13,8 @@
 //! * the new committee runs `aux_info` (cggmp24 0.7.0) among
 //!   itself with fresh primes, refusing moduli of the old committee where they are known;
 //! * every new party confirms the same digest of the parameters, the dealings and the new
-//!   public-share table; old-only processes check the confirmations too.
+//!   public-share table, with a proof that it holds its new share (`confirmation.zig`);
+//!   old-only processes check the confirmations too.
 //!
 //! A process is an OLD dealer (it holds a `CoreKeyShare` of the old key), a NEW party (it
 //! has a seat: new index and fresh primes), or both. Old parties that are not dealers do
@@ -32,6 +33,8 @@
 //! finish     the new public-share table from      Receiver.finish, aux finish;
 //!            every Dealing                        broadcast Confirmation
 //! confirm    every new party's Confirmation = the own digest        (both roles)
+//! persist                                         `held` to durable storage BEFORE the own
+//!                                                 Confirmation is sent
 //! take                                            takeKeyShare → CoreKeyShare + AuxInfo
 //! ```
 //!
@@ -42,18 +45,29 @@
 //!
 //! **Erase the old share only at `.done`.** Every process — old-only ones included —
 //! reaches `.done` only when all `n'` new parties confirmed the digest it computed itself:
-//! the new committee holds shares that fit together, of the old key. A confirmation that
-//! has not arrived yet is `ConfirmationMissing`, one that differs is
-//! `ConfirmationMismatch`; neither is an end and neither wipes anything. Never treat a
-//! timeout as final, and never erase on either. On an abort the old shares still form the
-//! key.
+//! the new committee holds shares that fit together, of the old key. So if ANY process is
+//! `.done`, every new party had its new share before it confirmed. A confirmation that has not
+//! arrived yet is `ConfirmationMissing`, one that differs or does not verify is
+//! `ConfirmationMismatch`; neither is an end and neither wipes anything. Never treat a timeout
+//! as final, and never erase on either. On an abort the old shares still form the key.
+//!
+//! **A new party persists before it confirms.** Others may erase as soon as they have its
+//! confirmation, so `finish` returns it only together with `held` (the new share and aux info,
+//! borrowed): write both to durable storage, the confirmation with them, then send. After a
+//! restart `checkConfirmations` gives the verdict of `confirm` from what was persisted. Do
+//! not sign with the new share before `.done`.
 //!
 //! The confirmation is the last message, so nothing after it can show that a malicious new
-//! party sent one digest to the old dealers and another one to a new party: the dealers may
-//! be `.done`, and erase, while that new party sees a mismatch. It therefore keeps its new
-//! share and aux info. Before giving up on it (`deinit`), ask the other processes: if one is
-//! `.done`, call `confirm` again with the blamed party's confirmation as that process
-//! received it.
+//! party sent a good one to the old dealers and a bent one, or none, to a new party: the
+//! dealers may be `.done`, and erase, while that new party sees a mismatch. It therefore keeps
+//! its new share and aux info, and asks the other processes for THEIR copy of the blamed
+//! party's confirmation. The proof in it speaks for itself (`confirmation.zig`), so the one
+//! who forwards it need not be trusted: `confirm` again with it. Every process keeps the set
+//! that made it `.done` and hands it to whoever asks.
+//!
+//! The price is time: until `.done` the old shares exist beside the new ones, and one silent
+//! new party can stretch that. See `refresh.zig` § "Until `.done`" for the deadline and the
+//! decision the caller needs.
 //!
 //! **The caller's duty** (as for `refresh.Party`): while the resharing runs, nothing else
 //! uses the key — no presigning, no signing, no refresh. Presignatures of the old shares
@@ -65,21 +79,17 @@
 //!
 //! **Abort.** Every protocol error is final: secrets wiped, `stage = .failed`,
 //! `failed_part` names the part, `blame_old` the dealers (old indices) and `blame_new` the
-//! new parties. `InvalidInput`, `WrongStage`, `ConfirmationMissing` and
+//! new parties. `InvalidInput`, `WrongStage`, `WrongSession`, `ConfirmationMissing` and
 //! `ConfirmationMismatch` leave the stage as it was. `OutOfMemory` can come only from `init` (`out` untouched) and `finish` (what is
 //! done is kept; retry `finish`): the sub-protocols' `echo`, `round2`, `round3` and the
 //! dealer's `deal` do not allocate.
 //!
 //! **Binding.** The aux part runs under `aux_sid_label ++ paramsDigest ++ sid`, so its
-//! proofs bind the resharing's parameters; the confirmation hashes `sid` and the
-//! parameters. `sid` must be unique per run. `Dealing` and `DealtShare` carry no session
-//! id: the transport must authenticate each sender AND bind each message to this session
-//! (a stale dealing mixed with fresh ones fails the checks and blames an honest dealer, a
-//! denial of service; the COMPLETE set of dealings and dealt shares of an earlier run with
-//! the same old table, dealers and `t'` passes them, and a new committee that gets it
-//! confirms that run's shares: the key is not exposed, but the new committee is back on the
-//! earlier shares. Only a dealer of this run notices, by `ConfirmationMismatch` from every
-//! new party). Transport: reliable broadcast, a confidential
+//! proofs bind the resharing's parameters; every `Dealing` and `DealtShare` carries
+//! `feldman.sessionId(sid, params)` and one of another run is refused (`WrongSession`,
+//! `blame_old` naming the slots, not culprits: anybody can replay an honest dealer's old
+//! dealing); the confirmation hashes `sid` and the parameters. `sid` must be unique per run.
+//! Transport: reliable broadcast, authenticated senders, a confidential
 //! channel for the dealt shares (the aux p2p messages carry proofs, nothing secret).
 
 const std = @import("std");
@@ -87,6 +97,7 @@ const burn = @import("burn.zig");
 const refresh = @import("refresh.zig");
 const protocol = @import("protocol.zig");
 const aux_info = @import("aux_info.zig");
+const confirmation = @import("confirmation.zig");
 const common = @import("common.zig");
 const Int = @import("num.zig").Int;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -112,10 +123,11 @@ pub const Error = feldman.Error || aux_info.Error || error{
     /// A new party's Paillier or ring-Pedersen modulus is one of the old committee's (this
     /// party's own at `init`, a peer's in `round3`, blamed in `blame_new`).
     ReusedModulus,
-    /// A new party's confirmation differs from this process's own digest (blamed in
-    /// `blame_new`; it names the disagreeing party, not necessarily the one that
-    /// equivocated). Not an abort: the stage stays `.finished` and nothing is wiped, as the
-    /// others may be `.done` already (see "Erase the old share only at `.done`").
+    /// A new party's confirmation is not one of this run's digest as this process computed
+    /// it, or its proof does not verify (blamed in `blame_new`; a digest that differs names the
+    /// disagreeing party, not necessarily the one that equivocated). Not an abort: the stage
+    /// stays `.finished` and nothing is wiped, as the others may be `.done` already (see "Erase
+    /// the old share only at `.done`").
     ConfirmationMismatch,
     /// Some new party's confirmation has not arrived (named in `blame_new`). Not an abort:
     /// the stage stays `.finished`; call `confirm` again when it arrives.
@@ -156,31 +168,23 @@ pub const Round1 = struct {
     aux: ?aux_info.Round1,
 };
 
-/// A new party's acknowledgement, broadcast to every process.
-pub const Confirmation = struct {
-    digest: [32]u8,
-};
+/// A new party's acknowledgement, broadcast to every process: the digest and a proof that it
+/// holds its new share.
+pub const Confirmation = confirmation.Confirmation;
 
-/// SHA-256 over the parameters (the aux part's session binding and the confirmation's).
-/// Total over any `Params` (lengths are hashed as u64; nothing is indexed), so it is safe
-/// on unvalidated input; `init` validates before it uses it.
-pub fn paramsDigest(p: *const feldman.Params) [32]u8 {
-    var h = Sha256.init(.{});
-    h.update("zig-libs dkg ecdsa_reshare params v2");
-    putU16(&h, p.old_t);
-    putU64(&h, p.old_public_shares.len);
-    for (p.old_public_shares) |*x| h.update(x);
-    h.update(&p.shared_public_key);
-    if (p.chain_code) |*c| {
-        h.update(&.{1});
-        h.update(c);
-    } else h.update(&.{0});
-    putU64(&h, p.dealers.len);
-    for (p.dealers) |d| putU16(&h, d);
-    putU16(&h, p.new_t);
-    putU16(&h, p.new_n);
-    return h.finalResult();
-}
+/// The verdict of `Party.confirm` without a `Party`, for a process that restarted after
+/// `finish`: `checkConfirmations(&own.digest, new_share.public_shares, new_index, set, &blame)`.
+/// The same code as `confirm`. An old-only process persists `Party.expected` and
+/// `Party.new_table` instead and passes null for the index.
+pub const checkConfirmations = confirmation.check;
+
+pub const paramsDigest = feldman.paramsDigest;
+
+/// A new party's outputs while it waits for the confirmations (borrowed).
+pub const Held = struct {
+    share: *const CoreKeyShare,
+    aux: *const AuxInfo,
+};
 
 /// The confirmation digest: `sid`, the parameters, every dealer's commitments (in dealer
 /// order) and the new public-share table. Internal: `p` validated, `dealings.len == old_n`
@@ -199,12 +203,6 @@ fn confirmationDigest(sid: []const u8, p: *const feldman.Params, dealings: []con
 fn putU64(h: *Sha256, x: u64) void {
     var b: [8]u8 = undefined;
     std.mem.writeInt(u64, &b, x, .big);
-    h.update(&b);
-}
-
-fn putU16(h: *Sha256, x: u16) void {
-    var b: [2]u8 = undefined;
-    std.mem.writeInt(u16, &b, x, .big);
     h.update(&b);
 }
 
@@ -229,8 +227,10 @@ pub const Party = struct {
     failed_part: ?Part,
     /// The own dealer's share for the own new seat (both roles; secret).
     self_share: ?DealtShare,
-    /// The digest every confirmation must carry.
+    /// The digest every confirmation must carry, and the new public-share table its proof is
+    /// checked against (`new_n` entries). Set by `finish`; public.
     expected: [32]u8,
+    new_table: [][33]u8,
     new_share: ?CoreKeyShare,
     new_aux: ?AuxInfo,
 
@@ -263,6 +263,8 @@ pub const Party = struct {
         errdefer allocator.free(sid_copy);
         const aux_sid = try std.mem.concat(allocator, u8, &.{ aux_sid_label, &paramsDigest(rp), sid });
         errdefer allocator.free(aux_sid);
+        const new_table = try allocator.alloc([33]u8, rp.new_n);
+        errdefer allocator.free(new_table);
         var p = rp.*;
         p.old_public_shares = shares;
         p.dealers = dealers;
@@ -270,7 +272,7 @@ pub const Party = struct {
         var dealer: ?feldman.Dealer = null;
         if (old_share) |s| {
             var d: feldman.Dealer = undefined;
-            try feldman.Dealer.init(allocator, s, &p, random, &d);
+            try feldman.Dealer.init(allocator, s, &p, sid, random, &d);
             dealer = d;
         }
         errdefer if (dealer) |*d| d.deinit();
@@ -278,7 +280,7 @@ pub const Party = struct {
         var aux: ?aux_info.Party = null;
         if (seat) |s| {
             var r: feldman.Receiver = undefined;
-            try feldman.Receiver.init(allocator, &p, s.index, &r);
+            try feldman.Receiver.init(allocator, &p, sid, s.index, &r);
             errdefer r.deinit();
             var x: aux_info.Party = undefined;
             try aux_info.Party.init(allocator, s.index, rp.new_n, aux_sid, s.primes, random, &x);
@@ -302,6 +304,7 @@ pub const Party = struct {
             .failed_part = null,
             .self_share = null,
             .expected = undefined,
+            .new_table = new_table,
             .new_share = null,
             .new_aux = null,
         };
@@ -318,6 +321,7 @@ pub const Party = struct {
         a.free(self.sid);
         a.free(self.aux_sid);
         a.free(self.old_moduli);
+        a.free(self.new_table);
         self.* = undefined;
     }
 
@@ -327,7 +331,7 @@ pub const Party = struct {
             x.p.wipe();
             x.q.wipe();
         }
-        if (self.self_share) |*s| std.crypto.secureZero(u8, &s.s);
+        if (self.self_share) |*s| std.crypto.secureZero(u8, std.mem.asBytes(s));
         self.self_share = null;
         if (self.new_share) |*s| s.deinit();
         if (self.new_aux) |*x| x.deinit();
@@ -414,16 +418,20 @@ pub const Party = struct {
     /// A new party also passes its dealt shares (`shares`, old index, `old_n` slots;
     /// secret: wipe them after) and the aux round-3 messages addressed to it
     /// (`aux_received`, new index, `new_n` slots); an old-only process passes empty slices.
-    /// A new party gets its new key share and aux info (held until `confirm`) and returns
-    /// the `Confirmation` to broadcast; an old-only process computes the table the new
-    /// committee must confirm and returns null.
-    pub fn finish(self: *Party, dealings: []const Dealing, shares: []const DealtShare, aux_received: []const *const aux_info.Round3) Error!?Confirmation {
-        const r = self.finishBody(dealings, shares, aux_received);
+    /// A new party gets its new key share and aux info (kept here until `.done`, see `held`)
+    /// and returns the `Confirmation` to broadcast, AFTER it persisted both; `random` (a
+    /// CSPRNG) is its proof's nonce. An old-only process computes the table the new committee
+    /// must confirm and returns null (`random` unused).
+    ///
+    /// `WrongSession` (a dealing or dealt share of another run in the slots of `blame_old`;
+    /// nothing else was looked at) keeps the stage: call again with this run's.
+    pub fn finish(self: *Party, dealings: []const Dealing, shares: []const DealtShare, aux_received: []const *const aux_info.Round3, random: std.Random) Error!?Confirmation {
+        const r = self.finishBody(dealings, shares, aux_received, random);
         burn.stack(stack_burn);
         return r;
     }
 
-    noinline fn finishBody(self: *Party, dealings: []const Dealing, shares: []const DealtShare, aux_received: []const *const aux_info.Round3) Error!?Confirmation {
+    noinline fn finishBody(self: *Party, dealings: []const Dealing, shares: []const DealtShare, aux_received: []const *const aux_info.Round3, random: std.Random) Error!?Confirmation {
         if (self.stage != .proved) return error.WrongStage;
         const p = &self.params;
         const old_n = p.old_public_shares.len;
@@ -435,9 +443,11 @@ pub const Party = struct {
         if (self.dealer) |*d| view[d.i] = d.dealing();
 
         if (self.new_index == null) {
-            var table: [protocol.max_parties][33]u8 = undefined;
-            feldman.newPublicShares(p, view[0..old_n], &self.blame_old, table[0..p.new_n]) catch |e| return self.abort(.dealing, e);
-            self.expected = confirmationDigest(self.sid, p, view[0..old_n], table[0..p.new_n]);
+            feldman.newPublicShares(p, self.sid, view[0..old_n], &self.blame_old, self.new_table) catch |e| switch (e) {
+                error.WrongSession => return e,
+                else => return self.abort(.dealing, e),
+            };
+            self.expected = confirmationDigest(self.sid, p, view[0..old_n], self.new_table);
             self.stage = .finished;
             return null;
         }
@@ -451,13 +461,22 @@ pub const Party = struct {
             const rx = &self.receiver.?;
             rx.finish(view[0..old_n], mine[0..old_n], &s) catch |e| switch (e) {
                 error.OutOfMemory => return e,
+                error.WrongSession => {
+                    self.blame_old = rx.blame;
+                    return e;
+                },
                 else => {
                     self.blame_old = rx.blame;
                     return self.abort(.dealing, e);
                 },
             };
             self.new_share = s;
-            if (self.self_share) |*own| std.crypto.secureZero(u8, &own.s);
+            self.blame_old = 0; // what an earlier `WrongSession` named
+            // here, not at the end: a retry after `OutOfMemory` keeps the share, so the digest
+            // must be of the dealings that gave it
+            @memcpy(self.new_table, s.public_shares);
+            self.expected = confirmationDigest(self.sid, p, view[0..old_n], self.new_table);
+            if (self.self_share) |*own| std.crypto.secureZero(u8, std.mem.asBytes(own));
             self.self_share = null;
         }
         if (self.new_aux == null) {
@@ -470,39 +489,34 @@ pub const Party = struct {
             self.aux.?.p.wipe();
             self.aux.?.q.wipe();
         }
-        self.expected = confirmationDigest(self.sid, p, view[0..old_n], self.new_share.?.public_shares);
+        const s = &self.new_share.?;
+        var out: Confirmation = undefined;
+        // the receiver validated the share
+        confirmation.make(&self.expected, p.new_n, s.i, &s.x, &self.new_table[s.i], random, &out) catch unreachable;
         self.stage = .finished;
-        return .{ .digest = self.expected };
+        return out;
+    }
+
+    /// New party, between `finish` and `takeKeyShare`: the new share and aux info, borrowed, to
+    /// persist before the own confirmation is sent. SECRET. Null in every other state.
+    pub fn held(self: *const Party) ?Held {
+        if (self.stage != .finished and self.stage != .done) return null;
+        if (self.new_share == null) return null;
+        return .{ .share = &self.new_share.?, .aux = &self.new_aux.? };
     }
 
     /// Every process: `confirmations[j]` is what new party j sent (`new_n` slots, own slot
-    /// ignored; null: nothing arrived yet). If some present confirmation differs from this
-    /// process's digest, returns `ConfirmationMismatch`; if none differs but some are null,
-    /// `ConfirmationMissing`. `blame_new` names them; nothing else changes and nothing is
+    /// ignored; null: nothing arrived yet). If some present confirmation is not of this
+    /// process's digest or its proof fails, returns `ConfirmationMismatch`; if all present
+    /// ones are right but some are null, `ConfirmationMissing`. `blame_new` names them;
+    /// nothing else changes and nothing is
     /// wiped: call `confirm` again with the full set. A new party must not drop its share
     /// on a mismatch alone (see the file comment), and a timeout is NOT a reason to treat
     /// the resharing as final. Only at `.done` (all `n'` confirmations
-    /// equal) may an old party erase its old share; a new party then takes its outputs.
+    /// verified) may an old party erase its old share; a new party then takes its outputs.
     pub fn confirm(self: *Party, confirmations: []const ?Confirmation) Error!void {
         if (self.stage != .finished) return error.WrongStage;
-        if (confirmations.len != self.params.new_n) return error.InvalidInput;
-        var bent: Blame = 0;
-        var missing: Blame = 0;
-        for (confirmations, 0..) |c, j| {
-            if (self.new_index != null and j == self.new_index.?) continue;
-            if (c) |x| {
-                if (!std.mem.eql(u8, &x.digest, &self.expected)) bent |= protocol.bit(j);
-            } else missing |= protocol.bit(j);
-        }
-        if (bent != 0) {
-            self.blame_new = bent;
-            return error.ConfirmationMismatch;
-        }
-        if (missing != 0) {
-            self.blame_new = missing;
-            return error.ConfirmationMissing;
-        }
-        self.blame_new = 0;
+        try confirmation.check(&self.expected, self.new_table, self.new_index, confirmations, &self.blame_new);
         self.stage = .done;
     }
 

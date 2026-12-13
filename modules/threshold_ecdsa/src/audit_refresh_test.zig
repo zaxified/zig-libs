@@ -385,21 +385,21 @@ test "audit_refresh feldman Dealer.init: a share that is not the params' old key
     // the honest share is accepted
     {
         const s = o.share(0, 2, cc_a);
-        try feldman.Dealer.init(testing.allocator, &s, &params, prng.random(), &d);
+        try feldman.Dealer.init(testing.allocator, &s, &params, audit_sid, prng.random(), &d);
         d.deinit();
     }
     // 424: the same table and key, but t = 3 (a degree-1 table also satisfies t = 3)
     {
         const s = o.share(0, 3, cc_a);
         try s.validate();
-        try testing.expectError(error.InvalidKeyShare, feldman.Dealer.init(testing.allocator, &s, &params, prng.random(), &d));
+        try testing.expectError(error.InvalidKeyShare, feldman.Dealer.init(testing.allocator, &s, &params, audit_sid, prng.random(), &d));
     }
     // 425: a four-party table of the same line
     {
         const o4 = Old.make(fq(1000), fq(77), 4);
         const s = o4.share(0, 2, cc_a);
         try s.validate();
-        try testing.expectError(error.InvalidKeyShare, feldman.Dealer.init(testing.allocator, &s, &params, prng.random(), &d));
+        try testing.expectError(error.InvalidKeyShare, feldman.Dealer.init(testing.allocator, &s, &params, audit_sid, prng.random(), &d));
     }
     // 427: same key and t, another line through it (another table)
     {
@@ -407,23 +407,27 @@ test "audit_refresh feldman Dealer.init: a share that is not the params' old key
         const s = o2.share(0, 2, cc_a);
         try s.validate();
         try testing.expectEqualSlices(u8, &o.pk, &s.shared_public_key);
-        try testing.expectError(error.InvalidKeyShare, feldman.Dealer.init(testing.allocator, &s, &params, prng.random(), &d));
+        try testing.expectError(error.InvalidKeyShare, feldman.Dealer.init(testing.allocator, &s, &params, audit_sid, prng.random(), &d));
     }
     // 429: another chain code
     {
         const s = o.share(0, 2, cc_b);
-        try testing.expectError(error.InvalidKeyShare, feldman.Dealer.init(testing.allocator, &s, &params, prng.random(), &d));
+        try testing.expectError(error.InvalidKeyShare, feldman.Dealer.init(testing.allocator, &s, &params, audit_sid, prng.random(), &d));
     }
 }
 
+const audit_sid = "audit-feldman";
+
 /// The dealings of the old parties `dealers` with `g_d(z) = x_d + c_d·z`.
 const Deal = struct {
+    /// `feldman.sessionId` (pinned by its own test) of the params they are dealt for.
+    session: [32]u8,
     c: [4]Fq,
     b: [4][2][33]u8 = undefined,
     dealings: [4]feldman.Dealing = undefined,
 
-    fn make(o: *const Old, c: [4]Fq) Deal {
-        var d: Deal = .{ .c = c };
+    fn make(o: *const Old, p: *const feldman.Params, c: [4]Fq) Deal {
+        var d: Deal = .{ .session = feldman.sessionId(audit_sid, p), .c = c };
         for (0..o.n) |i| {
             d.b[i] = .{ ptOf(o.x[i]), ptOf(c[i]) };
         }
@@ -431,26 +435,26 @@ const Deal = struct {
     }
 
     fn view(d: *Deal, n: usize) []const feldman.Dealing {
-        for (0..n) |i| d.dealings[i] = .{ .commitments = &d.b[i] };
+        for (0..n) |i| d.dealings[i] = .{ .session = d.session, .commitments = &d.b[i] };
         return d.dealings[0..n];
     }
 
     /// `s_dj = g_d(j + 1)`
     fn dealt(d: *const Deal, o: *const Old, i: usize, j: usize) feldman.DealtShare {
-        return .{ .s = sc(o.x[i].add(d.c[i].mul(fq(j + 1)))) };
+        return .{ .session = d.session, .s = sc(o.x[i].add(d.c[i].mul(fq(j + 1)))) };
     }
 };
 
 test "audit_refresh feldman newPublicShares: slice lengths and an identity new share (ids 437 438 439)" {
     const o = baseOld();
-    var deal = Deal.make(&o, .{ fq(5), fq(6), fq(7), fq(0) });
-    const full = deal.view(3);
     const dealers = [_]u16{ 1, 2 };
     const p = o.params(&dealers, null);
+    var deal = Deal.make(&o, &p, .{ fq(5), fq(6), fq(7), fq(0) });
+    const full = deal.view(3);
     var blame: protocol.Blame = 0;
     var out: [4][33]u8 = undefined;
     // the honest call: F'(z) = Σ λ_d·g_d(z) with the Lagrange coefficients of the points 2, 3
-    try feldman.newPublicShares(&p, full, &blame, out[0..3]);
+    try feldman.newPublicShares(&p, audit_sid, full, &blame, out[0..3]);
     {
         const xs = [_]Fq{ fq(2), fq(3) };
         const l0 = protocol.lagrangeAtZero(0, &xs).?;
@@ -462,10 +466,10 @@ test "audit_refresh feldman newPublicShares: slice lengths and an identity new s
         }
     }
     // 437: one dealing too few (dealer 2's slot is missing)
-    try testing.expectError(error.InvalidInput, feldman.newPublicShares(&p, full[0..2], &blame, out[0..3]));
+    try testing.expectError(error.InvalidInput, feldman.newPublicShares(&p, audit_sid, full[0..2], &blame, out[0..3]));
     // 438: an output slice one too long
-    try testing.expectError(error.InvalidInput, feldman.newPublicShares(&p, full, &blame, out[0..4]));
-    try testing.expectError(error.InvalidInput, feldman.newPublicShares(&p, full, &blame, out[0..2]));
+    try testing.expectError(error.InvalidInput, feldman.newPublicShares(&p, audit_sid, full, &blame, out[0..4]));
+    try testing.expectError(error.InvalidInput, feldman.newPublicShares(&p, audit_sid, full, &blame, out[0..2]));
 
     // 439: dealers {0, 1}, c_1 = 0 and c_0 = −a0 / (2·λ_0): F'(z) = a0·(1 − z/2), so the
     // new public share of party index 1 (z = 2) is the identity
@@ -474,20 +478,20 @@ test "audit_refresh feldman newPublicShares: slice lengths and an identity new s
         const xs = [_]Fq{ fq(1), fq(2) };
         const l0 = protocol.lagrangeAtZero(0, &xs).?;
         const c0 = o.a0.mul(fq(2).invert()).mul(l0.invert()).neg();
-        var z = Deal.make(&o, .{ c0, Fq.zero, Fq.zero, Fq.zero });
         const pz = o.params(&ds, null);
-        try testing.expectError(error.ZeroShare, feldman.newPublicShares(&pz, z.view(3), &blame, out[0..3]));
+        var z = Deal.make(&o, &pz, .{ c0, Fq.zero, Fq.zero, Fq.zero });
+        try testing.expectError(error.ZeroShare, feldman.newPublicShares(&pz, audit_sid, z.view(3), &blame, out[0..3]));
     }
 }
 
 test "audit_refresh feldman Receiver.finish: wrong lengths leave the receiver ready (ids 446 447)" {
     const o = baseOld();
-    var deal = Deal.make(&o, .{ fq(5), fq(6), fq(7), fq(0) });
-    const full = deal.view(3);
     const dealers = [_]u16{ 1, 2 };
     const p = o.params(&dealers, null);
+    var deal = Deal.make(&o, &p, .{ fq(5), fq(6), fq(7), fq(0) });
+    const full = deal.view(3);
     var rx: feldman.Receiver = undefined;
-    try feldman.Receiver.init(testing.allocator, &p, 2, &rx);
+    try feldman.Receiver.init(testing.allocator, &p, audit_sid, 2, &rx);
     defer rx.deinit();
     var shares: [3]feldman.DealtShare = undefined;
     for (0..3) |i| shares[i] = deal.dealt(&o, i, 2);
@@ -677,9 +681,9 @@ test "audit_refresh refresh.Party: stages and slice lengths are refused without 
     const rx = [2]*const aux_info.Round3{ &aux3[0], &aux3[1] };
     var out_s: CoreKeyShare = undefined;
     var out_a: AuxInfo = undefined;
-    try testing.expectError(error.InvalidInput, p[0].finish(bc[0..1], &un, &rx, &out_s, &out_a));
-    try testing.expectError(error.InvalidInput, p[0].finish(&bc, un[0..1], &rx, &out_s, &out_a));
-    try testing.expectError(error.InvalidInput, p[0].finish(&bc, &un, rx[0..1], &out_s, &out_a));
+    try testing.expectError(error.InvalidInput, p[0].finish(bc[0..1], &un, &rx, random, &out_s, &out_a));
+    try testing.expectError(error.InvalidInput, p[0].finish(&bc, un[0..1], &rx, random, &out_s, &out_a));
+    try testing.expectError(error.InvalidInput, p[0].finish(&bc, &un, rx[0..1], random, &out_s, &out_a));
     try testing.expectEqual(er.Stage.sent, p[0].stage);
     try testing.expect(p[0].failed_part == null);
 }
@@ -810,7 +814,7 @@ test "audit_refresh reshare.Party finish and confirm: lengths, wipes of the aux 
     var dealt: [2][2]feldman.DealtShare = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&dealt));
     const m = [2]ers.Round1{ try x[0].round1(&dealt[0]), try x[1].round1(&dealt[1]) };
-    const dealings = [3]feldman.Dealing{ m[0].dealing.?, m[1].dealing.?, .{ .commitments = &.{} } };
+    const dealings = [3]feldman.Dealing{ m[0].dealing.?, m[1].dealing.?, .{ .session = @splat(0), .commitments = &.{} } };
     const r1 = [2]aux_info.Round1{ m[0].aux.?, m[1].aux.? };
     const ec = [2]aux_info.Echo{ try x[0].echo(&r1), try x[1].echo(&r1) };
     const d = [2]*const aux_info.Round2{ try x[0].round2(&ec), try x[1].round2(&ec) };
@@ -824,15 +828,15 @@ test "audit_refresh reshare.Party finish and confirm: lengths, wipes of the aux 
     defer std.crypto.secureZero(u8, std.mem.asBytes(&mine));
     var recv: [2][2]*const aux_info.Round3 = undefined;
     for (0..2) |j| {
-        mine[j] = .{ dealt[0][j], dealt[1][j], .{ .s = @splat(0) } };
+        mine[j] = .{ dealt[0][j], dealt[1][j], .{ .session = @splat(0), .s = @splat(0) } };
         recv[j] = .{ &aux3[j], &aux3[2 + j] };
     }
 
     // 393 / 394 / 395: one dealing, one dealt share (the committee had three parties),
     // one aux message too few
-    try testing.expectError(error.InvalidInput, x[0].finish(dealings[0..2], &mine[0], &recv[0]));
-    try testing.expectError(error.InvalidInput, x[0].finish(&dealings, mine[0][0..2], &recv[0]));
-    try testing.expectError(error.InvalidInput, x[0].finish(&dealings, &mine[0], recv[0][0..1]));
+    try testing.expectError(error.InvalidInput, x[0].finish(dealings[0..2], &mine[0], &recv[0], prngs[0].random()));
+    try testing.expectError(error.InvalidInput, x[0].finish(&dealings, mine[0][0..2], &recv[0], prngs[0].random()));
+    try testing.expectError(error.InvalidInput, x[0].finish(&dealings, &mine[0], recv[0][0..1], prngs[0].random()));
     try testing.expectEqual(ers.Stage.proved, x[0].stage);
     try testing.expect(x[0].failed_part == null);
     try testing.expect(x[0].new_share == null);
@@ -840,8 +844,8 @@ test "audit_refresh reshare.Party finish and confirm: lengths, wipes of the aux 
     // the party's own dealt share is in the party until it finishes
     const own = dealt[0][0].s;
     try testing.expect(contains(std.mem.asBytes(&x[0]), &own));
-    const c0 = (try x[0].finish(&dealings, &mine[0], &recv[0])).?;
-    const c1 = (try x[1].finish(&dealings, &mine[1], &recv[1])).?;
+    const c0 = (try x[0].finish(&dealings, &mine[0], &recv[0], prngs[0].random())).?;
+    const c1 = (try x[1].finish(&dealings, &mine[1], &recv[1], prngs[1].random())).?;
     try testing.expectEqualSlices(u8, &c0.digest, &c1.digest);
     // (397: see 380 above) 398 / 399: the aux part's primes are wiped as well
     try testing.expect(!contains(std.mem.asBytes(&x[0]), &own));
@@ -858,7 +862,7 @@ test "audit_refresh reshare.Party finish and confirm: lengths, wipes of the aux 
     c = .{ null, c1 };
     try x[0].confirm(&c);
     try testing.expectEqual(ers.Stage.done, x[0].stage);
-    c = .{ c0, .{ .digest = @splat(0) } };
+    c = .{ c0, .{ .digest = @splat(0), .r = @splat(0), .z = @splat(0) } };
     try x[1].confirm(&c);
     try testing.expectEqual(ers.Stage.done, x[1].stage);
     // the outputs are the new committee's: same key, each its own index

@@ -36,6 +36,16 @@
 //! without the blamed dealer. Blame for a bad share is a local accusation — only the
 //! recipient can check it.
 //!
+//! **Session.** Every `Dealing` and `DealtShare` carries `sessionId(sid, params)`, and the
+//! receiver compares it before it looks at anything else. Without it the COMPLETE set of an
+//! earlier run with the same old table, dealers and `t'` would pass every check and put the
+//! new committee on that run's shares. `sid` must be unique per run. The tag stops replays,
+//! not forgeries: it is a hash of public values and authenticates nobody — the transport still
+//! has to. So `WrongSession` is no abort and no accusation: `Receiver.blame` names the SLOTS
+//! that held a foreign message, which anybody able to write to the network can fill with an
+//! honest dealer's old dealing. Drop those messages, wait for the right ones and call `finish`
+//! again; never exclude a dealer on this error alone.
+//!
 //! This layer alone does not renew the Paillier / ring-Pedersen aux info and does not make
 //! the new committee confirm what it got: `reshare.Party` (`reshare.zig`) composes it
 //! with `aux_info` and a confirmation round.
@@ -54,6 +64,7 @@ const keygen = @import("keygen.zig");
 const spof = @import("spof.zig");
 const Secp256k1 = protocol.Secp256k1;
 const Fq = protocol.Fq;
+const Sha256 = std.crypto.hash.sha2.Sha256;
 const Allocator = std.mem.Allocator;
 
 pub const CoreKeyShare = protocol.CoreKeyShare;
@@ -73,6 +84,10 @@ pub const Error = error{
     InvalidKeyShare,
     WrongStage,
     OutOfMemory,
+    /// A dealing or dealt share of another session: another `sid`, or other `Params`. Not an
+    /// abort: the stage stays as it was. `blame` names the slots that held one, NOT a culprit
+    /// (anybody can replay an honest dealer's old message).
+    WrongSession,
     /// A dealing with other than `t'` commitments, a commitment that does not decode, or
     /// `B_i0 ≠ X_i` (blames the dealer).
     InvalidDealing,
@@ -154,21 +169,74 @@ pub const Params = struct {
     }
 };
 
-/// A dealer's broadcast: `B_i0 … B_i,t'−1` (compressed SEC1, 33 zero bytes = the
-/// identity), `B_i0 = X_i`. Borrows the dealer (own) or the caller's buffers (received).
-/// It carries no session id: the transport authenticates the sender AND binds the message
-/// to this resharing (a stale dealing from another run is refused and blames the honest
-/// dealer — a denial of service).
+/// SHA-256 over the parameters of a resharing. Total over any `Params` (lengths are hashed as
+/// u64; nothing is indexed), so it is safe on unvalidated input.
+pub fn paramsDigest(p: *const Params) [32]u8 {
+    var h = Sha256.init(.{});
+    h.update("zig-libs dkg ecdsa_reshare params v2");
+    putU16(&h, p.old_t);
+    putU64(&h, p.old_public_shares.len);
+    for (p.old_public_shares) |*x| h.update(x);
+    h.update(&p.shared_public_key);
+    if (p.chain_code) |*c| {
+        h.update(&.{1});
+        h.update(c);
+    } else h.update(&.{0});
+    putU64(&h, p.dealers.len);
+    for (p.dealers) |d| putU16(&h, d);
+    putU16(&h, p.new_t);
+    putU16(&h, p.new_n);
+    return h.finalResult();
+}
+
+/// What every `Dealing` and `DealtShare` of one run carries: SHA-256 over a label, `sid` (with
+/// its length) and `paramsDigest`. `sid` must be unique per run.
+pub fn sessionId(sid: []const u8, params: *const Params) [32]u8 {
+    var h = Sha256.init(.{});
+    h.update("zig-libs threshold_ecdsa reshare session v1");
+    putU64(&h, sid.len);
+    h.update(sid);
+    h.update(&paramsDigest(params));
+    return h.finalResult();
+}
+
+fn putU64(h: *Sha256, x: u64) void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, x, .big);
+    h.update(&b);
+}
+
+fn putU16(h: *Sha256, x: u16) void {
+    var b: [2]u8 = undefined;
+    std.mem.writeInt(u16, &b, x, .big);
+    h.update(&b);
+}
+
+/// A dealer's broadcast: the session and `B_i0 … B_i,t'−1` (compressed SEC1, 33 zero bytes =
+/// the identity), `B_i0 = X_i`. `commitments` borrows the dealer (own) or the caller's buffers
+/// (received). The transport authenticates the sender; `session` (`sessionId`) keeps another
+/// run's dealing out, it does not say who sent this one.
 pub const Dealing = struct {
+    session: [32]u8,
     commitments: []const [33]u8,
 };
 
-/// A dealt share `s_ij = g_i(I'(j))` (big-endian scalar). SECRET: it needs a confidential,
-/// authenticated channel bound to this resharing (no session id inside, as `Dealing`);
-/// wipe it once delivered.
+/// A dealt share `s_ij = g_i(I'(j))` (big-endian scalar) and the session it belongs to.
+/// SECRET: it needs a confidential, authenticated channel; wipe it once delivered.
 pub const DealtShare = struct {
+    session: [32]u8,
     s: [32]u8,
 };
+
+/// Dealers whose message is of another session. `shares`: the same slots, or empty.
+fn foreign(session: *const [32]u8, dealers: []const u16, dealings: []const Dealing, shares: []const DealtShare) Blame {
+    var b: Blame = 0;
+    for (dealers) |d| {
+        if (!std.mem.eql(u8, &dealings[d].session, session)) b |= protocol.bit(d);
+        if (shares.len != 0 and !std.mem.eql(u8, &shares[d].session, session)) b |= protocol.bit(d);
+    }
+    return b;
+}
 
 /// `failed`: an abort; the secrets are wiped and every further call is `WrongStage`.
 pub const DealerStage = enum { ready, dealt, failed };
@@ -180,6 +248,8 @@ pub const Dealer = struct {
     i: u16,
     new_t: u16,
     new_n: u16,
+    /// `sessionId`: in every message of this dealer.
+    session: [32]u8,
     stage: DealerStage,
     /// g_i's coefficients, `coefs[0] = x_i` (secret; wiped by `deal`).
     coefs: [][32]u8,
@@ -187,15 +257,16 @@ pub const Dealer = struct {
     commitments: [][33]u8,
 
     /// Validates `params` and `share` (which must belong to `params` and be a dealer's),
-    /// and draws the `t' − 1` fresh coefficients from `random` (a CSPRNG). `share` is
+    /// and draws the `t' − 1` fresh coefficients from `random` (a CSPRNG). `sid`: this run's
+    /// id, the same at every party and unique per run. `share` is
     /// copied; the caller still owns it. On error `out` is untouched; do not `deinit` it.
-    pub fn init(allocator: Allocator, share: *const CoreKeyShare, params: *const Params, random: std.Random, out: *Dealer) Error!void {
-        const r = initBody(allocator, share, params, random, out);
+    pub fn init(allocator: Allocator, share: *const CoreKeyShare, params: *const Params, sid: []const u8, random: std.Random, out: *Dealer) Error!void {
+        const r = initBody(allocator, share, params, sid, random, out);
         burn.stack(stack_burn);
         return r;
     }
 
-    noinline fn initBody(allocator: Allocator, share: *const CoreKeyShare, params: *const Params, random: std.Random, out: *Dealer) Error!void {
+    noinline fn initBody(allocator: Allocator, share: *const CoreKeyShare, params: *const Params, sid: []const u8, random: std.Random, out: *Dealer) Error!void {
         try params.validate();
         share.validate() catch return error.InvalidKeyShare;
         if (!params.holds(share) or !params.isDealer(share.i)) return error.InvalidKeyShare;
@@ -211,6 +282,7 @@ pub const Dealer = struct {
             .i = share.i,
             .new_t = params.new_t,
             .new_n = params.new_n,
+            .session = sessionId(sid, params),
             .stage = .ready,
             .coefs = coefs,
             .commitments = commitments,
@@ -226,7 +298,7 @@ pub const Dealer = struct {
 
     /// The broadcast (its slice borrows the dealer); valid from `init` on.
     pub fn dealing(self: *const Dealer) Dealing {
-        return .{ .commitments = self.commitments };
+        return .{ .session = self.session, .commitments = self.commitments };
     }
 
     /// Writes `s_ij` for every new party j into `out[j]` (`new_n` slots; secret: send each
@@ -244,7 +316,7 @@ pub const Dealer = struct {
         for (out, 0..) |*o, j| {
             var v = evalSecret(self.coefs, protocol.scalarFromU64(@as(u64, j) + 1));
             defer std.crypto.secureZero(u8, std.mem.asBytes(&v));
-            o.s = v.toBytes(.big);
+            o.* = .{ .session = self.session, .s = v.toBytes(.big) };
         }
         std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.coefs));
         self.stage = .dealt;
@@ -268,12 +340,16 @@ fn evalSecret(coefs: []const [32]u8, x: Fq) Fq {
 
 /// The new public-share table `X'_0 … X'_{n'−1}` (`out.len == new_n`) from every dealer's
 /// broadcast (`dealings` indexed by old index, `old_n` slots, non-dealer slots ignored).
-/// Checks every dealing (`t'` commitments that decode, `B_i0 = X_i`); on failure returns
-/// `InvalidDealing` with `blame` naming the dealers. Public values: a dealer runs it to
-/// know the table the new committee must confirm. `params` is validated here
+/// Checks every dealing (this session's, `WrongSession`; then `t'` commitments that decode
+/// and `B_i0 = X_i`, `InvalidDealing`), with `blame` naming the slots. Public values: a dealer
+/// runs it to know the table the new committee must confirm. `params` is validated here
 /// (`InvalidInput`).
-pub fn newPublicShares(params: *const Params, dealings: []const Dealing, blame: *Blame, out: [][33]u8) Error!void {
+pub fn newPublicShares(params: *const Params, sid: []const u8, dealings: []const Dealing, blame: *Blame, out: [][33]u8) Error!void {
     try params.validate();
+    if (dealings.len != params.old_public_shares.len) return error.InvalidInput;
+    const b = foreign(&sessionId(sid, params), params.dealers, dealings, &.{});
+    blame.* = b; // cleared too: a retry after `WrongSession` leaves no accusation behind
+    if (b != 0) return error.WrongSession;
     return publicShares(params, dealings, blame, out);
 }
 
@@ -329,6 +405,8 @@ pub const Receiver = struct {
     allocator: Allocator,
     /// The new index.
     j: u16,
+    /// `sessionId`: what every dealing and dealt share must carry.
+    session: [32]u8,
     stage: ReceiverStage,
     old_t: u16,
     new_t: u16,
@@ -340,9 +418,10 @@ pub const Receiver = struct {
     /// Dealers (bit i = old index i) the last failed check blamed.
     blame: Blame,
 
-    /// Validates `params` and copies what the receiver needs. `j < params.new_n`. On error
-    /// `out` is untouched; do not `deinit` it.
-    pub fn init(allocator: Allocator, params: *const Params, j: u16, out: *Receiver) Error!void {
+    /// Validates `params` and copies what the receiver needs. `sid`: this run's id, as the
+    /// dealers were given it. `j < params.new_n`. On error `out` is untouched; do not `deinit`
+    /// it.
+    pub fn init(allocator: Allocator, params: *const Params, sid: []const u8, j: u16, out: *Receiver) Error!void {
         try params.validate();
         if (j >= params.new_n) return error.InvalidInput;
         const shares = try allocator.dupe([33]u8, params.old_public_shares);
@@ -351,6 +430,7 @@ pub const Receiver = struct {
         out.* = .{
             .allocator = allocator,
             .j = j,
+            .session = sessionId(sid, params),
             .stage = .ready,
             .old_t = params.old_t,
             .new_t = params.new_t,
@@ -389,7 +469,9 @@ pub const Receiver = struct {
     /// Checks every dealer's broadcast and share (`dealings`, `shares` indexed by old index,
     /// `old_n` slots, non-dealer slots ignored), and writes the new key share (new index
     /// `j`, threshold `t'`, the same key and chain code) to `out`; the caller `deinit`s it.
-    /// `shares` is secret: the caller wipes it. On error `out` is untouched.
+    /// `shares` is secret: the caller wipes it. On error `out` is untouched. `WrongSession`
+    /// (checked first, nothing else is looked at) keeps the stage: call again with this run's
+    /// messages in the slots `blame` names. Any other error about a message is final.
     pub fn finish(self: *Receiver, dealings: []const Dealing, shares: []const DealtShare, out: *CoreKeyShare) Error!void {
         const r = self.finishBody(dealings, shares, out);
         burn.stack(stack_burn);
@@ -400,6 +482,9 @@ pub const Receiver = struct {
         if (self.stage != .ready) return error.WrongStage;
         const old_n = self.old_public_shares.len;
         if (dealings.len != old_n or shares.len != old_n) return error.InvalidInput;
+        const wrong = foreign(&self.session, self.dealers, dealings, shares);
+        self.blame = wrong; // cleared too: a retry leaves no accusation behind
+        if (wrong != 0) return error.WrongSession;
         const p = self.toParams();
         const public_shares = try self.allocator.alloc([33]u8, self.new_n);
         errdefer self.allocator.free(public_shares);
@@ -464,6 +549,9 @@ fn secretOf(shares: []const CoreKeyShare) ![32]u8 {
 /// The whole Feldman redistribution in lockstep: every dealer deals, every receiver
 /// finishes. `tamper` changes what the dealer of old index `bad` sends to receiver 0.
 const Tamper = enum { none, share, b0, short };
+const test_sid = "reshare_feldman test";
+/// A slot nothing arrived in, or a non-dealer's.
+const no_dealing: Dealing = .{ .session = @splat(0), .commitments = &.{} };
 
 fn runReshare(alloc: Allocator, old: []const CoreKeyShare, params: *const Params, seed: u64, tamper: Tamper, bad: u16, out: []CoreKeyShare) !void {
     const old_n = old.len;
@@ -471,12 +559,12 @@ fn runReshare(alloc: Allocator, old: []const CoreKeyShare, params: *const Params
     var dealers: [max_parties]Dealer = undefined;
     var dealt: usize = 0;
     defer for (dealers[0..dealt]) |*d| d.deinit();
-    var dealings: [max_parties]Dealing = @splat(.{ .commitments = &.{} });
+    var dealings: [max_parties]Dealing = @splat(no_dealing);
     // shares[from][to]
     var shares: [max_parties][max_parties]DealtShare = undefined;
     defer std.crypto.secureZero(u8, std.mem.asBytes(&shares));
     for (params.dealers) |d| {
-        try Dealer.init(alloc, &old[d], params, prng.random(), &dealers[dealt]);
+        try Dealer.init(alloc, &old[d], params, test_sid, prng.random(), &dealers[dealt]);
         dealt += 1;
         dealings[d] = try dealers[dealt - 1].deal(shares[d][0..params.new_n]);
     }
@@ -485,7 +573,7 @@ fn runReshare(alloc: Allocator, old: []const CoreKeyShare, params: *const Params
     errdefer for (out[0..done]) |*s| s.deinit();
     for (0..params.new_n) |j| {
         var rx: Receiver = undefined;
-        try Receiver.init(alloc, params, @intCast(j), &rx);
+        try Receiver.init(alloc, params, test_sid, @intCast(j), &rx);
         defer rx.deinit();
         var mine: [max_parties]DealtShare = undefined;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&mine));
@@ -497,7 +585,7 @@ fn runReshare(alloc: Allocator, old: []const CoreKeyShare, params: *const Params
             .b0 => {
                 @memcpy(bent[0..params.new_t], view[bad].commitments);
                 bent[0] = params.old_public_shares[(bad + 1) % old_n];
-                view[bad] = .{ .commitments = bent[0..params.new_t] };
+                view[bad].commitments = bent[0..params.new_t];
             },
             .short => view[bad].commitments.len -= 1,
         };
@@ -613,38 +701,126 @@ test "reshare: refusals before any work" {
         paramsOf(&old, &.{ 0, 1 }, 4, 3), // t' > n'
         paramsOf(&old, &.{ 0, 1 }, 2, 65), // n' > max_parties
     }) |bad| {
-        try testing.expectError(error.InvalidInput, Dealer.init(alloc, &old[0], &bad, prng.random(), &d));
-        try testing.expectError(error.InvalidInput, Receiver.init(alloc, &bad, 0, &r));
+        try testing.expectError(error.InvalidInput, Dealer.init(alloc, &old[0], &bad, test_sid, prng.random(), &d));
+        try testing.expectError(error.InvalidInput, Receiver.init(alloc, &bad, test_sid, 0, &r));
     }
     var bad_table = ok;
     var table: [3][33]u8 = old[0].public_shares[0..3].*;
     table[2] = old[0].public_shares[1];
     bad_table.old_public_shares = &table;
-    try testing.expectError(error.InvalidInput, Receiver.init(alloc, &bad_table, 0, &r));
+    try testing.expectError(error.InvalidInput, Receiver.init(alloc, &bad_table, test_sid, 0, &r));
     var bad_key = ok;
     bad_key.shared_public_key = old[0].public_shares[0];
-    try testing.expectError(error.InvalidInput, Receiver.init(alloc, &bad_key, 0, &r));
-    try testing.expectError(error.InvalidInput, Receiver.init(alloc, &ok, 3, &r));
+    try testing.expectError(error.InvalidInput, Receiver.init(alloc, &bad_key, test_sid, 0, &r));
+    try testing.expectError(error.InvalidInput, Receiver.init(alloc, &ok, test_sid, 3, &r));
     // the dealer's share: not a dealer, another key, no chain code, a broken share
-    try testing.expectError(error.InvalidKeyShare, Dealer.init(alloc, &old[2], &ok, prng.random(), &d));
-    try testing.expectError(error.InvalidKeyShare, Dealer.init(alloc, &other[0], &ok, prng.random(), &d));
+    try testing.expectError(error.InvalidKeyShare, Dealer.init(alloc, &old[2], &ok, test_sid, prng.random(), &d));
+    try testing.expectError(error.InvalidKeyShare, Dealer.init(alloc, &other[0], &ok, test_sid, prng.random(), &d));
     var no_cc = ok;
     no_cc.chain_code = null;
-    try testing.expectError(error.InvalidKeyShare, Dealer.init(alloc, &old[0], &no_cc, prng.random(), &d));
+    try testing.expectError(error.InvalidKeyShare, Dealer.init(alloc, &old[0], &no_cc, test_sid, prng.random(), &d));
     var broken = old[0];
     broken.x[31] ^= 1;
-    try testing.expectError(error.InvalidKeyShare, Dealer.init(alloc, &broken, &ok, prng.random(), &d));
+    try testing.expectError(error.InvalidKeyShare, Dealer.init(alloc, &broken, &ok, test_sid, prng.random(), &d));
     // stages and lengths
-    try Dealer.init(alloc, &old[0], &ok, prng.random(), &d);
+    try Dealer.init(alloc, &old[0], &ok, test_sid, prng.random(), &d);
     defer d.deinit();
     var out: [3]DealtShare = undefined;
     try testing.expectError(error.InvalidInput, d.deal(out[0..2]));
     _ = try d.deal(&out);
     try testing.expect(std.mem.allEqual(u8, std.mem.sliceAsBytes(d.coefs), 0));
     try testing.expectError(error.WrongStage, d.deal(&out));
-    try Receiver.init(alloc, &ok, 0, &r);
+    try Receiver.init(alloc, &ok, test_sid, 0, &r);
     defer r.deinit();
     var ks: CoreKeyShare = undefined;
     try testing.expectError(error.InvalidInput, r.finish(&.{}, &.{}, &ks));
     try testing.expectEqual(ReceiverStage.ready, r.stage);
+}
+
+test "reshare: a complete replayed set is WrongSession, keeps the stage, and the right set still lands" {
+    const alloc = testing.allocator;
+    var old: [3]CoreKeyShare = undefined;
+    try dealCore(alloc, 3, 2, 0x5e5_0030, &old);
+    defer for (&old) |*s| s.deinit();
+    const p = paramsOf(&old, &.{ 0, 2 }, 2, 3);
+    var prng = std.Random.DefaultPrng.init(0x5e5_0031);
+    // two runs that differ in `sid` only; run[0] is the earlier one
+    const sids = [2][]const u8{ "run A", "run B" };
+    var dealers: [2][2]Dealer = undefined;
+    var dealings: [2][3]Dealing = @splat(@splat(no_dealing));
+    var shares: [2][3][3]DealtShare = undefined;
+    var made: usize = 0;
+    defer for (0..made) |k| dealers[k / 2][k % 2].deinit();
+    for (sids, 0..) |sid, run| for (p.dealers, 0..) |d, k| {
+        try Dealer.init(alloc, &old[d], &p, sid, prng.random(), &dealers[run][k]);
+        made += 1;
+        dealings[run][d] = try dealers[run][k].deal(&shares[run][d]);
+    };
+    const j = 1;
+    var mine: [2][3]DealtShare = undefined;
+    for (0..2) |run| for (0..3) |i| {
+        mine[run][i] = if (i == 1) .{ .session = @splat(0), .s = @splat(0) } else shares[run][i][j];
+    };
+    // the earlier run's set is valid in itself: only the session tells it apart
+    {
+        var rx: Receiver = undefined;
+        try Receiver.init(alloc, &p, sids[0], j, &rx);
+        defer rx.deinit();
+        var s: CoreKeyShare = undefined;
+        try rx.finish(&dealings[0], &mine[0], &s);
+        s.deinit();
+    }
+    var rx: Receiver = undefined;
+    try Receiver.init(alloc, &p, sids[1], j, &rx);
+    defer rx.deinit();
+    var s: CoreKeyShare = undefined;
+    try testing.expectError(error.WrongSession, rx.finish(&dealings[0], &mine[0], &s));
+    try testing.expectEqual(protocol.bit(0) | protocol.bit(2), rx.blame);
+    try testing.expectEqual(ReceiverStage.ready, rx.stage);
+    // one stale message among fresh ones, a dealing or a share: its slot alone
+    var mixed = dealings[1];
+    mixed[2] = dealings[0][2];
+    try testing.expectError(error.WrongSession, rx.finish(&mixed, &mine[1], &s));
+    try testing.expectEqual(protocol.bit(2), rx.blame);
+    var mixed_shares = mine[1];
+    mixed_shares[0] = mine[0][0];
+    try testing.expectError(error.WrongSession, rx.finish(&dealings[1], &mixed_shares, &s));
+    try testing.expectEqual(protocol.bit(0), rx.blame);
+    // a dealer that only follows the broadcasts
+    var blame: Blame = 0;
+    var table: [3][33]u8 = undefined;
+    try testing.expectError(error.WrongSession, newPublicShares(&p, sids[1], &dealings[0], &blame, &table));
+    try testing.expectEqual(protocol.bit(0) | protocol.bit(2), blame);
+    try newPublicShares(&p, sids[1], &dealings[1], &blame, &table);
+    try testing.expectEqual(@as(Blame, 0), blame);
+
+    try rx.finish(&dealings[1], &mine[1], &s);
+    try testing.expectEqual(@as(Blame, 0), rx.blame);
+    defer s.deinit();
+    for (&table, s.public_shares) |*a, *b| try testing.expectEqualSlices(u8, a, b);
+}
+
+test "reshare: the session binds the sid, its length and every parameter" {
+    const alloc = testing.allocator;
+    var old: [3]CoreKeyShare = undefined;
+    try dealCore(alloc, 3, 2, 0x5e5_0040, &old);
+    defer for (&old) |*s| s.deinit();
+    const p = paramsOf(&old, &.{ 0, 1 }, 2, 3);
+    const base = sessionId("sid", &p);
+    // the documented preimage
+    var h = Sha256.init(.{});
+    h.update("zig-libs threshold_ecdsa reshare session v1");
+    h.update(&.{ 0, 0, 0, 0, 0, 0, 0, 3 });
+    h.update("sid");
+    h.update(&paramsDigest(&p));
+    try testing.expectEqualSlices(u8, &h.finalResult(), &base);
+    try testing.expect(!std.mem.eql(u8, &base, &sessionId("sie", &p)));
+    var q = p;
+    q.new_t = 3;
+    try testing.expect(!std.mem.eql(u8, &base, &sessionId("sid", &q)));
+    q = paramsOf(&old, &.{ 0, 2 }, 2, 3);
+    try testing.expect(!std.mem.eql(u8, &base, &sessionId("sid", &q)));
+    q = p;
+    q.chain_code = null;
+    try testing.expect(!std.mem.eql(u8, &base, &sessionId("sid", &q)));
 }

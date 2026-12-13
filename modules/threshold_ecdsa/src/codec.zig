@@ -32,7 +32,11 @@
 //! `aux_info.Primes` — go only through `encodeSecret` / `decodeSecret`; `encode` refuses
 //! them at compile time. Their public parts have their own kinds: `KeyInfo` and
 //! `PublicAuxInfo`. `keygen.Round2Uni` (σ_ij) is a message and goes through `encode`, but it
-//! is a secret share: send it only over a private channel and wipe the bytes.
+//! is a secret share: send it only over a private channel and wipe the bytes. So is
+//! `reshare.DealtShare` (s_ij).
+//!
+//! The three kinds from 0x51 on are messages of our own key-maintenance protocols (the
+//! crates have none of them); their fields are listed at `maintenance` below.
 //!
 //! Byte-level pieces are std (`std.mem.readInt`/`writeInt`); no sibling module has a
 //! fixed-width bignum codec (`keycodec` is DER/PEM key files, `cbor`/`protobuf` are
@@ -45,6 +49,8 @@ const protocol = @import("protocol.zig");
 const aux_info = @import("aux_info.zig");
 const keygen = @import("keygen.zig");
 const signing = @import("signing.zig");
+const confirmation = @import("confirmation.zig");
+const feldman = @import("reshare_feldman.zig");
 const schema = @import("schema.zig");
 const burn = @import("burn.zig");
 const Int = num.Int;
@@ -75,6 +81,10 @@ pub const Kind = enum(u8) {
     core_key_share_secret = 0x41,
     aux_info_secret = 0x42,
     primes_secret = 0x43,
+    /// `refresh.Confirmation` = `reshare.Confirmation`.
+    confirmation = 0x51,
+    reshare_dealing = 0x52,
+    reshare_dealt_share = 0x53,
 };
 
 /// The public part of a `CoreKeyShare` (the crate's `KeyInfo`): what every party of the
@@ -221,6 +231,9 @@ pub const max_public_aux_info = hdr + 2 + mp * res + 2 + mp * 3 * res;
 pub const max_core_key_share_secret = hdr + 2 + max_key_info - hdr + sc;
 pub const max_aux_info_secret = max_public_aux_info + 2 * schema.prime.encodedLen();
 pub const max_primes_secret = hdr + 4 * schema.prime.encodedLen();
+pub const max_confirmation = hdr + 32 + pt + sc;
+pub const max_reshare_dealing = hdr + 32 + 2 + mp * pt;
+pub const max_reshare_dealt_share = hdr + 32 + sc;
 
 fn kindOf(comptime T: type) Kind {
     return switch (T) {
@@ -245,6 +258,9 @@ fn kindOf(comptime T: type) Kind {
         protocol.CoreKeyShare => .core_key_share_secret,
         protocol.AuxInfo => .aux_info_secret,
         aux_info.Primes => .primes_secret,
+        confirmation.Confirmation => .confirmation,
+        feldman.Dealing => .reshare_dealing,
+        feldman.DealtShare => .reshare_dealt_share,
         else => @compileError("cggmp24 codec: no encoding for " ++ @typeName(T)),
     };
 }
@@ -273,6 +289,9 @@ pub fn maxLen(comptime T: type) usize {
         .core_key_share_secret => max_core_key_share_secret,
         .aux_info_secret => max_aux_info_secret,
         .primes_secret => max_primes_secret,
+        .confirmation => max_confirmation,
+        .reshare_dealing => max_reshare_dealing,
+        .reshare_dealt_share => max_reshare_dealt_share,
     };
 }
 
@@ -309,8 +328,32 @@ fn walk(v: anytype, comptime T: type, x: *T) !void {
     switch (T) {
         KeyInfo => try schema.keyInfo(v, x),
         PublicAuxInfo => try schema.auxPublic(v, x),
+        confirmation.Confirmation, feldman.Dealing, feldman.DealtShare => try maintenance(v, T, x),
         // the binary option octet carries the chain code's presence in every keygen shape
         else => try schema.visit(v, T, x, .off),
+    }
+}
+
+/// The layouts of our own messages (not in `schema.zig`, which is the crate's).
+fn maintenance(v: anytype, comptime T: type, x: *T) !void {
+    switch (T) {
+        confirmation.Confirmation => {
+            try v.bytes32(&x.digest, .hex, "digest");
+            try v.point(&x.r, .{ .nonzero = true }, "r");
+            try v.scalar(&x.z, .{}, "z");
+        },
+        feldman.Dealing => {
+            try v.bytes32(&x.session, .hex, "session");
+            // any point: whether B_0 = X_i and how many there must be is `Receiver.finish`'s check
+            const c = try v.list([33]u8, &x.commitments, "commitments", 2, mp, pt);
+            for (c) |*p| try v.point(p, .{}, null);
+            try v.endList();
+        },
+        feldman.DealtShare => {
+            try v.bytes32(&x.session, .hex, "session");
+            try v.scalar(&x.s, .{}, "s");
+        },
+        else => comptime unreachable,
     }
 }
 
@@ -398,9 +441,9 @@ fn encodeAny(comptime T: type, value: *const T, out: []u8) EncodeError![]u8 {
 }
 
 /// Decodes `bytes` as a `T` into `out` (`T` a message, `PresignaturePublicData`, `KeyInfo`
-/// or `PublicAuxInfo`). Slices (`Round2Broad.f`, the public data's commitments, the key
+/// or `PublicAuxInfo`). Slices (`Round2Broad.f`, a `Dealing`'s commitments, the public data's commitments, the key
 /// info's shares, the aux info's lists) are allocated with `allocator`: `deinit` the
-/// types that have it; free `Round2Broad.f` with `allocator`. `KeyInfo`, `PublicAuxInfo`
+/// types that have it; free `Round2Broad.f` and `Dealing.commitments` with `allocator`. `KeyInfo`, `PublicAuxInfo`
 /// and `PresignaturePublicData` are then validated (`KeyInfo.validate`,
 /// `PublicAuxInfo.validate`, `validatePresignaturePublicData`; `error.InvalidValue`).
 /// Messages are not: their proofs and the values a peer's modulus bounds are the

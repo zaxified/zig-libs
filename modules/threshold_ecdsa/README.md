@@ -16,7 +16,7 @@ Not independently audited.
 | `spof` — trusted dealer (key import), `reconstructSecretKey` (key export) | byte-exact against the crate's `spof` feature; a **single point of failure** by design |
 | `presignature_store`, `codec`, `interop`, `sim` | persistence, this module's binary wire format, the crate's serde JSON, an in-process driver |
 | `refresh.shares` — threshold share refresh | byte-exact against `cggmp24-key-refresh` 0.7.0-alpha.4 at a pinned commit; **upstream work in progress** ("Do not use it in production") |
-| `refresh.Party` — new shares **and** new aux info, same committee | **our own composition** of `refresh.shares` and `aux_info` (fresh primes), refusing reused moduli |
+| `refresh.Party` — new shares **and** new aux info, same committee | **our own composition** of `refresh.shares` and `aux_info` (fresh primes), refusing reused moduli, with a confirmation round |
 | `reshare.feldman.Dealer` / `Receiver` — `(t, n)` → `(t', n')` | **our own composition**: Desmedt–Jajodia redistribution with Feldman commitments |
 | `reshare.Party` — resharing with aux info and a confirmation round | **our own composition**, shaped like tss-lib's resharing |
 
@@ -102,27 +102,41 @@ const decommit = try p.round2(echoes_from_all);       // broadcast
 try p.round3(decommits_from_all, random, &proofs, &unis, &aux_msgs); // proofs: broadcast; unis, aux_msgs: p2p
 var new_share: tecdsa.CoreKeyShare = undefined;
 var new_aux: tecdsa.AuxInfo = undefined;
-_ = try p.finish(proofs_from_all, unis_to_me, aux_msgs_to_me, &new_share, &new_aux);
+const mine = try p.finish(proofs_from_all, unis_to_me, aux_msgs_to_me, random, &new_share, &new_aux);
 // on error: p.failed_part, p.blame name the part and the parties; keep the old share
+
+// 1. write new_share, new_aux and `mine` to durable storage, BESIDE the old share
+// 2. only then broadcast `mine`
+// 3. until this succeeds neither erase the old share nor sign with the new one
+try p.confirm(confirmations_from_all); // []const ?Confirmation, null = not arrived
+// 4. .done: erase the old share; keep the confirmations for whoever asks for them
 ```
 
-While it runs nothing else may use the key; afterwards erase the old share and aux info, and
-treat presignatures of the old shares as void — with `presignature_store`, bind presignatures
-to `keyEpoch(new_share)`. `refresh.shares.Party` is the share part alone (no new aux info).
+`ConfirmationMissing` and `ConfirmationMismatch` are not aborts: call `confirm` again with a fuller
+set. A confirmation proves that its sender holds its new share, so a copy passed on by any other
+party is as good. After a restart `refresh.checkConfirmations` gives the same verdict from the
+persisted records. Until `.done` both shares exist, so set a deadline; when it passes, forward
+confirmations, or repeat the refresh once every party has said that it is not `.done` (SPEC § "Full
+refresh").
+
+While it runs nothing else may use the key; afterwards treat presignatures of the old shares as
+void — with `presignature_store`, bind presignatures to `keyEpoch(new_share)`.
+`refresh.shares.Party` is the share part alone (no new aux info, no confirmation).
 
 ## Resharing
 
 `reshare.Party` runs every process of a resharing: an old dealer, a new party, or both.
 `init(allocator, &params, sid, old_share_or_null, seat_or_null, random, &x)`, then `round1`
 (dealers deal: a broadcast `Dealing` and one confidential `DealtShare` per new party), the new
-committee's aux rounds (`echo`, `round2`, `round3`), `finish` (new parties broadcast a
-`Confirmation`), `confirm` (every process) and `takeKeyShare` (new parties). Old parties erase
-their shares only when `confirm` reaches `.done` (all `n'` confirmations equal); a confirmation
-not yet arrived is `ConfirmationMissing` — call `confirm` again, never treat a timeout as final.
-One that differs is `ConfirmationMismatch`: a new party keeps its share, asks the others, and
-calls `confirm` again if one of them is `.done` (a malicious member can send you a wrong one alone).
-`Dealing` / `DealtShare` carry no session id: the transport authenticates senders and binds
-messages to the session. While it runs nothing else may use the key; afterwards bind
+committee's aux rounds (`echo`, `round2`, `round3`), `finish` (new parties get a `Confirmation`),
+`confirm` (every process) and `takeKeyShare` (new parties). A new party writes `x.held()` and its
+confirmation to durable storage before it sends the confirmation. Old parties erase their shares
+only when `confirm` reaches `.done` (all `n'` confirmations verify). `ConfirmationMissing` and
+`ConfirmationMismatch` wipe nothing: ask the others for their copy and call `confirm` again (a
+malicious member can send a bent one to you alone). Never treat a timeout as final.
+`Dealing` / `DealtShare` carry a digest of `sid` and the parameters: one of another run is
+`WrongSession`, which names the slot, not a culprit (anyone can replay an old dealing), and can be
+retried. `sid` must be unique per run. While it runs nothing else may use the key; afterwards bind
 presignatures to `presignature_store.keyEpoch(new_share)`. Wipe your `Primes` after `init`.
 `reshare.feldman.Dealer` / `Receiver` are the share layer alone.
 
