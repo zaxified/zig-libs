@@ -1,0 +1,620 @@
+// SPDX-License-Identifier: MIT
+
+//! Deterministic fuzz driver for matrix-crypto: `MATRIX_CRYPTO_FUZZ=<runs>[,
+//! <first seed>]` (testkit's driver; `_ONLY` selects a harness).
+//!
+//! Both start from a machine that is in the middle of something: it waits for a
+//! room key and for secrets, or it is in some step of a verification.
+//!
+//!   - `matrix-crypto-input`: what a server and other devices send, damaged at
+//!     random: to-device events, the JSON inside Olm messages (room keys,
+//!     forwarded keys, secrets, verification messages), room events, answers to
+//!     our requests, between steps of our user. No call may fail that has no
+//!     reason to, no key may be there that nobody signed, nothing may be verified
+//!     without the genuine `mac`, and the machine must open again from its store.
+//!   - `matrix-crypto-store`: damaged records in the store: `CorruptStore` or
+//!     another answer, never a crash.
+
+const std = @import("std");
+const testkit = @import("testkit");
+const matrix_json = @import("matrix-json");
+const gossip_test = @import("gossip_test.zig");
+const harness = @import("harness.zig");
+const json = @import("json.zig");
+const machine = @import("machine.zig");
+const request = @import("request.zig");
+const store = @import("store.zig");
+const verification_test = @import("verification_test.zig");
+
+const driver = testkit.fuzz.driver;
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Fake = harness.Fake;
+const Pair = verification_test.Pair;
+const alice = harness.alice;
+const bob = "@bob:example.org";
+const room = "!room:example.org";
+const t0 = harness.t0;
+
+const Sealed = struct { from: *const Fake, event_type: []const u8, content: Value };
+
+/// A machine at rest, and what may come next.
+const Start = struct {
+    memory: store.MemoryStore,
+    server: *const harness.Server,
+    /// To-device events.
+    events: []const Value = &.{},
+    /// To-device events still to be encrypted.
+    sealed: []const Sealed = &.{},
+    rooms: []const Value = &.{},
+    /// The genuine `mac` was read, or will be taken as read.
+    vouched: bool = false,
+};
+
+const Template = struct {
+    asking: gossip_test.Asking,
+    pairs: [4]Pair,
+    pairs_made: usize = 0,
+    starts: std.ArrayList(Start) = .empty,
+
+    fn init(t: *Template) !void {
+        t.* = .{ .asking = undefined, .pairs = undefined };
+        try t.asking.init();
+        errdefer t.deinit();
+        try t.waiting();
+        for ([_][2][]const u8{ .{ bob, "BOBDEVICE" }, .{ alice.user, "SECOND" } }) |other| for ([_]u1{ 0, 1 }) |asker| {
+            const p = &t.pairs[t.pairs_made];
+            try p.init(other[0], other[1], if (std.mem.eql(u8, other[0], bob)) .private else .public);
+            t.pairs_made += 1;
+            p.asker = asker;
+            try t.verifying(p);
+        };
+    }
+
+    fn deinit(t: *Template) void {
+        for (t.starts.items) |*s| s.memory.deinit();
+        t.starts.deinit(testing.allocator);
+        for (t.pairs[0..t.pairs_made]) |*p| p.deinit();
+        t.asking.w.deinit();
+        t.* = undefined;
+    }
+
+    /// Asked for the key of a message of bob's and for all secrets; has the key
+    /// of another of his devices.
+    fn waiting(t: *Template) !void {
+        const p = &t.asking;
+        const w = &p.w;
+        const a = w.a();
+        const io = w.fixed.io();
+        try p.other.f.send("m.room_key", try p.other.key());
+        _ = try w.receive(t0);
+        const rooms = try a.dupe(Value, &.{
+            try p.b.event("$0", try p.b.text(room, "genuine")),
+            try p.other.event("$1", try p.other.text(room, "genuine")),
+            try p.other.event("$2", try p.other.text(room, "genuine")),
+        });
+        _ = try w.m.decrypt(a, room, rooms[1], .{});
+        try w.m.requestRoomKey(io, room, rooms[0], false);
+        try w.m.requestMissingSecrets(io, false);
+        try w.pumpAll();
+        var sealed: std.ArrayList(Sealed) = .empty;
+        const asked = try w.server.take(alice.user, "SECOND");
+        const answers = [_][]const u8{
+            "",
+            try json.base64(a, 32, &@as([32]u8, @splat(50))),
+            try json.base64(a, 32, &@as([32]u8, @splat(51))),
+            try json.base64(a, 32, &@as([32]u8, @splat(52))),
+            gossip_test.backup_key,
+        };
+        for (asked, answers) |e, secret| if (secret.len != 0) try sealed.append(a, .{
+            .from = &p.second,
+            .event_type = "m.secret.send",
+            .content = try json.build(a, .{ .request_id = json.string(json.get(e, "content").?, "request_id").?, .secret = secret }),
+        });
+        try sealed.appendSlice(a, &.{
+            .{ .from = &p.second, .event_type = "m.forwarded_room_key", .content = try gossip_test.forwardedKey(&p.b) },
+            .{ .from = &p.b.f, .event_type = "m.room_key", .content = try p.b.key() },
+            .{ .from = &p.b.f, .event_type = "m.dummy", .content = json.emptyObject() },
+            .{ .from = &p.second, .event_type = "m.key.verification.request", .content = try json.build(a, .{
+                .from_device = "SECOND",
+                .methods = try json.strings(a, &.{"m.sas.v1"}),
+                .timestamp = t0,
+                .transaction_id = "encrypted",
+            }) },
+        });
+        var events: std.ArrayList(Value) = .empty;
+        for (sealed.items) |s| {
+            var from = s.from.*;
+            try events.append(a, try from.seal(try json.text(a, try from.payload(s.event_type, s.content))));
+        }
+        const session = json.get(rooms[1], "content").?;
+        try events.appendSlice(a, &.{
+            try gossip_test.request(a, "SECOND", "r1", .{ .secret = "m.cross_signing.master" }),
+            try gossip_test.request(a, "SECOND", "r2", .{ .room_key = .{ .room = room, .session_id = json.string(session, "session_id").? } }),
+            try json.build(a, .{ .type = "m.room_key.withheld", .sender = bob, .content = .{
+                .algorithm = "m.megolm.v1.aes-sha2",
+                .room_id = room,
+                .session_id = json.string(json.get(rooms[0], "content").?, "session_id").?,
+                .sender_key = try json.base64(a, 32, &p.b.f.account.curve25519Key()),
+                .code = "m.unverified",
+            } }),
+        });
+        try t.starts.append(testing.allocator, .{
+            .memory = try copy(testing.allocator, &w.memory),
+            .server = &w.server,
+            .events = events.items,
+            .sealed = sealed.items,
+            .rooms = rooms,
+        });
+    }
+
+    /// One start after every step of a whole verification.
+    fn verifying(t: *Template, p: *Pair) !void {
+        const a = p.w.a();
+        const role: u1 = p.asker; // alice's
+        const first = t.starts.items.len;
+        var events: std.ArrayList(Value) = .empty;
+        for (0..Pair.last_step + 1) |n| {
+            try p.step(n);
+            if (Pair.actor(n) != role) {
+                const inbox = p.w.server.inboxes.getPtr(alice.user ++ " " ++ alice.device) orelse continue;
+                try events.appendSlice(a, inbox.items);
+            }
+            const r = if (n == 0 and role == 1) null else try p.stored(role);
+            try t.starts.append(testing.allocator, .{
+                .memory = try copy(testing.allocator, &p.w.memory),
+                .server = &p.w.server,
+                .vouched = if (r) |x| x.vouched != null or x.stage == .done else false,
+            });
+        }
+        for (t.starts.items[first..]) |*s| s.events = events.items;
+    }
+};
+
+fn copy(gpa: Allocator, from: *const store.MemoryStore) !store.MemoryStore {
+    var out: store.MemoryStore = .init(gpa);
+    errdefer out.deinit();
+    for (&out.tables, &from.tables) |*to, *t| {
+        try to.ensureTotalCapacityPrecise(gpa, t.items.len);
+        for (t.items) |e| {
+            const key = try gpa.dupe(u8, e.key);
+            errdefer gpa.free(key);
+            to.appendAssumeCapacity(.{ .key = key, .value = try gpa.dupe(u8, e.value) });
+        }
+    }
+    return out;
+}
+
+/// Made by the first run of a test and freed by the test.
+var template: ?*Template = null;
+
+fn starts() ![]const Start {
+    if (template == null) {
+        const t = try testing.allocator.create(Template);
+        errdefer testing.allocator.destroy(t);
+        try t.init();
+        template = t;
+    }
+    return template.?.starts.items;
+}
+
+fn dropTemplate() void {
+    const t = template orelse return;
+    t.deinit();
+    testing.allocator.destroy(t);
+    template = null;
+}
+
+/// Names that mean something in these conversations, to put in wrong places.
+const words = [_][]const u8{
+    alice.user,          alice.device,             bob,                      "BOBDEVICE",        "SECOND",         "OTHERDEVICE",
+    room,                "m.megolm.v1.aes-sha2",   "m.sas.v1",               "m.secret.send",    "m.room_key",     "m.forwarded_room_key",
+    "signed_curve25519", "m.megolm_backup.v1",     "m.cross_signing.master", "m.room.encrypted", "*",              "",
+    "m.user",            "m.key.verification.mac", "emoji",                  "encrypted",        "ed25519:SECOND", "\u{0}\u{ffff}/%",
+};
+
+/// Change one place somewhere in `v`.
+fn damage(src: anytype, a: Allocator, v: *Value) Allocator.Error!void {
+    var at = v;
+    while (true) switch (at.*) {
+        .object => |*o| {
+            if (o.count() == 0 or src.index(16) == 0) break;
+            const i = src.index(o.count());
+            switch (src.valueRangeAtMost(u8, 0, 15)) {
+                0 => {
+                    o.orderedRemoveAt(i);
+                    return;
+                },
+                1 => {
+                    const value = o.values()[i];
+                    return o.put(a, words[src.index(words.len)], value);
+                },
+                else => at = &o.values()[i],
+            }
+        },
+        .array => |*l| {
+            if (l.items.len == 0 or src.index(16) == 0) break;
+            const i = src.index(l.items.len);
+            if (src.index(16) == 0) return l.append(l.items[i]);
+            at = &l.items[i];
+        },
+        else => break,
+    };
+    if (at.* == .string and src.index(4) != 0) {
+        const old = at.string;
+        const text = try a.alloc(u8, old.len + 1);
+        @memcpy(text[0..old.len], old);
+        text[old.len] = 'A';
+        at.* = .{ .string = switch (src.valueRangeAtMost(u8, 0, 3)) {
+            0 => text[0..src.index(old.len + 1)],
+            1 => text,
+            else => blk: {
+                text[src.index(text.len)] = "ABab01+/= -_$@!:.\"\\{"[src.index(20)];
+                break :blk text[0..old.len];
+            },
+        } };
+        return;
+    }
+    at.* = switch (src.valueRangeAtMost(u8, 0, 7)) {
+        0 => .null,
+        1 => .{ .bool = true },
+        2 => .{ .integer = src.value(i64) },
+        3 => .{ .integer = src.valueRangeAtMost(i64, -2, 70_000) },
+        4 => .{ .float = 1.5 },
+        5 => .{ .array = .init(a) },
+        6 => json.emptyObject(),
+        else => .{ .string = words[src.index(words.len)] },
+    };
+}
+
+/// A copy of `v`, damaged up to three times, as it is in every third run.
+fn perhaps(src: anytype, a: Allocator, v: Value) !Value {
+    var out = try json.clone(a, v);
+    for (0..src.index(4)) |_| try damage(src, a, &out);
+    return out;
+}
+
+const Run = struct {
+    m: machine.Machine,
+    memory: store.MemoryStore,
+    fixed: harness.FixedIo,
+    now_ms: i64 = t0,
+    a: Allocator,
+    start: *const Start,
+    vouched: bool,
+    /// What is being delivered holds another secret than the genuine one.
+    wrong_secret: bool = false,
+
+    fn deliver(r: *Run, event: Value) !void {
+        for ((try r.m.receiveSync(r.a, r.fixed.io(), r.now_ms, .{ .to_device = &.{event}, .next_batch = "n" })).to_device) |e| switch (e) {
+            .ignored => |i| switch (i.why) {
+                inline else => |why| driver.hit("ignored " ++ @tagName(why)),
+            },
+            .verification => |v| switch (v.state) {
+                inline else => |_, tag| driver.hit("verification " ++ @tagName(tag)),
+            },
+            .room_key => |k| if (k.source == .sender) driver.hit("room_key") else driver.hit("forwarded_room_key"),
+            .secret => |got| {
+                driver.hit("secret");
+                // Nothing tells what the key of the backup should be.
+                if (!std.mem.eql(u8, got, "m.megolm_backup.v1")) try testing.expect(!r.wrong_secret);
+            },
+            inline else => |_, tag| driver.hit(@tagName(tag)),
+        };
+    }
+
+    fn plain(r: *Run, src: anytype) !void {
+        const genuine = r.start.events[src.index(r.start.events.len)];
+        const event = try perhaps(src, r.a, genuine);
+        if (json.string(genuine, "type")) |t| if (std.mem.eql(u8, t, "m.key.verification.mac")) {
+            r.vouched = r.vouched or same(r.a, genuine, event, "mac") and same(r.a, genuine, event, "keys");
+        };
+        return r.deliver(event);
+    }
+
+    /// Damage inside the encryption: only a device that is part of the
+    /// conversation can do that.
+    fn sealed(r: *Run, src: anytype) !void {
+        if (r.start.sealed.len == 0) return r.plain(src);
+        const s = r.start.sealed[src.index(r.start.sealed.len)];
+        var from = s.from.*;
+        var server = r.start.server.*;
+        server.arena = r.a;
+        from.s = &server;
+        const content = try perhaps(src, r.a, s.content);
+        const payload = try perhaps(src, r.a, try from.payload(s.event_type, content));
+        if (json.string(s.content, "secret")) |secret| {
+            const given = json.string(json.get(payload, "content") orelse .null, "secret") orelse "";
+            r.wrong_secret = !std.mem.eql(u8, secret, given);
+        }
+        defer r.wrong_secret = false;
+        return r.deliver(try from.seal(try json.text(r.a, payload)));
+    }
+
+    fn roomEvent(r: *Run, src: anytype) !void {
+        if (r.start.rooms.len == 0) return r.user(src);
+        const event = try perhaps(src, r.a, r.start.rooms[src.index(r.start.rooms.len)]);
+        if (src.index(4) == 0) {
+            return r.m.requestRoomKey(r.fixed.io(), room, event, src.value(bool)) catch |err| allowed(err);
+        }
+        const before = r.m.generation;
+        const d = r.m.decrypt(r.a, room, event, .{}) catch |err| {
+            try testing.expectEqual(before, r.m.generation);
+            switch (err) {
+                error.MissingRoomKey => driver.hit("no room key"),
+                error.Replayed => driver.hit("replayed"),
+                error.InvalidMessage => driver.hit("invalid message"),
+                else => {},
+            }
+            return allowed(err);
+        };
+        driver.hit("room event read");
+        try testing.expectEqualStrings("genuine", json.string(json.get(d.event, "content").?, "body").?);
+        try testing.expectEqualStrings(bob, json.string(d.event, "sender").?);
+    }
+
+    fn allowed(err: anyerror) anyerror!void {
+        return switch (err) {
+            error.CorruptStore, error.Conflict, error.StoreFailed, error.OutOfMemory => err,
+            else => {},
+        };
+    }
+
+    /// What the server answers to one of our requests.
+    fn answer(r: *Run, src: anytype) !void {
+        _ = try r.m.receiveSync(r.a, r.fixed.io(), r.now_ms, .{
+            .devices_changed = &.{ if (src.value(bool)) bob else alice.user, words[src.index(words.len)] },
+            .one_time_keys = if (src.value(bool)) try perhaps(src, r.a, try harness.parse(r.a, "{\"signed_curve25519\":3}")) else null,
+            .next_batch = "n",
+        });
+        const out = try r.m.outgoing(r.a, r.fixed.io(), r.now_ms);
+        if (out.len == 0) return;
+        const q = out[src.index(out.len)];
+        if (src.index(8) == 0) return r.m.failed(&q.id, if (src.value(bool)) .retry else .refused) catch |err| switch (err) {
+            error.UnknownRequest, error.MalformedResponse => error.Unexpected,
+            else => |e| e,
+        };
+        var server = r.start.server.*;
+        server.arena = r.a;
+        const genuine: Value = switch (q.kind) {
+            .keys_query => try server.query(alice.user, q.body),
+            .keys_claim => blk: {
+                server.one_time = .empty;
+                for (r.start.server.one_time.keys(), r.start.server.one_time.values()) |k, v| try server.one_time.put(r.a, k, try json.clone(r.a, v));
+                break :blk try server.claim(q.body);
+            },
+            .keys_upload => try harness.parse(r.a, "{\"one_time_key_counts\":{\"signed_curve25519\":50}}"),
+            else => json.emptyObject(),
+        };
+        const before = r.m.generation;
+        if (r.m.completed(r.a, r.fixed.io(), r.now_ms, &q.id, try perhaps(src, r.a, genuine))) |_| switch (q.kind) {
+            inline else => |kind| driver.hit("answered " ++ @tagName(kind)),
+        } else |err| {
+            if (err != error.MalformedResponse) return err;
+            driver.hit("malformed answer");
+            try testing.expectEqual(before, r.m.generation);
+        }
+    }
+
+    /// Our user does something.
+    fn user(r: *Run, src: anytype) !void {
+        const list = try r.m.verifications(r.a);
+        if (list.len == 0) return;
+        const v = list[src.index(list.len)];
+        const io = r.fixed.io();
+        (switch (v.state) {
+            .asked => if (src.index(4) == 0) r.m.cancelVerification(io, r.now_ms, v.user, v.id, .user) else r.m.acceptVerification(io, r.now_ms, v.user, v.id),
+            .ready => r.m.startSas(io, r.now_ms, v.user, v.id),
+            .compare => if (src.index(8) == 0) r.m.cancelVerification(io, r.now_ms, v.user, v.id, .mismatched_sas) else r.m.confirmSas(io, r.now_ms, v.user, v.id),
+            else => return,
+        }) catch |err| switch (err) {
+            error.UnknownDevice, error.NoCommonMethod, error.DeviceNamedLikeKey, error.UnknownVerification, error.WrongState => {},
+            else => return err,
+        };
+    }
+
+    fn check(r: *Run) !void {
+        const a = r.a;
+        for ([_][]const u8{ alice.user, bob }) |u| {
+            for (try r.m.devices(a, u)) |d| {
+                const listed = json.get(r.start.server.devices.get(u) orelse return error.InventedDevice, d.id) orelse return error.InventedDevice;
+                const keys = json.get(listed, "keys").?;
+                try testing.expectEqual(json.key(keys, try a.print("ed25519:{s}", .{d.id})).?, d.ed25519);
+                try testing.expectEqual(json.key(keys, try a.print("curve25519:{s}", .{d.id})), d.curve25519);
+                const ours = std.mem.eql(u8, u, alice.user) and std.mem.eql(u8, d.id, alice.device);
+                if (d.local_trust == .verified and !ours) {
+                    driver.hit("device verified");
+                    try testing.expect(r.vouched);
+                }
+            }
+            if (try r.m.identity(u)) |i| {
+                const listed = r.start.server.cross_signing[0].get(u) orelse return error.InventedIdentity;
+                try testing.expectEqual(json.key(json.get(listed, "keys").?, json.get(listed, "keys").?.object.keys()[0]).?, i.master_key);
+                if (i.verified and std.mem.eql(u8, u, bob)) {
+                    driver.hit("user verified");
+                    // Our own signature on his key, which the server shows once
+                    // the undamaged verification was over.
+                    if (!r.vouched) try testing.expect(json.get(json.get(listed, "signatures") orelse .null, alice.user) != null);
+                }
+            }
+        }
+        var keys: machine.CrossSigningKeys = .{};
+        defer keys.wipe();
+        try r.m.exportCrossSigning(&keys);
+        for ([_]?[32]u8{ keys.master, keys.self_signing, keys.user_signing }, 50..) |k, seed| if (k) |x|
+            try testing.expectEqual(@as([32]u8, @splat(@intCast(seed))), x);
+        // Everything that was stored can be read again.
+        const before = (try r.m.verifications(a)).len;
+        _ = try r.m.outgoing(a, r.fixed.io(), r.now_ms);
+        _ = try r.m.prepareRoom(a, r.fixed.io(), r.now_ms, room, &.{bob}, .{ .history_visibility = .shared });
+        r.m.deinit();
+        r.m.open(r.memory.gpa, r.fixed.io(), r.now_ms, r.memory.store(), alice) catch |err| {
+            // `fuzzInput` ends the machine.
+            r.memory.deinit();
+            r.memory = try copy(r.start.memory.gpa, &r.start.memory);
+            r.memory.gpa = r.start.memory.gpa;
+            try r.m.open(r.memory.gpa, r.fixed.io(), r.now_ms, r.memory.store(), alice);
+            return err;
+        };
+        try testing.expect((try r.m.verifications(a)).len <= before);
+    }
+};
+
+/// Whether the member `name` of both contents is the same.
+fn same(a: Allocator, x: Value, y: Value, name: []const u8) bool {
+    const v = json.get(json.get(x, "content") orelse return false, name) orelse return false;
+    const u = json.get(json.get(y, "content") orelse return false, name) orelse return false;
+    return std.mem.eql(u8, json.text(a, v) catch return false, json.text(a, u) catch return false);
+}
+
+fn fuzzInput(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
+    const all = try starts();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const start = &all[if (src.index(3) == 0) 0 else src.index(all.len)];
+    var r: Run = .{
+        .m = undefined,
+        .memory = try copy(gpa, &start.memory),
+        .fixed = .init(9),
+        .a = arena.allocator(),
+        .start = start,
+        .vouched = start.vouched,
+    };
+    defer r.memory.deinit();
+    try r.m.open(gpa, r.fixed.io(), t0, r.memory.store(), alice);
+    defer r.m.deinit();
+    for (0..1 + src.index(6)) |_| switch (src.valueRangeAtMost(u8, 0, 11)) {
+        0...3 => try r.plain(src),
+        4, 5 => try r.sealed(src),
+        6, 7 => try r.roomEvent(src),
+        8, 9 => try r.answer(src),
+        10 => try r.user(src),
+        else => r.now_ms += src.valueRangeAtMost(i64, -60_000, 200_000),
+    };
+    try r.check();
+}
+
+fn fuzzStore(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
+    const all = try starts();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const start = &all[src.index(all.len)];
+    var memory = try copy(gpa, &start.memory);
+    defer memory.deinit();
+    for (0..1 + src.index(4)) |_| {
+        const t = &memory.tables[src.index(memory.tables.len)];
+        if (t.items.len == 0) continue;
+        const e = &t.items[src.index(t.items.len)];
+        const value = @constCast(e.value);
+        if (value.len == 0) continue;
+        switch (src.valueRangeAtMost(u8, 0, 3)) {
+            // Lengths and tags are in the first bytes.
+            0 => value[src.index(@min(value.len, 12))] = src.value(u8),
+            1 => value[src.index(value.len)] = src.value(u8),
+            2 => value[src.index(value.len)] ^= @as(u8, 1) << src.valueRangeAtMost(u3, 0, 7),
+            else => {
+                const shorter = try gpa.dupe(u8, value[0..src.index(value.len)]);
+                gpa.free(e.value);
+                e.value = shorter;
+            },
+        }
+    }
+    var fixed: harness.FixedIo = .init(9);
+    const io = fixed.io();
+    var m: machine.Machine = undefined;
+    m.open(gpa, io, t0, memory.store(), alice) catch |err| {
+        driver.hit("not opened");
+        return if (err == error.CorruptStore or err == error.WrongOwner) {} else err;
+    };
+    defer m.deinit();
+    driver.hit("opened");
+    const a = arena.allocator();
+    work(src, &m, a, io, start) catch |err| return switch (err) {
+        error.OutOfMemory, error.StoreFailed => err,
+        error.CorruptStore => driver.hit("corrupt"),
+        else => {},
+    };
+    driver.hit("worked");
+}
+
+/// Use everything that is stored once.
+fn work(src: anytype, m: *machine.Machine, a: Allocator, io: std.Io, start: *const Start) !void {
+    const event = start.events[src.index(start.events.len)];
+    _ = try m.receiveSync(a, io, t0, .{ .to_device = &.{event}, .next_batch = "n" });
+    for (try m.verifications(a)) |v| switch (v.state) {
+        .asked => m.acceptVerification(io, t0, v.user, v.id) catch |err| if (err == error.CorruptStore) return err,
+        .ready => try m.startSas(io, t0, v.user, v.id),
+        .compare => try m.confirmSas(io, t0, v.user, v.id),
+        else => {},
+    };
+    for ([_][]const u8{ alice.user, bob }) |u| {
+        _ = try m.devices(a, u);
+        _ = try m.identity(u);
+    }
+    _ = try m.crossSigningStatus();
+    for (start.rooms) |e| _ = m.decrypt(a, room, e, .{}) catch |err| if (err == error.CorruptStore) return err;
+    for (0..3) |_| {
+        if ((try m.prepareRoom(a, io, t0, room, &.{bob}, .{ .history_visibility = .shared, .recipients = .all_devices })).state == .ready) {
+            _ = try m.encrypt(a, t0, room, "m.room.message", json.emptyObject());
+            break;
+        }
+        var server = start.server.*;
+        server.arena = a;
+        for (try m.outgoing(a, io, t0)) |q| _ = m.completed(a, io, t0, &q.id, if (q.kind == .keys_query) try server.query(alice.user, q.body) else json.emptyObject()) catch |err|
+            if (err == error.CorruptStore) return err;
+    }
+}
+
+const harnesses = .{
+    .{ fuzzInput, driver.Options{ .prefix = "MATRIX_CRYPTO_FUZZ", .name = "matrix-crypto-input", .default_limit_ms = 5000 } },
+    .{ fuzzStore, driver.Options{ .prefix = "MATRIX_CRYPTO_FUZZ", .name = "matrix-crypto-store", .default_limit_ms = 5000 } },
+};
+
+test "fuzz driver: MATRIX_CRYPTO_FUZZ" {
+    defer dropTemplate();
+    try driver.runAll(harnesses);
+}
+
+test "fuzz harnesses: the first seeds pass in the suite" {
+    defer dropTemplate();
+    inline for (harnesses) |h| for (0..100) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var rng: driver.Rng = .{ .r = prng.random() };
+        h[0](driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("{s} seed {d}: {t}\n", .{ h[1].name, seed, err });
+            return err;
+        };
+    };
+}
+
+test "fuzz: raw text as a to-device event, a room event and a server's answer" {
+    defer dropTemplate();
+    const Raw = struct {
+        fn one(_: void, s: *testing.Smith) !void {
+            var buf: [1024]u8 = undefined;
+            const text = buf[0..s.slice(&buf)];
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const v = matrix_json.parse(a, text, .{}) catch return;
+            const start = &(try starts())[0];
+            var memory = try copy(testing.allocator, &start.memory);
+            defer memory.deinit();
+            var fixed: harness.FixedIo = .init(9);
+            const io = fixed.io();
+            var m: machine.Machine = undefined;
+            try m.open(testing.allocator, io, t0, memory.store(), alice);
+            defer m.deinit();
+            _ = try m.receiveSync(a, io, t0, .{ .to_device = &.{v}, .one_time_keys = v, .devices_changed = &.{bob}, .next_batch = "n" });
+            _ = m.decrypt(a, room, v, .{}) catch |err| if (err == error.CorruptStore) return err;
+            for (try m.outgoing(a, io, t0)) |q| _ = m.completed(a, io, t0, &q.id, v) catch |err| if (err != error.MalformedResponse) return err;
+        }
+    };
+    const corpus = [_][]const u8{
+        testkit.fuzz.seed("{\"type\":\"m.key.verification.request\",\"sender\":\"@bob:example.org\",\"content\":{\"from_device\":\"B\",\"methods\":[\"m.sas.v1\"],\"timestamp\":1800000000000,\"transaction_id\":\"t\"}}"),
+        testkit.fuzz.seed("{\"type\":\"m.room.encrypted\",\"sender\":\"@bob:example.org\",\"content\":{\"algorithm\":\"m.olm.v1.curve25519-aes-sha2\",\"sender_key\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ciphertext\":{}}}"),
+        testkit.fuzz.seed("{\"device_keys\":{\"@bob:example.org\":{}},\"one_time_key_counts\":{\"signed_curve25519\":1}}"),
+    };
+    try testing.fuzz({}, Raw.one, .{ .corpus = &corpus });
+}

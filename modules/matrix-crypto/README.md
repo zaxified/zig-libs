@@ -1,0 +1,149 @@
+# matrix-crypto
+
+End-to-end encryption for a [Matrix](https://spec.matrix.org/) client, as a
+state machine that does no I/O: the equivalent of matrix-rust-sdk's
+`OlmMachine`. It takes what `/sync` and the key requests returned, says what to
+send, and keeps everything in a store the caller supplies. Works with
+`matrix-client` or any other client-server API client.
+
+Status: gap. Model-after: matrix-rust-sdk (`matrix-sdk-crypto` 0.20).
+
+```zig
+const matrix_crypto = @import("matrix-crypto");
+
+var machine: matrix_crypto.Machine = undefined;
+try machine.open(gpa, io, now_ms, store, .{ .user = "@alice:example.org", .device = device_id });
+defer machine.deinit();
+```
+
+`io` is used for randomness only. `now_ms` is the Unix time in milliseconds.
+Results are allocated in the `arena` of the call; decrypted text and secrets
+land there, so put `wipealloc` under it.
+
+## The loop
+
+1. Start `/sync` from `machine.nextBatch()`, not from a token of your own: the
+   server deletes to-device events once a sync starts after them.
+2. Pass the response to `receiveSync`. After an error nothing of it happened:
+   pass it again. Parse responses with a limit on nesting (`matrix_json.parse` has
+   one): the machine walks the values it is given. Limit their size too: parsed
+   JSON takes many times the memory of its text.
+3. `SyncResult.to_device` says what became of each to-device event. Handle your
+   own event types at once: nobody has them a second time.
+4. Send every request of `outgoing` (`method`, `target`, `body`, with the access
+   token) and call `completed` with the answer, or `failed`. Requests repeat,
+   with the same id, until one of the two is called.
+
+## Other people's devices
+
+`trackUsers` names the members of encrypted rooms; from then on `outgoing` asks
+for their devices whenever `/sync` says they changed. `device`, `devices` and
+`identity` show what is known and how far it is trusted. When
+`identity(user).pin_violation` or `.verification_violation` is set, somebody made
+a new identity for that user: show it, then `pin` or `withdrawVerification` when
+your user accepts it.
+
+## Reading rooms
+
+`decrypt` takes an `m.room.encrypted` event as the server sent it. Show the text
+together with `Decrypted.trust`; `.require = .cross_signed` refuses senders whose
+device is not signed by its owner. It does not refuse a sender whose identity
+changed: `trust` is `verification_violation` if your user had verified it, and
+`identity(user).pin_violation` tells the rest. On `error.MissingRoomKey` keep the event and
+try again when `receiveSync` reports a `room_key` for its session; `withheld` may
+say why there is none.
+
+## Keys from your user's other devices
+
+When `decrypt` has no key, `requestRoomKey` asks the other devices; the key comes
+as a `ToDevice.room_key`. After this device was verified, `requestMissingSecrets`
+asks for the cross-signing keys and the key of the backup (`ToDevice.secret`, then
+`secret` returns it). The other way round the machine answers by itself, but only
+devices that your user's verified identity signed. `ToDevice.request` with
+`.unverified_device` is a good moment to offer verification: the request is
+answered after it.
+
+## Verification
+
+Two people, or one person with two devices, compare seven emoji or three numbers:
+
+```zig
+const id = try machine.requestVerification(io, now_ms, user, null); // or one device
+// Then, whenever `SyncResult.to_device` has a `.verification`, or after a restart
+// for each of `machine.verifications(arena)`:
+switch (v.state) {
+    .asked => |q| {}, // ask: "verify with v.user?" → acceptVerification or cancelVerification
+    .ready => try machine.startSas(io, now_ms, v.user, v.id),
+    .compare => |s| {}, // show s.emoji or s.decimals → confirmSas, or cancelVerification(…, .mismatched_sas)
+    .done => |d| {}, // d.device, d.user: what is verified now
+    .cancelled => |c| {}, // c.code; `m.key_mismatch` and `m.mismatched_sas` deserve a warning
+    .requested, .exchanging, .confirmed => {}, // wait
+}
+```
+
+Send what `outgoing` has after each step, and call it now and then while one is
+open: it ends what takes longer than ten minutes. `asked.device_known` is false
+for users you do not follow: `trackUsers`, send `outgoing`, then accept.
+
+Show with every question which user and which device it is about (`v.user`,
+`v.device`). A request that came unencrypted proves nothing about its sender
+until the strings match. A question that timed out leaves `verifications`
+without an event: a dialog that is open reads the state again.
+
+Verify a new device with an old one of the same user, and it gets the user's
+cross-signing keys and the key of the backup by itself.
+
+## Writing to rooms
+
+Before each message call `prepareRoom` with everybody who may read the room,
+until it says `.ready`, then `encrypt`. That is the joined members and, unless the
+room's history visibility is `joined`, the invited ones; the machine cannot tell
+them apart:
+
+```zig
+while (true) {
+    // members: joined, and invited unless settings.history_visibility is .joined
+    const p = try machine.prepareRoom(arena, io, now_ms, room, members, settings);
+    switch (p.state) {
+        .ready => break,
+        .send_outgoing => {}, // send all of machine.outgoing(), report the answers
+        .blocked => return askUser(p.blocked),
+    }
+}
+const content = try machine.encrypt(arena, now_ms, room, "m.room.message", message);
+```
+
+- `Prepared.left_out` names every device that will not be able to read the
+  message, with the reason. A device or server that does not answer holds
+  nobody up; it is tried again later.
+- `error.RoomNotReady` from `encrypt`: somebody's devices changed, or the key is
+  used up. Call `prepareRoom` again.
+- By default only devices their owner has signed get the key, and a member whose
+  identity changed blocks the room until your user accepts it (`pin`).
+  `.recipients = .all_devices, .ignore_pin_violations = true` is what
+  matrix-rust-sdk does by default.
+- `rotation_period_ms`, `rotation_period_msgs` and the history visibility come
+  from the room's state. When somebody leaves, the next `prepareRoom` makes a new
+  session. Somebody who was invited and left between two calls is seen only by
+  you: call `discardRoomKey`.
+
+`example/main.zig` is a whole conversation.
+
+## The store
+
+`Store` is three functions over an ordered key/value store; `commit` has to be
+atomic and, when asked for `.durable`, on stable storage when it returns. Values
+hold private keys. One machine at a time may use a store: a second one gets
+`error.Conflict` instead of using a key twice.
+
+⚠ **Never restore an old copy of a store.** The machine would encrypt with keys
+it already used. A lost store means a new device.
+
+`MemoryStore` is for tests and for clients that log out when they end.
+
+## Verification
+
+`scripts/modtest matrix-crypto`. Conversations recorded with matrix-sdk-crypto as
+the other client (`tools/sdk/`), replayed without it. See [SPEC.md](SPEC.md).
+
+Provenance: clean-room from the Matrix specification; see [NOTICE](NOTICE).

@@ -2789,3 +2789,32 @@ matrix-backup	ReleaseFast	passphrase	1	0	e4e239ca83262493	d1751baebd8273c5
 matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5
 # portable: equal except std's software AES in the untainted control and the no-valgrind trap, as in the rows of megolm and olm.
 matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5	cpu=x86_64 control=3 trap=36
+# 2026-12-13 -- matrix-crypto, first harness: two machines over a store that taints every stored secret it hands out (Olm ratchet,
+# Megolm ratchets and signing key), the account's private keys tainted in place. No in-file context is a branch on a key:
+# upload 1 = std Ed25519's `rejectIdentity` on the nonce point (edwards25519.zig:269, as in the rows of olm).
+# share 12 = the stored outbound key read back 3 (its stored public key derived and compared, megolm pickle.zig:209/211),
+#   signatures 3 (session key, device keys), the ladder's identity check on the new ratchet key 1, and std's JSON writer over
+#   the text with the room key in base64 5 (Stringify.zig:703 and the UTF-8 check: every base64 character takes the same way).
+# receive 17 = the ladder's identity check for the three DHs of a new session 3, the MAC verdict and the padding verdict 2,
+#   and the LENGTH of the opened text through its allocation, copy and free 12 (doubleratchet ratchet.zig:1000-1005).
+# room 20 = the stored keys read back 4 (as above, and the consistency verdict pickle.zig:263), the signature 2, the MAC and
+#   padding verdicts 2, the length of the opened text 12 (megolm cipher.zig:132-138, session.zig:359).
+# public.zig declares public: signatures, encrypted messages, the text of an opened one (JSON, read byte by byte) and its length.
+matrix-crypto	ReleaseFast	upload	1	1	2c0f6c19b8b17bd8	0ef1a428f2313267
+matrix-crypto	ReleaseFast	share	1	12	2c0f6c19b8b17bd8	7bdbbe16b2f366d9
+matrix-crypto	ReleaseFast	receive	1	17	2c0f6c19b8b17bd8	08df7fa7ede98eb4
+matrix-crypto	ReleaseFast	room	1	20	2c0f6c19b8b17bd8	124a775c5b19c24d
+# 2026-12-13 -- signing 64 = std Ed25519 on public points only, at each call site: `rejectIdentity` and the encoding check when a public
+#   key is derived from a seed (ed25519.zig:324, :330), the same and the public-key comparison (:376) when something is signed.
+matrix-crypto	ReleaseFast	signing	1	64	2c0f6c19b8b17bd8	19aab06911148179
+# 2026-12-13 -- sas 2 = the ladder's identity check in the key exchange, once on each side. public.zig declares the seven emoji and three
+#   numbers public: both users read them out. The same in the portable build.
+matrix-crypto	ReleaseFast	sas	1	2	2c0f6c19b8b17bd8	48d5cd9f49ee28eb
+# portable: share +2, room +2 and signing +2 = `std.mem.eql` of a derived public key, one context natively and two in SSE2 code (loop and caller);
+# room +1 = one more step of memcpy over the opened text. std's software AES is the untainted control and the no-valgrind trap, as in
+# the rows of megolm and olm; valgrind stops counting at 1000.
+matrix-crypto	ReleaseFast	share	1	14	2c0f6c19b8b17bd8	7bdbbe16b2f366d9	cpu=x86_64 trap=31
+matrix-crypto	ReleaseFast	receive	1	17	2c0f6c19b8b17bd8	08df7fa7ede98eb4	cpu=x86_64 trap=1000
+matrix-crypto	ReleaseFast	room	1	23	2c0f6c19b8b17bd8	124a775c5b19c24d	cpu=x86_64 control=15 trap=1000
+matrix-crypto	ReleaseFast	signing	1	66	2c0f6c19b8b17bd8	19aab06911148179	cpu=x86_64
+matrix-crypto	ReleaseFast	sas	1	2	2c0f6c19b8b17bd8	48d5cd9f49ee28eb	cpu=x86_64

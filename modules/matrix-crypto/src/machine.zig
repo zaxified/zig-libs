@@ -1,0 +1,828 @@
+// SPDX-License-Identifier: MIT
+
+//! The state machine of one device: what it received goes in, what has to be
+//! sent comes out, and everything that must survive a restart is in the store
+//! before a call returns.
+
+const std = @import("std");
+const matrix_json = @import("matrix-json");
+const olm = @import("olm");
+const burn = @import("burn.zig");
+const cross_signing = @import("cross_signing.zig");
+const gossip = @import("gossip.zig");
+const json = @import("json.zig");
+const record = @import("record.zig");
+const olm_channel = @import("olm_channel.zig");
+const outbox = @import("outbox.zig");
+const request = @import("request.zig");
+const room_event = @import("room_event.zig");
+const room_key = @import("room_key.zig");
+const share = @import("share.zig");
+const store = @import("store.zig");
+const todo = @import("todo.zig");
+const account = @import("account.zig");
+const identity_keys = @import("identity.zig");
+const txn = @import("txn.zig");
+const users = @import("users.zig");
+const verification_flow = @import("verification.zig");
+
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Txn = txn.Txn;
+const Request = request.Request;
+const RequestId = request.RequestId;
+
+pub const Error = txn.Error;
+
+pub const Device = users.Device;
+pub const Identity = users.Identity;
+pub const LocalTrust = identity_keys.LocalTrust;
+pub const Trust = identity_keys.Trust;
+pub const ToDevice = olm_channel.ToDevice;
+pub const RoomKeyInfo = room_key.Info;
+pub const Withheld = room_key.Withheld;
+/// Another device's request for a room key or a secret, and what became of it.
+pub const KeyRequest = gossip.Asked;
+pub const CrossSigningKeys = cross_signing.PrivateKeys;
+pub const CrossSigningStatus = cross_signing.Status;
+pub const RoomSettings = share.RoomSettings;
+pub const Prepared = share.Prepared;
+pub const Blocked = share.Blocked;
+pub const LeftOut = share.LeftOut;
+pub const Verification = verification_flow.Verification;
+
+pub const Owner = struct {
+    pub const version = 1;
+    user: []const u8,
+    device: []const u8,
+};
+
+/// What a `/sync` response brought. The names are those of `matrix-client`'s
+/// `sync.Response`.
+pub const SyncChanges = struct {
+    /// The events of `to_device`, as they came.
+    to_device: []const Value = &.{},
+    devices_changed: []const []const u8 = &.{},
+    devices_left: []const []const u8 = &.{},
+    /// `device_one_time_keys_count`, null when the response had none.
+    one_time_keys: ?Value = null,
+    /// `device_unused_fallback_key_types`, null when the response had none.
+    unused_fallback_keys: ?[]const []const u8 = null,
+    next_batch: []const u8,
+};
+
+pub const SyncResult = struct {
+    /// What became of each event of `SyncChanges.to_device`, in their order.
+    to_device: []const ToDevice,
+};
+
+pub const Machine = struct {
+    gpa: Allocator,
+    store: store.Store,
+    user_id: []const u8,
+    device_id: []const u8,
+    /// Holds the private keys of the device.
+    account: olm.Account,
+    info: txn.AccountRecord.Info,
+    generation: u64,
+    next_batch: ?[]const u8,
+    upload: ?account.Upload = null,
+    /// The request that carries new cross-signing keys, once it was handed out.
+    signing_upload: ?RequestId = null,
+    pending: todo.List = .empty,
+    /// Rooms `prepareRoom` found in order. A step that changes what is known of
+    /// anybody's devices empties it (`Txn.commit`).
+    ready: std.array_hash_map.String(void) = .empty,
+    /// Whether the devices our verified identity signed get the room keys and the
+    /// secrets they ask for. Set after `open`.
+    answer_key_requests: bool = true,
+    answer_secret_requests: bool = true,
+
+    pub const OpenError = Error || error{
+        /// The store belongs to another user or device.
+        WrongOwner,
+        InvalidUserId,
+        /// Empty, or longer than 255 bytes, or not UTF-8.
+        InvalidDeviceId,
+    };
+
+    /// Load the machine of `owner` from `s`, or make a new account when `s` is
+    /// empty. `gpa` and `s` must outlive the machine, which must not move.
+    ///
+    /// `io` is used for randomness only, here and in every call that takes it;
+    /// `now_ms` is the Unix time in milliseconds.
+    pub fn open(m: *Machine, gpa: Allocator, io: std.Io, now_ms: i64, s: store.Store, owner: Owner) OpenError!void {
+        return burn.run(burn.machine_burn, OpenError!void, openBody, .{ m, gpa, io, now_ms, s, owner });
+    }
+
+    fn openBody(m: *Machine, gpa: Allocator, io: std.Io, now_ms: i64, s: store.Store, owner: Owner) OpenError!void {
+        _ = now_ms;
+        _ = matrix_json.UserId.parse(owner.user) catch return error.InvalidUserId;
+        if (owner.device.len == 0 or owner.device.len > matrix_json.ids.max_id_length or !std.unicode.utf8ValidateSlice(owner.device))
+            return error.InvalidDeviceId;
+        const user_id = try gpa.dupe(u8, owner.user);
+        errdefer gpa.free(user_id);
+        const device_id = try gpa.dupe(u8, owner.device);
+        errdefer gpa.free(device_id);
+        m.* = .{
+            .gpa = gpa,
+            .store = s,
+            .user_id = user_id,
+            .device_id = device_id,
+            .account = undefined,
+            .info = .{},
+            .generation = try txn.storedGeneration(gpa, s),
+            .next_batch = null,
+        };
+        if (m.generation != 0) return m.load();
+
+        olm.Account.init(io, &m.account);
+        errdefer m.account.deinit(gpa);
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try account.refill(&t, io);
+        try t.put(.meta, "owner", owner);
+        try users.track(&t, &.{owner.user});
+        try t.commit(.durable);
+    }
+
+    fn load(m: *Machine) OpenError!void {
+        var t: Txn = undefined;
+        m.account = undefined;
+        t.begin(m);
+        defer t.end();
+        const owner = try t.get(Owner, .meta, "owner") orelse return error.CorruptStore;
+        if (!std.mem.eql(u8, owner.user, m.user_id) or !std.mem.eql(u8, owner.device, m.device_id)) return error.WrongOwner;
+        const stored = try t.get(txn.AccountRecord, .meta, "account") orelse return error.CorruptStore;
+        if (try t.get(txn.SyncRecord, .meta, "sync")) |sync| m.next_batch = try m.gpa.dupe(u8, sync.next_batch);
+        errdefer if (m.next_batch) |n| m.gpa.free(n);
+        olm.Account.fromBytes(m.gpa, stored.pickle, &m.account) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidAccount => error.CorruptStore,
+        };
+        m.info = stored.info;
+    }
+
+    /// Wipes the private keys in memory. The store stays as it is.
+    pub fn deinit(m: *Machine) void {
+        m.account.deinit(m.gpa);
+        todo.deinit(m);
+        m.forgetReady();
+        m.ready.deinit(m.gpa);
+        if (m.next_batch) |n| m.gpa.free(n);
+        m.gpa.free(m.user_id);
+        m.gpa.free(m.device_id);
+        m.* = undefined;
+    }
+
+    /// No room is ready any more. Cannot fail.
+    pub fn forgetReady(m: *Machine) void {
+        for (m.ready.keys()) |room| m.gpa.free(room);
+        m.ready.clearRetainingCapacity();
+    }
+
+    pub fn identityKeys(m: *const Machine) olm.account.PublicIdentity {
+        return m.account.identityKeys();
+    }
+
+    /// Where the next `/sync` has to start. Not the client's own token: to-device
+    /// events are deleted on the server once a later sync starts after them, so
+    /// the position must be the one that was stored together with their effects.
+    pub fn nextBatch(m: *const Machine) ?[]const u8 {
+        return m.next_batch;
+    }
+
+    /// Process one `/sync` response. All of it is stored in one step: after an
+    /// error nothing of it happened, and the response has to be passed again.
+    ///
+    /// The server does not send a to-device event twice. Everything the machine
+    /// itself uses (keys, sessions) is in the store when this returns, but the
+    /// events in `SyncResult.to_device` are only in `arena`: a client that
+    /// crashes before it has handled them cannot get them again. That concerns
+    /// the `decrypted` and `plaintext` events of the client's own types; store
+    /// them, if they matter, before the next call.
+    pub fn receiveSync(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, changes: SyncChanges) Error!SyncResult {
+        return burn.run(burn.machine_burn, Error!SyncResult, receiveSyncBody, .{ m, arena, io, now_ms, changes });
+    }
+
+    fn receiveSyncBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, changes: SyncChanges) Error!SyncResult {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const events = try arena.alloc(ToDevice, changes.to_device.len);
+        for (events, changes.to_device) |*out, event| out.* = try olm_channel.receive(&t, arena, io, now_ms, event);
+        if (changes.one_time_keys) |counts| try account.serverHas(&t, io, counts);
+        try account.rotateFallback(&t, io, now_ms, changes.unused_fallback_keys != null);
+        try users.listsChanged(&t, changes.devices_changed, changes.devices_left);
+        t.next_batch = changes.next_batch;
+        try t.commit(.durable);
+        return .{ .to_device = events };
+    }
+
+    /// Everything that waits to be sent, in the order to send it. A request is
+    /// repeated, with the same id, until `completed` or `failed` is called for it.
+    pub fn outgoing(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64) Error![]const Request {
+        return burn.run(burn.machine_burn, Error![]const Request, outgoingBody, .{ m, arena, io, now_ms });
+    }
+
+    fn outgoingBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64) Error![]const Request {
+        var out: std.ArrayList(Request) = .empty;
+        try m.expireVerifications(io, now_ms);
+        if (try account.outgoing(arena, io, m)) |r| try out.append(arena, r);
+        if (try cross_signing.outgoing(arena, io, m)) |r| try out.append(arena, r);
+        try todo.collect(arena, io, now_ms, m, .dirty);
+        try todo.collect(arena, io, now_ms, m, .claims);
+        for (m.pending.items) |*p| try out.append(arena, switch (p.table) {
+            .dirty => try users.query(arena, p),
+            else => try olm_channel.claim(arena, p),
+        });
+        try outbox.collect(arena, m, &out);
+        return out.items;
+    }
+
+    fn expireVerifications(m: *Machine, io: std.Io, now_ms: i64) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try verification_flow.expire(&t, io, now_ms);
+        try t.commit(.durable);
+    }
+
+    pub const Failure = enum {
+        /// No answer, a 5xx status, or `M_LIMIT_EXCEEDED`.
+        retry,
+        /// The server will not take this request: another 4xx status.
+        refused,
+    };
+
+    pub const CompleteError = Error || error{
+        /// Not a request of this machine, or one already completed.
+        UnknownRequest,
+        /// The response is not what the endpoint answers; nothing changed, and
+        /// the request is still waiting.
+        MalformedResponse,
+    };
+
+    /// The server answered the request `id` with success and the JSON `response`.
+    pub fn completed(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, id: *const RequestId, response: Value) CompleteError!Completed {
+        return burn.run(burn.machine_burn, CompleteError!Completed, completedBody, .{ m, arena, io, now_ms, id, response });
+    }
+
+    fn completedBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, id: *const RequestId, response: Value) CompleteError!Completed {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
+            try account.uploaded(&t, io, now_ms, response);
+            try t.commit(.durable);
+            m.upload = null;
+            return .{};
+        };
+        if (m.isSigningUpload(id)) {
+            // The question for the user's consent, taken for the answer.
+            if (response != .object or json.get(response, "flows") != null) return error.MalformedResponse;
+            try cross_signing.uploaded(&t, io);
+            const changed = try arena.dupe([]const u8, &.{try arena.dupe(u8, m.user_id)});
+            try t.commit(.durable);
+            m.signing_upload = null;
+            return .{ .changed_users = changed };
+        }
+        var outcome: users.Outcome = .{ .arena = arena };
+        if (todo.find(m, id)) |i| {
+            const p = &m.pending.items[i];
+            switch (p.table) {
+                .dirty => try users.answered(&t, now_ms, p, response, &outcome),
+                else => try olm_channel.claimed(&t, io, now_ms, p, response),
+            }
+            if (outcome.new_own_keys) try cross_signing.signThisDevice(&t, io);
+            if (outcome.own_listed or p.table == .claims) try gossip.serveWaiting(&t, io, outcome.own_listed);
+            try t.commit(.durable);
+            todo.forget(m, i);
+            return .{ .changed_users = outcome.changed.items, .refused = outcome.refused.items };
+        }
+        if (try outbox.remove(&t, id)) |sent| {
+            switch (sent.kind) {
+                .to_device => try share.settled(&t, id, &sent, .taken),
+                .signatures => try cross_signing.signaturesTaken(&t, sent.body, response, &outcome),
+            }
+            try t.commit(.relaxed); // lost: sent again, with the same id
+            return .{ .refused = outcome.refused.items };
+        }
+        return error.UnknownRequest;
+    }
+
+    /// The request got no answer, an error, or an answer `completed` refused. It
+    /// will be made again by the next `outgoing`: waiting before that is the
+    /// caller's part. Dropped is only what the server refused of three kinds: a
+    /// to-device message (if it carried a room key, `prepareRoom` makes a new one
+    /// for the same devices), signatures, and new cross-signing keys, also when
+    /// the user did not consent: `bootstrapCrossSigning` offers keys again.
+    pub fn failed(m: *Machine, id: *const RequestId, why: Failure) CompleteError!void {
+        if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
+            m.upload = null;
+            return;
+        };
+        if (todo.find(m, id)) |i| return todo.forget(m, i);
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        if (m.isSigningUpload(id)) {
+            if (why == .refused) {
+                try cross_signing.refused(&t);
+                try t.commit(.durable);
+            }
+            m.signing_upload = null;
+            return;
+        }
+        const sent = try outbox.remove(&t, id) orelse return error.UnknownRequest;
+        if (why == .retry) return;
+        try share.settled(&t, id, &sent, .refused);
+        try t.commit(.durable);
+    }
+
+    fn isSigningUpload(m: *const Machine, id: *const RequestId) bool {
+        return if (m.signing_upload) |up| std.mem.eql(u8, &up, id) else false;
+    }
+
+    pub const BootstrapWhen = cross_signing.When;
+    pub const BootstrapError = cross_signing.BootstrapError;
+    pub const ImportCrossSigningError = cross_signing.ImportError;
+    pub const VerifyError = cross_signing.VerifyError;
+    pub const ForgetMasterKeyError = cross_signing.ForgetError;
+
+    /// Make cross-signing keys for our user. They are the user's identity once
+    /// the server has taken them: complete the `signing_keys_upload` that
+    /// `outgoing` has now, and the signature for this device that comes after it.
+    ///
+    /// Then put the private keys (`exportCrossSigning`) into secret storage, or the
+    /// user's next device cannot get them.
+    pub fn bootstrapCrossSigning(m: *Machine, io: std.Io, when: BootstrapWhen) BootstrapError!void {
+        return burn.run(burn.machine_burn, BootstrapError!void, bootstrapBody, .{ m, io, when });
+    }
+
+    fn bootstrapBody(m: *Machine, io: std.Io, when: BootstrapWhen) BootstrapError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.bootstrap(&t, io, when);
+        if (t.writes.count() == 0) return;
+        try t.commit(.durable);
+        m.signing_upload = null; // it had other keys
+    }
+
+    pub fn crossSigningStatus(m: *Machine) Error!CrossSigningStatus {
+        return burn.run(burn.machine_burn, Error!CrossSigningStatus, statusBody, .{m});
+    }
+
+    fn statusBody(m: *Machine) Error!CrossSigningStatus {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return cross_signing.status(&t);
+    }
+
+    /// The private keys of our user's identity that are here. `wipe` them after use.
+    pub fn exportCrossSigning(m: *Machine, out: *CrossSigningKeys) Error!void {
+        return burn.run(burn.machine_burn, Error!void, exportBody, .{ m, out });
+    }
+
+    fn exportBody(m: *Machine, out: *CrossSigningKeys) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.@"export"(&t, out);
+    }
+
+    /// Take the private keys of our user's identity, from secret storage for
+    /// example. Those that are null stay as they were. With the master key here the
+    /// identity counts as verified; with the self-signing key, this device is signed.
+    pub fn importCrossSigning(m: *Machine, io: std.Io, keys: *const CrossSigningKeys) ImportCrossSigningError!void {
+        return burn.run(burn.machine_burn, ImportCrossSigningError!void, importBody, .{ m, io, keys });
+    }
+
+    fn importBody(m: *Machine, io: std.Io, keys: *const CrossSigningKeys) ImportCrossSigningError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.import(&t, io, keys);
+        try t.commit(.durable);
+    }
+
+    /// Delete the private master key here, for a client whose store is not a safe
+    /// place: the specification forbids it to keep that key ("Key and signature
+    /// security"). The identity stays verified, and the other two keys do the daily work.
+    pub fn forgetMasterKey(m: *Machine) ForgetMasterKeyError!void {
+        return burn.run(burn.machine_burn, ForgetMasterKeyError!void, forgetMasterKeyBody, .{m});
+    }
+
+    fn forgetMasterKeyBody(m: *Machine) ForgetMasterKeyError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.forgetMasterKey(&t);
+        try t.commit(.durable);
+    }
+
+    /// Our user has made sure, by comparing it with `user` in some other way, that
+    /// `Identity.master_key` is theirs. For another user this makes a signature with
+    /// the user-signing key; `identity` says `verified` when the server shows it. Our
+    /// own identity is verified at once.
+    ///
+    /// `master_key` is the key that was compared, not one read again afterwards.
+    pub fn verifyUser(m: *Machine, io: std.Io, user: []const u8, master_key: *const [32]u8) VerifyError!void {
+        return burn.run(burn.machine_burn, VerifyError!void, verifyUserBody, .{ m, io, user, master_key });
+    }
+
+    fn verifyUserBody(m: *Machine, io: std.Io, user: []const u8, master_key: *const [32]u8) VerifyError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.verifyUser(&t, io, user, master_key);
+        try t.commit(.durable);
+    }
+
+    /// Our user knows that the device `id` of ours, whose ed25519 key is `key`, is in
+    /// the right hands: sign it with the self-signing key, for everybody.
+    pub fn verifyDevice(m: *Machine, io: std.Io, id: []const u8, key: *const [32]u8) VerifyError!void {
+        return burn.run(burn.machine_burn, VerifyError!void, verifyDeviceBody, .{ m, io, id, key });
+    }
+
+    fn verifyDeviceBody(m: *Machine, io: std.Io, id: []const u8, key: *const [32]u8) VerifyError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.verifyDevice(&t, io, id, key);
+        try t.commit(.durable);
+    }
+
+    pub const RequestVerificationError = verification_flow.RequestError;
+    pub const VerificationError = verification_flow.StepError;
+    pub const CancelReason = verification_flow.CancelReason;
+
+    /// Ask `user`, with `device` null all known devices of theirs, for a verification
+    /// by comparing emoji or numbers; with our own user id, our other devices. The
+    /// result names it. `outgoing` has the messages of this and of every later step,
+    /// and `ToDevice.verification` says how it goes on:
+    ///
+    /// `ready` → one side calls `startSas` → `compare` → the users compare →
+    /// `confirmSas` on both sides → `done`. It ends by itself after ten minutes.
+    ///
+    /// What was verified when it is `done`: the keys that were known when both
+    /// devices were ready. If the server shows others meanwhile, it is cancelled.
+    pub fn requestVerification(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, to: ?[]const u8) RequestVerificationError!RequestId {
+        return burn.run(burn.machine_burn, RequestVerificationError!RequestId, requestVerificationBody, .{ m, io, now_ms, user, to });
+    }
+
+    fn requestVerificationBody(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, to: ?[]const u8) RequestVerificationError!RequestId {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const id = try verification_flow.request(&t, io, now_ms, user, to);
+        try t.commit(.durable);
+        return id;
+    }
+
+    /// Our user takes part in a verification that is `asked`. Only then does the
+    /// other side learn that this device got the question.
+    pub fn acceptVerification(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
+        return m.act(io, now_ms, user, id, .accept);
+    }
+
+    /// Begin with the emoji of one that is `ready`. If the other side does so too,
+    /// the machine settles which of the two counts.
+    pub fn startSas(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
+        return m.act(io, now_ms, user, id, .start);
+    }
+
+    /// Our user says that both devices show the same. Everything depends on that:
+    /// never call it unless the user has looked.
+    pub fn confirmSas(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
+        return m.act(io, now_ms, user, id, .confirm);
+    }
+
+    /// End a verification, or refuse one that is `asked`.
+    pub fn cancelVerification(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, why: CancelReason) VerificationError!void {
+        return m.act(io, now_ms, user, id, .{ .cancel = why });
+    }
+
+    fn act(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, what: verification_flow.Act) VerificationError!void {
+        return burn.run(burn.machine_burn, VerificationError!void, actBody, .{ m, io, now_ms, user, id, what });
+    }
+
+    fn actBody(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, what: verification_flow.Act) VerificationError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try verification_flow.act(&t, io, now_ms, user, id, what);
+        try t.commit(.durable);
+    }
+
+    /// How the verification `id` with `user` stands, null if it is not known (any
+    /// more): an ended one is forgotten after ten minutes, or earlier for newer ones.
+    pub fn verification(m: *Machine, arena: Allocator, user: []const u8, id: []const u8) Error!?Verification {
+        return burn.run(burn.machine_burn, Error!?Verification, verificationBody, .{ m, arena, user, id });
+    }
+
+    fn verificationBody(m: *Machine, arena: Allocator, user: []const u8, id: []const u8) Error!?Verification {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return verification_flow.find(&t, arena, user, id);
+    }
+
+    /// All of them. After a restart they are where they were.
+    pub fn verifications(m: *Machine, arena: Allocator) Error![]const Verification {
+        return burn.run(burn.machine_burn, Error![]const Verification, verificationsBody, .{ m, arena });
+    }
+
+    fn verificationsBody(m: *Machine, arena: Allocator) Error![]const Verification {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return verification_flow.list(&t, arena);
+    }
+
+    /// Follow the devices of `members` (the members of an encrypted room) from
+    /// now on. `outgoing` asks for them. What is not a user id is left out.
+    pub fn trackUsers(m: *Machine, members: []const []const u8) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try users.track(&t, members);
+        try t.commit(.durable);
+    }
+
+    /// Encrypt an event of the client's own for one device; `outgoing` has it
+    /// then. `error.NoSession`: there is no session with the device yet, and
+    /// `outgoing` now asks for one; complete that and call again.
+    ///
+    /// The caller chose the device: look at its trust first.
+    pub fn sendToDevice(m: *Machine, io: std.Io, user: []const u8, id: []const u8, event_type: []const u8, content: Value) SendError!void {
+        return burn.run(burn.machine_burn, SendError!void, sendToDeviceBody, .{ m, io, user, id, event_type, content });
+    }
+
+    pub const SendError = olm_channel.EncryptError || error{
+        UnknownDevice,
+        /// The device has no keys for Olm.
+        UnsupportedDevice,
+        NoSession,
+    };
+
+    fn sendToDeviceBody(m: *Machine, io: std.Io, user: []const u8, id: []const u8, event_type: []const u8, content: Value) SendError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const key = try t.key(&.{ user, id });
+        const r = try t.get(identity_keys.DeviceRecord, .devices, key) orelse return error.UnknownDevice;
+        if (users.isThisDevice(m, user, id) or !r.olm or r.curve25519 == null) return error.UnsupportedDevice;
+        const encrypted = try olm_channel.encrypt(&t, user, &r, event_type, content) orelse {
+            if (try t.getBytes(.claims, key) == null) {
+                try todo.mark(&t, .claims, key, false);
+                try t.commit(.durable);
+            }
+            return error.NoSession;
+        };
+        _ = try outbox.addOne(&t, io, "m.room.encrypted", user, id, encrypted);
+        try t.commit(.durable);
+    }
+
+    pub const PrepareError = share.PrepareError;
+    pub const EncryptRoomError = share.EncryptError;
+
+    /// Get the key of `room` to everybody who is to read the next message. Call
+    /// it before each one, until it says `ready`:
+    ///
+    /// `members` are all users who may read the room now: the joined ones, and the
+    /// invited ones unless the history visibility is `joined`. Then an invited
+    /// user may not read this message, and the key would let them; nothing here
+    /// can tell the two apart.
+    ///
+    /// Only the caller knows them: when somebody joins, leaves or is invited,
+    /// `encrypt` goes on for the old members until this is called again. When
+    /// one of those named before is missing, the room gets a new session. A user
+    /// who came and went between two calls is seen by the caller alone:
+    /// `discardRoomKey` then.
+    ///
+    /// Nothing waits for a device or server that does not answer: after one try
+    /// it is in `Prepared.left_out`, and it is tried again later. Its key then
+    /// opens what is written from that time on.
+    pub fn prepareRoom(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, members: []const []const u8, settings: RoomSettings) PrepareError!Prepared {
+        return burn.run(burn.machine_burn, PrepareError!Prepared, prepareRoomBody, .{ m, arena, io, now_ms, room, members, settings });
+    }
+
+    fn prepareRoomBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, members: []const []const u8, settings: RoomSettings) PrepareError!Prepared {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        if (m.ready.fetchSwapRemove(room)) |old| m.gpa.free(old.key);
+        const out = try share.prepare(&t, arena, io, now_ms, room, members, settings);
+        const name = try m.gpa.dupe(u8, room);
+        errdefer m.gpa.free(name);
+        try m.ready.ensureUnusedCapacity(m.gpa, 1);
+        try t.commit(.durable);
+        if (out.state == .ready) m.ready.putAssumeCapacityNoClobber(name, {}) else m.gpa.free(name);
+        return out;
+    }
+
+    /// The content of an `m.room.encrypted` event that carries an event of
+    /// `event_type` with `content`. The message's place in the session is used up
+    /// when this returns, whether it is sent or not.
+    pub fn encrypt(m: *Machine, arena: Allocator, now_ms: i64, room: []const u8, event_type: []const u8, content: Value) EncryptRoomError!Value {
+        return burn.run(burn.machine_burn, EncryptRoomError!Value, encryptBody, .{ m, arena, now_ms, room, event_type, content });
+    }
+
+    fn encryptBody(m: *Machine, arena: Allocator, now_ms: i64, room: []const u8, event_type: []const u8, content: Value) EncryptRoomError!Value {
+        var t: Txn = undefined;
+        if (!m.ready.contains(room)) return error.RoomNotReady;
+        t.begin(m);
+        defer t.end();
+        const out = try json.clone(arena, try share.encrypt(&t, now_ms, room, event_type, content));
+        try t.commit(.durable);
+        return out;
+    }
+
+    /// The next message in `room` needs a new key. Call it when somebody left
+    /// whom no `prepareRoom` had among the members.
+    pub fn discardRoomKey(m: *Machine, room: []const u8) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try share.discard(&t, room);
+        try t.commit(.durable);
+        if (m.ready.fetchSwapRemove(room)) |old| m.gpa.free(old.key);
+    }
+
+    pub const DecryptOptions = room_event.DecryptOptions;
+    pub const DecryptError = room_event.DecryptError;
+    pub const Decrypted = room_event.Decrypted;
+
+    /// Decrypt `event`, an `m.room.encrypted` event of `room` as `/sync` or
+    /// `/messages` has it. Look at `Decrypted.trust` before showing the text as
+    /// the words of its `sender`. `event` has to come from a parser with a limit on
+    /// nesting, as everything given to the machine (`matrix_json.parse` has one).
+    ///
+    /// The message's place in its session is remembered with the event's id: the
+    /// same event can be decrypted again, another one with the same text cannot.
+    pub fn decrypt(m: *Machine, arena: Allocator, room: []const u8, event: Value, options: DecryptOptions) DecryptError!Decrypted {
+        return burn.run(burn.machine_burn, DecryptError!Decrypted, decryptBody, .{ m, arena, room, event, options });
+    }
+
+    fn decryptBody(m: *Machine, arena: Allocator, room: []const u8, event: Value, options: DecryptOptions) DecryptError!Decrypted {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const out = try room_event.decrypt(&t, arena, room, event, options);
+        // A mark that is lost in a crash is made again by the next decryption.
+        try t.commit(.relaxed);
+        return out;
+    }
+
+    pub const RequestKeyError = room_event.DecryptError;
+
+    /// Ask our user's other devices for the key of `event`, an event of `room`
+    /// that `decrypt` had no key for. Once for each session; with `again` the
+    /// question is put anew. The answer is a `ToDevice.room_key`.
+    pub fn requestRoomKey(m: *Machine, io: std.Io, room: []const u8, event: Value, again: bool) RequestKeyError!void {
+        return burn.run(burn.machine_burn, RequestKeyError!void, requestRoomKeyBody, .{ m, io, room, event, again });
+    }
+
+    fn requestRoomKeyBody(m: *Machine, io: std.Io, room: []const u8, event: Value, again: bool) RequestKeyError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const it = try room_event.missing(&t, room, event) orelse return;
+        try gossip.ask(&t, io, .{ .room_key = .{ .room = room, .session_id = it.session_id } }, it.index, again);
+        try t.commit(.durable);
+    }
+
+    /// Ask our user's other devices for the private cross-signing keys and the key
+    /// of the backup, as far as they are not here. They answer when they have
+    /// verified this device, so ask after that. Once for each; with `again` anew.
+    /// What comes is a `ToDevice.secret`.
+    pub fn requestMissingSecrets(m: *Machine, io: std.Io, again: bool) Error!void {
+        return burn.run(burn.machine_burn, Error!void, requestSecretsBody, .{ m, io, again });
+    }
+
+    fn requestSecretsBody(m: *Machine, io: std.Io, again: bool) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try gossip.askMissing(&t, io, again);
+        try t.commit(.durable);
+    }
+
+    /// A secret as our devices send it to each other, null if it is not here: `m.megolm_backup.v1`
+    /// (base64), or one given to `setSecret`.
+    pub fn secret(m: *Machine, arena: Allocator, name: []const u8) Error!?[]const u8 {
+        return burn.run(burn.machine_burn, Error!?[]const u8, secretBody, .{ m, arena, name });
+    }
+
+    fn secretBody(m: *Machine, arena: Allocator, name: []const u8) Error!?[]const u8 {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return if (try gossip.secret(&t, name)) |s| try arena.dupe(u8, s) else null;
+    }
+
+    pub const SetSecretError = gossip.SetSecretError;
+
+    /// Keep `value` for our user's other devices, which get it when they ask, or
+    /// forget it. Cross-signing keys: `importCrossSigning`.
+    pub fn setSecret(m: *Machine, io: std.Io, name: []const u8, value: ?[]const u8) SetSecretError!void {
+        return burn.run(burn.machine_burn, SetSecretError!void, setSecretBody, .{ m, io, name, value });
+    }
+
+    fn setSecretBody(m: *Machine, io: std.Io, name: []const u8, value: ?[]const u8) SetSecretError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try gossip.setSecret(&t, io, name, value);
+        try t.commit(.durable);
+    }
+
+    /// Who said that they keep the key of a session from us, and why. Anybody on
+    /// the way can have written that.
+    pub fn withheld(m: *Machine, arena: Allocator, room: []const u8, session_id: []const u8) Error![]const Withheld {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return room_key.whyWithheld(&t, arena, room, session_id);
+    }
+
+    /// One device, null if it is not known (yet).
+    pub fn device(m: *Machine, arena: Allocator, user: []const u8, id: []const u8) Error!?Device {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return users.device(&t, arena, user, id);
+    }
+
+    /// The known devices of `user`, ours among them, in the order of their ids' length, then text.
+    pub fn devices(m: *Machine, arena: Allocator, user: []const u8) Error![]const Device {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return users.devices(&t, arena, user);
+    }
+
+    /// The cross-signing identity of `user`, null if there is none or it is not known (yet).
+    // secret-api-ok: `Identity` has the two keys as the server lists them, the public halves
+    pub fn identity(m: *Machine, user: []const u8) Error!?Identity {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return users.identityOf(&t, user);
+    }
+
+    /// What the user decided about a device. This device itself stays verified.
+    pub fn setLocalTrust(m: *Machine, user: []const u8, id: []const u8, trust: LocalTrust) (Error || error{UnknownDevice})!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try users.setLocalTrust(&t, user, id, trust);
+        try t.commit(.durable);
+    }
+
+    /// The user accepts the changed identity of `user` without verifying it. A
+    /// `verification_violation` stays.
+    pub fn pin(m: *Machine, user: []const u8) (Error || error{UnknownUser})!void {
+        return m.accept(user, false);
+    }
+
+    /// The user accepts the identity of `user` and that it is no longer a verified one.
+    pub fn withdrawVerification(m: *Machine, user: []const u8) (Error || error{UnknownUser})!void {
+        return m.accept(user, true);
+    }
+
+    fn accept(m: *Machine, user: []const u8, forget: bool) (Error || error{UnknownUser})!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try users.accept(&t, user, forget);
+        try t.commit(.durable);
+    }
+};
+
+/// What an answer changed.
+pub const Completed = struct {
+    /// Users whose devices or identity are not as they were.
+    changed_users: []const []const u8 = &.{},
+    /// Keys in the answer that were not accepted: a broken client, or a server
+    /// that makes keys up. The keys known before stay.
+    refused: []const Refused = &.{},
+};
+
+pub const Refused = struct {
+    user: []const u8,
+    /// The device id, or the usage of the cross-signing key.
+    key: []const u8,
+    why: identity_keys.Refusal,
+};
+
+/// A fresh request id. It has to be unique, not secret.
+pub fn newId(io: std.Io) RequestId {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    return std.fmt.bytesToHex(bytes, .lower);
+}
