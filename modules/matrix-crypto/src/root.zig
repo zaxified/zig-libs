@@ -39,6 +39,8 @@ pub const SyncResult = machine.SyncResult;
 pub const ToDevice = machine.ToDevice;
 pub const RoomKeyInfo = machine.RoomKeyInfo;
 pub const Withheld = machine.Withheld;
+pub const CrossSigningKeys = machine.CrossSigningKeys;
+pub const CrossSigningStatus = machine.CrossSigningStatus;
 pub const RoomSettings = machine.RoomSettings;
 pub const Prepared = machine.Prepared;
 pub const Blocked = machine.Blocked;
@@ -57,4 +59,5 @@ test {
     _ = @import("olm_test.zig");
     _ = @import("room_test.zig");
     _ = @import("share_test.zig");
+    _ = @import("cross_signing_test.zig");
 }

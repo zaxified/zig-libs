@@ -172,6 +172,14 @@ pub const Server = struct {
             };
             return json.emptyObject();
         }
+        if (std.mem.eql(u8, kind, "signing_keys_upload")) {
+            try s.uploadSigningKeys(user, owned);
+            return json.emptyObject();
+        }
+        if (std.mem.eql(u8, kind, "signatures_upload") or std.mem.eql(u8, kind, "signatures")) {
+            try s.uploadSignatures(owned);
+            return json.emptyObject();
+        }
         return error.NoSuchRequest;
     }
 
@@ -243,6 +251,7 @@ pub const Server = struct {
                 if (std.mem.endsWith(u8, json.get(k.*, "keys").?.object.keys()[0], name)) break k;
             } else return error.NoSuchKey;
             target.* = try json.clone(a, target.*);
+            _ = try target.object.getOrPutValue(a, "signatures", json.emptyObject());
             const new = json.get(signed, "signatures").?.object;
             for (new.keys(), new.values()) |signer, list| for (list.object.keys(), list.object.values()) |id, signature|
                 try json.putNested(a, &target.object.getPtr("signatures").?.object, signer, id, signature);

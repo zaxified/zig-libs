@@ -56,7 +56,8 @@ const Signer = struct {
     }
 };
 
-fn sign(arena: Allocator, m: *const Machine, object: *Value) Allocator.Error!void {
+/// Sign `object`, made of checked or own parts, with the device key.
+pub fn sign(arena: Allocator, m: *const Machine, object: *Value) Allocator.Error!void {
     const id = try keyId(arena, "ed25519", m.device_id);
     const signer: Signer = .{ .account = &m.account };
     matrix_json.sign(arena, object, m.user_id, id, &signer) catch |err| switch (err) {

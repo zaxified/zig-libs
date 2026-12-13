@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — Cross-signing keys of our own user: `bootstrapCrossSigning`,
+  `importCrossSigning`, `exportCrossSigning`, `crossSigningStatus`, `forgetMasterKey`,
+  `verifyUser`, `verifyDevice`. `outgoing` has two more kinds of request,
+  `signing_keys_upload` and `signatures_upload`.
 - **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** constant-time measurement (ctgrind) of the
   account, Olm and room keys; signatures and encrypted messages are marked public for it.
 - **2026-12-13** — A room whose message limit was raised goes on with the session it has;

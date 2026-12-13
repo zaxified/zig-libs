@@ -22,7 +22,18 @@ pub const Request = struct {
     body: Value,
 
     pub const Method = enum { POST, PUT };
-    pub const Kind = enum { keys_upload, keys_query, keys_claim, to_device };
+    pub const Kind = enum {
+        keys_upload,
+        keys_query,
+        keys_claim,
+        to_device,
+        /// The server wants the user's consent for this one: it answers 401 with the
+        /// ways to give it, and the request is sent again with the member `auth`
+        /// added to `body` (specification, "User-Interactive Authentication API").
+        /// Not a failure until the user gives up. The other requests need not wait.
+        signing_keys_upload,
+        signatures_upload,
+    };
 };
 
 pub fn keysUpload(id: RequestId, body: Value) Request {
@@ -35,6 +46,14 @@ pub fn keysQuery(id: RequestId, body: Value) Request {
 
 pub fn keysClaim(id: RequestId, body: Value) Request {
     return .{ .id = id, .kind = .keys_claim, .method = .POST, .target = "/_matrix/client/v3/keys/claim", .body = body };
+}
+
+pub fn signingKeysUpload(id: RequestId, body: Value) Request {
+    return .{ .id = id, .kind = .signing_keys_upload, .method = .POST, .target = "/_matrix/client/v3/keys/device_signing/upload", .body = body };
+}
+
+pub fn signaturesUpload(id: RequestId, body: Value) Request {
+    return .{ .id = id, .kind = .signatures_upload, .method = .POST, .target = "/_matrix/client/v3/keys/signatures/upload", .body = body };
 }
 
 /// `messages`: user → device → content.

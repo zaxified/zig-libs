@@ -8,6 +8,7 @@ const std = @import("std");
 const matrix_json = @import("matrix-json");
 const olm = @import("olm");
 const burn = @import("burn.zig");
+const cross_signing = @import("cross_signing.zig");
 const json = @import("json.zig");
 const record = @import("record.zig");
 const olm_channel = @import("olm_channel.zig");
@@ -38,6 +39,8 @@ pub const Trust = identity_keys.Trust;
 pub const ToDevice = olm_channel.ToDevice;
 pub const RoomKeyInfo = room_key.Info;
 pub const Withheld = room_key.Withheld;
+pub const CrossSigningKeys = cross_signing.PrivateKeys;
+pub const CrossSigningStatus = cross_signing.Status;
 pub const RoomSettings = share.RoomSettings;
 pub const Prepared = share.Prepared;
 pub const Blocked = share.Blocked;
@@ -79,6 +82,8 @@ pub const Machine = struct {
     generation: u64,
     next_batch: ?[]const u8,
     upload: ?account.Upload = null,
+    /// The request that carries new cross-signing keys, once it was handed out.
+    signing_upload: ?RequestId = null,
     pending: todo.List = .empty,
     /// Rooms `prepareRoom` found in order. A step that changes what is known of
     /// anybody's devices empties it (`Txn.commit`).
@@ -209,8 +214,13 @@ pub const Machine = struct {
     /// Everything that waits to be sent, in the order to send it. A request is
     /// repeated, with the same id, until `completed` or `failed` is called for it.
     pub fn outgoing(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64) Error![]const Request {
+        return burn.run(burn.machine_burn, Error![]const Request, outgoingBody, .{ m, arena, io, now_ms });
+    }
+
+    fn outgoingBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64) Error![]const Request {
         var out: std.ArrayList(Request) = .empty;
         if (try account.outgoing(arena, io, m)) |r| try out.append(arena, r);
+        if (try cross_signing.outgoing(arena, io, m)) |r| try out.append(arena, r);
         try todo.collect(arena, io, now_ms, m, .dirty);
         try todo.collect(arena, io, now_ms, m, .claims);
         for (m.pending.items) |*p| try out.append(arena, switch (p.table) {
@@ -251,29 +261,44 @@ pub const Machine = struct {
             m.upload = null;
             return .{};
         };
+        if (m.isSigningUpload(id)) {
+            // The question for the user's consent, taken for the answer.
+            if (response != .object or json.get(response, "flows") != null) return error.MalformedResponse;
+            try cross_signing.uploaded(&t, io);
+            const changed = try arena.dupe([]const u8, &.{try arena.dupe(u8, m.user_id)});
+            try t.commit(.durable);
+            m.signing_upload = null;
+            return .{ .changed_users = changed };
+        }
+        var outcome: users.Outcome = .{ .arena = arena };
         if (todo.find(m, id)) |i| {
             const p = &m.pending.items[i];
-            var outcome: users.Outcome = .{ .arena = arena };
             switch (p.table) {
                 .dirty => try users.answered(&t, now_ms, p, response, &outcome),
                 else => try olm_channel.claimed(&t, io, now_ms, p, response),
             }
+            if (outcome.new_own_keys) try cross_signing.signThisDevice(&t, io);
             try t.commit(.durable);
             todo.forget(m, i);
             return .{ .changed_users = outcome.changed.items, .refused = outcome.refused.items };
         }
         if (try outbox.remove(&t, id)) |sent| {
-            try share.settled(&t, id, &sent, .taken);
+            switch (sent.kind) {
+                .to_device => try share.settled(&t, id, &sent, .taken),
+                .signatures => try cross_signing.signaturesTaken(&t, sent.body, response, &outcome),
+            }
             try t.commit(.relaxed); // lost: sent again, with the same id
-            return .{};
+            return .{ .refused = outcome.refused.items };
         }
         return error.UnknownRequest;
     }
 
     /// The request got no answer, an error, or an answer `completed` refused. It
     /// will be made again by the next `outgoing`: waiting before that is the
-    /// caller's part. Only a to-device message the server refused is dropped; if
-    /// it carried a room key, `prepareRoom` makes a new one for the same devices.
+    /// caller's part. Dropped is only what the server refused of three kinds: a
+    /// to-device message (if it carried a room key, `prepareRoom` makes a new one
+    /// for the same devices), signatures, and new cross-signing keys, also when
+    /// the user did not consent: `bootstrapCrossSigning` makes others.
     pub fn failed(m: *Machine, id: *const RequestId, why: Failure) CompleteError!void {
         if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
             m.upload = null;
@@ -283,9 +308,131 @@ pub const Machine = struct {
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
+        if (m.isSigningUpload(id)) {
+            if (why == .refused) {
+                try cross_signing.refused(&t);
+                try t.commit(.durable);
+            }
+            m.signing_upload = null;
+            return;
+        }
         const sent = try outbox.remove(&t, id) orelse return error.UnknownRequest;
         if (why == .retry) return;
         try share.settled(&t, id, &sent, .refused);
+        try t.commit(.durable);
+    }
+
+    fn isSigningUpload(m: *const Machine, id: *const RequestId) bool {
+        return if (m.signing_upload) |up| std.mem.eql(u8, &up, id) else false;
+    }
+
+    pub const BootstrapWhen = cross_signing.When;
+    pub const BootstrapError = cross_signing.BootstrapError;
+    pub const ImportCrossSigningError = cross_signing.ImportError;
+    pub const VerifyError = cross_signing.VerifyError;
+
+    /// Make cross-signing keys for our user. They are the user's identity once
+    /// the server has taken them: complete the `signing_keys_upload` that
+    /// `outgoing` has now, and the signature for this device that comes after it.
+    ///
+    /// Then put the private keys (`exportCrossSigning`) into secret storage, or the
+    /// user's next device cannot get them.
+    pub fn bootstrapCrossSigning(m: *Machine, io: std.Io, when: BootstrapWhen) BootstrapError!void {
+        return burn.run(burn.machine_burn, BootstrapError!void, bootstrapBody, .{ m, io, when });
+    }
+
+    fn bootstrapBody(m: *Machine, io: std.Io, when: BootstrapWhen) BootstrapError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.bootstrap(&t, io, when);
+        if (t.writes.count() == 0) return;
+        try t.commit(.durable);
+        m.signing_upload = null; // it had other keys
+    }
+
+    pub fn crossSigningStatus(m: *Machine) Error!CrossSigningStatus {
+        return burn.run(burn.machine_burn, Error!CrossSigningStatus, statusBody, .{m});
+    }
+
+    fn statusBody(m: *Machine) Error!CrossSigningStatus {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return cross_signing.status(&t);
+    }
+
+    /// The private keys of our user's identity that are here. `wipe` them after use.
+    pub fn exportCrossSigning(m: *Machine, out: *CrossSigningKeys) Error!void {
+        return burn.run(burn.machine_burn, Error!void, exportBody, .{ m, out });
+    }
+
+    fn exportBody(m: *Machine, out: *CrossSigningKeys) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.@"export"(&t, out);
+    }
+
+    /// Take the private keys of our user's identity, from secret storage for
+    /// example. Those that are null stay as they were. With the master key here the
+    /// identity counts as verified; with the self-signing key, this device is signed.
+    pub fn importCrossSigning(m: *Machine, io: std.Io, keys: *const CrossSigningKeys) ImportCrossSigningError!void {
+        return burn.run(burn.machine_burn, ImportCrossSigningError!void, importBody, .{ m, io, keys });
+    }
+
+    fn importBody(m: *Machine, io: std.Io, keys: *const CrossSigningKeys) ImportCrossSigningError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.import(&t, io, keys);
+        try t.commit(.durable);
+    }
+
+    /// Delete the private master key here, for a client whose store is not a safe
+    /// place: the specification forbids it to keep that key ("Key and signature
+    /// security"). The identity stays verified, and the other two keys do the daily work.
+    pub fn forgetMasterKey(m: *Machine) Error!void {
+        return burn.run(burn.machine_burn, Error!void, forgetMasterKeyBody, .{m});
+    }
+
+    fn forgetMasterKeyBody(m: *Machine) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.forgetMasterKey(&t);
+        try t.commit(.durable);
+    }
+
+    /// Our user has made sure, by comparing it with `user` in some other way, that
+    /// `Identity.master_key` is theirs. For another user this makes a signature with
+    /// the user-signing key; `identity` says `verified` when the server shows it. Our
+    /// own identity is verified at once.
+    ///
+    /// `master_key` is the key that was compared, not one read again afterwards.
+    pub fn verifyUser(m: *Machine, io: std.Io, user: []const u8, master_key: *const [32]u8) VerifyError!void {
+        return burn.run(burn.machine_burn, VerifyError!void, verifyUserBody, .{ m, io, user, master_key });
+    }
+
+    fn verifyUserBody(m: *Machine, io: std.Io, user: []const u8, master_key: *const [32]u8) VerifyError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.verifyUser(&t, io, user, master_key);
+        try t.commit(.durable);
+    }
+
+    /// Our user knows that the device `id` of ours, whose ed25519 key is `key`, is in
+    /// the right hands: sign it with the self-signing key, for everybody.
+    pub fn verifyDevice(m: *Machine, io: std.Io, id: []const u8, key: *const [32]u8) VerifyError!void {
+        return burn.run(burn.machine_burn, VerifyError!void, verifyDeviceBody, .{ m, io, id, key });
+    }
+
+    fn verifyDeviceBody(m: *Machine, io: std.Io, id: []const u8, key: *const [32]u8) VerifyError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try cross_signing.verifyDevice(&t, io, id, key);
         try t.commit(.durable);
     }
 

@@ -15,6 +15,8 @@
 //!   the account's one-time key, the room key stored.
 //! - **`room`** — `encrypt` with the stored outbound key, `decrypt` with the
 //!   stored inbound one.
+//! - **`signing`** — new cross-signing keys offered and taken, this device and
+//!   another user signed, the private keys given out and taken back.
 //!
 //! Public by contract (`public.zig`): signatures, encrypted messages, and the
 //! text of a decrypted message, because it is JSON.
@@ -72,13 +74,13 @@ const TaintStore = struct {
     fn get(ctx: *anyopaque, gpa: Allocator, table: store.Table, key: []const u8) store.Store.GetError!?[]u8 {
         const s: *TaintStore = @ptrCast(@alignCast(ctx));
         const v = try s.memory.store().get(gpa, table, key) orelse return null;
-        if (s.on) taintRecord(table, v);
+        if (s.on) taintRecord(table, key, v);
         return v;
     }
     fn scan(ctx: *anyopaque, arena: Allocator, table: store.Table, prefix: []const u8, after: ?[]const u8, limit: usize) store.Store.GetError![]store.Store.Entry {
         const s: *TaintStore = @ptrCast(@alignCast(ctx));
         const entries = try s.memory.store().scan(arena, table, prefix, after, limit);
-        if (s.on) for (entries) |e| taintRecord(table, @constCast(e.value));
+        if (s.on) for (entries) |e| taintRecord(table, e.key, @constCast(e.value));
         return entries;
     }
     fn commit(ctx: *anyopaque, guard: store.Store.Guard, ops: []const store.Store.Op, durability: store.Durability) store.Store.CommitError!void {
@@ -102,7 +104,19 @@ fn taintEach(bytes: []u8, clean: []const u8, secret: []const u8) void {
     if (from == 0) @panic("the secret is not in the record");
 }
 
-fn taintRecord(table: store.Table, v: []u8) void {
+fn taintRecord(table: store.Table, key: []const u8, v: []u8) void {
+    if (table == .meta and std.mem.startsWith(u8, key, "cross_signing")) {
+        // Version, then three optional seeds.
+        var at: usize = 1;
+        for (0..3) |_| {
+            const here = v[at] == 1;
+            at += 1;
+            if (!here) continue;
+            memcheck.makeMemUndefined(v[at..][0..32]);
+            at += 32;
+        }
+        return;
+    }
     switch (table) {
         .outbound, .inbound, .olm_sessions => {},
         else => return,
@@ -149,6 +163,8 @@ const Party = struct {
     keys: Value = .null,
     one_time_keys: std.json.ObjectMap = .empty,
     inbox: std.ArrayList(Value) = .empty,
+    /// Master, self-signing, user-signing.
+    cross_signing: ?[3]Value = null,
 
     fn open(p: *Party, gpa: Allocator, io: std.Io) !void {
         p.stored = .{ .memory = .init(gpa) };
@@ -186,7 +202,13 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
         .keys_query => {
             for (people) |p| if (sent.get("device_keys").?.object.contains(p.user))
                 try found.object.put(arena, p.user, try object(arena, p.device, p.keys));
-            return object(arena, "device_keys", found);
+            var out = try object(arena, "device_keys", found);
+            for ([_][]const u8{ "master_keys", "self_signing_keys", "user_signing_keys" }, 0..) |name, i| {
+                var list: std.json.ObjectMap = .empty;
+                for (people) |p| if (p.cross_signing) |keys| try list.put(arena, p.user, keys[i]);
+                try out.object.put(arena, name, .{ .object = list });
+            }
+            return out;
         },
         .keys_claim => {
             for (people) |p| if (sent.get("one_time_keys").?.object.contains(p.user)) {
@@ -204,6 +226,11 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
             };
             return found;
         },
+        .signing_keys_upload => {
+            from.cross_signing = .{ sent.get("master_key").?, sent.get("self_signing_key").?, sent.get("user_signing_key").? };
+            return found;
+        },
+        .signatures_upload => return found,
     }
 }
 
@@ -213,7 +240,7 @@ fn object(arena: Allocator, name: []const u8, value: Value) !Value {
     return .{ .object = map };
 }
 
-const Target = enum { upload, share, receive, room };
+const Target = enum { upload, share, receive, room, signing };
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
@@ -250,6 +277,23 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         }
         try pump(arena, io, people, p);
         if (target == .upload) return;
+    }
+
+    if (target == .signing) {
+        try bob.machine.bootstrapCrossSigning(io, .missing);
+        try pump(arena, io, people, bob);
+        try alice.machine.trackUsers(&.{bob.user});
+        try pump(arena, io, people, alice);
+        if (taint) alice.taint();
+        alice.stored.written = written;
+        try alice.machine.bootstrapCrossSigning(io, .missing);
+        for (0..2) |_| try pump(arena, io, people, alice);
+        try alice.machine.verifyUser(io, bob.user, &(try alice.machine.identity(bob.user)).?.master_key);
+        var keys: root.CrossSigningKeys = .{};
+        try alice.machine.exportCrossSigning(&keys);
+        try alice.machine.importCrossSigning(io, &keys);
+        if (!(try alice.machine.crossSigningStatus()).complete()) return error.KeysMissing;
+        return pump(arena, io, people, alice);
     }
 
     try prepare(arena, io, people, alice, &.{ alice.user, bob.user });

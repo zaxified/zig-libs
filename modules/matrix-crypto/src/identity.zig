@@ -107,6 +107,9 @@ pub const Refusal = enum {
     not_our_keys,
     /// More devices than a user can have here.
     too_many_devices,
+    /// A signature of ours the server did not take; `Refused.key` is the device
+    /// or the cross-signing key it was for.
+    signature_refused,
 };
 
 pub fn Checked(comptime T: type) type {

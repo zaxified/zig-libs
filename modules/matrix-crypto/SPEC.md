@@ -47,6 +47,22 @@ A user is verified when our own identity is verified and our user-signing key si
 
 The limit of trust on first use: a server that shows a false master key from the beginning is found only by verifying the user.
 
+### Our own cross-signing keys
+
+`bootstrapCrossSigning` makes the three keys and stores them as *waiting*; `outgoing` offers them (`signing_keys_upload`, which needs the user's consent) until the server takes them. They become our user's identity when the upload is answered or when `/keys/query` shows them, whichever is first. If the server refuses them they are no longer offered but still kept: an earlier try may have been taken whose answer was lost, and then the server shows them.
+
+| Who says so | What it proves |
+|---|---|
+| the private master key is here | the identity is ours (`verified`) |
+| `verifyUser` with our own user id | the user compared the master key; this device signs it for our other devices |
+| the private self-signing or user-signing key is here | nothing: the server can list those keys under a master key of its own. They are kept, and used once the identity is verified |
+
+- `importCrossSigning` takes only keys whose public halves are the identity stored now. A set that belongs to an identity the server no longer shows stays in the store and is neither exported nor used; it is in use again if that identity returns.
+- A verification names the key that was compared; if another one is stored by then, it is `error.KeyChanged`. A user who has a device named like one of the user's cross-signing keys cannot be verified ("Key and signature security", rule 3).
+- A signature goes to the server with the object it is for and without the signatures others made. `signed by us` is believed when the server shows the signature, not when it is sent. One it did not take is reported in `Completed.refused`.
+- After `.reset` nothing signed with the old keys counts: everybody who was verified is in `verification_violation`, as in the SDK.
+- `forgetMasterKey` is for a store that is not a safe place, where the specification forbids the key.
+
 ### Olm sessions and to-device events
 
 - A pre-key message opens the session it names, or makes a new one; a normal message is tried on every session of its sender key. Five sessions are kept per sender key (the specification asks for four or more); the one used for receiving the longest time ago goes first.
@@ -93,6 +109,7 @@ A device that is served late gets the session from its current place, not from t
 | sharing a key and the server's answer | the requests and, for each device, that the key is on its way | the same requests again; `prepareRoom` makes no second ones and waits for them |
 | `encrypt` and sending the event | the place in the session is used up | a gap, which readers do not mind; no place is used twice |
 | `decrypt` and the next durable commit | the message's place may be forgotten | decrypting it again writes it again |
+| the server's answer of `/keys/device_signing/upload` and `completed` | the keys still waiting | offered again, or found in the next `/keys/query` |
 | `receiveSync` and the caller's handling of `SyncResult` | keys and sessions are stored | the client's own to-device events of that sync are lost |
 | the answer of `/keys/query` or `/keys/claim` and `completed` | the question is still open | asked again; one one-time key of the other device is lost |
 | the server's answer of `/keys/upload` and `completed` | the keys still marked as not uploaded | the same upload again; if another device claimed one of those keys meanwhile, a second claim of it fails once |
@@ -111,6 +128,9 @@ A device that is served late gets the session from its current place, not from t
 10. **A changed identity of a member stops writing until the user accepts it** (same section: SHOULD prevent sending without acknowledging the change). The SDK stops only for users who were verified, and not in every strategy: `.ignore_pin_violations = true`.
 11. **`setLocalTrust` decides about a device in every mode.** The SDK's `IdentityBasedStrategy` does not look at it.
 12. **A user who leaves ends the session also when no device of that user got the key** (section "`m.megolm.v1.aes-sha2`", since v1.19: assume that the user has it from somebody else).
+13. **Only the private master key proves our identity.** The SDK marks it verified when no imported key is a wrong one, so the self-signing key alone is enough there.
+14. **New cross-signing keys count after the server has taken them.** The SDK uses them from `bootstrap_cross_signing` on, so a refused upload leaves it with an identity nobody else sees.
+15. **The server cannot make us delete our private keys.** The SDK deletes them when `/keys/query` shows another identity; here they stay, unused, and are used again when the identity returns.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -151,7 +171,7 @@ The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share` and 23 in `room`: co
 
 ## Open
 
-- Cross-signing; key requests and secret sharing; verification; backup; attachments.
+- Key requests and secret sharing; verification; backup; attachments.
 
 ## Backlog / deferred
 

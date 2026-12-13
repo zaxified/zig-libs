@@ -515,7 +515,7 @@ fn sendNotices(t: *Txn, io: std.Io, now_ms: i64, room: []const u8, session_id: [
 /// The server took request `id`, or will not take it.
 pub fn settled(t: *Txn, id: *const request.RequestId, sent: *const outbox.Sent, how: enum { taken, refused }) txn.Error!void {
     const to = sent.share orelse return;
-    for (sent.messages.object.keys(), sent.messages.object.values()) |user, by_device| for (by_device.object.keys()) |name| {
+    for (sent.body.object.keys(), sent.body.object.values()) |user, by_device| for (by_device.object.keys()) |name| {
         const key = try t.key(&.{ to.room, to.session_id, user, name });
         var s = try t.get(Share, .shares, key) orelse continue; // the session was replaced
         if (!std.mem.eql(u8, s.request, id)) continue; // there is a newer request

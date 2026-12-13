@@ -6,6 +6,7 @@
 const std = @import("std");
 const matrix_json = @import("matrix-json");
 const account = @import("account.zig");
+const cross_signing = @import("cross_signing.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
 const machine = @import("machine.zig");
@@ -66,8 +67,10 @@ pub const Outcome = struct {
     arena: Allocator,
     changed: std.ArrayList([]const u8) = .empty,
     refused: std.ArrayList(machine.Refused) = .empty,
+    /// Our new cross-signing keys are our user's identity now.
+    new_own_keys: bool = false,
 
-    fn refuse(o: *Outcome, user: []const u8, name: []const u8, why: identity.Refusal) Allocator.Error!void {
+    pub fn refuse(o: *Outcome, user: []const u8, name: []const u8, why: identity.Refusal) Allocator.Error!void {
         try o.refused.append(o.arena, .{ .user = try o.arena.dupe(u8, user), .key = try o.arena.dupe(u8, name), .why = why });
     }
 };
@@ -78,6 +81,9 @@ pub fn answered(t: *Txn, now_ms: i64, p: *const todo.Pending, response: Value, o
     // Our own first: whether the others are verified depends on it.
     for ([_]bool{ true, false }) |ours| for (p.items) |asked| {
         if (std.mem.eql(u8, asked.key, t.m.user_id) != ours) continue;
+        // Asked before something changed, maybe by ourselves: the answer could
+        // bring the identity back that our user has just replaced.
+        if (ours) if (try t.get(todo.Todo, .dirty, asked.key)) |d| if (d.since != asked.since) continue;
         try todo.answered(t, now_ms, .dirty, asked, try answerFor(t, now_ms, asked.key, response, out));
     };
 }
@@ -95,7 +101,8 @@ fn answerFor(t: *Txn, now_ms: i64, user: []const u8, response: Value, out: *Outc
     return true;
 }
 
-fn updateIdentity(t: *Txn, user: []const u8, response: Value, out: *Outcome) txn.Error!bool {
+/// Take the cross-signing keys `response` lists for `user`.
+pub fn updateIdentity(t: *Txn, user: []const u8, response: Value, out: *Outcome) txn.Error!bool {
     const a = t.arena();
     const ours = std.mem.eql(u8, user, t.m.user_id);
     const listed_master = json.get(json.get(response, "master_keys") orelse return false, user) orelse return false;
@@ -116,6 +123,7 @@ fn updateIdentity(t: *Txn, user: []const u8, response: Value, out: *Outcome) txn
         };
     };
 
+    if (ours and try cross_signing.shown(t, &master.key)) out.new_own_keys = true;
     const old = try t.get(IdentityRecord, .identities, user);
     if (old) |o| if (std.mem.eql(u8, o.master, master.text) and std.mem.eql(u8, o.self_signing, self_signing.text) and
         (user_signing == null or std.mem.eql(u8, o.user_signing.?, user_signing.?.text))) return false;
@@ -134,6 +142,8 @@ fn updateIdentity(t: *Txn, user: []const u8, response: Value, out: *Outcome) txn
     if (ours) {
         // Another master key: whatever verified the old one says nothing of it.
         if (old) |o| new.own_verified = o.own_verified and std.mem.eql(u8, &o.master_key, &master.key);
+        if (try cross_signing.holds(t, &master.key)) new.own_verified = true;
+        if (new.own_verified) new.previously_verified = true;
         try t.put(.identities, user, new);
         if (old == null or !std.meta.eql(old.?.user_signing_key, new.user_signing_key) or old.?.own_verified != new.own_verified)
             try ownKeysChanged(t);
