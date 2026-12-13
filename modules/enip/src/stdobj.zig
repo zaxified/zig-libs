@@ -471,13 +471,10 @@ pub fn portAttribute(cfg: PortConfig, attr: u16, buf: []u8) ?usize {
 
 // ── Assembly object (class 0x04, CIP Vol 1 ch. 5-5) ─────────────────────────
 
-/// Class revision the Assembly object reports. Vol 1 fixes it at `2`
-/// (OpENer: "according to the CIP spec currently this has to be 2").
+/// Class revision the Assembly object reports: `2`, which OpENer 2.3 reports
+/// too.
 pub const assembly_revision: u16 = 2;
-/// Highest class attribute number reported (class attribute 6) and highest
-/// instance attribute number (class attribute 7), as OpENer's class object
-/// builds them for the Assembly class.
-pub const assembly_max_class_attribute: u16 = 7;
+/// Highest instance attribute number reported (class attribute 7).
 pub const assembly_max_instance_attribute: u16 = 4;
 
 /// Instance attribute numbers (Vol 1 Table 5-5.2): 3 is the data (a byte
@@ -523,11 +520,42 @@ pub fn assemblyFind(list: []const Assembly, id: u32) ?*const Assembly {
     return null;
 }
 
+/// What the class object (instance 0) of one standard class reports.
+pub const ClassObject = struct {
+    /// Class attribute 1.
+    revision: u16,
+    /// Class attribute 2: the **highest instance number** (not the count).
+    max_instance: u16,
+    /// Class attribute 3.
+    instances: u16,
+    /// Class attribute 7: the highest instance attribute number served.
+    max_instance_attribute: u16,
+};
+
+/// Class attribute 6, the highest class attribute served (7).
+pub const max_class_attribute: u16 = 7;
+
+/// Writes class attribute `attr` of a class object into `buf`: 1 revision,
+/// 2 highest instance number, 3 number of instances, 6 highest class
+/// attribute, 7 highest instance attribute, all `UINT`; the optional-attribute
+/// lists (4, 5) are not readable singly. `null` when `attr` is not served.
+pub fn classAttribute(c: ClassObject, attr: u16, buf: []u8) ?usize {
+    const v: u16 = switch (attr) {
+        1 => c.revision,
+        2 => c.max_instance,
+        3 => c.instances,
+        6 => max_class_attribute,
+        7 => c.max_instance_attribute,
+        else => return null,
+    };
+    putU16(buf, v);
+    return 2;
+}
+
 /// Writes class attribute `attr` of the Assembly class (instance 0) into
-/// `buf`, or returns `null` when it is not served. As OpENer: 1 revision,
-/// 2 largest instance id, 3 number of instances, 6 highest class attribute,
-/// 7 highest instance attribute, all `UINT`; the optional-attribute lists (4,
-/// 5) are not readable singly.
+/// `buf`, or returns `null` when it is not served: `classAttribute` over the
+/// configured instances (measured on OpENer 2.3: class revision 2, highest
+/// class attribute 7, highest instance attribute 4).
 pub fn assemblyClassAttribute(list: []const Assembly, attr: u16, buf: []u8) ?usize {
     var max: u16 = 0;
     var count: u16 = 0;
@@ -536,16 +564,12 @@ pub fn assemblyClassAttribute(list: []const Assembly, attr: u16, buf: []u8) ?usi
         count += 1;
         max = @max(max, a.instance);
     }
-    const v: u16 = switch (attr) {
-        1 => assembly_revision,
-        2 => max,
-        3 => count,
-        6 => assembly_max_class_attribute,
-        7 => assembly_max_instance_attribute,
-        else => return null,
-    };
-    putU16(buf, v);
-    return 2;
+    return classAttribute(.{
+        .revision = assembly_revision,
+        .max_instance = max,
+        .instances = count,
+        .max_instance_attribute = assembly_max_instance_attribute,
+    }, attr, buf);
 }
 
 /// The general status of `Set_Attribute_Single` on attribute `attr` of `a`
