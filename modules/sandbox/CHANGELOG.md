@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **FIX (unreleased code):** `notify.recvFd` closes the descriptors of a message that carries more than one (they stayed open in the supervisor), `Notifier.addFd` answers a negative descriptor with `error.BadDescriptor` instead of a safety panic, and the description of `killable_recv` is corrected: it protects the wait AFTER the notification is received, and now has a test.
 - **2026-12-13** — **Evidence + ADDITIVE:** `tools/notif_interop.zig` (+ `tools/c_oracle/noracle.c`, run by `zig build interop-sandbox`) drives libseccomp's `seccomp_notify_*` through its public API in both directions (a libseccomp target answered by `seccomp.notify`, this module's target answered by libseccomp: value, errno, CONTINUE, a killed target, struct sizes, the `SCMP_ACT_NOTIFY` word): 78 checks, 0 mismatches. `notify.validateSizes` is the pure size policy behind `checkedSizes`; `readTarget` reads into the slice left instead of computing a length.
 - **2026-12-13** — **ADDITIVE + one BREAKING edge (`Action`):** seccomp user notification, the supervisor side (`SECCOMP_RET_USER_NOTIF`, Linux 5.0+).
   - `seccomp.Action.user_notif` (BREAKING only for an exhaustive `switch` over `Action`, which needs the new arm); `build`/`buildRules` accept it as a rule or default action.

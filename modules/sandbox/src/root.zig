@@ -1195,9 +1195,13 @@ pub const seccomp = struct {
         /// `TSYNC_ESRCH` so that a failure is reported as an error and not as a
         /// positive tid in place of the descriptor).
         tsync: bool = false,
-        /// `WAIT_KILLABLE_RECV` (Linux 5.19): a target waiting for its
-        /// notification to be RECEIVED can be killed by a fatal signal even
-        /// with no supervisor running. A kernel without it refuses the install.
+        /// `WAIT_KILLABLE_RECV` (Linux 5.19): once the supervisor has received
+        /// the notification, the target's wait ends only with the answer or a
+        /// fatal signal; a handled signal waits for the answer instead of
+        /// ending the call with `EINTR`. Without it the target may restart a
+        /// call whose effect the supervisor has already carried out. Signals
+        /// before the notification is received interrupt as usual. A kernel
+        /// without the flag refuses the install.
         killable_recv: bool = false,
     };
 

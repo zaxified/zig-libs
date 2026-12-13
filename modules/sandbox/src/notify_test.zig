@@ -209,6 +209,11 @@ test "notify.validateSizes: larger kernel structs are served, smaller or oversiz
     try testing.expectError(error.SizeMismatch, notify.validateSizes(.{ .notif = 80, .notif_resp = 24, .data = 63 }));
 }
 
+test "notify.addFd: a negative descriptor is refused, not a crash" {
+    const n: Notifier = .{ .fd = -1, .sizes = std.mem.zeroes(notify.Sizes) };
+    try testing.expectError(error.BadDescriptor, n.addFd(1, -1, .{}));
+}
+
 test "notify: Reply.errno is 1..4095, checked before the kernel is asked" {
     const dead: Notifier = .{ .fd = -1, .sizes = .{ .notif = 80, .notif_resp = 24, .data = 64 } };
     try testing.expectError(error.InvalidReply, dead.respond(1, .{ .errno = 0 }));
@@ -239,6 +244,23 @@ test "notify: sendFd/recvFd carry a descriptor, close-on-exec on the receiving s
     // No control message: not a descriptor.
     try testing.expectEqual(@as(usize, 1), linux.write(sv[0], "x", 1));
     try testing.expectError(error.NoDescriptor, notify.recvFd(sv[1]));
+    // Two descriptors in one message: refused, and neither stays open here.
+    const free_before = linux.dup(sv[0]);
+    _ = linux.close(@intCast(free_before));
+    var byte: [1]u8 = .{0};
+    var iov = [1]std.posix.iovec_const{.{ .base = &byte, .len = 1 }};
+    var ctl: [24]u8 align(8) = @splat(0);
+    std.mem.writeInt(usize, ctl[0..8], 24, .little);
+    std.mem.writeInt(i32, ctl[8..12], linux.SOL.SOCKET, .little);
+    std.mem.writeInt(i32, ctl[12..16], linux.SCM.RIGHTS, .little);
+    std.mem.writeInt(i32, ctl[16..20], p[0], .little);
+    std.mem.writeInt(i32, ctl[20..24], p[0], .little);
+    const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &ctl, .controllen = ctl.len, .flags = 0 };
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sendmsg(sv[0], &msg, 0)));
+    try testing.expectError(error.NoDescriptor, notify.recvFd(sv[1]));
+    const free_after = linux.dup(sv[0]);
+    _ = linux.close(@intCast(free_after));
+    try testing.expectEqual(free_before, free_after);
     // Peer closed: an error, never a descriptor.
     var q: [2]i32 = undefined;
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &q)));
@@ -645,6 +667,31 @@ test "notify rule 4: a target interrupted by a signal leaves an invalid id; answ
     try waitInvalid(&rig.n, req.id);
     try testing.expectError(error.TargetGone, rig.n.respond(req.id, .{ .value = 7 }));
     try testing.expectError(error.TargetGone, rig.n.respond(req.id, .unsafe_continue));
+    try testing.expect(exitedWith(try rig.finish(), 0));
+}
+
+fn bodySignalThenValue() u8 {
+    var act: linux.Sigaction = .{
+        .handler = .{ .handler = onUsr1 },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    if (linux.errno(linux.sigaction(.USR1, &act, null)) != .SUCCESS) return 2;
+    return if (sys0(.getppid) == 7) 0 else 1;
+}
+
+test "notify rule 4: with killable_recv a handled signal does not end the wait of a received notification" {
+    try requireNotif();
+    if (!kernelAtLeast(5, 19)) return error.SkipZigTest;
+    const prog = try buildRules(&notify_getppid, .allow);
+    defer testing.allocator.free(prog);
+    var rig = try Rig.start(prog, .{ .body = bodySignalThenValue, .listener = .{ .killable_recv = true } });
+    errdefer rig.abort();
+    const req = try next(&rig.n);
+    _ = linux.kill(rig.pid, .USR1);
+    sleepMs(100); // without the flag the call has returned EINTR by now (the test above)
+    try testing.expect(rig.n.idValid(req.id));
+    try rig.n.respond(req.id, .{ .value = 7 });
     try testing.expect(exitedWith(try rig.finish(), 0));
 }
 

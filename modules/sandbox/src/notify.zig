@@ -36,7 +36,8 @@
 //!    (SIGKILL), or hit by a signal whose handler is not restarted (the call
 //!    returns `EINTR`). The id is then invalid: `idValid` is false and
 //!    `respond`/`addFd` fail with `error.TargetGone`. A supervisor treats that
-//!    as "nothing to do", never as a fault.
+//!    as "nothing to do", never as a fault. `ListenerOptions.killable_recv`
+//!    rules the interruption out from `recv` on; death stays possible.
 //! 5. **Answer once.** A second `respond` for one id fails
 //!    (`error.AlreadyAnswered`, or `TargetGone` once the target has left).
 //! 6. **The supervisor must not run under the filter it supervises**: a
@@ -68,8 +69,8 @@ pub const Sizes = linux.SECCOMP.notif_sizes;
 /// demands of the receive buffer).
 pub const buf_cap = 512;
 
-/// `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` (Linux 5.19): the target waits
-/// killably until the supervisor has received its notification.
+/// `SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV` (Linux 5.19): once the supervisor
+/// has received the notification, only a fatal signal ends the target's wait.
 pub const FILTER_FLAG_WAIT_KILLABLE_RECV: u32 = 1 << 5;
 
 /// `SECCOMP_GET_NOTIF_SIZES`: the sizes this kernel uses, or null on a kernel
@@ -300,6 +301,7 @@ pub const Notifier = struct {
     /// target's table. Returns the descriptor number in the TARGET. With
     /// `options.send` the same step answers the syscall with that number.
     pub fn addFd(self: *const Notifier, id: u64, srcfd: i32, options: AddFdOptions) AddFdError!i32 {
+        if (srcfd < 0) return error.BadDescriptor;
         var req: linux.SECCOMP.notif_addfd = .{
             .id = id,
             .flags = (if (options.newfd != null) @as(u32, linux.SECCOMP.ADDFD_FLAG.SETFD) else 0) |
@@ -456,7 +458,10 @@ pub fn sendFd(sock: i32, fd: i32) PassError!void {
 }
 
 /// Receive a descriptor sent by `sendFd` (close-on-exec). The new descriptor
-/// number is the caller's to close.
+/// number is the caller's to close. A message that carries anything but exactly
+/// one descriptor is `error.NoDescriptor`, and what it carried is closed: the
+/// sender may be the confined process and must not be able to fill the
+/// supervisor's descriptor table.
 pub fn recvFd(sock: i32) PassError!i32 {
     var byte: [1]u8 = undefined;
     var iov = [1]std.posix.iovec{.{ .base = &byte, .len = 1 }};
@@ -484,6 +489,13 @@ pub fn recvFd(sock: i32) PassError!i32 {
     const len = std.mem.readInt(usize, ctl[0..8], .little);
     const level = std.mem.readInt(i32, ctl[8..12], .little);
     const typ = std.mem.readInt(i32, ctl[12..16], .little);
-    if (len != cmsg_len or level != linux.SOL.SOCKET or typ != linux.SCM.RIGHTS) return error.NoDescriptor;
+    if (level != linux.SOL.SOCKET or typ != linux.SCM.RIGHTS) return error.NoDescriptor;
+    if (len != cmsg_len) {
+        // The buffer has room for a second descriptor; the kernel dropped the rest.
+        var at: usize = 16;
+        while (at + 4 <= @min(len, cmsg_space)) : (at += 4)
+            _ = linux.close(std.mem.readInt(i32, ctl[at..][0..4], .little));
+        return error.NoDescriptor;
+    }
     return std.mem.readInt(i32, ctl[16..20], .little);
 }

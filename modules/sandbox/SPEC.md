@@ -400,8 +400,8 @@ findListenerFd), `sendFd`/`recvFd`. Decisions:
   value is the descriptor); a failed sync is `ESRCH`, mapped to `ThreadSyncFailed`.
 - **Race rules** (the module comment of `notify.zig`): open `/proc/<pid>/mem`, validate the id, read at most the
   caller's buffer, validate again, wipe on failure; `unsafe_continue` is not a decision; supervisor death is `ENOSYS`
-  for the target and needs every copy of the descriptor closed; a killed or interrupted target is `TargetGone`; one
-  answer per id; the supervisor must not run under its own filter.
+  for the target and needs every copy of the descriptor closed; a killed or interrupted target is `TargetGone`
+  (`killable_recv` rules the interruption out once the notification is received); one answer per id; the supervisor must not run under its own filter.
 - **Hand-over trap.** Under a default of `user_notif` the target's `sendmsg` is notified and nobody can answer:
   the supervisor takes the descriptor with `pidfd_getfd` (`findListenerFd` + `takeFrom`), or the filter allows
   `sendmsg`. Both are tested.
@@ -418,7 +418,7 @@ host, a supervisor under Yama `ptrace_scope` 2 (`takeFrom` and `readTarget` need
 
 ### Mutation record, user notification (2026-12-13)
 
-16 hand-written mutants of `notify.zig` and `installListener` (tables in the wave-18 campaign directory; each run
+16 hand-written mutants of `notify.zig` and `installListener` (each run
 as one `scripts/modtest sandbox`): 13 killed at once, 3 survived and were dealt with. The first-`idValid` removal in
 `readTarget` is equivalent (the final check catches a dead target; only a reused pid tells them apart, which no
 test can arrange). The `pread` length `buf.len - got` became a slice length (`dst.len`) that cannot be wrong.
