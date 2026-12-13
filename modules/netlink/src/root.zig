@@ -117,6 +117,8 @@ pub const Encap = encap.Encap;
 pub const EncapInfo = encap.EncapInfo;
 pub const MultipathIterator = ext.MultipathIterator;
 pub const Nexthop = ext.Nexthop;
+pub const NexthopBucket = ext.NexthopBucket;
+pub const ResilientSpec = ext.ResilientSpec;
 pub const NexthopSpec = ext.NexthopSpec;
 pub const GroupMember = ext.GroupMember;
 pub const KindInfo = ext.KindInfo;
@@ -1217,6 +1219,10 @@ fn matchAddress(a: Address, f: Filter) bool {
 fn matchRoute(r: Route, f: Filter) bool {
     if (f.family) |fam| if (r.family != fam) return false;
     if (f.ifindex) |ifi| if (r.oif != ifi) return false;
+    return true;
+}
+
+fn matchAnyBucket(_: NexthopBucket, _: Filter) bool {
     return true;
 }
 
@@ -2791,6 +2797,29 @@ pub const Socket = struct {
             codec.NLM_F_REQUEST,
             .{ .id = id },
         ), ext.RTM_NEWNEXTHOP);
+    }
+
+    /// One bucket of a resilient nexthop group (`ip nexthop bucket get id G
+    /// index I`); `error.NotFound` when there is none.
+    pub fn nexthopBucketGet(self: *Socket, group_id: u32, index: u16) LookupError!NexthopBucket {
+        return self.getOp(NexthopBucket, ext.parseNexthopBucket, try ext.buildNexthopBucketGet(
+            self.gpa,
+            self.nextSeq(),
+            group_id,
+            index,
+        ), ext.RTM_NEWNEXTHOPBUCKET);
+    }
+
+    /// Dump the buckets of every resilient group (`ip nexthop bucket show`),
+    /// or only those of `group_id` (filtered here).
+    pub fn nexthopBuckets(self: *Socket, group_id: ?u32) DumpError![]NexthopBucket {
+        const all = try self.dump(NexthopBucket, ext.parseNexthopBucket, matchAnyBucket, ext.RTM_GETNEXTHOPBUCKET, ext.RTM_NEWNEXTHOPBUCKET, ext.nhmsg_len, .{});
+        const want = group_id orelse return all;
+        defer self.gpa.free(all);
+        var kept: std.ArrayList(NexthopBucket) = .empty;
+        errdefer kept.deinit(self.gpa);
+        for (all) |b| if (b.group_id == want) try kept.append(self.gpa, b);
+        return kept.toOwnedSlice(self.gpa);
     }
 
     /// Dump the nexthop objects (`ip nexthop show`); `filter.family` applies
@@ -8046,6 +8075,28 @@ fn netnsParityOn(nl: *Socket) !void {
         try nl.nexthopAdd(.{ .id = 2, .gateway = &.{ 10, 21, 0, 9 }, .oif = d1.index }, .{});
         netnsStep("nexthopAdd(group)");
         try nl.nexthopAdd(.{ .id = 3, .group = &.{ .{ .id = 1 }, .{ .id = 2, .weight = 4 } } }, .{});
+        netnsStep("nexthopAdd(resilient)");
+        resilient: {
+            nl.nexthopAdd(.{ .id = 30, .group = &.{ .{ .id = 1, .weight = 3 }, .{ .id = 2 } }, .resilient = .{ .buckets = 8, .idle_timer = 6000, .unbalanced_timer = 30000 } }, .{}) catch |err| switch (err) {
+                error.NotSupported, error.InvalidRequest => break :resilient, // kernel before 5.13
+                else => return err,
+            };
+            const rg = try nl.nexthopGet(30);
+            const info = rg.res orelse return error.TestResilientMissing;
+            if (rg.group_type != 1 or info.buckets != 8 or info.idle_timer != 6000 or info.unbalanced_timer != 30000) return error.TestResilientArgs;
+            const bs = try nl.nexthopBuckets(30);
+            defer gpa.free(bs);
+            if (bs.len != 8) return error.TestBucketCount;
+            var on1: usize = 0;
+            for (bs, 0..) |b, i| {
+                if (b.group_id != 30 or b.index != i) return error.TestBucketIndex;
+                if (b.nh_id == 1) on1 += 1 else if (b.nh_id != 2) return error.TestBucketNh;
+            }
+            // Weight 3:1 over 8 buckets: 6 of them on nexthop 1.
+            if (on1 != 6) return error.TestBucketWeights;
+            const one = try nl.nexthopBucketGet(30, 5);
+            if (one.index != 5 or one.group_id != 30 or one.nh_id != bs[5].nh_id) return error.TestBucketGet;
+        }
         netnsStep("nexthopAdd(blackhole)");
         try nl.nexthopAdd(.{ .id = 4, .blackhole = true }, .{});
         netnsStep("nexthopAdd(fdb)");

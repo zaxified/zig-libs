@@ -161,6 +161,8 @@ back as `Route.encap` / `RouteHop.encap` (`EncapInfo`, segments in `ip route` or
 modules, which a plain container often lacks.
 `LinkChange.vf` (`VfSpec`) sets SR-IOV settings of one virtual function (`ip link set dev PF vf N mac|vlan|qos|proto|rate|min_tx_rate|max_tx_rate|spoofchk|state|trust|query_rss …`); `netlink.vf.VfIterator` decodes an
 `IFLA_VFINFO_LIST`. The kernel only accepts them on a device whose driver has SR-IOV ops.
+`NexthopSpec.resilient` makes a nexthop group resilient (`type resilient buckets N idle_timer T unbalanced_timer T`,
+timers in 1/100 s); `Nexthop.res` reads the arguments back and `nexthopBucketGet` / `nexthopBuckets` read the buckets.
 
 ### Bridges (AF_BRIDGE)
 
@@ -333,7 +335,7 @@ Shared with the other netlink families (see SPEC.md § "Shared codec surface"):
 ## Not provided
 
 Typed models for the bridge's multicast snooping (MDB), per-VLAN options, VLAN tunnel mapping and MRP/CFM/MST,
-for link kinds beyond the ones listed above (they go through `KindData.raw`), for resilient nexthop groups,
+for link kinds beyond the ones listed above (they go through `KindData.raw`), for
 XDP and typed BPF/ILA/IP-tunnel encap routes; qdiscs/filters (sibling `tc`), conntrack (`conntrack`, `nftables`) and other netlink
 protocols' typed APIs; any non-Linux platform. The reasons are in SPEC.md *What is deliberately not done*;
 open gaps are under *Open* and *Backlog / deferred* there.

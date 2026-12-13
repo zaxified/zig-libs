@@ -31,7 +31,7 @@ Surveyed 2026-09-30, re-surveyed 2026-11-02 per `SURVEY-PLAYBOOK.md`. Licences r
 | [zoptia/zoptia0netlink](https://github.com/zoptia/zoptia0netlink) | Zig | Apache-2.0 | 0 | push 2026-05-26 | Its GitHub description: typed access for interfaces, routes, addresses and neighbours. Source not read (licence is not MIT); nothing on bridge/FDB/VLAN in the description. |
 | Zig `std.os.linux` | Zig | MIT | — | Zig 0.16.0 | Constants and syscalls only (this module builds its message types on `linux.NetlinkMessageType`, `linux.IFLA`); no netlink client. *(inferred for the absence of a client)* |
 
-**Where we are ahead:** decode and encode faster than vishvananda/netlink on the same bytes (`tools/bench.zig`; the card's Performance line has the figures); nexthop objects, which vishvananda lacks; the bounds-checked walker; byte-exact goldens. Also: a dependency-free pure-Zig rtnetlink client whose codec is the one every netlink family in this repo shares (`genetlink`, `nl80211`, `ethtool`, `tc`, `wireguard`, `conntrack`, `nftables`); typed bridge/FDB/per-port-VLAN/bridge-port options and `neighborFlush` with iproute2's default mask, pinned by tests; fuzzed, bounds-checked walker with typed errors. **Where we are behind:** only the items listed in *What is deliberately not done* (MDB, per-VLAN options, MRP/CFM/MST, XDP, resilient nexthop groups, other tunnel kinds beyond the raw hatch). Also built: multipath routes + metrics, nexthop objects, `ip route get`, single-link lookups, vxlan/macvlan/ipvlan/vrf/bond/gre/ipip/geneve + raw kind data with read-back, bridge device options, the remaining `ip rule` selectors, address lifetimes, link netns move/group/alias.
+**Where we are ahead:** decode and encode faster than vishvananda/netlink on the same bytes (`tools/bench.zig`; the card's Performance line has the figures); nexthop objects, which vishvananda lacks; the bounds-checked walker; byte-exact goldens. Also: a dependency-free pure-Zig rtnetlink client whose codec is the one every netlink family in this repo shares (`genetlink`, `nl80211`, `ethtool`, `tc`, `wireguard`, `conntrack`, `nftables`); typed bridge/FDB/per-port-VLAN/bridge-port options and `neighborFlush` with iproute2's default mask, pinned by tests; fuzzed, bounds-checked walker with typed errors. **Where we are behind:** only the items listed in *What is deliberately not done* (MDB, per-VLAN options, MRP/CFM/MST, XDP, other tunnel kinds beyond the raw hatch). Also built: multipath routes + metrics, nexthop objects, `ip route get`, single-link lookups, vxlan/macvlan/ipvlan/vrf/bond/gre/ipip/geneve + raw kind data with read-back, bridge device options, the remaining `ip rule` selectors, address lifetimes, link netns move/group/alias.
 
 ## Design & invariants
 The attr/message walker is the security boundary and lives in `codec.zig` — pure, no I/O, no
@@ -399,7 +399,7 @@ fills — `recvEvents` surfaces that as `error.Overrun`, never as a silent gap, 
 re-dump. Joining the `RTNLGRP` groups needs no privilege (rtnetlink's choice); a test pins that.
 
 Refused features (the bridge surface's MDB / per-VLAN options / MRP-CFM-MST, tunnel kinds beyond the typed ones (erspan, FOU/GUE encapsulation attributes), XDP, typed BPF/ILA/IP-tunnel encap,
-resilient nexthop groups, other netlink protocols) are listed with their reasons in *What is deliberately
+other netlink protocols) are listed with their reasons in *What is deliberately
 not done*; all remain reachable through the public codec plus `nextSeq`/`requestAck`.
 
 ## Dump tolerance
@@ -529,7 +529,6 @@ rule's `rule_del`. Plus: a monitor socket opens unprivileged on the host.
 ## What is deliberately not done
 
 - **Bridge surface:** MDB / IGMP-MLD multicast snooping (`RTM_NEWMDB`/`DELMDB`/`GETMDB`, `MDBA_*`) and the bridge's own multicast options (`IFLA_BR_MCAST_*`); VLAN tunnel mapping (`IFLA_BRIDGE_VLAN_TUNNEL_INFO`); per-VLAN options and stats (`BRIDGE_VLANDB_*`, `IFLA_BR_VLAN_STATS_ENABLED`, `RTEXT_FILTER_BRVLAN_COMPRESSED` — the dump decoder *handles* compressed ranges, but the request always asks for the uncompressed form); MRP, CFM and MST (`IFLA_BRIDGE_MRP`/`_CFM`/`_MST`); bridge-port backup port (`IFLA_BRPORT_BACKUP_PORT`), `IFLA_BRPORT_FLUSH` and the read-only STP timers/ids. Reason: only rust-netlink has a typed model for them and none of our consumers does; all reachable through the public codec plus `nextSeq`/`requestAck`.
-- **Resilient nexthop groups** (`NHA_RES_GROUP`) — need a bucket model, no consumer.
 - **`can` as a write-side kind** — the kernel creates a "can" device only through a hardware driver, never by `RTM_NEWLINK` (measured: `ip link add type can` answers "Operation not supported"); the settings (`ip link set can0 type can bitrate …`) are an `RTM_NEWLINK` on an existing index with `IFLA_INFO_DATA`, and `LinkChange` carries no kind data. `can` is therefore read-only here (`KindInfo.can`), as in vishvananda/netlink. `vcan` and `ifb` have no attributes: `KindData.none`.
 - **Other link kinds as typed data** (ip6erspan/erspan, the FOU/GUE `ENCAP_*` attributes and `IFLA_*_COLLECT_METADATA` of the tunnels, ipoib, hsr, macsec, wireguard's link kind (module `wireguard`), …) — reachable through `KindData.raw`; their attribute sets are not yet modelled.
 - **XDP attach** (`IFLA_XDP`) — the attribute carries the file descriptor of a loaded BPF program; loading, verifying and owning programs is `ebpf`'s job, and a fd cannot be built by this module without it.
@@ -547,7 +546,16 @@ rule's `rule_del`. Plus: a monitor socket opens unprivileged on the host.
 ## Backlog / deferred
 
 - **Tunnel extras** (2026-12-12): `IFLA_*_ENCAP_*` (FOU/GUE) and `COLLECT_METADATA` of gre/ip6gre/ip6tnl/ipip/sit, ip6erspan/erspan, and `LinkChange` with kind data (needed to *configure* an existing "can" device). Known gap; the raw hatch covers it.
-- **Resilient nexthop groups** — see *What is deliberately not done*.
+- **Resilient nexthop groups: buckets of a single group by dump filter, `NHA_OP_FLAGS`, bucket replace notifications** (2026-12-13): `nexthopBuckets(group)` dumps every group's buckets and filters here (the kernel filter attributes are not sent); `NHA_OP_FLAGS` (`ip nexthop show` asks for the resilient group's unbalanced time) is not requested, so `ResilientInfo.unbalanced_time` stays 0 on a plain get; no event decoding of `RTM_NEWNEXTHOPBUCKET` notifications. The group itself (create, replace, buckets, timers, read-back) and the bucket get/dump are built.
+- **Reading the VF list of a live device** — see *What is deliberately not done*; needs a link dump with `IFLA_EXT_MASK = RTEXT_FILTER_VF`.
+
+## Resilient nexthop groups (2026-12-13)
+
+`NexthopSpec.resilient = .{ .buckets, .idle_timer, .unbalanced_timer }` makes a group resilient (`group_type` 1 and a nested `NHA_RES_GROUP`, in iproute2's attribute order: id, group, res group, group type); the timers are `USER_HZ` ticks (1/100 s), so `idle_timer 60` of `ip` is 6000. `Nexthop.res` reads the group's arguments back, `Socket.nexthopBucketGet(group, index)` and `nexthopBuckets(group?)` read the buckets (`NexthopBucket`: index, the nexthop it points at, idle time). Evidence: the three requests and the one bucket reply above are iproute2 6.19.0 / kernel bytes frozen in `ext_test.zig` (`gold_res_group`, `gold_res_buckets`, `gold_bucket_get`, `gold_bucket_reply`); the netns test creates a 3:1 group of 8 buckets and checks the kernel placed 6 on the first nexthop and that get and dump agree. A non-resilient group is still sent without `NHA_GROUP_TYPE` (iproute2 sends it as 0; the kernel's default is the same, so the bytes differ and the behaviour does not).
+
+## Mutation record (2026-12-13, routes, hops, encap, SR-IOV, resilient groups)
+
+Delta mutation with schemata over the code added for `RTA_VIA`/`RTA_SRC`, `RTA_ENCAP`, SR-IOV and resilient groups: 79 mutants for the route/encap part, 78 killed, 1 equivalent (`rtnh_len` cast: a hop above 65535 bytes is also refused by the enclosing `RTA_MULTIPATH` length check with the same `error.AttrTooLong`, so the cast guard only prevents the safety panic and is not observable otherwise). The first run left 19 alive; each got a test (the `via` + `nhid`/`hops` conflicts, the `via`-only hop, the 4-byte via length, the SRH tag bytes from RFC 8754, `iif`/`oif`/`vrftable` and NH4/NH6 widths, an SRH with no segments, the size limits) or the redundant check was removed (the encap check was done twice). Expected values come from iproute2 6.19.0 captures or the RFC/UAPI, not from this module's output.
 
 ## Anchoring
 

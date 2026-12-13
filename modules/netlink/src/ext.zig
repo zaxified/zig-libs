@@ -31,6 +31,9 @@ const Allocator = std.mem.Allocator;
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
+/// Resilient-group bucket messages (linux/rtnetlink.h).
+pub const RTM_NEWNEXTHOPBUCKET: u16 = 116;
+pub const RTM_GETNEXTHOPBUCKET: u16 = 118;
 
 /// `struct nhmsg` (linux/nexthop.h): family, scope, protocol, resvd (u8
 /// each), flags (u32).
@@ -66,6 +69,23 @@ pub const NHA = struct {
     pub const GATEWAY: u16 = 6;
     pub const MASTER: u16 = 10;
     pub const FDB: u16 = 11;
+    pub const RES_GROUP: u16 = 12;
+    pub const RES_BUCKET: u16 = 13;
+};
+
+/// `NHA_RES_GROUP_*`.
+const NHA_RES_GROUP = struct {
+    const BUCKETS: u16 = 1;
+    const IDLE_TIMER: u16 = 2;
+    const UNBALANCED_TIMER: u16 = 3;
+    const UNBALANCED_TIME: u16 = 4;
+};
+
+/// `NHA_RES_BUCKET_*`.
+const NHA_RES_BUCKET = struct {
+    const INDEX: u16 = 1;
+    const IDLE_TIME: u16 = 2;
+    const NH_ID: u16 = 3;
 };
 
 pub const IFLA_VXLAN = struct {
@@ -533,6 +553,8 @@ pub const Nexthop = struct {
     fdb: bool = false,
     /// `NHA_GROUP_TYPE`: 0 = hash-threshold multipath, 1 = resilient.
     group_type: u16 = 0,
+    /// `NHA_RES_GROUP` of a resilient group (`group_type == 1`).
+    res: ?ResilientInfo = null,
     group: [max_group_members]GroupMember = @splat(.{ .id = 0 }),
     /// Number of members of ALL the group (>= those in `group`).
     group_count: u16 = 0,
@@ -542,6 +564,88 @@ pub const Nexthop = struct {
         return n.group[0..@min(n.group_count, max_group_members)];
     }
 };
+
+/// `NHA_RES_GROUP` of a resilient group as the kernel reports it.
+pub const ResilientInfo = struct {
+    buckets: u16 = 0,
+    /// Idle timer and unbalanced timer, in `USER_HZ` ticks (1/100 s).
+    idle_timer: u32 = 0,
+    unbalanced_timer: u32 = 0,
+    /// Ticks since the group was last found unbalanced (0 = balanced).
+    unbalanced_time: u64 = 0,
+};
+
+/// A host-order u64 attribute; 0 when the width is wrong.
+fn u64Of(a: codec.Attr) u64 {
+    if (a.data.len != 8) return 0;
+    return std.mem.readInt(u64, a.data[0..8], native_endian);
+}
+
+fn parseResilient(data: []const u8) ResilientInfo {
+    var r: ResilientInfo = .{};
+    var it: codec.AttrIterator = .{ .buf = data };
+    while (it.next() catch null) |a| switch (a.type) {
+        NHA_RES_GROUP.BUCKETS => r.buckets = a.asU16() catch 0,
+        NHA_RES_GROUP.IDLE_TIMER => r.idle_timer = a.asU32() catch 0,
+        NHA_RES_GROUP.UNBALANCED_TIMER => r.unbalanced_timer = a.asU32() catch 0,
+        NHA_RES_GROUP.UNBALANCED_TIME => r.unbalanced_time = u64Of(a),
+        else => {},
+    };
+    return r;
+}
+
+/// One bucket of a resilient group (`RTM_NEWNEXTHOPBUCKET`).
+pub const NexthopBucket = struct {
+    /// The group the bucket belongs to (`NHA_ID`).
+    group_id: u32,
+    index: u16 = 0,
+    /// The nexthop the bucket currently points at.
+    nh_id: u32 = 0,
+    /// Ticks (1/100 s) since the bucket last carried traffic.
+    idle_time: u64 = 0,
+};
+
+/// Decode an `RTM_NEWNEXTHOPBUCKET` payload; null without `NHA_ID`.
+pub fn parseNexthopBucket(payload: []const u8) codec.Error!?NexthopBucket {
+    if (payload.len < nhmsg_len) return error.Truncated;
+    var b: NexthopBucket = .{ .group_id = 0 };
+    var have_id = false;
+    var it: codec.AttrIterator = .{ .buf = payload[nhmsg_len..] };
+    while (try it.next()) |a| switch (a.type) {
+        NHA.ID => {
+            b.group_id = try a.asU32();
+            have_id = true;
+        },
+        NHA.RES_BUCKET => {
+            var inner = a.nested();
+            while (inner.next() catch null) |x| switch (x.type) {
+                NHA_RES_BUCKET.INDEX => b.index = x.asU16() catch 0,
+                NHA_RES_BUCKET.IDLE_TIME => b.idle_time = u64Of(x),
+                NHA_RES_BUCKET.NH_ID => b.nh_id = x.asU32() catch 0,
+                else => {},
+            };
+        },
+        else => {},
+    };
+    if (!have_id) return null;
+    return b;
+}
+
+/// `RTM_GETNEXTHOPBUCKET` for one bucket (`ip nexthop bucket get id G index I`).
+pub fn buildNexthopBucketGet(gpa: Allocator, seq: u32, group_id: u32, index: u16) BuildError![]u8 {
+    if (group_id == 0) return error.InvalidNexthop;
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, RTM_GETNEXTHOPBUCKET, codec.NLM_F_REQUEST, seq, 0);
+    const fixed: [nhmsg_len]u8 = @splat(0);
+    try codec.appendPadded(gpa, &list, &fixed);
+    try codec.appendAttrU32(gpa, &list, NHA.ID, group_id);
+    const nest = try codec.nestBegin(gpa, &list, NHA.RES_BUCKET | codec.NLA_F_NESTED);
+    try codec.appendAttrU16(gpa, &list, NHA_RES_BUCKET.INDEX, index);
+    try codec.nestEnd(&list, nest);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
 
 /// Decode an `RTM_NEWNEXTHOP` payload.
 pub fn parseNexthop(payload: []const u8) codec.Error!?Nexthop {
@@ -574,6 +678,7 @@ pub fn parseNexthop(payload: []const u8) codec.Error!?Nexthop {
             }
         },
         NHA.GROUP_TYPE => n.group_type = try a.asU16(),
+        NHA.RES_GROUP => n.res = parseResilient(a.data),
         NHA.BLACKHOLE => n.blackhole = true,
         NHA.OIF => n.oif = try a.asU32(),
         NHA.GATEWAY => n.gateway = IpAddr.fromAttr(a.data),
@@ -583,6 +688,16 @@ pub fn parseNexthop(payload: []const u8) codec.Error!?Nexthop {
     if (!have_id) return null;
     return n;
 }
+
+/// `type resilient …` of a nexthop group.
+pub const ResilientSpec = struct {
+    /// Number of buckets (`buckets N`); the kernel needs one at creation.
+    buckets: ?u16 = null,
+    /// `idle_timer` / `unbalanced_timer` in `USER_HZ` ticks (1/100 s: `idle_timer 60`
+    /// of `ip` is 6000 here).
+    idle_timer: ?u32 = null,
+    unbalanced_timer: ?u32 = null,
+};
 
 /// A nexthop object to install (`ip nexthop add id N …`).
 pub const NexthopSpec = struct {
@@ -595,6 +710,8 @@ pub const NexthopSpec = struct {
     /// `fdb`: a nexthop for bridge/VXLAN FDB entries.
     fdb: bool = false,
     onlink: bool = false,
+    /// Make the group resilient (`type resilient buckets N idle_timer T unbalanced_timer T`); needs `group`.
+    resilient: ?ResilientSpec = null,
     /// A group of other nexthops (hash-threshold multipath). Excludes
     /// gateway, oif and blackhole; with `fdb` it is an FDB group (its
     /// members must be FDB nexthops).
@@ -612,6 +729,10 @@ pub fn nexthopFamily(spec: NexthopSpec) BuildError!u8 {
     const has_group = spec.group.len != 0;
     if (spec.blackhole and (spec.gateway != null or spec.oif != null or has_group)) return error.InvalidNexthop;
     if (has_group and (spec.gateway != null or spec.oif != null)) return error.InvalidNexthop;
+    if (spec.resilient) |r| {
+        if (!has_group or spec.fdb) return error.InvalidNexthop;
+        if (r.buckets) |b| if (b == 0) return error.InvalidNexthop;
+    }
     if (spec.group.len > max_spec_hops) return error.TooManyHops;
     for (spec.group) |g| {
         if (g.id == 0 or g.weight < 1 or g.weight > 256) return error.InvalidNexthop;
@@ -656,6 +777,14 @@ pub fn buildNexthopRequest(gpa: Allocator, seq: u32, msg_type: u16, flags: u16, 
                 try list.appendSlice(gpa, &e);
             }
             try codec.nestEnd(&list, nest);
+            if (spec.resilient) |r| {
+                const rn = try codec.nestBegin(gpa, &list, NHA.RES_GROUP | codec.NLA_F_NESTED);
+                if (r.buckets) |b| try codec.appendAttrU16(gpa, &list, NHA_RES_GROUP.BUCKETS, b);
+                if (r.idle_timer) |t| try codec.appendAttrU32(gpa, &list, NHA_RES_GROUP.IDLE_TIMER, t);
+                if (r.unbalanced_timer) |t| try codec.appendAttrU32(gpa, &list, NHA_RES_GROUP.UNBALANCED_TIMER, t);
+                try codec.nestEnd(&list, rn);
+                try codec.appendAttrU16(gpa, &list, NHA.GROUP_TYPE, 1);
+            }
         }
         if (spec.blackhole) try put(gpa, &list, NHA.BLACKHOLE, &.{});
         if (spec.oif) |o| try codec.appendAttrU32(gpa, &list, NHA.OIF, o);
