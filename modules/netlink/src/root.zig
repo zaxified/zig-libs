@@ -108,6 +108,11 @@ pub const Via = ext.Via;
 
 /// Lightweight-tunnel encapsulation of routes and hops (MPLS, SRv6).
 pub const encap = @import("encap.zig");
+
+/// SR-IOV virtual-function settings (`ip link set dev PF vf N …`).
+pub const vf = @import("vf.zig");
+pub const VfSpec = vf.VfSpec;
+pub const VfInfo = vf.VfInfo;
 pub const Encap = encap.Encap;
 pub const EncapInfo = encap.EncapInfo;
 pub const MultipathIterator = ext.MultipathIterator;
@@ -1419,6 +1424,9 @@ pub const LinkChange = struct {
     /// `IFLA_IFALIAS` (`ip link set … alias TEXT`), at most 255 bytes; the
     /// empty string clears it.
     alias: ?[]const u8 = null,
+    /// SR-IOV settings of ONE virtual function (`ip link set dev PF vf N …`),
+    /// `IFLA_VFINFO_LIST`; needs a driver with SR-IOV ops.
+    vf: ?VfSpec = null,
     /// Raw IFF_* values to apply, gated by `flags_mask`.
     flags: u32 = 0,
     /// Raw `ifi_change` bits — which IFF_* bits `flags` may change.
@@ -1700,6 +1708,9 @@ pub const BuildError = error{
     /// A multipath hop without a gateway and an interface, or a weight
     /// outside 1…256.
     InvalidHop,
+    /// A `VfSpec` the kernel would refuse (VLAN above 4095, QoS above 7, an
+    /// ethertype other than 802.1Q / 802.1ad).
+    InvalidVf,
     /// An `Encap` the kernel would refuse: no or too many MPLS labels or SRH
     /// segments, a label above 20 bits, a raw attribute list that is not one.
     InvalidEncap,
@@ -1902,6 +1913,7 @@ fn buildLinkSetRequest(
     if (change.name) |n| try checkName(n);
     if (change.mac) |m| try checkLinkAddr(m);
     if (change.alias) |a| if (a.len > 255) return error.InvalidName;
+    if (change.vf) |v| try vf.check(v);
 
     var mask: u32 = change.flags_mask;
     var value: u32 = change.flags & change.flags_mask;
@@ -1911,7 +1923,8 @@ fn buildLinkSetRequest(
     }
     const has_attrs = change.mtu != null or change.name != null or
         change.mac != null or change.txqlen != null or change.master != null or
-        change.netns_fd != null or change.netns_pid != null or change.group != null or change.alias != null;
+        change.netns_fd != null or change.netns_pid != null or change.group != null or change.alias != null or
+        change.vf != null;
     if (mask == 0 and !has_attrs) return error.NothingToChange;
 
     var list: std.ArrayList(u8) = .empty;
@@ -1935,6 +1948,7 @@ fn buildLinkSetRequest(
     if (change.master) |m| try codec.appendAttrU32(gpa, &list, IFLA_MASTER, m);
     if (change.group) |g| try codec.appendAttrU32(gpa, &list, IFLA_GROUP, g);
     if (change.alias) |a| try appendAttrStringChecked(gpa, &list, IFLA_IFALIAS, a);
+    if (change.vf) |v| try vf.appendVfInfoList(gpa, &list, v);
     if (change.netns_fd) |fd| {
         try codec.appendAttrU32(gpa, &list, IFLA_NET_NS_FD, @bitCast(fd));
     } else if (change.netns_pid) |pid| {
@@ -4762,21 +4776,28 @@ fn driveBuilders(comptime S: type, smith: *S, run: *BuilderRun, gpa: std.mem.All
             if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = a, .dst_prefixlen = prefix, .hops = &.{.{ .oif = 1, .encap = e }} })) |req| gpa.free(req) else |_| {}
         }
     }
+    // The same bytes as a VF address, broadcast and VLAN.
+    if (buildLinkSetRequest(gpa, 1, ifindex, .{ .vf = .{
+        .vf = ifindex,
+        .mac = a,
+        .broadcast = a,
+        .vlan = .{ .id = @truncate(run.table), .qos = @truncate(prefix), .ethertype = if (prefix & 1 == 0) 0x8100 else 0x88a8 },
+    } })) |req| gpa.free(req) else |_| {}
     // The same bytes as a source prefix and as a via address of either family.
-    for ([_]u8{ AF.INET, AF.INET6 }) |vf| {
+    for ([_]u8{ AF.INET, AF.INET6 }) |vfam| {
         if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{
             .dst = a,
             .dst_prefixlen = prefix,
             .src = a,
             .src_prefixlen = prefix,
-            .hops = &.{.{ .oif = 1, .via = .{ .family = vf, .addr = a } }},
+            .hops = &.{.{ .oif = 1, .via = .{ .family = vfam, .addr = a } }},
         })) |req| gpa.free(req) else |_| {}
         if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{
             .dst = a,
             .dst_prefixlen = prefix,
             .src = a,
             .src_prefixlen = prefix,
-            .via = .{ .family = vf, .addr = a },
+            .via = .{ .family = vfam, .addr = a },
         })) |req| gpa.free(req) else |_| {}
     }
     if (buildNeighborRequest(gpa, 1, RTM_NEWNEIGH, 0, .{
@@ -5089,6 +5110,11 @@ fn fuzzParsers(comptime S: type, smith: *S, gpa: std.mem.Allocator) anyerror!voi
             ParseMark.mark(.neighbor);
         }
     } else |_| {}
+    {
+        // The VF list walker over the same bytes (it must stop, never crash).
+        var vit = vf.VfIterator.init(payload);
+        while (vit.next() catch null) |_| {}
+    }
     if (!any) ParseMark.mark(.rejected);
 }
 
@@ -6837,6 +6863,7 @@ test {
     _ = ext;
     _ = @import("ext_test.zig");
     _ = @import("encap_test.zig");
+    _ = @import("vf_test.zig");
     _ = fz;
     _ = @import("sweep_test.zig");
     _ = @import("mutation_test.zig");

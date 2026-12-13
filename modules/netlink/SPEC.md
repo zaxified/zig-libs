@@ -31,7 +31,7 @@ Surveyed 2026-09-30, re-surveyed 2026-11-02 per `SURVEY-PLAYBOOK.md`. Licences r
 | [zoptia/zoptia0netlink](https://github.com/zoptia/zoptia0netlink) | Zig | Apache-2.0 | 0 | push 2026-05-26 | Its GitHub description: typed access for interfaces, routes, addresses and neighbours. Source not read (licence is not MIT); nothing on bridge/FDB/VLAN in the description. |
 | Zig `std.os.linux` | Zig | MIT | — | Zig 0.16.0 | Constants and syscalls only (this module builds its message types on `linux.NetlinkMessageType`, `linux.IFLA`); no netlink client. *(inferred for the absence of a client)* |
 
-**Where we are ahead:** decode and encode faster than vishvananda/netlink on the same bytes (`tools/bench.zig`; the card's Performance line has the figures); nexthop objects, which vishvananda lacks; the bounds-checked walker; byte-exact goldens. Also: a dependency-free pure-Zig rtnetlink client whose codec is the one every netlink family in this repo shares (`genetlink`, `nl80211`, `ethtool`, `tc`, `wireguard`, `conntrack`, `nftables`); typed bridge/FDB/per-port-VLAN/bridge-port options and `neighborFlush` with iproute2's default mask, pinned by tests; fuzzed, bounds-checked walker with typed errors. **Where we are behind:** only the items listed in *What is deliberately not done* (MDB, per-VLAN options, MRP/CFM/MST, SR-IOV VFs, XDP, resilient nexthop groups, other tunnel kinds beyond the raw hatch). Also built: multipath routes + metrics, nexthop objects, `ip route get`, single-link lookups, vxlan/macvlan/ipvlan/vrf/bond/gre/ipip/geneve + raw kind data with read-back, bridge device options, the remaining `ip rule` selectors, address lifetimes, link netns move/group/alias.
+**Where we are ahead:** decode and encode faster than vishvananda/netlink on the same bytes (`tools/bench.zig`; the card's Performance line has the figures); nexthop objects, which vishvananda lacks; the bounds-checked walker; byte-exact goldens. Also: a dependency-free pure-Zig rtnetlink client whose codec is the one every netlink family in this repo shares (`genetlink`, `nl80211`, `ethtool`, `tc`, `wireguard`, `conntrack`, `nftables`); typed bridge/FDB/per-port-VLAN/bridge-port options and `neighborFlush` with iproute2's default mask, pinned by tests; fuzzed, bounds-checked walker with typed errors. **Where we are behind:** only the items listed in *What is deliberately not done* (MDB, per-VLAN options, MRP/CFM/MST, XDP, resilient nexthop groups, other tunnel kinds beyond the raw hatch). Also built: multipath routes + metrics, nexthop objects, `ip route get`, single-link lookups, vxlan/macvlan/ipvlan/vrf/bond/gre/ipip/geneve + raw kind data with read-back, bridge device options, the remaining `ip rule` selectors, address lifetimes, link netns move/group/alias.
 
 ## Design & invariants
 The attr/message walker is the security boundary and lives in `codec.zig` — pure, no I/O, no
@@ -398,8 +398,8 @@ fuzzed walker and parsers as dumps. A notification stream can lose messages when
 fills — `recvEvents` surfaces that as `error.Overrun`, never as a silent gap, and the caller must
 re-dump. Joining the `RTNLGRP` groups needs no privilege (rtnetlink's choice); a test pins that.
 
-Refused features (the bridge surface's MDB / per-VLAN options / MRP-CFM-MST, tunnel kinds beyond the typed ones (erspan, FOU/GUE encapsulation attributes), SR-IOV, XDP, encap
-routes, resilient nexthop groups, other netlink protocols) are listed with their reasons in *What is deliberately
+Refused features (the bridge surface's MDB / per-VLAN options / MRP-CFM-MST, tunnel kinds beyond the typed ones (erspan, FOU/GUE encapsulation attributes), XDP, typed BPF/ILA/IP-tunnel encap,
+resilient nexthop groups, other netlink protocols) are listed with their reasons in *What is deliberately
 not done*; all remain reachable through the public codec plus `nextSeq`/`requestAck`.
 
 ## Dump tolerance
@@ -532,7 +532,9 @@ rule's `rule_del`. Plus: a monitor socket opens unprivileged on the host.
 - **Resilient nexthop groups** (`NHA_RES_GROUP`) — need a bucket model, no consumer.
 - **`can` as a write-side kind** — the kernel creates a "can" device only through a hardware driver, never by `RTM_NEWLINK` (measured: `ip link add type can` answers "Operation not supported"); the settings (`ip link set can0 type can bitrate …`) are an `RTM_NEWLINK` on an existing index with `IFLA_INFO_DATA`, and `LinkChange` carries no kind data. `can` is therefore read-only here (`KindInfo.can`), as in vishvananda/netlink. `vcan` and `ifb` have no attributes: `KindData.none`.
 - **Other link kinds as typed data** (ip6erspan/erspan, the FOU/GUE `ENCAP_*` attributes and `IFLA_*_COLLECT_METADATA` of the tunnels, ipoib, hsr, macsec, wireguard's link kind (module `wireguard`), …) — reachable through `KindData.raw`; their attribute sets are not yet modelled.
-- **SR-IOV VF configuration, XDP attach, typed BPF/ILA/IP-tunnel/RPL/IOAM6 encap** (these go through `Encap.raw`) — no consumer; other modules own BPF (`ebpf`).
+- **XDP attach** (`IFLA_XDP`) — the attribute carries the file descriptor of a loaded BPF program; loading, verifying and owning programs is `ebpf`'s job, and a fd cannot be built by this module without it.
+- **Typed BPF / ILA / IP-tunnel / RPL / IOAM6 encap** — each is a separate per-type attribute set (BPF: program fds again); `Encap.raw` hands any of them through with the attributes encoded by the caller, and only MPLS, seg6 and seg6local are typed.
+- **Reading the VF list of a live device** — the SR-IOV settings are sent and decoded (`vf.zig`, `VfIterator`), but `Socket` has no call that dumps a link with `IFLA_EXT_MASK = RTEXT_FILTER_VF` and returns the VF list; listed in *Backlog / deferred*. The kernel accepts the settings only on a device whose driver has SR-IOV ops: **not exercised here** (no SR-IOV hardware; `netdevsim` cannot be created in this container), so the request bytes are checked against iproute2 6.19.0 captures and the decoder against the encoder.
 - **Qdisc/class/filter, conntrack** — owned by the siblings `tc`, `conntrack`, `nftables`; **xfrm, ipset, inet_diag** have no module and are refused here (other netlink protocols).
 - **A portable (non-Linux) fallback** — raw-syscall nature; the Linux-only ceiling is an accepted design choice, grouped with icmp/rawsock/wireguard/l2disco/procnet.
 
@@ -545,7 +547,7 @@ rule's `rule_del`. Plus: a monitor socket opens unprivileged on the host.
 ## Backlog / deferred
 
 - **Tunnel extras** (2026-12-12): `IFLA_*_ENCAP_*` (FOU/GUE) and `COLLECT_METADATA` of gre/ip6gre/ip6tnl/ipip/sit, ip6erspan/erspan, and `LinkChange` with kind data (needed to *configure* an existing "can" device). Known gap; the raw hatch covers it.
-- **Resilient nexthop groups, SR-IOV VFs** — see *What is deliberately not done*.
+- **Resilient nexthop groups** — see *What is deliberately not done*.
 
 ## Anchoring
 
