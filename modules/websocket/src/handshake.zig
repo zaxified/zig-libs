@@ -192,6 +192,13 @@ pub const ServerAcceptOptions = struct {
     /// ~225 KiB of `deflate.Compressor` per concurrent writer, and pays off
     /// only for compressible messages.
     permessage_deflate: bool = false,
+    /// Which directions may keep their LZ77 context across messages when the
+    /// client's offer allows it (`deflate.selectOfferWith`). Default: none,
+    /// the response names both `*_no_context_takeover`. A granted direction
+    /// needs the matching `deflate.ContextCompressor` / `deflate.Inflater`
+    /// (`ServerAccept.deflate` says which); see the security note in
+    /// `deflate.zig` before turning it on.
+    deflate_takeover: deflate.Takeover = .{},
 };
 
 pub const ServerAccept = struct {
@@ -267,7 +274,7 @@ pub fn acceptHandshake(head: h1.RequestHead, options: ServerAcceptOptions) Hands
     var negotiated: ?deflate.Params = null;
     if (options.permessage_deflate) {
         var lines: [max_extension_lines][]const u8 = undefined;
-        if (extensionLines(head.iterate(), &lines)) |values| negotiated = deflate.selectOffer(values);
+        if (extensionLines(head.iterate(), &lines)) |values| negotiated = deflate.selectOfferWith(values, options.deflate_takeover);
     }
 
     return .{ .accept_key = computeAcceptKey(key), .protocol = protocol, .deflate = negotiated };
@@ -350,7 +357,9 @@ pub fn writeResponse(w: *std.Io.Writer, accept: ServerAccept) std.Io.Writer.Erro
         try w.writeAll("\r\n");
     }
     if (accept.deflate != null) {
-        try w.writeAll("Sec-WebSocket-Extensions: " ++ deflate.response_value ++ "\r\n");
+        try w.writeAll("Sec-WebSocket-Extensions: ");
+        try w.writeAll(deflate.responseValueFor(accept.deflate.?));
+        try w.writeAll("\r\n");
     }
     try w.writeAll("\r\n");
 }
@@ -379,7 +388,7 @@ pub fn respond(rw: *http.Server.ResponseWriter, accept: ServerAccept) http.Serve
         error.InvalidHeader => error.InvalidHeader,
         else => |e| e,
     };
-    if (accept.deflate != null) rw.setHeader("Sec-WebSocket-Extensions", deflate.response_value) catch |err| return switch (err) {
+    if (accept.deflate) |dp| rw.setHeader("Sec-WebSocket-Extensions", deflate.responseValueFor(dp)) catch |err| return switch (err) {
         error.InvalidHeader => unreachable, // a constant, valid field value
         else => |e| e,
     };
@@ -430,6 +439,10 @@ pub const ClientRequestOptions = struct {
     /// Offer permessage-deflate (`deflate.offer_value`). Pass the same flag
     /// to `verifyResponseWith`.
     permessage_deflate: bool = false,
+    /// Which directions this client wants to keep their context
+    /// (`deflate.offerValueFor`); default none. Pass the same value to
+    /// `ClientVerifyOptions.deflate_takeover`.
+    deflate_takeover: deflate.Takeover = .{},
 };
 
 /// W3-websocket-F2: every `ClientRequestOptions` field used to go onto the
@@ -483,7 +496,11 @@ pub fn writeRequest(w: *std.Io.Writer, options: ClientRequestOptions) (std.Io.Wr
         }
         try w.writeAll("\r\n");
     }
-    if (options.permessage_deflate) try w.writeAll("Sec-WebSocket-Extensions: " ++ deflate.offer_value ++ "\r\n");
+    if (options.permessage_deflate) {
+        try w.writeAll("Sec-WebSocket-Extensions: ");
+        try w.writeAll(deflate.offerValueFor(options.deflate_takeover));
+        try w.writeAll("\r\n");
+    }
     for (options.extra_headers) |h| {
         try w.print("{s}: {s}\r\n", .{ h.name, h.value });
     }
@@ -503,6 +520,8 @@ pub const ClientVerifyOptions = struct {
     /// The request offered permessage-deflate
     /// (`ClientRequestOptions.permessage_deflate`).
     permessage_deflate: bool = false,
+    /// What it offered (`ClientRequestOptions.deflate_takeover`).
+    deflate_takeover: deflate.Takeover = .{},
 };
 
 /// Verify a server's `101` response against the `key` the client sent and
@@ -553,7 +572,7 @@ pub fn verifyResponseWith(head: h1.ResponseHead, key: []const u8, options: Clien
     } else {
         var lines: [max_extension_lines][]const u8 = undefined;
         const values = extensionLines(head.iterate(), &lines) orelse return error.UnexpectedExtension;
-        negotiated = deflate.verifyResponse(values) catch return error.UnexpectedExtension;
+        negotiated = deflate.verifyResponseWith(values, options.deflate_takeover) catch return error.UnexpectedExtension;
     }
 
     var protocol: ?[]const u8 = null;

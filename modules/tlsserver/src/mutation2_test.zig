@@ -9,6 +9,8 @@ const testing = std.testing;
 const record = @import("record.zig");
 const inbound = @import("inbound.zig");
 const outbound = @import("outbound.zig");
+const keys = @import("keys.zig");
+const key_vectors = @import("key_vectors.zig");
 
 const secret32: [32]u8 = @splat(4);
 
@@ -209,4 +211,99 @@ test "record burns: each suite's burn keeps a quarter over the deepest reach mea
     const burn = @import("burn.zig");
     try testing.expect(burn.record_aes_burn * 4 >= 1792 * 5);
     try testing.expect(burn.record_chacha_burn * 4 >= 752 * 5);
+}
+
+test "keys: every SLH-DSA parameter set is UnsupportedKey, each arm of the loader's switch (2026-12-13)" {
+    const c = key_vectors.cases[0];
+    var pair: keys.CertKeyPair = undefined;
+    const gpa = testing.allocator;
+    // TEST keys of all twelve SLH-DSA parameter sets as OpenSSL 3.5.5 writes them (the same files as keycodec's
+    // vectors_slh.zig): keycodec reads each, no TLS 1.3 scheme here signs with any of them.
+    const slh_pems = [_][]const u8{
+        // SLH-DSA-SHA2-128s
+        \\-----BEGIN PRIVATE KEY-----
+        \\MFICAQAwCwYJYIZIAWUDBAMUBEBR7Lu74Y7e7GNGgmqYc5kFT1M63ZqGZiMzCOaL
+        \\iGVrMbjU8VzFdT/G5YJpo+kH0ZmSheqxSxLoGnw8+evwthSY
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHA2-128f
+        \\-----BEGIN PRIVATE KEY-----
+        \\MFICAQAwCwYJYIZIAWUDBAMVBEAQ64XyJQRRYOuXyplSV9TzvQvN39cGcCFqIa9S
+        \\d3HtMPs7HEqHEG9BxlZd0mX1CZdSvY/D/WCkjGjmZLSnAWnc
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHA2-192s
+        \\-----BEGIN PRIVATE KEY-----
+        \\MHICAQAwCwYJYIZIAWUDBAMWBGBa/OkEJw3YS1ajvMRkhxPBLvdKItkZxQLn9PvC
+        \\pVoYgnboN6P1/eSSXDAwnsj9N6r2U8grs0+mFpUD8HUfmwcZm5YtEQDsgGvBf9fw
+        \\7UoEVOv+RMqZSNsB8Hetyzy2Mqk=
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHA2-192f
+        \\-----BEGIN PRIVATE KEY-----
+        \\MHICAQAwCwYJYIZIAWUDBAMXBGDOpKsySU6QGS5vLRAJs/JeD4P6+UyVd74B78Gl
+        \\IaIerlx5GNL7wC8zliH33CqOQl1nY9vlepx6hj3EWdacm21B7B+zEcdyX904aqdO
+        \\aGEAmRgSQhZHkRAxZFGJtY0bg8g=
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHA2-256s
+        \\-----BEGIN PRIVATE KEY-----
+        \\MIGTAgEAMAsGCWCGSAFlAwQDGASBgLZ1D/n3yf0ekUOSzuehE9wclSdCmfhtLspx
+        \\O4DNbWYXVDafgE8IkhgKtlIW8VLimV3V2Gg81dlrhEjPYRv1gOIH3nMpZebPSAYP
+        \\lh4SfMwASCa5yIeCC+jcov4jCVO/TNu60HvaBQOorjP8nmXBwrmZEZKyT/100MsL
+        \\Ek9I5gFw
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHA2-256f
+        \\-----BEGIN PRIVATE KEY-----
+        \\MIGTAgEAMAsGCWCGSAFlAwQDGQSBgGNZ20rUb7KMIjSRaYW08Lr0kU4+2H+c4fiw
+        \\YW5BXh+h/HT587RPW3Lv/Q1BN76x4cgtWGHiftSc4gpqMa4SX0lHcbC/JU8fR0jZ
+        \\w/OkR+E8RjEV0+V0mBw8phmlYX1DQE+FXCaZcgnz2FzctRjVISl5v0mLzQ/HYff4
+        \\cNYouBbV
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHAKE-128s
+        \\-----BEGIN PRIVATE KEY-----
+        \\MFICAQAwCwYJYIZIAWUDBAMaBEAmJAx8s2tyCIBR0IUuXR5dD65C2D6+uLb6Pd85
+        \\Jq1tmY7qQQ6TWFQqHrF+Ydn0wwfD4ZIrg/heMBvl9pr0x3n0
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHAKE-128f
+        \\-----BEGIN PRIVATE KEY-----
+        \\MFICAQAwCwYJYIZIAWUDBAMbBEAD7F+HGncioOKOAy1+ndVU6Kd0ytW1baH/1gEo
+        \\wbOeM3pdQRFIS41cVPrAWM5oGrhxlbAyg9pF+6ssaZLpa7Zf
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHAKE-192s
+        \\-----BEGIN PRIVATE KEY-----
+        \\MHICAQAwCwYJYIZIAWUDBAMcBGDcPS+Ns10wwaFib9VtzovuqocLCIfvR4HLOqHV
+        \\Toj9VXTJ+jCV2aBJQP5ZZBWFZa2NfwH24Fh4pSIBkuhAH5aqIycVmBn+kvlAREXg
+        \\MFFTiIdrTTQE9uQGEMIJcJdsz0s=
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHAKE-192f
+        \\-----BEGIN PRIVATE KEY-----
+        \\MHICAQAwCwYJYIZIAWUDBAMdBGB+if6I9lX8y7eGA4QgSh6hlW9bBpRn5+3o+axS
+        \\kJpYuI/KygxIzJ7JnQXdA1tippF0+uku5ZyZShSmt6MeqVgi9hIqdnBf4sVJJ0EN
+        \\E2DTy+NC/SklEZEjo0mSVPCmcOU=
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHAKE-256s
+        \\-----BEGIN PRIVATE KEY-----
+        \\MIGTAgEAMAsGCWCGSAFlAwQDHgSBgCvFKaCoiKsULJlnQJlm8IpaBwvGv0+92VDF
+        \\4Opew6asFDDb+8mdgUwu5mxxH2IyV9LRfeTPU/dY3Hbe8N/AUHNCjYQeJ6bTRW/a
+        \\JGY71v+5leJinRo1DzpS+TZCg03Ca25ik7+7tewdeo/kV42xxl6h2FC6BOaKztC+
+        \\Z3GGYX9g
+        \\-----END PRIVATE KEY-----
+        ,
+        // SLH-DSA-SHAKE-256f
+        \\-----BEGIN PRIVATE KEY-----
+        \\MIGTAgEAMAsGCWCGSAFlAwQDHwSBgNiKj/9+RVqTTS3Tj0X+PNF7hI39pna/Cr3Y
+        \\DaxCsScO8OIGMCZDnQBtxy6hrOjKd7uNcs4Y8HSE6qZPgUcTeW6QzMZNOyGIwTyf
+        \\MBZGoXKzCZk/SdrliIRX4wHm/x5acLfE7bcmYQE2XfX58k3UUjURFPhJp04lXVAi
+        \\BNzFV34I
+        \\-----END PRIVATE KEY-----
+        ,
+    };
+    for (slh_pems) |pem| try testing.expectError(error.UnsupportedKey, keys.CertKeyPair.fromPem(&pair, gpa, c.cert_pem, pem));
 }

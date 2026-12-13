@@ -4,6 +4,7 @@
 //!   tilt <mode> <px per module> [dump dir]    modes: sweep (tilt 45-75), fine (56-72), ring (broken rings),
 //!                                             dmg, dmg2 (damaged symbols), neg (frames with no symbol),
 //!                                             multi (two to five symbols in one frame)
+//!   tilt sheet <px per module> [dump dir]    labels on a sheet: 2x2 to 5x5 symbols, some of them wrecked (finders whole, data gone)
 //!   tilt cost <kind> <entry> <rounds>         work for `cachegrind` (entry: scan, any, all)
 //! One TSV row per frame: name, scan verdict, modules wrong against the painted grid, `scanAll` entries/right/wrong.
 const std = @import("std");
@@ -431,6 +432,105 @@ fn runMulti(c: *Ctx) !void {
     }
 }
 
+/// A sheet of g x g labels, `wrecked` of them with the lower right quadrant inverted (whole finders, no readable data),
+/// upright or turned, of one version or of mixed ones. One row: name, how many readable symbols were painted, how many
+/// `scanAll` returned, and its texts (sorted). The readable ones are named `L<seed>_<slot>`.
+fn sheetFrame(g: u32, rot: u32, wrecked: u32, mixed: bool, seed: u64, scale: u32, painted: *u32) !Frame {
+    var prng = std.Random.DefaultPrng.init(seed *% 0x9e3779b97f4a7c15 +% g * 131 +% rot * 7 +% wrecked);
+    const r = prng.random();
+    const n = g * g;
+    var vers: [25]u6 = undefined;
+    var vmax: u6 = 1;
+    for (0..n) |i| {
+        vers[i] = if (mixed) ([_]u6{ 1, 2, 3, 4, 6, 10 })[r.uintLessThan(usize, 6)] else 3;
+        vmax = @max(vmax, vers[i]);
+    }
+    var bad: [25]bool = @splat(false);
+    var left = wrecked;
+    while (left > 0) {
+        const i = r.uintLessThan(usize, n);
+        if (!bad[i]) {
+            bad[i] = true;
+            left -= 1;
+        }
+    }
+    const src_max: u32 = (17 + 4 * @as(u32, vmax) + 2 * qr.quiet_zone) * scale;
+    const cell: u32 = if (rot == 0) src_max else (src_max * 142 + 99) / 100;
+    const w = cell * g;
+    const canvas = try blank(w, w, 255, try std.fmt.allocPrint(gpa, "sheet_g{d}_r{d}_w{d}_{s}_s{d}", .{ g, rot, wrecked, if (mixed) "mix" else "eq", seed }));
+    painted.* = 0;
+    for (0..n) |i| {
+        var m: qr.Matrix = undefined;
+        var tbuf: [24]u8 = undefined;
+        const text = try std.fmt.bufPrint(&tbuf, "L{d}_{d}-{d}", .{ seed, i, r.uintLessThan(u32, 1000) });
+        try qr.encode(&m, text, .{ .ecc = .low, .version = vers[i] });
+        if (bad[i]) {
+            var y: u16 = m.size / 2;
+            while (y < m.size) : (y += 1) {
+                var x: u16 = m.size / 2;
+                while (x < m.size) : (x += 1) m.setDark(x, y, !m.isDark(x, y));
+            }
+        } else painted.* += 1;
+        const sym = try renderTilt(&m, scale, 0, true, @floatFromInt(rot), "sym", false);
+        const ox = (i % g) * cell;
+        const oy = (i / g) * cell;
+        for (0..cell) |cy| for (0..cell) |cx| {
+            // the cell's centre on the symbol's centre
+            const sx = @as(i64, @intCast(sym.w / 2)) - @as(i64, cell / 2) + @as(i64, @intCast(cx));
+            const sy = @as(i64, @intCast(sym.h / 2)) - @as(i64, cell / 2) + @as(i64, @intCast(cy));
+            if (sx < 0 or sy < 0 or sx >= sym.w or sy >= sym.h) continue;
+            const d = &canvas.px[(oy + cy) * w + ox + cx];
+            d.* = @min(d.*, sym.px[@as(usize, @intCast(sy)) * sym.w + @as(usize, @intCast(sx))]);
+        };
+        gpa.free(sym.px);
+    }
+    return canvas;
+}
+
+fn runSheet(c: *Ctx) !void {
+    for ([_]u32{ 2, 3, 4, 5 }) |g| for ([_]u32{ 0, 30 }) |rot| for ([_]bool{ false, true }) |mixed| {
+        const n = g * g;
+        for ([_]u32{ 1, @max(1, n / 4), n / 2 }) |wrecked| {
+            if (wrecked >= n) continue;
+            for (0..6) |seed| {
+                var painted: u32 = 0;
+                const canvas = try sheetFrame(g, rot, wrecked, mixed, seed, tune_scale, &painted);
+                const need = qrscan.scratchSize(canvas.w, canvas.h);
+                if (c.scratch.len < need) {
+                    if (c.scratch.len > 0) gpa.free(c.scratch);
+                    c.scratch = try gpa.alloc(u8, need);
+                }
+                if (c.dump_dir) |d| try dump(c.io, d, canvas);
+                var out: [16]qrscan.Found = undefined;
+                var texts: [16][]const u8 = undefined;
+                var nt: usize = 0;
+                if (qrscan.scanAll(img(canvas), c.scratch, &out, .{})) |got| {
+                    for (got.found) |fd| {
+                        var copy = fd.matrix;
+                        const buf = try gpa.alloc(u8, 64);
+                        texts[nt] = qr.decode(&copy, buf) catch "?";
+                        nt += 1;
+                    }
+                } else |_| {}
+                std.mem.sort([]const u8, texts[0..nt], {}, struct {
+                    fn lt(_: void, a: []const u8, b: []const u8) bool {
+                        return std.mem.lessThan(u8, a, b);
+                    }
+                }.lt);
+                var line: std.Io.Writer.Allocating = .init(gpa);
+                try line.writer.print("{s}\t{d}\t{d}\t", .{ canvas.name, painted, nt });
+                for (texts[0..nt]) |t| try line.writer.print("{s}|", .{t});
+                try line.writer.writeAll("\n");
+                var buf: [512]u8 = undefined;
+                var w2 = std.Io.File.stdout().writerStreaming(c.io, &buf);
+                try w2.interface.writeAll(line.written());
+                try w2.interface.flush();
+                gpa.free(canvas.px);
+            }
+        }
+    };
+}
+
 /// Large symbols (the false triples of a big data region are what makes `scanAll` try many).
 fn runBig(c: *Ctx) !void {
     for ([_]u6{ 20, 25, 30, 40 }) |ver| for ([_]u32{ 0, 17, 30, 45 }) |rot| for ([_]u32{ 3, 4 }) |sc| {
@@ -501,6 +601,10 @@ fn costFrame(kind: []const u8) !Frame {
         var k: usize = 0;
         return multiCanvas(11, &k);
     }
+    var painted: u32 = 0;
+    if (std.mem.eql(u8, kind, "sheet3")) return sheetFrame(3, 30, 2, false, 0, 3, &painted); // 9 equal labels turned, 2 wrecked
+    if (std.mem.eql(u8, kind, "sheet5")) return sheetFrame(5, 0, 6, true, 0, 3, &painted); // 25 mixed labels, 6 wrecked
+    if (std.mem.eql(u8, kind, "sheet5w")) return sheetFrame(5, 0, 12, false, 0, 3, &painted); // 25 equal labels, 12 wrecked
     if (std.mem.eql(u8, kind, "sym")) return tiltedFrame(6, 0, true, 0, 4, false);
     if (std.mem.eql(u8, kind, "sym45")) return tiltedFrame(6, 45, true, 0, 5, false);
     return error.UnknownKind;
@@ -550,4 +654,5 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (std.mem.eql(u8, mode, "ring")) try runRing(&c);
     if (std.mem.eql(u8, mode, "multi")) try runMulti(&c);
     if (std.mem.eql(u8, mode, "big")) try runBig(&c);
+    if (std.mem.eql(u8, mode, "sheet")) try runSheet(&c);
 }

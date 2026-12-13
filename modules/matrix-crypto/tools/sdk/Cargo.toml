@@ -9,7 +9,7 @@ license = "MIT"
 
 [dependencies]
 matrix-sdk-common = { version = "=0.20.0", default-features = false }
-matrix-sdk-crypto = { version = "=0.20.0", default-features = false, features = ["automatic-room-key-forwarding"] }
+matrix-sdk-crypto = { version = "=0.20.0", default-features = false, features = ["automatic-room-key-forwarding", "qrcode"] }
 ruma = { version = "0.18.0", features = ["client-api-c", "events"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", default-features = false, features = ["rt", "time"] }

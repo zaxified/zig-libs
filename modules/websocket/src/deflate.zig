@@ -4,7 +4,7 @@
 //! (§5, §7.1), message compression (§7.2.1) and bounded decompression
 //! (§7.2.2). Pure, allocation-free: the caller owns every buffer.
 //!
-//! **One mode: no context takeover, both directions.** Every message is
+//! **Default mode: no context takeover, both directions.** Every message is
 //! compressed and decompressed on its own, the shape gorilla/websocket
 //! implements and coder/websocket's `CompressionNoContextTakeover`. The
 //! server's response always names `server_no_context_takeover` and
@@ -15,18 +15,43 @@
 //! decompressor writes straight into the caller's message buffer, which is
 //! both the LZ77 history and the decompression-bomb cap.
 //!
+//! **Opt-in mode: context takeover (RFC 7692 §7.1.1, §7.2.1), per direction.**
+//! The LZ77 window and the compressor state then live across messages, in
+//! caller-owned `Inflater` (what we receive) and `ContextCompressor` (what we
+//! send) objects, one pair per connection, never shared. It compresses
+//! repetitive small messages far better, at `inflater_size` (69 KB with Zig
+//! 0.17.1) plus `context_compressor_size` (296 KB) per connection; see `Takeover` for how
+//! it is asked for and negotiated. **Security:** compressing several messages
+//! in one context lets an attacker who can inject text next to a secret
+//! measure the compressed length across messages (CRIME/BREACH). Off by
+//! default; enable it only where no message mixes a secret with attacker
+//! chosen data.
+//!
 //! The engine is std's `flate` (raw DEFLATE, RFC 1951).
 
 const std = @import("std");
 const http = @import("http");
 const flate = std.compress.flate;
+const frame = @import("frame.zig");
 
 pub const extension_name = "permessage-deflate";
 
+/// Which directions may keep their LZ77 context across messages: what a
+/// side asks for (`ClientRequestOptions.deflate_takeover`) or is willing to
+/// grant (`ServerAcceptOptions.deflate_takeover`). The default is today's
+/// mode, no takeover anywhere. `server` is the context of the messages the
+/// server sends, `client` of those the client sends.
+pub const Takeover = struct {
+    server: bool = false,
+    client: bool = false,
+};
+
 /// What `selectOffer` (server) and `verifyResponse` (client) agreed on.
-/// Both context-takeover flags are always true in this module (see the file
-/// comment); the struct exists so a later mode can be added without
-/// changing a signature.
+/// The flags default to true (no takeover), the only mode before
+/// `Takeover` existed. A false flag means the sender of that direction keeps
+/// its context across messages: its receiver needs an `Inflater`, the
+/// sender a `ContextCompressor` (`Conn.init` / `Connection.enableDeflateParams`
+/// refuse to start without them).
 pub const Params = struct {
     server_no_context_takeover: bool = true,
     client_no_context_takeover: bool = true,
@@ -34,6 +59,22 @@ pub const Params = struct {
     /// the response did not name one). Informational: a fresh decompressor
     /// per message accepts any window up to 15.
     server_max_window_bits: u4 = 15,
+
+    /// Whether the side with `role` keeps its compression context
+    /// (`weKeepContext`) / the peer does (`peerKeepsContext`).
+    pub fn weKeepContext(p: Params, role: frame.Role) bool {
+        return switch (role) {
+            .server => !p.server_no_context_takeover,
+            .client => !p.client_no_context_takeover,
+        };
+    }
+
+    pub fn peerKeepsContext(p: Params, role: frame.Role) bool {
+        return switch (role) {
+            .server => !p.client_no_context_takeover,
+            .client => !p.server_no_context_takeover,
+        };
+    }
 };
 
 /// The `Sec-WebSocket-Extensions` value a server writes when it accepted an
@@ -43,6 +84,24 @@ pub const response_value = "permessage-deflate; server_no_context_takeover; clie
 /// The `Sec-WebSocket-Extensions` value a client sends to offer the
 /// extension (`ClientRequestOptions.permessage_deflate`).
 pub const offer_value = "permessage-deflate; client_no_context_takeover; server_no_context_takeover";
+
+/// The response value for `p` (`response_value` for the default).
+pub fn responseValueFor(p: Params) []const u8 {
+    if (p.server_no_context_takeover) {
+        return if (p.client_no_context_takeover) response_value else "permessage-deflate; server_no_context_takeover";
+    }
+    return if (p.client_no_context_takeover) "permessage-deflate; client_no_context_takeover" else "permessage-deflate";
+}
+
+/// The offer value for `want` (`offer_value` for the default): a direction
+/// that may keep its context is the one that does NOT name its
+/// `*_no_context_takeover`.
+pub fn offerValueFor(want: Takeover) []const u8 {
+    if (!want.client) {
+        return if (!want.server) offer_value else "permessage-deflate; client_no_context_takeover";
+    }
+    return if (!want.server) "permessage-deflate; server_no_context_takeover" else "permessage-deflate";
+}
 
 // ── extension header grammar (RFC 6455 §9.1, RFC 7692 §5) ───────────────────
 
@@ -173,10 +232,15 @@ fn windowBits(v: []const u8) ?u4 {
 /// accept.go `acceptDeflate`). `client_max_window_bits` is only the client
 /// saying it understands the parameter; not answering it leaves the client
 /// at 15, which a fresh decompressor per message handles.
-fn acceptableOffer(e: Extension) bool {
+///
+/// Returns null when the offer cannot be accepted, else which of the two
+/// `*_no_context_takeover` parameters the client named.
+const OfferFlags = struct { server_no_context_takeover: bool, client_no_context_takeover: bool };
+
+fn parseOffer(e: Extension) ?OfferFlags {
     var seen: [4]bool = @splat(false);
     var it = e.params();
-    while (it.next() catch return false) |p| {
+    while (it.next() catch return null) |p| {
         const idx: usize = if (std.mem.eql(u8, p.name, "server_no_context_takeover"))
             0
         else if (std.mem.eql(u8, p.name, "client_no_context_takeover"))
@@ -186,22 +250,22 @@ fn acceptableOffer(e: Extension) bool {
         else if (std.mem.eql(u8, p.name, "client_max_window_bits"))
             3
         else
-            return false; // unknown parameter: decline this offer (§7.1)
-        if (seen[idx]) return false; // §7.1: a parameter twice declines the offer
+            return null; // unknown parameter: decline this offer (§7.1)
+        if (seen[idx]) return null; // §7.1: a parameter twice declines the offer
         seen[idx] = true;
         switch (idx) {
-            0, 1 => if (p.value != null) return false,
+            0, 1 => if (p.value != null) return null,
             2 => {
-                const v = p.value orelse return false;
-                if ((windowBits(v) orelse return false) != 15) return false;
+                const v = p.value orelse return null;
+                if ((windowBits(v) orelse return null) != 15) return null;
             },
             3 => if (p.value) |v| {
-                _ = windowBits(v) orelse return false;
+                _ = windowBits(v) orelse return null;
             },
             else => unreachable,
         }
     }
-    return true;
+    return .{ .server_no_context_takeover = seen[0], .client_no_context_takeover = seen[1] };
 }
 
 /// Server side: walk every `Sec-WebSocket-Extensions` value of a request
@@ -210,12 +274,26 @@ fn acceptableOffer(e: Extension) bool {
 /// preference order). Malformed elements and offers this module cannot
 /// honour are skipped, as are other extensions.
 pub fn selectOffer(values: []const []const u8) ?Params {
+    return selectOfferWith(values, .{});
+}
+
+/// `selectOffer` for a server that may keep its context: `grant.server` lets
+/// the server's compressor keep it across messages, `grant.client` lets the
+/// client's. A direction is granted only when the offer does not rule it out
+/// (RFC 7692 §7.1.1.1: an offer naming `server_no_context_takeover` forbids
+/// the server's context; §7.1.1.2: a client naming `client_no_context_takeover`
+/// promises not to keep its own, so there is nothing to grant). Everything
+/// else the response says follows `responseValueFor`.
+pub fn selectOfferWith(values: []const []const u8, grant: Takeover) ?Params {
     for (values) |v| {
         var it: ExtensionIterator = .{ .s = v };
         while (true) {
             const e = (it.next() catch continue) orelse break;
             if (!std.mem.eql(u8, e.name, extension_name)) continue;
-            if (acceptableOffer(e)) return .{};
+            if (parseOffer(e)) |o| return .{
+                .server_no_context_takeover = !grant.server or o.server_no_context_takeover,
+                .client_no_context_takeover = !grant.client or o.client_no_context_takeover,
+            };
         }
     }
     return null;
@@ -231,6 +309,15 @@ pub fn selectOffer(values: []const []const u8) ?Params {
 /// all (the server declined), `error.Rejected` for anything else that is
 /// not that.
 pub fn verifyResponse(values: []const []const u8) error{Rejected}!?Params {
+    return verifyResponseWith(values, .{});
+}
+
+/// `verifyResponse` for a client that offered `offerValueFor(want)`. A
+/// `*_no_context_takeover` it offered must be echoed for the server's
+/// direction (§7.1.1.1) and is a promise for its own; one it did not offer
+/// may still be added by the server (§7.1.1.1/§7.1.1.2), which turns that
+/// direction's context off.
+pub fn verifyResponseWith(values: []const []const u8, want: Takeover) error{Rejected}!?Params {
     var found: ?Params = null;
     for (values) |v| {
         var it: ExtensionIterator = .{ .s = v };
@@ -255,7 +342,9 @@ pub fn verifyResponse(values: []const []const u8) error{Rejected}!?Params {
                     params.server_max_window_bits = windowBits(p.value orelse return error.Rejected) orelse return error.Rejected;
                 } else if (p.value != null) return error.Rejected;
             }
-            if (!seen[0]) return error.Rejected;
+            if (!seen[0] and !want.server) return error.Rejected;
+            params.server_no_context_takeover = seen[0];
+            params.client_no_context_takeover = seen[1] or !want.client;
             found = params;
         }
     }
@@ -376,19 +465,7 @@ pub fn inflate(buf: []u8, len: usize, out: []u8, window: *Window) InflateError![
         error.WriteFailed => return error.MessageTooLarge,
         error.ReadFailed => return error.InvalidCompressedData,
     };
-    // How much of `input` the decoder took. A decoder that needed the
-    // padding ran past our final block: the peer's bytes swallowed it.
-    const consumed = input.len + in.padded - (in.reader.end - in.reader.seek);
-    if (consumed > input.len) return error.InvalidCompressedData;
-    // Ours ends the stream with nothing unread. A final block of the peer's
-    // own leaves part of our tail unread — fine, no peer byte was skipped —
-    // plus, in RFC 7692 §7.2.3.4's own example (`f3 48 cd c9 c9 07 00 00`),
-    // one more peer byte: the `0x00` that would have opened the empty
-    // stored block. Any other peer byte left unread is refused.
-    const unread = input.len - consumed;
-    if (unread > inflate_tail.len) {
-        if (unread != inflate_tail.len + 1 or input[len - 1] != 0x00) return error.InvalidCompressedData;
-    }
+    try checkTail(input, len, in.padded, in.reader.end - in.reader.seek);
     return w.buffered();
 }
 
@@ -428,6 +505,193 @@ pub const Compressor = struct {
         return out[0 .. n + 1];
     }
 };
+
+// ── context takeover (RFC 7692 §7.1.1, §7.2.1) ─────────────────────────────
+
+/// Everything this file does by writing std's own fields instead of calling
+/// its API, in one place. Read from Zig 0.17.1's `compress/flate/Decompress.zig`
+/// and `Compress.zig`; `test "std glue: ..."` fails loudly when a std update
+/// changes what these rely on.
+///
+/// * Decompress: after the last block of a stream (state `.end`) the decoder
+///   keeps its window in `reader.buffer` and its Huffman tables; setting
+///   `state = .block_header` and `final_block = false` makes it read the next
+///   block from `input`, with the window intact. `consumed_bits` is the
+///   consumed part of the byte at `input`'s read position: 0 for a fresh input.
+/// * Compress: `flush` leaves `history_len`, the hash chains and the window
+///   valid, so more `writeAll`s continue the stream. `bit_writer.output` is
+///   the one pointer to the destination; it must not outlive that writer.
+const std_glue = struct {
+    fn resumeDecoder(d: *flate.Decompress, input: *std.Io.Reader) void {
+        d.input = input;
+        d.state = .block_header;
+        d.final_block = false;
+        d.consumed_bits = 0;
+        d.err = null;
+    }
+
+    fn parkDecoder(d: *flate.Decompress, idle: *std.Io.Reader) void {
+        d.input = idle;
+        d.consumed_bits = 0;
+    }
+
+    fn decoderAtEnd(d: *const flate.Decompress) bool {
+        return d.state == .end;
+    }
+
+    fn attachEncoder(c: *flate.Compress, out: *std.Io.Writer) void {
+        c.bit_writer.output = out;
+    }
+};
+
+/// What `ContextCompressor.compressMessage` needs in `out` for a payload of
+/// `n` bytes: the largest output std's `Compress` can produce, plus the 8
+/// bytes its bit writer wants free at every write. Derived from
+/// `Compress.writeBlock`: a block is the cheapest of stored / fixed /
+/// dynamic, so at most its fixed-Huffman size, <= 9 bits per literal and
+/// < 9 bits per input byte for a match (3 bytes cost <= 25 bits, longer ones
+/// less per byte), plus 3 + 7 bits of header and end of block; a block is
+/// written every 32768 tokens and whenever its 64 KiB window drains (each
+/// drain takes in > 16 KiB), plus the closing flush's; the flush then pads
+/// to a byte with <= 3 fixed blocks (4 bytes) or one stored block (6 bytes);
+/// then our `0x00`.
+pub fn compressBound(n: usize) usize {
+    const blocks = n / 16384 + 2;
+    return n + n / 8 + 1 + blocks * 2 + 6 + 1 + 8 + 16;
+}
+
+/// The receiving side of one connection that keeps its context
+/// (`Params.peerKeepsContext`): std's decoder, whose 64 KiB buffer is the
+/// LZ77 window, living across messages. Create with `init` IN PLACE (it
+/// points into itself: must not move or be copied), one per connection, never
+/// shared. Costs `inflater_size` bytes.
+///
+/// Any failure poisons it: a message that did not decompress, or was
+/// dropped, leaves the peer's window and ours different, so every later
+/// message is `InvalidCompressedData` and the connection has to end (RFC
+/// 7692 §7.2.2: the failure is the connection's).
+pub const Inflater = struct {
+    decompress: flate.Decompress,
+    window: Window,
+    /// Where `decompress.input` points between messages (never a dead stack
+    /// reader).
+    idle: std.Io.Reader,
+    poisoned: bool,
+
+    pub fn init(self: *Inflater) void {
+        self.idle = .fixed(&.{});
+        self.poisoned = false;
+        self.decompress = .init(&self.idle, .raw, &self.window);
+    }
+
+    /// `inflate` with the window of the messages before it: same contract
+    /// (`buf` holds `len` payload bytes + room for `inflate_tail`, `out.len`
+    /// the cap), and a peer final block (§7.2.3.4) is accepted -- RFC 7692
+    /// does not make context takeover end a window there, and the next
+    /// message starts on a byte boundary, with the window kept.
+    pub fn inflate(self: *Inflater, buf: []u8, len: usize, out: []u8) InflateError![]u8 {
+        if (len > buf.len or buf.len - len < inflate_tail.len) return error.BufferTooSmall;
+        if (self.poisoned) return error.InvalidCompressedData;
+        if (len == 0) return out[0..0];
+        errdefer self.poisoned = true;
+        @memcpy(buf[len..][0..inflate_tail.len], &inflate_tail);
+        const input = buf[0 .. len + inflate_tail.len];
+        var in: ZeroPadded = .{ .reader = .{ .vtable = &ZeroPadded.vtable, .buffer = input, .seek = 0, .end = input.len } };
+        var w: std.Io.Writer = .fixed(out);
+        std_glue.resumeDecoder(&self.decompress, &in.reader);
+        defer std_glue.parkDecoder(&self.decompress, &self.idle);
+        _ = self.decompress.reader.streamRemaining(&w) catch |err| switch (err) {
+            error.WriteFailed => return error.MessageTooLarge,
+            error.ReadFailed => return error.InvalidCompressedData,
+        };
+        if (!std_glue.decoderAtEnd(&self.decompress)) return error.InvalidCompressedData;
+        try checkTail(input, len, in.padded, in.reader.end - in.reader.seek);
+        return w.buffered();
+    }
+};
+
+/// The shared check of `inflate` and `Inflater.inflate`: the decoder took
+/// `input.len + padded - left` bytes of `input` (peer bytes `[0, len)` then
+/// our tail).
+fn checkTail(input: []const u8, len: usize, padded: usize, left: usize) InflateError!void {
+    const consumed = input.len + padded - left;
+    // A decoder that needed the padding ran past our final block: the peer's
+    // bytes swallowed it.
+    if (consumed > input.len) return error.InvalidCompressedData;
+    // Ours ends the stream with nothing unread. A final block of the peer's
+    // own leaves part of our tail unread -- fine, no peer byte was skipped --
+    // plus, in RFC 7692 §7.2.3.4's own example (`f3 48 cd c9 c9 07 00 00`),
+    // one more peer byte: the `0x00` that would have opened the empty stored
+    // block. Any other peer byte left unread is refused.
+    const unread = input.len - consumed;
+    if (unread > inflate_tail.len) {
+        if (unread != inflate_tail.len + 1 or input[len - 1] != 0x00) return error.InvalidCompressedData;
+    }
+}
+
+/// The sending side of one connection that keeps its context
+/// (`Params.weKeepContext`): std's `flate.Compress` with its window and hash
+/// chains living across messages. `init` IN PLACE (it points into itself:
+/// must not move or be copied), one per connection, never shared. Costs
+/// `context_compressor_size` bytes.
+pub const ContextCompressor = struct {
+    compress: flate.Compress,
+    window: [flate.max_window_len]u8,
+    /// Where `compress.bit_writer.output` points between messages.
+    idle: std.Io.Writer,
+    /// A write failed half way: the stream is not in a state the peer can
+    /// follow. Sticky; the connection has to end.
+    broken: bool,
+
+    pub fn init(c: *ContextCompressor) void {
+        c.idle = .failing;
+        c.broken = false;
+        var scratch: [16]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&scratch);
+        // Cannot fail: `scratch` is long enough and a raw container writes
+        // no header.
+        http.gzip.initCompress(&c.compress, &w, &c.window, .raw, http.gzip.levelOptions(1)) catch unreachable;
+        std_glue.attachEncoder(&c.compress, &c.idle);
+    }
+
+    pub const Error = error{
+        /// A write into `out` failed although `out` had `compressBound`
+        /// bytes: the context is lost.
+        ContextBroken,
+    };
+
+    /// Compress `payload` as one message of the stream and return the bytes
+    /// for the wire (the sync-flushed data without its trailing `00 00 ff ff`,
+    /// as `Compressor.compressMessage`), whatever their size: once the
+    /// message has been through the context, the peer's window has to see it
+    /// too, so a message that did not shrink is still sent compressed. Null,
+    /// with the context untouched, when `out` is shorter than
+    /// `compressBound(payload.len)`: the caller sends the message
+    /// uncompressed, which does not change either side's window (RFC 7692
+    /// §7.2.1: the context covers compressed messages only).
+    pub fn compressMessage(c: *ContextCompressor, payload: []const u8, out: []u8, level: u4) Error!?[]u8 {
+        if (c.broken) return error.ContextBroken;
+        if (out.len < compressBound(payload.len)) return null;
+        var w: std.Io.Writer = .fixed(out[0 .. out.len - 1]);
+        std_glue.attachEncoder(&c.compress, &w);
+        defer std_glue.attachEncoder(&c.compress, &c.idle);
+        c.compress.opts = http.gzip.levelOptions(level);
+        c.compress.writer.writeAll(payload) catch {
+            c.broken = true;
+            return error.ContextBroken;
+        };
+        c.compress.writer.flush() catch {
+            c.broken = true;
+            return error.ContextBroken;
+        };
+        const n = w.end;
+        out[n] = 0x00;
+        return out[0 .. n + 1];
+    }
+};
+
+pub const inflater_size = @sizeOf(Inflater);
+pub const context_compressor_size = @sizeOf(ContextCompressor);
 
 // ── tests ────────────────────────────────────────────────────────────────
 
@@ -632,7 +896,6 @@ test "verifyResponse: what a client accepts from a server" {
 const fz = @import("fuzz_test.zig");
 const fuzz_driver = @import("testkit").fuzz.driver;
 const connection = @import("connection.zig");
-const frame = @import("frame.zig");
 
 const extension_seeds = [_][]const u8{
     offer_value,

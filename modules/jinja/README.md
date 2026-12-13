@@ -233,9 +233,10 @@ are pinned against the reference:
 - **A block does not see the loop it sits in.** `{% block x %}` inside a
   `{% for %}` renders with the loop variable *undefined*; `{% block x scoped %}`
   is the opt-in.
-- **A child template's top-level `{% set %}` still runs.** Its output is
-  discarded, but the assignment is visible to every block — which is how
-  `{% set which = 'b' %}{% extends which %}` works at all.
+- **A child template's top-level code still runs.** After `{% extends %}` its
+  text and `{{ … }}` print nothing, but a `{% set %}` is visible to every
+  block, also one that takes the text of a macro or of `{% set x %}…{% endset %}`.
+  What stands before `{% extends %}` prints, as in Jinja2.
 
 ## Loaders
 

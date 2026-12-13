@@ -20,6 +20,10 @@ pub const Request = struct {
     target: []const u8,
     /// The body, JSON. All these requests need the access token.
     body: Value,
+    /// Of a `room_message`.
+    room: ?Room = null,
+
+    pub const Room = struct { id: []const u8, event_type: []const u8 };
 
     pub const Method = enum { POST, PUT };
     pub const Kind = enum {
@@ -33,7 +37,17 @@ pub const Request = struct {
         /// Not a failure until the user gives up. The other requests need not wait.
         signing_keys_upload,
         signatures_upload,
+        /// `body` is the content of an event for the room `room`. If that room is
+        /// encrypted, send `encrypted` in its place.
+        room_message,
     };
+
+    /// This `room_message` with the content that `Machine.encrypt` made of `body`
+    /// for `room.event_type`. It stays the same request: a repetition may be
+    /// encrypted anew, and the server takes only one.
+    pub fn encrypted(r: *const Request, arena: Allocator, content: Value) Allocator.Error!Request {
+        return roomMessage(arena, r.id, r.room.?.id, "m.room.encrypted", content);
+    }
 };
 
 pub fn keysUpload(id: RequestId, body: Value) Request {
@@ -64,6 +78,17 @@ pub fn toDevice(arena: Allocator, id: RequestId, event_type: []const u8, message
         .method = .PUT,
         .target = try arena.print("/_matrix/client/v3/sendToDevice/{f}/{s}", .{ PathSegment{ .text = event_type }, &id }),
         .body = try json.build(arena, .{ .messages = messages }),
+    };
+}
+
+pub fn roomMessage(arena: Allocator, id: RequestId, room: []const u8, event_type: []const u8, content: Value) Allocator.Error!Request {
+    return .{
+        .id = id,
+        .kind = .room_message,
+        .method = .PUT,
+        .target = try arena.print("/_matrix/client/v3/rooms/{f}/send/{f}/{s}", .{ PathSegment{ .text = room }, PathSegment{ .text = event_type }, &id }),
+        .body = content,
+        .room = .{ .id = room, .event_type = event_type },
     };
 }
 

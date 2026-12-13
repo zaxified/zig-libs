@@ -15,8 +15,9 @@ use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent::{
 };
 use matrix_sdk_crypto::{
     types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest}, CollectStrategy, CrossSigningKeyExport, DecryptionSettings,
-    EncryptionSettings, EncryptionSyncChanges, LocalTrust, OlmMachine, TrustRequirement, UserIdentity,
-    Verification, VerificationRequestState,
+    EncryptionSettings, EncryptionSyncChanges, LocalTrust, OlmMachine, QrVerificationState, TrustRequirement,
+    UserIdentity, Verification, VerificationRequestState,
+    matrix_sdk_qrcode::QrVerificationData,
 };
 use ruma::{
     api::{
@@ -25,13 +26,18 @@ use ruma::{
                 claim_keys::v3 as claim, get_keys::v3 as query, upload_keys::v3 as upload,
                 upload_signatures::v3 as signatures,
             },
+            message::send_message_event::v3 as room_message,
             to_device::send_event_to_device::v3 as to_device,
         },
         IncomingResponse, IncomingResponseExt,
     },
-    events::key::verification::cancel::CancelCode,
+    events::{
+        key::verification::{cancel::CancelCode, VerificationMethod},
+        AnyMessageLikeEvent, MessageLikeEventContent,
+    },
     exports::http,
-    DeviceId, OwnedUserId, RoomId, TransactionId, UserId,
+    serde::Base64,
+    DeviceId, EventId, OwnedUserId, RoomId, TransactionId, UserId,
 };
 use serde_json::{from_value, json, to_value, value::to_raw_value, Value};
 
@@ -59,9 +65,15 @@ fn request(id: &TransactionId, r: &AnyOutgoingRequest) -> Answer {
         AnyOutgoingRequest::KeysClaim(r) => ("keys_claim", json!({ "one_time_keys": r.one_time_keys })),
         AnyOutgoingRequest::ToDeviceRequest(r) => ("to_device", to_value(r)?),
         AnyOutgoingRequest::SignatureUpload(r) => ("signatures", to_value(&r.signed_keys)?),
-        AnyOutgoingRequest::RoomMessage(r) => ("room_message", json!({ "room_id": r.room_id, "content": r.content })),
+        AnyOutgoingRequest::RoomMessage(r) => ("room_message", 
+            json!({ "room_id": r.room_id, "type": r.content.event_type(), "content": r.content })),
     };
     Ok(json!({ "id": id, "kind": kind, "body": body }))
+}
+
+/// The methods the client offers; none named: all that the machine itself knows.
+fn methods(v: &Value) -> Result<Option<Vec<VerificationMethod>>, Failure> {
+    Ok(from_value(v["methods"].clone())?)
 }
 
 fn step(r: &OutgoingVerificationRequest) -> Answer {
@@ -128,6 +140,7 @@ impl Peer {
                     "keys_query" => m.mark_request_as_sent(id, &parsed::<query::Response>(body)?).await?,
                     "keys_claim" => m.mark_request_as_sent(id, &parsed::<claim::Response>(body)?).await?,
                     "to_device" => m.mark_request_as_sent(id, &parsed::<to_device::Response>(body)?).await?,
+                    "room_message" => m.mark_request_as_sent(id, &parsed::<room_message::Response>(body)?).await?,
                     "signatures" => m.mark_request_as_sent(id, &parsed::<signatures::Response>(body)?).await?,
                     other => return Err(format!("no request kind {other}").into()),
                 }
@@ -286,22 +299,69 @@ impl Peer {
             "request_secrets" => Ok(json!(m.query_missing_secrets_from_other_sessions().await?)),
             "request_verification" => {
                 let user = <&UserId>::try_from(text(c, "user")?)?;
-                let (v, r) = match c["device"].as_str() {
-                    Some(d) => m.get_device(user, d.into(), None).await?.ok_or("no device")?.request_verification(),
-                    None => match m.get_identity(user, None).await?.ok_or("no identity")? {
-                        UserIdentity::Own(i) => i.request_verification().await?,
-                        UserIdentity::Other(_) => return Err("name the device".into()),
+                let (v, r) = match (c["device"].as_str(), methods(c)?) {
+                    (Some(d), with) => {
+                        let d = m.get_device(user, d.into(), None).await?.ok_or("no device")?;
+                        match with {
+                            None => d.request_verification(),
+                            Some(with) => d.request_verification_with_methods(with),
+                        }
+                    }
+                    (None, with) => match (m.get_identity(user, None).await?.ok_or("no identity")?, with) {
+                        (UserIdentity::Own(i), None) => i.request_verification().await?,
+                        (UserIdentity::Own(i), Some(with)) => i.request_verification_with_methods(with).await?,
+                        (UserIdentity::Other(_), _) => return Err("name the device".into()),
                     },
                 };
                 Ok(json!({ "id": v.flow_id().as_str(), "request": step(&r)? }))
+            }
+            // In a room: first the content, then, when the server has given the event an id, the rest.
+            "room_request" => {
+                let user = <&UserId>::try_from(text(c, "user")?)?;
+                let UserIdentity::Other(i) = m.get_identity(user, None).await?.ok_or("no identity")? else {
+                    return Err("our own identity".into());
+                };
+                match c["event_id"].as_str() {
+                    None => Ok(to_value(i.verification_request_content(methods(c)?))?),
+                    Some(e) => {
+                        let room = <&RoomId>::try_from(text(c, "room")?)?;
+                        i.request_verification(room, <&EventId>::try_from(e)?, methods(c)?);
+                        Ok(Value::Null)
+                    }
+                }
+            }
+            "room_event" => {
+                let event: AnyMessageLikeEvent = from_value(c["event"].clone())?;
+                m.receive_verification_event(&event).await?;
+                Ok(Value::Null)
             }
             "verification" => {
                 let (user, id) = (<&UserId>::try_from(text(c, "user")?)?, text(c, "id")?);
                 let asked = m.get_verification_request(user, id);
                 let sas = m.get_verification(user, id).and_then(Verification::sas_v1);
+                let qr = m.get_verification(user, id).and_then(Verification::qr_v1);
                 let mut out = Vec::new();
                 match text(c, "act")? {
-                    "accept" => out.extend(asked.ok_or("no request")?.accept().iter().map(step)),
+                    "accept" => {
+                        let asked = asked.ok_or("no request")?;
+                        let r = match methods(c)? {
+                            None => asked.accept(),
+                            Some(with) => asked.accept_with_methods(with),
+                        };
+                        out.extend(r.iter().map(step));
+                    }
+                    "code" => {
+                        let qr = asked.ok_or("no request")?.generate_qr_code().await?.ok_or("no code")?;
+                        return Ok(json!(Base64::<ruma::serde::base64::Standard, _>::new(qr.to_bytes()?).encode()));
+                    }
+                    "scan" => {
+                        let code: Base64 = Base64::parse(text(c, "code")?)?;
+                        let data = QrVerificationData::from_bytes(code.as_bytes())?;
+                        let qr = asked.ok_or("no request")?.scan_qr_code(data).await?.ok_or("not now")?;
+                        out.extend(qr.reciprocate().iter().map(step));
+                    }
+                    "confirm_scan" => out.extend(qr.ok_or("no code")?.confirm_scanning().iter().map(step)),
+                    "cancel_code" => out.extend(qr.ok_or("no code")?.cancel().iter().map(step)),
                     "start" => out.extend(asked.ok_or("no request")?.start_sas().await?.iter().map(|(_, r)| step(r))),
                     "accept_sas" => out.extend(sas.ok_or("no sas")?.accept().iter().map(step)),
                     "cancel" => out.extend(asked.ok_or("no request")?.cancel().iter().map(step)),
@@ -322,8 +382,13 @@ impl Peer {
             "verification_state" => {
                 let (user, id) = (<&UserId>::try_from(text(c, "user")?)?, text(c, "id")?);
                 let sas = m.get_verification(user, id).and_then(Verification::sas_v1);
+                let qr = m.get_verification(user, id).and_then(Verification::qr_v1);
                 let asked = m.get_verification_request(user, id);
-                let info = sas.as_ref().and_then(|s| s.cancel_info()).or(asked.as_ref().and_then(|r| r.cancel_info()));
+                let info = sas
+                    .as_ref()
+                    .and_then(|s| s.cancel_info())
+                    .or(qr.as_ref().and_then(|q| q.cancel_info()))
+                    .or(asked.as_ref().and_then(|r| r.cancel_info()));
                 Ok(json!({
                     "request": asked.as_ref().map(|r| match r.state() {
                         VerificationRequestState::Created { .. } => "created",
@@ -332,6 +397,14 @@ impl Peer {
                         VerificationRequestState::Transitioned { .. } => "transitioned",
                         VerificationRequestState::Done => "done",
                         VerificationRequestState::Cancelled(_) => "cancelled",
+                    }),
+                    "qr": qr.as_ref().map(|q| match q.state() {
+                        QrVerificationState::Started => "started",
+                        QrVerificationState::Scanned => "scanned",
+                        QrVerificationState::Confirmed => "confirmed",
+                        QrVerificationState::Reciprocated => "reciprocated",
+                        QrVerificationState::Done { .. } => "done",
+                        QrVerificationState::Cancelled(_) => "cancelled",
                     }),
                     "we_started": sas.as_ref().map(|s| s.we_started()),
                     "emoji": sas.as_ref().and_then(|s| s.emoji_index()),

@@ -17,11 +17,14 @@
 //!   stored inbound one.
 //! - **`sas`** — a verification by emoji, on both sides: the stored ephemeral
 //!   secrets and the stored shared secret at work.
+//! - **`code`** — a verification with a QR code: the stored secret of the code
+//!   drawn once more, and compared with what the other device has read.
 //! - **`signing`** — new cross-signing keys offered and taken, this device and
 //!   another user signed, the private keys given out and taken back.
 //!
 //! Public by contract (`public.zig`): signatures, encrypted messages, and the
 //! text of a decrypted message, because it is JSON; the emoji and numbers to compare.
+//! The harness declares the code public where the camera sees it.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -130,6 +133,7 @@ fn taintRecord(table: store.Table, key: []const u8, v: []u8) void {
         const r = record.decode(verification.Record, fixed.allocator(), clean) catch unreachable;
         if (r.ephemeral) |*e| taintEach(v, clean, &e.secret);
         if (r.shared) |*x| taintEach(v, clean, &x.prk);
+        if (r.code_secret) |*x| taintEach(v, clean, x);
         return;
     }
     switch (table) {
@@ -249,6 +253,7 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
             return found;
         },
         .signatures_upload => return found,
+        .room_message => return error.NoRoom,
     }
 }
 
@@ -258,7 +263,7 @@ fn object(arena: Allocator, name: []const u8, value: Value) !Value {
     return .{ .object = map };
 }
 
-const Target = enum { upload, share, receive, room, signing, sas };
+const Target = enum { upload, share, receive, room, signing, sas, code };
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
@@ -314,7 +319,13 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         return pump(arena, io, people, alice);
     }
 
-    if (target == .sas) {
+    if (target == .sas or target == .code) {
+        if (target == .code) for ([_]*Party{ alice, bob }) |p| {
+            p.machine.shows_codes = p == alice;
+            p.machine.scans_codes = p == bob;
+            try p.machine.bootstrapCrossSigning(io, .missing);
+            try pump(arena, io, people, p);
+        };
         for ([_]*Party{ alice, bob }, [_]*Party{ bob, alice }) |p, other| {
             try p.machine.trackUsers(&.{other.user});
             try pump(arena, io, people, p);
@@ -333,6 +344,18 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         _ = try step(arena, io, people, bob, &id, alice.user);
         try bob.machine.acceptVerification(io, now, alice.user, &id);
         _ = try step(arena, io, people, alice, &id, bob.user);
+        if (target == .code) {
+            const first = try alice.machine.verificationCode(arena, io, now, bob.user, &id);
+            const seen = try alice.machine.verificationCode(arena, io, now, bob.user, &id);
+            try written.appendSlice(arena, seen);
+            for ([_][]const u8{ first, seen }) |c| memcheck.makeMemDefined(c);
+            if (!std.mem.eql(u8, first, seen)) return error.NotTheSame;
+            try bob.machine.scanVerificationCode(io, now, alice.user, &id, seen);
+            if (try step(arena, io, people, alice, &id, bob.user) != .confirm_scan) return error.NotScanned;
+            try alice.machine.confirmVerification(io, now, bob.user, &id);
+            if (try step(arena, io, people, bob, &id, alice.user) != .done) return error.NotDone;
+            return;
+        }
         try alice.machine.startSas(io, now, bob.user, &id);
         for (0..2) |_| {
             _ = try step(arena, io, people, bob, &id, alice.user);
@@ -341,9 +364,9 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         const ours = (try alice.machine.verification(arena, bob.user, &id)).?.state.compare;
         const theirs = (try bob.machine.verification(arena, alice.user, &id)).?.state.compare;
         if (!std.mem.eql(u16, &ours.decimals.?, &theirs.decimals.?)) return error.NotTheSame;
-        try alice.machine.confirmSas(io, now, bob.user, &id);
+        try alice.machine.confirmVerification(io, now, bob.user, &id);
         _ = try step(arena, io, people, bob, &id, alice.user);
-        try bob.machine.confirmSas(io, now, alice.user, &id);
+        try bob.machine.confirmVerification(io, now, alice.user, &id);
         if (try step(arena, io, people, alice, &id, bob.user) != .done) return error.NotDone;
         return;
     }

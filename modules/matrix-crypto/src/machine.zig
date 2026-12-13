@@ -50,6 +50,7 @@ pub const Prepared = share.Prepared;
 pub const Blocked = share.Blocked;
 pub const LeftOut = share.LeftOut;
 pub const Verification = verification_flow.Verification;
+pub const VerificationMethods = verification_flow.Methods;
 
 pub const Owner = struct {
     pub const version = 1;
@@ -97,6 +98,10 @@ pub const Machine = struct {
     /// secrets they ask for. Set after `open`.
     answer_key_requests: bool = true,
     answer_secret_requests: bool = true,
+    /// Whether this client can show a QR code, and scan one, to verify somebody.
+    /// Set after `open`.
+    shows_codes: bool = false,
+    scans_codes: bool = false,
 
     pub const OpenError = Error || error{
         /// The store belongs to another user or device.
@@ -305,12 +310,14 @@ pub const Machine = struct {
             return .{ .changed_users = outcome.changed.items, .refused = outcome.refused.items };
         }
         if (try outbox.remove(&t, id)) |sent| {
+            var began: ?Verification = null;
             switch (sent.kind) {
                 .to_device => try share.settled(&t, id, &sent, .taken),
                 .signatures => try cross_signing.signaturesTaken(&t, sent.body, response, &outcome),
+                .room_message => began = try verification_flow.taken(&t, arena, io, now_ms, &sent, response),
             }
             try t.commit(.relaxed); // lost: sent again, with the same id
-            return .{ .refused = outcome.refused.items };
+            return .{ .refused = outcome.refused.items, .verification = began };
         }
         return error.UnknownRequest;
     }
@@ -318,8 +325,8 @@ pub const Machine = struct {
     /// The request got no answer, an error, or an answer `completed` refused. It
     /// will be made again by the next `outgoing`: waiting before that is the
     /// caller's part. Dropped is only what the server refused of three kinds: a
-    /// to-device message (if it carried a room key, `prepareRoom` makes a new one
-    /// for the same devices), signatures, and new cross-signing keys, also when
+    /// to-device or room message (if it carried a room key, `prepareRoom` makes a new
+    /// one for the same devices), signatures, and new cross-signing keys, also when
     /// the user did not consent: `bootstrapCrossSigning` offers keys again.
     pub fn failed(m: *Machine, id: *const RequestId, why: Failure) CompleteError!void {
         if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
@@ -462,14 +469,22 @@ pub const Machine = struct {
     pub const RequestVerificationError = verification_flow.RequestError;
     pub const VerificationError = verification_flow.StepError;
     pub const CancelReason = verification_flow.CancelReason;
+    pub const RequestRoomVerificationError = verification_flow.RoomRequestError;
+    pub const VerificationCodeError = verification_flow.CodeError;
+    pub const ScanVerificationCodeError = verification_flow.ScanError;
 
-    /// Ask `user`, with `device` null all known devices of theirs, for a verification
-    /// by comparing emoji or numbers; with our own user id, our other devices. The
-    /// result names it. `outgoing` has the messages of this and of every later step,
-    /// and `ToDevice.verification` says how it goes on:
+    /// Ask `user`, with `device` null all known devices of theirs, for a
+    /// verification; with our own user id, our other devices. The result names it.
+    /// `outgoing` has the messages of this and of every later step, and
+    /// `ToDevice.verification` says how it goes on:
     ///
     /// `ready` → one side calls `startSas` → `compare` → the users compare →
-    /// `confirmSas` on both sides → `done`. It ends by itself after ten minutes.
+    /// `confirmVerification` on both sides → `done`. Or, with a QR code: `ready` →
+    /// one side shows `verificationCode`, the other one passes what it has scanned to
+    /// `scanVerificationCode` and is `scanned` → the first one is asked
+    /// (`confirm_scan`) → `confirmVerification` there → `done`.
+    ///
+    /// It ends by itself after ten minutes.
     ///
     /// What was verified when it is `done`: the keys that were known when both
     /// devices were ready. If the server shows others meanwhile, it is cancelled.
@@ -493,15 +508,94 @@ pub const Machine = struct {
         return m.act(io, now_ms, user, id, .accept);
     }
 
+    /// Ask `user` in `room`, which should be one with nobody else in it, instead of
+    /// by to-device messages: everybody sees the messages, and the user can answer
+    /// later from a device that is not known yet. `outgoing` has the request, and a
+    /// `room_message` for each step of any verification in a room. When the server
+    /// has taken it, `Completed.verification` is the new verification.
+    ///
+    /// In an encrypted room the one who answers has to read the messages: encrypt them
+    /// for all devices (`prepareRoom` with `.all_devices`), also for those that are
+    /// not verified yet.
+    pub fn requestRoomVerification(m: *Machine, io: std.Io, now_ms: i64, room: []const u8, user: []const u8) RequestRoomVerificationError!RequestId {
+        return burn.run(burn.machine_burn, RequestRoomVerificationError!RequestId, requestRoomBody, .{ m, io, now_ms, room, user });
+    }
+
+    fn requestRoomBody(m: *Machine, io: std.Io, now_ms: i64, room: []const u8, user: []const u8) RequestRoomVerificationError!RequestId {
+        try m.expireVerifications(io, now_ms);
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const id = try verification_flow.requestInRoom(&t, io, room, user);
+        try t.commit(.durable);
+        return id;
+    }
+
+    /// Pass every event of a room's timeline whose type begins with
+    /// `m.key.verification.` or whose `msgtype` is `m.key.verification.request`, our
+    /// user's own too, in their order: `event` is the event as it came or, if it was
+    /// encrypted, `RoomEvent.event`. Once more does no harm. Null: it concerns
+    /// nothing on this device. Old requests are not asked about.
+    pub fn receiveRoomVerification(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, event: Value) Error!?Verification {
+        return burn.run(burn.machine_burn, Error!?Verification, receiveRoomBody, .{ m, arena, io, now_ms, room, event });
+    }
+
+    fn receiveRoomBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, event: Value) Error!?Verification {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const v = try verification_flow.receivedInRoom(&t, arena, io, now_ms, room, event);
+        try t.commit(.durable);
+        return v;
+    }
+
     /// Begin with the emoji of one that is `ready`. If the other side does so too,
     /// the machine settles which of the two counts.
     pub fn startSas(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
         return m.act(io, now_ms, user, id, .start);
     }
 
-    /// Our user says that both devices show the same. Everything depends on that:
-    /// never call it unless the user has looked.
-    pub fn confirmSas(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
+    /// The bytes of the QR code to show for one that is `ready`, for a code in byte
+    /// mode. The same each time. If the other side scans it, the state is
+    /// `confirm_scan` next; `startSas` is possible until then.
+    ///
+    /// For our own devices it works in both directions; another user's identity and
+    /// our own have to be known, and ours verified.
+    pub fn verificationCode(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationCodeError![]const u8 {
+        return burn.run(burn.machine_burn, VerificationCodeError![]const u8, codeBody, .{ m, arena, io, now_ms, user, id });
+    }
+
+    fn codeBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationCodeError![]const u8 {
+        try m.expireVerifications(io, now_ms);
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const bytes = try verification_flow.showCode(&t, arena, io, now_ms, user, id);
+        try t.commit(.durable);
+        return bytes;
+    }
+
+    /// `code`: the bytes of the QR code the other device shows. An error leaves the
+    /// verification as it was, so that the user can try again. If the code holds
+    /// other keys than those known here, the verification is cancelled, with
+    /// `m.key_mismatch`: look at the state afterwards.
+    pub fn scanVerificationCode(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, code: []const u8) ScanVerificationCodeError!void {
+        return burn.run(burn.machine_burn, ScanVerificationCodeError!void, scanBody, .{ m, io, now_ms, user, id, code });
+    }
+
+    fn scanBody(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, code: []const u8) ScanVerificationCodeError!void {
+        try m.expireVerifications(io, now_ms);
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try verification_flow.scanCode(&t, io, now_ms, user, id, code);
+        try t.commit(.durable);
+    }
+
+    /// Our user says that both devices show the same (`compare`), or that the other
+    /// device shows success after it scanned ours (`confirm_scan`). Everything depends
+    /// on that: never call it unless the user has looked.
+    pub fn confirmVerification(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
         return m.act(io, now_ms, user, id, .confirm);
     }
 
@@ -821,6 +915,8 @@ pub const Completed = struct {
     /// Keys in the answer that were not accepted: a broken client, or a server
     /// that makes keys up. The keys known before stay.
     refused: []const Refused = &.{},
+    /// The one `requestRoomVerification` asked for: now it has its id.
+    verification: ?Verification = null,
 };
 
 pub const Refused = struct {

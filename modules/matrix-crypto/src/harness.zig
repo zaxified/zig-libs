@@ -154,6 +154,11 @@ pub const Server = struct {
     fallback: std.array_hash_map.String(Value) = .empty,
     cross_signing: [3]std.array_hash_map.String(Value) = @splat(.empty), // master, self, user → user → key
     inboxes: std.array_hash_map.String(std.ArrayList(Value)) = .empty,
+    /// The events of all rooms, in order.
+    timeline: std.ArrayList(Value) = .empty,
+    now_ms: i64 = t0,
+    /// A signature for a key that is not here any more is a failure in the answer, not in the test.
+    forgets_keys: bool = false,
 
     const kinds = [3][]const u8{ "master", "self_signing", "user_signing" };
 
@@ -182,8 +187,19 @@ pub const Server = struct {
             return json.emptyObject();
         }
         if (std.mem.eql(u8, kind, "signatures_upload") or std.mem.eql(u8, kind, "signatures")) {
-            try s.uploadSignatures(owned);
-            return json.emptyObject();
+            return s.uploadSignatures(owned);
+        }
+        if (std.mem.eql(u8, kind, "room_message")) {
+            const id = try a.print("$event-{d}:example.org", .{s.timeline.items.len});
+            try s.timeline.append(a, try json.build(a, .{
+                .type = json.string(owned, "type").?,
+                .sender = try a.dupe(u8, user),
+                .room_id = json.string(owned, "room_id").?,
+                .event_id = id,
+                .origin_server_ts = s.now_ms,
+                .content = json.get(owned, "content").?,
+            }));
+            return json.build(a, .{ .event_id = id });
         }
         return error.NoSuchRequest;
     }
@@ -248,19 +264,25 @@ pub const Server = struct {
     }
 
     /// `/keys/signatures/upload`: the signatures go to the key or device they are for.
-    pub fn uploadSignatures(s: *Server, body: Value) !void {
+    pub fn uploadSignatures(s: *Server, body: Value) !Value {
         const a = s.arena;
+        var failures: std.json.ObjectMap = .empty;
         for (body.object.keys(), body.object.values()) |user, by_key| for (by_key.object.keys(), by_key.object.values()) |name, signed| {
             const target = if (s.devices.getPtr(user).?.object.getPtr(name)) |d| d else for (&s.cross_signing) |*map| {
                 const k = map.getPtr(user) orelse continue;
                 if (std.mem.endsWith(u8, json.get(k.*, "keys").?.object.keys()[0], name)) break k;
-            } else return error.NoSuchKey;
+            } else {
+                if (!s.forgets_keys) return error.NoSuchKey;
+                try json.putNested(a, &failures, user, name, try json.build(a, .{ .errcode = "M_NOT_FOUND" }));
+                continue;
+            };
             target.* = try json.clone(a, target.*);
             _ = try target.object.getOrPutValue(a, "signatures", json.emptyObject());
             const new = json.get(signed, "signatures").?.object;
             for (new.keys(), new.values()) |signer, list| for (list.object.keys(), list.object.values()) |id, signature|
                 try json.putNested(a, &target.object.getPtr("signatures").?.object, signer, id, signature);
         };
+        return json.build(a, .{ .failures = Value{ .object = failures } });
     }
 
     pub fn claim(s: *Server, body: Value) !Value {
@@ -296,7 +318,11 @@ pub fn pump(s: *Server, m: *machine.Machine, io: std.Io, now_ms: i64) !usize {
 }
 
 pub fn send(s: *Server, m: *machine.Machine, io: std.Io, now_ms: i64, r: request.Request) !void {
-    const body = if (r.kind == .to_device) try toDeviceBody(s.arena, r) else r.body;
+    const body = switch (r.kind) {
+        .to_device => try toDeviceBody(s.arena, r),
+        .room_message => try json.build(s.arena, .{ .room_id = r.room.?.id, .type = r.room.?.event_type, .content = r.body }),
+        else => r.body,
+    };
     _ = try m.completed(s.arena, io, now_ms, &r.id, try s.answer(m.user_id, m.device_id, @tagName(r.kind), body));
 }
 
@@ -317,7 +343,7 @@ pub const Sdk = struct {
         const r = try c.p.call(.{ .op = "bootstrap", .m = c.m, .reset = false });
         if (json.object(r, "keys_upload")) |u| try c.send(u);
         try c.s.uploadSigningKeys(c.user, json.get(r, "signing_keys").?);
-        try c.s.uploadSignatures(json.get(r, "signatures").?);
+        _ = try c.s.uploadSignatures(json.get(r, "signatures").?);
     }
 
     /// Give `users` the key of `room`.

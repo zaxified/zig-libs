@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — Verification with QR codes and in rooms. **New:** `verificationCode`,
+  `scanVerificationCode` (both off until `shows_codes`, `scans_codes` are set);
+  `requestRoomVerification`, `receiveRoomVerification`, `Completed.verification`;
+  requests of the kind `room_message` with `Request.room` and `Request.encrypted`.
+  **Changed:** `confirmSas` is `confirmVerification`; `Verification` has `room`, and its
+  state has `confirm_scan` and `scanned`; `ready` and `asked` carry the methods both
+  sides know (`VerificationMethods`) instead of `asked.sas`.
 - **2026-12-13** — From a review. **Memory:** events of a `/sync` no longer cost a
   multiple of what is stored: 1 000 tiny `m.key.verification.cancel` took 1 GB.
   **API:** `requestRoomKey` and `requestMissingSecrets` take `now_ms`; `requestRoomKey`

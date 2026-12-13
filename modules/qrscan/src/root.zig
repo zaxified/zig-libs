@@ -465,17 +465,12 @@ fn scanBitsMany(ws: *Workspace, out: []Found) usize {
         // one pass; the list is ranked again whenever a symbol is taken, because the finders it owns
         // leave `live` and the indices move.
         var ranked: [max_triple_tries]Ranked = undefined;
-        var nr = rankTriples(live[0..m], max_triple_score, &ranked);
+        var nr = rankTriples(bits, live[0..m], max_triple_score, &ranked);
         var next: usize = 0;
         while (n < out.len) {
-            const square = if (next < nr) cornersOf(.{
-                live[ranked[next].idx[0]],
-                live[ranked[next].idx[1]],
-                live[ranked[next].idx[2]],
-            }, max_triple_score) else null;
             var corners: Corners = undefined;
-            if (square) |c| {
-                corners = c;
+            if (next < nr) {
+                corners = ranked[next].corners;
                 next += 1;
                 const got = sampleBestDimension(bits, corners) catch continue;
                 if (!readable(&got.found.matrix)) continue;
@@ -497,7 +492,7 @@ fn scanBitsMany(ws: *Workspace, out: []Found) usize {
             }
             m = k;
             n += 1;
-            nr = rankTriples(live[0..m], max_triple_score, &ranked);
+            nr = rankTriples(bits, live[0..m], max_triple_score, &ranked);
             next = 0;
         }
     }
@@ -572,9 +567,9 @@ fn scanBits(ws: *Workspace) Attempt {
 /// be there and have to give a readable symbol.
 fn scanByEdges(b: *const Bitmap, finders: []Finder, corners: *Corners) ?Found {
     var ranked: [max_edge_triples]Ranked = undefined;
-    const n = rankTriples(finders, max_edge_score, &ranked);
+    const n = rankTriples(null, finders, max_edge_score, &ranked);
     for (ranked[0..n]) |rk| {
-        corners.* = cornersOf(.{ finders[rk.idx[0]], finders[rk.idx[1]], finders[rk.idx[2]] }, max_edge_score) orelse return null;
+        corners.* = rk.corners;
         if (sampleByEdges(b, corners.*)) |found| return found;
     }
     return null;
@@ -1062,7 +1057,7 @@ const max_triple_tries = 16;
 const max_edge_triples = 8;
 
 /// `orient` that leaves out the triples in `skip` (indices into `f`, each in
-/// ascending order) and those that score worse than `limit`, and says which triple it
+/// ascending order), those that score worse than `limit` and those that measure no symbol (`cornersOf`), and says which triple it
 /// took in `picked`. At most 255 candidates (`max_candidates` is 64).
 fn orientSkipping(f: []Finder, skip: []const [3]u8, limit: f32, picked: *[3]u8) ?Corners {
     if (f.len < 3) return null;
@@ -1074,7 +1069,7 @@ fn orientSkipping(f: []Finder, skip: []const [3]u8, limit: f32, picked: *[3]u8) 
     // found — taking f[0..3] means one false positive inside the data ruins an
     // otherwise perfect read.
     var best_score: f32 = std.math.floatMax(f32);
-    var best: [3]Finder = undefined;
+    var best: Corners = undefined;
     for (0..f.len) |i| {
         for (i + 1..f.len) |j| {
             for (j + 1..f.len) |k| {
@@ -1085,42 +1080,72 @@ fn orientSkipping(f: []Finder, skip: []const [3]u8, limit: f32, picked: *[3]u8) 
                 if (skipped) continue;
                 const t = [3]Finder{ f[i], f[j], f[k] };
                 const sc = tripleScore(t) orelse continue;
-                if (sc < best_score) {
-                    best_score = sc;
-                    best = t;
-                    picked.* = idx;
-                }
+                if (!(sc <= limit) or !(sc < best_score)) continue;
+                // A triple that scores well but measures no symbol (three finders of different
+                // symbols, far apart, can be a perfect square) is passed over, not taken for the end.
+                best = cornersOf(t, limit) orelse continue;
+                best_score = sc;
+                picked.* = idx;
             }
         }
     }
-    if (best_score > limit) return null;
-    return cornersOf(best, limit);
+    return if (best_score <= limit) best else null;
 }
 
-/// One triple of a finder list (indices) and how well it forms three corners of a square.
-const Ranked = struct { idx: [3]u8, score: f32 };
+/// One triple of a finder list (indices), how well it forms three corners of a square, the symbol it
+/// measures, and whether the bitmap has a timing pattern between its finders (`timingEvidence`).
+const Ranked = struct { idx: [3]u8, score: f32, corners: Corners, plausible: bool };
 
-/// The best `out.len` triples of `f` that score at most `limit`, best first, in ONE pass over the
-/// triples; equal scores keep the order of the indices. Taking them one after another is what
-/// `orientSkipping` with a growing skip list does, one full pass for each. (The list is cubic in
-/// `f.len`, and a frame without a symbol has tens of finder-like candidates: sixty-four passes each
-/// of the four transforms `scanAll` tries made a noise frame cost 16 times what `scan` does.)
-fn rankTriples(f: []const Finder, limit: f32, out: []Ranked) usize {
+/// The share of timing pairs that must alternate for `rankTriples` to put a triple ahead of those
+/// that do not. In the measured sheets a label's own triple has 1.0 and the squares across labels are
+/// mostly under 0.4; a symbol turned 60 degrees read at 0.6 (it then stands behind the plausible
+/// triples, which costs it a try, not the read). Nothing is dropped below it.
+const min_timing_evidence = 0.7;
+
+/// The best `out.len` triples of `f` that score at most `limit` and measure a symbol (`cornersOf`
+/// is not null), best first, in ONE pass over the triples; equal scores keep the order of the indices.
+/// Taking them one after another is what `orientSkipping` with a growing skip list does, one full
+/// pass for each. (The list is cubic in `f.len`, and a frame without a symbol has tens of
+/// finder-like candidates: sixty-four passes each of the four transforms `scanAll` tries made a
+/// noise frame cost 16 times what `scan` does.)
+///
+/// With a bitmap, the triples that have a timing pattern between their finders come first, each
+/// group by score. A sheet of labels of one size has hundreds of triples of finders from DIFFERENT
+/// labels that are perfect squares and score as well as the real ones (the same noise on every
+/// label, longer legs); none of them has anything between its finders, and without this they fill
+/// the list before a label's own triple. Nothing is dropped: a symbol whose timing pattern is
+/// damaged still stands in the list, behind the plausible ones.
+fn rankTriples(b: ?*const Bitmap, f: []const Finder, limit: f32, out: []Ranked) usize {
     var n: usize = 0;
     for (0..f.len) |i| {
         for (i + 1..f.len) |j| {
             for (j + 1..f.len) |k| {
                 const sc = tripleScore(.{ f[i], f[j], f[k] }) orelse continue;
                 if (!(sc <= limit)) continue;
-                if (n == out.len and !(sc < out[n - 1].score)) continue;
-                if (n < out.len) n += 1;
+                // A triple that scores worse than the last one in a full list can still beat it
+                // when the last one is not plausible and it is: that takes the measurement below.
+                if (n == out.len and !(sc < out[n - 1].score) and (b == null or out[n - 1].plausible)) continue;
+                // Not before the lines above: only a triple that could make the list is measured.
+                const c = cornersOf(.{ f[i], f[j], f[k] }, limit) orelse continue;
+                const plausible = if (b) |bm| timingEvidence(bm, c) >= min_timing_evidence else false;
+                if (n == out.len) {
+                    const last = out[n - 1];
+                    if (!ahead(plausible, sc, last.plausible, last.score)) continue;
+                } else n += 1;
                 var pos = n - 1;
-                while (pos > 0 and out[pos - 1].score > sc) : (pos -= 1) out[pos] = out[pos - 1];
-                out[pos] = .{ .idx = .{ @intCast(i), @intCast(j), @intCast(k) }, .score = sc };
+                while (pos > 0 and ahead(plausible, sc, out[pos - 1].plausible, out[pos - 1].score)) : (pos -= 1) out[pos] = out[pos - 1];
+                out[pos] = .{ .idx = .{ @intCast(i), @intCast(j), @intCast(k) }, .score = sc, .corners = c, .plausible = plausible };
             }
         }
     }
     return n;
+}
+
+/// Whether a triple (plausible, score) is listed before another: plausible ones first, then by score;
+/// equal in both, the earlier stays ahead.
+fn ahead(plausible: bool, score: f32, other_plausible: bool, other_score: f32) bool {
+    if (plausible != other_plausible) return plausible;
+    return score < other_score;
 }
 
 /// The corners, module size and symbol size that a triple of finders stands for, or null when
@@ -2255,6 +2280,40 @@ fn refineProjective(b: *const Bitmap, c: Corners, map: Grid, marks: *[max_edge_l
         n += 1;
     };
     return if (n == 12) map else fitProjective(marks[0..n]) orelse map;
+}
+
+/// How much the modules along the two timing patterns of a symbol with these `corners` alternate, read
+/// straight from the bitmap through the affine grid of its finder centres: no refinement, no matrix,
+/// about `2 * dimension` pixels. Of every two neighbouring modules in row 6 and column 6 between the
+/// finders (their separators excluded), the share that differ. A real symbol has all of them different
+/// and a slow drift of the grid costs it one pair where it slips by a module (the parity of the
+/// modules, `timingScore`, is what a drift ruins); three finders of different symbols have the right
+/// geometry and little but background between them. Pairs with a point outside the image are not
+/// counted; 0 when none is.
+fn timingEvidence(b: *const Bitmap, c: Corners) f32 {
+    const g = gridFromCorners(c);
+    var diff: u32 = 0;
+    var pairs: u32 = 0;
+    var prev: [2]?bool = .{ null, null };
+    var i: u32 = 8;
+    while (i + 9 <= c.dimension) : (i += 1) {
+        const fi: f32 = @floatFromInt(i);
+        for ([2][2]f32{ .{ fi, 6 }, .{ 6, fi } }, 0..) |cell, leg| {
+            const p = g.at(cell[0], cell[1]);
+            if (!insideImage(b, p)) {
+                prev[leg] = null;
+                continue;
+            }
+            const v = b.get(@intFromFloat(p[0]), @intFromFloat(p[1]));
+            if (prev[leg]) |q| {
+                pairs += 1;
+                if (q != v) diff += 1;
+            }
+            prev[leg] = v;
+        }
+    }
+    if (pairs == 0) return 0;
+    return @as(f32, @floatFromInt(diff)) / @as(f32, @floatFromInt(pairs));
 }
 
 /// Whether a sample beats the best so far: by timing score first, and on an exact tie by
@@ -5681,7 +5740,7 @@ test "rankTriples gives the triples in the order orientSkipping takes them one b
             p.* = .{ .x = @as(f32, @floatFromInt(i % 4)) * 60 + j, .y = @as(f32, @floatFromInt(i / 4)) * 60 + j * 0.7, .module = 5 + j * 0.1, .peak = 5 };
         }
         var ranked: [40]Ranked = undefined;
-        const n = rankTriples(&f, max_triple_score, &ranked);
+        const n = rankTriples(null, &f, max_triple_score, &ranked);
         try t.expectEqual(@as(usize, 40), n);
         var skip: [40][3]u8 = undefined;
         for (0..n) |k| {
@@ -5695,10 +5754,11 @@ test "rankTriples gives the triples in the order orientSkipping takes them one b
     // fewer qualifying triples than room: all of them, then none; and nothing past the limit
     var two: [2]Finder = .{ .{ .x = 0, .y = 0, .module = 5, .peak = 5 }, .{ .x = 50, .y = 0, .module = 5, .peak = 5 } };
     var one: [4]Ranked = undefined;
-    try t.expectEqual(@as(usize, 0), rankTriples(&two, 1.0, &one));
-    const three = [3]Finder{ .{ .x = 0, .y = 0, .module = 5, .peak = 5 }, .{ .x = 50, .y = 0, .module = 5, .peak = 5 }, .{ .x = 0, .y = 50, .module = 5, .peak = 5 } };
-    try t.expectEqual(@as(usize, 1), rankTriples(&three, 0.4, &one));
-    try t.expectEqual(@as(usize, 0), rankTriples(&three, -1.0, &one));
+    try t.expectEqual(@as(usize, 0), rankTriples(null, &two, 1.0, &one));
+    // (legs of 25 modules at 2 px: a symbol of 33; at 5 px they would measure 17 and be no symbol)
+    const three = [3]Finder{ .{ .x = 0, .y = 0, .module = 2, .peak = 2 }, .{ .x = 50, .y = 0, .module = 2, .peak = 2 }, .{ .x = 0, .y = 50, .module = 2, .peak = 2 } };
+    try t.expectEqual(@as(usize, 1), rankTriples(null, &three, 0.4, &one));
+    try t.expectEqual(@as(usize, 0), rankTriples(null, &three, -1.0, &one));
 }
 
 test "scanAll on a field of random modules with no finders does bounded work" {
@@ -5729,5 +5789,130 @@ test "scanAll on a field of random modules with no finders does bounded work" {
     if (dark_probe_calls > 400_000_000) {
         std.debug.print("scanAll probed {d} pixels on a frame without a symbol\n", .{dark_probe_calls});
         return error.ScanAllRetriesUnbounded;
+    }
+}
+
+test "orientSkipping and rankTriples pass over a triple that measures no symbol, and take the next one" {
+    // Three finders 400 px apart in a perfect square (score 0) with a 2 px module: 200 modules between
+    // two of them, more than any symbol has. Beside them a triple of real size and a little off square.
+    // The perfect one used to be taken for "nothing more" and the real one never looked at.
+    const t = std.testing;
+    var far = [3]Finder{
+        .{ .x = 0, .y = 0, .module = 2, .peak = 2 },
+        .{ .x = 400, .y = 0, .module = 2, .peak = 2 },
+        .{ .x = 0, .y = 400, .module = 2, .peak = 2 },
+    };
+    const near = [3]Finder{
+        .{ .x = 1000, .y = 1000, .module = 2, .peak = 2 },
+        .{ .x = 1030, .y = 1000, .module = 2, .peak = 2 },
+        .{ .x = 1000, .y = 1031, .module = 2, .peak = 2 },
+    };
+    var all: [6]Finder = far ++ near;
+    var ranked: [4]Ranked = undefined;
+    try t.expectEqual(@as(usize, 0), rankTriples(null, &far, max_triple_score, &ranked));
+    try t.expectEqual(@as(usize, 1), rankTriples(null, &all, max_triple_score, &ranked));
+    try t.expectEqual([3]u8{ 3, 4, 5 }, ranked[0].idx);
+    try t.expectEqual(@as(u32, 21), ranked[0].corners.dimension);
+    var picked: [3]u8 = undefined;
+    try t.expect(orientSkipping(&far, &.{}, max_triple_score, &picked) == null);
+    const c = orientSkipping(&all, &.{}, max_triple_score, &picked).?;
+    try t.expectEqual([3]u8{ 3, 4, 5 }, picked);
+    try t.expectEqual(@as(u32, 21), c.dimension);
+    try t.expectEqual(@as(u32, 21), orient(&all).?.dimension);
+    // the same with the edge limit, which snaps the size instead of refusing it: what it still refuses
+    // is a module under half a pixel
+    var thin = all;
+    for (thin[0..3]) |*f| {
+        f.module = 0.4;
+        f.peak = 0.4;
+    }
+    try t.expectEqual(@as(usize, 1), rankTriples(null, &thin, max_edge_score, &ranked));
+    try t.expectEqual([3]u8{ 3, 4, 5 }, ranked[0].idx);
+    try t.expectEqual(@as(usize, 0), rankTriples(null, thin[0..3], max_edge_score, &ranked));
+}
+
+/// A rendered symbol turned by `deg`, its centre on the centre of the cell at (`cx`, `cy`) of `frame`, painted
+/// by darkest pixel so that a neighbour's corner is not wiped.
+fn blitCentred(frame: []u8, stride: usize, im: Image, cx: usize, cy: usize, cell: usize) void {
+    for (0..cell) |y| for (0..cell) |x| {
+        const sx = @as(i64, @intCast(im.width / 2)) - @as(i64, @intCast(cell / 2)) + @as(i64, @intCast(x));
+        const sy = @as(i64, @intCast(im.height / 2)) - @as(i64, @intCast(cell / 2)) + @as(i64, @intCast(y));
+        if (sx < 0 or sy < 0 or sx >= im.width or sy >= im.height) continue;
+        const d = &frame[(cy + y) * stride + cx + x];
+        d.* = @min(d.*, im.luma[@as(usize, @intCast(sy)) * im.stride + @as(usize, @intCast(sx))]);
+    };
+}
+
+test "scanAll and scan: finders of different symbols that form a square too large for a symbol hide none" {
+    // Four version 1 symbols at 2 px a module, turned, about 400 px apart: the finders of three different
+    // symbols are a perfect square of 200 modules. Measured before the fix: `scanAll` NotFound at 17 and
+    // 31 degrees, `scan` NotFound at 17.
+    const t = std.testing;
+    const side = 560;
+    const px = EdgeScene.pixels[0 .. side * side];
+    const names = [_][]const u8{ "A1", "B2", "C3", "D4" };
+    for ([_]f32{ 17, 31 }) |deg| {
+        @memset(px, 255);
+        var pix: [200 * 200]u8 = undefined;
+        for (names, 0..) |name, i| {
+            var m: qr.Matrix = undefined;
+            try qr.encode(&m, name, .{ .ecc = .quartile, .version = 1 });
+            var sd: u32 = 0;
+            const im = renderRotated(&m, 2, deg, &pix, &sd);
+            blitCentred(px, side, im, 4 + (i % 2) * (400 + i), 4 + (i / 2) * (400 + i), 90);
+        }
+        const img: Image = .{ .luma = px, .width = side, .height = side, .stride = side };
+        var out: [8]Found = undefined;
+        const got = try scanAll(img, &EdgeScene.scratch, &out, .{});
+        try t.expectEqual(@as(usize, 4), got.found.len);
+        try t.expectEqual(@as(u64, 0xf), try textMask(got.found, &names));
+        if (deg == 17) { // `scan` takes the best triple of each pass, which at 31 degrees is a square across symbols
+            const one = try scan(img, &EdgeScene.scratch);
+            try t.expect(readable(&one.matrix));
+        }
+    }
+}
+
+/// A sheet of `g` x `g` labels of one version, each in a cell of its own, the ones in `wrecked` with the lower
+/// right quadrant inverted: whole finders and timing patterns, no readable data.
+fn labelSheet(g: usize, version: u6, scale: u32, deg: f32, wrecked: []const usize, names: []const []const u8) !Image {
+    var pix: [260 * 260]u8 = undefined;
+    var probe: qr.Matrix = undefined;
+    try qr.encode(&probe, "X", .{ .ecc = .low, .version = version });
+    const src: usize = (probe.size + 2 * qr.quiet_zone) * scale;
+    const cell: usize = if (deg == 0) src else src * 142 / 100 + 1;
+    const side = cell * g;
+    const px = EdgeScene.pixels[0 .. side * side];
+    @memset(px, 255);
+    for (0..g * g) |i| {
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, names[i], .{ .ecc = .low, .version = version });
+        for (wrecked) |w| if (w == i) wreck(&m);
+        var sd: u32 = 0;
+        const im = if (deg == 0) render(&m, scale, &pix) else renderRotated(&m, scale, deg, &pix, &sd);
+        blitCentred(px, side, im, (i % g) * cell, (i / g) * cell, cell);
+    }
+    return .{ .luma = px, .width = @intCast(side), .height = @intCast(side), .stride = @intCast(side) };
+}
+
+test "scanAll: a sheet of labels of one size, some wrecked, gives every readable one" {
+    // Labels of one size in a lattice: the finders of the same corner of three labels are a perfect
+    // square, as good as a label's own triple and with the same noise. Measured with the triples ranked
+    // by score alone: 3 x 3 turned 30 degrees, 0 of 7 read (with 64 tries as with 16); 4 x 4 upright,
+    // 6 of 12 (16 tries), 11 of 12 (64). The timing pattern between the finders puts a label's own first.
+    const t = std.testing;
+    const names = [_][]const u8{ "L0", "L1", "L2", "L3", "L4", "L5", "L6", "L7", "L8", "L9", "L10", "L11", "L12", "L13", "L14", "L15" };
+    const Case = struct { g: usize, deg: f32, wrecked: []const usize };
+    for ([_]Case{
+        .{ .g = 3, .deg = 30, .wrecked = &.{ 1, 5 } },
+        .{ .g = 3, .deg = 0, .wrecked = &.{4} },
+        .{ .g = 4, .deg = 0, .wrecked = &.{ 0, 5, 10, 15 } },
+    }) |case| {
+        const img = try labelSheet(case.g, 3, 3, case.deg, case.wrecked, &names);
+        var out: [16]Found = undefined;
+        const got = try scanAll(img, &EdgeScene.scratch, &out, .{});
+        var want: u64 = (@as(u64, 1) << @intCast(case.g * case.g)) - 1;
+        for (case.wrecked) |w| want &= ~(@as(u64, 1) << @intCast(w));
+        try t.expectEqual(want, try textMask(got.found, &names));
     }
 }
