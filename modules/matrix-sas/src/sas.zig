@@ -252,7 +252,8 @@ pub const Established = struct {
     /// this device holds for the other side, from where it trusts them to be
     /// current (`/keys/query`): its device key, and its user's master key.
     /// `verified[i]` tells whether the event vouches for `known[i]` (as long as
-    /// `known`, else `error.LengthMismatch`); it is all false on an error (left alone for `LengthMismatch`). Success means at least one key,
+    /// `known`, else `error.LengthMismatch`); it is all false on an error, except
+    /// for `LengthMismatch`, which leaves it alone. Success means at least one key,
     /// not all: look at the flags. A MAC that arrives before the user has
     /// confirmed the string is kept until then.
     ///

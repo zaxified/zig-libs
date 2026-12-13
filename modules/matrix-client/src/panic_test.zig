@@ -329,7 +329,7 @@ test "an answer whose tree would hold more than the budget is refused, one that 
     try testing.expectError(error.BodyTooLarge, whoami(&short, arena.allocator(), &refusal));
 }
 
-test "the budget refuses at its limit, counts what is given back, and tells itself from the child's end" {
+test "the budget refuses at its limit, counts nothing back, and tells itself from the child's end" {
     const Budget = @import("budget.zig").Budget;
     var b: Budget = .init(testing.allocator, 100);
     const a = b.allocator();
@@ -337,17 +337,52 @@ test "the budget refuses at its limit, counts what is given back, and tells itse
     try testing.expectError(error.OutOfMemory, a.alloc(u8, 41));
     try testing.expect(b.exceeded);
     b.exceeded = false;
+    // An arena keeps what was "freed", so the count does not go down either.
     a.free(one);
-    try testing.expectEqual(0, b.used);
-    const two = try a.alloc(u8, 100); // exactly the limit
+    try testing.expectEqual(60, b.used);
+    try testing.expectError(error.OutOfMemory, a.alloc(u8, 41));
+    const two = try a.alloc(u8, 40); // exactly the limit
     try testing.expectEqual(100, b.used);
-    try testing.expect(!a.resize(two, 101));
+    try testing.expect(!a.resize(two, 41));
     a.free(two);
     // The child failing is not the budget's doing.
     var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
     var c: Budget = .init(failing.allocator(), 100);
     try testing.expectError(error.OutOfMemory, c.allocator().alloc(u8, 1));
     try testing.expect(!c.exceeded);
+}
+
+test "lists growing alternately over an arena stay within the budget's reach" {
+    // Each growth leaves the old block in the arena (it takes back the last
+    // allocation only). A count that went down on free would let the arena
+    // grow to a multiple of the limit; this one stops it. The arena reserves
+    // up to 1.4x what was requested (measured on std.json trees, 0.17.1), so
+    // that is the bound, with the one block of a list as slack for the node
+    // that the last request opened.
+    const Budget = @import("budget.zig").Budget;
+    const limit = 1 << 20;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var b: Budget = .init(arena.allocator(), limit);
+    const gpa = b.allocator();
+    var x: std.ArrayList(u64) = .empty;
+    var y: std.ArrayList(u64) = .empty;
+    var refused = false;
+    for (0..400_000) |i| {
+        x.append(gpa, i) catch {
+            refused = true;
+            break;
+        };
+        y.append(gpa, i) catch {
+            refused = true;
+            break;
+        };
+    }
+    try testing.expect(refused);
+    try testing.expect(b.exceeded);
+    try testing.expect(b.used <= limit);
+    const reach = limit + limit * 2 / 5 + @sizeOf(u64) * x.capacity;
+    try testing.expect(arena.queryCapacity() <= reach);
 }
 
 test "an error answer is read up to a small limit and no further" {

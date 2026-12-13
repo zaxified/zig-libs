@@ -73,12 +73,17 @@ pub const Options = struct {
     /// `max_answer_memory`). An error answer is read up to 64 KiB only.
     max_response: usize = 64 * 1024 * 1024,
     /// What the parse of one answer may hold, in bytes (`error.AnswerTooBig`
-    /// beyond it). std's JSON tree takes about 30 to 90 times the text of an
-    /// answer made of small values (`[0,0,…]` 93x, small objects 56x), and a
-    /// real `/sync` answer a single-digit multiple; the default, 512 MiB,
-    /// lets a 64 MiB answer of the ordinary kind through and stops one made to
-    /// exhaust memory. The typed views of `sync.parse` are made after the parse
-    /// in the caller's arena and are not counted: a few times the text.
+    /// beyond it): the bytes requested for the text and the tree, none counted
+    /// back, so never less than the resident memory (measured 0.5 to 0.9 of it,
+    /// and about half for an ordinary `/sync`); the arena's reserved address
+    /// space can be up to 1.4 times the limit. std's JSON tree takes 27x
+    /// (`[[],…]`) to 93x (`[0,0,…]`) of the text of a hostile answer, and an
+    /// ordinary `/sync` counts about 17.5x its text, so the default passes about
+    /// 29 MiB of one and `max_response` is not reachable with it. A client with a
+    /// very large account sets this to about 18 times the text it wants to
+    /// accept, or filters (`lazy_load_members`, a timeline limit) so that the
+    /// first sync stays small. The typed views of `sync.parse` are made after the
+    /// parse in the caller's arena and are not counted: a few times the text.
     max_answer_memory: usize = 512 * 1024 * 1024,
     /// How long one answer may take to arrive once it has started.
     body_timeout_ms: u32 = 120_000,
@@ -181,7 +186,8 @@ pub const Client = struct {
 
     // ── session ─────────────────────────────────────────────────────────────
 
-    /// Takes up a stored session. Copied.
+    /// Takes up a stored session. Copied. Replaces any session, also one another
+    /// task made meanwhile: the last writer wins.
     pub fn restore(c: *Client, stored: Session) (Allocator.Error || std.Io.Cancelable || error{InvalidArgument})!void {
         const new = try c.copySession(stored);
         errdefer c.freeSession(new);
@@ -238,7 +244,9 @@ pub const Client = struct {
         c.current = new;
     }
 
-    /// Logs in and keeps the session. `refusal` is set on `error.Refused`.
+    /// Logs in and keeps the session. `refusal` is set on `error.Refused`. Replaces
+    /// any session, also one another task made while this was on the wire: the
+    /// last writer wins.
     pub fn login(c: *Client, arena: Allocator, l: api.Login, refusal: *Refusal) Error!void {
         var req = try api.login(c.gpa, l);
         defer req.deinit(c.gpa);
@@ -272,7 +280,7 @@ pub const Client = struct {
         // Only the session this call started with ends: another task may have
         // logged in while the request was on the wire.
         const started = try c.currentEpoch();
-        _ = c.call(arena, &req, refusal) catch |err| switch (err) {
+        _ = c.callFrom(arena, &req, refusal, started) catch |err| switch (err) {
             error.LoggedOut, error.SoftLogout => {},
             else => |e| return e,
         };
@@ -290,6 +298,12 @@ pub const Client = struct {
     /// A connection that fails is not tried again here: whether a request may
     /// be repeated is for its sender to know (one with a transaction ID may).
     pub fn call(c: *Client, arena: Allocator, req: *const api.Request, refusal: *Refusal) Error!Value {
+        return c.callFrom(arena, req, refusal, null);
+    }
+
+    /// `call` as the session of `epoch` (null: whichever is current): when
+    /// another login has come in since, nothing is sent and the answer is `LoggedOut`.
+    fn callFrom(c: *Client, arena: Allocator, req: *const api.Request, refusal: *Refusal, epoch: ?u64) Error!Value {
         if (req.wait_ms > c.options.max_wait_ms) return error.WaitTooLong;
         const Exchange = struct {
             c: *Client,
@@ -301,16 +315,16 @@ pub const Client = struct {
                 return e.c.exchange(e.arena, e.arena, e.req, header, e.refusal);
             }
         };
-        return c.authorized(arena, req, refusal, Exchange{ .c = c, .arena = arena, .req = req, .refusal = refusal });
+        return c.authorized(arena, req, refusal, epoch, Exchange{ .c = c, .arena = arena, .req = req, .refusal = refusal });
     }
 
     /// The rules for tokens and rate limits around one attempt (`attempt.run`
     /// with the `Authorization` value, or null for a request without a session).
-    fn authorized(c: *Client, arena: Allocator, req: *const api.Request, refusal: *Refusal, attempt: anytype) Error!@TypeOf(attempt).Result {
+    fn authorized(c: *Client, arena: Allocator, req: *const api.Request, refusal: *Refusal, started: ?u64, attempt: anytype) Error!@TypeOf(attempt).Result {
         var retries: u8 = 0;
         var renewed = false;
         // Who the request is sent as; a repetition goes out as nobody else.
-        var epoch: ?u64 = null;
+        var epoch: ?u64 = started;
         while (true) {
             var header: ?[]u8 = null;
             defer if (header) |h| c.wipeFree(h);
@@ -447,7 +461,7 @@ pub const Client = struct {
             }
         };
         var from_foreign = false;
-        return c.authorized(arena, req, refusal, Get{ .c = c, .arena = arena, .req = req, .out = out, .max_bytes = max_bytes, .refusal = refusal, .from_foreign = &from_foreign });
+        return c.authorized(arena, req, refusal, null, Get{ .c = c, .arena = arena, .req = req, .out = out, .max_bytes = max_bytes, .refusal = refusal, .from_foreign = &from_foreign });
     }
 
     fn fetchOnce(c: *Client, arena: Allocator, req: *const api.Request, header: ?[]const u8, out: *std.Io.Writer, max_bytes: u64, refusal: *Refusal, from_foreign: *bool) Error!media.Content {
