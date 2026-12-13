@@ -32,9 +32,10 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
     return r;
 }
 
-/// `HostKey.sign`: the std Ed25519 body dirtied 6.1 KiB, std ECDSA P-256
-/// 7.3 KiB in ReleaseFast. `rsa.signPkcs1v15` burns its own
-/// frames; this one only has to cover ours above it.
+/// `HostKey.sign`: the std Ed25519 body dirtied 9.0 KiB in ReleaseFast
+/// (2026-12-13, probe frames included). `p256`, `p384`, `p521` and `rsa` burn
+/// their own frames; for them this one only has to cover ours above.
+/// `ecdsaPairFromScalar`: 3.6 KiB above them.
 pub const sign_burn = 16 * 1024;
 
 /// `HostKey.sign` for `ssh-mldsa44-ed25519`: std's ML-DSA-44 expands the
@@ -56,8 +57,10 @@ pub const sign_mldsa_burn = 256 * 1024;
 /// 24 KiB base64 buffers plus the key derivation dirtied 48.8 KiB (ed25519)
 /// and 52.6 KiB (ecdsa-p256) in ReleaseFast; ecdsa-p521 (the
 /// `p521` module's key derivation) 90 KiB (found by the probe at
-/// 64 KiB). The 24 KiB base64 copy is gone (b64ct decodes from the text); the
-/// size is kept, not re-measured. `rsa.fromOpenSSH` burns its own frames.
+/// 64 KiB). The 24 KiB base64 copy is gone (b64ct decodes from the text).
+/// Measured again on 2026-12-13, probe frames and the curve modules' own burn
+/// included: ed25519 46 KiB, ecdsa-p256 60 KiB, p384 and p521 68 KiB.
+/// `rsa.fromOpenSSH` burns its own frames.
 pub const load_burn = 128 * 1024;
 
 /// `HostKey.fromOpenSSH` / `parseMldsa44Ed25519OpenSSH` for
@@ -75,10 +78,9 @@ pub const load_mldsa_burn = 320 * 1024;
 /// DH group14 43 / 46 KiB, group16 53 / 56 KiB, mlkem768x25519 87 / 98 KiB
 /// (std's ML-KEM keeps its matrices on the stack).
 pub const kex_x25519_burn = 64 * 1024;
-/// `ecdhNistKex` / `ecdhNistKexServer` (P-256, P-384): sized above curve25519
-/// for std's P-384 tables; `stackprobe_test.zig`'s key-exchange test finds no
-/// scalar or `K` residue under it in ReleaseFast, the depth
-/// itself not yet measured.
+/// `ecdhNistKex` / `ecdhNistKexServer`: dirtied 48 / 46 KiB on all three curves
+/// in ReleaseFast (2026-12-13, 64 B burn, probe frames included; the curve
+/// modules burn their own frames).
 pub const kex_ecdh_burn = 96 * 1024;
 /// `dhGexKex` / `dhGexKexServer`: the client's 8192-bit run-time modulus
 /// (`DynModint`, 1 KiB elements) dirtied 203 KiB in ReleaseFast on a
