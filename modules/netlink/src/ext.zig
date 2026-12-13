@@ -21,6 +21,7 @@ const native_endian = builtin.cpu.arch.endian();
 
 const codec = @import("codec.zig");
 const root = @import("root.zig");
+const encap = @import("encap.zig");
 const BuildError = root.BuildError;
 const Allocator = std.mem.Allocator;
 
@@ -310,6 +311,8 @@ pub const RouteHop = struct {
     via_family: u16 = 0,
     via: [16]u8 = @splat(0),
     via_len: u8 = 0,
+    /// `RTA_ENCAP` of the hop (`nexthop encap mpls …`); `.none` when absent.
+    encap: encap.EncapInfo = .none,
 
     pub fn gatewayBytes(h: *const RouteHop) []const u8 {
         return h.gateway[0..h.gateway_len];
@@ -382,7 +385,11 @@ pub const MultipathIterator = struct {
             .oif = @bitCast(std.mem.readInt(i32, rest[4..8], native_endian)),
         };
         var ai: codec.AttrIterator = .{ .buf = rest[rtnh_len..len] };
+        var encap_type: u16 = 0;
+        var encap_payload: ?[]const u8 = null;
         while (try ai.next()) |a| {
+            if (a.type == root.RTA.ENCAP_TYPE) encap_type = a.asU16() catch 0;
+            if (a.type == root.RTA.ENCAP) encap_payload = a.data;
             if (a.type == root.RTA.GATEWAY and (a.data.len == 4 or a.data.len == 16)) {
                 @memcpy(h.gateway[0..a.data.len], a.data);
                 h.gateway_len = @intCast(a.data.len);
@@ -394,6 +401,7 @@ pub const MultipathIterator = struct {
                 }
             }
         }
+        if (encap_payload) |p| h.encap = encap.parseEncap(encap_type, p);
         it.off += @min(codec.alignUp(len), rest.len);
         return h;
     }
@@ -419,6 +427,8 @@ pub const HopSpec = struct {
     gateway: ?[]const u8 = null,
     /// `RTA_VIA` of the hop; excludes `gateway`.
     via: ?Via = null,
+    /// `RTA_ENCAP` of the hop (`nexthop encap mpls 100 via …`).
+    encap: ?encap.Encap = null,
     /// 1…256.
     weight: u16 = 1,
     /// `RTNH_F_ONLINK`: the gateway is on-link even when no prefix says so.
@@ -433,6 +443,7 @@ pub fn hopsFamily(hops: []const HopSpec) BuildError!?u8 {
     for (hops) |h| {
         if (h.weight < 1 or h.weight > 256) return error.InvalidHop;
         if (h.gateway == null and h.via == null and h.oif == 0) return error.InvalidHop;
+        if (h.encap) |e| try encap.check(e);
         if (h.via) |v| {
             try checkVia(v);
             if (h.gateway != null) return error.InvalidHop;
@@ -455,6 +466,7 @@ pub fn appendMultipath(gpa: Allocator, list: *std.ArrayList(u8), hops: []const H
         hdr[3] = @intCast(h.weight - 1);
         std.mem.writeInt(i32, hdr[4..8], @bitCast(h.oif), native_endian);
         try list.appendSlice(gpa, &hdr);
+        if (h.encap) |e| try encap.appendEncap(gpa, list, e);
         if (h.gateway) |g| try put(gpa, list, root.RTA.GATEWAY, g);
         if (h.via) |v| try appendVia(gpa, list, v);
         // rtnh_len covers the header and the attributes, which are 4-aligned.

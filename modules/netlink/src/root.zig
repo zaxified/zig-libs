@@ -105,6 +105,11 @@ pub const ext = @import("ext.zig");
 pub const RouteHop = ext.RouteHop;
 pub const HopSpec = ext.HopSpec;
 pub const Via = ext.Via;
+
+/// Lightweight-tunnel encapsulation of routes and hops (MPLS, SRv6).
+pub const encap = @import("encap.zig");
+pub const Encap = encap.Encap;
+pub const EncapInfo = encap.EncapInfo;
 pub const MultipathIterator = ext.MultipathIterator;
 pub const Nexthop = ext.Nexthop;
 pub const NexthopSpec = ext.NexthopSpec;
@@ -234,6 +239,8 @@ pub const RTA = struct {
     pub const TABLE: u16 = 15;
     pub const MARK: u16 = 16;
     pub const VIA: u16 = 18;
+    pub const ENCAP_TYPE: u16 = 21;
+    pub const ENCAP: u16 = 22;
     pub const EXPIRES: u16 = 23;
     pub const NH_ID: u16 = 30;
 };
@@ -677,6 +684,8 @@ pub const Route = struct {
     via_family: u16 = 0,
     via: [16]u8 = @splat(0),
     via_len: u8 = 0,
+    /// `RTA_ENCAP`, decoded (`.none` when absent).
+    encap: encap.EncapInfo = .none,
     /// `rtm_tos` and `rtm_flags` (`RTM_F_*`; `RTNH_F_ONLINK` etc. of a
     /// single-nexthop route).
     tos: u8 = 0,
@@ -927,6 +936,8 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
         .flags = std.mem.readInt(u32, payload[8..12], native_endian),
     };
     var it: codec.AttrIterator = .{ .buf = payload[rtmsg_len..] };
+    var encap_type: u16 = 0;
+    var encap_payload: ?[]const u8 = null;
     while (try it.next()) |a| switch (a.type) {
         RTA.DST => if (ipLen(a.data.len)) {
             @memcpy(r.dst[0..a.data.len], a.data);
@@ -945,6 +956,8 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
             r.via = v.addr;
             r.via_len = v.len;
         },
+        RTA.ENCAP_TYPE => encap_type = a.asU16() catch 0,
+        RTA.ENCAP => encap_payload = a.data,
         RTA.OIF => r.oif = @bitCast(try a.asI32()),
         RTA.PRIORITY => r.priority = try a.asU32(),
         RTA.TABLE => r.table = try a.asU32(),
@@ -969,6 +982,7 @@ pub fn parseRoute(payload: []const u8) codec.Error!?Route {
         },
         else => {},
     };
+    if (encap_payload) |p| r.encap = encap.parseEncap(encap_type, p);
     return r;
 }
 
@@ -1315,6 +1329,8 @@ pub const RouteSpec = struct {
     /// the route's own (`ip route add 10.9.0.0/24 via inet6 fe80::1 dev d0`).
     /// Excludes `gateway`, `hops` and `nhid` (`error.RouteConflict`).
     via: ?Via = null,
+    /// `RTA_ENCAP` / `RTA_ENCAP_TYPE`: `ip route add … encap mpls|seg6|seg6local …`.
+    encap: ?Encap = null,
     /// `RTA_SRC` — `from SRC/src_prefixlen`, a source-specific route (IPv6;
     /// the kernel refuses it for IPv4). `rtm_src_len` is `src_prefixlen`, by
     /// default the full address length.
@@ -1684,6 +1700,9 @@ pub const BuildError = error{
     /// A multipath hop without a gateway and an interface, or a weight
     /// outside 1…256.
     InvalidHop,
+    /// An `Encap` the kernel would refuse: no or too many MPLS labels or SRH
+    /// segments, a label above 20 bits, a raw attribute list that is not one.
+    InvalidEncap,
     /// More hops (or group members) than `ext.max_spec_hops`.
     TooManyHops,
     /// A route that mixes `hops`, `nhid`, `gateway` and `oif` — the kernel
@@ -1820,6 +1839,7 @@ fn buildRouteRequest(
     family = try mergeFamily(family, spec.prefsrc);
     family = try mergeFamily(family, spec.src);
     if (spec.nhid != null and (spec.gateway != null or spec.oif != null)) return error.RouteConflict;
+    if (spec.encap) |e| try encap.check(e);
     if (spec.via) |v| {
         try ext.checkVia(v);
         if (spec.gateway != null or spec.nhid != null or spec.hops.len != 0) return error.RouteConflict;
@@ -1856,6 +1876,8 @@ fn buildRouteRequest(
 
     if (spec.dst) |d| try appendAttrChecked(gpa, &list, RTA.DST, d);
     if (spec.src) |s| try appendAttrChecked(gpa, &list, RTA.SRC, s);
+    // iproute2 puts the encapsulation before the next hop.
+    if (spec.encap) |e| try encap.appendEncap(gpa, &list, e);
     if (spec.gateway) |g| try appendAttrChecked(gpa, &list, RTA.GATEWAY, g);
     if (spec.via) |v| try ext.appendVia(gpa, &list, v);
     if (spec.oif) |o| try codec.appendAttrU32(gpa, &list, RTA.OIF, o);
@@ -4697,6 +4719,22 @@ fn driveBuilders(comptime S: type, smith: *S, run: *BuilderRun, gpa: std.mem.All
         run.built[1] = true;
         gpa.free(req);
     } else |_| {}
+    // The same bytes as an MPLS label stack, an SRH segment list, a raw
+    // attribute list and an `seg6local` next hop.
+    {
+        const labels = [_]u32{ ifindex, run.table };
+        const segs: []const [16]u8 = if (a.len == 16) &.{a[0..16].*} else &.{};
+        const specs = [_]Encap{
+            .{ .mpls = .{ .labels = &labels, .ttl = @truncate(ifindex) } },
+            .{ .seg6 = .{ .mode = .inline_, .segments = segs, .tag = @truncate(ifindex) } },
+            .{ .seg6local = .{ .action = .end_b6, .srh = segs, .nh6 = if (a.len == 16) a[0..16].* else null, .nh4 = if (a.len == 4) a[0..4].* else null } },
+            .{ .raw = .{ .encap_type = @truncate(ifindex), .attrs = a } },
+        };
+        for (specs) |e| {
+            if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = a, .dst_prefixlen = prefix, .oif = ifindex, .encap = e })) |req| gpa.free(req) else |_| {}
+            if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = a, .dst_prefixlen = prefix, .hops = &.{.{ .oif = 1, .encap = e }} })) |req| gpa.free(req) else |_| {}
+        }
+    }
     // The same bytes as a source prefix and as a via address of either family.
     for ([_]u8{ AF.INET, AF.INET6 }) |vf| {
         if (buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{
@@ -4822,7 +4860,7 @@ const ParserCorpus = struct {
     scratch: [4096]u8 = undefined,
     store: [4096]u8 = undefined,
     used: usize = 0,
-    entries: [10][]const u8 = undefined,
+    entries: [11][]const u8 = undefined,
     n: usize = 0,
 
     fn push(self: *ParserCorpus, frame: []const u8) void {
@@ -4911,6 +4949,25 @@ const ParserCorpus = struct {
             std.mem.writeInt(u16, hop[0..2], 8 + 4 + 20, native_endian);
             try list.appendSlice(gpa, &hop);
             try codec.appendAttr(gpa, &list, RTA.VIA, &via);
+            try codec.nestEnd(&list, nest);
+            self.push(list.items);
+        }
+        // An IPv6 route with an SRv6 encapsulation: type, then the nested SRH
+        // (mode + `ipv6_sr_hdr` + two segments), and a hop with an MPLS stack.
+        {
+            var f: [rtmsg_len]u8 = @splat(0);
+            f[0] = AF.INET6;
+            f[1] = 64;
+            f[4] = @intCast(RT_TABLE.MAIN);
+            f[7] = RTN.UNICAST;
+            var list: std.ArrayList(u8) = .empty;
+            try codec.appendPadded(gpa, &list, &f);
+            try encap.appendEncap(gpa, &list, .{ .seg6 = .{ .segments = &.{ @as([16]u8, @splat(1)), @as([16]u8, @splat(2)) } } });
+            const nest = try codec.nestBegin(gpa, &list, RTA.MULTIPATH);
+            var hop: [8]u8 = @splat(0);
+            std.mem.writeInt(u16, hop[0..2], 8 + 12 + 8, native_endian);
+            try list.appendSlice(gpa, &hop);
+            try encap.appendEncap(gpa, &list, .{ .mpls = .{ .labels = &.{100} } });
             try codec.nestEnd(&list, nest);
             self.push(list.items);
         }
@@ -5017,7 +5074,7 @@ test "corpus: every parser seed reaches the parsers, and the accepted count is p
     // of nothing but refusals would exercise nothing but the refusal path.
     //
     // Four parsers over one payload, so the number is per (seed, parser) pair
-    // out of 10 x 4 = 40 — an rtnetlink payload is legal input to more than one
+    // out of 11 x 4 = 44 — an rtnetlink payload is legal input to more than one
     // of them, and pinning the total notices any of the four changing.
     var corpus: ParserCorpus = .{};
     const entries = try corpus.build();
@@ -5043,8 +5100,21 @@ test "corpus: every parser seed reaches the parsers, and the accepted count is p
             if (v != null) parsed += 1;
         } else |_| {}
     }
+    // The encap seed really decodes through the parsers it is meant for.
+    var seg6_seeds: usize = 0;
+    var mpls_hops: usize = 0;
+    for (entries) |sd| {
+        var smith: std.testing.Smith = .{ .in = sd };
+        var raw: [256]u8 = undefined;
+        const len: usize = smith.slice(&raw);
+        const rt = (parseRoute(raw[0..len]) catch null) orelse continue;
+        if (rt.encap == .seg6 and rt.encap.seg6.count == 2) seg6_seeds += 1;
+        if (rt.hop_count == 1 and rt.hops[0].encap == .mpls) mpls_hops += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), seg6_seeds);
+    try testing.expectEqual(@as(usize, 1), mpls_hops);
     try testing.expectEqual(entries.len, nonempty);
-    try testing.expectEqual(@as(usize, 12), parsed);
+    try testing.expectEqual(@as(usize, 15), parsed);
 }
 
 // ── reply-engine regression tests (scripted transport, no kernel) ──────────
@@ -6739,6 +6809,7 @@ test {
     _ = bridge;
     _ = ext;
     _ = @import("ext_test.zig");
+    _ = @import("encap_test.zig");
     _ = fz;
     _ = @import("sweep_test.zig");
     _ = @import("mutation_test.zig");
@@ -7853,6 +7924,57 @@ fn netnsParityOn(nl: *Socket) !void {
             error.NotSupported, error.InvalidRequest => {},
             else => return err,
         }
+    }
+    // SRv6 encapsulation routes (seg6, seg6local), created and read back.
+    netnsStep("routeAdd(seg6)");
+    seg6: {
+        const s10 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10 };
+        const s11 = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11 };
+        const nh = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 5 };
+        const base: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+        var e1 = base;
+        e1[15] = 1;
+        var e2 = base;
+        e2[15] = 2;
+        var e3 = base;
+        e3[15] = 3;
+        nl.routeAdd(.{ .dst = &base, .dst_prefixlen = 64, .oif = d0.index, .encap = .{ .seg6 = .{ .mode = .encap, .segments = &.{ s10, s11 } } } }, .{}) catch |err| switch (err) {
+            error.NotSupported, error.InvalidRequest => break :seg6, // no CONFIG_IPV6_SEG6_LWTUNNEL
+            else => return err,
+        };
+        try nl.routeAdd(.{ .dst = &e1, .dst_prefixlen = 128, .oif = d0.index, .encap = .{ .seg6local = .{ .action = .end_x, .nh6 = nh } } }, .{});
+        try nl.routeAdd(.{ .dst = &e2, .dst_prefixlen = 128, .oif = d0.index, .encap = .{ .seg6local = .{ .action = .end_t, .table = 100 } } }, .{});
+        try nl.routeAdd(.{ .dst = &e3, .dst_prefixlen = 128, .oif = d0.index, .encap = .{ .seg6local = .{ .action = .end_dx6, .nh6 = nh, .counters = true } } }, .{});
+        const rs6 = try nl.routes(.{ .family = AF.INET6 });
+        defer gpa.free(rs6);
+        var seen: u8 = 0;
+        for (rs6) |r| if (r.dst_len == 16 and r.dst[5] == 0x0c and r.dst[4] == 0) {
+            switch (r.encap) {
+                .seg6 => |e| {
+                    if (r.dst[15] != 0 or e.mode != 1 or e.count != 2 or e.tag != 0) return error.TestSeg6;
+                    // `ip` order: the first segment visited first.
+                    if (!std.mem.eql(u8, &e.segments[0], &s10) or !std.mem.eql(u8, &e.segments[1], &s11)) return error.TestSeg6Segments;
+                    seen |= 1;
+                },
+                .seg6local => |e| switch (r.dst[15]) {
+                    1 => {
+                        if (e.action != 2 or !std.mem.eql(u8, &e.nh6.?, &nh)) return error.TestEndX;
+                        seen |= 2;
+                    },
+                    2 => {
+                        if (e.action != 3 or e.table != 100) return error.TestEndT;
+                        seen |= 4;
+                    },
+                    3 => {
+                        if (e.action != 5 or !e.counters) return error.TestEndDx6;
+                        seen |= 8;
+                    },
+                    else => {},
+                },
+                else => return error.TestEncapKind,
+            }
+        };
+        if (seen != 15) return error.TestSeg6Missing;
     }
     netnsStep("routeGet");
     const via = try nl.routeGet(.{ .dst = &.{ 10, 20, 0, 77 } });

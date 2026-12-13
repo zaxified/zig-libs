@@ -154,6 +154,11 @@ request without sending it, for a caller with its own transport. Rules take
 `RouteSpec.via` / `HopSpec.via` (`RTA_VIA`: an IPv4 route through an IPv6 next hop, `ip route add … via inet6 …`) and
 `RouteSpec.src`/`src_prefixlen` (`RTA_SRC`, `ip -6 route add … from …`) are read back as `Route.via*` / `Route.src*`
 / `RouteHop.via*`.
+`RouteSpec.encap` / `HopSpec.encap` (`ip route add … encap mpls|seg6|seg6local …`; `netlink.Encap`) builds MPLS label
+stacks, SRv6 `seg6` (every mode; the SRH is built for you) and `seg6local` (every action's own options, `count`); any
+other lightweight tunnel (BPF, ILA…) goes through `Encap.raw` with the nested attributes encoded by the caller. They read
+back as `Route.encap` / `RouteHop.encap` (`EncapInfo`, segments in `ip route` order). MPLS needs the kernel's MPLS
+modules, which a plain container often lacks.
 
 ### Bridges (AF_BRIDGE)
 
@@ -327,6 +332,6 @@ Shared with the other netlink families (see SPEC.md § "Shared codec surface"):
 
 Typed models for the bridge's multicast snooping (MDB), per-VLAN options, VLAN tunnel mapping and MRP/CFM/MST,
 for link kinds beyond the ones listed above (they go through `KindData.raw`), for resilient nexthop groups, SR-IOV,
-XDP and encap routes; qdiscs/filters (sibling `tc`), conntrack (`conntrack`, `nftables`) and other netlink
+XDP and typed BPF/ILA/IP-tunnel encap routes; qdiscs/filters (sibling `tc`), conntrack (`conntrack`, `nftables`) and other netlink
 protocols' typed APIs; any non-Linux platform. The reasons are in SPEC.md *What is deliberately not done*;
 open gaps are under *Open* and *Backlog / deferred* there.
