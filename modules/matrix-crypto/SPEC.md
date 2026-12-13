@@ -38,7 +38,7 @@ A followed user is *dirty* until an answer of `/keys/query` covers the last reas
 | a device | kept if it names this user and device and is signed with its own ed25519 key |
 | a known device id with another ed25519 key | refused; the known device stays |
 | this device | kept only with exactly our keys; never removed |
-| a device missing from the answer | removed |
+| a device missing from the answer | removed; what our user decided about it (`setLocalTrust`) stays and counts again if a device with the same id **and** ed25519 key is listed |
 | a cross-signing key | kept if it has the one right usage, one key under its own name, and (all but the master key) the master key's signature; a user's keys change together or not at all |
 | a user's first master key | accepted ("pinned") |
 | another master key later | `pin_violation` until `pin`, and, if the user was ever verified, `verification_violation` until verified again or `withdrawVerification` |
@@ -146,6 +146,7 @@ A device that is served late gets the session from its current place, not from t
 17. **A request from a device that is not verified yet is kept** and answered when our user verifies it. The SDK drops it, so the device has to ask again.
 18. **A key that is not for the message we asked for does not end the question.** The SDK cancels with the first key that is new.
 19. **Sessions are kept by device, not by curve25519 key alone.** In the SDK a room member who lists another device's curve25519 key can have the room key for that device encrypted with a session of their own, which the device cannot read.
+20. **The server cannot undo `setLocalTrust`.** The SDK keeps the decision in the device's record, so a server that leaves a blacklisted device out of one answer and lists it again gets it the room keys. Here it is kept apart, under the device's id and key; a device with another key gets nothing of it.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 

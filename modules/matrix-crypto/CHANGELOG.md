@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — What `setLocalTrust` decided holds also when the server leaves the device
+  out of an answer and lists it again.
 - **2026-12-13** — Olm sessions belong to a device (user and both keys), not to a curve25519
   key: a room member who listed the key of another user's device took over the writing to it,
   and could push its sessions out. Of the one-time keys a server offers for a device at

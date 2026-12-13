@@ -177,25 +177,45 @@ test "of the one-time keys offered for one device three are looked at" {
     }
 }
 
-test "defect: the server drops a device and lists it again: the local decision about it is gone" {
-    var w: World = undefined;
-    try w.init();
-    defer w.deinit();
-    var b: Other = undefined;
-    try b.init(&w, bob, "BOBDEVICE");
-    defer b.deinit();
-    try w.m.trackUsers(&.{bob});
-    try w.pumpAll();
-    try w.m.setLocalTrust(bob, "BOBDEVICE", .blacklisted);
-    try testing.expectEqual(.blacklisted, (try w.m.device(w.a(), bob, "BOBDEVICE")).?.local_trust);
-
-    const listed = w.server.devices.getPtr(bob).?.object.get("BOBDEVICE").?;
-    _ = w.server.devices.getPtr(bob).?.object.orderedRemove("BOBDEVICE");
-    _ = try w.refresh(bob);
-    try testing.expectEqual(null, try w.m.device(w.a(), bob, "BOBDEVICE"));
-    try w.server.devices.getPtr(bob).?.object.put(w.a(), "BOBDEVICE", listed);
-    _ = try w.refresh(bob);
-    try testing.expectEqual(.blacklisted, (try w.m.device(w.a(), bob, "BOBDEVICE")).?.local_trust);
+test "what the user decided about a device outlives the server's list, and only for that key" {
+    for ([_]machine.LocalTrust{ .blacklisted, .verified, .ignored }) |decision| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const b = w.person(bob, 10);
+        try b.device("D", 20, false);
+        try b.device("OTHER", 30, false);
+        try w.m.trackUsers(&.{bob});
+        try w.pumpAll();
+        try w.m.setLocalTrust(bob, "D", decision);
+        const Look = struct {
+            fn f(x: *World) !machine.LocalTrust {
+                _ = try x.refresh(bob);
+                return (try x.m.device(x.a(), bob, "D")).?.local_trust;
+            }
+        };
+        b.removeDevice("D");
+        _ = try w.refresh(bob);
+        try testing.expectEqual(null, try w.m.device(w.a(), bob, "D"));
+        try testing.expectError(error.UnknownDevice, w.m.setLocalTrust(bob, "D", .unset));
+        // Another key under the name is another device.
+        try b.device("D", 21, false);
+        try testing.expectEqual(.unset, try Look.f(&w));
+        b.removeDevice("D");
+        _ = try w.refresh(bob);
+        w.m.deinit();
+        try w.m.open(testing.allocator, w.fixed.io(), t0, w.memory.store(), alice);
+        try b.device("D", 20, false);
+        try testing.expectEqual(decision, try Look.f(&w));
+        try testing.expectEqual(.unset, (try w.m.device(w.a(), bob, "OTHER")).?.local_trust);
+        // Taken back, it does not come again.
+        try w.m.setLocalTrust(bob, "D", .unset);
+        try testing.expectEqual(0, try w.stored(.device_trust));
+        b.removeDevice("D");
+        _ = try w.refresh(bob);
+        try b.device("D", 20, false);
+        try testing.expectEqual(.unset, try Look.f(&w));
+    }
 }
 
 // ---- mutated server answers ------------------------------------------------

@@ -49,6 +49,7 @@ pub const DeviceRecord = struct {
     megolm: bool,
     /// Says of itself that nobody runs it: it only collects what is sent to it.
     dehydrated: bool,
+    /// What the table `device_trust` says.
     trust: LocalTrust,
     first_seen_ms: i64,
     /// Its owner's self-signing key, as stored now, signed it.

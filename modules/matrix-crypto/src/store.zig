@@ -34,6 +34,8 @@ pub const Table = enum(u8) {
     secrets = 13,
     /// Devices that need an Olm session.
     claims = 14,
+    /// What our user decided about a device, also while the server does not list it.
+    device_trust = 15,
 };
 
 pub const Durability = enum {

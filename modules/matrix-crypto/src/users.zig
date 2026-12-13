@@ -251,6 +251,7 @@ fn updateDevices(t: *Txn, now_ms: i64, user: []const u8, listed: Value, out: *Ou
             new.new_sessions = old.new_sessions;
         } else {
             new.first_seen_ms = now_ms;
+            new.trust = if (try t.get(Decision, .device_trust, try decisionKey(t, user, name, &new.ed25519))) |d| d.trust else .unset;
         }
         if (isThisDevice(t.m, user, name)) {
             const ours = t.m.account.identityKeys();
@@ -398,12 +399,26 @@ pub fn identityOf(t: *Txn, user: []const u8) txn.Error!?Identity {
     };
 }
 
+/// What our user decided about a device. Apart from the device, which is gone
+/// whenever the server leaves it out of an answer, and bound to its key: another
+/// device of the same name gets nothing of it.
+const Decision = struct {
+    pub const version = 1;
+    trust: identity.LocalTrust,
+};
+
+fn decisionKey(t: *Txn, user: []const u8, name: []const u8, ed25519: *const [32]u8) Allocator.Error![]u8 {
+    return t.key(&.{ user, name, ed25519 });
+}
+
 pub fn setLocalTrust(t: *Txn, user: []const u8, name: []const u8, trust: identity.LocalTrust) (txn.Error || error{UnknownDevice})!void {
     const k = try t.key(&.{ user, name });
     var r = try t.get(DeviceRecord, .devices, k) orelse return error.UnknownDevice;
     if (isThisDevice(t.m, user, name) or r.trust == trust) return;
     r.trust = trust;
     try t.put(.devices, k, r);
+    const d = try decisionKey(t, user, name, &r.ed25519);
+    if (trust == .unset) try t.delete(.device_trust, d) else try t.put(.device_trust, d, Decision{ .trust = trust });
 }
 
 /// Accept the identity `user` has now; with `forget`, also that it is no longer verified.
