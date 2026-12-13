@@ -7916,6 +7916,18 @@ test "linkVfsOver: an ifinfomsg alone is an empty list, one byte less is malform
     try testing.expectError(error.MalformedReply, linkVfsOver(&t2, gpa, 5, null));
 }
 
+test "linkVfs forgets the previous call's error code and extended-ACK text" {
+    // No socket behind it (fd -1): the send fails, but the stale state of the
+    // call before is already cleared by then.
+    var buf: [0]u8 = .{};
+    var s: Socket = .{ .gpa = testing.allocator, .fd = -1, .portid = 0, .seq = 0, .buf = &buf };
+    s.ext_ack_len = 3;
+    s.last_errno = -99;
+    try testing.expect(std.meta.isError(s.linkVfs(5, null)));
+    try testing.expectEqual(@as(i32, 0), s.lastErrorCode());
+    try testing.expectEqual(@as(usize, 0), s.lastErrorMessage().len);
+}
+
 test "linkVfsOver: a kernel that never answers ends at the message budget" {
     const gpa = testing.allocator;
     const noop = try lookupDatagram(gpa, codec.NLMSG_NOOP, 42, 7, &.{});
