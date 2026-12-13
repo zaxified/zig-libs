@@ -222,5 +222,7 @@ pub fn storedGeneration(gpa: Allocator, s: store.Store) Error!u64 {
     const bytes = try s.get(gpa, .meta, generation_key) orelse return 0;
     defer gpa.free(bytes);
     if (bytes.len != 8) return error.CorruptStore;
-    return std.mem.readInt(u64, bytes[0..8], .little);
+    const n = std.mem.readInt(u64, bytes[0..8], .little);
+    // It is counted up by one per commit and is part of a request's id, in 48 bits.
+    return if (n < 1 << 47) n else error.CorruptStore;
 }

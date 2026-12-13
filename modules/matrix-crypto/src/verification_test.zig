@@ -291,7 +291,7 @@ fn waiting(w: *World, m: *const machine.Machine, kind: []const u8) !*Value {
 
 /// Two of our machines that verify each other: alice's, whose own identity is
 /// verified and which has its keys, and one of another user or of alice.
-const Pair = struct {
+pub const Pair = struct {
     w: World,
     b: Other,
     /// Who asks and starts: 0 is alice's.
@@ -299,9 +299,9 @@ const Pair = struct {
     id: []const u8 = "",
 
     /// The cross-signing keys of the other user. A second device of alice has `.public` ones.
-    const Keys = enum { none, public, private };
+    pub const Keys = enum { none, public, private };
 
-    fn init(p: *Pair, user: []const u8, device: []const u8, keys: Keys) !void {
+    pub fn init(p: *Pair, user: []const u8, device: []const u8, keys: Keys) !void {
         p.* = .{ .w = undefined, .b = undefined };
         const w = &p.w;
         try w.init();
@@ -326,7 +326,7 @@ const Pair = struct {
         }
     }
 
-    fn deinit(p: *Pair) void {
+    pub fn deinit(p: *Pair) void {
         p.b.deinit();
         p.w.deinit();
     }
@@ -351,16 +351,16 @@ const Pair = struct {
     }
 
     /// What is stored of it.
-    fn stored(p: *Pair, role: u1) !verification.Record {
+    pub fn stored(p: *Pair, role: u1) !verification.Record {
         const m = p.side(role);
         const bytes = try m.store.get(p.w.a(), .verifications, try store.join(p.w.a(), &.{ p.side(~role).user_id, p.id }));
         return record.decode(verification.Record, p.w.a(), bytes.?);
     }
 
-    const last_step = 10;
+    pub const last_step = 10;
 
     /// Who acts in step `n`.
-    fn actor(n: usize) u1 {
+    pub fn actor(n: usize) u1 {
         return switch (n) {
             1, 3, 5, 8, 10 => 1,
             else => 0,
@@ -384,7 +384,7 @@ const Pair = struct {
         }
     }
 
-    fn step(p: *Pair, n: usize) !void {
+    pub fn step(p: *Pair, n: usize) !void {
         const m = p.side(actor(n));
         _ = try read(&p.w, m, t0);
         try p.click(n);

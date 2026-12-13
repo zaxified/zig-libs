@@ -91,7 +91,7 @@ const TaintStore = struct {
         const s: *TaintStore = @ptrCast(@alignCast(ctx));
         for (ops) |op| if (op.value) |v| {
             if (s.written) |w| switch (op.table) {
-                .meta, .outbound, .inbound, .olm_sessions, .verifications => try w.appendSlice(std.heap.page_allocator, v),
+                .meta, .outbound, .inbound, .olm_sessions, .verifications => try w.appendSlice(std.heap.page_allocator, v), // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
                 else => {},
             };
             memcheck.makeMemDefined(v);
@@ -270,7 +270,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var threaded: std.Io.Threaded = .init_single_threaded;
     var fixed_io: FixedIo = .{};
     const io = fixed_io.io(threaded.io());
-    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator); // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
     const arena = arena_state.allocator();
 
     var alice: Party = .{ .user = "@alice:example.org", .device = "ALICE", .stored = undefined };
@@ -285,7 +285,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
 }
 
 fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []const *Party, written: *std.ArrayList(u8)) !void {
-    const gpa = std.heap.page_allocator;
+    const gpa = std.heap.page_allocator; // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
     const alice, const bob, const carol = people[0..3].*;
     for (people) |p| {
         try p.open(gpa, io);

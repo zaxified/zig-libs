@@ -26,7 +26,7 @@ const bob = "@bob:example.org";
 const t0 = harness.t0;
 const room = "!room:example.org";
 const everyone: machine.RoomSettings = .{ .history_visibility = .shared, .recipients = .all_devices };
-const backup_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+pub const backup_key = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
 
 fn own(person: harness.Person) machine.CrossSigningKeys {
     return .{ .master = @splat(person.keys), .self_signing = @splat(person.keys + 1), .user_signing = @splat(person.keys + 2) };
@@ -311,7 +311,7 @@ test "secrets of the client's own making" {
 }
 
 /// A request as a device would send it.
-fn request(a: std.mem.Allocator, device: []const u8, id: []const u8, what: gossip.What) !Value {
+pub fn request(a: std.mem.Allocator, device: []const u8, id: []const u8, what: gossip.What) !Value {
     return switch (what) {
         .secret => |name| json.build(a, .{ .type = "m.secret.request", .sender = alice.user, .content = .{
             .action = "request",
@@ -477,7 +477,7 @@ test "a request of a device that is not listed yet waits for the list" {
 }
 
 /// The content of `m.forwarded_room_key` for the session of `m` as it is now.
-fn forwardedKey(m: *Member) !Value {
+pub fn forwardedKey(m: *Member) !Value {
     const a = m.f.s.arena;
     var k: megolm.SessionKey = undefined;
     try m.out.sessionKey(&k);
@@ -494,13 +494,13 @@ fn forwardedKey(m: *Member) !Value {
 
 /// Alice with a verified device SECOND whose messages the test writes, and bob,
 /// whose key she does not have.
-const Asking = struct {
+pub const Asking = struct {
     w: World,
     second: Fake,
     b: Member,
     other: Member,
 
-    fn init(p: *Asking) !void {
+    pub fn init(p: *Asking) !void {
         const w = &p.w;
         const io = w.fixed.io();
         try w.init();

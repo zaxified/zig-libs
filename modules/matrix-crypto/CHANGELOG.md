@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — A store whose generation is 2^47 or more is `error.CorruptStore` in
+  `open`; the next request made the program panic. Two fuzz harnesses, which found it
+  (and the memory error in matrix-json's `decodeBase64`). `Store`'s parameter `key` is
+  `name`.
 - **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** constant-time evidence for the
   verification by emoji, with its ephemeral and shared secrets tainted.
 - **2026-12-13** — Verification of devices and users by emoji or numbers over to-device

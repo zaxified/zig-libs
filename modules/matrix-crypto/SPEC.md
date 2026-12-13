@@ -8,7 +8,7 @@
 
 **Audit:** review none · mutation none · src ?
 
-**Hardening:** fuzz none · ct 2026-12-13 (ctgrind, native and x86_64 baseline: account, Olm and Megolm secrets tainted in the store and in memory)
+**Hardening:** fuzz 2026-12-13 (3,600 seeds of input, 4,000 of store, one minute, ReleaseSafe, clean, MATRIX_CRYPTO_FUZZ) · ct 2026-12-13 (ctgrind, native and x86_64 baseline: account, Olm and Megolm secrets tainted in the store and in memory)
 
 **Performance:** not measured
 
@@ -195,6 +195,8 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 ## Verification
 
 `scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, keys and secrets asked for and given both ways with the SDK, verifications with the SDK in which either side asks, starts, refuses or sees another string, with keys that change at each step, with every message out of its turn and with each member wrong, and with a restart after each step, requests and answers with one thing wrong at a time, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
+
+Fuzzing: `MATRIX_CRYPTO_FUZZ=<runs>`, two harnesses over a machine that waits for a room key and for secrets, or stands at any step of a verification with another user or device, as either side. `matrix-crypto-input` damages to-device events, the JSON inside Olm messages (room keys, forwarded keys, secrets, requests), room events and the server's answers, while our user goes on; it holds that the only errors are the documented ones, that a refused call changes nothing, that every device key and identity is the one its owner signed, that nothing is verified without the genuine `mac`, that no secret and no text is another than the genuine one, and that the machine opens again. `matrix-crypto-store` damages the store's records: `CorruptStore` or another answer, never a crash. Faults planted in the MAC verdict, the device signature, the comparison of received cross-signing secrets, the record lengths, the generation's range and a JSON kind check are each found.
 
 Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over a store that taints the secrets in every value it returns. No context is a branch on a key:
 

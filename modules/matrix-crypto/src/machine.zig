@@ -767,6 +767,7 @@ pub const Machine = struct {
     }
 
     /// The cross-signing identity of `user`, null if there is none or it is not known (yet).
+    // secret-api-ok: `Identity` has the two keys as the server lists them, the public halves
     pub fn identity(m: *Machine, user: []const u8) Error!?Identity {
         var t: Txn = undefined;
         t.begin(m);

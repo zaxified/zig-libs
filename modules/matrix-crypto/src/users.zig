@@ -377,6 +377,7 @@ pub fn devices(t: *Txn, arena: Allocator, user: []const u8) txn.Error![]const De
 
 /// A user's cross-signing identity as the caller sees it.
 pub const Identity = struct {
+    /// Both are public keys.
     master_key: [32]u8,
     self_signing_key: [32]u8,
     verified: bool,

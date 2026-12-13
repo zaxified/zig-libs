@@ -69,7 +69,7 @@ pub const Store = struct {
 
     pub const VTable = struct {
         /// The value, allocated with `gpa`.
-        get: *const fn (ctx: *anyopaque, gpa: Allocator, table: Table, key: []const u8) GetError!?[]u8,
+        get: *const fn (ctx: *anyopaque, gpa: Allocator, table: Table, name: []const u8) GetError!?[]u8,
         /// The first `limit` entries whose key starts with `prefix` and sorts
         /// after `after`, in key order. Fewer than `limit` means there are no
         /// more. Keys and values are allocated with `arena`, an arena.
@@ -80,14 +80,17 @@ pub const Store = struct {
         commit: *const fn (ctx: *anyopaque, guard: Guard, ops: []const Op, durability: Durability) CommitError!void,
     };
 
-    pub fn get(s: Store, gpa: Allocator, table: Table, key: []const u8) GetError!?[]u8 {
-        return s.vtable.get(s.ctx, gpa, table, key);
+    // secret-api-ok: copies no value, only passes slices to the caller's store; every caller in this module burns
+    pub fn get(s: Store, gpa: Allocator, table: Table, name: []const u8) GetError!?[]u8 {
+        return s.vtable.get(s.ctx, gpa, table, name);
     }
 
+    // secret-api-ok: copies no value, only passes slices to the caller's store; every caller in this module burns
     pub fn scan(s: Store, arena: Allocator, table: Table, prefix: []const u8, after: ?[]const u8, limit: usize) GetError![]Entry {
         return s.vtable.scan(s.ctx, arena, table, prefix, after, limit);
     }
 
+    // secret-api-ok: copies no value, only passes slices to the caller's store; every caller in this module burns
     pub fn commit(s: Store, guard: Guard, ops: []const Op, durability: Durability) CommitError!void {
         return s.vtable.commit(s.ctx, guard, ops, durability);
     }
@@ -108,9 +111,9 @@ pub fn join(gpa: Allocator, parts: []const []const u8) Allocator.Error![]u8 {
     return out;
 }
 
-/// The `index`-th part of a key made by `join`.
-pub fn part(key: []const u8, index: usize) error{CorruptStore}![]const u8 {
-    var rest = key;
+/// The `index`-th part of `name`, a key made by `join`.
+pub fn part(name: []const u8, index: usize) error{CorruptStore}![]const u8 {
+    var rest = name;
     var i: usize = 0;
     while (rest.len >= 4) : (i += 1) {
         const n = std.mem.readInt(u32, rest[0..4], .big);

@@ -394,3 +394,28 @@ test "a session stays with the keys it began with, also while the device is not 
     try testing.expectEqual(.misattributed, (try w.receive(t0))[0].ignored.why);
     try testing.expectEqual(1, try w.stored(.olm_sessions));
 }
+
+test "a store that counted further than a request's id can is refused" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const gpa = testing.allocator;
+    const t = &w.memory.tables[@backingInt(@import("store.zig").Table.meta)];
+    const e = for (t.items) |*e| {
+        if (std.mem.eql(u8, e.key, "generation")) break e;
+    } else unreachable;
+    const good = try gpa.dupe(u8, e.value);
+    defer gpa.free(good);
+    for ([_]u64{ 1 << 47, std.math.maxInt(u64), (1 << 47) - 2 }) |n| {
+        std.mem.writeInt(u64, @constCast(e.value)[0..8], n, .little);
+        var m: machine.Machine = undefined;
+        const r = m.open(gpa, w.fixed.io(), t0, w.memory.store(), alice);
+        if (n >= 1 << 47) {
+            try testing.expectError(error.CorruptStore, r);
+        } else {
+            try r;
+            m.deinit();
+        }
+    }
+    @memcpy(@constCast(e.value), good);
+}

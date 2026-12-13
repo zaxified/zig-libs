@@ -85,6 +85,11 @@ Send what `outgoing` has after each step, and call it now and then while one is
 open: it ends what takes longer than ten minutes. `asked.device_known` is false
 for users you do not follow: `trackUsers`, send `outgoing`, then accept.
 
+Show with every question which user and which device it is about (`v.user`,
+`v.device`). A request that came unencrypted proves nothing about its sender
+until the strings match. A question that timed out leaves `verifications`
+without an event: a dialog that is open reads the state again.
+
 Verify a new device with an old one of the same user, and it gets the user's
 cross-signing keys and the key of the backup by itself.
 
