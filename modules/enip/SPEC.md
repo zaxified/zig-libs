@@ -6,7 +6,7 @@
 
 **Scope:** mvp — pycomm3 (client) and OpENer 2.3 (adapter) (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-11-18 (1523/1575, 52 eq) · src 831c2eca7345bd73
+**Audit:** review 2026-10-06 · mutation 2026-12-13 (1570/1622, 52 eq) · src 6fa732aaaaf20e02
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ENIP_FUZZ) · ct n/a — industrial protocol, no auth (keyword review, 2026-10-07)
 
@@ -473,6 +473,7 @@ captured `Forward_Open` bodies re-encoded with a reserved network-parameter bit 
 data, a type code contradicting the data length, a structure reply missing its handle, an out-of-range element index;
 roughly twenty-five malformed tag paths; and hostile encapsulation messages driven straight through `Adapter.handle`.
 
+- **Delta mutation 2026-12-13** (the Message Router and Port objects: `Adapter.routerGet`, `portGet`, `servedClasses`, the two dispatch rows, `stdobj.messageRouterAttribute`, `portAttribute`): 47 mutants in one ReleaseSafe schemata build, 47 killed, none equivalent. Eleven lived in the first suite (a missing instance or attribute segment, an attribute above 16 bits, the buffer and count bounds of `messageRouterAttribute`, the configured link instance in the port's link path); the tests `message router and port objects: refusals follow the Ethernet Link object's`, `port object: the link path carries the configured instance` and `stdobj.messageRouterAttribute: a buffer or a count that cannot hold the answer is TooLong` kill them.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
 
