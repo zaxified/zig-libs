@@ -443,7 +443,6 @@ pub fn hopsFamily(hops: []const HopSpec) BuildError!?u8 {
     for (hops) |h| {
         if (h.weight < 1 or h.weight > 256) return error.InvalidHop;
         if (h.gateway == null and h.via == null and h.oif == 0) return error.InvalidHop;
-        if (h.encap) |e| try encap.check(e);
         if (h.via) |v| {
             try checkVia(v);
             if (h.gateway != null) return error.InvalidHop;
@@ -470,7 +469,9 @@ pub fn appendMultipath(gpa: Allocator, list: *std.ArrayList(u8), hops: []const H
         if (h.gateway) |g| try put(gpa, list, root.RTA.GATEWAY, g);
         if (h.via) |v| try appendVia(gpa, list, v);
         // rtnh_len covers the header and the attributes, which are 4-aligned.
-        std.mem.writeInt(u16, list.items[start..][0..2], @intCast(list.items.len - start), native_endian);
+        // `rtnh_len` is a u16: a hop (an encap of tens of KiB) can outgrow it.
+        const hop_len = std.math.cast(u16, list.items.len - start) orelse return error.AttrTooLong;
+        std.mem.writeInt(u16, list.items[start..][0..2], hop_len, native_endian);
     }
     try codec.nestEnd(list, nest);
 }

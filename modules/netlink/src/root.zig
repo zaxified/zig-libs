@@ -1839,7 +1839,6 @@ fn buildRouteRequest(
     family = try mergeFamily(family, spec.prefsrc);
     family = try mergeFamily(family, spec.src);
     if (spec.nhid != null and (spec.gateway != null or spec.oif != null)) return error.RouteConflict;
-    if (spec.encap) |e| try encap.check(e);
     if (spec.via) |v| {
         try ext.checkVia(v);
         if (spec.gateway != null or spec.nhid != null or spec.hops.len != 0) return error.RouteConflict;
@@ -4163,6 +4162,33 @@ test "build: RTM_NEWROUTE == `ip -6 route add 2001:db8:5::/48 from 2001:db8:1::/
     try expectRequestBytes(req, &.{ 0x60, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x30, 0x30, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x01, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x02, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x05, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00 });
 }
 
+test "build: RTM_NEWROUTE == `ip -6 route add 2001:db8:5::/48 via inet 10.0.0.1 dev d0` (RTA_VIA of the other family)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const dst = [16]u8{ 0x20, 0x01, 0x0d, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    const req = try buildRouteRequest(testing.allocator, 1, RTM_NEWROUTE, (Create{}).flags(), .{
+        .dst = &dst,
+        .dst_prefixlen = 48,
+        .via = .{ .family = AF.INET, .addr = &.{ 10, 0, 0, 1 } },
+        .oif = 11,
+    });
+    defer testing.allocator.free(req);
+    const want = [_]u8{ 0x44, 0x00, 0x00, 0x00, 0x18, 0x00, 0x05, 0x06, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x30, 0x00, 0x00, 0xfe, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x01, 0x00, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x12, 0x00, 0x02, 0x00, 0x0a, 0x00, 0x00, 0x01, 0x00, 0x00, 0x08, 0x00, 0x04, 0x00, 0x0b, 0x00, 0x00, 0x00 };
+    try expectRequestBytes(req, &want);
+}
+
+test "build: RTA_VIA conflicts with nhid and hops on their own; a hop takes via or gateway, not both, and via alone is a hop" {
+    const gpa = testing.allocator;
+    const a4 = [4]u8{ 1, 2, 3, 4 };
+    const dst = [4]u8{ 10, 9, 0, 0 };
+    // No `oif`, no `gateway`: only the via/nhid and via/hops rules can refuse.
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .via = .{ .family = AF.INET, .addr = &a4 }, .nhid = 5 }));
+    try testing.expectError(error.RouteConflict, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .via = .{ .family = AF.INET, .addr = &a4 }, .hops = &.{.{ .oif = 1 }} }));
+    try testing.expectError(error.InvalidHop, buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .hops = &.{.{ .oif = 1, .gateway = &a4, .via = .{ .family = AF.INET, .addr = &a4 } }} }));
+    // A hop with only a via (no interface, no gateway) is complete.
+    const ok = try buildRouteRequest(gpa, 1, RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .hops = &.{.{ .via = .{ .family = AF.INET, .addr = &a4 } }} });
+    gpa.free(ok);
+}
+
 test "build: RTA_VIA argument checks and conflicts" {
     const gpa = testing.allocator;
     const a6: [16]u8 = @splat(0);
@@ -4242,6 +4268,7 @@ test "parse: RTA_VIA / RTA_SRC on a route, short and long vias" {
     try codec.appendAttr(gpa, &list, RTA.VIA, &.{ 2, 0 });
     r = (try parseRoute(list.items)).?;
     try testing.expectEqual(@as(u8, 0), r.via_len);
+    try testing.expectEqual(@as(u16, 0), r.via_family);
 }
 
 test "build: RTM_NEWROUTE == `ip route add 10.98.0.0/24 via 10.11.12.9 dev lo`" {

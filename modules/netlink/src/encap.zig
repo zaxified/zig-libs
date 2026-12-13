@@ -142,7 +142,9 @@ fn checkSegments(segs: []const [16]u8) BuildError!void {
     if (segs.len == 0 or segs.len > max_segments) return error.InvalidEncap;
 }
 
-/// Check an `Encap` without building it.
+/// Check an `Encap` without building it. A raw attribute list too long for
+/// the nest (or, in a hop, for `rtnh_len`) is `error.AttrTooLong` from the
+/// builder, not from here.
 pub fn check(e: Encap) BuildError!void {
     switch (e) {
         .mpls => |m| {
@@ -154,7 +156,6 @@ pub fn check(e: Encap) BuildError!void {
             if (l.srh) |s| try checkSegments(s);
         },
         .raw => |r| {
-            if (r.attrs.len > std.math.maxInt(u16) - 8) return error.InvalidEncap;
             var it: codec.AttrIterator = .{ .buf = r.attrs };
             while (it.next() catch return error.InvalidEncap) |_| {}
         },

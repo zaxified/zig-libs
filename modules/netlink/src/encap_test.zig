@@ -299,3 +299,76 @@ test "build: Encap refusals (InvalidEncap) on a route and on a hop" {
     const ok2 = try root.builders.route(gpa, 1, root.RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .oif = 1, .encap = .{ .seg6 = .{ .segments = &max_segs } } });
     gpa.free(ok2);
 }
+
+fn bigAttr(comptime len: usize) [len]u8 {
+    var a: [len]u8 = @splat(0);
+    std.mem.writeInt(u16, a[0..2], len, native_endian);
+    std.mem.writeInt(u16, a[2..4], 1, native_endian);
+    return a;
+}
+
+test "build: oversized raw encap is AttrTooLong (route, hop, sum of hops), the largest that fits is accepted" {
+    const gpa = testing.allocator;
+    const dst = [4]u8{ 10, 1, 0, 0 };
+    // One attribute of 65528 bytes (4-aligned): the nest is 65532, with the type attribute the route still fits.
+    const fits = bigAttr(65528);
+    const ok = try root.builders.route(gpa, 1, root.RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .oif = 1, .encap = .{ .raw = .{ .encap_type = 6, .attrs = &fits } } });
+    gpa.free(ok);
+    // 65532 + the 4-byte nest header does not fit a u16.
+    const over = bigAttr(65532);
+    try testing.expectError(error.AttrTooLong, root.builders.route(gpa, 1, root.RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .oif = 1, .encap = .{ .raw = .{ .encap_type = 6, .attrs = &over } } }));
+    // The 65528-byte encap fits the route but not a hop (rtnh_len = 8 + 65532 + 8).
+    try testing.expectError(error.AttrTooLong, root.builders.route(gpa, 1, root.RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .hops = &.{.{ .oif = 1, .encap = .{ .raw = .{ .encap_type = 6, .attrs = &fits } } }} }));
+    // Each hop is fine (about 30 KiB), the sum is not (RTA_MULTIPATH is a u16 too).
+    const half = bigAttr(30000);
+    const hop: root.HopSpec = .{ .oif = 1, .encap = .{ .raw = .{ .encap_type = 6, .attrs = &half } } };
+    const one = try root.builders.route(gpa, 1, root.RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .hops = &.{hop} });
+    gpa.free(one);
+    try testing.expectError(error.AttrTooLong, root.builders.route(gpa, 1, root.RTM_NEWROUTE, 0, .{ .dst = &dst, .dst_prefixlen = 24, .hops = &.{ hop, hop, hop } }));
+}
+
+test "build: the SRH tag is big-endian at bytes 6..8 of the header (RFC 8754 section 2)" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try encap.appendEncap(gpa, &list, .{ .seg6 = .{ .segments = &.{seg10}, .tag = 0x1234 } });
+    // RTA_ENCAP header (4) + SEG6_IPTUNNEL_SRH header (4) + mode (4) + SRH.
+    const srh = list.items[12..];
+    try testing.expectEqual(@as(u8, 0x12), srh[6]);
+    try testing.expectEqual(@as(u8, 0x34), srh[7]);
+    // And it reads back.
+    const info = encap.parseEncap(encap.LWTUNNEL_ENCAP.SEG6, list.items[4..]);
+    try testing.expectEqual(@as(u16, 0x1234), info.seg6.tag);
+}
+
+test "build and parse: seg6local iif, oif, vrftable and nh4 survive a round trip; wrong widths are ignored" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try encap.appendEncap(gpa, &list, .{ .seg6local = .{ .action = .end_dt46, .iif = 3, .oif = 4, .vrftable = 5, .table = 6, .nh4 = .{ 1, 2, 3, 4 } } });
+    const info = encap.parseEncap(encap.LWTUNNEL_ENCAP.SEG6_LOCAL, list.items[4..]).seg6local;
+    try testing.expectEqual(@as(u32, 16), info.action);
+    try testing.expectEqual(@as(?u32, 3), info.iif);
+    try testing.expectEqual(@as(?u32, 4), info.oif);
+    try testing.expectEqual(@as(?u32, 5), info.vrftable);
+    try testing.expectEqual(@as(?u32, 6), info.table);
+    try testing.expectEqual(@as(?[4]u8, .{ 1, 2, 3, 4 }), info.nh4);
+    // A 5-byte NH4 and a 17-byte NH6 are not addresses.
+    var bad: std.ArrayList(u8) = .empty;
+    defer bad.deinit(gpa);
+    try codec.appendAttr(gpa, &bad, 4, &.{ 1, 2, 3, 4, 5 });
+    try codec.appendAttr(gpa, &bad, 5, &@as([17]u8, @splat(1)));
+    const none = encap.parseEncap(encap.LWTUNNEL_ENCAP.SEG6_LOCAL, bad.items).seg6local;
+    try testing.expect(none.nh4 == null and none.nh6 == null);
+}
+
+test "parse: an SRH with a header and no segments keeps its mode" {
+    // mode 1 (encap) + 8 header bytes, no segment.
+    var payload: [4 + 4 + 8]u8 = @splat(0);
+    std.mem.writeInt(u16, payload[0..2], payload.len, native_endian);
+    std.mem.writeInt(u16, payload[2..4], 1, native_endian);
+    std.mem.writeInt(u32, payload[4..8], 1, native_endian);
+    const info = encap.parseEncap(encap.LWTUNNEL_ENCAP.SEG6, &payload).seg6;
+    try testing.expectEqual(@as(u32, 1), info.mode);
+    try testing.expectEqual(@as(u16, 0), info.count);
+}
