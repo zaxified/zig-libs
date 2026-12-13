@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — rs/cors 1.11.1 accepts `AllowCredentials` with `AllowedOrigins: ["*"]` and answers both preflight and actual request with `Access-Control-Allow-Origin: *` plus `Access-Control-Allow-Credentials: true`, a pair the Fetch standard makes the browser refuse for a credentialed request, so the policy silently never works (`tools/lead_probe`); this module refuses that policy at `init`, also spelled as a list entry (tests "wildcard + credentials is rejected at init", "init rejects a credentialed wildcard spelled as a LIST entry") (measured 2026-10-23) · feature — a compile-time policy (`applyPreflightStatic` / `applyActualStatic`): the grant validated at compile time and written as header-slot stores, no allocation and no gate per request; rs/cors, echo and tower-http decide every request at run time (tests "static posture: ...") (measured 2026-10-23)
 
-**Audit:** review 2026-10-29 · mutation 2026-10-29 (69/70, 1 eq) · src 08199582d40dd77b
+**Audit:** review 2026-10-29 · mutation 2026-12-13 (76/77, 1 eq) · src f41982ee7812b544
 
 **Hardening:** fuzz 2026-10-11 (200,000-run budget per harness clean, CORS_FUZZ; subdomain patterns added to `gates`) · ct n/a — header policy, no secrets (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point: no peer-chosen header size turns a response into a 500; configured values checked at init in every mode)
 
@@ -33,7 +33,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [karlseguin/http.zig](https://github.com/karlseguin/http.zig) `middleware.Cors` | Zig | MIT | 1.6k | no release (push 2026-08-26) | Built-in Zig CORS middleware for httpz (origin/methods/headers/max-age strings); tied to httpz *(README; origin handling inferred to be a single configured origin)*. Source not read. |
 | [corydolphin/flask-cors](https://github.com/corydolphin/flask-cors) 6.0.5 | Python | MIT | 933 | 6.0.5 (2026-06-08) | Black-box oracle in this module's tests (8-item divergence ledger judged against Fetch/RFC 9110); its default is the unsafe wildcard+credentials one. |
 
-**Where we are ahead:** the only Zig option that is not tied to one server (any `router`), secure defaults (`.none`, credentials-with-`*` refused at init, `Vary` always correct on intercepted preflights), a comptime `Static` posture that compiles to header slot writes, and an explicit migration hatch for APIs that stamp `*` on everything; wire output anchored to flask_cors with a judged divergence ledger. **Where we are behind:** no debug logging and no request-aware origin function (`AllowOriginRequestFunc`/`AllowOriginVaryRequestFunc`), both consciously rejected, and no `OptionsSuccessStatus` (a status other than 204 for legacy clients); the reasons are under *What is deliberately not done*.
+**Where we are ahead:** the only Zig option that is not tied to one server (any `router`), secure defaults (`.none`, credentials-with-`*` refused at init, `Vary` always correct on intercepted preflights), a comptime `Static` posture that compiles to header slot writes, and an explicit migration hatch for APIs that stamp `*` on everything; wire output anchored to flask_cors with a judged divergence ledger. **Where we are behind:** no debug logging and no request-aware origin function (`AllowOriginRequestFunc`/`AllowOriginVaryRequestFunc`), both consciously rejected (`OptionsSuccessStatus` has been offered since 2026-12-12 as `preflight_status`); the reasons are under *What is deliberately not done*.
 
 ## Design & invariants
 - **Immutable, reentrant:** an initialized `Cors` has no clock, no locks, no hidden globals; the
@@ -203,8 +203,6 @@ allowed origin, which is the nature of the feature — pattern a zone you contro
   gates are deliberately request-type-free (`allowOriginValue` is pure), and a caller can already decide per
   request outside the middleware and call `applyActual`/`applyPreflight` directly. To be revisited when a
   consumer has a tenant-by-`Host` case.
-- **`OptionsSuccessStatus`** (rs/cors, default 204; a few legacy clients choke on 204): not offered. No
-  consumer, and the pass-through lets a handler pick any status. Tiny to add if asked (one `u16` option).
 - **Applying `applyActual` after `next.run`:** rejected, see *Header timing vs. `ResponseWriter.reset()`*.
 - **A single-label `*` mode for `Origins.patterns`** — `*` spans dots (`https://*.example.com` matches `a.b.example.com`), as rs/cors' wildcard origins do; no CORS library found offers a per-pattern single-label switch, so a caller who wants one label lists the origins exactly.
 
@@ -240,6 +238,7 @@ them). Test classes:
 - **Fuzz:** one `gates` harness (`src/fuzz_test.zig`, driver prefix `CORS_FUZZ`): the three pure gates against
   hostile header bytes, including the subdomain matcher (`pattern_granted`/`pattern_refused`, with an
   independent oracle on every grant); a 500-seed reach test runs in every test run.
+- **Delta mutation 2026-12-13:** 7 mutants over the `preflight_status` code: the `init` range guard (`< 200`, `> 299`, each as always-false and as an off-by-one) and the three places that write it (`applyPreflight`, `middlewareRun`, `applyPreflightStatic`): 7 killed, 0 open. `validateStatic`'s `@compileError` is comptime and cannot be mutated by schemata; a one-off hand break (`.preflight_status = 300` in a test) confirmed the compile error fires.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation
   run and the delta runs after it.
 

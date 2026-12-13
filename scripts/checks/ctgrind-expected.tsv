@@ -257,9 +257,9 @@ chachapoly	ReleaseSafe	xaead	1	>=1	268f4911e96c8907	b8e31007e13e23b8
 # `crypto.timing_safe.eql` two lines above it. Branching on the answer is the
 # API; the comparison that produced it is the constant-time one. It is here and
 # not in the other two because only `unprotect` verifies a tag.
-oscore	ReleaseFast	derive	1	0	5348e0af1901ba83	2f7c17dad79da56d
-oscore	ReleaseFast	protect	1	0	5348e0af1901ba83	6eac6a90e3479ab8
-oscore	ReleaseFast	unprotect	1	1	5348e0af1901ba83	ed85db89e3d7e9fd
+oscore	ReleaseFast	derive	1	0	79c729b992a3b834	2f7c17dad79da56d
+oscore	ReleaseFast	protect	1	0	79c729b992a3b834	6eac6a90e3479ab8
+oscore	ReleaseFast	unprotect	1	1	79c729b992a3b834	ed85db89e3d7e9fd
 # ssh dh / ffpow (2026-10-02). `dh`: the MODP DH secret x through
 # dhPowModPrime (montint powMont) in group14 and group16 — 0 contexts in
 # montint; the 4 in-file are stripLeadingZeros on e (public) and on K, twice:
@@ -519,13 +519,13 @@ k256	ReleaseFast	ecdsablind	1	10	7f7f149fae2ee443	cdc0d7699f169fcf
 # `portable` moved from Modint(1024) to Modint(512) (L=8) because L=16 left the
 # portable bodies, so its output pin was re-taken (different modulus, different
 # printed result); the L=16 kernel is measured by `dyn` (2 in-file, unchanged).
-montint	ReleaseFast	small	1	0	d0502e19f8c048ed	4e9f8c0b1ac8efe3
-montint	ReleaseFast	portable	1	0	d0502e19f8c048ed	a65d399a02be7ebb
-montint	ReleaseFast	asmcore	1	0	d0502e19f8c048ed	51c0595ca47bd7cc
+montint	ReleaseFast	small	1	0	9db7da0c598705ba	4e9f8c0b1ac8efe3
+montint	ReleaseFast	portable	1	0	9db7da0c598705ba	a65d399a02be7ebb
+montint	ReleaseFast	asmcore	1	0	9db7da0c598705ba	51c0595ca47bd7cc
 # `kara` (2026-12-11): powMont at L=128 (8192 bits), where the block multiply and square form their product
 # by one level of Karatsuba (`asm_core.karaProduct`/`karaSquare`); the middle term's sign is a mask on a secret
 # borrow (`absDiff`, laundered through `blackBox`). 0 in-file, as `asmcore`.
-montint	ReleaseFast	kara	1	0	d0502e19f8c048ed	0569c297f28c8a8b
+montint	ReleaseFast	kara	1	0	9db7da0c598705ba	0569c297f28c8a8b
 # `field` (2026-10-02): `Field(r)` for the bls12_381 scalar order — the backend of
 # both pairing modules' `Fr`. Operands, exponent and a 64-byte reduce input
 # tainted; the one in-file context is `inv`'s zero check (`NotInvertible`).
@@ -534,7 +534,7 @@ montint	ReleaseFast	kara	1	0	d0502e19f8c048ed	0569c297f28c8a8b
 # extra-reduction select, the pow window select, toBytes). If it reads zero,
 # std fixed ff or the instrument went blind; `field`'s 1 means nothing until
 # that is understood.
-montint	ReleaseFast	field	1	1	e875d5aa8c9565f5	efbe5c72b7a484c2
+montint	ReleaseFast	field	1	1	96dda143ac0fe445	efbe5c72b7a484c2
 # Zig 0.17.0 (2026-10-18): ffcontrol 27 -> 28, still the positive control (>=1). 0.17 std
 # rewrote ff pow's window select: the old `eql` contexts in montgomeryMul/pow (15) became 16 in
 # `cmov` (ff.zig, `ct.select` per table entry, unswitched into a jump) under
@@ -549,7 +549,7 @@ montint	ReleaseFast	ffcontrol	1	>=1	NO-OWN-SRC	e5fa1af501069bfb
 # against a secret EVEN value, both widths, operands coprime to the modulus so
 # the success path runs (results = Python pow(x, -1, m)); still 2 in-file —
 # the divsteps and the Hensel step add no context, their verdicts are witness.
-montint	ReleaseFast	dyn	1	2	2b91bfba0e9212fb	94e445ba261b2dab
+montint	ReleaseFast	dyn	1	2	9afdffb2eb795946	94e445ba261b2dab
 # montint safeprime (2026-12-08): the kept prime's path of `prime.generateSafe` on
 # a tainted safe-prime pair (Oakley group 2, p = 2x + 1): `sieveRejectsSafeCt(x)`
 # and Miller-Rabin on x (1023 bits) and p (1024 bits) through DynModint(1024).
@@ -558,7 +558,7 @@ montint	ReleaseFast	dyn	1	2	2b91bfba0e9212fb	94e445ba261b2dab
 # x2) and its squaring loop `j < split.t` (dyn.zig:719, x2; s = v2(m-1) is
 # documented as observable). The sieve adds none (its bool reaches only the
 # printing). Outputs: sieve_rejects=false x_prime=true p_prime=true.
-montint	ReleaseFast	safeprime	1	7	486283e74f35f979	b093cf7657492911
+montint	ReleaseFast	safeprime	1	7	04224f28c82caae1	b093cf7657492911
 # 2026-10-13: p256 `rejectIdentity` launders its verdict (one `je`, was two) -> every row whose count included the p256 comb/windowed identity check drops by 1 (--stacks diff vs the base: the second jump of `rejectIdentity` gone, no other context moved).
 # 2026-10-14: p256 point formulas as generated asm (point_asm.zig; pattern gains it). Counts unchanged (comb 1 = rejectIdentity in group.zig per --stacks, sign <=12); comb output re-pinned because the harness prints raw projective coordinates and the CT mixed addition is now madd-2004-hmv (another representative of the same point; sign pk+sig digest unchanged). ctap2 digests re-pinned too: stale since 9fc3c70d (root.zig fuzz test only), counts 0/0.
 p256	ReleaseFast	comb	1	1	047e748b8f5ee0f1	e3c458c38b8cf4a8
@@ -2401,13 +2401,11 @@ saml	ReleaseFast	sign	1	45	9a05391d73ffba44	88075a41bcf0b2bb
 # A1/A2 -- std soft AES: secret-indexed masked S-box loads in the key expansion (A1); where
 # control/trap are pinned, std's undefined bitsliced padding (A2, untainted). Measured 2026-11-18,
 # -mcpu=x86_64.
-oscore	ReleaseFast	protect	1	80	5348e0af1901ba83	6eac6a90e3479ab8	cpu=x86_64 control=2 trap=2
-oscore	ReleaseFast	unprotect	1	81	5348e0af1901ba83	ed85db89e3d7e9fd	cpu=x86_64 control=1 trap=1
 fss	ReleaseFast	gen	1	0	abcfd100c5c206d4	b40b02f9cf423f05	cpu=x86_64 control=4 trap=4
 fss	ReleaseFast	eval	1	0	abcfd100c5c206d4	da79011b1ab46d96	cpu=x86_64 control=2 trap=2
 # 2026-12-08: aesgcm/aesccm/quic-crypto/aeskw/aeadframe build their AES-128/256 schedules through `aesct`;
 #   on cpu=x86_64 std's `soft.zig` sbox_lookup contexts are gone and each in-file count equals the module's
-#   AES-NI row (aesgcm 226->6, aesccm 192->8, quic-crypto aes 84->4, aeskw 694->12, aeadframe aes 157->5).
+#   AES-NI row (oscore 80/81 -> 0/1 on 2026-12-12, when it moved to aesccm, so its cpu= rows are gone; aesgcm 226->6, aesccm 192->8, quic-crypto aes 84->4, aeskw 694->12, aeadframe aes 157->5).
 #   aeskw's 12 are the unwrap integrity-result branches, as on AES-NI.
 aesgcm	ReleaseFast	generic	1	6	da19e0e1cf3f90e4	b60805fea700d105	cpu=x86_64 control=8 trap=8
 # aesccm on x86_64 (2026-11-21, full CI 44922862032 ctgrind-portable; read with --stacks and
@@ -2646,9 +2644,9 @@ rescue	ReleaseFast	sboxinv	1	0	84392a52cb56cee6	1b4260a7113d9ce0
 # hashdigest (2026-11-21) — keyed: blake3Keyed under a tainted 32-byte key over data of 0/63/64/1500 bytes and outputs of 16/32/100;
 # derive: blake3DeriveKey with tainted material (0/32/2000 bytes); blake2b: blake2bVar with a tainted 1/32/64-byte key. All 0 in-file
 # (std's BLAKE3 and our BLAKE2b are in the pattern).
-hashdigest	ReleaseFast	keyed	1	0	0e1e86fe2e2d2033	702d2a054e07d5b9
-hashdigest	ReleaseFast	derive	1	0	0e1e86fe2e2d2033	6b9f207e61359ff1
-hashdigest	ReleaseFast	blake2b	1	0	0e1e86fe2e2d2033	374fd3c007d2890b
+hashdigest	ReleaseFast	keyed	1	0	eafcbb3ef551c8c9	702d2a054e07d5b9
+hashdigest	ReleaseFast	derive	1	0	eafcbb3ef551c8c9	6b9f207e61359ff1
+hashdigest	ReleaseFast	blake2b	1	0	eafcbb3ef551c8c9	374fd3c007d2890b
 
 # pg (2026-11-30) — the password: SCRAM-SHA-256 (PBKDF2, the keys, the proof
 # declassified where it goes on the wire, the server-signature verdict
@@ -2801,11 +2799,11 @@ omemo	ReleaseFast	codec	1	45	69e51953e4fba015	dd265277c8522b86	cpu=x86_64
 # the X25519 ladder's final identity check (curve25519.zig:77; sas 1, backup 2: key derivation and opening) and `unpadPkcs7`'s
 # accept/reject (aescbc root.zig:755; backup 1). MACs and stored bytes are declared public where they are sent, verdicts where
 # they are returned; with that declaration compiled out the rows read recovery 2, storage 1, passphrase 3, backup 13.
-matrix-sas	ReleaseFast	exchange	1	1	e0b7c81f5433a68a	ad5fa13cb92b46a6
-matrix-sas	ReleaseFast	macs	1	0	e0b7c81f5433a68a	411c1585a2183f21
-matrix-backup	ReleaseFast	recovery	1	0	e8dbc02f4691b5f2	57f2db7316c07447
-matrix-backup	ReleaseFast	storage	1	0	e8dbc02f4691b5f2	d1751baebd8273c5
-matrix-backup	ReleaseFast	passphrase	1	0	e8dbc02f4691b5f2	d1751baebd8273c5
-matrix-backup	ReleaseFast	backup	1	3	e8dbc02f4691b5f2	d1751baebd8273c5
+matrix-sas	ReleaseFast	exchange	1	1	f28298acad76005c	ad5fa13cb92b46a6
+matrix-sas	ReleaseFast	macs	1	0	f28298acad76005c	411c1585a2183f21
+matrix-backup	ReleaseFast	recovery	1	0	e4e239ca83262493	57f2db7316c07447
+matrix-backup	ReleaseFast	storage	1	0	e4e239ca83262493	d1751baebd8273c5
+matrix-backup	ReleaseFast	passphrase	1	0	e4e239ca83262493	d1751baebd8273c5
+matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5
 # portable: equal except std's software AES in the untainted control and the no-valgrind trap, as in the rows of megolm and olm.
-matrix-backup	ReleaseFast	backup	1	3	e8dbc02f4691b5f2	d1751baebd8273c5	cpu=x86_64 control=3 trap=36
+matrix-backup	ReleaseFast	backup	1	3	e4e239ca83262493	d1751baebd8273c5	cpu=x86_64 control=3 trap=36

@@ -13,6 +13,9 @@
 //!     key, entity or signature bit does not.
 //!   - `matrix-json-ids`: arbitrary text never traps, and the parts of an
 //!     accepted identifier join to it again.
+//!   - `matrix-json-uri`: arbitrary text never traps as a `matrix:` URI or a
+//!     `matrix.to` link, and an accepted one is written and read back as the
+//!     same parts; a link built from awkward identifiers reads back as itself.
 
 const std = @import("std");
 const testing = std.testing;
@@ -20,6 +23,7 @@ const testkit = @import("testkit");
 const canonical = @import("canonical.zig");
 const signing = @import("signing.zig");
 const ids = @import("ids.zig");
+const uri = @import("uri.zig");
 
 const driver = testkit.fuzz.driver;
 const Allocator = std.mem.Allocator;
@@ -362,14 +366,152 @@ fn checkIds(text: []const u8) !void {
     } else |_| {}
     if (ids.RoomId.parse(text)) |_| driver.hit("room") else |_| {}
     if (ids.EventId.parse(text)) |_| driver.hit("event") else |_| {}
-    if (ids.MxcUri.parse(text)) |uri| {
+    if (ids.MxcUri.parse(text)) |mxc| {
         driver.hit("mxc");
-        try testing.expectEqualStrings(text, try std.mem.print(&join, "{f}", .{uri}));
+        try testing.expectEqualStrings(text, try std.mem.print(&join, "{f}", .{mxc}));
     } else |_| {}
     if (ids.KeyId.parse(text)) |id| {
         try testing.expectEqualStrings(text, try std.mem.print(&join, "{f}", .{id}));
     } else |_| {}
     if (ids.isNamespacedId(text)) try testing.expect(ids.isOpaqueId(text));
+}
+
+// ── links ────────────────────────────────────────────────────────────────────
+
+fn fuzzUri(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    if (src.value(bool)) {
+        // Text near the grammar: pieces of both forms.
+        const pieces = [_][]const u8{ "matrix:", "https://matrix.to/#/", "u/", "r/", "roomid/", "e/", "user/", "/", "@", "!", "#", "$", ":", "a", "b.org", "?", "&", "via=", "action=", "join", "chat", "%", "%2", "%4", "%40", "%2F", "%00", "%FF", "[::1]", "//", " ", "é", "\x00" };
+        const valid = [_][]const u8{
+            "matrix:r/somewhere:example.org",
+            "matrix:roomid/r:a.org?via=elsewhere.ca&via=b.org:8448",
+            "matrix:roomid/r:a.org/e/ev:b.org?via=x.org&action=join",
+            "matrix://auth/u/alice:example.org/?action=chat#f",
+            "matrix:user/a%C3%A9:b",
+            "https://matrix.to/#/%23somewhere:example.org",
+            "https://matrix.to/#/!r:a.org/$ev:b.org?via=x.org",
+            "https://matrix.to/#/%21r%3Aa.org/%24ev/",
+            "https://matrix.to/#/@alice:example.org",
+        };
+        var text: std.ArrayList(u8) = .empty;
+        if (src.index(4) != 0) { // a valid link with a few edits, or pieces alone
+            try text.appendSlice(a, valid[src.index(valid.len)]);
+            for (0..src.index(3)) |_| {
+                const at = src.index(text.items.len + 1);
+                switch (src.index(3)) {
+                    0 => try text.insertSlice(a, at, pieces[src.index(pieces.len)]),
+                    1 => if (at < text.items.len) {
+                        _ = text.orderedRemove(at);
+                    },
+                    else => if (at < text.items.len) {
+                        text.items[at] = pieces[src.index(pieces.len)][0];
+                    },
+                }
+            }
+        } else for (0..src.index(12)) |_| try text.appendSlice(a, pieces[src.index(pieces.len)]);
+        if (src.index(8) == 0) { // or raw bytes
+            var buf: [64]u8 = undefined;
+            const n = src.slice(&buf);
+            try text.appendSlice(a, buf[0..n]);
+        }
+        try checkLinkText(a, text.items);
+        return;
+    }
+    // A link of awkward identifiers.
+    const awkward = [_][]const u8{ "a", "b", "Z", " ", "/", "%", "%41", "#", "?", "&", "=", "+", "\\", "\"", "<", ">", "`", "{", "}", "[", "]", "|", "~", "!", "$", "@", "\x01", "\x7f", "é", "日", "\u{1f600}" };
+    const servers = [_][]const u8{ "a.org", "x-y.example:8448", "[::1]", "[1234:5678::abcd]:5678", "1.2.3.4", "a:00080" };
+    var text: [3]std.ArrayList(u8) = .{ .empty, .empty, .empty };
+    for (&text, "!$@") |*t, sigil| {
+        try t.append(a, sigil);
+        for (0..src.index(6)) |_| try t.appendSlice(a, awkward[src.index(awkward.len)]);
+        try t.append(a, ':');
+        try t.appendSlice(a, servers[src.index(servers.len)]);
+    }
+    const room: uri.Room = switch (src.index(2)) {
+        0 => .{ .id = try ids.RoomId.parse(text[0].items) },
+        else => blk: {
+            text[0].items[0] = '#';
+            break :blk .{ .alias = try ids.RoomAlias.parse(text[0].items) };
+        },
+    };
+    const entity: uri.Entity = switch (src.index(4)) {
+        0 => .{ .user = try ids.UserId.parse(text[2].items) },
+        1 => switch (room) {
+            .id => |id| .{ .room = id },
+            .alias => |id| .{ .alias = id },
+        },
+        else => .{ .event = .{ .room = room, .event = try ids.EventId.parse(text[1].items) } },
+    };
+    const via = try a.alloc(ids.ServerName, src.index(3));
+    for (via) |*v| v.* = try ids.ServerName.parse(servers[src.index(servers.len)]);
+    var link: uri.Link = .{ .entity = entity, .via = via };
+    var other: [8]u8 = undefined;
+    link.action = switch (src.index(4)) {
+        0 => .join,
+        1 => .chat,
+        2 => blk: {
+            for (&other) |*c| c.* = awkward[src.index(awkward.len)][0];
+            break :blk .{ .other = &other };
+        },
+        else => null,
+    };
+    var w: std.Io.Writer.Allocating = .init(a);
+    try uri.writeUri(&w.writer, link);
+    const back = try uri.parseUri(a, w.written());
+    try testing.expectEqualStrings(try describeLink(a, link), try describeLink(a, back));
+    driver.hit("built-uri");
+    if (link.action == null) {
+        var wt: std.Io.Writer.Allocating = .init(a);
+        try uri.writeMatrixTo(&wt.writer, link);
+        const back_to = try uri.parseMatrixTo(a, wt.written());
+        try testing.expectEqualStrings(try describeLink(a, link), try describeLink(a, back_to));
+        driver.hit("built-to");
+    }
+}
+
+fn describeLink(a: Allocator, link: uri.Link) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    switch (link.entity) {
+        .user => |id| try w.print("u {s}", .{id.raw}),
+        .room => |id| try w.print("r {s}", .{id.raw}),
+        .alias => |id| try w.print("a {s}", .{id.raw}),
+        .event => |ev| try w.print("e {s} {s}", .{ switch (ev.room) {
+            .id => |id| id.raw,
+            .alias => |id| id.raw,
+        }, ev.event.raw }),
+    }
+    for (link.via) |s| try w.print(" via {s}", .{s.raw});
+    if (link.action) |act| switch (act) {
+        .other => |text| try w.print(" action {s}", .{text}),
+        else => try w.print(" action {s}", .{@tagName(act)}),
+    };
+    return out.written();
+}
+
+/// Never traps; an accepted link is written and read back as the same parts, and a second
+/// writing gives the same text.
+fn checkLinkText(a: Allocator, text: []const u8) !void {
+    if (uri.parseUri(a, text)) |link| {
+        driver.hit("uri");
+        var w: std.Io.Writer.Allocating = .init(a);
+        try uri.writeUri(&w.writer, link);
+        const back = try uri.parseUri(a, w.written());
+        try testing.expectEqualStrings(try describeLink(a, link), try describeLink(a, back));
+        var w2: std.Io.Writer.Allocating = .init(a);
+        try uri.writeUri(&w2.writer, back);
+        try testing.expectEqualStrings(w.written(), w2.written());
+    } else |_| {}
+    if (uri.parseMatrixTo(a, text)) |link| {
+        driver.hit("to");
+        var w: std.Io.Writer.Allocating = .init(a);
+        try uri.writeMatrixTo(&w.writer, link);
+        const back = try uri.parseMatrixTo(a, w.written());
+        try testing.expectEqualStrings(try describeLink(a, link), try describeLink(a, back));
+    } else |_| {}
 }
 
 // ── entry points ─────────────────────────────────────────────────────────────
@@ -379,13 +521,19 @@ const harnesses = .{
     .{ fuzzDamaged, "matrix-json-damaged" },
     .{ fuzzSigned, "matrix-json-signed" },
     .{ fuzzIds, "matrix-json-ids" },
+    .{ fuzzUri, "matrix-json-uri" },
 };
 
 test "fuzz driver: MATRIX_JSON_FUZZ" {
+    // Not `try driver.run(…)` in the loop: a harness `_ONLY` leaves out would end the test.
+    var ran = false;
     inline for (harnesses) |h| {
         // Two signatures and three verifications a run.
-        try driver.run(h[0], .{ .prefix = "MATRIX_JSON_FUZZ", .name = h[1], .scale = if (h[0] == fuzzSigned) 10 else 1 });
+        if (driver.run(h[0], .{ .prefix = "MATRIX_JSON_FUZZ", .name = h[1], .scale = if (h[0] == fuzzSigned) 10 else 1 })) {
+            ran = true;
+        } else |err| if (err != error.SkipZigTest) return err;
     }
+    if (!ran) return error.SkipZigTest;
 }
 
 test "fuzz harnesses: the first seeds pass in the suite" {
@@ -406,6 +554,8 @@ const corpus = [_][]const u8{
     testkit.fuzz.seed("@john.doe:example.com:8448"),
     testkit.fuzz.seed("$a:[::1]:1"),
     testkit.fuzz.seed("mxc://example.org/SEsfnsuifSDFSSEF"),
+    testkit.fuzz.seed("matrix:roomid/r:a.org/e/ev?via=x.org&action=join"),
+    testkit.fuzz.seed("https://matrix.to/#/%21r%3Aa.org/%24ev?via=x.org"),
 };
 
 test "fuzz: raw text as JSON and as identifiers" {
@@ -417,6 +567,7 @@ test "fuzz: raw text as JSON and as identifiers" {
             defer arena.deinit();
             try checkText(arena.allocator(), text);
             try checkIds(text);
+            try checkLinkText(arena.allocator(), text);
         }
     };
     try testing.fuzz({}, Run.one, .{ .corpus = &corpus });

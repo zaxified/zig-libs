@@ -7,6 +7,11 @@
 // (tab-separated). One op = all 64 flows. See bench.zig for what each
 // workload does and how the count is formed.
 //
+// A second workload, `live_dump`, is the live-kernel row (tools/livedump.zig,
+// run by `bench-conntrack live N` inside `unshare -rn`): it dials the kernel in
+// the namespace it was started in, dumps the whole table with ti-mo's
+// `Conn.Dump` and counts what it got. DIR is not used.
+//
 // Timing matches the Zig side: double the batch until it takes over 100 ms,
 // then keep the best of five.
 package main
@@ -166,6 +171,27 @@ func main() {
 					t += decode(m)
 					d = d[(n+3)&^3:]
 				}
+			}
+			return t
+		}
+	case "live_dump":
+		// The kernel's table, as it stands: the Zig side inserted the flows
+		// before starting this program. One op = one whole dump, decoded.
+		c, err := conntrack.Dial(nil)
+		if err != nil {
+			die(err)
+		}
+		defer c.Close()
+		f = func() uint64 {
+			flows, err := c.Dump(nil)
+			if err != nil {
+				die(err)
+			}
+			// What livedump.zig adds up: the flow count, then per flow the
+			// original ports and the mark.
+			t := uint64(len(flows))
+			for i := range flows {
+				t += uint64(flows[i].TupleOrig.Proto.SourcePort) + uint64(flows[i].TupleOrig.Proto.DestinationPort) + uint64(flows[i].Mark)
 			}
 			return t
 		}

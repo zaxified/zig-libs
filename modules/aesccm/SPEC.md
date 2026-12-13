@@ -92,5 +92,4 @@ zeroed, additional data / nonce changes rejected, the boundary errors. `scripts/
 
 ## Backlog / deferred
 
-- **OSCORE on this module.** `oscore` uses std's `Aes128Ccm8` (13-byte nonce) today; switching it to
-  `Aes128Ccm8Nonce13` is a one-line change once a consumer wants a single CCM core.
+None open.

@@ -19,6 +19,7 @@ const Family = wire.Family;
 const Flow = wire.Flow;
 const Tuple = wire.Tuple;
 const DecodeError = wire.DecodeError;
+const BuildError = wire.BuildError;
 const CTA = wire.CTA;
 
 // ── message types ───────────────────────────────────────────────────────────
@@ -58,6 +59,19 @@ pub const CTA_EXPECT = struct {
     pub const CLASS: u16 = 9;
     pub const NAT: u16 = 10;
     pub const FN: u16 = 11;
+};
+
+/// `enum ctattr_expect_nat` — inside `CTA_EXPECT_NAT`.
+pub const CTA_EXPECT_NAT = struct {
+    pub const DIR: u16 = 1;
+    pub const TUPLE: u16 = 2;
+};
+
+/// `NF_CT_EXPECT_*` — bits of `CTA_EXPECT_FLAGS`.
+pub const NF_CT_EXPECT = struct {
+    pub const PERMANENT: u32 = 1;
+    pub const INACTIVE: u32 = 2;
+    pub const USERSPACE: u32 = 4;
 };
 
 /// `enum ctattr_stats_cpu` — attributes of one CPU's counters.
@@ -380,6 +394,15 @@ pub const Expect = struct {
     /// in the kernel: `fn_name` keeps its first 15 characters and this is set
     /// when the name was longer.
     fn_truncated: bool = false,
+    /// `CTA_EXPECT_NAT`, when the kernel sends one.
+    nat: ?ExpectNat = null,
+};
+
+/// The NAT half of an expectation: `CTA_EXPECT_NAT_DIR` (a big-endian `u32`,
+/// the direction) and `CTA_EXPECT_NAT_TUPLE`.
+pub const ExpectNat = struct {
+    dir: u32 = 0,
+    tuple: Tuple = .{},
 };
 
 /// Decode one `IPCTNL_MSG_EXP_NEW` message payload (dump record or event).
@@ -403,6 +426,16 @@ pub fn decodeExpect(payload: []const u8) DecodeError!Expect {
             out.fn_name = p.name;
             out.fn_truncated = p.cut;
         },
+        CTA_EXPECT.NAT => {
+            var nat: ExpectNat = .{};
+            var ni = a.nested();
+            while (try ni.next()) |na| switch (na.type) {
+                CTA_EXPECT_NAT.DIR => nat.dir = try na.asBe32(),
+                CTA_EXPECT_NAT.TUPLE => nat.tuple = try wire.decodeTuple(na.data),
+                else => {},
+            };
+            out.nat = nat;
+        },
         else => {},
     };
     return out;
@@ -412,6 +445,155 @@ pub fn decodeExpect(payload: []const u8) DecodeError!Expect {
 /// family only.
 pub fn buildExpectDump(seq: u32, family: Family) [codec.header_len + wire.nfgenmsg_len]u8 {
     var req = bareRequest(msg_exp_get, codec.NLM_F_REQUEST | codec.NLM_F_DUMP, seq);
+    req[codec.header_len] = @backingInt(family);
+    return req;
+}
+
+/// What `buildExpectNew` puts on the wire. `master`, `tuple` and `mask` are
+/// mandatory in the kernel (`ctnetlink_new_expect` answers `EINVAL` without
+/// any of them); the rest maps 1:1 onto the `CTA_EXPECT_*` attribute of the
+/// same name and is omitted when null.
+pub const ExpectSpec = struct {
+    /// The flow that spawns the expectation; the kernel looks it up
+    /// (`ENOENT` → `error.NotFound` when it does not exist) and the new
+    /// expectation takes its zone from it.
+    master: Tuple,
+    /// The connection being waited for.
+    tuple: Tuple,
+    /// Which bits of `tuple` must match: all-ones where the field has to be
+    /// equal, 0 where anything goes (a data channel's source port).
+    mask: Tuple,
+    /// Seconds until it expires. Without it the kernel takes the helper's
+    /// policy timeout.
+    timeout: ?u32 = null,
+    /// The helper the expectation belongs to: 1..15 bytes, no NUL (the kernel
+    /// bound is `NF_CT_HELPER_NAME_LEN - 1`). The kernel looks the name up
+    /// and may *load a module* for it (`nfct-helper-<name>`); an unknown one
+    /// is `error.NotSupported`. A master with no helper cannot have
+    /// expectations at all (`error.NotSupported` too).
+    helper: ?[]const u8 = null,
+    zone: ?u16 = null,
+    /// Expectation class inside the helper's policy.
+    class: ?u32 = null,
+    /// `NF_CT_EXPECT.*` bits.
+    flags: ?u32 = null,
+    /// Name of a registered expectation callback (`CTA_EXPECT_FN`), 1.. bytes
+    /// without a NUL; the kernel refuses a name nobody registered.
+    fn_name: ?[]const u8 = null,
+    nat: ?ExpectNat = null,
+};
+
+/// What `buildExpectDelete` needs: the tuple of the expectation, optionally
+/// its id (a compare-and-delete: the kernel answers `ENOENT` when the found
+/// expectation has another id) and its zone.
+pub const ExpectKey = struct {
+    tuple: Tuple,
+    id: ?u32 = null,
+    zone: ?u16 = null,
+};
+
+/// The family guards every expectation builder shares. The kernel parses the
+/// address attributes of a tuple by the *header's* family and checks, as far
+/// as it checks at all, only a minimum length — so a v6 tuple under an
+/// `AF_INET` header, or an `AF_UNSPEC` one, must be refused here, and so must
+/// an ICMP protocol number on the wrong family (the kernel tracks
+/// `IPPROTO_ICMP` over IPv4 and `IPPROTO_ICMPV6` over IPv6 only).
+fn checkExpectTuple(family: Family, t: Tuple) BuildError!void {
+    if (family != .ipv4 and family != .ipv6) return error.AddressFamilyMismatch;
+    if (!t.isComplete()) return error.IncompleteTuple;
+    if (Family.of(t.src.?) != family or Family.of(t.dst.?) != family) return error.AddressFamilyMismatch;
+    const proto = t.proto.?;
+    if (proto == wire.IPPROTO.ICMP and family != .ipv4) return error.AddressFamilyMismatch;
+    if (proto == wire.IPPROTO.ICMPV6 and family != .ipv6) return error.AddressFamilyMismatch;
+    // The kernel parses a tuple by its protocol and answers EINVAL when the
+    // protocol's fields are not all there (measured: TCP, UDP, GRE without a
+    // port, ICMP without id, type or code; the other port protocols share the
+    // kernel's one port parser). Protocols it has no parser for carry none.
+    switch (proto) {
+        wire.IPPROTO.TCP, wire.IPPROTO.UDP, wire.IPPROTO.UDPLITE, wire.IPPROTO.SCTP, wire.IPPROTO.DCCP, ipproto_gre => if (t.src_port == null or t.dst_port == null) return error.IncompleteTuple,
+        wire.IPPROTO.ICMP, wire.IPPROTO.ICMPV6 => if (t.icmp_id == null or t.icmp_type == null or t.icmp_code == null) return error.IncompleteTuple,
+        else => {},
+    }
+}
+
+const ipproto_gre: u8 = 47;
+
+fn checkName(name: []const u8, max: usize) BuildError!void {
+    if (name.len == 0 or name.len > max) return error.InvalidName;
+    if (std.mem.findScalar(u8, name, 0) != null) return error.InvalidName;
+}
+
+/// `CTA_EXPECT_HELP_NAME` and `CTA_EXPECT_FN` are `NLA_NUL_STRING`: the kernel
+/// refuses (`EINVAL`) an attribute with no NUL in it. ti-mo/conntrack leaves
+/// the NUL out and so cannot create an expectation with a helper name;
+/// florianl/go-conntrack and libnetfilter_conntrack send it.
+fn appendStrz(gpa: std.mem.Allocator, list: *std.ArrayList(u8), attr_type: u16, s: []const u8) BuildError!void {
+    const z = try gpa.alloc(u8, s.len + 1);
+    defer gpa.free(z);
+    @memcpy(z[0..s.len], s);
+    z[s.len] = 0;
+    try codec.appendAttr(gpa, list, attr_type, z);
+}
+
+/// `IPCTNL_MSG_EXP_NEW` with `NLM_F_CREATE|NLM_F_EXCL` (what ti-mo and
+/// florianl send): create an expectation, `error.Exists` when the kernel has
+/// it. Attribute order is ti-mo's: master, tuple, mask, timeout, helper, zone,
+/// class, flags, function, NAT.
+pub fn buildExpectNew(gpa: std.mem.Allocator, seq: u32, family: Family, spec: ExpectSpec) BuildError![]u8 {
+    try checkExpectTuple(family, spec.master);
+    try checkExpectTuple(family, spec.tuple);
+    try checkExpectTuple(family, spec.mask);
+    if (spec.nat) |n| try checkExpectTuple(family, n.tuple);
+    if (spec.helper) |h| try checkName(h, 15);
+    if (spec.fn_name) |f| try checkName(f, std.math.maxInt(u16) - 8);
+
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, msg_exp_new, codec.NLM_F_REQUEST |
+        codec.NLM_F_ACK | codec.NLM_F_EXCL | codec.NLM_F_CREATE, seq, 0);
+    try wire.appendNfgenmsg(gpa, &list, family, 0);
+    try wire.appendTuple(gpa, &list, CTA_EXPECT.MASTER, spec.master);
+    try wire.appendTuple(gpa, &list, CTA_EXPECT.TUPLE, spec.tuple);
+    try wire.appendTuple(gpa, &list, CTA_EXPECT.MASK, spec.mask);
+    if (spec.timeout) |t| try codec.appendAttrBe32(gpa, &list, CTA_EXPECT.TIMEOUT, t);
+    if (spec.helper) |h| try appendStrz(gpa, &list, CTA_EXPECT.HELP_NAME, h);
+    if (spec.zone) |z| try codec.appendAttrBe16(gpa, &list, CTA_EXPECT.ZONE, z);
+    if (spec.class) |c| try codec.appendAttrBe32(gpa, &list, CTA_EXPECT.CLASS, c);
+    if (spec.flags) |f| try codec.appendAttrBe32(gpa, &list, CTA_EXPECT.FLAGS, f);
+    if (spec.fn_name) |f| try appendStrz(gpa, &list, CTA_EXPECT.FN, f);
+    if (spec.nat) |n| {
+        const off = try codec.nestBegin(gpa, &list, codec.NLA_F_NESTED | CTA_EXPECT.NAT);
+        try codec.appendAttrBe32(gpa, &list, CTA_EXPECT_NAT.DIR, n.dir);
+        try wire.appendTuple(gpa, &list, CTA_EXPECT_NAT.TUPLE, n.tuple);
+        try codec.nestEnd(&list, off);
+    }
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
+/// `IPCTNL_MSG_EXP_DELETE` for one expectation. **A delete with neither a
+/// tuple nor a helper name flushes the whole expectation table** (the
+/// kernel's `ctnetlink_del_expect`), so a tuple is mandatory here and
+/// flushing is `buildExpectFlush`.
+pub fn buildExpectDelete(gpa: std.mem.Allocator, seq: u32, family: Family, key: ExpectKey) BuildError![]u8 {
+    try checkExpectTuple(family, key.tuple);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, msg_exp_delete, codec.NLM_F_REQUEST | codec.NLM_F_ACK, seq, 0);
+    try wire.appendNfgenmsg(gpa, &list, family, 0);
+    try wire.appendTuple(gpa, &list, CTA_EXPECT.TUPLE, key.tuple);
+    if (key.id) |id| try codec.appendAttrBe32(gpa, &list, CTA_EXPECT.ID, id);
+    if (key.zone) |z| try codec.appendAttrBe16(gpa, &list, CTA_EXPECT.ZONE, z);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
+/// `IPCTNL_MSG_EXP_DELETE` with no attribute: the kernel drops **every**
+/// expectation of the namespace (`conntrack -F expect`). A separate name for
+/// the reason `wire.buildFlushRequest` has one. The header family does not
+/// scope it in the kernel, but is sent as given.
+pub fn buildExpectFlush(seq: u32, family: Family) [codec.header_len + wire.nfgenmsg_len]u8 {
+    var req = bareRequest(msg_exp_delete, codec.NLM_F_REQUEST | codec.NLM_F_ACK, seq);
     req[codec.header_len] = @backingInt(family);
     return req;
 }
@@ -744,4 +926,256 @@ test "decodeExpect: fn_truncated says whether the expectation function name was 
         try testing.expectEqual(@as(bool, c[1]), e.fn_truncated);
         try testing.expectEqual(@as(usize, c[2]), e.fn_name.?.slice().len);
     }
+}
+
+// Frames sent by foreign libraries, captured with `strace -x` inside
+// `unshare -rn` (kernel 7.0, x86_64) and rewritten with `nlmsg_seq` and
+// `nlmsg_pid` 0 and `res_id` 0. ti-mo/conntrack v0.6.0 `CreateExpect`
+// (MIT) and florianl/go-conntrack v0.7.0 `Create`/`Delete` on
+// `Expected` (MIT) were driven with the values the tests use below.
+const timo_new_no_helper = "\xb8\x00\x00\x00\x00\x02\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x34\x00\x01\x80" ++ "\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08\x1c\x00\x02\x80" ++ "\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\xa4\x10\x00\x00\x06\x00\x03\x00\x00\x15\x00\x00" ++ "\x34\x00\x02\x80\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08" ++ "\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00" ++ "\x75\x30\x00\x00\x34\x00\x03\x80\x14\x00\x01\x80\x08\x00\x01\x00\xff\xff\xff\xff\x08\x00\x02\x00" ++ "\xff\xff\xff\xff\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00" ++ "\x06\x00\x03\x00\xff\xff\x00\x00\x08\x00\x04\x00\x00\x00\x01\x2c";
+const timo_new_helper_ftp = "\xc0\x00\x00\x00\x00\x02\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x34\x00\x01\x80" ++ "\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08\x1c\x00\x02\x80" ++ "\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\xa4\x10\x00\x00\x06\x00\x03\x00\x00\x15\x00\x00" ++ "\x34\x00\x02\x80\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08" ++ "\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00" ++ "\x75\x30\x00\x00\x34\x00\x03\x80\x14\x00\x01\x80\x08\x00\x01\x00\xff\xff\xff\xff\x08\x00\x02\x00" ++ "\xff\xff\xff\xff\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00" ++ "\x06\x00\x03\x00\xff\xff\x00\x00\x08\x00\x04\x00\x00\x00\x01\x2c\x07\x00\x06\x00\x66\x74\x70\x00";
+const florianl_new_full = "\x28\x01\x00\x00\x00\x02\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x34\x00\x01\x80" ++ "\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08\x1c\x00\x02\x80" ++ "\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\xa4\x10\x00\x00\x06\x00\x03\x00\x00\x15\x00\x00" ++ "\x34\x00\x03\x80\x14\x00\x01\x80\x08\x00\x01\x00\xff\xff\xff\xff\x08\x00\x02\x00\xff\xff\xff\xff" ++ "\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00" ++ "\xff\xff\x00\x00\x34\x00\x02\x80\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00" ++ "\x05\x06\x07\x08\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00" ++ "\x06\x00\x03\x00\x75\x30\x00\x00\x08\x00\x08\x00\x00\x00\x00\x04\x08\x00\x09\x00\x00\x00\x00\x02" ++ "\x08\x00\x04\x00\x00\x00\x01\x2c\x06\x00\x07\x00\x00\x07\x00\x00\x0b\x00\x06\x00\x7a\x7a\x6c\x69" ++ "\x76\x65\x00\x00\x09\x00\x0b\x00\x7a\x7a\x66\x6e\x00\x00\x00\x00\x40\x00\x0a\x80\x08\x00\x01\x00" ++ "\x00\x00\x00\x01\x34\x00\x02\x80\x14\x00\x01\x80\x08\x00\x01\x00\x09\x09\x09\x09\x08\x00\x02\x00" ++ "\x05\x06\x07\x08\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x04\xd2\x00\x00" ++ "\x06\x00\x03\x00\x75\x30\x00\x00";
+const florianl_delete = "\x58\x00\x00\x00\x02\x02\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x34\x00\x02\x80" ++ "\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08\x1c\x00\x02\x80" ++ "\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00\x75\x30\x00\x00" ++ "\x08\x00\x05\x00\x01\x02\x03\x04\x06\x00\x07\x00\x00\x07\x00\x00";
+const florianl_flush = "\x14\x00\x00\x00\x02\x02\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00";
+
+fn tcpTuple(src: [4]u8, dst: [4]u8, sp: u16, dp: u16) Tuple {
+    return .{ .src = .{ .v4 = src }, .dst = .{ .v4 = dst }, .proto = wire.IPPROTO.TCP, .src_port = sp, .dst_port = dp };
+}
+
+const test_master = tcpTuple(.{ 1, 2, 3, 4 }, .{ 5, 6, 7, 8 }, 42000, 21);
+const test_tuple = tcpTuple(.{ 1, 2, 3, 4 }, .{ 5, 6, 7, 8 }, 0, 30000);
+const test_mask = tcpTuple(.{ 255, 255, 255, 255 }, .{ 255, 255, 255, 255 }, 0, 65535);
+
+test "buildExpectNew: byte-identical to ti-mo's frame (no helper name)" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest; // the frames are little-endian captures
+    const got = try buildExpectNew(testing.allocator, 0, .ipv4, .{
+        .master = test_master,
+        .tuple = test_tuple,
+        .mask = test_mask,
+        .timeout = 300,
+    });
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, timo_new_no_helper, got);
+}
+
+test "buildExpectNew: the helper name carries its NUL (ti-mo's frame differs in exactly that)" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    const got = try buildExpectNew(testing.allocator, 0, .ipv4, .{
+        .master = test_master,
+        .tuple = test_tuple,
+        .mask = test_mask,
+        .timeout = 300,
+        .helper = "ftp",
+    });
+    defer testing.allocator.free(got);
+    // ti-mo sends nla_len = 7 ("ftp" with no NUL); the kernel's policy for
+    // CTA_EXPECT_HELP_NAME (NLA_NUL_STRING) answers that with EINVAL (measured
+    // live, see the live test). Ours is 8, the pad byte already being zero.
+    var want: [timo_new_helper_ftp.len]u8 = timo_new_helper_ftp.*;
+    const name_attr = want.len - 8;
+    try testing.expectEqual(@as(u8, 7), want[name_attr]);
+    want[name_attr] = 8;
+    try testing.expectEqualSlices(u8, &want, got);
+}
+
+/// The attributes of a frame's payload as (raw type, data), sorted by type:
+/// the attribute order is a sender's choice, the set is not.
+fn attrSet(gpa: std.mem.Allocator, frame: []const u8) ![]codec.Attr {
+    var list: std.ArrayList(codec.Attr) = .empty;
+    errdefer list.deinit(gpa);
+    var it: codec.AttrIterator = .{ .buf = frame[codec.header_len + wire.nfgenmsg_len ..] };
+    while (try it.next()) |a| try list.append(gpa, a);
+    std.mem.sort(codec.Attr, list.items, {}, struct {
+        fn lt(_: void, a: codec.Attr, b: codec.Attr) bool {
+            return a.type < b.type;
+        }
+    }.lt);
+    return list.toOwnedSlice(gpa);
+}
+
+fn expectSameAttrs(want_frame: []const u8, got_frame: []const u8) !void {
+    const gpa = testing.allocator;
+    const w = try attrSet(gpa, want_frame);
+    defer gpa.free(w);
+    const g = try attrSet(gpa, got_frame);
+    defer gpa.free(g);
+    try testing.expectEqual(w.len, g.len);
+    for (w, g) |a, b| {
+        try testing.expectEqual(a.raw_type, b.raw_type);
+        try testing.expectEqualSlices(u8, a.data, b.data);
+    }
+}
+
+const full_spec: ExpectSpec = .{
+    .master = test_master,
+    .tuple = test_tuple,
+    .mask = test_mask,
+    .timeout = 300,
+    .helper = "zzlive",
+    .zone = 7,
+    .class = 2,
+    .flags = NF_CT_EXPECT.USERSPACE,
+    .fn_name = "zzfn",
+    .nat = .{ .dir = 1, .tuple = tcpTuple(.{ 9, 9, 9, 9 }, .{ 5, 6, 7, 8 }, 1234, 30000) },
+};
+
+test "buildExpectNew: every attribute equals florianl/go-conntrack's, NAT nest included" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    const got = try buildExpectNew(testing.allocator, 0, .ipv4, full_spec);
+    defer testing.allocator.free(got);
+    try expectSameAttrs(florianl_new_full, got);
+    // Header fields: type, flags (REQUEST|ACK|EXCL|CREATE).
+    try testing.expectEqualSlices(u8, florianl_new_full[4..8], got[4..8]);
+}
+
+test "decodeExpect reads florianl's frame: NAT, helper, function, class, flags, zone" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    const e = try decodeExpect(florianl_new_full[codec.header_len..]);
+    try testing.expectEqual(Family.ipv4, e.family);
+    try testing.expectEqual(@as(?u32, 300), e.timeout);
+    try testing.expectEqualStrings("zzlive", e.helper.?.slice());
+    try testing.expectEqualStrings("zzfn", e.fn_name.?.slice());
+    try testing.expectEqual(@as(?u16, 7), e.zone);
+    try testing.expectEqual(@as(?u32, 2), e.class);
+    try testing.expectEqual(@as(?u32, 4), e.flags);
+    try testing.expectEqual(@as(u32, 1), e.nat.?.dir);
+    try testing.expect(e.nat.?.tuple.src.?.eql(.{ .v4 = .{ 9, 9, 9, 9 } }));
+    try testing.expectEqual(@as(?u16, 1234), e.nat.?.tuple.src_port);
+    try testing.expectEqual(@as(?u16, 30000), e.nat.?.tuple.dst_port);
+    try testing.expectEqual(@as(?u16, 21), e.master.dst_port);
+    try testing.expectEqual(@as(?u16, 65535), e.mask.dst_port);
+}
+
+test "buildExpectDelete and buildExpectFlush: byte-identical to florianl/go-conntrack's frames" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    const del = try buildExpectDelete(testing.allocator, 0, .ipv4, .{ .tuple = test_tuple, .id = 0x01020304, .zone = 7 });
+    defer testing.allocator.free(del);
+    try testing.expectEqualSlices(u8, florianl_delete, del);
+    const flush = buildExpectFlush(0, .ipv4);
+    try testing.expectEqualSlices(u8, florianl_flush, &flush);
+}
+
+test "buildExpectNew and buildExpectDelete refuse what the kernel would take silently" {
+    const gpa = testing.allocator;
+    const v6: Tuple = .{
+        .src = .{ .v6 = @splat(1) },
+        .dst = .{ .v6 = @splat(2) },
+        .proto = wire.IPPROTO.TCP,
+        .src_port = 1,
+        .dst_port = 2,
+    };
+    const icmp4: Tuple = .{ .src = .{ .v4 = @splat(1) }, .dst = .{ .v4 = @splat(2) }, .proto = wire.IPPROTO.ICMP, .icmp_id = 1, .icmp_type = 8, .icmp_code = 0 };
+    const icmp6: Tuple = .{ .src = .{ .v6 = @splat(1) }, .dst = .{ .v6 = @splat(2) }, .proto = wire.IPPROTO.ICMPV6, .icmp_id = 1, .icmp_type = 128, .icmp_code = 0 };
+    const mixed: Tuple = .{ .src = .{ .v4 = @splat(1) }, .dst = .{ .v6 = @splat(2) }, .proto = wire.IPPROTO.TCP };
+    var base: ExpectSpec = .{ .master = test_master, .tuple = test_tuple, .mask = test_mask };
+
+    // A v6 tuple under an AF_INET header, and the reverse, in each of the four tuple slots.
+    inline for (.{ "master", "tuple", "mask" }) |slot| {
+        var s = base;
+        @field(s, slot) = v6;
+        try testing.expectError(error.AddressFamilyMismatch, buildExpectNew(gpa, 0, .ipv4, s));
+    }
+    {
+        var s = base;
+        s.nat = .{ .tuple = v6 };
+        try testing.expectError(error.AddressFamilyMismatch, buildExpectNew(gpa, 0, .ipv4, s));
+        s.nat = .{ .tuple = test_tuple };
+        try testing.expectError(error.AddressFamilyMismatch, buildExpectNew(gpa, 0, .ipv6, .{ .master = v6, .tuple = v6, .mask = v6, .nat = s.nat }));
+    }
+    // AF_UNSPEC and unknown families say nothing about the addresses.
+    try testing.expectError(error.AddressFamilyMismatch, buildExpectNew(gpa, 0, .unspec, base));
+    try testing.expectError(error.AddressFamilyMismatch, buildExpectNew(gpa, 0, @fromBackingInt(3), base));
+    try testing.expectError(error.AddressFamilyMismatch, buildExpectDelete(gpa, 0, .unspec, .{ .tuple = test_tuple }));
+    try testing.expectError(error.AddressFamilyMismatch, buildExpectDelete(gpa, 0, .ipv6, .{ .tuple = test_tuple }));
+    // A tuple whose own two addresses disagree.
+    base.tuple = mixed;
+    try testing.expectError(error.AddressFamilyMismatch, buildExpectNew(gpa, 0, .ipv4, base));
+    // The ICMP protocol numbers belong to one family each.
+    try testing.expectError(error.AddressFamilyMismatch, buildExpectDelete(gpa, 0, .ipv6, .{ .tuple = .{ .src = .{ .v6 = @splat(1) }, .dst = .{ .v6 = @splat(2) }, .proto = wire.IPPROTO.ICMP, .icmp_id = 1, .icmp_type = 8, .icmp_code = 0 } }));
+    try testing.expectError(error.AddressFamilyMismatch, buildExpectDelete(gpa, 0, .ipv4, .{ .tuple = .{ .src = .{ .v4 = @splat(1) }, .dst = .{ .v4 = @splat(2) }, .proto = wire.IPPROTO.ICMPV6, .icmp_id = 1, .icmp_type = 128, .icmp_code = 0 } }));
+    const ok4 = try buildExpectDelete(gpa, 0, .ipv4, .{ .tuple = icmp4 });
+    gpa.free(ok4);
+    const ok6 = try buildExpectDelete(gpa, 0, .ipv6, .{ .tuple = icmp6 });
+    gpa.free(ok6);
+    // The protocol's own fields are mandatory: ports for the port protocols
+    // (each of the two, in each slot), id/type/code for ICMP.
+    inline for (.{ wire.IPPROTO.TCP, wire.IPPROTO.UDP, wire.IPPROTO.UDPLITE, wire.IPPROTO.SCTP, wire.IPPROTO.DCCP, ipproto_gre }) |proto| {
+        var t = test_tuple;
+        t.proto = proto;
+        gpa.free(try buildExpectDelete(gpa, 0, .ipv4, .{ .tuple = t }));
+        t.src_port = null;
+        try testing.expectError(error.IncompleteTuple, buildExpectDelete(gpa, 0, .ipv4, .{ .tuple = t }));
+        t.src_port = 0;
+        t.dst_port = null;
+        try testing.expectError(error.IncompleteTuple, buildExpectDelete(gpa, 0, .ipv4, .{ .tuple = t }));
+    }
+    inline for (.{ "icmp_id", "icmp_type", "icmp_code" }) |field| {
+        var t = icmp4;
+        @field(t, field) = null;
+        try testing.expectError(error.IncompleteTuple, buildExpectDelete(gpa, 0, .ipv4, .{ .tuple = t }));
+    }
+    var no_ports: ExpectSpec = .{ .master = test_master, .tuple = test_tuple, .mask = test_mask };
+    no_ports.mask.dst_port = null;
+    try testing.expectError(error.IncompleteTuple, buildExpectNew(gpa, 0, .ipv4, no_ports));
+    // A protocol the kernel has no tuple parser for carries no fields.
+    var other = test_tuple;
+    other.proto = 99;
+    other.src_port = null;
+    other.dst_port = null;
+    gpa.free(try buildExpectDelete(gpa, 0, .ipv4, .{ .tuple = other }));
+    // An incomplete tuple (no protocol) is not a key.
+    try testing.expectError(error.IncompleteTuple, buildExpectDelete(gpa, 0, .ipv4, .{ .tuple = .{ .src = test_tuple.src, .dst = test_tuple.dst } }));
+}
+
+test "buildExpectNew: helper and function names are bounded and NUL-free" {
+    const gpa = testing.allocator;
+    const base: ExpectSpec = .{ .master = test_master, .tuple = test_tuple, .mask = test_mask };
+    inline for (.{ "", "0123456789abcdef", "a\x00b" }) |bad| {
+        var s = base;
+        s.helper = bad;
+        try testing.expectError(error.InvalidName, buildExpectNew(gpa, 0, .ipv4, s));
+    }
+    var s = base;
+    s.helper = "0123456789abcde"; // 15: the kernel's NF_CT_HELPER_NAME_LEN - 1
+    gpa.free(try buildExpectNew(gpa, 0, .ipv4, s));
+    s.fn_name = "a\x00b";
+    try testing.expectError(error.InvalidName, buildExpectNew(gpa, 0, .ipv4, s));
+    s.fn_name = "";
+    try testing.expectError(error.InvalidName, buildExpectNew(gpa, 0, .ipv4, s));
+    const long = try gpa.alloc(u8, 70000);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    s.helper = null;
+    s.fn_name = long;
+    try testing.expectError(error.InvalidName, buildExpectNew(gpa, 0, .ipv4, s));
+}
+
+test "buildExpectNew and buildExpectDelete: either address of a tuple in the wrong family is refused" {
+    const gpa = testing.allocator;
+    // The kernel parses both addresses by the header's family, so each one is
+    // checked on its own, whichever of the two is the odd one out.
+    const v6_src: Tuple = .{ .src = .{ .v6 = @splat(1) }, .dst = .{ .v4 = @splat(2) }, .proto = wire.IPPROTO.TCP, .src_port = 1, .dst_port = 2 };
+    const v4_src: Tuple = .{ .src = .{ .v4 = @splat(1) }, .dst = .{ .v6 = @splat(2) }, .proto = wire.IPPROTO.TCP, .src_port = 1, .dst_port = 2 };
+    const fams = .{ .{ Family.ipv4, v6_src }, .{ Family.ipv4, v4_src }, .{ Family.ipv6, v6_src }, .{ Family.ipv6, v4_src } };
+    inline for (fams) |c| {
+        try testing.expectError(error.AddressFamilyMismatch, buildExpectDelete(gpa, 0, c[0], .{ .tuple = c[1] }));
+    }
+}
+
+test "buildExpectNew: a name of up to 65527 bytes fits an attribute, one that cannot is InvalidName" {
+    const gpa = testing.allocator;
+    // An attribute is a 4-byte header plus the name and its NUL inside a u16
+    // length, so a name is valid up to 65530 bytes and certainly invalid from
+    // 65531; a 65527-byte one (the module's bound) must build and the first
+    // size past what the length field can carry must be InvalidName, not the
+    // codec's AttrTooLong.
+    const long = try gpa.alloc(u8, 65531);
+    defer gpa.free(long);
+    @memset(long, 'x');
+    var s: ExpectSpec = .{ .master = test_master, .tuple = test_tuple, .mask = test_mask };
+    s.fn_name = long[0..65527];
+    gpa.free(try buildExpectNew(gpa, 0, .ipv4, s));
+    s.fn_name = long[0..65531];
+    try testing.expectError(error.InvalidName, buildExpectNew(gpa, 0, .ipv4, s));
 }

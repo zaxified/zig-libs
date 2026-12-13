@@ -102,6 +102,9 @@ pub const CpuStats = ext.CpuStats;
 pub const GlobalStats = ext.GlobalStats;
 pub const ExpectStats = ext.ExpectStats;
 pub const Expect = ext.Expect;
+pub const ExpectSpec = ext.ExpectSpec;
+pub const ExpectKey = ext.ExpectKey;
+pub const ExpectNat = ext.ExpectNat;
 pub const Name = wire.Name;
 pub const msg_ct_new = wire.msg_ct_new;
 pub const msg_ct_get = wire.msg_ct_get;
@@ -390,10 +393,45 @@ pub const Socket = struct {
     }
 
     /// The expectation table (`conntrack -L expect`): related connections the
-    /// kernel is waiting for. Read-only here; creating or deleting
-    /// expectations is not offered (SPEC "Compared with").
+    /// kernel is waiting for.
     pub fn dumpExpect(self: *Socket, family: Family) DumpError![]Expect {
         return dumpGeneric(Expect, ext.decodeExpect, ext.msg_exp_new, self.nl.gpa, self, .{ .fixed = ext.buildExpectDump(0, family) }, max_dump_flows);
+    }
+
+    /// Create an expectation (`conntrack -I expect`; `IPCTNL_MSG_EXP_NEW`
+    /// with `NLM_F_CREATE|NLM_F_EXCL`). The kernel wants a master flow that
+    /// exists (`error.NotFound` otherwise) **and has a helper**: a master
+    /// without one, or a helper name the kernel does not know, is
+    /// `error.NotSupported`, so on a host without a loaded helper module
+    /// (`nf_conntrack_ftp`, …) this fails. `error.Exists` when the
+    /// expectation is already there. See `ExpectSpec`.
+    pub fn createExpect(self: *Socket, family: Family, spec: ExpectSpec) WriteError!void {
+        const seq = self.nextSeq();
+        const req = try ext.buildExpectNew(self.nl.gpa, seq, family, spec);
+        defer self.nl.gpa.free(req);
+        try self.send(req);
+        return self.awaitAck(seq);
+    }
+
+    /// Delete one expectation by tuple (`conntrack -D expect`);
+    /// `key.id` makes it a compare-and-delete. `error.NotFound` when there
+    /// is none (or the id does not match).
+    pub fn deleteExpect(self: *Socket, family: Family, key: ExpectKey) WriteError!void {
+        const seq = self.nextSeq();
+        const req = try ext.buildExpectDelete(self.nl.gpa, seq, family, key);
+        defer self.nl.gpa.free(req);
+        try self.send(req);
+        return self.awaitAck(seq);
+    }
+
+    /// Drop **every** expectation of the namespace (`conntrack -F expect`),
+    /// whatever `family` says; named apart from `deleteExpect` so that a
+    /// broken tuple can never turn into a flush.
+    pub fn flushExpect(self: *Socket, family: Family) WriteError!void {
+        const seq = self.nextSeq();
+        const req = ext.buildExpectFlush(seq, family);
+        try self.send(&req);
+        return self.awaitAck(seq);
     }
 
     /// Ask for a receive buffer of `bytes` (`SO_RCVBUF`, or `SO_RCVBUFFORCE`
@@ -2101,6 +2139,28 @@ test "live: insert -> get -> dump -> delete round-trip (needs a netns)" {
     // From here on the entry exists and must be cleaned up on any failure.
     errdefer sock.delete(.ipv4, .orig, orig, null) catch {};
 
+    // `insert` is create-and-exclusive (`NLM_F_EXCL`): the same tuple again is EEXIST.
+    try testing.expectError(error.Exists, sock.insert(.ipv4, spec));
+
+    // `update` carries an ACK request and changes the entry in place: the mark and the
+    // timeout of the live entry follow, and the call returns (a missing `NLM_F_ACK` makes
+    // the kernel stay silent and the wait time out).
+    var upd = spec;
+    upd.timeout = 30;
+    try sock.update(.ipv4, upd);
+    const after = (try sock.get(.ipv4, .orig, orig)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 0x5a5a), after.mark.?);
+    try testing.expect(after.timeout.? <= 30);
+
+    // A reason left over from an earlier failed request must not survive a request that
+    // succeeds: `get` and `statsGlobal` both clear it before they wait.
+    sock.nl.ext_ack_len = 3;
+    _ = (try sock.get(.ipv4, .orig, orig)) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 0), sock.lastErrorMessage().len);
+    sock.nl.ext_ack_len = 3;
+    _ = try sock.statsGlobal();
+    try testing.expectEqual(@as(usize, 0), sock.lastErrorMessage().len);
+
     // 1) get it back by its original tuple.
     const got = (try sock.get(.ipv4, .orig, orig)) orelse return error.TestUnexpectedResult;
     try testing.expect(got.orig.src.?.eql(orig.src.?));
@@ -2146,6 +2206,24 @@ test "live: insert -> get -> dump -> delete round-trip (needs a netns)" {
     );
 }
 
+/// Whether conntrack event delivery is off in this namespace: the sysctl
+/// `/proc/sys/net/netfilter/nf_conntrack_events` reads `0`, or it does not exist (the file is
+/// there only when the kernel has `CONFIG_NF_CONNTRACK_EVENTS`, so a missing one means no
+/// event is ever sent). Any other failure to open it counts as "not disabled".
+fn eventsDisabled() bool {
+    const fd_rc = linux.open("/proc/sys/net/netfilter/nf_conntrack_events", .{ .CLOEXEC = true }, 0);
+    switch (linux.errno(fd_rc)) {
+        .SUCCESS => {},
+        .NOENT => return true,
+        else => return false,
+    }
+    const fd: i32 = @intCast(fd_rc);
+    defer _ = linux.close(fd);
+    var b: [1]u8 = undefined;
+    const n = linux.read(fd, &b, 1);
+    return linux.errno(n) == .SUCCESS and n == 1 and b[0] == '0';
+}
+
 test "live: an event socket sees the flow another socket creates" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     var events = Socket.openEvents(testing.allocator, Group.all_conntrack) catch |err|
@@ -2178,8 +2256,13 @@ test "live: an event socket sees the flow another socket creates" {
     var found = false;
     var datagrams: usize = 0;
     while (datagrams < 8 and !found) : (datagrams += 1) {
-        var it = events.nextEvents() catch |err|
-            return testkit.skip("LIVE conntrack event test: no event datagram ({s}).", .{@errorName(err)});
+        var it = events.nextEvents() catch |err| {
+            // An insert that succeeded queued a NEW event for a socket subscribed to the
+            // conntrack groups; its absence is a failure unless the namespace has events
+            // switched off (`net.netfilter.nf_conntrack_events = 0`).
+            if (!eventsDisabled()) return err;
+            return testkit.skip("LIVE conntrack event test: nf_conntrack_events is 0 ({s}).", .{@errorName(err)});
+        };
         while (try it.next()) |ev| {
             if (ev.flow.orig.src_port == 59421 and ev.kind == .new) found = true;
         }
@@ -2275,6 +2358,118 @@ test "live: filtered dumps, statistics, expectations and the receive buffer (nee
     // Receive buffer: ask, read back what the kernel granted.
     try sock.setRecvBuffer(1 << 20);
     try testing.expect(try sock.recvBufferSize() >= 1 << 19);
+}
+
+test "live: expectation create, delete and flush against the kernel (needs a netns)" {
+    var sock = try liveSocket("expectation");
+    defer sock.close();
+
+    // A master flow the kernel tracks. It has no helper, and no helper module
+    // can be loaded from a test, so a successful create is out of reach here:
+    // what the kernel does answer is checked, in the order it checks it.
+    const master: Tuple = .{
+        .src = .{ .v4 = .{ 198, 51, 100, 21 } },
+        .dst = .{ .v4 = .{ 203, 0, 113, 21 } },
+        .proto = IPPROTO.TCP,
+        .src_port = 59421,
+        .dst_port = 21,
+    };
+    const absent: Tuple = .{
+        .src = .{ .v4 = .{ 198, 51, 100, 22 } },
+        .dst = .{ .v4 = .{ 203, 0, 113, 22 } },
+        .proto = IPPROTO.TCP,
+        .src_port = 59422,
+        .dst_port = 21,
+    };
+    var data = master;
+    data.src_port = 0;
+    data.dst_port = 40000;
+    var mask = master;
+    mask.src = .{ .v4 = @splat(255) };
+    mask.dst = .{ .v4 = @splat(255) };
+    mask.src_port = 0;
+    mask.dst_port = 65535;
+
+    sock.insert(.ipv4, .{ .orig = master, .reply = master.invert(), .timeout = 120, .status = IPS.SEEN_REPLY | IPS.CONFIRMED }) catch |err| switch (err) {
+        error.AccessDenied, error.NotSupported, error.InvalidRequest, error.WouldBlock, error.Unexpected, error.SubsystemUnavailable => return testkit.skip(
+            "LIVE conntrack expectation test: insert refused ({s}) — run it as `unshare -rn zig build test-conntrack`.",
+            .{@errorName(err)},
+        ),
+        error.Exists => return testkit.skip("LIVE conntrack expectation test: the test tuple is already tracked.", .{}),
+        else => return err,
+    };
+    defer sock.delete(.ipv4, .orig, master, null) catch {};
+
+    const spec: ExpectSpec = .{ .master = master, .tuple = data, .mask = mask, .timeout = 60 };
+
+    // Master not tracked: ENOENT, before anything else is looked at.
+    var absent_spec = spec;
+    absent_spec.master = absent;
+    try testing.expectError(error.NotFound, sock.createExpect(.ipv4, absent_spec));
+    // Master tracked but helper-less: EOPNOTSUPP. This one is also what shows
+    // that the three tuples and the timeout parse (a bad frame is EINVAL).
+    try testing.expectError(error.NotSupported, sock.createExpect(.ipv4, spec));
+    // Other protocols parse as well (an ICMP tuple needs type, code and id;
+    // a port-carrying one needs both ports; the builder insists on both, see
+    // `ext.buildExpectNew`).
+    {
+        var ic = spec;
+        ic.tuple = .{ .src = master.src, .dst = master.dst, .proto = IPPROTO.ICMP, .icmp_type = 8, .icmp_code = 0, .icmp_id = 5 };
+        ic.mask = ic.tuple;
+        try testing.expectError(error.NotSupported, sock.createExpect(.ipv4, ic));
+        var gre = spec;
+        gre.tuple.proto = 47;
+        try testing.expectError(error.NotSupported, sock.createExpect(.ipv4, gre));
+    }
+    // Same with a helper name no module serves (a real name could make the
+    // kernel load its module, a side effect a test must not have).
+    var named = spec;
+    named.helper = "zzlive0";
+    try testing.expectError(error.NotSupported, sock.createExpect(.ipv4, named));
+    // The helper name's NUL is load-bearing: the same frame with the NUL
+    // counted out of the attribute length (what ti-mo/conntrack sends) is
+    // refused by the kernel's attribute policy.
+    {
+        const seq = sock.nextSeq();
+        const req = try ext.buildExpectNew(testing.allocator, seq, .ipv4, named);
+        defer testing.allocator.free(req);
+        const name_attr = req.len - 12; // the helper is the last attribute: 4 + "zzlive0\x00"
+        try testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, req[name_attr..][0..2], builtin.cpu.arch.endian()));
+        std.mem.writeInt(u16, req[name_attr..][0..2], 11, builtin.cpu.arch.endian());
+        try sock.send(req);
+        try testing.expectError(error.InvalidRequest, sock.awaitAck(seq));
+    }
+
+    // Delete: nothing there (ENOENT, and the tuple parsed), with and without
+    // an id; flush of the empty table works and leaves it empty.
+    try testing.expectError(error.NotFound, sock.deleteExpect(.ipv4, .{ .tuple = data }));
+    try testing.expectError(error.NotFound, sock.deleteExpect(.ipv4, .{ .tuple = data, .id = 7, .zone = 0 }));
+    try sock.flushExpect(.ipv4);
+    const left = try sock.dumpExpect(.unspec);
+    defer testing.allocator.free(left);
+    try testing.expectEqual(@as(usize, 0), left.len);
+}
+
+test "live: without CAP_NET_ADMIN every expectation write is AccessDenied (EPERM from the kernel)" {
+    var sock = try liveSocket("expectation EPERM");
+    defer sock.close();
+    const t: Tuple = .{
+        .src = .{ .v4 = .{ 198, 51, 100, 31 } },
+        .dst = .{ .v4 = .{ 203, 0, 113, 31 } },
+        .proto = IPPROTO.TCP,
+        .src_port = 0,
+        .dst_port = 40001,
+    };
+    // A privileged socket (the `unshare -rn` run) answers ENOENT for a delete
+    // of nothing; the checks below are for the run where it answers EPERM.
+    sock.deleteExpect(.ipv4, .{ .tuple = t }) catch |err| switch (err) {
+        error.AccessDenied => {},
+        error.NotFound => return testkit.skip("LIVE conntrack expectation EPERM test: the socket has CAP_NET_ADMIN.", .{}),
+        else => return err,
+    };
+    try testing.expectError(error.AccessDenied, sock.deleteExpect(.ipv4, .{ .tuple = t }));
+    try testing.expectError(error.AccessDenied, sock.flushExpect(.ipv4));
+    try testing.expectError(error.AccessDenied, sock.createExpect(.ipv4, .{ .master = t, .tuple = t, .mask = t }));
 }
 
 // ── deterministic fuzz driver ───────────────────────────────────

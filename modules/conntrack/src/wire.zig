@@ -265,6 +265,9 @@ pub const BuildError = std.mem.Allocator.Error || error{
     /// An attribute payload exceeded 65535 bytes (cannot happen for any
     /// ctnetlink attribute this module builds; propagated for completeness).
     AttrTooLong,
+    /// A helper or function name that is empty, too long for the kernel's
+    /// field, or has a NUL inside it.
+    InvalidName,
 };
 
 // The net-byte-order attribute accessors this module needs — `asBe16/32/64`

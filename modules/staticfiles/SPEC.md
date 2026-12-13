@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — Go 1.26.8 `net/http` `ServeContent`, the reference, answers `Range: bytes=-0` (a zero suffix length, unsatisfiable per RFC 9110 §14.1.1) with a 206 carrying the invalid `Content-Range: bytes 100-99/100`; this module answers 416 (`src/go_oracle_vectors.zig` range shape `bytes=-0`, re-taken by `tools/interop.zig --check`) (measured 2026-10-24) · correctness — Go's `http.FileServer(http.Dir(root))` serves a file OUTSIDE the root through a symlink inside it, directly or through a symlinked directory; this module refuses it (403) by default and verifies containment when following (oracle cases p59, p60) (measured 2026-10-24) · feature — `Snapshot`/`Live` serve with zero syscalls per request from held descriptors and a strong SHA-256 content `ETag` (resumable `If-Range`), republished lock-free with bounded retirement; Go and nginx open, stat and read per request and tag by size+mtime (measured 2026-10-24) · speed — faster than every measured implementation: 0.11–0.55× Go `net/http` `FileServer`, the fastest measured (tower-http 0.7.1 `ServeDir` is slower than Go on every row) (`tools/bench.zig`, `tools/rust_fast_bench`) (measured 2026-10-24)
 
-**Audit:** review 2026-11-12 · mutation 2026-11-25 (72/86, 14 eq) · src 6e9603d0553deb5d
+**Audit:** review 2026-11-12 · mutation 2026-12-13 (107/124, 17 eq) · src ee177907acb0e938
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, STATICFILES_FUZZ) · ct n/a — static file serving (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point: unbounded fingerprint hashing, uncounted directories and unbounded listings capped, Live assert/wrap/intCast made checked)
 
@@ -43,7 +43,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | [zigzap/zap](https://github.com/zigzap/zap) `serveStatic` | Zig over C (facil.io) | MIT | 3.4k | v0.11.0 (2025-08-28); **archived** | Static example server via C facil.io; the repo is archived and points to a pure-Zig successor. Not a pure-Zig option any more. |
 | Zig `std.http` | Zig | MIT | — | Zig 0.16.0 | No static file handler at all (server primitives only). |
 
-**Where we are ahead:** two-layer containment with a symlink policy and `openat2(RESOLVE_BENEATH)`, tested against real escaping symlinks; a **strong content-hash ETag** in `Snapshot`/`Live` (SHA-256, resumable ranges) where Go/nginx use size+mtime; `Snapshot`/`Live` serve from held descriptors with **zero syscalls per request** (sandbox/Landlock friendly) and `Live` republishes lock-free; precompressed `.br/.zst/.gz` with `Vary`; RCU-style generations with tested descriptor accounting; audited and mutation-tested (2026-09-10). **Where we are behind:** no multi-range `multipart/byteranges`, no content sniffing for unknown extensions (embedded table of ~70 types), no zero-copy `sendfile` (64 KiB read loop); the first two are refused on purpose (see *What is deliberately not done*).
+**Where we are ahead:** two-layer containment with a symlink policy and `openat2(RESOLVE_BENEATH)`, tested against real escaping symlinks; a **strong content-hash ETag** in `Snapshot`/`Live` (SHA-256, resumable ranges) where Go/nginx use size+mtime; `Snapshot`/`Live` serve from held descriptors with **zero syscalls per request** (sandbox/Landlock friendly) and `Live` republishes lock-free; precompressed `.br/.zst/.gz` with `Vary`; RCU-style generations with tested descriptor accounting; audited and mutation-tested (2026-09-10). **Where we are behind:** no content sniffing for unknown extensions (embedded table of ~70 types), no zero-copy `sendfile` (64 KiB read loop); the first is refused on purpose (see *What is deliberately not done*).
 
 ## 1. Path-traversal threat model
 
@@ -197,7 +197,9 @@ Delegated to `http.range.apply`. `Accept-Ranges: bytes` is always set.
 | No (or malformed) `Range` | **200**, `Content-Length: <size>`, full body. |
 | Single satisfiable range | **206**, `Content-Range: bytes s-e/total`, `Content-Length: <range len>`, the range bytes (streamed positionally). |
 | Unsatisfiable range | **416**, `Content-Range: bytes */total`, empty body. |
-| Multiple ranges | **200**, full body (multi-range served as a whole; RFC 7233 §6.1 permits ignoring `Range`). |
+| Multiple satisfiable ranges | **206**, `Content-Type: multipart/byteranges; boundary=<32 random hex>`, one part per range in request order (each with the file's `Content-Type` and its `Content-Range`), exact `Content-Length`; HEAD sends the same headers and no body. Never content-coded: a precompressed variant (`Content-Encoding` staged by `Handler`, `Snapshot` or `Live`) answers a multi-range request with the whole variant, **200**, because the multipart framing is not coded; a single range over a variant stays **206**. (Go leaves `Content-Encoding` on its multipart answer, `fs.go` `serveContent`; a client that decodes it fails.) A file that ends early while parts are sent stops the response at the first short part. |
+| Ranges that add up to more bytes than the file, or more than `Options.max_ranges` (default and ceiling 16) | **200**, full body: the `Range` is ignored (RFC 9110 §14.2). The sum rule is Go's; the count cap is nginx's `max_ranges` idea (Go has none, and answers 17 one-byte ranges with a 206). |
+| Several ranges, only one satisfiable | **206**, a single range as above (Go: the same). None satisfiable: **416**. |
 
 Body bytes are streamed positionally in 64 KiB chunks (`readPositionalAll`) — the whole file is
 never buffered, so large files cost bounded memory. A `HEAD` sets the same framing headers and
@@ -317,8 +319,7 @@ is resolved by the same `resolveForServe` as a request: sanitizing, no-follow wa
 containment under `follow_symlinks`; a fallback that is missing, refused, a symlink under
 no-follow, or a directory with no index leaves the ordinary 404 (a directory WITH an index serves
 the index). An extension is any `.` in the last segment, so `/missing.js` and `/v1.2` stay 404s: a
-broken asset link is never answered with HTML. Other methods keep 405. The multi-range
-`multipart/byteranges` item stays refused.
+broken asset link is never answered with HTML. Other methods keep 405.
 
 ## 3.7. Content tags, and `Live` — a snapshot that follows its directory
 
@@ -394,7 +395,7 @@ module's own weak and strong size-mtime tags (If-Match, If-None-Match, If-Modifi
 If-Unmodified-Since, If-Range by tag and date, 22 Range shapes, HEAD). 39 path cases and 8 Range
 shapes are listed divergences, each judged: Go serves dotfiles, listings, symlinks out of root and
 every method, cleans encoded dot-segments, and on Range rejects unknown units and `BYTES`, answers
-`bytes=-0` with an invalid `Content-Range`, and does multipart (we serve 200). Before that, and still
+`bytes=-0` with an invalid `Content-Range`, and answers an invalid spec inside a set with 416 (we ignore the header; 3 more listed Range divergences: two invalid-in-a-set, one 17-range set past our cap). Multipart itself now agrees with Go part by part (22 shapes x 3 If-Range states x 2 etags, plus HEAD). Before that, and still
 present: starlette.staticfiles as a black-box Range/ETag oracle (src/root.zig `interop (starlette
 oracle)`). Self only: `Snapshot`/`Live` rescans and content tags, precompressed variant choice, the
 MIME table and the listing markup.
@@ -411,6 +412,7 @@ the producer is `tools/go_oracle/` (`go run . -out ../../src/go_oracle_vectors.z
 - **Constant time:** n/a, static file serving.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 8 mutants, 8 killed, 0 open (three after a new test with an 8 KiB path through
+- **Delta mutation 2026-12-13:** 38 mutants over the multi-range work (`sendFileTagged`'s range switch and its `applyBounded` and `If-Range` operands, `.multiple` with `max_ranges` and the staged `Content-Encoding`, `sendMultipart`, `streamRange`, `streamRangeCounted`): 35 killed (one by a hang: a truncated file read forever), 3 equivalent, 0 open. The first pass left five; one new test pins the 256-byte limit of the part `Content-Type` (a 257-byte type is a 500, not a response without a type). The equivalents: a HEAD response drops its body in the response writer, so skipping the stream in the single-range and multipart paths saves only reads; and a half-size read chunk is the same bytes in more steps.
   nested directories).
 - **Bench:** `zig build bench-staticfiles` (`tools/bench.zig`, with `tools/go_bench` and `tools/rust_fast_bench` as the Go and Rust sides).
 
@@ -421,7 +423,7 @@ The bench is `zig build bench-staticfiles` (`BENCH_ROUNDS=5`, ReleaseFast); the 
 ## What is deliberately not done
 
 - **A check of `Live`'s descriptors against `RLIMIT_NOFILE`.** Up to `(max_retired + 1) × max_files` descriptors can be open at once (documented on `LiveOptions.max_retired`); neither Go nor nginx checks its descriptor budget against the limit, and the caller who raises `max_files` or `max_retired` owns `ulimit -n`.
-- **Multi-range `multipart/byteranges`.** Go and nginx serve it; here a multi-range request answers 200 with the full body, which RFC 7233 §6.1 permits. A known amplification vector; not a backlog item unless a consumer asks.
+- **`multipart/byteranges` for more than `Options.max_ranges` (16) ranges.** The parser (`http.range`) holds 16 specs; Go has no cap. A set past it is answered 200 with the whole file, which RFC 9110 §14.2 allows; raising the ceiling is a change in `http.range`, not here.
 - **Content sniffing of unknown extensions.** Go sniffs the first 512 bytes; here an unlisted extension is `application/octet-stream` (the embedded table covers the common web types, `Options.mime_overrides` adds more) and `nosniff` tells the browser not to guess.
 - **A content-hash `ETag` in `Handler`.** It would turn every conditional GET into a full read; `Snapshot`/`Live` hash once per file at `open`.
 - **Staleness and size checks of precompressed siblings.** A `.gz`/`.br`/`.zst` older than its source, or larger than it, is served as is, as nginx `gzip_static` does; the deploy tool owns consistency.

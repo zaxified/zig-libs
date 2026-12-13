@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
 
 //! des — the DES block cipher (FIPS 46-3) and Triple DES / TDEA with three
-//! keys, EDE (NIST SP 800-67 Rev. 2, keying option 1), plus CBC decryption.
+//! keys, EDE (NIST SP 800-67 Rev. 2, keying option 1), plus ECB and CBC.
 //!
-//! LEGACY ONLY. Its one purpose is reading old files: OpenSSL's encrypted PEM
+//! LEGACY ONLY. It exists for old data: reading OpenSSL's encrypted PEM
 //! keys (`Proc-Type: 4,ENCRYPTED`, `DEK-Info: DES-EDE3-CBC,<iv>`) written by
-//! `openssl genrsa -des3` and old guides. Nothing new should be encrypted with
-//! it: 64-bit blocks (Sweet32), 112 bits of effective TDEA strength, and
-//! NIST disallows TDEA encryption after 2023. There is deliberately no CBC
-//! encryption function; `encryptBlock` exists for the test vectors and for
-//! callers that need the primitive.
+//! `openssl genrsa -des3` and old guides, and writing the same formats for a
+//! reader that still needs them. Nothing new should be protected with it: 64-bit blocks (Sweet32), 112 bits of effective TDEA strength, and
+//! NIST disallows TDEA encryption after 2023. The encrypting entry points
+//! (`encryptCbc`, `Cbc.encrypt`, `encryptEcb`, `encryptBlock`) exist for data
+//! a legacy reader still requires and for the test vectors; ECB leaks the
+//! structure of the data and neither mode authenticates anything.
 //!
 //! Written from the standard's text (IP, E, P, PC-1, PC-2, S1..S8, the shift
 //! schedule). Bits are numbered as in the standard: bit 1 is the most
@@ -24,7 +25,7 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "DES (FIPS 46-3) and three-key Triple DES EDE (SP 800-67 Rev. 2), constant-time, with CBC decryption; LEGACY, for reading old OpenSSL DES-EDE3-CBC encrypted keys",
+    .doc = "DES (FIPS 46-3) and three-key Triple DES EDE (SP 800-67 Rev. 2), constant-time, with ECB and CBC (decryption for reading old OpenSSL DES-EDE3-CBC encrypted keys, encryption for legacy writers); LEGACY",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
@@ -388,21 +389,202 @@ pub fn unpadPkcs7(buf: []const u8) PaddingError!usize {
     return buf.len - pad_len;
 }
 
+/// CBC state: the chaining value, which is the previous CIPHERTEXT block (the IV before the first
+/// block). It is public data, not a secret. One `Cbc` carries a message across calls: encrypting or
+/// decrypting `a ++ b` in one call equals two calls on `a` and `b` in order, when each call's length
+/// is a multiple of 8 (a partial block cannot be chained; the caller keeps the remainder). Use one
+/// `Cbc` for one direction; the state after `encrypt` and after `decrypt` of the same ciphertext is
+/// the same last ciphertext block.
+pub const Cbc = struct {
+    prev: [8]u8,
+
+    pub fn init(iv: [8]u8) Cbc {
+        return .{ .prev = iv };
+    }
+
+    /// Encrypt `buf` in place and advance the state. `buf.len` must be a multiple of 8, else
+    /// `error.InvalidLength` (nothing is modified, the state stays). No padding is added: pad with
+    /// PKCS#7 yourself, and for new data do not use DES at all (see the module doc).
+    /// `cipher` is a `Des` or `TripleDes` (value or pointer).
+    pub fn encrypt(self: *Cbc, cipher: anytype, buf: []u8) error{InvalidLength}!void {
+        if (buf.len % block_length != 0) return error.InvalidLength;
+        var i: usize = 0;
+        while (i < buf.len) : (i += block_length) {
+            const blk: *[8]u8 = buf[i..][0..8];
+            for (blk, self.prev) |*b, p| b.* ^= p;
+            cipher.encryptBlock(blk, blk);
+            self.prev = blk.*;
+        }
+    }
+
+    /// Decrypt `buf` in place and advance the state to its last ciphertext block. `buf.len` must be
+    /// a multiple of 8, else `error.InvalidLength` (nothing is modified, the state stays). No padding
+    /// handling: strip PKCS#7 with `unpadPkcs7`.
+    pub fn decrypt(self: *Cbc, cipher: anytype, buf: []u8) error{InvalidLength}!void {
+        if (buf.len % block_length != 0) return error.InvalidLength;
+        var i: usize = 0;
+        while (i < buf.len) : (i += block_length) {
+            const blk: *[8]u8 = buf[i..][0..8];
+            const ct = blk.*;
+            cipher.decryptBlock(blk, &ct);
+            for (blk, self.prev) |*b, p| b.* ^= p;
+            self.prev = ct;
+        }
+    }
+};
+
 /// CBC decryption in place. `buf.len` must be a multiple of 8, else
 /// `error.InvalidLength` (nothing is modified). No padding handling: strip
 /// PKCS#7 with `unpadPkcs7`. `cipher` is a `Des` or `TripleDes` (value or pointer).
 pub fn decryptCbc(cipher: anytype, iv: [8]u8, buf: []u8) error{InvalidLength}!void {
+    var st = Cbc.init(iv);
+    try st.decrypt(cipher, buf);
+}
+
+/// CBC encryption in place (one call over the whole message; `Cbc` for a stream). `buf.len` must be
+/// a multiple of 8, else `error.InvalidLength` (nothing is modified). No padding is added. LEGACY:
+/// for producing data a legacy reader still requires, not for new designs.
+pub fn encryptCbc(cipher: anytype, iv: [8]u8, buf: []u8) error{InvalidLength}!void {
+    var st = Cbc.init(iv);
+    try st.encrypt(cipher, buf);
+}
+
+/// ECB encryption in place: every 8-byte block on its own, so equal plaintext blocks give equal
+/// ciphertext blocks and the structure of the data shows. For legacy formats and for building other
+/// modes only. `buf.len` must be a multiple of 8, else `error.InvalidLength` (nothing is modified).
+pub fn encryptEcb(cipher: anytype, buf: []u8) error{InvalidLength}!void {
     if (buf.len % block_length != 0) return error.InvalidLength;
-    var prev = iv;
     var i: usize = 0;
     while (i < buf.len) : (i += block_length) {
         const blk: *[8]u8 = buf[i..][0..8];
-        const ct = blk.*;
-        cipher.decryptBlock(blk, &ct);
-        for (blk, prev) |*b, p| b.* ^= p;
-        prev = ct;
+        cipher.encryptBlock(blk, blk);
     }
 }
+
+/// ECB decryption in place; the same length rule and caveat as `encryptEcb`.
+pub fn decryptEcb(cipher: anytype, buf: []u8) error{InvalidLength}!void {
+    if (buf.len % block_length != 0) return error.InvalidLength;
+    var i: usize = 0;
+    while (i < buf.len) : (i += block_length) {
+        const blk: *[8]u8 = buf[i..][0..8];
+        cipher.decryptBlock(blk, blk);
+    }
+}
+
+/// CFB-64 (full-block feedback, SP 800-38A section 6.3; OpenSSL `des-ede3-cfb` / `des-cfb`). A stream
+/// mode: the buffer may have any length and a message may be cut anywhere, in either direction, so
+/// calls over pieces equal one call. Encryption and decryption only use the cipher's ENCRYPT
+/// direction. The state is the feedback register (the previous ciphertext block, the IV before the
+/// first) plus the current keystream block; the keystream is secret, so call `wipe`. Use one value
+/// for one direction of one message. Never reuse an IV under the same key.
+pub const Cfb = struct {
+    reg: [8]u8,
+    ks: [8]u8 = @splat(0),
+    /// Bytes of `ks` already used; 8 means the next byte starts a fresh block.
+    pos: u8 = block_length,
+
+    pub fn init(iv: [8]u8) Cfb {
+        return .{ .reg = iv };
+    }
+
+    /// Encrypt `buf` in place and advance the state. `cipher` is a `Des` or `TripleDes` (value or pointer).
+    pub fn encrypt(self: *Cfb, cipher: anytype, buf: []u8) void {
+        for (buf) |*b| {
+            if (self.pos == block_length) self.refill(cipher);
+            b.* ^= self.ks[self.pos];
+            self.reg[self.pos] = b.*;
+            self.pos += 1;
+        }
+    }
+
+    /// Decrypt `buf` in place and advance the state.
+    pub fn decrypt(self: *Cfb, cipher: anytype, buf: []u8) void {
+        for (buf) |*b| {
+            if (self.pos == block_length) self.refill(cipher);
+            const c = b.*;
+            b.* = c ^ self.ks[self.pos];
+            self.reg[self.pos] = c;
+            self.pos += 1;
+        }
+    }
+
+    fn refill(self: *Cfb, cipher: anytype) void {
+        cipher.encryptBlock(&self.ks, &self.reg);
+        self.pos = 0;
+    }
+
+    /// Zero the register and the keystream block (the keystream is secret); the next byte would start a fresh block.
+    pub fn wipe(self: *Cfb) void {
+        std.crypto.secureZero(u8, &self.reg);
+        std.crypto.secureZero(u8, &self.ks);
+        self.pos = block_length;
+    }
+};
+
+/// OFB-64 (SP 800-38A section 6.4; OpenSSL `des-ede3-ofb` / `des-ofb`): the keystream is the
+/// iterated encryption of the IV, independent of the data. `xor` encrypts and decrypts alike. Any
+/// buffer length, any split, as for `Cfb`. The register IS the keystream, so call `wipe`. Reusing an
+/// IV under the same key reuses the keystream.
+pub const Ofb = struct {
+    reg: [8]u8,
+    /// Bytes of `reg` already used; 8 means the next byte starts a fresh block.
+    pos: u8 = block_length,
+
+    pub fn init(iv: [8]u8) Ofb {
+        return .{ .reg = iv };
+    }
+
+    pub fn xor(self: *Ofb, cipher: anytype, buf: []u8) void {
+        for (buf) |*b| {
+            if (self.pos == block_length) {
+                cipher.encryptBlock(&self.reg, &self.reg);
+                self.pos = 0;
+            }
+            b.* ^= self.reg[self.pos];
+            self.pos += 1;
+        }
+    }
+
+    pub fn wipe(self: *Ofb) void {
+        std.crypto.secureZero(u8, &self.reg);
+        self.pos = block_length;
+    }
+};
+
+/// CTR with a 64-bit big-endian block counter, incremented modulo 2^64 after every block: the
+/// counter semantics of RFC 4344 `3des-ctr` (the "IV" is the first counter block, so SSH passes the
+/// whole initial value). `xor` encrypts and decrypts alike; any buffer length, any split, as for
+/// `Cfb`. The counter is public, the keystream block is secret (`wipe`). A counter value must never
+/// repeat under one key: with 64-bit blocks stop well before 2^32 blocks (Sweet32), and never
+/// reuse an initial value.
+pub const Ctr = struct {
+    ctr: [8]u8,
+    ks: [8]u8 = @splat(0),
+    /// Bytes of `ks` already used; 8 means the next byte starts a fresh block.
+    pos: u8 = block_length,
+
+    pub fn init(iv: [8]u8) Ctr {
+        return .{ .ctr = iv };
+    }
+
+    pub fn xor(self: *Ctr, cipher: anytype, buf: []u8) void {
+        for (buf) |*b| {
+            if (self.pos == block_length) {
+                cipher.encryptBlock(&self.ks, &self.ctr);
+                const next = std.mem.readInt(u64, &self.ctr, .big) +% 1;
+                std.mem.writeInt(u64, &self.ctr, next, .big);
+                self.pos = 0;
+            }
+            b.* ^= self.ks[self.pos];
+            self.pos += 1;
+        }
+    }
+
+    pub fn wipe(self: *Ctr) void {
+        std.crypto.secureZero(u8, &self.ks);
+        self.pos = block_length;
+    }
+};
 
 test {
     _ = @import("tests.zig");

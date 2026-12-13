@@ -1,0 +1,17 @@
+# Differential oracle for modules/matrix-client: matrix-sdk-base fed with the same
+# /sync responses. See README.md.
+[package]
+name = "client-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[dependencies]
+matrix-sdk-base = { version = "=0.20.0", default-features = false }
+ruma = { version = "0.18.0", features = ["events", "client-api-c"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[profile.release]
+debug = false

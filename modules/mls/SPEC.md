@@ -796,8 +796,11 @@ images: §12.4.1 has bullets §12.4.2 has no counterpart for (constructing the
 `GroupInfo`, deriving the per-member path secret, building the `Welcome`), and
 it specifies the ORDER in which a Commit and its Welcome are produced.
 
-`treemath.zig` has no `common_ancestor_semantic`/`common_ancestor_direct`
-(RFC 9420 Appendix C publishes them; see *Backlog / deferred*).
+`treemath.zig` has `common_ancestor_semantic` (walks the real `parent` links, any tree size the
+module indexes) and `common_ancestor_direct` (bit arithmetic, full trees only, takes no tree size),
+both from RFC 9420 Appendix C; the test checks both, on every node pair of every full tree up to
+64 leaves, against a brute-force reference that uses neither `parent`, `left`, `right` nor
+`direct_path` (the lowest node whose array interval covers both).
 §12.4.3.1's private-key installation step uses `group.commonAncestor` (a
 direct-path intersection, `group.zig`), and the send side needs something
 Appendix C does not compute: the lowest node OF THE COMMITTER'S FILTERED DIRECT

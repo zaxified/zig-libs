@@ -33,6 +33,7 @@ pub const key_export = @import("key_export.zig");
 pub const recovery_key = @import("recovery_key.zig");
 
 test {
+    _ = @import("pbkdf2.zig");
     _ = @import("backup_test.zig");
     _ = @import("sdk_test.zig");
     _ = @import("fuzz_test.zig");

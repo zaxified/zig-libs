@@ -279,6 +279,20 @@ test "oracle: NSEC3 Opt-Out — NXDOMAIN over an opt-out span downgrades to Inse
     try testing.expectEqual(nsec3.DenialResult.insecure, r);
 }
 
+test "oracle: NSEC3 Opt-Out — a wildcard answer or wildcard NODATA over an opt-out span is Insecure" {
+    // RFC 5155 §9.2: a closest encloser proof whose next-closer cover has the Opt-Out bit does not prove the name
+    // absent (it may exist as an unsigned delegation), so no AD. libunbound answers (insecure) for both
+    // (tools/unbound.zig, "NSEC3 Opt-Out: wildcard answer / wildcard NODATA"); the same records without Opt-Out are
+    // the two tests above.
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const set = try nsec3Set(arena.allocator(), &vectors.nsec3opt);
+    for ([_]u16{ ty_a, ty_mx }) |ty| {
+        const r = nsec3.proveDenial("nonexist.example", ty, .{ .records = set }, vectors.nsec3opt_salt, vectors.nsec3opt_iterations);
+        try testing.expectEqual(nsec3.DenialResult.insecure, r);
+    }
+}
+
 // ── fuzz: genuine accepted, damaged refused (DNSSEC_FUZZ) ────────────────────
 
 const fz = @import("fuzz_test.zig");

@@ -179,6 +179,36 @@ func condCases() []reqCase {
 			cs = append(cs, reqCase{id: fmt.Sprintf("chead_%v_%d", strong, ri), area: "cond", method: "HEAD", target: "/big.bin", headers: h, strong: strong})
 		}
 	}
+	// Several ranges (multipart/byteranges), crossed with the three If-Range
+	// outcomes that matter: no condition, a matching strong tag, a stale one.
+	// big.bin is 100 bytes; Go ignores a Range set whose parts add up to more
+	// than the file, and has no cap on how many ranges there are.
+	var seventeen []string
+	for i := 0; i < 17; i++ {
+		seventeen = append(seventeen, fmt.Sprintf("%d-%d", i, i))
+	}
+	multi := []string{
+		"bytes=0-9,20-29", "bytes=20-29,0-9", "bytes=0-9,5-14", "bytes=0-9, 20-29", "bytes=0-9,,20-29",
+		"bytes=0-49,50-99", "bytes=0-49,50-99,0-0", "bytes=0-99,0-99", "bytes=0-99,1-1", "bytes=-5,-5", "bytes=-5,-10",
+		"bytes=90-,95-", "bytes=0-9,200-300,20-29", "bytes=200-300,400-500", "bytes=200-300,0-9,50-", "bytes=0-9,abc",
+		"bytes=0-9,50-10", "bytes=0-0,99-99", "bytes=0-,0-", "bytes=0-4,5-9,10-14,15-19",
+		"bytes=" + strings.Join(seventeen[:16], ","), "bytes=" + strings.Join(seventeen, ","),
+	}
+	for _, strong := range []bool{false, true} {
+		mode := "w"
+		if strong {
+			mode = "s"
+		}
+		for ci, c := range [][]string{nil, {"If-Range: " + tagStrong}, {`If-Range: "other"`}} {
+			for ri, r := range multi {
+				h := append(append([]string{}, c...), "Range: "+r)
+				cs = append(cs, reqCase{id: fmt.Sprintf("m%s%d_%02d", mode, ci, ri), area: "cond", method: "GET", target: "/big.bin", headers: h, strong: strong})
+			}
+		}
+		for ri, r := range []string{"bytes=0-9,20-29", "bytes=0-99,0-99"} {
+			cs = append(cs, reqCase{id: fmt.Sprintf("mhead_%s_%d", mode, ri), area: "cond", method: "HEAD", target: "/big.bin", headers: []string{"Range: " + r}, strong: strong})
+		}
+	}
 	return cs
 }
 
@@ -187,6 +217,7 @@ type answer struct {
 	location      string
 	contentRange  string
 	contentLength string
+	contentType   string
 	body          []byte
 }
 
@@ -208,15 +239,19 @@ func ask(addr string, c reqCase) (answer, error) {
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(resp.Body)
-	// A multipart/byteranges boundary is random per response: pin it.
-	if _, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type")); err == nil && params["boundary"] != "" {
+	// A multipart/byteranges boundary is random per response: pin it (in the
+	// Content-Type too; the Content-Length stays Go's, with its own boundary).
+	ct := resp.Header.Get("Content-Type")
+	if _, params, err := mime.ParseMediaType(ct); err == nil && params["boundary"] != "" {
 		body = bytes.ReplaceAll(body, []byte(params["boundary"]), []byte("BOUNDARY"))
+		ct = strings.ReplaceAll(ct, params["boundary"], "BOUNDARY")
 	}
 	return answer{
 		status:        resp.StatusCode,
 		location:      resp.Header.Get("Location"),
 		contentRange:  resp.Header.Get("Content-Range"),
 		contentLength: resp.Header.Get("Content-Length"),
+		contentType:   ct,
 		body:          body,
 	}, nil
 }
@@ -311,6 +346,9 @@ pub const Case = struct {
     location: ?[]const u8,
     content_range: ?[]const u8,
     content_length: ?[]const u8,
+    /// cond only, and only when the answer is multipart/byteranges: the
+    /// Content-Type, boundary pinned to BOUNDARY.
+    content_type: ?[]const u8,
     body: []const u8,
 };
 
@@ -342,9 +380,9 @@ pub const Case = struct {
 		for i, h := range c.headers {
 			hs[i] = zigStr(h)
 		}
-		fmt.Fprintf(&b, "    .{ .id = %s, .area = .%s, .method = %s, .target = %s, .headers = %s, .strong = %v, .status = %d, .location = %s, .content_range = %s, .content_length = %s, .body = %s },\n",
+		fmt.Fprintf(&b, "    .{ .id = %s, .area = .%s, .method = %s, .target = %s, .headers = %s, .strong = %v, .status = %d, .location = %s, .content_range = %s, .content_length = %s, .content_type = %s, .body = %s },\n",
 			zigStr(c.id), c.area, zigStr(c.method), zigStr(c.target), zlist(hs), c.strong, a.status,
-			optStr(a.location), optStr(a.contentRange), optStr(a.contentLength), zigStr(string(a.body)))
+			optStr(a.location), optStr(a.contentRange), optStr(a.contentLength), optStr(multipartType(a.contentType)), zigStr(string(a.body)))
 	}
 	b.WriteString("};\n")
 
@@ -366,6 +404,14 @@ pub const Case = struct {
 	if err := os.WriteFile(*out, b.Bytes(), 0o644); err != nil {
 		fail(err)
 	}
+}
+
+// multipartType is the Content-Type when it is multipart/byteranges, else "".
+func multipartType(ct string) string {
+	if strings.HasPrefix(ct, "multipart/byteranges") {
+		return ct
+	}
+	return ""
 }
 
 func fail(err error) {

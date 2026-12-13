@@ -154,6 +154,119 @@ fn checkCbc(comptime Cipher: type, comptime key_len: usize, v: vectors.Vector) !
         prev = blk.*;
     }
     try testing.expectEqualSlices(u8, ct[0..n], enc[0..n]);
+
+    // The library's own encryptCbc, one call and block by block through one Cbc state.
+    var lib = pt;
+    try des.encryptCbc(cipher, iv, lib[0..n]);
+    try testing.expectEqualSlices(u8, ct[0..n], lib[0..n]);
+    var st = des.Cbc.init(iv);
+    var streamed = pt;
+    i = 0;
+    while (i < n) : (i += 8) try st.encrypt(cipher, streamed[i..][0..8]);
+    try testing.expectEqualSlices(u8, ct[0..n], streamed[0..n]);
+    try testing.expectEqualSlices(u8, ct[n - 8 .. n], &st.prev);
+}
+
+fn checkEcb(comptime Cipher: type, comptime key_len: usize, v: vectors.Vector) !void {
+    const cipher = Cipher.init(hex(key_len, v.key));
+    var pt: [128]u8 = undefined;
+    var ct: [128]u8 = undefined;
+    const n = v.pt.len / 2;
+    _ = try std.fmt.hexToBytes(pt[0..n], v.pt);
+    _ = try std.fmt.hexToBytes(ct[0..n], v.ct);
+    var buf = pt;
+    try des.encryptEcb(cipher, buf[0..n]);
+    try testing.expectEqualSlices(u8, ct[0..n], buf[0..n]);
+    try des.decryptEcb(cipher, buf[0..n]);
+    try testing.expectEqualSlices(u8, pt[0..n], buf[0..n]);
+}
+
+test "openssl oracle: DES-EDE3-ECB and DES-ECB (legacy provider), encrypt and decrypt" {
+    try testing.expect(vectors.tdes_ecb.len >= 12 and vectors.des_ecb.len >= 12);
+    for (vectors.tdes_ecb) |v| try checkEcb(des.TripleDes, 24, v);
+    for (vectors.des_ecb) |v| try checkEcb(des.Des, 8, v);
+}
+
+test "FIPS 81 worked examples: DES ECB and CBC over 'Now is the time for all '" {
+    // Key 0123456789abcdef, IV 1234567890abcdef; values cross-checked with openssl des-cbc / des-ecb.
+    const d = des.Des.init(hex(8, "0123456789abcdef"));
+    const msg = "Now is the time for all ";
+    var buf: [24]u8 = undefined;
+    @memcpy(&buf, msg);
+    try des.encryptEcb(d, buf[0..8]);
+    try testing.expectEqualSlices(u8, &hex(8, "3fa40e8a984d4815"), buf[0..8]);
+    @memcpy(&buf, msg);
+    try des.encryptCbc(d, hex(8, "1234567890abcdef"), &buf);
+    try testing.expectEqualSlices(u8, &hex(24, "e5c7cdde872bf27c43e934008c389c0f683788499a7c05f6"), &buf);
+    try des.decryptCbc(d, hex(8, "1234567890abcdef"), &buf);
+    try testing.expectEqualSlices(u8, msg, &buf);
+}
+
+test "Cbc: calls over pieces equal one call, in both directions, at every split of 1..6 blocks" {
+    var prng = std.Random.DefaultPrng.init(0xDE5CBC);
+    const rnd = prng.random();
+    var key: [24]u8 = undefined;
+    rnd.bytes(&key);
+    const t = des.TripleDes.init(key);
+    var iv: [8]u8 = undefined;
+    rnd.bytes(&iv);
+    var pt: [48]u8 = undefined;
+    rnd.bytes(&pt);
+    var blocks: usize = 1;
+    while (blocks <= 6) : (blocks += 1) {
+        const n = blocks * 8;
+        var whole = pt;
+        try des.encryptCbc(t, iv, whole[0..n]);
+        var cut: usize = 0;
+        while (cut <= n) : (cut += 8) {
+            var st = des.Cbc.init(iv);
+            var enc = pt;
+            try st.encrypt(t, enc[0..cut]);
+            try st.encrypt(t, enc[cut..n]);
+            try testing.expectEqualSlices(u8, whole[0..n], enc[0..n]);
+            try testing.expectEqualSlices(u8, whole[n - 8 .. n], &st.prev);
+
+            var dt = des.Cbc.init(iv);
+            var dec = whole;
+            try dt.decrypt(t, dec[0..cut]);
+            try dt.decrypt(t, dec[cut..n]);
+            try testing.expectEqualSlices(u8, pt[0..n], dec[0..n]);
+            try testing.expectEqualSlices(u8, &st.prev, &dt.prev);
+        }
+    }
+}
+
+test "encryptCbc / encryptEcb / decryptEcb: bad length refused, buffer and Cbc state untouched; pointer cipher; empty buffer" {
+    var t = des.TripleDes.init(@splat(9));
+    var st = des.Cbc.init(@splat(5));
+    var buf: [17]u8 = @splat(0xaa);
+    for ([_]usize{ 1, 7, 9, 15, 17 }) |n| {
+        try testing.expectError(error.InvalidLength, des.encryptCbc(t, @splat(0), buf[0..n]));
+        try testing.expectError(error.InvalidLength, des.encryptEcb(t, buf[0..n]));
+        try testing.expectError(error.InvalidLength, des.decryptEcb(t, buf[0..n]));
+        try testing.expectError(error.InvalidLength, st.encrypt(t, buf[0..n]));
+        try testing.expectError(error.InvalidLength, st.decrypt(t, buf[0..n]));
+    }
+    for (buf) |b| try testing.expectEqual(@as(u8, 0xaa), b);
+    try testing.expectEqual(@as([8]u8, @splat(5)), st.prev);
+    var empty: [0]u8 = .{};
+    try des.encryptCbc(&t, @splat(0), &empty);
+    try des.encryptEcb(&t, &empty);
+    var a: [16]u8 = @splat(1);
+    var b = a;
+    try des.encryptCbc(&t, @splat(0), &a);
+    try des.encryptCbc(t, @splat(0), &b);
+    try testing.expectEqualSlices(u8, &a, &b);
+}
+
+test "ECB shows structure, CBC does not: equal plaintext blocks" {
+    const d = des.Des.init(@splat(0x13));
+    var e: [16]u8 = @splat(7);
+    try des.encryptEcb(d, &e);
+    try testing.expectEqualSlices(u8, e[0..8], e[8..16]);
+    var c: [16]u8 = @splat(7);
+    try des.encryptCbc(d, @splat(0), &c);
+    try testing.expect(!std.mem.eql(u8, c[0..8], c[8..16]));
 }
 
 test "openssl oracle: DES-EDE3-CBC, encrypt and decrypt" {
@@ -352,4 +465,164 @@ test "init, initInto and init2Into agree" {
     var d: des.Des = undefined;
     des.Des.initInto(&d, key[0..8]);
     try testing.expectEqualSlices(u64, &des.Des.init(key[0..8].*).subkeys, &d.subkeys);
+}
+
+// ---- stream modes: CFB-64, OFB-64, CTR ----
+
+const Mode = enum { cfb, ofb, ctr };
+
+/// One call of `mode` over `buf` in the given direction, split at every offset in `cuts` (ascending).
+fn runMode(comptime mode: Mode, cipher: anytype, iv: [8]u8, buf: []u8, cuts: []const usize, decrypt: bool) void {
+    var st = switch (mode) {
+        .cfb => des.Cfb.init(iv),
+        .ofb => des.Ofb.init(iv),
+        .ctr => des.Ctr.init(iv),
+    };
+    defer st.wipe();
+    var from: usize = 0;
+    for (0..cuts.len + 1) |k| {
+        const to = if (k < cuts.len) cuts[k] else buf.len;
+        const piece = buf[from..to];
+        switch (mode) {
+            .cfb => if (decrypt) st.decrypt(cipher, piece) else st.encrypt(cipher, piece),
+            .ofb, .ctr => st.xor(cipher, piece),
+        }
+        from = to;
+    }
+}
+
+fn checkStream(comptime mode: Mode, comptime Cipher: type, comptime key_len: usize, v: vectors.Vector) !void {
+    const cipher = Cipher.init(hex(key_len, v.key));
+    const iv = hex(8, v.iv);
+    var pt: [128]u8 = undefined;
+    var ct: [128]u8 = undefined;
+    const n = v.pt.len / 2;
+    _ = try std.fmt.hexToBytes(pt[0..n], v.pt);
+    _ = try std.fmt.hexToBytes(ct[0..n], v.ct);
+    var buf = pt;
+    runMode(mode, cipher, iv, buf[0..n], &.{}, false);
+    try testing.expectEqualSlices(u8, ct[0..n], buf[0..n]);
+    runMode(mode, &cipher, iv, buf[0..n], &.{}, true);
+    try testing.expectEqualSlices(u8, pt[0..n], buf[0..n]);
+    // Byte by byte (the worst split) gives the same bytes.
+    var one = pt;
+    var cuts: [128]usize = undefined;
+    for (cuts[0..n], 0..) |*c, k| c.* = k;
+    runMode(mode, cipher, iv, one[0..n], cuts[0..n], false);
+    try testing.expectEqualSlices(u8, ct[0..n], one[0..n]);
+}
+
+test "openssl oracle: DES-EDE3-CFB, DES-EDE3-OFB, DES-CFB, DES-OFB (odd lengths too), both directions" {
+    try testing.expect(vectors.tdes_cfb.len >= 12 and vectors.tdes_ofb.len >= 12);
+    for (vectors.tdes_cfb) |v| try checkStream(.cfb, des.TripleDes, 24, v);
+    for (vectors.tdes_ofb) |v| try checkStream(.ofb, des.TripleDes, 24, v);
+    for (vectors.des_cfb) |v| try checkStream(.cfb, des.Des, 8, v);
+    for (vectors.des_ofb) |v| try checkStream(.ofb, des.Des, 8, v);
+}
+
+test "CTR (RFC 4344 3des-ctr counter): OpenSSL ECB of the counter blocks, including the 2^64 wrap" {
+    try testing.expect(vectors.tdes_ctr.len >= 12);
+    var wraps: usize = 0;
+    for (vectors.tdes_ctr) |v| {
+        try checkStream(.ctr, des.TripleDes, 24, v);
+        if (std.mem.eql(u8, v.iv, "fffffffffffffffe") and v.pt.len > 16) wraps += 1;
+    }
+    try testing.expect(wraps >= 4); // vectors whose counter passes ffffffffffffffff -> 0
+}
+
+test "CTR: counter increments big-endian across byte and word boundaries; keystream is E(counter)" {
+    const t = des.TripleDes.init(@splat(0x5a));
+    const starts = [_][8]u8{
+        hex(8, "00000000000000ff"), hex(8, "000000000000ffff"), hex(8, "00000000ffffffff"),
+        hex(8, "ffffffffffffffff"), hex(8, "0102030405060708"),
+    };
+    for (starts) |iv| {
+        var buf: [24]u8 = @splat(0); // zero plaintext -> output is the keystream
+        runMode(.ctr, t, iv, &buf, &.{}, false);
+        var c = std.mem.readInt(u64, &iv, .big);
+        for (0..3) |blk| {
+            var cb: [8]u8 = undefined;
+            std.mem.writeInt(u64, &cb, c, .big);
+            var want: [8]u8 = undefined;
+            t.encryptBlock(&want, &cb);
+            try testing.expectEqualSlices(u8, &want, buf[blk * 8 ..][0..8]);
+            c +%= 1;
+        }
+    }
+}
+
+test "stream modes: every split of a short message (all 1- and 2-cut positions) equals one call, both directions, state agrees" {
+    var prng = std.Random.DefaultPrng.init(0xDE5C7F);
+    const rnd = prng.random();
+    var key: [24]u8 = undefined;
+    rnd.bytes(&key);
+    const t = des.TripleDes.init(key);
+    var iv: [8]u8 = undefined;
+    rnd.bytes(&iv);
+    var pt: [21]u8 = undefined;
+    rnd.bytes(&pt);
+    inline for (.{ Mode.cfb, Mode.ofb, Mode.ctr }) |mode| {
+        var n: usize = 0;
+        while (n <= pt.len) : (n += 1) {
+            var whole = pt;
+            runMode(mode, t, iv, whole[0..n], &.{}, false);
+            var a: usize = 0;
+            while (a <= n) : (a += 1) {
+                var b: usize = a;
+                while (b <= n) : (b += 1) {
+                    var enc = pt;
+                    runMode(mode, t, iv, enc[0..n], &.{ a, b }, false);
+                    try testing.expectEqualSlices(u8, whole[0..n], enc[0..n]);
+                    var dec = whole;
+                    runMode(mode, t, iv, dec[0..n], &.{ a, b }, true);
+                    try testing.expectEqualSlices(u8, pt[0..n], dec[0..n]);
+                }
+            }
+        }
+    }
+}
+
+test "stream modes: empty buffer is a no-op; wipe zeroes the secret state; pointer cipher" {
+    var t = des.TripleDes.init(@splat(0x33));
+    var cfb = des.Cfb.init(@splat(1));
+    var ofb = des.Ofb.init(@splat(1));
+    var ctr = des.Ctr.init(@splat(1));
+    cfb.encrypt(&t, &.{});
+    ofb.xor(&t, &.{});
+    ctr.xor(&t, &.{});
+    try testing.expectEqual(@as(u8, 8), cfb.pos);
+    try testing.expectEqualSlices(u8, &@as([8]u8, @splat(1)), &ctr.ctr);
+    var buf: [11]u8 = @splat(7);
+    cfb.encrypt(&t, &buf);
+    ofb.xor(&t, &buf);
+    ctr.xor(&t, &buf);
+    try testing.expect(cfb.pos != 8 and !std.mem.allEqual(u8, &cfb.ks, 0));
+    try testing.expect(!std.mem.allEqual(u8, &ofb.reg, 0) and !std.mem.allEqual(u8, &ctr.ks, 0));
+    cfb.wipe();
+    ofb.wipe();
+    ctr.wipe();
+    try testing.expect(std.mem.allEqual(u8, &cfb.reg, 0) and std.mem.allEqual(u8, &cfb.ks, 0));
+    try testing.expect(std.mem.allEqual(u8, &ofb.reg, 0) and std.mem.allEqual(u8, &ctr.ks, 0));
+    // After a wipe the next byte starts a fresh keystream block (no leftover position).
+    try testing.expectEqual(@as(u8, 8), cfb.pos);
+    try testing.expectEqual(@as(u8, 8), ofb.pos);
+    try testing.expectEqual(@as(u8, 8), ctr.pos);
+}
+
+test "CFB and OFB: first block is E(IV) xor plaintext; CFB feeds ciphertext back, OFB does not" {
+    const t = des.TripleDes.init(@splat(0x11));
+    const iv = hex(8, "0011223344556677");
+    var e: [8]u8 = undefined;
+    t.encryptBlock(&e, &iv);
+    var c: [16]u8 = @splat(0);
+    runMode(.cfb, t, iv, &c, &.{}, false);
+    try testing.expectEqualSlices(u8, &e, c[0..8]);
+    var e2: [8]u8 = undefined;
+    t.encryptBlock(&e2, c[0..8]); // CFB: next keystream block = E(previous ciphertext)
+    try testing.expectEqualSlices(u8, &e2, c[8..16]);
+    var o: [16]u8 = @splat(0);
+    runMode(.ofb, t, iv, &o, &.{}, false);
+    var e3: [8]u8 = undefined;
+    t.encryptBlock(&e3, &e); // OFB: E(E(IV))
+    try testing.expectEqualSlices(u8, &e3, o[8..16]);
 }

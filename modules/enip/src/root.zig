@@ -3115,6 +3115,133 @@ test "ethernet link object: refusals" {
     }
 }
 
+// ── Message Router and Port objects ──────────────────────────────────────────
+// Expected octets are re-derived from the object descriptions (Vol 1 ch. 5-3,
+// Vol 2 ch. 3-7), not captured from a foreign stack.
+
+test "message router object: object list follows what is served, connection counts follow the slots" {
+    var target = Adapter.init(.{}, &.{});
+    var keep: [512]u8 = undefined;
+    var rb: [64]u8 = undefined;
+    const class = @backingInt(ClassCode.message_router);
+    const r1 = try routed(&target, try cip.getAttributeSingle(class, 1, 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.success, r1.general_status);
+    // 9 classes: identity, router, conn mgr, program name, PCCC, symbol, port, TCP/IP, Ethernet link.
+    try testing.expectEqualSlices(u8, &.{
+        9,    0, 0x01, 0, 0x02, 0, 0x06, 0, 0x64, 0, 0x67, 0,
+        0x6B, 0, 0xF4, 0, 0xF5, 0, 0xF6, 0,
+    }, r1.data);
+    const r2 = try routed(&target, try cip.getAttributeSingle(class, 1, 2, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 4, 0 }, r2.data);
+    const r3 = try routed(&target, try cip.getAttributeSingle(class, 1, 3, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, r3.data);
+    target.connections[1].in_use = true;
+    target.connections[3].in_use = true;
+    const r4 = try routed(&target, try cip.getAttributeSingle(class, 1, 3, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 2, 0 }, r4.data);
+
+    // Withholding objects removes them from the list.
+    var bare = Adapter.init(.{ .port = null, .tcpip = null, .ethernet_link = null }, &.{});
+    const b = try routed(&bare, try cip.getAttributeSingle(class, 1, 1, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 6, 0, 0x01, 0, 0x02, 0, 0x06, 0, 0x64, 0, 0x67, 0, 0x6B, 0 }, b.data);
+
+    // Refusals: attribute 4 (not served), instance 2, no attribute, Get_Attributes_All.
+    const na = try routed(&target, try cip.getAttributeSingle(class, 1, 4, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.attribute_not_supported, na.general_status);
+    const bi = try routed(&target, try cip.getAttributeSingle(class, 2, 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, bi.general_status);
+}
+
+test "port object: type, number and the link object path; refusals" {
+    var target = Adapter.init(.{}, &.{});
+    var keep: [512]u8 = undefined;
+    var rb: [64]u8 = undefined;
+    const class = @backingInt(ClassCode.port);
+    const t = try routed(&target, try cip.getAttributeSingle(class, 1, 1, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 4, 0 }, t.data);
+    const n = try routed(&target, try cip.getAttributeSingle(class, 1, 2, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 2, 0 }, n.data);
+    // The same padded path the TCP/IP object's Physical Link attribute carries.
+    const l = try routed(&target, try cip.getAttributeSingle(class, 1, 3, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0x20, 0xF6, 0x24, 0x01 }, l.data);
+    const tp = try routed(&target, try cip.getAttributeSingle(@backingInt(ClassCode.tcp_ip_interface), 1, 4, &rb), &keep);
+    try testing.expectEqualSlices(u8, l.data, tp.data);
+
+    for ([_]u32{ 4, 7, 10, 0 }) |a| {
+        const r = try routed(&target, try cip.getAttributeSingle(class, 1, a, &rb), &keep);
+        try testing.expectEqual(cip.GeneralStatus.attribute_not_supported, r.general_status);
+    }
+    const bi = try routed(&target, try cip.getAttributeSingle(class, 2, 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, bi.general_status);
+
+    var custom = Adapter.init(.{ .port = .{ .port_number = 7, .link_instance = 0 } }, &.{});
+    const c = try routed(&custom, try cip.getAttributeSingle(class, 1, 3, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 0, 0 }, c.data);
+    const cn = try routed(&custom, try cip.getAttributeSingle(class, 1, 2, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 7, 0 }, cn.data);
+
+    var without = Adapter.init(.{ .port = null }, &.{});
+    const w = try routed(&without, try cip.getAttributeSingle(class, 1, 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, w.general_status);
+}
+
+test "message router and port objects: refusals follow the Ethernet Link object's" {
+    // Same shape as "ethernet link object: refusals": attributes past 16 bits are
+    // `attribute_not_supported`, a path with no instance (the class level) is
+    // `path_destination_unknown`, a path with no attribute is `path_segment_error`.
+    var target = Adapter.init(.{}, &.{});
+    var keep: [512]u8 = undefined;
+    var rb: [64]u8 = undefined;
+    var rq: [32]u8 = undefined;
+    for ([_]u32{ @backingInt(ClassCode.message_router), @backingInt(ClassCode.port) }) |class| {
+        for ([_]u32{ 0x10001, 0x1_0000 }) |a| {
+            const r = try routed(&target, try cip.getAttributeSingle(class, 1, a, &rb), &keep);
+            try testing.expectEqual(cip.GeneralStatus.attribute_not_supported, r.general_status);
+        }
+        var pb: [8]u8 = undefined;
+        var b = epath.Builder.init(&pb);
+        try b.class(class);
+        try b.attribute(1);
+        const noinst = try (cip.Request{ .service = 0x0E, .path = b.bytes(), .data = &.{} }).encode(&rq);
+        const ri = try routed(&target, noinst, &keep);
+        try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, ri.general_status);
+        var pb2: [8]u8 = undefined;
+        var b2 = epath.Builder.init(&pb2);
+        try b2.class(class);
+        try b2.instance(1);
+        const noattr = try (cip.Request{ .service = 0x0E, .path = b2.bytes(), .data = &.{} }).encode(&rq);
+        const ra = try routed(&target, noattr, &keep);
+        try testing.expectEqual(cip.GeneralStatus.path_segment_error, ra.general_status);
+        const inst0 = try routed(&target, try cip.getAttributeSingle(class, 0, 1, &rb), &keep);
+        try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, inst0.general_status);
+    }
+}
+
+test "port object: the link path carries the configured instance" {
+    var target = Adapter.init(.{ .port = .{ .link_instance = 5 } }, &.{});
+    var keep: [512]u8 = undefined;
+    var rb: [64]u8 = undefined;
+    const r = try routed(&target, try cip.getAttributeSingle(@backingInt(ClassCode.port), 1, 3, &rb), &keep);
+    try testing.expectEqualSlices(u8, &.{ 2, 0, 0x20, 0xF6, 0x24, 5 }, r.data);
+}
+
+test "stdobj.messageRouterAttribute: a buffer or a count that cannot hold the answer is TooLong" {
+    var buf: [2 + 2 * 65536]u8 = undefined;
+    const three: [3]u16 = .{ 1, 2, 6 };
+    const st: stdobj.MessageRouterState = .{ .number_available = 4, .number_active = 1 };
+    // Object list: a UINT count and one UINT per class.
+    try testing.expectEqual(@as(?usize, 8), try stdobj.messageRouterAttribute(&three, st, 1, buf[0..8]));
+    try testing.expectError(error.TooLong, stdobj.messageRouterAttribute(&three, st, 1, buf[0..7]));
+    // The count is a UINT: 65536 classes cannot be told.
+    const big: [65536]u16 = @splat(0);
+    try testing.expectError(error.TooLong, stdobj.messageRouterAttribute(&big, st, 1, &buf));
+    // Number Available and Number Active are one UINT each.
+    for ([_]u16{ 2, 3 }) |attr| {
+        try testing.expectEqual(@as(?usize, 2), try stdobj.messageRouterAttribute(&three, st, attr, buf[0..2]));
+        try testing.expectError(error.TooLong, stdobj.messageRouterAttribute(&three, st, attr, buf[0..1]));
+    }
+}
+
 test "ethernet link object: the client reads it, next to the TCP/IP object that points at it" {
     var target = Adapter.init(.{ .ethernet_link = .{ .interface_speed = 10, .interface_flags = 0x0E } }, &.{});
     var paired = PairedTransport{ .target = &target };

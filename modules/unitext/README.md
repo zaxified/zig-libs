@@ -1,7 +1,7 @@
 # unitext
 
 Unicode text algorithms on UTF-8 strings, Unicode 18.0.0: **full case mapping**
-(`lower`, `upper`, `title`, `capitalize`, `swapcase`, `casefold`; ß → SS, ŉ → ʼN,
+(`lower`, `upper`, `title`, `titleWords` (UAX #29 word-boundary titlecase), `capitalize`, `swapcase`, `casefold`; ß → SS, ŉ → ʼN,
 İ → i̇, Final_Sigma), **normalization** (`normalize` NFC / NFD / NFKC / NFKD,
 `quickCheck`, `isNormalized`), **`unaccent`** (`"ŽLUŤOUČKÝ KŮŇ"` → `"ZLUTOUCKY KUN"`,
 `Łódź` → `Lodz`, `Straße` → `Strasse`) and the Python-`str` **classification**

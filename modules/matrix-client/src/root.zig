@@ -8,6 +8,8 @@
 //!   - `client.zig` — sends the requests over `http`, keeps the session.
 //!
 //! The first three do no I/O. Message encryption is not here.
+//!
+//! `Client` may be used from several tasks; `Rooms` by one at a time.
 
 const std = @import("std");
 
@@ -26,6 +28,7 @@ pub const meta = .{
 pub const api = @import("api.zig");
 pub const sync = @import("sync.zig");
 pub const rooms = @import("rooms.zig");
+pub const media = @import("media.zig");
 pub const client = @import("client.zig");
 
 pub const Client = client.Client;
@@ -37,5 +40,10 @@ pub const discover = client.discover;
 test {
     _ = @import("client_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("snapshot_test.zig");
+    _ = @import("sdk_base_test.zig");
+    _ = @import("media_test.zig");
+    _ = @import("audit_test.zig");
     _ = @import("homeserver_interop.zig");
+    _ = @import("panic_test.zig");
 }

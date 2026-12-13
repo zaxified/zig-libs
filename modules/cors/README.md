@@ -277,8 +277,8 @@ instead.
 
 rs/cors `Debug` logging (the pure gates `allowOriginValue`, `methodTokenAllowed`, `requestedHeadersAllowed`
 are public if you want to log a decision yourself), a request-aware origin function
-(`AllowOriginRequestFunc`/`AllowOriginVaryRequestFunc`) and `OptionsSuccessStatus` (a status other than 204)
-are not offered; reasons and the one open idea are in SPEC.md *What is deliberately not done* and
+(`AllowOriginRequestFunc`/`AllowOriginVaryRequestFunc`)
+are not offered (`OptionsSuccessStatus` is `Options.preflight_status`, 2xx only, default 204); reasons and the one open idea are in SPEC.md *What is deliberately not done* and
 *Backlog / deferred*.
 
 ## Verification
