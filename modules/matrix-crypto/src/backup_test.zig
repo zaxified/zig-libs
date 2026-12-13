@@ -789,10 +789,11 @@ test "which key of a session is kept elsewhere" {
 }
 
 test "whether a key was shared with later members is the word of all that is passed on" {
-    const Case = struct { whole: bool, claimed: bool, want: bool };
+    const Case = struct { said: bool = true, whole: bool, claimed: bool, want: bool };
     for ([_]Case{
         .{ .whole = true, .claimed = true, .want = true },
         .{ .whole = true, .claimed = false, .want = false },
+        .{ .said = false, .whole = true, .claimed = true, .want = false },
         // It adds nothing: what its sender said counts.
         .{ .whole = false, .claimed = false, .want = true },
     }) |c| {
@@ -805,7 +806,7 @@ test "whether a key was shared with later members is the word of all that is pas
         const early = try exportedKey(b);
         _ = try b.event("$0", try b.text(room, "zero"));
         const late = try exportedKey(b);
-        _ = try r.p.give(&b.f, "m.room_key", try set(a, try b.key(), &.{"shared_history"}, .{ .bool = true }));
+        _ = try r.p.give(&b.f, "m.room_key", try set(a, try b.key(), &.{"shared_history"}, .{ .bool = c.said }));
         const other = try set(a, if (c.whole) early else late, &.{"sender_key"}, .{ .string = gossip_test.backup_key });
         _ = try r.import(try b.sessionId(), try r.sealed(try set(a, other, &.{"shared_history"}, .{ .bool = c.claimed })));
         try testing.expectEqual(2, try w.stored(.inbound));

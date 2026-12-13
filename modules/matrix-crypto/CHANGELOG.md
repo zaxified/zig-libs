@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — No change for callers: the mutation audit of the whole module is closed,
+  and the private keys that one device gives another are measured with ctgrind too.
 - **2026-12-13** — A device that has lost its Olm key while a one-time key of it was asked
   for is no longer asked about again and again.
 - **2026-12-13** — A stored verification that lacks what its step needs, and stored

@@ -731,14 +731,44 @@ test "a stored verification without the other device" {
         var r = try p.stored(0);
         try testing.expectEqual(.ready, r.stage);
         r.devices = &.{};
-        var t: txn.Txn = undefined;
-        t.begin(&p.w.m);
-        defer t.end();
-        try t.put(.verifications, try t.key(&.{ bob, p.id }), r);
-        try t.commit(.durable);
-        try testing.expectError(error.CorruptStore, p.w.m.verification(p.w.a(), bob, p.id));
-        try testing.expectError(error.CorruptStore, p.w.m.startSas(p.w.fixed.io(), t0, bob, p.id));
+        for ([_]@TypeOf(r.stage){ r.stage, .requested, .cancelled }) |stage| for ([_]bool{ true, false }) |we_asked| {
+            r.stage = stage;
+            r.we_asked = we_asked;
+            {
+                var t: txn.Txn = undefined;
+                t.begin(&p.w.m);
+                defer t.end();
+                try t.put(.verifications, try t.key(&.{ bob, p.id }), r);
+                try t.commit(.durable);
+            }
+            // Our question to a room is the one that may stay without an answer.
+            if (in_room and we_asked and stage != .ready) {
+                try testing.expectEqual(null, (try p.w.m.verification(p.w.a(), bob, p.id)).?.device);
+                continue;
+            }
+            try testing.expectError(error.CorruptStore, p.w.m.verification(p.w.a(), bob, p.id));
+            try testing.expectError(error.CorruptStore, p.w.m.startSas(p.w.fixed.io(), t0, bob, p.id));
+        };
     }
+}
+
+test "questions of strangers in a room make way for two others at once" {
+    var r: Reader = undefined;
+    try r.init();
+    defer r.w.deinit();
+    const a = r.w.a();
+    for (0..verification.max_with_others) |i| {
+        const id = try a.print("$ask{d}", .{i});
+        const e = try set(a, try r.asks(id), &.{"sender"}, .{ .string = try a.print("@u{d}:example.org", .{i}) });
+        try testing.expect((try r.give(room, e)).?.state == .asked);
+    }
+    try r.w.sync(&.{}, &.{});
+    const before = try r.w.stored(.meta);
+    const two = [_]Value{ try flow.request(a, bob, "D1", "a", t0), try flow.request(a, bob, "D2", "b", t0) };
+    const got = try r.w.m.receiveSync(a, r.w.fixed.io(), t0, .{ .to_device = &two, .next_batch = "s" });
+    for (got.to_device) |e| try testing.expect(e.verification.state == .asked);
+    try testing.expectEqual(verification.max_with_others, try r.w.stored(.verifications));
+    try testing.expectEqual(before - 2, try r.w.stored(.meta)); // nothing is left of their questions
 }
 
 test "a stored verification that lacks what its step needs" {
