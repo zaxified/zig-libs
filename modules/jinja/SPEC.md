@@ -423,6 +423,17 @@ is not, so the two are not the same file.
   `zig build check-interop` compiles it without running it.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-12-13 (host functions, the name-order fix, the call-block `caller` fix: `evalCall`,
+  `callValue`, `callFunction`, `narrowError`, `failWith`, `cutUtf8`, `Args.expect`, `addFunction`, the
+  `renderTo` diagnostic reset):** 61 mutants (schemata, one ReleaseSafe build, one run each), 59 killed,
+  2 equivalent, 0 open. Expected values come from Jinja2 3.1.6 (`host_*`, `shadow_*`, `call_block_*` corpus cases) or from the
+  bound the code states (`function_test.zig`). Equivalent: (1) `@min(text.len, self.host_msg.len)` in the message sink: the
+  only producer is `failWith`, whose buffer is `message_cap` bytes, the size of `host_msg`, so the minimum is always
+  `text.len`; (2) `back < 4` in `cutUtf8`: a lead byte found on the fourth step of the walk starts a 4-byte
+  sequence that is complete, which the loop would return unchanged anyway. The run found three gaps, now
+  tested: `failWith` text that ends exactly on a character boundary hid the cut (a 1-byte prefix now
+  misaligns it), `BadArgument` passing through `Ctx.call`, and `evalCall` taking a `{% call %}` body into a
+  nested call (a defect, fixed: `call_block_nested_call_in_args`).
 - **Delta mutation 2026-11-27 (code since the 2026-11-17 card: delimiters, line statements, urlize,
   pprint, lorem):** 406 mutants, 379 killed, 24 equivalent, 3 unobservable, 0 open. Expected values in
   `src/mutation_test.zig` come from Jinja2 3.1.6 / CPython 3.14 `pprint`, never from this module. The
