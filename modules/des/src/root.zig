@@ -471,6 +471,121 @@ pub fn decryptEcb(cipher: anytype, buf: []u8) error{InvalidLength}!void {
     }
 }
 
+/// CFB-64 (full-block feedback, SP 800-38A section 6.3; OpenSSL `des-ede3-cfb` / `des-cfb`). A stream
+/// mode: the buffer may have any length and a message may be cut anywhere, in either direction, so
+/// calls over pieces equal one call. Encryption and decryption only use the cipher's ENCRYPT
+/// direction. The state is the feedback register (the previous ciphertext block, the IV before the
+/// first) plus the current keystream block; the keystream is secret, so call `wipe`. Use one value
+/// for one direction of one message. Never reuse an IV under the same key.
+pub const Cfb = struct {
+    reg: [8]u8,
+    ks: [8]u8 = @splat(0),
+    /// Bytes of `ks` already used; 8 means the next byte starts a fresh block.
+    pos: u8 = block_length,
+
+    pub fn init(iv: [8]u8) Cfb {
+        return .{ .reg = iv };
+    }
+
+    /// Encrypt `buf` in place and advance the state. `cipher` is a `Des` or `TripleDes` (value or pointer).
+    pub fn encrypt(self: *Cfb, cipher: anytype, buf: []u8) void {
+        for (buf) |*b| {
+            if (self.pos == block_length) self.refill(cipher);
+            b.* ^= self.ks[self.pos];
+            self.reg[self.pos] = b.*;
+            self.pos += 1;
+        }
+    }
+
+    /// Decrypt `buf` in place and advance the state.
+    pub fn decrypt(self: *Cfb, cipher: anytype, buf: []u8) void {
+        for (buf) |*b| {
+            if (self.pos == block_length) self.refill(cipher);
+            const c = b.*;
+            b.* = c ^ self.ks[self.pos];
+            self.reg[self.pos] = c;
+            self.pos += 1;
+        }
+    }
+
+    fn refill(self: *Cfb, cipher: anytype) void {
+        cipher.encryptBlock(&self.ks, &self.reg);
+        self.pos = 0;
+    }
+
+    /// Zero the register and the keystream block (the keystream is secret).
+    pub fn wipe(self: *Cfb) void {
+        std.crypto.secureZero(u8, &self.reg);
+        std.crypto.secureZero(u8, &self.ks);
+        self.pos = block_length;
+    }
+};
+
+/// OFB-64 (SP 800-38A section 6.4; OpenSSL `des-ede3-ofb` / `des-ofb`): the keystream is the
+/// iterated encryption of the IV, independent of the data. `xor` encrypts and decrypts alike. Any
+/// buffer length, any split, as for `Cfb`. The register IS the keystream, so call `wipe`. Reusing an
+/// IV under the same key reuses the keystream.
+pub const Ofb = struct {
+    reg: [8]u8,
+    /// Bytes of `reg` already used; 8 means the next byte starts a fresh block.
+    pos: u8 = block_length,
+
+    pub fn init(iv: [8]u8) Ofb {
+        return .{ .reg = iv };
+    }
+
+    pub fn xor(self: *Ofb, cipher: anytype, buf: []u8) void {
+        for (buf) |*b| {
+            if (self.pos == block_length) {
+                cipher.encryptBlock(&self.reg, &self.reg);
+                self.pos = 0;
+            }
+            b.* ^= self.reg[self.pos];
+            self.pos += 1;
+        }
+    }
+
+    pub fn wipe(self: *Ofb) void {
+        std.crypto.secureZero(u8, &self.reg);
+        self.pos = block_length;
+    }
+};
+
+/// CTR with a 64-bit big-endian block counter, incremented modulo 2^64 after every block: the
+/// counter semantics of RFC 4344 `3des-ctr` (the "IV" is the first counter block, so SSH passes the
+/// whole initial value). `xor` encrypts and decrypts alike; any buffer length, any split, as for
+/// `Cfb`. The counter is public, the keystream block is secret (`wipe`). A counter value must never
+/// repeat under one key: with 64-bit blocks stop well before 2^32 blocks (Sweet32), and never
+/// reuse an initial value.
+pub const Ctr = struct {
+    ctr: [8]u8,
+    ks: [8]u8 = @splat(0),
+    /// Bytes of `ks` already used; 8 means the next byte starts a fresh block.
+    pos: u8 = block_length,
+
+    pub fn init(iv: [8]u8) Ctr {
+        return .{ .ctr = iv };
+    }
+
+    pub fn xor(self: *Ctr, cipher: anytype, buf: []u8) void {
+        for (buf) |*b| {
+            if (self.pos == block_length) {
+                cipher.encryptBlock(&self.ks, &self.ctr);
+                const next = std.mem.readInt(u64, &self.ctr, .big) +% 1;
+                std.mem.writeInt(u64, &self.ctr, next, .big);
+                self.pos = 0;
+            }
+            b.* ^= self.ks[self.pos];
+            self.pos += 1;
+        }
+    }
+
+    pub fn wipe(self: *Ctr) void {
+        std.crypto.secureZero(u8, &self.ks);
+        self.pos = block_length;
+    }
+};
+
 test {
     _ = @import("tests.zig");
     _ = @import("fuzz_test.zig");
