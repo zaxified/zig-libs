@@ -39,8 +39,8 @@ shape as `aescbc.unpadPkcs7`).
 **Also here (2026-12-13):** `encryptCbc`, `encryptEcb`/`decryptEcb` and `Cbc`, a one-direction CBC state
 (`init(iv)`, `encrypt`, `decrypt`; the state is the last ciphertext block, public) so a message can be
 processed in pieces of whole blocks and equal one call (Go's `cipher.NewCBCEncrypter` keeps the same
-state). A length that is not a multiple of 8 is refused with nothing modified. No padding is added,
-no counter or stream mode.
+state). A length that is not a multiple of 8 is refused with nothing modified. `Cbc` adds no padding and
+takes whole blocks only; the stream modes `Cfb`, `Ofb` and `Ctr` (any length, any split) are separate types (see Verification).
 
 **Not here:** CFB1/CFB8, EEE, padding on the encrypting side (the caller pads; `unpadPkcs7` strips), DESX, key derivation (OpenSSL's `EVP_BytesToKey` lives with the PEM reader).
 
