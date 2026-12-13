@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-12 · mutation 2026-12-12 (515/551, 36 eq) · src ec4bd62d3c89c3f9
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (oracle-validate at 1/5 scale), DNSSEC_FUZZ) · ct n/a — public key verification (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (oracle-validate at 1/5 scale), DNSSEC_FUZZ) · ct 2026-12-13 (ctgrind: ECDSA P-256/P-384 signing and key pairs, `sign` 10 / `pair` 2 in-file, all range, identity and r/s = 0 verdicts; verification is public data)
 
 **Performance:** not measured
 
@@ -200,7 +200,11 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
 - **Fuzz** (`src/fuzz_test.zig` and the harnesses beside their corpora): the parsers and `validate` under testkit's
   deterministic driver as `DNSSEC_FUZZ`; a genuine RRset is secure, a damaged signature bogus, damaged wire never
   panics; fixed-seed reach checks run in every test run.
-- **Constant time:** n/a (public-key verification).
+- **Constant time:** verification handles public data only. Signing (`sign.zig`) is secret work: ECDSA runs in `p256` /
+  `p384` (std's base-point multiplication can branch on the secret, CONVENTIONS.md § 7.1), RSA in `rsa`, Ed448 in
+  `ed448`, Ed25519 in std. ctgrind rows `sign` (`signRrset` with a tainted P-256 and P-384 scalar) and `pair`
+  (`ecdsaPairFromScalar`), each in a harness that multiplies the base point only; counts in
+  `scripts/checks/ctgrind-expected.tsv`. Not measured here: RSA and Ed448 (measured in their modules), Ed25519 (std's).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
 - **Delta mutation 2026-11-25:** 127 mutants over the files added since 2026-11-17 (`sign.zig`, `rollover.zig`, `walk.zig`, each whole) and the 2026-11-27 `signRrset` burn; 121 killed, 6 equivalent (unreachable or cost-only). The burn mutants are killed by the ReleaseFast stack probe.

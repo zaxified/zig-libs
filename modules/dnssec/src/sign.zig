@@ -5,13 +5,18 @@
 //! through `validate` by construction (and the tests run exactly that).
 //!
 //! No clock and no randomness: inception and expiration are the caller's, and ECDSA signatures are
-//! deterministic (std's construction, `noise` null); RSA PKCS#1 v1.5 and Ed25519 are deterministic anyway.
+//! deterministic (P-256: std's construction, `noise` null; P-384: RFC 6979); RSA PKCS#1 v1.5 and Ed25519
+//! are deterministic anyway.
+//! ECDSA signs through the `p256` / `p384` modules, not std: in a program that multiplies only the base point
+//! std's field addition is compiled to a branch on a bit of the unblinded nonce point.
 //! Algorithms: RSASHA256 (8), RSASHA512 (10), ECDSAP256SHA256 (13), ECDSAP384SHA384 (14), ED25519 (15), ED448 (16).
 //! RSASHA1 is not offered (RFC 8624: MUST NOT sign).
 
 const std = @import("std");
 const dns = @import("dns");
 const rsa = @import("rsa");
+const p256 = @import("p256");
+const p384 = @import("p384");
 const rdata = @import("rdata.zig");
 const wire = @import("wire.zig");
 const canonical = @import("canonical.zig");
@@ -24,6 +29,10 @@ const Ed25519 = std.crypto.sign.Ed25519;
 const ed448 = @import("ed448").ed448;
 
 /// A zone key pair for signing, by algorithm. Held by pointer (an RSA secret key is large).
+///
+/// The ECDSA pairs are std's types. Build one from the private scalar with `ecdsaPairFromScalar`, not with std's
+/// `KeyPair.fromSecretKey`, `generateDeterministic` or `generate`: those multiply the base point by the secret in
+/// your own program, where std's code can branch on it.
 pub const SigningKey = union(enum) {
     rsa_sha256: *const rsa.SecretKey,
     rsa_sha512: *const rsa.SecretKey,
@@ -119,18 +128,8 @@ fn signRrsetBody(
     const sig: []const u8 = switch (key) {
         .rsa_sha256 => |sk| rsa.signPkcs1v15(sk, std.crypto.hash.sha2.Sha256, signed, &sig_buf) catch return error.SigningFailed,
         .rsa_sha512 => |sk| rsa.signPkcs1v15(sk, std.crypto.hash.sha2.Sha512, signed, &sig_buf) catch return error.SigningFailed,
-        .ecdsa_p256 => |kp| blk: {
-            const s = kp.sign(signed, null) catch return error.SigningFailed;
-            const raw = s.toBytes();
-            @memcpy(sig_buf[0..raw.len], &raw);
-            break :blk sig_buf[0..raw.len];
-        },
-        .ecdsa_p384 => |kp| blk: {
-            const s = kp.sign(signed, null) catch return error.SigningFailed;
-            const raw = s.toBytes();
-            @memcpy(sig_buf[0..raw.len], &raw);
-            break :blk sig_buf[0..raw.len];
-        },
+        .ecdsa_p256 => |kp| try signEcdsa(p256.EcdsaP256Sha256, &kp.secret_key.bytes, signed, &sig_buf),
+        .ecdsa_p384 => |kp| try signEcdsa(p384.EcdsaP384Sha384, &kp.secret_key.bytes, signed, &sig_buf),
         .ed25519 => |kp| blk: {
             const s = kp.sign(signed, null) catch return error.SigningFailed;
             const raw = s.toBytes();
@@ -149,6 +148,46 @@ fn signRrsetBody(
     @memcpy(out[0..prefix_len], signed[0..prefix_len]);
     @memcpy(out[prefix_len..], sig);
     return out;
+}
+
+/// `r || s` (RFC 6605 §4) over `msg` with the private scalar `scalar`, through the sibling curve module `S`.
+fn signEcdsa(comptime S: type, scalar: *const [S.SecretKey.encoded_length]u8, msg: []const u8, buf: []u8) SignError![]const u8 {
+    var sk: S.SecretKey = .{ .bytes = scalar.* };
+    defer std.crypto.secureZero(u8, &sk.bytes);
+    var sig: S.Signature = undefined;
+    S.signWithSecretKey(&sig, &sk, msg, null) catch return error.SigningFailed;
+    const raw = sig.toBytes();
+    @memcpy(buf[0..raw.len], &raw);
+    return buf[0..raw.len];
+}
+
+/// The std ECDSA key pair `E.KeyPair` (P-256 or P-384) of the big-endian private scalar `scalar` (a BIND
+/// `PrivateKey:` value), its public point computed by the `p256` / `p384` module (see `SigningKey`).
+/// `error.InvalidKey` for a scalar outside [1, n - 1]; `out` is then zeroed.
+pub fn ecdsaPairFromScalar(comptime E: type, out: *E.KeyPair, scalar: *const [E.SecretKey.encoded_length]u8) error{InvalidKey}!void {
+    burn.run(burn.sign_burn, error{InvalidKey}!void, ecdsaPairBody, .{ E, out, scalar }) catch |e| {
+        std.crypto.secureZero(u8, std.mem.asBytes(out));
+        return e;
+    };
+}
+
+fn ecdsaPairBody(comptime E: type, out: *E.KeyPair, scalar: *const [E.SecretKey.encoded_length]u8) error{InvalidKey}!void {
+    const S, const order = switch (E) {
+        EcdsaP256 => .{ p256.EcdsaP256Sha256, p256.P256.scalar },
+        EcdsaP384 => .{ p384.EcdsaP384Sha384, p384.P384.scalar },
+        else => @compileError("ecdsaPairFromScalar: std's ECDSA P-256 or P-384"),
+    };
+    // p256 and std take a scalar >= n here and refuse it only when signing.
+    order.rejectNonCanonical(scalar.*, .big) catch return error.InvalidKey;
+    var sk: S.SecretKey = .{ .bytes = scalar.* };
+    defer std.crypto.secureZero(u8, &sk.bytes);
+    var pair: S.KeyPair = undefined;
+    defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+    S.KeyPair.fromSecretKeyInto(&pair, &sk) catch return error.InvalidKey;
+    out.secret_key.bytes = scalar.*;
+    const sec1 = pair.public_key.toUncompressedSec1();
+    std.valgrind.memcheck.makeMemDefined(&sec1); // ctgrind: the public key is public
+    out.public_key = E.PublicKey.fromSec1(&sec1) catch return error.InvalidKey;
 }
 
 /// DNSKEY RDATA (owned by `gpa`): flags, protocol 3, `algorithm`, `public_key` (RFC 3110 RSA / RFC 6605 ECDSA
@@ -244,6 +283,60 @@ test "signRrset: ECDSA P-256 and P-384, Ed25519 and Ed448 signatures verify unde
     try checkRoundTrip(.{ .ed25519 = &ed }, &ed.public_key.toBytes(), 0x0101);
     const ed4 = ed448.KeyPair.create(&@as([57]u8, @splat(0x26)));
     try checkRoundTrip(.{ .ed448 = &ed4 }, &ed4.public_key.toBytes(), 0x0101);
+}
+
+test "ecdsaPairFromScalar: std's own pair on P-256 and P-384; 0, n and n + 1 refused, out zeroed" {
+    var prng: std.Random.DefaultPrng = .init(0xd5ec);
+    inline for (.{ EcdsaP256, EcdsaP384 }, .{ p256.P256, p384.P384 }) |E, C| {
+        const N = E.SecretKey.encoded_length;
+        for (0..8) |_| {
+            var d: [N]u8 = undefined;
+            prng.random().bytes(&d);
+            d[0] &= 0x7f;
+            const want = try E.KeyPair.fromSecretKey(try E.SecretKey.fromBytes(d));
+            var got: E.KeyPair = undefined;
+            try ecdsaPairFromScalar(E, &got, &d);
+            try testing.expectEqualSlices(u8, &want.secret_key.bytes, &got.secret_key.bytes);
+            try testing.expectEqualSlices(u8, &want.public_key.toUncompressedSec1(), &got.public_key.toUncompressedSec1());
+        }
+        var n: [N]u8 = undefined;
+        std.mem.writeInt(@Int(.unsigned, 8 * N), &n, C.scalar.field_order, .big);
+        var n1 = n; // n + 1 (n is odd): a valid point, so only the range tells it from 1
+        n1[N - 1] += 1;
+        for ([_][N]u8{ @splat(0), n, n1 }) |bad| {
+            var got: E.KeyPair = undefined;
+            @memset(std.mem.asBytes(&got), 0xaa);
+            try testing.expectError(error.InvalidKey, ecdsaPairFromScalar(E, &got, &bad));
+            try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&got), 0));
+        }
+    }
+}
+
+test "signRrset: ECDSA P-256 is byte-identical to std's signature, P-384 is the p384 module's RFC 6979 one" {
+    const gpa = testing.allocator;
+    const rrset = [_]dns.Record{ aRecord("www.example.org", 2), aRecord("www.example.org", 1) };
+    const params: SignParams = .{ .signer_name = "example.org", .key_tag = 7, .inception = 1_000_000, .expiration = 2_000_000 };
+    var k256: EcdsaP256.KeyPair = undefined;
+    try ecdsaPairFromScalar(EcdsaP256, &k256, &@splat(0x21));
+    var k384: EcdsaP384.KeyPair = undefined;
+    try ecdsaPairFromScalar(EcdsaP384, &k384, &@splat(0x22));
+    for ([_]SigningKey{ .{ .ecdsa_p256 = &k256 }, .{ .ecdsa_p384 = &k384 } }) |key| {
+        const out = try signRrset(gpa, &rrset, "www.example.org", key, params);
+        defer gpa.free(out);
+        const rrsig = try rdata.parseRrsig(gpa, out);
+        defer gpa.free(rrsig.signer_name);
+        const signed = try canonical.buildSignedData(gpa, &rrset, rrsig, "www.example.org");
+        defer gpa.free(signed);
+        switch (key) {
+            .ecdsa_p256 => |kp| try testing.expectEqualSlices(u8, &(try kp.sign(signed, null)).toBytes(), rrsig.signature),
+            .ecdsa_p384 => |kp| {
+                const pair = try p384.EcdsaP384Sha384.KeyPair.fromSecretKey(.{ .bytes = kp.secret_key.bytes });
+                try testing.expectEqualSlices(u8, &(try pair.sign(signed, null)).toBytes(), rrsig.signature);
+                try EcdsaP384.Signature.fromBytes(rrsig.signature[0..96].*).verify(signed, kp.public_key);
+            },
+            else => unreachable,
+        }
+    }
 }
 
 test "signRrset: RSASHA256 and RSASHA512 verify; the RFC 3110 key encoding round-trips" {

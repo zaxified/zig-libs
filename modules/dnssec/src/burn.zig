@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 //! Dead-stack burn for `sign.signRrset`, the one entry point that holds a
-//! zone signing key. Its ECDSA P-256/P-384 and Ed25519 paths sign through
-//! `std.crypto`, which leaves the secret scalar in its dead frames (2026-11-27
-//! coverage sweep: P-256 12 needle hits 1.5-3 KiB deep, no burn); the RSA and
-//! Ed448 paths burn inside their own modules. The body runs one frame down
+//! zone signing key, and for `sign.ecdsaPairFromScalar`. The Ed25519 path signs
+//! through `std.crypto`, which burns nothing; ECDSA, RSA and Ed448 burn inside
+//! their own modules, but not the frames above them here. The body runs one frame down
 //! (`run`, a `never_inline` call), then the bytes it dirtied at that depth are
 //! zeroed. `stackprobe_test.zig` goes red when the body outgrows the burn.
 //! Copied from `hpke/src/burn.zig` (`stack` and `run` identical in every
@@ -35,8 +34,8 @@ pub inline fn run(comptime n: usize, comptime R: type, comptime f: anytype, args
     return r;
 }
 
-/// `signRrset`, every algorithm: unburned, the std ECDSA P-256 path dirtied
-/// 7.8 KiB in ReleaseFast (2026-11-27, `stackprobe_test.zig`); at 32 KiB every
-/// algorithm shows zero residue (RSA and Ed448 burn deeper inside their own
-/// modules). ~0.6 µs of zeroing per RRSIG.
+/// `signRrset`, every algorithm: unburned, our frames above the module that
+/// signs reach 4.8 KiB and std's Ed25519 6.5 KiB; `ecdsaPairFromScalar` 1.7 KiB
+/// (ReleaseFast, 2026-12-13, `stackprobe_test.zig` with a 64-byte burn). At
+/// 32 KiB every algorithm shows zero residue. ~0.6 µs of zeroing per RRSIG.
 pub const sign_burn = 32 * 1024;
