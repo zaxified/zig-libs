@@ -111,7 +111,8 @@ pub const Room = struct {
     const max_heroes = 5;
 
     /// What to call the room, for an application that puts it in its own words.
-    /// `buf` holds user IDs for a server that names no heroes.
+    /// `buf` holds user IDs for a server that names no heroes (those who left,
+    /// for a room nobody else is in).
     pub fn naming(r: *const Room, own_user_id: []const u8, buf: *[max_heroes][]const u8) Naming {
         if (r.name) |n| return .{ .given = n };
         if (r.canonical_alias) |a| return .{ .given = a };
@@ -129,6 +130,16 @@ pub const Room = struct {
         const total = (r.joined_count orelse joined) +| (r.invited_count orelse invited);
         // The user counts as one of them.
         const rest = total -| 1;
+        // Alone, and the server named no heroes: those who were here, as the
+        // example "Empty Room (was Alice)" has it.
+        if (rest == 0 and r.heroes == null and n == 0) {
+            for (r.members.keys(), r.members.values()) |user_id, m| {
+                if (n == buf.len) break;
+                if ((m.membership != .leave and m.membership != .ban) or std.mem.eql(u8, user_id, own_user_id)) continue;
+                buf[n] = user_id;
+                n += 1;
+            }
+        }
         const heroes = r.heroes orelse buf[0..n];
         const people: Naming.People = .{ .heroes = heroes, .others = rest -| heroes.len };
         return if (rest == 0) .{ .empty = people } else .{ .members = people };
@@ -159,6 +170,141 @@ pub const Room = struct {
         if (people.others == 0) return;
         if (n != 0) try w.writeAll(" and ");
         try w.print("{d} {s}{s}", .{ people.others, if (n == 0) "member" else "other", if (people.others == 1) "" else "s" });
+    }
+
+    // ── snapshot ────────────────────────────────────────────────────────────
+
+    fn encode(r: *const Room, e: *Enc, gpa: Allocator) (Allocator.Error || std.Io.Writer.Error)!void {
+        try e.str(r.id);
+        try e.byte(@backingInt(r.membership));
+        try e.optStr(r.encryption);
+        try e.optStr(r.name);
+        try e.optStr(r.canonical_alias);
+        try e.varint(r.highlights);
+        try e.varint(r.notifications);
+        try e.optStr(r.prev_batch);
+        try e.optVarint(r.joined_count);
+        try e.optVarint(r.invited_count);
+        try e.byte(@intFromBool(r.heroes != null));
+        if (r.heroes) |heroes| {
+            try e.varint(heroes.len);
+            for (heroes) |h| try e.str(h);
+        }
+        try e.varint(r.members.count());
+        for (r.members.keys(), r.members.values()) |user_id, m| {
+            try e.str(user_id);
+            try e.byte(@backingInt(m.membership));
+            try e.optStr(m.display_name);
+            try e.optStr(m.avatar_url);
+        }
+        // The hash map's order depends on its history; the file's must not.
+        const Entry = struct { key: StateKey, content: []const u8 };
+        const entries = try gpa.alloc(Entry, r.state.count());
+        defer gpa.free(entries);
+        var it = r.state.iterator();
+        for (entries) |*slot| {
+            const kv = it.next().?;
+            slot.* = .{ .key = kv.key_ptr.*, .content = kv.value_ptr.* };
+        }
+        std.mem.sort(Entry, entries, {}, struct {
+            fn less(_: void, a: Entry, b: Entry) bool {
+                return switch (std.mem.order(u8, a.key.kind, b.key.kind)) {
+                    .lt => true,
+                    .gt => false,
+                    .eq => std.mem.order(u8, a.key.key, b.key.key) == .lt,
+                };
+            }
+        }.less);
+        try e.varint(entries.len);
+        for (entries) |entry| {
+            try e.str(entry.key.kind);
+            try e.str(entry.key.key);
+            try e.str(entry.content);
+        }
+    }
+
+    /// Reads what `encode` wrote into this fresh room. What cannot have come
+    /// from `apply` is refused.
+    fn decode(r: *Room, d: *Dec, own_user_id: []const u8) RestoreError!void {
+        r.membership = std.enums.fromInt(Membership, try d.byte()) orelse return error.Corrupt;
+        if (try d.optStr()) |t| try r.setText(&r.encryption, t);
+        if (try d.optStr()) |t| {
+            if (t.len == 0) return error.Corrupt;
+            try r.setText(&r.name, t);
+        }
+        if (try d.optStr()) |t| {
+            _ = matrix_json.RoomAlias.parse(t) catch return error.Corrupt;
+            try r.setText(&r.canonical_alias, t);
+        }
+        r.highlights = try d.varint();
+        r.notifications = try d.varint();
+        if (try d.optStr()) |t| try r.setText(&r.prev_batch, t);
+        r.joined_count = try d.optVarint();
+        r.invited_count = try d.optVarint();
+        if (try d.flag()) {
+            const n = try d.count(1);
+            if (n > max_heroes) return error.Corrupt;
+            var list: [max_heroes][]const u8 = undefined;
+            for (list[0..n]) |*h| {
+                h.* = try d.str();
+                if (std.mem.eql(u8, h.*, own_user_id)) return error.Corrupt;
+            }
+            try r.setHeroes(list[0..n], own_user_id);
+        }
+        for (0..try d.count(member_min)) |_| try r.decodeMember(d);
+        for (0..try d.count(state_min)) |_| try r.decodeState(d);
+        // The one field whose loss costs confidentiality: a room whose state
+        // says it is encrypted, and which is no preview, was marked so by `apply`.
+        const preview_only = r.membership == .invited or r.membership == .knocked;
+        if (!preview_only and r.encryption == null and r.state.contains(.{ .kind = "m.room.encryption", .key = "" })) return error.Corrupt;
+    }
+
+    fn decodeMember(r: *Room, d: *Dec) RestoreError!void {
+        const user_id = try d.str();
+        _ = matrix_json.UserId.parse(user_id) catch return error.Corrupt;
+        const T = @FieldType(Member, "membership");
+        var m: Member = .{ .membership = std.enums.fromInt(T, try d.byte()) orelse return error.Corrupt };
+        const name = try d.optStr();
+        const avatar = try d.optStr();
+        // Text from `apply` is valid UTF-8 (it came out of JSON).
+        if (name) |t| if (!std.unicode.utf8ValidateSlice(t)) return error.Corrupt;
+        if (r.members.contains(user_id)) return error.Corrupt;
+        errdefer r.freeMember(m);
+        if (name) |t| {
+            // `applyMember` keeps no name that folds to nothing.
+            const folded = try fold(r.gpa, t);
+            if (folded.len == 0) {
+                r.gpa.free(folded);
+                return error.Corrupt;
+            }
+            m.folded = folded;
+            m.display_name = try r.gpa.dupe(u8, t);
+        }
+        if (avatar) |t| {
+            if (t.len == 0) return error.Corrupt;
+            m.avatar_url = try r.gpa.dupe(u8, t);
+        }
+        try r.members.ensureUnusedCapacity(r.gpa, 1);
+        const key = try r.gpa.dupe(u8, user_id);
+        errdefer r.gpa.free(key);
+        if (m.present()) if (m.folded) |n| try r.countName(n);
+        r.members.putAssumeCapacityNoClobber(key, m);
+    }
+
+    fn decodeState(r: *Room, d: *Dec) RestoreError!void {
+        const kind = try d.str();
+        const key = try d.str();
+        const content = try d.str();
+        // `apply` keeps members apart.
+        if (std.mem.eql(u8, kind, "m.room.member")) return error.Corrupt;
+        if (r.state.contains(.{ .kind = kind, .key = key })) return error.Corrupt;
+        try r.state.ensureUnusedCapacity(r.gpa, 1);
+        const k = try r.gpa.dupe(u8, kind);
+        errdefer r.gpa.free(k);
+        const kk = try r.gpa.dupe(u8, key);
+        errdefer r.gpa.free(kk);
+        const c = try r.gpa.dupe(u8, content);
+        r.state.putAssumeCapacityNoClobber(.{ .kind = k, .key = kk }, c);
     }
 
     // ── updates ─────────────────────────────────────────────────────────────
@@ -235,8 +381,8 @@ pub const Room = struct {
         if (u.summary.heroes) |heroes| try r.setHeroes(heroes, own_user_id);
         if (u.summary.joined) |n| r.joined_count = n;
         if (u.summary.invited) |n| r.invited_count = n;
-        if (u.unread.highlights) |n| r.highlights = n;
-        if (u.unread.notifications) |n| r.notifications = n;
+        r.highlights = u.unread.highlights;
+        r.notifications = u.unread.notifications;
         // After a gap the older token no longer leads to the missing events.
         if (u.timeline.prev_batch) |token| {
             if (r.prev_batch == null or u.timeline.limited) try r.setText(&r.prev_batch, token);
@@ -371,11 +517,146 @@ fn fold(gpa: Allocator, name: []const u8) Allocator.Error![]const u8 {
     return out.toOwnedSlice(gpa);
 }
 
+// ── snapshot format ─────────────────────────────────────────────────────────
+
+/// A snapshot is `magic`, a version byte, the body and the CRC-32 (IEEE, little
+/// endian) of everything before it. The body is length-prefixed throughout:
+/// text as a LEB128 length and the bytes, a number as LEB128, a flag as one
+/// byte of 0 or 1, an optional text or number as a flag and then the value.
+///
+/// Why this and not the pickle of `olm`/`megolm`: a pickle is a fixed-size
+/// record of secrets, sealed with a key; rooms are variable and hold no secret
+/// the server did not give, so lengths and a checksum (against a torn write)
+/// are what is needed. Why not JSON (`jsontext`): the state is already text
+/// that would have to be escaped twice, and a reader of a bounded binary
+/// format needs no depth limit.
+const snapshot_magic = "MXRS";
+const snapshot_version: u8 = 1;
+/// Least bytes of a member and of a state event in a snapshot, so that a
+/// count cannot promise more than the bytes left can hold.
+const member_min = 4;
+const state_min = 3;
+const room_min = 12;
+
+pub const RestoreError = Allocator.Error || error{
+    /// Not a snapshot, damaged, or saying what `apply` never makes.
+    Corrupt,
+    /// A snapshot of a version this code does not read.
+    UnsupportedVersion,
+    /// A snapshot of another account.
+    WrongAccount,
+};
+
+const Enc = struct {
+    w: *std.Io.Writer,
+    crc: std.hash.Crc32 = .init(),
+
+    fn raw(e: *Enc, bytes: []const u8) std.Io.Writer.Error!void {
+        e.crc.update(bytes);
+        try e.w.writeAll(bytes);
+    }
+
+    fn byte(e: *Enc, b: u8) std.Io.Writer.Error!void {
+        try e.raw(&.{b});
+    }
+
+    fn varint(e: *Enc, value: u64) std.Io.Writer.Error!void {
+        var v = value;
+        var buf: [10]u8 = undefined;
+        var n: usize = 0;
+        while (v >= 0x80) : (n += 1) {
+            buf[n] = @as(u8, @truncate(v)) | 0x80;
+            v >>= 7;
+        }
+        buf[n] = @intCast(v);
+        try e.raw(buf[0 .. n + 1]);
+    }
+
+    fn str(e: *Enc, text: []const u8) std.Io.Writer.Error!void {
+        try e.varint(text.len);
+        try e.raw(text);
+    }
+
+    fn optStr(e: *Enc, text: ?[]const u8) std.Io.Writer.Error!void {
+        try e.byte(@intFromBool(text != null));
+        if (text) |t| try e.str(t);
+    }
+
+    fn optVarint(e: *Enc, v: ?u64) std.Io.Writer.Error!void {
+        try e.byte(@intFromBool(v != null));
+        if (v) |n| try e.varint(n);
+    }
+};
+
+const Dec = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+
+    fn left(d: *const Dec) usize {
+        return d.bytes.len - d.pos;
+    }
+
+    fn take(d: *Dec, n: u64) error{Corrupt}![]const u8 {
+        if (n > d.left()) return error.Corrupt;
+        const out = d.bytes[d.pos..][0..@intCast(n)];
+        d.pos += out.len;
+        return out;
+    }
+
+    fn byte(d: *Dec) error{Corrupt}!u8 {
+        return (try d.take(1))[0];
+    }
+
+    fn flag(d: *Dec) error{Corrupt}!bool {
+        return switch (try d.byte()) {
+            0 => false,
+            1 => true,
+            else => error.Corrupt,
+        };
+    }
+
+    /// The shortest LEB128 form only, at most 64 bits.
+    fn varint(d: *Dec) error{Corrupt}!u64 {
+        var v: u64 = 0;
+        for (0..10) |i| {
+            const b = try d.byte();
+            if (i == 9 and b > 1) return error.Corrupt;
+            v |= @as(u64, b & 0x7f) << @intCast(7 * i);
+            if (b & 0x80 == 0) {
+                if (b == 0 and i != 0) return error.Corrupt;
+                return v;
+            }
+        }
+        return error.Corrupt;
+    }
+
+    /// An element count, which `min_each` bytes per element must be able to
+    /// back.
+    fn count(d: *Dec, min_each: usize) error{Corrupt}!usize {
+        const n = try d.varint();
+        if (n > d.left() / min_each) return error.Corrupt;
+        return @intCast(n);
+    }
+
+    fn str(d: *Dec) error{Corrupt}![]const u8 {
+        return d.take(try d.varint());
+    }
+
+    fn optStr(d: *Dec) error{Corrupt}!?[]const u8 {
+        return if (try d.flag()) try d.str() else null;
+    }
+
+    fn optVarint(d: *Dec) error{Corrupt}!?u64 {
+        return if (try d.flag()) try d.varint() else null;
+    }
+};
+
 /// The rooms of one account. One task at a time; what `get` gives, and what it
 /// points to, is good until the next `apply` or `forget`.
 ///
-/// Begin with an empty one and no `since`: continuing from a stored `next_batch`
-/// would leave out everything known before, encryption included.
+/// Begin with an empty one and no `since`, or with `restore`: continuing from a
+/// `next_batch` without the rooms it belongs to would leave out everything
+/// known before, encryption included.
 pub const Rooms = struct {
     gpa: Allocator,
     own_user_id: []const u8,
@@ -397,6 +678,49 @@ pub const Rooms = struct {
         if (s.next_batch) |t| s.gpa.free(t);
         s.gpa.free(s.own_user_id);
         s.* = undefined;
+    }
+
+    /// Writes everything known, `next_batch` included, so that `restore` brings
+    /// it back after a restart. The same rooms give the same bytes. The file
+    /// holds what the homeserver said and no secret, but it is the only record
+    /// that a room is encrypted once the room is left and rejoined: keep it
+    /// where only this user writes.
+    pub fn snapshot(s: *const Rooms, w: *std.Io.Writer) (Allocator.Error || std.Io.Writer.Error)!void {
+        var e: Enc = .{ .w = w };
+        try e.raw(snapshot_magic);
+        try e.byte(snapshot_version);
+        try e.str(s.own_user_id);
+        try e.optStr(s.next_batch);
+        try e.varint(s.map.count());
+        for (s.map.values()) |r| try r.encode(&e, s.gpa);
+        var crc: [4]u8 = undefined;
+        std.mem.writeInt(u32, &crc, e.crc.final(), .little);
+        try w.writeAll(&crc);
+    }
+
+    /// Reads a snapshot of this account's rooms. The bytes are not trusted:
+    /// a damaged or invented file is `error.Corrupt`, never a trap, and what
+    /// is allocated is proportional to its length. `next_batch` is the one
+    /// the snapshot was made with.
+    pub fn restore(gpa: Allocator, own_user_id: []const u8, bytes: []const u8) RestoreError!Rooms {
+        const head = snapshot_magic.len + 1;
+        if (bytes.len < head + 4 or !std.mem.eql(u8, bytes[0..snapshot_magic.len], snapshot_magic)) return error.Corrupt;
+        if (bytes[snapshot_magic.len] != snapshot_version) return error.UnsupportedVersion;
+        const body = bytes[0 .. bytes.len - 4];
+        if (std.hash.Crc32.hash(body) != std.mem.readInt(u32, bytes[body.len..][0..4], .little)) return error.Corrupt;
+        var d: Dec = .{ .bytes = body, .pos = head };
+        if (!std.mem.eql(u8, try d.str(), own_user_id)) return error.WrongAccount;
+        var s: Rooms = try .init(gpa, own_user_id);
+        errdefer s.deinit();
+        if (try d.optStr()) |t| s.next_batch = try gpa.dupe(u8, t);
+        for (0..try d.count(room_min)) |_| {
+            const id = try d.str();
+            _ = matrix_json.RoomId.parse(id) catch return error.Corrupt;
+            if (s.map.contains(id)) return error.Corrupt;
+            try (try s.room(id, .left)).decode(&d, own_user_id);
+        }
+        if (d.left() != 0) return error.Corrupt;
+        return s;
     }
 
     pub fn get(s: *const Rooms, room_id: []const u8) ?*const Room {

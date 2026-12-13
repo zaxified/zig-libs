@@ -198,6 +198,7 @@ fn runOne(gpa: Allocator, io: std.Io, out: *std.Io.Writer, path: []const u8, opt
         .count_hard_links = opts.count_hard_links,
         .threads = opts.threads,
         .on_directory = .{ .context = &printer, .func = Printer.onDirectory },
+        .on_file = if (opts.all_files) .{ .context = &printer, .func = Printer.onFile } else null,
         .on_error = .{ .context = &reporter, .func = Reporter.onError },
     }) catch |err| switch (err) {
         // The one error the module treats as fatal rather than skippable:
@@ -258,6 +259,15 @@ const Printer = struct {
 
     fn onDirectory(context: ?*anyopaque, rel: []const u8, depth: u32, totals: diskusage.Totals) diskusage.SinkError!void {
         const self: *Printer = @ptrCast(@alignCast(context.?));
+        return self.line(rel, depth, totals);
+    }
+
+    fn onFile(context: ?*anyopaque, rel: []const u8, depth: u32, _: diskusage.FileKind, totals: diskusage.Totals) diskusage.SinkError!void {
+        const self: *Printer = @ptrCast(@alignCast(context.?));
+        return self.line(rel, depth, totals);
+    }
+
+    fn line(self: *Printer, rel: []const u8, depth: u32, totals: diskusage.Totals) diskusage.SinkError!void {
         if (self.opts.summarise and depth != 0) return;
         if (self.opts.max_depth) |md| if (depth > md) return;
 
@@ -361,6 +371,7 @@ fn explain(io: std.Io, r: diskusage.Report, path: []const u8) !void {
 const Options = struct {
     help: bool = false,
     summarise: bool = false,
+    all_files: bool = false,
     max_depth: ?u32 = null,
     one_file_system: bool = false,
     count_hard_links: bool = false,
@@ -380,6 +391,8 @@ fn parseArgs(args: *std.process.Args.Iterator) !Options {
             o.help = true;
         } else if (std.mem.eql(u8, arg, "-s")) {
             o.summarise = true;
+        } else if (std.mem.eql(u8, arg, "-a")) {
+            o.all_files = true;
         } else if (std.mem.eql(u8, arg, "-x")) {
             o.one_file_system = true;
         } else if (std.mem.eql(u8, arg, "-l")) {

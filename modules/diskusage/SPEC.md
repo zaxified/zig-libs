@@ -245,7 +245,7 @@ a path copy; not the whole tree. A directory fd stays open until its last
 child is opened and no longer, so open descriptors track the depth of the
 active paths, as the sequential walk's stack does.
 
-**Callbacks.** `on_directory`, `on_error` and `should_descend` run under the
+**Callbacks.** `on_directory`, `on_file`, `on_error` and `should_descend` run under the
 run's mutex: never concurrently, so a sink needs no lock of its own, and must
 not call back into the scan. A slow sink therefore serialises the run.
 
@@ -461,9 +461,6 @@ letting a green run imply more than it proves.
   correct rounding rule to bake in, GNU and busybox pick differently, and a
   consumer that wants `du`'s columns should round deliberately. This module
   reports exact bytes.
-- **A per-file sink (`du -a`).** The directory sink plus `Report` covers every
-  question asked so far; adding a per-entry callback is a small symmetric
-  extension when a consumer needs one.
 - **`statfs`, mount tables, filesystem type.** That is `diskfree`. Neither
   module imports the other.
 - **A `sparc64` `fstatat` fallback.** Two independent measurements agree that
@@ -538,6 +535,20 @@ Run: `scripts/modtest diskusage` (the module's tests, in `src/stat.zig`, `src/sc
 - `du`'s "directories contribute 0 to apparent size" rule is likewise measured
   from two implementations, not read from either one's documentation or
   source.
+
+## Per-file reporting (`du -a`), 2026-12-13
+
+`Options.on_file` (`FileSink`, `FileKind`) is called once per counted non-directory entry with the
+entry's own `Totals` (`entries == 1`) and its kind, so `du -a`'s extra lines need no second walk.
+It follows the counters exactly: an entry dropped by hard-link de-duplication, by `one_file_system`
+or by a pruned directory is not reported, and with `count_hard_links` every link is. A file comes
+before the directory that holds it, so the order is `du`'s. A scan root that is itself a file is
+reported to `on_directory` only (one line, as `du FILE`). Measured against GNU `du -aB1` (sorted,
+since `du` prints in readdir order) on a tree with a hard-linked pair in two directories, a sparse
+file, a zero-length file, a FIFO, a valid and a dangling symlink, an empty directory and a `chmod 000`
+directory with content: identical in the default mode, `--apparent-size`, `--count-links` and both
+together, sequential; with `-j 3` identical except that the hard-linked file may be counted under
+the other directory (documented under "Parallel traversal"). The example's `-a` is that run.
 
 ## Backlog / deferred
 

@@ -372,6 +372,103 @@ pub fn ethLinkAll(cfg: EthLinkConfig, buf: []u8) usize {
     return off;
 }
 
+// ── Message Router object (class 0x02, CIP Vol 1 ch. 5-3) ───────────────────
+
+/// Instance attribute numbers of the Message Router object served here. The
+/// optional attribute 4 (Active Connections, the ids themselves) is not
+/// served.
+pub const MessageRouterAttr = struct {
+    pub const object_list: u16 = 1;
+    pub const number_available: u16 = 2;
+    pub const number_active: u16 = 3;
+};
+
+/// What attributes 2 and 3 report: the connection slots the adapter has and
+/// the ones in use. Attribute 1 is built from the classes the adapter
+/// actually answers (the caller of `messageRouterAttribute` lists them).
+pub const MessageRouterState = struct {
+    number_available: u16,
+    number_active: u16,
+};
+
+/// Attribute `attr` of Message Router instance 1. `classes` is the object
+/// list: attribute 1 is a `UINT` count then that many `UINT` class codes.
+/// Returns the length, `null` when the attribute is not served, or
+/// `error.TooLong` when it does not fit `buf`.
+pub fn messageRouterAttribute(
+    classes: []const u16,
+    st: MessageRouterState,
+    attr: u16,
+    buf: []u8,
+) Error!?usize {
+    switch (attr) {
+        MessageRouterAttr.object_list => {
+            const need = 2 + 2 * classes.len;
+            if (classes.len > std.math.maxInt(u16) or buf.len < need) return error.TooLong;
+            putU16(buf, @intCast(classes.len));
+            for (classes, 0..) |c, i| putU16(buf[2 + 2 * i ..], c);
+            return need;
+        },
+        MessageRouterAttr.number_available => {
+            if (buf.len < 2) return error.TooLong;
+            putU16(buf, st.number_available);
+            return 2;
+        },
+        MessageRouterAttr.number_active => {
+            if (buf.len < 2) return error.TooLong;
+            putU16(buf, st.number_active);
+            return 2;
+        },
+        else => return null,
+    }
+}
+
+// ── Port object (class 0xF4, CIP Vol 2 ch. 3-7) ─────────────────────────────
+
+/// Instance attributes of the Port object served here. The optional ones
+/// (name, type name, description, node address, port routing capabilities)
+/// are not served: see SPEC.
+pub const PortAttr = struct {
+    pub const port_type: u16 = 1;
+    pub const port_number: u16 = 2;
+    pub const link_object: u16 = 3;
+};
+
+/// Instance 1 of the Port object: the EtherNet/IP port, whose link object is
+/// the Ethernet Link object instance 1.
+pub const PortConfig = struct {
+    /// Attribute 1: 4 is the port type of an EtherNet/IP (TCP/IP) port.
+    port_type: u16 = 4,
+    /// Attribute 2: the number the device gives this port.
+    port_number: u16 = 2,
+    /// Attribute 3 names Ethernet Link instance `link_instance` (`20 F6 24 n`);
+    /// 0 reports an empty path (size 0).
+    link_instance: u8 = 1,
+};
+
+pub fn portAttribute(cfg: PortConfig, attr: u16, buf: []u8) ?usize {
+    switch (attr) {
+        PortAttr.port_type => {
+            putU16(buf, cfg.port_type);
+            return 2;
+        },
+        PortAttr.port_number => {
+            putU16(buf, cfg.port_number);
+            return 2;
+        },
+        PortAttr.link_object => {
+            if (cfg.link_instance == 0) {
+                putU16(buf, 0);
+                return 2;
+            }
+            putU16(buf, 2);
+            buf[2..6].* = .{ 0x20, 0xF6, 0x24, cfg.link_instance };
+            return 6;
+        },
+        else => return null,
+    }
+}
+
 // ── Assembly object (class 0x04, CIP Vol 1 ch. 5-5) ─────────────────────────
 
 /// Class revision the Assembly object reports. Vol 1 fixes it at `2`

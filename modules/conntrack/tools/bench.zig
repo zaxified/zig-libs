@@ -9,8 +9,10 @@
 //! ReleaseFast); `zig build check-interop` compiles it. Needs go 1.26 and
 //! ti-mo/conntrack v0.6.0 with its dependencies in the module cache
 //! (`GOPROXY=off`). Run from the repository root. CPU-bound decode only: no
-//! socket and no kernel is involved, so there is no "kernel tie" row, and a
-//! live dump in a netns (which is mostly kernel work) is not benchmarked.
+//! socket and no kernel is involved. The live dump in a netns (mostly kernel
+//! work, a tie expected) is the separate mode `bench-conntrack live [N]` of
+//! `livedump.zig`, run inside `unshare -rn`; it is no part of the card's
+//! decode ratio.
 //!
 //! One op = 64 flows of a fixed seed, built here the way the kernel lays a
 //! dump record out (tuples with IP and PROTO nests, status, timeout, mark, id,
@@ -54,6 +56,7 @@ const netlink = @import("netlink");
 const netaddr = @import("netaddr");
 const codec = netlink.codec;
 const wire = conntrack.wire;
+const livedump = @import("livedump.zig");
 
 const ref_short = "Go";
 const ref_card = "Go ti-mo/conntrack v0.6.0";
@@ -261,6 +264,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer dir.close(io);
     const abs = try cwd.realPathFileAlloc(io, work_dir, arena);
     const args = try init.minimal.args.toSlice(arena);
+    // `live [N]`: the live-kernel row, inside `unshare -rn` (livedump.zig).
+    if (args.len > 1 and std.mem.eql(u8, args[1], "live")) return livedump.run(init, args);
     const rounds: usize = if (init.environ_map.get("BENCH_ROUNDS")) |r| try std.fmt.parseInt(usize, r, 10) else 5;
 
     var ctx: Ctx = .{};

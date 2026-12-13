@@ -25,9 +25,10 @@ Provenance: original work of the zig-libs authors (MIT). No third-party code. DA
 - **Conditional requests** (RFC 9110): `If-None-Match` / `If-Modified-Since` → **304**,
   `If-Match` / `If-Unmodified-Since` → **412** — via the `http.conditional` helper.
 - **Byte ranges** (RFC 7233) via the `http.range` helper: a single range → **206** +
-  `Content-Range`, an unsatisfiable range → **416**, `Accept-Ranges: bytes` always. A multi-range
-  request is served as a full **200** (RFC 7233 §6.1 permits ignoring `Range`; multipart/byteranges
-  is out of scope — a known amplification vector). **`If-Range`** (RFC 9110 §13.1.5) gates the
+  `Content-Range`, an unsatisfiable range → **416**, `Accept-Ranges: bytes` always. Several
+  ranges → **206 `multipart/byteranges`** (random 128-bit boundary, per-part `Content-Type` and
+  `Content-Range`, exact `Content-Length`); ranges that add up to more than the file, or more than
+  `Options.max_ranges` (16), are ignored (200) — the amplification guards. **`If-Range`** (RFC 9110 §13.1.5) gates the
   whole range path: a stale or weak validator means the client's copy is out of date, so the
   `Range` is ignored and the full resource is served instead of a 206 it would have to discard.
 - **Directory `index`** (`index.html` by default) for a directory request. **Directory listing is
@@ -140,6 +141,6 @@ before an edit finishes with the bytes it started with. Replace files by rename,
 
 ## Not provided
 
-No multi-range `multipart/byteranges` (a multi-range request answers 200), no content sniffing of unknown
+No content sniffing of unknown
 extensions, no content-hash `ETag` in `Handler` (`Snapshot`/`Live` have one). See SPEC.md *What is deliberately
 not done* and *Backlog / deferred*.

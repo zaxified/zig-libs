@@ -6,7 +6,7 @@
 
 **Scope:** parity — RFC 9535 JSONPath complete (official compliance suite 715/715) with the query surface of theory/jsonpath v0.12.2 and serde_json_path 0.7.2: strict compile with the failure's offset, compile once and query many, Normalized Paths, `match()`/`search()` over RFC 9485 I-Regexp; jq's JSON-to-JSON language is another tool, refused below (surveyed 2026-11-02, gaps closed 2026-11-02)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-11 (349/385, 36 eq) · src a345cb903cd98a67
+**Audit:** review 2026-10-04 · mutation 2026-12-13 (442/486, 44 eq) · src fb41f1a539610820
 
 **Hardening:** fuzz 2026-11-02 (`JSONSHAPE_FUZZ=3000000`, 3M seeds clean after the review fixes, ReleaseSafe, every reach label hit) · ct n/a — JSON shape checks (keyword review, 2026-10-07) · panic 2026-11-02 (sweep tests over `compile`, `query`, `queryFirst`, `queryLocated`, `parseDocument`, hostile paths and patterns, OOM at every allocation; before it 2026-10-31, sweep + blind review: `max_work` budget over every step, comparison, conversion and output cell (`WorkLimit`), `max_depth` 512 pre-scan and path depth 64 → `DepthLimit`, iterative `||`/`&&`; delta audit 62/62)
 
@@ -26,7 +26,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`, S2 re-survey 2026-11-02; stars and
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
 | [RFC 9535](https://www.rfc-editor.org/rfc/rfc9535.html) + the [Compliance Test Suite](https://github.com/jsonpath-standard/jsonpath-compliance-test-suite) (spec and its tests) | — | IETF Trust text; suite BSD-2-Clause [V: `LICENSE` read, API says NOASSERTION] | 23 | suite commit `20ebdcce` (2026-10-13) | The yardstick. Here all 715 cases pass, in `src/cts_test.zig`. [V] |
-| [theory/jsonpath](https://github.com/theory/jsonpath) — **reference** | Go | MIT [V] | 41 | v0.12.2; push 2026-10-10 | Fullest RFC implementation surveyed: `Parse`, `Select`, `SelectLocated`, `Deduplicate`, `Sort` on located results, a function `Registry`, `MarshalText`. [V: `path.go`] Here all but the registry and the two list helpers. Its `match` compiles `\\A` + pattern + `\\z` with no group, so `match(@, 'a|b')` means `\\Aa|b\\z`: a defect of the reference, seen in `registry/funcs.go`, not run. |
+| [theory/jsonpath](https://github.com/theory/jsonpath) — **reference** | Go | MIT [V] | 41 | v0.12.2; push 2026-10-10 | Fullest RFC implementation surveyed: `Parse`, `Select`, `SelectLocated`, `Deduplicate`, `Sort` on located results, a function `Registry`, `MarshalText`. [V: `path.go`] Here all of it but `MarshalText` (see *What is deliberately not done*). Its `match` compiles `\\A` + pattern + `\\z` with no group, so `match(@, 'a|b')` means `\\Aa|b\\z`: a defect of the reference, seen in `registry/funcs.go`, not run. |
 | [hiltontj/serde_json_path](https://github.com/hiltontj/serde_json_path) — **fastest** | Rust | MIT [V] | 70 | v0.7.2 (2025-02-03); push 2026-07-13 | `JsonPath::parse`, `query`, `query_located`, `first`, `exactly_one`, `at_most_one`, custom functions by macro. [V: crate source] Fastest of the four on most rows measured, `eval_filter` by a margin. Slower on `match`/`search`. |
 | [ohler55/ojg](https://github.com/ohler55/ojg) `jp` | Go | MIT [V] | 956 | v1.28.9; push 2026-11-02 | A wider toolkit: `Get`, `First`, filters with `length`, `count`, `match`, `search` [V: source, and the node counts agreed on all our paths], set and remove on documents, over structs too [I]. Not run against the compliance suite. No Normalized Paths found. |
 | [besok/jsonpath-rust](https://github.com/besok/jsonpath-rust) | Rust | MIT [V] | 163 | v1.0.12; push 2026-10-13 | `query`, `query_with_path`, `query_only_path`, over any `Queryable`. Parses per string call; always builds path text. [V: `lib.rs`, `query.rs`] |
@@ -48,8 +48,8 @@ Every gap, with its verdict:
 | Duplicate object keys take the last value | serde_json, Go, jq | **done**, opt-in: `duplicate_keys = .last`; the default stays `.reject`, the safe reading of a remote feed |
 | Exact integers in filter literals | RFC's I-JSON range and beyond | **done** |
 | `exactly_one`, `at_most_one` | serde_json_path | refused, see *What is deliberately not done* |
-| `Deduplicate`, `Sort` of located nodes | theory | refused, see *What is deliberately not done* |
-| A registry of custom functions (RFC §2.4 extension point) | theory, serde_json_path | refused, see *What is deliberately not done* |
+| `Deduplicate`, `Sort` of located nodes | theory | **done** (2026-12-12): `deduplicateLocated`, `sortLocated`, `compareNormalizedPaths`; the order of theory's `NormalizedPath.Compare`, checked against theory v0.12.2 on four documents |
+| A registry of custom functions (RFC §2.4 extension point) | theory, serde_json_path | **done** (2026-12-12): `compileWith`, `Function`, the three RFC types, well-typedness checked when the path is compiled; see *Custom functions* |
 | Print or serialise a compiled path | theory | refused, see *What is deliberately not done* |
 | Set or remove values through a path | ojg | refused, see *What is deliberately not done* |
 | Query over structs or custom trees | ojg, jsonpath-rust | refused, see *What is deliberately not done* |
@@ -248,6 +248,7 @@ Residual risks a caller owns (not fixable here, or bounded by the caller's limit
 - **Delta mutation 2026-11-25:** 78 mutants, 74 killed, 3 equivalent (cost-only), 1 unobservable (the `segs.len > 0`
   guard over a pointer to a dead local that stays intact in practice), 0 open; four new tests incl. `decodeNested`.
 - **Delta mutation 2026-12-11:** 1 mutant (the `.map` refusal in `shape`), killed.
+- **Delta mutation 2026-12-13:** 101 mutants over the custom-function work (`compile`, `compileWith`, `peekUserCall`, `parseTestCall`, `parseUserCall` and its hooks in `parseBasic` and `parseComparable`, `evalCall` and its arms, `PathCur`, `compareNormalizedPaths`, `sortLocated`, `deduplicateLocated`, and `functions.zig`'s `validName`, `validate`, `find`): 93 killed, 8 equivalent, 0 open. The first pass left 32 open; new tests in `function_test.zig` cover paths that are no Normalized Path (no leading `$`, a stop at a non-`[`, the `]` of an index, every one-letter escape against its `\u` form, `\u` at the end of the text and with bad digits), names with digits and underscores and the 64-byte limit, the 256-function limit, a bare function name at the end of the text, the nodelist-result limit and a one-node test, and the work charged for nodes handed to and returned from a function (a binary search for the least budget, compared with the same walk without a function). The equivalents are cost-only (`list.len <= 1`, `p.fns.len == 0`), consequences of `validName` (a name never starts with a digit or `_`, is never empty), the order-preserving strip of an all-zero index, and the evaluation depth guard of `evalCall`, which the parse nesting cap of 32 keeps below 64.
 - **Bench:** `zig build bench-jsonshape` (`tools/bench.zig`, `tools/README.md`) against theory/jsonpath,
   serde_json_path, ojg and jsonpath-rust.
 
@@ -261,9 +262,9 @@ pattern precompiled here against a compile per node on the foreign sides, a desi
 ## What is deliberately not done
 
 - **`exactly_one`, `at_most_one`** (serde_json_path): `len` of the slice.
-- **`Deduplicate`, `Sort` of located nodes** (theory): a few lines over the slice, no consumer asks.
-- **A registry of custom functions** (RFC §2.4 extension point; theory, serde_json_path): a typed callback API
-  for a feature no consumer has; a filter's power here is the RFC's five functions.
+- **Custom functions for `ShapeSpec.path` and column keys:** `shape` reads its path permissively and degrades a bad one to no rows; a function call that fails the type check would degrade the same way, hiding a typo. Functions are for `compileWith`, whose answer is strict.
+- **Functions that see the whole query, the document root or the evaluator** (serde_json_path's functions get the nodes only, theory's the evaluated arguments): the argument list is the whole interface, so a function cannot re-enter the query, and a registry cannot make a path's cost depend on code the work budget does not see.
+- **A work budget that preempts a function:** a function runs on the caller's thread and cannot be interrupted; the budget charges the call and the nodes handed over, not the time inside.
 - **Printing or serialising a compiled path** (theory): the caller holds the text it compiled.
 - **Setting or removing values through a path** (ojg): this module reads; output is rows or nodes, never an
   edited document.
@@ -287,6 +288,14 @@ pattern precompiled here against a compile per node on the foreign sides, a desi
 ## Backlog / deferred
 
 None.
+
+## Custom functions
+
+`compileWith(a, text, diag, fns)` (`src/functions.zig`, the checks in `src/root.zig`). A `Function` has a name (RFC 9535 `function-name`; not `length`, `count`, `match`, `search`, `value`), parameter types, a result type and `call(ctx, env, args) FnError!FnValue`. The types are the RFC's (§2.4.1): `value` (a JSON value or Nothing: `?std.json.Value`), `logical`, `nodes` (a `[]const std.json.Value`). A call is checked against its signature by §2.4.3 while the path is parsed, so a path that compiles is well-typed and the evaluator never converts: a `value` parameter takes a literal, a singular query or a `value` call; a `logical` parameter a logical expression, a query or `nodes` call (non-empty) or a `logical` call; a `nodes` parameter a query or a `nodes` call. A `value` result is an operand of a comparison only; a `logical` or `nodes` result a test. Wrong arity, an unknown name, `double (@.a)` with a blank are `InvalidPath`; an invalid registry (name, built-in name, duplicate, more than 8 parameters or 256 functions) is `InvalidRegistry`. The path copies the signatures; `ctx` stays the caller's.
+
+What the evaluator guarantees about a function it calls: it gets its arguments only (no query, no document root, no way back into the evaluator); the result's tag is checked against the declared type (`FunctionFailed`), a `nodes` result against `max_matches` (`TooManyMatches`); a failure is `error.Failed` -> `FunctionFailed`, memory `error.OutOfMemory` -> `OutOfMemory`; every call and every node handed over is charged to `max_work`; calls nest at most `MAX_EXPR_DEPTH` deep at parse and `MAX_PATH_DEPTH` at evaluation; a returned value is read by the comparison code, which is depth-bounded (a value that contains itself is `DepthLimit`, tested). What it cannot guarantee: a function that writes through the pointers inside a `std.json.Value` it was handed, or returns memory that does not outlive the query, breaks the contract in its own code; a string or node list it returns must come from `env.a`, an argument or static data. The memory a `nodes` argument takes is allocated from the query's allocator and stays there until the caller frees it (the caller's arena, as everywhere in this module).
+
+Tests: `src/function_test.zig` (types, 30 refused paths, failure and budget cases, cyclic value), `functionHarness` in `src/fuzz_test.zig` (a hand-written well-typedness table of 28 arguments against the three parameter types, compile result must equal the table; 30000 runs clean). The order and duplicate removal of located nodes are checked against theory/jsonpath v0.12.2 run on the same documents.
 
 ## Anchoring
 

@@ -375,6 +375,42 @@ pub fn Modint(comptime max_bits: comptime_int) type {
             return acc == 0;
         }
 
+        /// Whether the VALUE of a Montgomery-domain element is odd. The limbs
+        /// of `a·R mod m` say nothing about the parity of `a` (R is a power
+        /// of two but the reduction mod an odd `m` scrambles it), so the
+        /// element leaves the domain first (`fromMontgomery`, one `montMul`)
+        /// and bit 0 of the result is read: constant-time, no branch on `a`.
+        pub fn isOdd(self: *const Self, a_mont: *const Elem) bool {
+            return self.fromMontgomery(a_mont)[0] & 1 == 1;
+        }
+
+        /// Whether a Montgomery-domain element is the value 1 (`a == R mod m`,
+        /// the stored `one_mont`). Constant-time; no early exit.
+        pub fn isOne(self: *const Self, a_mont: *const Elem) bool {
+            return self.eql(a_mont, &self.one_mont);
+        }
+
+        /// Three-way order of the VALUES of two Montgomery-domain elements
+        /// (`a < b` as integers in `[0, m)`). The Montgomery representatives
+        /// are not ordered like the values, so both leave the domain first;
+        /// then two borrow chains (`a − b`, `b − a`) over every limb, no early
+        /// exit and no branch inside: the verdict is the return value.
+        pub fn compare(self: *const Self, a_mont: *const Elem, b_mont: *const Elem) std.math.Order {
+            const a = self.fromMontgomery(a_mont);
+            const b = self.fromMontgomery(b_mont);
+            var lt: u1 = 0; // final borrow of a − b: 1 iff a < b
+            var gt: u1 = 0; // final borrow of b − a: 1 iff a > b
+            for (a, b) |x, y| {
+                const d1 = @subWithOverflow(x, y);
+                const d2 = @subWithOverflow(d1[0], lt);
+                lt = d1[1] | d2[1];
+                const e1 = @subWithOverflow(y, x);
+                const e2 = @subWithOverflow(e1[0], gt);
+                gt = e1[1] | e2[1];
+            }
+            return std.math.order(@as(u2, gt), @as(u2, lt));
+        }
+
         /// `(a · b) mod m` in the NORMAL domain (the user-facing modmul the KAT
         /// pins). Costs two Montgomery multiplies: `montMul(toMont(a), b)`.
         pub fn mul(self: *const Self, a: *const Elem, b: *const Elem) Elem {
@@ -1486,6 +1522,69 @@ test "Modint eql/isZero/neg: the represented value, against big.int, edge and ra
             }
         }
     }
+}
+
+test "Modint isOdd/isOne/compare: the represented value, against big.int; Montgomery limbs order and parity differ" {
+    const gpa = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x0DD_C0DE);
+    const rnd = prng.random();
+    var parity_differs: usize = 0;
+    var order_differs: usize = 0;
+    inline for (.{ 1, 4, 16, 32 }) |L| {
+        const M = Modint(L * 64);
+        var trial: usize = 0;
+        while (trial < 4) : (trial += 1) {
+            var mv: [L]u64 = undefined;
+            for (&mv) |*w| w.* = rnd.int(u64);
+            mv[0] |= 1;
+            mv[L - 1] |= 1 << 63;
+            const m = try M.fromElem(mv);
+
+            var pool: [6 + 12]M.Elem = undefined;
+            pool[0] = std.mem.zeroes(M.Elem);
+            pool[1] = pool[0];
+            pool[1][0] = 1;
+            pool[2] = mv;
+            pool[2][0] -= 1; // m − 1 (even)
+            pool[3] = pool[0];
+            pool[3][0] = 2;
+            pool[4] = pool[0];
+            pool[4][L - 1] = 1; // only the top limb
+            pool[5] = pool[0];
+            pool[5][0] = 3;
+            for (pool[6..]) |*e| {
+                for (e) |*w| w.* = rnd.int(u64);
+                e[L - 1] &= ~(@as(u64, 1) << 63); // < m
+            }
+            var mont: [pool.len]M.Elem = undefined;
+            for (&mont, pool) |*o, p| o.* = m.toMontgomery(&p);
+
+            for (pool, mont) |a, am| {
+                const odd = a[0] & 1 == 1;
+                try std.testing.expectEqual(odd, m.isOdd(&am));
+                if (odd != (am[0] & 1 == 1)) parity_differs += 1;
+                try std.testing.expectEqual(a[0] == 1 and std.mem.allEqual(u64, a[1..], 0), m.isOne(&am));
+                var ba = try bigOf(gpa, &a);
+                defer ba.deinit();
+                for (pool, mont) |b, bmont| {
+                    var bb = try bigOf(gpa, &b);
+                    defer bb.deinit();
+                    const want = ba.order(bb);
+                    try std.testing.expectEqual(want, m.compare(&am, &bmont));
+                    // the raw Montgomery limbs are NOT ordered like the values
+                    var bam = try bigOf(gpa, &am);
+                    defer bam.deinit();
+                    var bbm = try bigOf(gpa, &bmont);
+                    defer bbm.deinit();
+                    if (bam.order(bbm) != want) order_differs += 1;
+                }
+            }
+            try std.testing.expect(m.isOne(&m.one_mont) and !m.isOdd(&m.toMontgomery(&pool[3])));
+        }
+    }
+    // the test is only meaningful if the naive reading of the limbs is wrong somewhere
+    try std.testing.expect(parity_differs > 0);
+    try std.testing.expect(order_differs > 0);
 }
 
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.

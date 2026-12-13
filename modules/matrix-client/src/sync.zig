@@ -42,8 +42,10 @@ pub const Event = struct {
         };
     }
 
-    /// A text field of the content.
+    /// A text field of the content; null when there is none, or when this
+    /// event was built by hand with a content that is no object.
     pub fn text(e: Event, name: []const u8) ?[]const u8 {
+        if (e.content != .object) return null;
         return string(e.content.object.get(name));
     }
 };
@@ -63,8 +65,9 @@ pub const Summary = struct {
     invited: ?u64 = null,
 };
 
-/// Null: not said, so unchanged.
-pub const Unread = struct { highlights: ?u64 = null, notifications: ?u64 = null };
+/// What the server counts as unread; a count it leaves out, or the whole object,
+/// is 0 (as matrix-sdk-base reads it).
+pub const Unread = struct { highlights: u64 = 0, notifications: u64 = 0 };
 
 /// A room the user is in, or has just left.
 pub const Room = struct {
@@ -190,8 +193,8 @@ const Parser = struct {
                 .invited = count(s.get("m.invited_member_count")),
             };
             if (field(o, "unread_notifications")) |u| r.unread = .{
-                .highlights = count(u.get("highlight_count")),
-                .notifications = count(u.get("notification_count")),
+                .highlights = count(u.get("highlight_count")) orelse 0,
+                .notifications = count(u.get("notification_count")) orelse 0,
             };
             out.appendAssumeCapacity(r);
         }

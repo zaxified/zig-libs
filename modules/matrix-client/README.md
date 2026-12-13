@@ -61,8 +61,11 @@ it adds the user ID when two members use one name, also in another case or with
 invisible characters. Names may hold control characters, which a terminal
 program has to filter.
 
-Start with an empty `Rooms` after a restart. Continuing from a stored
-`next_batch` would leave out what was known before, such as encryption.
+After a restart, `Rooms.restore(gpa, user_id, bytes)` reads what `rooms.snapshot(writer)`
+wrote, `next_batch` included, so the first sync is an increment. Without a
+snapshot start with an empty `Rooms`: a stored `next_batch` alone would leave out
+what was known before, such as encryption. The bytes are checked, not trusted:
+a damaged file is `error.Corrupt`; write it atomically (temporary file, rename).
 
 ## Everything else
 
@@ -81,9 +84,15 @@ One `Client` may be used from several tasks; `Rooms` belongs to one.
 A failed connection is not retried: repeat a `sendEvent` with the **same**
 transaction ID and the event is made once.
 
+Media (authenticated, v1.11 paths): `client.download` and `thumbnail` stream to
+your writer with a size limit that holds while streaming; `upload` streams from a
+reader of known length. The token goes only to the homeserver, also across a
+307/308 to a CDN. The file name the server suggests is reported, never used as a
+path (`media.zig`).
+
 ## Not provided
 
-Encryption, media, OAuth 2.0 login, registration, sliding sync, a store on
+Encryption, OAuth 2.0 login, registration, sliding sync, a store on
 disk. See [SPEC.md](SPEC.md).
 
 ## Verification

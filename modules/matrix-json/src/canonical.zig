@@ -47,7 +47,11 @@ pub const ParseError = Allocator.Error || error{ InvalidJson, DuplicateKey, TooD
 /// A signature therefore covers the value of a number, not its spelling: `1`
 /// and `1.0` verify alike. Act on the parsed value, never on `text`.
 ///
-/// `max_depth` bounds the nesting, not the size; the caller bounds `text.len`.
+/// `max_depth` bounds the nesting, not the size; the caller bounds `text.len`,
+/// and must count on far more memory than that: std's JSON tree held 27x the
+/// text for `[[],[],…]`, 56x for `[{"a":1},…]` and 93x for `[0,0,…]` (peak
+/// resident, measured 2026-12-13, ReleaseSafe). Parse text a hostile peer wrote
+/// into an allocator with a budget, or keep `text.len` small.
 ///
 /// The result points only into `arena`, not into `text`; free it with the arena.
 pub fn parse(arena: Allocator, text: []const u8, options: ParseOptions) ParseError!Value {

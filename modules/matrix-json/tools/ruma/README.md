@@ -8,6 +8,8 @@ parts of an identifier. `src/ruma_test.zig` replays the frozen verdicts in
 `src/testdata/ruma.jsonl`; kinds starting with `x-` are the documented
 departures (SPEC, "Departures from ruma").
 
+`gen_uri_cases.py` does the same for `matrix:` URIs and `matrix.to` links (kinds `muri`, `mto`; the oracle answers `[shape, id, event id, via, action, written]`, a ruma panic counts as a refusal): `python3 gen_uri_cases.py | ./target/release/ruma-oracle > ../../src/testdata/matrix_uri.jsonl`, replayed by `src/uri_test.zig`.
+
 ## Reproduce
 
 `Cargo.lock` is committed; the build uses only `vendor/` (`.cargo/config.toml`:

@@ -21,7 +21,12 @@ emit() { # $1 name, $2 cipher, $3 keybytes, $4 extra openssl args
             key="${m:0:$(($3 * 2))}"
             iv="${m:48:16}"
             pt="${m:64:$((len * 2))}"
-            ct="$(printf '%s' "$pt" | xxd -r -p | openssl enc -"$2" -K "$key" -iv "$iv" -nopad $4 | od -An -v -tx1 | tr -d ' \n')"
+            if [ "${5:-}" = ecb ]; then # ECB takes no IV
+                ct="$(printf '%s' "$pt" | xxd -r -p | openssl enc -"$2" -K "$key" -nopad $4 | od -An -v -tx1 | tr -d ' \n')"
+                iv=""
+            else
+                ct="$(printf '%s' "$pt" | xxd -r -p | openssl enc -"$2" -K "$key" -iv "$iv" -nopad $4 | od -An -v -tx1 | tr -d ' \n')"
+            fi
             echo "    .{ .key = \"$key\", .iv = \"$iv\", .pt = \"$pt\", .ct = \"$ct\" },"
         done
     done
@@ -36,5 +41,9 @@ emit() { # $1 name, $2 cipher, $3 keybytes, $4 extra openssl args
     emit tdes_cbc des-ede3-cbc 24 ""
     echo
     emit des_cbc des-cbc 8 "-provider legacy -provider default"
+    echo
+    emit tdes_ecb des-ede3-ecb 24 "" ecb
+    echo
+    emit des_ecb des-ecb 8 "-provider legacy -provider default" ecb
 } > "$out"
 zig fmt "$out" >/dev/null 2>&1 || true

@@ -6,7 +6,7 @@
 
 **Scope:** core — Unbound validator / ldns-verify semantics (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-12 · mutation 2026-12-11 (458/489, 31 eq) · src a2491073ae82594f
+**Audit:** review 2026-09-12 · mutation 2026-12-12 (515/551, 36 eq) · src ec4bd62d3c89c3f9
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean (oracle-validate at 1/5 scale), DNSSEC_FUZZ) · ct n/a — public key verification (keyword review, 2026-10-07)
 
@@ -51,7 +51,8 @@ decode + signature verify dispatch, `ds.zig`'s digest computation,
 are validated against an `ldns`-signed, `ldns-verify-zone`-cross-checked
 oracle (algorithms 8/13/14/15; NSEC + NSEC3 + Opt-Out; wildcard; NODATA +
 NXDOMAIN) — see README.md "Validation core" + `src/oracle_test.zig`. The
-plain-NSEC proof is unit-tested, not oracle-verified (*Open*).
+plain-NSEC proof is checked against libunbound on an `ldns`-signed zone (`tools/nsec_denial.zig`, replayed in-suite by
+`src/nsec_oracle_test.zig`).
 
 Out of scope in this module (see "Threat model" below): the
 resolver itself (transport, caching, retries); `walk.zig` walks the delegation chain over the caller's fetcher.
@@ -72,8 +73,11 @@ resolver itself (transport, caching, retries); `walk.zig` walks the delegation c
 - **Single-zone-cut scope for `validate`/`chain.validateDnskeySet`; `walk.validateRrset` climbs the chain.**
   `validate` authenticates one RRset against one already-fetched DNSKEY set, `chain.validateDnskeySet` is one
   DS-to-DNSKEY link (as unbound/BIND/Knot Resolver factor the problem). `walk.validateRrset` composes them from a
-  trust anchor (the bundled IANA root DS pair `walk.root_anchors`, or any zone's anchors) to the RRset: for every
-  name below the current zone it asks the caller's `Fetcher` for the DS RRset, verifies it under the parent's keys,
+  trust anchor (the bundled IANA root DS pair `walk.root_anchors`, or any zone's anchors) to the RRset. A SIGNED
+  RRset names its zone in its RRSIG's signer (at most eight distinct signers that are the query name or an ancestor of
+  it and at or below the anchor zone are tried; secure if one climb is, insecure if all are, else bogus), and the
+  walk goes to exactly that signer; an UNSIGNED RRset, or one whose RRSIGs name no such signer, goes label by label
+  to the query name, so a stripped signature stays bogus. For every name on the way it asks the caller's `Fetcher` for the DS RRset, verifies it under the parent's keys,
   establishes the child's DNSKEY set against it, or, without a DS, verifies the NSEC / NSEC3 RRsets and feeds
   them to `nsec.proveDenial` / `nsec3.proveDenial` (an unsigned delegation or an Opt-Out cover is `.insecure`, a
   NODATA at a non-cut name goes on, anything else is `.bogus`). The walker does no I/O, copies what it keeps (the
@@ -178,7 +182,8 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
   unsigned delegation and an NSEC3 Opt-Out cover (insecure), an unsupported-algorithm DS (insecure), and bogus for a
   tampered answer, a stranger's DS, DNSKEY, DS signer or NSEC signer, a missing DS with no denial, a lying NSEC bitmap,
   the wrong anchor and every RRSIG window edge; `root_anchors` are checked against the IANA root KSK DNSKEYs
-  (tags 20326 and 38696). Against a foreign validator (`tools/unbound.zig`, run by `zig build interop-dnssec`): a signed three-zone hierarchy built with `sign.zig` (root, `lab`, `example.lab`, Ed25519, an unsigned delegation `insecure.lab`, NSEC denials) is served to libunbound (`unbound-host -v`, `auth-zone` files, a network namespace without interfaces) and to the walker; secure, insecure delegation, an A record altered after signing and a DS of another key get the same verdict from both (skipped when `unbound-host` is missing). Against real Internet answers it is not run (*Open*).
+  (tags 20326 and 38696). Against a foreign validator (`tools/unbound.zig`, run by `zig build interop-dnssec`; skipped when `unbound-host` is missing): signed hierarchies built with `sign.zig` (root, `lab`, `example.lab`, Ed25519, an unsigned delegation `insecure.lab`) are served to libunbound (`unbound-host -v`, `auth-zone` files, a network namespace without interfaces) and to the walker, and the verdicts (secure / insecure / bogus) and the kind of answer (answer / NODATA / NXDOMAIN) must agree. 48 scenarios, 0 disagreements (20 secure, 14 insecure, 14 bogus expected): the NSEC hierarchy (secure, insecure delegation, an A record altered after signing, a DS of another key); NSEC3 below the root without and with Opt-Out (secure, insecure delegation matched by its own NSEC3 and under an Opt-Out cover, NODATA, NXDOMAIN in the child and in the parent zone, a wildcard answer and wildcard NODATA, an A record altered, a Type Bit Map altered after signing, the NSEC3 that covers the name left out); NSEC3 iteration counts 0, 100, 101, 150, 151, 500, 2501 on an NXDOMAIN proof; and a root KSK rollover across the hierarchy with old, new and both anchors against old, new and both signatures over the root DNSKEY RRset (`RootCfg`; the RFC 5011 state machine itself is `rfc5011.zig`). The walker authenticates present RRsets only, so a NODATA / NXDOMAIN / wildcard answer is judged as the walk to the zone's DNSKEY RRset plus `nsec3.proveDenial` over the NSEC3 RRsets whose RRSIG verifies under that key. Disagreements found and resolved from the RFC (ours fixed when wrong): a wildcard answer or wildcard NODATA under an Opt-Out cover was `.secure` here and is `.insecure` as in libunbound (RFC 5155 §9.2, `nsec3.proveDenial` fixed). Disagreement resolved by changing the walker (owner decision 2026-12-12: follow libunbound): in a signed zone whose NSEC3 count is over the limit a positive answer was `.insecure` here and is secure in libunbound, because the walker asked for the DS of every label below the zone it had reached and read the NSEC3 of a name that is no cut; the walk now takes the zone from the RRSIG signer (see *Design*). The same scenario with the signature stripped is still insecure in both (a stripped signature has to be proved at a cut), and with the zone's signature stripped otherwise still bogus. An answer inside a child zone signed by its PARENT zone (RFC 4035 §5.3.1 says the signer "MUST be the name of the zone that contains the RRset") is secure in libunbound and in the walker: the parent controls the delegation (it could swap the DS) and so gains nothing by it, and the walk climbs to the signer and not past it. Measured differences that are NOT defects of ours, asserted by the tool as such: (a) RFC 4035 §5.3.1 requires the key that signs the DNSKEY RRset to be present in it ("The matching DNSKEY RR MUST be present in the zone's apex DNSKEY RRset"); libunbound also accepts a trust-anchor key that is absent from the set, the walker refuses (bogus); (b) NSEC3 iteration limit: RFC 9276 §3.2 lets a validator treat any count above its own limit as insecure and Appendix A calls 100 interoperable; the walker's limit is 100 (`nsec3.max_nsec3_iterations`), libunbound's default for these keys is 150, so 101..150 is insecure here and secure there (with libunbound set to 100 the two agree on every count). Against real Internet answers it is not run (*Backlog*).
+- **Plain-NSEC denial, foreign validators (2026-12-12):** `tools/nsec_denial.zig` (run by `zig build interop-dnssec`; needs `ldns-keygen`, `ldns-signzone`, `unbound-host`) has `ldns-signzone` sign a zone with plain NSEC (ECDSAP256SHA256: apex, a leaf, an MX, a wildcard owner with an empty non-terminal above it, an empty non-terminal with a leaf below it, an unsigned delegation) and serves it to libunbound as an `auth-zone`. For 21 queries libunbound validates the answer (`(secure)`) and says which it is; `nsec.proveDenial` gets the NSEC RRs of the very response libunbound validated (`unbound-host -d` prints it) and has to give the matching verdict, and the whole chain has to give the same: exists (2), wildcard answer (2), NODATA (7: own NSEC, apex, an empty non-terminal, the wildcard's NODATA, a DS query at a non-cut), NXDOMAIN (8: every gap, below a leaf, below an empty non-terminal), the DS query at the unsigned delegation (1, `.insecure`), and one response whose wildcard cover is missing (libunbound's own auth-zone leaves it out below an empty non-terminal; libunbound says BOGUS and so does `proveDenial`, while on the whole chain it is NXDOMAIN). 21/21 agree. The first run found one defect, fixed: an empty non-terminal was NXDOMAIN (or, with a wildcard child, a wildcard answer) instead of NODATA (RFC 4035 §3.1.3.2, RFC 7129 §5.5). libunbound's auth-zone writes the owner of a wildcard-covering NSEC expanded to the query name (RFC 4035 §3.1.3.3 says it is not expanded); the tool restores it from the RRSIG's Labels field. The responses are frozen in `src/testdata/nsec_ldns.txt` and replayed without any tool by `src/nsec_oracle_test.zig`.
 - **RFC 5011 against Unbound (2026-12-11):** `tools/rfc5011.zig` (run by `zig build interop-dnssec`; podman image
   `tools/unbound5011.Containerfile`, Unbound 1.26.2 from Debian's snapshot 2026-12-03; skipped when podman or the
   image is missing) runs the Unbound daemon as an RFC 5011 tracker of `lab.`, served from an `auth-zone` file signed
@@ -191,7 +196,7 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
   `rollover.zig` now follows Unbound: a hold-down expires when strictly more than it has elapsed (was: at exactly
   it), and a revoked record without the key's own signature counts as the key's absence (`valid` → `missing`;
   was: ignored, the key stayed `valid`). All 32 probes agree since.
-- **Published vectors:** the RFC 8080 §6.2 Ed448 examples (`src/rfc8080_test.zig`), the RFC 4034 Appendix B key tag.
+- **Published vectors:** the RFC 8080 §6.2 Ed448 examples (`src/rfc8080_test.zig`), the RFC 6605 §6 ECDSA P-256 and P-384 examples (`src/rfc6605_test.zig`: key tags, DS digests SHA-256 / SHA-384, the public key derived from the RFC's private key, both RRSIGs verified over the canonical signed data, the validity window), the RFC 4034 Appendix B key tag.
 - **Fuzz** (`src/fuzz_test.zig` and the harnesses beside their corpora): the parsers and `validate` under testkit's
   deterministic driver as `DNSSEC_FUZZ`; a genuine RRset is secure, a damaged signature bogus, damaged wire never
   panics; fixed-seed reach checks run in every test run.
@@ -200,6 +205,7 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
   the delta runs after it.
 - **Delta mutation 2026-11-25:** 127 mutants over the files added since 2026-11-17 (`sign.zig`, `rollover.zig`, `walk.zig`, each whole) and the 2026-11-27 `signRrset` burn; 121 killed, 6 equivalent (unreachable or cost-only). The burn mutants are killed by the ReleaseFast stack probe.
 - **Delta mutation 2026-12-11:** 38 mutants over `Tracker.observe` whole after the Unbound-boundary change (d3eb32c0a: strictly-greater add and remove hold-downs, the unsigned-revoked filter, the drop of the `self_signed` test in the revoked branch); 37 killed, 1 hang (index advance skipped), 0 equivalent, 0 open. Both hold-down comparisons are killed in the `>=` and `+1` directions by the exact-boundary assertions, the filter by all five operator variants. No new test was needed.
+- **Delta mutation 2026-12-12:** 62 mutants over everything changed since `ab7f40bea`: `nsec.proveDenial` (type and CNAME checks, the DS-delegation conjuncts, the empty-non-terminal step, the wildcard checks and covers, the verdict arms), `nsec3.proveDenial` (iteration cap both ways, record filters, the same checks, both Opt-Out guards, the closest-encloser loop end), `walk.validateRrset` (every guard, the signer filter and its cap, the signer-less path, the verdict combination) and `walk.climb`. One schemata build, strict verdicts: 57 killed (one by a hang), 5 equivalent, 0 open. The first run left 12 open; new assertions killed seven of them (the root as a would-be empty non-terminal, a cut at the query name itself, a DS query answered without an RRset, a non-cut label followed by a cut, an RRSIG over another type, a signer that is no ancestor, a signer above the anchor) and the five that remain are equivalent: the DS-bitmap term in `nsec` and `nsec3` (a bitmap holding DS already returned bogus for a DS query), `!namesEqual(next, qname)` in the empty-non-terminal step (a cover is strict), the `max_labels` guard (253 bytes hold at most 127 labels) and `labelCount(signer)` in place of `@min(last, labelCount(signer))` (differs only for a DS query signed by the name itself; it costs one more climb, `any_secure` decides the verdict).
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## Anchoring
@@ -209,13 +215,11 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
 - **Class A** — wire/interop format — other implementations must byte-agree with it.
 - **Oracle EXTERNAL** — published vectors, goldens captured from a foreign implementation, or a test run against a live foreign peer.
 
-**What the tests actually contain.** oracle_vectors.zig: real zones signed by ldns-signzone, accepted by ldns-verify-zone
+**What the tests actually contain.** oracle_vectors.zig: real zones signed by ldns-signzone, accepted by ldns-verify-zone; testdata/nsec_ldns.txt: the NSEC chain `ldns-signzone` produced and the NSEC responses libunbound validated for 21 queries, with its verdict for each; rfc6605_test.zig and rfc8080_test.zig: the RFCs' own keys and signatures. Live against a foreign peer (`zig build interop-dnssec`): `ldns-verify-zone` on every signed zone, libunbound on 44 hierarchy scenarios (NSEC, NSEC3, Opt-Out, iteration counts, root KSK rollover) and on 21 NSEC denial answers, the Unbound daemon on the RFC 5011 timeline.
 
 ## Backlog / deferred
 
-- **Chain walker against real answers:** the walker agrees with libunbound on a local signed hierarchy with NSEC (`tools/unbound.zig`); NSEC3 and Opt-Out responses, answers from the live DNS and a root KSK rollover are not run against a foreign validator.
-- **Plain-NSEC denial proof not `ldns`-oracle-verified:** `nsec.proveDenial` is unit-tested against the RFC 4034
-  §6.1 ordering and positive/adversarial cases, but its reasoning is not checked against an independent validator the
-  way the NSEC3 proof is.
-- **RFC 6605 published test vectors** as a second independent cross-check of the ECDSA path (the RFC 8080 vectors
-  are in).
+- **Chain walker against real Internet answers:** not run. The RRSIGs of a captured live answer expire (the window of a
+  live signature is days to weeks), so a capture cannot be replayed as a test; and a live resolver run is not
+  repeatable, while every denial form, delegation form and rollover state is built with bytes under our control and
+  judged by libunbound in `tools/unbound.zig` and `tools/nsec_denial.zig`.

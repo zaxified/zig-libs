@@ -203,3 +203,67 @@ test "two accounts on a homeserver" {
     try testing.expectError(error.Refused, bob.c.login(bob.arena.allocator(), .{ .user = "bob", .secret = .{ .password = "wrong" } }, &bob.refusal));
     try testing.expect(bob.refusal.is("M_FORBIDDEN"));
 }
+
+/// A 1x1 PNG (made with zlib and struct: IHDR, IDAT, IEND, CRCs checked by `file`-like readers).
+const png_hex = "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c49444154789c63f8cfc0000003010100c9fe92ef0000000049454e44ae426082";
+
+test "media on a homeserver" {
+    const base = testing.environ.getPosix("MATRIX_CLIENT_HOMESERVER") orelse return error.SkipZigTest;
+    var alice: User = undefined;
+    try alice.init(base, "alice");
+    defer alice.deinit();
+    var bob: User = undefined;
+    try bob.init(base, "bob");
+    defer bob.deinit();
+    const a = alice.arena.allocator();
+
+    var png: [png_hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&png, png_hex);
+
+    // The server's own limit, when it says one.
+    if (try alice.c.uploadLimit(a, &alice.refusal)) |limit| try testing.expect(limit >= png.len);
+
+    // A file, streamed up from a reader of known length and back to a writer.
+    var src: std.Io.Reader = .fixed(&png);
+    const uri = try alice.c.upload(a, "cat.png", "image/png", &src, png.len, &alice.refusal);
+    try testing.expect(std.mem.startsWith(u8, uri, "mxc://localhost/"));
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const got = try bob.c.download(bob.arena.allocator(), uri, .{}, &out.writer, 1 << 20, &bob.refusal);
+    try testing.expectEqualSlices(u8, &png, out.written());
+    try testing.expectEqual(png.len, got.size);
+    try testing.expectEqualStrings("image/png", got.content_type);
+    try testing.expectEqualStrings("cat.png", got.file_name.?);
+
+    // Another name for the download; a limit one byte short.
+    out.clearRetainingCapacity();
+    const named = try bob.c.download(bob.arena.allocator(), uri, .{ .file_name = "dog.png" }, &out.writer, 1 << 20, &bob.refusal);
+    try testing.expectEqualStrings("dog.png", named.file_name.?);
+    try testing.expectError(error.TooLarge, bob.c.download(bob.arena.allocator(), uri, .{}, &out.writer, png.len - 1, &bob.refusal));
+
+    // A thumbnail of an image smaller than asked for is the image, or a scaled one.
+    out.clearRetainingCapacity();
+    const thumb = try bob.c.thumbnail(bob.arena.allocator(), uri, .{ .width = 32, .height = 32, .method = .crop }, &out.writer, 1 << 20, &bob.refusal);
+    try testing.expect(std.mem.startsWith(u8, thumb.content_type, "image/"));
+    try testing.expect(thumb.size > 0);
+
+    // A file that was never uploaded.
+    out.clearRetainingCapacity();
+    try testing.expectError(error.Refused, bob.c.download(bob.arena.allocator(), "mxc://localhost/neverUploaded", .{ .timeout_ms = 1 }, &out.writer, 1 << 20, &bob.refusal));
+    try testing.expect(bob.refusal.status == 404 or bob.refusal.status == 504);
+    try testing.expectEqual(0, out.written().len);
+
+    // A longer file in several buffers.
+    const big = try testing.allocator.alloc(u8, 300_000);
+    defer testing.allocator.free(big);
+    for (big, 0..) |*b, i| b.* = @truncate(i *% 2654435761 >> 7);
+    var big_src: std.Io.Reader = .fixed(big);
+    const big_uri = try alice.c.upload(a, null, "application/octet-stream", &big_src, big.len, &alice.refusal);
+    var back: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer back.deinit();
+    const whole = try bob.c.download(bob.arena.allocator(), big_uri, .{}, &back.writer, big.len, &bob.refusal);
+    try testing.expectEqual(big.len, whole.size);
+    try testing.expectEqualSlices(u8, big, back.written());
+    try testing.expectEqualStrings("application/octet-stream", whole.content_type);
+    try testing.expect(!whole.showable());
+}

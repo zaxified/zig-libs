@@ -163,6 +163,40 @@ pub const DirSink = struct {
     }
 };
 
+/// What a `FileSink` is told an entry is, by the same classification as the `Report` counters.
+pub const FileKind = enum {
+    /// `Report.regular_files`.
+    regular,
+    /// `Report.symlinks` (the link itself, never its target).
+    symlink,
+    /// `Report.other`: sockets, FIFOs, device nodes.
+    other,
+};
+
+/// Called once per counted entry that is not a directory: `du -a`'s extra lines. `totals` is that
+/// one entry's own contribution (`entries == 1`), so `du -a`'s size column is `allocated_bytes` and
+/// `du -a --apparent-size`'s is `apparent_bytes`. An entry dropped by hard-link de-duplication or
+/// by the one-filesystem boundary is not reported, exactly as it is not counted (`du -a` prints a
+/// multiply linked file once, under whichever link it met first; `Options.count_hard_links` prints
+/// every link). Called before the directory that holds it is reported to the `DirSink`.
+///
+/// `path` is relative to the scan root and borrowed (valid for the call); `depth` is 1 for a child
+/// of the root. A scan root that is itself not a directory (`du FILE`) is reported to the
+/// `DirSink` only, as one line, so that `-a` does not print it twice.
+/// With `Options.threads != 1` the order among files and directories follows the walk (see SPEC
+/// "Parallel traversal") and the callback still never runs concurrently.
+pub const FileSink = struct {
+    context: ?*anyopaque = null,
+    func: *const fn (context: ?*anyopaque, path: []const u8, depth: u32, kind: FileKind, totals: Totals) SinkError!void,
+};
+
+/// The `FileKind` of a stat result that is not a directory.
+pub fn fileKind(s: stat.FileStat) FileKind {
+    if (s.isSymLink()) return .symlink;
+    if (s.isRegular()) return .regular;
+    return .other;
+}
+
 /// What `Options.should_descend` decides about one directory.
 pub const Descend = enum {
     /// Enter it: the normal case.
@@ -232,6 +266,9 @@ pub const Options = struct {
     backend: ?stat.Backend = null,
     on_error: ?ErrorSink = null,
     on_directory: ?DirSink = null,
+    /// `du -a`: also report every counted non-directory entry; see `FileSink`. `null` (the
+    /// default) reports none and costs nothing.
+    on_file: ?FileSink = null,
     /// Prune predicate; see `DescendFilter`. `null` enters everything.
     should_descend: ?DescendFilter = null,
     /// Workers for the traversal, the calling thread included. `1` (the
@@ -386,6 +423,11 @@ pub fn scanAt(
         classify(&report, st);
 
         if (!st.isDir()) {
+            if (options.on_file) |sink| {
+                var one: Totals = .{};
+                one.addEntry(st);
+                try sink.func(sink.context, entry.path, depth, fileKind(st), one);
+            }
             parent.totals.addEntry(st);
             continue;
         }
@@ -1330,5 +1372,168 @@ test "an induced allocation failure is always reported, never swallowed" {
         const result = scanFixture(failing.allocator(), &f, .{ .on_directory = .{ .func = ignoreDirectory } });
         try testing.expect(failing.failed());
         try testing.expectError(error.OutOfMemory, result);
+    }
+}
+
+/// Records files and directories in the order the sinks are called.
+const FileCollect = struct {
+    gpa: Allocator,
+    items: std.ArrayList(Item) = .empty,
+    fail_after: ?usize = null,
+
+    const Item = struct { path: []u8, depth: u32, is_dir: bool, kind: FileKind, totals: Totals };
+
+    fn deinit(self: *FileCollect) void {
+        for (self.items.items) |e| self.gpa.free(e.path);
+        self.items.deinit(self.gpa);
+    }
+
+    fn push(self: *FileCollect, path: []const u8, depth: u32, is_dir: bool, kind: FileKind, totals: Totals) SinkError!void {
+        if (self.fail_after) |n| if (self.items.items.len >= n) return error.SinkFailed;
+        const owned = self.gpa.dupe(u8, path) catch return error.SinkFailed;
+        self.items.append(self.gpa, .{ .path = owned, .depth = depth, .is_dir = is_dir, .kind = kind, .totals = totals }) catch {
+            self.gpa.free(owned);
+            return error.SinkFailed;
+        };
+    }
+
+    fn onDirectory(context: ?*anyopaque, path: []const u8, depth: u32, totals: Totals) SinkError!void {
+        const self: *FileCollect = @ptrCast(@alignCast(context.?));
+        try self.push(path, depth, true, .other, totals);
+    }
+
+    fn onFile(context: ?*anyopaque, path: []const u8, depth: u32, kind: FileKind, totals: Totals) SinkError!void {
+        const self: *FileCollect = @ptrCast(@alignCast(context.?));
+        try self.push(path, depth, false, kind, totals);
+    }
+
+    fn indexOf(self: *const FileCollect, path: []const u8, is_dir: bool) ?usize {
+        for (self.items.items, 0..) |e, i| if (e.is_dir == is_dir and std.mem.eql(u8, e.path, path)) return i;
+        return null;
+    }
+
+    fn fileCount(self: *const FileCollect) usize {
+        var n: usize = 0;
+        for (self.items.items) |e| n += @intFromBool(!e.is_dir);
+        return n;
+    }
+};
+
+fn expectFileReport(f: *Fixture, threads: u32, count_links: bool) !void {
+    var c: FileCollect = .{ .gpa = testing.allocator };
+    defer c.deinit();
+    const r = try scanFixture(testing.allocator, f, .{
+        .threads = threads,
+        .count_hard_links = count_links,
+        .on_directory = .{ .context = &c, .func = FileCollect.onDirectory },
+        .on_file = .{ .context = &c, .func = FileCollect.onFile },
+    });
+
+    // One call per counted non-directory entry: the kind counters say how many there are.
+    try testing.expectEqual(r.regular_files + r.symlinks + r.other, c.fileCount());
+    try testing.expectEqual(@as(usize, if (count_links) 7 else 6), c.fileCount());
+
+    // Each file's own totals: one entry, its own size; the sizes add up to the report's
+    // apparent total (directories contribute 0 there).
+    var apparent: u64 = 0;
+    for (c.items.items) |e| {
+        if (e.is_dir) continue;
+        try testing.expectEqual(@as(u64, 1), e.totals.entries);
+        apparent += e.totals.apparent_bytes;
+    }
+    try testing.expectEqual(r.total.apparent_bytes, apparent);
+
+    const want = [_]struct { path: []const u8, kind: FileKind, apparent: u64 }{
+        .{ .path = "plain/data.bin", .kind = .regular, .apparent = Fixture.plain_size },
+        .{ .path = "sparse/hole.img", .kind = .regular, .apparent = Fixture.hole_size },
+        .{ .path = "syms/valid.lnk", .kind = .symlink, .apparent = "../plain/data.bin".len },
+        .{ .path = "syms/loop.lnk", .kind = .symlink, .apparent = "..".len },
+        .{ .path = "odd/pipe", .kind = .other, .apparent = 0 },
+    };
+    for (want) |w| {
+        const i = c.indexOf(w.path, false) orelse return error.TestUnexpectedResult;
+        const e = c.items.items[i];
+        try testing.expectEqual(w.kind, e.kind);
+        try testing.expectEqual(w.apparent, e.totals.apparent_bytes);
+        try testing.expectEqual(@as(u32, 2), e.depth);
+        // A file is reported before the directory that holds it.
+        const parent = c.indexOf(std.fs.path.dirname(w.path).?, true) orelse return error.TestUnexpectedResult;
+        try testing.expect(i < parent);
+    }
+    // The multiply linked file: once by default (either link), both with count_hard_links.
+    const a = c.indexOf("links/a/orig.bin", false) != null;
+    const b = c.indexOf("links/b/same.bin", false) != null;
+    if (count_links) {
+        try testing.expect(a and b);
+    } else {
+        try testing.expect(a != b);
+    }
+    // The root directory line is still last and only directories carry no file report.
+    const last = c.items.items[c.items.items.len - 1];
+    try testing.expect(last.is_dir and last.path.len == 0);
+}
+
+test "on_file: every counted non-directory entry once, with its own totals and kind; sequential and parallel" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var f = try Fixture.init(threaded.io());
+    defer f.deinit();
+    for ([_]u32{ 1, 3 }) |threads| {
+        try expectFileReport(&f, threads, false);
+        try expectFileReport(&f, threads, true);
+    }
+}
+
+test "on_file: a one_file_system boundary and a pruned directory report no file of theirs; no sink, no change" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var f = try Fixture.init(threaded.io());
+    defer f.deinit();
+    const Prune = struct {
+        fn decide(_: ?*anyopaque, path: []const u8, _: u32) Descend {
+            if (std.mem.eql(u8, path, "plain")) return .exclude;
+            if (std.mem.eql(u8, path, "sparse")) return .skip;
+            return .yes;
+        }
+    };
+    for ([_]u32{ 1, 3 }) |threads| {
+        var c: FileCollect = .{ .gpa = testing.allocator };
+        defer c.deinit();
+        const with = try scanFixture(testing.allocator, &f, .{
+            .threads = threads,
+            .should_descend = .{ .func = Prune.decide },
+            .on_file = .{ .context = &c, .func = FileCollect.onFile },
+        });
+        try testing.expect(c.indexOf("plain/data.bin", false) == null);
+        try testing.expect(c.indexOf("sparse/hole.img", false) == null);
+        try testing.expect(c.indexOf("odd/pipe", false) != null);
+        const without = try scanFixture(testing.allocator, &f, .{ .threads = threads, .should_descend = .{ .func = Prune.decide } });
+        try testing.expectEqual(without, with);
+    }
+}
+
+test "on_file: a failing sink stops the scan with SinkFailed, sequential and parallel; a plain-file root is reported to the DirSink only" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    var f = try Fixture.init(threaded.io());
+    defer f.deinit();
+    for ([_]u32{ 1, 3 }) |threads| {
+        var c: FileCollect = .{ .gpa = testing.allocator, .fail_after = 2 };
+        defer c.deinit();
+        try testing.expectError(error.SinkFailed, scanFixture(testing.allocator, &f, .{
+            .threads = threads,
+            .on_file = .{ .context = &c, .func = FileCollect.onFile },
+        }));
+        try testing.expectEqual(@as(usize, 2), c.items.items.len);
+
+        var d: FileCollect = .{ .gpa = testing.allocator };
+        defer d.deinit();
+        _ = try scanAt(testing.allocator, f.io, f.tmp.dir, "plain/data.bin", .{
+            .threads = threads,
+            .on_directory = .{ .context = &d, .func = FileCollect.onDirectory },
+            .on_file = .{ .context = &d, .func = FileCollect.onFile },
+        });
+        try testing.expectEqual(@as(usize, 1), d.items.items.len);
+        try testing.expect(d.items.items[0].is_dir and d.items.items[0].path.len == 0);
     }
 }

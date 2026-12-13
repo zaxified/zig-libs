@@ -516,17 +516,255 @@ test "nexthop: an FDB group is accepted and carries both attributes; groups pass
     try testing.expectEqual(@as(u16, 2), n.group_count);
 }
 
+// ── IPv6 tunnels, vti, xfrm, bareudp, netkit, can ────────────────────────────
+//
+// The `gold_*` payloads are the `IFLA_INFO_DATA` of the `RTM_NEWLINK` that
+// iproute2 (6.19) put on the wire, captured with
+//   unshare -rn strace -e trace=sendmsg -xx -s 900 ip link add t0 <args>
+// (the `ip` command is the comment above each constant). `ip` sends every
+// default as well; this module sends only what the caller set, so the proof
+// is: each attribute we send is, byte for byte, one that `ip` sends, and the
+// kernel (see the live test in root.zig) accepts it.
+
+// ip link add t0 type ip6gre local 2001:db8::1 remote 2001:db8::2 ttl 9 key 5 encaplimit 7 tclass 0x10 flowlabel 0x1234
+const gold_ip6gre = "\x08\x00\x04\x00\x00\x00\x00\x05\x08\x00\x05\x00\x00\x00\x00\x05\x06\x00\x02\x00\x20\x00\x00\x00\x06\x00\x03\x00\x20\x00\x00\x00\x14\x00\x06\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x14\x00\x07\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x05\x00\x08\x00\x09\x00\x00\x00\x05\x00\x0b\x00\x07\x00\x00\x00\x08\x00\x0c\x00\x01\x00\x12\x34\x08\x00\x0d\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x05\x00\x16\x00\x01\x00\x00\x00\x06\x00\x0e\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x02\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00";
+// ip link add t0 type ip6gretap local 2001:db8::1 remote 2001:db8::2 dev lo
+const gold_ip6gretap = "\x08\x00\x04\x00\x00\x00\x00\x00\x08\x00\x05\x00\x00\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00\x00\x00\x00\x00\x14\x00\x06\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x14\x00\x07\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x08\x00\x01\x00\x01\x00\x00\x00\x05\x00\x08\x00\x40\x00\x00\x00\x05\x00\x0b\x00\x04\x00\x00\x00\x08\x00\x0c\x00\x00\x00\x00\x00\x08\x00\x0d\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x05\x00\x16\x00\x01\x00\x00\x00\x06\x00\x0e\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x02\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00";
+// ip link add t0 type ip6tnl mode ip6ip6 local 2001:db8::1 remote 2001:db8::2 ttl 9 encaplimit 7 tclass 0x10 flowlabel 0x1234 dev lo
+const gold_ip6tnl = "\x05\x00\x09\x00\x29\x00\x00\x00\x14\x00\x02\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x14\x00\x03\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x05\x00\x04\x00\x09\x00\x00\x00\x05\x00\x06\x00\x07\x00\x00\x00\x08\x00\x07\x00\x01\x00\x12\x34\x08\x00\x08\x00\x00\x00\x00\x00\x08\x00\x01\x00\x01\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x00\x00\x00\x00\x06\x00\x10\x00\x02\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00\x06\x00\x12\x00\x00\x00\x00\x00";
+// ip link add t0 type vti local 10.0.0.1 remote 10.0.0.2 ikey 5 okey 6 dev lo
+const gold_vti = "\x08\x00\x02\x00\x00\x00\x00\x05\x08\x00\x03\x00\x00\x00\x00\x06\x08\x00\x04\x00\x0a\x00\x00\x01\x08\x00\x05\x00\x0a\x00\x00\x02\x08\x00\x06\x00\x00\x00\x00\x00\x08\x00\x01\x00\x01\x00\x00\x00";
+// ip link add t0 type vti6 local 2001:db8::1 remote 2001:db8::2 ikey 5 okey 6
+const gold_vti6 = "\x08\x00\x02\x00\x00\x00\x00\x05\x08\x00\x03\x00\x00\x00\x00\x06\x14\x00\x04\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x14\x00\x05\x00\x20\x01\x0d\xb8\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x08\x00\x06\x00\x00\x00\x00\x00";
+// ip link add t0 type xfrm dev lo if_id 7
+const gold_xfrm = "\x08\x00\x02\x00\x07\x00\x00\x00\x08\x00\x01\x00\x01\x00\x00\x00";
+// ip link add t0 type bareudp dstport 6635 ethertype mpls_uc srcportmin 1000 multiproto
+const gold_bareudp = "\x06\x00\x01\x00\x19\xeb\x00\x00\x06\x00\x02\x00\x88\x47\x00\x00\x06\x00\x03\x00\xe8\x03\x00\x00\x04\x00\x04\x00";
+// ip link add t0 type netkit mode l3 peer name p0
+const gold_netkit = "\x08\x00\x05\x00\x01\x00\x00\x00\x1c\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x07\x00\x03\x00\x70\x30\x00\x00";
+
+/// Every attribute of `ours` is in `theirs` with the same type and bytes.
+fn expectSubset(ours: []const u8, theirs: []const u8) !void {
+    var it: codec.AttrIterator = .{ .buf = ours };
+    var n: usize = 0;
+    while (try it.next()) |a| {
+        n += 1;
+        var jt: codec.AttrIterator = .{ .buf = theirs };
+        var found = false;
+        while (try jt.next()) |b| {
+            if (b.type == a.type and std.mem.eql(u8, a.data, b.data)) found = true;
+        }
+        if (!found) {
+            std.debug.print("attribute {d} ({x}) is not in the iproute2 bytes\n", .{ a.type, a.data });
+            return error.TestAttrNotInIproute2;
+        }
+    }
+    try testing.expect(n > 0);
+}
+
+const v6a: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+const v6b: [16]u8 = .{ 0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+
+test "kinds: ip6gre, ip6tnl, vti, vti6 send bytes iproute2 sends" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+
+    try e.encodeIp6Gre(gpa, &list, .{ .local = &v6a, .remote = &v6b, .ttl = 9, .ikey = 5, .okey = 5, .encap_limit = 7, .tclass = 0x10, .flowlabel = 0x1234, .flags = 0, .fwmark = 0 }, null);
+    try expectSubset(try dataOf(list.items), gold_ip6gre);
+    list.clearRetainingCapacity();
+    // The lower device goes in the data as IFLA_GRE_LINK (type 1), as for gre.
+    try e.encodeIp6Gre(gpa, &list, .{ .local = &v6a, .remote = &v6b, .flags = 0, .fwmark = 0 }, 1);
+    try expectSubset(try dataOf(list.items), gold_ip6gretap);
+
+    list.clearRetainingCapacity();
+    try e.encodeIp6tnl(gpa, &list, .{ .proto = .ip6ip6, .local = &v6a, .remote = &v6b, .ttl = 9, .encap_limit = 7, .tclass = 0x10, .flowlabel = 0x1234, .flags = 0, .fwmark = 0 }, 1);
+    try expectSubset(try dataOf(list.items), gold_ip6tnl);
+
+    list.clearRetainingCapacity();
+    try e.encodeVti(gpa, &list, .{ .local = &.{ 10, 0, 0, 1 }, .remote = &.{ 10, 0, 0, 2 }, .ikey = 5, .okey = 6, .fwmark = 0 }, 1, false);
+    try expectSubset(try dataOf(list.items), gold_vti);
+    list.clearRetainingCapacity();
+    try e.encodeVti(gpa, &list, .{ .local = &v6a, .remote = &v6b, .ikey = 5, .okey = 6, .fwmark = 0 }, null, true);
+    try expectSubset(try dataOf(list.items), gold_vti6);
+}
+
+test "kinds: xfrm, bareudp, netkit are byte-identical to iproute2" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try e.encodeXfrm(gpa, &list, .{ .if_id = 7 }, 1);
+    try testing.expectEqualSlices(u8, gold_xfrm, try dataOf(list.items));
+    list.clearRetainingCapacity();
+    try e.encodeBareudp(gpa, &list, .{ .port = 6635, .ethertype = 0x8847, .srcport_min = 1000, .multiproto = true });
+    try testing.expectEqualSlices(u8, gold_bareudp, try dataOf(list.items));
+    list.clearRetainingCapacity();
+    try e.encodeNetkit(gpa, &list, .{ .mode = .l3, .peer = "p0" });
+    try testing.expectEqualSlices(u8, gold_netkit, try dataOf(list.items));
+}
+
+test "kinds: the new kinds round-trip through parseKindInfo" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+
+    try e.encodeIp6Gre(gpa, &list, .{ .local = &v6a, .remote = &v6b, .ttl = 9, .okey = 0x01020304, .encap_limit = 7, .tclass = 0xab, .flowlabel = 0xfffff, .flags = e.IP6_TNL_F.IGN_ENCAP_LIMIT, .fwmark = 77 }, 4);
+    const g = (try e.parseKindInfo("ip6gretap", try dataOf(list.items))).ip6gre;
+    try testing.expectEqual(@as(u32, 4), g.link);
+    try testing.expectEqualSlices(u8, &v6a, g.local.bytes());
+    try testing.expectEqualSlices(u8, &v6b, g.remote.bytes());
+    try testing.expectEqual(@as(u8, 9), g.ttl);
+    try testing.expectEqual(@as(u8, 7), g.encap_limit);
+    try testing.expectEqual(@as(u8, 0xab), g.tclass);
+    try testing.expectEqual(@as(u20, 0xfffff), g.flowlabel);
+    try testing.expectEqual(@as(u32, 0x01020304), g.okey);
+    try testing.expectEqual(GRE_KEY, g.oflags);
+    try testing.expectEqual(@as(u16, 0), g.iflags);
+    try testing.expectEqual(@as(u32, 1), g.flags);
+    try testing.expectEqual(@as(u32, 77), g.fwmark);
+
+    list.clearRetainingCapacity();
+    try e.encodeIp6tnl(gpa, &list, .{ .proto = .ipip6, .local = &v6a, .ttl = 3, .tclass = 1 }, null);
+    const t = (try e.parseKindInfo("ip6tnl", try dataOf(list.items))).ip6tnl;
+    try testing.expectEqual(@as(u8, 4), t.proto);
+    try testing.expectEqual(@as(u8, 1), t.tclass);
+    try testing.expectEqual(@as(u20, 0), t.flowlabel);
+    try testing.expectEqual(@as(u8, 3), t.ttl);
+    try testing.expectEqual(@as(u8, 0), t.remote.len);
+
+    list.clearRetainingCapacity();
+    try e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &.{ 5, 6, 7, 8 }, .ikey = 0xdeadbeef, .okey = 2, .fwmark = 9 }, 6, false);
+    const v = (try e.parseKindInfo("vti", try dataOf(list.items))).vti;
+    try testing.expectEqual(@as(u32, 6), v.link);
+    try testing.expectEqual(@as(u32, 0xdeadbeef), v.ikey);
+    try testing.expectEqual(@as(u32, 2), v.okey);
+    try testing.expectEqual(@as(u32, 9), v.fwmark);
+    try testing.expectEqualSlices(u8, &.{ 5, 6, 7, 8 }, v.remote.bytes());
+
+    list.clearRetainingCapacity();
+    try e.encodeXfrm(gpa, &list, .{ .if_id = 0xffffffff }, 3);
+    const x = (try e.parseKindInfo("xfrm", try dataOf(list.items))).xfrm;
+    try testing.expectEqual(@as(u32, 3), x.link);
+    try testing.expectEqual(@as(u32, 0xffffffff), x.if_id);
+
+    list.clearRetainingCapacity();
+    try e.encodeBareudp(gpa, &list, .{ .port = 6635, .ethertype = 0x0800 });
+    const b = (try e.parseKindInfo("bareudp", try dataOf(list.items))).bareudp;
+    try testing.expectEqual(@as(u16, 6635), b.port);
+    try testing.expectEqual(@as(u16, 0x0800), b.ethertype);
+    try testing.expect(!b.multiproto);
+
+    // netkit as the kernel reports it: no peer info on read, a primary flag.
+    list.clearRetainingCapacity();
+    try codec.appendAttrU8(gpa, &list, e.IFLA_NETKIT.PRIMARY, 1);
+    try codec.appendAttrU32(gpa, &list, e.IFLA_NETKIT.POLICY, 2);
+    try codec.appendAttrU32(gpa, &list, e.IFLA_NETKIT.MODE, 1);
+    try codec.appendAttrU32(gpa, &list, e.IFLA_NETKIT.PEER_SCRUB, 1);
+    try codec.appendAttrU16(gpa, &list, e.IFLA_NETKIT.HEADROOM, 32);
+    const n = (try e.parseKindInfo("netkit", list.items)).netkit;
+    try testing.expect(n.primary);
+    try testing.expectEqual(@as(u32, 2), n.policy);
+    try testing.expectEqual(@as(u32, 1), n.mode);
+    try testing.expectEqual(@as(u32, 1), n.peer_scrub);
+    try testing.expectEqual(@as(u16, 32), n.headroom);
+}
+
+test "kinds: can reads struct can_bittiming / can_ctrlmode / can_berr_counter" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    // Field order of linux/can/netlink.h, eight __u32.
+    var bt: [32]u8 = undefined;
+    for (0..8) |i| std.mem.writeInt(u32, bt[i * 4 ..][0..4], @as(u32, @intCast(i + 1)) * 1000, native_endian);
+    try codec.appendAttr(gpa, &list, e.IFLA_CAN.BITTIMING, &bt);
+    var cm: [8]u8 = undefined;
+    std.mem.writeInt(u32, cm[0..4], 0x3f, native_endian);
+    std.mem.writeInt(u32, cm[4..8], 0x11, native_endian);
+    try codec.appendAttr(gpa, &list, e.IFLA_CAN.CTRLMODE, &cm);
+    try codec.appendAttrU32(gpa, &list, e.IFLA_CAN.RESTART_MS, 100);
+    try codec.appendAttrU32(gpa, &list, e.IFLA_CAN.STATE, 3);
+    try codec.appendAttrU32(gpa, &list, e.IFLA_CAN.CLOCK, 80_000_000);
+    var be: [4]u8 = undefined;
+    std.mem.writeInt(u16, be[0..2], 5, native_endian);
+    std.mem.writeInt(u16, be[2..4], 6, native_endian);
+    try codec.appendAttr(gpa, &list, e.IFLA_CAN.BERR_COUNTER, &be);
+    try codec.appendAttrU16(gpa, &list, e.IFLA_CAN.TERMINATION, 120);
+    const c = (try e.parseKindInfo("can", list.items)).can;
+    try testing.expectEqual(@as(u32, 1000), c.bittiming.bitrate);
+    try testing.expectEqual(@as(u32, 2000), c.bittiming.sample_point);
+    try testing.expectEqual(@as(u32, 6000), c.bittiming.phase_seg2);
+    try testing.expectEqual(@as(u32, 8000), c.bittiming.brp);
+    try testing.expectEqual(@as(u32, 0x3f), c.ctrlmode_mask);
+    try testing.expectEqual(@as(u32, 0x11), c.ctrlmode_flags);
+    try testing.expectEqual(@as(u32, 100), c.restart_ms);
+    try testing.expectEqual(@as(u32, 3), c.state);
+    try testing.expectEqual(@as(u32, 80_000_000), c.clock);
+    try testing.expectEqual(@as(u16, 5), c.txerr);
+    try testing.expectEqual(@as(u16, 6), c.rxerr);
+    try testing.expectEqual(@as(u16, 120), c.termination);
+
+    // A short struct is a typed error, never an out-of-bounds read.
+    list.clearRetainingCapacity();
+    try codec.appendAttr(gpa, &list, e.IFLA_CAN.BITTIMING, bt[0..28]);
+    try testing.expectError(error.BadLength, e.parseKindInfo("can", list.items));
+    list.clearRetainingCapacity();
+    try codec.appendAttr(gpa, &list, e.IFLA_CAN.CTRLMODE, cm[0..4]);
+    try testing.expectError(error.BadLength, e.parseKindInfo("can", list.items));
+    list.clearRetainingCapacity();
+    try codec.appendAttr(gpa, &list, e.IFLA_CAN.BERR_COUNTER, be[0..2]);
+    try testing.expectError(error.BadLength, e.parseKindInfo("can", list.items));
+}
+
+test "kinds: new encoders refuse specs the kernel would mis-read" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    // IPv6-only kinds take 16-byte addresses only.
+    try testing.expectError(error.InvalidAddressLength, e.encodeIp6Gre(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 } }, null));
+    try testing.expectError(error.InvalidAddressLength, e.encodeIp6tnl(gpa, &list, .{ .remote = &.{ 1, 2, 3, 4 } }, null));
+    // vti / vti6: one family per kind, either side.
+    try testing.expectError(error.InvalidAddressLength, e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &v6a }, null, false));
+    try testing.expectError(error.InvalidAddressLength, e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &v6a }, null, true));
+    try testing.expectError(error.InvalidAddressLength, e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3 } }, null, false));
+    // bareudp needs both port and ethertype.
+    try testing.expectError(error.InvalidKindData, e.encodeBareudp(gpa, &list, .{ .port = 0, .ethertype = 0x800 }));
+    try testing.expectError(error.InvalidKindData, e.encodeBareudp(gpa, &list, .{ .port = 1, .ethertype = 0 }));
+    try testing.expectError(error.InvalidName, e.encodeNetkit(gpa, &list, .{ .peer = "0123456789abcdef" }));
+    try testing.expectError(error.InvalidName, e.encodeNetkit(gpa, &list, .{ .peer = "" }));
+    // Nothing is left half-written by a refused spec.
+    try testing.expectEqual(@as(usize, 0), list.items.len);
+}
+
+test "kinds: tclass and flowlabel share the one flowinfo word (kernel layout)" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try e.encodeIp6tnl(gpa, &list, .{ .tclass = 0x10, .flowlabel = 0x1234 }, null);
+    var it: codec.AttrIterator = .{ .buf = try dataOf(list.items) };
+    const a = (try it.next()).?;
+    try testing.expectEqual(e.IFLA_IP6TNL.FLOWINFO, a.type);
+    try testing.expectEqualSlices(u8, &.{ 0x01, 0x00, 0x12, 0x34 }, a.data); // ip: htonl(0x10 << 20 | 0x1234)
+    list.clearRetainingCapacity();
+    try e.encodeIp6tnl(gpa, &list, .{ .flowlabel = 5 }, null);
+    var jt: codec.AttrIterator = .{ .buf = try dataOf(list.items) };
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 5 }, (try jt.next()).?.data);
+    list.clearRetainingCapacity();
+    try e.encodeIp6tnl(gpa, &list, .{}, null);
+    var kt: codec.AttrIterator = .{ .buf = try dataOf(list.items) };
+    try testing.expect((try kt.next()) == null);
+}
+
 // ── fuzz: the four new parsers ──────────────────────────────────────────────
 
-const kind_names = [_][]const u8{ "vxlan", "macvlan", "macvtap", "ipvlan", "ipvtap", "vrf", "bond", "bridge", "gre", "gretap", "ipip", "sit", "geneve", "dummy" };
+const kind_names = [_][]const u8{ "vxlan", "macvlan", "macvtap", "ipvlan", "ipvtap", "vrf", "bond", "bridge", "gre", "gretap", "ipip", "sit", "geneve", "dummy", "ip6gre", "ip6gretap", "ip6tnl", "vti", "vti6", "xfrm", "bareudp", "netkit", "can" };
 
 const ExtMark = fz.Marker(enum { rejected, kind, multipath, nexthop, metrics, link_info, link_top, route_mp, route_metrics, addr_cache, rule_ext });
 
 const ExtCorpus = struct {
-    scratch: [8192]u8 = undefined,
-    store: [4096]u8 = undefined,
+    scratch: [16384]u8 = undefined,
+    store: [8192]u8 = undefined,
     used: usize = 0,
-    entries: [14][]const u8 = undefined,
+    entries: [20][]const u8 = undefined,
     n: usize = 0,
 
     fn push(self: *ExtCorpus, frame: []const u8) void {
@@ -602,6 +840,32 @@ const ExtCorpus = struct {
             var list: std.ArrayList(u8) = .empty;
             try e.encodeIptun(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &.{ 5, 6, 7, 8 }, .ttl = 4 }, 3);
             self.push(list.items[codec.attr_header_len..]); // ipip and sit share the data
+        }
+        {
+            var list: std.ArrayList(u8) = .empty;
+            try e.encodeIp6Gre(gpa, &list, .{ .local = &v6a, .remote = &v6b, .ttl = 9, .ikey = 5, .encap_limit = 4, .tclass = 1, .flowlabel = 7 }, 2);
+            self.push(list.items[codec.attr_header_len..]);
+        }
+        {
+            var list: std.ArrayList(u8) = .empty;
+            try e.encodeVti(gpa, &list, .{ .local = &.{ 1, 2, 3, 4 }, .remote = &.{ 5, 6, 7, 8 }, .ikey = 1, .okey = 2 }, 3, false);
+            self.push(list.items[codec.attr_header_len..]);
+        }
+        {
+            var list: std.ArrayList(u8) = .empty;
+            try e.encodeBareudp(gpa, &list, .{ .port = 6635, .ethertype = 0x8847, .srcport_min = 7, .multiproto = true });
+            self.push(list.items[codec.attr_header_len..]);
+        }
+        {
+            var list: std.ArrayList(u8) = .empty;
+            try e.encodeNetkit(gpa, &list, .{ .mode = .l3, .policy = .blackhole, .headroom = 8 });
+            self.push(list.items[codec.attr_header_len..]);
+        }
+        {
+            var list: std.ArrayList(u8) = .empty;
+            try codec.appendAttr(gpa, &list, e.IFLA_CAN.BITTIMING, &@as([32]u8, @splat(3)));
+            try codec.appendAttrU32(gpa, &list, e.IFLA_CAN.STATE, 1);
+            self.push(list.items);
         }
         {
             // A whole rule payload and an address payload with cacheinfo, for the wrapped parsers.

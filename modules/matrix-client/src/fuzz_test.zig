@@ -6,6 +6,9 @@
 //!   - `matrix-client-rooms`: random `/sync` responses, checked against a list of
 //!     members kept on the side: who is in the room, whose name needs the user
 //!     ID, that encryption stays, that a response applied twice is applied once.
+//!   - `matrix-client-snapshot`: rooms from random responses written out and read
+//!     back equal, then the bytes damaged (checksum right or wrong): refused or
+//!     read, and what was read can be written and read again.
 //!   - `matrix-client-damaged`: the same text with bytes damaged: refused or
 //!     applied, never a trap or a leak. Read as an error answer and a page too.
 
@@ -16,6 +19,7 @@ const matrix_json = @import("matrix-json");
 const sync = @import("sync.zig");
 const rooms = @import("rooms.zig");
 const client = @import("client.zig");
+const snapshot_test = @import("snapshot_test.zig");
 
 const driver = testkit.fuzz.driver;
 const Allocator = std.mem.Allocator;
@@ -162,6 +166,59 @@ fn fuzzRooms(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     }
 }
 
+fn fuzzSnapshot(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
+    var s: rooms.Rooms = try .init(gpa, me);
+    defer s.deinit();
+    var m: Model = .{};
+    for (0..src.valueRangeAtMost(u8, 1, 4)) |_| {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var text: Out = .empty;
+        try response(src, a, &text, &m);
+        try s.apply(try sync.parse(a, try matrix_json.parse(a, text.items, .{})));
+    }
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    try s.snapshot(&out.writer);
+    var back = try rooms.Rooms.restore(gpa, me, out.written());
+    defer back.deinit();
+    try snapshot_test.expectSame(&s, &back);
+    driver.hit("restored");
+
+    // Damage the body.
+    const body = try gpa.dupe(u8, out.written()[0 .. out.written().len - 4]);
+    defer gpa.free(body);
+    for (0..src.valueRangeAtMost(u8, 1, 3)) |_| {
+        const at = src.index(body.len);
+        body[at] = switch (src.valueRangeAtMost(u8, 0, 3)) {
+            0 => 0,
+            1 => 0xff,
+            2 => body[at] ^ (@as(u8, 1) << @intCast(src.index(8))),
+            else => src.value(u8),
+        };
+    }
+    const cut = if (src.value(bool)) body.len else src.index(body.len + 1);
+    const checksummed = src.value(bool);
+    const bytes = if (checksummed) try snapshot_test.seal(gpa, body[0..cut]) else try gpa.dupe(u8, body[0..cut]);
+    defer gpa.free(bytes);
+    var damaged = rooms.Rooms.restore(gpa, me, bytes) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            if (checksummed) driver.hit("refused-body") else driver.hit("refused-unsealed");
+            return;
+        },
+    };
+    defer damaged.deinit();
+    driver.hit("accepted-damaged");
+    var again: std.Io.Writer.Allocating = .init(gpa);
+    defer again.deinit();
+    try damaged.snapshot(&again.writer);
+    var second = try rooms.Rooms.restore(gpa, me, again.written());
+    defer second.deinit();
+    try snapshot_test.expectSame(&damaged, &second);
+}
+
 fn fuzzDamaged(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -201,6 +258,7 @@ fn feed(gpa: Allocator, text: []const u8) !void {
 
 const harnesses = .{
     .{ fuzzRooms, "matrix-client-rooms" },
+    .{ fuzzSnapshot, "matrix-client-snapshot" },
     .{ fuzzDamaged, "matrix-client-damaged" },
 };
 

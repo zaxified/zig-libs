@@ -50,7 +50,7 @@ test "golden: every digest equals Python hashlib (OpenSSL) on generated messages
         }
         checked += 1;
     }
-    try testing.expectEqual(@as(usize, 180), checked);
+    try testing.expectEqual(@as(usize, 252), checked);
 }
 
 test "xof: prefix property, empty and long output; BLAKE3 empty-input vector" {
@@ -148,6 +148,23 @@ test "tagOf names every algorithm, and a tag line parses back to it" {
         const line = try std.fmt.bufPrint(&buf, "{s} (f) = {s}", .{ ck.tagOf(a), "00" });
         const e = try ck.parseLine(line, 1);
         try testing.expect(e.algo.? == a);
+    }
+}
+
+test "each tag names its own algorithm (the table written out, not read back through itself)" {
+    const rows = [_]struct { []const u8, hd.Algorithm }{
+        .{ "SHA224", .sha224 },          .{ "SHA256", .sha256 },         .{ "SHA384", .sha384 },
+        .{ "SHA512", .sha512 },          .{ "SHA512/256", .sha512_256 }, .{ "SHA512/224", .sha512_224 },
+        .{ "SHA3-256", .sha3_256 },      .{ "SHA3-512", .sha3_512 },     .{ "BLAKE2b-256", .blake2b256 },
+        .{ "BLAKE2s-256", .blake2s256 }, .{ "BLAKE3", .blake3 },         .{ "KECCAK-256", .keccak256 },
+        .{ "KECCAK-512", .keccak512 },
+    };
+    try testing.expectEqual(std.enums.values(hd.Algorithm).len, rows.len);
+    for (rows) |r| {
+        var buf: [64]u8 = undefined;
+        const line = try std.fmt.bufPrint(&buf, "{s} (f) = 00", .{r[0]});
+        try testing.expect((try ck.parseLine(line, 1)).algo.? == r[1]);
+        try testing.expectEqualStrings(r[0], ck.tagOf(r[1]));
     }
 }
 
