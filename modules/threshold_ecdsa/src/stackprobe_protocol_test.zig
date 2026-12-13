@@ -9,8 +9,9 @@
 //! One three-party (n = 3, t = 2) run per protocol in lockstep, every call of party i that
 //! touches a secret measured on its own (`measure` + needle scan + residue rule + burn
 //! presence). Signing runs twice: full four-round signing (signers 0 and 2, `round4`,
-//! `finishSign`) and presigning (`presign` hands the presignature out, `issuePartialSignature`,
-//! `combine`). Calls on public data only are not measured: `round1`, `echo`, `round2` of
+//! `finishSign`) and presigning (`presign` hands the presignature out, its storage record is
+//! written and read back, `issuePartialSignature`, `combine`). The storage codecs of a key share
+//! (`codec` and `interop`) have a test of their own at the end. Calls on public data only are not measured: `round1`, `echo`, `round2` of
 //! `aux_info.Party`, `round1`, `echo` of `keygen.Party`, `Signer.echo`, `Signer.verifyRound2`,
 //! `Signer.finishSign`, `signing.combine`, `verify`, `rerandomizer`.
 //!
@@ -43,6 +44,9 @@ const spof = @import("spof.zig");
 const common = @import("common.zig");
 const num = @import("num.zig");
 const pt = @import("protocol_test.zig");
+const presig_store = @import("presig_store.zig");
+const codec = @import("codec.zig");
+const interop = @import("interop.zig");
 const Shapes = @import("shapes_test.zig").Shapes;
 const Needles = sp.Needles;
 const Fq = protocol.Fq;
@@ -431,6 +435,13 @@ fn Sg(comptime full: bool) type {
         var in2: [t][t]*const signing.Round2 = undefined;
         var p3: [t]*const signing.Round3 = undefined;
         var cur: usize = 0;
+        /// The stored presignature (secret; a global, so not on the probed stack).
+        var record: [presig_store.max_record_len]u8 = undefined;
+        var record_len: usize = 0;
+
+        fn binding() presig_store.Binding {
+            return .{ .shared_public_key = core[0].shared_public_key, .key_epoch = @splat(0x21), .i = @intCast(cur), .signers = &signers };
+        }
 
         // secrets captured from the signers' state (every one is zero until captured)
         var x_i: [t][32]u8 = @splat(@splat(0));
@@ -466,6 +477,15 @@ fn Sg(comptime full: bool) type {
         }
         noinline fn round4Call() void {
             sg[cur].round4(&m4[cur]) catch @panic("Signer.round4");
+        }
+        noinline fn storeCall() void {
+            const b = binding();
+            const out = presig_store.dangerousToBytes(&presigs[cur], &b, &record) catch @panic("dangerousToBytes");
+            record_len = out.len;
+        }
+        noinline fn restoreCall() void {
+            const b = binding();
+            presig_store.dangerousFromBytes(record[0..record_len], &pubs[cur], &b, &presigs[cur]) catch @panic("dangerousFromBytes");
         }
         noinline fn issueCall() void {
             signing.issuePartialSignature(&presigs[cur], data, &partial[cur]) catch @panic("issuePartialSignature");
@@ -653,6 +673,13 @@ fn Sg(comptime full: bool) type {
             } else {
                 for (0..t) |i| {
                     cur = i;
+                    try row(&total, &lb, storeCall, fillAll, sp.noPublic, "presignature dangerousToBytes {d}", .{i});
+                    try std.testing.expect(presigs[i].used);
+                    try row(&total, &lb, restoreCall, fillAll, sp.noPublic, "presignature dangerousFromBytes {d}", .{i});
+                    std.crypto.secureZero(u8, &record);
+                }
+                for (0..t) |i| {
+                    cur = i;
                     try row(&total, &lb, issueCall, fillAll, sp.noPublic, "issuePartialSignature {d}", .{i});
                 }
                 // combine: public data only, not measured
@@ -758,6 +785,75 @@ test "STACKPROBE-PROTO: no secret on the dead stack after TrustedDealer.generate
         try a.validate();
     }
     if (sp.verbose or total != 0) std.debug.print("TOTAL residue copies (TrustedDealer): {d}\n", .{total});
+    try std.testing.expectEqual(@as(usize, 0), total);
+    try residueEnd(base);
+}
+
+// ── storage of a key share: codec (binary) and interop (the crate's JSON) ────────────────────
+
+const St = struct {
+    const n = 3;
+    var core: [n]CoreKeyShare = undefined;
+    var back: CoreKeyShare = undefined;
+    var bin: [4096]u8 = undefined;
+    var bin_len: usize = 0;
+    var text: [16 * 1024]u8 = undefined;
+    var text_len: usize = 0;
+    var doc: std.json.Value = undefined;
+
+    noinline fn encodeCall() void {
+        const out = codec.encodeSecret(&core[0], &bin) catch @panic("encodeSecret");
+        bin_len = out.len;
+    }
+    noinline fn decodeCall() void {
+        codec.decodeSecret(CoreKeyShare, alloc, bin[0..bin_len], &back) catch @panic("decodeSecret");
+    }
+    noinline fn writeCall() void {
+        var w: std.Io.Writer = .fixed(&text);
+        interop.writeSecret(&w, &core[0]) catch @panic("writeSecret");
+        text_len = w.end;
+    }
+    noinline fn readCall() void {
+        interop.readSecret(CoreKeyShare, alloc, doc, &back) catch @panic("readSecret");
+    }
+    fn fill(nd: *Needles) void {
+        addScalar(nd, "core x_0", &core[0].x);
+        var hex: [64]u8 = undefined;
+        _ = std.mem.print(&hex, "{x}", .{&core[0].x}) catch unreachable;
+        nd.addRaw("core x_0 hex", &hex);
+    }
+};
+
+test "STACKPROBE-PROTO: no secret on the dead stack after writing or reading a key share (codec, interop)" {
+    if (!optimized()) return error.SkipZigTest;
+    const R = St;
+    const base = residueBase();
+    startRecorder(0x46);
+    defer endRecorder();
+    {
+        var prng = std.Random.DefaultPrng.init(0x7e_5a_78);
+        const dealer: spof.TrustedDealer = .{ .n = R.n, .t = 2, .hd_wallet = true };
+        try dealer.generateCoreShares(alloc, prng.random(), &R.core);
+    }
+    defer for (&R.core) |*c| c.deinit();
+    defer std.crypto.secureZero(u8, &R.bin);
+    defer std.crypto.secureZero(u8, &R.text);
+
+    var total: usize = 0;
+    var lb: [96]u8 = undefined;
+    try row(&total, &lb, R.encodeCall, R.fill, sp.noPublic, "codec encodeSecret", .{});
+    try controls(R.fill, &R.core[0].x);
+    try row(&total, &lb, R.decodeCall, R.fill, sp.noPublic, "codec decodeSecret", .{});
+    try std.testing.expectEqualSlices(u8, &R.core[0].x, &R.back.x);
+    R.back.deinit();
+    try row(&total, &lb, R.writeCall, R.fill, sp.noPublic, "interop writeSecret", .{});
+    const doc = try std.json.parseFromSlice(std.json.Value, alloc, R.text[0..R.text_len], .{});
+    defer doc.deinit();
+    R.doc = doc.value;
+    try row(&total, &lb, R.readCall, R.fill, sp.noPublic, "interop readSecret", .{});
+    try std.testing.expectEqualSlices(u8, &R.core[0].x, &R.back.x);
+    R.back.deinit();
+    if (sp.verbose or total != 0) std.debug.print("TOTAL residue copies (storage): {d}\n", .{total});
     try std.testing.expectEqual(@as(usize, 0), total);
     try residueEnd(base);
 }

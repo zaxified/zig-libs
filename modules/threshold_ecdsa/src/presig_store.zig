@@ -56,8 +56,7 @@ pub const max_record_len: usize = fixed_len + 2 * protocol.max_parties + 4 * max
 
 const fixed_len: usize = 2 + 33 + 32 + 2 + 2 + 1 + 33 + 32 + 32;
 
-/// Stack burn of the entry points that copy `k̃_i`, `χ̃_i` (scalar work, a record buffer).
-const stack_burn = 16 * 1024;
+const stack_burn = common.point_stack_burn;
 
 /// What a stored presignature belongs to. Every field is public; the caller states it when
 /// storing and again when restoring, and a record whose binding differs is refused.

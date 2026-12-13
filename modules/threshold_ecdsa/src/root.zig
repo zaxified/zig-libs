@@ -26,7 +26,7 @@
 //! * `refresh` — proactive refresh of a key's shares and aux info. `refresh.shares` is the
 //!   UPSTREAM WORK-IN-PROGRESS crate `cggmp24-key-refresh` (byte-exact at a pinned commit;
 //!   upstream: "Do not use it in production"); `refresh.Party` is OUR OWN COMPOSITION of
-//!   it with fresh aux info.
+//!   it with fresh aux info and a closing confirmation round.
 //! * `reshare` — OUR OWN COMPOSITION: redistribution of a key to a new committee
 //!   (`(t, n)` → `(t', n')`, same key), `reshare.Party` with fresh aux info and a
 //!   confirmation round, over the Feldman layer `reshare.feldman`.
@@ -53,9 +53,10 @@ pub const meta = .{
     // between parties or global.
     .concurrency = .single_owner,
     .model_after = "LFDT-Lockness cggmp24 0.7.0 (Rust; CGGMP24, IACR ePrint 2021/060) byte for byte; share refresh after the upstream-WIP cggmp24-key-refresh 0.7.0-alpha.4; resharing after Desmedt-Jajodia (1997) / Wong-Wang-Wing (2002), structured like bnb-chain/tss-lib resharing",
-    // `montint`: the constant-time Montgomery arithmetic under `num.Int` (Paillier,
-    // ring-Pedersen and the proofs' moduli).
-    .deps = .{"montint"},
+    // `k256`: the secp256k1 point type, for its constant-time `mul`. `montint`: the
+    // constant-time Montgomery arithmetic under `num.Int` (Paillier, ring-Pedersen and
+    // the proofs' moduli).
+    .deps = .{ "k256", "montint" },
 };
 
 // ── protocols ──────────────────────────────────────────────────────────────────────────
@@ -95,7 +96,8 @@ pub const interop = @import("interop.zig");
 // ── key maintenance ────────────────────────────────────────────────────────────────────
 
 /// Proactive refresh over the same committee. `refresh.Party` (OUR OWN COMPOSITION):
-/// `refresh.shares` + `aux_info` with fresh primes + a refusal of reused moduli → new
+/// `refresh.shares` + `aux_info` with fresh primes + a refusal of reused moduli + a
+/// confirmation round (no party erases before all hold their new share) → new
 /// `CoreKeyShare` AND `AuxInfo`. `refresh.shares`: threshold share refresh, byte-exact
 /// against the UPSTREAM WORK-IN-PROGRESS crate `cggmp24-key-refresh` 0.7.0-alpha.4 at a
 /// pinned commit (`refresh.shares.upstream_rev`; upstream says not to use it in production
@@ -146,6 +148,7 @@ test {
     _ = sim;
     _ = presignature_store;
     _ = codec;
+    _ = @import("confirmation.zig");
     _ = interop;
     _ = refresh;
     _ = reshare;

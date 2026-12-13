@@ -14,14 +14,21 @@ const Int = num.Int;
 const Dm = num.Dm;
 const Elem = num.Elem;
 const Encoder = encode.Encoder;
-pub const Secp256k1 = std.crypto.ecc.Secp256k1;
+/// The sibling's point, not std's: std's constant-time table select becomes a branch on a
+/// nibble of the secret scalar in builds for baseline x86_64. Its scalars are std's.
+pub const Secp256k1 = @import("k256").Secp256k1;
 pub const Fq = Secp256k1.scalar.Scalar;
 
-/// Dead-stack burn of every proof's prove entry point (CONVENTIONS §2.1.1 D3). Sized from
-/// `Dm.stack_bytes` (114 KiB for `DynModint(6144)`, the bound of one exponentiation) plus
-/// the proof's own `Int`/`Elem` locals (≤ 64 KiB). Checked by the dead-stack probes
-/// (`stackprobe_test.zig`, `stackprobe_protocol_test.zig`).
+/// Dead-stack burn of every proof's prove entry point (CONVENTIONS §2.1.1 D3) and of the
+/// parties that run proofs. The deepest such call reaches 162 KiB (`refresh.Party.round3`,
+/// ReleaseFast, x86_64, 2026-12-13, measured with the burns off). Checked by the dead-stack
+/// probes (`stackprobe_test.zig`, `stackprobe_protocol_test.zig`).
 pub const prove_stack_burn = 512 * 1024;
+
+/// The same for the entry points with scalar and point work only (keygen, the share refresh,
+/// the Feldman resharing, the dealer, the storage codecs): measured up to 31 KiB
+/// (a `k256` point multiplication burns 16 KiB of its own).
+pub const point_stack_burn = 64 * 1024;
 
 pub const ProveError = error{
     /// A witness or input outside the range the proof is defined for.
@@ -151,7 +158,9 @@ pub fn toSec1(p: Secp256k1) [33]u8 {
 /// `p · s` for a SECRET scalar (constant time); the identity when the product is.
 pub fn mulSecret(p: Secp256k1, s: *const [32]u8) Secp256k1 {
     if (isIdentity(p)) return Secp256k1.identityElement;
-    return p.mul(s.*, .big) catch Secp256k1.identityElement;
+    var out: Secp256k1 = undefined;
+    p.mulInto(&out, s, .big) catch return Secp256k1.identityElement; // by pointer: no copy of `s` here
+    return out;
 }
 
 /// `p · s` for a PUBLIC scalar (variable time).
