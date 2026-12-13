@@ -92,4 +92,6 @@ $V -I modules/qrscan/tools/zx_dir.py <scratch>/imgs zx.tsv  # the foreign verdic
 valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null <scratch>/tilt cost noise scan 1   # and 4: (I4 - I1) / 3
 ```
 
-Results are in the SPEC ("Past 45 degrees, and rings broken by a tilt").
+`tilt sheet 3 <dir>` renders sheets of 2x2 to 5x5 labels (equal or mixed versions, upright or turned, some wrecked) and prints the texts `scanAll` read; `zx_dir.py` reads the dumped frames; kinds `sheet3`, `sheet5`, `sheet5w` for `cost`.
+
+Results are in the SPEC ("Past 45 degrees, and rings broken by a tilt", "Labels on a sheet").
