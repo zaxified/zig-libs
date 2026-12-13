@@ -102,6 +102,9 @@ impl Peer {
         let name = text(c, "m")?;
         if op == "new" {
             let machine = OlmMachine::new(<&UserId>::try_from(text(c, "user")?)?, text(c, "device")?.into()).await;
+            let gossip = c["gossip"].as_bool().unwrap_or(false);
+            machine.set_room_key_requests_enabled(gossip);
+            machine.set_room_key_forwarding_enabled(gossip);
             let keys = machine.identity_keys();
             self.machines.insert(name.to_owned(), machine);
             return Ok(json!({ "curve25519": keys.curve25519.to_base64(), "ed25519": keys.ed25519.to_base64() }));
@@ -265,6 +268,16 @@ impl Peer {
                 .await?;
                 Ok(Value::Null)
             }
+            "request_key" => {
+                let event = ruma::serde::Raw::from_json(to_raw_value(&c["event"])?);
+                let (cancel, r) = m.request_room_key(&event, <&RoomId>::try_from(text(c, "room")?)?).await?;
+                let mut out = Vec::new();
+                for r in cancel.iter().chain([&r]) {
+                    out.push(request(r.request_id(), r.request())?);
+                }
+                Ok(json!(out))
+            }
+            "request_secrets" => Ok(json!(m.query_missing_secrets_from_other_sessions().await?)),
             "bootstrap" => {
                 let r = m.bootstrap_cross_signing(c["reset"].as_bool().unwrap_or(false)).await?;
                 let keys = &r.upload_signing_keys_req;

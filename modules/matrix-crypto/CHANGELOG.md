@@ -5,6 +5,14 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — `requestRoomKey`, `requestMissingSecrets`, `secret`, `setSecret`: room
+  keys and secrets between the user's devices; those of others are answered
+  (`ToDevice.request`, `.secret`, two more `ToDevice.Reason`). A message opened with a key
+  that names no sender cannot be shown twice under two senders.
+- **2026-12-13** — New cross-signing keys that the server may already have are not replaced by
+  others: a second `bootstrapCrossSigning(.reset)` offers the same ones, and refused ones go
+  when the server shows that it does not have them. `forgetMasterKey` is
+  `error.KeysWaiting` while some wait.
 - **2026-12-13** — `bootstrapCrossSigning` draws the keys with `std.Io.randomSecure` and
   fails with `error.EntropyUnavailable` or `error.Canceled` instead of making weak ones.
 - **2026-12-13** — Cross-signing keys of our own user: `bootstrapCrossSigning`,

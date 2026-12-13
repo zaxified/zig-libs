@@ -44,8 +44,9 @@ const waiting = "cross_signing_new";
 const New = struct {
     pub const version = 1;
     keys: PrivateKeys,
-    /// They are in `outgoing`. Otherwise the server refused them; they are kept,
-    /// because it may have taken them in an earlier try whose answer was lost.
+    /// They are in `outgoing`. Otherwise the server refused them, and they are kept
+    /// until it says whose keys it has: it may have taken them in an earlier
+    /// try whose answer was lost.
     offered: bool,
 };
 
@@ -143,7 +144,7 @@ pub fn status(t: *Txn) txn.Error!Status {
 pub const When = enum {
     /// Only if our user has no identity yet.
     missing,
-    /// In any case. Everybody who verified our user has to do it again, and so
+    /// In any case; keys that wait already are offered (again). Everybody who verified our user has to do it again, and so
     /// has our user with everybody else.
     reset,
 };
@@ -163,6 +164,13 @@ pub fn bootstrap(t: *Txn, io: std.Io, when: When) BootstrapError!void {
         if (now.uploading or now.complete()) return;
         if (try users.ownIdentity(t) != null) return error.IdentityExists;
         if (try t.getBytes(.dirty, t.m.user_id) != null) return error.OwnIdentityUnknown;
+    }
+    if (try t.get(New, .meta, waiting)) |new| {
+        // As good as others, and never replaced: the server may have them already.
+        var again = new;
+        again.offered = true;
+        if (!new.offered) try t.put(.meta, waiting, again);
+        return;
     }
     const seeds = try t.arena().create([3][32]u8);
     for (seeds) |*s| try io.randomSecure(s);
@@ -229,6 +237,17 @@ pub fn refused(t: *Txn) txn.Error!void {
     var new = try t.get(New, .meta, waiting) orelse return;
     new.offered = false;
     try t.put(.meta, waiting, new);
+    try todo.mark(t, .dirty, t.m.user_id, false);
+}
+
+/// The server lists `master` (null: nothing) as our user's key, asked after it
+/// refused the keys that wait: if these are not they, it never took them.
+pub fn settle(t: *Txn, master: ?Value) txn.Error!void {
+    const new = try t.get(New, .meta, waiting) orelse return;
+    if (new.offered) return;
+    const name = identity.crossSigningKeyId(&try publicOf(t.arena(), &new.keys.master.?));
+    if (master) |m| if (json.object(m, "keys")) |keys| if (keys.object.contains(&name)) return;
+    try t.delete(.meta, waiting);
 }
 
 pub const ImportError = txn.Error || error{
@@ -259,8 +278,15 @@ pub fn import(t: *Txn, io: std.Io, keys: *const PrivateKeys) ImportError!void {
     try signThisDevice(t, io);
 }
 
+pub const ForgetError = txn.Error || error{
+    /// New keys of `bootstrapCrossSigning` wait for the server, and go there signed
+    /// with their master key: complete what `outgoing` returns first.
+    KeysWaiting,
+};
+
 /// The private master key is not kept here any longer.
-pub fn forgetMasterKey(t: *Txn) txn.Error!void {
+pub fn forgetMasterKey(t: *Txn) ForgetError!void {
+    if (try t.getBytes(.meta, waiting) != null) return error.KeysWaiting;
     var k = try t.get(PrivateKeys, .meta, in_use) orelse return;
     k.master = null;
     try t.put(.meta, in_use, k);

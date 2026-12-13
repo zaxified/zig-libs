@@ -69,6 +69,8 @@ pub const Outcome = struct {
     refused: std.ArrayList(machine.Refused) = .empty,
     /// Our new cross-signing keys are our user's identity now.
     new_own_keys: bool = false,
+    /// The server listed our user's devices.
+    own_listed: bool = false,
 
     pub fn refuse(o: *Outcome, user: []const u8, name: []const u8, why: identity.Refusal) Allocator.Error!void {
         try o.refused.append(o.arena, .{ .user = try o.arena.dupe(u8, user), .key = try o.arena.dupe(u8, name), .why = why });
@@ -98,6 +100,10 @@ fn answerFor(t: *Txn, now_ms: i64, user: []const u8, response: Value, out: *Outc
     var changed = try updateIdentity(t, user, response, out);
     if (try updateDevices(t, now_ms, user, listed, out)) changed = true;
     if (changed) try out.changed.append(out.arena, try out.arena.dupe(u8, user));
+    if (std.mem.eql(u8, user, t.m.user_id)) {
+        out.own_listed = true;
+        try cross_signing.settle(t, json.get(json.get(response, "master_keys") orelse .null, user));
+    }
     return true;
 }
 

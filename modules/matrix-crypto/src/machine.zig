@@ -9,6 +9,7 @@ const matrix_json = @import("matrix-json");
 const olm = @import("olm");
 const burn = @import("burn.zig");
 const cross_signing = @import("cross_signing.zig");
+const gossip = @import("gossip.zig");
 const json = @import("json.zig");
 const record = @import("record.zig");
 const olm_channel = @import("olm_channel.zig");
@@ -39,6 +40,8 @@ pub const Trust = identity_keys.Trust;
 pub const ToDevice = olm_channel.ToDevice;
 pub const RoomKeyInfo = room_key.Info;
 pub const Withheld = room_key.Withheld;
+/// Another device's request for a room key or a secret, and what became of it.
+pub const KeyRequest = gossip.Asked;
 pub const CrossSigningKeys = cross_signing.PrivateKeys;
 pub const CrossSigningStatus = cross_signing.Status;
 pub const RoomSettings = share.RoomSettings;
@@ -88,6 +91,10 @@ pub const Machine = struct {
     /// Rooms `prepareRoom` found in order. A step that changes what is known of
     /// anybody's devices empties it (`Txn.commit`).
     ready: std.array_hash_map.String(void) = .empty,
+    /// Whether the devices our verified identity signed get the room keys and the
+    /// secrets they ask for. Set after `open`.
+    answer_key_requests: bool = true,
+    answer_secret_requests: bool = true,
 
     pub const OpenError = Error || error{
         /// The store belongs to another user or device.
@@ -278,6 +285,7 @@ pub const Machine = struct {
                 else => try olm_channel.claimed(&t, io, now_ms, p, response),
             }
             if (outcome.new_own_keys) try cross_signing.signThisDevice(&t, io);
+            if (outcome.own_listed or p.table == .claims) try gossip.serveWaiting(&t, io, outcome.own_listed);
             try t.commit(.durable);
             todo.forget(m, i);
             return .{ .changed_users = outcome.changed.items, .refused = outcome.refused.items };
@@ -298,7 +306,7 @@ pub const Machine = struct {
     /// caller's part. Dropped is only what the server refused of three kinds: a
     /// to-device message (if it carried a room key, `prepareRoom` makes a new one
     /// for the same devices), signatures, and new cross-signing keys, also when
-    /// the user did not consent: `bootstrapCrossSigning` makes others.
+    /// the user did not consent: `bootstrapCrossSigning` offers keys again.
     pub fn failed(m: *Machine, id: *const RequestId, why: Failure) CompleteError!void {
         if (m.upload) |up| if (std.mem.eql(u8, &up.id, id)) {
             m.upload = null;
@@ -330,6 +338,7 @@ pub const Machine = struct {
     pub const BootstrapError = cross_signing.BootstrapError;
     pub const ImportCrossSigningError = cross_signing.ImportError;
     pub const VerifyError = cross_signing.VerifyError;
+    pub const ForgetMasterKeyError = cross_signing.ForgetError;
 
     /// Make cross-signing keys for our user. They are the user's identity once
     /// the server has taken them: complete the `signing_keys_upload` that
@@ -392,11 +401,11 @@ pub const Machine = struct {
     /// Delete the private master key here, for a client whose store is not a safe
     /// place: the specification forbids it to keep that key ("Key and signature
     /// security"). The identity stays verified, and the other two keys do the daily work.
-    pub fn forgetMasterKey(m: *Machine) Error!void {
-        return burn.run(burn.machine_burn, Error!void, forgetMasterKeyBody, .{m});
+    pub fn forgetMasterKey(m: *Machine) ForgetMasterKeyError!void {
+        return burn.run(burn.machine_burn, ForgetMasterKeyError!void, forgetMasterKeyBody, .{m});
     }
 
-    fn forgetMasterKeyBody(m: *Machine) Error!void {
+    fn forgetMasterKeyBody(m: *Machine) ForgetMasterKeyError!void {
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
@@ -564,6 +573,69 @@ pub const Machine = struct {
         // A mark that is lost in a crash is made again by the next decryption.
         try t.commit(.relaxed);
         return out;
+    }
+
+    pub const RequestKeyError = room_event.DecryptError;
+
+    /// Ask our user's other devices for the key of `event`, an event of `room`
+    /// that `decrypt` had no key for. Once for each session; with `again` the
+    /// question is put anew. The answer is a `ToDevice.room_key`.
+    pub fn requestRoomKey(m: *Machine, io: std.Io, room: []const u8, event: Value, again: bool) RequestKeyError!void {
+        return burn.run(burn.machine_burn, RequestKeyError!void, requestRoomKeyBody, .{ m, io, room, event, again });
+    }
+
+    fn requestRoomKeyBody(m: *Machine, io: std.Io, room: []const u8, event: Value, again: bool) RequestKeyError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const it = try room_event.missing(&t, room, event) orelse return;
+        try gossip.ask(&t, io, .{ .room_key = .{ .room = room, .session_id = it.session_id } }, it.index, again);
+        try t.commit(.durable);
+    }
+
+    /// Ask our user's other devices for the private cross-signing keys and the key
+    /// of the backup, as far as they are not here. They answer when they have
+    /// verified this device, so ask after that. Once for each; with `again` anew.
+    /// What comes is a `ToDevice.secret`.
+    pub fn requestMissingSecrets(m: *Machine, io: std.Io, again: bool) Error!void {
+        return burn.run(burn.machine_burn, Error!void, requestSecretsBody, .{ m, io, again });
+    }
+
+    fn requestSecretsBody(m: *Machine, io: std.Io, again: bool) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try gossip.askMissing(&t, io, again);
+        try t.commit(.durable);
+    }
+
+    /// A secret as our devices send it to each other, null if it is not here: `m.megolm_backup.v1`
+    /// (base64), or one given to `setSecret`.
+    pub fn secret(m: *Machine, arena: Allocator, name: []const u8) Error!?[]const u8 {
+        return burn.run(burn.machine_burn, Error!?[]const u8, secretBody, .{ m, arena, name });
+    }
+
+    fn secretBody(m: *Machine, arena: Allocator, name: []const u8) Error!?[]const u8 {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return if (try gossip.secret(&t, name)) |s| try arena.dupe(u8, s) else null;
+    }
+
+    pub const SetSecretError = gossip.SetSecretError;
+
+    /// Keep `value` for our user's other devices, which get it when they ask, or
+    /// forget it. Cross-signing keys: `importCrossSigning`.
+    pub fn setSecret(m: *Machine, io: std.Io, name: []const u8, value: ?[]const u8) SetSecretError!void {
+        return burn.run(burn.machine_burn, SetSecretError!void, setSecretBody, .{ m, io, name, value });
+    }
+
+    fn setSecretBody(m: *Machine, io: std.Io, name: []const u8, value: ?[]const u8) SetSecretError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try gossip.setSecret(&t, io, name, value);
+        try t.commit(.durable);
     }
 
     /// Who said that they keep the key of a session from us, and why. Anybody on

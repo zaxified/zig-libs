@@ -8,6 +8,7 @@ const std = @import("std");
 const matrix_json = @import("matrix-json");
 const olm = @import("olm");
 const account = @import("account.zig");
+const gossip = @import("gossip.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
 const outbox = @import("outbox.zig");
@@ -46,9 +47,15 @@ const SessionRecord = struct {
 /// What became of one to-device event.
 pub const ToDevice = union(enum) {
     decrypted: Decrypted,
-    /// `m.room_key`: messages that could not be decrypted may be readable now.
-    /// The key itself is only in the store.
+    /// `m.room_key`, or `m.forwarded_room_key` after `Machine.requestRoomKey`:
+    /// messages that could not be decrypted may be readable now. The key itself is
+    /// only in the store.
     room_key: room_key.Info,
+    /// The name of a secret we asked for. It is stored: cross-signing keys
+    /// are in use, others `Machine.secret` returns.
+    secret: []const u8,
+    /// Another device asks for a room key or a secret.
+    request: gossip.Asked,
     /// Came without encryption: anybody on the way may have written it.
     plaintext: Value,
     /// An Olm message that no session opens. A new session is made, at most one
@@ -86,8 +93,13 @@ pub const ToDevice = union(enum) {
         misattributed,
         /// Dehydrated devices only receive.
         dehydrated_device,
-        /// A forwarded key or a secret nobody here asked for.
+        /// A forwarded key or a secret we did not ask our own devices for.
         not_requested,
+        /// The same, asked for, from a device that our verified identity did not
+        /// sign or our user blacklisted.
+        unverified_device,
+        /// A cross-signing key that is not the private half of our user's. We go on asking.
+        wrong_secret,
     };
 };
 
@@ -102,6 +114,7 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
     if (!std.mem.eql(u8, event_type, "m.room.encrypted")) {
         for (secret_types) |s| if (std.mem.eql(u8, s, event_type)) return ignored(event, .not_encrypted);
         if (std.mem.eql(u8, event_type, "m.room_key.withheld")) try room_key.withheld(t, sender, content);
+        if (try gossip.requested(t, arena, io, sender, event_type, content)) |asked| return .{ .request = asked };
         return .{ .plaintext = event };
     }
     const algorithm = json.string(content, "algorithm") orelse return ignored(event, .malformed);
@@ -133,10 +146,17 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
                 if (!std.mem.eql(u8, key_algorithm, account.algorithms.megolm_v1)) return ignored(event, .unsupported_algorithm);
                 const info = try room_key.receive(t, arena, sender, &sender_key, &m.signing_key, if (m.device) |*d| d else null, m.content) orelse
                     return ignored(event, .malformed);
+                try gossip.arrived(t, io, &info);
                 return .{ .room_key = info };
             }
-            // Key material no part of this module asked for.
-            for (secret_types) |s| if (std.mem.eql(u8, s, m.event_type)) return ignored(event, .not_requested);
+            if (std.mem.eql(u8, m.event_type, "m.forwarded_room_key")) return switch (try gossip.forwardedKey(t, arena, io, sender, &m)) {
+                .ok => |info| .{ .room_key = info },
+                .refused => |why| ignored(event, why),
+            };
+            if (std.mem.eql(u8, m.event_type, "m.secret.send")) return switch (try gossip.secretSent(t, arena, io, sender, &m)) {
+                .ok => |name| .{ .secret = name },
+                .refused => |why| ignored(event, why),
+            };
             return .{ .decrypted = .{
                 .event = try json.clone(arena, try json.build(t.arena(), .{ .type = m.event_type, .sender = sender, .content = m.content })),
                 .sender_key = sender_key,
@@ -276,7 +296,7 @@ fn decrypt(t: *Txn, io: std.Io, session: *olm.Session, message: *const olm.OlmMe
 }
 
 /// What an honest message says. Points into the step's memory.
-const Content = struct {
+pub const Content = struct {
     event_type: []const u8,
     content: Value,
     /// The ed25519 key of the sending device.

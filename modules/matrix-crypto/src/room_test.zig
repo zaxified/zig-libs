@@ -112,34 +112,34 @@ test "messages of matrix-sdk-crypto are read, and another device of ours running
 }
 
 /// A member whose Megolm messages the test writes itself.
-const Member = struct {
+pub const Member = struct {
     f: Fake,
     out: megolm.OutboundSession,
 
-    fn init(m: *Member, w: *World, user: []const u8, device: []const u8) !void {
+    pub fn init(m: *Member, w: *World, user: []const u8, device: []const u8) !void {
         try m.f.init(&w.server, w.fixed.io(), user, device);
         try m.f.connect();
         megolm.OutboundSession.init(w.fixed.io(), &m.out);
     }
 
-    fn sessionId(m: *Member) ![]u8 {
+    pub fn sessionId(m: *Member) ![]u8 {
         return m.out.sessionId(m.f.s.arena);
     }
 
     /// The content of an `m.room_key` for the session as it is now.
-    fn key(m: *Member) !Value {
+    pub fn key(m: *Member) !Value {
         const a = m.f.s.arena;
         var k: megolm.SessionKey = undefined;
         try m.out.sessionKey(&k);
         return json.build(a, .{ .algorithm = "m.megolm.v1.aes-sha2", .room_id = room, .session_id = try m.sessionId(), .session_key = try k.toBase64(a) });
     }
 
-    fn text(m: *Member, in: []const u8, words: []const u8) ![]u8 {
+    pub fn text(m: *Member, in: []const u8, words: []const u8) ![]u8 {
         const a = m.f.s.arena;
         return json.text(a, try json.build(a, .{ .type = "m.room.message", .content = try body(a, words), .room_id = in }));
     }
 
-    fn event(m: *Member, id: []const u8, plaintext: []const u8) !Value {
+    pub fn event(m: *Member, id: []const u8, plaintext: []const u8) !Value {
         const a = m.f.s.arena;
         const message = try m.out.encrypt(a, plaintext);
         return harness.roomEvent(a, m.f.user, room, id, try json.build(a, .{
@@ -166,7 +166,7 @@ const Pair = struct {
     }
 };
 
-fn set(a: std.mem.Allocator, v: Value, path: []const []const u8, to: ?Value) !Value {
+pub fn set(a: std.mem.Allocator, v: Value, path: []const []const u8, to: ?Value) !Value {
     var out = try json.clone(a, v);
     var at = &out;
     for (path[0 .. path.len - 1]) |p| at = at.object.getPtr(p).?;
@@ -327,10 +327,6 @@ test "of two keys for one session the earlier one is kept, if they are the same 
         .{ "session_key", null },
     }) |c| try testing.expectEqual(.malformed, (try p.give(&p.b, try set(a, at0, &.{c[0]}, c[1]))).ignored.why);
     try testing.expectEqual(.unsupported_algorithm, (try p.give(&p.b, try set(a, at0, &.{"algorithm"}, .{ .string = "x" }))).ignored.why);
-    for ([_][]const u8{ "m.forwarded_room_key", "m.secret.send" }) |t| {
-        try p.b.f.send(t, at0);
-        try testing.expectEqual(.not_requested, (try p.w.receive(t0))[0].ignored.why);
-    }
 }
 
 test "a room key is trusted by its sender's signatures alone, and as far as it ever was" {

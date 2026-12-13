@@ -49,7 +49,7 @@ The limit of trust on first use: a server that shows a false master key from the
 
 ### Our own cross-signing keys
 
-`bootstrapCrossSigning` makes the three keys and stores them as *waiting*; `outgoing` offers them (`signing_keys_upload`, which needs the user's consent) until the server takes them. They become our user's identity when the upload is answered or when `/keys/query` shows them, whichever is first. If the server refuses them they are no longer offered but still kept: an earlier try may have been taken whose answer was lost, and then the server shows them.
+`bootstrapCrossSigning` makes the three keys and stores them as *waiting*; `outgoing` offers them (`signing_keys_upload`, which needs the user's consent) until the server takes them. They become our user's identity when the upload is answered or when `/keys/query` shows them, whichever is first. If the server refuses them they are no longer offered, but an earlier try may have been taken whose answer was lost. So they are kept until the next answer of `/keys/query` about our user: it shows them, or they are deleted. A set that waits is never replaced by another one: a second `.reset` offers the same keys, which nobody has seen.
 
 | Who says so | What it proves |
 |---|---|
@@ -61,7 +61,7 @@ The limit of trust on first use: a server that shows a false master key from the
 - A verification names the key that was compared; if another one is stored by then, it is `error.KeyChanged`. A user who has a device named like one of the user's cross-signing keys cannot be verified ("Key and signature security", rule 3).
 - A signature goes to the server with the object it is for and without the signatures others made. `signed by us` is believed when the server shows the signature, not when it is sent. One it did not take is reported in `Completed.refused`.
 - After `.reset` nothing signed with the old keys counts: everybody who was verified is in `verification_violation`, as in the SDK.
-- `forgetMasterKey` is for a store that is not a safe place, where the specification forbids the key.
+- `forgetMasterKey` is for a store that is not a safe place, where the specification forbids the key. While new keys wait for the server it is `error.KeysWaiting`: the master key has to sign their upload. Answering what is in `outgoing` ends that in every case.
 
 ### Olm sessions and to-device events
 
@@ -81,6 +81,15 @@ The limit of trust on first use: a server that shows a false master key from the
 - The place of each message in its session is stored with a hash of the event's id and time stamp: another event with the same place is `error.Replayed`, the same event can be decrypted any number of times.
 - `m.relates_to` outside the encrypted part is copied into the content unless the sender wrote one inside.
 - `m.room_key.withheld` is not encrypted, so it only explains (`withheld`). It is kept from followed users, until the key arrives.
+
+### Keys and secrets from our user's other devices
+
+- `requestRoomKey` and `requestMissingSecrets` ask all devices of our user (`m.room_key_request`, `m.secret.request`), once for each key or secret until it is here. What is here ends the question with a cancellation, from wherever it came; a room key only if it opens the message it was asked for.
+- `m.forwarded_room_key` and `m.secret.send` are taken only over Olm, only after a question, and only from a device that the server lists, our verified identity signed and our user did not blacklist. `setLocalTrust(.verified)` is not enough in either direction. A cross-signing key must be the private half of our user's public one (`wrong_secret` otherwise, and the question stays open); another secret is stored as it came.
+- A forwarded key names nobody: what it says about its maker is only a claim, so `Decrypted.trust` is `unknown_device` and `RoomKeyInfo.sender` null. It is kept apart from the key its sender gives, and each of the two is used where the other one starts too late. Two such keys for one session are one when they are the same ratchet, whatever they claim.
+- **A message opened with a key that names nobody has its place once, whoever the server says it is from**: any mark of another sender at that place is `error.Replayed`. When the sender's own key is here, only that sender's marks count, so a copy that the server showed first under another name does not hide the real message for good.
+- The requests of other devices are answered at once (`ToDevice.request` says how), or kept until the device is listed, signed by our identity, or has a session with us; they go away when the device takes them back or is not in the next list. `answer_key_requests` and `answer_secret_requests` switch the answers off.
+- Passed on is, of the keys for a session, the one whose maker gave it to us over Olm before one that names nobody; then the one with the higher trust; then the one that opens more.
 
 ### Writing to a room
 
@@ -110,6 +119,7 @@ A device that is served late gets the session from its current place, not from t
 | `encrypt` and sending the event | the place in the session is used up | a gap, which readers do not mind; no place is used twice |
 | `decrypt` and the next durable commit | the message's place may be forgotten | decrypting it again writes it again |
 | the server's answer of `/keys/device_signing/upload` and `completed` | the keys still waiting | offered again, or found in the next `/keys/query` |
+| the arrival of a key, a secret or another device's request, and the answer to it | both are one commit: the key and the end of the question, the request and its encrypted answer | none |
 | `receiveSync` and the caller's handling of `SyncResult` | keys and sessions are stored | the client's own to-device events of that sync are lost |
 | the answer of `/keys/query` or `/keys/claim` and `completed` | the question is still open | asked again; one one-time key of the other device is lost |
 | the server's answer of `/keys/upload` and `completed` | the keys still marked as not uploaded | the same upload again; if another device claimed one of those keys meanwhile, a second claim of it fails once |
@@ -131,6 +141,9 @@ A device that is served late gets the session from its current place, not from t
 13. **Only the private master key proves our identity.** The SDK marks it verified when no imported key is a wrong one, so the self-signing key alone is enough there.
 14. **New cross-signing keys count after the server has taken them.** The SDK uses them from `bootstrap_cross_signing` on, so a refused upload leaves it with an identity nobody else sees.
 15. **The server cannot make us delete our private keys.** The SDK deletes them when `/keys/query` shows another identity; here they stay, unused, and are used again when the identity returns.
+16. **Room keys and secrets go only to devices our verified identity signed.** The SDK also takes a local `Verified` for that, gives a room key again to a device that had it before, and gives both to a blacklisted device that is signed.
+17. **A request from a device that is not verified yet is kept** and answered when our user verifies it. The SDK drops it, so the device has to ask again.
+18. **A key that is not for the message we asked for does not end the question.** The SDK cancels with the first key that is new.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -142,6 +155,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 - Devices per `/keys/claim`: 250. Olm sessions per sender key: 5. New sessions with a device that cannot be understood: one an hour.
 - Devices per to-device request: 250. Text of an event to encrypt: what fits into 65 536 bytes of base64.
 - Base64 text of an Olm message: 128 KiB; of a room message: 65 536 bytes.
+- Requests of other devices that wait: 64 of one device, 512 in all. A secret: 16 KiB of UTF-8.
 - Not limited: the number of room keys and of withheld notices. A cap would lose messages, and whoever can send one kind can send the other; `Table.inbound` takes about 600 bytes a key, `Table.replays` about 100 bytes a message.
 - Devices of one user: 5 000; with more, the answer for that user is dropped and the old list stays.
 - `device_display_name` is not signed; `Device.display_name` is whatever the server says.
@@ -154,7 +168,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 
 ## Verification
 
-`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
+`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, keys and secrets asked for and given both ways with the SDK, requests and answers with one thing wrong at a time, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
 
 Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over a store that taints the secrets in every value it returns. No context is a branch on a key:
 
@@ -172,7 +186,7 @@ The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share`, 23 in `room` and 66
 
 ## Open
 
-- Key requests and secret sharing; verification; backup; attachments.
+- Verification; backup; attachments.
 
 ## Backlog / deferred
 

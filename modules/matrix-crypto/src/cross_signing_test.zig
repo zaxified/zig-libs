@@ -213,11 +213,18 @@ test "new keys are the identity when the server has them, not before" {
     try testing.expectEqualStrings(text, try json.text(w.a(), last.body));
     // The user does not consent.
     try w.m.failed(&last.id, .refused);
-    try testing.expectEqual(0, (try w.outgoing(t0)).len);
+    _ = try only(&w, .keys_query);
     try expectHeld(&w, false, false, false);
     try testing.expectEqual(null, try w.m.identity(alice.user));
-    // Then does: other keys.
+    // Were they taken in an earlier try? The server has to say, and until then their master key stays.
+    try testing.expectError(error.OwnIdentityUnknown, w.m.bootstrapCrossSigning(io, .missing));
+    try testing.expectError(error.KeysWaiting, w.m.forgetMasterKey());
+    try w.pumpAll();
+    try testing.expectEqual(null, try w.memory.store().get(w.a(), .meta, "cross_signing_new"));
+    try w.m.forgetMasterKey();
+    // Then the user does: other keys.
     try w.m.bootstrapCrossSigning(io, .missing);
+    try testing.expectError(error.KeysWaiting, w.m.forgetMasterKey());
     const other = try only(&w, .signing_keys_upload);
     try testing.expect(!std.mem.eql(u8, text, try json.text(w.a(), other.body)));
     const done = try w.m.completed(w.a(), io, t0, &other.id, try w.server.answer(alice.user, alice.device, "signing_keys_upload", other.body));
@@ -277,6 +284,50 @@ test "the answer to the upload is lost: what the server shows decides" {
     }
 }
 
+test "keys the server may have are not replaced by others" {
+    for ([_]bool{ true, false }) |refused| for ([_]bool{ true, false }) |taken| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const a = w.a();
+        const io = w.fixed.io();
+        const me = w.person(alice.user, 50);
+        try me.publish();
+        _ = try w.refresh(alice.user);
+        try w.m.bootstrapCrossSigning(io, .reset);
+        const first = try only(&w, .signing_keys_upload);
+        if (taken) _ = try w.server.answer(alice.user, alice.device, "signing_keys_upload", first.body);
+        try w.m.failed(&first.id, if (refused) .refused else .retry);
+        // The user tries again at once, and gives up then.
+        try w.m.bootstrapCrossSigning(io, .reset);
+        const second = (try w.outgoing(t0))[0];
+        try testing.expectEqualStrings(try json.text(a, first.body), try json.text(a, second.body));
+        try w.m.failed(&second.id, .refused);
+        try w.pumpAll(); // asks whose keys the server has
+        try testing.expectEqual(null, try w.memory.store().get(a, .meta, "cross_signing_new"));
+        try expectHeld(&w, taken, taken, taken);
+        try testing.expectEqual(taken, (try identityOf(&w, alice.user)).verified);
+        if (!taken) try testing.expectEqual(me.master().public(), (try identityOf(&w, alice.user)).master_key);
+    };
+    // Ours, but the rest of the answer is broken: no reason to drop them.
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const io = w.fixed.io();
+    try w.m.bootstrapCrossSigning(io, .missing);
+    const r = try only(&w, .signing_keys_upload);
+    _ = try w.server.answer(alice.user, alice.device, "signing_keys_upload", r.body);
+    const right = w.server.cross_signing[1].get(alice.user).?;
+    try w.server.cross_signing[1].put(w.a(), alice.user, json.emptyObject());
+    try w.m.failed(&r.id, .refused);
+    try w.pumpAll();
+    try expectHeld(&w, false, false, false);
+    try w.server.cross_signing[1].put(w.a(), alice.user, right);
+    _ = try w.refresh(alice.user);
+    try w.pumpAll();
+    try expectHeld(&w, true, true, true);
+}
+
 test "an answer from before the reset does not bring the old identity back" {
     var w: World = undefined;
     try w.init();
@@ -289,10 +340,9 @@ test "an answer from before the reset does not bring the old identity back" {
     const query = try only(&w, .keys_query);
     const old = try w.server.query(alice.user, query.body);
     try w.m.bootstrapCrossSigning(io, .reset);
-    const abandoned = (try w.outgoing(t0))[0];
-    try w.m.bootstrapCrossSigning(io, .reset); // and once more
-    try testing.expectError(error.UnknownRequest, w.m.completed(a, io, t0, &abandoned.id, json.emptyObject()));
     const upload = (try w.outgoing(t0))[0];
+    try w.m.bootstrapCrossSigning(io, .reset); // the user is impatient: the same keys
+    try testing.expectEqualStrings(try json.text(a, upload.body), try json.text(a, (try w.outgoing(t0))[0].body));
     try harness.send(&w.server, &w.m, io, t0, upload);
     const ours = (try identityOf(&w, alice.user)).master_key;
     try testing.expectEqual(ours, json.key(json.get(json.get(upload.body, "master_key").?, "keys").?, json.get(json.get(upload.body, "master_key").?, "keys").?.object.keys()[0]).?);

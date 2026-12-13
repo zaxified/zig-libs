@@ -18,8 +18,9 @@ pub const meta = .{
     .concurrency = .single_owner,
     .model_after = "matrix-sdk-crypto 0.20 (OlmMachine); Matrix specification v1.19",
     // matrix-json: signed and canonical JSON, identifiers; olm: sessions between
-    // devices; megolm: the keys of rooms; wipealloc: the memory of a step.
-    .deps = .{ "matrix-json", "olm", "megolm", "wipealloc" },
+    // devices; megolm: the keys of rooms; b64ct: secrets as text; wipealloc: the
+    // memory of a step.
+    .deps = .{ "matrix-json", "olm", "megolm", "b64ct", "wipealloc" },
 };
 
 pub const machine = @import("machine.zig");
@@ -38,6 +39,7 @@ pub const Trust = machine.Trust;
 pub const SyncResult = machine.SyncResult;
 pub const ToDevice = machine.ToDevice;
 pub const RoomKeyInfo = machine.RoomKeyInfo;
+pub const KeyRequest = machine.KeyRequest;
 pub const Withheld = machine.Withheld;
 pub const CrossSigningKeys = machine.CrossSigningKeys;
 pub const CrossSigningStatus = machine.CrossSigningStatus;
@@ -60,4 +62,5 @@ test {
     _ = @import("room_test.zig");
     _ = @import("share_test.zig");
     _ = @import("cross_signing_test.zig");
+    _ = @import("gossip_test.zig");
 }

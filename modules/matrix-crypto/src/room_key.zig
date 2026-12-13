@@ -116,7 +116,6 @@ pub fn receive(
     // The session is its signing key; a name that says otherwise would let one
     // key stand in for another.
     if (!std.mem.eql(u8, session_id, try session.sessionId(a))) return null;
-    const shared = json.get(content, "shared_history") orelse json.get(content, "org.matrix.msc3061.shared_history") orelse Value{ .bool = false };
     return try add(t, arena, room, session_id, sender, session, .{
         .pickle = undefined,
         .source = .sender,
@@ -124,7 +123,77 @@ pub fn receive(
         .sender_ed25519 = sender_ed25519.*,
         .sender_device = if (device) |d| d.name else null,
         .trust = try users.trustOf(t, sender, if (device) |d| &d.record else null, .cross_signing),
-        .shared_history = shared == .bool and shared.bool,
+        .shared_history = sharedHistory(content),
+    });
+}
+
+fn sharedHistory(content: Value) bool {
+    const v = json.get(content, "shared_history") orelse json.get(content, "org.matrix.msc3061.shared_history") orelse return false;
+    return v == .bool and v.bool;
+}
+
+/// The content of an `m.forwarded_room_key` we believe the giver of: what it says
+/// about the maker of the key is still only a claim. Null if it is not one.
+pub fn receiveForwarded(t: *Txn, arena: Allocator, content: Value) txn.Error!?Info {
+    const a = t.arena();
+    const room = json.string(content, "room_id") orelse return null;
+    const session_id = json.string(content, "session_id") orelse return null;
+    const text = json.string(content, "session_key") orelse return null;
+    if (!validNames(room, session_id)) return null;
+    const sender_key = json.key(content, "sender_key") orelse return null;
+    const sender_ed25519 = json.key(content, "sender_claimed_ed25519_key") orelse return null;
+    const key = try a.create(megolm.ExportedSessionKey);
+    megolm.ExportedSessionKey.fromBase64(a, text, key) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    const session = try a.create(megolm.InboundGroupSession);
+    megolm.InboundGroupSession.fromExportedKey(key, session) catch return null;
+    if (!std.mem.eql(u8, session_id, try session.sessionId(a))) return null;
+    return try add(t, arena, room, session_id, "", session, .{
+        .pickle = undefined,
+        .source = .forwarded,
+        .sender_key = sender_key,
+        .sender_ed25519 = sender_ed25519,
+        .sender_device = null,
+        .trust = .unknown_device,
+        .shared_history = sharedHistory(content),
+    });
+}
+
+/// `m.forwarded_room_key` for the session, from its first known message on; null if
+/// there is no key, or nothing known of who made it.
+pub fn forward(t: *Txn, room: []const u8, session_id: []const u8) txn.Error!?Value {
+    const a = t.arena();
+    var best: ?Record = null;
+    var session: *megolm.InboundGroupSession = undefined;
+    for (try t.scan(.inbound, try t.key(&.{ room, session_id }))) |e| {
+        const r = try record.decode(Record, a, e.value);
+        if (r.sender_ed25519 == null) continue;
+        const s = try r.load(t);
+        if (best) |b| {
+            // The word of the sender before a claim, then the surest, then the oldest.
+            if (b.source.namesSender() != r.source.namesSender()) {
+                if (b.source.namesSender()) continue;
+            } else if (b.trust != r.trust) {
+                if (@backingInt(b.trust) > @backingInt(r.trust)) continue;
+            } else if (session.firstKnownIndex() <= s.firstKnownIndex()) continue;
+        }
+        best = r;
+        session = s;
+    }
+    const r = best orelse return null;
+    const key = try a.create(megolm.ExportedSessionKey);
+    if (!session.exportAt(session.firstKnownIndex(), key)) unreachable;
+    return try json.build(a, .{
+        .algorithm = account.algorithms.megolm_v1,
+        .room_id = room,
+        .session_id = session_id,
+        .session_key = try key.toBase64(a),
+        .sender_key = try json.base64(a, 32, &r.sender_key),
+        .sender_claimed_ed25519_key = try json.base64(a, 32, &r.sender_ed25519.?),
+        .forwarding_curve25519_key_chain = Value{ .array = .init(a) },
+        .shared_history = r.shared_history,
     });
 }
 
@@ -144,7 +213,8 @@ pub fn add(t: *Txn, arena: Allocator, room: []const u8, session_id: []const u8, 
             r.pickle = old.pickle;
             first = old_session.firstKnownIndex();
         }
-        if (std.mem.eql(u8, &old.sender_key, &new.sender_key) and try connected(t, session, old_session)) {
+        // Without a sender the rest of the record is a claim: only the key counts.
+        if ((sender.len == 0 or std.mem.eql(u8, &old.sender_key, &new.sender_key)) and try connected(t, session, old_session)) {
             r.trust = @fromBackingInt(@max(@backingInt(old.trust), @backingInt(new.trust)));
             r.shared_history = old.shared_history and new.shared_history;
             r.sender_device = new.sender_device orelse old.sender_device;

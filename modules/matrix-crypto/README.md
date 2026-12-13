@@ -49,6 +49,16 @@ device is not signed by its owner. On `error.MissingRoomKey` keep the event and
 try again when `receiveSync` reports a `room_key` for its session; `withheld` may
 say why there is none.
 
+## Keys from your user's other devices
+
+When `decrypt` has no key, `requestRoomKey` asks the other devices; the key comes
+as a `ToDevice.room_key`. After this device was verified, `requestMissingSecrets`
+asks for the cross-signing keys and the key of the backup (`ToDevice.secret`, then
+`secret` returns it). The other way round the machine answers by itself, but only
+devices that your user's verified identity signed. `ToDevice.request` with
+`.unverified_device` is a good moment to offer verification: the request is
+answered after it.
+
 ## Writing to rooms
 
 Before each message call `prepareRoom` with the room's members, joined and

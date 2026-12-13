@@ -345,6 +345,12 @@ pub const Sdk = struct {
         return .{ .p = p, .s = s, .m = m, .user = user, .device = device };
     }
 
+    /// One that asks for keys and answers such questions.
+    pub fn gossiping(p: *Peer, s: *Server, m: []const u8, user: []const u8, device: []const u8) !Sdk {
+        _ = try p.call(.{ .op = "new", .m = m, .user = user, .device = device, .gossip = true });
+        return .{ .p = p, .s = s, .m = m, .user = user, .device = device };
+    }
+
     pub fn pump(c: Sdk) !usize {
         var n: usize = 0;
         while (true) {

@@ -10,6 +10,7 @@ const identity = @import("identity.zig");
 const json = @import("json.zig");
 const public = @import("public.zig");
 const room_key = @import("room_key.zig");
+const store = @import("store.zig");
 const txn = @import("txn.zig");
 const users = @import("users.zig");
 
@@ -79,27 +80,58 @@ fn eventMark(event_id: []const u8, timestamp: i64) [16]u8 {
     return out[0..16].*;
 }
 
+/// An encrypted event of a room, not decrypted.
+const Encrypted = struct {
+    sender: []const u8,
+    event_id: []const u8,
+    timestamp: i64,
+    /// The content.
+    content: Value,
+    session_id: []const u8,
+    message: megolm.Message,
+};
+
+fn parse(a: Allocator, room: []const u8, event: Value) DecryptError!Encrypted {
+    const content = json.object(event, "content") orelse return error.MalformedEvent;
+    const algorithm = json.string(content, "algorithm") orelse return error.MalformedEvent;
+    if (!std.mem.eql(u8, algorithm, account.algorithms.megolm_v1)) return error.UnsupportedAlgorithm;
+    const text = json.string(content, "ciphertext") orelse return error.MalformedEvent;
+    if (text.len > max_ciphertext_length) return error.TooLarge;
+    const out: Encrypted = .{
+        .sender = json.string(event, "sender") orelse return error.MalformedEvent,
+        .event_id = json.string(event, "event_id") orelse return error.MalformedEvent,
+        .timestamp = json.integer(event, "origin_server_ts") orelse return error.MalformedEvent,
+        .content = content,
+        .session_id = json.string(content, "session_id") orelse return error.MalformedEvent,
+        .message = megolm.Message.fromBase64(a, text) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidMessage,
+        },
+    };
+    if (!room_key.validNames(room, out.session_id)) return error.MalformedEvent;
+    return out;
+}
+
+/// The message that `event` is, if there is no key for it.
+pub const Missing = struct { session_id: []const u8, index: u32 };
+
+pub fn missing(t: *Txn, room: []const u8, event: Value) DecryptError!?Missing {
+    const e = try parse(t.arena(), room, event);
+    _ = find(t, room, e.session_id, e.sender, e.message.message_index) catch |err| return switch (err) {
+        error.MissingRoomKey, error.UnknownMessageIndex, error.MismatchedSender => .{ .session_id = e.session_id, .index = e.message.message_index },
+        else => |x| x,
+    };
+    return null;
+}
+
 const Candidate = struct { key: []const u8, record: room_key.Record, session: *megolm.InboundGroupSession };
 
 pub fn decrypt(t: *Txn, arena: Allocator, room: []const u8, event: Value, options: DecryptOptions) DecryptError!Decrypted {
     const a = t.arena();
-    const sender = json.string(event, "sender") orelse return error.MalformedEvent;
-    const event_id = json.string(event, "event_id") orelse return error.MalformedEvent;
-    const timestamp = json.integer(event, "origin_server_ts") orelse return error.MalformedEvent;
-    const content = json.object(event, "content") orelse return error.MalformedEvent;
-    const algorithm = json.string(content, "algorithm") orelse return error.MalformedEvent;
-    if (!std.mem.eql(u8, algorithm, account.algorithms.megolm_v1)) return error.UnsupportedAlgorithm;
-    const session_id = json.string(content, "session_id") orelse return error.MalformedEvent;
-    const text = json.string(content, "ciphertext") orelse return error.MalformedEvent;
-    if (text.len > max_ciphertext_length) return error.TooLarge;
-    if (!room_key.validNames(room, session_id)) return error.MalformedEvent;
-    const message = megolm.Message.fromBase64(a, text) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidMessage,
-    };
-
+    const e = try parse(a, room, event);
+    const sender, const session_id, const message = .{ e.sender, e.session_id, &e.message };
     var found = try find(t, room, session_id, sender, message.message_index);
-    const plaintext = public.text(&t.state, (found.session.decrypt(a, &message) catch |err| return switch (err) {
+    const plaintext = public.text(&t.state, (found.session.decrypt(a, message) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.MessageIndexTooOld => error.UnknownMessageIndex,
         else => error.InvalidMessage,
@@ -118,8 +150,12 @@ pub fn decrypt(t: *Txn, arena: Allocator, room: []const u8, event: Value, option
 
     var index: [4]u8 = undefined;
     std.mem.writeInt(u32, &index, message.message_index, .big);
-    const place = try t.key(&.{ room, session_id, sender, &index });
-    const mark = eventMark(event_id, timestamp);
+    const mark = eventMark(e.event_id, e.timestamp);
+    // A key that names nobody opens the message whoever the server says it is
+    // from, so nobody else may have had this place.
+    if (!found.record.source.namesSender()) for (try t.scan(.replays, try t.key(&.{ room, session_id, &index }))) |used|
+        if (!std.mem.eql(u8, try store.part(used.key, 3), sender)) return error.Replayed;
+    const place = try t.key(&.{ room, session_id, &index, sender });
     if (try t.getBytes(.replays, place)) |used| {
         if (!std.mem.eql(u8, used, &mark)) return error.Replayed;
     } else try t.putBytes(.replays, place, try a.dupe(u8, &mark));
@@ -128,13 +164,13 @@ pub fn decrypt(t: *Txn, arena: Allocator, room: []const u8, event: Value, option
         .type = inner_type,
         .content = inner_content,
         .sender = sender,
-        .event_id = event_id,
-        .origin_server_ts = timestamp,
+        .event_id = e.event_id,
+        .origin_server_ts = e.timestamp,
         .room_id = room,
         .unsigned = json.get(event, "unsigned"),
     });
     // Relations are outside the encrypted part, where the server can read them.
-    if (json.get(content, "m.relates_to")) |relation| if (!inner_content.object.contains("m.relates_to"))
+    if (json.get(e.content, "m.relates_to")) |relation| if (!inner_content.object.contains("m.relates_to"))
         try out.object.getPtr("content").?.object.put(a, "m.relates_to", relation);
     return .{
         .event = try json.clone(arena, out),
