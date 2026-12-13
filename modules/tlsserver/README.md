@@ -22,7 +22,8 @@ rest are disabled with a reason; `SPEC.md`).
 - **Platform:** any (pure computation; `Connection` uses std.Io). **Role:** server.
   **Concurrency:** single owner; with a `Connection.Guard`, one reader and serialised writers on
   fibers of one thread (`src/connection.zig`), never across threads. **Deps:** `tls13`, `aesgcm`,
-  `chachapoly`, `netaddr`, `x509`, `rsa`, `keycodec`, `tlsresume`, `p521`, `hpke`.
+  `chachapoly`, `netaddr`, `x509`, `rsa`, `keycodec`, `tlsresume`, `p256`, `p384`,
+  `p521`, `hpke`.
 
 ## Usage
 

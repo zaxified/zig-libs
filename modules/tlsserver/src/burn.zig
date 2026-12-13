@@ -66,8 +66,9 @@ pub const handshake_burn = 16 * 1024;
 
 /// `keys.CertKeyPair.fromPem`: the PEM and DER walk, the Ed25519 seed
 /// expansion and the key-to-certificate check (a scalar multiplication for
-/// EC). Unburned depth 35.1 / 38.9 / 31.2 KiB (P-256 / P-384 / Ed25519, SEC1
-/// and PKCS#8 alike); an RSA key's parse burns its own 200 KiB below.
+/// EC). Unburned depth 16.3 / 17.0 / 17.7 KiB (P-256 / P-384 / P-521, above the
+/// frames their modules burn) and 16.1 KiB (Ed25519), SEC1 and PKCS#8 alike
+/// (ReleaseFast, 2026-12-13); an RSA key's parse burns its own below 57 KiB.
 pub const key_burn = 64 * 1024;
 /// `keys` on an ML-DSA key, per parameter set: std builds the expanded key
 /// and the public key with its matrix A by value, and copies them. Two

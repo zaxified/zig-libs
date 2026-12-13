@@ -21,6 +21,8 @@
 //! `leaf256.pem: good`; `-respin created384.der -sha256 -issuer ca384.pem -cert leaf384.pem -CAfile
 //! ca384.pem -reqin req384.der` printed "Response verify OK", `leaf384.pem: revoked`, Reason
 //! keyCompromise, and its `-text` dump the responder id as the key hash, ecdsa-with-SHA384.
+//! `created384.der` was made again on 2026-12-13, when its signature moved to the `p384` module (another
+//! deterministic nonce), and OpenSSL 3.5.5 printed the same for it, plus "status expired" (nextUpdate had passed).
 
 const std = @import("std");
 const testing = std.testing;
@@ -194,6 +196,49 @@ test "createResponse: P-384 by key hash, revoked with a reason, the bytes OpenSS
     }
     // Another issuer's certificate is refused.
     try testing.expectError(error.IssuerMismatch, ocsp.verify(try ocsp.parseResponse(resp), ca384, leaf256, .{ .now_unix = produced }));
+}
+
+test "p384PairFromScalar: std's own pair; 0, n and n + 1 refused, out zeroed" {
+    const E = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+    const want = try p384Key();
+    var got: E.KeyPair = undefined;
+    try ocsp.p384PairFromScalar(&got, ca384_key[0..48]);
+    try testing.expectEqualSlices(u8, &want.secret_key.bytes, &got.secret_key.bytes);
+    try testing.expectEqualSlices(u8, &want.public_key.toUncompressedSec1(), &got.public_key.toUncompressedSec1());
+    var n: [48]u8 = undefined;
+    std.mem.writeInt(u384, &n, std.crypto.ecc.P384.scalar.field_order, .big);
+    var n1 = n; // n + 1 (n is odd): a valid point, so only the range tells it from 1
+    n1[47] += 1;
+    for ([_][48]u8{ @splat(0), n, n1 }) |bad| {
+        @memset(std.mem.asBytes(&got), 0xaa);
+        try testing.expectError(error.InvalidKey, ocsp.p384PairFromScalar(&got, &bad));
+        try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&got), 0));
+    }
+}
+
+test "STACKPROBE: createResponse (P-256, P-384) and p384PairFromScalar leave no scalar on the dead stack" {
+    const sp = testkit.stackprobe;
+    try sp.skipUnlessOptimized();
+    const E = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+    const P = sp.Probe(.{ .window = 256 * 1024 });
+    const S = struct {
+        var d: [48]u8 = undefined;
+        var pair: E.KeyPair = undefined;
+        fn make() void {
+            ocsp.p384PairFromScalar(&pair, &d) catch unreachable;
+        }
+        /// Signs and frees: the probed call must not leak the response.
+        fn respond(key: ocsp.SigningKey) void {
+            const id = only(ocsp.parseRequest(req256) catch unreachable) catch unreachable;
+            const out = ocsp.createResponse(testing.allocator, &.{entryFor(id, ca256, .good, .sha1)}, key, .{ .responder_cert_der = ca256, .produced_at_unix = produced }) catch unreachable;
+            testing.allocator.free(out);
+        }
+    };
+    std.crypto.hash.sha2.Sha384.hash("ocsp probe scalar", &S.d, .{});
+    S.make();
+    _ = try P.run("p384PairFromScalar", S.make, .{}, &.{&S.d}, .{});
+    _ = try P.run("createResponse ecdsa_p384", S.respond, .{ocsp.SigningKey{ .ecdsa_p384 = &S.pair }}, &.{&S.d}, .{});
+    _ = try P.run("createResponse ecdsa_p256", S.respond, .{ocsp.SigningKey{ .ecdsa_p256 = S.d[0..32] }}, &.{S.d[0..32]}, .{});
 }
 
 test "createResponse: every status, optional nextUpdate, a revocation without a reason, several entries" {

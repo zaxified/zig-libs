@@ -67,6 +67,10 @@ switch (verdict.status) {
   `Request.nonce`, `CertId.namesIssuer`), `createResponse(gpa, []const ResponseEntry, SigningKey,
   ResponseOptions) CreateResponseError![]u8` (RSA / ECDSA P-256 / P-384 / Ed25519, by name or by key,
   nonce echo, embedded certificates) and `errorResponse(ResponseStatus)`.
+  `SigningKey.ecdsa_p384` takes std's key pair: build it with `p384PairFromScalar(&pair, &scalar)` (big-endian
+  scalar), not with std's `KeyPair.fromSecretKey` or `generate`. Those multiply the base point by the secret inside
+  your program, and where no other point is multiplied there, std's code (Zig 0.17.1) branches on a bit of the
+  intermediate point. For a new key draw 48 bytes from `io.randomSecure`, and again on `error.InvalidKey`.
 - `verify(response, issuer_cert_der, subject_cert_der, VerifyOptions) VerifyError!Verdict`
   — `Verdict{ status: CertStatus, responder: Responder, delegated: bool,
   this_update_unix, next_update_unix, produced_at_unix }`. That
@@ -81,8 +85,8 @@ switch (verdict.status) {
 
 - **Model after:** RFC 6960 (OCSP). Built on this repo's `x509` (DER reader +
   `id-kp-OCSPSigning` EKU check), `rsa` (RFC 8017 PKCS#1 v1.5 verify),
-  `p256` (ECDSA-P256 verify), `datefmt` (time parsing), and `std.crypto.sign` for P-384 ECDSA and
-  Ed25519. Never calls `std.crypto.Certificate.parse` on
+  `p256` (ECDSA P-256), `p384` (ECDSA P-384 signing), `datefmt` (time parsing), and `std.crypto.sign` for
+  P-384 verification and Ed25519. Never calls `std.crypto.Certificate.parse` on
   attacker-influenced input.
 
 ## Not provided

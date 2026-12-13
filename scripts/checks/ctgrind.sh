@@ -166,7 +166,7 @@ declare -A TARGETS=(
     # positive control that runs the replaced std.crypto.ff pow on the same x.
     # 2026-10-18: `pem` = HostKey.fromOpenSSH with the seed's base64 tainted,
     # `pemstd` its positive control (the replaced indexOfPos + std.base64 decoder).
-    [ssh]="dh ffpow ecdh gex pem pemstd"
+    [ssh]="dh ffpow ecdh gex pem pemstd ecload ecsign"
     [isis]="md5 sha256"
     # `comb` (C3's fixed-base comb via `mulBase`), `ladderbase` (the pre-C3
     # window ladder over the comptime table, still reachable as
@@ -267,7 +267,12 @@ declare -A TARGETS=(
     # ── 2026-10-17: b64ct (secret octets in, secret text out, and back) ────
     [b64ct]="encode decode ignore"
     # ── 2026-11-06: keycodec (secret key parts through the DER/PEM codec) ──
-    [keycodec]="der write pem"
+    [keycodec]="der write pem pemder"
+    # ── 2026-12-13: ECDSA keys held in std's types, signed and loaded through
+    # p256 / p384. Programs with no other P-256 / P-384 multiplication: std's
+    # branch on the secret point is compiled only into those.
+    [dnssec]="sign pair"
+    [ocsp]="sign pair"
     # ── 2026-10-09: consumed modules (ct-wave): MESSAGE-INTEGRITY key /
     # long-term password, CSRF key + session id, MQTT password + auth data ──
     [stun]="mi mi256 ltkey"
@@ -276,7 +281,7 @@ declare -A TARGETS=(
     # ── 2026-10-10: ct-wave: Noise statics, ephemerals, PSK, transport keys ──
     [noise]="hs hfs transport"
     # ── 2026-10-10: ct-wave: TLS 1.3 client ephemerals/key schedule, client-auth key ──
-    [tlsclient]="kex cv"
+    [tlsclient]="kex cv load"
     # ── 2026-11-30: pg (the password: SCRAM-SHA-256 keys and proof, MD5) ──
     [pg]="scram md5"
     # ── 2026-12-03: sasl (SCRAM both sides, SASLprep, the one-message mechanisms) ──
@@ -284,7 +289,7 @@ declare -A TARGETS=(
     # ── 2026-10-10: ct-wave: DTLS 1.3 PSK, key schedule, record keys ──
     [dtls]="hs app ku hs12 app12"
     # ── 2026-10-21: TLS 1.3 server first flight, record keys, ticket key ──
-    [tlsserver]="hs app ticket ech"
+    [tlsserver]="hs app ticket ech load"
     # ── 2026-10-10: ct-wave: QUIC 1-RTT traffic secret, packet + header protection ──
     [quic-crypto]="aes chacha"
     # ── 2026-10-10: ct-wave: Megolm ratchet + signing key, session export, sealed pickle ──
@@ -423,6 +428,8 @@ declare -A MODES=(
     [ripemd160]="ReleaseFast"
     [b64ct]="ReleaseFast"
     [keycodec]="ReleaseFast"
+    [dnssec]="ReleaseFast"
+    [ocsp]="ReleaseFast"
     [stun]="ReleaseFast"
     [sessions]="ReleaseFast"
     [mqtt]="ReleaseFast"
@@ -534,6 +541,8 @@ declare -A PATTERN=(
     [ssh/gex]='transport[.]zig|dyn[.]zig|montint[.]zig|limbs[.]zig'
     [ssh/pem]='server[.]zig|burn[.]zig'
     [ssh/pemstd]='mem[.]zig|base64[.]zig'
+    [ssh/ecload]='server[.]zig|burn[.]zig'
+    [ssh/ecsign]='server[.]zig|burn[.]zig'
     [isis/md5]='auth[.]zig|hmac[.]zig|md5[.]zig|timing_safe[.]zig'
     [isis/sha256]='auth[.]zig|hmac[.]zig|sha2[.]zig|timing_safe[.]zig'
     # The AEAD's own claim: the tag comparison and the cipher/MAC glue in
@@ -832,6 +841,11 @@ declare -A PATTERN=(
     [keycodec/der]='root[.]zig|der[.]zig|pem[.]zig|burn[.]zig'
     [keycodec/write]='root[.]zig|der[.]zig|pem[.]zig|burn[.]zig'
     [keycodec/pem]='root[.]zig|der[.]zig|pem[.]zig|burn[.]zig'
+    [keycodec/pemder]='root[.]zig|der[.]zig|pem[.]zig|burn[.]zig'
+    [dnssec/sign]='sign[.]zig|burn[.]zig'
+    [dnssec/pair]='sign[.]zig|burn[.]zig'
+    [ocsp/sign]='root[.]zig'
+    [ocsp/pair]='root[.]zig'
     [stun/mi]='root[.]zig|hmac[.]zig|Sha1[.]zig|timing_safe[.]zig'
     [stun/mi256]='root[.]zig|hmac[.]zig|Sha256[.]zig|timing_safe[.]zig'
     [stun/ltkey]='root[.]zig|md5[.]zig'
@@ -846,11 +860,13 @@ declare -A PATTERN=(
     [noise/transport]='state[.]zig|root[.]zig|burn[.]zig'
     [tlsclient/kex]='Client[.]zig|verify[.]zig|burn[.]zig|keygen[.]zig'
     [tlsclient/cv]='Client[.]zig|burn[.]zig'
+    [tlsclient/load]='keypair[.]zig|burn[.]zig'
     [dtls/hs]='Connection[.]zig|aead[.]zig|keyschedule[.]zig|record[.]zig|engine[.]zig|suitehash[.]zig|handshake[.]zig|flight[.]zig|messages[.]zig|burn[.]zig|root[.]zig'
     [tlsserver/hs]='server[.]zig|record[.]zig|inbound[.]zig|outbound[.]zig|hello[.]zig|messages[.]zig|burn[.]zig|zeroize[.]zig|keys[.]zig|clientauth[.]zig|alert[.]zig|connection[.]zig|root[.]zig|ech[.]zig|delegated[.]zig|fingerprint[.]zig'
     [tlsserver/app]='server[.]zig|record[.]zig|inbound[.]zig|outbound[.]zig|hello[.]zig|messages[.]zig|burn[.]zig|zeroize[.]zig|keys[.]zig|clientauth[.]zig|alert[.]zig|connection[.]zig|root[.]zig|ech[.]zig|delegated[.]zig|fingerprint[.]zig'
     [tlsserver/ticket]='server[.]zig|record[.]zig|inbound[.]zig|outbound[.]zig|hello[.]zig|messages[.]zig|burn[.]zig|zeroize[.]zig|keys[.]zig|clientauth[.]zig|alert[.]zig|connection[.]zig|root[.]zig|ech[.]zig|delegated[.]zig|fingerprint[.]zig'
     [tlsserver/ech]='server[.]zig|record[.]zig|inbound[.]zig|outbound[.]zig|hello[.]zig|messages[.]zig|burn[.]zig|zeroize[.]zig|keys[.]zig|clientauth[.]zig|alert[.]zig|connection[.]zig|root[.]zig|ech[.]zig|delegated[.]zig|fingerprint[.]zig'
+    [tlsserver/load]='keys[.]zig|burn[.]zig'
     [dtls/app]='Connection[.]zig|aead[.]zig|keyschedule[.]zig|record[.]zig|engine[.]zig|suitehash[.]zig|handshake[.]zig|flight[.]zig|messages[.]zig|burn[.]zig|root[.]zig'
     [dtls/ku]='Connection[.]zig|aead[.]zig|keyschedule[.]zig|record[.]zig|engine[.]zig|suitehash[.]zig|handshake[.]zig|flight[.]zig|messages[.]zig|burn[.]zig|root[.]zig'
     [dtls/hs12]='Connection[.]zig|Connection12[.]zig|record12[.]zig|prf12[.]zig|sig12[.]zig|messages12[.]zig|suite12[.]zig|messages[.]zig|record[.]zig|handshake[.]zig|suitehash[.]zig|burn[.]zig|root[.]zig'
@@ -1141,6 +1157,8 @@ declare -A LABEL=(
     [ssh/gex]='ssh DH-GEX x (montint DynModint)'
     [ssh/pem]='ssh HostKey.fromOpenSSH ed25519 (seed base64 tainted)'
     [ssh/pemstd]='ssh POSITIVE CONTROL: old indexOfPos + std.base64 PEM decoder'
+    [ssh/ecload]='ssh ECDSA host key load P-256/P-384 (scalar tainted)'
+    [ssh/ecsign]='ssh ECDSA host key sign P-256/P-384 (scalar tainted)'
     [bn254/field]='bn254 fp.zig'
     [bn254/scalarmul]='bn254 g1+fp+scalar'
     [chachapoly/poly1305]='poly1305.zig'
@@ -1300,6 +1318,11 @@ declare -A LABEL=(
     [keycodec/der]='keycodec parsePrivateKeyDer, 7 keys (secret octets tainted)'
     [keycodec/write]='keycodec writePrivateKeyPem, 7 keys (secret parts tainted)'
     [keycodec/pem]='keycodec pem.find + Block.decode, 7 keys (whole base64 body tainted)'
+    [keycodec/pemder]='keycodec parsePrivateKeyPem over DER, 7 keys (secret octets tainted)'
+    [dnssec/sign]='dnssec signRrset ECDSA P-256/P-384 (scalar tainted)'
+    [dnssec/pair]='dnssec ecdsaPairFromScalar P-256/P-384 (scalar tainted)'
+    [ocsp/sign]='ocsp createResponse ECDSA P-384 (scalar tainted)'
+    [ocsp/pair]='ocsp p384PairFromScalar (scalar tainted)'
     [stun/mi]='stun MESSAGE-INTEGRITY add+verify (key tainted)'
     [stun/mi256]='stun MESSAGE-INTEGRITY-SHA256 add+verify, 32 and 16 byte tags (key tainted)'
     [stun/ltkey]='stun longTermKey MD5 (password tainted)'
@@ -1320,6 +1343,7 @@ declare -A LABEL=(
     [noise/transport]='noise transport encrypt/decrypt+rekey (keys tainted)'
     [tlsclient/kex]='tlsclient ECDHE+key schedule on a ServerHello (ephemeral secrets tainted)'
     [tlsclient/cv]='tlsclient signCertificateVerify P-256/P-384/Ed25519 (key tainted)'
+    [tlsclient/load]='tlsclient ClientKeyPair.fromPem P-256/P-384 (scalar tainted)'
     [dtls/hs]='dtls PSK handshake (psk tainted)'
     [dtls/app]='dtls send/recv AES-GCM+ChaCha (record keys tainted)'
     [dtls/ku]='dtls KeyUpdate both ways + exporter (traffic/exporter secrets tainted)'
@@ -1329,6 +1353,7 @@ declare -A LABEL=(
     [tlsserver/app]='tlsserver record seal/open x3 suites (traffic secret tainted)'
     [tlsserver/ticket]='tlsserver ticket issue + resume (STEK tainted)'
     [tlsserver/ech]='tlsserver ECH hello -> first flight (ECH private key tainted)'
+    [tlsserver/load]='tlsserver CertKeyPair.fromPem P-256/P-384 (scalar base64 tainted)'
     [quic-crypto/aes]='quic-crypto keys+seal/open+HP AES (traffic secret tainted)'
     [quic-crypto/chacha]='quic-crypto keys+seal/open+HP ChaCha (traffic secret tainted)'
     [megolm/msg]='megolm encrypt/decrypt (ratchet+signing key tainted)'

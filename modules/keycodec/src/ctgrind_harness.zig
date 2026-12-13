@@ -31,6 +31,12 @@
 //!   acme rows measure) only re-counts layout: a base64 character carries
 //!   bits of two or three octets, so tag and length octets come out tainted.
 //!
+//! - `pemder`: `parsePrivateKeyPem` fed the DER, as a caller that takes
+//!   either form does (it tries PEM, then DER), with only the secret octets
+//!   tainted; the DER parse after it is untainted. The claim: the PEM layer
+//!   does not read the key's octets. `std.mem.find`, which looks for a BEGIN
+//!   line, indexes a 2 KiB table by every eleventh octet or so of the text.
+//!
 //! ## The propagation witness
 //!
 //! Every result is printed through `std.debug.print` (hex), which is not
@@ -43,7 +49,7 @@ const kc = @import("root.zig");
 const vectors = @import("vectors.zig");
 
 const Taint = enum { yes, no };
-const Target = enum { der, write, pem };
+const Target = enum { der, write, pem, pemder };
 
 const names = [_][]const u8{
     "ec_p256-sec1",
@@ -133,6 +139,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
                 const pem = try kc.writePrivateKeyPem(&out_buf, k);
                 std.debug.print("{s} pem={s}\n", .{ name, pem });
                 pin.update(pem);
+            },
+            .pemder => {
+                const w = work[0..der.len];
+                reloadVolatile(w, der);
+                taint(t, w[offsetIn(der, k0.secret)..][0..k0.secret.len]);
+                if (k0.expanded.len != 0) taint(t, w[offsetIn(der, k0.expanded)..][0..k0.expanded.len]);
+                reloadVolatile(w, w);
+                if (kc.parsePrivateKeyPem(w, &text_buf)) |_| return error.DerReadAsPem else |err| if (err != error.MissingKey) return err;
+                std.debug.print("{s} pemder der={x}\n", .{ name, w });
+                pin.update(w);
             },
             .pem => {
                 // The PEM layer alone: the block walk and the base64 decode.

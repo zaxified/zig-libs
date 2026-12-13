@@ -3238,7 +3238,8 @@ fn signCertificateVerifyBody(out: *[max_signature_len]u8, key: *const ClientAuth
         inline .ecdsa_secp256r1_sha256, .ecdsa_secp384r1_sha384 => |*raw, tag| switch (schemeHash(scheme)) {
             inline else => |hk| {
                 const H = HashOf(hk);
-                const E = if (tag == .ecdsa_secp256r1_sha256) crypto.sign.ecdsa.Ecdsa(crypto.ecc.P256, H) else p384.Ecdsa(H);
+                // Not std's: its base-point multiplication can branch on the secret.
+                const E = if (tag == .ecdsa_secp256r1_sha256) p256.sign.Ecdsa(H) else p384.Ecdsa(H);
                 var sk = E.SecretKey.fromBytes(raw.*) catch return error.ClientKeyInvalid;
                 defer crypto.secureZero(u8, mem.asBytes(&sk));
                 var kp = E.KeyPair.fromSecretKey(sk) catch return error.ClientKeyInvalid;

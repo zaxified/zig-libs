@@ -28,7 +28,7 @@ pub const meta = .{
     // shared or global.
     .concurrency = .single_owner,
     .model_after = "RFC 8446; rustls `ServerConnection` (buffer-driven core) for scope and API split",
-    .deps = .{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p521", "hpke" }, // hpke: Encrypted Client Hello (RFC 9849); p521: P-521 private keys (std has no P-521); tls13: key schedule; aesgcm/chachapoly: record AEADs (std AES-GCM is 2.6x slower on Zig 0.17, #36256); netaddr: an IP literal in SNI; x509: the leaf's public key (`keys`); rsa: RSA private keys; keycodec: the private key's PEM/PKCS#8/SEC1/PKCS#1 (constant-time base64, strict DER) and the chain's PEM blocks; tlsresume: session tickets (STEK ring, PSK selection)
+    .deps = .{ "tls13", "aesgcm", "chachapoly", "netaddr", "x509", "rsa", "keycodec", "tlsresume", "p256", "p384", "p521", "hpke" }, // hpke: Encrypted Client Hello (RFC 9849); p256, p384: the public point of an ECDSA key at load (std's base-point multiplication can branch on the secret); p521: P-521 private keys (std has no P-521); tls13: key schedule; aesgcm/chachapoly: record AEADs (std AES-GCM is 2.6x slower on Zig 0.17, #36256); netaddr: an IP literal in SNI; x509: the leaf's public key (`keys`); rsa: RSA private keys; keycodec: the private key's PEM/PKCS#8/SEC1/PKCS#1 (constant-time base64, strict DER) and the chain's PEM blocks; tlsresume: session tickets (STEK ring, PSK selection)
 };
 
 /// The TLS 1.3 record layer: header, `Protection` (seal / open in place).
@@ -138,8 +138,8 @@ test {
     _ = @import("fuzz_test.zig");
 }
 
-test "meta.deps is {tls13, aesgcm, chachapoly, netaddr, x509, rsa, keycodec, tlsresume, p521, hpke}" {
-    try std.testing.expectEqual(@as(usize, 10), meta.deps.len);
+test "meta.deps is {tls13, aesgcm, chachapoly, netaddr, x509, rsa, keycodec, tlsresume, p256, p384, p521, hpke}" {
+    try std.testing.expectEqual(@as(usize, 12), meta.deps.len);
     try std.testing.expectEqualStrings("tls13", meta.deps[0]);
     try std.testing.expectEqualStrings("aesgcm", meta.deps[1]);
     try std.testing.expectEqualStrings("chachapoly", meta.deps[2]);
@@ -148,6 +148,8 @@ test "meta.deps is {tls13, aesgcm, chachapoly, netaddr, x509, rsa, keycodec, tls
     try std.testing.expectEqualStrings("rsa", meta.deps[5]);
     try std.testing.expectEqualStrings("keycodec", meta.deps[6]);
     try std.testing.expectEqualStrings("tlsresume", meta.deps[7]);
-    try std.testing.expectEqualStrings("p521", meta.deps[8]);
-    try std.testing.expectEqualStrings("hpke", meta.deps[9]);
+    try std.testing.expectEqualStrings("p256", meta.deps[8]);
+    try std.testing.expectEqualStrings("p384", meta.deps[9]);
+    try std.testing.expectEqualStrings("p521", meta.deps[10]);
+    try std.testing.expectEqualStrings("hpke", meta.deps[11]);
 }

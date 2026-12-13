@@ -9,7 +9,8 @@ field, the DNSKEY key tag checksum, canonical name encoding, NSEC3's
 base32hex + iterated-SHA-1 owner hash, DS digest computation, per-algorithm
 DNSKEY decode + signature verification (wrapping
 `std.crypto.sign.ecdsa`/`std.crypto.sign.Ed25519` and this repo's own `rsa`
-and `ed448` modules — no crypto primitive is reimplemented here), the RFC 4034 §3.1.8.1
+and `ed448` modules — no crypto primitive is reimplemented here; ECDSA signing
+goes through `p256` and `p384`), the RFC 4034 §3.1.8.1
 canonical signed-data construction (`canonical.buildSignedData`, incl.
 wildcard-name + original-TTL handling), the DS→DNSKEY delegation link
 (`chain.validateDnskeySet`), the NSEC3 denial-of-existence proof incl.
@@ -33,7 +34,7 @@ See `src/oracle_test.zig` + `src/oracle_vectors.zig`.
   types are not in `dns.message.Type`, so they arrive as
   `Record.Data.unknown` raw RDATA — see "Recon notes" below), `rsa` (RSA
   signature verification; std's own internal RSA verifier is not `pub`), `base32` (base32hex for NSEC3 owner-hash labels), `ed448` (Ed448 signature
-  verification, algorithm 16).
+  verification, algorithm 16), `p256` and `p384` (ECDSA signing and key pairs; verification stays std's).
 
 ## Not provided
 
@@ -93,6 +94,23 @@ DS / DNSKEY / NSEC lookups) and `walk.root_anchors`:
 ```zig
 const verdict = try dnssec.walk.validateRrset(gpa, fetcher, &dnssec.walk.root_anchors, "www.example.org", 1, .{ .now = now });
 ```
+
+### Signing keys
+
+`sign.SigningKey` takes std's ECDSA key pairs. Build one from the private scalar with the module's own function:
+
+```zig
+const P256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+var pair: P256.KeyPair = undefined;
+try dnssec.sign.ecdsaPairFromScalar(P256, &pair, &scalar); // big-endian, BIND's `PrivateKey:` value
+defer std.crypto.secureZero(u8, std.mem.asBytes(&pair));
+const rrsig = try dnssec.sign.signRrset(gpa, rrset, owner_name, .{ .ecdsa_p256 = &pair }, params);
+```
+
+Do not use std's `KeyPair.fromSecretKey`, `generateDeterministic` or `generate` for it (Zig 0.17.1): they multiply the
+base point by the secret inside your program, and where no other point is multiplied there, std's code branches on a
+bit of the intermediate point. For a new key draw 32 (48) bytes from `io.randomSecure` and call
+`ecdsaPairFromScalar`; on `error.InvalidKey` (a scalar outside [1, n - 1]) draw again.
 
 ## Recon notes (why `dnssec` is a sibling module, not a `dns` extension)
 
