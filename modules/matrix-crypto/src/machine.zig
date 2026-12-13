@@ -24,6 +24,7 @@ const account = @import("account.zig");
 const identity_keys = @import("identity.zig");
 const txn = @import("txn.zig");
 const users = @import("users.zig");
+const verification_flow = @import("verification.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -48,6 +49,7 @@ pub const RoomSettings = share.RoomSettings;
 pub const Prepared = share.Prepared;
 pub const Blocked = share.Blocked;
 pub const LeftOut = share.LeftOut;
+pub const Verification = verification_flow.Verification;
 
 pub const Owner = struct {
     pub const version = 1;
@@ -226,6 +228,7 @@ pub const Machine = struct {
 
     fn outgoingBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64) Error![]const Request {
         var out: std.ArrayList(Request) = .empty;
+        try m.expireVerifications(io, now_ms);
         if (try account.outgoing(arena, io, m)) |r| try out.append(arena, r);
         if (try cross_signing.outgoing(arena, io, m)) |r| try out.append(arena, r);
         try todo.collect(arena, io, now_ms, m, .dirty);
@@ -236,6 +239,14 @@ pub const Machine = struct {
         });
         try outbox.collect(arena, m, &out);
         return out.items;
+    }
+
+    fn expireVerifications(m: *Machine, io: std.Io, now_ms: i64) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try verification_flow.expire(&t, io, now_ms);
+        try t.commit(.durable);
     }
 
     pub const Failure = enum {
@@ -443,6 +454,93 @@ pub const Machine = struct {
         defer t.end();
         try cross_signing.verifyDevice(&t, io, id, key);
         try t.commit(.durable);
+    }
+
+    pub const RequestVerificationError = verification_flow.RequestError;
+    pub const VerificationError = verification_flow.StepError;
+    pub const CancelReason = verification_flow.CancelReason;
+
+    /// Ask `user`, with `device` null all known devices of theirs, for a verification
+    /// by comparing emoji or numbers; with our own user id, our other devices. The
+    /// result names it. `outgoing` has the messages of this and of every later step,
+    /// and `ToDevice.verification` says how it goes on:
+    ///
+    /// `ready` → one side calls `startSas` → `compare` → the users compare →
+    /// `confirmSas` on both sides → `done`. It ends by itself after ten minutes.
+    ///
+    /// What was verified when it is `done`: the keys that were known when both
+    /// devices were ready. If the server shows others meanwhile, it is cancelled.
+    pub fn requestVerification(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, to: ?[]const u8) RequestVerificationError!RequestId {
+        return burn.run(burn.machine_burn, RequestVerificationError!RequestId, requestVerificationBody, .{ m, io, now_ms, user, to });
+    }
+
+    fn requestVerificationBody(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, to: ?[]const u8) RequestVerificationError!RequestId {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const id = try verification_flow.request(&t, io, now_ms, user, to);
+        try t.commit(.durable);
+        return id;
+    }
+
+    /// Our user takes part in a verification that is `asked`. Only then does the
+    /// other side learn that this device got the question.
+    pub fn acceptVerification(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
+        return m.act(io, now_ms, user, id, .accept);
+    }
+
+    /// Begin with the emoji of one that is `ready`. If the other side does so too,
+    /// the machine settles which of the two counts.
+    pub fn startSas(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
+        return m.act(io, now_ms, user, id, .start);
+    }
+
+    /// Our user says that both devices show the same. Everything depends on that:
+    /// never call it unless the user has looked.
+    pub fn confirmSas(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) VerificationError!void {
+        return m.act(io, now_ms, user, id, .confirm);
+    }
+
+    /// End a verification, or refuse one that is `asked`.
+    pub fn cancelVerification(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, why: CancelReason) VerificationError!void {
+        return m.act(io, now_ms, user, id, .{ .cancel = why });
+    }
+
+    fn act(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, what: verification_flow.Act) VerificationError!void {
+        return burn.run(burn.machine_burn, VerificationError!void, actBody, .{ m, io, now_ms, user, id, what });
+    }
+
+    fn actBody(m: *Machine, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, what: verification_flow.Act) VerificationError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try verification_flow.act(&t, io, now_ms, user, id, what);
+        try t.commit(.durable);
+    }
+
+    /// How the verification `id` with `user` stands, null if it is not known (any
+    /// more): an ended one is forgotten after ten minutes, or earlier for newer ones.
+    pub fn verification(m: *Machine, arena: Allocator, user: []const u8, id: []const u8) Error!?Verification {
+        return burn.run(burn.machine_burn, Error!?Verification, verificationBody, .{ m, arena, user, id });
+    }
+
+    fn verificationBody(m: *Machine, arena: Allocator, user: []const u8, id: []const u8) Error!?Verification {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return verification_flow.find(&t, arena, user, id);
+    }
+
+    /// All of them. After a restart they are where they were.
+    pub fn verifications(m: *Machine, arena: Allocator) Error![]const Verification {
+        return burn.run(burn.machine_burn, Error![]const Verification, verificationsBody, .{ m, arena });
+    }
+
+    fn verificationsBody(m: *Machine, arena: Allocator) Error![]const Verification {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return verification_flow.list(&t, arena);
     }
 
     /// Follow the devices of `members` (the members of an encrypted room) from

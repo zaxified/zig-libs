@@ -71,6 +71,12 @@ pub fn base64(arena: Allocator, comptime n: usize, bytes: *const [n]u8) Allocato
     return arena.dupe(u8, &matrix_json.signing.encodeBase64(n, bytes));
 }
 
+pub fn strings(arena: Allocator, list: []const []const u8) Allocator.Error!Value {
+    var out: std.json.Array = try .initCapacity(arena, list.len);
+    for (list) |s| out.appendAssumeCapacity(.{ .string = s });
+    return .{ .array = out };
+}
+
 pub fn emptyObject() Value {
     return .{ .object = .empty };
 }

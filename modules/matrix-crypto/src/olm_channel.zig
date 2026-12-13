@@ -20,6 +20,7 @@ const store = @import("store.zig");
 const todo = @import("todo.zig");
 const txn = @import("txn.zig");
 const users = @import("users.zig");
+const verification = @import("verification.zig");
 
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -81,6 +82,8 @@ pub const ToDevice = union(enum) {
     secret: []const u8,
     /// Another device asks for a room key or a secret.
     request: gossip.Asked,
+    /// A message of an interactive verification, and how the verification stands now.
+    verification: verification.Verification,
     /// Came without encryption: anybody on the way may have written it.
     plaintext: Value,
     /// An Olm message that no session opens. A new session is made, at most one
@@ -125,6 +128,12 @@ pub const ToDevice = union(enum) {
         unverified_device,
         /// A cross-signing key that is not the private half of our user's. We go on asking.
         wrong_secret,
+        /// A request for a verification that was made long ago (or in the future).
+        expired_verification,
+        /// It belongs to no verification known here: one of another device, or one that ended long ago.
+        unknown_verification,
+        /// This user, or all together, ask for more verifications than are remembered.
+        too_many_verifications,
     };
 };
 
@@ -140,6 +149,7 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
         for (secret_types) |s| if (std.mem.eql(u8, s, event_type)) return ignored(event, .not_encrypted);
         if (std.mem.eql(u8, event_type, "m.room_key.withheld")) try room_key.withheld(t, sender, content);
         if (try gossip.requested(t, arena, io, sender, event_type, content)) |asked| return .{ .request = asked };
+        if (try verification.received(t, arena, io, now_ms, sender, event_type, content)) |v| return verified(event, v);
         return .{ .plaintext = event };
     }
     const algorithm = json.string(content, "algorithm") orelse return ignored(event, .malformed);
@@ -182,6 +192,7 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
                 .ok => |name| .{ .secret = name },
                 .refused => |why| ignored(event, why),
             };
+            if (try verification.received(t, arena, io, now_ms, sender, m.event_type, m.content)) |v| return verified(event, v);
             return .{ .decrypted = .{
                 .event = try json.clone(arena, try json.build(t.arena(), .{ .type = m.event_type, .sender = sender, .content = m.content })),
                 .sender_key = sender_key,
@@ -190,6 +201,15 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
             } };
         },
     }
+}
+
+fn verified(event: Value, v: verification.Received) ToDevice {
+    return switch (v) {
+        .ok => |now| .{ .verification = now },
+        .refused => |why| ignored(event, switch (why) {
+            inline else => |tag| @field(ToDevice.Reason, @tagName(tag)),
+        }),
+    };
 }
 
 fn ignored(event: Value, why: ToDevice.Reason) ToDevice {

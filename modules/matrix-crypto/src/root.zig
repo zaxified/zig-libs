@@ -10,17 +10,18 @@
 const std = @import("std");
 
 pub const meta = .{
-    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys and encrypted messages, over a caller-supplied transactional store.",
+    .doc = "End-to-end encryption state machine for a Matrix client (sans-IO): device and one-time keys, device lists and cross-signing identities, Olm sessions, room keys, encrypted messages and verification by emoji, over a caller-supplied transactional store.",
     .platform_note = "any",
     .targets = .{.linux64},
     .platform = .any,
     .role = .client,
     .concurrency = .single_owner,
     .model_after = "matrix-sdk-crypto 0.20 (OlmMachine); Matrix specification v1.19",
-    // matrix-json: signed and canonical JSON, identifiers; olm: sessions between
-    // devices; megolm: the keys of rooms; b64ct: secrets as text; wipealloc: the
-    // memory of a step.
-    .deps = .{ "matrix-json", "olm", "megolm", "b64ct", "wipealloc" },
+    // matrix-json: signed and canonical JSON, identifiers; matrix-sas: the
+    // calculations of a verification; olm: sessions between devices;
+    // megolm: the keys of rooms; b64ct: secrets as text; wipealloc: the memory of
+    // a step.
+    .deps = .{ "matrix-json", "matrix-sas", "olm", "megolm", "b64ct", "wipealloc" },
 };
 
 pub const machine = @import("machine.zig");
@@ -47,6 +48,7 @@ pub const RoomSettings = machine.RoomSettings;
 pub const Prepared = machine.Prepared;
 pub const Blocked = machine.Blocked;
 pub const LeftOut = machine.LeftOut;
+pub const Verification = machine.Verification;
 pub const Request = request.Request;
 pub const RequestId = request.RequestId;
 pub const Store = store.Store;
@@ -64,4 +66,5 @@ test {
     _ = @import("cross_signing_test.zig");
     _ = @import("gossip_test.zig");
     _ = @import("review_test.zig");
+    _ = @import("verification_test.zig");
 }

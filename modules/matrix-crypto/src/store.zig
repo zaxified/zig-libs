@@ -36,6 +36,8 @@ pub const Table = enum(u8) {
     claims = 14,
     /// What our user decided about a device, also while the server does not list it.
     device_trust = 15,
+    /// Interactive verifications that go on or ended a short time ago.
+    verifications = 16,
 };
 
 pub const Durability = enum {

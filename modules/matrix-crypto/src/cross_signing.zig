@@ -144,8 +144,8 @@ pub fn status(t: *Txn) txn.Error!Status {
 pub const When = enum {
     /// Only if our user has no identity yet.
     missing,
-    /// In any case; keys that wait already are offered (again). Everybody who verified our user has to do it again, and so
-    /// has our user with everybody else.
+    /// In any case; keys that wait already are offered (again). All verifications of
+    /// and by our user have to be made again.
     reset,
 };
 
@@ -324,7 +324,7 @@ pub const VerifyError = txn.Error || error{
     DeviceNamedLikeKey,
 };
 
-fn checkNames(t: *Txn, user: []const u8, i: *const identity.IdentityRecord) VerifyError!void {
+pub fn checkNames(t: *Txn, user: []const u8, i: *const identity.IdentityRecord) (txn.Error || error{DeviceNamedLikeKey})!void {
     for ([_]?[32]u8{ i.master_key, i.self_signing_key, i.user_signing_key }) |key| {
         const name = matrix_json.signing.encodeBase64(32, &(key orelse continue));
         if (try t.getBytes(.devices, try t.key(&.{ user, &name })) != null) return error.DeviceNamedLikeKey;

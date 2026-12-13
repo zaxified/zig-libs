@@ -508,11 +508,7 @@ pub fn deviceKeys(a: Allocator, user: []const u8, id: []const u8, seed: u8, algo
     return v;
 }
 
-pub fn strings(a: Allocator, items: []const []const u8) !Value {
-    var out: std.json.Array = .init(a);
-    for (items) |s| try out.append(.{ .string = s });
-    return .{ .array = out };
-}
+pub const strings = json.strings;
 
 pub const alice: machine.Owner = .{ .user = "@alice:example.org", .device = "ALICEDEVICE" };
 pub const t0: i64 = 1_800_000_000_000;
@@ -590,7 +586,11 @@ pub const World = struct {
     }
 
     pub fn pumpAll(w: *World) !void {
-        _ = try pump(&w.server, &w.m, w.fixed.io(), t0);
+        return w.pumpAt(t0);
+    }
+
+    pub fn pumpAt(w: *World, now_ms: i64) !void {
+        _ = try pump(&w.server, &w.m, w.fixed.io(), now_ms);
     }
 
     pub fn roomKey(w: *World, room: []const u8, session_id: []const u8, sender: []const u8) !room_key.Record {

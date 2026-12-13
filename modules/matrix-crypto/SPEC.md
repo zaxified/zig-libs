@@ -93,6 +93,20 @@ The limit of trust on first use: a server that shows a false master key from the
 - The requests of other devices are answered at once (`ToDevice.request` says how), or kept until the device is listed, signed by our identity, or has a session with us; they go away when the device takes them back or is not in the next list. `answer_key_requests` and `answer_secret_requests` switch the answers off.
 - Passed on is, of the keys for a session, the one whose maker gave it to us over Olm before one that names nobody; then the one with the higher trust; then the one that opens more.
 
+### Verification by emoji
+
+`requestVerification` or the other side's request → `ready` → one side starts → keys are exchanged → both users compare the string → `confirmSas` → `done`. The calculations are `matrix-sas`'s; `verification.zig` is the order of the messages, what is verified in the end, and when to stop. None of the messages is trusted, encrypted or not: whoever writes to-device messages can end a verification, only the two users can make it succeed.
+
+- **A verification is in the store** (`Table.verifications`) with its ephemeral key and shared secret, and goes on after a restart. An ended one keeps nothing secret; it is remembered for ten minutes, so that late messages for it are not taken for something new.
+- **The keys are fixed when both devices are ready** (section "Key verification framework"): the other device's key, its user's master key, our own master key. They are compared with the store again when our user confirms and when the verification ends. If one of them changed, if the device is no longer listed, or if a device named like one of the user's keys has appeared, it is cancelled with `m.key_mismatch` and nothing is verified, the parts that did not change included. So a string that was right for the old keys verifies neither a new device nor a new identity, also not after a `.reset` of our own.
+- **What is verified** is what the other side's message authentication codes name and we hold the same key for: the device (`setLocalTrust`, and our signature if it is our user's) and the user's identity (`verifyUser`). We vouch for our device, and for our own identity only while it is verified here. `Verified.user` says when the identity was right but could not be signed.
+- A new device of ours that has verified our identity asks for the missing secrets at once, again if it had asked before; the other device gives them, because it has just signed this one.
+- **A request to several devices** is for the first one that answers; the others get `m.accepted`, and after a refusal `m.user`.
+- **Both sides start**: the start of the smaller user id, or of the smaller device id of one user, counts.
+- **Time**: ten minutes from the request; a question to our user is dropped two minutes after it came, without a message, because the request may have gone to several of our devices. `outgoing` ends what is too old, and so does every verification message and call.
+- Requests from users who are not followed do not make us ask the server for their devices: that would be a way for strangers to make clients ask. The caller decides with `trackUsers`.
+- `m.sas.v1` with `curve25519-hkdf-sha256`, `sha256` and `hkdf-hmac-sha256.v2` is all that is offered and taken; the specification deprecates the older variants.
+
 ### Writing to a room
 
 `prepareRoom` finds the next missing step and says `ready`, `send_outgoing` or `blocked`; the requests come from `outgoing`. `encrypt` works only in a room that is ready. Ready is kept in memory and ends with every stored change of followed users, devices, identities or local trust, with the key's last message or its age, and with the machine; then `encrypt` returns `error.RoomNotReady`. Membership is the caller's knowledge: the recipients are the `members` of the last call.
@@ -124,6 +138,7 @@ A device that is served late gets the session from its current place, not from t
 | the arrival of a key, a secret or another device's request, and the answer to it | both are one commit: the key and the end of the question, the request and its encrypted answer | none |
 | `receiveSync` and the caller's handling of `SyncResult` | keys and sessions are stored | the client's own to-device events of that sync are lost |
 | the answer of `/keys/query` or `/keys/claim` and `completed` | the question is still open | asked again; one one-time key of the other device is lost |
+| two steps of a verification | the step and the messages it sends are one commit | none: it goes on; if the other side gave up meanwhile, its cancellation is in the next `/sync` |
 | the server's answer of `/keys/upload` and `completed` | the keys still marked as not uploaded | the same upload again; if another device claimed one of those keys meanwhile, a second claim of it fails once |
 
 ### Where this differs from the SDK
@@ -148,6 +163,10 @@ A device that is served late gets the session from its current place, not from t
 18. **A key that is not for the message we asked for does not end the question.** The SDK cancels with the first key that is new.
 19. **Sessions are kept by device, not by curve25519 key alone.** In the SDK a room member who lists another device's curve25519 key can have the room key for that device encrypted with a session of their own, which the device cannot read.
 20. **The server cannot undo `setLocalTrust`.** The SDK keeps the decision in the device's record, so a server that leaves a blacklisted device out of one answer and lists it again gets it the room keys. Here it is kept apart, under the device's id and key; a device with another key gets nothing of it.
+21. **A key that changes during a verification cancels all of it.** The SDK leaves out the key that changed and verifies the rest, and does not look at our own identity again.
+22. **A verification outlives a restart.** The SDK has it in memory only.
+23. **Ten minutes for the whole verification**, as the specification says. The SDK gives up five minutes after the start, or one minute after the last message.
+24. **A message for a verification we do not know is not answered.** The specification says that a device "should send an appropriate `m.key.verification.cancel`": but the message does not name the device it is from, so the answer would go to all devices of the user, and any message would cause one. It is `ToDevice.ignored` with `.unknown_verification`.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -162,6 +181,8 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 - Requests of other devices that wait: 64 of one device, 512 in all. A secret: 16 KiB of UTF-8.
 - Not limited: the number of Olm sessions with devices we do not know. Whoever has a one-time or fallback key of ours can make one under any sender key, about 400 bytes each; see the backlog.
 - Not limited: the number of room keys and of withheld notices. A cap would lose messages, and whoever can send one kind can send the other; `Table.inbound` takes about 600 bytes a key, `Table.replays` about 100 bytes a message.
+- Verifications remembered: 8 with one user, 32 with all other users together (those our user asks for come on top); ended ones make room, the oldest first. A request older than ten minutes or more than five in the future is dropped. A `start` that came without a request: 16 KiB. Transaction ids: 255 bytes.
+- **The size of a `/sync` response is the caller's to limit**, as is its nesting: `matrix_json.parse` takes 27 to 93 times the text of a hostile one in memory, and the machine walks what it is given.
 - Devices of one user: 5 000; with more, the answer for that user is dropped and the old list stays.
 - `device_display_name` is not signed; `Device.display_name` is whatever the server says.
 
@@ -173,7 +194,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 
 ## Verification
 
-`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, keys and secrets asked for and given both ways with the SDK, requests and answers with one thing wrong at a time, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
+`scripts/modtest matrix-crypto`: the recordings, the account's life with restarts, agreement with the SDK about every device, identity and violation in the same answers, forged and changed keys, messages both ways with the SDK, Olm messages from a device that gets one field wrong at a time, room events whose trust a second device of ours running the SDK sees the same way, copied and altered room events, our room messages read by the SDK, keys and secrets asked for and given both ways with the SDK, verifications with the SDK in which either side asks, starts, refuses or sees another string, with keys that change at each step, with every message out of its turn and with each member wrong, and with a restart after each step, requests and answers with one thing wrong at a time, the same recipients and withheld notices as a second device of ours running the SDK in every mode, every reason for a new session and for leaving a device out, restarts and refusals while a key is on its way, failure of every allocation of a step with the machine and the store compared afterwards. `tools/sdk/README.md` says how to record again.
 
 Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over a store that taints the secrets in every value it returns. No context is a branch on a key:
 
@@ -191,7 +212,7 @@ The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share`, 23 in `room` and 66
 
 ## Open
 
-- Verification; backup; attachments.
+- Verification in rooms and by QR code; backup; attachments.
 
 ## Backlog / deferred
 

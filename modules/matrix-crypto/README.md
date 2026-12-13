@@ -26,7 +26,8 @@ land there, so put `wipealloc` under it.
    server deletes to-device events once a sync starts after them.
 2. Pass the response to `receiveSync`. After an error nothing of it happened:
    pass it again. Parse responses with a limit on nesting (`matrix_json.parse` has
-   one): the machine walks the values it is given.
+   one): the machine walks the values it is given. Limit their size too: parsed
+   JSON takes many times the memory of its text.
 3. `SyncResult.to_device` says what became of each to-device event. Handle your
    own event types at once: nobody has them a second time.
 4. Send every request of `outgoing` (`method`, `target`, `body`, with the access
@@ -61,6 +62,31 @@ asks for the cross-signing keys and the key of the backup (`ToDevice.secret`, th
 devices that your user's verified identity signed. `ToDevice.request` with
 `.unverified_device` is a good moment to offer verification: the request is
 answered after it.
+
+## Verification
+
+Two people, or one person with two devices, compare seven emoji or three numbers:
+
+```zig
+const id = try machine.requestVerification(io, now_ms, user, null); // or one device
+// Then, whenever `SyncResult.to_device` has a `.verification`, or after a restart
+// for each of `machine.verifications(arena)`:
+switch (v.state) {
+    .asked => |q| {}, // ask: "verify with v.user?" → acceptVerification or cancelVerification
+    .ready => try machine.startSas(io, now_ms, v.user, v.id),
+    .compare => |s| {}, // show s.emoji or s.decimals → confirmSas, or cancelVerification(…, .mismatched_sas)
+    .done => |d| {}, // d.device, d.user: what is verified now
+    .cancelled => |c| {}, // c.code; `m.key_mismatch` and `m.mismatched_sas` deserve a warning
+    .requested, .exchanging, .confirmed => {}, // wait
+}
+```
+
+Send what `outgoing` has after each step, and call it now and then while one is
+open: it ends what takes longer than ten minutes. `asked.device_known` is false
+for users you do not follow: `trackUsers`, send `outgoing`, then accept.
+
+Verify a new device with an old one of the same user, and it gets the user's
+cross-signing keys and the key of the backup by itself.
 
 ## Writing to rooms
 

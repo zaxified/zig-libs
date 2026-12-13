@@ -14,8 +14,9 @@ use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent::{
     Decrypted, Invalid, PlainText, UnableToDecrypt,
 };
 use matrix_sdk_crypto::{
-    types::requests::AnyOutgoingRequest, CollectStrategy, CrossSigningKeyExport, DecryptionSettings,
+    types::requests::{AnyOutgoingRequest, OutgoingVerificationRequest}, CollectStrategy, CrossSigningKeyExport, DecryptionSettings,
     EncryptionSettings, EncryptionSyncChanges, LocalTrust, OlmMachine, TrustRequirement, UserIdentity,
+    Verification, VerificationRequestState,
 };
 use ruma::{
     api::{
@@ -28,6 +29,7 @@ use ruma::{
         },
         IncomingResponse, IncomingResponseExt,
     },
+    events::key::verification::cancel::CancelCode,
     exports::http,
     DeviceId, OwnedUserId, RoomId, TransactionId, UserId,
 };
@@ -60,6 +62,10 @@ fn request(id: &TransactionId, r: &AnyOutgoingRequest) -> Answer {
         AnyOutgoingRequest::RoomMessage(r) => ("room_message", json!({ "room_id": r.room_id, "content": r.content })),
     };
     Ok(json!({ "id": id, "kind": kind, "body": body }))
+}
+
+fn step(r: &OutgoingVerificationRequest) -> Answer {
+    request(r.request_id(), &r.clone().into())
 }
 
 fn keys_upload(r: &upload::Request) -> Answer {
@@ -278,6 +284,62 @@ impl Peer {
                 Ok(json!(out))
             }
             "request_secrets" => Ok(json!(m.query_missing_secrets_from_other_sessions().await?)),
+            "request_verification" => {
+                let user = <&UserId>::try_from(text(c, "user")?)?;
+                let (v, r) = match c["device"].as_str() {
+                    Some(d) => m.get_device(user, d.into(), None).await?.ok_or("no device")?.request_verification(),
+                    None => match m.get_identity(user, None).await?.ok_or("no identity")? {
+                        UserIdentity::Own(i) => i.request_verification().await?,
+                        UserIdentity::Other(_) => return Err("name the device".into()),
+                    },
+                };
+                Ok(json!({ "id": v.flow_id().as_str(), "request": step(&r)? }))
+            }
+            "verification" => {
+                let (user, id) = (<&UserId>::try_from(text(c, "user")?)?, text(c, "id")?);
+                let asked = m.get_verification_request(user, id);
+                let sas = m.get_verification(user, id).and_then(Verification::sas_v1);
+                let mut out = Vec::new();
+                match text(c, "act")? {
+                    "accept" => out.extend(asked.ok_or("no request")?.accept().iter().map(step)),
+                    "start" => out.extend(asked.ok_or("no request")?.start_sas().await?.iter().map(|(_, r)| step(r))),
+                    "accept_sas" => out.extend(sas.ok_or("no sas")?.accept().iter().map(step)),
+                    "cancel" => out.extend(asked.ok_or("no request")?.cancel().iter().map(step)),
+                    "mismatch" => {
+                        out.extend(sas.ok_or("no sas")?.cancel_with_code(CancelCode::MismatchedSas).iter().map(step))
+                    }
+                    "confirm" => {
+                        let (requests, signatures) = sas.ok_or("no sas")?.confirm().await?;
+                        out.extend(requests.iter().map(step));
+                        out.extend(signatures.iter().map(|s| {
+                            Ok(json!({ "id": null, "kind": "signatures", "body": s.signed_keys }))
+                        }));
+                    }
+                    other => return Err(format!("no act {other}").into()),
+                }
+                out.into_iter().collect()
+            }
+            "verification_state" => {
+                let (user, id) = (<&UserId>::try_from(text(c, "user")?)?, text(c, "id")?);
+                let sas = m.get_verification(user, id).and_then(Verification::sas_v1);
+                let asked = m.get_verification_request(user, id);
+                let info = sas.as_ref().and_then(|s| s.cancel_info()).or(asked.as_ref().and_then(|r| r.cancel_info()));
+                Ok(json!({
+                    "request": asked.as_ref().map(|r| match r.state() {
+                        VerificationRequestState::Created { .. } => "created",
+                        VerificationRequestState::Requested { .. } => "requested",
+                        VerificationRequestState::Ready { .. } => "ready",
+                        VerificationRequestState::Transitioned { .. } => "transitioned",
+                        VerificationRequestState::Done => "done",
+                        VerificationRequestState::Cancelled(_) => "cancelled",
+                    }),
+                    "we_started": sas.as_ref().map(|s| s.we_started()),
+                    "emoji": sas.as_ref().and_then(|s| s.emoji_index()),
+                    "decimals": sas.as_ref().and_then(|s| s.decimals()),
+                    "done": sas.as_ref().map(|s| s.is_done()),
+                    "cancelled": info.map(|i| json!({ "code": i.cancel_code().as_str(), "by_us": i.cancelled_by_us() })),
+                }))
+            }
             "bootstrap" => {
                 let r = m.bootstrap_cross_signing(c["reset"].as_bool().unwrap_or(false)).await?;
                 let keys = &r.upload_signing_keys_req;

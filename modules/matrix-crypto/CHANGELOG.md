@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — Verification of devices and users by emoji or numbers over to-device
+  messages: `requestVerification`, `acceptVerification`, `startSas`, `confirmSas`,
+  `cancelVerification`, `verification`, `verifications`, and `ToDevice.verification`. It
+  goes on after a restart, and keys that change meanwhile are not verified. `m.key.verification.*`
+  events are no longer `ToDevice.plaintext` or `.decrypted`.
 - **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `prepareRoom` says which users are its
   `members`: not the invited ones when the history visibility is `joined`. More on what
   `Decrypted` and `Device.verified` do not say.
