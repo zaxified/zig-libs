@@ -155,6 +155,24 @@ test "wordbreak: the segments of any input tile it, and the property lookup agre
     try testing.expectEqual(wb.Class.extend, wb.classOf(0x0301));
     try testing.expectEqual(wb.Class.zwj, wb.classOf(0x200D));
     try testing.expectEqual(wb.Class.other, wb.classOf(0x4E00));
+    // The replacement character an ill-formed stretch stands for is Word_Break=Other.
+    try testing.expectEqual(wb.Class.other, wb.classOf(0xFFFD));
+    try testing.expect(!wb.isExtendedPictographic(0xFFFD));
     try testing.expect(wb.isExtendedPictographic(0x1F600));
     try testing.expect(!wb.isExtendedPictographic('a'));
+}
+
+test "UAX #29 WB7b/WB7c: a double quote joins Hebrew letters only when a Hebrew letter follows" {
+    const cases = [_]struct { s: []const u8, words: []const []const u8 }{
+        .{ .s = "\u{5D0}\"\u{5D0}", .words = &.{"\u{5D0}\"\u{5D0}"} }, // HL DQ HL: no break
+        .{ .s = "\u{5D0}\"a", .words = &.{ "\u{5D0}", "\"", "a" } }, // the next letter is ALetter, not Hebrew
+        .{ .s = "\u{5D0}\"1", .words = &.{ "\u{5D0}", "\"", "1" } },
+        .{ .s = "a\"\u{5D0}", .words = &.{ "a", "\"", "\u{5D0}" } }, // WB7c needs a Hebrew letter before the quote
+        .{ .s = "\u{5D0}\"", .words = &.{ "\u{5D0}", "\"" } },
+    };
+    for (cases) |c| {
+        var w = wb.Words.init(c.s, .reject);
+        for (c.words) |want| try testing.expectEqualStrings(want, (try w.next()).?);
+        try testing.expectEqual(@as(?[]const u8, null), try w.next());
+    }
 }
