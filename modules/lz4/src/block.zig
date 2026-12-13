@@ -443,9 +443,10 @@ pub const DecodeOptions = struct {
     /// block has a match, and the last match starts at least 12 bytes before
     /// the block's decoded end. Both are measured against the length the block
     /// DECODES to, never against `dst.len`; a block every conformant encoder
-    /// could have written passes, and so does every block liblz4 accepts when
-    /// its output capacity is exactly the decoded length. `false` is
-    /// `decompress`.
+    /// could have written passes. Against liblz4 at an output capacity of
+    /// exactly the decoded length, strict accepts nothing liblz4 refuses, and
+    /// refuses a few blocks liblz4 lets through (its short-match shortcut
+    /// skips the end check; see SPEC.md). `false` is `decompress`.
     strict: bool = false,
 };
 
