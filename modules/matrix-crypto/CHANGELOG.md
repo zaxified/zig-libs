@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — A stored verification that lacks what its step needs, and stored
+  messages or user lists that do not fit together, are `error.CorruptStore`; calls about
+  them made the program panic. `tools/live.sh` runs two machines and one of
+  matrix-sdk-crypto against a homeserver.
 - **2026-12-13** — Files and sealed stores. **New:** `attachment` (`encrypt`, `decrypt`,
   `Encryptor`, `Decryptor`, `File`), the encryption of files for encrypted rooms;
   `SealedStore`, which encrypts the values of another `Store` with the caller's key.

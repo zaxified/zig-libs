@@ -71,8 +71,8 @@ pub fn waitingRequest(t: *Txn, room: []const u8, user: []const u8) txn.Error!?Va
 /// The server has shown what `waitingRequest` gave as `event_id`.
 pub fn shownAs(t: *Txn, room: []const u8, user: []const u8, event_id: []const u8) txn.Error!void {
     const key = try requestKey(t, room, user);
-    const id = (try t.getBytes(.meta, key)).?;
-    var r = (try t.get(Record, .outbox, id)).?;
+    const id = try t.getBytes(.meta, key) orelse return error.CorruptStore;
+    var r = try t.get(Record, .outbox, id) orelse return error.CorruptStore;
     r.shown_as = event_id;
     try t.put(.outbox, id, r);
     try t.delete(.meta, key);

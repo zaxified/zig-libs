@@ -132,7 +132,7 @@ pub fn updateIdentity(t: *Txn, user: []const u8, response: Value, out: *Outcome)
     if (ours and try cross_signing.shown(t, &master.key)) out.new_own_keys = true;
     const old = try t.get(IdentityRecord, .identities, user);
     if (old) |o| if (std.mem.eql(u8, o.master, master.text) and std.mem.eql(u8, o.self_signing, self_signing.text) and
-        (user_signing == null or std.mem.eql(u8, o.user_signing.?, user_signing.?.text))) return false;
+        (user_signing == null or std.mem.eql(u8, o.user_signing orelse "", user_signing.?.text))) return false;
     var new: IdentityRecord = .{
         .master = master.text,
         .self_signing = self_signing.text,
@@ -324,7 +324,7 @@ pub fn devicesWithKey(t: *Txn, user: []const u8, curve25519: *const [32]u8, limi
 
 fn found(t: *Txn, user: []const u8, d: *const Listed) txn.Error!Found {
     const key = try t.key(&.{ user, d.name });
-    return .{ .key = key, .name = d.name, .record = (try t.get(DeviceRecord, .devices, key)).? };
+    return .{ .key = key, .name = d.name, .record = try t.get(DeviceRecord, .devices, key) orelse return error.CorruptStore };
 }
 
 /// What can be said of a message from `r`, a device of `user`; null: no such device.

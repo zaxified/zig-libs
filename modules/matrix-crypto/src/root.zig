@@ -79,6 +79,7 @@ test {
     _ = @import("verification_room_test.zig");
     _ = @import("backup_test.zig");
     _ = @import("attachment_test.zig");
+    _ = @import("stackprobe_test.zig");
     _ = @import("sealed_store_test.zig");
     _ = @import("fuzz_test.zig");
 }
