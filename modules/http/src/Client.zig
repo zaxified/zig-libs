@@ -11002,3 +11002,43 @@ test "timedReadVec: a read that completed while the wait reported Timeout is not
     try testing.expect(!conn.read_timed_out);
     try testing.expect(conn.keep_alive_eligible);
 }
+
+// An `Io` with no poll-based batch: `timedReadVec` reads unbounded, as the doc
+// of `Options.body_read_timeout_ms` says, and the bytes still arrive.
+fn fakeAwaitUnavailable(_: ?*anyopaque, _: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+    return error.ConcurrencyUnavailable;
+}
+
+test "timedReadVec: an Io that cannot run the batch reads the socket unbounded, and not as a failure" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const real = threaded.io();
+    var vt = real.vtable.*;
+    vt.batchAwaitConcurrent = fakeAwaitUnavailable;
+    const io: std.Io = .{ .userdata = real.userdata, .vtable = &vt };
+
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var l = addr.listen(real, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    defer l.deinit(real);
+    const peer = try net.IpAddress.parse("127.0.0.1", l.socket.address.getPort());
+    const cs = try peer.connect(real, .{ .mode = .stream });
+    defer cs.close(real);
+    const ss = try l.accept(real);
+    defer ss.close(real);
+    var wbuf: [16]u8 = undefined;
+    var sw = ss.writer(real, &wbuf);
+    try sw.interface.writeAll("hello");
+    try sw.interface.flush();
+
+    var conn: Conn = undefined;
+    conn.h2 = null;
+    conn.sr_vtable = null;
+    conn.body_read_timeout_ms = 200;
+    conn.read_timed_out = false;
+    conn.keep_alive_eligible = true;
+    var rbuf: [64]u8 = undefined;
+    conn.sr = cs.reader(io, &rbuf);
+    conn.sr.interface.vtable = &Conn.timed_sr_vtable;
+    try testing.expectEqualStrings("hello", try conn.sr.interface.take(5));
+    try testing.expect(!conn.read_timed_out);
+}

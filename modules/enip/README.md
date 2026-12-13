@@ -269,6 +269,11 @@ reference for one thing: the `ConnectionParameters` reserved-bit layout in
 `src/connmgr.zig`, where the ODVA spec is paywalled and the field map in
 `epan/dissectors/packet-cip.c` was the only available statement of which
 bits are defined. Nothing was copied, and a design reference carries no
-licence condition — GPL-2.0 included. See SPEC.md; no NOTICE entry is
-required (root `NOTICE` §0).
+licence condition — GPL-2.0 included. OpENer 2.3 (BSD-style licence with an
+ODVA clause about products) is a live black-box peer too, since 2026-12-13
+(`tools/opener.sh`, `tools/interop.zig`: nothing of its source read for that
+work; its sample application's EDS data file names the assemblies); SPEC.md
+records where the older adapter-object work read its behaviour. See SPEC.md;
+no NOTICE entry is required (root `NOTICE` §0).
+ DATA: `src/testdata/opener_replies.zig` holds the replies of OpENer 2.3's sample application (a black-box live peer, run in a network namespace with a made-up MAC address, IP address and host name) to 155 requests, frozen next to this module's own; the Provenance of OpENer is in SPEC.md. Observed behaviour, exempt per root `NOTICE` §0; no upstream corpus or fixture file is reproduced.
  DATA: `src/goldens.zig` holds frames captured through a recording proxy from real traffic between third-party EtherNet/IP stacks acting as our peers, frozen offline. Observed behaviour, exempt per root `NOTICE` §0; no upstream corpus or fixture file is reproduced.

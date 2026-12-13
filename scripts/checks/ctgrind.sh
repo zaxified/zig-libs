@@ -294,6 +294,7 @@ declare -A TARGETS=(
     # ── 2026-12-12: Matrix verification and key backup ──
     [matrix-sas]="exchange macs"
     [matrix-backup]="recovery storage passphrase backup"
+    [matrix-crypto]="upload share receive room signing sas"
     # ── 2026-10-10: ct-wave: MLS key schedule, secret tree, PrivateMessage ──
     [mls]="ks tree priv group mldsa"
     # ── 2026-10-10: ct-wave: OTP shared secret, codes, otpauth URI ──
@@ -435,6 +436,7 @@ declare -A MODES=(
     [megolm]="ReleaseFast"
     [matrix-sas]="ReleaseFast"
     [matrix-backup]="ReleaseFast"
+    [matrix-crypto]="ReleaseFast"
     [olm]="ReleaseFast"
     [omemo]="ReleaseFast"
     [mls]="ReleaseFast"
@@ -740,13 +742,13 @@ declare -A PATTERN=(
     [tfhe/decrypt]='tfhe[.]zig|torus[.]zig|poly[.]zig|ntt[.]zig'
     [tfhe/bootstrap]='tfhe[.]zig|gadget[.]zig|poly[.]zig|torus[.]zig|ntt[.]zig'
     [tfhe/noise]='noise[.]zig|tfhe[.]zig'
-    [threshold_ecdsa/prims]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/keygen]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/refresh]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/sign]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/aux]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/confirm]='confirmation[.]zig|common[.]zig|hashrng[.]zig|secp256k1[.]zig|scalar[.]zig'
-    [threshold_ecdsa/reshare]='reshare_feldman[.]zig|protocol[.]zig|common[.]zig|keygen[.]zig|secp256k1[.]zig|scalar[.]zig'
+    [threshold_ecdsa/prims]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/keygen]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/refresh]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/sign]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/aux]='root[.]zig|num[.]zig|common[.]zig|protocol[.]zig|hashrng[.]zig|encode[.]zig|keygen[.]zig|signing[.]zig|aux_info[.]zig|share_refresh[.]zig|pi_[a-z_]+[.]zig|dyn[.]zig|core[.]zig|safegcd[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/confirm]='confirmation[.]zig|common[.]zig|hashrng[.]zig|group[.]zig|scalar[.]zig'
+    [threshold_ecdsa/reshare]='reshare_feldman[.]zig|protocol[.]zig|common[.]zig|keygen[.]zig|group[.]zig|scalar[.]zig'
     # ⛔ `fmt[.]zig` is DELIBERATELY ABSENT even though `bytesToHex`/`hexToBytes`
     # live there and ARE the subject of the hex rows. It is also in WITNESS, and
     # PATTERN is tested first against the WHOLE paragraph, so listing it would
@@ -864,6 +866,12 @@ declare -A PATTERN=(
     [matrix-backup/storage]='recovery_key[.]zig|secret_storage[.]zig|key_export[.]zig|backup[.]zig|util[.]zig|base58[.]zig|burn[.]zig'
     [matrix-backup/passphrase]='recovery_key[.]zig|secret_storage[.]zig|key_export[.]zig|backup[.]zig|util[.]zig|base58[.]zig|burn[.]zig'
     [matrix-backup/backup]='recovery_key[.]zig|secret_storage[.]zig|key_export[.]zig|backup[.]zig|util[.]zig|base58[.]zig|burn[.]zig'
+    [matrix-crypto/upload]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
+    [matrix-crypto/share]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
+    [matrix-crypto/receive]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
+    [matrix-crypto/room]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
+    [matrix-crypto/signing]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
+    [matrix-crypto/sas]='account[.]zig|cross_signing[.]zig|gossip[.]zig|identity[.]zig|json[.]zig|machine[.]zig|olm_channel[.]zig|outbox[.]zig|public[.]zig|record[.]zig|request[.]zig|room_event[.]zig|room_key[.]zig|share[.]zig|store[.]zig|todo[.]zig|txn[.]zig|users[.]zig|verification[.]zig|burn[.]zig'
     [olm/session]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
     [olm/account]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
     [olm/codec]='account[.]zig|session[.]zig|wire[.]zig|burn[.]zig|root[.]zig'
@@ -1327,6 +1335,12 @@ declare -A LABEL=(
     [matrix-backup/storage]='matrix-backup secret storage both ways (key+secret tainted)'
     [matrix-backup/passphrase]='matrix-backup unlock and export file (passphrase+sessions tainted)'
     [matrix-backup/backup]='matrix-backup room key backup both ways (private key+room key tainted)'
+    [matrix-crypto/upload]='matrix-crypto device and one-time keys signed for upload (account secrets tainted)'
+    [matrix-crypto/share]='matrix-crypto room key to a new member (account, Olm session, outbound room key tainted)'
+    [matrix-crypto/receive]='matrix-crypto room key received by a pre-key message (account secrets tainted)'
+    [matrix-crypto/room]='matrix-crypto room message both ways (outbound and inbound room key tainted)'
+    [matrix-crypto/signing]='matrix-crypto cross-signing keys made, used, exported, imported (account and cross-signing seeds tainted)'
+    [matrix-crypto/sas]='matrix-crypto verification by emoji, both sides (account, ephemeral and shared secrets tainted)'
     [olm/session]='olm 3DH + ratchet both ways, pre-key and normal messages (identity, one-time, ratchet secrets tainted)'
     [olm/account]='olm Account sign/verify, key generation, one-time key lookup/removal (secrets tainted)'
     [olm/codec]='olm Account/Session toBytes/fromBytes (every secret tainted)'

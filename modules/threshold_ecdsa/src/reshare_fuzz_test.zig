@@ -121,6 +121,12 @@ fn drawDelta(comptime S: type, src: *S, delta: *[image_len]u8) void {
     for (0..src.valueRangeAtMost(u8, 1, 3)) |_| span[src.index(span.len)] ^= src.value(u8) | 1;
 }
 
+/// The next choice below `n`, taken off a full-width draw.
+fn take(pick: *u64, n: usize) usize {
+    defer pick.* /= n;
+    return @intCast(pick.* % n);
+}
+
 fn harness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var world: World = undefined;
     try world.build(gpa);
@@ -128,7 +134,7 @@ fn harness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
 
     var delta: [image_len]u8 = undefined;
     drawDelta(S, src, &delta);
-    const j: u16 = @intCast(src.index(new_n));
+    const j: u16 = @intCast(src.value(u64) % new_n);
 
     // Apply the delta; note which dealers' USED bytes changed.
     var commitments = world.commitments;
@@ -178,16 +184,19 @@ fn harness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
 
     // First with another session's id in one or two slots: refused before anything is looked
     // at (whatever the damage), the stage kept, exactly those slots named; then again without.
-    if (src.index(4) == 0) {
+    // The choices come from one full-width draw: `Smith` answers a bounded draw with the
+    // range's minimum, so each `--fuzz` seed would take the same foreign dealing.
+    var pick = src.value(u64);
+    if (take(&pick, 4) == 0) {
         const other = feldman.sessionId("another run", &world.params);
         var foreign_dealings = dealings;
         var foreign_shares = shares;
         defer std.crypto.secureZero(u8, std.mem.asBytes(&foreign_shares));
         var slots: u64 = 0;
-        for (0..1 + src.index(2)) |_| {
-            const d = dealers[src.index(dealers.len)];
+        for (0..1 + take(&pick, 2)) |_| {
+            const d = dealers[take(&pick, dealers.len)];
             slots |= protocol.bit(d);
-            if (src.index(2) == 0) foreign_dealings[d].session = other else foreign_shares[d].session = other;
+            if (take(&pick, 2) == 0) foreign_dealings[d].session = other else foreign_shares[d].session = other;
         }
         if (rx.finish(&foreign_dealings, &foreign_shares, &got)) |_| {
             got.deinit();

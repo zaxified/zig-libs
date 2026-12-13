@@ -1216,3 +1216,125 @@ test "another port is another origin, and a clear-text hop from https is refused
     try testing.expectError(error.RedirectRefused, r.c.download(a, "mxc://example.org/a", .{}, &out.writer, 10, &r.refusal));
     try r.script.done();
 }
+
+test "logout: a login that lands between reading the epoch and the request is not logged out" {
+    // The gap has no hook of its own: the mutex's wake-up in `unlock` is the
+    // one call into `Io` there. A task holds the lock so that logout's first
+    // `lock` waits (state `contended`); its `unlock` then wakes, and that wake
+    // is where the other login comes in.
+    const Wake = struct {
+        var orig: *const fn (?*anyopaque, *const u32, u32) void = undefined;
+        var watched: ?*const u32 = null;
+        var wakes: u32 = 0;
+        var target: *Client = undefined;
+
+        fn wake(ud: ?*anyopaque, ptr: *const u32, n: u32) void {
+            orig(ud, ptr, n);
+            if (watched != ptr) return;
+            wakes += 1;
+            if (wakes == 2) target.restore(.{ .user_id = "@you:example.org", .device_id = "D", .access_token = "B1", .refresh_token = "S1" }) catch {};
+        }
+
+        fn logout(c: *Client, out: *?anyerror) void {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            var refusal: Refusal = undefined;
+            out.* = null;
+            c.logout(arena.allocator(), &refusal) catch |err| {
+                out.* = err;
+            };
+        }
+    };
+    var vt = testing.io.vtable.*;
+    Wake.orig = vt.futexWake;
+    vt.futexWake = Wake.wake;
+    const io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &vt };
+
+    var script: Script = .{ .steps = &.{} };
+    var c: Client = try .init(io, testing.allocator, "https://hs.example.org/base/", script.options());
+    defer c.deinit();
+    try c.restore(session);
+    Wake.target = &c;
+    Wake.wakes = 0;
+    Wake.watched = @ptrCast(&c.lock.state.raw);
+    defer Wake.watched = null;
+
+    var result: ?anyerror = error.NotRun;
+    c.lock.lockUncancelable(io);
+    var group: std.Io.Group = .init;
+    group.concurrent(io, Wake.logout, .{ &c, &result }) catch {
+        c.lock.unlock(io);
+        return error.SkipZigTest;
+    };
+    var waited: usize = 0;
+    while (c.lock.state.load(.acquire) != .contended and waited < 5000) : (waited += 1) try std.Io.sleep(io, .fromMilliseconds(1), .awake);
+    c.lock.unlock(io);
+    try group.await(io);
+    try testing.expectEqual(2, Wake.wakes);
+
+    // Nothing was sent as the new user, and the new session stays.
+    try testing.expectEqual(null, result);
+    try script.done();
+    const left = (try c.session()).?;
+    defer c.freeSession(left);
+    try testing.expectEqualStrings("B1", left.access_token);
+}
+
+test "a rate limit's wait is taken up to the limit, and only for a 429" {
+    const body = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"\",\"retry_after_ms\":1}";
+    const path = base ++ "account/whoami";
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var refusal: Refusal = undefined;
+    var req = try api.whoami(testing.allocator);
+    defer req.deinit(testing.allocator);
+
+    // A wait of exactly `max_retry_wait_ms` is waited out.
+    {
+        const steps = [_]Script.Step{
+            .{ .path = path, .token = "A1", .status = 429, .answer = body },
+            .{ .path = path, .token = "A1" },
+        };
+        var script: Script = .{ .steps = &steps };
+        var o = script.options();
+        o.max_retry_wait_ms = 1;
+        var c: Client = try .init(testing.io, testing.allocator, "https://hs.example.org/base/", o);
+        defer c.deinit();
+        try c.restore(session);
+        _ = try c.call(arena.allocator(), &req, &refusal);
+        try script.done();
+    }
+    // The same field on another status is not a rate limit: one request.
+    {
+        const steps = [_]Script.Step{.{ .path = path, .token = "A1", .status = 503, .answer = body }};
+        var script: Script = .{ .steps = &steps };
+        var c: Client = try .init(testing.io, testing.allocator, "https://hs.example.org/base/", script.options());
+        defer c.deinit();
+        try c.restore(session);
+        try testing.expectError(error.Refused, c.call(arena.allocator(), &req, &refusal));
+        try testing.expectEqual(503, refusal.status);
+        try script.done();
+    }
+}
+
+test "only a 200 is an answer" {
+    for ([_]u16{ 201, 204, 299 }) |status| {
+        const steps = [_]Script.Step{.{ .path = base ++ "account/whoami", .token = "A1", .status = status, .answer = "{\"user_id\":\"@me:example.org\"}" }};
+        var r: Rig = undefined;
+        try r.init(&steps, session);
+        defer r.deinit();
+        try testing.expectError(error.Refused, r.whoami());
+        try testing.expectEqual(status, r.refusal.status);
+        try r.script.done();
+    }
+}
+
+test "an answer that repeats a key is read with the last value" {
+    const steps = [_]Script.Step{.{ .method = .put, .path = base ++ "rooms/%21r%3Aexample.org/send/m.x/t", .token = "A1", .answer = "{\"event_id\":\"$a\",\"event_id\":\"$b\"}" }};
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    const id = try r.c.sendEvent(r.arena.allocator(), room_id, "m.x", "t", .{ .object = .empty }, &r.refusal);
+    try testing.expectEqualStrings("$b", id);
+    try r.script.done();
+}

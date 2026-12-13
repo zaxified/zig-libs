@@ -633,7 +633,11 @@ correctness leads on the card's `**Ahead:**` line. The figures are on the card's
 line (authoritative). What drives them: `FsStorage.initMmap` lends reads out of a mapping of the log
 (no syscall per get), a get is one read per record rather than three, the iterator's key snapshot is
 sorted with `std.sort.pdq` over an 8-byte prefix compare, and `put_sync` is fsync-bound (every durable
-put is a write plus an `fsync` on every side; the preallocation path is a Backlog item).
+put is a write plus an `fsync` on every side). Measured 2026-12-08 (shield, one pinned core, 3 invocations x 7 rounds,
+`bench-kv put_sync`, 100 fsynced puts, about 320 syncs/s): ours/rosedb 1.012-1.019, spread 1.8-3.1 % on both sides. With
+`Options.preallocate = 1 MiB` (§ Optional preallocation; 2026-12-11, ABAB, two invocations) the same 100 puts take about
+104 ms against rosedb's 314-321 ms (ours/rosedb 0.32-0.33; 0.995-0.999 without it). The card's row stays on the default
+options (preallocation off); the option is the documented way to the lead.
 
 ## What is deliberately not done
 
@@ -664,7 +668,7 @@ Boundaries no test reaches because they need an input too large to build:
 
 ## Backlog / deferred
 
-- **Speed: `put_sync` is fsync-bound.** Every durable put is write + `fsync` on both sides. **Measured 2026-12-08 (bench shield, one pinned core, ReleaseFast, on the repository's own ext4 NVMe filesystem, which the shield does not fence, other `hw` jobs running beside it; `bench-kv put_sync`, 3 invocations x 7 rounds, `BENCH_FIELD=0`):** `put_sync_100` ours 312.7 / 313.9 / 314.1 ms for 100 fsynced puts = about 320 syncs/s, rosedb (`Put` + `DB.Sync`) 308.0-309.0 ms, ours/rosedb 1.012-1.019; the run-to-run spread is 1.8-3.1 % on both sides. So the disk was quiet enough: a spread of 2-3 % against the lead below (2.6-3x) can show it. **Done 2026-12-11 (O12): `Options.preallocate`** (§ "Optional preallocation"). `bench-kv put_sync` with `BENCH_PREALLOC=1048576` (`BENCH_FIELD=0`, 5 rounds, two invocations each, ABAB on a loaded host): ours 103.0 / 104.1 ms for 100 fsynced puts (about 970 syncs/s), rosedb 321.4 / 314.3 ms, ours/rosedb 0.320 / 0.331; the same runs without it 0.999 / 0.995. The card's row stays on the default options (preallocation off), so the card is unchanged; the option is the documented way to the lead.
+None open.
 
 ## Roadmap
 

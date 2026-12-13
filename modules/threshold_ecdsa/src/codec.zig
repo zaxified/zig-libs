@@ -508,8 +508,7 @@ fn wipeSecret(comptime T: type, x: *T) void {
     std.crypto.secureZero(u8, std.mem.asBytes(x));
 }
 
-/// Stack burn of the secret entry points (one key share or aux info of locals).
-const stack_burn = 16 * 1024;
+const stack_burn = common.point_stack_burn;
 
 fn decodeAny(comptime T: type, allocator: Allocator, bytes: []const u8, out: *T) DecodeError!void {
     if (bytes.len < hdr or bytes.len > maxLen(T)) return error.InvalidEncoding;

@@ -442,8 +442,53 @@ fn mutantChecks(c: *Ctx, quick: bool) !void {
             }
         }
     }
+    try strictChecks(c, recs.items);
     if (zero_off == 0 or end_rule < 4) c.fail("the fixed divergence blocks were not classified ({d} offset-0, {d} end-rule)", .{ zero_off, end_rule });
     std.debug.print("mutants: {d} both accept (same bytes), {d} both refuse, {d} offset 0 (liblz4 zero-fills), {d} end-of-block rule (liblz4 refuses), {d} zero-capacity token\n", .{ agree_ok, agree_err, zero_off, end_rule, zero_cap });
+}
+
+/// The strict option against liblz4: every mutant block our plain decoder
+/// accepts goes to liblz4 again at an output capacity of exactly the decoded
+/// length (the only capacity at which the end-of-block rules mean the same
+/// thing to both). Strict must never accept what liblz4 refuses; the rest
+/// (liblz4 accepts, strict refuses) is counted, those are the sequences
+/// liblz4's short-match shortcut copies without its end check.
+fn strictChecks(c: *Ctx, recs: anytype) !void {
+    var batch: std.ArrayList(u8) = .empty;
+    defer batch.deinit(c.gpa);
+    const Item = struct { data: []const u8, len: usize };
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(c.gpa);
+    for (recs) |r| {
+        if (r.frame) continue;
+        const o = try c.gpa.alloc(u8, r.cap);
+        defer c.gpa.free(o);
+        const n = lz4.decompressBlock(r.data, o) catch continue;
+        // At capacity 0 liblz4 accepts only the byte 0x00 (counted above).
+        if (n == 0) continue;
+        try appendRecord(c, &batch, 0, n, r.data);
+        try items.append(c.gpa, .{ .data = r.data, .len = n });
+    }
+    const verdicts = try pyVerdicts(c, batch.items);
+    defer c.gpa.free(verdicts);
+    var lines = std.mem.splitScalar(u8, verdicts, '\n');
+    var both_ok: usize = 0;
+    var both_refuse: usize = 0;
+    var laxer: usize = 0;
+    for (items.items, 0..) |it, i| {
+        const line = lines.next() orelse return error.ReferenceFailed;
+        c.checks += 1;
+        const ref_ok = std.mem.startsWith(u8, line, "OK ");
+        const o = try c.gpa.alloc(u8, it.len);
+        defer c.gpa.free(o);
+        const strict_ok = if (lz4.decompressBlockWith(it.data, o, .{ .strict = true })) |_| true else |_| false;
+        if (strict_ok and !ref_ok) {
+            c.fail("strict {d}: strict accepts, liblz4 refuses at capacity {d}", .{ i, it.len });
+            try c.put("mutant.bin", it.data);
+        } else if (strict_ok) both_ok += 1 else if (ref_ok) laxer += 1 else both_refuse += 1;
+    }
+    std.debug.print("strict: {d} both accept, {d} both refuse, {d} liblz4 accepts what the rules refuse (short-match shortcut)\n", .{ both_ok, both_refuse, laxer });
+    if (both_refuse == 0) c.fail("strict: no mutant block was refused by both, the check saw nothing", .{});
 }
 
 /// The compressed blocks of a frame (as far as it parses), each judged by

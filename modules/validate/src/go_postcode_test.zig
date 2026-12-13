@@ -124,3 +124,39 @@ test "postcode: Pattern.matcher is postcode_iso3166_alpha2=<country>, with go's 
     try testing.expectEqualStrings("^\\d{5}([ \\-]\\d{4})?$", postcode.source("US").?);
     try testing.expect(postcode.source("ZZ") == null);
 }
+
+test "postcode: with no type gate a non-string field fails the rule, and the message names the sibling" {
+    const gpa = testing.allocator;
+    const open_rule = [_]validate.Rule{.{
+        .field = "code",
+        .cross = &.{.{ .op = .match_field, .other = "country", .match = postcode.matches }},
+    }};
+    // A number, an array and an object are no text to match.
+    for ([_][]const u8{
+        "{\"country\":\"US\",\"code\":12345}",
+        "{\"country\":\"US\",\"code\":[\"12345\"]}",
+        "{\"country\":\"US\",\"code\":{\"a\":\"12345\"}}",
+    }) |doc| {
+        var rep = try validate.validateJson(gpa, doc, &open_rule);
+        defer rep.deinit();
+        try testing.expect(!rep.ok());
+        try testing.expectEqualStrings("field_match", rep.find("code").?.code);
+    }
+    var ok = try validate.validateJson(gpa, "{\"country\":\"US\",\"code\":\"12345\"}", &open_rule);
+    defer ok.deinit();
+    try testing.expect(ok.ok());
+
+    var bad = try validate.validateJson(gpa, "{\"country\":\"US\",\"code\":\"1234\"}", &open_rule);
+    defer bad.deinit();
+    try testing.expectEqualStrings("Input should be valid for the value of `country`", bad.find("code").?.message);
+}
+
+test "postcode: countries() lists the table's codes once each, in order, and every one has a pattern" {
+    const list = postcode.countries();
+    try testing.expect(list.len > 100);
+    for (list, 0..) |cc, i| {
+        try testing.expectEqual(@as(usize, 2), cc.len);
+        if (i > 0) try testing.expect(std.mem.order(u8, list[i - 1], cc) == .lt);
+        try testing.expect(postcode.source(cc) != null);
+    }
+}

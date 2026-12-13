@@ -715,3 +715,118 @@ test "body_read_timeout_ms: over h2 a stall in the middle of a TLS record fails 
     try testing.expectEqualStrings("ok", body);
     try testing.expectEqual(@as(usize, 1), client.dialCount());
 }
+
+// ── the plain and streaming entry points, and the direct `stream` path (delta mutation 2026-12-13) ──
+
+const stall_script: ConnScript = .{ .reqs = &.{.{ .steps = &.{.{ .bytes = cl10_head ++ "abc" }} }}, .hold = true };
+
+test "body_read_timeout_ms: requestPlain takes the client's limit and the request's own" {
+    // The client's.
+    {
+        var fx: Fixture = undefined;
+        try fx.init(&.{stall_script});
+        defer fx.deinit();
+        var client = Client.init(fx.io, testing.allocator, .{ .body_read_timeout_ms = 250 });
+        defer client.deinit();
+        var ub: [64]u8 = undefined;
+        var res = try client.requestPlain(.get, try fx.url(&ub), .{});
+        defer res.deinit();
+        try expectStalled(&fx, &res, 250);
+    }
+    // The request's, over a client with none; and 0 over a client's limit.
+    {
+        var fx: Fixture = undefined;
+        try fx.init(&.{stall_script});
+        defer fx.deinit();
+        var client = Client.init(fx.io, testing.allocator, .{});
+        defer client.deinit();
+        var ub: [64]u8 = undefined;
+        var res = try client.requestPlain(.get, try fx.url(&ub), .{ .body_read_timeout_ms = 250 });
+        defer res.deinit();
+        try expectStalled(&fx, &res, 250);
+    }
+    {
+        var fx: Fixture = undefined;
+        try fx.init(&.{.{ .reqs = &.{.{ .steps = &.{
+            .{ .bytes = cl10_head ++ "abc" },
+            .{ .bytes = "defghij", .delay_ms = 600 },
+        } }} }});
+        defer fx.deinit();
+        var client = Client.init(fx.io, testing.allocator, .{ .body_read_timeout_ms = 250 });
+        defer client.deinit();
+        var ub: [64]u8 = undefined;
+        var res = try client.requestPlain(.get, try fx.url(&ub), .{ .body_read_timeout_ms = 0 });
+        defer res.deinit();
+        const body = try res.readAllAlloc(testing.allocator, 64);
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("abcdefghij", body);
+    }
+}
+
+fn streamingStall(plain: bool, client_ms: u32, request_ms: ?u32) !void {
+    var fx: Fixture = undefined;
+    try fx.init(&.{stall_script});
+    defer fx.deinit();
+    var client = Client.init(fx.io, testing.allocator, .{ .body_read_timeout_ms = client_ms });
+    defer client.deinit();
+    var ub: [64]u8 = undefined;
+    const u = try fx.url(&ub);
+    const opts: Client.RequestOptions = .{ .body_read_timeout_ms = request_ms };
+    var up = if (plain) try client.requestStreamingPlain(.post, u, opts, 3) else try client.requestStreaming(.post, u, opts, 3);
+    try up.writer().writeAll("xyz");
+    var res = try up.finish();
+    defer res.deinit();
+    try expectStalled(&fx, &res, 250);
+}
+
+test "body_read_timeout_ms: the response to a streamed upload is timed too, by the client's limit or the request's" {
+    for ([_]bool{ false, true }) |plain| {
+        try streamingStall(plain, 250, null);
+        try streamingStall(plain, 0, 250);
+        // The request's 250 wins over a client limit far above the test.
+        try streamingStall(plain, 60_000, 250);
+    }
+}
+
+test "body_read_timeout_ms: a body read straight into a big writer stops at the body's end and keeps every byte" {
+    // 40 000 bytes, then 5 that do not belong to the body, in ONE write. The writer is larger
+    // than the connection's buffer and the body is longer than it, so the body goes through the
+    // socket reader's `stream` (the timed one) with a limit of what is left of the body: a
+    // `stream` that read all it could would take the 5 bytes too.
+    const head = "HTTP/1.1 200 OK\r\nContent-Length: 40000\r\n\r\n";
+    var payload: [40_005]u8 = undefined;
+    for (payload[0..40_000], 0..) |*b, i| b.* = @intCast('a' + i % 26);
+    @memcpy(payload[40_000..], "EXTRA");
+    const steps = [_]Step{
+        .{ .bytes = head },
+        .{ .bytes = &payload, .delay_ms = 150 },
+    };
+    var fx: Fixture = undefined;
+    try fx.init(&.{.{ .reqs = &.{.{ .steps = &steps }} }});
+    defer fx.deinit();
+    var client = Client.init(fx.io, testing.allocator, .{ .body_read_timeout_ms = 5000 });
+    defer client.deinit();
+    var ub: [64]u8 = undefined;
+    var res = try client.request(.get, try fx.url(&ub), .{});
+    defer res.deinit();
+    var big: [64 * 1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&big);
+    const n = try res.reader().streamRemaining(&w);
+    try testing.expectEqual(@as(usize, 40_000), n);
+    // What the writer holds, not what happens to lie in its buffer: the bytes must have been committed.
+    try testing.expectEqualSlices(u8, payload[0..40_000], w.buffered());
+}
+
+test "body_read_timeout_ms: an until-close body that ends with the close is whole, under a limit" {
+    var fx: Fixture = undefined;
+    try fx.init(&.{.{ .reqs = &.{.{ .steps = &.{.{ .bytes = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nabc" }} }} }});
+    defer fx.deinit();
+    var client = Client.init(fx.io, testing.allocator, .{ .body_read_timeout_ms = 5000 });
+    defer client.deinit();
+    var ub: [64]u8 = undefined;
+    var res = try client.request(.get, try fx.url(&ub), .{});
+    defer res.deinit();
+    const body = try res.readAllAlloc(testing.allocator, 64);
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("abc", body);
+}

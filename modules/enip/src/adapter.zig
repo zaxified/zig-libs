@@ -368,6 +368,7 @@ pub const Adapter = struct {
         var status: encap.Status = .success;
         var handle_out: u32 = msg.session_handle;
         var data: []const u8 = &.{};
+        var keep_data = false;
 
         switch (msg.command) {
             .nop => return null,
@@ -378,8 +379,15 @@ pub const Adapter = struct {
             },
             .register_session => {
                 if (encap.RegisterSessionData.decode(msg.data)) |rs| {
-                    if (rs.version != encap.protocol_version) {
+                    if (rs.version != encap.protocol_version or rs.options_flags != 0) {
+                        // Refused with the revision this end speaks in the
+                        // reply, so the originator knows what to retry with
+                        // (OpENer 2.3 does the same, and refuses non-zero
+                        // option flags the same way).
                         status = .unsupported_protocol_revision;
+                        keep_data = true;
+                        data = encap.RegisterSessionData.encode(.{}, &scratch) catch
+                            return error.BufferTooSmall;
                     } else {
                         // Any non-zero handle works; a real device makes it
                         // unguessable, which is the only "authentication" this
@@ -432,7 +440,7 @@ pub const Adapter = struct {
             },
             else => status = .invalid_command,
         }
-        if (!status.isSuccess()) data = &.{};
+        if (!status.isSuccess() and !keep_data) data = &.{};
 
         return encap.encode(.{
             .command = msg.command,
@@ -517,7 +525,12 @@ pub const Adapter = struct {
         if (depth > max_nesting) return errorReply(0x00, .resource_unavailable, out);
         const req = cip.Request.decode(request) catch
             return errorReply(0x00, .message_format_error, out);
-        const class = req.classCode() catch null;
+        // A path with a segment this node cannot parse is a path segment
+        // error (0x04), not an object that does not exist (0x05): the two say
+        // different things to a scanner (measured against OpENer 2.3, which
+        // answers 0x04 for a segment type that does not exist).
+        const class = req.classCode() catch
+            return errorReply(req.service, .path_segment_error, out);
 
         // Service codes collide across classes, so the class in the path is
         // consulted *before* the code is interpreted.
@@ -548,6 +561,18 @@ pub const Adapter = struct {
             },
             @backingInt(cip.Service.reset) => {
                 if (!self.cfg.allow_reset) return errorReply(req.service, .privilege_violation, out);
+                // Reset is the Identity object's service (OpENer 2.3 answers
+                // 0x08 on Assembly); anywhere else it is not one the class has.
+                // Its one parameter, the type (0 power cycle, 1 factory
+                // defaults, 2 factory defaults but keep the communication
+                // settings), is optional and defaults to 0 (OpENer 2.3
+                // answers a Reset without one with success); a type that does
+                // not exist is refused before the application is told (0x20).
+                if (class == null or class.? != @backingInt(cip.ClassCode.identity)) {
+                    return errorReply(req.service, .service_not_supported, out);
+                }
+                if (req.data.len > 1) return errorReply(req.service, .too_much_data, out);
+                if (req.data.len == 1 and req.data[0] > 2) return errorReply(req.service, .invalid_parameter, out);
                 if (out.len < 4) return error.BufferTooSmall;
                 self.reset_requested = true;
                 return (cip.Reply{
@@ -706,8 +731,57 @@ pub const Adapter = struct {
                     .data = encoded,
                 }).encode(out) catch error.BufferTooSmall;
             },
+            // The object has no instance attributes served here, but it is an
+            // object that exists: its class attributes are readable and an
+            // instance attribute is "not supported" (0x14), not a service the
+            // object does not know.
+            @backingInt(cip.Service.get_attribute_single) => {
+                const instance = epath.findLogical(req.path, .instance) catch null;
+                if (instance != null and instance.? == 0) return self.classAttributeReply(req, connmgr.class_code, out);
+                if (instance == null or instance.? != 1) return errorReply(req.service, .path_destination_unknown, out);
+                return errorReply(req.service, .attribute_not_supported, out);
+            },
             else => return errorReply(req.service, .service_not_supported, out),
         }
+    }
+
+    /// The class object (instance 0) of a standard class this adapter serves,
+    /// or `null`. The revisions are the ones OpENer 2.3 reports (measured:
+    /// Identity, Message Router and Connection Manager 1, TCP/IP Interface and
+    /// Ethernet Link 4); the highest instance attribute is what this adapter
+    /// serves of the class.
+    fn classObject(self: *const Adapter, class: u32) ?stdobj.ClassObject {
+        const C = cip.ClassCode;
+        return switch (class) {
+            @backingInt(C.identity) => .{ .revision = 1, .max_instance = 1, .instances = 1, .max_instance_attribute = 8 },
+            @backingInt(C.message_router) => .{ .revision = 1, .max_instance = 1, .instances = 1, .max_instance_attribute = 3 },
+            connmgr.class_code => .{ .revision = 1, .max_instance = 1, .instances = 1, .max_instance_attribute = 0 },
+            @backingInt(C.tcp_ip_interface) => if (self.cfg.tcpip != null)
+                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = 6 }
+            else
+                null,
+            @backingInt(C.ethernet_link) => if (self.cfg.ethernet_link != null)
+                .{ .revision = 4, .max_instance = 1, .instances = 1, .max_instance_attribute = 3 }
+            else
+                null,
+            else => null,
+        };
+    }
+
+    /// `Get_Attribute_Single` on a class object (instance 0).
+    fn classAttributeReply(self: *Adapter, req: cip.Request, class: u32, out: []u8) Error![]const u8 {
+        const co = self.classObject(class) orelse return errorReply(req.service, .path_destination_unknown, out);
+        const attr = (epath.findLogical(req.path, .attribute) catch null) orelse
+            return errorReply(req.service, .path_segment_error, out);
+        var cb: [2]u8 = undefined;
+        const n = if (attr > std.math.maxInt(u16)) null else stdobj.classAttribute(co, @intCast(attr), &cb);
+        if (n == null) return errorReply(req.service, .attribute_not_supported, out);
+        return (cip.Reply{
+            .service = req.service,
+            .general_status = .success,
+            .additional_status = &.{},
+            .data = cb[0..n.?],
+        }).encode(out) catch error.BufferTooSmall;
     }
 
     // ── implicit (Class 0/1) I/O ───────────────────────────────────────────
@@ -1051,8 +1125,23 @@ pub const Adapter = struct {
         {
             return errorReply(req.service, .service_not_supported, out);
         }
+        // Objects that exist but have no Get_Attributes_All: the service is
+        // what is not supported (0x08), not the object (0x05).
+        if (class != null and (class.? == @backingInt(cip.ClassCode.message_router) or
+            (class.? == @backingInt(cip.ClassCode.port) and self.cfg.port != null)))
+        {
+            const instance = epath.findLogical(req.path, .instance) catch null;
+            return errorReply(req.service, if (instance != null and instance.? <= 1) .service_not_supported else .path_destination_unknown, out);
+        }
         if (class == null or class.? != @backingInt(cip.ClassCode.identity)) {
             return errorReply(req.service, .path_destination_unknown, out);
+        }
+        {
+            // Instance 0 is the class object, which has no such service here;
+            // anything but instance 1 does not exist.
+            const instance = epath.findLogical(req.path, .instance) catch null;
+            if (instance != null and instance.? == 0) return errorReply(req.service, .service_not_supported, out);
+            if (instance == null or instance.? != 1) return errorReply(req.service, .path_destination_unknown, out);
         }
         self.identity_requests += 1;
         if (self.cfg.product_name.len > 200) return error.BufferTooSmall;
@@ -1082,6 +1171,12 @@ pub const Adapter = struct {
         class: ?u32,
         out: []u8,
     ) Error![]const u8 {
+        if (class) |c| {
+            const instance = epath.findLogical(req.path, .instance) catch null;
+            if (self.classObject(c) != null and instance != null and instance.? == 0) {
+                return self.classAttributeReply(req, c, out);
+            }
+        }
         if (class != null and class.? == @backingInt(cip.ClassCode.tcp_ip_interface)) {
             return self.tcpipGet(req, (epath.findLogical(req.path, .attribute) catch null), out);
         }
@@ -1101,6 +1196,10 @@ pub const Adapter = struct {
         }
         if (class == null or class.? != @backingInt(cip.ClassCode.identity)) {
             return errorReply(req.service, .path_destination_unknown, out);
+        }
+        {
+            const instance = epath.findLogical(req.path, .instance) catch null;
+            if (instance == null or instance.? != 1) return errorReply(req.service, .path_destination_unknown, out);
         }
         const attr = (epath.findLogical(req.path, .attribute) catch null) orelse
             return errorReply(req.service, .path_segment_error, out);
@@ -1158,7 +1257,12 @@ pub const Adapter = struct {
     fn tcpipGet(self: *Adapter, req: cip.Request, attr: ?u32, out: []u8) Error![]const u8 {
         const cfg = self.cfg.tcpip orelse
             return errorReply(req.service, .path_destination_unknown, out);
-        const instance = (epath.findLogical(req.path, .instance) catch null) orelse 0;
+        const instance = (epath.findLogical(req.path, .instance) catch null) orelse 99;
+        // The class object has no Get_Attributes_All here (its attributes are
+        // read singly).
+        if (instance == 0 and req.service == @backingInt(cip.Service.get_attributes_all)) {
+            return errorReply(req.service, .service_not_supported, out);
+        }
         if (instance != 1) return errorReply(req.service, .path_destination_unknown, out);
         var body: [256]u8 = undefined;
         const n: usize = blk: {
@@ -1184,7 +1288,10 @@ pub const Adapter = struct {
     fn ethLinkGet(self: *Adapter, req: cip.Request, attr: ?u32, out: []u8) Error![]const u8 {
         const cfg = self.cfg.ethernet_link orelse
             return errorReply(req.service, .path_destination_unknown, out);
-        const instance = (epath.findLogical(req.path, .instance) catch null) orelse 0;
+        const instance = (epath.findLogical(req.path, .instance) catch null) orelse 99;
+        if (instance == 0 and req.service == @backingInt(cip.Service.get_attributes_all)) {
+            return errorReply(req.service, .service_not_supported, out);
+        }
         if (instance != 1) return errorReply(req.service, .path_destination_unknown, out);
         var body: [16]u8 = undefined;
         const n: usize = blk: {
@@ -1333,7 +1440,9 @@ pub const Adapter = struct {
     fn tcpipSet(self: *Adapter, req: cip.Request, out: []u8) Error![]const u8 {
         const cfg = self.cfg.tcpip orelse
             return errorReply(req.service, .path_destination_unknown, out);
-        const instance = (epath.findLogical(req.path, .instance) catch null) orelse 0;
+        const instance = (epath.findLogical(req.path, .instance) catch null) orelse 99;
+        // The class object has no Set_Attribute_Single (as the Assembly's).
+        if (instance == 0) return errorReply(req.service, .service_not_supported, out);
         if (instance != 1) return errorReply(req.service, .path_destination_unknown, out);
         const attr = (epath.findLogical(req.path, .attribute) catch null) orelse
             return errorReply(req.service, .path_segment_error, out);

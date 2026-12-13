@@ -177,6 +177,8 @@ pub const StatfsError = error{
     NameTooLong,
     TooManySymlinks,
     IoError,
+    /// `fstatfs` only: the descriptor is not open (`EBADF`).
+    BadFileDescriptor,
     Unexpected,
     /// `path` contains an embedded NUL byte. POSIX paths cannot represent
     /// one: the syscall below takes a NUL-terminated C string, so a NUL
@@ -576,6 +578,7 @@ fn mapErrno(err: std.os.linux.E) StatfsError {
         .NAMETOOLONG => error.NameTooLong,
         .LOOP => error.TooManySymlinks,
         .IO => error.IoError,
+        .BADF => error.BadFileDescriptor,
         else => error.Unexpected,
     };
 }
@@ -594,42 +597,58 @@ pub fn query(path: []const u8) StatfsError!Usage {
     // rather than erroring — see `StatfsError.InvalidPath`'s doc comment.
     if (std.mem.findScalar(u8, path, 0) != null) return error.InvalidPath;
     const path_z = std.posix.toPosixPath(path) catch return error.NameTooLong;
+    return run(.{ .path = &path_z });
+}
+
+/// `fstatfs(2)` on an open file descriptor: the same `Usage` and the same
+/// errors as `query`, for a file or directory the caller already holds (so no
+/// path lookup, no race between resolving a name and asking about it). Any
+/// descriptor the kernel accepts works; a descriptor opened `O_PATH` is
+/// answered too. A descriptor that is not open is `error.BadFileDescriptor`.
+pub fn fstatfs(fd: std.posix.fd_t) StatfsError!Usage {
+    return run(.{ .fd = fd });
+}
+
+const Target = union(enum) {
+    path: [*:0]const u8,
+    fd: std.posix.fd_t,
+};
+
+/// One kernel call for either target kind: the same buffer, the same result
+/// mapping, only the syscall number (and the leading argument) differs.
+fn run(target: Target) StatfsError!Usage {
+    const arg0: usize = switch (target) {
+        .path => |p| @intFromPtr(p),
+        .fd => |fd| @as(usize, @bitCast(@as(isize, fd))),
+    };
     switch (family) {
-        .native64 => {
-            var raw: Native64 = std.mem.zeroes(Native64);
-            const rc = linux.syscall2(.statfs, @intFromPtr(&path_z), @intFromPtr(&raw));
+        inline .native64, .mips64, .s390x => |f| {
+            const T = switch (f) {
+                .native64 => Native64,
+                .mips64 => MipsNative64,
+                else => S390x,
+            };
+            var raw: T = std.mem.zeroes(T);
+            const rc = switch (target) {
+                .path => linux.syscall2(.statfs, arg0, @intFromPtr(&raw)),
+                .fd => linux.syscall2(.fstatfs, arg0, @intFromPtr(&raw)),
+            };
             if (linux.errno(rc) != .SUCCESS) return mapErrno(linux.errno(rc));
-            return toUsage(Native64, raw);
+            return toUsage(T, raw);
         },
-        .mips64 => {
-            var raw: MipsNative64 = std.mem.zeroes(MipsNative64);
-            const rc = linux.syscall2(.statfs, @intFromPtr(&path_z), @intFromPtr(&raw));
+        inline .mips32, .packed32, .natural32 => |f| {
+            const T = switch (f) {
+                .mips32 => MipsStatfs64,
+                .packed32 => PackedGeneric32,
+                else => NaturalGeneric32,
+            };
+            var raw: T = std.mem.zeroes(T);
+            const rc = switch (target) {
+                .path => linux.syscall3(.statfs64, arg0, @sizeOf(T), @intFromPtr(&raw)),
+                .fd => linux.syscall3(.fstatfs64, arg0, @sizeOf(T), @intFromPtr(&raw)),
+            };
             if (linux.errno(rc) != .SUCCESS) return mapErrno(linux.errno(rc));
-            return toUsage(MipsNative64, raw);
-        },
-        .s390x => {
-            var raw: S390x = std.mem.zeroes(S390x);
-            const rc = linux.syscall2(.statfs, @intFromPtr(&path_z), @intFromPtr(&raw));
-            if (linux.errno(rc) != .SUCCESS) return mapErrno(linux.errno(rc));
-            return toUsage(S390x, raw);
-        },
-        .mips32 => {
-            var raw: MipsStatfs64 = std.mem.zeroes(MipsStatfs64);
-            const rc = linux.syscall3(.statfs64, @intFromPtr(&path_z), @sizeOf(MipsStatfs64), @intFromPtr(&raw));
-            if (linux.errno(rc) != .SUCCESS) return mapErrno(linux.errno(rc));
-            return toUsage(MipsStatfs64, raw);
-        },
-        .packed32 => {
-            var raw: PackedGeneric32 = std.mem.zeroes(PackedGeneric32);
-            const rc = linux.syscall3(.statfs64, @intFromPtr(&path_z), @sizeOf(PackedGeneric32), @intFromPtr(&raw));
-            if (linux.errno(rc) != .SUCCESS) return mapErrno(linux.errno(rc));
-            return toUsage(PackedGeneric32, raw);
-        },
-        .natural32 => {
-            var raw: NaturalGeneric32 = std.mem.zeroes(NaturalGeneric32);
-            const rc = linux.syscall3(.statfs64, @intFromPtr(&path_z), @sizeOf(NaturalGeneric32), @intFromPtr(&raw));
-            if (linux.errno(rc) != .SUCCESS) return mapErrno(linux.errno(rc));
-            return toUsage(NaturalGeneric32, raw);
+            return toUsage(T, raw);
         },
     }
 }
@@ -653,6 +672,57 @@ test "query: root filesystem gives internally consistent numbers" {
     // name_max is meaningless as an absolute bound across filesystems, but
     // every real one reports a positive value.
     try testing.expect(u.name_max > 0);
+}
+
+fn openDir(path: [*:0]const u8) !std.posix.fd_t {
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.SkipZigTest;
+    return @intCast(@as(isize, @bitCast(rc)));
+}
+
+test "fstatfs: a directory fd answers exactly what query answers for the same path" {
+    // procfs and sysfs have constant counters (blocks and inodes are 0), so a
+    // field-by-field equality cannot flake on a free-space change between the
+    // two calls, which a disk-backed directory could.
+    inline for (.{ "/proc", "/sys" }) |dir| {
+        const fd = try openDir(dir);
+        defer _ = linux.close(fd);
+        const by_fd = try fstatfs(fd);
+        const by_path = try query(dir);
+        try testing.expectEqualDeep(by_path, by_fd);
+    }
+}
+
+test "fstatfs: /proc reports the procfs magic from statfs(2)" {
+    // PROC_SUPER_MAGIC 0x9fa0, from the statfs(2) filesystem-type table, not
+    // from anything this module computes.
+    const fd = try openDir("/proc");
+    defer _ = linux.close(fd);
+    const u = try fstatfs(fd);
+    try testing.expectEqual(@as(u64, 0x9fa0), u.fs_type_magic);
+}
+
+test "fstatfs: a disk-backed directory fd and query agree on the stable fields" {
+    const fd = try openDir("/");
+    defer _ = linux.close(fd);
+    const a = try fstatfs(fd);
+    const b = try query("/");
+    try testing.expectEqual(b.fs_type_magic, a.fs_type_magic);
+    try testing.expectEqual(b.block_size, a.block_size);
+    try testing.expectEqual(b.fragment_size, a.fragment_size);
+    try testing.expectEqual(b.name_max, a.name_max);
+    try testing.expectEqual(b.flags, a.flags);
+    try testing.expectEqual(b.blocks_total, a.blocks_total);
+    try testing.expect(a.blocks_available <= a.blocks_free);
+    try testing.expect(a.blocks_free <= a.blocks_total);
+}
+
+test "fstatfs: a descriptor that is not open is BadFileDescriptor" {
+    try testing.expectError(error.BadFileDescriptor, fstatfs(-1));
+    // A descriptor that was open and is closed again, not just an absurd number.
+    const fd = try openDir("/proc");
+    _ = linux.close(fd);
+    try testing.expectError(error.BadFileDescriptor, fstatfs(fd));
 }
 
 test "query: missing path returns FileNotFound, not a garbage Usage" {

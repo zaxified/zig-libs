@@ -250,7 +250,7 @@ ciphertext with `EncryptAndHash`, both sides `MixKey` the KEM output), and the `
 - **X448 by default (Curve448 DH)** — std has none; the `ed448` sibling's X448 plugs in through `noise_name` as an
   adapter type in the caller, so `noise` takes no dependency on it.
 - **The `fallback` modifier** (Noise Pipes, §10.2 — a role switch mid-session): the reference, snow v0.10.0, omits it
-  (as do flynn/noise and WireGuard), and no consumer asks; refused as `UnsupportedModifier`.
+  (as do flynn/noise and WireGuard); refused as `UnsupportedModifier`.
 
 ## Backlog / deferred
 

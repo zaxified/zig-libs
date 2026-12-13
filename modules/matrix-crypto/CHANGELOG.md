@@ -1,0 +1,60 @@
+# `matrix-crypto` — changelog
+
+Newest first. See the root [`CHANGELOG.md`](../../CHANGELOG.md) for which
+release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
+
+## Unreleased
+
+- **2026-12-13** — A store whose generation is 2^47 or more is `error.CorruptStore` in
+  `open`; the next request made the program panic. Two fuzz harnesses, which found it
+  (and the memory error in matrix-json's `decodeBase64`). `Store`'s parameter `key` is
+  `name`.
+- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** constant-time evidence for the
+  verification by emoji, with its ephemeral and shared secrets tainted.
+- **2026-12-13** — Verification of devices and users by emoji or numbers over to-device
+  messages: `requestVerification`, `acceptVerification`, `startSas`, `confirmSas`,
+  `cancelVerification`, `verification`, `verifications`, and `ToDevice.verification`. It
+  goes on after a restart, and keys that change meanwhile are not verified. `m.key.verification.*`
+  events are no longer `ToDevice.plaintext` or `.decrypted`.
+- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `prepareRoom` says which users are its
+  `members`: not the invited ones when the history visibility is `joined`. More on what
+  `Decrypted` and `Device.verified` do not say.
+- **2026-12-13** — What `setLocalTrust` decided holds also when the server leaves the device
+  out of an answer and lists it again.
+- **2026-12-13** — Olm sessions belong to a device (user and both keys), not to a curve25519
+  key: a room member who listed the key of another user's device took over the writing to it,
+  and could push its sessions out. Of the one-time keys a server offers for a device at
+  most three are verified. The keys of the store changed their form.
+- **2026-12-13** — `requestRoomKey`, `requestMissingSecrets`, `secret`, `setSecret`: room
+  keys and secrets between the user's devices; those of others are answered
+  (`ToDevice.request`, `.secret`, two more `ToDevice.Reason`). A message opened with a key
+  that names no sender cannot be shown twice under two senders.
+- **2026-12-13** — New cross-signing keys that the server may already have are not replaced by
+  others: a second `bootstrapCrossSigning(.reset)` offers the same ones, and refused ones go
+  when the server shows that it does not have them. `forgetMasterKey` is
+  `error.KeysWaiting` while some wait.
+- **2026-12-13** — `bootstrapCrossSigning` draws the keys with `std.Io.randomSecure` and
+  fails with `error.EntropyUnavailable` or `error.Canceled` instead of making weak ones.
+- **2026-12-13** — Cross-signing keys of our own user: `bootstrapCrossSigning`,
+  `importCrossSigning`, `exportCrossSigning`, `crossSigningStatus`, `forgetMasterKey`,
+  `verifyUser`, `verifyDevice`. `outgoing` has two more kinds of request,
+  `signing_keys_upload` and `signatures_upload`.
+- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** constant-time measurement (ctgrind) of the
+  account, Olm and room keys; signatures and encrypted messages are marked public for it.
+- **2026-12-13** — A room whose message limit was raised goes on with the session it has;
+  the settings of the last `prepareRoom` decide, not those the session was made with.
+- **2026-12-12** — `prepareRoom`, `encrypt`, `discardRoomKey`: the room's key goes
+  to the members' devices, is replaced when it has to be, and nobody is left out
+  without a word (`Prepared.left_out`, `Prepared.blocked`).
+- **2026-12-12** — `decrypt` for room events, room keys from `m.room_key`
+  (`ToDevice.room_key`), `withheld`. The keys of the store changed their form.
+- **2026-12-12** — Olm: `receiveSync` returns `SyncResult` with every to-device
+  event decrypted and checked; `sendToDevice`, `/keys/claim`, new sessions in
+  place of broken ones. `failed` takes the reason and no time.
+- **2026-12-12** — `trackUsers`, `/keys/query`, `device`, `devices`,
+  `identity`, `setLocalTrust`, `pin`, `withdrawVerification`: whose devices are
+  known and how far they are trusted. `completed` returns `Completed`: what
+  changed and which keys were refused.
+- **2026-12-12** — New module, first part: the store interface with an
+  in-memory store, the device account, and the upload of device, one-time and
+  fallback keys. Checked against matrix-sdk-crypto 0.20.

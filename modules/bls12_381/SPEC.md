@@ -240,8 +240,7 @@ design" below.
   241 µs (0.60×).
 - **`expand_message_xof` (SHAKE-256)**: RFC 9380 §5.3.2, for the
   `BLS12381G1_XOF:SHAKE-256_SSWU_RO_` suite of draft-irtf-cfrg-bbs-signatures
-  Appendix A.1 (`hashToCurveG1PartsWith(.xof_shake256, ..)`; G2 has no XOF
-  variant — no consumer). K.6-anchored; the G1 suite itself is anchored by
+  Appendix A.1 (`hashToCurveG1PartsWith(.xof_shake256, ..)`; G2 has no XOF variant, the draft defines none). K.6-anchored; the G1 suite itself is anchored by
   `bbs`'s draft-12 SHAKE-256 generators. A DST over 255 bytes is reduced per
   §5.3.3 (`SHAKE256("H2C-OVERSIZE-DST-" || DST, 32)`, `k = 128`). The engine is
   generic over the XOF and also pinned to K.4/K.5 (SHAKE128, K.5 with a 256-byte DST).
@@ -923,7 +922,7 @@ supranational/blst as a black box and emits `src/blst_vectors.zig`).
 - **Ceremony generation or security.** The module consumes a published trusted setup; it has no role in
   generating it and makes no claim about the ceremony's toxic waste.
 - **Other hash-to-curve suites.** The two `_XMD:SHA-256_SSWU_RO_`/`_NU_` pairs and the `G1` SHAKE-256
-  suite (BBS) are implemented; no `G2` XOF variant (no consumer).
+  suite (BBS) are implemented; no `G2` XOF variant (the BBS draft defines none).
 - **Constant-time pairing, hash-to-curve, KZG.** They operate on public data; see the threat model.
 - **Hash-to-curve add-before-isogeny** (RFC 9380 §6.6.3's note: add `Q0 + Q1` on `E1'`/`E2'`, map
   once). With the inversion-free isogeny maps the saved evaluation is one polynomial set — ~13
@@ -935,8 +934,7 @@ supranational/blst as a black box and emits `src/blst_vectors.zig`).
   commitment (0.26 %; A/B 1.001×, in-process), below the run-to-run spread, and caching it beside
   the natural-order `g1_lagrange` would add 4096 points (~400 KiB) to every setup.
 - **Variable-time public-scalar `scalarMul`, a secret-exponent `Fp2.pow` ladder, a cheaper
-  `pairingCheck` not-equal-to-one test** as public API: no consumer asks for them, and blst (the
-  reference) exposes none of the three (its `blst_p1_mult`/`blst_p2_mult` are the constant-time
+  `pairingCheck` not-equal-to-one test** as public API: blst (the reference) exposes none of the three (its `blst_p1_mult`/`blst_p2_mult` are the constant-time
   multiply; variable-time paths are internal). The speed side of the last item is under *Backlog*.
 
 ## Backlog / deferred

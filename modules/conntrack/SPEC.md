@@ -312,7 +312,7 @@ conntrack-tools adds. The delete path is additionally proven end-to-end by the l
 - **`CTA_SECCTX`** — an SELinux context string of unbounded length, absent on OpenWRT-class kernels.
 - **`CTA_HELP_INFO`** — opaque helper state.
 - **`CTA_FILTER`** (the nested attribute that trims which attributes a dump or event carries) — it only shrinks the reply, the client already skips what it does not need, and kernels differ in what it accepts.
-- **`CTA_LABELS_MASK` and update-with-labels (the write side of connlabels)** — a mask protocol that only `conntrack --label` users need, no consumer, and a wrong mask rewrites other tenants' bits; labels are read, not written.
+- **`CTA_LABELS_MASK` and update-with-labels (the write side of connlabels)** — a mask protocol that only `conntrack --label` users need, and a wrong mask rewrites other tenants' bits; labels are read, not written.
 - **Filtered flush / `conntrack -D` with filters** — kernels that predate the attribute ignore the filter and *flush the whole table* (ti-mo's own source comment), the one failure the separate `flush` name exists to prevent; a caller dumps with a filter and deletes by tuple and id.
 - **`NETLINK_NO_ENOBUFS`** — it would make the kernel stop reporting lost events, against the module's rule that a lost event is `error.Overrun`.
 - **`nfnetlink_cttimeout`, `nfnetlink_cthelper`, `nfnetlink_acct`** — different subsystems; out of scope for this module.

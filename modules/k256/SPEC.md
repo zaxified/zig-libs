@@ -504,7 +504,7 @@ the integers from the lattice basis) with zero-run wNAF; sign rides the fixed-ba
   1.02×): what is left is the limb multiply's instruction count (field mul latency ~80 cycles:
   product rows ~27, reduction ~25, store/load), a still wider G table (libsecp's 15; 12 costs
   128 KiB and +5 s comptime, each step ×4) and recovery's `lift_x` square root. A double-base with two
-  arbitrary points still runs the RCB `glvCombine` (no consumer on a hot path). Each change that
+  arbitrary points still runs the RCB `glvCombine` (neither ECDSA/BIP340 verify nor recovery uses it). Each change that
   touches a constant-time path needs ctgrind re-measured.
 - **Secret-path `mul` speed** (O4, 2026-12-10: GLV halved the doublings, ECDH 1.87× → 1.26×
   libsecp256k1): libsecp's `ecmult_const` keeps the per-call odd multiples at one common Z (affine

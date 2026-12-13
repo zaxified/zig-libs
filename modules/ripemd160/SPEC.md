@@ -137,15 +137,12 @@ session:
 - `(a + x + k) + f` re-association to shorten the chain after `f`: within noise.
 
 The remaining 2–3 % is therefore a scheduling difference at the instruction level (not analysed further), not a defect
-of the algorithm.
+of the algorithm. Closing it would mean hand-scheduling the 160 rounds or a SIMD two-line (AVX2/NEON) form, which is
+not worth the code against the OpenSSL lead (ours 0.62–0.66×).
 
 ## Backlog / deferred
 
-- 2–3 % slower than the reference (Bitcoin Core `CRIPEMD160`, the card's Performance line). Profiled 2026-12-05 (see
-  *Performance*): `compress` is chain-bound with the two lines interleaved; four rewrites (load
-  form, line order, `f2`/`f4` selects, add re-association) gave no measurable gain or a 1.7× loss. What is left is a
-  different instruction schedule from the same LLVM; closing it would mean hand-scheduling the 160 rounds or a
-  SIMD two-line (AVX2/NEON) form, not worth the code against the OpenSSL lead (ours 0.62–0.66×).
+None open.
 
 ## What is deliberately not done
 

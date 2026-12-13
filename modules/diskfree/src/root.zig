@@ -66,6 +66,7 @@ pub const classify = @import("classify.zig");
 // most often reach for this: "give me disk usage", not "give me the statfs
 // submodule").
 pub const query = statfs.query;
+pub const fstatfs = statfs.fstatfs;
 pub const Usage = statfs.Usage;
 
 test {

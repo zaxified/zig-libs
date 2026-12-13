@@ -198,7 +198,7 @@ noinline fn writeSecretBody(comptime T: type, w: *Writer, value: *const T) Write
     } else try writeBody(w, T, @constCast(value), .{});
 }
 
-const stack_burn = 16 * 1024;
+const stack_burn = common.point_stack_burn;
 
 fn writeBody(w: *Writer, comptime T: type, x: *T, options: Options) WriteError!void {
     var o: Out = .{ .w = w };

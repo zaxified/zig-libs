@@ -257,8 +257,7 @@ Run: `scripts/modtest cbor` (`zig build test-cbor`; add `-Doptimize=ReleaseFast`
 - **Typed mapping refuses at compile time** what it cannot map faithfully: integers wider than 128 bits,
   sentinel-terminated slices, untagged unions (`typed.zig` `@compileError`s).
 - **No diagnostic-notation parser** (EDN to CBOR, for writing test vectors by hand). The reference (libcbor) has none,
-  nor do cbor2 or fxamacker/cbor (they print it, `diag` does too); the Rust `cbor-diag` crate parses it. A second
-  grammar to fuzz for a tool no consumer asks for.
+  nor do cbor2 or fxamacker/cbor (they print it, `diag` does too); the Rust `cbor-diag` crate parses it. A second grammar to fuzz and keep in step with the writer.
 - **No `COSE_Mac` / `COSE_Encrypt` with recipients** (RFC 9052 §5.1, §6.1): the recipient structures carry key
   agreement and key wrap, which are protocols over the sibling crypto modules, not wire shape. `COSE_Sign`,
   `COSE_Mac0` and `COSE_Encrypt0` are provided (`cose.zig`); a recipient is a nested `[protected, unprotected,

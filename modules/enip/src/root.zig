@@ -113,6 +113,9 @@ pub const client = @import("client.zig");
 pub const adapter = @import("adapter.zig");
 /// Byte-exact frames captured from third-party traffic.
 pub const goldens = @import("goldens.zig");
+/// Replies of OpENer 2.3 (a second third-party adapter), frozen next to this
+/// module's own for the same requests.
+pub const opener_goldens = @import("opener_goldens.zig");
 
 // ── top-level names (the ones a consumer actually types) ────────────────────
 
@@ -2371,7 +2374,8 @@ test "adapter handle: output limits, statuses and session bookkeeping" {
     const v2 = try (encap.RegisterSessionData{ .version = 2 }).encode(&rd);
     const refused = (try target.handle(tapFrame(.register_session, 0, v2, &rb), &ob)).?;
     try testing.expectEqual(@as(u32, 0x69), std.mem.readInt(u32, refused[8..12], .little));
-    try testing.expectEqual(@as(usize, 24), refused.len);
+    // The refusal carries the revision this end speaks (version 1, no options).
+    try testing.expectEqualSlices(u8, &.{ 1, 0, 0, 0 }, refused[24..]);
     try testing.expectEqual(@as(u32, 0), target.session_handle);
     const garbage = (try target.handle(tapFrame(.register_session, 0, &.{1}, &rb), &ob)).?;
     try testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, garbage[8..12], .little));
@@ -2914,7 +2918,7 @@ test "tcpip object: refusals" {
         try testing.expectEqual(@as(u8, 0x0E), r.service);
     }
     // Unknown instances, for each service.
-    for ([_]u32{ 0, 2, 255 }) |inst| {
+    for ([_]u32{ 2, 255 }) |inst| {
         const g = try routed(&target, try cip.getAttributeSingle(class, inst, 1, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, g.general_status);
         const ga = try routed(&target, try cip.getAttributesAll(class, inst, &rb), &keep);
@@ -2922,6 +2926,15 @@ test "tcpip object: refusals" {
         const s = try routed(&target, try cip.setAttributeSingle(class, inst, 6, &.{ 1, 0, 'a', 0 }, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, s.general_status);
     }
+    // Instance 0 is the class object: its attributes are read singly (revision
+    // 4), it has neither Get_Attributes_All nor Set_Attribute_Single.
+    const rev = try routed(&target, try cip.getAttributeSingle(class, 0, 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.success, rev.general_status);
+    try testing.expectEqualSlices(u8, &.{ 4, 0 }, rev.data);
+    const cga = try routed(&target, try cip.getAttributesAll(class, 0, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.service_not_supported, cga.general_status);
+    const cs = try routed(&target, try cip.setAttributeSingle(class, 0, 6, &.{ 1, 0, 'a', 0 }, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.service_not_supported, cs.general_status);
     // A path with no instance at all (`20 F5 30 06`).
     var pb: [8]u8 = undefined;
     var b = epath.Builder.init(&pb);
@@ -3074,12 +3087,19 @@ test "ethernet link object: refusals" {
         try testing.expectEqual(@as(usize, 0), r.data.len);
         try testing.expectEqual(@as(u8, 0x0E), r.service);
     }
-    for ([_]u32{ 0, 2, 255 }) |inst| {
+    for ([_]u32{ 2, 255 }) |inst| {
         const g = try routed(&target, try cip.getAttributeSingle(class, inst, 1, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, g.general_status);
         const ga = try routed(&target, try cip.getAttributesAll(class, inst, &rb), &keep);
         try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, ga.general_status);
     }
+    // Instance 0 is the class object (revision 4); Get_Attributes_All is not
+    // one of its services.
+    const rev = try routed(&target, try cip.getAttributeSingle(class, 0, 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.success, rev.general_status);
+    try testing.expectEqualSlices(u8, &.{ 4, 0 }, rev.data);
+    const cga = try routed(&target, try cip.getAttributesAll(class, 0, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.service_not_supported, cga.general_status);
     var pb: [8]u8 = undefined;
     var b = epath.Builder.init(&pb);
     try b.class(class);
@@ -3212,8 +3232,11 @@ test "message router and port objects: refusals follow the Ethernet Link object'
         const noattr = try (cip.Request{ .service = 0x0E, .path = b2.bytes(), .data = &.{} }).encode(&rq);
         const ra = try routed(&target, noattr, &keep);
         try testing.expectEqual(cip.GeneralStatus.path_segment_error, ra.general_status);
+        // Instance 0: the Message Router has a class object (revision 1), the
+        // Port object has none.
         const inst0 = try routed(&target, try cip.getAttributeSingle(class, 0, 1, &rb), &keep);
-        try testing.expectEqual(cip.GeneralStatus.path_destination_unknown, inst0.general_status);
+        const want: cip.GeneralStatus = if (class == @backingInt(ClassCode.message_router)) .success else .path_destination_unknown;
+        try testing.expectEqual(want, inst0.general_status);
     }
 }
 

@@ -171,7 +171,7 @@ Each is named in *Compared with*; the reason is here.
 - **`MustInt(default)`, `In`, `Range`, `Validate`:** `orelse` and an `if`.
 - **Durations:** no INI format defines one.
 - **`ReflectFrom`:** how a float is written is the caller's call, and `Editor.set` takes the text.
-- **git-config:** subsections read as a raw name and bare keys work, but its escapes in names and `include` make it a format of its own; a module when a consumer asks.
+- **git-config:** subsections read as a raw name and bare keys work, but its escapes in names and `include` make it a format of its own, and none of the surveyed INI libraries reads it.
 - **PHP's `parse_ini_file`:** typed scalars and arrays are PHP's semantics, not syntax.
 - **Backslash continuation, `"""` and backtick quoting, auto-increment `-` keys, AWS nesting:** go-ini's own, no other surveyed reader takes them, and `Scanner` lets a caller build them.
 - **Multiple sources, `Append`, `Reload`:** `over.get(s, k) orelse base.get(s, k)`, and the module does no I/O.

@@ -1,0 +1,854 @@
+// SPDX-License-Identifier: MIT
+
+//! Interactive verification with emoji or numbers (`m.sas.v1`) over to-device
+//! messages: the event flow around `matrix-sas`. A verification lives in the
+//! store (table `verifications`, `user, id`), so it goes on after a restart
+//! and every step of it is written together with the message it sends.
+//!
+//! None of these messages is trusted: whoever can write to-device messages can
+//! end a verification, but only the two people comparing the same string can
+//! make it succeed.
+
+const std = @import("std");
+const matrix_json = @import("matrix-json");
+const matrix_sas = @import("matrix-sas");
+const account = @import("account.zig");
+const cross_signing = @import("cross_signing.zig");
+const gossip = @import("gossip.zig");
+const identity = @import("identity.zig");
+const json = @import("json.zig");
+const machine = @import("machine.zig");
+const outbox = @import("outbox.zig");
+const public = @import("public.zig");
+const record = @import("record.zig");
+const store = @import("store.zig");
+const todo = @import("todo.zig");
+const txn = @import("txn.zig");
+const users = @import("users.zig");
+
+const Allocator = std.mem.Allocator;
+const Value = std.json.Value;
+const Txn = txn.Txn;
+const DeviceRecord = identity.DeviceRecord;
+
+/// A verification that takes longer is cancelled; an ended one is remembered as long.
+pub const lifetime_ms = 10 * 60 * 1000;
+/// How long the user is asked, if the request is not older than `lifetime_ms` before that.
+pub const prompt_ms = 2 * 60 * 1000;
+/// A request from further in the future is dropped.
+const max_ahead_ms = 5 * 60 * 1000;
+/// Verifications that are remembered, with one user and with all others than our own.
+pub const max_per_user = 8;
+pub const max_with_others = 32;
+const max_id_length = 255;
+const max_code_length = 255;
+const max_start_length = 16 * 1024;
+/// Devices in one request.
+const max_per_request = 250;
+
+const prefix = "m.key.verification.";
+const sas_method = "m.sas.v1";
+
+/// Why a verification ended, as `m.key.verification.cancel` says it.
+pub const code = struct {
+    pub const user = "m.user";
+    pub const timeout = "m.timeout";
+    pub const accepted = "m.accepted";
+    pub const unknown_method = "m.unknown_method";
+    pub const unexpected_message = "m.unexpected_message";
+    pub const key_mismatch = "m.key_mismatch";
+    pub const invalid_message = "m.invalid_message";
+    pub const mismatched_commitment = "m.mismatched_commitment";
+    pub const mismatched_sas = "m.mismatched_sas";
+};
+
+/// One verification as the user sees it.
+pub const Verification = struct {
+    user: []const u8,
+    /// Null while several devices are asked and none has answered.
+    device: ?[]const u8,
+    /// With `user`, its name in every call.
+    id: []const u8,
+    we_asked: bool,
+    state: State,
+
+    pub const State = union(enum) {
+        /// We asked; nobody has answered yet.
+        requested,
+        /// The other side asks our user: `acceptVerification` or `cancelVerification`.
+        asked: Asked,
+        /// Both sides take part: one of them has to start (`startSas`).
+        ready,
+        /// The devices exchange keys.
+        exchanging,
+        /// Show this and ask the user whether the other device shows the same:
+        /// `confirmSas`, or `cancelVerification` with `.mismatched_sas`.
+        compare: Short,
+        /// Our user said yes; the other one has not yet.
+        confirmed,
+        done: Verified,
+        cancelled: Cancelled,
+    };
+
+    pub const Asked = struct {
+        /// False: the device is not known yet. Our own devices are asked for by
+        /// themselves; another user has to be followed (`Machine.trackUsers`). Then
+        /// complete what `outgoing` has before accepting.
+        device_known: bool,
+        /// False: there is no method both sides know. Another device of our user
+        /// may know one; say so, and leave it to the user to refuse.
+        sas: bool,
+    };
+
+    pub const Short = struct {
+        /// Null if one of the two devices cannot show them.
+        emoji: ?[7]matrix_sas.emoji.Emoji,
+        /// The same for three numbers.
+        decimals: ?[3]u16,
+    };
+
+    /// What the other side vouched for and is verified now.
+    pub const Verified = struct {
+        /// The device's key: its `local_trust` is `verified`, and a device of our own
+        /// is signed if the private key for it is here.
+        device: bool,
+        user: User,
+
+        pub const User = enum {
+            /// The other device said nothing of its user's identity.
+            not_vouched,
+            /// The identity is right, but we have no private key to sign it with, or ours is not verified.
+            not_signed,
+            /// Signed: `Identity.verified` when the server shows it.
+            signed,
+            /// Our own identity, which counts at once.
+            verified,
+        };
+    };
+
+    pub const Cancelled = struct {
+        /// `code`, or another one the other side gave.
+        code: []const u8,
+        by_us: bool,
+    };
+};
+
+const Stage = enum(u8) {
+    requested,
+    asked,
+    ready,
+    /// We sent `start`.
+    started,
+    /// We sent `accept`.
+    accepted,
+    /// We sent the key first, having started.
+    key_sent,
+    compare,
+    confirmed,
+    done,
+    cancelled,
+
+    fn over(s: Stage) bool {
+        return s == .done or s == .cancelled;
+    }
+};
+
+pub const Record = struct {
+    pub const version = 1;
+    stage: Stage,
+    we_asked: bool,
+    began_ms: i64,
+    until_ms: i64,
+    /// Those we asked, or the one that takes part.
+    devices: []const []const u8,
+    /// The other side, which asked, knows `m.sas.v1`.
+    sas: bool = false,
+    keys: ?Keys = null,
+    we_started: bool = false,
+    /// The content of the `start` that counts: ours, or one that came without a request.
+    start: []const u8 = "",
+    commitment: []const u8 = "",
+    emoji: bool = false,
+    decimal: bool = false,
+    ephemeral: ?Ephemeral = null,
+    shared: ?Shared = null,
+    vouched: ?Vouched = null,
+    verified: Verified = .{},
+    code: []const u8 = "",
+    by_us: bool = false,
+
+    const Ephemeral = struct { secret: [32]u8, public: [32]u8 };
+    const Shared = struct { prk: [32]u8, ours: [32]u8, theirs: [32]u8 };
+    /// Their message authentication codes were right for these.
+    const Vouched = struct { device: bool, master: bool };
+    const Verified = struct { device: bool = false, user: UserTag = .not_vouched };
+    const UserTag = enum(u8) { not_vouched, not_signed, signed, verified };
+};
+
+/// The keys the verification is about, as they were when it began. What is
+/// compared, vouched for and verified is these, whatever the server lists later.
+const Keys = struct {
+    device: [32]u8,
+    master: ?[32]u8,
+    /// Our user's master key, and whether it was verified, so that we vouch for it.
+    own: ?[32]u8,
+    own_verified: bool,
+};
+
+pub const StepError = txn.Error || error{
+    /// There is none with this user and id, or no longer.
+    UnknownVerification,
+    /// Not now: look at `Verification.state`.
+    WrongState,
+    /// `Asked.device_known` is false, or the device is gone.
+    UnknownDevice,
+    /// `Asked.sas` is false.
+    NoCommonMethod,
+    /// The user has a device whose id is one of the user's cross-signing keys.
+    /// Servers do not allow that. Warn our user.
+    DeviceNamedLikeKey,
+};
+
+pub const RequestError = txn.Error || error{
+    /// No such device, or none at all that could answer.
+    UnknownDevice,
+    /// `max_per_user` or `max_with_others` are open.
+    TooManyVerifications,
+};
+
+/// A verification in the step `t`.
+const Flow = struct {
+    t: *Txn,
+    io: std.Io,
+    now_ms: i64,
+    user: []const u8,
+    id: []const u8,
+    r: Record,
+
+    fn key(f: *const Flow) Allocator.Error![]u8 {
+        return f.t.key(&.{ f.user, f.id });
+    }
+
+    fn save(f: *const Flow) Allocator.Error!void {
+        try f.t.put(.verifications, try f.key(), f.r);
+    }
+
+    fn own(f: *const Flow) bool {
+        return std.mem.eql(u8, f.user, f.t.m.user_id);
+    }
+
+    /// The device that takes part.
+    fn device(f: *const Flow) []const u8 {
+        return f.r.devices[0];
+    }
+
+    /// `content` with the id added, to each of `devices`.
+    fn send(f: *const Flow, comptime kind: Kind, devices: []const []const u8, content: Value) Allocator.Error!void {
+        const a = f.t.arena();
+        var v = content;
+        try v.object.put(a, "transaction_id", .{ .string = f.id });
+        var rest = devices;
+        while (rest.len != 0) {
+            const n = @min(rest.len, max_per_request);
+            var messages: std.json.ObjectMap = .empty;
+            for (rest[0..n]) |d| try json.putNested(a, &messages, f.user, d, v);
+            _ = try outbox.add(f.t, f.io, prefix ++ @tagName(kind), .{ .object = messages }, null);
+            rest = rest[n..];
+        }
+    }
+
+    fn sendCancel(f: *const Flow, devices: []const []const u8, why: []const u8) Allocator.Error!void {
+        try f.send(.cancel, devices, try json.build(f.t.arena(), .{ .code = why, .reason = reason(why) }));
+    }
+
+    /// It is over: nothing secret stays.
+    fn end(f: *Flow, stage: Stage) void {
+        const r = &f.r;
+        r.stage = stage;
+        r.until_ms = f.now_ms +| lifetime_ms;
+        r.keys = null;
+        r.ephemeral = null;
+        r.shared = null;
+        r.start = "";
+        r.commitment = "";
+    }
+
+    fn cancel(f: *Flow, why: []const u8) Allocator.Error!void {
+        try f.sendCancel(f.r.devices, why);
+        f.end(.cancelled);
+        f.r.code = why;
+        f.r.by_us = true;
+        try f.save();
+    }
+
+    /// The two parties, as the calculations want them.
+    fn sas(f: *const Flow) matrix_sas.Flow {
+        const us: matrix_sas.Party = .{ .user_id = f.t.m.user_id, .device_id = f.t.m.device_id };
+        const them: matrix_sas.Party = .{ .user_id = f.user, .device_id = f.device() };
+        return .{
+            .starter = if (f.r.we_started) us else them,
+            .accepter = if (f.r.we_started) them else us,
+            .transaction_id = f.id,
+            .we_are = if (f.r.we_started) .starter else .accepter,
+        };
+    }
+
+    fn established(f: *const Flow, out: *matrix_sas.Established) void {
+        const s = &f.r.shared.?;
+        out.* = .{ .prk = s.prk, .our_public = s.ours, .their_public = s.theirs };
+    }
+
+    // ---- the steps ----
+
+    /// The keys as they are known now; null if the device is not.
+    fn keysNow(f: *const Flow) (txn.Error || error{DeviceNamedLikeKey})!?Keys {
+        const d = try f.t.get(DeviceRecord, .devices, try f.t.key(&.{ f.user, f.device() })) orelse return null;
+        const theirs = try f.t.get(identity.IdentityRecord, .identities, f.user);
+        const ours = try users.ownIdentity(f.t);
+        if (theirs) |*i| try cross_signing.checkNames(f.t, f.user, i);
+        return .{
+            .device = d.ed25519,
+            .master = if (theirs) |i| i.master_key else null,
+            .own = if (ours) |i| i.master_key else null,
+            .own_verified = if (ours) |i| i.own_verified else false,
+        };
+    }
+
+    /// Fix the keys; from now on the device takes part.
+    fn begin(f: *Flow) (txn.Error || error{ UnknownDevice, DeviceNamedLikeKey })!void {
+        f.r.keys = try f.keysNow() orelse return error.UnknownDevice;
+        f.r.until_ms = f.r.began_ms +| lifetime_ms;
+    }
+
+    /// Whether the keys are still those it began with.
+    fn unchanged(f: *const Flow) txn.Error!bool {
+        const then = &f.r.keys.?;
+        const now = f.keysNow() catch |err| switch (err) {
+            error.DeviceNamedLikeKey => return false,
+            else => |e| return e,
+        } orelse return false;
+        return std.mem.eql(u8, &then.device, &now.device) and sameKey(then.master, now.master) and sameKey(then.own, now.own);
+    }
+
+    fn step(f: *Flow, kind: Kind, content: Value) txn.Error!void {
+        switch (kind) {
+            .request => return, // the same once more
+            .cancel => return f.cancelledByThem(content),
+            .ready => return f.ready(content),
+            .start => return f.theirStart(content),
+            .done => return f.cancel(code.unexpected_message), // theirs comes after their `mac`, so ours was sent
+            .accept => {
+                if (f.r.stage != .started) return f.cancel(code.unexpected_message);
+                return f.theirAccept(content);
+            },
+            .key => {
+                if (f.r.stage != .accepted and f.r.stage != .key_sent) return f.cancel(code.unexpected_message);
+                return f.theirKey(content);
+            },
+            .mac => {
+                if ((f.r.stage != .compare and f.r.stage != .confirmed) or f.r.vouched != null) return f.cancel(code.unexpected_message);
+                return f.theirMac(content);
+            },
+        }
+    }
+
+    fn cancelledByThem(f: *Flow, content: Value) txn.Error!void {
+        const why = json.string(content, "code") orelse code.invalid_message;
+        // Whichever device it was: the user refused, and the others need not ask any more.
+        if (f.r.stage == .requested and f.r.devices.len > 1) try f.sendCancel(f.r.devices, code.user);
+        f.end(.cancelled);
+        f.r.code = if (why.len <= max_code_length) why else code.invalid_message;
+        try f.save();
+    }
+
+    fn ready(f: *Flow, content: Value) txn.Error!void {
+        const from = json.string(content, "from_device") orelse return f.cancel(code.invalid_message);
+        if (f.r.stage != .requested) {
+            // Another device of the user, which will get or has our `m.accepted`.
+            if (!std.mem.eql(u8, from, f.device())) return;
+            return f.cancel(code.unexpected_message);
+        }
+        const at = for (f.r.devices, 0..) |d, i| {
+            if (std.mem.eql(u8, d, from)) break i;
+        } else return; // not asked
+        const a = f.t.arena();
+        var others: std.ArrayList([]const u8) = .empty;
+        for (f.r.devices, 0..) |d, i| if (i != at) try others.append(a, d);
+        try f.sendCancel(others.items, code.accepted);
+        f.r.devices = try a.dupe([]const u8, &.{f.r.devices[at]});
+        f.begin() catch |err| switch (err) {
+            error.UnknownDevice, error.DeviceNamedLikeKey => return f.cancel(code.key_mismatch),
+            else => |e| return e,
+        };
+        if (!json.lists(content, "methods", sas_method)) return f.cancel(code.unknown_method);
+        f.r.stage = .ready;
+        try f.save();
+    }
+
+    fn start(f: *Flow) txn.Error!void {
+        const a = f.t.arena();
+        const content = try json.build(a, .{
+            .from_device = f.t.m.device_id,
+            .method = sas_method,
+            .key_agreement_protocols = try json.strings(a, &.{matrix_sas.sas.key_agreement_protocol}),
+            .hashes = try json.strings(a, &.{matrix_sas.sas.hash}),
+            .message_authentication_codes = try json.strings(a, &.{matrix_sas.sas.message_authentication_code}),
+            .short_authentication_string = try json.strings(a, &.{ "decimal", "emoji" }),
+            .transaction_id = f.id,
+        });
+        f.r.start = try json.text(a, content);
+        f.r.we_started = true;
+        f.r.stage = .started;
+        try f.send(.start, f.r.devices, content);
+        try f.save();
+    }
+
+    fn theirStart(f: *Flow, content: Value) txn.Error!void {
+        const from = json.string(content, "from_device") orelse return f.cancel(code.invalid_message);
+        if (f.r.stage == .started and std.mem.eql(u8, from, f.device())) {
+            // Both started. The smaller user counts, or the smaller device of one user.
+            if (!std.mem.eql(u8, json.string(content, "method") orelse "", sas_method)) return f.cancel(code.unexpected_message);
+            const order = if (f.own()) std.mem.order(u8, f.t.m.device_id, f.device()) else std.mem.order(u8, f.t.m.user_id, f.user);
+            if (order == .lt) return;
+            f.r.we_started = false;
+            f.r.start = "";
+        } else if (f.r.stage != .ready or !std.mem.eql(u8, from, f.device())) return f.cancel(code.unexpected_message);
+        return f.accept(content);
+    }
+
+    /// Answer `start_content`: the hash of our key goes out before we see theirs.
+    fn accept(f: *Flow, start_content: Value) txn.Error!void {
+        if (!offersSas(start_content)) return f.cancel(code.unknown_method);
+        const a = f.t.arena();
+        f.r.emoji = json.lists(start_content, "short_authentication_string", "emoji");
+        f.r.decimal = json.lists(start_content, "short_authentication_string", "decimal");
+        const e = try f.draw();
+        const commitment = matrix_sas.commitment(a, &e.public, start_content) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return f.cancel(code.invalid_message), // a number canonical JSON does not have
+        };
+        var shown: std.ArrayList([]const u8) = .empty;
+        if (f.r.decimal) try shown.append(a, "decimal");
+        if (f.r.emoji) try shown.append(a, "emoji");
+        try f.send(.accept, f.r.devices, try json.build(a, .{
+            .commitment = @as([]const u8, try a.dupe(u8, &commitment)),
+            .hash = matrix_sas.sas.hash,
+            .key_agreement_protocol = matrix_sas.sas.key_agreement_protocol,
+            .message_authentication_code = matrix_sas.sas.message_authentication_code,
+            .short_authentication_string = try json.strings(a, shown.items),
+        }));
+        f.r.start = "";
+        f.r.stage = .accepted;
+        try f.save();
+    }
+
+    /// A new key pair, in the record.
+    fn draw(f: *Flow) Allocator.Error!*const Record.Ephemeral {
+        const e = try f.t.arena().create(matrix_sas.Ephemeral);
+        matrix_sas.Ephemeral.generate(f.io, e);
+        f.r.ephemeral = .{ .secret = e.secret, .public = e.public };
+        return &f.r.ephemeral.?;
+    }
+
+    fn sendKey(f: *const Flow) Allocator.Error!void {
+        const a = f.t.arena();
+        try f.send(.key, f.r.devices, try json.build(a, .{ .key = try json.base64(a, 32, &f.r.ephemeral.?.public) }));
+    }
+
+    fn theirAccept(f: *Flow, content: Value) txn.Error!void {
+        const commitment = json.string(content, "commitment") orelse return f.cancel(code.invalid_message);
+        for ([_][]const u8{ "hash", "key_agreement_protocol", "message_authentication_code" }, [_][]const u8{
+            matrix_sas.sas.hash, matrix_sas.sas.key_agreement_protocol, matrix_sas.sas.message_authentication_code,
+        }) |name, ours| if (!std.mem.eql(u8, json.string(content, name) orelse "", ours)) return f.cancel(code.unknown_method);
+        f.r.emoji = json.lists(content, "short_authentication_string", "emoji");
+        f.r.decimal = json.lists(content, "short_authentication_string", "decimal");
+        if (!f.r.emoji and !f.r.decimal) return f.cancel(code.unknown_method);
+        if (matrix_json.signing.decodeBase64(32, commitment) == null) return f.cancel(code.invalid_message);
+        f.r.commitment = commitment;
+        _ = try f.draw();
+        try f.sendKey();
+        f.r.stage = .key_sent;
+        try f.save();
+    }
+
+    fn theirKey(f: *Flow, content: Value) txn.Error!void {
+        const theirs = json.key(content, "key") orelse return f.cancel(code.invalid_message);
+        const a = f.t.arena();
+        const e = try a.create(matrix_sas.Ephemeral);
+        e.* = .{ .secret = f.r.ephemeral.?.secret, .public = f.r.ephemeral.?.public };
+        const out = try a.create(matrix_sas.Established);
+        if (f.r.we_started) {
+            const start_content = try identity.parseStored(a, f.r.start);
+            e.establishAsStarter(a, &theirs, f.r.commitment, start_content, out) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.MismatchedCommitment => f.cancel(code.mismatched_commitment),
+                error.NonContributoryKey => f.cancel(code.invalid_message),
+                else => error.CorruptStore, // our own text and key pair
+            };
+        } else {
+            e.establishAsAccepter(&theirs, out) catch |err| return switch (err) {
+                error.NonContributoryKey => f.cancel(code.invalid_message),
+                error.AlreadyUsed => error.CorruptStore,
+            };
+            try f.sendKey();
+        }
+        f.r.ephemeral = null;
+        f.r.shared = .{ .prk = out.prk, .ours = out.our_public, .theirs = out.their_public };
+        f.r.stage = .compare;
+        try f.save();
+    }
+
+    /// The ids of a device and a master key in `mac`.
+    fn keyId(f: *const Flow, name: []const u8) Allocator.Error![]const u8 {
+        return account.keyId(f.t.arena(), "ed25519", name);
+    }
+
+    fn masterKey(f: *const Flow, k: *const [32]u8) Allocator.Error!matrix_sas.Key {
+        return .{ .id = try f.keyId(try json.base64(f.t.arena(), 32, k)), .public = k.* };
+    }
+
+    fn theirMac(f: *Flow, content: Value) txn.Error!void {
+        const a = f.t.arena();
+        const keys = &f.r.keys.?;
+        var known: std.ArrayList(matrix_sas.Key) = .empty;
+        try known.append(a, .{ .id = try f.keyId(f.device()), .public = keys.device });
+        if (keys.master) |*k| try known.append(a, try f.masterKey(k));
+        const good = try a.alloc(bool, known.items.len);
+        const shared = try a.create(matrix_sas.Established);
+        f.established(shared);
+        shared.verifyMacContent(a, &f.sas(), content, known.items, good) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Malformed => f.cancel(code.invalid_message),
+            error.MismatchedMac, error.AmbiguousKeyId, error.NoKnownKey => f.cancel(code.key_mismatch),
+            error.LengthMismatch => unreachable,
+        };
+        f.r.vouched = .{ .device = good[0], .master = good.len > 1 and good[1] };
+        if (f.r.stage == .confirmed) return f.finish();
+        try f.save();
+    }
+
+    /// Our user says that both devices show the same.
+    fn confirm(f: *Flow) txn.Error!void {
+        if (!try f.unchanged()) return f.cancel(code.key_mismatch);
+        const a = f.t.arena();
+        var keys: std.ArrayList(matrix_sas.Key) = .empty;
+        try keys.append(a, .{ .id = try f.keyId(f.t.m.device_id), .public = f.t.m.account.ed25519Key() });
+        if (f.r.keys.?.own_verified) try keys.append(a, try f.masterKey(&f.r.keys.?.own.?));
+        const shared = try a.create(matrix_sas.Established);
+        f.established(shared);
+        const content = shared.macContent(a, &f.sas(), keys.items) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.AmbiguousKeyId => return f.cancel(code.key_mismatch), // our device is named like our key
+        };
+        try f.send(.mac, f.r.devices, content);
+        f.r.stage = .confirmed;
+        if (f.r.vouched != null) return f.finish();
+        try f.save();
+    }
+
+    /// Both users have said yes, and the other device vouched for its keys.
+    fn finish(f: *Flow) txn.Error!void {
+        // Other keys than those that were compared are not verified by this.
+        if (!try f.unchanged()) return f.cancel(code.key_mismatch);
+        const keys = f.r.keys.?;
+        const vouched = f.r.vouched.?;
+        var out: Record.Verified = .{ .device = vouched.device };
+        if (vouched.master) out.user = f.verifyUser(&keys.master.?) catch |err| switch (err) {
+            error.UnknownUser, error.UnknownDevice, error.KeyChanged, error.DeviceNamedLikeKey => return f.cancel(code.key_mismatch),
+            error.MissingPrivateKey, error.OwnIdentityNotVerified => .not_signed,
+            else => |e| return e,
+        };
+        if (vouched.device) {
+            if (f.own()) cross_signing.verifyDevice(f.t, f.io, f.device(), &keys.device) catch |err| switch (err) {
+                error.UnknownUser, error.UnknownDevice, error.KeyChanged, error.DeviceNamedLikeKey => return f.cancel(code.key_mismatch),
+                error.MissingPrivateKey, error.OwnIdentityNotVerified => {},
+                else => |e| return e,
+            };
+            users.setLocalTrust(f.t, f.user, f.device(), .verified) catch |err| switch (err) {
+                error.UnknownDevice => unreachable, // `unchanged`
+                else => |e| return e,
+            };
+        }
+        try f.send(.done, f.r.devices, json.emptyObject());
+        f.end(.done);
+        f.r.verified = out;
+        try f.save();
+    }
+
+    fn verifyUser(f: *Flow, master: *const [32]u8) cross_signing.VerifyError!Record.UserTag {
+        if (!f.own()) {
+            try cross_signing.verifyUser(f.t, f.io, f.user, master);
+            return .signed;
+        }
+        if (!(try users.ownIdentity(f.t)).?.own_verified) try cross_signing.verifyUser(f.t, f.io, f.user, master);
+        // That device gives them away now; it may have refused before.
+        try gossip.askMissing(f.t, f.io, true);
+        return .verified;
+    }
+
+    fn view(f: *const Flow, arena: Allocator) txn.Error!Verification {
+        const r = &f.r;
+        return .{
+            .user = try arena.dupe(u8, f.user),
+            .device = if (r.devices.len == 1) try arena.dupe(u8, f.device()) else null,
+            .id = try arena.dupe(u8, f.id),
+            .we_asked = r.we_asked,
+            .state = switch (r.stage) {
+                .requested => .requested,
+                .asked => .{ .asked = .{
+                    .device_known = try f.t.getBytes(.devices, try f.t.key(&.{ f.user, f.device() })) != null,
+                    .sas = r.sas,
+                } },
+                .ready => .ready,
+                .started, .accepted, .key_sent => .exchanging,
+                .compare => .{ .compare = try f.short() },
+                .confirmed => .confirmed,
+                .done => .{ .done = .{ .device = r.verified.device, .user = switch (r.verified.user) {
+                    inline else => |tag| @field(Verification.Verified.User, @tagName(tag)),
+                } } },
+                .cancelled => .{ .cancelled = .{ .code = try arena.dupe(u8, r.code), .by_us = r.by_us } },
+            },
+        };
+    }
+
+    fn short(f: *const Flow) Allocator.Error!Verification.Short {
+        const shared = try f.t.arena().create(matrix_sas.Established);
+        f.established(shared);
+        const s = shared.shortString(&f.sas());
+        public.bytes(&s.bytes); // both users read it out
+        return .{ .emoji = if (f.r.emoji) s.emojis() else null, .decimals = if (f.r.decimal) s.decimals() else null };
+    }
+};
+
+fn sameKey(a: ?[32]u8, b: ?[32]u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, &a.?, &b.?);
+}
+
+fn reason(why: []const u8) []const u8 {
+    const texts = [_]struct { []const u8, []const u8 }{
+        .{ code.user, "The user cancelled the verification." },
+        .{ code.timeout, "The verification took too long." },
+        .{ code.accepted, "Another device accepted the request." },
+        .{ code.unknown_method, "The devices have no method in common." },
+        .{ code.unexpected_message, "The message does not belong here." },
+        .{ code.key_mismatch, "The keys are not the expected ones." },
+        .{ code.invalid_message, "The message is malformed." },
+        .{ code.mismatched_commitment, "The key is not the one committed to." },
+        .{ code.mismatched_sas, "The users see different strings." },
+    };
+    for (texts) |t| if (std.mem.eql(u8, t[0], why)) return t[1];
+    unreachable; // only codes of this file are sent
+}
+
+fn offersSas(start: Value) bool {
+    return std.mem.eql(u8, json.string(start, "method") orelse "", sas_method) and
+        json.lists(start, "key_agreement_protocols", matrix_sas.sas.key_agreement_protocol) and
+        json.lists(start, "hashes", matrix_sas.sas.hash) and
+        json.lists(start, "message_authentication_codes", matrix_sas.sas.message_authentication_code) and
+        (json.lists(start, "short_authentication_string", "emoji") or json.lists(start, "short_authentication_string", "decimal"));
+}
+
+// ---- in the store ----
+
+fn load(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, id: []const u8) txn.Error!?Flow {
+    const r = try t.get(Record, .verifications, try t.key(&.{ user, id })) orelse return null;
+    if (r.devices.len == 0) return error.CorruptStore;
+    return .{ .t = t, .io = io, .now_ms = now_ms, .user = user, .id = id, .r = r };
+}
+
+fn all(t: *Txn, io: std.Io, now_ms: i64) txn.Error![]Flow {
+    const entries = try t.scan(.verifications, "");
+    const out = try t.arena().alloc(Flow, entries.len);
+    for (out, entries) |*f, e| f.* = (try load(t, io, now_ms, try store.part(e.key, 0), try store.part(e.key, 1))).?;
+    return out;
+}
+
+/// End what has taken too long, forget what ended long ago.
+pub fn expire(t: *Txn, io: std.Io, now_ms: i64) txn.Error!void {
+    for (try all(t, io, now_ms)) |*f| {
+        // Further away than it can be: the clock was set back.
+        if (now_ms < f.r.until_ms and f.r.until_ms -| now_ms <= lifetime_ms) continue;
+        // The others may be at it: a question nobody answered just goes away.
+        if (f.r.stage.over() or f.r.stage == .asked) try t.delete(.verifications, try f.key()) else try f.cancel(code.timeout);
+    }
+}
+
+/// Forget one that is over if there are too many; false if none of them is. What
+/// strangers ask does not keep our user from asking somebody else.
+fn makeRoom(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, we_ask: bool) txn.Error!bool {
+    const own = we_ask or std.mem.eql(u8, user, t.m.user_id);
+    var with_user: usize = 0;
+    var with_others: usize = 0;
+    var oldest: ?*Flow = null;
+    var oldest_of_user: ?*Flow = null;
+    for (try all(t, io, now_ms)) |*f| {
+        const same = std.mem.eql(u8, f.user, user);
+        if (!f.own()) with_others += 1;
+        if (same) with_user += 1;
+        if (!f.r.stage.over()) continue;
+        if (!f.own() and (oldest == null or f.r.until_ms < oldest.?.r.until_ms)) oldest = f;
+        if (same and (oldest_of_user == null or f.r.until_ms < oldest_of_user.?.r.until_ms)) oldest_of_user = f;
+    }
+    const gone = if (with_user >= max_per_user) oldest_of_user else if (!own and with_others >= max_with_others) oldest else return true;
+    try t.delete(.verifications, try (gone orelse return false).key());
+    return true;
+}
+
+// ---- what the other side sends ----
+
+const Kind = enum { request, ready, start, accept, key, mac, done, cancel };
+
+/// Why a message changed nothing; the names are those of `ToDevice.Reason`.
+const Refusal = enum { malformed, expired_verification, unknown_verification, too_many_verifications };
+
+pub const Received = union(enum) { ok: Verification, refused: Refusal };
+
+/// Null: not an event of a verification.
+pub fn received(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, sender: []const u8, event_type: []const u8, content: Value) txn.Error!?Received {
+    if (!std.mem.startsWith(u8, event_type, prefix)) return null;
+    const kind = std.meta.stringToEnum(Kind, event_type[prefix.len..]) orelse return null;
+    const id = json.string(content, "transaction_id") orelse return .{ .refused = .malformed };
+    if (id.len == 0 or id.len > max_id_length) return .{ .refused = .malformed };
+    try expire(t, io, now_ms);
+    if (try load(t, io, now_ms, sender, id)) |found| {
+        var f = found;
+        if (!f.r.stage.over()) try f.step(kind, content);
+        return .{ .ok = try f.view(arena) };
+    }
+    switch (kind) {
+        .request, .start => {},
+        else => return .{ .refused = .unknown_verification },
+    }
+
+    const from = json.string(content, "from_device") orelse return .{ .refused = .malformed };
+    if (from.len == 0 or from.len > matrix_json.ids.max_id_length or users.isThisDevice(t.m, sender, from)) return .{ .refused = .malformed };
+    var f: Flow = .{ .t = t, .io = io, .now_ms = now_ms, .user = sender, .id = id, .r = .{
+        .stage = .asked,
+        .we_asked = false,
+        .began_ms = now_ms,
+        .until_ms = undefined,
+        .devices = try t.arena().dupe([]const u8, &.{from}),
+    } };
+    if (kind == .request) {
+        const sent = json.integer(content, "timestamp") orelse return .{ .refused = .malformed };
+        if (now_ms -| sent > lifetime_ms or sent -| now_ms > max_ahead_ms) return .{ .refused = .expired_verification };
+        const methods = json.get(content, "methods") orelse return .{ .refused = .malformed };
+        if (methods != .array) return .{ .refused = .malformed };
+        f.r.began_ms = @min(now_ms, sent);
+        f.r.sas = json.lists(content, "methods", sas_method);
+    } else {
+        f.r.sas = true;
+        f.r.start = try json.text(t.arena(), content);
+        if (f.r.start.len > max_start_length) return .{ .refused = .malformed };
+    }
+    f.r.until_ms = @min(f.r.began_ms +| lifetime_ms, now_ms +| prompt_ms);
+    if (!try makeRoom(t, io, now_ms, sender, false)) return .{ .refused = .too_many_verifications };
+
+    // "When the same device attempts to initiate multiple verification
+    // attempts, the recipient should cancel all attempts with that device."
+    var several = false;
+    for (try all(t, io, now_ms)) |*other| {
+        if (other.r.stage.over() or other.r.we_asked or !std.mem.eql(u8, other.user, sender) or !std.mem.eql(u8, other.device(), from)) continue;
+        try other.cancel(code.unexpected_message);
+        several = true;
+    }
+    if (several) {
+        try f.cancel(code.unexpected_message);
+    } else if (kind == .start and !offersSas(content)) {
+        try f.cancel(code.unknown_method);
+    } else {
+        try f.save();
+        if (try t.getBytes(.devices, try t.key(&.{ sender, from })) == null and try users.isTracked(t, sender))
+            try todo.mark(t, .dirty, sender, false);
+    }
+    return .{ .ok = try f.view(arena) };
+}
+
+// ---- what our user does ----
+
+/// The id of the new verification.
+pub fn request(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, device: ?[]const u8) RequestError!@import("request.zig").RequestId {
+    const a = t.arena();
+    try expire(t, io, now_ms);
+    var to: std.ArrayList([]const u8) = .empty;
+    for (try t.scan(.devices, try t.key(&.{user}))) |e| {
+        const name = try store.part(e.key, 1);
+        if (device) |d| if (!std.mem.eql(u8, d, name)) continue;
+        const r = try record.decode(DeviceRecord, a, e.value);
+        if (r.dehydrated or users.isThisDevice(t.m, user, name)) continue;
+        try to.append(a, name);
+    }
+    if (to.items.len == 0) return error.UnknownDevice;
+    if (!try makeRoom(t, io, now_ms, user, true)) return error.TooManyVerifications;
+    const id = machine.newId(io);
+    const f: Flow = .{ .t = t, .io = io, .now_ms = now_ms, .user = user, .id = &id, .r = .{
+        .stage = .requested,
+        .we_asked = true,
+        .began_ms = now_ms,
+        .until_ms = now_ms +| lifetime_ms,
+        .devices = to.items,
+    } };
+    try f.send(.request, to.items, try json.build(a, .{
+        .from_device = t.m.device_id,
+        .methods = try json.strings(a, &.{sas_method}),
+        .timestamp = now_ms,
+    }));
+    try f.save();
+    return id;
+}
+
+pub const Act = union(enum) {
+    accept,
+    start,
+    confirm,
+    cancel: CancelReason,
+};
+
+pub const CancelReason = enum {
+    /// The user does not want it, or no longer.
+    user,
+    /// The two devices show different strings: somebody is in between.
+    mismatched_sas,
+};
+
+pub fn act(t: *Txn, io: std.Io, now_ms: i64, user: []const u8, id: []const u8, what: Act) StepError!void {
+    try expire(t, io, now_ms);
+    var f = try load(t, io, now_ms, user, id) orelse return error.UnknownVerification;
+    const needed: Stage = switch (what) {
+        .accept => .asked,
+        .start => .ready,
+        .confirm => .compare,
+        .cancel => |why| {
+            if (f.r.stage.over() or (why == .mismatched_sas and f.r.stage != .compare)) return error.WrongState;
+            return f.cancel(if (why == .user) code.user else code.mismatched_sas);
+        },
+    };
+    if (f.r.stage != needed) return error.WrongState;
+    switch (what) {
+        .accept => {
+            if (!f.r.sas) return error.NoCommonMethod;
+            try f.begin();
+            if (f.r.start.len != 0) return f.accept(try identity.parseStored(t.arena(), f.r.start));
+            const a = t.arena();
+            try f.send(.ready, f.r.devices, try json.build(a, .{ .from_device = t.m.device_id, .methods = try json.strings(a, &.{sas_method}) }));
+            f.r.stage = .ready;
+            try f.save();
+        },
+        .start => try f.start(),
+        .confirm => try f.confirm(),
+        .cancel => unreachable, // above
+    }
+}
+
+pub fn find(t: *Txn, arena: Allocator, user: []const u8, id: []const u8) txn.Error!?Verification {
+    const f = try load(t, undefined, 0, user, id) orelse return null;
+    return try f.view(arena);
+}
+
+pub fn list(t: *Txn, arena: Allocator) txn.Error![]Verification {
+    const flows = try all(t, undefined, 0);
+    const out = try arena.alloc(Verification, flows.len);
+    for (out, flows) |*v, *f| v.* = try f.view(arena);
+    return out;
+}

@@ -98,8 +98,7 @@ Our own reading of the contract.
   these): this wipes on free and nothing else. **Never.**
 - **An in-place growth variant** (what `mls`'s private `Wiper` does under its arena:
   grow-in-place `resize` forwarded, shrink and `remap` refused): neither OpenSSL nor libsodium offers
-  a growing wipe, and `mls` is the only consumer, so a second allocator type here would serve one caller
-  that already has it. Reopen when a second consumer needs it.
+  a growing wipe, and `mls` already has its own, so a second allocator type here would be a copy of it.
 - **A `realloc` for `SecureAllocator`** (neither libsodium's `sodium_malloc` nor OpenSSL's `OPENSSL_secure_malloc`
   has one): `resize`/`remap` are refused, a growing buffer is alloc + copy + `free`.
 

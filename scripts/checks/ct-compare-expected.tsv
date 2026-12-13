@@ -47,6 +47,7 @@ modules/jwt/src/root.zig	1
 modules/matrix-backup/src/backup.zig	1
 modules/matrix-backup/src/secret_storage.zig	1
 modules/matrix-backup/src/util.zig	1
+modules/matrix-crypto/src/room_key.zig	1
 modules/matrix-sas/src/sas.zig	2
 modules/mcp/src/root.zig	1
 modules/megolm/src/cipher.zig	1
