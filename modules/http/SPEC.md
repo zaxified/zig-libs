@@ -797,6 +797,12 @@ upgraded 101 connection, nor the total duration of a body that trickles (`readAl
 
 ## Backlog / deferred
 
+- **Connection buffers that carried credentials are not wiped.** A request's `Authorization` header and a
+  login answer stay in the client connection's read and write buffers until they are overwritten, and in
+  freed memory after that; a caller that wipes its own copies cannot reach them. Wanted: a client option
+  that wipes both buffers when a connection is returned to the pool or closed (plain and TLS, h1 and h2).
+  What Go and reqwest do: nothing; this is about matching what the modules above `http` promise.
+
 ## Anchoring
 
 **Anchor grade:** class A · oracle EXTERNAL

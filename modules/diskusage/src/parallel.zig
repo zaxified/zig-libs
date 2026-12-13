@@ -156,6 +156,14 @@ const Run = struct {
         };
     }
 
+    /// `on_file`, mutex held. A failing sink aborts the run.
+    fn emitFileLocked(run: *Run, path: []const u8, depth: u32, kind: scan.FileKind, totals: Totals) void {
+        if (run.isAborted()) return;
+        if (run.options.on_file) |s| s.func(s.context, path, depth, kind, totals) catch |e| switch (e) {
+            error.SinkFailed => run.failLocked(error.SinkFailed),
+        };
+    }
+
     /// The directory's fd is no longer needed by one holder; close it after
     /// the last. Mutex held.
     fn releaseDirLocked(run: *Run, n: *Node) void {
@@ -228,7 +236,7 @@ pub fn walk(
         .options = options,
         .root_device = root_stat.device(),
         .track_paths = options.on_directory != null or options.on_error != null or
-            options.should_descend != null,
+            options.should_descend != null or options.on_file != null,
         .threads = threads,
         .stats = stats,
     };
@@ -434,6 +442,13 @@ fn scanNode(r: *Run, node: *Node) void {
 
         if (!st.isDir()) {
             scan.classify(&local, st);
+            if (r.options.on_file != null) {
+                var one: Totals = .{};
+                one.addEntry(st);
+                r.lock();
+                r.emitFileLocked(path, node.depth + 1, scan.fileKind(st), one);
+                r.unlock();
+            }
             mine.addEntry(st);
             continue;
         }

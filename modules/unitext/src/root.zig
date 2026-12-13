@@ -57,6 +57,9 @@ pub const ucd_orbits = @import("ucd_orbits.zig");
 /// UTS #46 domain-name processing (`toAscii`, `toUnicode`); see `idna.zig`.
 pub const idna = @import("idna.zig");
 
+/// Word boundaries (UAX #29) and the Word_Break property; see `wordbreak.zig`.
+pub const wordbreak = @import("wordbreak.zig");
+
 /// Stringprep (RFC 3454) tables and the SASLprep profile (RFC 4013); see `stringprep.zig`.
 pub const stringprep = @import("stringprep.zig");
 
@@ -67,6 +70,8 @@ pub const upper = case.upper;
 pub const upperTo = case.upperTo;
 pub const title = case.title;
 pub const titleTo = case.titleTo;
+pub const titleWords = case.titleWords;
+pub const titleWordsTo = case.titleWordsTo;
 pub const capitalize = case.capitalize;
 pub const capitalizeTo = case.capitalizeTo;
 pub const swapcase = case.swapcase;
@@ -145,6 +150,7 @@ test {
     _ = unaccent_mod;
     _ = @import("unit_test.zig");
     _ = @import("vectors_test.zig");
+    _ = @import("wordbreak_test.zig");
     _ = @import("idna.zig");
     _ = @import("idna_test.zig");
     _ = @import("stringprep.zig");

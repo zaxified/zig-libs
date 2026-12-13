@@ -207,6 +207,11 @@ const rules = [_]validate.Rule{
 | `excluded_with` / `excluded_without` | absent when ANY named sibling is present / absent | `excluded` |
 | `excluded_with_all` / `excluded_without_all` | absent when EVERY named sibling is present / absent | `excluded` |
 
+`match_field` (code `field_match`) holds when `Cross.match(sibling_text, value)` is true: go-playground's
+`postcode_iso3166_alpha2_field` is `.{ .op = .match_field, .other = "country", .match = validate.postcode.matches }`.
+`validate.postcode` (a table of 161 countries' postcode patterns, in the binary only of a program that names it) also
+gives the fixed form: `.pattern = .{ .matcher = validate.postcode.matcher("US") }`, or `validate.postcode.matches("US", "12345")`.
+
 "Present" is key presence (an explicit `null` is present). A comparison runs on a present, non-null field
 that passed its own type gate; a missing sibling fails `eq` and the orderings, and passes `ne`. For a typed
 body put them in `T.validate_rules` (the derived rules carry none). `validateQuery` / `validateParams` run them
@@ -266,8 +271,9 @@ allocation, never a panic.
 - **Bounds compare as f64** — exact for integers up to 2^53.
 
 Known limits: `pattern` is literal/prefix/suffix/charset and the other string
-shapes only — **there is no regex engine in this module** (pass the caller's
-as `Pattern.matcher`; the repo's `regex` module is not a dependency yet). A JSON array root needs `validateJsonRoot` or a
+shapes only — **there is no general regex engine in this module** (pass the caller's
+as `Pattern.matcher`; the repo's `regex` module is not a dependency, see SPEC *Postcodes*; only
+`validate.postcode` carries a small engine of its own, for its country table). A JSON array root needs `validateJsonRoot` or a
 `[]const T` body (the field-rule schema describes objects). The go-playground
 tag list (~170) is not matched one-for-one — see SPEC *Where we are behind*.
 `min`/`max` are f64, so a bound past 2^53 is the nearest double (`maxInt(i64)` is 2^63); an
