@@ -161,8 +161,7 @@ non-LLVM backends and on the error paths, which ctgrind has not measured.
   wants constant time anyway.
 - **A vector encode step** (12 to 16 bytes like the decoder's): not done. Encoding is scalar here and in the reference
   (libsodium's `sodium_bin2base64` is scalar too, and the bench's ratio is against it); the encoded text is public-length
-  key and credential material, encoded once. Nothing the module is compared with does it, and no consumer encodes a volume
-  where the scalar rate shows.
+  key and credential material, encoded once. Nothing the module is compared with does it, and the vector gain only shows on bulk text.
 - **"Skip everything outside the alphabet"** (MIME decoders' lenient mode) —
   never, for this module.
 

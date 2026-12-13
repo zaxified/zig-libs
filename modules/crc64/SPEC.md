@@ -78,7 +78,7 @@ path is then the only one). The card's `**Audit:**` line is the current score.
 
 ## What is deliberately not done
 
-- **CRC-64 combine** (zlib's `crc32_combine` shape): no consumer; the reference (`lzma_crc64`) has none.
+- **CRC-64 combine** (zlib's `crc32_combine` shape): the reference (`lzma_crc64`) has none.
 - **arm64 / ARMv8 carry-less path:** liblzma's CRC-64 has a PMULL kernel; this module uses the table there.
 
 ## Open
