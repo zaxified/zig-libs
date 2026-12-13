@@ -209,7 +209,10 @@ server). Delta 2026-12-03 for the lock spin: 2/4, 2 equivalent (cost-only: no sp
   `run` is there to be started, and a pool used from a single task still works.
 - **No wait on `acquire` for a connect in the background** (psycopg_pool's model). The caller
   that needs a connection makes it and gets its error. A server that is down fails acquires
-  quickly instead of after `timeout`.
+    quickly instead of after `timeout`.
+- **Per-acquire metadata** (a borrower tag passed to `check`), decided 2026-12-11: not in pgxpool, psycopg_pool or
+  deadpool's hooks, and it would break `Hook.run`. pgx's `BeforeAcquire` / `AfterRelease` are `Options.check` /
+  `Options.reset`.
 
 ## Compared with
 
@@ -242,4 +245,4 @@ release, contended loans and a query through the pool (*Performance*); not claim
 
 ## Backlog / deferred
 
-- Decided 2026-12-11: per-acquire metadata (a borrower tag passed to `check`): not in pgxpool/psycopg_pool/deadpool's hooks; not built until a consumer asks (would break `Hook.run`). pgx's `BeforeAcquire` / `AfterRelease` are `Options.check` / `Options.reset`.
+None open.

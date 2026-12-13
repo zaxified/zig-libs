@@ -132,7 +132,7 @@ Not a WAF or input validator: it only sets response headers, it never inspects o
   markup; the builder cannot check any of that.
 - **`init`'s byte check is strict.** It counts lent values too, so a configuration over the 4 KiB copy budget
   (a very large CSP) is refused even though the lent values would fit on the wire. Decided (owner delegated,
-  safe default): it stays strict; a documented opt-out is added only if a consumer needs a CSP over 4 KiB.
+  safe default): it stays strict; helmet and unrolled/secure do not cap the CSP at all, so there is no opt-out to match.
 - **CSP builder checks are structural, not semantic.** A quoted source must be a CSP3 keyword, a `'nonce-…'`
   or a `'sha256|384|512-…'` of the digest's length, and `'none'` may not share a list with other sources
   (a browser ignores both mistakes silently). A keyword the table does not know yet (CSP is still gaining
