@@ -457,7 +457,9 @@ const Paced = struct {
     }
 };
 
-fn pacedDownload(stall_ms: u32, pieces: []const Paced.Piece, out: *std.Io.Writer, refusal: *client.Refusal) !media.Content {
+const Fetch = struct { stall_ms: u32, max_bytes: u64 = 1000, thumbnail: bool = false };
+
+fn pacedFetch(f: Fetch, pieces: []const Paced.Piece, out: *std.Io.Writer, refusal: *client.Refusal) !media.Content {
     var threaded: std.Io.Threaded = .init(testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -468,13 +470,22 @@ fn pacedDownload(stall_ms: u32, pieces: []const Paced.Piece, out: *std.Io.Writer
     var paced: Paced = .{ .io = io, .server = listener, .pieces = pieces };
     const thread = try std.Thread.spawn(.{}, Paced.run, .{&paced});
     defer thread.join();
+    return pacedClient(io, port, f, out, refusal);
+}
+
+fn pacedClient(io: std.Io, port: u16, f: Fetch, out: *std.Io.Writer, refusal: *client.Refusal) !media.Content {
     var url: [48]u8 = undefined;
-    var c: client.Client = try .init(io, testing.allocator, try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/hs", .{port}), .{ .allow_plain_http = true, .media_stall_ms = stall_ms });
+    var c: client.Client = try .init(io, testing.allocator, try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/hs", .{port}), .{ .allow_plain_http = true, .media_stall_ms = f.stall_ms });
     defer c.deinit();
     try c.restore(.{ .user_id = "@me:example.org", .device_id = "DEV", .access_token = "A1" });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    return c.download(arena.allocator(), "mxc://example.org/a", .{}, out, 1000, refusal);
+    if (f.thumbnail) return c.thumbnail(arena.allocator(), "mxc://example.org/a", .{ .width = 8, .height = 8 }, out, f.max_bytes, refusal);
+    return c.download(arena.allocator(), "mxc://example.org/a", .{}, out, f.max_bytes, refusal);
+}
+
+fn pacedDownload(stall_ms: u32, pieces: []const Paced.Piece, out: *std.Io.Writer, refusal: *client.Refusal) !media.Content {
+    return pacedFetch(.{ .stall_ms = stall_ms }, pieces, out, refusal);
 }
 
 const ten_head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
@@ -514,8 +525,50 @@ test "with the stall limit off a download waits for the body" {
     var refusal: client.Refusal = undefined;
     const pieces = [_]Paced.Piece{
         .{ .bytes = ten_head ++ "01234" },
-        .{ .bytes = "56789", .pause_ms = 400 },
+        .{ .bytes = "56789", .pause_ms = 800 },
     };
     const got = try pacedDownload(0, &pieces, &out.writer, &refusal);
     try testing.expectEqual(10, got.size);
+}
+
+test "a body that stops exactly at max_bytes is a Timeout too: whole or cut is not known" {
+    // No Content-Length and no close: the body ends when the peer says so. After
+    // max_bytes the client asks whether there is more, and the peer is silent.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var refusal: client.Refusal = undefined;
+    try testing.expectError(error.Timeout, pacedFetch(.{ .stall_ms = 200, .max_bytes = 5 }, &.{.{ .bytes = "HTTP/1.1 200 OK\r\n\r\n01234" }}, &out.writer, &refusal));
+    try testing.expectEqualStrings("01234", out.written());
+}
+
+test "a thumbnail that stops in the middle is a Timeout" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var refusal: client.Refusal = undefined;
+    try testing.expectError(error.Timeout, pacedFetch(.{ .stall_ms = 200, .thumbnail = true }, &.{.{ .bytes = ten_head ++ "01234" }}, &out.writer, &refusal));
+    try testing.expectEqualStrings("01234", out.written());
+}
+
+test "the stall limit holds on the body behind a redirect" {
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    var home = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    defer home.socket.close(io);
+    var cdn = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    defer cdn.socket.close(io);
+    var head: [160]u8 = undefined;
+    const redirect = try std.fmt.bufPrint(&head, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://127.0.0.1:{d}/file\r\nContent-Length: 0\r\n\r\n", .{cdn.socket.address.getPort()});
+    var first: Paced = .{ .io = io, .server = home, .pieces = &.{.{ .bytes = redirect }} };
+    var second: Paced = .{ .io = io, .server = cdn, .pieces = &.{.{ .bytes = ten_head ++ "01234" }} };
+    const t1 = try std.Thread.spawn(.{}, Paced.run, .{&first});
+    defer t1.join();
+    const t2 = try std.Thread.spawn(.{}, Paced.run, .{&second});
+    defer t2.join();
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var refusal: client.Refusal = undefined;
+    try testing.expectError(error.Timeout, pacedClient(io, home.socket.address.getPort(), .{ .stall_ms = 200 }, &out.writer, &refusal));
+    try testing.expectEqualStrings("01234", out.written());
 }
