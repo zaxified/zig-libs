@@ -175,6 +175,8 @@ pub const VerifyError = Allocator.Error || error{
     MismatchedMac,
     /// Two of the known keys have one ID.
     AmbiguousKeyId,
+    /// `known` and `verified` differ in length.
+    LengthMismatch,
     /// The MACs are right, but none is for a known key: nothing is verified.
     NoKnownKey,
 };
@@ -250,14 +252,14 @@ pub const Established = struct {
     /// this device holds for the other side, from where it trusts them to be
     /// current (`/keys/query`): its device key, and its user's master key.
     /// `verified[i]` tells whether the event vouches for `known[i]` (as long as
-    /// `known`); it is all false on an error. Success means at least one key,
+    /// `known`, else `error.LengthMismatch`); it is all false on an error (left alone for `LengthMismatch`). Success means at least one key,
     /// not all: look at the flags. A MAC that arrives before the user has
     /// confirmed the string is kept until then.
     ///
     /// Keys in the event that are not in `known` are ignored, as the
     /// specification's other clients do; the MAC over the key list covers them.
     pub fn verifyMacContent(self: *const Established, gpa: Allocator, flow: *const Flow, content: Value, known: []const Key, verified: []bool) VerifyError!void {
-        std.debug.assert(known.len == verified.len);
+        if (known.len != verified.len) return error.LengthMismatch;
         @memset(verified, false);
         errdefer @memset(verified, false);
         // A server may hand out a device whose ID is the base64 of a master key.

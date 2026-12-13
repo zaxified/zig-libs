@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-12 · mutation 2026-12-12 (83/89, 6 eq) · src e4e8df0046bca7d8
 
-**Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_SAS_FUZZ; every reach label hit; dead-stack probe of every secret entry point in ReleaseFast) · ct 2026-12-12 (ctgrind, native and x86_64 baseline: ephemeral secret, HKDF key)
+**Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_SAS_FUZZ; every reach label hit; dead-stack probe of every secret entry point in ReleaseFast) · ct 2026-12-12 (ctgrind, native and x86_64 baseline: ephemeral secret, HKDF key) · panic 2026-12-13 (every pub function read against a hostile peer's keys, commitment, MAC content and QR bytes, and against wrong calls; found and fixed: `verifyMacContent` asserted equal `known` and `verified` lengths, UB past the end in ReleaseFast, now `error.LengthMismatch`; the `unreachable`-free rest: QR decode is bounds-checked, MAC and commitment checks end in errors, key lists are bounded by the event)
 
 **Performance:** not measured
 
@@ -53,6 +53,7 @@ Specification v1.19, "Short Authentication String (SAS) verification" and "QR co
 
 - An `Ephemeral` gives one exchange; afterwards its secret is zero and a second use is `error.AlreadyUsed`.
 - QR flow ID up to 65535 bytes, secret at least 8 bytes.
+- `verifyMacContent`: `known` and `verified` of different lengths are `error.LengthMismatch`; a MAC object with many keys costs memory and time proportional to the event, which the caller bounds.
 
 ## Anchoring
 
