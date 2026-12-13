@@ -238,7 +238,7 @@ with a trailing comment) and then classifies all of them before the `:`
 with masks, no early exit. **Machine-checked** (ctgrind, ReleaseFast,
 `src/ctgrind_harness.zig`, seven OpenSSL keys, RSA left to `rsa`): `der` 2 in-file
 contexts with only the secret octets tainted, both the scalar range verdict
-(`scalarInRange`); `write` 4, the same verdict in `checkWritable`;
+(`scalarInRange`); `write` 4 (2 with `-mcpu=x86_64`), the same verdict in `checkWritable`;
 `pem` 3 with the whole base64 body tainted, the END-line scan and `startsHeader`'s two
 scans, each a compare false on every base64 character; b64ct and
 the DER walk over secret octets none. Itemised in `scripts/checks/ctgrind-expected.tsv`.
