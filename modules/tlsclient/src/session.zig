@@ -84,19 +84,11 @@ pub const ClientSession = struct {
         const k = s.key_buf;
         const kl = s.key_len;
         const g = s.generation;
-        s.clear();
+        std.crypto.secureZero(u8, mem.asBytes(s));
+        s.* = .{};
         s.key_buf = k;
         s.key_len = kl;
         s.generation = g;
-    }
-
-    /// Back to a free entry, every byte of the old one zeroed.
-    fn clear(s: *ClientSession) void {
-        std.crypto.secureZero(u8, mem.asBytes(s));
-        s.* = .{};
-        // The reset leaves the buffers undefined, which a Debug build may write as
-        // 0xAA over the zeros.
-        inline for (.{ &s.resumption_secret, &s.psk, &s.ticket_buf, &s.chain_buf }) |buf| @memset(buf, 0);
     }
 
     pub fn key(s: *const ClientSession) []const u8 {
@@ -189,7 +181,8 @@ pub const SessionCache = struct {
     // secret-api-ok: zeroes the entry for `k` (a wipe); `k` is the cache key (server name + port), public
     pub fn drop(c: *SessionCache, k: []const u8) bool {
         const e = c.find(k) orelse return false;
-        e.clear();
+        std.crypto.secureZero(u8, mem.asBytes(e));
+        e.* = .{};
         return true;
     }
 
@@ -216,7 +209,8 @@ pub const SessionCache = struct {
             break :blk oldest;
         };
         if (e.generation == 0 or !mem.eql(u8, e.key(), k)) {
-            e.clear();
+            std.crypto.secureZero(u8, mem.asBytes(e));
+            e.* = .{};
             @memcpy(e.key_buf[0..k.len], k);
             e.key_len = @intCast(k.len);
         }

@@ -445,11 +445,8 @@ pub fn Channel(comptime Aead: type) type {
             /// End an overlap: wipe the retained previous key and refuse that
             /// epoch from now on (`EpochMismatch`). A no-op when none is kept.
             pub fn dropPrevious(self: *Opener) void {
-                const key: *[32]u8 = if (self.prev) |*pv| &pv.key else return;
+                if (self.prev) |*pv| std.crypto.secureZero(u8, &pv.key);
                 self.prev = null;
-                // After the reset: `null` leaves the payload undefined, which a Debug
-                // build may write as 0xAA over a key zeroed before it.
-                std.crypto.secureZero(u8, key);
             }
 
             /// The epoch kept by an overlap, or null.

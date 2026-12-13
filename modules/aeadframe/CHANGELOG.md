@@ -5,7 +5,6 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `Opener.dropPrevious` zeroes the retained key after it drops the epoch, so it reads as zeros in every build mode and backend (a Debug build could leave `0xAA` there; the key was gone either way).
 - **2026-12-08** — **NO API CHANGE:** `AesGcmChannel` runs over the `aesgcm` sibling's `Aes256Gcm` (new dependency; same stateless shape, same bytes as std's) instead of std's, whose software AES backend (x86-64 without AES-NI/AVX, arm64 without the Crypto Extensions) expands the key with S-box loads indexed by the secret key bytes. The padding test table still pairs the channel with std's `Aes256Gcm` as the independent oracle.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `Opener.rekeyOverlap` / `rekeyOverlapInto`, both channels (appended to `src/stackprobe_test.zig`). Clean. Test only.
 - **2026-11-23** — **NO API CHANGE:** `Channel.Opener.bumpEpochOverlap` runs under `frame_burn` like `rekeyOverlap`: both copy the current key into the retained-epoch literal, which the compiler may build on the stack.

@@ -49,11 +49,8 @@ pub const Wol = struct {
 
     pub fn deinit(w: *Wol, gpa: std.mem.Allocator) void {
         if (w.modes) |*b| b.deinit(gpa);
-        const secret: ?*[uapi.sopass_len]u8 = if (w.sopass) |*s| s else null;
+        if (w.sopass) |*s| wipe(s);
         w.* = .{};
-        // After the reset: `null` leaves the payload undefined, which a Debug build
-        // may write as 0xAA over bytes that were zeroed before it.
-        if (secret) |s| wipe(s);
     }
 
     /// Is wake-up mode `wake_bit` (`uapi.wake_bit.*`) enabled?

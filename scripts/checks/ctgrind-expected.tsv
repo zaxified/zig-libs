@@ -1777,8 +1777,8 @@ wireguard	ReleaseFast	tunnel	1	9	0185e28fb8e0c272	8f458611fc103bea
 # seal x3, rekeyInto, seal, open x4 + a tampered record. 5 each = the AEAD
 # tag-verify outcome of the opens (4 contexts) + rekey's NonceSpaceReuse
 # verdict on its constant-time same-key compare (channel.zig).
-aeadframe	ReleaseFast	chacha	1	5	9fa5fa9fe13133e4	9e2cdfce46f95d92
-aeadframe	ReleaseFast	aes	1	5	9fa5fa9fe13133e4	9e2cdfce46f95d92
+aeadframe	ReleaseFast	chacha	1	5	42d3020e96994955	9e2cdfce46f95d92
+aeadframe	ReleaseFast	aes	1	5	42d3020e96994955	9e2cdfce46f95d92
 # tenantkex (2026-10-10) — ik: Noise_IK both PEs, static private keys and
 # every ephemeral seed tainted. 9, none a branch of tenantkex's on a key:
 # 6 x std X25519 identity-point check (2 ephemeral keygens, 4 DH) + 2 x the
@@ -2478,7 +2478,7 @@ dtls	ReleaseFast	hs12	1	48	8ad91bb06d3fb497	d87712f4d6e60179	cpu=x86_64
 # its undefined-lane padding reports fewer untainted contexts. Tainted in-file (84) and control (3) unchanged.
 quic-crypto	ReleaseFast	aes	1	4	aca4bf12785a122a	4d96b4e7d3af1ed7	cpu=x86_64 control=3 trap=37
 aeskw	ReleaseFast	wrap	1	12	7266292613080710	23036d19c2656c6a	cpu=x86_64 control=28 trap=28
-aeadframe	ReleaseFast	aes	1	5	9fa5fa9fe13133e4	9e2cdfce46f95d92	cpu=x86_64 control=0 trap=0
+aeadframe	ReleaseFast	aes	1	5	42d3020e96994955	9e2cdfce46f95d92	cpu=x86_64 control=0 trap=0
 ctap2	ReleaseFast	pin	1	100	e20d2cc588863de8	01e08eb2902d2802	cpu=x86_64 control=6 trap=6
 ctap2	ReleaseFast	token	1	68	e20d2cc588863de8	e927dca40cedb432	cpu=x86_64 control=4 trap=4
 # 2026-12-08 (aesct adoption in the AES family, wave 2b): dnp3 portable in-file keys 121 -> 2, keys5 121 -> 6 (equal to the
