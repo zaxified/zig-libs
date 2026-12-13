@@ -43,6 +43,48 @@ import markupsafe
 from jinja2 import DictLoader, Environment, StrictUndefined, Undefined
 
 
+def host_functions() -> dict:
+    """The fixed host-function set of the `host` cases. `src/conform.zig` has
+    the same functions, written against `Environment.addFunction`; the two
+    must agree on every byte they return."""
+
+    def h_echo(*a, **k):
+        return "<%s|%s>" % (
+            ",".join(str(x) for x in a),
+            ",".join("%s=%s" % (n, v) for n, v in k.items()),
+        )
+
+    def h_safe(x):
+        return markupsafe.Markup("<i>" + str(x) + "</i>")
+
+    def h_fail(*a, **k):
+        raise ValueError("boom")
+
+    def h_sum(*a):
+        return sum(a)
+
+    def h_ident(x):
+        return x
+
+    def h_call(f, *a):
+        return f(*a)
+
+    def h_twice(*, caller):
+        return caller() + caller()
+
+    return {
+        "h_echo": h_echo,
+        "h_safe": h_safe,
+        "h_fail": h_fail,
+        "h_sum": h_sum,
+        "h_ident": h_ident,
+        "h_call": h_call,
+        "h_twice": h_twice,
+        # Replaces a built-in global, as `env.globals.update` does.
+        "lipsum": lambda *a, **k: "L",
+    }
+
+
 def header(defaults: Environment) -> dict:
     """Everything outside the case that the outputs below depend on."""
     stamp = datetime.datetime.now(datetime.timezone.utc)
@@ -95,6 +137,8 @@ def main() -> int:
             keep_trailing_newline=case["keep_trailing_newline"],
             undefined=StrictUndefined if case["strict"] else Undefined,
         )
+        if case.get("host"):
+            env.globals.update(host_functions())
         context = json.loads(case["context"])
         # The whole input, verbatim, then the outcome next to it.
         record = dict(case)

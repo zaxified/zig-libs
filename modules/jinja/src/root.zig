@@ -173,6 +173,11 @@ pub const Options = struct {
     /// 16 000 nested `{% if %}` overflow the parser's again — a segfault rather
     /// than an error. See `parser.Limits` for why the default is 256.
     max_nesting_depth: usize = 256,
+    /// How many host-function calls one render may make (the template's own
+    /// and those through `FilterCtx.call`). It counts calls; it does NOT bound
+    /// the time spent inside one, so with untrusted templates every registered
+    /// function must be cheap or bound itself.
+    max_host_calls: usize = 1 << 20,
 };
 
 pub const CompileError = parser.Error;
@@ -186,6 +191,16 @@ pub const TestFn = filters_mod.TestFn;
 pub const FilterArgs = filters_mod.Args;
 pub const FilterError = filters_mod.Error;
 pub const FilterKwarg = filters_mod.Kwarg;
+/// Host functions callable from a template (`Environment.addFunction`, or
+/// `functionValue` for one inside the context).
+pub const HostFn = filters_mod.HostFn;
+pub const Function = filters_mod.Function;
+
+/// A context value that calls `f`. `f` is borrowed and must outlive every
+/// render that sees the value; the value is valid for those renders only.
+pub fn functionValue(f: *const Function) Value {
+    return .{ .function = .{ .name = f.name, .impl = f } };
+}
 
 /// Owns the filter and test registries and the syntax options. Compiling a
 /// template resolves every filter and test name against this environment, so
@@ -195,6 +210,10 @@ pub const Environment = struct {
     options: Options,
     filters: std.StringHashMapUnmanaged(FilterFn) = .empty,
     tests: std.StringHashMapUnmanaged(TestFn) = .empty,
+    /// Host functions: the role of the reference's `env.globals`. A name bound
+    /// by the template or the context shadows them; they shadow the built-in
+    /// globals (`range` …) of the same name.
+    functions: std.StringHashMapUnmanaged(*Function) = .empty,
     /// Optional; without one, any composition tag is `error.NoLoader`.
     loader: ?Loader = null,
 
@@ -220,6 +239,9 @@ pub const Environment = struct {
     pub fn deinit(self: *Environment) void {
         self.filters.deinit(self.gpa);
         self.tests.deinit(self.gpa);
+        var it = self.functions.valueIterator();
+        while (it.next()) |f| self.gpa.destroy(f.*);
+        self.functions.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -231,6 +253,20 @@ pub const Environment = struct {
 
     pub fn addTest(self: *Environment, name: []const u8, func: TestFn) error{OutOfMemory}!void {
         try self.tests.put(self.gpa, name, func);
+    }
+
+    /// Register (or replace) a host function callable as `{{ name(…) }}`.
+    /// `user` is handed to `func` on every call, from every render, possibly
+    /// from several threads at once: the pointee must be safe for that.
+    /// `name` is borrowed and must outlive the environment. Registering a
+    /// built-in global's name (`range`, `dict`, …) replaces it for templates.
+    pub fn addFunction(self: *Environment, name: []const u8, func: HostFn, user: ?*anyopaque) error{OutOfMemory}!void {
+        const gop = try self.functions.getOrPut(self.gpa, name);
+        if (!gop.found_existing) {
+            errdefer _ = self.functions.remove(name);
+            gop.value_ptr.* = try self.gpa.create(Function);
+        }
+        gop.value_ptr.*.* = .{ .name = name, .func = func, .user = user };
     }
 
     /// Parse `source` into a reusable `Template`. The template copies the
@@ -289,6 +325,11 @@ pub const Environment = struct {
     fn filterLookup(ctx: *const anyopaque, name: []const u8) ?FilterFn {
         const self: *const Environment = @ptrCast(@alignCast(ctx));
         return self.filters.get(name);
+    }
+
+    fn functionLookup(ctx: *const anyopaque, name: []const u8) ?*const Function {
+        const self: *const Environment = @ptrCast(@alignCast(ctx));
+        return self.functions.get(name);
     }
 
     fn testLookup(ctx: *const anyopaque, name: []const u8) ?TestFn {
@@ -361,6 +402,10 @@ pub const Template = struct {
     ) RenderError!void {
         var scratch: Diagnostic = .{};
         const d = diag orelse &scratch;
+        // A diagnostic reused from an earlier failure must not make this
+        // render's first error look like a later one ("first reason wins").
+        d.len = 0;
+        d.line = 0;
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         var budget: RenderBudget = .{
@@ -374,11 +419,13 @@ pub const Template = struct {
             .max_template_depth = self.env.options.max_template_depth,
             .max_call_depth = self.env.options.max_call_depth,
             .max_templates = self.env.options.max_templates,
+            .max_host_calls = self.env.options.max_host_calls,
             .random_seed = self.env.options.random_seed,
         }, .{
             .ctx = self.env,
             .filter = Environment.filterLookup,
             .test_fn = Environment.testLookup,
+            .function = Environment.functionLookup,
             .loader = self.env.loader,
             .compile = Environment.compileInto,
         }, out, d) catch |e| {
@@ -470,6 +517,7 @@ test {
     _ = @import("filters.zig");
     _ = @import("diag.zig");
     _ = @import("engine_test.zig");
+    _ = @import("function_test.zig");
     _ = @import("scope_test.zig");
     _ = @import("mutation_test.zig");
     _ = @import("conform.zig");

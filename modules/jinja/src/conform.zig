@@ -43,6 +43,9 @@ pub const Case = struct {
     /// The reference was expected to raise. We then require that we fail too —
     /// with any error, since the exception *types* are Python's, not ours.
     expect_error: bool = false,
+    /// Register the host-function set below (the reference driver registered
+    /// the same one as `env.globals`).
+    host: bool = false,
 };
 
 /// Decodes one entry of the transcript's `cases` array. `arena` owns only the
@@ -67,7 +70,97 @@ pub fn caseFromJson(arena: std.mem.Allocator, v: std.json.Value) !Case {
         .lstrip_blocks = o.get("lstrip_blocks").?.bool,
         .keep_trailing_newline = o.get("keep_trailing_newline").?.bool,
         .expect_error = o.get("expect_error").?.bool,
+        .host = if (o.get("host")) |h| h.bool else false,
     };
+}
+
+const Ctx = jinja.FilterCtx;
+const Args = jinja.FilterArgs;
+const Value = jinja.Value;
+const Error = jinja.FilterError;
+
+/// The host functions of the `host` cases; `tools/reference.py`
+/// `host_functions()` is their Python twin and the oracle for what they return.
+pub fn registerHost(env: *jinja.Environment) !void {
+    try env.addFunction("h_echo", hEcho, null);
+    try env.addFunction("h_safe", hSafe, null);
+    try env.addFunction("h_fail", hFail, null);
+    try env.addFunction("h_sum", hSum, null);
+    try env.addFunction("h_ident", hIdent, null);
+    try env.addFunction("h_call", hCall, null);
+    try env.addFunction("h_twice", hTwice, null);
+    try env.addFunction("lipsum", hConst, null);
+}
+
+fn hEcho(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    var aw: std.Io.Writer.Allocating = .init(ctx.arena);
+    aw.writer.writeAll("<") catch return error.OutOfMemory;
+    for (args.pos, 0..) |p, i| {
+        if (i != 0) aw.writer.writeAll(",") catch return error.OutOfMemory;
+        aw.writer.writeAll(try ctx.toStr(p)) catch return error.OutOfMemory;
+    }
+    aw.writer.writeAll("|") catch return error.OutOfMemory;
+    for (args.kw, 0..) |k, i| {
+        if (i != 0) aw.writer.writeAll(",") catch return error.OutOfMemory;
+        aw.writer.print("{s}={s}", .{ k.name, try ctx.toStr(k.value) }) catch return error.OutOfMemory;
+    }
+    aw.writer.writeAll(">") catch return error.OutOfMemory;
+    return Value.str(aw.written());
+}
+
+fn hSafe(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    try args.expect(1, 1);
+    const s = try ctx.toStr(args.pos[0]);
+    return Value.markup(std.mem.concat(ctx.arena, u8, &.{ "<i>", s, "</i>" }) catch return error.OutOfMemory);
+}
+
+fn hFail(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    return ctx.failWith(error.HostFailed, "boom {d}", .{args.pos.len});
+}
+
+fn hSum(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    _ = ctx;
+    try args.expect(0, std.math.maxInt(usize));
+    var total: i64 = 0;
+    for (args.pos) |p| {
+        if (p != .integer) return error.BadArgument;
+        total = std.math.add(i64, total, p.integer) catch return error.OutOfRange;
+    }
+    return .{ .integer = total };
+}
+
+fn hIdent(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    _ = ctx;
+    if (args.pos.len + args.kw.len != 1) return error.BadArgument;
+    return args.get(0, "x") orelse error.BadArgument;
+}
+
+fn hCall(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    if (args.pos.len == 0 or args.kw.len != 0) return error.BadArgument;
+    return ctx.call(args.pos[0], .{ .pos = args.pos[1..] });
+}
+
+fn hTwice(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    if (args.pos.len != 0 or args.kw.len != 1 or !std.mem.eql(u8, args.kw[0].name, "caller")) return error.BadArgument;
+    const a = try ctx.call(args.kw[0].value, .{});
+    const b = try ctx.call(args.kw[0].value, .{});
+    if (a != .string or b != .string) return error.BadArgument;
+    const joined = std.mem.concat(ctx.arena, u8, &.{ a.string.bytes, b.string.bytes }) catch return error.OutOfMemory;
+    return .{ .string = .{ .bytes = joined, .safe = a.string.safe and b.string.safe } };
+}
+
+fn hConst(user: ?*anyopaque, ctx: *Ctx, args: Args) Error!Value {
+    _ = user;
+    _ = ctx;
+    _ = args;
+    return Value.str("L");
 }
 
 pub const Outcome = union(enum) {
@@ -108,6 +201,7 @@ pub fn renderCase(gpa: std.mem.Allocator, c: Case) !Outcome {
         .keep_trailing_newline = c.keep_trailing_newline,
     }, map.loader());
     defer env.deinit();
+    if (c.host) try registerHost(&env);
 
     var diag: jinja.Diagnostic = .{};
     var tmpl = env.compile(c.template, &diag) catch return .{ .failed = "compile error" };

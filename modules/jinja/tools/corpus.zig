@@ -52,6 +52,10 @@ pub const Case = struct {
     /// The reference is expected to raise. We then require that we fail too —
     /// with any error, since the exception *types* are Python's, not ours.
     expect_error: bool = false,
+    /// Register the fixed set of host functions (`h_echo`, `h_safe`, ... and a
+    /// replacement `lipsum`) on both sides: `reference.py` as `env.globals`
+    /// entries, `src/conform.zig` through `Environment.addFunction`.
+    host: bool = false,
 };
 
 pub const cases = [_]Case{
@@ -1169,6 +1173,74 @@ pub const cases = [_]Case{
     .{ .name = "shadow_value_lipsum", .template = "{{ lipsum }}|{{ lipsum is defined }}|{{ lipsum is callable }}", .context = "{\"lipsum\": 5}" },
     .{ .name = "shadow_loop_not_recursive", .template = "{% for i in [1] %}{{ loop(1) }}{% endfor %}", .expect_error = true },
     .{ .name = "shadow_loop_set", .template = "{% for i in [1] %}{% set loop = 3 %}{{ loop(1) }}{% endfor %}", .expect_error = true },
+
+    // ── host functions (Environment.addFunction); the set is reference.py host_functions() ──
+    .{ .name = "host_pos_kw", .template = "{{ h_echo(1, 'a', k=2, z='q') }}", .host = true },
+    .{ .name = "host_no_args", .template = "{{ h_echo() }}", .host = true },
+    .{ .name = "host_unsafe_result_escaped", .template = "{{ h_echo('<x>', k='&') }}", .autoescape = true, .host = true },
+    .{ .name = "host_unsafe_result_plain", .template = "{{ h_echo('<x>', k='&') }}", .host = true },
+    .{ .name = "host_markup_result_kept", .template = "{{ h_safe('<x>') }}", .autoescape = true, .host = true },
+    .{ .name = "host_markup_result_plain", .template = "{{ h_safe('<x>') }}", .host = true },
+    .{ .name = "host_result_filtered_unsafe", .template = "{{ h_echo(1)|upper }}", .autoescape = true, .host = true },
+    .{ .name = "host_result_filtered_markup", .template = "{{ h_safe('a')|upper }}|{{ h_safe('a')|e }}", .autoescape = true, .host = true },
+    .{ .name = "host_result_safe_filter", .template = "{{ h_echo('<')|safe }}", .autoescape = true, .host = true },
+    .{ .name = "host_arg_markup_stays_markup", .template = "{{ h_ident(h_safe('<b>')) }}", .autoescape = true, .host = true },
+    .{ .name = "host_arg_unsafe", .template = "{{ h_ident('<b>') }}", .autoescape = true, .host = true },
+    .{ .name = "host_set_shadows", .template = "{% set h_echo = 3 %}{{ h_echo(1) }}", .expect_error = true, .host = true },
+    .{ .name = "host_ctx_int_shadows", .template = "{{ h_echo(1) }}", .context = "{\"h_echo\": 5}", .expect_error = true, .host = true },
+    .{ .name = "host_ctx_str_shadows_value", .template = "{{ h_echo }}|{{ h_echo is callable }}", .context = "{\"h_echo\": \"x\"}", .host = true },
+    .{ .name = "host_macro_shadows", .template = "{% macro h_echo(a) %}M{{ a }}{% endmacro %}{{ h_echo(1) }}", .host = true },
+    .{ .name = "host_for_target_shadows", .template = "{% for h_echo in [1] %}{{ h_echo(1) }}{% endfor %}", .expect_error = true, .host = true },
+    .{ .name = "host_replaces_builtin_lipsum", .template = "{{ lipsum() }}|{{ lipsum(3, html=false) }}", .host = true },
+    .{ .name = "host_builtin_shadowed_by_ctx", .template = "{{ lipsum() }}", .context = "{\"lipsum\": 5}", .expect_error = true, .host = true },
+    .{ .name = "host_builtin_shadowed_by_set", .template = "{% set lipsum = 5 %}{{ lipsum() }}", .expect_error = true, .host = true },
+    .{ .name = "host_value_is_callable", .template = "{{ h_echo is callable }}|{{ h_echo is defined }}|{{ h_echo is undefined }}|{{ h_echo is mapping }}|{{ h_echo is iterable }}|{{ h_echo is string }}|{{ h_echo is number }}|{{ h_echo is sequence }}|{{ h_echo is none }}", .host = true },
+    .{ .name = "host_truthy", .template = "{% if h_echo %}T{% else %}F{% endif %}|{{ h_echo|default(1) is callable }}", .host = true },
+    .{ .name = "host_in_list_call", .template = "{% for f in [h_echo, h_ident] %}{{ f(1) }}{% endfor %}", .host = true },
+    .{ .name = "host_subscript_call", .template = "{% set fs = [h_ident] %}{{ fs[0](2) }}|{{ fs.0(3) }}", .host = true },
+    .{ .name = "host_paren_call", .template = "{{ (h_ident)(3) }}|{{ (h_ident if true else h_echo)(4) }}", .host = true },
+    .{ .name = "host_map_attr_call", .template = "{% set d = {'f': h_ident} %}{{ d.f(4) }}|{{ d['f'](5) }}", .host = true },
+    .{ .name = "host_namespace_attr_call", .template = "{% set ns = namespace(f=h_ident) %}{{ ns.f(6) }}", .host = true },
+    .{ .name = "host_call_block", .template = "{% call h_twice() %}x{% endcall %}", .host = true },
+    .{ .name = "host_call_block_autoescape", .template = "{% call h_twice() %}<{{ '&' }}>{% endcall %}", .autoescape = true, .host = true },
+    .{ .name = "host_call_block_two_caller", .template = "{% call h_echo(1, caller=2) %}x{% endcall %}", .expect_error = true, .host = true },
+    .{ .name = "host_ctx_call_macro", .template = "{% macro m(x) %}[{{ x }}]{% endmacro %}{{ h_call(m, 7) }}", .host = true },
+    .{ .name = "host_ctx_call_function", .template = "{{ h_call(h_ident, 8) }}|{{ h_call(h_sum, 1, 2) }}", .host = true },
+    .{ .name = "host_ctx_call_not_callable", .template = "{{ h_call(3) }}", .expect_error = true, .host = true },
+    .{ .name = "host_recursion_through_macro", .template = "{% macro m(n) %}{{ h_call(m, n + 1) }}{% endmacro %}{{ m(0) }}", .expect_error = true, .host = true },
+    .{ .name = "host_include_sees_function", .template = "{% include 'inc' %}", .templates = &.{.{ .name = "inc", .source = "i={{ h_ident(1) }}" }}, .host = true },
+    .{ .name = "host_import_macro_sees_function", .template = "{% import 'm' as m %}{{ m.x() }}", .templates = &.{.{ .name = "m", .source = "{% macro x() %}{{ h_ident(2) }}{% endmacro %}" }}, .host = true },
+    .{ .name = "host_import_without_context", .template = "{% import 'm' as m without context %}{{ m.x() }}", .templates = &.{.{ .name = "m", .source = "{% macro x() %}{{ h_ident(2) }}{% endmacro %}" }}, .host = true },
+    .{ .name = "host_import_not_reexported", .template = "{% import 'm' as m %}{{ m.h_ident(1) }}", .templates = &.{.{ .name = "m", .source = "{{ 1 }}" }}, .expect_error = true, .host = true },
+    .{ .name = "host_fail_raises", .template = "{{ h_fail(1) }}", .expect_error = true, .host = true },
+    .{ .name = "host_fail_in_include", .template = "{% include 'inc' %}", .templates = &.{.{ .name = "inc", .source = "x\n{{ h_fail() }}" }}, .expect_error = true, .host = true },
+    .{ .name = "host_arity_missing", .template = "{{ h_ident() }}", .expect_error = true, .host = true },
+    .{ .name = "host_arity_extra", .template = "{{ h_ident(1, 2) }}", .expect_error = true, .host = true },
+    .{ .name = "host_arity_keyword", .template = "{{ h_ident(x=1) }}", .host = true },
+    .{ .name = "host_sum", .template = "{{ h_sum(1, 2, 3) }}|{{ h_sum(*[4, 5]) }}|{{ h_sum() }}|{{ h_sum(*range(5)) }}", .host = true },
+    .{ .name = "host_sum_wrong_kind", .template = "{{ h_sum(1, 'a') }}", .expect_error = true, .host = true },
+    .{ .name = "host_undefined_arg_lenient", .template = "{{ h_echo(nothere) }}", .host = true },
+    .{ .name = "host_undefined_arg_strict", .template = "{{ h_echo(nothere) }}", .strict = true, .expect_error = true, .host = true },
+    .{ .name = "host_undefined_callee", .template = "{{ nothere() }}", .expect_error = true, .host = true },
+    .{ .name = "host_in_filter_block", .template = "{% filter upper %}{{ h_echo(1) }}{% endfilter %}", .host = true },
+    .{ .name = "host_in_set_block", .template = "{% set x %}{{ h_echo(1) }}{% endset %}{{ x }}", .host = true },
+    .{ .name = "host_in_loop", .template = "{% for i in range(3) %}{{ h_echo(i) }}{% endfor %}", .host = true },
+    .{ .name = "host_nested_calls", .template = "{{ h_ident(h_ident(h_sum(1, h_sum(2, 3)))) }}", .host = true },
+    .{ .name = "host_result_arithmetic", .template = "{{ h_sum(1, 2) + 1 }}|{{ h_sum(1, 2) * 2 }}", .host = true },
+    .{ .name = "host_result_attr", .template = "{{ h_ident({'a': [1, 2]}).a[1] }}", .host = true },
+    .{ .name = "host_identity_eq", .template = "{{ h_echo == h_echo }}|{{ h_echo == h_ident }}|{{ h_echo != h_ident }}|{{ h_echo in [h_echo] }}|{{ h_echo in [h_ident] }}", .host = true },
+    .{ .name = "host_identity_dict_key", .template = "{{ {h_echo: 1}[h_echo] }}", .host = true },
+    .{ .name = "host_identity_unique", .template = "{{ [h_echo, h_ident, h_echo]|unique|list|length }}", .host = true },
+    .{ .name = "host_identity_first", .template = "{{ [h_echo, h_ident]|first == h_echo }}", .host = true },
+    .{ .name = "host_sort_error", .template = "{{ [h_ident, h_echo]|sort }}", .expect_error = true, .host = true },
+    .{ .name = "host_groupby_error", .template = "{{ [h_ident, h_echo]|groupby('x') }}", .expect_error = true, .host = true },
+    .{ .name = "host_length_error", .template = "{{ h_echo|length }}", .expect_error = true, .host = true },
+    .{ .name = "host_list_error", .template = "{{ h_echo|list }}", .expect_error = true, .host = true },
+    .{ .name = "host_tojson_error", .template = "{{ h_echo|tojson }}", .expect_error = true, .host = true },
+    .{ .name = "host_add_error", .template = "{{ h_echo + 1 }}", .expect_error = true, .host = true },
+    .{ .name = "host_first_error", .template = "{{ h_echo|first }}", .expect_error = true, .host = true },
+    .{ .name = "host_join_error", .template = "{{ h_echo|join }}", .expect_error = true, .host = true },
+    .{ .name = "host_map_name_error", .template = "{{ [1]|map(h_echo)|list }}", .expect_error = true, .host = true },
 };
 
 // Case names must be unique — they are the key the transcript is read back
@@ -1206,8 +1278,8 @@ pub fn toJson(gpa: std.mem.Allocator) ![]u8 {
         }
         try w.writeAll("}");
         try w.print(
-            ",\"autoescape\":{},\"strict\":{},\"trim_blocks\":{},\"lstrip_blocks\":{},\"keep_trailing_newline\":{},\"expect_error\":{}}}",
-            .{ c.autoescape, c.strict, c.trim_blocks, c.lstrip_blocks, c.keep_trailing_newline, c.expect_error },
+            ",\"autoescape\":{},\"strict\":{},\"trim_blocks\":{},\"lstrip_blocks\":{},\"keep_trailing_newline\":{},\"expect_error\":{},\"host\":{}}}",
+            .{ c.autoescape, c.strict, c.trim_blocks, c.lstrip_blocks, c.keep_trailing_newline, c.expect_error, c.host },
         );
     }
     try w.writeAll("]\n");
