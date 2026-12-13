@@ -917,6 +917,11 @@ pub const seccomp = struct {
         /// profiling mode: nothing breaks, and the audit log names every
         /// syscall the list would have refused.
         log,
+        /// Suspend the calling thread and hand the call to a supervisor that holds
+        /// the listener descriptor (`SECCOMP_RET_USER_NOTIF`, Linux 5.0+). Install
+        /// with `installListener`, supervise with `notify`. Without a listener
+        /// (a filter installed by `install`) the call fails with `ENOSYS`.
+        user_notif,
         /// Let the call run. Only meaningful as a `Rule.action`, or as the
         /// `buildRules` default of a deny-list; `build`/`buildWx` refuse it as
         /// a deny action (`error.InvalidAction`) — it would deny nothing.
@@ -949,6 +954,7 @@ pub const seccomp = struct {
     const ret_errno = linux.SECCOMP.RET.ERRNO;
     const ret_trap = linux.SECCOMP.RET.TRAP;
     const ret_log = linux.SECCOMP.RET.LOG;
+    const ret_user_notif = linux.SECCOMP.RET.USER_NOTIF;
     const ret_data_mask = linux.SECCOMP.RET.DATA;
 
     fn actionWord(a: Action) u32 {
@@ -958,6 +964,7 @@ pub const seccomp = struct {
             .errno => |e| ret_errno | (@as(u32, e) & ret_data_mask),
             .trap => ret_trap,
             .log => ret_log,
+            .user_notif => ret_user_notif,
             .allow => ret_allow,
         };
     }
@@ -1160,6 +1167,64 @@ pub const seccomp = struct {
         // here is the tid of the first thread whose sync failed, not proof
         // of success.
         if (rc != 0) return error.ThreadSyncFailed;
+    }
+
+    /// User-notification supervision (`Action.user_notif`): receive, answer,
+    /// inject descriptors, read the target's memory. See `notify.zig` for the
+    /// race rules.
+    pub const notify = @import("notify.zig");
+
+    pub const ListenerError = error{
+        /// `seccomp(2)` failed (bad program, no `CONFIG_SECCOMP_FILTER`, kernel
+        /// older than 5.0, a flag the kernel does not know).
+        SeccompFailed,
+        /// EACCES: neither `PR_SET_NO_NEW_PRIVS` nor `CAP_SYS_ADMIN`.
+        NoNewPrivsRequired,
+        /// `Options.tsync`: the filter could not be put on every thread (one of
+        /// them has its own filter that the new one would have to stack on, or
+        /// lacks `no_new_privs`). It is installed on NO thread and no
+        /// listener exists.
+        ThreadSyncFailed,
+        /// EBUSY: this thread's filter chain already has a listener (the kernel
+        /// allows one per chain and refuses a second).
+        ListenerExists,
+    } || notify.SizeError;
+
+    pub const ListenerOptions = struct {
+        /// Put the filter on every thread of the process (`TSYNC`, with
+        /// `TSYNC_ESRCH` so that a failure is reported as an error and not as a
+        /// positive tid in place of the descriptor).
+        tsync: bool = false,
+        /// `WAIT_KILLABLE_RECV` (Linux 5.19): a target waiting for its
+        /// notification to be RECEIVED can be killed by a fatal signal even
+        /// with no supervisor running. A kernel without it refuses the install.
+        killable_recv: bool = false,
+    };
+
+    /// Install `prog` (built with `build`/`buildRules` whose deny or rule action
+    /// is `.user_notif`) and return the notifier of this filter
+    /// (`SECCOMP_FILTER_FLAG_NEW_LISTENER`). Irreversible, needs
+    /// `PR_SET_NO_NEW_PRIVS` like `install`. The calling thread is a target from
+    /// now on: it must not be the one that answers (rule 6 of `notify`); pass
+    /// the descriptor to a supervisor that was forked before, or take it with
+    /// `Notifier.takeFrom`.
+    pub fn installListener(prog: []const SockFilter, options: ListenerOptions) ListenerError!notify.Notifier {
+        if (prog.len == 0 or prog.len > std.math.maxInt(u16)) return error.SeccompFailed;
+        // The struct sizes are checked BEFORE the irreversible install.
+        const sizes = try notify.checkedSizes();
+        const fprog = SockFprog{ .len = @intCast(prog.len), .filter = prog.ptr };
+        var flags: u32 = linux.SECCOMP.FILTER_FLAG.NEW_LISTENER;
+        if (options.tsync) flags |= linux.SECCOMP.FILTER_FLAG.TSYNC | linux.SECCOMP.FILTER_FLAG.TSYNC_ESRCH;
+        if (options.killable_recv) flags |= notify.FILTER_FLAG_WAIT_KILLABLE_RECV;
+        const rc = linux.syscall3(.seccomp, linux.SECCOMP.SET_MODE_FILTER, flags, @intFromPtr(&fprog));
+        switch (linux.errno(rc)) {
+            .SUCCESS => {},
+            .ACCES => return error.NoNewPrivsRequired,
+            .SRCH => return error.ThreadSyncFailed,
+            .BUSY => return error.ListenerExists,
+            else => return error.SeccompFailed,
+        }
+        return .{ .fd = @intCast(rc), .sizes = sizes };
     }
 
     /// Candidate syscall names for a generic non-blocking network server's hot
@@ -4448,6 +4513,7 @@ test "Ruleset.deinit is idempotent: a second call does not close a descriptor th
 // refAllDecls keeps every pub decl (and its doc examples) compiled + linked.
 test {
     testing.refAllDecls(@This());
+    _ = @import("notify_test.zig");
 }
 
 test "landlock access mask: RESOLVE_UNIX is handled from ABI 9, not before" {
