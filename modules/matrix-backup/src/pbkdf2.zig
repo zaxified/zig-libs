@@ -109,3 +109,13 @@ test "zero rounds are refused" {
     var dk: [8]u8 = undefined;
     try testing.expectError(error.WeakParameters, pbkdf2(&dk, "p", "s", 0));
 }
+
+test "an output of 2^32 - 1 blocks or more is refused before anything is written" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    // RFC 8018 §5.2 allows dkLen up to and including (2^32 - 1) * hLen; std's pbkdf2 and this one stop
+    // just before it (256 GiB, nobody's key). The slice is never touched: the refusal comes first.
+    const dangling: [*]u8 = @ptrFromInt(4096);
+    const limit = @as(usize, std.math.maxInt(u32)) * mac_length;
+    try testing.expectError(error.OutputTooLong, pbkdf2(dangling[0..limit], "p", "s", 1));
+    try testing.expectError(error.OutputTooLong, pbkdf2(dangling[0 .. limit + mac_length], "p", "s", 1));
+}

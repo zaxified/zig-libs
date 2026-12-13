@@ -3671,6 +3671,27 @@ test "serve: multi-range request answers 206 multipart/byteranges, byte for byte
     try testing.expectEqual(@as(usize, 0), bodyOf(head).len);
 }
 
+test "serve: multi-range keeps the file's Content-Type for the parts up to 256 bytes, longer is refused unsafe-to-serve" {
+    var fx = try Fixture.init();
+    defer fx.deinit();
+    var long_buf: [257]u8 = undefined;
+    @memset(&long_buf, 'a');
+    @memcpy(long_buf[0..5], "text/");
+    for ([_]usize{ 256, 257 }) |n| {
+        const ov = [_]MimeOverride{.{ .ext = "txt", .media_type = long_buf[0..n] }};
+        var h = Handler.init(testing.io, fx.root, .{ .mime_overrides = &ov });
+        var out: [4096]u8 = undefined;
+        const resp = rangeReq(&h, "", "GET", "bytes=0-2,6-8", &out);
+        if (n == 256) {
+            try testing.expectEqual(@as(u16, 206), statusOf(resp));
+            try testing.expect(mem.find(u8, bodyOf(resp), long_buf[0..n]) != null);
+        } else {
+            // The part headers cannot carry the type: a response without it would be sniffed, so a 500 and no body.
+            try testing.expectEqual(@as(u16, 500), statusOf(resp));
+        }
+    }
+}
+
 test "serve: multi-range ranges are served in request order, overlaps and repeats included" {
     var fx = try Fixture.init();
     defer fx.deinit();

@@ -441,6 +441,8 @@ test "refusals, each by its error" {
         .{ "matrix:u/a:not%20a%20server", error.InvalidServerName },
         .{ "matrix:u/a:b c", error.InvalidUrl },
         .{ "matrix:u/a:b\n", error.InvalidUrl },
+        .{ "matrix:u/a:b\x7f", error.InvalidUrl },
+        .{ "matrix:e/ev/e/ev2", error.UnknownIdentifierPair },
         .{ "matrix:u/%zz:b", error.InvalidEscape },
         .{ "matrix:u/a:b%4", error.InvalidEscape },
         .{ "matrix:u/%FF:b", error.InvalidCharacter },
@@ -518,4 +520,15 @@ test "write: an identifier with every awkward byte reads back" {
     const to_back = try parseMatrixTo(arena.allocator(), to_text);
     try testing.expectEqualStrings(id_text, to_back.entity.event.room.id.raw);
     try testing.expectEqualStrings("[::1]", to_back.via[0].host);
+}
+
+test "write: the bytes both encodings keep stay bare" {
+    var buf: [128]u8 = undefined;
+    // Path set (what ruma leaves): `!`, `;`, `_`, `z`, `~`, `-`, `.`, `:` and the rest of the unreserved and sub-delimiters.
+    const room: Link = .{ .entity = .{ .room = try RoomId.parse("!a;_z~-.:x.org") }, .action = null };
+    try testing.expectEqualStrings("https://matrix.to/#/!a;_z~-.:x.org", try written(writeMatrixTo, &buf, room));
+    try testing.expectEqualStrings("matrix:roomid/a;_z~-.:x.org", try written(writeUri, &buf, room));
+    // Query set: alphanumerics and `-._~` only.
+    const other: Link = .{ .entity = room.entity, .action = .{ .other = "a-b.c_d~e;f" } };
+    try testing.expectEqualStrings("matrix:roomid/a;_z~-.:x.org?action=a-b.c_d~e%3Bf", try written(writeUri, &buf, other));
 }

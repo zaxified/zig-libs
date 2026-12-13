@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — Tests only: delta mutation of the custom-function parser and evaluator and the Normalized Path order (93/101, 8 equivalent); new tests for escapes, name limits, the registry limit and the work charged to function arguments and results.
 - **2026-12-12** — **ADDED** custom functions: `compileWith(a, text, diag, fns)`, `Function`, `FnType`, `FnValue`, `FnError`, `FnEnv`, with RFC 9535 §2.4.3 well-typedness checked when the path is compiled; and `sortLocated`, `deduplicateLocated`, `compareNormalizedPaths` (theory/jsonpath's order). `compile` is `compileWith` with no functions and behaves as before. **Source-visible:** `Error` gains `FunctionFailed` (a function returned `error.Failed` or a result of the wrong type); a caller that switches over `Error` exhaustively needs one more prong. `compileWith` alone can return `error.InvalidRegistry`; `CompileError` is unchanged.
 - **2026-12-11** — A declared column of `dataframe`'s new `.map` type is `error.UnsupportedColumnType`, as `.array` is (the spec cannot carry its key and value types). No other change.
 - **2026-12-08** — Tests only (no behaviour change): `src/mutation_test.zig`, 18 tests from a whole-module mutation run over `root.zig` (limits at their exact boundary, surrogate-pair edges, Normalized Path escapes, the permissive dialect's corners); the card's mutation score is now whole-module.
