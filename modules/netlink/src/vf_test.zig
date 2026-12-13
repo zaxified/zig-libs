@@ -148,3 +148,74 @@ test "parse: wrong-width settings are skipped, truncations never crash" {
         while (it.next() catch null) |_| {}
     }
 }
+
+test "build: VfSpec with only a broadcast or only a minimum rate is complete; an empty broadcast is refused" {
+    const gpa = testing.allocator;
+    try testing.expect(std.meta.isError(root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 0, .broadcast = &.{} } })));
+    const b = try root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 0, .broadcast = &.{ 0xff, 0xff, 0xff, 0xff, 0xff, 0xff } } });
+    defer gpa.free(b);
+    // Minimum rate alone is sent as IFLA_VF_RATE with a zero maximum.
+    const r = try root.builders.linkSet(gpa, 1, 11, .{ .vf = .{ .vf = 4, .min_tx_rate = 7 } });
+    defer gpa.free(r);
+    const v = try firstVf(r);
+    try testing.expectEqual(@as(?u32, 7), v.min_tx_rate);
+    try testing.expectEqual(@as(?u32, 0), v.max_tx_rate);
+}
+
+fn walk(gpa: std.mem.Allocator, attrs: []const struct { t: u16, d: []const u8 }) !vf.VfInfo {
+    var inner: std.ArrayList(u8) = .empty;
+    defer inner.deinit(gpa);
+    for (attrs) |a| try codec.appendAttr(gpa, &inner, a.t, a.d);
+    var outer: std.ArrayList(u8) = .empty;
+    defer outer.deinit(gpa);
+    try codec.appendAttr(gpa, &outer, 7, &.{ 1, 2, 3, 4 }); // not an IFLA_VF_INFO: skipped
+    try codec.appendAttr(gpa, &outer, 1, inner.items);
+    var it = vf.VfIterator.init(outer.items);
+    return (try it.next()).?;
+}
+
+test "parse: widths are strict, plain VLAN beats the list, a short list entry is ignored" {
+    const gpa = testing.allocator;
+    const z: [40]u8 = @splat(0);
+    // One byte too many on every fixed-size setting: all ignored.
+    const v = try walk(gpa, &.{
+        .{ .t = 1, .d = z[0..37] }, // MAC 36 + 1
+        .{ .t = 13, .d = z[0..33] }, // BROADCAST 32 + 1
+        .{ .t = 2, .d = z[0..13] }, // VLAN 12 + 1
+        .{ .t = 3, .d = z[0..9] }, // TX_RATE 8 + 1
+        .{ .t = 6, .d = z[0..13] }, // RATE 12 + 1
+        .{ .t = 4, .d = z[0..9] },
+        .{ .t = 5, .d = z[0..9] },
+        .{ .t = 7, .d = z[0..9] },
+        .{ .t = 9, .d = z[0..9] },
+    });
+    try testing.expect(v.mac == null and v.broadcast == null and v.vlan == null and v.tx_rate == null and
+        v.min_tx_rate == null and v.spoofchk == null and v.link_state == null and v.rss_query_en == null and v.trust == null);
+
+    // The QoS of a plain VLAN attribute is word 2 (not the id).
+    var vl: [12]u8 = undefined;
+    std.mem.writeInt(u32, vl[0..4], 1, native_endian);
+    std.mem.writeInt(u32, vl[4..8], 100, native_endian);
+    std.mem.writeInt(u32, vl[8..12], 3, native_endian);
+    const p = try walk(gpa, &.{.{ .t = 2, .d = &vl }});
+    try testing.expectEqual(@as(u8, 3), p.vlan.?.qos);
+
+    // Both IFLA_VF_VLAN and a list: the plain one stays.
+    var entry: [16]u8 = @splat(0);
+    std.mem.writeInt(u32, entry[4..8], 200, native_endian);
+    std.mem.writeInt(u16, entry[12..14], 0x88a8, .big);
+    var lst: std.ArrayList(u8) = .empty;
+    defer lst.deinit(gpa);
+    try codec.appendAttr(gpa, &lst, 1, &entry);
+    const both = try walk(gpa, &.{ .{ .t = 2, .d = &vl }, .{ .t = 12, .d = lst.items } });
+    try testing.expectEqual(@as(u16, 100), both.vlan.?.id);
+    try testing.expectEqual(@as(u16, 1), both.vlan_list_count);
+
+    // A list entry without the ethertype field (12 bytes) is skipped, not read past.
+    var short: std.ArrayList(u8) = .empty;
+    defer short.deinit(gpa);
+    try codec.appendAttr(gpa, &short, 1, entry[0..12]);
+    const s = try walk(gpa, &.{.{ .t = 12, .d = short.items }});
+    try testing.expect(s.vlan == null);
+    try testing.expectEqual(@as(u16, 0), s.vlan_list_count);
+}

@@ -1119,3 +1119,39 @@ test "build: resilient needs a group, not fdb, and buckets other than 0" {
     const ok = try e.buildNexthopRequest(gpa, 1, e.RTM_NEWNEXTHOP, 0, .{ .id = 3, .group = &.{.{ .id = 1 }}, .resilient = .{} });
     gpa.free(ok);
 }
+
+test "parse: NHA_RES_GROUP reads the unbalanced time; a nine-byte u64 is ignored" {
+    var inner: [4 + 8 + 4 + 9 + 3]u8 = undefined;
+    var n: usize = 0;
+    var hdr: [4]u8 = undefined;
+    std.mem.writeInt(u16, hdr[0..2], 12, native_endian);
+    std.mem.writeInt(u16, hdr[2..4], 4, native_endian); // NHA_RES_GROUP_UNBALANCED_TIME
+    @memcpy(inner[n..][0..4], &hdr);
+    n += 4;
+    std.mem.writeInt(u64, inner[n..][0..8], 4242, native_endian);
+    n += 8;
+    var payload: [8 + 4 + inner.len]u8 = @splat(0);
+    std.mem.writeInt(u16, payload[8..10], @intCast(4 + n), native_endian);
+    std.mem.writeInt(u16, payload[10..12], 12, native_endian); // NHA_RES_GROUP
+    @memcpy(payload[12..][0..n], inner[0..n]);
+    // Needs an NHA_ID to be a nexthop at all.
+    var full: [8 + 8 + 4 + 4 + 8]u8 = @splat(0);
+    std.mem.writeInt(u16, full[8..10], 8, native_endian);
+    std.mem.writeInt(u16, full[10..12], 1, native_endian);
+    std.mem.writeInt(u32, full[12..16], 77, native_endian);
+    std.mem.writeInt(u16, full[16..18], @intCast(4 + n), native_endian);
+    std.mem.writeInt(u16, full[18..20], 12, native_endian);
+    @memcpy(full[20..][0..n], inner[0..n]);
+    const nh = (try e.parseNexthop(full[0 .. 20 + n])).?;
+    try testing.expectEqual(@as(u64, 4242), nh.res.?.unbalanced_time);
+    // The same attribute with 9 data bytes is not a u64.
+    var wide: [8 + 8 + 4 + 4 + 9 + 3]u8 = @splat(0);
+    @memcpy(wide[0..16], full[0..16]);
+    std.mem.writeInt(u16, wide[16..18], 4 + 4 + 9, native_endian);
+    std.mem.writeInt(u16, wide[18..20], 12, native_endian);
+    std.mem.writeInt(u16, wide[20..22], 4 + 9, native_endian);
+    std.mem.writeInt(u16, wide[22..24], 4, native_endian);
+    @memset(wide[24..33], 0xff);
+    const nh2 = (try e.parseNexthop(wide[0..36])).?;
+    try testing.expectEqual(@as(u64, 0), nh2.res.?.unbalanced_time);
+}
