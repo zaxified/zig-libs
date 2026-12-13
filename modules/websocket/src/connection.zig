@@ -218,6 +218,10 @@ pub const Connection = struct {
     /// `compressed_buf`; used only inside `receive`, so connections that
     /// never receive concurrently may share one.
     inflate_window: ?*deflate.Window = null,
+    /// The decoder of a peer that keeps its context (`enableDeflateParams`),
+    /// instead of `inflate_window`. Poisoned by any failure that loses a
+    /// compressed message.
+    inflater: ?*deflate.Inflater = null,
     /// The fragmented message in progress is compressed (its first frame
     /// had RSV1): continuations go to `compressed_buf`, and UTF-8 is checked
     /// once, after decompression.
@@ -256,6 +260,38 @@ pub const Connection = struct {
         if (buf.len <= deflate.inflate_tail.len) return error.BufferTooSmall;
         self.compressed_buf = buf;
         self.inflate_window = window;
+        self.inflater = null;
+    }
+
+    pub const DeflateSetupError = error{
+        /// `buf` is not longer than `deflate.inflate_tail.len`.
+        BufferTooSmall,
+        /// The peer keeps its context (`Params.peerKeepsContext`) but no
+        /// `Inflater` was given; running without one would corrupt every
+        /// message after the first.
+        MissingInflater,
+        /// The peer does not keep its context and no `window` was given.
+        MissingWindow,
+    };
+
+    /// `enableDeflate` for what the handshake agreed on (`params`, from
+    /// `ServerAccept.deflate` / `ClientVerifyResult.deflate`): a peer that
+    /// keeps its context needs `inflater`, any other needs `window`. The
+    /// unused one may be passed and is ignored, so it cannot change the
+    /// result. With deflate left off on every error.
+    pub fn enableDeflateParams(self: *Connection, buf: []u8, params: deflate.Params, window: ?*deflate.Window, inflater: ?*deflate.Inflater) DeflateSetupError!void {
+        if (buf.len <= deflate.inflate_tail.len) return error.BufferTooSmall;
+        if (params.peerKeepsContext(self.role)) {
+            const i = inflater orelse return error.MissingInflater;
+            self.compressed_buf = buf;
+            self.inflate_window = null;
+            self.inflater = i;
+        } else {
+            const wnd = window orelse return error.MissingWindow;
+            self.compressed_buf = buf;
+            self.inflate_window = wnd;
+            self.inflater = null;
+        }
     }
 
     pub const Message = struct { opcode: frame.Opcode, payload: []const u8 };
@@ -423,6 +459,11 @@ pub const Connection = struct {
         self.text_utf8 = .{};
         self.partial_text = .{};
         self.compressed_len = 0;
+        // A compressed message dropped half way is missing from our window:
+        // the peer's context and ours differ from now on.
+        if (self.fragment_compressed) if (self.inflater) |i| {
+            i.poisoned = true;
+        };
         self.fragment_compressed = false;
     }
 
@@ -632,9 +673,13 @@ pub const Connection = struct {
     fn appendCompressed(self: *Connection, payload: []const u8) Error!void {
         // `receiveFrame` takes a frame the caller parsed: RSV1 there without
         // `enableDeflate` is the peer's protocol error, not a null unwrap.
-        if (self.inflate_window == null) return error.ReservedRsvBits;
+        if (self.inflate_window == null and self.inflater == null) return error.ReservedRsvBits;
         const cbuf = self.compressed_buf orelse return error.ReservedRsvBits;
-        if (self.compressed_len + payload.len + deflate.inflate_tail.len > cbuf.len) return error.MessageTooLarge;
+        if (self.compressed_len + payload.len + deflate.inflate_tail.len > cbuf.len) {
+            // This message is lost: with a kept context, so is the sync.
+            if (self.inflater) |i| i.poisoned = true;
+            return error.MessageTooLarge;
+        }
         @memcpy(cbuf[self.compressed_len..][0..payload.len], payload);
         self.compressed_len += payload.len;
     }
@@ -648,7 +693,11 @@ pub const Connection = struct {
         // `BufferTooSmall` cannot happen: `appendCompressed` keeps
         // `inflate_tail.len` bytes of room after the message. Mapped to the
         // cap error rather than added to `Error` (a shared error set).
-        const payload = deflate.inflate(self.compressed_buf.?, len, self.message_buf, self.inflate_window.?) catch |err| return switch (err) {
+        const result = if (self.inflater) |i|
+            i.inflate(self.compressed_buf.?, len, self.message_buf)
+        else
+            deflate.inflate(self.compressed_buf.?, len, self.message_buf, self.inflate_window.?);
+        const payload = result catch |err| return switch (err) {
             error.BufferTooSmall => error.MessageTooLarge,
             error.MessageTooLarge => error.MessageTooLarge,
             error.InvalidCompressedData => error.InvalidCompressedData,

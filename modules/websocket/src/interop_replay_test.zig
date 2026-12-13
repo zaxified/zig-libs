@@ -14,6 +14,7 @@ const std = @import("std");
 const frame = @import("frame.zig");
 const deflate = @import("deflate.zig");
 const Conn = @import("conn.zig").Conn;
+const tk = @import("takeover_test.zig");
 
 const testing = std.testing;
 
@@ -47,6 +48,8 @@ const captures = blk: {
             if (std.mem.eql(u8, family, "server") and std.mem.eql(u8, sc, "sping")) continue;
             for (.{ "coder", "gorilla" }) |lib| out = out ++ &[_]Capture{cap(family ++ "-" ++ sc ++ "@" ++ lib)};
         }
+        // Context takeover: coder only (gorilla v1.5.3 has none).
+        for (.{ "takeover", "frag-takeover" }) |sc| out = out ++ &[_]Capture{cap(family ++ "-" ++ sc ++ "@coder")};
     }
     break :blk out;
 };
@@ -59,7 +62,8 @@ fn replay(c: Capture) !void {
     const role: frame.Role = if (std.mem.eql(u8, c.name[0..family_end], "client")) .client else .server;
     const at = std.mem.findScalar(u8, c.name, '@').?;
     const sc = c.name[family_end + 1 .. at];
-    const deflating = std.mem.endsWith(u8, sc, "deflate");
+    const takeover = std.mem.endsWith(u8, sc, "takeover");
+    const deflating = std.mem.endsWith(u8, sc, "deflate") or takeover;
 
     const msg_buf = try gpa.alloc(u8, 2 << 20);
     defer gpa.free(msg_buf);
@@ -69,12 +73,18 @@ fn replay(c: Capture) !void {
     defer gpa.destroy(window);
     const comp = try gpa.create(deflate.Compressor);
     defer gpa.destroy(comp);
+    const inflater = try gpa.create(deflate.Inflater);
+    defer gpa.destroy(inflater);
+    inflater.init();
+    const cctx = try gpa.create(deflate.ContextCompressor);
+    defer gpa.destroy(cctx);
+    cctx.init();
     var obuf: [64]u8 = undefined;
 
     // A small reader buffer on purpose: the 1 MiB messages go the direct
     // way, everything else through the buffer.
     var src: std.Io.Reader = .fixed(c.bytes);
-    var rbuf: [16 * 1024]u8 = undefined;
+    var rbuf: [64 * 1024]u8 = undefined; // a compressed frame must fit whole (33000 random bytes under takeover)
     var in: std.Io.Reader = .{ .vtable = &.{ .stream = pass }, .buffer = &rbuf, .seek = 0, .end = 0 };
     pass_src = &src;
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -82,7 +92,15 @@ fn replay(c: Capture) !void {
     var prng: std.Random.DefaultPrng = .init(1);
     var conn: Conn = try .init(role, &in, &out.writer, msg_buf, .{
         .mask_random = if (role == .client) prng.random() else null,
-        .deflate = if (deflating) .{ .compressed_buf = cbuf, .window = window, .compressor = comp, .out_buf = &obuf } else null,
+        .deflate = if (!deflating) null else .{
+            .compressed_buf = cbuf,
+            .params = if (takeover) tk.both_keep else .{},
+            .window = window,
+            .compressor = comp,
+            .inflater = inflater,
+            .context_compressor = cctx,
+            .out_buf = &obuf,
+        },
         .max_frame_size = 2 << 20,
     });
 
@@ -90,8 +108,24 @@ fn replay(c: Capture) !void {
     defer gpa.free(expect_buf);
     var close_code: u16 = 1000;
     var close_reason: ?[]const u8 = null;
-    if (std.mem.eql(u8, sc, "deflate")) {
-        for (0..suite_count) |i| {
+    if (std.mem.eql(u8, sc, "deflate") or takeover and !std.mem.startsWith(u8, sc, "frag")) {
+        for (0..suite_count + @as(usize, if (takeover) 6 else 0)) |i| {
+            if (i >= suite_count) {
+                // The takeover suite's extras (go_oracle `suiteFor`).
+                const extras = [6]tk.Spec{
+                    .{ .text = true, .kind = .text, .n = 600, .seed = 3, .frags = 1 },
+                    .{ .text = false, .kind = .rand, .n = 33000, .seed = 5, .frags = 1 },
+                    .{ .text = true, .kind = .text, .n = 600, .seed = 3, .frags = 1 },
+                    .{ .text = true, .kind = .text, .n = 40000, .seed = 8, .frags = 1 },
+                    .{ .text = false, .kind = .rand, .n = 5000, .seed = 6, .frags = 1 },
+                    .{ .text = true, .kind = .text, .n = 0, .seed = 1, .frags = 1 },
+                };
+                const extra = extras[i - suite_count];
+                const m = try conn.readMessage();
+                try testing.expectEqual(@as(frame.Opcode, if (extra.text) .text else .binary), m.opcode);
+                try testing.expectEqualSlices(u8, tk.plainOf(expect_buf, extra), m.payload);
+                continue;
+            }
             const m = try conn.readMessage();
             if (i == suite_count - 1) {
                 try testing.expectEqual(frame.Opcode.text, m.opcode);
@@ -142,7 +176,7 @@ fn pass(r: *std.Io.Reader, w: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader
 }
 
 test "interop replay: coder and gorilla frames through Conn, both roles" {
-    try testing.expectEqual(@as(usize, 24), captures.len);
+    try testing.expectEqual(@as(usize, 28), captures.len);
     for (captures) |c| {
         replay(c) catch |err| {
             std.debug.print("replay {s}: {t}\n", .{ c.name, err });

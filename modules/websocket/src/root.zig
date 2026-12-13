@@ -22,7 +22,7 @@ const std = @import("std");
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "RFC 6455 WebSocket — handshake + frame layer (masking, fragmentation, UTF-8 validation, size caps), transport-agnostic client + server; permessage-deflate (no context takeover) and an optional read/write loop",
+    .doc = "RFC 6455 WebSocket — handshake + frame layer (masking, fragmentation, UTF-8 validation, size caps), transport-agnostic client + server; permessage-deflate (no context takeover by default, opt-in context takeover) and an optional read/write loop",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -50,7 +50,8 @@ pub const frame = @import("frame.zig");
 /// `connection.Connection`.
 pub const connection = @import("connection.zig");
 
-/// RFC 7692 permessage-deflate (no context takeover): the extension
+/// RFC 7692 permessage-deflate (no context takeover by default, opt-in context
+/// takeover with `Inflater` / `ContextCompressor`): the extension
 /// offer/response grammar, `Compressor` for sending and the bounded
 /// `inflate` that `Connection` uses once `enableDeflate` is called.
 pub const deflate = @import("deflate.zig");
@@ -77,4 +78,5 @@ test {
     _ = @import("proxy_e2e.zig");
     _ = @import("interop_replay_test.zig");
     _ = @import("audit_test.zig");
+    _ = @import("takeover_test.zig");
 }

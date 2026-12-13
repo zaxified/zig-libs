@@ -104,6 +104,16 @@ cache) and denoland/fastwebsockets 0.10.0 + snapview/tungstenite 0.30.0 (`rust_f
 dependency closure was read before the first build — build scripts, proc macros, the code paths
 run). `BENCH_FAST=0` skips these three sides.
 
+## permessage-deflate context takeover: `takeover_oracle.py`
+
+`python3 tools/takeover_oracle.py gen src/testdata/takeover` freezes what two foreign encoders wrote with a context kept
+over a 12-message list (python-websockets 15.0.1 as server and as client, through its real handshake and extension classes;
+zlib 1.3.1 raw deflate, `Z_SYNC_FLUSH` per message) and prints the RFC 7692 §7.2.3.4 pair (message 1 `Z_FINISH`, message 2
+primed by `zdict`) that `takeover_test.zig` embeds as hex. `WEBSOCKET_DUMP_TAKEOVER=<dir>` on the test binary writes our own
+wire streams (`ours-from-client.bin`, `ours-from-server.bin`); `python3 tools/takeover_oracle.py verify <dir>/ours-from-client.bin server`
+(resp. `ours-from-server.bin client`) reads them with python-websockets and compares with the list. The live differential is
+the `takeover` / `frag-takeover` rows of `zig build interop-websocket` (coder only).
+
 ## The karlseguin/websocket.zig server as a fourth peer
 
 `ks_server.zig` is a read-and-ignore server on karlseguin/websocket.zig (MIT, Zig 0.17.0 branch,

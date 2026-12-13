@@ -76,8 +76,8 @@ const result = try websocket.handshake.verifyResponse(response_head, &key, &.{})
   that write); `bothClosed()` reflects both. `enableDeflate(compressed_buf, window)` (`error.BufferTooSmall` unless `compressed_buf` is longer than `deflate.inflate_tail.len`) turns on
   permessage-deflate receiving (RSV1 accepted on a message's first frame; the message is
   decompressed into `message_buf`, whose length stays the cap — the decompression-bomb bound).
-- **`deflate`** — RFC 7692 permessage-deflate, **no context takeover in either direction** (the
-  gorilla/websocket mode, coder/websocket's `CompressionNoContextTakeover`): `selectOffer`
+- **`deflate`** — RFC 7692 permessage-deflate, **no context takeover by default** (the
+  gorilla/websocket mode, coder/websocket's `CompressionNoContextTakeover`; opt-in context takeover below): `selectOffer`
   (server: first acceptable offer), `verifyResponse` (client), `response_value` / `offer_value`,
   `Compressor.compressMessage` (sender; std flate, ~225 KiB, reusable across connections that do
   not write at once), `inflate` (receiver; bounded by the output buffer, a back-reference before
@@ -85,11 +85,23 @@ const result = try websocket.handshake.verifyResponse(response_head, &key, &.{})
   `ClientRequestOptions.permessage_deflate` + `verifyResponseWith(.{ .permessage_deflate = true })`;
   `ServerAccept.deflate` / `ClientVerifyResult.deflate` say whether it was agreed, and
   `writeResponse`/`respond` then answer with the extension.
+  **Context takeover (opt-in, per direction, both roles):** `deflate.Takeover{ .server, .client }` in
+  `ServerAcceptOptions.deflate_takeover` / `ClientRequestOptions.deflate_takeover` (+ `ClientVerifyOptions.deflate_takeover`);
+  `ServerAccept.deflate` / `ClientVerifyResult.deflate` (`deflate.Params`) say what was agreed. A direction that keeps its
+  context needs caller-owned per-connection state, initialised in place and never moved: `deflate.Inflater` (what we receive,
+  `inflater_size` ≈ 69 KB) and `deflate.ContextCompressor` (what we send, `context_compressor_size` ≈ 296 KB); pass them in
+  `conn.Deflate` (`.params`, `.inflater`, `.context_compressor`) or `Connection.enableDeflateParams`. `Conn.init` and
+  `enableDeflateParams` fail (`MissingInflater`, `MissingContextCompressor`, …) when the negotiated mode needs state that was not
+  given. Any failed message poisons the `Inflater` (every later message is refused, end the connection); a message sent
+  uncompressed (below `min_size`, or `out_buf` shorter than `deflate.compressBound`) never enters the context. Messages that
+  did not shrink are still sent compressed. ⚠ **Security:** compressing several messages in one context lets an attacker who can
+  inject text next to a secret measure the compressed length across messages (CRIME/BREACH); enable it only where no message mixes
+  the two. The ratio and the cost are not measured yet (`SPEC.md`).
   ⚠ A libc-free executable that sends compressed messages should install `fastmem`
   (`fastmem.exportSymbols()` in its root): std's compressor resets a 96 KiB token list per message (unchanged in 0.17.0, `flate/Compress.zig`),
   which Zig 0.16's own memset does a byte at a time (~30 µs per message, measured on 0.16; 0.17.0's compiler_rt memset is vectorised, not re-measured here).
 - **`conn`** — optional read/write loop over a `std.Io.Reader` + `std.Io.Writer`:
-  `Conn.init(role, reader, writer, message_buf, .{ .mask_random, .deflate })` (`InitError`: a client without `mask_random`, a too-short `compressed_buf`),
+  `Conn.init(role, reader, writer, message_buf, .{ .mask_random, .deflate })` (`InitError`: a client without `mask_random`, a too-short `compressed_buf`, state missing for the negotiated deflate mode; `conn.Deflate.window` / `.compressor` are optional fields now: pass the ones the mode needs),
   `readMessage()` (answers pings, answers the peer's close and returns `error.Closed`, answers a
   protocol error with its close code), `writeMessage(opcode, payload)` (text/binary only, else `error.InvalidOpcode`; masks on the client,
   compresses messages ≥ `min_size` when deflate is on), `ping`, `close(code, reason)`.
@@ -125,7 +137,7 @@ leaves room; no code was taken.
 
 ## Not provided
 
-Automatic keepalive/ping scheduling (the caller's event loop owns the timer; `Conn.ping` sends), the transport (TLS/TCP are the caller's), extensions other than permessage-deflate, permessage-deflate's context-takeover mode and a Wasm target: `SPEC.md` *What is deliberately not done* and *Backlog / deferred* say why.
+Automatic keepalive/ping scheduling (the caller's event loop owns the timer; `Conn.ping` sends), the transport (TLS/TCP are the caller's), extensions other than permessage-deflate, and a Wasm target: `SPEC.md` *What is deliberately not done* and *Backlog / deferred* say why.
 
 ## Verification
 
