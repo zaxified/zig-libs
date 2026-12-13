@@ -71,6 +71,11 @@ pub fn base64(arena: Allocator, comptime n: usize, bytes: *const [n]u8) Allocato
     return arena.dupe(u8, &matrix_json.signing.encodeBase64(n, bytes));
 }
 
+pub fn base64Slice(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    const encoder = std.base64.standard_no_pad.Encoder;
+    return encoder.encode(try arena.alloc(u8, encoder.calcSize(bytes.len)), bytes);
+}
+
 pub fn strings(arena: Allocator, list: []const []const u8) Allocator.Error!Value {
     var out: std.json.Array = try .initCapacity(arena, list.len);
     for (list) |s| out.appendAssumeCapacity(.{ .string = s });

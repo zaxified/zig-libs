@@ -86,10 +86,12 @@ const id = try machine.requestVerification(io, now_ms, user, null); // or one de
 // for each of `machine.verifications(arena)`:
 switch (v.state) {
     .asked => |q| {}, // ask: "verify with v.user?" → acceptVerification or cancelVerification
-    .ready => try machine.startSas(io, now_ms, v.user, v.id),
-    .compare => |s| {}, // show s.emoji or s.decimals → confirmSas, or cancelVerification(…, .mismatched_sas)
+    .ready => |ways| {}, // ways.sas: startSas; ways.show_code, ways.scan_code: see below
+    .compare => |s| {}, // show s.emoji or s.decimals → confirmVerification, or cancelVerification(…, .mismatched_sas)
     .done => |d| {}, // d.device, d.user: what is verified now; warn when d.user is .other_identity
     .cancelled => |c| {}, // c.code; `m.key_mismatch` and `m.mismatched_sas` deserve a warning
+    .confirm_scan => {}, // ask: "does the other device say that it worked?" → confirmVerification or cancelVerification
+    .scanned => {}, // show that it worked; the other user is asked about it
     .requested, .exchanging, .confirmed => {}, // wait
 }
 ```
@@ -106,6 +108,21 @@ Show with every question which user and which device it is about (`v.user`,
 `v.device`). A request that came unencrypted proves nothing about its sender
 until the strings match. A question that timed out leaves `verifications`
 without an event: a dialog that is open reads the state again.
+
+**QR codes.** Set `machine.shows_codes` and `machine.scans_codes` to what the client
+can do. With `ways.show_code`, draw what `verificationCode` returns as one segment
+in byte mode (the module `qr` does); with `ways.scan_code`, give what the camera
+saw to `scanVerificationCode`, and look at the state afterwards. Offer all ways at
+once; one of the two users picks. The answer to `.confirm_scan` is what verifies
+the other side, so let the user look before the button can be pressed.
+
+**In a room.** `requestRoomVerification` asks another user in a room that you share.
+Give every event of a room whose type begins with `m.key.verification.` or whose
+`msgtype` is `m.key.verification.request` to `receiveRoomVerification`, decrypted if
+it was encrypted, your own user's too. Requests of the kind `room_message` have
+`Request.room`: in an encrypted room `prepareRoom`, `encrypt` the `body` and send
+`Request.encrypted(arena, content)` in its place. `Completed.verification` is the
+verification that has just begun.
 
 Verify a new device with an old one of the same user, and it gets the user's
 cross-signing keys and the key of the backup by itself.

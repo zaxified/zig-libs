@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! To-device messages and signatures that are not known to have reached the
-//! server. They are in the store, the messages encrypted, before they are handed
+//! To-device messages, messages for a room and signatures that are not known to
+//! have reached the server. They are in the store, the messages encrypted, before they are handed
 //! out, and go out with the same id until the server takes them, so a repetition
 //! reaches nobody twice.
 
@@ -22,17 +22,20 @@ const Record = struct {
     kind: Kind,
     /// Empty for signatures.
     event_type: []const u8,
-    /// user → device → content or, for signatures, user → key → signed object. JSON.
+    /// user → device → content; for signatures, user → key → signed object; for a
+    /// room the content. JSON.
     body: []const u8,
-    share: ?Share,
+    share: ?Share = null,
+    /// Empty but for a message in a room.
+    room: []const u8 = "",
 };
 
-pub const Kind = enum(u8) { to_device = 0, signatures = 1 };
+pub const Kind = enum(u8) { to_device = 0, signatures = 1, room_message = 2 };
 
 /// The session whose key, or whose withholding, a request carries.
 pub const Share = struct { room: []const u8, session_id: []const u8 };
 
-pub const Sent = struct { kind: Kind, body: Value, share: ?Share };
+pub const Sent = struct { kind: Kind, event_type: []const u8, body: Value, share: ?Share, room: []const u8 };
 
 pub fn add(t: *Txn, io: std.Io, event_type: []const u8, messages: Value, share: ?Share) Allocator.Error!request.RequestId {
     return put(t, io, .{ .kind = .to_device, .event_type = event_type, .body = try json.text(t.arena(), messages), .share = share });
@@ -40,7 +43,31 @@ pub fn add(t: *Txn, io: std.Io, event_type: []const u8, messages: Value, share: 
 
 /// `signed`: user → device id or public key → the object with our signature.
 pub fn addSignatures(t: *Txn, io: std.Io, signed: Value) Allocator.Error!void {
-    _ = try put(t, io, .{ .kind = .signatures, .event_type = "", .body = try json.text(t.arena(), signed), .share = null });
+    _ = try put(t, io, .{ .kind = .signatures, .event_type = "", .body = try json.text(t.arena(), signed) });
+}
+
+/// A message for everybody in `room`. The caller encrypts it if the room is encrypted.
+pub fn addRoom(t: *Txn, io: std.Io, room: []const u8, event_type: []const u8, content: Value) Allocator.Error!request.RequestId {
+    return put(t, io, .{ .kind = .room_message, .event_type = event_type, .body = try json.text(t.arena(), content), .room = room });
+}
+
+/// The request for a verification with `user`, which waits to be sent to `room`. It is
+/// found by these two, so that nobody has to look through everything that waits.
+pub fn addVerificationRequest(t: *Txn, io: std.Io, room: []const u8, user: []const u8, content: Value) Allocator.Error!request.RequestId {
+    const id = try addRoom(t, io, room, "m.room.message", content);
+    try t.putBytes(.meta, try requestKey(t, room, user), &id);
+    return id;
+}
+
+/// The content of that request, null if none waits.
+pub fn waitingRequest(t: *Txn, room: []const u8, user: []const u8) txn.Error!?Value {
+    const id = try t.getBytes(.meta, try requestKey(t, room, user)) orelse return null;
+    const r = try t.get(Record, .outbox, id) orelse return error.CorruptStore;
+    return try identity.parseStored(t.arena(), r.body);
+}
+
+fn requestKey(t: *Txn, room: []const u8, user: []const u8) Allocator.Error![]const u8 {
+    return t.key(&.{ "verification request", room, user });
 }
 
 /// The id sorts after every earlier one.
@@ -75,6 +102,7 @@ pub fn collect(arena: Allocator, m: *machine.Machine, out: *std.ArrayList(reques
             try out.append(arena, switch (r.kind) {
                 .to_device => try request.toDevice(arena, id, r.event_type, body),
                 .signatures => request.signaturesUpload(id, body),
+                .room_message => try request.roomMessage(arena, id, r.room, r.event_type, body),
             });
         }
         if (entries.len < page) return;
@@ -86,5 +114,10 @@ pub fn collect(arena: Allocator, m: *machine.Machine, out: *std.ArrayList(reques
 pub fn remove(t: *Txn, id: *const request.RequestId) txn.Error!?Sent {
     const r = try t.get(Record, .outbox, id) orelse return null;
     try t.delete(.outbox, id);
-    return .{ .kind = r.kind, .body = try identity.parseStored(t.arena(), r.body), .share = r.share };
+    const body = try identity.parseStored(t.arena(), r.body);
+    if (r.kind == .room_message) if (json.string(body, "to")) |user| {
+        const key = try requestKey(t, r.room, user);
+        if (try t.getBytes(.meta, key)) |last| if (std.mem.eql(u8, last, id)) try t.delete(.meta, key);
+    };
+    return .{ .kind = r.kind, .event_type = r.event_type, .body = body, .share = r.share, .room = r.room };
 }

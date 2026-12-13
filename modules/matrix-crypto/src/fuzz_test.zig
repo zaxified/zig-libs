@@ -8,22 +8,25 @@
 //!
 //!   - `matrix-crypto-input`: what a server and other devices send, damaged at
 //!     random: to-device events, the JSON inside Olm messages (room keys,
-//!     forwarded keys, secrets, verification messages), room events, answers to
-//!     our requests, between steps of our user. No call may fail that has no
-//!     reason to, no key may be there that nobody signed, nothing may be verified
-//!     without the genuine `mac`, and the machine must open again from its store.
+//!     forwarded keys, secrets, verification messages), room events, the QR codes
+//!     our user scans, answers to our requests, between steps of our user. No call
+//!     may fail that has no reason to, no key may be there that nobody signed,
+//!     nothing may be verified without the genuine `mac`, the secret of our code or
+//!     the keys of theirs, and the machine must open again from its store.
 //!   - `matrix-crypto-store`: damaged records in the store: `CorruptStore` or
 //!     another answer, never a crash.
 
 const std = @import("std");
 const testkit = @import("testkit");
 const matrix_json = @import("matrix-json");
+const matrix_sas = @import("matrix-sas");
 const gossip_test = @import("gossip_test.zig");
 const harness = @import("harness.zig");
 const json = @import("json.zig");
 const machine = @import("machine.zig");
 const request = @import("request.zig");
 const store = @import("store.zig");
+const verification_code_test = @import("verification_code_test.zig");
 const verification_test = @import("verification_test.zig");
 
 const driver = testkit.fuzz.driver;
@@ -48,13 +51,19 @@ const Start = struct {
     /// To-device events still to be encrypted.
     sealed: []const Sealed = &.{},
     rooms: []const Value = &.{},
-    /// The genuine `mac` was read, or will be taken as read.
+    /// The events of a room a verification goes through.
+    timeline: []const Value = &.{},
+    /// The machine can show and scan codes.
+    codes: bool = false,
+    /// The one the other side shows.
+    code: []const u8 = "",
+    /// The genuine `mac` or code was read, or will be taken as read.
     vouched: bool = false,
 };
 
 const Template = struct {
     asking: gossip_test.Asking,
-    pairs: [4]Pair,
+    pairs: [12]Pair,
     pairs_made: usize = 0,
     starts: std.ArrayList(Start) = .empty,
 
@@ -68,7 +77,21 @@ const Template = struct {
             try p.init(other[0], other[1], if (std.mem.eql(u8, other[0], bob)) .private else .public);
             t.pairs_made += 1;
             p.asker = asker;
-            try t.verifying(p);
+            try t.verifying(p, null);
+        };
+        for ([_]?u1{ null, null, 0, 1 }, [_]u1{ 0, 1, 0, 0 }) |shower, asker| {
+            const p = &t.pairs[t.pairs_made];
+            try p.init(bob, "BOBDEVICE", .private);
+            t.pairs_made += 1;
+            p.in_room = true;
+            p.asker = asker;
+            try t.verifying(p, shower);
+        }
+        for ([_][2][]const u8{ .{ bob, "BOBDEVICE" }, .{ alice.user, "SECOND" } }) |other| for ([_]u1{ 0, 1 }) |shower| {
+            const p = &t.pairs[t.pairs_made];
+            try p.init(other[0], other[1], if (std.mem.eql(u8, other[0], bob)) .private else .public);
+            t.pairs_made += 1;
+            try t.verifying(p, shower);
         };
     }
 
@@ -149,26 +172,39 @@ const Template = struct {
         });
     }
 
-    /// One start after every step of a whole verification.
-    fn verifying(t: *Template, p: *Pair) !void {
+    /// One start after every step of a whole verification, by emoji or with the
+    /// code that `shower` shows.
+    fn verifying(t: *Template, p: *Pair, shower: ?u1) !void {
         const a = p.w.a();
         const role: u1 = p.asker; // alice's
         const first = t.starts.items.len;
         var events: std.ArrayList(Value) = .empty;
-        for (0..Pair.last_step + 1) |n| {
-            try p.step(n);
-            if (Pair.actor(n) != role) {
-                const inbox = p.w.server.inboxes.getPtr(alice.user ++ " " ++ alice.device) orelse continue;
-                try events.appendSlice(a, inbox.items);
+        if (shower != null) p.useCodes();
+        const Step = verification_code_test.Step;
+        for (0..if (shower == null) Pair.last_step + 1 else 3 + Step.last + 1) |n| {
+            const code: ?Step = if (shower != null and n >= 3) .{ .shower = shower.?, .n = n - 3 } else null;
+            if (code) |c| try c.do(p) else if (shower != null and n == 2) {
+                for ([_]u1{ 0, 1 }) |x| _ = try p.sync(p.side(x));
+            } else try p.step(n);
+            if ((if (code) |c| c.role() else Pair.actor(n)) != role) {
+                if (p.w.server.inboxes.getPtr(alice.user ++ " " ++ alice.device)) |inbox| try events.appendSlice(a, inbox.items);
             }
             const r = if (n == 0 and role == 1) null else try p.stored(role);
             try t.starts.append(testing.allocator, .{
                 .memory = try copy(testing.allocator, &p.w.memory),
                 .server = &p.w.server,
                 .vouched = if (r) |x| x.vouched != null or x.stage == .done else false,
+                .codes = p.codes,
             });
         }
-        for (t.starts.items[first..]) |*s| s.events = events.items;
+        if (p.in_room) try events.append(a, try gossip_test.request(a, "SECOND", "r1", .{ .secret = "m.cross_signing.master" }));
+        for (t.starts.items[first..]) |*s| {
+            s.events = events.items;
+            s.timeline = p.w.server.timeline.items;
+            if (shower) |x| if (x != role) {
+                s.code = p.code;
+            };
+        }
     }
 };
 
@@ -307,10 +343,49 @@ const Run = struct {
     fn plain(r: *Run, src: anytype) !void {
         const genuine = r.start.events[src.index(r.start.events.len)];
         const event = try perhaps(src, r.a, genuine);
-        if (json.string(genuine, "type")) |t| if (std.mem.eql(u8, t, "m.key.verification.mac")) {
-            r.vouched = r.vouched or same(r.a, genuine, event, "mac") and same(r.a, genuine, event, "keys");
-        };
+        r.vouches(genuine, event);
         return r.deliver(event);
+    }
+
+    /// Whether what proves something in `genuine` is still in `event`.
+    fn vouches(r: *Run, genuine: Value, event: Value) void {
+        const t = json.string(genuine, "type") orelse return;
+        if (std.mem.eql(u8, t, "m.key.verification.mac")) {
+            r.vouched = r.vouched or same(r.a, genuine, event, "mac") and same(r.a, genuine, event, "keys");
+        } else if (std.mem.eql(u8, t, "m.key.verification.start")) r.vouched = r.vouched or same(r.a, genuine, event, "secret");
+    }
+
+    /// A message of a verification in a room.
+    fn timeline(r: *Run, src: anytype) !void {
+        if (r.start.timeline.len == 0) return r.plain(src);
+        const genuine = r.start.timeline[src.index(r.start.timeline.len)];
+        const event = try perhaps(src, r.a, genuine);
+        r.vouches(genuine, event);
+        const in = if (src.index(16) == 0) words[src.index(words.len)] else Pair.room;
+        if (try r.m.receiveRoomVerification(r.a, r.fixed.io(), r.now_ms, in, event)) |v| {
+            try testing.expectEqualStrings(in, v.room.?);
+            switch (v.state) {
+                inline else => |_, tag| driver.hit("in a room " ++ @tagName(tag)),
+            }
+        } else driver.hit("in a room nothing");
+    }
+
+    /// Our user points the camera at something.
+    fn scan(r: *Run, src: anytype, v: machine.Verification) !void {
+        const bytes = try r.a.dupe(u8, r.start.code);
+        if (bytes.len != 0) for (0..src.index(3)) |_| {
+            bytes[src.index(bytes.len)] = src.value(u8);
+        };
+        try r.m.scanVerificationCode(r.fixed.io(), r.now_ms, v.user, v.id, bytes[0 .. bytes.len - if (src.index(8) == 0) src.index(bytes.len + 1) else 0]);
+        if ((try r.m.verification(r.a, v.user, v.id)).?.state != .scanned) return driver.hit("code of other keys");
+        driver.hit("code scanned");
+        const right = try matrix_sas.QrPayload.decode(r.start.code);
+        const seen = try matrix_sas.QrPayload.decode(bytes);
+        try testing.expectEqual(right.mode, seen.mode);
+        try testing.expectEqualStrings(right.flow_id, seen.flow_id);
+        try testing.expectEqual(right.first_key, seen.first_key);
+        try testing.expectEqual(right.second_key, seen.second_key);
+        r.vouched = true;
     }
 
     /// Damage inside the encryption: only a device that is part of the
@@ -385,6 +460,7 @@ const Run = struct {
                 break :blk try server.claim(q.body);
             },
             .keys_upload => try harness.parse(r.a, "{\"one_time_key_counts\":{\"signed_curve25519\":50}}"),
+            .room_message => try harness.parse(r.a, "{\"event_id\":\"$of-ours\"}"),
             else => json.emptyObject(),
         };
         const before = r.m.generation;
@@ -400,16 +476,25 @@ const Run = struct {
     /// Our user does something.
     fn user(r: *Run, src: anytype) !void {
         const list = try r.m.verifications(r.a);
-        if (list.len == 0) return;
-        const v = list[src.index(list.len)];
         const io = r.fixed.io();
+        if (list.len == 0 or src.index(16) == 0) {
+            _ = r.m.requestRoomVerification(io, r.now_ms, Pair.room, bob) catch |err| if (err != error.UnknownDevice and err != error.TooManyVerifications) return err;
+            return;
+        }
+        const v = list[src.index(list.len)];
         (switch (v.state) {
             .asked => if (src.index(4) == 0) r.m.cancelVerification(io, r.now_ms, v.user, v.id, .user) else r.m.acceptVerification(io, r.now_ms, v.user, v.id),
-            .ready => r.m.startSas(io, r.now_ms, v.user, v.id),
-            .compare => if (src.index(8) == 0) r.m.cancelVerification(io, r.now_ms, v.user, v.id, .mismatched_sas) else r.m.confirmSas(io, r.now_ms, v.user, v.id),
+            .ready => switch (src.valueRangeAtMost(u8, 0, 3)) {
+                0 => r.m.startSas(io, r.now_ms, v.user, v.id),
+                1 => if (r.m.verificationCode(r.a, io, r.now_ms, v.user, v.id)) |_| driver.hit("code shown") else |err| err,
+                else => r.scan(src, v),
+            },
+            .confirm_scan => if (src.index(8) == 0) r.m.cancelVerification(io, r.now_ms, v.user, v.id, .user) else r.m.confirmVerification(io, r.now_ms, v.user, v.id),
+            .compare => if (src.index(8) == 0) r.m.cancelVerification(io, r.now_ms, v.user, v.id, .mismatched_sas) else r.m.confirmVerification(io, r.now_ms, v.user, v.id),
             else => return,
         }) catch |err| switch (err) {
             error.UnknownDevice, error.NoCommonMethod, error.DeviceNamedLikeKey, error.UnknownVerification, error.WrongState => {},
+            error.InvalidCode, error.OtherVerification, error.UnknownIdentity, error.OwnIdentityNotVerified => driver.hit("no such code"),
             else => return err,
         };
     }
@@ -484,8 +569,10 @@ fn fuzzInput(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     defer r.memory.deinit();
     try r.m.open(gpa, r.fixed.io(), t0, r.memory.store(), alice);
     defer r.m.deinit();
+    r.m.shows_codes = start.codes;
+    r.m.scans_codes = start.codes;
     for (0..1 + src.index(6)) |_| switch (src.valueRangeAtMost(u8, 0, 11)) {
-        0...3 => try r.plain(src),
+        0...3 => if (start.timeline.len != 0) try r.timeline(src) else try r.plain(src),
         4, 5 => try r.sealed(src),
         6, 7 => try r.roomEvent(src),
         8, 9 => try r.answer(src),
@@ -542,10 +629,15 @@ fn fuzzStore(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
 fn work(src: anytype, m: *machine.Machine, a: Allocator, io: std.Io, start: *const Start) !void {
     const event = start.events[src.index(start.events.len)];
     _ = try m.receiveSync(a, io, t0, .{ .to_device = &.{event}, .next_batch = "n" });
+    if (start.timeline.len != 0) _ = try m.receiveRoomVerification(a, io, t0, Pair.room, start.timeline[src.index(start.timeline.len)]);
     for (try m.verifications(a)) |v| switch (v.state) {
         .asked => m.acceptVerification(io, t0, v.user, v.id) catch |err| if (err == error.CorruptStore) return err,
-        .ready => try m.startSas(io, t0, v.user, v.id),
-        .compare => try m.confirmSas(io, t0, v.user, v.id),
+        .ready => switch (src.valueRangeAtMost(u8, 0, 2)) {
+            0 => try m.startSas(io, t0, v.user, v.id),
+            1 => _ = m.verificationCode(a, io, t0, v.user, v.id) catch |err| if (err == error.CorruptStore) return err,
+            else => m.scanVerificationCode(io, t0, v.user, v.id, start.code) catch |err| if (err == error.CorruptStore) return err,
+        },
+        .confirm_scan, .compare => try m.confirmVerification(io, t0, v.user, v.id),
         else => {},
     };
     for ([_][]const u8{ alice.user, bob }) |u| {
@@ -608,12 +700,14 @@ test "fuzz: raw text as a to-device event, a room event and a server's answer" {
             defer m.deinit();
             _ = try m.receiveSync(a, io, t0, .{ .to_device = &.{v}, .one_time_keys = v, .devices_changed = &.{bob}, .next_batch = "n" });
             _ = m.decrypt(a, room, v, .{}) catch |err| if (err == error.CorruptStore) return err;
+            _ = try m.receiveRoomVerification(a, io, t0, room, v);
             for (try m.outgoing(a, io, t0)) |q| _ = m.completed(a, io, t0, &q.id, v) catch |err| if (err != error.MalformedResponse) return err;
         }
     };
     const corpus = [_][]const u8{
         testkit.fuzz.seed("{\"type\":\"m.key.verification.request\",\"sender\":\"@bob:example.org\",\"content\":{\"from_device\":\"B\",\"methods\":[\"m.sas.v1\"],\"timestamp\":1800000000000,\"transaction_id\":\"t\"}}"),
         testkit.fuzz.seed("{\"type\":\"m.room.encrypted\",\"sender\":\"@bob:example.org\",\"content\":{\"algorithm\":\"m.olm.v1.curve25519-aes-sha2\",\"sender_key\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ciphertext\":{}}}"),
+        testkit.fuzz.seed("{\"type\":\"m.room.message\",\"sender\":\"@bob:example.org\",\"event_id\":\"$1\",\"origin_server_ts\":1800000000000,\"content\":{\"msgtype\":\"m.key.verification.request\",\"to\":\"@alice:example.org\",\"from_device\":\"B\",\"methods\":[\"m.sas.v1\"]}}"),
         testkit.fuzz.seed("{\"device_keys\":{\"@bob:example.org\":{}},\"one_time_key_counts\":{\"signed_curve25519\":1}}"),
     };
     try testing.fuzz({}, Raw.one, .{ .corpus = &corpus });

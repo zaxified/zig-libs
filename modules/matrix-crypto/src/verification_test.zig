@@ -2,7 +2,8 @@
 
 //! Verification by emoji: with matrix-sdk-crypto in every role, with keys that
 //! change under it, with a side that does not keep to the order, and across
-//! restarts.
+//! restarts. By QR code: `verification_code_test.zig`; what is special in a room:
+//! `verification_room_test.zig`.
 
 const std = @import("std");
 const matrix_json = @import("matrix-json");
@@ -14,6 +15,7 @@ const machine = @import("machine.zig");
 const room_test = @import("room_test.zig");
 const store = @import("store.zig");
 const verification = @import("verification.zig");
+const verification_code = @import("verification_code_test.zig");
 
 const testing = std.testing;
 const Value = std.json.Value;
@@ -31,7 +33,7 @@ fn seeds(person: Person) machine.CrossSigningKeys {
 }
 
 /// What `m` gets from the server, as verifications.
-fn read(w: *World, m: *machine.Machine, now_ms: i64) ![]const Verification {
+pub fn read(w: *World, m: *machine.Machine, now_ms: i64) ![]const Verification {
     const events = try w.server.take(m.user_id, m.device_id);
     var out: std.ArrayList(Verification) = .empty;
     for ((try m.receiveSync(w.a(), w.fixed.io(), now_ms, .{ .to_device = events, .next_batch = "s" })).to_device) |e| switch (e) {
@@ -44,35 +46,46 @@ fn read(w: *World, m: *machine.Machine, now_ms: i64) ![]const Verification {
 }
 
 /// We hear that the keys of `user` changed.
-fn listed(w: *World, user: []const u8, now_ms: i64) !void {
+pub fn listed(w: *World, user: []const u8, now_ms: i64) !void {
     try w.sync(&.{user}, &.{});
     try w.pumpAt(now_ms);
 }
 
-fn one(w: *World, m: *machine.Machine, now_ms: i64) !Verification {
+pub fn one(w: *World, m: *machine.Machine, now_ms: i64) !Verification {
     const all = try read(w, m, now_ms);
     try testing.expectEqual(1, all.len);
     return all[0];
 }
 
 /// The verification of the SDK under test with `user`.
-const Theirs = struct {
+pub const Theirs = struct {
     c: harness.Sdk,
     user: []const u8,
     id: []const u8,
 
-    fn act(t: Theirs, what: []const u8) !void {
+    pub fn act(t: Theirs, what: []const u8) !void {
+        return t.actWith(what, null, null);
+    }
+
+    pub fn actWith(t: Theirs, what: []const u8, methods: ?Value, code: ?[]const u8) !void {
         const p = t.c.p;
-        for ((try p.call(.{ .op = "verification", .m = t.c.m, .user = t.user, .id = t.id, .act = what })).array.items) |r| {
+        for ((try p.call(.{ .op = "verification", .m = t.c.m, .user = t.user, .id = t.id, .act = what, .methods = methods, .code = code })).array.items) |r| {
             if (json.string(r, "id") != null) try t.c.send(r) else _ = try t.c.s.answer(t.c.user, t.c.device, json.string(r, "kind").?, json.get(r, "body").?);
         }
     }
 
-    fn state(t: Theirs) !Value {
+    pub fn state(t: Theirs) !Value {
         return t.c.p.call(.{ .op = "verification_state", .m = t.c.m, .user = t.user, .id = t.id });
     }
 
-    fn expectSame(t: Theirs, ours: Verification) !void {
+    /// Whether it counts this as finished, by emoji or with a code.
+    pub fn done(t: Theirs) !bool {
+        const s = try t.state();
+        if (json.string(s, "qr")) |qr| return std.mem.eql(u8, qr, "done");
+        return json.get(s, "done").?.bool;
+    }
+
+    pub fn expectSame(t: Theirs, ours: Verification) !void {
         const s = try t.state();
         const short = ours.state.compare;
         for (short.emoji.?, json.get(s, "emoji").?.array.items) |e, i|
@@ -106,8 +119,9 @@ test "matrix-sdk-crypto's new device is verified by us, and our new device by it
         .user = alice.user,
         .device = "SDKDEVICE",
         .id = id,
+        .room = null,
         .we_asked = false,
-        .state = .{ .asked = .{ .device_known = true, .sas = true } },
+        .state = .{ .asked = .{ .device_known = true, .methods = .{ .sas = true } } },
     }, v);
     try w.m.acceptVerification(io, now, alice.user, id);
     try w.pumpAt(now);
@@ -125,12 +139,12 @@ test "matrix-sdk-crypto's new device is verified by us, and our new device by it
     try it.act("confirm");
     try testing.expect((try one(&w, &w.m, now)).state == .compare);
     try testing.expect(!(try w.m.device(a, alice.user, "SDKDEVICE")).?.cross_signed);
-    try w.m.confirmSas(io, now, alice.user, id);
+    try w.m.confirmVerification(io, now, alice.user, id);
     try testing.expectEqual(Verification.State{ .done = .{ .device = true, .user = .not_vouched } }, (try w.m.verification(a, alice.user, id)).?.state);
     try w.pumpAt(now);
     _ = try second.sync(&.{alice.user});
     _ = try second.pump();
-    try testing.expect(json.get(try it.state(), "done").?.bool);
+    try testing.expect(try it.done());
     const own = try peer.call(.{ .op = "identity", .m = "second", .user = alice.user });
     try testing.expect(json.get(own, "verified").?.bool);
     try listed(&w, alice.user, now);
@@ -154,7 +168,7 @@ test "matrix-sdk-crypto's new device is verified by us, and our new device by it
     _ = try second.sync(&.{});
     const there: Theirs = .{ .c = second, .user = alice.user, .id = &new };
     try there.act("accept");
-    try testing.expectEqual(.ready, (try one(&w, &b.m, now)).state);
+    try testing.expect((try one(&w, &b.m, now)).state.ready.sas);
     try b.m.startSas(io, now, alice.user, &new);
     _ = try harness.pump(&w.server, &b.m, io, now);
     _ = try second.sync(&.{});
@@ -165,7 +179,7 @@ test "matrix-sdk-crypto's new device is verified by us, and our new device by it
     _ = try second.pump();
     v = try one(&w, &b.m, now);
     try there.expectSame(v);
-    try b.m.confirmSas(io, now, alice.user, &new);
+    try b.m.confirmVerification(io, now, alice.user, &new);
     try testing.expectEqual(.confirmed, (try b.m.verification(a, alice.user, &new)).?.state);
     _ = try harness.pump(&w.server, &b.m, io, now);
     _ = try second.sync(&.{});
@@ -180,7 +194,7 @@ test "matrix-sdk-crypto's new device is verified by us, and our new device by it
     _ = try second.pump();
     _ = try read(&w, &b.m, now);
     try testing.expect((try b.m.crossSigningStatus()).complete());
-    try testing.expect(json.get(try there.state(), "done").?.bool);
+    try testing.expect(try there.done());
     try peer.finish();
 }
 
@@ -214,7 +228,7 @@ test "matrix-sdk-crypto's user and ours verify each other, or do not" {
         };
         const it: Theirs = .{ .c = friend, .user = alice.user, .id = id };
         if (case == .we_refuse) {
-            try testing.expect((try one(&w, &w.m, now)).state.asked.sas);
+            try testing.expect((try one(&w, &w.m, now)).state.asked.methods.sas);
             try w.m.cancelVerification(io, now, bob, id, .user);
             try w.pumpAt(now);
             _ = try friend.sync(&.{});
@@ -231,7 +245,7 @@ test "matrix-sdk-crypto's user and ours verify each other, or do not" {
             continue;
         }
         try it.act("accept");
-        try testing.expectEqual(.ready, (try one(&w, &w.m, now)).state);
+        try testing.expect((try one(&w, &w.m, now)).state.ready.sas);
         try w.m.startSas(io, now, bob, id);
         if (case == .both_start) try it.act("start");
         try w.pumpAt(now);
@@ -260,14 +274,14 @@ test "matrix-sdk-crypto's user and ours verify each other, or do not" {
                 try testing.expect(!s.by_us);
             },
             else => {
-                try w.m.confirmSas(io, now, bob, id);
+                try w.m.confirmVerification(io, now, bob, id);
                 try w.pumpAt(now);
                 _ = try friend.sync(&.{});
                 try it.act("confirm");
                 for (try read(&w, &w.m, now)) |l| try testing.expectEqual(Verification.State{ .done = .{ .device = true, .user = .signed } }, l.state);
                 try w.pumpAt(now);
                 _ = try friend.sync(&.{});
-                try testing.expect(json.get(try it.state(), "done").?.bool);
+                try testing.expect(try it.done());
                 _ = try friend.pump(); // its signature
                 _ = try friend.sync(&.{alice.user});
                 _ = try friend.pump();
@@ -283,7 +297,7 @@ test "matrix-sdk-crypto's user and ours verify each other, or do not" {
 }
 
 /// The event of `kind` that waits for `m` on the server.
-fn waiting(w: *World, m: *const machine.Machine, kind: []const u8) !*Value {
+pub fn waiting(w: *World, m: *const machine.Machine, kind: []const u8) !*Value {
     const list = w.server.inboxes.getPtr(try w.a().print("{s} {s}", .{ m.user_id, m.device_id })) orelse return error.NoSuchEvent;
     for (list.items) |*e| if (std.mem.eql(u8, json.string(e.*, "type").?, try w.a().print("m.key.verification.{s}", .{kind}))) return e;
     return error.NoSuchEvent;
@@ -297,6 +311,15 @@ pub const Pair = struct {
     /// Who asks and starts: 0 is alice's.
     asker: u1 = 0,
     id: []const u8 = "",
+    /// In a room, whose events alice's machine and the other one have read so far.
+    in_room: bool = false,
+    read_to: [2]usize = .{ 0, 0 },
+    /// Both can show and scan QR codes.
+    codes: bool = false,
+    /// The one that was shown last.
+    code: []const u8 = "",
+
+    pub const room = "!between:example.org";
 
     /// The cross-signing keys of the other user. A second device of alice has `.public` ones.
     pub const Keys = enum { none, public, private };
@@ -331,22 +354,58 @@ pub const Pair = struct {
         p.w.deinit();
     }
 
-    fn pump(p: *Pair, m: *machine.Machine) !void {
+    pub fn pump(p: *Pair, m: *machine.Machine) !void {
         _ = try harness.pump(&p.w.server, m, p.w.fixed.io(), t0);
     }
 
+    /// Both programs end, and start again.
+    pub fn restart(p: *Pair) !void {
+        const io = p.w.fixed.io();
+        const owner: machine.Owner = .{ .user = try p.w.a().dupe(u8, p.b.m.user_id), .device = try p.w.a().dupe(u8, p.b.m.device_id) };
+        p.w.m.deinit();
+        try p.w.m.open(testing.allocator, io, t0, p.w.memory.store(), alice);
+        p.b.m.deinit();
+        try p.b.m.open(testing.allocator, io, t0, p.b.memory.store(), owner);
+        if (p.codes) p.useCodes();
+    }
+
+    pub fn useCodes(p: *Pair) void {
+        p.codes = true;
+        for ([_]*machine.Machine{ &p.w.m, &p.b.m }) |m| {
+            m.shows_codes = true;
+            m.scans_codes = true;
+        }
+    }
+
+    /// What `m` has not read yet.
+    pub fn sync(p: *Pair, m: *machine.Machine) ![]const Verification {
+        if (!p.in_room) return read(&p.w, m, t0);
+        var out: std.ArrayList(Verification) = .empty;
+        while (try p.next(m)) |e| if (try m.receiveRoomVerification(p.w.a(), p.w.fixed.io(), t0, room, e)) |v| try out.append(p.w.a(), v);
+        return out.items;
+    }
+
+    /// The next event in the room.
+    pub fn next(p: *Pair, m: *const machine.Machine) !?Value {
+        const to = &p.read_to[@intFromBool(m != &p.w.m)];
+        const all = p.w.server.timeline.items;
+        if (to.* == all.len) return null;
+        defer to.* += 1;
+        return all[to.*];
+    }
+
     /// `m` asks for the keys of `user` again.
-    fn hear(p: *Pair, m: *machine.Machine, user: []const u8) !void {
+    pub fn hear(p: *Pair, m: *machine.Machine, user: []const u8) !void {
         _ = try m.receiveSync(p.w.a(), p.w.fixed.io(), t0, .{ .devices_changed = &.{user}, .next_batch = "s" });
         try p.pump(m);
     }
 
     /// The machine that asks (0) or is asked (1).
-    fn side(p: *Pair, role: u1) *machine.Machine {
+    pub fn side(p: *Pair, role: u1) *machine.Machine {
         return if (role == p.asker) &p.w.m else &p.b.m;
     }
 
-    fn state(p: *Pair, role: u1) !Verification.State {
+    pub fn state(p: *Pair, role: u1) !Verification.State {
         return (try p.side(role).verification(p.w.a(), p.side(~role).user_id, p.id)).?.state;
     }
 
@@ -373,30 +432,35 @@ pub const Pair = struct {
         const to = p.side(~actor(n));
         const io = p.w.fixed.io();
         switch (n) {
-            0 => {
+            0 => if (p.in_room) {
+                _ = try m.requestRoomVerification(io, t0, room, to.user_id);
+            } else {
                 const id = try m.requestVerification(io, t0, to.user_id, to.device_id);
                 p.id = try p.w.a().dupe(u8, &id);
             },
             1 => try m.acceptVerification(io, t0, to.user_id, p.id),
             2 => try m.startSas(io, t0, to.user_id, p.id),
-            7, 8 => try m.confirmSas(io, t0, to.user_id, p.id),
+            7, 8 => try m.confirmVerification(io, t0, to.user_id, p.id),
             else => {},
         }
     }
 
     pub fn step(p: *Pair, n: usize) !void {
         const m = p.side(actor(n));
-        _ = try read(&p.w, m, t0);
+        _ = try p.sync(m);
         try p.click(n);
         try p.pump(m);
+        if (n == 0 and p.in_room) for (try m.verifications(p.w.a())) |v| {
+            if (v.state == .requested) p.id = v.id;
+        };
     }
 
     /// The steps before `n`.
-    fn run(p: *Pair, n: usize) !void {
+    pub fn run(p: *Pair, n: usize) !void {
         for (0..n) |i| try p.step(i);
     }
 
-    fn expectCancelled(p: *Pair, role: u1, code: []const u8, by_us: bool) !void {
+    pub fn expectCancelled(p: *Pair, role: u1, code: []const u8, by_us: bool) !void {
         const s = try p.state(role);
         testing.expect(s == .cancelled) catch |err| {
             std.debug.print("{any}\n", .{s});
@@ -407,19 +471,19 @@ pub const Pair = struct {
         try p.expectNoSecrets(role);
     }
 
-    fn expectNoSecrets(p: *Pair, role: u1) !void {
+    pub fn expectNoSecrets(p: *Pair, role: u1) !void {
         const r = try p.stored(role);
-        try testing.expect(r.ephemeral == null and r.shared == null and r.start.len == 0 and r.commitment.len == 0);
+        try testing.expect(r.ephemeral == null and r.shared == null and r.start.len == 0 and r.commitment.len == 0 and r.code_secret == null and r.keys == null and r.seen.len == 0);
     }
 
     /// Nobody goes on with it; nothing of it waits anywhere.
-    fn drop(p: *Pair) !void {
+    pub fn drop(p: *Pair) !void {
         for ([_]u1{ 0, 1 }) |role| p.side(role).cancelVerification(p.w.fixed.io(), t0, p.side(~role).user_id, p.id, .user) catch |err| switch (err) {
             error.WrongState => {},
             else => return err,
         };
         for ([_]u1{ 0, 1 }) |role| try p.pump(p.side(role));
-        for ([_]u1{ 0, 1 }) |role| _ = try read(&p.w, p.side(role), t0);
+        for ([_]u1{ 0, 1 }) |role| _ = try p.sync(p.side(role));
     }
 
     /// Alice's user says yes to what changed meanwhile.
@@ -430,7 +494,7 @@ pub const Pair = struct {
     }
 
     /// `role` did not verify the other side's keys.
-    fn expectNothingVerified(p: *Pair, role: u1) !void {
+    pub fn expectNothingVerified(p: *Pair, role: u1) !void {
         const m = p.side(role);
         const a = p.w.a();
         const to = p.side(~role);
@@ -443,17 +507,17 @@ pub const Pair = struct {
     }
 };
 
-const of_bob: [2][]const u8 = .{ bob, "BOBDEVICE" };
-const of_alice: [2][]const u8 = .{ alice.user, "SECOND" };
+pub const of_bob: [2][]const u8 = .{ bob, "BOBDEVICE" };
+pub const of_alice: [2][]const u8 = .{ alice.user, "SECOND" };
 
 test "a verification goes on after a restart in every step, whoever asks" {
-    for ([_][2][]const u8{ of_bob, of_alice }) |other| for ([_]u1{ 0, 1 }) |asker| for ([_]bool{ false, true }) |restart| {
+    for ([_][2][]const u8{ of_bob, of_bob, of_alice }, [_]bool{ false, true, false }) |other, in_room| for ([_]u1{ 0, 1 }) |asker| for ([_]bool{ false, true }) |restart| {
         var p: Pair = undefined;
         const same_user = std.mem.eql(u8, other[0], alice.user);
         try p.init(other[0], other[1], if (same_user) .public else .private);
         defer p.deinit();
         p.asker = asker;
-        const io = p.w.fixed.io();
+        p.in_room = in_room;
         for (0..Pair.last_step + 1) |n| {
             try p.step(n);
             if (n == 6 or n == 7) {
@@ -462,11 +526,7 @@ test "a verification goes on after a restart in every step, whoever asks" {
                 if (n == 6) try testing.expectEqualDeep(x.?.state.compare, y.?.state.compare);
                 for ([_]u1{ 0, 1 }) |role| try testing.expectEqual(null, (try p.stored(role)).ephemeral); // used up
             }
-            if (!restart) continue;
-            p.w.m.deinit();
-            try p.w.m.open(testing.allocator, io, t0, p.w.memory.store(), alice);
-            p.b.m.deinit();
-            try p.b.m.open(testing.allocator, io, t0, p.b.memory.store(), .{ .user = other[0], .device = other[1] });
+            if (restart) try p.restart();
         }
         for ([_]u1{ 0, 1 }) |role| {
             try p.expectNoSecrets(role);
@@ -633,7 +693,7 @@ test "a call that is refused ends what is too late all the same" {
         const io = p.w.fixed.io();
         try p.run(4);
         if (i == 0) {
-            try testing.expectError(error.UnknownVerification, p.w.m.confirmSas(io, late, bob, "other"));
+            try testing.expectError(error.UnknownVerification, p.w.m.confirmVerification(io, late, bob, "other"));
         } else try testing.expectError(error.UnknownDevice, p.w.m.requestVerification(io, late, bob, "other"));
         try p.expectCancelled(0, verification.code.timeout, true);
         var told: usize = 0;
@@ -650,7 +710,7 @@ test "a new device asks for the secrets once more when it is verified" {
     try p.pump(&p.b.m);
     try p.run(8);
     _ = try read(&p.w, &p.b.m, t0);
-    try p.b.m.confirmSas(p.w.fixed.io(), t0, alice.user, p.id);
+    try p.b.m.confirmVerification(p.w.fixed.io(), t0, alice.user, p.id);
     var asks: usize = 0;
     for (try p.b.m.outgoing(p.w.a(), p.w.fixed.io(), t0)) |r| if (std.mem.find(u8, r.target, "/m.secret.request/") != null) {
         const c = json.object(r.body, "messages").?.object.get(alice.user).?.object.get("*").?;
@@ -688,13 +748,13 @@ test "both start" {
 }
 
 /// Every kind of message, as one valid run of `p` had them.
-const Messages = struct {
+pub const Messages = struct {
     list: [kinds.len]Value,
 
-    const kinds = [_][]const u8{ "request", "ready", "start", "accept", "key", "mac", "done" };
+    pub const kinds = [_][]const u8{ "request", "ready", "start", "accept", "key", "mac", "done" };
 
     /// Those that `m` gets, or would get in the other role.
-    fn collect(p: *Pair) !Messages {
+    pub fn collect(p: *Pair) !Messages {
         var out: Messages = undefined;
         for (0..Pair.last_step) |n| {
             try p.step(n);
@@ -792,7 +852,7 @@ test "messages that are changed on the way" {
         .{ 1, "ready", &.{"methods"}, null, c.unknown_method },
         .{ 2, "start", &.{"from_device"}, null, c.invalid_message },
         .{ 2, "start", &.{"from_device"}, text("OTHER"), c.unexpected_message },
-        .{ 2, "start", &.{"method"}, text("m.reciprocate.v1"), c.unknown_method },
+        .{ 2, "start", &.{"method"}, text("m.reciprocate.v1"), c.unexpected_message },
         .{ 2, "start", &.{"method"}, null, c.unknown_method },
         .{ 2, "start", &.{"key_agreement_protocols"}, others, c.unknown_method },
         .{ 2, "start", &.{"hashes"}, others, c.unknown_method },
@@ -871,7 +931,7 @@ test "messages that are changed on the way" {
 }
 
 /// A request as another client would send it.
-fn request(a: std.mem.Allocator, from: []const u8, device: []const u8, id: []const u8, sent_ms: i64) !Value {
+pub fn request(a: std.mem.Allocator, from: []const u8, device: []const u8, id: []const u8, sent_ms: i64) !Value {
     return json.build(a, .{ .sender = from, .type = "m.key.verification.request", .content = .{
         .from_device = device,
         .methods = try json.strings(a, &.{ "m.qr_code.scan.v1", "m.sas.v1" }),
@@ -880,12 +940,12 @@ fn request(a: std.mem.Allocator, from: []const u8, device: []const u8, id: []con
     } });
 }
 
-fn give(w: *World, now_ms: i64, event: Value) !machine.ToDevice {
+pub fn give(w: *World, now_ms: i64, event: Value) !machine.ToDevice {
     return (try w.m.receiveSync(w.a(), w.fixed.io(), now_ms, .{ .to_device = &.{event}, .next_batch = "s" })).to_device[0];
 }
 
 /// The kinds of the messages that are ready to be sent, and to whom.
-fn sending(w: *World, now_ms: i64) ![]const u8 {
+pub fn sending(w: *World, now_ms: i64) ![]const u8 {
     const a = w.a();
     const prefix = "/_matrix/client/v3/sendToDevice/m.key.verification.";
     var out: std.ArrayList(u8) = .empty;
@@ -975,7 +1035,7 @@ test "which requests reach the user" {
     // No method that both know: our user hears of it and can only refuse.
     const qr = try set(a, good, &.{ "content", "methods" }, try json.strings(a, &.{"m.qr_code.scan.v1"}));
     const asked = (try give(&w, t0, try set(a, qr, &.{ "content", "transaction_id" }, .{ .string = "qr" }))).verification.state.asked;
-    try testing.expect(!asked.sas and asked.device_known);
+    try testing.expect(!asked.methods.sas and asked.device_known);
     try testing.expectError(error.NoCommonMethod, w.m.acceptVerification(w.fixed.io(), t0, bob, "qr"));
     try w.m.cancelVerification(w.fixed.io(), t0, bob, "qr", .user);
     try testing.expectEqualStrings("D1 cancel m.user\n", try sending(&w, t0));
@@ -1185,10 +1245,10 @@ test "a request to all devices is for the first that answers" {
                 try testing.expect((try give(&w, t0, try set(a, ready, &.{ "content", "from_device" }, .{ .string = "D4" }))).verification.state == .requested);
                 const now = (try give(&w, t0, ready)).verification;
                 try testing.expectEqualStrings("D2", now.device.?);
-                try testing.expectEqual(.ready, now.state);
+                try testing.expect(now.state.ready.sas);
                 try testing.expectEqualStrings("D1 cancel m.accepted\nD3 cancel m.accepted\n", try sending(&w, t0));
                 // Another one was too late; it has been told.
-                try testing.expectEqual(.ready, (try give(&w, t0, try set(a, ready, &.{ "content", "from_device" }, .{ .string = "D1" }))).verification.state);
+                try testing.expect((try give(&w, t0, try set(a, ready, &.{ "content", "from_device" }, .{ .string = "D1" }))).verification.state.ready.sas);
                 try w.m.cancelVerification(io, t0, bob, &id, .user);
             },
             .refused => {
@@ -1279,7 +1339,7 @@ test "a start without a request, as old clients send it" {
 
     try p.w.server.deliver(bob, "BOBDEVICE", start);
     const v = try one(&p.w, &p.b.m, t0);
-    try testing.expect(v.state.asked.sas and !v.we_asked);
+    try testing.expect(v.state.asked.methods.sas and !v.we_asked);
     // Nothing was sent: our user decides.
     try testing.expectEqual(0, (try p.b.m.outgoing(a, io, t0)).len);
     try p.b.m.acceptVerification(io, t0, alice.user, p.id);
@@ -1327,9 +1387,13 @@ test "a user with a device that is named like a key is not verified" {
 }
 
 /// What `starve` does.
-const Work = union(enum) {
+pub const Work = union(enum) {
     read: []const Value,
+    read_room: Value,
+    /// The server takes a request, which gets this answer.
+    sent: struct { id: @import("request.zig").RequestId, answer: Value },
     click: usize,
+    code: verification_code.Step,
     look,
     expire,
 
@@ -1340,7 +1404,10 @@ const Work = union(enum) {
             .read => |events| for ((try m.receiveSync(a, io, t0, .{ .to_device = events, .next_batch = "s" })).to_device) |e| {
                 if (e == .ignored or e == .undecryptable) return error.Unexpected;
             },
+            .read_room => |event| _ = try m.receiveRoomVerification(a, io, t0, Pair.room, event),
+            .sent => |r| _ = try m.completed(a, io, t0, &r.id, r.answer),
             .click => |n| try p.click(n),
+            .code => |c| try c.click(p),
             .look => {
                 _ = (try m.verification(a, p.side(@intFromBool(m == p.side(0))).user_id, p.id)).?;
                 try testing.expectEqual(1, (try m.verifications(a)).len);
@@ -1350,7 +1417,7 @@ const Work = union(enum) {
     }
 
     /// Without memory from the first allocation on, from the second, … until it succeeds.
-    fn starve(work: Work, p: *Pair, m: *machine.Machine) !void {
+    pub fn starve(work: Work, p: *Pair, m: *machine.Machine) !void {
         const memory = if (m == &p.w.m) &p.w.memory else &p.b.memory;
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
@@ -1361,7 +1428,7 @@ const Work = union(enum) {
             const result = work.do(p, m);
             m.gpa = testing.allocator;
             memory.gpa = testing.allocator;
-            if (result) |_| return testing.expectEqual(work != .click or failing.alloc_index != 0, fail_index != 0) else |err| try testing.expectEqual(error.OutOfMemory, err);
+            if (result) |_| return testing.expectEqual((work != .click and work != .read_room) or failing.alloc_index != 0, fail_index != 0) else |err| try testing.expectEqual(error.OutOfMemory, err);
             // What expired is stored before the requests are put together.
             if (work == .expire and m.generation == before + 1) try p.expectCancelled(0, verification.code.timeout, true) else try testing.expectEqual(before, m.generation);
         }
@@ -1369,15 +1436,24 @@ const Work = union(enum) {
 };
 
 test "running out of memory in any step leaves everything as it was" {
-    for ([_][2][]const u8{ of_bob, of_alice }) |other| {
+    for ([_][2][]const u8{ of_bob, of_bob, of_alice }, [_]bool{ false, true, false }) |other, in_room| {
         var p: Pair = undefined;
         try p.init(other[0], other[1], if (std.mem.eql(u8, other[0], bob)) .private else .public);
         defer p.deinit();
+        p.in_room = in_room;
         for (0..Pair.last_step + 1) |n| {
             const m = p.side(Pair.actor(n));
-            const events = try p.w.server.take(m.user_id, m.device_id);
-            try (Work{ .read = events }).starve(&p, m);
+            if (in_room) {
+                while (try p.next(m)) |e| try (Work{ .read_room = e }).starve(&p, m);
+            } else try (Work{ .read = try p.w.server.take(m.user_id, m.device_id) }).starve(&p, m);
             try (Work{ .click = n }).starve(&p, m);
+            if (n == 0 and in_room) {
+                const r = (try m.outgoing(p.w.a(), p.w.fixed.io(), t0))[0];
+                const body = try json.build(p.w.a(), .{ .room_id = Pair.room, .type = r.room.?.event_type, .content = r.body });
+                const answer = try p.w.server.answer(m.user_id, m.device_id, "room_message", body);
+                p.id = json.string(answer, "event_id").?;
+                try (Work{ .sent = .{ .id = r.id, .answer = answer } }).starve(&p, m);
+            }
             try (Work{ .look = {} }).starve(&p, m);
             try p.pump(m);
         }
