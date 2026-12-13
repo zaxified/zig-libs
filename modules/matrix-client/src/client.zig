@@ -87,6 +87,15 @@ pub const Options = struct {
     max_answer_memory: usize = 512 * 1024 * 1024,
     /// How long one answer may take to arrive once it has started.
     body_timeout_ms: u32 = 120_000,
+    /// How long a `download` or `thumbnail` body may stay silent: a read that
+    /// returns restarts the clock, so a slow but moving file is never cut off,
+    /// and a peer that stops ends the call with `error.Timeout`, never with a
+    /// short file that looks complete. A file has no total limit (it is as slow
+    /// as `out`). 60 s: reqwest's `read_timeout` and Go's `http.Client` have no
+    /// default at all, so every program picks its own, and browsers give up on
+    /// a silent response after 300 s (Firefox `network.http.response.timeout`)
+    /// or less; a stall of a minute is a dead connection for a CDN. 0 = off.
+    media_stall_ms: u32 = 60_000,
     /// Added to the time a request may wait at the server (`Request.wait_ms`).
     /// Replaces `http.total_timeout_ms` unless that is larger.
     grace_ms: u32 = 30_000,
@@ -392,9 +401,10 @@ pub const Client = struct {
     /// refused before anything is written, a longer body after `max_bytes`).
     /// Redirects are followed as the specification allows (307 and 308, at most
     /// three, never to a plain `http://` from `https://`), and the access token
-    /// goes only to the homeserver's own origin. The body is not under a timeout:
-    /// it is as slow as `out` and the network; cancel the task to stop it.
-    // zig-libs request: http — a streamed response body read with a stall timeout
+    /// goes only to the homeserver's own origin. The body has no total limit (it
+    /// is as slow as `out` and the network), only `Options.media_stall_ms` of
+    /// silence: a stall is `error.Timeout`, and what was written before it stays
+    /// in `out`. Cancel the task to stop a download that moves.
     pub fn download(c: *Client, arena: Allocator, mxc: []const u8, d: api.Download, out: *std.Io.Writer, max_bytes: u64, refusal: *Refusal) Error!media.Content {
         var req = try api.download(c.gpa, mxc, d);
         defer req.deinit(c.gpa);
@@ -476,6 +486,7 @@ pub const Client = struct {
             var res = try c.http_client.request(.get, url_text, .{
                 .headers = headers[0..@intFromBool(send_token)],
                 .follow_redirects = false,
+                .body_read_timeout_ms = c.options.media_stall_ms,
             });
             defer res.deinit();
             if (res.status == 307 or res.status == 308) {

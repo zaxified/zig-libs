@@ -6,9 +6,9 @@
 
 **Scope:** core — ruma-common 0.21.0 canonical_json and identifiers, ruma-signatures 0.23.0, the client's part (surveyed 2026-12-12)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-13 (316/321, 5 eq) · src 97e0c0347fd5464f
+**Audit:** review 2026-12-12 · mutation 2026-12-13 (318/323, 5 eq) · src c701604d2eacb188
 
-**Hardening:** fuzz 2026-12-12 (200,000 seeds per harness, 20,000 for signed, ReleaseSafe, clean, MATRIX_JSON_FUZZ; every reach label hit) · ct n/a — no secret enters the module: the caller signs, and keys, signatures and documents are public · panic 2026-12-13 (every pub function read against hostile text, IDs, signatures and caller-built values: depth, exponent and digit counts, `@intCast`, base64 lengths and the signature entry points have no panic path; memory is the one limit: parse holds 27-93x the text, so the caller bounds the text and budgets the allocator)
+**Hardening:** fuzz 2026-12-12 (200,000 seeds per harness, 20,000 for signed, ReleaseSafe, clean, MATRIX_JSON_FUZZ; every reach label hit) · ct n/a — no secret enters the module: the caller signs, and keys, signatures and documents are public · panic 2026-12-13 (every pub function read against hostile text, IDs, signatures and caller-built values: depth, exponent and digit counts, `@intCast` and the signature entry points have no panic path, except base64 of the padded length without padding, which the sweep missed: found the same day by matrix-crypto's fuzz harness, fixed and tested; memory is the one limit: parse holds 27-93x the text, so the caller bounds the text and budgets the allocator)
 
 **Performance:** not measured
 

@@ -137,7 +137,7 @@ Rejected with a reason; the reference is HdrHistogram_c unless stated.
 - **Concurrent / atomic recording, interval recorder, reader/writer phaser.** Single owner by
   design (`meta.concurrency`); a caller that shares a histogram guards it, or keeps one per thread
   and merges with `add` (what the phaser exists to avoid). The sibling `lockfree` is the place for
-  a lock-free variant if a consumer needs one.
+  a lock-free variant; the reference (HdrHistogram_c) has none.
 - **Auto-resize.** The counts array is fixed at `init` so `record` never allocates and never fails;
   values past `highest` clamp. Rust and Go resize.
 - **V0/V1 decoding, the interval-log text format (`#[StartTime...]` lines), Go's packed and

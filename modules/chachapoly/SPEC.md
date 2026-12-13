@@ -108,7 +108,7 @@ pointer-keyed `*Into` twins and `hchacha20`. One engine serves them:
 - **Rounds** are a comptime parameter of `chachaCore` (`rounds / 2` double rounds). The
   delegation thresholds are shared and were measured at 20 rounds; at 8/12 the wide group
   is cheaper relative to std's short path, so the same thresholds stay on the safe side
-  (not re-measured — no consumer runs reduced rounds).
+  (not re-measured).
 - **The last state row** comes from `lastRow(N, layout, counter, nonce)`. `.ietf` is
   RFC 8439 (32-bit counter, 96-bit nonce). `.nonce64` is the original construction:
   the block counter is 64 bits over words 12–13, so the per-lane `counter +% j` must carry

@@ -257,7 +257,7 @@ a missing panic.
   `sequenceParity` is the check that makes the caller's reassembly safe.
 
 - **Incremental penalty evaluation.** `pickMask` applies, scores and un-applies eight masks over the whole symbol, eight
-  full passes at version 40, as nayuki's and libqrencode's encoders do; no consumer generates codes in bulk, and an
+  full passes at version 40, as nayuki's and libqrencode's encoders do, and an
   incremental score would be a second implementation of the four penalty rules to keep equal to the first (the golden
   matrices pin the choice of mask).
 

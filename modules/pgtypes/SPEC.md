@@ -491,6 +491,9 @@ some of them *(docs, inferred)*) — here such a session reads binary, which no 
 - **money's text.** It depends on `lc_monetary`; reading it would mean guessing the locale.
 - **Translating the server's send/receive/output functions.** They are observed, never read into
   code (pg's licence decision).
+- **Text of the time types in `IntervalStyle` iso_8601/sql_standard and the other DateStyles.** The binary
+  format does not depend on these settings, so a caller that sets them reads binary; psycopg's text loaders accept
+  only the ISO DateStyle and the `postgres` IntervalStyle and raise an error for the others.
 
 ## Open
 
@@ -498,7 +501,4 @@ some of them *(docs, inferred)*) — here such a session reads binary, which no 
 
 ## Backlog / deferred
 
-The P3 plan, in order (each step closes with the live oracle at 0 differences):
-
-- Text of the time types in `IntervalStyle` iso_8601/sql_standard and the other DateStyles (a
-  consumer that sets them reads binary instead); deferred until someone needs it.
+None open.

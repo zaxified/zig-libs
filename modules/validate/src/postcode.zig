@@ -392,3 +392,56 @@ pub fn countries() [table.entries.len][]const u8 {
     for (table.entries, 0..) |e, i| out[i] = e.country;
     return out;
 }
+
+// ── the pattern compiler, construct by construct ────────────────────────────
+// The table uses only some of the dialect; these rows give each construct its
+// answer as Go's `regexp.MatchString` (RE2 syntax) gives it.
+
+fn dialect(comptime pat: []const u8, s: []const u8) bool {
+    return run(comptime progOf(pat), s);
+}
+
+test "dialect: repetition counts, ?, * and +" {
+    const t = std.testing;
+    try t.expect(dialect("^a+$", "a") and dialect("^a+$", "aaa") and !dialect("^a+$", "") and !dialect("^a+$", "ab"));
+    try t.expect(dialect("^a*$", "") and dialect("^a*$", "aaa") and !dialect("^a*$", "b"));
+    try t.expect(dialect("^ba*c$", "bc") and dialect("^ba*c$", "baac") and !dialect("^ba*c$", "bac" ++ "x"));
+    try t.expect(dialect("^ab?c$", "ac") and dialect("^ab?c$", "abc") and !dialect("^ab?c$", "abbc"));
+    try t.expect(dialect("^a{3}$", "aaa") and !dialect("^a{3}$", "aa") and !dialect("^a{3}$", "aaaa"));
+    try t.expect(dialect("^a{10}$", "aaaaaaaaaa") and !dialect("^a{10}$", "aaaaaaaaa"));
+    try t.expect(dialect("^a{2,}$", "aa") and dialect("^a{2,}$", "aaaaa") and !dialect("^a{2,}$", "a"));
+    try t.expect(dialect("^a{2,4}$", "aa") and dialect("^a{2,4}$", "aaa") and dialect("^a{2,4}$", "aaaa") and !dialect("^a{2,4}$", "a") and !dialect("^a{2,4}$", "aaaaa"));
+    try t.expect(dialect("^a{12,14}$", "aaaaaaaaaaaa") and dialect("^a{12,14}$", "aaaaaaaaaaaaaa") and !dialect("^a{12,14}$", "aaaaaaaaaaa") and !dialect("^a{12,14}$", "aaaaaaaaaaaaaaa"));
+    try t.expect(dialect("^(ab){2}$", "abab") and !dialect("^(ab){2}$", "ab") and !dialect("^(ab){2}$", "ababab"));
+    try t.expect(dialect("^(?:ab)+$", "ab") and dialect("^(?:ab)+$", "abab") and !dialect("^(?:ab)+$", "aba"));
+    try t.expect(dialect("^(ab)?c$", "c") and dialect("^(ab)?c$", "abc") and !dialect("^(ab)?c$", "ac"));
+}
+
+test "dialect: alternation, anchors and the unanchored search" {
+    const t = std.testing;
+    try t.expect(dialect("^(a|bc|d)$", "a") and dialect("^(a|bc|d)$", "bc") and dialect("^(a|bc|d)$", "d") and !dialect("^(a|bc|d)$", "b") and !dialect("^(a|bc|d)$", "ad"));
+    try t.expect(dialect("^a$|^b$", "a") and dialect("^a$|^b$", "b") and !dialect("^a$|^b$", "ab"));
+    // No anchor: a match anywhere counts (Go), with `^` and `$` each on its own.
+    try t.expect(dialect("ab", "xxabyy") and !dialect("ab", "xaxb"));
+    try t.expect(dialect("^ab", "abyy") and !dialect("^ab", "xab"));
+    try t.expect(dialect("ab$", "xxab") and !dialect("ab$", "abx"));
+    try t.expect(dialect("^$", "") and !dialect("^$", "a"));
+    try t.expect(dialect("a|^b", "xxa") and dialect("a|^b", "bxx") and !dialect("a|^b", "xbx"));
+    // An escaped metacharacter is itself.
+    try t.expect(dialect("^a\\-b$", "a-b") and !dialect("^a\\-b$", "ab") and dialect("^\\(\\)$", "()"));
+}
+
+test "dialect: classes" {
+    const t = std.testing;
+    try t.expect(dialect("^\\d\\d$", "42") and !dialect("^\\d\\d$", "4x") and !dialect("^\\d$", "d"));
+    try t.expect(dialect("^[A-C]$", "A") and dialect("^[A-C]$", "C") and !dialect("^[A-C]$", "D") and !dialect("^[A-C]$", "@"));
+    try t.expect(dialect("^[A-CX-Z]$", "Y") and !dialect("^[A-CX-Z]$", "M"));
+    try t.expect(dialect("^[A-C0-9]{3}$", "A9C") and !dialect("^[A-C0-9]{3}$", "A9D"));
+    try t.expect(dialect("^[\\d ]+$", "1 2") and !dialect("^[\\d ]+$", "1x"));
+    try t.expect(dialect("^[()]+$", "()") and dialect("^[()]+$", ")") and !dialect("^[()]+$", "(a"));
+    try t.expect(dialect("^([)]a)+$", ")a)a") and !dialect("^([)]a)+$", ")a)") and dialect("^([(]a|b)$", "b") and dialect("^([(]a|b)$", "(a"));
+    // A range may end in an escaped byte, and an escaped dash is a member.
+    try t.expect(dialect("^[!-\\-]$", "$") and dialect("^[!-\\-]$", "-") and !dialect("^[!-\\-]$", "."));
+    try t.expect(dialect("^[a\\-z]$", "-") and dialect("^[a\\-z]$", "z") and !dialect("^[a\\-z]$", "b"));
+    try t.expect(dialect("^[ \\-]$", "-") and dialect("^[ \\-]$", " ") and !dialect("^[ \\-]$", "x"));
+}

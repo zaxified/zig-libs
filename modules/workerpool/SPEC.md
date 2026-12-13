@@ -374,6 +374,10 @@ loud, bounded failure; `std.testing.allocator` catches leaks and double frees.
 - **Panic isolation** (ants recovers a panicking task). Zig has no recover, and catching or quarantining a
   faulty job would need a per-job boundary; refused unless std offers one (the DL5 flush closures are trusted,
   non-panicking code).
+- **Priority / fairness: a multi-queue or work-stealing variant** (crossbeam-deque style) of the single-FIFO pool.
+  The reference (C-Thread-Pool), threadpool and ants are single FIFO queues; only rayon and zap steal, and those are
+  data-parallel runtimes, a different pool. A multi-threaded rewrite of the scheduler core (per-worker deques,
+  stealing protocol, quiescence contract re-proved), weeks.
 - **Dynamic resizing** (ants' `Tune`). Fixed size like the reference; a resize is a new pool.
 
 ## Backlog / deferred
@@ -382,7 +386,7 @@ None open.
 
 ## Roadmap
 
-- **Priority / fairness: a multi-queue or work-stealing variant** (crossbeam-deque style) of the single-FIFO pool. Size: a multi-threaded rewrite of the scheduler core (per-worker deques, stealing protocol, quiescence contract re-proved), weeks; waits for a consumer that needs it.
+None open.
 
 ## Anchoring
 

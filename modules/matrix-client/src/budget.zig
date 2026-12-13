@@ -72,3 +72,33 @@ pub const Budget = struct {
         b.child.rawFree(memory, alignment, ret_addr);
     }
 };
+
+test "resize and remap count the growth only, and refuse past the limit" {
+    const testing = std.testing;
+    inline for (.{ false, true }) |use_remap| {
+        var buf: [256]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        var b: Budget = .init(fba.allocator(), 100);
+        const a = b.allocator();
+
+        var m = try a.alloc(u8, 10);
+        try testing.expectEqual(10, b.used);
+        // 10 to 30: the growth, 20, is counted.
+        if (use_remap) m = a.remap(m, 30).? else {
+            try testing.expect(a.resize(m, 30));
+            m.len = 30;
+        }
+        try testing.expectEqual(30, b.used);
+        // 30 to 100: the growth, 70, is exactly what is left, so it fits.
+        if (use_remap) m = a.remap(m, 100).? else {
+            try testing.expect(a.resize(m, 100));
+            m.len = 100;
+        }
+        try testing.expectEqual(100, b.used);
+        // One byte more does not, though the child has room.
+        if (use_remap) try testing.expectEqual(null, a.remap(m, 101)) else try testing.expect(!a.resize(m, 101));
+        try testing.expectEqual(100, b.used);
+        try testing.expectError(error.OutOfMemory, a.alloc(u8, 1));
+        try testing.expect(b.exceeded);
+    }
+}

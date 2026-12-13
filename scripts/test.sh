@@ -1961,6 +1961,12 @@ phase_checks_fast_tail() {
     # nothing, 2026-12-13). Pure Python, < 1 s.
     step "check-concat-chain" ./scripts/checks/check-concat-chain.py
 
+    # std's base64 `decode` trusts the caller for the output size; code that
+    # only looked at the text's length wrote past a fixed buffer on hostile
+    # text in four modules, each found later by a fuzz harness (last:
+    # matrix-json, 2026-12-13). Pure Python, ~1 s.
+    step "check-base64-size" ./scripts/checks/check-base64-size.py
+
     # Oracles and generators under modules/*/tools that call `zig build-exe`
     # themselves carry a hand-written module list; a new `.deps` entry in
     # build.zig makes it stale and only the full-CI interop lane would notice

@@ -547,8 +547,7 @@ two programs exchanging messages defined by public specifications (MODBUS Applic
   point has clear flags.
 - **Per-peer session identity in `serveTcpMulti`:** DNP3 and OPC UA keep one session each; giving the binding a peer id
   would let it isolate masters instead of fanning unsolicited traffic out, and it needs an identity parameter on the node
-  interface that no consumer has asked for and no reference simulator (ModbusPal, the pymodbus simulator) models. Left until
-  a consumer needs it.
+  interface that no reference simulator (ModbusPal, the pymodbus simulator) models.
 - **Liveness is not an invariant of the model-checking harness** (see "Searching for a failure").
 - **No authentication, encryption or rate limiting in the bindings** (see "Threat model / Limits").
 

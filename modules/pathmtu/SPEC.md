@@ -391,8 +391,8 @@ against a model of one.
   instead of a bare number) — didn't justify either dependency or the
   IPv4/IPv6-asymmetric parsing complexity. `Options.iface` +
   `pathmtu.ifaceMtu(name)` gets a caller the same information for the one
-  extra line of naming their own interface. **Not now**, not never — if a
-  consumer needs it, the mechanism above is the honest way to build it.
+  extra line of naming their own interface. **Not done**; the
+  mechanisms above are how it would be built.
 - **One `probe` search cannot separate two distinct hops' behavior.** If one
   router genuinely sends ICMP feedback and a *different* hop on the same
   path silently drops, one binary search sees only the tighter of the two
