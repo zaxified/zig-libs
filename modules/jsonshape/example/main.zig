@@ -101,6 +101,8 @@ pub fn main() !void {
         // Likewise: this fixed input is tiny and shallow, so neither the
         // work budget, the nesting cap nor the (opt-in) node cap can trip here.
         error.WorkLimit, error.DepthLimit, error.NodeLimit => return err,
+        // Likewise: only a path with functions of the caller's own can fail so.
+        error.FunctionFailed => return err,
         // Likewise: the columns here are scalar.
         error.UnsupportedColumnType => return err,
         // Strict-mode path errors: this call leaves `.strict` off, so none of
