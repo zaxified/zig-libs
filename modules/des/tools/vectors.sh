@@ -32,6 +32,38 @@ emit() { # $1 name, $2 cipher, $3 keybytes, $4 extra openssl args
     done
     echo "};"
 }
+# Stream modes take any length, so odd lengths are covered too. CFB/OFB: OpenSSL's own modes
+# (64-bit feedback). CTR: OpenSSL has no DES-CTR, so the keystream is OpenSSL's ECB of the counter
+# blocks iv, iv+1, ... (RFC 4344 3des-ctr: 64-bit big-endian counter, +1 modulo 2^64 per block),
+# XORed with the plaintext; every second vector starts at ...fffe so the counter wraps.
+slens="1 5 8 13 24 37 64 95"
+xorhex() { python3 -I -c 'import sys; a=bytes.fromhex(sys.argv[1]); k=bytes.fromhex(sys.argv[2]); print(bytes(x^y for x,y in zip(a,k)).hex(),end="")' "$1" "$2"; }
+emit_stream() { # $1 name, $2 cipher (or ctr), $3 keybytes, $4 extra openssl args
+    echo "pub const $1 = [_]Vector{"
+    local n=0
+    for len in $slens; do
+        for i in 0 1; do
+            n=$((n + 1))
+            local m key iv pt ct
+            m="$(material "$1-$n")"
+            key="${m:0:$(($3 * 2))}"
+            iv="${m:48:16}"
+            pt="${m:64:$((len * 2))}"
+            if [ "$2" = ctr ]; then
+                [ "$i" = 1 ] && iv="fffffffffffffffe"
+                local ctrs="" j
+                for j in $(seq 0 $(((len + 7) / 8 - 1))); do ctrs="$ctrs$(printf '%016x' $((0x$iv + j)))"; done
+                local ks
+                ks="$(printf '%s' "$ctrs" | xxd -r -p | openssl enc -des-ede3-ecb -K "$key" -nopad | od -An -v -tx1 | tr -d ' \n')"
+                ct="$(xorhex "$pt" "${ks:0:$((len * 2))}")"
+            else
+                ct="$(printf '%s' "$pt" | xxd -r -p | openssl enc -"$2" -K "$key" -iv "$iv" $4 | od -An -v -tx1 | tr -d ' \n')"
+            fi
+            echo "    .{ .key = \"$key\", .iv = \"$iv\", .pt = \"$pt\", .ct = \"$ct\" },"
+        done
+    done
+    echo "};"
+}
 {
     echo "// SPDX-License-Identifier: MIT"
     echo
@@ -45,5 +77,15 @@ emit() { # $1 name, $2 cipher, $3 keybytes, $4 extra openssl args
     emit tdes_ecb des-ede3-ecb 24 "" ecb
     echo
     emit des_ecb des-ecb 8 "-provider legacy -provider default" ecb
+    echo
+    emit_stream tdes_cfb des-ede3-cfb 24 ""
+    echo
+    emit_stream tdes_ofb des-ede3-ofb 24 ""
+    echo
+    emit_stream des_cfb des-cfb 8 "-provider legacy -provider default"
+    echo
+    emit_stream des_ofb des-ofb 8 "-provider legacy -provider default"
+    echo
+    emit_stream tdes_ctr ctr 24 ""
 } > "$out"
 zig fmt "$out" >/dev/null 2>&1 || true

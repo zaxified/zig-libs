@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **NO API CHANGE, BUILD TIME:** `unitext`'s generated `ucd_ranges.data` was a 3922-piece `++` chain whose semantic analysis (quadratic) cost about 28 s in every build that referenced `\w` -- every matcher, comptime or runtime; it is now one literal (identical bytes). A one-line matcher program: Debug build 52.8 s -> 4.3 s. Nothing in this module changed.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** the generated Unicode tables (`unicode_tables.zig`, `casefold.zig`) and their generator moved to `unitext` (`ucd_ranges`, `ucd_orbits`, `tools/ucd_gen/ranges_gen.py`): one UCD table set for both modules. New dependency `unitext`; the class and fold code is untouched. `tools/sizeprobe.zig` at ReleaseSmall (`-Dprofile=default`): 443,880 B before and after, byte-identical binary (unreferenced tables of `unitext` are not built in).
 
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation run over the bytes-mode and large-program work (220/273, 53 eq); tests in `src/mutation_delta_test.zig` and `src/root.zig`. Test only.

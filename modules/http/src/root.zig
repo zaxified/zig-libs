@@ -620,6 +620,7 @@ test {
     _ = @import("mutation_b_test.zig");
     _ = @import("interceptor_test.zig");
     _ = @import("roundtrip_test.zig");
+    _ = @import("body_timeout_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests

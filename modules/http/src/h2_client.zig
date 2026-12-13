@@ -137,6 +137,10 @@ pub const Error = error{
     /// while it waited for the peer — on another task's read, or in its
     /// own when `Sync.read_canceled` says so. The session lives on.
     Canceled,
+    /// A stream's own stall limit (`Session.setStallLimit`) ran out: nothing
+    /// arrived on THAT stream for the limit. The stream is canceled (RST_STREAM
+    /// CANCEL) and the session lives on for the others.
+    Timeout,
     WriteFailed,
     OutOfMemory,
 };
@@ -298,6 +302,12 @@ const Pending = struct {
     /// valid (RFC 9113 §8.2.1): the stream was reset with PROTOCOL_ERROR and
     /// the head dropped; the waiting call fails with `MalformedResponse`.
     malformed: bool = false,
+    /// `Session.setStallLimit`: ms a body wait may see nothing at all on this
+    /// stream (0 = none).
+    stall_ms: u32 = 0,
+    /// Bumped by every frame that lands on this stream (head, trailers,
+    /// DATA): the stall clock restarts when it moves.
+    activity: u32 = 0,
 
     /// Received but not yet consumed by the caller.
     fn unread(p: *const Pending) []const u8 {
@@ -379,6 +389,22 @@ pub const Session = struct {
         /// session lives on for the others. Null: every read failure is the
         /// transport's (`ConnectionClosed`, latched).
         read_canceled: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) bool } = null,
+        /// Set by the leader (under `mutex`, before it lets go of it) for the
+        /// one transport read it is about to make: give up at this time. A
+        /// transport that honours it (the `Client`'s timed socket reader)
+        /// sets `read_timed_out` and fails the read; a transport that does
+        /// not simply blocks. Null = no limit for this read.
+        read_deadline: ?std.Io.Clock.Timestamp = null,
+        /// Called by a leader that has a `read_deadline`, under `mutex` and
+        /// before it lets go of it: make the transport ready to honour the
+        /// deadline (the `Client` puts its timed socket reader in place, once).
+        /// Under the mutex so that no read is running while it changes.
+        read_arm: ?struct { ctx: *anyopaque, func: *const fn (ctx: *anyopaque) void } = null,
+        /// The transport gave up the read at `read_deadline`. Nothing was
+        /// consumed (a record or frame cut in the middle stays buffered and
+        /// the read can be repeated), so the session is NOT failed; the
+        /// leader notes and clears it.
+        read_timed_out: bool = false,
 
         pub fn init(io: std.Io) Sync {
             return .{ .io = io };
@@ -752,6 +778,17 @@ pub const Session = struct {
         return p.unread().len;
     }
 
+    /// Limit how long a body wait on `sid` (`readBody`) may see nothing at
+    /// all arrive on this stream — a head, DATA or trailer frame of THIS
+    /// stream restarts it; other streams' traffic and the socket's do not.
+    /// At the limit the wait cancels the stream (RST_STREAM CANCEL) and fails
+    /// `error.Timeout`; the session and its other streams carry on. 0 = no
+    /// limit. Only for a shared session (`share`: it needs the `Sync`'s `Io`
+    /// for the clock); on a single-owner session it has no effect.
+    pub fn setStallLimit(s: *Session, sid: u31, ms: u32) void {
+        if (s.streams.getPtr(sid)) |p| p.stall_ms = ms;
+    }
+
     /// Abort `sid` with RST_STREAM (§6.4) and release its state — for a
     /// download the caller no longer wants, or an upload it is giving up
     /// on. Other streams are untouched. Best effort: a dead session just
@@ -849,6 +886,8 @@ pub const Session = struct {
     /// ended (→ false). The single place where "more body" and "stream over"
     /// are decided, so both surfaces agree.
     fn waitBody(s: *Session, sid: u31) Error!bool {
+        var limit_at: ?std.Io.Clock.Timestamp = null;
+        var seen: u32 = 0;
         while (true) {
             const p = s.streams.getPtr(sid) orelse return error.UnknownStream;
             if (p.rst) |code| {
@@ -867,7 +906,20 @@ pub const Session = struct {
             // truncated body and miss the trailers entirely.
             if (p.end) return false;
             if (s.broken) |e| return e;
-            try s.pump();
+            // The stream's own stall clock (`setStallLimit`): restarted by
+            // anything that lands on THIS stream, not by the socket or by
+            // other streams' traffic.
+            if (p.stall_ms != 0) if (s.sync) |sy| {
+                if (limit_at == null or p.activity != seen) {
+                    seen = p.activity;
+                    limit_at = .fromNow(sy.io, .{ .raw = .fromMilliseconds(p.stall_ms), .clock = .awake });
+                }
+                if (limit_at.?.durationFromNow(sy.io).raw.nanoseconds <= 0) {
+                    s.cancel(sid, .cancel);
+                    return error.Timeout;
+                }
+            };
+            try s.pumpUntil(limit_at);
         }
     }
 
@@ -901,26 +953,54 @@ pub const Session = struct {
     /// answer RST_STREAM and only fail that stream (§5.4.2);
     /// connection-scoped ones answer GOAWAY and latch `broken` (§5.4.1).
     fn pump(s: *Session) Error!void {
+        return s.pumpUntil(null);
+    }
+
+    /// `pump` that gives up waiting at `until` (shared sessions only; null =
+    /// no limit): returns normally when the time came with nothing new, and
+    /// the caller looks at its stream and its clock again. A follower waits
+    /// on `progress` with that time, so its deadline is kept whatever the
+    /// leader is doing; a leader reads the transport with the time that
+    /// REMAINS (`Sync.read_deadline`) and, if the read gave up on it, fails
+    /// nothing: the bytes of a half-read record or frame stay buffered and
+    /// the next leader repeats the read.
+    fn pumpUntil(s: *Session, until: ?std.Io.Clock.Timestamp) Error!void {
         if (s.broken) |e| return e;
         if (s.sync) |sy| {
             if (sy.reading) {
                 // Another task reads: its progress may be ours. The caller
                 // looks at its stream again either way. A cancelation of
                 // this task ends its wait, not the session.
-                sy.progress.wait(sy.io, &sy.mutex) catch return error.Canceled;
+                if (until) |d| {
+                    sy.progress.waitTimeout(sy.io, &sy.mutex, .{ .deadline = d }) catch |err| switch (err) {
+                        error.Timeout => return,
+                        error.Canceled => return error.Canceled,
+                    };
+                } else sy.progress.wait(sy.io, &sy.mutex) catch return error.Canceled;
                 return;
             }
             sy.reading = true;
             sy.reads += 1;
+            sy.read_deadline = until;
+            sy.read_timed_out = false;
+            if (until != null) if (sy.read_arm) |a| a.func(a.ctx);
             sy.unlock();
             const got = s.in.peekGreedy(1);
             sy.lock();
             sy.reading = false;
+            sy.read_deadline = null;
             // Every waiter looks again: at the frames folded below, or at
             // the latched failure, or to become the next reader.
             defer sy.progress.broadcast(sy.io);
             _ = got catch {
                 if (sy.read_canceled) |rc| if (rc.func(rc.ctx)) return error.Canceled;
+                // The leader's own limit ran out with no byte taken: nothing
+                // to latch; `waitBody` ends this stream and the next waiter
+                // takes over the read.
+                if (sy.read_timed_out) {
+                    sy.read_timed_out = false;
+                    return;
+                }
                 return s.fail(error.ConnectionClosed);
             };
             return s.feed();
@@ -972,6 +1052,7 @@ pub const Session = struct {
                         hd.headers.deinit(s.gpa); // collected/dropped stream
                         continue;
                     };
+                    p.activity +%= 1;
                     if (p.malformed) {
                         hd.headers.deinit(s.gpa); // the stream is already reset
                         continue;
@@ -1021,6 +1102,7 @@ pub const Session = struct {
                         const p = s.streams.getPtr(d.stream_id) orelse break :held false;
                         if (p.rst != null) break :held false; // stream already dead
                         try p.body.appendSlice(s.gpa, d.data);
+                        p.activity +%= 1;
                         if (d.end_stream) p.end = true;
                         break :held true;
                     };
@@ -1340,6 +1422,9 @@ const GatedIn = struct {
     data: std.ArrayList(u8) = .empty,
     pos: usize = 0,
     closed: bool = false,
+    /// A shared session's `Sync`: a read honours its `read_deadline` like the
+    /// `Client`'s timed socket reader does.
+    sync: ?*Session.Sync = null,
     buf: [4096]u8 = undefined,
     reader: Reader = undefined,
 
@@ -1370,7 +1455,19 @@ const GatedIn = struct {
         const g: *GatedIn = @alignCast(@fieldParentPtr("reader", r));
         g.mutex.lockUncancelable(g.io);
         defer g.mutex.unlock(g.io);
-        while (g.pos == g.data.items.len and !g.closed) g.cond.waitUncancelable(g.io, &g.mutex);
+        while (g.pos == g.data.items.len and !g.closed) {
+            if (g.sync) |sy| if (sy.read_deadline) |d| {
+                g.cond.waitTimeout(g.io, &g.mutex, .{ .deadline = d }) catch |err| switch (err) {
+                    error.Timeout => {
+                        sy.read_timed_out = true;
+                        return error.ReadFailed;
+                    },
+                    error.Canceled => return error.ReadFailed,
+                };
+                continue;
+            };
+            g.cond.waitUncancelable(g.io, &g.mutex);
+        }
         if (g.pos == g.data.items.len) return error.EndOfStream;
         const dest = limit.slice(try w.writableSliceGreedy(1));
         const n = @min(dest.len, g.data.items.len - g.pos);
@@ -2815,4 +2912,263 @@ test "mutation 2026-11-28: a reader whose own task was canceled fails Canceled a
     ta.join();
     try testing.expectEqual(@as(?Error, error.Canceled), a.err);
     try testing.expectEqual(@as(?Error, null), s.broken);
+}
+
+// ── stall limit per stream (2026-12-13) ─────────────────────────────────────
+
+/// A task that streams one stream's body with `readBody` to its end.
+const BodyWaiter = struct {
+    s: *Session,
+    sync: *Session.Sync,
+    sid: u31,
+    done: std.atomic.Value(bool) = .init(false),
+    body: [256]u8 = undefined,
+    len: usize = 0,
+    err: ?Error = null,
+    end_ms: i64 = 0,
+
+    fn run(w: *BodyWaiter) void {
+        w.sync.lock();
+        defer w.sync.unlock();
+        defer w.done.store(true, .release);
+        defer w.end_ms = nowMs(w.sync.io);
+        var buf: [32]u8 = undefined;
+        while (true) {
+            const n = w.s.readBody(w.sid, &buf) catch |e| {
+                w.err = e;
+                return;
+            };
+            if (n == 0) return;
+            const take = @min(n, w.body.len - w.len);
+            @memcpy(w.body[w.len..][0..take], buf[0..take]);
+            w.len += take;
+        }
+    }
+};
+
+fn nowMs(io: std.Io) i64 {
+    const ts = std.Io.Clock.Timestamp.now(io, .awake);
+    return @intCast(@divTrunc(ts.raw.nanoseconds, std.time.ns_per_ms));
+}
+
+/// Two streams, A with a stall limit and B without, both with their head
+/// received, on a shared session over a hand-fed transport.
+const StallRig = struct {
+    threaded: std.Io.Threaded,
+    io: std.Io,
+    gate: GatedIn,
+    out_buf: [16384]u8,
+    out: Writer,
+    s: Session,
+    sync: Session.Sync,
+    srv: ScriptedServer,
+    sid_a: u31,
+    sid_b: u31,
+    a: BodyWaiter,
+    b: BodyWaiter,
+    ta: ?std.Thread = null,
+    tb: ?std.Thread = null,
+
+    fn init(r: *StallRig, a_limit_ms: u32) !void {
+        const gpa = testing.allocator;
+        r.ta = null;
+        r.tb = null;
+        r.threaded = std.Io.Threaded.init(gpa, .{});
+        r.io = r.threaded.io();
+        r.gate.init(r.io);
+        r.out = .fixed(&r.out_buf);
+        r.s = try .init(gpa, &r.gate.reader, &r.out, .{});
+        r.sync = .init(r.io);
+        r.s.share(&r.sync);
+        r.gate.sync = &r.sync;
+        r.sync.lock();
+        r.sid_a = try r.s.request(.get, "/a", .{ .authority = "t" });
+        r.sid_b = try r.s.request(.get, "/b", .{ .authority = "t" });
+        r.srv = try .init(r.out.buffered());
+        r.s.setStallLimit(r.sid_a, a_limit_ms);
+        r.sync.unlock();
+        try r.srv.conn.sendHeaders(&r.srv.wire, r.sid_a, &ok_fields, false);
+        try r.srv.conn.sendHeaders(&r.srv.wire, r.sid_b, &ok_fields, false);
+        try r.push();
+        r.a = .{ .s = &r.s, .sync = &r.sync, .sid = r.sid_a };
+        r.b = .{ .s = &r.s, .sync = &r.sync, .sid = r.sid_b };
+    }
+
+    fn push(r: *StallRig) !void {
+        try r.gate.push(r.srv.wire.items);
+        r.srv.wire.clearRetainingCapacity();
+    }
+
+    fn data(r: *StallRig, sid: u31, bytes: []const u8, end: bool) !void {
+        try r.srv.conn.sendData(&r.srv.wire, sid, bytes, end);
+        try r.push();
+    }
+
+    /// Start the waiter of the stream that must read the transport first,
+    /// wait until it does, then the other one (a follower behind it).
+    fn start(r: *StallRig, a_leads: bool) !void {
+        if (a_leads) {
+            r.ta = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.a});
+            try awaitReading(r.io, &r.sync, true, 1);
+            r.tb = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.b});
+        } else {
+            r.tb = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.b});
+            try awaitReading(r.io, &r.sync, true, 1);
+            r.ta = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.a});
+        }
+        // The follower is parked behind the leader.
+        r.io.sleep(.fromMilliseconds(50), .awake) catch {};
+    }
+
+    fn deinit(r: *StallRig) void {
+        r.gate.close();
+        if (r.ta) |t| t.join();
+        if (r.tb) |t| t.join();
+        r.srv.deinit();
+        r.s.deinit();
+        r.gate.deinit();
+        r.threaded.deinit();
+    }
+
+    /// Whether the session's output carries RST_STREAM CANCEL for `sid`.
+    fn sentCancel(r: *StallRig, sid: u31) !bool {
+        var chk = try ScriptedServer.init(r.out.buffered());
+        defer chk.deinit();
+        for (chk.events.items) |ev| switch (ev) {
+            .stream_reset => |x| if (x.stream_id == sid and x.code == .cancel) return true,
+            else => {},
+        };
+        return false;
+    }
+};
+
+fn expectATimedOut(r: *StallRig, t0: i64, limit_ms: i64) !void {
+    try awaitTrue(r.io, &r.a.done);
+    try testing.expectEqual(@as(?Error, error.Timeout), r.a.err);
+    const took = r.a.end_ms - t0;
+    try testing.expect(took >= @divTrunc(limit_ms * 8, 10));
+    try testing.expect(took < limit_ms + 450);
+    // Only A is gone: RST_STREAM CANCEL went out, the session is intact, B waits on.
+    try testing.expect(try r.sentCancel(r.sid_a));
+    try testing.expectEqual(@as(?Error, null), r.s.broken);
+    try testing.expect(!r.b.done.load(.acquire));
+}
+
+fn stallSilentRig(a_leads: bool) !void {
+    var r: StallRig = undefined;
+    try r.init(250);
+    defer r.deinit();
+    const t0 = nowMs(r.io);
+    try r.start(a_leads);
+    try expectATimedOut(&r, t0, 250);
+    // B, which has no limit, takes the read over (or carries on) and finishes.
+    try r.data(r.sid_b, "BB", true);
+    try awaitTrue(r.io, &r.b.done);
+    try testing.expectEqual(@as(?Error, null), r.b.err);
+    try testing.expectEqualStrings("BB", r.b.body[0..r.b.len]);
+}
+
+test "stall limit: a stream that gets nothing times out on time, whether it leads the read or follows; the other stream carries on" {
+    try stallSilentRig(true);
+    try stallSilentRig(false);
+}
+
+fn stallChattyRig(a_leads: bool) !void {
+    var r: StallRig = undefined;
+    try r.init(300);
+    defer r.deinit();
+    const t0 = nowMs(r.io);
+    try r.start(a_leads);
+    // Traffic on B every 100 ms keeps the socket (and B) busy: it must not
+    // keep A alive.
+    var i: usize = 0;
+    while (i < 8 and !r.a.done.load(.acquire)) : (i += 1) {
+        try r.data(r.sid_b, "b", false);
+        r.io.sleep(.fromMilliseconds(100), .awake) catch {};
+    }
+    try expectATimedOut(&r, t0, 300);
+    try r.data(r.sid_b, "!", true);
+    try awaitTrue(r.io, &r.b.done);
+    try testing.expectEqual(@as(?Error, null), r.b.err);
+    try testing.expect(std.mem.endsWith(u8, r.b.body[0..r.b.len], "b!"));
+}
+
+test "stall limit: other streams' traffic does not prolong a stalled stream, leader or follower" {
+    try stallChattyRig(true);
+    try stallChattyRig(false);
+}
+
+fn stallTrickleRig(a_leads: bool) !void {
+    var r: StallRig = undefined;
+    try r.init(300);
+    defer r.deinit();
+    try r.start(a_leads);
+    // One DATA frame per 150 ms on A: longer than the limit in all, never
+    // longer than the limit apart.
+    for (0..5) |_| {
+        r.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        try r.data(r.sid_a, "a", false);
+    }
+    try r.data(r.sid_a, "A", true);
+    try awaitTrue(r.io, &r.a.done);
+    try testing.expectEqual(@as(?Error, null), r.a.err);
+    try testing.expectEqualStrings("aaaaaA", r.a.body[0..r.a.len]);
+    try r.data(r.sid_b, "B", true);
+    try awaitTrue(r.io, &r.b.done);
+    try testing.expectEqual(@as(?Error, null), r.b.err);
+}
+
+test "stall limit: a stream that keeps getting DATA never times out (the clock is the stream's own, restarted per frame)" {
+    try stallTrickleRig(true);
+    try stallTrickleRig(false);
+}
+
+test "stall limit: a canceled task is Canceled, not Timeout (follower, and leader through read_canceled)" {
+    // Follower: canceled while it waits with a deadline.
+    {
+        var r: StallRig = undefined;
+        try r.init(5000);
+        defer r.deinit();
+        r.tb = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.b});
+        try awaitReading(r.io, &r.sync, true, 1);
+        var fa = try r.io.concurrent(BodyWaiter.run, .{&r.a});
+        r.io.sleep(.fromMilliseconds(80), .awake) catch {};
+        fa.cancel(r.io);
+        try testing.expectEqual(@as(?Error, error.Canceled), r.a.err);
+        try testing.expectEqual(@as(?Error, null), r.s.broken);
+    }
+    // Leader: its read ends because its task was canceled (`read_canceled`), with a deadline armed.
+    {
+        var r: StallRig = undefined;
+        try r.init(5000);
+        defer r.deinit();
+        var flag: u8 = 0;
+        r.sync.read_canceled = .{ .ctx = &flag, .func = alwaysCanceled };
+        r.ta = try std.Thread.spawn(.{}, BodyWaiter.run, .{&r.a});
+        try awaitReading(r.io, &r.sync, true, 1);
+        r.gate.close();
+        try awaitTrue(r.io, &r.a.done);
+        try testing.expectEqual(@as(?Error, error.Canceled), r.a.err);
+        try testing.expectEqual(@as(?Error, null), r.s.broken);
+    }
+}
+
+test "stall limit: a frame on the stream that carries no body octet (an empty DATA frame) restarts the clock too" {
+    var r: StallRig = undefined;
+    try r.init(300);
+    defer r.deinit();
+    try r.start(true);
+    // Five empty DATA frames 150 ms apart: 750 ms with no body octet, each
+    // gap shorter than the limit. `readBody` stays inside one wait the whole
+    // time, so only the stream's activity can keep it alive.
+    for (0..5) |_| {
+        r.io.sleep(.fromMilliseconds(150), .awake) catch {};
+        try r.data(r.sid_a, "", false);
+    }
+    try r.data(r.sid_a, "A", true);
+    try awaitTrue(r.io, &r.a.done);
+    try testing.expectEqual(@as(?Error, null), r.a.err);
+    try testing.expectEqualStrings("A", r.a.body[0..r.a.len]);
+    try r.data(r.sid_b, "B", true);
+    try awaitTrue(r.io, &r.b.done);
 }

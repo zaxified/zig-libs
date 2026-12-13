@@ -834,7 +834,13 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   syscall it is parked in. `connect_timeout_ms` bounds name resolution +
   `connect`; `total_timeout_ms` bounds a whole `request` (every redirect hop,
   the TLS handshake and the response-head read) and, measured from the call,
-  an `Upload.finish`. **Not** bounded: reading a response body through
+  an `Upload.finish`. `body_read_timeout_ms` (client and per request, off by
+  default) limits one socket read of a streamed response body, restarted by
+  every read that returns: a stall is `error.ReadFailed` from the reader and
+  `Response.readFailure()` says `error.Timeout`, the connection is not pooled
+  (over h2 the limit is per stream: that stream is canceled, the connection
+  and its other streams carry on).
+  **Not** bounded: the total time of a body read through
   `Response.reader` (the caller drives those reads), an `H2Session` past its
   dial, and anything at all on an `Io` that cannot supply a unit of
   concurrency (single-threaded build, or a `Threaded` at its

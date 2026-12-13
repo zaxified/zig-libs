@@ -1956,6 +1956,11 @@ phase_checks_fast_tail() {
     # § FC (2026-10-27), with every test green. ~1.8 s, pure Python.
     step "check-hasdecl-pub" ./scripts/checks/check-hasdecl-pub.py
 
+    # Zig's sema of a long `"..." ++ "..."` chain is quadratic (a 3922-piece
+    # generated table cost 28 s of every regex/unitext build; one literal costs
+    # nothing, 2026-12-13). Pure Python, < 1 s.
+    step "check-concat-chain" ./scripts/checks/check-concat-chain.py
+
     # Oracles and generators under modules/*/tools that call `zig build-exe`
     # themselves carry a hand-written module list; a new `.deps` entry in
     # build.zig makes it stale and only the full-CI interop lane would notice
