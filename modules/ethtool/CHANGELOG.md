@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — **NO CONSUMER-VISIBLE CHANGE:** `Wol.deinit` zeroes the SecureOn password after it resets the struct, so it reads as zeros in every build mode and backend (a Debug build could leave `0xAA` there; the password was gone either way).
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** first whole-module mutation run (737/781, 44 eq); 48 tests in `src/mutation_test.zig`, `client.zig` and `ioctl.zig`. Test only.
 - **2026-11-21** — **NEW: PHY list and tunnel offload info.** `Ethtool.phy` (`Phy`) and `tunnelInfo` (`TunnelInfo`, `buildPhy`, `buildTunnelInfo`).
 - **2026-11-21** — **NEW: timestamping configuration and TSINFO statistics.** `Ethtool.tsConfig` / `setTsConfig` (`TsConfig`, `TsConfigSet`), `tsInfoStats`; `TsInfo` gains the fields `stats`, `provider`, `source` and `phy_index` (`TsStats`, `TsProvider`).
