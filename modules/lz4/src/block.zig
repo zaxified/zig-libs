@@ -428,6 +428,64 @@ inline fn copyMatch(out: []u8, op: usize, offset: usize, len: usize) void {
     }
 }
 
+/// `decompressWith` refuses what `decompress` accepts.
+pub const StrictError = Error || error{
+    /// `DecodeOptions.strict`: the block breaks end-of-block rule 2 (the last
+    /// 5 bytes are literals) or rule 3 (the last match starts at least 12
+    /// bytes before the end).
+    EndOfBlockRule,
+};
+
+pub const DecodeOptions = struct {
+    /// Enforce the block format's end-of-block rules 2 and 3, which the
+    /// format lets a decoder reject and `decompress` does not: the last
+    /// sequence (the literal-only one) holds at least 5 literals whenever the
+    /// block has a match, and the last match starts at least 12 bytes before
+    /// the block's decoded end. Both are measured against the length the block
+    /// DECODES to, never against `dst.len`; a block every conformant encoder
+    /// could have written passes, and so does every block liblz4 accepts when
+    /// its output capacity is exactly the decoded length. `false` is
+    /// `decompress`.
+    strict: bool = false,
+};
+
+/// `decompress` with the choice of `DecodeOptions`. With the defaults the
+/// verdict and the output are those of `decompress`; with `.strict = true` a
+/// block that decodes but breaks rule 2 or 3 is `error.EndOfBlockRule` (every
+/// other error keeps priority: a malformed block is `Truncated`, `BadOffset`
+/// or `OutputTooSmall` as before). `dst` past the returned length is scratch
+/// either way.
+pub fn decompressWith(src: []const u8, dst: []u8, opts: DecodeOptions) StrictError!usize {
+    const n = try decodeInto(src, dst, 0, 0);
+    if (opts.strict and !endRulesHold(src)) return error.EndOfBlockRule;
+    return n;
+}
+
+/// Rules 2 and 3 over a block `decodeInto` accepted: walk the sequences, keep
+/// the last match's length and the final sequence's literal count. The last
+/// match starts `last_match + last_literals` bytes before the block's end.
+fn endRulesHold(src: []const u8) bool {
+    var ip: usize = 0;
+    var last_match: usize = 0; // 0: no match seen (a match is at least 4)
+    while (true) {
+        const token = src[ip];
+        ip += 1;
+        var lit: usize = token >> 4;
+        if (lit == 15) lit = readLength(src, &ip, 15) catch return false;
+        ip += lit;
+        if (ip >= src.len) {
+            // The final, literal-only sequence. A block with no match is all
+            // literals, so rule 2 holds for any length.
+            if (last_match == 0) return true;
+            return lit >= last_literals and last_match + lit >= mf_limit;
+        }
+        ip += 2;
+        var ml: usize = (token & 15) + min_match;
+        if (ml == 15 + min_match) ml = readLength(src, &ip, 15 + min_match) catch return false;
+        last_match = ml;
+    }
+}
+
 /// Decode one block into `dst` (no history). Returns the decoded length.
 /// `dst.len` is the output budget, as `dstCapacity` is for liblz4's
 /// `LZ4_decompress_safe`; like it, the decoder may use `dst` past the
