@@ -1,5 +1,5 @@
 {
- "captured": "2026-12-13T01:39:42Z",
+ "captured": "2026-12-13T01:42:49Z",
  "cases": [
   {
    "autoescape": false,
@@ -8887,6 +8887,21 @@
   {
    "autoescape": false,
    "context": "{}",
+   "expect_error": false,
+   "host": false,
+   "keep_trailing_newline": false,
+   "lstrip_blocks": false,
+   "name": "call_block_subscript_callee",
+   "out": "body3",
+   "status": "ok",
+   "strict": false,
+   "template": "{% macro m(a) %}{{ caller() }}{{ a }}{% endmacro %}{% set d = {'k': m} %}{% call d['k'](3) %}body{% endcall %}",
+   "templates": {},
+   "trim_blocks": false
+  },
+  {
+   "autoescape": false,
+   "context": "{}",
    "expect_error": true,
    "host": true,
    "keep_trailing_newline": false,
@@ -9020,7 +9035,7 @@
    "keep_trailing_newline": false,
    "kind": "TemplateRuntimeError",
    "lstrip_blocks": false,
-   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x7bec3defc460>.",
+   "msg": "No filter named <function host_functions.<locals>.h_echo at 0x709c179005c0>.",
    "name": "host_map_name_error",
    "status": "error",
    "strict": false,

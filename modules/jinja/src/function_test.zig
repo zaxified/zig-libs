@@ -368,6 +368,16 @@ test "the diagnostic is the first failure: an outer function does not overwrite 
     try testing.expectError(error.HostFailed, render(gpa, &env, "{{ h_call(h_fail, 1) }}", none_ctx, null));
 }
 
+test "a call block over a subscript callee hands the body over too" {
+    const gpa = testing.allocator;
+    var env = try jinja.Environment.init(gpa, .{});
+    defer env.deinit();
+    try env.addFunction("kwnames", kwNames, null);
+    const out = try render(gpa, &env, "{% set d = {'f': kwnames} %}{% call d['f'](k=1) %}x{% endcall %}", none_ctx, null);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("k,caller", out);
+}
+
 test "a Ctx.call from a filter while a call block is pending does not take the caller" {
     const gpa = testing.allocator;
     var env = try jinja.Environment.init(gpa, .{});

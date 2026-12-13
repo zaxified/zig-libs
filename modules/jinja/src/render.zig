@@ -1280,11 +1280,8 @@ const Renderer = struct {
 
     fn callValueThunk(ctx: *filters.Ctx, callee: Value, args: filters.Args) filters.Error!Value {
         const self: *Renderer = @ptrCast(@alignCast(@constCast(ctx.user)));
-        // A `{% call %}` body waiting for the function being run must not leak
-        // into a macro it calls.
-        const saved = self.pending_caller;
-        self.pending_caller = null;
-        defer self.pending_caller = saved;
+        // No `{% call %}` body can be pending here: `evalCall` hands it to the
+        // callee before any host code runs, and the callee consumes it.
         return self.callValue(callee, args, 0) catch |e| narrowError(e);
     }
 

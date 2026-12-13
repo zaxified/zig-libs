@@ -1238,6 +1238,7 @@ pub const cases = [_]Case{
     .{ .name = "expr_callee_int_not_callable", .template = "{% set a = [1] %}{{ a[0]() }}", .expect_error = true },
     .{ .name = "call_block_nested_call_in_args", .template = "{% macro i(x) %}{{ x }}{% endmacro %}{% macro m(a) %}{{ caller() }}{{ a }}{% endmacro %}{% call m(i(1)) %}body{% endcall %}" },
     .{ .name = "call_block_method_call", .template = "{% macro m(a) %}{{ caller() }}{{ a }}{% endmacro %}{% set d = {'k': m} %}{% call d.k(2) %}body{% endcall %}" },
+    .{ .name = "call_block_subscript_callee", .template = "{% macro m(a) %}{{ caller() }}{{ a }}{% endmacro %}{% set d = {'k': m} %}{% call d['k'](3) %}body{% endcall %}" },
     .{ .name = "host_sort_error", .template = "{{ [h_ident, h_echo]|sort }}", .expect_error = true, .host = true },
     .{ .name = "host_groupby_error", .template = "{{ [h_ident, h_echo]|groupby('x') }}", .expect_error = true, .host = true },
     .{ .name = "host_length_error", .template = "{{ h_echo|length }}", .expect_error = true, .host = true },
