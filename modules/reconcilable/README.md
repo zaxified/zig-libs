@@ -49,7 +49,7 @@ because the module's outcome semantics and queue behaviour are modelled on them
 behaviour only, no source copied). The rollback timer follows the documented
 confirm-or-revert behaviour of Juniper `commit confirmed` and Cisco IOS-XE
 `configure replace ... commit timeout` — vendor documentation of a configuration
-workflow, not anyone's code.
+workflow, not anyone's code. The only committed data is the probe program in `tools/workqueue-probe` (our own test data and tooling, written by us: it calls client-go's public workqueue API as a black-box oracle and prints the orders the tests expect; no client-go source or test is copied).
 
 ## Use
 
