@@ -6,7 +6,7 @@
 
 **Scope:** mvp — libbpf 1.7.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-13 (1955/2209, 254 eq) · src a871b4acf5084ab6
+**Audit:** review 2026-09-02 · mutation 2026-12-13 (1955/2209, 254 eq) · src c1202353351970aa
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, EBPF_FUZZ) · ct n/a — bpf program loader (keyword review, 2026-10-07)
 
