@@ -2,7 +2,8 @@
 //! Measurement harness for qrscan, public API only (`tools/README.md`, "Tilt, rings, false positives, cost").
 //!
 //!   tilt <mode> <px per module> [dump dir]    modes: sweep (tilt 45-75), fine (56-72), ring (broken rings),
-//!                                             dmg, dmg2 (damaged symbols), neg (frames with no symbol)
+//!                                             dmg, dmg2 (damaged symbols), neg (frames with no symbol),
+//!                                             multi (two to five symbols in one frame)
 //!   tilt cost <kind> <entry> <rounds>         work for `cachegrind` (entry: scan, any, all)
 //! One TSV row per frame: name, scan verdict, modules wrong against the painted grid, `scanAll` entries/right/wrong.
 const std = @import("std");
@@ -363,6 +364,82 @@ fn runDmg2(c: *Ctx) !void {
     };
 }
 
+/// Two to five symbols of different versions and tilts in one frame; one row of the texts `scanAll` returned
+/// (sorted), then the texts that were painted.
+fn multiCanvas(seed: usize, k_out: *usize) !Frame {
+    const vers = [_]u6{ 1, 3, 6, 10, 13 };
+    const tilts = [_]u32{ 0, 20, 35, 50, 60 };
+    const k = 2 + seed % 4;
+    k_out.* = k;
+    const cell: u32 = 360;
+    const w = cell * 3;
+    const h = cell * 2;
+    const canvas = try blank(w, h, 255, try std.fmt.allocPrint(gpa, "multi_{d}", .{seed}));
+    var want: [16]u8 = undefined;
+    for (0..k) |i| {
+        const ver = vers[(seed + i * 2) % vers.len];
+        const tilt = tilts[(seed * 3 + i) % tilts.len];
+        var m: qr.Matrix = undefined;
+        const text = try std.fmt.bufPrint(&want, "M{d}_{d}", .{ seed, i });
+        try qr.encode(&m, text, .{ .ecc = .low, .version = ver });
+        const sym = try renderTilt(&m, 3, @floatFromInt(tilt), (seed + i) % 2 == 0, @floatFromInt(((seed + i) % 3) * 25), "sym", false);
+        const ox = (i % 3) * cell;
+        const oy = (i / 3) * cell;
+        for (0..@min(sym.h, cell)) |y| for (0..@min(sym.w, cell)) |x| {
+            const d = &canvas.px[(oy + y) * w + ox + x];
+            d.* = @min(d.*, sym.px[y * sym.w + x]);
+        };
+        gpa.free(sym.px);
+    }
+    return canvas;
+}
+
+fn runMulti(c: *Ctx) !void {
+    for (0..30) |seed| {
+        var k: usize = 0;
+        const canvas = try multiCanvas(seed, &k);
+        const w = canvas.w;
+        const h = canvas.h;
+        const need = qrscan.scratchSize(w, h);
+        if (c.scratch.len < need) c.scratch = try gpa.alloc(u8, need);
+        if (c.dump_dir) |d| try dump(c.io, d, canvas);
+        var out: [16]qrscan.Found = undefined;
+        var texts: [16][]const u8 = undefined;
+        var nt: usize = 0;
+        if (qrscan.scanAll(img(canvas), c.scratch, &out, .{})) |got| {
+            for (got.found) |fd| {
+                var copy = fd.matrix;
+                const buf = try gpa.alloc(u8, 64);
+                texts[nt] = qr.decode(&copy, buf) catch "?";
+                nt += 1;
+            }
+        } else |_| {}
+        std.mem.sort([]const u8, texts[0..nt], {}, struct {
+            fn lt(_: void, a: []const u8, b: []const u8) bool {
+                return std.mem.lessThan(u8, a, b);
+            }
+        }.lt);
+        var line: std.Io.Writer.Allocating = .init(gpa);
+        try line.writer.print("{s}\tpainted={d}\tfound={d}\t", .{ canvas.name, k, nt });
+        for (texts[0..nt]) |t| try line.writer.print("{s}|", .{t});
+        try line.writer.writeAll("\n");
+        var buf: [512]u8 = undefined;
+        var w2 = std.Io.File.stdout().writerStreaming(c.io, &buf);
+        try w2.interface.writeAll(line.written());
+        try w2.interface.flush();
+        gpa.free(canvas.px);
+    }
+}
+
+/// Large symbols (the false triples of a big data region are what makes `scanAll` try many).
+fn runBig(c: *Ctx) !void {
+    for ([_]u6{ 20, 25, 30, 40 }) |ver| for ([_]u32{ 0, 17, 30, 45 }) |rot| for ([_]u32{ 3, 4 }) |sc| {
+        var f = try tiltedFrame(ver, 0, true, rot, sc, false);
+        f.name = try std.fmt.allocPrint(gpa, "big_v{d}_r{d}_s{d}", .{ ver, rot, sc });
+        try c.run(f);
+    };
+}
+
 fn runNeg(c: *Ctx) !void {
     var i: u64 = 0;
     while (i < 12) : (i += 1) {
@@ -420,6 +497,10 @@ fn costFrame(kind: []const u8) !Frame {
     if (std.mem.eql(u8, kind, "data6")) return dataOnly(1, 6, 4, "data6");
     if (std.mem.eql(u8, kind, "data25")) return dataOnly(2, 25, 3, "data25");
     if (std.mem.eql(u8, kind, "data40")) return dataOnly(3, 40, 3, "data40");
+    if (std.mem.eql(u8, kind, "multi")) {
+        var k: usize = 0;
+        return multiCanvas(11, &k);
+    }
     if (std.mem.eql(u8, kind, "sym")) return tiltedFrame(6, 0, true, 0, 4, false);
     if (std.mem.eql(u8, kind, "sym45")) return tiltedFrame(6, 45, true, 0, 5, false);
     return error.UnknownKind;
@@ -467,4 +548,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (std.mem.eql(u8, mode, "dmg2")) try runDmg2(&c);
     if (std.mem.eql(u8, mode, "fine")) try runFine(&c);
     if (std.mem.eql(u8, mode, "ring")) try runRing(&c);
+    if (std.mem.eql(u8, mode, "multi")) try runMulti(&c);
+    if (std.mem.eql(u8, mode, "big")) try runBig(&c);
 }

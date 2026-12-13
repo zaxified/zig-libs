@@ -68,6 +68,7 @@ cd <scratch> && <repo>/.zig-cache/o1-qrscan/venv/bin/python3 <repo>/modules/qrsc
 - **Re-run 2026-12-13** after the finders' own edges became a second source of perspective (zxing-cpp 3.2.1): the four remaining
   perspective misses read. Identical verdicts on all 61 images: **ZXing 57/61, qrscan 57/61**; the four mutual misses are the
   broken transform of `gen2.py` above.
+- **Re-run 2026-12-13** after the edge limit 2.0, the relaxed finders on the edge path and the ranked triples of `scanAll`: unchanged, **ZXing 57/61, qrscan 57/61**.
 
 **Licences, verified at the installed package's own metadata (`pip show <pkg>`):**
 zxing-cpp 3.1.1 → `License-Expression: Apache-2.0` (Apache License 2.0 text also

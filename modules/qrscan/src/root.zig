@@ -461,16 +461,22 @@ fn scanBitsMany(ws: *Workspace, out: []Found) usize {
                 m += 1;
             }
         }
-        var tried: [max_candidates][3]u8 = undefined;
-        var nt: usize = 0;
+        // The triples in the order they are tried (best first, at most `max_candidates` of them), from
+        // one pass; the list is ranked again whenever a symbol is taken, because the finders it owns
+        // leave `live` and the indices move.
+        var ranked: [max_triple_tries]Ranked = undefined;
+        var nr = rankTriples(live[0..m], max_triple_score, &ranked);
+        var next: usize = 0;
         while (n < out.len) {
-            var picked: [3]u8 = undefined;
-            const square = if (nt < tried.len) orientSkipping(live[0..m], tried[0..nt], max_triple_score, &picked) else null;
+            const square = if (next < nr) cornersOf(.{
+                live[ranked[next].idx[0]],
+                live[ranked[next].idx[1]],
+                live[ranked[next].idx[2]],
+            }, max_triple_score) else null;
             var corners: Corners = undefined;
             if (square) |c| {
                 corners = c;
-                tried[nt] = picked;
-                nt += 1;
+                next += 1;
                 const got = sampleBestDimension(bits, corners) catch continue;
                 if (!readable(&got.found.matrix)) continue;
                 out[n] = got.found;
@@ -491,7 +497,8 @@ fn scanBitsMany(ws: *Workspace, out: []Found) usize {
             }
             m = k;
             n += 1;
-            nt = 0;
+            nr = rankTriples(live[0..m], max_triple_score, &ranked);
+            next = 0;
         }
     }
     return n;
@@ -564,9 +571,10 @@ fn scanBits(ws: *Workspace) Attempt {
 /// fifth larger than the far ones. A wrong triple costs little, because the edges have to
 /// be there and have to give a readable symbol.
 fn scanByEdges(b: *const Bitmap, finders: []Finder, corners: *Corners) ?Found {
-    var tried: [max_edge_triples][3]u8 = undefined;
-    for (0..tried.len) |n| {
-        corners.* = orientSkipping(finders, tried[0..n], max_edge_score, &tried[n]) orelse return null;
+    var ranked: [max_edge_triples]Ranked = undefined;
+    const n = rankTriples(finders, max_edge_score, &ranked);
+    for (ranked[0..n]) |rk| {
+        corners.* = cornersOf(.{ finders[rk.idx[0]], finders[rk.idx[1]], finders[rk.idx[2]] }, max_edge_score) orelse return null;
         if (sampleByEdges(b, corners.*)) |found| return found;
     }
     return null;
@@ -1039,10 +1047,17 @@ fn orient(f: []Finder) ?Corners {
 /// The worst `tripleScore` still taken for a symbol.
 const max_triple_score = 0.4;
 /// The same for `scanByEdges`. A tilt of 45 degrees scores 0.63 upright and over 0.7 when
-/// the symbol is turned as well. Measured against 1.0, 1.5 and 3.0 (see SPEC, "Measured limits"):
+/// the symbol is turned as well. Measured against 1.0, 1.5 and 3.0 (see SPEC, "Past 45 degrees, and rings broken by a tilt"):
 /// 1.0 refuses symbols that read at 65 to 70 degrees, 1.5 gets most of them, 2.0 the last one,
 /// 3.0 nothing more; no value gave a wrong payload or an extra symbol on frames without one.
 const max_edge_score = 2.0;
+/// How many triples `scanAll` samples, the best first, before a list of finders is given up: each
+/// that does not read costs a grid fit and an alignment search, and a frame without a symbol has up
+/// to `max_candidates` finder-like candidates, which is thousands of triples. Of 119 symbols read
+/// in the measured frames (see SPEC) 114 were the best triple and 5 the second; a grid of six
+/// symbols with one wrecked (a test) needs more than 8, because triples across neighbouring symbols
+/// also form squares.
+const max_triple_tries = 16;
 /// How many triples `scanByEdges` looks at, the best first.
 const max_edge_triples = 8;
 
@@ -1079,7 +1094,38 @@ fn orientSkipping(f: []Finder, skip: []const [3]u8, limit: f32, picked: *[3]u8) 
         }
     }
     if (best_score > limit) return null;
+    return cornersOf(best, limit);
+}
 
+/// One triple of a finder list (indices) and how well it forms three corners of a square.
+const Ranked = struct { idx: [3]u8, score: f32 };
+
+/// The best `out.len` triples of `f` that score at most `limit`, best first, in ONE pass over the
+/// triples; equal scores keep the order of the indices. Taking them one after another is what
+/// `orientSkipping` with a growing skip list does, one full pass for each. (The list is cubic in
+/// `f.len`, and a frame without a symbol has tens of finder-like candidates: sixty-four passes each
+/// of the four transforms `scanAll` tries made a noise frame cost 16 times what `scan` does.)
+fn rankTriples(f: []const Finder, limit: f32, out: []Ranked) usize {
+    var n: usize = 0;
+    for (0..f.len) |i| {
+        for (i + 1..f.len) |j| {
+            for (j + 1..f.len) |k| {
+                const sc = tripleScore(.{ f[i], f[j], f[k] }) orelse continue;
+                if (!(sc <= limit)) continue;
+                if (n == out.len and !(sc < out[n - 1].score)) continue;
+                if (n < out.len) n += 1;
+                var pos = n - 1;
+                while (pos > 0 and out[pos - 1].score > sc) : (pos -= 1) out[pos] = out[pos - 1];
+                out[pos] = .{ .idx = .{ @intCast(i), @intCast(j), @intCast(k) }, .score = sc };
+            }
+        }
+    }
+    return n;
+}
+
+/// The corners, module size and symbol size that a triple of finders stands for, or null when
+/// it measures nothing a symbol can be (`limit` as in `orientSkipping`).
+fn cornersOf(best: [3]Finder, limit: f32) ?Corners {
     const a = best[0];
     const b = best[1];
     const c = best[2];
@@ -5620,4 +5666,68 @@ test "a grid of whole finder patterns without a symbol is not read, whatever the
     if (scan(img, &EdgeScene.scratch)) |found| try t.expect(!readable(&found.matrix)) else |e| try t.expectEqual(Error.NotFound, e);
     var all: [4]Found = undefined;
     try t.expectError(Error.NotFound, scanAll(img, &EdgeScene.scratch, &all, .{}));
+}
+
+test "rankTriples gives the triples in the order orientSkipping takes them one by one, ties included" {
+    // The old way: take the best untried triple, add it to the skip list, again. A 4x4 lattice has
+    // hundreds of equal scores (the ties), a jittered list has none; both orders must be the same.
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(0x7a11);
+    const r = prng.random();
+    for ([_]bool{ false, true }) |jitter| {
+        var f: [16]Finder = undefined;
+        for (&f, 0..) |*p, i| {
+            const j: f32 = if (jitter) r.float(f32) * 6 else 0;
+            p.* = .{ .x = @as(f32, @floatFromInt(i % 4)) * 60 + j, .y = @as(f32, @floatFromInt(i / 4)) * 60 + j * 0.7, .module = 5 + j * 0.1, .peak = 5 };
+        }
+        var ranked: [40]Ranked = undefined;
+        const n = rankTriples(&f, max_triple_score, &ranked);
+        try t.expectEqual(@as(usize, 40), n);
+        var skip: [40][3]u8 = undefined;
+        for (0..n) |k| {
+            var picked: [3]u8 = undefined;
+            // (its corners may come out null on a synthetic list; the triple it picked is what is compared)
+            _ = orientSkipping(&f, skip[0..k], max_triple_score, &picked);
+            try t.expectEqual(picked, ranked[k].idx);
+            skip[k] = picked;
+        }
+    }
+    // fewer qualifying triples than room: all of them, then none; and nothing past the limit
+    var two: [2]Finder = .{ .{ .x = 0, .y = 0, .module = 5, .peak = 5 }, .{ .x = 50, .y = 0, .module = 5, .peak = 5 } };
+    var one: [4]Ranked = undefined;
+    try t.expectEqual(@as(usize, 0), rankTriples(&two, 1.0, &one));
+    const three = [3]Finder{ .{ .x = 0, .y = 0, .module = 5, .peak = 5 }, .{ .x = 50, .y = 0, .module = 5, .peak = 5 }, .{ .x = 0, .y = 50, .module = 5, .peak = 5 } };
+    try t.expectEqual(@as(usize, 1), rankTriples(&three, 0.4, &one));
+    try t.expectEqual(@as(usize, 0), rankTriples(&three, -1.0, &one));
+}
+
+test "scanAll on a field of random modules with no finders does bounded work" {
+    // A version 25 sized area of random modules at 3 px: tens of finder-like candidates and thousands
+    // of triples among them, in each of the four transforms `scanAll` tries. Each triple sampled and
+    // refused costs an alignment search, so the number of probes is the measure of the retries.
+    const t = std.testing;
+    var prng = std.Random.DefaultPrng.init(25);
+    const r = prng.random();
+    const n = 117 * 3;
+    const side: u32 = n + 80;
+    const px = EdgeScene.pixels[0 .. side * side];
+    @memset(px, 255);
+    var y: u32 = 0;
+    while (y < n) : (y += 3) {
+        var x: u32 = 0;
+        while (x < n) : (x += 3) {
+            if (r.boolean()) for (0..3) |dy| for (0..3) |dx| {
+                px[(40 + y + dy) * side + 40 + x + dx] = 0;
+            };
+        }
+    }
+    const img: Image = .{ .luma = px, .width = side, .height = side, .stride = side };
+    var all: [4]Found = undefined;
+    dark_probe_calls = 0;
+    try t.expectError(Error.NotFound, scanAll(img, &EdgeScene.scratch, &all, .{}));
+    // Measured: 126 million probes with 8 tries per list, 253 million with 16, 581 million with the 64 it had before.
+    if (dark_probe_calls > 400_000_000) {
+        std.debug.print("scanAll probed {d} pixels on a frame without a symbol\n", .{dark_probe_calls});
+        return error.ScanAllRetriesUnbounded;
+    }
 }
