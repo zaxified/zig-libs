@@ -443,7 +443,7 @@ pub const module_list = [_]Module{
     .{ .name = "matrix-sas", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "entropy" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-client", .libs = &.{"web"}, .deps = &.{ "http", "matrix-json", "wipealloc" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-backup", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "aescbc", "aesct", "bech32", "entropy" }, .test_deps = &.{"testkit"} },
-    .{ .name = "matrix-crypto", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "matrix-sas", "olm", "megolm", "b64ct", "wipealloc" }, .test_deps = &.{"testkit"} },
+    .{ .name = "matrix-crypto", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "b64ct", "wipealloc" }, .test_deps = &.{"testkit"} },
     .{ .name = "omemo", .libs = &.{"crypto"}, .deps = &.{ "x3dh", "doubleratchet", "aescbc", "ct25519", "entropy", "xml", "b64ct" }, .test_deps = &.{"testkit"} },
     .{ .name = "ebpf", .libs = &.{"net"}, .deps = &.{"netlink"}, .test_deps = &.{"testkit"} },
     .{ .name = "xdp-classifier", .libs = &.{"net"}, .deps = &.{"ebpf"}, .test_deps = &.{"testkit"} },

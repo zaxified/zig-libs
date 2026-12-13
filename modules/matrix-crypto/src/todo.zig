@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 //! Questions for the server that stay open until it answers them: whose
-//! devices to ask for (table `dirty`) and which devices need an Olm session
-//! (table `claims`). What has to be asked is in the store; which request asks
-//! for it is in memory only, so after a restart it is asked again.
+//! devices to ask for (table `dirty`), which devices need an Olm session (table
+//! `claims`) and which room keys go to the backup (table `backup`). What has to be
+//! asked is in the store; which request asks for it is in memory only, so after a
+//! restart it is asked again.
 
 const std = @import("std");
 const machine = @import("machine.zig");
@@ -111,6 +112,18 @@ pub fn collect(arena: Allocator, io: std.Io, now_ms: i64, m: *Machine, table: st
         if (page.len < max_per_request) return;
         after = page[page.len - 1].key;
     }
+}
+
+/// The request for up to `max` entries of `table` that were not answered yet. There
+/// is one at a time; null when nothing is left.
+pub fn first(arena: Allocator, io: std.Io, m: *Machine, table: store.Table, max: usize) txn.Error!?*const Pending {
+    for (m.pending.items) |*p| if (p.table == table) return p;
+    const page = try m.store.scan(arena, table, "", null, max);
+    if (page.len == 0) return null;
+    const items = try arena.alloc(Pending.Item, page.len);
+    for (items, page) |*i, e| i.* = .{ .key = e.key, .since = (try record.decode(Todo, arena, e.value)).since };
+    try add(m, machine.newId(io), table, items);
+    return &m.pending.items[m.pending.items.len - 1];
 }
 
 fn add(m: *Machine, id: request.RequestId, table: store.Table, due: []const Pending.Item) Allocator.Error!void {

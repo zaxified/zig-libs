@@ -97,6 +97,13 @@ fn sign(a: Allocator, object: *Value, user: []const u8, s: *const Signer) Alloca
     };
 }
 
+/// If the private master key is here.
+pub fn signWithMaster(t: *Txn, object: *Value) txn.Error!void {
+    const own = try users.ownIdentity(t) orelse return;
+    const k = try usable(t, &own);
+    try sign(t.arena(), object, t.m.user_id, try Signer.init(t.arena(), &(k.master orelse return)));
+}
+
 /// Those of our private keys that belong to `own`.
 fn usable(t: *Txn, own: ?*const identity.IdentityRecord) txn.Error!PrivateKeys {
     const o = own orelse return .{};

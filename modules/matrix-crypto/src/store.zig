@@ -38,6 +38,8 @@ pub const Table = enum(u8) {
     device_trust = 15,
     /// Interactive verifications that go on or ended a short time ago.
     verifications = 16,
+    /// Room keys that are not in the backup yet.
+    backup = 17,
 };
 
 pub const Durability = enum {

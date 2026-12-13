@@ -4,6 +4,8 @@
 //! event of a hostile `/sync`, sessions, questions to our other devices.
 
 const std = @import("std");
+const matrix_backup = @import("matrix-backup");
+const backup_test = @import("backup_test.zig");
 const harness = @import("harness.zig");
 const gossip = @import("gossip.zig");
 const json = @import("json.zig");
@@ -13,6 +15,7 @@ const room_test = @import("room_test.zig");
 const store = @import("store.zig");
 const todo = @import("todo.zig");
 const verification = @import("verification.zig");
+const flow = @import("verification_test.zig");
 
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -216,6 +219,75 @@ test "events of a room that are not for this device cost what they say" {
         try testing.expect(meter.total <= 16 * (try json.text(a, event)).len);
     };
     try testing.expectEqual(verification.max_with_others, try w.stored(.verifications));
+}
+
+test "what others make us refuse waits a limited number of times for a server that is silent" {
+    const in_room = "!room:example.org";
+    // How often they ask; the server takes none of our answers meanwhile.
+    for ([_]enum { again_in_room, again_to_device, nonsense, nonsense_at_once }{ .again_in_room, .again_to_device, .nonsense, .nonsense_at_once }) |how| for ([_]usize{ 40, 400 }) |n| {
+        var w: World = undefined;
+        try w.init();
+        defer w.deinit();
+        const a = w.a();
+        const io = w.fixed.io();
+        const b = w.person(bob, 10);
+        try b.device("D1", 21, false);
+        try w.m.trackUsers(&.{bob});
+        try w.pumpAll();
+        const waiting = struct {
+            fn f(world: *World) !usize {
+                var k: usize = 0;
+                for (try world.outgoing(t0)) |r| k += @intFromBool(r.kind == .room_message or r.kind == .to_device);
+                return k;
+            }
+        }.f;
+        // Our user takes part in this one, and his refusal of the other is his own.
+        const taken = try w.m.requestVerification(io, t0, bob, "D1");
+        try w.pumpAll();
+        _ = try w.m.requestVerification(io, t0, bob, "D1"); // waits too, and does not count
+        var at_once: std.ArrayList(std.json.Value) = .empty;
+        for (0..n) |i| {
+            const id = try a.print("${d}", .{i});
+            const content = try json.build(a, .{
+                .msgtype = "m.key.verification.request",
+                .body = "verify",
+                .from_device = "D2",
+                .methods = try json.strings(a, &.{"m.sas.v1"}),
+                .to = alice.user,
+                .transaction_id = id,
+                .timestamp = t0,
+            });
+            if (how == .again_in_room) {
+                _ = try w.m.receiveRoomVerification(a, io, t0, in_room, try json.build(a, .{ .type = "m.room.message", .sender = bob, .event_id = id, .origin_server_ts = t0, .content = content }));
+                continue;
+            }
+            const asked = try json.build(a, .{ .sender = bob, .type = "m.key.verification.request", .content = content });
+            const nonsense = try json.build(a, .{ .sender = bob, .type = "m.key.verification.key", .content = .{ .transaction_id = id } });
+            if (how == .nonsense_at_once) {
+                try at_once.appendSlice(a, &.{ asked, nonsense });
+                continue;
+            }
+            _ = try w.m.receiveSync(a, io, t0, .{ .to_device = if (how == .nonsense) &.{ asked, nonsense } else &.{asked}, .next_batch = "s" });
+        }
+        if (how == .nonsense_at_once) _ = try w.m.receiveSync(a, io, t0, .{ .to_device = at_once.items, .next_batch = "s" });
+        try testing.expectEqual(verification.max_waiting_cancels + 1, try waiting(&w));
+        // They are refused all the same, and what our user says goes out.
+        var over: usize = 0;
+        for (try w.m.verifications(a)) |v| over += @intFromBool(v.state == .cancelled);
+        try testing.expectEqual(verification.max_per_user - 2, over);
+        // One that our user takes part in is never left without a word.
+        const wrong = try json.build(a, .{ .sender = bob, .type = "m.key.verification.key", .content = .{ .transaction_id = @as([]const u8, &taken) } });
+        _ = try w.m.receiveSync(a, io, t0, .{ .to_device = &.{wrong}, .next_batch = "s" });
+        try testing.expect((try w.m.verification(a, bob, &taken)).?.state == .cancelled);
+        try testing.expectEqual(verification.max_waiting_cancels + 2, try waiting(&w));
+        const carol = "@carol:example.org";
+        try testing.expect((try flow.give(&w, t0, try flow.request(a, carol, "D", "hers", t0))).verification.state == .asked);
+        try w.m.cancelVerification(io, t0, carol, "hers", .user);
+        try testing.expectEqual(verification.max_waiting_cancels + 3, try waiting(&w));
+        // When the server has them, there is room again.
+        try w.pumpAll();
+        try testing.expectEqual(0, try waiting(&w));
+    };
 }
 
 /// A message of `f` whose sender says that its ed25519 key is `claimed`.
@@ -551,4 +623,46 @@ test "what is counted once in a step stays right inside it" {
     for (fresh[1..2]) |e| try testing.expectEqualStrings("m.unexpected_message", e.verification.state.cancelled.code);
     try testing.expect(fresh[2].verification.state == .asked); // both before it are over
     try testing.expectEqual(1 + 3, try w.stored(.verifications)); // and number 1, which ended a moment ago
+}
+
+test "a backup the server made up costs what it says" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const io = w.fixed.io();
+    var maker: room_test.Member = undefined;
+    try maker.init(&w, bob, "BOBDEVICE");
+    const seed: [32]u8 = @splat(7);
+    var key: matrix_backup.backup.DecryptionKey = undefined;
+    key.init(&seed);
+    try w.m.useBackup(io, try json.build(a, .{ .version = "1", .algorithm = matrix_backup.backup.algorithm, .auth_data = try matrix_backup.backup.authData(a, &key.public) }), &seed);
+    const sealed = struct {
+        fn f(al: Allocator, i: std.Io, public: *const [32]u8, text: []const u8) !Value {
+            return json.build(al, .{ .session_data = try matrix_backup.backup.seal(al, i, public, text) });
+        }
+    }.f;
+    const id = try maker.sessionId();
+    const genuine = try sealed(a, io, &key.public, try json.text(a, try backup_test.exportedKey(&maker)));
+    // Entries that are nothing, that hold nothing, and one key for a room each.
+    for ([_]Value{ json.emptyObject(), try sealed(a, io, &key.public, "[[[[[[[[]]]]]]]]"), genuine }, [_]usize{ 0, 0, 1 }) |e, new| for ([_]usize{ 200, 400 }) |n| {
+        var rooms = json.emptyObject();
+        var sessions = json.emptyObject();
+        try sessions.object.put(a, id, e);
+        for (0..n) |i| try rooms.object.put(a, try a.print("!{d} {d}", .{ n, i }), try json.build(a, .{ .sessions = sessions }));
+        const response = try json.build(a, .{ .rooms = rooms });
+        const input = (try json.text(a, response)).len;
+        var meter: Meter = .{};
+        w.m.gpa = meter.allocator();
+        w.memory.gpa = meter.allocator();
+        defer w.m.gpa = testing.allocator;
+        defer w.memory.gpa = testing.allocator;
+        var arena: std.heap.ArenaAllocator = .init(meter.allocator());
+        defer arena.deinit();
+        const got = try w.m.importBackup(arena.allocator(), io, .all, response);
+        try testing.expectEqual(new * n, got.keys.len);
+        try testing.expectEqual(n - new * n, got.refused);
+        errdefer std.debug.print("{d} entries, {d} bytes: {any}\n", .{ n, input, meter });
+        try testing.expect(meter.most <= 3 * input);
+    };
 }

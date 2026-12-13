@@ -9,7 +9,7 @@
 //!   - `matrix-crypto-input`: what a server and other devices send, damaged at
 //!     random: to-device events, the JSON inside Olm messages (room keys,
 //!     forwarded keys, secrets, verification messages), room events, the QR codes
-//!     our user scans, answers to our requests, between steps of our user. No call
+//!     our user scans, backups, answers to our requests, between steps of our user. No call
 //!     may fail that has no reason to, no key may be there that nobody signed,
 //!     nothing may be verified without the genuine `mac`, the secret of our code or
 //!     the keys of theirs, and the machine must open again from its store.
@@ -18,13 +18,16 @@
 
 const std = @import("std");
 const testkit = @import("testkit");
+const matrix_backup = @import("matrix-backup");
 const matrix_json = @import("matrix-json");
+const backup_test = @import("backup_test.zig");
 const matrix_sas = @import("matrix-sas");
 const gossip_test = @import("gossip_test.zig");
 const harness = @import("harness.zig");
 const json = @import("json.zig");
 const machine = @import("machine.zig");
 const request = @import("request.zig");
+const room_test = @import("room_test.zig");
 const store = @import("store.zig");
 const verification_code_test = @import("verification_code_test.zig");
 const verification_test = @import("verification_test.zig");
@@ -59,6 +62,8 @@ const Start = struct {
     code: []const u8 = "",
     /// The genuine `mac` or code was read, or will be taken as read.
     vouched: bool = false,
+    /// What the server says of the backup, and what is in it.
+    backup: ?struct { info: Value, keys: Value } = null,
     /// How many of `events` and `timeline` the machine has read.
     seen: [2]usize = .{ 0, 0 },
 };
@@ -114,6 +119,7 @@ const Template = struct {
         const io = w.fixed.io();
         try p.other.f.send("m.room_key", try p.other.key());
         _ = try w.receive(t0);
+        const exported = [_]Value{ try backup_test.exportedKey(&p.b), try backup_test.exportedKey(&p.other) };
         const rooms = try a.dupe(Value, &.{
             try p.b.event("$0", try p.b.text(room, "genuine")),
             try p.other.event("$1", try p.other.text(room, "genuine")),
@@ -153,6 +159,20 @@ const Template = struct {
             var from = s.from.*;
             try events.append(a, try from.seal(try json.text(a, try from.payload(s.event_type, s.content))));
         }
+        const key = genuineKey();
+        var auth_data = try matrix_backup.backup.authData(a, &key.public);
+        const master = w.person(alice.user, 50).master();
+        try matrix_json.sign(a, &auth_data, alice.user, try harness.keyName(a, &master), &master);
+        const info = try json.build(a, .{ .version = "1", .algorithm = "m.megolm_backup.v1.curve25519-aes-sha2", .auth_data = auth_data });
+        var keys_of_room = json.emptyObject();
+        for ([_]*room_test.Member{ &p.b, &p.other }, exported) |m, content| try keys_of_room.object.put(a, try m.sessionId(), try json.build(a, .{
+            .first_message_index = 0,
+            .forwarded_count = 0,
+            .is_verified = false,
+            .session_data = try matrix_backup.backup.seal(a, io, &key.public, try json.text(a, content)),
+        }));
+        var keys = try json.build(a, .{ .rooms = json.emptyObject() });
+        try keys.object.getPtr("rooms").?.object.put(a, room, try json.build(a, .{ .sessions = keys_of_room }));
         const session = json.get(rooms[1], "content").?;
         try events.appendSlice(a, &.{
             try gossip_test.request(a, "SECOND", "r1", .{ .secret = "m.cross_signing.master" }),
@@ -171,7 +191,15 @@ const Template = struct {
             .events = events.items,
             .sealed = sealed.items,
             .rooms = rooms,
+            .backup = .{ .info = info, .keys = keys },
         });
+        // The same with the backup in use: without its key, and with it.
+        for ([_]?*const [32]u8{ null, &key.secret }) |given| {
+            try w.m.useBackup(io, info, given);
+            var next = t.starts.items[0];
+            next.memory = try copy(testing.allocator, &w.memory);
+            try t.starts.append(testing.allocator, next);
+        }
     }
 
     /// One start after every step of a whole verification, by emoji or with the
@@ -211,6 +239,15 @@ const Template = struct {
         }
     }
 };
+
+/// `gossip_test.backup_key` is the genuine private key.
+fn genuineKey() matrix_backup.backup.DecryptionKey {
+    var seed: [32]u8 = undefined;
+    for (&seed, 0..) |*b, i| b.* = @intCast(i);
+    var out: matrix_backup.backup.DecryptionKey = undefined;
+    out.init(&seed);
+    return out;
+}
 
 fn copy(gpa: Allocator, from: *const store.MemoryStore) !store.MemoryStore {
     var out: store.MemoryStore = .init(gpa);
@@ -329,6 +366,8 @@ const Run = struct {
     vouched: bool,
     /// What is being delivered holds another secret than the genuine one.
     wrong_secret: bool = false,
+    /// The genuine backup was in use before that.
+    genuine_backup: bool = false,
     seen: [2]usize,
 
     /// Mostly the next message of the conversation, otherwise any.
@@ -349,8 +388,10 @@ const Run = struct {
             .room_key => |k| if (k.source == .sender) driver.hit("room_key") else driver.hit("forwarded_room_key"),
             .secret => |got| {
                 driver.hit("secret");
-                // Nothing tells what the key of the backup should be.
-                if (!std.mem.eql(u8, got, "m.megolm_backup.v1")) try testing.expect(!r.wrong_secret);
+                // Without a backup nothing tells what its key should be.
+                const known = !std.mem.eql(u8, got, "m.megolm_backup.v1") or r.genuine_backup;
+                if (known) try testing.expect(!r.wrong_secret);
+                if (known) driver.hit("known secret");
             },
             inline else => |_, tag| driver.hit(@tagName(tag)),
         };
@@ -411,11 +452,15 @@ const Run = struct {
         var server = r.start.server.*;
         server.arena = r.a;
         from.s = &server;
-        const content = try perhaps(src, r.a, s.content);
+        var content = try perhaps(src, r.a, s.content);
+        // A key like the genuine one, which random damage hardly makes.
+        if (json.string(s.content, "secret") != null and src.index(4) == 0)
+            content = try room_test.set(r.a, s.content, &.{"secret"}, .{ .string = try json.base64(r.a, 32, &@as([32]u8, @splat(1))) });
         const payload = try perhaps(src, r.a, try from.payload(s.event_type, content));
         if (json.string(s.content, "secret")) |secret| {
             const given = json.string(json.get(payload, "content") orelse .null, "secret") orelse "";
             r.wrong_secret = !std.mem.eql(u8, secret, given);
+            r.genuine_backup = if (try r.m.backup(r.a)) |b| std.mem.eql(u8, &b.public_key, &genuineKey().public) else false;
         }
         defer r.wrong_secret = false;
         return r.deliver(try from.seal(try json.text(r.a, payload)));
@@ -439,7 +484,46 @@ const Run = struct {
         };
         driver.hit("room event read");
         try testing.expectEqualStrings("genuine", json.string(json.get(d.event, "content").?, "body").?);
-        try testing.expectEqualStrings(bob, json.string(d.event, "sender").?);
+        // Other keys name nobody.
+        if (d.source.namesSender()) {
+            try testing.expectEqualStrings(bob, json.string(d.event, "sender").?);
+        } else try testing.expectEqual(.unknown_device, d.trust);
+        switch (d.source) {
+            inline else => |tag| driver.hit("read with a key of " ++ @tagName(tag)),
+        }
+    }
+
+    /// Our user and the client around a backup the server shows.
+    fn backup(r: *Run, src: anytype) !void {
+        const b = r.start.backup.?;
+        const io = r.fixed.io();
+        switch (src.index(8)) {
+            0 => try r.m.createBackup(io),
+            1 => try r.m.stopBackup(),
+            2, 3 => {
+                const key = genuineKey();
+                const other: [32]u8 = @splat(1);
+                const given = switch (src.index(4)) {
+                    0 => &key.secret,
+                    1 => &other,
+                    else => null,
+                };
+                r.m.useBackup(io, try perhaps(src, r.a, b.info), given) catch |err| return switch (err) {
+                    error.UnsupportedBackup, error.UntrustedBackup, error.WrongKey => driver.hit("backup refused"),
+                    else => err,
+                };
+                driver.hit("backup used");
+            },
+            else => {
+                const got = r.m.importBackup(r.a, io, if (src.index(8) == 0) .{ .room = room } else .all, try perhaps(src, r.a, b.keys)) catch |err| return switch (err) {
+                    error.NoBackup, error.MissingPrivateKey, error.MalformedResponse => driver.hit("no import"),
+                    else => err,
+                };
+                driver.hit("import");
+                if (got.keys.len != 0) driver.hit("import of keys");
+                if (got.refused != 0) driver.hit("import refused");
+            },
+        }
     }
 
     fn allowed(err: anyerror) anyerror!void {
@@ -474,6 +558,8 @@ const Run = struct {
             },
             .keys_upload => try harness.parse(r.a, "{\"one_time_key_counts\":{\"signed_curve25519\":50}}"),
             .room_message => try harness.parse(r.a, "{\"event_id\":\"$of-ours\"}"),
+            .backup_version => try harness.parse(r.a, "{\"version\":\"2\"}"),
+            .backup_keys => try harness.parse(r.a, "{\"etag\":\"1\",\"count\":1}"),
             else => json.emptyObject(),
         };
         const before = r.m.generation;
@@ -542,6 +628,13 @@ const Run = struct {
         try r.m.exportCrossSigning(&keys);
         for ([_]?[32]u8{ keys.master, keys.self_signing, keys.user_signing }, 50..) |k, seed| if (k) |x|
             try testing.expectEqual(@as([32]u8, @splat(@intCast(seed))), x);
+        // Keys go to the backup the server showed us rightly, or to one that we can open.
+        if (try r.m.backup(a)) |b| if (!std.mem.eql(u8, &b.public_key, &genuineKey().public)) {
+            try testing.expect(b.readable);
+            const text = (try r.m.secret(a, "m.megolm_backup.v1")).?;
+            try testing.expectEqual(b.public_key, std.crypto.dh.X25519.recoverPublicKey(matrix_json.signing.decodeBase64(32, text).?));
+            driver.hit("backup of our own");
+        };
         // Everything that was stored can be read again.
         const before = (try r.m.verifications(a)).len;
         _ = try r.m.outgoing(a, r.fixed.io(), r.now_ms);
@@ -570,7 +663,7 @@ fn fuzzInput(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     const all = try starts();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const start = &all[if (src.index(3) == 0) 0 else src.index(all.len)];
+    const start = &all[if (src.index(3) == 0) src.index(3) else src.index(all.len)];
     var r: Run = .{
         .m = undefined,
         .memory = try copy(gpa, &start.memory),
@@ -585,12 +678,13 @@ fn fuzzInput(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     defer r.m.deinit();
     r.m.shows_codes = start.codes;
     r.m.scans_codes = start.codes;
-    for (0..1 + src.index(6)) |_| switch (src.valueRangeAtMost(u8, 0, 11)) {
+    for (0..1 + src.index(6)) |_| switch (src.valueRangeAtMost(u8, 0, 13)) {
         0...3 => if (start.timeline.len != 0) try r.timeline(src) else try r.plain(src),
         4, 5 => if (start.sealed.len != 0) try r.sealed(src) else try r.user(src),
         6, 7 => if (start.rooms.len != 0) try r.roomEvent(src) else try r.user(src),
         8, 9 => try r.answer(src),
         10 => try r.user(src),
+        11, 12 => if (start.backup != null) try r.backup(src) else try r.user(src),
         else => r.now_ms += src.valueRangeAtMost(i64, -60_000, 200_000),
     };
     try r.check();
@@ -659,6 +753,15 @@ fn work(src: anytype, m: *machine.Machine, a: Allocator, io: std.Io, start: *con
         _ = try m.identity(u);
     }
     _ = try m.crossSigningStatus();
+    _ = try m.exportRoomKeys(a, io, "x", .{ .rounds = 1 });
+    if (start.backup) |b| {
+        const key = genuineKey();
+        m.useBackup(io, b.info, &key.secret) catch |err| if (err == error.CorruptStore) return err;
+        _ = m.importBackup(a, io, .all, b.keys) catch |err| if (err == error.CorruptStore) return err;
+        _ = try m.backup(a);
+        try m.createBackup(io);
+        _ = try m.outgoing(a, io, t0);
+    }
     for (start.rooms) |e| _ = m.decrypt(a, room, e, .{}) catch |err| if (err == error.CorruptStore) return err;
     for (0..3) |_| {
         if ((try m.prepareRoom(a, io, t0, room, &.{bob}, .{ .history_visibility = .shared, .recipients = .all_devices })).state == .ready) {

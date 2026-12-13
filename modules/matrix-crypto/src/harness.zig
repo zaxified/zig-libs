@@ -157,8 +157,12 @@ pub const Server = struct {
     /// The events of all rooms, in order.
     timeline: std.ArrayList(Value) = .empty,
     now_ms: i64 = t0,
+    /// Backups of room keys, the newest last: `GET /room_keys/version` and `rooms`.
+    backups: std.ArrayList(Backup) = .empty,
     /// A signature for a key that is not here any more is a failure in the answer, not in the test.
     forgets_keys: bool = false,
+
+    const Backup = struct { owner: []const u8, version: []const u8, algorithm: Value, auth_data: Value, rooms: std.json.ObjectMap = .empty, etag: usize = 0 };
 
     const kinds = [3][]const u8{ "master", "self_signing", "user_signing" };
 
@@ -201,7 +205,67 @@ pub const Server = struct {
             }));
             return json.build(a, .{ .event_id = id });
         }
+        if (std.mem.eql(u8, kind, "backup_version")) {
+            const version = try a.print("v {d}", .{s.backups.items.len + 1}); // "an opaque string"
+            try s.backups.append(a, .{ .owner = try a.dupe(u8, user), .version = version, .algorithm = json.get(owned, "algorithm").?, .auth_data = json.get(owned, "auth_data").? });
+            return json.build(a, .{ .version = version });
+        }
+        if (std.mem.eql(u8, kind, "backup_keys")) return s.backUp(user, owned);
         return error.NoSuchRequest;
+    }
+
+    pub fn newestBackup(s: *Server, user: []const u8) ?*Backup {
+        var i = s.backups.items.len;
+        while (i != 0) {
+            i -= 1;
+            if (std.mem.eql(u8, s.backups.items[i].owner, user)) return &s.backups.items[i];
+        }
+        return null;
+    }
+
+    /// `GET /room_keys/version`
+    pub fn backupVersion(s: *Server, user: []const u8) !Value {
+        const b = s.newestBackup(user).?;
+        return json.clone(s.arena, try json.build(s.arena, .{ .algorithm = b.algorithm, .auth_data = b.auth_data, .version = b.version, .etag = try s.arena.print("{d}", .{b.etag}), .count = countKeys(b) }));
+    }
+
+    fn countKeys(b: *const Backup) usize {
+        var n: usize = 0;
+        for (b.rooms.values()) |r| n += json.object(r, "sessions").?.object.count();
+        return n;
+    }
+
+    /// `GET /room_keys/keys`
+    pub fn backedUp(s: *Server, user: []const u8) !Value {
+        return json.clone(s.arena, try json.build(s.arena, .{ .rooms = Value{ .object = s.newestBackup(user).?.rooms } }));
+    }
+
+    /// `PUT /room_keys/keys`: the newest version only, and of two keys the better one.
+    fn backUp(s: *Server, user: []const u8, body: Value) !Value {
+        const a = s.arena;
+        const b = s.newestBackup(user) orelse return error.WrongBackupVersion;
+        if (!std.mem.eql(u8, b.version, json.string(body, "version").?)) return error.WrongBackupVersion;
+        const rooms = json.object(body, "rooms").?.object;
+        for (rooms.keys(), rooms.values()) |room, r| {
+            const entry = try b.rooms.getOrPut(a, room);
+            if (!entry.found_existing) entry.value_ptr.* = try json.build(a, .{ .sessions = json.emptyObject() });
+            const sessions = json.object(r, "sessions").?.object;
+            for (sessions.keys(), sessions.values()) |id, new| {
+                const there = try entry.value_ptr.object.getPtr("sessions").?.object.getOrPut(a, id);
+                if (there.found_existing and !better(new, there.value_ptr.*)) continue;
+                there.value_ptr.* = new;
+                b.etag += 1;
+            }
+        }
+        return json.build(a, .{ .etag = try a.print("{d}", .{b.etag}), .count = countKeys(b) });
+    }
+
+    fn better(new: Value, old: Value) bool {
+        const a, const b = .{ json.get(new, "is_verified").?.bool, json.get(old, "is_verified").?.bool };
+        if (a != b) return a;
+        const names = [_][]const u8{ "first_message_index", "forwarded_count" };
+        for (names) |n| if (json.integer(new, n).? != json.integer(old, n).?) return json.integer(new, n).? < json.integer(old, n).?;
+        return false;
     }
 
     pub fn deliver(s: *Server, user: []const u8, device: []const u8, event: Value) !void {
@@ -321,9 +385,20 @@ pub fn send(s: *Server, m: *machine.Machine, io: std.Io, now_ms: i64, r: request
     const body = switch (r.kind) {
         .to_device => try toDeviceBody(s.arena, r),
         .room_message => try json.build(s.arena, .{ .room_id = r.room.?.id, .type = r.room.?.event_type, .content = r.body }),
+        .backup_keys => try json.build(s.arena, .{ .version = try backupOf(s.arena, r), .rooms = json.object(r.body, "rooms").? }),
         else => r.body,
     };
-    _ = try m.completed(s.arena, io, now_ms, &r.id, try s.answer(m.user_id, m.device_id, @tagName(r.kind), body));
+    const answer = s.answer(m.user_id, m.device_id, @tagName(r.kind), body) catch |err| switch (err) {
+        error.WrongBackupVersion => return m.failed(&r.id, .refused),
+        else => |e| return e,
+    };
+    _ = try m.completed(s.arena, io, now_ms, &r.id, answer);
+}
+
+fn backupOf(a: Allocator, r: request.Request) ![]u8 {
+    const prefix = "/_matrix/client/v3/room_keys/keys?version=";
+    try testing.expect(std.mem.startsWith(u8, r.target, prefix));
+    return std.Uri.percentDecodeInPlace(try a.dupe(u8, r.target[prefix.len..]));
 }
 
 /// `/sendToDevice/<type>/<id>` and the body as the one object the peer uses.

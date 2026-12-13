@@ -41,6 +41,7 @@ const max_ahead_ms = 5 * 60 * 1000;
 /// Verifications that are remembered, with one user and with all others than our own.
 pub const max_per_user = 8;
 pub const max_with_others = 32;
+pub const max_waiting_cancels = 32;
 const max_id_length = 255;
 const max_code_length = 255;
 const max_start_length = 4 * 1024;
@@ -151,7 +152,9 @@ pub const Verification = struct {
         /// show an error now.
         confirm_scan,
         /// We have scanned their code, and its keys are the right ones: show that,
-        /// the other user is asked about it. Nothing is verified here before they answer.
+        /// the other user is asked about it. It is `done` with the next message of the
+        /// other side. That message proves nothing (a server can write it): what
+        /// verifies the keys is our scan.
         scanned,
         /// Our user said yes; the other one has not yet.
         confirmed,
@@ -340,8 +343,8 @@ const Flow = struct {
     fn save(f: *const Flow) Allocator.Error!void {
         try f.t.put(.verifications, try f.key(), f.r);
         if (f.r.room.len != 0 and !f.r.we_asked) {
-            const k = try questionKey(f.t, f.id);
-            if (f.r.stage == .asked) try f.t.putBytes(.meta, k, f.user) else try f.t.delete(.meta, k);
+            const k = try questionKey(f.t, f.r.room, f.id, f.user);
+            if (f.r.stage == .asked) try f.t.putBytes(.meta, k, &.{}) else try f.t.delete(.meta, k);
         }
         const known = if (f.t.verifications) |*l| l else return;
         for (known.items) |*h| if (h.is(f.user, f.id)) {
@@ -361,7 +364,7 @@ const Flow = struct {
     fn expired(f: *Flow) txn.Error!bool {
         // The others may be at it: a question nobody answered just goes away.
         if (f.r.stage.over() or f.r.stage == .asked) {
-            try forget(f.t, f.user, f.id);
+            try forget(f.t, .of(f.user, f.id, &f.r));
             return false;
         }
         try f.cancel(code.timeout);
@@ -406,6 +409,7 @@ const Flow = struct {
     }
 
     fn sendCancel(f: *const Flow, devices: []const []const u8, why: []const u8) Allocator.Error!void {
+        if (f.t.waiting_cancels) |*n| n.* += 1;
         try f.send(.cancel, devices, try json.build(f.t.arena(), .{ .code = why, .reason = reason(why) }));
     }
 
@@ -423,8 +427,11 @@ const Flow = struct {
         r.commitment = "";
     }
 
-    fn cancel(f: *Flow, why: []const u8) Allocator.Error!void {
-        try f.sendCancel(f.r.devices, why);
+    fn cancel(f: *Flow, why: []const u8) txn.Error!void {
+        // What others make us refuse waits a limited number of times for a server that does
+        // not answer. Beyond that they are not told, and their request ends in time.
+        const ours = f.r.stage != .asked or std.mem.eql(u8, why, code.user);
+        if (ours or try outbox.waitingCancels(f.t) < max_waiting_cancels) try f.sendCancel(f.r.devices, why);
         f.end(.cancelled);
         f.r.code = why;
         f.r.by_us = true;
@@ -572,7 +579,10 @@ const Flow = struct {
         const our_method = switch (f.r.stage) {
             .ready => null,
             .started => sas_method,
-            .scanned => reciprocate_method,
+            .scanned => {
+                if (!std.mem.eql(u8, from, f.device()) or !std.mem.eql(u8, method, reciprocate_method)) return f.cancel(code.unexpected_message);
+                return f.bothScanned(content);
+            },
             else => return f.cancel(code.unexpected_message),
         };
         if (!std.mem.eql(u8, from, f.device())) return f.cancel(code.unexpected_message);
@@ -742,7 +752,7 @@ const Flow = struct {
         }
         it.secret = &f.r.code_secret.?;
         const out = try arena.alloc(u8, it.encodedLength());
-        return it.encode(out) catch unreachable; // the length is right, and an id is short and came out of JSON
+        return it.encode(out) catch error.CorruptStore; // the length is right, and no other id gets in
     }
 
     fn scan(f: *Flow, bytes: []const u8) ScanError!void {
@@ -767,12 +777,24 @@ const Flow = struct {
         try f.save();
     }
 
-    /// The secret shows that they have seen our screen.
-    fn theyScanned(f: *Flow, content: Value) txn.Error!void {
-        const secret = &(f.r.code_secret orelse return f.cancel(code.unexpected_message));
+    /// Both of us scanned the other's code. Each has found the right keys in it, so there
+    /// is nothing to ask the users. Of two that each wait for the other's word, as
+    /// matrix-sdk-crypto does here, none would end.
+    fn bothScanned(f: *Flow, content: Value) txn.Error!void {
+        if (f.notOurCode(content)) |why| return f.cancel(why);
+        return f.finish();
+    }
+
+    /// The secret shows that they have seen our screen. Why it does not, if so.
+    fn notOurCode(f: *const Flow, content: Value) ?[]const u8 {
+        const secret = &(f.r.code_secret orelse return code.unexpected_message);
         var shown: matrix_sas.QrPayload = undefined;
         shown.secret = secret;
-        if (!shown.secretMatches(json.string(content, "secret") orelse "")) return f.cancel(code.key_mismatch);
+        return if (shown.secretMatches(json.string(content, "secret") orelse "")) null else code.key_mismatch;
+    }
+
+    fn theyScanned(f: *Flow, content: Value) txn.Error!void {
+        if (f.notOurCode(content)) |why| return f.cancel(why);
         const their_device = f.own() and f.r.keys.?.own_verified;
         f.r.vouched = .{ .device = their_device, .master = !their_device, .other_master = false };
         f.r.code_secret = null;
@@ -918,13 +940,14 @@ fn offersSas(start: Value) bool {
 pub const Head = struct {
     user: []const u8,
     id: []const u8,
+    room: []const u8,
     /// The one that asked, if the other side did.
     asked_by: ?[]const u8,
     stage: Stage,
     until_ms: i64,
 
     fn of(user: []const u8, id: []const u8, r: *const Record) Head {
-        return .{ .user = user, .id = id, .asked_by = if (r.we_asked) null else r.devices[0], .stage = r.stage, .until_ms = r.until_ms };
+        return .{ .user = user, .id = id, .room = r.room, .asked_by = if (r.we_asked) null else r.devices[0], .stage = r.stage, .until_ms = r.until_ms };
     }
 
     /// A copy that stays as long as the step.
@@ -933,6 +956,7 @@ pub const Head = struct {
         var out = h;
         out.user = try kept.dupe(u8, h.user);
         out.id = try kept.dupe(u8, h.id);
+        out.room = try kept.dupe(u8, h.room);
         if (h.asked_by) |d| out.asked_by = try kept.dupe(u8, d);
         return out;
     }
@@ -946,11 +970,13 @@ pub const Head = struct {
     }
 };
 
-/// Where the name of the user is who asks ours in a room, as long as that waits for an
-/// answer. The answer of another device of ours has only the id of the request.
-fn questionKey(t: *Txn, id: []const u8) Allocator.Error![]const u8 {
-    return t.key(&.{ "verification question", id });
+/// There as long as `user` asks ours in `room` and waits for an answer. The answer of
+/// another device of ours has only the id of the request, and a server may give one id to
+/// the requests of two users.
+fn questionKey(t: *Txn, room: []const u8, id: []const u8, user: []const u8) Allocator.Error![]const u8 {
+    return t.key(&.{ question, room, id, user });
 }
+const question = "verification question";
 
 /// Of all verifications, read once in a step; `Flow.save` and `forget` keep it right.
 fn heads(t: *Txn) txn.Error!*std.ArrayList(Head) {
@@ -974,11 +1000,11 @@ fn all(t: *Txn, io: std.Io, now_ms: i64) txn.Error![]Flow {
     return out;
 }
 
-fn forget(t: *Txn, user: []const u8, id: []const u8) txn.Error!void {
-    try t.delete(.verifications, try t.key(&.{ user, id }));
-    try t.delete(.meta, try questionKey(t, id));
+fn forget(t: *Txn, gone: Head) txn.Error!void {
+    try t.delete(.verifications, try t.key(&.{ gone.user, gone.id }));
+    if (gone.room.len != 0) try t.delete(.meta, try questionKey(t, gone.room, gone.id, gone.user));
     const known = if (t.verifications) |*l| l else return;
-    for (known.items, 0..) |*h, i| if (h.is(user, id)) {
+    for (known.items, 0..) |*h, i| if (h.is(gone.user, gone.id)) {
         _ = known.orderedRemove(i);
         return;
     };
@@ -1026,7 +1052,7 @@ fn makeRoom(t: *Txn, user: []const u8, we_ask: bool) txn.Error!bool {
         };
     }
     const h = gone orelse return false;
-    try forget(t, h.user, h.id);
+    try forget(t, h);
     return true;
 }
 
@@ -1044,7 +1070,7 @@ pub fn received(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, sender: []co
     if (!std.mem.startsWith(u8, event_type, prefix)) return null;
     const kind = std.meta.stringToEnum(Kind, event_type[prefix.len..]) orelse return null;
     const id = json.string(content, "transaction_id") orelse return .{ .refused = .malformed };
-    if (id.len == 0 or id.len > max_id_length) return .{ .refused = .malformed };
+    if (!validId(id)) return .{ .refused = .malformed };
     if (try load(t, io, now_ms, sender, id)) |found| {
         var f = found;
         if (f.r.room.len != 0) return .{ .refused = .unknown_verification };
@@ -1118,7 +1144,7 @@ pub fn receivedInRoom(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: 
     const event_id = json.string(event, "event_id") orelse return null;
     const content = json.object(event, "content") orelse return null;
     const own = std.mem.eql(u8, sender, t.m.user_id);
-    if (!validRoom(room) or event_id.len == 0 or event_id.len > max_id_length) return null;
+    if (!validRoom(room) or !validId(event_id)) return null;
     _ = matrix_json.UserId.parse(sender) catch return null;
 
     if (isRequest(event_type, content)) {
@@ -1144,9 +1170,10 @@ pub fn receivedInRoom(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: 
     if (own) {
         if (kind != .ready and kind != .cancel) return null;
         // Another device of our user has answered, so nobody has to be asked here.
-        const who = try t.getBytes(.meta, try questionKey(t, id)) orelse return null;
-        var f = try load(t, io, now_ms, who, id) orelse return error.CorruptStore;
-        if (!std.mem.eql(u8, f.r.room, room)) return null;
+        const asking = try t.scan(.meta, try t.key(&.{ question, room, id }));
+        // Two users under one id: it does not say whom, so both questions stay until their time is over.
+        if (asking.len != 1) return null;
+        var f = try load(t, io, now_ms, try store.part(asking[0].key, 3), id) orelse return error.CorruptStore;
         const why = if (kind == .ready) code.accepted else json.string(content, "code") orelse code.user;
         f.end(.cancelled);
         f.r.code = if (why.len <= max_code_length) why else code.user;
@@ -1178,6 +1205,11 @@ fn isRequest(event_type: []const u8, content: Value) bool {
     return std.mem.eql(u8, event_type, "m.room.message") and std.mem.eql(u8, json.string(content, "msgtype") orelse "", request_msgtype);
 }
 
+/// Text: a code can hold it. A `Value` need not come from a parser that checks this.
+fn validId(id: []const u8) bool {
+    return id.len != 0 and id.len <= max_id_length and std.unicode.utf8ValidateSlice(id);
+}
+
 fn validRoom(room: []const u8) bool {
     return room.len > 1 and room.len <= max_room_length and room[0] == '!';
 }
@@ -1193,6 +1225,7 @@ fn sentAs(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, 
     try expire(t, io, now_ms);
     // Only the server's word says that this is the one: it gets no room for more.
     if (!try makeRoom(t, to, true)) return null;
+    try outbox.shownAs(t, room, to, event_id);
     return try registered(t, arena, io, now_ms, room, event_id, ours);
 }
 
@@ -1202,12 +1235,15 @@ pub const TakenError = txn.Error || error{MalformedResponse};
 pub fn taken(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, sent: *const outbox.Sent, response: Value) TakenError!?Verification {
     const content = sent.body;
     if (!isRequest(sent.event_type, content)) return null;
-    const event_id = json.string(response, "event_id") orelse return error.MalformedResponse;
-    if (event_id.len == 0 or event_id.len > max_id_length) return error.MalformedResponse;
+    const answered = json.string(response, "event_id") orelse return error.MalformedResponse;
+    if (!validId(answered)) return error.MalformedResponse;
+    // One request is one verification: if `sentAs` has seen it under another id, that stays.
+    const event_id = if (sent.shown_as.len != 0) sent.shown_as else answered;
     if (try load(t, io, now_ms, json.string(content, "to") orelse return error.CorruptStore, event_id)) |f| {
         if (!std.mem.eql(u8, f.r.room, sent.room)) return error.MalformedResponse;
         return try f.view(arena); // `sentAs`
     }
+    if (sent.shown_as.len != 0) return null; // over and forgotten
     try expire(t, io, now_ms);
     _ = try makeRoom(t, json.string(content, "to").?, true); // there was when our user asked
     return try registered(t, arena, io, now_ms, sent.room, event_id, content);
