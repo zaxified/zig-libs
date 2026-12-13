@@ -449,3 +449,44 @@ test "a Value that has no JSON text is refused by every builder that takes one" 
     var r = try api.sendEvent(gpa, "!r:e", "m.x", "t", .{ .float = 2.5 });
     r.deinit(gpa);
 }
+
+test "a Value nested max_value_depth deep is accepted, one level more is refused" {
+    const gpa = testing.allocator;
+    const n = api.max_value_depth;
+    inline for (.{ true, false }) |is_array| {
+        var arrays: [n + 1]std.json.Array = undefined;
+        var maps: [n + 1]std.json.ObjectMap = undefined;
+        var made: usize = 0;
+        defer for (0..made) |i| if (is_array) arrays[i].deinit() else maps[i].deinit(gpa);
+        var v: std.json.Value = .null;
+        for (0..n + 1) |i| {
+            if (is_array) {
+                arrays[i] = .init(gpa);
+                made += 1;
+                try arrays[i].append(v);
+                v = .{ .array = arrays[i] };
+            } else {
+                maps[i] = .empty;
+                made += 1;
+                try maps[i].put(gpa, "k", v);
+                v = .{ .object = maps[i] };
+            }
+            if (i + 1 == n) {
+                var r = try api.sendEvent(gpa, "!r:e", "m.x", "t", v);
+                r.deinit(gpa);
+            }
+        }
+        try testing.expectError(error.InvalidArgument, api.sendEvent(gpa, "!r:e", "m.x", "t", v));
+    }
+}
+
+test "number_string is a JSON number (RFC 8259) or it is refused" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "0", "-0", "7", "10", "1.5", "0.1e2", "1e5", "1e+5", "1e-5", "1E5", "-1.5E-10" }) |t| {
+        var r = try api.sendEvent(gpa, "!r:e", "m.x", "t", .{ .number_string = t });
+        r.deinit(gpa);
+    }
+    for ([_][]const u8{ "", "-", "+1", "01", "-01", ".5", "-.5", "1.", "1.e5", "1e", "1e+", "1e-", "e5", "1e5.5", "0x1", " 1", "1 ", "1-" }) |t| {
+        try testing.expectError(error.InvalidArgument, api.sendEvent(gpa, "!r:e", "m.x", "t", .{ .number_string = t }));
+    }
+}
