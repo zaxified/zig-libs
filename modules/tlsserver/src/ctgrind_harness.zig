@@ -59,7 +59,7 @@ const certs = @import("test_certs.zig");
 const Server = server_mod.Server;
 const memcheck = std.valgrind.memcheck;
 
-const Target = enum { hs, app, ticket, ech };
+const Target = enum { hs, app, ticket, ech, load };
 const Taint = enum { yes, no };
 
 var taint_on = false;
@@ -199,6 +199,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     std.debug.print("valgrind_support={} target={t}\n", .{ builtin.valgrind_support, target });
 
     switch (target) {
+        .load => try load(taint),
         .hs => for ([_][]const u8{ "p256-aes256-x25519", "p256-default", "p384", "ed25519", "hrr-p256" }) |name| {
             const v = try caseNamed(name);
             try run(v, plaintextPrefix(v.client), taint_on, taint_on, false, false);
@@ -232,5 +233,36 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const v = try caseNamed(name);
             try run(v, plaintextPrefix(v.client), false, false, false, taint_on);
         },
+    }
+}
+
+/// `CertKeyPair.fromPem` of a P-256 and a P-384 key: the base64 characters that
+/// carry only bits of the private scalar are tainted (a character shared with
+/// the DER around it would taint the structure).
+fn load(taint: Taint) !void {
+    const keys = @import("keys.zig");
+    const kv = @import("key_vectors.zig");
+    inline for (.{ "p256-sec1", "p384-sec1" }, .{ "ecdsa_p256", "ecdsa_p384" }, .{ 32, 48 }) |name, kind, n| {
+        var buf: [1 << 16]u8 = undefined;
+        var fba: std.heap.FixedBufferAllocator = .init(&buf);
+        const gpa = fba.allocator();
+        const c = for (kv.cases) |c| {
+            if (std.mem.eql(u8, c.name, name)) break c;
+        } else return error.NoCase;
+        const text = try gpa.dupe(u8, c.key_pem);
+        const block = (try @import("keycodec").pem.find(text, "EC PRIVATE KEY")) orelse return error.NoCase;
+        var der_buf: [1024]u8 = undefined;
+        const der = try block.decode(&der_buf);
+        // SEC1: SEQUENCE { INTEGER 1, OCTET STRING scalar, ... }.
+        const at = std.mem.find(u8, der, &.{ 0x02, 0x01, 0x01, 0x04, n }).? + 5;
+        const body = text[@intFromPtr(block.body.ptr) - @intFromPtr(text.ptr) ..][0..block.body.len];
+        var k: usize = 0; // index among the base64 characters
+        for (body) |*ch| if (ch.* != '\n' and ch.* != '\r') {
+            if (taint == .yes and k >= (at * 8 + 5) / 6 and k < (at + n) * 8 / 6) memcheck.makeMemUndefined(ch[0..1]);
+            k += 1;
+        };
+        var kp: keys.CertKeyPair = undefined;
+        try keys.CertKeyPair.fromPem(&kp, gpa, c.cert_pem, text);
+        std.debug.print("{s} ctgrind_result={x}\n", .{ kind, @field(kp.key, kind).bytes });
     }
 }

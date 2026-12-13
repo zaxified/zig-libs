@@ -22,6 +22,8 @@ const delegated = @import("delegated.zig");
 const keycodec = @import("keycodec");
 const rsa = @import("rsa");
 const x509 = @import("x509");
+const p256 = @import("p256");
+const p384 = @import("p384");
 const p521 = @import("p521");
 const certverify = @import("tls13").certverify;
 const burn = @import("burn.zig");
@@ -335,9 +337,9 @@ fn mlDsaExpand(comptime M: type, k: *M.SecretKey, key: *const keycodec.PrivateKe
 
 fn matches(key: *const PrivateKey, spki: x509.Spki) Error!void {
     switch (key.*) {
-        .ecdsa_p256 => |*k| try ecMatches(EcdsaP256, &x509.safe.oid_prime256v1, k, spki),
-        .ecdsa_p384 => |*k| try ecMatches(EcdsaP384, &x509.safe.oid_secp384r1, k, spki),
-        .ecdsa_p521 => |*k| try ecMatches(EcdsaP521, &x509.safe.oid_secp521r1, k, spki),
+        .ecdsa_p256 => |*k| try ecMatches(p256.EcdsaP256Sha256, &x509.safe.oid_prime256v1, &k.bytes, spki),
+        .ecdsa_p384 => |*k| try ecMatches(p384.EcdsaP384Sha384, &x509.safe.oid_secp384r1, &k.bytes, spki),
+        .ecdsa_p521 => |*k| try ecMatches(EcdsaP521, &x509.safe.oid_secp521r1, &k.bytes, spki),
         inline .mldsa44, .mldsa65, .mldsa87 => |k, tag| try burn.run(@field(burn.mldsa_key_burn, @tagName(tag)), Error!void, mlDsaMatches, .{ MlDsaOf(tag), k, spki }),
         .ed25519 => |*k| {
             if (!spki.algorithmIs(&x509.safe.oid_ed25519)) return error.KeyMismatch;
@@ -365,12 +367,14 @@ fn mlDsaMatches(comptime M: type, k: *const M.SecretKey, spki: x509.Spki) Error!
     if (!std.mem.eql(u8, &kp.public_key.toBytes(), spki.key_bits)) return error.KeyMismatch;
 }
 
-fn ecMatches(comptime E: type, curve_oid: []const u8, k: *const E.SecretKey, spki: x509.Spki) Error!void {
+/// `E` is the curve module's ECDSA, not std's: this file multiplies only the
+/// base point by the key's scalar, and std's code for that case branches on it.
+fn ecMatches(comptime E: type, curve_oid: []const u8, scalar: *const [E.SecretKey.encoded_length]u8, spki: x509.Spki) Error!void {
     if (!spki.algorithmIs(&x509.safe.oid_ec_public_key)) return error.KeyMismatch;
     const named = spki.namedCurveOid() orelse return error.KeyMismatch;
     if (!std.mem.eql(u8, named, curve_oid)) return error.KeyMismatch;
     const cert_point = E.PublicKey.fromSec1(spki.key_bits) catch return error.MalformedCertificate;
-    var kp = E.KeyPair.fromSecretKey(k.*) catch return error.MalformedKey; // the zero scalar
+    var kp = E.KeyPair.fromSecretKey(.{ .bytes = scalar.* }) catch return error.MalformedKey; // the zero scalar
     defer std.crypto.secureZero(u8, std.mem.asBytes(&kp));
     if (!std.mem.eql(u8, &kp.public_key.toUncompressedSec1(), &cert_point.toUncompressedSec1())) return error.KeyMismatch;
 }
@@ -888,24 +892,24 @@ test "wave 2: an RSA key keycodec reads but rsa refuses is MalformedKey" {
 
 test "wave 4: an EC key against a certificate that holds another kind of key is a KeyMismatch" {
     const certs = @import("test_certs.zig");
-    const E = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+    const E = p256.EcdsaP256Sha256;
     const sk = try E.SecretKey.fromBytes(certs.p256_scalar);
     const spki = try x509.spkiOf(&certs.rsa2048_cert);
-    try testing.expectError(error.KeyMismatch, ecMatches(E, &.{ 0x2a, 0x86, 0x48 }, &sk, spki));
+    try testing.expectError(error.KeyMismatch, ecMatches(E, &.{ 0x2a, 0x86, 0x48 }, &sk.bytes, spki));
 }
 
 test "wave 4: an EC key of another curve than the certificate's is a KeyMismatch" {
     const certs = @import("test_certs.zig");
-    const E = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+    const E = p384.EcdsaP384Sha384;
     const sk = try E.SecretKey.fromBytes(certs.p384_scalar);
     const spki = try x509.spkiOf(&certs.p256_cert);
     // P-384's OID (1.3.132.0.34) against a P-256 certificate.
-    try testing.expectError(error.KeyMismatch, ecMatches(E, &.{ 0x2b, 0x81, 0x04, 0x00, 0x22 }, &sk, spki));
+    try testing.expectError(error.KeyMismatch, ecMatches(E, &.{ 0x2b, 0x81, 0x04, 0x00, 0x22 }, &sk.bytes, spki));
 }
 
 test "wave 5: an EC leaf without named-curve parameters is a KeyMismatch, not a malformed certificate" {
     const certs = @import("test_certs.zig");
-    const E = std.crypto.sign.ecdsa.EcdsaP256Sha256;
+    const E = p256.EcdsaP256Sha256;
     const sk = try E.SecretKey.fromBytes(certs.p256_scalar);
     // SubjectPublicKeyInfo { { id-ecPublicKey }, BIT STRING 04 01 }: the
     // algorithm is EC but there is no curve to compare (and the point is junk).
@@ -913,7 +917,7 @@ test "wave 5: an EC leaf without named-curve parameters is a KeyMismatch, not a 
     const spki = try x509.parseSpki(der);
     try testing.expect(spki.algorithmIs(&x509.safe.oid_ec_public_key));
     try testing.expect(spki.namedCurveOid() == null);
-    try testing.expectError(error.KeyMismatch, ecMatches(E, &x509.safe.oid_prime256v1, &sk, spki));
+    try testing.expectError(error.KeyMismatch, ecMatches(E, &x509.safe.oid_prime256v1, &sk.bytes, spki));
 }
 
 test "STACKPROBE: each ML-DSA burn covers its own body (the expansion and the leaf check apart)" {
