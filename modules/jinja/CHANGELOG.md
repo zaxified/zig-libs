@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-13** — Not visible from outside the module: a delta mutation run added Jinja2-recorded corpus cases for a loop value re-entering its recursive loop; no behaviour changed.
 - **2026-12-13** — **FIX:** a recursive `loop` value also keeps the `caller` of the macro it stands in, so a re-entered body that calls `caller()` (the loop passed to another macro) sees it. 1 oracle case (`loop_value_keeps_its_caller`).
 - **2026-12-13** — **FIX:** a recursive `loop` value runs its body in the scope the loop stands in (like a macro): passed to a macro, to an imported macro, or stored in a namespace and called after its loop ended, `b` of an outer `for` is still visible, a name of the call site's inner loop is not, and `ns.l(items)` works. 4 oracle cases (`loop_value_through_macro`, `_inner_name_not_visible`, `_through_imported_macro`, `_after_its_loop_ended`).
 - **2026-12-13** — **FIX:** a stored `loop` value (`{% set outer = loop %}`, `h_call(outer, x)`) re-enters the recursive loop it came from, not the innermost one (the old code ran the innermost; Jinja2 runs the original). `value.Loop` gains a `rec` field. 3 oracle cases (`loop_value_reenters_its_own_loop`, host twin, plain-loop `loop()` error) and a test that a test caught-error leaves the diagnostic alone.
