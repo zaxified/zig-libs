@@ -74,3 +74,21 @@ zxing-cpp 3.1.1 → `License-Expression: Apache-2.0` (Apache License 2.0 text al
 shipped under the wheel's `licenses/` directory); segno 1.6.6 → BSD License
 (classifier); Pillow 12.3.0 → `License-Expression: MIT-CMU`. All permissive, no
 copyleft obligation. ZBar (LGPL) is never installed or invoked by anything here.
+
+## Tilt, rings, false positives, cost (2026-12-13)
+
+`tilt.zig` renders the frames itself (a pinhole projection of a symbol painted with `qr`, about either axis, with an optional
+in-plane turn; light discs on the finder rings; damage patches; noise, text-like, barcode, gradient, decoy and data-only frames
+without a symbol) and scans them through the public API, one TSV row per frame. `zx_dir.py` reads the same frames, dumped as PGM,
+with zxing-cpp. The expected text is the painted one, the expected grid the painted grid. Cost is counted, not timed.
+
+```bash
+V=.zig-cache/o1-qrscan/venv/bin/python3   # the venv above
+zig build-exe --cache-dir <scratch>/zc -OReleaseSafe -femit-bin=<scratch>/tilt --dep qrscan --dep qr \
+  -Mmain=modules/qrscan/tools/tilt.zig --dep qr -Mqrscan=modules/qrscan/src/root.zig -Mqr=modules/qr/src/root.zig
+<scratch>/tilt sweep 4 <scratch>/imgs > sweep.tsv          # also: sweep 6, fine, ring, dmg, dmg2, neg
+$V -I modules/qrscan/tools/zx_dir.py <scratch>/imgs zx.tsv  # the foreign verdict, joined on the name
+valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null <scratch>/tilt cost noise scan 1   # and 4: (I4 - I1) / 3
+```
+
+Results are in the SPEC ("Past 45 degrees, and rings broken by a tilt").

@@ -475,8 +475,8 @@ fn scanBitsMany(ws: *Workspace, out: []Found) usize {
                 if (!readable(&got.found.matrix)) continue;
                 out[n] = got.found;
             } else {
-                // Nothing more from the finder centres; what is left may be tilted.
-                if (!strict) break;
+                // Nothing more from the finder centres; what is left may be tilted, and in the
+                // relaxed pass its rings may be broken.
                 out[n] = scanByEdges(bits, live[0..m], &corners) orelse break;
             }
             regions[n] = Region.of(corners);
@@ -519,12 +519,13 @@ fn scanBits(ws: *Workspace) Attempt {
     var best_score: f32 = -1;
     var ringed: [max_candidates]Finder = undefined;
     var n_ringed: usize = 0;
+    var n_loose: usize = 0;
     for ([_]bool{ true, false }) |strict| {
         const found = locateFinders(bits, &finders, strict, ws.runs);
         if (strict) {
             @memcpy(ringed[0..found.len], found);
             n_ringed = found.len;
-        }
+        } else n_loose = found.len;
         if (found.len < 3) continue;
         const corners = orient(found) orelse continue;
         const got = sampleBestDimension(bits, corners) catch continue;
@@ -543,10 +544,16 @@ fn scanBits(ws: *Workspace) Attempt {
             best = got.found;
         }
     }
-    // Last, so that whatever the passes above read stays exactly as it was: the same
-    // ringed finders with the perspective taken from their own edges.
+    // Last, so that whatever the passes above read stays exactly as it was: the perspective
+    // taken from the finders' own edges, first for the ringed finders (few, so the cheap case),
+    // then for every finder the relaxed pass saw, which a tilted symbol with broken rings needs.
+    // `finders` still holds the relaxed pass's list. A frame that has no symbol pays at most
+    // `max_edge_triples` more triple searches and edge fits for each list.
     var corners: Corners = undefined;
     if (scanByEdges(bits, ringed[0..n_ringed], &corners)) |found| return .{ .found = found, .readable = true };
+    if (n_loose > n_ringed) {
+        if (scanByEdges(bits, finders[0..n_loose], &corners)) |found| return .{ .found = found, .readable = true };
+    }
     return .{ .found = best, .readable = false };
 }
 
@@ -1032,8 +1039,10 @@ fn orient(f: []Finder) ?Corners {
 /// The worst `tripleScore` still taken for a symbol.
 const max_triple_score = 0.4;
 /// The same for `scanByEdges`. A tilt of 45 degrees scores 0.63 upright and over 0.7 when
-/// the symbol is turned as well.
-const max_edge_score = 1.0;
+/// the symbol is turned as well. Measured against 1.0, 1.5 and 3.0 (see SPEC, "Measured limits"):
+/// 1.0 refuses symbols that read at 65 to 70 degrees, 1.5 gets most of them, 2.0 the last one,
+/// 3.0 nothing more; no value gave a wrong payload or an extra symbol on frames without one.
+const max_edge_score = 2.0;
 /// How many triples `scanByEdges` looks at, the best first.
 const max_edge_triples = 8;
 
@@ -5524,10 +5533,10 @@ test "delta mutation 2026-12-13: scanAll reads the painted grid past 45 degrees,
     }
 }
 
-test "delta mutation 2026-12-13: the edge path takes ringed finders only; a tilted symbol with broken rings is not read through it" {
-    // Documented in `scanBits`: the edges are tried on the strict pass's finders, whose rings are whole.
-    // Light discs on every finder's ring (two on the top side, two on the bottom) break the ring of
-    // two of the three; the relaxed pass still sees them and is not given the edge path.
+test "the edge path is offered the relaxed finders too: a 45 degree symbol with broken rings reads through its edges" {
+    // Light discs on every finder's ring (two on the top side, two on the bottom) break its ring, so the
+    // strict pass locates fewer than three finders; the relaxed pass still sees all three, and the edge
+    // path takes them.
     const t = std.testing;
     var m: qr.Matrix = undefined;
     try qr.encode(&m, "NOTCH", .{ .ecc = .quartile, .version = 6 });
@@ -5556,6 +5565,59 @@ test "delta mutation 2026-12-13: the edge path takes ringed finders only; a tilt
     binarize(img, &ws.bits, ws.means);
     var strict: [max_candidates]Finder = undefined;
     try t.expect(locateFinders(&ws.bits, &strict, true, ws.runs).len < 3); // the premise: the rings are broken
+    // The painted symbol with the same discs: the grid differs from `m` only where a disc covers a
+    // ring module of a finder, and error correction reads it back to the text.
+    var out: [64]u8 = undefined;
+    var all: [4]Found = undefined;
+    const got = try scanAll(img, &EdgeScene.scratch, &all, .{});
+    try t.expectEqual(@as(usize, 1), got.found.len);
+    try t.expectEqual(m.size, got.found[0].matrix.size);
+    var gm = got.found[0].matrix;
+    try t.expectEqualStrings("NOTCH", try qr.decode(&gm, &out));
+    const one = try scan(img, &EdgeScene.scratch);
+    try t.expectEqual(m.size, one.matrix.size);
+    var om = one.matrix;
+    try t.expectEqualStrings("NOTCH", try qr.decode(&om, &out));
+}
+
+test "max_edge_score 2.0: symbols tilted 65 to 75 degrees read with the painted grid, module for module" {
+    // Rendered about the horizontal axis at 6 pixels a module. With the limit at 1.0 each of these
+    // is `NotFound`; 1.5 reads all but the last, 2.0 the last (13 at 75 degrees) as well.
+    const t = std.testing;
+    for ([_]struct { u6, f32 }{ .{ 1, 65 }, .{ 6, 65 }, .{ 6, 70 }, .{ 13, 70 }, .{ 13, 75 } }) |case| {
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, "TILT", .{ .ecc = .low, .version = case[0] });
+        var side: u32 = 0;
+        const img = renderProjective(&m, 6, case[1], false, &EdgeScene.pixels, &side);
+        errdefer std.debug.print("version {d} at {d} degrees\n", .{ case[0], case[1] });
+        const found = try scan(img, &EdgeScene.scratch);
+        try t.expectEqual(m.size, found.matrix.size);
+        try t.expectEqual(@as(u32, 0), gridDiff(&m, &found.matrix));
+    }
+}
+
+test "a grid of whole finder patterns without a symbol is not read, whatever the edge limit takes" {
+    // 25 decoys (4 px a module, 110 px apart) make many right-angled triples that score far under
+    // `max_edge_score`; the edge fits are tried on them, and none may become a symbol.
+    const t = std.testing;
+    const side: u32 = 600;
+    const px = EdgeScene.pixels[0 .. side * side];
+    @memset(px, 255);
+    for (0..5) |j| for (0..5) |i| {
+        const cx: i32 = @intCast(70 + 110 * i);
+        const cy: i32 = @intCast(70 + 110 * j);
+        var y: i32 = cy - 14;
+        while (y <= cy + 14) : (y += 1) {
+            var x: i32 = cx - 14;
+            while (x <= cx + 14) : (x += 1) {
+                const d = @max(@abs(x - cx), @abs(y - cy));
+                if (d <= 14 and (d > 10 or d <= 6)) px[@as(usize, @intCast(y)) * side + @as(usize, @intCast(x))] = 0;
+            }
+        }
+    };
+    const img: Image = .{ .luma = px, .width = side, .height = side, .stride = side };
+    // `scan` may return its best-effort grid (documented); it must not be one that reads.
+    if (scan(img, &EdgeScene.scratch)) |found| try t.expect(!readable(&found.matrix)) else |e| try t.expectEqual(Error.NotFound, e);
     var all: [4]Found = undefined;
     try t.expectError(Error.NotFound, scanAll(img, &EdgeScene.scratch, &all, .{}));
 }
