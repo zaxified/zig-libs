@@ -32,16 +32,18 @@ scripts/io-lane/lane.sh stacks mqtt "part of a test name"
 - **`hang`, `fail`, `crash`** are the module's only after the test's own assumptions are excluded.
   Known ones, none of them a defect:
   - the test spins (`while (!flag) spinLoopHint()`, a fake `Io` that polls `checkCancel`) on as many
-    tasks as there are executors;
-  - the test forks and uses the `Io` in the child;
-  - `workerpool` and `writebehind`: the pool knows its own threads by a `threadlocal`, right for real threads
+    tasks as there are executors (`pgpool`'s deinit race, also with `LANE_THREADS=0`; `ramcache`, `kv`'s reader
+    threads and `accesslog`'s F4 only without it);
+  - the test forks and uses the `Io` in the child (`syslog`'s sweep, `kv`'s two lock tests,
+    `ramcache`'s GQ-SH-1);
+  - `workerpool`, `writebehind`, `grpc`'s `Router.pool` test: the pool knows its own threads by a `threadlocal`, right for real threads
     and wrong once their bodies are tasks ("called from a job of the same pool"). Run them with `LANE_THREADS=0`;
-  - the test is long under zio (`workerpool`'s 30 000 rounds of pause: 28 s): raise `LANE_MS`;
+  - the test is long under zio (`workerpool`'s 30 000 rounds of pause: 28 s; `threshold_ecdsa`'s protocol runs): raise `LANE_MS`;
   - the test holds the lock on purpose to see the others wait (`ratelimit`, `clock`);
   - the test detaches a thread and returns while it still runs (`probe`'s "the std path ignores the same
     budget"): zio's teardown asserts;
   - it compares `std.Thread.getCurrentId()` before and after a call (`http`'s interceptors, `shardstore`'s
-    single-thread stores), or relies on
+    single-thread stores, `ramcache`'s `getOrLoad`, whose docs state the limit), or relies on
     `.concurrent_limit` of `Threaded`;
   - the test calls `poll(2)` in a `std.Thread` (`mqtt`'s STRESS test): with the thread's body run as a
     task (`LANE_THREADS=1`, the default of `run`) it blocks an executor. `LANE_THREADS=0` keeps it a thread;
@@ -52,6 +54,7 @@ scripts/io-lane/lane.sh stacks mqtt "part of a test name"
     runs as tasks the tests of deadlines and of `Cancel` fail at random. Run it with `LANE_THREADS=0`;
   - "Race groups are not supported in blocking mode" (with `LANE_THREADS=0`): zio refuses a wait with a
     time limit on a thread it did not start.
+  - a file time outside the years 1678 to 2262 (`blobstore`'s BS-1): zio's own conversion overflows.
 - `threadlocal` state that lives across a suspension belongs to the thread, not to the task
   (`requestid`, `tracecontext`: their contract is one thread per request; see their backlogs).
 

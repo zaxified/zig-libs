@@ -758,17 +758,19 @@ test "TLS: a record header that cannot be a record breaks the connection at once
     }
     {
         // A header announcing 20 bytes and 19 of them: nothing to decrypt yet,
-        // and nothing to wait for in the call.
+        // and nothing to wait for in the call. The pause before them keeps them out
+        // of the connect's last read: the call would then rightly wait for more.
         var s: XServer = undefined;
         try s.start(io, &.{.{ .steps = &.{
+            .{ .sleep = 200 },
             .{ .raw = "\x17\x03\x03\x00\x14" ++ &x_zeros19 },
-            .{ .sleep = 300 },
+            .{ .sleep = 800 },
             .{ .raw = "\x00" },
         } }});
         const c = try xConnect(io, &s, "require");
         const t0 = std.Io.Clock.awake.now(io);
         try conn.libpq.consumeInput(c, .fromSeconds(5));
-        try testing.expect(xtSince(io, t0) < 150);
+        try testing.expect(xtSince(io, t0) < 600);
         try testing.expect(!c.broken);
         c.close();
         s.finish();
