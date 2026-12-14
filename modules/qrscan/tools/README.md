@@ -96,7 +96,7 @@ valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null <scrat
 
 `tilt noise <px> <dir>` renders tilted, blurred symbols in two contrasts with 0 to ±90 of uniform noise on every pixel (512 frames);
 `tilt noise2 <px> <dir>` puts the noise on harder scenes: a wide margin, a shadow, shot noise, a room around the label, black bars at the
-frame's edge, Gaussian noise (480 frames). Kinds `paper`, `nsym`, `nsymrot` for `cost` are noisy paper and a noisy symbol, upright and
+frame's edge, Gaussian noise (480 frames). `tilt noisemulti 3` is `multi` under noise of ±6 to ±60. Kinds `paper`, `nsym`, `nsymrot` for `cost` are noisy paper and a noisy symbol, upright and
 turned. **Measured 2026-12-14** (zxing-cpp 3.2.1): at 4, 6 and 8 px ZXing 960 and qrscan 1485 of 1536 `noise` frames; at 4 and 6 px ZXing
 630 and qrscan 953 of 960 `noise2` frames; at 3 px (both modes) ZXing 307 and qrscan 403 of 992.
 

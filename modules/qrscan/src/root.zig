@@ -364,7 +364,8 @@ pub const max_symbols = 16;
 
 pub const ScannedAll = struct {
     /// The readable symbols, in the order they were found (best-scoring finder
-    /// triple first), a prefix of the caller's `out`.
+    /// triple first; on a noisy frame, the smoothed bitmap's before the plain
+    /// one's), a prefix of the caller's `out`.
     found: []Found,
     /// The transform under which they were found (all of them share it).
     transform: Transform,
@@ -384,34 +385,41 @@ pub fn scanAll(img: Image, scratch: []u8, out: []Found, opts: ScanOptions) Error
     const cap = out[0..@min(out.len, max_symbols)];
     if (cap.len == 0) return Error.NotFound;
     var ws = Workspace.carve(img, scratch);
+    var set: FoundSet = .{ .out = cap };
+    var transform: ?Transform = null;
     var views: Views = .{ .img = img };
     while (views.next(&ws)) {
-        if (scanManyTransforms(&ws, cap, opts)) |got| return got;
+        // The second bitmap of a noisy frame adds what the first one missed: a small symbol that
+        // the smoothing welded shut may stand beside a large one that needed it.
+        if (transform) |t| {
+            ws.bits.apply(t);
+            scanBitsMany(&ws, &set);
+        } else transform = scanManyTransforms(&ws, &set, opts);
     }
-    return Error.NotFound;
+    return .{ .found = cap[0..set.n], .transform = transform orelse return Error.NotFound };
 }
 
 /// The four attempts of `scanAll` on one bitmap: the first that has a readable symbol, or null.
-fn scanManyTransforms(ws: *Workspace, cap: []Found, opts: ScanOptions) ?ScannedAll {
-    var n = scanBitsMany(ws, cap);
-    if (n != 0) return .{ .found = cap[0..n], .transform = .none };
+fn scanManyTransforms(ws: *Workspace, set: *FoundSet, opts: ScanOptions) ?Transform {
+    scanBitsMany(ws, set);
+    if (set.n != 0) return .none;
     if (opts.try_inverted) {
         ws.bits.invert();
-        n = scanBitsMany(ws, cap);
-        if (n != 0) return .{ .found = cap[0..n], .transform = .inverted };
+        scanBitsMany(ws, set);
+        if (set.n != 0) return .inverted;
         if (opts.try_mirrored) {
             ws.bits.invert();
             ws.bits.mirror();
-            n = scanBitsMany(ws, cap);
-            if (n != 0) return .{ .found = cap[0..n], .transform = .mirrored };
+            scanBitsMany(ws, set);
+            if (set.n != 0) return .mirrored;
             ws.bits.invert();
-            n = scanBitsMany(ws, cap);
-            if (n != 0) return .{ .found = cap[0..n], .transform = .inverted_mirrored };
+            scanBitsMany(ws, set);
+            if (set.n != 0) return .inverted_mirrored;
         }
     } else if (opts.try_mirrored) {
         ws.bits.mirror();
-        n = scanBitsMany(ws, cap);
-        if (n != 0) return .{ .found = cap[0..n], .transform = .mirrored };
+        scanBitsMany(ws, set);
+        if (set.n != 0) return .mirrored;
     }
     return null;
 }
@@ -456,11 +464,20 @@ const Region = struct {
     }
 };
 
-/// All readable symbols of the bitmap in `ws`, into `out`; how many.
-fn scanBitsMany(ws: *Workspace, out: []Found) usize {
+/// The symbols found so far and the area each covers.
+const FoundSet = struct {
+    out: []Found,
+    regions: [max_symbols]Region = undefined,
+    n: usize = 0,
+};
+
+/// All readable symbols of the bitmap in `ws` that lie outside the ones `set` has already, added to it.
+fn scanBitsMany(ws: *Workspace, set: *FoundSet) void {
     const bits = &ws.bits;
-    var regions: [max_symbols]Region = undefined;
-    var n: usize = 0;
+    const out = set.out;
+    const regions = &set.regions;
+    var n: usize = set.n;
+    defer set.n = n;
     var located: [max_candidates]Finder = undefined;
     // Strict pass first, then the relaxed one for what the strict pass missed
     // (a small symbol whose ring broke); finders inside a symbol already found
@@ -513,7 +530,6 @@ fn scanBitsMany(ws: *Workspace, out: []Found) usize {
             next = 0;
         }
     }
-    return n;
 }
 
 const Attempt = struct { found: ?Found, readable: bool };
@@ -715,6 +731,12 @@ const Bitmap = struct {
     /// never read).
     fn invert(self: *Bitmap) void {
         for (self.bits) |*b| b.* = ~b.*;
+    }
+
+    /// What `scanAny` and `scanAll` did to a bitmap before they read it as `t`.
+    fn apply(self: *Bitmap, t: Transform) void {
+        if (t == .inverted or t == .inverted_mirrored) self.invert();
+        if (t == .mirrored or t == .inverted_mirrored) self.mirror();
     }
 
     /// Mirror every row left-right, in place.
@@ -6424,6 +6446,59 @@ fn fuzzNoisy(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
 }
 
 // ── pixel noise: guards pinned by the 2026-12-14 delta mutation run ─────────
+
+/// A version 2 symbol at 5 pixels a module beside a version 5 one at 2, under noise of +-`amp`.
+fn bigAndTinyScene(amp: i32, seed: u64) !Image {
+    const w = 600;
+    const h = 500;
+    @memset(EdgeScene.pixels[0 .. w * h], 255);
+    for ([_]struct { []const u8, u6, u32, usize, usize }{ .{ "BIG", 2, 5, 20, 30 }, .{ "TINY", 5, 2, 360, 280 } }) |s| {
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, s[0], .{ .ecc = .quartile, .version = s[1] });
+        var tile: [200 * 200]u8 = undefined;
+        blit(&EdgeScene.pixels, w, render(&m, s[2], &tile), s[3], s[4]);
+    }
+    const img: Image = .{ .luma = EdgeScene.pixels[0 .. w * h], .width = w, .height = h, .stride = w };
+    addNoise(img, &EdgeScene.pixels, 60, 190, amp, seed);
+    return img;
+}
+
+test "scanAll on a noisy frame adds what only the second bitmap reads, under the first one's transform" {
+    const t = std.testing;
+    const img = try bigAndTinyScene(10, 1);
+    var out: [4]Found = undefined;
+    for ([_]Transform{ .none, .inverted, .inverted_mirrored, .mirrored }) |want| {
+        errdefer std.debug.print("{t}\n", .{want});
+        // In place, one step further each time.
+        switch (want) {
+            .none => {},
+            .inverted_mirrored => for (0..img.height) |y| std.mem.reverse(u8, EdgeScene.pixels[y * img.stride ..][0..img.width]),
+            .inverted, .mirrored => for (EdgeScene.pixels[0..img.luma.len]) |*p| {
+                p.* = 255 - p.*;
+            },
+        }
+        // The smoothed bitmap alone gives BIG: TINY's modules are welded together there.
+        var ws = Workspace.carve(img, &EdgeScene.scratch);
+        var views: Views = .{ .img = img };
+        try t.expect(views.next(&ws));
+        ws.bits.apply(want);
+        var alone: FoundSet = .{ .out = &out };
+        scanBitsMany(&ws, &alone);
+        try t.expectEqual(@as(usize, 1), alone.n);
+
+        const all = try scanAll(img, &EdgeScene.scratch, &out, .{});
+        try t.expectEqual(want, all.transform);
+        try t.expectEqual(@as(usize, 2), all.found.len); // and BIG is not there twice
+        var buf: [32]u8 = undefined;
+        try t.expectEqualStrings("BIG", try qr.decode(&all.found[0].matrix, &buf));
+        try t.expectEqualStrings("TINY", try qr.decode(&all.found[1].matrix, &buf));
+
+        // Room for one: the first.
+        const first = try scanAll(img, &EdgeScene.scratch, out[0..1], .{});
+        try t.expectEqual(@as(usize, 1), first.found.len);
+        try t.expectEqualStrings("BIG", try qr.decode(&first.found[0].matrix, &buf));
+    }
+}
 
 /// A version `ver` symbol of "PROBE" at `scale` pixels a module in a light 600x500 frame,
 /// painted 60 / 190 with +-`amp` uniform noise.

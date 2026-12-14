@@ -7,6 +7,7 @@
 //!   tilt sheet <px per module> [dump dir]    labels on a sheet: 2x2 to 5x5 symbols, some of them wrecked (finders whole, data gone)
 //!   tilt noise <px per module> [dump dir]    tilted symbols, 3x3 blur, two contrasts, uniform noise of 0 to 90 on every pixel
 //!   tilt noise2 <px per module> [dump dir]   noise on harder scenes: wide margin, shadow, shot noise, a room, black bars, Gaussian
+//!   tilt noisemulti <px per module>          the `multi` frames under noise of 6 to 60
 //!   tilt cost <kind> <entry> <rounds>         work for `cachegrind` (entry: scan, any, all)
 //! One TSV row per frame: name, scan verdict, modules wrong against the painted grid, `scanAll` entries/right/wrong.
 const std = @import("std");
@@ -350,6 +351,13 @@ fn degrade(f: Frame, dark: i32, light: i32, amp: i32, seed: u64) !void {
     };
 }
 
+/// The same without the blur.
+fn addNoise(f: Frame, dark: i32, light: i32, amp: i32, seed: u64) !void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    for (f.px) |*p| p.* = @intCast(std.math.clamp(dark + @divTrunc(@as(i32, p.*) * (light - dark), 255) + r.intRangeAtMost(i32, -amp, amp), 0, 255));
+}
+
 fn runNoise(c: *Ctx) !void {
     const paints = [_][2]i32{ .{ 0, 255 }, .{ 60, 190 } };
     for (paints) |paint| for ([_]i32{ 0, 30, 60, 90 }) |amp| for ([_]u6{ 1, 3, 6, 13 }) |ver| for ([_]u32{ 0, 20, 30, 40 }) |deg| {
@@ -481,10 +489,15 @@ fn multiCanvas(seed: usize, k_out: *usize) !Frame {
     return canvas;
 }
 
-fn runMulti(c: *Ctx) !void {
-    for (0..30) |seed| {
+fn runMulti(c: *Ctx, noise: []const i32) !void {
+    for (noise) |amp| for (0..30) |seed| {
         var k: usize = 0;
-        const canvas = try multiCanvas(seed, &k);
+        var canvas = try multiCanvas(seed, &k);
+        if (amp != 0) {
+            // Alternately sharp and blurred: `degrade` blurs, plain noise does not.
+            if (seed % 2 == 0) try degrade(canvas, 0, 255, amp, seed) else try addNoise(canvas, 20, 235, amp, seed);
+            canvas.name = try std.fmt.allocPrint(gpa, "{s}_n{d}", .{ canvas.name, amp });
+        }
         const w = canvas.w;
         const h = canvas.h;
         const need = qrscan.scratchSize(w, h);
@@ -515,7 +528,7 @@ fn runMulti(c: *Ctx) !void {
         try w2.interface.writeAll(line.written());
         try w2.interface.flush();
         gpa.free(canvas.px);
-    }
+    };
 }
 
 /// A sheet of g x g labels, `wrecked` of them with the lower right quadrant inverted (whole finders, no readable data),
@@ -750,7 +763,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (std.mem.eql(u8, mode, "dmg2")) try runDmg2(&c);
     if (std.mem.eql(u8, mode, "fine")) try runFine(&c);
     if (std.mem.eql(u8, mode, "ring")) try runRing(&c);
-    if (std.mem.eql(u8, mode, "multi")) try runMulti(&c);
+    if (std.mem.eql(u8, mode, "multi")) try runMulti(&c, &.{0});
+    if (std.mem.eql(u8, mode, "noisemulti")) try runMulti(&c, &.{ 6, 9, 12, 16, 24, 40, 60 });
     if (std.mem.eql(u8, mode, "big")) try runBig(&c);
     if (std.mem.eql(u8, mode, "sheet")) try runSheet(&c);
 }

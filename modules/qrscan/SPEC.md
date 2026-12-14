@@ -6,7 +6,7 @@
 
 **Scope:** mvp — zxing-cpp 3.1.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-04 · mutation 2026-12-14 (458/511, 53 eq) · src 7b28339befcb88cc
+**Audit:** review 2026-09-04 · mutation 2026-12-14 (479/533, 54 eq) · src 8b32346425c2719c
 
 **Hardening:** fuzz 2026-12-14 (25,000 runs each of scan, damaged and roundtrip, 5,000 each of tilted and noisy, clean, QRSCAN_FUZZ) · ct n/a — QR decoding (keyword review, 2026-10-07)
 
@@ -68,7 +68,7 @@ the finder rings break and nothing is located. So:
 
 - `measure` takes each block's range first. `isNoisy` calls the frame noisy when even the quietest
   tenth of its blocks spreads over `noisy_range` (16) levels, or when most of the blocks that have
-  any contrast have less than half of the strongest one's (paper among flat blocks, such as a
+  a range of 16 or more have less than half of the strongest one's (paper among flat blocks, such as a
   noisy label on a saturated wall). A frame that is not noisy goes the way it always went, with the
   same thresholds and the same result.
 - A noisy frame is read through the mean of the 3x3 around every pixel (`blockRow`), which takes
@@ -77,11 +77,13 @@ the finder rings break and nothing is located. So:
   blocks, never below `min_contrast`. Measured over 1.6 to 4.0 times: 2.0 to 3.4 is a plateau
   (629 to 639 of 640 frames), below it paper gets edges, above it the symbol loses them.
 - A block with an edge is cut in the middle of its smoothed range, not at its mean: the mean leans to
-  whichever colour covers more of the block. The other blocks take their neighbours' threshold, and a
-  block with no edge near it is light. A frame with no edge at all is therefore all light, and costs less than before.
+  whichever colour covers more of the block. The other blocks take their neighbours' threshold, or
+  the frame's where no neighbour has an edge. A frame with no edge at all is all light, and costs less than before.
 - If the smoothed view gives no readable symbol, the plain view of the same frame is scanned as
-  before (`Views`). It read one frame in about 1500 that the smoothed one did not; it is there so that
-  nothing read before is lost, and nothing was: in every set below the new reads contain the old.
+  before (`Views`), so that nothing read before is lost. `scanAll` searches the plain view in every noisy
+  frame, under the transform the smoothed one read in, and adds the symbols that lie outside those it has: mild noise
+  (±9) beside modules of 3 px is where the smoothing costs a symbol (14 of 68 on `noisemulti` without this step) and
+  strong noise is where the plain view loses the large ones. In every set below the new reads contain the old.
 - The smoothed view needs no more scratch: the block ranges sit in the part of the bitmap that is
   not written yet.
 
@@ -92,13 +94,14 @@ At three pixels per module a 3x3 mean is a whole module wide: 180 of 512 and 223
 |---|--:|--:|--:|--:|
 | `noise 4`, `6`, `8`: black on white or grey, noise 0/±30/±60/±90, versions 1 to 13, tilt 0–40° | 1536 | 960 | 787 | 1485 |
 | `noise2 4`, `6`: wide margin, shadow, shot noise, room, black bars, Gaussian; strength 0 to 60 | 960 | 630 | 305 | 953 |
+| `noisemulti 3`: 2 to 5 symbols per frame, 3 px, tilts to 60°, noise ±6 to ±60; symbols found by `scanAll` | 721 painted | — | 262 | 408 |
 | frames without a symbol, noise included (`neg`) | 101 | 0 | 0 | 0 |
 | clean sets: tilt sweeps, rings, damage, several symbols, sheets (`sweep`, `fine`, `ring`, `dmg`, `multi`, `sheet`, `big`) | 1402 | — | identical | identical |
 
 No wrong payload in any of them. Instructions per `scan`, before / now (cachegrind, warm-up subtracted): clean
 640x480 without a symbol 30.7 M / 28.1 M, one clean symbol 8.1 M / 7.4 M, noisy symbol 65.4 M / 28.6 M, noisy
 paper 426 M / 473 M (+11 %), uniform noise 411 M / 457 M (+11 %), gradient 139 M / 184 M (+32 %: a steep gradient gives
-every block a range, so it is looked at twice). `scanAll` on the same noisy symbol: 1.58 G / 34 M.
+every block a range, so it is looked at twice). `scanAll` on the same noisy symbol: 1.58 G / 1.62 G (it scans both views).
 
 **More than three finder candidates is the normal case.** The 1:1:3:1:1 run
 occurs inside the data region as well, and vertical confirmation does not always
@@ -492,6 +495,9 @@ sampling mistakes up to its capability.
   tests (the "noisy path" ones) killed them, with expected values from how the frame was painted. The scenes where the second view
   matters (a symbol of 2 px per module that the smoothing welds shut) assert what each view gives on its own first. Equivalent, both
   cost-only: `scanAll` without its early return for an empty `out`, and `blockRow`'s vector path without `n == 8` (every caller's bound implies it).
+  A second run the same day covered the change that made `scanAll` join both views (`Bitmap.apply`, `scanAll`, `scanBitsMany`'s start
+  at `set.n`, `scanManyTransforms`): 22 mutants, 21 killed, all by the test "scanAll on a noisy frame adds what only the second bitmap
+  reads, under the first one's transform"; 1 equivalent (the second view through `scanManyTransforms`, which returns after its first pass).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it. That run's one survivor without a test is the ring test's `!= 0` (label table exhausted)
   clause: reaching it needs an image that exhausts the 4096 labels and then places a decoy whose centre was labelled
