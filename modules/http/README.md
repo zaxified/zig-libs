@@ -262,8 +262,9 @@ try server.serve();                   // accept loop; or server.listen() = bind+
 stops accepting, runs the `registerOnShutdown` hooks, closes idle keep-alive
 connections at once and lets each request in flight finish — its response says
 `Connection: close` when the head has not gone out yet — then returns, or
-`error.DeadlineExceeded` with connections still open (`0` = no deadline). An
-HTTP/2 connection sends GOAWAY (NO_ERROR, its last stream), refuses streams
+`error.DeadlineExceeded` with connections still open (`0` = no deadline). As in Go, a
+connection that has not sent its first request is not idle until it is 5 s old: the request (or
+the TLS handshake before it) may be on its way, and is served. An HTTP/2 connection sends GOAWAY (NO_ERROR, its last stream), refuses streams
 above it, finishes the rest and closes. `server.close()` ends everything at
 once. `server.isDraining()` tells a long-running handler (SSE, long poll) to
 wrap up; `server.setKeepAlivesEnabled(false)` answers every request

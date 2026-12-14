@@ -229,7 +229,9 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
 - *Graceful lifecycle:* `shutdownGraceful(timeout_ms)`, `close`, `isDraining`, `setKeepAlivesEnabled`,
   `registerOnShutdown` (8 hooks). Every socket connection registers a `ConnControl` with an atomic
   `active/idle/closing` state; the loop publishes `idle` then reads `draining`, the shutdown sets `draining` then
-  claims `idle`, so neither side can miss the other. An idle claim shuts only the read side, so h2 can still send
+  claims `idle`, so neither side can miss the other. From the accept to the first h1 request (or the start of
+  the h2 session; a PROXY header, a TLS handshake and the h2c preface lie in between) the state is `fresh`, which the shutdown claims only after 5 s (Go's rule for `StateNew`) and which does not look at `draining`; `close`
+  sets `closed` before its one sweep, for a connection that registers behind it. An idle claim shuts only the read side, so h2 can still send
   its GOAWAY. h2: GOAWAY(NO_ERROR) once draining, streams above its last-stream-id refused. `Connection: close` is
   decided when the head is written, as Go does.
 - *Timeouts:* `read_header_timeout_ms`, `idle_timeout_ms`, `response_timeout_ms` are ABSOLUTE phase deadlines (a

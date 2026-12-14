@@ -192,6 +192,9 @@ active_conns: std.atomic.Value(usize),
 /// Set by `shutdownGraceful`/`close`: every connection closes at its next
 /// request boundary (h1) or once its streams are done (h2, after GOAWAY).
 draining: std.atomic.Value(bool) = .init(false),
+/// Set by `close` before it sweeps: a connection that registers behind the
+/// sweep ends at its first wait.
+closed: std.atomic.Value(bool) = .init(false),
 /// `setKeepAlivesEnabled`: off answers every request `Connection: close`.
 keep_alives: std.atomic.Value(bool) = .init(true),
 /// Every live socket connection, for `shutdownGraceful` and `close`.
@@ -965,7 +968,9 @@ pub const ShutdownError = error{
 /// Go's `Server.Shutdown`: stop accepting, run the `registerOnShutdown`
 /// hooks, close every idle connection now, and let each active one finish
 /// its request — answered `Connection: close` — and close (an HTTP/2
-/// connection sends GOAWAY and finishes its open streams). Returns once no
+/// connection sends GOAWAY and finishes its open streams). As in Go, a
+/// connection that has not sent its first request yet is not idle until it
+/// is 5 s old: its request (or TLS handshake) may be on the way. Returns once no
 /// connection is left, or `error.DeadlineExceeded` after `timeout_ms`
 /// (0 = wait as long as it takes). Callable from any thread while `serve`
 /// runs; `serve` returns when its connections are gone. Held responses
@@ -999,6 +1004,7 @@ pub fn shutdownGraceful(s: *Server, timeout_ms: u32) ShutdownError!void {
 /// tasks have unwound.
 pub fn close(s: *Server) void {
     s.draining.store(true, .seq_cst);
+    s.closed.store(true, .seq_cst);
     s.shutdown();
     s.wakeHolds();
     s.closeConnections(.any);
@@ -1064,17 +1070,24 @@ pub fn registerOnShutdown(s: *Server, ctx: ?*anyopaque, f: *const fn (?*anyopaqu
     s.registry.hooks_len += 1;
 }
 
+/// How long `shutdownGraceful` leaves a connection alone that has not sent
+/// its first request (Go's `closeIdleConns`: 5 s in `StateNew`).
+const fresh_grace_ns = 5 * std.time.ns_per_s;
+
 /// Shut down the sockets of the registered connections: `.idle` only those
 /// waiting for a request (claimed, so the claim and the connection's own
 /// draining check cannot both miss), `.any` every one.
 fn closeConnections(s: *Server, which: enum { idle, any }) void {
     s.registry.mutex.lockUncancelable(s.io);
     defer s.registry.mutex.unlock(s.io);
+    const now = nowNs(s.io);
     var it = s.registry.list.first;
     while (it) |n| : (it = n.next) {
         const c: *ConnControl = @fieldParentPtr("node", n);
         const claimed = switch (which) {
-            .idle => c.state.cmpxchgStrong(.idle, .closing, .seq_cst, .seq_cst) == null,
+            .idle => c.state.cmpxchgStrong(.idle, .closing, .seq_cst, .seq_cst) == null or
+                (now -| c.accepted_ns >= fresh_grace_ns and
+                    c.state.cmpxchgStrong(.fresh, .closing, .seq_cst, .seq_cst) == null),
             .any => c.state.swap(.closing, .seq_cst) != .closing,
         };
         // An idle connection loses only its read side: the blocked read
@@ -1782,12 +1795,14 @@ fn connMain(s: *Server, stream: net.Stream) void {
     var tw: TimeoutWriter = .init(&sw, s.io, w, o.write_timeout_ms, if (tls_sess) |t| t.out_buf else write_buf);
     tr.header_timeout_ms = o.read_header_timeout_ms;
     tr.idle_timeout_ms = o.idle_timeout_ms;
-    var control: ConnControl = .{ .server = s, .stream = stream, .tr = &tr, .tw = &tw, .response_timeout_ms = o.response_timeout_ms };
-    // Registered before the first wait: a connection accepted while a
-    // shutdown sweeps finds `draining` set at its first `enterIdle` and
-    // closes itself rather than slipping past the drain.
+    var control: ConnControl = .{ .server = s, .stream = stream, .tr = &tr, .tw = &tw, .response_timeout_ms = o.response_timeout_ms, .state = .init(.fresh), .accepted_ns = nowNs(s.io) };
+    // Registered before the first wait (a PROXY header, a TLS handshake and
+    // the h2c preface are waits too: `fresh`, as Go's `StateNew`). A connection
+    // that registers behind `close`'s sweep finds `closed` set and ends itself;
+    // `shutdownGraceful` sweeps again until no connection is left.
     s.register(&control);
     defer s.unregister(&control);
+    if (s.closed.load(.seq_cst)) return;
 
     // PROXY protocol: the real client's address replaces the socket peer
     // for everything the handler and the access-side modules see.
@@ -1851,6 +1866,7 @@ fn connMain(s: *Server, stream: net.Stream) void {
             // drain state there.
             control.tr = null;
             control.tw = null;
+            if (control.state.cmpxchgStrong(.fresh, .active, .seq_cst, .seq_cst) != null) return;
             h2s.serve(s.gpa, .{
                 .handler = o.handler,
                 .context = o.context,
@@ -2416,9 +2432,25 @@ pub const ConnControl = struct {
     /// `draining`, the shutdown sets `draining` and THEN claims `idle` — so
     /// one of the two always sees the other.
     state: std.atomic.Value(State) = .init(.active),
+    /// When the connection was accepted (`nowNs`), for `fresh_grace_ns`.
+    accepted_ns: u64 = 0,
     node: std.DoublyLinkedList.Node = .{},
 
-    pub const State = enum(u8) { active, idle, closing };
+    /// `fresh`: accepted, its first request not begun (a PROXY header, a TLS
+    /// handshake or the h2c preface may still be on the way). An HTTP/2
+    /// connection leaves it when its session starts.
+    pub const State = enum(u8) { active, fresh, idle, closing };
+
+    /// `enterIdle` for the wait before the first request: a draining server
+    /// still serves it, only `close` ends the connection here.
+    pub fn enterFresh(c: *ConnControl) bool {
+        const was = c.state.cmpxchgStrong(.active, .fresh, .seq_cst, .seq_cst);
+        if (was != null and was.? != .fresh) return false;
+        if (c.server.closed.load(.seq_cst)) return false;
+        if (c.tr) |t| t.beginIdle();
+        if (c.tw) |w| w.response_deadline_ns = 0;
+        return true;
+    }
 
     /// About to wait for the next request / frame with nothing in flight.
     /// False: the server is draining (or closed this connection) — close now
@@ -2438,7 +2470,8 @@ pub const ConnControl = struct {
     /// connection meanwhile — drop it, as Go drops an idle connection a
     /// request raced into.
     pub fn leaveIdle(c: *ConnControl) bool {
-        if (c.state.cmpxchgStrong(.idle, .active, .seq_cst, .seq_cst) != null) return false;
+        if (c.state.cmpxchgStrong(.idle, .active, .seq_cst, .seq_cst) != null and
+            c.state.cmpxchgStrong(.fresh, .active, .seq_cst, .seq_cst) != null) return false;
         if (c.tr) |t| t.beginHead();
         return true;
     }
@@ -2600,7 +2633,7 @@ fn serveLoop(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers
     fireConnState(&opts, .new);
     var req_index: u32 = 0;
     while (true) {
-        if (opts.control) |c| if (!c.enterIdle()) break;
+        if (opts.control) |c| if (!(if (req_index == 0) c.enterFresh() else c.enterIdle())) break;
 
         // ⭐⭐⭐ Wait for the next request BEFORE borrowing anything.
         //
@@ -12937,6 +12970,63 @@ test "wave3: shutdownGraceful(0) waits for an active request instead of timing o
     defer got.deinit();
     _ = sr.interface.streamRemaining(&got.writer) catch {};
     try testing.expect(std.mem.endsWith(u8, got.written(), "done"));
+}
+
+test "shutdownGraceful serves the first request of a connection younger than 5 s, and closes an older silent one" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const loopback = [_]netaddr.Prefix{netaddr.parsePrefix("127.0.0.0/8").?};
+    // `old_in_preamble`: silent before its PROXY header, so the request loop has not started.
+    for ([_]enum { young, old, old_in_preamble }{ .young, .old, .old_in_preamble }) |case| {
+        const old = case != .young;
+        var server = init(io, testing.allocator, .{
+            .handler = testHandler,
+            .read_timeout_ms = 0,
+            .request_timeout_ms = 0,
+            .proxy_protocol = if (case == .old_in_preamble) .{ .trusted = &loopback } else null,
+        });
+        defer server.deinit();
+        server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});
+        const thread = try std.Thread.spawn(.{}, serveWrap, .{&server});
+        defer thread.join();
+        defer server.close();
+
+        const stream = try server.boundAddress().connect(io, .{ .mode = .stream });
+        defer stream.close(io);
+        var fresh = false;
+        var tries: u32 = 0;
+        while (!fresh) : (tries += 1) {
+            if (tries > 1000) return error.NeverAccepted;
+            try sleepMs(io, 5);
+            server.registry.mutex.lockUncancelable(io);
+            defer server.registry.mutex.unlock(io);
+            const n = server.registry.list.first orelse continue;
+            const c: *ConnControl = @fieldParentPtr("node", n);
+            fresh = c.state.load(.seq_cst) == .fresh;
+            if (old) c.accepted_ns -|= fresh_grace_ns;
+        }
+        var rbuf: [1024]u8 = undefined;
+        var sr = stream.reader(io, &rbuf);
+        var got: Writer.Allocating = .init(testing.allocator);
+        defer got.deinit();
+        if (old) {
+            try server.shutdownGraceful(5000);
+            _ = sr.interface.streamRemaining(&got.writer) catch {};
+            try testing.expectEqualStrings("", got.written());
+            continue;
+        }
+        // The shutdown runs while the request is still on its way.
+        try testing.expectError(error.DeadlineExceeded, server.shutdownGraceful(50));
+        var wbuf: [256]u8 = undefined;
+        var sw = stream.writer(io, &wbuf);
+        try sw.interface.writeAll("GET /hello HTTP/1.1\r\nHost: t\r\n\r\n");
+        try sw.interface.flush();
+        _ = sr.interface.streamRemaining(&got.writer) catch {};
+        try testing.expect(std.mem.startsWith(u8, got.written(), "HTTP/1.1 200 "));
+        try testing.expect(std.mem.indexOf(u8, got.written(), "Connection: close\r\n") != null);
+        try server.shutdownGraceful(5000);
+    }
 }
 
 test "wave3: pinToCpu pins the calling thread to exactly the chosen CPU" {
