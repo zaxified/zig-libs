@@ -441,7 +441,7 @@ pub const module_list = [_]Module{
     .{ .name = "olm", .libs = &.{"crypto"}, .deps = &.{ "doubleratchet", "aescbc", "b64ct", "entropy", "ct25519", "chachapoly" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-json", .libs = &.{ "format", "crypto" }, .deps = &.{ "jsontext", "ct25519", "netaddr" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-sas", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "entropy" }, .test_deps = &.{"testkit"} },
-    .{ .name = "matrix-client", .libs = &.{"web"}, .deps = &.{ "http", "matrix-json", "wipealloc" }, .test_deps = &.{"testkit"} },
+    .{ .name = "matrix-client", .libs = &.{"web"}, .deps = &.{ "http", "matrix-json", "oauthdevice", "wipealloc" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-backup", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "aescbc", "aesct", "bech32", "entropy" }, .test_deps = &.{"testkit"} },
     .{ .name = "matrix-crypto", .libs = &.{"crypto"}, .deps = &.{ "matrix-json", "matrix-sas", "matrix-backup", "olm", "megolm", "aesct", "aes192", "sha2", "chachapoly", "b64ct", "wipealloc" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"matrix-client"} }, // aes192: its `ctrXor` over aesct's AES-256; matrix-client (interop only): the way to a homeserver
     .{ .name = "omemo", .libs = &.{"crypto"}, .deps = &.{ "x3dh", "doubleratchet", "aescbc", "ct25519", "entropy", "xml", "b64ct" }, .test_deps = &.{"testkit"} },

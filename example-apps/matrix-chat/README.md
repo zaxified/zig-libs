@@ -32,8 +32,19 @@ cd example-apps/matrix-chat
 ./zig-out/bin/matrix-chat
 ```
 
-It asks for your Matrix ID and your password the first time, and never again on
-that device. `init.sh` needs Zig 0.17.1 on `PATH` and installs nothing for you.
+It asks for your Matrix ID the first time, and then lets you log in, once for that
+device. Where the server does that in a browser (OAuth 2.0; matrix.org is one), you
+open an address, on this machine or on your phone, and say yes there:
+
+```
+Matrix ID (@name:server): @alice:example.org
+* To log in, open this address in a browser, here or on another machine. It shows the code QMZJF-HCKGT; Ctrl-C gives up.
+    https://account.example.org/device?user_code=QMZJF-HCKGT
+```
+
+Your password, a second factor, or whatever else the server wants stays between you
+and that page. Other servers get the password from here; `--password` does that also
+where both work. `init.sh` needs Zig 0.17.1 on `PATH` and installs nothing for you.
 
 ```
 * @alice:example.org, device HQYZKWLNDV. /help shows the commands.
@@ -92,14 +103,15 @@ server could add such a device by itself. `--strict` sends to signed devices onl
 ## What it keeps on disk
 
 One file, `matrix-chat.kv` in `~/.local/share/matrix-chat` (or `--dir`), open to
-your user only: the access token, the private keys of this device, the keys of
+your user only: the access token and the one that renews it, the private keys of this device, the keys of
 the rooms, and the room list with its names and members. **They are not encrypted
 on disk**: whoever can read your files can read your messages. The messages
 themselves are not stored, they are fetched and decrypted again. `/logout`
 deletes the contents.
 
-Your password is used to log in, and once more when the keys of a new account
-are published; it is never written down. Passwords and the recovery key are not
+Your password, if you log in with it, is used for that, and once more when the keys
+of a new account are published; it is never written down. After a login in the
+browser the server may ask for another yes there instead. Passwords and the recovery key are not
 shown while you type them, and the buffers they went through are overwritten.
 
 Every change is written as a whole or not at all, and synced, before anything
@@ -109,7 +121,7 @@ that.
 ## What it does not do
 
 Pictures and files (shown as their name), replies and threads as such, reactions,
-editing, QR codes, single sign-on (the server has to accept a password), search,
+editing, QR codes, the older single sign-on of servers without OAuth 2.0, search,
 notifications, more than one account at a time. No encrypted database either, as
 said above.
 
@@ -134,7 +146,16 @@ functions, and a test that holds it against the in-memory one.
 goes to your terminal, so control characters, text that runs backwards, and line
 breaks that would fake another line of the chat are taken out first.
 
+**`loginInBrowser` in `src/main.zig`** is the whole of an OAuth 2.0 login: register,
+show an address, wait. Renewing the tokens and revoking them at `/logout` is the
+module's work; the program only stores what it is given.
+
 `smoke.sh` runs all of it: two people on a small homeserver written for the test
 (`smoke_server.py`) talk and verify each other; one is killed and started again,
-gets a second device with the recovery key and a third by verification. At the
-end the server must not have seen one word of it.
+gets a second device with the recovery key and a third by verification, and a third
+person logs in with the browser and has the tokens renewed. At the end the server
+must not have seen one word of it.
+
+The same script has passed against tuwunel 2.1.0 and against Synapse 1.167.0 with the
+Matrix Authentication Service 1.31.0, on this machine (2026-12-14); its first lines
+say how.

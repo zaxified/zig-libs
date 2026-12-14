@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""A Matrix homeserver for smoke.sh: two accounts, in memory, on 127.0.0.1.
+"""A Matrix homeserver for smoke.sh: three accounts, in memory, on 127.0.0.1.
 
     smoke_server.py PORT_FILE
 
 It answers what matrix-chat asks, as the specification says, and checks nothing
 that a client could do wrong. Not a server for anything else.
+
+It also does the OAuth 2.0 login with the device authorization grant. The pages a
+person would see are one GET each: opening the address with `&user=NAME` is the yes.
+Such a token lives for a few seconds, so that a run sees it renewed.
 
 Everything sent to it is searched for the word the test puts into its messages;
 GET /smoke/leaks says where it was found. The point of end-to-end encryption is
@@ -20,7 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 NAME = "localhost"
 MARK = b"xyzzy"
-PASSWORDS = {f"@{u}:{NAME}": f"pw-{u}-long" for u in ("alice", "bob")}
+PASSWORDS = {f"@{u}:{NAME}": f"pw-{u}-long" for u in ("alice", "bob", "carol")}
 
 changed = threading.Condition()
 position = 0  # of the last thing that happened; a `next_batch` is one of these
@@ -38,7 +42,14 @@ fallback_used = set()
 cross = {}  # user -> {"master_keys": ..., ...}
 backups = {}  # user -> {"version", "algorithm", "auth_data", "rooms"}
 doubted = set()
-sent = {}  # (token, transaction) -> answer
+sent = {}  # ((user, device), transaction) -> answer
+TOKEN_LIFE = 4  # seconds
+expiry = {}  # access token -> when it ends; those of a login with a password do not
+renewals = {}  # refresh token, good once -> (client, user, device)
+clients = set()
+grants = {}  # device code -> {"client", "user_code", "device", "user"}
+approvals = {}  # session of a request that needs a yes on a page -> said or not
+by_browser = set()  # (user, device)
 
 
 class Refused(Exception):
@@ -98,6 +109,78 @@ def share_room(a, b):
     return a == b or any(membership(r, a) == "join" and membership(r, b) == "join" for r in rooms)
 
 
+# ── OAuth 2.0: RFC 7591, 8628, 6749 §6, 7009 ──────────────────────────────────
+
+
+def auth_metadata(*_, **__):
+    at = f"http://127.0.0.1:{server.server_port}/oauth/"
+    return {"issuer": at, "authorization_endpoint": at + "authorize", "token_endpoint": at + "token",
+            "revocation_endpoint": at + "revoke", "registration_endpoint": at + "register",
+            "device_authorization_endpoint": at + "device_authorization",
+            "response_types_supported": ["code"], "response_modes_supported": ["query", "fragment"],
+            "grant_types_supported": ["authorization_code", "refresh_token", DEVICE_GRANT],
+            "code_challenge_methods_supported": ["S256"]}
+
+
+DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+
+
+def new_tokens(client, user, device):
+    token, renewal = new_id("token"), new_id("renewal")
+    tokens[token] = (user, device)
+    expiry[token] = time.monotonic() + TOKEN_LIFE
+    renewals[renewal] = (client, user, device)
+    return {"access_token": token, "refresh_token": renewal, "token_type": "Bearer", "expires_in": TOKEN_LIFE}
+
+
+def oauth(name, raw, query):
+    """The answer, and its status."""
+    form = dict(urllib.parse.parse_qsl(raw.decode())) if name != "register" else json.loads(raw)
+    if name == "register":
+        if "refresh_token" not in form["grant_types"] or form["token_endpoint_auth_method"] != "none":
+            return 400, {"error": "invalid_client_metadata"}
+        clients.add(new := new_id("client"))
+        return 201, {**form, "client_id": new}
+    if name == "page":  # the browser
+        if "session" in query:
+            approvals[query["session"]] = True
+        for g in grants.values():
+            if g["user_code"] == query.get("user_code"):
+                g["user"] = f"@{query['user']}:{NAME}"
+        return 200, {}
+    if form.get("client_id") not in clients:
+        return 401, {"error": "invalid_client"}
+    if name == "device_authorization":
+        at = f"http://127.0.0.1:{server.server_port}/oauth/page"
+        code, user_code = new_id("grant"), new_id("CODE-")
+        device = next(s for s in form["scope"].split() if "client:device:" in s).split(":")[-1]
+        grants[code] = {"client": form["client_id"], "user_code": user_code, "device": device, "user": None}
+        return 200, {"device_code": code, "user_code": user_code, "verification_uri": at,
+                     "verification_uri_complete": f"{at}?user_code={user_code}", "expires_in": 60, "interval": 1}
+    if name == "token" and form["grant_type"] == DEVICE_GRANT:
+        g = grants[form["device_code"]]
+        if g["user"] is None:
+            return 400, {"error": "authorization_pending"}
+        del grants[form["device_code"]]
+        me = g["user"], g["device"]
+        to_device.setdefault(me, [])
+        by_browser.add(me)
+        return 200, new_tokens(g["client"], *me)
+    if name == "token":
+        of = renewals.pop(form["refresh_token"], (None,))
+        if of[0] != form["client_id"]:
+            return 400, {"error": "invalid_grant"}
+        return 200, new_tokens(*of)
+    if name == "revoke":
+        of = renewals.pop(form["token"], None)
+        if of is not None:
+            for t in [t for t, me in tokens.items() if me == of[1:]]:
+                del tokens[t]
+            forget(of[1:])
+        return 200, {}
+    return 404, {"error": "invalid_request"}
+
+
 # ── the requests, by method and path; `*` is one segment ──────────────────────
 
 
@@ -114,6 +197,10 @@ def login(_, body, **__):
 
 def logout(me, _, token, **__):
     del tokens[token]
+    return forget(me)
+
+
+def forget(me):
     devices.get(me[0], {}).pop(me[1], None)
     to_device.pop(me, None)
     device_changes.append((moved(), me[0]))
@@ -213,11 +300,22 @@ def keys_claim(_, body, **__):
 
 def device_signing(me, body, **_):
     auth = body.get("auth")
+    if me in by_browser:
+        if not auth or not approvals.get(auth["session"]):
+            session = auth["session"] if auth else new_id("approval")
+            approvals.setdefault(session, False)
+            page = f"http://127.0.0.1:{server.server_port}/oauth/page?session={session}"
+            raise Refused(401, "M_FORBIDDEN", session=session, flows=[{"stages": ["m.oauth"]}], params={"m.oauth": {"url": page}})
+        return new_cross_signing(me, body)
     first_time = auth and me[0].startswith("@bob") and me not in doubted
     if first_time:  # the program has to ask its user again
         doubted.add(me)
     if not auth or first_time or auth.get("session") != "again" or auth["identifier"]["user"] != me[0] or PASSWORDS[me[0]] != auth["password"]:
         raise Refused(401, "M_FORBIDDEN", session="again", flows=[{"stages": ["m.login.password"]}], params={})
+    return new_cross_signing(me, body)
+
+
+def new_cross_signing(me, body):
     cross[me[0]] = {f"{kind}s": body[kind] for kind in ("master_key", "self_signing_key", "user_signing_key")}
     device_changes.append((moved(), me[0]))
     return {}
@@ -347,6 +445,9 @@ def get_key(me, _, parts, **__):
 
 ROUTES = {
     "GET versions": lambda *_, **__: {"versions": ["v1.11", "v1.16"]},
+    "GET v1/auth_metadata": auth_metadata,
+    "PUT v3/devices/*": lambda *_, **__: {},
+    "GET v3/account/whoami": lambda me, *_, **__: {"user_id": me[0], "device_id": me[1]},
     "POST v3/login": login,
     "POST v3/logout": logout,
     "GET v3/sync": sync,
@@ -399,6 +500,11 @@ class Handler(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if url.path == "/smoke/leaks":
             return self.answer(200, leaks)
+        if url.path == "/smoke/devices":
+            return self.answer(200, sorted(d for u, d in to_device if u == f"@{url.query}:{NAME}"))
+        if url.path.startswith("/oauth/"):
+            with changed:
+                return self.answer(*oauth(url.path.removeprefix("/oauth/"), raw, dict(urllib.parse.parse_qsl(url.query))))
         with changed:
             if MARK in raw or MARK.decode() in self.path:
                 leaks.append(f"{self.command} {url.path}")
@@ -406,10 +512,12 @@ class Handler(BaseHTTPRequestHandler):
                 handler, parts = route(self.command, url.path.removeprefix("/_matrix/client/"))
                 token = self.headers.get("Authorization", "").removeprefix("Bearer ")
                 me = tokens.get(token)
-                if me is None and not url.path.endswith(("/versions", "/login")):
+                if me is None and not url.path.endswith(("/versions", "/login", "/auth_metadata")):
                     raise Refused(401, "M_UNKNOWN_TOKEN")
+                if time.monotonic() > expiry.get(token, float("inf")):
+                    raise Refused(401, "M_UNKNOWN_TOKEN", soft_logout=True)
                 # The same transaction again is the same event, not another one.
-                again = (token, self.path) if self.command == "PUT" and "/rooms/" in url.path else None
+                again = (me, self.path) if self.command == "PUT" and "/rooms/" in url.path else None
                 body = sent.get(again)
                 if body is None:
                     body = handler(me, json.loads(raw or b"{}"), parts=parts, token=token,

@@ -47,11 +47,19 @@ pub const App = struct {
     /// The password, between its typing and the one request that asks for it.
     password: ?[]u8 = null,
     /// What the next line is, if it is not a message.
-    asking: enum { nothing, password, recovery_key } = .nothing,
+    asking: enum { nothing, password, page, recovery_key } = .nothing,
 
-    /// The server wants it once more. The question waits until the user is not in
-    /// the middle of something else: what they type then goes to the server.
-    password_for_keys: enum { not_needed, needed, refused } = .not_needed,
+    /// The server wants to hear from the user once more before it takes new keys of
+    /// the account. The question waits until the user is not in the middle of
+    /// something else: what they type then may be the password.
+    approval: enum { not_needed, needed, refused } = .not_needed,
+    /// Where the user says yes, after a login in the browser; null: with the
+    /// password. Owned.
+    approval_page: ?[]const u8 = null,
+    /// Which request that yes was for. Owned.
+    approval_session: ?[]const u8 = null,
+    /// The user says that it is done, until the server was told.
+    approved: bool = false,
 
     /// The room on the screen.
     current: ?[]const u8 = null,
@@ -169,7 +177,7 @@ pub const App = struct {
     /// False: it has to wait. (`anyerror`, because `prepare` sends in its turn.)
     fn send(app: *App, a: Allocator, r: matrix_crypto.Request) anyerror!bool {
         var out = r;
-        if (r.kind == .signing_keys_upload and app.password_for_keys != .not_needed) return false;
+        if (r.kind == .signing_keys_upload and app.approval != .not_needed) return false;
         if (r.kind == .room_message) if (app.rooms.get(r.room.?.id)) |room| if (room.encryption != null) {
             // A verification: whoever answers has to read it, so it goes to all devices.
             if (!try app.prepare(a, room.id, .all_devices, .once)) return false;
@@ -237,26 +245,24 @@ pub const App = struct {
         return true;
     }
 
-    /// New cross-signing keys need the user's password again.
+    /// New cross-signing keys need the user's password again, or their yes in the browser.
     fn consent(app: *App, a: Allocator, r: *const matrix_crypto.Request) !bool {
-        const password = app.password orelse {
-            app.password_for_keys = .needed;
-            return false;
-        };
         var again = r.*;
-        try again.body.object.put(a, "auth", try json(a, .{
-            .type = "m.login.password",
-            .session = text(app.refusal.answer, "session"),
-            .identifier = .{ .type = "m.id.user", .user = app.user },
-            .password = password,
-        }));
-        app.forgetPassword();
+        if (app.password) |password| {
+            try again.body.object.put(a, "auth", try json(a, .{
+                .type = "m.login.password",
+                .session = text(app.refusal.answer, "session"),
+                .identifier = .{ .type = "m.id.user", .user = app.user },
+                .password = password,
+            }));
+            app.forgetPassword();
+        } else if (app.approved) {
+            // The session the page was shown for, not the one of this last answer.
+            app.approved = false;
+            try again.body.object.put(a, "auth", try json(a, .{ .session = app.approval_session }));
+        } else return app.wantApproval(r);
         const answer = app.post(a, &again) catch |err| {
-            if (err == error.Refused and app.refusal.status == 401) {
-                // The request waits in the machine; the next password is for it.
-                app.password_for_keys = .needed;
-                return false;
-            }
+            if (err == error.Refused and app.refusal.status == 401) return app.wantApproval(r);
             if (err != error.Refused) return err;
             try app.machine.failed(&r.id, .refused);
             try app.complain("keys of your account", err);
@@ -265,11 +271,40 @@ pub const App = struct {
         return app.answered(a, &r.id, answer);
     }
 
+    /// The request waits in the machine until the user has approved it, in the way
+    /// the last answer asks for.
+    fn wantApproval(app: *App, r: *const matrix_crypto.Request) !bool {
+        const answer = app.refusal.answer;
+        switch (approvalOf(answer)) {
+            .password => try app.replace(&app.approval_page, null),
+            .page => |uri| {
+                try app.replace(&app.approval_page, uri);
+                try app.replace(&app.approval_session, text(answer, "session"));
+            },
+            .unknown => {
+                try app.machine.failed(&r.id, .refused);
+                try app.say("The server wants an approval for the new keys of your account that this program cannot give. Others cannot verify you.", .{});
+                return true;
+            },
+        }
+        app.approval = .needed;
+        return false;
+    }
+
     /// Between two lines, when nothing has been typed yet.
-    pub fn askForPassword(app: *App) !void {
-        if (app.password_for_keys != .needed or app.asking != .nothing) return;
+    pub fn askForApproval(app: *App) !void {
+        if (app.approval != .needed or app.asking != .nothing) return;
+        if (app.approval_page) |uri| {
+            try app.say("The server wants your yes for the new keys of your account. Give it on this page, then press Enter here; \"no\" is: not now.\n    {f}", .{Clean{ .text = uri }});
+            return app.ask(.page);
+        }
         try app.say("The server wants your password once more, to publish the new keys of your account. An empty line: not now.", .{});
         app.ask(.password);
+    }
+
+    fn notNow(app: *App) !void {
+        app.approval = .refused;
+        try app.say("Others cannot verify you until then. Start the program again to be asked again.", .{});
     }
 
     pub fn forgetPassword(app: *App) void {
@@ -281,10 +316,11 @@ pub const App = struct {
 
     fn ask(app: *App, what: @FieldType(App, "asking")) void {
         app.asking = what;
-        app.screen.hidden = what != .nothing;
+        app.screen.hidden = what == .password or what == .recovery_key;
         app.screen.prompt = switch (what) {
             .nothing => if (app.prompt.len == 0) "> " else app.prompt,
             .password => "Password: ",
+            .page => "Enter when done: ",
             .recovery_key => "Recovery key or passphrase: ",
         };
     }
@@ -993,13 +1029,18 @@ pub const App = struct {
     pub fn typed(app: *App, a: Allocator, input: []const u8) !void {
         switch (app.asking) {
             .nothing => {},
+            .page => {
+                app.ask(.nothing);
+                if (input.len != 0) return app.notNow();
+                app.approval = .not_needed;
+                app.approved = true;
+                defer app.approved = false;
+                return app.flush(a);
+            },
             .password => {
                 app.ask(.nothing);
-                if (input.len == 0) {
-                    app.password_for_keys = .refused;
-                    return app.say("Others cannot verify you until then. Start the program again to be asked again.", .{});
-                }
-                app.password_for_keys = .not_needed;
+                if (input.len == 0) return app.notNow();
+                app.approval = .not_needed;
                 app.forgetPassword();
                 defer app.forgetPassword();
                 app.password = try app.gpa.dupe(u8, input);
@@ -1162,6 +1203,68 @@ test "any time a server can write is a time that can be shown" {
             try std.testing.expect(day.calculateYearDay().year <= 9999);
         };
     try std.testing.expectEqual(1_700_000_000 - 5 * 3600, local(tz.find("America/New_York").?, 1_700_000_000_000));
+}
+
+/// How the user can approve a request that was answered with 401, by one stage alone
+/// (User-Interactive Authentication). An address is the server's text.
+fn approvalOf(answer: Value) union(enum) { password, page: []const u8, unknown } {
+    const flows = member(answer, "flows");
+    if (flows != .array) return .unknown;
+    var password = false;
+    for (flows.array.items) |flow| {
+        const stages = member(flow, "stages");
+        if (stages != .array or stages.array.items.len != 1 or stages.array.items[0] != .string) continue;
+        const stage = stages.array.items[0].string;
+        if (std.mem.eql(u8, stage, "m.login.password")) password = true;
+        if (!std.mem.eql(u8, stage, "m.oauth")) continue;
+        const uri = text(member(member(answer, "params"), stage), "url") orelse continue;
+        for ([_][]const u8{ "https://", "http://" }) |scheme| if (std.ascii.startsWithIgnoreCase(uri, scheme)) return .{ .page = uri };
+    }
+    return if (password) .password else .unknown;
+}
+
+test "what approves new keys" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Case = struct { []const u8, std.meta.Tag(@TypeOf(approvalOf(.null))) };
+    for ([_]Case{
+        .{
+            \\{"session":"s","flows":[{"stages":["m.login.password"]}],"params":{}}
+            ,
+            .password,
+        },
+        // The example of the specification, "OAuth authentication".
+        .{
+            \\{"session":"s","flows":[{"stages":["m.oauth"]}],"params":{"m.oauth":{"url":"https://example.org/account/reset-cross-signing"}}}
+            ,
+            .page,
+        },
+        .{
+            \\{"flows":[{"stages":["m.login.password"]},{"stages":["m.oauth"]}],"params":{"m.oauth":{"url":"https://example.org/"}}}
+            ,
+            .page,
+        },
+        .{
+            \\{"flows":[{"stages":["m.login.password"]},{"stages":["m.oauth"]}],"params":{"m.oauth":{"url":"file:///etc/passwd"}}}
+            ,
+            .password,
+        },
+        .{
+            \\{"flows":[{"stages":["m.oauth"]}]}
+            ,
+            .unknown,
+        },
+        .{
+            \\{"flows":[{"stages":["m.login.password","m.login.terms"]},{"stages":[]},{"stages":[1]},{},7]}
+            ,
+            .unknown,
+        },
+        .{
+            \\{"errcode":"M_FORBIDDEN"}
+            ,
+            .unknown,
+        },
+    }) |case| try std.testing.expectEqual(case[1], std.meta.activeTag(approvalOf(try matrix_json.parse(arena.allocator(), case[0], .{}))));
 }
 
 test "a name is cut between characters" {

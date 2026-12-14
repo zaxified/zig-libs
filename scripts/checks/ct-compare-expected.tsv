@@ -47,6 +47,8 @@ modules/jwt/src/root.zig	1
 modules/matrix-backup/src/backup.zig	1
 modules/matrix-backup/src/secret_storage.zig	1
 modules/matrix-backup/src/util.zig	1
+# 2026-12-14: the `state` of an OAuth 2.0 redirect against the one this login sent (Authorization.code).
+modules/matrix-client/src/oauth.zig	1
 modules/matrix-crypto/src/attachment.zig	2
 modules/matrix-crypto/src/room_key.zig	1
 modules/matrix-sas/src/sas.zig	2

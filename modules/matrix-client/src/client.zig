@@ -10,6 +10,8 @@ const WipingAllocator = @import("wipealloc").WipingAllocator;
 const api = @import("api.zig");
 const sync = @import("sync.zig");
 const media = @import("media.zig");
+const oauth = @import("oauth.zig");
+const oauthdevice = @import("oauthdevice");
 const Budget = @import("budget.zig").Budget;
 
 const Allocator = std.mem.Allocator;
@@ -17,8 +19,10 @@ const Value = std.json.Value;
 
 /// What the server said when it refused. Text lives in the arena of the call.
 pub const Refusal = struct {
+    /// 0 when it came by a redirect of the browser (`finishOAuth`) and has none.
     status: u16,
-    /// `M_FORBIDDEN`, …; empty when the answer was not a Matrix error (a proxy).
+    /// `M_FORBIDDEN`, …; from an OAuth 2.0 endpoint its code (`access_denied`,
+    /// `invalid_grant`); empty when the answer was neither (a proxy).
     errcode: []const u8 = "",
     /// For a person to read; written by the server.
     message: []const u8 = "",
@@ -60,6 +64,16 @@ pub const Refusal = struct {
         } else |_| {};
         return r;
     }
+
+    /// `parse` for an OAuth 2.0 endpoint (RFC 6749 §5.2): `error` is the code and
+    /// `error_description` the text, unless it is a Matrix error after all.
+    pub fn parseOAuth(arena: Allocator, status: u16, retry_after: ?[]const u8, body: []const u8) Allocator.Error!Refusal {
+        var r = try parse(arena, status, retry_after, body);
+        if (r.errcode.len != 0 or r.answer != .object) return r;
+        r.errcode = r.message;
+        r.message = text(r.answer.object, "error_description") orelse "";
+        return r;
+    }
 };
 
 pub const Session = struct {
@@ -67,6 +81,10 @@ pub const Session = struct {
     device_id: []const u8,
     access_token: []const u8,
     refresh_token: ?[]const u8 = null,
+    /// Set when the login was one of the OAuth 2.0 API: the tokens are then
+    /// renewed and revoked at the server's OAuth 2.0 endpoints, as this client.
+    /// Store it with the rest.
+    client_id: ?[]const u8 = null,
 };
 
 pub const Options = struct {
@@ -157,6 +175,18 @@ pub const Error = http.Client.Error || api.Error || error{
     SourceFailed,
 };
 
+pub const OAuthError = Error || error{
+    /// `oauth.Authorization.CallbackError`: drop this redirect, wait for another.
+    StateMismatch,
+    /// The server does not do the device authorization grant.
+    NotOffered,
+    /// The prompt hook returned an error.
+    PromptDeclined,
+    /// A request of the device grant failed (connection, TLS, timeout);
+    /// `Refusal.message` says how.
+    HttpFailed,
+};
+
 /// May be used from several tasks: a token is renewed once for all of them.
 pub const Client = struct {
     io: std.Io,
@@ -185,6 +215,9 @@ pub const Client = struct {
         io.random(std.mem.asBytes(&prefix));
         var http_options = o.http;
         http_options.wipe_buffers = true;
+        // `oauthdevice` reads its answers without a limit of its own. Every other
+        // answer has one that ends sooner.
+        if (http_options.body_read_timeout_ms == 0) http_options.body_read_timeout_ms = o.body_timeout_ms;
         return .{
             .io = io,
             .gpa = gpa,
@@ -230,6 +263,7 @@ pub const Client = struct {
         c.gpa.free(s.device_id);
         c.wipeFree(s.access_token);
         if (s.refresh_token) |t| c.wipeFree(t);
+        if (s.client_id) |id| c.gpa.free(id);
     }
 
     fn wipeFree(c: *Client, secret: []const u8) void {
@@ -239,6 +273,7 @@ pub const Client = struct {
 
     fn copySession(c: *Client, s: Session) (Allocator.Error || error{InvalidArgument})!Session {
         if (!validToken(s.access_token)) return error.InvalidArgument;
+        if (s.client_id) |id| if (!oauth.isClientId(id)) return error.InvalidArgument;
         _ = matrix_json.UserId.parse(s.user_id) catch return error.InvalidArgument;
         const user_id = try c.gpa.dupe(u8, s.user_id);
         errdefer c.gpa.free(user_id);
@@ -246,8 +281,10 @@ pub const Client = struct {
         errdefer c.gpa.free(device_id);
         const access = try c.gpa.dupe(u8, s.access_token);
         errdefer c.wipeFree(access);
-        const refresh = if (s.refresh_token) |t| try c.gpa.dupe(u8, t) else null;
-        return .{ .user_id = user_id, .device_id = device_id, .access_token = access, .refresh_token = refresh };
+        const client_id = if (s.client_id) |id| try c.gpa.dupe(u8, id) else null;
+        errdefer if (client_id) |id| c.gpa.free(id);
+        const refresh_token = if (s.refresh_token) |t| try c.gpa.dupe(u8, t) else null;
+        return .{ .user_id = user_id, .device_id = device_id, .access_token = access, .refresh_token = refresh_token, .client_id = client_id };
     }
 
     /// With `lock` held.
@@ -281,6 +318,11 @@ pub const Client = struct {
             error.InvalidArgument => error.MalformedAnswer,
             error.OutOfMemory => error.OutOfMemory,
         };
+        return c.enterNew(new);
+    }
+
+    /// Takes `new` over and tells `on_tokens`.
+    fn enterNew(c: *Client, new: Session) std.Io.Cancelable!void {
         c.lock.lock(c.io) catch |err| {
             c.freeSession(new);
             return err;
@@ -293,11 +335,16 @@ pub const Client = struct {
     /// Ends the session on the server, and here when that succeeded or the
     /// server no longer knew it.
     pub fn logout(c: *Client, arena: Allocator, refusal: *Refusal) Error!void {
-        var req = try api.logout(c.gpa);
-        defer req.deinit(c.gpa);
         // Only the session this call started with ends: another task may have
         // logged in while the request was on the wire.
-        const started = try c.currentEpoch();
+        const started = started: {
+            try c.lock.lock(c.io);
+            defer c.lock.unlock(c.io);
+            if (c.current) |s| if (s.client_id != null) return c.logoutOAuth(arena, s, refusal);
+            break :started c.epoch;
+        };
+        var req = try api.logout(c.gpa);
+        defer req.deinit(c.gpa);
         _ = c.callFrom(arena, &req, refusal, started) catch |err| switch (err) {
             error.LoggedOut, error.SoftLogout => {},
             else => |e| return e,
@@ -305,6 +352,227 @@ pub const Client = struct {
         try c.lock.lock(c.io);
         defer c.lock.unlock(c.io);
         if (c.epoch == started) c.enter(null);
+    }
+
+    // ── OAuth 2.0 ───────────────────────────────────────────────────────────
+
+    /// The most of an answer of an OAuth 2.0 endpoint that is read (libpq's limit).
+    const max_oauth_answer = 256 * 1024;
+
+    /// What the server says about its OAuth 2.0 API, checked; null when it has
+    /// none, and takes a password (`login`) instead. Ask for it at every login:
+    /// it may change.
+    pub fn oauthMetadata(c: *Client, arena: Allocator, refusal: *Refusal) Error!?oauth.Metadata {
+        const url = try std.mem.concat(c.gpa, u8, &.{ c.base_url, "/_matrix/client/v1/auth_metadata" });
+        defer c.gpa.free(url);
+        const value = c.oauthRequest(arena, arena, url, null, refusal) catch |err| {
+            if (err == error.Refused and (refusal.status == 404 or refusal.is("M_UNRECOGNIZED"))) return null;
+            return err;
+        };
+        return try oauth.Metadata.parse(arena, value, c.options.allow_plain_http);
+    }
+
+    /// Registers the client with the server and gives its `client_id` (RFC 7591).
+    /// To be done at the start of every login: a server may forget a client that
+    /// has no session.
+    pub fn registerOAuth(c: *Client, arena: Allocator, m: *const oauth.Metadata, r: oauth.Registration, refusal: *Refusal) Error![]const u8 {
+        const body = try r.json(c.gpa);
+        defer c.gpa.free(body);
+        const value = try c.oauthRequest(arena, arena, m.registration_endpoint, .{ .type = "application/json", .bytes = body }, refusal);
+        // The grants of the answer are not compared with those asked for: tuwunel
+        // 2.1.0 leaves the device grant out of it and takes it all the same.
+        const id = if (value == .object) text(value.object, "client_id") else null;
+        if (id == null or !oauth.isClientId(id.?)) return error.MalformedAnswer;
+        return id.?;
+    }
+
+    /// The second half of a login with the authorization code grant: `callback`
+    /// is the URI the browser was sent back to, or the target of its request.
+    /// Exchanges the code in it for tokens, asks whose they are and keeps the
+    /// session. On `error.StateMismatch` nothing was sent and `a` is still good. Replaces
+    /// any session, as `login`.
+    pub fn finishOAuth(c: *Client, arena: Allocator, a: *const oauth.Authorization, callback: []const u8, refusal: *Refusal) OAuthError!void {
+        const code = try a.code(c.gpa, arena, callback, refusal);
+        defer c.wipeFree(code);
+        var wiping: WipingAllocator = .{ .child = c.gpa };
+        var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+        defer scratch.deinit();
+        const tokens = try c.requestTokens(scratch.allocator(), arena, a.token_endpoint, &.{
+            .{ .name = "grant_type", .value = "authorization_code" },
+            .{ .name = "code", .value = code },
+            .{ .name = "redirect_uri", .value = a.redirect_uri },
+            .{ .name = "client_id", .value = a.client_id },
+            .{ .name = "code_verifier", .value = &a.verifier },
+        }, refusal);
+        return c.enterOAuth(arena, a.revocation_endpoint, .{
+            .user_id = "",
+            .device_id = a.device_id,
+            .access_token = tokens.access,
+            .refresh_token = tokens.refresh,
+            .client_id = a.client_id,
+        }, refusal);
+    }
+
+    pub const DeviceLogin = struct {
+        /// From `registerOAuth`, with `device_grant`.
+        client_id: []const u8,
+        /// The device to log in again as (after a soft logout); null makes a new one.
+        device_id: ?[]const u8 = null,
+        /// Shows the user where to go and which code to type there. The addresses
+        /// are `http(s)` and everything is printable ASCII.
+        prompt: oauth.PromptHook,
+    };
+
+    /// Logs in with the device authorization grant (RFC 8628): the user lets the
+    /// client in with a browser anywhere, and this waits for it, as long as the
+    /// server does (`Refusal.errcode` `expired_token`; about half an hour). Cancel
+    /// the task to give up. `access_denied`: the user said no. Replaces any session,
+    /// as `login`.
+    pub fn loginDevice(c: *Client, arena: Allocator, m: *const oauth.Metadata, d: DeviceLogin, refusal: *Refusal) OAuthError!void {
+        const device_endpoint = m.device_authorization_endpoint orelse return error.NotOffered;
+        if (!oauth.isClientId(d.client_id)) return error.InvalidArgument;
+        const new_device = if (d.device_id == null) oauth.newDeviceId(c.io) catch |err| return entropy(err) else undefined;
+        const device_id = d.device_id orelse &new_device;
+        const scope = try oauth.scope(c.gpa, device_id);
+        defer c.gpa.free(scope);
+        var wiping: WipingAllocator = .{ .child = c.gpa };
+        const a = wiping.allocator();
+        var prompt: oauth.CheckedPrompt = .{ .inner = d.prompt, .allow_plain_http = c.options.allow_plain_http };
+        var diagnostic: oauthdevice.Diagnostic = .{};
+        var token = oauthdevice.tokenResponse(&c.http_client, a, .{
+            .endpoints = .{ .device_authorization = device_endpoint, .token = m.token_endpoint },
+            .client_id = d.client_id,
+            .scope = scope,
+            .prompt = prompt.hook(),
+            .allow_http = c.options.allow_plain_http,
+            .any_error_status = true,
+            .io = c.io,
+        }, &diagnostic) catch |err| {
+            refusal.* = .{ .status = diagnostic.status, .errcode = try arena.dupe(u8, diagnostic.code()), .message = try arena.dupe(u8, diagnostic.message()) };
+            return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                error.Canceled => error.Canceled,
+                error.HttpFailed => error.HttpFailed,
+                error.AuthorizationFailed, error.UnexpectedStatus => error.Refused,
+                error.PromptDeclined => if (prompt.malformed) error.MalformedAnswer else error.PromptDeclined,
+                error.NoDeviceEndpoint => error.NotOffered,
+                // The last three are about options that are not used here and
+                // endpoints that `Metadata.parse` has checked.
+                error.UnexpectedContentType, error.ResponseTooLarge, error.InvalidResponse, error.IntervalOverflow, error.IssuerMismatch, error.InsecureEndpoint, error.ReservedParameter => error.MalformedAnswer,
+            };
+        };
+        defer token.deinit(a);
+        if (!isBearer(token.token_type)) return error.MalformedAnswer;
+        return c.enterOAuth(arena, m.revocation_endpoint, .{
+            .user_id = "",
+            .device_id = device_id,
+            .access_token = token.access_token,
+            .refresh_token = token.refresh_token,
+            .client_id = d.client_id,
+        }, refusal);
+    }
+
+    /// Completes a session from new tokens with the user they belong to and
+    /// takes it over. Tokens that cannot be kept are revoked.
+    fn enterOAuth(c: *Client, arena: Allocator, revocation_endpoint: []const u8, s: Session, refusal: *Refusal) Error!void {
+        const new = c.identify(arena, s, refusal) catch |err| {
+            if (err == error.Canceled) return err;
+            var unread: Refusal = undefined;
+            c.revoke(arena, revocation_endpoint, s, &unread) catch |e| if (e == error.Canceled) return e;
+            return err;
+        };
+        return c.enterNew(new);
+    }
+
+    fn identify(c: *Client, arena: Allocator, s: Session, refusal: *Refusal) Error!Session {
+        if (!validToken(s.access_token)) return error.MalformedAnswer;
+        const header = try std.mem.concat(c.gpa, u8, &.{ bearer, s.access_token });
+        defer c.wipeFree(header);
+        var req = try api.whoami(c.gpa);
+        defer req.deinit(c.gpa);
+        const value = try c.exchange(arena, arena, &req, header, refusal);
+        if (value != .object) return error.MalformedAnswer;
+        // Keys of this device published under another would be a mess to find.
+        const device_id = text(value.object, "device_id") orelse return error.MalformedAnswer;
+        if (!std.mem.eql(u8, device_id, s.device_id)) return error.MalformedAnswer;
+        var whole = s;
+        whole.user_id = text(value.object, "user_id") orelse return error.MalformedAnswer;
+        return c.copySession(whole) catch |err| switch (err) {
+            error.InvalidArgument => error.MalformedAnswer,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
+    /// With `lock` held, so that no renewal replaces the token meanwhile: a
+    /// server says yes to the revocation of a token it does not know.
+    fn logoutOAuth(c: *Client, arena: Allocator, s: Session, refusal: *Refusal) Error!void {
+        const m = try c.oauthMetadata(arena, refusal) orelse return error.Refused;
+        try c.revoke(arena, m.revocation_endpoint, s, refusal);
+        c.enter(null);
+    }
+
+    /// Revokes the tokens of `s` (RFC 7009). Either token ends both; the refresh
+    /// token is the one that cannot have expired unnoticed.
+    fn revoke(c: *Client, arena: Allocator, url: []const u8, s: Session, refusal: *Refusal) Error!void {
+        var wiping: WipingAllocator = .{ .child = c.gpa };
+        var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
+        defer scratch.deinit();
+        const body = try oauth.form(scratch.allocator(), &.{}, &.{
+            .{ .name = "token", .value = s.refresh_token orelse s.access_token },
+            .{ .name = "token_type_hint", .value = if (s.refresh_token != null) "refresh_token" else "access_token" },
+            .{ .name = "client_id", .value = s.client_id.? },
+        });
+        _ = try c.oauthExchange(scratch.allocator(), arena, url, .{ .type = http.form.urlencoded_type, .bytes = body }, refusal);
+    }
+
+    const Tokens = struct { access: []const u8, refresh: ?[]const u8 };
+
+    /// The answer lives in `scratch`, which wipes.
+    fn requestTokens(c: *Client, scratch: Allocator, arena: Allocator, url: []const u8, pairs: []const http.form.Pair, refusal: *Refusal) Error!Tokens {
+        const body = try oauth.form(scratch, &.{}, pairs);
+        const value = try c.oauthRequest(scratch, arena, url, .{ .type = http.form.urlencoded_type, .bytes = body }, refusal);
+        if (value != .object) return error.MalformedAnswer;
+        const o = value.object;
+        if (!isBearer(text(o, "token_type") orelse return error.MalformedAnswer)) return error.MalformedAnswer;
+        return .{ .access = text(o, "access_token") orelse return error.MalformedAnswer, .refresh = text(o, "refresh_token") };
+    }
+
+    const Body = struct { type: []const u8, bytes: []const u8 };
+
+    fn oauthRequest(c: *Client, scratch: Allocator, arena: Allocator, url: []const u8, body: ?Body, refusal: *Refusal) Error!Value {
+        const answer = try c.oauthExchange(scratch, arena, url, body, refusal);
+        return matrix_json.parse(scratch, answer, .{ .max_depth = 16 }) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.MalformedAnswer,
+        };
+    }
+
+    /// One request without the session: a GET, or a POST of `body`. No redirect is
+    /// followed: it would carry a code or a token to a place the metadata did not name.
+    fn oauthExchange(c: *Client, scratch: Allocator, arena: Allocator, url: []const u8, body: ?Body, refusal: *Refusal) Error![]u8 {
+        var headers = [2]http.Header{ .{ .name = "Accept", .value = "application/json" }, undefined };
+        if (body) |b| headers[1] = .{ .name = "Content-Type", .value = b.type };
+        var res = try c.http_client.request(if (body == null) .get else .post, url, .{
+            .headers = headers[0..if (body == null) 1 else 2],
+            .body = if (body) |b| b.bytes else null,
+            .follow_redirects = false,
+        });
+        defer res.deinit();
+        const answer = res.readAllAllocTimeout(scratch, max_oauth_answer, c.options.body_timeout_ms) catch |err| switch (err) {
+            error.BodyTooLarge => return error.AnswerTooBig,
+            else => |e| return e,
+        };
+        // 201: a registration.
+        if (res.status == 200 or (res.status == 201 and body != null)) return answer;
+        refusal.* = try .parseOAuth(arena, res.status, res.header("retry-after"), answer);
+        return error.Refused;
+    }
+
+    fn entropy(err: std.Io.RandomSecureError) Error {
+        return switch (err) {
+            error.Canceled => error.Canceled,
+            error.EntropyUnavailable => error.EntropyUnavailable,
+        };
     }
 
     // ── calls ───────────────────────────────────────────────────────────────
@@ -622,22 +890,36 @@ pub const Client = struct {
         if (c.current == null) return error.LoggedOut;
         if (!c.inUse(header)) return true;
         const old = c.current.?;
-        var req = try api.refresh(c.gpa, old.refresh_token orelse return false);
-        defer req.deinit(c.gpa);
+        const refresh_token = old.refresh_token orelse return false;
         var wiping: WipingAllocator = .{ .child = c.gpa };
         var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
         defer scratch.deinit();
-        const o = c.answerObject(scratch.allocator(), arena, &req, refusal) catch |err| {
+        // An OAuth 2.0 endpoint does not say whether the device still exists; the
+        // refusal of the access token did.
+        const soft = old.client_id != null and refusal.soft_logout;
+        // Asked for every time, as matrix-rust-sdk does: an address kept from
+        // the login would end the session when the server moves it. Its refusal
+        // is none of the token.
+        const metadata = if (old.client_id == null) null else try c.oauthMetadata(scratch.allocator(), refusal) orelse return error.Refused;
+        const tokens = (if (metadata) |m| c.requestTokens(scratch.allocator(), arena, m.token_endpoint, &.{
+            .{ .name = "grant_type", .value = "refresh_token" },
+            .{ .name = "refresh_token", .value = refresh_token },
+            .{ .name = "client_id", .value = old.client_id.? },
+        }, refusal) else c.refresh(scratch.allocator(), arena, refresh_token, refusal)) catch |err| {
             // Servers disagree on the code for a dead refresh token. A proxy's
             // error or a server in trouble says nothing about it.
-            if (err == error.Refused and refusal.errcode.len != 0 and refusal.status / 100 == 4 and refusal.status != 429) return false;
+            if (err == error.Refused and refusal.errcode.len != 0 and refusal.status / 100 == 4 and refusal.status != 429) {
+                if (soft) refusal.soft_logout = true;
+                return false;
+            }
             return err;
         };
         const new = c.copySession(.{
             .user_id = old.user_id,
             .device_id = old.device_id,
-            .access_token = text(o, "access_token") orelse return error.MalformedAnswer,
-            .refresh_token = text(o, "refresh_token") orelse old.refresh_token,
+            .access_token = tokens.access,
+            .refresh_token = tokens.refresh orelse old.refresh_token,
+            .client_id = old.client_id,
         }) catch |err| return switch (err) {
             error.InvalidArgument => error.MalformedAnswer,
             error.OutOfMemory => error.OutOfMemory,
@@ -645,6 +927,14 @@ pub const Client = struct {
         c.replace(new);
         if (c.options.on_tokens) |hook| hook.store(hook.ctx, new);
         return true;
+    }
+
+    /// `POST /refresh`, for a session of `login`.
+    fn refresh(c: *Client, scratch: Allocator, arena: Allocator, refresh_token: []const u8, refusal: *Refusal) Error!Tokens {
+        var req = try api.refresh(c.gpa, refresh_token);
+        defer req.deinit(c.gpa);
+        const o = try c.answerObject(scratch, arena, &req, refusal);
+        return .{ .access = text(o, "access_token") orelse return error.MalformedAnswer, .refresh = text(o, "refresh_token") };
     }
 
     /// A soft logout keeps the session, to log in again as the same device.
@@ -753,6 +1043,10 @@ fn sameOrigin(a: http.Url, b: http.Url) bool {
 fn text(o: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const v = o.get(key) orelse return null;
     return if (v == .string) v.string else null;
+}
+
+fn isBearer(token_type: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(token_type, "Bearer");
 }
 
 /// What fits a header line as it is.

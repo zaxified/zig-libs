@@ -72,10 +72,20 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     ReservedParameter,
 };
 
-/// What went wrong, in libpq's words.
+/// What went wrong, in libpq's words, and the provider's own for a program to act on.
 pub const Diagnostic = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
+    /// The status of the last answer; 0 when the last request got none.
+    status: u16 = 0,
+    code_buf: [64]u8 = undefined,
+    code_len: usize = 0,
+
+    /// The provider's `error` (`access_denied`, `expired_token`, RFC 8628 §3.5) after
+    /// `error.AuthorizationFailed`, its first 64 bytes; otherwise empty.
+    pub fn code(d: *const Diagnostic) []const u8 {
+        return d.code_buf[0..d.code_len];
+    }
 
     pub fn message(d: *const Diagnostic) []const u8 {
         return d.buf[0..d.len];
@@ -152,6 +162,11 @@ pub const Options = struct {
     /// `http://` endpoints accepted (libpq's PGOAUTHDEBUG=UNSAFE): tests
     /// and local development only.
     allow_http: bool = false,
+    /// An error body (RFC 6749 §5.2) counts with any 4xx status, not only with the 400 and
+    /// 401 that libpq takes: the Matrix Authentication Service answers
+    /// `authorization_pending` with 403. A 4xx without such a body stays
+    /// `error.UnexpectedStatus`.
+    any_error_status: bool = false,
     /// Waits between polls (`std.Io.sleep`); a canceled wait ends the flow.
     io: std.Io,
 };
@@ -268,7 +283,7 @@ fn run(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic, compt
     if (opts.client_auth == .body) if (opts.client_secret) |secret| try pairs.append(a, .{ .name = "client_secret", .value = secret });
     try addExtra(a, &pairs, opts.device_params, d);
     const authz_res = try exchange(c, a, .post, device_ep, try http.form.encodeAlloc(a, pairs.items), basic, d, "could not obtain device authorization");
-    if (authz_res.status != 200) return tokenError(a, authz_res, opts.client_secret != null, d, "could not obtain device authorization");
+    if (authz_res.status != 200) return tokenError(a, authz_res, opts, d, "could not obtain device authorization");
     const authz = try parseJson(a, authz_res, &.{
         .{ .name = "device_code", .kind = .string, .required = true },
         .{ .name = "user_code", .kind = .string, .required = true },
@@ -322,21 +337,14 @@ fn run(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic, compt
                 .{ .name = "access_token", .kind = .string, .required = true },
                 .{ .name = "token_type", .kind = .string, .required = true },
             }, d, "could not parse access token response");
-        } else if (res.status == 400 or res.status == 401) {
-            const err = try parseJson(pa, res, &.{
-                .{ .name = "error", .kind = .string, .required = true },
-                .{ .name = "error_description", .kind = .string },
-            }, d, "could not parse token error response");
+        } else if (try errorBody(pa, res, opts, d, "could not obtain access token")) |err| {
             const code = err.get("error").?.string;
             slow_down = std.mem.eql(u8, code, "slow_down");
             if (!slow_down and !std.mem.eql(u8, code, "authorization_pending")) {
                 recordError(d, "could not obtain access token", err, res.status, opts.client_secret != null);
                 return error.AuthorizationFailed;
             }
-        } else {
-            d.set("could not obtain access token: unexpected response code {d}", .{res.status});
-            return error.UnexpectedStatus;
-        }
+        } else return error.UnexpectedStatus;
         if (!prompted) {
             opts.prompt.show(opts.prompt.ctx, prompt) catch {
                 d.set("device prompt failed", .{});
@@ -417,6 +425,7 @@ fn exchange(c: *http.Client, a: Allocator, method: http.Method, url: []const u8,
         headers[n] = .{ .name = "Authorization", .value = b };
         n += 1;
     }
+    d.status = 0;
     var res = c.request(method, url, .{ .headers = headers[0..n], .body = body, .follow_redirects = false }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
@@ -426,6 +435,7 @@ fn exchange(c: *http.Client, a: Allocator, method: http.Method, url: []const u8,
         },
     };
     defer res.deinit();
+    d.status = res.status;
     const ct = if (res.header("content-type")) |v| try a.dupe(u8, v) else null;
     const data = res.readAllAlloc(a, max_response) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -442,23 +452,31 @@ fn exchange(c: *http.Client, a: Allocator, method: http.Method, url: []const u8,
     return .{ .status = res.status, .body = data, .content_type = ct };
 }
 
-fn tokenError(a: Allocator, res: Response, used_basic: bool, d: *Diagnostic, ctx: []const u8) Error {
-    if (res.status != 400 and res.status != 401) {
-        d.set("{s}: unexpected response code {d}", .{ ctx, res.status });
-        return error.UnexpectedStatus;
-    }
-    const err = parseJson(a, res, &.{
-        .{ .name = "error", .kind = .string, .required = true },
-        .{ .name = "error_description", .kind = .string },
-    }, d, "could not parse token error response") catch |e| return e;
-    recordError(d, ctx, err, res.status, used_basic);
+fn tokenError(a: Allocator, res: Response, opts: Options, d: *Diagnostic, ctx: []const u8) Error {
+    const err = try errorBody(a, res, opts, d, ctx) orelse return error.UnexpectedStatus;
+    recordError(d, ctx, err, res.status, opts.client_secret != null);
     return error.AuthorizationFailed;
+}
+
+/// The error body of a refusal; null, and said in `d`, when the status is not one that has one.
+fn errorBody(a: Allocator, res: Response, opts: Options, d: *Diagnostic, ctx: []const u8) Error!?Doc {
+    const expected = res.status == 400 or res.status == 401;
+    if (expected or (opts.any_error_status and res.status / 100 == 4)) {
+        if (parseJson(a, res, &.{
+            .{ .name = "error", .kind = .string, .required = true },
+            .{ .name = "error_description", .kind = .string },
+        }, d, "could not parse token error response")) |err| return err else |e| if (expected or e == error.OutOfMemory) return e;
+    }
+    d.set("{s}: unexpected response code {d}", .{ ctx, res.status });
+    return null;
 }
 
 /// libpq's record_token_error: the description (or, for a 401 without one,
 /// what is wrong with the client's credentials), then the code.
 fn recordError(d: *Diagnostic, ctx: []const u8, err: Doc, status: u16, used_basic: bool) void {
     const code = err.get("error").?.string;
+    d.code_len = @min(code.len, d.code_buf.len);
+    @memcpy(d.code_buf[0..d.code_len], code[0..d.code_len]);
     if (err.get("error_description")) |desc| {
         d.set("{s}: {s} ({s})", .{ ctx, desc.string, code });
     } else if (status == 401) {
