@@ -349,6 +349,7 @@ pub const TcpEmitter = struct {
     const NetStep = struct {
         e: *TcpEmitter,
         deadline: std.Io.Timeout,
+        nap_ms: u8 = 0,
 
         /// One bounded write of (a prefix of) `chunk`; returns bytes written
         /// (at least 1).
@@ -371,7 +372,10 @@ pub const TcpEmitter = struct {
             while (true) {
                 const rc = linux.sendto(fd, chunk.ptr, chunk.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
                 switch (linux.errno(rc)) {
-                    .SUCCESS => if (rc != 0 or chunk.len == 0) return rc,
+                    .SUCCESS => if (rc != 0 or chunk.len == 0) {
+                        self.nap_ms = 0;
+                        return rc;
+                    },
                     .AGAIN => {},
                     .INTR => continue,
                     else => return error.WriteFailed,
@@ -380,6 +384,14 @@ pub const TcpEmitter = struct {
             }
         }
 
+        /// Wait until `fd` takes bytes, until the deadline, or a little while
+        /// when the `Io` has no such wait.
+        ///
+        /// That the empty write completed says nothing by itself: only an `Io`
+        /// that polls first (`std.Io.Threaded`) waited for the buffer. One that
+        /// submits the write (io_uring) completes it at once with 0 bytes, and
+        /// the caller's loop would spin past the deadline. So the socket is
+        /// asked, and if it is still full the task sleeps, 1 ms and doubling to 16.
         fn waitWritable(self: *NetStep, io: std.Io, fd: std.Io.net.Socket.Handle) SendError!void {
             const empty = [_][]const u8{""};
             const op: std.Io.Operation = .{ .net_write = .{ .socket_handle = fd, .data = &empty } };
@@ -388,23 +400,21 @@ pub const TcpEmitter = struct {
             batch.addAt(0, op);
             const waited = batch.awaitConcurrent(io, self.deadline);
             batch.cancel(io);
-            if (batch.next()) |done| {
-                _ = done.result.net_write catch return error.WriteFailed;
-                return;
-            }
             waited catch |err| switch (err) {
-                error.Timeout => return error.Timeout,
                 error.Canceled => return error.Canceled,
-                // The Io cannot run the wait concurrently (not the case for
-                // std.Io.Threaded on Linux, which polls): wait untimed
-                // rather than fail every send. Documented gap: no deadline.
-                error.ConcurrencyUnavailable => {
-                    var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
-                    _ = linux.poll(&pfd, 1, -1);
-                    return;
-                },
+                error.Timeout, error.ConcurrencyUnavailable => {},
             };
-            return error.WriteFailed;
+            // An error on the socket reads as ready too: `sendto` reports it.
+            var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.OUT, .revents = 0 }};
+            const rc = linux.poll(&pfd, 1, 0);
+            if (linux.errno(rc) == .SUCCESS and rc != 0) return;
+            self.nap_ms = @min(@max(self.nap_ms * 2, 1), 16);
+            var nap: std.Io.Duration = .fromMilliseconds(self.nap_ms);
+            if (self.deadline.toDurationFromNow(io)) |left| {
+                if (left.raw.nanoseconds <= 0) return error.Timeout;
+                nap.nanoseconds = @min(nap.nanoseconds, left.raw.nanoseconds);
+            }
+            try io.sleep(nap, .awake);
         }
     };
 };

@@ -593,6 +593,88 @@ test "mutation 2026-11-27: a Timeout with nothing written keeps the connection u
     try testing.expect(!e.conn.?.broken);
 }
 
+/// `std.Io.Threaded` whose batch wait behaves as another `Io`'s may.
+const OtherWait = struct {
+    threaded: *std.Io.Threaded,
+    vtable: std.Io.VTable,
+    mode: enum { completes_at_once, unavailable },
+    waits: usize = 0,
+
+    fn wait(ud: ?*anyopaque, batch: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+        const t: *std.Io.Threaded = @ptrCast(@alignCast(ud.?));
+        current.?.waits += 1;
+        // io_uring's way: the empty write is submitted, not polled for.
+        return switch (current.?.mode) {
+            .completes_at_once => t.io().vtable.batchAwaitAsync(ud, batch),
+            .unavailable => error.ConcurrencyUnavailable,
+        };
+    }
+
+    threadlocal var current: ?*OtherWait = null;
+
+    fn io(o: *OtherWait) std.Io {
+        const real = o.threaded.io();
+        o.vtable = real.vtable.*;
+        o.vtable.batchAwaitConcurrent = wait;
+        current = o;
+        return .{ .userdata = real.userdata, .vtable = &o.vtable };
+    }
+};
+
+test "TcpEmitter.send: the deadline holds on an Io whose empty write does not wait for the buffer, and on one without a concurrent wait" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    for ([_]@FieldType(OtherWait, "mode"){ .completes_at_once, .unavailable }) |mode| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var pb: [128]u8 = undefined;
+        const path = try sockPath(&tmp, &pb, "s");
+        const l = try listenUnix(path, 8);
+        defer _ = linux.close(l);
+        var other: OtherWait = .{ .threaded = &threaded, .vtable = undefined, .mode = mode };
+        var e = try transport.TcpEmitter.connectUnix(other.io(), path, 1000);
+        defer e.close();
+        e.send_timeout_ms = 60;
+        const big: [4096]u8 = @splat('x');
+        const t0 = std.Io.Timestamp.now(threaded.io(), .awake);
+        var n: usize = 0;
+        const failure = while (n < 100_000) : (n += 1) {
+            e.sendRaw(&big) catch |err| break err;
+        } else return error.NeverFull;
+        try testing.expectEqual(error.Timeout, failure);
+        const ms = t0.durationTo(std.Io.Timestamp.now(threaded.io(), .awake)).toMilliseconds();
+        try testing.expect(ms >= 60);
+        // A handful of naps (1, 2, 4, 8, 16, 16, ...), not a spin.
+        try testing.expect(other.waits > 2 and other.waits < 40);
+
+        // A reader that comes back within the deadline lets the send through.
+        var e2 = try transport.TcpEmitter.connectUnix(other.io(), path, 1000);
+        defer e2.close();
+        e2.send_timeout_ms = 0;
+        while (true) e2.sendRaw("") catch break;
+        e2.send_timeout_ms = 5000;
+        const c1 = acceptWithin(l, 2000) orelse return error.NoConnection;
+        defer _ = linux.close(c1);
+        const c2 = acceptWithin(l, 2000) orelse return error.NoConnection;
+        defer _ = linux.close(c2);
+        const reader = try std.Thread.spawn(.{}, readLater, .{c2});
+        defer reader.join();
+        try testing.expect(!e2.broken);
+        try e2.sendRaw("late");
+    }
+}
+
+/// After 30 ms, empty what is waiting on `fd`.
+fn readLater(fd: linux.fd_t) void {
+    const ts: linux.timespec = .{ .sec = 0, .nsec = 30 * std.time.ns_per_ms };
+    _ = linux.nanosleep(&ts, null);
+    var buf: [65536]u8 = undefined;
+    while (true) {
+        const rc = linux.recvfrom(fd, &buf, buf.len, linux.MSG.DONTWAIT, null, null);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+    }
+}
+
 test "mutation 2026-11-27: a restarted peer is followed without leaking the dead connection's descriptor" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
