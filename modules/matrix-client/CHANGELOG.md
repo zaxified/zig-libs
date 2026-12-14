@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** the OAuth 2.0 logins against a real server moved from the test suite to
+  `tools/interop.zig` (`zig build interop-matrix-client`), because they run a foreign program, the browser of the test.
 - **2026-12-14** — **New:** `rooms.Room.inviter`, who invited the user, also after a restart. An application needs it to
   take the room keys an inviter shares (`matrix-crypto`, `expectKeyBundle`). Snapshots are version 2 now;
   those of version 1 are still read, without the inviter.

@@ -1039,6 +1039,7 @@ pub const Machine = struct {
     /// `prepareRoom` afterwards, because `user` can read the room from now on; if
     /// `prepareRoom` does not find them among the members then, it makes a new key.
     /// `queued` with no `devices` means that nobody gets the keys; `left_out` says why.
+    // secret-api-ok: the result is a state, a count and names of devices; the file key goes into encrypted messages only.
     pub fn shareKeyBundle(m: *Machine, arena: Allocator, io: std.Io, room: []const u8, user: []const u8, url: []const u8, file: *const attachment.File, options: ShareKeyBundleOptions) ShareKeyBundleError!SharedKeyBundle {
         return burn.run(burn.machine_burn, ShareKeyBundleError!SharedKeyBundle, shareKeyBundleBody, .{ m, arena, io, room, user, url, file, options });
     }

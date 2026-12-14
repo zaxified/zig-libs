@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs src/homeserver_interop.zig and src/oauth_interop.zig against a fresh tuwunel on this machine.
+# Runs src/homeserver_interop.zig and tools/interop.zig against a fresh tuwunel on this machine.
 #
 #   modules/matrix-client/tools/tuwunel.sh <tuwunel binary> [zig build options]
 #
@@ -75,6 +75,6 @@ done
 
 # A cache of its own: the build system does not know that the result depends on
 # the server, and would give a passed run of the suite instead of running it.
-MATRIX_CLIENT_HOMESERVER=$url MATRIX_CLIENT_OAUTH=$url MATRIX_CLIENT_OAUTH_TTL=15 MATRIX_CLIENT_BROWSER=$PWD/modules/matrix-client/tools/browser.py \
-    zig build test-matrix-client --cache-dir "$PWD/$dir/cache" --summary all "$@" 2>&1 | tee "$dir/out"
+MATRIX_CLIENT_HOMESERVER=$url zig build test-matrix-client --cache-dir "$PWD/$dir/cache" --summary all "$@" 2>&1 | tee "$dir/out"
 grep -q 'tests passed' "$dir/out"
+zig build interop-matrix-client "$@" -- "$url" 15 "$PWD/modules/matrix-client/tools/browser.py"

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs src/oauth_interop.zig against Synapse with the Matrix Authentication
+# Runs tools/interop.zig against Synapse with the Matrix Authentication
 # Service (MAS), the OAuth 2.0 server of matrix.org, on this machine.
 #
 #   modules/matrix-client/tools/mas.sh <unpacked MAS release> [zig build options]
@@ -137,7 +137,4 @@ if [ -n "${MATRIX_CLIENT_STEPS:-}" ]; then
     . "$MATRIX_CLIENT_STEPS"
     exit
 fi
-# A cache of its own: see tuwunel.sh.
-MATRIX_CLIENT_OAUTH=$url MATRIX_CLIENT_OAUTH_TTL=60 MATRIX_CLIENT_BROWSER=$PWD/modules/matrix-client/tools/browser.py \
-    zig build test-matrix-client --cache-dir "$dir/cache" --summary all "$@" 2>&1 | tee "$dir/out"
-grep -q 'tests passed' "$dir/out"
+zig build interop-matrix-client "$@" -- "$url" 60 "$PWD/modules/matrix-client/tools/browser.py"
