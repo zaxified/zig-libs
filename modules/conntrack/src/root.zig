@@ -413,6 +413,31 @@ pub const Socket = struct {
         return self.awaitAck(seq);
     }
 
+    /// Update an existing expectation in place (`IPCTNL_MSG_EXP_NEW` without
+    /// `NLM_F_EXCL` and `NLM_F_CREATE`): found by `spec.tuple`, `error.NotFound`
+    /// when there is none. Master, tuple and mask are required as for
+    /// `createExpect`. Re-arming `spec.timeout` is what it is for.
+    pub fn updateExpect(self: *Socket, family: Family, spec: ExpectSpec) WriteError!void {
+        const seq = self.nextSeq();
+        const req = try ext.buildExpectUpdate(self.nl.gpa, seq, family, spec);
+        defer self.nl.gpa.free(req);
+        try self.send(req);
+        return self.awaitAck(seq);
+    }
+
+    /// Delete every expectation whose master has the helper `name`
+    /// (`IPCTNL_MSG_EXP_DELETE` with only `CTA_EXPECT_HELP_NAME`).
+    /// Succeeds when none has (measured; unlike `deleteExpect`, which is
+    /// `error.NotFound` for a tuple that matches nothing). `name` is 1 to 15
+    /// bytes; an empty one is refused instead of becoming `flushExpect`.
+    pub fn deleteExpectsByHelper(self: *Socket, family: Family, name: []const u8) WriteError!void {
+        const seq = self.nextSeq();
+        const req = try ext.buildExpectDeleteByHelper(self.nl.gpa, seq, family, name);
+        defer self.nl.gpa.free(req);
+        try self.send(req);
+        return self.awaitAck(seq);
+    }
+
     /// Delete one expectation by tuple (`conntrack -D expect`);
     /// `key.id` makes it a compare-and-delete. `error.NotFound` when there
     /// is none (or the id does not match).
@@ -2434,6 +2459,45 @@ test "live: expectation create, delete and flush against the kernel (needs a net
         const req = try ext.buildExpectNew(testing.allocator, seq, .ipv4, named);
         defer testing.allocator.free(req);
         const name_attr = req.len - 12; // the helper is the last attribute: 4 + "zzlive0\x00"
+        try testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, req[name_attr..][0..2], builtin.cpu.arch.endian()));
+        std.mem.writeInt(u16, req[name_attr..][0..2], 11, builtin.cpu.arch.endian());
+        try sock.send(req);
+        try testing.expectError(error.InvalidRequest, sock.awaitAck(seq));
+    }
+
+    // Update: without CREATE the kernel looks the expectation up, so an absent
+    // one is ENOENT — after the master, tuple and mask parsed.
+    try testing.expectError(error.NotFound, sock.updateExpect(.ipv4, spec));
+    {
+        var timed = spec;
+        timed.timeout = 5;
+        try testing.expectError(error.NotFound, sock.updateExpect(.ipv4, timed));
+    }
+    // Delete by helper name: no expectation of that helper (nor a helper by
+    // that name) is not an error (measured; a delete by tuple is ENOENT).
+    try sock.deleteExpectsByHelper(.ipv4, "zzlive0");
+    try sock.deleteExpectsByHelper(.unspec, "0123456789abcde");
+    // `CTA_HELP` on insert: a name no module serves is refused by the kernel.
+    {
+        const hm: Tuple = .{
+            .src = .{ .v4 = .{ 198, 51, 100, 30 } },
+            .dst = .{ .v4 = .{ 203, 0, 113, 30 } },
+            .proto = IPPROTO.TCP,
+            .src_port = 59423,
+            .dst_port = 21,
+        };
+        const hs: NewSpec = .{ .orig = hm, .reply = hm.invert(), .timeout = 120, .helper = "zzlive0" };
+        try testing.expectError(error.NotSupported, sock.insert(.ipv4, hs));
+        // The NUL is load-bearing here too: counted out of the name attribute
+        // (the last 12 bytes: 4 header + "zzlive0\x00"), the same frame is
+        // EINVAL from the attribute policy, so the NotSupported above is the
+        // kernel having read the name.
+        const seq = sock.nextSeq();
+        const req = try wire.buildNewRequest(testing.allocator, seq, .ipv4, codec.NLM_F_REQUEST | codec.NLM_F_ACK |
+            codec.NLM_F_EXCL | codec.NLM_F_CREATE, hs);
+        defer testing.allocator.free(req);
+        const name_attr = req.len - 12;
+        try testing.expectEqual(@as(u16, 16), std.mem.readInt(u16, req[name_attr - 4 ..][0..2], builtin.cpu.arch.endian())); // the CTA_HELP nest
         try testing.expectEqual(@as(u16, 12), std.mem.readInt(u16, req[name_attr..][0..2], builtin.cpu.arch.endian()));
         std.mem.writeInt(u16, req[name_attr..][0..2], 11, builtin.cpu.arch.endian());
         try sock.send(req);

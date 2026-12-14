@@ -91,8 +91,9 @@ while (true) {
 - `Socket.nextExpectEvents()` — `nextEvents` for `Group.CONNTRACK_EXP_*` (`ExpectEventIterator`).
 - `Socket.statsCpu()` / `.statsGlobal()` / `.statsExpect()` — `conntrack -S`, `-C`, `-S expect`.
 - `Socket.dumpExpect(family) DumpError![]Expect` — the expectation table (`conntrack -L expect`).
-- `Socket.createExpect(family, ExpectSpec)` / `.deleteExpect(family, ExpectKey)` /
-  `.flushExpect(family)` — `conntrack -I/-D/-F expect`. Creating needs a master flow that has a
+- `Socket.createExpect(family, ExpectSpec)` / `.updateExpect(family, ExpectSpec)` /
+  `.deleteExpect(family, ExpectKey)` / `.deleteExpectsByHelper(family, name)` /
+  `.flushExpect(family)` — `conntrack -I/-D/-F expect`; `NewSpec.helper` attaches a helper to an inserted flow. Creating needs a master flow that has a
   helper, so on a host without a loaded helper module (`nf_conntrack_ftp`, …) it answers
   `error.NotSupported`; the builders refuse a tuple of the wrong family or without the fields its
   protocol needs before the kernel sees it. Delete and flush are separate names, as for flows.
