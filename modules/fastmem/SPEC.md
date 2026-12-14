@@ -194,10 +194,14 @@ Why P2 and not P1: the 64 KiB aligned rows sit at 1.00–1.01× musl. At 64 KiB 
   16 KiB and costs its startup below that (1 KiB: 15.6 against 9.3 ns, probe).
   The threshold is one machine's L1d; a CPU with a different cache would move it,
   and there is no per-CPU dispatch to follow it.
-- Non-temporal stores for huge buffers: no caller clears more than a few hundred
-  KiB at a time. The same for copies: glibc switches to non-temporal stores
-  somewhere between 2 and 4 MiB on this host and is 1.4–1.6× faster than `copy`
-  at 4 MiB (probe); no caller copies that much at once.
+- Non-temporal stores for huge buffers: musl, the reference, has none; glibc
+  switches to them somewhere between 2 and 4 MiB on this host and is 1.4–1.6×
+  faster than `copy` at 4 MiB into memory that is already mapped (probe). Into
+  freshly mapped pages they lose 15–30 % (measured 2026-12-10 on the `arrow`
+  reader: the kernel zeroes the page into the cache first, and the store then has
+  to push those lines out), and a `memcpy` behind a symbol cannot tell the two
+  apart without a system call. The caller can: `arrow/src/stream.zig` asks
+  `mincore` and streams only into resident pages.
 - `rep movsq` for `copy`: 3–8 % faster at 1 MiB but 5–10 % slower at 64 KiB
   unaligned (probe).
 - `memmove`, `bcmp`: see *What this module is, and what it is not*.
