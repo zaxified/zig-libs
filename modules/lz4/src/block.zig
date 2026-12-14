@@ -462,10 +462,12 @@ pub fn decompressWith(src: []const u8, dst: []u8, opts: DecodeOptions) StrictErr
     return n;
 }
 
-/// Rules 2 and 3 over a block `decodeInto` accepted: walk the sequences, keep
+/// Rules 2 and 3 over a block `decodeInto` accepted (they depend on the block's
+/// bytes alone, never on the window it was decoded against; the frame decoders
+/// call this for `strict`): walk the sequences, keep
 /// the last match's length and the final sequence's literal count. The last
 /// match starts `last_match + last_literals` bytes before the block's end.
-fn endRulesHold(src: []const u8) bool {
+pub fn endRulesHold(src: []const u8) bool {
     var ip: usize = 0;
     var last_match: usize = 0; // 0: no match seen (a match is at least 4)
     while (true) {

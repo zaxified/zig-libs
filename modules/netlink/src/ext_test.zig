@@ -1155,3 +1155,305 @@ test "parse: NHA_RES_GROUP reads the unbalanced time; a nine-byte u64 is ignored
     const nh2 = (try e.parseNexthop(wide[0..36])).?;
     try testing.expectEqual(@as(u64, 0), nh2.res.?.unbalanced_time);
 }
+
+// ── nexthop bucket filters, NHA_OP_FLAGS, nexthop/bucket notifications ──────
+//
+// Request bytes: iproute2 6.19.0 on kernel 7.0, read off an `nlmon` device
+// while `ip nexthop bucket show …` / `ip nexthop show id 30` ran in a network
+// namespace (`unshare -rn`); only `nlmsg_seq` is normalised to 1. The device
+// indexes d0 = 11 and br0 = 12 are those of the capture.
+const gold_bkt_dump_all = "18000000760001030100000000000000" ++ "0000000000000000";
+const gold_bkt_dump_id = "20000000760001030100000000000000" ++ "0000000000000000" ++ "080001001e000000";
+const gold_bkt_dump_nhid = "24000000760001030100000000000000" ++ "0000000000000000" ++ "0c000d80" ++ "0800030001000000";
+const gold_bkt_dump_dev_id = "28000000760001030100000000000000" ++ "0000000000000000" ++ "080005000b000000" ++ "080001001e000000";
+const gold_bkt_dump_master = "20000000760001030100000000000000" ++ "0000000000000000" ++ "08000a000c000000";
+const gold_bkt_dump_all4 = "3c000000760001030100000000000000" ++ "0000000000000000" ++ "080005000b000000" ++ "08000a000c000000" ++ "080001001e000000" ++ "0c000d80" ++ "0800030001000000";
+const gold_nh_get_flags0 = "280000006a0001000100000000000000" ++ "0000000000000000" ++ "080001001e000000" ++ "08000e0000000000";
+const gold_nh_get_flags1 = "280000006a0001000100000000000000" ++ "0000000000000000" ++ "080001001e000000" ++ "08000e0001000000";
+// Notifications the kernel sent to RTNLGRP_NEXTHOP while `ip nexthop replace
+// id 30 group 1,7/2,1 type resilient` ran, and when group 30 was deleted.
+const gold_nh_notify_new = "6c000000680005056156206b89020a00" ++ "0000000000000000" ++ "080001001e000000" ++ "0600030001000000" ++
+    "140002000100000006000000020000000000000028000c80" ++ "0600010008000000" ++ "08000200" ++ "10270000" ++ "08000300" ++ "30750000" ++
+    "0c000400" ++ "0000000000000000" ++ "08000e0000000080";
+const gold_nh_notify_del = "20000000690005003056206b00000000" ++ "0000000000000000" ++ "080001001e000000";
+
+fn expectBytes(comptime hex: []const u8, got: []const u8) !void {
+    const want = fromHex(hex);
+    try testing.expectEqualSlices(u8, &want, got);
+}
+
+test "build: bucket dump filters == `ip nexthop bucket show …` (iproute2 6.19.0)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const cases = [_]struct { f: e.NexthopBucketFilter, hex: []const u8 }{
+        .{ .f = .{}, .hex = gold_bkt_dump_all },
+        .{ .f = .{ .group_id = 30 }, .hex = gold_bkt_dump_id },
+        .{ .f = .{ .nh_id = 1 }, .hex = gold_bkt_dump_nhid },
+        .{ .f = .{ .oif = 11, .group_id = 30 }, .hex = gold_bkt_dump_dev_id },
+        .{ .f = .{ .master = 12 }, .hex = gold_bkt_dump_master },
+        .{ .f = .{ .group_id = 30, .nh_id = 1, .oif = 11, .master = 12 }, .hex = gold_bkt_dump_all4 },
+    };
+    inline for (cases) |c| {
+        const got = try e.buildNexthopBucketDump(gpa, 1, c.f);
+        defer gpa.free(got);
+        try expectBytes(c.hex, got);
+    }
+    // 0 means "no filter" to the kernel and is refused here, per field.
+    for ([_]e.NexthopBucketFilter{ .{ .group_id = 0 }, .{ .nh_id = 0 }, .{ .oif = 0 }, .{ .master = 0 } }) |f|
+        try testing.expectError(error.InvalidNexthop, e.buildNexthopBucketDump(gpa, 1, f));
+}
+
+test "build: RTM_GETNEXTHOP with NHA_OP_FLAGS == `ip [-s] nexthop show id 30` (iproute2 6.19.0)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const a = try e.buildNexthopGet(gpa, 1, 30, 0);
+    defer gpa.free(a);
+    try expectBytes(gold_nh_get_flags0, a);
+    const b = try e.buildNexthopGet(gpa, 1, 30, e.NHA_OP_FLAG.DUMP_STATS);
+    defer gpa.free(b);
+    try expectBytes(gold_nh_get_flags1, b);
+    try testing.expectError(error.InvalidNexthop, e.buildNexthopGet(gpa, 1, 0, 0));
+    // The numbers are the UAPI's (linux/nexthop.h): NHA_OP_FLAGS = 14, bits 0, 1 and 31.
+    try testing.expectEqual(@as(u16, 14), NHA.OP_FLAGS);
+    try testing.expectEqual(@as(u32, 1), e.NHA_OP_FLAG.DUMP_STATS);
+    try testing.expectEqual(@as(u32, 2), e.NHA_OP_FLAG.DUMP_HW_STATS);
+    try testing.expectEqual(@as(u32, 0x8000_0000), e.NHA_OP_FLAG.RESP_GRP_RESVD_0);
+    try testing.expectEqual(@as(u16, 117), e.RTM_DELNEXTHOPBUCKET);
+}
+
+test "events: nexthop and bucket notifications decode" {
+    if (native_endian != .little) return error.SkipZigTest;
+    // One datagram: the kernel's group notification, its delete, a bucket
+    // message (the kernel's reply bytes of `bucket get`, type 116) and the
+    // same bytes with type 117 (RTM_DELNEXTHOPBUCKET; the kernel did not
+    // send one in our runs, so this message is constructed).
+    const bucket = fromHex(gold_bucket_reply);
+    var del_bucket = bucket;
+    std.mem.writeInt(u16, del_bucket[4..6], e.RTM_DELNEXTHOPBUCKET, native_endian);
+    const dgram = fromHex(gold_nh_notify_new) ++ fromHex(gold_nh_notify_del) ++ bucket ++ del_bucket;
+    var it = root.EventIterator.init(&dgram);
+    const ev1 = (try it.next()).?;
+    const n = ev1.nexthop_new;
+    try testing.expectEqual(@as(u32, 30), n.id);
+    try testing.expectEqual(@as(u16, 1), n.group_type);
+    try testing.expectEqual(@as(u16, 2), n.group_count);
+    try testing.expectEqual(@as(u16, 7), n.group[0].weight);
+    try testing.expectEqual(@as(u16, 1), n.group[1].weight);
+    try testing.expectEqual(@as(u16, 8), n.res.?.buckets);
+    try testing.expectEqual(@as(u32, 10000), n.res.?.idle_timer);
+    try testing.expectEqual(@as(u32, 30000), n.res.?.unbalanced_timer);
+    const ev2 = (try it.next()).?;
+    try testing.expectEqual(@as(u32, 30), ev2.nexthop_del.id);
+    const ev3 = (try it.next()).?;
+    try testing.expectEqual(@as(u32, 10), ev3.nexthop_bucket_new.group_id);
+    try testing.expectEqual(@as(u16, 2), ev3.nexthop_bucket_new.index);
+    try testing.expectEqual(@as(u32, 1), ev3.nexthop_bucket_new.nh_id);
+    try testing.expectEqual(@as(u64, 30), ev3.nexthop_bucket_new.idle_time);
+    const ev4 = (try it.next()).?;
+    try testing.expectEqual(@as(u32, 10), ev4.nexthop_bucket_del.group_id);
+    try testing.expectEqual(@as(u16, 2), ev4.nexthop_bucket_del.index);
+    try testing.expect((try it.next()) == null);
+    // A bucket message without NHA_ID is no event; a cut one is an error or a value.
+    var cut: usize = 16;
+    while (cut < bucket.len) : (cut += 1) {
+        var it2 = root.EventIterator.init(bucket[0..cut]);
+        _ = it2.next() catch {};
+    }
+    try testing.expectEqual(@as(u32, 32), root.RTNLGRP.NEXTHOP);
+}
+
+// ── tunnel extras: FOU/GUE encapsulation, external, erspan ──────────────────
+//
+// `gold_*` below are the `IFLA_INFO_DATA` of the `RTM_NEWLINK` that iproute2
+// 6.19.0 put on the wire (read off an `nlmon` device while `ip link add …`
+// ran in `unshare -rn`; the command is in each test). `ip` sends every
+// default, so for the ordinary cases the proof is that each attribute we send
+// is, byte for byte, one `ip` sends; the `external` payloads are one flag
+// attribute and compare for equality. The fou-encap requests were captured
+// although the kernel refused them there (no `fou` module).
+const gold_gre_fou_auto = "\x08\x00\x04\x00\x00\x00\x00\x00\x08\x00\x05\x00\x00\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00\x00\x00\x00\x00\x08\x00\x06\x00\x0a\x00\x00\x01\x08\x00\x07\x00\x0a\x00\x00\x02\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x09\x00\x00\x00\x00\x00\x05\x00\x08\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0e\x00\x01\x00\x00\x00\x06\x00\x0f\x00\x00\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x15\xb3\x00\x00";
+const gold_gre_gue_csum = "\x08\x00\x04\x00\x00\x00\x00\x00\x08\x00\x05\x00\x00\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00\x00\x00\x00\x00\x08\x00\x06\x00\x0a\x00\x00\x01\x08\x00\x07\x00\x0a\x00\x00\x03\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x09\x00\x00\x00\x00\x00\x05\x00\x08\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0e\x00\x02\x00\x00\x00\x06\x00\x0f\x00\x01\x00\x00\x00\x06\x00\x10\x00\x04\xd2\x00\x00\x06\x00\x11\x00\x15\xb3\x00\x00";
+const gold_gre_gue_remcsum = "\x08\x00\x04\x00\x00\x00\x00\x00\x08\x00\x05\x00\x00\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00\x00\x00\x00\x00\x08\x00\x06\x00\x0a\x00\x00\x01\x08\x00\x07\x00\x0a\x00\x00\x03\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x09\x00\x00\x00\x00\x00\x05\x00\x08\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0e\x00\x02\x00\x00\x00\x06\x00\x0f\x00\x04\x00\x00\x00\x06\x00\x10\x00\x04\xd2\x00\x00\x06\x00\x11\x00\x15\xb3\x00\x00";
+const gold_gre_none = "\x08\x00\x04\x00\x00\x00\x00\x00\x08\x00\x05\x00\x00\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00\x00\x00\x00\x00\x08\x00\x06\x00\x0a\x00\x00\x01\x08\x00\x07\x00\x0a\x00\x00\x02\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x09\x00\x00\x00\x00\x00\x05\x00\x08\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0e\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x00\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00";
+const gold_gre_external = "\x04\x00\x12\x00";
+const gold_gretap_external = "\x04\x00\x12\x00";
+const gold_ipip_fou_auto = "\x05\x00\x09\x00\x00\x00\x00\x00\x08\x00\x02\x00\x0a\x00\x00\x01\x08\x00\x03\x00\x0a\x00\x00\x05\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x05\x00\x00\x00\x00\x00\x05\x00\x04\x00\x00\x00\x00\x00\x08\x00\x01\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x01\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00\x06\x00\x12\x00\x15\xb3\x00\x00";
+const gold_ipip_external = "\x05\x00\x09\x00\x00\x00\x00\x00\x04\x00\x13\x00";
+const gold_sit_gue = "\x05\x00\x09\x00\x00\x00\x00\x00\x08\x00\x02\x00\x0a\x00\x00\x01\x08\x00\x03\x00\x0a\x00\x00\x06\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x05\x00\x00\x00\x00\x00\x05\x00\x04\x00\x00\x00\x00\x00\x08\x00\x01\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x02\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x63\x00\x00\x06\x00\x12\x00\x15\xb3\x00\x00\x06\x00\x08\x00\x00\x00\x00\x00";
+const gold_sit_external = "\x05\x00\x09\x00\x00\x00\x00\x00\x04\x00\x13\x00";
+const gold_ip6tnl_fou = "\x05\x00\x09\x00\x00\x00\x00\x00\x14\x00\x02\x00\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x14\x00\x03\x00\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x05\x00\x04\x00\x40\x00\x00\x00\x05\x00\x06\x00\x04\x00\x00\x00\x08\x00\x07\x00\x00\x00\x00\x00\x08\x00\x08\x00\x00\x00\x00\x00\x08\x00\x01\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x01\x00\x00\x00\x06\x00\x10\x00\x02\x00\x00\x00\x06\x00\x11\x00\x00\x64\x00\x00\x06\x00\x12\x00\x15\xb3\x00\x00";
+const gold_ip6tnl_external = "\x05\x00\x09\x00\x00\x00\x00\x00\x04\x00\x13\x00";
+const gold_ip6gre_external = "\x04\x00\x12\x00";
+const gold_erspan_v1 = "\x08\x00\x04\x00\x00\x00\x00\x01\x08\x00\x05\x00\x00\x00\x00\x01\x06\x00\x02\x00\x30\x00\x00\x00\x06\x00\x03\x00\x30\x00\x00\x00\x08\x00\x06\x00\x0a\x00\x00\x01\x08\x00\x07\x00\x0a\x00\x00\x07\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x09\x00\x00\x00\x00\x00\x05\x00\x08\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x05\x00\x16\x00\x01\x00\x00\x00\x08\x00\x15\x00\x7b\x00\x00\x00\x06\x00\x0e\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x00\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00";
+const gold_erspan_v2 = "\x08\x00\x04\x00\x00\x00\x00\x01\x08\x00\x05\x00\x00\x00\x00\x01\x06\x00\x02\x00\x30\x00\x00\x00\x06\x00\x03\x00\x30\x00\x00\x00\x08\x00\x06\x00\x0a\x00\x00\x01\x08\x00\x07\x00\x0a\x00\x00\x08\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x09\x00\x00\x00\x00\x00\x05\x00\x08\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x05\x00\x16\x00\x02\x00\x00\x00\x05\x00\x17\x00\x01\x00\x00\x00\x06\x00\x18\x00\x07\x00\x00\x00\x06\x00\x0e\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x00\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00";
+const gold_erspan_v0 = "\x08\x00\x04\x00\x00\x00\x00\x01\x08\x00\x05\x00\x00\x00\x00\x01\x06\x00\x02\x00\x30\x00\x00\x00\x06\x00\x03\x00\x30\x00\x00\x00\x08\x00\x06\x00\x0a\x00\x00\x01\x08\x00\x07\x00\x0a\x00\x00\x09\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x09\x00\x00\x00\x00\x00\x05\x00\x08\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x05\x00\x16\x00\x00\x00\x00\x00\x06\x00\x0e\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x00\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00";
+const gold_erspan_external = "\x04\x00\x12\x00";
+const gold_ip6erspan_v2 = "\x08\x00\x04\x00\x00\x00\x00\x01\x08\x00\x05\x00\x00\x00\x00\x01\x06\x00\x02\x00\x30\x00\x00\x00\x06\x00\x03\x00\x30\x00\x00\x00\x14\x00\x06\x00\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x14\x00\x07\x00\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x05\x00\x08\x00\x40\x00\x00\x00\x05\x00\x0b\x00\x04\x00\x00\x00\x08\x00\x0c\x00\x00\x00\x00\x00\x08\x00\x0d\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x05\x00\x16\x00\x02\x00\x00\x00\x05\x00\x17\x00\x00\x00\x00\x00\x06\x00\x18\x00\x1f\x00\x00\x00\x06\x00\x0e\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x02\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00";
+const gold_ip6erspan_v1 = "\x08\x00\x04\x00\x00\x00\x00\x01\x08\x00\x05\x00\x00\x00\x00\x01\x06\x00\x02\x00\x30\x00\x00\x00\x06\x00\x03\x00\x30\x00\x00\x00\x14\x00\x06\x00\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x14\x00\x07\x00\xfd\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x04\x05\x00\x08\x00\x40\x00\x00\x00\x05\x00\x0b\x00\x04\x00\x00\x00\x08\x00\x0c\x00\x00\x00\x00\x00\x08\x00\x0d\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x05\x00\x16\x00\x01\x00\x00\x00\x08\x00\x15\x00\x34\x12\x00\x00\x06\x00\x0e\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x02\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00";
+const gold_ip6erspan_external = "\x04\x00\x12\x00";
+const gold_ipip_change = "\x05\x00\x09\x00\x00\x00\x00\x00\x08\x00\x02\x00\x0a\x00\x00\x01\x08\x00\x03\x00\x0a\x00\x00\x02\x05\x00\x0a\x00\x01\x00\x00\x00\x05\x00\x05\x00\x00\x00\x00\x00\x05\x00\x04\x00\x09\x00\x00\x00\x08\x00\x01\x00\x00\x00\x00\x00\x08\x00\x14\x00\x00\x00\x00\x00\x06\x00\x0f\x00\x01\x00\x00\x00\x06\x00\x10\x00\x00\x00\x00\x00\x06\x00\x11\x00\x00\x00\x00\x00\x06\x00\x12\x00\x00\x00\x00\x00";
+
+test "kinds: gre, ipip, sit, ip6tnl encapsulation and external send bytes iproute2 sends" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    const a1 = [4]u8{ 10, 0, 0, 1 };
+    const a2 = [4]u8{ 10, 0, 0, 2 };
+    const a3 = [4]u8{ 10, 0, 0, 3 };
+    const a5 = [4]u8{ 10, 0, 0, 5 };
+    const a6 = [4]u8{ 10, 0, 0, 6 };
+    const f1 = [16]u8{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    const f2 = [16]u8{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2 };
+
+    // ip link add g1 type gre local 10.0.0.1 remote 10.0.0.2 encap fou encap-sport auto encap-dport 5555
+    try e.encodeGre(gpa, &list, .{ .local = &a1, .remote = &a2, .encap = .{ .kind = .fou, .dport = 5555 } }, null);
+    try expectSubset(try dataOf(list.items), gold_gre_fou_auto);
+    // … type gre … encap gue encap-sport 1234 encap-dport 5555 encap-csum
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .local = &a1, .remote = &a3, .encap = .{ .kind = .gue, .sport = 1234, .dport = 5555, .csum = true } }, null);
+    try expectSubset(try dataOf(list.items), gold_gre_gue_csum);
+    // … encap-remcsum
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .local = &a1, .remote = &a3, .encap = .{ .kind = .gue, .sport = 1234, .dport = 5555, .remcsum = true } }, null);
+    try expectSubset(try dataOf(list.items), gold_gre_gue_remcsum);
+    // … encap none
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .local = &a1, .remote = &a2, .encap = .{ .kind = .none } }, null);
+    try expectSubset(try dataOf(list.items), gold_gre_none);
+    // ip link add g4 type gre external (and gretap: the same payload)
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .collect_metadata = true }, null);
+    try testing.expectEqualSlices(u8, gold_gre_external, try dataOf(list.items));
+    try testing.expectEqualSlices(u8, gold_gretap_external, try dataOf(list.items));
+    // ip link add i1 type ipip local 10.0.0.1 remote 10.0.0.5 encap fou encap-sport auto encap-dport 5555
+    list.clearRetainingCapacity();
+    try e.encodeIptun(gpa, &list, .{ .local = &a1, .remote = &a5, .encap = .{ .kind = .fou, .dport = 5555 } }, null);
+    try expectSubset(try dataOf(list.items), gold_ipip_fou_auto);
+    // ip link add i2 type ipip external; the same for sit
+    list.clearRetainingCapacity();
+    try e.encodeIptun(gpa, &list, .{ .collect_metadata = true }, null);
+    // (`ip` also sends IFLA_IPTUN_PROTO, 8 bytes, before the flag.)
+    try testing.expectEqualSlices(u8, gold_ipip_external[8..], try dataOf(list.items));
+    try testing.expectEqualSlices(u8, gold_sit_external[8..], try dataOf(list.items));
+    // ip link add s1 type sit local 10.0.0.1 remote 10.0.0.6 encap gue encap-sport 99 encap-dport 5555
+    list.clearRetainingCapacity();
+    try e.encodeIptun(gpa, &list, .{ .local = &a1, .remote = &a6, .encap = .{ .kind = .gue, .sport = 99, .dport = 5555 } }, null);
+    try expectSubset(try dataOf(list.items), gold_sit_gue);
+    // ip link add t1 type ip6tnl local fd00::1 remote fd00::2 encap fou encap-sport 100 encap-dport 5555
+    list.clearRetainingCapacity();
+    try e.encodeIp6tnl(gpa, &list, .{ .local = &f1, .remote = &f2, .encap = .{ .kind = .fou, .sport = 100, .dport = 5555, .csum6 = true } }, null);
+    // (`ip` defaults encap-csum6 on for an IPv6 outer header: the UDP checksum is mandatory there.)
+    try expectSubset(try dataOf(list.items), gold_ip6tnl_fou);
+    // ip link add t2 type ip6tnl external
+    list.clearRetainingCapacity();
+    try e.encodeIp6tnl(gpa, &list, .{ .collect_metadata = true }, null);
+    try testing.expectEqualSlices(u8, gold_ip6tnl_external[8..], try dataOf(list.items));
+    // ip link add t3 type ip6gre external
+    list.clearRetainingCapacity();
+    try e.encodeIp6Gre(gpa, &list, .{ .collect_metadata = true }, null);
+    try testing.expectEqualSlices(u8, gold_ip6gre_external, try dataOf(list.items));
+    // TUNNEL_ENCAP_FLAG_CSUM6 (2) is the UAPI's; `ip` refused to send it here.
+    list.clearRetainingCapacity();
+    try e.encodeIptun(gpa, &list, .{ .encap = .{ .kind = .gue, .csum6 = true } }, null);
+    const info = (try e.parseKindInfo("ipip", try dataOf(list.items))).iptun;
+    try testing.expectEqual(@as(u16, 2), info.encap.flags);
+    try testing.expectEqual(@as(u16, 2), info.encap.kind);
+}
+
+test "kinds: erspan and ip6erspan send bytes iproute2 sends" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    const a1 = [4]u8{ 10, 0, 0, 1 };
+    const f1 = [16]u8{ 0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+    // ip link add e1 type erspan seq key 1 local 10.0.0.1 remote 10.0.0.7 erspan_ver 1 erspan 123
+    try e.encodeGre(gpa, &list, .{ .local = &a1, .remote = &.{ 10, 0, 0, 7 }, .ikey = 1, .okey = 1, .seq = true, .erspan = .{ .version = 1, .index = 123 } }, null);
+    try expectSubset(try dataOf(list.items), gold_erspan_v1);
+    // … erspan_ver 2 erspan_dir egress erspan_hwid 7
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .local = &a1, .remote = &.{ 10, 0, 0, 8 }, .ikey = 1, .okey = 1, .seq = true, .erspan = .{ .version = 2, .dir = .egress, .hwid = 7 } }, null);
+    try expectSubset(try dataOf(list.items), gold_erspan_v2);
+    // … erspan_ver 0
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .local = &a1, .remote = &.{ 10, 0, 0, 9 }, .ikey = 1, .okey = 1, .seq = true, .erspan = .{ .version = 0 } }, null);
+    try expectSubset(try dataOf(list.items), gold_erspan_v0);
+    // ip link add e3 type erspan external; ip6erspan external
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .collect_metadata = true }, null);
+    try testing.expectEqualSlices(u8, gold_erspan_external, try dataOf(list.items));
+    list.clearRetainingCapacity();
+    try e.encodeIp6Gre(gpa, &list, .{ .collect_metadata = true }, null);
+    try testing.expectEqualSlices(u8, gold_ip6erspan_external, try dataOf(list.items));
+    // ip link add e4 type ip6erspan seq key 1 local fd00::1 remote fd00::3 erspan_ver 2 erspan_dir ingress erspan_hwid 0x1f
+    list.clearRetainingCapacity();
+    var f3 = f1;
+    f3[15] = 3;
+    try e.encodeIp6Gre(gpa, &list, .{ .local = &f1, .remote = &f3, .ikey = 1, .okey = 1, .seq = true, .erspan = .{ .version = 2, .dir = .ingress, .hwid = 0x1f } }, null);
+    try expectSubset(try dataOf(list.items), gold_ip6erspan_v2);
+    // … erspan_ver 1 erspan 4660
+    list.clearRetainingCapacity();
+    f3[15] = 4;
+    try e.encodeIp6Gre(gpa, &list, .{ .local = &f1, .remote = &f3, .ikey = 1, .okey = 1, .seq = true, .erspan = .{ .version = 1, .index = 4660 } }, null);
+    try expectSubset(try dataOf(list.items), gold_ip6erspan_v1);
+
+    // The version rules: the index is version 1's (20 bits), direction and
+    // hardware id (6 bits) are version 2's, versions go to 2.
+    const bad = [_]e.Erspan{
+        .{ .version = 3 },
+        .{ .version = 2, .index = 1 },
+        .{ .version = 1, .dir = .egress },
+        .{ .version = 1, .hwid = 1 },
+        .{ .version = 1, .index = 0x100000 },
+        .{ .version = 2, .hwid = 0x40 },
+    };
+    for (bad) |o| {
+        list.clearRetainingCapacity();
+        try testing.expectError(error.InvalidKindData, e.encodeGre(gpa, &list, .{ .erspan = o }, null));
+        list.clearRetainingCapacity();
+        try testing.expectError(error.InvalidKindData, e.encodeIp6Gre(gpa, &list, .{ .erspan = o }, null));
+    }
+    // The edges are fine.
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .erspan = .{ .version = 1, .index = 0xfffff } }, null);
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .erspan = .{ .version = 2, .hwid = 0x3f } }, null);
+}
+
+test "kinds: tunnel encap, external and erspan round-trip through parseKindInfo" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    try e.encodeGre(gpa, &list, .{ .encap = .{ .kind = .gue, .sport = 0x1234, .dport = 0xabcd, .csum = true, .remcsum = true }, .collect_metadata = true, .seq = true, .erspan = .{ .version = 2, .dir = .egress, .hwid = 0x2a } }, null);
+    const g = (try e.parseKindInfo("erspan", try dataOf(list.items))).gre;
+    try testing.expectEqual(@as(u16, 2), g.encap.kind);
+    try testing.expectEqual(@as(u16, 5), g.encap.flags);
+    try testing.expectEqual(@as(u16, 0x1234), g.encap.sport);
+    try testing.expectEqual(@as(u16, 0xabcd), g.encap.dport);
+    try testing.expect(g.collect_metadata);
+    try testing.expectEqual(e.GRE_SEQ, g.iflags);
+    const er = g.erspan.?;
+    try testing.expectEqual(@as(u8, 2), er.version);
+    try testing.expectEqual(@as(u8, 1), er.dir);
+    try testing.expectEqual(@as(u16, 0x2a), er.hwid);
+    // A plain gre has none of it.
+    list.clearRetainingCapacity();
+    try e.encodeGre(gpa, &list, .{ .ttl = 5 }, null);
+    const plain = (try e.parseKindInfo("gre", try dataOf(list.items))).gre;
+    try testing.expect(plain.erspan == null and !plain.collect_metadata and plain.encap.kind == 0);
+    // ip6tnl and ip6erspan.
+    list.clearRetainingCapacity();
+    try e.encodeIp6tnl(gpa, &list, .{ .encap = .{ .kind = .fou, .dport = 5555 }, .collect_metadata = true }, null);
+    const t = (try e.parseKindInfo("ip6tnl", try dataOf(list.items))).ip6tnl;
+    try testing.expectEqual(@as(u16, 1), t.encap.kind);
+    try testing.expectEqual(@as(u16, 5555), t.encap.dport);
+    try testing.expect(t.collect_metadata);
+    list.clearRetainingCapacity();
+    try e.encodeIp6Gre(gpa, &list, .{ .erspan = .{ .version = 1, .index = 77 } }, null);
+    const g6 = (try e.parseKindInfo("ip6erspan", try dataOf(list.items))).ip6gre;
+    try testing.expectEqual(@as(u32, 77), g6.erspan.?.index);
+    // Hostile: a short erspan attribute is an error, never a panic.
+    try testing.expectError(error.BadLength, e.parseKindInfo("erspan", "\x05\x00\x15\x00\x01\x00\x00\x00"));
+    var n: usize = 0;
+    const whole = try dataOf(list.items);
+    while (n < whole.len) : (n += 1) _ = e.parseKindInfo("ip6erspan", whole[0..n]) catch {};
+}

@@ -518,28 +518,29 @@ fn checkExpectTuple(family: Family, t: Tuple) BuildError!void {
 
 const ipproto_gre: u8 = 47;
 
-fn checkName(name: []const u8, max: usize) BuildError!void {
-    if (name.len == 0 or name.len > max) return error.InvalidName;
-    if (std.mem.findScalar(u8, name, 0) != null) return error.InvalidName;
-}
-
-/// `CTA_EXPECT_HELP_NAME` and `CTA_EXPECT_FN` are `NLA_NUL_STRING`: the kernel
-/// refuses (`EINVAL`) an attribute with no NUL in it. ti-mo/conntrack leaves
-/// the NUL out and so cannot create an expectation with a helper name;
-/// florianl/go-conntrack and libnetfilter_conntrack send it.
-fn appendStrz(gpa: std.mem.Allocator, list: *std.ArrayList(u8), attr_type: u16, s: []const u8) BuildError!void {
-    const z = try gpa.alloc(u8, s.len + 1);
-    defer gpa.free(z);
-    @memcpy(z[0..s.len], s);
-    z[s.len] = 0;
-    try codec.appendAttr(gpa, list, attr_type, z);
-}
+const checkName = wire.checkName;
+const appendStrz = wire.appendStrz;
 
 /// `IPCTNL_MSG_EXP_NEW` with `NLM_F_CREATE|NLM_F_EXCL` (what ti-mo and
 /// florianl send): create an expectation, `error.Exists` when the kernel has
 /// it. Attribute order is ti-mo's: master, tuple, mask, timeout, helper, zone,
 /// class, flags, function, NAT.
 pub fn buildExpectNew(gpa: std.mem.Allocator, seq: u32, family: Family, spec: ExpectSpec) BuildError![]u8 {
+    return buildExpectMsg(gpa, seq, family, spec, codec.NLM_F_REQUEST | codec.NLM_F_ACK |
+        codec.NLM_F_EXCL | codec.NLM_F_CREATE);
+}
+
+/// `IPCTNL_MSG_EXP_NEW` with neither `NLM_F_EXCL` nor `NLM_F_CREATE`
+/// (florianl/go-conntrack's `Update` sends exactly these flags): the kernel
+/// looks the expectation up by `spec.tuple` and, when it finds one, changes
+/// it in place (`error.NotFound` when there is none). The kernel parses the
+/// master, tuple and mask before it looks, so all three are mandatory here
+/// as well; the other attributes are those of `buildExpectNew`.
+pub fn buildExpectUpdate(gpa: std.mem.Allocator, seq: u32, family: Family, spec: ExpectSpec) BuildError![]u8 {
+    return buildExpectMsg(gpa, seq, family, spec, codec.NLM_F_REQUEST | codec.NLM_F_ACK);
+}
+
+fn buildExpectMsg(gpa: std.mem.Allocator, seq: u32, family: Family, spec: ExpectSpec, flags: u16) BuildError![]u8 {
     try checkExpectTuple(family, spec.master);
     try checkExpectTuple(family, spec.tuple);
     try checkExpectTuple(family, spec.mask);
@@ -549,8 +550,7 @@ pub fn buildExpectNew(gpa: std.mem.Allocator, seq: u32, family: Family, spec: Ex
 
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
-    const hdr = try codec.appendHeader(gpa, &list, msg_exp_new, codec.NLM_F_REQUEST |
-        codec.NLM_F_ACK | codec.NLM_F_EXCL | codec.NLM_F_CREATE, seq, 0);
+    const hdr = try codec.appendHeader(gpa, &list, msg_exp_new, flags, seq, 0);
     try wire.appendNfgenmsg(gpa, &list, family, 0);
     try wire.appendTuple(gpa, &list, CTA_EXPECT.MASTER, spec.master);
     try wire.appendTuple(gpa, &list, CTA_EXPECT.TUPLE, spec.tuple);
@@ -584,6 +584,23 @@ pub fn buildExpectDelete(gpa: std.mem.Allocator, seq: u32, family: Family, key: 
     try wire.appendTuple(gpa, &list, CTA_EXPECT.TUPLE, key.tuple);
     if (key.id) |id| try codec.appendAttrBe32(gpa, &list, CTA_EXPECT.ID, id);
     if (key.zone) |z| try codec.appendAttrBe16(gpa, &list, CTA_EXPECT.ZONE, z);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
+/// `IPCTNL_MSG_EXP_DELETE` with only `CTA_EXPECT_HELP_NAME`: the kernel drops
+/// every expectation whose master's helper has that name, whatever tuple it
+/// has (libnetfilter_conntrack's `NFCT_Q_DESTROY` on an expectation with a
+/// helper name sends the same). The name is mandatory and 1 to 15 bytes: a
+/// delete without it would be a flush. `family` is sent as given; it does not
+/// scope the delete.
+pub fn buildExpectDeleteByHelper(gpa: std.mem.Allocator, seq: u32, family: Family, name: []const u8) BuildError![]u8 {
+    try checkName(name, 15);
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, msg_exp_delete, codec.NLM_F_REQUEST | codec.NLM_F_ACK, seq, 0);
+    try wire.appendNfgenmsg(gpa, &list, family, 0);
+    try appendStrz(gpa, &list, CTA_EXPECT.HELP_NAME, name);
     codec.finishHeader(&list, hdr);
     return list.toOwnedSlice(gpa);
 }
@@ -938,6 +955,10 @@ const timo_new_helper_ftp = "\xc0\x00\x00\x00\x00\x02\x05\x06\x00\x00\x00\x00\x0
 const florianl_new_full = "\x28\x01\x00\x00\x00\x02\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x34\x00\x01\x80" ++ "\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08\x1c\x00\x02\x80" ++ "\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\xa4\x10\x00\x00\x06\x00\x03\x00\x00\x15\x00\x00" ++ "\x34\x00\x03\x80\x14\x00\x01\x80\x08\x00\x01\x00\xff\xff\xff\xff\x08\x00\x02\x00\xff\xff\xff\xff" ++ "\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00" ++ "\xff\xff\x00\x00\x34\x00\x02\x80\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00" ++ "\x05\x06\x07\x08\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00" ++ "\x06\x00\x03\x00\x75\x30\x00\x00\x08\x00\x08\x00\x00\x00\x00\x04\x08\x00\x09\x00\x00\x00\x00\x02" ++ "\x08\x00\x04\x00\x00\x00\x01\x2c\x06\x00\x07\x00\x00\x07\x00\x00\x0b\x00\x06\x00\x7a\x7a\x6c\x69" ++ "\x76\x65\x00\x00\x09\x00\x0b\x00\x7a\x7a\x66\x6e\x00\x00\x00\x00\x40\x00\x0a\x80\x08\x00\x01\x00" ++ "\x00\x00\x00\x01\x34\x00\x02\x80\x14\x00\x01\x80\x08\x00\x01\x00\x09\x09\x09\x09\x08\x00\x02\x00" ++ "\x05\x06\x07\x08\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x04\xd2\x00\x00" ++ "\x06\x00\x03\x00\x75\x30\x00\x00";
 const florianl_delete = "\x58\x00\x00\x00\x02\x02\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x34\x00\x02\x80" ++ "\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08\x1c\x00\x02\x80" ++ "\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x00\x00\x00\x06\x00\x03\x00\x75\x30\x00\x00" ++ "\x08\x00\x05\x00\x01\x02\x03\x04\x06\x00\x07\x00\x00\x07\x00\x00";
 const florianl_flush = "\x14\x00\x00\x00\x02\x02\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00";
+// Captured from florianl/go-conntrack v0.7.0 `Delete(Expected, Con{Exp: {HelperName}})` (MIT)
+// with `nlmon` in `unshare -rn` (kernel 7.0); `nlmsg_seq`, `nlmsg_pid` and `res_id` rewritten to 0.
+const florianl_delete_helper_ftp = "\x1c\x00\x00\x00\x02\x02\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x08\x00\x06\x00" ++ "\x66\x74\x70\x00";
+const florianl_delete_helper_15 = "\x28\x00\x00\x00\x02\x02\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x14\x00\x06\x00" ++ "\x30\x31\x32\x33\x34\x35\x36\x37\x38\x39\x61\x62\x63\x64\x65\x00";
 
 fn tcpTuple(src: [4]u8, dst: [4]u8, sp: u16, dp: u16) Tuple {
     return .{ .src = .{ .v4 = src }, .dst = .{ .v4 = dst }, .proto = wire.IPPROTO.TCP, .src_port = sp, .dst_port = dp };
@@ -1054,6 +1075,49 @@ test "buildExpectDelete and buildExpectFlush: byte-identical to florianl/go-conn
     try testing.expectEqualSlices(u8, florianl_delete, del);
     const flush = buildExpectFlush(0, .ipv4);
     try testing.expectEqualSlices(u8, florianl_flush, &flush);
+}
+
+test "buildExpectDeleteByHelper: byte-identical to florianl/go-conntrack's frames" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    const ftp = try buildExpectDeleteByHelper(testing.allocator, 0, .ipv4, "ftp");
+    defer testing.allocator.free(ftp);
+    try testing.expectEqualSlices(u8, florianl_delete_helper_ftp, ftp);
+    const long = try buildExpectDeleteByHelper(testing.allocator, 0, .ipv4, "0123456789abcde");
+    defer testing.allocator.free(long);
+    try testing.expectEqualSlices(u8, florianl_delete_helper_15, long);
+}
+
+test "buildExpectDeleteByHelper never turns into a flush: no name, no frame" {
+    const gpa = testing.allocator;
+    // An empty delete is `buildExpectFlush`'s frame; these must never get that far.
+    try testing.expectError(error.InvalidName, buildExpectDeleteByHelper(gpa, 0, .ipv4, ""));
+    try testing.expectError(error.InvalidName, buildExpectDeleteByHelper(gpa, 0, .ipv4, "0123456789abcdef"));
+    try testing.expectError(error.InvalidName, buildExpectDeleteByHelper(gpa, 0, .ipv4, "ft\x00p"));
+}
+
+test "buildExpectUpdate: ti-mo's create frame with the flags of an update" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    // No tool that could be run here sends an expectation update
+    // (`conntrack -U expect` is refused by conntrack-tools itself,
+    // florianl's `Update` takes flows only). The attributes are the create
+    // frame's, which ti-mo's capture proves; the flags are
+    // `NLM_F_REQUEST|NLM_F_ACK`, what florianl's `Update` sends for a flow;
+    // the kernel's answer to this frame is in the live test.
+    const got = try buildExpectUpdate(testing.allocator, 0, .ipv4, .{
+        .master = test_master,
+        .tuple = test_tuple,
+        .mask = test_mask,
+        .timeout = 300,
+    });
+    defer testing.allocator.free(got);
+    var want: [timo_new_no_helper.len]u8 = timo_new_no_helper.*;
+    try testing.expectEqual(@as(u16, 0x0605), std.mem.readInt(u16, want[6..8], .little));
+    std.mem.writeInt(u16, want[6..8], 0x0005, .little);
+    try testing.expectEqualSlices(u8, &want, got);
+    // The same validation as a create.
+    const bad: Tuple = .{ .src = .{ .v6 = @splat(1) }, .dst = .{ .v6 = @splat(2) }, .proto = wire.IPPROTO.TCP, .src_port = 1, .dst_port = 2 };
+    try testing.expectError(error.AddressFamilyMismatch, buildExpectUpdate(testing.allocator, 0, .ipv4, .{ .master = test_master, .tuple = bad, .mask = test_mask }));
+    try testing.expectError(error.InvalidName, buildExpectUpdate(testing.allocator, 0, .ipv4, .{ .master = test_master, .tuple = test_tuple, .mask = test_mask, .helper = "" }));
 }
 
 test "buildExpectNew and buildExpectDelete refuse what the kernel would take silently" {

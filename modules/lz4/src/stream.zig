@@ -212,6 +212,9 @@ pub const DecompressorOptions = struct {
     /// Bomb cap on the total output, as `DecodeOptions.max_output`; null = none.
     max_output: ?usize = frame.default_max_output,
     verify_checksums: bool = true,
+    /// As `DecodeOptions.strict`: a compressed block that breaks end-of-block
+    /// rule 2 or 3 ends the read with `err = error.EndOfBlockRule`.
+    strict: bool = false,
     /// A dictionary for frames made with one (its last 64 KiB - 1 bytes); the
     /// first block of a frame, or every block when they are independent, may
     /// reach into it.
@@ -408,6 +411,7 @@ pub const Decompressor = struct {
                 error.OutputTooSmall => error.BlockTooLarge,
             });
             n = end - start;
+            if (self.opts.strict and !block.endRulesHold(data)) return self.fail(error.EndOfBlockRule);
         }
         if (self.opts.max_output) |cap| if (n > cap -| self.total) return self.fail(error.OutputTooLarge);
         self.total += n;

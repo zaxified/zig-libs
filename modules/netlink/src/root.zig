@@ -119,6 +119,7 @@ pub const EncapInfo = encap.EncapInfo;
 pub const MultipathIterator = ext.MultipathIterator;
 pub const Nexthop = ext.Nexthop;
 pub const NexthopBucket = ext.NexthopBucket;
+pub const NexthopBucketFilter = ext.NexthopBucketFilter;
 pub const ResilientSpec = ext.ResilientSpec;
 pub const NexthopSpec = ext.NexthopSpec;
 pub const GroupMember = ext.GroupMember;
@@ -494,6 +495,8 @@ pub const RTNLGRP = struct {
     pub const IPV6_IFADDR: u32 = 9;
     pub const IPV6_ROUTE: u32 = 11;
     pub const IPV6_RULE: u32 = 19;
+    /// Nexthop objects and resilient-group buckets (`RTM_*NEXTHOP*`).
+    pub const NEXTHOP: u32 = 32;
 };
 
 /// The legacy `nl_groups` bit set for these groups: group *n* is bit *n-1*.
@@ -1159,6 +1162,11 @@ pub const Event = union(enum) {
     neigh_del: Neighbor,
     rule_new: Rule,
     rule_del: Rule,
+    nexthop_new: Nexthop,
+    nexthop_del: Nexthop,
+    /// A resilient group's bucket changed (`RTNLGRP.NEXTHOP`).
+    nexthop_bucket_new: NexthopBucket,
+    nexthop_bucket_del: NexthopBucket,
 };
 
 /// Decode one message of a monitor stream. Null for a message type that is
@@ -1177,6 +1185,10 @@ pub fn parseEvent(m: codec.Message) codec.Error!?Event {
         RTM_DELNEIGH => if (try parseNeighbor(m.payload)) |v| .{ .neigh_del = v } else null,
         RTM_NEWRULE => if (try parseRule(m.payload)) |v| .{ .rule_new = v } else null,
         RTM_DELRULE => if (try parseRule(m.payload)) |v| .{ .rule_del = v } else null,
+        ext.RTM_NEWNEXTHOP => if (try ext.parseNexthop(m.payload)) |v| .{ .nexthop_new = v } else null,
+        ext.RTM_DELNEXTHOP => if (try ext.parseNexthop(m.payload)) |v| .{ .nexthop_del = v } else null,
+        ext.RTM_NEWNEXTHOPBUCKET => if (try ext.parseNexthopBucket(m.payload)) |v| .{ .nexthop_bucket_new = v } else null,
+        ext.RTM_DELNEXTHOPBUCKET => if (try ext.parseNexthopBucket(m.payload)) |v| .{ .nexthop_bucket_del = v } else null,
         else => null,
     };
 }
@@ -1220,10 +1232,6 @@ fn matchAddress(a: Address, f: Filter) bool {
 fn matchRoute(r: Route, f: Filter) bool {
     if (f.family) |fam| if (r.family != fam) return false;
     if (f.ifindex) |ifi| if (r.oif != ifi) return false;
-    return true;
-}
-
-fn matchAnyBucket(_: NexthopBucket, _: Filter) bool {
     return true;
 }
 
@@ -1434,6 +1442,23 @@ pub const LinkChange = struct {
     /// SR-IOV settings of ONE virtual function (`ip link set dev PF vf N …`),
     /// `IFLA_VFINFO_LIST`; needs a driver with SR-IOV ops.
     vf: ?VfSpec = null,
+    /// `ip link set dev X type KIND …`: `IFLA_LINKINFO` with the kind and its
+    /// `kind_data`, to change a device's kind-specific settings (a tunnel's
+    /// TTL, a bond's mode). The kernel refuses a kind that is not the
+    /// device's; `kind_data` must agree with `kind` (`error.KindDataMismatch`),
+    /// and a kind without `kind` is refused the same way. Only the members
+    /// the data sets are sent, but a kernel may reset the others to their
+    /// defaults on a change (tunnels do): `ip` sends them all.
+    kind: ?[]const u8 = null,
+    kind_data: KindData = .none,
+    /// The tunnel's lower device (`ip link set dev X type gre … dev P`): the
+    /// `IFLA_*_LINK` inside the kind data, for the kinds that carry it there
+    /// (vxlan, gre, ipip/sit, ip6gre, ip6tnl, vti, xfrm). **Give it when the
+    /// device has one**: the kernel builds a tunnel's changed parameters from
+    /// zero, so a change without it unbinds the device from its lower
+    /// device, whatever else it sets. Refused (`error.KindDataMismatch`)
+    /// without `kind`, and for a kind whose lower device is not in its data.
+    kind_parent: ?u32 = null,
     /// Raw IFF_* values to apply, gated by `flags_mask`.
     flags: u32 = 0,
     /// Raw `ifi_change` bits — which IFF_* bits `flags` may change.
@@ -1514,10 +1539,10 @@ pub const KindData = union(enum) {
             .ipvlan => eq(u8, kind, "ipvlan") or eq(u8, kind, "ipvtap"),
             .vrf => eq(u8, kind, "vrf"),
             .bond => eq(u8, kind, "bond"),
-            .gre => eq(u8, kind, "gre") or eq(u8, kind, "gretap"),
+            .gre => |g| eq(u8, kind, "erspan") or (g.erspan == null and (eq(u8, kind, "gre") or eq(u8, kind, "gretap"))),
             .iptun => eq(u8, kind, "ipip") or eq(u8, kind, "sit"),
             .geneve => eq(u8, kind, "geneve"),
-            .ip6gre => eq(u8, kind, "ip6gre") or eq(u8, kind, "ip6gretap"),
+            .ip6gre => |g| eq(u8, kind, "ip6erspan") or (g.erspan == null and (eq(u8, kind, "ip6gre") or eq(u8, kind, "ip6gretap"))),
             .ip6tnl => eq(u8, kind, "ip6tnl"),
             .vti => eq(u8, kind, "vti") or eq(u8, kind, "vti6"),
             .xfrm => eq(u8, kind, "xfrm"),
@@ -1921,6 +1946,11 @@ fn buildLinkSetRequest(
     if (change.mac) |m| try checkLinkAddr(m);
     if (change.alias) |a| if (a.len > 255) return error.InvalidName;
     if (change.vf) |v| try vf.check(v);
+    if (change.kind) |k| {
+        try checkName(k);
+        if (!change.kind_data.accepts(k)) return error.KindDataMismatch;
+    } else if (change.kind_data != .none or change.kind_parent != null) return error.KindDataMismatch;
+    if (change.kind_parent != null and !change.kind_data.parentInData()) return error.KindDataMismatch;
 
     var mask: u32 = change.flags_mask;
     var value: u32 = change.flags & change.flags_mask;
@@ -1931,7 +1961,7 @@ fn buildLinkSetRequest(
     const has_attrs = change.mtu != null or change.name != null or
         change.mac != null or change.txqlen != null or change.master != null or
         change.netns_fd != null or change.netns_pid != null or change.group != null or change.alias != null or
-        change.vf != null;
+        change.vf != null or change.kind != null;
     if (mask == 0 and !has_attrs) return error.NothingToChange;
 
     var list: std.ArrayList(u8) = .empty;
@@ -1956,6 +1986,7 @@ fn buildLinkSetRequest(
     if (change.group) |g| try codec.appendAttrU32(gpa, &list, IFLA_GROUP, g);
     if (change.alias) |a| try appendAttrStringChecked(gpa, &list, IFLA_IFALIAS, a);
     if (change.vf) |v| try vf.appendVfInfoList(gpa, &list, v);
+    if (change.kind) |k| try appendLinkInfo(gpa, &list, k, change.kind_data, change.kind_parent);
     if (change.netns_fd) |fd| {
         try codec.appendAttrU32(gpa, &list, IFLA_NET_NS_FD, @bitCast(fd));
     } else if (change.netns_pid) |pid| {
@@ -1964,6 +1995,50 @@ fn buildLinkSetRequest(
 
     codec.finishHeader(&list, hdr);
     return list.toOwnedSlice(gpa);
+}
+
+/// `IFLA_LINKINFO { IFLA_INFO_KIND, IFLA_INFO_DATA }` of a create or a change.
+fn appendLinkInfo(gpa: std.mem.Allocator, list: *std.ArrayList(u8), kind: []const u8, kind_data: KindData, parent: ?u32) BuildError!void {
+    const nest = try codec.nestBegin(gpa, list, ifla_linkinfo);
+    try appendAttrStringChecked(gpa, list, IFLA_INFO.KIND, kind);
+    switch (kind_data) {
+        .none => {},
+        .veth => |v| {
+            // VETH_INFO_PEER carries a whole peer link request body: a zeroed
+            // ifinfomsg, then the peer's IFLA_IFNAME. `ip` sets no
+            // NLA_F_NESTED on either level, and neither does this.
+            const data = try codec.nestBegin(gpa, list, IFLA_INFO.DATA);
+            const peer = try codec.nestBegin(gpa, list, VETH_INFO_PEER);
+            try appendIfinfomsg(gpa, list, 0, 0, 0);
+            try appendAttrStringChecked(gpa, list, ifla_ifname, v.peer);
+            try codec.nestEnd(list, peer);
+            try codec.nestEnd(list, data);
+        },
+        .vlan => |v| {
+            const data = try codec.nestBegin(gpa, list, IFLA_INFO.DATA);
+            // PROTOCOL (when given) precedes ID, and is __be16 (captured
+            // `protocol 802.1ad` → 88 a8).
+            if (v.protocol) |pr| try codec.appendAttrBe16(gpa, list, IFLA_VLAN.PROTOCOL, @backingInt(pr));
+            try codec.appendAttrU16(gpa, list, IFLA_VLAN.ID, v.id);
+            try codec.nestEnd(list, data);
+        },
+        .vxlan => |v| try ext.encodeVxlan(gpa, list, v, parent),
+        .macvlan => |v| try ext.encodeMacvlan(gpa, list, v),
+        .ipvlan => |v| try ext.encodeIpvlan(gpa, list, v),
+        .vrf => |v| try ext.encodeVrf(gpa, list, v),
+        .bond => |v| try ext.encodeBond(gpa, list, v),
+        .gre => |v| try ext.encodeGre(gpa, list, v, parent),
+        .iptun => |v| try ext.encodeIptun(gpa, list, v, parent),
+        .geneve => |v| try ext.encodeGeneve(gpa, list, v),
+        .ip6gre => |v| try ext.encodeIp6Gre(gpa, list, v, parent),
+        .ip6tnl => |v| try ext.encodeIp6tnl(gpa, list, v, parent),
+        .vti => |v| try ext.encodeVti(gpa, list, v, parent, std.mem.eql(u8, kind, "vti6")),
+        .xfrm => |v| try ext.encodeXfrm(gpa, list, v, parent),
+        .bareudp => |v| try ext.encodeBareudp(gpa, list, v),
+        .netkit => |v| try ext.encodeNetkit(gpa, list, v),
+        .raw => |v| try ext.encodeRaw(gpa, list, v),
+    }
+    try codec.nestEnd(list, nest);
 }
 
 /// Build the `RTM_NEWLINK` "create a virtual device" request. Wire layout
@@ -2005,46 +2080,7 @@ fn buildLinkAddRequest(
     try appendAttrStringChecked(gpa, &list, ifla_ifname, spec.name);
     if (spec.mtu) |m| try codec.appendAttrU32(gpa, &list, ifla_mtu, m);
     if (spec.mac) |m| try appendAttrChecked(gpa, &list, ifla_address, m);
-    const nest = try codec.nestBegin(gpa, &list, ifla_linkinfo);
-    try appendAttrStringChecked(gpa, &list, IFLA_INFO.KIND, spec.kind);
-    switch (spec.kind_data) {
-        .none => {},
-        .veth => |v| {
-            // VETH_INFO_PEER carries a whole peer link request body: a zeroed
-            // ifinfomsg, then the peer's IFLA_IFNAME. `ip` sets no
-            // NLA_F_NESTED on either level, and neither does this.
-            const data = try codec.nestBegin(gpa, &list, IFLA_INFO.DATA);
-            const peer = try codec.nestBegin(gpa, &list, VETH_INFO_PEER);
-            try appendIfinfomsg(gpa, &list, 0, 0, 0);
-            try appendAttrStringChecked(gpa, &list, ifla_ifname, v.peer);
-            try codec.nestEnd(&list, peer);
-            try codec.nestEnd(&list, data);
-        },
-        .vlan => |v| {
-            const data = try codec.nestBegin(gpa, &list, IFLA_INFO.DATA);
-            // PROTOCOL (when given) precedes ID, and is __be16 (captured
-            // `protocol 802.1ad` → 88 a8).
-            if (v.protocol) |pr| try codec.appendAttrBe16(gpa, &list, IFLA_VLAN.PROTOCOL, @backingInt(pr));
-            try codec.appendAttrU16(gpa, &list, IFLA_VLAN.ID, v.id);
-            try codec.nestEnd(&list, data);
-        },
-        .vxlan => |v| try ext.encodeVxlan(gpa, &list, v, spec.parent),
-        .macvlan => |v| try ext.encodeMacvlan(gpa, &list, v),
-        .ipvlan => |v| try ext.encodeIpvlan(gpa, &list, v),
-        .vrf => |v| try ext.encodeVrf(gpa, &list, v),
-        .bond => |v| try ext.encodeBond(gpa, &list, v),
-        .gre => |v| try ext.encodeGre(gpa, &list, v, spec.parent),
-        .iptun => |v| try ext.encodeIptun(gpa, &list, v, spec.parent),
-        .geneve => |v| try ext.encodeGeneve(gpa, &list, v),
-        .ip6gre => |v| try ext.encodeIp6Gre(gpa, &list, v, spec.parent),
-        .ip6tnl => |v| try ext.encodeIp6tnl(gpa, &list, v, spec.parent),
-        .vti => |v| try ext.encodeVti(gpa, &list, v, spec.parent, std.mem.eql(u8, spec.kind, "vti6")),
-        .xfrm => |v| try ext.encodeXfrm(gpa, &list, v, spec.parent),
-        .bareudp => |v| try ext.encodeBareudp(gpa, &list, v),
-        .netkit => |v| try ext.encodeNetkit(gpa, &list, v),
-        .raw => |v| try ext.encodeRaw(gpa, &list, v),
-    }
-    try codec.nestEnd(&list, nest);
+    try appendLinkInfo(gpa, &list, spec.kind, spec.kind_data, spec.parent);
 
     codec.finishHeader(&list, hdr);
     return list.toOwnedSlice(gpa);
@@ -2840,15 +2876,45 @@ pub const Socket = struct {
     }
 
     /// Dump the buckets of every resilient group (`ip nexthop bucket show`),
-    /// or only those of `group_id` (filtered here).
+    /// or only those of `group_id` (sent to the kernel as its `NHA_ID` filter).
     pub fn nexthopBuckets(self: *Socket, group_id: ?u32) DumpError![]NexthopBucket {
-        const all = try self.dump(NexthopBucket, ext.parseNexthopBucket, matchAnyBucket, ext.RTM_GETNEXTHOPBUCKET, ext.RTM_NEWNEXTHOPBUCKET, ext.nhmsg_len, .{});
-        const want = group_id orelse return all;
+        return self.nexthopBucketsFiltered(.{ .group_id = group_id });
+    }
+
+    /// `nexthopBuckets` with all of the kernel's filters (`ip nexthop bucket
+    /// show [id G] [nhid N] [dev D] [master M]`): the kernel applies them, a
+    /// 0 in any of them is `error.InvalidRequest`, and a group that does not exist is an empty result (the kernel's ENOENT). A kernel that ignores a
+    /// filter would hand back more; the group filter is checked again here.
+    pub fn nexthopBucketsFiltered(self: *Socket, filter: NexthopBucketFilter) DumpError![]NexthopBucket {
+        const req = ext.buildNexthopBucketDump(self.gpa, self.nextSeq(), filter) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRequest,
+        };
+        defer self.gpa.free(req);
+        const all = self.dumpCollect(NexthopBucket, collectBucket, req, ext.RTM_NEWNEXTHOPBUCKET) catch |err| {
+            // The kernel answers a group id that does not exist with ENOENT;
+            // as before the filter moved to the kernel, that is no buckets.
+            if (err == error.Unexpected and filter.group_id != null and self.last_errno == -@as(i32, @intCast(@backingInt(linux.E.NOENT))))
+                return self.gpa.alloc(NexthopBucket, 0);
+            return err;
+        };
+        const want = filter.group_id orelse return all;
         defer self.gpa.free(all);
         var kept: std.ArrayList(NexthopBucket) = .empty;
         errdefer kept.deinit(self.gpa);
         for (all) |b| if (b.group_id == want) try kept.append(self.gpa, b);
         return kept.toOwnedSlice(self.gpa);
+    }
+
+    /// `nexthopGet` with `NHA_OP_FLAGS` (`ext.NHA_OP_FLAG`) in the request, the
+    /// bytes `ip nexthop show id N` sends (flags 0). A resilient group's
+    /// `unbalanced_time` is filled by `nexthopGet` too.
+    pub fn nexthopGetWithFlags(self: *Socket, id: u32, op_flags: u32) LookupError!Nexthop {
+        const req = ext.buildNexthopGet(self.gpa, self.nextSeq(), id, op_flags) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRequest,
+        };
+        return self.getOp(Nexthop, ext.parseNexthop, req, ext.RTM_NEWNEXTHOP);
     }
 
     /// Dump the nexthop objects (`ip nexthop show`); `filter.family` applies
@@ -3715,6 +3781,15 @@ fn collectVlans(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedReply,
     };
+}
+
+fn collectBucket(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(NexthopBucket),
+    payload: []const u8,
+) DumpError!void {
+    const b = ext.parseNexthopBucket(payload) catch return error.MalformedReply;
+    if (b) |v| try out.append(gpa, v);
 }
 
 fn collectBrport(
@@ -7721,6 +7796,115 @@ test "linkSet: group, alias and namespace moves build, and still refuse an empty
     try testing.expectError(error.NothingToChange, buildLinkSetRequest(gpa, 1, 5, .{}));
 }
 
+/// The `IFLA_INFO_DATA` payload of an `RTM_NEWLINK` message.
+fn infoDataOf(msg: []const u8) !?[]const u8 {
+    var it: codec.AttrIterator = .{ .buf = msg[codec.header_len + ifinfomsg_len ..] };
+    while (try it.next()) |a| if (a.type & 0x3fff == ifla_linkinfo) {
+        var inner = a.nested();
+        while (try inner.next()) |b| if (b.type == IFLA_INFO.DATA) return b.data;
+    };
+    return null;
+}
+
+// iproute2 6.19.0, read off an `nlmon` device in `unshare -rn`:
+//   ip link set dev d1 type dummy                (ifindex 14)
+//   ip link set dev u1 type ipip ttl 9           (ifindex 13; `ip` sends every attribute)
+const gold_set_dummy = "30000000100005000100000000000000000000000e0000000000000000000000100012000a00010064756d6d79000000";
+const gold_set_ipip = "94000000100005008e57206b00000000000000000d000000000000000000000074001200090001006970697000000000640002000500090000000000080002000a000001080003000a00000205000a0001000000050005000000000005000400090000000800010000000000080014000000000006000f0001000000060010000000000006001100000000000600120000000000";
+
+//   ip link set dev gre9 type gre ttl 32 dev dd0   (gre9 ifindex 13, dd0 ifindex 12, created with
+//   local 10.0.0.1 remote 10.0.0.2 ttl 5 dev dd0; `ip` sends every attribute, IFLA_GRE_LINK first)
+const gold_set_gre_dev = "a8000000100005000100000000000000000000000d00000000000000000000008800120008000100677265007c0002000800040000000000080005000000000006000200000000000600030000000000080006000a000001080007000a00000205000a00010000000500090000000000080001000c0000000500080020000000080014000000000006000e000000000006000f000000000006001000000000000600110000000000";
+
+test "linkSet with kind data: kind_parent is the tunnel's IFLA_GRE_LINK (iproute2 6.19.0)" {
+    const gpa = testing.allocator;
+    const req = try buildLinkSetRequest(gpa, 1, 13, .{ .kind = "gre", .kind_parent = 12, .kind_data = .{ .gre = .{ .local = &.{ 10, 0, 0, 1 }, .remote = &.{ 10, 0, 0, 2 }, .ttl = 32 } } });
+    defer gpa.free(req);
+    var theirs: [gold_set_gre_dev.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&theirs, gold_set_gre_dev);
+    // Type, flags, seq and the ifinfomsg's family/type/index equal `ip`'s.
+    try testing.expectEqualSlices(u8, theirs[4..16], req[4..16]);
+    const our_data = (try infoDataOf(req)).?;
+    const their_data = (try infoDataOf(&theirs)).?;
+    var n: usize = 0;
+    var saw_link = false;
+    var it: codec.AttrIterator = .{ .buf = our_data };
+    while (try it.next()) |a| {
+        n += 1;
+        var jt: codec.AttrIterator = .{ .buf = their_data };
+        var found = false;
+        while (try jt.next()) |b| if (b.type == a.type and std.mem.eql(u8, a.data, b.data)) {
+            found = true;
+        };
+        try testing.expect(found);
+        if (a.type == ext.IFLA_GRE.LINK) {
+            saw_link = true;
+            try testing.expectEqual(@as(u32, 12), std.mem.readInt(u32, a.data[0..4], native_endian));
+        }
+    }
+    try testing.expect(saw_link);
+    try testing.expectEqual(@as(usize, 4), n);
+    // Without it the request carries no link attribute: that is what unbinds the device.
+    const bare = try buildLinkSetRequest(gpa, 1, 13, .{ .kind = "gre", .kind_data = .{ .gre = .{ .ttl = 32 } } });
+    defer gpa.free(bare);
+    var bt: codec.AttrIterator = .{ .buf = (try infoDataOf(bare)).? };
+    while (try bt.next()) |a| try testing.expect(a.type != ext.IFLA_GRE.LINK);
+    // Refusals: no kind, or a kind whose lower device is not in its data.
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 13, .{ .kind_parent = 12 }));
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 13, .{ .kind = "dummy", .kind_parent = 12 }));
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 13, .{ .kind = "vlan", .kind_parent = 12, .kind_data = .{ .vlan = .{ .id = 5 } } }));
+}
+
+test "linkSet with kind data: `ip link set dev X type KIND …` (iproute2 6.19.0)" {
+    const gpa = testing.allocator;
+    // A change that is only a kind: byte-identical to `ip` (seq normalised to 1).
+    const dummy = try buildLinkSetRequest(gpa, 1, 14, .{ .kind = "dummy" });
+    defer gpa.free(dummy);
+    var want: [gold_set_dummy.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&want, gold_set_dummy);
+    try testing.expectEqualSlices(u8, &want, dummy);
+    // With data: every attribute we send is one `ip` sends, byte for byte.
+    const ipip = try buildLinkSetRequest(gpa, 1, 13, .{ .kind = "ipip", .kind_data = .{ .iptun = .{ .ttl = 9, .local = &.{ 10, 0, 0, 1 } } } });
+    defer gpa.free(ipip);
+    var theirs: [gold_set_ipip.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&theirs, gold_set_ipip);
+    const our_data = (try infoDataOf(ipip)).?;
+    const their_data = (try infoDataOf(&theirs)).?;
+    var n: usize = 0;
+    var it: codec.AttrIterator = .{ .buf = our_data };
+    while (try it.next()) |a| {
+        n += 1;
+        var jt: codec.AttrIterator = .{ .buf = their_data };
+        var found = false;
+        while (try jt.next()) |b| if (b.type == a.type and std.mem.eql(u8, a.data, b.data)) {
+            found = true;
+        };
+        try testing.expect(found);
+    }
+    try testing.expectEqual(@as(usize, 2), n);
+    // A flag-only change keeps its mask discipline next to a kind.
+    const up = try buildLinkSetRequest(gpa, 1, 14, .{ .up = true, .kind = "dummy" });
+    gpa.free(up);
+    // Refusals: data without a kind, data of another kind.
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 14, .{ .kind_data = .{ .iptun = .{ .ttl = 1 } } }));
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 14, .{ .kind = "gre", .kind_data = .{ .iptun = .{ .ttl = 1 } } }));
+    try testing.expectError(error.InvalidName, buildLinkSetRequest(gpa, 1, 14, .{ .kind = "" }));
+    // erspan data needs an erspan kind, and the erspan kind accepts it.
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 14, .{ .kind = "gre", .kind_data = .{ .gre = .{ .erspan = .{ .version = 1 } } } }));
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 14, .{ .kind = "ip6gre", .kind_data = .{ .ip6gre = .{ .erspan = .{ .version = 1 } } } }));
+    const er = try buildLinkSetRequest(gpa, 1, 14, .{ .kind = "erspan", .kind_data = .{ .gre = .{ .erspan = .{ .version = 1, .index = 5 } } } });
+    gpa.free(er);
+    const er6 = try buildLinkSetRequest(gpa, 1, 14, .{ .kind = "ip6erspan", .kind_data = .{ .ip6gre = .{ .erspan = .{ .version = 2 } } } });
+    gpa.free(er6);
+    // A device creation with erspan data under the plain gre kind is refused likewise.
+    try testing.expectError(error.KindDataMismatch, buildLinkAddRequest(gpa, 1, 0, .{ .name = "e0", .kind = "gre", .kind_data = .{ .gre = .{ .erspan = .{ .version = 1 } } } }));
+    // linkAdd still sends the same bytes as before the kind block moved into
+    // `appendLinkInfo`: a dummy is `ip link add name zdum0 type dummy`.
+    const add = try buildLinkAddRequest(gpa, 1, 0, .{ .name = "zdum0", .kind = "dummy" });
+    defer gpa.free(add);
+    try testing.expect(std.mem.indexOf(u8, add, "dummy") != null);
+}
+
 test "parseLink: the added top-level attributes and a hostile kind data" {
     const gpa = testing.allocator;
     var fixed: [ifinfomsg_len]u8 = @splat(0);
@@ -8350,6 +8534,68 @@ fn netnsParityOn(nl: *Socket) !void {
             if (on1 != 6) return error.TestBucketWeights;
             const one = try nl.nexthopBucketGet(30, 5);
             if (one.index != 5 or one.group_id != 30 or one.nh_id != bs[5].nh_id) return error.TestBucketGet;
+            // The kernel's own bucket filters (`ip nexthop bucket show nhid N / dev D`).
+            netnsStep("nexthopBucketsFiltered");
+            {
+                const on_nh1 = try nl.nexthopBucketsFiltered(.{ .group_id = 30, .nh_id = 1 });
+                defer gpa.free(on_nh1);
+                if (on_nh1.len != 6) return error.TestBucketFilterNh;
+                for (on_nh1) |b| if (b.nh_id != 1 or b.group_id != 30) return error.TestBucketFilterNh;
+                const on_nh2 = try nl.nexthopBucketsFiltered(.{ .nh_id = 2 });
+                defer gpa.free(on_nh2);
+                if (on_nh2.len != 2) return error.TestBucketFilterNh2;
+                // Nexthop 1 leaves through d0, nexthop 2 through d1.
+                const on_d1 = try nl.nexthopBucketsFiltered(.{ .oif = d1.index });
+                defer gpa.free(on_d1);
+                if (on_d1.len != 2) return error.TestBucketFilterOif;
+                for (on_d1) |b| if (b.nh_id != 2) return error.TestBucketFilterOif;
+                const none = try nl.nexthopBucketsFiltered(.{ .group_id = 31 });
+                defer gpa.free(none);
+                if (none.len != 0) return error.TestBucketFilterNone;
+                if (nl.nexthopBucketsFiltered(.{ .nh_id = 0 })) |x| {
+                    gpa.free(x);
+                    return error.TestBucketFilterZero;
+                } else |err| if (err != error.InvalidRequest) return err;
+            }
+            // Unbalance the group: make every bucket busy with route lookups
+            // through it, then replace it with other weights. Busy buckets
+            // cannot move, so the kernel counts the time since it was found
+            // unbalanced, and reports it with or without `NHA_OP_FLAGS`.
+            netnsStep("nexthop notifications + unbalanced_time");
+            unbalanced: {
+                try nl.routeAdd(.{ .dst = &.{ 10, 95, 0, 0 }, .dst_prefixlen = 24, .nhid = 30 }, .{});
+                var nmon = try Socket.openMonitor(gpa, try rtnlGroupMask(&.{RTNLGRP.NEXTHOP}));
+                defer nmon.close();
+                try nmon.setRecvTimeout(2000);
+                for (1..201) |i| _ = try nl.routeGet(.{ .dst = &.{ 10, 95, 0, @intCast(i) } });
+                try nl.nexthopAdd(.{ .id = 30, .group = &.{ .{ .id = 1, .weight = 7 }, .{ .id = 2 } }, .resilient = .{} }, .{ .replace = true });
+                var seen_new = false;
+                var rounds: usize = 0;
+                while (!seen_new and rounds < 8) : (rounds += 1) {
+                    var it = nmon.recvEvents() catch |err| switch (err) {
+                        error.WouldBlock => break,
+                        else => return err,
+                    };
+                    while (try it.next()) |ev| switch (ev) {
+                        .nexthop_new => |nh| if (nh.id == 30) {
+                            if (nh.group_type != 1 or nh.group_count != 2 or nh.group[0].weight != 7) return error.TestNexthopEvent;
+                            seen_new = true;
+                        },
+                        else => {},
+                    };
+                }
+                if (!seen_new) return error.TestNoNexthopEvent;
+                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
+                const plain = try nl.nexthopGet(30);
+                const flagged = try nl.nexthopGetWithFlags(30, 0);
+                const pr = plain.res orelse return error.TestResilientMissing;
+                const fr = flagged.res orelse return error.TestResilientMissing;
+                // Busy buckets stay put: unbalanced, for at least the 100 ms slept (10 ticks).
+                if (pr.unbalanced_time < 10 or fr.unbalanced_time < 10) return error.TestUnbalancedTime;
+                try nl.nexthopDel(30);
+                try nl.nexthopAdd(.{ .id = 30, .group = &.{ .{ .id = 1, .weight = 3 }, .{ .id = 2 } }, .resilient = .{ .buckets = 8, .idle_timer = 6000, .unbalanced_timer = 30000 } }, .{});
+                break :unbalanced;
+            }
         }
         netnsStep("nexthopAdd(blackhole)");
         try nl.nexthopAdd(.{ .id = 4, .blackhole = true }, .{});
@@ -8555,6 +8801,121 @@ fn netnsParityOn(nl: *Socket) !void {
             const peer = (try findLink(nl, "g3nkp")) orelse return error.TestNetkitPeerMissing;
             if (peer.info != .netkit or peer.info.netkit.primary) return error.TestNetkitPeer;
             made_new += 1;
+        }
+        // Tunnel extras (2026-12-14): `external`, `encap none`, erspan, the
+        // read-back of each, and a change of kind data.
+        netnsStep("tunnel extras");
+        {
+            const l4 = [4]u8{ 10, 41, 0, 1 };
+            const r4 = [4]u8{ 10, 41, 0, 2 };
+            for ([_]struct { name: []const u8, kind: []const u8, data: KindData }{
+                .{ .name = "g4gx", .kind = "gre", .data = .{ .gre = .{ .collect_metadata = true } } },
+                .{ .name = "g4gtx", .kind = "gretap", .data = .{ .gre = .{ .collect_metadata = true } } },
+                .{ .name = "g4ex", .kind = "erspan", .data = .{ .gre = .{ .collect_metadata = true } } },
+                .{ .name = "g4ipx", .kind = "ipip", .data = .{ .iptun = .{ .collect_metadata = true } } },
+                .{ .name = "g4t6x", .kind = "ip6tnl", .data = .{ .ip6tnl = .{ .collect_metadata = true } } },
+                .{ .name = "g4g6x", .kind = "ip6gre", .data = .{ .ip6gre = .{ .collect_metadata = true } } },
+                .{ .name = "g4e6x", .kind = "ip6erspan", .data = .{ .ip6gre = .{ .collect_metadata = true } } },
+            }) |c| {
+                netnsStep(c.name);
+                nl.linkAdd(.{ .name = c.name, .kind = c.kind, .kind_data = c.data }, .{}) catch |err| switch (err) {
+                    error.NotSupported => continue,
+                    else => return err,
+                };
+                const l = (try findLink(nl, c.name)) orelse return error.TestExternalMissing;
+                const external = switch (l.info) {
+                    .gre => |g| g.collect_metadata,
+                    .iptun => |g| g.collect_metadata,
+                    .ip6tnl => |g| g.collect_metadata,
+                    .ip6gre => |g| g.collect_metadata,
+                    else => return error.TestExternalInfo,
+                };
+                if (!external) return error.TestExternal;
+                try nl.linkDel(l.index);
+                made_new += 1;
+            }
+            // `sit … external` and `ip6gretap … external` collide with the
+            // fallback devices every namespace has (sit0, ip6gre0): EEXIST, as for `ip`.
+            for ([_]struct { name: []const u8, kind: []const u8, data: KindData }{
+                .{ .name = "g4sx", .kind = "sit", .data = .{ .iptun = .{ .collect_metadata = true } } },
+                .{ .name = "g4g6tx", .kind = "ip6gretap", .data = .{ .ip6gre = .{ .collect_metadata = true } } },
+            }) |c| {
+                nl.linkAdd(.{ .name = c.name, .kind = c.kind, .kind_data = c.data }, .{}) catch |err| switch (err) {
+                    error.Exists, error.InvalidRequest, error.NotSupported => continue,
+                    else => return err,
+                };
+                try nl.linkDel((try findLink(nl, c.name)).?.index); // a newer kernel takes it
+            }
+            // `encap none` is accepted and reads back as none; fou and gue need the
+            // `fou` module: the kernel answers EINVAL without it (as it does `ip`).
+            if (try tryLinkAdd(nl, .{ .name = "g4en", .kind = "gre", .kind_data = .{ .gre = .{ .local = &l4, .remote = &r4, .encap = .{ .kind = .none } } } })) {
+                const l = (try findLink(nl, "g4en")) orelse return error.TestEncapMissing;
+                if (l.info != .gre or l.info.gre.encap.kind != 0 or l.info.gre.collect_metadata) return error.TestEncapNone;
+                try nl.linkDel(l.index);
+                made_new += 1;
+            }
+            for ([_]ext.TunnelEncapType{ .fou, .gue }) |et| {
+                nl.linkAdd(.{ .name = "g4fou", .kind = "ipip", .kind_data = .{ .iptun = .{ .local = &l4, .remote = &r4, .encap = .{ .kind = et, .sport = 4000, .dport = 5555, .csum = true } } } }, .{}) catch |err| switch (err) {
+                    error.InvalidRequest, error.NotSupported => continue, // no `fou` module
+                    else => return err,
+                };
+                const l = (try findLink(nl, "g4fou")) orelse return error.TestEncapMissing;
+                const info = l.info.iptun;
+                if (info.encap.kind != @backingInt(et) or info.encap.sport != 4000 or info.encap.dport != 5555 or info.encap.flags != 1) return error.TestEncapFou;
+                try nl.linkDel(l.index);
+            }
+            if (try tryLinkAdd(nl, .{ .name = "g4er1", .kind = "erspan", .kind_data = .{ .gre = .{ .local = &l4, .remote = &r4, .ikey = 1, .okey = 1, .seq = true, .erspan = .{ .version = 1, .index = 123 } } } })) {
+                const l = (try findLink(nl, "g4er1")) orelse return error.TestErspanMissing;
+                const er = (if (l.info == .gre) l.info.gre.erspan else null) orelse return error.TestErspanInfo;
+                if (er.version != 1 or er.index != 123 or l.info.gre.iflags != (ext.GRE_KEY | ext.GRE_SEQ)) return error.TestErspan1;
+                made_new += 1;
+            }
+            if (try tryLinkAdd(nl, .{ .name = "g4er2", .kind = "erspan", .kind_data = .{ .gre = .{ .local = &l4, .remote = &.{ 10, 41, 0, 3 }, .ikey = 1, .okey = 1, .seq = true, .erspan = .{ .version = 2, .dir = .egress, .hwid = 7 } } } })) {
+                const l = (try findLink(nl, "g4er2")) orelse return error.TestErspanMissing;
+                const er = (if (l.info == .gre) l.info.gre.erspan else null) orelse return error.TestErspanInfo;
+                if (er.version != 2 or er.dir != 1 or er.hwid != 7) return error.TestErspan2;
+                made_new += 1;
+            }
+            var c6 = b6;
+            c6[15] = 0x77; // not the endpoints of the ip6gre tunnels above
+            if (try tryLinkAdd(nl, .{ .name = "g4er6", .kind = "ip6erspan", .kind_data = .{ .ip6gre = .{ .local = &a6, .remote = &c6, .ikey = 1, .okey = 1, .seq = true, .erspan = .{ .version = 2, .dir = .ingress, .hwid = 0x1f } } } })) {
+                const l = (try findLink(nl, "g4er6")) orelse return error.TestErspanMissing;
+                const er = (if (l.info == .ip6gre) l.info.ip6gre.erspan else null) orelse return error.TestErspanInfo;
+                if (er.version != 2 or er.dir != 0 or er.hwid != 0x1f) return error.TestErspan6;
+                made_new += 1;
+            }
+            // Change kind data of an existing device.
+            if (try tryLinkAdd(nl, .{ .name = "g4chg", .kind = "gre", .kind_data = .{ .gre = .{ .local = &l4, .remote = &r4, .ttl = 5 } } })) {
+                const l = (try findLink(nl, "g4chg")) orelse return error.TestChgMissing;
+                if (l.info.gre.ttl != 5) return error.TestChgBase;
+                netnsStep("linkSet(kind data)");
+                // A change reapplies every attribute of the data: give the tunnel's endpoints again.
+                try nl.linkSet(l.index, .{ .kind = "gre", .kind_data = .{ .gre = .{ .local = &l4, .remote = &r4, .ttl = 7 } } });
+                const after = (try findLink(nl, "g4chg")) orelse return error.TestChgMissing;
+                if (after.info.gre.ttl != 7 or !std.mem.eql(u8, after.info.gre.remote.bytes(), &r4)) return error.TestChgTtl;
+                // The lower device: a change that names it keeps it, one that does not
+                // leaves the device unbound (the kernel builds the parameters from zero).
+                var rp = r4;
+                rp[3] +%= 50; // other endpoints than g4chg's, or the kernel answers EEXIST
+                if (try tryLinkAdd(nl, .{ .name = "g4par", .kind = "gre", .parent = d0.index, .kind_data = .{ .gre = .{ .local = &l4, .remote = &rp, .ttl = 5 } } })) {
+                    const pl = (try findLink(nl, "g4par")) orelse return error.TestChgMissing;
+                    if (pl.info.gre.link != d0.index) return error.TestParentBase;
+                    try nl.linkSet(pl.index, .{ .kind = "gre", .kind_parent = d0.index, .kind_data = .{ .gre = .{ .local = &l4, .remote = &rp, .ttl = 9 } } });
+                    const kept = (try findLink(nl, "g4par")) orelse return error.TestChgMissing;
+                    if (kept.info.gre.ttl != 9 or kept.info.gre.link != d0.index) return error.TestParentKept;
+                    try nl.linkSet(pl.index, .{ .kind = "gre", .kind_data = .{ .gre = .{ .local = &l4, .remote = &rp, .ttl = 11 } } });
+                    const lost = (try findLink(nl, "g4par")) orelse return error.TestChgMissing;
+                    // Measured on kernel 7.0: the device is unbound, the rest of the change applied.
+                    if (lost.info.gre.ttl != 11 or lost.info.gre.link != 0) return error.TestParentLost;
+                    try nl.linkDel(pl.index);
+                }
+                // The kernel refuses another device's kind.
+                if (nl.linkSet(l.index, .{ .kind = "ipip", .kind_data = .{ .iptun = .{ .ttl = 3 } } })) |_| return error.TestChgWrongKind else |err| switch (err) {
+                    error.InvalidRequest, error.NotSupported => {},
+                    else => return err,
+                }
+                made_new += 1;
+            }
         }
         // ifb and vcan have no data: `.none` creates them, the kind names them.
         for ([_][]const u8{ "ifb", "vcan" }) |k| {

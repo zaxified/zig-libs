@@ -946,6 +946,14 @@ pub const NewSpec = struct {
     tcp_state: ?TcpState = null,
     tcp_flags_orig: ?TcpFlags = null,
     tcp_flags_reply: ?TcpFlags = null,
+    /// `CTA_HELP` / `CTA_HELP_NAME` — attach the named conntrack helper
+    /// (`ftp`, `sip`, …) to the new entry, so that it can be a master of
+    /// expectations (the kernel refuses `createExpect` for one without).
+    /// 1 to 15 bytes, no NUL; the NUL is added on the wire. A name the kernel
+    /// does not know is refused by it (`error.NotSupported`), and a known
+    /// name whose module is not loaded makes it try `request_module`. The
+    /// helper's private data (`CTA_HELP_INFO`) is not settable here.
+    helper: ?[]const u8 = null,
 };
 
 /// Build an `IPCTNL_MSG_CT_NEW` request. `flags` selects the semantics:
@@ -954,7 +962,12 @@ pub const NewSpec = struct {
 /// updates an existing one.
 ///
 /// Attribute order matches conntrack-tools byte for byte: tuples, status,
-/// timeout, mark, protoinfo, zone.
+/// timeout, mark, protoinfo, zone. `CTA_HELP` sits after the protoinfo and
+/// before the zone. `conntrack -I` has no helper option, but a request of
+/// tuples, timeout and helper is byte-identical to florianl/go-conntrack's
+/// frame (helper last); where the helper stands relative to status, mark,
+/// protoinfo and zone was not captured and is ours — the kernel parses
+/// attributes by type.
 pub fn buildNewRequest(
     gpa: std.mem.Allocator,
     seq: u32,
@@ -963,6 +976,7 @@ pub fn buildNewRequest(
     spec: NewSpec,
 ) BuildError![]u8 {
     var list: std.ArrayList(u8) = .empty;
+    if (spec.helper) |h| try checkName(h, 15);
     errdefer list.deinit(gpa);
     const hdr = try codec.appendHeader(gpa, &list, msg_ct_new, flags, seq, 0);
     try appendNfgenmsg(gpa, &list, family, 0);
@@ -991,9 +1005,32 @@ pub fn buildNewRequest(
         try codec.nestEnd(&list, tcp_off);
         try codec.nestEnd(&list, pi_off);
     }
+    if (spec.helper) |h| {
+        const off = try codec.nestBegin(gpa, &list, codec.NLA_F_NESTED | CTA.HELP);
+        try appendStrz(gpa, &list, CTA_HELP.NAME, h);
+        try codec.nestEnd(&list, off);
+    }
     if (spec.zone) |z| try codec.appendAttrBe16(gpa, &list, CTA.ZONE, z);
     codec.finishHeader(&list, hdr);
     return list.toOwnedSlice(gpa);
+}
+
+/// A helper or function name must be 1..`max` bytes without a NUL.
+pub fn checkName(name: []const u8, max: usize) BuildError!void {
+    if (name.len == 0 or name.len > max) return error.InvalidName;
+    if (std.mem.findScalar(u8, name, 0) != null) return error.InvalidName;
+}
+
+/// A NUL-terminated string attribute (`NLA_NUL_STRING`): the kernel refuses
+/// (`EINVAL`) one with no NUL in it. ti-mo/conntrack leaves the NUL out and
+/// so cannot send a helper name; florianl/go-conntrack and
+/// libnetfilter_conntrack send it.
+pub fn appendStrz(gpa: std.mem.Allocator, list: *std.ArrayList(u8), attr_type: u16, s: []const u8) BuildError!void {
+    const z = try gpa.alloc(u8, s.len + 1);
+    defer gpa.free(z);
+    @memcpy(z[0..s.len], s);
+    z[s.len] = 0;
+    try codec.appendAttr(gpa, list, attr_type, z);
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -1015,6 +1052,34 @@ fn newPayload(gpa: std.mem.Allocator, family: Family, attrs: []const u8) ![]u8 {
     try appendNfgenmsg(gpa, &list, family, 0);
     try list.appendSlice(gpa, attrs);
     return list.toOwnedSlice(gpa);
+}
+
+// Captured from florianl/go-conntrack v0.7.0 `Create(Conntrack, …, Con{Origin, Reply, Timeout, Helper})`
+// (MIT) with `nlmon` in `unshare -rn` (kernel 7.0); `nlmsg_seq`, `nlmsg_pid` and `res_id` rewritten to 0.
+const florianl_ct_new_helper = "\x90\x00\x00\x00\x00\x01\x05\x06\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x34\x00\x01\x80" ++ "\x14\x00\x01\x80\x08\x00\x01\x00\x01\x02\x03\x04\x08\x00\x02\x00\x05\x06\x07\x08\x1c\x00\x02\x80" ++ "\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x0f\xa0\x00\x00\x06\x00\x03\x00\x00\x15\x00\x00" ++ "\x34\x00\x02\x80\x14\x00\x01\x80\x08\x00\x01\x00\x05\x06\x07\x08\x08\x00\x02\x00\x01\x02\x03\x04" ++ "\x1c\x00\x02\x80\x05\x00\x01\x00\x06\x00\x00\x00\x06\x00\x02\x00\x00\x15\x00\x00\x06\x00\x03\x00" ++ "\x0f\xa0\x00\x00\x08\x00\x07\x00\x00\x00\x01\x2c\x0c\x00\x05\x80\x08\x00\x01\x00\x66\x74\x70\x00";
+
+test "buildNewRequest: CTA_HELP is byte-identical to florianl/go-conntrack's frame" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    const o: Tuple = .{ .src = .{ .v4 = .{ 1, 2, 3, 4 } }, .dst = .{ .v4 = .{ 5, 6, 7, 8 } }, .proto = IPPROTO.TCP, .src_port = 4000, .dst_port = 21 };
+    const got = try buildNewRequest(testing.allocator, 0, .ipv4, codec.NLM_F_REQUEST | codec.NLM_F_ACK |
+        codec.NLM_F_EXCL | codec.NLM_F_CREATE, .{ .orig = o, .reply = o.invert(), .timeout = 300, .helper = "ftp" });
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u8, florianl_ct_new_helper, got);
+    // Without the helper the same request is the frame minus its last 12 bytes.
+    const plain = try buildNewRequest(testing.allocator, 0, .ipv4, codec.NLM_F_REQUEST | codec.NLM_F_ACK |
+        codec.NLM_F_EXCL | codec.NLM_F_CREATE, .{ .orig = o, .reply = o.invert(), .timeout = 300 });
+    defer testing.allocator.free(plain);
+    try testing.expectEqualSlices(u8, florianl_ct_new_helper[16 + 4 .. florianl_ct_new_helper.len - 12], plain[16 + 4 ..]);
+    // And the decoder reads the helper back out of what the builder wrote.
+    const f = try decodeFlow(got[codec.header_len..]);
+    try testing.expectEqualStrings("ftp", f.helper.?.slice());
+}
+
+test "buildNewRequest: a helper name is 1 to 15 bytes with no NUL" {
+    const o: Tuple = .{ .src = .{ .v4 = .{ 1, 2, 3, 4 } }, .dst = .{ .v4 = .{ 5, 6, 7, 8 } }, .proto = IPPROTO.TCP, .src_port = 4000, .dst_port = 21 };
+    for ([_][]const u8{ "", "0123456789abcdef", "a\x00b" }) |bad| {
+        try testing.expectError(error.InvalidName, buildNewRequest(testing.allocator, 0, .ipv4, 0, .{ .orig = o, .reply = o, .helper = bad }));
+    }
 }
 
 test "nfgenmsg res_id is big-endian both ways" {
