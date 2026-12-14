@@ -52,11 +52,7 @@ pub const Image = struct {
     /// usually padded and this is the field that makes such a buffer work.
     stride: u32,
 
-    fn at(self: Image, x: u32, y: u32) u8 {
-        return self.luma[self.index(x, y)];
-    }
-
-    /// Pixel offset of (x, y) into `luma`. Split out of `at` so the arithmetic
+    /// Pixel offset of (x, y) into `luma`. On its own so the arithmetic
     /// itself — the part the auditor found wrong — is callable, and testable,
     /// without needing a real backing buffer the size of the index it produces.
     ///
@@ -273,10 +269,14 @@ fn validate(img: Image, scratch: []u8) Error!void {
 pub fn scan(img: Image, scratch: []u8) Error!Found {
     try validate(img, scratch);
     var ws = Workspace.carve(img, scratch);
-    binarize(img, &ws.bits, ws.means);
-    const r = scanBits(&ws);
-    if (r.found) |f| return f;
-    return Error.NotFound;
+    var views: Views = .{ .img = img };
+    var best: ?Found = null;
+    while (views.next(&ws)) {
+        const r = scanBits(&ws);
+        if (r.readable) return r.found.?;
+        best = r.found orelse best;
+    }
+    return best orelse Error.NotFound;
 }
 
 /// Which retry of `scanAny` produced the result.
@@ -312,41 +312,51 @@ pub const ScannedAny = struct {
 
 /// `scan`, then — only if that finds no readable symbol — the inverted image,
 /// the mirrored one, and both, in that order (the ZXing-style retries), each
-/// gated by `opts`. Binarisation runs once; the retries flip or mirror the
-/// binarised bitmap in the caller's scratch, so a first-attempt success costs
-/// exactly what `scan` costs. If no attempt yields a *readable* grid but the
-/// plain one yielded a best-effort grid, that grid is returned with
-/// `.transform = .none`, as `scan` would have.
+/// gated by `opts`. The retries flip or mirror the binarised bitmap in the
+/// caller's scratch, so a first-attempt success costs exactly what `scan` costs.
+/// A noisy frame has two bitmaps (`Views`) and all of them are tried on each. If
+/// no attempt yields a *readable* grid but a plain one yielded a best-effort
+/// grid, that grid is returned with `.transform = .none`, as `scan` would have.
 pub fn scanAny(img: Image, scratch: []u8, opts: ScanOptions) Error!ScannedAny {
     try validate(img, scratch);
     var ws = Workspace.carve(img, scratch);
-    binarize(img, &ws.bits, ws.means);
+    var views: Views = .{ .img = img };
+    var best: ?Found = null;
+    while (views.next(&ws)) {
+        if (scanTransforms(&ws, opts, &best)) |got| return got;
+    }
+    if (best) |f| return .{ .found = f, .transform = .none };
+    return Error.NotFound;
+}
 
-    const first = scanBits(&ws);
-    if (first.found) |f| if (first.readable) return .{ .found = f, .transform = .none };
+/// The four attempts of `scanAny` on one bitmap: the readable one, or null. The plain attempt's
+/// unreadable grid, if it has one, goes to `best`. Leaves the bitmap flipped or mirrored.
+fn scanTransforms(ws: *Workspace, opts: ScanOptions, best: *?Found) ?ScannedAny {
+    const first = scanBits(ws);
+    if (first.readable) return .{ .found = first.found.?, .transform = .none };
+    best.* = first.found orelse best.*;
 
     // Bitmap state walks: plain -> inverted -> mirrored -> inverted+mirrored,
     // so each retry is one cheap in-place pass over the bitmap.
     if (opts.try_inverted) {
         ws.bits.invert();
-        const r = scanBits(&ws);
+        const r = scanBits(ws);
         if (r.found) |f| if (r.readable) return .{ .found = f, .transform = .inverted };
         if (opts.try_mirrored) {
             ws.bits.invert();
             ws.bits.mirror();
-            const r2 = scanBits(&ws);
+            const r2 = scanBits(ws);
             if (r2.found) |f| if (r2.readable) return .{ .found = f, .transform = .mirrored };
             ws.bits.invert();
-            const r3 = scanBits(&ws);
+            const r3 = scanBits(ws);
             if (r3.found) |f| if (r3.readable) return .{ .found = f, .transform = .inverted_mirrored };
         }
     } else if (opts.try_mirrored) {
         ws.bits.mirror();
-        const r = scanBits(&ws);
+        const r = scanBits(ws);
         if (r.found) |f| if (r.readable) return .{ .found = f, .transform = .mirrored };
     }
-    if (first.found) |f| return .{ .found = f, .transform = .none };
-    return Error.NotFound;
+    return null;
 }
 
 /// How many symbols `scanAll` looks for at most: `out` beyond this is unused.
@@ -374,29 +384,36 @@ pub fn scanAll(img: Image, scratch: []u8, out: []Found, opts: ScanOptions) Error
     const cap = out[0..@min(out.len, max_symbols)];
     if (cap.len == 0) return Error.NotFound;
     var ws = Workspace.carve(img, scratch);
-    binarize(img, &ws.bits, ws.means);
+    var views: Views = .{ .img = img };
+    while (views.next(&ws)) {
+        if (scanManyTransforms(&ws, cap, opts)) |got| return got;
+    }
+    return Error.NotFound;
+}
 
-    var n = scanBitsMany(&ws, cap);
+/// The four attempts of `scanAll` on one bitmap: the first that has a readable symbol, or null.
+fn scanManyTransforms(ws: *Workspace, cap: []Found, opts: ScanOptions) ?ScannedAll {
+    var n = scanBitsMany(ws, cap);
     if (n != 0) return .{ .found = cap[0..n], .transform = .none };
     if (opts.try_inverted) {
         ws.bits.invert();
-        n = scanBitsMany(&ws, cap);
+        n = scanBitsMany(ws, cap);
         if (n != 0) return .{ .found = cap[0..n], .transform = .inverted };
         if (opts.try_mirrored) {
             ws.bits.invert();
             ws.bits.mirror();
-            n = scanBitsMany(&ws, cap);
+            n = scanBitsMany(ws, cap);
             if (n != 0) return .{ .found = cap[0..n], .transform = .mirrored };
             ws.bits.invert();
-            n = scanBitsMany(&ws, cap);
+            n = scanBitsMany(ws, cap);
             if (n != 0) return .{ .found = cap[0..n], .transform = .inverted_mirrored };
         }
     } else if (opts.try_mirrored) {
         ws.bits.mirror();
-        n = scanBitsMany(&ws, cap);
+        n = scanBitsMany(ws, cap);
         if (n != 0) return .{ .found = cap[0..n], .transform = .mirrored };
     }
-    return Error.NotFound;
+    return null;
 }
 
 /// The area one found symbol covers, in its own axes (along tl->tr and tl->bl,
@@ -596,9 +613,93 @@ fn readable(m: *const qr.Matrix) bool {
 // symbol. The block size is 8x8 and each block's threshold is smoothed over its
 // neighbours, so a block that happens to be entirely dark (inside a finder)
 // inherits a sane threshold instead of inventing one from its own flat contents.
+//
+// "Flat" is a fixed contrast, and that is what pixel noise breaks: +-15 of it gives
+// every block of plain paper a range over `min_contrast`, the paper then gets a
+// threshold of its own in the middle of its noise and turns into specks, and the
+// specks near the symbol pull its thresholds as well. So a noisy frame is
+// binarised a second way (`binarizeSmoothed`): every pixel is the mean of its 3x3
+// neighbourhood, and what counts as flat is measured on the frame.
 
 const block_shift = 3; // 8x8
 const min_contrast = 24; // below this a block is treated as flat
+
+/// A frame is noisy when its blocks have at least this range where nothing is drawn.
+const noisy_range = 16;
+
+/// In a smoothed frame a block has an edge when its range is this many times (in tenths) that of
+/// the quiet blocks. The reads hardly change between 20 and 34 (SPEC, "Pixel noise").
+const edge_over_noise = 25;
+
+/// How many blocks have each range (highest pixel minus lowest).
+const Ranges = [256]u32;
+
+/// The bitmaps a frame is searched in, one after another, in the caller's scratch: for a clean
+/// frame the plain one; for a noisy one the smoothed one and then, for what the smoothing welded
+/// together, the plain one.
+const Views = struct {
+    img: Image,
+    state: enum { start, plain_left, done } = .start,
+
+    fn next(v: *Views, ws: *Workspace) bool {
+        switch (v.state) {
+            .start => {
+                var ranges: Ranges = undefined;
+                const global = measure(v.img, ws.means, &ranges);
+                if (isNoisy(&ranges)) {
+                    binarizeSmoothed(v.img, &ws.bits, ws.means);
+                    v.state = .plain_left;
+                } else {
+                    threshold(v.img, &ws.bits, ws.means, global, .plain);
+                    v.state = .done;
+                }
+                return true;
+            },
+            .plain_left => {
+                binarize(v.img, &ws.bits, ws.means);
+                v.state = .done;
+                return true;
+            },
+            .done => return false,
+        }
+    }
+};
+
+/// Whether blocks with nothing drawn in them have a range of their own. Two signs, because each
+/// has a blind spot: the quietest tenth of the blocks is not quiet (blind to a frame with a
+/// saturated sky or black bars), or most blocks that have any range have less than half the
+/// strongest one (blind to noise as strong as that).
+fn isNoisy(ranges: *const Ranges) bool {
+    var total: u32 = 0;
+    for (ranges) |c| total += c;
+    if (quantile(ranges, 0, total / 10) >= noisy_range) return true;
+
+    const strongest = highest(ranges);
+    var live: u32 = 0;
+    var weak: u32 = 0;
+    for (ranges[noisy_range..], noisy_range..) |c, range| {
+        live += c;
+        if (range * 2 < strongest) weak += c;
+    }
+    return weak * 2 > live;
+}
+
+/// The range that `rank` of the blocks counted from `from` up lie below.
+fn quantile(ranges: *const Ranges, from: usize, rank: u32) u32 {
+    var below: u32 = 0;
+    for (ranges[from..], from..) |c, range| {
+        below += c;
+        if (below > rank) return @intCast(range);
+    }
+    return 0;
+}
+
+/// The largest range any block has.
+fn highest(ranges: *const Ranges) u32 {
+    var top: u32 = ranges.len - 1;
+    while (top > 0 and ranges[top] == 0) top -= 1;
+    return top;
+}
 
 const Bitmap = struct {
     bits: []u8,
@@ -648,49 +749,139 @@ const Bitmap = struct {
 /// frame and was NotFound at (1000, 1000), and the module's own README opened
 /// with a 1920x1080 example.
 fn binarize(img: Image, out: *Bitmap, means: []u8) void {
+    var ranges: Ranges = undefined;
+    const global = measure(img, means, &ranges);
+    threshold(img, out, means, global, .plain);
+}
+
+/// How a pixel is looked at: as it is, or as the mean of the 3x3 pixels around it.
+const Look = enum { plain, smooth };
+
+/// The pixels `x0 .. x0 + n` (a block's, so at most 8) of row `y` under `look`; `buf` is the room
+/// for computed ones.
+fn blockRow(img: Image, x0: u32, n: u32, y: u32, comptime look: Look, buf: *[8]u8) []const u8 {
+    const row = img.luma[img.index(0, y)..][0..img.width];
+    if (look == .plain) return row[x0..][0..n];
+
+    // Each column of three, one column more on either side. At the border the edge pixels count again.
+    const above = img.luma[img.index(0, y -| 1)..][0..img.width];
+    const below = img.luma[img.index(0, @min(y + 1, img.height - 1))..][0..img.width];
+    var columns: [10]u16 = undefined;
+    if (x0 > 0 and n == 8 and x0 + 8 < img.width) {
+        const a: @Vector(10, u8) = above[x0 - 1 ..][0..10].*;
+        const b: @Vector(10, u8) = row[x0 - 1 ..][0..10].*;
+        const c: @Vector(10, u8) = below[x0 - 1 ..][0..10].*;
+        columns = @as(@Vector(10, u16), a) + @as(@Vector(10, u16), b) + @as(@Vector(10, u16), c);
+    } else for (columns[0 .. n + 2], 0..) |*column, i| {
+        const x = @min(x0 + @as(u32, @intCast(i)) -| 1, img.width - 1);
+        column.* = @as(u16, above[x]) + row[x] + below[x];
+    }
+    for (buf[0..n], columns[0..n], columns[1..][0..n], columns[2..][0..n]) |*out, l, m, r| {
+        out.* = @intCast((l + m + r) / 9);
+    }
+    return buf[0..n];
+}
+
+/// What one block holds.
+const Block = struct { lo: u8, hi: u8, mean: u8 };
+
+fn blockOf(img: Image, bx: usize, by: usize, comptime look: Look) Block {
+    const x0: u32 = @intCast(bx << block_shift);
+    const y0: u32 = @intCast(by << block_shift);
+    const x1 = @min(x0 + 8, img.width);
+    const y1 = @min(y0 + 8, img.height);
+    var sum: u32 = 0;
+    var lo: u8 = 255;
+    var hi: u8 = 0;
+    var buf: [8]u8 = undefined;
+    var y = y0;
+    while (y < y1) : (y += 1) {
+        for (blockRow(img, x0, x1 - x0, y, look, &buf)) |v| {
+            sum += v;
+            lo = @min(lo, v);
+            hi = @max(hi, v);
+        }
+    }
+    return .{ .lo = lo, .hi = hi, .mean = @intCast(sum / ((x1 - x0) * (y1 - y0))) };
+}
+
+/// The mean of every block that has an edge into `means` (0 for a flat one) and how many blocks
+/// have each range into `ranges`. Returns the threshold for a place with no edge near it.
+fn measure(img: Image, means: []u8, ranges: *Ranges) u8 {
     const bw = blockCount(img.width);
     const bh = blockCount(img.height);
-
+    ranges.* = @splat(0);
     var global_sum: u64 = 0;
     var global_n: u64 = 0;
-
     for (0..bh) |by| {
         for (0..bw) |bx| {
-            const x0: u32 = @intCast(bx << block_shift);
-            const y0: u32 = @intCast(by << block_shift);
-            const x1 = @min(x0 + 8, img.width);
-            const y1 = @min(y0 + 8, img.height);
-            var sum: u32 = 0;
-            var lo: u8 = 255;
-            var hi: u8 = 0;
-            var n: u32 = 0;
-            var y = y0;
-            while (y < y1) : (y += 1) {
-                var x = x0;
-                while (x < x1) : (x += 1) {
-                    const v = img.at(x, y);
-                    sum += v;
-                    lo = @min(lo, v);
-                    hi = @max(hi, v);
-                    n += 1;
-                }
-            }
-            const mean: u8 = @intCast(sum / @max(n, 1));
+            const b = blockOf(img, bx, by, .plain);
+            ranges[b.hi - b.lo] += 1;
             // A flat block carries no edge; marking it as such lets the smoothing
-            // pass below give it a neighbour's threshold rather than splitting
-            // noise into modules.
-            means[by * bw + bx] = if (hi - lo >= min_contrast) mean else 0;
-            if (hi - lo >= min_contrast) {
-                global_sum += mean;
+            // pass in `threshold` give it a neighbour's threshold rather than
+            // splitting noise into modules.
+            const edge = b.hi - b.lo >= min_contrast;
+            means[by * bw + bx] = if (edge) b.mean else 0;
+            if (edge) {
+                global_sum += b.mean;
                 global_n += 1;
             }
         }
     }
-    const global: u8 = if (global_n > 0) @intCast(global_sum / global_n) else 128;
+    return if (global_n > 0) @intCast(global_sum / global_n) else 128;
+}
 
+/// `binarize` for a noisy frame. Each pixel is its 3x3 mean, which takes two thirds of the noise
+/// away; an edge is a range well over that of the blocks where nothing is drawn, instead of a
+/// fixed one; and a block's threshold is the middle of its range, not its mean, which leans to
+/// whichever colour has more of the block.
+fn binarizeSmoothed(img: Image, out: *Bitmap, means: []u8) void {
+    const blocks = blockCount(img.width) * blockCount(img.height);
+    const bw = blockCount(img.width);
+    // The ranges are needed once more when the limit is known. The bitmap is not written yet and
+    // has room for them: 8 pixels a byte against 64 a block, and `validate` refuses the sizes
+    // (under 21) where a partial block could matter.
+    const range_of = out.bits[0..blocks];
+    var ranges: Ranges = @splat(0);
+    for (means[0..blocks], range_of, 0..) |*middle, *range, i| {
+        const b = blockOf(img, i % bw, i / bw, .smooth);
+        middle.* = @intCast((@as(u32, b.lo) + b.hi) / 2);
+        range.* = b.hi - b.lo;
+        ranges[range.*] += 1;
+    }
+    const limit = edgeLimit(&ranges);
+
+    var global_sum: u64 = 0;
+    var global_n: u64 = 0;
+    for (means[0..blocks], range_of) |*middle, range| {
+        if (range >= limit) {
+            global_sum += middle.*;
+            global_n += 1;
+        } else middle.* = 0;
+    }
+    // With no edge in the frame there is nothing to see, and 0 makes every pixel light: a threshold
+    // anywhere near the paper would cut its noise into specks for the finder search to go through.
+    threshold(img, out, means, if (global_n > 0) @intCast(global_sum / global_n) else 0, .smooth);
+}
+
+/// The range from which a block of a smoothed noisy frame has an edge. The noise is the quietest
+/// tenth of the blocks that have any range at all (a saturated area has none and says nothing
+/// about it). In a frame of paper and noise no block reaches it, and the bitmap stays one colour.
+fn edgeLimit(ranges: *const Ranges) u32 {
+    const still = 4;
+    var live: u32 = 0;
+    for (ranges[still..]) |c| live += c;
+    const noise = quantile(ranges, still, live / 10);
+    return @max(min_contrast, noise * edge_over_noise / 10);
+}
+
+/// Write the bitmap: a pixel is dark when it is below the average of the blocks with an edge in
+/// the 5x5 around its own, or below `global` when there is none.
+fn threshold(img: Image, out: *Bitmap, means: []const u8, global: u8, comptime look: Look) void {
+    const bw = blockCount(img.width);
+    const bh = blockCount(img.height);
     for (0..bh) |by| {
         for (0..bw) |bx| {
-            // 5x5 neighbourhood average over the blocks that had contrast.
             var sum: u32 = 0;
             var n: u32 = 0;
             var dy: i32 = -2;
@@ -706,18 +897,16 @@ fn binarize(img: Image, out: *Bitmap, means: []u8) void {
                     n += 1;
                 }
             }
-            const threshold: u8 = if (n > 0) @intCast(sum / n) else global;
+            const limit: u8 = if (n > 0) @intCast(sum / n) else global;
 
             const x0: u32 = @intCast(bx << block_shift);
             const y0: u32 = @intCast(by << block_shift);
             const x1 = @min(x0 + 8, img.width);
             const y1 = @min(y0 + 8, img.height);
+            var buf: [8]u8 = undefined;
             var y = y0;
             while (y < y1) : (y += 1) {
-                var x = x0;
-                while (x < x1) : (x += 1) {
-                    out.set(x, y, img.at(x, y) < threshold);
-                }
+                for (blockRow(img, x0, x1 - x0, y, look, &buf), x0..) |v, x| out.set(@intCast(x), y, v < limit);
             }
         }
     }
@@ -5915,4 +6104,553 @@ test "scanAll: a sheet of labels of one size, some wrecked, gives every readable
         for (case.wrecked) |w| want &= ~(@as(u64, 1) << @intCast(w));
         try t.expectEqual(want, try textMask(got.found, &names));
     }
+}
+
+// ── pixel noise (2026-12-14) ────────────────────────────────────────────────
+
+/// A clean render (0 and 255) as a sensor gives it: the paint at `dark` and `light`, uniform noise
+/// of +-`amp` on every pixel.
+fn addNoise(img: Image, pixels: []u8, dark: i32, light: i32, amp: i32, seed: u64) void {
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    for (0..img.height) |y| for (pixels[y * img.stride ..][0..img.width]) |*p| {
+        const v = dark + @divTrunc(@as(i32, p.*) * (light - dark), 255) + r.intRangeAtMost(i32, -amp, amp);
+        p.* = @intCast(std.math.clamp(v, 0, 255));
+    };
+}
+
+test "noisy symbols read with the painted grid: tilted, turned, at two contrasts" {
+    const t = std.testing;
+    for ([_]struct { u6, u32, f32, i32, i32, i32 }{
+        // version, scale, tilt, dark, light, noise. Before, none of these read but the last.
+        .{ 1, 8, 0, 60, 190, 60 },
+        .{ 6, 8, 30, 60, 190, 45 },
+        .{ 6, 8, 40, 0, 255, 90 },
+        .{ 10, 6, 20, 60, 190, 30 },
+        .{ 3, 6, 0, 0, 255, 0 },
+    }, 0..) |case, i| {
+        errdefer std.debug.print("case {d}\n", .{i});
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, "NOISE", .{ .ecc = .quartile, .version = case[0] });
+        var side: u32 = 0;
+        const img = renderProjective(&m, case[1], case[2], true, &EdgeScene.pixels, &side);
+        addNoise(img, &EdgeScene.pixels, case[3], case[4], case[5], i + 1);
+        const found = try scan(img, &EdgeScene.scratch);
+        try t.expectEqual(m.size, found.matrix.size);
+        // At most the few modules Reed-Solomon repairs; a wrong threshold flips hundreds.
+        try t.expect(gridDiff(&m, &found.matrix) <= 2);
+    }
+}
+
+/// A frame of 600x500 with symbols at given places, light ground.
+fn noisyScene(symbols: []const struct { text: []const u8, x: usize, y: usize }, amp: i32, seed: u64) !Image {
+    const w = 600;
+    const h = 500;
+    @memset(EdgeScene.pixels[0 .. w * h], 255);
+    for (symbols) |s| {
+        var m: qr.Matrix = undefined;
+        try qr.encode(&m, s.text, .{ .ecc = .quartile, .version = 2 });
+        var tile: [200 * 200]u8 = undefined;
+        const one = render(&m, 5, &tile);
+        blit(&EdgeScene.pixels, w, one, s.x, s.y);
+    }
+    const img: Image = .{ .luma = EdgeScene.pixels[0 .. w * h], .width = w, .height = h, .stride = w };
+    addNoise(img, &EdgeScene.pixels, 60, 190, amp, seed);
+    return img;
+}
+
+test "a small symbol in a large noisy frame reads: mild noise makes no threshold of its own on plain paper" {
+    // +-15 on a contrast of 130: an ordinary indoor frame. The paper's blocks have a range of 30,
+    // over `min_contrast`.
+    const t = std.testing;
+    for ([_]i32{ 15, 30, 60 }) |amp| {
+        errdefer std.debug.print("noise {d}\n", .{amp});
+        const img = try noisyScene(&.{.{ .text = "SMALL", .x = 330, .y = 250 }}, amp, 7);
+        var found = try scan(img, &EdgeScene.scratch);
+        var buf: [32]u8 = undefined;
+        try t.expectEqualStrings("SMALL", try qr.decode(&found.matrix, &buf));
+    }
+}
+
+test "scanAll and scanAny on noisy frames: both symbols, and the light-on-dark and mirrored ones" {
+    const t = std.testing;
+    const img = try noisyScene(&.{ .{ .text = "LEFT", .x = 20, .y = 30 }, .{ .text = "RIGHT", .x = 340, .y = 260 } }, 40, 3);
+    var out: [4]Found = undefined;
+    const all = try scanAll(img, &EdgeScene.scratch, &out, .{});
+    try t.expectEqual(Transform.none, all.transform);
+    try t.expectEqual(@as(usize, 2), all.found.len);
+
+    const one = try noisyScene(&.{.{ .text = "FLIPPED", .x = 200, .y = 150 }}, 40, 4);
+    for ([_]Transform{ .inverted, .inverted_mirrored, .mirrored }) |want| {
+        // In place, one step further each time: inverted, then mirrored too, then inverted back.
+        if (want == .inverted_mirrored) {
+            for (0..one.height) |y| std.mem.reverse(u8, EdgeScene.pixels[y * one.stride ..][0..one.width]);
+        } else for (EdgeScene.pixels[0..one.luma.len]) |*p| {
+            p.* = 255 - p.*;
+        }
+        var got = try scanAny(one, &EdgeScene.scratch, .{});
+        try t.expectEqual(want, got.transform);
+        var buf: [32]u8 = undefined;
+        try t.expectEqualStrings("FLIPPED", try qr.decode(&got.found.matrix, &buf));
+        const many = try scanAll(one, &EdgeScene.scratch, &out, .{});
+        try t.expectEqual(want, many.transform);
+        try t.expectEqual(@as(usize, 1), many.found.len);
+    }
+}
+
+test "a noisy frame with black bars, or a saturated sky, is still taken for noisy" {
+    // The bars are a quarter of the frame and have no noise, so the quietest tenth of the blocks is
+    // quiet and only the share of weak blocks shows the noise.
+    const t = std.testing;
+    const img = try noisyScene(&.{.{ .text = "BARS", .x = 200, .y = 160 }}, 20, 5);
+    @memset(EdgeScene.pixels[0 .. 64 * 600], 0);
+    @memset(EdgeScene.pixels[(500 - 60) * 600 .. 500 * 600], 0);
+    var ws = Workspace.carve(img, &EdgeScene.scratch);
+    var ranges: Ranges = undefined;
+    _ = measure(img, ws.means, &ranges);
+    try t.expectEqual(@as(u32, 0), quantile(&ranges, 0, 63 * 75 / 10));
+    try t.expect(isNoisy(&ranges));
+    var views: Views = .{ .img = img };
+    try t.expect(views.next(&ws));
+    try t.expect(scanBits(&ws).readable);
+}
+
+test "isNoisy: the quietest tenth at the limit, and more than half of the live blocks weak" {
+    const t = std.testing;
+    var r: Ranges = @splat(0);
+    // 100 blocks, the quietest tenth is the first 10: what counts is the 11th.
+    r[0] = 10;
+    r[noisy_range] = 90;
+    try t.expect(isNoisy(&r));
+    r[0] = 11;
+    r[noisy_range] = 0;
+    r[200] = 89;
+    try t.expect(!isNoisy(&r));
+    r = @splat(0);
+    r[noisy_range - 1] = 100;
+    try t.expect(!isNoisy(&r));
+
+    // Half of the blocks flat, so the first sign says no. Weak is under half the strongest (200).
+    r = @splat(0);
+    r[0] = 100;
+    r[99] = 51;
+    r[200] = 49;
+    try t.expect(isNoisy(&r));
+    r[99] = 50;
+    r[200] = 50; // exactly half
+    try t.expect(!isNoisy(&r));
+    r[99] = 0;
+    r[100] = 51; // exactly half the strongest is not weak
+    r[200] = 49;
+    try t.expect(!isNoisy(&r));
+    // Blocks under `noisy_range` are neither live nor weak.
+    r[100] = 0;
+    r[noisy_range - 1] = 60;
+    try t.expect(!isNoisy(&r));
+    // A frame that is one colour.
+    r = @splat(0);
+    r[0] = 10;
+    try t.expect(!isNoisy(&r));
+}
+
+test "edgeLimit: two and a half times the noise, at least min_contrast" {
+    const t = std.testing;
+    var r: Ranges = @splat(0);
+    r[0] = 500; // saturated: no word about the noise
+    r[3] = 500; // rounding, the same
+    r[40] = 90;
+    r[200] = 10;
+    try t.expectEqual(@as(u32, 100), edgeLimit(&r));
+    r[40] = 0;
+    r[4] = 90; // 2.5 x 4 is under the fixed contrast
+    try t.expectEqual(@as(u32, min_contrast), edgeLimit(&r));
+    // The noise is the quietest tenth, not the quietest block.
+    r = @splat(0);
+    r[10] = 11;
+    r[60] = 90;
+    r[255] = 1;
+    try t.expectEqual(@as(u32, 25), edgeLimit(&r)); // 102 blocks: the 11th quietest counts
+    r[10] = 10;
+    r[60] = 91;
+    try t.expectEqual(@as(u32, 150), edgeLimit(&r));
+    try t.expectEqual(@as(u32, min_contrast), edgeLimit(&@as(Ranges, @splat(0))));
+}
+
+/// Pixel (x, y) smoothed, through the block row that holds it.
+fn smoothAt(img: Image, x: u32, y: u32) u8 {
+    var buf: [8]u8 = undefined;
+    const x0 = x & ~@as(u32, 7);
+    return blockRow(img, x0, @min(8, img.width - x0), y, .smooth, &buf)[x - x0];
+}
+
+test "blockRow: the 3x3 mean, rounded down, edge pixels counted again at the border, stride respected" {
+    const t = std.testing;
+    // Widths that end a block short, exactly at its end and one past it; the padding would show.
+    var prng = std.Random.DefaultPrng.init(2);
+    for ([_]u32{ 3, 8, 9, 16, 17, 23, 24, 25, 26 }) |w| for ([_]u32{ 1, 2, 5 }) |h| {
+        const stride = w + 3;
+        var luma: [29 * 5]u8 = undefined;
+        for (&luma, 0..) |*p, i| p.* = if (i % stride >= w) 255 else prng.random().uintAtMost(u8, 120);
+        const img: Image = .{ .luma = luma[0 .. stride * h], .width = w, .height = h, .stride = stride };
+        for (0..h) |y| for (0..w) |x| {
+            var sum: u32 = 0;
+            for ([3]usize{ y -| 1, y, @min(y + 1, h - 1) }) |yy| for ([3]usize{ x -| 1, x, @min(x + 1, w - 1) }) |xx| {
+                sum += luma[yy * stride + xx];
+            };
+            try t.expectEqual(sum / 9, smoothAt(img, @intCast(x), @intCast(y)));
+            var buf: [8]u8 = undefined;
+            const x0 = x & ~@as(usize, 7);
+            const plain = blockRow(img, @intCast(x0), @intCast(@min(8, w - x0)), @intCast(y), .plain, &buf);
+            try t.expectEqual(luma[y * stride + x], plain[x - x0]);
+        };
+    };
+    const white: Image = .{ .luma = &@as([30 * 3]u8, @splat(255)), .width = 30, .height = 3, .stride = 30 };
+    for (0..30) |x| try t.expectEqual(@as(u8, 255), smoothAt(white, @intCast(x), 1));
+}
+
+test "binarizeSmoothed: the middle of a block's range is its threshold, and a frame of noise alone is one colour" {
+    const t = std.testing;
+    const side = 64;
+    var pixels: [side * side]u8 = undefined;
+    const img: Image = .{ .luma = &pixels, .width = side, .height = side, .stride = side };
+    var scratch: [scratchSize(side, side)]u8 = undefined;
+    var ws = Workspace.carve(img, &scratch);
+
+    // A dark line two pixels wide on light ground through the blocks on the left: the mean of a block leans to
+    // the light side (about 168), the middle does not (smoothed, the line is 93 at its darkest
+    // pixels: (200 + 93) / 2 = 146). A grey between the two is light by the one and dark by the other.
+    // On the right the paper only, with faint stripes for noise: what an edge is measured against.
+    for (&pixels, 0..) |*p, i| p.* = if (i % side >= 40) @as(u8, if (i % 8 < 4) 200 else 212) else if (i % 8 == 3 or i % 8 == 4) 40 else 200;
+    for (40..43) |y| for (16..19) |x| {
+        pixels[y * side + x] = 160;
+    };
+    binarizeSmoothed(img, &ws.bits, ws.means);
+    try t.expectEqual(@as(u8, 146), ws.means[0]);
+    try t.expect(ws.bits.get(3, 10) and ws.bits.get(4, 10));
+    try t.expect(!ws.bits.get(0, 10) and !ws.bits.get(7, 10));
+    try t.expectEqual(@as(u8, 160), smoothAt(img, 17, 41));
+    try t.expect(!ws.bits.get(17, 41));
+
+    // Paper and noise, bright and in the dark: no block is an edge, and every pixel is light.
+    var prng = std.Random.DefaultPrng.init(1);
+    for ([_]u8{ 180, 0, 98 }) |ground| {
+        for (&pixels) |*p| p.* = ground + prng.random().uintAtMost(u8, 60);
+        binarizeSmoothed(img, &ws.bits, ws.means);
+        for (ws.means) |v| try t.expectEqual(@as(u8, 0), v);
+        for (0..side) |y| for (0..side) |x| try t.expect(!ws.bits.get(@intCast(x), @intCast(y)));
+    }
+}
+
+test "Views: a clean frame has the plain bitmap only, a noisy one the smoothed and then the plain" {
+    const t = std.testing;
+    const n = comptime bitmapBytes(600, 500);
+    var want: [n]u8 = undefined;
+    for ([_]i32{ 0, 20 }) |amp| {
+        const img = try noisyScene(&.{.{ .text = "VIEWS", .x = 100, .y = 100 }}, amp, 6);
+        var ws = Workspace.carve(img, &EdgeScene.scratch);
+        var views: Views = .{ .img = img };
+        if (amp != 0) {
+            binarizeSmoothed(img, &ws.bits, ws.means);
+            @memcpy(&want, ws.bits.bits);
+            try t.expect(views.next(&ws));
+            try t.expectEqualSlices(u8, &want, ws.bits.bits);
+            ws.bits.invert(); // what `scanAny` leaves behind
+        }
+        var views_plain: Views = views;
+        binarize(img, &ws.bits, ws.means);
+        @memcpy(&want, ws.bits.bits);
+        @memset(ws.bits.bits, 0xaa);
+        try t.expect(views_plain.next(&ws));
+        try t.expectEqualSlices(u8, &want, ws.bits.bits);
+        try t.expect(!views_plain.next(&ws));
+    }
+}
+
+test "fuzz driver: QRSCAN_FUZZ (noisy)" {
+    try fz.fuzz_driver.run(fuzzNoisy, .{ .prefix = "QRSCAN_FUZZ", .name = "qrscan-noisy", .scale = 40 });
+}
+
+test "fuzz harness: noisy, 60 seeds, reaches every outcome" {
+    try NoisyMark.reach(fuzzNoisy, "qrscan-noisy", 60);
+}
+
+fn fuzzNoisySmith(_: void, smith: *std.testing.Smith) !void {
+    var script: [1024]u8 = undefined;
+    var src: testkit.fuzz.ScriptSource = .init(script[0..smith.slice(&script)]);
+    try fuzzNoisy(testkit.fuzz.ScriptSource, &src, std.testing.allocator);
+}
+test "fuzz: noisy, exploration" {
+    try std.testing.fuzz({}, fuzzNoisySmith, .{});
+}
+
+const NoisyMark = fz.Marker(enum { smoothed, plain, read, not_read, upside });
+
+/// A turned symbol under noise of any strength, at any contrast, in a frame with or without a flat
+/// area. Whatever is read is the text. With the noise at most a third of the contrast it must read.
+fn fuzzNoisy(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    _ = gpa;
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "NOISY", .{ .ecc = .quartile, .version = @intCast(1 + src.index(6)) });
+    var pixels: [530 * 530]u8 = undefined; // version 6 at 7 pixels is 514 wide
+    var side: u32 = 0;
+    const strong = src.value(bool);
+    const scale: u32 = src.valueRangeAtMost(u8, if (strong) 3 else 5, 7);
+    const img = renderRotated(&m, scale, @floatFromInt(src.valueRangeAtMost(u8, 0, 90)), &pixels, &side);
+    const contrast: i32 = src.valueRangeAtMost(u8, 60, 255);
+    const dark: i32 = @intCast(src.index(@intCast(256 - contrast)));
+    const amp: i32 = if (strong) src.valueRangeAtMost(u8, 0, 200) else @intCast(src.index(@intCast(@divTrunc(contrast, 3) + 1)));
+    const inverted = src.value(bool);
+    if (inverted) NoisyMark.mark(.upside);
+    addNoise(img, &pixels, if (inverted) dark + contrast else dark, if (inverted) dark else dark + contrast, amp, src.value(u32));
+
+    var scratch: [scratchSize(530, 530)]u8 = undefined;
+    const ws = Workspace.carve(img, &scratch);
+    var ranges: Ranges = undefined;
+    _ = measure(img, ws.means, &ranges);
+    if (isNoisy(&ranges)) NoisyMark.mark(.smoothed) else NoisyMark.mark(.plain);
+
+    var out: [64]u8 = undefined;
+    const text: ?[]const u8 = if (scanAny(img, &scratch, .{})) |got| blk: {
+        var fm = got.found.matrix;
+        break :blk qr.decode(&fm, &out) catch null;
+    } else |_| null;
+    if (text) |got| {
+        if (!std.mem.eql(u8, got, "NOISY")) return error.NoisySymbolDecodedToOtherText;
+        NoisyMark.mark(.read);
+    } else {
+        if (!strong) return error.ReadableSymbolNotRead;
+        NoisyMark.mark(.not_read);
+    }
+}
+
+// ── pixel noise: guards pinned by the 2026-12-14 delta mutation run ─────────
+
+/// A version `ver` symbol of "PROBE" at `scale` pixels a module in a light 600x500 frame,
+/// painted 60 / 190 with +-`amp` uniform noise.
+fn smallNoisyScene(ver: u6, scale: u32, amp: i32, seed: u64) !Image {
+    const w = 600;
+    const h = 500;
+    @memset(EdgeScene.pixels[0 .. w * h], 255);
+    var m: qr.Matrix = undefined;
+    try qr.encode(&m, "PROBE", .{ .ecc = .quartile, .version = ver });
+    var tile: [200 * 200]u8 = undefined;
+    const one = render(&m, scale, &tile);
+    blit(&EdgeScene.pixels, w, one, 200, 150);
+    const img: Image = .{ .luma = EdgeScene.pixels[0 .. w * h], .width = w, .height = h, .stride = w };
+    addNoise(img, &EdgeScene.pixels, 60, 190, amp, seed);
+    return img;
+}
+
+/// What each of the two bitmaps of a noisy frame gives, looked at one at a time.
+fn bothViews(img: Image) !struct { first: Attempt, second: Attempt } {
+    var ws = Workspace.carve(img, &EdgeScene.scratch);
+    var ranges: Ranges = undefined;
+    _ = measure(img, ws.means, &ranges);
+    try std.testing.expect(isNoisy(&ranges));
+    var views: Views = .{ .img = img };
+    try std.testing.expect(views.next(&ws));
+    const first = scanBits(&ws);
+    try std.testing.expect(views.next(&ws));
+    return .{ .first = first, .second = scanBits(&ws) };
+}
+
+test "noisy path: the second bitmap is tried when the smoothed one has no symbol, or one that cannot be read" {
+    // Modules of 2 pixels are welded together by the 3x3 mean; the plain bitmap still reads them.
+    const t = std.testing;
+    var buf: [32]u8 = undefined;
+    var out: [4]Found = undefined;
+
+    // The smoothed bitmap has no symbol at all.
+    const none = try smallNoisyScene(5, 2, 30, 4);
+    const v = try bothViews(none);
+    try t.expect(v.first.found == null and v.second.readable);
+    var any = try scanAny(none, &EdgeScene.scratch, .{});
+    try t.expectEqual(Transform.none, any.transform);
+    try t.expectEqualStrings("PROBE", try qr.decode(&any.found.matrix, &buf));
+    const all = try scanAll(none, &EdgeScene.scratch, &out, .{});
+    try t.expectEqual(@as(usize, 1), all.found.len);
+    try t.expectEqualStrings("PROBE", try qr.decode(&all.found[0].matrix, &buf));
+    var one = try scan(none, &EdgeScene.scratch);
+    try t.expectEqualStrings("PROBE", try qr.decode(&one.matrix, &buf));
+
+    // The smoothed bitmap has a grid that does not decode: it must not stop the search.
+    const bad = try smallNoisyScene(5, 2, 22, 1);
+    const w = try bothViews(bad);
+    try t.expect(w.first.found != null and !w.first.readable and w.second.readable);
+    any = try scanAny(bad, &EdgeScene.scratch, .{});
+    try t.expectEqualStrings("PROBE", try qr.decode(&any.found.matrix, &buf));
+    one = try scan(bad, &EdgeScene.scratch);
+    try t.expectEqualStrings("PROBE", try qr.decode(&one.matrix, &buf));
+}
+
+test "noisy path: when neither bitmap reads, the grid of the last one is what is returned" {
+    // Version 1 at 2 pixels a module under noise: both bitmaps give a grid, and the grids differ.
+    const t = std.testing;
+    const img = try smallNoisyScene(1, 2, 38, 1);
+    const v = try bothViews(img);
+    try t.expect(v.first.found != null and v.second.found != null);
+    try t.expect(!v.first.readable and !v.second.readable);
+    try t.expect(gridDiff(&v.first.found.?.matrix, &v.second.found.?.matrix) > 100);
+    const one = try scan(img, &EdgeScene.scratch);
+    try t.expectEqual(@as(u32, 0), gridDiff(&one.matrix, &v.second.found.?.matrix));
+    const any = try scanAny(img, &EdgeScene.scratch, .{ .try_inverted = false, .try_mirrored = false });
+    try t.expectEqual(Transform.none, any.transform);
+    try t.expectEqual(@as(u32, 0), gridDiff(&any.found.matrix, &v.second.found.?.matrix));
+    const any_all = try scanAny(img, &EdgeScene.scratch, .{});
+    try t.expectEqual(@as(u32, 0), gridDiff(&any_all.found.matrix, &v.second.found.?.matrix));
+}
+
+test "noisy path: highest is the last non-empty range, 0 for an empty list" {
+    const t = std.testing;
+    var r: Ranges = @splat(0);
+    try t.expectEqual(@as(u32, 0), highest(&r));
+    r[0] = 3; // a block with no range is not "1"
+    try t.expectEqual(@as(u32, 0), highest(&r));
+    r[1] = 1;
+    try t.expectEqual(@as(u32, 1), highest(&r));
+    r[254] = 2;
+    try t.expectEqual(@as(u32, 254), highest(&r));
+    r[255] = 1; // the whole scale is searched
+    try t.expectEqual(@as(u32, 255), highest(&r));
+}
+
+test "noisy path: isNoisy and the edge scale at the literal numbers" {
+    const t = std.testing;
+    var r: Ranges = @splat(0);
+    r[15] = 100;
+    try t.expect(!isNoisy(&r)); // a range of 15 is not noise
+    r[15] = 0;
+    r[16] = 100;
+    try t.expect(isNoisy(&r)); // 16 is
+    // 90 blocks at range 40 and 10 at 200: the quietest tenth is at 40, so the limit is 2.5 x 40 = 100.
+    r = @splat(0);
+    r[40] = 90;
+    r[200] = 10;
+    try t.expectEqual(@as(u32, 100), edgeLimit(&r));
+    // The rank counts every block from `still` up, and only those: 105 live blocks, rank 10.
+    r = @splat(0);
+    r[4] = 10;
+    r[40] = 95;
+    try t.expectEqual(@as(u32, 100), edgeLimit(&r));
+    // Blocks at range 4 are the noise when they are the quietest tenth, and the search starts at them.
+    r = @splat(0);
+    r[4] = 50;
+    r[40] = 50;
+    try t.expectEqual(@as(u32, min_contrast), edgeLimit(&r));
+}
+
+test "noisy path: blockOf sees all 8 rows and columns, the true extremes, and divides by the real area" {
+    const t = std.testing;
+    var a: [16 * 16]u8 = @splat(200);
+    a[7 * 16 + 3] = 0; // the last row of block (0, 0)
+    const ia: Image = .{ .luma = &a, .width = 16, .height = 16, .stride = 16 };
+    const b0 = blockOf(ia, 0, 0, .plain);
+    try t.expectEqual(@as(u8, 0), b0.lo);
+    try t.expectEqual(@as(u8, 200), b0.hi);
+    try t.expectEqual(@as(u8, 196), b0.mean); // 63 * 200 / 64
+    const b1 = blockOf(ia, 1, 1, .plain);
+    try t.expectEqual(Block{ .lo = 200, .hi = 200, .mean = 200 }, b1);
+
+    const white: [16 * 16]u8 = @splat(255);
+    try t.expectEqual(Block{ .lo = 255, .hi = 255, .mean = 255 }, blockOf(.{ .luma = &white, .width = 16, .height = 16, .stride = 16 }, 0, 0, .plain));
+    const black: [16 * 16]u8 = @splat(0);
+    try t.expectEqual(Block{ .lo = 0, .hi = 0, .mean = 0 }, blockOf(.{ .luma = &black, .width = 16, .height = 16, .stride = 16 }, 1, 1, .plain));
+
+    // The block at the corner of a 21x21 frame is 5x5.
+    const grey: [21 * 21]u8 = @splat(100);
+    try t.expectEqual(Block{ .lo = 100, .hi = 100, .mean = 100 }, blockOf(.{ .luma = &grey, .width = 21, .height = 21, .stride = 21 }, 2, 2, .plain));
+}
+
+test "noisy path: measure keeps the mean of the blocks with an edge only, and the global one is their average" {
+    const t = std.testing;
+    var px: [24 * 24]u8 = @splat(90);
+    // Left half of the block at (bx, by) at `l`, right half at `r`.
+    const paint = struct {
+        fn f(p: *[24 * 24]u8, bx: usize, by: usize, l: u8, r: u8) void {
+            for (0..8) |y| for (0..8) |x| {
+                p[(by * 8 + y) * 24 + bx * 8 + x] = if (x < 4) l else r;
+            };
+        }
+    }.f;
+    paint(&px, 0, 0, 50, 150); // range 100, mean 100
+    paint(&px, 1, 0, 80, 104); // range 24 = min_contrast, mean 92
+    paint(&px, 2, 2, 30, 70); // range 40, mean 50
+    const img: Image = .{ .luma = &px, .width = 24, .height = 24, .stride = 24 };
+    var means: [9]u8 = undefined;
+    var ranges: Ranges = @splat(77); // not cleared by the caller
+    const global = measure(img, &means, &ranges);
+    try t.expectEqualSlices(u8, &.{ 100, 92, 0, 0, 0, 0, 0, 0, 50 }, &means);
+    try t.expectEqual(@as(u8, 80), global); // (100 + 92 + 50) / 3
+    try t.expectEqual(@as(u32, 6), ranges[0]);
+    try t.expectEqual(@as(u32, 1), ranges[100]);
+    try t.expectEqual(@as(u32, 1), ranges[24]);
+    try t.expectEqual(@as(u32, 1), ranges[40]);
+
+    // One edge: it is the average. None: 128.
+    paint(&px, 1, 0, 90, 90);
+    paint(&px, 2, 2, 90, 90);
+    try t.expectEqual(@as(u8, 100), measure(img, &means, &ranges));
+    paint(&px, 0, 0, 90, 90);
+    try t.expectEqual(@as(u8, 128), measure(img, &means, &ranges));
+}
+
+test "noisy path: threshold looks two blocks out in every direction and averages what it finds" {
+    const t = std.testing;
+    const side = 40; // 5x5 blocks
+    var px: [side * side]u8 = @splat(90);
+    const img: Image = .{ .luma = &px, .width = side, .height = side, .stride = side };
+    var bits: [bitmapBytes(side, side)]u8 = undefined;
+    var bm: Bitmap = .{ .bits = &bits, .width = side, .height = side };
+    var means: [25]u8 = undefined;
+    // The pixel at (20, 20), in block (2, 2), is 90; the global limit is 50, so it is light unless
+    // an edge block within 2 gives it the limit 100.
+    for ([_][2]usize{ .{ 4, 2 }, .{ 0, 2 }, .{ 2, 4 }, .{ 2, 0 }, .{ 3, 3 }, .{ 0, 0 }, .{ 4, 4 } }) |at| {
+        @memset(&means, 0);
+        means[at[1] * 5 + at[0]] = 100;
+        threshold(img, &bm, &means, 50, .plain);
+        try t.expect(bm.get(20, 20));
+    }
+    // A single edge block makes the limit; no edge block leaves the global one.
+    @memset(&means, 0);
+    threshold(img, &bm, &means, 50, .plain);
+    try t.expect(!bm.get(20, 20));
+    // Two of them: the limit is their average, 80; the pixel is under it at 79 and not at 80.
+    means[2 * 5 + 1] = 60;
+    means[2 * 5 + 3] = 100;
+    px[20 * side + 20] = 79;
+    threshold(img, &bm, &means, 50, .plain);
+    try t.expect(bm.get(20, 20));
+    px[20 * side + 20] = 80;
+    threshold(img, &bm, &means, 50, .plain);
+    try t.expect(!bm.get(20, 20));
+}
+
+test "noisy path: binarizeSmoothed per block: its own middle, the edge at exactly the limit, the global limit, smoothed pixels" {
+    const t = std.testing;
+    const side = 64;
+    var px: [side * side]u8 = undefined;
+    // Five blocks of line across the left, each line a different grey (the last one so that its range
+    // is exactly the limit, 30); on the right paper that is neither dark nor light, with noise.
+    for (0..side) |y| for (0..side) |x| {
+        const c = x / 8;
+        const v: u8 = if (c == 4) 155 else @intCast(40 + 10 * c);
+        px[y * side + x] = if (x >= 40)
+            (if (x % 8 < 4) 140 else 152)
+        else if (x % 8 == 3 or x % 8 == 4) v else 200;
+    };
+    px[20 * side + 14] = 0; // a speck on paper, in the block with a line: the mean of its 3x3 is 177
+    const img: Image = .{ .luma = &px, .width = side, .height = side, .stride = side };
+    var scratch: [scratchSize(side, side)]u8 = undefined;
+    var ws = Workspace.carve(img, &scratch);
+    binarizeSmoothed(img, &ws.bits, ws.means);
+    // The middle of the range of each: (lowest smoothed line + 200) / 2, the lowest being
+    // (200 + 2 v) / 3 of the line pixels' own 3x3.
+    const middles = [_]u8{ 146, 150, 153, 156, 185, 0, 0, 0 };
+    for (0..8) |by| for (0..8) |bx| try t.expectEqual(middles[bx], ws.means[by * 8 + bx]);
+    // The paper on the right has no edge within two blocks of the last column: its limit is the
+    // average of the middles, (146 + 150 + 153 + 156 + 185) / 5 = 158, over its 140..152.
+    try t.expect(ws.bits.get(60, 30) and ws.bits.get(57, 30));
+    // The speck is light by its smoothed 177 (the block's limit is about 151), and would be dark by its own 0.
+    try t.expect(!ws.bits.get(14, 20));
+    try t.expect(ws.bits.get(11, 10) and ws.bits.get(12, 10) and !ws.bits.get(14, 10));
 }

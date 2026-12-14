@@ -43,7 +43,9 @@ not to one that is otherwise pure arithmetic over a buffer.
 
 1. **Block-adaptive binarisation** — 8×8 blocks, each threshold smoothed over its
    neighbours. A global threshold cannot survive a gradient across the frame or a
-   shadow across the symbol, which every hand-held capture has.
+   shadow across the symbol, which every hand-held capture has. A frame with
+   noise on every pixel is smoothed first (3×3 mean), and how strong an edge has to
+   be is measured from the frame's own noise.
 2. **Finder location** — the 1:1:3:1:1 run scanned along rows, with each row's
    dark runs labelled into connected components as it goes. A finder's outer
    band either side of its centre is **one region**, joined above and below
@@ -87,9 +89,11 @@ takes the tilt from the top edge and corrects for it.
   versions swept between 1 and 25 read, at three to six pixels per module, at every degree from 0 to 45 about either
   axis in the module's own renders, and the verdicts match zxing-cpp on every
   image of `tools/README.md`.
-- **Heavy pixel noise is a weak spot.** With ±60 of noise on every pixel of a
-  tilted, blurred render it reads about a fifth of what zxing-cpp does (SPEC,
-  Backlog).
+- **Pixel noise is handled down to four pixels per module:** 464 of 512 renders
+  with up to ±90 of noise on every pixel read at four, 510 at six (zxing-cpp reads
+  960 of the 1536 at four, six and eight). At three pixels per module the smoothing is as
+  wide as a module, and a noisy symbol reads about four times in ten
+  (zxing-cpp: three).
 - **Curvature is not modelled**, and matters less than you would think: a
   version 1 still reads wrapped on a cylinder 18 modules across, a version 6
   down to 45 and a version 13 down to 200. A label on a can is fine; a large

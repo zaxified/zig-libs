@@ -94,4 +94,10 @@ valgrind --tool=cachegrind --cache-sim=no --cachegrind-out-file=/dev/null <scrat
 
 `tilt sheet 3 <dir>` renders sheets of 2x2 to 5x5 labels (equal or mixed versions, upright or turned, some wrecked) and prints the texts `scanAll` read; `zx_dir.py` reads the dumped frames; kinds `sheet3`, `sheet5`, `sheet5w` for `cost`.
 
-Results are in the SPEC ("Past 45 degrees, and rings broken by a tilt", "Labels on a sheet").
+`tilt noise <px> <dir>` renders tilted, blurred symbols in two contrasts with 0 to ±90 of uniform noise on every pixel (512 frames);
+`tilt noise2 <px> <dir>` puts the noise on harder scenes: a wide margin, a shadow, shot noise, a room around the label, black bars at the
+frame's edge, Gaussian noise (480 frames). Kinds `paper`, `nsym`, `nsymrot` for `cost` are noisy paper and a noisy symbol, upright and
+turned. **Measured 2026-12-14** (zxing-cpp 3.2.1): at 4, 6 and 8 px ZXing 960 and qrscan 1485 of 1536 `noise` frames; at 4 and 6 px ZXing
+630 and qrscan 953 of 960 `noise2` frames; at 3 px (both modes) ZXing 307 and qrscan 403 of 992.
+
+Results are in the SPEC ("Past 45 degrees, and rings broken by a tilt", "Labels on a sheet", "Pixel noise").

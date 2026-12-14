@@ -5,6 +5,8 @@
 //!                                             dmg, dmg2 (damaged symbols), neg (frames with no symbol),
 //!                                             multi (two to five symbols in one frame)
 //!   tilt sheet <px per module> [dump dir]    labels on a sheet: 2x2 to 5x5 symbols, some of them wrecked (finders whole, data gone)
+//!   tilt noise <px per module> [dump dir]    tilted symbols, 3x3 blur, two contrasts, uniform noise of 0 to 90 on every pixel
+//!   tilt noise2 <px per module> [dump dir]   noise on harder scenes: wide margin, shadow, shot noise, a room, black bars, Gaussian
 //!   tilt cost <kind> <entry> <rounds>         work for `cachegrind` (entry: scan, any, all)
 //! One TSV row per frame: name, scan verdict, modules wrong against the painted grid, `scanAll` entries/right/wrong.
 const std = @import("std");
@@ -329,6 +331,90 @@ fn runSweep(c: *Ctx) !void {
     }
 }
 
+/// What a sensor does to a clean render: a 3x3 box blur, the paint at `dark` and `light`, then uniform noise of +-`amp`
+/// on every pixel, clamped.
+fn degrade(f: Frame, dark: i32, light: i32, amp: i32, seed: u64) !void {
+    const src = try gpa.dupe(u8, f.px);
+    defer gpa.free(src);
+    var prng = std.Random.DefaultPrng.init(seed);
+    const r = prng.random();
+    for (0..f.h) |y| for (0..f.w) |x| {
+        var sum: i32 = 0;
+        for (0..3) |dy| for (0..3) |dx| {
+            const sy = @min(@max(y + dy, 1) - 1, f.h - 1);
+            const sx = @min(@max(x + dx, 1) - 1, f.w - 1);
+            sum += src[sy * f.w + sx];
+        };
+        const v = dark + @divTrunc(sum * (light - dark), 9 * 255) + r.intRangeAtMost(i32, -amp, amp);
+        f.px[y * f.w + x] = @intCast(std.math.clamp(v, 0, 255));
+    };
+}
+
+fn runNoise(c: *Ctx) !void {
+    const paints = [_][2]i32{ .{ 0, 255 }, .{ 60, 190 } };
+    for (paints) |paint| for ([_]i32{ 0, 30, 60, 90 }) |amp| for ([_]u6{ 1, 3, 6, 13 }) |ver| for ([_]u32{ 0, 20, 30, 40 }) |deg| {
+        for ([_]bool{ true, false }) |vert| for ([_]u32{ 0, 30 }) |rot| {
+            var f = try tiltedFrame(ver, deg, vert, rot, tune_scale, false);
+            const seed = @as(u64, ver) * 1000003 + deg * 1009 + rot * 31 + tune_scale * 7 + @as(u64, @intCast(amp)) + @intFromBool(vert);
+            try degrade(f, paint[0], paint[1], amp, seed);
+            f.name = try std.fmt.allocPrint(gpa, "noise_c{d}_n{d}_{s}", .{ paint[1] - paint[0], amp, f.name });
+            try c.run(f);
+        };
+    };
+}
+
+/// Noise where a threshold taken from the whole frame fails: `pad`, a symbol that is a tenth of the frame; `shade`, light
+/// falling to a third across the frame; `shot`, noise that grows with the brightness; `room`, a stronger edge elsewhere in
+/// the frame and a symbol of low contrast; `bars`, black bars without noise above and below; `gauss`, normal noise with a
+/// deviation of a third of the amplitude.
+fn runNoise2(c: *Ctx) !void {
+    const Kind = enum { pad, shade, shot, room, bars, gauss };
+    for ([_]Kind{ .pad, .shade, .shot, .room, .bars, .gauss }) |kind| for ([_]i32{ 0, 15, 30, 45, 60 }) |amp| for ([_]u6{ 1, 3, 6, 13 }) |ver| {
+        for ([_]u32{ 0, 30 }) |deg| for ([_]u32{ 0, 30 }) |rot| {
+            const sym = try tiltedFrame(ver, deg, true, rot, tune_scale, false);
+            const seed = @as(u64, ver) * 7919 + deg * 101 + rot * 13 + tune_scale + @as(u64, @intCast(amp)) * 3 + @backingInt(kind);
+            var f = sym;
+            if (kind != .shade and kind != .shot) {
+                f = try blank(sym.w * 5 / 2, sym.h * 5 / 2, 255, "");
+                for (0..sym.h) |y| @memcpy(f.px[(y + sym.h) * f.w + sym.w / 2 ..][0..sym.w], sym.px[y * sym.w ..][0..sym.w]);
+                gpa.free(sym.px);
+                f.expect = sym.expect;
+                f.painted = sym.painted;
+            }
+            try degrade(f, 60, 190, if (kind == .shot or kind == .shade or kind == .gauss) 0 else amp, seed);
+            var prng = std.Random.DefaultPrng.init(seed +% 99);
+            const r = prng.random();
+            switch (kind) {
+                .pad => {},
+                .bars => {
+                    fillRect(f, 0, 0, @intCast(f.w), @intCast(f.h / 6), 0);
+                    fillRect(f, 0, @intCast(f.h - f.h / 6), @intCast(f.w), @intCast(f.h), 0);
+                },
+                .gauss => for (f.px) |*d| {
+                    const v = @as(f32, @floatFromInt(d.*)) + r.floatNorm(f32) * @as(f32, @floatFromInt(amp)) / 3;
+                    d.* = @intFromFloat(std.math.clamp(v, 0, 255));
+                },
+                .shade => for (0..f.h) |y| for (0..f.w) |x| {
+                    const d = &f.px[y * f.w + x];
+                    const lit = 130 - @divTrunc(87 * @as(i32, @intCast(x)), @as(i32, @intCast(f.w))); // 1.3 to 0.43
+                    d.* = @intCast(std.math.clamp(@divTrunc(@as(i32, d.*) * lit, 100) + r.intRangeAtMost(i32, -amp, amp), 0, 255));
+                },
+                .shot => for (f.px) |*d| {
+                    const a = @divTrunc(amp * @as(i32, d.*), 125);
+                    d.* = @intCast(std.math.clamp(@as(i32, d.*) + r.intRangeAtMost(i32, -a, a), 0, 255));
+                },
+                .room => {
+                    // a black frame border on white: full contrast, far from the symbol
+                    fillRect(f, 0, 0, @intCast(f.w), @intCast(f.h / 10), 255);
+                    fillRect(f, 0, 8, @intCast(f.w), @intCast(f.h / 20), 0);
+                },
+            }
+            f.name = try std.fmt.allocPrint(gpa, "noise_{s}_n{d}_{s}", .{ @tagName(kind), amp, sym.name });
+            try c.run(f);
+        };
+    };
+}
+
 fn runFine(c: *Ctx) !void {
     for ([_]u6{ 1, 6, 13 }) |ver| {
         var deg: u32 = 56;
@@ -605,6 +691,16 @@ fn costFrame(kind: []const u8) !Frame {
     if (std.mem.eql(u8, kind, "sheet3")) return sheetFrame(3, 30, 2, false, 0, 3, &painted); // 9 equal labels turned, 2 wrecked
     if (std.mem.eql(u8, kind, "sheet5")) return sheetFrame(5, 0, 6, true, 0, 3, &painted); // 25 mixed labels, 6 wrecked
     if (std.mem.eql(u8, kind, "sheet5w")) return sheetFrame(5, 0, 12, false, 0, 3, &painted); // 25 equal labels, 12 wrecked
+    if (std.mem.eql(u8, kind, "paper")) { // a camera on a blank sheet: nothing but mild noise
+        const f = try blank(640, 480, 255, "paper");
+        try degrade(f, 60, 190, 20, 1);
+        return f;
+    }
+    if (std.mem.startsWith(u8, kind, "nsym")) { // `nsym`, `nsymrot`: a noisy version 6, upright and turned
+        const f = try tiltedFrame(6, 0, true, if (kind.len > 4) 30 else 0, 6, false);
+        try degrade(f, 60, 190, 30, 1);
+        return f;
+    }
     if (std.mem.eql(u8, kind, "sym")) return tiltedFrame(6, 0, true, 0, 4, false);
     if (std.mem.eql(u8, kind, "sym45")) return tiltedFrame(6, 45, true, 0, 5, false);
     return error.UnknownKind;
@@ -647,6 +743,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     tune_scale = try std.fmt.parseInt(u32, scale, 10);
     c.dump_dir = extra;
     if (std.mem.eql(u8, mode, "sweep")) try runSweep(&c);
+    if (std.mem.eql(u8, mode, "noise")) try runNoise(&c);
+    if (std.mem.eql(u8, mode, "noise2")) try runNoise2(&c);
     if (std.mem.eql(u8, mode, "neg")) try runNeg(&c);
     if (std.mem.eql(u8, mode, "dmg")) try runDamaged(&c);
     if (std.mem.eql(u8, mode, "dmg2")) try runDmg2(&c);
