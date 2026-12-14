@@ -150,10 +150,21 @@ pub const IFLA_GRE = struct {
     pub const TTL: u16 = 8;
     pub const TOS: u16 = 9;
     pub const PMTUDISC: u16 = 10;
+    pub const ENCAP_TYPE: u16 = 14;
+    pub const ENCAP_FLAGS: u16 = 15;
+    pub const ENCAP_SPORT: u16 = 16;
+    pub const ENCAP_DPORT: u16 = 17;
+    pub const COLLECT_METADATA: u16 = 18;
+    pub const ERSPAN_INDEX: u16 = 21;
+    pub const ERSPAN_VER: u16 = 22;
+    pub const ERSPAN_DIR: u16 = 23;
+    pub const ERSPAN_HWID: u16 = 24;
 };
 
 /// `GRE_KEY` (linux/if_tunnel.h), the host-order value of the big-endian flag.
 pub const GRE_KEY: u16 = 0x2000;
+/// `GRE_SEQ` (linux/if_tunnel.h), likewise.
+pub const GRE_SEQ: u16 = 0x1000;
 
 /// `IFLA_IPTUN_*` (linux/if_tunnel.h) — ipip and sit.
 pub const IFLA_IPTUN = struct {
@@ -163,6 +174,47 @@ pub const IFLA_IPTUN = struct {
     pub const TTL: u16 = 4;
     pub const TOS: u16 = 5;
     pub const PMTUDISC: u16 = 10;
+    pub const ENCAP_TYPE: u16 = 15;
+    pub const ENCAP_FLAGS: u16 = 16;
+    pub const ENCAP_SPORT: u16 = 17;
+    pub const ENCAP_DPORT: u16 = 18;
+    pub const COLLECT_METADATA: u16 = 19;
+};
+
+/// `TUNNEL_ENCAP_*` (linux/if_tunnel.h) of the IP tunnels. The kernel's fourth
+/// value, MPLS, belongs to lightweight tunnels and is refused by these devices.
+pub const TunnelEncapType = enum(u16) { none = 0, fou = 1, gue = 2 };
+
+/// `TUNNEL_ENCAP_FLAG_*`.
+pub const TUNNEL_ENCAP_FLAG = struct {
+    pub const CSUM: u16 = 1 << 0;
+    pub const CSUM6: u16 = 1 << 1;
+    pub const REMCSUM: u16 = 1 << 2;
+};
+
+/// `encap fou|gue|none [encap-sport P|auto] [encap-dport P] [encap-csum]
+/// [encap-csum6] [encap-remcsum]` of `ip link add … type gre|ipip|sit|ip6tnl`.
+/// All four attributes are sent, as `ip` does; a null port is 0 (the kernel
+/// picks the source port, "auto"). Needs the kernel's `fou` module for
+/// `fou`/`gue`: without it the kernel answers EINVAL.
+pub const TunnelEncap = struct {
+    kind: TunnelEncapType,
+    sport: ?u16 = null,
+    dport: ?u16 = null,
+    csum: bool = false,
+    csum6: bool = false,
+    remcsum: bool = false,
+};
+
+/// `IFLA_GRE_ERSPAN_*`: `erspan_ver 0|1|2 [erspan INDEX] [erspan_dir
+/// ingress|egress] [erspan_hwid ID]`. Version 1 takes the index (20 bits),
+/// version 2 the direction and the 6-bit hardware id; version 0 none.
+pub const ErspanDir = enum(u8) { ingress = 0, egress = 1 };
+pub const Erspan = struct {
+    version: u8,
+    index: ?u32 = null,
+    dir: ?ErspanDir = null,
+    hwid: ?u8 = null,
 };
 
 pub const IFLA_GENEVE = struct {
@@ -931,7 +983,7 @@ pub const Bond = struct {
     lacp_rate: ?u8 = null,
 };
 
-/// "gre" and "gretap" over IPv4 (4-byte addresses). The lower device is
+/// "gre", "gretap" and "erspan" over IPv4 (4-byte addresses). The lower device is
 /// `LinkAddSpec.parent`, sent as `IFLA_GRE_LINK`. A key sets the
 /// matching `GRE_KEY` flag, as `ip` does.
 pub const Gre = struct {
@@ -942,6 +994,15 @@ pub const Gre = struct {
     ikey: ?u32 = null,
     okey: ?u32 = null,
     pmtudisc: ?bool = null,
+    /// `seq`: sequence numbers in both directions (`GRE_SEQ` in both flag words).
+    seq: bool = false,
+    /// `encap fou|gue …`.
+    encap: ?TunnelEncap = null,
+    /// `external`: the device takes its tunnel parameters from per-packet
+    /// metadata (`IFLA_GRE_COLLECT_METADATA`).
+    collect_metadata: bool = false,
+    /// Kind "erspan" only (`KindData.accepts` refuses it elsewhere).
+    erspan: ?Erspan = null,
 };
 
 /// "ipip" and "sit" over IPv4 (4-byte addresses).
@@ -951,6 +1012,9 @@ pub const Iptun = struct {
     ttl: ?u8 = null,
     tos: ?u8 = null,
     pmtudisc: ?bool = null,
+    encap: ?TunnelEncap = null,
+    /// `external` (`IFLA_IPTUN_COLLECT_METADATA`).
+    collect_metadata: bool = false,
 };
 
 /// "geneve": 24-bit VNI, optional remote (4 or 16 bytes).
@@ -1038,13 +1102,41 @@ pub fn encodeBond(gpa: Allocator, list: *std.ArrayList(u8), b: Bond) BuildError!
     try codec.nestEnd(list, d);
 }
 
+/// The GRE flag word of one direction: the key bit and the sequence bit.
+fn greFlags(key: ?u32, seq: bool) u16 {
+    return (if (key != null) GRE_KEY else 0) | (if (seq) GRE_SEQ else 0);
+}
+
+fn encodeErspan(gpa: Allocator, list: *std.ArrayList(u8), o: Erspan) BuildError!void {
+    if (o.version > 2) return error.InvalidKindData;
+    // Version 1 has the index, version 2 the direction and hardware id.
+    if (o.index != null and (o.version != 1 or o.index.? > 0xfffff)) return error.InvalidKindData;
+    if ((o.dir != null or o.hwid != null) and o.version != 2) return error.InvalidKindData;
+    if (o.hwid != null and o.hwid.? > 0x3f) return error.InvalidKindData;
+    try codec.appendAttrU8(gpa, list, IFLA_GRE.ERSPAN_VER, o.version);
+    if (o.index) |v| try codec.appendAttrU32(gpa, list, IFLA_GRE.ERSPAN_INDEX, v);
+    if (o.dir) |v| try codec.appendAttrU8(gpa, list, IFLA_GRE.ERSPAN_DIR, @backingInt(v));
+    if (o.hwid) |v| try codec.appendAttrU16(gpa, list, IFLA_GRE.ERSPAN_HWID, v);
+}
+
+fn encodeEncap(gpa: Allocator, list: *std.ArrayList(u8), e: TunnelEncap, comptime A: type) BuildError!void {
+    var flags: u16 = 0;
+    if (e.csum) flags |= TUNNEL_ENCAP_FLAG.CSUM;
+    if (e.csum6) flags |= TUNNEL_ENCAP_FLAG.CSUM6;
+    if (e.remcsum) flags |= TUNNEL_ENCAP_FLAG.REMCSUM;
+    try codec.appendAttrU16(gpa, list, A.ENCAP_TYPE, @backingInt(e.kind));
+    try codec.appendAttrU16(gpa, list, A.ENCAP_FLAGS, flags);
+    try codec.appendAttrBe16(gpa, list, A.ENCAP_SPORT, e.sport orelse 0);
+    try codec.appendAttrBe16(gpa, list, A.ENCAP_DPORT, e.dport orelse 0);
+}
+
 pub fn encodeGre(gpa: Allocator, list: *std.ArrayList(u8), g: Gre, link: ?u32) BuildError!void {
     try checkAddr(g.local, true);
     try checkAddr(g.remote, true);
     const d = try dataBegin(gpa, list);
     if (link) |l| try codec.appendAttrU32(gpa, list, IFLA_GRE.LINK, l);
-    if (g.ikey != null) try codec.appendAttrBe16(gpa, list, IFLA_GRE.IFLAGS, GRE_KEY);
-    if (g.okey != null) try codec.appendAttrBe16(gpa, list, IFLA_GRE.OFLAGS, GRE_KEY);
+    if (greFlags(g.ikey, g.seq) != 0) try codec.appendAttrBe16(gpa, list, IFLA_GRE.IFLAGS, greFlags(g.ikey, g.seq));
+    if (greFlags(g.okey, g.seq) != 0) try codec.appendAttrBe16(gpa, list, IFLA_GRE.OFLAGS, greFlags(g.okey, g.seq));
     if (g.ikey) |k| try codec.appendAttrBe32(gpa, list, IFLA_GRE.IKEY, k);
     if (g.okey) |k| try codec.appendAttrBe32(gpa, list, IFLA_GRE.OKEY, k);
     if (g.local) |a| try put(gpa, list, IFLA_GRE.LOCAL, a);
@@ -1052,6 +1144,9 @@ pub fn encodeGre(gpa: Allocator, list: *std.ArrayList(u8), g: Gre, link: ?u32) B
     if (g.ttl) |v| try codec.appendAttrU8(gpa, list, IFLA_GRE.TTL, v);
     if (g.tos) |v| try codec.appendAttrU8(gpa, list, IFLA_GRE.TOS, v);
     if (g.pmtudisc) |v| try putBool(gpa, list, IFLA_GRE.PMTUDISC, v);
+    if (g.erspan) |o| try encodeErspan(gpa, list, o);
+    if (g.encap) |e| try encodeEncap(gpa, list, e, IFLA_GRE);
+    if (g.collect_metadata) try put(gpa, list, IFLA_GRE.COLLECT_METADATA, &.{});
     try codec.nestEnd(list, d);
 }
 
@@ -1065,6 +1160,8 @@ pub fn encodeIptun(gpa: Allocator, list: *std.ArrayList(u8), t: Iptun, link: ?u3
     if (t.ttl) |v| try codec.appendAttrU8(gpa, list, IFLA_IPTUN.TTL, v);
     if (t.tos) |v| try codec.appendAttrU8(gpa, list, IFLA_IPTUN.TOS, v);
     if (t.pmtudisc) |v| try putBool(gpa, list, IFLA_IPTUN.PMTUDISC, v);
+    if (t.encap) |e| try encodeEncap(gpa, list, e, IFLA_IPTUN);
+    if (t.collect_metadata) try put(gpa, list, IFLA_IPTUN.COLLECT_METADATA, &.{});
     try codec.nestEnd(list, d);
 }
 
@@ -1116,6 +1213,12 @@ pub const Ip6Gre = struct {
     /// `IP6_TNL_F_*` (`IFLA_GRE_FLAGS`).
     flags: ?u32 = null,
     fwmark: ?u32 = null,
+    /// `seq`: sequence numbers in both directions.
+    seq: bool = false,
+    /// `external` (`IFLA_GRE_COLLECT_METADATA`).
+    collect_metadata: bool = false,
+    /// Kind "ip6erspan" only.
+    erspan: ?Erspan = null,
 };
 
 /// `IFLA_IPTUN_PROTO` of an ip6tnl device: what it carries (`ip … mode`).
@@ -1144,6 +1247,9 @@ pub const Ip6tnl = struct {
     /// `IP6_TNL_F_*` (`IFLA_IPTUN_FLAGS`).
     flags: ?u32 = null,
     fwmark: ?u32 = null,
+    encap: ?TunnelEncap = null,
+    /// `external` (`IFLA_IPTUN_COLLECT_METADATA`).
+    collect_metadata: bool = false,
 };
 
 /// "vti" (4-byte addresses) and "vti6" (16-byte addresses; the other length is
@@ -1203,8 +1309,8 @@ pub fn encodeIp6Gre(gpa: Allocator, list: *std.ArrayList(u8), g: Ip6Gre, link: ?
     try check6(g.remote);
     const d = try dataBegin(gpa, list);
     if (link) |l| try codec.appendAttrU32(gpa, list, IFLA_GRE.LINK, l);
-    if (g.ikey != null) try codec.appendAttrBe16(gpa, list, IFLA_GRE.IFLAGS, GRE_KEY);
-    if (g.okey != null) try codec.appendAttrBe16(gpa, list, IFLA_GRE.OFLAGS, GRE_KEY);
+    if (greFlags(g.ikey, g.seq) != 0) try codec.appendAttrBe16(gpa, list, IFLA_GRE.IFLAGS, greFlags(g.ikey, g.seq));
+    if (greFlags(g.okey, g.seq) != 0) try codec.appendAttrBe16(gpa, list, IFLA_GRE.OFLAGS, greFlags(g.okey, g.seq));
     if (g.ikey) |k| try codec.appendAttrBe32(gpa, list, IFLA_GRE.IKEY, k);
     if (g.okey) |k| try codec.appendAttrBe32(gpa, list, IFLA_GRE.OKEY, k);
     if (g.local) |a| try put(gpa, list, IFLA_GRE.LOCAL, a);
@@ -1214,6 +1320,8 @@ pub fn encodeIp6Gre(gpa: Allocator, list: *std.ArrayList(u8), g: Ip6Gre, link: ?
     if (flowinfo(g.tclass, g.flowlabel)) |v| try codec.appendAttrBe32(gpa, list, IFLA_GRE6.FLOWINFO, v);
     if (g.flags) |v| try codec.appendAttrU32(gpa, list, IFLA_GRE6.FLAGS, v);
     if (g.fwmark) |v| try codec.appendAttrU32(gpa, list, IFLA_GRE6.FWMARK, v);
+    if (g.erspan) |o| try encodeErspan(gpa, list, o);
+    if (g.collect_metadata) try put(gpa, list, IFLA_GRE.COLLECT_METADATA, &.{});
     try codec.nestEnd(list, d);
 }
 
@@ -1230,6 +1338,8 @@ pub fn encodeIp6tnl(gpa: Allocator, list: *std.ArrayList(u8), t: Ip6tnl, link: ?
     if (flowinfo(t.tclass, t.flowlabel)) |v| try codec.appendAttrBe32(gpa, list, IFLA_IP6TNL.FLOWINFO, v);
     if (t.flags) |v| try codec.appendAttrU32(gpa, list, IFLA_IP6TNL.FLAGS, v);
     if (t.fwmark) |v| try codec.appendAttrU32(gpa, list, IFLA_IP6TNL.FWMARK, v);
+    if (t.encap) |e| try encodeEncap(gpa, list, e, IFLA_IPTUN);
+    if (t.collect_metadata) try put(gpa, list, IFLA_IPTUN.COLLECT_METADATA, &.{});
     try codec.nestEnd(list, d);
 }
 
@@ -1360,6 +1470,24 @@ pub const BridgeInfo = struct {
     mcast_querier: bool = false,
 };
 
+/// `IFLA_*_ENCAP_*` as the kernel reports them (ports in host order; `kind`
+/// is the raw `TUNNEL_ENCAP_*` number, 0 = none).
+pub const TunnelEncapInfo = struct {
+    kind: u16 = 0,
+    flags: u16 = 0,
+    sport: u16 = 0,
+    dport: u16 = 0,
+};
+
+/// `IFLA_GRE_ERSPAN_*` of an erspan / ip6erspan device. Only the fields of
+/// the device's version are meaningful (see `Erspan`).
+pub const ErspanInfo = struct {
+    version: u8 = 0,
+    index: u32 = 0,
+    dir: u8 = 0,
+    hwid: u16 = 0,
+};
+
 pub const GreInfo = struct {
     link: u32 = 0,
     local: IpAddr = .{},
@@ -1372,6 +1500,10 @@ pub const GreInfo = struct {
     iflags: u16 = 0,
     oflags: u16 = 0,
     pmtudisc: bool = false,
+    encap: TunnelEncapInfo = .{},
+    collect_metadata: bool = false,
+    /// Set on an erspan device.
+    erspan: ?ErspanInfo = null,
 };
 
 pub const IptunInfo = struct {
@@ -1381,6 +1513,8 @@ pub const IptunInfo = struct {
     ttl: u8 = 0,
     tos: u8 = 0,
     pmtudisc: bool = false,
+    encap: TunnelEncapInfo = .{},
+    collect_metadata: bool = false,
 };
 
 pub const GeneveInfo = struct {
@@ -1407,6 +1541,9 @@ pub const Ip6GreInfo = struct {
     oflags: u16 = 0,
     flags: u32 = 0,
     fwmark: u32 = 0,
+    collect_metadata: bool = false,
+    /// Set on an ip6erspan device.
+    erspan: ?ErspanInfo = null,
 };
 
 pub const Ip6tnlInfo = struct {
@@ -1421,6 +1558,8 @@ pub const Ip6tnlInfo = struct {
     flowlabel: u20 = 0,
     flags: u32 = 0,
     fwmark: u32 = 0,
+    encap: TunnelEncapInfo = .{},
+    collect_metadata: bool = false,
 };
 
 /// vti and vti6. Keys in host order.
@@ -1531,6 +1670,30 @@ pub const KindInfo = union(enum) {
     can: CanInfo,
 };
 
+/// One `IFLA_GRE_ERSPAN_*` attribute into `e` (created on the first one);
+/// anything else is ignored.
+fn parseErspanAttr(e: *?ErspanInfo, a: codec.Attr) codec.Error!void {
+    switch (a.type) {
+        IFLA_GRE.ERSPAN_VER => {
+            if (e.* == null) e.* = .{};
+            e.*.?.version = try a.asU8();
+        },
+        IFLA_GRE.ERSPAN_INDEX => {
+            if (e.* == null) e.* = .{};
+            e.*.?.index = try a.asU32();
+        },
+        IFLA_GRE.ERSPAN_DIR => {
+            if (e.* == null) e.* = .{};
+            e.*.?.dir = try a.asU8();
+        },
+        IFLA_GRE.ERSPAN_HWID => {
+            if (e.* == null) e.* = .{};
+            e.*.?.hwid = try a.asU16();
+        },
+        else => {},
+    }
+}
+
 fn eql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }
@@ -1615,7 +1778,7 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
         };
         return .{ .bridge = v };
     }
-    if (eql(kind, "gre") or eql(kind, "gretap")) {
+    if (eql(kind, "gre") or eql(kind, "gretap") or eql(kind, "erspan")) {
         var v: GreInfo = .{};
         while (try it.next()) |a| switch (a.type) {
             IFLA_GRE.LINK => v.link = try a.asU32(),
@@ -1628,7 +1791,12 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
             IFLA_GRE.TTL => v.ttl = try a.asU8(),
             IFLA_GRE.TOS => v.tos = try a.asU8(),
             IFLA_GRE.PMTUDISC => v.pmtudisc = try readBool(a),
-            else => {},
+            IFLA_GRE.ENCAP_TYPE => v.encap.kind = try a.asU16(),
+            IFLA_GRE.ENCAP_FLAGS => v.encap.flags = try a.asU16(),
+            IFLA_GRE.ENCAP_SPORT => v.encap.sport = try a.asBe16(),
+            IFLA_GRE.ENCAP_DPORT => v.encap.dport = try a.asBe16(),
+            IFLA_GRE.COLLECT_METADATA => v.collect_metadata = true,
+            else => try parseErspanAttr(&v.erspan, a),
         };
         return .{ .gre = v };
     }
@@ -1641,6 +1809,11 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
             IFLA_IPTUN.TTL => v.ttl = try a.asU8(),
             IFLA_IPTUN.TOS => v.tos = try a.asU8(),
             IFLA_IPTUN.PMTUDISC => v.pmtudisc = try readBool(a),
+            IFLA_IPTUN.ENCAP_TYPE => v.encap.kind = try a.asU16(),
+            IFLA_IPTUN.ENCAP_FLAGS => v.encap.flags = try a.asU16(),
+            IFLA_IPTUN.ENCAP_SPORT => v.encap.sport = try a.asBe16(),
+            IFLA_IPTUN.ENCAP_DPORT => v.encap.dport = try a.asBe16(),
+            IFLA_IPTUN.COLLECT_METADATA => v.collect_metadata = true,
             else => {},
         };
         return .{ .iptun = v };
@@ -1658,7 +1831,7 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
         };
         return .{ .geneve = v };
     }
-    if (eql(kind, "ip6gre") or eql(kind, "ip6gretap")) {
+    if (eql(kind, "ip6gre") or eql(kind, "ip6gretap") or eql(kind, "ip6erspan")) {
         var v: Ip6GreInfo = .{};
         while (try it.next()) |a| switch (a.type) {
             IFLA_GRE.LINK => v.link = try a.asU32(),
@@ -1677,7 +1850,8 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
             },
             IFLA_GRE6.FLAGS => v.flags = try a.asU32(),
             IFLA_GRE6.FWMARK => v.fwmark = try a.asU32(),
-            else => {},
+            IFLA_GRE.COLLECT_METADATA => v.collect_metadata = true,
+            else => try parseErspanAttr(&v.erspan, a),
         };
         return .{ .ip6gre = v };
     }
@@ -1697,6 +1871,11 @@ pub fn parseKindInfo(kind: []const u8, data: []const u8) codec.Error!KindInfo {
             IFLA_IP6TNL.FLAGS => v.flags = try a.asU32(),
             IFLA_IP6TNL.PROTO => v.proto = try a.asU8(),
             IFLA_IP6TNL.FWMARK => v.fwmark = try a.asU32(),
+            IFLA_IPTUN.ENCAP_TYPE => v.encap.kind = try a.asU16(),
+            IFLA_IPTUN.ENCAP_FLAGS => v.encap.flags = try a.asU16(),
+            IFLA_IPTUN.ENCAP_SPORT => v.encap.sport = try a.asBe16(),
+            IFLA_IPTUN.ENCAP_DPORT => v.encap.dport = try a.asBe16(),
+            IFLA_IPTUN.COLLECT_METADATA => v.collect_metadata = true,
             else => {},
         };
         return .{ .ip6tnl = v };
