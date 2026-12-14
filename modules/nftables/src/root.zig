@@ -76,26 +76,69 @@ const JsonError = types.JsonError;
 
 // `std.json`'s serializer only admits `error.WriteFailed` from a
 // `jsonStringify`, so a refusal made INSIDE one (an Expr/Stmt chain nested past
-// `max_json_depth`, a `ct timeout` naming a state twice) is recorded in
-// `json_fault`, answered with `error.WriteFailed`, and turned into its own
-// error by `Ruleset.writeJson`/`toJson`.
+// `max_json_depth`, a `ct timeout` naming a state twice) is recorded in the
+// `JsonCall` of the `writeJson` that is serializing, answered with
+// `error.WriteFailed`, and turned into its own error by `Ruleset.writeJson` /
+// `toJson`.
+//
+// The state belongs to the CALL and travels with the writer: `writeJson`
+// serializes into the `w` of a `JsonCall` that lives in its own frame and
+// passes every byte on to the caller's writer; a `jsonStringify` recognises it
+// by the vtable of `jw.writer` and reaches the call with `@fieldParentPtr`.
+// Nothing is thread-local, so a writer that suspends in `std.Io` (another task
+// on this thread, or this one resumed on another thread) keeps its own depth
+// and fault. A value given straight to `std.json` (no `writeJson`) has no call:
+// the `Expr`/`Stmt` depth cannot be counted then, and `jw.indent_level`
+// (JSON nesting, `direct_json_levels`) bounds the recursion instead; a refusal
+// there is a plain `error.WriteFailed`.
 const JsonFault = enum { none, too_deep, duplicate_key };
-threadlocal var json_fault: JsonFault = .none;
-threadlocal var json_depth: u32 = 0;
+const JsonCall = struct {
+    /// What `jsonStringify` writes into; unbuffered, it hands each piece to `out`.
+    w: std.Io.Writer,
+    out: *std.Io.Writer,
+    depth: u32 = 0,
+    fault: JsonFault = .none,
+
+    const vtable: std.Io.Writer.VTable = .{ .drain = drain };
+
+    fn init(out: *std.Io.Writer) JsonCall {
+        return .{ .w = .{ .vtable = &vtable, .buffer = &.{} }, .out = out };
+    }
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *JsonCall = @fieldParentPtr("w", w);
+        return self.out.writeSplat(data, splat);
+    }
+
+    /// The call a `jsonStringify` writer belongs to, null for a writer that is not a `writeJson`'s.
+    fn of(w: *const std.Io.Writer) ?*JsonCall {
+        if (w.vtable != &vtable) return null;
+        const mutable: *std.Io.Writer = @constCast(w);
+        return @fieldParentPtr("w", mutable);
+    }
+};
+
+/// JSON nesting levels allowed to a value stringified straight through `std.json`.
+const direct_json_levels = 4 * max_json_depth;
+
 /// Nesting limit of `Expr`/`Stmt` values (each pointer/slice hop is one level);
 /// hand-built chains are the caller's, and an unbounded one overflows the stack.
 pub const max_json_depth: u32 = 32;
 
-fn enterJson() JsonError!void {
-    if (json_depth >= max_json_depth) {
-        json_fault = .too_deep;
+fn enterJson(jw: anytype) JsonError!void {
+    const c = JsonCall.of(jw.writer) orelse {
+        if (jw.indent_level > direct_json_levels) return error.WriteFailed;
+        return;
+    };
+    if (c.depth >= max_json_depth) {
+        c.fault = .too_deep;
         return error.WriteFailed;
     }
-    json_depth += 1;
+    c.depth += 1;
 }
 
-fn leaveJson() void {
-    json_depth -= 1;
+fn leaveJson(jw: anytype) void {
+    if (JsonCall.of(jw.writer)) |c| c.depth -= 1;
 }
 
 pub const Family = types.Family;
@@ -277,8 +320,8 @@ pub const Expr = union(enum) {
     stmt: *const Stmt,
 
     pub fn jsonStringify(self: Expr, jw: anytype) JsonError!void {
-        try enterJson();
-        defer leaveJson();
+        try enterJson(jw);
+        defer leaveJson(jw);
         switch (self) {
             .str => |s| try jw.write(s),
             .num => |n| try jw.write(n),
@@ -721,7 +764,7 @@ pub const CtTimeoutObj = struct {
         // A state named twice would write a JSON object with a duplicate key,
         // which parsers resolve silently (last wins).
         for (self.policy, 0..) |p, i| for (self.policy[0..i]) |q| if (std.mem.eql(u8, p.state, q.state)) {
-            json_fault = .duplicate_key;
+            if (JsonCall.of(jw.writer)) |c| c.fault = .duplicate_key;
             return error.WriteFailed;
         };
         try jw.beginObject();
@@ -831,8 +874,8 @@ pub const Stmt = union(enum) {
     vmap: MapExpr,
 
     pub fn jsonStringify(self: Stmt, jw: anytype) JsonError!void {
-        try enterJson();
-        defer leaveJson();
+        try enterJson(jw);
+        defer leaveJson(jw);
         try jw.beginObject();
         switch (self) {
             .accept, .drop, .@"return", .@"continue", .counter, .masquerade => {
@@ -1559,10 +1602,8 @@ pub const Ruleset = struct {
 
     /// Serialize as minified JSON to a writer.
     pub fn writeJson(rs: *const Ruleset, w: *std.Io.Writer) error{ WriteFailed, TooDeep, DuplicateKey }!void {
-        json_fault = .none;
-        json_depth = 0;
-        defer json_depth = 0;
-        rs.writeJsonInner(w) catch |e| return switch (json_fault) {
+        var call = JsonCall.init(w);
+        rs.writeJsonInner(&call.w) catch |e| return switch (call.fault) {
             .too_deep => error.TooDeep,
             .duplicate_key => error.DuplicateKey,
             .none => e,
@@ -2493,4 +2534,105 @@ test "nft -c rejects a deliberately bad ruleset (skipped when nft is unavailable
     if (res.exit_code == null) return error.SkipZigTest;
     try testing.expect(res.exit_code.? != 0);
     try testing.expect(!netlinkPermissionDenied(res.stderr));
+}
+
+// Two `writeJson` calls in flight on one thread: the first writer's drain runs a second
+// `writeJson`, the way a socket writer that suspends in `std.Io` lets another task run.
+// With the depth and fault in thread-locals the second call reset them and the first
+// panicked on `integer overflow` when it left its first nested value.
+const InterleaveWriter = struct {
+    w: std.Io.Writer,
+    rs: *const Ruleset,
+    seen: usize = 0,
+    fired: bool = false,
+    nested_buf: [4096]u8 = undefined,
+    nested_len: usize = 0,
+
+    fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const self: *InterleaveWriter = @fieldParentPtr("w", w);
+        self.seen += w.end;
+        w.end = 0;
+        // far enough into the document to be inside a nested value
+        if (!self.fired and self.seen >= 160) {
+            self.fired = true;
+            var nested: std.Io.Writer = .fixed(&self.nested_buf);
+            self.rs.writeJson(&nested) catch return error.WriteFailed;
+            self.nested_len = nested.end;
+        }
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| n += d.len;
+        n += data[data.len - 1].len * splat;
+        self.seen += n;
+        return n;
+    }
+};
+
+test "writeJson keeps its own depth and fault while a second writeJson runs on the same thread" {
+    var rs = Ruleset.init(testing.allocator);
+    defer rs.deinit();
+    try rs.addTable(.inet, "filter");
+    var r1 = rs.rule(.inet, "filter", "input");
+    try r1.tcpDport(num(22)).accept().apply();
+
+    var buf: [16]u8 = undefined;
+    var iw: InterleaveWriter = .{
+        .w = .{ .vtable = &.{ .drain = InterleaveWriter.drain }, .buffer = &buf },
+        .rs = &rs,
+    };
+    try rs.writeJson(&iw.w);
+    try iw.w.flush();
+    try testing.expect(iw.fired);
+    const want = try rs.toJson(testing.allocator);
+    defer testing.allocator.free(want);
+    try testing.expectEqualStrings(want, iw.nested_buf[0..iw.nested_len]); // the second call is whole too
+    try testing.expectEqual(want.len, iw.seen); // and the first one delivered every byte
+}
+
+test "a refusal is reported by the call that met it, not lost to a second call that ran meanwhile" {
+    // The first call serializes a chain deeper than `max_json_depth`; the second (a plain ruleset) runs in its
+    // drain and must neither take over nor clear the first one's fault.
+    var chain: [40]Expr = undefined;
+    chain[0] = num(1);
+    for (1..chain.len) |i| chain[i] = .{ .jhash = .{ .mod = 1, .expr = &chain[i - 1] } };
+    var deep = Ruleset.init(testing.allocator);
+    defer deep.deinit();
+    try deep.addRule(.inet, "t", "c", &.{.{ .mangle = .{ .key = .{ .meta = .mark }, .value = chain[39] } }});
+    var plain = Ruleset.init(testing.allocator);
+    defer plain.deinit();
+    try plain.addTable(.inet, "filter");
+
+    var buf: [16]u8 = undefined;
+    var iw: InterleaveWriter = .{
+        .w = .{ .vtable = &.{ .drain = InterleaveWriter.drain }, .buffer = &buf },
+        .rs = &plain,
+    };
+    try testing.expectError(error.TooDeep, deep.writeJson(&iw.w));
+}
+
+test "the serialization state travels with the writer: another thread continues a call and the state follows" {
+    // A task resumed on another OS thread continues a `writeJson` there. Emulated: the call's writer is made on
+    // this thread, the serialization of a too-deep chain runs on another one; the refusal must land in the call.
+    var chain: [40]Expr = undefined;
+    chain[0] = num(1);
+    for (1..chain.len) |i| chain[i] = .{ .jhash = .{ .mod = 1, .expr = &chain[i - 1] } };
+    var sink: [4096]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&sink);
+    var call = JsonCall.init(&out);
+
+    const Other = struct {
+        fn run(c: *JsonCall, e: *const Expr, result: *?JsonError) void {
+            var jw: std.json.Stringify = .{ .writer = &c.w, .options = .{} };
+            jw.write(e.*) catch |err| {
+                result.* = err;
+                return;
+            };
+            result.* = null;
+        }
+    };
+    var result: ?JsonError = undefined;
+    const t = try std.Thread.spawn(.{}, Other.run, .{ &call, &chain[39], &result });
+    t.join();
+    try testing.expectEqual(@as(?JsonError, error.WriteFailed), result);
+    try testing.expectEqual(JsonFault.too_deep, call.fault);
+    try testing.expectEqual(@as(u32, 0), call.depth); // every level left again, on that thread
 }

@@ -404,7 +404,7 @@ pub fn applyBounded(
 /// Flow after `apply` returns `.multiple`:
 /// ```zig
 /// const mp = http.range.MultipartRanges{ .boundary = boundary, .content_type = "application/pdf" };
-/// try mp.setContentType(rw); // safe: per-thread stable storage (setHeader no-copy)
+/// try mp.setContentType(rw); // safe: the value is formatted into a per-thread buffer and `setHeader` copies it
 /// try mp.writeBody(rw.writer(), applied.ranges, representation);
 /// // The server frames Content-Length from the buffered body automatically. To
 /// // declare it up front (e.g. a streaming body via writePartHeader/writeClose),

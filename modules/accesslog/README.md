@@ -110,7 +110,7 @@ Directives: `%h %l %u %t %r %s %>s %b %B %D %T %m %U %q %H %%`, `%{Referer}i`,
 `Logger.request_headers` fills), `%{key}x` (an `extra` field), `%{Name}o` (a response header from
 `Entry.response_headers`, see below), `%{format}t`. `%b` prints `-` only for an unknown size.
 `Logger` takes its ids from optional functions (`request_id`, `trace_id`, `span_id`, `user`,
-`extra_fn`), e.g. `requestid.current()`; the format is the `Sink`'s. `keep` makes logging
+`extra_fn`), e.g. `requestid.fromCtx(ctx)` (register `requestid` outside the logger); the format is the `Sink`'s. `keep` makes logging
 conditional (nginx `access_log if=`, Apache `CustomLog env=`): it sees the finished request and
 whether the chain failed, so "only errors" or "one in N" is one function.
 

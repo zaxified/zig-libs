@@ -28,7 +28,8 @@ Per request the middleware:
    the W3C member grammar (a list that fails is dropped whole; at most 32
    members; a key's later duplicates dropped), and with `state_entry` set,
    this service's own member put in front.
-4. Exposes the current hop's context via `tracecontext.current()` and, when
+4. Exposes the current hop's context via `tracecontext.fromCtx(ctx)` (per request, correct on any
+   `Io`; `current()` is the thread-local twin, wrong when one thread runs several requests) and, when
    `echo` is set, writes the outgoing `traceparent`/`tracestate` on the
    response.
 
@@ -38,9 +39,9 @@ Register it **first** (outermost) so every response carries the context.
 var tc = tracecontext.TraceContext{};
 try r.use(tc.middleware()); // outermost
 // … in a handler or the access log:
-if (tracecontext.current()) |cx| {
+if (tracecontext.fromCtx(ctx)) |req| { // ctx: *const router.Ctx; req.state is the outgoing tracestate
     var b: [tracecontext.TraceParent.header_len]u8 = undefined;
-    log.info("trace={s}", .{cx.write(&b)});
+    log.info("trace={s}", .{req.context.write(&b)});
 }
 ```
 

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-14** — New `fromCtx(ctx)`: the request's own ID from a typed slot of `router.Ctx` (the middleware keeps it in its stack frame), correct when one thread runs several requests at once. The middleware now returns `error.TypedSlotsFull` when four other typed values are already set. `current()` unchanged, its doc comment says it is wrong in that situation.
 - **2026-11-20** — New `validate(options)` and `ValidateError`: returns `error.InvalidHeaderName` for a `header_name` that `middleware()` would panic on (not a token, or a framing header). Additive; the panic stays as documented.
 
 - **2026-11-08** — **NO CONSUMER-VISIBLE CHANGE:** the header-name character test in `isUsableHeaderName` calls `http.h1.isToken` (same RFC 9110 tchar set, non-empty); the framing-header rejection stays. (duplicate-code pass)

@@ -49,16 +49,17 @@ bad member drops the whole list; a key's later duplicates are dropped (the left 
 recent). Out goes the re-serialized list, with `Options.state_entry`'s member put in front (replacing
 ours, dropping the right-most when 32 are already there), on a new trace too. More than 512
 characters out: whole members left out, over-128-character ones first, then from the right. Register first (outermost) so every
-response carries the context. `current()` exposes the current hop's context (thread-local, mirroring
-`requestid.current()`); when `echo` is set the outgoing header is written back on the response.
+response carries the context. `fromCtx(ctx)` exposes the request's own context and outgoing `tracestate` (a typed slot of `router.Ctx`, correct on any `Io`);
+`current()`/`currentState()` are the thread-local twins (like `requestid.current()`), wrong when one thread runs several requests at once; when `echo` is set the outgoing header is written back on the response.
 `TraceParent.parse`/`.write`/`.sampled`, `childOf`, `newTrace`, `newTraceId`, `newSpanId` are usable
 standalone, no HTTP. Generated IDs come from one process-wide atomic sequence offset by a
 per-process prefix and scattered by a 64-bit bijection (SplitMix64's finalizer) — unique within the
 process across threads; a trace-id carries the prefix itself in its first 8 bytes. No allocation,
 no OS entropy call (W3C Level 1 requires trace-ids to be *unique*, not random). Memory/concurrency:
-current context is a value in thread-local storage owned by the connection task
-(task-per-connection: one request at a time per thread); the outgoing `tracestate` is formatted
-into a thread-local buffer valid until the next request on the thread; config is immutable after init
+the context and the outgoing `tracestate` live in the middleware's stack frame, pointed to by the typed slot, valid for the chain below
+the middleware; the scratch for combining and the entry value are locals too (the `state_entry.value` callback may suspend).
+A copy goes into thread-local storage (the `tracestate` into a thread-local buffer valid until the next request on the thread)
+for `current()`/`currentState()`; `error.TypedSlotsFull` propagates; config is immutable after init
 (threadsafe). Clean-room from the W3C Trace Context Level 1 recommendation — see NOTICE.
 
 ## Baggage (`src/baggage.zig`)
@@ -141,7 +142,7 @@ Level 1 prefix" and by the W3C suite's `test_traceparent_version_0xcc` vectors i
 
 Run: `scripts/modtest tracecontext` (the interop program is `zig build interop-tracecontext`, see *Anchoring*).
 
-- **Unit tests** through `http.Server.serveStream`: a valid incoming `traceparent` carried into the child (fresh
+- **Unit tests** through `http.Server.serveStream`: two requests in flight on one thread (the second served from inside the first handler) — `fromCtx` right for both, `current()` shows the second's; `fromCtx` null without the middleware and equal to the response headers inside it; a valid incoming `traceparent` carried into the child (fresh
   span-id) with `current()` agreement, absent or malformed input starting a fresh valid trace, a duplicated
   `traceparent` restarting, multi-instance `tracestate` combining and OWS handling, `echo = false`, parse/write
   round trip (`write` over all 256 flag bytes), invalid inputs (bad version, length, a non-dash at each delimiter byte,
@@ -185,7 +186,4 @@ figures are on the card's `**Performance:**` line.
 
 ## Backlog / deferred
 
-- **`current()` on an `Io` that runs several requests on one thread.** As in `requestid` (its Backlog has the shape): the
-  context and the outgoing `tracestate` are `threadlocal`, so a handler that suspends can read another request's. A typed
-  slot of `router.Ctx` would carry them with the request.
 - *BOUNCED (waits-external):* **Level 2 `random-trace-id` flag** — set/keep bit 1 once Level 2 is a recommendation. Effort: trivial. Waits on the spec.
