@@ -91,6 +91,9 @@ time string) comes from `FromRequestOptions`.
 // Entry.extra: more keys after the fixed ones (JSON Lines, logfmt). Key grammar
 // [A-Za-z0-9_.-]{1,64}; a bad, repeated or fixed-name key is skipped, never written.
 entry.extra = &.{ .{ .key = "tenant", .value = "acme" }, .{ .key = "cache", .value = "HIT" } };
+// Typed values: JSON Lines writes them unquoted ("bytes_cached":512), logfmt / %{key}x the plain text.
+// NaN and the infinities (no JSON form) are the strings "NaN", "+Inf", "-Inf", as zerolog does.
+entry.extra = &.{ accesslog.Field.uint("bytes_cached", 512), accesslog.Field.float("ratio", 0.5), accesslog.Field.boolean("hit", true) };
 
 // LogFormat: an Apache mod_log_config template, parsed once (comptime or runtime).
 const clf = comptime accesslog.LogFormat.comptimeParse("%h %l %u %t \"%r\" %>s %b");

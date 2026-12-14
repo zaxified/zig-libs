@@ -146,7 +146,7 @@ None open.
 
 ## What is deliberately not done
 
-- **RIPEMD-128 / -256 / -320.** RustCrypto has them; almost nobody uses them. Not here.
+- **RIPEMD-128 / -256 / -320.** OpenSSL (the reference for cross-checks here) and Go's `x/crypto/ripemd160` have only RIPEMD-160; RustCrypto's `ripemd` is the one comparable library with the other widths. The standard (ISO/IEC 10118-3) lists them, but -128 is obsolete and -256/-320 only widen the output of -128/-160 without adding strength.
 
 ## Anchoring
 

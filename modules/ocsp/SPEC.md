@@ -31,7 +31,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | rustls / rustls-webpki | Rust | (see `x509`) | — | — | Neither fetches nor verifies OCSP; a stapled response is handed to the caller *(inferred)*. |
 | Zig `std` | Zig | MIT | — | Zig 0.16.0 | No OCSP at all. |
 
-**Where we are ahead:** of Zig `std`, the only OCSP code in the Zig world we know of; allocation-free bounds-safe decoding, a check order that authorises the responder before trusting any status, EKU stricter than `hasPurpose` (no `anyExtendedKeyUsage` responder), subject/issuer link check, and it is tested on real DigiCert and GoDaddy responses. **Where we are behind:** P-521 responder signatures (RSA, ECDSA P-256/P-384 and Ed25519 are supported), no responder-side signing, no signed requests (see *What is deliberately not done* and *Backlog / deferred*).
+**Where we are ahead:** of Zig `std`, the only OCSP code in the Zig world we know of; allocation-free bounds-safe decoding, a check order that authorises the responder before trusting any status, EKU stricter than `hasPurpose` (no `anyExtendedKeyUsage` responder), subject/issuer link check, and it is tested on real DigiCert and GoDaddy responses. **Where we are behind:** building the chain of a signed request's requestor certificate is left to the caller, where OpenSSL's `OCSP_request_verify` does it.
 
 ## Scope
 
@@ -43,8 +43,13 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   verbatim) }. `buildRequests` puts one `Request` per `CertPair` into one
   `OCSPRequest` (one hash, one optional nonce for the whole request; an empty
   list is `Malformed`); `buildRequest` is the one-pair case. Optional `id-pkix-ocsp-nonce` (`1.3.6.1.5.5.7.48.1.2`), encoded
-  as an OCTET STRING nested inside the extnValue OCTET STRING. No optional
-  request signature (not needed for stapling fetches).
+  as an OCTET STRING nested inside the extnValue OCTET STRING. **Signed requests** (RFC 6960 §4.1.2; OpenSSL's
+  `OCSP_request_sign` / `openssl ocsp -signer`): `RequestOptions.signer` (default null, and then the bytes are those of an
+  unsigned request) takes a `RequestSigner` = { `key: SigningKey`, `cert_der`, `embed_signer = true`, `extra_certs` }. The
+  `requestorName` is the subject of `cert_der` as a `directoryName [4]`, as OpenSSL sets it; the signature algorithm follows
+  from the key exactly as in `createResponse` (RSA SHA-256/384/512, ECDSA P-256/SHA-256, P-384/SHA-384, P-521/SHA-512, Ed25519) and the
+  signing is the same private function as the response's, so the same burn / wipe handling covers the secret. The key must
+  be the one of `cert_der` (not checked here, as in `createResponse`; a mismatch fails the verifier).
 - **Response** (`parseResponse`): DER-decode `OCSPResponse` = { responseStatus
   (successful/malformedRequest/internalError/tryLater/sigRequired/unauthorized),
   responseBytes }. For `id-pkix-ocsp-basic` (`…48.1.1`), decode
@@ -57,18 +62,30 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 - **Responder side** (`parseRequest`, `createResponse`, `errorResponse`; Go's `ParseRequest` / `CreateResponse`
   and the error-response constants, OpenSSL's `OCSP_request_onereq_get0` / `OCSP_basic_sign`).
   `parseRequest` decodes an `OCSPRequest` into views (`Request.iterator()` yields `CertId`s, `Request.nonce`),
-  skipping `requestorName`, the optional signature and per-request extensions; `CertId.namesIssuer(issuer_cert_der)`
+  exposing `requestor_name` (`RequestorName`: a `directoryName`'s `Name` TLV, or another `GeneralName` raw) and `signature`
+  (`RequestSignature`: the signed `tbs_request` TLV, `sig_alg_oid`, `signature`, embedded `certs` with `certIterator()`),
+  skipping per-request extensions; the `Signature` is held to the same strict DER as a response's (unused-bits octet 0, NULL
+  or absent parameters, nothing after the certs); `CertId.namesIssuer(issuer_cert_der)`
   recomputes the hashes under the CertID's own algorithm (SHA-1/256/384/512) to find which CA a question is about.
   `createResponse(gpa, entries, key, opts)` builds a successful `OCSPResponse` with one `SingleResponse` per
   `ResponseEntry` (issuer certificate, serial, `CertStatus`, thisUpdate, optional nextUpdate, CertID hash — answer with
   the request's), `responseExtensions` carrying the request's nonce, and the signature of a `SigningKey`: RSA PKCS#1
-  v1.5 with SHA-256/384/512, ECDSA P-256 with SHA-256 (RFC 6979, no RNG), ECDSA P-384 with SHA-384 (RFC 6979), Ed25519. The
+  v1.5 with SHA-256/384/512, ECDSA P-256 with SHA-256 (RFC 6979, no RNG), ECDSA P-384 with SHA-384 and P-521 with SHA-512 (RFC 6979), Ed25519. The
   `ResponderID` is the responder certificate's name (OpenSSL's default) or key hash (Go's, OpenSSL's
   `OCSP_RESPID_KEY`); `embed_certs` fills `certs` (a delegate's certificate; OpenSSL embeds the signer by default, Go
   `template.Certificate`). `errorResponse(status)` is the five-byte `OCSPResponse` of RFC 6960 §2.3. `verify` accepts
   what `createResponse` makes for the issuer or a delegate it signed. Not done: signing `SingleResponse` extensions,
-  `archiveCutoff` / `crlReason` extensions, RSASSA-PSS and P-521 signatures (as in the verifier), response signing
+  `archiveCutoff` / `crlReason` extensions, RSASSA-PSS signatures (as in the verifier), response signing
   policy (which certificates to answer for is the caller's database).
+- **Request signature check** (`verifyRequestSignature(request, signer_cert_der)`; OpenSSL's `OCSP_request_verify` minus the
+  chain): verifies the signature over `tbs_request` under the public key of the given certificate with the algorithms
+  `verify` accepts for responses (it is the same `verifySignature`). `requestor_name`, when present, must equal the
+  certificate's subject as a `directoryName` (`RequestorMismatch`; any other `GeneralName` choice never matches). Typed errors:
+  `Unsigned`, `Malformed` (certificate), `RequestorMismatch`, `UnsupportedSignatureAlgorithm`, `InvalidSignerKey`,
+  `SignatureInvalid`. **It decides nothing about trust**: whether the signer is an authorised requestor, and chain validation
+  of its certificate to a CA the responder trusts (the `x509` validator or an allow-list), stay with the caller. Pick the
+  certificate from `signature.certIterator()` by subject, or from your own table. Not offered: verification against a bare
+  public key (a certificate is required).
 - **Verification** (`verify`, `verifyMany`): the security core (below).
   `verifyMany` answers several certificates from one response: `out[i]` is
   exactly what `verify` would decide for `queries[i]` (a `Verdict`, `.absent`
@@ -119,7 +136,8 @@ supplied subject/issuer pair must actually be a chain. Every step fails **closed
    algorithm must agree either way, else `UnsupportedSignatureAlgorithm`) or ECDSA with any of SHA-256/384/512 on the curve the
    responder's SPKI names (RFC 5480 `namedCurve`; the signature OID never says
    which curve): P-256/SHA-256 via `p256.sign.ecdsaVerify`, every other pair —
-   P-384, and P-256 with SHA-384/512 — via `std.crypto.sign.ecdsa`. Both decode the DER `SEQUENCE { r, s }` strictly first
+   P-384, and P-256 with SHA-384/512 — via `std.crypto.sign.ecdsa`, P-521 via the `p521` module (whose
+   `Signature.fromDer` is strict). The others decode the DER `SEQUENCE { r, s }` strictly first
    (`p256.sign.derToRaw`, or its generalization `p256.sign.derToRawN` for 48-byte
    scalars — never std's `Signature.fromDer`, which accepts a short negative or
    non-minimal INTEGER). An EC key on any other curve is `UnsupportedSignatureAlgorithm`. A tampered tbs, a wrong
@@ -289,10 +307,25 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
   at both ends, nonce length/early-byte differences, `verifyMany` with a second
   issuer and an unparsable issuer, junk and wrong identifier octets at every
   structural element, time parsing windows.
-- Fuzz: two harnesses, `parse` (OCSP response DER decode: no panic, always a
-  typed error) and `verify`, run by the deterministic driver
-  (`OCSP_FUZZ=<runs>[,<first seed>]`, `OCSP_FUZZ_ONLY=parse|verify`); shared plumbing in
+- Fuzz: three harnesses, `parse` (OCSP response DER decode: no panic, always a
+  typed error), `verify` and `request` (signed requests, above), run by the deterministic driver
+  (`OCSP_FUZZ=<runs>[,<first seed>]`, `OCSP_FUZZ_ONLY=parse|verify|request`); shared plumbing in
   `src/fuzz_test.zig`.
+- **P-521** (`p521_test.zig`, recipe in its header): three responses `openssl ocsp -rsigner` (3.5.5) made and verified itself (a
+  P-521 CA answering with SHA-512 and with SHA-256, a delegated P-521 responder with SHA-384) and a request signed with a P-521 key;
+  changed bytes are `SignatureInvalid`. A request and a response signed here verify; their `tbsRequest` equals OpenSSL's.
+- **Signed requests** (`reqsig_test.zig`, goldens `signed_req_*` in `goldens.zig`, recipe `tools/gen_signed_request_goldens.sh`):
+  `openssl ocsp -signer -signkey -reqout` (3.5.5) signed one request each with RSA-2048, P-256 and P-384 requestor keys; all three
+  parse (requestor name, algorithm, embedded certificate, CertID) and verify. `buildRequest` with the same RSA key reproduces
+  OpenSSL's request **byte for byte** (PKCS#1 v1.5 is deterministic); with the P-256 / P-384 key the `tbsRequest` is identical and the
+  signature verifies (ECDSA is deterministic here, random in OpenSSL, so the signature bytes differ). Every bit flip (all 8 for P-256,
+  2 per byte for RSA / P-384, every bit for the Ed25519 round trip) in the `tbsRequest`, the algorithm or the signature value is refused;
+  truncation at every length and trailing bytes are `Malformed`; wrong certificate, wrong key type and wrong curve have typed errors;
+  hand-built shapes (other `GeneralName`, unused bits, junk after the certs, a non-SEQUENCE certificate, non-NULL parameters).
+  The other direction (OpenSSL accepts what we sign) is part 2 of the script: `openssl ocsp -reqin -text` parses our request and
+  `openssl dgst -verify` accepts our signature over the extracted `tbsRequest`; it needs the `openssl` binary, so the suite does not run it. Run 2026-12-14 on this module's P-256 and P-384 requests: both parsed (`ecdsa-with-SHA256` / `ecdsa-with-SHA384`, requestor name shown) and `Verified OK`.
+  Ed25519 has no external oracle. Fuzz harness `request` (`OCSP_FUZZ_ONLY=request`): damaged signed requests through
+  `parseRequest`, the certificate iterator and `verifyRequestSignature`; a request that verifies must carry exactly a genuine `tbsRequest`.
 - Run: `scripts/modtest ocsp`. No interop step; the oracles are the goldens above.
 - **Constant time (ctgrind):** rows `sign` (`createResponse` with a tainted P-384 scalar) and `pair`
   (`p384PairFromScalar`), in a harness that multiplies the base point only (CONVENTIONS.md § 7.1); counts in
@@ -314,9 +347,6 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
 - **Full path building for a delegated responder** beyond the single
   issuer→responder link RFC 6960 §4.2.2.2 mandates (the responder must be issued
   directly by the CA that issued the certificate in question).
-- **P-521 responder signatures** — no CA known to us uses them for OCSP; an EC
-  key on any other curve than P-256/P-384 is `UnsupportedSignatureAlgorithm`.
-- **Request signing** (`optionalSignature`) — not needed for stapling fetches.
 
 ## Backlog / deferred
 

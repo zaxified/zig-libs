@@ -739,7 +739,7 @@ same thread).
   pivot is used; `69` is right today, `70`-`76` already are not — an obsolete format nobody sends.
 - **A pool of per-connection h2 request-arena spares** — tried and removed (see *Design & invariants* and
   `CHANGELOG.md` before proposing it again).
-- **HTTP/3 (QUIC)** *(survey 2026-09-30)*: Go's stdlib has none either (hyper needs separate crates), no consumer;
+- **HTTP/3 (QUIC)** *(survey 2026-09-30)*: Go's stdlib, the reference, has none either (QUIC is `golang.org/x/net/quic`, not `net/http`), hyper needs separate crates (`h3`, `quinn`), and HTTP/3 needs QUIC, a transport of its own (UDP, TLS 1.3 handshake integration, loss recovery), which this module does not have;
   listed so the gap is on record.
 - **`ResponseWriter.header_buf` as a 4 KiB inline hole**: the writer is ~6 KB, 4 KiB of it `header_buf`, of which a
   small response touches a few dozen bytes; on a fiber-per-connection server the untouched tail costs a stack page per

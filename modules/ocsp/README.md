@@ -14,7 +14,7 @@ buffer. `verify` is the security core: it authorizes the responder (issuing CA
 itself, matched by name or key hash, **or** a delegated responder cert carried
 in the response, directly signed by the issuer and bearing the
 `id-kp-OCSPSigning` EKU — RFC 6960 §4.2.2.2), verifies the `tbsResponseData`
-signature (RSA PKCS#1 v1.5 SHA-1/256/384/512; ECDSA P-256/P-384 with SHA-256/384/512; Ed25519), confirms the
+signature (RSA PKCS#1 v1.5 SHA-1/256/384/512; ECDSA P-256/P-384/P-521 with SHA-256/384/512; Ed25519), confirms the
 `CertID` binds to the subject certificate (recomputed issuerNameHash /
 issuerKeyHash / serial), checks freshness against a caller-supplied `now_unix`,
 and matches a request nonce if one was sent. `zig build test-ocsp` (Debug +
@@ -65,12 +65,18 @@ switch (verdict.status) {
   `sig_alg_oid`, `signature`, `certs`, `nonce`).
 - Responder side: `parseRequest(der) ParseError!Request` (`Request.iterator()` over `CertId`s,
   `Request.nonce`, `CertId.namesIssuer`), `createResponse(gpa, []const ResponseEntry, SigningKey,
-  ResponseOptions) CreateResponseError![]u8` (RSA / ECDSA P-256 / P-384 / Ed25519, by name or by key,
+  ResponseOptions) CreateResponseError![]u8` (RSA / ECDSA P-256 / P-384 / P-521 / Ed25519, by name or by key,
   nonce echo, embedded certificates) and `errorResponse(ResponseStatus)`.
   `SigningKey.ecdsa_p384` takes std's key pair: build it with `p384PairFromScalar(&pair, &scalar)` (big-endian
   scalar), not with std's `KeyPair.fromSecretKey` or `generate`. Those multiply the base point by the secret inside
   your program, and where no other point is multiplied there, std's code (Zig 0.17.1) branches on a bit of the
   intermediate point. For a new key draw 48 bytes from `io.randomSecure`, and again on `error.InvalidKey`.
+- Signed requests (RFC 6960 §4.1.2): `RequestOptions.signer = .{ .key = SigningKey, .cert_der, .embed_signer, .extra_certs }`
+  signs `buildRequest` / `buildRequests` output (requestorName = the certificate's subject, as OpenSSL's `OCSP_request_sign`);
+  `Request.requestor_name` / `Request.signature` (`RequestSignature.certIterator()`) expose what `parseRequest` found, and
+  `verifyRequestSignature(request, signer_cert_der) RequestVerifyError!void` checks it (RSA / ECDSA P-256, P-384, P-521 / Ed25519).
+  It checks the signature and that the requestor name is the certificate's subject; whether the certificate is trusted
+  (chain to a CA, allow-list) is yours to decide.
 - `verify(response, issuer_cert_der, subject_cert_der, VerifyOptions) VerifyError!Verdict`
   — `Verdict{ status: CertStatus, responder: Responder, delegated: bool,
   this_update_unix, next_update_unix, produced_at_unix }`. That
@@ -85,14 +91,14 @@ switch (verdict.status) {
 
 - **Model after:** RFC 6960 (OCSP). Built on this repo's `x509` (DER reader +
   `id-kp-OCSPSigning` EKU check), `rsa` (RFC 8017 PKCS#1 v1.5 verify),
-  `p256` (ECDSA P-256), `p384` (ECDSA P-384 signing), `datefmt` (time parsing), and `std.crypto.sign` for
+  `p256` (ECDSA P-256), `p384` (ECDSA P-384 signing), `p521` (ECDSA P-521), `datefmt` (time parsing), and `std.crypto.sign` for
   P-384 verification and Ed25519. Never calls `std.crypto.Certificate.parse` on
   attacker-influenced input.
 
 ## Not provided
 
 OCSP stapling wire integration (the TLS server's job), CRL-based revocation, full
-delegated-responder path building, P-521 responder signatures and request signing.
+delegated-responder path building. Chain validation of a signed request's requestor certificate is the caller's.
 See SPEC *What is deliberately not done* and *Backlog / deferred*.
 
 Provenance: clean-room from RFC 6960 (a public IETF specification). See

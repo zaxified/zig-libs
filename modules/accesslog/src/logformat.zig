@@ -262,7 +262,10 @@ pub const LogFormat = struct {
                 try root.writeClfEscaped(w, entry.target[q..]);
             },
             .protocol => try root.writeClfEscaped(w, entry.protocol),
-            .extra => try writeOpt(w, root.extraValue(entry.extra, item.text)),
+            .extra => {
+                var tb: [root.Field.max_text_len]u8 = undefined;
+                try writeOpt(w, root.extraText(entry.extra, item.text, &tb));
+            },
             .time_spec => try timefmt.write(w, item.time, entry),
             .response_header => try writeOpt(w, headerValue(entry.response_headers, item.text)),
             .request_header => try writeOpt(w, headerValue(entry.request_headers, item.text)),
@@ -319,6 +322,14 @@ test "LogFormat: every directive, exact bytes" {
     e.time_formatted = null;
     const f = try LogFormat.parse("%D|%T|%b|%B|%q|%U|%t");
     try testing.expectEqualStrings("-|-|-|0||/p|[7]\n", try render(&f, e, &buf));
+}
+
+test "LogFormat: %{key}x prints a typed extra field as plain text" {
+    var buf: [128]u8 = undefined;
+    var e = sample;
+    e.extra = &.{ root.Field.uint("n", 512), root.Field.float("f", 0.25), root.Field.boolean("b", true) };
+    const f = comptime LogFormat.comptimeParse("%{n}x %{f}x %{b}x %{nope}x");
+    try testing.expectEqualStrings("512 0.25 true -\n", try render(&f, e, &buf));
 }
 
 test "LogFormat: %{UNIT}T in ms, us and s (Apache 2.4.13)" {

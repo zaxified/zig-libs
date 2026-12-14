@@ -24,8 +24,8 @@
 //!   key hash, OR a delegated responder cert carried in the response, directly
 //!   signed by the issuer and bearing the id-kp-OCSPSigning EKU — RFC 6960
 //!   §4.2.2.2); (2) the `tbsResponseData` signature verifies under the
-//!   responder's key (RSA PKCS#1 v1.5 SHA-1/256/384/512, or ECDSA on P-256
-//!   or P-384 with SHA-256/384/512); (3) the `CertID` in the matched `SingleResponse` recomputes
+//!   responder's key (RSA PKCS#1 v1.5 SHA-1/256/384/512, or ECDSA on P-256,
+//!   P-384 or P-521 with SHA-256/384/512); (3) the `CertID` in the matched `SingleResponse` recomputes
 //!   exactly to the subject cert (issuerNameHash/issuerKeyHash/serial) so the
 //!   response actually applies to it; (4) `thisUpdate <= now <= nextUpdate`
 //!   (caller-supplied `now_unix`, never a system clock; a configurable max-age
@@ -35,8 +35,14 @@
 //!
 //! - `parseRequest` / `createResponse` / `errorResponse` — the responder side
 //!   (a private CA's OCSP responder): decode an `OCSPRequest`, build and sign a
-//!   successful `OCSPResponse` (RSA, ECDSA P-256/P-384, Ed25519) for the
+//!   successful `OCSPResponse` (RSA, ECDSA P-256/P-384/P-521, Ed25519) for the
 //!   certificates it names, or the fixed error response.
+//!
+//! - Signed requests (RFC 6960 §4.1.2): `RequestOptions.signer` signs a request
+//!   (requestorName = the signer certificate's subject, as OpenSSL's
+//!   `OCSP_request_sign`); `parseRequest` exposes `requestor_name` and `signature`;
+//!   `verifyRequestSignature` checks the signature under a given certificate.
+//!   Whether that certificate is trusted (its chain) is the caller's decision.
 //!
 //! ## Defensive DER posture
 //!
@@ -74,11 +80,11 @@
 //! - Full path building for the delegated responder beyond the single
 //!   issuer→responder link RFC 6960 §4.2.2.2 requires (the responder MUST be
 //!   directly issued by the CA that issued the certificate in question).
-//! - ECDSA on curves other than P-256/P-384.
+//! - ECDSA on curves other than P-256/P-384/P-521.
 //!
 //! Provenance: clean-room from RFC 6960 (a public IETF specification). Built on
 //! this repo's `x509` (DER reader + EKU), `rsa` (RFC 8017 PKCS#1) and `p256`
-//! (ECDSA-P256) modules, and `std.crypto.sign.ecdsa` for P-384 and the
+//! (ECDSA-P256) and `p521` modules, and `std.crypto.sign.ecdsa` for P-384 and the
 //! non-SHA-256 P-256 pairings, `std.crypto.sign.Ed25519` for Ed25519. See SPEC.md / README.md.
 
 const std = @import("std");
@@ -86,6 +92,7 @@ const x509 = @import("x509");
 const rsa = @import("rsa");
 const p256 = @import("p256");
 const p384 = @import("p384");
+const p521 = @import("p521");
 const datefmt = @import("datefmt");
 const burn = @import("burn.zig");
 
@@ -116,7 +123,7 @@ pub const meta = .{
     .role = .util, // pure request-build + response-verify logic; no I/O, no wire framing
     .concurrency = .reentrant, // no shared/global state; value-in / value-out
     .model_after = "RFC 6960 (OCSP); built on x509 (DER + EKU), rsa (PKCS#1), p256 (ECDSA)",
-    .deps = .{ "x509", "rsa", "p256", "p384", "datefmt" },
+    .deps = .{ "x509", "rsa", "p256", "p384", "p521", "datefmt" },
 };
 
 // ── OID content octets (tag/length stripped) ────────────────────────────────
@@ -143,6 +150,7 @@ const oid_ecdsa_sha512 = [_]u8{ 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04 }
 // SPKI namedCurve parameters (RFC 5480 §2.1.1.1).
 const oid_prime256v1 = x509.safe.oid_prime256v1;
 const oid_secp384r1 = x509.safe.oid_secp384r1;
+const oid_secp521r1 = x509.safe.oid_secp521r1;
 
 // ── low-level bounded DER reader (all on x509's parseElement) ────────────────
 
@@ -295,7 +303,7 @@ fn digest(algo: HashAlgo, data: []const u8, out: *[64]u8) []const u8 {
 /// The key type of a certificate's SPKI. EC keys are split by named curve
 /// (RFC 5480): the curve, not the signature OID, decides the verifier, and a
 /// signature OID never says which curve signed.
-const PubKeyAlgo = enum { rsa, ec_p256, ec_p384, ed25519, other };
+const PubKeyAlgo = enum { rsa, ec_p256, ec_p384, ec_p521, ed25519, other };
 
 /// The certificate fields OCSP needs, as views over the input DER. Produced by
 /// `parseCert` with the bounds-safe reader — never `std.crypto.Certificate.parse`.
@@ -315,7 +323,7 @@ const CertView = struct {
 
 /// `params` is the AlgorithmIdentifier's parameters content (an OID for EC's
 /// namedCurve), or null when absent. An EC key without a named curve, or on a
-/// curve other than P-256/P-384, is `.other` — refused later as unsupported.
+/// curve other than P-256/P-384/P-521, is `.other` — refused later as unsupported.
 fn classifyPubKey(oid: []const u8, params: ?[]const u8) PubKeyAlgo {
     if (std.mem.eql(u8, oid, &oid_rsa_encryption)) return .rsa;
     if (std.mem.eql(u8, oid, &oid_ed25519)) return .ed25519; // RFC 8410: parameters MUST be absent
@@ -323,6 +331,7 @@ fn classifyPubKey(oid: []const u8, params: ?[]const u8) PubKeyAlgo {
         const curve = params orelse return .other;
         if (std.mem.eql(u8, curve, &oid_prime256v1)) return .ec_p256;
         if (std.mem.eql(u8, curve, &oid_secp384r1)) return .ec_p384;
+        if (std.mem.eql(u8, curve, &oid_secp521r1)) return .ec_p521;
     }
     return .other;
 }
@@ -504,6 +513,27 @@ pub const RequestOptions = struct {
     /// Optional `id-pkix-ocsp-nonce` value. Keep it and pass the same bytes to
     /// `verify`'s `expected_nonce` to bind request↔response.
     nonce: ?[]const u8 = null,
+    /// Sign the request (RFC 6960 §4.1.2 `optionalSignature`, the shape of
+    /// OpenSSL's `OCSP_request_sign` / `openssl ocsp -signer`). Null: no
+    /// signature, and the bytes are exactly those of an unsigned request.
+    signer: ?RequestSigner = null,
+};
+
+/// Who signs a request and how. The `requestorName` is the subject name of
+/// `cert_der` as a `directoryName`, as OpenSSL sets it.
+pub const RequestSigner = struct {
+    /// The signature algorithm follows from the key, as in `createResponse`.
+    key: SigningKey,
+    /// The signer's certificate (DER): its subject is the `requestorName`.
+    /// Its public key must be the one of `key`; that is not checked here (as
+    /// in `createResponse`), a mismatch fails the verifier.
+    cert_der: []const u8,
+    /// Put `cert_der` into the signature's `certs` (OpenSSL's default;
+    /// `OCSP_NOCERTS` leaves it out).
+    embed_signer: bool = true,
+    /// Further certificates to carry in `certs`, after the signer's
+    /// (`openssl ocsp -sign_other`).
+    extra_certs: []const []const u8 = &.{},
 };
 
 pub const BuildRequestError = error{ Malformed, OutOfMemory };
@@ -573,8 +603,14 @@ fn buildRequestImpl(
     }
     const request_list = try b.seq(requests.items);
 
-    var tbs_parts: [2][]const u8 = undefined;
+    var tbs_parts: [3][]const u8 = undefined;
     var n: usize = 0;
+    if (opts.signer) |sg| {
+        const cert = try parseCert(sg.cert_der);
+        // requestorName [1] EXPLICIT GeneralName, directoryName [4] EXPLICIT Name.
+        tbs_parts[n] = try b.explicit(1, try b.explicit(4, cert.subject_name));
+        n += 1;
+    }
     tbs_parts[n] = request_list;
     n += 1;
     if (opts.nonce) |nonce| {
@@ -588,6 +624,20 @@ fn buildRequestImpl(
         n += 1;
     }
     const tbs_request = try b.seq(tbs_parts[0..n]);
+    if (opts.signer) |sg| {
+        const signed = try signMessage(b, sg.key, tbs_request);
+        var sig_certs = std.ArrayList([]const u8).empty;
+        if (sg.embed_signer) try sig_certs.append(b.a, sg.cert_der);
+        for (sg.extra_certs) |c| {
+            _ = try parseCert(c);
+            try sig_certs.append(b.a, c);
+        }
+        const signature = if (sig_certs.items.len == 0)
+            try b.seq(&.{ signed.alg, signed.value })
+        else
+            try b.seq(&.{ signed.alg, signed.value, try b.explicit(0, try b.seq(sig_certs.items)) });
+        return gpa.dupe(u8, try b.seq(&.{ tbs_request, try b.explicit(0, signature) }));
+    }
     const ocsp_request = try b.seq(&.{tbs_request});
     return gpa.dupe(u8, ocsp_request);
 }
@@ -597,9 +647,10 @@ fn buildRequestImpl(
 // ════════════════════════════════════════════════════════════════════════════
 
 /// A decoded `OCSPRequest` (RFC 6960 §4.1.1), views into the caller's buffer.
-/// The optional signature and `requestorName` are skipped (as Go's
-/// `ocsp.ParseRequest` does; OpenSSL's responder only checks them when
-/// configured to). Per-`Request` extensions are skipped too.
+/// `requestorName` and the optional signature are decoded and exposed
+/// (`requestor_name`, `signature`; Go's `ocsp.ParseRequest` skips both);
+/// `verifyRequestSignature` checks the signature. Per-`Request` extensions are
+/// skipped.
 pub const Request = struct {
     /// Content of the `requestList` SEQUENCE OF `Request`.
     requests: []const u8,
@@ -608,6 +659,10 @@ pub const Request = struct {
     /// The request's `id-pkix-ocsp-nonce` value, if present; echo it into
     /// `ResponseOptions.nonce`.
     nonce: ?[]const u8,
+    /// `requestorName`, if the request carries one.
+    requestor_name: ?RequestorName = null,
+    /// `optionalSignature`, if the request is signed.
+    signature: ?RequestSignature = null,
 
     /// The `CertID`s in request order.
     pub fn iterator(self: Request) CertIdIterator {
@@ -616,6 +671,50 @@ pub const Request = struct {
             .pos = @intCast(@intFromPtr(self.requests.ptr) - @intFromPtr(self.source.ptr)),
             .end = @intCast(@intFromPtr(self.requests.ptr) - @intFromPtr(self.source.ptr) + self.requests.len),
         };
+    }
+};
+
+/// A request's `requestorName` (a `GeneralName`). OpenSSL sets and expects
+/// a `directoryName`; any other choice is kept as its raw TLV.
+pub const RequestorName = union(enum) {
+    /// The `Name` TLV (a full SEQUENCE) of a `directoryName [4]`.
+    directory_name: []const u8,
+    /// The whole `GeneralName` TLV of another choice (dNSName, URI, ...).
+    other: []const u8,
+};
+
+/// A request's `Signature` (RFC 6960 §4.1.2), views into the request buffer.
+/// Chain validation of the requestor's certificate is NOT done here or by
+/// `verifyRequestSignature`: whether the signer is trusted is the caller's
+/// decision (OpenSSL's `OCSP_request_verify` builds a chain; this module
+/// leaves that to the `x509` validator or the caller's own allow-list).
+pub const RequestSignature = struct {
+    /// The `tbsRequest` TLV, exactly the bytes the signature covers.
+    tbs_request: []const u8,
+    /// `signatureAlgorithm` OID content octets.
+    sig_alg_oid: []const u8,
+    /// `signature` BIT STRING value (unused-bits octet stripped).
+    signature: []const u8,
+    /// `certs [0]` SEQUENCE-OF-Certificate content, if present.
+    certs: ?[]const u8,
+
+    /// The embedded certificates (DER, each a SEQUENCE TLV), in order.
+    pub fn certIterator(self: RequestSignature) CertIterator {
+        return .{ .rest = self.certs orelse &.{} };
+    }
+};
+
+pub const CertIterator = struct {
+    rest: []const u8,
+
+    /// The next certificate, null after the last; `error.Malformed` on a bad encoding.
+    pub fn next(self: *CertIterator) ParseError!?[]const u8 {
+        if (self.rest.len == 0) return null;
+        const e = try el(self.rest, 0);
+        try wantTag(e, TAG_SEQUENCE);
+        const cert = self.rest[0..e.slice.end];
+        self.rest = self.rest[e.slice.end..];
+        return cert;
     }
 };
 
@@ -694,11 +793,13 @@ pub fn parseRequest(bytes: []const u8) ParseError!Request {
     if (outer.slice.end != bytes.len) return error.Malformed;
     const tbs = try el(bytes, outer.slice.start);
     try wantTag(tbs, TAG_SEQUENCE);
-    // optionalSignature [0] EXPLICIT, the only thing after tbsRequest.
+    // optionalSignature [0] EXPLICIT Signature, the only thing after tbsRequest.
+    var signature: ?RequestSignature = null;
     if (tbs.slice.end < outer.slice.end) {
         const sig = try el(bytes, tbs.slice.end);
         try wantTag(sig, 0xa0);
         try closes(sig.slice.end, outer.slice.end);
+        signature = try parseRequestSignature(bytes, sig, tlvOf(bytes, outer.slice.start, tbs));
     }
     var pos = tbs.slice.start;
     var e = try el(bytes, pos);
@@ -709,7 +810,18 @@ pub fn parseRequest(bytes: []const u8) ParseError!Request {
         pos = e.slice.end;
         e = try el(bytes, pos);
     }
+    var requestor_name: ?RequestorName = null;
     if (rawTag(e) == 0xa1) { // requestorName [1] EXPLICIT GeneralName
+        const gn = try el(bytes, e.slice.start);
+        try closes(gn.slice.end, e.slice.end);
+        if (rawTag(gn) == 0xa4) { // directoryName [4] EXPLICIT Name
+            const name = try el(bytes, gn.slice.start);
+            try wantTag(name, TAG_SEQUENCE);
+            try closes(name.slice.end, gn.slice.end);
+            requestor_name = .{ .directory_name = tlvOf(bytes, gn.slice.start, name) };
+        } else {
+            requestor_name = .{ .other = tlvOf(bytes, e.slice.start, gn) };
+        }
         pos = e.slice.end;
         e = try el(bytes, pos);
     }
@@ -725,11 +837,96 @@ pub fn parseRequest(bytes: []const u8) ParseError!Request {
         try closes(exts_seq.slice.end, rx.slice.end);
         nonce = try findNonce(bytes, exts_seq);
     }
-    const req: Request = .{ .requests = contentOf(bytes, e), .source = bytes, .nonce = nonce };
+    const req: Request = .{
+        .requests = contentOf(bytes, e),
+        .source = bytes,
+        .nonce = nonce,
+        .requestor_name = requestor_name,
+        .signature = signature,
+    };
     // Validate every CertID up front, so a caller's iteration cannot meet a malformed one half-way.
     var it = req.iterator();
     while (try it.next()) |_| {}
     return req;
+}
+
+/// `Signature ::= SEQUENCE { signatureAlgorithm, signature BIT STRING,
+/// certs [0] EXPLICIT SEQUENCE OF Certificate OPTIONAL }` inside `sig`
+/// (`optionalSignature [0]`), held to the same strictness as a response's.
+fn parseRequestSignature(bytes: []const u8, sig: Element, tbs_request: []const u8) Malformed!RequestSignature {
+    const seq = try el(bytes, sig.slice.start);
+    try wantTag(seq, TAG_SEQUENCE);
+    try closes(seq.slice.end, sig.slice.end);
+    const alg = try el(bytes, seq.slice.start);
+    try wantTag(alg, TAG_SEQUENCE);
+    const oid = try el(bytes, alg.slice.start);
+    try wantTag(oid, TAG_OID);
+    try checkAlgParams(bytes, alg, oid);
+    const val = try el(bytes, alg.slice.end);
+    try wantTag(val, TAG_BITSTRING);
+    const content = contentOf(bytes, val);
+    if (content.len < 1 or content[0] != 0) return error.Malformed; // whole octets only
+    var certs: ?[]const u8 = null;
+    if (val.slice.end < seq.slice.end) {
+        const ctx = try el(bytes, val.slice.end);
+        try wantTag(ctx, 0xa0);
+        try closes(ctx.slice.end, seq.slice.end);
+        const list = try el(bytes, ctx.slice.start);
+        try wantTag(list, TAG_SEQUENCE);
+        try closes(list.slice.end, ctx.slice.end);
+        certs = contentOf(bytes, list);
+    }
+    const out: RequestSignature = .{
+        .tbs_request = tbs_request,
+        .sig_alg_oid = contentOf(bytes, oid),
+        .signature = content[1..],
+        .certs = certs,
+    };
+    var it = out.certIterator(); // every embedded certificate is at least a SEQUENCE
+    while (try it.next()) |_| {}
+    return out;
+}
+
+pub const RequestVerifyError = error{
+    /// The request carries no `optionalSignature`.
+    Unsigned,
+    /// The signer certificate does not decode.
+    Malformed,
+    /// `requestorName` is present and is not the signer certificate's subject
+    /// as a `directoryName`.
+    RequestorMismatch,
+    /// The signature algorithm is not supported, or does not fit the key type.
+    UnsupportedSignatureAlgorithm,
+    /// The signer certificate's public key could not be loaded.
+    InvalidSignerKey,
+    /// The signature does not verify over the `tbsRequest`.
+    SignatureInvalid,
+};
+
+/// Check the signature of a request (RFC 6960 §4.1.2; OpenSSL's
+/// `OCSP_request_verify` without its chain building) under the public key of
+/// `signer_cert_der`, with the algorithms `verify` accepts for responses (RSA
+/// PKCS#1 v1.5 SHA-1/256/384/512, ECDSA P-256/P-384/P-521 with SHA-256/384/512,
+/// Ed25519). When the request names a requestor, that name must be the
+/// certificate's subject.
+///
+/// This decides nothing about trust: pick `signer_cert_der` from
+/// `Request.signature.?.certIterator()` (match its subject to `requestor_name`)
+/// or from your own table, and validate that certificate to a CA you trust
+/// (the `x509` chain validator) yourself. A signature that verifies under an
+/// untrusted certificate proves nothing.
+pub fn verifyRequestSignature(request: Request, signer_cert_der: []const u8) RequestVerifyError!void {
+    const sig = request.signature orelse return error.Unsigned;
+    const cert = parseCert(signer_cert_der) catch return error.Malformed;
+    if (request.requestor_name) |rn| switch (rn) {
+        .directory_name => |name| if (!std.mem.eql(u8, name, cert.subject_name)) return error.RequestorMismatch,
+        .other => return error.RequestorMismatch,
+    };
+    verifySignature(cert.pub_key_algo, cert.spki, cert.pub_key_bits, sig.sig_alg_oid, sig.tbs_request, sig.signature) catch |e| switch (e) {
+        error.UnsupportedSignatureAlgorithm => return error.UnsupportedSignatureAlgorithm,
+        error.InvalidResponderKey => return error.InvalidSignerKey,
+        else => return error.SignatureInvalid,
+    };
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -739,7 +936,7 @@ pub fn parseRequest(bytes: []const u8) ParseError!Request {
 /// The key a response is signed with; the signature algorithm follows from it
 /// (RFC 6960 §4.2.1 / RFC 5758 / RFC 8410): RSA PKCS#1 v1.5 with `hash`,
 /// ECDSA P-256 with SHA-256 (RFC 6979 deterministic), ECDSA P-384 with SHA-384
-/// (RFC 6979 deterministic), Ed25519.
+/// (RFC 6979 deterministic), ECDSA P-521 with SHA-512 (RFC 6979 deterministic), Ed25519.
 pub const SigningKey = union(enum) {
     rsa: struct {
         key: *const rsa.SecretKey,
@@ -752,6 +949,8 @@ pub const SigningKey = union(enum) {
     /// `generate`: those multiply the base point by the secret in your own
     /// program, where std's code can branch on it.
     ecdsa_p384: *const StdP384.KeyPair,
+    /// The `p521` module's key pair (`KeyPair.fromSecretKeyInto`).
+    ecdsa_p521: *const p521.EcdsaP521Sha512.KeyPair,
     ed25519: *const std.crypto.sign.Ed25519.KeyPair,
 };
 
@@ -903,6 +1102,34 @@ pub fn createResponse(
     }
     const tbs = try b.seq(rd_parts.items);
 
+    const signed = try signMessage(b, key, tbs);
+    const sig_alg = signed.alg;
+    const sigval = signed.value;
+
+    var bor_parts = std.ArrayList([]const u8).empty;
+    try bor_parts.appendSlice(b.a, &.{ tbs, sig_alg, sigval });
+    if (opts.embed_certs.len != 0) {
+        for (opts.embed_certs) |c| _ = try parseCert(c);
+        try bor_parts.append(b.a, try b.explicit(0, try b.seq(opts.embed_certs)));
+    }
+    const bor = try b.seq(bor_parts.items);
+    const response_bytes = try b.seq(&.{ try b.oid(&oid_ocsp_basic), try b.octetString(bor) });
+    const ocsp_response = try b.seq(&.{
+        try b.enumerated(0), // successful
+        try b.explicit(0, response_bytes),
+    });
+    return gpa.dupe(u8, ocsp_response);
+}
+
+/// A signature as it sits in a `BasicOCSPResponse` or an `OCSPRequest`'s
+/// `Signature`: the `AlgorithmIdentifier` and the `BIT STRING`, both DER.
+const SignedParts = struct { alg: []const u8, value: []const u8 };
+
+/// Sign `msg` (a `tbsResponseData` or a `tbsRequest`) with `key`; the one place
+/// that touches the secret, so a response and a request go through the same
+/// burn and wipe handling.
+// secret-api-ok: SigningKey is a union of BORROWED pointers (a by-value copy copies a pointer, never key bytes)
+fn signMessage(b: Builder, key: SigningKey, tbs: []const u8) CreateResponseError!SignedParts {
     var sig_alg: []const u8 = undefined;
     var sigval: []const u8 = undefined;
     switch (key) {
@@ -936,6 +1163,16 @@ pub fn createResponse(
             sigval = try b.bitString(sig.toDer(&buf));
             sig_alg = try b.seq(&.{try b.oid(&oid_ecdsa_sha384)});
         },
+        .ecdsa_p521 => |kp| {
+            const E = p521.EcdsaP521Sha512;
+            var h: [Sha512.digest_length]u8 = undefined;
+            Sha512.hash(tbs, &h, .{});
+            var sig: E.Signature = undefined;
+            E.KeyPair.signPrehashedInto(&sig, kp, &h, null) catch return error.Malformed;
+            var buf: [E.Signature.der_encoded_length_max]u8 = undefined;
+            sigval = try b.bitString(sig.toDer(&buf));
+            sig_alg = try b.seq(&.{try b.oid(&oid_ecdsa_sha512)});
+        },
         .ed25519 => |kp| {
             var sig: [StdEd25519.Signature.encoded_length]u8 = undefined;
             try burn.run(burn.ed25519_burn, error{Malformed}!void, signEd25519, .{ &sig, kp, tbs });
@@ -943,20 +1180,7 @@ pub fn createResponse(
             sig_alg = try b.seq(&.{try b.oid(&oid_ed25519)});
         },
     }
-
-    var bor_parts = std.ArrayList([]const u8).empty;
-    try bor_parts.appendSlice(b.a, &.{ tbs, sig_alg, sigval });
-    if (opts.embed_certs.len != 0) {
-        for (opts.embed_certs) |c| _ = try parseCert(c);
-        try bor_parts.append(b.a, try b.explicit(0, try b.seq(opts.embed_certs)));
-    }
-    const bor = try b.seq(bor_parts.items);
-    const response_bytes = try b.seq(&.{ try b.oid(&oid_ocsp_basic), try b.octetString(bor) });
-    const ocsp_response = try b.seq(&.{
-        try b.enumerated(0), // successful
-        try b.explicit(0, response_bytes),
-    });
-    return gpa.dupe(u8, ocsp_response);
+    return .{ .alg = sig_alg, .value = sigval };
 }
 
 /// std's Ed25519 signature of `msg`, run under `burn.run`: std leaves the
@@ -1750,6 +1974,12 @@ fn verifySignature(
                 .ecdsa_sha512 => try stdEcdsaVerify(std.crypto.ecc.P384, Sha512, key_bits, msg, signature),
                 else => unreachable,
             },
+            .ec_p521 => switch (scheme) { // std has no P-521
+                .ecdsa_sha256 => try p521Verify(Sha256, key_bits, msg, signature),
+                .ecdsa_sha384 => try p521Verify(Sha384, key_bits, msg, signature),
+                .ecdsa_sha512 => try p521Verify(Sha512, key_bits, msg, signature),
+                else => unreachable,
+            },
             .rsa, .ed25519, .other => return error.UnsupportedSignatureAlgorithm,
         },
     }
@@ -1766,6 +1996,14 @@ fn stdEcdsaVerify(comptime Curve: type, comptime Hash: type, key_bits: []const u
     const pk = E.PublicKey.fromSec1(key_bits) catch return error.InvalidResponderKey;
     const raw = p256.sign.derToRawN(n, sig_der) orelse return error.SignatureInvalid;
     const sig = E.Signature.fromBytes(raw);
+    sig.verify(msg, pk) catch return error.SignatureInvalid;
+}
+
+/// ECDSA over P-521 with `Hash` (the `p521` module; its `fromDer` is strict).
+fn p521Verify(comptime Hash: type, key_bits: []const u8, msg: []const u8, sig_der: []const u8) VerifyError!void {
+    const E = p521.Ecdsa(Hash);
+    const pk = E.PublicKey.fromSec1(key_bits) catch return error.InvalidResponderKey;
+    const sig = E.Signature.fromDer(sig_der) catch return error.SignatureInvalid;
     sig.verify(msg, pk) catch return error.SignatureInvalid;
 }
 
@@ -1837,7 +2075,9 @@ test {
     _ = @import("fuzz_test.zig");
     _ = @import("goldens.zig");
     _ = @import("p384_test.zig");
+    _ = @import("p521_test.zig");
     _ = @import("responder_test.zig");
+    _ = @import("reqsig_test.zig");
 }
 
 test "derToRawN: P-384-sized encodings DER forbids are refused" {

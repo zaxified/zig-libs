@@ -188,10 +188,81 @@ pub const Entry = struct {
 /// control byte or UTF-8, so it cannot close its JSON string, split a logfmt
 /// pair or start a second line. The **value** is arbitrary bytes and goes
 /// through the format's own value escaper, like every fixed field.
+///
+/// **Typed values.** `typed` (default null) makes the value an integer, a
+/// float or a boolean: JSON Lines then writes it unquoted (`"bytes_cached":512`,
+/// as Go slog, zerolog and phuslu/log do); logfmt and `%{key}x` print its plain
+/// text. A typed field ignores `value` (there is one source of truth, so text
+/// and number cannot disagree). Floats follow Go's `encoding/json` shape
+/// (decimal for 1e-6 <= |x| < 1e21, else `1e21` / `1.5e-7`), and, like zerolog
+/// (JSON has no NaN or infinity), NaN, +Inf and -Inf are written as the
+/// STRINGS `"NaN"`, `"+Inf"`, `"-Inf"` (slog instead writes an `!ERROR` string
+/// and loses the value). The text of a number never holds anything but
+/// `[0-9.eE+-]`, so a typed value cannot break out of the line. Header lists
+/// (`response_headers`, `request_headers`) are text only; `typed` is ignored there.
 pub const Field = struct {
     key: []const u8,
-    value: []const u8,
+    /// The text of an untyped field (arbitrary bytes). Ignored when `typed` is set.
+    value: []const u8 = "",
+    typed: ?Typed = null,
+
+    pub const Typed = union(enum) {
+        int: i64,
+        uint: u64,
+        float: f64,
+        boolean: bool,
+    };
+
+    /// Longest `text` result (an `f64` in exponent form is at most 24 bytes).
+    pub const max_text_len = 32;
+
+    pub fn int(key: []const u8, v: i64) Field {
+        return .{ .key = key, .typed = .{ .int = v } };
+    }
+    pub fn uint(key: []const u8, v: u64) Field {
+        return .{ .key = key, .typed = .{ .uint = v } };
+    }
+    pub fn float(key: []const u8, v: f64) Field {
+        return .{ .key = key, .typed = .{ .float = v } };
+    }
+    pub fn boolean(key: []const u8, v: bool) Field {
+        return .{ .key = key, .typed = .{ .boolean = v } };
+    }
+
+    /// The plain text of the value: `value` for an untyped field; decimal,
+    /// `true`/`false`, a float as described above (`NaN`, `+Inf`, `-Inf`
+    /// included) for a typed one, rendered into `buf`.
+    pub fn text(self: Field, buf: *[max_text_len]u8) []const u8 {
+        const t = self.typed orelse return self.value;
+        return switch (t) {
+            .int => |v| std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable,
+            .uint => |v| std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable,
+            .boolean => |v| if (v) "true" else "false",
+            .float => |v| floatText(buf, v),
+        };
+    }
 };
+
+fn floatText(buf: *[Field.max_text_len]u8, v: f64) []const u8 {
+    if (std.math.isNan(v)) return "NaN";
+    if (std.math.isInf(v)) return if (v > 0) "+Inf" else "-Inf";
+    const a = @abs(v);
+    if (a != 0 and (a < 1e-6 or a >= 1e21)) return std.fmt.bufPrint(buf, "{e}", .{v}) catch unreachable;
+    return std.fmt.bufPrint(buf, "{d}", .{v}) catch unreachable;
+}
+
+/// Write a field value as JSON: a string for untyped fields and for the
+/// non-finite floats, otherwise the bare number or boolean.
+fn writeJsonField(w: *std.Io.Writer, f: Field) std.Io.Writer.Error!void {
+    var buf: [Field.max_text_len]u8 = undefined;
+    const t = f.typed orelse return writeJsonString(w, f.value);
+    const txt = f.text(&buf);
+    switch (t) {
+        .float => |v| if (!std.math.isFinite(v)) return writeJsonString(w, txt),
+        else => {},
+    }
+    try w.writeAll(txt);
+}
 
 /// Longest key `Entry.extra` accepts.
 pub const max_extra_key_len = 64;
@@ -271,10 +342,18 @@ const ExtraSeen = struct {
     }
 };
 
-/// First field of `extra` with exactly this key (the one `LogFormat`'s
-/// `%{key}x` prints).
+/// The text of the first field of `extra` with exactly this key, if that field
+/// is untyped. A **typed** field has no stored text, so it yields null here
+/// (not an empty string); `extraText` renders both kinds.
 pub fn extraValue(extra: []const Field, key: []const u8) ?[]const u8 {
-    for (extra) |f| if (std.mem.eql(u8, f.key, key)) return f.value;
+    for (extra) |f| if (std.mem.eql(u8, f.key, key)) return if (f.typed == null) f.value else null;
+    return null;
+}
+
+/// Like `extraValue`, but a typed field is rendered into `buf` (what
+/// `LogFormat`'s `%{key}x` prints).
+pub fn extraText(extra: []const Field, key: []const u8, buf: *[Field.max_text_len]u8) ?[]const u8 {
+    for (extra) |f| if (std.mem.eql(u8, f.key, key)) return f.text(buf);
     return null;
 }
 
@@ -368,7 +447,7 @@ pub fn writeJsonLines(entry: Entry, w: *std.Io.Writer) std.Io.Writer.Error!void 
     for (entry.extra, 0..) |f, i| {
         if (!seen.renderable(entry.extra, i)) continue;
         try w.print(",\"{s}\":", .{f.key});
-        try writeJsonString(w, f.value);
+        try writeJsonField(w, f);
     }
     try w.writeAll("}\n");
 }
@@ -468,7 +547,8 @@ pub fn writeLogfmt(entry: Entry, w: *std.Io.Writer) std.Io.Writer.Error!void {
     for (entry.extra, 0..) |f, i| {
         if (!seen.renderable(entry.extra, i)) continue;
         try w.print(" {s}=", .{f.key});
-        try writeLogfmtValue(w, f.value, .{});
+        var tb: [Field.max_text_len]u8 = undefined;
+        try writeLogfmtValue(w, f.text(&tb), .{});
     }
     try w.writeByte('\n');
 }
@@ -2467,6 +2547,84 @@ test "extra: byte-exact goldens, appended after the fixed fields in JSON Lines a
     try writeCombined(e, &c1);
     try writeCombined(sampleEntry(), &c2);
     try testing.expectEqualStrings(c2.buffered(), c1.buffered());
+}
+
+test "extra: typed values, literal lines (JSON unquoted, logfmt plain text)" {
+    var e = sampleEntry();
+    e.extra = &.{
+        Field.uint("bytes_cached", 512),
+        Field.int("delta", -7),
+        Field.float("ratio", 0.5),
+        Field.float("big", 1e21),
+        Field.float("tiny", 1.5e-7),
+        Field.float("whole", 3),
+        Field.boolean("hit", true),
+        .{ .key = "off", .typed = .{ .boolean = false }, .value = "ignored" },
+        .{ .key = "name", .value = "512" }, // an untyped "512" stays a string
+    };
+    var jb: [1024]u8 = undefined;
+    var lb: [1024]u8 = undefined;
+    const out = try renderBoth(e, &jb, &lb);
+    try testing.expect(std.mem.endsWith(u8, out.json, ",\"bytes_cached\":512,\"delta\":-7,\"ratio\":0.5,\"big\":1e21,\"tiny\":1.5e-7,\"whole\":3,\"hit\":true,\"off\":false,\"name\":\"512\"}\n"));
+    try testing.expect(std.mem.endsWith(u8, out.logfmt, " bytes_cached=512 delta=-7 ratio=0.5 big=1e21 tiny=1.5e-7 whole=3 hit=true off=false name=512\n"));
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.json, .{});
+    defer parsed.deinit();
+    try testing.expectEqual(@as(i64, 512), parsed.value.object.get("bytes_cached").?.integer);
+    try testing.expect(parsed.value.object.get("hit").?.bool);
+}
+
+test "extra: NaN and infinities are the strings \"NaN\", \"+Inf\", \"-Inf\" (zerolog's choice)" {
+    var e = sampleEntry();
+    e.extra = &.{
+        Field.float("a", std.math.nan(f64)),
+        Field.float("b", std.math.inf(f64)),
+        Field.float("c", -std.math.inf(f64)),
+        Field.float("d", -0.0),
+    };
+    var jb: [1024]u8 = undefined;
+    var lb: [1024]u8 = undefined;
+    const out = try renderBoth(e, &jb, &lb);
+    try testing.expect(std.mem.endsWith(u8, out.json, ",\"a\":\"NaN\",\"b\":\"+Inf\",\"c\":\"-Inf\",\"d\":-0}\n"));
+    try testing.expect(std.mem.endsWith(u8, out.logfmt, " a=NaN b=+Inf c=-Inf d=-0\n"));
+}
+
+test "extra: any integer or float bit pattern is one valid JSON number, never a line break-out" {
+    var prng = std.Random.DefaultPrng.init(0x7e57);
+    const r = prng.random();
+    var jb: [1024]u8 = undefined;
+    var lb: [1024]u8 = undefined;
+    for (0..3000) |i| {
+        const fv: f64 = @bitCast(r.int(u64));
+        const iv: i64 = if (i == 0) std.math.minInt(i64) else r.int(i64);
+        var e = sampleEntry();
+        e.extra = &.{ Field.float("f", fv), Field.int("i", iv), Field.uint("u", @bitCast(iv)) };
+        const out = try renderBoth(e, &jb, &lb);
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.json, "\n"));
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.logfmt, "\n"));
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, out.json, .{});
+        defer parsed.deinit();
+        const got = parsed.value.object.get("f").?;
+        if (std.math.isFinite(fv)) {
+            const back: f64 = switch (got) {
+                .float => |x| x,
+                .integer => |x| @floatFromInt(x),
+                .number_string => |x| try std.fmt.parseFloat(f64, x),
+                else => return error.NotANumber,
+            };
+            try testing.expectEqual(fv, back);
+        } else try testing.expect(got == .string);
+        try testing.expectEqual(iv, parsed.value.object.get("i").?.integer);
+    }
+}
+
+test "extra: extraValue is null for a typed field, extraText renders it" {
+    const extra = [_]Field{ Field.uint("n", 42), .{ .key = "s", .value = "x" } };
+    var buf: [Field.max_text_len]u8 = undefined;
+    try testing.expectEqual(@as(?[]const u8, null), extraValue(&extra, "n"));
+    try testing.expectEqualStrings("x", extraValue(&extra, "s").?);
+    try testing.expectEqualStrings("42", extraText(&extra, "n", &buf).?);
+    try testing.expectEqualStrings("x", extraText(&extra, "s", &buf).?);
+    try testing.expectEqual(@as(?[]const u8, null), extraText(&extra, "m", &buf));
 }
 
 test "extra: the many-fields path agrees with the plain scan on repeats, case folds and fixed keys" {
