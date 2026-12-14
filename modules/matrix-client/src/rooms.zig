@@ -66,6 +66,10 @@ pub const Room = struct {
     /// Where `api.messages` goes back from.
     prev_batch: ?[]const u8 = null,
 
+    /// Who invited our user, while `membership` is `.invited`: gone once the user
+    /// has joined. Null when the invitation does not say it.
+    inviter: ?[]const u8 = null,
+
     joined_count: ?u64 = null,
     invited_count: ?u64 = null,
     heroes: ?[]const []const u8 = null,
@@ -185,6 +189,7 @@ pub const Room = struct {
         try e.optStr(r.prev_batch);
         try e.optVarint(r.joined_count);
         try e.optVarint(r.invited_count);
+        if (r.membership == .invited) try e.optStr(r.inviter);
         try e.byte(@intFromBool(r.heroes != null));
         if (r.heroes) |heroes| {
             try e.varint(heroes.len);
@@ -241,6 +246,10 @@ pub const Room = struct {
         if (try d.optStr()) |t| try r.setText(&r.prev_batch, t);
         r.joined_count = try d.optVarint();
         r.invited_count = try d.optVarint();
+        if (r.membership == .invited and d.version >= 2) if (try d.optStr()) |t| {
+            _ = matrix_json.UserId.parse(t) catch return error.Corrupt;
+            try r.setText(&r.inviter, t);
+        };
         if (try d.flag()) {
             const n = try d.count(1);
             if (n > max_heroes) return error.Corrupt;
@@ -339,6 +348,7 @@ pub const Room = struct {
         r.state.clearRetainingCapacity();
         r.setText(&r.name, null) catch unreachable;
         r.setText(&r.canonical_alias, null) catch unreachable;
+        r.setText(&r.inviter, null) catch unreachable;
         if (r.heroes) |h| r.freeList(h);
         r.heroes = null;
         r.joined_count = null;
@@ -389,9 +399,15 @@ pub const Room = struct {
         }
     }
 
-    fn preview(r: *Room, next: Membership, events: []const Event) Allocator.Error!void {
+    fn preview(r: *Room, next: Membership, events: []const Event, own_user_id: []const u8) Allocator.Error!void {
         r.enter(next);
-        for (events) |e| try r.apply(e);
+        for (events) |e| {
+            try r.apply(e);
+            if (next != .invited or !std.mem.eql(u8, e.kind, "m.room.member") or !std.mem.eql(u8, e.state_key orelse "", own_user_id)) continue;
+            const sender = e.sender orelse continue;
+            if (!std.mem.eql(u8, e.text("membership") orelse "", "invite")) continue;
+            if (matrix_json.UserId.parse(sender)) |_| try r.setText(&r.inviter, sender) else |_| {}
+        }
     }
 
     /// Sets one piece of state. Doing it twice changes nothing.
@@ -531,7 +547,8 @@ fn fold(gpa: Allocator, name: []const u8) Allocator.Error![]const u8 {
 /// that would have to be escaped twice, and a reader of a bounded binary
 /// format needs no depth limit.
 const snapshot_magic = "MXRS";
-const snapshot_version: u8 = 1;
+/// Version 1 does not say who invited the user.
+const snapshot_version: u8 = 2;
 /// Least bytes of a member and of a state event in a snapshot, so that a
 /// count cannot promise more than the bytes left can hold.
 const member_min = 4;
@@ -591,6 +608,7 @@ const Enc = struct {
 const Dec = struct {
     bytes: []const u8,
     pos: usize = 0,
+    version: u8,
 
     fn left(d: *const Dec) usize {
         return d.bytes.len - d.pos;
@@ -705,10 +723,11 @@ pub const Rooms = struct {
     pub fn restore(gpa: Allocator, own_user_id: []const u8, bytes: []const u8) RestoreError!Rooms {
         const head = snapshot_magic.len + 1;
         if (bytes.len < head + 4 or !std.mem.eql(u8, bytes[0..snapshot_magic.len], snapshot_magic)) return error.Corrupt;
-        if (bytes[snapshot_magic.len] != snapshot_version) return error.UnsupportedVersion;
+        const version = bytes[snapshot_magic.len];
+        if (version == 0 or version > snapshot_version) return error.UnsupportedVersion;
         const body = bytes[0 .. bytes.len - 4];
         if (std.hash.Crc32.hash(body) != std.mem.readInt(u32, bytes[body.len..][0..4], .little)) return error.Corrupt;
-        var d: Dec = .{ .bytes = body, .pos = head };
+        var d: Dec = .{ .bytes = body, .pos = head, .version = version };
         if (!std.mem.eql(u8, try d.str(), own_user_id)) return error.WrongAccount;
         var s: Rooms = try .init(gpa, own_user_id);
         errdefer s.deinit();
@@ -741,8 +760,8 @@ pub const Rooms = struct {
         const token = try s.gpa.dupe(u8, response.next_batch);
         errdefer s.gpa.free(token);
         for (response.left) |u| try (try s.room(u.room_id, .left)).update(.left, u, s.own_user_id);
-        for (response.invited) |u| try (try s.room(u.room_id, .invited)).preview(.invited, u.state);
-        for (response.knocked) |u| try (try s.room(u.room_id, .knocked)).preview(.knocked, u.state);
+        for (response.invited) |u| try (try s.room(u.room_id, .invited)).preview(.invited, u.state, s.own_user_id);
+        for (response.knocked) |u| try (try s.room(u.room_id, .knocked)).preview(.knocked, u.state, s.own_user_id);
         for (response.joined) |u| try (try s.room(u.room_id, .joined)).update(.joined, u, s.own_user_id);
         if (s.next_batch) |old| s.gpa.free(old);
         s.next_batch = token;

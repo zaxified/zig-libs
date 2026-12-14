@@ -27,7 +27,7 @@ fn mem(comptime user: []const u8, comptime membership: []const u8, comptime extr
 /// room that was left.
 const rich = "{\"next_batch\":\"s1\",\"rooms\":{" ++
     "\"leave\":{\"!l:e\":{\"state\":{\"events\":[" ++ ev("m.room.name", "", "{\"name\":\"L\"}") ++ "]}}}," ++
-    "\"invite\":{\"!i:e\":{\"invite_state\":{\"events\":[" ++ ev("m.room.name", "", "{\"name\":\"I\"}") ++ "," ++ mem("a", "invite", ",\"displayname\":\"Ia\"") ++ "]}}}," ++
+    "\"invite\":{\"!i:e\":{\"invite_state\":{\"events\":[" ++ ev("m.room.name", "", "{\"name\":\"I\"}") ++ "," ++ mem("a", "invite", ",\"displayname\":\"Ia\"") ++ "," ++ mem("me", "invite", "") ++ "]}}}," ++
     "\"knock\":{\"!k:e\":{\"knock_state\":{\"events\":[" ++ ev("m.room.name", "", "{\"name\":\"K\"}") ++ "]}}}," ++
     "\"join\":{\"!r:e\":{" ++
     "\"summary\":{\"m.heroes\":[\"@a:e\",\"@b:e\"],\"m.joined_member_count\":2,\"m.invited_member_count\":1}," ++
@@ -84,6 +84,7 @@ pub fn expectSame(a: *const Rooms, b: *const Rooms) !void {
         try testing.expectEqual(ra.highlights, rb.highlights);
         try testing.expectEqual(ra.notifications, rb.notifications);
         try expectText(ra.prev_batch, rb.prev_batch);
+        try expectText(ra.inviter, rb.inviter);
         try testing.expectEqual(ra.joined_count, rb.joined_count);
         try testing.expectEqual(ra.invited_count, rb.invited_count);
         try testing.expectEqual(ra.heroes == null, rb.heroes == null);
@@ -138,6 +139,10 @@ test "a snapshot brings the rooms back as they were" {
     defer back.deinit();
     try expectSame(&s, &back);
     try testing.expectEqual(4, back.map.count());
+    try testing.expectEqualStrings("@a:e", back.get("!i:e").?.inviter.?);
+    const nobody = try patched(bytes, "\x01\x04@a:e", "\x01\x04a@:e"); // the first one is the inviter
+    defer testing.allocator.free(nobody);
+    try testing.expectError(error.Corrupt, Rooms.restore(testing.allocator, me, nobody));
 
     // What was known answers as before: names, clashes, state.
     const r = back.get("!r:e").?;
@@ -206,12 +211,12 @@ test "an encrypted room stays encrypted across a snapshot" {
     try testing.expectEqualStrings("", back2.get("!r:e").?.encryption.?);
 }
 
-/// By hand: "MXRS", version 1, own ID "@me:e", next_batch "n", one room "!r:e"
+/// By hand: "MXRS", version 2, own ID "@me:e", next_batch "n", one room "!r:e"
 /// (membership joined = 0), then twelve zero bytes: no encryption, name, alias,
 /// no counts, prev_batch, heroes, members or state. The CRC-32 of these 32
 /// bytes is from Python's zlib.crc32.
-const frozen_body = "MXRS\x01" ++ "\x05@me:e" ++ "\x01\x01n" ++ "\x01" ++ "\x04!r:e" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
-const frozen_crc: u32 = 0x5c1ce4b8;
+const frozen_body = "MXRS\x02" ++ "\x05@me:e" ++ "\x01\x01n" ++ "\x01" ++ "\x04!r:e" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+const frozen_crc: u32 = 0x5ec2e39f;
 
 test "the format is fixed" {
     var s: Rooms = try .init(testing.allocator, me);
@@ -231,6 +236,18 @@ test "the format is fixed" {
     defer back.deinit();
     try testing.expectEqualStrings("n", back.next_batch.?);
     try testing.expectEqual(rooms.Membership.joined, back.get("!r:e").?.membership);
+
+    // Version 1, with the same room, and with an invitation to it: it did not say whose.
+    for ([_]u8{ 0, 1 }, [_]u32{ 0x5c1ce4b8, 0xc7b9a8d7 }, [_]rooms.Membership{ .joined, .invited }) |byte, crc, membership| {
+        var old = (frozen_body ++ "\x00\x00\x00\x00").*;
+        old[4] = 1;
+        old[frozen_body.len - 12] = byte;
+        std.mem.writeInt(u32, old[frozen_body.len..], crc, .little);
+        var was = try Rooms.restore(testing.allocator, me, &old);
+        defer was.deinit();
+        try testing.expectEqual(membership, was.get("!r:e").?.membership);
+        try testing.expectEqual(null, was.get("!r:e").?.inviter);
+    }
 
     // No rooms at all, and no token.
     var none: Rooms = try .init(testing.allocator, me);
@@ -260,8 +277,10 @@ test "a snapshot that is not taken" {
     try testing.expectError(error.Corrupt, Rooms.restore(testing.allocator, me, bad_magic));
     const bad_version = try testing.allocator.dupe(u8, good);
     defer testing.allocator.free(bad_version);
-    bad_version[4] = 2;
-    try testing.expectError(error.UnsupportedVersion, Rooms.restore(testing.allocator, me, bad_version));
+    for ([_]u8{ 0, 3 }) |v| {
+        bad_version[4] = v;
+        try testing.expectError(error.UnsupportedVersion, Rooms.restore(testing.allocator, me, bad_version));
+    }
     // A checksum that does not match.
     const bad_crc = try testing.allocator.dupe(u8, good);
     defer testing.allocator.free(bad_crc);

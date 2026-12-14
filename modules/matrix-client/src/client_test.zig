@@ -1369,3 +1369,39 @@ test "an answer that repeats a key is read with the last value" {
     try testing.expectEqualStrings("$b", id);
     try r.script.done();
 }
+
+test "who invited the user is known until they join or are gone" {
+    var known: rooms.Rooms = try .init(testing.allocator, "@me:e");
+    defer known.deinit();
+    const invite = "{\"type\":\"m.room.member\",\"state_key\":\"@me:e\",\"sender\":\"@a:e\",\"content\":{\"membership\":\"invite\"}}";
+    const Case = struct { events: []const u8, kind: []const u8 = "invite", inviter: ?[]const u8 = null };
+    for ([_]Case{
+        .{ .events = invite, .inviter = "@a:e" },
+        // Another invitation, by somebody else, and one that says nothing.
+        .{ .events = "{\"type\":\"m.room.member\",\"state_key\":\"@me:e\",\"sender\":\"@b:e\",\"content\":{\"membership\":\"invite\"}}", .inviter = "@b:e" },
+        .{ .events = "" },
+        // Another member, another event, no invitation, no sender, or one that is nobody.
+        .{ .events = "{\"type\":\"m.room.member\",\"state_key\":\"@c:e\",\"sender\":\"@a:e\",\"content\":{\"membership\":\"invite\"}}" },
+        .{ .events = "{\"type\":\"m.room.members\",\"state_key\":\"@me:e\",\"sender\":\"@a:e\",\"content\":{\"membership\":\"invite\"}}" },
+        .{ .events = "{\"type\":\"m.room.member\",\"state_key\":\"@me:e\",\"sender\":\"@a:e\",\"content\":{\"membership\":\"leave\"}}" },
+        .{ .events = "{\"type\":\"m.room.member\",\"state_key\":\"@me:e\",\"content\":{\"membership\":\"invite\"}}" },
+        .{ .events = "{\"type\":\"m.room.member\",\"state_key\":\"@me:e\",\"sender\":\"a\",\"content\":{\"membership\":\"invite\"}}" },
+        .{ .events = invite, .inviter = "@a:e" },
+        .{ .events = invite, .kind = "knock" },
+        .{ .events = invite, .inviter = "@a:e" },
+        .{ .events = invite, .kind = "join" },
+        .{ .events = invite, .inviter = "@a:e" },
+        .{ .events = invite, .kind = "leave" },
+    }) |case| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const preview = std.mem.eql(u8, case.kind, "invite") or std.mem.eql(u8, case.kind, "knock");
+        const inner = if (preview) try a.print("{s}_state", .{case.kind}) else "state";
+        const text = try a.print("{{\"next_batch\":\"n\",\"rooms\":{{\"{s}\":{{\"!r:e\":{{\"{s}\":{{\"events\":[{s}]}}}}}}}}}}", .{ case.kind, inner, case.events });
+        try known.apply(try sync.parse(a, try matrix_json.parse(a, text, .{})));
+        const got = known.get("!r:e").?.inviter;
+        try testing.expectEqual(case.inviter == null, got == null);
+        if (case.inviter) |want| try testing.expectEqualStrings(want, got.?);
+    }
+}
