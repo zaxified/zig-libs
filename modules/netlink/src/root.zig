@@ -1451,6 +1451,14 @@ pub const LinkChange = struct {
     /// defaults on a change (tunnels do): `ip` sends them all.
     kind: ?[]const u8 = null,
     kind_data: KindData = .none,
+    /// The tunnel's lower device (`ip link set dev X type gre … dev P`): the
+    /// `IFLA_*_LINK` inside the kind data, for the kinds that carry it there
+    /// (vxlan, gre, ipip/sit, ip6gre, ip6tnl, vti, xfrm). **Give it when the
+    /// device has one**: the kernel builds a tunnel's changed parameters from
+    /// zero, so a change without it unbinds the device from its lower
+    /// device, whatever else it sets. Refused (`error.KindDataMismatch`)
+    /// without `kind`, and for a kind whose lower device is not in its data.
+    kind_parent: ?u32 = null,
     /// Raw IFF_* values to apply, gated by `flags_mask`.
     flags: u32 = 0,
     /// Raw `ifi_change` bits — which IFF_* bits `flags` may change.
@@ -1941,7 +1949,8 @@ fn buildLinkSetRequest(
     if (change.kind) |k| {
         try checkName(k);
         if (!change.kind_data.accepts(k)) return error.KindDataMismatch;
-    } else if (change.kind_data != .none) return error.KindDataMismatch;
+    } else if (change.kind_data != .none or change.kind_parent != null) return error.KindDataMismatch;
+    if (change.kind_parent != null and !change.kind_data.parentInData()) return error.KindDataMismatch;
 
     var mask: u32 = change.flags_mask;
     var value: u32 = change.flags & change.flags_mask;
@@ -1977,7 +1986,7 @@ fn buildLinkSetRequest(
     if (change.group) |g| try codec.appendAttrU32(gpa, &list, IFLA_GROUP, g);
     if (change.alias) |a| try appendAttrStringChecked(gpa, &list, IFLA_IFALIAS, a);
     if (change.vf) |v| try vf.appendVfInfoList(gpa, &list, v);
-    if (change.kind) |k| try appendLinkInfo(gpa, &list, k, change.kind_data, null);
+    if (change.kind) |k| try appendLinkInfo(gpa, &list, k, change.kind_data, change.kind_parent);
     if (change.netns_fd) |fd| {
         try codec.appendAttrU32(gpa, &list, IFLA_NET_NS_FD, @bitCast(fd));
     } else if (change.netns_pid) |pid| {
@@ -7803,6 +7812,49 @@ fn infoDataOf(msg: []const u8) !?[]const u8 {
 const gold_set_dummy = "30000000100005000100000000000000000000000e0000000000000000000000100012000a00010064756d6d79000000";
 const gold_set_ipip = "94000000100005008e57206b00000000000000000d000000000000000000000074001200090001006970697000000000640002000500090000000000080002000a000001080003000a00000205000a0001000000050005000000000005000400090000000800010000000000080014000000000006000f0001000000060010000000000006001100000000000600120000000000";
 
+//   ip link set dev gre9 type gre ttl 32 dev dd0   (gre9 ifindex 13, dd0 ifindex 12, created with
+//   local 10.0.0.1 remote 10.0.0.2 ttl 5 dev dd0; `ip` sends every attribute, IFLA_GRE_LINK first)
+const gold_set_gre_dev = "a8000000100005000100000000000000000000000d00000000000000000000008800120008000100677265007c0002000800040000000000080005000000000006000200000000000600030000000000080006000a000001080007000a00000205000a00010000000500090000000000080001000c0000000500080020000000080014000000000006000e000000000006000f000000000006001000000000000600110000000000";
+
+test "linkSet with kind data: kind_parent is the tunnel's IFLA_GRE_LINK (iproute2 6.19.0)" {
+    const gpa = testing.allocator;
+    const req = try buildLinkSetRequest(gpa, 1, 13, .{ .kind = "gre", .kind_parent = 12, .kind_data = .{ .gre = .{ .local = &.{ 10, 0, 0, 1 }, .remote = &.{ 10, 0, 0, 2 }, .ttl = 32 } } });
+    defer gpa.free(req);
+    var theirs: [gold_set_gre_dev.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&theirs, gold_set_gre_dev);
+    // Type, flags, seq and the ifinfomsg's family/type/index equal `ip`'s.
+    try testing.expectEqualSlices(u8, theirs[4..16], req[4..16]);
+    const our_data = (try infoDataOf(req)).?;
+    const their_data = (try infoDataOf(&theirs)).?;
+    var n: usize = 0;
+    var saw_link = false;
+    var it: codec.AttrIterator = .{ .buf = our_data };
+    while (try it.next()) |a| {
+        n += 1;
+        var jt: codec.AttrIterator = .{ .buf = their_data };
+        var found = false;
+        while (try jt.next()) |b| if (b.type == a.type and std.mem.eql(u8, a.data, b.data)) {
+            found = true;
+        };
+        try testing.expect(found);
+        if (a.type == ext.IFLA_GRE.LINK) {
+            saw_link = true;
+            try testing.expectEqual(@as(u32, 12), std.mem.readInt(u32, a.data[0..4], native_endian));
+        }
+    }
+    try testing.expect(saw_link);
+    try testing.expectEqual(@as(usize, 4), n);
+    // Without it the request carries no link attribute: that is what unbinds the device.
+    const bare = try buildLinkSetRequest(gpa, 1, 13, .{ .kind = "gre", .kind_data = .{ .gre = .{ .ttl = 32 } } });
+    defer gpa.free(bare);
+    var bt: codec.AttrIterator = .{ .buf = (try infoDataOf(bare)).? };
+    while (try bt.next()) |a| try testing.expect(a.type != ext.IFLA_GRE.LINK);
+    // Refusals: no kind, or a kind whose lower device is not in its data.
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 13, .{ .kind_parent = 12 }));
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 13, .{ .kind = "dummy", .kind_parent = 12 }));
+    try testing.expectError(error.KindDataMismatch, buildLinkSetRequest(gpa, 1, 13, .{ .kind = "vlan", .kind_parent = 12, .kind_data = .{ .vlan = .{ .id = 5 } } }));
+}
+
 test "linkSet with kind data: `ip link set dev X type KIND …` (iproute2 6.19.0)" {
     const gpa = testing.allocator;
     // A change that is only a kind: byte-identical to `ip` (seq normalised to 1).
@@ -8841,6 +8893,22 @@ fn netnsParityOn(nl: *Socket) !void {
                 try nl.linkSet(l.index, .{ .kind = "gre", .kind_data = .{ .gre = .{ .local = &l4, .remote = &r4, .ttl = 7 } } });
                 const after = (try findLink(nl, "g4chg")) orelse return error.TestChgMissing;
                 if (after.info.gre.ttl != 7 or !std.mem.eql(u8, after.info.gre.remote.bytes(), &r4)) return error.TestChgTtl;
+                // The lower device: a change that names it keeps it, one that does not
+                // leaves the device unbound (the kernel builds the parameters from zero).
+                var rp = r4;
+                rp[3] +%= 50; // other endpoints than g4chg's, or the kernel answers EEXIST
+                if (try tryLinkAdd(nl, .{ .name = "g4par", .kind = "gre", .parent = d0.index, .kind_data = .{ .gre = .{ .local = &l4, .remote = &rp, .ttl = 5 } } })) {
+                    const pl = (try findLink(nl, "g4par")) orelse return error.TestChgMissing;
+                    if (pl.info.gre.link != d0.index) return error.TestParentBase;
+                    try nl.linkSet(pl.index, .{ .kind = "gre", .kind_parent = d0.index, .kind_data = .{ .gre = .{ .local = &l4, .remote = &rp, .ttl = 9 } } });
+                    const kept = (try findLink(nl, "g4par")) orelse return error.TestChgMissing;
+                    if (kept.info.gre.ttl != 9 or kept.info.gre.link != d0.index) return error.TestParentKept;
+                    try nl.linkSet(pl.index, .{ .kind = "gre", .kind_data = .{ .gre = .{ .local = &l4, .remote = &rp, .ttl = 11 } } });
+                    const lost = (try findLink(nl, "g4par")) orelse return error.TestChgMissing;
+                    // Measured on kernel 7.0: the device is unbound, the rest of the change applied.
+                    if (lost.info.gre.ttl != 11 or lost.info.gre.link != 0) return error.TestParentLost;
+                    try nl.linkDel(pl.index);
+                }
                 // The kernel refuses another device's kind.
                 if (nl.linkSet(l.index, .{ .kind = "ipip", .kind_data = .{ .iptun = .{ .ttl = 3 } } })) |_| return error.TestChgWrongKind else |err| switch (err) {
                     error.InvalidRequest, error.NotSupported => {},

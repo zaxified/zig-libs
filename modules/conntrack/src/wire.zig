@@ -962,9 +962,12 @@ pub const NewSpec = struct {
 /// updates an existing one.
 ///
 /// Attribute order matches conntrack-tools byte for byte: tuples, status,
-/// timeout, mark, protoinfo, zone. `CTA_HELP` sits after the protoinfo; no
-/// tool that could be run here sends it (`conntrack -I` has no helper
-/// option), so its position is ours — the kernel parses attributes by type.
+/// timeout, mark, protoinfo, zone. `CTA_HELP` sits after the protoinfo and
+/// before the zone. `conntrack -I` has no helper option, but a request of
+/// tuples, timeout and helper is byte-identical to florianl/go-conntrack's
+/// frame (helper last); where the helper stands relative to status, mark,
+/// protoinfo and zone was not captured and is ours — the kernel parses
+/// attributes by type.
 pub fn buildNewRequest(
     gpa: std.mem.Allocator,
     seq: u32,
