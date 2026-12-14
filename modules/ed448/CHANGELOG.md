@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-14** — **Constant time (hardening, same results):** the mask of the scalar reduction's conditional subtraction (`condSubBy`) goes through `field.blackBox`, as the field's does. In a ReleaseSafe build with `valgrind = true` LLVM had compiled the select to a jump that depended on the scalar; ReleaseFast showed none.
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `h2c.expandMessageXof` now calls `sha2.expandMessageXof` (SHAKE256, k = 224) instead of its own copy; same bytes (RFC 9380 J.7 and the oversize-DST tests unchanged). New dependency `sha2`.
 
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `SecretKey.fromBytesInto` / `toBytesInto` (appended to `src/stackprobe2_test.zig`). Clean. Test only.

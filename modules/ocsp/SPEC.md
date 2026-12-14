@@ -298,8 +298,10 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
   (`p384PairFromScalar`), in a harness that multiplies the base point only (CONVENTIONS.md § 7.1); counts in
   `scripts/checks/ctgrind-expected.tsv`. RSA and P-256 are measured in `rsa` and `p256`; Ed25519 is std's and not
   measured here.
-- **Dead stack:** a ReleaseFast probe of `createResponse` (P-256, P-384) and `p384PairFromScalar` finds no scalar; the
-  curve modules burn their own frames.
+- **Dead stack:** a ReleaseFast probe of `createResponse` (P-256, P-384, Ed25519) and `p384PairFromScalar` finds no
+  secret. The curve modules burn their own frames; std's Ed25519 does not, so that signature runs under this module's
+  burn (`burn.zig`, 16 KiB). Before it (2026-12-14) the probe found 45 copies of the expanded key or the nonce, down to
+  7.2 KiB below the call.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 80 mutants over the responder side added since 2026-11-17 (purely additive, ~21 % of production lines, so a delta rather than a whole-module run); 79 killed, 1 equivalent (the `year > 9999` guard, redundant with the 15-byte GeneralizedTime buffer); four new tests in `src/responder_test.zig` built on hand-assembled DER requests.
 
@@ -318,9 +320,7 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
 
 ## Backlog / deferred
 
-- **`createResponse` with an Ed25519 key has no dead-stack burn (found 2026-12-13).** The module has no `burn.zig`: `p256`,
-  `p384` and `rsa` burn their own frames, std's Ed25519 does not. The probe found no copy of the seed, 8.7 KiB stay
-  dirty after the call; the expanded key was not searched for. CONVENTIONS.md § 2.1.1 asks for a burn at the entry point.
+None open.
 
 ## Anchoring
 

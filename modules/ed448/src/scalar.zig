@@ -24,6 +24,7 @@
 //! 57-byte / 114-byte hash inputs (SHAKE256 rather than SHA-512).
 
 const std = @import("std");
+const blackBox = @import("field.zig").blackBox;
 
 /// Fixed-size little-endian wire encoding of a scalar mod `L` — 57 bytes
 /// (`b = 456` bits per RFC 8032 §5.2, NOT `field.zig`'s narrower 56-byte
@@ -162,7 +163,10 @@ fn condSubBy(comptime c: [num_limbs]u64, limbs: [num_limbs]u64) [num_limbs]u64 {
         borrow = t >> 63; // limbs < 2^56: bit 63 set iff the true result went negative
         diff[i] = t & limb_mask;
     }
-    const keep: u64 = 0 -% borrow; // borrow == 1 -> v < c -> keep original
+    // borrow == 1 -> v < c -> keep the original. Laundered, as in `condSubP`:
+    // without the barrier LLVM compiled this select to a jump on the scalar's
+    // range (ReleaseSafe with Valgrind requests, 2026-12-14).
+    const keep: u64 = blackBox(0 -% borrow);
     var out: [num_limbs]u64 = undefined;
     inline for (0..num_limbs) |i| out[i] = (limbs[i] & keep) | (diff[i] & ~keep);
     return out;

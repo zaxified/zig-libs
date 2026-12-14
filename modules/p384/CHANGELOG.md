@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-14** — **Constant time (hardening, same results):** the mask of `Mont.condSub`, the last step of every Montgomery product, goes through the optimization barrier the other selects already had. In a ReleaseSafe build with `valgrind = true` LLVM had compiled the select to a jump that depended on the secret; other optimized builds were not affected. The barrier is one function now, `ct.blackBox`.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep: a `testkit.stackprobe` probe of the public secret entry points no probe called — `KeyPair.generateInto(io)` and `generate(io)` (`src/stackprobe2_test.zig`). Clean. Test only.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** three unit tests in `src/modinv.zig` (divsteps59 against a reference, the updateDE range invariant, normalize) from the 2026-11-25 delta mutation run; no production code changed.
 - **2026-11-24** — **Faster, same results:** `Fe.invert` and `Scalar.invert` are the constant-time safegcd inverse of the new `modinv.zig` (Bernstein–Yang divsteps, 62-bit limbs, one instantiation per modulus) instead of a Fermat chain: scalar 17.0 → 3.5 µs, field 13.4 → 3.7 µs (in-process A/B, ReleaseFast); ECDH 199.7 → 185.6 µs, sign 73.4 → 67.6 µs. Results identical (differentials against the Fermat paths on edge and random values); ctgrind p384 rows unchanged (0 in-file), digests re-pinned.

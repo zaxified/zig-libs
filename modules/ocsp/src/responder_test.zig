@@ -241,6 +241,50 @@ test "STACKPROBE: createResponse (P-256, P-384) and p384PairFromScalar leave no 
     _ = try P.run("createResponse ecdsa_p256", S.respond, .{ocsp.SigningKey{ .ecdsa_p256 = S.d[0..32] }}, &.{S.d[0..32]}, .{});
 }
 
+test "STACKPROBE: createResponse (Ed25519) leaves no seed, expanded key or nonce on the dead stack" {
+    const sp = testkit.stackprobe;
+    try sp.skipUnlessOptimized();
+    const Ed = std.crypto.sign.Ed25519;
+    const Sha512 = std.crypto.hash.sha2.Sha512;
+    const scalar = std.crypto.ecc.Edwards25519.scalar;
+    const P = sp.Probe(.{ .window = 256 * 1024 });
+    const S = struct {
+        var pair: Ed.KeyPair = undefined;
+        var seed: [32]u8 = undefined;
+        var az: [64]u8 = undefined;
+        var clamped: [32]u8 = undefined;
+        var nonce64: [64]u8 = undefined;
+        var nonce: [32]u8 = undefined;
+        fn create() []u8 {
+            const id = only(ocsp.parseRequest(req256) catch unreachable) catch unreachable;
+            return ocsp.createResponse(testing.allocator, &.{entryFor(id, ca256, .good, .sha1)}, .{ .ed25519 = &pair }, .{ .responder_cert_der = ca256, .produced_at_unix = produced }) catch unreachable;
+        }
+        /// Signs and frees: the probed call must not leak the response.
+        fn respond() void {
+            testing.allocator.free(create());
+        }
+    };
+    std.crypto.hash.sha2.Sha256.hash("ocsp ed25519 probe seed", &S.seed, .{});
+    S.pair = try Ed.KeyPair.generateDeterministic(S.seed);
+    // What RFC 8032 derives from the seed: either half gives the key away, and
+    // so does the nonce of one published signature.
+    Sha512.hash(&S.seed, &S.az, .{});
+    S.clamped = S.az[0..32].*;
+    scalar.clamp(&S.clamped);
+    const der = S.create();
+    defer testing.allocator.free(der);
+    const basic = (try ocsp.parseResponse(der)).basic.?;
+    var h = Sha512.init(.{});
+    h.update(S.az[32..]);
+    h.update(basic.tbs_response_data);
+    h.final(&S.nonce64);
+    S.nonce = scalar.reduce64(S.nonce64);
+    const sig: Ed.Signature = .fromBytes(basic.signature[0..64].*);
+    try sig.verify(basic.tbs_response_data, S.pair.public_key); // the needles are this signature's
+    try testing.expectEqual((try std.crypto.ecc.Edwards25519.basePoint.mul(S.nonce)).toBytes(), sig.r);
+    _ = try P.run("createResponse ed25519", S.respond, .{}, &.{ &S.seed, S.az[0..32], S.az[32..], &S.clamped, &S.nonce64, &S.nonce }, .{});
+}
+
 test "createResponse: every status, optional nextUpdate, a revocation without a reason, several entries" {
     const gpa = testing.allocator;
     const id = try only(try ocsp.parseRequest(req256));

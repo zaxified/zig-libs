@@ -13,3 +13,17 @@ const std = @import("std");
 pub inline fn declassify(v: anytype) void {
     std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(v));
 }
+
+/// An optimization barrier on a mask or a 0/1 bit: LLVM loses what it knows
+/// about the value, so it cannot turn a masked select back into a branch on
+/// the bit the mask was made from. It did at ReleaseFast for p521's
+/// `Fe.cMov`, and for `Mont.condSub` here in a ReleaseSafe build with
+/// Valgrind requests. The `@inComptime()` guard keeps the asm out of the
+/// comptime interpreter.
+pub inline fn blackBox(x: u64) u64 {
+    if (@inComptime()) return x;
+    return asm volatile (""
+        : [ret] "=r" (-> u64),
+        : [x] "0" (x),
+    );
+}

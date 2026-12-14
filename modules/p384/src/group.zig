@@ -26,6 +26,7 @@
 const std = @import("std");
 const field = @import("field.zig");
 const ct = @import("ct.zig");
+const blackBox = ct.blackBox;
 const burn = @import("burn.zig");
 const scalar_mod = @import("scalar.zig");
 
@@ -832,15 +833,6 @@ pub const BaseTable = [fb_t][fb_teeth]AffineCoordinates;
 /// arithmetic) rather than built at comptime: the comptime build cost every
 /// compile of the module ~1 minute and ~2 GB (2026-10-10).
 pub const base_table: BaseTable = @import("base_table.zig").table;
-
-/// Optimization barrier: launder a value through an empty inline asm so LLVM
-/// loses what it knows about it (p256's `blackBox`, montint `b199192`).
-inline fn blackBox(x: u64) u64 {
-    return asm volatile (""
-        : [ret] "=r" (-> u64),
-        : [x] "0" (x),
-    );
-}
 
 /// `dst = (dst & ~mask) | (src & mask)`, `mask` 0 or all ones.
 inline fn blend(dst: *field.Fe, src: field.Fe, mask: u64) void {

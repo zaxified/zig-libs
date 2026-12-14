@@ -11,6 +11,7 @@
 //! outputs are canonical (< m).
 
 const std = @import("std");
+const ct = @import("ct.zig");
 
 pub const Limbs = [6]u64;
 
@@ -56,7 +57,9 @@ pub fn Mont(comptime m_int: u384) type {
             }
             // t < m iff the subtraction borrows past t[6]: keep t then.
             const under = @subWithOverflow(t[6], borrow)[1];
-            const keep = 0 -% @as(u64, under);
+            // Laundered: without the barrier LLVM may compile the select below
+            // to a jump on `under`, which depends on the value reduced.
+            const keep = ct.blackBox(0 -% @as(u64, under));
             var out: Limbs = undefined;
             inline for (0..6) |i| out[i] = (t[i] & keep) | (r[i] & ~keep);
             return out;

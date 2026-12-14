@@ -87,6 +87,7 @@ const rsa = @import("rsa");
 const p256 = @import("p256");
 const p384 = @import("p384");
 const datefmt = @import("datefmt");
+const burn = @import("burn.zig");
 
 const ext = x509.extensions;
 const der = std.crypto.Certificate.der;
@@ -755,6 +756,7 @@ pub const SigningKey = union(enum) {
 };
 
 const StdP384 = std.crypto.sign.ecdsa.EcdsaP384Sha384;
+const StdEd25519 = std.crypto.sign.Ed25519;
 const EcdsaP384 = p384.EcdsaP384Sha384;
 
 /// The std P-384 key pair of the big-endian private scalar `scalar`, its
@@ -935,8 +937,9 @@ pub fn createResponse(
             sig_alg = try b.seq(&.{try b.oid(&oid_ecdsa_sha384)});
         },
         .ed25519 => |kp| {
-            const sig = kp.sign(tbs, null) catch return error.Malformed;
-            sigval = try b.bitString(&sig.toBytes());
+            var sig: [StdEd25519.Signature.encoded_length]u8 = undefined;
+            try burn.run(burn.ed25519_burn, error{Malformed}!void, signEd25519, .{ &sig, kp, tbs });
+            sigval = try b.bitString(&sig);
             sig_alg = try b.seq(&.{try b.oid(&oid_ed25519)});
         },
     }
@@ -954,6 +957,14 @@ pub fn createResponse(
         try b.explicit(0, response_bytes),
     });
     return gpa.dupe(u8, ocsp_response);
+}
+
+/// std's Ed25519 signature of `msg`, run under `burn.run`: std leaves the
+/// expanded key and the nonce in its frames. Copies `kp` into the call (std
+/// takes the key pair by value), which the same burn covers.
+fn signEd25519(out: *[StdEd25519.Signature.encoded_length]u8, kp: *const StdEd25519.KeyPair, msg: []const u8) error{Malformed}!void {
+    const sig = kp.sign(msg, null) catch return error.Malformed;
+    out.* = sig.toBytes(); // public
 }
 
 /// `YYYYMMDDHHMMSSZ` for a unix time (years 0..9999 only, the GeneralizedTime

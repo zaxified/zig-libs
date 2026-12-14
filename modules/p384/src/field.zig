@@ -23,6 +23,7 @@ const NonCanonicalError = std.crypto.errors.NonCanonicalError;
 const NotSquareError = std.crypto.errors.NotSquareError;
 
 const mont = @import("mont.zig");
+const blackBox = @import("ct.zig").blackBox;
 const fast_core = @import("fast_core.zig");
 const Limbs = mont.Limbs;
 const limbsOf = mont.limbsOf;
@@ -238,14 +239,6 @@ pub const Fe = struct {
         inline for (0..6) |i| a.limbs[i] ^= (a.limbs[i] ^ b.limbs[i]) & m;
     }
 };
-
-/// An optimization barrier on a mask (as `group.zig`'s).
-inline fn blackBox(x: u64) u64 {
-    return asm volatile (""
-        : [ret] "=r" (-> u64),
-        : [x] "0" (x),
-    );
-}
 
 // ── tests ───────────────────────────────────────────────────────────────────
 
