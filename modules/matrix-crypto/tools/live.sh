@@ -6,6 +6,8 @@
 #
 # Needs the program of tools/sdk (its README), or another build of it named by
 # MATRIX_CRYPTO_ORACLE. tools/peers.sh makes both peers. Run it through `hw run`.
+# With MATRIX_LIVE set, that command gets the server and the SDK's program as its
+# last arguments instead (sdk_chat.py).
 #
 # The binary: a release of https://github.com/matrix-construct/tuwunel
 # (Apache-2.0), `*-x86_64-v1-linux-gnu-tuwunel.zst`, unpacked; run with v2.1.0.
@@ -61,4 +63,8 @@ for user in alice bob; do
         -d "{$account,\"auth\":{\"type\":\"m.login.registration_token\",\"token\":\"local-test\",\"session\":\"$session\"}}"
 done
 
-zig build interop-matrix-crypto "$@" -- "$url" "$oracle"
+if [ -n "${MATRIX_LIVE:-}" ]; then
+    $MATRIX_LIVE "$url" "$oracle"
+else
+    zig build interop-matrix-crypto "$@" -- "$url" "$oracle"
+fi

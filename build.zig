@@ -2111,6 +2111,11 @@ pub const example_apps = [_]struct {
     .{ .name = "raft-kv", .modules = &.{ "raft", "kv", "framing", "lockfree" } },
     .{ .name = "zstd-cli", .modules = &.{"zstd"} },
     .{ .name = "tiny-mtr", .modules = &.{ "traceroute", "dns", "netaddr" } },
+    .{ .name = "matrix-chat", .modules = &.{
+        "matrix-client", "matrix-crypto", "matrix-backup", "matrix-json",
+        "http",          "kv",            "tz",            "unitext",
+        "wipealloc",
+    } },
     .{ .name = "http-service", .modules = &.{
         "http",       "router",    "cors",        "security-headers",
         "ratelimit",  "requestid", "health",      "throttle",

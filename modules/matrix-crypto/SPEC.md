@@ -249,7 +249,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 ## Anchoring
 
 - **External anchor:** matrix-sdk-crypto 0.20.0 as the other client (`tools/sdk`). `src/harness.zig` plays the homeserver and fixes our randomness, so a recorded conversation checks both directions without the SDK: our output must be, byte for byte, what it accepted, and its messages must be read.
-- **Live:** `tools/live.sh` runs our machine under `matrix-client`, and the SDK's as another user and as a second device of ours, against a homeserver (tuwunel 2.1.0, run 2026-12-13): messages and files both ways, a restart, verification in the room and between our devices, the private keys given to the new device, the history out of the backup.
+- **Live:** `tools/live.sh` runs our machine under `matrix-client`, and the SDK's as another user and as a second device of ours, against a homeserver (tuwunel 2.1.0, run 2026-12-13): messages and files both ways, a restart, verification in the room and between our devices, the private keys given to the new device, the history out of the backup. `MATRIX_LIVE="python3 -I modules/matrix-crypto/tools/sdk_chat.py <matrix-chat>" tools/live.sh …` runs `example-apps/matrix-chat` against the SDK as a chat bot instead (`tools/sdk_bot.py`, 2026-12-14: messages both ways, emoji verification with the same numbers on both sides).
 
 **Anchor grade:** class A · oracle EXTERNAL
 

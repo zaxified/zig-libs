@@ -205,6 +205,12 @@ directory.
   with **425 Too Early**, not 404 — the app treats both as "still locked"
   (exit 3, distinct from an error's 1).
 
+- **New example app `matrix-chat`:** a Matrix client for the terminal on the five `matrix-*`
+  modules: encrypted rooms, verification of people and own devices by emoji, encrypted key
+  backup with a recovery key, all keys in one `kv` file. Its smoke test runs two people with
+  four devices against a small homeserver, kills one on the way, and checks that the server saw
+  no plaintext; `modules/matrix-crypto/tools/sdk_chat.py` lets it talk to matrix-sdk-crypto
+  through a real homeserver (tuwunel).
 - **New example app `tiny-mtr`:** a continuous traceroute with a live table,
   in the manner of `mtr`, on `traceroute`, `dns` and `netaddr`. The terminal,
   the probes and the names each have a thread, so a key is answered at once
