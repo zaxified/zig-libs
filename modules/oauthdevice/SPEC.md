@@ -72,7 +72,11 @@ resource server's to validate).
    discovery request is made and `issuer` / `discovery_uri` are not read (the https rule of `allow_http` holds
    for them; neither given is the empty discovery URI, `InsecureEndpoint`); `tokenResponse` returns `Token` (`access_token`,
    `token_type`, `expires_in` rounded down, `refresh_token`, `scope`; RFC 6749 §5.1), reading the optional
-   fields strictly (a wrong type is `InvalidResponse`), while `token` still ignores them as libpq does. No
+   fields strictly (a wrong type is `InvalidResponse`), while `token` still ignores them as libpq does;
+   `any_error_status` reads an RFC 6749 §5.2 error body with any 4xx status, because the Matrix
+   Authentication Service (1.31.0, seen 2026-12-14) answers `authorization_pending` with 403, where
+   libpq ends the flow; a 4xx without such a body stays `UnexpectedStatus`. `Diagnostic.status` and
+   `Diagnostic.code()` give the last status and the provider's `error` to a program. No
    refresh flow. Tests: `src/flow_test.zig` (the five tests after "review 2026-12-03: a failed allocation").
 4. **The prompt** comes after the first token request has answered (pending or granted), once:
    a broken token endpoint fails before the user is asked to act. A declining hook ends the flow.
@@ -191,4 +195,8 @@ See *Backlog / deferred*.
 
 ## Backlog / deferred
 
-None open. A refresh flow stays out (libpq has none).
+- **A poll that fails on the wire ends the flow**, as in libpq. RFC 8628 §3.5 wants a client to poll
+  again after a connection timeout, at a lower rate (exponential backoff); a user who loses the
+  network for a moment has to begin again.
+
+A refresh flow stays out (libpq has none).

@@ -660,6 +660,52 @@ fn tweakBody(o: *od.Options) void {
     o.client_auth = .body;
 }
 
+test "any_error_status: an error body counts with any 4xx, as the Matrix Authentication Service sends it" {
+    const anyStatus = struct {
+        fn f(o: *od.Options) void {
+            o.any_error_status = true;
+        }
+    }.f;
+    const strict = struct {
+        fn f(_: *od.Options) void {}
+    }.f;
+    const first = [_]Step{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = "https://issuer.example/device", .body = device_ok },
+    };
+    // MAS 1.31.0's answer to a poll, 2026-12-14.
+    const waiting: Step = .{ .method = .post, .url = "https://issuer.example/token", .status = 403, .body = "{\"error\":\"authorization_pending\",\"error_description\":\"The authorization request is still pending\"}" };
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        var tok = try runFull(&(first ++ .{ waiting, waiting, Step{ .method = .post, .url = "https://issuer.example/token", .body = granted } }), x.out(), anyStatus);
+        defer tok.deinit(testing.allocator);
+        try testing.expectEqualStrings("tok-123", tok.access_token);
+        try testing.expectEqual(1, x.pr.shown);
+    }
+    const Case = struct { tweak: *const fn (*od.Options) void, status: u16, body: []const u8, err: od.Error, code: []const u8 = "", msg: []const u8 };
+    for ([_]Case{
+        .{ .tweak = strict, .status = 403, .body = waiting.body, .err = error.UnexpectedStatus, .msg = "could not obtain access token: unexpected response code 403" },
+        .{ .tweak = anyStatus, .status = 403, .body = "{\"error\":\"access_denied\"}", .err = error.AuthorizationFailed, .code = "access_denied", .msg = "could not obtain access token: (access_denied)" },
+        .{ .tweak = anyStatus, .status = 403, .body = "<html>", .err = error.UnexpectedStatus, .msg = "could not obtain access token: unexpected response code 403" },
+        .{ .tweak = anyStatus, .status = 503, .body = waiting.body, .err = error.UnexpectedStatus, .msg = "could not obtain access token: unexpected response code 503" },
+        // Where the RFC puts the body, a wrong one is still the provider's fault.
+        .{ .tweak = anyStatus, .status = 400, .body = "{}", .err = error.InvalidResponse, .msg = "could not parse token error response: field \"error\" is missing" },
+    }) |case| {
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(case.err, runFull(&(first ++ .{Step{ .method = .post, .url = "https://issuer.example/token", .status = case.status, .body = case.body }}), x.out(), case.tweak));
+        try testing.expectEqualStrings(case.msg, x.d.message());
+        try testing.expectEqualStrings(case.code, x.d.code());
+        try testing.expectEqual(case.status, x.d.status);
+    }
+    // The device authorization request too.
+    var x: Ctx = .{};
+    defer x.deinit();
+    try testing.expectError(error.AuthorizationFailed, runFull(&.{ first[0], .{ .method = .post, .url = "https://issuer.example/device", .status = 403, .body = "{\"error\":\"unauthorized_client\"}" } }, x.out(), anyStatus));
+    try testing.expectEqualStrings("unauthorized_client", x.d.code());
+}
+
 test "client_auth .body: client_id and client_secret in the form body, no Authorization header (RFC 6749 section 2.3.1)" {
     var x: Ctx = .{};
     defer x.deinit();
