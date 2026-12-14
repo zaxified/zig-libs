@@ -11,12 +11,13 @@
 //!    or over-long incoming value is not trusted; a fresh one is generated.
 //! 2. Otherwise **generates** one.
 //! 3. Echoes the ID back on the response under the same header, and makes it
-//!    available to handlers and the access log via `requestid.current()`.
+//!    available to handlers via `requestid.fromCtx(ctx)` (and, as a
+//!    thread-local, via `requestid.current()`).
 //!
 //! It deliberately does NOT use `Ctx.data` (that single slot belongs to an
-//! auth middleware like `aaa-gate`/`jwt`) — the ID is exposed through
-//! `current()` instead, so request-ID composes with authentication on the
-//! same routes. Register it **first** (outermost) so every response, including
+//! auth middleware like `aaa-gate`/`jwt`) — the ID goes into a typed slot of
+//! `router.Ctx` (`setTyped`), so request-ID composes with authentication on
+//! the same routes. Register it **first** (outermost) so every response, including
 //! 401/404 short-circuits, carries the ID.
 //!
 //! ## Generated IDs
@@ -31,12 +32,12 @@
 //!
 //! ## Memory / concurrency
 //!
-//! An adopted ID is copied, and a generated one written, into thread-local
-//! storage (the server is
-//! task-per-connection: one request at a time per thread, so the buffer is
-//! valid until the response is flushed and only reused by the *next* request
-//! on that thread). `current()` reads that thread-local, so it is meaningful
-//! only from the connection thread handling the request the middleware ran on.
+//! The ID lives in the middleware's stack frame and is reachable through
+//! `fromCtx(ctx)` for as long as the chain below the middleware runs, on any
+//! `Io`. A copy also goes into thread-local storage for `current()`, which
+//! is meaningful only while the thread runs one request at a time (one
+//! thread per connection task): on an `Io` that interleaves requests on a
+//! thread, the next request's middleware overwrites it. Prefer `fromCtx`.
 
 const std = @import("std");
 const clock_lib = @import("clock");
@@ -135,10 +136,18 @@ pub const RequestId = struct {
     }
 };
 
-// Per-connection-thread request-scoped storage (see the module doc). Sized
-// for a custom generator's output; the built-in one fills the first 32.
+// Thread-local copy behind `current()` (see the module doc). Sized for a
+// custom generator's output; the built-in one fills the first 32.
 threadlocal var id_buf: [max_adopt_len]u8 = undefined;
 threadlocal var current_id: []const u8 = &.{};
+
+/// The request's own copy of the ID: it lives in the middleware's stack frame
+/// and `router.Ctx` points to it through a typed slot, so it is exactly as
+/// long-lived as the chain run by `next`.
+const Held = struct {
+    buf: [max_adopt_len]u8 = undefined,
+    len: usize = 0,
+};
 
 /// The ID the `RequestId` middleware last assigned on this thread, or null if
 /// it has not run on this thread yet. It stays set after the request (an
@@ -148,28 +157,55 @@ threadlocal var current_id: []const u8 = &.{};
 /// first. The bytes are always this thread's own copy (an adopted ID is
 /// copied, not a slice of the request head, which the next request on the
 /// connection overwrites).
+///
+/// **Wrong when one thread runs several requests at once** (an `Io` that
+/// switches tasks on a thread, e.g. a handler that waits on `Io` while
+/// another request's middleware runs on the same thread): the second
+/// request overwrites the value the first one reads afterwards. Use
+/// `fromCtx` in any handler or middleware that holds a `router.Ctx`.
 pub fn current() ?[]const u8 {
     return if (current_id.len == 0) null else current_id;
 }
 
+/// The ID of the request `ctx` belongs to, or null when the `RequestId`
+/// middleware did not run for it (or is not an outer link of this chain).
+/// Correct on any `Io`, whatever the threads do: the state travels with the
+/// request. The slice is valid until the middleware's `next.run` returns,
+/// i.e. for the handler and every inner middleware; copy it to keep it. An
+/// outer middleware that reads it after its own `next.run` returns gets null.
+pub fn fromCtx(ctx: *const router.Ctx) ?[]const u8 {
+    const h = ctx.getTyped(Held) orelse return null;
+    return h.buf[0..h.len];
+}
+
 fn middlewareRun(state: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
     const ri: *const RequestId = @ptrCast(@alignCast(state.?));
+    var held: Held = .{};
 
     const id: []const u8 = blk: {
         if (ri.options.trust_incoming) {
             if (ctx.req.header(ri.options.header_name)) |incoming| {
-                if (isAdoptable(incoming)) { // ≤ max_adopt_len = id_buf.len
-                    @memcpy(id_buf[0..incoming.len], incoming);
-                    break :blk id_buf[0..incoming.len];
+                if (isAdoptable(incoming)) { // ≤ max_adopt_len = held.buf.len
+                    @memcpy(held.buf[0..incoming.len], incoming);
+                    break :blk held.buf[0..incoming.len];
                 }
             }
         }
         if (ri.options.generator) |g| {
-            if (customId(g, &id_buf)) |custom| break :blk custom;
+            if (customId(g, &held.buf)) |custom| break :blk custom;
         }
-        break :blk generateInto(id_buf[0..generated_len]);
+        break :blk generateInto(held.buf[0..generated_len]);
     };
-    current_id = id;
+    held.len = id.len;
+    // The thread-local copy for `current()`. No suspension point between the
+    // copy above and this one, so the pair is consistent.
+    @memcpy(id_buf[0..id.len], id);
+    current_id = id_buf[0..id.len];
+
+    // `TypedSlotsFull` (four other typed values already set) propagates: a
+    // chain that silently lost its `fromCtx` would be worse than a 500.
+    const prev = try ctx.setTyped(Held, &held);
+    defer _ = ctx.setTyped(Held, prev) catch {}; // restoring never fails
 
     // Best effort, like tracecontext's echo: the id may be peer-chosen (up
     // to `max_adopt_len` bytes), so a response whose header table or byte
@@ -1021,4 +1057,62 @@ test "model-fuzz: middleware adopt-or-generate vs. model over random options and
     try testing.expect(reach_regen_untrusted > 0);
     try testing.expect(reach_absent > 0);
     try testing.expect(reach_no_echo > 0);
+}
+
+// Two requests in flight on one thread: the first handler "suspends" by
+// serving the second request (through the same router) before it reads its
+// ID, which is what an `Io` that switches tasks on a thread does.
+var interleave_router: *router.Router = undefined;
+
+fn hInterleaveOuter(ctx: *router.Ctx) anyerror!void {
+    var inner_wire: [512]u8 = undefined;
+    const inner = runWire(interleave_router, "GET /inner HTTP/1.1\r\nHost: t\r\nX-Request-Id: inner-2\r\nConnection: close\r\n\r\n", &inner_wire);
+    try testing.expectEqualStrings("inner-2", bodyOf(inner)); // the inner request itself is right
+    // fromCtx: this request's own ID. current(): the inner request's (documented).
+    var out: [128]u8 = undefined;
+    try ctx.res.writeAll(try std.mem.print(&out, "{s}|{s}", .{ fromCtx(ctx) orelse "<none>", current() orelse "<none>" }));
+}
+
+fn hInterleaveInner(ctx: *router.Ctx) anyerror!void {
+    try ctx.res.writeAll(fromCtx(ctx) orelse "<none>");
+}
+
+test "fromCtx is right when a second request passes the middleware on the same thread; current() is not" {
+    var ri = RequestId{};
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.use(ri.middleware());
+    try r.get("/outer", hInterleaveOuter);
+    try r.get("/inner", hInterleaveInner);
+    interleave_router = &r;
+
+    var buf: [1024]u8 = undefined;
+    const got = runWire(&r, "GET /outer HTTP/1.1\r\nHost: t\r\nX-Request-Id: outer-1\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings("outer-1|inner-2", bodyOf(got));
+    try testing.expectEqualStrings("outer-1", headerValue(got, "X-Request-Id").?);
+}
+
+test "fromCtx: null without the middleware, the adopted or generated ID inside it" {
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    const H = struct {
+        fn h(ctx: *router.Ctx) anyerror!void {
+            try ctx.res.writeAll(fromCtx(ctx) orelse "<none>");
+        }
+    };
+    try r.get("/", H.h);
+    var buf: [1024]u8 = undefined;
+    var got = runWire(&r, "GET / HTTP/1.1\r\nHost: t\r\nX-Request-Id: x1\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings("<none>", bodyOf(got));
+
+    var ri = RequestId{};
+    var r2 = router.Router.init(testing.allocator);
+    defer r2.deinit();
+    try r2.use(ri.middleware());
+    try r2.get("/", H.h);
+    got = runWire(&r2, "GET / HTTP/1.1\r\nHost: t\r\nX-Request-Id: x1\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings("x1", bodyOf(got));
+    // A generated ID too, and it equals the echo.
+    got = runWire(&r2, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings(headerValue(got, "X-Request-Id").?, bodyOf(got));
 }

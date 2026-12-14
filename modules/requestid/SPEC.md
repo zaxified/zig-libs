@@ -48,8 +48,9 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   conventional `X-Request-Id` correlation-ID pattern (nginx `request_id`, Envoy `x-request-id`) — a
   generic HTTP convention, not one project's design; no NOTICE entry.
 - **Deliberately does not use `Ctx.data`** — that single slot is reserved for an auth middleware
-  (`aaa-gate`/`jwt`); the ID is exposed only through `requestid.current()`, so request-ID composes
-  with authentication on the same routes without a slot conflict.
+  (`aaa-gate`/`jwt`); the ID goes into a typed slot of `router.Ctx` (`setTyped`, read by `requestid.fromCtx(ctx)`) and a
+  thread-local copy (`requestid.current()`), so request-ID composes with authentication on the same
+  routes without a slot conflict.
 - **Register first (outermost)** so every response — including 401/404 short-circuits from other
   middleware — carries the ID.
 - **Generated IDs:** a 32-hex-char token — 16 hex of a per-process prefix (wall + monotonic clock,
@@ -61,14 +62,17 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   thread-local `max_adopt_len` buffer. Its result must pass `isAdoptable` and lie inside that buffer,
   otherwise it is discarded and the built-in ID is used — so `current()` keeps the adopted-ID
   shape whatever the generator does, and the echo cannot fail on a CR/LF value.
-- **Memory/concurrency:** an adopted ID is copied, and a generated one written, into thread-local
-  storage (`id_buf`) — valid because the server is task-per-connection (one request at a time per
-  thread) — and reused only by the *next* request on that thread. The copy matters: the request head
-  an adopted ID arrived in is overwritten by the next request on the connection. `current()` reads
-  that thread-local and keeps the last ID after the chain returns, so an access log registered
-  outside the middleware still reads it; it is meaningful only from the connection thread handling
-  the request the middleware ran on (a request that bypasses the middleware sees the previous ID,
-  hence "register first"). Config is immutable after init (threadsafe).
+- **Memory/concurrency:** the ID (an adopted one is copied, a generated one written) lives in the
+  middleware's stack frame, and `Ctx`'s typed slot points to it; `fromCtx(ctx)` reads it, valid for the
+  chain below the middleware, on any `Io` and any thread (two requests in flight on one thread are
+  each right). The copy matters: the request head an adopted ID arrived in is overwritten by the next
+  request on the connection. A second copy goes into thread-local storage (`id_buf`) for `current()`,
+  which keeps the last ID after the chain returns, so an access log registered outside the middleware
+  still reads it; it is meaningful only while the thread runs one request at a time, and is overwritten
+  by the next request the middleware runs for on that thread (a request that bypasses the middleware
+  sees the previous ID, hence "register first"). `fromCtx` returns null outside the chain, so a reader
+  that uses it must sit inside the middleware. `error.TypedSlotsFull` (four other typed values set)
+  propagates from the middleware. Config is immutable after init (threadsafe).
 - **Echo is best effort:** when an outer middleware already filled the response's header table or
   spent its header-byte budget (`TooManyHeaders`, `HeaderBytesExhausted`), the echo is skipped rather
   than failing the request as a 500 — the ID may be peer-chosen, up to `max_adopt_len` bytes — and
@@ -110,6 +114,10 @@ Run: `scripts/modtest requestid`. The tests sit in `src/root.zig`; most go throu
 - **Generated IDs:** a prefix with leading zero digits is still 32 hex characters; one prefix with a
   sequence field that steps by one; a freshly computed prefix differs from an earlier one; no duplicate
   among IDs taken by many threads at once, including the race for the first prefix computation.
+- **Per-request slot:** `fromCtx` is null without the middleware and gives the adopted or generated ID
+  inside it; with a second request run from inside the first handler on the same thread (the
+  interleaving of an `Io` that switches tasks), `fromCtx` returns each request's own ID while `current()`
+  returns the second one's (documented behaviour).
 - **Thread-local copy:** `current()` is null on a thread no middleware ran on; an adopted ID is this
   thread's copy and is still current after the chain.
 - **Generator:** a custom scheme is used, echoed and seen by `current()`, an incoming ID still wins; a
@@ -143,11 +151,6 @@ figures, with their date, are the card's `**Performance:**` line; they are not r
   ULID, a CSPRNG token) goes through `Options.generator`.
 
 ## Backlog / deferred
-
-- **`current()` on an `Io` that runs several requests on one thread.** The ID lives in a `threadlocal`; when a handler
-  suspends, another request's middleware on the same thread replaces it. Go's chi keeps it in the request context. The
-  shape here: the middleware also puts the ID into a typed slot of `router.Ctx` (`setTyped`), with a `fromCtx(ctx)` beside
-  `current()`. `generateInto` / `isAdoptable` already serve an engine that keeps its own state.
 
 ## Anchoring
 

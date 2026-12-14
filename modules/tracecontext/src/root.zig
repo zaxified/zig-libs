@@ -35,8 +35,8 @@
 //!    a vendor that fails to parse `traceparent` MUST NOT attempt to parse
 //!    `tracestate`. With `Options.state_entry` this service's own member is
 //!    put in front (replacing its old one), on a new trace too.
-//! 4. Exposes the current hop's context via `tracecontext.current()` (a
-//!    thread-local, like `requestid.current()`) and, when `echo` is set, writes
+//! 4. Exposes the current hop's context via `tracecontext.fromCtx(ctx)` (and
+//!    the thread-local `tracecontext.current()`, like `requestid.current()`) and, when `echo` is set, writes
 //!    the outgoing `traceparent`/`tracestate` back on the response.
 //!
 //! Register it **first** (outermost) so every response carries the context.
@@ -53,11 +53,12 @@
 //!
 //! ## Memory / concurrency
 //!
-//! The current context is a value in thread-local storage owned by the
-//! connection task (the server is task-per-connection: one request at a time
-//! per thread). The outgoing `tracestate` is formatted into a thread-local
-//! buffer, valid until the next request on the thread. `current()` is meaningful only from
-//! the connection thread handling the request the middleware ran on.
+//! The context and the outgoing `tracestate` live in the middleware's stack
+//! frame and are reachable through `fromCtx(ctx)` while the chain below the
+//! middleware runs, on any `Io`. A copy also goes into thread-local storage
+//! for `current()`/`currentState()`, which is meaningful only while the
+//! thread runs one request at a time: on an `Io` that interleaves requests
+//! on a thread, the next request's middleware overwrites it. Prefer `fromCtx`.
 
 const std = @import("std");
 const clock_lib = @import("clock");
@@ -403,17 +404,38 @@ fn isUsableHeaderName(name: []const u8) bool {
         !std.ascii.eqlIgnoreCase(name, "trailer");
 }
 
-// Per-connection-thread request-scoped storage (see the module doc).
+// Thread-local copy behind `current()` / `currentState()` (see the module doc).
 threadlocal var current_ctx: ?TraceParent = null;
 threadlocal var current_state: ?[]const u8 = null;
-// Scratch for combining multiple `tracestate` header instances (RFC 9110
-// §5.3 field order — see `combinedHeader`) before validation. Sized to
-// `max_state_len` since anything that would overflow it is dropped anyway
-// under the existing coarse length gate.
-threadlocal var state_buf: [max_state_len]u8 = undefined;
-// The outgoing (normalized) `tracestate`, and our own entry's value.
+// The outgoing (normalized) `tracestate` behind `currentState()`.
 threadlocal var state_out_buf: [max_state_len]u8 = undefined;
-threadlocal var entry_value_buf: [max_value_len]u8 = undefined;
+
+/// The request's own state: lives in the middleware's stack frame and is
+/// reachable through `router.Ctx`'s typed slot for as long as the chain runs.
+const Held = struct {
+    hop: TraceParent,
+    state_buf: [max_state_len]u8 = undefined,
+    state_len: usize = 0,
+};
+
+/// The trace context and outgoing `tracestate` of one request.
+pub const Request = struct {
+    /// The current hop's context (trace-id whole, parent-id = this hop's span).
+    context: TraceParent,
+    /// The outgoing `tracestate` (normalized, our `state_entry` in front), if any.
+    state: ?[]const u8,
+};
+
+/// The trace context of the request `ctx` belongs to, or null when the
+/// `TraceContext` middleware did not run for it. Correct on any `Io`, also
+/// when one thread runs several requests at once: the state travels with the
+/// request. The `state` slice is valid until the middleware's `next.run`
+/// returns (the handler and every inner middleware); copy it to keep it. An
+/// outer middleware that reads it after its own `next.run` returns gets null.
+pub fn fromCtx(ctx: *const router.Ctx) ?Request {
+    const h = ctx.getTyped(Held) orelse return null;
+    return .{ .context = h.hop, .state = if (h.state_len == 0) null else h.state_buf[0..h.state_len] };
+}
 
 /// The current hop's trace context, or null if no `TraceContext` middleware has
 /// run on this thread yet. Call it from the connection thread during the
@@ -422,17 +444,21 @@ threadlocal var entry_value_buf: [max_value_len]u8 = undefined;
 /// (an access log registered outside the middleware reads it once the chain
 /// returns) until the next request the middleware runs for: a request that
 /// bypasses the middleware sees the previous one's context, so register it
-/// first. Thread-local storage assumes the server's task-per-connection
-/// model on `Io.Threaded` (one request at a time per thread); an `Io` that
-/// interleaves two requests' tasks on one thread would mix their contexts.
+/// first.
+///
+/// **Wrong when one thread runs several requests at once** (an `Io` that
+/// switches tasks on a thread: a handler that waits on `Io` while another
+/// request's middleware runs on the same thread sees that request's
+/// context afterwards). Use `fromCtx` wherever a `router.Ctx` is at hand.
 pub fn current() ?TraceParent {
     return current_ctx;
 }
 
-/// The outgoing `tracestate` of this request (normalized, with our
-/// `state_entry` in front), if any. The slice is this thread's buffer: valid
-/// until the middleware runs for the next request on the thread — copy it
-/// to keep it.
+/// The outgoing `tracestate` of the request last handled on this thread
+/// (normalized, with our `state_entry` in front), if any. The slice is this
+/// thread's buffer: valid until the middleware runs for the next request on
+/// the thread — copy it to keep it. Wrong in the same situation as
+/// `current()`; `fromCtx(ctx).?.state` is the per-request twin.
 pub fn currentState() ?[]const u8 {
     return current_state;
 }
@@ -469,6 +495,11 @@ fn middlewareRun(state: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerr
     // order) before use — the spec's own "tracestate MAY be split into
     // multiple header fields" text depends on this. A combined value that
     // fails the member grammar is dropped whole.
+    //
+    // The scratch buffers are locals: a `state_entry.value` callback of the
+    // caller may suspend, and a thread-local scratch would then be shared.
+    var state_buf: [max_state_len]u8 = undefined; // combining multiple tracestate instances before validation
+    var entry_value_buf: [max_value_len]u8 = undefined;
     var list: TraceState = .{};
     var own_first = false;
     if (incoming != null) {
@@ -482,10 +513,21 @@ fn middlewareRun(state: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerr
             own_first = list.len != 0 and std.mem.eql(u8, list.members_buf[0].key, e.key);
         }
     }
-    current_state = blk: {
+    var held: Held = .{ .hop = hop };
+    {
+        // No suspension point from here to the end of the block, so the
+        // thread-local copy and the frame copy are written as a pair.
         const out = list.writeKeeping(&state_out_buf, own_first);
-        break :blk if (out.len == 0) null else out;
-    };
+        current_state = if (out.len == 0) null else out;
+        @memcpy(held.state_buf[0..out.len], out);
+        held.state_len = out.len;
+    }
+    const state_out: ?[]const u8 = if (held.state_len == 0) null else held.state_buf[0..held.state_len];
+
+    // `TypedSlotsFull` (four other typed values already set) propagates: a
+    // chain that silently lost its `fromCtx` would be worse than a 500.
+    const prev = try ctx.setTyped(Held, &held);
+    defer _ = ctx.setTyped(Held, prev) catch {}; // restoring never fails
 
     if (opt.echo) {
         // Plain local: `setHeader` copies the bytes (`ResponseWriter.header_buf`),
@@ -495,7 +537,7 @@ fn middlewareRun(state: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerr
         // must not turn tracing into a failed request.
         var out_buf: [TraceParent.header_len]u8 = undefined;
         ctx.res.setHeader(opt.traceparent_header, hop.write(&out_buf)) catch {};
-        if (current_state) |ts| ctx.res.setHeader(opt.tracestate_header, ts) catch {};
+        if (state_out) |ts| ctx.res.setHeader(opt.tracestate_header, ts) catch {};
     }
     return next.run(ctx);
 }
@@ -1871,4 +1913,81 @@ test "a duplicated traceparent is discarded even when its first copy is a future
     const hdr = headerValue(got, "traceparent").?;
     _ = try TraceParent.parse(hdr);
     try testing.expect(!std.mem.eql(u8, sample_trace, hdr[3..35]));
+}
+
+// Two requests in flight on one thread: the first handler "suspends" by
+// serving the second request (through the same router) before it reads its
+// context, which is what an `Io` that switches tasks on a thread does.
+var interleave_router: *router.Router = undefined;
+const inner_trace = "aaaaaaaabbbbbbbbccccccccdddddddd";
+
+fn renderRequest(out: []u8, trace: ?[16]u8, st: ?[]const u8) ![]const u8 {
+    if (trace) |t| return std.mem.print(out, "{x}/{s}", .{ &t, st orelse "-" });
+    return std.mem.print(out, "none/{s}", .{st orelse "-"});
+}
+
+fn hInterleaveOuter(ctx: *router.Ctx) anyerror!void {
+    var inner_wire: [1024]u8 = undefined;
+    const inner = runWire(interleave_router, "GET /inner HTTP/1.1\r\nHost: t\r\ntraceparent: 00-" ++ inner_trace ++
+        "-1111111111111111-01\r\ntracestate: congo=2\r\nConnection: close\r\n\r\n", &inner_wire);
+    try testing.expectEqualStrings(inner_trace ++ "/congo=2", bodyOf(inner)); // the inner request is right
+    var a: [128]u8 = undefined;
+    var b: [128]u8 = undefined;
+    const via_ctx = fromCtx(ctx).?;
+    // fromCtx: this request's own context. current()/currentState(): the inner request's (documented).
+    var out: [300]u8 = undefined;
+    try ctx.res.writeAll(try std.mem.print(&out, "{s}|{s}", .{
+        try renderRequest(&a, via_ctx.context.trace_id, via_ctx.state),
+        try renderRequest(&b, if (current()) |c| c.trace_id else null, currentState()),
+    }));
+}
+
+fn hInterleaveInner(ctx: *router.Ctx) anyerror!void {
+    var a: [128]u8 = undefined;
+    const via_ctx = fromCtx(ctx).?;
+    try ctx.res.writeAll(try renderRequest(&a, via_ctx.context.trace_id, via_ctx.state));
+}
+
+test "fromCtx is right when a second request passes the middleware on the same thread; current() is not" {
+    var tc = TraceContext{};
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.use(tc.middleware());
+    try r.get("/outer", hInterleaveOuter);
+    try r.get("/inner", hInterleaveInner);
+    interleave_router = &r;
+
+    var buf: [1024]u8 = undefined;
+    const got = runWire(&r, "GET /outer HTTP/1.1\r\nHost: t\r\ntraceparent: " ++ sample ++
+        "\r\ntracestate: rojo=1\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings(sample_trace ++ "/rojo=1|" ++ inner_trace ++ "/congo=2", bodyOf(got));
+    try testing.expectEqualStrings("rojo=1", headerValue(got, "tracestate").?);
+}
+
+test "fromCtx: null without the middleware; the whole request inside it, state included, with state_entry" {
+    const H = struct {
+        fn h(ctx: *router.Ctx) anyerror!void {
+            var a: [128]u8 = undefined;
+            const via_ctx = fromCtx(ctx) orelse return ctx.res.writeAll("<none>");
+            try ctx.res.writeAll(try renderRequest(&a, via_ctx.context.trace_id, via_ctx.state));
+        }
+    };
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.get("/", H.h);
+    var buf: [1024]u8 = undefined;
+    var got = runWire(&r, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings("<none>", bodyOf(got));
+
+    var tc = TraceContext{ .options = .{ .state_entry = .{ .key = "zl", .value = spanValue } } };
+    var r2 = router.Router.init(testing.allocator);
+    defer r2.deinit();
+    try r2.use(tc.middleware());
+    try r2.get("/", H.h);
+    got = runWire(&r2, "GET / HTTP/1.1\r\nHost: t\r\ntraceparent: " ++ sample ++ "\r\ntracestate: rojo=1\r\nConnection: close\r\n\r\n", &buf);
+    // The body equals what the response header carries (trace-id hex, then the same tracestate).
+    const tp = try TraceParent.parse(headerValue(got, "traceparent").?);
+    var exp: [128]u8 = undefined;
+    try testing.expectEqualStrings(try renderRequest(&exp, tp.trace_id, headerValue(got, "tracestate").?), bodyOf(got));
+    try testing.expect(std.mem.startsWith(u8, headerValue(got, "tracestate").?, "zl="));
 }

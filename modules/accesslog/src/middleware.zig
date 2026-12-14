@@ -28,13 +28,18 @@
 //! Optional functions of the request (`StrFn`) supply `request_id`, `trace_id`,
 //! `span_id` and `user`; `extra_fn` fills `Entry.extra`. They run AFTER the
 //! chain, so a value an inner middleware or the handler established (an
-//! authenticated user, `requestid.current()`) is visible. This module does not
+//! authenticated user, `requestid.fromCtx(ctx)`) is visible. This module does not
 //! depend on `requestid` or `tracecontext`; wiring is one line each:
 //!
 //! ```zig
-//! fn rid(_: *const router.Ctx) ?[]const u8 { return requestid.current(); }
+//! fn rid(ctx: *const router.Ctx) ?[]const u8 { return requestid.fromCtx(ctx); }
 //! logger.request_id = rid;
 //! ```
+//!
+//! `fromCtx` answers only inside the `requestid` middleware's chain, so register
+//! `requestid` outside (before) this middleware. `requestid.current()` also works
+//! then, but reads another request's ID on an `Io` that runs several requests on
+//! one thread.
 //!
 //! ## Errors
 //!

@@ -10,7 +10,9 @@ Per request the middleware:
    byte in `[A-Za-z0-9._-]`) — the edge/ingress already assigned it.
 2. Otherwise **generates** one (built-in, or your `Options.generator`).
 3. **Echoes** the ID on the response under the same header and exposes it to
-   handlers and the access log via `requestid.current()`.
+   handlers and the access log via `requestid.fromCtx(ctx)` (the ID travels with the
+   request in a typed slot of `router.Ctx`). `requestid.current()` is the thread-local
+   twin: wrong when one thread runs several requests at once.
 
 It deliberately avoids `Ctx.data` (that slot belongs to an auth middleware like
 `aaa-gate`/`jwt`), so request-ID **composes with authentication** on the same
@@ -21,7 +23,7 @@ short-circuits — carries the ID.
 var ri = requestid.RequestId{};
 try r.use(ri.middleware()); // outermost
 // … in a handler or the access log:
-const id = requestid.current() orelse "-";
+const id = requestid.fromCtx(ctx) orelse "-"; // ctx: *const router.Ctx
 ```
 
 ### Generated IDs

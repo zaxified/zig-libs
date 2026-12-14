@@ -56,7 +56,7 @@ scripts/io-lane/lane.sh stacks mqtt "part of a test name"
     time limit on a thread it did not start.
   - a file time outside the years 1678 to 2262 (`blobstore`'s BS-1): zio's own conversion overflows.
 - `threadlocal` state that lives across a suspension belongs to the thread, not to the task
-  (`requestid`, `tracecontext`: their contract is one thread per request; see their backlogs).
+  (`requestid.current()`, `tracecontext.current()`: one thread per request; use `fromCtx(ctx)`, which travels with the request).
 
 ## Found so far
 
