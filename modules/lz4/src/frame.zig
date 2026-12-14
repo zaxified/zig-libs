@@ -41,6 +41,9 @@ pub const DecodeError = error{
     /// A match offset of 0, or one reaching before the frame's (or, with
     /// independent blocks, the block's) first byte.
     BadOffset,
+    /// `DecodeOptions.strict`: a compressed block decodes but breaks the block
+    /// format's end-of-block rule 2 or 3 (`block.StrictError.EndOfBlockRule`).
+    EndOfBlockRule,
     BlockChecksumMismatch,
     ContentChecksumMismatch,
     /// The decoded size differs from the content size the header declares.
@@ -71,6 +74,14 @@ pub const DecodeOptions = struct {
     /// Check block and content checksums when the frame carries them (the
     /// lz4 CLI's `--no-crc` turns this off).
     verify_checksums: bool = true,
+    /// Hold every compressed block (LZ4 frames and legacy frames) to the
+    /// rules of `block.decompressWith(.., .{ .strict = true })`: a block that
+    /// decodes but breaks end-of-block rule 2 or 3 is `error.EndOfBlockRule`.
+    /// The rules read the block's own bytes, so linked blocks, the window
+    /// across blocks and dictionaries change nothing about the verdict; every
+    /// other error keeps priority. Stored blocks have no sequences and pass.
+    /// Off = the decoder as before.
+    strict: bool = false,
 };
 
 pub const BlockSize = enum(u3) {
@@ -182,6 +193,7 @@ const Decoder = struct {
             error.BadOffset => error.BadOffset,
             error.OutputTooSmall => if (left < max) error.OutputTooLarge else error.BlockTooLarge,
         };
+        if (d.opts.strict and !block.endRulesHold(data)) return error.EndOfBlockRule;
         d.out.items.len = end;
     }
 

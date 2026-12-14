@@ -63,7 +63,8 @@ const zn = try lz4.compressBlock(data, &zbuf, .{});
 
 `decompressBlockWith(src, dst, .{ .strict = true })` also enforces the format's end-of-block rules 2 and 3
 (the last 5 bytes are literals, the last match starts 12 bytes before the end) and refuses a block that breaks
-them with `error.EndOfBlockRule`; the default accepts what `decompressBlock` accepts.
+them with `error.EndOfBlockRule`; the default accepts what `decompressBlock` accepts. Frames take the same
+rules as `DecodeOptions.strict` (and `DecompressorOptions.strict` for the streaming reader), per compressed block.
 
 ## Not provided
 

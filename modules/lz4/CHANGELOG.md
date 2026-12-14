@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-14** — **ADDED:** `DecodeOptions.strict` and `DecompressorOptions.strict` (and `DecodeError.EndOfBlockRule`): every compressed block of an LZ4 or legacy frame is held to end-of-block rules 2 and 3 as `decompressBlockWith(.., .{ .strict = true })` does; linked blocks and dictionaries do not change the verdict. Off by default; `block.decodeInto` is untouched. Checked against the block-level strict decoder applied to each block of valid and hand-broken frames (`strict_test.zig`). Delta mutation: not yet run.
 - **2026-12-13** — **ADDED:** `decompressBlockWith(src, dst, BlockDecodeOptions)` (and `block.decompressWith`, `StrictError`): `.strict = true` enforces end-of-block rules 2 and 3 of the block format (`error.EndOfBlockRule`), against the decoded length; the default is `decompressBlock`, unchanged. Checked against liblz4 1.10.0 at capacity = decoded length (frozen table `src/testdata/strict_cases.zig`, 352 cases, and `tools/interop.zig`, 7 628 checks). Delta mutation: not yet run.
 
 - **2026-12-11** — **Performance:** the block encoder's checked sequence writer takes the sink by value, so the encoder keeps its output position in registers instead of reloading it from the stack per match. Default build, shield: `runs` compress 1.05–1.08× → 1.00–1.04× liblz4, `text`/`noisy` unchanged (0.95–0.99×). Same output for every input.
