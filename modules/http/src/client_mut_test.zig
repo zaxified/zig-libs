@@ -543,6 +543,163 @@ test "mutation 2026-11-28: tls_listener.Session.create: every session has its ow
 
 // ── unsolicited responses on a pooled connection (2026-12-14) ───────────────
 
+/// Holds an origin's extra bytes back until the client has pooled the connection.
+const Late = struct {
+    pooled: std.atomic.Value(bool) = .init(false),
+    sent: std.atomic.Value(bool) = .init(false),
+
+    fn wait(flag: *std.atomic.Value(bool)) void {
+        while (!flag.load(.acquire)) std.Thread.yield() catch {};
+    }
+
+    /// Nagle would hold the late bytes until the client's delayed ACK of the
+    /// answer, past the client's look.
+    fn noDelay(s: net.Stream) void {
+        std.posix.setsockopt(s.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&@as(c_int, 1))) catch {};
+    }
+
+    /// The client's side: the connection is idle now; back when the bytes are in.
+    fn letGo(l: *Late) void {
+        l.pooled.store(true, .release);
+        wait(&l.sent);
+    }
+};
+
+/// What happens to a connection while it is idle.
+const Event = union(enum) { bytes: []const u8, fin, rst };
+
+const LateOrigin = struct {
+    io: std.Io,
+    server: net.Server,
+    late: Late = .{},
+    /// For the first connection.
+    event: Event,
+
+    fn run(o: *LateOrigin) void {
+        defer o.late.sent.store(true, .release);
+        for ([_][]const u8{ "first", "honest" }, 0..) |body, i| {
+            if (i == 1) o.late.sent.store(true, .release);
+            const s = o.server.accept(o.io) catch return;
+            defer s.close(o.io);
+            Late.noDelay(s);
+            var rb: [2048]u8 = undefined;
+            var wb: [2048]u8 = undefined;
+            var r = s.reader(o.io, &rb);
+            var w = s.writer(o.io, &wb);
+            while (true) {
+                const line = r.interface.takeDelimiterInclusive('\n') catch return;
+                if (std.mem.eql(u8, line, "\r\n")) break;
+            }
+            w.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }) catch return;
+            w.interface.flush() catch return;
+            if (i == 0) {
+                Late.wait(&o.late.pooled);
+                switch (o.event) {
+                    .bytes => |b| {
+                        w.interface.writeAll(b) catch return;
+                        w.interface.flush() catch return;
+                    },
+                    .fin => s.shutdown(o.io, .both) catch return,
+                    .rst => {
+                        // With the close at the end of this iteration.
+                        const l = std.posix.linger{ .onoff = 1, .linger = 0 };
+                        std.posix.setsockopt(s.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&l)) catch return;
+                        continue;
+                    },
+                }
+                o.late.sent.store(true, .release);
+            }
+            _ = r.interface.discardRemaining() catch {}; // until the client closes
+        }
+    }
+};
+
+const Second = enum { get, get_plain, upload, upload_plain };
+
+/// One request, then `event` while the connection is idle, then
+/// `second`: it must be answered by a new connection.
+fn lateAnswer(event: Event, second: Second, fake: ?*const @FieldType(std.Io.VTable, "batchAwaitConcurrent")) !void {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var vt = io.vtable.*;
+    if (fake) |f| vt.batchAwaitConcurrent = f.*;
+    const client_io: std.Io = .{ .userdata = io.userdata, .vtable = &vt };
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const l = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    var origin: LateOrigin = .{ .io = io, .server = l, .event = event };
+    defer origin.server.socket.close(io);
+    const port = l.socket.address.getPort();
+    const t = try std.Thread.spawn(.{}, LateOrigin.run, .{&origin});
+    defer t.join();
+    // An origin that waits for a second connection nobody makes is released.
+    defer if ((net.IpAddress{ .ip4 = .loopback(port) }).connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {};
+    defer origin.late.pooled.store(true, .release);
+
+    var client = Client.init(client_io, gpa, .{ .connect_timeout_ms = 3000, .total_timeout_ms = 6000 });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    const first = try client.getAlloc(gpa, url, 64);
+    defer gpa.free(first);
+    try testing.expectEqualStrings("first", first);
+    try testing.expectEqual(@as(usize, 1), client.poolIdleCount());
+    origin.late.letGo();
+
+    var res = switch (second) {
+        .get => try client.request(.get, url, .{}),
+        .get_plain => try client.requestPlain(.get, url, .{}),
+        inline .upload, .upload_plain => |how| up: {
+            var up = if (how == .upload) try client.requestStreaming(.put, url, .{}, 0) else try client.requestStreamingPlain(.put, url, .{}, 0);
+            break :up try up.finish();
+        },
+    };
+    defer res.deinit();
+    const body = try res.readAllAlloc(gpa, 64);
+    defer gpa.free(body);
+    try testing.expectEqualStrings("honest", body);
+    try testing.expectEqual(@as(usize, 2), client.dialCount());
+}
+
+test "a response that arrives while the connection is idle is not given to the next request" {
+    inline for (@typeInfo(Second).@"enum".field_names) |name|
+        try lateAnswer(.{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged" }, @field(Second, name), null);
+    // One byte is as much an answer to nothing.
+    try lateAnswer(.{ .bytes = "H" }, .get, null);
+}
+
+test "a connection closed while it was idle costs a dial, also for an upload that could not be retried" {
+    inline for (@typeInfo(Second).@"enum".field_names) |name|
+        inline for (.{ Event.fin, Event.rst }) |how| try lateAnswer(how, @field(Second, name), null);
+}
+
+var base_wait: @FieldType(std.Io.VTable, "batchAwaitConcurrent") = undefined;
+
+test "an idle connection's read that completed although the wait reported a timeout counts" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    base_wait = threaded.io().vtable.batchAwaitConcurrent;
+    threaded.deinit();
+    const F = struct {
+        fn wait(ud: ?*anyopaque, b: *std.Io.Batch, timeout: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+            try base_wait(ud, b, timeout);
+            return error.Timeout;
+        }
+    };
+    const f: @FieldType(std.Io.VTable, "batchAwaitConcurrent") = F.wait;
+    try lateAnswer(.{ .bytes = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged" }, .get, &f);
+}
+
+test "a cancelation that meets the look at an idle connection cancels the request and frees the connection" {
+    const F = struct {
+        fn wait(_: ?*anyopaque, _: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+            return error.Canceled;
+        }
+    };
+    const f: @FieldType(std.Io.VTable, "batchAwaitConcurrent") = F.wait;
+    try testing.expectError(error.Canceled, lateAnswer(.{ .bytes = "x" }, .get, &f));
+}
+
 const EagerOrigin = struct {
     io: std.Io,
     server: net.Server,
@@ -599,13 +756,15 @@ test "a second response nobody asked for is not given to the next request: the c
 }
 
 /// Speaks TLS with two connections in turn. The first answers its request and
-/// sends `extra` behind the answer, in the same write; the next one is asked only
+/// sends `extra` behind the answer, in the same write (with `late`, once the
+/// client has pooled the connection); the next one is asked only
 /// if the client closed the first.
 const EagerTlsOrigin = struct {
     io: std.Io,
     server: net.Server,
     ck: tlsserver.CertifiedKey,
     extra: Extra,
+    late: ?*Late = null,
 
     const Extra = enum {
         /// Another response, in a record of its own.
@@ -617,6 +776,7 @@ const EagerTlsOrigin = struct {
     };
 
     fn run(o: *EagerTlsOrigin) void {
+        defer if (o.late) |l| l.sent.store(true, .release);
         for (0..2) |i| o.serve(i) catch {};
     }
 
@@ -626,6 +786,7 @@ const EagerTlsOrigin = struct {
         const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &o.ck }, .random = prng.random() };
         const s = try o.server.accept(o.io);
         defer s.close(o.io);
+        if (o.late != null) Late.noDelay(s);
         const in_buf = try gpa.alloc(u8, tlsserver.record.max_record_len);
         defer gpa.free(in_buf);
         const out_buf = try gpa.alloc(u8, tlsserver.server.minOutputLen(&cfg, &o.ck));
@@ -642,7 +803,10 @@ const EagerTlsOrigin = struct {
         const second = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhonest";
         const forged = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged";
         if (index == 1) return conn.writeAll(second);
-        _ = try conn.server.write(first);
+        if (o.late) |l| {
+            try conn.writeAll(first);
+            Late.wait(&l.pooled);
+        } else _ = try conn.server.write(first);
         switch (o.extra) {
             .response, .cut_response => _ = try conn.server.write(forged),
             .key_update => try conn.server.keyUpdate(.update_not_requested),
@@ -651,6 +815,7 @@ const EagerTlsOrigin = struct {
         var raw = s.writer(o.io, &.{});
         try raw.interface.writeAll(out[0 .. out.len - @as(usize, if (o.extra == .cut_response) 4 else 0)]);
         conn.server.discardOutput(out.len);
+        if (o.late) |l| l.sent.store(true, .release);
         if (o.extra == .key_update) {
             if (try conn.read() == null) return; // the second request came here
             return conn.writeAll(second);
@@ -659,7 +824,7 @@ const EagerTlsOrigin = struct {
     }
 };
 
-fn eagerTls(extra: EagerTlsOrigin.Extra, dials: usize) !void {
+fn eagerTls(extra: EagerTlsOrigin.Extra, is_late: bool, dials: usize) !void {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
@@ -670,7 +835,9 @@ fn eagerTls(extra: EagerTlsOrigin.Extra, dials: usize) !void {
     defer pair.deinit(gpa);
     const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
     const l = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
-    var origin: EagerTlsOrigin = .{ .io = io, .server = l, .ck = pair.certifiedKey(), .extra = extra };
+    var late: Late = .{};
+    var origin: EagerTlsOrigin = .{ .io = io, .server = l, .ck = pair.certifiedKey(), .extra = extra, .late = if (is_late) &late else null };
+    defer late.pooled.store(true, .release);
     defer origin.server.socket.close(io);
     const t = try std.Thread.spawn(.{}, EagerTlsOrigin.run, .{&origin});
     defer t.join();
@@ -685,7 +852,8 @@ fn eagerTls(extra: EagerTlsOrigin.Extra, dials: usize) !void {
     const first = try client.getAlloc(gpa, url, 64);
     defer gpa.free(first);
     try testing.expectEqualStrings("first", first);
-    try testing.expectEqual(2 - dials, client.poolIdleCount());
+    try testing.expectEqual(if (is_late) 1 else 2 - dials, client.poolIdleCount());
+    if (is_late) late.letGo();
     const second = try client.getAlloc(gpa, url, 64);
     defer gpa.free(second);
     try testing.expectEqualStrings("honest", second);
@@ -693,13 +861,19 @@ fn eagerTls(extra: EagerTlsOrigin.Extra, dials: usize) !void {
 }
 
 test "over TLS a second response in a record of its own is not given to the next request either" {
-    try eagerTls(.response, 2);
+    try eagerTls(.response, false, 2);
 }
 
 test "over TLS a record cut in the middle behind the response closes the connection" {
-    try eagerTls(.cut_response, 2);
+    try eagerTls(.cut_response, false, 2);
 }
 
 test "over TLS a KeyUpdate behind the response does not cost the connection" {
-    try eagerTls(.key_update, 1);
+    try eagerTls(.key_update, false, 1);
+}
+
+test "over TLS too: what arrives while the connection is idle closes it, a KeyUpdate does not" {
+    try eagerTls(.response, true, 2);
+    try eagerTls(.cut_response, true, 2);
+    try eagerTls(.key_update, true, 1);
 }

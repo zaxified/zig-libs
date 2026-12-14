@@ -3381,6 +3381,15 @@ fn checkoutConn(
                     reused.* = true;
                     return ex;
                 }
+                if (!(stillIdle(conn) catch |err| {
+                    conn.destroy();
+                    return err;
+                })) {
+                    // Closed, or answered unasked, while it was pooled: the
+                    // next one, or a dial.
+                    conn.destroy();
+                    continue;
+                }
                 reused.* = true;
                 return conn;
             },
@@ -4184,8 +4193,8 @@ fn isBodyDrained(conn: *const Conn) bool {
 /// caller's response to another), so the connection is closed, as Go
 /// ("Unsolicited response received on idle HTTP channel") and hyper do.
 ///
-/// Only what has been read from the socket is seen, without waiting for more:
-/// bytes that arrive later are met by the next request.
+/// Only what has been read from the socket is seen, without waiting for more;
+/// `stillIdle` looks at what arrived later.
 fn hasUnsolicited(conn: *Conn) bool {
     if (conn.plainReader().bufferedLen() != 0) return true;
     const t = if (conn.tls_client) |*t| t else return false;
@@ -4202,6 +4211,44 @@ fn hasUnsolicited(conn: *Conn) bool {
         if (t.eof() or t.reader.bufferedLen() != 0) return true;
     }
     return false;
+}
+
+/// Whether the pooled h1 connection `conn` can carry another request: nothing
+/// but TLS housekeeping (a session ticket, a KeyUpdate) came since the last
+/// exchange. A response nobody asked for would be read as the answer to the
+/// next request (see `hasUnsolicited`), and a closed connection would fail it.
+/// Go's and hyper's connections read all the time they are idle; here the
+/// socket is read once, without waiting, when the connection leaves the pool.
+/// What arrives between this look and the request still meets the request, as
+/// it can with them. An `Io` that cannot bound a read answers true: a
+/// closed connection is then found by the request, and retried.
+fn stillIdle(conn: *Conn) std.Io.Cancelable!bool {
+    const io = conn.sr.io;
+    const r = &conn.sr.interface;
+    // `hasUnsolicited` lets no connection with unread bytes into the pool.
+    if (r.bufferedLen() != 0) return false;
+    r.seek = 0;
+    r.end = 0;
+    var dest: [1][]u8 = .{r.buffer};
+    var storage: [1]std.Io.Operation.Storage = undefined;
+    var batch: std.Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+    batch.addAt(0, .{ .net_read = .{
+        .socket_handle = conn.sr.stream.socket.handle,
+        .data = &dest,
+        .control = &.{},
+    } });
+    batch.awaitConcurrent(io, .{ .duration = .{ .raw = .zero, .clock = .awake } }) catch |err| switch (err) {
+        error.ConcurrencyUnavailable => return true,
+        error.Canceled => return error.Canceled,
+        // The read may have completed all the same: `next` finds it then.
+        error.Timeout => batch.cancel(io),
+    };
+    const done = batch.next() orelse return true;
+    const got = done.result.net_read catch return false;
+    if (got.data_len == 0) return false;
+    r.end = got.data_len;
+    return !hasUnsolicited(conn);
 }
 
 // ── tests (offline) ─────────────────────────────────────────────────────────
@@ -6372,7 +6419,8 @@ test "putFilePlain: streams a real file over a plaintext loopback PUT" {
 test "requestPlain: pool: stale-conn retry whose redial ALSO fails does not double-free conn" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    var vt: std.Io.VTable = undefined;
+    const io = ioWithoutBatch(threaded.io(), &vt);
 
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| {
@@ -6413,7 +6461,8 @@ test "requestPlain: pool: stale-conn retry whose redial ALSO fails does not doub
 test "requestStreamingPlain: pool: stale-conn retry whose redial ALSO fails does not double-free conn" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    var vt: std.Io.VTable = undefined;
+    const io = ioWithoutBatch(threaded.io(), &vt);
 
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| {
@@ -6654,6 +6703,20 @@ test "pool: a Connection: close response is not pooled" {
     try testing.expectEqual(@as(usize, 2), client.dialCount());
 }
 
+/// `base` without timed reads, as an `Io` that has no batch: `stillIdle` sees
+/// nothing on it, so a connection the peer closed while it was pooled reaches
+/// the request, and the stale-connection retry, as it does anywhere when the
+/// close comes a moment later.
+fn ioWithoutBatch(base: std.Io, vt: *std.Io.VTable) std.Io {
+    vt.* = base.vtable.*;
+    vt.batchAwaitConcurrent = struct {
+        fn unavailable(_: ?*anyopaque, _: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+            return error.ConcurrencyUnavailable;
+        }
+    }.unavailable;
+    return .{ .userdata = base.userdata, .vtable = vt };
+}
+
 /// One canned HTTP/1.1 200 response (Content-Length framed, no explicit
 /// `Connection: close` — keep-alive-eligible per the client's own framing
 /// rules), served over a raw accepted `net.Stream` and then hung up on —
@@ -6695,7 +6758,8 @@ fn staleConnOrigin(io: std.Io, listener: *net.Server, hung_up: *std.atomic.Value
 test "pool: a stale reused connection (peer already closed it) is retried once transparently" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    var vt: std.Io.VTable = undefined;
+    const io = ioWithoutBatch(threaded.io(), &vt);
 
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| {
@@ -6796,7 +6860,8 @@ fn expectStaleRetryDialsFresh(comptime plain: bool) !void {
     const gpa = testing.allocator;
     var threaded = std.Io.Threaded.init(gpa, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    var vt: std.Io.VTable = undefined;
+    const io = ioWithoutBatch(threaded.io(), &vt);
 
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| {
@@ -6901,7 +6966,8 @@ fn staleConnRstNoRedialOrigin(io: std.Io, listener: *net.Server, hung_up: *std.a
 test "pool: stale-conn retry whose redial ALSO fails does not double-free conn" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    var vt: std.Io.VTable = undefined;
+    const io = ioWithoutBatch(threaded.io(), &vt);
 
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| {
@@ -6939,7 +7005,8 @@ test "pool: stale-conn retry whose redial ALSO fails does not double-free conn" 
 test "pool: requestStreaming's stale-conn retry whose redial ALSO fails does not double-free conn" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    var vt: std.Io.VTable = undefined;
+    const io = ioWithoutBatch(threaded.io(), &vt);
 
     const addr = try net.IpAddress.parse("127.0.0.1", 0);
     var listener = addr.listen(io, .{}) catch |err| {

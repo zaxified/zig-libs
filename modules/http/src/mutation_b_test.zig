@@ -176,7 +176,15 @@ test "mutation-b: a redirect keeps the body on 307/308 only, and an unparsable a
 test "mutation-b: a stale pooled connection is retried once; when the retried exchange fails too the new connection is freed" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();
-    const io = threaded.io();
+    // Without timed reads, or the closed connection is seen before the request
+    // (`Client.stillIdle`) and nothing is retried.
+    var vt = threaded.io().vtable.*;
+    vt.batchAwaitConcurrent = struct {
+        fn unavailable(_: ?*anyopaque, _: *std.Io.Batch, _: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+            return error.ConcurrencyUnavailable;
+        }
+    }.unavailable;
+    const io: std.Io = .{ .userdata = threaded.io().userdata, .vtable = &vt };
 
     inline for (.{ false, true }) |plain| {
         var listener = try listen(io);

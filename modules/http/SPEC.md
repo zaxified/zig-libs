@@ -221,6 +221,13 @@ What each feature is and the decisions behind it. When each landed is in `CHANGE
   the extra response waits as ciphertext, because the TLS client decrypts one record per read, so the whole records that
   are already here are decrypted first: a session ticket or a KeyUpdate keeps the connection, application data, an alert
   or half a record closes it. Nothing is read from the socket for this.
+  Bytes that come later, while the connection is idle, are looked for when it leaves the pool (`stillIdle`): one read of
+  the socket through the `Io` with no time to wait. Nothing there (or only TLS housekeeping) keeps the connection; a
+  response nobody asked for, or the end of the stream, closes it, and the request takes the next one or dials. Go and
+  hyper read all the time the connection is idle, so they see the same a little earlier; a response that arrives between
+  the look and the request is read as its answer in all three. On an `Io` without timed reads the look sees nothing and
+  the stale-connection retry is what remains. Cost: one `poll` per reused connection, 1–2.6 µs on a 24 µs loopback GET
+  (2026-12-14, ReleaseFast, unshielded); ten mutants of the look and the retry, all killed.
 - *h2 upstream (`h2_upstream.Pool`):* every `Call` drives its connection's session the same way, so tasks collect
   their streams in parallel; `beginStream`/`sendBody`/`awaitHead`/`readBody`/`finish` stream both bodies, and the
   reverse proxy's h2 path relays them so.
@@ -815,12 +822,7 @@ upgraded 101 connection, nor the total duration of a body that trickles (`readAl
 
 ## Backlog / deferred
 
-- **An unsolicited response that arrives while the connection is idle (h1 client, found 2026-12-14).** Bytes already
-  read when the exchange ends close the connection (§ *Client, unsolicited bytes*); bytes that arrive later, in the pool,
-  are still read as the answer to the next request. Go notices them in the connection's own read loop, hyper in its
-  poll of the idle connection. Wanted: a look at the socket that does not wait before an idle connection is reused;
-  readable means closed or unsolicited, and either way the request dials. Measure the extra system call per reuse. Over
-  TLS a readable socket can also be a session ticket, so the record has to be read before judging.
+None open.
 
 ## Anchoring
 
