@@ -90,13 +90,13 @@ test "mutation 2026-11-27: fromProps maps every id to its own filter, empty prop
 
 test "mutation 2026-11-27: property sizes are exact: delta takes one byte, a branch filter none or four" {
     try testing.expect(Filter.fromProps(0x03, &.{ 1, 2 }) == null);
-    for ([_]u8{ 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A }) |id| {
+    for ([_]u8{ 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B }) |id| {
         try testing.expect(Filter.fromProps(id, &.{1}) == null);
         try testing.expect(Filter.fromProps(id, &.{ 0, 0, 0 }) == null);
         try testing.expect(Filter.fromProps(id, &.{ 0, 0, 0, 0, 0 }) == null);
         try testing.expect(Filter.fromProps(id, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }) == null);
     }
-    try testing.expect(Filter.fromProps(0x0B, &.{}) == null);
+    try testing.expect(Filter.fromProps(0x0C, &.{}) == null);
     try testing.expect(Filter.fromProps(0x02, &.{0}) == null);
 }
 
@@ -487,9 +487,9 @@ fn blockHeader(comptime body_len: usize, body: [body_len]u8) [body_len + 5]u8 {
 
 test "mutation 2026-11-27: a filter the decoder does not know, or one with refused properties, is UnsupportedFilter, not skipped" {
     const xzfmt = @import("xzfmt.zig");
-    // flags 0x01: two filters. Filter 0x0B (RISC-V BCJ, not supported here), then LZMA2 (id 0x21, one property byte 0x16);
+    // flags 0x01: two filters. Filter 0x0C (not a filter id), then LZMA2 (id 0x21, one property byte 0x16);
     // body padded to a multiple of 4 with the size byte and the CRC (header 12 bytes).
-    const unknown = blockHeader(7, .{ 0x01, 0x0B, 0x00, 0x21, 0x01, 0x16, 0x00 });
+    const unknown = blockHeader(7, .{ 0x01, 0x0C, 0x00, 0x21, 0x01, 0x16, 0x00 });
     try testing.expectError(error.UnsupportedFilter, xzfmt.parseBlockHeader(&unknown));
     // a known filter with a property size it refuses: x86 takes none or four property bytes, here two
     const refused = blockHeader(11, .{ 0x01, 0x04, 0x02, 0x00, 0x00, 0x21, 0x01, 0x16, 0x00, 0x00, 0x00 });

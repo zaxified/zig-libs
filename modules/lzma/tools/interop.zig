@@ -53,6 +53,7 @@ const Ctx = struct {
     checks: usize = 0,
     quick: bool = false,
     goldens: ?*std.ArrayList(Golden) = null,
+    feature_goldens: ?*FeatureGoldens = null,
     /// This process's scratch directory and the reference programs' file paths in it.
     scratch: []const u8,
     paths: Paths,
@@ -154,6 +155,88 @@ const Ctx = struct {
         defer c.gpa.free(r.stderr);
         if (!okExit(r)) return null;
         return try c.get("py.out");
+    }
+
+    /// What `lzref enc2` printed: the marks of the flushes, then OK or the status liblzma refused with.
+    const Enc2 = struct {
+        stream: []u8 = &.{},
+        marks: []lzma.interop_features.Mark = &.{},
+        err: ?[]u8 = null,
+
+        fn deinit(e: Enc2, gpa: std.mem.Allocator) void {
+            gpa.free(e.stream);
+            gpa.free(e.marks);
+            if (e.err) |x| gpa.free(x);
+        }
+    };
+
+    /// liblzma's compression with filters, a preset dictionary and flushes.
+    /// `filters` is `lzref`'s spelling ("-", "delta@4,riscv@1000"), `cuts` the
+    /// offsets of the flushes.
+    fn refEnc2(c: *Ctx, plain: []const u8, fmt: []const u8, spec: []const u8, check: []const u8, filters: []const u8, dict: ?[]const u8, cuts: []const u32) !Enc2 {
+        try c.put("in.bin", plain);
+        var dict_path: []const u8 = "-";
+        var dpb: [128]u8 = undefined;
+        if (dict) |d| {
+            try c.put("dict.bin", d);
+            dict_path = try std.mem.print(&dpb, "{s}/dict.bin", .{c.scratch});
+        }
+        var cs: std.Io.Writer.Allocating = .init(c.gpa);
+        defer cs.deinit();
+        for (cuts, 0..) |k, i| try cs.writer.print("{s}{d}", .{ if (i == 0) "" else ",", k });
+        if (cuts.len == 0) try cs.writer.writeAll("-");
+        const r = try c.exec(&.{ lzref, "enc2", fmt, spec, check, filters, dict_path, cs.written(), c.paths.in, c.paths.ref });
+        defer c.gpa.free(r.stdout);
+        defer c.gpa.free(r.stderr);
+        if (!okExit(r)) {
+            std.debug.print("lzref enc2 failed: {s}\n", .{r.stderr});
+            return error.ReferenceFailed;
+        }
+        var marks: std.ArrayList(lzma.interop_features.Mark) = .empty;
+        errdefer marks.deinit(c.gpa);
+        var out: Enc2 = .{};
+        errdefer out.deinit(c.gpa);
+        var lines = std.mem.tokenizeScalar(u8, r.stdout, '\n');
+        while (lines.next()) |line| {
+            var it = std.mem.tokenizeScalar(u8, line, ' ');
+            const word = it.next() orelse continue;
+            if (std.mem.eql(u8, word, "MARK")) {
+                const cut = try std.fmt.parseInt(u32, it.next() orelse return error.ReferenceFailed, 10);
+                const len = try std.fmt.parseInt(u32, it.next() orelse return error.ReferenceFailed, 10);
+                try marks.append(c.gpa, .{ .cut = cut, .out_len = len });
+            } else if (std.mem.eql(u8, word, "ERR")) {
+                out.err = try c.gpa.dupe(u8, it.next() orelse "?");
+            } else if (!std.mem.eql(u8, word, "OK")) return error.ReferenceFailed;
+        }
+        out.marks = try marks.toOwnedSlice(c.gpa);
+        if (out.err == null) out.stream = try c.get("ref.out");
+        return out;
+    }
+
+    /// liblzma's raw decoder with a preset dictionary.
+    fn refDec2(c: *Ctx, fmt: []const u8, spec: []const u8, size: i64, eopm: bool, dict: ?[]const u8, stream: []const u8) !Verdict {
+        try c.put("v.in", stream);
+        var dict_path: []const u8 = "-";
+        var dpb: [128]u8 = undefined;
+        if (dict) |d| {
+            try c.put("dict.bin", d);
+            dict_path = try std.mem.print(&dpb, "{s}/dict.bin", .{c.scratch});
+        }
+        var sb: [24]u8 = undefined;
+        const r = try c.exec(&.{ lzref, "dec2", fmt, spec, try std.mem.print(&sb, "{d}", .{size}), if (eopm) "1" else "0", dict_path, c.paths.vin, c.paths.vout });
+        defer c.gpa.free(r.stdout);
+        defer c.gpa.free(r.stderr);
+        if (!okExit(r)) return error.ReferenceFailed;
+        const out = try c.get("v.out");
+        return .{ .ok = std.mem.startsWith(u8, r.stdout, "OK"), .len = out.len, .out = out };
+    }
+
+    /// `lzma_bcj_riscv_encode` / `_decode` over a whole buffer.
+    fn refBcj(c: *Ctx, mode: []const u8, start: u32, data: []const u8) ![]u8 {
+        try c.put("in.bin", data);
+        var sb: [16]u8 = undefined;
+        try c.run(&.{ lzref, "bcj", mode, try std.mem.print(&sb, "{d}", .{start}), c.paths.in, c.paths.ref });
+        return c.get("ref.out");
     }
 
     fn xzCli(c: *Ctx, plain: []const u8, args: []const []const u8) ![]u8 {
@@ -574,6 +657,399 @@ fn filterAndBlockParity(c: *Ctx) !void {
     }
 }
 
+// ── RISC-V filter, preset dictionaries, sync-flush ──────────────────────
+
+const ft = lzma.interop_features;
+
+const RvGolden = struct { name: []const u8, len: usize, sha: [64]u8, enc_sha: [64]u8, dec_sha: [64]u8, stream: ?[]u8 };
+const PrGolden = struct { name: []const u8, len: usize, sha: [64]u8, stream: ?[]u8 };
+const FlGolden = struct { name: []const u8, refused: bool, len: usize, sha: [64]u8, marks: []ft.Mark, stream: ?[]u8 };
+
+const FeatureGoldens = struct {
+    riscv: std.ArrayList(RvGolden) = .empty,
+    preset: std.ArrayList(PrGolden) = .empty,
+    flush: std.ArrayList(FlGolden) = .empty,
+
+    fn deinit(g: *FeatureGoldens, gpa: std.mem.Allocator) void {
+        for (g.riscv.items) |x| if (x.stream) |s| gpa.free(s);
+        for (g.preset.items) |x| if (x.stream) |s| gpa.free(s);
+        for (g.flush.items) |x| {
+            gpa.free(x.marks);
+            if (x.stream) |s| gpa.free(s);
+        }
+        g.riscv.deinit(gpa);
+        g.preset.deinit(gpa);
+        g.flush.deinit(gpa);
+    }
+};
+
+/// The longest stream a golden file embeds whole.
+const embed_max = 3000;
+
+fn keepStream(gpa: std.mem.Allocator, s: []const u8) !?[]u8 {
+    return if (s.len <= embed_max) try gpa.dupe(u8, s) else null;
+}
+
+/// Our filter over a whole buffer in one go (liblzma's `lzma_bcj_riscv_*` does
+/// one call too): the converted bytes plus the unconverted tail.
+fn oursRiscv(gpa: std.mem.Allocator, data: []const u8, start: u32, encode: bool) ![]u8 {
+    const Chain = lzma.interop_filters.Chain;
+    const ch = try gpa.create(Chain);
+    defer gpa.destroy(ch);
+    ch.init(&.{.{ .riscv = .{ .start_offset = start } }}, encode);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var at: usize = 0;
+    while (at < data.len) {
+        const m = @min(data.len - at, lzma.interop_filters.chunk);
+        @memcpy(ch.input()[0..m], data[at..][0..m]);
+        at += m;
+        try out.appendSlice(gpa, ch.feed(m, false));
+    }
+    try out.appendSlice(gpa, ch.feed(0, true));
+    return out.toOwnedSlice(gpa);
+}
+
+fn riscvChecks(c: *Ctx) !void {
+    for (ft.riscv_cases) |cs| {
+        if (!c.mine()) continue;
+        const plain = try ft.riscvInput(c.gpa, cs);
+        defer c.gpa.free(plain);
+        var fb: [32]u8 = undefined;
+        const fspec = try std.mem.print(&fb, "riscv@{d}", .{cs.start});
+        const o = try lzma.interop_spec.parse(cs.spec);
+
+        // 1. The converter itself, both directions, on this input.
+        var shas: [2][64]u8 = undefined;
+        for ([_][]const u8{ "enc", "dec" }, 0..) |mode, k| {
+            const want = try c.refBcj(mode, cs.start, plain);
+            defer c.gpa.free(want);
+            const got = try oursRiscv(c.gpa, plain, cs.start, k == 0);
+            defer c.gpa.free(got);
+            c.checks += 1;
+            if (!std.mem.eql(u8, want, got)) {
+                c.fail("riscv {s} {s}: {d} bytes, first difference at {d}", .{ cs.name, mode, got.len, std.mem.indexOfDiff(u8, want, got) orelse 0 });
+            }
+            shas[k] = sha256Hex(want);
+        }
+
+        // 2. In an .xz stream: our bytes are liblzma's, each reads the other's.
+        const ref = try c.refEnc2(plain, "xz", cs.spec, "crc64", fspec, null, &.{});
+        defer ref.deinit(c.gpa);
+        if (ref.err != null) {
+            c.fail("riscv {s}: liblzma refused ({s})", .{ cs.name, ref.err.? });
+            continue;
+        }
+        const filt: [1]lzma.Filter = .{.{ .riscv = .{ .start_offset = cs.start } }};
+        const got = try lzma.compress(c.gpa, plain, .xz, .{ .lzma = o, .filters = &filt });
+        defer c.gpa.free(got);
+        c.checks += 1;
+        if (!std.mem.eql(u8, ref.stream, got)) {
+            c.fail("riscv {s}: stream {d} bytes vs liblzma's {d}, first difference at {d}", .{ cs.name, got.len, ref.stream.len, std.mem.indexOfDiff(u8, ref.stream, got) orelse 0 });
+            continue;
+        }
+        expectSame(c, "riscv decode of liblzma's stream", cs.name, lzma.decompress(c.gpa, ref.stream, .xz, dec_opts), plain);
+        const back = try c.refDec("xz", got);
+        defer c.gpa.free(back.out);
+        c.checks += 1;
+        if (!back.ok or !std.mem.eql(u8, back.out, plain)) c.fail("riscv {s}: liblzma does not read our stream", .{cs.name});
+
+        // 3. The xz program (5.8.3 here) writes the same bytes for a plain preset.
+        if (cs.spec.len == 1 and std.ascii.isDigit(cs.spec[0])) {
+            var ab: [2][40]u8 = undefined;
+            const f_arg = try std.mem.print(&ab[0], "--riscv=start={d}", .{cs.start});
+            const p_arg = try std.mem.print(&ab[1], "--lzma2=preset={s}", .{cs.spec});
+            if (c.xzCli(plain, &.{ "-T1", "--check=crc64", f_arg, p_arg })) |xzz| {
+                defer c.gpa.free(xzz);
+                c.checks += 1;
+                if (!std.mem.eql(u8, xzz, got)) c.fail("riscv {s}: xz program wrote {d} bytes, we {d}", .{ cs.name, xzz.len, got.len });
+            } else |e| c.fail("riscv {s}: xz program refused ({s})", .{ cs.name, @errorName(e) });
+        }
+
+        if (c.feature_goldens) |g| try g.riscv.append(c.gpa, .{
+            .name = cs.name,
+            .len = got.len,
+            .sha = sha256Hex(got),
+            .enc_sha = shas[0],
+            .dec_sha = shas[1],
+            .stream = try keepStream(c.gpa, got),
+        });
+    }
+
+    // Chains: RISC-V with delta and with another converter, in either order.
+    const chains = [_]struct { spec: []const u8, filters: []const lzma.Filter }{
+        .{ .spec = "delta@4,riscv@8", .filters = &.{ .{ .delta = 4 }, .{ .riscv = .{ .start_offset = 8 } } } },
+        .{ .spec = "riscv,delta@2", .filters = &.{ .{ .riscv = .{} }, .{ .delta = 2 } } },
+        .{ .spec = "arm64,riscv@2,x86", .filters = &.{ .{ .arm64 = .{} }, .{ .riscv = .{ .start_offset = 2 } }, .{ .x86 = .{} } } },
+    };
+    for (chains) |ch| {
+        if (!c.mine()) continue;
+        const plain = try ft.riscvInput(c.gpa, .{ .name = "chain", .kind = .code, .len = 30_000, .seed = 77 });
+        defer c.gpa.free(plain);
+        const ref = try c.refEnc2(plain, "xz", "1", "crc32", ch.spec, null, &.{});
+        defer ref.deinit(c.gpa);
+        const got = try lzma.compress(c.gpa, plain, .xz, .{ .lzma = lzma.preset(1, false), .filters = ch.filters, .check = .crc32 });
+        defer c.gpa.free(got);
+        c.checks += 1;
+        if (ref.err != null or !std.mem.eql(u8, ref.stream, got)) c.fail("riscv chain {s}: differs from liblzma's", .{ch.spec});
+        expectSame(c, "riscv chain decode", ch.spec, lzma.decompress(c.gpa, ref.stream, .xz, dec_opts), plain);
+    }
+}
+
+fn dictSlice(d: []const u8, how: usize) []const u8 {
+    return switch (how) {
+        0 => &.{},
+        1 => d[@min(1, d.len)..],
+        2 => d[0 .. d.len / 2],
+        else => d,
+    };
+}
+
+fn presetChecks(c: *Ctx) !void {
+    for (ft.preset_cases) |cs| {
+        if (!c.mine()) continue;
+        const pd = try ft.presetInput(c.gpa, cs);
+        defer pd.deinit(c.gpa);
+        const en = ft.presetEncode(cs);
+        const raw1 = en.format == .lzma1;
+        const size: i64 = if (en.end_marker) -1 else cs.data_len;
+        var o = try lzma.interop_spec.parse(cs.spec);
+        const ref = try c.refEnc2(pd.data, cs.format, cs.spec, "-", "-", pd.dict, &.{});
+        defer ref.deinit(c.gpa);
+        if (ref.err != null) {
+            c.fail("preset {s}: liblzma refused ({s})", .{ cs.name, ref.err.? });
+            continue;
+        }
+        const plain_ref = try c.refEnc2(pd.data, cs.format, cs.spec, "-", "-", null, &.{});
+        defer plain_ref.deinit(c.gpa);
+        o.preset_dict = pd.dict;
+        const got = try lzma.compress(c.gpa, pd.data, en.format, .{ .lzma = o, .end_marker = en.end_marker });
+        defer c.gpa.free(got);
+        c.checks += 1;
+        if (!std.mem.eql(u8, ref.stream, got)) {
+            c.fail("preset {s}: {d} bytes vs liblzma's {d}, first difference at {d}", .{ cs.name, got.len, ref.stream.len, std.mem.indexOfDiff(u8, ref.stream, got) orelse 0 });
+            continue;
+        }
+        // The dictionary does something here (else the case proves little).
+        if (pd.dict.len >= 100 and pd.data.len >= 1000 and std.mem.eql(u8, cs.dict_shape, cs.data_shape) and std.mem.eql(u8, ref.stream, plain_ref.stream)) {
+            c.fail("preset {s}: the stream is the same without the dictionary", .{cs.name});
+        }
+
+        const fmt_ours = ft.presetDecode(cs, o);
+        // Our decoder reads liblzma's stream with the dictionary, and liblzma ours.
+        var dopts = dec_opts;
+        dopts.preset_dict = pd.dict;
+        expectSame(c, "preset decode of liblzma's stream", cs.name, lzma.decompress(c.gpa, ref.stream, fmt_ours, dopts), pd.data);
+        const back = try c.refDec2(if (raw1) "raw1" else "raw2", cs.spec, size, raw1 and en.end_marker, pd.dict, got);
+        defer c.gpa.free(back.out);
+        c.checks += 1;
+        if (!back.ok or !std.mem.eql(u8, back.out, pd.data)) c.fail("preset {s}: liblzma does not read our stream", .{cs.name});
+
+        // A wrong dictionary: the verdict and the output are liblzma's, whatever they are.
+        var tol: usize = 0;
+        for (0..4) |how| {
+            const wrong = dictSlice(pd.dict, how);
+            var wo = dec_opts;
+            wo.preset_dict = wrong;
+            const v = try c.refDec2(if (raw1) "raw1" else "raw2", cs.spec, size, raw1 and en.end_marker, if (wrong.len == 0) null else wrong, ref.stream);
+            defer c.gpa.free(v.out);
+            var w: [64]u8 = undefined;
+            _ = verdictAgrees(c, try std.mem.print(&w, "preset {s} decoded with dictionary variant {d}", .{ cs.name, how }), lzma.decompress(c.gpa, ref.stream, fmt_ours, wo), v, &tol);
+        }
+
+        if (c.feature_goldens) |g| try g.preset.append(c.gpa, .{ .name = cs.name, .len = got.len, .sha = sha256Hex(got), .stream = try keepStream(c.gpa, got) });
+    }
+}
+
+/// What our decoder produces from a truncated stream, and why it stopped.
+fn decodePrefix(c: *Ctx, z: []const u8, fmt: lzma.Format) !struct { out: []u8, err: ?anyerror } {
+    var in: std.Io.Reader = .fixed(z);
+    var out: std.Io.Writer.Allocating = .init(c.gpa);
+    errdefer out.deinit();
+    var err: ?anyerror = null;
+    _ = lzma.decompressStream(c.gpa, &in, &out.writer, fmt, dec_opts) catch |e| {
+        err = e;
+    };
+    return .{ .out = try out.toOwnedSlice(), .err = err };
+}
+
+fn flushChecks(c: *Ctx) !void {
+    const py_xz = "import lzma,sys\nd=open(sys.argv[1],'rb').read()\no=lzma.LZMADecompressor(format=lzma.FORMAT_XZ)\nopen(sys.argv[2],'wb').write(o.decompress(d))";
+    const py_raw = "import lzma,sys\nd=open(sys.argv[1],'rb').read()\no=lzma.LZMADecompressor(format=lzma.FORMAT_RAW,filters=[{'id':lzma.FILTER_LZMA2,'dict_size':int(sys.argv[3])}])\nopen(sys.argv[2],'wb').write(o.decompress(d))";
+    for (ft.flush_cases) |cs| {
+        if (!c.mine()) continue;
+        const data = try ft.flushInput(c.gpa, cs);
+        defer c.gpa.free(data);
+        const o = try lzma.interop_spec.parse(cs.spec);
+        const ref = try c.refEnc2(data, cs.format, cs.spec, "crc64", cs.filters, null, cs.cuts);
+        defer ref.deinit(c.gpa);
+        const ours = try ft.runFlushCase(c.gpa, cs, data);
+        defer ours.deinit(c.gpa);
+        c.checks += 1;
+        if (!cs.ok) {
+            // liblzma's options error, ours the typed error.
+            if (ref.err == null or !(std.mem.eql(u8, ref.err.?, "OPTIONS_ERROR") or std.mem.eql(u8, ref.err.?, "PROG_ERROR")) or !ours.refused)
+                c.fail("flush {s}: liblzma {s}, we {s}", .{ cs.name, ref.err orelse "accepted", if (ours.refused) "refuse" else "accept" });
+            if (c.feature_goldens) |g| try g.flush.append(c.gpa, .{ .name = cs.name, .refused = true, .len = 0, .sha = sha256Hex(""), .marks = try c.gpa.alloc(ft.Mark, 0), .stream = null });
+            continue;
+        }
+        if (ref.err != null or ours.refused) {
+            c.fail("flush {s}: liblzma {s}, we {s}", .{ cs.name, ref.err orelse "accepted", if (ours.refused) "refuse" else "accept" });
+            continue;
+        }
+        const same_marks = ref.marks.len == ours.marks.len and for (ref.marks, ours.marks) |a, b| {
+            if (a.cut != b.cut or a.out_len != b.out_len) break false;
+        } else true;
+        if (!same_marks) {
+            c.fail("flush {s}: output sizes after the flushes differ", .{cs.name});
+            for (ref.marks, 0..) |a, i| std.debug.print("   cut {d}: liblzma {d}, ours {d}\n", .{ a.cut, a.out_len, if (i < ours.marks.len) ours.marks[i].out_len else 0 });
+            continue;
+        }
+        if (!std.mem.eql(u8, ref.stream, ours.stream)) {
+            c.fail("flush {s}: stream {d} bytes vs liblzma's {d}, first difference at {d}", .{ cs.name, ours.stream.len, ref.stream.len, std.mem.indexOfDiff(u8, ref.stream, ours.stream) orelse 0 });
+            continue;
+        }
+        // Everything written before a flush decodes from the output so far:
+        // ours, liblzma's and Python's decoders give exactly the input up to
+        // the cut and then want more.
+        const is_xz = std.mem.eql(u8, cs.format, "xz");
+        const plain_chain = std.mem.eql(u8, cs.filters, "-");
+        const fmt: lzma.Format = if (is_xz) .xz else .{ .lzma2 = .{ .dict_size = o.dict_size } };
+        if (is_xz or plain_chain) {
+            for (ours.marks, 0..) |m, i| {
+                const prefix = ours.stream[0..m.out_len];
+                const want = data[0..m.cut];
+                const p = try decodePrefix(c, prefix, fmt);
+                defer c.gpa.free(p.out);
+                c.checks += 1;
+                if (!std.mem.eql(u8, p.out, want) or p.err == null or p.err.? != error.TruncatedInput)
+                    c.fail("flush {s} cut {d}: our decoder gave {d} bytes (want {d}), stopped with {s}", .{ cs.name, m.cut, p.out.len, want.len, if (p.err) |e| @errorName(e) else "nothing" });
+                if (i % 3 == 0 or i + 1 == ours.marks.len) {
+                    const v = if (is_xz) try c.refDec("xz", prefix) else try c.refDec2("raw2", cs.spec, -1, false, null, prefix);
+                    defer c.gpa.free(v.out);
+                    c.checks += 1;
+                    if (!std.mem.eql(u8, v.out, want)) c.fail("flush {s} cut {d}: liblzma decoded {d} bytes of the prefix, want {d}", .{ cs.name, m.cut, v.out.len, want.len });
+                    var db: [12]u8 = undefined;
+                    const pyout = if (is_xz) try c.py(prefix, py_xz, &.{}) else try c.py(prefix, py_raw, &.{try std.mem.print(&db, "{d}", .{o.dict_size})});
+                    c.checks += 1;
+                    if (pyout) |po| {
+                        defer c.gpa.free(po);
+                        if (!std.mem.eql(u8, po, want)) c.fail("flush {s} cut {d}: Python decoded {d} bytes of the prefix, want {d}", .{ cs.name, m.cut, po.len, want.len });
+                    } else c.fail("flush {s} cut {d}: Python failed on the prefix", .{ cs.name, m.cut });
+                }
+            }
+        }
+        // The whole stream reads back.
+        if (is_xz or plain_chain) expectSame(c, "flush stream decode", cs.name, lzma.decompress(c.gpa, ours.stream, fmt, dec_opts), data);
+        if (c.feature_goldens) |g| try g.flush.append(c.gpa, .{
+            .name = cs.name,
+            .refused = false,
+            .len = ours.stream.len,
+            .sha = sha256Hex(ours.stream),
+            .marks = try c.gpa.dupe(ft.Mark, ours.marks),
+            .stream = try keepStream(c.gpa, ours.stream),
+        });
+    }
+}
+
+fn refusalChecks(c: *Ctx) !void {
+    if (!c.mine()) return;
+    // A preset dictionary has no place in .xz or .lzma, on either side.
+    var o = lzma.preset(1, false);
+    o.preset_dict = "some history";
+    for ([_]lzma.EncodeFormat{ .xz, .lzma_alone }) |f| {
+        c.checks += 1;
+        if (lzma.compress(c.gpa, "abc", f, .{ .lzma = o })) |z| {
+            c.gpa.free(z);
+            c.fail("preset dictionary accepted by the {s} encoder", .{@tagName(f)});
+        } else |e| if (e != error.PresetDictUnsupported) c.fail("preset dictionary in {s}: {s}", .{ @tagName(f), @errorName(e) });
+    }
+    const z = try c.refEnc("abc", "xz", "1", "crc32");
+    defer c.gpa.free(z);
+    c.checks += 1;
+    if (lzma.decompress(c.gpa, z, .xz, .{ .preset_dict = "x" })) |out| {
+        c.gpa.free(out);
+        c.fail("preset dictionary accepted by the .xz decoder", .{});
+    } else |e| if (e != error.PresetDictUnsupported) c.fail("preset dictionary in the .xz decoder: {s}", .{@errorName(e)});
+}
+
+fn writeFeatureGoldens(c: *Ctx, g: *const FeatureGoldens) !void {
+    var out: std.Io.Writer.Allocating = .init(c.gpa);
+    defer out.deinit();
+    const w = &out.writer;
+    try w.writeAll(
+        \\// SPDX-License-Identifier: MIT
+        \\//
+        \\// GENERATED by `zig build interop-lzma -- --capture` (tools/interop.zig).
+        \\// liblzma 5.8.1's output for the cases of `features.zig`: the RISC-V
+        \\// filter (a stream, and the bare converter in both directions), preset
+        \\// dictionaries and sync-flush; SHA-256 and length, and the stream itself
+        \\// when it is short.
+        \\
+        \\pub const Mark = struct { cut: u32, out_len: u32 };
+        \\
+        \\pub const Riscv = struct {
+        \\    name: []const u8,
+        \\    len: usize,
+        \\    sha256: []const u8,
+        \\    /// `lzma_bcj_riscv_encode` / `_decode` over the whole input, SHA-256 of the buffer.
+        \\    enc_sha256: []const u8,
+        \\    dec_sha256: []const u8,
+        \\    stream: ?[]const u8 = null,
+        \\};
+        \\
+        \\pub const Preset = struct {
+        \\    name: []const u8,
+        \\    len: usize,
+        \\    sha256: []const u8,
+        \\    stream: ?[]const u8 = null,
+        \\};
+        \\
+        \\pub const Flush = struct {
+        \\    name: []const u8,
+        \\    /// liblzma answered with its options error.
+        \\    refused: bool,
+        \\    len: usize,
+        \\    sha256: []const u8,
+        \\    marks: []const Mark,
+        \\    stream: ?[]const u8 = null,
+        \\};
+        \\
+        \\
+    );
+    try w.writeAll("pub const riscv = [_]Riscv{\n");
+    for (g.riscv.items) |x| {
+        try w.print("    .{{ .name = \"{s}\", .len = {d}, .sha256 = \"{s}\", .enc_sha256 = \"{s}\", .dec_sha256 = \"{s}\"", .{ x.name, x.len, x.sha, x.enc_sha, x.dec_sha });
+        if (x.stream != null) try w.print(", .stream = @embedFile(\"ref/feat-riscv-{s}.bin\")", .{x.name});
+        try w.writeAll(" },\n");
+    }
+    try w.writeAll("};\n\npub const preset = [_]Preset{\n");
+    for (g.preset.items) |x| {
+        try w.print("    .{{ .name = \"{s}\", .len = {d}, .sha256 = \"{s}\"", .{ x.name, x.len, x.sha });
+        if (x.stream != null) try w.print(", .stream = @embedFile(\"ref/feat-preset-{s}.bin\")", .{x.name});
+        try w.writeAll(" },\n");
+    }
+    try w.writeAll("};\n\npub const flush = [_]Flush{\n");
+    for (g.flush.items) |x| {
+        try w.print("    .{{ .name = \"{s}\", .refused = {}, .len = {d}, .sha256 = \"{s}\", .marks = &.{{", .{ x.name, x.refused, x.len, x.sha });
+        for (x.marks, 0..) |m, i| try w.print("{s}.{{ .cut = {d}, .out_len = {d} }}", .{ if (i == 0) " " else ", ", m.cut, m.out_len });
+        try w.writeAll(if (x.marks.len == 0) "}" else " }");
+        if (x.stream != null) try w.print(", .stream = @embedFile(\"ref/feat-flush-{s}.bin\")", .{x.name});
+        try w.writeAll(" },\n");
+    }
+    try w.writeAll("};\n");
+    var d = try std.Io.Dir.cwd().openDir(c.io, testdata, .{});
+    defer d.close(c.io);
+    try d.writeFile(c.io, .{ .sub_path = "features.zig", .data = out.written() });
+    inline for (.{ .{ "riscv", g.riscv.items }, .{ "preset", g.preset.items }, .{ "flush", g.flush.items } }) |kv| {
+        for (kv[1]) |x| if (x.stream) |s| {
+            var nb: [160]u8 = undefined;
+            try d.writeFile(c.io, .{ .sub_path = try std.mem.print(&nb, "ref/feat-{s}-{s}.bin", .{ kv[0], x.name }), .data = s });
+        };
+    }
+    std.debug.print("wrote {d} riscv, {d} preset, {d} flush goldens\n", .{ g.riscv.items.len, g.preset.items.len, g.flush.items.len });
+}
+
 fn inList(list: []const []const u8, x: []const u8) bool {
     for (list) |l| if (std.mem.eql(u8, l, x)) return true;
     return false;
@@ -697,6 +1173,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     var decoder_only = false;
     var encoder_only = false;
     var filters_only = false;
+    var features_only = false;
     var shard: ?usize = null;
     var nshards: usize = @min(max_shards, std.Thread.getCpuCount() catch 1);
     var pass: std.ArrayList([]const u8) = .empty;
@@ -704,7 +1181,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     var args = init.args.iterate();
     const self_exe = args.next() orelse return 2;
     while (args.next()) |a| {
-        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--quick")) quick = true else if (std.mem.eql(u8, a, "--decoder")) decoder_only = true else if (std.mem.eql(u8, a, "--encoder")) encoder_only = true else if (std.mem.eql(u8, a, "--filters")) filters_only = true else if (std.mem.eql(u8, a, "--shard")) {
+        if (std.mem.eql(u8, a, "--capture")) capture = true else if (std.mem.eql(u8, a, "--quick")) quick = true else if (std.mem.eql(u8, a, "--decoder")) decoder_only = true else if (std.mem.eql(u8, a, "--encoder")) encoder_only = true else if (std.mem.eql(u8, a, "--filters")) filters_only = true else if (std.mem.eql(u8, a, "--features")) features_only = true else if (std.mem.eql(u8, a, "--shard")) {
             // internal: `--shard K/N`, what the parent below passes its children
             const v = args.next() orelse return 2;
             const slash = std.mem.indexOfScalar(u8, v, '/') orelse return 2;
@@ -713,7 +1190,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             if (nshards == 0 or shard.? >= nshards) return 2;
             continue;
         } else {
-            std.debug.print("usage: interop-lzma [--capture] [--quick] [--decoder] [--encoder] [--filters]\n", .{});
+            std.debug.print("usage: interop-lzma [--capture] [--quick] [--decoder] [--encoder] [--filters] [--features]\n", .{});
             return 2;
         }
         try pass.append(gpa, a);
@@ -755,16 +1232,28 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         for (goldens.items) |g| if (g.stream) |st| gpa.free(st);
         goldens.deinit(gpa);
     }
-    if (capture) c.goldens = &goldens;
-    if (!encoder_only and !filters_only) {
+    var fgold: FeatureGoldens = .{};
+    defer fgold.deinit(gpa);
+    if (capture) {
+        c.goldens = &goldens;
+        c.feature_goldens = &fgold;
+    }
+    if (!encoder_only and !filters_only and !features_only) {
         try decodeFromLiblzma(&c);
         try decodeFromPython(&c);
         try decodeFromXzProgram(&c);
         try structureChecks(&c);
         try mutantChecks(&c);
     }
-    if (!decoder_only and !filters_only) try encoderParity(&c);
-    if (!decoder_only or filters_only) try filterAndBlockParity(&c);
+    if (!decoder_only and !filters_only and !features_only) try encoderParity(&c);
+    if ((!decoder_only or filters_only) and !features_only) try filterAndBlockParity(&c);
+    const run_features = features_only or (!decoder_only and !encoder_only and !filters_only);
+    if (run_features) {
+        try riscvChecks(&c);
+        try presetChecks(&c);
+        try flushChecks(&c);
+        try refusalChecks(&c);
+    }
 
     if (shard != null) {
         var rb: [48]u8 = undefined;
@@ -773,7 +1262,10 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
     }
     std.debug.print("{d} checks, {d} failures\n", .{ c.checks, c.failures });
     if (c.failures != 0) return 1;
-    if (capture) try writeGoldens(&c, goldens.items);
+    if (capture) {
+        if (!features_only) try writeGoldens(&c, goldens.items);
+        if (run_features) try writeFeatureGoldens(&c, &fgold);
+    }
     return 0;
 }
 

@@ -61,7 +61,8 @@ pub const Format = enum {
     xz,
     /// `.lzma`: 13-byte header (unknown size), LZMA1 with an end marker.
     lzma_alone,
-    /// Raw LZMA1 with an end marker (no header; the properties are the caller's).
+    /// Raw LZMA1 (no header; the properties are the caller's), with an end
+    /// marker unless `Options.end_marker` is false.
     lzma1,
     /// Raw LZMA2 chunks with the 0x00 end byte.
     lzma2,
@@ -75,6 +76,12 @@ pub const Options = struct {
     /// the order of `xz --x86 --lzma2` (at most `Filter.max_chain`). Empty for
     /// `.lzma` and raw LZMA1 (`error.InvalidOptions` otherwise).
     filters: []const Filter = &.{},
+    /// Raw LZMA1 only: false leaves out the end marker (liblzma's
+    /// `LZMA_FILTER_LZMA1EXT` without `LZMA_LZMA1EXT_ALLOW_EOPM`), five or six
+    /// bytes less. The decoder then has to be told the uncompressed size, so a
+    /// container stores it (a ZIP method 14 entry with flag bit 1 clear). The
+    /// other formats give `error.InvalidOptions` for false.
+    end_marker: bool = true,
     /// `.xz` only: start a new block (an independent LZMA2 stream with a
     /// fresh dictionary) every `block_size` uncompressed bytes, as `xz
     /// --block-size`; 0 is one block for the whole stream. Smaller blocks cost
@@ -102,7 +109,19 @@ pub const WriteError = Writer.Error || error{
     /// second index and footer).
     AlreadyFinished,
 };
-pub const InitError = error{ OutOfMemory, InvalidOptions };
+pub const InitError = error{
+    OutOfMemory,
+    InvalidOptions,
+    /// `LzmaOptions.preset_dict` with `.xz` or `.lzma` (liblzma would encode
+    /// with it but neither header can say so, so nothing could decode it).
+    PresetDictUnsupported,
+};
+/// What `Encoder.syncFlush` can say.
+pub const FlushError = WriteError || error{
+    /// Only LZMA2 (raw, or in `.xz`) can flush, and not behind a branch
+    /// converter (liblzma refuses both with its options error).
+    FlushUnsupported,
+};
 
 const lzma2_header_max = 6;
 const lzma2_uncompressed_max: u32 = 1 << 21;
@@ -404,7 +423,9 @@ pub const Encoder = struct {
         if (opts.filters.len > filters.Filter.max_chain) return error.InvalidOptions;
         if (opts.filters.len != 0 and format != .xz and format != .lzma2) return error.InvalidOptions;
         if (opts.block_size != 0 and format != .xz) return error.InvalidOptions;
+        if (!opts.end_marker and format != .lzma1) return error.InvalidOptions;
         for (opts.filters) |f| if (!f.valid()) return error.InvalidOptions;
+        if (o.preset_dict.len != 0 and (format == .xz or format == .lzma_alone)) return error.PresetDictUnsupported;
         const st = try gpa.create(State);
         errdefer gpa.destroy(st);
         var lzo = o.lzOptions();
@@ -427,7 +448,7 @@ pub const Encoder = struct {
         st.l2.seq = .init;
         st.l2.need_properties = true;
         st.l2.need_state_reset = false;
-        st.l2.need_dictionary_reset = true;
+        st.l2.need_dictionary_reset = o.preset_dict.len == 0;
         st.block_open = false;
         st.finished = false;
         st.lz_out_total = 0;
@@ -446,7 +467,7 @@ pub const Encoder = struct {
         }
         errdefer if (st.chain) |ch| gpa.destroy(ch);
         @memset(std.mem.asBytes(&st.coder), 0);
-        st.coder.init(o, format == .lzma1 or format == .lzma_alone) catch return error.InvalidOptions;
+        st.coder.init(o, opts.end_marker and (format == .lzma1 or format == .lzma_alone)) catch return error.InvalidOptions;
         switch (format) {
             .xz => try out.writeAll(&(xzfmt.header_magic ++ streamFlags(opts.check))),
             .lzma_alone => {
@@ -503,6 +524,26 @@ pub const Encoder = struct {
             st.in_block += piece.len;
             try st.feed(piece, false);
         }
+    }
+
+    /// `LZMA_SYNC_FLUSH`: end the current LZMA2 chunk so that everything
+    /// written so far can be decoded from the output produced so far (the
+    /// stream goes on afterwards). Raw LZMA2 and `.xz` only; `.xz` keeps its
+    /// block open (no check, padding or index record yet). A flush with no
+    /// new input writes nothing. It costs ratio (a chunk boundary, and the
+    /// match finder skips the last bytes it could not look ahead of), and
+    /// does not flush the output writer. `error.FlushUnsupported` for LZMA1,
+    /// `.lzma`, and a stream with a branch converter in front of LZMA2 (delta
+    /// is fine), as liblzma's `LZMA_OPTIONS_ERROR`; the encoder is unchanged.
+    pub fn syncFlush(e: *Encoder) FlushError!void {
+        const st = e.st;
+        if (st.finished) return error.AlreadyFinished;
+        if (st.format == .lzma1 or st.format == .lzma_alone) return error.FlushUnsupported;
+        // liblzma: before the first byte of a block there is nothing to flush.
+        if (st.format == .xz and !st.block_open) return;
+        for (st.filter_list[0..st.n_filters]) |f| if (std.meta.activeTag(f) != .delta) return error.FlushUnsupported;
+        var pos: usize = 0;
+        _ = try st.lzEncode("", &pos, .sync_flush);
     }
 
     /// End the stream (it does not flush the writer).
@@ -664,6 +705,7 @@ fn compressBlock(job: *Job, r: *Result, data: []const u8) (InitError || WriteErr
 
 fn compressParallel(gpa: std.mem.Allocator, input: []const u8, opts: Options, block_size: u64) (InitError || WriteError)![]u8 {
     const o = opts.lzma;
+    if (o.preset_dict.len != 0) return error.PresetDictUnsupported;
     if (!o.valid() or o.dict_size < lz.dict_size_min or o.dict_size > lz.dict_size_max) return error.InvalidOptions;
     if (opts.filters.len > filters.Filter.max_chain) return error.InvalidOptions;
     for (opts.filters) |f| if (!f.valid()) return error.InvalidOptions;
@@ -772,10 +814,10 @@ pub const StreamWriter = struct {
     writer: Writer,
     enc: Encoder,
     /// Why the last `error.WriteFailed` came from here rather than from the
-    /// output: `OutOfMemory`, or `AlreadyFinished` for a `finish` after
-    /// `finish` and for a write after a failed `finish`. Null when the output
-    /// failed.
-    err: ?(std.mem.Allocator.Error || error{AlreadyFinished}) = null,
+    /// output: `OutOfMemory`, `AlreadyFinished` for a `finish` after
+    /// `finish` and for a write after a failed `finish`, or `FlushUnsupported`
+    /// from `syncFlush`. Null when the output failed.
+    err: ?(std.mem.Allocator.Error || error{ AlreadyFinished, FlushUnsupported }) = null,
 
     const vtable: Writer.VTable = .{ .drain = drain };
 
@@ -801,10 +843,20 @@ pub const StreamWriter = struct {
         w.* = .failing;
     }
 
-    fn fail(sw: *StreamWriter, e: WriteError) Writer.Error {
+    fn fail(sw: *StreamWriter, e: FlushError) Writer.Error {
         if (e == error.WriteFailed) return error.WriteFailed;
         sw.err = @errorCast(e); // e is never WriteFailed here, and the field type holds the rest
         return error.WriteFailed;
+    }
+
+    /// The buffered bytes, then `Encoder.syncFlush`: what was written so far is
+    /// decodable from the output so far. `error.WriteFailed` with `err` set
+    /// (`FlushUnsupported` included) when it cannot.
+    pub fn syncFlush(sw: *StreamWriter) Writer.Error!void {
+        const w = &sw.writer;
+        try sw.feed(w.buffer[0..w.end]);
+        w.end = 0;
+        sw.enc.syncFlush() catch |e| return sw.fail(e);
     }
 
     fn feed(sw: *StreamWriter, bytes: []const u8) Writer.Error!void {

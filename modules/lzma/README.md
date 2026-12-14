@@ -44,11 +44,16 @@ chunks to the `0x00` end byte).
 
 `xz` support: concatenated streams and stream padding, block header sizes (present or not), block
 padding, the index checked against the blocks, CRC-32, CRC-64 and SHA-256 checks verified.
-BCJ (x86, PowerPC, IA-64, ARM, ARM Thumb, SPARC, ARM64) and delta filter chains are decoded. Refused by name, not
-misread: the RISC-V filter (`error.UnsupportedFilter`) and check types other than those four (`error.UnsupportedCheck`).
+BCJ (x86, PowerPC, IA-64, ARM, ARM Thumb, SPARC, ARM64, RISC-V) and delta filter chains are decoded. Refused by name, not
+misread: check types other than those four (`error.UnsupportedCheck`).
+
+**Preset dictionary** (raw framings only): `DecodeOptions.preset_dict` is the history the encoder was given as
+`LzmaOptions.preset_dict`, liblzma's `preset_dict`; the last `dict_size` bytes of it are used. Raw LZMA2 then takes a first
+chunk that does not reset the dictionary (one that does drops the preset, as liblzma's decoder does). `.xz` and `.lzma` cannot
+store it: `error.PresetDictUnsupported`.
 
 A failure is a typed `DecodeError` (`BadMagic`, `BadHeader`, `BadFooter`, `BadIndex`,
-`UnsupportedFilter`, `UnsupportedCheck`, `DictTooLarge`, `CorruptData`, `CheckMismatch`,
+`UnsupportedFilter`, `UnsupportedCheck`, `PresetDictUnsupported`, `DictTooLarge`, `CorruptData`, `CheckMismatch`,
 `TruncatedInput`, `TrailingData`, `OutputTooLarge`, `ReadFailed`, `OutOfMemory`); the decoder
 never panics on any input and stays failed after its first error. `max_dict` is the guard against
 a hostile header (the dictionary is allocated before decoding); `max_output` stops a bomb one byte
@@ -81,9 +86,28 @@ output depends on the input and the options only, not on how the input was cut i
 (by default one LZMA2 block, sizes unknown in the block header — what `xz -T1` and Python's `lzma` write; `EncodeOptions`
 also takes `filters` (BCJ / delta, `xz --x86 ...`), `block_size` (`xz --block-size`) and `threads` (`xz -T`, in `compress` /
 `compressInto`, with the blocks compressed in parallel; `gpa` must be thread-safe)),
-`.lzma_alone`, `.lzma1` (end marker, no header) or `.lzma2`.
+`.lzma_alone`, `.lzma1` (no header; an end marker unless `end_marker = false`) or `.lzma2`.
 
-Not here: the RISC-V filter, preset dictionaries,
-sync-flush, LZMA1 without the end marker. See SPEC.md.
+**RISC-V** is a filter like the others: `.filters = &.{.{ .riscv = .{ .start_offset = 0 } }}` is `xz --riscv`
+(filter id 0x0B; the start offset must be even).
+
+**Preset dictionary** (raw LZMA1 and LZMA2 only; `.xz` and `.lzma` give `error.PresetDictUnsupported` because their headers
+cannot say it): `LzmaOptions.preset_dict` is up to the last window-buffer's worth of bytes that the data may refer to as if
+they came first (liblzma's `preset_dict`, the same bytes); the decoder needs the same bytes in `DecodeOptions.preset_dict`.
+
+```zig
+var o = lzma.preset(6, false);
+o.preset_dict = shared_history;
+const raw = try lzma.compress(gpa, input, .lzma2, .{ .lzma = o });
+const back = try lzma.decompress(gpa, raw, .{ .lzma2 = .{ .dict_size = o.dict_size } }, .{ .preset_dict = shared_history });
+```
+
+**Sync-flush** (`LZMA_SYNC_FLUSH`): `Encoder.syncFlush()` / `StreamWriter.syncFlush()` ends the current LZMA2 chunk so that
+everything written so far decodes from the output produced so far; the stream goes on after it, and the bytes after a flush are
+liblzma's as well. It costs ratio, and does not flush the output writer. Raw LZMA2 and `.xz` (the block stays open) only: LZMA1,
+`.lzma` and a branch converter in front of LZMA2 give `error.FlushUnsupported` (delta is fine), as liblzma's options error does.
+
+**Without the end marker** (raw LZMA1 only): `Options.end_marker = false` leaves it out, liblzma's `LZMA_FILTER_LZMA1EXT`; the
+decoder then needs `uncompressed_size` (ZIP method 14 with flag bit 1 clear).
 
 Run `zig build example-lzma` / `zig build run-example-lzma` for a complete round trip.

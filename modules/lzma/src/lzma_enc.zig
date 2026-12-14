@@ -38,6 +38,12 @@ pub const Options = struct {
     /// a dictionary of chain steps per byte; set this where `depth` comes
     /// from untrusted input.
     max_depth: u32 = 0,
+    /// Raw LZMA1 / LZMA2 only (`error.PresetDictUnsupported` for `.xz` and
+    /// `.lzma`, which cannot store it): bytes the stream may refer to as if
+    /// they preceded the data, liblzma's `preset_dict`. The decoder needs the
+    /// same bytes. At most the last `dict_size` bytes can be referenced.
+    /// Borrowed; read while the encoder is created.
+    preset_dict: []const u8 = &.{},
 
     pub fn valid(o: Options) bool {
         return o.lc <= c.lclp_max and o.lp <= c.lclp_max and o.lc + o.lp <= c.lclp_max and o.pb <= c.pb_max and
@@ -54,6 +60,7 @@ pub const Options = struct {
             .nice_len = @max(o.mf.hashBytes(), o.nice_len),
             .match_finder = o.mf,
             .depth = o.depth,
+            .preset_dict = o.preset_dict,
         };
     }
 };
@@ -129,7 +136,9 @@ pub const Coder = struct {
             co.match_len.table_size = nice_len + 1 - c.match_len_min;
             co.rep_len.table_size = nice_len + 1 - c.match_len_min;
         }
-        co.is_initialized = false;
+        // With a preset dictionary the first byte is not special: there is a
+        // previous byte (`encodeInit` would assume position 0, byte 0).
+        co.is_initialized = o.preset_dict.len != 0;
         co.is_flushed = false;
         co.uncomp_size = 0;
         co.use_eopm = use_eopm;

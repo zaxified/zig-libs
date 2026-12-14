@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! The `.xz` filters that run before LZMA2: the branch/call/jump (BCJ)
-//! converters for x86, ARM, ARM Thumb, ARM64, PowerPC, IA-64 and SPARC, and the delta
+//! converters for x86, ARM, ARM Thumb, ARM64, RISC-V, PowerPC, IA-64 and SPARC, and the delta
 //! filter. Each one is a size-preserving, in-place transform of the
 //! uncompressed stream; a BCJ filter turns the relative address of a branch
 //! into an absolute one on encode (so equal targets repeat and compress) and
@@ -21,6 +21,7 @@ pub const Filter = union(enum) {
     armthumb: Bcj,
     sparc: Bcj,
     arm64: Bcj,
+    riscv: Bcj,
     /// The distance, 1..256.
     delta: u16,
 
@@ -43,6 +44,7 @@ pub const Filter = union(enum) {
             .armthumb => 0x08,
             .sparc => 0x09,
             .arm64 => 0x0A,
+            .riscv => 0x0B,
         };
     }
 
@@ -50,7 +52,7 @@ pub const Filter = union(enum) {
     fn alignment(f: Filter) u32 {
         return switch (f) {
             .x86, .delta => 1,
-            .armthumb => 2,
+            .armthumb, .riscv => 2,
             .ia64 => 16,
             .powerpc, .arm, .sparc, .arm64 => 4,
         };
@@ -98,6 +100,7 @@ pub const Filter = union(enum) {
             0x08 => .{ .armthumb = bcj },
             0x09 => .{ .sparc = bcj },
             0x0A => .{ .arm64 = bcj },
+            0x0B => .{ .riscv = bcj },
             else => return null,
         };
         return if (f.valid()) f else null;
@@ -140,6 +143,7 @@ const Stage = struct {
             .ia64 => s.ia64(buf, encode),
             .sparc => s.sparc(buf, encode),
             .arm64 => s.arm64(buf, encode),
+            .riscv => s.riscv(buf, encode),
         };
         s.now_pos +%= @intCast(n);
         return n;
@@ -347,6 +351,86 @@ const Stage = struct {
         }
         return i;
     }
+
+    /// liblzma's `riscv.c` (0BSD): JAL with rd x1/x5, and AUIPC + a 32-bit
+    /// instruction whose rs1 is AUIPC's rd. Encode and decode differ in shape
+    /// (the encoder stores a pair as a special AUIPC with rd = x2 plus a
+    /// big-endian address), so the two directions are separate bodies. It
+    /// looks at 8 bytes from every even offset and holds back fewer than 8.
+    fn riscv(s: *Stage, buf: []u8, encode: bool) usize {
+        if (buf.len < 8) return 0;
+        const last = buf.len - 8;
+        var i: usize = 0;
+        while (i <= last) : (i += 2) {
+            var inst: u32 = buf[i];
+            const pc = s.now_pos +% @as(u32, @intCast(i));
+            if (inst == 0xEF) { // JAL
+                const b1: u32 = buf[i + 1];
+                if ((b1 & 0x0D) != 0) continue; // only rd = x1 or x5
+                const b2: u32 = buf[i + 2];
+                const b3: u32 = buf[i + 3];
+                if (encode) {
+                    var addr: u32 = ((b1 & 0xF0) << 8) | ((b2 & 0x0F) << 16) | ((b2 & 0x10) << 7) |
+                        ((b2 & 0xE0) >> 4) | ((b3 & 0x7F) << 4) | ((b3 & 0x80) << 13);
+                    addr +%= pc;
+                    buf[i + 1] = @truncate((b1 & 0x0F) | ((addr >> 13) & 0xF0));
+                    buf[i + 2] = @truncate(addr >> 9);
+                    buf[i + 3] = @truncate(addr >> 1);
+                } else {
+                    var addr: u32 = ((b1 & 0xF0) << 13) | (b2 << 9) | (b3 << 1);
+                    addr -%= pc;
+                    buf[i + 1] = @truncate((b1 & 0x0F) | ((addr >> 8) & 0xF0));
+                    buf[i + 2] = @truncate(((addr >> 16) & 0x0F) | ((addr >> 7) & 0x10) | ((addr << 4) & 0xE0));
+                    buf[i + 3] = @truncate(((addr >> 4) & 0x7F) | ((addr >> 13) & 0x80));
+                }
+                i += 2;
+            } else if ((inst & 0x7F) == 0x17) { // AUIPC
+                inst = std.mem.readInt(u32, buf[i..][0..4], .little);
+                var inst2: u32 = undefined;
+                if ((inst & 0xE80) != 0) { // rd is not x0 or x2
+                    inst2 = std.mem.readInt(u32, buf[i + 4 ..][0..4], .little);
+                    if ((((inst << 8) ^ (inst2 -% 3)) & 0xF8003) != 0) {
+                        i += 4; // not a pair: skip six bytes in all
+                        continue;
+                    }
+                    if (encode) {
+                        var addr: u32 = inst & 0xFFFFF000;
+                        addr +%= (inst2 >> 20) -% ((inst2 >> 19) & 0x1000);
+                        addr +%= pc;
+                        inst = 0x17 | (2 << 7) | (inst2 << 12);
+                        inst2 = @byteSwap(addr); // written big endian
+                    } else {
+                        // A "fake" pair (the encoder's special format left
+                        // alone): re-encode without sign extension.
+                        const addr: u32 = (inst & 0xFFFFF000) +% (inst2 >> 20);
+                        inst = 0x17 | (2 << 7) | (inst2 << 12);
+                        inst2 = addr;
+                    }
+                } else { // rd is x0 (landing pad) or x2 (the special format)
+                    const rs1 = inst >> 27;
+                    if (((inst -% 0x3117) << 18) >= (rs1 & 0x1D)) {
+                        i += 2;
+                        continue;
+                    }
+                    if (encode) {
+                        // "Fake" decoding that keeps the filter bijective.
+                        const fake_addr = std.mem.readInt(u32, buf[i + 4 ..][0..4], .little);
+                        inst2 = (inst >> 12) | (fake_addr << 20);
+                        inst = 0x17 | (rs1 << 7) | (fake_addr & 0xFFFFF000);
+                    } else {
+                        var addr = std.mem.readInt(u32, buf[i + 4 ..][0..4], .big);
+                        addr -%= pc;
+                        inst2 = (inst >> 12) | (addr << 20);
+                        inst = 0x17 | (rs1 << 7) | ((addr +% 0x800) & 0xFFFFF000);
+                    }
+                }
+                std.mem.writeInt(u32, buf[i..][0..4], inst, .little);
+                std.mem.writeInt(u32, buf[i + 4 ..][0..4], inst2, .little);
+                i += 6;
+            }
+        }
+        return i;
+    }
 };
 
 /// Bytes a stage may hold back between two calls (IA-64 bundles are 16).
@@ -530,7 +614,7 @@ test "property bytes round-trip and bad ones are refused" {
     try std.testing.expect(Filter.fromProps(0x0A, &.{ 2, 0, 0, 0 }) == null); // arm64 offset not a multiple of 4
     try std.testing.expect(Filter.fromProps(0x08, &.{ 2, 0, 0, 0 }) != null);
     try std.testing.expect(Filter.fromProps(0x06, &.{ 8, 0, 0, 0 }) == null); // IA-64 offsets are multiples of 16
-    try std.testing.expect(Filter.fromProps(0x0B, &.{}) == null); // RISC-V: not supported
+    try std.testing.expect(Filter.fromProps(0x0B, &.{}) != null); // RISC-V
     try std.testing.expect(!(Filter{ .delta = 0 }).valid());
     try std.testing.expect(!(Filter{ .delta = 257 }).valid());
 }

@@ -26,7 +26,7 @@ pub const MatchFinder = enum(u8) {
     }
 };
 
-pub const Action = enum { run, finish };
+pub const Action = enum { run, sync_flush, finish };
 
 pub const Match = struct { len: u32, dist: u32 };
 
@@ -38,6 +38,10 @@ pub const Options = struct {
     nice_len: u32,
     match_finder: MatchFinder,
     depth: u32,
+    /// Raw framings: bytes that precede the data as history (liblzma's
+    /// `preset_dict`); the last `size` bytes are used if it is longer than
+    /// the window buffer. Read during `init` only.
+    preset_dict: []const u8 = &.{},
 };
 
 pub const dict_size_min = 4096;
@@ -130,7 +134,7 @@ pub const Mf = struct {
         errdefer gpa.free(hash);
         @memset(hash, 0);
         const son = try gpa.alloc(u32, sons);
-        return .{
+        var mf: Mf = .{
             .buffer = buffer,
             .size = size,
             .keep_size_before = keep_before,
@@ -145,6 +149,19 @@ pub const Mf = struct {
             .match_len_max = o.match_len_max,
             .kind = o.match_finder,
         };
+        if (o.preset_dict.len != 0) {
+            // The tail of the preset dictionary is the first thing in the
+            // window; it is hashed as if flushing (its last bytes stay
+            // pending until real input arrives), as `lz_encoder_init` does.
+            const n: u32 = @intCast(@min(o.preset_dict.len, size));
+            @memcpy(buffer[0..n], o.preset_dict[o.preset_dict.len - n ..]);
+            mf.write_pos = n;
+            @memset(buffer[n..][0..memcmplen_extra], 0);
+            mf.action = .sync_flush;
+            mf.skip(n);
+            mf.action = .run;
+        }
+        return mf;
     }
 
     pub fn deinit(mf: *Mf, gpa: std.mem.Allocator) void {
@@ -182,6 +199,14 @@ pub const Mf = struct {
             mf.read_limit = mf.write_pos;
         } else if (mf.write_pos > mf.keep_size_after) {
             mf.read_limit = mf.write_pos - mf.keep_size_after;
+        }
+        // Restart the match finder after a finished flush: hash the bytes it
+        // skipped for lack of lookahead.
+        if (mf.pending > 0 and mf.read_pos < mf.read_limit) {
+            const pending = mf.pending;
+            mf.pending = 0;
+            mf.read_pos -= pending;
+            mf.skip(pending);
         }
         return end;
     }
@@ -288,12 +313,14 @@ pub const Mf = struct {
     }
 
     /// The `header` macro: the length limit, or null when too few bytes are
-    /// left for this finder (the byte is then only counted as pending).
-    inline fn header(mf: *Mf, len_min: u32) ?u32 {
+    /// left for this finder (the byte is then only counted as pending). A
+    /// binary-tree finder also defers while flushing (`sync_flush`), whatever
+    /// is left.
+    inline fn header(mf: *Mf, len_min: u32, comptime is_bt: bool) ?u32 {
         var len_limit = mf.avail();
         if (mf.nice_len <= len_limit) {
             len_limit = mf.nice_len;
-        } else if (len_limit < len_min) {
+        } else if (len_limit < len_min or (is_bt and mf.action == .sync_flush)) {
             mf.movePending();
             return null;
         }
@@ -345,7 +372,7 @@ pub const Mf = struct {
     }
 
     fn hc3Find(mf: *Mf, matches: []Match) u32 {
-        const len_limit = mf.header(3) orelse return 0;
+        const len_limit = mf.header(3, false) orelse return 0;
         const cur_pos: usize = mf.read_pos;
         const cur = mf.buffer[cur_pos..];
         const pos = mf.read_pos +% mf.offset;
@@ -392,7 +419,7 @@ pub const Mf = struct {
     }
 
     fn hc4Find(mf: *Mf, matches: []Match) u32 {
-        const len_limit = mf.header(4) orelse return 0;
+        const len_limit = mf.header(4, false) orelse return 0;
         const cur_pos: usize = mf.read_pos;
         const cur = mf.buffer[cur_pos..];
         const pos = mf.read_pos +% mf.offset;
@@ -553,7 +580,7 @@ pub const Mf = struct {
     }
 
     fn bt2Find(mf: *Mf, matches: []Match) u32 {
-        const len_limit = mf.header(2) orelse return 0;
+        const len_limit = mf.header(2, true) orelse return 0;
         const cur_pos: usize = mf.read_pos;
         const pos = mf.read_pos +% mf.offset;
         const hv: u32 = @as(u32, mf.buffer[cur_pos]) | (@as(u32, mf.buffer[cur_pos + 1]) << 8);
@@ -567,7 +594,7 @@ pub const Mf = struct {
     fn bt2Skip(mf: *Mf, amount_in: u32) void {
         var amount = amount_in;
         while (true) {
-            if (mf.header(2)) |len_limit| {
+            if (mf.header(2, true)) |len_limit| {
                 const cur_pos: usize = mf.read_pos;
                 const pos = mf.read_pos +% mf.offset;
                 const hv: u32 = @as(u32, mf.buffer[cur_pos]) | (@as(u32, mf.buffer[cur_pos + 1]) << 8);
@@ -581,7 +608,7 @@ pub const Mf = struct {
     }
 
     fn bt3Find(mf: *Mf, matches: []Match) u32 {
-        const len_limit = mf.header(3) orelse return 0;
+        const len_limit = mf.header(3, true) orelse return 0;
         const cur_pos: usize = mf.read_pos;
         const cur = mf.buffer[cur_pos..];
         const pos = mf.read_pos +% mf.offset;
@@ -609,7 +636,7 @@ pub const Mf = struct {
     fn bt3Skip(mf: *Mf, amount_in: u32) void {
         var amount = amount_in;
         while (true) {
-            if (mf.header(3)) |len_limit| {
+            if (mf.header(3, true)) |len_limit| {
                 const cur_pos: usize = mf.read_pos;
                 const cur = mf.buffer[cur_pos..];
                 const pos = mf.read_pos +% mf.offset;
@@ -625,7 +652,7 @@ pub const Mf = struct {
     }
 
     fn bt4Find(mf: *Mf, matches: []Match) u32 {
-        const len_limit = mf.header(4) orelse return 0;
+        const len_limit = mf.header(4, true) orelse return 0;
         const cur_pos: usize = mf.read_pos;
         const cur = mf.buffer[cur_pos..];
         const pos = mf.read_pos +% mf.offset;
@@ -666,7 +693,7 @@ pub const Mf = struct {
     fn bt4Skip(mf: *Mf, amount_in: u32) void {
         var amount = amount_in;
         while (true) {
-            if (mf.header(4)) |len_limit| {
+            if (mf.header(4, true)) |len_limit| {
                 const cur_pos: usize = mf.read_pos;
                 const cur = mf.buffer[cur_pos..];
                 const pos = mf.read_pos +% mf.offset;

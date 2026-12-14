@@ -32,6 +32,8 @@ pub const Decoder = decoder.Decoder;
 /// `tools/interop.zig` can reach them. Not part of the API.
 pub const interop_corpus = @import("shapes.zig");
 pub const interop_spec = @import("spec.zig");
+pub const interop_features = @import("features.zig");
+pub const interop_filters = @import("filters.zig");
 
 // ── encoding ────────────────────────────────────────────────────────────
 
@@ -49,9 +51,13 @@ pub const compressInto = encoder.compressInto;
 pub const compressBound = encoder.compressBound;
 pub const Encoder = encoder.Encoder;
 pub const StreamWriter = encoder.StreamWriter;
+pub const InitError = encoder.InitError;
+pub const FlushError = encoder.FlushError;
 
 test {
     _ = @import("shapes.zig");
+    _ = @import("features.zig");
+    _ = @import("features_test.zig");
     _ = @import("filters.zig");
     _ = @import("filters_test.zig");
     _ = @import("mutation_filters_test.zig");

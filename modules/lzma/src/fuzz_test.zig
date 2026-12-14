@@ -15,6 +15,12 @@
 //!              mode, match finder, nice length, depth), every format, odd
 //!              write sizes, failing sinks: decode(encode(x)) == x and every
 //!              write pattern gives the same bytes.
+//!   features   the RISC-V filter (random start offset, with a delta in front
+//!              sometimes), preset dictionaries (raw LZMA1/LZMA2, random
+//!              length against the dictionary size, wrong or missing preset on
+//!              the decode side), sync-flush at random cuts (every prefix
+//!              decodes to the input so far, then reports a truncated stream;
+//!              the formats and chains that cannot flush say so).
 
 const std = @import("std");
 const testing = std.testing;
@@ -596,6 +602,163 @@ pub fn roundtripHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyer
     }
 }
 
+// ── features harness: RISC-V, preset dictionary, sync-flush ──────────────
+
+pub fn featuresHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var data: [12_000]u8 = undefined;
+    const n = drawStructured(S, src, data[0..src.valueRangeAtMost(u16, 0, 12_000)]);
+    const input = data[0..n];
+    var o = drawOptions(S, src);
+    switch (src.valueRangeAtMost(u8, 0, 3)) {
+        0 => {
+            // RISC-V (optionally behind a delta), through the .xz container.
+            mark("feat_riscv");
+            errdefer std.debug.print("features: riscv, n={d}\n", .{n});
+            const start: u32 = @as(u32, src.valueRangeAtMost(u16, 0, 0x7FFF)) * 2 + if (src.valueRangeAtMost(u8, 0, 3) == 0) @as(u32, 0xFFFF_0000) else 0;
+            var list: [2]lzma.Filter = undefined;
+            var k: usize = 0;
+            if (src.valueRangeAtMost(u8, 0, 2) == 0) {
+                list[k] = .{ .delta = src.valueRangeAtMost(u16, 1, 256) };
+                k += 1;
+            }
+            list[k] = .{ .riscv = .{ .start_offset = start } };
+            k += 1;
+            const opts: lzma.EncodeOptions = .{ .lzma = o, .filters = list[0..k] };
+            const z = try lzma.compress(gpa, input, .xz, opts);
+            defer gpa.free(z);
+            const back = try lzma.decompress(gpa, z, .xz, .{ .max_dict = 1 << 20 });
+            defer gpa.free(back);
+            try testing.expectEqualSlices(u8, input, back);
+        },
+        1 => {
+            // A preset dictionary on a raw stream.
+            mark("feat_preset");
+            errdefer std.debug.print("features: preset, n={d}\n", .{n});
+            const f: lzma.EncodeFormat = if (src.valueRangeAtMost(u8, 0, 1) == 0) .lzma1 else .lzma2;
+            var pbuf: [6000]u8 = undefined;
+            const plen = switch (src.valueRangeAtMost(u8, 0, 3)) {
+                0 => src.valueRangeAtMost(u16, 0, 6000),
+                1 => @min(o.dict_size, 6000),
+                else => src.valueRangeAtMost(u16, 1, 600),
+            };
+            const pn = drawStructured(S, src, pbuf[0..plen]);
+            // Half the time the data repeats the preset, so that matches reach into it.
+            if (n > 0 and pn > 0 and src.valueRangeAtMost(u8, 0, 1) == 0) {
+                const m = @min(n, pn);
+                @memcpy(data[0..m], pbuf[pn - m .. pn]);
+            }
+            o.preset_dict = pbuf[0..pn];
+            const marker = f != .lzma1 or src.valueRangeAtMost(u8, 0, 1) == 0;
+            const z = try lzma.compress(gpa, input, f, .{ .lzma = o, .end_marker = marker });
+            defer gpa.free(z);
+            var fmt = formatFor(f, o);
+            if (!marker) {
+                mark("feat_no_marker");
+                fmt.lzma1.uncompressed_size = n;
+                fmt.lzma1.allow_eopm = false;
+            }
+            const back = try lzma.decompress(gpa, z, fmt, .{ .max_dict = 1 << 20, .preset_dict = pbuf[0..pn] });
+            defer gpa.free(back);
+            try testing.expectEqualSlices(u8, input, back);
+            mark("feat_preset_ok");
+            // A wrong or missing preset: any verdict but no panic and no leak.
+            if (src.valueRangeAtMost(u8, 0, 1) == 0) {
+                var wrong: [64]u8 = undefined;
+                const wn = src.slice(&wrong);
+                if (lzma.decompress(gpa, z, fmt, .{ .max_dict = 1 << 20, .max_output = 1 << 20, .preset_dict = wrong[0..wn] })) |b| {
+                    gpa.free(b);
+                } else |e| markError(e);
+                mark("feat_wrong_preset");
+            }
+            // The containers that cannot store it say so.
+            fmt = .xz;
+            if (lzma.decompress(gpa, z, fmt, .{ .preset_dict = pbuf[0..@max(pn, 1)] })) |b| {
+                gpa.free(b);
+                return error.PresetOnXzAccepted;
+            } else |e| try testing.expect(e == error.PresetDictUnsupported);
+            try testing.expectError(error.PresetDictUnsupported, lzma.compress(gpa, input, .xz, .{ .lzma = blk: {
+                var q = o;
+                q.preset_dict = pbuf[0..@max(pn, 1)];
+                break :blk q;
+            } }));
+        },
+        else => {
+            // Sync-flush at random cuts.
+            errdefer std.debug.print("features: flush, n={d}\n", .{n});
+            const f: lzma.EncodeFormat = switch (src.valueRangeAtMost(u8, 0, 5)) {
+                0 => .lzma1,
+                1 => .lzma_alone,
+                2, 3 => .xz,
+                else => .lzma2,
+            };
+            var list: [1]lzma.Filter = undefined;
+            var filters: []const lzma.Filter = &.{};
+            switch (src.valueRangeAtMost(u8, 0, 5)) {
+                0 => {
+                    list[0] = .{ .riscv = .{} };
+                    filters = list[0..1];
+                },
+                1 => {
+                    list[0] = .{ .delta = src.valueRangeAtMost(u16, 1, 256) };
+                    filters = list[0..1];
+                },
+                else => {},
+            }
+            if (f == .lzma1 or f == .lzma_alone) filters = &.{};
+            // Raw LZMA2 carries no filter chain: a delta there cannot be undone by the decoder.
+            if (f == .lzma2 and filters.len > 0 and filters[0] == .delta) filters = &.{};
+            const supported = (f == .xz or f == .lzma2) and (filters.len == 0 or filters[0] == .delta);
+            const opts: lzma.EncodeOptions = .{ .lzma = o, .filters = filters };
+            var out: std.Io.Writer.Allocating = .init(gpa);
+            defer out.deinit();
+            var enc = try lzma.Encoder.init(gpa, &out.writer, f, opts);
+            defer enc.deinit();
+            var at: usize = 0;
+            var lens: [4]usize = undefined;
+            var cuts: [4]usize = undefined;
+            var nc: usize = 0;
+            var unsupported = false;
+            errdefer std.debug.print("features: flush f={t} filters={d} mf={t} mode={t} dict={d} lc={d} lp={d} pb={d} nice={d} depth={d} cuts={any} lens={any} nc={d}\n", .{ f, filters.len, o.mf, o.mode, o.dict_size, o.lc, o.lp, o.pb, o.nice_len, o.depth, cuts[0..nc], lens[0..nc], nc });
+            while (at < n and nc < 4) {
+                const k = @min(@as(usize, src.valueRangeAtMost(u16, 0, 4000)), n - at);
+                try enc.write(input[at..][0..k]);
+                at += k;
+                if (enc.syncFlush()) {
+                    try testing.expect(supported);
+                    lens[nc] = out.written().len;
+                    cuts[nc] = at;
+                    nc += 1;
+                    mark("feat_flush");
+                } else |e| {
+                    try testing.expect(e == error.FlushUnsupported);
+                    try testing.expect(!supported);
+                    unsupported = true;
+                    mark("feat_flush_err");
+                    break;
+                }
+            }
+            if (!unsupported) {
+                try enc.write(input[at..]);
+                try enc.finish();
+                const fmt = formatFor(f, o);
+                for (lens[0..nc], cuts[0..nc]) |l, c| {
+                    var prefix: std.Io.Reader = .fixed(out.written()[0..l]);
+                    var dr = try lzma.DecompressReader.init(gpa, &prefix, &.{}, fmt, .{ .max_dict = 1 << 20 });
+                    defer dr.deinit();
+                    var got: std.Io.Writer.Allocating = .init(gpa);
+                    defer got.deinit();
+                    _ = dr.reader.streamRemaining(&got.writer) catch |e| try testing.expect(e == error.ReadFailed);
+                    try testing.expectEqualSlices(u8, input[0..c], got.written());
+                    mark("feat_prefix_ok");
+                }
+                const back = try lzma.decompress(gpa, out.written(), fmt, .{ .max_dict = 1 << 20 });
+                defer gpa.free(back);
+                try testing.expectEqualSlices(u8, input, back);
+            }
+        },
+    }
+}
+
 // ── drivers ──────────────────────────────────────────────────────────────
 
 fn fuzzDecode(_: void, smith: *std.testing.Smith) !void {
@@ -618,6 +781,10 @@ test "fuzz driver: LZMA_FUZZ, decoder" {
     try fuzz_driver.run(decodeHarness, .{ .prefix = "LZMA_FUZZ", .name = "lzma-decode" });
 }
 
+test "fuzz driver: LZMA_FUZZ, features" {
+    try fuzz_driver.run(featuresHarness, .{ .prefix = "LZMA_FUZZ", .name = "lzma-features", .scale = 40 });
+}
+
 test "fuzz driver: LZMA_FUZZ, round trip" {
     try fuzz_driver.run(roundtripHarness, .{ .prefix = "LZMA_FUZZ", .name = "lzma-roundtrip", .scale = 40 });
 }
@@ -628,7 +795,9 @@ const reach_labels = [_][]const u8{
     "err_BadHeader",      "err_BadFooter",   "err_BadIndex",      "err_UnsupportedFilter", "err_UnsupportedCheck",
     "err_DictTooLarge",   "err_CorruptData", "err_CheckMismatch", "err_TruncatedInput",    "err_TrailingData",
     "err_OutputTooLarge", "fault_oom",       "fault_read",        "rt_empty",              "rt_big",
-    "rt_ok",              "rt_pieces",       "rt_sink_failed",
+    "rt_ok",              "rt_pieces",       "rt_sink_failed",    "feat_riscv",            "feat_preset",
+    "feat_preset_ok",     "feat_no_marker",  "feat_wrong_preset", "feat_flush",            "feat_flush_err",
+    "feat_prefix_ok",
 };
 
 test "fuzz harnesses: 3000 seeds in every test run, and they get everywhere" {
@@ -638,6 +807,10 @@ test "fuzz harnesses: 3000 seeds in every test run, and they get everywhere" {
         var rng: fuzz_driver.Rng = .{ .r = prng.random() };
         decodeHarness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
             std.debug.print("lzma decode seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+        if (seed % 8 == 3) featuresHarness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("lzma features seed {d}: {t}\n", .{ seed, err });
             return err;
         };
         if (seed % 8 == 0) roundtripHarness(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {

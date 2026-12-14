@@ -28,6 +28,8 @@ pub const Error = error{
     UnsupportedCheck,
     /// The stream asks for a dictionary larger than `Options.max_dict`.
     DictTooLarge,
+    /// `Options.preset_dict` with `.xz` or `.lzma` (they cannot store it).
+    PresetDictUnsupported,
     /// The compressed data is invalid.
     CorruptData,
     /// A CRC or SHA-256 over the uncompressed data does not match.
@@ -64,6 +66,13 @@ pub const Options = struct {
     /// follows the last stream with a valid header) instead of reporting
     /// `error.TrailingData`.
     ignore_trailing_garbage: bool = false,
+    /// Raw LZMA1 and LZMA2 only (`error.PresetDictUnsupported` for `.xz` and
+    /// `.lzma`): the bytes the encoder was given as `LzmaOptions.preset_dict`
+    /// (liblzma's `preset_dict`). The last `dict_size` bytes of it are used.
+    /// Raw LZMA2 then expects its first chunk not to reset the dictionary
+    /// (a chunk that does drops the preset, as liblzma's decoder does).
+    /// Borrowed; read when decoding starts.
+    preset_dict: []const u8 = &.{},
 };
 
 /// The five property bytes of an LZMA1 stream: lc/lp/pb and the dictionary
@@ -310,13 +319,16 @@ pub const Decoder = struct {
         var cap: u64 = std.math.maxInt(u64);
         if (known) |k| cap = @min(cap, k);
         if (d.max_out != std.math.maxInt(u64)) cap = @min(cap, d.max_out +| 1);
+        // A preset dictionary is the first thing in the ring (its tail, if it
+        // is longer than the window); the output follows it.
+        const preset: u64 = @min(d.opts.preset_dict.len, size);
         // A ring that can wrap is a multiple of 16 and `overshoot` bytes
         // longer than its window (the window is what liblzma allows too:
         // distances below the rounded dictionary size); one that cannot is
         // only as large as the output.
         var ring = size + dec.Dict.overshoot;
-        if (cap < size) {
-            size = @max(cap, 1);
+        if (cap +| preset < size) {
+            size = @max(cap, 1) + preset;
             ring = size;
         }
         // The cap is on what is allocated: a 1 KB entry written with a 1.5 GiB
@@ -335,6 +347,11 @@ pub const Decoder = struct {
         }
         d.dict.win = @intCast(size);
         d.dict.reset();
+        if (preset != 0) {
+            const pn: usize = @intCast(preset);
+            @memcpy(d.dict.buf[0..pn], d.opts.preset_dict[d.opts.preset_dict.len - pn ..]);
+            d.dict.pos = pn;
+        }
     }
 
     fn startLzma1(d: *Decoder, f: Format.Lzma1) Error!void {
@@ -363,6 +380,7 @@ pub const Decoder = struct {
             .start => switch (d.format) {
                 .lzma1 => |f| try d.startLzma1(f),
                 .lzma_alone => {
+                    if (d.opts.preset_dict.len != 0) return error.PresetDictUnsupported;
                     var hdr: [13]u8 = undefined;
                     try d.readBytes(&hdr);
                     const props = Lzma1Props.fromBytes(hdr[0..5]) catch return error.BadHeader;
@@ -376,9 +394,14 @@ pub const Decoder = struct {
                 .lzma2 => |f| {
                     try d.setupDict(f.dict_size, null);
                     d.lzma2_dict_size = f.dict_size;
+                    // A preset dictionary stands in for the first chunk's dictionary reset.
+                    d.need_dict_reset = d.opts.preset_dict.len == 0;
                     d.phase = .lzma2_control;
                 },
-                .xz => try d.xzStreamHeader(),
+                .xz => {
+                    if (d.opts.preset_dict.len != 0) return error.PresetDictUnsupported;
+                    try d.xzStreamHeader();
+                },
             },
             .segment => {
                 if (d.eopm_seen or (d.seg_known and d.seg_left == 0)) {

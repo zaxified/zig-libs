@@ -36,8 +36,10 @@ own description or was measured as a black box.
 
 **Where we are ahead:** the only pure-Zig implementation with an encoder, and the only one whose
 compressor output is checked equal to liblzma's; typed errors, a dictionary and an output cap, and
-a pull `std.Io.Reader` / push `std.Io.Writer` interface. **Where we are behind:** no RISC-V
-filter (`error.UnsupportedFilter`), no preset dictionary, no sync-flush.
+a pull `std.Io.Reader` / push `std.Io.Writer` interface. **Where we are behind:** nothing
+known against liblzma 5.8.1's encoder and decoder options (the RISC-V filter, the preset dictionary, sync-flush and
+raw LZMA1 without the end marker were added 2026-12-14; see *Wire format*, below, for what each one covers and
+refuses).
 
 ## What this module is, and what it is not
 
@@ -52,10 +54,10 @@ reads what liblzma reads and refuses what it refuses, within the limits listed b
 repetitive data costs up to a dictionary of chain steps per byte; `nice_len` is already limited to 273.
 `LzmaOptions.max_depth` (0 = none) is an opt-in ceiling: a larger `depth` is `error.InvalidOptions`.
 
-**Not here (expected by some, deliberately absent):** the RISC-V filter (the decoder names it:
-`error.UnsupportedFilter`), the preset
-dictionary, sync-flush, `.lz` (lzip), `.7z`, raw LZMA1 without an end marker as *encoder* output,
-the `xz` command-line program.
+**Not here (expected by some, deliberately absent):** a preset dictionary in `.xz` and `.lzma` (the
+formats cannot store it: `error.PresetDictUnsupported`, liblzma would still use one), sync-flush of
+LZMA1, `.lzma` and a branch converter in front of LZMA2 (`error.FlushUnsupported`, liblzma's options
+error), `.lz` (lzip), `.7z`, the `xz` command-line program.
 
 ## Wire format / algorithm
 
@@ -119,13 +121,33 @@ None claimed: the data is public. There is no secret in this module.
 - `DecodeOptions.max_output`: the total output; one byte over is `error.OutputTooLarge` (the
   decoder never produces more than 1 byte past the cap).
 - Filters: a chain of up to three of delta (id 0x03) and the branch converters x86, PowerPC, IA-64, ARM, ARM Thumb,
-  SPARC and ARM64 (ids 0x04..0x0A; see `filters.Filter`) in front of the final LZMA2, as
+  SPARC, ARM64 and RISC-V (ids 0x04..0x0B; see `filters.Filter`) in front of the final LZMA2, as
   the `.xz` format specifies; the decoder undoes them in reverse order through a 64 KiB work buffer and holds back
   at most 15 bytes per stage until more input or the end of the block (the unconverted tail then passes through, as
-  liblzma's). A chain that does not end in LZMA2, an unknown id (RISC-V 0x0B included) or refused properties (a delta
+  liblzma's). A chain that does not end in LZMA2, an unknown id or refused properties (a delta
   distance outside 1..256, a start offset that is not a multiple of the converter's alignment, a property size other
   than 0 or 4) is `error.UnsupportedFilter`. The block's check covers the converted (original) bytes and is compared
   once the held-back tail has been flushed.
+  RISC-V (`simple/riscv.c`, liblzma 5.6): AUIPC + JALR/ADDI/load/store pairs and JAL, two-byte steps with 8 bytes of
+  look-ahead (so up to 7 bytes are held back, 15 at most per stage as for the others), start offset a multiple of 2.
+- **Preset dictionary** (`LzmaOptions.preset_dict`, `DecodeOptions.preset_dict`; raw LZMA1 and LZMA2 only): the
+  encoder fills its window with the last bytes of the preset (up to the window size) and feeds them to the match
+  finder as a sync-flushed prefix (the finder's pending bytes are re-skipped, as liblzma's `lz_encoder.c` does), the LZMA1 coder starts
+  initialised (no first literal), the LZMA2 coder's first chunk carries no dictionary reset. The decoder
+  puts the last `dict_size` bytes of the preset at the start of its ring; a LZMA2 chunk that does reset the
+  dictionary drops it, as liblzma's. The preset is not stored anywhere: the decoder must be given the same
+  bytes (a wrong or missing one is `error.CorruptData` or wrong output, as in liblzma). `.xz` and `.lzma` give
+  `error.PresetDictUnsupported` on both sides (deviation: liblzma's `.xz` encoder takes the field and writes a
+  stream no decoder can read without the dictionary).
+- **Raw LZMA1 without the end marker** (`Options.end_marker = false`; `LZMA_FILTER_LZMA1EXT` without
+  `LZMA_LZMA1EXT_ALLOW_EOPM`): the same symbols, then the range coder's flush without the marker. The stream does not
+  say where it ends: the decoder is given `uncompressed_size`. Any other format with `false` is `error.InvalidOptions`.
+- **Sync-flush** (`Encoder.syncFlush`, `StreamWriter.syncFlush`; `LZMA_SYNC_FLUSH`): ends the current LZMA2 chunk
+  without ending the stream, so a decoder that is given the output so far produces all input so far; the bytes
+  that follow are liblzma's. In `.xz` the block stays open; a flush before any input is a no-op (liblzma:
+  `LZMA_STREAM_END`, no output). Delta in the chain is fine; LZMA1, `.lzma` and a branch converter are
+  `error.FlushUnsupported` (liblzma: `LZMA_OPTIONS_ERROR` or `LZMA_PROG_ERROR`; deviation: the encoder is left
+  unchanged by the refusal, liblzma's is left in an error state).
   Check types: none, CRC-32, CRC-64, SHA-256; the others are `error.UnsupportedCheck` (liblzma skips
   the verification instead).
 - LZMA2 chunks: the first must reset the dictionary, an LZMA chunk needs properties once, control
@@ -152,6 +174,17 @@ None claimed: the data is public. There is no secret in this module.
   difference. The `xz` program (5.8.3 on this machine) and Python's `lzma` give the same bytes
   where tried. `--capture` freezes the SHA-256 and length of liblzma's streams (238 cases) and 22
   small streams into `src/testdata/`, replayed offline by `src/golden_test.zig`.
+- **External anchor — RISC-V, preset dictionary, sync-flush (2026-12-14):** `zig build interop-lzma -- --features`
+  (651 checks, no difference) against liblzma 5.8.1 (`lzref` subcommands `enc2`, `dec2`, `bcj`) and, where they
+  can, the `xz` program 5.8.3 (`--riscv=start=N`) and Python's `lzma` (which has neither RISC-V nor a preset nor a
+  flush, so it only decodes our flushed prefixes). 20 RISC-V cases (start offsets 0, 2, 4, 6, 8, 0x1000, 0x12345678,
+  up to 0xFFFFFFFE; code-like data with AUIPC pairs, random, special-format words; the bare converter in both
+  directions plus `.xz` streams and three filter chains); 34 preset cases (raw LZMA1 with and without the end marker, and LZMA2; preset shorter
+  than, equal to, one off and longer than the dictionary, every match finder, lc/lp/pb variants, wrong dictionaries
+  judged by liblzma's verdict); 32 flush cases (marks of the output length after each flush and the whole stream
+  byte for byte, every prefix decoded by us, liblzma and Python, and the six refusals). `--capture` freezes them
+  (`src/testdata/features.zig`, 30 small streams in `src/testdata/ref/feat-*.bin`), replayed offline by
+  `src/features_test.zig`. `src/fuzz_test.zig` has a `featuresHarness` (`LZMA_FUZZ`, name `lzma-features`).
 - **External anchor — decoder:** streams made by liblzma, by the `xz` program (multi-block,
   threaded, odd options) and by Python's `lzma` (FORMAT_XZ with every check, FORMAT_ALONE,
   FORMAT_RAW with LZMA1 / LZMA2 and unusual lc/lp/pb); stream boundaries (concatenation, padding of
@@ -166,9 +199,8 @@ None claimed: the data is public. There is no secret in this module.
 
 ## What is deliberately not done
 
-- **The RISC-V filter** (id 0x0B, liblzma 5.6; xz-java and the Go readers listed above lack it): a pair-matching
-  converter that is not worth its size without a consumer. The decoder names it (`error.UnsupportedFilter`).
-- **Preset dictionaries and sync-flush** — not needed by the target (ZIP methods 14 and 95).
+- **A preset dictionary in `.xz` and `.lzma`, and a flush of LZMA1, `.lzma` and BCJ chains**: the formats cannot
+  carry the dictionary, liblzma has no flush for them; typed errors instead (see *Wire format*).
 - **Reading `.lz` (lzip) or `.7z`** — never; other formats.
 
 ## Open
@@ -194,6 +226,7 @@ None claimed: the data is public. There is no secret in this module.
   and every short string over a small alphabet) and `src/mutation_dec_test.zig` (a symbol-level LZMA encoder and a
   hand-built `.xz` writer for decoder corners).
 - **No-panic sweep:** `src/sweep_test.zig`.
+- **Fuzz, features (2026-12-14):** `lzma-features` (`featuresHarness`: RISC-V with random start offsets, preset dictionaries with wrong and missing presets, sync-flush at random cuts with every prefix decoded): 2 500 runs (`LZMA_FUZZ=100000`, 5 s) clean, every feature reach label hit (1 980 flushes, 531 refusals, 644 RISC-V, 606 presets).
 - **Fuzz:** `LZMA_FUZZ` (testkit's deterministic driver, `src/fuzz_test.zig`): `lzma-decode` over arbitrary and
   mutated streams of all four framings, and a round trip; a few thousand seeds run in every test run.
 - **Constant time:** n/a, no secret is processed.
