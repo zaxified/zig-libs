@@ -1025,6 +1025,15 @@ test "a device grant that does not end in a session" {
     try r.done();
 }
 
+test "an OAuth endpoint that goes silent is given up, also by the device grant" {
+    // `oauthdevice` reads its answers with the limit of the HTTP client alone.
+    for ([_][3]u32{ .{ 0, 7_000, 7_000 }, .{ 500, 7_000, 500 } }) |case| {
+        var c: Client = try .init(testing.io, testing.allocator, "https://example.org", .{ .body_timeout_ms = case[1], .http = .{ .body_read_timeout_ms = case[0] } });
+        defer c.deinit();
+        try testing.expectEqual(case[2], c.http_client.options.body_read_timeout_ms);
+    }
+}
+
 // ── the session in use ──────────────────────────────────────────────────────
 
 test "several tasks, one renewal of an OAuth session" {
@@ -1112,7 +1121,9 @@ test "an OAuth session runs out of memory at every allocation and leaks nothing"
 }
 
 test "no code, verifier or token is left in freed memory" {
-    // Checks every block on its way back.
+    // Checks every block on its way back. Where `Allocator.free` fills a block
+    // itself (Debug, ReleaseSafe), only what an arena gives back is seen as it
+    // was: the lane that judges the rest is ReleaseFast.
     const Watch = struct {
         var found: ?[]const u8 = null;
         var frees: usize = 0;
