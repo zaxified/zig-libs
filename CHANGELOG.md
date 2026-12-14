@@ -211,6 +211,8 @@ directory.
   four devices against a small homeserver, kills one on the way, and checks that the server saw
   no plaintext; `modules/matrix-crypto/tools/sdk_chat.py` lets it talk to matrix-sdk-crypto
   through a real homeserver (tuwunel).
+  Since 2026-12-14 it logs in with a browser (OAuth 2.0) where the server does that, and
+  whoever is invited gets the keys of what was written before, where the room allows it.
 - **New example app `tiny-mtr`:** a continuous traceroute with a live table,
   in the manner of `mtr`, on `traceroute`, `dns` and `netaddr`. The terminal,
   the probes and the names each have a thread, so a key is answered at once

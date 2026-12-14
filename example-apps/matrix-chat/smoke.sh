@@ -3,8 +3,9 @@
 # homeserver (smoke_server.py) and several real processes of the app on
 # loopback, driven through pipes by smoke_test.py: two people talk, verify each
 # other, one is killed and started again, gets a second device with the recovery
-# key and a third with a verification, a third person logs in with a browser, and
-# the server has not seen one word.
+# key and a third with a verification, somebody invited later reads what was
+# written before, a third person logs in with a browser, and the server has not
+# seen one word.
 #
 #   ./smoke.sh            # after ./init.sh, or after `zig build`
 #

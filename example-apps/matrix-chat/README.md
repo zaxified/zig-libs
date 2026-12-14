@@ -85,7 +85,7 @@ Every message has one, so that nobody can write one into a message or a name.
 | `[verified]` | sent by a device that its owner signed, and you have verified the owner |
 | `[unverified]` | sent by a device that its owner signed; you have not verified the owner |
 | `[unverified device]` | the owner has not signed the device. It may be somebody else's |
-| `[sender not proven]` | the key came from your backup or from another device of yours, or the sender's device is gone. The text is what was sent; who sent it is the server's word |
+| `[sender not proven]` | the key came from your backup, from another device of yours or from whoever invited you, or the sender's device is gone. The text is what was sent; who sent it is the server's word |
 | `[KEYS CHANGED]` | this person has other keys than the ones you verified, or than the first ones you saw |
 | `[not encrypted]` | somebody wrote in plain text into an encrypted room |
 | `[-]` | the room is not encrypted |
@@ -99,6 +99,13 @@ say `/plain`: a server that hides the encryption of a room looks just like that.
 **New devices get your messages too**, also those that their owner has not
 signed, unless you have verified the owner: most clients do it that way, and a
 server could add such a device by itself. `--strict` sends to signed devices only.
+
+**Who you invite can read what was written before**, where the room's settings let
+new members see its history: `/invite` gives them the keys that you have, in an
+encrypted file on the server, for those of their devices that they have signed
+themselves. The other way round, the keys are taken from the person whose
+invitation you accepted with `/join`, and from nobody else. Element and other
+clients do the same (MSC4268); older ones show such messages as unreadable.
 
 ## What it keeps on disk
 
@@ -139,6 +146,9 @@ two, and in which order, is in three functions:
 - `prepare` — before a message is encrypted: the whole member list (a `/sync`
   brings only those who speak), then their devices, then the room key to each.
 
+**`src/history.zig`** is the same glue for the keys to older messages: what goes out
+before an invitation, and what is taken after one was accepted.
+
 **`src/store.zig`** is the store behind the machine, on the `kv` module: three
 functions, and a test that holds it against the in-memory one.
 
@@ -152,8 +162,8 @@ module's work; the program only stores what it is given.
 
 `smoke.sh` runs all of it: two people on a small homeserver written for the test
 (`smoke_server.py`) talk and verify each other; one is killed and started again,
-gets a second device with the recovery key and a third by verification, and a third
-person logs in with the browser and has the tokens renewed. At the end the server
+gets a second device with the recovery key and a third by verification; somebody is
+invited later and reads what was written before; and a third person logs in with the browser and has the tokens renewed. At the end the server
 must not have seen one word of it.
 
 The same script has passed against tuwunel 2.1.0 and against Synapse 1.167.0 with the

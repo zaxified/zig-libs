@@ -215,6 +215,19 @@ third.p.stdin.close()
 if third.p.wait(timeout=WAIT) == 0:
     sys.exit("FAIL the device still has a session after the logout")
 
+step("who is invited later can read what was written before")
+alice.type("/create letters")
+alice.expect("letters ── encrypted|Messages here are encrypted")
+says(alice, [], f"before anybody else was here {MARK}")
+alice.type(f"/invite {bob_id}")
+number = bob.expect(r"Invitation to \[(\d+)\]").group(1)
+bob.type(f"/join {number}")
+bob.expect("gave you the keys of what was written in")
+bob.expect(rf"\[sender not proven\] alice.*: before anybody else was here {MARK}")
+says(alice, [bob], f"and now you are {MARK}", note=r"\[verified\]")
+alice.type("/room 1")
+bob.type("/room 1")
+
 if os.environ.get("SMOKE_SERVER") or os.environ.get("SMOKE_BROWSER"):
     step("a new account logs in with a browser")
     carol = Device("carol", "carol", "carol")

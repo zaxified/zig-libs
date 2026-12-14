@@ -11,6 +11,7 @@ const matrix_client = @import("matrix-client");
 const matrix_crypto = @import("matrix-crypto");
 const matrix_json = @import("matrix-json");
 const tz = @import("tz");
+const history = @import("history.zig");
 const keys = @import("keys.zig");
 const term = @import("term.zig");
 const Store = @import("store.zig").Store;
@@ -140,13 +141,18 @@ pub const App = struct {
     pub fn call(app: *App, a: Allocator, made: matrix_client.api.Error!matrix_client.api.Request) !Value {
         var r = try made;
         defer r.deinit(app.gpa);
-        return app.client.call(a, &r, &app.refusal) catch |err| switch (err) {
-            error.Refused, error.LoggedOut, error.SoftLogout, error.Canceled, error.OutOfMemory, error.MalformedAnswer, error.AnswerTooBig => |e| e,
+        return app.client.call(a, &r, &app.refusal) catch |err| return app.noAnswer(err);
+    }
+
+    /// `err` when the server said something, or nothing can go on; otherwise `error.Offline`.
+    pub fn noAnswer(app: *App, err: matrix_client.client.Error) error{ Refused, LoggedOut, SoftLogout, Canceled, OutOfMemory, MalformedAnswer, AnswerTooBig, TooLarge, Offline } {
+        switch (err) {
+            error.Refused, error.LoggedOut, error.SoftLogout, error.Canceled, error.OutOfMemory, error.MalformedAnswer, error.AnswerTooBig, error.TooLarge => |e| return e,
             else => |e| {
                 app.trouble = e;
                 return error.Offline;
             },
-        };
+        }
     }
 
     /// A GET, null when the server has nothing there.
@@ -403,8 +409,9 @@ pub const App = struct {
             },
             .request => |q| if (q.answer == .unverified_device and try app.once(a, "asks {s}", .{q.device}))
                 try app.say("Your device {f} asks for keys. If it is yours, verify it: /verify", .{Clean{ .text = q.device }}),
-            .decrypted, .verification, .plaintext, .undecryptable, .ignored => {},
+            .decrypted, .verification, .plaintext, .undecryptable, .ignored, .key_bundle => {},
         };
+        try history.take(app, a);
 
         for (r.invited) |p| if (app.number(p.room_id)) |n| {
             try app.screen.begin();
@@ -698,13 +705,18 @@ pub const App = struct {
         }
     }
 
+    const Visibility = @FieldType(matrix_crypto.RoomSettings, "history_visibility");
+
+    fn visibilityOf(a: Allocator, room: *const Room) !Visibility {
+        return std.meta.stringToEnum(Visibility, text(try room.stateContent(a, "m.room.history_visibility", "") orelse .null, "history_visibility") orelse "shared") orelse .shared;
+    }
+
     /// Gets the room's key to everybody who may read it. False: the user has to
     /// decide something first, and was told what.
     fn prepare(app: *App, a: Allocator, id: []const u8, recipients: @FieldType(matrix_crypto.RoomSettings, "recipients"), tell: enum { always, once }) !bool {
         try app.loadMembers(a, id);
         const room = app.rooms.get(id).?;
-        const Visibility = @FieldType(matrix_crypto.RoomSettings, "history_visibility");
-        const visibility = std.meta.stringToEnum(Visibility, text(try room.stateContent(a, "m.room.history_visibility", "") orelse .null, "history_visibility") orelse "shared") orelse .shared;
+        const visibility = try visibilityOf(a, room);
         const rules = try room.stateContent(a, "m.room.encryption", "") orelse Value.null;
         const settings: matrix_crypto.RoomSettings = .{
             .rotation_period_ms = number64(rules, "rotation_period_ms"),
@@ -775,7 +787,7 @@ pub const App = struct {
     // ── rooms ───────────────────────────────────────────────────────────────
 
     /// A room keeps its number as long as the program runs.
-    fn number(app: *App, id: []const u8) ?usize {
+    pub fn number(app: *App, id: []const u8) ?usize {
         return (app.rooms.map.getIndex(id) orelse return null) + 1;
     }
 
@@ -1092,12 +1104,30 @@ pub const App = struct {
             .invite => {
                 const id = app.current orelse return app.say("Open a room first.", .{});
                 _ = matrix_json.UserId.parse(rest) catch return error.NotAUserId;
+                const room = app.rooms.get(id).?;
+                if (room.encryption != null) switch (try visibilityOf(a, room)) {
+                    .shared, .world_readable => if (!(history.give(app, a, id, rest) catch |err| blk: {
+                        try app.complain("the keys of older messages", err);
+                        break :blk true;
+                    })) return,
+                    .invited, .joined => {},
+                };
                 _ = try app.call(a, matrix_client.api.invite(app.gpa, id, rest));
             },
             .join => {
                 const target = if (app.findRoom(rest)) |room| room.id else |err| if (std.mem.startsWith(u8, rest, "#") or std.mem.startsWith(u8, rest, "!")) rest else return err;
+                const inviter = if (app.rooms.get(target)) |room| if (room.inviter) |u| try a.dupe(u8, u) else null else null;
                 const answer = try app.call(a, matrix_client.api.join(app.gpa, target, &.{}));
-                try app.replace(&app.expected, text(answer, "room_id") orelse return error.MalformedAnswer);
+                const joined = text(answer, "room_id") orelse return error.MalformedAnswer;
+                try app.replace(&app.expected, joined);
+                if (inviter) |user| {
+                    app.machine.expectKeyBundle(app.now(), joined, user) catch |err| switch (err) {
+                        error.InvalidRoomId, error.InvalidUserId => return, // not what a Matrix server says
+                        else => return err,
+                    };
+                    try app.flushQuietly(a);
+                    try history.take(app, a);
+                }
             },
             .leave => {
                 const id = app.current orelse return app.say("Open a room first.", .{});

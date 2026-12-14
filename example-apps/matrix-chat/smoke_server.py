@@ -30,6 +30,7 @@ changed = threading.Condition()
 position = 0  # of the last thing that happened; a `next_batch` is one of these
 counter = 0
 leaks = []
+files = []  # what was uploaded
 tokens = {}  # access token -> (user, device)
 rooms = {}  # id -> [event with "_at"]
 to_device = {}  # (user, device) -> [(position, event)]
@@ -443,6 +444,15 @@ def get_key(me, _, parts, **__):
     return key
 
 
+def upload(_, body, **__):
+    files.append(body)
+    return {"content_uri": f"mxc://{NAME}/f{len(files) - 1}"}
+
+
+def download(_, __, parts, **___):
+    return files[int(parts[1].removeprefix("f"))]
+
+
 ROUTES = {
     "GET versions": lambda *_, **__: {"versions": ["v1.11", "v1.16"]},
     "GET v1/auth_metadata": auth_metadata,
@@ -471,6 +481,8 @@ ROUTES = {
     "GET v3/room_keys/version": get_backup,
     "PUT v3/room_keys/keys": put_keys,
     "GET v3/room_keys/keys/*/*": get_key,
+    "POST /_matrix/media/v3/upload": upload,
+    "GET v1/media/download/*/*": download,
 }
 
 
@@ -488,9 +500,10 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def answer(self, status, body):
-        raw = json.dumps(body).encode()
+        is_file = isinstance(body, bytes)
+        raw = body if is_file else json.dumps(body).encode()
         self.send_response(status)
-        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Type", "application/octet-stream" if is_file else "application/json")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -520,7 +533,7 @@ class Handler(BaseHTTPRequestHandler):
                 again = (me, self.path) if self.command == "PUT" and "/rooms/" in url.path else None
                 body = sent.get(again)
                 if body is None:
-                    body = handler(me, json.loads(raw or b"{}"), parts=parts, token=token,
+                    body = handler(me, raw if handler is upload else json.loads(raw or b"{}"), parts=parts, token=token,
                                    query=dict(urllib.parse.parse_qsl(url.query)))
                     if again:
                         sent[again] = body
