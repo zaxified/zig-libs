@@ -3,9 +3,14 @@
 
     smoke_test.py BINARY SERVER_URL WORK_DIRECTORY
 
-The server needs the accounts alice and bob with the passwords pw-alice-long and
-pw-bob-long, new ones. smoke.sh runs this against smoke_server.py; any homeserver
-on this machine will do.
+The server needs the accounts alice, bob and carol with the passwords
+pw-alice-long, pw-bob-long and pw-carol-long, new ones. smoke.sh runs this against
+smoke_server.py; any homeserver on this machine will do. Carol logs in through the
+OAuth 2.0 API; on another server that needs SMOKE_BROWSER, the path of zig-libs'
+modules/matrix-client/tools/browser.py, which fills in the server's pages, and
+SMOKE_TOKEN_LIFE, seconds after which an access token has run out. Without them the
+step is left out. With SMOKE_LOGIN=browser everybody logs in that way, for a server
+that takes no password itself.
 """
 
 import os
@@ -17,26 +22,30 @@ import sys
 import termios
 import threading
 import time
+import urllib.request
 
 BINARY, URL, WORK = sys.argv[1:4]
 SERVER_NAME = os.environ.get("SMOKE_SERVER_NAME", "localhost")
 WAIT = float(os.environ.get("SMOKE_WAIT", "40"))
+ALL_BROWSER = os.environ.get("SMOKE_LOGIN") == "browser"
 # smoke_server.py looks for this word in everything it is sent.
 MARK = "xyzzy"
 
 
 class Device:
-    def __init__(self, name, user, directory, password=None):
+    def __init__(self, name, user, directory, password=None, flags=()):
         self.name = name
         self.lines = queue.Queue()
         self.p = subprocess.Popen(
             [BINARY, "--dir", os.path.join(WORK, directory), "--server", URL,
-             "--user", f"@{user}:{SERVER_NAME}", "--name", name],
+             "--user", f"@{user}:{SERVER_NAME}", "--name", name, *(["--password"] if password and not ALL_BROWSER else []), *flags],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             env={**os.environ, "TZ": "UTC"},
         )
         threading.Thread(target=self.read, daemon=True).start()
-        if password:
+        if password and ALL_BROWSER:
+            self.use_browser(user)
+        elif password:
             self.type(password, shown="(password)")
 
     def read(self):
@@ -66,6 +75,10 @@ class Device:
             if found := re.search(pattern, line):
                 return found
 
+    def use_browser(self, user):
+        code = self.expect(r"To log in.* code (\S+);").group(1)
+        browser(self.expect(r"^    (http\S+)$").group(1), user, code)
+
     def stop(self, last="/quit"):
         self.type(last)
         if self.p.wait(timeout=WAIT) != 0:
@@ -84,6 +97,14 @@ def says(sender, receivers, text, note=""):
     sender.expect(re.escape(f": {text}"), never="Not done")
     for r in receivers:
         r.expect(note + ".*" + re.escape(f": {text}") + "$")
+
+
+def browser(url, user, code=""):
+    """What the person does with an address the program shows."""
+    if os.environ.get("SMOKE_SERVER"):
+        urllib.request.urlopen(f"{url}&user={user}", timeout=WAIT).read()
+    else:
+        subprocess.run([sys.executable, "-I", os.environ["SMOKE_BROWSER"], url, user, f"pw-{user}-long", f"code={code}"], check=True, timeout=WAIT)
 
 
 def emoji(device):
@@ -105,6 +126,8 @@ def compare(a, b):
 
 # The first list of rooms. A server may have put a new account into one already.
 LISTED = r"No rooms yet|^  \[1\]"
+# Its own new room. Synapse may show one before the event that encrypts it.
+ENCRYPTED = "── encrypted" if os.environ.get("SMOKE_SERVER") else "── encrypted|Messages here are encrypted"
 bob_id = f"@bob:{SERVER_NAME}"
 
 step("two new accounts log in")
@@ -118,7 +141,7 @@ bob.expect(LISTED)
 
 step("an encrypted room for two")
 alice.type(f"/dm {bob_id}")
-alice.expect("── encrypted")
+alice.expect(ENCRYPTED)
 number = bob.expect(r"Invitation to \[(\d+)\]").group(1)
 bob.type(f"/join {number}")
 bob.expect("── encrypted, 2 members")
@@ -187,10 +210,45 @@ says(third, [bob], f"me once more {MARK}", note=r"\[verified\]")
 
 step("a device logs out")
 third.stop("/logout yes")
-third = Device("alice3", "alice", "alice3")  # no session: it asks for the password
+third = Device("alice3", "alice", "alice3", flags=["--password"])  # no session: it asks for the password
 third.p.stdin.close()
 if third.p.wait(timeout=WAIT) == 0:
     sys.exit("FAIL the device still has a session after the logout")
+
+if os.environ.get("SMOKE_SERVER") or os.environ.get("SMOKE_BROWSER"):
+    step("a new account logs in with a browser")
+    carol = Device("carol", "carol", "carol")
+    carol.use_browser("carol")
+    if os.environ.get("SMOKE_SERVER"):  # ours wants a yes for the new keys as well
+        carol.expect("wants your yes")
+        page = carol.expect(r"^    (http\S+)$").group(1)
+        carol.type("", shown="(Enter, too early)")
+        carol.expect("wants your yes")
+        browser(page, "carol")
+        carol.type("", shown="(Enter)")
+    carol.expect(LISTED, never="wants your yes")
+    carol.type(f"/dm {bob_id}")
+    carol.expect(ENCRYPTED)
+    number = bob.expect(r"Invitation to \[(\d+)\]").group(1)
+    bob.type(f"/join {number}")
+    bob.expect("── encrypted, 2 members")
+    carol.expect("bob.* joined")
+    says(carol, [bob], f"no password typed {MARK}")
+
+    step("killed, and started again when its token has run out")
+    carol.p.kill()
+    carol.p.wait()
+    time.sleep(float(os.environ.get("SMOKE_TOKEN_LIFE", "5")))
+    carol = Device("carol", "carol", "carol")
+    number = carol.expect(r"^  \[(\d+)\] bob").group(1)
+    carol.type(f"/room {number}")
+    carol.expect(f"no password typed {MARK}", never="no key|cannot be read")
+    says(bob, [carol], f"still there? {MARK}")
+    time.sleep(float(os.environ.get("SMOKE_TOKEN_LIFE", "5")))
+    says(carol, [bob], f"yes {MARK}")
+    carol.stop("/logout yes")
+    if os.environ.get("SMOKE_SERVER") and (left := urllib.request.urlopen(f"{URL}/smoke/devices?carol").read()) != b"[]":
+        sys.exit(f"FAIL the server still has devices of carol: {left}")
 
 step("on a terminal")
 second.stop()

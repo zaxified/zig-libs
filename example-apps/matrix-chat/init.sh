@@ -40,6 +40,6 @@ Built: zig-out/bin/matrix-chat
 
   ./zig-out/bin/matrix-chat
 
-It asks for your Matrix ID and password the first time. /help lists the
+It asks for your Matrix ID and lets you log in the first time. /help lists the
 commands. See README.md for what it keeps on disk.
 MSG

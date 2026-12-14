@@ -13,6 +13,7 @@ const wipealloc = @import("wipealloc");
 const App = @import("app.zig").App;
 const term = @import("term.zig");
 const Store = @import("store.zig").Store;
+const Stored = @import("store.zig").Session;
 
 const Allocator = std.mem.Allocator;
 const Clean = term.Clean;
@@ -26,13 +27,15 @@ fn onPanic(message: []const u8, address: ?usize) noreturn {
 }
 
 const usage =
-    \\usage: matrix-chat [--dir DIR] [--server URL] [--user @name:server] [--name DEVICE] [--strict]
+    \\usage: matrix-chat [--dir DIR] [--server URL] [--user @name:server] [--name DEVICE] [--password] [--strict]
     \\
     \\  --dir DIR       where the keys and the session are kept, one directory for
     \\                  one account (default: ~/.local/share/matrix-chat)
     \\  --server URL    the homeserver, when its name does not lead there
     \\  --user ID       who logs in; otherwise the program asks
     \\  --name DEVICE   what your other devices call this one
+    \\  --password      log in with the password also where the server offers a
+    \\                  login in the browser
     \\  --strict        send only to devices that their owner has signed
     \\
 ;
@@ -42,6 +45,7 @@ const Options = struct {
     server: ?[]const u8 = null,
     user: ?[]const u8 = null,
     name: []const u8 = "matrix-chat",
+    password: bool = false,
     strict: bool = false,
 };
 
@@ -170,6 +174,10 @@ fn parseArgs(args: []const [:0]const u8) !?Options {
             o.strict = true;
             continue;
         }
+        if (std.mem.eql(u8, name, "--password")) {
+            o.password = true;
+            continue;
+        }
         i += 1;
         if (i == args.len or args[i].len == 0) return error.Usage;
         inline for (.{ "dir", "server", "user", "name" }) |field| {
@@ -249,13 +257,18 @@ const TokenSaver = struct {
 
     fn save(ctx: ?*anyopaque, s: matrix_client.Session) void {
         const t: *TokenSaver = @ptrCast(@alignCast(ctx));
-        t.store.saveSession(.{
+        t.write(s) catch t.failed.store(true, .release);
+    }
+
+    fn write(t: *TokenSaver, s: matrix_client.Session) !void {
+        try t.store.saveSession(.{
             .server = t.server,
             .user = s.user_id,
             .device = s.device_id,
             .access_token = s.access_token,
             .refresh_token = s.refresh_token,
-        }) catch t.failed.store(true, .release);
+            .client_id = s.client_id,
+        });
     }
 };
 
@@ -328,8 +341,8 @@ fn run(gpa: Allocator, io: std.Io, env: *const Env, o: Options, screen: *term.Sc
     var password: ?[]u8 = null;
     if (stored != null and stored.?.access_token.len != 0) {
         const s = stored.?;
-        try client.restore(.{ .user_id = s.user, .device_id = s.device, .access_token = s.access_token, .refresh_token = s.refresh_token });
-    } else password = try login(gpa, arena, client, store, saver, prompter, user, if (stored) |s| s.device else null, o.name);
+        try client.restore(.{ .user_id = s.user, .device_id = s.device, .access_token = s.access_token, .refresh_token = s.refresh_token, .client_id = s.client_id });
+    } else password = try login(gpa, arena, client, store, saver, prompter, user, stored, o);
 
     const session = (try client.session()).?;
     var machine: matrix_crypto.Machine = undefined;
@@ -362,8 +375,8 @@ fn run(gpa: Allocator, io: std.Io, env: *const Env, o: Options, screen: *term.Sc
                 try screen.print("* The server has ended this session. Its keys are deleted here; start again to log in as a new device.", .{});
             },
             error.SoftLogout => {
-                try store.saveSession(.{ .server = saver.server, .user = app.user, .device = app.device, .access_token = "" });
-                try screen.print("* The server wants your password again. Start again to log in; nothing is lost.", .{});
+                try store.saveSession(.{ .server = saver.server, .user = app.user, .device = app.device, .access_token = "", .client_id = session.client_id });
+                try screen.print("* The server wants you to log in again. Start again to do it; nothing is lost.", .{});
             },
             else => return err,
         }
@@ -377,7 +390,8 @@ fn onThisMachine(base: []const u8) bool {
     return false;
 }
 
-/// The password, which is asked for once more when the keys of a new account are published.
+/// In the browser where the server does that, otherwise with the password. Returns
+/// the password, which is asked for once more when the keys of a new account are published.
 fn login(
     gpa: Allocator,
     arena: Allocator,
@@ -386,11 +400,14 @@ fn login(
     saver: *TokenSaver,
     prompter: Prompter,
     user: []const u8,
-    device: ?[]const u8,
-    name: []const u8,
-) ![]u8 { // owned by `gpa`
+    stored: ?Stored,
+    o: Options,
+) !?[]u8 { // owned by `gpa`
     const screen = prompter.screen;
+    const device = if (stored) |s| s.device else null;
     var refusal: matrix_client.Refusal = .{ .status = 0 };
+    var password: ?[]u8 = null;
+    errdefer if (password) |p| gpa.free(p);
     {
         // Whoever gets the password should at least speak Matrix.
         var request = try matrix_client.api.versions(gpa);
@@ -400,14 +417,19 @@ fn login(
             return error.Said;
         };
     }
-    for (0..3) |_| {
-        const password = try prompter.ask(gpa, "Password: ", true);
-        errdefer gpa.free(password);
+    const metadata = if (o.password) null else client.oauthMetadata(arena, &refusal) catch |err| {
+        try screen.print("* {f} says in a wrong way how to log in ({t}). Try --password.", .{ Clean{ .text = client.base_url }, err });
+        return error.Said;
+    };
+    if (metadata != null and metadata.?.device_authorization_endpoint != null) {
+        try loginInBrowser(arena, client, &metadata.?, store, screen, user, stored, o.name);
+    } else for (0..3) |_| {
+        password = try prompter.ask(gpa, "Password: ", true);
         client.login(arena, .{
             .user = user,
-            .secret = .{ .password = password },
+            .secret = .{ .password = password.? },
             .device_id = device,
-            .device_name = name,
+            .device_name = o.name,
         }, &refusal) catch |err| {
             if (err != error.Refused) {
                 try screen.print("* The login failed: {t}", .{err});
@@ -415,21 +437,110 @@ fn login(
             }
             try screen.print("* {f} ({f})", .{ Clean{ .text = refusal.message }, Clean{ .text = refusal.errcode } });
             if (refusal.is("M_FORBIDDEN")) {
-                gpa.free(password);
+                gpa.free(password.?);
+                password = null;
                 continue;
             }
             return error.Said;
         };
-        const s = (try client.session()).?;
-        defer client.freeSession(s);
-        if (device) |d| if (!std.mem.eql(u8, d, s.device_id)) {
-            // The server did not give the old device back: its keys are of no use.
-            try store.clear();
+        break;
+    } else return error.Said;
+    const s = (try client.session()).?;
+    defer client.freeSession(s);
+    if (device) |d| if (!std.mem.eql(u8, d, s.device_id)) {
+        // The server did not give the old device back: its keys are of no use.
+        try store.clear();
+    };
+    // The hook did it already, unless it failed or `clear` took it away.
+    try saver.write(s);
+    return password;
+}
+
+/// The user opens an address in any browser, also on another machine, and says yes
+/// there (the device authorization grant). This program never sees the password.
+fn loginInBrowser(
+    arena: Allocator,
+    client: *matrix_client.Client,
+    metadata: *const matrix_client.oauth.Metadata,
+    store: *Store,
+    screen: *term.Screen,
+    user: []const u8,
+    stored: ?Stored,
+    name: []const u8,
+) !void {
+    var refusal: matrix_client.Refusal = .{ .status = 0 };
+    // It can take as long as the user takes: Ctrl-C has to work (`readKeys`).
+    busy_since.store(awake(client.io), .release);
+    defer busy_since.store(0, .release);
+
+    // The server may have forgotten who we were before: then we say it again.
+    var known = if (stored) |s| s.client_id else null;
+    while (true) {
+        const id = known orelse client.registerOAuth(arena, metadata, .{
+            .client_uri = "https://github.com/zaxified/zig-libs",
+            .client_name = "matrix-chat",
+            .application_type = .native,
+            // Not used here, but some servers register nobody without one.
+            .redirect_uris = &.{"http://127.0.0.1/callback"},
+            .device_grant = true,
+        }, &refusal) catch |err| return notIn(screen, err, &refusal);
+        client.loginDevice(arena, metadata, .{
+            .client_id = id,
+            .device_id = if (stored) |s| s.device else null,
+            .prompt = .{ .ctx = screen, .show = showPrompt },
+        }, &refusal) catch |err| {
+            if (known != null and err == error.Refused and (refusal.is("invalid_client") or refusal.is("unauthorized_client"))) {
+                known = null;
+                continue;
+            }
+            return notIn(screen, err, &refusal);
         };
-        // The hook did it already, unless it failed or `clear` took it away.
-        try store.saveSession(.{ .server = saver.server, .user = s.user_id, .device = s.device_id, .access_token = s.access_token, .refresh_token = s.refresh_token });
-        return password;
+        break;
     }
+
+    const s = (try client.session()).?;
+    defer client.freeSession(s);
+    if (!std.ascii.eqlIgnoreCase(s.user_id, user)) {
+        // The keys kept here belong to the other account, and so may the next start.
+        try screen.print("* The browser let in {f}, not {f}. Log out there first, or give that account with --user.", .{ Clean{ .text = s.user_id }, Clean{ .text = user } });
+        client.logout(arena, &refusal) catch |err| try screen.print("* The new session could not be ended ({t}): end it in the browser.", .{err});
+        if (stored) |old| try store.saveSession(old) else try store.clear();
+        return error.Said;
+    }
+    if (stored != null) return;
+    // The name is a nicety: without it the others see the name of the program.
+    var request: matrix_client.api.Request = .{
+        .method = .put,
+        .target = try client.gpa.print("/_matrix/client/v3/devices/{s}", .{s.device_id}),
+    };
+    defer request.deinit(client.gpa);
+    request.body = try std.json.Stringify.valueAlloc(client.gpa, .{ .display_name = name }, .{});
+    _ = client.call(arena, &request, &refusal) catch |err| switch (err) {
+        error.Canceled, error.OutOfMemory => return err,
+        else => {},
+    };
+}
+
+fn showPrompt(ctx: ?*anyopaque, p: matrix_client.oauth.Prompt) error{Declined}!void {
+    const screen: *term.Screen = @ptrCast(@alignCast(ctx.?));
+    const uri: Clean = .{ .text = p.verification_uri_complete orelse p.verification_uri };
+    const code: Clean = .{ .text = p.user_code };
+    (if (p.verification_uri_complete != null)
+        screen.print("* To log in, open this address in a browser, here or on another machine. It shows the code {f}; Ctrl-C gives up.\n    {f}", .{ code, uri })
+    else
+        screen.print("* To log in, open this address in a browser, here or on another machine, and type the code {f}; Ctrl-C gives up.\n    {f}", .{ code, uri })) catch return error.Declined;
+}
+
+fn notIn(screen: *term.Screen, err: anyerror, refusal: *const matrix_client.Refusal) !void {
+    if (err == error.Canceled or err == error.OutOfMemory) return err;
+    if (err != error.Refused)
+        try screen.print("* The login failed: {t}", .{err})
+    else if (refusal.is("access_denied"))
+        try screen.print("* The login was refused in the browser.", .{})
+    else if (refusal.is("expired_token"))
+        try screen.print("* Nobody answered in the browser in time. Start again to log in.", .{})
+    else
+        try screen.print("* {f} ({f})", .{ Clean{ .text = refusal.message }, Clean{ .text = refusal.errcode } });
     return error.Said;
 }
 
@@ -466,7 +577,7 @@ fn loop(app: *App, happenings: *Happenings, saver: *TokenSaver) !void {
             continue;
         }
         if (end_of_input) return;
-        if (app.screen.line.items.len == 0) try app.askForPassword();
+        if (app.screen.line.items.len == 0) try app.askForApproval();
         try app.screen.draw();
         busy_since.store(0, .release);
         const happening = try happenings.getOne(app.io);
@@ -519,10 +630,10 @@ test {
 }
 
 test "arguments" {
-    const o = (try parseArgs(&.{ "matrix-chat", "--dir", "d", "--strict", "--user", "@a:b" })).?;
+    const o = (try parseArgs(&.{ "matrix-chat", "--dir", "d", "--strict", "--password", "--user", "@a:b" })).?;
     try std.testing.expectEqualStrings("d", o.dir.?);
     try std.testing.expectEqualStrings("@a:b", o.user.?);
-    try std.testing.expect(o.strict);
+    try std.testing.expect(o.strict and o.password);
     try std.testing.expectEqual(null, try parseArgs(&.{ "matrix-chat", "--help" }));
     try std.testing.expectError(error.Usage, parseArgs(&.{ "matrix-chat", "--dir" }));
     try std.testing.expectError(error.Usage, parseArgs(&.{ "matrix-chat", "--nonsense", "x" }));

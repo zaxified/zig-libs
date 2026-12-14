@@ -21,6 +21,9 @@ pub const Session = struct {
     /// Empty after the server asked for a new login on the same device.
     access_token: []const u8,
     refresh_token: ?[]const u8 = null,
+    /// Who this program is at the server's OAuth 2.0 login; null after a login
+    /// with the password.
+    client_id: ?[]const u8 = null,
 };
 
 pub const Store = struct {
