@@ -803,7 +803,13 @@ provider is called concurrently too. For zstd, zig-libs `zstd.StreamWriter`
   (0 = unlimited, the default) caps an origin's connections -- dialing, in
   use and idle -- like Go's `MaxConnsPerHost`: a request at the cap takes
   the next connection released to the pool or dials when one closes,
-  waiting at most `total_timeout_ms` (`error.Timeout`).
+  waiting at most `total_timeout_ms` (`error.Timeout`). A server that sends
+  more than the response it owed loses the connection when the extra bytes
+  came with the response; ones that come later are not noticed (SPEC, Backlog).
+- **Credentials in memory:** `Options.wipe_buffers = true` zeroes every block
+  the client frees and what a finished exchange left in a connection that
+  stays open (tokens, cookies, login bodies, TLS keys). Off by default; your
+  own buffers, including what `readAllAlloc` returned, stay yours to wipe.
 - **Outbound proxy:** `Options.proxy` (default: none). `http://` requests
   go to the `http` proxy with an absolute-form target; `https://` requests
   open a `CONNECT` tunnel through the `https` proxy and run TLS to the origin

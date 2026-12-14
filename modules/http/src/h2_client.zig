@@ -84,6 +84,7 @@ const http = @import("root.zig");
 const h1 = @import("h1.zig");
 const h2 = @import("h2.zig");
 const hpack = @import("hpack.zig");
+const zeroize = @import("zeroize.zig").zeroize;
 const Allocator = std.mem.Allocator;
 const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
@@ -455,6 +456,16 @@ pub const Session = struct {
         s.wire.deinit(s.gpa);
         s.conn.deinit();
         s.* = undefined;
+    }
+
+    /// Zero what finished exchanges left in the session's buffers (frames
+    /// sent and received, header blocks with their credentials), for a session
+    /// that stays open. Streams still running lose nothing. The transport's own
+    /// buffers are the caller's. On a shared session hold the `Sync`'s mutex,
+    /// as for every call; a read running meanwhile is no obstacle here.
+    pub fn wipeUsed(s: *Session) void {
+        zeroize(s.wire.unusedCapacitySlice());
+        s.conn.wipeUsed();
     }
 
     /// Graceful close: GOAWAY(NO_ERROR), best effort. Call before `deinit`

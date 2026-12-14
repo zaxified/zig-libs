@@ -85,6 +85,43 @@ pub fn toOwnedSliceWiped(gpa: std.mem.Allocator, list: *std.ArrayList(u8)) std.m
     return out;
 }
 
+/// `child.*` behind a wipe: every block is zeroed before `child` gets it back.
+/// Growing or shrinking in place is refused, so a buffer that grows goes
+/// through alloc + copy + free and the old block is wiped too. The returned
+/// allocator points at `child`, which must not move while a block lives.
+///
+/// The `wipealloc` module's adapter, with this module's vector stores: that
+/// one writes a byte at a time, ~20 us for one TLS connection's buffers.
+pub fn wipingAllocator(child: *const std.mem.Allocator) std.mem.Allocator {
+    return .{ .ptr = @constCast(child), .vtable = &wiping_vtable };
+}
+
+const wiping_vtable: std.mem.Allocator.VTable = .{
+    .alloc = wipingAlloc,
+    .resize = wipingResize,
+    .remap = wipingRemap,
+    .free = wipingFree,
+};
+
+fn wipingAlloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+    const child: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
+    return child.rawAlloc(len, alignment, ra);
+}
+
+fn wipingResize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+    return false;
+}
+
+fn wipingRemap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+    return null;
+}
+
+fn wipingFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+    const child: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
+    zeroize(memory);
+    child.rawFree(memory, alignment, ra);
+}
+
 /// Zero every byte of `buf` in place. Handles `buf.len == 0`, lengths
 /// below 32, and any starting alignment -- `buf.ptr` need not be aligned
 /// to anything in particular.
@@ -272,4 +309,17 @@ test "toOwnedSliceWiped: an empty result still zeroes the block it gives back" {
         try testing.expectEqual(@as(usize, 0), owned.len);
         try testing.expectEqual(@as(usize, 0), w.dirty_frees);
     }
+}
+
+test "wipingAllocator: every block is zero when the child gets it, growth included" {
+    const testkit = @import("testkit");
+    var spy: testkit.WipeSpy = .{ .child = testing.allocator, .can_resize = true };
+    var child = spy.allocator();
+    const a = wipingAllocator(&child);
+    var list: std.ArrayList(u8) = .empty;
+    for (0..1000) |i| try list.append(a, @truncate(i | 1));
+    for (list.items, 0..) |b, i| try testing.expectEqual(@as(u8, @truncate(i | 1)), b);
+    try testing.expect(spy.zero_frees > 0); // each growth was a move, though the child could resize
+    list.deinit(a);
+    try testing.expectEqual(@as(usize, 0), spy.dirty_frees);
 }

@@ -105,6 +105,8 @@ const h1 = @import("h1.zig");
 const h2_client = @import("h2_client.zig");
 const hpack = @import("hpack.zig");
 const bufpool = @import("bufpool.zig");
+const wiping = @import("zeroize.zig");
+const zeroize = wiping.zeroize;
 const gzip = @import("gzip.zig");
 const crc32 = @import("crc32");
 const net = std.Io.net;
@@ -300,6 +302,33 @@ pub const Options = struct {
     /// fresh h2c dial does. Shared across threads (the pool is internally
     /// synchronized); the allocator behind it must be thread-safe.
     buffer_pool: ?*BufferPool = null,
+    /// Wipe what an exchange leaves in memory: credentials this client sent
+    /// (`Authorization`, `Cookie`, a login body) and what came back (a token,
+    /// `Set-Cookie`). Off by default, as in Go and reqwest, which have no such
+    /// switch. On:
+    ///
+    ///   * every block this client frees is zeroed first: the buffers of a
+    ///     closed connection, its TLS keys, the gzip decoder, redirect URLs,
+    ///     an h2 session's bodies and header blocks (what `H2Session.
+    ///     awaitResponse` returned is the caller's, as below);
+    ///   * a connection that goes back to the idle pool keeps no byte of the
+    ///     finished exchange in its buffers (h1 and h2, plain and TLS). An h2
+    ///     connection shared by several exchanges is wiped when one ends and
+    ///     no other is reading from it, so at the latest with the last one;
+    ///   * a slab goes back to `buffer_pool` zeroed.
+    ///
+    /// Not covered: memory of the caller (the header values and body it
+    /// passed, what `readAllAlloc` returned -- and, while that buffer grew,
+    /// what the caller's allocator freed), the stack, the kernel's socket
+    /// buffers, what is kept on purpose (`cookie_jar`, the TLS session tickets),
+    /// and an open h2 connection's HPACK tables, which are protocol
+    /// state: ours never indexes `Authorization`, the server decides about
+    /// its own fields. `connectH2Over` has no `Client`: give it a wiping
+    /// allocator. Set before the first request and do not change it.
+    ///
+    /// Cost: one pass of zeroing over the connection's buffers per exchange,
+    /// with the default sizes about 90 KB for `https` and 40 KB for `http`.
+    wipe_buffers: bool = false,
     /// Outbound proxy, Go's `ProxyFromEnvironment` rules (`client_proxy.zig`):
     /// `http://` requests go to the `http` proxy in absolute form
     /// (`GET http://host/path`), `https://` requests open a `CONNECT` tunnel
@@ -659,6 +688,13 @@ pub fn init(io: std.Io, gpa: std.mem.Allocator, options: Options) Client {
     };
 }
 
+/// The allocator of everything this client holds for an exchange: `gpa`, or
+/// `gpa` behind a wipe on every free (`Options.wipe_buffers`). It points into
+/// `c`, which a connection does anyway (`Conn.client`).
+fn mem(c: *Client) std.mem.Allocator {
+    return if (c.options.wipe_buffers) wiping.wipingAllocator(&c.gpa) else c.gpa;
+}
+
 pub fn deinit(c: *Client) void {
     c.pool.deinit();
     c.ca_bundle.deinit(c.gpa);
@@ -722,7 +758,7 @@ pub const SyntheticOptions = struct {
 /// `Transfer-Encoding`, no body for 204/304. For a `RoundTripper`, or an
 /// interceptor that answers by itself. `deinit` it like any other.
 pub fn synthetic(c: *Client, o: SyntheticOptions) Error!Response {
-    const gpa = c.gpa;
+    const gpa = c.mem();
     const reason = if (o.reason.len != 0) o.reason else Server.reasonPhrase(o.status);
     var has_len = false;
     for (o.headers) |h| {
@@ -778,7 +814,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
     var current_method = method;
     var current_body = options.body;
     var url_owned: ?[]u8 = null;
-    defer if (url_owned) |s| c.gpa.free(s);
+    defer if (url_owned) |s| c.mem().free(s);
     var redirects: u8 = 0;
     while (true) {
         var res = try rt.round_trip(rt.ctx, c, .{
@@ -799,8 +835,8 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
         if (redirects >= c.options.max_redirects) return error.TooManyRedirects;
         redirects += 1;
         const cap = "https://".len + url.host.len + ":65535[]".len + url.path.len + location.len + http.max_merged_path;
-        const buf = try c.gpa.alloc(u8, cap);
-        errdefer c.gpa.free(buf);
+        const buf = try c.mem().alloc(u8, cap);
+        errdefer c.mem().free(buf);
         const resolved = try http.resolveLocation(url, location, buf);
         const next_url = http.Url.parse(resolved) catch return error.BadRedirect;
         if (plain and next_url.scheme != .http) return error.UnsupportedScheme;
@@ -809,7 +845,7 @@ fn requestViaRoundTripper(c: *Client, rt: RoundTripper, method: http.Method, url
             if (!f.allow(f.ctx, url, next_url)) return error.RedirectRefused;
         }
         res.deinit();
-        if (url_owned) |s| c.gpa.free(s);
+        if (url_owned) |s| c.mem().free(s);
         url_owned = buf;
         url = next_url;
         if (status != 307 and status != 308) current_body = null;
@@ -959,7 +995,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
     var current_method = method;
     var current_body = options.body;
     var url_owned: ?[]u8 = null;
-    defer if (url_owned) |s| c.gpa.free(s);
+    defer if (url_owned) |s| c.mem().free(s);
     const h1_only = needsHttp1(options.headers);
 
     var redirects: u8 = 0;
@@ -1034,8 +1070,8 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
 
             const cap = "https://".len + url.host.len + ":65535[]".len +
                 url.path.len + location.len + http.max_merged_path;
-            const buf = try c.gpa.alloc(u8, cap);
-            errdefer c.gpa.free(buf);
+            const buf = try c.mem().alloc(u8, cap);
+            errdefer c.mem().free(buf);
             const resolved = try http.resolveLocation(url, location, buf);
             // Parsed BEFORE `conn.destroy()` below (same "check-before-destroy"
             // ordering as `requestInnerPlain`'s redirect branch — see its
@@ -1058,7 +1094,7 @@ fn requestInner(c: *Client, method: http.Method, url_text: []const u8, options: 
             // reset and the connection pooled for the next hop.
             if (conn.h2 != null) c.retire(conn) else conn.destroy();
             owned = false;
-            if (url_owned) |s| c.gpa.free(s);
+            if (url_owned) |s| c.mem().free(s);
             url_owned = buf;
             url = next_url;
             if (head.status != 307 and head.status != 308) current_body = null;
@@ -1119,7 +1155,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
     var current_method = method;
     var current_body = options.body;
     var url_owned: ?[]u8 = null;
-    defer if (url_owned) |s| c.gpa.free(s);
+    defer if (url_owned) |s| c.mem().free(s);
 
     var redirects: u8 = 0;
     while (true) {
@@ -1165,8 +1201,8 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
 
             const cap = "https://".len + url.host.len + ":65535[]".len +
                 url.path.len + location.len + http.max_merged_path;
-            const buf = try c.gpa.alloc(u8, cap);
-            errdefer c.gpa.free(buf);
+            const buf = try c.mem().alloc(u8, cap);
+            errdefer c.mem().free(buf);
             const resolved = try http.resolveLocation(url, location, buf);
             const next_url = http.Url.parse(resolved) catch return error.BadRedirect;
             // A redirect can point anywhere, including `https://`; this
@@ -1181,7 +1217,7 @@ fn requestInnerPlain(c: *Client, method: http.Method, url_text: []const u8, opti
 
             conn.destroy();
             owned = false;
-            if (url_owned) |s| c.gpa.free(s);
+            if (url_owned) |s| c.mem().free(s);
             url_owned = buf;
             url = next_url;
             if (head.status != 307 and head.status != 308) current_body = null;
@@ -1344,7 +1380,7 @@ pub const Response = struct {
     pub fn deinit(res: *Response) void {
         const conn = res.conn;
         const c = conn.client;
-        if (res.gunzip) |g| c.gpa.destroy(g);
+        if (res.gunzip) |g| c.mem().destroy(g);
         c.retire(conn);
         res.* = undefined;
     }
@@ -1365,10 +1401,11 @@ fn retire(c: *Client, conn: *Conn) void {
     const reusable = if (conn.h2 != null)
         true
     else
-        conn.keep_alive_eligible and isBodyDrained(conn);
+        conn.keep_alive_eligible and isBodyDrained(conn) and !hasUnsolicited(conn);
     // A pooled connection reads its next head untimed again.
     if (conn.h2 == null) conn.disarmBodyTimeout();
     if (c.options.pool.enabled and reusable) {
+        if (c.options.wipe_buffers and conn.h2 == null) conn.wipeUsed();
         c.pool.release(conn, c.nowMs());
     } else {
         conn.destroy();
@@ -1463,7 +1500,7 @@ fn makeResponse(c: *Client, conn: *Conn, method: http.Method, head: h1.ResponseH
     if (asked_gzip and has_body) if (head.header("content-encoding")) |ce| {
         if (std.ascii.eqlIgnoreCase(ce, "gzip")) {
             const d = c.options.decompress.?;
-            const g = try c.gpa.create(Gunzip);
+            const g = try c.mem().create(Gunzip);
             d.start(g, res.rawReader(), d.max_bytes);
             res.gunzip = g;
             res.uncompressed = true;
@@ -1661,7 +1698,7 @@ pub const Upload = struct {
 
     fn finishInner(u: *Upload) Error!Response {
         const c = u.conn.client;
-        defer if (u.jar_url) |t| c.gpa.free(t);
+        defer if (u.jar_url) |t| c.mem().free(t);
         errdefer u.conn.destroy();
         const head = if (u.conn.h2 != null) try c.options.http2.?.vt.finish_upload(u.conn) else h: {
             if (u.chunked) |*cw| cw.finish() catch return u.conn.writeFailure();
@@ -1674,7 +1711,7 @@ pub const Upload = struct {
 
     /// Drop the request without reading a response.
     pub fn abort(u: *Upload) void {
-        if (u.jar_url) |t| u.conn.client.gpa.free(t);
+        if (u.jar_url) |t| u.conn.client.mem().free(t);
         u.conn.destroy();
         u.* = undefined;
     }
@@ -1737,7 +1774,7 @@ pub fn requestStreaming(c: *Client, method: http.Method, url_text: []const u8, o
         .ask_gzip = ask_gzip,
         .read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
         .chunked = if (content_length == null and conn.h2 == null) (h1.ChunkedWriter.init(conn.plainWriter(), conn.body_buf) catch return conn.writeFailure()) else null,
-        .jar_url = if (c.options.cookie_jar != null) try c.gpa.dupe(u8, url_text) else null,
+        .jar_url = if (c.options.cookie_jar != null) try c.mem().dupe(u8, url_text) else null,
     };
 }
 
@@ -1790,7 +1827,7 @@ pub fn requestStreamingPlain(c: *Client, method: http.Method, url_text: []const 
         .ask_gzip = ask_gzip,
         .read_timeout_ms = options.body_read_timeout_ms orelse c.options.body_read_timeout_ms,
         .chunked = if (content_length == null) (h1.ChunkedWriter.init(conn.plainWriter(), conn.body_buf) catch return conn.writeFailure()) else null,
-        .jar_url = if (c.options.cookie_jar != null) try c.gpa.dupe(u8, url_text) else null,
+        .jar_url = if (c.options.cookie_jar != null) try c.mem().dupe(u8, url_text) else null,
     };
 }
 
@@ -2013,7 +2050,11 @@ pub const H2Session = struct {
         const gpa = hs.gpa;
         if (hs.owned) |*o| {
             o.stream.close(o.client.io);
-            if (o.buffer_pool) |bp| bp.release(o.slab) else gpa.free(o.slab);
+            if (o.buffer_pool) |bp| {
+                // The slab lives on in the pool, for another connection.
+                if (o.client.options.wipe_buffers) zeroize(o.slab);
+                bp.release(o.slab);
+            } else gpa.free(o.slab);
         }
         gpa.free(hs.authority);
         gpa.destroy(hs);
@@ -2064,18 +2105,18 @@ pub fn connectH2c(c: *Client, host: []const u8, port: u16, options: h2_client.Op
     var h2_options = options;
     if (h2_options.user_agent == null) h2_options.user_agent = c.options.user_agent;
 
-    const hs = try c.gpa.create(H2Session);
-    errdefer c.gpa.destroy(hs);
-    const slab = if (c.options.buffer_pool) |bp| try bp.acquire() else try c.gpa.alloc(u8, slab_len);
-    errdefer if (c.options.buffer_pool) |bp| bp.release(slab) else c.gpa.free(slab);
-    const authority = try c.gpa.dupe(u8, auth_w.buffered());
-    errdefer c.gpa.free(authority);
+    const hs = try c.mem().create(H2Session);
+    errdefer c.mem().destroy(hs);
+    const slab = if (c.options.buffer_pool) |bp| try bp.acquire() else try c.mem().alloc(u8, slab_len);
+    errdefer if (c.options.buffer_pool) |bp| bp.release(slab) else c.mem().free(slab);
+    const authority = try c.mem().dupe(u8, auth_w.buffered());
+    errdefer c.mem().free(authority);
 
     const stream = try c.connectStream(url);
     errdefer stream.close(c.io);
 
     hs.* = .{
-        .gpa = c.gpa,
+        .gpa = c.mem(),
         .owned = .{
             .client = c,
             .stream = stream,
@@ -2092,7 +2133,7 @@ pub fn connectH2c(c: *Client, host: []const u8, port: u16, options: h2_client.Op
     const o = &hs.owned.?;
     o.sr = stream.reader(c.io, slab[0..c.options.read_buffer_size]);
     o.sw = stream.writer(c.io, slab[c.options.read_buffer_size..]);
-    hs.session = h2_client.Session.init(c.gpa, &o.sr.interface, &o.sw.interface, h2_options) catch |err|
+    hs.session = h2_client.Session.init(c.mem(), &o.sr.interface, &o.sw.interface, h2_options) catch |err|
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.WriteFailed,
@@ -2374,6 +2415,31 @@ const Conn = struct {
         return result.data_len;
     }
 
+    /// `Options.wipe_buffers` for a connection that lives on: zero what the
+    /// finished exchange left in its buffers. Bytes read ahead and not yet
+    /// consumed stay (a TLS record cut in the middle, a session ticket), and
+    /// so do bytes not yet sent. No exchange may be using the connection; on
+    /// h2 that means under the session lock with no read running.
+    fn wipeUsed(conn: *Conn) void {
+        wipeReader(&conn.sr.interface);
+        wipeWriter(&conn.sw.interface);
+        if (conn.tls_client) |*t| {
+            wipeReader(&t.reader);
+            wipeWriter(&t.writer);
+        }
+        zeroize(conn.head_buf);
+        zeroize(conn.body_buf);
+    }
+
+    fn wipeReader(r: *std.Io.Reader) void {
+        zeroize(r.buffer[0..r.seek]);
+        zeroize(r.buffer[r.end..]);
+    }
+
+    fn wipeWriter(w: *std.Io.Writer) void {
+        zeroize(w.buffer[w.end..]);
+    }
+
     fn writeFailure(conn: *Conn) Error {
         if (conn.parent) |p| return p.writeFailure();
         if (conn.sw.err) |err| if (err == error.Canceled) return error.Canceled;
@@ -2381,7 +2447,7 @@ const Conn = struct {
     }
 
     fn destroy(conn: *Conn) void {
-        const gpa = conn.client.gpa;
+        const gpa = conn.client.mem();
         if (conn.synthetic) {
             gpa.free(conn.slab);
             gpa.destroy(conn);
@@ -2404,7 +2470,7 @@ const Conn = struct {
 
     /// Close the socket and free the connection (no h2 session left).
     fn destroyNow(conn: *Conn) void {
-        const gpa = conn.client.gpa;
+        const gpa = conn.client.mem();
         conn.stream.close(conn.client.io);
         // After the close: a waiter woken here dials at once, and the cap
         // is on sockets the peer sees, not on our bookkeeping.
@@ -2449,6 +2515,8 @@ const H2Stream = struct {
     shared: *H2Conn,
     /// The stream of the exchange in progress, until `release`.
     sid: ?u31 = null,
+    /// `Options.wipe_buffers` was done for this exchange.
+    wiped: bool = false,
     /// The response body was read to END_STREAM.
     done: bool = false,
     /// Why the stream's last read or write failed (`Response.readFailure`).
@@ -2495,7 +2563,7 @@ const h2glue = struct {
 
     /// ALPN chose h2 on a fresh `conn`: send the connection preface.
     fn start(conn: *Conn) Error!void {
-        const gpa = conn.client.gpa;
+        const gpa = conn.client.mem();
         const h = try gpa.create(H2Conn);
         errdefer gpa.destroy(h);
         h.* = .{
@@ -2569,7 +2637,7 @@ const h2glue = struct {
         const h = phys.h2.?;
         if (!takesStream(h)) return null;
         const o = &c.options;
-        const gpa = c.gpa;
+        const gpa = c.mem();
         const conn = try gpa.create(Conn);
         errdefer gpa.destroy(conn);
         const slab = try gpa.alloc(u8, o.max_head_bytes + body_scratch_len);
@@ -2613,7 +2681,7 @@ const h2glue = struct {
         const h = conn.h2.?;
         if (!unref(h)) return false;
         h.session.deinit();
-        conn.client.gpa.destroy(h);
+        conn.client.mem().destroy(h);
         conn.h2 = null;
         return true;
     }
@@ -2624,13 +2692,13 @@ const h2glue = struct {
     fn destroyStream(conn: *Conn) bool {
         const st = conn.h2_stream.?;
         const h = st.shared;
-        if (st.sid != null) _ = release(conn);
-        conn.client.gpa.destroy(st);
+        if (st.sid != null or (conn.client.options.wipe_buffers and !st.wiped)) _ = release(conn);
+        conn.client.mem().destroy(st);
         conn.h2_stream = null;
         _ = h.streams.fetchSub(1, .monotonic);
         if (!unref(h)) return false;
         h.session.deinit();
-        conn.client.gpa.destroy(h);
+        conn.client.mem().destroy(h);
         conn.parent.?.h2 = null;
         return true;
     }
@@ -2658,6 +2726,7 @@ const h2glue = struct {
     /// A new exchange: forget the last one's outcome.
     fn begin(st: *H2Stream) void {
         st.done = false;
+        st.wiped = false;
         st.failure = null;
         st.upload.end = 0;
     }
@@ -2748,6 +2817,14 @@ const h2glue = struct {
             const finished = s.ended(sid) and s.unreadLen(sid) == 0 and s.sendEnded(sid);
             if (finished) s.release(sid) else s.cancel(sid, .cancel);
             st.sid = null;
+        }
+        // Also without a stream: the header block of a request that failed was
+        // encoded. While another exchange reads the socket its buffers are in
+        // use: that one wipes when it ends.
+        if (conn.client.options.wipe_buffers and !st.wiped) {
+            s.wipeUsed();
+            if (!h.sync.reading) h.conn.wipeUsed();
+            st.wiped = true;
         }
         return s.broken == null and s.goaway == null;
     }
@@ -2908,7 +2985,7 @@ const h2glue = struct {
 
         fn init(conn: *Conn, method: http.Method, method_token: []const u8, url: http.Url, headers: []const http.Header, plan: BodyPlan, strip_sensitive: bool, ask_gzip: bool) Error!Rendered {
             const c = conn.client;
-            var r: Rendered = .{ .arena = .init(c.gpa), .target = "", .authority = "", .fields = &.{} };
+            var r: Rendered = .{ .arena = .init(c.mem()), .target = "", .authority = "", .fields = &.{} };
             errdefer r.arena.deinit();
             const arena = r.arena.allocator();
             var aw: std.Io.Writer.Allocating = .init(arena);
@@ -3491,10 +3568,10 @@ fn dialPlain(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
 
     const total = o.read_buffer_size + o.write_buffer_size + o.max_head_bytes + body_scratch_len;
 
-    const conn = try c.gpa.create(Conn);
-    errdefer c.gpa.destroy(conn);
-    const slab = try c.gpa.alloc(u8, total);
-    errdefer c.gpa.free(slab);
+    const conn = try c.mem().create(Conn);
+    errdefer c.mem().destroy(conn);
+    const slab = try c.mem().alloc(u8, total);
+    errdefer c.mem().free(slab);
 
     var off: usize = 0;
     const sock_r = slab[off..][0..o.read_buffer_size];
@@ -3604,10 +3681,10 @@ fn dialTls(c: *Client, url: http.Url, h1_only: bool) Error!*Conn {
     const tls_w_len = o.write_buffer_size;
     const total = sock_r_len + sock_w_len + tls_r_len + tls_w_len + o.max_head_bytes + body_scratch_len;
 
-    const conn = try c.gpa.create(Conn);
-    errdefer c.gpa.destroy(conn);
-    const slab = try c.gpa.alloc(u8, total);
-    errdefer c.gpa.free(slab);
+    const conn = try c.mem().create(Conn);
+    errdefer c.mem().destroy(conn);
+    const slab = try c.mem().alloc(u8, total);
+    errdefer c.mem().free(slab);
 
     var off: usize = 0;
     const sock_r = slab[off..][0..sock_r_len];
@@ -4101,9 +4178,50 @@ fn isBodyDrained(conn: *const Conn) bool {
     };
 }
 
+/// Whether the server already sent more than the response it owed. Nobody
+/// asked for those bytes, and pooled they would be read as the answer to the
+/// NEXT request on the connection (a desynchronised or hostile server hands one
+/// caller's response to another), so the connection is closed, as Go
+/// ("Unsolicited response received on idle HTTP channel") and hyper do.
+///
+/// Only what has been read from the socket is seen, without waiting for more:
+/// bytes that arrive later are met by the next request.
+fn hasUnsolicited(conn: *Conn) bool {
+    if (conn.plainReader().bufferedLen() != 0) return true;
+    const t = if (conn.tls_client) |*t| t else return false;
+    // The TLS client decrypts one record per read, so a second response waits
+    // as ciphertext. So may a session ticket: decrypting tells them apart, and
+    // a record that is here whole takes no read from the socket.
+    while (conn.sr.interface.bufferedLen() != 0) {
+        const raw = conn.sr.interface.buffered();
+        const record_header_len = 5; // type, version, length
+        if (raw.len < record_header_len) return true;
+        if (raw.len - record_header_len < std.mem.readInt(u16, raw[3..5], .big)) return true;
+        // An alert or a record that does not open: nothing to keep either.
+        t.reader.fillMore() catch return true;
+        if (t.eof() or t.reader.bufferedLen() != 0) return true;
+    }
+    return false;
+}
+
 // ── tests (offline) ─────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+test "wipe_buffers: wipeReader and wipeWriter zero the used parts and keep what is still to be read or sent" {
+    var rb = "usedUNREADtail".*;
+    var r: std.Io.Reader = .fixed(&rb);
+    r.seek = 4;
+    r.end = 10;
+    Conn.wipeReader(&r);
+    try testing.expectEqualStrings("\x00\x00\x00\x00UNREAD\x00\x00\x00\x00", &rb);
+    try testing.expectEqualStrings("UNREAD", r.buffered());
+    var wb = "UNSENTold".*;
+    var w: std.Io.Writer = .fixed(&wb);
+    w.end = 6;
+    Conn.wipeWriter(&w);
+    try testing.expectEqualStrings("UNSENT\x00\x00\x00", &wb);
+}
 
 test "writeRequestHead: defaults" {
     var buf: [512]u8 = undefined;

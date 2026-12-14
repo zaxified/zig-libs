@@ -540,3 +540,166 @@ test "mutation 2026-11-28: tls_listener.Session.create: every session has its ow
     try testing.expect(s1.out_buf.len >= tlsserver.server.full_record_output_len);
     try testing.expect(s1.out_buf.len != 70_000);
 }
+
+// ── unsolicited responses on a pooled connection (2026-12-14) ───────────────
+
+const EagerOrigin = struct {
+    io: std.Io,
+    server: net.Server,
+
+    /// The first connection answers its one request twice in one write; the
+    /// second connection answers properly.
+    fn run(o: *EagerOrigin) void {
+        for ([_][]const u8{
+            "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst" ++
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nforsomeone",
+            "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhonest",
+        }) |reply| {
+            const s = o.server.accept(o.io) catch return;
+            defer s.close(o.io);
+            var rb: [2048]u8 = undefined;
+            var wb: [2048]u8 = undefined;
+            var r = s.reader(o.io, &rb);
+            var w = s.writer(o.io, &wb);
+            while (true) {
+                const line = r.interface.takeDelimiterInclusive('\n') catch return;
+                if (std.mem.eql(u8, line, "\r\n")) break;
+            }
+            w.interface.writeAll(reply) catch return;
+            w.interface.flush() catch return;
+            _ = r.interface.discardRemaining() catch {}; // until the client closes
+        }
+    }
+};
+
+test "a second response nobody asked for is not given to the next request: the connection is closed, not pooled" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const l = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    var origin: EagerOrigin = .{ .io = io, .server = l };
+    defer origin.server.socket.close(io);
+    const t = try std.Thread.spawn(.{}, EagerOrigin.run, .{&origin});
+    defer t.join();
+
+    var client = Client.init(io, gpa, .{ .connect_timeout_ms = 3000, .total_timeout_ms = 6000 });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{l.socket.address.getPort()});
+    const first = try client.getAlloc(gpa, url, 64);
+    defer gpa.free(first);
+    try testing.expectEqualStrings("first", first);
+    try testing.expectEqual(@as(usize, 0), client.poolIdleCount());
+    const second = try client.getAlloc(gpa, url, 64);
+    defer gpa.free(second);
+    try testing.expectEqualStrings("honest", second);
+    try testing.expectEqual(@as(usize, 2), client.dialCount());
+}
+
+/// Speaks TLS with two connections in turn. The first answers its request and
+/// sends `extra` behind the answer, in the same write; the next one is asked only
+/// if the client closed the first.
+const EagerTlsOrigin = struct {
+    io: std.Io,
+    server: net.Server,
+    ck: tlsserver.CertifiedKey,
+    extra: Extra,
+
+    const Extra = enum {
+        /// Another response, in a record of its own.
+        response,
+        /// The same, with the end of the record missing.
+        cut_response,
+        /// Nothing the HTTP layer would see.
+        key_update,
+    };
+
+    fn run(o: *EagerTlsOrigin) void {
+        for (0..2) |i| o.serve(i) catch {};
+    }
+
+    fn serve(o: *EagerTlsOrigin, index: usize) !void {
+        const gpa = testing.allocator;
+        var prng = std.Random.DefaultPrng.init(0x303);
+        const cfg: tlsserver.Config = .{ .certificate = .{ .fixed = &o.ck }, .random = prng.random() };
+        const s = try o.server.accept(o.io);
+        defer s.close(o.io);
+        const in_buf = try gpa.alloc(u8, tlsserver.record.max_record_len);
+        defer gpa.free(in_buf);
+        const out_buf = try gpa.alloc(u8, tlsserver.server.minOutputLen(&cfg, &o.ck));
+        defer gpa.free(out_buf);
+        const joiner = try gpa.alloc(u8, tlsserver.inbound.Joiner.bufferLen(tlsserver.inbound.default_max_message));
+        defer gpa.free(joiner);
+        var sr = s.reader(o.io, in_buf);
+        var sw = s.writer(o.io, out_buf);
+        var conn = tlsserver.Connection.init(&cfg, &sr.interface, &sw.interface, joiner);
+        defer conn.deinit();
+        try conn.handshake();
+        if (try conn.read() == null) return;
+        const first = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst";
+        const second = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhonest";
+        const forged = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nforged";
+        if (index == 1) return conn.writeAll(second);
+        _ = try conn.server.write(first);
+        switch (o.extra) {
+            .response, .cut_response => _ = try conn.server.write(forged),
+            .key_update => try conn.server.keyUpdate(.update_not_requested),
+        }
+        const out = conn.server.pendingOutput();
+        var raw = s.writer(o.io, &.{});
+        try raw.interface.writeAll(out[0 .. out.len - @as(usize, if (o.extra == .cut_response) 4 else 0)]);
+        conn.server.discardOutput(out.len);
+        if (o.extra == .key_update) {
+            if (try conn.read() == null) return; // the second request came here
+            return conn.writeAll(second);
+        }
+        _ = conn.read() catch {}; // until the client closes
+    }
+};
+
+fn eagerTls(extra: EagerTlsOrigin.Extra, dials: usize) !void {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const kv = comptime tlsserver.testKeyVector("p256-pkcs8");
+    var pair: tlsserver.keys.CertKeyPair = undefined;
+    try tlsserver.keys.CertKeyPair.fromPem(&pair, gpa, kv.cert_pem, kv.key_pem);
+    defer pair.deinit(gpa);
+    const addr: net.IpAddress = .{ .ip4 = .loopback(0) };
+    const l = addr.listen(io, .{ .reuse_address = true }) catch |err| return testkit.loopbackSkip("loopback listen failed ({t})", .{err});
+    var origin: EagerTlsOrigin = .{ .io = io, .server = l, .ck = pair.certifiedKey(), .extra = extra };
+    defer origin.server.socket.close(io);
+    const t = try std.Thread.spawn(.{}, EagerTlsOrigin.run, .{&origin});
+    defer t.join();
+    const port = l.socket.address.getPort();
+    // An origin that waits for a second connection nobody makes is released.
+    defer if ((net.IpAddress{ .ip4 = .loopback(port) }).connect(io, .{ .mode = .stream })) |s| s.close(io) else |_| {};
+
+    var client = Client.init(io, gpa, .{ .tls = .{ .verify = .insecure_no_verify }, .connect_timeout_ms = 3000, .total_timeout_ms = 6000 });
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{port});
+    const first = try client.getAlloc(gpa, url, 64);
+    defer gpa.free(first);
+    try testing.expectEqualStrings("first", first);
+    try testing.expectEqual(2 - dials, client.poolIdleCount());
+    const second = try client.getAlloc(gpa, url, 64);
+    defer gpa.free(second);
+    try testing.expectEqualStrings("honest", second);
+    try testing.expectEqual(dials, client.dialCount());
+}
+
+test "over TLS a second response in a record of its own is not given to the next request either" {
+    try eagerTls(.response, 2);
+}
+
+test "over TLS a record cut in the middle behind the response closes the connection" {
+    try eagerTls(.cut_response, 2);
+}
+
+test "over TLS a KeyUpdate behind the response does not cost the connection" {
+    try eagerTls(.key_update, 1);
+}

@@ -70,6 +70,8 @@ pub const Session = struct {
 };
 
 pub const Options = struct {
+    /// `wipe_buffers` is always on, whatever is set here: every request carries
+    /// the access token, and the login's the password.
     http: http.Client.Options = .{},
     /// Accept an `http://` homeserver. The access token and passwords then
     /// cross the network in clear: for a server on this machine.
@@ -181,12 +183,14 @@ pub const Client = struct {
         // Only against a repeated transaction ID after a restart, no secret.
         var prefix: u64 = undefined;
         io.random(std.mem.asBytes(&prefix));
+        var http_options = o.http;
+        http_options.wipe_buffers = true;
         return .{
             .io = io,
             .gpa = gpa,
             .options = o,
             .base_url = try gpa.dupe(u8, std.mem.trimEnd(u8, base_url, "/")),
-            .http_client = .init(io, gpa, o.http),
+            .http_client = .init(io, gpa, http_options),
             .txn_prefix = prefix,
         };
     }

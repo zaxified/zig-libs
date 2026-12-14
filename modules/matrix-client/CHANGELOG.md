@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-14** — The HTTP client under a `Client` runs with `http.Client.Options.wipe_buffers`: the access token, the password of a login and the tokens in its answer are zeroed in the connection's buffers when the exchange ends, not only in this module's own copies.
 - **2026-12-13** — **New:** `Refusal.answer`, the whole of an error answer. An application needs its `session` and `flows` to
   answer a server that asks for User-Interactive Authentication (new cross-signing keys, the deletion of a device).
 - **2026-12-13** — **Delta mutation of the no-panic-sweep code: 76/77 killed, 1 equivalent, 0 open**; tests for `Budget` resize/remap, the rate-limit wait boundary and non-429 `retry_after_ms`, non-200 2xx answers, repeated keys, value depth and `number_string`, and the login between `logout`'s epoch read and its request. No code change.

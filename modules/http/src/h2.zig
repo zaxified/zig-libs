@@ -951,6 +951,17 @@ pub const Connection = struct {
         c.* = undefined;
     }
 
+    /// Zero what finished exchanges left in this connection's buffers (frames
+    /// already dispatched, the last header block sent), for a connection that
+    /// stays open; `deinit` does it for one that ends. A frame received in part
+    /// stays, and so do the HPACK tables: both are live protocol state.
+    pub fn wipeUsed(c: *Connection) void {
+        zeroize.zeroize(c.recv_buf.items[0..c.recv_pos]);
+        zeroize.zeroize(c.recv_buf.unusedCapacitySlice());
+        // Scratch: `sendHeaders` clears it before it writes.
+        zeroize.zeroize(c.hpack_block.allocatedSlice());
+    }
+
     /// Look up a stream (introspection; e.g. for asserting states in tests
     /// and for the server layer's scheduling decisions).
     ///

@@ -621,6 +621,7 @@ test {
     _ = @import("interceptor_test.zig");
     _ = @import("roundtrip_test.zig");
     _ = @import("body_timeout_test.zig");
+    _ = @import("wipe_buffers_test.zig");
 }
 
 /// LIVE third-party interop (response trailers vs real curl/nghttp2) — tests
