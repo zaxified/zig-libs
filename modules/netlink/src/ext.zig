@@ -33,6 +33,7 @@ pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
 /// Resilient-group bucket messages (linux/rtnetlink.h).
 pub const RTM_NEWNEXTHOPBUCKET: u16 = 116;
+pub const RTM_DELNEXTHOPBUCKET: u16 = 117;
 pub const RTM_GETNEXTHOPBUCKET: u16 = 118;
 
 /// `struct nhmsg` (linux/nexthop.h): family, scope, protocol, resvd (u8
@@ -71,6 +72,16 @@ pub const NHA = struct {
     pub const FDB: u16 = 11;
     pub const RES_GROUP: u16 = 12;
     pub const RES_BUCKET: u16 = 13;
+    pub const OP_FLAGS: u16 = 14;
+};
+
+/// `NHA_OP_FLAG_*` (linux/nexthop.h): the bits of `NHA_OP_FLAGS`.
+pub const NHA_OP_FLAG = struct {
+    /// Ask for the group's per-member packet counters (`ip -s nexthop show`).
+    pub const DUMP_STATS: u32 = 1 << 0;
+    pub const DUMP_HW_STATS: u32 = 1 << 1;
+    /// Set by the kernel in a response: the reserved fields of `nexthop_grp` are cleared.
+    pub const RESP_GRP_RESVD_0: u32 = 1 << 31;
 };
 
 /// `NHA_RES_GROUP_*`.
@@ -643,6 +654,59 @@ pub fn buildNexthopBucketGet(gpa: Allocator, seq: u32, group_id: u32, index: u16
     const nest = try codec.nestBegin(gpa, &list, NHA.RES_BUCKET | codec.NLA_F_NESTED);
     try codec.appendAttrU16(gpa, &list, NHA_RES_BUCKET.INDEX, index);
     try codec.nestEnd(&list, nest);
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
+/// Kernel-side filters of the bucket dump (`ip nexthop bucket show [id G]
+/// [nhid N] [dev D] [master M]`); every one given must match.
+pub const NexthopBucketFilter = struct {
+    /// Only the buckets of this group (`NHA_ID`).
+    group_id: ?u32 = null,
+    /// Only the buckets pointing at this nexthop (`NHA_RES_BUCKET` > `NHA_RES_BUCKET_NH_ID`).
+    nh_id: ?u32 = null,
+    /// Only buckets whose nexthop uses this device (`NHA_OIF`).
+    oif: ?u32 = null,
+    /// Only buckets whose nexthop uses a device enslaved to this master (`NHA_MASTER`).
+    master: ?u32 = null,
+};
+
+/// `RTM_GETNEXTHOPBUCKET` as a dump, with the kernel's filter attributes in
+/// iproute2's order (`NHA_OIF`, `NHA_MASTER`, `NHA_ID`, then the nested
+/// `NHA_RES_BUCKET`). A zero id filter is refused (0 is "none" for the kernel).
+pub fn buildNexthopBucketDump(gpa: Allocator, seq: u32, f: NexthopBucketFilter) BuildError![]u8 {
+    if (f.group_id == 0 or f.nh_id == 0 or f.oif == 0 or f.master == 0) return error.InvalidNexthop;
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, RTM_GETNEXTHOPBUCKET, codec.NLM_F_REQUEST | codec.NLM_F_DUMP, seq, 0);
+    const fixed: [nhmsg_len]u8 = @splat(0);
+    try codec.appendPadded(gpa, &list, &fixed);
+    if (f.oif) |v| try codec.appendAttrU32(gpa, &list, NHA.OIF, v);
+    if (f.master) |v| try codec.appendAttrU32(gpa, &list, NHA.MASTER, v);
+    if (f.group_id) |v| try codec.appendAttrU32(gpa, &list, NHA.ID, v);
+    if (f.nh_id) |v| {
+        const nest = try codec.nestBegin(gpa, &list, NHA.RES_BUCKET | codec.NLA_F_NESTED);
+        try codec.appendAttrU32(gpa, &list, NHA_RES_BUCKET.NH_ID, v);
+        try codec.nestEnd(&list, nest);
+    }
+    codec.finishHeader(&list, hdr);
+    return list.toOwnedSlice(gpa);
+}
+
+/// `RTM_GETNEXTHOP` for one id carrying `NHA_OP_FLAGS` (`ip nexthop show id N`
+/// sends it with 0, `ip -s` with `NHA_OP_FLAG.DUMP_STATS`). Kernels before the
+/// attribute (6.9) may refuse it under strict checking, so the plain
+/// `buildNexthopRequest` get does not send it. The kernel reports a
+/// resilient group's `unbalanced_time` either way.
+pub fn buildNexthopGet(gpa: Allocator, seq: u32, id: u32, op_flags: u32) BuildError![]u8 {
+    if (id == 0) return error.InvalidNexthop;
+    var list: std.ArrayList(u8) = .empty;
+    errdefer list.deinit(gpa);
+    const hdr = try codec.appendHeader(gpa, &list, RTM_GETNEXTHOP, codec.NLM_F_REQUEST, seq, 0);
+    const fixed: [nhmsg_len]u8 = @splat(0);
+    try codec.appendPadded(gpa, &list, &fixed);
+    try codec.appendAttrU32(gpa, &list, NHA.ID, id);
+    try codec.appendAttrU32(gpa, &list, NHA.OP_FLAGS, op_flags);
     codec.finishHeader(&list, hdr);
     return list.toOwnedSlice(gpa);
 }

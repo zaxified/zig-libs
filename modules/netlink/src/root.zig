@@ -119,6 +119,7 @@ pub const EncapInfo = encap.EncapInfo;
 pub const MultipathIterator = ext.MultipathIterator;
 pub const Nexthop = ext.Nexthop;
 pub const NexthopBucket = ext.NexthopBucket;
+pub const NexthopBucketFilter = ext.NexthopBucketFilter;
 pub const ResilientSpec = ext.ResilientSpec;
 pub const NexthopSpec = ext.NexthopSpec;
 pub const GroupMember = ext.GroupMember;
@@ -494,6 +495,8 @@ pub const RTNLGRP = struct {
     pub const IPV6_IFADDR: u32 = 9;
     pub const IPV6_ROUTE: u32 = 11;
     pub const IPV6_RULE: u32 = 19;
+    /// Nexthop objects and resilient-group buckets (`RTM_*NEXTHOP*`).
+    pub const NEXTHOP: u32 = 32;
 };
 
 /// The legacy `nl_groups` bit set for these groups: group *n* is bit *n-1*.
@@ -1159,6 +1162,11 @@ pub const Event = union(enum) {
     neigh_del: Neighbor,
     rule_new: Rule,
     rule_del: Rule,
+    nexthop_new: Nexthop,
+    nexthop_del: Nexthop,
+    /// A resilient group's bucket changed (`RTNLGRP.NEXTHOP`).
+    nexthop_bucket_new: NexthopBucket,
+    nexthop_bucket_del: NexthopBucket,
 };
 
 /// Decode one message of a monitor stream. Null for a message type that is
@@ -1177,6 +1185,10 @@ pub fn parseEvent(m: codec.Message) codec.Error!?Event {
         RTM_DELNEIGH => if (try parseNeighbor(m.payload)) |v| .{ .neigh_del = v } else null,
         RTM_NEWRULE => if (try parseRule(m.payload)) |v| .{ .rule_new = v } else null,
         RTM_DELRULE => if (try parseRule(m.payload)) |v| .{ .rule_del = v } else null,
+        ext.RTM_NEWNEXTHOP => if (try ext.parseNexthop(m.payload)) |v| .{ .nexthop_new = v } else null,
+        ext.RTM_DELNEXTHOP => if (try ext.parseNexthop(m.payload)) |v| .{ .nexthop_del = v } else null,
+        ext.RTM_NEWNEXTHOPBUCKET => if (try ext.parseNexthopBucket(m.payload)) |v| .{ .nexthop_bucket_new = v } else null,
+        ext.RTM_DELNEXTHOPBUCKET => if (try ext.parseNexthopBucket(m.payload)) |v| .{ .nexthop_bucket_del = v } else null,
         else => null,
     };
 }
@@ -1220,10 +1232,6 @@ fn matchAddress(a: Address, f: Filter) bool {
 fn matchRoute(r: Route, f: Filter) bool {
     if (f.family) |fam| if (r.family != fam) return false;
     if (f.ifindex) |ifi| if (r.oif != ifi) return false;
-    return true;
-}
-
-fn matchAnyBucket(_: NexthopBucket, _: Filter) bool {
     return true;
 }
 
@@ -2840,15 +2848,45 @@ pub const Socket = struct {
     }
 
     /// Dump the buckets of every resilient group (`ip nexthop bucket show`),
-    /// or only those of `group_id` (filtered here).
+    /// or only those of `group_id` (sent to the kernel as its `NHA_ID` filter).
     pub fn nexthopBuckets(self: *Socket, group_id: ?u32) DumpError![]NexthopBucket {
-        const all = try self.dump(NexthopBucket, ext.parseNexthopBucket, matchAnyBucket, ext.RTM_GETNEXTHOPBUCKET, ext.RTM_NEWNEXTHOPBUCKET, ext.nhmsg_len, .{});
-        const want = group_id orelse return all;
+        return self.nexthopBucketsFiltered(.{ .group_id = group_id });
+    }
+
+    /// `nexthopBuckets` with all of the kernel's filters (`ip nexthop bucket
+    /// show [id G] [nhid N] [dev D] [master M]`): the kernel applies them, a
+    /// 0 in any of them is `error.InvalidRequest`, and a group that does not exist is an empty result (the kernel's ENOENT). A kernel that ignores a
+    /// filter would hand back more; the group filter is checked again here.
+    pub fn nexthopBucketsFiltered(self: *Socket, filter: NexthopBucketFilter) DumpError![]NexthopBucket {
+        const req = ext.buildNexthopBucketDump(self.gpa, self.nextSeq(), filter) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRequest,
+        };
+        defer self.gpa.free(req);
+        const all = self.dumpCollect(NexthopBucket, collectBucket, req, ext.RTM_NEWNEXTHOPBUCKET) catch |err| {
+            // The kernel answers a group id that does not exist with ENOENT;
+            // as before the filter moved to the kernel, that is no buckets.
+            if (err == error.Unexpected and filter.group_id != null and self.last_errno == -@as(i32, @intCast(@backingInt(linux.E.NOENT))))
+                return self.gpa.alloc(NexthopBucket, 0);
+            return err;
+        };
+        const want = filter.group_id orelse return all;
         defer self.gpa.free(all);
         var kept: std.ArrayList(NexthopBucket) = .empty;
         errdefer kept.deinit(self.gpa);
         for (all) |b| if (b.group_id == want) try kept.append(self.gpa, b);
         return kept.toOwnedSlice(self.gpa);
+    }
+
+    /// `nexthopGet` with `NHA_OP_FLAGS` (`ext.NHA_OP_FLAG`) in the request, the
+    /// bytes `ip nexthop show id N` sends (flags 0). A resilient group's
+    /// `unbalanced_time` is filled by `nexthopGet` too.
+    pub fn nexthopGetWithFlags(self: *Socket, id: u32, op_flags: u32) LookupError!Nexthop {
+        const req = ext.buildNexthopGet(self.gpa, self.nextSeq(), id, op_flags) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidRequest,
+        };
+        return self.getOp(Nexthop, ext.parseNexthop, req, ext.RTM_NEWNEXTHOP);
     }
 
     /// Dump the nexthop objects (`ip nexthop show`); `filter.family` applies
@@ -3715,6 +3753,15 @@ fn collectVlans(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.MalformedReply,
     };
+}
+
+fn collectBucket(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(NexthopBucket),
+    payload: []const u8,
+) DumpError!void {
+    const b = ext.parseNexthopBucket(payload) catch return error.MalformedReply;
+    if (b) |v| try out.append(gpa, v);
 }
 
 fn collectBrport(
@@ -8350,6 +8397,68 @@ fn netnsParityOn(nl: *Socket) !void {
             if (on1 != 6) return error.TestBucketWeights;
             const one = try nl.nexthopBucketGet(30, 5);
             if (one.index != 5 or one.group_id != 30 or one.nh_id != bs[5].nh_id) return error.TestBucketGet;
+            // The kernel's own bucket filters (`ip nexthop bucket show nhid N / dev D`).
+            netnsStep("nexthopBucketsFiltered");
+            {
+                const on_nh1 = try nl.nexthopBucketsFiltered(.{ .group_id = 30, .nh_id = 1 });
+                defer gpa.free(on_nh1);
+                if (on_nh1.len != 6) return error.TestBucketFilterNh;
+                for (on_nh1) |b| if (b.nh_id != 1 or b.group_id != 30) return error.TestBucketFilterNh;
+                const on_nh2 = try nl.nexthopBucketsFiltered(.{ .nh_id = 2 });
+                defer gpa.free(on_nh2);
+                if (on_nh2.len != 2) return error.TestBucketFilterNh2;
+                // Nexthop 1 leaves through d0, nexthop 2 through d1.
+                const on_d1 = try nl.nexthopBucketsFiltered(.{ .oif = d1.index });
+                defer gpa.free(on_d1);
+                if (on_d1.len != 2) return error.TestBucketFilterOif;
+                for (on_d1) |b| if (b.nh_id != 2) return error.TestBucketFilterOif;
+                const none = try nl.nexthopBucketsFiltered(.{ .group_id = 31 });
+                defer gpa.free(none);
+                if (none.len != 0) return error.TestBucketFilterNone;
+                if (nl.nexthopBucketsFiltered(.{ .nh_id = 0 })) |x| {
+                    gpa.free(x);
+                    return error.TestBucketFilterZero;
+                } else |err| if (err != error.InvalidRequest) return err;
+            }
+            // Unbalance the group: make every bucket busy with route lookups
+            // through it, then replace it with other weights. Busy buckets
+            // cannot move, so the kernel counts the time since it was found
+            // unbalanced, and reports it with or without `NHA_OP_FLAGS`.
+            netnsStep("nexthop notifications + unbalanced_time");
+            unbalanced: {
+                try nl.routeAdd(.{ .dst = &.{ 10, 95, 0, 0 }, .dst_prefixlen = 24, .nhid = 30 }, .{});
+                var nmon = try Socket.openMonitor(gpa, try rtnlGroupMask(&.{RTNLGRP.NEXTHOP}));
+                defer nmon.close();
+                try nmon.setRecvTimeout(2000);
+                for (1..201) |i| _ = try nl.routeGet(.{ .dst = &.{ 10, 95, 0, @intCast(i) } });
+                try nl.nexthopAdd(.{ .id = 30, .group = &.{ .{ .id = 1, .weight = 7 }, .{ .id = 2 } }, .resilient = .{} }, .{ .replace = true });
+                var seen_new = false;
+                var rounds: usize = 0;
+                while (!seen_new and rounds < 8) : (rounds += 1) {
+                    var it = nmon.recvEvents() catch |err| switch (err) {
+                        error.WouldBlock => break,
+                        else => return err,
+                    };
+                    while (try it.next()) |ev| switch (ev) {
+                        .nexthop_new => |nh| if (nh.id == 30) {
+                            if (nh.group_type != 1 or nh.group_count != 2 or nh.group[0].weight != 7) return error.TestNexthopEvent;
+                            seen_new = true;
+                        },
+                        else => {},
+                    };
+                }
+                if (!seen_new) return error.TestNoNexthopEvent;
+                _ = linux.nanosleep(&.{ .sec = 0, .nsec = 100_000_000 }, null);
+                const plain = try nl.nexthopGet(30);
+                const flagged = try nl.nexthopGetWithFlags(30, 0);
+                const pr = plain.res orelse return error.TestResilientMissing;
+                const fr = flagged.res orelse return error.TestResilientMissing;
+                // Busy buckets stay put: unbalanced, for at least the 100 ms slept (10 ticks).
+                if (pr.unbalanced_time < 10 or fr.unbalanced_time < 10) return error.TestUnbalancedTime;
+                try nl.nexthopDel(30);
+                try nl.nexthopAdd(.{ .id = 30, .group = &.{ .{ .id = 1, .weight = 3 }, .{ .id = 2 } }, .resilient = .{ .buckets = 8, .idle_timer = 6000, .unbalanced_timer = 30000 } }, .{});
+                break :unbalanced;
+            }
         }
         netnsStep("nexthopAdd(blackhole)");
         try nl.nexthopAdd(.{ .id = 4, .blackhole = true }, .{});

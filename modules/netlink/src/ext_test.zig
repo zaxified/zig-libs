@@ -1155,3 +1155,109 @@ test "parse: NHA_RES_GROUP reads the unbalanced time; a nine-byte u64 is ignored
     const nh2 = (try e.parseNexthop(wide[0..36])).?;
     try testing.expectEqual(@as(u64, 0), nh2.res.?.unbalanced_time);
 }
+
+// ── nexthop bucket filters, NHA_OP_FLAGS, nexthop/bucket notifications ──────
+//
+// Request bytes: iproute2 6.19.0 on kernel 7.0, read off an `nlmon` device
+// while `ip nexthop bucket show …` / `ip nexthop show id 30` ran in a network
+// namespace (`unshare -rn`); only `nlmsg_seq` is normalised to 1. The device
+// indexes d0 = 11 and br0 = 12 are those of the capture.
+const gold_bkt_dump_all = "18000000760001030100000000000000" ++ "0000000000000000";
+const gold_bkt_dump_id = "20000000760001030100000000000000" ++ "0000000000000000" ++ "080001001e000000";
+const gold_bkt_dump_nhid = "24000000760001030100000000000000" ++ "0000000000000000" ++ "0c000d80" ++ "0800030001000000";
+const gold_bkt_dump_dev_id = "28000000760001030100000000000000" ++ "0000000000000000" ++ "080005000b000000" ++ "080001001e000000";
+const gold_bkt_dump_master = "20000000760001030100000000000000" ++ "0000000000000000" ++ "08000a000c000000";
+const gold_bkt_dump_all4 = "3c000000760001030100000000000000" ++ "0000000000000000" ++ "080005000b000000" ++ "08000a000c000000" ++ "080001001e000000" ++ "0c000d80" ++ "0800030001000000";
+const gold_nh_get_flags0 = "280000006a0001000100000000000000" ++ "0000000000000000" ++ "080001001e000000" ++ "08000e0000000000";
+const gold_nh_get_flags1 = "280000006a0001000100000000000000" ++ "0000000000000000" ++ "080001001e000000" ++ "08000e0001000000";
+// Notifications the kernel sent to RTNLGRP_NEXTHOP while `ip nexthop replace
+// id 30 group 1,7/2,1 type resilient` ran, and when group 30 was deleted.
+const gold_nh_notify_new = "6c000000680005056156206b89020a00" ++ "0000000000000000" ++ "080001001e000000" ++ "0600030001000000" ++
+    "140002000100000006000000020000000000000028000c80" ++ "0600010008000000" ++ "08000200" ++ "10270000" ++ "08000300" ++ "30750000" ++
+    "0c000400" ++ "0000000000000000" ++ "08000e0000000080";
+const gold_nh_notify_del = "20000000690005003056206b00000000" ++ "0000000000000000" ++ "080001001e000000";
+
+fn expectBytes(comptime hex: []const u8, got: []const u8) !void {
+    const want = fromHex(hex);
+    try testing.expectEqualSlices(u8, &want, got);
+}
+
+test "build: bucket dump filters == `ip nexthop bucket show …` (iproute2 6.19.0)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const cases = [_]struct { f: e.NexthopBucketFilter, hex: []const u8 }{
+        .{ .f = .{}, .hex = gold_bkt_dump_all },
+        .{ .f = .{ .group_id = 30 }, .hex = gold_bkt_dump_id },
+        .{ .f = .{ .nh_id = 1 }, .hex = gold_bkt_dump_nhid },
+        .{ .f = .{ .oif = 11, .group_id = 30 }, .hex = gold_bkt_dump_dev_id },
+        .{ .f = .{ .master = 12 }, .hex = gold_bkt_dump_master },
+        .{ .f = .{ .group_id = 30, .nh_id = 1, .oif = 11, .master = 12 }, .hex = gold_bkt_dump_all4 },
+    };
+    inline for (cases) |c| {
+        const got = try e.buildNexthopBucketDump(gpa, 1, c.f);
+        defer gpa.free(got);
+        try expectBytes(c.hex, got);
+    }
+    // 0 means "no filter" to the kernel and is refused here, per field.
+    for ([_]e.NexthopBucketFilter{ .{ .group_id = 0 }, .{ .nh_id = 0 }, .{ .oif = 0 }, .{ .master = 0 } }) |f|
+        try testing.expectError(error.InvalidNexthop, e.buildNexthopBucketDump(gpa, 1, f));
+}
+
+test "build: RTM_GETNEXTHOP with NHA_OP_FLAGS == `ip [-s] nexthop show id 30` (iproute2 6.19.0)" {
+    if (native_endian != .little) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const a = try e.buildNexthopGet(gpa, 1, 30, 0);
+    defer gpa.free(a);
+    try expectBytes(gold_nh_get_flags0, a);
+    const b = try e.buildNexthopGet(gpa, 1, 30, e.NHA_OP_FLAG.DUMP_STATS);
+    defer gpa.free(b);
+    try expectBytes(gold_nh_get_flags1, b);
+    try testing.expectError(error.InvalidNexthop, e.buildNexthopGet(gpa, 1, 0, 0));
+    // The numbers are the UAPI's (linux/nexthop.h): NHA_OP_FLAGS = 14, bits 0, 1 and 31.
+    try testing.expectEqual(@as(u16, 14), NHA.OP_FLAGS);
+    try testing.expectEqual(@as(u32, 1), e.NHA_OP_FLAG.DUMP_STATS);
+    try testing.expectEqual(@as(u32, 2), e.NHA_OP_FLAG.DUMP_HW_STATS);
+    try testing.expectEqual(@as(u32, 0x8000_0000), e.NHA_OP_FLAG.RESP_GRP_RESVD_0);
+    try testing.expectEqual(@as(u16, 117), e.RTM_DELNEXTHOPBUCKET);
+}
+
+test "events: nexthop and bucket notifications decode" {
+    if (native_endian != .little) return error.SkipZigTest;
+    // One datagram: the kernel's group notification, its delete, a bucket
+    // message (the kernel's reply bytes of `bucket get`, type 116) and the
+    // same bytes with type 117 (RTM_DELNEXTHOPBUCKET; the kernel did not
+    // send one in our runs, so this message is constructed).
+    const bucket = fromHex(gold_bucket_reply);
+    var del_bucket = bucket;
+    std.mem.writeInt(u16, del_bucket[4..6], e.RTM_DELNEXTHOPBUCKET, native_endian);
+    const dgram = fromHex(gold_nh_notify_new) ++ fromHex(gold_nh_notify_del) ++ bucket ++ del_bucket;
+    var it = root.EventIterator.init(&dgram);
+    const ev1 = (try it.next()).?;
+    const n = ev1.nexthop_new;
+    try testing.expectEqual(@as(u32, 30), n.id);
+    try testing.expectEqual(@as(u16, 1), n.group_type);
+    try testing.expectEqual(@as(u16, 2), n.group_count);
+    try testing.expectEqual(@as(u16, 7), n.group[0].weight);
+    try testing.expectEqual(@as(u16, 1), n.group[1].weight);
+    try testing.expectEqual(@as(u16, 8), n.res.?.buckets);
+    try testing.expectEqual(@as(u32, 10000), n.res.?.idle_timer);
+    try testing.expectEqual(@as(u32, 30000), n.res.?.unbalanced_timer);
+    const ev2 = (try it.next()).?;
+    try testing.expectEqual(@as(u32, 30), ev2.nexthop_del.id);
+    const ev3 = (try it.next()).?;
+    try testing.expectEqual(@as(u32, 10), ev3.nexthop_bucket_new.group_id);
+    try testing.expectEqual(@as(u16, 2), ev3.nexthop_bucket_new.index);
+    try testing.expectEqual(@as(u32, 1), ev3.nexthop_bucket_new.nh_id);
+    try testing.expectEqual(@as(u64, 30), ev3.nexthop_bucket_new.idle_time);
+    const ev4 = (try it.next()).?;
+    try testing.expectEqual(@as(u32, 10), ev4.nexthop_bucket_del.group_id);
+    try testing.expectEqual(@as(u16, 2), ev4.nexthop_bucket_del.index);
+    try testing.expect((try it.next()) == null);
+    // A bucket message without NHA_ID is no event; a cut one is an error or a value.
+    var cut: usize = 16;
+    while (cut < bucket.len) : (cut += 1) {
+        var it2 = root.EventIterator.init(bucket[0..cut]);
+        _ = it2.next() catch {};
+    }
+    try testing.expectEqual(@as(u32, 32), root.RTNLGRP.NEXTHOP);
+}
