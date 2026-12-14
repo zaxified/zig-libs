@@ -152,7 +152,8 @@ def main() -> int:
     files = 0
     for root in ("modules", "example-apps", "scripts"):
         for f in sorted(Path(root).rglob("*.zig")):
-            if any(p.startswith(".zig-cache") or p == "zig-out" for p in f.parts):
+            # Build output and fetched packages (old copies of this repository).
+            if any(p.startswith(".zig-cache") or p in ("zig-out", "zig-pkg") for p in f.parts):
                 continue
             files += 1
             hits += [(str(f), n, a) for n, a in scan(f.read_text(errors="replace"))]
