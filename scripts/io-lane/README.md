@@ -36,6 +36,7 @@ scripts/io-lane/lane.sh stacks mqtt "part of a test name"
   - the test forks and uses the `Io` in the child;
   - `workerpool` and `writebehind`: the pool knows its own threads by a `threadlocal`, right for real threads
     and wrong once their bodies are tasks ("called from a job of the same pool"). Run them with `LANE_THREADS=0`;
+  - the test is long under zio (`workerpool`'s 30 000 rounds of pause: 28 s): raise `LANE_MS`;
   - the test holds the lock on purpose to see the others wait (`ratelimit`, `clock`);
   - the test detaches a thread and returns while it still runs (`probe`'s "the std path ignores the same
     budget"): zio's teardown asserts;
@@ -58,4 +59,5 @@ scripts/io-lane/lane.sh stacks mqtt "part of a test name"
 |---|---|---|
 | 2026-12-14 | `mqtt` | `Broker.takeover` closed the old connection's transport under the registry spinlock: deadlock when the close suspended |
 | 2026-12-14 | `http` | `shutdownGraceful` closed a connection accepted a moment ago, with its first request on the way; only the thread start-up time had hidden it |
+| 2026-12-14 | `syslog` | `TcpEmitter` waited for a full socket with an empty `net_write`, a wait only on `Io.Threaded`: on io_uring the send span and its deadline never came |
 | 2026-12-14 | `mcp-http`, `jwt` | documentation: the example for the caller's `Lock` used a mutex std no longer has, and did not say that the lock is held across I/O (a spinlock there is the `mqtt` defect again); now `std.Io.Mutex` |

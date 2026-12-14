@@ -3448,7 +3448,7 @@ fn procStatState(pid: std.posix.pid_t) ?u8 {
     const n: usize = n: {
         const rc = posix.system.read(fd, &buf, buf.len);
         switch (posix.errno(rc)) {
-            .SUCCESS => break :n rc,
+            .SUCCESS => break :n @intCast(rc),
             else => return null, // e.g. ESRCH: died between openat and read
         }
     };
