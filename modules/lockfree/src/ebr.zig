@@ -702,6 +702,11 @@ pub const Domain = struct {
     /// orphaned). A long-lived thread that pins many short-lived domains
     /// without ever calling it keeps their entries in its 16-entry table and
     /// eventually gets `TooManyDomainsPerThread` (sweep REV-lockfree-5).
+    ///
+    /// The participant belongs to the OS thread, and its fields are not atomic: a
+    /// `Guard` must be released on the thread that pinned, with no suspension of
+    /// the task in between if the `Io` may resume it on another thread. Tasks of
+    /// such an `Io` hold a participant each (`register`, `enterCritical`).
     pub fn pin(self: *Domain) PinError!Guard {
         return self.enterCriticalNested(try self.currentParticipant());
     }
