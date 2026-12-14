@@ -364,7 +364,7 @@ fn importOne(t: *Txn, out: *Imported.Builder, key: *const DecryptionKey, room: [
     // What came from there does not have to go there, unless there was a better one here.
     const name = try t.key(&.{ room, id });
     const waits = try t.getBytes(.backup, name) != null;
-    const info = try room_key.receiveExported(t, out.arena, room, id, content, .backup);
+    const info = try room_key.receiveExported(t, out.arena, room, id, content, .backup, "");
     if (!waits) try t.delete(.backup, name);
     try out.add(t, info);
 }

@@ -211,6 +211,13 @@ const Member = struct {
     pub const version = 1;
 };
 
+/// `user` gets the key `room` is encrypted with now, in a bundle for people who are
+/// invited. Who never turns up among the members must not read on.
+pub fn givenInBundle(t: *Txn, room: []const u8, user: []const u8) txn.Error!void {
+    const o = try t.get(Outbound, .outbound, room) orelse return;
+    if (o.shared_history) try t.put(.shares, try t.key(&.{ room, o.session_id, user, "" }), Member{});
+}
+
 const Device = struct {
     /// `join(user, id)`, as in the table `devices`.
     key: []const u8,
@@ -330,19 +337,11 @@ pub fn prepare(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: []const
             if (s.state == .refused) try left_out.append(arena, .{ .user = try arena.dupe(u8, d.user), .device = try arena.dupe(u8, d.id), .why = .refused });
             continue;
         };
-        if (d.record.olm and d.record.curve25519 != null) {
-            if (try olm_channel.hasSession(t, d.user, &d.record)) {
-                try send.append(a, d);
-                continue;
-            }
-            const open = try t.get(todo.Todo, .claims, d.key);
-            if (open == null) try todo.mark(t, .claims, d.key, false);
-            if (open == null or open.?.failures == 0) {
-                claiming = true;
-                continue;
-            }
+        switch (try olm_channel.reach(t, d.user, d.key, &d.record)) {
+            .session => try send.append(a, d),
+            .claiming => claiming = true,
+            .none => try leaveOut(arena, a, &left_out, &notices, d, codes.no_olm, .no_session),
         }
-        try leaveOut(arena, a, &left_out, &notices, d, codes.no_olm, .no_session);
     }
     if (claiming) return .{ .state = .send_outgoing };
 
@@ -392,7 +391,7 @@ fn create(t: *Txn, io: std.Io, now_ms: i64, room: []const u8, settings: RoomSett
     const ours = t.m.account.identityKeys();
     const session_id = try session.sessionId(a);
     const shared_history = settings.history_visibility.sharesHistory();
-    _ = try room_key.add(t, a, room, session_id, t.m.user_id, inbound, .{
+    _ = try room_key.add(t, a, room, session_id, .{ .sender = t.m.user_id }, inbound, .{
         .pickle = undefined,
         .source = .own,
         .sender_key = ours.curve25519,

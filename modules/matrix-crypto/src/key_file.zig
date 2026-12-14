@@ -74,5 +74,5 @@ pub fn read(t: *Txn, arena: Allocator, io: std.Io, passphrase: []const u8, text:
 fn one(t: *Txn, arena: Allocator, v: json.Value) txn.Error!?room_key.Info {
     const room = json.string(v, "room_id") orelse return null;
     const id = json.string(v, "session_id") orelse return null;
-    return room_key.receiveExported(t, arena, room, id, v, .imported);
+    return room_key.receiveExported(t, arena, room, id, v, .imported, "");
 }

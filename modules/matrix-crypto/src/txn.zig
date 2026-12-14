@@ -10,7 +10,9 @@ const wipealloc = @import("wipealloc");
 const record = @import("record.zig");
 const store = @import("store.zig");
 const gossip = @import("gossip.zig");
+const key_bundle = @import("key_bundle.zig");
 const machine = @import("machine.zig");
+const olm_channel = @import("olm_channel.zig");
 const users = @import("users.zig");
 const verification = @import("verification.zig");
 
@@ -62,6 +64,11 @@ pub const Txn = struct {
     /// table byte ‖ key → new value, null to delete. The keys are in `kept`; a value
     /// is a block of its own, so that one that is replaced does not stay.
     writes: std.array_hash_map.String(?[]const u8) = .empty,
+    /// table byte ‖ the first two parts of a key → the last of `writes` that begins with
+    /// them. An import writes thousands of keys of one room and looks at each session.
+    newest: std.StringHashMapUnmanaged(u32) = .empty,
+    /// For each of `writes` the one before it with the same beginning.
+    earlier: std.ArrayList(u32) = .empty,
     account: ?*olm.Account = null,
     /// Where `account` is or will be.
     account_place: ?*olm.Account = null,
@@ -79,6 +86,8 @@ pub const Txn = struct {
     verifications: ?std.ArrayList(verification.Head) = null,
     waiting_requests: ?gossip.Waiting = null,
     waiting_cancels: ?usize = null,
+    key_bundles: ?key_bundle.Known = null,
+    strangers: ?olm_channel.Strangers = null,
     listed_devices: std.array_hash_map.String([]const users.Listed) = .empty,
 
     /// `t` must not move. `end` it in any case.
@@ -180,7 +189,33 @@ pub const Txn = struct {
         if (t.writes.getPtr(name)) |old| {
             t.free(old.*);
             old.* = value;
-        } else try t.writes.put(kept, try kept.dupe(u8, name), value);
+            return;
+        }
+        const own = try kept.dupe(u8, name);
+        try t.earlier.ensureUnusedCapacity(kept, 1);
+        try t.writes.ensureUnusedCapacity(kept, 1);
+        var before: u32 = no_write;
+        if (beginning(own)) |b| {
+            const last = try t.newest.getOrPut(kept, b);
+            if (last.found_existing) before = last.value_ptr.*;
+            last.value_ptr.* = @intCast(t.writes.count());
+        }
+        t.writes.putAssumeCapacity(own, value);
+        t.earlier.appendAssumeCapacity(before);
+    }
+
+    const no_write: u32 = std.math.maxInt(u32);
+
+    /// The table byte and the first two parts of `name`; null if it has fewer.
+    fn beginning(name: []const u8) ?[]const u8 {
+        var at: usize = 1;
+        for (0..2) |_| {
+            if (name.len - at < 4) return null;
+            const n = std.mem.readInt(u32, name[at..][0..4], .big);
+            if (n > name.len - at - 4) return null;
+            at += 4 + n;
+        }
+        return name[0..at];
     }
 
     /// Every entry under `prefix` as this step sees it, in key order.
@@ -196,16 +231,24 @@ pub const Txn = struct {
             after = entries[entries.len - 1].key;
         }
         const stored = out.items.len;
-        for (t.writes.keys(), t.writes.values()) |k, v| {
-            if (k[0] != @backingInt(table) or !std.mem.startsWith(u8, k[1..], prefix)) continue;
-            if (v) |value| try out.append(a, .{ .key = try a.dupe(u8, k[1..]), .value = try a.dupe(u8, value) });
-        }
+        const wanted = try t.tagged(table, prefix);
+        if (beginning(wanted)) |b| {
+            var i = t.newest.get(b) orelse no_write;
+            while (i != no_write) : (i = t.earlier.items[i]) try t.addWrite(&out, i, wanted);
+        } else for (0..t.writes.count()) |i| try t.addWrite(&out, i, wanted);
         if (out.items.len != stored) std.mem.sort(store.Store.Entry, out.items, {}, struct {
             fn before(_: void, x: store.Store.Entry, y: store.Store.Entry) bool {
                 return std.mem.order(u8, x.key, y.key) == .lt;
             }
         }.before);
         return out.items;
+    }
+
+    fn addWrite(t: *Txn, out: *std.ArrayList(store.Store.Entry), i: usize, wanted: []const u8) Allocator.Error!void {
+        const a = t.arena();
+        const k = t.writes.keys()[i];
+        if (!std.mem.startsWith(u8, k, wanted)) return;
+        if (t.writes.values()[i]) |value| try out.append(a, .{ .key = try a.dupe(u8, k[1..]), .value = try a.dupe(u8, value) });
     }
 
     /// Write everything at once and make it the machine's state. Nothing of the
@@ -267,6 +310,45 @@ pub fn storedGeneration(gpa: Allocator, s: store.Store) Error!u64 {
     defer gpa.free(bytes);
     if (bytes.len != 8) return error.CorruptStore;
     const n = std.mem.readInt(u64, bytes[0..8], .little);
-    // It is counted up by one per commit and is part of a request's id, in 48 bits.
-    return if (n < 1 << 47) n else error.CorruptStore;
+    // It is counted up by one per commit, the first writes 1, and is part of a request's
+    // id, in 48 bits.
+    return if (n != 0 and n < 1 << 47) n else error.CorruptStore;
+}
+
+test "a scan sees the store with the writes of the step, however much of a key the prefix has" {
+    const testing = std.testing;
+    const gpa = testing.allocator;
+    const tables = [_]Table{ .inbound, .withheld };
+    const names = [_][]const u8{ "", "a", "ab", "b" };
+    var prng = std.Random.DefaultPrng.init(19);
+    const random = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `want` has every write at once, the store of the machine has the first half only.
+    var memory: [2]store.MemoryStore = .{ .init(gpa), .init(gpa) };
+    defer for (&memory) |*m| m.deinit();
+    var m: Machine = undefined;
+    m.gpa = gpa;
+    m.store = memory[0].store();
+    m.info = undefined;
+    var t: Txn = undefined;
+    t.begin(&m);
+    defer t.end();
+    const guard: store.Store.Guard = .{ .table = .meta, .key = "none", .value = null };
+    for (0..2000) |i| {
+        const table = tables[random.uintLessThan(usize, 2)];
+        var parts: [4][]const u8 = undefined;
+        for (&parts) |*p| p.* = names[random.uintLessThan(usize, names.len)];
+        // Not every key is made of parts.
+        const key = if (random.uintLessThan(u8, 8) == 0) names[1 + random.uintLessThan(usize, 3)] else try store.join(a, parts[0 .. 1 + random.uintLessThan(usize, 4)]);
+        const value: ?[]const u8 = if (random.uintLessThan(u8, 3) == 0) null else try a.print("{d}", .{i});
+        for (memory[if (i < 100) 0 else 1..]) |*s| try s.store().commit(guard, &.{.{ .table = table, .key = key, .value = value }}, .durable);
+        if (i >= 100) if (value) |v| try t.putBytes(table, key, v) else try t.delete(table, key);
+        const prefix = try store.join(a, parts[0..random.uintLessThan(usize, 5)]);
+        const want = try memory[1].store().scan(a, table, prefix, null, 10_000);
+        const got = try t.scan(table, prefix);
+        try testing.expectEqualDeep(want, got);
+        t.nextEvent();
+    }
 }

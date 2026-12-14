@@ -55,6 +55,9 @@ pub const VerificationMethods = machine.VerificationMethods;
 pub const BackupStatus = machine.BackupStatus;
 pub const BackupPart = machine.BackupPart;
 pub const Imported = machine.Imported;
+pub const KeyBundle = machine.KeyBundle;
+pub const SharedKeyBundle = machine.SharedKeyBundle;
+pub const WaitingKeyBundle = machine.WaitingKeyBundle;
 pub const Request = request.Request;
 pub const RequestId = request.RequestId;
 pub const Store = store.Store;
@@ -63,6 +66,7 @@ pub const SealedStore = @import("sealed_store.zig").SealedStore;
 
 test {
     _ = @import("record.zig");
+    _ = @import("txn.zig");
     _ = store;
     _ = request;
     _ = @import("account_test.zig");
@@ -79,6 +83,7 @@ test {
     _ = @import("verification_room_test.zig");
     _ = @import("backup_test.zig");
     _ = @import("attachment_test.zig");
+    _ = @import("key_bundle_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("sealed_store_test.zig");
     _ = @import("fuzz_test.zig");

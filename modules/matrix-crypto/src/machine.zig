@@ -7,11 +7,13 @@
 const std = @import("std");
 const matrix_json = @import("matrix-json");
 const olm = @import("olm");
+const attachment = @import("attachment.zig");
 const backup_glue = @import("backup.zig");
 const burn = @import("burn.zig");
 const cross_signing = @import("cross_signing.zig");
 const gossip = @import("gossip.zig");
 const json = @import("json.zig");
+const key_bundle = @import("key_bundle.zig");
 const key_file = @import("key_file.zig");
 const record = @import("record.zig");
 const olm_channel = @import("olm_channel.zig");
@@ -56,6 +58,9 @@ pub const VerificationMethods = verification_flow.Methods;
 pub const BackupStatus = backup_glue.Status;
 pub const BackupPart = backup_glue.Part;
 pub const Imported = backup_glue.Imported;
+pub const KeyBundle = key_bundle.Made;
+pub const SharedKeyBundle = key_bundle.Shared;
+pub const WaitingKeyBundle = key_bundle.Waiting;
 
 pub const Owner = struct {
     pub const version = 1;
@@ -998,6 +1003,114 @@ pub const Machine = struct {
         const out = try key_file.read(&t, arena, io, passphrase, text, limits);
         try t.commit(.durable);
         return out;
+    }
+
+    pub const MakeKeyBundleError = key_bundle.MakeError;
+    pub const ShareKeyBundleOptions = key_bundle.Options;
+    pub const ShareKeyBundleError = key_bundle.ShareError;
+    pub const ExpectKeyBundleError = key_bundle.ExpectError;
+    pub const ImportKeyBundleError = key_bundle.ImportError;
+
+    /// The keys of `room` for `user`, whom our user is about to invite, so that they can
+    /// read what was written before. The machine does not know the room's history
+    /// visibility: call this only while it is `shared` or `world_readable`. In the bundle are the sessions whose makers allow it, as far
+    /// as they are here: take those of `room` out of the backup first (`importBackup`).
+    /// Null if there are none.
+    ///
+    /// Upload `KeyBundle.data` to the media repository, call `shareKeyBundle` with its
+    /// address and `file` until it says `queued`, send what `outgoing` has, and then
+    /// invite the user. `file` is a secret: `wipe` it.
+    pub fn makeKeyBundle(m: *Machine, arena: Allocator, io: std.Io, room: []const u8, user: []const u8, file: *attachment.File) MakeKeyBundleError!?KeyBundle {
+        return burn.run(burn.machine_burn, MakeKeyBundleError!?KeyBundle, makeKeyBundleBody, .{ m, arena, io, room, user, file });
+    }
+
+    fn makeKeyBundleBody(m: *Machine, arena: Allocator, io: std.Io, room: []const u8, user: []const u8, file: *attachment.File) MakeKeyBundleError!?KeyBundle {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const out = try key_bundle.make(&t, arena, io, room, user, file) orelse return null;
+        errdefer file.wipe();
+        try t.commit(.durable);
+        return out;
+    }
+
+    /// Tell `user`'s devices where the bundle is and how to open it: those only that
+    /// the user signed, whatever `setLocalTrust` says. `encrypt` waits for a
+    /// `prepareRoom` afterwards, because `user` can read the room from now on; if
+    /// `prepareRoom` does not find them among the members then, it makes a new key.
+    /// `queued` with no `devices` means that nobody gets the keys; `left_out` says why.
+    pub fn shareKeyBundle(m: *Machine, arena: Allocator, io: std.Io, room: []const u8, user: []const u8, url: []const u8, file: *const attachment.File, options: ShareKeyBundleOptions) ShareKeyBundleError!SharedKeyBundle {
+        return burn.run(burn.machine_burn, ShareKeyBundleError!SharedKeyBundle, shareKeyBundleBody, .{ m, arena, io, room, user, url, file, options });
+    }
+
+    fn shareKeyBundleBody(m: *Machine, arena: Allocator, io: std.Io, room: []const u8, user: []const u8, url: []const u8, file: *const attachment.File, options: ShareKeyBundleOptions) ShareKeyBundleError!SharedKeyBundle {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const out = try key_bundle.give(&t, arena, io, room, user, url, file, options);
+        try t.commit(.durable);
+        if (out.devices != 0) if (m.ready.fetchSwapRemove(room)) |old| m.gpa.free(old.key);
+        return out;
+    }
+
+    /// Our user has accepted an invitation to `room` that came from `inviter`: for a day a
+    /// bundle of theirs is welcome, whether it is here already or comes later.
+    /// `keyBundles` has it then.
+    pub fn expectKeyBundle(m: *Machine, now_ms: i64, room: []const u8, inviter: []const u8) ExpectKeyBundleError!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try key_bundle.expect(&t, now_ms, room, inviter);
+        try t.commit(.durable);
+    }
+
+    /// The bundles that `expectKeyBundle` lets in and that are here. Ask at the start and
+    /// after each `receiveSync`, and for those that are `ready` download `url` and call
+    /// `importKeyBundle`. The server deletes old files: if there is none,
+    /// `forgetKeyBundle`. No entry for a room: nothing has come, and most inviters send
+    /// nothing. Of the bundles that came before the invitation was accepted 16 are kept
+    /// for each sender and 512 in all, those of strangers go first.
+    pub fn keyBundles(m: *Machine, arena: Allocator, now_ms: i64) Error![]const WaitingKeyBundle {
+        return burn.run(burn.machine_burn, Error![]const WaitingKeyBundle, keyBundlesBody, .{ m, arena, now_ms });
+    }
+
+    fn keyBundlesBody(m: *Machine, arena: Allocator, now_ms: i64) Error![]const WaitingKeyBundle {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        return key_bundle.waiting(&t, arena, now_ms);
+    }
+
+    /// Take the room keys out of the bundle for `room`, whose file is `data` as it was
+    /// downloaded. The memory for it is several times its size: put a limit on the
+    /// download. Keys of other rooms in it are `Imported.refused`.
+    ///
+    /// Only the inviter's word says whose these keys are: what they open has the trust
+    /// `unknown_device`, and `Decrypted.given_by` is to be shown.
+    pub fn importKeyBundle(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, data: []const u8) ImportKeyBundleError!Imported {
+        return burn.run(burn.machine_burn, ImportKeyBundleError!Imported, importKeyBundleBody, .{ m, arena, io, now_ms, room, data });
+    }
+
+    fn importKeyBundleBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, data: []const u8) ImportKeyBundleError!Imported {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        const out = try key_bundle.import(&t, arena, io, now_ms, room, data);
+        try t.commit(.durable);
+        return out;
+    }
+
+    /// Do not wait for a bundle for `room` any longer.
+    pub fn forgetKeyBundle(m: *Machine, room: []const u8) Error!void {
+        return burn.run(burn.machine_burn, Error!void, forgetKeyBundleBody, .{ m, room });
+    }
+
+    fn forgetKeyBundleBody(m: *Machine, room: []const u8) Error!void {
+        var t: Txn = undefined;
+        t.begin(m);
+        defer t.end();
+        try key_bundle.forget(&t, room);
+        try t.commit(.durable);
     }
 
     /// Who said that they keep the key of a session from us, and why. Anybody on

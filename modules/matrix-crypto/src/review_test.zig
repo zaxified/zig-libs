@@ -418,7 +418,7 @@ test "a step sees what it wrote between what was stored, in order" {
     }
 }
 
-test "a store that counted further than a request's id can is refused" {
+test "a store with a count that this module did not write is refused" {
     var w: World = undefined;
     try w.init();
     defer w.deinit();
@@ -436,11 +436,11 @@ test "a store that counted further than a request's id can is refused" {
         var m: machine.Machine = undefined;
         try testing.expectError(error.CorruptStore, m.open(gpa, w.fixed.io(), t0, damaged.store(), alice));
     }
-    for ([_]u64{ 1 << 47, std.math.maxInt(u64), (1 << 47) - 2 }) |n| {
+    for ([_]u64{ 0, 1 << 47, std.math.maxInt(u64), (1 << 47) - 2 }) |n| {
         std.mem.writeInt(u64, @constCast(e.value)[0..8], n, .little);
         var m: machine.Machine = undefined;
         const r = m.open(gpa, w.fixed.io(), t0, w.memory.store(), alice);
-        if (n >= 1 << 47) {
+        if (n == 0 or n >= 1 << 47) {
             try testing.expectError(error.CorruptStore, r);
         } else {
             try r;

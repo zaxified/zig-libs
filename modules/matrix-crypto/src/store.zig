@@ -40,6 +40,10 @@ pub const Table = enum(u8) {
     verifications = 16,
     /// Room keys that are not in the backup yet.
     backup = 17,
+    /// Where the room keys are that members who invite us share, and whose we wait for.
+    key_bundles = 18,
+    /// Olm sessions with devices the server did not list.
+    strangers = 19,
 };
 
 pub const Durability = enum {

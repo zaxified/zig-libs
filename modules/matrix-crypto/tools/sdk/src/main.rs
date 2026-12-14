@@ -19,7 +19,7 @@ use matrix_sdk_crypto::{
     decrypt_room_key_export, encrypt_room_key_export,
     olm::ExportedRoomKey,
     store::types::BackupDecryptionKey,
-    types::{requests::{AnyOutgoingRequest, OutgoingVerificationRequest}, RoomKeyBackupInfo}, CollectStrategy, CrossSigningKeyExport, DecryptionSettings,
+    types::{events::room_key_bundle::RoomKeyBundleContent, requests::{AnyOutgoingRequest, OutgoingVerificationRequest}, RoomKeyBackupInfo}, CollectStrategy, CrossSigningKeyExport, DecryptionSettings,
     EncryptionSettings, EncryptionSyncChanges, LocalTrust, OlmMachine, QrVerificationState, TrustRequirement,
     UserIdentity, Verification, VerificationRequestState,
     matrix_sdk_qrcode::QrVerificationData,
@@ -238,8 +238,12 @@ impl Peer {
                 let room = <&RoomId>::try_from(text(c, "room")?)?;
                 let event = ruma::serde::Raw::from_json(to_raw_value(&c["event"])?);
                 let d = m.decrypt_room_event(&event, room, &settings(c)?).await?;
-                Ok(json!({ "event": d.event, "sender_device": d.encryption_info.sender_device,
-                           "state": d.encryption_info.verification_state }))
+                let mut out = json!({ "event": d.event, "sender_device": d.encryption_info.sender_device,
+                                      "state": d.encryption_info.verification_state });
+                if let Some(f) = &d.encryption_info.forwarder {
+                    out["forwarder"] = json!(f.user_id);
+                }
+                Ok(out)
             }
             "device" => {
                 let user = <&UserId>::try_from(text(c, "user")?)?;
@@ -524,6 +528,40 @@ impl Peer {
                 let keys = decrypt_room_key_export(text(c, "text")?.as_bytes(), text(c, "passphrase")?)?;
                 let r = m.store().import_exported_room_keys(keys, |_, _| {}).await?;
                 Ok(json!({ "new": r.imported_count, "all": r.total_count }))
+            }
+            // Room keys for somebody who is invited: the text of the bundle.
+            "bundle_build" => {
+                let room = <&RoomId>::try_from(text(c, "room")?)?;
+                Ok(to_value(m.store().build_room_key_bundle(room).await?)?)
+            }
+            // `content` is that of `m.room_key_bundle`.
+            "bundle_share" => {
+                let user = <&UserId>::try_from(text(c, "user")?)?;
+                let content: RoomKeyBundleContent = from_value(c["content"].clone())?;
+                let sent = m.share_room_key_bundle_data(user, &CollectStrategy::IdentityBasedStrategy, content).await?;
+                sent.iter().map(|r| Ok(json!({ "id": r.txn_id, "kind": "to_device", "body": to_value(r)? }))).collect()
+            }
+            // Where `user`'s bundle for `room` is, and how to open it.
+            "bundle_where" => {
+                let (room, user) = (<&RoomId>::try_from(text(c, "room")?)?, <&UserId>::try_from(text(c, "user")?)?);
+                Ok(match m.store().get_received_room_key_bundle_data(room, user).await? {
+                    None => Value::Null,
+                    Some(b) => to_value(&b.bundle_data)?,
+                })
+            }
+            "bundle_receive" => {
+                let (room, user) = (<&RoomId>::try_from(text(c, "room")?)?, <&UserId>::try_from(text(c, "user")?)?);
+                let info = m.store().get_received_room_key_bundle_data(room, user).await?.ok_or("no bundle")?;
+                m.store().receive_room_key_bundle(&info, from_value(c["bundle"].clone())?, |_, _| {}).await?;
+                Ok(Value::Null)
+            }
+            // The code with which the key of a session was kept from this device.
+            "withheld" => {
+                let room = <&RoomId>::try_from(text(c, "room")?)?;
+                Ok(match m.store().get_withheld_info(room, text(c, "session_id")?).await? {
+                    None => Value::Null,
+                    Some(w) => json!(w.content.withheld_code()),
+                })
             }
             other => Err(format!("no operation {other}").into()),
         }

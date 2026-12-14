@@ -11,6 +11,7 @@ const account = @import("account.zig");
 const gossip = @import("gossip.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
+const key_bundle = @import("key_bundle.zig");
 const outbox = @import("outbox.zig");
 const public = @import("public.zig");
 const record = @import("record.zig");
@@ -77,6 +78,9 @@ pub const ToDevice = union(enum) {
     /// messages that could not be decrypted may be readable now. The key itself is
     /// only in the store.
     room_key: room_key.Info,
+    /// A member shares the keys of a room with us, as one does before an invitation. If
+    /// our user accepts one from this sender: `Machine.expectKeyBundle`.
+    key_bundle: key_bundle.Arrived,
     /// The name of a secret we asked for. It is stored: cross-signing keys
     /// are in use, others `Machine.secret` returns.
     secret: []const u8,
@@ -137,7 +141,7 @@ pub const ToDevice = union(enum) {
     };
 };
 
-/// Event types that mean something only when they were encrypted.
+/// Event types that mean something only when they were encrypted, and `m.room_key_bundle`.
 const secret_types = [_][]const u8{ "m.room_key", "m.forwarded_room_key", "m.secret.send" };
 
 pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value) txn.Error!ToDevice {
@@ -147,6 +151,7 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
     _ = matrix_json.UserId.parse(sender) catch return ignored(event, .malformed);
     if (!std.mem.eql(u8, event_type, "m.room.encrypted")) {
         for (secret_types) |s| if (std.mem.eql(u8, s, event_type)) return ignored(event, .not_encrypted);
+        if (key_bundle.isType(event_type)) return ignored(event, .not_encrypted);
         if (std.mem.eql(u8, event_type, "m.room_key.withheld")) try room_key.withheld(t, sender, content);
         if (try gossip.requested(t, arena, io, sender, event_type, content)) |asked| return .{ .request = asked };
         if (try verification.received(t, arena, io, now_ms, sender, event_type, content)) |v| return verified(event, v);
@@ -192,6 +197,10 @@ pub fn receive(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, event: Value)
                 .ok => |name| .{ .secret = name },
                 .refused => |why| ignored(event, why),
             };
+            if (key_bundle.isType(m.event_type)) return if (try key_bundle.received(t, arena, now_ms, sender, &sender_key, &m)) |b|
+                .{ .key_bundle = b }
+            else
+                ignored(event, .malformed);
             if (try verification.received(t, arena, io, now_ms, sender, m.event_type, m.content)) |v| return verified(event, v);
             return .{ .decrypted = .{
                 .event = try json.clone(arena, try json.build(t.arena(), .{ .type = m.event_type, .sender = sender, .content = m.content })),
@@ -270,7 +279,7 @@ fn putNewest(t: *Txn, peer: *const Peer, session: *const olm.Session, created_ms
         } else if (oldest == null or s.record.rank < oldest.?.record.rank) oldest = s;
     }
     if (known) return;
-    if (all.len >= max_sessions) return t.delete(.olm_sessions, oldest.?.key);
+    if (all.len >= max_sessions) return drop(t, oldest.?.key);
     // A device has one ed25519 key. Who has the private half of the curve25519 key
     // can claim others; the sessions of those that no listed device has go first.
     const under_key = try sessions(t, try t.key(&.{ &peer.curve25519, peer.user }));
@@ -287,7 +296,71 @@ fn putNewest(t: *Txn, peer: *const Peer, session: *const olm.Session, created_ms
             listed = is_listed;
         }
     }
-    try t.delete(.olm_sessions, oldest.?.key); // `peer` alone has fewer
+    try drop(t, oldest.?.key); // `peer` alone has fewer
+}
+
+/// Sessions with devices the server does not list, of all users together. Anybody can
+/// send us the first message of a session, from as many devices as they like; whom we
+/// share a room with is listed. The oldest goes first.
+pub const max_strangers = 1000;
+
+/// Table `strangers`, under the key of the session.
+pub const Stranger = struct {
+    pub const version = 1;
+    created_ms: i64,
+};
+
+/// What is in the table. Read once in a step.
+pub const Strangers = std.ArrayList(struct { key: []const u8, created_ms: i64 });
+
+fn strangers(t: *Txn) txn.Error!*Strangers {
+    if (t.strangers == null) {
+        const kept = t.kept.allocator();
+        var out: Strangers = .empty;
+        for (try t.scan(.strangers, "")) |e|
+            try out.append(kept, .{ .key = try kept.dupe(u8, e.key), .created_ms = (try record.decode(Stranger, t.arena(), e.value)).created_ms });
+        t.strangers = out;
+    }
+    return &t.strangers.?;
+}
+
+/// The session under `key` is with a device that is not listed (any more).
+fn addStranger(t: *Txn, key: []const u8, created_ms: i64) txn.Error!void {
+    const all = try strangers(t);
+    for (all.items) |s| if (std.mem.eql(u8, s.key, key)) return;
+    while (all.items.len >= max_strangers) {
+        var oldest: usize = 0;
+        for (all.items, 0..) |s, i| if (s.created_ms < all.items[oldest].created_ms) {
+            oldest = i;
+        };
+        const s = all.items[oldest];
+        const curve25519, const ed25519 = .{ try store.part(s.key, 0), try store.part(s.key, 2) };
+        if (curve25519.len != 32 or ed25519.len != 32) return error.CorruptStore;
+        // The server may have listed it since.
+        if (try users.deviceByKeys(t, try store.part(s.key, 1), curve25519[0..32], ed25519[0..32]) == null) try t.delete(.olm_sessions, s.key);
+        try t.delete(.strangers, s.key);
+        _ = all.swapRemove(oldest);
+    }
+    try all.append(t.kept.allocator(), .{ .key = try t.kept.allocator().dupe(u8, key), .created_ms = created_ms });
+    try t.put(.strangers, key, Stranger{ .created_ms = created_ms });
+}
+
+/// The server does not list this device of `user` any more.
+pub fn unlisted(t: *Txn, user: []const u8, r: *const DeviceRecord) txn.Error!void {
+    const peer = Peer.of(user, r) orelse return;
+    for (try sessions(t, try peer.prefix(t))) |s| try addStranger(t, s.key, s.record.created_ms);
+}
+
+/// Forget a session.
+fn drop(t: *Txn, key: []const u8) txn.Error!void {
+    try t.delete(.olm_sessions, key);
+    if (try t.getBytes(.strangers, key) == null) return;
+    const all = try strangers(t);
+    for (all.items, 0..) |s, i| if (std.mem.eql(u8, s.key, key)) {
+        _ = all.swapRemove(i);
+        break;
+    };
+    try t.delete(.strangers, key);
 }
 
 /// A message that was decrypted, before anything of it is kept.
@@ -312,7 +385,7 @@ const Opened = struct {
             var r = found.record;
             r.new_sessions +|= 1;
             try t.put(.devices, found.key, r);
-        }
+        } else try addStranger(t, try peer.key(t, &o.session.sessionId()), o.created_ms);
         t.adopt(a);
         o.account = null;
     }
@@ -431,9 +504,27 @@ fn wedged(t: *Txn, now_ms: i64, sender: []const u8, sender_key: *const [32]u8) t
     }
 }
 
-pub fn hasSession(t: *Txn, user: []const u8, r: *const DeviceRecord) txn.Error!bool {
+fn hasSession(t: *Txn, user: []const u8, r: *const DeviceRecord) txn.Error!bool {
     const peer = Peer.of(user, r) orelse return false;
     return (try sessions(t, try peer.prefix(t))).len != 0;
+}
+
+/// Whether something can be encrypted for a device, whose key in the table `devices` is
+/// `key`.
+pub const Reach = enum {
+    session,
+    /// `outgoing` asks for one of its one-time keys.
+    claiming,
+    /// It cannot do Olm, or its server has no key for it. It is asked again later.
+    none,
+};
+
+pub fn reach(t: *Txn, user: []const u8, key: []const u8, r: *const DeviceRecord) txn.Error!Reach {
+    if (!r.olm or r.curve25519 == null) return .none;
+    if (try hasSession(t, user, r)) return .session;
+    const open_claim = try t.get(todo.Todo, .claims, key);
+    if (open_claim == null) try todo.mark(t, .claims, key, false);
+    return if (open_claim == null or open_claim.?.failures == 0) .claiming else .none;
 }
 
 pub const EncryptError = txn.Error || error{

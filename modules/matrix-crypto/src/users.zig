@@ -10,6 +10,7 @@ const cross_signing = @import("cross_signing.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
 const machine = @import("machine.zig");
+const olm_channel = @import("olm_channel.zig");
 const record = @import("record.zig");
 const request = @import("request.zig");
 const store = @import("store.zig");
@@ -267,13 +268,16 @@ fn updateDevices(t: *Txn, now_ms: i64, user: []const u8, listed: Value, out: *Ou
         try t.put(.devices, k, new);
         changed = true;
     }
+    var gone: std.ArrayList(DeviceRecord) = .empty;
     for (try t.scan(.devices, try t.key(&.{user}))) |e| {
         const name = try store.part(e.key, 1);
         if (listed.object.contains(name) or isThisDevice(t.m, user, name)) continue;
         try t.delete(.devices, e.key);
+        try gone.append(a, try record.decode(DeviceRecord, a, e.value));
         changed = true;
     }
     if (changed) _ = t.listed_devices.swapRemove(user);
+    for (gone.items) |*r| try olm_channel.unlisted(t, user, r);
     return changed;
 }
 

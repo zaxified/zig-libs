@@ -284,6 +284,38 @@ test "STACKPROBE: no secret left under any call" {
     const file = try probed("exportRoomKeys", Machine.exportRoomKeys, .{ &w.m, a, io, @as([]const u8, passphrase), .{ .rounds = 2 } });
     _ = try probed("importRoomKeys", Machine.importRoomKeys, .{ &w.m, a, io, @as([]const u8, passphrase), file, .{} });
 
+    // Room keys for who is invited, and from who invites.
+    {
+        const K2 = struct {
+            var opens: attachment.File = undefined;
+        };
+        defer K2.opens.wipe();
+        const url: []const u8 = "mxc://example.org/abc";
+        s.gather();
+        const made = (try probed("makeKeyBundle", Machine.makeKeyBundle, .{ &w.m, a, io, @as([]const u8, room), @as([]const u8, bob), &K2.opens })).?;
+        _ = made;
+        for (0..3) |_| {
+            s.gather();
+            Needles.add(&K2.opens.key);
+            if ((try probed("shareKeyBundle", Machine.shareKeyBundle, .{ &w.m, a, io, @as([]const u8, room), @as([]const u8, bob), url, &K2.opens, .{} })).state == .queued) break;
+            try s.pump();
+        } else return error.NeverReady;
+        const given = (try b.makeKeyBundle(a, io, room, alice.user, &K2.opens)).?;
+        while ((try b.shareKeyBundle(a, io, room, alice.user, url, &K2.opens, .{})).state != .queued) try s.pumpOther();
+        try s.pumpOther();
+        s.gather();
+        Needles.add(&K2.opens.key);
+        // It reads and writes no secret, so it has nothing to wipe.
+        _ = try probedAs("expectKeyBundle", Machine.expectKeyBundle, .{ &w.m, t0, @as([]const u8, room), @as([]const u8, bob) }, .{ .burn = false, .residue = false });
+        try s.pump();
+        _ = try s.receive();
+        s.gather();
+        _ = try probed("keyBundles", Machine.keyBundles, .{ &w.m, a, t0 });
+        s.gather();
+        _ = try probed("importKeyBundle", Machine.importKeyBundle, .{ &w.m, a, io, t0, @as([]const u8, room), given.data });
+        _ = try probed("forgetKeyBundle", Machine.forgetKeyBundle, .{ &w.m, @as([]const u8, room) });
+    }
+
     // Another device of ours asks for what we have.
     {
         var second: Other = undefined;

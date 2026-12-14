@@ -162,7 +162,40 @@ const content = try machine.encrypt(arena, now_ms, room, "m.room.message", messa
   session. Somebody who was invited and left between two calls is seen only by
   you: call `discardRoomKey`.
 
+- In a room with thousands of members `prepareRoom` takes milliseconds. It is enough
+  to call it when the members or the settings change and when `encrypt` says
+  `error.RoomNotReady`.
+
 `example/main.zig` is a whole conversation.
+
+## Inviting somebody who may read what was written before
+
+```zig
+// Before the invitation, if the history visibility is .shared or .world_readable.
+var file: matrix_crypto.attachment.File = undefined;
+defer file.wipe();
+if (try machine.makeKeyBundle(arena, io, room, user, &file)) |bundle| {
+    const url = try upload(bundle.data); // the media repository, application/octet-stream
+    while (true) {
+        const s = try machine.shareKeyBundle(arena, io, room, user, url, &file, .{});
+        // Send all of machine.outgoing(), report the answers.
+        if (s.state != .send_outgoing) break; // .blocked: s.blocked says why
+    }
+}
+// Now invite them.
+
+// The other side, when its user accepts an invitation:
+try machine.expectKeyBundle(now_ms, room, inviter);
+// and then, also after each receiveSync:
+for (try machine.keyBundles(arena, now_ms)) |b| if (b.state == .ready) {
+    const got = try machine.importKeyBundle(arena, io, now_ms, b.room, try download(b.url));
+    // got.keys: these sessions can be read now, try their events again.
+};
+```
+
+The keys are worth what the inviter's word is worth: show `Decrypted.given_by` with
+messages that were read with them. The file can be large, put a limit on the download.
+
 
 ## The backup of room keys
 
