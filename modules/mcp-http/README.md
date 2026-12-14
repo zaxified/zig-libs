@@ -86,8 +86,10 @@ deployment, not a hope.
 
 `mcp.Server` is not internally synchronized and `http.Server` serves from
 several connection threads. Inject `Transport.lock` (a `Lock` seam, same shape
-as `jwt.Lock`) to serialize `handleMessage`, or run the server single-threaded.
-Body reads and response framing happen outside the lock.
+as `jwt.Lock`, with the `std.Io.Mutex` example there) to serialize `handleMessage`,
+or run the server single-threaded. The lock is held while a tool runs and while an SSE
+stream's messages are written to the socket, so never a spinlock. Body reads and the
+framing of a JSON response happen outside it.
 
 - **Role:** server. **Platform:** any. **Deps:** `router`,
   `http`, `mcp`, `clock`.

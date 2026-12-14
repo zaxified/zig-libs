@@ -185,4 +185,7 @@ figures are on the card's `**Performance:**` line.
 
 ## Backlog / deferred
 
+- **`current()` on an `Io` that runs several requests on one thread.** As in `requestid` (its Backlog has the shape): the
+  context and the outgoing `tracestate` are `threadlocal`, so a handler that suspends can read another request's. A typed
+  slot of `router.Ctx` would carry them with the request.
 - *BOUNCED (waits-external):* **Level 2 `random-trace-id` flag** — set/keep bit 1 once Level 2 is a recommendation. Effort: trivial. Waits on the spec.

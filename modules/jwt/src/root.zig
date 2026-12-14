@@ -2286,20 +2286,23 @@ fn bootNowS(_: ?*anyopaque) i64 {
 ///
 /// The default `.none` is a no-op — correct for a single-threaded server or
 /// when the caller synchronizes the `Provider` some other way. For the default
-/// threaded `http.Server`, plug a real mutex in (`std.Thread.Mutex` when
-/// threading is enabled), e.g.:
+/// threaded `http.Server`, plug a `std.Io.Mutex` in, e.g.:
 ///
 /// ```zig
-/// var mu: std.Thread.Mutex = .{};
-/// const lock: jwt.Lock = .{
-///     .ctx = &mu,
-///     .lockFn = struct { fn f(c: ?*anyopaque) void {
-///         @as(*std.Thread.Mutex, @ptrCast(@alignCast(c.?))).lock();
-///     } }.f,
-///     .unlockFn = struct { fn f(c: ?*anyopaque) void {
-///         @as(*std.Thread.Mutex, @ptrCast(@alignCast(c.?))).unlock();
-///     } }.f,
+/// const IoLock = struct {
+///     io: std.Io,
+///     mutex: std.Io.Mutex = .init,
+///     fn lock(c: ?*anyopaque) void {
+///         const l: *IoLock = @ptrCast(@alignCast(c.?));
+///         l.mutex.lockUncancelable(l.io);
+///     }
+///     fn unlock(c: ?*anyopaque) void {
+///         const l: *IoLock = @ptrCast(@alignCast(c.?));
+///         l.mutex.unlock(l.io);
+///     }
 /// };
+/// var mu: IoLock = .{ .io = io };
+/// const lock: jwt.Lock = .{ .ctx = &mu, .lockFn = IoLock.lock, .unlockFn = IoLock.unlock };
 /// ```
 pub const Lock = struct {
     ctx: ?*anyopaque = null,

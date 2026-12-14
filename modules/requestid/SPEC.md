@@ -144,6 +144,10 @@ figures, with their date, are the card's `**Performance:**` line; they are not r
 
 ## Backlog / deferred
 
+- **`current()` on an `Io` that runs several requests on one thread.** The ID lives in a `threadlocal`; when a handler
+  suspends, another request's middleware on the same thread replaces it. Go's chi keeps it in the request context. The
+  shape here: the middleware also puts the ID into a typed slot of `router.Ctx` (`setTyped`), with a `fromCtx(ctx)` beside
+  `current()`. `generateInto` / `isAdoptable` already serve an engine that keeps its own state.
 
 ## Anchoring
 

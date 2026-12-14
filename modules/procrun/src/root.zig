@@ -3436,7 +3436,7 @@ fn procStatState(pid: std.posix.pid_t) ?u8 {
     // a single `read(2)`, so one shot is enough — no retry loop needed.
     const posix = std.posix;
     const fd: posix.fd_t = fd: {
-        const rc = posix.system.openat(posix.AT.FDCWD, path, .{}, 0);
+        const rc = posix.system.openat(posix.AT.FDCWD, path, .{}, @as(posix.mode_t, 0));
         switch (posix.errno(rc)) {
             .SUCCESS => break :fd @intCast(rc),
             else => return null, // includes ENOENT: pid already fully gone

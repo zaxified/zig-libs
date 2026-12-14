@@ -133,7 +133,9 @@ pub const meta = .{
 /// Serialization seam for the shared `mcp.Server` under a multi-threaded
 /// `http.Server` (same shape as `jwt.Lock`). Default `.none` is a no-op —
 /// correct for a single-threaded server or an externally-synchronized one.
-/// Plug a real mutex (`std.Thread.Mutex`) in for the default threaded server.
+/// Plug a `std.Io.Mutex` in for the default threaded server (the example is at
+/// `jwt.Lock`). Never a spinlock: the lock is held while a tool runs and while
+/// an SSE stream's messages are written to the socket.
 pub const Lock = struct {
     ctx: ?*anyopaque = null,
     lockFn: *const fn (?*anyopaque) void = noop,
@@ -4480,17 +4482,17 @@ test "a POST whose body ends before its Content-Length is a 400" {
 
 // ── held listens and cancellation over a real socket ───────────────────────
 
-const SpinLock = struct {
-    m: std.atomic.Mutex = .unlocked,
+const IoLock = struct {
+    m: std.Io.Mutex = .init,
     fn lock(ctx: ?*anyopaque) void {
-        const self: *SpinLock = @ptrCast(@alignCast(ctx.?));
-        lockSpin(&self.m);
+        const self: *IoLock = @ptrCast(@alignCast(ctx.?));
+        self.m.lockUncancelable(testing.io);
     }
     fn unlock(ctx: ?*anyopaque) void {
-        const self: *SpinLock = @ptrCast(@alignCast(ctx.?));
-        self.m.unlock();
+        const self: *IoLock = @ptrCast(@alignCast(ctx.?));
+        self.m.unlock(testing.io);
     }
-    fn iface(self: *SpinLock) Lock {
+    fn iface(self: *IoLock) Lock {
         return .{ .ctx = self, .lockFn = lock, .unlockFn = unlock };
     }
 };
@@ -4579,8 +4581,8 @@ test "held listen: notifications pushed from another thread stream live, finishA
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var spin: SpinLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = spin.iface() };
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4633,8 +4635,8 @@ test "held listen: two listens on one server each get only what they asked for" 
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var spin: SpinLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = spin.iface() };
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4677,8 +4679,8 @@ test "held listen: the client closing ends it and drops the subscription" {
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var spin: SpinLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = spin.iface() };
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4771,8 +4773,8 @@ test "2026-07-28: a client that left while its tools/call waited for the transpo
     var server = try buildServer(gpa);
     defer server.deinit();
     try server.addTool(.{ .name = "slow", .description = "waits for cancellation", .input_schema = "{\"type\":\"object\"}", .handler = slowTool });
-    var spin: SpinLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .lock = spin.iface() };
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = mu.iface() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -4851,7 +4853,7 @@ fn getWire(buf: []u8, sid: []const u8, last_event_id: ?u64) []const u8 {
 const HeldGetRig = struct {
     server: mcp.Server,
     sessions: Sessions,
-    spin: SpinLock = .{},
+    mu: IoLock = .{},
     transport: Transport = undefined,
     r: router.Router = undefined,
     live: Live = undefined,
@@ -4859,8 +4861,8 @@ const HeldGetRig = struct {
     fn start(rig: *HeldGetRig, gpa: std.mem.Allocator, hold_get: bool) !bool {
         rig.server = try buildServer(gpa);
         rig.sessions = Sessions.init(gpa);
-        rig.spin = .{};
-        rig.transport = .{ .gpa = gpa, .server = &rig.server, .sessions = &rig.sessions, .lock = rig.spin.iface(), .hold_get = hold_get };
+        rig.mu = .{};
+        rig.transport = .{ .gpa = gpa, .server = &rig.server, .sessions = &rig.sessions, .lock = rig.mu.iface(), .hold_get = hold_get };
         rig.r = router.Router.init(gpa);
         try rig.r.use(rig.transport.middleware());
         if (!try rig.live.start(&rig.r)) {
@@ -5250,8 +5252,8 @@ test "localhost_protection: a loopback peer with a foreign Host is 403, with a l
     const gpa = testing.allocator;
     var server = try buildServer(gpa);
     defer server.deinit();
-    var spin: SpinLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .lock = spin.iface() };
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .lock = mu.iface() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
@@ -5907,8 +5909,8 @@ test "mutation 2026-11-27: a held listen the client closed is forgotten by mcp, 
     server.push = true;
     var listens = Listens.init(gpa);
     defer listens.deinit();
-    var spin: SpinLock = .{};
-    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = spin.iface() };
+    var mu: IoLock = .{};
+    var transport = Transport{ .gpa = gpa, .server = &server, .listens = &listens, .lock = mu.iface() };
     var r = router.Router.init(gpa);
     defer r.deinit();
     try r.use(transport.middleware());
