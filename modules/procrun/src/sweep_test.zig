@@ -259,7 +259,10 @@ test "a slow consumer loses no tail after the child exited (sweep D8)" {
     }, .{ .ctx = &seen, .on_stdout_line = Tail.onLine, .on_exit = Tail.onExit });
     // One permit, acked 20 ms apart from another thread: delivery takes
     // ~600 ms, far past the 250 ms idle grace, while the child is long gone.
-    var job: AckJob = .{ .h = h, .seen = &seen };
+    // On a `retain`ed copy: the last ack comes after `wait` may have returned.
+    const acker = h.retain();
+    defer acker.release();
+    var job: AckJob = .{ .h = acker, .seen = &seen };
     const th = try std.Thread.spawn(.{}, AckJob.run, .{&job});
     _ = h.wait();
     job.done.store(true, .release);

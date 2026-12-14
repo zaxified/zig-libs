@@ -646,7 +646,7 @@ const PidfdTable = struct {
         for (t.pids, 0..) |p, i| {
             if (t.fds[i] >= 0 and p == pid) {
                 const sig: std.posix.SIG = @fromBackingInt(0);
-                return std.posix.errno(std.os.linux.pidfd_send_signal(t.fds[i], sig, null, 0)) == .SUCCESS;
+                return std.os.linux.errno(std.os.linux.pidfd_send_signal(t.fds[i], sig, null, 0)) == .SUCCESS;
             }
         }
         return false;
@@ -693,7 +693,7 @@ fn stillOurChild(pid: std.posix.pid_t) bool {
     var info: std.os.linux.siginfo_t = undefined;
     const L = std.os.linux;
     const rc = L.waitid(.PID, pid, &info, L.W.NOHANG | L.W.NOWAIT | L.W.EXITED, null);
-    return std.posix.errno(rc) != .CHILD;
+    return std.os.linux.errno(rc) != .CHILD;
 }
 
 /// Like `deliver`, but signals the child's entire process GROUP
@@ -734,7 +734,7 @@ fn childExited(pid: std.posix.pid_t) bool {
     const L = std.os.linux;
     var info = std.mem.zeroes(L.siginfo_t);
     const rc = L.waitid(.PID, pid, &info, L.W.NOHANG | L.W.NOWAIT | L.W.EXITED, null);
-    if (std.posix.errno(rc) == .CHILD) return true;
+    if (std.os.linux.errno(rc) == .CHILD) return true;
     return info.code != 0;
 }
 
@@ -750,7 +750,7 @@ fn waitExitNoReap(child: *std.process.Child) void {
     while (true) {
         var info = std.mem.zeroes(L.siginfo_t);
         const rc = L.waitid(.PID, id, &info, L.W.EXITED | L.W.NOWAIT, null);
-        switch (std.posix.errno(rc)) {
+        switch (std.os.linux.errno(rc)) {
             .INTR => continue,
             else => return, // exited, or not ours to wait for (ECHILD)
         }
@@ -1149,7 +1149,7 @@ fn resolveArgv0ForRlimit(gpa: std.mem.Allocator, io: std.Io, argv0: []const u8, 
         var buf: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
         const candidate = std.mem.printSentinel(&buf, "{s}/{s}", .{ dir, argv0 }, 0) catch continue;
         const rc = std.os.linux.access(candidate, std.posix.X_OK);
-        if (std.posix.errno(rc) != .SUCCESS) continue;
+        if (std.os.linux.errno(rc) != .SUCCESS) continue;
         return try gpa.dupe(u8, candidate);
     }
     return null;
@@ -2138,7 +2138,8 @@ pub const Handle = struct {
     /// (they are then no-ops, and never signal a recycled pid). Call it on a
     /// handle whose `wait` has not returned (the owner's own copy is valid until
     /// then), hand the result to the other thread, and `release` it there.
-    /// `wait` itself, `writeStdin`, `closeStdin` and `ack` keep their rules.
+    /// `ack` too (no effect after the last chunk). `wait` itself, `writeStdin`
+    /// and `closeStdin` keep their rules.
     pub fn retain(h: Handle) Handle {
         _ = h.ctx.refs.fetchAdd(1, .monotonic);
         return h;
@@ -2230,8 +2231,11 @@ pub const Handle = struct {
     }
 
     /// Release one stdout backpressure permit (call after consuming a chunk).
-    /// Keep acking while `wait` runs (it commonly runs on another thread):
-    /// `wait` does not lift backpressure.
+    /// Keep acking while `wait` runs: `wait` does not lift backpressure. A
+    /// thread other than the one in `wait` acks through its own `retain`ed
+    /// copy: `wait` can return, and free a handle nobody retained, between the
+    /// last chunk's callback and that thread's `ack`. From the callback itself
+    /// the plain handle is fine (`wait` joins the reader threads first).
     pub fn ack(h: Handle) void {
         // sweep PR-1: `Semaphore.post` is `permits += 1`, which overflows once
         // `wake` (or a huge `stream_permits`) has saturated the count.
@@ -2320,7 +2324,7 @@ pub const Handle = struct {
     /// reference: a `Handle` that nobody `retain`ed is freed here, and no
     /// method of it may be called afterwards, nor from another thread once
     /// `wait` has started. A `retain`ed copy outlives it and its signalling
-    /// methods stay safe (see `retain`): a watchdog may kill the child while
+    /// methods and `ack` stay safe (see `retain`): a watchdog may kill the child while
     /// this `wait` blocks. Linux marks the child reaped just before the reap,
     /// from the exit it observed without reaping, so no signal can follow it;
     /// other POSIX targets have no non-reaping wait, so a signal racing the

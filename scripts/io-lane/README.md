@@ -48,6 +48,8 @@ scripts/io-lane/lane.sh stacks mqtt "part of a test name"
   - raw blocking system calls in a task stop its executor and the I/O submitted there. `http`'s
     `Hold` and `PeerWatch` do it by design (`modules/http/src/held.zig`), so do the held GET, held listen and
     cancelled-call tests of `mcp-http`, which is built on them;
+  - the same for `procrun`: `run` waits for the child in a raw `waitid`, so with its killer or its sibling
+    runs as tasks the tests of deadlines and of `Cancel` fail at random. Run it with `LANE_THREADS=0`;
   - "Race groups are not supported in blocking mode" (with `LANE_THREADS=0`): zio refuses a wait with a
     time limit on a thread it did not start.
 - `threadlocal` state that lives across a suspension belongs to the thread, not to the task
@@ -60,4 +62,6 @@ scripts/io-lane/lane.sh stacks mqtt "part of a test name"
 | 2026-12-14 | `mqtt` | `Broker.takeover` closed the old connection's transport under the registry spinlock: deadlock when the close suspended |
 | 2026-12-14 | `http` | `shutdownGraceful` closed a connection accepted a moment ago, with its first request on the way; only the thread start-up time had hidden it |
 | 2026-12-14 | `syslog` | `TcpEmitter` waited for a full socket with an empty `net_write`, a wait only on `Io.Threaded`: on io_uring the send span and its deadline never came |
+| 2026-12-14 | `procrun` | five raw Linux syscall results read with `std.posix.errno`, which is wrong once libc is linked (this lane links it for zio): the recycled-pid guard never fired, and the PATH search under an rlimit took the first directory whatever it held. `scripts/checks/check-raw-errno.py` now refuses the pattern |
+| 2026-12-14 | `procrun` | `Handle.ack` was documented for another thread while `wait` runs; the last `ack` could reach the handle `wait` had just freed. It now goes through a `retain`ed copy (contract and the test that did it) |
 | 2026-12-14 | `mcp-http`, `jwt` | documentation: the example for the caller's `Lock` used a mutex std no longer has, and did not say that the lock is held across I/O (a spinlock there is the `mqtt` defect again); now `std.Io.Mutex` |

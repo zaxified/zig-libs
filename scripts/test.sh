@@ -1961,6 +1961,11 @@ phase_checks_fast_tail() {
     # nothing, 2026-12-13). Pure Python, < 1 s.
     step "check-concat-chain" ./scripts/checks/check-concat-chain.py
 
+    # `std.posix.errno` on a raw `std.os.linux.*` result is right only without
+    # libc, which is how every module is tested here; a consumer that links libc
+    # got failures read as success (procrun, 2026-12-14). Pure Python, ~2 s.
+    step "check-raw-errno" ./scripts/checks/check-raw-errno.py
+
     # std's base64 `decode` trusts the caller for the output size; code that
     # only looked at the text's length wrote past a fixed buffer on hostile
     # text in four modules, each found later by a fuzz harness (last:
