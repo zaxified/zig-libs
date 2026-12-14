@@ -208,13 +208,12 @@ pub const Op = enum { put, del };
 /// A tiny test/utility spinlock (pure `std.atomic`) used to make the
 /// single-writer reference sinks safe under concurrent flush.
 const SpinLock = struct {
-    state: std.atomic.Value(u32) = .init(0),
+    state: std.atomic.Mutex = .unlocked,
     fn lock(self: *SpinLock) void {
-        while (self.state.cmpxchgWeak(0, 1, .acquire, .monotonic) != null)
-            std.atomic.spinLoopHint();
+        while (!self.state.tryLock()) std.atomic.spinLoopHint();
     }
     fn unlock(self: *SpinLock) void {
-        self.state.store(0, .release);
+        self.state.unlock();
     }
 };
 

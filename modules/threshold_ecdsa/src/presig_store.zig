@@ -392,16 +392,14 @@ pub const MemoryPresignatureStore = struct {
     map: std.AutoHashMapUnmanaged(PresignatureId, []u8) = .empty,
     /// Held while the map is read or changed (`std.Io.Mutex` would need an `Io` and does
     /// not spin; these sections are short).
-    locked: std.atomic.Value(bool) = .init(false),
+    mutex: std.atomic.Mutex = .unlocked,
 
     fn lock(self: *MemoryPresignatureStore) void {
-        while (self.locked.cmpxchgWeak(false, true, .acquire, .monotonic) != null) {
-            std.atomic.spinLoopHint();
-        }
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
     }
 
     fn unlock(self: *MemoryPresignatureStore) void {
-        self.locked.store(false, .release);
+        self.mutex.unlock();
     }
 
     pub fn init(allocator: std.mem.Allocator) MemoryPresignatureStore {

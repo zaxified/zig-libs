@@ -293,16 +293,14 @@ pub const Disposition = enum {
 // single-threaded offline tests) it is a bare acquire/release.
 
 const Mutex = struct {
-    locked: std.atomic.Value(bool) = .init(false),
+    state: std.atomic.Mutex = .unlocked,
 
     pub fn lock(m: *Mutex) void {
-        while (m.locked.swap(true, .acquire)) {
-            std.atomic.spinLoopHint();
-        }
+        while (!m.state.tryLock()) std.atomic.spinLoopHint();
     }
 
     pub fn unlock(m: *Mutex) void {
-        m.locked.store(false, .release);
+        m.state.unlock();
     }
 };
 
@@ -324,7 +322,7 @@ const TxLock = struct {
 
     pub fn tryLock(l: *TxLock) bool {
         if (l.io != null) return l.mutex.tryLock();
-        return !l.spin.locked.swap(true, .acquire);
+        return l.spin.state.tryLock();
     }
 };
 
@@ -4268,12 +4266,13 @@ pub const Broker = struct {
         return false;
     }
 
-    /// Connections a take-over superseded that speak 5.0 and are owed a
-    /// DISCONNECT 0x8E (3.1.4-3), each referenced; told and closed by
-    /// `tellSuperseded` once `mutex` is released — never a write under it.
+    /// Connections a take-over superseded, each referenced; closed by
+    /// `tellSuperseded` once `mutex` is released (5.0: after the DISCONNECT 0x8E
+    /// it is owed, 3.1.4-3). Never a transport call under `mutex`: one may suspend
+    /// its task, and under an `Io` that runs several tasks on a thread the next one
+    /// to want this spinlock then spins where the holder would have to resume.
     const Superseded = struct {
-        conns: [4]*Connection = undefined,
-        n: usize = 0,
+        conn: ?*Connection = null,
     };
 
     fn takeover(b: *Broker, newconn: *Connection, owed: *Superseded) void {
@@ -4289,17 +4288,14 @@ pub const Broker = struct {
             if (std.mem.eql(u8, other.clientId(), id)) {
                 b.dropSubscriptions(other);
                 other.state = .disconnected;
-                if (other.version == .v5 and owed.n < owed.conns.len) {
-                    // A reference keeps it alive until it has been told.
-                    _ = other.refs.fetchAdd(1, .acquire);
-                    owed.conns[owed.n] = other;
-                    owed.n += 1;
-                    continue;
-                }
-                // FIX C: wake its (possibly keep_alive_0, forever-blocked) read
-                // loop. We do NOT free it here — its own owner thread frees it
-                // via `remove`; that path drains references safely.
-                other.transport.close();
+                // `tellSuperseded` wakes its (possibly keep_alive_0, forever-blocked)
+                // read loop (FIX C). It is NOT freed here — its own owner thread
+                // frees it via `remove`, which waits for this reference.
+                _ = other.refs.fetchAdd(1, .acquire);
+                owed.conn = other;
+                // At most one: an id is claimed under `mutex`, and each claim ends
+                // the one before it.
+                return;
             }
         }
     }
@@ -4311,17 +4307,16 @@ pub const Broker = struct {
     /// review F2).
     fn tellSuperseded(b: *Broker, owed: *const Superseded) void {
         _ = b;
-        for (owed.conns[0..owed.n]) |other| {
-            if (other.tx_lock.tryLock()) {
-                defer other.tx_lock.unlock();
-                var buf: [4]u8 = undefined;
-                if (packet.encodePacket(&buf, .v5, .{ .disconnect = .{ .reason_code = .session_taken_over } })) |bytes| {
-                    other.write(bytes) catch {};
-                } else |_| {}
-            }
-            other.transport.close(); // FIX C, as in `takeover`
-            _ = other.refs.fetchSub(1, .release);
+        const other = owed.conn orelse return;
+        if (other.version == .v5 and other.tx_lock.tryLock()) {
+            defer other.tx_lock.unlock();
+            var buf: [4]u8 = undefined;
+            if (packet.encodePacket(&buf, .v5, .{ .disconnect = .{ .reason_code = .session_taken_over } })) |bytes| {
+                other.write(bytes) catch {};
+            } else |_| {}
         }
+        other.transport.close(); // FIX C
+        _ = other.refs.fetchSub(1, .release);
     }
 
     fn handleSubscribe(b: *Broker, conn: *Connection, s: packet.Subscribe, now: i64) Error!void {
@@ -11630,22 +11625,32 @@ test "InlineSubscriber: filters, retained, server publishes, $SYS, unsubscribe, 
 }
 
 /// A transport that notes whether the broker's registry lock was free while it
-/// was being written to (R-MQ-9: a refusal used to be written under it).
+/// was being written to or closed (R-MQ-9: a refusal used to be written under it).
 const LockProbeTransport = struct {
     broker: *Broker,
     writes: usize = 0,
+    closes: usize = 0,
     lock_was_free: bool = true,
 
     fn transport(m: *LockProbeTransport) Transport {
-        return .{ .ctx = m, .writeFn = writeFn };
+        return .{ .ctx = m, .writeFn = writeFn, .closeFn = closeFn };
     }
 
     fn writeFn(ctx: *anyopaque, bytes: []const u8) TransportError!void {
         _ = bytes;
         const m: *LockProbeTransport = @ptrCast(@alignCast(ctx));
         m.writes += 1;
-        // A spinlock: held means `locked` is set; never touch it.
-        if (m.broker.mutex.locked.load(.acquire)) m.lock_was_free = false;
+        m.look();
+    }
+
+    fn closeFn(ctx: *anyopaque) void {
+        const m: *LockProbeTransport = @ptrCast(@alignCast(ctx));
+        m.closes += 1;
+        m.look();
+    }
+
+    fn look(m: *LockProbeTransport) void {
+        if (@atomicLoad(std.atomic.Mutex, &m.broker.mutex.state, .acquire) == .locked) m.lock_was_free = false;
     }
 };
 
@@ -11666,6 +11671,30 @@ test "a CONNECT refused for the session limit is written outside the registry lo
     try testing.expectEqual(@as(usize, 1), probe.writes); // the CONNACK refusal
     try testing.expect(probe.lock_was_free);
     try testing.expectEqual(@as(usize, 1), b.sessionCount());
+}
+
+test "a connection superseded by a take-over is closed outside the registry lock, 3.1.1 and 5.0" {
+    for ([_]packet.Version{ .v3_1_1, .v5 }) |version| {
+        var b = Broker.init(testing.allocator, .{});
+        defer b.deinit();
+        var buf: [128]u8 = undefined;
+        var old = LockProbeTransport{ .broker = &b };
+        const first = try b.accept(old.transport());
+        try b.feed(first, try packet.encodeConnect(&buf, .{ .client_id = "dup", .version = version }));
+        try testing.expectEqual(Disposition.keep, try b.process(first, 0));
+        const greeted = old.writes;
+
+        var t2 = TestTransport{};
+        const second = try b.accept(t2.transport());
+        try b.feed(second, try packet.encodeConnect(&buf, .{ .client_id = "dup", .version = version }));
+        try testing.expectEqual(Disposition.keep, try b.process(second, 0));
+        try testing.expectEqual(@as(usize, 1), old.closes);
+        try testing.expect(old.lock_was_free);
+        // 5.0 is told first (DISCONNECT 0x8E), 3.1.1 has no such packet.
+        try testing.expectEqual(greeted + @intFromBool(version == .v5), old.writes);
+        try testing.expectEqual(@as(u32, 0), first.refs.load(.acquire));
+        b.remove(first);
+    }
 }
 
 test "Shared Subscription groups live in a trie: wildcard shapes, $-topics, many groups, pruning (R-MQ-7)" {
