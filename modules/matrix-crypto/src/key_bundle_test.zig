@@ -143,7 +143,7 @@ test "matrix-sdk-crypto reads a room with our bundle, and we with its" {
     const waiting = try w.m.keyBundles(a, t0);
     try testing.expectEqual(1, waiting.len);
     try testing.expectEqualDeep(machine.WaitingKeyBundle{ .room = his, .sender = bob, .url = his_url, .state = .ready }, waiting[0]);
-    const got = try w.m.importKeyBundle(a, io, his, bundle);
+    const got = try w.m.importKeyBundle(a, io, t0, his, bundle);
     try testing.expectEqual(1, got.keys.len);
     try testing.expectEqualStrings(bob, got.keys[0].given_by.?);
     const d = try w.m.decrypt(a, his, his_open, .{});
@@ -220,7 +220,7 @@ const Two = struct {
     }
 
     fn import(p: *Two, data: []const u8) Machine.ImportKeyBundleError!machine.Imported {
-        return p.b.m.importKeyBundle(p.w.a(), p.w.fixed.io(), room, data);
+        return p.b.m.importKeyBundle(p.w.a(), p.w.fixed.io(), t0, room, data);
     }
 };
 
@@ -402,6 +402,7 @@ test "a bundle waits for the invitation, and the invitation for a day, also over
     try testing.expectEqual(.ready, (try p.state(t0 + key_bundle.expected_for_ms)).?);
     try testing.expectEqual(null, try p.state(t0 + key_bundle.expected_for_ms + 1));
     try testing.expectEqual(null, try p.state(t0 - 1));
+    try testing.expectError(error.NoKeyBundle, p.b.m.importKeyBundle(a, p.w.fixed.io(), t0 + key_bundle.expected_for_ms + 1, room, up.made.data));
     // Not the file that was shared. It can be tried again.
     const other = try a.dupe(u8, up.made.data);
     other[3] ^= 1;
@@ -422,6 +423,10 @@ test "a bundle waits for the invitation, and the invitation for a day, also over
     // Our user gives up.
     for ([_][]const u8{ room, "!elsewhere:example.org", "!never:example.org" }) |r| try p.b.m.forgetKeyBundle(r);
     try testing.expectEqual(0, try storedIn(&p.w, &p.b.memory, .key_bundles));
+    // A damaged store: an invitation from nobody is no bundle of one.
+    const nobody: store.Store.Op = .{ .table = .key_bundles, .key = try store.join(a, &.{ room, "" }), .value = try record.encode(a, key_bundle.Expected{ .inviter = "", .since_ms = t0 }) };
+    try p.b.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{nobody}, .durable);
+    try testing.expectError(error.CorruptStore, p.import(up.made.data));
     try testing.expectError(error.InvalidRoomId, p.b.m.expectKeyBundle(t0, "room", alice.user));
     try testing.expectError(error.InvalidUserId, p.b.m.expectKeyBundle(t0, room, bob));
 }
@@ -622,7 +627,7 @@ test "a history is shared only if everybody who gave us its key says so" {
     try testing.expectEqual(2, up.made.withheld);
 }
 
-test "bundles nobody waits for are limited, and the oldest gives way" {
+test "bundles nobody waits for are limited, and the oldest gives way, strangers' first" {
     var p: Two = undefined;
     try p.init();
     defer p.deinit();
@@ -665,8 +670,12 @@ test "bundles nobody waits for are limited, and the oldest gives way" {
     for (0..key_bundle.max_remembered) |i| try shelf.put("!many:example.org", try a.print("@u{d}:example.org", .{i}), t0 + 9 - @as(i64, @intCast(i % 300)));
     for (try p.b.memory.store().scan(a, .key_bundles, "", null, 5000)) |e| if (std.mem.eql(u8, try store.part(e.key, 1), alice.user))
         try p.b.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{.{ .table = .key_bundles, .key = e.key, .value = null }}, .durable);
+    // The oldest of all is of a user whom Bob follows.
+    try shelf.put("!many:example.org", "@u5:example.org", t0 - 500);
+    try p.b.m.trackUsers(&.{"@u5:example.org"});
     _ = try p.give();
     _ = try p.b.sync();
+    try testing.expect(try shelf.has("!many:example.org", "@u5:example.org"));
     try testing.expectEqual(1 + key_bundle.max_remembered, try storedIn(&p.w, &p.b.memory, .key_bundles)); // and one expectation
     try testing.expect(try shelf.has(room, alice.user));
     try testing.expect(!try shelf.has("!many:example.org", "@u299:example.org"));

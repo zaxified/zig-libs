@@ -34,6 +34,7 @@ gate for compilers before 1.95.
 ## Against a homeserver
 
 `tools/live.sh <tuwunel binary>` starts a homeserver on 127.0.0.1 and runs `tools/interop.zig`:
-our machine under `matrix-client` talks to this program as another user and as a second device.
+our machine under `matrix-client` talks to this program as another user and as a second device,
+and each side gives the other the keys of a room before it invites them.
 `tools/peers.sh` fetches the server and builds this program into `.interop-peers/matrix/bin/`, as the
 CI interop lane does.

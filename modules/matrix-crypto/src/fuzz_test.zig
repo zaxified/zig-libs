@@ -9,7 +9,7 @@
 //!   - `matrix-crypto-input`: what a server and other devices send, damaged at
 //!     random: to-device events, the JSON inside Olm messages (room keys,
 //!     forwarded keys, secrets, verification messages), room events, the QR codes
-//!     our user scans, backups, answers to our requests, between steps of our user. No call
+//!     our user scans, backups, key bundles of an inviter, answers to our requests, between steps of our user. No call
 //!     may fail that has no reason to, no key may be there that nobody signed,
 //!     nothing may be verified without the genuine `mac`, the secret of our code or
 //!     the keys of theirs, and the machine must open again from its store.
@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const testkit = @import("testkit");
+const attachment = @import("attachment.zig");
 const matrix_backup = @import("matrix-backup");
 const matrix_json = @import("matrix-json");
 const backup_test = @import("backup_test.zig");
@@ -64,6 +65,8 @@ const Start = struct {
     vouched: bool = false,
     /// What the server says of the backup, and what is in it.
     backup: ?struct { info: Value, keys: Value } = null,
+    /// The room keys bob shares with his invitation, and the file the machine heard of.
+    bundle: ?struct { from: *const Fake, keys: Value, data: []const u8 } = null,
     /// How many of `events` and `timeline` the machine has read.
     seen: [2]usize = .{ 0, 0 },
 };
@@ -200,6 +203,32 @@ const Template = struct {
             next.memory = try copy(testing.allocator, &w.memory);
             try t.starts.append(testing.allocator, next);
         }
+        // Bob has an identity, his invitation was accepted and his message is here.
+        const person = w.person(bob, 60);
+        try person.publish();
+        try person.signDevice("BOBDEVICE");
+        try w.m.expectKeyBundle(t0, room, bob);
+        try w.sync(&.{bob}, &.{});
+        try w.pumpAll();
+        var next = t.starts.items[0];
+        const keys_of_bundle = try json.build(a, .{ .room_keys = Value{ .array = .init(a) }, .withheld = Value{ .array = .init(a) } });
+        for ([_]*room_test.Member{ &p.b, &p.other }, exported) |m, content| {
+            var v = try json.clone(a, content);
+            try v.object.put(a, "room_id", .{ .string = room });
+            try v.object.put(a, "session_id", .{ .string = try m.sessionId() });
+            try keys_of_bundle.object.getPtr("room_keys").?.array.append(v);
+        }
+        var notice = try json.clone(a, json.get(events.items[events.items.len - 1], "content").?);
+        try notice.object.put(a, "code", .{ .string = "m.history_not_shared" });
+        try notice.object.put(a, "session_id", .{ .string = "another" });
+        try keys_of_bundle.object.getPtr("withheld").?.array.append(notice);
+        const data = try a.dupe(u8, try json.text(a, keys_of_bundle));
+        try p.b.f.send("m.room_key_bundle", try bundleMessage(a, io, data));
+        _ = try w.receive(t0);
+        if ((try w.m.keyBundles(a, t0))[0].state != .ready) return error.NotReady;
+        next.bundle = .{ .from = &p.b.f, .keys = keys_of_bundle, .data = data };
+        next.memory = try copy(testing.allocator, &w.memory);
+        try t.starts.append(testing.allocator, next);
     }
 
     /// One start after every step of a whole verification, by emoji or with the
@@ -239,6 +268,13 @@ const Template = struct {
         }
     }
 };
+
+/// What names the file that `data` becomes.
+fn bundleMessage(a: Allocator, io: std.Io, data: []u8) !Value {
+    var file: attachment.File = undefined;
+    try attachment.encrypt(&file, io, data);
+    return json.build(a, .{ .room_id = room, .file = try file.content(a, "mxc://example.org/bundle") });
+}
 
 /// `gossip_test.backup_key` is the genuine private key.
 fn genuineKey() matrix_backup.backup.DecryptionKey {
@@ -304,7 +340,7 @@ fn damage(src: anytype, a: Allocator, v: *Value) Allocator.Error!void {
                     return;
                 },
                 1 => {
-                    const value = o.values()[i];
+                    const value = try json.clone(a, o.values()[i]); // what is in it must not be changed twice
                     return o.put(a, words[src.index(words.len)], value);
                 },
                 else => at = &o.values()[i],
@@ -313,7 +349,7 @@ fn damage(src: anytype, a: Allocator, v: *Value) Allocator.Error!void {
         .array => |*l| {
             if (l.items.len == 0 or src.index(16) == 0) break;
             const i = src.index(l.items.len);
-            if (src.index(16) == 0) return l.append(l.items[i]);
+            if (src.index(16) == 0) return l.append(try json.clone(a, l.items[i]));
             at = &l.items[i];
         },
         else => break,
@@ -526,6 +562,59 @@ const Run = struct {
         }
     }
 
+    /// An invitation and the room keys that come with it.
+    fn keyBundle(r: *Run, src: anytype) !void {
+        const b = r.start.bundle.?;
+        const io = r.fixed.io();
+        switch (src.index(8)) {
+            0 => r.m.expectKeyBundle(r.now_ms, if (src.index(4) == 0) words[src.index(words.len)] else room, if (src.index(4) == 0) words[src.index(words.len)] else bob) catch |err| switch (err) {
+                error.InvalidRoomId, error.InvalidUserId => {},
+                else => return err,
+            },
+            1 => try r.m.forgetKeyBundle(room),
+            2 => {
+                var file: attachment.File = undefined;
+                const carol = "@carol:example.org";
+                const who = if (src.value(bool)) bob else carol;
+                const made = try r.m.makeKeyBundle(r.a, io, room, who, &file) orelse return driver.hit("no bundle of ours");
+                driver.hit("bundle of ours");
+                try testing.expect(made.keys + made.withheld != 0);
+                const s = try r.m.shareKeyBundle(r.a, io, room, who, "mxc://example.org/ours", &file, .{});
+                switch (s.state) {
+                    inline else => |tag| driver.hit("bundle " ++ @tagName(tag)),
+                }
+            },
+            else => {
+                // Mostly a new one, otherwise the file that is known already.
+                const data = if (src.index(4) == 0) try r.a.dupe(u8, b.data) else blk: {
+                    var server = r.start.server.*;
+                    server.arena = r.a;
+                    var from = b.from.*;
+                    from.s = &server;
+                    const data = try r.a.dupe(u8, try json.text(r.a, try perhaps(src, r.a, b.keys)));
+                    const content = try bundleMessage(r.a, io, data);
+                    try r.deliver(try from.seal(try json.text(r.a, try perhaps(src, r.a, try from.payload("m.room_key_bundle", content)))));
+                    break :blk data;
+                };
+                if (src.index(16) == 0) data[src.index(data.len)] ^= 1;
+                const got = r.m.importKeyBundle(r.a, io, r.now_ms, room, data) catch |err| return switch (err) {
+                    error.NoKeyBundle => driver.hit("no such bundle"),
+                    error.UntrustedSender => driver.hit("bundle not trusted"),
+                    error.WrongHash => driver.hit("another file"),
+                    error.MalformedKeyBundle => driver.hit("malformed bundle"),
+                    else => err,
+                };
+                driver.hit("bundle imported");
+                for (got.keys) |k| {
+                    driver.hit("key of a bundle");
+                    try testing.expectEqualStrings(bob, k.given_by.?);
+                    try testing.expectEqual(null, k.sender);
+                }
+                try testing.expectEqual(0, (try r.m.keyBundles(r.a, r.now_ms)).len);
+            },
+        }
+    }
+
     fn allowed(err: anyerror) anyerror!void {
         return switch (err) {
             error.CorruptStore, error.Conflict, error.StoreFailed, error.OutOfMemory => err,
@@ -637,6 +726,7 @@ const Run = struct {
         };
         // Everything that was stored can be read again.
         const before = (try r.m.verifications(a)).len;
+        _ = try r.m.keyBundles(a, r.now_ms);
         _ = try r.m.outgoing(a, r.fixed.io(), r.now_ms);
         _ = try r.m.prepareRoom(a, r.fixed.io(), r.now_ms, room, &.{bob}, .{ .history_visibility = .shared });
         r.m.deinit();
@@ -663,7 +753,7 @@ fn fuzzInput(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     const all = try starts();
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const start = &all[if (src.index(3) == 0) src.index(3) else src.index(all.len)];
+    const start = &all[if (src.index(2) == 0) src.index(4) else src.index(all.len)];
     var r: Run = .{
         .m = undefined,
         .memory = try copy(gpa, &start.memory),
@@ -680,11 +770,11 @@ fn fuzzInput(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
     r.m.scans_codes = start.codes;
     for (0..1 + src.index(6)) |_| switch (src.valueRangeAtMost(u8, 0, 13)) {
         0...3 => if (start.timeline.len != 0) try r.timeline(src) else try r.plain(src),
-        4, 5 => if (start.sealed.len != 0) try r.sealed(src) else try r.user(src),
+        4, 5 => if (start.bundle != null and src.value(bool)) try r.keyBundle(src) else if (start.sealed.len != 0) try r.sealed(src) else try r.user(src),
         6, 7 => if (start.rooms.len != 0) try r.roomEvent(src) else try r.user(src),
         8, 9 => try r.answer(src),
         10 => try r.user(src),
-        11, 12 => if (start.backup != null) try r.backup(src) else try r.user(src),
+        11, 12 => if (start.bundle != null and src.index(4) != 0) try r.keyBundle(src) else if (start.backup != null) try r.backup(src) else try r.user(src),
         else => r.now_ms += src.valueRangeAtMost(i64, -60_000, 200_000),
     };
     try r.check();
@@ -761,6 +851,15 @@ fn work(src: anytype, m: *machine.Machine, a: Allocator, io: std.Io, start: *con
         _ = try m.backup(a);
         try m.createBackup(io);
         _ = try m.outgoing(a, io, t0);
+    }
+    if (start.bundle) |b| {
+        for (try m.keyBundles(a, t0)) |k| if (k.state == .ready) driver.hit("bundle to import");
+        if (m.importKeyBundle(a, io, t0, room, b.data)) |_| driver.hit("bundle imported") else |err| if (err == error.CorruptStore) return err;
+        var file: attachment.File = undefined;
+        if (try m.makeKeyBundle(a, io, room, "@carol:example.org", &file) != null)
+            _ = try m.shareKeyBundle(a, io, room, bob, "mxc://example.org/ours", &file, .{});
+        try m.expectKeyBundle(t0, "!other:example.org", bob);
+        try m.forgetKeyBundle(room);
     }
     for (start.rooms) |e| _ = m.decrypt(a, room, e, .{}) catch |err| if (err == error.CorruptStore) return err;
     for (0..3) |_| {

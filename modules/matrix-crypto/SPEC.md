@@ -22,13 +22,13 @@ Surveyed 2026-12-13 per `SURVEY-PLAYBOOK.md`: the reference by its sources and b
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [matrix-org/matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) `matrix-sdk-crypto` — **reference** | Rust | Apache-2.0 | 2.4k | 0.20.0 (2026-11-25) | The same machine: requests out, answers in. Beyond ours: room keys shared on invitation, a store in SQLite or IndexedDB, and the proposals below. Element's clients use it, also as [wasm](https://github.com/matrix-org/matrix-sdk-crypto-wasm). |
+| [matrix-org/matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk) `matrix-sdk-crypto` — **reference** | Rust | Apache-2.0 | 2.4k | 0.20.0 (2026-11-25) | The same machine: requests out, answers in. Beyond ours: a store in SQLite or IndexedDB, and the proposals below. Element's clients use it, also as [wasm](https://github.com/matrix-org/matrix-sdk-crypto-wasm). |
 | [mautrix/go](https://github.com/mautrix/go) `crypto` | Go | MPL-2.0 | 0.7k | v0.33.0 (2026-11-16) | An `OlmMachine` for bots and bridges with a store in SQL. |
 | [matrix-nio/matrix-nio](https://github.com/matrix-nio/matrix-nio) | Python | ISC | 0.7k | 2026-10 | A whole client library with encryption inside. |
 | [connect2x-de/trixnity](https://github.com/connect2x-de/trixnity) | Kotlin | Apache-2.0 | 51 | 2026-12 | A whole client library; its encryption is a module of its own. |
 | Zig ecosystem | Zig | — | — | — | No Matrix library found (GitHub search, 2026-12-13). |
 
-**Where we are ahead:** the differences 1, 3, 6, 10, 15, 16, 19, 20, 21, 22 and 32 below are each something the reference leaves open to a crash, a server or a room member. **Where we are behind:** no room keys on invitation (→ Backlog); the application brings a durable store (`Store` has three functions; `SealedStore` encrypts what goes into it).
+**Where we are ahead:** the differences 1, 3, 6, 10, 15, 16, 19, 20, 21, 22, 32 and 35 below are each something the reference leaves open to a crash, a server or a room member. **Where we are behind:** the application brings a durable store (`Store` has three functions; `SealedStore` encrypts what goes into it).
 
 ## What this module is, and what it is not
 
@@ -169,6 +169,21 @@ A device that is served late gets the session from its current place, not from t
 - **The key again** to a device that made a new Olm session with us, or has another curve25519 key.
 - **`m.room_key.withheld`** tells a device why: `m.blacklisted` or `m.unverified` once per session, `m.no_olm` without room and session, once until a key could be sent to it.
 - What each device was sent (`Table.shares`) is written with the request and becomes `sent` with the server's answer.
+- **Cost** of a call that finds nothing to do (ReleaseFast, `MemoryStore`, one device per member, 2026-12-14): 4 to 5 µs a member, 0.4 ms with 100 members, 7.5 ms with 2 000, 25 ms with 5 000; it reads the devices of all members. `encrypt` takes 0.15 ms whatever the size. A client that calls `prepareRoom` only when the members or the settings change and when `encrypt` says `error.RoomNotReady` pays that once for each change; devices that were left out are then tried again at the next such call. A result kept in memory would save the same and no more, so there is none.
+
+### Room keys for somebody who is invited
+
+Section "Sharing keys between users": whoever invites may give the new member the keys of what was written before. `makeKeyBundle` collects them into a file, the caller uploads it, `shareKeyBundle` tells the devices of the invited user where it is and how to open it, and then the invitation goes out. On the other side `expectKeyBundle` is called when our user accepts an invitation, `keyBundles` names what has come, the caller downloads it, and `importKeyBundle` takes the keys.
+
+- **What is in it**: every session of the room whose makers let later members read (`shared_history` in the key as its sender gave it). If a key came from several devices as their own, all of them must allow it. The other sessions are named in `withheld` with `m.history_not_shared`, and so are those a bundle for us had withheld. A bundle without a key and without such a name is not made.
+- **Who gets it**: devices their owner signed, whatever `setLocalTrust` says; `only_verified` asks for a user we verified as well. A changed identity blocks, as for a message. The running session is in the bundle too, so the invited user counts as a member from then on: if `prepareRoom` does not find them among the members, the room gets a new session.
+- **Who may give it to us**: a bundle is taken only from the user whose invitation our user accepted less than a day ago, and only if the sender signed the device it came from, then or now, and has no changed identity. Before that it is only kept, because the message can come before the invitation is seen. Anybody can send one: 16 are kept of one sender and 512 of all; those of users we do not follow and whose devices are not signed go first, then the oldest, never one our user waits for.
+- **What its keys are worth**: the giver can have invented them. What they open has the trust `unknown_device`, and `Decrypted.given_by` names the giver. A key that is here already stays; a later one from a device of the sender itself takes its place.
+- The event is also read under the name it had before the specification, `io.element.msc4268.room_key_bundle`; the SDK reads the one we write.
+
+### Olm sessions with strangers
+
+Whoever has a one-time or fallback key of ours can make Olm sessions under any sender key of their own. Those with devices that the server does not list, not yet or not any more, are noted in `Table.strangers`, 1 000 at most. When there is one more, the note of the oldest goes, and its session too unless the server has listed the device since.
 
 | Crash between | After the restart | Cost |
 |---|---|---|
@@ -184,6 +199,8 @@ A device that is served late gets the session from its current place, not from t
 | the answer of `/keys/query` or `/keys/claim` and `completed` | the question is still open | asked again; one one-time key of the other device is lost |
 | the server making a new backup and `completed` | the private key and the request are in the store | a second new backup; the first one stays on the server, empty |
 | the server taking keys for the backup and `completed` | the keys still wait | sent again; the server keeps the better of two |
+| `makeKeyBundle` and `shareKeyBundle` | nothing of the bundle is stored | a file on the server that nobody can open; make it again |
+| the download of a bundle and `importKeyBundle` | the bundle still waits | downloaded again |
 | two steps of a verification | the step and the messages it sends are one commit | none: it goes on; if the other side gave up meanwhile, its cancellation is in the next `/sync` |
 | the server taking a request for a verification in a room, and `completed` | the request is in the store | sent again with the same transaction id, the server answers with the same event; or the event is read first |
 | the server's answer of `/keys/upload` and `completed` | the keys still marked as not uploaded | the same upload again; if another device claimed one of those keys meanwhile, a second claim of it fails once |
@@ -224,6 +241,9 @@ A device that is served late gets the session from its current place, not from t
 32. **The server's refusal of room keys ends the use of the backup.** The SDK makes the same request again.
 33. **Base64 with unused bits set is refused**, also in the file of an event (RFC 4648 section 3.5 leaves the choice). The SDK reads it.
 34. **`SealedStore` does not hide names.** The SDK's SQLite store keeps a keyed hash of them. The machine reads users, rooms and session ids out of the names when it goes through a table; a store that hashes them has to keep them in the value as well, which the one who writes the store can do.
+35. **Who got the running key in a bundle and never becomes a member ends the session.** The SDK does not note who got a bundle.
+36. **Bundles nobody waits for are limited.** The SDK keeps every one.
+37. **A bundle from a device that does not say its keys in the message is kept** and judged by the server's list. The SDK ignores it.
 
 Like the SDK, the fallback key is replaced when it is a week old whether or not the server reports it as used.
 
@@ -237,7 +257,8 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 - Base64 text of an Olm message: 128 KiB; of a room message: 65 536 bytes.
 - Room keys we ask our other devices for: 64 in one room, 512 in all; then the oldest gives way if it is an hour old, or the new one is refused. The SDK has no limit.
 - Requests of other devices that wait: 64 of one device, 512 in all. A secret: 16 KiB of UTF-8.
-- Not limited: the number of Olm sessions with devices we do not know. Whoever has a one-time or fallback key of ours can make one under any sender key of their own, about 400 bytes each; see the backlog.
+- Olm sessions with devices the server does not list: 1 000. A bundle of room keys: no limit of its own, the import takes a multiple of its size in memory, so the download has to have one; its URL: 1 024 bytes.
+- **A wrong key from an inviter stays until the right one comes from its sender**, and can get into the backup until then. Nobody can tell the two apart before a message is read with them, and the first one staying is what keeps a later giver from replacing a right one.
 - Not limited: the number of room keys and of withheld notices. A cap would lose messages, and whoever can send one kind can send the other; `Table.inbound` takes about 600 bytes a key, `Table.replays` about 100 bytes a message.
 - Keys in one request for the backup: 100. An entry of a backup: 16 KiB of ciphertext; that of an honest client has about 1 000 bytes. The `version` of a backup: 255 bytes. Not limited: how many keys a backup or a file has; a backup can be read room by room.
 - Verifications remembered: 8 with one user, 32 with all other users together (those our user asks for come on top, and one in a room may be one more than 8 when the server takes the request late); ended ones make room, the oldest first. Cancellations that others cause by what they send: 32 wait for the server to take them; beyond that the other side is not told and its request ends in time. A request older than ten minutes or more than five in the future is dropped. A `start` that came without a request: 4 KiB; that of an honest client has about 500 bytes. Transaction, event and room ids: 255 bytes. What a camera saw: 2 953 bytes, which is all a QR code holds.
@@ -249,7 +270,7 @@ Like the SDK, the fallback key is replaced when it is a week old whether or not 
 ## Anchoring
 
 - **External anchor:** matrix-sdk-crypto 0.20.0 as the other client (`tools/sdk`). `src/harness.zig` plays the homeserver and fixes our randomness, so a recorded conversation checks both directions without the SDK: our output must be, byte for byte, what it accepted, and its messages must be read.
-- **Live:** `tools/live.sh` runs our machine under `matrix-client`, and the SDK's as another user and as a second device of ours, against a homeserver (tuwunel 2.1.0, run 2026-12-13): messages and files both ways, a restart, verification in the room and between our devices, the private keys given to the new device, the history out of the backup. `MATRIX_LIVE="python3 -I modules/matrix-crypto/tools/sdk_chat.py <matrix-chat>" tools/live.sh …` runs `example-apps/matrix-chat` against the SDK as a chat bot instead (`tools/sdk_bot.py`, 2026-12-14: messages both ways, emoji verification with the same numbers on both sides).
+- **Live:** `tools/live.sh` runs our machine under `matrix-client`, and the SDK's as another user and as a second device of ours, against a homeserver (tuwunel 2.1.0, run 2026-12-14): messages and files both ways, a restart, verification in the room and between our devices, the private keys given to the new device, the history out of the backup, and what was written in a room before the invitation, both ways. `MATRIX_LIVE="python3 -I modules/matrix-crypto/tools/sdk_chat.py <matrix-chat>" tools/live.sh …` runs `example-apps/matrix-chat` against the SDK as a chat bot instead (`tools/sdk_bot.py`, 2026-12-14: messages both ways, emoji verification with the same numbers on both sides).
 
 **Anchor grade:** class A · oracle EXTERNAL
 
@@ -272,17 +293,18 @@ Constant time: `scripts/checks/ctgrind.sh matrix-crypto` runs two machines over 
 | `upload` (device and one-time keys signed) | 1 | std's refusal of the identity point in Ed25519 signing |
 | `share` (a stored room key to a new member in a stored Olm session) | 12 | the stored public key compared with the derived one 3, signing 3, the X25519 identity check 1, std's JSON writer over the room key's base64 5: it takes the same way for every character base64 has |
 | `receive` (a room key in a pre-key message) | 17 | X25519 identity checks 3, MAC and padding verdicts 2, the length of the opened text (its allocation, copy and free) 12 |
-| `signing` (cross-signing keys offered, taken, exported, imported, used) | 66 | at each of the places that need a public key, std's refusal of the identity point and of its encoding; at each signature that and the comparison of the public key with the derived one. The seeds reach nothing else |
+| `signing` (cross-signing keys offered, taken, exported, imported, used) | 64 | at each of the places that need a public key, std's refusal of the identity point and of its encoding; at each signature that and the comparison of the public key with the derived one. The seeds reach nothing else |
 | `sas` (a verification by emoji, both sides) | 2 | the X25519 identity check, once on each side |
 | `code` (a verification by QR code, both sides) | 32 | the same checks of public points as in `signing` 10; std's base64 table read with the secret of our code when the one that came back is compared 22: it stands on the screen, and no key depends on it |
 | `gossip` (the cross-signing keys from one device to another, after `sas`) | 63 | X25519 identity checks 6, the checks of public points 23, MAC and padding verdicts and the length of the opened text 28, std's JSON writer over a seed's base64 6. What arrives is compared by its public key |
-| `room` (a room message both ways) | 20 | stored keys checked when read 4, signing 2, MAC and padding verdicts 2, the length of the opened text 12 |
+| `room` (a room message both ways) | 25 | stored keys checked when read 4, signing 2, MAC and padding verdicts 2, the length of the opened text 17, of which 5 in the arena's request for memory |
+| `bundle` (a room key to an invited user in a bundle, and out of it) | 32 | X25519 identity checks 5, signing 1, std's JSON writer and UTF-8 check over the base64 of the room key and of the file's key 10, the stored room key read back 2, MAC and padding verdicts and the length of the opened message 14 |
 | `backup` (a new backup, a stored room key into it and out of it on another device) | 17 | checks of public points 6, the stored room key read back 2, the padding verdict 1, std's UTF-8 check and JSON writer over a key's base64 8: they take the same way for every character base64 has |
 | `file` (a stored room key into a file under a passphrase and out of it) | 6 | the stored room key read back 2, std's JSON writer over its base64 4 |
 | `attachment` (a file encrypted, its key into an event and out of it, the file decrypted in pieces) | 0 | |
 | `sealed` (a value through a `SealedStore`) | 1 | the tag verdict |
 
-The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share`, 23 in `room`, 69 in `signing`, 33 in `code` and 64 in `gossip`: comparisons of public keys in two steps instead of one, and one more step in copying the opened text.
+The portable build (`CTGRIND_CPU=x86_64`) has 14 in `share`, 28 in `room`, 66 in `signing`, 33 in `code` and 64 in `gossip`: comparisons of public keys in two steps instead of one, and one more step in copying the opened text.
 
 `src/public.zig` names what is declared public: signatures, encrypted messages, the emoji and numbers two users compare, and the text of an opened message with its length. That text is JSON, which no parser reads in constant time; it holds the room key when it is an `m.room_key`, so what `json` and `base64` do with that key once is not covered. The copy in the store and everything computed from it is.
 
@@ -292,6 +314,4 @@ Proposals that are not in the specification (v1.19); the SDK has them, most of t
 
 ## Backlog / deferred
 
-- **A limit for the Olm sessions with unknown devices.** One that drops the oldest of them when there are too many, and never one of a device the server lists for a followed user. What it has to weigh: an unknown device may be known after the next `/keys/query`.
-- **`prepareRoom` reads the devices of all members from the store each time**, also when nothing changed: with thousands of members that is the larger part of writing a message. Needs a measurement first.
-- **Room keys shared on invitation** (section "Sharing keys between users", v1.19): needs the upload of a file with the keys (`attachment`) and a message to each invited device.
+None open.

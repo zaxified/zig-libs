@@ -213,7 +213,7 @@ pub const Record = struct {
 };
 
 /// Table `key_bundles`: `room, ""`.
-const Expected = struct {
+pub const Expected = struct {
     pub const version = 1;
     inviter: []const u8,
     since_ms: i64,
@@ -228,7 +228,17 @@ pub const Known = struct {
     bundles: std.ArrayList(Head) = .empty,
     expected: std.ArrayList(Invitation) = .empty,
 
-    const Head = struct { room: []const u8, sender: []const u8, received_ms: i64 };
+    const Head = struct {
+        room: []const u8,
+        sender: []const u8,
+        received_ms: i64,
+        /// The sender is followed, or had signed the device.
+        known: bool,
+
+        fn goesBefore(h: *const Head, other: *const Head) bool {
+            return if (h.known != other.known) !h.known else h.received_ms < other.received_ms;
+        }
+    };
     const Invitation = struct { room: []const u8, record: Expected };
 
     fn isExpected(k: *const Known, h: *const Head) bool {
@@ -249,7 +259,12 @@ fn known(t: *Txn) txn.Error!*Known {
                 try out.expected.append(kept, .{ .room = room, .record = .{ .inviter = try kept.dupe(u8, x.inviter), .since_ms = x.since_ms } });
             } else {
                 const r = try record.decode(Record, t.arena(), e.value);
-                try out.bundles.append(kept, .{ .room = room, .sender = try kept.dupe(u8, sender), .received_ms = r.received_ms });
+                try out.bundles.append(kept, .{
+                    .room = room,
+                    .sender = try kept.dupe(u8, sender),
+                    .received_ms = r.received_ms,
+                    .known = r.signed_by != null or try users.isTracked(t, sender),
+                });
             }
         }
         t.key_bundles = out;
@@ -273,15 +288,18 @@ pub fn received(t: *Txn, arena: Allocator, now_ms: i64, sender: []const u8, send
     attachment.File.parse(file, content) catch return null;
     const signed = @backingInt(try users.trustOf(t, sender, if (m.device) |*d| &d.record else null, .cross_signing)) >= @backingInt(identity.Trust.unverified_user);
 
+    const is_known = signed or try users.isTracked(t, sender);
+
     const k = try known(t);
     for (k.bundles.items) |*h| {
         if (!std.mem.eql(u8, h.room, room) or !std.mem.eql(u8, h.sender, sender)) continue;
         h.received_ms = now_ms; // a newer one
+        h.known = is_known;
         break;
     } else {
         try makePlace(t, k, sender);
         const kept = t.kept.allocator();
-        try k.bundles.append(kept, .{ .room = try kept.dupe(u8, room), .sender = try kept.dupe(u8, sender), .received_ms = now_ms });
+        try k.bundles.append(kept, .{ .room = try kept.dupe(u8, room), .sender = try kept.dupe(u8, sender), .received_ms = now_ms, .known = is_known });
     }
     try t.put(.key_bundles, try t.key(&.{ room, sender }), Record{
         .key = file.key,
@@ -296,20 +314,21 @@ pub fn received(t: *Txn, arena: Allocator, now_ms: i64, sender: []const u8, send
     return .{ .room = try arena.dupe(u8, room), .sender = try arena.dupe(u8, sender) };
 }
 
-/// One more of `sender` fits. Those our user waits for stay.
+/// One more of `sender` fits. Those our user waits for stay, and those of strangers go
+/// first: anybody can send us one, and our user may not have seen the invitation yet.
 fn makePlace(t: *Txn, k: *Known, sender: []const u8) txn.Error!void {
     var of_sender: usize = 0;
-    var oldest: ?usize = null;
-    var oldest_of_sender: ?usize = null;
+    var first: ?usize = null;
+    var first_of_sender: ?usize = null;
     const all = k.bundles.items;
     for (all, 0..) |*h, i| {
         const theirs = std.mem.eql(u8, h.sender, sender);
         of_sender += @intFromBool(theirs);
         if (k.isExpected(h)) continue;
-        if (oldest == null or h.received_ms < all[oldest.?].received_ms) oldest = i;
-        if (theirs and (oldest_of_sender == null or h.received_ms < all[oldest_of_sender.?].received_ms)) oldest_of_sender = i;
+        if (first == null or h.goesBefore(&all[first.?])) first = i;
+        if (theirs and (first_of_sender == null or h.goesBefore(&all[first_of_sender.?]))) first_of_sender = i;
     }
-    const gone = (if (of_sender >= max_per_sender) oldest_of_sender else if (all.len >= max_remembered) oldest else null) orelse return;
+    const gone = (if (of_sender >= max_per_sender) first_of_sender else if (all.len >= max_remembered) first else null) orelse return;
     const h = k.bundles.swapRemove(gone);
     try t.delete(.key_bundles, try t.key(&.{ h.room, h.sender }));
 }
@@ -371,7 +390,7 @@ pub fn waiting(t: *Txn, arena: Allocator, now_ms: i64) txn.Error![]const Waiting
 }
 
 pub const ImportError = txn.Error || error{
-    /// No invitation to this room was accepted, or its sender has sent no bundle.
+    /// No invitation to this room was accepted within a day, or its sender has sent no bundle.
     NoKeyBundle,
     /// `KeyBundle.state` is not `ready`.
     UntrustedSender,
@@ -381,9 +400,10 @@ pub const ImportError = txn.Error || error{
     MalformedKeyBundle,
 };
 
-pub fn import(t: *Txn, arena: Allocator, io: std.Io, room: []const u8, data: []const u8) ImportError!backup.Imported {
+pub fn import(t: *Txn, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, data: []const u8) ImportError!backup.Imported {
     const kept = t.kept.allocator();
     const expected = try t.get(Expected, .key_bundles, try t.key(&.{ room, "" })) orelse return error.NoKeyBundle;
+    if (expected.over(now_ms)) return error.NoKeyBundle;
     const giver = try kept.dupe(u8, expected.inviter);
     const r = try t.get(Record, .key_bundles, try t.key(&.{ room, giver })) orelse return error.NoKeyBundle;
     if (try stateOf(t, giver, &r) != .ready) return error.UntrustedSender;

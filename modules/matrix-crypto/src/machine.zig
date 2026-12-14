@@ -1012,8 +1012,8 @@ pub const Machine = struct {
     pub const ImportKeyBundleError = key_bundle.ImportError;
 
     /// The keys of `room` for `user`, whom our user is about to invite, so that they can
-    /// read what was written before. Only while the room's history visibility is `shared`
-    /// or `world_readable`. In the bundle are the sessions whose makers allow it, as far
+    /// read what was written before. The machine does not know the room's history
+    /// visibility: call this only while it is `shared` or `world_readable`. In the bundle are the sessions whose makers allow it, as far
     /// as they are here: take those of `room` out of the backup first (`importBackup`).
     /// Null if there are none.
     ///
@@ -1038,6 +1038,7 @@ pub const Machine = struct {
     /// the user signed, whatever `setLocalTrust` says. `encrypt` waits for a
     /// `prepareRoom` afterwards, because `user` can read the room from now on; if
     /// `prepareRoom` does not find them among the members then, it makes a new key.
+    /// `queued` with no `devices` means that nobody gets the keys; `left_out` says why.
     pub fn shareKeyBundle(m: *Machine, arena: Allocator, io: std.Io, room: []const u8, user: []const u8, url: []const u8, file: *const attachment.File, options: ShareKeyBundleOptions) ShareKeyBundleError!SharedKeyBundle {
         return burn.run(burn.machine_burn, ShareKeyBundleError!SharedKeyBundle, shareKeyBundleBody, .{ m, arena, io, room, user, url, file, options });
     }
@@ -1066,7 +1067,9 @@ pub const Machine = struct {
     /// The bundles that `expectKeyBundle` lets in and that are here. Ask at the start and
     /// after each `receiveSync`, and for those that are `ready` download `url` and call
     /// `importKeyBundle`. The server deletes old files: if there is none,
-    /// `forgetKeyBundle`.
+    /// `forgetKeyBundle`. No entry for a room: nothing has come, and most inviters send
+    /// nothing. Of the bundles that came before the invitation was accepted 16 are kept
+    /// for each sender and 512 in all, those of strangers go first.
     pub fn keyBundles(m: *Machine, arena: Allocator, now_ms: i64) Error![]const WaitingKeyBundle {
         return burn.run(burn.machine_burn, Error![]const WaitingKeyBundle, keyBundlesBody, .{ m, arena, now_ms });
     }
@@ -1084,15 +1087,15 @@ pub const Machine = struct {
     ///
     /// Only the inviter's word says whose these keys are: what they open has the trust
     /// `unknown_device`, and `Decrypted.given_by` is to be shown.
-    pub fn importKeyBundle(m: *Machine, arena: Allocator, io: std.Io, room: []const u8, data: []const u8) ImportKeyBundleError!Imported {
-        return burn.run(burn.machine_burn, ImportKeyBundleError!Imported, importKeyBundleBody, .{ m, arena, io, room, data });
+    pub fn importKeyBundle(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, data: []const u8) ImportKeyBundleError!Imported {
+        return burn.run(burn.machine_burn, ImportKeyBundleError!Imported, importKeyBundleBody, .{ m, arena, io, now_ms, room, data });
     }
 
-    fn importKeyBundleBody(m: *Machine, arena: Allocator, io: std.Io, room: []const u8, data: []const u8) ImportKeyBundleError!Imported {
+    fn importKeyBundleBody(m: *Machine, arena: Allocator, io: std.Io, now_ms: i64, room: []const u8, data: []const u8) ImportKeyBundleError!Imported {
         var t: Txn = undefined;
         t.begin(m);
         defer t.end();
-        const out = try key_bundle.import(&t, arena, io, room, data);
+        const out = try key_bundle.import(&t, arena, io, now_ms, room, data);
         try t.commit(.durable);
         return out;
     }

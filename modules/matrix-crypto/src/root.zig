@@ -66,6 +66,7 @@ pub const SealedStore = @import("sealed_store.zig").SealedStore;
 
 test {
     _ = @import("record.zig");
+    _ = @import("txn.zig");
     _ = store;
     _ = request;
     _ = @import("account_test.zig");

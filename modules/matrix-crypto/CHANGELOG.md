@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-14** — From a review of the room keys for who is invited. **Breaking:**
+  `importKeyBundle` takes `now_ms`, and an invitation accepted more than a day ago lets no
+  bundle in. **Behaviour:** when too many bundles wait, those of strangers go first; an
+  import of many room keys takes time in proportion to their number; a store that says it
+  was never written to, but was, is `error.CorruptStore`. `prepareRoom` is measured: 4 to
+  5 µs a member.
 - **2026-12-14** — Room keys for somebody who is invited (spec v1.19, "Sharing keys between
   users"). **New:** `makeKeyBundle`, `shareKeyBundle`, `expectKeyBundle`, `keyBundles`,
   `importKeyBundle`, `forgetKeyBundle`; `ToDevice.key_bundle`; `Decrypted.given_by` with

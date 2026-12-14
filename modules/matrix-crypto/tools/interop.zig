@@ -130,6 +130,18 @@ const Device = struct {
         return out.items;
     }
 
+    /// The encrypted events of the room from the beginning, also those before we came.
+    fn history(d: *Device) ![]const Value {
+        const r = try d.ask(.get, try d.w.a.print("/_matrix/client/v3/rooms/{f}/messages?dir=f&limit=100", .{matrix_crypto.request.PathSegment{ .text = d.w.room }}), null);
+        var out: std.ArrayList(Value) = .empty;
+        for (get(r, "chunk").?.array.items) |e| if (eql(str(e, "type"), "m.room.encrypted")) {
+            var v = e;
+            try v.object.put(d.w.a, "room_id", .{ .string = d.w.room });
+            try out.append(d.w.a, v);
+        };
+        return out.items;
+    }
+
     fn sendPath(d: *Device, event_type: []const u8, txn: []const u8) ![]const u8 {
         return d.w.a.print("/_matrix/client/v3/rooms/{f}/send/{s}/{s}", .{ matrix_crypto.request.PathSegment{ .text = d.w.room }, event_type, txn });
     }
@@ -542,11 +554,8 @@ fn live(w: *World) !void {
     const imported = try w.sdk(.{ .op = "backup_import", .m = second.m, .key = (try alice.m.secret(a, "m.megolm_backup.v1")).?, .version = backup.version, .rooms = rooms });
     std.debug.print("  restored: {s}\n", .{try std.json.Stringify.valueAlloc(a, imported, .{})});
     // It reads the history that it was not there for.
-    const history = get(try second.d.ask(.get, try a.print("/_matrix/client/v3/rooms/{f}/messages?dir=f&limit=100", .{matrix_crypto.request.PathSegment{ .text = w.room }}), null), "chunk").?;
-    for (history.array.items) |*e| {
-        if (!eql(str(e.*, "type"), "m.room.encrypted")) continue;
-        try e.object.put(a, "room_id", .{ .string = w.room });
-        const plain = get(try w.sdk(.{ .op = "decrypt", .m = second.m, .room = w.room, .event = e.*, .require = "untrusted" }), "event").?;
+    for (try second.d.history()) |e| {
+        const plain = get(try w.sdk(.{ .op = "decrypt", .m = second.m, .room = w.room, .event = e, .require = "untrusted" }), "event").?;
         if (!isVerification(plain)) try second.heard.append(a, .{ .content = get(plain, "content").? });
     }
     for ([_][]const u8{ "hello bob", "hello alice", "again 3", "now you know me" }) |text|
@@ -577,7 +586,94 @@ fn live(w: *World) !void {
     try alice.sync();
     try second.sync();
     try check(textOf(alice.heard.items, "all three") != null and textOf(second.heard.items, "all three") != null, "a message for both devices");
+
+    std.debug.print("what was written before the invitation\n", .{});
+    try invited(alice, bob);
+    try invitedBy(alice, bob);
     alice.m.deinit();
+}
+
+/// An encrypted room with a history that later members may read, and nobody else in it.
+fn newRoom(d: *Device) !void {
+    const created = try d.ask(.post, "/_matrix/client/v3/createRoom", try d.w.json(.{
+        .preset = "private_chat",
+        .initial_state = .{
+            .{ .type = "m.room.encryption", .state_key = "", .content = .{ .algorithm = "m.megolm.v1.aes-sha2" } },
+            .{ .type = "m.room.history_visibility", .state_key = "", .content = .{ .history_visibility = "shared" } },
+        },
+    }));
+    d.w.room = str(created, "room_id");
+}
+
+fn invite(from: *Device, to: *Device) !void {
+    const segment: matrix_crypto.request.PathSegment = .{ .text = from.w.room };
+    _ = try from.ask(.post, try from.w.a.print("/_matrix/client/v3/rooms/{f}/invite", .{segment}), try from.w.json(.{ .user_id = to.user }));
+    _ = try to.ask(.post, try from.w.a.print("/_matrix/client/v3/join/{f}", .{segment}), no_members);
+}
+
+/// Bob, with the SDK, reads what we wrote before we invited him.
+fn invited(alice: *Ours, bob: *Theirs) !void {
+    const w = alice.d.w;
+    const a = w.a;
+    try newRoom(&alice.d);
+    alice.members = &.{alice.d.user};
+    try alice.say(try w.json(.{ .msgtype = "m.text", .body = "before bob came" }));
+    var file: matrix_crypto.attachment.File = undefined;
+    const bundle = (try alice.m.makeKeyBundle(a, w.io, w.room, bob.d.user, &file)).?;
+    defer file.wipe();
+    const url = try alice.d.upload(bundle.data);
+    for (0..10) |_| {
+        const s = try alice.m.shareKeyBundle(a, w.io, w.room, bob.d.user, url, &file, .{});
+        try alice.flush();
+        if (s.state == .send_outgoing) continue;
+        try check(s.state == .queued and s.devices == 1, "bob's device gets our bundle");
+        break;
+    } else return error.NeverShared;
+
+    try bob.sync();
+    const where = try w.sdk(.{ .op = "bundle_where", .m = bob.m, .room = w.room, .user = alice.d.user });
+    const got = get(where, "file").?;
+    const plain = try w.sdk(.{ .op = "file_decrypt", .data = try base64(a, try bob.d.download(str(got, "url"))), .file = got });
+    const text = try unbase64(a, plain.string);
+    _ = try w.sdk(.{ .op = "bundle_receive", .m = bob.m, .room = w.room, .user = alice.d.user, .bundle = try std.json.parseFromSliceLeaky(Value, a, text, .{}) });
+    try invite(&alice.d, &bob.d);
+    for (try bob.d.history()) |e| try bob.read(e);
+    try check(textOf(bob.heard.items, "before bob came") != null, "the SDK reads what we wrote before");
+    alice.members = &.{ alice.d.user, bob.d.user };
+    try alice.say(try w.json(.{ .msgtype = "m.text", .body = "now he is here" }));
+    try bob.sync();
+    try check(textOf(bob.heard.items, "now he is here") != null, "and what we write now");
+}
+
+/// We read what Bob wrote before he invited us.
+fn invitedBy(alice: *Ours, bob: *Theirs) !void {
+    const w = alice.d.w;
+    const a = w.a;
+    const none: []const []const u8 = &.{};
+    try newRoom(&bob.d);
+    for ((try w.sdk(.{ .op = "share", .m = bob.m, .room = w.room, .users = none, .strategy = "all", .history_visibility = "shared" })).array.items) |r| try bob.send(r);
+    const buf = try a.create([matrix_client.Client.txn_id_length]u8);
+    _ = try bob.post("room_message", bob.d.c.newTxnId(buf), try w.json(.{ .type = "m.room.message", .content = .{ .msgtype = "m.text", .body = "before alice came" } }));
+    const bundle = try w.sdk(.{ .op = "bundle_build", .m = bob.m, .room = w.room });
+    const sealed = try w.sdk(.{ .op = "file_encrypt", .data = try base64(a, try std.json.Stringify.valueAlloc(a, bundle, .{})) });
+    var file = get(sealed, "file").?;
+    try file.object.put(a, "url", .{ .string = try bob.d.upload(try unbase64(a, str(sealed, "data"))) });
+    const missing = try w.sdk(.{ .op = "missing_sessions", .m = bob.m, .users = &[_][]const u8{alice.d.user} });
+    if (missing != .null) try bob.send(missing);
+    for ((try w.sdk(.{ .op = "bundle_share", .m = bob.m, .user = alice.d.user, .content = .{ .room_id = w.room, .file = file } })).array.items) |r| try bob.send(r);
+
+    try alice.m.expectKeyBundle(w.now(), w.room, bob.d.user);
+    try alice.sync();
+    const waiting = try alice.m.keyBundles(a, w.now());
+    try check(waiting.len == 1 and waiting[0].state == .ready, "bob's bundle is here");
+    const got = try alice.m.importKeyBundle(a, w.io, w.now(), w.room, try alice.d.download(waiting[0].url));
+    try check(got.keys.len == 1 and eql(got.keys[0].given_by.?, bob.d.user), "it has the key of one session");
+    try invite(&bob.d, &alice.d);
+    const events = try alice.d.history();
+    try check(events.len == 1, "the server shows what he wrote before");
+    const read = try alice.m.decrypt(a, w.room, events[0], .{});
+    try check(eql(str(get(read.event, "content").?, "body"), "before alice came"), "we read it");
+    try check(read.trust == .unknown_device and eql(read.given_by.?, bob.d.user), "on his word that it is genuine");
 }
 
 fn base64(a: Allocator, data: []const u8) ![]const u8 {

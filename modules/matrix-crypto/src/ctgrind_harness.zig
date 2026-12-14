@@ -101,7 +101,7 @@ const TaintStore = struct {
         const s: *TaintStore = @ptrCast(@alignCast(ctx));
         for (ops) |op| if (op.value) |v| {
             if (s.written) |w| switch (op.table) {
-                .meta, .outbound, .inbound, .olm_sessions, .verifications, .secrets => try w.appendSlice(std.heap.page_allocator, v), // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
+                .meta, .outbound, .inbound, .olm_sessions, .verifications, .secrets, .key_bundles => try w.appendSlice(std.heap.page_allocator, v), // global-alloc-ok: one-shot ctgrind diagnostic binary, no caller to take one from
                 else => {},
             };
             memcheck.makeMemDefined(v);
@@ -206,8 +206,8 @@ fn answer(arena: Allocator, people: []const *Party, from: *Party, r: root.Reques
             return found;
         },
         .signatures_upload => {
-            // Only between two devices of one user does somebody look at them.
-            if (people[0].user.ptr == people[1].user.ptr) for (people) |p| if (sent.get(p.user)) |of_user| if (of_user.object.get(p.device)) |signed| {
+            // Between two devices of one user somebody looks at them, and before room keys are given away.
+            if (people[0].user.ptr == people[1].user.ptr or signatures_count) for (people) |p| if (sent.get(p.user)) |of_user| if (of_user.object.get(p.device)) |signed| {
                 const signatures = p.keys.object.getPtr("signatures").?.object.getPtr(p.user).?;
                 const new = signed.object.get("signatures").?.object.get(from.user).?.object;
                 for (new.keys(), new.values()) |name, v| try signatures.object.put(arena, name, v);
@@ -235,7 +235,10 @@ fn object(arena: Allocator, name: []const u8, value: Value) !Value {
     return .{ .object = map };
 }
 
-const Target = enum { upload, share, receive, room, signing, sas, code, gossip, backup, file, attachment, sealed };
+const Target = enum { upload, share, receive, room, signing, sas, code, gossip, backup, file, bundle, attachment, sealed };
+
+/// The server keeps what one user signed.
+var signatures_count = false;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var it = init.args.iterate();
@@ -397,6 +400,7 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         return;
     }
 
+    if (target == .bundle) return bundle(taint, arena, io, people, written);
     try prepare(arena, io, people, alice, &.{ alice.user, bob.user });
     const content = try object(arena, "body", .{ .string = "hello" });
     if (target == .share) {
@@ -461,6 +465,34 @@ fn run(target: Target, taint: bool, arena: Allocator, io: std.Io, people: []cons
         const read = try bob.machine.decrypt(arena, room, event, .{});
         if (!std.mem.eql(u8, read.event.object.get("content").?.object.get("body").?.string, "hello")) return error.WrongText;
     }
+}
+
+/// Alice invites Bob and gives him the key of the room.
+fn bundle(taint: bool, arena: Allocator, io: std.Io, people: []const *Party, written: *std.ArrayList(u8)) !void {
+    const alice, const bob = people[0..2].*;
+    signatures_count = true;
+    for ([_]*Party{ alice, bob }) |p| {
+        try p.machine.bootstrapCrossSigning(io, .missing);
+        for (0..2) |_| try pump(arena, io, people, p);
+    }
+    try prepare(arena, io, people, alice, &.{alice.user});
+    for ([_]*Party{ alice, bob }) |p| {
+        if (taint) p.taint();
+        p.stored.written = written;
+    }
+    var file: root.attachment.File = undefined;
+    const made = (try alice.machine.makeKeyBundle(arena, io, room, bob.user, &file)) orelse return error.NoRoomKey;
+    if (taint) taintHere(&file.key);
+    for (0..4) |_| {
+        const r = try alice.machine.shareKeyBundle(arena, io, room, bob.user, "mxc://example.org/abc", &file, .{});
+        try pump(arena, io, people, alice);
+        if (r.state != .send_outgoing) break if (r.devices != 1) return error.NotShared;
+    } else return error.NeverReady;
+    try bob.machine.expectKeyBundle(now, room, alice.user);
+    try pump(arena, io, people, bob);
+    const synced = try bob.machine.receiveSync(arena, io, now, .{ .to_device = bob.inbox.items, .next_batch = "s1" });
+    if (synced.to_device.len != 1 or synced.to_device[0] != .key_bundle) return error.NoKeyBundle;
+    if ((try bob.machine.importKeyBundle(arena, io, now, room, made.data)).keys.len != 1) return error.NoRoomKey;
 }
 
 fn pump(arena: Allocator, io: std.Io, people: []const *Party, p: *Party) !void {
