@@ -33,6 +33,8 @@ pub fn each(table: store.Table, key: []const u8, v: []const u8, ctx: anytype, co
         return;
     }
     if (table == .meta and std.mem.startsWith(u8, key, "backup_new")) return found(ctx, 1, v.len - 1);
+    // Version, key; an empty sender is the expectation of one.
+    if (table == .key_bundles) return if ((store.part(key, 1) catch unreachable).len != 0) found(ctx, 1, 32);
     if (table == .secrets) return found(ctx, 0, v.len);
     if (table == .verifications) {
         var heap: [1 << 13]u8 = undefined;

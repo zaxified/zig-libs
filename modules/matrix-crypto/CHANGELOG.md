@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-14** — Room keys for somebody who is invited (spec v1.19, "Sharing keys between
+  users"). **New:** `makeKeyBundle`, `shareKeyBundle`, `expectKeyBundle`, `keyBundles`,
+  `importKeyBundle`, `forgetKeyBundle`; `ToDevice.key_bundle`; `Decrypted.given_by` with
+  `Source.bundle`, for messages read with a key that the inviter gave. **Behaviour:** a
+  room key is shareable only if everybody who gave it as their own key allows that; Olm
+  sessions with devices that no list of the server names are limited to 1 000, the
+  oldest goes first.
 - **2026-12-13** — No change for callers: the mutation audit of the whole module is closed,
   and the private keys that one device gives another are measured with ctgrind too.
 - **2026-12-13** — A device that has lost its Olm key while a one-time key of it was asked

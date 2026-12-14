@@ -9,6 +9,7 @@ const account = @import("account.zig");
 const identity = @import("identity.zig");
 const json = @import("json.zig");
 const public = @import("public.zig");
+const record = @import("record.zig");
 const room_key = @import("room_key.zig");
 const store = @import("store.zig");
 const txn = @import("txn.zig");
@@ -70,6 +71,9 @@ pub const Decrypted = struct {
     session_id: []const u8,
     message_index: u32,
     source: room_key.Source,
+    /// `.bundle`: who passed the key on when they invited us. Only that user says that
+    /// `sender` wrote this: show it (specification, "Receiving a key bundle event").
+    given_by: ?[]const u8,
 };
 
 /// 16 bytes that stand for the event a message index was used for.
@@ -121,7 +125,7 @@ pub const Missing = struct { session_id: []const u8, index: u32 };
 
 pub fn missing(t: *Txn, room: []const u8, event: Value) DecryptError!?Missing {
     const e = try parse(t.arena(), room, event);
-    _ = find(t, room, e.session_id, e.sender, e.message.message_index) catch |err| return switch (err) {
+    _ = candidates(t, room, e.session_id, e.sender, e.message.message_index) catch |err| return switch (err) {
         error.MissingRoomKey, error.UnknownMessageIndex, error.MismatchedSender => .{ .session_id = e.session_id, .index = e.message.message_index },
         else => |x| x,
     };
@@ -134,12 +138,17 @@ pub fn decrypt(t: *Txn, arena: Allocator, room: []const u8, event: Value, option
     const a = t.arena();
     const e = try parse(a, room, event);
     const sender, const session_id, const message = .{ e.sender, e.session_id, &e.message };
-    var found = try find(t, room, session_id, sender, message.message_index);
-    const plaintext = public.text(&t.state, (found.session.decrypt(a, message) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.MessageIndexTooOld => error.UnknownMessageIndex,
-        else => error.InvalidMessage,
-    }).plaintext);
+    const usable = try candidates(t, room, session_id, sender, message.message_index);
+    var found: Candidate = undefined;
+    const plaintext = public.text(&t.state, for (usable) |c| {
+        // Who gave us a bundle may have invented the key.
+        const opened = c.session.decrypt(a, message) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        found = c;
+        break opened.plaintext;
+    } else return error.InvalidMessage);
     const payload = matrix_json.parse(a, plaintext, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.MalformedEvent,
@@ -152,6 +161,7 @@ pub fn decrypt(t: *Txn, arena: Allocator, room: []const u8, event: Value, option
     try raiseTrust(t, sender, &found);
     if (options.require == .cross_signed and @backingInt(found.record.trust) < @backingInt(Trust.unverified_user)) return error.SenderNotTrusted;
 
+    const from: room_key.From = try .of(found.key);
     var index: [4]u8 = undefined;
     std.mem.writeInt(u32, &index, message.message_index, .big);
     const mark = eventMark(e.event_id, e.timestamp);
@@ -183,24 +193,30 @@ pub fn decrypt(t: *Txn, arena: Allocator, room: []const u8, event: Value, option
         .session_id = try arena.dupe(u8, session_id),
         .message_index = message.message_index,
         .source = found.record.source,
+        .given_by = if (from.giver.len != 0) try arena.dupe(u8, from.giver) else null,
     };
 }
 
-/// The key to open message `index` of `sender` with: the one `sender` gave us,
-/// or one that names nobody when that does not reach back far enough.
-fn find(t: *Txn, room: []const u8, session_id: []const u8, sender: []const u8, index: u32) DecryptError!Candidate {
-    var late: ?Candidate = null;
-    for ([_][]const u8{ sender, "" }) |who| {
-        const key = try t.key(&.{ room, session_id, who });
-        const r = try t.get(room_key.Record, .inbound, key) orelse continue;
-        const c: Candidate = .{ .key = key, .record = r, .session = try r.load(t) };
-        if (c.session.firstKnownIndex() <= index) return c;
-        late = c;
-    }
-    if (late != null) return error.UnknownMessageIndex;
-    const others = try t.scan(.inbound, try t.key(&.{ room, session_id }));
-    return if (others.len != 0) error.MismatchedSender else error.MissingRoomKey;
+/// The keys to open message `index` of `sender` with, the best first: the one `sender`
+/// gave us, one that names nobody, those out of bundles.
+fn candidates(t: *Txn, room: []const u8, session_id: []const u8, sender: []const u8, index: u32) DecryptError![]const Candidate {
+    const all = try t.scan(.inbound, try t.key(&.{ room, session_id }));
+    if (all.len == 0) return error.MissingRoomKey;
+    var out: std.ArrayList(Candidate) = .empty;
+    var late = false;
+    for ([_]Whose{ .senders, .nobodys, .givers }) |which| for (all) |e| {
+        const from: room_key.From = try .of(e.key);
+        const whose: Whose = if (from.giver.len != 0) .givers else if (from.sender.len == 0) .nobodys else .senders;
+        if (whose != which or (whose == .senders and !std.mem.eql(u8, from.sender, sender))) continue;
+        const r = try record.decode(room_key.Record, t.arena(), e.value);
+        const session = try r.load(t);
+        if (session.firstKnownIndex() <= index) try out.append(t.arena(), .{ .key = e.key, .record = r, .session = session }) else late = true;
+    };
+    if (out.items.len != 0) return out.items;
+    return if (late) error.UnknownMessageIndex else error.MismatchedSender;
 }
+
+const Whose = enum { senders, nobodys, givers };
 
 /// The device may be known now, or signed, or its owner verified.
 fn raiseTrust(t: *Txn, sender: []const u8, c: *Candidate) txn.Error!void {

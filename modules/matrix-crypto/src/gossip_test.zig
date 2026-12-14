@@ -800,8 +800,8 @@ test "which key is passed on, and what is said of it" {
     const key_1 = try set(a, try p.b.key(), &.{"shared_history"}, .{ .bool = true });
     const forwarded_1 = try set(a, try forwardedKey(&p.b), &.{"shared_history"}, .{ .bool = true });
     _ = try p.b.event("$1", try p.b.text(room, "one"));
-    const key_2 = try p.b.key();
-    const forwarded_2 = try forwardedKey(&p.b);
+    const key_2 = try set(a, try p.b.key(), &.{"shared_history"}, .{ .bool = true });
+    const forwarded_2 = try set(a, try forwardedKey(&p.b), &.{"shared_history"}, .{ .bool = true });
     const wants = try request(a, "SECOND", "r", .{ .room_key = .{ .room = room, .session_id = try p.b.sessionId() } });
 
     const Expect = struct {
@@ -855,7 +855,8 @@ test "which key is passed on, and what is said of it" {
     try m.trackUsers(&.{bob});
     try p.w.pumpAll();
     try testing.expectEqual(.unverified_user, (try p.give(&p.b.f, "m.room_key", key_2)).room_key.trust);
-    try expect.f(&p.b.f, forwarded_2);
+    // Eve has denied that its history may be shared. Nobody knows that it is not hers.
+    try expect.f(&p.b.f, try set(a, forwarded_2, &.{"shared_history"}, .{ .bool = false }));
 }
 
 test "a secret is taken if we asked, from our verified device, and if it is the right one" {

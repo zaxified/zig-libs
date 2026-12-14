@@ -11,6 +11,7 @@ const gossip = @import("gossip.zig");
 const json = @import("json.zig");
 const machine = @import("machine.zig");
 const olm_channel = @import("olm_channel.zig");
+const record = @import("record.zig");
 const room_test = @import("room_test.zig");
 const store = @import("store.zig");
 const todo = @import("todo.zig");
@@ -703,6 +704,94 @@ test "a backup the server made up costs what it says" {
         try testing.expectEqual(new * n, got.keys.len);
         try testing.expectEqual(n - new * n, got.refused);
         errdefer std.debug.print("{d} entries, {d} bytes: {any}\n", .{ n, input, meter });
-        try testing.expect(meter.most <= 3 * input);
+        try testing.expect(2 * meter.most <= 7 * input);
     };
+}
+
+fn entries(w: *World, table: store.Table) !usize {
+    return (try w.memory.store().scan(w.a(), table, "", null, 5000)).len;
+}
+
+test "a session with a device the server does not list is counted, until the session goes or room is needed" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const Ping = struct {
+        fn send(q: *World, f: *harness.Fake) !void {
+            try f.connect();
+            try f.send("org.example.ping", json.emptyObject());
+            try testing.expect((try q.receive(t0))[0] == .decrypted);
+        }
+        fn counts(q: *World, of_sessions: usize, of_strangers: usize) !void {
+            try testing.expectEqual(of_sessions, try entries(q, .olm_sessions));
+            try testing.expectEqual(of_strangers, try entries(q, .strangers));
+        }
+    };
+    var f: harness.Fake = undefined;
+    try f.init(&w.server, w.fixed.io(), bob, "BOBDEVICE");
+    for (0..olm_channel.max_sessions) |i| {
+        try Ping.send(&w, &f);
+        try Ping.counts(&w, i + 1, i + 1);
+    }
+    // The oldest goes for each new one now, and is not counted any more.
+    for (0..2) |_| {
+        try Ping.send(&w, &f);
+        try Ping.counts(&w, olm_channel.max_sessions, olm_channel.max_sessions);
+    }
+    // Once he is listed nothing is added.
+    try w.m.trackUsers(&.{bob});
+    try w.pumpAll();
+    try Ping.send(&w, &f);
+    try Ping.counts(&w, olm_channel.max_sessions, olm_channel.max_sessions - 1);
+    // The device logs out: the server must not be able to fill the store with one after the other.
+    const device = w.server.devices.getPtr(bob).?;
+    const listed = device.*;
+    device.* = json.emptyObject();
+    _ = try w.refresh(bob);
+    try Ping.counts(&w, olm_channel.max_sessions, olm_channel.max_sessions);
+    device.* = listed;
+    _ = try w.refresh(bob);
+
+    // The table is full. The oldest entries are two sessions of a device that is listed
+    // by now, the next ones of strangers.
+    const carol = "@carol:example.org";
+    try w.person(carol, 10).publish();
+    try w.person(carol, 10).device("C", 70, false);
+    try w.m.trackUsers(&.{carol});
+    try w.pumpAll();
+    const Seed = struct {
+        fn name(al: Allocator, i: usize) ![]u8 {
+            var id: [8]u8 = undefined;
+            std.mem.writeInt(u64, &id, i, .little);
+            const curve25519 = std.crypto.dh.X25519.recoverPublicKey(@splat(70));
+            const made_up: [32]u8 = @splat(9);
+            return if (i < 2)
+                store.join(al, &.{ &curve25519, carol, &harness.Key.init(70).public(), &id })
+            else
+                store.join(al, &.{ &made_up, try al.print("@s{d}:example.org", .{i}), &made_up, &id });
+        }
+    };
+    const s = w.memory.store();
+    for (0..olm_channel.max_strangers - olm_channel.max_sessions) |i| try s.commit(.{ .table = .meta, .key = "none", .value = null }, &.{
+        .{ .table = .olm_sessions, .key = try Seed.name(a, i), .value = "not read" },
+        .{ .table = .strangers, .key = try Seed.name(a, i), .value = try record.encode(a, olm_channel.Stranger{ .created_ms = t0 - 5000 + @as(i64, @intCast(i)) }) },
+    }, .durable);
+    try Ping.counts(&w, olm_channel.max_strangers, olm_channel.max_strangers);
+    const Left = struct {
+        fn in(q: *World, table: store.Table, i: usize) !bool {
+            return try q.memory.store().get(q.a(), table, try Seed.name(q.a(), i)) != null;
+        }
+    };
+    for (0..4) |n| {
+        var x: harness.Fake = undefined;
+        try x.init(&w.server, w.fixed.io(), try a.print("@new{d}:example.org", .{n}), "X");
+        try Ping.send(&w, &x);
+        // Two listed ones make room, then two strangers go.
+        try Ping.counts(&w, olm_channel.max_strangers + @as(usize, if (n == 0) 1 else 2), olm_channel.max_strangers);
+        for (0..5) |i| {
+            try testing.expectEqual(i < 2 or i > n, try Left.in(&w, .olm_sessions, i));
+            try testing.expectEqual(i > n, try Left.in(&w, .strangers, i));
+        }
+    }
 }

@@ -10,7 +10,9 @@ const wipealloc = @import("wipealloc");
 const record = @import("record.zig");
 const store = @import("store.zig");
 const gossip = @import("gossip.zig");
+const key_bundle = @import("key_bundle.zig");
 const machine = @import("machine.zig");
+const olm_channel = @import("olm_channel.zig");
 const users = @import("users.zig");
 const verification = @import("verification.zig");
 
@@ -79,6 +81,8 @@ pub const Txn = struct {
     verifications: ?std.ArrayList(verification.Head) = null,
     waiting_requests: ?gossip.Waiting = null,
     waiting_cancels: ?usize = null,
+    key_bundles: ?key_bundle.Known = null,
+    strangers: ?olm_channel.Strangers = null,
     listed_devices: std.array_hash_map.String([]const users.Listed) = .empty,
 
     /// `t` must not move. `end` it in any case.

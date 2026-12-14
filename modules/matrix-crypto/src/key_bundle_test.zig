@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: MIT
+
+//! Room keys for people who are invited, with matrix-sdk-crypto and between
+//! machines of ours.
+
+const std = @import("std");
+const attachment = @import("attachment.zig");
+const gossip_test = @import("gossip_test.zig");
+const harness = @import("harness.zig");
+const json = @import("json.zig");
+const key_bundle = @import("key_bundle.zig");
+const machine = @import("machine.zig");
+const record = @import("record.zig");
+const room_test = @import("room_test.zig");
+const store = @import("store.zig");
+
+const Allocator = std.mem.Allocator;
+const testing = std.testing;
+const Value = std.json.Value;
+const Machine = machine.Machine;
+const World = harness.World;
+const alice = harness.alice;
+const bob = "@bob:example.org";
+const carol = "@carol:example.org";
+const room = room_test.room;
+const expectBody = gossip_test.expectBody;
+const say = gossip_test.say;
+const set = room_test.set;
+const t0 = harness.t0;
+const url = "mxc://example.org/bundle";
+
+const shared: machine.RoomSettings = .{ .history_visibility = .shared, .recipients = .all_devices };
+const private: machine.RoomSettings = .{ .history_visibility = .joined, .recipients = .all_devices };
+
+fn prepare(w: *World, m: *Machine, members: []const []const u8, settings: machine.RoomSettings) !void {
+    for (0..6) |_| {
+        const r = try m.prepareRoom(w.a(), w.fixed.io(), t0, room, members, settings);
+        if (r.state == .ready) return;
+        _ = try harness.pump(&w.server, m, w.fixed.io(), t0);
+    }
+    return error.NotReady;
+}
+
+/// What a server has in its media repository, and what opens it.
+const Upload = struct { made: machine.KeyBundle, file: attachment.File };
+
+fn make(w: *World, m: *Machine, user: []const u8) !Upload {
+    var out: Upload = undefined;
+    out.made = (try m.makeKeyBundle(w.a(), w.fixed.io(), room, user, &out.file)).?;
+    return out;
+}
+
+fn share(w: *World, m: *Machine, user: []const u8, file: *const attachment.File) !machine.SharedKeyBundle {
+    for (0..6) |_| {
+        const r = try m.shareKeyBundle(w.a(), w.fixed.io(), room, user, url, file, .{});
+        _ = try harness.pump(&w.server, m, w.fixed.io(), t0);
+        if (r.state != .send_outgoing) return r;
+    }
+    return error.NotShared;
+}
+
+/// The text in an upload.
+fn opened(w: *World, u: *const Upload) !Value {
+    const text = try w.a().dupe(u8, u.made.data);
+    try attachment.decrypt(&u.file, text);
+    return harness.parse(w.a(), text);
+}
+
+fn sessionOf(event: Value) []const u8 {
+    return json.string(json.get(event, "content").?, "session_id").?;
+}
+
+fn storedIn(w: *World, s: *store.MemoryStore, table: store.Table) !usize {
+    return (try s.store().scan(w.a(), table, "", null, 5000)).len;
+}
+
+// ---- with matrix-sdk-crypto ----
+
+test "matrix-sdk-crypto reads a room with our bundle, and we with its" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const io = w.fixed.io();
+    var peer: harness.Peer = try .init(a, "key_bundle", @embedFile("testdata/key_bundle.jsonl"));
+    const sdk: harness.Sdk = try .init(&peer, &w.server, "bob", bob, "BOBDEVICE");
+    _ = try sdk.pump();
+    try sdk.bootstrap();
+    try w.m.bootstrapCrossSigning(io, .missing);
+    try w.pumpAll();
+    _ = try peer.call(.{ .op = "track", .m = "bob", .users = try harness.strings(a, &.{alice.user}) });
+    _ = try sdk.pump();
+
+    // Alice writes to herself, first with a history that may be shared.
+    try prepare(&w, &w.m, &.{alice.user}, shared);
+    const open = [_]Value{ try say(&w, &w.m, "$1", "for all"), try say(&w, &w.m, "$2", "for all, too") };
+    try prepare(&w, &w.m, &.{alice.user}, private);
+    const closed = try say(&w, &w.m, "$3", "for members");
+    const up = try make(&w, &w.m, bob);
+    try testing.expectEqual(1, up.made.keys);
+    try testing.expectEqual(1, up.made.withheld);
+    const given = try share(&w, &w.m, bob, &up.file);
+    try testing.expectEqual(.queued, given.state);
+    try testing.expectEqual(1, given.devices);
+    _ = try sdk.sync(&.{});
+    const where = try peer.call(.{ .op = "bundle_where", .m = "bob", .room = room, .user = alice.user });
+    try testing.expectEqualStrings(room, json.string(where, "room_id").?);
+    try testing.expectEqualStrings(url, json.string(json.get(where, "file").?, "url").?);
+    var file: attachment.File = undefined;
+    try file.parse(json.get(where, "file").?);
+    try testing.expectEqualDeep(up.file, file);
+    _ = try peer.call(.{ .op = "bundle_receive", .m = "bob", .room = room, .user = alice.user, .bundle = try opened(&w, &up) });
+    for (open, [_][]const u8{ "for all", "for all, too" }) |event, text| {
+        const read = try peer.call(.{ .op = "decrypt", .m = "bob", .room = room, .event = event, .require = "untrusted" });
+        try testing.expectEqualStrings(text, json.string(json.get(json.get(read, "event").?, "content").?, "body").?);
+        try testing.expectEqualStrings(alice.user, json.string(read, "forwarder").?);
+    }
+    try testing.expectError(error.Refused, peer.call(.{ .op = "decrypt", .m = "bob", .room = room, .event = closed, .require = "untrusted" }));
+    try testing.expectEqualStrings("m.history_not_shared", (try peer.call(.{ .op = "withheld", .m = "bob", .room = room, .session_id = sessionOf(closed) })).string);
+
+    // And Bob invites Alice to a room of his.
+    const his = "!his:example.org";
+    const his_url = "mxc://example.org/his";
+    const none = try harness.strings(a, &.{});
+    _ = try peer.call(.{ .op = "share", .m = "bob", .room = his, .users = none, .strategy = "all", .history_visibility = "shared" });
+    const his_open = try sdk.say(his, "$1", try json.build(a, .{ .msgtype = "m.text", .body = "his" }));
+    _ = try peer.call(.{ .op = "discard", .m = "bob", .room = his });
+    _ = try peer.call(.{ .op = "share", .m = "bob", .room = his, .users = none, .strategy = "all", .history_visibility = "joined" });
+    const his_closed = try sdk.say(his, "$2", try json.build(a, .{ .msgtype = "m.text", .body = "not yet" }));
+    const bundle = try json.text(a, try peer.call(.{ .op = "bundle_build", .m = "bob", .room = his }));
+    try attachment.encrypt(&file, io, bundle);
+    const missing = try peer.call(.{ .op = "missing_sessions", .m = "bob", .users = try harness.strings(a, &.{alice.user}) });
+    if (missing != .null) try sdk.send(missing);
+    const content = try json.build(a, .{ .room_id = his, .file = try file.content(a, his_url) });
+    for ((try peer.call(.{ .op = "bundle_share", .m = "bob", .user = alice.user, .content = content })).array.items) |r| try sdk.send(r);
+
+    const came = try w.receive(t0);
+    try testing.expectEqual(1, came.len);
+    try testing.expectEqualDeep(key_bundle.Arrived{ .room = his, .sender = bob }, came[0].key_bundle);
+    try testing.expectEqual(0, (try w.m.keyBundles(a, t0)).len);
+    try w.m.expectKeyBundle(t0, his, bob);
+    try w.pumpAll();
+    const waiting = try w.m.keyBundles(a, t0);
+    try testing.expectEqual(1, waiting.len);
+    try testing.expectEqualDeep(machine.WaitingKeyBundle{ .room = his, .sender = bob, .url = his_url, .state = .ready }, waiting[0]);
+    const got = try w.m.importKeyBundle(a, io, his, bundle);
+    try testing.expectEqual(1, got.keys.len);
+    try testing.expectEqualStrings(bob, got.keys[0].given_by.?);
+    const d = try w.m.decrypt(a, his, his_open, .{});
+    try expectBody("his", d);
+    try testing.expectEqual(.bundle, d.source);
+    try testing.expectEqual(.unknown_device, d.trust);
+    try testing.expectEqualStrings(bob, d.given_by.?);
+    try testing.expectError(error.MissingRoomKey, w.m.decrypt(a, his, his_closed, .{}));
+    const why = try w.m.withheld(a, his, sessionOf(his_closed));
+    try testing.expectEqual(1, why.len);
+    try testing.expectEqualStrings("m.history_not_shared", why[0].code);
+    try testing.expectEqualStrings(bob, why[0].sender);
+    try testing.expectEqual(0, (try w.m.keyBundles(a, t0)).len);
+    try peer.finish();
+}
+
+// ---- alone ----
+
+/// Alice, and Bob with an identity of his own, both with machines of this module.
+const Two = struct {
+    w: World,
+    b: harness.Other,
+
+    fn init(p: *Two) !void {
+        try p.w.init();
+        errdefer p.w.deinit();
+        try p.b.init(&p.w, bob, "BOBDEVICE");
+        for ([_]*Machine{ &p.w.m, &p.b.m }) |m| {
+            try m.bootstrapCrossSigning(p.w.fixed.io(), .missing);
+            _ = try harness.pump(&p.w.server, m, p.w.fixed.io(), t0);
+        }
+    }
+
+    fn deinit(p: *Two) void {
+        p.b.deinit();
+        p.w.deinit();
+    }
+
+    /// Alice has a key for the room that may be shared, and one that may not.
+    fn write(p: *Two) ![2]Value {
+        try prepare(&p.w, &p.w.m, &.{alice.user}, shared);
+        const open = try say(&p.w, &p.w.m, "$open", "open");
+        try prepare(&p.w, &p.w.m, &.{alice.user}, private);
+        return .{ open, try say(&p.w, &p.w.m, "$closed", "closed") };
+    }
+
+    fn give(p: *Two) !Upload {
+        const up = try make(&p.w, &p.w.m, bob);
+        const r = try share(&p.w, &p.w.m, bob, &up.file);
+        try testing.expectEqual(.queued, r.state);
+        try testing.expectEqual(1, r.devices);
+        return up;
+    }
+
+    /// Share `text` with Bob as if it was a bundle.
+    fn giveText(p: *Two, from: *Machine, text: []const u8) ![]const u8 {
+        const data = try p.w.a().dupe(u8, text);
+        var file: attachment.File = undefined;
+        try attachment.encrypt(&file, p.w.fixed.io(), data);
+        try testing.expectEqual(1, (try share(&p.w, from, bob, &file)).devices);
+        _ = try p.b.sync();
+        return data;
+    }
+
+    /// Bob accepts an invitation and asks for what `outgoing` has.
+    fn accept(p: *Two, now_ms: i64, inviter: []const u8) !void {
+        try p.b.m.expectKeyBundle(now_ms, room, inviter);
+        _ = try harness.pump(&p.w.server, &p.b.m, p.w.fixed.io(), now_ms);
+    }
+
+    fn state(p: *Two, now_ms: i64) !?machine.WaitingKeyBundle.State {
+        const all = try p.b.m.keyBundles(p.w.a(), now_ms);
+        return if (all.len == 0) null else all[0].state;
+    }
+
+    fn import(p: *Two, data: []const u8) Machine.ImportKeyBundleError!machine.Imported {
+        return p.b.m.importKeyBundle(p.w.a(), p.w.fixed.io(), room, data);
+    }
+};
+
+/// `{"room_keys":[key],"withheld":[notice]}`
+fn bundleOf(a: Allocator, keys: []const Value, notices: []const Value) ![]const u8 {
+    var lists: [2]std.json.Array = @splat(.init(a));
+    try lists[0].appendSlice(keys);
+    try lists[1].appendSlice(notices);
+    return json.text(a, try json.build(a, .{ .room_keys = Value{ .array = lists[0] }, .withheld = Value{ .array = lists[1] } }));
+}
+
+test "a bundle gives what the makers of its sessions allow, and the next one passes on both" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const m = &p.b.m;
+    const said = try p.write();
+    const up = try p.give();
+    const in = try opened(&p.w, &up);
+    // The members the specification lists, and no others.
+    const key = json.get(in, "room_keys").?.array.items[0];
+    for ([_][]const u8{ "algorithm", "room_id", "sender_claimed_keys", "sender_key", "session_id", "session_key" }) |name|
+        try testing.expect(json.get(key, name) != null);
+    try testing.expectEqual(6, key.object.count());
+    const notice = json.get(in, "withheld").?.array.items[0];
+    try testing.expectEqualStrings(sessionOf(said[1]), json.string(notice, "session_id").?);
+    try testing.expectEqualStrings(alice.device, json.string(notice, "from_device").?);
+    try testing.expectEqual(null, json.get(notice, "session_key"));
+
+    const came = try p.b.sync();
+    try testing.expectEqualStrings(alice.user, came[0].key_bundle.sender);
+    try testing.expectError(error.NoKeyBundle, p.import(up.made.data));
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(.ready, (try p.state(t0)).?);
+    try testing.expectEqual(1, (try p.import(up.made.data)).keys.len);
+    const d = try m.decrypt(a, room, said[0], .{});
+    try expectBody("open", d);
+    try testing.expectEqualStrings(alice.user, d.given_by.?);
+    try testing.expectError(error.SenderNotTrusted, m.decrypt(a, room, said[0], .{ .require = .cross_signed }));
+    try testing.expectError(error.MissingRoomKey, m.decrypt(a, room, said[1], .{}));
+    // Once.
+    try testing.expectError(error.NoKeyBundle, p.import(up.made.data));
+    try testing.expectEqual(0, try storedIn(&p.w, &p.b.memory, .key_bundles));
+
+    // Bob, who has the first key out of the bundle and knows of the other one, invites Carol.
+    const next = try make(&p.w, m, carol);
+    try testing.expectEqual(1, next.made.keys);
+    try testing.expectEqual(1, next.made.withheld);
+    const passed = try opened(&p.w, &next);
+    try harness.expectJson(a, try json.text(a, json.get(in, "room_keys").?), json.get(passed, "room_keys").?);
+    try harness.expectJson(a, try json.text(a, try set(a, notice, &.{"from_device"}, .{ .string = "BOBDEVICE" })), json.get(passed, "withheld").?.array.items[0]);
+    // The notice is gone when the key comes.
+    try prepare(&p.w, &p.w.m, &.{ alice.user, bob }, private);
+    _ = try p.b.sync();
+    try testing.expectEqual(0, (try m.withheld(a, room, sessionOf(said[1]))).len);
+}
+
+test "there is no bundle without a key or a notice for it, and none for nobody" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const io = p.w.fixed.io();
+    const m = &p.w.m;
+    var file: attachment.File = undefined;
+    try testing.expectEqual(null, try m.makeKeyBundle(a, io, room, bob, &file));
+    _ = try p.write();
+    try testing.expectEqual(null, try m.makeKeyBundle(a, io, "!other:example.org", bob, &file));
+    try testing.expectError(error.InvalidRoomId, m.makeKeyBundle(a, io, "room", bob, &file));
+    for ([_][]const u8{ "bob", alice.user }) |user| {
+        try testing.expectError(error.InvalidUserId, m.makeKeyBundle(a, io, room, user, &file));
+        try testing.expectError(error.InvalidUserId, m.shareKeyBundle(a, io, room, user, url, &file, .{}));
+    }
+    const up = try make(&p.w, m, bob);
+    try testing.expectError(error.InvalidRoomId, m.shareKeyBundle(a, io, "room", bob, url, &up.file, .{}));
+    for ([_][]const u8{ "https://example.org/bundle", "mxc://example.org/" ++ @as([1024]u8, @splat('a')) }) |bad|
+        try testing.expectError(error.InvalidMxcUri, m.shareKeyBundle(a, io, room, bob, bad, &up.file, .{}));
+    p.w.fixed.secure_draws = 0;
+    try testing.expectError(error.EntropyUnavailable, m.makeKeyBundle(a, io, room, bob, &file));
+}
+
+test "a bundle goes to devices their owner signed, whatever was decided here" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    try prepare(&w, &w.m, &.{alice.user}, shared);
+    const up = try make(&w, &w.m, bob);
+    const nobody = try share(&w, &w.m, bob, &up.file);
+    try testing.expectEqual(0, nobody.devices);
+    try testing.expectEqual(.unknown_devices, nobody.left_out[0].why);
+    const b = w.person(bob, 60);
+    try b.publish();
+    for ([_][]const u8{ "SIGNED", "BLOCKED", "UNSIGNED", "IGNORED", "NOKEY" }, 70..) |name, seed| {
+        try b.device(name, @intCast(seed), seed < 72 or seed == 74);
+        if (seed != 74) try b.oneTimeKey(name, @intCast(seed));
+    }
+    // Nobody tells us that he has devices now: making a bundle asks.
+    _ = try make(&w, &w.m, bob);
+    try w.pumpAll();
+    try w.m.setLocalTrust(bob, "BLOCKED", .blacklisted);
+    try w.m.setLocalTrust(bob, "UNSIGNED", .verified);
+    try w.m.setLocalTrust(bob, "IGNORED", .ignored);
+    const r = try share(&w, &w.m, bob, &up.file);
+    try testing.expectEqual(1, r.devices);
+    try testing.expectEqual(1, (try w.server.take(bob, "SIGNED")).len);
+    var text: std.ArrayList(u8) = .empty;
+    for (r.left_out) |l| {
+        try text.print(a, "{s} {t}\n", .{ l.device.?, l.why });
+        try testing.expectEqual(0, (try w.server.take(bob, l.device.?)).len);
+    }
+    try testing.expectEqualStrings("NOKEY no_session\nBLOCKED blacklisted\nIGNORED unverified\nUNSIGNED unverified\n", text.items);
+    // Nor to one that nobody here has verified, if that is asked for.
+    const strict = try w.m.shareKeyBundle(a, w.fixed.io(), room, bob, url, &up.file, .{ .only_verified = true });
+    try testing.expectEqual(.queued, strict.state);
+    try testing.expectEqual(0, strict.devices);
+    // Another identity than the one seen first: nothing before the user has decided.
+    try w.person(bob, 80).publish();
+    _ = try w.refresh(bob);
+    const blocked = try w.m.shareKeyBundle(a, w.fixed.io(), room, bob, url, &up.file, .{});
+    try testing.expectEqual(.blocked, blocked.state);
+    try testing.expectEqual(.identity_changed, blocked.blocked.?.why);
+    try testing.expectEqualStrings(bob, blocked.blocked.?.user);
+    try testing.expectEqual(0, (try w.outgoing(t0)).len);
+}
+
+test "who got the running key in a bundle and is no member ends it" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const m = &p.w.m;
+    try prepare(w, m, &.{alice.user}, shared);
+    const first = sessionOf(try say(w, m, "$1", "1"));
+    _ = try p.give();
+    try testing.expectError(error.RoomNotReady, say(w, m, "$2", "2"));
+    // He is invited: the key goes on.
+    try prepare(w, m, &.{ alice.user, bob }, shared);
+    try testing.expectEqualStrings(first, sessionOf(try say(w, m, "$2", "2")));
+    try prepare(w, m, &.{alice.user}, shared);
+    const second = sessionOf(try say(w, m, "$3", "3"));
+    try testing.expect(!std.mem.eql(u8, first, second));
+    // The invitation fails.
+    _ = try p.give();
+    try prepare(w, m, &.{alice.user}, shared);
+    try testing.expect(!std.mem.eql(u8, second, sessionOf(try say(w, m, "$4", "4"))));
+    // A key that was only named in the bundle stays.
+    try prepare(w, m, &.{alice.user}, private);
+    const closed = sessionOf(try say(w, m, "$5", "5"));
+    _ = try p.give();
+    try prepare(w, m, &.{alice.user}, private);
+    try testing.expectEqualStrings(closed, sessionOf(try say(w, m, "$6", "6")));
+    // Nobody got this one.
+    const up = try make(w, m, carol);
+    try testing.expectEqual(0, (try share(w, m, carol, &up.file)).devices);
+    try prepare(w, m, &.{alice.user}, private);
+    try testing.expectEqualStrings(closed, sessionOf(try say(w, m, "$7", "7")));
+}
+
+test "a bundle waits for the invitation, and the invitation for a day, also over a restart" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    _ = try p.write();
+    // First the invitation.
+    try p.b.m.expectKeyBundle(t0, room, alice.user);
+    try testing.expectEqual(null, try p.state(t0));
+    const up = try p.give();
+    _ = try p.b.sync();
+    // Nobody has asked yet whose device that is.
+    try testing.expectEqual(.send_outgoing, (try p.state(t0)).?);
+    try testing.expectError(error.UntrustedSender, p.import(up.made.data));
+    _ = try harness.pump(&p.w.server, &p.b.m, p.w.fixed.io(), t0);
+    try testing.expectEqual(.ready, (try p.state(t0)).?);
+    p.b.m.deinit();
+    try p.b.m.open(testing.allocator, p.w.fixed.io(), t0, p.b.memory.store(), .{ .user = bob, .device = "BOBDEVICE" });
+    try testing.expectEqual(.ready, (try p.state(t0 + key_bundle.expected_for_ms)).?);
+    try testing.expectEqual(null, try p.state(t0 + key_bundle.expected_for_ms + 1));
+    try testing.expectEqual(null, try p.state(t0 - 1));
+    // Not the file that was shared. It can be tried again.
+    const other = try a.dupe(u8, up.made.data);
+    other[3] ^= 1;
+    try testing.expectError(error.WrongHash, p.import(other));
+    try testing.expectError(error.WrongHash, p.import(up.made.data[1..]));
+    try testing.expectEqual(1, (try p.import(up.made.data)).keys.len);
+
+    // Another inviter than the sender, and an expectation that is over when a new one comes.
+    _ = try p.give();
+    _ = try p.b.sync();
+    try p.b.m.expectKeyBundle(t0, room, carol);
+    try testing.expectEqual(null, try p.state(t0));
+    const late = t0 + key_bundle.expected_for_ms + 1;
+    try p.b.m.expectKeyBundle(late, "!elsewhere:example.org", carol);
+    try testing.expectEqual(2, try storedIn(&p.w, &p.b.memory, .key_bundles));
+    try p.accept(late, alice.user);
+    try testing.expectEqual(.ready, (try p.state(late)).?);
+    // Our user gives up.
+    for ([_][]const u8{ room, "!elsewhere:example.org", "!never:example.org" }) |r| try p.b.m.forgetKeyBundle(r);
+    try testing.expectEqual(0, try storedIn(&p.w, &p.b.memory, .key_bundles));
+    try testing.expectError(error.InvalidRoomId, p.b.m.expectKeyBundle(t0, "room", alice.user));
+    try testing.expectError(error.InvalidUserId, p.b.m.expectKeyBundle(t0, room, bob));
+}
+
+test "a bundle of a device its owner did not sign, or of a changed identity, is not taken" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const said = try p.write();
+    const up = try p.give();
+    _ = try p.b.sync();
+    const devices = p.w.server.devices.getPtr(alice.user).?;
+    const signed = devices.object.get(alice.device).?;
+    // The server leaves the signature of the user out.
+    const own = "ed25519:" ++ alice.device;
+    const signatures = json.get(json.get(signed, "signatures").?, alice.user).?;
+    try testing.expectEqual(2, signatures.object.count());
+    var only: std.json.ObjectMap = .empty;
+    try only.put(a, own, json.get(signatures, own).?);
+    try devices.object.put(a, alice.device, try set(a, signed, &.{ "signatures", alice.user }, .{ .object = only }));
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(.untrusted, (try p.state(t0)).?);
+    try testing.expectError(error.UntrustedSender, p.import(up.made.data));
+    try devices.object.put(a, alice.device, signed);
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(.ready, (try p.state(t0)).?);
+    // The next one comes while the device is known. The device may go then …
+    const last = try p.give();
+    _ = try p.b.sync();
+    devices.* = json.emptyObject();
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(0, (try p.b.m.devices(a, alice.user)).len);
+    try testing.expectEqual(.ready, (try p.state(t0)).?);
+    // … the identity may not, also when our user accepts the new one, which never signed it.
+    try p.w.person(alice.user, 90).publish();
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(.untrusted, (try p.state(t0)).?);
+    try p.b.m.pin(alice.user);
+    try testing.expectEqual(.untrusted, (try p.state(t0)).?);
+    try testing.expectError(error.UntrustedSender, p.import(last.made.data));
+    try testing.expectError(error.MissingRoomKey, p.b.m.decrypt(a, room, said[0], .{}));
+}
+
+test "a message that is no bundle is refused" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    var f: harness.Fake = undefined;
+    try f.init(&w.server, w.fixed.io(), bob, "BOBDEVICE");
+    try f.connect();
+    var file: attachment.File = undefined;
+    try attachment.encrypt(&file, w.fixed.io(), try a.dupe(u8, "x"));
+    const good = try json.build(a, .{ .room_id = room, .file = try file.content(a, url) });
+    const Case = struct { []const []const u8, ?Value };
+    for ([_]Case{
+        .{ &.{"room_id"}, null },
+        .{ &.{"room_id"}, .{ .string = "room" } },
+        .{ &.{"file"}, null },
+        .{ &.{"file"}, .{ .string = url } },
+        .{ &.{ "file", "url" }, null },
+        .{ &.{ "file", "url" }, .{ .string = "https://example.org/x" } },
+        .{ &.{ "file", "url" }, .{ .string = "mxc://example.org/" ++ @as([1024]u8, @splat('a')) } },
+        .{ &.{ "file", "v" }, .{ .string = "v3" } },
+        .{ &.{ "file", "key", "k" }, .{ .string = "short" } },
+        .{ &.{ "file", "hashes", "sha256" }, null },
+    }) |c| {
+        try f.send("m.room_key_bundle", try set(a, good, c[0], c[1]));
+        try testing.expectEqual(.malformed, (try w.receive(t0))[0].ignored.why);
+    }
+    for ([_][]const u8{ "m.room_key_bundle", "io.element.msc4268.room_key_bundle" }) |name| {
+        try w.server.deliver(alice.user, alice.device, try json.build(a, .{ .type = name, .sender = bob, .content = good }));
+        try testing.expectEqual(.not_encrypted, (try w.receive(t0))[0].ignored.why);
+        try testing.expectEqual(0, try w.stored(.key_bundles));
+        try f.send(name, good);
+        try testing.expectEqualStrings(room, (try w.receive(t0))[0].key_bundle.room);
+        try testing.expectEqual(1, try w.stored(.key_bundles));
+        try w.m.expectKeyBundle(t0, room, bob);
+        try w.m.forgetKeyBundle(room);
+    }
+}
+
+test "of a bundle only the keys of its room that are what they say are taken" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const said = try p.write();
+    const good = try opened(&p.w, &try p.give());
+    const key = json.get(good, "room_keys").?.array.items[0];
+    try p.accept(t0, alice.user);
+    for ([_][]const u8{ "", "[]", "{}", "{\"room_keys\":{}}", "{\"room_keys\":[]", "{\"withheld\":[]}" }) |text|
+        try testing.expectError(error.MalformedKeyBundle, p.import(try p.giveText(&p.w.m, text)));
+    for ([_]struct { []const u8, ?Value }{
+        .{ "room_id", .{ .string = "!other:example.org" } },
+        .{ "room_id", null },
+        .{ "session_id", .{ .string = sessionOf(said[1]) } },
+        .{ "session_id", null },
+        .{ "algorithm", .{ .string = "m.megolm.v2" } },
+        .{ "session_key", .{ .string = "AQAAAA" } },
+        .{ "sender_key", null },
+    }) |c| {
+        const r = try p.import(try p.giveText(&p.w.m, try bundleOf(a, &.{try set(a, key, &.{c[0]}, c[1])}, &.{})));
+        try testing.expectEqual(1, r.refused);
+        try testing.expectEqual(0, r.keys.len + r.known);
+        try testing.expectEqual(0, try storedIn(&p.w, &p.b.memory, .inbound));
+        try p.accept(t0, alice.user);
+    }
+    // Notices that are none, and one that is.
+    const notice = json.get(good, "withheld").?.array.items[0];
+    for ([_]struct { []const u8, ?Value, usize }{
+        .{ "room_id", .{ .string = "!other:example.org" }, 0 },
+        .{ "session_id", null, 0 },
+        .{ "code", null, 0 },
+        .{ "code", .{ .string = &@as([65]u8, @splat('x')) }, 0 },
+        .{ "algorithm", .{ .string = "m.megolm.v2" }, 0 },
+        .{ "sender_key", .{ .string = "x" }, 0 },
+        .{ "reason", null, 1 },
+    }) |c| {
+        const r = try p.import(try p.giveText(&p.w.m, try bundleOf(a, &.{}, &.{try set(a, notice, &.{c[0]}, c[1])})));
+        try testing.expectEqual(0, r.refused + r.keys.len + r.known);
+        try testing.expectEqual(c[2], try storedIn(&p.w, &p.b.memory, .withheld));
+        try p.accept(t0, alice.user);
+    }
+    // Without claimed keys, and the same key twice; a notice for a key that is here says nothing.
+    const r = try p.import(try p.giveText(&p.w.m, try bundleOf(a, &.{ try set(a, key, &.{"sender_claimed_keys"}, null), key }, &.{
+        try set(a, notice, &.{"session_id"}, json.get(key, "session_id")),
+    })));
+    try testing.expectEqual(1, r.keys.len);
+    try testing.expectEqual(1, r.known);
+    try expectBody("open", try p.b.m.decrypt(a, room, said[0], .{}));
+    try testing.expectEqual(0, (try p.b.m.withheld(a, room, sessionOf(said[0]))).len);
+}
+
+test "an invented key in a bundle is in nobody's way" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const io = p.w.fixed.io();
+    const said = try p.write();
+    const up = try p.give();
+    _ = try p.b.sync();
+    // The right session id, which is public, with a ratchet that nobody has.
+    const key = json.get(try opened(&p.w, &up), "room_keys").?.array.items[0];
+    const broken = try a.dupe(u8, json.string(key, "session_key").?);
+    broken[40] = if (broken[40] == 'A') 'B' else 'A';
+    var c: harness.Other = undefined;
+    try c.init(&p.w, carol, "CAROLDEVICE");
+    defer c.deinit();
+    try c.m.bootstrapCrossSigning(io, .missing);
+    _ = try harness.pump(&p.w.server, &c.m, io, t0);
+    const data = try p.giveText(&c.m, try bundleOf(a, &.{try set(a, key, &.{"session_key"}, .{ .string = broken })}, &.{}));
+    try p.accept(t0, carol);
+    try testing.expectEqual(1, (try p.import(data)).keys.len);
+    try testing.expectError(error.InvalidMessage, p.b.m.decrypt(a, room, said[0], .{}));
+    // Alice's bundle counts all the same, and so does a key file.
+    try p.accept(t0, alice.user);
+    const got = try p.import(up.made.data);
+    try testing.expectEqual(1, got.keys.len);
+    try testing.expectEqualStrings(alice.user, got.keys[0].given_by.?);
+    const d = try p.b.m.decrypt(a, room, said[0], .{});
+    try expectBody("open", d);
+    try testing.expectEqualStrings(alice.user, d.given_by.?);
+    const from_file = try p.b.m.importRoomKeys(a, io, "words", try p.w.m.exportRoomKeys(a, io, "words", .{ .rounds = 1 }), .{});
+    try testing.expectEqual(1, from_file.keys.len); // the closed one
+    try testing.expectEqual(1, from_file.known);
+}
+
+test "a history is shared only if everybody who gave us its key says so" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    // The name in the specification, and two that clients have written.
+    for ([_]?[]const u8{ null, "shared_history", "org.matrix.msc3061.shared_history", "m.shared_history" }, 0..) |name, i| {
+        var b: room_test.Member = undefined;
+        try b.init(&w, bob, try a.print("DEVICE{d}", .{i}));
+        const content = try b.key();
+        try b.f.send("m.room_key", if (name) |n| try set(a, content, &.{n}, .{ .bool = true }) else content);
+        try testing.expect((try w.receive(t0))[0].room_key.new);
+        const up = try make(&w, &w.m, carol);
+        try testing.expectEqual(i, up.made.keys);
+        try testing.expectEqual(1, up.made.withheld);
+    }
+    // A member passes on a key as if it was hers, and says the opposite of its maker.
+    var b: room_test.Member = undefined;
+    try b.init(&w, bob, "MAKER");
+    var eve: room_test.Member = undefined;
+    try eve.init(&w, "@eve:example.org", "EVEDEVICE");
+    const key = try b.key();
+    try b.f.send("m.room_key", key);
+    try eve.f.send("m.room_key", try set(a, key, &.{"shared_history"}, .{ .bool = true }));
+    for (try w.receive(t0)) |e| try testing.expect(e.room_key.new);
+    const up = try make(&w, &w.m, carol);
+    try testing.expectEqual(3, up.made.keys);
+    try testing.expectEqual(2, up.made.withheld);
+}
+
+test "bundles nobody waits for are limited, and the oldest gives way" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const Shelf = struct {
+        p: *Two,
+        fn name(s: @This(), in: []const u8, sender: []const u8) ![]u8 {
+            return store.join(s.p.w.a(), &.{ in, sender });
+        }
+        fn put(s: @This(), in: []const u8, sender: []const u8, at: i64) !void {
+            const value = try record.encode(s.p.w.a(), key_bundle.Record{
+                .key = @splat(1),
+                .iv = @splat(0),
+                .sha256 = @splat(0),
+                .url = url,
+                .sender_key = @splat(2),
+                .sender_ed25519 = @splat(3),
+                .signed_by = null,
+                .received_ms = at,
+            });
+            try s.p.b.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{.{ .table = .key_bundles, .key = try s.name(in, sender), .value = value }}, .durable);
+        }
+        fn has(s: @This(), in: []const u8, sender: []const u8) !bool {
+            return try s.p.b.memory.store().get(s.p.w.a(), .key_bundles, try s.name(in, sender)) != null;
+        }
+    };
+    const shelf: Shelf = .{ .p = &p };
+    _ = try p.write();
+    // Alice's oldest is the one Bob waits for.
+    for (0..key_bundle.max_per_sender) |i| try shelf.put(try a.print("!r{d}:example.org", .{i}), alice.user, t0 - 100 + @as(i64, @intCast(i)));
+    try p.b.m.expectKeyBundle(t0, "!r0:example.org", alice.user);
+    for (0..2) |_| { // the same room again takes no other place
+        _ = try p.give();
+        _ = try p.b.sync();
+        for ([_][]const u8{ "!r0:example.org", "!r1:example.org", "!r2:example.org", room }, [_]bool{ true, false, true, true }) |in, there|
+            try testing.expectEqual(there, try shelf.has(in, alice.user));
+    }
+    try testing.expectEqual(1 + key_bundle.max_per_sender, try storedIn(&p.w, &p.b.memory, .key_bundles));
+    // Alice has few for another room, but all together are too many.
+    for (0..key_bundle.max_remembered) |i| try shelf.put("!many:example.org", try a.print("@u{d}:example.org", .{i}), t0 + 9 - @as(i64, @intCast(i % 300)));
+    for (try p.b.memory.store().scan(a, .key_bundles, "", null, 5000)) |e| if (std.mem.eql(u8, try store.part(e.key, 1), alice.user))
+        try p.b.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{.{ .table = .key_bundles, .key = e.key, .value = null }}, .durable);
+    _ = try p.give();
+    _ = try p.b.sync();
+    try testing.expectEqual(1 + key_bundle.max_remembered, try storedIn(&p.w, &p.b.memory, .key_bundles)); // and one expectation
+    try testing.expect(try shelf.has(room, alice.user));
+    try testing.expect(!try shelf.has("!many:example.org", "@u299:example.org"));
+    try testing.expect(try shelf.has("!many:example.org", "@u298:example.org"));
+}
