@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Runs src/homeserver_interop.zig against a fresh tuwunel on this machine.
+# Runs src/homeserver_interop.zig and src/oauth_interop.zig against a fresh tuwunel on this machine.
 #
 #   modules/matrix-client/tools/tuwunel.sh <tuwunel binary> [zig build options]
 #
 # The binary: a release of https://github.com/matrix-construct/tuwunel
 # (Apache-2.0), `*-x86_64-v1-linux-gnu-tuwunel.zst`, unpacked; run with v2.1.0.
+# Needs python3 (the browser of the OAuth 2.0 logins).
 # The server listens on 127.0.0.1 only, does not federate, and its database is
 # deleted afterwards.
 set -euo pipefail
@@ -37,6 +38,23 @@ registration_token = "local-test"
 allow_federation = false
 trusted_servers = []
 log = "warn"
+
+[global.well_known]
+client = "$url"
+
+# The server's own OAuth 2.0 pages, and tokens that run out while we watch.
+[global.authentication]
+access_token_ttl = 15
+
+[global.authentication.oidc]
+native_auth = true
+
+# More logins of one account than a person makes.
+[global.rate_limiting.login.account]
+burst_count = 0
+
+[global.rate_limiting.login.address]
+burst_count = 0
 EOF
 "$binary" -c "$dir/config.toml" >"$dir/log" 2>&1 &
 server=$!
@@ -57,5 +75,6 @@ done
 
 # A cache of its own: the build system does not know that the result depends on
 # the server, and would give a passed run of the suite instead of running it.
-MATRIX_CLIENT_HOMESERVER=$url zig build test-matrix-client --cache-dir "$PWD/$dir/cache" --summary all "$@" 2>&1 | tee "$dir/out"
+MATRIX_CLIENT_HOMESERVER=$url MATRIX_CLIENT_OAUTH=$url MATRIX_CLIENT_OAUTH_TTL=15 MATRIX_CLIENT_BROWSER=$PWD/modules/matrix-client/tools/browser.py \
+    zig build test-matrix-client --cache-dir "$PWD/$dir/cache" --summary all "$@" 2>&1 | tee "$dir/out"
 grep -q 'tests passed' "$dir/out"

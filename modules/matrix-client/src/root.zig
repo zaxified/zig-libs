@@ -49,5 +49,6 @@ test {
     _ = @import("oauth_test.zig");
     _ = @import("audit_test.zig");
     _ = @import("homeserver_interop.zig");
+    _ = @import("oauth_interop.zig");
     _ = @import("panic_test.zig");
 }

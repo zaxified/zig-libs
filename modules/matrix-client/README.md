@@ -36,6 +36,53 @@ has to store them**: the old refresh token is dead from then on.
 Two errors end a session: `error.SoftLogout` (log in again with the same
 `device_id`) and `error.LoggedOut` (the device is gone, and so are its keys).
 
+### With OAuth 2.0
+
+Many servers (matrix.org among them) take no password: the user logs in on the
+server's own page. Ask first, and register the client at every login:
+
+```zig
+const oauth = matrix_client.oauth;
+const m = try client.oauthMetadata(arena, &refusal) orelse return passwordLogin();
+const id = try client.registerOAuth(arena, &m, .{
+    .client_uri = "https://example.com/", // a page about your program
+    .client_name = "My App",
+    .redirect_uris = &.{"http://127.0.0.1/callback"},
+    .device_grant = true,
+}, &refusal);
+```
+
+A program without a browser of its own shows an address and a code, and waits:
+
+```zig
+try client.loginDevice(arena, &m, .{ .client_id = id, .prompt = .{ .show = showAddressAndCode } }, &refusal);
+```
+
+One with a browser opens `login.url` and gives back what the browser asks of its
+port (the request's target is enough) or the URI it was called with:
+
+```zig
+var login: oauth.Authorization = try .init(io, gpa, &m, .{
+    .client_id = id,
+    .redirect_uri = "http://127.0.0.1:43210/callback", // the port you listen on
+});
+defer login.deinit();
+openBrowser(login.url);
+while (true) {
+    client.finishOAuth(arena, &login, nextRequestTarget(), &refusal) catch |err| switch (err) {
+        error.StateMismatch => continue, // not the answer to this login
+        else => return err,
+    };
+    break;
+}
+```
+
+After that nothing is different: the client renews the tokens, `logout` revokes
+them. Store `Session.client_id` with the rest, or the session cannot be renewed.
+`refusal.errcode` is `access_denied` when the user said no and `expired_token`
+when nobody answered. The user manages the account and its devices at
+`m.accountUrl(…)`, not through the API.
+
 ## Follow the rooms
 
 ```zig
@@ -79,10 +126,12 @@ _ = try client.call(arena, &req, &refusal);
 ```
 
 Some requests (new cross-signing keys, the deletion of a device) ask for the
-password again: the call is `error.Refused` with status 401, and `refusal.answer`
+password again, or, after an OAuth 2.0 login, send the user to a page (the stage
+`m.oauth`, its `url` in `params`): the call is `error.Refused` with status 401, and `refusal.answer`
 holds the `session` and `flows` of User-Interactive Authentication. Send the
 request again with a member `auth` in its body:
-`{"type":"m.login.password","session":…,"identifier":{"type":"m.id.user","user":…},"password":…}`.
+`{"type":"m.login.password","session":…,"identifier":{"type":"m.id.user","user":…},"password":…}`,
+or `{"session":…}` alone once the user has said yes on that page.
 
 `api`, `sync` and `rooms` do no I/O, so they work with another HTTP client too.
 One `Client` may be used from several tasks; `Rooms` belongs to one.
@@ -99,14 +148,18 @@ path (`media.zig`).
 
 ## Not provided
 
-Encryption, OAuth 2.0 login, registration, sliding sync, a store on
+Encryption, registration of accounts, sliding sync, a store on
 disk. See [SPEC.md](SPEC.md).
 
 ## Verification
 
-`scripts/modtest matrix-client`; `tools/tuwunel.sh` runs two accounts against a
-real homeserver on this machine.
+`scripts/modtest matrix-client`; `tools/tuwunel.sh` runs two accounts and the
+OAuth 2.0 logins against a real homeserver on this machine, `tools/mas.sh` the
+logins against Synapse with the Matrix Authentication Service.
 
 Provenance: clean-room from the Matrix specification (Apache-2.0 text). Test
 data: the answers in `src/client_test.zig` are observed from a third-party binary
-run as a black-box oracle (tuwunel 2.1.0); `tools/tuwunel.sh` is our own tooling.
+run as a black-box oracle (tuwunel 2.1.0), those in `src/oauth_test.zig` from
+tuwunel 2.1.0 and MAS 1.31.0 (AGPL-3.0, source not read) in the same way, and from
+the examples of the specification; matrix-rust-sdk (Apache-2.0) was read for the
+OAuth 2.0 login. The scripts in `tools/` are our own.

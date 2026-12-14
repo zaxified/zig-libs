@@ -153,7 +153,9 @@ pub const Registration = struct {
     translations: []const Translation = &.{},
     application_type: ApplicationType = .native,
     /// For the authorization code grant: where the browser may be sent back to
-    /// (`checkRedirectUri`). On a loopback address without the port.
+    /// (`checkRedirectUri`). On a loopback address without the port. Give one for
+    /// the device grant alone too: the specification does not ask for it, but
+    /// tuwunel 2.1.0 refuses a registration without this grant.
     redirect_uris: []const []const u8 = &.{},
     /// For the device authorization grant.
     device_grant: bool = false,

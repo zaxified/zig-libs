@@ -2,7 +2,8 @@
 
 //! The OAuth 2.0 login. Expected values: the examples of the specification
 //! (client-server API v1.19, "OAuth 2.0 API"), RFC 7636 appendix B, and what
-//! tuwunel 2.1.0 answered to `tools/oauth.sh` (2026-12-14).
+//! tuwunel 2.1.0 and the Matrix Authentication Service (MAS) 1.31.0 answered on
+//! 2026-12-14 (`tools/tuwunel.sh`, `tools/mas.sh`).
 
 const std = @import("std");
 const http = @import("http");
@@ -48,6 +49,11 @@ const tuwunel_metadata =
     \\{"issuer":"http://127.0.0.1:18108/","authorization_endpoint":"http://127.0.0.1:18108/_tuwunel/oidc/authorize","token_endpoint":"http://127.0.0.1:18108/_tuwunel/oidc/token","device_authorization_endpoint":"http://127.0.0.1:18108/_tuwunel/oidc/device_authorization","registration_endpoint":"http://127.0.0.1:18108/_tuwunel/oidc/registration","revocation_endpoint":"http://127.0.0.1:18108/_tuwunel/oidc/revoke","jwks_uri":"http://127.0.0.1:18108/_tuwunel/oidc/jwks","userinfo_endpoint":"http://127.0.0.1:18108/_tuwunel/oidc/userinfo","account_management_uri":"http://127.0.0.1:18108/_tuwunel/oidc/account","account_management_actions_supported":["org.matrix.profile","org.matrix.devices_list","org.matrix.device_view","org.matrix.device_delete","org.matrix.account_deactivate","org.matrix.cross_signing_reset","org.matrix.sessions_list","org.matrix.session_view","org.matrix.session_end"],"response_types_supported":["code"],"response_modes_supported":["query","fragment"],"grant_types_supported":["authorization_code","refresh_token","urn:ietf:params:oauth:grant-type:device_code"],"code_challenge_methods_supported":["S256"],"token_endpoint_auth_methods_supported":["none","client_secret_basic","client_secret_post"],"scopes_supported":["openid","urn:matrix:client:api:*","urn:matrix:org.matrix.msc2967.client:api:*","urn:matrix:client:device:*","urn:matrix:org.matrix.msc2967.client:device:*"],"subject_types_supported":["public"],"id_token_signing_alg_values_supported":["ES256"],"prompt_values_supported":["create"],"claim_types_supported":["normal"],"claims_supported":["iss","sub","aud","exp","iat","nonce"]}
 ;
 
+/// Synapse 1.167.0 passes on what MAS 1.31.0 says (`tools/mas.sh`, 2026-12-14).
+const mas_metadata =
+    \\{"account_management_uri":"http://127.0.0.1:18009/account/","issuer":"http://127.0.0.1:18009/","authorization_endpoint":"http://127.0.0.1:18009/authorize","token_endpoint":"http://127.0.0.1:18009/oauth2/token","jwks_uri":"http://127.0.0.1:18009/oauth2/keys.json","registration_endpoint":"http://127.0.0.1:18009/oauth2/registration","scopes_supported":["openid","email"],"response_types_supported":["code","id_token","code id_token"],"response_modes_supported":["form_post","query","fragment"],"grant_types_supported":["authorization_code","refresh_token","client_credentials","urn:ietf:params:oauth:grant-type:device_code"],"token_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","client_secret_jwt","private_key_jwt","none"],"token_endpoint_auth_signing_alg_values_supported":["HS256","HS384","HS512","RS256","RS384","RS512","PS256","PS384","PS512","ES256","ES384","ES256K"],"revocation_endpoint":"http://127.0.0.1:18009/oauth2/revoke","revocation_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","client_secret_jwt","private_key_jwt","none"],"revocation_endpoint_auth_signing_alg_values_supported":["HS256","HS384","HS512","RS256","RS384","RS512","PS256","PS384","PS512","ES256","ES384","ES256K"],"introspection_endpoint":"http://127.0.0.1:18009/oauth2/introspect","introspection_endpoint_auth_methods_supported":["client_secret_basic","client_secret_post","client_secret_jwt","private_key_jwt","none"],"introspection_endpoint_auth_signing_alg_values_supported":["HS256","HS384","HS512","RS256","RS384","RS512","PS256","PS384","PS512","ES256","ES384","ES256K"],"code_challenge_methods_supported":["plain","S256"],"userinfo_endpoint":"http://127.0.0.1:18009/oauth2/userinfo","subject_types_supported":["public"],"id_token_signing_alg_values_supported":["RS256","RS384","RS512","ES256","ES384","PS256","PS384","PS512","ES256K"],"userinfo_signing_alg_values_supported":["RS256","RS384","RS512","ES256","ES384","PS256","PS384","PS512","ES256K"],"display_values_supported":["page"],"claim_types_supported":["normal"],"claims_supported":["iss","sub","aud","iat","exp","nonce","auth_time","at_hash","c_hash"],"claims_parameter_supported":false,"request_parameter_supported":false,"request_uri_parameter_supported":false,"prompt_values_supported":["login"],"device_authorization_endpoint":"http://127.0.0.1:18009/oauth2/device","org.matrix.matrix-authentication-service.graphql_endpoint":"http://127.0.0.1:18009/graphql","account_management_actions_supported":["org.matrix.profile","org.matrix.devices_list","org.matrix.device_view","org.matrix.device_delete","org.matrix.cross_signing_reset","org.matrix.sessions_list","org.matrix.session_view","org.matrix.session_end"],"org.matrix.msc4198.login_hint_types_supported":["mxid"]}
+;
+
 fn metadata(arena: Allocator, text: []const u8, allow_plain_http: bool) !oauth.Metadata {
     return oauth.Metadata.parse(arena, try matrix_json.parse(arena, text, .{}), allow_plain_http);
 }
@@ -79,6 +85,11 @@ test "the metadata of the specification's example and of tuwunel" {
     try testing.expect(t.can_create_account and !t.names_issuer);
     try testing.expectEqual(9, t.account_management_actions.len);
     try testing.expectError(error.MalformedAnswer, metadata(a, tuwunel_metadata, false));
+
+    const s = try metadata(a, mas_metadata, true);
+    try testing.expectEqualStrings("http://127.0.0.1:18009/oauth2/device", s.device_authorization_endpoint.?);
+    // Its `prompt_values_supported` does not have `create`.
+    try testing.expect(!s.can_create_account and !s.names_issuer);
 }
 
 test "metadata without something the specification requires" {
@@ -926,11 +937,13 @@ const device_answer = "{\"device_code\":\"nq59yHVCEexxMau1KBw3KV5lNBT3WXas4JzuvB
 const poll_body = "device_code=nq59yHVCEexxMau1KBw3KV5lNBT3WXas4JzuvBaLkmwHISW67zo1ltlNwhgd2mpS&grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code&client_id=s6BhdRkqt3";
 const asked = post("device", device_request, 200, device_answer);
 const pending = post("token", poll_body, 400, "{\"error\":\"authorization_pending\",\"error_description\":\"The user has not yet completed authorization\"}");
-/// What tuwunel answered to the request of a token with a code.
+/// MAS answers with another status than RFC 8628 §3.5 has it.
+const mas_pending = post("token", poll_body, 403, "{\"error\":\"authorization_pending\",\"error_description\":\"The authorization request is still pending\"}");
+/// tuwunel's.
 const granted = post("token", poll_body, 200, "{\"access_token\":\"IiF1yq4QvhOdS9e2jxFiM22PzznFkATo\",\"expires_in\":5,\"refresh_token\":\"refresh_FL9uV6mEKuEAp1Tkxtg0wqt7PVpsQKX2\",\"scope\":\"urn:matrix:client:api:* urn:matrix:client:device:AAABBBCCCDDD\",\"token_type\":\"Bearer\"}");
 
 test "a login with the device grant" {
-    const steps = [_]Step{ asked, pending, pending, granted, whoamiStep("IiF1yq4QvhOdS9e2jxFiM22PzznFkATo", 200, alice) };
+    const steps = [_]Step{ asked, pending, mas_pending, granted, whoamiStep("IiF1yq4QvhOdS9e2jxFiM22PzznFkATo", 200, alice) };
     var r: Rig = undefined;
     try r.init(&steps, null);
     defer r.deinit();
@@ -958,7 +971,7 @@ test "a device grant that does not end in a session" {
         }
     }.f;
     for ([_]Case{
-        .{ .steps = &.{ asked, pending, post("token", poll_body, 400, "{\"error\":\"access_denied\"}") }, .err = error.Refused, .code = "access_denied", .status = 400 },
+        .{ .steps = &.{ asked, pending, post("token", poll_body, 400, "{\"error\":\"access_denied\",\"error_description\":\"The authorization request was denied\"}") }, .err = error.Refused, .code = "access_denied", .status = 400 },
         .{ .steps = &.{ asked, pending, post("token", poll_body, 400, "{\"error\":\"expired_token\"}") }, .err = error.Refused, .code = "expired_token", .status = 400 },
         .{ .steps = &.{post("device", device_request, 401, "{\"error\":\"invalid_client\"}")}, .err = error.Refused, .code = "invalid_client", .status = 401, .shown = 0 },
         .{ .steps = &.{post("device", device_request, 503, "{}")}, .err = error.Refused, .status = 503, .shown = 0 },

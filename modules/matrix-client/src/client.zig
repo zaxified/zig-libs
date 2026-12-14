@@ -445,6 +445,7 @@ pub const Client = struct {
             .scope = scope,
             .prompt = prompt.hook(),
             .allow_http = c.options.allow_plain_http,
+            .any_error_status = true,
             .io = c.io,
         }, &diagnostic) catch |err| {
             refusal.* = .{ .status = diagnostic.status, .errcode = try arena.dupe(u8, diagnostic.code()), .message = try arena.dupe(u8, diagnostic.message()) };

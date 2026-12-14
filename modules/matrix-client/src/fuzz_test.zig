@@ -11,14 +11,25 @@
 //!     read, and what was read can be written and read again.
 //!   - `matrix-client-damaged`: the same text with bytes damaged: refused or
 //!     applied, never a trap or a leak. Read as an error answer and a page too.
+//!   - `matrix-client-oauth-callback`: redirects made of parameters right, wrong,
+//!     missing and repeated, in random order and encoding: the outcome is the one
+//!     that the list of them says. Then with bytes damaged.
+//!   - `matrix-client-oauth-metadata`: server metadata with every required value
+//!     there or not: accepted exactly when all are. Then damaged: what is accepted
+//!     has only addresses that a request may go to.
+//!   - `matrix-client-oauth-tokens`: whole logins and renewals with random answers of
+//!     the token endpoint: a whole session, or the old one, or none.
 
 const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
 const matrix_json = @import("matrix-json");
+const api = @import("api.zig");
 const sync = @import("sync.zig");
 const rooms = @import("rooms.zig");
 const client = @import("client.zig");
+const oauth = @import("oauth.zig");
+const http = @import("http");
 const snapshot_test = @import("snapshot_test.zig");
 
 const driver = testkit.fuzz.driver;
@@ -240,9 +251,15 @@ fn feed(gpa: Allocator, text: []const u8) !void {
     defer arena.deinit();
     const a = arena.allocator();
     _ = try client.Refusal.parse(a, 400, text[0..@min(text.len, 4)], text);
+    _ = try client.Refusal.parseOAuth(a, 400, text[0..@min(text.len, 4)], text);
     _ = client.wellKnownBase(a, text) catch {};
+    var refusal: client.Refusal = undefined;
+    for ([_]oauth.ResponseMode{ .query, .fragment }) |mode| {
+        gpa.free(authorization(mode, false).code(gpa, a, text, &refusal) catch continue);
+    }
     const value = matrix_json.parse(a, text, .{ .duplicate_keys = .last }) catch return driver.hit("no-json");
     _ = sync.parsePage(a, value) catch {};
+    try checkMetadata(a, value);
     const r = sync.parse(a, value) catch return driver.hit("refused");
     if (r.skipped != 0) driver.hit("skipped");
     driver.hit("applied");
@@ -256,14 +273,293 @@ fn feed(gpa: Allocator, text: []const u8) !void {
     }
 }
 
+// ── OAuth 2.0 ───────────────────────────────────────────────────────────────
+
+const login_state: [43]u8 = @splat('s');
+
+/// Never deinitialized: nothing in it is allocated.
+fn authorization(mode: oauth.ResponseMode, names_issuer: bool) oauth.Authorization {
+    return .{
+        .gpa = undefined,
+        .url = "",
+        .device_id = "AAABBBCCCDDD",
+        .client_id = "c",
+        .redirect_uri = "http://127.0.0.1:1/cb",
+        .response_mode = mode,
+        .issuer = "https://e/",
+        .names_issuer = names_issuer,
+        .token_endpoint = "https://e/token",
+        .revocation_endpoint = "https://e/revoke",
+        .state = login_state,
+        .verifier = @splat('v'),
+    };
+}
+
+/// `text` with some characters as `%XX`, those that have a meaning always.
+fn encode(src: anytype, a: Allocator, out: *Out, text: []const u8) !void {
+    for (text) |ch| {
+        if (std.mem.findScalar(u8, "&=%+#? ", ch) != null or ch >= 0x80 or ch < 0x20 or src.index(8) == 0) {
+            try out.print(a, "%{X:0>2}", .{ch});
+        } else try out.append(a, ch);
+    }
+}
+
+fn fuzzCallback(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const mode: oauth.ResponseMode = if (src.value(bool)) .query else .fragment;
+    const names_issuer = src.index(4) == 0;
+    const login = authorization(mode, names_issuer);
+
+    const Parameter = enum { state, code, @"error", error_description, iss, other };
+    const values = [_][]const []const u8{
+        &.{ &login_state, &login_state, &login_state, "", "s", login_state[0..42] ++ "t", &(login_state ++ "s".*) },
+        &.{ "abc", "a b/c+d&e=%", "" },
+        &.{ "access_denied", "server_error", "", "a\x1bb", "a\"b" },
+        &.{ "No.", "a\\b", "" },
+        &.{ "https://e/", "https://e/", "https://evil/", "" },
+        &.{"x"},
+    };
+    var seen: [values.len]?[]const u8 = @splat(null);
+    var twice = false;
+    var parameters: Out = .empty;
+    for (0..src.valueRangeAtMost(u8, 1, 6)) |_| {
+        // Mostly what belongs there.
+        const p: Parameter = @fromBackingInt(@intCast(if (src.index(3) == 0) src.index(values.len) else src.index(2)));
+        const i: usize = @backingInt(p);
+        const v = values[i][src.index(values[i].len)];
+        if (seen[i] != null and p != .other) twice = true;
+        seen[i] = v;
+        if (parameters.items.len != 0) try parameters.append(a, '&');
+        try encode(src, a, &parameters, @tagName(p));
+        try parameters.append(a, '=');
+        try encode(src, a, &parameters, v);
+    }
+    const in_query = (src.index(8) != 0) == (mode == .query);
+    const text = try std.mem.concat(a, u8, &.{ if (src.value(bool)) "/cb" else "http://127.0.0.1:1/cb", if (in_query) "?" else "#", parameters.items });
+
+    const field = struct {
+        fn f(s: []const ?[]const u8, p: Parameter) ?[]const u8 {
+            return s[@backingInt(p)];
+        }
+    }.f;
+    const right = if (field(&seen, .state)) |s| std.mem.eql(u8, s, &login_state) else false;
+    const issuer_ok = if (field(&seen, .iss)) |iss| std.mem.eql(u8, iss, "https://e/") else !names_issuer;
+    var refusal: client.Refusal = .{ .status = 1 };
+    if (login.code(gpa, a, text, &refusal)) |code| {
+        defer gpa.free(code);
+        driver.hit("code");
+        try testing.expect(in_query == (mode == .query) and right and !twice and issuer_ok and field(&seen, .@"error") == null);
+        try testing.expectEqualStrings(field(&seen, .code).?, code);
+        try testing.expect(code.len != 0);
+    } else |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.StateMismatch => {
+            driver.hit("state");
+            try testing.expect(in_query != (mode == .query) or !right or twice);
+        },
+        error.Refused => {
+            driver.hit("refused-login");
+            try testing.expect(right and !twice and issuer_ok);
+            try testing.expectEqualStrings(field(&seen, .@"error").?, refusal.errcode);
+            try testing.expectEqual(0, refusal.status);
+        },
+        error.MalformedAnswer => {
+            driver.hit("malformed-login");
+            const code = field(&seen, .code) orelse "";
+            const errcode = field(&seen, .@"error");
+            try testing.expect(right);
+            try testing.expect(twice or !issuer_ok or (errcode == null and code.len == 0) or (errcode != null and !std.mem.startsWith(u8, errcode.?, "access") and !std.mem.startsWith(u8, errcode.?, "server")));
+        },
+    }
+
+    const damaged = try a.dupe(u8, text);
+    for (0..src.valueRangeAtMost(u8, 1, 3)) |_| damaged[src.index(damaged.len)] = src.value(u8);
+    gpa.free(login.code(gpa, a, damaged, &refusal) catch |err| return if (err == error.OutOfMemory) err);
+}
+
+/// What was accepted can be requested, opened and printed.
+fn checkMetadata(a: Allocator, value: std.json.Value) !void {
+    const m = oauth.Metadata.parse(a, value, false) catch |err| return if (err == error.OutOfMemory) err;
+    driver.hit("metadata");
+    for ([_]?[]const u8{ m.issuer, m.authorization_endpoint, m.token_endpoint, m.revocation_endpoint, m.registration_endpoint, m.device_authorization_endpoint, m.account_management_uri }) |uri| {
+        const u = try http.Url.parse(uri orelse continue);
+        try testing.expectEqual(http.Url.Scheme.https, u.scheme);
+        for (uri.?) |ch| try testing.expect(ch > 0x20 and ch < 0x7f and std.mem.findScalar(u8, "\"<>\\^`{|}#", ch) == null);
+    }
+    _ = m.accountUrl(a, null, "D") catch |err| if (err == error.OutOfMemory) return err;
+}
+
+fn fuzzMetadata(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Field = struct { []const u8, []const u8, bool };
+    const bad_uris = [_][]const u8{ "\"http://e/x\"", "\"https://e/ x\"", "\"https://e/#x\"", "\"//e/x\"", "\"\"", "1", "null", "\"https://u@e/\"", "\"https://e/\\u0007\"" };
+    const fields = [_]Field{
+        .{ "issuer", "\"https://e/\"", true },
+        .{ "authorization_endpoint", "\"https://e/a?b=c\"", true },
+        .{ "token_endpoint", "\"https://e/t\"", true },
+        .{ "revocation_endpoint", "\"https://e:8448/r\"", true },
+        .{ "registration_endpoint", "\"HTTPS://e/c\"", true },
+        .{ "device_authorization_endpoint", "\"https://[::1]/d\"", false },
+        .{ "account_management_uri", "\"https://e/m\"", false },
+    };
+    const lists = [_]struct { []const u8, []const []const u8, usize }{
+        .{ "response_types_supported", &.{"code"}, 1 },
+        .{ "grant_types_supported", &.{ "authorization_code", "refresh_token", oauth.device_grant }, 2 },
+        .{ "response_modes_supported", &.{ "query", "fragment" }, 2 },
+        .{ "code_challenge_methods_supported", &.{"S256"}, 1 },
+        .{ "prompt_values_supported", &.{"create"}, 0 },
+        .{ "account_management_actions_supported", &.{"org.matrix.profile"}, 0 },
+    };
+    var good = true;
+    var text: Out = .empty;
+    try text.appendSlice(a, "{\"x\":0");
+    // One slip in a whole document is enough.
+    const slip = src.index(40);
+    var at: usize = 0;
+    for (fields) |f| {
+        const name, const uri, const required = f;
+        defer at += 1;
+        if (at == slip) {
+            const missing = src.value(bool);
+            if (!missing or required) good = false;
+            if (missing) continue;
+        }
+        try text.print(a, ",\"{s}\":{s}", .{ name, if (at == slip) bad_uris[src.index(bad_uris.len)] else uri });
+    }
+    for (lists) |l| {
+        const name, const items, const required = l;
+        defer at += 1;
+        if (at == slip and src.value(bool)) {
+            good = false;
+            try text.print(a, ",\"{s}\":{s}", .{ name, ([_][]const u8{ "1", "\"code\"", "[1]", "{}", "null" })[src.index(5)] });
+            continue;
+        }
+        const gone = if (at == slip) src.index(items.len) else items.len;
+        if (gone < required) good = false;
+        try text.print(a, ",\"{s}\":[\"x\"", .{name});
+        for (items, 0..) |item, i| if (i != gone) try text.print(a, ",\"{s}\"", .{item});
+        try text.append(a, ']');
+    }
+    try text.append(a, '}');
+    const value = try matrix_json.parse(a, text.items, .{});
+    const accepted = if (oauth.Metadata.parse(a, value, false)) |_| true else |err| if (err == error.OutOfMemory) return err else false;
+    try testing.expectEqual(good, accepted);
+    if (!good) driver.hit("metadata-refused");
+    try checkMetadata(a, value);
+
+    for (0..src.valueRangeAtMost(u8, 1, 3)) |_| text.items[src.index(text.items.len)] = src.value(u8);
+    try checkMetadata(a, matrix_json.parse(a, text.items, .{}) catch |err| return if (err == error.OutOfMemory) err);
+}
+
+const metadata_text = "{\"issuer\":\"https://e/\",\"authorization_endpoint\":\"https://e/a\",\"token_endpoint\":\"https://e/token\",\"revocation_endpoint\":\"https://e/revoke\",\"registration_endpoint\":\"https://e/c\"," ++
+    "\"response_types_supported\":[\"code\"],\"grant_types_supported\":[\"authorization_code\",\"refresh_token\"],\"response_modes_supported\":[\"query\",\"fragment\"],\"code_challenge_methods_supported\":[\"S256\"]}";
+
+fn fuzzTokens(comptime S: type, src: *S, gpa: Allocator) anyerror!void {
+    const Server = struct {
+        src: *S,
+        a: Allocator,
+        renewing: bool,
+        /// What the last answer of the token endpoint was worth.
+        whole: bool = false,
+        refused: bool = false,
+        renewed: bool = false,
+        revoked: u32 = 0,
+
+        fn roundTrip(ctx: ?*anyopaque, c: *http.Client, req: http.Client.RoundTripRequest) http.Client.Error!http.Client.Response {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.endsWith(u8, req.url.path, "/auth_metadata")) return c.synthetic(.{ .body = metadata_text });
+            if (std.mem.endsWith(u8, req.url.path, "/revoke")) {
+                s.revoked += 1;
+                return c.synthetic(.{ .body = "" });
+            }
+            if (std.mem.endsWith(u8, req.url.path, "/token")) return s.tokens(c) catch error.OutOfMemory;
+            if (s.renewing and !s.renewed) return c.synthetic(.{ .status = 401, .body = if (s.src.value(bool)) "{\"errcode\":\"M_UNKNOWN_TOKEN\"}" else "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"soft_logout\":true}" });
+            return c.synthetic(.{ .body = "{\"user_id\":\"@a:e\",\"device_id\":\"AAABBBCCCDDD\"}" });
+        }
+
+        fn tokens(s: *@This(), c: *http.Client) !http.Client.Response {
+            s.renewed = true;
+            switch (s.src.index(6)) {
+                0 => {
+                    s.refused = true;
+                    const status = ([_]u16{ 400, 401, 403, 429, 500, 302 })[s.src.index(6)];
+                    return c.synthetic(.{ .status = status, .body = ([_][]const u8{ "{\"error\":\"invalid_grant\"}", "<html>", "", "{\"error\":1}" })[s.src.index(4)] });
+                },
+                1 => {
+                    var bytes: [64]u8 = undefined;
+                    const n = s.src.index(bytes.len);
+                    for (bytes[0..n]) |*b| b.* = s.src.value(u8);
+                    return c.synthetic(.{ .body = bytes[0..n] });
+                },
+                else => {},
+            }
+            const good_access = s.src.index(6) != 0;
+            const good_type = s.src.index(6) != 0;
+            const access: []const u8 = if (good_access) "\"A2\"" else ([_][]const u8{ "\"\"", "\"a b\"", "1", "\"a\\n\"" })[s.src.index(4)];
+            const kind: []const u8 = if (good_type) ([_][]const u8{ "\"Bearer\"", "\"bearer\"" })[s.src.index(2)] else ([_][]const u8{ "\"mac\"", "null", "\"Bearer \"" })[s.src.index(3)];
+            const more = ([_][]const u8{ "", ",\"refresh_token\":\"R2\"", ",\"expires_in\":-1e400", ",\"refresh_token\":3" })[s.src.index(4)];
+            s.whole = good_access and good_type;
+            return c.synthetic(.{ .body = try s.a.print("{{\"access_token\":{s},\"token_type\":{s}{s}}}", .{ access, kind, more }) });
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var server: Server = .{ .src = src, .a = a, .renewing = src.value(bool) };
+    var c: client.Client = try .init(testing.io, gpa, "https://hs", .{ .http = .{ .round_tripper = .{ .ctx = &server, .round_trip = Server.roundTrip } } });
+    defer c.deinit();
+    try c.restore(.{ .user_id = "@a:e", .device_id = "AAABBBCCCDDD", .access_token = "A1", .refresh_token = "R1", .client_id = "c" });
+    var refusal: client.Refusal = undefined;
+    const outcome: client.OAuthError!void = if (server.renewing) renewal: {
+        var req = try api.whoami(gpa);
+        defer req.deinit(gpa);
+        break :renewal if (c.call(a, &req, &refusal)) |_| {} else |err| err;
+    } else c.finishOAuth(a, &authorization(.query, false), "/cb?code=x&state=" ++ login_state, &refusal);
+    const now = try c.session();
+    defer if (now) |s| c.freeSession(s);
+    if (outcome) |_| {
+        driver.hit("new-tokens");
+        try testing.expect(server.whole);
+        try testing.expectEqualStrings("A2", now.?.access_token);
+        try testing.expectEqualStrings("c", now.?.client_id.?);
+        try testing.expectEqual(0, server.revoked);
+    } else |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.LoggedOut => {
+            driver.hit("logged-out");
+            try testing.expect(server.renewing and server.refused and now == null);
+        },
+        else => {
+            driver.hit("old-session");
+            try testing.expect(!server.whole);
+            try testing.expectEqualStrings("A1", now.?.access_token);
+            try testing.expectEqualStrings("R1", now.?.refresh_token.?);
+        },
+    }
+}
+
 const harnesses = .{
     .{ fuzzRooms, "matrix-client-rooms" },
     .{ fuzzSnapshot, "matrix-client-snapshot" },
     .{ fuzzDamaged, "matrix-client-damaged" },
+    .{ fuzzCallback, "matrix-client-oauth-callback" },
+    .{ fuzzMetadata, "matrix-client-oauth-metadata" },
+    .{ fuzzTokens, "matrix-client-oauth-tokens" },
 };
 
 test "fuzz driver: MATRIX_CLIENT_FUZZ" {
-    inline for (harnesses) |h| try driver.run(h[0], .{ .prefix = "MATRIX_CLIENT_FUZZ", .name = h[1], .scale = 1 });
+    // Not `try run` one after another: that ends at the first one `_ONLY` leaves out.
+    var ran = false;
+    inline for (harnesses) |h| {
+        if (driver.run(h[0], .{ .prefix = "MATRIX_CLIENT_FUZZ", .name = h[1], .scale = 1 })) {
+            ran = true;
+        } else |err| if (err != error.SkipZigTest) return err;
+    }
+    if (!ran) return error.SkipZigTest;
 }
 
 test "fuzz harnesses: the first seeds pass in the suite" {
@@ -280,6 +576,8 @@ test "fuzz harnesses: the first seeds pass in the suite" {
 const corpus = [_][]const u8{
     testkit.fuzz.seed("{\"next_batch\":\"n\",\"rooms\":{\"join\":{\"!r:e\":{\"timeline\":{\"events\":[]}}}}}"),
     testkit.fuzz.seed("{\"errcode\":\"M_UNKNOWN_TOKEN\",\"soft_logout\":true}"),
+    testkit.fuzz.seed("/cb?code=x&state=" ++ login_state),
+    testkit.fuzz.seed(metadata_text[0..300]),
     testkit.fuzz.seed("{\"m.homeserver\":{\"base_url\":\"https://e\"}}"),
 };
 
