@@ -72,10 +72,20 @@ pub const Error = Allocator.Error || std.Io.Cancelable || error{
     ReservedParameter,
 };
 
-/// What went wrong, in libpq's words.
+/// What went wrong, in libpq's words, and the provider's own for a program to act on.
 pub const Diagnostic = struct {
     buf: [512]u8 = undefined,
     len: usize = 0,
+    /// The status of the last answer; 0 when the last request got none.
+    status: u16 = 0,
+    code_buf: [64]u8 = undefined,
+    code_len: usize = 0,
+
+    /// The provider's `error` (`access_denied`, `expired_token`, RFC 8628 §3.5) after
+    /// `error.AuthorizationFailed`, its first 64 bytes; otherwise empty.
+    pub fn code(d: *const Diagnostic) []const u8 {
+        return d.code_buf[0..d.code_len];
+    }
 
     pub fn message(d: *const Diagnostic) []const u8 {
         return d.buf[0..d.len];
@@ -417,6 +427,7 @@ fn exchange(c: *http.Client, a: Allocator, method: http.Method, url: []const u8,
         headers[n] = .{ .name = "Authorization", .value = b };
         n += 1;
     }
+    d.status = 0;
     var res = c.request(method, url, .{ .headers = headers[0..n], .body = body, .follow_redirects = false }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Canceled => return error.Canceled,
@@ -426,6 +437,7 @@ fn exchange(c: *http.Client, a: Allocator, method: http.Method, url: []const u8,
         },
     };
     defer res.deinit();
+    d.status = res.status;
     const ct = if (res.header("content-type")) |v| try a.dupe(u8, v) else null;
     const data = res.readAllAlloc(a, max_response) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -459,6 +471,8 @@ fn tokenError(a: Allocator, res: Response, used_basic: bool, d: *Diagnostic, ctx
 /// what is wrong with the client's credentials), then the code.
 fn recordError(d: *Diagnostic, ctx: []const u8, err: Doc, status: u16, used_basic: bool) void {
     const code = err.get("error").?.string;
+    d.code_len = @min(code.len, d.code_buf.len);
+    @memcpy(d.code_buf[0..d.code_len], code[0..d.code_len]);
     if (err.get("error_description")) |desc| {
         d.set("{s}: {s} ({s})", .{ ctx, desc.string, code });
     } else if (status == 401) {

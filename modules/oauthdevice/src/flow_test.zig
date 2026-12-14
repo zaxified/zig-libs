@@ -388,12 +388,14 @@ test "the provider's refusal: its description and code; a 401 without one names 
         try testing.expectEqualStrings("could not obtain device authorization: provider requires client authentication, and no oauth_client_secret is set (invalid_client)", x.d.message());
     }
     // The same at the token endpoint, a 400 without a description, other statuses.
-    const cases = [_]struct { dev_status: u16 = 200, dev_body: []const u8 = device_ok, tok_status: u16 = 400, tok_body: []const u8 = "", secret: ?[]const u8 = null, err: od.Error, msg: []const u8 }{
-        .{ .tok_status = 401, .tok_body = "{\"error\":\"invalid_client\"}", .secret = "bad", .err = error.AuthorizationFailed, .msg = "could not obtain access token: provider rejected the oauth_client_secret (invalid_client)" },
-        .{ .tok_status = 401, .tok_body = "{\"error\":\"invalid_client\"}", .err = error.AuthorizationFailed, .msg = "could not obtain access token: provider requires client authentication, and no oauth_client_secret is set (invalid_client)" },
-        .{ .tok_body = "{\"error\":\"expired_token\"}", .err = error.AuthorizationFailed, .msg = "could not obtain access token: (expired_token)" },
+    const cases = [_]struct { dev_status: u16 = 200, dev_body: []const u8 = device_ok, tok_status: u16 = 400, tok_body: []const u8 = "", secret: ?[]const u8 = null, err: od.Error, msg: []const u8, code: []const u8 = "" }{
+        .{ .tok_status = 401, .tok_body = "{\"error\":\"invalid_client\"}", .secret = "bad", .err = error.AuthorizationFailed, .msg = "could not obtain access token: provider rejected the oauth_client_secret (invalid_client)", .code = "invalid_client" },
+        .{ .tok_status = 401, .tok_body = "{\"error\":\"invalid_client\"}", .err = error.AuthorizationFailed, .msg = "could not obtain access token: provider requires client authentication, and no oauth_client_secret is set (invalid_client)", .code = "invalid_client" },
+        .{ .tok_body = "{\"error\":\"expired_token\"}", .err = error.AuthorizationFailed, .msg = "could not obtain access token: (expired_token)", .code = "expired_token" },
         .{ .tok_status = 500, .tok_body = "{}", .err = error.UnexpectedStatus, .msg = "could not obtain access token: unexpected response code 500" },
-        .{ .dev_status = 400, .dev_body = "{\"error\":\"invalid_scope\",\"error_description\":\"no such scope\"}", .err = error.AuthorizationFailed, .msg = "could not obtain device authorization: no such scope (invalid_scope)" },
+        .{ .dev_status = 400, .dev_body = "{\"error\":\"invalid_scope\",\"error_description\":\"no such scope\"}", .err = error.AuthorizationFailed, .msg = "could not obtain device authorization: no such scope (invalid_scope)", .code = "invalid_scope" },
+        // A code longer than any in the RFCs is cut, not refused.
+        .{ .tok_body = "{\"error\":\"" ++ @as([65]u8, @splat('e')) ++ "\"}", .err = error.AuthorizationFailed, .msg = "could not obtain access token: (" ++ @as([65]u8, @splat('e')) ++ ")", .code = &@as([64]u8, @splat('e')) },
         .{ .dev_status = 503, .dev_body = "{}", .err = error.UnexpectedStatus, .msg = "could not obtain device authorization: unexpected response code 503" },
     };
     for (cases) |cs| {
@@ -405,6 +407,8 @@ test "the provider's refusal: its description and code; a 401 without one names 
             .{ .method = .post, .url = "https://issuer.example/token", .status = cs.tok_status, .body = cs.tok_body },
         }, .{ .secret = cs.secret }, x.out()));
         try testing.expectEqualStrings(cs.msg, x.d.message());
+        try testing.expectEqualStrings(cs.code, x.d.code());
+        try testing.expectEqual(if (cs.dev_status != 200) cs.dev_status else cs.tok_status, x.d.status);
     }
 }
 
@@ -471,6 +475,13 @@ test "answers: status, content type, size, and JSON as libpq reads it" {
         defer x.deinit();
         try testing.expectError(error.HttpFailed, run(&.{}, .{}, x.out()));
         try testing.expectEqualStrings("could not fetch OpenID discovery document: ConnectFailed", x.d.message());
+    }
+    // The status is that of the last request, not of one before it.
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(error.HttpFailed, run(&.{.{ .method = .get, .url = disc_url, .body = discovery_ok }}, .{}, x.out()));
+        try testing.expectEqual(@as(u16, 0), x.d.status);
     }
     // Parameters after the type are allowed, the case of the type too.
     for ([_][]const u8{ "application/json; charset=utf-8", "Application/JSON\t;x=y" }) |ct| {
