@@ -635,3 +635,154 @@ test "frozen TA-Lib vectors: every function, f64 and f32, unstable levels" {
     // every function contributed values to compare, not only empty lookback cases
     for (seen) |k| try testing.expect(k >= 20);
 }
+
+// ── the same vectors through the type-erased `catalog.call` ──────────────────
+
+/// Names of the functions 0..43 (the order of `Func` in tools/interop.zig).
+const seed_names = [n_overlap][]const u8{
+    "sma",      "ema",      "wma",    "ma",     "macd",       "macdext",     "macdfix",    "rsi",   "bbands",   "trange", "atr",
+    "natr",     "stoch",    "stochf", "max",    "min",        "sum",         "dema",       "tema",  "t3",       "trima",  "kama",
+    "midpoint", "midprice", "sar",    "sarext", "mavp",       "accbands",    "alma",       "cksp",  "donchian", "frama",  "hma",
+    "ichimoku", "kc",       "mcgd",   "rma",    "supertrend", "swak_butter", "swak_gauss", "vidya", "vwma",     "zigzag", "zlema",
+};
+
+/// A tag's name as the catalog spells it: no underscores, lower case (`ht_dcperiod`, `linearregAngle`).
+fn sameName(a: []const u8, b: []const u8) bool {
+    var i: usize = 0;
+    var j: usize = 0;
+    while (true) {
+        while (i < a.len and a[i] == '_') i += 1;
+        while (j < b.len and b[j] == '_') j += 1;
+        if (i == a.len or j == b.len) return i == a.len and j == b.len;
+        if (std.ascii.toLower(a[i]) != std.ascii.toLower(b[j])) return false;
+        i += 1;
+        j += 1;
+    }
+}
+
+fn catalogInfo(id: usize, buf: *[64]u8) ?*const ind.catalog.Info {
+    const tag: []const u8 = if (id < n_overlap) seed_names[id] else if (id < n_vs_end)
+        @tagName(@as(Fv, @fromBackingInt(@intCast(id))))
+    else if (id < n_cy_end)
+        @tagName(@as(Fc, @fromBackingInt(@intCast(id))))
+    else if (id < n_mo_end)
+        @tagName(@as(Fm, @fromBackingInt(@intCast(id))))
+    else
+        std.mem.print(buf, "cdl{s}", .{ind.candles.names[id - n_mo_end]}) catch unreachable;
+    const want = if (std.mem.eql(u8, tag, "var")) "variance" else tag;
+    for (ind.catalog.functions) |*f| {
+        if (sameName(f.name, want)) return f;
+    }
+    return null;
+}
+
+test "call: every frozen TA-Lib vector, through the name-keyed dispatcher, agrees with TA-Lib" {
+    const cat = ind.catalog;
+    const a = testing.allocator;
+    var covered: [n_func]usize = @splat(0);
+    var skipped_auto: usize = 0;
+    var ran: usize = 0;
+    for (vecs.vectors) |v| {
+        if (v.f32) continue;
+        const n: usize = v.n;
+        var name_buf: [64]u8 = undefined;
+        const info = catalogInfo(v.func, &name_buf) orelse {
+            std.debug.print("no catalog entry for vector function {d}\n", .{v.func});
+            return error.TestUnexpectedResult;
+        };
+        // TA-Lib's positional optIn lists, in the order of the catalog's parameters: whole numbers, enums and flags from
+        // `ip` then `xp`, doubles from `dp`, the unstable period from `ukind` / `ubars`.
+        var vals: [16]cat.Value = undefined;
+        var nv: usize = 0;
+        const ints: [12]i32 = v.ip ++ v.xp;
+        var ii: usize = 0;
+        var di: usize = 0;
+        var auto = false;
+        for (info.params) |prm| switch (prm.kind) {
+            .int, .enumeration, .bool => {
+                vals[nv] = .{ .name = prm.name, .value = @floatFromInt(ints[ii]) };
+                nv += 1;
+                ii += 1;
+            },
+            .float => {
+                vals[nv] = .{ .name = prm.name, .value = @bitCast(v.dp[di]) };
+                nv += 1;
+                di += 1;
+            },
+            .unstable => if (v.ukind == 0) {
+                vals[nv] = .{ .name = prm.name, .value = @floatFromInt(v.ubars) };
+                nv += 1;
+            } else {
+                auto = true; // `Value` has no spelling for `.auto4` / `.auto8`
+            },
+            .other => {},
+        };
+        if (auto) {
+            skipped_auto += 1;
+            continue;
+        }
+        try testing.expectEqual(info.inputs.len, v.ins.len);
+        try testing.expectEqual(info.outputs.len, v.outs.len);
+        var ib: [5][max_n]f64 = undefined;
+        var in_slices: [5][]const f64 = undefined;
+        for (v.ins, 0..) |col, q| {
+            for (col, 0..) |bits, i| ib[q][i] = @bitCast(bits);
+            in_slices[q] = ib[q][0..n];
+        }
+        var fb: [4][max_n]f64 = undefined;
+        var xb: [4][max_n]i64 = undefined;
+        var outs: [4]cat.Output = undefined;
+        for (info.outputs, 0..) |port, q| outs[q] = switch (port.kind) {
+            .float => .{ .float = fb[q][0..n] },
+            .int => .{ .int = xb[q][0..n] },
+        };
+        const lb = cat.call(a, info.name, in_slices[0..info.inputs.len], vals[0..nv], outs[0..info.outputs.len]) catch |e| {
+            std.debug.print("call({s}) for vector function {d} ip {any}: {t}\n", .{ info.name, v.func, v.ip, e });
+            return e;
+        };
+        try testing.expectEqual(@as(usize, v.lb), lb);
+        const bound = vecs.ulp_bound[v.func];
+        const sbound = vecs.scaled_bound[v.func];
+        for (v.outs, 0..) |col, q| {
+            try testing.expectEqual(if (n > lb) n - lb else 0, col.len);
+            var col_max: f64 = 0.0;
+            for (col) |bits| {
+                const w: f64 = @bitCast(bits);
+                if (std.math.isFinite(w)) col_max = @max(col_max, @abs(w));
+            }
+            switch (outs[q]) {
+                .float => |got_col| {
+                    for (got_col[0..@min(lb, n)]) |x| try testing.expect(std.math.isNan(x));
+                    for (col, 0..) |bits, i| {
+                        const want: f64 = @bitCast(bits);
+                        const got = got_col[lb + i];
+                        const within_scaled = sbound > 0.0 and @abs(got - want) <= sbound * col_max;
+                        const same_zero_sign = std.math.signbit(got) == std.math.signbit(want) or std.math.isNan(want);
+                        if ((ulps(f64, got, want) > bound and !within_scaled) or (bound == 0 and sbound == 0.0 and !same_zero_sign)) {
+                            std.debug.print("call({s}) ip {any} n {d}: output {d} at {d}: ours {e} TA-Lib {e}\n", .{ info.name, v.ip, v.n, q, lb + i, got, want });
+                            return error.TestExpectedEqual;
+                        }
+                    }
+                },
+                .int => |got_col| {
+                    if (isIndexFunc(v.func)) for (got_col[0..@min(lb, n)]) |x| try testing.expectEqual(@as(i64, -1), x);
+                    for (col, 0..) |bits, i| {
+                        const want: f64 = @bitCast(bits);
+                        try testing.expectEqual(want, @as(f64, @floatFromInt(got_col[lb + i])));
+                    }
+                },
+            }
+            covered[v.func] += col.len;
+        }
+        ran += 1;
+    }
+    // every function reached through `call` with real values, except where the only vectors use an auto unstable period
+    var uncovered: usize = 0;
+    for (covered) |k| {
+        if (k < 20) uncovered += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), uncovered);
+    // the records with an auto unstable period cannot be spelled as a `Value`; a count, so a change shows
+    try testing.expectEqual(@as(usize, 716), ran);
+    try testing.expectEqual(@as(usize, 174), skipped_auto);
+}

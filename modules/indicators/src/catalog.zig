@@ -432,6 +432,147 @@ pub fn lookbackWith(name: []const u8, values: []const Value) Error!usize {
     unreachable; // `find` only answers names of the table
 }
 
+// ── call by name ────────────────────────────────────────────────────────────
+
+/// Why `call` refused. `BadParam` is the function's own verdict on a value (TA-Lib's range rules) or a
+/// value the parameter cannot hold; `UnknownParam` is a name the function does not have.
+pub const CallError = core.AllocError || error{
+    UnknownFunction,
+    UnknownParam,
+    /// `inputs.len` differs from the function's input ports (`Info.inputs`).
+    WrongInputCount,
+    /// `outputs.len` differs from the function's output ports (`Info.outputs`).
+    WrongOutputCount,
+    /// An output buffer's kind differs from its port's (`Port.kind`).
+    OutputKindMismatch,
+};
+
+/// One output buffer of `call`: a float port takes `[]f64`, an integer port (`Port.kind == .int`: a
+/// candlestick pattern, a trend direction, an index) takes `[]i64`; an index port reads -1 where the typed
+/// call writes `no_index`.
+pub const Output = union(IoKind) { float: []f64, int: []i64 };
+
+/// Call the function `name` (either spelling, see `find`) on `f64` data, picked at run time: the
+/// type-erased twin of the typed `ind.<name>(f64, ...)`, in TA-Lib's abstract-API shape. `inputs` and
+/// `outputs` follow `Info.inputs` / `Info.outputs` in order; `values` override parameters by name
+/// (`Value`), every other parameter keeps the default the table shows (`Info.params`); the ranges are the
+/// function's own, so a value it refuses is `error.BadParam`. Returns the lookback, as the typed call
+/// does. Parameters that are not numbers (candle settings) keep their defaults.
+///
+/// It costs nothing unless it is called: every instantiation lives behind this function.
+pub fn call(gpa: std.mem.Allocator, name: []const u8, inputs: []const []const f64, values: []const Value, outputs: []const Output) CallError!usize {
+    const info = find(name) orelse return error.UnknownFunction;
+    if (inputs.len != info.inputs.len) return error.WrongInputCount;
+    if (outputs.len != info.outputs.len) return error.WrongOutputCount;
+    for (outputs, info.outputs) |o, port| {
+        if (std.meta.activeTag(o) != port.kind) return error.OutputKindMismatch;
+    }
+    for (values) |v| {
+        for (info.params) |prm| {
+            if (std.mem.eql(u8, prm.name, v.name)) break;
+        } else return error.UnknownParam;
+    }
+    @setEvalBranchQuota(10_000_000);
+    inline for (@typeInfo(root).@"struct".decl_names) |d| {
+        if (comptime std.mem.endsWith(u8, d, "Lookback")) {
+            const nm = d[0 .. d.len - "Lookback".len];
+            if (std.mem.eql(u8, info.name, nm)) return callIndicator(nm, gpa, inputs, values, outputs);
+        }
+    }
+    inline for (0..n_patterns) |i| {
+        if (std.mem.eql(u8, info.name, "cdl" ++ root.candles.names[i])) {
+            const Op = cc.Op(root.candles.all[i]);
+            return callTyped(Op.run, 4, &.{i32}, Op.Params, false, gpa, inputs, values, outputs);
+        }
+    }
+    unreachable; // `find` only answers names of the table
+}
+
+fn callIndicator(comptime name: []const u8, gpa: std.mem.Allocator, inputs: []const []const f64, values: []const Value, outputs: []const Output) CallError!usize {
+    const meta = comptime infoOf(name);
+    const lbi = @typeInfo(@TypeOf(@field(root, name ++ "Lookback"))).@"fn";
+    const P = if (lbi.param_types.len == 0) void else lbi.param_types[0].?;
+    const S = @field(root, streamDecl(name))(f64);
+    const out_t = @typeInfo(@typeInfo(@TypeOf(S.update)).@"fn".return_type.?).optional.child;
+    const out_types: []const type = switch (@typeInfo(out_t)) {
+        .@"struct" => |st| st.field_types,
+        else => &.{out_t},
+    };
+    return callTyped(@field(root, name), meta.inputs.len, out_types, P, meta.allocator, gpa, inputs, values, outputs);
+}
+
+/// The one generic body: builds the argument tuple `(f64, [gpa], inputs..., outputs..., [params])` the
+/// batch functions share, runs the function and widens its integer outputs into the caller's `i64`s.
+fn callTyped(
+    comptime f: anytype,
+    comptime n_in: usize,
+    comptime out_types: []const type,
+    comptime P: type,
+    comptime has_alloc: bool,
+    gpa: std.mem.Allocator,
+    inputs: []const []const f64,
+    values: []const Value,
+    outputs: []const Output,
+) CallError!usize {
+    const n_out = out_types.len;
+    const n_args = (if (has_alloc) 1 else 0) + n_in + n_out + (if (P == void) 0 else 1);
+    const arg_types = comptime blk: {
+        var t: [n_args]type = undefined;
+        var k: usize = 0;
+        if (has_alloc) {
+            t[k] = std.mem.Allocator;
+            k += 1;
+        }
+        for (0..n_in) |_| {
+            t[k] = []const f64;
+            k += 1;
+        }
+        for (out_types) |ot| {
+            t[k] = []ot;
+            k += 1;
+        }
+        if (P != void) t[k] = P;
+        break :blk t;
+    };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const tmp = arena.allocator();
+
+    var args: @Tuple(&arg_types) = undefined;
+    comptime var k: usize = 0;
+    if (has_alloc) {
+        args[k] = gpa;
+        k += 1;
+    }
+    inline for (0..n_in) |i| {
+        args[k] = inputs[i];
+        k += 1;
+    }
+    inline for (out_types, 0..) |ot, i| {
+        if (ot == f64) {
+            args[k] = outputs[i].float;
+        } else {
+            args[k] = try tmp.alloc(ot, outputs[i].int.len);
+        }
+        k += 1;
+    }
+    if (P != void) args[k] = try build(P, values);
+
+    const lookback = try @call(.auto, f, .{f64} ++ args);
+
+    comptime var j: usize = if (has_alloc) 1 + n_in else n_in;
+    inline for (out_types, 0..) |ot, i| {
+        if (ot != f64) {
+            for (outputs[i].int, args[j]) |*d, sv| {
+                // an unsigned index port holds `no_index` (the maximum) where nothing is known yet: -1 here
+                d.* = if (@typeInfo(ot).int.signedness == .unsigned and sv > std.math.maxInt(i64)) -1 else @intCast(sv);
+            }
+        }
+        j += 1;
+    }
+    return lookback;
+}
+
 // ── tests ───────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
@@ -556,4 +697,159 @@ test "fromValue: bool, enum and unstable edges (0 and 1 and the first refused nu
     try testing.expectError(error.BadParam, fromValue(core.Unstable, 2e15));
     try testing.expectError(error.BadParam, fromValue(core.Unstable, -1.0));
     try testing.expectError(error.BadParam, fromValue(core.Unstable, 1.5));
+}
+
+test "call: sma equals the typed call" {
+    const in = [_]f64{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    var typed: [8]f64 = undefined;
+    var dyn: [8]f64 = undefined;
+    const lb = try root.sma(f64, &in, &typed, .{ .period = 3 });
+    const lb2 = try call(testing.allocator, "SMA", &.{&in}, &.{.{ .name = "period", .value = 3 }}, &.{.{ .float = &dyn }});
+    try testing.expectEqual(lb, lb2);
+    for (typed, dyn) |a, b| try testing.expect(a == b or (std.math.isNan(a) and std.math.isNan(b)));
+}
+
+fn expectSameFloats(want: []const f64, got: []const f64) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |a, b| try testing.expectEqual(@as(u64, @bitCast(a)), @as(u64, @bitCast(b)));
+}
+
+test "call: multi-output, allocator, integer and pattern functions equal their typed calls" {
+    const gpa = testing.allocator;
+    var c: [60]f64 = undefined;
+    var h: [60]f64 = undefined;
+    var l: [60]f64 = undefined;
+    var o: [60]f64 = undefined;
+    var x: f64 = 100;
+    for (0..60) |i| {
+        const step: f64 = @as(f64, @floatFromInt((i * 7 + 3) % 11)) - 5.0;
+        o[i] = x;
+        x += step * 0.7;
+        c[i] = x;
+        h[i] = @max(o[i], c[i]) + 0.5 + @as(f64, @floatFromInt(i % 3));
+        l[i] = @min(o[i], c[i]) - 0.5 - @as(f64, @floatFromInt(i % 4));
+    }
+    // macd: three outputs, an enum-free parameter set, `unstable` left at its default
+    {
+        var t: [3][60]f64 = undefined;
+        var d: [3][60]f64 = undefined;
+        const lb = try root.macd(f64, &c, &t[0], &t[1], &t[2], .{ .fast = 5, .slow = 9, .signal = 4 });
+        const lb2 = try call(gpa, "macd", &.{&c}, &.{ .{ .name = "fast", .value = 5 }, .{ .name = "slow", .value = 9 }, .{ .name = "signal", .value = 4 } }, &.{ .{ .float = &d[0] }, .{ .float = &d[1] }, .{ .float = &d[2] } });
+        try testing.expectEqual(lb, lb2);
+        for (0..3) |q| try expectSameFloats(&t[q], &d[q]);
+    }
+    // median: the batch call takes an allocator
+    {
+        var t: [60]f64 = undefined;
+        var d: [60]f64 = undefined;
+        const lb = try root.median(f64, gpa, &c, &t, .{ .period = 7 });
+        try testing.expectEqual(lb, try call(gpa, "MEDIAN", &.{&c}, &.{.{ .name = "period", .value = 7 }}, &.{.{ .float = &d }}));
+        try expectSameFloats(&t, &d);
+    }
+    // supertrend: a float and an `i8` output; maxindex: a `usize` output whose `no_index` reads -1
+    {
+        var t: [60]f64 = undefined;
+        var tr: [60]i8 = undefined;
+        var d: [60]f64 = undefined;
+        var dr: [60]i64 = undefined;
+        const lb = try root.supertrend(f64, &h, &l, &c, &t, &tr, .{ .period = 7, .multiplier = 2.0 });
+        try testing.expectEqual(lb, try call(gpa, "supertrend", &.{ &h, &l, &c }, &.{ .{ .name = "period", .value = 7 }, .{ .name = "multiplier", .value = 2 } }, &.{ .{ .float = &d }, .{ .int = &dr } }));
+        try expectSameFloats(&t, &d);
+        for (tr, dr) |a, b| try testing.expectEqual(@as(i64, a), b);
+
+        var mi: [60]usize = undefined;
+        var di: [60]i64 = undefined;
+        const lbi = try root.maxindex(f64, &c, &mi, .{ .period = 5 });
+        try testing.expectEqual(lbi, try call(gpa, "maxindex", &.{&c}, &.{.{ .name = "period", .value = 5 }}, &.{.{ .int = &di }}));
+        try testing.expect(lbi > 0);
+        for (mi, di) |a, b| try testing.expectEqual(if (a == root.no_index) @as(i64, -1) else @as(i64, @intCast(a)), b);
+    }
+    // two inputs, four outputs, a pattern
+    {
+        var t: [60]f64 = undefined;
+        var d: [60]f64 = undefined;
+        const lb = try root.correl(f64, &c, &o, &t, .{ .period = 10 });
+        try testing.expectEqual(lb, try call(gpa, "correl", &.{ &c, &o }, &.{.{ .name = "period", .value = 10 }}, &.{.{ .float = &d }}));
+        try expectSameFloats(&t, &d);
+
+        var ha_t: [4][60]f64 = undefined;
+        var ha_d: [4][60]f64 = undefined;
+        _ = try root.ha(f64, &o, &h, &l, &c, &ha_t[0], &ha_t[1], &ha_t[2], &ha_t[3], .{});
+        _ = try call(gpa, "ha", &.{ &o, &h, &l, &c }, &.{}, &.{ .{ .float = &ha_d[0] }, .{ .float = &ha_d[1] }, .{ .float = &ha_d[2] }, .{ .float = &ha_d[3] } });
+        for (0..4) |q| try expectSameFloats(&ha_t[q], &ha_d[q]);
+
+        var pt: [60]i32 = undefined;
+        var pd: [60]i64 = undefined;
+        const lbp = try root.candles.cdlengulfing(f64, &o, &h, &l, &c, &pt, .{});
+        try testing.expectEqual(lbp, try call(gpa, "CDLENGULFING", &.{ &o, &h, &l, &c }, &.{}, &.{.{ .int = &pd }}));
+        for (pt, pd) |a, b| try testing.expectEqual(@as(i64, a), b);
+        var any: usize = 0;
+        for (pd) |b| any += @intFromBool(b != 0);
+        try testing.expect(any > 0); // the series does engulf somewhere, so the comparison is not of zeros only
+    }
+}
+
+test "call: every function runs with its default parameters and reports its default lookback" {
+    const gpa = testing.allocator;
+    const n = 220;
+    var series: [6][n]f64 = undefined; // open, high, low, close, volume, aux
+    var x: f64 = 100;
+    for (0..n) |i| {
+        const step: f64 = @as(f64, @floatFromInt((i * 7 + 3) % 11)) - 5.0;
+        series[0][i] = x;
+        x += step * 0.7 + 0.01 * @as(f64, @floatFromInt(i));
+        series[3][i] = x;
+        series[1][i] = @max(series[0][i], x) + 0.5 + @as(f64, @floatFromInt(i % 3));
+        series[2][i] = @min(series[0][i], x) - 0.5 - @as(f64, @floatFromInt(i % 4));
+        series[4][i] = 1000 + @as(f64, @floatFromInt((i * 13) % 50));
+        series[5][i] = 12 + @as(f64, @floatFromInt(i % 5)); // a period series for `mavp`
+    }
+    var fb: [6][n]f64 = undefined;
+    var xb: [6][n]i64 = undefined;
+    var refused: usize = 0;
+    for (functions) |f| {
+        var ins: [6][]const f64 = undefined;
+        for (f.inputs, 0..) |port, q| {
+            const k: usize = if (std.mem.eql(u8, port.name, "open")) 0 else if (std.mem.eql(u8, port.name, "high")) 1 else if (std.mem.eql(u8, port.name, "low")) 2 else if (std.mem.eql(u8, port.name, "volume")) 4 else if (std.mem.eql(u8, f.name, "mavp") and q == 1) 5 else 3;
+            ins[q] = &series[k];
+        }
+        var outs: [6]Output = undefined;
+        for (f.outputs, 0..) |port, q| outs[q] = switch (port.kind) {
+            .float => .{ .float = &fb[q] },
+            .int => .{ .int = &xb[q] },
+        };
+        const lb = call(gpa, f.name, ins[0..f.inputs.len], &.{}, outs[0..f.outputs.len]) catch |e| switch (e) {
+            error.BadParam => {
+                refused += 1; // the function's own range rules refuse data of this shape
+                continue;
+            },
+            else => {
+                std.debug.print("call({s}): {t}\n", .{ f.name, e });
+                return e;
+            },
+        };
+        try testing.expectEqual(try lookbackDefault(f.name), lb);
+    }
+    try testing.expectEqual(@as(usize, 0), refused);
+}
+
+test "call: refusals" {
+    const gpa = testing.allocator;
+    const in = [_]f64{ 1, 2, 3, 4, 5 };
+    var out: [5]f64 = undefined;
+    var iout: [5]i64 = undefined;
+    const one: []const Output = &.{.{ .float = &out }};
+    try testing.expectError(error.UnknownFunction, call(gpa, "nosuch", &.{&in}, &.{}, one));
+    try testing.expectError(error.UnknownParam, call(gpa, "sma", &.{&in}, &.{.{ .name = "periods", .value = 3 }}, one));
+    try testing.expectError(error.UnknownParam, call(gpa, "ad", &.{ &in, &in, &in, &in }, &.{.{ .name = "period", .value = 3 }}, one));
+    try testing.expectError(error.WrongInputCount, call(gpa, "sma", &.{ &in, &in }, &.{}, one));
+    try testing.expectError(error.WrongInputCount, call(gpa, "sma", &.{}, &.{}, one));
+    try testing.expectError(error.WrongOutputCount, call(gpa, "sma", &.{&in}, &.{}, &.{ .{ .float = &out }, .{ .float = &out } }));
+    try testing.expectError(error.OutputKindMismatch, call(gpa, "sma", &.{&in}, &.{}, &.{.{ .int = &iout }}));
+    try testing.expectError(error.OutputKindMismatch, call(gpa, "maxindex", &.{&in}, &.{}, one));
+    try testing.expectError(error.BadParam, call(gpa, "sma", &.{&in}, &.{.{ .name = "period", .value = 2.5 }}, one)); // not a whole number
+    try testing.expectError(error.BadParam, call(gpa, "sum", &.{&in}, &.{.{ .name = "period", .value = 1 }}, one)); // TA-Lib range
+    try testing.expectError(error.BadParam, call(gpa, "sma", &.{&in}, &.{}, &.{.{ .float = out[0..4] }})); // lengths disagree
+    // the default period (30) is longer than the data: all NaN, no error, lookback as the typed call says
+    try testing.expectEqual(@as(usize, 29), try call(gpa, "sma", &.{&in}, &.{}, one));
 }
