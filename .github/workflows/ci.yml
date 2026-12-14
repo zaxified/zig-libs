@@ -683,7 +683,9 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'schedule' && needs.since.outputs.changed == 'true')
     name: plan lanes
     runs-on: ubuntu-26.04
-    timeout-minutes: 5
+    # Warm ~2.5 min. Without a zig-global entry for the runner's CPU model the build system compiles first
+    # (2.5 min more): at 5 min that cancelled the whole full run 49222859486 before any lane started.
+    timeout-minutes: 10
     outputs:
       matrix: ${{ steps.lanes.outputs.matrix }}
       selected: ${{ steps.lanes.outputs.selected }}

@@ -12,6 +12,16 @@
 #     ZIGLIBS_FUZZ_REACH=decode.zig:611 scripts/modtest protobuf --fuzz=50K
 #     scripts/modtest yaml --fresh            # run even if the run step is cached
 #     YAML_FUZZ=200000 scripts/modtest yaml   # a *_FUZZ* variable implies --fresh
+#     scripts/modtest yaml --llvm             # official Zig, see COMPILER
+#
+# ── COMPILER ───────────────────────────────────────────────────────────────────
+#
+# A plain lane runs with the local `zig-fast` when it is installed and
+# `scripts/lib/dev-zig` finds it fit for the module; the `── modtest` line says
+# which compiler ran. Official Zig with LLVM runs everything else: `--llvm`, an
+# optimize mode or a target on the command line, a *_FUZZ* variable, --fuzz,
+# --file. A RED TEST under zig-fast is repeated with --llvm before anybody hunts
+# a bug: a difference between the two is a compiler defect, not the module's.
 #
 # ⛔ A cached run step ran nothing. Its key holds neither inherited environment
 # variables nor the namespace, so a driver variable alone never reached the test
@@ -162,6 +172,7 @@ fuzz=""
 has_opt=0
 has_filter=0
 fresh=0
+llvm=0
 build_args=()
 for a in "$@"; do
     case "$a" in
@@ -170,12 +181,16 @@ for a in "$@"; do
         --fresh)
             [[ "$mode" == lane ]] || { echo "⛔ --fresh needs a build lane; \`zig test FILE\` has no run cache." >&2; exit 2; }
             fresh=1 ;;
+        --llvm)
+            [[ "$mode" == lane ]] || { echo "⛔ --llvm needs a build lane; --file always uses official Zig." >&2; exit 2; }
+            llvm=1 ;;
         --webui|--webui=*|--watch)
             echo "⛔ modtest refuses $a: it turns a bounded run into a server that never exits." >&2
             exit 2 ;;
         *)
             [[ "$a" == -Doptimize=* || "$a" == --release* ]] && has_opt=1
             [[ "$a" == -Dtest-filter=* ]] && has_filter=1
+            [[ "$a" == -Dtarget=* || "$a" == -Dselfhosted* ]] && llvm=1
             build_args+=("$a") ;;
     esac
 done
@@ -337,6 +352,7 @@ limit_s=$(timeout_seconds "$timeout_spec")
 ) &
 watchdog=$!
 
+compiler=zig
 cache_dir="$REPO_ROOT/.zig-cache"
 crash_file="$cache_dir/f/crash"
 # nanosecond mtime + size + inode: no one-second window for a crash to hide in.
@@ -407,8 +423,15 @@ else
         fresh_args=(-Dfresh-run)
         echo "note: fresh run, cache ignored${fresh_vars:+ ($fresh_vars)}" >&2
     fi
+    compiler_args=()
+    if [[ "$llvm" == 0 && "$has_opt" == 0 && -z "$fresh_vars" ]]; then
+        IFS=$'\t' read -r compiler _ < <("$SCRIPT_DIR/lib/dev-zig" "$module")
+    fi
+    # A cache of its own: the two compilers never read each other's entries.
+    [[ "$compiler" == zig-fast ]] && compiler_args=(-Dselfhosted=true --error-style report --cache-dir "$cache_dir/fast")
     timeout "$timeout_spec" \
-        ${netns_run[@]+"${netns_run[@]}"} zig build "test-$module" -j"$JOBS" --summary all \
+        ${netns_run[@]+"${netns_run[@]}"} "$compiler" build "test-$module" -j"$JOBS" --summary all \
+            ${compiler_args[@]+"${compiler_args[@]}"} \
             ${fresh_args[@]+"${fresh_args[@]}"} ${build_args[@]+"${build_args[@]}"} 2>&1 \
         | head -c "$ZIGLIBS_MODTEST_LOG_MAX" > "$log"
 fi
@@ -460,7 +483,8 @@ final_rc=$rc
 # it. Only a lane: --fuzz narrates on purpose, a --file probe has no runner.
 stderr_on_success=""
 if [[ "$mode" == lane && "$rc" == 0 ]]; then
-    stderr_on_success=$(awk '/^Build Summary:/ { exit } { print }' "$log" 2>/dev/null | head -n 20)
+    # zig-fast's report has no summary tree; its closing lines start like this.
+    stderr_on_success=$(awk '/^(Build Summary:|PASS: |NO TEST RAN: |WARNING: 0 tests matched|note: [0-9]+ of [0-9]+ passing test runs)/ { exit } { print }' "$log" 2>/dev/null | head -n 20)
     [[ -n "$stderr_on_success" ]] && final_rc=1
 fi
 # ⛔ A TEST FILE NOBODY REFERENCES PASSES HERE AND FAILS THE FULL LANE (2026-12-13).
@@ -472,8 +496,17 @@ fi
 # run. Not with a filter (a subset is the point) and not for a cached run step
 # (it prints no count).
 dark_tests=""
-if [[ "$mode" == lane && "$rc" == 0 && "$has_filter" == 0 ]] && grep -aqE "run test .*\([0-9]+ total\)" "$log" 2>/dev/null; then
-    dark_tests=$("$REPO_ROOT/scripts/lib/dark-tests.sh" --summary "$log" "$module" 2>&1) && dark_tests="" || final_rc=1
+counts="$log"
+if [[ "$compiler" == zig-fast ]]; then
+    # The verdict line in the words of the summary tree, for the checks below:
+    # `PASS: 4/4 steps ok; tests: 38 passed, 3 skipped; 1.2s`.
+    counts="$log.counts"
+    sed -nE 's/^PASS: .*; tests: ([0-9]+) passed(, ([0-9]+) skipped)?;.*$/\1 \3/p' "$log" | while read -r pass skip; do
+        printf 'test-%s success\n+- run test %s %d pass %d skipped (%d total)\n' "$module" "$module" "$pass" "${skip:-0}" $((pass + ${skip:-0}))
+    done > "$counts"
+fi
+if [[ "$mode" == lane && "$rc" == 0 && "$has_filter" == 0 ]] && grep -aqE "run test .*\([0-9]+ total\)" "$counts" 2>/dev/null; then
+    dark_tests=$("$REPO_ROOT/scripts/lib/dark-tests.sh" --summary "$counts" "$module" 2>&1) && dark_tests="" || final_rc=1
 fi
 fuzz_block=""
 if [[ "$mode" == fuzz ]]; then
@@ -547,7 +580,7 @@ if [[ "$mode" == fuzz ]]; then
     printf '\n%s\n' "$fuzz_block" >> "$log"
 fi
 
-echo "── modtest $module ── exit $final_rc, log $log ($(numfmt --to=iec "$bytes" 2>/dev/null || echo "$bytes")B)"
+echo "── modtest $module ── $compiler, exit $final_rc, log $log ($(numfmt --to=iec "$bytes" 2>/dev/null || echo "$bytes")B)"
 
 if [[ "$rc" == 124 ]]; then
     echo "⛔ TIMED OUT after $timeout_spec — a lane that neither" >&2
@@ -581,7 +614,12 @@ else
     tail -c 200000 "$log" | tail -n "$LINES"
     # The last line, where it is read: green from cache and green from a run look
     # alike otherwise. Only a lane: a --file probe has no run step.
-    if [[ "$mode" == lane && "$final_rc" == 0 ]] && ! grep -aqE "run test .* [0-9]+ pass" "$log" 2>/dev/null; then
+    if [[ "$compiler" == zig-fast ]] && grep -aqE '^FAIL: .*; tests: ' "$log" 2>/dev/null; then
+        echo "note: confirm with \`scripts/modtest $module --llvm\` before hunting a bug in the module." >&2
+    fi
+    if grep -aq '^NO TEST RAN: ' "$log" 2>/dev/null; then
+        echo "⚠ modtest $module: the filter matched no test." >&2
+    elif [[ "$mode" == lane && "$final_rc" == 0 ]] && ! grep -aqE "run test .* [0-9]+ pass" "$counts" 2>/dev/null; then
         echo "⚠ modtest $module: no test ran in this invocation, the result is from cache (--fresh runs it)." >&2
     fi
     if [[ -n "$stderr_on_success" ]]; then

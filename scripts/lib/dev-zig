@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Which compiler the edit loop uses for a module: prints `zig-fast` or `zig`, a tab and the reason.
+#
+#     scripts/lib/dev-zig json5        # zig-fast	edit loop
+#
+# `zig-fast` is an optional, locally built Zig: the same release without LLVM, plus fixes of its self-hosted
+# backend and a short build report. Tests compile several times faster; nothing but the edit loop uses it (CI,
+# tags, fuzzing and measurements are official Zig with LLVM). Without it in PATH everything runs as before.
+#
+# ONE place for the choice, read by `scripts/modtest` and by the maintainer's after-edit check.
+# ZIGLIBS_DEV_ZIG=zig|zig-fast overrides it.
+set -u
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+m="${1:?usage: scripts/lib/dev-zig MODULE}"
+
+say() { printf '%s\t%s\n' "$1" "$2"; exit 0; }
+
+[[ "${ZIGLIBS_DEV_ZIG:-}" == zig || "${ZIGLIBS_DEV_ZIG:-}" == zig-fast ]] && say "$ZIGLIBS_DEV_ZIG" "ZIGLIBS_DEV_ZIG"
+command -v zig-fast >/dev/null 2>&1 || say zig "zig-fast is not installed"
+fast="$(zig-fast version 2>/dev/null)"
+official="$(zig version 2>/dev/null)"
+[[ "${fast%%+*}" == "$official" ]] || say zig "zig-fast $fast is not the release of zig $official"
+
+# Built as ReleaseSafe, and without LLVM that is not optimized (minisign: 11 s of run time became 2 min).
+grep -Eq "\.name = \"$m\".*\.heavy = true" "$REPO_ROOT/build.zig" && say zig "heavy module"
+# Bound by run time: LLVM Debug is faster as a whole. regex also overflows its small test stacks.
+case "$m" in
+    k256|regex|brotli|mls|matrix-crypto) say zig "compute-heavy tests" ;;
+esac
+# ⛔ Code behind `builtin.zig_backend` is compiled out without LLVM (the assembly of crc32, aesgcm, p256, sha2 ...):
+# the tests would pass and say nothing about it.
+grep -rqE --include='*.zig' 'zig_backend' "$REPO_ROOT/modules/$m/src" 2>/dev/null && say zig "code that depends on the backend"
+say zig-fast "edit loop"

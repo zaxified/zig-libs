@@ -7,14 +7,15 @@ that repository's `scripts/install.py`). This file holds only what is specific t
 ## Build modes and backends here
 
 Every compile step in every `build.zig` of this repository uses LLVM unless `-Dselfhosted`
-is passed. The self-hosted backend is for the edit loop only; no gate and no CI lane uses
-it. Each defect class is caught once, in the cheapest place — nothing runs twice in the
+is passed. The self-hosted backend is for the edit loop only (`modtest` through `zig-fast`);
+no gate and no CI lane uses it. New inline asm or a compile-time branch on the backend closes
+with `scripts/modtest <m> --llvm`; once the source names `zig_backend`, that is automatic. Each defect class is caught once, in the cheapest place — nothing runs twice in the
 same mode:
 
 | when | what to run |
 |---|---|
 | editing | `zig build check-<m>`: analysis of the module's tests, every non-generic public declaration and its example, no binary (1–2 s for a small module, up to ~80 s for `http`/`dns`; 1.5–8× faster than `test-<m>`). It catches what `test-<m>` cannot: an untested `pub fn` that does not compile, an example broken by a public type or error-set change. An agent's post-edit hook may run it in the background. `-Dselfhosted` is fine here |
-| before ending work on a module | `scripts/modtest <m>` for **each module you touched** — Debug with LLVM; `heavy` modules build at ReleaseSafe on their own. Nothing else locally. |
+| before ending work on a module | `scripts/modtest <m>` for **each module you touched** — Debug; `heavy` modules build at ReleaseSafe on their own. Nothing else locally. Where `zig-fast` is installed (a local Zig without LLVM) and `scripts/lib/dev-zig <m>` allows it, it runs there; a red test is repeated with `--llvm` first |
 | the dependency closure | CI's push lane (`changed modules`), on the push |
 | optimized modes, the shipped mode | CI's `ReleaseSafe` and `ReleaseFast` full lanes on a tag or `workflow_dispatch` — "full gate green" is claimed only from CI |
 | valgrind, ctgrind, fuzz driver, mutants, benchmarks | `ReleaseSafe` / `ReleaseFast` (`scripts/modtest <m> -Doptimize=ReleaseSafe`) |
