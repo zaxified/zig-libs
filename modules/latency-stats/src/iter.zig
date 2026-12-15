@@ -291,3 +291,113 @@ test "percentiles: huge totals terminate (float step below resolution)" {
     }
     try testing.expect(n > 10);
 }
+
+// ── tests added by the whole-module mutation run (2026-12) ───────────────────
+
+test "recorded: a wide slot reports its own lowest and highest" {
+    // lowest 1000 at 3 figures: 512-wide slots, 1500 is in [1024, 1535]
+    var h = try Histogram.init(testing.allocator, .{ .lowest = 1000, .highest = 1_000_000 });
+    defer h.deinit();
+    h.record(1500);
+    var it = h.recorded();
+    const b = it.next().?;
+    try testing.expectEqual(@as(u64, 1024), b.lowest);
+    try testing.expectEqual(@as(u64, 1535), b.highest);
+    try testing.expectEqual(@as(u64, 1), b.count);
+    try testing.expectEqual(@as(u64, 1), b.cumulative);
+    try testing.expect(it.next() == null);
+}
+
+test "linear: cumulative is the running total of the bins" {
+    var h = try ramp(testing.allocator);
+    defer h.deinit();
+    var it = h.linear(100);
+    var run: u64 = 0;
+    while (it.next()) |b| {
+        run += b.count;
+        try testing.expectEqual(run, b.cumulative);
+    }
+    try testing.expectEqual(@as(u64, 1000), run);
+}
+
+test "logarithmic: exact bin bounds, fallbacks, and the bin that ends at the maximum" {
+    var h = try ramp(testing.allocator);
+    defer h.deinit();
+    // [0,9] [10,19] [20,39] [40,79] [80,159] [160,319] [320,639] [640,1279]
+    const highs = [_]u64{ 9, 19, 39, 79, 159, 319, 639, 1279 };
+    var it = h.logarithmic(10, 2.0);
+    var prev_hi: u64 = 0;
+    for (highs, 0..) |hi, i| {
+        const b = it.next().?;
+        try testing.expectEqual(hi, b.highest);
+        try testing.expectEqual(if (i == 0) @as(u64, 0) else prev_hi + 1, b.lowest);
+        prev_hi = hi;
+    }
+    try testing.expect(it.next() == null);
+    // a base that is not usable (NaN, below 1.01) behaves as 2
+    var odd = h.logarithmic(10, 0.5);
+    for (highs[0..3]) |hi| try testing.expectEqual(hi, odd.next().?.highest);
+    // 1.01 itself is a usable base: [0,999] then [1000,1009] holds the maximum
+    var fine = h.logarithmic(1000, 1.01);
+    try testing.expectEqual(@as(u64, 999), fine.next().?.highest);
+    try testing.expectEqual(@as(u64, 1009), fine.next().?.highest);
+    try testing.expect(fine.next() == null);
+    // the interval whose upper bound is exactly the maximum is the last one
+    var exact = h.logarithmic(1001, 2.0);
+    const only = exact.next().?;
+    try testing.expectEqual(@as(u64, 1000), only.highest);
+    try testing.expectEqual(@as(u64, 1000), only.count);
+    try testing.expect(exact.next() == null);
+}
+
+test "percentiles: one tick per half distance is 0, 50, 75, 87.5, ...; zero means one" {
+    var h = try ramp(testing.allocator);
+    defer h.deinit();
+    const want = [_]f64{ 0, 50, 75, 87.5, 93.75, 96.875 };
+    var it = h.percentiles(1);
+    for (want) |p| {
+        const t = it.next().?;
+        try testing.expectEqual(p, t.percentile);
+        try testing.expectEqual(h.valueAtPercentile(p), t.value);
+    }
+    var one = h.percentiles(1);
+    var zero = h.percentiles(0);
+    while (one.next()) |a| {
+        const b = zero.next().?;
+        try testing.expectEqual(a.percentile, b.percentile);
+        try testing.expectEqual(a.value, b.value);
+        try testing.expectEqual(a.cumulative, b.cumulative);
+    }
+    try testing.expect(zero.next() == null);
+}
+
+test "percentiles: one tick per half distance over a huge total still ends" {
+    var h = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer h.deinit();
+    h.recordCount(5, maxU / 2);
+    h.recordCount(900, maxU / 4);
+    var it = h.percentiles(1);
+    var n: usize = 0;
+    var last: Tick = undefined;
+    while (it.next()) |t| {
+        n += 1;
+        last = t;
+        try testing.expect(n < 1000);
+    }
+    try testing.expectEqual(@as(f64, 100), last.percentile);
+}
+
+test "percentiles: every ticks-per-half-distance over a huge total ends" {
+    var h = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer h.deinit();
+    h.recordCount(5, maxU / 2);
+    h.recordCount(900, maxU / 4);
+    for (1..41) |ticks| {
+        var it = h.percentiles(@intCast(ticks));
+        var n: usize = 0;
+        while (it.next()) |_| {
+            n += 1;
+            try testing.expect(n < 6000);
+        }
+    }
+}
