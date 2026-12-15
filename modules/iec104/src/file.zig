@@ -1042,3 +1042,186 @@ test "fuzz: damaged file ASDUs fed to both engines never panic or hang" {
         }
     }
 }
+
+// ── whole-module mutation re-run, 2026-12 ───────────────────────────────────
+
+fn nextOf(e: anytype, out: []u8) !asdu.Asdu {
+    return asdu.decode((try e.next(out)).?, test_cfg.params);
+}
+
+test "a file of exactly two sections is two sections, not three" {
+    var d0: [480]u8 = undefined;
+    var files = TestFiles{ .data = .{ pattern(&d0, 9), &.{}, &.{} } };
+    var sink = TestSink{};
+    var s = Sender.init(test_cfg, files.source());
+    s.section_len = 240;
+    var r = Receiver.init(test_cfg, sink.sink());
+    try testing.expect(r.fetch(7));
+    var trace: std.ArrayList(u8) = .empty;
+    defer trace.deinit(testing.allocator);
+    try pump(&s, &r, &trace);
+    var ready: usize = 0;
+    for (trace.items) |t| {
+        if (t == 121) ready += 1;
+    }
+    // ceil(480 / 240) section-ready messages, one per section.
+    try testing.expectEqual(@as(usize, 2), ready);
+    try testing.expectEqual(Result.Kind.completed, r.result.?.kind);
+}
+
+test "abort drops what the sender had queued; a new transfer clears the old result" {
+    var d0: [10]u8 = undefined;
+    var files = TestFiles{ .data = .{ pattern(&d0, 4), &.{}, &.{} } };
+    var s = Sender.init(test_cfg, files.source());
+    var out: [64]u8 = undefined;
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 0, .scq = .{ .action = .request_file } } }, .none);
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 1, .scq = .{ .action = .request_section } } }, .none);
+    // Segments are queued and not yet drained when the peer deactivates.
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 1, .scq = .{ .action = .deactivate_section } } }, .none);
+    try testing.expect((try s.next(&out)) == null);
+    try testing.expect(!s.busy());
+    try testing.expectEqual(Result.Kind.peer_aborted, s.result.?.kind);
+    // A new select starts a new transfer: the old result is gone.
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 0, .scq = .{ .action = .select_file } } }, .none);
+    try testing.expect(s.result == null);
+}
+
+test "select: repeated while only selected, refused mid-transfer, and a missing file ends the selection" {
+    var d0: [10]u8 = undefined;
+    var d1: [10]u8 = undefined;
+    var files = TestFiles{ .data = .{ pattern(&d0, 4), pattern(&d1, 5), &.{} } };
+    var s = Sender.init(test_cfg, files.source());
+    var out: [64]u8 = undefined;
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 0, .scq = .{ .action = .select_file } } }, .none);
+    _ = try s.next(&out);
+    // Selecting another file while only selected is fine.
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 8, .nos = 0, .scq = .{ .action = .select_file } } }, .none);
+    var a = try nextOf(&s, &out);
+    try testing.expectEqual(asdu.TypeId.f_fr_na_1, a.header.type_id);
+    try testing.expectEqual(@as(u16, 8), (try firstObject(a)).element.file_ready.nof);
+    // A file that does not exist ends the selection: nothing is held afterwards.
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 99, .nos = 0, .scq = .{ .action = .select_file } } }, .none);
+    a = try nextOf(&s, &out);
+    try testing.expect((try firstObject(a)).element.file_ready.frq.negative);
+    try testing.expect(!s.busy());
+    // Mid-transfer a select is refused.
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 8, .nos = 0, .scq = .{ .action = .request_file } } }, .none);
+    _ = try s.next(&out);
+    try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 0, .scq = .{ .action = .select_file } } }, .none);
+    a = try nextOf(&s, &out);
+    try testing.expectEqual(asdu.TypeId.f_af_na_1, a.header.type_id);
+    try testing.expectEqual(info.FileError.unexpected_service, (try firstObject(a)).element.file_ack.afq.err);
+}
+
+test "a section can be called once; after a refusal the transfer is over at once" {
+    var d0: [10]u8 = undefined;
+    var files = TestFiles{ .data = .{ pattern(&d0, 4), &.{}, &.{} } };
+    var out: [64]u8 = undefined;
+    {
+        var s = Sender.init(test_cfg, files.source());
+        try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 0, .scq = .{ .action = .request_file } } }, .none);
+        _ = try s.next(&out);
+        try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 1, .scq = .{ .action = .request_section } } }, .none);
+        // The same call again, before the segments went out.
+        try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 1, .scq = .{ .action = .request_section } } }, .none);
+        const a = try nextOf(&s, &out);
+        try testing.expectEqual(asdu.TypeId.f_af_na_1, a.header.type_id);
+        try testing.expectEqual(info.FileError.unexpected_service, (try firstObject(a)).element.file_ack.afq.err);
+    }
+    {
+        var s = Sender.init(test_cfg, files.source());
+        try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 0, .scq = .{ .action = .request_file } } }, .none);
+        _ = try s.next(&out);
+        // A wrong section number is refused ...
+        try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 2, .scq = .{ .action = .request_section } } }, .none);
+        // ... and the refusal ended the transfer, so the right number no longer works.
+        try feedType(&s, .f_sc_na_1, .file_transfer, .{ .file_call = .{ .nof = 7, .nos = 1, .scq = .{ .action = .request_section } } }, .none);
+        const a = try nextOf(&s, &out);
+        try testing.expectEqual(asdu.TypeId.f_af_na_1, a.header.type_id);
+        try testing.expectEqual(info.FileError.unexpected_service, (try firstObject(a)).element.file_ack.afq.err);
+        try testing.expect((try s.next(&out)) == null);
+    }
+}
+
+test "a log query range includes both of its limits" {
+    var d0: [10]u8 = undefined;
+    var files = TestFiles{ .data = .{ pattern(&d0, 4), &.{}, &.{} } };
+    var s = Sender.init(test_cfg, files.source());
+    var out: [64]u8 = undefined;
+    // The second file carries exactly this time; start and stop are both it.
+    const t = files.times[1];
+    try s.onAsdu(try asdu.decode(try buildQueryLog(test_cfg, 0, t, t, &out), test_cfg.params));
+    const a = try nextOf(&s, &out);
+    try testing.expectEqual(@as(u16, 8), (try firstObject(a)).element.file_directory.nof);
+    try testing.expect((try s.next(&out)) == null);
+}
+
+test "receiver: an offer for another file than the one fetched is refused; abort and results" {
+    var sink = TestSink{};
+    var out: [64]u8 = undefined;
+    var r = Receiver.init(test_cfg, sink.sink());
+    try testing.expect(r.fetch(7));
+    _ = try r.next(&out);
+    try feedType(&r, .f_fr_na_1, .file_transfer, .{ .file_ready = .{ .nof = 8, .length = 3, .frq = .{} } }, .none);
+    const nak = try nextOf(&r, &out);
+    try testing.expectEqual(info.FileError.unexpected_file_name, (try firstObject(nak)).element.file_ack.afq.err);
+    try testing.expectEqual(@as(?u32, null), sink.announced);
+    try testing.expect(!r.busy());
+
+    // abort: a transfer in progress is ended and the sink hears it; the call it
+    // had queued is dropped.
+    try testing.expect(r.fetch(7));
+    _ = try r.next(&out);
+    try feedType(&r, .f_fr_na_1, .file_transfer, .{ .file_ready = .{ .nof = 7, .length = 3, .frq = .{} } }, .none);
+    r.abort();
+    try testing.expectEqual(Result.Kind.local_abort, r.result.?.kind);
+    try testing.expectEqual(@as(?bool, false), sink.ended);
+    try testing.expect((try r.next(&out)) == null);
+    try testing.expect(!r.busy());
+
+    // abort on an idle receiver changes nothing.
+    var idle = Receiver.init(test_cfg, sink.sink());
+    idle.abort();
+    try testing.expect(idle.result == null);
+
+    // The sender gives up while our next call is still queued: nothing is sent.
+    try testing.expect(r.fetch(7));
+    _ = try r.next(&out);
+    try feedType(&r, .f_fr_na_1, .file_transfer, .{ .file_ready = .{ .nof = 7, .length = 3, .frq = .{} } }, .none);
+    try feedType(&r, .f_af_na_1, .file_transfer, .{ .file_ack = .{ .nof = 7, .nos = 0, .afq = .{ .action = .negative_file, .err = .memory_not_available } } }, .none);
+    try testing.expectEqual(Result.Kind.peer_aborted, r.result.?.kind);
+    try testing.expect((try r.next(&out)) == null);
+}
+
+test "receiver: a new transfer starts without the old result, and the sink hears only of files it accepted" {
+    var d0: [100]u8 = undefined;
+    var files = TestFiles{ .data = .{ pattern(&d0, 4), &.{}, &.{} } };
+    var sink = TestSink{};
+    var s = Sender.init(test_cfg, files.source());
+    var r = Receiver.init(test_cfg, sink.sink());
+    try testing.expect(r.fetch(7));
+    try pump(&s, &r, null);
+    try testing.expectEqual(Result.Kind.completed, r.result.?.kind);
+
+    // fetch clears the result of the one before.
+    try testing.expect(r.fetch(7));
+    try testing.expect(r.result == null);
+    try pump(&s, &r, null);
+
+    // The sender offers a file: the offer starts a transfer, whose result starts empty.
+    var out: [64]u8 = undefined;
+    try testing.expect(r.result != null);
+    try testing.expect(s.offer(7));
+    try r.onAsdu(try nextOf(&s, &out));
+    try testing.expect(r.result == null);
+    try pump(&s, &r, null);
+
+    // A sink that refuses the file never hears `end`: the previous file's `began`
+    // does not leak into the next transfer.
+    sink.accept = false;
+    sink.ended = true;
+    try testing.expect(s.offer(7));
+    try r.onAsdu(try nextOf(&s, &out));
+    try testing.expectEqual(Result.Kind.local_abort, r.result.?.kind);
+    try testing.expectEqual(@as(?bool, null), sink.ended);
+}

@@ -321,3 +321,21 @@ test "two servers behind one arbiter: the standby takes over and the old active 
     loops[0].deliver(&startdt_act);
     try testing.expectEqual(outstation.Server.Event.started, try servers[0].poll(4));
 }
+
+test "ids at the edge of the table are unknown, and activations are numbered in order" {
+    var slots: [2]Arbiter.Conn = undefined;
+    var arb = Arbiter.init(.connection_is_group, &.{}, &slots);
+    const a = try arb.connect(master_a);
+    const b = try arb.connect(master_b);
+    // id 2 is one past the last slot of a two-slot table.
+    try testing.expect(!arb.isActive(2));
+    try testing.expectEqual(@as(?u16, null), arb.groupOf(2));
+    try testing.expectError(error.UnknownConnection, arb.activate(2));
+    try testing.expectError(error.UnknownConnection, arb.deactivate(2));
+    // `activated_at` is a counter: 0 before any activation, then rising.
+    try testing.expectEqual(@as(u64, 0), arb.conns[a].activated_at);
+    _ = try arb.activate(b);
+    _ = try arb.activate(a);
+    try testing.expect(arb.conns[b].activated_at > 0);
+    try testing.expect(arb.conns[a].activated_at > arb.conns[b].activated_at);
+}

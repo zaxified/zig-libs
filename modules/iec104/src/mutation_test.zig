@@ -1258,3 +1258,132 @@ test "outstation: protection events are spontaneous only, never interrogated" {
         try testing.expectEqual(want, t.isSpontaneousOnly());
     }
 }
+
+// ── whole-module re-run, 2026-12 ────────────────────────────────────────────
+//
+// Pins found by the second whole-module mutation run (after file transfer, FT1.2
+// and the redundancy arbiter were added). The tests of those three live beside
+// their code; the rest are here.
+
+test "state: with w = 1 the acknowledgement is due at once, so t2 is not armed" {
+    const cfg = state.Config{ .k = 3, .w = 1, .t0_ms = 100, .t1_ms = 50, .t2_ms = 20, .t3_ms = 100_000 };
+    var c = try startedConn(.controlled, cfg);
+    _ = try c.onFrame(iframeNs(0, 0), 1);
+    // The window of one is reached by this frame: the S-frame is owed now and
+    // the delayed-acknowledgement timer has nothing left to do.
+    try testing.expectEqual(@as(?u64, null), c.t2_deadline);
+    try testing.expectEqual(@as(apci.Seq, 1), c.tick(1).send_s_frame);
+    // With w = 2 the first frame does arm t2 (the contrast).
+    var d = try startedConn(.controlled, .{ .k = 3, .w = 2, .t0_ms = 100, .t1_ms = 50, .t2_ms = 20, .t3_ms = 100_000 });
+    _ = try d.onFrame(iframeNs(0, 0), 1);
+    try testing.expectEqual(@as(?u64, 21), d.t2_deadline);
+}
+
+test "asdu: the file-transfer and command type id ranges include their last member" {
+    for (0..256) |id| {
+        const t: asdu.TypeId = @fromBackingInt(@intCast(id));
+        try testing.expectEqual(id >= 120 and id <= 127, t.isFileTransfer());
+        try testing.expectEqual(id >= 45 and id <= 69, t.isCommand());
+    }
+}
+
+test "asdu: the largest file length is 0xFFFFFF in all three length-carrying elements, and a segment may be empty" {
+    var out: [300]u8 = undefined;
+    const p = asdu.default_params;
+    const ft: asdu.Cause = .{ .cot = .file_transfer };
+    const cp: asdu.TimeTag = .{ .cp56 = .{} };
+
+    const fr = try asdu.buildSingle(&out, p, .f_fr_na_1, ft, 1, 0, .{ .file_ready = .{ .nof = 1, .length = 0xFFFFFF, .frq = .{} } }, .none);
+    var it = (try asdu.decode(fr, p)).objects();
+    try testing.expectEqual(@as(u32, 0xFFFFFF), (try it.next()).?.element.file_ready.length);
+
+    const sr = try asdu.buildSingle(&out, p, .f_sr_na_1, ft, 1, 0, .{ .section_ready = .{ .nof = 1, .nos = 1, .length = 0xFFFFFF, .srq = .{} } }, .none);
+    it = (try asdu.decode(sr, p)).objects();
+    try testing.expectEqual(@as(u32, 0xFFFFFF), (try it.next()).?.element.section_ready.length);
+
+    const dr = try asdu.buildSingle(&out, p, .f_dr_ta_1, .{ .cot = .request }, 1, 0, .{ .file_directory = .{ .nof = 1, .length = 0xFFFFFF, .sof = .{} } }, cp);
+    it = (try asdu.decode(dr, p)).objects();
+    try testing.expectEqual(@as(u32, 0xFFFFFF), (try it.next()).?.element.file_directory.length);
+
+    try testing.expectError(error.FileLengthOutOfRange, asdu.buildSingle(&out, p, .f_sr_na_1, ft, 1, 0, .{ .section_ready = .{ .nof = 1, .nos = 1, .length = 0x1000000, .srq = .{} } }, .none));
+    try testing.expectError(error.FileLengthOutOfRange, asdu.buildSingle(&out, p, .f_dr_ta_1, .{ .cot = .request }, 1, 0, .{ .file_directory = .{ .nof = 1, .length = 0x1000000, .sof = .{} } }, cp));
+
+    // An empty segment (length octet 0) is encoded and decoded as it is encoded:
+    // the decoder demands exactly isz + 4 octets plus what the length octet says.
+    const sg = try asdu.buildSingle(&out, p, .f_sg_na_1, ft, 1, 0, .{ .file_segment = .{ .nof = 1, .nos = 1, .data = "" } }, .none);
+    try testing.expectEqual(@as(usize, 6 + 3 + 4), sg.len);
+    it = (try asdu.decode(sg, p)).objects();
+    try testing.expectEqual(@as(usize, 0), (try it.next()).?.element.file_segment.data.len);
+}
+
+test "info: a CP56Time2a of exactly 60000 ms is impossible, 59999 the last good one; SCQ and AFQ keep the error code in the upper nibble" {
+    // ms = 0xEA5F = 59999 -> 59 s 999 ms; 0xEA60 = 60000 -> refused.
+    const ok = try info.CP56Time2a.decode(&hex("5fea00000101" ++ "00"));
+    try testing.expectEqual(@as(u8, 59), ok.second);
+    try testing.expectEqual(@as(u16, 999), ok.millisecond);
+    try testing.expectError(error.ImpossibleTime, info.CP56Time2a.decode(&hex("60ea00000101" ++ "00")));
+
+    // IEC 60870-5-101 7.2.6.38 (SCQ) and 7.2.6.39 (AFQ): bits 1-4 the action, bits 5-8 the error.
+    const q = info.Scq.fromByte(0x31);
+    try testing.expectEqual(info.ScqAction.select_file, q.action);
+    try testing.expectEqual(info.FileError.unexpected_service, q.err);
+    try testing.expectEqual(@as(u8, 0x31), q.toByte());
+    const a = info.Afq.fromByte(0x23);
+    try testing.expectEqual(info.AfqAction.positive_section, a.action);
+    try testing.expectEqual(info.FileError.checksum_failed, a.err);
+    try testing.expectEqual(@as(u8, 0x23), a.toByte());
+}
+
+fn qlEntry(_: ?*anyopaque, i: usize) ?@import("file.zig").DirEntry {
+    return if (i == 0) .{ .nof = 5, .length = 10 } else null;
+}
+
+fn qlRead(_: ?*anyopaque, _: u16, _: u32, _: []u8) usize {
+    return 0;
+}
+
+test "outstation: a log query (F_SC_NB_1) reaches the file service and is answered with the directory" {
+    var pts = mkPoints();
+    var o = try outstation.Outstation.init(.{
+        .common_address = 47,
+        .files = .{ .entryFn = qlEntry, .readFn = qlRead },
+    }, &pts);
+    var req: [64]u8 = undefined;
+    const q = try @import("file.zig").buildQueryLog(.{ .common_address = 47 }, 0, .{}, .{ .year = 99 }, &req);
+    var s = CollectSink{};
+    try o.handle(q, s.sink());
+    try testing.expectEqual(@as(usize, 1), s.count);
+    const a = try asdu.decode(s.get(0), asdu.default_params);
+    try testing.expectEqual(asdu.TypeId.f_dr_ta_1, a.header.type_id);
+    try testing.expect(!a.header.cause.negative);
+    var it = a.objects();
+    try testing.expectEqual(@as(u16, 5), (try it.next()).?.element.file_directory.nof);
+}
+
+test "asdu: a failed Builder.add leaves the builder as it was" {
+    const p = asdu.default_params;
+    // The address of the second object fits (13 octets exactly), its element does not.
+    var buf: [6 + 4 + 3]u8 = undefined;
+    var b = try asdu.Builder.init(&buf, p, .m_sp_na_1, .{ .cot = .spontaneous }, 1, false);
+    try b.add(1, .{ .siq = .{} }, .none);
+    try testing.expectError(error.BufferTooSmall, b.add(2, .{ .siq = .{} }, .none));
+    // header 01 01 03 00 0100, then IOA 1 (3 octets LE) and SIQ 00: one object, 10 octets.
+    try testing.expectEqualSlices(u8, &hex("010103000100" ++ "010000" ++ "00"), try b.finish());
+    var it = (try asdu.decode(try b.finish(), p)).objects();
+    try testing.expectEqual(@as(u32, 1), (try it.next()).?.ioa);
+
+    // SQ = 1: the address of the first object is written once and must not stay after a failure.
+    var q: [6 + 3]u8 = undefined;
+    var bq = try asdu.Builder.init(&q, p, .m_sp_na_1, .{ .cot = .spontaneous }, 1, true);
+    try testing.expectError(error.BufferTooSmall, bq.add(7, .{ .siq = .{} }, .none));
+    try testing.expectEqual(@as(usize, 6), bq.len);
+    try testing.expectError(error.ZeroObjectCount, bq.finish());
+
+    // An element error after the address: the length does not fit three octets.
+    var big: [64]u8 = undefined;
+    var bf = try asdu.Builder.init(&big, p, .f_fr_na_1, .{ .cot = .file_transfer }, 1, false);
+    try testing.expectError(error.FileLengthOutOfRange, bf.add(0, .{ .file_ready = .{ .nof = 1, .length = 0x1000000, .frq = .{} } }, .none));
+    try testing.expectEqual(@as(usize, 6), bf.len);
+    try bf.add(0, .{ .file_ready = .{ .nof = 1, .length = 5, .frq = .{} } }, .none);
+    try testing.expectEqualSlices(u8, &hex("78010d000100" ++ "000000" ++ "0100" ++ "050000" ++ "00"), try bf.finish());
+}

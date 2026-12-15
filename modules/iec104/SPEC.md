@@ -6,7 +6,7 @@
 
 **Scope:** core — lib60870 v2.4.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-18 (941/963, 22 eq) · src b7db811bed6dc14a
+**Audit:** review 2026-09-10 · mutation 2026-12-15 (821/840, 19 eq) · src 2eccec4177a8e370
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IEC104_FUZZ) · ct n/a — no authentication (keyword review, 2026-10-07)
 
@@ -260,6 +260,12 @@ boundaries, timer arm/clear points, the outstation's broadcast guard and reply q
 - **Constant time:** n/a — an unauthenticated protocol, no secret.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the
   delta runs after it.
+  2026-12-15 whole-module run (the 2026-11-18 card plus file transfer, FT1.2, redundancy and the TCP transport rewrite had
+  changed 33 % of the production lines): 840 mutants over every production file (conditions and their boundaries, shifts and
+  masks, sums, skipped assignments), 821 killed, 19 equivalent, 0 open. It found `Builder.add` keeping the address of an object
+  whose element then failed (fixed, tested); the other new tests pin file-transfer sender/receiver transitions, FT1.2 control
+  bits and frame edges, the redundancy table edges and activation counter, the largest file length, and transport read
+  edges (largest length octet, coalesced frames, the empty-read spin guard, a canceled write).
 
 ## Threat model
 
