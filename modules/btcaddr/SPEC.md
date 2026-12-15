@@ -6,7 +6,7 @@
 
 **Scope:** core — Bitcoin Core `DecodeDestination`/`EncodeDestination`/`DecodeSecret`/`EncodeSecret` + rust-bitcoin `Address` (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-03 · mutation 2026-11-21 (84/84) · src ad30013dd6600080
+**Audit:** review 2026-10-03 · mutation 2026-12-15 (109/109) · src 867e1f2ad8a959ea
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BTCADDR_FUZZ) · ct 2026-10-18 (ctgrind: the WIF private-key round trip, row `wif`; address derivation is public)
 
@@ -126,6 +126,7 @@ helper results, whose expected values were derived independently with Python `ha
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it (template bytes, version-opcode range, network versions / HRP / sets, decode path
   selection, WIF length / flag / key range, helper bounds).
+- **Delta mutation 2026-12-15 (`scriptWitness`, added by `9688eef81` after the 2026-11-21 run):** 25 mutants over the whole function (schemata, one ReleaseSafe build, one run): the version bound at 16 (`>=`, `> 17`, error kind), the program-length bounds 2 and 40 (`<=`, `< 1`, each clause dropped, `>=`, `> 41`, error kind), the version-0 rule (condition flipped or dropped, each of the 20 / 32 clauses flipped or dropped, error kind), the `OP_0` / `OP_n` opcode (`0x00`, `0x50 + version`), the push length byte, the program copy (skipped, shifted by one), and the returned length (`1 +`, `3 +`). 25 killed, 0 equivalent, 0 open, by the existing test `scriptWitness builds every witness script that classify reads back` (its expected bytes are the fixed-size builders' output, BIP350's version-16 example and the BIP141 length bounds); no new test. The other changes under `src/` since that run are test-only or comments (`41de113ae` `testkit.hex` adoption in `unit_test.zig`, `burn.zig`/`root.zig` comments, `5508f0c01`).
 - **Mutation run:** Whole-module mutation run (mutant schemata, ReleaseSafe; 84 mutants over `root.zig`: network constants, `classify`, script/address conversion, Base58Check and segwit decode, WIF decode/encode, the constant-time `keyInRange`, public-key and script-size helpers): 84 killed, 0 equivalent, 0 open.
 
 ## What is deliberately not done
