@@ -6,7 +6,7 @@
 
 **Scope:** mvp — lightning-onion (lnd's `sphinx`) / LDK `onion_utils` (BOLT#4) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-11-25 (106/119, 13 eq) · src 94ba4f80bbdf8189
+**Audit:** review 2026-09-09 · mutation 2026-12-15 (323/338, 15 eq) · src 41e43ac4bd640941
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `sphinx-packet` at `.scale` 2 = 100,000 runs, `sphinx-route` at `.scale` 4 = 50,000, `sphinx-forged` 200,000, SPHINX_FUZZ) · ct 2026-10-06 (ctgrind)
 
