@@ -339,6 +339,20 @@ test "signRrset: ECDSA P-256 is byte-identical to std's signature, P-384 is the 
     }
 }
 
+test "signRrset: an ECDSA key whose scalar is 0 cannot sign (SigningFailed), P-256 and P-384" {
+    const gpa = testing.allocator;
+    const rrset = [_]dns.Record{aRecord("www.example.org", 1)};
+    const params: SignParams = .{ .signer_name = "example.org", .key_tag = 7, .inception = 1_000_000, .expiration = 2_000_000 };
+    var k256: EcdsaP256.KeyPair = undefined;
+    try ecdsaPairFromScalar(EcdsaP256, &k256, &@splat(0x21));
+    k256.secret_key.bytes = @splat(0);
+    var k384: EcdsaP384.KeyPair = undefined;
+    try ecdsaPairFromScalar(EcdsaP384, &k384, &@splat(0x22));
+    k384.secret_key.bytes = @splat(0);
+    try testing.expectError(error.SigningFailed, signRrset(gpa, &rrset, "www.example.org", .{ .ecdsa_p256 = &k256 }, params));
+    try testing.expectError(error.SigningFailed, signRrset(gpa, &rrset, "www.example.org", .{ .ecdsa_p384 = &k384 }, params));
+}
+
 test "signRrset: RSASHA256 and RSASHA512 verify; the RFC 3110 key encoding round-trips" {
     var prng = std.Random.DefaultCsprng.init(@as([32]u8, @splat(0x24)));
     var kp: rsa.KeyPair = undefined;
