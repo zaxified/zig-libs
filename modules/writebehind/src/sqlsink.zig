@@ -382,3 +382,16 @@ test "SqlSink under a Coordinator: batched write-behind lands in the table in on
     try testing.expect(db.commits >= 2 and db.commits <= 10);
     try testing.expectEqual(@as(usize, 0), db.rollbacks);
 }
+
+test "SqlSink: identifier grammar [A-Za-z_][A-Za-z0-9_$]* up to 63 bytes" {
+    var db: FakeDb = .{ .gpa = testing.allocator };
+    defer db.deinit();
+    const max_ident: [63]u8 = @splat('x');
+    for ([_][]const u8{ "_t", "t$x", "a_1", "T9", &max_ident }) |good| {
+        var s = try SqlSink.init(testing.allocator, db.executor(), .{ .table = good }, null);
+        s.deinit();
+    }
+    for ([_][]const u8{ "$t", "9t", "t-x" }) |bad| {
+        try testing.expectError(error.InvalidIdentifier, SqlSink.init(testing.allocator, db.executor(), .{ .table = bad }, null));
+    }
+}
