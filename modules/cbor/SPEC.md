@@ -6,7 +6,7 @@
 
 **Scope:** core — libcbor 0.14 / fxamacker/cbor 2.9 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-27 (412/423, 11 eq) · src d73561da5aae93d3
+**Audit:** review 2026-10-04 · mutation 2026-11-27 (412/423, 11 eq) · src 0a5c65bfb84c5374
 
 **Hardening:** fuzz 2026-10-04 (900,000 runs clean, reach per oracle) · ct n/a — data codec only (keyword review, 2026-10-07)
 
@@ -231,6 +231,7 @@ Run: `scripts/modtest cbor` (`zig build test-cbor`; add `-Doptimize=ReleaseFast`
   built with `--test-filter "fuzz driver"`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation
   run and the delta runs after it.
+- **Source re-pin 2026-12-15 (no run):** since the whole-module run of 2026-11-27 the only change under `src/` is 4d3784a76 (testkit.hex adoption: `core_test.zig` takes its hex decoder from `testkit.hex`, +1/-6 lines, test count unchanged); no production line changed, so no mutant was run. Counts and date stay; the `src` hash on the card moved to the current tree.
 - **Mutation run (2026-11-27, whole module):** 423 mutants over every production file (root, stream, cose,
   typed, diag): 412 killed (2 by hang), 11 equivalent (each argued in the run's verdict table: a guard made
   redundant by its only call sites, a cost-only sort of a one-entry map, float-printing branches a double
