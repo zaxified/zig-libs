@@ -2627,6 +2627,29 @@ test "extra: extraValue is null for a typed field, extraText renders it" {
     try testing.expectEqual(@as(?[]const u8, null), extraText(&extra, "m", &buf));
 }
 
+test "extra: typed numbers at their limits and floats at the decimal/exponent boundaries (Go encoding/json shape)" {
+    var e = sampleEntry();
+    // Expected texts by hand: the decimal digits of 2^64-1, -2^63 and 2^63-1; the
+    // boundary rule of Go's encoding/json (exponent form iff |x| < 1e-6 or |x| >= 1e21),
+    // a negative float keeps its sign in both forms.
+    e.extra = &.{
+        Field.uint("umax", std.math.maxInt(u64)),
+        Field.int("imin", std.math.minInt(i64)),
+        Field.int("imax", std.math.maxInt(i64)),
+        Field.float("neg", -0.5),
+        Field.float("negtiny", -1.5e-7),
+        Field.float("negbig", -1e21),
+        Field.float("lo", 1e-6),
+        Field.float("below", 9.99999e-7),
+        Field.float("hi", 1e20),
+    };
+    var jb: [1024]u8 = undefined;
+    var lb: [1024]u8 = undefined;
+    const out = try renderBoth(e, &jb, &lb);
+    try testing.expect(std.mem.endsWith(u8, out.json, ",\"umax\":18446744073709551615,\"imin\":-9223372036854775808,\"imax\":9223372036854775807,\"neg\":-0.5,\"negtiny\":-1.5e-7,\"negbig\":-1e21,\"lo\":0.000001,\"below\":9.99999e-7,\"hi\":100000000000000000000}\n"));
+    try testing.expect(std.mem.endsWith(u8, out.logfmt, " umax=18446744073709551615 imin=-9223372036854775808 imax=9223372036854775807 neg=-0.5 negtiny=-1.5e-7 negbig=-1e21 lo=0.000001 below=9.99999e-7 hi=100000000000000000000\n"));
+}
+
 test "extra: the many-fields path agrees with the plain scan on repeats, case folds and fixed keys" {
     var keys: [300][]const u8 = undefined;
     var store: [300][12]u8 = undefined;
