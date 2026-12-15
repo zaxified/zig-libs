@@ -3258,6 +3258,102 @@ test "message router and port objects: refusals follow the Ethernet Link object'
     }
 }
 
+/// One request given in hex through the Message Router (the reply's data
+/// points into `keep`).
+fn hexRouted(target: *Adapter, hex: []const u8, keep: []u8) !cip.Reply {
+    var rq: [256]u8 = undefined;
+    return routed(target, opener_goldens.parseHex(hex, &rq), keep);
+}
+
+test "Reset: types 0 to 2 are accepted, a path with no class never resets" {
+    var keep: [512]u8 = undefined;
+    for ([_][]const u8{ "05 02 20 01 24 01 00", "05 02 20 01 24 01 01", "05 02 20 01 24 01 02" }) |hex| {
+        var a = Adapter.init(.{ .allow_reset = true }, &.{});
+        const r = try hexRouted(&a, hex, &keep);
+        try testing.expectEqual(cip.GeneralStatus.success, r.general_status);
+        try testing.expect(a.reset_requested);
+    }
+    var a = Adapter.init(.{ .allow_reset = true }, &.{});
+    // Type 3 does not exist; an instance segment alone names no object.
+    const bad = try hexRouted(&a, "05 02 20 01 24 01 03", &keep);
+    try testing.expectEqual(cip.GeneralStatus.invalid_parameter, bad.general_status);
+    const nocls = try hexRouted(&a, "05 01 24 01", &keep);
+    try testing.expect(nocls.general_status != .success);
+    try testing.expect(!a.reset_requested);
+}
+
+test "class objects: Connection Manager attributes, a missing or 16-bit attribute" {
+    var a = Adapter.init(.{}, &.{});
+    var keep: [512]u8 = undefined;
+    // Revision 1, highest instance 1, one instance, highest class attribute 7,
+    // and no instance attribute served (0).
+    const want = [_]struct { attr: u8, v: u8 }{ .{ .attr = 1, .v = 1 }, .{ .attr = 2, .v = 1 }, .{ .attr = 3, .v = 1 }, .{ .attr = 6, .v = 7 }, .{ .attr = 7, .v = 0 } };
+    for (want) |w| {
+        var hex: [40]u8 = undefined;
+        const req = try std.mem.print(&hex, "0e 03 20 06 24 00 30 {x:0>2}", .{w.attr});
+        const r = try hexRouted(&a, req, &keep);
+        try testing.expectEqual(cip.GeneralStatus.success, r.general_status);
+        try testing.expectEqualSlices(u8, &.{ w.v, 0 }, r.data);
+    }
+    for ([_][]const u8{ "0e 03 20 06 24 00 30 04", "0e 03 20 06 24 00 30 05" }) |hex| {
+        const r = try hexRouted(&a, hex, &keep);
+        try testing.expectEqual(cip.GeneralStatus.attribute_not_supported, r.general_status);
+    }
+    const none = try hexRouted(&a, "0e 02 20 06 24 00", &keep);
+    try testing.expectEqual(cip.GeneralStatus.path_segment_error, none.general_status);
+    // An attribute number beyond 16 bits names no class attribute (and must
+    // not be truncated to one).
+    var rb: [64]u8 = undefined;
+    for ([_]u32{ @backingInt(ClassCode.connection_manager), @backingInt(ClassCode.ethernet_link), @backingInt(ClassCode.identity) }) |class| {
+        for ([_]u32{ 0x10001, 0x1_0000 }) |attr| {
+            const r = try routed(&a, try cip.getAttributeSingle(class, 0, attr, &rb), &keep);
+            try testing.expectEqual(cip.GeneralStatus.attribute_not_supported, r.general_status);
+        }
+    }
+}
+
+test "Get_Attributes_All on the Message Router and Port objects: the service is refused, not the object" {
+    var a = Adapter.init(.{}, &.{});
+    var keep: [512]u8 = undefined;
+    for ([_]u8{ 0x02, 0xF4 }) |class| {
+        var hex: [40]u8 = undefined;
+        // Instance 0 (the class) and 1 exist and lack the service (0x08);
+        // instance 2 and a path with no instance name nothing (0x05).
+        for ([_]struct { inst: ?u8, want: cip.GeneralStatus }{
+            .{ .inst = 0, .want = .service_not_supported },
+            .{ .inst = 1, .want = .service_not_supported },
+            .{ .inst = 2, .want = .path_destination_unknown },
+            .{ .inst = null, .want = .path_destination_unknown },
+        }) |c| {
+            const text = if (c.inst) |i|
+                try std.mem.print(&hex, "01 02 20 {x:0>2} 24 {x:0>2}", .{ class, i })
+            else
+                try std.mem.print(&hex, "01 01 20 {x:0>2}", .{class});
+            const r = try hexRouted(&a, text, &keep);
+            try testing.expectEqual(c.want, r.general_status);
+        }
+    }
+}
+
+test "ethernet link object: the longest Get_Attributes_All is 207 octets and arrives whole" {
+    // Attributes 1 to 3 are 14 octets, 4 is 44, 5 is 48, 6 is 4, 7 to 9 are 3,
+    // 10 is a SHORT_STRING of 64 (65) and 11 is 4 + 1 + 3 * 8 (29).
+    const label: [64]u8 = @splat('x');
+    const sd: [8]stdobj.SpeedDuplex = @splat(.{ .speed = 100, .duplex = 1 });
+    var target = Adapter.init(.{ .ethernet_link = .{ .extended = .{
+        .interface_counters = @splat(0),
+        .media_counters = @splat(0),
+        .label = &label,
+        .speed_duplex = &sd,
+    } } }, &.{});
+    var keep: [512]u8 = undefined;
+    var rb: [64]u8 = undefined;
+    const r = try routed(&target, try cip.getAttributesAll(@backingInt(ClassCode.ethernet_link), 1, &rb), &keep);
+    try testing.expectEqual(cip.GeneralStatus.success, r.general_status);
+    try testing.expectEqual(@as(usize, 14 + 44 + 48 + 4 + 3 + 65 + 29), r.data.len);
+    try testing.expectEqualSlices(u8, &.{ 100, 0, 1 }, r.data[r.data.len - 3 ..]);
+}
+
 test "port object: the link path carries the configured instance" {
     var target = Adapter.init(.{ .port = .{ .link_instance = 5 } }, &.{});
     var keep: [512]u8 = undefined;

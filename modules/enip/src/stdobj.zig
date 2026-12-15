@@ -487,14 +487,15 @@ pub fn ethLinkAttribute(cfg: EthLinkConfig, attr: u16, buf: []u8) ?usize {
             return 1;
         },
         EthLinkAttr.interface_label => {
-            const n = @min(x.label.len, max_eth_label);
+            const n: usize = @min(x.label.len, max_eth_label);
             buf[0] = @intCast(n);
             @memcpy(buf[1..][0..n], x.label[0..n]);
             return 1 + n;
         },
         EthLinkAttr.interface_capability => {
             putU32(buf, x.capability_bits);
-            const n = @min(x.speed_duplex.len, max_speed_duplex);
+            // `@min` with a comptime bound narrows to u4, and `3 * n` overflowed from 6 pairs.
+            const n: usize = @min(x.speed_duplex.len, max_speed_duplex);
             buf[4] = @intCast(n);
             for (x.speed_duplex[0..n], 0..) |sd, i| {
                 putU16(buf[5 + 3 * i ..], sd.speed);
@@ -961,6 +962,46 @@ test "ethernet link extended: absent means 4..11 unsupported, present serves the
     const n = ethLinkAll(cfg, &b);
     try testing.expectEqual(@as(usize, 14 + 44 + 48 + 4 + 3 + 5 + 8), n);
     try testing.expectEqualSlices(u8, &.{ 2, 1, 1 }, b[110..113]);
+}
+
+test "ethernet link extended: field order, two pairs, and the label and pair limits" {
+    var b: [eth_link_buffer]u8 = undefined;
+    // Distinct values so that no two of attributes 7, 8 and 9 can be swapped.
+    const two = [_]SpeedDuplex{ .{ .speed = 10, .duplex = 0 }, .{ .speed = 100, .duplex = 1 } };
+    var cfg: EthLinkConfig = .{ .extended = .{
+        .interface_counters = @splat(0),
+        .media_counters = @splat(0),
+        .interface_type = 4,
+        .interface_state = 3,
+        .admin_state = 2,
+        .capability_bits = 0x01020304,
+        .speed_duplex = &two,
+    } };
+    try testing.expectEqualSlices(u8, &.{4}, b[0..ethLinkAttribute(cfg, 7, &b).?]);
+    try testing.expectEqualSlices(u8, &.{3}, b[0..ethLinkAttribute(cfg, 8, &b).?]);
+    try testing.expectEqualSlices(u8, &.{2}, b[0..ethLinkAttribute(cfg, 9, &b).?]);
+    // Capability bits (DWORD), the pair count (USINT), then per pair a UINT
+    // speed and a USINT duplex.
+    try testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1, 2, 10, 0, 0, 100, 0, 1 }, b[0..ethLinkAttribute(cfg, 11, &b).?]);
+
+    // A label of 70 octets is cut to 64 (a SHORT_STRING of the length byte and the text).
+    const long: [70]u8 = @splat('a');
+    cfg.extended.?.label = &long;
+    const n10 = ethLinkAttribute(cfg, 10, &b).?;
+    try testing.expectEqual(@as(usize, 65), n10);
+    try testing.expectEqual(@as(u8, 64), b[0]);
+    try testing.expectEqualSlices(u8, long[0..64], b[1..65]);
+
+    // Nine pairs are cut to eight; the eighth is speed 17, full duplex.
+    var nine: [9]SpeedDuplex = undefined;
+    for (&nine, 0..) |*sd, i| sd.* = .{ .speed = @intCast(10 + i), .duplex = @intCast(i & 1) };
+    cfg.extended.?.speed_duplex = &nine;
+    const n11 = ethLinkAttribute(cfg, 11, &b).?;
+    try testing.expectEqual(@as(usize, 4 + 1 + 3 * 8), n11);
+    try testing.expectEqual(@as(u8, 8), b[4]);
+    try testing.expectEqualSlices(u8, &.{ 17, 0, 1 }, b[26..29]);
+    // The longest Get_Attributes_All fills `eth_link_buffer` exactly.
+    try testing.expectEqual(eth_link_buffer, ethLinkAll(cfg, &b));
 }
 
 test "tcpipSet: refused unless enabled, and the refusal order" {

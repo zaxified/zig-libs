@@ -6,7 +6,7 @@
 
 **Scope:** mvp — pycomm3 (client) and OpENer 2.3 (adapter) (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-13 (1570/1622, 52 eq) · src 6fa732aaaaf20e02
+**Audit:** review 2026-10-06 · mutation 2026-12-15 (1771/1827, 56 eq) · src 9ccbf2c29e44f4f3
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ENIP_FUZZ) · ct n/a — industrial protocol, no auth (keyword review, 2026-10-07)
 
@@ -531,6 +531,7 @@ data, a type code contradicting the data length, a structure reply missing its h
 roughly twenty-five malformed tag paths; and hostile encapsulation messages driven straight through `Adapter.handle`.
 
 - **Delta mutation 2026-12-13** (the Message Router and Port objects: `Adapter.routerGet`, `portGet`, `servedClasses`, the two dispatch rows, `stdobj.messageRouterAttribute`, `portAttribute`): 47 mutants in one ReleaseSafe schemata build, 47 killed, none equivalent. Eleven lived in the first suite (a missing instance or attribute segment, an attribute above 16 bits, the buffer and count bounds of `messageRouterAttribute`, the configured link instance in the port's link path); the tests `message router and port objects: refusals follow the Ethernet Link object's`, `port object: the link path carries the configured instance` and `stdobj.messageRouterAttribute: a buffer or a count that cannot hold the answer is TooLong` kill them.
+- **Delta mutation 2026-12-15** (the OpENer 2.3 corrections and the TCP/IP and Ethernet Link attributes: `Adapter.handle` Register_Session refusal, `route` path segment error and Reset, `classObject`, `classAttributeReply`, the class-object and instance rows of `getAttributesAll`, `getAttributeSingle`, `tcpipGet`, `ethLinkGet`, `tcpipSet`, `mcastConfig`; `stdobj.tcpipAttribute`, `tcpipAll`, `ethLinkAttribute`, `ethLinkAll`, `classAttribute`, `assemblyClassAttribute`): 205 mutants in one ReleaseSafe schemata build, 201 killed, 4 equivalent (`Reset` data length `>= 1` after `> 1` was refused; the unreachable class-not-served arm of `classAttributeReply`; `attr >= 65535` against a class attribute set that has no 65535; the single-attribute reply buffer minus one, the longest single attribute being 65 octets). Twenty-one lived in the first suite (a Reset of type 1 or 2, a Reset with no class, class attributes 3 and 7 of the Connection Manager, a class attribute beyond 16 bits, `Get_Attributes_All` on the Message Router and Port objects for instance 2 and no instance, two or more speed/duplex pairs, the label and pair limits, Interface State against Admin State, the longest Ethernet Link `Get_Attributes_All`); the tests `Reset: types 0 to 2 are accepted, a path with no class never resets`, `class objects: Connection Manager attributes, a missing or 16-bit attribute`, `Get_Attributes_All on the Message Router and Port objects: the service is refused, not the object`, `ethernet link object: the longest Get_Attributes_All is 207 octets and arrives whole` and `ethernet link extended: field order, two pairs, and the label and pair limits` kill them. One defect found by the longest-reply test and fixed: attribute 11 with 6 to 8 speed/duplex pairs overflowed a `u4` (`@min` with a comptime bound narrows its result).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
 
