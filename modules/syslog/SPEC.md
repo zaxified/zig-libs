@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go `log/syslog` 1.26 and leodido/go-syslog v4.6.0 as the reference, Rust `syslog` 7.0.0, `syslog_rfc5424` 0.10.0 and `syslog_loose` 0.23.0 beside them: every client feature plus a parser, a `std.log` sink, reconnect, RFC 5425 through a seam, journald's memfd path (surveyed 2026-11-02)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-04 (1159/1248, 89 eq) · src 5bb09558d1eeec79
+**Audit:** review 2026-09-10 · mutation 2026-12-15 (1190/1281, 91 eq) · src 52ca092a3c462e89
 
 **Hardening:** fuzz 2026-11-02 (`SYSLOG_FUZZ=200000`, 200k seeds per harness clean, ReleaseSafe, every reach label hit: `syslog-5424`, `syslog-roundtrip`, `syslog-3164`, `syslog-frames`; 3000 seeds of each in every test run) · ct n/a — syslog codec (keyword review, 2026-10-07) · panic 2026-11-02 (sweep + blind review 2026-10-31: unix/journal send non-blocking with a `send_timeout_ms` deadline → `WouldBlock`, MSG_NOSIGNAL; TcpEmitter connect/send deadlines, sticky `Broken` after a partial frame; delta audit 36/39 + 3 argued; 2026-11-02: the new inputs in `src/sweep_test.zig`, every parser on every byte after every prefix, blind review of the new surface, no HIGH, five fixes)
 
@@ -204,7 +204,7 @@ Run `scripts/modtest syslog`; the interop oracles are `zig build interop-syslog`
   `TcpEmitter` send and connect deadlines, hostile inputs to the encoders, `Logger` and `WriterEmitter`.
 - **Benchmark:** `zig build bench-syslog` against Go and Rust peers (`tools/bench.zig`, `go_bench/`,
   `rust_bench/`); the card's `**Performance:**` line holds the figures.
-- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation
+- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation Delta run 2026-12-15 over the send deadline on any `std.Io` (`TcpEmitter.NetStep.waitWritable`, the nap reset in `NetStep.write`): 33 mutants in one ReleaseSafe schemata build; 31 killed, 1 equivalent (`write` is reached only through `writeFrame`, whose loop never hands it an empty chunk), 1 unobservable (a failing `poll(2)` in `waitWritable`: it needs an injected EINTR/ENOMEM). Three tests came out of it, on a scripted `std.Io` (the real `Threaded` with its batch wait, `sleep`, `now` and `batchCancel` replaced; time is a number only `sleep` moves, and the peer reads from inside a nap, so nothing waits and nothing races): the naps of a full socket are 1, 2, 4, 8, 16, 16 ms (the doc comment's "1 ms and doubling to 16") and start again at 1 after a write got through; with a 4 ms deadline the naps are 1, 2 and the 4 cut to the 1 ms that is left, then `Timeout`, the batch wait carrying exactly that deadline and every batch cancelled; a canceled wait or nap is `Canceled` without a nap, and a wait that timed out while the peer had read meanwhile is not a `Timeout`.
   run and the delta runs after it.
 - **Mutation run (2026-11-27, whole module):** 1234 mutants, 1151 killed (3 by hang), 57 equivalent, 26
   unobservable (cancel of an in-flight Io operation, short writev on a memfd, ENOBUFS on a unix datagram, a

@@ -2534,6 +2534,11 @@ test "live: without CAP_NET_ADMIN every expectation write is AccessDenied (EPERM
     try testing.expectError(error.AccessDenied, sock.deleteExpect(.ipv4, .{ .tuple = t }));
     try testing.expectError(error.AccessDenied, sock.flushExpect(.ipv4));
     try testing.expectError(error.AccessDenied, sock.createExpect(.ipv4, .{ .master = t, .tuple = t, .mask = t }));
+    // Update and delete-by-helper go through the same capability check; a name the
+    // builder refuses would be InvalidName instead, so these also prove the request reached the kernel.
+    try testing.expectError(error.AccessDenied, sock.updateExpect(.ipv4, .{ .master = t, .tuple = t, .mask = t }));
+    try testing.expectError(error.AccessDenied, sock.deleteExpectsByHelper(.ipv4, "zzlive0"));
+    try testing.expectError(error.InvalidName, sock.deleteExpectsByHelper(.ipv4, ""));
 }
 
 // ── deterministic fuzz driver ───────────────────────────────────

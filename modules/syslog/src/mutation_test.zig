@@ -1002,3 +1002,217 @@ test "mutation 2026-11-27: WriterEmitter flushes its writer and then the downstr
     try e.sendRaw("hi");
     try testing.expectEqualStrings("hi\n", c.rec[0..c.n]);
 }
+
+// ── the send deadline on a scripted clock (delta audit 2026-12-15, `NetStep.waitWritable`) ──────────
+// Time is a number only `sleep` moves, so a deadline test takes no time and cannot be flaky; every nap the
+// emitter asks for is recorded, and the "peer" drains its socket from inside a nap, at a chosen count.
+
+/// `std.Io.Threaded` except the batch wait, `sleep` and `now`.
+const Scripted = struct {
+    threaded: *std.Io.Threaded,
+    vtable: std.Io.VTable,
+    wait: enum { unavailable, timeout, canceled, drain_then_timeout } = .unavailable,
+    sleep_canceled: bool = false,
+    now_ns: i96,
+    naps: [64]i96 = undefined,
+    nap_n: usize = 0,
+    wrong_clock: bool = false,
+    /// batch waits asked for, batches cancelled, and the timeout of the last wait.
+    waits: usize = 0,
+    cancels: usize = 0,
+    last_timeout: std.Io.Timeout = .none,
+    real_cancel: *const fn (?*anyopaque, *std.Io.Batch) void = undefined,
+    peer: linux.fd_t = -1,
+    /// the peer reads everything that is waiting when this many naps have been asked for ...
+    drain_at: [2]usize = .{ 0, 0 },
+    /// ... and at every nap from this count on.
+    drain_from: usize = std.math.maxInt(usize),
+
+    threadlocal var current: ?*Scripted = null;
+
+    fn io(o: *Scripted) std.Io {
+        const real = o.threaded.io();
+        o.vtable = real.vtable.*;
+        o.vtable.batchAwaitConcurrent = waitFn;
+        o.real_cancel = real.vtable.batchCancel;
+        o.vtable.batchCancel = cancelFn;
+        o.vtable.sleep = sleepFn;
+        o.vtable.now = nowFn;
+        current = o;
+        return .{ .userdata = real.userdata, .vtable = &o.vtable };
+    }
+
+    fn cancelFn(ud: ?*anyopaque, b: *std.Io.Batch) void {
+        const s = current.?;
+        s.cancels += 1;
+        s.real_cancel(ud, b);
+    }
+
+    fn waitFn(_: ?*anyopaque, _: *std.Io.Batch, t: std.Io.Timeout) std.Io.Batch.AwaitConcurrentError!void {
+        const s = current.?;
+        s.waits += 1;
+        s.last_timeout = t;
+        switch (s.wait) {
+            .unavailable => return error.ConcurrencyUnavailable,
+            .timeout => return error.Timeout,
+            .canceled => return error.Canceled,
+            .drain_then_timeout => {
+                s.drainPeer();
+                return error.Timeout;
+            },
+        }
+    }
+
+    fn sleepFn(_: ?*anyopaque, t: std.Io.Timeout) std.Io.Cancelable!void {
+        const s = current.?;
+        // 64 naps is far more than any scenario asks for: a loop that does not end is cut here.
+        if (s.sleep_canceled or s.nap_n >= s.naps.len) return error.Canceled;
+        const d = switch (t) {
+            .duration => |d| d,
+            else => unreachable,
+        };
+        if (d.clock != .awake) s.wrong_clock = true;
+        s.naps[s.nap_n] = d.raw.nanoseconds;
+        s.nap_n += 1;
+        s.now_ns += d.raw.nanoseconds;
+        if (s.nap_n == s.drain_at[0] or s.nap_n == s.drain_at[1] or s.nap_n >= s.drain_from) s.drainPeer();
+    }
+
+    fn nowFn(_: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+        return .{ .nanoseconds = current.?.now_ns };
+    }
+
+    fn drainPeer(s: *Scripted) void {
+        var buf: [65536]u8 = undefined;
+        while (true) {
+            const rc = linux.recvfrom(s.peer, &buf, buf.len, linux.MSG.DONTWAIT, null, null);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return;
+        }
+    }
+};
+
+/// An emitter on a unix stream socket whose send buffer is full and whose peer reads only when the script says so.
+const FullPipe = struct {
+    tmp: testing.TmpDir,
+    pb: [128]u8 = undefined,
+    listener: linux.fd_t,
+    peer: linux.fd_t,
+    sc: Scripted,
+    e: transport.TcpEmitter,
+
+    fn init(f: *FullPipe, threaded: *std.Io.Threaded) !void {
+        f.tmp = testing.tmpDir(.{});
+        errdefer f.tmp.cleanup();
+        const path = try sockPath(&f.tmp, &f.pb, "s");
+        f.listener = try listenUnix(path, 8);
+        errdefer _ = linux.close(f.listener);
+        f.sc = .{ .threaded = threaded, .vtable = undefined, .now_ns = std.Io.Timestamp.now(threaded.io(), .awake).nanoseconds };
+        f.e = try transport.TcpEmitter.connectUnix(f.sc.io(), path, 1000);
+        errdefer f.e.close();
+        f.peer = acceptWithin(f.listener, 2000) orelse return error.NoConnection;
+        f.sc.peer = f.peer;
+        const junk: [65536]u8 = @splat('j');
+        while (true) {
+            const rc = linux.sendto(f.e.stream.socket.handle, &junk, junk.len, linux.MSG.DONTWAIT | linux.MSG.NOSIGNAL, null, 0);
+            if (linux.errno(rc) != .SUCCESS) break;
+        }
+    }
+
+    fn deinit(f: *FullPipe) void {
+        f.e.close();
+        _ = linux.close(f.peer);
+        _ = linux.close(f.listener);
+        f.tmp.cleanup();
+    }
+};
+
+fn napMs(n: i96) i96 {
+    return @divExact(n, std.time.ns_per_ms);
+}
+
+test "TcpEmitter.send: the naps of a full socket are 1, 2, 4, 8, 16, 16 ms, and start again from 1 once a write got through" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var f: FullPipe = undefined;
+    try f.init(&threaded);
+    defer f.deinit();
+    f.e.send_timeout_ms = 60_000;
+    // The peer reads at the 7th nap (all the buffer), at the 9th, and at every nap after that.
+    f.sc.drain_at = .{ 7, 9 };
+    f.sc.drain_from = 10;
+    const big = try testing.allocator.alloc(u8, 3 << 20);
+    defer testing.allocator.free(big);
+    @memset(big, 'x');
+    try f.e.sendRaw(big);
+    try testing.expect(!f.sc.wrong_clock);
+    try testing.expectEqual(f.sc.waits, f.sc.cancels); // "the batch is always cancelled before returning"
+    try testing.expect(f.sc.nap_n > 9);
+    // doc comment of `waitWritable`: "sleeps, 1 ms and doubling to 16".
+    const first = [_]i96{ 1, 2, 4, 8, 16, 16, 16 };
+    for (first, 0..) |want, i| try testing.expectEqual(want, napMs(f.sc.naps[i]));
+    // a write got through at the 7th nap: the 8th and 9th start again at 1 and 2, every later one (a nap, a write) at 1.
+    try testing.expectEqual(@as(i96, 1), napMs(f.sc.naps[7]));
+    try testing.expectEqual(@as(i96, 2), napMs(f.sc.naps[8]));
+    for (f.sc.naps[9..f.sc.nap_n]) |n| try testing.expectEqual(@as(i96, 1), napMs(n));
+}
+
+test "TcpEmitter.send: on a full socket the deadline ends the naps exactly: a nap never runs past it, then Timeout" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var f: FullPipe = undefined;
+    try f.init(&threaded);
+    defer f.deinit();
+    f.e.send_timeout_ms = 4;
+    const big: [4096]u8 = @splat('x'); // longer than the scratch room: `sendRaw` writes it straight
+    const small = "hello"; // goes through the scratch frame
+    for ([_][]const u8{ &big, small }) |msg| {
+        f.sc.nap_n = 0;
+        f.sc.waits = 0;
+        f.sc.cancels = 0;
+        const start = f.sc.now_ns;
+        try testing.expectError(error.Timeout, f.e.sendRaw(msg));
+        // the batch wait is bounded by the send's own deadline, on the awake clock
+        switch (f.sc.last_timeout) {
+            .deadline => |d| {
+                try testing.expectEqual(std.Io.Clock.awake, d.clock);
+                try testing.expectEqual(start + 4 * std.time.ns_per_ms, d.raw.nanoseconds);
+            },
+            else => return error.TestUnexpectedResult,
+        }
+        try testing.expectEqual(@as(usize, 4), f.sc.waits); // three naps, then the wait that finds the deadline gone
+        try testing.expectEqual(@as(usize, 4), f.sc.cancels);
+        // 4 ms: nap 1 (3 left), nap 2 (1 left), the nap of 4 is cut to the 1 that is left (0 left): Timeout.
+        try testing.expectEqual(@as(usize, 3), f.sc.nap_n);
+        try testing.expectEqual(@as(i96, 1), napMs(f.sc.naps[0]));
+        try testing.expectEqual(@as(i96, 2), napMs(f.sc.naps[1]));
+        try testing.expectEqual(@as(i96, 1), napMs(f.sc.naps[2]));
+        try testing.expect(!f.sc.wrong_clock);
+        try testing.expect(!f.e.broken); // nothing of the frame was written
+    }
+}
+
+test "TcpEmitter.send: a canceled wait or nap is Canceled, at once; a timed-out wait with room again is not a Timeout" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var f: FullPipe = undefined;
+    try f.init(&threaded);
+    defer f.deinit();
+    f.e.send_timeout_ms = 5000;
+    const big: [4096]u8 = @splat('x');
+
+    f.sc.wait = .canceled;
+    try testing.expectError(error.Canceled, f.e.sendRaw(&big));
+    try testing.expectEqual(@as(usize, 0), f.sc.nap_n); // the cancellation ended it, no nap was taken instead
+    try testing.expectEqual(@as(usize, 1), f.sc.cancels); // and the batch was cancelled on the way out
+
+    f.sc.wait = .unavailable;
+    f.sc.sleep_canceled = true;
+    try testing.expectError(error.Canceled, f.e.sendRaw(&big));
+    try testing.expectEqual(@as(usize, 0), f.sc.nap_n);
+    f.sc.sleep_canceled = false;
+
+    // The wait ran out of time, but the peer has read meanwhile: the socket is asked, and takes the bytes.
+    f.sc.wait = .drain_then_timeout;
+    try f.e.sendRaw(&big);
+    try testing.expectEqual(@as(usize, 0), f.sc.nap_n);
+}

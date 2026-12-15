@@ -2636,3 +2636,76 @@ test "the serialization state travels with the writer: another thread continues 
     try testing.expectEqual(JsonFault.too_deep, call.fault);
     try testing.expectEqual(@as(u32, 0), call.depth); // every level left again, on that thread
 }
+
+test "JsonCall: of() knows only its own writer; the drain passes bytes and splats on" {
+    var sink: [64]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&sink);
+    var call = JsonCall.init(&out);
+    try testing.expect(JsonCall.of(&call.w) == &call);
+    try testing.expect(JsonCall.of(&out) == null);
+    try call.w.writeAll("ab");
+    try call.w.splatByteAll('x', 5);
+    try testing.expectEqualStrings("abxxxxx", out.buffered());
+}
+
+test "enterJson counts per call: max_json_depth levels fit, the next is refused and recorded, leaveJson undoes one" {
+    const Jw = struct { writer: *std.Io.Writer, indent_level: usize = 0 };
+    var sink: [8]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&sink);
+    var call = JsonCall.init(&out);
+    // The JSON nesting of the writer is not what a call counts.
+    var jw: Jw = .{ .writer = &call.w, .indent_level = 100_000 };
+    for (0..max_json_depth) |_| try enterJson(&jw);
+    try testing.expectEqual(max_json_depth, call.depth);
+    try testing.expectEqual(JsonFault.none, call.fault);
+    try testing.expectError(error.WriteFailed, enterJson(&jw));
+    try testing.expectEqual(JsonFault.too_deep, call.fault);
+    try testing.expectEqual(max_json_depth, call.depth); // a refused entry is not counted
+    leaveJson(&jw);
+    try testing.expectEqual(max_json_depth - 1, call.depth);
+    try enterJson(&jw); // one level is free again
+    try testing.expectEqual(max_json_depth, call.depth);
+}
+
+test "a writer that is no call's: indent_level up to direct_json_levels (4 x 32 = 128) is fine, 129 is refused, nothing is recorded" {
+    const Jw = struct { writer: *std.Io.Writer, indent_level: usize = 0 };
+    var sink: [8]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&sink);
+    var jw: Jw = .{ .writer = &out, .indent_level = 128 };
+    try enterJson(&jw);
+    leaveJson(&jw); // nothing to undo, and nothing to trip over
+    jw.indent_level = 129;
+    try testing.expectError(error.WriteFailed, enterJson(&jw));
+    jw.indent_level = 0;
+    try enterJson(&jw);
+}
+
+test "a chain given straight to std.json: two JSON levels per hop, the 65th hop (level 130) is the first refused" {
+    // Each Expr hop (`{"jhash":{"mod":1,"expr":…}}`) opens two objects, so the Expr at hop h is entered at
+    // indent_level 2h. `chain[k]` has its innermost Expr at hop k: k = 64 is level 128 (allowed), k = 65 is 130.
+    var chain: [70]Expr = undefined;
+    chain[0] = num(1);
+    for (1..chain.len) |i| chain[i] = .{ .jhash = .{ .mod = 1, .expr = &chain[i - 1] } };
+    var buf: [16384]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try std.json.Stringify.value(chain[64], .{}, &w);
+    try testing.expect(std.mem.startsWith(u8, w.buffered(), "{\"jhash\":{\"mod\":1,\"expr\":{\"jhash\""));
+    const text = w.buffered();
+    const body = std.mem.trimEnd(u8, text, "}");
+    try testing.expectEqual(@as(usize, 128), text.len - body.len); // 64 hops close two objects each
+    try testing.expect(std.mem.endsWith(u8, body, "\"expr\":1"));
+    var w2: std.Io.Writer = .fixed(&buf);
+    try testing.expectError(error.WriteFailed, std.json.Stringify.value(chain[65], .{}, &w2));
+}
+
+test "depth is nesting, not a count of statements: 40 statements side by side serialize" {
+    // A `Stmt` that is entered and never left would count against `max_json_depth` for the rest of the call.
+    var stmts: [40]Stmt = @splat(.accept);
+    var rs = Ruleset.init(testing.allocator);
+    defer rs.deinit();
+    try rs.addRule(.inet, "t", "c", &stmts);
+    const json = try rs.toJson(testing.allocator);
+    defer testing.allocator.free(json);
+    // libnftables-json(5): the accept statement is `{"accept": null}`.
+    try testing.expectEqual(@as(usize, 40), std.mem.count(u8, json, "{\"accept\":null}"));
+}
