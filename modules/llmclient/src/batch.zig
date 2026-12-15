@@ -311,3 +311,55 @@ test "fuzz harness: batch and file parsers, 300 seeds, reaches every outcome" {
 test "fuzz batch and file parsers never panic" {
     try testing.fuzz({}, fuzzBatchSmith, .{ .corpus = &batch_corpus });
 }
+
+test "parseBatch / parseBatchList: every field is read from its own key (distinct values)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const b = try parseBatch(a,
+        \\{"id":"msgbatch_9","type":"message_batch","processing_status":"canceling",
+        \\"request_counts":{"processing":1,"succeeded":2,"errored":3,"canceled":4,"expired":5},
+        \\"ended_at":"ended","created_at":"created","expires_at":"expires","cancel_initiated_at":"cancel",
+        \\"results_url":"https://example.invalid/results"}
+    );
+    try testing.expectEqual(ProcessingStatus.canceling, b.processing_status);
+    try testing.expectEqual(@as(u64, 1), b.request_counts.processing);
+    try testing.expectEqual(@as(u64, 2), b.request_counts.succeeded);
+    try testing.expectEqual(@as(u64, 3), b.request_counts.errored);
+    try testing.expectEqual(@as(u64, 4), b.request_counts.canceled);
+    try testing.expectEqual(@as(u64, 5), b.request_counts.expired);
+    try testing.expectEqualStrings("ended", b.ended_at.?);
+    try testing.expectEqualStrings("created", b.created_at);
+    try testing.expectEqualStrings("expires", b.expires_at);
+    try testing.expectEqualStrings("cancel", b.cancel_initiated_at.?);
+    try testing.expectEqualStrings("https://example.invalid/results", b.results_url.?);
+    const l = try parseBatchList(a, "{\"data\":[{\"id\":\"msgbatch_1\"}],\"has_more\":false,\"first_id\":\"first\",\"last_id\":\"last\"}");
+    try testing.expectEqualStrings("first", l.first_id.?);
+    try testing.expectEqualStrings("last", l.last_id.?);
+    try testing.expect(!l.has_more);
+    // `has_more` that is not a JSON true is false.
+    try testing.expect(!(try parseBatchList(a, "{\"data\":[],\"has_more\":\"true\"}")).has_more);
+}
+
+test "batch parsers: a body that is not an object is Malformed, an allocation failure is OutOfMemory" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.MalformedResponse, parseBatchList(a, "[]"));
+    try testing.expectError(error.MalformedResponse, parseDeletedBatch(a, "[]"));
+    try testing.expectError(error.MalformedResponse, parseResultLine(a, "[]"));
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, parseBatch(fa.allocator(), "{\"id\":\"x\"}"));
+    var fb = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, parseResultLine(fb.allocator(), "{\"custom_id\":\"a\"}"));
+}
+
+test "parseResultLine: an errored result without an error object is Malformed; a bare detail is read" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.MalformedResponse, parseResultLine(a, "{\"custom_id\":\"a\",\"result\":{\"type\":\"errored\"}}"));
+    const r = try parseResultLine(a, "{\"custom_id\":\"a\",\"result\":{\"type\":\"errored\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}}");
+    try testing.expectEqualStrings("overloaded_error", r.result.errored.type);
+    try testing.expectEqualStrings("busy", r.result.errored.message);
+}

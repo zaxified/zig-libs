@@ -1193,6 +1193,8 @@ const Script = union(enum) {
     /// An arbitrary status line + body (A1 F7: the exact `300` boundary,
     /// which `redirect`'s hardcoded `307` doesn't exercise).
     status: struct { code: u16, body: []const u8 },
+    /// A 200 head declaring 5 body bytes, then silence until `stop` (at most 2 s).
+    stall,
 };
 
 const FakePeer = struct {
@@ -1219,6 +1221,8 @@ const FakePeer = struct {
     last_method_len: usize = 0,
     last_ctype_buf: [128]u8 = undefined,
     last_ctype_len: usize = 0,
+    /// The request's `Content-Length`, null when it carried none.
+    last_content_length: ?u64 = null,
 
     fn lastMethod(p: *const FakePeer) []const u8 {
         return p.last_method_buf[0..p.last_method_len];
@@ -1256,6 +1260,7 @@ const FakePeer = struct {
             p.last_method_len = @min(req.method.len, p.last_method_buf.len);
             @memcpy(p.last_method_buf[0..p.last_method_len], req.method[0..p.last_method_len]);
             p.last_ctype_len = 0;
+            p.last_content_length = req.content_length;
             var lines = std.mem.splitSequence(u8, req.header_block, "\r\n");
             while (lines.next()) |line| {
                 const colon = std.mem.findScalar(u8, line, ':') orelse continue;
@@ -1339,6 +1344,13 @@ const FakePeer = struct {
                 .blob => |body| {
                     w.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body }) catch break :script;
                     w.flush() catch break :script;
+                },
+                .stall => {
+                    w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n") catch break :script;
+                    w.flush() catch break :script;
+                    var ticks: usize = 0;
+                    while (p.stop.load(.acquire) == 0 and ticks < 100) : (ticks += 1)
+                        p.io.sleep(.fromMilliseconds(20), .awake) catch break :script;
                 },
                 .status => |st| {
                     w.print("HTTP/1.1 {d} test\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ st.code, st.body.len, st.body }) catch break :script;
@@ -2192,4 +2204,345 @@ fn liveCreateExample(gpa: std.mem.Allocator, io: std.Io, api_key: []const u8) !v
         .messages = &.{types.MessageParam.user(&.{types.textBlock("Reply with exactly: ok")})},
     });
     defer parsed.deinit();
+}
+
+// ── tests added by the 2026-12 whole-module mutation run ────────────────────
+
+test "requestHeaders: anthropic-version is the client's value, the default is 2023-06-01" {
+    var c: Client = .init(undefined, "k");
+    var hdr_buf: [4]http.Header = undefined;
+    const d = try c.requestHeaders(testing.allocator, &hdr_buf);
+    try testing.expectEqualStrings("2023-06-01", d[1].value);
+    c.anthropic_version = "2099-01-01";
+    const h = try c.requestHeaders(testing.allocator, &hdr_buf);
+    try testing.expectEqualStrings("2099-01-01", h[1].value);
+}
+
+test "validId: the edge of every accepted range and the byte just outside it; the length bound is inclusive" {
+    for ("AZazAZ09_-") |ch| try testing.expect(validId(&.{ch}, 8));
+    for ("@[`{/:.= \x00") |ch| try testing.expect(!validId(&.{ch}, 8));
+    const a128: [128]u8 = @splat('a');
+    try testing.expect(validId(&a128, 128));
+    try testing.expect(!validId(a128[0..], 127));
+    try testing.expect(!validId("", 8));
+    try testing.expect(validId("abcd", 4) and !validId("abcde", 4));
+}
+
+test "apiPath: ids and cursors of 128 bytes pass, of 129 do not; limit 1 passes; a bad cursor alone is refused" {
+    var buf: [512]u8 = undefined;
+    const ok: [128]u8 = @splat('a');
+    const long: [129]u8 = @splat('a');
+    _ = try apiPath(&buf, "/v1/files", &ok, "", null);
+    try testing.expectError(error.InvalidArgument, apiPath(&buf, "/v1/files", &long, "", null));
+    _ = try apiPath(&buf, "/v1/files", null, "", .{ .before_id = &ok });
+    try testing.expectError(error.InvalidArgument, apiPath(&buf, "/v1/files", null, "", .{ .before_id = &long }));
+    try testing.expectError(error.InvalidArgument, apiPath(&buf, "/v1/files", null, "", .{ .before_id = "a/b" }));
+    _ = try apiPath(&buf, "/v1/files", null, "", .{ .after_id = &ok });
+    try testing.expectError(error.InvalidArgument, apiPath(&buf, "/v1/files", null, "", .{ .after_id = &long }));
+    try testing.expectEqualStrings("/v1/files?limit=1", try apiPath(&buf, "/v1/files", null, "", .{ .limit = 1 }));
+    try testing.expectEqualStrings("/v1/files?before_id=b", try apiPath(&buf, "/v1/files", null, "", .{ .before_id = "b" }));
+    try testing.expectEqualStrings("/v1/files?limit=2&after_id=a", try apiPath(&buf, "/v1/files", null, "", .{ .limit = 2, .after_id = "a" }));
+}
+
+test "multipartBody: the edges of the name length, of the MIME bytes, and a boundary clash in the name or the type" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const n255: [255]u8 = @splat('n');
+    const n256: [256]u8 = @splat('n');
+    _ = try multipartBody(a, .{ .filename = &n255, .mime_type = "text/plain", .data = "" });
+    try testing.expectError(error.InvalidArgument, multipartBody(a, .{ .filename = &n256, .mime_type = "text/plain", .data = "" }));
+    // printable ASCII is 0x20..0x7e
+    _ = try multipartBody(a, .{ .filename = "f", .mime_type = "text/ x", .data = "" });
+    _ = try multipartBody(a, .{ .filename = "f", .mime_type = "text/~", .data = "" });
+    try testing.expectError(error.InvalidArgument, multipartBody(a, .{ .filename = "f", .mime_type = "text/\x1f", .data = "" }));
+    try testing.expectError(error.InvalidArgument, multipartBody(a, .{ .filename = "f", .mime_type = "text/\x7f", .data = "" }));
+    const in_name = try multipartBody(a, .{ .filename = "----llmclient-boundary-0", .mime_type = "text/plain", .data = "" });
+    try testing.expectEqualStrings("multipart/form-data; boundary=----llmclient-boundary-1", in_name.content_type);
+    const in_type = try multipartBody(a, .{ .filename = "f", .mime_type = "text/----llmclient-boundary-0", .data = "" });
+    try testing.expectEqualStrings("multipart/form-data; boundary=----llmclient-boundary-1", in_type.content_type);
+}
+
+test "multipartBody: the closing delimiter, the blank line before the data and the leading dashes are the RFC 2046 ones" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const mp = try multipartBody(arena.allocator(), .{ .filename = "a.txt", .mime_type = "text/plain", .data = "D" });
+    // RFC 2046 5.1.1: dash-boundary = "--" boundary, close-delimiter = CRLF "--" boundary "--" CRLF
+    const b = "----llmclient-boundary-0";
+    try testing.expect(std.mem.startsWith(u8, mp.body, "--" ++ b ++ "\r\n"));
+    try testing.expect(std.mem.endsWith(u8, mp.body, "\r\nContent-Type: text/plain\r\n\r\nD\r\n--" ++ b ++ "--\r\n"));
+    // The percent escapes of a browser form: `"` -> %22, CR -> %0D, LF -> %0A, each its own.
+    const q = try multipartBody(arena.allocator(), .{ .filename = "\"", .mime_type = "text/plain", .data = "" });
+    try testing.expect(std.mem.find(u8, q.body, "filename=\"%22\"") != null);
+    const cr = try multipartBody(arena.allocator(), .{ .filename = "\r", .mime_type = "text/plain", .data = "" });
+    try testing.expect(std.mem.find(u8, cr.body, "filename=\"%0D\"") != null);
+    const lf = try multipartBody(arena.allocator(), .{ .filename = "\n", .mime_type = "text/plain", .data = "" });
+    try testing.expect(std.mem.find(u8, lf.body, "filename=\"%0A\"") != null);
+}
+
+test "Client: every Files call carries the Files beta by itself, every list/get call is a GET, cancel sends an empty body" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{
+        .{ .blob = "{\"data\":[],\"has_more\":false}" },
+        .{ .blob = file_json },
+        .{ .blob = "raw" },
+        .{ .blob = "{\"id\":\"file_011CNha8iCJcU1wXNR6q4V8w\"}" },
+        .{ .blob = "{\"data\":[],\"has_more\":false}" },
+        .{ .blob = batch_json },
+    });
+    defer lb.finish();
+    var c = try lb.client();
+    var l = try c.listFiles(testing.allocator, .{});
+    l.deinit();
+    try testing.expectEqualStrings("GET", lb.peer.lastMethod());
+    try testing.expectEqualStrings("files-api-2025-04-14", lb.peer.lastBeta());
+    var g = try c.getFile(testing.allocator, "file_011CNha8iCJcU1wXNR6q4V8w");
+    g.deinit();
+    try testing.expectEqualStrings("GET", lb.peer.lastMethod());
+    try testing.expectEqualStrings("files-api-2025-04-14", lb.peer.lastBeta());
+    const bytes = try c.fileContent(testing.allocator, "file_011CNha8iCJcU1wXNR6q4V8w");
+    testing.allocator.free(bytes);
+    try testing.expectEqualStrings("GET", lb.peer.lastMethod());
+    try testing.expectEqualStrings("files-api-2025-04-14", lb.peer.lastBeta());
+    var d = try c.deleteFile(testing.allocator, "file_011CNha8iCJcU1wXNR6q4V8w");
+    d.deinit();
+    try testing.expectEqualStrings("DELETE", lb.peer.lastMethod());
+    try testing.expectEqualStrings("files-api-2025-04-14", lb.peer.lastBeta());
+    var lbs = try c.listBatches(testing.allocator, .{});
+    lbs.deinit();
+    try testing.expectEqualStrings("GET", lb.peer.lastMethod());
+    try testing.expectEqual(@as(usize, 0), lb.peer.last_beta_count); // the Files beta belongs to the Files API only
+    var x = try c.cancelBatch(testing.allocator, "msgbatch_01");
+    x.deinit();
+    // RFC 9110 8.6: a POST with no content says `Content-Length: 0`.
+    try testing.expectEqual(@as(?u64, 0), lb.peer.last_content_length);
+}
+
+test "Client.createBatch: a custom_id of 64 characters is accepted" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{.{ .blob = batch_json }});
+    defer lb.finish();
+    var c = try lb.client();
+    const id64: [64]u8 = @splat('a');
+    var parsed = try c.createBatch(testing.allocator, &.{.{ .custom_id = &id64, .params = canned_request }});
+    parsed.deinit();
+}
+
+test "Client calls through callParsed free their arena on an error (leak-checked)" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{
+        .{ .status = .{ .code = 404, .body = "{\"type\":\"error\"}" } },
+        .{ .blob = "[]" },
+    });
+    defer lb.finish();
+    var c = try lb.client();
+    try testing.expectError(error.UnexpectedStatus, c.getBatch(testing.allocator, "msgbatch_01"));
+    try testing.expectError(error.MalformedResponse, c.getBatch(testing.allocator, "msgbatch_01"));
+}
+
+test "Client.batchResults: 300 is a refusal, as it is for create and stream" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{.{ .status = .{ .code = 300, .body = "x" } }});
+    defer lb.finish();
+    var c = try lb.client();
+    try testing.expectError(error.UnexpectedStatus, c.batchResults(testing.allocator, "msgbatch_01"));
+    try testing.expectEqualStrings("x", c.lastErrorBody().?);
+}
+
+test "ResultIterator.next: a trickling body is Timeout after read_timeout_ms; a body read timeout of the transport is Timeout too" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{ .{ .drip = 50 }, .stall });
+    defer lb.finish();
+    var c = try lb.client();
+    c.read_timeout_ms = 300;
+    {
+        var it = try c.batchResults(testing.allocator, "msgbatch_01");
+        defer it.deinit();
+        const t0 = std.Io.Clock.Timestamp.now(lb.threaded.io(), .awake);
+        try testing.expectError(error.Timeout, it.next());
+        const ms = @divTrunc(t0.durationFromNow(lb.threaded.io()).raw.nanoseconds, -std.time.ns_per_ms);
+        try testing.expect(ms < 3000);
+    }
+    // The transport's own body timeout reaches the caller as Timeout through the failed read.
+    lb.http_client.options.body_read_timeout_ms = 200;
+    c.read_timeout_ms = 0;
+    var it = try c.batchResults(testing.allocator, "msgbatch_01");
+    defer it.deinit();
+    try testing.expectError(error.Timeout, it.next());
+}
+
+test "ResultIterator.next: read_timeout_ms = 0 never times out a slow peer" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{.{ .drip = 20 }});
+    defer lb.finish();
+    var c = try lb.client();
+    c.read_timeout_ms = 0;
+    var it = try c.batchResults(testing.allocator, "msgbatch_01");
+    defer it.deinit();
+    if (it.next()) |_| return error.TestUnexpectedResult else |e| try testing.expect(e != error.Timeout);
+}
+
+test "EventIterator.next: the transport's body timeout is Timeout, not HttpFailed" {
+    var lb: Loopback = undefined;
+    try lb.start(&.{.stall});
+    defer lb.finish();
+    var c = try lb.client();
+    c.read_timeout_ms = 0;
+    lb.http_client.options.body_read_timeout_ms = 200;
+    var it = try c.stream(testing.allocator, canned_request);
+    defer it.deinit();
+    try testing.expectError(error.Timeout, it.next());
+}
+
+fn resultNextOnce(c: *Client, gpa: std.mem.Allocator) Error!?BatchResultItem {
+    var it = try c.batchResults(gpa, "msgbatch_01");
+    defer it.deinit();
+    return it.next();
+}
+
+test "ResultIterator.next: a canceled body read surfaces error.Canceled, not error.HttpFailed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = addr.listen(io, .{}) catch |err| {
+        return testkit.loopbackSkip("llmclient batch cancel test listen failed ({t})", .{err});
+    };
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+    var peer: CreateCancelPeer = .{ .io = io, .listener = &listener };
+    const peer_thread = try std.Thread.spawn(.{}, CreateCancelPeer.run, .{&peer});
+    defer peer_thread.join();
+    defer peer.release(port);
+    var cue: ReadCueIo = .init(io);
+    var http_client = http.Client.init(cue.io(), testing.allocator, .{ .pool = .{ .enabled = false } });
+    defer http_client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const base_url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}", .{port});
+    var c: Client = .init(&http_client, "sk-test-key");
+    c.base_url = base_url;
+    var fut = try io.concurrent(resultNextOnce, .{ &c, testing.allocator });
+    const reached = ReadCueIo.awaitReads(io, 2);
+    const result = fut.cancel(io);
+    try testing.expect(reached);
+    try testing.expectError(error.Canceled, result);
+}
+
+/// The wire bytes of one `expired` result line, padded with spaces (JSON whitespace) to `len` bytes before the `\n`.
+fn paddedResultLine(buf: []u8, len: usize) []const u8 {
+    const core = "{\"custom_id\":\"a\",\"result\":{\"type\":\"expired\"}}";
+    @memset(buf[0..len], ' ');
+    @memcpy(buf[0..core.len], core);
+    buf[len] = '\n';
+    return buf[0 .. len + 1];
+}
+
+test "ResultIterator: a result line of max_response_bytes bytes with its newline is read, one byte more is ResponseTooLarge" {
+    // `streamDelimiterLimit(.limited(n))` needs the delimiter within n bytes: the line counts with its terminator.
+    var buf: [128]u8 = undefined;
+    const line = paddedResultLine(&buf, 99);
+    var lb: Loopback = undefined;
+    try lb.start(&.{ .{ .blob = line }, .{ .blob = line } });
+    defer lb.finish();
+    var c = try lb.client();
+    c.max_response_bytes = 100;
+    {
+        var it = try c.batchResults(testing.allocator, "msgbatch_01");
+        defer it.deinit();
+        const item = (try it.next()).?;
+        try testing.expectEqualStrings("a", item.custom_id);
+    }
+    c.max_response_bytes = 99;
+    var it = try c.batchResults(testing.allocator, "msgbatch_01");
+    defer it.deinit();
+    try testing.expectError(error.ResponseTooLarge, it.next());
+}
+
+test "ResultIterator.next: a line cheap on the wire and expensive in memory is ResponseTooLarge past max_parsed_bytes, and its arena is freed" {
+    var body: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer body.deinit();
+    try body.writer.writeAll("{\"custom_id\":\"a\",\"result\":{\"type\":\"succeeded\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"content\":[");
+    for (0..4000) |i| {
+        if (i != 0) try body.writer.writeAll(",");
+        try body.writer.writeAll("{\"type\":\"text\",\"text\":\"x\"}");
+    }
+    try body.writer.writeAll("]}}}\n");
+    var lb: Loopback = undefined;
+    try lb.start(&.{ .{ .blob = body.written() }, .{ .blob = body.written() } });
+    defer lb.finish();
+    var c = try lb.client();
+    c.max_parsed_bytes = 64 << 10;
+    {
+        var it = try c.batchResults(testing.allocator, "msgbatch_01");
+        defer it.deinit();
+        try testing.expectError(error.ResponseTooLarge, it.next());
+        try testing.expectEqual(@as(usize, 0), it.arena.queryCapacity());
+    }
+    c.max_parsed_bytes = 64 << 20; // positive control: the line itself is a good one
+    var it = try c.batchResults(testing.allocator, "msgbatch_01");
+    defer it.deinit();
+    const item = (try it.next()).?;
+    try testing.expectEqual(@as(usize, 4000), item.result.succeeded.content.len);
+}
+
+test "ResultIterator.next: the arena is reset between results, so a long stream does not pile up memory" {
+    var buf: [64]u8 = undefined;
+    const line = paddedResultLine(&buf, 60);
+    var body: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer body.deinit();
+    for (0..20) |_| try body.writer.writeAll(line);
+    var lb: Loopback = undefined;
+    try lb.start(&.{.{ .blob = body.written() }});
+    defer lb.finish();
+    var c = try lb.client();
+    var it = try c.batchResults(testing.allocator, "msgbatch_01");
+    defer it.deinit();
+    _ = (try it.next()).?;
+    const first = it.arena.queryCapacity();
+    for (0..19) |_| _ = (try it.next()).?;
+    try testing.expect(it.arena.queryCapacity() <= 2 * first);
+}
+
+test "iterators: an allocation failure that is not a bound hit stays OutOfMemory" {
+    const sse = "data: {\"type\":\"ping\"}\n\n";
+    const jsonl = "{\"custom_id\":\"a\",\"result\":{\"type\":\"expired\"}}\n";
+    const sse_scripts: [12]Script = @splat(.{ .sse_raw = sse });
+    const jsonl_scripts: [12]Script = @splat(.{ .blob = jsonl });
+    var lb: Loopback = undefined;
+    try lb.start(&(sse_scripts ++ jsonl_scripts));
+    defer lb.finish();
+    var c = try lb.client();
+    var saw_oom_stream = false;
+    for (0..12) |k| {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+        var it = try c.stream(testing.allocator, canned_request);
+        defer it.deinit();
+        it.arena.deinit();
+        it.arena = .init(fa.allocator());
+        it.parser.gpa = fa.allocator();
+        if (it.next()) |ev| {
+            try testing.expect(ev.? == .ping);
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            saw_oom_stream = true;
+        }
+    }
+    try testing.expect(saw_oom_stream);
+    var saw_oom_results = false;
+    for (0..12) |k| {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
+        var it = try c.batchResults(testing.allocator, "msgbatch_01");
+        defer it.deinit();
+        it.arena.deinit();
+        it.arena = .init(fa.allocator());
+        it.line.deinit();
+        it.line = .init(fa.allocator());
+        if (it.next()) |item| {
+            try testing.expect(item.?.result == .expired);
+        } else |e| {
+            try testing.expectEqual(error.OutOfMemory, e);
+            saw_oom_results = true;
+        }
+    }
+    try testing.expect(saw_oom_results);
 }

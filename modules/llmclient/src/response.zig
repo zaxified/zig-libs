@@ -1199,3 +1199,72 @@ test "u64Field: 0.0 and 1.0 are counts, 2^64 and negative floats are MalformedRe
     try testing.expectError(error.MalformedResponse, parseTokenCount(a, "{\"input_tokens\":-1.5}"));
     try testing.expectError(error.MalformedResponse, parseTokenCount(a, "{\"input_tokens\":\"5\"}"));
 }
+
+test "parseMessage / content_block_start: every field of tool, server tool and text blocks reaches the result (SELF-DERIVED, documented shapes)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msg = try parseMessage(a,
+        \\{"id":"m","model":"x","role":"assistant","content":[
+        \\{"type":"server_tool_use","id":"srvtoolu_A","name":"web_fetch","input":{"url":"u"}},
+        \\{"type":"web_fetch_tool_result","tool_use_id":"srvtoolu_A","content":{"type":"c"}},
+        \\{"type":"tool_use","id":"toolu_B","name":"get","input":{"k":1}}],
+        \\"stop_reason":"tool_use","usage":{}}
+    );
+    const su = msg.content[0].server_tool_use;
+    try testing.expectEqualStrings("srvtoolu_A", su.id);
+    try testing.expectEqualStrings("web_fetch", su.name);
+    try testing.expectEqualStrings("u", su.input.object.get("url").?.string);
+    try testing.expectEqualStrings("srvtoolu_A", msg.content[1].server_tool_result.tool_use_id);
+    try testing.expectEqualStrings("c", msg.content[1].server_tool_result.content.object.get("type").?.string);
+    const tu = msg.content[2].tool_use;
+    try testing.expectEqualStrings("toolu_B", tu.id);
+    try testing.expectEqualStrings("get", tu.name);
+    try testing.expectEqual(@as(i64, 1), tu.input.object.get("k").?.integer);
+
+    const s = try parseStreamEvent(a, "{\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_A\",\"name\":\"web_fetch\",\"input\":{\"url\":\"u\"}}}");
+    try testing.expectEqual(@as(u32, 3), s.content_block_start.index);
+    const ss = s.content_block_start.content_block.server_tool_use;
+    try testing.expectEqualStrings("srvtoolu_A", ss.id);
+    try testing.expectEqualStrings("web_fetch", ss.name);
+    try testing.expectEqualStrings("u", ss.input.object.get("url").?.string);
+    const r = try parseStreamEvent(a, "{\"type\":\"content_block_start\",\"index\":4,\"content_block\":{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_A\",\"content\":{\"type\":\"c\"}}}");
+    try testing.expectEqual(@as(u32, 4), r.content_block_start.index);
+    const rr = r.content_block_start.content_block.server_tool_result;
+    try testing.expectEqualStrings("srvtoolu_A", rr.tool_use_id);
+    try testing.expectEqualStrings("c", rr.content.object.get("type").?.string);
+    const t = try parseStreamEvent(a, "{\"type\":\"content_block_start\",\"index\":5,\"content_block\":{\"type\":\"text\",\"text\":\"Hi\"}}");
+    try testing.expectEqual(@as(u32, 5), t.content_block_start.index);
+    try testing.expectEqualStrings("Hi", t.content_block_start.content_block.text.text);
+    const d = try parseStreamEvent(a, "{\"type\":\"content_block_delta\",\"index\":7,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}");
+    try testing.expectEqual(@as(u32, 7), d.content_block_delta.index);
+    const st = try parseStreamEvent(a, "{\"type\":\"content_block_stop\",\"index\":9}");
+    try testing.expectEqual(@as(u32, 9), st.content_block_stop.index);
+}
+
+test "parseStreamEvent: a content_block_delta without a delta object is MalformedResponse" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectError(error.MalformedResponse, parseStreamEvent(a, "{\"type\":\"content_block_delta\",\"index\":0}"));
+    try testing.expectError(error.MalformedResponse, parseStreamEvent(a, "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":3}"));
+}
+
+test "a block type that only looks like <tool>_tool_result stays .other (the suffix needs a tool name before it)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const msg = try parseMessage(a,
+        \\{"id":"m","model":"x","role":"assistant","content":[
+        \\{"type":"_tool_result","tool_use_id":"t","content":[]},
+        \\{"type":"x_tool_result_y","tool_use_id":"t","content":[]},
+        \\{"type":"x_tool_result","tool_use_id":"t","content":[]}],"usage":{}}
+    );
+    try testing.expect(msg.content[0] == .other);
+    try testing.expect(msg.content[1] == .other);
+    try testing.expect(msg.content[2] == .server_tool_result);
+    const s0 = try parseStreamEvent(a, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"_tool_result\"}}");
+    try testing.expect(s0.content_block_start.content_block == .other);
+    const s1 = try parseStreamEvent(a, "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"x_tool_result_y\"}}");
+    try testing.expect(s1.content_block_start.content_block == .other);
+}
