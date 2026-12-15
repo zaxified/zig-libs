@@ -70,11 +70,11 @@ pub fn parse(s: []const u8) ?Footer {
     if (i >= s.len or s[i] != ',') return null; // no rules → cannot place DST
     i += 1;
     const start = parseRule(s, &i) orelse return null;
-    const start_time = parseRuleTime(s, &i);
+    const start_time = parseRuleTime(s, &i) orelse return null;
     if (i >= s.len or s[i] != ',') return null;
     i += 1;
     const end = parseRule(s, &i) orelse return null;
-    const end_time = parseRuleTime(s, &i);
+    const end_time = parseRuleTime(s, &i) orelse return null;
     if (i != s.len) return null;
     return .{ .std_abbr = std_abbr, .utc_std = utc_std, .dst = .{
         .abbr = dst_abbr,
@@ -163,10 +163,13 @@ fn parseRule(s: []const u8, i: *usize) ?Rule {
 }
 
 /// Optional `/time` after a rule; POSIX default is 02:00:00 local.
-fn parseRuleTime(s: []const u8, i: *usize) i32 {
+/// The `/time` after a rule; without one, 02:00. A `/` with no time after it
+/// is refused, as tzcode's `getrule`, glibc's `parse_rule`, Go's `tzsetRule` and
+/// Python's `zoneinfo` do.
+fn parseRuleTime(s: []const u8, i: *usize) ?i32 {
     if (i.* < s.len and s[i.*] == '/') {
         i.* += 1;
-        return parseOffsetSeconds(s, i) orelse default_dst_time;
+        return parseOffsetSeconds(s, i);
     }
     return default_dst_time;
 }
@@ -199,6 +202,9 @@ test "parse: what the reference parsers refuse is null" {
     // trailing bytes after the end rule or after a constant zone
     try std.testing.expect(parse("CET-1CEST,M3.5.0,M10.5.0/3x") == null);
     try std.testing.expect(parse("CET-1CEST,M3.5.0,M10.5.0,") == null);
+    // a `/` with no time after it, at the end and in the middle
+    try std.testing.expect(parse("CET-1CEST,M3.5.0,M10.5.0/") == null);
+    try std.testing.expect(parse("CET-1CEST,M3.5.0/,M10.5.0") == null);
     try std.testing.expect(parse("UTC0 ") == null);
     // names: three letters at least, brackets non-empty and closed
     try std.testing.expect(parse("A1") == null);
