@@ -330,3 +330,27 @@ test "buildPsnp / buildCsnp: 16 entries take a second #9 TLV, BufferTooSmall for
     const csnp_len = (try buildCsnp(&buf, sid, false, min_lsp_id, max_lsp_id, one)).len;
     for (0..csnp_len) |n| try testing.expectError(error.BufferTooSmall, buildCsnp(buf[0..n], sid, false, min_lsp_id, max_lsp_id, one));
 }
+
+// ── whole-module mutation audit 2026-12 ────────────────────────────
+
+test "entriesFitting at the edges of a TLV: CSNP header 33, PSNP header 17, a full #9 TLV 2 + 15 x 16 = 242" {
+    // The k-th entry beyond a full TLV needs a new TLV header: 242 + 2 + 16k.
+    // CSNP: 14 entries need 2 + 224 = 226 (one octet under a full TLV leaves 241).
+    try testing.expectEqual(@as(usize, 14), entriesFitting(33 + 241, .csnp, null));
+    try testing.expectEqual(@as(usize, 15), entriesFitting(33 + 242, .csnp, null));
+    try testing.expectEqual(@as(usize, 15), entriesFitting(33 + 259, .csnp, null)); // 16th needs 242 + 18 = 260
+    try testing.expectEqual(@as(usize, 16), entriesFitting(33 + 260, .csnp, null));
+    try testing.expectEqual(@as(usize, 16), entriesFitting(33 + 274, .csnp, null)); // 17th needs 242 + 2 + 32 = 276
+    try testing.expectEqual(@as(usize, 16), entriesFitting(33 + 275, .csnp, null));
+    try testing.expectEqual(@as(usize, 17), entriesFitting(33 + 276, .csnp, null));
+    // PSNP: the same, from a 17-octet header.
+    try testing.expectEqual(@as(usize, 14), entriesFitting(17 + 241, .psnp, null));
+    try testing.expectEqual(@as(usize, 15), entriesFitting(17 + 242, .psnp, null));
+    try testing.expectEqual(@as(usize, 15), entriesFitting(17 + 259, .psnp, null));
+    try testing.expectEqual(@as(usize, 16), entriesFitting(17 + 260, .psnp, null));
+    // A key whose Authentication TLV cannot be built leaves nothing to measure: 1.
+    const long: [260]u8 = @splat('x');
+    const bad: isis.auth.Key = .{ .algorithm = .cleartext, .secret = &long };
+    try testing.expectEqual(@as(usize, 1), entriesFitting(1492, .csnp, bad));
+    try testing.expectEqual(@as(usize, 1), entriesFitting(1492, .psnp, bad));
+}
