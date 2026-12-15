@@ -1037,3 +1037,93 @@ test "DEQUE BATCH DRIVER TEETH: one CAS by n on a LIFO victim is caught (high pr
     }
     try testing.expect(detected);
 }
+
+test "init rounds the first buffer up to a power of two, at least 2" {
+    inline for (.{ .{ 0, 2 }, .{ 1, 2 }, .{ 2, 2 }, .{ 3, 4 }, .{ 5, 8 }, .{ 8, 8 }, .{ 9, 16 } }) |c| {
+        var d = try Deque(u64).init(testing.allocator, c[0]);
+        defer d.deinit();
+        try testing.expectEqual(@as(usize, c[1]), d.capacity());
+    }
+}
+
+fn pushRange(d: anytype, n: u64) !void {
+    for (0..n) |i| try d.push(i);
+}
+
+test "stealBatch*: a limit under half the victim binds; a batch that fits exactly does not grow dest" {
+    // 20 items would give a batch of 10: the limit of 3 wins.
+    {
+        var v = try Deque(u64).init(testing.allocator, 32);
+        defer v.deinit();
+        var dest = try Deque(u64).init(testing.allocator, 32);
+        defer dest.deinit();
+        try pushRange(&v, 20);
+        try testing.expectEqual(Steal(void){ .success = {} }, try v.stealBatchWithLimit(&dest, 3));
+        try testing.expectEqual(@as(usize, 3), dest.len());
+        try testing.expectEqual(@as(usize, 17), v.len());
+    }
+    // 8 items: a batch of 4; dest holds 4 of its 8 slots, so the 4 fit exactly.
+    {
+        var v = try Deque(u64).init(testing.allocator, 16);
+        defer v.deinit();
+        var dest = try Deque(u64).init(testing.allocator, 8);
+        defer dest.deinit();
+        try pushRange(&v, 8);
+        try pushRange(&dest, 4);
+        try testing.expectEqual(Steal(void){ .success = {} }, try v.stealBatch(&dest));
+        try testing.expectEqual(@as(usize, 8), dest.len());
+        try testing.expectEqual(@as(usize, 8), dest.capacity());
+    }
+    // AndPop keeps one of the 4 for the caller: 3 go to dest, 5 + 3 fit exactly.
+    {
+        var v = try Deque(u64).init(testing.allocator, 16);
+        defer v.deinit();
+        var dest = try Deque(u64).init(testing.allocator, 8);
+        defer dest.deinit();
+        try pushRange(&v, 8);
+        try pushRange(&dest, 5);
+        try testing.expectEqual(Steal(u64){ .success = 0 }, try v.stealBatchAndPop(&dest));
+        try testing.expectEqual(@as(usize, 8), dest.len());
+        try testing.expectEqual(@as(usize, 8), dest.capacity());
+    }
+    // One more than fits: dest has to double.
+    {
+        var v = try Deque(u64).init(testing.allocator, 16);
+        defer v.deinit();
+        var dest = try Deque(u64).init(testing.allocator, 8);
+        defer dest.deinit();
+        try pushRange(&v, 8);
+        try pushRange(&dest, 5);
+        try testing.expectEqual(Steal(void){ .success = {} }, try v.stealBatch(&dest));
+        try testing.expectEqual(@as(usize, 9), dest.len());
+        try testing.expectEqual(@as(usize, 16), dest.capacity());
+    }
+}
+
+test "Injector batches: one queued item is stolen, the limit binds, an exact fit does not grow dest" {
+    var inj = try Injector(u64).init(testing.allocator);
+    defer inj.deinit();
+    var w = try Deque(u64).init(testing.allocator, 32);
+    defer w.deinit();
+    // (1 + 1) / 2 = 1: a single queued item is a batch of one.
+    try inj.push(7);
+    try testing.expectEqual(Steal(void){ .success = {} }, try inj.stealBatch(&w));
+    try testing.expectEqual(@as(usize, 1), w.len());
+    try testing.expectEqual(@as(usize, 0), inj.len());
+    // 20 queued would give 10: the limit of 3 wins.
+    for (0..20) |i| try inj.push(i);
+    try testing.expectEqual(Steal(void){ .success = {} }, try inj.stealBatchWithLimit(&w, 3));
+    try testing.expectEqual(@as(usize, 4), w.len());
+    try testing.expectEqual(@as(usize, 17), inj.len());
+
+    // 8 queued: a batch of 4, one returned, 3 into a dest holding 5 of 8 slots.
+    var inj2 = try Injector(u64).init(testing.allocator);
+    defer inj2.deinit();
+    var w2 = try Deque(u64).init(testing.allocator, 8);
+    defer w2.deinit();
+    for (0..8) |i| try inj2.push(i);
+    try pushRange(&w2, 5);
+    try testing.expectEqual(Steal(u64){ .success = 0 }, try inj2.stealBatchAndPop(&w2));
+    try testing.expectEqual(@as(usize, 8), w2.len());
+    try testing.expectEqual(@as(usize, 8), w2.capacity());
+}

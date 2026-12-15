@@ -1443,3 +1443,57 @@ test "an orphaned slot in a later chunk is adopted and drained like one in the f
     try testing.expectEqual(@as(usize, 1), freed);
     try testing.expect(!b.in_use.load(.monotonic));
 }
+
+test "droppedRetires sums the counts of every participant" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0, .resize_fail_index = 0 });
+    var d = try Domain.init(testing.allocator, .{ .max_participants = 2, .bag_reserve = 0 });
+    defer d.deinit();
+    d.allocator = failing.allocator();
+    const p0 = try d.register();
+    const p1 = try d.register();
+    var freed: usize = 0;
+    var x: u64 = 0;
+    // p0 abandons two retires, p1 one; p1 sits in the later slot.
+    for (0..2) |_| {
+        const g = d.enterCritical(p0);
+        d.retire(p0, .{ .ptr = &x, .ctx = &freed, .reclaim = countingReclaim });
+        g.release();
+    }
+    const g = d.enterCritical(p1);
+    d.retire(p1, .{ .ptr = &x, .ctx = &freed, .reclaim = countingReclaim });
+    g.release();
+    try testing.expectEqual(@as(usize, 3), d.droppedRetires());
+    try testing.expectEqual(@as(usize, 0), freed);
+    d.allocator = testing.allocator;
+}
+
+test "tryAdvance drains the caller's two-epochs-old bag even when a stale pin stops the advance" {
+    var d = try Domain.init(testing.allocator, .{ .max_participants = 3 });
+    defer d.deinit();
+    const p = try d.register();
+    const q = try d.register();
+    const x = try d.register();
+    var freed: usize = 0;
+    var v: u64 = 0;
+    // p retires at epoch 0.
+    {
+        const g = d.enterCritical(p);
+        d.retire(p, .{ .ptr = &v, .ctx = &freed, .reclaim = countingReclaim });
+        g.release();
+    }
+    d.tryAdvance(q); // nobody pinned: 0 -> 1
+    try testing.expectEqual(@as(u64, 1), d.epoch());
+    const gx = d.enterCritical(x); // pinned at epoch 1, and stays so
+    d.tryAdvance(q); // x is at the current epoch: 1 -> 2
+    try testing.expectEqual(@as(u64, 2), d.epoch());
+    d.tryAdvance(q); // x is at 1, not 2: no advance
+    try testing.expectEqual(@as(u64, 2), d.epoch());
+    try testing.expectEqual(@as(usize, 0), freed); // p has not looked yet
+    d.tryAdvance(p); // the scan stops at x, but p's bag is 2 - 0 epochs old
+    try testing.expectEqual(@as(u64, 2), d.epoch());
+    try testing.expectEqual(@as(usize, 1), freed);
+    gx.release();
+    d.unregister(x);
+    d.unregister(q);
+    d.unregister(p);
+}
