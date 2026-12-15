@@ -4986,3 +4986,680 @@ test "mutation 2026-11-25: writeStdinTimeout delivers every byte once, restores 
     try testing.expectError(error.BrokenPipe, h2.writeStdinTimeout("x", 2000));
     _ = h2.wait();
 }
+
+// ── whole-module mutation run 2026-12-15 ────────────────────────────────────
+
+/// Signals the calling thread with SIGUSR1 (a handler installed WITHOUT
+/// SA_RESTART) until stopped, so a blocking wait is interrupted again and
+/// again. The handler and its undoing belong to the test that starts it.
+const WholeKick = struct {
+    var stop = std.atomic.Value(bool).init(false);
+    var old: std.os.linux.Sigaction = undefined;
+
+    fn begin() !std.Thread {
+        const L = std.os.linux;
+        const act: L.Sigaction = .{ .handler = .{ .handler = ignoreUsr1 }, .mask = L.sigemptyset(), .flags = 0 };
+        _ = L.sigaction(.USR1, &act, &old);
+        stop.store(false, .release);
+        return std.Thread.spawn(.{}, loop, .{L.gettid()});
+    }
+
+    fn end(t: std.Thread) void {
+        stop.store(true, .release);
+        t.join();
+        _ = std.os.linux.sigaction(.USR1, &old, null);
+    }
+
+    fn loop(tid: std.os.linux.pid_t) void {
+        const L = std.os.linux;
+        const ts: L.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+        while (!stop.load(.acquire)) {
+            _ = L.tgkill(L.getpid(), tid, .USR1);
+            _ = L.nanosleep(&ts, null);
+        }
+    }
+};
+
+const WholeSleep = struct {
+    io: std.Io,
+    c: *Cancel,
+    secs: []const u8,
+    canceled: std.atomic.Value(bool) = .init(false),
+    done: std.atomic.Value(bool) = .init(false),
+
+    fn go(j: *WholeSleep) void {
+        defer j.done.store(true, .release);
+        var out = runTimeout(testing.allocator, j.io, .{ .argv = &.{ "sleep", j.secs }, .cancel = j.c }, "", 30 * std.time.ns_per_s) catch return;
+        defer out.deinit(testing.allocator);
+        j.canceled.store(out.canceled, .release);
+    }
+};
+
+test "whole mutation 2026-12-15: Cancel keeps its list intact when the runs that carry it end in any order" {
+    // Three runs register on one token in the order a, b, c; b (the middle
+    // one) and then a (the oldest) end by themselves, c is still running and
+    // must be reached by `request`: the doc of `Cancel.head` says the list
+    // holds the runs IN FLIGHT, so a run that has ended must be gone from it
+    // and the ones that remain must still be linked.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var cancel: Cancel = .{};
+    var a: WholeSleep = .{ .io = io, .c = &cancel, .secs = "1" };
+    var b: WholeSleep = .{ .io = io, .c = &cancel, .secs = "0.3" };
+    var c: WholeSleep = .{ .io = io, .c = &cancel, .secs = "10" };
+    const start = monoNowNs();
+    const ta = try std.Thread.spawn(.{}, WholeSleep.go, .{&a});
+    sleepNs(150 * std.time.ns_per_ms);
+    const tb = try std.Thread.spawn(.{}, WholeSleep.go, .{&b});
+    sleepNs(150 * std.time.ns_per_ms);
+    const tc = try std.Thread.spawn(.{}, WholeSleep.go, .{&c});
+    while (!(a.done.load(.acquire) and b.done.load(.acquire)) and monoNowNs() - start < 6 * std.time.ns_per_s) sleepNs(10 * std.time.ns_per_ms);
+    const c_still_running = !c.done.load(.acquire);
+    cancel.request(io);
+    ta.join();
+    tb.join();
+    tc.join();
+
+    try testing.expect(c_still_running);
+    try testing.expect(!a.canceled.load(.acquire));
+    try testing.expect(!b.canceled.load(.acquire));
+    try testing.expect(c.canceled.load(.acquire));
+    try testing.expect(monoNowNs() - start < 5 * std.time.ns_per_s);
+    try testing.expect(cancel.head == null);
+}
+
+test "whole mutation 2026-12-15: waitTolerant closes the pipe ends it still owns and marks the child reaped" {
+    // The doc of `waitTolerantExit`: the child is marked reaped (a later std
+    // `kill`/`wait` is a no-op) and every pipe end the caller still owns is closed.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    ensureChildReaping();
+    var child = try std.process.spawn(io, .{ .argv = &.{"true"}, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe });
+    const fds = [3]std.posix.fd_t{ child.stdin.?.handle, child.stdout.?.handle, child.stderr.?.handle };
+    for (fds) |fd| try testing.expect(!mutFdClosed(fd));
+    const exit = waitTolerantExit(io, &child);
+    try testing.expect(exit.term == .exited and exit.term.exited == 0);
+    try testing.expect(child.id == null);
+    try testing.expect(child.stdin == null and child.stdout == null and child.stderr == null);
+    for (fds) |fd| try testing.expect(mutFdClosed(fd));
+}
+
+test "whole mutation 2026-12-15: every spawning entry point restores an ignored SIGCHLD by itself" {
+    // With SIGCHLD ignored the kernel reaps every child at once and wait4
+    // answers ECHILD, i.e. `.unknown`. Each entry point calls
+    // `ensureChildReaping` itself, so the exit status survives; the process
+    // wide once-only guard is reset before each call to make that visible.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    const posix = std.posix;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var saved: posix.Sigaction = undefined;
+    posix.sigaction(posix.SIG.CHLD, null, &saved);
+    const guard_before = reaping_guard.load(.acquire);
+    defer {
+        posix.sigaction(posix.SIG.CHLD, &saved, null);
+        reaping_guard.store(guard_before, .release);
+    }
+    const ign: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+
+    reaping_guard.store(false, .release);
+    posix.sigaction(posix.SIG.CHLD, &ign, null);
+    var o1 = try run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "exit 3" } }, "");
+    defer o1.deinit(testing.allocator);
+    try testing.expect(o1.term == .exited and o1.term.exited == 3);
+
+    reaping_guard.store(false, .release);
+    posix.sigaction(posix.SIG.CHLD, &ign, null);
+    var o2 = try runTimeout(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "exit 4" } }, "", 30 * std.time.ns_per_s);
+    defer o2.deinit(testing.allocator);
+    try testing.expect(o2.term == .exited and o2.term.exited == 4);
+
+    reaping_guard.store(false, .release);
+    posix.sigaction(posix.SIG.CHLD, &ign, null);
+    const h = try spawnStreaming(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "exit 5" } }, .{});
+    const t = h.wait();
+    try testing.expect(t == .exited and t.exited == 5);
+
+    // Once the guard is set, a later call leaves a disposition alone.
+    posix.sigaction(posix.SIG.CHLD, &ign, null);
+    ensureChildReaping();
+    var now: posix.Sigaction = undefined;
+    posix.sigaction(posix.SIG.CHLD, null, &now);
+    try testing.expect(now.handler.handler == posix.SIG.IGN);
+}
+
+test "whole mutation 2026-12-15: waitTolerant goes on after EINTR (wait4 on a running child)" {
+    // wait4(2): a handler installed without SA_RESTART interrupts the wait
+    // with EINTR; the status of the child is still to be collected.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    ensureChildReaping();
+    var child = try std.process.spawn(io, .{ .argv = &.{ "sh", "-c", "sleep 0.6; exit 7" }, .stdin = .close, .stdout = .ignore, .stderr = .ignore });
+    const kick = try WholeKick.begin();
+    const term = waitTolerant(io, &child);
+    WholeKick.end(kick);
+    try testing.expect(term == .exited and term.exited == 7);
+}
+
+test "whole mutation 2026-12-15: run's BrokenPipe path reaps the child and forgets its pidfd" {
+    // `run` returns error.BrokenPipe for a child that exits without reading
+    // its stdin; nothing of that child may be left behind in the pidfd table.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const body = try testing.allocator.alloc(u8, 2 << 20);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    const before = pidfds.count();
+    try testing.expectError(error.BrokenPipe, run(testing.allocator, io, .{ .argv = &.{"true"}, .stdin = .pipe }, body));
+    try testing.expectEqual(before, pidfds.count());
+}
+
+/// A child of `sh -c script` that is signalled `kind` after it had time to
+/// start; spawned by the Linux spawner (pidfd in the table) or by std (no
+/// entry, so the by-pid fallback is what delivers). Returns how it ended.
+fn wholeDeliverOne(io: std.Io, via_table: bool, group: bool, kind: SigKind, raw: u8, script: []const u8) !Term {
+    ensureChildReaping();
+    var child = if (via_table)
+        try spawnChild(testing.allocator, io, .{ .argv = &.{ "sh", "-c", script }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .new_process_group = group })
+    else
+        try std.process.spawn(io, .{ .argv = &.{ "sh", "-c", script }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = if (group) 0 else null });
+    sleepNs(400 * std.time.ns_per_ms); // the shell has installed its trap
+    if (group) deliverGroup(&child, kind, raw, true) else deliver(&child, kind, raw);
+    const gone = waitExitWithin(&child, 5 * std.time.ns_per_s, null);
+    if (!gone) _ = std.posix.system.kill(child.id.?, .KILL);
+    const t = waitTolerant(io, &child);
+    if (!gone) return error.TestUnexpectedResult;
+    return t;
+}
+
+test "whole mutation 2026-12-15: deliver and deliverGroup send the signal asked for, through the pidfd and by pid" {
+    // kill(2): SIGTERM and SIGKILL end a plain sleeper with exactly that
+    // signal; a `.raw` number reaches the child as that number (SIGUSR1 is
+    // trapped here and turned into exit status 42; SIGUSR1 + 1 would be
+    // SIGSEGV).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const usr1: u8 = @intCast(@backingInt(std.posix.SIG.USR1));
+    for ([_]bool{ true, false }) |via_table| {
+        for ([_]bool{ false, true }) |group| {
+            const t1 = try wholeDeliverOne(io, via_table, group, .term, 0, "exec sleep 30");
+            try testing.expect(t1 == .signal and t1.signal == .TERM);
+            const t2 = try wholeDeliverOne(io, via_table, group, .kill, 0, "exec sleep 30");
+            try testing.expect(t2 == .signal and t2.signal == .KILL);
+            const t3 = try wholeDeliverOne(io, via_table, group, .raw, usr1, "trap 'exit 42' USR1; while :; do sleep 0.05; done");
+            try testing.expect(t3 == .exited and t3.exited == 42);
+        }
+    }
+}
+
+test "whole mutation 2026-12-15: a deadline or a cancel without a grace ends a child that ignores SIGTERM with SIGKILL" {
+    // runTimeout's doc: the child is SIGKILL'd at the deadline.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_]bool{ false, true }) |group| {
+        var o = try runTimeout(testing.allocator, io, .{ .argv = &.{ "sh", "-c", term_ignoring_sh }, .new_process_group = group }, "", 500 * std.time.ns_per_ms);
+        defer o.deinit(testing.allocator);
+        try testing.expect(o.timed_out and !o.canceled and !o.grace_expired);
+        try testing.expect(o.term == .signal and o.term.signal == .KILL);
+
+        var cancel: Cancel = .{};
+        const t = try std.Thread.spawn(.{}, requestAfter, .{ &cancel, io, 500 });
+        defer t.join();
+        var c = try run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", term_ignoring_sh }, .cancel = &cancel, .new_process_group = group }, "");
+        defer c.deinit(testing.allocator);
+        try testing.expect(c.canceled and !c.timed_out);
+        try testing.expect(c.term == .signal and c.term.signal == .KILL);
+    }
+}
+
+test "whole mutation 2026-12-15: a pidfd in the table names the process, so a pid it was not made for is not signalled" {
+    // `deliver` goes through the table's pidfd whenever there is one: here the
+    // entry of a live child holds the pidfd of a process that is gone, which is
+    // what the table looks like after a pid was recycled. Answer: ESRCH, and
+    // the live process (which owns the number now) is left alone.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    ensureChildReaping();
+
+    var gone = try std.process.spawn(io, .{ .argv = &.{"true"}, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const rc = linux.pidfd_open(gone.id.?, 0);
+    if (linux.errno(rc) != .SUCCESS) {
+        _ = waitTolerant(io, &gone);
+        return error.SkipZigTest;
+    }
+    const dead_pidfd: std.posix.fd_t = @intCast(rc);
+    _ = waitTolerant(io, &gone); // reaped: the pidfd now names nothing
+
+    var live = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const pid = live.id.?;
+    pidfds.add(pid, dead_pidfd);
+    deliver(&live, .kill, 0);
+    sleepNs(300 * std.time.ns_per_ms);
+    const still = procReallyRunning(pid);
+    pidfds.remove(pid);
+    deliver(&live, .kill, 0);
+    _ = waitTolerant(io, &live);
+    try testing.expect(still);
+}
+
+test "whole mutation 2026-12-15: stillOurChild answers at once for a running child and leaves a zombie's status alone" {
+    // waitid(2) with WNOHANG | WNOWAIT | WEXITED: no blocking on a running
+    // child, and no reaping of an exited one (its status is still to be read).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    ensureChildReaping();
+
+    var running = try std.process.spawn(io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const t0 = monoNowNs();
+    const ours = stillOurChild(running.id.?);
+    const took = monoNowNs() - t0;
+    deliver(&running, .kill, 0);
+    _ = waitTolerant(io, &running);
+    try testing.expect(ours);
+    try testing.expect(took < 2 * std.time.ns_per_s);
+
+    var quick = try std.process.spawn(io, .{ .argv = &.{ "sh", "-c", "exit 9" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+    const pid = quick.id.?;
+    var spins: usize = 0;
+    while (!childExited(pid) and spins < 500) : (spins += 1) sleepNs(10 * std.time.ns_per_ms);
+    try testing.expect(stillOurChild(pid)); // a zombie is still ours
+    const term = waitTolerant(io, &quick);
+    try testing.expect(term == .exited and term.exited == 9);
+}
+
+fn wholeHaveSetsid() bool {
+    return std.os.linux.errno(std.os.linux.access("/usr/bin/setsid", std.posix.X_OK)) == .SUCCESS;
+}
+
+test "whole mutation 2026-12-15: the group forms are no-ops without new_process_group, even for a child that made itself a group leader" {
+    // The doc of `deliverGroup`: a caller must never signal a group it did not
+    // ask for. The child here runs `setsid`, so `kill(-pid)` WOULD reach it.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    if (!wholeHaveSetsid()) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const h = try spawnStreaming(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "exec setsid sleep 30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }, .{});
+    const pid = h.ctx.child.id.?;
+    sleepNs(500 * std.time.ns_per_ms); // setsid has run and exec'd sleep
+    try testing.expect(!h.grouped());
+    h.cancelGroup();
+    h.killGroup();
+    h.signalGroup(9);
+    try testing.expect(!h.terminateGroup(50 * std.time.ns_per_ms));
+    sleepNs(300 * std.time.ns_per_ms);
+    const alive = procReallyRunning(pid);
+    h.kill();
+    const t = h.wait();
+    try testing.expect(alive);
+    try testing.expect(t == .signal and t.signal == .KILL);
+}
+
+fn wholeNoop(cx: ?*anyopaque, chunk: []const u8) void {
+    _ = cx;
+    _ = chunk;
+}
+
+test "whole mutation 2026-12-15: Handle.cancel, kill and their group forms send TERM / KILL and release a reader parked on backpressure" {
+    // stream_permits = 1 and a consumer that never acks: the second chunk
+    // parks the stdout reader on the semaphore. Ending the child
+    // must also let the reader go (otherwise `wait` never returns).
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    const Case = struct { group: bool, how: enum { cancel, kill }, sig: std.posix.SIG };
+    const cases = [_]Case{
+        .{ .group = false, .how = .cancel, .sig = .TERM },
+        .{ .group = false, .how = .kill, .sig = .KILL },
+        .{ .group = true, .how = .cancel, .sig = .TERM },
+        .{ .group = true, .how = .kill, .sig = .KILL },
+    };
+    for (cases) |c| {
+        const h = try spawnStreaming(testing.allocator, io, .{
+            .argv = &.{ "sh", "-c", "echo a; sleep 0.2; echo b; exec sleep 30" },
+            .stdin = .ignore,
+            .stream_permits = 1,
+            .new_process_group = c.group,
+        }, .{ .on_stdout = wholeNoop });
+        sleepNs(300 * std.time.ns_per_ms);
+        switch (c.how) {
+            .cancel => if (c.group) h.cancelGroup() else h.cancel(),
+            .kill => if (c.group) h.killGroup() else h.kill(),
+        }
+        const t = h.wait();
+        try testing.expect(t == .signal and t.signal == c.sig);
+    }
+}
+
+test "whole mutation 2026-12-15: Handle.signal and signalGroup deliver the number given" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const usr1: u8 = @intCast(@backingInt(std.posix.SIG.USR1));
+    for ([_]bool{ false, true }) |group| {
+        const h = try spawnStreaming(testing.allocator, io, .{
+            .argv = &.{ "sh", "-c", "trap 'exit 42' USR1; while :; do sleep 0.05; done" },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .new_process_group = group,
+        }, .{});
+        sleepNs(400 * std.time.ns_per_ms);
+        if (group) h.signalGroup(usr1) else h.signal(usr1);
+        const t = h.wait();
+        try testing.expect(t == .exited and t.exited == 42);
+    }
+}
+
+fn wholeEnvPairs(gpa: std.mem.Allocator, bytes: []const u8) !std.StringHashMap([]const u8) {
+    var m = std.StringHashMap([]const u8).init(gpa);
+    errdefer m.deinit();
+    var it = std.mem.splitScalar(u8, bytes, 0);
+    while (it.next()) |entry| {
+        const eq = std.mem.findScalar(u8, entry, '=') orelse continue;
+        if (eq == 0) continue;
+        if (std.mem.eql(u8, entry[0..eq], "ZIG_PROGRESS")) continue; // std drops it as well
+        try m.put(entry[0..eq], entry[eq + 1 ..]);
+    }
+    return m;
+}
+
+test "whole mutation 2026-12-15: env_mode merge hands the child every variable of the parent, values complete" {
+    // /proc/self/environ(5) is the parent's environment as it was exec'd; a
+    // `merge` child with nothing to overlay must see the same names and values.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var mine = try std.Io.Dir.cwd().openFile(io, "/proc/self/environ", .{});
+    defer mine.close(io);
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(gpa);
+    var rbuf: [4096]u8 = undefined;
+    while (true) {
+        const n = mine.readStreaming(io, &.{rbuf[0..]}) catch break;
+        if (n == 0) break;
+        try data.appendSlice(gpa, rbuf[0..n]);
+    }
+    var want = try wholeEnvPairs(gpa, data.items);
+    defer want.deinit();
+
+    var out = try run(gpa, io, .{ .argv = &.{ "cat", "/proc/self/environ" }, .env_mode = .merge }, "");
+    defer out.deinit(gpa);
+    var got = try wholeEnvPairs(gpa, out.stdout);
+    defer got.deinit();
+
+    try testing.expect(want.count() > 0);
+    var it = want.iterator();
+    while (it.next()) |e| {
+        const v = got.get(e.key_ptr.*) orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings(e.value_ptr.*, v);
+    }
+}
+
+/// Which of the descriptors 3..40 the child still has (a text of numbers).
+fn wholeChildFds(io: std.Io, spec_in: Spec, buf: []u8) ![]const u8 {
+    var spec = spec_in;
+    spec.argv = &.{ "sh", "-c", "i=3; while [ $i -le 40 ]; do [ -e /proc/$$/fd/$i ] && printf '%s ' $i; i=$((i+1)); done; echo" };
+    var out = try run(testing.allocator, io, spec, "");
+    defer out.deinit(testing.allocator);
+    const n = @min(out.stdout.len, buf.len);
+    @memcpy(buf[0..n], out.stdout[0..n]);
+    return buf[0..n];
+}
+
+fn wholeOpenFds() usize {
+    var n: usize = 0;
+    var fd: std.posix.fd_t = 3;
+    while (fd < 512) : (fd += 1) {
+        if (!mutFdClosed(fd)) n += 1;
+    }
+    return n;
+}
+
+test "whole mutation 2026-12-15: no descriptor of the spawner reaches the child, none stays open in the parent" {
+    // `.ignore` opens /dev/null and `.pipe` makes pipes: all CLOEXEC, so a
+    // child sees exactly the descriptors an `.inherit` child sees; and the
+    // parent closes what it opened for a child (a run leaves the count alone).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!vfork_spawn.supported) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var b0: [256]u8 = undefined;
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    var b3: [256]u8 = undefined;
+    const base = try wholeChildFds(io, .{ .argv = &.{}, .stdin = .inherit, .stderr = .inherit }, &b0);
+    const ign = try wholeChildFds(io, .{ .argv = &.{}, .stdin = .ignore, .stderr = .ignore }, &b1);
+    const pipes = try wholeChildFds(io, .{ .argv = &.{}, .stdin = .pipe, .stderr = .pipe }, &b2);
+    const merged = try wholeChildFds(io, .{ .argv = &.{}, .stdin = .ignore, .stderr = .stdout }, &b3);
+    try testing.expectEqualStrings(base, ign);
+    try testing.expectEqualStrings(base, pipes);
+    try testing.expectEqualStrings(base, merged);
+
+    const before = wholeOpenFds();
+    for (0..12) |_| {
+        var o = try run(testing.allocator, io, .{ .argv = &.{"true"}, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }, "");
+        o.deinit(testing.allocator);
+        var o2 = try run(testing.allocator, io, .{ .argv = &.{"true"}, .stdin = .ignore, .stderr = .ignore }, "");
+        o2.deinit(testing.allocator);
+    }
+    try testing.expectEqual(before, wholeOpenFds());
+}
+
+test "whole mutation 2026-12-15: .ignore on one stream alone connects exactly that stream to /dev/null" {
+    // /dev/null as the target of the child's own descriptor, read through /proc.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var a = try run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "readlink /proc/$$/fd/0" }, .stdin = .ignore }, "");
+    defer a.deinit(testing.allocator);
+    try testing.expectEqualStrings("/dev/null\n", a.stdout);
+    var b = try run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "t=$(readlink /proc/$$/fd/1); echo \"$t\" >&2" }, .stdout = .ignore }, "");
+    defer b.deinit(testing.allocator);
+    try testing.expectEqualStrings("/dev/null\n", b.stderr);
+    var c = try run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "readlink /proc/$$/fd/2" }, .stderr = .ignore }, "");
+    defer c.deinit(testing.allocator);
+    try testing.expectEqualStrings("/dev/null\n", c.stdout);
+}
+
+test "whole mutation 2026-12-15: a file that is executable but no program is InvalidExe (execve ENOEXEC), a directory is not a program" {
+    // execve(2): ENOEXEC "An executable is not in a recognized format".
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const f = try tmp.dir.createFile(io, "garbage", .{});
+        defer f.close(io);
+        var wbuf: [64]u8 = undefined;
+        var fw = f.writer(io, &wbuf);
+        try fw.interface.writeAll("\x01\x02\x03 not a program\n");
+        try fw.interface.flush();
+        try testing.expectEqual(@as(usize, 0), std.os.linux.fchmod(f.handle, 0o755));
+    }
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &path_buf);
+    var full_buf: [std.Io.Dir.max_path_bytes + 16]u8 = undefined;
+    const full = try std.mem.print(&full_buf, "{s}/garbage", .{path_buf[0..n]});
+    try testing.expectError(error.InvalidExe, run(testing.allocator, io, .{ .argv = &.{full} }, ""));
+    // A directory: execve(2) EACCES (not IsDir, which is for scripts whose interpreter is one).
+    try testing.expectError(error.AccessDenied, run(testing.allocator, io, .{ .argv = &.{path_buf[0..n]} }, ""));
+}
+
+const WholeCount = struct {
+    n: std.atomic.Value(u32) = .init(0),
+    fn onErr(cx: ?*anyopaque, chunk: []const u8) void {
+        _ = chunk;
+        const self: *WholeCount = @ptrCast(@alignCast(cx.?));
+        sleepNs(300 * std.time.ns_per_ms);
+        _ = self.n.fetchAdd(1, .monotonic);
+    }
+};
+
+test "whole mutation 2026-12-15: wait joins the stderr reader, so every stderr callback has run when it returns" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var cnt: WholeCount = .{};
+    const h = try spawnStreaming(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "echo e >&2" }, .stdin = .ignore, .stdout = .ignore }, .{ .ctx = &cnt, .on_stderr = WholeCount.onErr });
+    const t = h.wait();
+    try testing.expect(t == .exited and t.exited == 0);
+    try testing.expectEqual(@as(u32, 1), cnt.n.load(.monotonic));
+}
+
+test "whole mutation 2026-12-15: terminate / terminateGroup report whether the grace sufficed and free a parked reader" {
+    // terminate: SIGTERM, then SIGKILL after the grace; `true` iff it exited in time.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    // Honours TERM: true, within the grace; the exit is by TERM.
+    {
+        const h = try spawnStreaming(testing.allocator, io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore }, .{});
+        sleepNs(100 * std.time.ns_per_ms);
+        const t0 = monoNowNs();
+        try testing.expect(h.terminate(10 * std.time.ns_per_s));
+        try testing.expect(monoNowNs() - t0 < 5 * std.time.ns_per_s);
+        const t = h.wait();
+        try testing.expect(t == .signal and t.signal == .TERM);
+    }
+    // Ignores TERM: false after the grace, then KILL.
+    for ([_]bool{ false, true }) |group| {
+        const h = try spawnStreaming(testing.allocator, io, .{
+            .argv = &.{ "sh", "-c", term_ignoring_sh },
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+            .new_process_group = group,
+        }, .{});
+        sleepNs(300 * std.time.ns_per_ms);
+        const t0 = monoNowNs();
+        const ok = if (group) h.terminateGroup(300 * std.time.ns_per_ms) else h.terminate(300 * std.time.ns_per_ms);
+        const took = monoNowNs() - t0;
+        try testing.expect(!ok);
+        try testing.expect(took >= 250 * std.time.ns_per_ms);
+        const t = h.wait();
+        try testing.expect(t == .signal and t.signal == .KILL);
+    }
+    // A reader parked on backpressure is released by terminate.
+    {
+        const h = try spawnStreaming(testing.allocator, io, .{
+            .argv = &.{ "sh", "-c", "echo a; sleep 0.2; echo b; exec sleep 30" },
+            .stdin = .ignore,
+            .stream_permits = 1,
+        }, .{ .on_stdout = wholeNoop });
+        sleepNs(500 * std.time.ns_per_ms);
+        try testing.expect(h.terminate(10 * std.time.ns_per_s));
+        const t = h.wait();
+        try testing.expect(t == .signal and t.signal == .TERM);
+    }
+}
+
+fn wholeSoftLimit(text: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, name)) continue;
+        var toks: [8][]const u8 = undefined;
+        var n: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, line, ' ');
+        while (it.next()) |t| {
+            if (n == toks.len) break;
+            toks[n] = t;
+            n += 1;
+        }
+        if (n < 3) return null;
+        return toks[n - 3]; // "Max file size  <soft>  <hard>  bytes"
+    }
+    return null;
+}
+
+test "whole mutation 2026-12-15: rlimit sets each of the four limits, byte caps rounded up to the ulimit unit" {
+    // proc(5) /proc/<pid>/limits shows the soft limits the exec'd program runs under.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var out = try run(testing.allocator, io, .{
+        .argv = &.{ "cat", "/proc/self/limits" },
+        .rlimit = .{ .cpu_seconds = 7, .file_size_bytes = 1000, .address_space_bytes = (1 << 30) + 1, .open_files = 100 },
+    }, "");
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.term == .exited and out.term.exited == 0);
+    try testing.expectEqualStrings("7", wholeSoftLimit(out.stdout, "Max cpu time").?);
+    try testing.expectEqualStrings("1024", wholeSoftLimit(out.stdout, "Max file size").?); // 1000 B -> 2 blocks of 512
+    try testing.expectEqualStrings("1073742848", wholeSoftLimit(out.stdout, "Max address space").?); // (2^30+1) B -> 1048577 kB
+    try testing.expectEqualStrings("100", wholeSoftLimit(out.stdout, "Max open files").?);
+}
+
+test "whole mutation 2026-12-15: execve path errors reach the caller under their own names (ENAMETOOLONG, ENOTDIR)" {
+    // execve(2): ENAMETOOLONG "pathname is too long" (a component over NAME_MAX
+    // is enough); ENOTDIR "A component of the path prefix ... is not a directory".
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var long: [320]u8 = undefined;
+    @memset(&long, 'a');
+    var buf: [400]u8 = undefined;
+    const too_long = try std.mem.print(&buf, "/tmp/{s}", .{long[0..300]});
+    try testing.expectError(error.NameTooLong, run(testing.allocator, io, .{ .argv = &.{too_long} }, ""));
+    try testing.expectError(error.NotDir, run(testing.allocator, io, .{ .argv = &.{"/etc/passwd/x"} }, ""));
+}
