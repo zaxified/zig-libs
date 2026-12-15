@@ -861,6 +861,10 @@ fn spawnChild(gpa: std.mem.Allocator, io: std.Io, spec: Spec) !std.process.Child
     const effective_argv: []const []const u8 = blk: {
         const r = spec.rlimit orelse break :blk spec.argv;
         if (builtin.os.tag == .windows) return error.OperationUnsupported;
+        // No program: the same answer as without `rlimit`. The wrapper would
+        // run `sh -c '<ulimit ...>; exec "$@"' sh` with nothing to exec, and
+        // `exec` without an operand ends the shell with status 0.
+        if (spec.argv.len == 0) return error.FileNotFound;
         rlimit_wrap = try buildRlimitWrap(gpa, io, spec.argv, r, path_override);
         break :blk rlimit_wrap.?.argv;
     };
@@ -5662,4 +5666,10 @@ test "whole mutation 2026-12-15: execve path errors reach the caller under their
     const too_long = try std.mem.print(&buf, "/tmp/{s}", .{long[0..300]});
     try testing.expectError(error.NameTooLong, run(testing.allocator, io, .{ .argv = &.{too_long} }, ""));
     try testing.expectError(error.NotDir, run(testing.allocator, io, .{ .argv = &.{"/etc/passwd/x"} }, ""));
+}
+
+test "an empty argv is FileNotFound with and without rlimit (the shell wrapper would exit 0)" {
+    const io = testing.io;
+    try testing.expectError(error.FileNotFound, run(testing.allocator, io, .{ .argv = &.{} }, ""));
+    try testing.expectError(error.FileNotFound, run(testing.allocator, io, .{ .argv = &.{}, .rlimit = .{ .open_files = 64 } }, ""));
 }
