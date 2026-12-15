@@ -6,7 +6,7 @@
 
 **Scope:** core — OWASP CSV Injection guidance; defusedcsv / go-safe-csv-writer as peers (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-10-04 (27/27) · src ?
+**Audit:** review 2026-07-19 · mutation 2026-12-15 (111/114, 3 eq) · src fd6a15e43a9b0db7
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CSV injection guard (keyword review, 2026-10-07)
 
@@ -78,6 +78,19 @@ boundaries are in *What is deliberately not done*.
   guarded field that needs quoting.
 - **Mutation:** mutant schemata over the guard logic (every lead, the empty check, the signed-number decision and each
   accepted tail byte class, the separator plumbing, the prefix) — the card's score covers it.
+- **Whole-module mutation run (2026-12-15):** 114 mutants over every production function of `src/root.zig`
+  (`needsGuard`, `needsGuardSep`, `isSignedNumber`, `writeSafe`, `writeSafeSep`, `writeField`, `writeRecord`,
+  `writeGuarded`, `guard`, `guardSep`): each guarded lead byte dropped on its own, the signed-number decision (sign,
+  first byte, each accepted tail class, the tail range, the length check), the separator plumbing of every entry point,
+  the apostrophe and the copy, the quoting decision and the escape loop of `writeGuarded`, the comment-byte rule and
+  the terminator of `writeRecord`. 111 killed, 3 equivalent: the tail loop starting at byte 2 (the byte after the sign
+  already passed the same test), the `c.quote != 0` conjunct of the comment rule (with quote 0 nothing is quoted
+  whatever the style), `(guarded or field.len != 0)` forced true (an empty unguarded field has lead 0, which `c.comment
+  != 0` already excludes). New tests, expected values from RFC 4180 (s.2.6 quoting of a field with the delimiter / CR / LF,
+  s.2.7 doubled quote) with the guard first as this SPEC defines it, and from the tail rule above: `writeField` of guarded
+  fields under several dialects (it had no direct test), a NUL byte inside a guarded quoted field, a first field led by NUL with no
+  comment byte, and tail bytes `-`, `+`, a trailing letter or `=`. Without a mutant: `meta`, `guard_char` and `default_decimal_sep` (declarations),
+  the local `one` and `start` of `writeGuarded`. No finding against the OWASP set.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - No fuzz harness: the card's Hardening line states the exemption.
 

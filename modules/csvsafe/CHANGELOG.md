@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-15** — Tests: whole-module mutation run (114 mutants, 111 killed, 3 eq); direct `writeField` tests and tail-byte cases added; no source change.
 - **2026-11-16** — `writeField` / `writeRecord` (+ `WriteOptions`): guard and `csvstream` quoting in one call, guard first,
   byte for byte `csvstream.writeRecord` of the guarded fields (a 20,000-record differential test over random dialects).
   New dependency: `csvstream`.

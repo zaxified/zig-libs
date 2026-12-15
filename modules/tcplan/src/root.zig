@@ -83,6 +83,7 @@ pub const Error = compile_mod.Error;
 // ── tests ───────────────────────────────────────────────────────────────────
 
 const tc = @import("tc");
+const builtin = @import("builtin");
 const testing = std.testing;
 
 // A small-but-non-trivial golden topology: 2 CPUs/queues × 2 sites × an
@@ -319,6 +320,96 @@ test "oracle: dual-stack circuit with HTB knobs is byte-identical to iproute2's 
     }
     try testing.expectEqual(p.ops.len, n);
     try testing.expectEqual(@as(usize, 7), n);
+}
+
+test "buildRequest passes `create` through to the tc builders (replace vs add)" {
+    // iproute2: `tc ... add` sends NLM_F_CREATE|NLM_F_EXCL, `tc ... replace` NLM_F_CREATE|NLM_F_REPLACE
+    // (linux/netlink.h: REPLACE 0x100, EXCL 0x200, CREATE 0x400); nlmsghdr.flags is bytes 6..8, native order.
+    const gpa = testing.allocator;
+    var p = try compile(gpa, goldenTopology(), 7);
+    defer p.deinit(gpa);
+    const nlm_replace: u16 = 0x100;
+    const nlm_excl: u16 = 0x200;
+    const nlm_create: u16 = 0x400;
+    const ps = tc.Psched.fallback;
+    // One op of each kind: the mq root, an HTB class, a steering filter.
+    for ([_]usize{ 0, 3, 13 }) |n| {
+        const rep = try p.ops[n].buildRequest(gpa, 1, .replace, ps);
+        defer gpa.free(rep);
+        const fr = std.mem.readInt(u16, rep[6..8], builtin.cpu.arch.endian());
+        try testing.expect(fr & nlm_create != 0 and fr & nlm_replace != 0 and fr & nlm_excl == 0);
+        const add = try p.ops[n].buildRequest(gpa, 1, .add, ps);
+        defer gpa.free(add);
+        const fa = std.mem.readInt(u16, add[6..8], builtin.cpu.arch.endian());
+        try testing.expect(fa & nlm_create != 0 and fa & nlm_excl != 0 and fa & nlm_replace == 0);
+    }
+}
+
+/// `Match` as `(family, dir, address bits left-aligned in a u128, prefix length)`, for the reference below.
+fn refKey(m: Match) struct { fam: u8, dir: Dir, bits: u128, len: u8 } {
+    return switch (m) {
+        .ipv4 => |v| .{ .fam = 4, .dir = v.dir, .bits = @as(u128, std.mem.readInt(u32, &v.addr, .big)) << 96, .len = v.prefix_len },
+        .ipv6 => |v| .{ .fam = 6, .dir = v.dir, .bits = std.mem.readInt(u128, &v.addr, .big), .len = v.prefix_len },
+    };
+}
+
+/// Two classifiers can match one packet iff same family, same direction and the first
+/// `min(len)` address bits are equal (SPEC, OverlappingMatch). Written from that definition.
+fn refOverlap(a: Match, b: Match) bool {
+    const x = refKey(a);
+    const y = refKey(b);
+    if (x.fam != y.fam or x.dir != y.dir) return false;
+    const bits: u8 = @min(x.len, y.len);
+    if (bits == 0) return true;
+    return (x.bits ^ y.bits) >> @intCast(128 - @as(u16, bits)) == 0;
+}
+
+test "OverlappingMatch agrees with an all-pairs comparison over random classifier sets" {
+    // The compiler checks overlap by sorting and looking at neighbours only; the reference is
+    // the quadratic definition. Addresses and lengths are drawn so that both outcomes are common.
+    const gpa = testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7c91_a4d3);
+    const r = prng.random();
+    const pool = [_]u8{ 0, 1, 2, 128, 255 };
+    const names = [_][]const u8{ "n0", "n1", "n2", "n3", "n4", "n5" };
+    var overlapping: usize = 0;
+    var disjoint: usize = 0;
+    for (0..20_000) |_| {
+        const n = r.intRangeAtMost(usize, 2, 6);
+        var ms: [6]Match = undefined;
+        var leaves: [6]Node = undefined;
+        for (0..n) |i| {
+            const dir: Dir = if (r.boolean()) .src else .dst;
+            if (r.boolean()) {
+                var addr: [4]u8 = undefined;
+                for (&addr) |*b| b.* = pool[r.uintLessThan(usize, pool.len)];
+                ms[i] = .{ .ipv4 = .{ .addr = addr, .prefix_len = r.uintAtMost(u6, 32), .dir = dir } };
+            } else {
+                var addr: [16]u8 = @splat(0);
+                for (addr[0..3]) |*b| b.* = pool[r.uintLessThan(usize, pool.len)];
+                addr[15] = pool[r.uintLessThan(usize, pool.len)];
+                ms[i] = .{ .ipv6 = .{ .addr = addr, .prefix_len = r.uintAtMost(u8, 128), .dir = dir } };
+            }
+            leaves[i] = .{ .name = names[i], .rate_bps = mbit(1), .match = ms[i..][0..1] };
+        }
+        var expect_overlap = false;
+        for (0..n) |i| for (i + 1..n) |j| {
+            if (refOverlap(ms[i], ms[j])) expect_overlap = true;
+        };
+        const site = [_]Node{.{ .name = "site", .rate_bps = mbit(100), .cpu = 0, .children = leaves[0..n] }};
+        if (compile(gpa, .{ .queue_count = 1, .roots = &site }, 1)) |built| {
+            var pl = built;
+            pl.deinit(gpa);
+            try testing.expect(!expect_overlap);
+            disjoint += 1;
+        } else |err| {
+            try testing.expectEqual(error.OverlappingMatch, err);
+            try testing.expect(expect_overlap);
+            overlapping += 1;
+        }
+    }
+    // Not vacuous: both outcomes are reached many times.
+    try testing.expect(overlapping > 2000 and disjoint > 2000);
 }
 
 test {

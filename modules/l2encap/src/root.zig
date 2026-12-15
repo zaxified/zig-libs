@@ -402,6 +402,21 @@ test "encode: exactly max_frame_len is accepted, one byte more is FrameTooLarge"
     try testing.expectError(error.FrameTooLarge, encodeAlloc(testing.allocator, fields, over));
 }
 
+test "encode: the frame ceiling is checked by encode itself, not only by encodeAlloc" {
+    // SPEC, Frame ceiling: `encode` returns FrameTooLarge when encodedLen(payload) exceeds
+    // max_frame_len. The buffer is large enough, so BufferTooSmall cannot be the answer.
+    const fields: Fields = .{ .isid = 5, .ttl = 10, .bum = false, .ingress_pe = 1 };
+    const out = try testing.allocator.alloc(u8, max_frame_len + 16);
+    defer testing.allocator.free(out);
+    const data = try testing.allocator.alloc(u8, max_frame_len - header_len + 1);
+    defer testing.allocator.free(data);
+    @memset(data, 0);
+    try testing.expectError(error.FrameTooLarge, encode(fields, data, out));
+    // One byte less is exactly the ceiling and is written whole.
+    const wire = try encode(fields, data[0 .. data.len - 1], out);
+    try testing.expectEqual(@as(usize, max_frame_len), wire.len);
+}
+
 test "decode: exactly max_frame_len is accepted, one byte more is FrameTooLarge" {
     const buf = try testing.allocator.alloc(u8, max_frame_len + 1);
     defer testing.allocator.free(buf);

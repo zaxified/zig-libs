@@ -179,3 +179,54 @@ test "firstOrderingViolation: an mq child is available only after the mq root it
     defer plan.deinit(gpa);
     try testing.expectEqual(@as(?usize, 1), try plan.firstOrderingViolation(gpa));
 }
+
+fn forgedFilter() Operation {
+    return .{ .filter = .{
+        .target = .{ .ifindex = 1, .parent = tc.Handle.init(1, 0), .prio = 1, .eth_type = tc.ETH_P.IP },
+        .spec = .{ .flower = .{ .eth_type = tc.ETH_P.IP } },
+    } };
+}
+
+fn forgedClass(h: tc.Handle) Operation {
+    return .{ .class = .{
+        .target = .{ .ifindex = 1, .handle = h, .parent = tc.Handle.init(1, 0) },
+        .spec = .{ .htb = .{ .rate = 1000 } },
+    } };
+}
+
+test "findHandleCollision looks past filter ops, which install no handle" {
+    const gpa = testing.allocator;
+    const dup = tc.Handle.init(1, 0x10);
+    // A filter between the two equal handles: the scan must continue after it.
+    {
+        const ops = try gpa.alloc(Operation, 3);
+        ops[0] = forgedClass(dup);
+        ops[1] = forgedFilter();
+        ops[2] = forgedClass(dup);
+        var plan: Plan = .{ .ops = ops };
+        defer plan.deinit(gpa);
+        const hit = plan.findHandleCollision() orelse return error.TestExpectedCollision;
+        try testing.expectEqual(dup.raw, hit.raw);
+    }
+    // A filter first: the outer scan must not stop at it.
+    {
+        const ops = try gpa.alloc(Operation, 3);
+        ops[0] = forgedFilter();
+        ops[1] = forgedClass(dup);
+        ops[2] = forgedClass(dup);
+        var plan: Plan = .{ .ops = ops };
+        defer plan.deinit(gpa);
+        const hit = plan.findHandleCollision() orelse return error.TestExpectedCollision;
+        try testing.expectEqual(dup.raw, hit.raw);
+    }
+    // Two different handles around a filter are not a collision.
+    {
+        const ops = try gpa.alloc(Operation, 3);
+        ops[0] = forgedClass(dup);
+        ops[1] = forgedFilter();
+        ops[2] = forgedClass(tc.Handle.init(1, 0x11));
+        var plan: Plan = .{ .ops = ops };
+        defer plan.deinit(gpa);
+        try testing.expectEqual(@as(?tc.Handle, null), plan.findHandleCollision());
+    }
+}

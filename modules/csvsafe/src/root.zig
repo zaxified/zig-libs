@@ -497,3 +497,57 @@ test "writeRecord: a guarded field that needs quoting is guarded inside the quot
     try writeField(&out.writer, "-1,5", .{ .csv = .{ .delimiter = ';' }, .decimal_sep = ',' });
     try testing.expectEqualStrings("-1,5", out.written());
 }
+
+// ── Whole-module mutation run additions (2026-12-15) ───────────────────────
+
+/// `writeField` of `value` under `opts`, as the bytes it wrote.
+fn expectField(value: []const u8, opts: WriteOptions, expected: []const u8) !void {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeField(&out.writer, value, opts);
+    try testing.expectEqualStrings(expected, out.written());
+}
+
+test "writeField: guard first, then RFC 4180 quoting of the guarded text" {
+    // No quoting needed: the apostrophe only.
+    try expectField("=1+1", .{}, "'=1+1");
+    // RFC 4180 s.2.6: a field with the delimiter is quoted; the guard lands inside the quotes.
+    try expectField("=a,b", .{}, "\"'=a,b\"");
+    // RFC 4180 s.2.7: an embedded quote is doubled.
+    try expectField("=x\"y", .{}, "\"'=x\"\"y\"");
+    // A CR or LF in a guarded field forces quotes too.
+    try expectField("@a\nb", .{}, "\"'@a\nb\"");
+    try expectField("@a\rb", .{}, "\"'@a\rb\"");
+    // The dialect is the caller's: ';' is the delimiter, ',' is plain text.
+    try expectField("@x;y", .{ .csv = .{ .delimiter = ';' } }, "\"'@x;y\"");
+    try expectField("@x,y", .{ .csv = .{ .delimiter = ';' } }, "'@x,y");
+    // quote_style .always and .never apply to the guarded field as to any other.
+    try expectField("+SUM(1)", .{ .csv = .{ .quote_style = .always } }, "\"'+SUM(1)\"");
+    try expectField("=a,b\"c", .{ .csv = .{ .quote_style = .never } }, "'=a,b\"c");
+    // A field that is not a formula is written as csvstream writes it.
+    try expectField("-12.5", .{}, "-12.5");
+    try expectField("a,b", .{}, "\"a,b\"");
+    // A NUL byte is plain data in RFC 4180: it is neither doubled nor escaped.
+    try expectField("=a\x00,b", .{}, "\"'=a\x00,b\"");
+    // The decimal separator of the options decides number or formula.
+    try expectField("-,5", .{}, "\"'-,5\"");
+    try expectField("-,5", .{ .decimal_sep = ',' }, "\"-,5\"");
+}
+
+test "signed number tail: every byte must be numeric, the last one included, and '-' or '+' is no digit" {
+    // Only digits, '.', ',', the separator and spaces may follow the sign.
+    try testing.expect(needsGuard("-1-1"));
+    try testing.expect(needsGuard("+5-3"));
+    try testing.expect(needsGuard("-12.5a"));
+    try testing.expect(needsGuard("+1 2 ="));
+    try testing.expect(needsGuard("-1 2+"));
+    try testing.expect(!needsGuard("-1 2 "));
+}
+
+test "writeRecord: with no comment byte (0) a first field led by a NUL byte is not quoted" {
+    // csvstream: `comment == 0` means the reader has no comment byte, so there is nothing to protect.
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try writeRecord(&out.writer, &.{ "\x00x", "y" }, .{});
+    try testing.expectEqualStrings("\x00x,y\r\n", out.written());
+}

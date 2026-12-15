@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-15** — Tests: whole-module mutation run (27 mutants, 25 killed, 2 eq); two tests added (`clear` over the last id, `init` over a dirty allocator); no source change.
 - **2026-10-04** — Tests: first mutation run (17 mutants, 17 killed by the existing tests; no test or
   source change).
 - **2026-07-19** — Security audit: one finding fixed (part of the collection-wide audit;

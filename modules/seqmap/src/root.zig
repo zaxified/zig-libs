@@ -462,6 +462,69 @@ test "no allocation after init" {
     }
 }
 
+// An allocator whose fresh memory is filled with `fill`, so `init` cannot lean on
+// zeroed pages (or on one bit pattern) to leave the slots empty.
+const Dirty = struct {
+    child: std.mem.Allocator,
+    fill: u8,
+
+    fn allocator(d: *Dirty) std.mem.Allocator {
+        return .{ .ptr = d, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const d: *Dirty = @ptrCast(@alignCast(ctx));
+        const p = d.child.rawAlloc(len, al, ra) orelse return null;
+        @memset(p[0..len], d.fill);
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const d: *Dirty = @ptrCast(@alignCast(ctx));
+        return d.child.rawResize(mem, al, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const d: *Dirty = @ptrCast(@alignCast(ctx));
+        return d.child.rawRemap(mem, al, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, ra: usize) void {
+        const d: *Dirty = @ptrCast(@alignCast(ctx));
+        d.child.rawFree(mem, al, ra);
+    }
+};
+
+test "init marks every slot empty, whatever the allocator hands out" {
+    // Bites in ReleaseFast builds only: `Allocator.alloc` overwrites the block with 0xaa in
+    // safe builds, and that pattern happens to read as null. Several fills, because the
+    // null representation of the optional is not ours to assume; none may read as live.
+    for ([_]u8{ 0x00, 0x01, 0x02, 0xaa, 0xff }) |fill| {
+        var d: Dirty = .{ .child = testing.allocator, .fill = fill };
+        var m = try SeqMap.init(d.allocator());
+        defer m.deinit(d.allocator());
+
+        var i: u32 = 0;
+        while (i < capacity) : (i += 1) try testing.expect(m.fetch(@intCast(i)) == null);
+        try testing.expectEqual(@as(u16, 0), try m.add(1, 0, 0));
+    }
+}
+
+test "clear frees all 65536 slots, the last id included" {
+    var m = try SeqMap.init(testing.allocator);
+    defer m.deinit(testing.allocator);
+
+    var i: u32 = 0;
+    while (i < capacity) : (i += 1) _ = try m.add(i, 0, 0);
+    m.clear();
+    i = 0;
+    while (i < capacity) : (i += 1) try testing.expect(m.fetch(@intCast(i)) == null);
+    // The cursor wrapped back to 0 during the fill and clear leaves it there.
+    try testing.expectEqual(@as(u16, 0), try m.add(1, 0, 0));
+}
+
 test {
     _ = @import("sweep_test.zig");
 }
