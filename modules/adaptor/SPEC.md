@@ -6,7 +6,7 @@
 
 **Scope:** core — secp256kfun `schnorr_fun::adaptor` (BIP340 adaptor signatures; no standard exists) (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-08 · mutation 2026-11-14 (60/70, 10 eq) · src 0d76800042370abc
+**Audit:** review 2026-10-08 · mutation 2026-11-14 (60/70, 10 eq) · src fef2fb6dfb5d5f2f
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ADAPTOR_FUZZ; flow at 1/4 of it) · ct 2026-09-09 (ctgrind)
 
@@ -276,6 +276,7 @@ independent correctness signal beyond the byte-exact numbers.
   (`scripts/checks/ctgrind.sh --check adaptor`).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
+- **Source re-pin (2026-12-15, no run):** `041dd1a76`/`26210e825` (comment-only edits in `root.zig`, `burn.zig`), `3fe5b830f`: `musig2_flow_test.zig` plus its `test {}` line in `root.zig`, `4249393aa`/`3020c984c` (stack-probe tests). No production line changed since the 2026-11-14 run, so no mutants were run; the counts and the date stay, only `src` moved.
 
 ## Anchoring
 

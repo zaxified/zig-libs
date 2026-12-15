@@ -6,7 +6,7 @@
 
 **Scope:** core — python-fido2 `pin` protocols and libfido2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-15 · mutation 2026-11-17 (100/111, 11 eq) · src 7af20a6616296bf9
+**Audit:** review 2026-09-15 · mutation 2026-11-17 (100/111, 11 eq) · src c7566a73c509d0cc
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, CTAP2PIN_FUZZ; protocol at 1/4 of it) · ct 2026-09-09 (ctgrind)
 
@@ -138,6 +138,7 @@ once and frozen offline (`pin_protocol_oracle_vectors.zig` /
   protocol Two, token keying).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
+- **Source re-pin (2026-12-15, no run):** `4d3784a76` (the private hex helpers of `kat_test.zig` and of the `toPoint` fuzz seeds in `root.zig` became `testkit.hex.literal`), `3020c984c`/`e6b293771` (stack-probe test), `43a712134` (comments). No production line changed since the 2026-11-18 run, so no mutants were run; the counts and the date stay, only `src` moved.
 
 ## What is deliberately not done
 
