@@ -371,3 +371,197 @@ test "amounts beyond i64 are refused, not wrapped" {
     p.funding_amount_sat = std.math.maxInt(u64);
     try testing.expectError(error.AmountOutOfRange, c.buildCommitment(testing.allocator, p));
 }
+
+// ── mutation-run tests: expected values by hand from BOLT#3 §Fee Calculation / §Trimmed Outputs ──
+
+/// A commitment without HTLCs on the Appendix keys: funding 10 000 000 sat, feerate 5000, dust 546.
+fn plainParams(k: Keys, to_local_msat: u64, to_remote_msat: u64, local_is_funder: bool, format: c.Format) c.CommitmentParams {
+    return .{
+        .funding_txid = @splat(0x11),
+        .funding_output_index = 0,
+        .funding_amount_sat = 10_000_000,
+        .commitment_number = 42,
+        .opener_payment_basepoint = k.opener_basepoint,
+        .accepter_payment_basepoint = k.accepter_basepoint,
+        .to_local_msat = to_local_msat,
+        .to_remote_msat = to_remote_msat,
+        .local_is_funder = local_is_funder,
+        .dust_limit_satoshis = 546,
+        .feerate_per_kw = 5000,
+        .to_self_delay = 144,
+        .keys = k.keys,
+        .format = format,
+    };
+}
+
+fn valueOf(com: c.Commitment, kind: std.meta.Tag(c.OutputKind)) ?i64 {
+    for (com.kinds, 0..) |kd, i| {
+        if (std.meta.activeTag(kd) == kind) return com.tx.vout[i].value;
+    }
+    return null;
+}
+
+test "the remote funder pays the fee and the anchors out of to_remote" {
+    const k = appendixKeys();
+    // Legacy: base fee 724 * 5000 / 1000 = 3620 off the remote side.
+    var com = try c.buildCommitment(testing.allocator, plainParams(k, 7_000_000_000, 3_000_000_000, false, .{}));
+    defer com.deinit();
+    try testing.expectEqual(@as(usize, 2), com.kinds.len);
+    try testing.expectEqual(@as(?i64, 7_000_000), valueOf(com, .to_local));
+    try testing.expectEqual(@as(?i64, 3_000_000 - 3620), valueOf(com, .to_remote));
+    // Anchors: base fee 1124 * 5000 / 1000 = 5620 plus two anchors of 330 sat = 6280.
+    var an = try c.buildCommitment(testing.allocator, plainParams(k, 7_000_000_000, 3_000_000_000, false, .{ .anchors = true }));
+    defer an.deinit();
+    try testing.expectEqual(@as(usize, 4), an.kinds.len);
+    try testing.expectEqual(@as(?i64, 7_000_000), valueOf(an, .to_local));
+    try testing.expectEqual(@as(?i64, 3_000_000 - 6280), valueOf(an, .to_remote));
+    try testing.expectEqual(@as(?i64, 330), valueOf(an, .local_anchor));
+    try testing.expectEqual(@as(?i64, 330), valueOf(an, .remote_anchor));
+}
+
+test "a balance exactly at the dust limit keeps its output, one msat less drops it (both sides)" {
+    const k = appendixKeys();
+    // to_remote: 546 000 msat = 546 sat = dust (kept); 545 999 msat floors to 545 (dropped).
+    var kept = try c.buildCommitment(testing.allocator, plainParams(k, 9_000_000_000, 546_000, true, .{}));
+    defer kept.deinit();
+    try testing.expectEqual(@as(?i64, 546), valueOf(kept, .to_remote));
+    var dropped = try c.buildCommitment(testing.allocator, plainParams(k, 9_000_000_000, 545_999, true, .{}));
+    defer dropped.deinit();
+    try testing.expectEqual(@as(?i64, null), valueOf(dropped, .to_remote));
+    try testing.expectEqual(@as(usize, 1), dropped.kinds.len);
+    // to_local after the 3620 sat base fee: (546 + 3620) sat = 4 166 000 msat is dust exactly.
+    var l_kept = try c.buildCommitment(testing.allocator, plainParams(k, 4_166_000, 9_000_000_000, true, .{}));
+    defer l_kept.deinit();
+    try testing.expectEqual(@as(?i64, 546), valueOf(l_kept, .to_local));
+    var l_dropped = try c.buildCommitment(testing.allocator, plainParams(k, 4_165_999, 9_000_000_000, true, .{}));
+    defer l_dropped.deinit();
+    try testing.expectEqual(@as(?i64, null), valueOf(l_dropped, .to_local));
+}
+
+test "anchors: one untrimmed HTLC alone gives both anchors, none gives neither" {
+    const k = appendixKeys();
+    const preimage: [32]u8 = @splat(7);
+    var hash: [32]u8 = undefined;
+    Sha256.hash(&preimage, &hash, .{});
+    const htlcs = [_]c.Htlc{.{ .offered = false, .amount_msat = 1_000_000, .cltv_expiry = 500, .payment_hash = hash }};
+    // Feerate 0: no fees; the funder (local) loses only the two anchors, so both balances are trimmed.
+    var p = plainParams(k, 0, 0, true, .{ .anchors = true });
+    p.feerate_per_kw = 0;
+    p.htlcs = &htlcs;
+    var with = try c.buildCommitment(testing.allocator, p);
+    defer with.deinit();
+    try testing.expectEqual(@as(usize, 3), with.kinds.len);
+    try testing.expectEqual(@as(?i64, 330), valueOf(with, .local_anchor));
+    try testing.expectEqual(@as(?i64, 330), valueOf(with, .remote_anchor));
+    p.htlcs = &.{};
+    var without = try c.buildCommitment(testing.allocator, p);
+    defer without.deinit();
+    try testing.expectEqual(@as(usize, 0), without.kinds.len);
+}
+
+test "zero_fee_commitments: an over-committed funding amount gives a shared anchor of 0, never a negative one" {
+    const k = appendixKeys();
+    var p = plainParams(k, 7_000_000_000, 3_000_000_000, true, .{ .zero_fee_commitments = true });
+    p.feerate_per_kw = 0;
+    p.funding_amount_sat = 1000;
+    var com = try c.buildCommitment(testing.allocator, p);
+    defer com.deinit();
+    try testing.expectEqual(@as(?i64, 0), valueOf(com, .shared_anchor));
+    // Funding short of the outputs by 100 sat: the anchor takes exactly that.
+    p.funding_amount_sat = 10_000_100;
+    var exact = try c.buildCommitment(testing.allocator, p);
+    defer exact.deinit();
+    try testing.expectEqual(@as(?i64, 100), valueOf(exact, .shared_anchor));
+}
+
+test "htlcUntrimmed: whole satoshis (floor) against dust plus the HTLC transaction fee" {
+    const k = appendixKeys();
+    var p = plainParams(k, 0, 0, true, .{});
+    const h: [32]u8 = @splat(0);
+    // Offered, feerate 5000: fee 663 * 5000 / 1000 = 3315; 546 + 3315 = 3861 sat.
+    const off = struct {
+        fn at(msat: u64, hash: [32]u8) c.Htlc {
+            return .{ .offered = true, .amount_msat = msat, .cltv_expiry = 1, .payment_hash = hash };
+        }
+    };
+    try testing.expect(!c.htlcUntrimmed(p, off.at(3_860_999, h)));
+    try testing.expect(c.htlcUntrimmed(p, off.at(3_861_000, h)));
+    try testing.expect(c.htlcUntrimmed(p, off.at(3_861_999, h)));
+    // Received: fee 703 * 5000 / 1000 = 3515; 546 + 3515 = 4061 sat.
+    var rec = off.at(4_060_999, h);
+    rec.offered = false;
+    try testing.expect(!c.htlcUntrimmed(p, rec));
+    rec.amount_msat = 4_061_000;
+    try testing.expect(c.htlcUntrimmed(p, rec));
+    p.feerate_per_kw = 0;
+    rec.amount_msat = 545_999;
+    try testing.expect(!c.htlcUntrimmed(p, rec));
+}
+
+test "buildHtlcTx refuses output_index equal to the output count" {
+    const k = appendixKeys();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try caseParams(arena.allocator(), k, vectors.appendix_c[1], .{});
+    var com = try c.buildCommitment(testing.allocator, p);
+    defer com.deinit();
+    try testing.expectError(error.NotAnHtlcOutput, c.buildHtlcTx(testing.allocator, p, com, com.kinds.len));
+}
+
+test "script numbers: 0 is OP_0, 17 and 127 are one-byte pushes, 255 needs a sign byte, 256 is two bytes" {
+    const k = appendixKeys();
+    const Case = struct { n: u16, want: []const u8 };
+    const cases = [_]Case{
+        .{ .n = 0, .want = &.{0x00} },
+        .{ .n = 17, .want = &.{ 0x01, 0x11 } },
+        .{ .n = 127, .want = &.{ 0x01, 0x7f } },
+        .{ .n = 255, .want = &.{ 0x02, 0xff, 0x00 } },
+        .{ .n = 256, .want = &.{ 0x02, 0x00, 0x01 } },
+    };
+    for (cases) |cs| {
+        const s = try c.toLocalScript(testing.allocator, k.keys.revocation_pubkey, cs.n, k.keys.local_delayed_pubkey);
+        defer testing.allocator.free(s);
+        try testing.expectEqualSlices(u8, cs.want, s[36 .. 36 + cs.want.len]);
+        // OP_CHECKSEQUENCEVERIFY follows the number.
+        try testing.expectEqual(@as(u8, 0xb2), s[36 + cs.want.len]);
+    }
+}
+
+test "derSignature: a zero integer is 02 01 00, a leading-zero integer is stripped to its last byte" {
+    var rs: [64]u8 = @splat(0);
+    rs[31] = 0x05; // r = 5, s = 0
+    const d = c.derSignature(rs, 1);
+    try testing.expectEqualSlices(u8, &.{ 0x30, 0x06, 0x02, 0x01, 0x05, 0x02, 0x01, 0x00, 0x01 }, d.slice());
+    rs[31] = 0x80; // r = 0x80 needs a 0x00 sign byte
+    const d2 = c.derSignature(rs, 1);
+    try testing.expectEqualSlices(u8, &.{ 0x30, 0x07, 0x02, 0x02, 0x00, 0x80, 0x02, 0x01, 0x00, 0x01 }, d2.slice());
+}
+
+fn oomFundingAndScripts(allocator: Allocator, k: Keys) !void {
+    const f = try c.fundingScript(allocator, k.keys.local_funding_pubkey, k.keys.remote_funding_pubkey);
+    allocator.free(f);
+    const s = try c.toLocalScript(allocator, k.keys.revocation_pubkey, 144, k.keys.local_delayed_pubkey);
+    allocator.free(s);
+}
+
+fn oomBuild(allocator: Allocator, p: c.CommitmentParams, htlc_output: usize) !void {
+    var com = try c.buildCommitment(allocator, p);
+    defer com.deinit();
+    var h = try c.buildHtlcTx(allocator, p, com, htlc_output);
+    h.deinit();
+}
+
+test "allocation failures leak nothing: scripts, buildCommitment, buildHtlcTx" {
+    const k = appendixKeys();
+    try testing.checkAllAllocationFailures(testing.allocator, oomFundingAndScripts, .{k});
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try caseParams(arena.allocator(), k, vectors.appendix_c[1], .{});
+    var probe = try c.buildCommitment(testing.allocator, p);
+    var htlc_output: usize = 0;
+    for (probe.kinds, 0..) |kd, i| {
+        if (kd == .htlc) htlc_output = i;
+    }
+    probe.deinit();
+    try testing.checkAllAllocationFailures(testing.allocator, oomBuild, .{ p, htlc_output });
+}

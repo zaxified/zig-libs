@@ -547,3 +547,75 @@ test "RevocationStore.get derives every received secret and nothing newer" {
     try gap.insert(&tShachain(seed, max_index), max_index);
     try std.testing.expectError(error.InconsistentSecret, gap.insert(&tShachain(seed, max_index - 3), max_index - 3));
 }
+
+// ── mutation-run tests: independent shachain reference, store buckets ───────
+
+/// BOLT#3 `generate_from_seed` written out from the spec's pseudocode (bit 47 down to 0:
+/// flip the bit, SHA-256), independent of `deriveBits`.
+fn refSecret(seed: [32]u8, index: u48) [32]u8 {
+    var p = seed;
+    var b: i32 = 47;
+    while (b >= 0) : (b -= 1) {
+        const bit: u6 = @intCast(b);
+        if ((index >> bit) & 1 == 1) {
+            p[@as(usize, @intCast(b)) / 8] ^= @as(u8, 1) << @intCast(@as(usize, @intCast(b)) % 8);
+            var h: [32]u8 = undefined;
+            Sha256.hash(&p, &h, .{});
+            p = h;
+        }
+    }
+    return p;
+}
+
+test "max_index is 2^48 - 1 and the spec-pseudocode reference reproduces the Appendix D vectors" {
+    try std.testing.expectEqual(@as(u48, 281474976710655), max_index);
+    const ff: [32]u8 = @splat(0xff);
+    try std.testing.expectEqualSlices(u8, &hex32("7cc854b54e3e0dcdb010d7a3fee464a9687be6e8db3be6854c475621e007a5dc"), &refSecret(ff, 281474976710655));
+    const one: [32]u8 = @splat(0x01);
+    try std.testing.expectEqualSlices(u8, &hex32("915c75942a26bb3a433a8ce2cb0427c29ec6c1775cfc78328b57f6ba7bfeaa9c"), &refSecret(one, 1));
+}
+
+test "RevocationStore: a sparse store derives what its buckets cover, and index 0 closes bucket 48" {
+    const seed: [32]u8 = @splat(0x01);
+    var store: RevocationStore = .{};
+    // Bucket b holds the secret of index 2^b (its trailing-zero count is b).
+    for (0..48) |b| {
+        const idx = @as(u48, 1) << @intCast(b);
+        store.known[b] = .{ .secret = refSecret(seed, idx), .index = idx };
+    }
+    var out: [32]u8 = undefined;
+    // Index 0 has not been received: no bucket may claim it.
+    try std.testing.expect(!store.get(&out, 0));
+    // Index 5 lies under bucket 2 (index 4); 2^47 + 12345 under bucket 47.
+    try std.testing.expect(store.get(&out, 5));
+    try std.testing.expectEqualSlices(u8, &refSecret(seed, 5), &out);
+    const high: u48 = (@as(u48, 1) << 47) + 12345;
+    try std.testing.expect(store.get(&out, high));
+    try std.testing.expectEqualSlices(u8, &refSecret(seed, high), &out);
+    // The last secret of the chain: accepted (every lower bucket derives from it), lands in bucket 48.
+    const s0 = refSecret(seed, 0);
+    try store.insert(&s0, 0);
+    try std.testing.expectEqual(@as(?u48, 0), store.known[48].index);
+    try std.testing.expectEqual(@as(?u48, @as(u48, 1) << 47), store.known[47].index);
+    try std.testing.expect(store.get(&out, 0));
+    try std.testing.expectEqualSlices(u8, &s0, &out);
+    // A secret that does not derive the stored ones is refused and changes nothing.
+    var bad = refSecret(seed, 0);
+    bad[0] ^= 1;
+    var fresh: RevocationStore = store;
+    fresh.known[48] = .{};
+    try std.testing.expectError(error.InconsistentSecret, fresh.insert(&bad, 0));
+    try std.testing.expectEqual(@as(?u48, null), fresh.known[48].index);
+}
+
+test "RevocationStore: index 1 is stored in bucket 0 of an empty store" {
+    const seed: [32]u8 = @splat(0x01);
+    var store: RevocationStore = .{};
+    const s1 = refSecret(seed, 1);
+    try store.insert(&s1, 1);
+    try std.testing.expectEqual(@as(?u48, 1), store.known[0].index);
+    try std.testing.expectEqual(@as(?u48, null), store.known[48].index);
+    var out: [32]u8 = undefined;
+    try std.testing.expect(store.get(&out, 1));
+    try std.testing.expectEqualSlices(u8, &s1, &out);
+}

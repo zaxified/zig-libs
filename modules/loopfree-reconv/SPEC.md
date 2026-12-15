@@ -6,7 +6,7 @@
 
 **Scope:** mvp — RFC 6976 ordered-FIB (oFIB) / Francois et al.; no open implementation found (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-10-05 (28/32, 4 eq) · src ?
+**Audit:** review 2026-07-19 · mutation 2026-12-15 (244/261, 17 eq) · src 10a033edb7da3012
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — FIB ordering (keyword review, 2026-10-07)
 
@@ -195,6 +195,33 @@ reference, and no surveyed open implementation has it, so it stays out.
   id in both classes; a moved distance with an unmoved next hop is not "changed";
   a reused frame slot; the 3-octet payload and unminted conductor-id guards; `reset`
   clears every per-run field; `findFailing`'s inclusive `end`.
+- **Whole-module mutation run, 2026-12-15** (replaces the 2026-10-05 card; 261 mutants over every
+  production function of `fib.zig`, `schedule.zig`, `fabric.zig` and `harness.zig`, one per condition
+  and operator class): 244 killed, 15 equivalent, 2 unobservable, 0 open. Equivalence classes:
+  a guard that an earlier test in the same condition already decides (`<=` behind `!=`, the root
+  check before the batch merge, a redundant link event that yields identical trees); a documented
+  precondition (the key is present in `levelOf`, the tree belongs to the graph in `Ecmp.fromTree`,
+  `dist[v] <= dist[u] + w` in a shortest-path tree); cost-only changes (binary-search midpoint, ddmin
+  chunk and granularity schedule, one extra fault-free trial); an `errdefer` with nothing fallible
+  after it. The two unobservable ones are the ddmin initial order and its `break` for a 1-minimal core
+  of two or more events: they need a failing trace with a two-event core, and every looping trace of the
+  ring under the naive order has a single-event core. New tests, expected values from the spec rules
+  and hand arithmetic on the fixed ring (0-1-2-3-0, weights 1/1/1/10, step_gap 50, latency 5): the
+  full `UpdateOrderCtx` order incl. ties and strictness, the first and last node in `changedNodes`,
+  single-class and dense `RankTable` ranks, `uniqueInPlace` / `levelOf` directly, `Ecmp` sets, ranks and
+  order on the ring with 0-1 severed, a same-size changed set, a hand-built two-destination batch sorted
+  by (rank, destination, node), the window arithmetic `max(now, last_apply_time + step_gap)` of
+  `applyTopologyChange` with its no-op events, the 256-slot pending ring in scheduler and timer,
+  `deliverAt` loop / duplicate / no-route / destination cases, the frame count of a fault-free run, a
+  crashed-and-restarted conductor, `run`'s trace equal to netsim's fuzzer for the seed, the ddmin
+  result on noisy traces, `ShrinkCtx.keeps`, `cloneSubset`'s deep copy, an inclusive `start` of
+  `findFailing`, and allocation-failure sweeps (`checkAllAllocationFailures`, `FailingAllocator`) over
+  every function that owns memory. Functions without a mutant: `naiveBadOrder` and `RankTable.init` /
+  `initEcmp` apart from their arguments (delegation), `Fabric.protocol` / `cast` / `init` (callback
+  table, constructor), `root.zig` (re-exports; its tests only), the debug `assert`s, the doc text, the
+  `= undefined` poisoning in the `deinit`s. The `Fabric.applyInitialFib` / `applyTopologyChange`
+  paths leak the graph when the following `shortestPathTree` runs out of memory (no `errdefer`); the
+  sweeps above therefore cover `buildGraph` alone, not those two.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 

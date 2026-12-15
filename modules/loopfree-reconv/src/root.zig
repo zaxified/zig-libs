@@ -163,10 +163,22 @@ test "shrink: netsim's own fuzzer finds a naive-ordering loop across seeds; mini
     defer again.deinit();
     try testing.expectEqual(s, again.case.seed);
 
+    // `start` is inclusive too: a window that begins at the failing seed finds it.
+    var exact = (try findFailing(gpa, &f, template, fault_cfg, s, s)) orelse return error.StartSeedNotTried;
+    defer exact.deinit();
+    try testing.expectEqual(s, exact.case.seed);
+
     var res = try shrink(gpa, &f, &failing);
     defer res.deinit();
     try testing.expect(res.after >= 1);
     try testing.expect(res.after <= res.before);
+    // The core is a subsequence of the original trace, in the original order.
+    var from: usize = 0;
+    for (res.trace.events) |kept| {
+        while (from < failing.trace.events.len and !std.meta.eql(failing.trace.events[from], kept)) from += 1;
+        try testing.expect(from < failing.trace.events.len);
+        from += 1;
+    }
 
     // The minimized trace still reproduces the exact same violation.
     f.setSchedule(res.trace.events);
