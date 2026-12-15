@@ -2300,13 +2300,13 @@ mlkem	ReleaseFast	fromBytes1024	1	0	ba16ddb4621238dc	856d03c6374f92c1
 # write is 2: checkWritable's range verdict, attributed to two lines before, now compiles to one branch per caller
 # (writeSec1, writePkcs8); the same public verdict, nothing new in the --stacks dump. tlsserver: its key
 # loader gained a refusal of the new algorithms, after keycodec's parse; counts unchanged on both CPUs.
-keycodec	ReleaseFast	der	1	2	ac2d1d6b19be52a2	9a4675b0ba53c58e
-keycodec	ReleaseFast	write	1	4	ac2d1d6b19be52a2	2ca3d057bb7a9dbf
-keycodec	ReleaseFast	pem	1	3	ac2d1d6b19be52a2	3727ff639b8dfcc7
-keycodec	ReleaseFast	write	1	2	ac2d1d6b19be52a2	2ca3d057bb7a9dbf	cpu=x86_64
+keycodec	ReleaseFast	der	1	2	6259a52e95274aac	9a4675b0ba53c58e
+keycodec	ReleaseFast	write	1	4	6259a52e95274aac	2ca3d057bb7a9dbf
+keycodec	ReleaseFast	pem	1	3	6259a52e95274aac	3727ff639b8dfcc7
+keycodec	ReleaseFast	write	1	2	6259a52e95274aac	2ca3d057bb7a9dbf	cpu=x86_64
 # 2026-12-13: pemder 0, a DER key given to parsePrivateKeyPem: `pem.Iterator` knows it by its header octets and does
 # not search it. Before (std.mem.findPos over the DER, its skip table indexed by key octets): 3.
-keycodec	ReleaseFast	pemder	1	0	ac2d1d6b19be52a2	3727ff639b8dfcc7
+keycodec	ReleaseFast	pemder	1	0	6259a52e95274aac	3727ff639b8dfcc7
 # jwe (2026-11-13) — the decrypt side, one target per key kind (the encrypt side's
 # secrets are drawn inside the call and its ciphertext is public; only decrypt takes
 # a module-held secret). Tokens are built with an UNTAINTED key copy, the decryptor
