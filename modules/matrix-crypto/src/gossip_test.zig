@@ -694,6 +694,7 @@ test "a forwarded key is taken if we asked, from our verified device, for the se
     try expectBody("zero", d);
     try testing.expectEqual(.forwarded, d.source);
     try testing.expectEqual(null, d.sender_device);
+    try testing.expectEqual(null, d.given_by);
     try testing.expectError(error.SenderNotTrusted, m.decrypt(a, room, event_0, .{ .require = .cross_signed }));
     // Nothing to ask for, and nothing taken that was not asked for.
     try m.requestRoomKey(io, t0, room, event_0, true);

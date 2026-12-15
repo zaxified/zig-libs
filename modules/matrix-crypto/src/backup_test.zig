@@ -129,6 +129,8 @@ test "matrix-sdk-crypto restores our backup, and we what it adds" {
         try expectBody(text, d);
         try testing.expectEqual(.backup, d.source);
         try testing.expectEqual(.unknown_device, d.trust);
+        // Nobody gave it to us: only a bundle has a giver.
+        try testing.expectEqual(null, d.given_by);
     }
     try expectStatus(&third.m, &w, "v 1", true, 0); // they need not go back
 

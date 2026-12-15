@@ -319,7 +319,7 @@ test "a scan sees the store with the writes of the step, however much of a key t
     const testing = std.testing;
     const gpa = testing.allocator;
     const tables = [_]Table{ .inbound, .withheld };
-    const names = [_][]const u8{ "", "a", "ab", "b" };
+    const names = [_][]const u8{ "", "a", "ab", "b", "abc" };
     var prng = std.Random.DefaultPrng.init(19);
     const random = prng.random();
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -340,8 +340,8 @@ test "a scan sees the store with the writes of the step, however much of a key t
         const table = tables[random.uintLessThan(usize, 2)];
         var parts: [4][]const u8 = undefined;
         for (&parts) |*p| p.* = names[random.uintLessThan(usize, names.len)];
-        // Not every key is made of parts.
-        const key = if (random.uintLessThan(u8, 8) == 0) names[1 + random.uintLessThan(usize, 3)] else try store.join(a, parts[0 .. 1 + random.uintLessThan(usize, 4)]);
+        // Not every key is made of parts, and some are shorter than the length of a part.
+        const key = if (random.uintLessThan(u8, 8) == 0) names[1 + random.uintLessThan(usize, 4)] else try store.join(a, parts[0 .. 1 + random.uintLessThan(usize, 4)]);
         const value: ?[]const u8 = if (random.uintLessThan(u8, 3) == 0) null else try a.print("{d}", .{i});
         for (memory[if (i < 100) 0 else 1..]) |*s| try s.store().commit(guard, &.{.{ .table = table, .key = key, .value = value }}, .durable);
         if (i >= 100) if (value) |v| try t.putBytes(table, key, v) else try t.delete(table, key);
