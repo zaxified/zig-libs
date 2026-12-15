@@ -622,3 +622,30 @@ test "STACKPROBE: ClientKeyPair.fromPem leaves no EC scalar on the dead stack" {
         _ = try P.run("fromPem " ++ curve ++ " PEM", S.load, .{ chain, pem_text }, &.{der[at..][0..n]}, .{});
     }
 }
+
+test "mutation 2026-12-15: ecMatches refuses a leaf with no named curve, a point off the curve and a scalar that is no key, each with its own error" {
+    inline for (.{ "p256", "p384" }, .{ 32, 48 }, .{ EcdsaP256, EcdsaP384 }, .{ &x509.safe.oid_prime256v1, &x509.safe.oid_secp384r1 }) |curve, n, E, oid| {
+        const chain_pem = @embedFile("testdata/client-" ++ curve ++ ".pem");
+        const der = @embedFile("testdata/client-" ++ curve ++ ".key.der");
+        var buf: [1024]u8 = undefined;
+        var kp: ClientKeyPair = undefined;
+        try kp.fromPem(testing.allocator, chain_pem, derToPem(&buf, "EC PRIVATE KEY", der), null);
+        defer kp.deinit(testing.allocator);
+        const spki = try x509.spkiOf(kp.chain[0]);
+        // SEC1: SEQUENCE { INTEGER 1, OCTET STRING scalar, ... }.
+        const scalar = der[std.mem.find(u8, der, &.{ 0x02, 0x01, 0x01, 0x04, n }).? + 5 ..][0..n].*;
+        try ecMatches(E, oid, scalar, spki);
+        // RFC 5480 §2.1.1: a leaf that names no curve cannot be compared.
+        var no_curve = spki;
+        no_curve.parameters = null;
+        try testing.expectError(error.KeyMismatch, ecMatches(E, oid, scalar, no_curve));
+        // (0, 0) is on neither curve (y^2 = 0, x^3 - 3x + b = b != 0): the certificate is malformed.
+        var origin: [1 + 2 * n]u8 = @splat(0);
+        origin[0] = 0x04;
+        var off_curve = spki;
+        off_curve.key_bits = &origin;
+        try testing.expectError(error.MalformedCertificate, ecMatches(E, oid, scalar, off_curve));
+        // The scalar 0 is no private key (SEC 1 §2.3.6: 1 <= d < n).
+        try testing.expectError(error.MalformedKey, ecMatches(E, oid, @as([n]u8, @splat(0)), spki));
+    }
+}

@@ -5664,3 +5664,19 @@ test "mutation 2026-12-03: verifyMlDsa bounds the signed content, and a key of t
     // key mismatch, which this reports as the scheme's.
     try std.testing.expectError(error.TlsBadSignatureScheme, verifyMlDsa(.ml_dsa_44, pk[0 .. pk.len - 1], hello.mldsa44, &sig, &.{"x"}));
 }
+
+test "mutation 2026-12-15: an ECDSA TLS 1.2 digest must be exactly the scheme's hash length" {
+    var prng = std.Random.DefaultPrng.init(9);
+    var out: [max_signature_len]u8 = undefined;
+    const cases = .{
+        .{ ClientAuth.PrivateKey{ .ecdsa_secp256r1_sha256 = @splat(1) }, tls.SignatureScheme.ecdsa_secp256r1_sha256, 32 }, // SHA-256
+        .{ ClientAuth.PrivateKey{ .ecdsa_secp384r1_sha384 = @splat(1) }, tls.SignatureScheme.ecdsa_secp384r1_sha384, 48 }, // SHA-384
+    };
+    inline for (cases) |c| {
+        const key = c[0];
+        const digest: [c[2] + 1]u8 = @splat(7);
+        try std.testing.expectError(error.ClientKeyInvalid, signCertificateVerify(&out, &key, c[1], .{ .digest = digest[0 .. c[2] + 1] }, prng.random()));
+        try std.testing.expectError(error.ClientKeyInvalid, signCertificateVerify(&out, &key, c[1], .{ .digest = digest[0 .. c[2] - 1] }, prng.random()));
+        _ = try signCertificateVerify(&out, &key, c[1], .{ .digest = digest[0..c[2]] }, prng.random());
+    }
+}
