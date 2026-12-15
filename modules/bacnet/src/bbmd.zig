@@ -646,3 +646,187 @@ test "ForeignRegistration: registers, re-registers at half the ttl, retries a si
     try reg.tick(65_000, rig.f.transport());
     try testing.expectEqual(@as(usize, 1), rig.a.pending());
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+
+const E2: BipAddress = .{ .ip = .{ 203, 0, 113, 255 } }; // C's subnet broadcast address
+
+fn registerAt(bb: anytype, now_ms: u64, from: BipAddress, ttl: u16) !void {
+    var buf: [64]u8 = undefined;
+    _ = try bb.handle(now_ms, from, dgOf(.{ .register_foreign_device = .{ .ttl_seconds = ttl } }, &buf));
+}
+
+test "a unicast NPDU is delivered without the broadcast flag" {
+    var rig: Rig = .{};
+    rig.wire();
+    var bb = newBbmd(&rig);
+    var buf: [64]u8 = undefined;
+    const out = try bb.handle(0, D, dgOf(.{ .original_unicast_npdu = &npdu_bytes }, &buf));
+    try testing.expect(!out.deliver.broadcast);
+    try testing.expectEqual(D, out.deliver.origin);
+}
+
+test "setBdt takes exactly max_bdt entries and refuses one more" {
+    var rig: Rig = .{};
+    rig.wire();
+    var bb = newBbmd(&rig);
+    const e = bvll.BdtEntry{ .address = B };
+    try bb.setBdt(&.{ e, e, e, e });
+    try testing.expectEqual(@as(usize, 4), bb.bdtEntries().len);
+    try testing.expectError(error.NoSpace, bb.setBdt(&.{ e, e, e, e, e }));
+    try testing.expectEqual(@as(usize, 4), bb.bdtEntries().len);
+}
+
+test "poll and handle each drop lapsed registrations before doing anything else" {
+    var rig: Rig = .{};
+    rig.wire();
+    var bb = newBbmd(&rig);
+    var rx: [64]u8 = undefined;
+    var buf: [64]u8 = undefined;
+    var fs: [8]bvll.Function = undefined;
+
+    // ttl 10 s + 30 s grace: alive until 40 000 ms. An idle poll after that expires it.
+    try registerAt(&bb, 0, F, 10);
+    try testing.expectEqual(@as(usize, 1), bb.foreignCount());
+    _ = try bb.poll(40_000, &rx);
+    try testing.expectEqual(@as(usize, 0), bb.foreignCount());
+
+    // A message handled after the lapse already sees the entry gone: the
+    // Distribute from the lapsed device is a NAK, not a fan-out.
+    try registerAt(&bb, 100_000, F, 10);
+    _ = Rig.drain(&rig.f, &fs);
+    const out = try bb.handle(140_000, F, dgOf(.{ .distribute_broadcast_to_network = &npdu_bytes }, &buf));
+    try testing.expect(out == .none);
+    const nak = (try rig.f.transport().recv(&rx)).?;
+    try testing.expectEqual(bvll.ResultCode.distribute_broadcast_to_network_nak, (try bvll.decode(nak.bytes)).result);
+}
+
+test "Write-BDT: a full table is accepted and stored, one entry more is a NAK that leaves the table alone" {
+    var rig: Rig = .{};
+    rig.wire();
+    var bb = newBbmd(&rig);
+    bb.config.accept_bdt_writes = true;
+    var body: [bvll.BdtEntry.wire_len * 5]u8 = undefined;
+    var buf: [128]u8 = undefined;
+    var rx: [64]u8 = undefined;
+
+    const four = [_]bvll.BdtEntry{
+        .{ .address = .{ .ip = .{ 10, 0, 0, 1 } } },
+        .{ .address = .{ .ip = .{ 10, 0, 0, 2 } }, .mask = .{ 255, 255, 0, 0 } },
+        .{ .address = .{ .ip = .{ 10, 0, 0, 3 } } },
+        .{ .address = .{ .ip = .{ 10, 0, 0, 4 }, .port = 47809 } },
+    };
+    const t4 = try bvll.encodeBdt(&four, &body);
+    _ = try bb.handle(0, D, dgOf(.{ .write_broadcast_distribution_table = t4 }, &buf));
+    const ack = (try rig.d.transport().recv(&rx)).?;
+    try testing.expectEqual(bvll.ResultCode.success, (try bvll.decode(ack.bytes)).result);
+    try testing.expectEqual(@as(usize, 4), bb.bdtEntries().len);
+    for (four, bb.bdtEntries()) |want, got| {
+        try testing.expect(want.address.eql(got.address));
+        try testing.expectEqualSlices(u8, &want.mask, &got.mask);
+    }
+
+    var five: [5]bvll.BdtEntry = undefined;
+    @memcpy(five[0..4], &four);
+    five[4] = .{ .address = .{ .ip = .{ 10, 0, 0, 5 } } };
+    const t5 = try bvll.encodeBdt(&five, &body);
+    _ = try bb.handle(0, D, dgOf(.{ .write_broadcast_distribution_table = t5 }, &buf));
+    const nak = (try rig.d.transport().recv(&rx)).?;
+    try testing.expectEqual(bvll.ResultCode.write_broadcast_distribution_table_nak, (try bvll.decode(nak.bytes)).result);
+    try testing.expectEqual(@as(usize, 4), bb.bdtEntries().len);
+}
+
+test "Read-FDT: remaining seconds round up, a live entry never reads 0, and the field saturates at 65535" {
+    var rig: Rig = .{};
+    rig.wire();
+    var bb = newBbmd(&rig);
+    var buf: [64]u8 = undefined;
+    var rx: [128]u8 = undefined;
+    try registerAt(&bb, 0, F, 10); // alive until 40 000 ms
+    try registerAt(&bb, 0, G, 65535); // 65 565 s: more than a u16 can say
+    var fs: [8]bvll.Function = undefined;
+    _ = Rig.drain(&rig.f, &fs);
+    _ = Rig.drain(&rig.g, &fs);
+
+    _ = try bb.handle(0, D, dgOf(.read_foreign_device_table, &buf));
+    var got = (try rig.d.transport().recv(&rx)).?;
+    var it = bvll.fdtIterator((try bvll.decode(got.bytes)).read_foreign_device_table_ack);
+    const f0 = it.next().?;
+    try testing.expect(f0.address.eql(F));
+    try testing.expectEqual(@as(u16, 10), f0.ttl_seconds);
+    try testing.expectEqual(@as(u16, 40), f0.remaining_seconds);
+    const g0 = it.next().?;
+    try testing.expectEqual(@as(u16, 65535), g0.remaining_seconds);
+
+    // One millisecond before the lapse: 1 ms left reads as 1 s, not 0.
+    _ = try bb.handle(39_999, D, dgOf(.read_foreign_device_table, &buf));
+    got = (try rig.d.transport().recv(&rx)).?;
+    it = bvll.fdtIterator((try bvll.decode(got.bytes)).read_foreign_device_table_ack);
+    try testing.expectEqual(@as(u16, 1), it.next().?.remaining_seconds);
+}
+
+test "an Original-Broadcast: never to the BBMD's own BDT entry, a two-hop peer by directed broadcast only, no inactive slot" {
+    var rig: Rig = .{};
+    rig.wire();
+    var e2 = transport.LoopTransport.init(E2);
+    rig.net.attach(&e2);
+    var bb = newBbmd(&rig);
+    var buf: [64]u8 = undefined;
+    var fs: [8]bvll.Function = undefined;
+    try registerAt(&bb, 0, F, 60); // one of the two slots is used, one is not
+    _ = Rig.drain(&rig.f, &fs);
+    const before = rig.a.sent_count;
+
+    _ = try bb.handle(1, D, dgOf(.{ .original_broadcast_npdu = &npdu_bytes }, &buf));
+    // B (255.255.255.255 mask): unicast. C (mask .0): 203.0.113.10 | 0.0.0.255
+    // = 203.0.113.255, so C itself hears nothing and the subnet address does.
+    try testing.expectEqual(@as(usize, 1), rig.b.pending());
+    try testing.expectEqual(@as(usize, 0), rig.c.pending());
+    try testing.expectEqual(@as(usize, 1), e2.pending());
+    try testing.expectEqual(@as(usize, 0), rig.a.pending()); // not to itself
+    // Exactly three datagrams left: B, 203.0.113.255, F.
+    try testing.expectEqual(@as(usize, 3), rig.a.sent_count - before);
+}
+
+test "a foreign device's own broadcast is not echoed back to it, but reaches the other foreign device" {
+    var rig: Rig = .{};
+    rig.wire();
+    var bb = newBbmd(&rig);
+    var buf: [64]u8 = undefined;
+    var fs: [8]bvll.Function = undefined;
+    try registerAt(&bb, 0, F, 60);
+    try registerAt(&bb, 0, G, 60);
+    _ = Rig.drain(&rig.f, &fs);
+    _ = Rig.drain(&rig.g, &fs);
+    _ = try bb.handle(1, F, dgOf(.{ .original_broadcast_npdu = &npdu_bytes }, &buf));
+    try testing.expectEqual(@as(usize, 0), rig.f.pending());
+    try testing.expectEqual(@as(usize, 1), rig.g.pending());
+}
+
+test "a Forwarded-NPDU from a peer goes to the local subnet and the foreign devices, never to other peers" {
+    var rig: Rig = .{};
+    rig.wire();
+    var bb = newBbmd(&rig);
+    var buf: [64]u8 = undefined;
+    var fs: [8]bvll.Function = undefined;
+    try registerAt(&bb, 0, F, 60);
+    _ = Rig.drain(&rig.f, &fs);
+    const before = rig.a.sent_count;
+    const fwd = bvll.Message{ .forwarded_npdu = .{ .origin = D, .npdu = &npdu_bytes } };
+    _ = try bb.handle(1, B, dgOf(fwd, &buf));
+    // One local broadcast and one datagram to F; B and C's subnet are not asked.
+    try testing.expectEqual(@as(usize, 2), rig.a.sent_count - before);
+}
+
+test "ForeignRegistration never schedules sooner than a second, even for a one-second ttl" {
+    var rig: Rig = .{};
+    rig.wire();
+    var reg = ForeignRegistration.init(A, 1);
+    try reg.tick(0, rig.f.transport());
+    reg.onResult(10, A, .success);
+    // half the ttl is 500 ms, the floor is 1000 ms.
+    try testing.expectEqual(@as(u64, 1010), reg.next_ms);
+    try reg.tick(1010, rig.f.transport());
+    try testing.expectEqual(@as(u64, 2010), reg.next_ms);
+    try testing.expect(reg.isRegistered());
+}

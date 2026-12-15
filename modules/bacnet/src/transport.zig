@@ -396,3 +396,35 @@ test "udp transport: a cancel during a blocked receive surfaces Canceled, not Re
 
     try testing.expectError(error.Canceled, fut.cancel(io));
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+
+test "loop transport: a datagram of max_datagram octets is kept, one octet more is dropped and recorded" {
+    const from: bvll.BipAddress = .{ .ip = .{ 10, 0, 0, 1 } };
+    var ep = LoopTransport.init(.{ .ip = .{ 192, 0, 2, 1 } });
+    var big: [max_datagram + 1]u8 = @splat(0xAB);
+    ep.inject(from, &big);
+    try testing.expect(ep.dropped);
+    try testing.expectEqual(@as(usize, 0), ep.pending());
+
+    ep.dropped = false;
+    ep.inject(from, big[0..max_datagram]);
+    try testing.expect(!ep.dropped);
+    try testing.expectEqual(@as(usize, 1), ep.pending());
+    // a buffer of exactly that size takes it
+    var rx: [max_datagram]u8 = undefined;
+    const got = (try ep.transport().recv(&rx)).?;
+    try testing.expectEqual(@as(usize, max_datagram), got.bytes.len);
+}
+
+test "loop transport: a broadcast counts as a datagram sent" {
+    var net: LoopNetwork = .{};
+    var a = LoopTransport.init(.{ .ip = .{ 192, 0, 2, 1 } });
+    var b = LoopTransport.init(.{ .ip = .{ 192, 0, 2, 2 } });
+    net.attach(&a);
+    net.attach(&b);
+    try a.transport().broadcast("x");
+    try testing.expectEqual(@as(usize, 1), a.sent_count);
+    try testing.expectEqual(@as(usize, 1), b.pending());
+    try testing.expectEqual(@as(usize, 0), a.pending());
+}

@@ -1947,3 +1947,201 @@ test "fuzz driver: BACNET_FUZZ (fuzzHeaderRoundTrip)" {
 test "fuzz harness: fuzzHeaderRoundTrip, 400 seeds, reaches every outcome" {
     try fuzzHeaderRoundTripMark.reach(fuzzHeaderRoundTrip, "bacnet-tag-headerRoundTrip", 400);
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+// Every expected value is clause 20.2 arithmetic worked out by hand.
+
+test "header decode: the 0xFF length escape needs all four length octets, 0xFE both of its two" {
+    // Application Unsigned (tag 2), LVT 5, L = 255 -> a u32 length follows.
+    try testing.expectError(error.Truncated, decodeHeader(&.{ 0x25, 0xFF, 0, 0, 0 }));
+    const t = try decodeHeader(&.{ 0x25, 0xFF, 0, 0, 0, 5 });
+    try testing.expectEqual(@as(u32, 5), t.len);
+    try testing.expectEqual(@as(u8, 6), t.header_len);
+    // L = 254 -> a u16 length follows.
+    try testing.expectError(error.Truncated, decodeHeader(&.{ 0x25, 0xFE, 0x01 }));
+    const u = try decodeHeader(&.{ 0x25, 0xFE, 0x01, 0x00 });
+    try testing.expectEqual(@as(u32, 256), u.len);
+    try testing.expectEqual(@as(u8, 4), u.header_len);
+}
+
+test "header encode: NoSpace for every buffer shorter than the header, exact fit works" {
+    const cases = [_]Tag{
+        .{ .class = .application, .number = 2, .form = .primitive, .len = 1 }, // 1 octet
+        .{ .class = .context, .number = 20, .form = .primitive, .len = 2 }, // escape number: 2
+        .{ .class = .context, .number = 3, .form = .primitive, .len = 200 }, // one length octet: 2
+        .{ .class = .context, .number = 20, .form = .primitive, .len = 200 }, // 3
+        .{ .class = .application, .number = 2, .form = .primitive, .len = 300 }, // 254 + u16: 4
+        .{ .class = .application, .number = 2, .form = .primitive, .len = 70000 }, // 255 + u32: 6
+        .{ .class = .context, .number = 20, .form = .opening }, // 2
+    };
+    const want = [_]usize{ 1, 2, 2, 3, 4, 6, 2 };
+    for (cases, want) |c, n| {
+        var buf: [8]u8 = undefined;
+        for (0..n) |short| try testing.expectError(error.NoSpace, encodeHeader(c, buf[0..short]));
+        try testing.expectEqual(n, try encodeHeader(c, buf[0..n]));
+    }
+}
+
+test "header encode: brackets are context-only and an application Boolean has no data octets" {
+    var buf: [8]u8 = undefined;
+    try testing.expectError(error.InvalidTag, encodeHeader(.{ .class = .application, .number = 1, .form = .opening }, &buf));
+    try testing.expectError(error.InvalidTag, encodeHeader(.{ .class = .application, .number = 1, .form = .closing }, &buf));
+    try testing.expectError(error.InvalidLength, encodeHeader(.{ .class = .application, .number = 1, .form = .primitive, .len = 1 }, &buf));
+}
+
+test "headerIsCanonical: tag number 15 needs the escape, so spelling it that way is canonical" {
+    try testing.expect(headerIsCanonical(&.{ 0xF1, 0x0F }));
+    try testing.expect(!headerIsCanonical(&.{ 0xF1, 0x0E }));
+}
+
+test "Tag predicates test class, form and number together" {
+    const ctx_prim: Tag = .{ .class = .context, .number = 2, .form = .primitive };
+    const app_prim: Tag = .{ .class = .application, .number = 2, .form = .primitive };
+    const app_open: Tag = .{ .class = .application, .number = 2, .form = .opening };
+    try testing.expect(app_prim.isApplication(.unsigned));
+    try testing.expect(!ctx_prim.isApplication(.unsigned));
+    try testing.expect(!app_open.isApplication(.unsigned));
+    try testing.expect(ctx_prim.isContext(2));
+    try testing.expect(!ctx_prim.isContext(3));
+    try testing.expect(!app_prim.isContext(2));
+    try testing.expect(!(Tag{ .class = .context, .number = 2, .form = .opening }).isContext(2));
+    const open: Tag = .{ .class = .context, .number = 4, .form = .opening };
+    const close: Tag = .{ .class = .context, .number = 4, .form = .closing };
+    try testing.expect(open.isOpening(4));
+    try testing.expect(!open.isOpening(5));
+    try testing.expect(!close.isOpening(4));
+    try testing.expect(close.isClosing(4));
+    try testing.expect(!close.isClosing(5));
+    try testing.expect(!open.isClosing(4));
+}
+
+test "BitString: an empty string has no bits whatever unused_bits says, bit 7 sits in the first octet" {
+    try testing.expectEqual(@as(usize, 0), (BitString{ .unused_bits = 3, .bytes = &.{} }).bitCount());
+    const bs: BitString = .{ .bytes = &.{ 0x01, 0x00 } };
+    try testing.expectEqual(@as(usize, 16), bs.bitCount());
+    try testing.expect(bs.bit(7));
+    try testing.expect(!bs.bit(8));
+    try testing.expect(!bs.bit(0));
+}
+
+test "Writer: byte and raw fit exactly and refuse one octet more" {
+    var one: [1]u8 = undefined;
+    var w = Writer.init(&one);
+    try w.byte(0x5A);
+    try testing.expectError(error.NoSpace, w.byte(0));
+    var three: [3]u8 = undefined;
+    var w3 = Writer.init(&three);
+    try w3.raw(&.{ 1, 2, 3 });
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, w3.written());
+    try testing.expectError(error.NoSpace, w3.raw(&.{4}));
+}
+
+test "Writer refuses impossible dates and times, and a bit string with unused bits but no octet" {
+    var buf: [16]u8 = undefined;
+    var w = Writer.init(&buf);
+    try testing.expectError(error.InvalidValue, w.appBitString(.{ .unused_bits = 3, .bytes = &.{} }));
+    try testing.expectError(error.InvalidValue, w.appDate(.{ .month = 15 }));
+    try testing.expectError(error.InvalidValue, w.ctxDate(0, .{ .month = 15 }));
+    try testing.expectError(error.InvalidValue, w.appTime(.{ .hour = 24 }));
+    try testing.expectError(error.InvalidValue, w.ctxTime(0, .{ .hour = 24 }));
+    try testing.expectEqual(@as(usize, 0), w.written().len);
+}
+
+test "Reader.skip steps over brackets nested inside brackets of another number" {
+    // [1 [2 ]2 ]1 followed by an application Enumerated 7.
+    const wire = [_]u8{ 0x1E, 0x2E, 0x2F, 0x1F, 0x91, 0x07 };
+    var r = Reader.init(&wire);
+    try r.skip();
+    try testing.expectEqual(@as(usize, 4), r.pos);
+    try testing.expectEqual(@as(u32, 7), (try r.appValue()).enumerated);
+}
+
+test "typed reads refuse a context tag that carries another number" {
+    const prim = [_]u8{ 0x19, 0x05 }; // context tag 1, one octet
+    var r1 = Reader.init(&prim);
+    try testing.expectError(error.UnexpectedTag, r1.ctxSigned(2));
+    var r2 = Reader.init(&prim);
+    try testing.expectError(error.UnexpectedTag, r2.ctxBool(2));
+    var r3 = Reader.init(&prim);
+    try testing.expectError(error.UnexpectedTag, r3.ctxOctetString(2));
+    var r4 = Reader.init(&.{ 0x19, 0x00, 0x41 });
+    try testing.expectError(error.UnexpectedTag, r4.ctxString(2));
+    var r5 = Reader.init(&.{ 0x1E, 0x1F }); // [1 ]1
+    try testing.expectError(error.UnexpectedTag, r5.expectOpen(2));
+    var r6 = Reader.init(&.{0x1F});
+    try testing.expectError(error.UnexpectedTag, r6.expectClose(2));
+    // the matching number is accepted
+    var ok = Reader.init(&prim);
+    try testing.expectEqual(@as(i64, 5), try ok.ctxSigned(1));
+}
+
+test "Enumerated is a u32: 2^32 - 1 decodes, 2^32 is InvalidValue (context and application)" {
+    var a = Reader.init(&.{ 0x1C, 0xFF, 0xFF, 0xFF, 0xFF });
+    try testing.expectEqual(@as(u32, 0xFFFF_FFFF), try a.ctxEnumerated(1));
+    var b = Reader.init(&.{ 0x1D, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00 });
+    try testing.expectError(error.InvalidValue, b.ctxEnumerated(1));
+    var c = Reader.init(&.{ 0x94, 0xFF, 0xFF, 0xFF, 0xFF });
+    try testing.expectEqual(@as(u32, 0xFFFF_FFFF), (try c.appValue()).enumerated);
+    var d = Reader.init(&.{ 0x95, 0x05, 0x01, 0x00, 0x00, 0x00, 0x00 });
+    try testing.expectError(error.InvalidValue, d.appValue());
+}
+
+test "context Boolean is one octet, any non-zero octet is true; object identifiers are four" {
+    var t = Reader.init(&.{ 0x19, 0x02 });
+    try testing.expect(try t.ctxBool(1));
+    var f = Reader.init(&.{ 0x19, 0x00 });
+    try testing.expect(!(try f.ctxBool(1)));
+    var two = Reader.init(&.{ 0x1A, 0x00, 0x00 });
+    try testing.expectError(error.InvalidLength, two.ctxBool(1));
+    var oid5 = Reader.init(&.{ 0x1D, 0x05, 0, 0, 0, 0, 0 });
+    try testing.expectError(error.InvalidLength, oid5.ctxObjectId(1));
+    var oid3 = Reader.init(&.{ 0x1B, 0, 0, 0 });
+    try testing.expectError(error.InvalidLength, oid3.ctxObjectId(1));
+}
+
+test "appValue refuses a context tag; primitives with an impossible length are InvalidLength" {
+    var ctx = Reader.init(&.{ 0x19, 0x05 });
+    try testing.expectError(error.UnexpectedTag, ctx.appValue());
+    // Null with a data octet, empty CharacterString (no encoding octet).
+    var nul = Reader.init(&.{ 0x01, 0x00 });
+    try testing.expectError(error.InvalidLength, nul.appValue());
+    var cs = Reader.init(&.{0x70});
+    try testing.expectError(error.InvalidLength, cs.appValue());
+    // Date, Time, ObjectIdentifier are exactly four octets: five and three are wrong.
+    var d5 = Reader.init(&.{ 0xA5, 0x05, 126, 12, 25, 4, 0 });
+    try testing.expectError(error.InvalidLength, d5.appValue());
+    var d3 = Reader.init(&.{ 0xA3, 126, 12, 25 });
+    try testing.expectError(error.InvalidLength, d3.appValue());
+    var t5 = Reader.init(&.{ 0xB5, 0x05, 1, 2, 3, 4, 0 });
+    try testing.expectError(error.InvalidLength, t5.appValue());
+    var o5 = Reader.init(&.{ 0xC5, 0x05, 0, 0, 0, 1, 0 });
+    try testing.expectError(error.InvalidLength, o5.appValue());
+}
+
+test "BitString on the wire: 7 unused bits over one octet is legal, any unused bits over none is not" {
+    var ok = Reader.init(&.{ 0x82, 0x07, 0x80 });
+    const v = (try ok.appValue()).bit_string;
+    try testing.expectEqual(@as(u3, 7), v.unused_bits);
+    try testing.expectEqual(@as(usize, 1), v.bitCount());
+    var empty = Reader.init(&.{ 0x81, 0x00 });
+    try testing.expectEqual(@as(usize, 0), (try empty.appValue()).bit_string.bitCount());
+    var one = Reader.init(&.{ 0x81, 0x01 });
+    try testing.expectError(error.InvalidValue, one.appValue());
+    var seven = Reader.init(&.{ 0x81, 0x07 });
+    try testing.expectError(error.InvalidValue, seven.appValue());
+    var eight = Reader.init(&.{ 0x82, 0x08, 0x00 });
+    try testing.expectError(error.InvalidValue, eight.appValue());
+}
+
+test "unpackUnsigned and unpackSigned take 1..8 octets and no more" {
+    const nine: [9]u8 = @splat(0);
+    try testing.expectError(error.InvalidLength, unpackUnsigned(&nine));
+    try testing.expectError(error.InvalidLength, unpackSigned(&nine));
+    try testing.expectError(error.InvalidLength, unpackUnsigned(&.{}));
+    try testing.expectEqual(@as(u64, 0x0102030405060708), try unpackUnsigned(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }));
+}
+
+test "an application BitString with no data octets at all is InvalidLength (the unused-bits octet is mandatory)" {
+    var r = Reader.init(&.{0x80});
+    try testing.expectError(error.InvalidLength, r.appValue());
+}

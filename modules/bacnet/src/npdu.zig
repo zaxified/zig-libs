@@ -900,3 +900,65 @@ test "fuzz driver: BACNET_FUZZ (fuzzNpdu)" {
 test "fuzz harness: fuzzNpdu, 400 seeds, reaches every outcome" {
     try fuzzNpduMark.reach(fuzzNpdu, "bacnet-npdu-npdu", 400);
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+
+test "NetAddress: seven octets is the longest MAC, equality needs the network and the MAC" {
+    _ = try NetAddress.fromMac(1, &.{ 1, 2, 3, 4, 5, 6, 7 });
+    try testing.expectError(error.InvalidControl, NetAddress.fromMac(1, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }));
+    const a = try NetAddress.fromMac(1, &.{ 1, 2 });
+    try testing.expect(a.eql(try NetAddress.fromMac(1, &.{ 1, 2 })));
+    try testing.expect(!a.eql(try NetAddress.fromMac(1, &.{ 1, 3 })));
+    try testing.expect(!a.eql(try NetAddress.fromMac(2, &.{ 1, 2 })));
+}
+
+test "MessageType: the vendor-proprietary range starts at exactly 0x80" {
+    const reserved: MessageType = @fromBackingInt(0x7F);
+    const first: MessageType = @fromBackingInt(0x80);
+    try testing.expect(!reserved.isProprietary());
+    try testing.expect(first.isProprietary());
+}
+
+test "decode: seven-octet addresses, and fields that end exactly at the end of the buffer" {
+    // Destination with a 7-octet DADR, hop count last, empty APDU.
+    const dest7 = [_]u8{ 1, 0x20, 0x00, 0x05, 7, 1, 2, 3, 4, 5, 6, 7, 0x0A };
+    const d = try decode(&dest7);
+    try testing.expectEqual(@as(u8, 7), d.npci.destination.?.mac_len);
+    try testing.expectEqual(@as(u8, 0x0A), d.npci.hop_count);
+    try testing.expectEqual(@as(usize, 13), d.header_len);
+    try testing.expectEqual(@as(usize, 0), d.apdu().?.len);
+    // DLEN 8 is refused before the buffer length is even consulted.
+    try testing.expectError(error.InvalidControl, decode(&.{ 1, 0x20, 0x00, 0x05, 8 }));
+    // Source with a 7-octet SADR and an empty APDU.
+    const src7 = [_]u8{ 1, 0x08, 0x00, 0x01, 7, 1, 2, 3, 4, 5, 6, 7 };
+    const s = try decode(&src7);
+    try testing.expectEqual(@as(u8, 7), s.npci.source.?.mac_len);
+    try testing.expectEqual(@as(usize, 0), s.apdu().?.len);
+    // SLEN 8 is refused as a control error, not as a truncation.
+    try testing.expectError(error.InvalidControl, decode(&.{ 1, 0x08, 0x00, 0x01, 8 }));
+    // The hop count as the very last octet.
+    const hop = try decode(&.{ 1, 0x20, 0x00, 0x05, 0x00, 0xFF });
+    try testing.expectEqual(@as(u8, 255), hop.npci.hop_count);
+    try testing.expectEqual(@as(usize, 6), hop.header_len);
+}
+
+test "decode: a vendor message type with exactly its two vendor octets; a Who-Is body is 0 or 2 octets" {
+    const v = try decode(&.{ 1, 0x80, 0x80, 0x00, 0x07 });
+    const other = v.payload.network.other;
+    try testing.expectEqual(@as(?u16, 7), other.vendor_id);
+    try testing.expectEqual(@as(usize, 0), other.body.len);
+    try testing.expectError(error.Truncated, decode(&.{ 1, 0x80, 0x00, 0x00, 0x05, 0x00 }));
+}
+
+test "the header writer fits an exact buffer: last octet written singly, last octet a u16" {
+    var buf: [8]u8 = undefined;
+    // version, control, message type: three octets, the last one through `byte`.
+    try testing.expectEqual(@as(usize, 3), (try encodeNetworkMessage(.{}, .{ .who_is_router_to_network = null }, buf[0..3])).len);
+    try testing.expectError(error.NoSpace, encodeNetworkMessage(.{}, .{ .who_is_router_to_network = null }, buf[0..2]));
+    // version, control, type, one u16 network: five octets, the last two through `u16be`.
+    try testing.expectEqual(@as(usize, 5), (try encodeNetworkList(.{}, .i_am_router_to_network, &.{1}, buf[0..5])).len);
+    try testing.expectError(error.NoSpace, encodeNetworkList(.{}, .i_am_router_to_network, &.{1}, buf[0..4]));
+    // an APDU payload that ends exactly at the buffer's end
+    try testing.expectEqual(@as(usize, 3), (try encode(.{}, &.{0xAA}, buf[0..3])).len);
+    try testing.expectError(error.NoSpace, encode(.{}, &.{0xAA}, buf[0..2]));
+}
