@@ -5977,6 +5977,41 @@ test "ecdhNistShared: refuses a point off the curve, a compressed point, a wrong
     try std.testing.expectEqualSlices(u8, &(try ecdhNistShared(.p384, &c.secret, &d.public)), &(try ecdhNistShared(.p384, &d.secret, &c.public)));
 }
 
+test "ecdhNistShared: a zero secret gives the identity product and is refused; fromScalar refuses 0" {
+    // SP 800-56A: the shared point must not be the identity. 0 * Q is the identity.
+    inline for (.{ EcdhNist.p256, EcdhNist.p384 }) |c| {
+        const Kp = EcdhNistKeyPair(c);
+        var peer = try Kp.generate(.os);
+        defer peer.zeroize();
+        const zero: [c.len()]u8 = @splat(0);
+        try std.testing.expectError(error.KexFailed, ecdhNistShared(c, &zero, &peer.public));
+        try std.testing.expect(Kp.fromScalar(zero) == null);
+    }
+}
+
+test "EcdhNistKeyPair.fromScalar: [1, n - 1] only; 0, n, n + 1 and all-ones are refused" {
+    // The group orders, from FIPS 186-4 D.1.2.3 (P-256) and D.1.2.4 (P-384).
+    const n256 = "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551";
+    const n384 = "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973";
+    inline for (.{ EcdhNist.p256, EcdhNist.p384 }, .{ n256, n384 }) |c, hex| {
+        const Kp = EcdhNistKeyPair(c);
+        var n: [c.len()]u8 = undefined;
+        _ = try std.fmt.hexToBytes(&n, hex);
+        var below = n; // n - 1 (n ends in 0x51 / 0x73)
+        below[c.len() - 1] -= 1;
+        var above = n; // n + 1
+        above[c.len() - 1] += 1;
+        const ones: [c.len()]u8 = @splat(0xff);
+        var one: [c.len()]u8 = @splat(0);
+        one[c.len() - 1] = 1;
+        try std.testing.expect(Kp.fromScalar(one) != null);
+        try std.testing.expect(Kp.fromScalar(below) != null);
+        try std.testing.expect(Kp.fromScalar(n) == null);
+        try std.testing.expect(Kp.fromScalar(above) == null);
+        try std.testing.expect(Kp.fromScalar(ones) == null);
+    }
+}
+
 test "live interop against OpenSSH sshd — mlkem768x25519-sha256" {
     try liveInterop("mlkem768x25519-sha256", "chacha20-poly1305@openssh.com");
 }
