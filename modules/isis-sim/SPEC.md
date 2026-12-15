@@ -6,7 +6,7 @@
 
 **Scope:** mvp — no direct reference; FRR topotests / containerlab for the use case (surveyed 2026-09-30; poc -> mvp 2026-09-30 after lossy medium, aging and LAN circuits)
 
-**Audit:** review 2026-09-03 · mutation 2026-11-19 (57/59, 2 eq) · src a2a805c084dfd1a7
+**Audit:** review 2026-09-03 · mutation 2026-12-15 (107/146, 6 eq) · src 89a632b067dfa3cb
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — IS-IS simulation (keyword review, 2026-10-07)
 
@@ -572,6 +572,14 @@ not `ok`).
 - **Fuzz:** none; the card's Hardening line says why (no fuzz obligation).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **Audit 2026-12-15 (partial whole run):** 146 hand-written mutants in `fabric.zig` lines 1099-1727
+  (cold restart, message and LAN-event handling, timers, aging, pseudonode origination and purge, election,
+  `check`, `originate`, sequence-exhaustion wait, polling, sending). 107 killed, 6 equivalent (a re-read of the
+  LSDB sequence after origination, a poll due never in the past, a dormant guard shadowed by an early return),
+  33 open (no test yet: statistics and `last_change` counters, DIS restart re-assertion, boundary comparisons
+  at the horizons, the `check` aging allowance). Not mutated: `fabric.zig` lines 1-1098 and 1727-end, `spec.zig`,
+  `onStart`, `init*`, `reset`, `wipeState`, the query and quiescence functions, `runToConvergence`. The 33 open
+  ones are not counted as killed in the card.
 
 Provenance: composes sibling modules over `netsim`; clean-room from ISO/IEC 10589, no third-party source
 ported (the README's `Provenance:` line).
