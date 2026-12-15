@@ -6,7 +6,7 @@
 
 **Scope:** core — as a mixnet simulator/analysis library, against A. Piotrowska's discrete-event mix network simulator (arXiv 2107.12172, the Loopix/Nym evaluation tool) (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-27 (568/584, 16 eq) · src 1fe4c0fa1a12dccc
+**Audit:** review 2026-10-04 · mutation 2026-11-27 (568/584, 16 eq) · src fbb01db2849cbde6
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LOOPIX_FUZZ) · ct n/a — mixnet simulation over sphinx (keyword review, 2026-10-07)
 
@@ -316,6 +316,7 @@ is skipped.
   `loopix-inject` (hostile packets into the relay handlers: never panic, never mis-deliver); each harness
   has an in-suite reach check and a pinned corpus count.
 - **Oracles:** none; the guarantees are invariants with positive controls (class C, see *Anchoring*).
+- **Source re-pin 2026-12-15 (no run):** nothing under `src/` changed after the whole-module run commit `5b0c850d9` (`git diff 5b0c850d9..HEAD -- modules/loopix/src` is empty); the hash on the card did not match that tree, so it is re-read from `maturity-report`. No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Mutation run (2026-11-27, whole module):** 584 mutants, 568 killed (1 by hang), 16 equivalent (redundant
   guards, identical values, dead code; two hash-input constants). New tests: `Loopix.reset` / `Relay.reset`, a
