@@ -180,4 +180,5 @@ test {
     _ = @import("audit_proofs3_test.zig");
     _ = @import("audit_protocol_test.zig");
     _ = @import("audit_protocol2_test.zig");
+    _ = @import("audit_maintenance_test.zig");
 }

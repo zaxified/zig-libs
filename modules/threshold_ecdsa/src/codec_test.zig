@@ -507,6 +507,10 @@ test "codec: the key-maintenance messages: layout, refused points, scalars and c
         std.mem.writeInt(u16, b[34..36], 3, .big);
         b[36 + 33] = 0x07;
         try expectRefused(.reshare_dealing, b);
+        // a commitment may be the identity (33 zero octets, as the layout says): `Receiver.finish`
+        // judges B_0 and the rest, the decoder only that each is a point
+        @memset(b[36 + 33 ..][0..33], 0);
+        try expectAccepted(.reshare_dealing, b);
     }
 }
 

@@ -157,6 +157,13 @@ test "audit_protocol2 aux_info Party.init: prime sizes, p = q, execution id (ids
         try testing.expect(num.inModulusRange(&bad.p.mul(&bad.q)));
         try testing.expectError(error.InvalidInput, auxInitResult(sid, &bad));
     }
+    // the same for the ring-Pedersen primes: N̂ = p̂² is in range and would pass the size check (delta id 148)
+    {
+        var bad = pr;
+        bad.hat_q = pr.hat_p;
+        try testing.expect(num.inModulusRange(&bad.hat_p.mul(&bad.hat_q)));
+        try testing.expectError(error.InvalidInput, auxInitResult(sid, &bad));
+    }
     // 311: an execution id that Πprm's shared state still encodes but Πmod/Πfac's (which
     // carries ρ as well) does not: refused at init, not by an `unreachable` in round 3
     {
