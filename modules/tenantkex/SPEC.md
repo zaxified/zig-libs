@@ -6,7 +6,7 @@
 
 **Scope:** core — snow / WireGuard `Noise_IK` (no reference for a per-tenant prologue-bound IK driver) (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-11-17 (44/44) · src c30788182921b275
+**Audit:** review 2026-08-06 · mutation 2026-12-15 (50/50) · src 30c31362a17ff44d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean at `.scale` 2 = 100,000 runs — a run is a whole handshake, TENANTKEX_FUZZ) · ct 2026-10-10 (ctgrind: Noise_IK both PEs, static private keys + ephemerals tainted; 9 in-file = std X25519 identity checks, AEAD verdicts and the pinned-static verdict, none a tenantkex branch on a key; Noise_XX row `xx` 2026-11-17, 9 in-file, the same classes)
 **Performance:** not measured
@@ -281,6 +281,7 @@ wipe: `wipe()`), `FabricContext` (public), and a `noise` build whose DH leaves m
 - **Dead stack:** the probe of the previous section.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation
   run and the delta runs after it.
+- **Delta mutation 2026-12-15 (`wipeHs`, changed by `7aac915f8`: the cipher state is wiped through `CipherState.wipe()`):** 6 mutants over the whole function (schemata, one ReleaseSafe build, one run): the static-key wipe and the ephemeral-key wipe each skipped and each guard inverted, the chaining-key wipe skipped, the cipher-state wipe skipped. 6 killed, 0 equivalent, 0 open, by the existing wipe tests (`XX mode: wipe clears the static and ephemeral secrets and the chaining key mid-handshake` reads the cipher key and `has_key` back after the wipe; `wipe mid-handshake ...` the ephemeral key and chaining key); no new test. The rest of the change since the 2026-11-17 run is test-only (`stackprobe_test.zig`, the new `stackprobe2_test.zig`). The wipe of the AES-GCM key schedule inside `CipherState.wipe()` belongs to the `noise` module's own card.
 
 ## Backlog / deferred
 
