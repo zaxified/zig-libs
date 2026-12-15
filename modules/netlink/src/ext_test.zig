@@ -1457,3 +1457,138 @@ test "kinds: tunnel encap, external and erspan round-trip through parseKindInfo"
     const whole = try dataOf(list.items);
     while (n < whole.len) : (n += 1) _ = e.parseKindInfo("ip6erspan", whole[0..n]) catch {};
 }
+
+// ── delta mutation 2026-12-15: tunnel encapsulation, erspan, GRE flags ──────
+// Attribute numbers are those of linux/if_tunnel.h (IFLA_GRE_*, IFLA_IPTUN_*),
+// written out here, not taken from the module's own constants.
+
+fn putTlv(gpa: Allocator, list: *std.ArrayList(u8), t: u16, payload: []const u8) !void {
+    var h: [4]u8 = undefined;
+    std.mem.writeInt(u16, h[0..2], @intCast(4 + payload.len), native_endian);
+    std.mem.writeInt(u16, h[2..4], t, native_endian);
+    try list.appendSlice(gpa, &h);
+    try list.appendSlice(gpa, payload);
+    while (list.items.len % 4 != 0) try list.append(gpa, 0);
+}
+
+fn findAttr(data: []const u8, t: u16) !?codec.Attr {
+    var it: codec.AttrIterator = .{ .buf = data };
+    while (try it.next()) |a| if (a.type == t) return a;
+    return null;
+}
+
+test "kinds: encapsulation, external and erspan are read from kernel bytes in any attribute order" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    // IFLA_IPTUN_ENCAP_TYPE 15, _FLAGS 16, _SPORT 17, _DPORT 18, _COLLECT_METADATA 19.
+    try putTlv(gpa, &list, 19, "");
+    try putTlv(gpa, &list, 18, "\xab\xcd");
+    try putTlv(gpa, &list, 17, "\x12\x34");
+    try putTlv(gpa, &list, 16, &std.mem.toBytes(@as(u16, 6)));
+    try putTlv(gpa, &list, 15, &std.mem.toBytes(@as(u16, 2)));
+    inline for (.{ "ipip", "sit", "ip6tnl" }) |kind| {
+        const info = try e.parseKindInfo(kind, list.items);
+        const enc = switch (info) {
+            .iptun => |v| v.encap,
+            .ip6tnl => |v| v.encap,
+            else => return error.TestWrongKind,
+        };
+        const ext_md = switch (info) {
+            .iptun => |v| v.collect_metadata,
+            .ip6tnl => |v| v.collect_metadata,
+            else => unreachable,
+        };
+        try testing.expectEqual(@as(u16, 2), enc.kind);
+        try testing.expectEqual(@as(u16, 6), enc.flags);
+        try testing.expectEqual(@as(u16, 0x1234), enc.sport);
+        try testing.expectEqual(@as(u16, 0xabcd), enc.dport);
+        try testing.expect(ext_md);
+    }
+    // IFLA_GRE_ENCAP_TYPE 14, _FLAGS 15, _SPORT 16, _DPORT 17, _COLLECT_METADATA 18;
+    // IFLA_GRE_ERSPAN_INDEX 21, _VER 22, _DIR 23, _HWID 24 — hwid first, version last.
+    list.clearRetainingCapacity();
+    try putTlv(gpa, &list, 24, &std.mem.toBytes(@as(u16, 0x1f)));
+    try putTlv(gpa, &list, 23, "\x01");
+    try putTlv(gpa, &list, 21, &std.mem.toBytes(@as(u32, 0x000abcde)));
+    try putTlv(gpa, &list, 22, "\x02");
+    try putTlv(gpa, &list, 18, "");
+    try putTlv(gpa, &list, 17, "\xab\xcd");
+    try putTlv(gpa, &list, 16, "\x12\x34");
+    try putTlv(gpa, &list, 15, &std.mem.toBytes(@as(u16, 6)));
+    try putTlv(gpa, &list, 14, &std.mem.toBytes(@as(u16, 2)));
+    const g = (try e.parseKindInfo("erspan", list.items)).gre;
+    try testing.expectEqual(@as(u16, 2), g.encap.kind);
+    try testing.expectEqual(@as(u16, 6), g.encap.flags);
+    try testing.expectEqual(@as(u16, 0x1234), g.encap.sport);
+    try testing.expectEqual(@as(u16, 0xabcd), g.encap.dport);
+    try testing.expect(g.collect_metadata);
+    const er = g.erspan.?;
+    try testing.expectEqual(@as(u8, 2), er.version);
+    try testing.expectEqual(@as(u32, 0x000abcde), er.index);
+    try testing.expectEqual(@as(u8, 1), er.dir);
+    try testing.expectEqual(@as(u16, 0x1f), er.hwid);
+    // ip6erspan reads the same erspan attributes and the external flag.
+    const g6 = (try e.parseKindInfo("ip6erspan", list.items)).ip6gre;
+    try testing.expect(g6.collect_metadata);
+    try testing.expectEqual(@as(u8, 2), g6.erspan.?.version);
+    try testing.expectEqual(@as(u32, 0x000abcde), g6.erspan.?.index);
+    try testing.expectEqual(@as(u8, 1), g6.erspan.?.dir);
+    try testing.expectEqual(@as(u16, 0x1f), g6.erspan.?.hwid);
+    // Without any erspan attribute there is no erspan record; the kind
+    // alone does not make one.
+    const plain = (try e.parseKindInfo("gre", "")).gre;
+    try testing.expect(plain.erspan == null and !plain.collect_metadata);
+}
+
+test "kinds: ENCAP_FLAGS is the OR of csum (1), csum6 (2) and remcsum (4)" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    const Case = struct { c: bool, c6: bool, r: bool, want: u16 };
+    for ([_]Case{
+        .{ .c = false, .c6 = false, .r = false, .want = 0 },
+        .{ .c = true, .c6 = false, .r = false, .want = 1 },
+        .{ .c = false, .c6 = true, .r = false, .want = 2 },
+        .{ .c = false, .c6 = false, .r = true, .want = 4 },
+        .{ .c = true, .c6 = true, .r = false, .want = 3 },
+        .{ .c = true, .c6 = false, .r = true, .want = 5 },
+        .{ .c = false, .c6 = true, .r = true, .want = 6 },
+        .{ .c = true, .c6 = true, .r = true, .want = 7 },
+    }) |c| {
+        list.clearRetainingCapacity();
+        try e.encodeIptun(gpa, &list, .{ .encap = .{ .kind = .fou, .csum = c.c, .csum6 = c.c6, .remcsum = c.r } }, null);
+        const a = (try findAttr(try dataOf(list.items), 16)).?; // IFLA_IPTUN_ENCAP_FLAGS
+        try testing.expectEqual(c.want, try a.asU16());
+    }
+}
+
+test "kinds: GRE_KEY marks the direction that has a key, GRE_SEQ both (RFC 2784/2890 flag bits)" {
+    const gpa = testing.allocator;
+    var list: std.ArrayList(u8) = .empty;
+    defer list.deinit(gpa);
+    // IFLA_GRE_IFLAGS 2, IFLA_GRE_OFLAGS 3; K bit 0x2000, S bit 0x1000, both big-endian.
+    const Case = struct { ik: ?u32, ok: ?u32, seq: bool, i: ?u16, o: ?u16 };
+    for ([_]Case{
+        .{ .ik = 7, .ok = null, .seq = false, .i = 0x2000, .o = null },
+        .{ .ik = null, .ok = 7, .seq = false, .i = null, .o = 0x2000 },
+        .{ .ik = null, .ok = null, .seq = true, .i = 0x1000, .o = 0x1000 },
+        .{ .ik = 7, .ok = null, .seq = true, .i = 0x3000, .o = 0x1000 },
+        .{ .ik = null, .ok = 7, .seq = true, .i = 0x1000, .o = 0x3000 },
+        .{ .ik = null, .ok = null, .seq = false, .i = null, .o = null },
+    }) |c| {
+        for ([_]bool{ false, true }) |six| {
+            list.clearRetainingCapacity();
+            if (six) {
+                try e.encodeIp6Gre(gpa, &list, .{ .ikey = c.ik, .okey = c.ok, .seq = c.seq }, null);
+            } else {
+                try e.encodeGre(gpa, &list, .{ .ikey = c.ik, .okey = c.ok, .seq = c.seq }, null);
+            }
+            const data = try dataOf(list.items);
+            const ia = try findAttr(data, 2);
+            const oa = try findAttr(data, 3);
+            try testing.expectEqual(c.i, if (ia) |a| try a.asBe16() else null);
+            try testing.expectEqual(c.o, if (oa) |a| try a.asBe16() else null);
+        }
+    }
+}
