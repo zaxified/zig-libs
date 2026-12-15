@@ -907,3 +907,17 @@ test "cancel needs token AND resource and keeps the others reachable" {
     try testing.expect(reg.notify("a", 2, 1, t0) != null);
     try testing.expect(reg.notify("c", 3, 1, t0) != null);
 }
+
+test "Registry: FIFO eviction keeps the newest entries, oldest first, over several rounds" {
+    var st: [2]Registry.Entry = undefined;
+    var r = Registry.init(&st);
+    _ = r.register("A", 1, 0, 0);
+    _ = r.register("B", 1, 0, 0);
+    _ = r.register("C", 1, 0, 0);
+    _ = r.register("D", 1, 0, 0);
+    try testing.expectEqual(@as(usize, 2), r.count());
+    try testing.expect(r.notify("A", 1, 1, 1) == null);
+    try testing.expect(r.notify("B", 1, 1, 1) == null);
+    try testing.expect(r.notify("C", 1, 1, 1) != null);
+    try testing.expect(r.notify("D", 1, 1, 1) != null);
+}

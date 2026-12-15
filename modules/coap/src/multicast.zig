@@ -138,3 +138,11 @@ test "All CoAP Nodes addresses (RFC 7252 §12.8)" {
     try testing.expectEqual(@as(u8, 0x02), all_coap_nodes_ipv6_link_local[1]);
     try testing.expectEqual(@as(u8, 0x05), all_coap_nodes_ipv6_site_local[1]);
 }
+
+test "responseDelayMs draws from the whole closed range 0..=leisure" {
+    var prng = std.Random.DefaultPrng.init(0x1234);
+    const rnd = prng.random();
+    var seen: [2]bool = @splat(false);
+    for (0..64) |_| seen[@intCast(responseDelayMs(rnd, 1))] = true;
+    try testing.expect(seen[0] and seen[1]);
+}

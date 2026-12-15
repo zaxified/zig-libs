@@ -878,3 +878,10 @@ test "Block.offset multiplies; split refuses start == len + 1; the assembler ref
     try testing.expect(b.isComplete());
     try testing.expectEqual(@as(usize, 32), b.payload().len);
 }
+
+test "Assembler.nextNum is len / size rounded down: a short non-final block does not count as a whole one" {
+    var buf: [64]u8 = undefined;
+    var a = Assembler.init(&buf);
+    try a.accept(.{ .num = 0, .more = true, .szx = 0 }, "0123456789abcde"); // 15 of 16 octets
+    try testing.expectEqual(@as(u32, 0), a.nextNum());
+}

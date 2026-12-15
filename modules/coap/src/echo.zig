@@ -433,3 +433,47 @@ test "Request-Tag: tag sets, limits, and collectTags over a parsed request" {
     const bad_opts = [_]coap.Option{.{ .number = options.number.request_tag, .value = "123456789" }};
     try testing.expectError(error.TooManyTags, collectTags(.{ .type = .confirmable, .code = .put, .message_id = 1, .options = &bad_opts }, &out));
 }
+
+test "Echo: the issued value is the big-endian time and a fixed HMAC-SHA-256 prefix (stateless across restarts)" {
+    var key: [32]u8 = undefined;
+    for (&key, 0..) |*b, i| b.* = @intCast(i);
+    var v: EchoVerifier = undefined;
+    EchoVerifier.init(&v, &key, 1000);
+    const val = v.issue(0x0102030405060708, 0x1112131415161718);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, val[0..8]);
+    // HMAC-SHA-256(key 00..1f, be64(time) || be64(peer)), first 16 octets (an independent HMAC implementation).
+    try testing.expectEqualSlices(u8, &.{ 0x07, 0x21, 0x5b, 0x99, 0x8b, 0x9a, 0x99, 0x0c, 0x5c, 0xc6, 0xa1, 0x60, 0xe9, 0x18, 0x0b, 0x48 }, val[8..]);
+}
+
+test "RequestTagTracker: limits at equality, block order right after the start, dropPeer only drops its own" {
+    var st: [4]RequestTagTracker.Entry = undefined;
+    var t = RequestTagTracker.init(&st);
+    const b8 = "01234567";
+    const four = [_][]const u8{ b8, b8, "a", "" };
+    const five = [_][]const u8{ b8, b8, "a", "", "x" };
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(1, 10, &four, .{ .num = 0, .more = true, .szx = 2 }));
+    try testing.expectError(error.TooManyTags, t.onBlock(1, 10, &five, .{ .num = 0, .more = true, .szx = 2 }));
+    try testing.expectError(error.TooManyTags, t.onBlock(1, 10, &.{"012345678"}, .{ .num = 0, .more = true, .szx = 2 }));
+    // NUM 2 right after the start skips block 1.
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &four, .{ .num = 2, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(1, 10, &four, .{ .num = 1, .more = true, .szx = 2 }));
+    // A second peer, then dropping the first leaves it alone.
+    try testing.expectEqual(RequestTagTracker.Verdict.started, try t.onBlock(2, 11, &.{"z"}, .{ .num = 0, .more = true, .szx = 2 }));
+    try testing.expectEqual(@as(usize, 2), t.count());
+    t.dropPeer(1);
+    try testing.expectEqual(@as(usize, 1), t.count());
+    try testing.expectEqual(RequestTagTracker.Verdict.accept, try t.onBlock(2, 11, &.{"z"}, .{ .num = 1, .more = true, .szx = 2 }));
+    try testing.expectEqual(RequestTagTracker.Verdict.no_operation, try t.onBlock(1, 10, &four, .{ .num = 2, .more = true, .szx = 2 }));
+}
+
+test "collectTags: a table exactly as large as the tags holds them" {
+    const req: coap.Message = .{ .type = .confirmable, .code = .put, .message_id = 1, .options = &.{
+        .{ .number = options.number.request_tag, .value = "a" },
+        .{ .number = options.number.request_tag, .value = "b" },
+    } };
+    var two: [2][]const u8 = undefined;
+    const got = try collectTags(req, &two);
+    try testing.expectEqual(@as(usize, 2), got.len);
+    var one: [1][]const u8 = undefined;
+    try testing.expectError(error.TooManyTags, collectTags(req, &one));
+}
