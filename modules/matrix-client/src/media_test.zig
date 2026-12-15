@@ -9,6 +9,7 @@
 const std = @import("std");
 const net = std.Io.net;
 const testing = std.testing;
+const Allocator = std.mem.Allocator;
 const testkit = @import("testkit");
 const media = @import("media.zig");
 const client = @import("client.zig");
@@ -233,6 +234,11 @@ const Rig = struct {
     refusal: client.Refusal = undefined,
 
     fn start(r: *Rig, replies: []const []const u8) !void {
+        return r.startWith(testing.allocator, "A1", replies);
+    }
+
+    /// `gpa` is the client's; `token` its access token.
+    fn startWith(r: *Rig, gpa: Allocator, token: []const u8, replies: []const []const u8) !void {
         r.threaded = .init(testing.allocator, .{});
         errdefer r.threaded.deinit();
         const io = r.threaded.io();
@@ -242,8 +248,8 @@ const Rig = struct {
         r.loop = .{ .io = io, .server = listener, .replies = replies };
         r.thread = try std.Thread.spawn(.{}, Loop.run, .{&r.loop});
         var url: [48]u8 = undefined;
-        r.c = try .init(io, testing.allocator, try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/hs", .{r.port}), .{ .allow_plain_http = true });
-        try r.c.restore(.{ .user_id = "@me:example.org", .device_id = "DEV", .access_token = "A1", .refresh_token = "R1" });
+        r.c = try .init(io, gpa, try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/hs", .{r.port}), .{ .allow_plain_http = true });
+        try r.c.restore(.{ .user_id = "@me:example.org", .device_id = "DEV", .access_token = token, .refresh_token = "R1" });
         r.arena = .init(testing.allocator);
     }
 
@@ -571,4 +577,46 @@ test "the stall limit holds on the body behind a redirect" {
     var refusal: client.Refusal = undefined;
     try testing.expectError(error.Timeout, pacedClient(io, home.socket.address.getPort(), .{ .stall_ms = 200 }, &out.writer, &refusal));
     try testing.expectEqualStrings("01234", out.written());
+}
+
+test "no access token is left in freed memory after an upload" {
+    // As the same test of the OAuth login: where `Allocator.free` fills a block
+    // itself (Debug, ReleaseSafe) this sees nothing; ReleaseFast judges.
+    const token = "syt_UploadTokenThatIsLongEnough0123456789";
+    const Watch = struct {
+        var found = false;
+        var frees: usize = 0;
+
+        fn look(memory: []const u8) void {
+            frees += 1;
+            if (std.mem.find(u8, memory, token) != null) found = true;
+        }
+        fn alloc(_: *anyopaque, n: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+            return testing.allocator.rawAlloc(n, al, ra);
+        }
+        fn resize(_: *anyopaque, m: []u8, al: std.mem.Alignment, n: usize, ra: usize) bool {
+            if (n < m.len) look(m[n..]);
+            return testing.allocator.rawResize(m, al, n, ra);
+        }
+        fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+            return null;
+        }
+        fn free(_: *anyopaque, m: []u8, al: std.mem.Alignment, ra: usize) void {
+            look(m);
+            testing.allocator.rawFree(m, al, ra);
+        }
+    };
+    Watch.found = false;
+    Watch.frees = 0;
+    const watch: Allocator = .{ .ptr = undefined, .vtable = &.{ .alloc = Watch.alloc, .resize = Watch.resize, .remap = Watch.remap, .free = Watch.free } };
+    {
+        var r: Rig = undefined;
+        try r.startWith(watch, token, &.{answer("200 OK", "{\"content_uri\":\"mxc://example.org/AbC\"}")});
+        defer r.stop();
+        var src: std.Io.Reader = .fixed("hello");
+        _ = try r.c.upload(r.arena.allocator(), null, "text/plain", &src, 5, &r.refusal);
+        try testing.expect(std.mem.find(u8, r.loop.seen[0].headText(), "Authorization: Bearer " ++ token ++ "\r\n") != null);
+    }
+    try testing.expect(Watch.frees > 5);
+    try testing.expect(!Watch.found);
 }
