@@ -138,6 +138,7 @@ test {
     _ = @import("interop_replay_test.zig");
     _ = @import("wkt.zig");
     _ = @import("core_test.zig");
+    _ = @import("boundary_test.zig");
     _ = @import("fuzz_test.zig");
 }
 

@@ -445,12 +445,18 @@ fn varintOf(comptime kind: Kind, comptime E: type, elem: E) u64 {
 /// proto3 implicit presence: a singular scalar equal to its type default is
 /// not transmitted at all. (An `optional` field has explicit presence and is
 /// transmitted whenever it is non-null, default value or not.)
+/// A float or double is the default only when its bit pattern is zero: the
+/// proto3 language guide ("Default Field Values") says "If a float or double
+/// value is set to +0 it will not be serialized, but -0 is considered distinct
+/// and will be serialized", and `-0.0 == 0` in IEEE 754 would drop it.
 fn isDefault(comptime kind: Kind, comptime E: type, elem: E) bool {
     return switch (kind) {
         .string, .bytes => elem.len == 0,
         .bool => !elem,
         .@"enum" => @backingInt(elem) == 0,
         .message => comptime unreachable, // singular message is always optional
+        .float => @as(u32, @bitCast(elem)) == 0,
+        .double => @as(u64, @bitCast(elem)) == 0,
         else => elem == 0,
     };
 }
