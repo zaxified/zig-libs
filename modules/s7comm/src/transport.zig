@@ -507,3 +507,95 @@ test "a peer that sends the header and then goes silent does not hang the body r
     if (!returned) std.debug.print("F2: the body read was still parked 20 s past its 300 ms bound\n", .{});
     try testing.expectError(error.ReadFailed, result);
 }
+
+// ── TcpTransport framing over a real socket (mutation audit) ────────────────
+
+fn rawSend(peer: std.Io.net.Stream, bytes: []const u8) void {
+    _ = std.os.linux.write(peer.socket.handle, bytes.ptr, bytes.len);
+}
+
+test "TcpTransport.read: whole packets, exact buffers, idle rounds and closes" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fx = try SilentPeer.open(io, &server);
+    defer fx.close(io);
+    fx.tt.setReadTimeout(2000);
+    const tr = fx.tt.transport();
+
+    // A packet whose total equals the buffer is delivered whole.
+    rawSend(fx.peer, &[_]u8{ 0x03, 0x00, 0x00, 0x07, 0xAA, 0xBB, 0xCC });
+    var buf: [7]u8 = undefined;
+    try testing.expectEqual(@as(usize, 7), try tr.read(&buf));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x03, 0x00, 0x00, 0x07, 0xAA, 0xBB, 0xCC }, &buf);
+    // The same packet in two halves, with the timeout still armed.
+    rawSend(fx.peer, &[_]u8{ 0x03, 0x00, 0x00, 0x07, 0xAA });
+    rawSend(fx.peer, &[_]u8{ 0xBB, 0xCC });
+    try testing.expectEqual(@as(usize, 7), try tr.read(&buf));
+    // A packet bigger than the caller's buffer, and a buffer too small for the header.
+    rawSend(fx.peer, &[_]u8{ 0x03, 0x00, 0x00, 0x08, 1, 2, 3, 4 });
+    try testing.expectError(error.ReadFailed, tr.read(&buf));
+    try testing.expectError(error.ReadFailed, tr.read(buf[0..3]));
+}
+
+test "TcpTransport.read: a silent peer is an idle round (0), a close is EndOfStream or a failure" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fx = try SilentPeer.open(io, &server);
+    defer fx.tt.close();
+    fx.tt.setReadTimeout(100);
+    const tr = fx.tt.transport();
+    var buf: [64]u8 = undefined;
+    try testing.expectEqual(@as(usize, 0), try tr.read(&buf));
+    // The peer closes in the middle of a packet.
+    rawSend(fx.peer, &[_]u8{ 0x03, 0x00, 0x00, 0x0A, 1, 2 });
+    fx.peer.close(io);
+    try testing.expectError(error.ReadFailed, tr.read(&buf));
+}
+
+test "TcpTransport.read: a clean close before any packet is EndOfStream" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fx = try SilentPeer.open(io, &server);
+    defer fx.tt.close();
+    fx.peer.close(io);
+    var buf: [64]u8 = undefined;
+    try testing.expectError(error.EndOfStream, fx.tt.transport().read(&buf));
+}
+
+test "pump delivers in both directions" {
+    var a: LoopTransport = .{};
+    var b: LoopTransport = .{};
+    try b.transport().write("to-a");
+    pump(&a, &b);
+    var buf: [8]u8 = undefined;
+    const n = try a.transport().read(&buf);
+    try testing.expectEqualSlices(u8, "to-a", buf[0..n]);
+    try a.transport().write("to-b");
+    pump(&a, &b);
+    const m = try b.transport().read(&buf);
+    try testing.expectEqualSlices(u8, "to-b", buf[0..m]);
+}
+
+test "TcpTransport.write puts the bytes on the wire" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fx = try SilentPeer.open(io, &server);
+    defer fx.close(io);
+    try fx.tt.transport().write("hello");
+    var b: [8]u8 = undefined;
+    const n = std.os.linux.read(fx.peer.socket.handle, &b, b.len);
+    try testing.expectEqual(@as(usize, 5), n);
+    try testing.expectEqualSlices(u8, "hello", b[0..5]);
+}

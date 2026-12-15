@@ -307,3 +307,12 @@ test "fuzz driver: S7COMM_FUZZ (fuzzParse)" {
 test "fuzz harness: fuzzParse, 400 seeds, reaches every outcome" {
     try fuzzParseMark.reach(fuzzParse, "s7comm-s7plus_path-parse", 400);
 }
+
+test "parse: the component array is filled to its last slot, one slot less is an error" {
+    var two: [2]Component = undefined;
+    const p = try parse("\"A\".b.c", &two);
+    try testing.expectEqual(@as(usize, 2), p.components.len);
+    var one: [1]Component = undefined;
+    try testing.expectError(error.TooManyComponents, parse("\"A\".b.c", &one));
+    try testing.expectError(error.TooManyComponents, parse("\"A\".b[1]", &one));
+}

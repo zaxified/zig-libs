@@ -886,6 +886,105 @@ test "sub-header decode rejects hostile input" {
     }));
 }
 
+test "Param: response layout octet by octet, and the buffer sizes of both encoders" {
+    const p: Param = .{
+        .message_type = .response,
+        .function_group = .cpu_functions,
+        .subfunction = 0x01,
+        .sequence = 0x07,
+        .data_unit_ref = 0x21,
+        .last_data_unit = .more_follows,
+        .error_code = 0xD602,
+    };
+    var buf: [12]u8 = undefined;
+    const enc = try p.encodeResponse(&buf);
+    // 8 = response nibble, 4 = CPU functions group; the length octet counts what follows (8).
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x01, 0x12, 0x08, 0x12, 0x84, 0x01, 0x07, 0x21, 0x01, 0xD6, 0x02 }, enc);
+    const back = try Param.decode(enc);
+    try testing.expectEqual(@as(u8, 0x21), back.data_unit_ref);
+    try testing.expectEqual(LastDataUnit.more_follows, back.last_data_unit);
+    try testing.expectEqual(@as(u16, 0xD602), back.error_code);
+    try testing.expectError(error.BufferTooSmall, p.encodeResponse(buf[0..11]));
+    var req: [8]u8 = undefined;
+    _ = try p.encodeRequest(&req);
+    try testing.expectError(error.BufferTooSmall, p.encodeRequest(req[0..7]));
+}
+
+test "DataBlock.encode: bit-counted sizes carry the length in bits, buffers are exact" {
+    var buf: [6]u8 = undefined;
+    const e = try DataBlock.encode(.success, .byte_word_dword, &[_]u8{ 0x12, 0x34 }, &buf);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0x04, 0x00, 0x10, 0x12, 0x34 }, e);
+    const o = try DataBlock.encode(.success, .octet_string, &[_]u8{ 0x12, 0x34 }, &buf);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0x09, 0x00, 0x02, 0x12, 0x34 }, o);
+    try testing.expectError(error.BufferTooSmall, DataBlock.encode(.success, .byte_word_dword, &[_]u8{ 0x12, 0x34 }, buf[0..5]));
+}
+
+test "SZL: request/response buffers, record access bounds, the 8-octet minimum" {
+    var b4: [4]u8 = undefined;
+    _ = try (SzlRequest{ .id = 0x0011 }).encode(&b4);
+    try testing.expectError(error.BufferTooSmall, (SzlRequest{ .id = 0x0011 }).encode(b4[0..3]));
+    // A header-only response (no records) is eight octets and decodes.
+    const empty = try SzlResponse.decode(&[_]u8{ 0x00, 0x11, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00 });
+    try testing.expectEqual(@as(usize, 0), empty.records.len);
+    // Encoding: header plus records; exact buffer fits, one less does not.
+    const h: SzlHeader = .{ .id = 0x0011, .index = 1, .record_length = 2, .record_count = 1 };
+    var b10: [10]u8 = undefined;
+    const enc = try SzlResponse.encode(h, &[_]u8{ 0xAB, 0xCD }, &b10);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x11, 0x00, 0x01, 0x00, 0x02, 0x00, 0x01, 0xAB, 0xCD }, enc);
+    try testing.expectError(error.BufferTooSmall, SzlResponse.encode(h, &[_]u8{ 0xAB, 0xCD }, b10[0..9]));
+    // record(): zero record length, an index at/after the count, and a table
+    // shorter than the header claims all give null. (Built by hand: decode would
+    // refuse such a response, but the accessor must not read past the table.)
+    const zero_len: SzlResponse = .{ .header = .{ .id = 0, .index = 0, .record_length = 0, .record_count = 1 }, .records = &[_]u8{ 1, 2, 3, 4 } };
+    try testing.expect(zero_len.record(0) == null);
+    const spare: SzlResponse = .{ .header = .{ .id = 0, .index = 0, .record_length = 2, .record_count = 2 }, .records = &[_]u8{ 1, 2, 3, 4, 5, 6 } };
+    try testing.expect(spare.record(1) != null);
+    try testing.expect(spare.record(2) == null);
+    const short: SzlResponse = .{ .header = .{ .id = 0, .index = 0, .record_length = 4, .record_count = 2 }, .records = &[_]u8{ 1, 2, 3, 4, 5, 6 } };
+    try testing.expect(short.record(0) != null);
+    try testing.expect(short.record(1) == null);
+    // The CPU status octet sits at record offset 3; a 3-octet record has none.
+    const r3: SzlResponse = .{ .header = .{ .id = 0, .index = 0, .record_length = 3, .record_count = 1 }, .records = &[_]u8{ 0, 0, 0 } };
+    try testing.expect(cpuStatusFrom(r3) == null);
+    const r4: SzlResponse = .{ .header = .{ .id = 0, .index = 0, .record_length = 4, .record_count = 1 }, .records = &[_]u8{ 0, 0, 0, 0x08 } };
+    try testing.expectEqual(CpuStatus.run, cpuStatusFrom(r4).?);
+}
+
+test "block service buffers, unknown types, block-info request digits" {
+    const counts: BlockCounts = .{ .ob = 1, .db = 2 };
+    try testing.expectEqual(@as(u16, 0), counts.of(@fromBackingInt(0x77)));
+    var exact: [28]u8 = undefined; // seven types, four octets each
+    _ = try counts.encode(&exact);
+    try testing.expectError(error.BufferTooSmall, counts.encode(exact[0..27]));
+    var e4: [4]u8 = undefined;
+    _ = try (BlockEntry{ .number = 1 }).encode(&e4);
+    try testing.expectError(error.BufferTooSmall, (BlockEntry{ .number = 1 }).encode(e4[0..3]));
+    _ = try encodeListOfTypeRequest(.db, &e4);
+    try testing.expectError(error.BufferTooSmall, encodeListOfTypeRequest(.db, e4[0..3]));
+    // Block-info request: marker, type, then five ASCII digits of the number.
+    const nine = "\x30\x41" ++ "\x30" ++ "00009" ++ "A";
+    try testing.expectEqual(@as(u16, 9), (try decodeBlockInfoRequest(nine)).number);
+    const top = "\x30\x41" ++ "\x30" ++ "65535" ++ "A";
+    try testing.expectEqual(@as(u16, 65535), (try decodeBlockInfoRequest(top)).number);
+    const over = "\x30\x41" ++ "\x30" ++ "65536" ++ "A";
+    try testing.expectError(error.BadBlockInfo, decodeBlockInfoRequest(over));
+    const colon = "\x30\x41" ++ "\x30" ++ "0000:" ++ "A";
+    try testing.expectError(error.BadBlockInfo, decodeBlockInfoRequest(colon));
+    // BlockInfo is 78 octets.
+    var b78: [78]u8 = undefined;
+    const info: BlockInfo = .{ .block_type = .db, .number = 1 };
+    _ = try info.encode(&b78);
+    try testing.expectError(error.BufferTooSmall, info.encode(b78[0..77]));
+}
+
+test "DateTime refuses months outside 1..12" {
+    const ok: DateTime = .{ .year = 2024, .month = 12, .day = 1 };
+    try ok.validate();
+    try (DateTime{ .year = 2024, .month = 1, .day = 1 }).validate();
+    try testing.expectError(error.BadDateTime, (DateTime{ .year = 2024, .month = 0, .day = 1 }).validate());
+    try testing.expectError(error.BadDateTime, (DateTime{ .year = 2024, .month = 13, .day = 1 }).validate());
+}
+
 test "SZL response decode and record access" {
     // Header: id 0x0011, index 0, record length 0x1C, 2 records.
     var wire: [8 + 56]u8 = undefined;

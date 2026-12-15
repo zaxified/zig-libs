@@ -293,6 +293,85 @@ test "framer refuses a feed its storage cannot hold, and waits for a packet one 
     try testing.expectEqualSlices(u8, &[_]u8{ 0x02, 0xF0, 0x80 }, (try f.next()).?.payload);
 }
 
+test "encode into a buffer of exactly the frame size succeeds, one octet short fails" {
+    const payload = [_]u8{ 0xAA, 0xBB, 0xCC };
+    var exact: [7]u8 = undefined;
+    const frame = try encode(&payload, &exact);
+    try testing.expectEqual(@as(usize, 7), frame.len);
+    var short: [6]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, encode(&payload, &short));
+}
+
+test "the smallest legal packet (total 5, one payload octet) decodes and peeks" {
+    const p = [_]u8{ 0x03, 0x00, 0x00, 0x05, 0x77 };
+    const pkt = try decode(&p);
+    try testing.expectEqual(@as(usize, 5), pkt.total_len);
+    try testing.expectEqualSlices(u8, &[_]u8{0x77}, pkt.payload);
+    try testing.expectEqual(@as(usize, 5), try peekLength(&p));
+}
+
+test "peekLength applies the same header checks as decode, without needing the payload" {
+    try testing.expectError(error.ShortPacket, peekLength(&[_]u8{ 0x03, 0x00, 0x00 }));
+    try testing.expectError(error.BadVersion, peekLength(&[_]u8{ 0x04, 0x00, 0x00, 0x09 }));
+    try testing.expectError(error.ReservedNotZero, peekLength(&[_]u8{ 0x03, 0x01, 0x00, 0x09 }));
+    try testing.expectError(error.LengthTooSmall, peekLength(&[_]u8{ 0x03, 0x00, 0x00, 0x04 }));
+    try testing.expectEqual(@as(usize, 9), try peekLength(&[_]u8{ 0x03, 0x00, 0x00, 0x09 }));
+    // The announced length is a 16-bit big-endian number.
+    try testing.expectEqual(@as(usize, 0x0102), try peekLength(&[_]u8{ 0x03, 0x00, 0x01, 0x02 }));
+}
+
+test "framer: reset forgets everything, a feed that exactly fills the storage is accepted" {
+    var storage: [8]u8 = undefined;
+    var f = Framer.init(&storage);
+    try f.feed(&[_]u8{ 0x03, 0x00, 0x00, 0x08, 1, 2, 3, 4 }); // fills all 8 octets
+    try testing.expectEqual(@as(usize, 8), f.pending());
+    // A packet whose total equals the storage size is accepted, not refused.
+    const pkt = (try f.next()).?;
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4 }, pkt.payload);
+    try f.feed(&[_]u8{ 0x03, 0x00, 0x00, 0x08, 9, 9 });
+    try testing.expectEqual(@as(usize, 6), f.pending());
+    f.reset();
+    try testing.expectEqual(@as(usize, 0), f.pending());
+    try testing.expect((try f.next()) == null);
+}
+
+test "framer compacts consumed octets only when it must, and keeps the pending ones intact" {
+    var storage: [12]u8 = undefined;
+    var f = Framer.init(&storage);
+    // First packet: total 6 (payload 2). Then 3 octets of a second packet (total 7).
+    try f.feed(&[_]u8{ 0x03, 0x00, 0x00, 0x06, 0xA1, 0xA2, 0x03, 0x00, 0x00, 0x07, 0xB1 });
+    const first = (try f.next()).?;
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xA1, 0xA2 }, first.payload);
+    try testing.expectEqual(@as(usize, 5), f.pending());
+    // 11 + 2 > 12: the 6 consumed octets must be reclaimed for this feed to fit.
+    try f.feed(&[_]u8{ 0xB2, 0xB3 });
+    try testing.expectEqual(@as(usize, 7), f.pending());
+    const second = (try f.next()).?;
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xB1, 0xB2, 0xB3 }, second.payload);
+    try testing.expectEqual(@as(usize, 0), f.pending());
+    // After the compaction the write position is right: one more whole packet fits.
+    try f.feed(&[_]u8{ 0x03, 0x00, 0x00, 0x05, 0xC1 });
+    try testing.expectEqualSlices(u8, &[_]u8{0xC1}, (try f.next()).?.payload);
+}
+
+test "framer: reset after consumed packets clears the read position, a feed may fill the storage after compaction" {
+    var storage: [12]u8 = undefined;
+    var f = Framer.init(&storage);
+    try f.feed(&[_]u8{ 0x03, 0x00, 0x00, 0x06, 0xA1, 0xA2, 0x03, 0x00, 0x00, 0x07, 0xB1 });
+    _ = (try f.next()).?;
+    // 5 octets pending after the first packet; 11 + 7 > 12 forces compaction, and 5 + 7 = 12 fits exactly.
+    try f.feed(&[_]u8{ 0xB2, 0xB3, 1, 2, 3, 4, 5 });
+    try testing.expectEqual(@as(usize, 12), f.pending());
+    var g = Framer.init(&storage);
+    try g.feed(&[_]u8{ 0x03, 0x00, 0x00, 0x06, 0xA1, 0xA2 });
+    _ = (try g.next()).?;
+    g.reset();
+    try testing.expectEqual(@as(usize, 0), g.pending());
+    var twelve: [12]u8 = @splat(0);
+    try g.feed(&twelve);
+    try testing.expectEqual(@as(usize, 12), g.pending());
+}
+
 test "framer surfaces a bad version rather than resynchronising" {
     var storage: [64]u8 = undefined;
     var f = Framer.init(&storage);

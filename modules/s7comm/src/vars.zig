@@ -182,6 +182,48 @@ test "decodeRequest refuses a count that disagrees with the item octets" {
     try testing.expectError(error.ShortParameters, decodeRequest(&[_]u8{0x04}));
 }
 
+test "request item iterator and decodeRequest edges" {
+    // One item announced, eleven octets present: ShortItem, not a panic.
+    var it: ItemIterator = .{ .bytes = &.{}, .remaining = 1 };
+    try testing.expectError(error.ShortItem, it.next());
+    var buf: [12]u8 = undefined;
+    const one: items.Item = .{ .count = 1, .area = .db, .address = 0 };
+    _ = try one.encode(&buf);
+    var it11: ItemIterator = .{ .bytes = buf[0..11], .remaining = 1 };
+    try testing.expectError(error.ShortItem, it11.next());
+    var it12: ItemIterator = .{ .bytes = &buf, .remaining = 1 };
+    try testing.expect((try it12.next()) != null);
+    // Exactly two octets: a read with zero items is well-formed, one octet is not.
+    const r = try decodeRequest(&[_]u8{ 0x04, 0x00 });
+    try testing.expectEqual(@as(u8, 0), r.count);
+    try testing.expectError(error.ShortParameters, decodeRequest(&[_]u8{0x04}));
+    try testing.expectError(error.ShortParameters, decodeReply(&[_]u8{0x04}));
+    try testing.expectEqual(@as(u8, 7), (try decodeReply(&[_]u8{ 0x05, 0x07 })).count);
+}
+
+test "encodeRequest: 255 items is the limit, buffers are checked exactly" {
+    const one: items.Item = .{ .count = 1, .area = .db, .address = 0 };
+    const list: [256]items.Item = @splat(one);
+    var big: [2 + 255 * 12]u8 = undefined;
+    const enc = try encodeRequest(.read_var, list[0..255], &big);
+    try testing.expectEqual(@as(usize, 2 + 255 * 12), enc.len);
+    try testing.expectEqual(@as(u8, 255), enc[1]);
+    try testing.expectError(error.TooManyItems, encodeRequest(.read_var, &list, &big));
+    var small: [2 + 12]u8 = undefined;
+    _ = try encodeRequest(.read_var, list[0..1], &small);
+    try testing.expectError(error.BufferTooSmall, encodeRequest(.read_var, list[0..1], small[0..13]));
+    var two: [2]u8 = undefined;
+    _ = try encodeReply(.read_var, 3, &two);
+    try testing.expectError(error.BufferTooSmall, encodeReply(.read_var, 3, two[0..1]));
+}
+
+test "encodeRequest with no items still needs its two octets" {
+    var one: [1]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, encodeRequest(.read_var, &.{}, &one));
+    var two: [2]u8 = undefined;
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x04, 0x00 }, try encodeRequest(.read_var, &.{}, &two));
+}
+
 test "reply parameters" {
     var buf: [4]u8 = undefined;
     try testing.expectEqualSlices(u8, &[_]u8{ 0x05, 0x02 }, try encodeReply(.write_var, 2, &buf));

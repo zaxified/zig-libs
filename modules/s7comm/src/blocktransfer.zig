@@ -317,6 +317,112 @@ fn hexBuf(comptime s: []const u8) [s.len / 2]u8 {
 
 const db1 = FileName{ .block_type = .db, .number = 1, .destination = 'A' };
 
+test "every decoder refuses each single deviation of the wire layout" {
+    var buf: [64]u8 = undefined;
+    // Start upload request: length, function octet, name-length octet, name marker.
+    const su = try encodeStartUpload(db1, &buf);
+    try testing.expectEqual(db1, try decodeStartUpload(su));
+    var mu: [32]u8 = undefined;
+    @memcpy(mu[0..su.len], su);
+    try testing.expectError(error.BadBlockTransfer, decodeStartUpload(mu[0 .. su.len + 1]));
+    try testing.expectError(error.BadBlockTransfer, decodeStartUpload(mu[0 .. su.len - 1]));
+    mu[0] = fn_upload;
+    try testing.expectError(error.BadBlockTransfer, decodeStartUpload(mu[0..su.len]));
+    mu[0] = fn_start_upload;
+    mu[8] = 8;
+    try testing.expectError(error.BadBlockTransfer, decodeStartUpload(mu[0..su.len]));
+    mu[8] = name_len;
+    mu[9] = '-'; // the file name must open with '_'
+    try testing.expectError(error.BadBlockTransfer, decodeStartUpload(mu[0..su.len]));
+    // Upload reply: id, then a length-prefixed run of at most nine digits.
+    var r = [_]u8{ 0x1D, 0, 1, 0, 0, 0, 0, 7, 1, '5' };
+    try testing.expectEqual(@as(u32, 5), (try decodeStartUploadReply(&r)).length);
+    try testing.expectEqual(@as(u32, 7), (try decodeStartUploadReply(&r)).id);
+    try testing.expectError(error.BadBlockTransfer, decodeStartUploadReply(r[0..9]));
+    r[0] = fn_upload;
+    try testing.expectError(error.BadBlockTransfer, decodeStartUploadReply(&r));
+    const nine = [_]u8{ 0x1D, 0, 1, 0, 0, 0, 0, 1, 9, '0', '0', '0', '0', '0', '0', '1', '2', '3' };
+    try testing.expectEqual(@as(u32, 123), (try decodeStartUploadReply(&nine)).length);
+    const ten = [_]u8{ 0x1D, 0, 1, 0, 0, 0, 0, 1, 10, '0', '0', '0', '0', '0', '0', '0', '1', '2', '3' };
+    try testing.expectError(error.BadBlockTransfer, decodeStartUploadReply(&ten));
+    // Chunk parameters: exactly two octets, the right function, a 0/1 flag.
+    try testing.expectEqual(true, try decodeChunkParams(&[_]u8{ fn_upload, 1 }, fn_upload));
+    try testing.expectError(error.BadBlockTransfer, decodeChunkParams(&[_]u8{ fn_upload, 0, 0 }, fn_upload));
+    try testing.expectError(error.BadBlockTransfer, decodeChunkParams(&[_]u8{ fn_end_upload, 0 }, fn_upload));
+    try testing.expectError(error.BadBlockTransfer, decodeChunkParams(&[_]u8{ fn_upload, 2 }, fn_upload));
+    // Chunk framing: 4-octet header ending 00 FB, the length field counts the payload.
+    try testing.expectError(error.BadBlockTransfer, decodeChunk(&[_]u8{ 0, 0, 0 }));
+    try testing.expectError(error.BadBlockTransfer, decodeChunk(&[_]u8{ 0, 0, 1, 0xFB }));
+    try testing.expectError(error.BadBlockTransfer, decodeChunk(&[_]u8{ 0, 0, 0, 0xFA }));
+    try testing.expectEqual(@as(usize, 0), (try decodeChunk(&[_]u8{ 0, 0, 0, 0xFB })).len);
+    // Insert (_INSE): the service name, the argument length 10, and the two fixed octets.
+    const ins = try encodeInsert(db1, &buf);
+    try testing.expectEqual(db1, try decodeInsert(ins));
+    var im: [27]u8 = undefined;
+    @memcpy(im[0..ins.len], ins);
+    im[25] = 'X';
+    try testing.expectError(error.BadBlockTransfer, decodeInsert(im[0..ins.len]));
+    im[25] = 'E';
+    im[10] = 2;
+    try testing.expectError(error.BadBlockTransfer, decodeInsert(im[0..ins.len]));
+    im[10] = 1;
+    im[11] = 1;
+    try testing.expectError(error.BadBlockTransfer, decodeInsert(im[0..ins.len]));
+    im[11] = 0;
+    // An argument length of 11 with one filler octet is a consistent PI request, still not an insert.
+    @memcpy(im[0..20], ins[0..20]);
+    im[9] = 11;
+    im[20] = 0;
+    @memcpy(im[21..27], ins[20..26]);
+    try testing.expect(piServiceName(im[0..27]) != null);
+    try testing.expectError(error.BadBlockTransfer, decodeInsert(im[0..27]));
+}
+
+test "PI service name: smallest and just-too-short parameter blocks" {
+    // Ten header octets and an empty service name (length octet 0): eleven octets.
+    const empty = [_]u8{ 0x28, 0, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0 };
+    try testing.expectEqual(@as(usize, 0), piServiceName(&empty).?.len);
+    try testing.expect(piServiceName(empty[0..10]) == null);
+    // Argument length 1 puts the service-name length octet exactly one past the end.
+    const past = [_]u8{ 0x28, 0, 0, 0, 0, 0, 0, 0xFD, 0, 1, 1 };
+    try testing.expect(piServiceName(&past) == null);
+    try testing.expect(piServiceName(&[_]u8{ 0x29, 0, 0, 0, 0, 0, 0, 0xFD, 0, 0, 0 }) == null);
+}
+
+test "block transfer encoders: limits and exact buffers" {
+    var big: [64]u8 = undefined;
+    // Start upload reply: lengths up to 9 999 999, a 16-octet buffer.
+    _ = try encodeStartUploadReply(1, max_upload_len, &big);
+    try testing.expectError(error.BadBlockTransfer, encodeStartUploadReply(1, max_upload_len + 1, &big));
+    _ = try encodeStartUploadReply(1, 5, big[0..16]);
+    try testing.expectError(error.BufferTooSmall, encodeStartUploadReply(1, 5, big[0..15]));
+    // Download request: both lengths up to 999 999 (six digits), a 32-octet buffer.
+    _ = try encodeRequestDownload(db1, max_download_len, max_download_len, &big);
+    try testing.expectError(error.BadBlockTransfer, encodeRequestDownload(db1, max_download_len + 1, 0, &big));
+    try testing.expectError(error.BadBlockTransfer, encodeRequestDownload(db1, 0, max_download_len + 1, &big));
+    _ = try encodeRequestDownload(db1, 1, 1, big[0..32]);
+    try testing.expectError(error.BufferTooSmall, encodeRequestDownload(db1, 1, 1, big[0..31]));
+    // Buffers of the fixed-size encoders.
+    try testing.expectError(error.BufferTooSmall, encodeStartUpload(db1, big[0..17]));
+    try testing.expectError(error.BufferTooSmall, encodeIdJob(fn_upload, 1, big[0..7]));
+    _ = try encodeIdJob(fn_upload, 1, big[0..8]);
+    try testing.expectError(error.BufferTooSmall, encodeChunkParams(fn_upload, true, big[0..1]));
+    _ = try encodeChunkParams(fn_upload, true, big[0..2]);
+    try testing.expectError(error.BufferTooSmall, encodeBlockJob(fn_end_upload, 1, db1, big[0..17]));
+    _ = try encodeBlockJob(fn_end_upload, 1, db1, big[0..18]);
+    try testing.expectError(error.BufferTooSmall, encodeInsert(db1, big[0..25]));
+    _ = try encodeInsert(db1, big[0..26]);
+    // Chunks: 0xFFFF payload octets is the most the 16-bit length holds.
+    const payload = try testing.allocator.alloc(u8, 0x10000);
+    defer testing.allocator.free(payload);
+    @memset(payload, 0x5A);
+    try testing.expectError(error.BufferTooSmall, encodeChunk(payload[0..0xFFFF], &big));
+    try testing.expectError(error.BadBlockTransfer, encodeChunk(payload, &big));
+    try testing.expectError(error.BufferTooSmall, encodeChunk(payload[0..2], big[0..5]));
+    const c = try encodeChunk(payload[0..2], big[0..6]);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x00, 0x02, 0x00, 0xFB, 0x5A, 0x5A }, c);
+}
+
 test "start upload request: bytes as the Wireshark s7comm dissector decodes them" {
     var buf: [32]u8 = undefined;
     const got = try encodeStartUpload(db1, &buf);
