@@ -749,7 +749,9 @@ test "lzma2 chunks: dictionary and state resets, property changes, stored chunks
         if (!inval) try e.literal('k');
         const r = try e.endRun();
         defer gpa.free(r);
-        try appendChunk(&s, 0xC0, 5, 0, propsByte(0, 2, 1), r);
+        // The chunk declares what its symbols produce: the match of 4 bytes and, when valid, one literal 'k'
+        // (the stored "x" is not part of it, and a match that is out of range adds nothing to the history).
+        try appendChunk(&s, 0xC0, if (inval) 4 else 5, 0, propsByte(0, 2, 1), r);
         // A further chunk without properties must now be accepted (props are known).
         try e.shortRep();
         const r3 = try e.endRun();

@@ -428,3 +428,116 @@ test "sync-flush: through the StreamWriter, what is buffered goes out first" {
     try testing.expectError(error.WriteFailed, sw2.syncFlush());
     try testing.expectEqual(@as(?@TypeOf(sw2.err.?), error.FlushUnsupported), sw2.err);
 }
+
+// ── survivor triage 2026-12-15 (mutation run over the three features) ───
+
+test "survivor triage: a preset longer than the window keeps its last dict_size bytes, and a match at the full window reaches the oldest of them" {
+    var prng: std.Random.DefaultPrng = .init(77);
+    const preset = try gpa.alloc(u8, 5000);
+    defer gpa.free(preset);
+    prng.random().bytes(preset);
+    // The window is 4096 bytes: the data's first byte is 4096 back from preset[904],
+    // so copying preset[904..] is one match at distance 4096, the largest allowed.
+    const data = preset[904..][0..400];
+    var o = lzma.preset(1, false);
+    o.dict_size = 4096;
+    o.preset_dict = preset;
+    {
+        const z = try lzma.compress(gpa, data, .lzma2, .{ .lzma = o });
+        defer gpa.free(z);
+        // 400 random bytes cannot be stored in fewer than 400, so the stream holds a match.
+        try testing.expect(z.len < 100);
+        const f: lzma.Format = .{ .lzma2 = .{ .dict_size = 4096 } };
+        // The whole preset, and only the window's worth of it: the same history.
+        for ([_][]const u8{ preset, preset[904..] }) |p| {
+            const back = try lzma.decompress(gpa, z, f, .{ .preset_dict = p });
+            defer gpa.free(back);
+            try testing.expectEqualSlices(u8, data, back);
+        }
+    }
+    {
+        const z = try lzma.compress(gpa, data, .lzma1, .{ .lzma = o });
+        defer gpa.free(z);
+        try testing.expect(z.len < 100);
+        const f: lzma.Format = .{ .lzma1 = .{
+            .props = .{ .lc = @intCast(o.lc), .lp = @intCast(o.lp), .pb = @intCast(o.pb), .dict_size = 4096 },
+            .uncompressed_size = null,
+            .allow_eopm = true,
+        } };
+        for ([_][]const u8{ preset, preset[904..] }) |p| {
+            const back = try lzma.decompress(gpa, z, f, .{ .preset_dict = p });
+            defer gpa.free(back);
+            try testing.expectEqualSlices(u8, data, back);
+        }
+    }
+}
+
+test "survivor triage: the encoder (no panic) uses the tail of a preset that is longer than its own window buffer" {
+    // 1.5 MB is more than the match finder's buffer holds (about 620 KB for a 4 KiB
+    // dictionary): only the tail goes in, and the data copied from the last 4000 bytes
+    // of it is found there (a match, not 300 random bytes of literals).
+    var prng: std.Random.DefaultPrng = .init(78);
+    const preset = try gpa.alloc(u8, 1_500_000);
+    defer gpa.free(preset);
+    prng.random().bytes(preset);
+    const data = preset[preset.len - 4000 ..][0..300];
+    var o = lzma.preset(1, false);
+    o.dict_size = 4096;
+    o.preset_dict = preset;
+    const z = try lzma.compress(gpa, data, .lzma2, .{ .lzma = o });
+    defer gpa.free(z);
+    try testing.expect(z.len < 100);
+    // Without the preset the 300 random bytes cannot be shortened below their own length.
+    var plain = o;
+    plain.preset_dict = &.{};
+    const z0 = try lzma.compress(gpa, data, .lzma2, .{ .lzma = plain });
+    defer gpa.free(z0);
+    try testing.expect(z0.len > data.len);
+    try testing.expect(z.len < z0.len);
+    const back = try lzma.decompress(gpa, z, .{ .lzma2 = .{ .dict_size = 4096 } }, .{ .preset_dict = preset });
+    defer gpa.free(back);
+    try testing.expectEqualSlices(u8, data, back);
+}
+
+test "survivor triage: max_dict and a tight max_output with a preset: the window is the dictionary, not the dictionary plus the preset" {
+    var prng: std.Random.DefaultPrng = .init(79);
+    const preset = try gpa.alloc(u8, 4096);
+    defer gpa.free(preset);
+    prng.random().bytes(preset);
+    const data = preset[100..][0..100];
+    var o = lzma.preset(1, false);
+    o.dict_size = 4096;
+    o.preset_dict = preset;
+    const z = try lzma.compress(gpa, data, .lzma2, .{ .lzma = o });
+    defer gpa.free(z);
+    // A stream whose dictionary is 4096 is allowed with max_dict = 4096, however short its output.
+    const back = try lzma.decompress(gpa, z, .{ .lzma2 = .{ .dict_size = 4096 } }, .{ .preset_dict = preset, .max_dict = 4096, .max_output = data.len });
+    defer gpa.free(back);
+    try testing.expectEqualSlices(u8, data, back);
+}
+
+test "survivor triage: after StreamWriter.syncFlush the buffer is empty, what is written next is not sent twice" {
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var buf: [64]u8 = undefined;
+    var sw = try lzma.StreamWriter.init(gpa, &out.writer, &buf, .lzma2, .{});
+    defer sw.deinit();
+    try sw.writer.writeAll("first part, ");
+    try sw.syncFlush();
+    try sw.writer.writeAll("second part");
+    try sw.finish();
+    const back = try lzma.decompress(gpa, out.written(), .{ .lzma2 = .{ .dict_size = lzma.preset(6, false).dict_size } }, .{});
+    defer gpa.free(back);
+    try testing.expectEqualStrings("first part, second part", back);
+}
+
+test "survivor triage: StreamWriter.syncFlush on a full output reports the writer's WriteFailed, with no cause recorded" {
+    var small: [4]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&small);
+    var buf: [64]u8 = undefined;
+    var sw = try lzma.StreamWriter.init(gpa, &out, &buf, .lzma2, .{});
+    defer sw.deinit();
+    try sw.writer.writeAll("more bytes than four of output can hold");
+    try testing.expectError(error.WriteFailed, sw.syncFlush());
+    try testing.expect(sw.err == null);
+}
