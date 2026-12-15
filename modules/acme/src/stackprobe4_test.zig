@@ -12,6 +12,7 @@ const std = @import("std");
 const x509 = @import("x509.zig");
 const Manager = @import("Manager.zig");
 const signing_ca = @import("signing_ca_test.zig");
+const keycodec = @import("keycodec");
 const sp = @import("testkit").stackprobe;
 
 const P = sp.Probe(.{ .window = 3 * 1024 * 1024, .repeats = 1, .verbose = false });
@@ -89,5 +90,34 @@ test "STACKPROBE: ML-DSA certificate-key entry points leave no seed residue" {
         const chain = try ca.issue(gpa, csr, 1767225600, 1769817600);
         const anchors: []const []const u8 = &.{ca.ca_der};
         _ = try P.run("Manager.checkPair " ++ name, checkPairP, .{ gpa, chain, pem, anchors }, secrets, .{ .burn = false, .residue = false });
+    }
+}
+
+test "STACKPROBE: ML-DSA both-form PEM (seed + expanded key) leaves no residue" {
+    try sp.skipUnlessOptimized();
+    inline for (.{ x509.MlDsa.ml_dsa_44, x509.MlDsa.ml_dsa_65, x509.MlDsa.ml_dsa_87 }) |set| {
+        const name = @tagName(set);
+        std.crypto.hash.sha2.Sha256.hash("acme probe4 both " ++ name, &cur_seed, .{});
+        const keys = set.Impl().newKeyFromSeed(&cur_seed);
+        var sk = keys.sk.toBytes();
+        // OpenSSL's `both` form: the reader also derives the expanded key
+        // from the seed and compares (`bothMatches`), the deepest frames of
+        // the three forms.
+        var buf: [keycodec.max_private_der_len * 2]u8 = undefined;
+        const pem = try keycodec.writePrivateKeyPem(&buf, .{
+            .algorithm = switch (set) {
+                .ml_dsa_44 => .ml_dsa_44,
+                .ml_dsa_65 => .ml_dsa_65,
+                .ml_dsa_87 => .ml_dsa_87,
+            },
+            .encoding = .pkcs8,
+            .secret = &cur_seed,
+            .expanded = &sk,
+            .pq_form = .both,
+        });
+        const secrets = &[_][]const u8{ &cur_seed, &sk };
+        var loaded: x509.MlDsaKeyPair = undefined;
+        _ = try P.run("x509.mlDsaPrivateKeyFromPem both " ++ name, fromPemP, .{ &loaded, pem }, secrets, .{});
+        try std.testing.expectEqualSlices(u8, &cur_seed, &loaded.seed);
     }
 }

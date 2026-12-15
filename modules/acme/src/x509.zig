@@ -3865,6 +3865,11 @@ test "ML-DSA PEM: other keys and junk are refused by name" {
     try testing.expectError(error.MissingPemBlock, mlDsaPrivateKeyFromPem(&out, ""));
     try testing.expectError(error.InvalidPem, mlDsaPrivateKeyFromPem(&out, "-----BEGIN PRIVATE KEY-----\n!!!\n-----END PRIVATE KEY-----\n"));
     try testing.expectError(error.MalformedKey, mlDsaPrivateKeyFromPem(&out, "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"));
+    // A BEGIN line without its END line, and an END line naming another label,
+    // are an invalid PEM (keycodec.pem.Error, RFC 7468 §3), found while looking
+    // for the block, before any decoding.
+    try testing.expectError(error.InvalidPem, mlDsaPrivateKeyFromPem(&out, "-----BEGIN PRIVATE KEY-----\nAAAA\n"));
+    try testing.expectError(error.InvalidPem, mlDsaPrivateKeyFromPem(&out, "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END CERTIFICATE-----\n"));
     // The EC readers do not take an ML-DSA PEM either.
     var kp = mlTestKey(.ml_dsa_65, 3);
     const pem = try mlDsaPrivateKeyToPem(gpa, &kp);
