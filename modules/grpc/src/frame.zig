@@ -373,3 +373,42 @@ test "deframe: the buffer does not grow with the number of messages consumed" {
     // Compaction on push keeps this at one message, not two thousand.
     try testing.expect(d.buf.capacity < 1024);
 }
+
+// Mutation run 2026-12-15 (grpc whole module). A header that arrives in the same
+// push as the message before it is not seen by `push`'s own check (it only looks at
+// the head of the buffer), so `next()` must refuse it when its turn comes; and a
+// header left pending after a message was taken is what `push` of nothing re-checks.
+test "deframe: a header already buffered behind a message is checked when its turn comes" {
+    const gpa = testing.allocator;
+    var d: Deframer = .{ .max_recv_message_size = 4 };
+    defer d.deinit(gpa);
+    // a 1-octet message, then a header announcing 9 octets, in ONE push
+    try d.push(gpa, &.{ 0, 0, 0, 0, 1, 'x', 0, 0, 0, 0, 9 });
+    try testing.expectEqualStrings("x", (try d.next()).?);
+    try testing.expectError(error.MessageTooLarge, d.next());
+
+    var c: Deframer = .{};
+    defer c.deinit(gpa);
+    // the second message carries the compressed flag; none was negotiated
+    try c.push(gpa, &.{ 0, 0, 0, 0, 1, 'x', 1, 0, 0, 0, 1, 'y' });
+    try testing.expectEqualStrings("x", (try c.next()).?);
+    try testing.expectError(error.CompressedUnsupported, c.next());
+}
+
+test "deframe: pushing nothing re-checks the pending header, not the one just consumed" {
+    const gpa = testing.allocator;
+    var d: Deframer = .{ .max_recv_message_size = 4 };
+    defer d.deinit(gpa);
+    try d.push(gpa, &.{ 0, 0, 0, 0, 1, 'x', 0, 0, 0, 0, 9 });
+    try testing.expectEqualStrings("x", (try d.next()).?);
+    try testing.expectError(error.MessageTooLarge, d.push(gpa, &.{}));
+}
+
+test "deframe: one stray octet at the end of the stream is a truncated message" {
+    const gpa = testing.allocator;
+    var d: Deframer = .{};
+    defer d.deinit(gpa);
+    try d.push(gpa, &.{0});
+    try testing.expectEqual(@as(usize, 1), d.pending());
+    try testing.expectError(error.TruncatedMessage, d.endOfStream());
+}

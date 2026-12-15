@@ -709,3 +709,31 @@ test "content-type: only application/grpc flavours are accepted" {
     try testing.expect(!isGrpcContentType("text/html"));
     try testing.expect(!isGrpcContentType(""));
 }
+
+// Mutation run 2026-12-15. The grammar (PROTOCOL-HTTP2.md): Timeout → TimeoutValue
+// TimeoutUnit, the value ASCII digits only, the unit one of H M S m u n.
+test "timeout: every unit letter, and a sign or underscore is not a digit" {
+    const cases = [_]struct { []const u8, Timeout.Unit }{
+        .{ "5H", .hours },        .{ "5M", .minutes },      .{ "5S", .seconds },
+        .{ "5m", .milliseconds }, .{ "5u", .microseconds }, .{ "5n", .nanoseconds },
+    };
+    for (cases) |c| {
+        const t = Timeout.parse(c[0]).?;
+        try testing.expectEqual(@as(u64, 5), t.value);
+        try testing.expectEqual(c[1], t.unit);
+    }
+    try testing.expect(Timeout.parse("+5S") == null);
+    try testing.expect(Timeout.parse("1_0S") == null);
+    try testing.expect(Timeout.parse("S") == null);
+    try testing.expect(Timeout.parse("12345678S") != null);
+    try testing.expect(Timeout.parse("123456789S") == null);
+}
+
+test "content-type: a media type of the same length is not application/grpc; OWS before parameters is" {
+    try testing.expect(!isGrpcContentType("application/json"));
+    try testing.expect(!isGrpcContentType("application/grpcx"));
+    try testing.expect(isGrpcContentType("application/grpc"));
+    try testing.expect(isGrpcContentType("application/grpc ;charset=x"));
+    try testing.expect(isGrpcContentType("application/grpc;x"));
+    try testing.expect(isGrpcContentType("APPLICATION/GRPC+proto"));
+}

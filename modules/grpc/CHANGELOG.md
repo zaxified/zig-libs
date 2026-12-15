@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run, 359 of 405 killed, 30 equivalent or unobservable, 16 open; about 30 tests added at the edges of the frame limits, the gzip/zlib trailers, the reserved metadata names, the status-message escaping, the handler pool admission, the deadline checks and the content-type and timeout parsers. No source line of the module changed.
+
 - **2026-11-21** — **Added, with a behaviour change:** gRPC-Web on the server (`application/grpc-web`, `grpc-web-text`, `+subtype`; new `src/web.zig`): the status in a trailer frame, base64 for `-text`. Behaviour change: such a request used to be answered `415`; `grpcContentType` now accepts those content types (and `streamRequest` routes them to the incremental body).
 
 - **2026-11-21** — **Added:** `grpc-status-details-bin` as raw bytes: `ServerCall.setStatusDetails` (sent as a header on a Trailers-Only response, as a trailer otherwise) and `Failure.details` (owned, freed by `Failure.deinit`). The trailer name is now declared with the other status trailers.

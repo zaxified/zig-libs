@@ -6,7 +6,7 @@
 
 **Scope:** mvp — grpc-go / gRPC C-core (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-09-06 (22/22) · src ?
+**Audit:** review 2026-08-06 · mutation 2026-12-15 (359/405, 30 eq) · src b5db910ba233387a
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GRPC_FUZZ) · ct n/a — RPC framing (keyword review, 2026-10-07)
 
@@ -402,8 +402,13 @@ being validated against a stack that has never seen our code.
   only a live, genuinely concurrent peer (an interleaved bidirectional call whose generator withholds
   request N+1 until reply N lands) deadlocks on it. Replay carries recorded bytes with no concurrency and
   cannot see that, which is why `zig build interop-grpc` stays a pre-release check beside the replay.
-- *Mutation:* the client and server were mutated by hand (every one of the 22 was caught by the hermetic
-  `test-grpc`); the card's `**Audit:**` line is the score.
+- *Mutation:* run 2026-12-15, whole module (405 mutants over frame, compress, metadata, status, web, pool,
+  health, client and server; the test-driver files and data tables are not mutated): 359 killed, 30
+  equivalent or unobservable (arguments in the run's verdict table: unreachable fallbacks, cost-only
+  wake-ups, four sites that need a 4 GiB message, an injected response-write failure or a stream-table
+  accessor), 16 open (late-metadata handlers, the metadata-lost status text, the web trailer frame
+  contents, Watch deadlines, read-chunk edges). The run added the tests named `mutation: ...` at the ends of
+  the source files; the card's `**Audit:**` line is the score.
 
 ### Fuzzing
 

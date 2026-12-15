@@ -319,3 +319,19 @@ test "grpc-message: a malformed escape survives verbatim" {
     // …but a well-formed one is still decoded next to it.
     try testing.expectEqualStrings("% and \n", decodeMessage("% and %0A", &buf));
 }
+
+// Mutation run 2026-12-15. PROTOCOL-HTTP2.md: Percent-Byte-Unencoded is %x20-24 / %x26-7E
+// (so '%' itself and every octet outside that range are escaped); grpc-go writes the
+// escape with upper-case hex digits.
+test "grpc-message: the edges of the unencoded range, and upper-case hex" {
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings(" $&~", encodeMessage(" $&~", &buf));
+    try testing.expectEqualStrings("%25", encodeMessage("%", &buf));
+    try testing.expectEqualStrings("%1F%7F", encodeMessage("\x1f\x7f", &buf));
+    try testing.expectEqualStrings("%AB%CD", encodeMessage("\xab\xcd", &buf));
+    try testing.expectEqual(@as(usize, 4), encodedMessageLen("$&~%") - 2);
+    try testing.expectEqual(@as(usize, 3), encodedMessageLen("%"));
+    try testing.expectEqualStrings("%", decodeMessage("%25", &buf));
+    try testing.expectEqualStrings("\xab", decodeMessage("%AB", &buf));
+    try testing.expectEqualStrings("a%4", decodeMessage("a%4", &buf)); // a cut escape stays
+}

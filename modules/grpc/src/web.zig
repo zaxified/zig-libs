@@ -177,3 +177,30 @@ test "the decoder refuses bad characters, bytes after padding and reports a cut 
     _ = try d3.push("YQ", &out);
     try testing.expect(!d3.complete());
 }
+
+// Mutation run 2026-12-15.
+test "mutation: parameters after the type are tolerated, other suffixes are not" {
+    try testing.expectEqual(Mode.binary, modeOf("application/grpc-web;charset=utf-8"));
+    try testing.expectEqual(Mode.binary, modeOf("application/grpc-web ;x"));
+    try testing.expectEqual(Mode.text, modeOf("application/grpc-web-text;x"));
+    try testing.expectEqual(Mode.text, modeOf("application/grpc-web-text +proto"));
+    try testing.expectEqual(Mode.none, modeOf("application/grpc-webx"));
+    try testing.expectEqual(Mode.none, modeOf("application/grpc-web-textx"));
+    try testing.expectEqual(Mode.none, modeOf("application/grpc"));
+}
+
+test "mutation: a second finish() writes nothing; padding ends the stream" {
+    var buf: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    var e: Encoder = .{};
+    try e.write(&w, "ab");
+    try e.finish(&w);
+    try testing.expectEqualStrings("YWI=", w.buffered());
+    try e.finish(&w);
+    try testing.expectEqualStrings("YWI=", w.buffered());
+
+    var d: Decoder = .{};
+    var out: [8]u8 = undefined;
+    try testing.expectEqualStrings("AB", try d.push("QUI=", &out)); // one padding octet
+    try testing.expectError(error.InvalidBase64, d.push("QUJD", &out));
+}

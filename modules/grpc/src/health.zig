@@ -211,3 +211,16 @@ fn contextHealth(c: *server.Call) *Health {
 /// The service reading its registry from `Router.context` (which must then be
 /// the `*Health`).
 pub const service_from_context: server.Service = Service(contextHealth);
+
+// Mutation run 2026-12-15: `remove` after `shutdown` must not resurrect the server
+// (the doc of `shutdown`: every status becomes NOT_SERVING "and stays so").
+test "health: remove after shutdown leaves the overall status NOT_SERVING" {
+    var h = Health.init(std.testing.io, std.testing.allocator);
+    defer h.deinit();
+    try h.set("a.B", .serving);
+    h.shutdown();
+    h.remove("");
+    h.remove("a.B");
+    try std.testing.expectEqual(ServingStatus.not_serving, h.get("").?);
+    try std.testing.expectEqual(ServingStatus.not_serving, h.get("a.B").?);
+}

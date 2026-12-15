@@ -1350,3 +1350,109 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+// ── mutation run 2026-12-15 (grpc whole module) ─────────────────────────────
+
+fn mutHead(peer: *Peer, enc: ?[]const u8) !void {
+    var fields: [3]hpack.Field = undefined;
+    fields[0] = .{ .name = ":status", .value = "200" };
+    fields[1] = .{ .name = "content-type", .value = "application/grpc+proto" };
+    var n: usize = 2;
+    if (enc) |e| {
+        fields[2] = .{ .name = "grpc-encoding", .value = e };
+        n = 3;
+    }
+    try peer.conn.sendHeaders(&peer.wire, 1, fields[0..n], false);
+}
+
+test "mutation: the user-agent header is sent, an empty message is not compressed, END_STREAM rides the last message" {
+    const gpa = testing.allocator;
+    {
+        const fx = try Fx.init(gpa, .{ .user_agent = "mut-agent/1" });
+        defer fx.deinit();
+        var call = try fx.ch.start("/s/m", .{});
+        defer call.deinit();
+        try call.sendMessage("x", true);
+        var peer = try Peer.init(fx.clientBytes());
+        defer peer.deinit();
+        try testing.expectEqualStrings("mut-agent/1", fieldValue(peer.requestHeaders(1).?, "user-agent").?);
+        var ended = false;
+        for (peer.events.items) |ev| switch (ev) {
+            .data => |d| if (d.stream_id == 1 and d.end_stream) {
+                ended = true;
+            },
+            else => {},
+        };
+        try testing.expect(ended);
+    }
+    {
+        const fx = try Fx.init(gpa, .{ .request_encoding = .gzip });
+        defer fx.deinit();
+        var call = try fx.ch.start("/s/m", .{});
+        defer call.deinit();
+        try call.sendMessage("", true);
+        var peer = try Peer.init(fx.clientBytes());
+        defer peer.deinit();
+        const body = try peer.requestBody(gpa, 1);
+        defer gpa.free(body);
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0 }, body);
+    }
+}
+
+test "mutation: the inflated limit is exact, a corrupt body is INTERNAL, identity allows no compressed frame" {
+    const gpa = testing.allocator;
+    const sizes = [_]struct { n: usize, ok: bool }{ .{ .n = 4096, .ok = true }, .{ .n = 4097, .ok = false } };
+    for (sizes) |sz| {
+        const fx = try Fx.init(gpa, .{ .max_recv_message_size = 4096 });
+        defer fx.deinit();
+        var call = try fx.ch.start("/s/m", .{});
+        defer call.deinit();
+        try call.sendMessage("", true);
+        var peer = try Peer.init(fx.clientBytes());
+        defer peer.deinit();
+        const plain = try gpa.alloc(u8, sz.n);
+        defer gpa.free(plain);
+        @memset(plain, 'a');
+        const f = try compressedFrame(gpa, .gzip, plain);
+        defer gpa.free(f);
+        try mutHead(&peer, "gzip");
+        try peer.data(1, f, false);
+        try peer.okTrailers(1);
+        fx.reply(peer.wire.items);
+        if (sz.ok) {
+            try testing.expectEqual(sz.n, (try call.receive()).?.len);
+        } else {
+            try testing.expectError(error.ResourceExhausted, call.receive());
+        }
+    }
+    {
+        const fx = try Fx.init(gpa, .{});
+        defer fx.deinit();
+        var call = try fx.ch.start("/s/m", .{});
+        defer call.deinit();
+        try call.sendMessage("", true);
+        var peer = try Peer.init(fx.clientBytes());
+        defer peer.deinit();
+        try mutHead(&peer, "gzip");
+        try peer.data(1, &.{ 1, 0, 0, 0, 7, 'g', 'a', 'r', 'b', 'a', 'g', 'e' }, false);
+        try peer.okTrailers(1);
+        fx.reply(peer.wire.items);
+        try testing.expectError(error.Internal, call.receive());
+    }
+    {
+        const fx = try Fx.init(gpa, .{});
+        defer fx.deinit();
+        var call = try fx.ch.start("/s/m", .{});
+        defer call.deinit();
+        try call.sendMessage("", true);
+        var peer = try Peer.init(fx.clientBytes());
+        defer peer.deinit();
+        try mutHead(&peer, "identity");
+        try peer.data(1, &.{ 1, 0, 0, 0, 1, 'x' }, false);
+        try peer.okTrailers(1);
+        fx.reply(peer.wire.items);
+        try testing.expectError(error.Internal, call.receive());
+        // a local failure ends the receive side: nothing more is read
+        try testing.expect((try call.receive()) == null);
+    }
+}
