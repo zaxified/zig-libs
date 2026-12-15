@@ -1222,6 +1222,62 @@ test "edges the mutation run asked for (framing)" {
     try t.expectError(error.NotDrained, e.feed(t.allocator, "\x00")); // 19 > 18
 }
 
+test "encodePrefix: varint with includes_prefix at the extremes of the field (mutation 2026-12)" {
+    const t = std.testing;
+    var buf: [max_prefix_len]u8 = undefined;
+    const ip: Prefix = .{ .width = .varint, .includes_prefix = true };
+    // field = n - adjustment + (prefix length): n = 0 and adjustment = 1 give
+    // 0 - 1 + 1 = 0, the one-byte field 0x00.
+    try t.expectEqualSlices(u8, &.{0x00}, try encodePrefix(&buf, 0, .{ .width = .varint, .includes_prefix = true, .adjustment = 1 }));
+    // No field size can make 0 - 257 + len non-negative: BadLength, not a
+    // wrapped-around smaller field (257 = 1 mod 256 once truncated to a byte).
+    try t.expectError(error.BadLength, encodePrefix(&buf, 0, .{ .width = .varint, .includes_prefix = true, .adjustment = 257 }));
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    // 2^63 + 10 is the smallest value whose own length is 10 bytes:
+    // groups low first, 0x0a | 0x80, eight 0x80, then the top bit as 0x01.
+    try t.expectEqualSlices(u8, &.{ 0x8a, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 }, try encodePrefix(&buf, @as(usize, 1) << 63, ip));
+    // Past 64 bits there is no field at all.
+    try t.expectError(error.FrameTooLarge, encodePrefix(&buf, std.math.maxInt(usize), ip));
+    try t.expectError(error.FrameTooLarge, encodePrefix(&buf, std.math.maxInt(usize), .{ .width = .varint, .adjustment = -1 }));
+}
+
+test "writeFrameWithHeader: a header longer than offset is refused too (mutation 2026-12)" {
+    var out: [32]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&out);
+    try std.testing.expectError(error.HeaderRequired, writeFrameWithHeader(&w, "abc", "x", .{ .prefix = .{ .offset = 2 } }));
+    try std.testing.expectEqual(@as(usize, 0), w.buffered().len);
+}
+
+test "readFrameAlloc: a big frame that keeps its head (skip = 0) starts with the head (mutation 2026-12)" {
+    const t = std.testing;
+    // length field 20000 = 0x4e20 counts the whole frame, head included
+    // (skip = 0 keeps all 4 head bytes at the front of the frame).
+    var stream: [20000]u8 = undefined;
+    @memset(&stream, 'p');
+    stream[0..4].* = .{ 0x20, 0x4e, 0x00, 0x00 };
+    var r: std.Io.Reader = .fixed(&stream);
+    const f = try readFrameAlloc(&r, t.allocator, .{ .max_frame = 1 << 20, .prefix = .{ .skip = 0 } });
+    defer t.allocator.free(f);
+    try t.expectEqual(@as(usize, 20000), f.len);
+    try t.expectEqualSlices(u8, &.{ 0x20, 0x4e, 0x00, 0x00 }, f[0..4]);
+    try t.expect(std.mem.allEqual(u8, f[4..], 'p'));
+}
+
+test "Decoder.feed drops what was consumed (mutation 2026-12)" {
+    const t = std.testing;
+    var d: Decoder = .init(.{});
+    defer d.deinit(t.allocator);
+    try d.feed(t.allocator, "\x01\x00\x00\x00A\x02\x00");
+    try t.expectEqualStrings("A", (try d.next()).?);
+    try t.expectEqual(@as(usize, 5), d.start);
+    try d.feed(t.allocator, "\x00");
+    try t.expectEqual(@as(usize, 0), d.start);
+    try t.expectEqual(@as(usize, 3), d.pending.items.len); // only the unconsumed 02 00 00
+    try t.expectEqual(@as(?[]const u8, null), try d.next());
+    try d.feed(t.allocator, "\x00BC");
+    try t.expectEqualStrings("BC", (try d.next()).?);
+}
+
 // ── tests: the general prefix (offset, adjustment, skip, widths 1-8) ────────
 //
 // Golden values below were produced by tokio-util 0.7.19's

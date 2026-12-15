@@ -1375,3 +1375,210 @@ test "median: the introselect fallback (budget 0 and 1) agrees with a sort" {
         try std.testing.expectEqual(c[k], select(a, k, budget));
     }
 }
+
+// ── tests added by the whole-module mutation run (2026-12) ───────────────────
+// Expected values are worked out by hand from the documented definitions
+// (RFC 3550 jitter J += (|D| - J) / 16, population stddev, slot geometry of
+// the stated configuration), not read back from the module.
+
+test "merge: an empty other changes nothing, the jitter continues from the last sample" {
+    var a = Accumulator.init();
+    a.addSample(100);
+    a.addSample(200); // D = 100: J = 100 / 16 = 6.25
+    var e = Accumulator.init();
+    e.addLoss();
+    e.addLoss();
+    a.merge(e);
+    try testing.expectEqual(@as(u64, 4), a.sent);
+    try testing.expectEqual(@as(u64, 2), a.received);
+    a.addSample(300); // D = 100: J = 6.25 + (100 - 6.25) / 16 = 12.109375
+    try testing.expectEqual(@as(f64, 12.109375), a.snapshot().jitter_ns);
+}
+
+test "merge: two single-sample accumulators, and the seam for the next sample" {
+    var x = Accumulator.init();
+    x.addSample(100);
+    var y = Accumulator.init();
+    y.addSample(300);
+    x.merge(y);
+    var s = x.snapshot();
+    try testing.expectEqual(@as(u64, 2), s.received);
+    try testing.expectEqual(@as(u64, 100), s.min_ns);
+    try testing.expectEqual(@as(u64, 300), s.max_ns);
+    try testing.expectEqual(@as(f64, 200), s.mean_ns);
+    try testing.expectEqual(@as(f64, 100), s.stddev_ns); // values 100, 300: variance 10000
+    try testing.expectEqual(@as(f64, 0), s.jitter_ns);
+    x.addSample(500); // continues from other's last sample 300: D = 200, J = 200 / 16
+    s = x.snapshot();
+    try testing.expectEqual(@as(f64, 12.5), s.jitter_ns);
+}
+
+test "merge: into an accumulator that only saw losses keeps the losses" {
+    var l = Accumulator.init();
+    l.addLoss();
+    l.addLoss();
+    l.addLoss();
+    var o = Accumulator.init();
+    o.addSample(10);
+    o.addSample(30);
+    l.merge(o);
+    try testing.expectEqual(@as(u64, 5), l.sent);
+    try testing.expectEqual(@as(u64, 2), l.received);
+    try testing.expectApproxEqAbs(@as(f64, 60), l.snapshot().lossPct(), 1e-9);
+}
+
+test "merge: the jitter is weighted by received replies" {
+    var a = Accumulator.init();
+    a.addSample(100);
+    a.addSample(200); // J = 6.25
+    a.addSample(300); // J = 6.25 + (100 - 6.25) / 16 = 12.109375
+    var b = Accumulator.init();
+    b.addSample(1000);
+    b.addSample(1160); // J = 160 / 16 = 10
+    a.merge(b);
+    // (12.109375 * 3 + 10 * 2) / 5
+    try testing.expectEqual(@as(f64, 11.265625), a.snapshot().jitter_ns);
+}
+
+test "Histogram.init: the widest legal geometry (unit + sub-bucket magnitude 63) is accepted, one more is not" {
+    const opts: HistogramOptions = .{ .lowest = @as(u64, 1) << 52, .highest = @as(u64, 1) << 62, .sigfigs = 3 };
+    var h = try Histogram.init(testing.allocator, opts);
+    defer h.deinit();
+    try testing.expectEqual(try Histogram.countsLen(opts), h.counts.len);
+    h.record(opts.highest);
+    try testing.expectEqual(opts.highest, h.max());
+    try testing.expectError(error.InvalidConfig, Histogram.init(testing.allocator, .{ .lowest = @as(u64, 1) << 53, .highest = @as(u64, 1) << 62, .sigfigs = 3 }));
+    try testing.expectError(error.InvalidConfig, Histogram.countsLen(.{ .lowest = @as(u64, 1) << 53, .highest = @as(u64, 1) << 62, .sigfigs = 3 }));
+}
+
+test "slot queries with lowest > 1: clamped counts, slot bounds, the mean of slot midpoints" {
+    // lowest 1000, sigfigs 3: unit magnitude 9 (2^9 = 512 <= 1000), 2048 sub-buckets,
+    // so every slot of bucket 0 is 512 wide: [512, 1023], [1024, 1535], ...
+    var h = try Histogram.init(testing.allocator, .{ .lowest = 1000, .highest = 1_000_000, .sigfigs = 3 });
+    defer h.deinit();
+    h.recordCount(1000, 3);
+    h.record(1500);
+    try testing.expectEqual(@as(u64, 3), h.countAtValue(50)); // clamped up to lowest, like record
+    try testing.expectEqual(@as(u64, 3), h.countBetween(1, 50)); // both bounds clamp to lowest
+    try testing.expectEqual(@as(u64, 4), h.countBetween(1, 1535));
+    try testing.expectEqual(@as(u64, 1024), h.lowestEquivalent(1500));
+    try testing.expectEqual(@as(u64, 1535), h.highestEquivalent(1500));
+    const idx = h.countsIndexOf(1500);
+    try testing.expectEqual(@as(u64, 1024), h.slotLowest(idx));
+    try testing.expectEqual(@as(u64, 1535), h.slotHighest(idx));
+    // past the end: 0, not a computed slot
+    try testing.expectEqual(@as(u64, 0), h.slotLowest(h.counts.len));
+    try testing.expectEqual(@as(u64, 0), h.slotHighest(h.counts.len));
+    // slot midpoints: [512, 1023] -> 768, [1024, 1535] -> 1280: (3 * 768 + 1280) / 4
+    try testing.expectEqual(@as(f64, 896), h.mean());
+}
+
+test "an empty histogram answers 0 to percentiles whatever lowest is" {
+    var h = try Histogram.init(testing.allocator, .{ .lowest = 1000, .highest = 1_000_000 });
+    defer h.deinit();
+    try testing.expectEqual(@as(u64, 0), h.valueAtPercentile(50));
+    try testing.expectEqual(@as(u64, 0), h.valueAtPercentile(100));
+    try testing.expectEqual(@as(u64, 0), h.rankAtPercentile(50));
+    try testing.expectEqual(@as(u64, 0), h.min());
+}
+
+test "reset forgets the old minimum and maximum" {
+    var h = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer h.deinit();
+    h.record(5);
+    h.record(900);
+    h.reset();
+    try testing.expectEqual(@as(u64, 0), h.totalCount());
+    h.record(10);
+    try testing.expectEqual(@as(u64, 10), h.min());
+    try testing.expectEqual(@as(u64, 10), h.max());
+}
+
+test "add: into a histogram holding one sample, and the incompatible configurations" {
+    var a = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer a.deinit();
+    var b = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer b.deinit();
+    a.record(5);
+    b.record(7);
+    try a.add(&b);
+    try testing.expectEqual(@as(u64, 2), a.totalCount());
+    try testing.expectEqual(@as(u64, 5), a.min());
+    try testing.expectEqual(@as(u64, 7), a.max());
+    try testing.expectEqual(@as(u64, 1), a.countAtValue(5));
+    try testing.expectEqual(@as(u64, 1), a.countAtValue(7));
+    // each field alone makes the merge refuse
+    var lo = try Histogram.init(testing.allocator, .{ .lowest = 2, .highest = 1_000_000 });
+    defer lo.deinit();
+    var hi = try Histogram.init(testing.allocator, .{ .highest = 2_000_000 });
+    defer hi.deinit();
+    var sf = try Histogram.init(testing.allocator, .{ .highest = 1_000_000, .sigfigs = 2 });
+    defer sf.deinit();
+    try testing.expectError(error.IncompatibleConfig, a.add(&lo));
+    try testing.expectError(error.IncompatibleConfig, a.add(&hi));
+    try testing.expectError(error.IncompatibleConfig, a.add(&sf));
+}
+
+test "add: other's total fits exactly into the room that is left" {
+    const max = std.math.maxInt(u64);
+    var a = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer a.deinit();
+    var b = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer b.deinit();
+    a.recordCount(5, max - 3);
+    b.recordCount(7, 3);
+    try a.add(&b);
+    try testing.expectEqual(@as(u64, max), a.totalCount());
+    try testing.expectEqual(@as(u64, 5), a.min());
+    try testing.expectEqual(@as(u64, 7), a.max()); // all three of other's samples were taken
+}
+
+test "add: a saturated merge takes other's exact minimum when its slot was taken" {
+    const max = std.math.maxInt(u64);
+    var a = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer a.deinit();
+    var b = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer b.deinit();
+    a.recordCount(1_000_000, max - 5); // room for 5 more
+    // 5001 sits in the 4-wide slot [5000, 5003] (4096..8191 is 4 wide at 3 figures)
+    b.recordCount(5001, 4);
+    b.recordCount(900_000, 4);
+    try a.add(&b);
+    try testing.expectEqual(@as(u64, max), a.totalCount()); // 4 + 1 of the 8 were taken
+    try testing.expectEqual(@as(u64, 5001), a.min()); // all four 5001 were recorded
+}
+
+test "recordCorrectedCount with n = 0 records nothing, not even a new minimum" {
+    var h = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer h.deinit();
+    h.record(100_000);
+    h.recordCorrectedCount(5000, 0, 1000);
+    try testing.expectEqual(@as(u64, 1), h.totalCount());
+    try testing.expectEqual(@as(u64, 100_000), h.min());
+    try testing.expectEqual(@as(u64, 100_000), h.max());
+}
+
+test "percentileSnapshot: p50 p90 p95 p99 p99.9 of 1..1000" {
+    var h = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer h.deinit();
+    for (1..1001) |v| h.record(v);
+    // slots are one wide up to 2047, so the value at rank r is r
+    const s = h.percentileSnapshot();
+    try testing.expectEqual(@as(u64, 1000), s.total_count);
+    try testing.expectEqual(@as(u64, 1), s.min);
+    try testing.expectEqual(@as(u64, 500), s.p50);
+    try testing.expectEqual(@as(u64, 900), s.p90);
+    try testing.expectEqual(@as(u64, 950), s.p95);
+    try testing.expectEqual(@as(u64, 990), s.p99);
+    try testing.expectEqual(@as(u64, 999), s.p999);
+    try testing.expectEqual(@as(u64, 1000), s.max);
+}
+
+test "countBetween and countAtValue clamp the upper bound to highest as well" {
+    var h = try Histogram.init(testing.allocator, .{ .highest = 1_000_000 });
+    defer h.deinit();
+    h.record(10);
+    h.record(5_000_000); // clamped to highest
+    try testing.expectEqual(@as(u64, 2), h.countBetween(0, std.math.maxInt(u64)));
+    try testing.expectEqual(@as(u64, 1), h.countAtValue(std.math.maxInt(u64)));
+}

@@ -6,7 +6,7 @@
 
 **Scope:** parity — IANA tz database / glibc `localtime_r`+`mktime`, Python zoneinfo, Go time, chrono-tz, tzdata 2026a: offset/DST/abbreviation at an instant, local → UTC with an explicit gap/fold policy, next/previous transition, canonical names for links, offset formatting, pre-1970 history (`tz.full`); deliberately not: loading the system's TZif files (R9: rejected by the owner 2026-10-20 — data come only from the pinned IANA release via `scripts/gen/tz-gen/fetch-and-build.sh`), a zoned date-time type (R6), Windows zone names (R12) (surveyed 2026-10-20; raised from core)
 
-**Audit:** review 2026-07-18 · mutation 2026-09-30 (11/13, 2 eq) · src ?
+**Audit:** review 2026-07-18 · mutation 2026-12-15 (133/155, 21 eq) · src c515f9150a0010a7
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, TZ_FUZZ) · ct n/a — timezone data (keyword review, 2026-10-07) · panic 2026-10-30 (sweep of every pub entry point + blind review: year arithmetic at the i64 ends in i64, hand-built zones with an out-of-table abbreviation index or julian `minInt(i32)` no longer panic; delta audit 6/8 + 2 eq)
 
@@ -164,6 +164,7 @@ approximation, not a crash).
 - **ctgrind:** not applicable (public data).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
+  Whole-module run 2026-12-15: 155 mutants over `root.zig`, `posix.zig` and `types.zig` (the generated `tz_data*.zig` tables, the `*_kat.zig` vectors and the comptime `-Dtz-zones` selection are not mutated), 133 killed, 21 equivalent (each argued per mutant: edge instants covered by another candidate, bounds a caller cannot reach), 1 open (`parseRuleTime`: a trailing `/` with no digits is accepted with the default time; whether to refuse it is a format question). It added tests for the footer grammar (`+` sign, rule `n` at 0 and 365, a missing end rule), hand-built zones without a usable footer, a footer whose DST start equals its end, a footer change that only flips the DST flag, `Zone.at` past the pre-1970 entries, and `resolveLocal` on windows with more change points than its buffer holds (fold and gap edges).
 
 ## Build options
 

@@ -426,3 +426,222 @@ test "countsLen equals what init allocates" {
     }
     try testing.expectError(error.InvalidConfig, Histogram.countsLen(.{ .highest = 1, .sigfigs = 3 }));
 }
+
+// ── tests added by the whole-module mutation run (2026-12) ───────────────────
+// Byte offsets and values come from the layout in the header comment of this
+// file (HdrHistogram V2), not from what the encoder happens to write.
+
+/// A plain-form header for the given configuration and payload length.
+fn forgedHeader(buf: *[header_len]u8, lowest: u64, highest: u64, sigfigs: i32, plen: i32) void {
+    std.mem.writeInt(u32, buf[0..4], 0x1c849313, .big);
+    std.mem.writeInt(i32, buf[4..8], plen, .big);
+    std.mem.writeInt(i32, buf[8..12], 0, .big);
+    std.mem.writeInt(i32, buf[12..16], sigfigs, .big);
+    std.mem.writeInt(u64, buf[16..24], lowest, .big);
+    std.mem.writeInt(u64, buf[24..32], highest, .big);
+    std.mem.writeInt(u64, buf[32..40], 0x3FF0000000000000, .big); // the double 1.0
+}
+
+test "encode: the header bytes of the V2 format" {
+    const gpa = testing.allocator;
+    var h = try sample(gpa);
+    defer h.deinit();
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try encode(&h, &aw.writer);
+    const b = aw.written();
+    try testing.expectEqualSlices(u8, &.{ 0x1c, 0x84, 0x93, 0x13 }, b[0..4]); // V2 | word size 8
+    try testing.expectEqual(@as(i32, @intCast(b.len - 40)), std.mem.readInt(i32, b[4..8], .big));
+    try testing.expectEqual(@as(i32, 0), std.mem.readInt(i32, b[8..12], .big));
+    try testing.expectEqual(@as(i32, 3), std.mem.readInt(i32, b[12..16], .big));
+    try testing.expectEqual(@as(u64, 1), std.mem.readInt(u64, b[16..24], .big));
+    try testing.expectEqual(@as(u64, 3_600_000_000), std.mem.readInt(u64, b[24..32], .big));
+    try testing.expectEqualSlices(u8, &.{ 0x3f, 0xf0, 0, 0, 0, 0, 0, 0 }, b[32..40]); // 1.0
+    var cw: Io.Writer.Allocating = .init(gpa);
+    defer cw.deinit();
+    try encodeCompressed(&h, gpa, &cw.writer);
+    const c = cw.written();
+    try testing.expectEqualSlices(u8, &.{ 0x1c, 0x84, 0x93, 0x14 }, c[0..4]);
+    try testing.expectEqual(@as(i32, @intCast(c.len - 8)), std.mem.readInt(i32, c[4..8], .big));
+}
+
+test "decode: headers it does not read, and lengths that do not add up" {
+    const gpa = testing.allocator;
+    var h = try sample(gpa);
+    defer h.deinit();
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try encode(&h, &aw.writer);
+    const good = aw.written();
+    const b = try gpa.dupe(u8, good);
+    defer gpa.free(b);
+    var ok = try decode(gpa, b, .{});
+    ok.deinit();
+    // a non-zero normalizing index offset
+    std.mem.writeInt(i32, b[8..12], 1, .big);
+    try testing.expectError(error.Unsupported, decode(gpa, b, .{}));
+    std.mem.writeInt(i32, b[8..12], 0, .big);
+    // significant figures 0 and 6 are not a configuration
+    std.mem.writeInt(i32, b[12..16], 6, .big);
+    try testing.expectError(error.InvalidConfig, decode(gpa, b, .{}));
+    std.mem.writeInt(i32, b[12..16], 0, .big);
+    try testing.expectError(error.InvalidConfig, decode(gpa, b, .{}));
+    std.mem.writeInt(i32, b[12..16], 3, .big);
+    // a byte too many after the declared payload
+    const longer = try gpa.alloc(u8, good.len + 1);
+    defer gpa.free(longer);
+    @memcpy(longer[0..good.len], good);
+    longer[good.len] = 0;
+    try testing.expectError(error.BadFormat, decode(gpa, longer, .{}));
+    // and one too few
+    try testing.expectError(error.BadFormat, decode(gpa, good[0 .. good.len - 1], .{}));
+    // V0/V1 cookies are Unsupported even when only the 8-byte prefix is there
+    try testing.expectError(error.Unsupported, decode(gpa, &.{ 0x1c, 0x84, 0x93, 0x01, 0, 0, 0, 0 }, .{}));
+    try testing.expectError(error.Unsupported, decode(gpa, &.{ 0x1c, 0x84, 0x93, 0x02, 0, 0, 0, 0 }, .{}));
+    // the same V1 cookie inside a compressed stream
+    var hdr: [header_len]u8 = undefined;
+    forgedHeader(&hdr, 1, 100, 1, 0);
+    std.mem.writeInt(u32, hdr[0..4], 0x1c849311, .big);
+    var zw: Io.Writer.Allocating = .init(gpa);
+    defer zw.deinit();
+    try wrapZlib(&hdr, gpa, &zw.writer);
+    try testing.expectError(error.Unsupported, decode(gpa, zw.written(), .{}));
+}
+
+test "decode: max_counts is the most slots allowed, in both forms" {
+    const gpa = testing.allocator;
+    var h = try sample(gpa);
+    defer h.deinit();
+    const slots = h.counts.len;
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try encode(&h, &aw.writer);
+    var cw: Io.Writer.Allocating = .init(gpa);
+    defer cw.deinit();
+    try encodeCompressed(&h, gpa, &cw.writer);
+    for ([_][]const u8{ aw.written(), cw.written() }) |bytes| {
+        var d = try decode(gpa, bytes, .{ .max_counts = slots });
+        d.deinit();
+        try testing.expectError(error.TooLarge, decode(gpa, bytes, .{ .max_counts = slots - 1 }));
+    }
+}
+
+test "decode: a payload length past what the slots can hold is refused before any allocation" {
+    const gpa = testing.allocator;
+    const slots = try Histogram.countsLen(.{ .lowest = 1, .highest = 100, .sigfigs = 1 });
+    const buf = try gpa.alloc(u8, header_len + slots * 9 + 1);
+    defer gpa.free(buf);
+    @memset(buf, 0);
+    for (0..slots) |i| @memset(buf[header_len + i * 9 ..][0..8], 0x80); // 9-byte varints, value 0
+    // exactly slots * 9 bytes is legal: every slot a 9-byte zero
+    forgedHeader(buf[0..header_len], 1, 100, 1, @intCast(slots * 9));
+    var d = try decode(gpa, buf[0 .. header_len + slots * 9], .{});
+    try testing.expectEqual(@as(u64, 0), d.totalCount());
+    try testing.expectEqual(slots, d.counts.len);
+    d.deinit();
+    // the allocator that fails at once tells whether decode got as far as `init`
+    var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, decode(failing.allocator(), buf[0 .. header_len + slots * 9], .{}));
+    forgedHeader(buf[0..header_len], 1, 100, 1, @intCast(slots * 9 + 1));
+    var failing2 = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try testing.expectError(error.BadFormat, decode(failing2.allocator(), buf, .{}));
+}
+
+/// Compressed form of a header declaring payload length `plen`, owned by the caller.
+fn compressedWithPlen(gpa: std.mem.Allocator, lowest: u64, highest: u64, sigfigs: i32, plen: i32) ![]u8 {
+    var hdr: [header_len]u8 = undefined;
+    forgedHeader(&hdr, lowest, highest, sigfigs, plen);
+    var zw: Io.Writer.Allocating = .init(gpa);
+    errdefer zw.deinit();
+    try wrapZlib(&hdr, gpa, &zw.writer);
+    return zw.toOwnedSlice();
+}
+
+test "decode: a compressed payload length is bounded by the slots and by what the stream could inflate to" {
+    const gpa = testing.allocator;
+    // window first, then the payload buffer: failing at index 1 shows whether it was reached
+    const slots = try Histogram.countsLen(.{ .lowest = 1, .highest = 100, .sigfigs = 1 });
+    const at: i32 = @intCast(slots * 9);
+    const z1 = try compressedWithPlen(gpa, 1, 100, 1, at);
+    defer gpa.free(z1);
+    var f1 = testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    try testing.expectError(error.OutOfMemory, decode(f1.allocator(), z1, .{})); // slots * 9 passes the bound
+    const z2 = try compressedWithPlen(gpa, 1, 100, 1, at + 1);
+    defer gpa.free(z2);
+    var f2 = testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    try testing.expectError(error.BadFormat, decode(f2.allocator(), z2, .{})); // slots * 9 + 1 does not
+    // the inflation bound: clen * 1032 + 64 passes, one more does not. The header's own bytes
+    // change clen, so look for a P with clen(P) * 1032 + 64 == P.
+    var found: ?i32 = null;
+    for (30..120) |c| {
+        const cand: i32 = @intCast(c * 1032 + 64);
+        const z = try compressedWithPlen(gpa, 1, 3_600_000_000, 3, cand);
+        defer gpa.free(z);
+        if (z.len - 8 != c) continue;
+        var f3 = testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+        try testing.expectError(error.OutOfMemory, decode(f3.allocator(), z, .{}));
+        found = cand;
+        break;
+    }
+    const p = found orelse return error.SkipZigTest; // no such P for this compressor: nothing to pin
+    const z4 = try compressedWithPlen(gpa, 1, 3_600_000_000, 3, p + 1);
+    defer gpa.free(z4);
+    // clen may change with p + 1: the bound is then judged against the new stream's own length
+    const bound4: i32 = @intCast((z4.len - 8) * 1032 + 64);
+    var f4 = testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    if (p + 1 > bound4) {
+        try testing.expectError(error.BadFormat, decode(f4.allocator(), z4, .{}));
+    } else {
+        try testing.expectError(error.OutOfMemory, decode(f4.allocator(), z4, .{}));
+    }
+}
+
+test "decode: a zero count is a count, a run to the very end of the array is allowed" {
+    const gpa = testing.allocator;
+    const slots = try Histogram.countsLen(.{ .lowest = 1, .highest = 100, .sigfigs = 1 });
+    var buf: [header_len + 2]u8 = undefined;
+    // count 0 in slot 0, count 5 in slot 1: ZigZag(0) = 0x00, ZigZag(5) = 0x0a
+    forgedHeader(buf[0..header_len], 1, 100, 1, 2);
+    buf[header_len] = 0x00;
+    buf[header_len + 1] = 0x0a;
+    var d = try decode(gpa, &buf, .{});
+    try testing.expectEqual(@as(u64, 0), d.counts[0]);
+    try testing.expectEqual(@as(u64, 5), d.counts[1]);
+    try testing.expectEqual(@as(u64, 5), d.totalCount());
+    d.deinit();
+    // one run of exactly `slots` empty slots: ZigZag(-64) = 127 = 0x7f
+    try testing.expectEqual(@as(usize, 64), slots);
+    forgedHeader(buf[0..header_len], 1, 100, 1, 1);
+    buf[header_len] = 0x7f;
+    var e = try decode(gpa, buf[0 .. header_len + 1], .{});
+    try testing.expectEqual(@as(u64, 0), e.totalCount());
+    e.deinit();
+    // a run of 65 slots is one too many: ZigZag(-65) = 129 = 0x81 0x01
+    forgedHeader(buf[0..header_len], 1, 100, 1, 2);
+    buf[header_len] = 0x81;
+    buf[header_len + 1] = 0x01;
+    try testing.expectError(error.BadFormat, decode(gpa, &buf, .{}));
+}
+
+test "decode: min and max are clamped to lowest and highest" {
+    const gpa = testing.allocator;
+    var h = try Histogram.init(gpa, .{ .lowest = 1000, .highest = 1_000_000, .sigfigs = 3 });
+    defer h.deinit();
+    h.record(1000); // in the slot [512, 1023]
+    h.record(1_000_000); // in the slot [999936, 1000447]
+    var aw: Io.Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try encode(&h, &aw.writer);
+    var d = try decode(gpa, aw.written(), .{});
+    defer d.deinit();
+    try testing.expectEqual(@as(u64, 1000), d.min());
+    try testing.expectEqual(@as(u64, 1_000_000), d.max());
+}
+
+test "decode: a negative normalizing index offset is not read either" {
+    const gpa = testing.allocator;
+    var buf: [header_len]u8 = undefined;
+    forgedHeader(&buf, 1, 100, 1, 0);
+    std.mem.writeInt(i32, buf[8..12], -1, .big);
+    try testing.expectError(error.Unsupported, decode(gpa, &buf, .{}));
+}

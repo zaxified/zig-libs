@@ -1496,3 +1496,90 @@ test "-Dtz-zones: with no list every zone is there, with one find() sees exactly
         try testing.expectEqual(@as(usize, zones.len), full.zones.len);
     }
 }
+
+// ── tests added by the whole-module mutation run (2026-12) ───────────────────
+// Instants and offsets below are worked out by hand from the definitions in
+// the doc comments (a change shows its state from `ts` on; a gap skips the
+// wall-clock times [t + before, t + after); a fold shows a wall time twice).
+
+test "hand-built zone: state at a change, and the last state without a usable footer" {
+    const pre = [_]Transition{.{ .ts = 1000, .off = 3600, .dst = true, .abbr = 0 }};
+    const z: Zone = .{ .name = "x", .init_off = 0, .init_dst = false, .posix = "", .pre = &pre };
+    try testing.expectEqual(@as(i32, 0), offsetAt(&z, 999).off);
+    try testing.expectEqual(@as(i32, 3600), offsetAt(&z, 1000).off);
+    try testing.expect(offsetAt(&z, 1000).dst);
+    try testing.expectEqual(@as(i32, 3600), offsetAt(&z, 5000).off); // no footer: it stays in the last state
+    const trans = [_]Compact{ Compact.make(1000, 100, false, 0), Compact.make(2000, 200, false, 0) };
+    const t: Zone = .{ .name = "t", .init_off = 0, .init_dst = false, .posix = "", .trans = &trans };
+    try testing.expectEqual(@as(i32, 100), offsetAt(&t, 1500).off);
+    try testing.expectEqual(@as(i32, 200), offsetAt(&t, 2000).off);
+    try testing.expectEqual(@as(i32, 200), offsetAt(&t, 5000).off);
+}
+
+test "footer whose DST start and end are the same instant is never DST" {
+    // start: last Sunday of March 02:00 standard (UTC+0) = 02:00Z;
+    // end: the same day 03:00 daylight (UTC+1) = 02:00Z
+    const z: Zone = .{ .name = "x", .init_off = 0, .init_dst = false, .posix = "ABC0DEF,M3.5.0,M3.5.0/3" };
+    const june_2025: i64 = 1_750_000_000;
+    try testing.expectEqual(@as(i32, 0), offsetAt(&z, june_2025).off);
+    try testing.expect(!offsetAt(&z, june_2025).dst);
+}
+
+test "nextTransition reports a change that only flips the DST flag" {
+    // standard +01, daylight also +01: DST starts on the last Sunday of March at 02:00 standard = 01:00Z
+    const z: Zone = .{ .name = "x", .init_off = 3600, .init_dst = false, .posix = "ABC-1DEF-1,M3.5.0,M10.5.0" };
+    const c = nextTransition(&z, 1_735_689_600).?; // 2025-01-01T00:00:00Z
+    try testing.expectEqual(@as(i64, 1_743_296_400), c.ts); // 2025-03-30T01:00:00Z
+    try testing.expectEqual(@as(i32, 3600), c.off);
+    try testing.expect(c.dst);
+    try testing.expectEqualStrings("DEF", c.abbr);
+}
+
+test "Zone.at past the pre-1970 entries indexes the packed table" {
+    if (zone_filter != null) return error.SkipZigTest;
+    const z = full.find("Europe/Prague").?;
+    try testing.expect(z.pre.len > 0 and z.trans.len > 1);
+    const a = z.at(z.pre.len);
+    try testing.expectEqual(@as(i64, z.trans[0].ts), a.ts);
+    try testing.expectEqual(z.trans[0].unpack().off, a.off);
+    const b = z.at(z.pre.len + 1);
+    try testing.expectEqual(@as(i64, z.trans[1].ts), b.ts);
+}
+
+fn denseZone(comptime n: usize, comptime first_ts: i64, comptime step: i64, comptime fake: [2]i32) [n]Transition {
+    var a: [n]Transition = undefined;
+    for (&a, 0..) |*t, k| t.* = .{ .ts = first_ts + @as(i64, @intCast(k)) * step, .off = fake[k % 2], .dst = false };
+    return a;
+}
+
+test "resolveLocal on a window with more change points than the buffer holds: fold" {
+    // 36 fake changes (offsets 7777/8888, never real), then +3600 from 990000 and +0 from 1000000
+    const d = denseZone(36, 830_000, 1000, .{ 7777, 8888 });
+    const pre = d ++ [_]Transition{ .{ .ts = 990_000, .off = 3600, .dst = false }, .{ .ts = 1_000_000, .off = 0, .dst = false } };
+    const z: Zone = .{ .name = "x", .init_off = 7777, .init_dst = false, .posix = "", .pre = &pre };
+    // wall 1001800: shown at 1001800 (offset 0) and at 998200 (offset 3600): a fold
+    const r = resolveLocal(&z, 1_001_800);
+    try testing.expect(r == .ambiguous);
+    try testing.expectEqual(@as(i64, 998_200), r.ambiguous.earlier);
+    try testing.expectEqual(@as(i64, 1_001_800), r.ambiguous.later);
+}
+
+test "resolveLocal on a window with more change points than the buffer holds: gap edges" {
+    // 36 changes that keep the offset at 0, then a jump to +3600 at 1000000:
+    // the wall times 1000000 .. 1003599 do not exist
+    const d = denseZone(36, 900_000, 100, .{ 0, 0 });
+    const pre = d ++ [_]Transition{.{ .ts = 1_000_000, .off = 3600, .dst = false }};
+    const z: Zone = .{ .name = "x", .init_off = 0, .init_dst = false, .posix = "", .pre = &pre };
+    for ([_]i64{ 1_000_000, 1_001_800, 1_003_599 }) |local| {
+        const r = resolveLocal(&z, local);
+        try testing.expect(r == .nonexistent);
+        try testing.expectEqual(local - 3600, r.nonexistent.earlier);
+        try testing.expectEqual(local, r.nonexistent.later);
+    }
+    const after = resolveLocal(&z, 1_003_600); // the first wall time after the gap
+    try testing.expect(after == .unique);
+    try testing.expectEqual(@as(i64, 1_000_000), after.unique);
+    const before = resolveLocal(&z, 999_999);
+    try testing.expect(before == .unique);
+    try testing.expectEqual(@as(i64, 999_999), before.unique);
+}
