@@ -149,7 +149,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   partition's heap (no allocation, gone when the partition runs dry). Strict priority stays the default.
 - **Cron expressions.** `Cron.parse` / `Cron.next(after_ns)` / `Cron.matches` (`src/cron.zig`): the
   five-field Vixie syntax (lists, ranges, steps, `?`, month and weekday names, weekday 7, the `@hourly`
-  .. `@yearly` aliases), dom/dow ORed when both are restricted. Reference: Vixie cron, which Asynq's
+  .. `@yearly` aliases), dom/dow ORed when both are restricted. Names and aliases are matched without regard to case and blanks around the expression are ignored (Vixie matches names that way but compares aliases exactly; the looser rule only accepts more spellings of the same schedule). Reference: Vixie cron, which Asynq's
   scheduler (robfig/cron), Sidekiq-cron and BullMQ's repeat options follow. UTC, minute resolution,
   null when no date matches (searched 400 years ahead, the Gregorian cycle, so a rare date/weekday pair such as Feb 29 on a `*/2` weekday is still found; a time before 1970 starts at the epoch minute). The result is meant for `EnqueueOptions.run_at`; the queue has no scheduler.
   Not offered: `@every <duration>` and a time-zone argument (robfig has both; compute the offset or
