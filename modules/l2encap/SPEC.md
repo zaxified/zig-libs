@@ -6,7 +6,7 @@
 
 **Scope:** core — VXLAN (RFC 7348) / Geneve (RFC 8926) codecs (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-10-04 (34/34) · src ?
+**Audit:** review 2026-08-06 · mutation 2026-12-15 (66/67, 1 eq) · src f3dcbdc8ec08f641
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, L2ENCAP_FUZZ) · ct n/a — L2 encapsulation codec (keyword review, 2026-10-07)
 
@@ -219,6 +219,18 @@ Offline only: a pure codec has no live-interop surface. Run `scripts/modtest l2e
   payload stays inside the input — and a corpus test pins that every seed reaches the decoder and every outcome; the
   `std.testing.fuzz` target is the same property under `Smith`.
 - **Oracles:** none; the format is this module's own (class D, see *Anchoring*).
+- **Whole-module mutation run (2026-12-15):** 67 mutants over every production function of `src/root.zig`
+  (`writeHeader`, `encodedLen`, `encode`, `encodeAlloc`, `decode`, `decrementTtl`, `droppedBySplitHorizon`,
+  `looksLikeEthernet`): every field's offset, width, endianness and skipped write, the version and flag bytes, each
+  boundary comparison (`>`/`>=`, `<`/`<=`) and error name of the length checks, the reserved-bit mask (whole, and bits 1
+  and 7 dropped), the payload offset, the TTL step and zero test, each conjunct of the split-horizon predicate and the
+  Ethernet-length boundary. 66 killed, 1 equivalent: `flags != 0` for `flags & flag_bum != 0`, since `decode` has
+  already rejected every byte with a reserved bit. One new test, from the *Frame ceiling* paragraph above (`encode`
+  itself returns `FrameTooLarge` above `max_frame_len`, into a buffer large enough that `BufferTooSmall` cannot answer;
+  exactly the ceiling is written whole): the check was only exercised through `encodeAlloc`'s own copy. The format is the module's own (class D), so there is no VXLAN or
+  Geneve byte layout to hold it to; no finding. Without a mutant: the constants (`header_len`, `version_current`,
+  `default_ttl`, `max_isid`, `max_frame_len`, `flag_bum`, `flag_reserved_mask`, `eth_hdr_len`, comptime; pinned by the golden
+  and boundary tests) and the `catch unreachable` in `encodeAlloc`. The fuzz harness file is not production code.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
 ## Backlog / deferred
