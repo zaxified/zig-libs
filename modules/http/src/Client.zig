@@ -6579,6 +6579,32 @@ test "pool: two sequential requests to the same origin reuse one connection" {
     try testing.expectEqual(@as(usize, 1), client.poolIdleCount());
 }
 
+test "pool: on an Io that cannot bound a read, the idle look is skipped and the pooled connection is reused" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var vt: std.Io.VTable = undefined;
+    const io = ioWithoutBatch(threaded.io(), &vt);
+
+    const server = try poolTestLoopback(threaded.io(), 0);
+    defer testing.allocator.destroy(server);
+    defer server.deinit();
+    const thread = try std.Thread.spawn(.{}, poolTestServeWrap, .{server});
+    defer thread.join();
+    defer server.shutdown();
+    const port = server.boundAddress().getPort();
+
+    var client = Client.init(io, testing.allocator, .{});
+    defer client.deinit();
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    for (0..3) |_| {
+        var res = try client.request(.get, url, .{});
+        drainAndDeinit(&res);
+    }
+    try testing.expectEqual(@as(usize, 1), client.dialCount());
+    try testing.expectEqual(@as(usize, 1), client.poolIdleCount());
+}
+
 test "pool: requestStreaming also reuses pooled connections" {
     var threaded = std.Io.Threaded.init(testing.allocator, .{});
     defer threaded.deinit();

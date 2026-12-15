@@ -4461,3 +4461,38 @@ test "connection: the limits are inclusive (frame size, CONTINUATION count, head
         try testing.expectError(error.ProtocolError, conn.recv(wire.items, &out, &events));
     }
 }
+
+test "wipeUsed: dispatched frames and the spare capacity are zero, a frame received in part stays and completes" {
+    const gpa = testing.allocator;
+    var conn = Connection.init(gpa, .client, .{});
+    defer conn.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    var events: std.ArrayList(Event) = .empty;
+    defer freeEvents(&events);
+    var wire: std.ArrayList(u8) = .empty;
+    defer wire.deinit(gpa);
+
+    try encodeSettings(gpa, &wire, .{}); // a client waits for the server's SETTINGS first
+    try encodePing(gpa, &wire, "AAAAAAAA".*, false);
+    try encodePing(gpa, &wire, "BBBBBBBB".*, false);
+    try conn.recv(wire.items, &out, &events);
+    // The second call compacts: C is dispatched, D is there in part, and the
+    // bytes of A and B beyond them are still in the spare capacity.
+    wire.clearRetainingCapacity();
+    try encodePing(gpa, &wire, "CCCCCCCC".*, false);
+    try encodePing(gpa, &wire, "DDDDDDDD".*, false);
+    const frame_len = frame_header_len + 8;
+    try conn.recv(wire.items[0 .. frame_len + 12], &out, &events);
+    try testing.expectEqual(@as(usize, frame_len), conn.recv_pos);
+    try testing.expect(!std.mem.allEqual(u8, conn.recv_buf.unusedCapacitySlice(), 0));
+    try testing.expect(!std.mem.allEqual(u8, conn.recv_buf.items[0..conn.recv_pos], 0));
+
+    conn.wipeUsed();
+    try testing.expect(std.mem.allEqual(u8, conn.recv_buf.items[0..conn.recv_pos], 0));
+    try testing.expect(std.mem.allEqual(u8, conn.recv_buf.unusedCapacitySlice(), 0));
+    try testing.expectEqualSlices(u8, wire.items[frame_len .. frame_len + 12], conn.recv_buf.items[conn.recv_pos..]);
+
+    try conn.recv(wire.items[frame_len + 12 ..], &out, &events);
+    try testing.expectEqualStrings("DDDDDDDD", &events.items[events.items.len - 1].ping.data);
+}

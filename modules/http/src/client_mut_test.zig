@@ -773,6 +773,12 @@ const EagerTlsOrigin = struct {
         cut_response,
         /// Nothing the HTTP layer would see.
         key_update,
+        /// Only the first 3 bytes of a record: not even its header.
+        cut_header,
+        /// The server's close_notify.
+        close_notify,
+        /// A record header and a body that is not a record under the keys.
+        garbage,
     };
 
     fn run(o: *EagerTlsOrigin) void {
@@ -807,13 +813,31 @@ const EagerTlsOrigin = struct {
             try conn.writeAll(first);
             Late.wait(&l.pooled);
         } else _ = try conn.server.write(first);
+        const sent_len = conn.server.pendingOutput().len;
         switch (o.extra) {
-            .response, .cut_response => _ = try conn.server.write(forged),
+            .response, .cut_response, .cut_header => _ = try conn.server.write(forged),
             .key_update => try conn.server.keyUpdate(.update_not_requested),
+            .close_notify => try conn.server.close(),
+            .garbage => {},
         }
         const out = conn.server.pendingOutput();
         var raw = s.writer(o.io, &.{});
-        try raw.interface.writeAll(out[0 .. out.len - @as(usize, if (o.extra == .cut_response) 4 else 0)]);
+        const cut: usize = switch (o.extra) {
+            .cut_response => out.len - 4,
+            .cut_header => sent_len + 3,
+            else => out.len,
+        };
+        // One write, so that the client reads it all at once.
+        const noise_len: usize = if (o.extra == .garbage) 29 else 0;
+        const flight = try gpa.alloc(u8, cut + noise_len);
+        defer gpa.free(flight);
+        @memcpy(flight[0..cut], out[0..cut]);
+        // 5 bytes of header (application data, TLS 1.2 version field, length 24), then 24 bytes of noise.
+        if (o.extra == .garbage) {
+            @memset(flight[cut..], 'A');
+            @memcpy(flight[cut..][0..5], "\x17\x03\x03\x00\x18");
+        }
+        try raw.interface.writeAll(flight);
         conn.server.discardOutput(out.len);
         if (o.late) |l| l.sent.store(true, .release);
         if (o.extra == .key_update) {
@@ -866,6 +890,12 @@ test "over TLS a second response in a record of its own is not given to the next
 
 test "over TLS a record cut in the middle behind the response closes the connection" {
     try eagerTls(.cut_response, false, 2);
+}
+
+test "over TLS a record whose header is cut, a close_notify, and a record that does not open are not given to the next request either" {
+    try eagerTls(.cut_header, false, 2);
+    try eagerTls(.close_notify, false, 2);
+    try eagerTls(.garbage, false, 2);
 }
 
 test "over TLS a KeyUpdate behind the response does not cost the connection" {
