@@ -18,6 +18,9 @@ const std = @import("std");
 const frame = @import("frame.zig");
 const deflate = @import("deflate.zig");
 const connection = @import("connection.zig");
+const handshake = @import("handshake.zig");
+const http = @import("http");
+const h1 = http.h1;
 const Conn = @import("conn.zig").Conn;
 const conn_mod = @import("conn.zig");
 const fz = @import("fuzz_test.zig");
@@ -644,6 +647,176 @@ test "negotiation: what a client accepts from a server, per offer" {
     }) |v| try testing.expectError(error.Rejected, deflate.verifyResponseWith(&.{v}, .{ .server = true, .client = true }));
     // No element at all: the server declined the extension.
     try testing.expectEqual(@as(?deflate.Params, null), try deflate.verifyResponseWith(&.{}, want_s));
+}
+
+// ── tests asked for by mutation survivors (websocket delta) ─────────────────
+
+const rfc_m1 = [_]u8{ 0xf2, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00 }; // RFC 7692 §7.2.3.1 "Hello"
+const rfc_m2 = [_]u8{ 0xf2, 0x00, 0x11, 0x00, 0x00 }; // §7.2.3.2: "Hello" again, by reference
+
+test "Inflater / ContextCompressor: init needs no zeroed memory; the buffer needs the whole tail" {
+    const gpa = testing.allocator;
+    const i = try gpa.create(deflate.Inflater);
+    defer gpa.destroy(i);
+    @memset(std.mem.asBytes(i), 1); // `poisoned` reads as true unless init sets it
+    i.init();
+    var buf: [rfc_m1.len + deflate.inflate_tail.len]u8 = undefined;
+    var out: [16]u8 = undefined;
+    @memcpy(buf[0..rfc_m1.len], &rfc_m1);
+    try testing.expectEqualStrings("Hello", try i.inflate(&buf, rfc_m1.len, &out));
+    // One byte less room than the tail needs: BufferTooSmall, whatever the state.
+    const j = try newInflater(gpa);
+    defer gpa.destroy(j);
+    var small: [rfc_m1.len + deflate.inflate_tail.len - 1]u8 = undefined;
+    @memcpy(small[0..rfc_m1.len], &rfc_m1);
+    try testing.expectError(error.BufferTooSmall, j.inflate(&small, rfc_m1.len, &out));
+
+    const c = try gpa.create(deflate.ContextCompressor);
+    defer gpa.destroy(c);
+    @memset(std.mem.asBytes(c), 1); // `broken` reads as true unless init clears it
+    c.init();
+    var z_out: [deflate.compressBound(11)]u8 = undefined;
+    const z = (try c.compressMessage("hello world", &z_out, 6)).?;
+    const k = try newInflater(gpa);
+    defer gpa.destroy(k);
+    var zbuf: [deflate.compressBound(11) + deflate.inflate_tail.len]u8 = undefined;
+    @memcpy(zbuf[0..z.len], z);
+    try testing.expectEqualStrings("hello world", try k.inflate(&zbuf, z.len, &out));
+}
+
+test "Connection: a later enableDeflate / enableDeflateParams drops an earlier Inflater" {
+    const gpa = testing.allocator;
+    const inflater = try newInflater(gpa);
+    defer gpa.destroy(inflater);
+    const window = try gpa.create(deflate.Window);
+    defer gpa.destroy(window);
+    var wire: [64]u8 = undefined;
+    for ([_]bool{ false, true }) |via_params| {
+        var msg: [64]u8 = undefined;
+        var cbuf: [64]u8 = undefined;
+        var c: connection.Connection = .init(.client, &msg, 1 << 16);
+        try c.enableDeflateParams(&cbuf, .{ .server_no_context_takeover = false }, null, inflater);
+        if (via_params) try c.enableDeflateParams(&cbuf, .{}, window, null) else try c.enableDeflate(&cbuf, window);
+        var w: std.Io.Writer = .fixed(&wire);
+        try frame.writeFrame(&w, .{ .opcode = .binary, .payload = &rfc_m1, .compressed = true });
+        const n1 = w.end;
+        try frame.writeFrame(&w, .{ .opcode = .binary, .payload = &rfc_m2, .compressed = true });
+        const r1 = try c.receive(wire[0..n1]);
+        try testing.expectEqualStrings("Hello", r1.event.message.payload);
+        // No takeover now: message 2 has no window to refer to (it did, in the inflater).
+        try testing.expectError(error.InvalidCompressedData, c.receive(wire[n1..w.end]));
+    }
+}
+
+test "Connection: a compressed message that exactly fills compressed_buf is accepted, one byte more is not" {
+    // A non-final stored block (RFC 1951 §3.2.4: 00, LEN, NLEN, data) and the
+    // 00 that opens the sync flush's empty block (RFC 7692 §7.2.1). 17 data
+    // bytes make 23 payload bytes; with the 9-byte tail that is 32.
+    var blk: [24]u8 = undefined;
+    blk[0] = 0x00;
+    blk[1] = 17;
+    blk[2] = 0;
+    blk[3] = ~@as(u8, 17);
+    blk[4] = 0xff;
+    @memset(blk[5..22], 'a');
+    blk[22] = 0x00;
+    var msg: [64]u8 = undefined;
+    var cbuf: [32]u8 = undefined;
+    var window: deflate.Window = undefined;
+    var c: connection.Connection = .init(.client, &msg, 1 << 16);
+    try c.enableDeflate(&cbuf, &window);
+    var wire: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&wire);
+    try frame.writeFrame(&w, .{ .opcode = .binary, .payload = blk[0..23], .compressed = true });
+    const r = try c.receive(w.buffered());
+    try testing.expectEqualSlices(u8, &(@as([17]u8, @splat('a'))), r.event.message.payload);
+    // 18 data bytes: 24 + 9 = 33 > 32.
+    blk[1] = 18;
+    blk[3] = ~@as(u8, 18);
+    blk[22] = 'a';
+    blk[23] = 0x00;
+    w = .fixed(&wire);
+    try frame.writeFrame(&w, .{ .opcode = .binary, .payload = blk[0..24], .compressed = true });
+    try testing.expectError(error.MessageTooLarge, c.receive(w.buffered()));
+}
+
+test "Connection: a message that fits compressed_buf but not its tail is lost, and poisons the Inflater" {
+    const gpa = testing.allocator;
+    const inflater = try newInflater(gpa);
+    defer gpa.destroy(inflater);
+    var msg: [64]u8 = undefined;
+    var cbuf: [32]u8 = undefined; // room for 23 payload bytes + the 9-byte tail
+    var c: connection.Connection = .init(.client, &msg, 1 << 16);
+    try c.enableDeflateParams(&cbuf, .{ .server_no_context_takeover = false }, null, inflater);
+    var wire: [64]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&wire);
+    // 25 bytes <= 32, but 25 + 9 > 32.
+    try frame.writeFrame(&w, .{ .opcode = .binary, .payload = &(@as([25]u8, @splat(7))), .compressed = true });
+    try testing.expectError(error.MessageTooLarge, c.receive(w.buffered()));
+    try testing.expect(inflater.poisoned);
+}
+
+test "handshake: the takeover options reach negotiation, response, offer and verification" {
+    const key = "dGhlIHNhbXBsZSBub25jZQ==";
+    const req = "GET /chat HTTP/1.1\r\nHost: h\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " ++ key ++
+        "\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n";
+    const head = try h1.RequestHead.parse(req);
+    // RFC 7692 §7.1.1: a bare offer lets the server keep its context; granted or not is the server's choice.
+    const d0 = (try handshake.acceptHandshake(head, .{ .permessage_deflate = true })).deflate.?;
+    try testing.expect(d0.server_no_context_takeover and d0.client_no_context_takeover);
+    const d1 = (try handshake.acceptHandshake(head, .{ .permessage_deflate = true, .deflate_takeover = .{ .server = true, .client = true } })).deflate.?;
+    try testing.expect(!d1.server_no_context_takeover and !d1.client_no_context_takeover);
+    const d2 = (try handshake.acceptHandshake(head, .{ .permessage_deflate = true, .deflate_takeover = .{ .server = true } })).deflate.?;
+    try testing.expect(!d2.server_no_context_takeover and d2.client_no_context_takeover);
+
+    // writeResponse names what was decided: nothing for "both keep", one parameter for one.
+    var buf: [512]u8 = undefined;
+    var o: std.Io.Writer = .fixed(&buf);
+    try handshake.writeResponse(&o, .{ .accept_key = handshake.computeAcceptKey(key), .protocol = null, .deflate = both_keep });
+    try testing.expect(std.mem.find(u8, o.buffered(), "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n") != null);
+    o.end = 0;
+    try handshake.writeResponse(&o, .{ .accept_key = handshake.computeAcceptKey(key), .protocol = null, .deflate = .{ .client_no_context_takeover = false } });
+    try testing.expect(std.mem.find(u8, o.buffered(), "\r\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n") != null);
+
+    // respond (the http server's 101) says the same.
+    const H = struct {
+        fn handle(r: *http.Server.Request, rw: *http.Server.ResponseWriter) anyerror!void {
+            const accept = try handshake.acceptHandshake(r.head, .{ .permessage_deflate = true, .deflate_takeover = .{ .server = true, .client = true } });
+            try handshake.respond(rw, accept);
+        }
+    };
+    var in: std.Io.Reader = .fixed(req);
+    var out_buf: [512]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&out_buf);
+    var head_buf: [1024]u8 = undefined;
+    var body_buf: [64]u8 = undefined;
+    var resp_buf: [64]u8 = undefined;
+    var chunk_buf: [64]u8 = undefined;
+    _ = http.Server.serveStep(.{ .handler = H.handle, .server_name = null }, &in, &out, .{
+        .head = &head_buf,
+        .request_body = &body_buf,
+        .response_body = &resp_buf,
+        .chunk = &chunk_buf,
+    }, 0);
+    try testing.expect(std.mem.find(u8, out.buffered(), "Sec-WebSocket-Extensions: permessage-deflate\r\n") != null);
+    try testing.expect(std.mem.find(u8, out.buffered(), "no_context_takeover") == null);
+
+    // writeRequest offers what the client wants to keep: a direction it keeps does not name its parameter.
+    var rb: [512]u8 = undefined;
+    var rw: std.Io.Writer = .fixed(&rb);
+    try handshake.writeRequest(&rw, .{ .host = "h", .key = key, .permessage_deflate = true, .deflate_takeover = .{ .server = true, .client = true } });
+    try testing.expect(std.mem.find(u8, rw.buffered(), "\r\nSec-WebSocket-Extensions: permessage-deflate\r\n") != null);
+    rw.end = 0;
+    try handshake.writeRequest(&rw, .{ .host = "h", .key = key, .permessage_deflate = true, .deflate_takeover = .{ .client = true } });
+    try testing.expect(std.mem.find(u8, rw.buffered(), "\r\nSec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover\r\n") != null);
+
+    // verifyResponseWith: a bare response is accepted only by a client that offered to keep the server's context.
+    const resp = try testing.allocator.print("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\nSec-WebSocket-Extensions: permessage-deflate\r\n\r\n", .{handshake.computeAcceptKey(key)});
+    defer testing.allocator.free(resp);
+    const rhead = try h1.ResponseHead.parse(resp);
+    try testing.expectError(error.UnexpectedExtension, handshake.verifyResponseWith(rhead, key, .{ .permessage_deflate = true }));
+    const ok = (try handshake.verifyResponseWith(rhead, key, .{ .permessage_deflate = true, .deflate_takeover = .{ .server = true } })).deflate.?;
+    try testing.expect(!ok.server_no_context_takeover and ok.client_no_context_takeover);
 }
 
 // ── fuzz (WEBSOCKET_FUZZ: takeover-roundtrip, takeover-hostile) ────────────
