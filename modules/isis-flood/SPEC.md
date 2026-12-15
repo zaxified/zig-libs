@@ -365,7 +365,6 @@ No third-party code ported (the README's `Provenance:` line). Like the sibling `
 
 - **Stale comment** (mutation 2026-12-15): `scheduler.zig` emitPsnp/emitCsnp (about lines 518-527) say an `lsp_entries_per_pdu` above 15 makes every build return `ValueTooLong`; since `addEntriesPacked` splits entries over several TLVs that is no longer so (the clamp to 15 still matches the field's documented range). The older test "ABOVE snp.max_entries_per_pdu does not livelock" shares the premise. Fix both with the next change to `scheduler.zig` (alone it would only make the audited src hash stale).
 
-None open.
 
 ## Anchoring
 
