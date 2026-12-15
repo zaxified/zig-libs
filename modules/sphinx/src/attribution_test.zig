@@ -371,3 +371,18 @@ test "relay without a payload still extends the chain; nothing received starts a
     attribution.initialize(&fresh, &.{}, &ss[2], 9);
     try testing.expectEqualSlices(u8, &fresh, &attr);
 }
+
+test "mutation whole 2026-12-15: a payload over 32768 bytes is ignored, and the attribution data is verified as if there were none" {
+    const ss = secrets();
+    var attr: A = undefined;
+    var pay: [272]u8 = undefined;
+    try runSuccess(false, false, &attr, &pay, null);
+    const big = try testing.allocator.alloc(u8, fulfillment.max_payload_len + 1);
+    defer testing.allocator.free(big);
+    @memset(big, 0x66);
+    const o = try fulfillment.open(big, &attr, &ss);
+    try testing.expectEqual(fulfillment.Ignored.too_long, o.payload.ignored);
+    try testing.expectEqual(@as(usize, 5), o.report.verified);
+    try testing.expect(o.report.complete);
+    try testing.expectEqualSlices(u32, &.{ 5, 4, 3, 2, 1 }, o.report.hold_times[0..5]);
+}

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — lightning-onion (lnd's `sphinx`) / LDK `onion_utils` (BOLT#4) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-11-25 (106/119, 13 eq) · src 94ba4f80bbdf8189
+**Audit:** review 2026-09-09 · mutation 2026-12-15 (323/338, 15 eq) · src 41e43ac4bd640941
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean; `sphinx-packet` at `.scale` 2 = 100,000 runs, `sphinx-route` at `.scale` 4 = 50,000, `sphinx-forged` 200,000, SPHINX_FUZZ) · ct 2026-10-06 (ctgrind)
 
@@ -375,14 +375,28 @@ failing node is `y` further downstream).
 - **Dead stack:** `src/stackprobe_test.zig`, `src/stackprobe2_test.zig` and `src/stackprobe3_test.zig` (route
   blinding), ReleaseFast only (see *Threat model / limits*).
 - **Constant time:** `scripts/checks/ctgrind.sh sphinx`, the rows described under *Threat model / limits*.
-- **Mutation:** whole-module over `construct`'s route checks and filler, `process`'s HMAC gate, frame-error mapping
-  and `consumed` bound, the blinding chain, `hopframe`, `bigsize`, `packet`, `keyderive` and `failure.zig`. The
-  `secureZero` calls and the dead-stack burns are not mutated (the burn makes each wipe redundant; the stack
-  probes are their test).
+- **Mutation:** whole-module run 2026-12-15 over every production function of `bigsize`, `hopframe`, `packet`, `keyderive`,
+  `core` (key derivation, `construct`, `process`), `blinded`, `failure`, `attribution` and `fulfillment`: 338 mutants. The
+  `secureZero` calls, the dead-stack burns (`burn.zig`, `burnStack`) and the `meta`/re-exports in `root.zig` are not
+  mutated (the burn makes each wipe redundant; the stack probes are their test); error-set literals on identity-element
+  results of curve operations are not mutated (they need a hash preimage).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
-- **Delta mutation 2026-11-25** (route blinding): 46 mutants, 38 killed, 8 equivalent (the 40 KiB burns of
-  `createPath` / `unblind` are slack: they need 2-4 KiB and 0.5-1 KiB), 0 open; new `mutation_test.zig`.
+- **Whole mutation 2026-12-15** (replaces the 2026-11-25 whole + delta entries; 338 mutants: 323 killed, 15 equivalent or
+  unobservable, 0 open): the first pass killed 288 and left 50; new tests in `mutation_whole_test.zig` (and one in
+  `attribution_test.zig`) killed 35 of them: the 37-hop limit and 3-byte length prefixes against the 1300 bytes of
+  `construct`, the empty route of `deriveHopSecrets`, the zero tail of `ProcessResult.payload_buf`, a three-hop blinded
+  path opened from the receiving side with a non-palindromic session key, `unblind` of a ciphertext under 16 bytes, the
+  `createAttributed` padding and the exact 32768-byte limits, `unwrap` / `unwrapAttributed` on 291 and 292 bytes, a packet
+  authenticated under a key outside the route (the dummy-round guard) and the plain `Source.data` after later layers, the
+  `Verifier` (steps past the route, routes over 20 hops, "after the first failing hop further steps do nothing" with a
+  block built from the HMAC formula), the fulfillment padding edges (256, 254, 2, 255, 1 bytes of records), the inclusive
+  32768 / 16-byte limits and an over-long payload with attribution data. The 15 equivalents: `hopframe` `>` vs `>=` (the
+  next guard returns the same error), the cost-only blinding step after the last hop, two guards whose input is rejected
+  anyway with the same error (only the priority against a second invalid input differs), the two `origin_rounds` maxima
+  (timing only; needs a call counter injected into `unwrap`), the dummy-round `v.step`, five `shiftDown` / `shiftUp`
+  zeroings of slots that are never read, `plainLen`'s `<=` at 32752 (not a multiple of 256) and the 255 branch of
+  `createBody` (never reached), and the `attr == null` step of `fulfillment.open` (an all-zero block verifies nowhere).
 
 ## Open
 

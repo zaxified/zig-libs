@@ -148,6 +148,7 @@ test {
     _ = @import("stackprobe3_test.zig");
     _ = @import("stackprobe4_test.zig");
     _ = @import("mutation_test.zig");
+    _ = @import("mutation_whole_test.zig");
 }
 
 test "meta.model_after names BOLT#4" {
