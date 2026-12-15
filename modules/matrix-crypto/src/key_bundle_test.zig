@@ -11,6 +11,7 @@ const json = @import("json.zig");
 const key_bundle = @import("key_bundle.zig");
 const machine = @import("machine.zig");
 const record = @import("record.zig");
+const room_key = @import("room_key.zig");
 const room_test = @import("room_test.zig");
 const store = @import("store.zig");
 
@@ -23,6 +24,7 @@ const alice = harness.alice;
 const bob = "@bob:example.org";
 const carol = "@carol:example.org";
 const room = room_test.room;
+const stored_secrets = @import("stored_secrets.zig");
 const expectBody = gossip_test.expectBody;
 const say = gossip_test.say;
 const set = room_test.set;
@@ -299,6 +301,12 @@ test "there is no bundle without a key or a notice for it, and none for nobody" 
     try testing.expectError(error.InvalidRoomId, m.shareKeyBundle(a, io, "room", bob, url, &up.file, .{}));
     for ([_][]const u8{ "https://example.org/bundle", "mxc://example.org/" ++ @as([1024]u8, @splat('a')) }) |bad|
         try testing.expectError(error.InvalidMxcUri, m.shareKeyBundle(a, io, room, bob, bad, &up.file, .{}));
+    // 1024 bytes of address are the most that are taken.
+    const prefix = "mxc://example.org/";
+    const longest = prefix ++ @as([1024 - prefix.len]u8, @splat('a'));
+    try testing.expectEqual(1024, longest.len);
+    _ = try m.shareKeyBundle(a, io, room, bob, longest, &up.file, .{});
+    try testing.expectError(error.InvalidMxcUri, m.shareKeyBundle(a, io, room, bob, longest ++ "a", &up.file, .{}));
     p.w.fixed.secure_draws = 0;
     try testing.expectError(error.EntropyUnavailable, m.makeKeyBundle(a, io, room, bob, &file));
 }
@@ -366,6 +374,8 @@ test "who got the running key in a bundle and is no member ends it" {
     try testing.expect(!std.mem.eql(u8, first, second));
     // The invitation fails.
     _ = try p.give();
+    // Whoever got the key can read on: the room waits for a `prepareRoom`, though no new session was made.
+    try testing.expectError(error.RoomNotReady, say(w, m, "$3b", "3b"));
     try prepare(w, m, &.{alice.user}, shared);
     try testing.expect(!std.mem.eql(u8, second, sessionOf(try say(w, m, "$4", "4"))));
     // A key that was only named in the bundle stays.
@@ -498,6 +508,13 @@ test "a message that is no bundle is refused" {
         try f.send("m.room_key_bundle", try set(a, good, c[0], c[1]));
         try testing.expectEqual(.malformed, (try w.receive(t0))[0].ignored.why);
     }
+    // The longest address that is taken.
+    const prefix = "mxc://example.org/";
+    const longest = try set(a, good, &.{ "file", "url" }, .{ .string = prefix ++ @as([1024 - prefix.len]u8, @splat('a')) });
+    try f.send("m.room_key_bundle", longest);
+    try testing.expectEqualStrings(room, (try w.receive(t0))[0].key_bundle.room);
+    try w.m.expectKeyBundle(t0, room, bob);
+    try w.m.forgetKeyBundle(room);
     for ([_][]const u8{ "m.room_key_bundle", "io.element.msc4268.room_key_bundle" }) |name| {
         try w.server.deliver(alice.user, alice.device, try json.build(a, .{ .type = name, .sender = bob, .content = good }));
         try testing.expectEqual(.not_encrypted, (try w.receive(t0))[0].ignored.why);
@@ -545,6 +562,9 @@ test "of a bundle only the keys of its room that are what they say are taken" {
         .{ "code", .{ .string = &@as([65]u8, @splat('x')) }, 0 },
         .{ "algorithm", .{ .string = "m.megolm.v2" }, 0 },
         .{ "sender_key", .{ .string = "x" }, 0 },
+        .{ "session_id", .{ .string = "" }, 0 },
+        .{ "session_id", .{ .string = &@as([room_key.max_session_id_length + 1]u8, @splat('s')) }, 0 },
+        .{ "code", .{ .string = &@as([64]u8, @splat('x')) }, 1 },
         .{ "reason", null, 1 },
     }) |c| {
         const r = try p.import(try p.giveText(&p.w.m, try bundleOf(a, &.{}, &.{try set(a, notice, &.{c[0]}, c[1])})));
@@ -575,13 +595,15 @@ test "an invented key in a bundle is in nobody's way" {
     const key = json.get(try opened(&p.w, &up), "room_keys").?.array.items[0];
     const broken = try a.dupe(u8, json.string(key, "session_key").?);
     broken[40] = if (broken[40] == 'A') 'B' else 'A';
+    // Whose name sorts before Alice's: the broken key is the first that is tried.
+    const aaron = "@aaron:example.org";
     var c: harness.Other = undefined;
-    try c.init(&p.w, carol, "CAROLDEVICE");
+    try c.init(&p.w, aaron, "AARONDEVICE");
     defer c.deinit();
     try c.m.bootstrapCrossSigning(io, .missing);
     _ = try harness.pump(&p.w.server, &c.m, io, t0);
     const data = try p.giveText(&c.m, try bundleOf(a, &.{try set(a, key, &.{"session_key"}, .{ .string = broken })}, &.{}));
-    try p.accept(t0, carol);
+    try p.accept(t0, aaron);
     try testing.expectEqual(1, (try p.import(data)).keys.len);
     try testing.expectError(error.InvalidMessage, p.b.m.decrypt(a, room, said[0], .{}));
     // Alice's bundle counts all the same, and so does a key file.
@@ -595,6 +617,11 @@ test "an invented key in a bundle is in nobody's way" {
     const from_file = try p.b.m.importRoomKeys(a, io, "words", try p.w.m.exportRoomKeys(a, io, "words", .{ .rounds = 1 }), .{});
     try testing.expectEqual(1, from_file.keys.len); // the closed one
     try testing.expectEqual(1, from_file.known);
+    // Nobody gave it to us but a file.
+    const closed = try p.b.m.decrypt(a, room, said[1], .{});
+    try expectBody("closed", closed);
+    try testing.expectEqual(.imported, closed.source);
+    try testing.expectEqual(null, closed.given_by);
 }
 
 test "a history is shared only if everybody who gave us its key says so" {
@@ -619,41 +646,67 @@ test "a history is shared only if everybody who gave us its key says so" {
     var eve: room_test.Member = undefined;
     try eve.init(&w, "@eve:example.org", "EVEDEVICE");
     const key = try b.key();
+    // Two others say so, one of them whose name sorts before the maker's.
+    var amy: room_test.Member = undefined;
+    try amy.init(&w, "@amy:example.org", "AMYDEVICE");
     try b.f.send("m.room_key", key);
     try eve.f.send("m.room_key", try set(a, key, &.{"shared_history"}, .{ .bool = true }));
+    try amy.f.send("m.room_key", try set(a, key, &.{"shared_history"}, .{ .bool = true }));
     for (try w.receive(t0)) |e| try testing.expect(e.room_key.new);
     const up = try make(&w, &w.m, carol);
     try testing.expectEqual(3, up.made.keys);
     try testing.expectEqual(2, up.made.withheld);
+    // The name in the specification decides if there are two.
+    var d: room_test.Member = undefined;
+    try d.init(&w, bob, "TWONAMES");
+    const names = try set(a, try set(a, try d.key(), &.{"shared_history"}, .{ .bool = false }), &.{"m.shared_history"}, .{ .bool = true });
+    try d.f.send("m.room_key", names);
+    try testing.expect((try w.receive(t0))[0].room_key.new);
+    const last = try make(&w, &w.m, carol);
+    try testing.expectEqual(3, last.made.keys);
+    try testing.expectEqual(3, last.made.withheld);
+    // Every key and every notice is in the file, which is a list.
+    const in = try opened(&w, &last);
+    try testing.expectEqual(3, json.get(in, "room_keys").?.array.items.len);
+    try testing.expectEqual(3, json.get(in, "withheld").?.array.items.len);
 }
+
+/// What Bob's store has of bundles that came, written by hand.
+const Shelf = struct {
+    p: *Two,
+
+    fn name(s: Shelf, in: []const u8, sender: []const u8) ![]u8 {
+        return store.join(s.p.w.a(), &.{ in, sender });
+    }
+
+    fn put(s: Shelf, in: []const u8, sender: []const u8, at: i64) !void {
+        return s.putWith(in, sender, at, null);
+    }
+
+    fn putWith(s: Shelf, in: []const u8, sender: []const u8, at: i64, signed_by: ?[32]u8) !void {
+        const value = try record.encode(s.p.w.a(), key_bundle.Record{
+            .key = @splat(1),
+            .iv = @splat(0),
+            .sha256 = @splat(0),
+            .url = url,
+            .sender_key = @splat(2),
+            .sender_ed25519 = @splat(3),
+            .signed_by = signed_by,
+            .received_ms = at,
+        });
+        try s.p.b.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{.{ .table = .key_bundles, .key = try s.name(in, sender), .value = value }}, .durable);
+    }
+
+    fn has(s: Shelf, in: []const u8, sender: []const u8) !bool {
+        return try s.p.b.memory.store().get(s.p.w.a(), .key_bundles, try s.name(in, sender)) != null;
+    }
+};
 
 test "bundles nobody waits for are limited, and the oldest gives way, strangers' first" {
     var p: Two = undefined;
     try p.init();
     defer p.deinit();
     const a = p.w.a();
-    const Shelf = struct {
-        p: *Two,
-        fn name(s: @This(), in: []const u8, sender: []const u8) ![]u8 {
-            return store.join(s.p.w.a(), &.{ in, sender });
-        }
-        fn put(s: @This(), in: []const u8, sender: []const u8, at: i64) !void {
-            const value = try record.encode(s.p.w.a(), key_bundle.Record{
-                .key = @splat(1),
-                .iv = @splat(0),
-                .sha256 = @splat(0),
-                .url = url,
-                .sender_key = @splat(2),
-                .sender_ed25519 = @splat(3),
-                .signed_by = null,
-                .received_ms = at,
-            });
-            try s.p.b.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{.{ .table = .key_bundles, .key = try s.name(in, sender), .value = value }}, .durable);
-        }
-        fn has(s: @This(), in: []const u8, sender: []const u8) !bool {
-            return try s.p.b.memory.store().get(s.p.w.a(), .key_bundles, try s.name(in, sender)) != null;
-        }
-    };
     const shelf: Shelf = .{ .p = &p };
     _ = try p.write();
     // Alice's oldest is the one Bob waits for.
@@ -672,12 +725,443 @@ test "bundles nobody waits for are limited, and the oldest gives way, strangers'
         try p.b.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{.{ .table = .key_bundles, .key = e.key, .value = null }}, .durable);
     // The oldest of all is of a user whom Bob follows.
     try shelf.put("!many:example.org", "@u5:example.org", t0 - 500);
+    // And one that nobody follows, but whose owner had signed the device that sent it.
+    try shelf.putWith("!many:example.org", "@u6:example.org", t0 - 499, @splat(7));
     try p.b.m.trackUsers(&.{"@u5:example.org"});
     _ = try p.give();
     _ = try p.b.sync();
     try testing.expect(try shelf.has("!many:example.org", "@u5:example.org"));
+    try testing.expect(try shelf.has("!many:example.org", "@u6:example.org"));
     try testing.expectEqual(1 + key_bundle.max_remembered, try storedIn(&p.w, &p.b.memory, .key_bundles)); // and one expectation
     try testing.expect(try shelf.has(room, alice.user));
     try testing.expect(!try shelf.has("!many:example.org", "@u299:example.org"));
     try testing.expect(try shelf.has("!many:example.org", "@u298:example.org"));
+}
+
+test "who makes a bundle of room keys for somebody, or is invited by somebody, follows them" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const io = p.w.fixed.io();
+    _ = try p.write();
+    // Nobody has told Alice of Bob's devices, nor does she follow him yet.
+    _ = try make(&p.w, &p.w.m, bob);
+    try p.w.pumpAll();
+    try p.w.sync(&.{bob}, &.{});
+    try testing.expectEqualStrings("@bob:example.org ", try p.w.asked(t0));
+    // Bob follows the one whose invitation he accepts.
+    try p.b.m.expectKeyBundle(t0, room, alice.user);
+    _ = try harness.pump(&p.w.server, &p.b.m, io, t0);
+    _ = try p.b.m.receiveSync(a, io, t0, .{ .devices_changed = &.{alice.user}, .next_batch = "s" });
+    var asking = false;
+    for (try p.b.m.outgoing(a, io, t0)) |r| {
+        if (!std.mem.eql(u8, r.target, "/_matrix/client/v3/keys/query")) continue;
+        asking = asking or json.object(r.body, "device_keys").?.object.contains(alice.user);
+    }
+    try testing.expect(asking);
+}
+
+test "keys are not given to somebody whom our user verified and cannot vouch for any more" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const a = w.a();
+    const io = w.fixed.io();
+    _ = try p.write();
+    const up = try make(w, &w.m, bob);
+    try testing.expectEqual(.queued, (try share(w, &w.m, bob, &up.file)).state);
+    try w.m.verifyUser(io, bob, &(try w.m.identity(bob)).?.master_key);
+    try w.pumpAll();
+    // Our own identity is another one now: Bob's is the same, but nobody vouches for it.
+    try w.person(alice.user, 60).publish();
+    _ = try w.refresh(alice.user);
+    const r = try w.m.shareKeyBundle(a, io, room, bob, url, &up.file, .{});
+    try testing.expectEqual(.blocked, r.state);
+    try testing.expectEqual(.verification_lost, r.blocked.?.why);
+    try testing.expectEqualStrings(bob, r.blocked.?.user);
+    try testing.expectEqual(0, (try w.outgoing(t0)).len);
+}
+
+test "a bundle of a sender whose identity is not the one accepted, or who was verified and is not, is not taken" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const io = p.w.fixed.io();
+    _ = try p.write();
+    const up = try p.give();
+    _ = try p.b.sync();
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(.ready, (try p.state(t0)).?);
+    // Bob verified Alice. Then Bob's identity is another one, and Alice's is as it was.
+    const known = (try p.b.m.identity(alice.user)).?;
+    try p.b.m.verifyUser(io, alice.user, &known.master_key);
+    _ = try harness.pump(&p.w.server, &p.b.m, io, t0);
+    try testing.expectEqual(.ready, (try p.state(t0)).?);
+    try p.w.person(bob, 60).publish();
+    _ = try p.b.m.receiveSync(a, io, t0, .{ .devices_changed = &.{bob}, .next_batch = "s" });
+    _ = try harness.pump(&p.w.server, &p.b.m, io, t0);
+    try testing.expect((try p.b.m.identity(alice.user)).?.verification_violation);
+    try testing.expectEqual(.untrusted, (try p.state(t0)).?);
+    try testing.expectError(error.UntrustedSender, p.import(up.made.data));
+}
+
+test "a bundle of a sender with a new identity is not taken, though the new identity signed the device" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    _ = try p.write();
+    const up = try p.give();
+    _ = try p.b.sync();
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(.ready, (try p.state(t0)).?);
+    const me = p.w.person(alice.user, 90);
+    try me.publish();
+    try me.signDevice(alice.device);
+    try p.accept(t0, alice.user);
+    try testing.expect((try p.b.m.identity(alice.user)).?.pin_violation);
+    try testing.expectEqual(.untrusted, (try p.state(t0)).?);
+    try testing.expectError(error.UntrustedSender, p.import(up.made.data));
+}
+
+test "an expectation of a room with no bundle does not hide the bundle of another room" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    _ = try p.write();
+    _ = try p.give();
+    _ = try p.b.sync();
+    // The table has the shorter name first.
+    try p.b.m.expectKeyBundle(t0, "!a:example.org", alice.user);
+    try p.accept(t0, alice.user);
+    const all = try p.b.m.keyBundles(p.w.a(), t0);
+    try testing.expectEqual(1, all.len);
+    try testing.expectEqualStrings(room, all[0].room);
+}
+
+test "a bundle names the sessions of a device notice no more than those of a notice that is not about the history" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const io = p.w.fixed.io();
+    const m = &p.b.m;
+    _ = try p.write();
+    const up = try p.give();
+    _ = try p.b.sync();
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(1, (try p.import(up.made.data)).keys.len);
+    // A notice of a bundle that is not about the history of the session, ...
+    const notice = json.get(try opened(&p.w, &up), "withheld").?.array.items[0];
+    const other = try set(a, try set(a, notice, &.{"session_id"}, .{ .string = "UNVERIFIED" }), &.{"code"}, .{ .string = "m.unverified" });
+    try p.accept(t0, alice.user);
+    try testing.expectEqual(0, (try p.import(try p.giveText(&p.w.m, try bundleOf(a, &.{}, &.{other})))).refused);
+    // ... and one that came to a device, for a session whose name is the first in the table.
+    const event = try json.build(a, .{ .type = "m.room_key.withheld", .sender = alice.user, .content = .{
+        .algorithm = "m.megolm.v1.aes-sha2",
+        .code = "m.unverified",
+        .room_id = room,
+        .session_id = "A",
+        .sender_key = "x",
+    } });
+    try p.w.server.deliver(bob, "BOBDEVICE", event);
+    try testing.expect((try p.b.sync())[0] == .plaintext);
+    try testing.expectEqual(1, (try m.withheld(a, room, "A")).len);
+    // The key and the notice of the history are in the bundle for Carol, nothing else.
+    const next = try make(&p.w, m, carol);
+    try testing.expectEqual(1, next.made.keys);
+    try testing.expectEqual(1, next.made.withheld);
+    // A damaged store: a notice with the key of a device that is no key.
+    var value: ?[]const u8 = null;
+    for (try p.b.memory.store().scan(a, .withheld, "", null, 100)) |e| {
+        _ = store.part(e.key, 3) catch continue;
+        value = e.value;
+        break;
+    }
+    const bad: store.Store.Op = .{ .table = .withheld, .key = try store.join(a, &.{ room, "BAD", alice.user, "short" }), .value = value.? };
+    try p.b.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{bad}, .durable);
+    var file: attachment.File = undefined;
+    try testing.expectError(error.CorruptStore, m.makeKeyBundle(a, io, room, carol, &file));
+}
+
+test "a key out of a bundle comes after the one its maker gave for what that covers, and goes back further" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const m = &p.w.m;
+    const a = w.a();
+    try prepare(w, m, &.{alice.user}, shared);
+    const first = try say(w, m, "$1", "one");
+    _ = try say(w, m, "$2", "two");
+    // Bob is invited: the key goes on to him as it is.
+    try prepare(w, m, &.{ alice.user, bob }, shared);
+    const third = try say(w, m, "$3", "three");
+    _ = try p.b.sync();
+    const late = try p.b.m.decrypt(a, room, third, .{});
+    try expectBody("three", late);
+    try testing.expectEqual(.sender, late.source);
+    try testing.expectError(error.UnknownMessageIndex, p.b.m.decrypt(a, room, first, .{}));
+    // The bundle starts at the first message.
+    const up = try p.give();
+    _ = try p.b.sync();
+    try p.accept(t0, alice.user);
+    const got = try p.import(up.made.data);
+    try testing.expectEqual(1, got.keys.len);
+    try testing.expectEqual(0, got.known);
+    const early = try p.b.m.decrypt(a, room, first, .{});
+    try expectBody("one", early);
+    try testing.expectEqual(.bundle, early.source);
+    try testing.expectEqualStrings(alice.user, early.given_by.?);
+    const again = try p.b.m.decrypt(a, room, third, .{});
+    try expectBody("three", again);
+    try testing.expectEqual(.sender, again.source);
+    try testing.expectEqual(null, again.given_by);
+}
+
+test "the keys of a file say if their history is shared, and nobody gave them to us" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const io = p.w.fixed.io();
+    const said = try p.write();
+    const got = try p.b.m.importRoomKeys(a, io, "words", try p.w.m.exportRoomKeys(a, io, "words", .{ .rounds = 1 }), .{});
+    try testing.expectEqual(2, got.keys.len);
+    for (said, [_][]const u8{ "open", "closed" }) |event, text| {
+        const d = try p.b.m.decrypt(a, room, event, .{});
+        try expectBody(text, d);
+        try testing.expectEqual(.imported, d.source);
+        try testing.expectEqual(null, d.given_by);
+    }
+    const next = try make(&p.w, &p.b.m, carol);
+    try testing.expectEqual(1, next.made.keys);
+    try testing.expectEqual(1, next.made.withheld);
+}
+
+test "a sender over the limit loses its oldest bundle that nobody waits for, and no other sender loses one" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    const shelf: Shelf = .{ .p = &p };
+    _ = try p.write();
+    // Alice has all she may have, the oldest of them last in the table.
+    for (0..key_bundle.max_per_sender) |i|
+        try shelf.put(try a.print("!r{d}:example.org", .{i}), alice.user, if (i == 9) t0 - 1000 else t0 - 100 + @as(i64, @intCast(i)));
+    // The bundle of somebody else is older still.
+    try shelf.put("!x:example.org", "@zed:example.org", t0 - 5000);
+    // Bob waits for Carol's bundle of the room whose bundle of Alice's is the oldest.
+    try p.b.m.expectKeyBundle(t0, "!r9:example.org", carol);
+    _ = try p.give();
+    _ = try p.b.sync();
+    try testing.expect(!try shelf.has("!r9:example.org", alice.user));
+    try testing.expect(try shelf.has("!x:example.org", "@zed:example.org"));
+    try testing.expect(try shelf.has(room, alice.user));
+    for (0..key_bundle.max_per_sender) |i| if (i != 9)
+        try testing.expect(try shelf.has(try a.print("!r{d}:example.org", .{i}), alice.user));
+}
+
+test "a bundle goes to as many devices as there are, in requests of the size the server takes" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const count = @import("share.zig").max_per_request + 1;
+    try prepare(&w, &w.m, &.{alice.user}, shared);
+    const up = try make(&w, &w.m, bob);
+    const b = w.person(bob, 252);
+    try b.publish();
+    for (0..count) |i| {
+        const name = try a.print("D{d}", .{i});
+        try b.device(name, @intCast(i + 1), true);
+        try b.oneTimeKey(name, @intCast(i + 1));
+    }
+    try w.pumpAll();
+    const r = try share(&w, &w.m, bob, &up.file);
+    try testing.expectEqual(.queued, r.state);
+    try testing.expectEqual(count, r.devices);
+    for (0..count) |i| try testing.expectEqual(1, (try w.server.take(bob, try a.print("D{d}", .{i}))).len);
+}
+
+test "the secret of a stored bundle is where the harnesses look for it, and an expectation has none" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const r: key_bundle.Record = .{
+        .key = @splat(0x5a),
+        .iv = @splat(0x11),
+        .sha256 = @splat(0x22),
+        .url = url,
+        .sender_key = @splat(0x33),
+        .sender_ed25519 = @splat(0x44),
+        .signed_by = null,
+        .received_ms = t0,
+    };
+    const value = try record.encode(a, r);
+    const Seen = struct {
+        n: usize = 0,
+        at: usize = 0,
+        len: usize = 0,
+
+        fn found(s: *@This(), at: usize, len: usize) void {
+            s.n += 1;
+            s.at = at;
+            s.len = len;
+        }
+    };
+    var seen: Seen = .{};
+    stored_secrets.each(.key_bundles, try store.join(a, &.{ room, bob }), value, &seen, Seen.found);
+    try testing.expectEqual(1, seen.n);
+    try testing.expectEqual(32, seen.len);
+    try testing.expectEqualSlices(u8, &r.key, value[seen.at..][0..seen.len]);
+    var none: Seen = .{};
+    stored_secrets.each(.key_bundles, try store.join(a, &.{ room, "" }), value, &none, Seen.found);
+    try testing.expectEqual(0, none.n);
+}
+
+test "a key out of a file comes after the one its maker gave for what that covers, and goes back further" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const m = &p.w.m;
+    const a = w.a();
+    const io = w.fixed.io();
+    try prepare(w, m, &.{alice.user}, shared);
+    const first = try say(w, m, "$1", "one");
+    _ = try say(w, m, "$2", "two");
+    try prepare(w, m, &.{ alice.user, bob }, shared);
+    const third = try say(w, m, "$3", "three");
+    _ = try p.b.sync();
+    try testing.expectError(error.UnknownMessageIndex, p.b.m.decrypt(a, room, first, .{}));
+    // The file starts at the first message.
+    const got = try p.b.m.importRoomKeys(a, io, "words", try p.w.m.exportRoomKeys(a, io, "words", .{ .rounds = 1 }), .{});
+    try testing.expectEqual(1, got.keys.len);
+    try testing.expectEqual(0, got.known);
+    const early = try p.b.m.decrypt(a, room, first, .{});
+    try expectBody("one", early);
+    try testing.expectEqual(.imported, early.source);
+    const again = try p.b.m.decrypt(a, room, third, .{});
+    try expectBody("three", again);
+    try testing.expectEqual(.sender, again.source);
+}
+
+test "of the bundles that come in one step, the one of a stranger gives way, also of the same room" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const io = w.fixed.io();
+    const many = key_bundle.max_remembered - 2;
+    // Bundles that are here already, of senders whose device their owner signed, older than any that come.
+    var ops: std.ArrayList(store.Store.Op) = .empty;
+    for (0..many) |i| try ops.append(a, .{ .table = .key_bundles, .key = try store.join(a, &.{ "!many:example.org", try a.print("@u{d}:example.org", .{i}) }), .value = try record.encode(a, key_bundle.Record{
+        .key = @splat(1),
+        .iv = @splat(0),
+        .sha256 = @splat(0),
+        .url = url,
+        .sender_key = @splat(2),
+        .sender_ed25519 = @splat(3),
+        .signed_by = @splat(7),
+        .received_ms = t0 - 5000 + @as(i64, @intCast(i)),
+    }) });
+    try w.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, ops.items, .durable);
+    const eve = "@eve:example.org";
+    const names = [_][]const u8{ bob, eve, carol };
+    const rooms = [_][]const u8{ "!one:example.org", "!one:example.org", "!three:example.org" };
+    var senders: [3]harness.Fake = undefined;
+    for (&senders, names) |*f, user| {
+        try f.init(&w.server, io, user, "DEVICE");
+        try f.connect();
+    }
+    // Bob is followed, the others are not.
+    try w.m.trackUsers(&.{bob});
+    try w.pumpAll();
+    var file: attachment.File = undefined;
+    try attachment.encrypt(&file, io, try a.dupe(u8, "x"));
+    for (&senders, rooms) |*f, in| try f.send("m.room_key_bundle", try json.build(a, .{ .room_id = in, .file = try file.content(a, url) }));
+    try testing.expectEqual(3, (try w.receive(t0)).len);
+    // Of all that make 512 plus one, Eve's is the one that goes: nobody follows her or signed her device.
+    try testing.expectEqual(key_bundle.max_remembered, try w.stored(.key_bundles));
+    const has = struct {
+        fn f(world: *World, in: []const u8, sender: []const u8) !bool {
+            return try world.memory.store().get(world.a(), .key_bundles, try store.join(world.a(), &.{ in, sender })) != null;
+        }
+    }.f;
+    try testing.expect(try has(&w, "!one:example.org", bob));
+    try testing.expect(!try has(&w, "!one:example.org", eve));
+    try testing.expect(try has(&w, "!three:example.org", carol));
+    for (0..many) |i| try testing.expect(try has(&w, "!many:example.org", try a.print("@u{d}:example.org", .{i})));
+}
+
+test "who got the running key in a bundle can read on only after a prepareRoom, whatever is answered meanwhile" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const w = &p.w;
+    const m = &p.w.m;
+    const a = w.a();
+    try prepare(w, m, &.{alice.user}, shared);
+    const up = try make(w, m, bob);
+    _ = try share(w, m, bob, &up.file);
+    try prepare(w, m, &.{alice.user}, shared);
+    _ = try say(w, m, "$1", "1");
+    // No request is answered between the call and the next message.
+    const r = try m.shareKeyBundle(a, w.fixed.io(), room, bob, url, &up.file, .{});
+    try testing.expectEqual(.queued, r.state);
+    try testing.expectEqual(1, r.devices);
+    try testing.expectError(error.RoomNotReady, say(w, m, "$2", "2"));
+}
+
+test "a bundle that comes again in a step is the newest of its sender's, when the oldest of the strangers goes" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    const io = w.fixed.io();
+    const many = key_bundle.max_remembered - 2;
+    const stranger = "@p:example.org";
+    var ops: std.ArrayList(store.Store.Op) = .empty;
+    const Put = struct {
+        fn f(arena: std.mem.Allocator, list: *std.ArrayList(store.Store.Op), in: []const u8, sender: []const u8, signed: ?[32]u8, at: i64) !void {
+            try list.append(arena, .{ .table = .key_bundles, .key = try store.join(arena, &.{ in, sender }), .value = try record.encode(arena, key_bundle.Record{
+                .key = @splat(1),
+                .iv = @splat(0),
+                .sha256 = @splat(0),
+                .url = url,
+                .sender_key = @splat(2),
+                .sender_ed25519 = @splat(3),
+                .signed_by = signed,
+                .received_ms = at,
+            }) });
+        }
+    }.f;
+    for (0..many) |i| try Put(a, &ops, "!many:example.org", try a.print("@u{d}:example.org", .{i}), @splat(7), t0 - 5000 + @as(i64, @intCast(i)));
+    // Two of strangers: the first is the older.
+    try Put(a, &ops, "!p:example.org", stranger, null, t0 - 9999);
+    try Put(a, &ops, "!q:example.org", "@q:example.org", null, t0 - 100);
+    try w.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, ops.items, .durable);
+    var senders: [2]harness.Fake = undefined;
+    for (&senders, [_][]const u8{ stranger, carol }) |*f, user| {
+        try f.init(&w.server, io, user, "DEVICE");
+        try f.connect();
+    }
+    var file: attachment.File = undefined;
+    try attachment.encrypt(&file, io, try a.dupe(u8, "x"));
+    // The first sends again, which makes it the newer; the second is a new one, and there is no place for it.
+    for (&senders, [_][]const u8{ "!p:example.org", "!three:example.org" }) |*f, in|
+        try f.send("m.room_key_bundle", try json.build(a, .{ .room_id = in, .file = try file.content(a, url) }));
+    try testing.expectEqual(2, (try w.receive(t0)).len);
+    try testing.expectEqual(key_bundle.max_remembered, try w.stored(.key_bundles));
+    const has = struct {
+        fn f(world: *World, in: []const u8, sender: []const u8) !bool {
+            return try world.memory.store().get(world.a(), .key_bundles, try store.join(world.a(), &.{ in, sender })) != null;
+        }
+    }.f;
+    try testing.expect(try has(&w, "!p:example.org", stranger));
+    try testing.expect(!try has(&w, "!q:example.org", "@q:example.org"));
+    try testing.expect(try has(&w, "!three:example.org", carol));
 }
