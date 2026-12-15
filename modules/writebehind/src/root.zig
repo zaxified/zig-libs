@@ -3399,7 +3399,7 @@ test "retry_backoff_ns: a failed key waits out its backoff, then drain() alone r
     // The key is still registered, so the periodic drain() retries it once
     // the backoff has passed (it used to be reconciled clean and forgotten).
     try testing.expect(c.orphans.contains("k"));
-    _ = clk.ns.fetchAdd(hour + 1, .monotonic);
+    _ = clk.ns.fetchAdd(hour, .monotonic); // exactly the deadline: a key is retried AT its time, not after it
     c.drain();
     try testing.expectEqual(@as(usize, 1), c.inFlightCount());
     try waitCompletion(c);
@@ -4447,6 +4447,7 @@ test "acks go oldest first per key: a failed ack on the pool path blocks the key
     try c.flushAll();
     try testing.expectEqualStrings("w2", rig.sink.get("j").?);
     try testing.expectEqual(@as(usize, 0), c.pendingCount());
+    try testing.expectEqual(@as(usize, 0), c.held.items.len); // the retried ack left the held list
 }
 
 test "an ack that keeps failing ends flushAll and deinit at the deadline, the record kept in the WAL" {
@@ -4880,7 +4881,7 @@ const BatchRig = struct {
         rig.sink.inner.deinit();
         rig.threaded.deinit();
     }
-    fn open(rig: *BatchRig, o: struct { batch_size: usize = 1, delay: u64 = 0, coalesce: bool = false, attempts: u32 = 0, fake: bool = false }) !*Coordinator {
+    fn open(rig: *BatchRig, o: struct { batch_size: usize = 1, delay: u64 = 0, coalesce: bool = false, attempts: u32 = 0, fake: bool = false, flush_timeout_ns: u64 = 120 * std.time.ns_per_s, max_unflushed: usize = 0, put_block_ns: u64 = 60 * std.time.ns_per_s }) !*Coordinator {
         return Coordinator.init(testing.allocator, .{
             .io = rig.threaded.io(),
             .sink = rig.sink.sink(),
@@ -4893,6 +4894,9 @@ const BatchRig = struct {
             .batch_max_delay_ns = o.delay,
             .coalesce_writes = o.coalesce,
             .max_flush_attempts = o.attempts,
+            .flush_timeout_ns = o.flush_timeout_ns,
+            .max_unflushed = o.max_unflushed,
+            .put_block_ns = o.put_block_ns,
             .wal_wall_clock = if (o.fake) .{ .ctx = &rig.clk, .nowFn = FakeClock.wall } else .system,
             .wal_mono_clock = if (o.fake) .{ .ctx = &rig.clk, .nowFn = FakeClock.mono } else .monotonic,
         });
@@ -5123,4 +5127,578 @@ test "resolvePoisonedDeletes: discard drops the record and tombstone, the key re
     try testing.expectEqualStrings("v", (try c.get("k")).?); // the sink still had it
     try testing.expectEqualStrings("w2", (try c.get("j")).?);
     try testing.expectEqual(@as(usize, 0), try c.resolvePoisonedDeletes(.discard));
+}
+
+// ── mutation audit 2026-12-15: batching, back-pressure, bookkeeping ──────────
+
+/// `MapSink`'s own vtable without `write_batch`: a sink that cannot batch.
+const plain_vt = Sink.VTable{ .write = MapSink.vWrite, .delete = MapSink.vDelete, .read = MapSink.vRead };
+
+test "Sink.writeBatch: no write_batch is error.NoBatch; MapSink applies puts and deletes in order" {
+    var m = MapSink.init(testing.allocator);
+    defer m.deinit();
+    const plain: Sink = .{ .ptr = &m, .vtable = &plain_vt };
+    try testing.expect(!plain.canBatch());
+    try testing.expectError(error.NoBatch, plain.writeBatch(&.{.{ .kind = .put, .key = "a", .value = "1" }}));
+    try testing.expectEqual(@as(usize, 0), m.count());
+
+    const sk = m.sink();
+    try testing.expect(sk.canBatch());
+    try sk.writeBatch(&.{
+        .{ .kind = .put, .key = "a", .value = "1" },
+        .{ .kind = .put, .key = "b", .value = "2" },
+        .{ .kind = .del, .key = "a", .value = "" },
+    });
+    try testing.expectEqual(@as(usize, 1), m.count());
+    try testing.expectEqualStrings("2", m.peek("b").?);
+    try testing.expect(m.peek("a") == null);
+}
+
+test "mapWalErr: every WAL refusal maps to its own PutError" {
+    try testing.expectEqual(error.KeyTooLarge, mapWalErr(error.FieldTooLarge));
+    try testing.expectEqual(error.ValueTooLarge, mapWalErr(error.PayloadTooLarge));
+    try testing.expectEqual(error.OutOfMemory, mapWalErr(error.OutOfMemory));
+    try testing.expectEqual(error.WalWriteFailed, mapWalErr(error.DiskFull));
+}
+
+test "batch_size is ignored by a sink without write_batch: nothing is staged" {
+    var rig: FailRig = undefined;
+    rig.init(.{ .gpa = testing.allocator });
+    defer rig.deinit();
+    var clk: FakeClock = .{};
+    const c = try Coordinator.init(testing.allocator, .{
+        .io = rig.threaded.io(),
+        .sink = rig.sink.sink(),
+        .wal_store = rig.wal_sim.storage(),
+        .wal_path = "wal.jq",
+        .max_cache_bytes = 1 << 20,
+        .max_cache_entries = 64,
+        .n_workers = 1,
+        .batch_size = 8,
+        .batch_max_delay_ns = 5 * std.time.ns_per_s,
+        .wal_wall_clock = .{ .ctx = &clk, .nowFn = FakeClock.wall },
+        .wal_mono_clock = .{ .ctx = &clk, .nowFn = FakeClock.mono },
+    });
+    defer c.deinit();
+    try c.put("a", "1");
+    try c.put("b", "2");
+    c.drain();
+    try testing.expectEqual(@as(usize, 0), c.staged.items.len);
+    try testing.expectEqual(@as(usize, 2), c.inFlightCount());
+    try c.flushAll();
+    try testing.expectEqualStrings("1", rig.sink.get("a").?);
+    try testing.expectEqualStrings("2", rig.sink.get("b").?);
+}
+
+test "batch_max_delay_ns: capped at 30 s, and measured from the first record of each batch" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const s = std.time.ns_per_s;
+    const c = try rig.open(.{ .batch_size = 100, .delay = 1000 * s, .fake = true });
+    defer c.deinit();
+    try c.put("a", "1");
+    c.drain();
+    try testing.expectEqual(@as(usize, 1), c.staged.items.len);
+    _ = rig.clk.ns.fetchAdd(29 * s, .monotonic);
+    c.drain();
+    try testing.expectEqual(@as(usize, 1), c.staged.items.len); // 29 s: still inside the cap
+    _ = rig.clk.ns.fetchAdd(1 * s, .monotonic);
+    c.drain();
+    try testing.expectEqual(@as(usize, 0), c.staged.items.len); // exactly 30 s: the cap, though 1000 s was asked
+    try c.flushAll();
+    // The next batch waits its own 30 s from ITS first record.
+    try c.put("b", "2");
+    c.drain();
+    try testing.expectEqual(@as(usize, 1), c.staged.items.len);
+    _ = rig.clk.ns.fetchAdd(29 * s, .monotonic);
+    c.drain();
+    try testing.expectEqual(@as(usize, 1), c.staged.items.len);
+    _ = rig.clk.ns.fetchAdd(1 * s, .monotonic);
+    c.drain();
+    try testing.expectEqual(@as(usize, 0), c.staged.items.len);
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 2), rig.sink.inner.count());
+}
+
+test "batch_size with no delay: drain() alone hands a partial batch to the pool" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const c = try rig.open(.{ .batch_size = 100 });
+    defer c.deinit();
+    try c.put("a", "1");
+    try c.put("b", "2");
+    c.drain();
+    try testing.expectEqual(@as(usize, 0), c.staged.items.len);
+    try settle(c);
+    try testing.expectEqual(@as(usize, 2), rig.sink.inner.count());
+}
+
+test "flushAll hands a staged partial batch to the pool even with a zero timeout" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const c = try rig.open(.{ .batch_size = 100, .delay = 5 * std.time.ns_per_s, .fake = true, .flush_timeout_ns = 0 });
+    defer c.deinit();
+    try c.put("a", "1");
+    c.drain();
+    try testing.expectEqual(@as(usize, 1), c.staged.items.len);
+    try testing.expectError(error.FlushIncomplete, c.flushAll());
+    try testing.expectEqual(@as(usize, 0), c.staged.items.len);
+}
+
+test "flushAll forces the batch that a key's next record stages while it waits" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const c = try rig.open(.{ .batch_size = 100, .delay = 5 * std.time.ns_per_s, .fake = true, .flush_timeout_ns = 2 * std.time.ns_per_s });
+    defer c.deinit();
+    try c.put("k", "v1");
+    try c.put("k", "v2");
+    try c.flushAll(); // v2 is staged by v1's landing, with the clock standing still
+    try testing.expectEqualStrings("v2", rig.sink.inner.peek("k").?);
+    try testing.expectEqual(@as(usize, 0), c.pendingCount());
+}
+
+test "batch_size: deletes travel in a batch as deletes, and as deletes in the record-by-record fallback" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.sink.reject_bad = true;
+    const c = try rig.open(.{ .batch_size = 3, .attempts = 2 });
+    defer c.deinit();
+    try c.put("x1", "1");
+    try c.put("x2", "2");
+    try c.put("x3", "3");
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 3), rig.sink.inner.count());
+    try c.del("x1");
+    try c.del("x2");
+    try c.del("x3");
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 0), rig.sink.inner.count()); // removed, not overwritten
+    // A batch holding a rejected record falls back to one call per record: the deletes stay deletes.
+    try c.put("a", "1");
+    try c.put("b", "2");
+    try c.put("c", "3");
+    try c.flushAll();
+    try c.del("a");
+    try c.del("b");
+    try c.put("bad", "x");
+    try c.flushAll();
+    try testing.expect(rig.sink.inner.peek("a") == null);
+    try testing.expect(rig.sink.inner.peek("b") == null);
+    try testing.expectEqualStrings("3", rig.sink.inner.peek("c").?);
+    try testing.expectEqual(@as(usize, 1), c.poisonedCount());
+}
+
+test "back-pressure releases a staged batch instead of waiting for its delay" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const c = try rig.open(.{ .batch_size = 100, .delay = 5 * std.time.ns_per_s, .fake = true, .max_unflushed = 2, .put_block_ns = 2 * std.time.ns_per_s });
+    defer c.deinit();
+    try c.put("a", "1");
+    try c.put("b", "2");
+    try c.put("c", "3"); // at the mark: the staged batch goes out at once, room appears
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 3), rig.sink.inner.count());
+}
+
+/// A sink whose FIRST write blocks until released; every later call goes through at once.
+const HoldFirstSink = struct {
+    inner: MapSink,
+    io: std.Io,
+    open: std.atomic.Value(bool) = .init(false),
+    entered: std.atomic.Value(u32) = .init(0),
+
+    fn vWrite(ptr: *anyopaque, key: []const u8, value: []const u8) anyerror!void {
+        const self: *HoldFirstSink = @ptrCast(@alignCast(ptr));
+        if (self.entered.fetchAdd(1, .acq_rel) == 0) {
+            var spins: u32 = 0;
+            while (!self.open.load(.acquire) and spins < 2000) : (spins += 1)
+                self.io.sleep(.fromMilliseconds(5), .awake) catch {};
+        }
+        return MapSink.vWrite(&self.inner, key, value);
+    }
+    fn vDelete(ptr: *anyopaque, key: []const u8) anyerror!void {
+        const self: *HoldFirstSink = @ptrCast(@alignCast(ptr));
+        return MapSink.vDelete(&self.inner, key);
+    }
+    const vt = Sink.VTable{ .write = vWrite, .delete = vDelete };
+};
+
+test "back-pressure never writes a key's next record while an older one of it is in flight" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    var wal_sim = SimStorage.init(testing.allocator);
+    defer wal_sim.deinit();
+    var hs: HoldFirstSink = .{ .inner = MapSink.init(testing.allocator), .io = threaded.io() };
+    defer hs.inner.deinit();
+    const c = try Coordinator.init(testing.allocator, .{
+        .io = threaded.io(),
+        .sink = .{ .ptr = &hs, .vtable = &HoldFirstSink.vt },
+        .wal_store = wal_sim.storage(),
+        .wal_path = "wal.jq",
+        .max_cache_bytes = 1 << 20,
+        .max_cache_entries = 64,
+        .n_workers = 1,
+        .max_unflushed = 2,
+        .put_block_ns = 200 * std.time.ns_per_ms,
+    });
+    defer c.deinit();
+    try c.put("k", "v1");
+    c.drain(); // v1 is in flight, blocked in the sink
+    var spins: usize = 0;
+    while (hs.entered.load(.acquire) == 0 and spins < 2000) : (spins += 1)
+        threaded.io().sleep(.fromMilliseconds(5), .awake) catch {};
+    try testing.expectEqual(@as(u32, 1), hs.entered.load(.acquire));
+    try c.put("k", "v2"); // 2 pending: the mark
+    // No room: the only way to make some would be to write v2 past the in-flight v1.
+    try testing.expectError(error.Backpressure, c.put("k", "v3"));
+    try testing.expectEqual(@as(u32, 1), hs.entered.load(.acquire)); // nothing else reached the sink
+    hs.open.store(true, .release);
+    try c.flushAll();
+    try testing.expectEqualStrings("v2", hs.inner.peek("k").?);
+}
+
+test "coalesce_writes: a delete cancels the key's queued put, and a flushed key's bookkeeping is released" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const c = try rig.open(.{ .coalesce = true });
+    defer c.deinit();
+    try c.put("x", "1");
+    try c.del("x");
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
+    try testing.expectEqual(@as(usize, 1), c.wal.totalCount());
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 0), rig.sink.singles.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), rig.sink.deletes.load(.monotonic));
+    try testing.expectEqual(@as(usize, 0), c.latest.count()); // the pool path forgets the key
+    // The synchronous path forgets it too.
+    try c.put("y", "1");
+    try testing.expectEqual(@as(usize, 1), c.latest.count());
+    try testing.expect(c.flushOneSync());
+    try testing.expectEqual(@as(usize, 0), c.latest.count());
+    // A key whose record recover() already applied is reconciled by the next drain.
+    try c.put("z", "1");
+    try c.recover();
+    try testing.expectEqual(@as(usize, 1), c.latest.count());
+    c.drain();
+    try testing.expectEqual(@as(usize, 0), c.latest.count());
+    try testing.expect(!c.cache.isDirty("z"));
+}
+
+test "coalesce_writes: a dead-lettered record of a key forgets the key's newest-record entry" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.sink.reject_bad = true;
+    const c = try rig.open(.{ .coalesce = true, .attempts = 1 });
+    defer c.deinit();
+    try c.put("bad", "x");
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 1), c.poisonedCount());
+    try testing.expectEqual(@as(usize, 0), c.latest.count());
+}
+
+test "a held lease of one key does not hold back another key's flush" {
+    var rig: FailRig = undefined;
+    rig.init(.{ .gpa = testing.allocator });
+    defer rig.deinit();
+    const c = try rig.open(0);
+    defer c.deinit();
+    try c.put("a", "1");
+    try c.put("b", "2");
+    const lease = c.dequeueFor("a").?; // as a synchronous rejection of "a" would hold it
+    try c.held.append(testing.allocator, .{ .lease = lease, .kind = .rejected });
+    try settle(c);
+    try testing.expectEqualStrings("2", rig.sink.get("b").?); // b is not held back by a's held lease
+    try testing.expect(rig.sink.get("a") == null);
+    c.releaseHeld(true);
+    try c.flushAll();
+    try testing.expectEqualStrings("1", rig.sink.get("a").?);
+    try testing.expectEqual(@as(usize, 0), c.pendingCount());
+}
+
+test "resolvePoisonedDeletes: a failing WAL resolves nothing; only the delete of a shadowed key is retried" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.sink.reject_bad = true;
+    rig.sink.reject_del = true;
+    const c = try rig.open(.{ .attempts = 2 });
+    defer c.deinit();
+    try c.put("bad", "x"); // a dead put ...
+    try c.del("bad"); // ... and a dead delete of the same key, whose tombstone stays
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 2), c.poisonedCount());
+    try testing.expect(c.tombstones.contains("bad"));
+    {
+        const db_gpa = c.wal.db.gpa;
+        var fa = std.testing.FailingAllocator.init(db_gpa, .{ .fail_index = 0 });
+        c.wal.db.gpa = fa.allocator(); // the store's writes fail
+        defer c.wal.db.gpa = db_gpa;
+        try testing.expectEqual(@as(usize, 0), try c.resolvePoisonedDeletes(.retry));
+        try testing.expectEqual(@as(usize, 2), c.poisonedCount());
+        try testing.expectEqual(@as(usize, 0), c.pendingCount());
+        try testing.expectEqual(@as(usize, 0), try c.resolvePoisonedDeletes(.discard));
+        try testing.expectEqual(@as(usize, 2), c.poisonedCount());
+        try testing.expect(c.tombstones.contains("bad"));
+    }
+    // The put is left alone; the delete is requeued and counts as pending again.
+    try testing.expectEqual(@as(usize, 1), try c.resolvePoisonedDeletes(.retry));
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
+    try testing.expectEqual(@as(usize, 1), c.poisonedCount());
+}
+
+test "resolvePoisonedDeletes: discard drops the cached value as well" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const c = try rig.open(.{ .attempts = 2 });
+    defer c.deinit();
+    try c.put("k", "v");
+    try c.flushAll();
+    rig.sink.reject_del = true;
+    try c.del("k");
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 1), c.poisonedCount());
+    try testing.expect(c.cache.get("k", 0, 0) != null); // still cached
+    try testing.expectEqual(@as(usize, 1), try c.resolvePoisonedDeletes(.discard));
+    try testing.expect(c.cache.get("k", 0, 0) == null);
+}
+
+test "batch dispatch: an allocation failure at any step returns every lease; all writes still land" {
+    var n_puts: usize = 1;
+    while (n_puts <= 3) : (n_puts += 1) {
+        var i: usize = 0;
+        while (i < 40) : (i += 1) {
+            var rig: BatchRig = undefined;
+            rig.init();
+            defer rig.deinit();
+            const c = try rig.open(.{ .batch_size = 3 });
+            defer c.deinit();
+            for (0..n_puts) |j| {
+                var kb: [8]u8 = undefined;
+                const k = std.fmt.bufPrint(&kb, "k{d}", .{j}) catch unreachable;
+                try c.put(k, k);
+            }
+            var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+            c.gpa = fa.allocator();
+            c.drain();
+            c.gpa = testing.allocator;
+            try c.flushAll();
+            try testing.expectEqual(@as(usize, 0), c.pendingCount());
+            try testing.expectEqual(@as(usize, 0), c.inFlightCount());
+            try testing.expectEqual(n_puts, rig.sink.inner.count());
+        }
+    }
+}
+
+test "batch dispatch: a refused pool submit returns every lease; the synchronous backstop lands them" {
+    var n_puts: usize = 1;
+    while (n_puts <= 3) : (n_puts += 1) {
+        var rig: BatchRig = undefined;
+        rig.init();
+        defer rig.deinit();
+        const c = try rig.open(.{ .batch_size = 3 });
+        defer c.deinitNoFlush();
+        for (0..n_puts) |j| {
+            var kb: [8]u8 = undefined;
+            const k = std.fmt.bufPrint(&kb, "k{d}", .{j}) catch unreachable;
+            try c.put(k, k);
+        }
+        c.pool.shutdownNow(); // every later submit fails
+        c.drain();
+        try testing.expectEqual(@as(usize, 0), c.inFlightCount());
+        try testing.expectEqual(@as(usize, 0), c.staged.items.len);
+        try testing.expectEqual(n_puts, c.pendingCount());
+        try c.flushAll();
+        try testing.expectEqual(@as(usize, 0), c.pendingCount());
+        try testing.expectEqual(n_puts, rig.sink.inner.count());
+    }
+}
+
+test "a failed flush leaves its key registered or counted, whatever allocation fails" {
+    var i: usize = 0;
+    while (i < 10) : (i += 1) {
+        var rig: FailRig = undefined;
+        rig.init(.{ .gpa = testing.allocator, .fail_n = 1 });
+        defer rig.deinit();
+        var clk: FakeClock = .{};
+        const c = try openWith(&rig, &clk, .{ .backoff_ns = 3600 * std.time.ns_per_s });
+        defer c.deinitNoFlush();
+        try c.put("k", "v");
+        c.drain();
+        try waitCompletion(c); // the rejected write waits to be harvested
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        c.gpa = fa.allocator();
+        c.drain();
+        c.gpa = testing.allocator;
+        try testing.expectEqual(@as(usize, 0), c.held.items.len); // the nack itself is not on c.gpa
+        // (With every allocation failing, the key is also retried at once and fails again: the count may be 2.)
+        try testing.expect(c.orphans.contains("k") or c.droppedOrphanCount() >= 1);
+    }
+}
+
+test "a landed flush whose ack fails leaves its key registered or counted, whatever allocation fails" {
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        var rig: FailRig = undefined;
+        rig.init(.{ .gpa = testing.allocator });
+        defer rig.deinit();
+        const c = try rig.open(0);
+        defer c.deinitNoFlush();
+        try c.put("k", "v");
+        c.drain();
+        try waitCompletion(c);
+        const db_gpa = c.wal.db.gpa;
+        var fdb = std.testing.FailingAllocator.init(db_gpa, .{ .fail_index = 0 });
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        c.wal.db.gpa = fdb.allocator(); // the ack fails
+        c.gpa = fa.allocator();
+        c.drain();
+        c.gpa = testing.allocator;
+        c.wal.db.gpa = db_gpa;
+        try testing.expect(c.orphans.contains("k") or c.droppedOrphanCount() >= 1);
+    }
+}
+
+test "a synchronous landing whose ack fails leaves its key registered or counted, whatever allocation fails" {
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        var rig: FailRig = undefined;
+        rig.init(.{ .gpa = testing.allocator });
+        defer rig.deinit();
+        const c = try rig.open(0);
+        defer c.deinitNoFlush();
+        try c.put("k", "v");
+        const db_gpa = c.wal.db.gpa;
+        var fdb = std.testing.FailingAllocator.init(db_gpa, .{ .fail_index = 0 });
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        c.gpa = fa.allocator();
+        c.wal.db.gpa = fdb.allocator();
+        _ = c.flushOneSync();
+        c.wal.db.gpa = db_gpa;
+        c.gpa = testing.allocator;
+        try testing.expect(c.orphans.contains("k") or c.droppedOrphanCount() >= 1);
+    }
+}
+
+test "coalesce_writes: a failed registration of the newest record leaks nothing and loses nothing" {
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        var rig: BatchRig = undefined;
+        rig.init();
+        defer rig.deinit();
+        const c = try rig.open(.{ .coalesce = true });
+        defer c.deinit();
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        c.gpa = fa.allocator();
+        c.put("k", "v1") catch {};
+        c.gpa = testing.allocator;
+        try c.put("k", "v2");
+        try c.flushAll();
+        try testing.expectEqualStrings("v2", rig.sink.inner.peek("k").?);
+        try testing.expectEqual(@as(usize, 0), c.pendingCount());
+    }
+}
+
+test "a lone staged flush goes out as an ordinary write, not as a batch of one" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const c = try rig.open(.{ .batch_size = 100 });
+    defer c.deinit();
+    try c.put("a", "1");
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 0), rig.sink.batches.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), rig.sink.singles.load(.monotonic));
+}
+
+test "batch dispatch: a full batch whose hand-over failed goes out at the next drain, whatever the delay" {
+    var kept: usize = 0;
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        var rig: BatchRig = undefined;
+        rig.init();
+        defer rig.deinit();
+        const c = try rig.open(.{ .batch_size = 3, .delay = 5 * std.time.ns_per_s, .fake = true });
+        defer c.deinit();
+        for (0..3) |j| {
+            var kb: [8]u8 = undefined;
+            const k = std.fmt.bufPrint(&kb, "k{d}", .{j}) catch unreachable;
+            try c.put(k, k);
+        }
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        c.gpa = fa.allocator();
+        c.drain();
+        c.gpa = testing.allocator;
+        if (c.staged.items.len == 3) { // the batch was full but could not be handed over
+            kept += 1;
+            c.drain(); // the clock stands still: a full batch does not wait for the delay
+            try testing.expectEqual(@as(usize, 0), c.staged.items.len);
+        }
+        try c.flushAll();
+        try testing.expectEqual(@as(usize, 3), rig.sink.inner.count());
+    }
+    try testing.expect(kept > 0);
+}
+
+test "batch dispatch: exactly one failed allocation returns the leases; every write still lands" {
+    var i: usize = 0;
+    while (i < 40) : (i += 1) {
+        var rig: BatchRig = undefined;
+        rig.init();
+        defer rig.deinit();
+        const c = try rig.open(.{ .batch_size = 3, .delay = 5 * std.time.ns_per_s, .fake = true });
+        defer c.deinit();
+        for (0..3) |j| {
+            var kb: [8]u8 = undefined;
+            const k = std.fmt.bufPrint(&kb, "k{d}", .{j}) catch unreachable;
+            try c.put(k, k);
+        }
+        var os: OneShotFail = .{ .child = testing.allocator, .skip = i };
+        c.gpa = os.allocator();
+        c.drain();
+        c.gpa = testing.allocator;
+        try c.flushAll();
+        try testing.expectEqual(@as(usize, 0), c.pendingCount());
+        try testing.expectEqual(@as(usize, 0), c.inFlightCount());
+        try testing.expectEqual(@as(usize, 3), rig.sink.inner.count());
+    }
+}
+
+test "a staged batch the pool refuses: a dead-lettered record advances its key into the next flush" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    const c = try rig.open(.{ .batch_size = 3, .attempts = 1 });
+    defer c.deinitNoFlush();
+    try c.put("k", "v1");
+    try c.put("k", "v2");
+    try c.put("j", "w");
+    c.pool.shutdownNow();
+    c.drain(); // [k v1, j] refused: both dead-lettered (one attempt), k's v2 is started in their place
+    try testing.expectEqual(@as(usize, 2), c.poisonedCount());
+    try testing.expectEqual(@as(usize, 1), c.inFlightCount());
+}
+
+test "coalesce_writes: a dead-lettered record of a key is not cancelled by the key's next write" {
+    var rig: BatchRig = undefined;
+    rig.init();
+    defer rig.deinit();
+    rig.sink.reject_bad = true;
+    const c = try rig.open(.{ .coalesce = true, .attempts = 1 });
+    defer c.deinit();
+    try c.put("bad", "x");
+    try c.flushAll();
+    try testing.expectEqual(@as(usize, 1), c.poisonedCount());
+    try testing.expectEqual(@as(usize, 1), c.wal.deadLetterCount());
+    try c.put("bad", "y");
+    try testing.expectEqual(@as(usize, 1), c.wal.deadLetterCount()); // still listed for the operator
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
 }
