@@ -6,7 +6,7 @@
 
 **Scope:** mvp — xmss-reference (RFC 8391 reference code), go-xmssmt (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-11-27 (275/301, 26 eq) · src 51ee5717a44e68d8
+**Audit:** review 2026-09-11 · mutation 2026-11-27 (275/301, 26 eq) · src 1b44a0362cd530d0
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `xmss-sign-verify` at scale 200 = 1,000 runs, each a real signature, XMSS_FUZZ) · ct 2026-10-10 (ctgrind: SK_SEED/SK_PRF through keyGen + 5 signs at h=4; 2 in-file = WOTS chain lengths from H_msg over the PUBLISHED r, an artefact)
 **Performance:** not measured
@@ -266,6 +266,7 @@ scheme's security argument collapses per-index, not per-signature.
 - **ctgrind:** `src/ctgrind_harness.zig`; row `sign` in `scripts/checks/ctgrind-expected.tsv`: `SK_SEED` and
   `SK_PRF` tainted through `keyGen` and five signs at h = 4; the 2 in-file contexts are WOTS chain lengths derived by
   `H_msg` over the PUBLISHED randomizer, an artefact.
+- **Source re-pin 2026-12-15 (no run):** nothing under `src/` changed after the whole-module run commit `42b14651a` (`git diff 42b14651a..HEAD -- modules/xmss/src` is empty); the hash on the card did not match that tree, so it is re-read from `maturity-report`. No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it. The whole-module run (202 mutants over `root.zig`) covered
   the ADRS words and their big-endian layout, the keyed hashes, the chain and RAND_HASH masks, base_w and the checksum,
