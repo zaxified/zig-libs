@@ -6,7 +6,7 @@
 
 **Scope:** parity — zlib 1.3.2 crc32/crc32_combine (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-03 · mutation 2026-10-03 (56/65, 9 eq) · src ?
+**Audit:** review 2026-10-03 · mutation 2026-12-15 (154/168, 14 eq) · src e16be3c12c6702b9
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, CRC32_FUZZ) · ct n/a — checksum only (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: nothing to fix (combine bounded at 64+32 steps))
 
@@ -153,6 +153,18 @@ None: every length, every alignment (loads are unaligned `readInt`s), and
 - **Constant time:** n/a — a checksum over public data, no secret.
 - **Audit:** the card's `**Audit:**` line is the current review and mutation score (review of `src/root.zig`, a
   schemata mutation run over x86-64 and ARMv8 under qemu).
+- **Mutation 2026-12-15 (whole module, 168 mutants, 154 killed, 14 equivalent or unobservable):** schemata over every
+  production function with a run-time switch — `combine`/`combineGen`/`combineOp`, the streaming type, `multModP` and
+  the square-and-multiply, slicing-by-8 and `zeros4`, the PCLMULQDQ kernel (every length threshold, lane order, fold and
+  reduction constant off by one, clmul selectors, the tail), the ARMv8 three-way split and its shift tables, the
+  dispatch cache and CPUID/HWCAP decoding. Three test binaries: the native one, a baseline-CPU (`-mcpu x86_64`) one so
+  the run-time detection and its cache are live, and an aarch64 one under qemu-user. Five mutants end in a hang (a
+  `multModP` whose first operand is zero or whose loop lost its exit cannot terminate). The survivors are cost-only
+  (cutoffs between two paths that return the same value: 8 mutants) or need a CPU the host does not have or an
+  injected CPUID/HWCAP result (forcing a backend, `or` for `and` in `available`, CPUID bit 2 for bit 1, HWCAP bit 6 for
+  bit 7: 6 mutants). Comptime tables and constants (the slicing tables, `x2n`, the fold constants' derivation, the
+  `shiftTables`, the `pclmulqdq` immediates) cannot carry a switch; the fold constants were mutated through run-time
+  copies and the rest is held by the exact-value and differential tests. No new test was needed.
 - **Bench:** `zig build bench-crc32` (`tools/bench.zig`) against zlib `crc32_z` and Go `hash/crc32`.
 
 ## Speed
