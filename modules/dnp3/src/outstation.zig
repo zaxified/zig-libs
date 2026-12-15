@@ -5606,3 +5606,190 @@ fn fuzzBoth(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
 test "fuzz harness: fragment + session, 8000 seeds, together reach every outcome" {
     try FragMark.reach(fuzzBoth, "dnp3-fragment+session", 8000);
 }
+
+// ── range and command bounds, exact edges (expected values from IEEE 1815 §4.5 / §4.2.3.2) ──
+
+/// True when a READ of `group`/`variation` over `header_range` is accepted: neither
+/// PARAMETER_ERROR nor OBJECT_UNKNOWN in the response IIN.
+fn readAccepted(station: *Outstation, group: u8, variation: u8, code: objects.RangeCode, range: objects.Range, now: u64) !bool {
+    var req: [32]u8 = undefined;
+    var out: [512]u8 = undefined;
+    const read = try buildRead(&req, 0, &.{.{
+        .group = group,
+        .variation = variation,
+        .qualifier = .{ .prefix_code = .none, .range_code = code },
+        .range = range,
+    }});
+    const reply = (try station.handle(read, now, &out)).?;
+    const iin = try responseIin(reply.fragment);
+    return !iin.parameter_error and !iin.object_unknown;
+}
+
+test "READ ranges: start/stop and count are accepted up to exactly the point count and refused beyond" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    const ss = objects.RangeCode.start_stop_1b;
+    const cnt = objects.RangeCode.count_1b;
+    // g1v2, 6 points.
+    try testing.expect(try readAccepted(&station, 1, 2, ss, .{ .start_stop = .{ .start = 5, .stop = 5 } }, 1));
+    try testing.expect(try readAccepted(&station, 1, 2, ss, .{ .start_stop = .{ .start = 0, .stop = 5 } }, 2));
+    try testing.expect(!try readAccepted(&station, 1, 2, ss, .{ .start_stop = .{ .start = 0, .stop = 6 } }, 3));
+    try testing.expect(!try readAccepted(&station, 1, 2, ss, .{ .start_stop = .{ .start = 3, .stop = 2 } }, 4));
+    try testing.expect(try readAccepted(&station, 1, 2, cnt, .{ .count = 6 }, 5));
+    try testing.expect(!try readAccepted(&station, 1, 2, cnt, .{ .count = 7 }, 6));
+    try testing.expect(!try readAccepted(&station, 1, 2, cnt, .{ .count = 0 }, 7));
+    // g34 deadbands, 4 analog inputs.
+    try testing.expect(try readAccepted(&station, 34, 1, ss, .{ .start_stop = .{ .start = 3, .stop = 3 } }, 8));
+    try testing.expect(try readAccepted(&station, 34, 1, ss, .{ .start_stop = .{ .start = 0, .stop = 3 } }, 9));
+    try testing.expect(!try readAccepted(&station, 34, 1, ss, .{ .start_stop = .{ .start = 0, .stop = 4 } }, 10));
+    try testing.expect(!try readAccepted(&station, 34, 1, ss, .{ .start_stop = .{ .start = 2, .stop = 1 } }, 11));
+    try testing.expect(try readAccepted(&station, 34, 1, cnt, .{ .count = 4 }, 12));
+    try testing.expect(!try readAccepted(&station, 34, 1, cnt, .{ .count = 5 }, 13));
+    try testing.expect(!try readAccepted(&station, 34, 1, cnt, .{ .count = 0 }, 14));
+    // An event group has no static index range, a count is its limit.
+    try testing.expect(!try readAccepted(&station, 2, 2, ss, .{ .start_stop = .{ .start = 0, .stop = 1 } }, 15));
+    try testing.expect(try readAccepted(&station, 2, 2, cnt, .{ .count = 1 }, 16));
+}
+
+fn analogCommand(buf: []u8, function: FunctionCode, variation: u8, index: u8, value: []const u8) []u8 {
+    buf[0] = 0xC0;
+    buf[1] = @backingInt(function);
+    buf[2] = 41;
+    buf[3] = variation;
+    buf[4] = 0x17; // 1-octet index prefix, 1-octet count
+    buf[5] = 1;
+    buf[6] = index;
+    @memcpy(buf[7..][0..value.len], value);
+    buf[7 + value.len] = 0; // status
+    return buf[0 .. 8 + value.len];
+}
+
+test "analog output commands: the declared limits are inclusive, a NaN is out of range, SELECT writes nothing" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    fix.aouts[0].class = .class1;
+    var req: [32]u8 = undefined;
+    var out: [128]u8 = undefined;
+    // g41v2 (16-bit): the limits are [-100, 100].
+    const cases = [_]struct { v: i16, want: CommandStatus }{
+        .{ .v = 100, .want = .success },
+        .{ .v = -100, .want = .success },
+        .{ .v = 101, .want = .out_of_range },
+        .{ .v = -101, .want = .out_of_range },
+    };
+    for (cases, 0..) |c, i| {
+        var b: [2]u8 = undefined;
+        std.mem.writeInt(i16, &b, c.v, .little);
+        const reply = (try station.handle(analogCommand(&req, .direct_operate, 2, 0, &b), @intCast(i), &out)).?;
+        try testing.expectEqual(c.want, try commandStatus(reply.fragment));
+        if (c.want == .success) try testing.expectEqual(@as(f64, @floatFromInt(c.v)), fix.aouts[0].value);
+    }
+    try testing.expectEqual(@as(f64, -100), fix.aouts[0].value); // the refused values were not written
+    // NaN (f32 0x7FC00000) passes neither bound.
+    const nan = [_]u8{ 0x00, 0x00, 0xC0, 0x7F };
+    const r = (try station.handle(analogCommand(&req, .direct_operate, 3, 0, &nan), 10, &out)).?;
+    try testing.expectEqual(CommandStatus.out_of_range, try commandStatus(r.fragment));
+    try testing.expectEqual(@as(f64, -100), fix.aouts[0].value);
+    // A point that takes no commands, and an index past the table.
+    fix.aouts[1].supports_commands = false;
+    const v50 = [_]u8{ 50, 0 };
+    const r2 = (try station.handle(analogCommand(&req, .direct_operate, 2, 1, &v50), 11, &out)).?;
+    try testing.expectEqual(CommandStatus.not_supported, try commandStatus(r2.fragment));
+    try testing.expectEqual(@as(f64, 0), fix.aouts[1].value);
+    const r3 = (try station.handle(analogCommand(&req, .direct_operate, 2, 2, &v50), 12, &out)).?;
+    try testing.expectEqual(CommandStatus.not_supported, try commandStatus(r3.fragment));
+    // SELECT answers SUCCESS and leaves the value alone; the event comes with the OPERATE.
+    const before = station.events.len;
+    const r4 = (try station.handle(analogCommand(&req, .select, 2, 0, &v50), 13, &out)).?;
+    try testing.expectEqual(CommandStatus.success, try commandStatus(r4.fragment));
+    try testing.expectEqual(@as(f64, -100), fix.aouts[0].value);
+    try testing.expectEqual(before, station.events.len);
+    const r5 = (try station.handle(analogCommand(&req, .direct_operate, 2, 0, &v50), 14, &out)).?;
+    try testing.expectEqual(CommandStatus.success, try commandStatus(r5.fragment));
+    try testing.expectEqual(@as(f64, 50), fix.aouts[0].value);
+    try testing.expectEqual(before + 1, station.events.len);
+}
+
+// ── WRITE: restart bit, time, deadbands (IEEE 1815 §4.2.2.1, §5.1.4.1; hand-built requests) ──
+
+fn writeIin(station: *Outstation, body: []const u8, now: u64) !Iin {
+    var req: [128]u8 = undefined;
+    var out: [128]u8 = undefined;
+    req[0] = 0xC0;
+    req[1] = @backingInt(FunctionCode.write);
+    @memcpy(req[2..][0..body.len], body);
+    const reply = (try station.handle(req[0 .. 2 + body.len], now, &out)).?;
+    return try responseIin(reply.fragment);
+}
+
+test "WRITE g80v1: only IIN1.7 (device restart) is writable, only to 0; stray or truncated bodies are parameter errors" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    try testing.expect(station.restart);
+    // g80v1, start-stop 7..7, one packed bit: bit 0 = 1 asks to set the restart IIN: refused.
+    const hdr = [_]u8{ 80, 1, 0x00, 7, 7 };
+    try testing.expect((try writeIin(&station, &(hdr ++ [_]u8{0x01}), 1)).parameter_error);
+    try testing.expect(station.restart);
+    // Bit 0 = 0 clears it; the other bits of the octet are not part of the object.
+    const iin = try writeIin(&station, &(hdr ++ [_]u8{0x80}), 2);
+    try testing.expect(!iin.parameter_error and !iin.object_unknown);
+    try testing.expect(!station.restart);
+    // No data octet at all.
+    try testing.expect((try writeIin(&station, &hdr, 3)).parameter_error);
+    // A complete object followed by one stray octet (not a header).
+    try testing.expect((try writeIin(&station, &(hdr ++ [_]u8{ 0x00, 0xFF }), 4)).parameter_error);
+    // g80 other than v1 is not writable here.
+    try testing.expect((try writeIin(&station, &[_]u8{ 80, 2, 0x00, 7, 7, 0 }, 5)).object_unknown);
+}
+
+test "WRITE g50: v1 and v3 answer NEED_TIME and are consumed, v2 is not writable here" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .need_time_at_start = true });
+    try testing.expect(station.need_time);
+    const t = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    // g50v1 (count 1) then g80v1 clearing restart: the second object is parsed from the right place.
+    const body = [_]u8{ 50, 1, 0x07, 1 } ++ t ++ [_]u8{ 80, 1, 0x00, 7, 7, 0x00 };
+    const iin = try writeIin(&station, &body, 1);
+    try testing.expect(!iin.parameter_error and !iin.object_unknown);
+    try testing.expect(!station.need_time);
+    try testing.expect(!station.restart);
+    try testing.expect(!(try writeIin(&station, &([_]u8{ 50, 3, 0x07, 1 } ++ t), 2)).parameter_error);
+    try testing.expect((try writeIin(&station, &([_]u8{ 50, 2, 0x07, 1 } ++ t), 3)).object_unknown);
+    // Fewer than 6 time octets.
+    try testing.expect((try writeIin(&station, &([_]u8{ 50, 1, 0x07, 1 } ++ t[0..5].*), 4)).parameter_error);
+}
+
+test "WRITE g34: deadbands go to the point named by the range or the index prefix, bounds are exact" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    // Start-stop 1..2, no prefix, 16-bit values 10 and 20.
+    var iin = try writeIin(&station, &[_]u8{ 34, 1, 0x00, 1, 2, 10, 0, 20, 0 }, 1);
+    try testing.expect(!iin.parameter_error);
+    try testing.expectEqual(@as(f64, 10), fix.analogs[1].deadband);
+    try testing.expectEqual(@as(f64, 20), fix.analogs[2].deadband);
+    try testing.expectEqual(@as(f64, 0), fix.analogs[0].deadband);
+    // One-octet index prefix, count 2: index 3 gets 0x0102, index 0 gets 7 (not in order).
+    iin = try writeIin(&station, &[_]u8{ 34, 1, 0x17, 2, 3, 0x02, 0x01, 0, 7, 0 }, 2);
+    try testing.expect(!iin.parameter_error);
+    try testing.expectEqual(@as(f64, 0x0102), fix.analogs[3].deadband);
+    try testing.expectEqual(@as(f64, 7), fix.analogs[0].deadband);
+    // Two-octet index prefix.
+    iin = try writeIin(&station, &[_]u8{ 34, 1, 0x28, 1, 0, 1, 0, 9, 0 }, 3);
+    try testing.expect(!iin.parameter_error);
+    try testing.expectEqual(@as(f64, 9), fix.analogs[1].deadband);
+    // Index == number of points (4) is refused and nothing is written.
+    iin = try writeIin(&station, &[_]u8{ 34, 1, 0x17, 1, 4, 5, 0 }, 4);
+    try testing.expect(iin.parameter_error);
+    // A prefixed object that is one octet short of count * (prefix + value).
+    iin = try writeIin(&station, &[_]u8{ 34, 1, 0x17, 2, 0, 1, 0, 1, 1 }, 5);
+    try testing.expect(iin.parameter_error);
+    // A negative or NaN float deadband (g34v3) is refused, zero is allowed.
+    const neg = [_]u8{ 0x00, 0x00, 0x80, 0xBF }; // -1.0f
+    const nan = [_]u8{ 0x00, 0x00, 0xC0, 0x7F };
+    const zero = [_]u8{ 0, 0, 0, 0 };
+    try testing.expect((try writeIin(&station, &([_]u8{ 34, 3, 0x17, 1, 0 } ++ neg), 6)).parameter_error);
+    try testing.expect((try writeIin(&station, &([_]u8{ 34, 3, 0x17, 1, 0 } ++ nan), 7)).parameter_error);
+    try testing.expect(!(try writeIin(&station, &([_]u8{ 34, 3, 0x17, 1, 0 } ++ zero), 8)).parameter_error);
+    // An unknown variation, and a variation 1 range with a prefix that is neither 1 nor 2 octets.
+    try testing.expect((try writeIin(&station, &[_]u8{ 34, 9, 0x00, 0, 0, 0 }, 9)).object_unknown);
+}

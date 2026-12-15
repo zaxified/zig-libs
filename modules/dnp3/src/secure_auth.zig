@@ -1412,3 +1412,227 @@ test "g121 security statistics are readable: opendnp3's indices, the association
     const none = (try application.decodeResponseHeader((try plain.send(again, 1)).?)).header.iin;
     try testing.expect(none.object_unknown);
 }
+
+// ── bit tables, statistics, boundaries and field contents ────────────────────
+
+test "FunctionSet: each code owns the bit (code & 63) of word (code >> 6)" {
+    // 0x00 and 0x20 share a word, 0x81 and 0x83 sit in word 2.
+    const s = FunctionSet.of(&.{ .confirm, .auth_request, .response, .auth_response });
+    try testing.expectEqual(@as(u64, 1) | (@as(u64, 1) << 32), s.bits[0]);
+    try testing.expectEqual(@as(u64, 0), s.bits[1]);
+    try testing.expectEqual((@as(u64, 1) << 1) | (@as(u64, 1) << 3), s.bits[2]);
+    try testing.expect(s.contains(.confirm) and s.contains(.auth_request) and s.contains(.response) and s.contains(.auth_response));
+    try testing.expect(!s.contains(.read) and !s.contains(.unsolicited_response) and !s.contains(.auth_request_no_ack));
+    const t = s.without(.auth_request);
+    try testing.expect(!t.contains(.auth_request));
+    try testing.expect(t.contains(.confirm) and t.contains(.response) and t.contains(.auth_response));
+    const u = s.without(.response);
+    try testing.expect(!u.contains(.response) and u.contains(.auth_response) and u.contains(.auth_request));
+    try testing.expectEqual(@as(u64, 1), t.bits[0] & 1);
+    const w = FunctionSet.of(&.{.write});
+    try testing.expect(w.contains(.write) and !w.contains(.read));
+}
+
+test "Statistics.statistic follows the g121 index table; unused indices are 0 and past 17 there is none" {
+    const st = Statistics{
+        .unexpected_messages = 1,
+        .authentication_failures = 2,
+        .reply_timeouts = 3,
+        .challenges_sent = 4,
+        .successful_authentications = 5,
+        .aggressive_mode_accepted = 32,
+        .discarded_messages = 7,
+        .error_messages_sent = 8,
+        .error_messages_received = 9,
+        .session_key_changes = 10,
+        .failed_session_key_changes = 11,
+        .messages_received = 13,
+        .messages_sent = 14,
+    };
+    const want = [_]u32{ 1, 0, 2, 3, 0, 14, 13, 0, 36, 7, 8, 9, 5, 10, 11, 0, 0, 0 };
+    for (want, 0..) |w, i| try testing.expectEqual(@as(?u32, w), st.statistic(@intCast(i)));
+    try testing.expectEqual(@as(?u32, null), st.statistic(18));
+    try testing.expectEqual(@as(?u32, null), st.statistic(255));
+    try testing.expectEqual(@as(usize, want.len), Statistics.statistic_count);
+}
+
+test "User.invalidate wipes keys, count and length and records the status" {
+    var u = User{ .number = 1, .update_key = &kat_update_key, .key_len = 16, .status = .ok, .messages = 5 };
+    @memset(&u.control_key, 0xAA);
+    @memset(&u.monitoring_key, 0xBB);
+    u.invalidate(.comm_fail);
+    try testing.expectEqual(@as(u32, 0), u.messages);
+    try testing.expectEqual(@as(u8, 0), u.key_len);
+    try testing.expectEqual(sa.KeyStatus.comm_fail, u.status);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &u.control_key);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(0)), &u.monitoring_key);
+}
+
+test "SA: a critical request that asks for no response is discarded, never challenged" {
+    const codes = [_]FunctionCode{ .direct_operate_no_ack, .immediate_freeze_no_ack, .freeze_clear_no_ack, .freeze_at_time_no_ack };
+    for (codes) |code| {
+        var rig: Rig = .{};
+        rig.setup(.{ .critical = FunctionSet.default_critical.with(code) }, true);
+        var out: [64]u8 = undefined;
+        const d = try rig.auth.screen(&.{ 0xC0, @backingInt(code) }, code, 0, &.{}, null, 0, .{}, &out);
+        try testing.expect(d == .silent);
+        try testing.expectEqual(@as(u32, 1), rig.auth.stats.discarded_messages);
+        try testing.expectEqual(@as(u32, 0), rig.auth.stats.challenges_sent);
+        try testing.expect(rig.auth.pending == null);
+    }
+}
+
+test "SA: AUTH_REQUEST_NO_ACK counts g120v7 as a received error and anything else as unexpected" {
+    var rig: Rig = .{};
+    rig.setup(.{}, true);
+    var out: [64]u8 = undefined;
+    var obj: [32]u8 = undefined;
+    const hdr = [_]u8{ 0xC0, 0x21 };
+    try testing.expect((try rig.auth.screen(&hdr, .auth_request_no_ack, 0, &.{ 1, 2 }, null, 0, .{}, &out)) == .silent);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.unexpected_messages);
+    const reply = try sa.encodeObject(.reply, &.{ 1, 2, 3, 4, 5, 6 }, &obj);
+    try testing.expect((try rig.auth.screen(&hdr, .auth_request_no_ack, 0, reply, null, 0, .{}, &out)) == .silent);
+    try testing.expectEqual(@as(u32, 2), rig.auth.stats.unexpected_messages);
+    try testing.expectEqual(@as(u32, 0), rig.auth.stats.error_messages_received);
+    const err = try sa.encodeObject(.sa_error, &@as([15]u8, @splat(0)), &obj);
+    try testing.expect((try rig.auth.screen(&hdr, .auth_request_no_ack, 0, err, null, 0, .{}, &out)) == .silent);
+    try testing.expectEqual(@as(u32, 2), rig.auth.stats.unexpected_messages);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.error_messages_received);
+}
+
+test "SA: a two-octet g120v3 prefix is an aggressive attempt, not a plain critical request" {
+    var rig: Rig = .{};
+    rig.setup(.{}, true);
+    var out: [128]u8 = undefined;
+    const d = try rig.auth.screen(&.{ 0xC0, 0x05, 120, 3 }, .direct_operate, 0, &.{ 120, 3 }, null, 0, .{}, &out);
+    try testing.expect(d == .reply);
+    try testing.expect(isSaError(d.reply));
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.authentication_failures);
+    try testing.expectEqual(@as(u32, 0), rig.auth.stats.challenges_sent);
+}
+
+test "SA: aggressive mode with no payload between g120v3 and g120v9 is accepted, with the right sequence and body" {
+    var rig: Rig = .{};
+    rig.setup(.{}, true);
+    try rig.installKeys(1, 0);
+    var out: [128]u8 = undefined;
+    // A critical request first: its challenge is what the aggressive MAC covers.
+    const first = try rig.auth.screen(&.{ 0xC4, 0x0D }, .cold_restart, 4, &.{}, null, 10, .{}, &out);
+    try testing.expect(first == .reply);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.challenges_sent);
+    var req: [64]u8 = undefined;
+    var n: usize = 0;
+    @memcpy(req[0..2], &[_]u8{ 0xC6, 0x0D });
+    n = 2;
+    var amr: [6]u8 = undefined;
+    _ = try (sa.AggressiveModeRequest{ .challenge_seq_num = rig.auth.csq + 1, .user_number = 1 }).encode(&amr);
+    n += (try sa.encodeObject(.aggressive_mode_request, &amr, req[n..])).len;
+    var m: [16]u8 = undefined;
+    const tag = try sa.mac.computeTwo(.hmac_sha256_trunc_16, &kat_control_key, rig.auth.challenge_buf[0..rig.auth.challenge_len], req[0..n], &m);
+    n += (try sa.encodeObject(.aggregate_mac, tag, req[n..])).len;
+    const d = try rig.auth.screen(req[0..n], .cold_restart, 6, req[2..n], null, 20, .{}, &out);
+    try testing.expect(d == .execute);
+    try testing.expectEqual(FunctionCode.cold_restart, d.execute.function);
+    try testing.expectEqual(@as(u4, 6), d.execute.seq);
+    try testing.expectEqual(@as(usize, 0), d.execute.body.len);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.aggressive_mode_accepted);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.successful_authentications);
+}
+
+test "SA: key-change failures are counted; a status request is counted; the monitoring key is installed" {
+    var rig: Rig = .{};
+    rig.setup(.{}, true);
+    try rig.installKeys(1, 0);
+    try testing.expectEqualSlices(u8, &kat_monitoring_key, rig.users[0].monitoring_key[0..16]);
+    try testing.expectEqualSlices(u8, &kat_control_key, rig.users[0].control_key[0..16]);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.session_key_status_requests);
+    // An unknown user has no keys to change: the key change fails and is counted.
+    var req: [256]u8 = undefined;
+    _ = (try rig.send(try authRequest(&req, 0, .session_key_status_request, &.{ 9, 0 }), 1)).?;
+    try testing.expectEqual(@as(u32, 2), rig.auth.stats.session_key_status_requests);
+    var kcb: [40]u8 = undefined;
+    const kc = try (sa.SessionKeyChange{ .key_change_seq_num = rig.auth.ksq, .user_number = 9, .wrapped_key_data = &@as([24]u8, @splat(1)) }).encode(&kcb);
+    const st = (try rig.send(try authRequest(&req, 1, .session_key_change, kc), 2)).?;
+    const status = try sa.SessionKeyStatus.decode((try sa.decodeObject(st[4..])).data);
+    try testing.expectEqual(sa.KeyStatus.auth_fail, status.key_status);
+    try testing.expectEqual(@as(u32, 9), @as(u32, status.user_number));
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.failed_session_key_changes);
+}
+
+test "SA: a key-wrap algorithm without an update-key length never accepts a key change" {
+    var rig: Rig = .{};
+    rig.setup(.{ .key_wrap_algorithm = .unused }, true);
+    var req: [256]u8 = undefined;
+    _ = (try rig.send(try authRequest(&req, 0, .session_key_status_request, &.{ 1, 0 }), 0)).?;
+    var wrapped: [192]u8 = undefined;
+    const w = try rig.wrap(&kat_update_key, &kat_control_key, &kat_monitoring_key, &wrapped);
+    var body: [200]u8 = undefined;
+    const kc = try (sa.SessionKeyChange{ .key_change_seq_num = rig.auth.ksq, .user_number = 1, .wrapped_key_data = w }).encode(&body);
+    const st = (try rig.send(try authRequest(&req, 1, .session_key_change, kc), 0)).?;
+    const status = try sa.SessionKeyStatus.decode((try sa.decodeObject(st[4..])).data);
+    try testing.expectEqual(sa.KeyStatus.auth_fail, status.key_status);
+    try testing.expect(rig.users[0].status != .ok);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.failed_session_key_changes);
+}
+
+test "SA: the g120v7 error names the last CSQ, the user, the association and the time (48 bit)" {
+    var rig: Rig = .{};
+    rig.setup(.{ .association_id = 0x1234 }, true);
+    try rig.installKeys(1, 0);
+    var req: [32]u8 = undefined;
+    const csq = try challengeCsq((try rig.send(crobRequest(&req, 5, .direct_operate, 0), 1_699_500)).?);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.challenges_sent);
+    var buf: [64]u8 = undefined;
+    const bad = try rig.reply(&buf, 5, csq, 1, &kat_monitoring_key); // not the control key
+    const resp = (try rig.send(bad, 1_700_000)).?;
+    try testing.expect(isSaError(resp));
+    const e = try sa.SaError.decode((try sa.decodeObject(resp[4..])).data);
+    try testing.expectEqual(csq, e.sequence_number);
+    try testing.expectEqual(@as(u16, 1), e.user_number);
+    try testing.expectEqual(@as(u16, 0x1234), e.association_id);
+    try testing.expectEqual(@as(u48, 1_700_000), e.time_of_error);
+}
+
+fn readIin(fragment: []const u8) !Iin {
+    return (try application.decodeResponseHeader(fragment)).header.iin;
+}
+
+test "SA g121: a READ of the security statistics is bounded by the 18 table entries, exactly" {
+    var rig: Rig = .{};
+    rig.setup(.{}, true);
+    var now: u64 = 0;
+    const ss = [_][2]u8{ .{ 0, 17 }, .{ 17, 17 }, .{ 2, 4 } };
+    for (ss) |r| {
+        now += 1;
+        const resp = (try rig.send(&[_]u8{ 0xC0, 0x01, 121, 1, 0x00, r[0], r[1] }, now)).?;
+        const iin = try readIin(resp);
+        try testing.expect(!iin.parameter_error and !iin.object_unknown);
+        const n: usize = r[1] - r[0] + 1;
+        // response header (4) + object header (121, 1, 0x00, start, stop) + one 7-octet record per statistic
+        try testing.expectEqual(@as(usize, 4 + 5 + 7 * n), resp.len);
+        try testing.expectEqualSlices(u8, &.{ 121, 1, 0x00, r[0], r[1] }, resp[4..9]);
+    }
+    const bad_ss = [_][2]u8{ .{ 0, 18 }, .{ 3, 2 } };
+    for (bad_ss) |r| {
+        now += 1;
+        const resp = (try rig.send(&[_]u8{ 0xC0, 0x01, 121, 1, 0x00, r[0], r[1] }, now)).?;
+        try testing.expect((try readIin(resp)).parameter_error);
+    }
+    // Counts: 18 are all of them, 19 and 0 are refused; a count of 3 starts at point 0.
+    now += 1;
+    var resp = (try rig.send(&[_]u8{ 0xC0, 0x01, 121, 1, 0x07, 18 }, now)).?;
+    try testing.expect(!(try readIin(resp)).parameter_error);
+    for ([_]u8{ 19, 0 }) |c| {
+        now += 1;
+        resp = (try rig.send(&[_]u8{ 0xC0, 0x01, 121, 1, 0x07, c }, now)).?;
+        try testing.expect((try readIin(resp)).parameter_error);
+    }
+    now += 1;
+    resp = (try rig.send(&[_]u8{ 0xC0, 0x01, 121, 1, 0x07, 3 }, now)).?;
+    try testing.expectEqual(@as(usize, 4 + 5 + 21), resp.len);
+    try testing.expectEqualSlices(u8, &.{ 121, 1, 0x00, 0, 2 }, resp[4..9]);
+    // Variation 2 (the event form) is not a static read.
+    now += 1;
+    resp = (try rig.send(&[_]u8{ 0xC0, 0x01, 121, 2, 0x06 }, now)).?;
+    try testing.expect((try readIin(resp)).object_unknown);
+}

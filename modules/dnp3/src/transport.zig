@@ -256,3 +256,11 @@ test "reassembler: empty segment is a typed error" {
     var reasm = Reassembler.init(&buf);
     try testing.expectError(error.EmptySegment, reasm.feed(&.{}));
 }
+
+test "transport octet: the sequence number is the low six bits (IEEE 1815 §8.1)" {
+    try testing.expectEqual(@as(u6, 63), TransportHeader.fromByte(0x3F).seq);
+    try testing.expectEqual(@as(u6, 32), TransportHeader.fromByte(0x20).seq);
+    try testing.expectEqual(@as(u6, 0), TransportHeader.fromByte(0xC0).seq);
+    try testing.expectEqual(@as(u8, 0x20), (TransportHeader{ .fin = false, .fir = false, .seq = 32 }).toByte());
+    try testing.expectEqual(@as(u8, 0x3F), (TransportHeader{ .fin = false, .fir = false, .seq = 63 }).toByte());
+}

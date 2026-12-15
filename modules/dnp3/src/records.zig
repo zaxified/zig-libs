@@ -716,3 +716,174 @@ test "point kinds map to their static and event groups both ways" {
     try testing.expectEqual(@as(?PointKind, null), PointKind.fromStaticGroup(60));
     try testing.expectEqual(@as(?PointKind, null), PointKind.fromEventGroup(60));
 }
+
+// ── layout table against the group/variation list of IEEE 1815-2012 Part 4/5 ──
+
+test "layoutOf: every implemented group/variation has the shape the standard gives it" {
+    const V = ValueShape;
+    const T = TimeShape;
+    const Row = struct { g: u8, v: u8, flags: bool, value: V, time: T };
+    const rows = [_]Row{
+        .{ .g = 1, .v = 1, .flags = false, .value = .packed_bit, .time = .none },
+        .{ .g = 1, .v = 2, .flags = true, .value = .in_flags, .time = .none },
+        .{ .g = 2, .v = 1, .flags = true, .value = .in_flags, .time = .none },
+        .{ .g = 2, .v = 2, .flags = true, .value = .in_flags, .time = .abs48 },
+        .{ .g = 2, .v = 3, .flags = true, .value = .in_flags, .time = .rel16 },
+        .{ .g = 3, .v = 1, .flags = false, .value = .packed_dbit, .time = .none },
+        .{ .g = 3, .v = 2, .flags = true, .value = .in_flags, .time = .none },
+        .{ .g = 4, .v = 1, .flags = true, .value = .in_flags, .time = .none },
+        .{ .g = 4, .v = 2, .flags = true, .value = .in_flags, .time = .abs48 },
+        .{ .g = 4, .v = 3, .flags = true, .value = .in_flags, .time = .rel16 },
+        .{ .g = 10, .v = 1, .flags = false, .value = .packed_bit, .time = .none },
+        .{ .g = 10, .v = 2, .flags = true, .value = .in_flags, .time = .none },
+        .{ .g = 11, .v = 1, .flags = true, .value = .in_flags, .time = .none },
+        .{ .g = 11, .v = 2, .flags = true, .value = .in_flags, .time = .abs48 },
+        .{ .g = 20, .v = 1, .flags = true, .value = .u32, .time = .none },
+        .{ .g = 20, .v = 2, .flags = true, .value = .u16, .time = .none },
+        .{ .g = 20, .v = 5, .flags = false, .value = .u32, .time = .none },
+        .{ .g = 20, .v = 6, .flags = false, .value = .u16, .time = .none },
+        .{ .g = 21, .v = 1, .flags = true, .value = .u32, .time = .none },
+        .{ .g = 21, .v = 2, .flags = true, .value = .u16, .time = .none },
+        .{ .g = 21, .v = 5, .flags = true, .value = .u32, .time = .abs48 },
+        .{ .g = 21, .v = 6, .flags = true, .value = .u16, .time = .abs48 },
+        .{ .g = 21, .v = 9, .flags = false, .value = .u32, .time = .none },
+        .{ .g = 21, .v = 10, .flags = false, .value = .u16, .time = .none },
+        .{ .g = 22, .v = 1, .flags = true, .value = .u32, .time = .none },
+        .{ .g = 22, .v = 2, .flags = true, .value = .u16, .time = .none },
+        .{ .g = 22, .v = 5, .flags = true, .value = .u32, .time = .abs48 },
+        .{ .g = 22, .v = 6, .flags = true, .value = .u16, .time = .abs48 },
+        .{ .g = 23, .v = 1, .flags = true, .value = .u32, .time = .none },
+        .{ .g = 23, .v = 2, .flags = true, .value = .u16, .time = .none },
+        .{ .g = 23, .v = 5, .flags = true, .value = .u32, .time = .abs48 },
+        .{ .g = 23, .v = 6, .flags = true, .value = .u16, .time = .abs48 },
+        .{ .g = 30, .v = 1, .flags = true, .value = .i32, .time = .none },
+        .{ .g = 30, .v = 2, .flags = true, .value = .i16, .time = .none },
+        .{ .g = 30, .v = 3, .flags = false, .value = .i32, .time = .none },
+        .{ .g = 30, .v = 4, .flags = false, .value = .i16, .time = .none },
+        .{ .g = 30, .v = 5, .flags = true, .value = .f32, .time = .none },
+        .{ .g = 30, .v = 6, .flags = true, .value = .f64, .time = .none },
+        .{ .g = 32, .v = 1, .flags = true, .value = .i32, .time = .none },
+        .{ .g = 32, .v = 2, .flags = true, .value = .i16, .time = .none },
+        .{ .g = 32, .v = 3, .flags = true, .value = .i32, .time = .abs48 },
+        .{ .g = 32, .v = 4, .flags = true, .value = .i16, .time = .abs48 },
+        .{ .g = 32, .v = 5, .flags = true, .value = .f32, .time = .none },
+        .{ .g = 32, .v = 6, .flags = true, .value = .f64, .time = .none },
+        .{ .g = 32, .v = 7, .flags = true, .value = .f32, .time = .abs48 },
+        .{ .g = 32, .v = 8, .flags = true, .value = .f64, .time = .abs48 },
+        .{ .g = 40, .v = 1, .flags = true, .value = .i32, .time = .none },
+        .{ .g = 40, .v = 2, .flags = true, .value = .i16, .time = .none },
+        .{ .g = 40, .v = 3, .flags = true, .value = .f32, .time = .none },
+        .{ .g = 40, .v = 4, .flags = true, .value = .f64, .time = .none },
+        .{ .g = 42, .v = 1, .flags = true, .value = .i32, .time = .none },
+        .{ .g = 42, .v = 2, .flags = true, .value = .i16, .time = .none },
+        .{ .g = 42, .v = 3, .flags = true, .value = .i32, .time = .abs48 },
+        .{ .g = 42, .v = 4, .flags = true, .value = .i16, .time = .abs48 },
+        .{ .g = 42, .v = 5, .flags = true, .value = .f32, .time = .none },
+        .{ .g = 42, .v = 6, .flags = true, .value = .f64, .time = .none },
+        .{ .g = 42, .v = 7, .flags = true, .value = .f32, .time = .abs48 },
+        .{ .g = 42, .v = 8, .flags = true, .value = .f64, .time = .abs48 },
+    };
+    for (rows) |r| {
+        const l = layoutOf(r.g, r.v) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(r.flags, l.flags);
+        try testing.expectEqual(r.value, l.value);
+        try testing.expectEqual(r.time, l.time);
+    }
+    // Variations the table does not carry, and variation 0 (a request qualifier).
+    const absent = [_][2]u8{ .{ 1, 0 }, .{ 1, 3 }, .{ 2, 4 }, .{ 3, 3 }, .{ 11, 3 }, .{ 20, 3 }, .{ 21, 3 }, .{ 22, 3 }, .{ 30, 7 }, .{ 32, 9 }, .{ 40, 5 }, .{ 42, 9 }, .{ 50, 1 }, .{ 0, 1 } };
+    for (absent) |a| try testing.expectEqual(@as(?Layout, null), layoutOf(a[0], a[1]));
+}
+
+test "encode: output bound is exactly the record length, for every layout" {
+    var out: [32]u8 = undefined;
+    for ([_][2]u8{ .{ 2, 1 }, .{ 2, 2 }, .{ 2, 3 }, .{ 20, 1 }, .{ 20, 5 }, .{ 30, 1 }, .{ 30, 5 }, .{ 30, 6 }, .{ 32, 8 } }) |gv| {
+        const l = layoutOf(gv[0], gv[1]).?;
+        const n = l.wireLen().?;
+        const value: Value = switch (l.value) {
+            .in_flags => .{ .binary = true },
+            .u16, .u32 => .{ .counter = 1 },
+            .i16, .i32 => .{ .analog_int = 1 },
+            .f32, .f64 => .{ .analog_float = 1.0 },
+            else => unreachable,
+        };
+        try testing.expectEqual(n, (try encode(l, .{}, value, 0, 0, out[0..n])).len);
+        try testing.expectError(error.BufferTooSmall, encode(l, .{}, value, 0, 0, out[0 .. n - 1]));
+    }
+}
+
+test "encode: the flags octet carries the state, other flag bits survive (bit 7 binary, bits 6-7 double-bit)" {
+    var out: [8]u8 = undefined;
+    const f = Flags{ .online = true, .bit5 = true, .reserved = true, .bit7 = true }; // 0xE1
+    // Binary: bit 7 is replaced by the state, bit 6 stays.
+    try testing.expectEqual(@as(u8, 0x61), (try encode(layoutOf(2, 1).?, f, .{ .binary = false }, 0, 0, &out))[0]);
+    try testing.expectEqual(@as(u8, 0xE1), (try encode(layoutOf(2, 1).?, f, .{ .binary = true }, 0, 0, &out))[0]);
+    // Double-bit: bits 6-7 are replaced by the state, bit 5 stays.
+    try testing.expectEqual(@as(u8, 0xA1), (try encode(layoutOf(4, 1).?, f, .{ .double_bit = .determined_on }, 0, 0, &out))[0]);
+    try testing.expectEqual(@as(u8, 0x21), (try encode(layoutOf(4, 1).?, f, .{ .double_bit = .intermediate }, 0, 0, &out))[0]);
+    // The octet is what decode reads the state back from.
+    try testing.expectEqual(DoubleBit.indeterminate, (try decode(layoutOf(4, 1).?, .double_bit_input, &.{0xC1})).value.double_bit);
+    try testing.expect((try decode(layoutOf(2, 1).?, .binary_input, &.{0x81})).value.binary);
+    try testing.expect(!(try decode(layoutOf(2, 1).?, .binary_input, &.{0x41})).value.binary);
+    // The state octet is the first one even when a time follows it.
+    try testing.expect((try decode(layoutOf(2, 2).?, .binary_input, &.{ 0x81, 0, 0, 0, 0, 0, 0 })).value.binary);
+}
+
+test "records: values and times at their own offsets, little-endian, counters 16-bit limit" {
+    var out: [16]u8 = undefined;
+    // g20v2: flags ONLINE, 16-bit counter 0x0102.
+    try testing.expectEqualSlices(u8, &.{ 0x01, 0x02, 0x01 }, try encode(layoutOf(20, 2).?, .{ .online = true }, .{ .counter = 0x0102 }, 0, 0, &out));
+    try testing.expectError(error.ValueOutOfRange, encode(layoutOf(20, 2).?, .{}, .{ .counter = 0x10000 }, 0, 0, &out));
+    _ = try encode(layoutOf(20, 2).?, .{}, .{ .counter = 0xFFFF }, 0, 0, &out);
+    // g2v3: relative time follows the flags octet.
+    try testing.expectEqualSlices(u8, &.{ 0x01, 0x34, 0x12 }, try encode(layoutOf(2, 3).?, .{ .online = true }, .{ .binary = false }, 0, 0x1234, &out));
+    const t = [_]u8{ 1, 2, 3, 4, 5, 6 };
+    const t_ms: u64 = 0x060504030201;
+    // Decode every time-bearing numeric layout from literal bytes.
+    const r1 = try decode(layoutOf(22, 6).?, .counter, &([_]u8{ 0x01, 0x02, 0x01 } ++ t)); // g22v6: flags, u16, time
+    try testing.expectEqual(@as(u32, 0x0102), r1.value.counter);
+    try testing.expectEqual(t_ms, r1.time_ms.?);
+    const r2 = try decode(layoutOf(22, 5).?, .counter, &([_]u8{ 0x01, 4, 3, 2, 1 } ++ t)); // g22v5: flags, u32, time
+    try testing.expectEqual(@as(u32, 0x01020304), r2.value.counter);
+    try testing.expectEqual(t_ms, r2.time_ms.?);
+    const r3 = try decode(layoutOf(32, 4).?, .analog_input, &([_]u8{ 0x01, 0xFE, 0xFF } ++ t)); // g32v4: flags, i16 = -2, time
+    try testing.expectEqual(@as(i32, -2), r3.value.analog_int);
+    try testing.expectEqual(t_ms, r3.time_ms.?);
+    const r4 = try decode(layoutOf(32, 3).?, .analog_input, &([_]u8{ 0x01, 0xFE, 0xFF, 0xFF, 0xFF } ++ t)); // g32v3: flags, i32 = -2, time
+    try testing.expectEqual(@as(i32, -2), r4.value.analog_int);
+    try testing.expectEqual(t_ms, r4.time_ms.?);
+    const r5 = try decode(layoutOf(32, 7).?, .analog_input, &([_]u8{ 0x01, 0, 0, 0x80, 0x3F } ++ t)); // g32v7: flags, f32 = 1.0, time
+    try testing.expectEqual(@as(f64, 1.0), r5.value.analog_float);
+    try testing.expectEqual(t_ms, r5.time_ms.?);
+    const r6 = try decode(layoutOf(32, 8).?, .analog_input, &([_]u8{ 0x01, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F } ++ t)); // g32v8: flags, f64 = 1.0, time
+    try testing.expectEqual(@as(f64, 1.0), r6.value.analog_float);
+    try testing.expectEqual(t_ms, r6.time_ms.?);
+}
+
+test "analog values into integer layouts: rounded to nearest, i32 bounds inclusive, NaN and infinity refused" {
+    var out: [8]u8 = undefined;
+    const l = layoutOf(30, 1).?; // flags + i32
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0xFF, 0xFF, 0xFF, 0x7F }, try encode(l, .{}, .{ .analog_float = 2147483647.0 }, 0, 0, &out));
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x00, 0x00, 0x00, 0x80 }, try encode(l, .{}, .{ .analog_float = -2147483648.0 }, 0, 0, &out));
+    try testing.expectError(error.ValueOutOfRange, encode(l, .{}, .{ .analog_float = 2147483648.0 }, 0, 0, &out));
+    try testing.expectError(error.ValueOutOfRange, encode(l, .{}, .{ .analog_float = -2147483649.0 }, 0, 0, &out));
+    try testing.expectError(error.ValueOutOfRange, encode(l, .{}, .{ .analog_float = std.math.nan(f64) }, 0, 0, &out));
+    try testing.expectError(error.ValueOutOfRange, encode(l, .{}, .{ .analog_float = std.math.inf(f64) }, 0, 0, &out));
+    try testing.expectEqualSlices(u8, &.{ 0x00, 13, 0, 0, 0 }, try encode(l, .{}, .{ .analog_float = 12.7 }, 0, 0, &out));
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0xF3, 0xFF, 0xFF, 0xFF }, try encode(l, .{}, .{ .analog_float = -12.7 }, 0, 0, &out));
+}
+
+test "packed double-bit points: four per octet, two bits each, a rewrite replaces the old state" {
+    var buf: [3]u8 = @splat(0);
+    setPackedDoubleBit(&buf, 5, .determined_on);
+    try testing.expectEqualSlices(u8, &.{ 0, 0b0000_1000, 0 }, &buf);
+    try testing.expectEqual(DoubleBit.determined_on, getPackedDoubleBit(&buf, 5));
+    try testing.expectEqual(DoubleBit.intermediate, getPackedDoubleBit(&buf, 4));
+    setPackedDoubleBit(&buf, 9, .indeterminate);
+    try testing.expectEqual(@as(u8, 0b0000_1100), buf[2]);
+    try testing.expectEqual(DoubleBit.indeterminate, getPackedDoubleBit(&buf, 9));
+    setPackedDoubleBit(&buf, 9, .determined_off);
+    try testing.expectEqual(@as(u8, 0b0000_0100), buf[2]);
+    try testing.expectEqual(DoubleBit.determined_off, getPackedDoubleBit(&buf, 9));
+    try testing.expectEqual(@as(usize, 2), packedDoubleBitBytes(5));
+    try testing.expectEqual(@as(usize, 1), packedDoubleBitBytes(4));
+}

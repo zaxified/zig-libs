@@ -1168,3 +1168,153 @@ test "g121/g122 security statistic records: opendnp3's layout" {
     try testing.expectEqualSlices(u8, &.{ 6, 5, 4, 3, 2, 1 }, (try e.encode(&b))[7..13]);
     try testing.expectError(error.ShortRecord, g122.V2.decode(b[0..12]));
 }
+
+// ── bit tables, bounds and byte order (expected values written by hand) ──────
+
+test "Flags: each flag owns its bit of the quality octet, in both directions" {
+    const names = [8][]const u8{ "online", "restart", "comm_lost", "remote_forced", "local_forced", "bit5", "reserved", "bit7" };
+    inline for (names, 0..) |name, i| {
+        var f = Flags{};
+        @field(f, name) = true;
+        const want: u8 = @as(u8, 1) << @intCast(i);
+        try testing.expectEqual(want, f.toByte());
+        try testing.expectEqual(f, Flags.fromByte(want));
+    }
+}
+
+test "g12 control code: op type is the low nibble, clear is 0x10, trip/close the top two bits" {
+    const cc = g12.ControlCode.fromByte(0x5B);
+    try testing.expectEqual(@as(u4, 0xB), @backingInt(cc.op_type)); // not a named op type: it must survive
+    try testing.expect(cc.clear);
+    try testing.expectEqual(g12.TripCloseCode.close, cc.tcc);
+    try testing.expectEqual(@as(u8, 0x5B), cc.toByte());
+    try testing.expect(!g12.ControlCode.fromByte(0x03).clear);
+    try testing.expectEqual(@as(u8, 0x13), (g12.ControlCode{ .op_type = .latch_on, .clear = true }).toByte());
+    try testing.expectEqual(@as(u8, 0x83), (g12.ControlCode{ .op_type = .latch_on, .tcc = @fromBackingInt(2) }).toByte());
+}
+
+test "fixed-size records: encode needs exactly wire_len, decode accepts exactly wire_len" {
+    const types = .{
+        g12.V1, g20.V1, g20.V2, g30.V1, g30.V2, g41.V1,  g41.V2,  g41.V3, g41.V4,
+        g34.V1, g34.V2, g34.V3, g50.V1, g50.V4, g121.V1, g122.V2,
+    };
+    inline for (types) |T| {
+        const n = T.wire_len;
+        const zeros: [32]u8 = @splat(0);
+        var out: [32]u8 = undefined;
+        const v = try T.decode(zeros[0..n]);
+        try testing.expectError(error.ShortRecord, T.decode(zeros[0 .. n - 1]));
+        try testing.expectEqual(@as(usize, n), (try v.encode(out[0..n])).len);
+        try testing.expectError(error.BufferTooSmall, v.encode(out[0 .. n - 1]));
+    }
+    try testing.expectEqual(@as(usize, 1), (try (g1.V2{ .flags = .{} }).encode(out_one[0..1])).len);
+    try testing.expectError(error.BufferTooSmall, (g1.V2{ .flags = .{} }).encode(out_one[0..0]));
+    try testing.expectError(error.ShortRecord, g1.V2.decode(&.{}));
+    try testing.expectEqual(@as(usize, 4), g34.V3.wire_len);
+}
+var out_one: [1]u8 = undefined;
+
+test "records: little-endian values at their own offsets" {
+    var out: [16]u8 = undefined;
+    // g41v4: IEEE 754 double 1.0 = 0x3FF0000000000000, then the status octet (hand-written).
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, 0, 0xF0, 0x3F, 0 }, try (g41.V4{ .value = 1.0 }).encode(&out));
+    try testing.expectEqual(@as(f64, 1.0), (try g41.V4.decode(&.{ 0, 0, 0, 0, 0, 0, 0xF0, 0x3F, 0 })).value);
+    // g34v2: 32-bit deadband 0x01020304.
+    try testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1 }, try (g34.V2{ .value = 0x01020304 }).encode(&out));
+    try testing.expectEqual(@as(u32, 0x01020304), (try g34.V2.decode(&.{ 4, 3, 2, 1 })).value);
+    // g34v3: float 1.0 = 0x3F800000.
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0x80, 0x3F }, try (g34.V3{ .value = 1.0 }).encode(&out));
+    try testing.expectEqual(@as(f32, 1.0), (try g34.V3.decode(&.{ 0, 0, 0x80, 0x3F })).value);
+    // g34v1: 16-bit 0x0102.
+    try testing.expectEqual(@as(u16, 0x0102), (try g34.V1.decode(&.{ 2, 1 })).value);
+    // g121v1: flags, association 0x0201, value 0x06050403.
+    const sec = try g121.V1.decode(&.{ 0x01, 0x01, 0x02, 3, 4, 5, 6 });
+    try testing.expectEqual(@as(u16, 0x0201), sec.association_id);
+    try testing.expectEqual(@as(u32, 0x06050403), sec.value);
+    // g122v2 adds a 48-bit time after the 7 octets of g121v1.
+    const ev = try g122.V2.decode(&.{ 0x01, 0x01, 0x02, 3, 4, 5, 6, 1, 2, 3, 4, 5, 6 });
+    try testing.expectEqual(@as(u64, 0x060504030201), ev.time_ms);
+    try testing.expectEqual(@as(u32, 0x06050403), ev.value);
+    // g50v1: 48-bit time; g50v4 follows it with a 32-bit interval and the units octet.
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6 }, try (g50.V1{ .ms_since_epoch = 0x060504030201 }).encode(&out));
+    const t4 = try g50.V4.decode(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 });
+    try testing.expectEqual(@as(u64, 0x060504030201), t4.ms_since_epoch);
+    try testing.expectEqual(@as(u32, 0x0A090807), t4.interval);
+    try testing.expectEqual(@as(u8, 11), t4.units);
+    // g12v1: control, count, on-time, off-time, status.
+    const crob = try g12.V1.decode(&.{ 0x03, 7, 1, 2, 0, 0, 3, 4, 0, 0, 0 });
+    try testing.expectEqual(@as(u32, 0x0201), crob.on_time_ms);
+    try testing.expectEqual(@as(u32, 0x0403), crob.off_time_ms);
+    try testing.expectEqual(@as(u8, 7), crob.count);
+}
+
+test "g1 packed bits: output and input bounds are separate, LSB first" {
+    var out: [2]u8 = undefined;
+    const vals = [_]bool{ true, false, true, true, false, false, false, false, true };
+    try testing.expectEqualSlices(u8, &.{ 0b0000_1101, 0b0000_0001 }, try g1.packBits(&vals, &out));
+    try testing.expectError(error.BufferTooSmall, g1.packBits(&vals, out[0..1]));
+    var bits: [9]bool = undefined;
+    try g1.unpackBits(&.{ 0b0000_1101, 0b0000_0001 }, 9, &bits);
+    try testing.expectEqualSlices(bool, &vals, &bits);
+    try testing.expectError(error.BufferTooSmall, g1.unpackBits(&.{ 0b0000_1101, 1 }, 9, bits[0..8])); // output too short
+    try testing.expectError(error.BufferTooSmall, g1.unpackBits(&.{0b0000_1101}, 9, &bits)); // input too short
+}
+
+test "object header: exact output size, mismatched range shapes, 8- and 16-bit limits inclusive" {
+    var out: [16]u8 = undefined;
+    const Q = Qualifier;
+    const cases = [_]struct { q: Qualifier, r: Range, len: usize }{
+        .{ .q = Q{ .prefix_code = .none, .range_code = .start_stop_1b }, .r = .{ .start_stop = .{ .start = 1, .stop = 2 } }, .len = 5 },
+        .{ .q = Q{ .prefix_code = .none, .range_code = .start_stop_2b }, .r = .{ .start_stop = .{ .start = 1, .stop = 2 } }, .len = 7 },
+        .{ .q = Q{ .prefix_code = .none, .range_code = .start_stop_4b }, .r = .{ .start_stop = .{ .start = 1, .stop = 2 } }, .len = 11 },
+        .{ .q = Q{ .prefix_code = .none, .range_code = .count_1b }, .r = .{ .count = 1 }, .len = 4 },
+        .{ .q = Q{ .prefix_code = .none, .range_code = .count_2b }, .r = .{ .count = 1 }, .len = 5 },
+        .{ .q = Q{ .prefix_code = .none, .range_code = .count_4b }, .r = .{ .count = 1 }, .len = 7 },
+        .{ .q = Q{ .prefix_code = .none, .range_code = .all_values }, .r = .all_values, .len = 3 },
+    };
+    for (cases) |c| {
+        const h = ObjectHeader{ .group = 1, .variation = 2, .qualifier = c.q, .range = c.r };
+        try testing.expectEqual(c.len, (try encodeObjectHeader(h, out[0..c.len])).len);
+        try testing.expectError(error.BufferTooSmall, encodeObjectHeader(h, out[0 .. c.len - 1]));
+    }
+    const ss1 = Q{ .prefix_code = .none, .range_code = .start_stop_1b };
+    const cnt1 = Q{ .prefix_code = .none, .range_code = .count_1b };
+    const all = Q{ .prefix_code = .none, .range_code = .all_values };
+    // A start/stop range under a count or all-values qualifier, and the other way round.
+    try testing.expectError(error.RangeQualifierMismatch, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = cnt1, .range = .{ .start_stop = .{ .start = 0, .stop = 0 } } }, &out));
+    try testing.expectError(error.RangeQualifierMismatch, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = all, .range = .{ .start_stop = .{ .start = 0, .stop = 0 } } }, &out));
+    try testing.expectError(error.RangeQualifierMismatch, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = ss1, .range = .{ .count = 1 } }, &out));
+    try testing.expectError(error.RangeQualifierMismatch, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = ss1, .range = .all_values }, &out));
+    try testing.expectError(error.RangeQualifierMismatch, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = cnt1, .range = .all_values }, &out));
+    // Start and stop are each limited by the field width, 255 and 65535 fit.
+    try testing.expectError(error.ValueOutOfRange, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = ss1, .range = .{ .start_stop = .{ .start = 256, .stop = 0 } } }, &out));
+    try testing.expectError(error.ValueOutOfRange, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = ss1, .range = .{ .start_stop = .{ .start = 0, .stop = 256 } } }, &out));
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 0x00, 255, 255 }, try encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = ss1, .range = .{ .start_stop = .{ .start = 255, .stop = 255 } } }, &out));
+    const ss2 = Q{ .prefix_code = .none, .range_code = .start_stop_2b };
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 0x01, 255, 255, 0, 1 }, try encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = ss2, .range = .{ .start_stop = .{ .start = 0xFFFF, .stop = 0x0100 } } }, &out));
+    try testing.expectError(error.ValueOutOfRange, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = ss2, .range = .{ .start_stop = .{ .start = 0x10000, .stop = 0 } } }, &out));
+    try testing.expectError(error.ValueOutOfRange, encodeObjectHeader(.{ .group = 1, .variation = 2, .qualifier = cnt1, .range = .{ .count = 256 } }, &out));
+}
+
+test "g110 octet string: 255 octets is the longest, the variation is the length" {
+    var out: [256]u8 = undefined;
+    const s: [256]u8 = @splat('s');
+    try testing.expectEqual(@as(?u8, 255), g110.variationFor(s[0..255]));
+    try testing.expectEqual(@as(?u8, null), g110.variationFor(s[0..256]));
+    try testing.expectEqual(@as(?u8, null), g110.variationFor(""));
+    try testing.expectEqual(@as(usize, 255), (try g110.encode(s[0..255], out[0..255])).len);
+    try testing.expectError(error.BadLength, g110.encode(s[0..256], &out));
+    try testing.expectError(error.BadLength, g110.encode("", &out));
+    try testing.expectError(error.BufferTooSmall, g110.encode("abc", out[0..2]));
+    try testing.expectEqual(@as(usize, 3), (try g110.encode("abc", out[0..3])).len);
+    try testing.expectEqualSlices(u8, "abc", try g110.decode(3, "abc"));
+    try testing.expectError(error.ShortRecord, g110.decode(4, "abc"));
+    try testing.expectError(error.ShortRecord, g110.decode(0, "abc"));
+}
+
+test "g34 record lengths by variation: 2, 4 and 4 octets" {
+    try testing.expectEqual(@as(?usize, 2), g34.recordLen(1));
+    try testing.expectEqual(@as(?usize, 4), g34.recordLen(2));
+    try testing.expectEqual(@as(?usize, 4), g34.recordLen(3));
+    try testing.expectEqual(@as(?usize, null), g34.recordLen(4));
+}

@@ -510,3 +510,20 @@ test "corpus: every link seed reaches decodeFrame, and the user octets are pinne
     // 5 + 0 + 16 + 17 + 250.
     try testing.expectEqual(@as(usize, 288), user_octets);
 }
+
+test "encodeFrame: the buffer bound is exactly maxFrameLen (10 + n + 2 per started 16-octet block)" {
+    try testing.expectEqual(@as(usize, 10), maxFrameLen(0));
+    try testing.expectEqual(@as(usize, 13), maxFrameLen(1));
+    try testing.expectEqual(@as(usize, 28), maxFrameLen(16));
+    try testing.expectEqual(@as(usize, 31), maxFrameLen(17));
+    try testing.expectEqual(@as(usize, 292), maxFrameLen(250));
+    var out: [292]u8 = undefined;
+    const data: [250]u8 = @splat(0xA5);
+    const ctl = Control{ .dir = true, .prm = true, .function = 4 };
+    for ([_]usize{ 0, 1, 15, 16, 17, 32, 33, 250 }) |n| {
+        const need = maxFrameLen(n);
+        const frame = try encodeFrame(ctl, 1, 2, data[0..n], out[0..need]);
+        try testing.expectEqual(need, frame.len);
+        try testing.expectError(error.BufferTooSmall, encodeFrame(ctl, 1, 2, data[0..n], out[0 .. need - 1]));
+    }
+}

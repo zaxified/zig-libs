@@ -1432,3 +1432,227 @@ test "lookupUpdateKey finds the user's update key" {
     try testing.expectEqualSlices(u8, &k2, lookupUpdateKey(&table, 9).?);
     try testing.expect(lookupUpdateKey(&table, 5) == null);
 }
+
+// ── wire boundaries, byte order and field offsets (expected values written by hand) ──
+
+test "g120 objects: decode from literal wire bytes, little-endian, every field at its own offset" {
+    // Challenge: CSQ 0x11223344, user 7, MAC alg 4, reason 1 (critical), data aa bb.
+    const ch = try Challenge.decode(&.{ 0x44, 0x33, 0x22, 0x11, 0x07, 0x00, 0x04, 0x01, 0xAA, 0xBB });
+    try testing.expectEqual(@as(u32, 0x11223344), ch.challenge_seq_num);
+    try testing.expectEqual(@as(u16, 7), ch.user_number);
+    try testing.expectEqual(HmacAlgorithm.hmac_sha256_trunc_16, ch.mac_algorithm);
+    try testing.expectEqual(ChallengeReason.critical, ch.reason);
+    try testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB }, ch.challenge_data);
+
+    // Session-key status: KSQ, user, wrap alg 2, status 1, MAC alg 4, cdl 3, data, MAC.
+    const st = try SessionKeyStatus.decode(&.{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x02, 0x01, 0x04, 0x03, 0x00, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE });
+    try testing.expectEqual(@as(u32, 0x44332211), st.key_change_seq_num);
+    try testing.expectEqual(@as(u16, 0x6655), st.user_number);
+    try testing.expectEqual(KeyWrapAlgorithm.aes_256, st.key_wrap_algorithm);
+    try testing.expectEqual(KeyStatus.ok, st.key_status);
+    try testing.expectEqual(HmacAlgorithm.hmac_sha256_trunc_16, st.mac_algorithm);
+    try testing.expectEqualSlices(u8, &.{ 0xAA, 0xBB, 0xCC }, st.challenge_data);
+    try testing.expectEqualSlices(u8, &.{ 0xDD, 0xEE }, st.mac_value);
+    try testing.expectEqual(@as(usize, 14), st.macCoveredLen());
+
+    // g120v7: sequence, user, association, code 11 (unknown user), 48-bit time, text.
+    const wire = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 11, 9, 10, 11, 12, 13, 14, 'x', 'y' };
+    const er = try SaError.decode(&wire);
+    try testing.expectEqual(@as(u32, 0x04030201), er.sequence_number);
+    try testing.expectEqual(@as(u16, 0x0605), er.user_number);
+    try testing.expectEqual(@as(u16, 0x0807), er.association_id);
+    try testing.expectEqual(ErrorCode.unknown_user, er.error_code);
+    try testing.expectEqual(@as(u48, 0x0E0D0C0B0A09), er.time_of_error);
+    try testing.expectEqualSlices(u8, "xy", er.error_text);
+    var out: [17]u8 = undefined;
+    try testing.expectEqualSlices(u8, &wire, try er.encode(&out));
+}
+
+test "g120 objects: encode into exactly the needed buffer, one octet less is BufferTooSmall" {
+    const cd = [_]u8{ 1, 2, 3 };
+    var big: [64]u8 = undefined;
+    // (object, expected encoded length)
+    const ch = Challenge{ .challenge_seq_num = 1, .user_number = 2, .mac_algorithm = .hmac_sha1_trunc_4, .reason = .critical, .challenge_data = &cd };
+    try testing.expectEqual(@as(usize, 11), (try ch.encode(big[0..11])).len);
+    try testing.expectError(error.BufferTooSmall, ch.encode(big[0..10]));
+    const rp = Reply{ .challenge_seq_num = 1, .user_number = 2, .mac_value = &cd };
+    try testing.expectEqual(@as(usize, 9), (try rp.encode(big[0..9])).len);
+    try testing.expectError(error.BufferTooSmall, rp.encode(big[0..8]));
+    const am = AggressiveModeRequest{ .challenge_seq_num = 0x01020304, .user_number = 0x0506 };
+    try testing.expectEqualSlices(u8, &.{ 4, 3, 2, 1, 6, 5 }, try am.encode(big[0..6]));
+    try testing.expectError(error.BufferTooSmall, am.encode(big[0..5]));
+    const sr = SessionKeyStatusRequest{ .user_number = 0x0201 };
+    try testing.expectEqualSlices(u8, &.{ 1, 2 }, try sr.encode(big[0..2]));
+    try testing.expectError(error.BufferTooSmall, sr.encode(big[0..1]));
+    const sk = SessionKeyStatus{ .key_change_seq_num = 1, .user_number = 2, .key_wrap_algorithm = .aes_128, .key_status = .ok, .mac_algorithm = .none, .challenge_data = &cd, .mac_value = &cd };
+    try testing.expectEqual(@as(usize, 17), (try sk.encode(big[0..17])).len);
+    try testing.expectError(error.BufferTooSmall, sk.encode(big[0..16]));
+    const kc = SessionKeyChange{ .key_change_seq_num = 1, .user_number = 2, .wrapped_key_data = &cd };
+    try testing.expectEqual(@as(usize, 9), (try kc.encode(big[0..9])).len);
+    try testing.expectError(error.BufferTooSmall, kc.encode(big[0..8]));
+    const er = SaError{ .sequence_number = 1, .user_number = 2, .association_id = 3, .error_code = .authentication_failed, .time_of_error = 0x060504030201, .error_text = &cd };
+    const eb = try er.encode(big[0..18]);
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6 }, eb[9..15]); // g120v7 time: 48 bit, least significant octet first (hand-written 0x060504030201)
+    try testing.expectError(error.BufferTooSmall, er.encode(big[0..17]));
+    const mac_obj = AggregateMac{ .mac_value = &cd };
+    try testing.expectEqual(@as(usize, 3), (try mac_obj.encode(big[0..3])).len);
+    try testing.expectError(error.BufferTooSmall, mac_obj.encode(big[0..2]));
+    try testing.expectEqual(@as(usize, 9), (try encodeObject(.reply, &cd, big[0..9])).len);
+    try testing.expectError(error.BufferTooSmall, encodeObject(.reply, &cd, big[0..8]));
+}
+
+test "g120 objects: decode accepts exactly the minimum length and rejects one octet less" {
+    const z: [16]u8 = @splat(0);
+    _ = try Challenge.decode(z[0..8]);
+    try testing.expectError(error.ShortObject, Challenge.decode(z[0..7]));
+    _ = try Reply.decode(z[0..6]);
+    try testing.expectError(error.ShortObject, Reply.decode(z[0..5]));
+    _ = try AggressiveModeRequest.decode(z[0..6]);
+    try testing.expectError(error.ShortObject, AggressiveModeRequest.decode(z[0..5]));
+    _ = try SessionKeyStatusRequest.decode(z[0..2]);
+    try testing.expectError(error.ShortObject, SessionKeyStatusRequest.decode(z[0..1]));
+    _ = try SessionKeyStatus.decode(z[0..11]);
+    try testing.expectError(error.ShortObject, SessionKeyStatus.decode(z[0..10]));
+    _ = try SessionKeyChange.decode(z[0..6]);
+    try testing.expectError(error.ShortObject, SessionKeyChange.decode(z[0..5]));
+    _ = try SaError.decode(z[0..15]);
+    try testing.expectError(error.ShortObject, SaError.decode(z[0..14]));
+    // g120 header: 6 octets are enough for an empty object, 5 are not.
+    const hdr = [_]u8{ 120, 2, 0x5B, 1, 0, 0 };
+    _ = try decodeObject(&hdr);
+    try testing.expectError(error.ShortObject, decodeObject(hdr[0..5]));
+    // A size field that runs past the bytes present is Truncated, equal is fine.
+    const two = [_]u8{ 120, 2, 0x5B, 1, 2, 0, 9, 9 };
+    _ = try decodeObject(&two);
+    try testing.expectError(error.Truncated, decodeObject(two[0..7]));
+    // Status: challenge-data length 3 needs 14 octets.
+    var st: [14]u8 = @splat(0);
+    st[9] = 3;
+    _ = try SessionKeyStatus.decode(&st);
+    try testing.expectError(error.Truncated, SessionKeyStatus.decode(st[0..13]));
+}
+
+test "g120 objects: the 16-bit size fields hold 65535 octets and refuse 65536" {
+    const gpa = testing.allocator;
+    const data = try gpa.alloc(u8, 0x10000);
+    defer gpa.free(data);
+    @memset(data, 0x5A);
+    const out = try gpa.alloc(u8, 0x10000 + 32);
+    defer gpa.free(out);
+    const ok = try encodeObject(.reply, data[0..0xFFFF], out);
+    try testing.expectEqual(@as(usize, 0xFFFF + 6), ok.len);
+    try testing.expectEqual(@as(u8, 0xFF), ok[4]);
+    try testing.expectEqual(@as(u8, 0xFF), ok[5]);
+    try testing.expectError(error.BufferTooSmall, encodeObject(.reply, data, out));
+    const sk = SessionKeyStatus{ .key_change_seq_num = 0, .user_number = 0, .key_wrap_algorithm = .aes_128, .key_status = .ok, .mac_algorithm = .none, .challenge_data = data[0..0xFFFF], .mac_value = &.{} };
+    try testing.expectEqual(@as(usize, 11 + 0xFFFF), (try sk.encode(out)).len);
+    const too_long = SessionKeyStatus{ .key_change_seq_num = 0, .user_number = 0, .key_wrap_algorithm = .aes_128, .key_status = .ok, .mac_algorithm = .none, .challenge_data = data, .mac_value = &.{} };
+    try testing.expectError(error.BufferTooSmall, too_long.encode(out));
+}
+
+test "MAC: lengths of the registry, buffer bounds, GMAC tags, streamed form equals the contiguous one" {
+    try testing.expectEqual(@as(usize, 0), mac.length(.none));
+    try testing.expectEqual(@as(usize, 0), mac.length(@fromBackingInt(200)));
+    try testing.expectEqual(@as(usize, 12), mac.length(.aes_gmac_trunc_12));
+    const key = "0123456789abcdef";
+    var out: [16]u8 = undefined;
+    const algs = [_]HmacAlgorithm{ .hmac_sha1_trunc_4, .hmac_sha1_trunc_8, .hmac_sha1_trunc_10, .hmac_sha256_trunc_8, .hmac_sha256_trunc_16 };
+    for (algs) |alg| {
+        const n = mac.length(alg);
+        const whole = try mac.compute(alg, key, "hello world", null, &out);
+        try testing.expectEqual(n, whole.len);
+        var out2: [16]u8 = undefined;
+        const two = try mac.computeTwo(alg, key, "hello ", "world", &out2);
+        try testing.expectEqualSlices(u8, whole, two);
+        // The exact-size output buffer works, one octet less does not.
+        var exact: [16]u8 = undefined;
+        _ = try mac.compute(alg, key, "x", null, exact[0..n]);
+        _ = try mac.computeTwo(alg, key, "x", "y", exact[0..n]);
+        try testing.expectError(error.BufferTooSmall, mac.compute(alg, key, "x", null, exact[0 .. n - 1]));
+        try testing.expectError(error.BufferTooSmall, mac.computeTwo(alg, key, "x", "y", exact[0 .. n - 1]));
+    }
+    try testing.expectError(error.UnsupportedAlgorithm, mac.compute(.none, key, "x", null, &out));
+    try testing.expectError(error.UnsupportedAlgorithm, mac.computeTwo(.aes_gmac_trunc_12, key, "x", "y", &out));
+    try testing.expectError(error.UnsupportedAlgorithm, mac.computeTwo(.none, key, "x", "y", &out));
+    // A refused computation never verifies, whatever the received value is.
+    try testing.expect(!mac.verify(.none, key, "x", null, &.{}));
+    try testing.expect(!mac.verifyTwo(.none, key, "x", "y", &.{}));
+    try testing.expect(!mac.verifyTwo(.aes_gmac_trunc_12, key, "x", "y", &.{}));
+
+    // AES-GMAC, McGrew & Viega test cases 1 (128-bit zero key) and 13 (256-bit
+    // zero key): empty AAD, zero IV; the 12-octet tag is the front of the full tag.
+    const z16: [16]u8 = @splat(0);
+    const z32: [32]u8 = @splat(0);
+    const iv: [12]u8 = @splat(0);
+    try testing.expectEqualSlices(u8, &hexToBytes("58e2fccefa7e3061367f1d57"), try mac.compute(.aes_gmac_trunc_12, &z16, "", iv, &out));
+    try testing.expectEqualSlices(u8, &hexToBytes("530f8afbc74536b9a963b4f1"), try mac.compute(.aes_gmac_trunc_12, &z32, "", iv, &out));
+    // The message is what the tag authenticates: another message, another tag.
+    var other: [16]u8 = undefined;
+    const t1 = try mac.compute(.aes_gmac_trunc_12, &z32, "message one", iv, &out);
+    const t2 = try mac.compute(.aes_gmac_trunc_12, &z32, "message two", iv, &other);
+    try testing.expect(!std.mem.eql(u8, t1, t2));
+    const t3 = try mac.compute(.aes_gmac_trunc_12, &z16, "message one", iv, &out);
+    const t4 = try mac.compute(.aes_gmac_trunc_12, &z16, "message two", iv, &other);
+    try testing.expect(!std.mem.eql(u8, t3, t4));
+    try testing.expectError(error.KeyLength, mac.compute(.aes_gmac_trunc_12, z16[0..15], "", iv, &out));
+}
+
+test "session keys: key lengths and output bounds are checked before anything is wrapped" {
+    const uk: [16]u8 = @splat(1);
+    const k16: [16]u8 = @splat(2);
+    const k32: [32]u8 = @splat(3);
+    const k24: [24]u8 = @splat(4);
+    var out: [128]u8 = undefined;
+    try testing.expectError(error.KeyLength, wrapSessionKeys(&uk, &k16, &k32, &out));
+    try testing.expectError(error.KeyLength, wrapSessionKeys(&uk, &k24, &k24, &out));
+    try testing.expectError(error.KeyLength, wrapSessionKeys(&uk, k16[0..8], k16[0..8], &out));
+    const w = try wrapSessionKeys(&uk, &k16, &k16, &out);
+    var plain: [64]u8 = undefined;
+    try testing.expectError(error.KeyLength, unwrapSessionKeys(&uk, w, 24, &plain));
+    try testing.expectError(error.BufferTooSmall, unwrapSessionKeys(&uk, w, 16, plain[0..31]));
+    const keys = try unwrapSessionKeys(&uk, w, 16, plain[0..32]);
+    try testing.expectEqualSlices(u8, &k16, keys.control_key);
+    try testing.expectEqualSlices(u8, &k16, keys.monitoring_key);
+}
+
+test "SAv5 key wrap: the longest status (160 octets, 32-octet keys) round-trips; implausible wrapped lengths are Unauthentic" {
+    const uk: [16]u8 = @splat(1);
+    const kc: [32]u8 = @splat(2);
+    const km: [32]u8 = @splat(3);
+    var status: [max_wrapped_status_len]u8 = undefined;
+    for (&status, 0..) |*b, i| b.* = @truncate(i);
+    var w: [256]u8 = undefined;
+    const wrapped = try wrapSessionKeysWithStatus(&uk, &kc, &km, &status, &w);
+    try testing.expectEqual(@as(usize, 240), wrapped.len); // (2 + 64 + 160) padded to 232, plus the 8-octet AES-KW integrity block
+    var out: [64]u8 = undefined;
+    const keys = try unwrapSessionKeysWithStatus(&uk, wrapped, &status, &out);
+    try testing.expectEqualSlices(u8, &kc, keys.control_key);
+    try testing.expectEqualSlices(u8, &km, keys.monitoring_key);
+    for ([_]usize{ 0, 4, 7, 8, 9, 15, 16, 300 }) |n| {
+        var junk: [300]u8 = @splat(0x77);
+        try testing.expectError(error.Unauthentic, unwrapSessionKeysWithStatus(&uk, junk[0..n], &status, &out));
+    }
+}
+
+test "KeyExpiry: establish resets the count, a limit of 0 disables its axis, limits are inclusive" {
+    var e = KeyExpiry{ .max_messages = 3, .max_seconds = 0 };
+    e.onMessage();
+    e.onMessage();
+    try testing.expect(!e.expired(1_000_000)); // 2 of 3, no time limit
+    e.onMessage();
+    try testing.expect(e.expired(0)); // 3 of 3
+    e.establish(50);
+    try testing.expectEqual(@as(u32, 0), e.message_count);
+    try testing.expect(!e.expired(50));
+    e.onMessage();
+    try testing.expectEqual(@as(u32, 1), e.message_count);
+    var t = KeyExpiry{ .max_messages = 0, .max_seconds = 10 };
+    t.establish(100);
+    try testing.expect(!t.expired(109));
+    try testing.expect(t.expired(110));
+    // Both limits 0: never expires.
+    var none = KeyExpiry{ .max_messages = 0, .max_seconds = 0 };
+    none.establish(5);
+    try testing.expect(!none.expired(5));
+    try testing.expect(!none.expired(1_000_000));
+}

@@ -1194,3 +1194,165 @@ test "Session: a master and an outstation Session talk over link frames: startup
     try testing.expect(done_tasks >= 3); // disable unsolicited, clear restart, integrity poll (+ enable)
     try testing.expect(m.iin.device_restart == false);
 }
+
+// ── link-layer behaviour of the master Session (expected values from IEEE 1815 §9) ──
+
+const SBufs = struct {
+    rx: [2048]u8 = undefined,
+    scratch: [512]u8 = undefined,
+    tx: [2048]u8 = undefined,
+    wire: [512]u8 = undefined,
+    reply: [512]u8 = undefined,
+};
+
+fn primaryFrame(function: link.PrimaryFunction, fcb: bool, fcv: bool, dest: u16, src: u16, data: []const u8, out: []u8) ![]u8 {
+    const c = link.Control{ .dir = false, .prm = true, .fcb = fcb, .fcv_or_dfc = fcv, .function = @backingInt(function) };
+    return try link.encodeFrame(c, dest, src, data, out);
+}
+
+fn decodeReply(frame_bytes: []const u8, user: []u8) !link.DecodedFrame {
+    return try link.decodeFrame(frame_bytes, user);
+}
+
+test "Session: frames for another station or from another source are ignored, whatever they ask" {
+    var m = Master.init(.{});
+    var b = SBufs{};
+    var s = Session.init(&m, 1, 10, &b.rx, &b.scratch, &b.tx);
+    var user: [64]u8 = undefined;
+    // The probe (RESET_LINK_STATES) is answered with an ACK when it is for us.
+    const ok = try s.feedFrame(try primaryFrame(.reset_link_states, false, false, 1, 10, &.{}, &b.wire), 0, &b.reply);
+    const ack = try decodeReply(ok.frames.?, &user);
+    try testing.expectEqual(@as(u16, 10), ack.dest); // back to the outstation
+    try testing.expectEqual(@as(u16, 1), ack.src); // from this master
+    try testing.expect(ack.control.dir and !ack.control.prm); // master -> outstation, secondary
+    try testing.expectEqual(@as(u4, @backingInt(link.SecondaryFunction.ack)), ack.control.function);
+    // Wrong destination only, wrong source only, both wrong: ignored.
+    for ([_][2]u16{ .{ 2, 10 }, .{ 1, 11 }, .{ 2, 11 } }) |ds| {
+        const fed = try s.feedFrame(try primaryFrame(.reset_link_states, false, false, ds[0], ds[1], &.{}, &b.wire), 0, &b.reply);
+        try testing.expectEqual(@as(?[]u8, null), fed.frames);
+    }
+    // A secondary-station frame (PRM = 0) is not a request: ignored.
+    const sec = link.Control{ .dir = false, .prm = false, .function = @backingInt(link.SecondaryFunction.ack) };
+    const fed = try s.feedFrame(try link.encodeFrame(sec, 1, 10, &.{}, &b.wire), 0, &b.reply);
+    try testing.expectEqual(@as(?[]u8, null), fed.frames);
+}
+
+test "Session: confirmed data before a reset is NACKed; after it, ACKed; nothing to answer is null, not empty" {
+    var m = Master.init(.{});
+    var b = SBufs{};
+    var s = Session.init(&m, 1, 10, &b.rx, &b.scratch, &b.tx);
+    var user: [64]u8 = undefined;
+    // Confirmed user data (a complete, ignorable response fragment) before RESET_LINK_STATES.
+    const resp = [_]u8{ 0xC0, 0xC0, 0x81, 0x00, 0x00 }; // transport FIR+FIN, application FIR+FIN RESPONSE, IIN 0 0
+    const nack = (try s.feedFrame(try primaryFrame(.confirmed_user_data, true, true, 1, 10, &resp, &b.wire), 0, &b.reply)).frames.?;
+    try testing.expectEqual(@as(u4, @backingInt(link.SecondaryFunction.nack)), (try decodeReply(nack, &user)).control.function);
+    _ = try s.feedFrame(try primaryFrame(.reset_link_states, false, false, 1, 10, &.{}, &b.wire), 0, &b.reply);
+    // Now the same frame is delivered and ACKed (and the response, answering nothing, needs no confirm): exactly the ACK.
+    const acked = (try s.feedFrame(try primaryFrame(.confirmed_user_data, true, true, 1, 10, &resp, &b.wire), 0, &b.reply)).frames.?;
+    try testing.expectEqual(link.header_frame_len, acked.len);
+    try testing.expectEqual(@as(u4, @backingInt(link.SecondaryFunction.ack)), (try decodeReply(acked, &user)).control.function);
+    // Unconfirmed data that completes no fragment, and one that completes a fragment nobody answers: no frames at all.
+    const first_only = [_]u8{ 0x40, 0xC0, 0x81 }; // transport FIR without FIN
+    const part = try s.feedFrame(try primaryFrame(.unconfirmed_user_data, false, false, 1, 10, &first_only, &b.wire), 0, &b.reply);
+    try testing.expectEqual(@as(?[]u8, null), part.frames);
+    var m2 = Master.init(.{});
+    var b2 = SBufs{};
+    var s2 = Session.init(&m2, 1, 10, &b2.rx, &b2.scratch, &b2.tx);
+    const whole = try s2.feedFrame(try primaryFrame(.unconfirmed_user_data, false, false, 1, 10, &resp, &b2.wire), 0, &b2.reply);
+    try testing.expectEqual(@as(?[]u8, null), whole.frames);
+}
+
+test "Session: an unsolicited response is answered with an application CONFIRM (UNS, same sequence) in a master frame" {
+    var m = Master.init(.{});
+    var b = SBufs{};
+    var s = Session.init(&m, 1, 10, &b.rx, &b.scratch, &b.tx);
+    var user: [64]u8 = undefined;
+    // FIR+FIN+CON+UNS, sequence 3, UNSOLICITED_RESPONSE, IIN 0 0.
+    const uns = [_]u8{ 0xC0, 0xF3, 0x82, 0x00, 0x00 };
+    const fed = try s.feedFrame(try primaryFrame(.unconfirmed_user_data, false, false, 1, 10, &uns, &b.wire), 0, &b.reply);
+    const out = fed.frames orelse return error.TestUnexpectedResult;
+    const d = try decodeReply(out, &user);
+    try testing.expect(d.control.dir and d.control.prm); // a primary frame from the master
+    try testing.expectEqual(@as(u16, 10), d.dest);
+    try testing.expectEqual(@as(u16, 1), d.src);
+    try testing.expectEqual(@as(u4, @backingInt(link.PrimaryFunction.unconfirmed_user_data)), d.control.function);
+    // transport FIR+FIN seq 0, application FIR+FIN+UNS seq 3, CONFIRM
+    try testing.expectEqualSlices(u8, &.{ 0xC0, 0xD3, 0x00 }, user[0..d.user_data_len]);
+}
+
+test "Session: the transport sequence of the master's frames advances from fragment to fragment" {
+    var m = Master.init(.{});
+    var b = SBufs{};
+    var s = Session.init(&m, 1, 10, &b.rx, &b.scratch, &b.tx);
+    var user: [300]u8 = undefined;
+    const p1 = try s.poll(1000, &b.wire);
+    const d1 = try decodeReply(p1.frames.?, &user);
+    try testing.expectEqual(@as(u8, 0), user[0] & 0x3F);
+    try testing.expect(d1.user_data_len > 1);
+    // No answer: the request times out and the task is retried later, as a new fragment.
+    var now: u64 = 1000;
+    const p2 = while (now < 1000 + 120_000) {
+        now += 1000;
+        const p = try s.poll(now, &b.wire);
+        if (p.frames != null) break p;
+    } else return error.TestUnexpectedResult;
+    const d2 = try decodeReply(p2.frames.?, &user);
+    try testing.expectEqual(@as(u8, 1), user[0] & 0x3F);
+    try testing.expect(d2.user_data_len > 1);
+}
+
+test "Measurements: packed points, index prefixes, exact fits and one-octet-short data (hand-built objects)" {
+    // g1v1 points 2..10 (9 bits, 2 octets): 0xA5 = 1,0,1,0,0,1,0,1 (LSB first), then 1; then a g20v5 counter.
+    const packed_bits = [_]u8{ 1, 1, 0x00, 2, 10, 0xA5, 0x01 };
+    const counter = [_]u8{ 20, 5, 0x07, 1, 0x78, 0x56, 0x34, 0x12 };
+    var it: Measurements = .{ .rest = &(packed_bits ++ counter) };
+    const want = [_]bool{ true, false, true, false, false, true, false, true, true };
+    for (want, 0..) |w, i| {
+        const m = it.next().?;
+        try testing.expectEqual(@as(u32, @intCast(2 + i)), m.index);
+        try testing.expectEqual(w, m.value.binary);
+        try testing.expect(m.flags.online);
+        try testing.expect(!m.event);
+    }
+    const c = it.next().?;
+    try testing.expectEqual(@as(u32, 0x12345678), c.value.counter);
+    try testing.expect(it.next() == null);
+    try testing.expect(it.ok);
+    // The same block with one data octet missing ends the walk.
+    var short: Measurements = .{ .rest = packed_bits[0..6] };
+    try testing.expect(short.next() == null and !short.ok);
+    // g3v1 points 0..4 (5 double bits, 2 octets): 0xE4 = 00,01,10,11 from the low bits up, then 10.
+    var dbl: Measurements = .{ .rest = &[_]u8{ 3, 1, 0x00, 0, 4, 0xE4, 0x02 } };
+    const dwant = [_]records.DoubleBit{ .intermediate, .determined_off, .determined_on, .indeterminate, .determined_on };
+    for (dwant) |w| try testing.expectEqual(w, dbl.next().?.value.double_bit);
+    try testing.expect(dbl.next() == null and dbl.ok);
+    // An inverted range ends the walk.
+    var inv: Measurements = .{ .rest = &[_]u8{ 1, 1, 0x00, 5, 2, 0 } };
+    try testing.expect(inv.next() == null and !inv.ok);
+    // Two g30v3 records (32-bit, no flags) fit exactly; with one octet missing only the first is returned.
+    const two = [_]u8{ 30, 3, 0x00, 0, 1, 1, 0, 0, 0, 0xFE, 0xFF, 0xFF, 0xFF };
+    var ok2: Measurements = .{ .rest = &two };
+    try testing.expectEqual(@as(i32, 1), ok2.next().?.value.analog_int);
+    try testing.expectEqual(@as(i32, -2), ok2.next().?.value.analog_int);
+    try testing.expect(ok2.next() == null and ok2.ok);
+    var cut: Measurements = .{ .rest = two[0 .. two.len - 1] };
+    try testing.expectEqual(@as(i32, 1), cut.next().?.value.analog_int);
+    try testing.expect(cut.next() == null and !cut.ok);
+    // Index prefixes of two and four octets name the point.
+    var p2: Measurements = .{ .rest = &[_]u8{ 20, 5, 0x27, 1, 0x02, 0x01, 9, 0, 0, 0 } };
+    const m2 = p2.next().?;
+    try testing.expectEqual(@as(u32, 0x0102), m2.index);
+    try testing.expectEqual(@as(u32, 9), m2.value.counter);
+    var p4: Measurements = .{ .rest = &[_]u8{ 20, 5, 0x37, 1, 0x04, 0x03, 0x02, 0x01, 8, 0, 0, 0 } };
+    const m4 = p4.next().?;
+    try testing.expectEqual(@as(u32, 0x01020304), m4.index);
+    try testing.expectEqual(@as(u32, 8), m4.value.counter);
+    // g51: an empty object is skipped, an exact fit is accepted, a short one ends the walk.
+    var g0: Measurements = .{ .rest = &[_]u8{ 51, 1, 0x07, 0 } };
+    try testing.expect(g0.next() == null and g0.ok);
+    var gx: Measurements = .{ .rest = &[_]u8{ 51, 1, 0x07, 1, 1, 2, 3, 4, 5, 6 } };
+    try testing.expect(gx.next() == null and gx.ok);
+    try testing.expectEqual(@as(?u64, 0x060504030201), gx.cto);
+    var gs: Measurements = .{ .rest = &[_]u8{ 51, 1, 0x07, 1, 1, 2, 3, 4, 5 } };
+    try testing.expect(gs.next() == null and !gs.ok);
+}
