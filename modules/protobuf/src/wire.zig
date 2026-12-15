@@ -490,3 +490,21 @@ test "Emitter aborts with its own message on overflow, in every build mode (F8)"
         try testing.expect(std.mem.find(u8, msg[0..msg_len], needle) != null);
     }
 }
+
+test "cursor: skipValue returns the bytes from where it started and refuses groups" {
+    // 08 96 01 is the encoding spec's own example: field 1, varint 150.
+    var c = Cursor.init(&.{ 0x08, 0x96, 0x01 });
+    const t = try c.tag();
+    try testing.expectEqual(@as(u32, 1), t.number);
+    try testing.expectEqual(WireType.varint, t.wire);
+    const got = try c.skipValue(t.wire);
+    try testing.expectEqualSlices(u8, &.{ 0x96, 0x01 }, got);
+    try testing.expect(c.atEnd());
+
+    // Wire types 3, 4 (groups) and 6 (unassigned): refused by name, never
+    // skipped, because their extent cannot be known (SPEC.md, "Groups").
+    var g = Cursor.init(&.{ 0x01, 0x02 });
+    try testing.expectError(error.UnsupportedWireType, g.skipValue(.sgroup));
+    try testing.expectError(error.UnsupportedWireType, g.skipValue(.egroup));
+    try testing.expectError(error.UnsupportedWireType, g.skipValue(@as(WireType, @fromBackingInt(6))));
+}

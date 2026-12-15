@@ -530,3 +530,54 @@ test "F6 hybrid: encodeAlloc only takes the .caching path at/above size_cache_mi
     }
     try testing.expectEqual(@as(usize, 1), cache_path_calls_for_testing);
 }
+
+test "F6 hybrid: the threshold is exact -- a deepest nesting of 7 stays plain, 8 builds the cache" {
+    // N chain nodes reach nesting depth N - 1 (the root is depth 0). The cache
+    // starts "at and above" size_cache_min_depth = 8 (doc comment above), so
+    // 8 nodes (depth 7) must not take the caching branch and 9 nodes (depth 8) must.
+    const gpa = testing.allocator;
+    var nodes: [9]TestChainNode = undefined;
+    cache_path_calls_for_testing = 0;
+    {
+        const out = try encodeAlloc(gpa, buildTestChain(&nodes, 8), .{});
+        defer gpa.free(out);
+    }
+    try testing.expectEqual(@as(usize, 0), cache_path_calls_for_testing);
+    {
+        const out = try encodeAlloc(gpa, buildTestChain(&nodes, 9), .{});
+        defer gpa.free(out);
+    }
+    try testing.expectEqual(@as(usize, 1), cache_path_calls_for_testing);
+}
+
+test "max_depth: a chain of 4 messages encodes under max_depth 4 and is refused under 3" {
+    // Hand-derived from the encoding spec: the innermost node is `08 04`
+    // (field 1 varint 4); each outer node is `08 v` then field 2 (`12`) with
+    // the length of the node inside it: 2, 6, 10 bytes -> 14 bytes in all.
+    const want = [_]u8{ 0x08, 0x01, 0x12, 0x0a, 0x08, 0x02, 0x12, 0x06, 0x08, 0x03, 0x12, 0x02, 0x08, 0x04 };
+    var nodes: [4]TestChainNode = undefined;
+    const chain = buildTestChain(&nodes, 4);
+
+    try testing.expectEqual(@as(usize, want.len), try encodedSize(chain, .{ .max_depth = 4 }));
+    var buf: [32]u8 = undefined;
+    const n = try encodeInto(&buf, chain, .{ .max_depth = 4 });
+    try testing.expectEqualSlices(u8, &want, buf[0..n]);
+    const heap = try encodeAlloc(testing.allocator, chain, .{ .max_depth = 4 });
+    defer testing.allocator.free(heap);
+    try testing.expectEqualSlices(u8, &want, heap);
+
+    try testing.expectError(error.DepthExceeded, encodedSize(chain, .{ .max_depth = 3 }));
+    try testing.expectError(error.DepthExceeded, encodeInto(&buf, chain, .{ .max_depth = 3 }));
+    try testing.expectError(error.DepthExceeded, encodeAlloc(testing.allocator, chain, .{ .max_depth = 3 }));
+}
+
+test "encodeAlloc: an allocation failure at any point, size-cache path included, leaks nothing" {
+    var nodes: [9]TestChainNode = undefined;
+    const chain = buildTestChain(&nodes, 9);
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn f(a: std.mem.Allocator, c: TestChainNode) !void {
+            const out = try encodeAlloc(a, c, .{});
+            a.free(out);
+        }
+    }.f, .{chain});
+}

@@ -934,3 +934,37 @@ pub fn sortMap(comptime E: type, items: []E) void {
         }
     }.lessThan);
 }
+
+test "CappedAllocator: grants exactly its budget, charges growth by the delta, refuses the rest" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+
+    // A request equal to the whole budget is granted; one byte more is not.
+    var exact: CappedAllocator = .{ .child = arena.allocator(), .remaining = 3 };
+    const e = exact.allocator();
+    const three = try e.alloc(u8, 3);
+    try std.testing.expectEqual(@as(usize, 0), exact.remaining);
+    try std.testing.expectError(error.OutOfMemory, e.alloc(u8, 1));
+    _ = three;
+
+    // resize: growing 4 -> 6 costs the 2 extra bytes, not 6; 6 -> 9 needs 3 > the 2 left.
+    var capped: CappedAllocator = .{ .child = arena.allocator(), .remaining = 8 };
+    const a = capped.allocator();
+    const first = try a.alloc(u8, 4);
+    try std.testing.expectEqual(@as(usize, 4), capped.remaining);
+    try std.testing.expect(a.resize(first, 6));
+    try std.testing.expectEqual(@as(usize, 2), capped.remaining);
+    try std.testing.expect(!a.resize(first.ptr[0..6], 9));
+    try std.testing.expectEqual(@as(usize, 2), capped.remaining);
+    // Growing by exactly what is left is granted.
+    try std.testing.expect(a.resize(first.ptr[0..6], 8));
+    try std.testing.expectEqual(@as(usize, 0), capped.remaining);
+
+    // remap: the same delta rule.
+    var capped2: CappedAllocator = .{ .child = arena.allocator(), .remaining = 6 };
+    const b = capped2.allocator();
+    const second = try b.alloc(u8, 4);
+    try std.testing.expect(b.remap(second, 7) == null);
+    try std.testing.expect(b.remap(second, 6) != null);
+    try std.testing.expectEqual(@as(usize, 0), capped2.remaining);
+}
