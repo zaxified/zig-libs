@@ -350,7 +350,10 @@ fn fromValue(comptime FT: type, v: f64) Error!FT {
     switch (@typeInfo(FT)) {
         .int => {
             if (!std.math.isFinite(v) or v != @floor(v)) return error.BadParam;
-            if (v < @as(f64, @floatFromInt(std.math.minInt(FT))) or v > @as(f64, @floatFromInt(std.math.maxInt(FT)))) return error.BadParam;
+            // The exclusive upper bound 2^(bits - signed) is exact in f64 for every width; `maxInt(FT)` is not: for a
+            // 64-bit type it rounds up to 2^64 / 2^63, which `v > maxInt` would let through into an out-of-range @intFromFloat.
+            const hi: f64 = comptime std.math.ldexp(@as(f64, 1.0), @typeInfo(FT).int.bits - @intFromBool(@typeInfo(FT).int.signedness == .signed));
+            if (v < @as(f64, @floatFromInt(std.math.minInt(FT))) or v >= hi) return error.BadParam;
             return @intFromFloat(v);
         },
         .float => return @floatCast(v),
@@ -697,6 +700,57 @@ test "fromValue: bool, enum and unstable edges (0 and 1 and the first refused nu
     try testing.expectError(error.BadParam, fromValue(core.Unstable, 2e15));
     try testing.expectError(error.BadParam, fromValue(core.Unstable, -1.0));
     try testing.expectError(error.BadParam, fromValue(core.Unstable, 1.5));
+}
+
+test "fromValue: integer range is exact at the top and bottom of every width (2^64 and 2^63 are refused, not converted)" {
+    // maxInt of a 64-bit type rounds up to 2^64 / 2^63 in f64: those values are one past the type
+    try testing.expectError(error.BadParam, fromValue(usize, 18446744073709551616.0));
+    try testing.expectError(error.BadParam, fromValue(u64, 18446744073709551616.0));
+    try testing.expectError(error.BadParam, fromValue(i64, 9223372036854775808.0));
+    try testing.expectEqual(@as(i64, std.math.minInt(i64)), try fromValue(i64, -9223372036854775808.0));
+    try testing.expectError(error.BadParam, fromValue(i64, -18446744073709551616.0));
+    try testing.expectEqual(@as(i64, 9223372036854774784), try fromValue(i64, 9223372036854774784.0)); // the largest f64 below 2^63
+    try testing.expectEqual(@as(usize, 18446744073709549568), try fromValue(usize, 18446744073709549568.0)); // the largest f64 below 2^64
+    // narrow types: exact maxInt accepted, maxInt + 1 refused; minInt accepted, minInt - 1 refused
+    try testing.expectEqual(@as(u8, 255), try fromValue(u8, 255.0));
+    try testing.expectError(error.BadParam, fromValue(u8, 256.0));
+    try testing.expectEqual(@as(u8, 0), try fromValue(u8, 0.0));
+    try testing.expectError(error.BadParam, fromValue(u8, -1.0));
+    try testing.expectEqual(@as(i8, 127), try fromValue(i8, 127.0));
+    try testing.expectError(error.BadParam, fromValue(i8, 128.0));
+    try testing.expectEqual(@as(i8, -128), try fromValue(i8, -128.0));
+    try testing.expectError(error.BadParam, fromValue(i8, -129.0));
+    try testing.expectEqual(@as(i32, 2147483647), try fromValue(i32, 2147483647.0));
+    try testing.expectError(error.BadParam, fromValue(i32, 2147483648.0));
+    try testing.expectEqual(@as(u32, 4294967295), try fromValue(u32, 4294967295.0));
+    try testing.expectError(error.BadParam, fromValue(u32, 4294967296.0));
+    // not finite, not whole
+    try testing.expectError(error.BadParam, fromValue(usize, std.math.inf(f64)));
+    try testing.expectError(error.BadParam, fromValue(usize, std.math.nan(f64)));
+    try testing.expectError(error.BadParam, fromValue(i64, -std.math.inf(f64)));
+}
+
+test "call and lookbackWith: a period of 2^64 or 2^63 is BadParam, not a crash" {
+    const in = [_]f64{ 1, 2, 3, 4, 5 };
+    var out: [5]f64 = undefined;
+    const one: []const Output = &.{.{ .float = &out }};
+    try testing.expectError(error.BadParam, call(testing.allocator, "sma", &.{&in}, &.{.{ .name = "period", .value = 18446744073709551616.0 }}, one));
+    try testing.expectError(error.BadParam, call(testing.allocator, "sma", &.{&in}, &.{.{ .name = "period", .value = 9223372036854775808.0 }}, one));
+    try testing.expectError(error.BadParam, lookbackWith("sma", &.{.{ .name = "period", .value = 18446744073709551616.0 }}));
+    try testing.expectError(error.BadParam, call(testing.allocator, "sma", &.{&in}, &.{.{ .name = "period", .value = std.math.inf(f64) }}, one));
+    try testing.expectError(error.BadParam, call(testing.allocator, "sma", &.{&in}, &.{.{ .name = "period", .value = std.math.nan(f64) }}, one));
+}
+
+test "call: an allocation failure of the temporary integer buffer is OutOfMemory" {
+    var in: [60]f64 = undefined;
+    for (&in, 0..) |*x, i| x.* = 100.0 + @as(f64, @floatFromInt((i * 7) % 13));
+    var f: [60]f64 = undefined;
+    var d: [60]i64 = undefined;
+    var fa = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const ins: []const []const f64 = &.{ &in, &in, &in };
+    try testing.expectError(error.OutOfMemory, call(fa.allocator(), "supertrend", ins, &.{}, &.{ .{ .float = &f }, .{ .int = &d } }));
+    // the same call with a working allocator succeeds
+    _ = try call(testing.allocator, "supertrend", ins, &.{}, &.{ .{ .float = &f }, .{ .int = &d } });
 }
 
 test "call: sma equals the typed call" {
