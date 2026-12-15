@@ -1388,6 +1388,189 @@ test "name validation uses the widest shard index" {
     try testing.expectEqual(@as(usize, 0), sim.names.count());
 }
 
+fn openHandles(sim: *const SimStorage) usize {
+    var n: usize = 0;
+    for (sim.handles.items) |h| {
+        if (h != null) n += 1;
+    }
+    return n;
+}
+
+// SPEC "Path / naming scheme": shard `i` is `<name_prefix>-<i:0>5><name_suffix>`, the manifest is
+// `<name_prefix>.manifest`, the store-wide lock `<name_prefix>.lock`, and shards open with `.lock = .none`
+// (no per-shard `<shard>.lock` sidecar).
+test "file names: shards, manifest and the single store-wide lock sidecar" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    var store = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 3 });
+    defer store.deinit();
+    try testing.expect(sim.names.get("shard-00000.kvt") != null);
+    try testing.expect(sim.names.get("shard-00001.kvt") != null);
+    try testing.expect(sim.names.get("shard-00002.kvt") != null);
+    try testing.expect(sim.names.get("shard-00003.kvt") == null);
+    try testing.expect(sim.names.get("shard.manifest") != null);
+    try testing.expect(sim.names.get("shard.lock") != null);
+    try testing.expect(sim.names.get("shard-00000.kvt.lock") == null);
+
+    var sim2 = SimStorage.init(testing.allocator);
+    defer sim2.deinit();
+    sim2.allow_overwrite = true;
+    var custom = try Store.init(testing.allocator, sim2.storage(), .{ .n_shards = 2, .name_prefix = "db", .name_suffix = ".dat" });
+    defer custom.deinit();
+    try testing.expect(sim2.names.get("db-00000.dat") != null);
+    try testing.expect(sim2.names.get("db-00001.dat") != null);
+    try testing.expect(sim2.names.get("db.manifest") != null);
+}
+
+// Every handle `init` opens besides the shards' own is closed again: `FsStorage`'s table is small and
+// "the manifest must not spend one of its slots" (checkManifest), and a refused second `Store` must not
+// leak the lock sidecar's handle.
+test "init leaves no stray handle: none after deinit, none after a refused (Locked) init" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 2 });
+        const live = openHandles(&sim);
+        try testing.expectError(error.Locked, Store.init(testing.allocator, sim.storage(), .{ .n_shards = 2 }));
+        try testing.expectEqual(live, openHandles(&sim));
+        store.deinit();
+    }
+    try testing.expectEqual(@as(usize, 0), openHandles(&sim));
+}
+
+// The manifest name is the longest of the three side names when the suffix is empty: a prefix that fits
+// every shard name (505 + "-00000" = 511) still overflows `"<prefix>.manifest"` (514). Refused, nothing created.
+test "a name_prefix that fits the shard names but not the manifest name is refused before any file exists" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    var prefix_buf: [505]u8 = undefined;
+    @memset(&prefix_buf, 'c');
+    try testing.expectError(
+        error.ShardNameTooLong,
+        Store.init(testing.allocator, sim.storage(), .{ .n_shards = 1, .name_prefix = &prefix_buf, .name_suffix = "" }),
+    );
+    try testing.expectEqual(@as(usize, 0), sim.names.count());
+}
+
+// Boundary of the check above: 100 000 shards means a highest index of 99 999 (five digits), so a name that
+// is exactly 512 bytes long still fits and the store goes on to its first side effect (crash injected there).
+test "name validation: 100 000 shards still formats a five-digit highest index" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    sim.ops_until_crash = 0;
+    var prefix_buf: [502]u8 = undefined;
+    @memset(&prefix_buf, 'b');
+    try testing.expectError(
+        error.Crashed,
+        Store.init(testing.allocator, sim.storage(), .{ .n_shards = 100_000, .name_prefix = &prefix_buf }),
+    );
+}
+
+// SPEC manifest: "sixteen bytes of magic + n_shards as u64 LE"; any damaged magic byte is CorruptManifest, and
+// the stored count is compared in full (a count that differs only above bit 31 is a different count).
+test "manifest: layout, every magic byte checked, count compared as 64 bits" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 4 });
+        store.deinit();
+    }
+    const rec = sim.fileContent("shard.manifest").?;
+    try testing.expectEqualSlices(u8, "SHRDSTOR\x04\x00\x00\x00\x00\x00\x00\x00", rec);
+
+    try testing.expectError(
+        error.ShardCountMismatch,
+        Store.init(testing.allocator, sim.storage(), .{ .n_shards = (1 << 32) + 4 }),
+    );
+    for (0..8) |off| {
+        sim.flipByte("shard.manifest", off);
+        try testing.expectError(error.CorruptManifest, Store.init(testing.allocator, sim.storage(), .{ .n_shards = 4 }));
+        sim.flipByte("shard.manifest", off); // xor again: restored
+    }
+    var again = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 4 });
+    again.deinit();
+}
+
+// The manifest is what makes a different `n_shards` fail closed, so it has to survive a power cut: after the
+// data was written and the machine lost everything un-synced, the old count is still enforced.
+test "manifest is durable: a reopen with another count is refused after a crash" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    {
+        var store = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 4 });
+        defer store.deinit();
+        try store.put("a", "1");
+    }
+    sim.ops_until_crash = 0;
+    try testing.expectError(error.Crashed, sim.storage().syncDir());
+    sim.reboot();
+    try testing.expectError(error.ShardCountMismatch, Store.init(testing.allocator, sim.storage(), .{ .n_shards = 8 }));
+}
+
+test "shard(key) is the shard shardFor(key) names" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    var store = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 8 });
+    defer store.deinit();
+    // "k-199" routes to shard 6 (pinned above): a router stuck on shard 0 would differ.
+    for ([_][]const u8{ "k-199", "k-0", "stable-key" }) |k| {
+        try testing.expectEqual(store.shardAt(store.shardFor(k)), store.shard(k));
+    }
+    try testing.expect(store.shard("k-199") == store.shardAt(6));
+    try testing.expect(store.shardAt(6) != store.shardAt(0));
+    try testing.expect(store.shardAt(1) != store.shardAt(0));
+}
+
+// The merge heap sifts a freshly refilled head up from the last slot to its parent `(pos - 1) / 2`. Ten keys
+// spread over eight shards (rank = leading letter, so the global order is a..j whatever the hash does) in a
+// layout where a wrong parent index makes the merge yield a key out of order: shard 0 holds {b, j}, 1 {d},
+// 2 {f}, 3 {a, g}, 4 {h}, 5 {i}, 6 {c}, 7 {e}. Expected order: arithmetic on the letters, not module output.
+test "scan: a heap of eight heads with refills merges ten keys in order" {
+    var sim = SimStorage.init(testing.allocator);
+    defer sim.deinit();
+    sim.allow_overwrite = true;
+    var store = try Store.init(testing.allocator, sim.storage(), .{ .n_shards = 8 });
+    defer store.deinit();
+    const layout = [_]struct { rank: u8, shard: usize }{
+        .{ .rank = 1, .shard = 0 }, .{ .rank = 9, .shard = 0 }, .{ .rank = 3, .shard = 1 },
+        .{ .rank = 5, .shard = 2 }, .{ .rank = 0, .shard = 3 }, .{ .rank = 6, .shard = 3 },
+        .{ .rank = 7, .shard = 4 }, .{ .rank = 8, .shard = 5 }, .{ .rank = 2, .shard = 6 },
+        .{ .rank = 4, .shard = 7 },
+    };
+    for (layout) |e| {
+        var kbuf: [8]u8 = undefined;
+        var found = false;
+        var n: usize = 0;
+        while (n < 2000) : (n += 1) {
+            const k = try std.mem.print(&kbuf, "{c}{d}", .{ 'a' + e.rank, n });
+            if (store.shardFor(k) == e.shard) {
+                try store.put(k, "v");
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
+    var it = try store.scan(.{});
+    defer it.deinit();
+    var want: u8 = 'a';
+    while (try it.next()) |kv| : (want += 1) try testing.expectEqual(want, kv.key[0]);
+    try testing.expectEqual(@as(u8, 'k'), want);
+
+    var rev = try store.scan(.{ .direction = .reverse });
+    defer rev.deinit();
+    want = 'j';
+    while (try rev.next()) |kv| : (want -%= 1) try testing.expectEqual(want, kv.key[0]);
+    try testing.expectEqual(@as(u8, 'a' - 1), want);
+}
+
 // ── merge-sorted scan tests ───────────────────────────────────────────────────
 //
 // Anchor: SELF-DERIVED. There is no outside oracle for "a k-way merge over
@@ -1912,32 +2095,35 @@ test "scan: every allocation failure is reported, sticky, and leak-free" {
         try store.put(k, if (n % 50 == 0) &big else k);
     }
 
-    var fail_at: usize = 0;
-    var completed = false;
     var mid_scan_failures: usize = 0;
-    while (!completed) : (fail_at += 1) {
-        failing.fail_index = failing.alloc_index + fail_at;
-        failing.resize_fail_index = failing.resize_index + fail_at;
-        var it = store.scan(.{}) catch |e| {
-            try testing.expectEqual(error.OutOfMemory, e);
-            continue;
-        };
-        defer it.deinit();
-        var count: usize = 0;
-        while (true) {
-            const entry = it.next() catch |err| {
-                try testing.expectEqual(error.OutOfMemory, err);
-                // Sticky: the scan does not resume with a gap.
-                try testing.expectError(error.OutOfMemory, it.next());
-                mid_scan_failures += 1;
-                break;
+    // The second option set carries a bound: its owned copy (`stop_key`) has to be freed on a later failure too.
+    for ([_]ScanOptions{ .{}, .{ .end = .{ .exclusive = "k9999" } } }) |opts| {
+        var fail_at: usize = 0;
+        var completed = false;
+        while (!completed) : (fail_at += 1) {
+            failing.fail_index = failing.alloc_index + fail_at;
+            failing.resize_fail_index = failing.resize_index + fail_at;
+            var it = store.scan(opts) catch |e| {
+                try testing.expectEqual(error.OutOfMemory, e);
+                continue;
             };
-            if (entry == null) {
-                try testing.expectEqual(@as(usize, 300), count);
-                completed = true;
-                break;
+            defer it.deinit();
+            var count: usize = 0;
+            while (true) {
+                const entry = it.next() catch |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    // Sticky: the scan does not resume with a gap.
+                    try testing.expectError(error.OutOfMemory, it.next());
+                    mid_scan_failures += 1;
+                    break;
+                };
+                if (entry == null) {
+                    try testing.expectEqual(@as(usize, 300), count);
+                    completed = true;
+                    break;
+                }
+                count += 1;
             }
-            count += 1;
         }
     }
     failing.fail_index = std.math.maxInt(usize);
