@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the whole-module mutation run (spawn, signalling, reaping, stdio, rlimit and error-mapping tests only; no production line changed).
 - **2026-12-14** — **Contract made precise (no code change):** `Handle.ack` from a thread other than the one in `wait` needs a `retain`ed copy: `wait` can free a handle nobody retained between the last chunk's callback and that thread's `ack`. An `ack` from the callback itself is unchanged. If you ack from another thread, `retain` there and `release` when it is done.
 - **2026-12-14** — **FIX (Linux, programs that link libc):** five raw syscall results were read with `std.posix.errno`, which under libc sees no failure in them. A signal to the process group of a child somebody else had already reaped (`Handle.signalGroup`, a group kill at the deadline or on cancel), or to a child without a pidfd, went out to the freed pid, which may belong to another process by then; now it does nothing, as documented. With `Spec.rlimit`, a bare `argv[0]` resolved to the first `PATH` directory whether the program was there or not, so the child exited with 127. A signal handler running during the wait could end the wait-without-reaping early. Programs without libc were not affected. No API change.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the 2026-11-25 delta mutation run.
