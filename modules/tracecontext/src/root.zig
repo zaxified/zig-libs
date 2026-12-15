@@ -1991,3 +1991,85 @@ test "fromCtx: null without the middleware; the whole request inside it, state i
     try testing.expectEqualStrings(try renderRequest(&exp, tp.trace_id, headerValue(got, "tracestate").?), bodyOf(got));
     try testing.expect(std.mem.startsWith(u8, headerValue(got, "tracestate").?, "zl="));
 }
+
+// mutation 2026-12-15 (fromCtx delta): the typed slot is restored on the way
+// out, a full slot table is an error, not a silently lost fromCtx.
+
+test "mutation 2026-12-15: all typed slots taken is a 500, the handler does not run" {
+    const A = struct { n: u8 };
+    const B = struct { n: u8 };
+    const C = struct { n: u8 };
+    const D = struct { n: u8 };
+    const Fill = struct {
+        var a: A = .{ .n = 1 };
+        var b: B = .{ .n = 2 };
+        var c: C = .{ .n = 3 };
+        var d: D = .{ .n = 4 };
+        var ran: bool = false;
+        fn run(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+            _ = try ctx.setTyped(A, &a);
+            _ = try ctx.setTyped(B, &b);
+            _ = try ctx.setTyped(C, &c);
+            _ = try ctx.setTyped(D, &d);
+            return next.run(ctx);
+        }
+        fn h(_: *router.Ctx) anyerror!void {
+            ran = true;
+        }
+    };
+    var tc = TraceContext{};
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.use(.{ .state = null, .run = Fill.run });
+    try r.use(tc.middleware());
+    try r.get("/", Fill.h);
+    var buf: [1024]u8 = undefined;
+    const got = runWire(&r, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 500"));
+    try testing.expect(!Fill.ran);
+}
+
+test "mutation 2026-12-15: an outer middleware sees no context after the chain; an outer TraceContext's is back after an inner one" {
+    const Probe = struct {
+        var after_null: bool = false;
+        var seen: ?[16]u8 = null;
+        fn outerNull(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+            try next.run(ctx);
+            after_null = fromCtx(ctx) == null;
+        }
+        fn between(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+            try next.run(ctx);
+            seen = if (fromCtx(ctx)) |q| q.context.trace_id else null;
+        }
+        fn h(ctx: *router.Ctx) anyerror!void {
+            var a: [128]u8 = undefined;
+            const q = fromCtx(ctx).?;
+            try ctx.res.writeAll(try renderRequest(&a, q.context.trace_id, q.state));
+        }
+    };
+    var tc = TraceContext{};
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.use(.{ .state = null, .run = Probe.outerNull });
+    try r.use(tc.middleware());
+    try r.get("/", Probe.h);
+    var buf: [1024]u8 = undefined;
+    var got = runWire(&r, "GET / HTTP/1.1\r\nHost: t\r\ntraceparent: " ++ sample ++ "\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings(sample_trace ++ "/-", bodyOf(got));
+    try testing.expect(Probe.after_null);
+
+    // outer TraceContext (traceparent) / middleware reading after its chain / inner TraceContext (x-tp)
+    var outer = TraceContext{};
+    var inner = TraceContext{ .options = .{ .traceparent_header = "x-tp", .tracestate_header = "x-ts" } };
+    var r2 = router.Router.init(testing.allocator);
+    defer r2.deinit();
+    try r2.use(outer.middleware());
+    try r2.use(.{ .state = null, .run = Probe.between });
+    try r2.use(inner.middleware());
+    try r2.get("/", Probe.h);
+    got = runWire(&r2, "GET / HTTP/1.1\r\nHost: t\r\ntraceparent: " ++ sample ++ "\r\nx-tp: 00-" ++ inner_trace ++
+        "-1111111111111111-01\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings(inner_trace ++ "/-", bodyOf(got)); // the handler sees the innermost context
+    const want: [16]u8 = (try TraceParent.parse(sample)).trace_id;
+    try testing.expectEqual(@as(?[16]u8, want), Probe.seen); // after the inner chain the outer context is back
+}

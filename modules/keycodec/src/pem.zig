@@ -549,3 +549,92 @@ test "headers: DEK-Info goes second (after Proc-Type) wherever it stands; a repe
     const lt = try encodeWithHeaders(&buf, "K", &.{.{ .name = "A", .value = &long }}, &der);
     try t.expectEqualStrings(&long, (try find(lt, "K")).?.header("A").?);
 }
+
+// mutation 2026-12-15 (isKeyDer delta): a key's DER hides a BEGIN line inside
+// it, any other text does not. The text is `<tag> <length> <version> <OCTET
+// STRING holding a PEM block>`; the guard looks at the header and the length
+// only, so the filler need not be a real key.
+const Form = enum { short, l81, l82, l84, l80, l85 };
+
+fn guardText(buf: []u8, tag: u8, form: Form, version: []const u8, body_n: usize, skew: i32) ![]const u8 {
+    var pem_buf: [512]u8 = undefined;
+    var pw: std.Io.Writer = .fixed(&pem_buf);
+    try pw.writeAll("-----BEGIN PRIVATE KEY-----\n");
+    try pw.splatByteAll('A', body_n);
+    try pw.writeAll("\n-----END PRIVATE KEY-----\n");
+    const pem = pw.buffered();
+    // content = version, OCTET STRING (DER length minimal), the PEM block
+    var content_buf: [600]u8 = undefined;
+    var cw: std.Io.Writer = .fixed(&content_buf);
+    try cw.writeAll(version);
+    try cw.writeByte(0x04);
+    if (pem.len < 0x80) {
+        try cw.writeByte(@intCast(pem.len));
+    } else if (pem.len < 0x100) {
+        try cw.writeAll(&.{ 0x81, @intCast(pem.len) });
+    } else {
+        try cw.writeAll(&.{ 0x82, @intCast(pem.len >> 8), @intCast(pem.len & 0xff) });
+    }
+    try cw.writeAll(pem);
+    const content = cw.buffered();
+    const declared: usize = @intCast(@as(i32, @intCast(content.len)) + skew);
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeByte(tag);
+    switch (form) {
+        .short => try w.writeByte(@intCast(declared)),
+        .l81 => try w.writeAll(&.{ 0x81, @intCast(declared) }),
+        .l82 => try w.writeAll(&.{ 0x82, @intCast(declared >> 8), @intCast(declared & 0xff) }),
+        .l84 => try w.writeAll(&.{ 0x84, 0, 0, @intCast(declared >> 8), @intCast(declared & 0xff) }),
+        .l80 => try w.writeByte(0x80),
+        .l85 => try w.writeAll(&.{ 0x85, 0, 0, 0, @intCast(declared >> 8), @intCast(declared & 0xff) }),
+    }
+    try w.writeAll(content);
+    return w.buffered();
+}
+
+test "iterator: a header that is a private key's DER hides an embedded BEGIN line; any other header does not" {
+    var buf: [1024]u8 = undefined;
+    const v0 = "\x02\x01\x00";
+    // Key headers, every length form (X.690 8.1.3): the walk stands at the end.
+    const hidden = [_]struct { form: Form, n: usize }{
+        .{ .form = .short, .n = 20 }, // content 3 + 2 + 75 = 80 < 128
+        .{ .form = .l81, .n = 100 }, // content 3 + 3 + 155 = 161, in 128..255
+        .{ .form = .l82, .n = 300 }, // content 3 + 4 + 355 = 362 >= 256
+        .{ .form = .l84, .n = 20 }, // four length octets, as the guard allows up to four
+    };
+    for (hidden) |h| {
+        const text = try guardText(&buf, 0x30, h.form, v0, h.n, 0);
+        var it: Iterator = .init(text);
+        try t.expectEqual(text.len, it.pos);
+        try t.expectEqual(@as(?Block, null), try it.next());
+    }
+    // Not a key header: the same bytes are text with a block in it.
+    // content 128 exactly after `30 80`: the indefinite form is no length 128.
+    var c80: usize = 0;
+    for (0..200) |n| {
+        const probe = try guardText(&buf, 0x30, .l80, v0, n, 0);
+        if (probe.len - 2 == 0x80) {
+            c80 = n;
+            break;
+        }
+    }
+    try t.expect(c80 != 0);
+    const shown = [_]struct { tag: u8 = 0x30, form: Form, ver: []const u8 = v0, n: usize = 20, skew: i32 = 0 }{
+        .{ .form = .short, .tag = 0x31 }, // a SET
+        .{ .form = .l80, .n = c80 }, // indefinite length
+        .{ .form = .l85 }, // five length octets
+        .{ .form = .short, .ver = "\x02\x02\x00\x00" }, // a two-octet INTEGER
+        .{ .form = .short, .ver = "\x30\x01\x00" }, // no INTEGER first
+        .{ .form = .short, .skew = 1 }, // declared one more than there is
+        .{ .form = .short, .skew = -1 }, // declared one less
+        .{ .form = .l82, .n = 300, .skew = 1 },
+        .{ .form = .l82, .n = 300, .skew = -1 },
+    };
+    for (shown) |c| {
+        const text = try guardText(&buf, c.tag, c.form, c.ver, c.n, c.skew);
+        var it: Iterator = .init(text);
+        try t.expectEqual(@as(usize, 0), it.pos);
+        const b = (try it.next()) orelse return error.TestUnexpectedResult;
+        try t.expectEqualStrings("PRIVATE KEY", b.label);
+    }
+}

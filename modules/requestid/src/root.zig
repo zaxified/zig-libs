@@ -1116,3 +1116,84 @@ test "fromCtx: null without the middleware, the adopted or generated ID inside i
     got = runWire(&r2, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", &buf);
     try testing.expectEqualStrings(headerValue(got, "X-Request-Id").?, bodyOf(got));
 }
+
+// mutation 2026-12-15 (fromCtx delta): the typed slot is restored on the way
+// out, a full slot table is an error, not a silently lost fromCtx.
+
+test "mutation 2026-12-15: all typed slots taken is a 500, the handler does not run" {
+    const A = struct { n: u8 };
+    const B = struct { n: u8 };
+    const C = struct { n: u8 };
+    const D = struct { n: u8 };
+    const Fill = struct {
+        var a: A = .{ .n = 1 };
+        var b: B = .{ .n = 2 };
+        var c: C = .{ .n = 3 };
+        var d: D = .{ .n = 4 };
+        var ran: bool = false;
+        fn run(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+            _ = try ctx.setTyped(A, &a);
+            _ = try ctx.setTyped(B, &b);
+            _ = try ctx.setTyped(C, &c);
+            _ = try ctx.setTyped(D, &d);
+            return next.run(ctx);
+        }
+        fn h(_: *router.Ctx) anyerror!void {
+            ran = true;
+        }
+    };
+    var ri = RequestId{};
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.use(.{ .state = null, .run = Fill.run });
+    try r.use(ri.middleware());
+    try r.get("/", Fill.h);
+    var buf: [1024]u8 = undefined;
+    const got = runWire(&r, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expect(std.mem.startsWith(u8, got, "HTTP/1.1 500"));
+    try testing.expect(!Fill.ran);
+}
+
+test "mutation 2026-12-15: an outer middleware sees no ID after the chain; an outer RequestId's ID is back after an inner one" {
+    const Probe = struct {
+        var after_null: bool = false;
+        var seen: [max_adopt_len]u8 = undefined;
+        var seen_len: usize = 0;
+        fn outerNull(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+            try next.run(ctx);
+            after_null = fromCtx(ctx) == null;
+        }
+        fn between(_: ?*anyopaque, ctx: *router.Ctx, next: router.Next) anyerror!void {
+            try next.run(ctx);
+            const id = fromCtx(ctx) orelse return;
+            @memcpy(seen[0..id.len], id);
+            seen_len = id.len;
+        }
+        fn h(ctx: *router.Ctx) anyerror!void {
+            try ctx.res.writeAll(fromCtx(ctx) orelse "<none>");
+        }
+    };
+    var ri = RequestId{};
+    var r = router.Router.init(testing.allocator);
+    defer r.deinit();
+    try r.use(.{ .state = null, .run = Probe.outerNull });
+    try r.use(ri.middleware());
+    try r.get("/", Probe.h);
+    var buf: [1024]u8 = undefined;
+    var got = runWire(&r, "GET / HTTP/1.1\r\nHost: t\r\nX-Request-Id: x1\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings("x1", bodyOf(got));
+    try testing.expect(Probe.after_null);
+
+    // outer RequestId (X-A-Id) / middleware reading after its chain / inner RequestId (X-B-Id)
+    var outer = RequestId{ .options = .{ .header_name = "X-A-Id" } };
+    var inner = RequestId{ .options = .{ .header_name = "X-B-Id" } };
+    var r2 = router.Router.init(testing.allocator);
+    defer r2.deinit();
+    try r2.use(outer.middleware());
+    try r2.use(.{ .state = null, .run = Probe.between });
+    try r2.use(inner.middleware());
+    try r2.get("/", Probe.h);
+    got = runWire(&r2, "GET / HTTP/1.1\r\nHost: t\r\nX-A-Id: a-1\r\nX-B-Id: b-2\r\nConnection: close\r\n\r\n", &buf);
+    try testing.expectEqualStrings("b-2", bodyOf(got)); // the handler sees the innermost ID
+    try testing.expectEqualStrings("a-1", Probe.seen[0..Probe.seen_len]); // after the inner chain the outer ID is back
+}

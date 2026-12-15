@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — OpenTelemetry Go v1.46.0 `propagation.TraceContext`, the propagator the reference spec is measured against here (the `**Performance:**` reference), breaks three W3C rules on the oracle's own request headers (`tools/go_oracle`, re-taken 2026-10-24 by `tools/interop.zig --check`): it drops the whole trace on unknown trace-flags bits (`…-ff`, `…-09`; W3C: accept and zero them on the way out), reads only the first of two `tracestate` fields (W3C: combine them, RFC 9110 §5.3 — a second vendor's state is lost) and drops the whole `tracestate` list on one duplicated key (the W3C suite's `test_tracestate_duplicated_keys` requires it kept); this module does all three as specified (test "otel oracle: the middleware continues, restarts and carries state as OpenTelemetry Go does", divergences shape02 shape04 sub53f sub54f state_split state27) (measured 2026-10-24)
 
-**Audit:** review 2026-11-11 · mutation 2026-11-17 (446/470, 24 eq) · src 6d663733275f5901
+**Audit:** review 2026-11-11 · mutation 2026-12-15 (461/485, 24 eq) · src 1dfeaf8f34eb2e11
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, TRACECONTEXT_FUZZ) · ct n/a — trace id headers (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: no data-reachable panic; monotonic seed clock wraps)
 
@@ -177,6 +177,7 @@ Run: `scripts/modtest tracecontext` (the interop program is `zig build interop-t
   the three checked `@panic`s of `middleware()`.
 - **ctgrind:** n/a, trace ids are not secret.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Delta mutation 2026-12-15** (`fromCtx`, the `Held` slot, the frame copy of the outgoing `tracestate`, `setTyped` and its restore, the echo of the frame copy in `middlewareRun`; the doc-comment commits 85f8063e7 and ab01f1edb changed no code): 15 mutants, 15 killed, 0 open. Three survivors needed new tests (two test blocks): a full typed-slot table is a 500 and the handler does not run; an outer middleware reads no context after the chain; an outer `TraceContext`'s context is back after an inner one returns.
 
 ## Performance
 
