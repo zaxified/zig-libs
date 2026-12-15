@@ -2183,3 +2183,284 @@ test "a finished CSNP series starts the next cycle from the bottom of the ID spa
         break;
     }
 }
+
+// ── whole-module mutation audit 2026-12 ─────────────────────────────────────
+
+/// The number of LSP-Entries in a CSNP or PSNP, over every #9 TLV.
+fn entryCountOf(tlv_bytes: []const u8) !usize {
+    var tit = isis.tlv.TlvIterator.init(tlv_bytes);
+    var n: usize = 0;
+    while (try tit.next()) |t| {
+        if (t.code != isis.tlvs.code.lsp_entries) continue;
+        var it = isis.tlvs.LspEntryIterator.init(t.value);
+        while (try it.next()) |_| n += 1;
+    }
+    return n;
+}
+
+fn firstCsnpStart(effects: []const Effect, iface: u8) !?LspId {
+    for (effects) |e| {
+        if (e.kind != .csnp or e.iface != iface) continue;
+        return (try isis.Csnp.decode(e.bytes)).start_lsp_id;
+    }
+    return null;
+}
+
+test "setDis: a repeated election changes nothing; a new election fires a CSNP at once from the bottom" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 3, .capacity = 16 });
+    defer db.deinit();
+    var bc = InterfaceSet.empty;
+    bc.set(1);
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 0, .complete_snp_interval = 10, .lsp_entries_per_pdu = 1, .broadcast_interfaces = bc });
+    defer sched.deinit();
+    var buf: [128]u8 = undefined;
+    for (0..3) |n| {
+        _ = try db.insert(buildLsp(&buf, sys_other, @intCast(n), 1, 900), 2, 0);
+        db.clearSrm(idOf(sys_other, @intCast(n)), 0);
+        db.clearSrm(idOf(sys_other, @intCast(n)), 1);
+    }
+    const up = oneUp(1);
+    var out: [8]Effect = undefined;
+    var scratch: [2048]u8 = undefined;
+
+    // One entry per CSNP, room for two effects: the series of three stops after two.
+    sched.setDis(1, true);
+    const r0 = sched.poll(0, up, &db, out[0..2], &scratch);
+    try testing.expectEqual(@as(usize, 2), countKind(r0.effects, .csnp));
+    try testing.expect(r0.truncated);
+    try testing.expectEqual(snp.min_lsp_id, (try firstCsnpStart(r0.effects, 1)).?);
+
+    // The same election again is not a new DIS: the series goes on after the
+    // second entry, it does not restart.
+    sched.setDis(1, true);
+    const r1 = sched.poll(1, up, &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 1), countKind(r1.effects, .csnp));
+    try testing.expectEqual(snp.successor(idOf(sys_other, 1)), (try firstCsnpStart(r1.effects, 1)).?);
+    try testing.expect(!r1.truncated);
+
+    // Resign and win again before the cadence (next at 11): the new DIS sends at once.
+    sched.setDis(1, false);
+    sched.setDis(1, true);
+    const r2 = sched.poll(3, up, &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 3), countKind(r2.effects, .csnp));
+    try testing.expectEqual(snp.min_lsp_id, (try firstCsnpStart(r2.effects, 1)).?);
+
+    // A series parked half way is dropped by a new election.
+    const r3 = sched.poll(13, up, &db, out[0..2], &scratch);
+    try testing.expect(r3.truncated);
+    sched.setDis(1, false);
+    sched.setDis(1, true);
+    const r4 = sched.poll(14, up, &db, &out, &scratch);
+    try testing.expectEqual(snp.min_lsp_id, (try firstCsnpStart(r4.effects, 1)).?);
+}
+
+test "a DIS bit set on a point-to-point circuit changes nothing there: its PSNP still goes out" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 8 });
+    defer db.deinit();
+    var sched = Scheduler.init(testing.allocator, testCfg());
+    defer sched.deinit();
+    var buf: [128]u8 = undefined;
+    _ = try db.insert(buildLsp(&buf, sys_other, 0, 1, 900), 0, 0); // SSN on circuit 0
+    sched.setDis(0, true);
+    var out: [8]Effect = undefined;
+    var scratch: [1024]u8 = undefined;
+    const r = sched.poll(0, oneUp(0), &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 1), countKind(r.effects, .psnp));
+}
+
+test "snp_pdu_len leaves room for the Authentication TLV of the key; lsp_entries_per_pdu is cut to one TLV" {
+    const md5: isis.auth.Key = .{ .algorithm = .hmac_md5, .id = 1, .secret = "k" };
+    const keys = [_]isis.auth.Key{md5};
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 128 });
+    defer db.deinit();
+    var lbuf: [128]u8 = undefined;
+    for (0..100) |n| {
+        const id = idNth(sys_other, @intCast(n));
+        _ = try db.insert(buildLspId(&lbuf, id, 1, 900), 0, 0);
+        db.clearSrm(id, 0);
+        db.clearSsn(id, 0);
+    }
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 0, .snp_pdu_len = 1492, .auth_keys = &keys });
+    defer sched.deinit();
+    var out: [8]Effect = undefined;
+    var scratch: [8192]u8 = undefined;
+    const r = sched.poll(0, oneUp(0), &db, &out, &scratch);
+    // 1492 - 33 (header) - 19 (HMAC-MD5 TLV #10) = 1440 = 5 x 242 + 230: 75 entries
+    // in five full TLVs and 14 in the sixth (2 + 224); a 90th would not fit.
+    try testing.expectEqual(@as(usize, 2), countKind(r.effects, .csnp));
+    const c0 = firstOf(r.effects, .csnp).?;
+    try testing.expect(c0.bytes.len <= 1492);
+    try testing.expectEqual(@as(usize, 89), try entryCountOf((try isis.Csnp.decode(c0.bytes)).tlv_bytes));
+
+    // `lsp_entries_per_pdu` above 15 is clamped to one TLV (bypassing `init`'s assert, as ReleaseFast does).
+    var db2 = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 64 });
+    defer db2.deinit();
+    for (0..20) |n| _ = try db2.insert(buildLsp(&lbuf, sys_other, @intCast(n), 1, 1000), arrival, 0);
+    var s2: Scheduler = .{ .alloc = testing.allocator, .cfg = .{ .local_system_id = sys_local, .partial_snp_interval = 0, .lsp_entries_per_pdu = 40 } };
+    defer s2.deinit();
+    const r2 = s2.poll(0, oneUp(arrival), &db2, &out, &scratch);
+    const p0 = firstOf(r2.effects, .psnp).?;
+    try testing.expectEqual(@as(usize, 15), try entryCountOf((try isis.Psnp.decode(p0.bytes)).tlv_bytes));
+}
+
+fn firstOf(effects: []const Effect, kind: PduKind) ?Effect {
+    for (effects) |e| if (e.kind == kind) return e;
+    return null;
+}
+
+test "a circuit that comes back after Down restarts its PSNP timer and its inter-LSP gap" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 8 });
+    defer db.deinit();
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 10, .lsp_transmit_gap = 5, .min_lsp_transmission_interval = 100, .complete_snp_interval = 1000 });
+    defer sched.deinit();
+    var buf: [128]u8 = undefined;
+    _ = try db.insert(buildLsp(&buf, sys_other, 0, 1, 900), 0, 0); // acknowledged on circuit 0 (SSN)
+    _ = try db.insert(buildLsp(&buf, sys_other, 1, 1, 900), 1, 0); // flooded on circuit 0 (SRM)
+    var out: [8]Effect = undefined;
+    var scratch: [1024]u8 = undefined;
+    const r0 = sched.poll(0, oneUp(0), &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 1), countKind(r0.effects, .lsp)); // the gap starts: next at 5
+    try testing.expectEqual(@as(usize, 0), countKind(r0.effects, .psnp)); // the PSNP timer starts: due at 10
+
+    _ = sched.poll(1, InterfaceSet.empty, &db, &out, &scratch); // Down
+    // Up again at once: a new adjacency has not been waiting for our gap or PSNP timer.
+    const r1 = sched.poll(1, oneUp(0), &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 1), countKind(r1.effects, .lsp));
+    // The PSNP timer restarted at 1: due at 11, not at the old 10.
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(10, oneUp(0), &db, &out, &scratch).effects, .psnp));
+    try testing.expectEqual(@as(usize, 1), countKind(sched.poll(11, oneUp(0), &db, &out, &scratch).effects, .psnp));
+}
+
+test "inter-LSP gap: while the circuit is held back the wakeup names when it may send again" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 8 });
+    defer db.deinit();
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 0, .min_lsp_transmission_interval = 100, .complete_snp_interval = 1000, .lsp_transmit_gap = 2 });
+    defer sched.deinit();
+    var buf: [128]u8 = undefined;
+    for (0..3) |n| _ = try db.insert(buildLsp(&buf, sys_other, @intCast(n), 1, 900), null, 0);
+    var out: [16]Effect = undefined;
+    var scratch: [1024]u8 = undefined;
+    _ = sched.poll(0, oneUp(0), &db, &out, &scratch);
+    const r1 = sched.poll(1, oneUp(0), &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 0), countKind(r1.effects, .lsp));
+    try testing.expectEqual(@as(?Time, 2), r1.next_wakeup);
+}
+
+test "broadcast circuit: every pending LSP goes out in one poll and SRM is cleared even when the out slice fills" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 3, .capacity = 8 });
+    defer db.deinit();
+    var bc = InterfaceSet.empty;
+    bc.set(1);
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 0, .complete_snp_interval = 1000, .broadcast_interfaces = bc });
+    defer sched.deinit();
+    var buf: [128]u8 = undefined;
+    for (0..3) |n| _ = try db.insert(buildLsp(&buf, sys_other, @intCast(n), 1, 900), 2, 0);
+    var out: [8]Effect = undefined;
+    var scratch: [1024]u8 = undefined;
+    const r = sched.poll(0, oneUp(1), &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 3), countKind(r.effects, .lsp));
+    try testing.expect(!db.interfacesWithSrm().isSet(1));
+
+    // Room for two: the two that went out are cleared, the third goes next poll, and none twice.
+    var db2 = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 3, .capacity = 8 });
+    defer db2.deinit();
+    for (0..3) |n| _ = try db2.insert(buildLsp(&buf, sys_other, @intCast(n), 1, 900), 2, 0);
+    var s2 = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 0, .complete_snp_interval = 1000, .broadcast_interfaces = bc });
+    defer s2.deinit();
+    const r1 = s2.poll(0, oneUp(1), &db2, out[0..2], &scratch);
+    try testing.expectEqual(@as(usize, 2), countKind(r1.effects, .lsp));
+    try testing.expect(r1.truncated);
+    const r2 = s2.poll(1, oneUp(1), &db2, &out, &scratch);
+    try testing.expectEqual(@as(usize, 1), countKind(r2.effects, .lsp));
+    try testing.expect(!db2.interfacesWithSrm().isSet(1));
+}
+
+test "partialSNPInterval: the timer starts at the first flag, restarts after each PSNP and after the flags vanish" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 16 });
+    defer db.deinit();
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 5, .complete_snp_interval = 1000 });
+    defer sched.deinit();
+    var buf: [128]u8 = undefined;
+    var out: [8]Effect = undefined;
+    var scratch: [1024]u8 = undefined;
+    const up = oneUp(0);
+
+    _ = try db.insert(buildLsp(&buf, sys_other, 0, 1, 900), 0, 0);
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(0, up, &db, &out, &scratch).effects, .psnp)); // due at 5
+    try testing.expectEqual(@as(usize, 1), countKind(sched.poll(5, up, &db, &out, &scratch).effects, .psnp));
+    // A new flag at 6 waits its own five units: due at 11, not at the old 5.
+    _ = try db.insert(buildLsp(&buf, sys_other, 1, 1, 900), 0, 6);
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(6, up, &db, &out, &scratch).effects, .psnp));
+    try testing.expectEqual(@as(usize, 1), countKind(sched.poll(11, up, &db, &out, &scratch).effects, .psnp));
+
+    // A flag cleared by someone else before its PSNP: the timer is dropped.
+    _ = try db.insert(buildLsp(&buf, sys_other, 2, 1, 900), 0, 12);
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(12, up, &db, &out, &scratch).effects, .psnp)); // due at 17
+    db.clearSsn(idOf(sys_other, 2), 0);
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(13, up, &db, &out, &scratch).effects, .psnp));
+    _ = try db.insert(buildLsp(&buf, sys_other, 3, 1, 900), 0, 14);
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(14, up, &db, &out, &scratch).effects, .psnp)); // due at 19
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(17, up, &db, &out, &scratch).effects, .psnp));
+    try testing.expectEqual(@as(usize, 1), countKind(sched.poll(19, up, &db, &out, &scratch).effects, .psnp));
+}
+
+test "a PSNP drain cut by the summary buffer continues at once, not after another partialSNPInterval" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 1024 });
+    defer db.deinit();
+    var lbuf: [128]u8 = undefined;
+    for (0..max_summary_entries + 44) |n| _ = try db.insert(buildLspId(&lbuf, idNth(sys_other, @intCast(n)), 1, 1000), arrival, 0);
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 5, .complete_snp_interval = 1000 });
+    defer sched.deinit();
+    var out: [64]Effect = undefined;
+    var scratch: [65536]u8 = undefined;
+    const up = oneUp(arrival);
+    _ = sched.poll(0, up, &db, &out, &scratch);
+    // 256 entries at 15 per PDU: 18 PSNPs, and the caller is told to come back now.
+    const r1 = sched.poll(5, up, &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 18), countKind(r1.effects, .psnp));
+    try testing.expect(r1.truncated);
+    // The remaining 44 entries: three PDUs, at the same instant.
+    const r2 = sched.poll(5, up, &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 3), countKind(r2.effects, .psnp));
+}
+
+test "a CSNP that fills the out slice ends the pass: a later circuit's PSNP timer has not started" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 8 });
+    defer db.deinit();
+    var sched = Scheduler.init(testing.allocator, .{ .local_system_id = sys_local, .partial_snp_interval = 5, .complete_snp_interval = 1000, .lsp_entries_per_pdu = 1 });
+    defer sched.deinit();
+    var buf: [128]u8 = undefined;
+    for (0..2) |n| {
+        _ = try db.insert(buildLsp(&buf, sys_other, @intCast(n), 1, 900), 1, 0); // SSN on circuit 1 only
+        db.clearSrm(idOf(sys_other, @intCast(n)), 0);
+    }
+    var up = InterfaceSet.empty;
+    up.set(0);
+    up.set(1);
+    var out: [1]Effect = undefined;
+    var scratch: [2048]u8 = undefined;
+    // Circuit 0's CSNP needs two PDUs, there is room for one: the pass ends there.
+    const r0 = sched.poll(0, up, &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 1), countKind(r0.effects, .csnp));
+    try testing.expect(r0.truncated);
+    // The second PDU completes the series; circuit 1's timer starts only now (due at 6).
+    const r1 = sched.poll(1, up, &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 1), countKind(r1.effects, .csnp));
+    try testing.expectEqual(@as(usize, 0), countKind(sched.poll(5, up, &db, &out, &scratch).effects, .psnp));
+    try testing.expectEqual(@as(usize, 1), countKind(sched.poll(6, up, &db, &out, &scratch).effects, .psnp));
+}
+
+test "every SNP effect names the circuit it is for" {
+    var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 3, .capacity = 8 });
+    defer db.deinit();
+    var sched = Scheduler.init(testing.allocator, testCfg());
+    defer sched.deinit();
+    var buf: [128]u8 = undefined;
+    _ = try db.insert(buildLsp(&buf, sys_other, 0, 1, 900), 2, 0); // SSN on circuit 2
+    var out: [8]Effect = undefined;
+    var scratch: [1024]u8 = undefined;
+    const r = sched.poll(0, oneUp(2), &db, &out, &scratch);
+    try testing.expectEqual(@as(usize, 1), countKind(r.effects, .psnp));
+    try testing.expectEqual(@as(usize, 1), countKind(r.effects, .csnp));
+    for (r.effects) |e| try testing.expectEqual(@as(u8, 2), e.iface);
+}

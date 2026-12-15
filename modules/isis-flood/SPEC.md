@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd flooding (10.7) and holo-isis flooding (v0.9.0), ISO 10589 §7.3.15/.16 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-11-19 (148/163, 15 eq) · src bb2ca33694622bae
+**Audit:** review 2026-09-03 · mutation 2026-12-15 (190/214, 24 eq) · src 90b65f47a9c58f85
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — LSP flooding (keyword review, 2026-10-07)
 
@@ -321,16 +321,27 @@ cadence) have no wire representation, so no external oracle can grade them (see
   acknowledge it back through the `isis` wire codec — the second side is built,
   not assumed — and A's retransmit stops once B's ack lands.
 - **Authentication** (`src/auth_test.zig`): see §8.
-- **Mutation:** the whole-module run covered every non-test line of `src/snp.zig` and `src/scheduler.zig`
-  (LSP-ID successor and midpoint arithmetic, SNP sorting and PDU building with its error mapping, the SRM
-  drain and pacing, the burst cap, the Down-edge reset, PSNP chunking and the SSN drain, CSNP windows,
-  chunk tiling and the series cursor, the wakeup and truncation bookkeeping), and a delta run covered the
-  SNP signing code. The equivalent mutants are redundant updates (a `wake` update on a path that also sets
-  `truncated`, the Down-edge resets that duplicate each other, a sort tie that cannot occur in one
-  database, a signing failure that cannot happen for a placeholder just built for the same key). Not
-  mutated: the `Config` defaults and `snp` limits (comptime constants), the `emitPsnp`
-  `db.get(...) orelse continue` (unreachable under the `isis-lsdb` invariants, see the comment there),
-  `root.zig` (module metadata) and the golden tests.
+- **Mutation (whole-module run 2026-12-15, replaces the 2026-11-17 whole run and the 2026-11-19 delta):** 214 mutants over
+  every non-test line of `src/snp.zig` and `src/scheduler.zig` (LSP-ID successor and midpoint arithmetic, SNP sorting
+  and PDU building with its error mapping, `entriesFitting`, the SRM drain and pacing, the inter-LSP gap, the
+  broadcast send path and `setDis`, the burst cap, the Down-edge reset, PSNP chunking and the SSN drain with its
+  timer, CSNP windows, chunk tiling and the series cursor, the wakeup and truncation bookkeeping, SNP signing),
+  baseline first. Round 1 killed 163 and left 51; 11 tests were added (10 in `scheduler.zig`, 1 in `snp.zig`) from
+  the ISO 10589 PDU layouts by hand (`entriesFitting` at every edge of a TLV: CSNP header 33, PSNP header 17, a
+  full #9 TLV 242 octets; 89 entries per 1492-octet CSNP with an HMAC-MD5 key) and the documented contracts of the
+  fields (a repeated `setDis` does not restart the series, a new election fires a CSNP at once from the bottom, the
+  DIS bit does nothing on a point-to-point circuit, `lsp_entries_per_pdu` clamped to one TLV, a Down circuit
+  restarting its PSNP timer and inter-LSP gap, every pending broadcast LSP going out in one poll with SRM cleared
+  even when `out` fills, the `partialSNPInterval` timer after a send and after the flags vanish, a PSNP drain cut by
+  the summary buffer continuing at once, a CSNP that fills `out` ending the pass, the circuit named on every SNP
+  effect). Round 2 killed 27; 24 do not die: 22 EQUIVALENT (redundant updates: a `wake` update beside
+  `truncated = true`, the two Down-edge CSNP resets that duplicate each other, `victims` clears that every later
+  reader repeats; a sort tie between equal LSP-IDs that one database cannot hold; `ValueTooLong` that
+  `addEntriesPacked` cannot raise; the `entriesFitting` guard and floor that overlap; a signing failure that cannot
+  happen for a placeholder just built for the same key; a slice aliasing the same bytes; a cost-only `m == 0`
+  shortcut; an `out_of_room` that always comes with `more`) and 2 UNOBSERVABLE (the `emitPsnp` `db.get(...) orelse`
+  arms: they need an `Lsdb` that yields an id it cannot resolve). Not mutated: the `Config` defaults and `snp`
+  limits (comptime constants), the debug assertions, `root.zig` (module metadata) and the golden tests.
 - **Fuzz, ct:** none (no fuzz obligation under check-fuzz; constant-time n/a for LSP flooding).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
