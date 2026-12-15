@@ -285,3 +285,80 @@ test "addrv2: conversion to and from the legacy addr entry" {
     const tor: [32]u8 = @splat(1);
     try testing.expect((Entry{ .time = 0, .services = 0, .network = .torv3, .addr = &tor, .port = 0 }).toTimedNetAddr() == null);
 }
+
+// Mutation run 2026-12-15 (btcp2p whole module): the caps and the remaining-bytes
+// bound of addrv2 were only tested far from their edges. Expected values come from
+// BIP155 (at most 1000 entries per message, an address of at most 512 octets, ids
+// 1..6 with fixed lengths) and from the 9-octet minimum of an entry.
+fn ipv4Entries(a: Allocator, n: usize) ![]u8 {
+    var w: Writer = .{};
+    errdefer w.deinit(a);
+    try w.putCompactSize(a, n);
+    for (0..n) |_| try w.putBytes(a, &.{ 0, 0, 0, 0, 0, 1, 4, 1, 2, 3, 4, 0, 80 });
+    return w.toOwned(a);
+}
+
+test "addrv2: exactly 1000 entries decode, 1001 are refused with every byte present" {
+    const a = testing.allocator;
+    const ok = try ipv4Entries(a, 1000);
+    defer a.free(ok);
+    var d = try decodeAddrV2(a, ok);
+    defer d.deinit(a);
+    try testing.expectEqual(@as(usize, 1000), d.entries.len);
+    const over = try ipv4Entries(a, 1001);
+    defer a.free(over);
+    try testing.expectError(error.TooManyItems, decodeAddrV2(a, over));
+}
+
+test "addrv2: serializing 1000 entries works, 1001 are refused" {
+    const a = testing.allocator;
+    const addr4 = [4]u8{ 1, 2, 3, 4 };
+    const one: Entry = .{ .time = 0, .services = 0, .network = .ipv4, .addr = &addr4, .port = 80 };
+    const list = try a.alloc(Entry, 1001);
+    defer a.free(list);
+    @memset(list, one);
+    const bytes = try serializeAddrV2(a, .{ .entries = list[0..1000] });
+    defer a.free(bytes);
+    try testing.expectEqual(@as(usize, 3 + 1000 * 13), bytes.len);
+    try testing.expectError(error.TooManyItems, serializeAddrV2(a, .{ .entries = list }));
+}
+
+test "addrv2: a count one over what the bytes hold (9-octet minimum entry) is TooManyItems" {
+    const a = testing.allocator;
+    // 2 entries need 18 octets, 17 follow (17 / 9 = 1).
+    const wire = [_]u8{2} ++ @as([17]u8, @splat(0));
+    try testing.expectError(error.TooManyItems, decodeAddrV2(a, &wire));
+}
+
+test "addrv2: encoding refuses a 513-octet address, accepts 512, and refuses an IPv4 of 5 octets" {
+    const a = testing.allocator;
+    const unknown: NetworkId = @fromBackingInt(9);
+    const big: [513]u8 = @splat(7);
+    var bad = [_]Entry{.{ .time = 0, .services = 0, .network = unknown, .addr = &big, .port = 1 }};
+    try testing.expectError(error.AddrTooLong, serializeAddrV2(a, .{ .entries = &bad }));
+    var edge = [_]Entry{.{ .time = 0, .services = 0, .network = unknown, .addr = big[0..512], .port = 1 }};
+    const bytes = try serializeAddrV2(a, .{ .entries = &edge });
+    defer a.free(bytes);
+    try testing.expectEqual(@as(usize, 1 + 4 + 1 + 1 + 1 + 2 + 512 + 2), bytes.len);
+    var five = [_]Entry{.{ .time = 0, .services = 0, .network = .ipv4, .addr = &.{ 1, 2, 3, 4, 5 }, .port = 1 }};
+    try testing.expectError(error.BadAddrLength, serializeAddrV2(a, .{ .entries = &five }));
+}
+
+test "addrv2: usable() follows Core's reachability prefixes exactly" {
+    const rest10: [10]u8 = @splat(0);
+    const rest12: [12]u8 = @splat(0);
+    const onioncat = [_]u8{ 0xfd, 0x87, 0xd8, 0x7e, 0xeb, 0x43 } ++ rest10;
+    const internal = [_]u8{ 0xfd, 0x6b, 0x88, 0xc0, 0x87, 0x24 } ++ rest10;
+    // Teredo is 2001:0000::/32: both octets after 2001 must be zero.
+    const not_teredo_a = [_]u8{ 0x20, 0x01, 0x00, 0xb8 } ++ rest12;
+    const not_teredo_b = [_]u8{ 0x20, 0x01, 0x0d, 0x00 } ++ rest12;
+    const entry = struct {
+        fn of(addr: []const u8) Entry {
+            return .{ .time = 0, .services = 0, .network = .ipv6, .addr = addr, .port = 1 };
+        }
+    }.of;
+    try testing.expect(!entry(&onioncat).usable());
+    try testing.expect(!entry(&internal).usable());
+    try testing.expect(entry(&not_teredo_a).usable());
+    try testing.expect(entry(&not_teredo_b).usable());
+}

@@ -223,3 +223,10 @@ fn fuzzRelay(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
         RelayMark.mark(.empty);
     } else |_| {}
 }
+
+// Mutation run 2026-12-15: serialization of announce = false was never checked.
+test "sendcmpct: announce = false serializes as octet 0" {
+    const bytes = try serializeSendCmpct(testing.allocator, .{ .announce = false, .version = 1 });
+    defer testing.allocator.free(bytes);
+    try testing.expectEqualSlices(u8, &.{ 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0 }, bytes);
+}

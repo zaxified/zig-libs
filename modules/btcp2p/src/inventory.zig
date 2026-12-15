@@ -715,3 +715,42 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+// Mutation run 2026-12-15 (btcp2p whole module): the remaining-bytes bounds sat
+// one octet off and nothing noticed, because a wrong divisor only changes which
+// error a count that is one too large reports (TooManyItems at once, or Truncated
+// after reading the entries that do fit). Every expected value below is arithmetic
+// from the wire sizes: an inv_vect is 36 octets, a locator hash 32, a headers entry
+// 80 + at least one CompactSize octet.
+test "bounds are exact: one entry more than the remaining bytes can hold is TooManyItems" {
+    const a = testing.allocator;
+    // inv: 2 entries need 72 octets, 71 follow (71 / 36 = 1).
+    const inv71 = [_]u8{2} ++ @as([71]u8, @splat(0));
+    try testing.expectError(error.TooManyItems, decodeInventoryList(a, &inv71));
+    // locator: 2 hashes need 64 octets before the stop hash, 63 follow.
+    const loc63 = [_]u8{ 0, 0, 0, 0, 2 } ++ @as([63]u8, @splat(0));
+    try testing.expectError(error.TooManyItems, decodeBlockLocator(a, &loc63));
+    // 1 hash fits exactly in 32 octets: past the bound, and the missing stop hash is a plain Truncated.
+    const loc32 = [_]u8{ 0, 0, 0, 0, 1 } ++ @as([32]u8, @splat(0));
+    try testing.expectError(error.Truncated, decodeBlockLocator(a, &loc32));
+    // headers: 2 entries need 2 * 81 = 162 octets, 161 follow.
+    const h161 = [_]u8{2} ++ @as([161]u8, @splat(0));
+    try testing.expectError(error.TooManyItems, decodeHeaders(a, &h161));
+}
+
+test "Headers: the transaction count after each header is read, not dropped" {
+    const a = testing.allocator;
+    const wire = [_]u8{2} ++ @as([80]u8, @splat(0)) ++ [_]u8{3} ++ @as([80]u8, @splat(1)) ++ [_]u8{ 0xfd, 0x00, 0x01 };
+    var h = try decodeHeaders(a, &wire);
+    defer h.deinit(a);
+    try testing.expectEqual(@as(usize, 2), h.entries.len);
+    try testing.expectEqual(@as(u64, 3), h.entries[0].txn_count);
+    try testing.expectEqual(@as(u64, 256), h.entries[1].txn_count);
+}
+
+test "knownName: type 0 is ERROR, a number the protocol does not assign has no name" {
+    try testing.expectEqualStrings("ERROR", knownName(INV_ERROR).?);
+    try testing.expectEqualStrings("MSG_TX", knownName(1).?);
+    try testing.expect(knownName(5) == null);
+    try testing.expect(knownName(0x40000004) == null);
+}

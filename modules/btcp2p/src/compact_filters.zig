@@ -289,3 +289,17 @@ test "BIP157 header chain: genesis filter header from 32 zero octets" {
     try testing.expectEqual(bitcointx.hash256.sha256d(&buf), h0);
     try testing.expect(!std.mem.eql(u8, &h0, &fh));
 }
+
+// Mutation run 2026-12-15: trailing-octet refusal of getcfcheckpt / cfcheckpt and the
+// 32-octet divisor of the hash-list bound were not pinned.
+test "getcfcheckpt and cfcheckpt refuse one trailing octet; a hash count one over the bytes is TooManyItems" {
+    const a = testing.allocator;
+    const base = [_]u8{0} ++ @as([32]u8, @splat(4));
+    const gc = base ++ [_]u8{0};
+    try testing.expectError(error.UnexpectedPayload, decodeGetCFCheckpt(&gc));
+    const cp = base ++ [_]u8{1} ++ @as([32]u8, @splat(6)) ++ [_]u8{0};
+    try testing.expectError(error.UnexpectedPayload, decodeCFCheckpt(a, &cp));
+    // 2 hashes need 64 octets, 63 follow.
+    const lie = [_]u8{0} ++ @as([64]u8, @splat(0)) ++ [_]u8{2} ++ @as([63]u8, @splat(0));
+    try testing.expectError(error.TooManyItems, decodeCFHeaders(a, &lie));
+}

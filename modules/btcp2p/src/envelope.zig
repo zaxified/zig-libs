@@ -664,3 +664,17 @@ test "corpus: every envelope seed reaches decodeMessage, and the accepted count 
     try testing.expectEqual(@as(usize, 3), stamped_accepted);
     try testing.expectEqual(@as(usize, 10), accepted);
 }
+
+// Mutation run 2026-12-15: the encoder's limit is `> MAX_PAYLOAD_LENGTH`; only the
+// decoder's edge was pinned.
+test "encodeMessage accepts a payload of exactly MAX_PAYLOAD_LENGTH and decodeMessage reads it back" {
+    const a = testing.allocator;
+    const big = try a.alloc(u8, MAX_PAYLOAD_LENGTH);
+    defer a.free(big);
+    @memset(big, 0x5a);
+    const wire = try encodeMessage(a, .mainnet, "block", big);
+    defer a.free(wire);
+    const got = try decodeMessage(wire, .mainnet);
+    try testing.expectEqual(@as(usize, MAX_PAYLOAD_LENGTH), got.message.payload.len);
+    try testing.expectEqual(wire.len, got.consumed);
+}
