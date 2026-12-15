@@ -1535,3 +1535,129 @@ test "fuzz driver: BACNET_FUZZ (fuzzEvents)" {
 test "fuzz harness: fuzzEvents, 600 seeds, reaches every outcome" {
     try fuzzEventsMark.reach(fuzzEvents, "bacnet-events-events", 600);
 }
+
+// ── malformed input, from the whole-module mutation run (second half) ─────────
+//
+// Every expected outcome below follows from the field layout of clause 13.1,
+// 13.7 and 21 (a tag number, a length, "no trailing octets"), not from what the
+// decoders return.
+
+fn mustFail(r: anytype) !void {
+    if (r) |_| return error.TestExpectedError else |_| {}
+}
+
+test "decoders refuse an octet after the last parameter" {
+    try mustFail(EventNotification.decode(&hex("09071c020002572c000000053e19053f4903596469057c00686f7489009901a900b903ce5e0c42b700001a04802c400000003c42b400005fcf00")));
+    try mustFail(AcknowledgeAlarm.decode(&hex("09071c0000000529033e19053f4b006f705e19065f00")));
+    try mustFail(GetEventInformation.decode(&hex("0c0000000500")));
+    try mustFail(GetEventInformationAck.decode(&hex("0e0c0000000519032a05603e1905190019093f49005a05a06e2164216421c86f0f190100")));
+    try mustFail(LifeSafetyOperationRequest.decode(&hex("09071b006f70290500")));
+    // The complete forms still decode.
+    _ = try EventNotification.decode(&hex("09071c020002572c000000053e19053f4903596469057c00686f7489009901a900b903ce5e0c42b700001a04802c400000003c42b400005fcf"));
+    _ = try GetEventInformation.decode(&hex("0c00000005"));
+}
+
+test "BitString parameters: a context tag of the wrong number, an empty body and an unused count above 7" {
+    // [2], one octet, unused 0 and no data: no bits at all.
+    var r = tag.Reader.init(&hex("2900"));
+    try testing.expectEqual(@as(u3, 0), (try TransitionBits.decodeCtx(&r, 2)).bits);
+    // One octet that is not 0 would need data after it.
+    r = tag.Reader.init(&hex("2903"));
+    try testing.expectError(error.InvalidValue, TransitionBits.decodeCtx(&r, 2));
+    // Seven unused bits is the largest count: 0x80 leaves bit 0 set.
+    r = tag.Reader.init(&hex("2a0780"));
+    try testing.expectEqual(@as(u3, 1), (try TransitionBits.decodeCtx(&r, 2)).bits);
+    r = tag.Reader.init(&hex("2a0880"));
+    try testing.expectError(error.InvalidValue, TransitionBits.decodeCtx(&r, 2));
+    // [3] where [2] is asked for; a zero length.
+    r = tag.Reader.init(&hex("3a0560"));
+    try testing.expectError(error.UnexpectedTag, TransitionBits.decodeCtx(&r, 2));
+    r = tag.Reader.init(&hex("28"));
+    try testing.expectError(error.InvalidLength, TransitionBits.decodeCtx(&r, 2));
+    // The same three rules in the bit-string reader of the event values.
+    r = tag.Reader.init(&hex("2a0780"));
+    try testing.expectEqual(@as(u3, 7), (try readCtxBitString(&r, 2)).unused_bits);
+    r = tag.Reader.init(&hex("2a0880"));
+    try testing.expectError(error.InvalidValue, readCtxBitString(&r, 2));
+    r = tag.Reader.init(&hex("2903"));
+    try testing.expectError(error.InvalidValue, readCtxBitString(&r, 2));
+    r = tag.Reader.init(&hex("2900"));
+    try testing.expectEqual(@as(usize, 0), (try readCtxBitString(&r, 2)).bytes.len);
+    r = tag.Reader.init(&hex("3a0560"));
+    try testing.expectError(error.UnexpectedTag, readCtxBitString(&r, 2));
+    r = tag.Reader.init(&hex("28"));
+    try testing.expectError(error.InvalidLength, readCtxBitString(&r, 2));
+    // An empty body with a non-zero unused count cannot be written either.
+    var buf: [8]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try testing.expectError(error.InvalidValue, ctxBitString(&w, 1, .{ .unused_bits = 1, .bytes = &.{} }));
+}
+
+test "time stamps: lengths, the 32-bit limit and the hundredths octet" {
+    var r = tag.Reader.init(&hex("0c0a1e0f01"));
+    const t = (try TimeStamp.decode(&r)).time;
+    try testing.expectEqual(@as(u8, 10), t.hour);
+    try testing.expectEqual(@as(u8, 30), t.minute);
+    try testing.expectEqual(@as(u8, 15), t.second);
+    try testing.expectEqual(@as(u8, 1), t.hundredths);
+    r = tag.Reader.init(&hex("090a"));
+    try testing.expectError(error.InvalidLength, TimeStamp.decode(&r));
+    r = tag.Reader.init(&hex("1cffffffff"));
+    try testing.expectEqual(@as(u32, 0xFFFF_FFFF), (try TimeStamp.decode(&r)).sequence_number);
+    r = tag.Reader.init(&hex("1d050100000000"));
+    try testing.expectError(error.InvalidParameter, TimeStamp.decode(&r));
+    // A wrapped stamp: [3] { sequence }, and a wrong wrapper number.
+    r = tag.Reader.init(&hex("3e19053f"));
+    try testing.expectEqual(@as(u32, 5), (try TimeStamp.decodeCtx(&r, 3)).sequence_number);
+    r = tag.Reader.init(&hex("4e19054f"));
+    try testing.expectError(error.UnexpectedTag, TimeStamp.decodeCtx(&r, 3));
+    // Equality looks at the date and at the time of a date-time.
+    const a = try decodeStamp("2ea47e0c1f01b40a1e00002f");
+    try testing.expect(a.eql(try decodeStamp("2ea47e0c1f01b40a1e00002f")));
+    try testing.expect(!a.eql(try decodeStamp("2ea47e0c1f01b40a1e00012f")));
+    try testing.expect(!a.eql(try decodeStamp("2ea47e0c1e01b40a1e00002f")));
+    try testing.expect(!a.eql(.{ .sequence_number = 1 }));
+    try testing.expect(!(TimeStamp{ .sequence_number = 1 }).eql(.{ .sequence_number = 2 }));
+    try testing.expect(!(TimeStamp{ .sequence_number = 1 }).eql(a));
+}
+
+fn decodeStamp(comptime h: []const u8) !TimeStamp {
+    var r = tag.Reader.init(&hex(h));
+    return TimeStamp.decode(&r);
+}
+
+test "property states: one to four octets of a primitive context tag" {
+    var r = tag.Reader.init(&hex("0c00000001"));
+    const s = try PropertyState.decode(&r);
+    try testing.expectEqual(@as(u32, 0), s.choice);
+    try testing.expectEqual(@as(u32, 1), s.value);
+    r = tag.Reader.init(&hex("0b000102"));
+    try testing.expectEqual(@as(u32, 0x0102), (try PropertyState.decode(&r)).value);
+    r = tag.Reader.init(&hex("08"));
+    try testing.expectError(error.InvalidLength, PropertyState.decode(&r));
+    r = tag.Reader.init(&hex("0d050000000000"));
+    try testing.expectError(error.InvalidLength, PropertyState.decode(&r));
+    // An opening tag and an application tag are not a state.
+    r = tag.Reader.init(&hex("0e"));
+    try testing.expectError(error.UnexpectedTag, PropertyState.decode(&r));
+    r = tag.Reader.init(&hex("2105"));
+    try testing.expectError(error.UnexpectedTag, PropertyState.decode(&r));
+}
+
+test "OUT_OF_RANGE values: each Real is four octets under its own number, the flags two" {
+    const ok = "5e0c42b700001a04802c400000003c42b400005f";
+    const good = hex(ok);
+    _ = try OutOfRange.decodeValues(&good);
+    // [0] real with 1 octet.
+    try mustFail(OutOfRange.decodeValues(&hex("5e0942b700001a04802c400000003c42b400005f")));
+    // the real under [1] instead of [0]
+    try mustFail(OutOfRange.decodeValues(&hex("5e1c42b700001a04802c400000003c42b400005f")));
+    // status flags of three octets, and under [3]
+    try mustFail(OutOfRange.decodeValues(&hex("5e0c42b700001b0480002c400000003c42b400005f")));
+    try mustFail(OutOfRange.decodeValues(&hex("5e0c42b700003a04802c400000003c42b400005f")));
+    // deadband under [3], limit under [2]
+    try mustFail(OutOfRange.decodeValues(&hex("5e0c42b700001a04803c400000003c42b400005f")));
+    try mustFail(OutOfRange.decodeValues(&hex("5e0c42b700001a04802c400000002c42b400005f")));
+    // limit missing its close
+    try mustFail(OutOfRange.decodeValues(&hex("5e0c42b700001a04802c400000003c42b40000")));
+}

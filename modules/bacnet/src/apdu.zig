@@ -874,3 +874,66 @@ test "the WritePropertyMultiple Error wraps its class and code in [0], the plain
     const other = try encode(.{ .err = .{ .invoke_id = 1, .service = .write_property, .class = .property, .code = .write_access_denied } }, &buf);
     try testing.expectEqualSlices(u8, &hex("50" ++ "01" ++ "0f" ++ "9102" ++ "9128"), other);
 }
+
+// Boundary tests from the whole-module mutation run (second half). Expected
+// values are taken from clause 20.1 (header layouts, max-APDU codes) and from
+// arithmetic by hand, not from what `decode` returns.
+
+test "max-APDU codes: every length, and the largest code that fits n octets" {
+    try testing.expectEqual(@as(u16, 50), try MaxApdu.up_to_50.octets());
+    try testing.expectEqual(@as(u16, 128), try MaxApdu.up_to_128.octets());
+    try testing.expectEqual(@as(u16, 206), try MaxApdu.up_to_206.octets());
+    try testing.expectEqual(@as(u16, 480), try MaxApdu.up_to_480.octets());
+    try testing.expectEqual(@as(u16, 1024), try MaxApdu.up_to_1024.octets());
+    try testing.expectEqual(@as(u16, 1476), try MaxApdu.up_to_1476.octets());
+    const cases = [_]struct { n: u16, code: MaxApdu }{
+        .{ .n = 65535, .code = .up_to_1476 }, .{ .n = 1476, .code = .up_to_1476 },
+        .{ .n = 1475, .code = .up_to_1024 },  .{ .n = 1024, .code = .up_to_1024 },
+        .{ .n = 1023, .code = .up_to_480 },   .{ .n = 480, .code = .up_to_480 },
+        .{ .n = 479, .code = .up_to_206 },    .{ .n = 206, .code = .up_to_206 },
+        .{ .n = 205, .code = .up_to_128 },    .{ .n = 128, .code = .up_to_128 },
+        .{ .n = 127, .code = .up_to_50 },     .{ .n = 0, .code = .up_to_50 },
+    };
+    for (cases) |c| try testing.expectEqual(c.code, MaxApdu.forOctets(c.n));
+}
+
+test "a segmented request or ComplexACK may end right after the service choice" {
+    // 08 05 01 00 01 0c: SEG, max 5, invoke 1, sequence 0, window 1, ReadProperty, no data.
+    const r = try decode(&.{ 0x08, 0x05, 0x01, 0x00, 0x01, 0x0C });
+    try testing.expectEqual(types.ConfirmedService.read_property, r.confirmed_request.service);
+    try testing.expectEqual(@as(u8, 1), r.confirmed_request.segment.?.window_size);
+    try testing.expectEqual(@as(usize, 0), r.confirmed_request.data.len);
+    try testing.expectError(error.Truncated, decode(&.{ 0x08, 0x05, 0x01, 0x00, 0x01 }));
+    // 38 01 00 01 0c: ComplexACK, SEG, invoke 1, sequence 0, window 1, ReadProperty.
+    const c = try decode(&.{ 0x38, 0x01, 0x00, 0x01, 0x0C });
+    try testing.expectEqual(types.ConfirmedService.read_property, c.complex_ack.service);
+    try testing.expect(!c.complex_ack.segment.?.more_follows);
+    try testing.expectEqual(@as(usize, 0), c.complex_ack.data.len);
+    try testing.expectError(error.Truncated, decode(&.{ 0x38, 0x01, 0x00, 0x01 }));
+}
+
+test "Error PDU: reserved low nibble, short header, out-of-range enumerations, trailing octets" {
+    const hex = @import("testkit").hex.literal;
+    try testing.expectError(error.InvalidPduType, decode(&hex("51" ++ "01" ++ "0c" ++ "9102" ++ "9128")));
+    try testing.expectError(error.Truncated, decode(&.{ 0x50, 0x01 }));
+    // An enumeration above 65535 (70000 = 0x011170) is refused for the class and for the code,
+    // in the plain pair and inside the WritePropertyMultiple wrapper.
+    try testing.expectError(error.InvalidValue, decode(&hex("50" ++ "01" ++ "0c" ++ "93011170" ++ "9128")));
+    try testing.expectError(error.InvalidValue, decode(&hex("50" ++ "01" ++ "0c" ++ "9102" ++ "93011170")));
+    try testing.expectError(error.InvalidValue, decode(&hex("50" ++ "01" ++ "10" ++ "0e" ++ "93011170" ++ "9128" ++ "0f")));
+    try testing.expectError(error.InvalidValue, decode(&hex("50" ++ "01" ++ "10" ++ "0e" ++ "9102" ++ "93011170" ++ "0f")));
+    // Octets after the pair are handed back, and are the Error's service data.
+    const a = try decode(&hex("50" ++ "01" ++ "0c" ++ "9102" ++ "9128" ++ "aabb"));
+    try testing.expectEqualSlices(u8, &hex("aabb"), a.err.extra);
+    try testing.expectEqualSlices(u8, &hex("aabb"), try a.serviceData());
+}
+
+test "encode into an exactly sized buffer succeeds, one octet short is NoSpace" {
+    var buf: [8]u8 = undefined;
+    const ack: Apdu = .{ .simple_ack = .{ .invoke_id = 1, .service = .write_property } };
+    try testing.expectEqual(@as(usize, 3), (try encode(ack, buf[0..3])).len);
+    try testing.expectError(error.NoSpace, encode(ack, buf[0..2]));
+    const un: Apdu = .{ .unconfirmed_request = .{ .service = .who_is, .data = &.{ 0x09, 0x01 } } };
+    try testing.expectEqual(@as(usize, 4), (try encode(un, buf[0..4])).len);
+    try testing.expectError(error.NoSpace, encode(un, buf[0..3]));
+}

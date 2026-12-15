@@ -6,7 +6,7 @@
 
 **Scope:** mvp — bacnet-stack (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-11 · mutation 2026-10-05 (43/43) · src ?
+**Audit:** review 2026-08-11 · mutation 2026-12-15 (1371/1711, 21 eq) · src 86ac040f0a4bfe47
 
 **Hardening:** fuzz 2026-11-21 (2,000,000-run budget per harness clean, BACNET_FUZZ) · ct n/a — building automation, no auth (keyword review, 2026-10-07)
 
@@ -286,7 +286,7 @@ decoder.
 - **ctgrind:** none; building automation, no secrets (card, Hardening line).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it. The mutants covered the BVLC, NPDU, APDU, tag and BACnet/SC decoders' bounds, refusal
-  and reserved-bit checks, the Date/Time validators, `MaxApdu.forOctets`, and the client's invoke-id correlation.
+  and reserved-bit checks, the Date/Time validators, `MaxApdu.forOctets`, and the client's invoke-id correlation. The second half of the whole-module run (2026-12-15, 946 mutants over `apdu`, `device`, `events`, `client`, `sc_node` and `sc_hub`) pinned the APDU max-length codes and header minimums, the OUT_OF_RANGE and UNSIGNED_RANGE state machines and their deadband, the value comparison helpers, the event decoders' length and trailing-octet refusals, and the hub's connection table, outbox ring, relay-or-answer routing and size limits. 319 mutants of that half are still open, none analysed: the device's request-segment reassembly, segment-ACK validation, SubscribeCOV matching and lifetime, COV due and notify paths, `evaluateEvents` and the plan details (150 mutants); the client's response reassembly and segmented-request window (107); the SC node's reconnect and backoff arithmetic and message-id wrap (44); and 18 event-decoder checks. Not mutated at all: the UdpTransport socket glue, `format` methods, enum tables, the golden, interop and fuzz files, Writer wrappers that only fix a constant tag, `ObjectId.device` and `NetAddress.broadcast`, test helpers, the Event unions, the error mapping lists in `poll`, `sendApdu` plumbing, buffer sizes, the `Value.encode` arms and the `planEvent` and `handleReinitialize` dispatch arms. One mutant is unobservable (`Slot.max_bvlc_length` in the hub is written and never read). The context-Boolean rule (any non-zero octet is true) and the WriteProperty rule (a trailing tag other than `[4]` is ignored) are pinned against bacpypes3 (`primitivedata.py`, `apdu.py`, `constructeddata.py`).
 
 ### BACnet/IP: what is third-party-validated
 

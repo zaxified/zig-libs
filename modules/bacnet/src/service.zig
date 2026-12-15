@@ -1278,6 +1278,14 @@ test "WriteProperty: priority array and NULL relinquish" {
     try testing.expectError(error.InvalidParameter, enc(bad, &buf));
     try testing.expectError(error.InvalidParameter, WriteProperty.decode(&hex("0c0040000119553e003f4911")));
 
+    // A trailing tag that is not [4] is ignored, not refused: bacpypes3's
+    // `APCISequence.decode` (apdu.py, the `TooManyArguments` check is commented
+    // out) and its optional-element loop in `Sequence.decode` (constructeddata.py)
+    // skip a context tag whose number is not the optional element's.
+    const trail = try WriteProperty.decode(&hex("0c0040000119553e003f5908"));
+    try testing.expectEqual(@as(?u8, null), trail.priority);
+    try testing.expect(trail.isRelinquish());
+
     // With an array index.
     const idx = try WriteProperty.decode(&hex("0c02000257194c29033ec4000000093f"));
     try testing.expectEqual(@as(?u32, 3), idx.array_index);
