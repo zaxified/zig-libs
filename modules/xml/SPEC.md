@@ -6,7 +6,7 @@
 
 **Scope:** core — libxml2 2.15 / libexpat 2.8 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-10-04 (29/30, 1 eq) · src ?
+**Audit:** review 2026-10-04 · mutation 2026-12-15 (364/387, 23 eq) · src a2786c87a2b80e44
 
 **Hardening:** fuzz 2026-10-04 (360,000 runs clean (XML_FUZZ)) · ct n/a — XML parsing (keyword review, 2026-10-07)
 
@@ -157,6 +157,7 @@ these are canonicalization policy, not infoset data.
 | Vector | Policy | Test |
 |--------|--------|------|
 | **XXE / external entities / external DTD** | `<!DOCTYPE>` is **rejected by default** (`error.DoctypeForbidden`) — an external subset is never even inspected. With `doctype = .ignore` the DTD is *skipped without parsing any entity declaration*; the parser has **no filesystem/network code path at all**, so `SYSTEM "file:///…"` can never be dereferenced, and the later `&xxe;` fails as `UndefinedEntity`. | `security XXE: *` (incl. a positive control) |
+| **Encoding declaration window** | The XMLDecl is searched for `encoding=` only within its first 512 bytes (`?>` must end at or before byte 512). A longer declaration is not seen by the detection, UTF-8 is assumed, and a Latin-1/US-ASCII declaration then fails closed with `UnsupportedEncoding`. A documented limit, not a defect. | `encodings: BOM conflicts, the 512-byte declaration window, …` |
 | **Entity-expansion DoS** (billion laughs / quadratic blowup) | Under the default `.reject` and under `.ignore`, user-defined general entities are **never expanded**: only the 5 predefined + numeric refs; a custom `&lol3;` is undefined ⇒ `UndefinedEntity` (or `DoctypeForbidden`). Under the opt-in `.internal_entities` they expand, within one budget charged per byte AND per reference (`max_entity_expansion`, 1 MiB) and a depth cap (`max_entity_depth`, 8) ⇒ `EntityLimit`; loops ⇒ `EntityLoop`; external/parameter entities never read. | `security billion-laughs: *`, `entities: limits are exact`, `entities: references to EMPTY text still spend the budget`, core vector "billion laughs" |
 | **Adversarial nesting / stack exhaustion** | Element depth capped at `Options.max_depth` (default 256); the parser uses an explicit heap stack (no native recursion on nesting). | `security depth: *` (reject + positive control) |
 | **Pathological attribute counts** | Two separate bounds, because a count cap alone is **not** a CPU bound. (a) `Options.max_attributes` (default 4096) ⇒ `TooManyAttributes`. (b) Per-element duplicate detection — duplicate attributes, duplicate namespace declarations, and prefix resolution — is O(k), not O(k²): above `dup_scan_threshold` entries each runs through a hash set instead of rescanning the list. (c) `Element.resolveNs` — the same resolution reached as a *public* call rather than through the parser — is bounded by the same index plus a scope chain that skips non-declaring ancestors, so a consumer resolving one prefix per attribute does not reintroduce the quadratic. | `security bounds: too many attributes`, `security bounds: per-element duplicate detection is linear in k`, `complexity: Element.resolveNs is O(1) in depth and in declaration count` |
@@ -286,6 +287,14 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
 - **Fuzz:** the deterministic driver, `XML_FUZZ=<runs>[,<first seed>]`
   (`src/fuzz_test.zig`, harness `xml`).
 - **Constant time:** n/a — XML parsing of data that is not secret.
+- **Boundaries and refusals** (`src/boundary_test.zig`): entity depth/loop/expansion
+  budget to the byte, character-reference range ends, declaration and encoding edges
+  (VersionNum, BOM conflicts, the 512-byte declaration window, Latin-1 0x80-0xFF),
+  the `[2]` `[4]` `[4a]` character-class tables at every range end and its neighbours,
+  and the writer's refusals (names, characters, state). Added by the 2026-12-15
+  whole-module mutation run (386 mutants); two OPEN survivors are recorded as findings
+  (parameter-entity values are not parsed; an XMLDecl past 512 bytes cannot select
+  Latin-1/ASCII).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 
