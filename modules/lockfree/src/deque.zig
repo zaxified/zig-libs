@@ -1029,8 +1029,12 @@ test "DEQUE BATCH DRIVER TEETH: one CAS by n on a LIFO victim is caught (high pr
     const harness = @import("harness.zig");
     const D = DequeOf(u64, .lifo, .lifo_batch_one_cas);
     var detected = false;
+    // A round is ~50 ms and, on a loaded host, misses the race ~7 times in 8
+    // (measured 2026-12-15: 9 of 20 runs failed with 6 rounds). The loop stops
+    // at the first detection, so 128 rounds cost a pass nothing and leave a
+    // miss at ~1e-7.
     var round: usize = 0;
-    while (round < 6 and !detected) : (round += 1) {
+    while (round < 128 and !detected) : (round += 1) {
         var d = try D.init(testing.allocator, 64);
         defer d.deinit();
         detected = try harness.DequeStressMode(D, .{ .batch = true }).run(&d, 4, 200_000, 700 + round, testing.allocator) != .clean;
