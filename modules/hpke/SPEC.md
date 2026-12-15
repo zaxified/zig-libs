@@ -8,7 +8,7 @@
 
 **Ahead:** feature — psk, auth and auth_psk modes (Go 1.26 `crypto/hpke` is base mode only; one-stage psk per draft-ietf-hpke-hpke §5.1), ML-KEM-512 and the TurboSHAKE128/256 KDFs (Go skips both of its own vectors; here they pass byte-exact, `kat_go_test.zig`) (measured 2026-10-31)
 
-**Audit:** review 2026-11-01 · mutation 2026-12-05 (412/492, 80 eq) · src 7fdceb4adf987917
+**Audit:** review 2026-11-01 · mutation 2026-12-15 (418/499, 81 eq) · src 34e4100ba3c407c6
 
 **Hardening:** fuzz 2026-10-31 (pq KEMs and one-stage KDFs: `hpke-pq-kem`/`hpke-pq-kdf`, 8 × 100,000 runs clean, every reach label hit, 8 planted mutants caught; RFC 9180 harnesses 2026-10-10, 200,000-run budget, HPKE_FUZZ) · ct 2026-10-31 (ctgrind: pq decap per family + one-stage schedule added, P-384 rows 0 contexts on the `p384` module; every nonzero context attributed; 2026-11-21 X448 decap / authDecap rows added, every context itemized) · panic 2026-10-31 (sweep + blind review: export length past 255·Nh → `LabelTooLong`, `out` zeroed on every error path, i2osp/os2ip checked panics; delta audit 27/27; pq/kdf/schedule blind review 2026-10-31: 2 MED fixed — stale or garbage expanded AES key — and an over-long plaintext refused instead of the AEAD's panic)
 
@@ -637,6 +637,7 @@ fuzz drivers and the stack probe run inside it), `zig build interop-hpke`
   P-384 auth, the entropy-drawing wrappers, `keySchedule`, `Context.seal` / `open`, the PQ KEMs, agile
   `sealBase` / `openBase`); no residue found. P-384 decodes (0, 0) as its identity, so it answers `DhFailed` where P-256
   answers `DeserializeError`; both refuse, and two tests pin it.
+- **Delta mutation 2026-12-15** (the PQ admission check of 2026-12-09: `MlKemKem.validatePublicKey`, `HybridKem.validatePublicKey`, `X25519Group.validatePoint`, `NistGroup.validatePoint`): 7 mutants, 6 killed (`FAIL (TestExpectedError)` / `DeserializeError` by the existing `PQ validatePublicKey` test: dropping either half's check, or reading the curve half one byte early), 1 equivalent (the public scalar of the X25519 low-order probe, `0x5a..5a` vs 0: X25519 clamps both to a multiple of 8 below 2^255 that is nonzero modulo the group order and the twist's prime, so the refused set is the points of order dividing 8 or 4 either way; checked arithmetically). No new test. The 2026-12-09 stack wipes of that commit are in `mls`, not here.
 - **Open:** one-stage `psk` mode has no published vector (*Backlog / deferred*).
   Every other surface this module implements has an external vector or the live oracle.
 - **Delta audit 2026-12-04 (src since the 2026-11-25 whole-module run, base 483441fe6):** test-only. The diff extends the dead-stack probes (`stackprobe_test.zig`, `stackprobe3_test.zig`); no production line changed, so no mutants were generated. The card's counts are carried and its `src` refreshed.

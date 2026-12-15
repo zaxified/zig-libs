@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSL 4.0 Ed448/X448 (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-18 · mutation 2026-12-05 (371/399, 28 eq) · src 4942f3e8c8b06254
+**Audit:** review 2026-07-18 · mutation 2026-12-15 (380/409, 28 eq) · src 1a51d7690100576c
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean per harness, ED448_FUZZ) · ct 2026-11-13 (ctgrind: full 3, ladder 0, decaf448 scalarmul 0 — unchanged; select masks laundered) · panic 2026-11-13 (sweep of every pub entry point of field/scalar/ed448/x448: `Point.toBytes` of a `z = 0` point is total instead of `unreachable`; `Fe.random` redraws at most 64 times, so a broken `io` no longer hangs it; a hand-built `Fe` with a limb over 2^57 is a documented contract violation)
 
@@ -387,6 +387,7 @@ measured on it.
   Montgomery point (0, 0), where both already hold the selected value. New tests ("mutation 2026-11-25: …" in
   `mutation_test.zig`): the 255/256-byte DST boundary of `expandMessageXof`, Elligator 2 at u = ±1.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
+- **Delta mutation 2026-12-15** (the barrier of 2026-12-14: `scalar.condSubBy`): 10 mutants, 9 killed (`FAIL (InvalidScalar)` / `SignatureVerificationFailed` / an index panic by the RFC 8032 section 7.4 vectors: a wrong initial borrow, borrow chain, unmasked limb, mask or select arm changes the reduced scalar), 1 open: dropping the `blackBox` barrier keeps every value, so no functional test can see it; only ctgrind in a ReleaseSafe build with Valgrind requests does (OPEN-ct). No new test.
 
 ## Performance
 
