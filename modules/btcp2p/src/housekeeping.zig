@@ -462,3 +462,12 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+// Mutation run 2026-12-15: an addr entry is 30 octets (4 + 8 + 16 + 2). A divisor
+// of 29 let a count one over what the bytes hold past the bound, to fail later
+// with Truncated instead of TooManyItems.
+test "hostile: Addr count one over what the remaining 59 octets can hold is TooManyItems" {
+    const a = testing.allocator;
+    const wire = [_]u8{2} ++ @as([59]u8, @splat(0));
+    try testing.expectError(error.TooManyItems, decodeAddr(a, &wire));
+}

@@ -370,3 +370,36 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+// Mutation run 2026-12-15: a block of two DIFFERENT transactions (the existing tests
+// have one), and the 60-octet divisor one octet short.
+test "decodeBlock reads consecutive transactions; a count one over the bytes is TooManyItems" {
+    const allocator = testing.allocator;
+    const header: BlockHeader = .{ .version = 1, .prev_block = @splat(0), .merkle_root = @splat(0), .timestamp = 0, .bits = 0, .nonce = 0 };
+    var w: Writer = .{};
+    defer w.deinit(allocator);
+    try header.encode(&w, allocator);
+    try w.putCompactSize(allocator, 2);
+    for ([_]u32{ 1, 2 }) |version| {
+        try w.putU32le(allocator, version);
+        try w.putU8(allocator, 1); // one input
+        try w.putBytes(allocator, &(@as([36]u8, @splat(0)))); // prevout
+        try w.putU8(allocator, 0); // empty scriptSig
+        try w.putU32le(allocator, 0xffffffff); // sequence
+        try w.putU8(allocator, 1); // one output
+        try w.putU64le(allocator, 0); // value
+        try w.putU8(allocator, 0); // empty scriptPubKey
+        try w.putU32le(allocator, 0); // locktime
+    }
+    var blk = try decodeBlock(allocator, w.list.items);
+    defer blk.deinit(allocator);
+    try testing.expectEqual(@as(i32, 1), blk.txns[0].version);
+    try testing.expectEqual(@as(i32, 2), blk.txns[1].version);
+    // One transaction needs MIN_TX_LEN = 60 octets, 59 follow.
+    var w2: Writer = .{};
+    defer w2.deinit(allocator);
+    try header.encode(&w2, allocator);
+    try w2.putCompactSize(allocator, 1);
+    try w2.putBytes(allocator, &(@as([59]u8, @splat(0))));
+    try testing.expectError(error.TooManyItems, decodeBlock(allocator, w2.list.items));
+}

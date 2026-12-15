@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Bitcoin Core v31 `protocol.h` message set; btcd `wire` / rust-bitcoin `p2p` (surveyed 2026-10-05)
 
-**Audit:** review 2026-08-06 · mutation 2026-10-05 (41/41) · src ?
+**Audit:** review 2026-08-06 · mutation 2026-12-15 (306/306) · src ff25cb8b042774c9
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BTCP2P_FUZZ) · ct n/a — public wire messages (keyword review, 2026-10-07)
 
@@ -204,6 +204,16 @@ Run: `scripts/modtest btcp2p`. Tests sit beside the code in each `src/*.zig`.
   always, incremental-growth loop as the actual safety net) is what these harnesses exercise.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **Mutation run 2026-12-15 (whole module, 306 mutants):** every bound over a count, length or index read from
+  the wire (envelope length and checksum, CompactSize counts against the cap and against the remaining-bytes
+  divisor of inv/locator/headers/addr/addrv2/cmpctblock/getblocktxn/blocktxn/block/cfheaders/cfcheckpt, the
+  16-bit differential indexes, the BIP155 address lengths), the `usable()` prefixes of addrv2, the
+  trailing-octet refusals, the encoders' caps, and every serializer step. 259 were killed by the existing
+  tests; 47 survived and were killed by 18 new tests, each placed at the edge the mutant moved (a divisor one
+  octet off, a cap `>=` for `>`, a count equal to what the bytes hold). No mutant was argued equivalent. Not
+  mutated: the data tables (`knownName` arms 2 to 8, `RejectCode`, service-bit constants), the BIP157
+  `MAX_GETCF*` constants (declared, not enforced), and the fuzz harnesses; the 12 `BTCP2P_FUZZ` driver tests
+  are skipped without the variable and played no part in the verdicts.
 
 ## What is deliberately not done
 

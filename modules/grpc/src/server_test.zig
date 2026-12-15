@@ -1861,3 +1861,357 @@ test "health: set after shutdown is ignored" {
     try testing.expectEqual(@as(?health_mod.ServingStatus, null), h.get("b"));
     try testing.expectEqual(@as(?health_mod.ServingStatus, .not_serving), h.get(""));
 }
+
+// ── mutation run 2026-12-15 (grpc whole module) ─────────────────────────────
+
+test "mutation: grpcContentType keeps the base and subtype and drops parameters" {
+    // PROTOCOL-HTTP2.md: Content-Type → "application/grpc" [("+proto" / "+json" / {custom})]
+    try testing.expectEqualStrings("application/grpc-web", grpcCt("application/grpc-web;charset=utf-8"));
+    try testing.expectEqualStrings("application/grpc-web-text", grpcCt("application/grpc-web-text ;x"));
+    try testing.expectEqualStrings("application/grpc+proto", grpcCt("application/grpc+proto;x=y"));
+    try testing.expectEqualStrings("application/grpc+proto", grpcCt("application/grpc+proto x"));
+    try testing.expectEqualStrings("application/grpc", grpcCt("application/grpc foo"));
+    try testing.expectEqualStrings("application/grpc", grpcCt("application/grpc;charset=x"));
+    try testing.expect(server.grpcContentType("application/grpcx") == null);
+    try testing.expect(server.grpcContentType("application/json") == null);
+}
+
+fn grpcCt(ct: []const u8) []const u8 {
+    return server.grpcContentType(ct).?;
+}
+
+test "mutation: timeoutNanos scales each unit" {
+    const T = @import("call.zig").Timeout;
+    const ns = std.time.ns_per_s;
+    try testing.expectEqual(@as(u64, 3 * 3600 * ns), server.timeoutNanos(T.parse("3H").?));
+    try testing.expectEqual(@as(u64, 3 * 60 * ns), server.timeoutNanos(T.parse("3M").?));
+    try testing.expectEqual(@as(u64, 3 * ns), server.timeoutNanos(T.parse("3S").?));
+    try testing.expectEqual(@as(u64, 3_000_000), server.timeoutNanos(T.parse("3m").?));
+    try testing.expectEqual(@as(u64, 3_000), server.timeoutNanos(T.parse("3u").?));
+    try testing.expectEqual(@as(u64, 3), server.timeoutNanos(T.parse("3n").?));
+}
+
+test "mutation: statusForError maps the engine's own faults" {
+    try testing.expectEqual(status_mod.Status.resource_exhausted, server.statusForError(error.SendMessageTooLarge));
+    try testing.expectEqual(status_mod.Status.resource_exhausted, server.statusForError(error.MessageTooLarge));
+    try testing.expectEqual(status_mod.Status.internal, server.statusForError(error.RequestFailed));
+    try testing.expectEqual(status_mod.Status.internal, server.statusForError(error.TruncatedRequest));
+    try testing.expectEqual(status_mod.Status.unimplemented, server.statusForError(error.CompressedUnsupported));
+    try testing.expectEqual(status_mod.Status.unknown, server.statusForError(error.SomethingElse));
+}
+
+// A service of raw handlers that expose what a `Call` knows.
+
+fn infoImpl(c: *server.Call) anyerror!void {
+    var buf: [96]u8 = undefined;
+    const ns: u64 = if (c.callTimeout()) |t| server.timeoutNanos(t) else 0;
+    try c.send(try std.mem.print(&buf, "{s}|{s}|{d}", .{ c.service, c.method, ns }));
+}
+
+fn silentImpl(c: *server.Call) anyerror!void {
+    _ = c;
+}
+
+fn recvOnlyImpl(c: *server.Call) anyerror!void {
+    while (try c.receive()) |_| {}
+}
+
+fn sendOnlyImpl(c: *server.Call) anyerror!void {
+    var i: usize = 0;
+    while (i < 4) : (i += 1) try c.send("x");
+}
+
+fn countImpl(c: *server.Call) anyerror!void {
+    while (try c.receive()) |_| {}
+    var buf: [16]u8 = undefined;
+    try c.send(try std.mem.print(&buf, "{d}", .{c.messages_received}));
+}
+
+fn emptyMsgImpl(c: *server.Call) anyerror!void {
+    try c.send("");
+}
+
+fn twoSizesImpl(c: *server.Call) anyerror!void {
+    try c.send("abcd");
+    try c.send("abcde");
+}
+
+const mut_service: server.Service = .{
+    .name = "mut.Svc",
+    .methods = &.{
+        server.Method.raw("Info", infoImpl),
+        server.Method.raw("Silent", silentImpl),
+        server.Method.raw("RecvOnly", recvOnlyImpl),
+        server.Method.raw("SendOnly", sendOnlyImpl),
+        server.Method.raw("Count", countImpl),
+        server.Method.raw("EmptyMsg", emptyMsgImpl),
+        server.Method.raw("TwoSizes", twoSizesImpl),
+    },
+};
+
+fn mutRouter() server.Router {
+    return .{ .gpa = testing.allocator, .services = &.{mut_service} };
+}
+
+fn timedCall(peer: *TestPeer, path: []const u8, timeout: []const u8, msgs: []const []const u8) !u31 {
+    var f: [7]hpack.Field = undefined;
+    @memcpy(f[0..6], &grpcFields(path));
+    f[6] = .{ .name = "grpc-timeout", .value = timeout };
+    const sid = try peer.conn.startStream(&peer.wire, &f, false);
+    for (msgs, 0..) |m, i| {
+        const framed = try frame.encodeAlloc(testing.allocator, m);
+        defer testing.allocator.free(framed);
+        try peer.conn.sendData(&peer.wire, sid, framed, i + 1 == msgs.len);
+    }
+    if (msgs.len == 0) try peer.conn.sendData(&peer.wire, sid, "", true);
+    return sid;
+}
+
+fn firstMessage(r: *const Collected, gpa: Allocator, out: *std.ArrayList([]const u8)) ![]const u8 {
+    try r.messages(gpa, out);
+    return out.items[0];
+}
+
+fn freeMsgs(gpa: Allocator, out: *std.ArrayList([]const u8)) void {
+    for (out.items) |m| gpa.free(m);
+    out.deinit(gpa);
+}
+
+test "mutation: the handler sees its service, method and timeout" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = mutRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try timedCall(&peer, "/mut.Svc/Info", "7m", &.{"q"});
+    try runOffline(&peer, &router);
+    var msgs: std.ArrayList([]const u8) = .empty;
+    defer freeMsgs(gpa, &msgs);
+    try testing.expectEqualStrings("mut.Svc|Info|7000000", try firstMessage(peer.resp(sid), gpa, &msgs));
+}
+
+test "mutation: a passing deadline is noticed on receive, on send, and when the handler does nothing" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { path: []const u8, timeout: []const u8 }{
+        .{ .path = "/mut.Svc/RecvOnly", .timeout = "2S" },
+        .{ .path = "/mut.Svc/SendOnly", .timeout = "2S" },
+        .{ .path = "/mut.Svc/Silent", .timeout = "1S" },
+    };
+    for (cases) |cs| {
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        var fake: FakeClock = .{ .step = std.time.ns_per_s };
+        var router = mutRouter();
+        router.options.clock = fake.clock();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = try timedCall(&peer, cs.path, cs.timeout, &.{"a"});
+        try runOffline(&peer, &router);
+        const r = peer.resp(sid);
+        const st = r.trailer("grpc-status") orelse r.header("grpc-status").?;
+        try testing.expectEqualStrings("4", st); // DEADLINE_EXCEEDED
+    }
+}
+
+test "mutation: messages_received counts every request message" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = mutRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try startCall(&peer, "/mut.Svc/Count", &.{ "a", "bb", "ccc" });
+    try runOffline(&peer, &router);
+    var msgs: std.ArrayList([]const u8) = .empty;
+    defer freeMsgs(gpa, &msgs);
+    try testing.expectEqualStrings("3", try firstMessage(peer.resp(sid), gpa, &msgs));
+}
+
+test "mutation: max_send_message_size admits exactly its size" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = mutRouter();
+    router.options.max_send_message_size = 4;
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try startCall(&peer, "/mut.Svc/TwoSizes", &.{"q"});
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expectEqualStrings("8", r.trailer("grpc-status").?); // RESOURCE_EXHAUSTED
+    var msgs: std.ArrayList([]const u8) = .empty;
+    defer freeMsgs(gpa, &msgs);
+    try r.messages(gpa, &msgs);
+    try testing.expectEqual(@as(usize, 1), msgs.items.len);
+    try testing.expectEqualStrings("abcd", msgs.items[0]);
+}
+
+test "mutation: an empty message is never compressed" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = mutRouter();
+    router.options.send_encoding = .gzip;
+    try peer.conn.sendPreface(&peer.wire);
+    const base = grpcFields("/mut.Svc/EmptyMsg");
+    var f: [7]hpack.Field = undefined;
+    @memcpy(f[0..6], &base);
+    f[6] = .{ .name = "grpc-accept-encoding", .value = "gzip" };
+    const sid = try peer.conn.startStream(&peer.wire, &f, false);
+    try peer.conn.sendData(&peer.wire, sid, "\x00\x00\x00\x00\x00", true);
+    try runOffline(&peer, &router);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0 }, peer.resp(sid).body.items);
+}
+
+test "mutation: a gzip request is refused when gzip is not accepted" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = defaultRouter();
+    router.options.accept_encodings = .{ .gzip = false };
+    try peer.conn.sendPreface(&peer.wire);
+    const req = try encodeReq(gpa, .{ .text = "x" });
+    defer gpa.free(req);
+    const sid = try startCompressedCall(&peer, .gzip, null, req);
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expectEqualStrings("12", r.header("grpc-status") orelse r.trailer("grpc-status").?); // UNIMPLEMENTED
+}
+
+fn statusOf(r: *const Collected) []const u8 {
+    return r.trailer("grpc-status") orelse r.header("grpc-status").?;
+}
+
+fn messageOf(r: *const Collected) []const u8 {
+    return r.trailer("grpc-message") orelse r.header("grpc-message") orelse "";
+}
+
+/// One request to `path` whose single message frame has the compressed flag set
+/// and carries `body` as is; `encoding` is the `grpc-encoding` the client names.
+fn rawFrameCall(peer: *TestPeer, path: []const u8, encoding: []const u8, flag: u8, body: []const u8) !u31 {
+    var f: [7]hpack.Field = undefined;
+    @memcpy(f[0..6], &grpcFields(path));
+    f[6] = .{ .name = "grpc-encoding", .value = encoding };
+    const sid = try peer.conn.startStream(&peer.wire, &f, false);
+    const gpa = testing.allocator;
+    const framed = try gpa.alloc(u8, frame.header_len + body.len);
+    defer gpa.free(framed);
+    frame.writeHeader(framed[0..frame.header_len], flag != 0, @intCast(body.len));
+    @memcpy(framed[frame.header_len..], body);
+    try peer.conn.sendData(&peer.wire, sid, framed, true);
+    return sid;
+}
+
+test "mutation: unary and server-streaming refuse a second request message" {
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "/echo.Echo/Unary", "/echo.Echo/ServerStream" }) |path| {
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        var router = defaultRouter();
+        try peer.conn.sendPreface(&peer.wire);
+        const a = try encodeReq(gpa, .{ .text = "a", .count = 1 });
+        defer gpa.free(a);
+        const sid = try startCall(&peer, path, &.{ a, a });
+        try runOffline(&peer, &router);
+        const r = peer.resp(sid);
+        try testing.expectEqualStrings("13", statusOf(r)); // INTERNAL
+        try testing.expect(std.mem.indexOf(u8, messageOf(r), "more than one message") != null);
+    }
+}
+
+test "mutation: the inflated size limit is exact, and every inflated message is released" {
+    const gpa = testing.allocator;
+    const sizes = [_]struct { n: usize, status: []const u8 }{
+        .{ .n = 64, .status = "0" },
+        .{ .n = 65, .status = "8" }, // RESOURCE_EXHAUSTED
+    };
+    for (sizes) |sz| {
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        var router = defaultRouter();
+        router.options.max_recv_message_size = 64; // above the gzip size of 64 'a', below the plain 65
+        try peer.conn.sendPreface(&peer.wire);
+        const plain = try gpa.alloc(u8, sz.n);
+        defer gpa.free(plain);
+        @memset(plain, 'a');
+        const packed_body = try compress.compress(gpa, .gzip, plain);
+        defer gpa.free(packed_body);
+        const sid = try rawFrameCall(&peer, "/echo.Echo/Raw", "gzip", 1, packed_body);
+        try runOffline(&peer, &router);
+        try testing.expectEqualStrings(sz.status, statusOf(peer.resp(sid)));
+    }
+}
+
+test "mutation: two compressed messages in one call are both inflated and freed" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = defaultRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const one = try compress.compress(gpa, .gzip, "first message");
+    defer gpa.free(one);
+    const two = try compress.compress(gpa, .gzip, "second message");
+    defer gpa.free(two);
+    var f: [7]hpack.Field = undefined;
+    @memcpy(f[0..6], &grpcFields("/echo.Echo/Raw"));
+    f[6] = .{ .name = "grpc-encoding", .value = "gzip" };
+    const sid = try peer.conn.startStream(&peer.wire, &f, false);
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(gpa);
+    for ([_][]const u8{ one, two }) |m| {
+        var h: [frame.header_len]u8 = undefined;
+        frame.writeHeader(&h, true, @intCast(m.len));
+        try body.appendSlice(gpa, &h);
+        try body.appendSlice(gpa, m);
+    }
+    try peer.conn.sendData(&peer.wire, sid, body.items, true);
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expectEqualStrings("0", statusOf(r));
+    var msgs: std.ArrayList([]const u8) = .empty;
+    defer freeMsgs(gpa, &msgs);
+    try r.messages(gpa, &msgs);
+    try testing.expectEqual(@as(usize, 2), msgs.items.len);
+    try testing.expectEqualStrings("first message", msgs.items[0]);
+    try testing.expectEqualStrings("second message", msgs.items[1]);
+}
+
+test "mutation: grpc-encoding identity does not license a compressed frame" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = defaultRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try rawFrameCall(&peer, "/echo.Echo/Raw", "identity", 1, "xyz");
+    try runOffline(&peer, &router);
+    try testing.expectEqualStrings("12", statusOf(peer.resp(sid))); // UNIMPLEMENTED
+}
+
+test "mutation: a request that stops mid-message is TruncatedRequest, binary and web-text" {
+    const gpa = testing.allocator;
+    {
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        var router = mutRouter();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = try webCall(&peer, "/mut.Svc/Count", "application/grpc", "\x00\x00\x00\x00\x05ab");
+        try runOffline(&peer, &router);
+        const r = peer.resp(sid);
+        try testing.expectEqualStrings("13", statusOf(r));
+        try testing.expectEqualStrings("TruncatedRequest", messageOf(r));
+    }
+    {
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        var router = mutRouter();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = try webCall(&peer, "/mut.Svc/Count", "application/grpc-web-text", "AAA");
+        try runOffline(&peer, &router);
+        var msgs: std.ArrayList([]const u8) = .empty;
+        defer freeMsgs(gpa, &msgs);
+        const text = peer.resp(sid).body.items; // grpc-web-text: the whole body is base64
+        const raw = try gpa.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(text));
+        defer gpa.free(raw);
+        try std.base64.standard.Decoder.decode(raw, text);
+        const trailer = try webSplit(gpa, raw, &msgs);
+        defer gpa.free(trailer);
+        try testing.expect(std.mem.indexOf(u8, trailer, "grpc-message: TruncatedRequest") != null);
+    }
+}

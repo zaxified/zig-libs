@@ -359,3 +359,13 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+// Mutation run 2026-12-15: nothing in the codec calls putU16le (ports are big-endian),
+// so only a test can pin its byte order. BIP-documented u16 fields elsewhere are LE.
+test "Writer.putU16le writes the low octet first" {
+    const a = testing.allocator;
+    var w: Writer = .{};
+    defer w.deinit(a);
+    try w.putU16le(a, 0x0102);
+    try testing.expectEqualSlices(u8, &.{ 0x02, 0x01 }, w.list.items);
+}

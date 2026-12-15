@@ -174,3 +174,19 @@ test "metadata: reserved names are recognised however they are spelled" {
     try testing.expect(!isReserved("x-grpc-timeout"));
     try testing.expect(!isReserved("authorization"));
 }
+
+// Mutation run 2026-12-15: every name of the reserved list is reserved, in any case.
+test "metadata: each reserved name is refused, and an ordinary one is not" {
+    const names = [_][]const u8{
+        ":method",              ":scheme",     ":path",        ":authority",
+        "content-type",         "te",          "grpc-timeout", "grpc-encoding",
+        "grpc-accept-encoding", "grpc-status", "grpc-message", "grpc-status-details-bin",
+        "user-agent",
+    };
+    for (names) |n| {
+        try testing.expect(isReserved(n));
+        var upper: [32]u8 = undefined;
+        try testing.expect(isReserved(std.ascii.upperString(&upper, n)));
+    }
+    try testing.expect(!isReserved("x-request-id"));
+}

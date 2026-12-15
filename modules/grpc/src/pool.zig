@@ -97,3 +97,72 @@ pub const HandlerPool = struct {
         _ = p.live.fetchSub(1, .acq_rel);
     }
 };
+
+// Mutation run 2026-12-15 (grpc whole module): the admission counter and the clamps.
+const testing = std.testing;
+
+const Gate = struct {
+    open: std.atomic.Value(bool) = .init(false),
+    ran: std.atomic.Value(u32) = .init(0),
+    fn run(ctx: *anyopaque) void {
+        const g: *Gate = @ptrCast(@alignCast(ctx));
+        while (!g.open.load(.acquire)) std.Thread.yield() catch {};
+        _ = g.ran.fetchAdd(1, .acq_rel);
+    }
+};
+
+fn waitFor(cond: *const fn (*Gate, *HandlerPool, u32) bool, g: *Gate, p: *HandlerPool, want: u32) !void {
+    var spins: usize = 0;
+    while (!cond(g, p, want)) : (spins += 1) {
+        if (spins > 5_000_000) return error.TestTimeout;
+        std.Thread.yield() catch {};
+    }
+}
+
+fn ranIs(g: *Gate, _: *HandlerPool, want: u32) bool {
+    return g.ran.load(.acquire) == want;
+}
+
+test "HandlerPool: the global cap refuses past its count and a finished handler gives its place back" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const p = try HandlerPool.init(testing.allocator, threaded.io(), .{ .workers = 2, .per_connection = 0, .global_cap = 1 });
+    defer p.deinit();
+    // a per-connection limit of 0 means 1, not "nothing may run"
+    try testing.expectEqual(@as(u32, 1), p.dispatcher().max_concurrent_handlers);
+    var g: Gate = .{};
+    const task: http.h2_server.Task = .{ .func = Gate.run, .ctx = &g };
+    const d = p.dispatcher();
+    try testing.expect(d.spawn(d.ctx, task));
+    try testing.expect(!d.spawn(d.ctx, task)); // one live, cap 1
+    g.open.store(true, .release);
+    try waitFor(ranIs, &g, p, 1);
+    while (p.live.load(.acquire) != 0) std.Thread.yield() catch {};
+    try testing.expect(d.spawn(d.ctx, task)); // the place was given back
+    try waitFor(ranIs, &g, p, 2);
+}
+
+test "HandlerPool: the default cap is four handlers per CPU, and a failed spawn gives its place back" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const p = try HandlerPool.init(testing.allocator, threaded.io(), .{ .workers = 1 });
+    defer p.deinit();
+    const cpus = std.Thread.getCpuCount() catch 1;
+    try testing.expectEqual(@as(u32, @intCast(@max(1, cpus * 4))), p.global_cap);
+
+    var g: Gate = .{};
+    g.open.store(true, .release);
+    const task: http.h2_server.Task = .{ .func = Gate.run, .ctx = &g };
+    const d = p.dispatcher();
+    // the slot cannot be allocated
+    const real = p.gpa;
+    var failing = std.testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    p.gpa = failing.allocator();
+    try testing.expect(!d.spawn(d.ctx, task));
+    p.gpa = real;
+    try testing.expectEqual(@as(u32, 0), p.live.load(.acquire));
+    // the queue no longer takes work
+    p.pool.drain();
+    try testing.expect(!d.spawn(d.ctx, task));
+    try testing.expectEqual(@as(u32, 0), p.live.load(.acquire));
+}

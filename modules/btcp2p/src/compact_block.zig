@@ -350,3 +350,124 @@ test "cmpctblock and blocktxn round trip, prefilled indexes differential" {
     var unordered = [_]PrefilledTx{ pre[1], pre[0] };
     try testing.expectError(error.NotAscending, serializeCmpctBlock(a, .{ .header = header, .nonce = 0, .short_ids = &.{}, .prefilled = &unordered }));
 }
+
+// Mutation run 2026-12-15 (btcp2p whole module): the edges of every bound over a count
+// or an index read from the wire. Limits are BIP152's: indexes are 16-bit, a message
+// has at most 66666 transactions (short ids + prefilled), a short id is 6 octets, a
+// transaction at least MIN_TX_LEN = 60 octets, a differential index at least 1 octet.
+fn smallTxRaw(version: u8) [60]u8 {
+    var raw: [60]u8 = @splat(0);
+    raw[0] = version;
+    raw[4] = 1; // one input
+    @memset(raw[42..46], 0xff);
+    raw[46] = 1; // one output
+    return raw;
+}
+
+/// header (zeros) + nonce + `n_short` + `short_bytes` zero octets + (`n_pre`) + `tail`.
+fn cmpctBytes(a: Allocator, n_short: u64, short_bytes: usize, n_pre: ?u64, tail: []const u8) ![]u8 {
+    var w: Writer = .{};
+    errdefer w.deinit(a);
+    try w.putBytes(a, &(@as([80]u8, @splat(0))));
+    try w.putU64le(a, 0);
+    try w.putCompactSize(a, n_short);
+    try w.list.appendNTimes(a, 0, short_bytes);
+    if (n_pre) |n| try w.putCompactSize(a, n);
+    try w.putBytes(a, tail);
+    return w.toOwned(a);
+}
+
+test "cmpctblock: the short-id count is capped at 66666 and bounded by 6 octets each" {
+    const a = testing.allocator;
+    const at_cap = try cmpctBytes(a, 66666, 66666 * 6, 0, &.{});
+    defer a.free(at_cap);
+    var d = try decodeCmpctBlock(a, at_cap);
+    d.deinit(a);
+    const over = try cmpctBytes(a, 66667, 66667 * 6, 0, &.{});
+    defer a.free(over);
+    try testing.expectError(error.TooManyItems, decodeCmpctBlock(a, over));
+    // The one short id fits exactly; the missing prefilled count is a plain Truncated.
+    const exact = try cmpctBytes(a, 1, 6, null, &.{});
+    defer a.free(exact);
+    try testing.expectError(error.Truncated, decodeCmpctBlock(a, exact));
+    // Counts the bytes cannot hold: 5 with none, 2 with 11 (11 / 6 = 1).
+    const none = try cmpctBytes(a, 5, 0, null, &.{});
+    defer a.free(none);
+    try testing.expectError(error.TooManyItems, decodeCmpctBlock(a, none));
+    const eleven = try cmpctBytes(a, 2, 11, null, &.{});
+    defer a.free(eleven);
+    try testing.expectError(error.TooManyItems, decodeCmpctBlock(a, eleven));
+}
+
+test "cmpctblock: prefilled count is bounded by 66666 minus the short ids and by 61 octets each" {
+    const a = testing.allocator;
+    const tx = smallTxRaw(1);
+    const one_tx = [_]u8{0} ++ tx; // index 0, then the transaction
+    // 66665 short ids + 1 prefilled = 66666: allowed.
+    const at_cap = try cmpctBytes(a, 66665, 66665 * 6, 1, &one_tx);
+    defer a.free(at_cap);
+    var d = try decodeCmpctBlock(a, at_cap);
+    d.deinit(a);
+    // 66666 + 1 = 66667: refused although a whole transaction follows.
+    const over = try cmpctBytes(a, 66666, 66666 * 6, 1, &one_tx);
+    defer a.free(over);
+    try testing.expectError(error.TooManyItems, decodeCmpctBlock(a, over));
+    // 2 prefilled with nothing behind them; 1 prefilled with 60 octets (an entry needs 61).
+    const none = try cmpctBytes(a, 0, 0, 2, &.{});
+    defer a.free(none);
+    try testing.expectError(error.TooManyItems, decodeCmpctBlock(a, none));
+    const short60 = try cmpctBytes(a, 0, 0, 1, &(@as([60]u8, @splat(0))));
+    defer a.free(short60);
+    try testing.expectError(error.TooManyItems, decodeCmpctBlock(a, short60));
+}
+
+test "getblocktxn: index and count edges" {
+    const a = testing.allocator;
+    const hdr: [32]u8 = @splat(1);
+    // A first difference of exactly 65535 is the last valid index.
+    const last = try std.mem.concat(a, u8, &.{ &hdr, &.{ 1, 0xfd, 0xff, 0xff } });
+    defer a.free(last);
+    var d = try decodeGetBlockTxn(a, last);
+    defer d.deinit(a);
+    try testing.expectEqual(@as(u16, 65535), d.indexes[0]);
+    // A 64-bit difference after an index must be IndexOverflow, not an integer overflow.
+    const huge = try std.mem.concat(a, u8, &.{ &hdr, &.{ 2, 0, 0xff }, &(@as([8]u8, @splat(0xff))) });
+    defer a.free(huge);
+    try testing.expectError(error.IndexOverflow, decodeGetBlockTxn(a, huge));
+    // count == remaining octets is fine: one index, one octet.
+    const one = try std.mem.concat(a, u8, &.{ &hdr, &.{ 1, 0 } });
+    defer a.free(one);
+    var d1 = try decodeGetBlockTxn(a, one);
+    d1.deinit(a);
+    // 65536 indexes (all differences 0 = indexes 0..65535) are the most there can be; 65537 are refused.
+    const n = 65536;
+    const body = try a.alloc(u8, n + 1);
+    defer a.free(body);
+    @memset(body, 0);
+    const max = try std.mem.concat(a, u8, &.{ &hdr, &.{ 0xfe, 0, 0, 1, 0 }, body[0..n] });
+    defer a.free(max);
+    var dm = try decodeGetBlockTxn(a, max);
+    defer dm.deinit(a);
+    try testing.expectEqual(@as(usize, n), dm.indexes.len);
+    try testing.expectEqual(@as(u16, 65535), dm.indexes[n - 1]);
+    const over = try std.mem.concat(a, u8, &.{ &hdr, &.{ 0xfe, 1, 0, 1, 0 }, body });
+    defer a.free(over);
+    try testing.expectError(error.TooManyItems, decodeGetBlockTxn(a, over));
+}
+
+test "blocktxn: transactions are read one after the other; the count is bounded by 60 octets each" {
+    const a = testing.allocator;
+    const hdr: [32]u8 = @splat(1);
+    const t1 = smallTxRaw(1);
+    const t2 = smallTxRaw(2);
+    const wire = try std.mem.concat(a, u8, &.{ &hdr, &.{2}, &t1, &t2 });
+    defer a.free(wire);
+    var d = try decodeBlockTxn(a, wire);
+    defer d.deinit(a);
+    try testing.expectEqual(@as(i32, 1), d.txns[0].version);
+    try testing.expectEqual(@as(i32, 2), d.txns[1].version);
+    // One transaction needs 60 octets, 59 follow.
+    const lie = try std.mem.concat(a, u8, &.{ &hdr, &.{1}, t1[0..59] });
+    defer a.free(lie);
+    try testing.expectError(error.TooManyItems, decodeBlockTxn(a, lie));
+}

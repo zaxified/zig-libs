@@ -207,3 +207,51 @@ test "encoding tokens and accept lists" {
     try testing.expect(!listAccepts("", .deflate));
     try testing.expectEqualStrings("gzip,identity", (Accept{ .deflate = false }).header());
 }
+
+// Mutation run 2026-12-15 (grpc whole module): the checks after the inflater, and the
+// accept flags, had no test that fails without them. RFC 1952: the gzip trailer is the
+// CRC-32 then ISIZE (both little-endian); RFC 1950: the zlib trailer is Adler-32.
+test "mutation: trailing octets, a wrong gzip ISIZE and a wrong zlib checksum are Corrupt" {
+    const gpa = testing.allocator;
+    const msg = "the quick brown fox jumps over the lazy dog";
+    const gz = try compress(gpa, .gzip, msg);
+    defer gpa.free(gz);
+    const zl = try compress(gpa, .deflate, msg);
+    defer gpa.free(zl);
+
+    const gz_long = try gpa.alloc(u8, gz.len + 1);
+    defer gpa.free(gz_long);
+    @memcpy(gz_long[0..gz.len], gz);
+    gz_long[gz.len] = 0;
+    try testing.expectError(error.Corrupt, decompress(gpa, .gzip, gz_long, 1024));
+
+    const gz_size = try gpa.dupe(u8, gz);
+    defer gpa.free(gz_size);
+    gz_size[gz_size.len - 1] ^= 1; // the high octet of ISIZE
+    try testing.expectError(error.Corrupt, decompress(gpa, .gzip, gz_size, 1024));
+
+    const zl_sum = try gpa.dupe(u8, zl);
+    defer gpa.free(zl_sum);
+    zl_sum[zl_sum.len - 1] ^= 1; // the low octet of Adler-32
+    try testing.expectError(error.Corrupt, decompress(gpa, .deflate, zl_sum, 1024));
+
+    // and the untouched streams still decode
+    const back = try decompress(gpa, .gzip, gz, 1024);
+    defer gpa.free(back);
+    try testing.expectEqualStrings(msg, back);
+}
+
+test "mutation: Accept.allows and header() follow the two flags" {
+    const none: Accept = .{ .gzip = false, .deflate = false };
+    try testing.expect(none.allows(.identity));
+    try testing.expect(!none.allows(.gzip));
+    try testing.expect(!none.allows(.deflate));
+    const gz_only: Accept = .{ .deflate = false };
+    try testing.expect(gz_only.allows(.gzip) and !gz_only.allows(.deflate));
+    const df_only: Accept = .{ .gzip = false };
+    try testing.expect(df_only.allows(.deflate) and !df_only.allows(.gzip));
+    try testing.expectEqualStrings("gzip,deflate,identity", (Accept{}).header());
+    try testing.expectEqualStrings("gzip,identity", gz_only.header());
+    try testing.expectEqualStrings("deflate,identity", df_only.header());
+    try testing.expectEqualStrings("identity", none.header());
+}
