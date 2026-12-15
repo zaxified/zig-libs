@@ -11631,15 +11631,19 @@ const LockProbeTransport = struct {
     writes: usize = 0,
     closes: usize = 0,
     lock_was_free: bool = true,
+    /// the first bytes of the last write
+    last: [8]u8 = undefined,
+    last_len: usize = 0,
 
     fn transport(m: *LockProbeTransport) Transport {
         return .{ .ctx = m, .writeFn = writeFn, .closeFn = closeFn };
     }
 
     fn writeFn(ctx: *anyopaque, bytes: []const u8) TransportError!void {
-        _ = bytes;
         const m: *LockProbeTransport = @ptrCast(@alignCast(ctx));
         m.writes += 1;
+        m.last_len = @min(bytes.len, m.last.len);
+        @memcpy(m.last[0..m.last_len], bytes[0..m.last_len]);
         m.look();
     }
 
@@ -11692,9 +11696,44 @@ test "a connection superseded by a take-over is closed outside the registry lock
         try testing.expect(old.lock_was_free);
         // 5.0 is told first (DISCONNECT 0x8E), 3.1.1 has no such packet.
         try testing.expectEqual(greeted + @intFromBool(version == .v5), old.writes);
+        if (version == .v5) {
+            // MQTT 5.0 3.14: fixed header 0xE0, the remaining length, reason code 0x8E (Session taken over, 3.14.2.1).
+            try testing.expect(old.last_len >= 3);
+            try testing.expectEqual(@as(u8, 0xE0), old.last[0]);
+            try testing.expectEqual(@as(usize, old.last_len - 2), old.last[1]);
+            try testing.expectEqual(@as(u8, 0x8E), old.last[2]);
+        }
         try testing.expectEqual(@as(u32, 0), first.refs.load(.acquire));
+        // and the DISCONNECT's write lock is given back
+        try testing.expect(first.tx_lock.tryLock());
+        first.tx_lock.unlock();
         b.remove(first);
     }
+}
+
+test "a take-over leaves a write that is in progress alone: no DISCONNECT while its tx_lock is held, the lock stays its holder's, the close still happens" {
+    var b = Broker.init(testing.allocator, .{});
+    defer b.deinit();
+    var buf: [128]u8 = undefined;
+    var old = LockProbeTransport{ .broker = &b };
+    const first = try b.accept(old.transport());
+    try b.feed(first, try packet.encodeConnect(&buf, .{ .client_id = "dup", .version = .v5 }));
+    try testing.expectEqual(Disposition.keep, try b.process(first, 0));
+    const greeted = old.writes;
+    // A writer that is blocked on the dead peer holds it (the doc comment of `tellSuperseded`).
+    try testing.expect(first.tx_lock.tryLock());
+
+    var t2 = TestTransport{};
+    const second = try b.accept(t2.transport());
+    try b.feed(second, try packet.encodeConnect(&buf, .{ .client_id = "dup", .version = .v5 }));
+    try testing.expectEqual(Disposition.keep, try b.process(second, 0));
+    try testing.expectEqual(greeted, old.writes);
+    try testing.expectEqual(@as(usize, 1), old.closes); // the close is what wakes that writer
+    try testing.expect(old.lock_was_free);
+    try testing.expect(!first.tx_lock.tryLock()); // still held by the writer, not released by the take-over
+    first.tx_lock.unlock();
+    try testing.expectEqual(@as(u32, 0), first.refs.load(.acquire));
+    b.remove(first);
 }
 
 test "Shared Subscription groups live in a trie: wildcard shapes, $-topics, many groups, pruning (R-MQ-7)" {
