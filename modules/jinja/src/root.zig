@@ -523,6 +523,7 @@ test {
     _ = @import("diag.zig");
     _ = @import("engine_test.zig");
     _ = @import("function_test.zig");
+    _ = @import("chain_scope_test.zig");
     _ = @import("scope_test.zig");
     _ = @import("mutation_test.zig");
     _ = @import("conform.zig");
