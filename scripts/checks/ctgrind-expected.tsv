@@ -269,7 +269,7 @@ oscore	ReleaseFast	unprotect	1	1	79c729b992a3b834	ed85db89e3d7e9fd
 # — its window select compiles to a jump in ReleaseFast. It must stay >= 1.
 isis	ReleaseFast	md5	1	0	efbf836496b72c10	348beddaddc06aa1
 isis	ReleaseFast	sha256	1	0	efbf836496b72c10	a8ea418331958712
-ssh	ReleaseFast	dh	1	4	29f0bdd973306afe	95639ff37028e502
+ssh	ReleaseFast	dh	1	4	d69dad3a4c0024cd	95639ff37028e502
 # Zig 0.17.0 (2026-10-18): ffpow 3 -> 17, still the positive control (>=1). 0.17 std ff pow's
 # table select is now `cmov(ct.eql(k, i+1))` (ff.zig `powWithEncodedExponentInternal` -> `cmov`) and compiles to a jump per
 # table entry (16) instead of 2 `eql` jumps: std ff pow leaks the secret exponent's window values
@@ -296,11 +296,11 @@ ssh	ReleaseFast	ffpow	1	>=1	NO-OWN-SRC	95639ff37028e502
 # montint's DynModint (the server-chosen prime; group14 and group16 primes
 # here) — 0 contexts in dyn/montint/limbs; the 2 in-file are stripLeadingZeros
 # on e and K (RFC 4251 §5 mpint length, as `dh`).
-ssh	ReleaseFast	gex	1	2	29f0bdd973306afe	2d8d321e6c103efe
+ssh	ReleaseFast	gex	1	2	d69dad3a4c0024cd	2d8d321e6c103efe
 # 2026-12-13: 20 -> 13. P-256 and P-384 run in the p256 / p384 modules (before: std). Left, read with
 # --stacks on both CPUs: P-256's scalar range verdict and two identity verdicts (base point, peer point),
 # then K's stripLeadingZeros / writeMpint on three curves (3, 3, 4). p384 and p521 declassify their own.
-ssh	ReleaseFast	ecdh	1	13	29f0bdd973306afe	8683e4aaf784b64c
+ssh	ReleaseFast	ecdh	1	13	d69dad3a4c0024cd	8683e4aaf784b64c
 # ssh pem / pemstd (2026-10-18): HostKey.fromOpenSSH on the ed25519 fixture with the base64
 # characters carrying only seed bits tainted (44 - 2 edge characters; the edges share bits with
 # the private string's 0x40 length and the public-key copy, and tainting them made every later
