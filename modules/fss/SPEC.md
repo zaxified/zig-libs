@@ -6,7 +6,7 @@
 
 **Scope:** mvp — google/distributed_point_functions and libfss (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-15 (195/201, 4 eq) · src cd3797a00f9bd6ea
+**Audit:** review 2026-09-09 · mutation 2026-12-15 (197/201, 4 eq) · src cd3797a00f9bd6ea
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, FSS_FUZZ) · ct 2026-09-09 (ctgrind)
 
@@ -236,7 +236,7 @@ a skip is never a pass.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
   and the delta runs after it.
 - **Delta mutation 2026-11-25:** 92 mutants over the changes since 2026-11-18; all 92 killed. `Dcf` got its first stack probe (5 burn sites). Three `Dcf` mutants (seed select, value tweak, value-child swap) re-instantiate the PRG in a way no reconstruction test can see; they are pinned by a golden SHA-256 of the key serialization (the module's own output, labelled so in the test).
-- **Delta mutation 2026-12-15:** 65 mutants over the changes since the 2026-11-25 run (about 11 % of the module's production lines): `wide.zig` (little-endian loads/stores and every call site in `dpf`, `dcf`, `idpf`, `prg`, `group`), the shared `selectSeed` / `selectBit` / `xorMasked` / `secretMask`, `Vector`'s chunked `prgWide`, `ZModWide` and `Tuple`. 60 killed by the existing tests (no test was added), 3 not observable by any test (the endianness conversions are the identity on a little-endian host, so they need a big-endian target; `selectBit`'s `|` and `^` agree because its two masks are disjoint), 2 open: dropping the `blackBox` barrier of `xorMasked` and the asm barrier of `secretMask` changes no value, so only ctgrind (`fss/gen`, `fss/eval`) can see them, and ctgrind was not run for this audit. Comptime-only code (`exact`, the chunk count and size in `prgWide`, `Tuple`'s offset table) has no runtime switch; its effects are the runtime shifts and chunk seeds mutated above.
+- **Delta mutation 2026-12-15:** 65 mutants over the changes since the 2026-11-25 run (about 11 % of the module's production lines): `wide.zig` (little-endian loads/stores and every call site in `dpf`, `dcf`, `idpf`, `prg`, `group`), the shared `selectSeed` / `selectBit` / `xorMasked` / `secretMask`, `Vector`'s chunked `prgWide`, `ZModWide` and `Tuple`. 60 killed by the existing tests (no test was added), 3 not observable by any test (the endianness conversions are the identity on a little-endian host, so they need a big-endian target; `selectBit`'s `|` and `^` agree because its two masks are disjoint), 2 killed by ctgrind only: dropping the `blackBox` barrier of `xorMasked` or the asm barrier of `secretMask` changes no value, and each mutant, applied alone, turned `fss/ReleaseFast/eval` from 0 contexts to 1 (`scripts/checks/ctgrind.sh --check fss`). Comptime-only code (`exact`, the chunk count and size in `prgWide`, `Tuple`'s offset table) has no runtime switch; its effects are the runtime shifts and chunk seeds mutated above.
 
 ## Distributed comparison (`dcf.zig`)
 
