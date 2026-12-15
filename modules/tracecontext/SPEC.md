@@ -177,7 +177,7 @@ Run: `scripts/modtest tracecontext` (the interop program is `zig build interop-t
   the three checked `@panic`s of `middleware()`.
 - **ctgrind:** n/a, trace ids are not secret.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
-- **Delta mutation 2026-12-15** (`fromCtx`, the `Held` slot, the frame copy of the outgoing `tracestate`, `setTyped` and its restore, the echo of the frame copy in `middlewareRun`; the doc-comment commits 85f8063e7 and ab01f1edb changed no code): 15 mutants, 15 killed, 0 open. Three needed new tests: a full typed-slot table is a 500 and the handler does not run; an outer middleware reads no context after the chain; an outer `TraceContext`'s context is back after an inner one returns.
+- **Delta mutation 2026-12-15** (`fromCtx`, the `Held` slot, the frame copy of the outgoing `tracestate`, `setTyped` and its restore, the echo of the frame copy in `middlewareRun`; the doc-comment commits 85f8063e7 and ab01f1edb changed no code): 15 mutants, 15 killed, 0 open. Three survivors needed new tests (two test blocks): a full typed-slot table is a 500 and the handler does not run; an outer middleware reads no context after the chain; an outer `TraceContext`'s context is back after an inner one returns.
 
 ## Performance
 

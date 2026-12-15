@@ -137,6 +137,7 @@ Run: `scripts/modtest requestid`. The tests sit in `src/root.zig`; most go throu
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25** (`validate`): 2 mutants, 2 killed, 0 open.
+- **Delta mutation 2026-12-15** (1ef091c1f, base fce375df4: `fromCtx`, the `Held` slot, `setTyped` and its restore, the `current()` copy in `middlewareRun`): 13 mutants, 13 killed, 0 open. Three survivors needed new tests (two test blocks): a full typed-slot table is a 500 and the handler does not run; an outer middleware reads no ID after the chain; an outer `RequestId`'s ID is back after an inner one returns.
 
 ## Performance
 
