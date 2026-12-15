@@ -6,7 +6,7 @@
 
 **Scope:** mvp — OpenMLS v0.9.0, RFC 9420 (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-11 · mutation 2026-12-05 (213/239, 26 eq) · src 7fa3628e520246e4
+**Audit:** review 2026-08-11 · mutation 2026-12-15 (236/281, 45 eq) · src 9d19f3142409a287
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean at `.scale` 8 = 25,000 runs each — a run is a whole group exchange, MLS_FUZZ) · ct 2026-10-10 (ctgrind: key schedule, secret tree + ratchets, PrivateMessage protect/decrypt, since 2026-11-21 `Group.protectApplication` from a real group; `ks` 0 / `tree` 0 / `priv` 2 / `group` 0 in-file — AEAD tag verdicts; `mldsa` ≤ 57, all std ML-DSA reference-level rejection/public contexts (2026-12-09); signing on `ct25519.signEd25519` since 2026-11-25; TreeKEM/HPKE via hpke)
 **Performance:** ref 0.49–0.72× OpenMLS 0.9.0 (openmls_rust_crypto 0.6.0) · fastest ? (measured 2026-11-25 in the bench shield, 5 rounds, wall time; suite 0x0001 application messages: protect+open 64 B 0.64×, 1 KiB 0.67×, 16 KiB 0.72×, protect alone 64 B 0.49×, 16 KiB 0.68×; Ed25519 on `ct25519` since 2026-11-25)
@@ -1660,6 +1660,21 @@ residues expected.
   `secrettree.zig`, `suite.zig` ("mutation 2026-11-25: …"). Unobservable: the credential-type overflow path (needs a
   ninth credential type; `Credential` has two arms), two secret-tree slot wipes followed by a `null` store that
   already zeroes the slot, and seven heap wipes right before `free` (see Backlog).
+- **Delta mutation 2026-12-15** (the code added since the 2026-11-25 run: the post-quantum KEM suites 0x0010-0x0017 and
+  ML-DSA suites 0x0020-0x0022 in `suite.zig` (`PqKem`, `MlDsa`, `kemKeyPairFromParts`), the `Nenc` width checks of
+  `kem_output` in `treekem.zig`, `welcome.zig` and `group.zig` (`externalInitSecret`), `isUnusableHpkeKey`, and the stack
+  wipes of KEM key pairs and path secrets; about 300 of ~8000 production lines, so a delta and not a whole run): 42
+  mutants, 23 killed, 19 unobservable, 0 open; 7 survived the old suite. The six `Nenc` checks (a `kem_output` one byte
+  short or long was never offered to `processUpdatePath`, `decryptGroupSecrets` or `externalInitSecret`; a long one would be
+  cut to its first `Nenc` bytes) and the `fromParts` mismatch of `processUpdatePath` under a PQ KEM got three new tests:
+  `kat_treekem_test.zig` (every vector suite, +1/-1 byte on every ciphertext, expected `Malformed` per RFC 9420 §7.6) and two
+  in `group.zig` ("mutation 2026-12-15: ...", widths from RFC 9180 `Nenc`, every PQ suite plus the default). Unobservable: 19
+  stack wipes (`wipeKemKeyPair`, path/node secrets, `next`, `path_secret`) that run inside an entry point already followed by
+  `burn.run`, so the dead-stack probes read the same residue with each wipe removed (a ReleaseFast schemata build, probes and
+  WipeSpy tests only); each would show once the entry's burn is shortened below its frame, which `stackprobe_test.zig`'s
+  residue rule already guards. Not mutated: the `ext_pub_buf` size (comptime, `1 + Npk` would fail the PQ external-join
+  test on its first key), the `@hasDecl` branches of `suite.zig` (comptime), `wipeSignatureKeyPair` (test-only caller),
+  the `ctgrind_harness.zig` changes.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 

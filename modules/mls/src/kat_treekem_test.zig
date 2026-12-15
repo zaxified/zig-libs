@@ -429,6 +429,28 @@ test "treekem.json: processUpdatePath yields byte-exact commit_secret + first pa
     inline for (suite.supported) |S| try processUpdatePaths(S);
 }
 
+/// `up` with every ciphertext's `kem_output` one byte shorter (`delta` -1) or
+/// longer (+1, a zero byte appended); everything it allocates is the arena's.
+fn widthTampered(arena: std.mem.Allocator, up: treekem.UpdatePath, delta: isize) !treekem.UpdatePath {
+    const nodes = try arena.alloc(treekem.UpdatePathNode, up.nodes.len);
+    for (up.nodes, nodes) |n, *out| {
+        const cts = try arena.alloc(treekem.HPKECiphertext, n.encrypted_path_secret.len);
+        out.* = .{ .encryption_key = n.encryption_key, .encrypted_path_secret = cts };
+        for (n.encrypted_path_secret, cts) |ct, *o| {
+            o.* = ct;
+            if (delta < 0) {
+                o.kem_output = ct.kem_output[0 .. ct.kem_output.len - 1];
+            } else {
+                const longer = try arena.alloc(u8, ct.kem_output.len + 1);
+                @memcpy(longer[0..ct.kem_output.len], ct.kem_output);
+                longer[ct.kem_output.len] = 0;
+                o.kem_output = longer;
+            }
+        }
+    }
+    return .{ .leaf_node = up.leaf_node, .nodes = nodes };
+}
+
 fn processUpdatePaths(comptime S: type) !void {
     if (!gate.treekem_core_implemented) return error.SkipZigTest;
 
@@ -483,6 +505,7 @@ fn processUpdatePaths(comptime S: type) !void {
             // (path_secret[0] of the chain it walks up).
             const up_path_secrets = up_entry.object.get("path_secrets").?.array.items;
 
+            var width_checked = false;
             for (leaves_private) |lp| {
                 const receiver_index: usize = @intCast(asI64(lp.object.get("index").?));
                 if (receiver_index == sender) continue;
@@ -514,6 +537,19 @@ fn processUpdatePaths(comptime S: type) !void {
                 };
                 const processed = try treekem.processUpdatePath(S, testing.allocator, &dt.tree, receiver, sender, update_path, group_context, &.{});
                 defer freeProcessed(testing.allocator, processed);
+
+                // mutation 2026-12-15: an HPKECiphertext whose kem_output is not
+                // `Nenc` wide is refused (RFC 9420 §7.6 / RFC 9180), a longer one
+                // too -- it would otherwise decrypt from its first `Nenc` bytes.
+                if (!width_checked) {
+                    width_checked = true;
+                    for ([_]isize{ -1, 1 }) |delta| {
+                        var tamper_arena = std.heap.ArenaAllocator.init(testing.allocator);
+                        defer tamper_arena.deinit();
+                        const bad = try widthTampered(tamper_arena.allocator(), update_path, delta);
+                        try testing.expectError(error.Malformed, treekem.processUpdatePath(S, testing.allocator, &dt.tree, receiver, sender, bad, group_context, &.{}));
+                    }
+                }
 
                 // commit_secret = path_secret[n+1] (one DeriveSecret(·,
                 // "path") past the root secret, RFC §12.4.2) — byte-exact.
