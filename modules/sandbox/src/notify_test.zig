@@ -246,6 +246,8 @@ test "notify: sendFd/recvFd carry a descriptor, close-on-exec on the receiving s
     try testing.expectError(error.NoDescriptor, notify.recvFd(sv[1]));
     // Two descriptors in one message: refused, and neither stays open here.
     const free_before = linux.dup(sv[0]);
+    const free_before2 = linux.dup(sv[0]);
+    _ = linux.close(@intCast(free_before2));
     _ = linux.close(@intCast(free_before));
     var byte: [1]u8 = .{0};
     var iov = [1]std.posix.iovec_const{.{ .base = &byte, .len = 1 }};
@@ -258,9 +260,13 @@ test "notify: sendFd/recvFd carry a descriptor, close-on-exec on the receiving s
     const msg: linux.msghdr_const = .{ .name = null, .namelen = 0, .iov = &iov, .iovlen = 1, .control = &ctl, .controllen = ctl.len, .flags = 0 };
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sendmsg(sv[0], &msg, 0)));
     try testing.expectError(error.NoDescriptor, notify.recvFd(sv[1]));
+    // Both slots are free again (a surplus descriptor left open would take the second one).
     const free_after = linux.dup(sv[0]);
+    const free_after2 = linux.dup(sv[0]);
+    _ = linux.close(@intCast(free_after2));
     _ = linux.close(@intCast(free_after));
     try testing.expectEqual(free_before, free_after);
+    try testing.expectEqual(free_before2, free_after2);
     // Peer closed: an error, never a descriptor.
     var q: [2]i32 = undefined;
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &q)));
@@ -858,6 +864,621 @@ test "notify: TSYNC puts the listener's filter on a thread that existed before, 
     // The notifying thread is the worker, not the thread that installed the filter.
     try testing.expect(req.pid != @as(u32, @intCast(rig.pid)));
     try rig.n.respond(req.id, .{ .value = 4242 });
+    const st = try rig.finish();
+    if (exitedWith(st, 120)) return error.SkipZigTest;
+    try testing.expect(exitedWith(st, 0));
+}
+
+// ── mutation-audit additions (whole-module run) ──────────────────────────────
+//
+// A supervisor in the test process answers every notified call of a forked
+// target: it lets the target see syscall results that an unprivileged process
+// never gets from a kernel (`getresuid` with one id off, `capget` with a
+// capability held, an EINTR that happens once), which is how the read-back of
+// `dropPrivileges` and the retry loops are driven without root.
+
+/// The two lowest free descriptor numbers right now (-1 when /dev/null cannot be opened).
+fn twoLowestFree() [2]i32 {
+    var fds: [2]i32 = .{ -1, -1 };
+    for (&fds) |*f| {
+        const rc = linux.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) break;
+        f.* = @intCast(rc);
+    }
+    for (fds) |f| if (f >= 0) {
+        _ = linux.close(f);
+    };
+    return fds;
+}
+
+fn lowestFree() i32 {
+    return twoLowestFree()[0];
+}
+
+/// Write `bytes` into the memory of the target `pid` at `addr` (the supervisor is its parent: ptrace access).
+fn poke(pid: i32, addr: u64, bytes: []const u8) !void {
+    var path: [40]u8 = undefined;
+    const p = try std.fmt.bufPrintSentinel(&path, "/proc/{d}/mem", .{pid}, 0);
+    const rc = linux.open(p, .{ .ACCMODE = .WRONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return error.OpenFailed;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const w = linux.pwrite(fd, bytes.ptr, bytes.len, @intCast(addr));
+    if (linux.errno(w) != .SUCCESS or w != bytes.len) return error.PokeFailed;
+}
+
+const Handler = *const fn (ctx: *anyopaque, req: Request, pid: i32) notify.Reply;
+
+/// Fork a target running `c.body` under a filter that notifies `rules` (everything else runs),
+/// answer each notification with `h`, return the target's wait status.
+fn supervise(rules: []const seccomp.Rule, c: Child, h: Handler, ctx: *anyopaque) !u32 {
+    const prog = try buildRules(rules, .allow);
+    defer testing.allocator.free(prog);
+    var rig = try Rig.start(prog, c);
+    errdefer rig.abort();
+    while (true) {
+        switch (try rig.n.wait(5000)) {
+            .notification => {},
+            .timeout => return error.NoNotification,
+            .hangup => break,
+        }
+        const req = rig.n.recv() catch |e| switch (e) {
+            error.TargetGone, error.Interrupted => continue,
+            else => return e,
+        };
+        rig.n.respond(req.id, h(ctx, req, rig.pid)) catch |e| if (e != error.TargetGone) return e;
+    }
+    return rig.finish();
+}
+
+fn notifyRule(s: linux.SYS) seccomp.Rule {
+    return .{ .sysno = s, .action = .user_notif };
+}
+
+// dropPrivileges: the read-back, id by id, and the capability sets one by one.
+
+const DropWorld = struct {
+    /// ruid, euid, suid, rgid, egid, sgid as the faked getresuid/getresgid report them.
+    ids: [6]u32 = .{ 4242, 4242, 4242, 4343, 4343, 4343 },
+    cap_eff: u32 = 0,
+    cap_perm: u32 = 0,
+};
+var g_drop_uid: u32 = 4242;
+
+fn bodyDrop() u8 {
+    root.dropPrivileges(.{ .uid = g_drop_uid, .gid = 4343 }) catch |e| return switch (e) {
+        error.SetIdFailed => 1,
+        error.DropNotEffective => 2,
+        error.MultipleThreads => 3,
+    };
+    return 0;
+}
+
+fn answerDrop(ctx: *anyopaque, req: Request, pid: i32) notify.Reply {
+    const w: *DropWorld = @ptrCast(@alignCast(ctx));
+    const endian = builtin.cpu.arch.endian();
+    if (req.nr == sysNr(.getresuid) or req.nr == sysNr(.getresgid)) {
+        const base: usize = if (req.nr == sysNr(.getresuid)) 0 else 3;
+        for (0..3) |i| {
+            var b: [4]u8 = undefined;
+            std.mem.writeInt(u32, &b, w.ids[base + i], endian);
+            poke(pid, req.args[i], &b) catch return .{ .errno = @backingInt(linux.E.FAULT) };
+        }
+        return .{ .value = 0 };
+    }
+    if (req.nr == sysNr(.capget)) {
+        // `cap_user_data_t data[2]`: { effective, permitted, inheritable } twice (capability.h).
+        var b: [24]u8 = @splat(0);
+        std.mem.writeInt(u32, b[0..4], w.cap_eff, endian);
+        std.mem.writeInt(u32, b[4..8], w.cap_perm, endian);
+        poke(pid, req.args[1], &b) catch return .{ .errno = @backingInt(linux.E.FAULT) };
+        return .{ .value = 0 };
+    }
+    return .{ .value = 0 }; // setgroups, setgid, setuid, getgroups: "done, no groups left"
+}
+
+test "dropPrivileges: each of real, effective, saved uid and gid decides alone, and so does each capability set (answers faked by a supervisor, no root)" {
+    try requireNotif();
+    if (builtin.cpu.arch != .x86_64 and builtin.cpu.arch != .aarch64) return error.SkipZigTest;
+    const calls = [_]seccomp.Rule{
+        notifyRule(.setgroups), notifyRule(.setgid),    notifyRule(.setuid), notifyRule(.getgroups),
+        notifyRule(.getresuid), notifyRule(.getresgid), notifyRule(.capget),
+    };
+    const Case = struct { w: DropWorld, uid: u32 = 4242, want: u8 };
+    var cases: [9]Case = undefined;
+    cases[0] = .{ .w = .{}, .want = 0 }; // everything as asked: a clean drop
+    for (0..6) |i| { // one id of six off by one: not effective, whichever it is
+        var w: DropWorld = .{};
+        w.ids[i] += 1;
+        cases[1 + i] = .{ .w = w, .want = 2 };
+    }
+    cases[7] = .{ .w = .{ .cap_eff = 1 }, .want = 2 }; // a capability still effective
+    cases[8] = .{ .w = .{ .cap_perm = 1 }, .want = 2 }; // a capability still permitted
+    for (cases, 0..) |c, i| {
+        var w = c.w;
+        g_drop_uid = c.uid;
+        const st = try supervise(&calls, .{ .body = bodyDrop }, answerDrop, &w);
+        if (!exitedWith(st, c.want)) {
+            std.debug.print("drop case {d}: wait status {d}, wanted exit {d}\n", .{ i, st, c.want });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // A root target keeps its capabilities by definition: the capability read-back is for the others.
+    var w: DropWorld = .{ .ids = .{ 0, 0, 0, 4343, 4343, 4343 }, .cap_eff = 1, .cap_perm = 1 };
+    g_drop_uid = 0;
+    try testing.expect(exitedWith(try supervise(&calls, .{ .body = bodyDrop }, answerDrop, &w), 0));
+}
+
+// dropCapabilityBoundingSet: one PR_CAPBSET_DROP per capability, in order, until the kernel says EINVAL.
+
+const CapLog = struct { calls: u32 = 0, in_order: bool = true, last: u64 = 0 };
+
+fn bodyCapbset() u8 {
+    root.dropCapabilityBoundingSet() catch return 1;
+    return 0;
+}
+
+fn answerCapbset(ctx: *anyopaque, req: Request, _: i32) notify.Reply {
+    const s: *CapLog = @ptrCast(@alignCast(ctx));
+    if (req.args[0] != 24) return .unsafe_continue; // PR_CAPBSET_DROP is 24 (prctl.h)
+    if (req.args[1] != s.calls) s.in_order = false;
+    s.calls += 1;
+    s.last = req.args[1];
+    // The kernel here "has" capabilities 0..40: capability 41 is past CAP_LAST_CAP.
+    return if (req.args[1] <= 40) .{ .value = 0 } else .{ .errno = @backingInt(linux.E.INVAL) };
+}
+
+test "dropCapabilityBoundingSet: drops capability 0, 1, 2 ... in order past a success and stops at the first EINVAL" {
+    try requireNotif();
+    var s: CapLog = .{};
+    const st = try supervise(&[_]seccomp.Rule{notifyRule(.prctl)}, .{ .body = bodyCapbset }, answerCapbset, &s);
+    try testing.expect(exitedWith(st, 0));
+    try testing.expect(s.in_order);
+    try testing.expectEqual(@as(u32, 42), s.calls); // 0..40 dropped, 41 refused
+    try testing.expectEqual(@as(u64, 41), s.last);
+}
+
+// threadCount: a read() that fails with EINTR once is read again, not "unknown".
+
+fn idleWorker() void {
+    while (true) sleepMs(50);
+}
+
+fn preSpawnIdle() void {
+    const t = std.Thread.spawn(.{}, idleWorker, .{}) catch linux.exit_group(120);
+    t.detach();
+}
+
+fn bodyDropWithThread() u8 {
+    root.dropPrivileges(.{ .uid = 4242, .gid = 4343 }) catch |e| return if (e == error.MultipleThreads) 0 else 1;
+    return 2;
+}
+
+const OnceEintr = struct { seen: bool = false };
+
+fn answerEintrOnce(ctx: *anyopaque, _: Request, _: i32) notify.Reply {
+    const s: *OnceEintr = @ptrCast(@alignCast(ctx));
+    if (!s.seen) {
+        s.seen = true;
+        return .{ .errno = @backingInt(linux.E.INTR) };
+    }
+    return .unsafe_continue;
+}
+
+test "dropPrivileges: an EINTR on the read of /proc/self/status is retried, the second thread is still found" {
+    try requireNotif();
+    var s: OnceEintr = .{};
+    const st = try supervise(&[_]seccomp.Rule{notifyRule(.read)}, .{ .pre = preSpawnIdle, .body = bodyDropWithThread }, answerEintrOnce, &s);
+    if (exitedWith(st, 120)) return error.SkipZigTest; // no threads here
+    try testing.expect(s.seen);
+    try testing.expect(exitedWith(st, 0));
+}
+
+// sendFd: an EINTR on sendmsg is retried (the rule lets the hand-over's own sendmsg, on another fd, through).
+
+fn bodySendEintr() u8 {
+    var sv: [2]i32 = undefined;
+    if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &sv)) != .SUCCESS) return 1;
+    if (linux.errno(linux.dup3(sv[0], 200, 0)) != .SUCCESS) return 2;
+    var p: [2]i32 = undefined;
+    if (linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true })) != .SUCCESS) return 3;
+    notify.sendFd(200, p[0]) catch return 4;
+    const got = notify.recvFd(sv[1]) catch return 5;
+    return if (got >= 0) 0 else 6;
+}
+
+test "notify.sendFd: an EINTR from sendmsg is retried, the descriptor still arrives" {
+    try requireNotif();
+    var s: OnceEintr = .{};
+    const rules = [_]seccomp.Rule{.{
+        .sysno = .sendmsg,
+        .when = &.{.{ .arg = 0, .op = .eq, .width = .u32, .value = 200 }},
+        .action = .user_notif,
+    }};
+    const st = try supervise(&rules, .{ .body = bodySendEintr }, answerEintrOnce, &s);
+    try testing.expect(s.seen);
+    try testing.expect(exitedWith(st, 0));
+}
+
+// allowPath: the O_PATH descriptor is close-on-exec while it lives.
+
+fn bodyAllowPath() u8 {
+    var rs = root.Ruleset.init() catch return 1;
+    defer rs.deinit();
+    rs.allowPath("/", root.Ruleset.access.read_only) catch return 2;
+    return 0;
+}
+
+const FdFlags = struct { flags: ?u32 = null };
+
+fn fdinfoFlags(pid: u32, fd: i32) ?u32 {
+    var ip: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&ip, "/proc/{d}/fdinfo/{d}", .{ pid, fd }, 0) catch return null;
+    const ofd = linux.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(ofd) != .SUCCESS) return null;
+    const f: i32 = @intCast(ofd);
+    defer _ = linux.close(f);
+    var txt: [512]u8 = undefined;
+    const got = linux.read(f, &txt, txt.len);
+    if (linux.errno(got) != .SUCCESS) return null;
+    var it = std.mem.splitScalar(u8, txt[0..got], '\n');
+    while (it.next()) |line| {
+        // "flags:\t02100000": the octal open flags (proc(5)).
+        if (std.mem.startsWith(u8, line, "flags:")) return std.fmt.parseInt(u32, std.mem.trim(u8, line[6..], " \t"), 8) catch null;
+    }
+    return null;
+}
+
+fn answerStatx(ctx: *anyopaque, req: Request, pid: i32) notify.Reply {
+    const s: *FdFlags = @ptrCast(@alignCast(ctx));
+    const dirfd: i32 = @bitCast(@as(u32, @truncate(req.args[0])));
+    s.flags = fdinfoFlags(@intCast(pid), dirfd);
+    return .unsafe_continue;
+}
+
+test "Ruleset.allowPath opens its descriptor O_PATH and close-on-exec" {
+    try requireNotif();
+    if (linux.errno(linux.syscall3(.landlock_create_ruleset, 0, 0, 1)) != .SUCCESS) return error.SkipZigTest;
+    var s: FdFlags = .{};
+    const st = try supervise(&[_]seccomp.Rule{notifyRule(.statx)}, .{ .body = bodyAllowPath }, answerStatx, &s);
+    try testing.expect(exitedWith(st, 0));
+    const flags = s.flags orelse return error.TestUnexpectedResult;
+    const o_cloexec: u32 = @bitCast(linux.O{ .CLOEXEC = true });
+    const o_path: u32 = @bitCast(linux.O{ .PATH = true });
+    try testing.expect(flags & o_cloexec != 0);
+    try testing.expect(flags & o_path != 0);
+}
+
+// ── the supervisor's own side ────────────────────────────────────────────────
+
+fn bodyIdle() u8 {
+    sleepMs(400);
+    return 0;
+}
+
+fn onAlrm(_: linux.SIG) callconv(.c) void {}
+
+fn armTimerMs(ms: isize) void {
+    const itimerval = extern struct { interval: linux.timeval, value: linux.timeval };
+    var it: itimerval = .{
+        .interval = .{ .sec = 0, .usec = 0 },
+        .value = .{ .sec = 0, .usec = ms * 1000 },
+    };
+    _ = linux.syscall3(.setitimer, @intCast(@backingInt(linux.ITIMER.REAL)), @intFromPtr(&it), 0);
+}
+
+test "notify: a signal ends wait() and recv() with Interrupted, not with Failed" {
+    try requireNotif();
+    const prog = try buildRules(&notify_getppid, .allow);
+    defer testing.allocator.free(prog);
+    var rig = try Rig.start(prog, .{ .body = bodyIdle });
+    errdefer rig.abort();
+    var act: linux.Sigaction = .{ .handler = .{ .handler = onAlrm }, .mask = linux.sigemptyset(), .flags = 0 }; // no SA_RESTART
+    var old: linux.Sigaction = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.ALRM, &act, &old)));
+    defer _ = linux.sigaction(.ALRM, &old, null);
+    armTimerMs(40);
+    try testing.expectError(error.Interrupted, rig.n.wait(3000));
+    armTimerMs(40);
+    try testing.expectError(error.Interrupted, rig.n.recv());
+    armTimerMs(0);
+    try testing.expect(exitedWith(try rig.finish(), 0));
+}
+
+test "notify.kernelSizes agrees with the raw SECCOMP_GET_NOTIF_SIZES" {
+    var raw: notify.Sizes = undefined;
+    const rc = linux.syscall3(.seccomp, linux.SECCOMP.GET_NOTIF_SIZES, 0, @intFromPtr(&raw));
+    if (linux.errno(rc) != .SUCCESS) {
+        try testing.expectEqual(@as(?notify.Sizes, null), notify.kernelSizes());
+        return;
+    }
+    const got = notify.kernelSizes() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(raw, got);
+}
+
+test "notify.Notifier.close closes the descriptor and forgets it" {
+    var p: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true })));
+    defer _ = linux.close(p[1]);
+    var n: Notifier = .{ .fd = p[0], .sizes = std.mem.zeroes(notify.Sizes) };
+    n.close();
+    try testing.expectEqual(@as(i32, -1), n.fd);
+    try testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(p[0], linux.F.GETFD, 0)));
+}
+
+test "notify.addFd: a descriptor that is no listener is Unsupported (ENOTTY), a closed source is BadDescriptor" {
+    var p: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true })));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    const not_a_listener: Notifier = .{ .fd = p[0], .sizes = std.mem.zeroes(notify.Sizes) };
+    try testing.expectError(error.Unsupported, not_a_listener.addFd(1, p[1], .{}));
+    try requireNotif();
+    const prog = try buildRules(&notify_getppid, .allow);
+    defer testing.allocator.free(prog);
+    var rig = try Rig.start(prog, .{ .body = bodyIdle });
+    errdefer rig.abort();
+    const closed = lowestFree();
+    try testing.expectError(error.BadDescriptor, rig.n.addFd(1, closed, .{}));
+    try testing.expect(exitedWith(try rig.finish(), 0));
+}
+
+fn preLowLimit() void {
+    root.setLimit(.NOFILE, 24, 24) catch linux.exit_group(100);
+}
+
+fn bodyExhaust() u8 {
+    const z = linux.open("/dev/null", .{ .ACCMODE = .RDONLY }, 0);
+    if (linux.errno(z) != .SUCCESS) return 1;
+    var i: u32 = 0;
+    while (linux.errno(linux.dup(@intCast(z))) == .SUCCESS) : (i += 1) if (i > 100) return 2;
+    const rc = sys0(.getppid);
+    return if (rc == -@as(isize, @backingInt(linux.E.PERM))) 0 else 3;
+}
+
+test "notify.addFd: a target with no descriptor number left gives TooManyFiles" {
+    try requireNotif();
+    const prog = try buildRules(&notify_getppid, .allow);
+    defer testing.allocator.free(prog);
+    var rig = try Rig.start(prog, .{ .pre = preLowLimit, .body = bodyExhaust });
+    errdefer rig.abort();
+    var p: [2]i32 = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&p, .{ .CLOEXEC = true })));
+    defer _ = linux.close(p[0]);
+    defer _ = linux.close(p[1]);
+    const req = try next(&rig.n);
+    try testing.expectError(error.TooManyFiles, rig.n.addFd(req.id, p[0], .{}));
+    try rig.n.respond(req.id, .{ .errno = @backingInt(linux.E.PERM) });
+    try testing.expect(exitedWith(try rig.finish(), 0));
+}
+
+test "notify: Request.flags is 0, instruction_pointer follows the syscall instruction, and a recv sized for another kernel's struct fails" {
+    try requireNotif();
+    const prog = try buildRules(&notify_getppid, .allow);
+    defer testing.allocator.free(prog);
+    var rig = try Rig.start(prog, .{ .body = bodyValue });
+    errdefer rig.abort();
+    switch (try rig.n.wait(5000)) {
+        .notification => {},
+        else => return error.NoNotification,
+    }
+    // The ioctl number carries the struct size: a Notifier that believes in
+    // a larger struct asks for a command this kernel does not have.
+    var other = rig.n;
+    other.sizes.notif += 8;
+    try testing.expectError(error.Failed, other.recv());
+    const req = try rig.n.recv();
+    try testing.expectEqual(@as(u32, 0), req.flags); // seccomp_unotify(2): flags is 0 for now
+    // The instruction after `syscall` (x86-64: 0F 05) / `svc #0` (aarch64: D4000001).
+    switch (builtin.cpu.arch) {
+        .x86_64 => {
+            var ins: [2]u8 = undefined;
+            try testing.expectEqual(@as(usize, 2), try rig.n.readTarget(&req, req.instruction_pointer - 2, &ins));
+            try testing.expectEqualSlices(u8, &.{ 0x0f, 0x05 }, &ins);
+        },
+        .aarch64 => {
+            var ins: [4]u8 = undefined;
+            try testing.expectEqual(@as(usize, 4), try rig.n.readTarget(&req, req.instruction_pointer - 4, &ins));
+            try testing.expectEqualSlices(u8, &.{ 0x01, 0x00, 0x00, 0xd4 }, &ins);
+        },
+        else => {},
+    }
+    try rig.n.respond(req.id, .{ .value = 4242 });
+    try testing.expect(exitedWith(try rig.finish(), 0));
+}
+
+// readTarget: how it opens the memory, that it closes it, and that the id is checked before the first byte.
+
+var g_probe: [8]u8 = "PROBE123".*;
+
+fn bodyProbe() u8 {
+    _ = sys0(.getppid);
+    sleepMs(800); // alive after the answer: its memory can still be read
+    return 0;
+}
+
+const MemProbe = struct {
+    found: bool = false,
+    flags: u32 = 0,
+
+    fn hook(ctx: ?*anyopaque) void {
+        const self: *MemProbe = @ptrCast(@alignCast(ctx.?));
+        const pid = linux.getpid();
+        var n: i32 = 0;
+        while (n < 128) : (n += 1) {
+            var p: [40]u8 = undefined;
+            const pp = std.fmt.bufPrintSentinel(&p, "/proc/self/fd/{d}", .{n}, 0) catch return;
+            var link: [64]u8 = undefined;
+            const rc = linux.readlink(pp, &link, link.len);
+            if (linux.errno(rc) != .SUCCESS) continue;
+            if (!std.mem.endsWith(u8, link[0..rc], "/mem") or !std.mem.startsWith(u8, link[0..rc], "/proc/")) continue;
+            if (std.mem.startsWith(u8, link[0..rc], "/proc/self/") or std.mem.startsWith(u8, link[0..rc], "/proc/thread-self/")) continue;
+            if (fdinfoFlags(@intCast(pid), n)) |f| {
+                self.flags = f;
+                self.found = true;
+            }
+            return;
+        }
+    }
+};
+
+const Responder = struct {
+    n: *const Notifier,
+    id: u64,
+    fn go(ctx: ?*anyopaque) void {
+        const self: *Responder = @ptrCast(@alignCast(ctx.?));
+        self.n.respond(self.id, .{ .value = 0 }) catch {};
+        waitInvalid(self.n, self.id) catch {};
+    }
+};
+
+test "notify.readTarget: opens /proc/<pid>/mem read-only and close-on-exec, closes it again, reads nothing once the id is invalid" {
+    try requireNotif();
+    const prog = try buildRules(&notify_getppid, .allow);
+    defer testing.allocator.free(prog);
+    var rig = try Rig.start(prog, .{ .body = bodyProbe });
+    errdefer rig.abort();
+    const req = try next(&rig.n);
+    // (a) the descriptor, while it is open and afterwards
+    var probe: MemProbe = .{};
+    const before = twoLowestFree();
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 8), try rig.n.readTargetWith(&req, @intFromPtr(&g_probe), &buf, .{ .ctx = &probe, .after_open = MemProbe.hook }));
+    try testing.expectEqualStrings("PROBE123", &buf);
+    try testing.expect(probe.found);
+    const o_cloexec: u32 = @bitCast(linux.O{ .CLOEXEC = true });
+    try testing.expectEqual(@as(u32, 0), probe.flags & 3); // O_RDONLY
+    try testing.expect(probe.flags & o_cloexec != 0);
+    try testing.expectEqualSlices(i32, &before, &twoLowestFree());
+    // (b) the id turns invalid right after the open while the target still lives: the first
+    // check refuses before a byte is read (the second check alone would wipe, not refuse).
+    var resp: Responder = .{ .n = &rig.n, .id = req.id };
+    var buf2: [8]u8 = @splat(0xAA);
+    try testing.expectError(error.TargetGone, rig.n.readTargetWith(&req, @intFromPtr(&g_probe), &buf2, .{ .ctx = &resp, .after_open = Responder.go }));
+    try testing.expectEqualSlices(u8, &@as([8]u8, @splat(0xAA)), &buf2);
+    try testing.expect(exitedWith(try rig.finish(), 0));
+}
+
+// takeFrom / findListenerFd, in a process that holds its own listener.
+
+var g_errno_prog: []const root.SockFilter = &.{};
+
+fn childTake() void {
+    alarm(10);
+    root.noNewPrivs() catch linux.exit_group(101);
+    const n = seccomp.installListener(g_allow_prog, .{}) catch linux.exit_group(102);
+    const pid = linux.getpid();
+    // `limit` is exclusive: the listener is found below n.fd + 1, not below n.fd.
+    if (Notifier.findListenerFd(pid, @intCast(n.fd)) != null) linux.exit_group(10);
+    if (Notifier.findListenerFd(pid, @intCast(n.fd + 1)) != n.fd) linux.exit_group(11);
+    // A descriptor number the process does not have.
+    if (Notifier.takeFrom(pid, 999)) |_| linux.exit_group(12) else |e| if (e != error.TakeFailed) linux.exit_group(13);
+    const before = twoLowestFree();
+    var t = Notifier.takeFrom(pid, n.fd) catch |e| linux.exit_group(if (e == error.TakeFailed) 120 else 14);
+    if (t.fd != before[1]) linux.exit_group(15);
+    if (lowestFree() != before[0]) linux.exit_group(16); // the pidfd was closed again
+    t.close();
+    // `fromFd` refused (no answer from seccomp(2)): the descriptor taken is closed again.
+    seccomp.install(g_errno_prog) catch linux.exit_group(103);
+    if (Notifier.takeFrom(pid, n.fd)) |_| linux.exit_group(17) else |e| if (e != error.Unsupported) linux.exit_group(18);
+    const after = twoLowestFree();
+    if (after[0] != before[0] or after[1] != before[1]) linux.exit_group(19);
+    linux.exit_group(0);
+}
+
+fn runForked(child: *const fn () void) !u32 {
+    const rc = linux.fork();
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    if (rc == 0) {
+        child();
+        linux.exit_group(0);
+    }
+    return reap(@intCast(@as(isize, @bitCast(rc))));
+}
+
+test "notify: takeFrom refuses a missing descriptor, closes its pidfd, closes what it took when the sizes cannot be had; findListenerFd's limit is exclusive" {
+    try requireNotif();
+    const prog = try buildRules(&.{}, .allow);
+    defer testing.allocator.free(prog);
+    g_allow_prog = prog;
+    const eprog = try buildRules(&[_]seccomp.Rule{.{ .sysno = .seccomp, .action = .{ .errno = 1 } }}, .allow);
+    defer testing.allocator.free(eprog);
+    g_errno_prog = eprog;
+    const st = try runForked(childTake);
+    if (exitedWith(st, 120)) return error.SkipZigTest; // no ptrace permission over itself (container)
+    if (!exitedWith(st, 0)) {
+        std.debug.print("childTake: wait status {d}\n", .{st});
+        return error.TestUnexpectedResult;
+    }
+}
+
+// installListener's own errors, and TSYNC off by default.
+
+fn childListenerTwice() void {
+    alarm(10);
+    root.noNewPrivs() catch linux.exit_group(101);
+    _ = seccomp.installListener(g_allow_prog, .{}) catch linux.exit_group(102);
+    // One listener per filter chain.
+    if (seccomp.installListener(g_allow_prog, .{})) |_| linux.exit_group(1) else |e| if (e != error.ListenerExists) linux.exit_group(2);
+    linux.exit_group(0);
+}
+
+fn childNoNnp() void {
+    alarm(10);
+    if (linux.prctl(@backingInt(linux.PR.GET_NO_NEW_PRIVS), 0, 0, 0, 0) == 1) linux.exit_group(120);
+    if (seccomp.installListener(g_allow_prog, .{})) |_| linux.exit_group(121) else |e| if (e != error.NoNewPrivsRequired) linux.exit_group(2);
+    linux.exit_group(0);
+}
+
+test "seccomp.installListener: a second listener on one chain is ListenerExists, no no_new_privs is NoNewPrivsRequired" {
+    try requireNotif();
+    const prog = try buildRules(&.{}, .allow);
+    defer testing.allocator.free(prog);
+    g_allow_prog = prog;
+    const st = try runForked(childListenerTwice);
+    if (!exitedWith(st, 0)) {
+        std.debug.print("childListenerTwice: wait status {d}\n", .{st});
+        return error.TestUnexpectedResult;
+    }
+    const st2 = try runForked(childNoNnp);
+    if (exitedWith(st2, 120) or exitedWith(st2, 121)) return error.SkipZigTest; // already no_new_privs, or privileged
+    try testing.expect(exitedWith(st2, 0));
+}
+
+fn plainWorker() void {
+    while (!g_release.load(.acquire)) sleepMs(1);
+    // Not covered by a filter installed without TSYNC: the real getppid answers.
+    const rc = sys0(.getppid);
+    g_b_done.store(if (rc == g_parent_pid) 1 else -1, .release);
+}
+
+fn prePlain() void {
+    const t = std.Thread.spawn(.{}, plainWorker, .{}) catch linux.exit_group(120);
+    t.detach();
+}
+
+fn bodyPlain() u8 {
+    g_release.store(true, .release);
+    var i: u32 = 0;
+    while (g_b_done.load(.acquire) == 0) : (i += 1) {
+        if (i > 5000) return 1;
+        sleepMs(1);
+    }
+    return if (g_b_done.load(.acquire) == 1) 0 else 2;
+}
+
+test "notify: without tsync a thread that existed before the install is not under the filter" {
+    try requireNotif();
+    g_release.store(false, .release);
+    g_b_done.store(0, .release);
+    g_parent_pid = linux.getpid();
+    const prog = try buildRules(&notify_getppid, .allow);
+    defer testing.allocator.free(prog);
+    var rig = try Rig.start(prog, .{ .pre = prePlain, .body = bodyPlain });
+    errdefer rig.abort();
+    // The worker's getppid runs at once and is nobody's notification: the
+    // first thing the supervisor hears is that the target is gone.
+    try testing.expectEqual(notify.Readiness.hangup, try rig.n.wait(3000));
     const st = try rig.finish();
     if (exitedWith(st, 120)) return error.SkipZigTest;
     try testing.expect(exitedWith(st, 0));
