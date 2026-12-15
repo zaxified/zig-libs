@@ -6,7 +6,7 @@
 
 **Scope:** core — LibreQoS v2.2 shaping-tree generation (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after several classifiers per subscriber + HTB burst/cburst/prio/quantum knobs)
 
-**Audit:** review 2026-08-06 · mutation 2026-10-05 (28/30, 2 eq) · src ?
+**Audit:** review 2026-08-06 · mutation 2026-12-15 (188/200, 12 eq) · src 745937190eda7f85
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CPU/queue planning (keyword review, 2026-10-07)
 
@@ -224,12 +224,30 @@ Run: `scripts/modtest tcplan`. Everything is pure logic, so the tests need no pr
 - **External:** one byte-identity check against stock iproute2 requests for a dual-stack circuit with every HTB knob set
   (see Anchoring; producer `tools/capture_dualstack.sh`).
 - **Fuzz:** none (no fuzz obligation under check-fuzz; pure planner over a typed topology).
+- **Whole-module mutation run (2026-12-15):** 200 mutants over every production function of `handles.zig`,
+  `topology.zig`, `plan.zig` and `compile.zig`: handle constants and counters (start, step, ceiling, skipped reserved major),
+  `Match.ethType`/`prefixValid`/`overlaps`/`samePrefix`, `effectiveCeil`, `isLeaf`, `mbit`, `Operation` accessors and
+  `buildRequest` arguments, both plan self-checks, every validation of `compile` (each conjunct, boundary and the error
+  name), the three emit phases (handles, parents, rates, knobs, filter prio and parent), the name check, and the overlap
+  sort key (`MatchKey.of`, its comparator, the neighbour scan) and `flowerFor`. 188 killed, 12 equivalent: the 0x7F
+  masks (the shift is 1..7, bit 7 of either constant is shifted out), the extra iteration of the assignment loop,
+  the interior-node filter skip (an interior `Resolved.match` is always empty), the raw `ceil_bps` against `effectiveCeil()`
+  (`tc.HtbClass` documents ceil 0 as the rate: same request bytes), `>` for `>=` at `len == lo+8` (mask 0xFF), the `< 1` for `< 2`
+  guard of the neighbour scan, and five choices of the overlap sort that do not matter: each key's start lies inside its own
+  prefix range, so for a nested pair every element sorted between the two starts inside the outer range and overlaps it,
+  whatever the tie-break, the group order or the host-byte clearing. New tests, expected values from the definitions in this SPEC
+  and from netlink/iproute2 flag semantics: a quadratic all-pairs reference for `OverlappingMatch` over 20 000 random classifier
+  sets (written from "same family and direction, one prefix covers the other", both outcomes reached over 2 000 times; it killed the
+  sort-key mutants that the two-element tests missed), `buildRequest` carrying `create` (`replace` is NLM_F_CREATE|NLM_F_REPLACE, `add`
+  NLM_F_CREATE|NLM_F_EXCL; the oracle test ran only `.add`), `findHandleCollision` past filter ops (installing no handle),
+  and `overlaps` across families and over IPv6 directions. Without a mutant: `meta`, constants, the `deinit` poisoning,
+  `Resolved` field defaults, the `.cake`/`.htb` pass-through of the spec. `ceil_bps` below `rate_bps` is not refused (see Backlog).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
 
 ## Backlog / deferred
 
-None open.
+- **`ceil_bps != 0 and ceil_bps < rate_bps` compiles today** (`src/compile.zig`, `assign()`, which checks only the parent ceiling; tc-htb(8) states no such constraint). Refuse it as a typed error (e.g. `CeilBelowRate`, since a guarantee above the maximum cannot be honoured) or keep accepting: owner decision; found by the 2026-12-15 mutation run.
 
 ## Roadmap
 

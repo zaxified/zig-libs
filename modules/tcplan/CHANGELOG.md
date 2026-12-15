@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-15** — Tests: whole-module mutation run (200 mutants, 188 killed, 12 eq); an all-pairs reference for `OverlappingMatch`, `create` pass-through and handle-collision tests added; no source change.
 - **2026-10-06** — ADDED: several classifiers per subscriber and HTB class knobs. **BREAKING:**
   `Node.match` is now `[]const Match` (was `?Match`): write `.match = &.{m}` for one entry,
   `&.{v4, v6}` for a dual-stack circuit; each entry becomes one `flower` filter into the

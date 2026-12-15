@@ -251,3 +251,16 @@ test "match ethertype + mbit helper" {
     try testing.expectEqual(@as(u64, 125_000), mbit(1));
     try testing.expectEqual(@as(u64, 1_000_000_000), mbit(8000));
 }
+
+test "match overlap: a different family never overlaps, whichever side asks" {
+    // Same address bytes and direction, but IPv6 vs IPv4: no packet is both.
+    const v4: Match = .{ .ipv4 = .{ .addr = @splat(0), .prefix_len = 0 } };
+    const v6: Match = .{ .ipv6 = .{ .addr = @splat(0), .prefix_len = 0 } };
+    try testing.expect(!v4.overlaps(v6));
+    try testing.expect(!v6.overlaps(v4));
+    // Direction is part of the key for IPv6 too: a src and a dst match never collide.
+    const v6_src: Match = .{ .ipv6 = .{ .addr = @splat(1), .dir = .src } };
+    const v6_dst: Match = .{ .ipv6 = .{ .addr = @splat(1), .dir = .dst } };
+    try testing.expect(!v6_src.overlaps(v6_dst));
+    try testing.expect(v6_src.overlaps(v6_src));
+}
