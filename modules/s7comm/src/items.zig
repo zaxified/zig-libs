@@ -682,6 +682,102 @@ test "writer refuses to overflow the caller's buffer" {
     try testing.expectError(error.BufferTooSmall, w.add(.byte_word_dword, &[_]u8{ 1, 2 }));
 }
 
+test "element widths of the transport sizes (IEC 61131-3 widths: TOD 4, DATE_AND_TIME 8)" {
+    try testing.expectEqual(@as(?u16, 1), TransportSize.bit.elementBytes());
+    try testing.expectEqual(@as(?u16, 1), TransportSize.byte.elementBytes());
+    try testing.expectEqual(@as(?u16, 2), TransportSize.word.elementBytes());
+    try testing.expectEqual(@as(?u16, 4), TransportSize.dword.elementBytes());
+    try testing.expectEqual(@as(?u16, 4), TransportSize.tod.elementBytes());
+    try testing.expectEqual(@as(?u16, 8), TransportSize.dt.elementBytes());
+}
+
+test "counter and timer areas address elements: byteOffset is the raw address, bitOffset 0" {
+    const c: Item = .{ .transport_size = .counter, .count = 1, .area = .counter, .address = 13 };
+    try testing.expectEqual(@as(u32, 13), c.byteOffset());
+    try testing.expectEqual(@as(u3, 0), c.bitOffset());
+    const t: Item = .{ .transport_size = .timer, .count = 1, .area = .timer, .address = 6 };
+    try testing.expectEqual(@as(u32, 6), t.byteOffset());
+    try testing.expectEqual(@as(u3, 0), t.bitOffset());
+    // Address 29 in a byte area is bit 5 of byte 3.
+    const d: Item = .{ .transport_size = .bit, .count = 1, .area = .db, .address = 29 };
+    try testing.expectEqual(@as(u32, 3), d.byteOffset());
+    try testing.expectEqual(@as(u3, 5), d.bitOffset());
+}
+
+test "Item.encode needs twelve octets, Item.decode checks the two spec octets before the length" {
+    const it: Item = .{ .count = 1, .area = .db, .address = 0 };
+    var buf: [12]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, it.encode(buf[0..11]));
+    _ = try it.encode(&buf);
+    try testing.expectError(error.BadVarSpec, Item.decode(&[_]u8{ 0x13, 0x0A }));
+    try testing.expectError(error.BadSpecLength, Item.decode(&[_]u8{ 0x12, 0x05 }));
+    try testing.expectError(error.ShortItem, Item.decode(&[_]u8{ 0x12, 0x0A }));
+    try testing.expectError(error.ShortItem, Item.decode(buf[0..11]));
+    try testing.expectError(error.ShortItem, Item.decode(buf[0..1]));
+}
+
+test "length fields: 16-bit ceiling in bits for bit-counted sizes, in octets otherwise" {
+    // 8191 octets = 65528 bits fits, 8192 octets = 65536 bits does not.
+    try testing.expectEqual(@as(u16, 65528), try encodeLength(.byte_word_dword, 8191));
+    try testing.expectError(error.BadDataLength, encodeLength(.byte_word_dword, 8192));
+    // Octet-counted sizes carry the length itself: 0xFFFF fits, 0x10000 does not.
+    try testing.expectEqual(@as(u16, 0xFFFF), try encodeLength(.octet_string, 0xFFFF));
+    try testing.expectError(error.BadDataLength, encodeLength(.octet_string, 0x10000));
+}
+
+test "DataBlockWriter: exact-fit buffers succeed, one octet less is BufferTooSmall" {
+    var b5: [5]u8 = undefined;
+    var w: DataBlockWriter = .{ .out = &b5 };
+    try w.add(.byte_word_dword, &[_]u8{0x7E}); // 4 + 1
+    try testing.expectEqual(@as(usize, 5), w.written().len);
+    var b4: [4]u8 = undefined;
+    var w4: DataBlockWriter = .{ .out = &b4 };
+    try testing.expectError(error.BufferTooSmall, w4.add(.byte_word_dword, &[_]u8{0x7E}));
+    // addBit: five octets.
+    var wb: DataBlockWriter = .{ .out = &b5 };
+    try wb.addBit(true);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0x03, 0x00, 0x01, 0x01 }, wb.written());
+    var wb4: DataBlockWriter = .{ .out = b5[0..4] };
+    try testing.expectError(error.BufferTooSmall, wb4.addBit(true));
+    // addError: four octets.
+    var we: DataBlockWriter = .{ .out = &b4 };
+    try we.addError(.object_does_not_exist, 0);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x0A, 0x00, 0x00, 0x00 }, we.written());
+    var we3: DataBlockWriter = .{ .out = b4[0..3] };
+    try testing.expectError(error.BufferTooSmall, we3.addError(.object_does_not_exist, 0));
+    // addReturnCode: one octet each, in order.
+    var wr: DataBlockWriter = .{ .out = b4[0..2] };
+    try wr.addReturnCode(.success);
+    try wr.addReturnCode(.invalid_address);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0x05 }, wr.written());
+    try testing.expectError(error.BufferTooSmall, wr.addReturnCode(.success));
+}
+
+test "DataBlockWriter: an odd item is padded before the next one, also after a bit item" {
+    var buf: [32]u8 = undefined;
+    var w: DataBlockWriter = .{ .out = &buf };
+    try w.addBit(true); // 5 octets, odd
+    try w.add(.byte_word_dword, &[_]u8{ 0xAA, 0xBB });
+    try testing.expectEqualSlices(
+        u8,
+        &[_]u8{ 0xFF, 0x03, 0x00, 0x01, 0x01, 0x00, 0xFF, 0x04, 0x00, 0x10, 0xAA, 0xBB },
+        w.written(),
+    );
+    // The pad is needed before an error item too, and the buffer must have room for it.
+    var tight: [5]u8 = undefined;
+    var wt: DataBlockWriter = .{ .out = &tight };
+    try wt.add(.byte_word_dword, &[_]u8{0x01});
+    try testing.expectError(error.BufferTooSmall, wt.add(.byte_word_dword, &.{}));
+    // A failed add does not pad twice when retried with something that fits.
+    var roomy: [16]u8 = undefined;
+    var wr: DataBlockWriter = .{ .out = &roomy };
+    try wr.add(.byte_word_dword, &[_]u8{0x01}); // pos 5, pad pending
+    var too_big: [32]u8 = @splat(0);
+    try testing.expectError(error.BufferTooSmall, wr.add(.byte_word_dword, &too_big)); // pad written, pos 6
+    try wr.addError(.access_denied, 0);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x03, 0x00, 0x00, 0x00 }, wr.written()[6..]);
+}
+
 test "payloadBytes covers the element widths" {
     try testing.expectEqual(@as(u32, 4), (try Item.at(.db, 1, 0, 0, .byte, 4)).payloadBytes().?);
     try testing.expectEqual(@as(u32, 8), (try Item.at(.db, 1, 0, 0, .word, 4)).payloadBytes().?);

@@ -420,3 +420,39 @@ test "fuzz driver: S7COMM_FUZZ (fuzzParse)" {
 test "fuzz harness: fuzzParse, 400 seeds, reaches every outcome" {
     try fuzzParseMark.reach(fuzzParse, "s7comm-address-parse", 400);
 }
+
+// ── limits of the parser (mutation audit) ───────────────────────────────────
+
+test "numbers: eight digits fit, nine do not; DB numbers 1..65535" {
+    try testing.expectEqual(@as(u32, 12345678), (try parse("DB1.DBB12345678")).byte_offset);
+    try testing.expectError(error.BadNumber, parse("DB1.DBB123456789"));
+    try testing.expectEqual(@as(u16, 65535), (try parse("DB65535.DBB0")).db_number);
+    try testing.expectError(error.BadDbNumber, parse("DB65536.DBB0"));
+    try testing.expectError(error.BadDbNumber, parse("DB0.DBB0"));
+}
+
+test "malformed data block addresses name the right error" {
+    try testing.expectError(error.BadNumber, parse("DB"));
+    try testing.expectError(error.BadNumber, parse("DB1.DBB"));
+    try testing.expectError(error.UnknownArea, parse("DB1.XYB5"));
+    try testing.expectError(error.UnknownArea, parse("DB1.DB"));
+}
+
+test "timers, counters and peripheral addresses, upper and lower case, with no trailing text" {
+    try testing.expectEqual(items.Area.timer, (try parse("T5")).area);
+    try testing.expectEqual(@as(u32, 5), (try parse("T5")).byte_offset);
+    try testing.expectEqual(items.Area.counter, (try parse("C7")).area);
+    try testing.expectEqual(items.Area.counter, (try parse("Z7")).area);
+    try testing.expectError(error.TrailingCharacters, parse("T5x"));
+    try testing.expectError(error.TrailingCharacters, parse("C7x"));
+    try testing.expectEqual(items.Area.inputs, (try parse("PIB5")).area);
+    try testing.expectEqual(items.Area.inputs, (try parse("pib5")).area);
+    try testing.expectEqual(items.Area.outputs, (try parse("pqw6")).area);
+    try testing.expectEqual(items.TransportSize.word, (try parse("pqw6")).transport_size);
+    try testing.expectError(error.BadNumber, parse("PIB"));
+    try testing.expectError(error.TrailingCharacters, parse("PIB5x"));
+}
+
+test "a two-letter string starting with P is an unknown area, not an out-of-range read" {
+    try testing.expectError(error.UnknownArea, parse("PI"));
+}

@@ -288,6 +288,43 @@ pub const Setup = struct {
 
 const testing = std.testing;
 
+test "decodePrefix needs the whole announced body, encode obeys the 16-bit length fields and the buffer" {
+    var buf: [32]u8 = undefined;
+    const enc = try encode(.{ .rosctr = .job, .pdu_reference = 1 }, &[_]u8{ 4, 1 }, &[_]u8{ 9, 9, 9 }, &buf);
+    try testing.expectEqual(@as(usize, 15), enc.len);
+    try testing.expectEqual(@as(usize, 15), (try decodePrefix(enc)).total_len);
+    try testing.expectError(error.LengthMismatch, decodePrefix(enc[0..14]));
+    // An output buffer of exactly the PDU size is enough, one octet less is not.
+    var exact: [15]u8 = undefined;
+    _ = try encode(.{ .rosctr = .job, .pdu_reference = 1 }, &[_]u8{ 4, 1 }, &[_]u8{ 9, 9, 9 }, &exact);
+    try testing.expectError(error.BufferTooSmall, encode(.{ .rosctr = .job, .pdu_reference = 1 }, &[_]u8{ 4, 1 }, &[_]u8{ 9, 9, 9 }, exact[0..14]));
+    // 0xFFFF is the largest block either length field can hold; 0x10000 is refused
+    // whichever of the two blocks it is (and the other one is small).
+    const big = try testing.allocator.alloc(u8, 0x10000);
+    defer testing.allocator.free(big);
+    var none: [4]u8 = undefined;
+    const h: Header = .{ .rosctr = .job, .pdu_reference = 0 };
+    try testing.expectError(error.BlockTooLong, encode(h, big, &.{}, &none));
+    try testing.expectError(error.BlockTooLong, encode(h, &.{}, big, &none));
+    try testing.expectError(error.BufferTooSmall, encode(h, big[0..0xFFFF], &.{}, &none));
+    try testing.expectError(error.BufferTooSmall, encode(h, &.{}, big[0..0xFFFF], &none));
+    // Only ONE oversize block is enough (and, not or).
+    try testing.expectError(error.BlockTooLong, encode(h, big, big[0..2], &none));
+}
+
+test "Setup: PDU length 19 is the smallest accepted on both sides, 18 is refused" {
+    var out: [8]u8 = undefined;
+    const ok: Setup = .{ .pdu_length = 19 };
+    const enc = try ok.encode(&out);
+    try testing.expectEqual(@as(u16, 19), (try Setup.decode(enc)).pdu_length);
+    try testing.expectError(error.BadPduLength, (Setup{ .pdu_length = 18 }).encode(&out));
+    var raw = [_]u8{ 0xF0, 0, 0, 1, 0, 1, 0, 18 };
+    try testing.expectError(error.BadPduLength, Setup.decode(&raw));
+    // The buffer must hold all eight octets.
+    try testing.expectError(error.BufferTooSmall, ok.encode(out[0..7]));
+    try testing.expectError(error.BadSetup, Setup.decode(raw[0..7]));
+}
+
 test "header length depends on ROSCTR" {
     try testing.expectEqual(@as(usize, 10), Rosctr.job.headerLen());
     try testing.expectEqual(@as(usize, 10), Rosctr.userdata.headerLen());

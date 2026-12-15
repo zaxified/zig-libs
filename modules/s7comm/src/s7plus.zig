@@ -359,3 +359,24 @@ test "fuzz driver: S7COMM_FUZZ (fuzzFrame)" {
 test "fuzz harness: fuzzFrame, 400 seeds, reaches every outcome" {
     try fuzzFrameMark.reach(fuzzFrame, "s7comm-s7plus-frame", 400);
 }
+
+// ── frame size limits (mutation audit) ──────────────────────────────────────
+
+test "encode: trailer only where the PDU type has one, buffers exact, 16-bit data length" {
+    var buf: [16]u8 = undefined;
+    const data = [_]u8{ 1, 2, 3 };
+    // A connect frame has no trailer: header + data.
+    try testing.expectEqual(@as(usize, 7), (try encode(.connect, &data, &.{}, buf[0..7])).len);
+    try testing.expectError(error.BufferTooSmall, encode(.connect, &data, &.{}, buf[0..6]));
+    // A data frame carries a four-octet trailer.
+    try testing.expectEqual(@as(usize, 11), (try encode(.data, &data, &.{}, buf[0..11])).len);
+    try testing.expectError(error.BufferTooSmall, encode(.data, &data, &.{}, buf[0..10]));
+    // The data length field holds 0xFFFF at most.
+    const big = try testing.allocator.alloc(u8, 70_000);
+    defer testing.allocator.free(big);
+    @memset(big, 0);
+    const out = try testing.allocator.alloc(u8, 70_000);
+    defer testing.allocator.free(out);
+    try testing.expectEqual(@as(usize, 0xFFFF + 4), (try encode(.connect, big[0..0xFFFF], &.{}, out)).len);
+    try testing.expectError(error.PayloadTooLong, encode(.connect, big[0..0x10000], &.{}, out));
+}

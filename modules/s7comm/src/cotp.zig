@@ -459,6 +459,76 @@ test "rack/slot lives in the low octet of the destination TSAP" {
     try testing.expectEqual(@as(u5, 31), m.slot());
 }
 
+test "decode: every TPDU kind has a minimum header, one octet less is ShortTpdu" {
+    // CR/CC: code + dst(2) + src(2) + class = 6 octets after LI.
+    try testing.expectError(error.ShortTpdu, decode(&[_]u8{ 5, 0xE0, 0, 0, 0, 1 }));
+    try testing.expectError(error.ShortTpdu, decode(&[_]u8{ 5, 0xD0, 0, 0, 0, 1 }));
+    // DR: code + dst + src + reason = 6.
+    try testing.expectError(error.ShortTpdu, decode(&[_]u8{ 5, 0x80, 0, 1, 0, 2 }));
+    const dr = (try decode(&[_]u8{ 6, 0x80, 0x00, 0x01, 0x00, 0x02, 0x08 })).dr;
+    try testing.expectEqual(@as(u16, 1), dr.dst_ref);
+    try testing.expectEqual(@as(u16, 2), dr.src_ref);
+    try testing.expectEqual(@as(u8, 8), dr.reason);
+    // DC: code + dst + src = 5.
+    try testing.expectError(error.ShortTpdu, decode(&[_]u8{ 4, 0xC0, 0, 1, 0 }));
+    const dc = (try decode(&[_]u8{ 5, 0xC0, 0x00, 0x01, 0x00, 0x02 })).dc;
+    try testing.expectEqual(@as(u16, 1), dc.dst_ref);
+    try testing.expectEqual(@as(u16, 2), dc.src_ref);
+    // ER: code + dst + cause = 4.
+    try testing.expectError(error.ShortTpdu, decode(&[_]u8{ 3, 0x70, 0, 1 }));
+    const er = (try decode(&[_]u8{ 4, 0x70, 0x00, 0x01, 0x05 })).er;
+    try testing.expectEqual(@as(u16, 1), er.dst_ref);
+    try testing.expectEqual(@as(u8, 5), er.reject_cause);
+}
+
+test "decode: LI 1 is a well-formed length but a DT needs LI 2" {
+    try testing.expectError(error.BadDataTpdu, decode(&[_]u8{ 1, 0xF0 }));
+    try testing.expectError(error.BadLengthIndicator, decode(&[_]u8{ 0, 0xF0 }));
+}
+
+test "decode: a TSAP parameter must be two octets, a TPDU-size parameter one" {
+    const head = [_]u8{ 9, 0xE0, 0, 0, 0, 1, 0 };
+    try testing.expectError(error.BadTsapLength, decode(&(head ++ [_]u8{ 0xC1, 1, 0x01 })));
+    try testing.expectError(error.BadTsapLength, decode(&(head ++ [_]u8{ 0xC2, 1, 0x01 })));
+    const head2 = [_]u8{ 10, 0xE0, 0, 0, 0, 1, 0 };
+    try testing.expectError(error.BadTpduSizeLength, decode(&(head2 ++ [_]u8{ 0xC0, 2, 0x0A, 0x0A })));
+}
+
+test "ParameterIterator: a parameter with an empty value at the very end is legal" {
+    var it = ParameterIterator{ .bytes = &[_]u8{ 0xC4, 0x00 } };
+    const p = (try it.next()).?;
+    try testing.expectEqual(@as(u8, 0xC4), p.code);
+    try testing.expectEqual(@as(usize, 0), p.value.len);
+    try testing.expect((try it.next()) == null);
+    var bad = ParameterIterator{ .bytes = &[_]u8{0xC4} };
+    try testing.expectError(error.BadParameter, bad.next());
+}
+
+test "encoders accept a buffer of exactly the frame size and refuse one octet less" {
+    const cc: ConnectTpdu = .{ .code = .cc, .dst_ref = 1, .src_ref = 2 };
+    var big: [300]u8 = undefined;
+    // No parameters: LI 6, frame 7 octets.
+    try testing.expectEqual(@as(usize, 7), (try encodeConnect(cc, big[0..7])).len);
+    try testing.expectError(error.BufferTooSmall, encodeConnect(cc, big[0..6]));
+    try testing.expectEqual(@as(usize, 7), (try encodeConnectVerbatim(cc, big[0..7])).len);
+    try testing.expectError(error.BufferTooSmall, encodeConnectVerbatim(cc, big[0..6]));
+    // Verbatim variable part: 248 octets give LI 254 (the largest), 249 do not fit.
+    const vp: [249]u8 = @splat(0xC4);
+    var with_vp = cc;
+    with_vp.variable_part = vp[0..248];
+    try testing.expectEqual(@as(usize, 255), (try encodeConnectVerbatim(with_vp, &big)).len);
+    with_vp.variable_part = vp[0..249];
+    try testing.expectError(error.VariablePartTooLong, encodeConnectVerbatim(with_vp, &big));
+    // DT: three header octets plus the payload.
+    const dt: DataTpdu = .{ .payload = &[_]u8{ 0x11, 0x22 } };
+    try testing.expectEqual(@as(usize, 5), (try encodeData(dt, big[0..5])).len);
+    try testing.expectError(error.BufferTooSmall, encodeData(dt, big[0..4]));
+    // DR: seven octets.
+    const dr: DisconnectTpdu = .{ .dst_ref = 1, .src_ref = 2, .reason = 3 };
+    try testing.expectEqual(@as(usize, 7), (try encodeDisconnect(dr, big[0..7])).len);
+    try testing.expectError(error.BufferTooSmall, encodeDisconnect(dr, big[0..6]));
+}
+
 test "CR round trip with all three parameters" {
     const cr: ConnectTpdu = .{
         .code = .cr,

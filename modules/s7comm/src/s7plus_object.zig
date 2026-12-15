@@ -567,3 +567,32 @@ test "fuzz driver: S7COMM_FUZZ (fuzzObject)" {
 test "fuzz harness: fuzzObject, 400 seeds, reaches every outcome" {
     try fuzzObjectMark.reach(fuzzObject, "s7comm-s7plus_object-object", 400);
 }
+
+// ── buffer bounds and reserved octets (mutation audit) ──────────────────────
+
+test "builders write the documented octets and refuse every shorter buffer" {
+    var buf: [16]u8 = undefined;
+    const hdr = DataHeader{ .opcode = .request, .function = .create_object, .seqnum = 0x0102 };
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x31, 0, 0, 0x04, 0xCA, 0, 0, 0x01, 0x02 }, try hdr.encode(buf[0..9]));
+    for (0..9) |n| try testing.expectError(error.BufferTooSmall, hdr.encode(buf[0..n]));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xA1, 0, 0, 0, 1, 0, 0, 0, 2 }, try beginObject(1, 2, buf[0..9]));
+    for (0..9) |n| try testing.expectError(error.BufferTooSmall, beginObject(1, 2, buf[0..n]));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xA3, 0x05 }, try beginAttribute(5, buf[0..2]));
+    try testing.expectError(error.BufferTooSmall, beginAttribute(5, buf[0..1]));
+    try testing.expectError(error.BufferTooSmall, beginAttribute(5, buf[0..0]));
+    try testing.expectEqualSlices(u8, &[_]u8{0xA2}, try endObject(buf[0..1]));
+    try testing.expectError(error.BufferTooSmall, endObject(buf[0..0]));
+    const ig = Integrity{ .id = 1, .digest = &[_]u8{ 0xD0, 0xD1 } };
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x01, 0xD0, 0xD1 }, try ig.encode(buf[0..3]));
+    try testing.expectError(error.BufferTooSmall, ig.encode(buf[0..2]));
+}
+
+test "DataHeader.decode: each reserved octet must be zero on its own" {
+    const ok = [_]u8{ 0x31, 0, 0, 0x04, 0xCA, 0, 0, 0x00, 0x01 };
+    _ = try DataHeader.decode(&ok);
+    for ([_]usize{ 1, 2, 5, 6 }) |i| {
+        var b = ok;
+        b[i] = 1;
+        try testing.expectError(error.ReservedNotZero, DataHeader.decode(&b));
+    }
+}

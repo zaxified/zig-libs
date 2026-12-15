@@ -883,3 +883,140 @@ test "fuzz driver: S7COMM_FUZZ (fuzzVar)" {
 test "fuzz harness: fuzzVar, 400 seeds, reaches every outcome" {
     try fuzzVarMark.reach(fuzzVar, "s7comm-s7plus_value-var", 400);
 }
+
+// ── buffer bounds and VLQ limits (mutation audit) ───────────────────────────
+
+fn expectSweep(want: []const u8, comptime Enc: type) !void {
+    var buf: [32]u8 = undefined;
+    try testing.expectEqualSlices(u8, want, try Enc.f(buf[0..want.len]));
+    for (0..want.len) |n| try testing.expectError(error.BufferTooSmall, Enc.f(buf[0..n]));
+}
+
+test "encoders write exactly the documented octets and refuse every shorter buffer" {
+    const E = struct {
+        const bool_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeScalar(.bool, i64, 1, o);
+            }
+        };
+        const uint_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeScalar(.uint, i64, 0x1234, o);
+            }
+        };
+        const dword_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeScalar(.dword, i64, 0x01020304, o);
+            }
+        };
+        const lword_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeScalar(.lword, i64, 0x0102030405060708, o);
+            }
+        };
+        const udint_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeScalar(.udint, i64, 300, o);
+            }
+        };
+        const dint_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeScalar(.dint, i64, -1, o);
+            }
+        };
+        const real_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeReal(1.0, o);
+            }
+        };
+        const lreal_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeLReal(1.0, o);
+            }
+        };
+        const bytes_v = struct {
+            fn f(o: []u8) Error![]u8 {
+                return encodeBytes(.blob, "xyz", o);
+            }
+        };
+    };
+    try expectSweep(&[_]u8{ 0x00, 0x01, 0x01 }, E.bool_v);
+    try expectSweep(&[_]u8{ 0x00, 0x03, 0x12, 0x34 }, E.uint_v);
+    try expectSweep(&[_]u8{ 0x00, 0x0C, 0x01, 0x02, 0x03, 0x04 }, E.dword_v);
+    try expectSweep(&[_]u8{ 0x00, 0x0D, 1, 2, 3, 4, 5, 6, 7, 8 }, E.lword_v);
+    // 300 = 0b10_0101100: groups 0000010 and 0101100, the first with the continuation bit.
+    try expectSweep(&[_]u8{ 0x00, 0x04, 0x82, 0x2C }, E.udint_v);
+    try expectSweep(&[_]u8{ 0x00, 0x08, 0x7F }, E.dint_v);
+    // IEEE-754 1.0f = 0x3F800000, 1.0 = 0x3FF0000000000000.
+    try expectSweep(&[_]u8{ 0x00, 0x0E, 0x3F, 0x80, 0x00, 0x00 }, E.real_v);
+    try expectSweep(&[_]u8{ 0x00, 0x0F, 0x3F, 0xF0, 0, 0, 0, 0, 0, 0 }, E.lreal_v);
+    try expectSweep(&[_]u8{ 0x00, 0x14, 0x03, 'x', 'y', 'z' }, E.bytes_v);
+}
+
+test "signed VLQ: the 7-bit field holds -64..63, the next value needs two octets" {
+    var b: [10]u8 = undefined;
+    try testing.expectEqualSlices(u8, &[_]u8{0x3F}, try putVarInt(63, &b));
+    try testing.expectEqualSlices(u8, &[_]u8{0x40}, try putVarInt(-64, &b));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x80, 0x40 }, try putVarInt(64, &b));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0x3F }, try putVarInt(-65, &b));
+    try testing.expectError(error.BufferTooSmall, putVarInt(64, b[0..1]));
+    try testing.expectError(error.BufferTooSmall, putVarUint(128, b[0..1]));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x81, 0x00 }, try putVarUint(128, b[0..2]));
+}
+
+test "VLQ readers refuse an encoding longer than the caller allows" {
+    const six = [_]u8{ 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 };
+    try testing.expectError(error.VarIntTooLong, getVarInt(i64, &six, 5));
+    _ = try getVarInt(i64, &six, 6);
+    const five = [_]u8{ 0x80, 0x80, 0x80, 0x80, 0x01 };
+    _ = try getVarInt(i64, &five, 5);
+}
+
+test "decodeScalar refuses a value whose flags are not plain scalar" {
+    try testing.expectError(error.UnsupportedDatatype, decodeScalar(&[_]u8{ 0x10, 0x01, 0x01 }));
+    try testing.expectEqual(true, (try decodeScalar(&[_]u8{ 0x00, 0x01, 0x01 })).value.boolean);
+}
+
+test "cursor and skipper: consumed octets, element widths, depth and size limits, sparse arrays" {
+    var cur = Cursor{ .bytes = &[_]u8{ 0x82, 0x2C, 0x55 } };
+    try testing.expectEqual(@as(u32, 300), try cur.varUint(u32, 5));
+    try testing.expectEqual(@as(u8, 0x55), try cur.byte());
+    // 8-octet scalars: flags, datatype, eight octets.
+    for ([_]u8{ 0x0D, 0x0F, 0x10 }) |dt| {
+        const v = [_]u8{ 0x00, dt, 1, 2, 3, 4, 5, 6, 7, 8 };
+        try testing.expectEqual(@as(usize, 10), try valueLen(&v));
+    }
+    var budget: u32 = 1000;
+    var c2 = Cursor{ .bytes = &[_]u8{ 0x00, 0x01, 0x01 } };
+    try testing.expectError(error.DepthExceeded, skipValue(&c2, 0, &budget));
+    var c3 = Cursor{ .bytes = &[_]u8{0x01} };
+    try testing.expectError(error.DepthExceeded, skipBody(&c3, Flags.scalar(), .bool, 0, &budget));
+    // An array of more than max_elements is refused; max_elements itself is not (it just runs out of octets).
+    var vb: [8]u8 = undefined;
+    var arr: [16]u8 = undefined;
+    arr[0] = flag_array;
+    arr[1] = 0x02;
+    const over = try putVarUint(max_elements + 1, &vb);
+    @memcpy(arr[2..][0..over.len], over);
+    var c4 = Cursor{ .bytes = arr[0 .. 2 + over.len] };
+    try testing.expectError(error.TooLong, skipValue(&c4, 8, &budget));
+    const at = try putVarUint(max_elements, &vb);
+    @memcpy(arr[2..][0..at.len], at);
+    var c5 = Cursor{ .bytes = arr[0 .. 2 + at.len] };
+    if (skipValue(&c5, 8, &budget)) |_| unreachable else |e| try testing.expect(e != error.TooLong);
+    // The same bound for a blob length.
+    var blob: [16]u8 = undefined;
+    blob[0] = 0x00;
+    blob[1] = 0x14;
+    @memcpy(blob[2..][0..over.len], over);
+    var c6 = Cursor{ .bytes = blob[0 .. 2 + over.len] };
+    try testing.expectError(error.Truncated, skipValue(&c6, 8, &budget));
+    @memcpy(blob[2..][0..at.len], at);
+    var c7 = Cursor{ .bytes = blob[0 .. 2 + at.len] };
+    if (skipValue(&c7, 8, &budget)) |_| unreachable else |e| try testing.expect(e != error.TooLong);
+    // Sparse array of usint: key 1 -> 0xAA, then key 0 ends it.
+    const sp = [_]u8{ flag_sparsearray, 0x02, 0x01, 0xAA, 0x00 };
+    var c8 = Cursor{ .bytes = &sp };
+    try skipValue(&c8, 8, &budget);
+    try testing.expectEqual(@as(usize, 5), c8.pos);
+}

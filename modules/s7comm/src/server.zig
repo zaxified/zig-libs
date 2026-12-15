@@ -1495,6 +1495,454 @@ test "F12: a COTP DT with EOT=0 is a fragment and gets no reply, not processed w
     try testing.expectEqual(@as(?[]const u8, null), try r.handle(req, &out));
 }
 
+// ── block transfer state machine (mutation audit) ───────────────────────────
+
+fn wrapPdu(pdu: []const u8, out: []u8) ![]const u8 {
+    const h = try tpkt.header(3 + pdu.len);
+    @memcpy(out[0..4], &h);
+    @memcpy(out[4..7], &cotp.dataHeader(0, true));
+    @memcpy(out[7..][0..pdu.len], pdu);
+    return out[0 .. 7 + pdu.len];
+}
+
+fn sendJob(r: *Responder, ref: u16, params: []const u8, out: []u8) !?[]u8 {
+    var pdu: [200]u8 = undefined;
+    var frame_buf: [220]u8 = undefined;
+    const enc = try s7.encode(.{ .rosctr = .job, .pdu_reference = ref }, params, &.{}, &pdu);
+    return try r.handle(try wrapPdu(enc, &frame_buf), out);
+}
+
+fn sendAckData(r: *Responder, h: s7.Header, more: u8, payload: []const u8, out: []u8) !?[]u8 {
+    var cb: [64]u8 = undefined;
+    var pdu: [200]u8 = undefined;
+    var frame_buf: [220]u8 = undefined;
+    const data = try bt.encodeChunk(payload, &cb);
+    const enc = try s7.encode(h, &[_]u8{ bt.fn_download_block, more }, data, &pdu);
+    return try r.handle(try wrapPdu(enc, &frame_buf), out);
+}
+
+fn replyIsError(rep: ?[]u8) bool {
+    const bytes = rep orelse return false;
+    const pdu = s7.decodePrefix(bytes[7..]) catch return true;
+    return pdu.header.isError();
+}
+
+const dl_name = bt.FileName{ .block_type = .db, .number = 1, .destination = 'A' };
+const other_name = bt.FileName{ .block_type = .db, .number = 2, .destination = 'A' };
+
+fn startDownload(r: *Responder, load: u32, out: []u8) !void {
+    var pb: [bt.request_download_len]u8 = undefined;
+    const req = try bt.encodeRequestDownload(dl_name, load, load, &pb);
+    const rep = try sendJob(r, 10, req, out);
+    try testing.expect(!replyIsError(rep));
+    try testing.expectEqual(@as(u16, 11), r.dl.?.job_ref);
+}
+
+fn ackHeader(ref: u16) s7.Header {
+    return .{ .rosctr = .ack_data, .pdu_reference = ref };
+}
+
+test "download: connection events drop a transfer in progress, CR connects, DR disconnects" {
+    var store: [16]u8 = undefined;
+    const images = [_]BlockImage{.{ .block_type = .db, .number = 1, .image = "abcd" }};
+    var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store, .block_images = &images }, &.{});
+    var in: [64]u8 = undefined;
+    var out: [600]u8 = undefined;
+    var pb: [32]u8 = undefined;
+    const cr = hex("0300001611e00000000100c0010ac1020100c2020122", &in);
+    var dr_buf: [16]u8 = undefined;
+    var dr_frame: [32]u8 = undefined;
+    const dr = try tpkt.encode(try cotp.encodeDisconnect(.{ .dst_ref = 1, .src_ref = 1, .reason = 0 }, &dr_buf), &dr_frame);
+    for ([_]bool{ true, false }) |by_cr| {
+        _ = try r.handle(cr, &out);
+        try testing.expect(r.connected);
+        try testing.expect(!replyIsError(try sendJob(&r, 5, try bt.encodeStartUpload(dl_name, &pb), &out)));
+        try testing.expect(r.up != null);
+        try startDownload(&r, 4, &out);
+        r.cont = .{ .kind = .szl, .group = .cpu_functions, .sub = 1 };
+        r.legitimated = true;
+        if (by_cr) {
+            _ = try r.handle(cr, &out);
+            try testing.expect(r.connected);
+        } else {
+            try testing.expect((try r.handle(dr, &out)) == null);
+            try testing.expect(!r.connected);
+        }
+        try testing.expect(r.up == null);
+        try testing.expect(r.dl == null);
+        try testing.expect(r.cont == null);
+        try testing.expect(!r.legitimated);
+    }
+}
+
+test "download: acknowledgements out of sequence or in error never write the buffer" {
+    var store: [16]u8 = @splat(0);
+    var out: [600]u8 = undefined;
+    // A wrong PDU reference: ignored, state untouched.
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        try testing.expect((try sendAckData(&r, ackHeader(99), 0, "abcd", &out)) == null);
+        try testing.expectEqual(@as(usize, 0), r.dl.?.received);
+        try testing.expectEqual(Responder.Download.Stage.pulling, r.dl.?.stage);
+    }
+    // A chunk after the last one (stage received): ignored, not even an abort.
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        try testing.expect((try sendAckData(&r, ackHeader(11), 0, "abcd", &out)) == null);
+        try testing.expectEqual(Responder.Download.Stage.received, r.dl.?.stage);
+        try testing.expect((try sendAckData(&r, ackHeader(11), 0, "wxyz", &out)) == null);
+        try testing.expect(r.dl != null);
+        try testing.expectEqualSlices(u8, "abcd", store[0..4]);
+    }
+    // An Ack-Data carrying an error aborts the download even when its chunk is fine.
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        const h: s7.Header = .{ .rosctr = .ack_data, .pdu_reference = 11, .error_class = .error_on_service_processing, .error_code = 1 };
+        try testing.expect((try sendAckData(&r, h, 0, "abcd", &out)) == null);
+        try testing.expect(r.dl == null);
+    }
+    // A damaged flag octet, or a data block that is no chunk, aborts it.
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        try testing.expect((try sendAckData(&r, ackHeader(11), 5, "abcd", &out)) == null);
+        try testing.expect(r.dl == null);
+        try startDownload(&r, 4, &out);
+        var pdu: [64]u8 = undefined;
+        var fb: [80]u8 = undefined;
+        const enc = try s7.encode(ackHeader(11), &[_]u8{ bt.fn_download_block, 0 }, &[_]u8{ 0, 4, 0, 0xFA, 'a', 'b', 'c', 'd' }, &pdu);
+        try testing.expect((try r.handle(try wrapPdu(enc, &fb), &out)) == null);
+        try testing.expect(r.dl == null);
+    }
+}
+
+test "download: ended and insert each require the whole, matching sequence" {
+    var store: [16]u8 = @splat(0);
+    var out: [600]u8 = undefined;
+    var nb: [32]u8 = undefined;
+    // Complete: request, one chunk, ended, insert.
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        _ = try sendAckData(&r, ackHeader(11), 0, "abcd", &out);
+        try testing.expect(!replyIsError(try sendJob(&r, 12, try bt.encodeBlockJob(bt.fn_download_ended, 1, dl_name, &nb), &out)));
+        try testing.expectEqual(Responder.Download.Stage.ended, r.dl.?.stage);
+        try testing.expect(!replyIsError(try sendJob(&r, 13, try bt.encodeInsert(dl_name, &nb), &out)));
+        try testing.expect(r.dl == null);
+        try testing.expectEqualSlices(u8, "abcd", r.insertedImage().?);
+    }
+    // Ended before any data (stage pulling), also for a zero-length block.
+    for ([_]u32{ 4, 0 }) |load| {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, load, &out);
+        try testing.expect(replyIsError(try sendJob(&r, 12, try bt.encodeBlockJob(bt.fn_download_ended, 1, dl_name, &nb), &out)));
+        try testing.expect(r.dl == null);
+    }
+    // Ended after fewer octets than announced.
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        _ = try sendAckData(&r, ackHeader(11), 0, "ab", &out);
+        try testing.expectEqual(Responder.Download.Stage.received, r.dl.?.stage);
+        try testing.expect(replyIsError(try sendJob(&r, 12, try bt.encodeBlockJob(bt.fn_download_ended, 1, dl_name, &nb), &out)));
+        try testing.expect(r.dl == null);
+    }
+    // Ended for a different block.
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        _ = try sendAckData(&r, ackHeader(11), 0, "abcd", &out);
+        try testing.expect(replyIsError(try sendJob(&r, 12, try bt.encodeBlockJob(bt.fn_download_ended, 1, other_name, &nb), &out)));
+        try testing.expect(r.dl == null);
+    }
+    // Insert before the end of the download (stage received, same block).
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        _ = try sendAckData(&r, ackHeader(11), 0, "abcd", &out);
+        try testing.expect(replyIsError(try sendJob(&r, 12, try bt.encodeInsert(dl_name, &nb), &out)));
+        try testing.expect(r.dl == null);
+        try testing.expect(r.insertedImage() == null);
+    }
+    // Insert for a different block after a proper end.
+    {
+        var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+        try startDownload(&r, 4, &out);
+        _ = try sendAckData(&r, ackHeader(11), 0, "abcd", &out);
+        _ = try sendJob(&r, 12, try bt.encodeBlockJob(bt.fn_download_ended, 1, dl_name, &nb), &out);
+        try testing.expect(replyIsError(try sendJob(&r, 13, try bt.encodeInsert(other_name, &nb), &out)));
+        try testing.expect(r.dl == null);
+        try testing.expect(r.insertedImage() == null);
+    }
+}
+
+test "download: a block exactly the size of the buffer is accepted, one more is refused" {
+    var store: [4]u8 = undefined;
+    var out: [600]u8 = undefined;
+    var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+    try startDownload(&r, 4, &out);
+    var pb: [bt.request_download_len]u8 = undefined;
+    try testing.expect(replyIsError(try sendJob(&r, 10, try bt.encodeRequestDownload(dl_name, 5, 5, &pb), &out)));
+    try testing.expect(r.dl == null);
+}
+
+test "upload: sequence, id, size ceiling and room checks" {
+    var out: [600]u8 = undefined;
+    var pb: [32]u8 = undefined;
+    const huge = try testing.allocator.alloc(u8, bt.max_upload_len + 1);
+    defer testing.allocator.free(huge);
+    const images = [_]BlockImage{
+        .{ .block_type = .db, .number = 1, .image = "abcd" },
+        .{ .block_type = .db, .number = 2, .image = huge[0..bt.max_upload_len] },
+        .{ .block_type = .db, .number = 3, .image = huge },
+    };
+    var r = Responder.init(.{ .block_images = &images }, &.{});
+    // End-upload without a start-upload is refused.
+    try testing.expect(replyIsError(try sendJob(&r, 1, try bt.encodeIdJob(bt.fn_end_upload, 1, &pb), &out)));
+    // A failed start clears the previous one.
+    try testing.expect(!replyIsError(try sendJob(&r, 2, try bt.encodeStartUpload(dl_name, &pb), &out)));
+    try testing.expect(r.up != null);
+    try testing.expect(replyIsError(try sendJob(&r, 3, try bt.encodeStartUpload(.{ .block_type = .db, .number = 77 }, &pb), &out)));
+    try testing.expect(r.up == null);
+    // The largest image the nine-digit length can announce is accepted, one more is refused.
+    try testing.expect(!replyIsError(try sendJob(&r, 4, try bt.encodeStartUpload(.{ .block_type = .db, .number = 2 }, &pb), &out)));
+    try testing.expect(r.up != null);
+    try testing.expect(replyIsError(try sendJob(&r, 5, try bt.encodeStartUpload(.{ .block_type = .db, .number = 3 }, &pb), &out)));
+    try testing.expect(r.up == null);
+    // Upload with the wrong transfer id.
+    _ = try sendJob(&r, 6, try bt.encodeStartUpload(dl_name, &pb), &out);
+    try testing.expect(replyIsError(try sendJob(&r, 7, try bt.encodeIdJob(bt.fn_upload, 2, &pb), &out)));
+    try testing.expect(!replyIsError(try sendJob(&r, 8, try bt.encodeIdJob(bt.fn_upload, 1, &pb), &out)));
+    // A negotiated PDU too small to carry a chunk (header 12 + 2 + 4 + 4 = 22 minimum is
+    // not needed: 18 leaves no room at all) is refused; 19 leaves one octet.
+    r.pdu_length = 18;
+    try testing.expect(replyIsError(try sendJob(&r, 9, try bt.encodeIdJob(bt.fn_upload, 1, &pb), &out)));
+    r.pdu_length = 19;
+    try testing.expect(!replyIsError(try sendJob(&r, 10, try bt.encodeIdJob(bt.fn_upload, 1, &pb), &out)));
+}
+
+fn sendRead(r: *Responder, ref: u16, item: items.Item, out: []u8) ![]u8 {
+    var pb: [2 + items.item_len]u8 = undefined;
+    const params = try vars.encodeRequest(.read_var, &[_]items.Item{item}, &pb);
+    return (try sendJob(r, ref, params, out)).?;
+}
+
+fn sendWrite(r: *Responder, ref: u16, item: items.Item, ts: items.DataTransportSize, payload: []const u8, out: []u8) !u8 {
+    var pb: [2 + items.item_len]u8 = undefined;
+    const params = try vars.encodeRequest(.write_var, &[_]items.Item{item}, &pb);
+    var db: [64]u8 = undefined;
+    var w = items.DataBlockWriter{ .out = &db };
+    try w.addRequest(ts, payload);
+    var pdu: [200]u8 = undefined;
+    var fb: [220]u8 = undefined;
+    const enc = try s7.encode(.{ .rosctr = .job, .pdu_reference = ref }, params, w.written(), &pdu);
+    const rep = (try r.handle(try wrapPdu(enc, &fb), out)).?;
+    return rep[rep.len - 1];
+}
+
+test "responder: counters address elements, real and counter replies use their own transport sizes" {
+    var counters: [8]u8 = .{ 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88 };
+    var db: [16]u8 = @splat(0);
+    db[4] = 0x3F;
+    db[5] = 0x80;
+    var areas = [_]AreaBinding{
+        .{ .area = .counter, .bytes = &counters },
+        .{ .area = .db, .db_number = 1, .bytes = &db },
+    };
+    var r = Responder.init(.{}, &areas);
+    var out: [128]u8 = undefined;
+    // C1 is the second element: octets 2 and 3, returned as an octet string of 2.
+    const c1: items.Item = .{ .transport_size = .counter, .count = 1, .area = .counter, .address = 1 };
+    const rep = try sendRead(&r, 1, c1, &out);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0x09, 0x00, 0x02, 0x33, 0x44 }, rep[rep.len - 6 ..]);
+    // A REAL item answers with the real transport size and a length in octets.
+    const real: items.Item = .{ .transport_size = .real, .count = 1, .area = .db, .db_number = 1, .address = 4 * 8 };
+    const rep2 = try sendRead(&r, 2, real, &out);
+    try testing.expectEqualSlices(u8, &[_]u8{ 0xFF, 0x07, 0x00, 0x04, 0x3F, 0x80, 0x00, 0x00 }, rep2[rep2.len - 8 ..]);
+    // Writing C2 changes octets 4 and 5, and nothing else.
+    const c2: items.Item = .{ .transport_size = .counter, .count = 1, .area = .counter, .address = 2 };
+    try testing.expectEqual(@as(u8, 0xFF), try sendWrite(&r, 3, c2, .octet_string, &[_]u8{ 0xAA, 0xBB }, &out));
+    try testing.expectEqualSlices(u8, &[_]u8{ 0x11, 0x22, 0x33, 0x44, 0xAA, 0xBB, 0x77, 0x88 }, &counters);
+    // A write that ends exactly at the end of the area succeeds, one octet further does not.
+    const tail: items.Item = .{ .count = 4, .area = .db, .db_number = 1, .address = 12 * 8 };
+    try testing.expectEqual(@as(u8, 0xFF), try sendWrite(&r, 4, tail, .byte_word_dword, &[_]u8{ 1, 2, 3, 4 }, &out));
+    try testing.expectEqualSlices(u8, &[_]u8{ 1, 2, 3, 4 }, db[12..16]);
+    const past: items.Item = .{ .count = 4, .area = .db, .db_number = 1, .address = 13 * 8 };
+    try testing.expectEqual(@backingInt(items.ReturnCode.invalid_address), try sendWrite(&r, 5, past, .byte_word_dword, &[_]u8{ 9, 9, 9, 9 }, &out));
+}
+
+test "responder: two instance data blocks are told apart by number, only DB areas count as blocks" {
+    var a: [4]u8 = .{ 1, 1, 1, 1 };
+    var b: [4]u8 = .{ 2, 2, 2, 2 };
+    var flags: [4]u8 = @splat(0);
+    var areas = [_]AreaBinding{
+        .{ .area = .instance_db, .db_number = 5, .bytes = &a },
+        .{ .area = .instance_db, .db_number = 6, .bytes = &b },
+        .{ .area = .flags, .bytes = &flags },
+        .{ .area = .db, .db_number = 9, .bytes = &flags },
+    };
+    var r = Responder.init(.{}, &areas);
+    try testing.expectEqual(@as(usize, 4), r.find(.instance_db, 6).?.len);
+    try testing.expectEqual(@as(u8, 2), r.find(.instance_db, 6).?[0]);
+    try testing.expectEqual(@as(u8, 1), r.find(.instance_db, 5).?[0]);
+    try testing.expect(r.find(.instance_db, 7) == null);
+    try testing.expectEqual(@as(usize, 1), r.countOf(.db));
+    try testing.expectEqual(@as(u16, 9), r.nthBlock(.db, 0).?.number);
+    try testing.expect(r.nthBlock(.db, 1) == null);
+}
+
+test "responder: fragment room follows the negotiated PDU, the follow-up must match the continuation exactly" {
+    var r = Responder.init(.{}, &.{});
+    try testing.expectEqual(@as(usize, 454), r.fragmentRoom()); // 480 - 26 before any negotiation
+    r.pdu_length = 26;
+    try testing.expectEqual(@as(usize, 1), r.fragmentRoom());
+    r.pdu_length = 27;
+    try testing.expectEqual(@as(usize, 1), r.fragmentRoom());
+    r.pdu_length = 28;
+    try testing.expectEqual(@as(usize, 2), r.fragmentRoom());
+    r.config.max_userdata_payload = 8;
+    r.pdu_length = 240;
+    try testing.expectEqual(@as(usize, 8), r.fragmentRoom());
+
+    r.cont = .{ .kind = .list, .group = .block_functions, .sub = 2, .sequence = 3 };
+    const p: userdata.Param = .{ .message_type = .request, .function_group = .block_functions, .subfunction = 2, .sequence = 3 };
+    const empty: userdata.DataBlock = .{ .return_code = .success, .transport_size = .null_size, .payload = &.{} };
+    try testing.expect(r.followUp(p, empty, .list) != null);
+    try testing.expect(r.followUp(p, empty, .szl) == null);
+    var q = p;
+    q.function_group = .cpu_functions;
+    try testing.expect(r.followUp(q, empty, .list) == null);
+    q = p;
+    q.subfunction = 3;
+    try testing.expect(r.followUp(q, empty, .list) == null);
+    q = p;
+    q.message_type = .response;
+    try testing.expect(r.followUp(q, empty, .list) == null);
+    q = p;
+    q.sequence = 4;
+    try testing.expect(r.followUp(q, empty, .list) == null);
+    const full: userdata.DataBlock = .{ .return_code = .success, .transport_size = .octet_string, .payload = "x" };
+    try testing.expect(r.followUp(p, full, .list) == null);
+}
+
+test "responder: a block list is cut into fragments of exactly the room the PDU leaves" {
+    const blocks = [_]userdata.BlockInfo{
+        .{ .block_type = .db, .number = 1 },
+        .{ .block_type = .db, .number = 2 },
+        .{ .block_type = .db, .number = 3 },
+    };
+    // Room for two four-octet entries per answer.
+    var r = Responder.init(.{ .blocks = &blocks, .max_userdata_payload = 8 }, &.{});
+    var pb: [16]u8 = undefined;
+    var rq: [8]u8 = undefined;
+    var db: [16]u8 = undefined;
+    const params = try (userdata.Param{
+        .message_type = .request,
+        .function_group = .block_functions,
+        .subfunction = @backingInt(userdata.BlockSubfunction.list_of_type),
+    }).encodeRequest(&pb);
+    const body = try userdata.DataBlock.encode(.object_does_not_exist, .null_size, try userdata.encodeListOfTypeRequest(.db, &rq), &db);
+    var pdu: [64]u8 = undefined;
+    var fb: [80]u8 = undefined;
+    var out: [200]u8 = undefined;
+    const enc = try s7.encode(.{ .rosctr = .userdata, .pdu_reference = 1 }, params, body, &pdu);
+    const rep = (try r.handle(try wrapPdu(enc, &fb), &out)).?;
+    const answer = try s7.decode(rep[7..]);
+    const rp = try userdata.Param.decode(answer.parameters);
+    try testing.expectEqual(userdata.LastDataUnit.more_follows, rp.last_data_unit);
+    try testing.expectEqual(@as(usize, 8), (try userdata.DataBlock.decode(answer.data)).payload.len);
+}
+
+test "responder: a reply is never bigger than the negotiated PDU, and the frame buffer is checked exactly" {
+    var db: [64]u8 = @splat(0);
+    var areas = [_]AreaBinding{.{ .area = .db, .db_number = 1, .bytes = &db }};
+    var r = Responder.init(.{}, &areas);
+    var out: [128]u8 = undefined;
+    const item: items.Item = .{ .count = 20, .area = .db, .db_number = 1, .address = 0 };
+    // Reply: 12 + 2 + 4 + 20 = 38 octets of S7 PDU.
+    r.pdu_length = 37;
+    var pb: [2 + items.item_len]u8 = undefined;
+    const params = try vars.encodeRequest(.read_var, &[_]items.Item{item}, &pb);
+    try testing.expectError(error.BufferTooSmall, sendJob(&r, 1, params, &out));
+    r.pdu_length = 38;
+    const rep = (try sendJob(&r, 2, params, &out)).?;
+    try testing.expectEqual(@as(usize, 7 + 38), rep.len);
+    // The output buffer must hold TPKT + COTP + the PDU: 45 octets exactly.
+    try testing.expectEqual(@as(usize, 45), (try sendJob(&r, 3, params, out[0..45])).?.len);
+    try testing.expectError(error.BufferTooSmall, sendJob(&r, 4, params, out[0..44]));
+}
+
+fn sendUd(r: *Responder, ref: u16, group: userdata.FunctionGroup, sub: u8, payload: []const u8, out: []u8) !?[]u8 {
+    var pb: [16]u8 = undefined;
+    var db: [64]u8 = undefined;
+    const params = try (userdata.Param{ .message_type = .request, .function_group = group, .subfunction = sub }).encodeRequest(&pb);
+    const body = try userdata.DataBlock.encode(.success, .octet_string, payload, &db);
+    var pdu: [160]u8 = undefined;
+    var fb: [180]u8 = undefined;
+    const enc = try s7.encode(.{ .rosctr = .userdata, .pdu_reference = ref }, params, body, &pdu);
+    return try r.handle(try wrapPdu(enc, &fb), out);
+}
+
+test "responder: empty job parameters, a damaged download-ended and stale continuations" {
+    var store: [16]u8 = undefined;
+    var out: [600]u8 = undefined;
+    var r = Responder.init(.{ .allow_block_download = true, .download_buffer = &store }, &.{});
+    try testing.expectError(error.Unsupported, sendJob(&r, 1, &.{}, &out));
+    // A download-ended job whose parameter block is damaged ends the download.
+    try startDownload(&r, 4, &out);
+    try testing.expect(replyIsError(try sendJob(&r, 2, &[_]u8{ bt.fn_download_ended, 0, 0 }, &out)));
+    try testing.expect(r.dl == null);
+    // A malformed SZL request drops a continuation left over from an earlier one.
+    r.cont = .{ .kind = .szl, .group = .cpu_functions, .sub = 1 };
+    _ = sendUd(&r, 3, .cpu_functions, 1, &[_]u8{ 0, 1 }, &out) catch {};
+    try testing.expect(r.cont == null);
+    // So do the block services.
+    const sub_list_all = @backingInt(userdata.BlockSubfunction.list_all);
+    const sub_of_type = @backingInt(userdata.BlockSubfunction.list_of_type);
+    const sub_info = @backingInt(userdata.BlockSubfunction.block_info);
+    r.cont = .{ .kind = .list, .group = .block_functions, .sub = sub_of_type };
+    _ = try sendUd(&r, 4, .block_functions, sub_list_all, &.{}, &out);
+    try testing.expect(r.cont == null);
+    r.cont = .{ .kind = .list, .group = .block_functions, .sub = sub_of_type + 5 };
+    _ = try sendUd(&r, 5, .block_functions, sub_of_type, &[_]u8{ 0, 0, 0, 0 }, &out);
+    try testing.expect(r.cont == null);
+    r.cont = .{ .kind = .list, .group = .block_functions, .sub = sub_info };
+    _ = try sendUd(&r, 6, .block_functions, sub_info, &[_]u8{ 0, 0, 0, 0 }, &out);
+    try testing.expect(r.cont == null);
+}
+
+test "responder: SZL 0x0011 is not available unless configured, the block list counts every type" {
+    var out: [600]u8 = undefined;
+    const blocks = [_]userdata.BlockInfo{
+        .{ .block_type = .ob, .number = 1 },
+        .{ .block_type = .fb, .number = 2 },
+        .{ .block_type = .fc, .number = 3 },
+        .{ .block_type = .db, .number = 4 },
+        .{ .block_type = .sdb, .number = 5 },
+        .{ .block_type = .sfc, .number = 6 },
+        .{ .block_type = .sfb, .number = 7 },
+    };
+    var r = Responder.init(.{ .blocks = &blocks }, &.{});
+    var req: [4]u8 = undefined;
+    const szl_req = try (userdata.SzlRequest{ .id = userdata.SzlId.module_identification }).encode(&req);
+    const rep = (try sendUd(&r, 1, .cpu_functions, 1, szl_req, &out)).?;
+    const ans = try s7.decode(rep[7..]);
+    try testing.expectEqual(@as(u16, 0xD401), (try userdata.Param.decode(ans.parameters)).error_code);
+    const rep2 = (try sendUd(&r, 2, .block_functions, @backingInt(userdata.BlockSubfunction.list_all), &.{}, &out)).?;
+    const ans2 = try s7.decode(rep2[7..]);
+    const counts = try userdata.BlockCounts.decode((try userdata.DataBlock.decode(ans2.data)).payload);
+    try testing.expectEqual(@as(u16, 1), counts.ob);
+    try testing.expectEqual(@as(u16, 1), counts.fb);
+    try testing.expectEqual(@as(u16, 1), counts.fc);
+    try testing.expectEqual(@as(u16, 1), counts.db);
+    try testing.expectEqual(@as(u16, 1), counts.sdb);
+    try testing.expectEqual(@as(u16, 1), counts.sfc);
+    try testing.expectEqual(@as(u16, 1), counts.sfb);
+}
+
 test "fuzz: the responder never panics on hostile requests inside a well-formed envelope" {
     // The corpus is generated here from a FIXED PRNG seed rather than written
     // out as literals. This harness's seed format IS its draw schedule — one

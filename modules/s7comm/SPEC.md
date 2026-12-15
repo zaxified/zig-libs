@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Snap7 1.4.2; no cyclic services (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-11-19 (132/133, 1 eq) · src 99e8ecadeabe8757
+**Audit:** review 2026-09-17 · mutation 2026-12-15 (1479/1584, 48 eq) · src 711cd220b0a3bac6
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, S7COMM_FUZZ) · ct n/a — PLC protocol, no auth in scope (keyword review, 2026-10-07)
 
@@ -312,6 +312,16 @@ downloads in `Config.download_buffer`.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **S7CommPlus** has its own, lower bar, stated in *S7CommPlus: What is validated* below.
+- **Mutation 2026-12-15 (whole module):** 1584 mutants over 16 source files (conditions, field
+  assignments, prong and return values, literal indices, `@min`/`@max`); the source had grown 26.8 %
+  since the previous run, so the whole module was rerun (the old card was 132/133). Result: 1479 killed
+  (7 of them by timeout), 48 equivalent (guards duplicated by a later check, cost-only branches,
+  boundaries that cannot be reached), 57 open: the S7CommPlus client reply-shape and limit checks
+  (about 45, no harness test yet), the IEC timer/counter and HS counter element widths and the SZL
+  0x0424 record header octets (no cited source states them), the 65536-record SZL ceiling, the
+  `TimedReader` error and timeout flags, and three S7CommPlus cursor bounds. No survivor bypasses the
+  block-download opt-in or the security services. Multi-line conditions and functions without a
+  mutable site were not mutated.
 
 ### What is third-party-validated
 

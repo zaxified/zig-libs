@@ -1369,3 +1369,549 @@ test "the CPU status comes out of SZL 0x0424" {
         record);
     try testing.expectEqual(userdata.CpuStatus.run, try c.cpuStatus());
 }
+
+// ── reply-shape and limit checks (mutation audit) ───────────────────────────
+
+/// Queues one reply PDU for the request the client will send next.
+fn deliverPdu(sc: *Scripted, c: *const Client, ahead: u16, rosctr: s7.Rosctr, params: []const u8, data: []const u8) !void {
+    var pdu: [1100]u8 = undefined;
+    var fr: [1120]u8 = undefined;
+    const enc = try s7.encode(.{ .rosctr = rosctr, .pdu_reference = c.pdu_ref +% 1 +% ahead }, params, data, &pdu);
+    const h = try tpkt.header(3 + enc.len);
+    @memcpy(fr[0..4], &h);
+    @memcpy(fr[4..7], &cotp.dataHeader(0, true));
+    @memcpy(fr[7..][0..enc.len], enc);
+    sc.lt.deliver(fr[0 .. 7 + enc.len]);
+}
+
+/// A peer that answers every request with a PDU built from the request's index.
+const Endless = struct {
+    build: *const fn (index: usize, out: []u8) []const u8,
+    writes: usize = 0,
+    frame: [1200]u8 = undefined,
+    flen: usize = 0,
+    fpos: usize = 0,
+
+    fn transportOf(self: *Endless) transport.Transport {
+        return .{ .ctx = self, .vtable = &.{ .read = readFn, .write = writeFn } };
+    }
+
+    fn readFn(ctx: *anyopaque, buf: []u8) transport.TransportError!usize {
+        const self: *Endless = @ptrCast(@alignCast(ctx));
+        const n = @min(self.flen - self.fpos, buf.len);
+        @memcpy(buf[0..n], self.frame[self.fpos..][0..n]);
+        self.fpos += n;
+        return n;
+    }
+
+    fn writeFn(ctx: *anyopaque, bytes: []const u8) transport.TransportError!void {
+        const self: *Endless = @ptrCast(@alignCast(ctx));
+        var body: [1000]u8 = undefined;
+        const pdu = self.build(self.writes, &body);
+        self.writes += 1;
+        const h = tpkt.header(3 + pdu.len) catch unreachable;
+        @memcpy(self.frame[0..4], &h);
+        @memcpy(self.frame[4..7], &cotp.dataHeader(0, true));
+        @memcpy(self.frame[7..][0..pdu.len], pdu);
+        self.frame[7 + 4] = bytes[7 + 4]; // the request's PDU reference
+        self.frame[7 + 5] = bytes[7 + 5];
+        self.flen = 7 + pdu.len;
+        self.fpos = 0;
+    }
+};
+
+fn pduOf(rosctr: s7.Rosctr, params: []const u8, data: []const u8, out: []u8) []const u8 {
+    return s7.encode(.{ .rosctr = rosctr, .pdu_reference = 0 }, params, data, out) catch unreachable;
+}
+
+fn endlessClient(e: *Endless, buf: []u8) !Client {
+    var c = try Client.init(e.transportOf(), buf, .{});
+    c.connected = true;
+    c.negotiated_pdu_length = 480;
+    return c;
+}
+
+test "Read Var replies are accepted only in their exact shape" {
+    const item = try items.Item.at(.db, 1, 0, 0, .byte, 2);
+    const Case = struct { rosctr: s7.Rosctr, params: []const u8, data: []const u8, err: ?anyerror };
+    const cases = [_]Case{
+        .{ .rosctr = .ack_data, .params = &.{ 0x04, 0x01 }, .data = &.{ 0xFF, 0x04, 0x00, 0x10, 0xAA, 0xBB }, .err = null },
+        .{ .rosctr = .ack, .params = &.{ 0x04, 0x01 }, .data = &.{ 0xFF, 0x04, 0x00, 0x10, 0xAA, 0xBB }, .err = error.UnexpectedReply },
+        .{ .rosctr = .ack_data, .params = &.{ 0x05, 0x01 }, .data = &.{ 0xFF, 0x04, 0x00, 0x10, 0xAA, 0xBB }, .err = error.UnexpectedReply },
+        .{ .rosctr = .ack_data, .params = &.{ 0x04, 0x02 }, .data = &.{ 0xFF, 0x04, 0x00, 0x10, 0xAA, 0xBB }, .err = error.ItemCountMismatch },
+        .{ .rosctr = .ack_data, .params = &.{ 0x04, 0x01 }, .data = &.{ 0x0A, 0x00, 0x00, 0x00 }, .err = error.ItemError },
+        .{ .rosctr = .ack_data, .params = &.{ 0x04, 0x01 }, .data = &.{ 0xFF, 0x04, 0x00, 0x08, 0xAA }, .err = error.ShortReply },
+    };
+    for (cases) |cs| {
+        var sc: Scripted = .{};
+        var buf: [1024]u8 = undefined;
+        var c = try connectedClient(&sc, &buf);
+        try deliverPdu(&sc, &c, 0, cs.rosctr, cs.params, cs.data);
+        var out: [2]u8 = undefined;
+        if (cs.err) |e| {
+            try testing.expectError(e, c.readItem(item, &out));
+        } else {
+            try testing.expectEqualSlices(u8, &[_]u8{ 0xAA, 0xBB }, try c.readItem(item, &out));
+        }
+    }
+    // Preconditions: connected, room for the payload, a payload the PDU can carry.
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    var c = try connectedClient(&sc, &buf);
+    var out: [600]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, c.readItem(item, out[0..1]));
+    const big = try items.Item.at(.db, 1, 0, 0, .byte, 463);
+    try testing.expectError(error.PduTooSmall, c.readItem(big, &out));
+    c.negotiated_pdu_length = 18;
+    try testing.expectError(error.PduTooSmall, c.readBytes(.db, 1, 0, out[0..4]));
+    try testing.expectError(error.PduTooSmall, c.writeBytes(.db, 1, 0, out[0..4]));
+    c.connected = false;
+    try testing.expectError(error.NotConnected, c.readItem(item, &out));
+    try testing.expectError(error.NotConnected, c.readBytes(.db, 1, 0, out[0..4]));
+    try testing.expectError(error.NotConnected, c.writeBytes(.db, 1, 0, out[0..4]));
+    try testing.expectError(error.NotConnected, c.writeItem(item, out[0..2]));
+    var res: [2]ItemResult = undefined;
+    try testing.expectError(error.NotConnected, c.readMulti(&[_]items.Item{item}, &out, &res));
+    try testing.expectError(error.NotConnected, c.writeMulti(&[_]items.Item{item}, &[_][]const u8{out[0..2]}, &out));
+}
+
+test "multi-item calls: item-count limits and reply checks" {
+    const item = try items.Item.at(.db, 1, 0, 0, .byte, 2);
+    const list: [65]items.Item = @splat(item);
+    const pay: [65][]const u8 = @splat("ab");
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    var c = try connectedClient(&sc, &buf);
+    var out: [256]u8 = undefined;
+    var res: [65]ItemResult = undefined;
+    // Zero items, or fewer result slots than items.
+    try testing.expectError(error.ItemCountMismatch, c.readMulti(list[0..0], &out, &res));
+    try testing.expectError(error.ItemCountMismatch, c.readMulti(list[0..2], &out, res[0..1]));
+    try testing.expectError(error.ItemCountMismatch, c.writeMulti(list[0..0], pay[0..0], &out));
+    try testing.expectError(error.ItemCountMismatch, c.writeMulti(list[0..2], pay[0..1], &out));
+    // 65 items is over the library limit, 64 over what a 480-octet PDU can ask for (39).
+    try testing.expectError(error.TooManyItems, c.readMulti(&list, &out, &res));
+    try testing.expectError(error.PduTooSmall, c.readMulti(list[0..64], &out, &res));
+    try testing.expectError(error.PduTooSmall, c.readMulti(list[0..40], &out, &res));
+    try testing.expectError(error.TooManyItems, c.writeMulti(&list, &pay, &out));
+    try testing.expectError(error.PduTooSmall, c.writeMulti(list[0..64], pay[0..64], &out));
+    try testing.expectError(error.PduTooSmall, c.writeMulti(list[0..40], pay[0..40], &out));
+    // 39 items (the largest request a 480-octet PDU holds) pass the read checks: the call goes on and fails only for lack of a reply.
+    if (c.readMulti(list[0..39], &out, &res)) |_| unreachable else |e| try testing.expect(e != error.PduTooSmall and e != error.TooManyItems);
+    // A payload of exactly maxWriteBytes() is sent, one more is refused.
+    var big: [460]u8 = @splat(0);
+    if (c.writeItem(item, big[0..452])) |_| unreachable else |e| try testing.expect(e != error.PduTooSmall);
+    try testing.expectError(error.PduTooSmall, c.writeItem(item, big[0..453]));
+    // Reply checks of readMulti: wrong ROSCTR, function, count; the out buffer is checked exactly.
+    const two = [_]items.Item{ item, item };
+    const rd_data = [_]u8{ 0xFF, 0x04, 0x00, 0x10, 0xAA, 0xBB, 0xFF, 0x04, 0x00, 0x10, 0xCC, 0xDD };
+    const Case = struct { rosctr: s7.Rosctr, params: []const u8, out_len: usize, err: ?anyerror };
+    const cases = [_]Case{
+        .{ .rosctr = .ack_data, .params = &.{ 0x04, 0x02 }, .out_len = 4, .err = null },
+        .{ .rosctr = .ack_data, .params = &.{ 0x04, 0x02 }, .out_len = 3, .err = error.BufferTooSmall },
+        .{ .rosctr = .ack, .params = &.{ 0x04, 0x02 }, .out_len = 4, .err = error.UnexpectedReply },
+        .{ .rosctr = .ack_data, .params = &.{ 0x05, 0x02 }, .out_len = 4, .err = error.UnexpectedReply },
+        .{ .rosctr = .ack_data, .params = &.{ 0x04, 0x01 }, .out_len = 4, .err = error.ItemCountMismatch },
+    };
+    for (cases) |cs| {
+        var sc2: Scripted = .{};
+        var buf2: [1024]u8 = undefined;
+        var c2 = try connectedClient(&sc2, &buf2);
+        try deliverPdu(&sc2, &c2, 0, cs.rosctr, cs.params, &rd_data);
+        if (cs.err) |e| {
+            try testing.expectError(e, c2.readMulti(&two, out[0..cs.out_len], &res));
+        } else {
+            const got = try c2.readMulti(&two, out[0..cs.out_len], &res);
+            try testing.expectEqualSlices(u8, &[_]u8{ 0xCC, 0xDD }, got[1].payload);
+        }
+    }
+}
+
+test "Write Var replies: one bare return code per item, nothing else is an acknowledgement" {
+    const item = try items.Item.at(.db, 1, 0, 0, .byte, 2);
+    const two = [_]items.Item{ item, item };
+    const Case = struct { rosctr: s7.Rosctr, params: []const u8, data: []const u8, err: ?anyerror };
+    const cases = [_]Case{
+        .{ .rosctr = .ack_data, .params = &.{ 0x05, 0x02 }, .data = &.{ 0xFF, 0xFF }, .err = null },
+        .{ .rosctr = .ack, .params = &.{ 0x05, 0x02 }, .data = &.{ 0xFF, 0xFF }, .err = error.UnexpectedReply },
+        .{ .rosctr = .ack_data, .params = &.{ 0x04, 0x02 }, .data = &.{ 0xFF, 0xFF }, .err = error.UnexpectedReply },
+        .{ .rosctr = .ack_data, .params = &.{ 0x05, 0x01 }, .data = &.{ 0xFF, 0xFF }, .err = error.ItemCountMismatch },
+        .{ .rosctr = .ack_data, .params = &.{ 0x05, 0x02 }, .data = &.{0xFF}, .err = error.ShortReply },
+        .{ .rosctr = .ack_data, .params = &.{ 0x05, 0x02 }, .data = &.{ 0xFF, 0x05 }, .err = error.ItemError },
+    };
+    for (cases) |cs| {
+        var sc: Scripted = .{};
+        var buf: [1024]u8 = undefined;
+        var c = try connectedClient(&sc, &buf);
+        try deliverPdu(&sc, &c, 0, cs.rosctr, cs.params, cs.data);
+        var scratch: [64]u8 = undefined;
+        const pay = [_][]const u8{ "ab", "cd" };
+        if (cs.err) |e| {
+            try testing.expectError(e, c.writeMulti(&two, &pay, &scratch));
+        } else {
+            try c.writeMulti(&two, &pay, &scratch);
+        }
+    }
+}
+
+fn udParam(group: userdata.FunctionGroup, sub: u8, mt: userdata.MessageType, err: u16, more: bool, out: []u8) []const u8 {
+    const p: userdata.Param = .{
+        .message_type = mt,
+        .function_group = group,
+        .subfunction = sub,
+        .last_data_unit = if (more) .more_follows else .no_more,
+        .error_code = err,
+    };
+    return p.encodeResponse(out) catch unreachable;
+}
+
+fn udData(rc: items.ReturnCode, payload: []const u8, out: []u8) []const u8 {
+    return userdata.DataBlock.encode(rc, .octet_string, payload, out) catch unreachable;
+}
+
+test "Userdata replies: every field of the answer is checked against the question" {
+    var counts_buf: [28]u8 = undefined;
+    const counts = try (userdata.BlockCounts{ .ob = 1 }).encode(&counts_buf);
+    const Case = struct {
+        rosctr: s7.Rosctr = .userdata,
+        group: userdata.FunctionGroup = .block_functions,
+        sub: u8 = 1,
+        mt: userdata.MessageType = .response,
+        err: u16 = 0,
+        short_params: bool = false,
+        rc: items.ReturnCode = .success,
+        want: ?anyerror,
+    };
+    const cases = [_]Case{
+        .{ .want = null },
+        .{ .rosctr = .ack_data, .want = error.UnexpectedReply },
+        .{ .short_params = true, .want = error.UnexpectedReply },
+        .{ .mt = .request, .want = error.UnexpectedReply },
+        .{ .group = .cpu_functions, .want = error.UnexpectedReply },
+        .{ .sub = 2, .want = error.UnexpectedReply },
+        .{ .err = 0xD602, .want = error.PlcError },
+        .{ .rc = .object_does_not_exist, .want = error.ItemError },
+    };
+    for (cases) |cs| {
+        var sc: Scripted = .{};
+        var buf: [1024]u8 = undefined;
+        var c = try connectedClient(&sc, &buf);
+        var pb: [16]u8 = undefined;
+        var db: [64]u8 = undefined;
+        const params = if (cs.short_params)
+            (userdata.Param{ .message_type = cs.mt, .function_group = cs.group, .subfunction = cs.sub }).encodeRequest(&pb) catch unreachable
+        else
+            udParam(cs.group, cs.sub, cs.mt, cs.err, false, &pb);
+        try deliverPdu(&sc, &c, 0, cs.rosctr, params, udData(cs.rc, counts, &db));
+        if (cs.want) |e| {
+            try testing.expectError(e, c.listBlocks());
+        } else {
+            try testing.expectEqual(@as(u16, 1), (try c.listBlocks()).ob);
+        }
+    }
+}
+
+test "readSzl: reply checks and the partial first fragment" {
+    const sub = @backingInt(userdata.CpuSubfunction.read_szl);
+    const rec = [_]u8{ 0x00, 0x11, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 1, 2, 3, 4, 5 };
+    const Case = struct { rosctr: s7.Rosctr = .userdata, mt: userdata.MessageType = .response, rc: items.ReturnCode = .success, more: bool = false, payload: []const u8 = &rec, want: ?anyerror, records: usize = 0 };
+    const cases = [_]Case{
+        .{ .rosctr = .ack_data, .want = error.UnexpectedReply },
+        .{ .mt = .request, .want = error.UnexpectedReply },
+        .{ .rc = .object_does_not_exist, .want = error.ItemError },
+        // Declared three records of two octets, five octets arrived: a partial first fragment keeps whole records only.
+        .{ .more = true, .want = null, .records = 4 },
+        // Record length 0: no whole record can be counted.
+        .{ .more = true, .payload = &[_]u8{ 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 1, 2 }, .want = null, .records = 0 },
+    };
+    for (cases) |cs| {
+        var sc: Scripted = .{};
+        var buf: [1024]u8 = undefined;
+        var c = try connectedClient(&sc, &buf);
+        var pb: [16]u8 = undefined;
+        var db: [64]u8 = undefined;
+        try deliverPdu(&sc, &c, 0, cs.rosctr, udParam(.cpu_functions, sub, cs.mt, 0, cs.more, &pb), udData(cs.rc, cs.payload, &db));
+        if (cs.want) |e| {
+            try testing.expectError(e, c.readSzl(0x0011, 0));
+        } else {
+            const got = try c.readSzl(0x0011, 0);
+            try testing.expect(got.partial);
+            try testing.expectEqual(cs.records, got.response.records.len);
+        }
+    }
+}
+
+test "readSzlAll: fixes the record count from what arrived, checks the buffer exactly" {
+    const sub = @backingInt(userdata.CpuSubfunction.read_szl);
+    // First fragment: header announces one record of two octets and carries it;
+    // a second fragment brings two more records. Four octets in all = two records.
+    const first = [_]u8{ 0x00, 0x11, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 1, 2 };
+    const second = [_]u8{ 3, 4, 5, 6 };
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    var c = try connectedClient(&sc, &buf);
+    var pb: [16]u8 = undefined;
+    var db: [64]u8 = undefined;
+    try deliverPdu(&sc, &c, 0, .userdata, udParam(.cpu_functions, sub, .response, 0, true, &pb), udData(.success, &first, &db));
+    var pb2: [16]u8 = undefined;
+    var db2: [64]u8 = undefined;
+    try deliverPdu(&sc, &c, 1, .userdata, udParam(.cpu_functions, sub, .response, 0, false, &pb2), udData(.success, &second, &db2));
+    var out: [14]u8 = undefined; // exactly 10 + 4
+    const got = try c.readSzlAll(0x0011, 0, &out);
+    try testing.expectEqual(@as(u16, 3), got.header.record_count);
+    try testing.expectEqual(@as(usize, 6), got.records.len);
+    // One octet too small for the second fragment.
+    var sc2: Scripted = .{};
+    var c2 = try connectedClient(&sc2, &buf);
+    try deliverPdu(&sc2, &c2, 0, .userdata, udParam(.cpu_functions, sub, .response, 0, true, &pb), udData(.success, &first, &db));
+    try deliverPdu(&sc2, &c2, 1, .userdata, udParam(.cpu_functions, sub, .response, 0, false, &pb2), udData(.success, &second, &db2));
+    try testing.expectError(error.BufferTooSmall, c2.readSzlAll(0x0011, 0, out[0..13]));
+    // A single fragment that exactly fills the buffer is fine, one octet less is not.
+    var sc3: Scripted = .{};
+    var c3 = try connectedClient(&sc3, &buf);
+    try deliverPdu(&sc3, &c3, 0, .userdata, udParam(.cpu_functions, sub, .response, 0, false, &pb), udData(.success, &first, &db));
+    try testing.expectEqual(@as(u16, 1), (try c3.readSzlAll(0x0011, 0, out[0..10])).header.record_count);
+    var sc4: Scripted = .{};
+    var c4 = try connectedClient(&sc4, &buf);
+    try deliverPdu(&sc4, &c4, 0, .userdata, udParam(.cpu_functions, sub, .response, 0, false, &pb), udData(.success, &first, &db));
+    try testing.expectError(error.BufferTooSmall, c4.readSzlAll(0x0011, 0, out[0..9]));
+}
+
+test "listBlocksOfType: a payload that is not whole entries is refused, the buffer is exact" {
+    const sub = @backingInt(userdata.BlockSubfunction.list_of_type);
+    var pl: [8]u8 = undefined;
+    var e0: [4]u8 = undefined;
+    _ = try (userdata.BlockEntry{ .number = 1 }).encode(&e0);
+    @memcpy(pl[0..4], &e0);
+    @memcpy(pl[4..8], &e0);
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    var c = try connectedClient(&sc, &buf);
+    var pb: [16]u8 = undefined;
+    var db: [64]u8 = undefined;
+    try deliverPdu(&sc, &c, 0, .userdata, udParam(.block_functions, sub, .response, 0, false, &pb), udData(.success, pl[0..6], &db));
+    var out: [2]userdata.BlockEntry = undefined;
+    try testing.expectError(error.BadBlockList, c.listBlocksOfType(.db, &out));
+    var sc2: Scripted = .{};
+    var c2 = try connectedClient(&sc2, &buf);
+    try deliverPdu(&sc2, &c2, 0, .userdata, udParam(.block_functions, sub, .response, 0, false, &pb), udData(.success, &pl, &db));
+    try testing.expectEqual(@as(usize, 2), (try c2.listBlocksOfType(.db, &out)).len);
+}
+
+fn endlessSzl(index: usize, out: []u8) []const u8 {
+    _ = index;
+    var pb: [16]u8 = undefined;
+    var db: [16]u8 = undefined;
+    const sub = @backingInt(userdata.CpuSubfunction.read_szl);
+    const payload = [_]u8{ 0x00, 0x11, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00 };
+    return pduOf(.userdata, udParam(.cpu_functions, sub, .response, 0, true, &pb), udData(.success, &payload, &db), out);
+}
+
+fn endlessList(index: usize, out: []u8) []const u8 {
+    _ = index;
+    var pb: [16]u8 = undefined;
+    var db: [16]u8 = undefined;
+    const sub = @backingInt(userdata.BlockSubfunction.list_of_type);
+    return pduOf(.userdata, udParam(.block_functions, sub, .response, 0, true, &pb), udData(.success, &[_]u8{ 0, 1, 0, 0 }, &db), out);
+}
+
+fn endlessUpload(index: usize, out: []u8) []const u8 {
+    if (index == 0) return pduOf(.ack_data, &[_]u8{ 0x1D, 0, 1, 0, 0, 0, 0, 1, 1, '5' }, &.{}, out);
+    // Every chunk empty and "more follows": the PLC never ends the upload.
+    if (index <= 4097) return pduOf(.ack_data, &[_]u8{ 0x1E, 1 }, &bt.chunkHeader(0), out);
+    return pduOf(.ack_data, &[_]u8{0x1F}, &.{}, out);
+}
+
+test "a peer that never says 'last fragment' is cut off after exactly max_fragments follow-ups" {
+    var buf: [2048]u8 = undefined;
+    const big = try testing.allocator.alloc(u8, 40_000);
+    defer testing.allocator.free(big);
+    // readSzlAll: the first request plus max_fragments follow-ups.
+    var e1: Endless = .{ .build = endlessSzl };
+    var c1 = try endlessClient(&e1, &buf);
+    try testing.expectError(error.TooManyFragments, c1.readSzlAll(0x0011, 0, big));
+    try testing.expectEqual(1 + Client.max_fragments, e1.writes);
+    // listBlocksOfType: the same bound.
+    var e2: Endless = .{ .build = endlessList };
+    var c2 = try endlessClient(&e2, &buf);
+    const entries = try testing.allocator.alloc(userdata.BlockEntry, 5000);
+    defer testing.allocator.free(entries);
+    try testing.expectError(error.TooManyFragments, c2.listBlocksOfType(.db, entries));
+    try testing.expectEqual(1 + Client.max_fragments, e2.writes);
+    // uploadBlock: empty chunks that promise more are counted.
+    var e3: Endless = .{ .build = endlessUpload };
+    var c3 = try endlessClient(&e3, &buf);
+    var out: [8]u8 = undefined;
+    try testing.expectError(error.TooManyFragments, c3.uploadBlock(.db, 1, &out));
+    try testing.expectEqual(@as(usize, 1 + 4097 + 1), e3.writes); // start, 4097 uploads, the clean-up end-upload
+}
+
+test "uploadBlock and downloadBlock check their arguments and the PLC's answers" {
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    var c = try connectedClient(&sc, &buf);
+    var out: [16]u8 = undefined;
+    // Not connected, image longer than the six-digit field allows, PDU too small to carry a chunk.
+    c.connected = false;
+    try testing.expectError(error.NotConnected, c.uploadBlock(.db, 1, &out));
+    try testing.expectError(error.NotConnected, c.downloadBlock(.db, 1, &out, .{ .allow_program_replacement = true, .mc7_length = 1 }));
+    c.connected = true;
+    const huge = try testing.allocator.alloc(u8, bt.max_download_len + 1);
+    defer testing.allocator.free(huge);
+    const opts: Client.DownloadOptions = .{ .allow_program_replacement = true, .mc7_length = 1 };
+    try testing.expectError(error.BlockTooLong, c.downloadBlock(.db, 1, huge, opts));
+    // The largest image is accepted by the length check (and fails later, for lack of a reply).
+    if (c.downloadBlock(.db, 1, huge[0..bt.max_download_len], opts)) |_| unreachable else |e| try testing.expect(e != error.BlockTooLong);
+    // A negotiated PDU smaller than a chunk's framing is refused before anything is sent.
+    c.negotiated_pdu_length = 10;
+    try testing.expectError(error.PduTooSmall, c.downloadBlock(.db, 1, &out, opts));
+    // Upload: an answer that is not an Ack-Data, a block longer than the caller's buffer.
+    var sc2: Scripted = .{};
+    var c2 = try connectedClient(&sc2, &buf);
+    try deliverPdu(&sc2, &c2, 0, .ack, &[_]u8{ 0x1D, 0, 1, 0, 0, 0, 0, 1, 1, '5' }, &.{});
+    try testing.expectError(error.UnexpectedReply, c2.uploadBlock(.db, 1, &out));
+    var sc3: Scripted = .{};
+    var c3 = try connectedClient(&sc3, &buf);
+    try deliverPdu(&sc3, &c3, 0, .ack_data, &[_]u8{ 0x1D, 0, 1, 0, 0, 0, 0, 1, 2, '1', '7' }, &.{});
+    // 17 octets announced, 16 offered: refused before any chunk is pulled.
+    try testing.expectError(error.BufferTooSmall, c3.uploadBlock(.db, 1, &out));
+}
+
+test "control services are acknowledged only by an Ack-Data that echoes the function" {
+    const Case = struct { rosctr: s7.Rosctr, params: []const u8, err: ?anyerror };
+    const cases = [_]Case{
+        .{ .rosctr = .ack_data, .params = &.{0x29}, .err = null },
+        .{ .rosctr = .ack, .params = &.{0x29}, .err = error.UnexpectedReply },
+        .{ .rosctr = .ack_data, .params = &.{}, .err = error.UnexpectedReply },
+        .{ .rosctr = .ack_data, .params = &.{0x28}, .err = error.UnexpectedReply },
+    };
+    for (cases) |cs| {
+        var sc: Scripted = .{};
+        var buf: [1024]u8 = undefined;
+        var c = try connectedClient(&sc, &buf);
+        try deliverPdu(&sc, &c, 0, cs.rosctr, cs.params, &.{});
+        if (cs.err) |e| {
+            try testing.expectError(e, c.plcStop());
+        } else {
+            try c.plcStop();
+        }
+    }
+}
+
+// ── second batch (mutation audit) ───────────────────────────────────────────
+
+test "init needs exactly two frames of buffer; a setup answer must be an Ack-Data" {
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    const need = Client.bufferSize(480);
+    _ = try Client.init(sc.lt.transport(), buf[0..need], .{});
+    try testing.expectError(error.BufferTooSmall, Client.init(sc.lt.transport(), buf[0 .. need - 1], .{}));
+    var c = try Client.init(sc.lt.transport(), &buf, .{});
+    try sc.deliverHex(cc_frame);
+    var sp: [8]u8 = undefined;
+    const setup_params = try (s7.Setup{ .pdu_length = 480 }).encode(&sp);
+    try deliverPdu(&sc, &c, 0, .ack, setup_params, &.{});
+    try testing.expectError(error.UnexpectedReply, c.connect());
+}
+
+test "sendPdu: the negotiated size and the transmit buffer are enforced, reserved octets are zero" {
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    var c = try connectedClient(&sc, &buf);
+    var big: [1000]u8 = @splat(7);
+    c.negotiated_pdu_length = 0;
+    try testing.expectError(error.BufferTooSmall, c.sendPdu(.job, 1, &.{}, &[_][]const u8{big[0..1000]}));
+    c.negotiated_pdu_length = 100;
+    try testing.expectError(error.PduTooSmall, c.sendPdu(.job, 1, &.{}, &[_][]const u8{big[0..91]}));
+    try c.sendPdu(.job, 1, &.{}, &[_][]const u8{big[0..90]});
+    // Whatever the buffer held before, the redundancy-id octets go out as zero.
+    sc.lt.clearSent();
+    @memset(c.tx, 0xAA);
+    try c.sendPdu(.job, 5, &[_]u8{ 0x04, 0x00 }, &.{});
+    const sent = sc.lt.sent();
+    try testing.expectEqual(@as(u8, 0), sent[7 + 2]);
+    try testing.expectEqual(@as(u8, 0), sent[7 + 3]);
+}
+
+test "a reply frame exactly as large as the receive buffer is accepted" {
+    var sc: Scripted = .{};
+    var buf: [494]u8 = undefined; // two halves of 7 + 240
+    var c = try Client.init(sc.lt.transport(), &buf, .{ .requested_pdu_length = 240 });
+    c.connected = true;
+    c.negotiated_pdu_length = 240;
+    var data: [226]u8 = undefined;
+    @memcpy(data[0..4], &[_]u8{ 0xFF, 0x04, 0x06, 0xF0 }); // 222 octets = 1776 bits
+    @memset(data[4..], 0x42);
+    try deliverPdu(&sc, &c, 0, .ack_data, &[_]u8{ 0x04, 0x01 }, &data);
+    const item = try items.Item.at(.db, 1, 0, 0, .byte, 222);
+    var out: [222]u8 = undefined;
+    try testing.expectEqual(@as(usize, 222), (try c.readItem(item, &out)).len);
+}
+
+test "calls that need a connection say so" {
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    var c = try connectedClient(&sc, &buf);
+    c.connected = false;
+    var out: [64]u8 = undefined;
+    var entries: [2]userdata.BlockEntry = undefined;
+    try testing.expectError(error.NotConnected, c.readSzlAll(0x0011, 0, &out));
+    try testing.expectError(error.NotConnected, c.listBlocks());
+    try testing.expectError(error.NotConnected, c.listBlocksOfType(.db, &entries));
+    try testing.expectError(error.NotConnected, c.getBlockInfo(.db, 1));
+    try testing.expectError(error.NotConnected, c.plcHotStart());
+}
+
+test "readSzlAll with record length 0 does not divide by it" {
+    const sub = @backingInt(userdata.CpuSubfunction.read_szl);
+    var sc: Scripted = .{};
+    var buf: [1024]u8 = undefined;
+    var c = try connectedClient(&sc, &buf);
+    var pb: [16]u8 = undefined;
+    var db: [32]u8 = undefined;
+    try deliverPdu(&sc, &c, 0, .userdata, udParam(.cpu_functions, sub, .response, 0, false, &pb), udData(.success, &[_]u8{ 0x00, 0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 }, &db));
+    var out: [16]u8 = undefined;
+    try testing.expectEqual(@as(u16, 0), (try c.readSzlAll(0x0011, 0, &out)).header.record_count);
+}
+
+test "uploadBlock: a chunk must be an Ack-Data and must fit the caller's buffer" {
+    const start = [_]u8{ 0x1D, 0, 1, 0, 0, 0, 0, 1, 1, '1' };
+    var cb: [16]u8 = undefined;
+    var out: [3]u8 = undefined;
+    {
+        var sc: Scripted = .{};
+        var buf: [1024]u8 = undefined;
+        var c = try connectedClient(&sc, &buf);
+        try deliverPdu(&sc, &c, 0, .ack_data, &start, &.{});
+        try deliverPdu(&sc, &c, 1, .ack, &[_]u8{ 0x1E, 0 }, &bt.chunkHeader(0));
+        try testing.expectError(error.UnexpectedReply, c.uploadBlock(.db, 1, &out));
+    }
+    {
+        var sc: Scripted = .{};
+        var buf: [1024]u8 = undefined;
+        var c = try connectedClient(&sc, &buf);
+        try deliverPdu(&sc, &c, 0, .ack_data, &start, &.{});
+        try deliverPdu(&sc, &c, 1, .ack_data, &[_]u8{ 0x1E, 0 }, try bt.encodeChunk("abcd", &cb));
+        try testing.expectError(error.BufferTooSmall, c.uploadBlock(.db, 1, &out));
+    }
+}
+
+test "downloadBlock: the CPU's pull must be a Job naming the block being downloaded" {
+    const opts: Client.DownloadOptions = .{ .allow_program_replacement = true, .mc7_length = 4 };
+    const Case = struct { rosctr: s7.Rosctr, t: userdata.BlockType, number: u16 };
+    const cases = [_]Case{
+        .{ .rosctr = .ack_data, .t = .db, .number = 1 },
+        .{ .rosctr = .job, .t = .fb, .number = 1 },
+        .{ .rosctr = .job, .t = .db, .number = 2 },
+    };
+    for (cases) |cs| {
+        var sc: Scripted = .{};
+        var buf: [1024]u8 = undefined;
+        var c = try connectedClient(&sc, &buf);
+        try deliverPdu(&sc, &c, 0, .ack_data, &[_]u8{bt.fn_request_download}, &.{});
+        var pb: [bt.block_job_len]u8 = undefined;
+        const pull = try bt.encodeBlockJob(bt.fn_download_block, 7, .{ .block_type = cs.t, .number = cs.number }, &pb);
+        try deliverPdu(&sc, &c, 1, cs.rosctr, pull, &.{});
+        try testing.expectError(error.UnexpectedReply, c.downloadBlock(.db, 1, "abcd", opts));
+    }
+}
