@@ -123,7 +123,13 @@ fn ddmin(gpa: Allocator, n: usize, ctx: *ShrinkCtx) Allocator.Error![]usize {
                     w += 1;
                 }
             }
-            if (try ctx.keeps(comp)) {
+            // `keeps` can fail with OOM: free `comp` then too (it leaked before;
+            // found by the 2026-12-15 mutation run).
+            const kept = ctx.keeps(comp) catch |err| {
+                gpa.free(comp);
+                return err;
+            };
+            if (kept) {
                 gpa.free(current);
                 current = comp;
                 granularity = if (granularity > 2) granularity - 1 else 2;
@@ -339,4 +345,23 @@ test "shrink and cloneSubset: an allocation failure frees what was taken so far"
     const events = [_]netsim.FaultEvent{.{ .time = 1, .kind = .{ .partition = .{ .id = 1, .cut = &cut } } }};
     var fb = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
     try std.testing.expectError(error.OutOfMemory, cloneSubset(fb.allocator(), &events, &.{0}));
+
+    // Every failure point of a whole shrink, the replays inside `keeps`
+    // included: an OOM there must also free the complement ddmin had taken.
+    var i: usize = 0;
+    var completed = false;
+    while (i < 400 and !completed) : (i += 1) {
+        var fc = std.testing.FailingAllocator.init(gpa, .{ .fail_index = i });
+        var fs = Fabric.init(fc.allocator(), .naive_bad);
+        var arena2 = std.heap.ArenaAllocator.init(gpa);
+        const evs2 = try loopTrace(&arena2, false);
+        var failing2 = Failing{ .case = .{ .seed = 1, .scenario = scenario, .protocol = fs.protocol(), .until = 300 }, .trace = .{ .arena = arena2, .events = evs2 }, .err = error.ForwardingLoop };
+        defer failing2.deinit();
+        if (shrink(fc.allocator(), &fs, &failing2)) |res| {
+            var r = res;
+            r.deinit();
+            completed = true;
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+    }
+    try std.testing.expect(completed);
 }

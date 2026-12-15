@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **FIX:** an allocation failure inside `shortestPathTree` no longer leaks the
+  topology graph (`applyInitialFib`, `applyTopologyChange`; the graph is now freed on every path),
+  and the shrinker no longer leaks the candidate complement when a replay inside `keeps` runs out
+  of memory. Both found by the 2026-12-15 mutation run; allocation-failure sweeps added.
+
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run (244 of 261 killed,
   17 equivalent or unobservable); only tests were added (update order, ranks, ECMP, batching,
   conductor windows, `deliverAt`, shrinker, allocation failures), no production code moved.

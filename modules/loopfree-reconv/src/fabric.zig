@@ -224,10 +224,17 @@ pub const Fabric = struct {
         return g;
     }
 
-    fn applyInitialFib(self: *Fabric) anyerror!void {
+    /// The shortest-path tree of the current topology. The graph is freed on
+    /// every path, also when `shortestPathTree` fails (an OOM there leaked it
+    /// before; found by the 2026-12-15 mutation run).
+    fn treeOfCurrentGraph(self: *Fabric) !spf.Tree {
         var g = try self.buildGraph();
-        var tree = try spf.shortestPathTree(self.gpa, &g, self.dest);
-        g.deinit();
+        defer g.deinit();
+        return spf.shortestPathTree(self.gpa, &g, self.dest);
+    }
+
+    fn applyInitialFib(self: *Fabric) anyerror!void {
+        var tree = try self.treeOfCurrentGraph();
         defer tree.deinit();
         var n: NodeId = 0;
         while (n < NODE_COUNT) : (n += 1) self.next_hop[n] = tree.pred[n];
@@ -253,16 +260,12 @@ pub const Fabric = struct {
         const idx = canonicalEdgeIndex(link.a, link.b) orelse return;
         if (self.up[idx] == going_up) return; // redundant event, no-op
 
-        var old_graph = try self.buildGraph();
-        var old_tree = try spf.shortestPathTree(self.gpa, &old_graph, self.dest);
-        old_graph.deinit();
+        var old_tree = try self.treeOfCurrentGraph();
         defer old_tree.deinit();
 
         self.up[idx] = going_up;
 
-        var new_graph = try self.buildGraph();
-        var new_tree = try spf.shortestPathTree(self.gpa, &new_graph, self.dest);
-        new_graph.deinit();
+        var new_tree = try self.treeOfCurrentGraph();
         defer new_tree.deinit();
 
         const order = switch (self.mode) {
@@ -467,6 +470,36 @@ test "applyTopologyChange (naive_bad): severing 1-0 flips node1's and node2's ne
     // Updates are only *scheduled* (via setTimer), not yet applied.
     try testing.expectEqual(@as(?NodeId, 0), f.next_hop[1]); // unchanged until its timer fires
     try testing.expect(f.next_pending_id > 0);
+}
+
+test "applyInitialFib and applyTopologyChange: no leak when any single allocation fails" {
+    // Every allocation of both goes through `f.gpa`; the leak-checking testing
+    // allocator underneath reports a graph or tree an OOM path forgot to free.
+    var log = netsim.Log{};
+    defer log.deinit(testing.allocator);
+    var i: usize = 0;
+    var completed_initial = false;
+    var completed_change = false;
+    while (i < 64) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        var f = Fabric.init(fa.allocator(), .naive_bad);
+        if (f.applyInitialFib()) |_| {
+            completed_initial = true;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+
+        var g = Fabric.init(testing.allocator, .naive_bad);
+        try g.applyInitialFib();
+        var sim = netsim.Sim.init(testing.allocator, 0, g.protocol(), &log, 1000, 1000);
+        defer sim.deinit();
+        try scenario(&sim);
+        var fb = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = i });
+        g.gpa = fb.allocator();
+        if (g.applyTopologyChange(&sim, .{ .time = 0, .kind = .{ .link_down = .{ .a = 1, .b = 0 } } })) |_| {
+            completed_change = true;
+        } else |err| try testing.expectEqual(error.OutOfMemory, err);
+    }
+    // The sweep reached past the last allocation of both: every failure point was tried.
+    try testing.expect(completed_initial and completed_change);
 }
 
 test "deliverAt: a reused frame slot starts clean; a short payload and an unminted conductor id are ignored; reset clears all" {

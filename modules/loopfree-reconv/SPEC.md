@@ -6,7 +6,7 @@
 
 **Scope:** mvp — RFC 6976 ordered-FIB (oFIB) / Francois et al.; no open implementation found (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-15 (244/261, 17 eq) · src 10a033edb7da3012
+**Audit:** review 2026-07-19 · mutation 2026-12-15 (246/263, 17 eq) · src fe606a238f6faed2
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — FIB ordering (keyword review, 2026-10-07)
 
@@ -222,6 +222,11 @@ reference, and no surveyed open implementation has it, so it stays out.
   `= undefined` poisoning in the `deinit`s. The `Fabric.applyInitialFib` / `applyTopologyChange`
   paths leak the graph when the following `shortestPathTree` runs out of memory (no `errdefer`); the
   sweeps above therefore cover `buildGraph` alone, not those two.
+- **Delta 2026-12-16 (2 mutants, 2 killed, run by main):** the whole run's report named two OOM leaks — the
+  topology graph when `shortestPathTree` failed (`applyInitialFib`, `applyTopologyChange`) and ddmin's complement
+  when a replay in `keeps` ran out of memory. Fixed (`treeOfCurrentGraph` frees the graph on every path; ddmin
+  frees `comp` before returning the error) with allocation-failure sweeps over both; the two pre-fix shapes, as
+  mutants, leak in those sweeps (153 leaks without the fix).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 
