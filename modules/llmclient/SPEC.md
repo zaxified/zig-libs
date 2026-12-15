@@ -6,7 +6,7 @@
 
 **Scope:** core — official Anthropic SDKs (Python v1.9.0 / Go v1.76.0) (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after image/document blocks, the `system` block array, `anthropic-beta` and `count_tokens` landed)
 
-**Audit:** review 2026-09-10 · mutation 2026-11-17 (355/364, 9 eq) · src c691ef3fbeaf79ac
+**Audit:** review 2026-09-10 · mutation 2026-12-15 (445/451, 6 eq) · src ef9591cebcffbdd2
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LLMCLIENT_FUZZ) · ct n/a — the API key is an opaque header value copied verbatim into `x-api-key`; no key derivation, MAC or compare in the module (review, 2026-10-10)
 
@@ -221,6 +221,24 @@ loopback script server.
   `llmclient-sse-parse` and `llmclient-sse-stream` (`sse_parse.zig`).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **Mutation, whole module, 2026-12-15:** 451 mutants over every production function of `sse_parse`,
+  `response`, `batch`, `files`, `types` and `Client` (conditions, bounds, field mapping, error mapping,
+  header and path construction, multipart framing), one build with runtime switches: 445 killed (3 of
+  them by a loop that cannot end), 6 equivalent (a `:` comment line without its skip, an empty `retry:`
+  value, a missing `delta`/`result` object that reaches the same `MalformedResponse`, a zero-growth
+  `resize`, and `streamErrorBody`'s `n == 0` guard, which needs a fake reader to observe), 0 open. 82 first-run survivors
+  gave 25 new tests: the `Parser` frees every buffer on `DataTooLarge`; every field of tool, server-tool
+  and text blocks and of the batch and file objects is read from its own key; the 64-character
+  `custom_id`, 128-byte id and cursor, `limit` 1 and 255/256-byte file name edges; the printable-ASCII
+  edges of a MIME type; the RFC 2046 delimiters of the multipart body; the Files beta on every Files
+  call alone; `cancelBatch` sends `Content-Length: 0`; `ResultIterator` timeout (own deadline and the
+  transport's), cancelation, the status 300 edge, the line and parse bounds, the per-line arena reset
+  and an allocation failure that is not a bound hit staying `OutOfMemory`. The line bound counts the
+  line with its newline (`streamDelimiterLimit(.limited(n))` needs the delimiter within `n` bytes), so
+  a result line of `max_response_bytes` bytes without its newline is refused. The module has no retry or backoff code
+  (see *What is deliberately not done*) and never copies the API key anywhere but the `x-api-key` header
+  value (`rg api_key` over `src` finds no log, error or `lastErrorBody` path), so there was no
+  key-leak mutant to write; `lastErrorBody` holds only the response body.
 
 ## What is deliberately not done
 

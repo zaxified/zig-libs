@@ -607,3 +607,14 @@ test "Parser: a failing reader is ReadFailed, not EndOfStream" {
     defer p.deinit();
     try testing.expectError(error.ReadFailed, p.next());
 }
+
+test "Parser: DataTooLarge releases every buffer, the event and id ones included" {
+    var reader: std.Io.Reader = .fixed("event: x\nid: 7\ndata: 0123456789\n\n");
+    var p = Parser.init(&reader, testing.allocator);
+    defer p.deinit();
+    p.max_data_bytes = 5;
+    try testing.expectError(error.DataTooLarge, p.next());
+    try testing.expectEqual(@as(usize, 0), p.event_buf.capacity);
+    try testing.expectEqual(@as(usize, 0), p.id_buf.capacity);
+    try testing.expectEqual(@as(usize, 0), p.data_buf.capacity);
+}

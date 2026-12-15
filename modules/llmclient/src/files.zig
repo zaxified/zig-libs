@@ -125,3 +125,27 @@ test "parseFile, parseFileList and parseDeletedFile" {
     try testing.expectError(error.MalformedResponse, parseFileList(a, "{\"data\":{}}x"));
     try testing.expectError(error.MalformedResponse, parseDeletedFile(a, "{}"));
 }
+
+test "parseFile / parseFileList: every field from its own key, malformed and failing inputs" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const f = try parseFile(a, "{\"id\":\"file_1\",\"filename\":\"name.pdf\",\"mime_type\":\"application/pdf\",\"size_bytes\":7,\"created_at\":\"when\",\"downloadable\":true}");
+    try testing.expectEqualStrings("file_1", f.id);
+    try testing.expectEqualStrings("name.pdf", f.filename);
+    try testing.expectEqualStrings("application/pdf", f.mime_type);
+    try testing.expectEqual(@as(u64, 7), f.size_bytes);
+    try testing.expectEqualStrings("when", f.created_at);
+    try testing.expect(f.downloadable);
+    try testing.expect(!(try parseFile(a, "{\"id\":\"f\",\"downloadable\":\"true\"}")).downloadable);
+    const l = try parseFileList(a, "{\"data\":[],\"has_more\":true,\"first_id\":\"first\",\"last_id\":\"last\"}");
+    try testing.expect(l.has_more);
+    try testing.expectEqualStrings("first", l.first_id.?);
+    try testing.expectEqualStrings("last", l.last_id.?);
+    try testing.expect(!(try parseFileList(a, "{\"data\":[],\"has_more\":\"true\"}")).has_more);
+    try testing.expectError(error.MalformedResponse, parseFile(a, "[]"));
+    try testing.expectError(error.MalformedResponse, parseFileList(a, "{\"data\":[3]}"));
+    try testing.expectError(error.MalformedResponse, parseDeletedFile(a, "[]"));
+    var fa = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expectError(error.OutOfMemory, parseFile(fa.allocator(), "{\"id\":\"x\"}"));
+}
