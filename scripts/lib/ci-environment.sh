@@ -691,11 +691,11 @@ bash modules/enip/tools/opener.sh >/tmp/enip-opener.log 2>&1 \
 else not_needed enip; fi
 # matrix-crypto's homeserver (tuwunel, release binary + sha256) and matrix-sdk-crypto's
 # program (cargo, committed Cargo.lock); kept between runs by its marker, like Pebble.
-if needs matrix-crypto; then
+if needs matrix-crypto || needs matrix-client; then  # matrix-client: tuwunel for its OAuth 2.0 run
 bash modules/matrix-crypto/tools/peers.sh >/tmp/matrix-peers.log 2>&1 \
     && echo "tuwunel, crypto-oracle (matrix-crypto peers): OK" \
     || { echo "tuwunel, crypto-oracle (matrix-crypto peers): failed"; tail -20 /tmp/matrix-peers.log; }
-else not_needed matrix-crypto; fi
+else not_needed matrix-crypto; not_needed matrix-client; fi
 # regex's Unicode tables are unitext's (ranges_gen.py): compare the generator against UCD
 # 16.0.0 (regex-syntax 0.8.11's version, the rules check) and 18.0.0 (the tables' version)
 # text files (gitignored, fetched from unicode.org by unitext's fetch.sh).

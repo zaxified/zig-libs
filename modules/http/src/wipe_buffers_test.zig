@@ -116,7 +116,8 @@ fn rig(transport: Transport, wipe: bool) !void {
     };
     var server = Server.init(io, gpa, .{
         .handler = handler,
-        .tls = if (transport == .h1_plain) null else .{ .config = &cfg },
+        // `-Dhttp-tls=false`: `TlsOptions` is void, so the TLS arm must not be analysed.
+        .tls = if (comptime !Server.tls_enabled) null else if (transport == .h1_plain) null else .{ .config = &cfg },
     });
     defer server.deinit();
     server.bind() catch |err| return testkit.loopbackSkip("loopback bind failed ({t})", .{err});

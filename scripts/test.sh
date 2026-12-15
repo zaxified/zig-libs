@@ -2607,7 +2607,7 @@ cmd_interop() {
     local -A interop_exclusive=(
         [acme]=1 [acmedns]=1 [opcua]=1 [mqtt]=1 [tlsserver]=1 [tlsresume]=1
         [websocket]=1 [cors]=1 [security-headers]=1 [http]=1 [cookies]=1 [ssh]=1
-        [pathmtu]=1 [traceroute]=1 [sntp]=1 [syslog]=1 [matrix-crypto]=1
+        [pathmtu]=1 [traceroute]=1 [sntp]=1 [syslog]=1 [matrix-crypto]=1 [matrix-client]=1
     )
     local jobs="${ZIGLIBS_INTEROP_JOBS:-1}" pooled=() serial=()
     for m in "${progs[@]}"; do
@@ -2718,6 +2718,17 @@ interop_take_one() {
         ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-matrix-peers" timeout -k 10 1200 modules/matrix-crypto/tools/peers.sh
         MATRIX_CRYPTO_ORACLE=.interop-peers/matrix/bin/crypto-oracle \
             ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-$m" timeout -k 10 900 modules/matrix-crypto/tools/live.sh \
+            .interop-peers/matrix/bin/tuwunel "${EXTRA_ZIG_ARGS[@]}"
+        return 0
+    fi
+    # matrix-client's program logs in through OAuth 2.0 against a homeserver
+    # on 18008 and drives tools/browser.py as the user's browser; called bare it
+    # only prints its usage (full CI 49590412851). tools/tuwunel.sh starts the
+    # server, registers the accounts and runs it; the server comes from the
+    # same peers as matrix-crypto's (cached, so usually nothing to build).
+    if [[ "$m" == matrix-client ]]; then
+        ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-matrix-peers" timeout -k 10 1200 modules/matrix-crypto/tools/peers.sh
+        ZL_STEP_STDERR_IS_OUTPUT=1 step "interop-$m" timeout -k 10 900 modules/matrix-client/tools/tuwunel.sh \
             .interop-peers/matrix/bin/tuwunel "${EXTRA_ZIG_ARGS[@]}"
         return 0
     fi
