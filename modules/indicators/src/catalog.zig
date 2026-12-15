@@ -753,6 +753,19 @@ test "call: an allocation failure of the temporary integer buffer is OutOfMemory
     _ = try call(testing.allocator, "supertrend", ins, &.{}, &.{ .{ .float = &f }, .{ .int = &d } });
 }
 
+test "call: fewer outputs than the function has ports is WrongOutputCount" {
+    const gpa = testing.allocator;
+    const in = [_]f64{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 };
+    var a: [10]f64 = undefined;
+    var b: [10]f64 = undefined;
+    var xi: [10]i64 = undefined;
+    try testing.expectError(error.WrongOutputCount, call(gpa, "macd", &.{&in}, &.{}, &.{.{ .float = &a }}));
+    try testing.expectError(error.WrongOutputCount, call(gpa, "macd", &.{&in}, &.{}, &.{ .{ .float = &a }, .{ .float = &b } }));
+    try testing.expectError(error.WrongOutputCount, call(gpa, "macd", &.{&in}, &.{}, &.{}));
+    try testing.expectError(error.WrongOutputCount, call(gpa, "supertrend", &.{ &in, &in, &in }, &.{}, &.{.{ .float = &a }}));
+    try testing.expectError(error.WrongOutputCount, call(gpa, "cdldoji", &.{ &in, &in, &in, &in }, &.{}, &.{ .{ .int = &xi }, .{ .int = &xi } }));
+}
+
 test "call: sma equals the typed call" {
     const in = [_]f64{ 1, 2, 3, 4, 5, 6, 7, 8 };
     var typed: [8]f64 = undefined;
