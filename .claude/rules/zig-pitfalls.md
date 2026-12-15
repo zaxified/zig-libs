@@ -38,3 +38,10 @@ CPU model has the feature"; elsewhere the portable path is used. Every gate on s
 the dispatcher, `available()`, tests — checks the comptime condition before the run-time
 one (`if (!x86_asm or !available(.aesni)) return error.SkipZigTest;`): a run-time skip alone
 still compiles the asm.
+
+## `@min` / `@max` against a comptime bound narrow the result type
+
+`const n = @min(slice.len, max_pairs);` with `max_pairs = 8` gives `n: u4`, not `usize`, and
+arithmetic on `n` is done in that type: `5 + 3 * n` overflowed (a panic in safe builds, a wrong
+length in ReleaseFast) from n = 6 (enip Ethernet Link attribute 11, found by mutation
+2026-12-15). Give the result a type when it feeds arithmetic: `const n: usize = @min(…)`.
