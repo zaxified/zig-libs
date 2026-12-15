@@ -310,3 +310,32 @@ test "non-exhaustive FunctionCode decodes unknown wire bytes without erroring" {
     // 0x77 is not a named function code; the non-exhaustive enum still holds it.
     try testing.expectEqual(@as(u8, 0x77), @backingInt(decoded.header.function));
 }
+
+test "IIN: every flag owns its bit (IEEE 1815 Tables 4-2/4-3), in both directions" {
+    const names = [16][]const u8{
+        // IIN1 bits 0..7
+        "broadcast",          "class_1_events", "class_2_events",  "class_3_events",
+        "need_time",          "local_control",  "device_trouble",  "device_restart",
+        // IIN2 bits 0..7
+        "func_not_supported", "object_unknown", "parameter_error", "event_buffer_overflow",
+        "already_executing",  "config_corrupt", "reserved_2",      "reserved_1",
+    };
+    inline for (names, 0..) |name, i| {
+        var iin = Iin{};
+        @field(iin, name) = true;
+        var want: [2]u8 = .{ 0, 0 };
+        want[i / 8] = @as(u8, 1) << @intCast(i % 8);
+        try testing.expectEqual(want, iin.toBytes());
+        try testing.expectEqual(iin, Iin.fromBytes(want));
+    }
+}
+
+test "request/response header encoders take exactly their header length" {
+    var buf: [response_header_len]u8 = undefined;
+    const rq = RequestHeader{ .control = .{ .fir = true, .fin = true, .seq = 0 }, .function = .read };
+    try testing.expectEqual(@as(usize, 2), (try encodeRequestHeader(rq, buf[0..2])).len);
+    try testing.expectError(error.BufferTooSmall, encodeRequestHeader(rq, buf[0..1]));
+    const rs = ResponseHeader{ .control = .{ .fir = true, .fin = true, .seq = 0 }, .function = .response, .iin = .{} };
+    try testing.expectEqual(@as(usize, 4), (try encodeResponseHeader(rs, buf[0..4])).len);
+    try testing.expectError(error.BufferTooSmall, encodeResponseHeader(rs, buf[0..3]));
+}

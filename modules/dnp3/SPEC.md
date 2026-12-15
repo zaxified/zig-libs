@@ -6,7 +6,7 @@
 
 **Scope:** mvp — opendnp3 3.1.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-11-19 (139/144, 5 eq) · src 7d618e61016ae071
+**Audit:** review 2026-09-02 · mutation 2026-12-15 (1906/2209, 30 eq) · src b1c8f91458c8ba2d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DNP3_FUZZ: `dnp3-fragment` and `dnp3-session` over the structured hostile-field generator, plus damaged genuine reads and damaged link frames; `dnp3-sa` Secure Authentication wrap / MAC / g120 objects as an oracle; 2026-11-19 `dnp3-sa` extended to the SAv5 status-bound wrap, 4 × 50,000 seeds clean) · ct 2026-11-19 (ctgrind: SA session key through every MAC + reply MAC 0; update/session keys through key wrap 2 = aeskw integrity verdict; SAv5 status-bound wrap `keys5` 6 = the same verdict per call site, see "Key-wrap layout")
 **Performance:** not measured
@@ -556,6 +556,11 @@ foreign SA master computes the same.
   dead-stack burn in `src/burn.zig` or leaves a key in a frame; it covers the MAC paths, the keys-only
   wrap/unwrap and the key-change wrap/unwrap with the key-status message.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+  The 2026-12-15 whole-module run (the earlier delta score had drifted: about 43 % of the production lines had changed
+  since 2026-11-19) mutated all ten source files with 2209 schemata mutants: 1906 killed, 30 equivalent or unobservable
+  (each argued in the campaign verdict table), 273 open. The tests added by that run take their expected values from
+  IEEE 1815 (IIN and quality-octet bit tables, group/variation layouts, 16-octet block arithmetic), the McGrew and Viega
+  GCM vectors and hand-built wire bytes, never from what the module prints.
 
 ## What is deliberately not done
 
@@ -579,6 +584,13 @@ foreign SA master computes the same.
   stacks do.
 
 ## Backlog / deferred
+
+- **Mutation, 273 open (2026-12-15).** The open mutants are test gaps, not known defects: `outstation.zig` (about 190:
+  event-buffer and select/confirm state resets, response packing against the output-buffer limit, unsolicited path,
+  command bookkeeping, the outstation `Session` link-confirm and retransmit state) and `master.zig` (about 80: task
+  scheduler, command encoding, retry state). The WRITE, g121 READ, g34 record-length and `Measurements` tests were added
+  after the last schemata build and still have to be run against their mutants. Comptime constants and switch-prong
+  labels are not reachable by a runtime switch (eight unobservable mutants) and need a per-mutant build.
 
 - *BOUNCED (paywalled):* **Secure Authentication, what the outstation integration leaves out** (the object layouts and procedures are in IEEE 1815-2012 Annex A / SAv5-SAv6 text, which is paywalled and not in hand): the SAv5/SAv6
   asymmetric update-key change (g120 v8/v10-v15), the g122 security-statistic *events* (g121 reads

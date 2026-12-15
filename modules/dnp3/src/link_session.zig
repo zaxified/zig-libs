@@ -268,3 +268,38 @@ test "primary: a NACK fails the frame and forces a reset next time; ACK while id
     try testing.expectEqual(Action.send_reset, p.start(2));
     try testing.expectEqual(Action.failed, p.onSecondary(sc(.nack), 3));
 }
+
+test "secondary: TEST_LINK_STATES toggles the expectation only when its FCB is the expected one" {
+    var s: Secondary = .{};
+    _ = s.onPrimary(pc(.reset_link_states, false, false)); // expects FCB=1
+    // A TEST with the wrong FCB is a repeat: it does not move the count.
+    try testing.expectEqual(Verdict.ack_discard, s.onPrimary(pc(.test_link_states, false, true)));
+    try testing.expectEqual(Verdict.ack_deliver, s.onPrimary(pc(.confirmed_user_data, true, true)));
+    // A TEST with the expected FCB is new: the count moves on.
+    _ = s.onPrimary(pc(.reset_link_states, false, false));
+    try testing.expectEqual(Verdict.ack_discard, s.onPrimary(pc(.test_link_states, true, true)));
+    try testing.expectEqual(Verdict.ack_deliver, s.onPrimary(pc(.confirmed_user_data, false, true)));
+    try testing.expectEqual(Verdict.ack_discard, s.onPrimary(pc(.confirmed_user_data, false, true)));
+}
+
+test "primary: RESET carries FCB 0, retries restart after the reset ACK, deadlines move, ACK idles" {
+    var p = Primary.init(true, .{ .response_timeout_ms = 100, .retries = 1 });
+    try testing.expectEqual(false, p.resetControl().fcb);
+    _ = p.start(0);
+    try testing.expectEqual(Action.retransmit_reset, p.poll(100)); // attempt 1 of 1
+    try testing.expectEqual(@as(?u64, 200), p.nextDeadline()); // deadline = now + timeout
+    try testing.expectEqual(Action.send_data, p.onSecondary(sc(.ack), 150));
+    // The reset ACK gave the data frame its own retry budget.
+    try testing.expectEqual(Action.retransmit_data, p.poll(250));
+    try testing.expectEqual(@as(?u64, 350), p.nextDeadline());
+    try testing.expectEqual(Action.acked, p.onSecondary(sc(.ack), 260));
+    try testing.expectEqual(@as(?u64, null), p.nextDeadline());
+    try testing.expectEqual(Action.none, p.poll(100_000));
+    // A failed frame un-resets the link; the next reset ACK starts at FCB 1 again.
+    try testing.expectEqual(Action.send_data, p.start(300)); // FCB is 0 now
+    try testing.expect(!p.dataControl().fcb);
+    try testing.expectEqual(Action.failed, p.onSecondary(sc(.nack), 301));
+    try testing.expectEqual(Action.send_reset, p.start(310));
+    try testing.expectEqual(Action.send_data, p.onSecondary(sc(.ack), 311));
+    try testing.expect(p.dataControl().fcb);
+}
