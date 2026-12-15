@@ -74,6 +74,7 @@ test {
     _ = search;
     _ = list;
     _ = client;
+    _ = @import("boundary_test.zig");
     // LIVE interop; skips loudly when the peer is not installed.
     _ = @import("live_test.zig");
 }

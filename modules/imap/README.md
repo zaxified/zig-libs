@@ -6,7 +6,7 @@
 
 **Scope:** mvp — go-imap v2 `imapclient` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-10-05 (38/40, 2 eq) · src ?
+**Audit:** review 2026-09-10 · mutation 2026-12-15 (287/296, 9 eq) · src a171f64ecc35e2b0
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IMAP_FUZZ) · ct none
 
@@ -296,6 +296,11 @@ session's per-line arena, because they span many response lines.
 `zig build test-imap` (or `scripts/modtest imap`). Anchoring is stated per tier
 (CONVENTIONS §5):
 
+- **Boundaries** (`src/boundary_test.zig`) — added by the 2026-12-15 whole-module
+  mutation run (296 mutants, 0 open): the wire decoder read through readers that
+  hand out one or a few bytes per fill (line budget, quoted strings and escapes),
+  literal header and number limits, quoted-versus-literal choice at 4096 bytes
+  (RFC 7888), the client's state machine, tag matching and STARTTLS flags.
 - **Tier 1** — the worked example published in RFC 3501 §5.1.3, asserted in
   both directions, plus the alphabet distinction from RFC 2152 UTF-7.
 - **Tier 1** — for the grammar, field-by-field parses of the response shapes

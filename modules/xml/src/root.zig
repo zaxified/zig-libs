@@ -1125,7 +1125,11 @@ const Parser = struct {
             const close = std.mem.findScalarPos(u8, self.src, start, q) orelse return error.UnexpectedEof;
             const raw = self.src[start..close];
             self.i = close + 1;
-            if (!parameter) value = try self.entityValue(raw);
+            // Both kinds are read: a `%name;` inside the value of ANY entity
+            // declaration in the internal subset is refused (XML 1.0 4.1 WFC
+            // "PEs in Internal Subset"), as libxml2 and expat do.
+            const v = try self.entityValue(raw);
+            if (!parameter) value = v;
         } else {
             // ExternalID ('SYSTEM' literal | 'PUBLIC' literal literal), maybe
             // NDATA name: skipped to '>' with quote awareness. Not fetched.
@@ -1916,6 +1920,7 @@ const testing = std.testing;
 test {
     _ = writer;
     _ = @import("core_test.zig");
+    _ = @import("boundary_test.zig");
     _ = @import("fuzz_test.zig");
 }
 
