@@ -399,7 +399,6 @@ forced-inline `mulI`/`squareI`) are in *Design*.
 ## Backlog / deferred
 
 - **A ctgrind row that isolates `scalar.condSubBy` (2026-12-15).** Mutant 8 of the 2026-12-15 delta (the `blackBox` barrier on the keep mask dropped) is invisible to every current row: ReleaseFast `full` / `ladder` count the same with or without it, and ReleaseSafe saturates at the 1000 error limit from checked arithmetic. A ReleaseSafe harness that calls only `condSubBy` on a secret scalar (with the Valgrind requests that showed the jump on 2026-12-14) would make the barrier measurable.
-None open.
 
 ## Anchoring
 
