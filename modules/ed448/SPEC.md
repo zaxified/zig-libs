@@ -387,7 +387,7 @@ measured on it.
   Montgomery point (0, 0), where both already hold the selected value. New tests ("mutation 2026-11-25: …" in
   `mutation_test.zig`): the 255/256-byte DST boundary of `expandMessageXof`, Elligator 2 at u = ±1.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
-- **Delta mutation 2026-12-15** (the barrier of 2026-12-14: `scalar.condSubBy`): 10 mutants, 9 killed (`FAIL (InvalidScalar)` / `SignatureVerificationFailed` / an index panic by the RFC 8032 section 7.4 vectors: a wrong initial borrow, borrow chain, unmasked limb, mask or select arm changes the reduced scalar), 1 open: dropping the `blackBox` barrier keeps every value, so no functional test can see it; only ctgrind in a ReleaseSafe build with Valgrind requests does (OPEN-ct). No new test.
+- **Delta mutation 2026-12-15** (the barrier of 2026-12-14: `scalar.condSubBy`): 10 mutants, 9 killed (`FAIL (InvalidScalar)` / `SignatureVerificationFailed` / an index panic by the RFC 8032 section 7.4 vectors: a wrong initial borrow, borrow chain, unmasked limb, mask or select arm changes the reduced scalar), 1 open: dropping the `blackBox` barrier keeps every value, so no functional test can see it; and ctgrind does not see it either (measured by hand 2026-12-15: the ReleaseFast `full` / `ladder` rows give the same 9 / 12 contexts with and without the barrier on the default cpu, and a ReleaseSafe run saturates at 1000 contexts from checked arithmetic with or without it), so it stays OPEN-ct until a row isolates `condSubBy`. No new test.
 
 ## Performance
 
@@ -398,6 +398,7 @@ forced-inline `mulI`/`squareI`) are in *Design*.
 
 ## Backlog / deferred
 
+- **A ctgrind row that isolates `scalar.condSubBy` (2026-12-15).** Mutant 8 of the 2026-12-15 delta (the `blackBox` barrier on the keep mask dropped) is invisible to every current row: ReleaseFast `full` / `ladder` count the same with or without it, and ReleaseSafe saturates at the 1000 error limit from checked arithmetic. A ReleaseSafe harness that calls only `condSubBy` on a secret scalar (with the Valgrind requests that showed the jump on 2026-12-14) would make the barrier measurable.
 None open.
 
 ## Anchoring
