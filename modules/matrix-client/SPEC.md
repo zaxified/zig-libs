@@ -122,3 +122,5 @@ Where matrix-rust-sdk (2eebe29c, read 2026-12-14) does otherwise: it revokes the
 
 - **Look-alike letters** (Latin `a`, Cyrillic `а`) in display names: matrix-sdk-base finds them with a confusables table (`decancer`); ours would need that table's data, which is large for one check.
 - **Simplified sliding sync (MSC4186):** not in specification v1.19.
+- **A login canceled after the tokens arrive** (mutation 2026-12-15, mutant 692): `enterOAuth` returns at once on `error.Canceled`, so tokens issued before whoami are not revoked on the server; that device session stays until it expires. A revocation there would have to run uncanceled (a cancel is delivered once). Neither the Matrix spec nor RFC 7009 says what a client must do; decide whether to revoke best-effort.
+- **`Client.currentEpoch`** (client.zig) is dead code: nothing calls it, so it is not even compiled. Delete it with the next change to client.zig (deleting it alone would only make the audited src hash stale).
