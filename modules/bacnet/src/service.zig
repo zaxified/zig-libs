@@ -2391,3 +2391,17 @@ test "a COV list entry's array index is Unsigned32, never truncated" {
     var it: CovValueIterator = .{ .r = tag.Reader.init(w.written()) };
     try testing.expectError(error.InvalidParameter, it.next());
 }
+
+test "WriteProperty.decode: a priority on the wire is 1..16, 0 and 17 are refused" {
+    var buf: [48]u8 = undefined;
+    for ([_]u64{ 0, 17 }) |p| {
+        var w = tag.Writer.init(&buf);
+        try w.ctxObjectId(0, .{ .type = .analog_output, .instance = 1 });
+        try w.ctxEnumerated(1, 85);
+        try w.open(3);
+        try w.raw(&.{0x00});
+        try w.close(3);
+        try w.ctxUnsigned(4, p);
+        try testing.expectError(error.InvalidParameter, WriteProperty.decode(w.written()));
+    }
+}

@@ -2140,3 +2140,8 @@ test "unpackUnsigned and unpackSigned take 1..8 octets and no more" {
     try testing.expectError(error.InvalidLength, unpackUnsigned(&.{}));
     try testing.expectEqual(@as(u64, 0x0102030405060708), try unpackUnsigned(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }));
 }
+
+test "an application BitString with no data octets at all is InvalidLength (the unused-bits octet is mandatory)" {
+    var r = Reader.init(&.{0x80});
+    try testing.expectError(error.InvalidLength, r.appValue());
+}
