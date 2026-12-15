@@ -218,6 +218,14 @@ source change (`parseRfc3339`, which shares the helpers, did not move). `datafra
 
 ## Backlog / deferred
 
+- **Locale date formats and names (2026-12-16, from the zig-bizui POC).** Month and day
+  names are English only and there are no locale patterns, so a Czech UI formats and reads
+  `15.12.2026` / `15. 12. 2026` by hand (`~/workspace/zig-bizui/src/fmt.zig`, `display` and
+  `parseInput` `.date`). Reference: Babel `dates.format_date` / CLDR `dateFormats`
+  (short/medium/long) and month/day names per locale; reading back the short and medium
+  forms of a locale. Ideal API: `formatLocale(w, date, locale, .short)` and
+  `parseLocale(text, locale) !Date`, locales from generated CLDR data as `numparse` does.
+
 ## Anchoring
 
 **Anchor grade:** class C · oracle n/a

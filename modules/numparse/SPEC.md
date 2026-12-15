@@ -129,7 +129,17 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
 
 ## Backlog / deferred
 
-None open.
+- **Locale-aware formatting, the inverse of `parse` (2026-12-16, from the zig-bizui POC).**
+  A business UI shows `numeric` values the way it reads them back: `12 345,50` under `cs`
+  (U+00A0 group, `,` decimal, fixed fraction digits), `12,345.50` under `en`. Today
+  `numparse` only reads, and `decimal` formats without grouping
+  (`Decimal.parse` refuses grouping by design), so the consumer groups by hand
+  (`~/workspace/zig-bizui/src/fmt.zig`, `display` → `decimalCz`). Reference: Babel
+  `numbers.format_decimal` (same CLDR data this module already generates). Ideal API:
+  `format(w: *std.Io.Writer, d: Decimal, opts: Options, f: struct { min_frac: u8, max_frac: u8 })`
+  reusing `locale(name)` options. Also: a lenient read for typed input, where a plain space
+  is accepted as the group separator under locales whose CLDR group is U+00A0/U+202F (users
+  type a space; strict `parse` refuses it).
 
 ## Anchoring
 
