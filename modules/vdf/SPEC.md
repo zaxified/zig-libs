@@ -6,7 +6,7 @@
 
 **Scope:** mvp — chiavdf (class-group Wesolowski, the deployed VDF), poanetwork/vdf (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-11 · mutation 2026-12-05 (125/145, 20 eq) · src 4fd87722d0431a8c
+**Audit:** review 2026-09-11 · mutation 2026-12-15 (166/178, 12 eq) · src 904ae35ebd8b668d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget clean for the codec harness; verify at 1/20 and eval at 1/50 of it (10,000 and 4,000 runs, ~200 and ~80 runs/s), VDF_FUZZ) · ct n/a — every input is public and the code is not constant-time by design (see Caveats in root.zig); the squarings run on montint's Montgomery core, covered by montint's own ctgrind rows; vdf has no harness or row of its own
 
@@ -299,10 +299,27 @@ a ceiling; a caller that takes `T` from the wire must impose one itself.
   naive repeated squaring, and its output proves and verifies), with fixed-seed runs and reach checks in every test run.
 - **Constant time:** no harness of its own; the Montgomery core the squarings run on is `montint`'s, covered by
   its ctgrind lane (the card's `ct` line).
-- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
-  and the delta runs after it. That run covered every non-test line of `src/vdf.zig` and `src/group.zig`; constants
-  (the RSA-2048 hex literal, `prime_bits`, `mr_rounds`, the sieve table, the domain strings), the test-only
-  references and the test files are not mutated.
+- **Audit:** the card's `**Audit:**` line is the current score, from the whole-module run of 2026-12-15 over every
+  production function of `vdf.zig`, `vdf_n.zig` (`Vdf(bits)`: `eval`, the `Proof` codec, `prove`,
+  `streamingQuotientPow`, `verify`) and `group_n.zig` (`Group(bits)`), which the 2026-12-05 split had left
+  unmutated (the earlier counts came from the run before it). 178 mutants: 166 killed (4 of them hangs where a loop
+  cannot end: a skipped witness draw, a zero step on a leading zero byte of the exponent twice, and `prove` accepting
+  the identity class, whose 10^18-squaring proof the test refuses), 11 equivalent, 1 unobservable. Equivalent
+  classes: cost-only (sieve remainders without `% p`, leading zero bytes of the exponent, the `x == 1` early exit in
+  Miller-Rabin); arithmetic (`doubled > l`, an even number against an odd prime; one extra squaring in the chain,
+  since `a^(n-1) = -1` is impossible when `v2(n-1) = s`); redundant by construction (`isCanonical(y)` in `verify`,
+  because the final comparison is against a canonical value; `compare != .gt` and `exp_be.len` where only the zero
+  element or exponent differs); a carry out of byte 0 in `incrementCandidateByTwo` (the original's assert panics
+  too). Unobservable: the byte-0 bound of the trailing-zero count in `isProbablePrime`, which only matters for
+  `n - 1 = c * 2^248` with even `c` and a composite fooled through the shortened chain. New tests, expected values
+  from this SPEC's construction or arithmetic by hand: `deriveCandidate` against SHAKE256(domain || N || x || y ||
+  T_be64) with both forced bits; the witness seed against SHA-256(domain || candidate); `randomWitness` masking
+  and byte order on a 14-bit modulus (draw d2 34 gives 0x1234); exactly 64 draws for a prime; the Carmichael
+  numbers 561, 1105, 1729 and 2465 rejected by base 2 (valuations 4, 4, 6, 5); `isCanonical(0)` false. The
+  endianness arguments of the `std.crypto.ff` calls are comptime, so those mutants swap the whole call. Not
+  mutated: the RSA-2048 hex literal, `prime_bits`, `mr_rounds`, the sieve table and domain strings, the `group.zig`
+  re-exports, `rsa2048ChallengeModulus` (constants and a hex decode), `montOne`/`montModulus`/`toMont` (plumbing
+  whose every use is a mutant elsewhere), the test-only references and the test files.
 - **Delta audit 2026-12-05** (testkit.hex adoption): test-only change, 0 mutants, src refreshed.
 
 ## What is deliberately not done

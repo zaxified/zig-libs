@@ -1026,3 +1026,75 @@ test "isProbablePrime: the 2-adic valuation of n-1 is counted in full (a chain c
         try testing.expect(!isProbablePrime(cm, sw.random()));
     }
 }
+
+// ── whole-module mutation 2026-12-15: the tests its survivors asked for ─────
+
+test "deriveCandidate: SHAKE256(domain || N || x || y || T_be64) squeezed to 32 bytes, top and bottom bit forced" {
+    // Expected values rebuilt from the construction in SPEC.md ("hashToPrime"), not from the module.
+    var t: u64 = 0;
+    while (t < 16) : (t += 1) {
+        const t_big: u64 = (t << 60) | 0x0123456789abcdef;
+        var t_be: [8]u8 = undefined;
+        std.mem.writeInt(u64, &t_be, t_big, .big);
+        var h = std.crypto.hash.sha3.Shake256.init(.{});
+        h.update("zig-libs/vdf/wesolowski/hash-to-prime/v1");
+        h.update("modulus-bytes");
+        h.update("x-bytes");
+        h.update("y-bytes");
+        h.update(&t_be);
+        var want: [prime_bytes]u8 = undefined;
+        h.final(&want);
+        want[0] |= 0x80;
+        want[prime_bytes - 1] |= 1;
+        const got = deriveCandidate("modulus-bytes", "x-bytes", "y-bytes", t_big);
+        try testing.expectEqualSlices(u8, &want, &got);
+    }
+}
+
+test "deterministicWitnessRandom: the PRNG seed is the first eight bytes (little-endian) of SHA-256(domain || candidate)" {
+    // SPEC.md: "Seeding the witness PRNG from SHA-256(domain || candidate_bytes)"; two candidates give two streams.
+    var firsts: [2]u64 = undefined;
+    for ([_][]const u8{ "candidate-one", "candidate-two" }, 0..) |cand, i| {
+        var digest: [32]u8 = undefined;
+        var h = std.crypto.hash.sha2.Sha256.init(.{});
+        h.update("zig-libs/vdf/wesolowski/mr-witness-seed/v1");
+        h.update(cand);
+        h.final(&digest);
+        var want = std.Random.DefaultPrng.init(std.mem.readInt(u64, digest[0..8], .little));
+        var got = deterministicWitnessRandom(cand);
+        const w = want.random().int(u64);
+        try testing.expectEqual(w, got.random().int(u64));
+        firsts[i] = w;
+    }
+    try testing.expect(firsts[0] != firsts[1]);
+}
+
+test "randomWitness: draws byteLen(bits) bytes, masks the top byte to the modulus width, reads them big-endian" {
+    // m = 0x2345 has 14 bits, so two bytes are drawn and the first is masked with 0xff >> 2 = 0x3f:
+    // the draw d2 34 becomes 0x1234 (< m), accepted. Without the mask it is 0xd234 >= m and is redrawn;
+    // read little-endian it would be 0x3412 >= m and is redrawn too.
+    const pm = try PrimeModulus.fromPrimitive(u64, 0x2345);
+    var sw: ScriptedWitness = .{ .prefix = &.{0xd234}, .good = &.{5} };
+    const a = randomWitness(pm, sw.random());
+    try testing.expect(a.eql(try PrimeFe.fromPrimitive(u64, pm, 0x1234)));
+    try testing.expectEqual(@as(usize, 1), sw.pos);
+}
+
+test "isProbablePrime: exactly mr_rounds witnesses are drawn for a prime" {
+    // SPEC.md: a `mr_rounds = 64`-round Miller-Rabin test; each accepted draw (here the base 2) is one round.
+    const pm = try PrimeModulus.fromPrimitive(u64, 7919); // prime
+    var sw: ScriptedWitness = .{ .prefix = &.{}, .good = &.{2} };
+    try testing.expect(isProbablePrime(pm, sw.random()));
+    try testing.expectEqual(@as(usize, 64), sw.pos);
+}
+
+test "isProbablePrime: Carmichael numbers with 2-adic valuation 4, 5 and 6 are rejected by the base 2" {
+    // 561 = 3*11*17, 1105 = 5*13*17, 2465 = 5*17*29, 1729 = 7*13*19 are Carmichael numbers: base 2 passes the
+    // Fermat test (2^(n-1) = 1) and is a strong witness only through the chain n-1 = d*2^s (s = 4, 4, 5, 6),
+    // which a bit shift that drops the low part of s would skip.
+    for ([_]u64{ 561, 1105, 2465, 1729 }) |c| {
+        const cm = try PrimeModulus.fromPrimitive(u64, c);
+        var sw: ScriptedWitness = .{ .prefix = &.{}, .good = &.{2} };
+        try testing.expect(!isProbablePrime(cm, sw.random()));
+    }
+}

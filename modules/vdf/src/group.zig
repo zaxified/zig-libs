@@ -172,6 +172,8 @@ test "canonicalize/isCanonical/negate: the class {v, N-v} has one representative
     try testing.expect(isIdentityClass(m, negate(m, m.one())));
     try testing.expect(!isIdentityClass(m, try Fe.fromPrimitive(u64, m, 2)));
     try testing.expect(!isIdentityClass(m, negate(m, try Fe.fromPrimitive(u64, m, 2))));
+    // Zero is its own negation and is not below it: `v < N - v` is false, so it is no representative.
+    try testing.expect(!isCanonical(m, m.zero));
 }
 
 test "toBytes: round trip through elementFromBytes" {
