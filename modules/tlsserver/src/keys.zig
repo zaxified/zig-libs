@@ -920,6 +920,21 @@ test "wave 5: an EC leaf without named-curve parameters is a KeyMismatch, not a 
     try testing.expectError(error.KeyMismatch, ecMatches(E, &x509.safe.oid_prime256v1, &sk.bytes, spki));
 }
 
+test "mutation 2026-12-15: ecMatches reports the scalar 0 as MalformedKey, not as a bad certificate, on every curve" {
+    const certs = @import("test_certs.zig");
+    // SEC 1 §2.3.6: a private key is 1 <= d < n, so 0 is none; the leaf is fine, the key is the malformed side.
+    const zero32: [32]u8 = @splat(0);
+    try testing.expectError(error.MalformedKey, ecMatches(p256.EcdsaP256Sha256, &x509.safe.oid_prime256v1, &zero32, try x509.spkiOf(&certs.p256_cert)));
+    const zero48: [48]u8 = @splat(0);
+    try testing.expectError(error.MalformedKey, ecMatches(p384.EcdsaP384Sha384, &x509.safe.oid_secp384r1, &zero48, try x509.spkiOf(&certs.p384_cert)));
+    const zero66: [66]u8 = @splat(0);
+    for (key_vectors.cases) |c| if (c.kind == .ecdsa_p521) {
+        var der_buf: [2048]u8 = undefined;
+        const der = try vectorDer(&der_buf, c.cert_pem);
+        try testing.expectError(error.MalformedKey, ecMatches(EcdsaP521, &x509.safe.oid_secp521r1, &zero66, try x509.spkiOf(der)));
+    };
+}
+
 test "STACKPROBE: each ML-DSA burn covers its own body (the expansion and the leaf check apart)" {
     // `fromPem`'s probe sees only the sum: the leaf check's burn runs at the
     // expansion's depth and zeroes what an expansion without its burn left

@@ -11,6 +11,8 @@ const inbound = @import("inbound.zig");
 const outbound = @import("outbound.zig");
 const keys = @import("keys.zig");
 const key_vectors = @import("key_vectors.zig");
+const keycodec = @import("keycodec");
+const x509 = @import("x509");
 
 const secret32: [32]u8 = @splat(4);
 
@@ -306,4 +308,104 @@ test "keys: every SLH-DSA parameter set is UnsupportedKey, each arm of the loade
         ,
     };
     for (slh_pems) |pem| try testing.expectError(error.UnsupportedKey, keys.CertKeyPair.fromPem(&pair, gpa, c.cert_pem, pem));
+}
+
+// ── mutation 2026-12-15: the key-to-leaf check of an EC key (`keys.ecMatches`) ─────────────────
+
+const EcCurve = struct {
+    kind: key_vectors.Kind,
+    len: usize,
+    /// The curve's named-curve OBJECT IDENTIFIER with its tag and length (RFC 5480 §2.1.1.1).
+    oid: []const u8,
+    /// The group order n, big-endian (FIPS 186-4 D.1.2.3, D.1.2.4, D.1.2.5).
+    order: []const u8,
+};
+
+fn hexBytes(comptime hex: []const u8) []const u8 {
+    comptime {
+        var out: [hex.len / 2]u8 = undefined;
+        _ = std.fmt.hexToBytes(&out, hex) catch unreachable;
+        const final = out;
+        return &final;
+    }
+}
+
+const ec_curves = [_]EcCurve{
+    .{ .kind = .ecdsa_p256, .len = 32, .oid = hexBytes("06082a8648ce3d030107"), .order = hexBytes("ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551") },
+    .{ .kind = .ecdsa_p384, .len = 48, .oid = hexBytes("06052b81040022"), .order = hexBytes("ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973") },
+    .{ .kind = .ecdsa_p521, .len = 66, .oid = hexBytes("06052b81040023"), .order = hexBytes("01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409") },
+};
+
+fn curveOf(kind: key_vectors.Kind) ?EcCurve {
+    for (ec_curves) |c| if (c.kind == kind) return c;
+    return null;
+}
+
+test "mutation 2026-12-15: an EC leaf whose point is on no curve is a MalformedCertificate" {
+    for (key_vectors.cases) |c| {
+        _ = curveOf(c.kind) orelse continue;
+        var der_buf: [4096]u8 = undefined;
+        var it: keycodec.pem.Iterator = .init(c.cert_pem);
+        const der = try (try it.next()).?.decode(&der_buf);
+        const spki = try x509.spkiOf(der);
+        const at = @intFromPtr(spki.key_bits.ptr) - @intFromPtr(der.ptr);
+        // SEC 1 §2.3.3: 04 || x || y. (0, 0) is on none of the three curves: y^2 = 0, but x^3 - 3x + b = b, and b is not 0.
+        @memset(der_buf[at + 1 ..][0 .. spki.key_bits.len - 1], 0);
+        var pem_buf: [8192]u8 = undefined;
+        const chain = try keycodec.pem.encode(&pem_buf, "CERTIFICATE", der);
+        var pair: keys.CertKeyPair = undefined;
+        errdefer std.debug.print("case {s}\n", .{c.name});
+        try testing.expectError(error.MalformedCertificate, keys.CertKeyPair.fromPem(&pair, testing.allocator, chain, c.key_pem));
+    }
+}
+
+/// A SEC1 `ECPrivateKey` PEM of `scalar` on `curve`, with the curve named, no public key.
+fn sec1Pem(out: []u8, curve: EcCurve, scalar: []const u8) ![]const u8 {
+    var der: [128]u8 = undefined;
+    const content_len = 3 + 2 + curve.len + 2 + curve.oid.len;
+    der[0] = 0x30;
+    der[1] = @intCast(content_len);
+    var n: usize = 2;
+    @memcpy(der[n..][0..3], &[_]u8{ 0x02, 0x01, 0x01 });
+    n += 3;
+    der[n] = 0x04;
+    der[n + 1] = @intCast(curve.len);
+    n += 2;
+    @memcpy(der[n..][0..curve.len], scalar);
+    n += curve.len;
+    der[n] = 0xa0;
+    der[n + 1] = @intCast(curve.oid.len);
+    n += 2;
+    @memcpy(der[n..][0..curve.oid.len], curve.oid);
+    n += curve.oid.len;
+    return keycodec.pem.encode(out, "EC PRIVATE KEY", der[0..n]);
+}
+
+test "mutation 2026-12-15: the key n - d does not belong to the leaf of d (same x, other y), on every curve" {
+    for (key_vectors.cases) |c| {
+        const curve = curveOf(c.kind) orelse continue;
+        var kbuf: [keys.max_key_der_len]u8 = undefined;
+        const k = try keycodec.parsePrivateKeyPem(c.key_pem, &kbuf);
+        var d: [66]u8 = undefined;
+        try k.scalarInto(d[0..curve.len]);
+        // n - d, big-endian, by hand; both d and n - d are in [1, n - 1].
+        var neg: [66]u8 = undefined;
+        var borrow: u8 = 0;
+        var i = curve.len;
+        while (i > 0) {
+            i -= 1;
+            const sub = @as(u16, d[i]) + borrow;
+            neg[i] = @truncate(@as(u16, curve.order[i]) -% sub);
+            borrow = if (@as(u16, curve.order[i]) < sub) 1 else 0;
+        }
+        try testing.expectEqual(@as(u8, 0), borrow);
+        var pem_buf: [512]u8 = undefined;
+        errdefer std.debug.print("case {s}\n", .{c.name});
+        // The same file builder with d itself loads (the builder is sound).
+        var pair: keys.CertKeyPair = undefined;
+        try keys.CertKeyPair.fromPem(&pair, testing.allocator, c.cert_pem, try sec1Pem(&pem_buf, curve, d[0..curve.len]));
+        pair.deinit(testing.allocator);
+        // -(dG) = (x, -y): the leaf holds dG, so a key that agrees on x only is not its key.
+        try testing.expectError(error.KeyMismatch, keys.CertKeyPair.fromPem(&pair, testing.allocator, c.cert_pem, try sec1Pem(&pem_buf, curve, neg[0..curve.len])));
+    }
 }
