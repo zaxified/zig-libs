@@ -188,4 +188,12 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
 
 ## Backlog / deferred
 
+- **Consumer demand for collation (2026-12-16, zig-bizui POC).** Collation stays out of this
+  module (*What is deliberately not done*), but a consumer now needs it: a Czech business UI
+  sorts lookup lists and datasheet columns by byte order, so "Řezný" lands after "Zásuvka"
+  and "Š…" at the end (`~/workspace/zig-bizui/examples/poc/modules.zig`, `buildLookup`;
+  `src/rowset.zig`, `compareValues`). Candidate: a sibling module (UCA + CLDR tailorings,
+  `cs` first; reference ICU4X `icu_collator` / PostgreSQL ICU collations) with
+  `compare(a, b, locale)` and sort keys.
+
 
