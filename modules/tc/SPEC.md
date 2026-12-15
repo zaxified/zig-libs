@@ -6,7 +6,7 @@
 
 **Scope:** mvp — iproute2 tc 6.19 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-15 · mutation 2026-11-17 (148/148) · src 805d3161d4e3984e
+**Audit:** review 2026-09-15 · mutation 2026-12-15 (1132/1179, 43 eq) · src cdc1b6dde29edcb5
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, TC_FUZZ) · ct n/a — traffic control netlink (keyword review, 2026-10-07)
 
@@ -539,7 +539,7 @@ Unverified gaps (the code exists, nothing observes it against the real thing):
 
 ## Backlog / deferred
 
-None open.
+- **netem `reorder_gap` without `reorder_pct`.** `tc` refuses it ("gap specified without reorder probability"); the encoder still sends a `TCA_NETEM_REORDER` with probability 0, which the kernel reads as no reordering. `EncodeError` has no fitting error; add one (or refuse with `InvalidPercent`) when the error set is next opened.
 
 ## Verification
 
@@ -561,6 +561,11 @@ run with `unshare -rn zig build test-tc`.
   ordinals, flower with actions, and the standalone `tc actions` add/del/get/ls forms that pin the 4-byte
   `tcamsg`. The later additions (the action kinds, flower keys, u32 hash tables, the fw/route/basic/cgroup classifiers, chains, netem models, `stab` tables, hfsc classes) have goldens of their own, 150-odd more in all, listed by command in the comment above each. The class and tbf goldens include the full 1024-byte rate tables, and the police goldens their
   rate (and peak) tables, so the psched arithmetic and `tc_calc_rtable_64` are verified entry by entry.
+- **Mutation (whole module, 2026-12-15).** 1179 generated mutants over eight source files: 1132 killed, 43 equivalent
+  or unobservable (comptime constants, paths that need an init-userns root lane, a nest that overflows either way),
+  4 open (`show()` root-or-netem selection, `root.zig`). The kill tests are in `src/mutation_kill_test.zig`; their expected
+  bytes come from iproute2 6.19.0 captures (`tools/capture.sh`), the kernel's psched arithmetic or the wire format, never
+  from this module's own output. The netns tests run under `unshare -rn`.
 - **Re-deriving the goldens.** `modules/tc/tools/verify_goldens.py` re-runs the commands against a stock
   `tc` and diffs the bytes (`capture.sh` and `parse_strace.py` are its parts; see `modules/tc/tools/README.md`).
   A MISS means the host disagrees, not automatically that the module is wrong: check `tc -V` first.

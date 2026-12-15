@@ -1975,6 +1975,40 @@ test "F6: the dump engine tolerates exactly `max_dump_attempts` restarts, not on
     try testing.expectEqual(@as(u32, 5), items[0].ifindex);
 }
 
+test "F6: the fourth restart of a dump gives up with InconsistentDump" {
+    // max_dump_attempts = 4: four NLM_F_DUMP_INTR restarts in a row exhaust it.
+    const gpa = testing.allocator;
+    var t: F6ScriptedTransport = .{
+        .gpa = gpa,
+        .portid = 77,
+        .steps = &.{ .restart, .restart, .restart, .restart },
+    };
+    defer t.deinit();
+    try testing.expectError(
+        error.InconsistentDump,
+        Socket.dumpVia(&t, gpa, Qdisc, qdisc.parseQdisc, RTM_GETQDISC, RTM_NEWQDISC, 5, null, .exact),
+    );
+}
+
+test "integration (netns/root): show() prefers the root qdisc over an ingress one" {
+    var sock = try openOrSkip();
+    defer sock.close();
+    const lo = try loIndex(&sock);
+    const root_h = Handle.init(1, 0);
+    sock.qdiscAdd(.{ .ifindex = lo, .handle = root_h, .parent = Handle.root }, .{ .pfifo = .{} }) catch |e| switch (e) {
+        error.AccessDenied => return skip("pfifo qdisc add"),
+        else => return e,
+    };
+    defer sock.qdiscDel(.{ .ifindex = lo, .handle = root_h, .parent = Handle.root }) catch {};
+    sock.qdiscAdd(.{ .ifindex = lo, .handle = Handle.init(0xffff, 0), .parent = Handle.ingress }, .{ .clsact = .{} }) catch |e| switch (e) {
+        error.AccessDenied => return skip("clsact qdisc add"),
+        else => return e,
+    };
+    defer sock.qdiscDel(.{ .ifindex = lo, .handle = Handle.init(0xffff, 0), .parent = Handle.ingress }) catch {};
+    const q = (try sock.show(lo)).?;
+    try testing.expectEqual(root_h.raw, q.handle.raw);
+}
+
 test "F6: a dump record whose type does not match reply_type is excluded" {
     // A record typed RTM_NEWTCLASS arrives mixed into an RTM_GETQDISC dump
     // (e.g. a confused kernel path, or a future reply_type bug) — the
@@ -2007,6 +2041,7 @@ test {
     _ = action;
     _ = message;
     _ = @import("goldens.zig");
+    _ = @import("mutation_kill_test.zig");
     _ = @import("bench.zig");
 }
 
