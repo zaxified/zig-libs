@@ -1006,4 +1006,52 @@ test "analyse: residue counts bytes that are neither zero nor paint, below the b
     const r = P.analyse();
     try std.testing.expectEqual(@as(usize, 128), r.burn_len);
     try std.testing.expectEqual(@as(usize, 3), r.residue_bytes);
+    // Depths are bytes below the region top (4096): the deepest dirty byte is
+    // at index 1000, the burn (indices 1005..1132) ends at 1133.
+    try std.testing.expectEqual(@as(usize, 4096 - 1000), r.dirty_depth);
+    try std.testing.expectEqual(@as(usize, 4096 - 1000), r.residue_deepest);
+    try std.testing.expectEqual(@as(usize, 4096 - 1133), r.burn_top);
+}
+
+test "analyse: hits, depths, overlapping windows, adjacent needles and the last window of the region" {
+    const P = Probe(.{ .window = 4096, .w = 8, .min_distinct = 6, .min_burn = 64 });
+    const a = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const b = [8]u8{ 101, 102, 103, 104, 105, 106, 107, 108 };
+    const run = [12]u8{ 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32 }; // 5 windows of 8
+    P.resetNeedles();
+    P.addImage(&a);
+    P.addImage(&b);
+    P.addImage(&run);
+    P.sortNeedles();
+    try std.testing.expectEqual(@as(usize, 7), P.n_win);
+    try std.testing.expect(!P.overflow);
+    for ([_][]const u8{ &a, &b, run[0..8], run[4..12] }) |n| try std.testing.expect(P.isNeedle(std.mem.readInt(P.Win, n[0..8], .little)));
+    // A stale entry just past the last needle (resetNeedles does not clear) is not one.
+    const stale = [8]u8{ 1, 2, 3, 4, 5, 6, 7, 255 }; // larger than every needle
+    P.win[P.n_win] = std.mem.readInt(P.Win, &stale, .little);
+    try std.testing.expect(!P.isNeedle(P.win[P.n_win]));
+
+    @memset(&P.snap, P.PAINT);
+    @memcpy(P.snap[100..][0..8], &a); // index 100: depth 4096 - 100
+    @memcpy(P.snap[2000..][0..12], &run); // five needle windows overlap here: one hit
+    @memcpy(P.snap[3000..][0..8], &b); // directly followed by another needle
+    @memcpy(P.snap[3008..][0..8], &a);
+    @memcpy(P.snap[4088..][0..8], &b); // the last window of the region
+    const r = P.analyse();
+    try std.testing.expectEqual(@as(usize, 5), r.needle_hits);
+    try std.testing.expectEqual(@as(usize, 4096 - 4088), r.needle_shallowest);
+    try std.testing.expectEqual(@as(usize, 4096 - 100), r.needle_deepest);
+}
+
+test "addImage: exactly max_windows windows fit, one more sets overflow" {
+    const Q = Probe(.{ .window = 4096, .w = 8, .min_distinct = 6, .max_windows = 4 });
+    const bytes = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    Q.resetNeedles();
+    Q.addImage(bytes[0..11]); // 11 - 8 + 1 = 4 windows
+    try std.testing.expectEqual(@as(usize, 4), Q.n_win);
+    try std.testing.expect(!Q.overflow);
+    Q.resetNeedles();
+    Q.addImage(&bytes); // 5 windows
+    try std.testing.expectEqual(@as(usize, 4), Q.n_win);
+    try std.testing.expect(Q.overflow);
 }
