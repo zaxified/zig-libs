@@ -518,6 +518,7 @@ test {
     _ = @import("extra_test.zig");
     _ = @import("lan.zig");
     _ = @import("lan_test.zig");
+    _ = @import("kill_test.zig");
     _ = @import("restart.zig");
     _ = @import("adj_sid.zig");
 }

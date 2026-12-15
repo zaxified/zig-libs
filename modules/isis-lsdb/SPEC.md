@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd update process (10.7, `isis_lsp.c` behaviour) and holo-isis `lsdb.rs` (v0.9.0), ISO 10589 §7.3; the update process is complete, including the RFC 5304/5310 authentication check (2026-11-18), LSP generation/fragmentation/refresh (`generate.zig`), LSPDBOverload, RFC 6232/7987 options and up to 255 circuits are built (2026-11-21) (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-11 · mutation 2026-11-19 (72/77, 5 eq) · src ece2d0d488e414fd
+**Audit:** review 2026-08-11 · mutation 2026-12-15 (262/282, 20 eq) · src 2a81ec593582e311
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ISIS_LSDB_FUZZ) · ct n/a — LSP database (keyword review, 2026-10-07)
 
@@ -502,6 +502,7 @@ cross-checked against FRRouting `isis_lsp.c:lsp_compare`.
 - **Bench:** an opt-in test in `src/bench.zig` (`ISIS_LSDB_BENCH`) measures the
   flooding-flag query cost, idle and busy; the card's `**Performance:**` line
   says whether it is measured.
+- **Mutation** (whole-module run 2026-12-15, mutant schemata, 282 mutants over `compare`, `store` and `generate`; `src/kill_test.zig` holds the tests it asked for): the §7.3.16.1 comparison clauses, sequence exhaustion for own and foreign LSPs, the own-LSP rule (stale copy, challenge clearing SSN on every circuit, refusal of an unheld id), the RFC 7987 lifetime floor, aging of a stored copy that has run out, LSPDBOverload recovery restarting after the store was full again or an insert was refused, request-placeholder fields and timeout, the all-zero SNP entry test, the request budget, CSNP completeness (range, stale `seen` marks, malformed entry list), SRM/SSN queue bounds, and the generator's flags, unchanged-fragment skip (purged, shrunk, changed code or value), the 256-fragment limit, `purgeFragments` (fragment 255, above a neighbour's claim, level) and `purgeAt` limits. The 20 equivalent mutants are argued, not tested: a compare clause implied by the one before it (`compare` c/d), a term already zero for a placeholder (`remainingLifetime`), terms whose only effect is on a request placeholder for an own LSP-ID (which no entry point can create), the lifetime floor at `floor == 0` or `== lifetime`, `self_originated` re-derived from the map key, the overload clear time that `insert` resets before it is read, the SRM-queue/map invariant, `summarise` order and shift edges, a request budget above `capacity`, `snp_seen` on a placeholder, and the `challenge_sequence` clause that `refreshPending` implies. Nothing is open.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 

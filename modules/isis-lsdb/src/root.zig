@@ -667,6 +667,7 @@ test {
     _ = @import("bench.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("auth_test.zig");
+    _ = @import("kill_test.zig");
 }
 
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
