@@ -505,6 +505,9 @@ test "TcpTransport delivers write->read->write over a real socket (no env gate)"
     var rbuf: [apci.max_apdu_len]u8 = undefined;
     try testing.expectEqual(apci.apci_len, try regressionReadFrame(t, &rbuf));
     try testing.expectEqual(apci.apci_len, try regressionReadFrame(t, &rbuf));
+    // Nothing else was sent: the reader must not claim octets beyond the two
+    // frames it took off the socket (a third read is an idle link, not garbage).
+    try testing.expectEqual(@as(usize, 0), try t.read(&rbuf));
 
     // Write #2 — issued *after* the reads, the write the report claimed never
     // reaches the wire.
@@ -719,4 +722,108 @@ fn monoMs() u64 {
     var ts: std.os.linux.timespec = undefined;
     _ = std.os.linux.clock_gettime(.MONOTONIC, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+test "a frame with the largest length octet (253) is read whole" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fixture = try SilentPeer.open(io, &server);
+    defer fixture.close(io);
+    try fixture.tt.setReadTimeout(500);
+    var frame: [apci.max_apdu_len]u8 = @splat(0);
+    frame[0] = apci.start_byte;
+    frame[1] = apci.max_length;
+    _ = std.os.linux.write(fixture.peer.socket.handle, &frame, frame.len);
+    var buf: [apci.max_apdu_len]u8 = undefined;
+    try testing.expectEqual(apci.max_apdu_len, try readOnce(&fixture.tt, &buf));
+}
+
+/// A reader that answers `empties` reads with zero octets, then one octet per read.
+const TrickleReader = struct {
+    interface: std.Io.Reader,
+    empties: usize,
+
+    fn init(empties: usize) TrickleReader {
+        return .{
+            .interface = .{ .vtable = &.{ .stream = streamFn, .readVec = readVecFn }, .buffer = @constCast(&[_]u8{}), .seek = 0, .end = 0 },
+            .empties = empties,
+        };
+    }
+
+    fn streamFn(_: *std.Io.Reader, _: *std.Io.Writer, _: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        return error.EndOfStream;
+    }
+
+    fn readVecFn(io_r: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+        const self: *TrickleReader = @alignCast(@fieldParentPtr("interface", io_r));
+        if (self.empties > 0) {
+            self.empties -= 1;
+            return 0;
+        }
+        data[0][0] = 7;
+        return 1;
+    }
+};
+
+test "readAllBounded: sixteen empty reads in a row are tolerated, the seventeenth ends it; octet-wise reads are not empty ones" {
+    var tt: TcpTransport = undefined;
+    var dest: [3]u8 = undefined;
+    var ok = TrickleReader.init(16);
+    try tt.readAllBounded(&ok.interface, &dest, null, error.EndOfStream);
+    try testing.expectEqualSlices(u8, &[_]u8{ 7, 7, 7 }, &dest);
+
+    var spin = TrickleReader.init(17);
+    try testing.expectError(error.ReadFailed, tt.readAllBounded(&spin.interface, &dest, null, error.EndOfStream));
+
+    // 40 reads of one octet each never count as empty reads.
+    var long: [40]u8 = undefined;
+    var trickle = TrickleReader.init(0);
+    try tt.readAllBounded(&trickle.interface, &long, null, error.EndOfStream);
+    try testing.expectEqual(@as(u8, 7), long[39]);
+}
+
+test "a canceled write is Canceled, any other write failure stays WriteFailed" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fixture = try SilentPeer.open(io, &server);
+    defer fixture.close(io);
+    fixture.tt.ensure();
+    fixture.tt.writer.?.err = error.Canceled;
+    try testing.expect(fixture.tt.writeFailure() == error.Canceled);
+    fixture.tt.writer.?.err = error.ConnectionResetByPeer;
+    try testing.expect(fixture.tt.writeFailure() == error.WriteFailed);
+}
+
+test "coalesced frames on a blocking read leave the next frame intact" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var server = try silentListener(io);
+    defer server.deinit(io);
+    var fixture = try SilentPeer.open(io, &server);
+    defer fixture.close(io);
+    // No read timeout: the read goes straight to the socket, which hands over
+    // both frames at once, and the second is kept in the reader's own buffer.
+    const a = apci.encodeU(.testfr_act);
+    const b = apci.encodeU(.startdt_act);
+    const c = apci.encodeU(.stopdt_act);
+    var two: [2 * apci.apci_len]u8 = undefined;
+    @memcpy(two[0..apci.apci_len], &a);
+    @memcpy(two[apci.apci_len..], &b);
+    _ = std.os.linux.write(fixture.peer.socket.handle, &two, two.len);
+    var buf: [apci.max_apdu_len]u8 = undefined;
+    try testing.expectEqual(apci.apci_len, try readOnce(&fixture.tt, &buf));
+    try testing.expectEqualSlices(u8, &a, buf[0..apci.apci_len]);
+    try testing.expectEqual(apci.apci_len, try readOnce(&fixture.tt, &buf));
+    try testing.expectEqualSlices(u8, &b, buf[0..apci.apci_len]);
+    // A frame that arrives later lands right behind them, not behind phantom octets.
+    _ = std.os.linux.write(fixture.peer.socket.handle, &c, c.len);
+    try testing.expectEqual(apci.apci_len, try readOnce(&fixture.tt, &buf));
+    try testing.expectEqualSlices(u8, &c, buf[0..apci.apci_len]);
 }

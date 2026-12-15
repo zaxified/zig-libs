@@ -1456,3 +1456,36 @@ test "corpus: every outstation seed reaches handle, and the replies are pinned" 
     try testing.expectEqual(@as(usize, 11), handled);
     try testing.expectEqual(@as(usize, 19), replies);
 }
+
+test "emitPoint: a protection event is never sent under an interrogation cause, 20 to 41 inclusive" {
+    var pts = [_]Point{.{ .ioa = 2, .type_id = .m_ep_ta_1, .element = .{ .protection_event = .{ .event = .{ .state = .on }, .elapsed = .{ .milliseconds = 5 } } }, .time = .{ .cp24 = .{} } }};
+    var o = try Outstation.init(.{ .common_address = 47 }, &pts);
+    var s = CollectSink{};
+    // 20 (station) and 41 (counter group 4) are the two ends of the range.
+    try o.emitPoint(&pts[0], .interrogated_by_station, s.sink());
+    try o.emitPoint(&pts[0], .requested_by_counter_group_4, s.sink());
+    try testing.expectEqual(@as(usize, 0), s.count);
+    try o.emitPoint(&pts[0], .spontaneous, s.sink());
+    try testing.expectEqual(@as(usize, 1), s.count);
+}
+
+test "the reply queue is compacted when the next reply needs the room the sent ones held" {
+    var pts = [_]Point{};
+    var loop = transport_mod.LoopTransport{};
+    var fb: [apci.max_apdu_len]u8 = undefined;
+    var qb: [66]u8 = @splat(0);
+    var srv = try Server.init(.{ .common_address = 47 }, &pts, loop.transport(), &fb, &qb, .{});
+    // 60 octets used, 54 of them already sent: 6 live. A reply of 12 octets
+    // (+ 2 of prefix) does not fit behind 60 in 66, but does behind the 6 live ones.
+    srv.queue_used = 60;
+    srv.queue_read = 54;
+    var qs = Server.QueueSink{ .server = &srv };
+    const body: [12]u8 = @splat(1);
+    try qs.sink().send(&body);
+    try testing.expectEqual(@as(usize, 0), srv.queue_read);
+    try testing.expectEqual(@as(usize, 6 + 2 + 12), srv.queue_used);
+    // Without anything sent there is nothing to reclaim: a reply that does not fit is refused.
+    srv.queue_used = 60;
+    srv.queue_read = 0;
+    try testing.expectError(error.SinkFull, qs.sink().send(&body));
+}

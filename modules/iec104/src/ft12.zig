@@ -461,3 +461,40 @@ test "framer: a flood of garbage never fills it" {
     try testing.expectEqual(@as(usize, 0), f.len);
     try testing.expectEqual(@as(usize, 6400), f.skipped);
 }
+
+test "control field bits (IEC 60870-5-2): PRM 0x40, FCB/ACD 0x20, FCV/DFC 0x10, DIR 0x80 only when balanced" {
+    const p = Control.decode(0x40, .unbalanced);
+    try testing.expect(p.primary and !p.fcb_acd and !p.fcv_dfc and !p.dir);
+    const f = Control.decode(0x20, .unbalanced);
+    try testing.expect(!f.primary and f.fcb_acd and !f.fcv_dfc and !f.dir);
+    const v = Control.decode(0x10, .unbalanced);
+    try testing.expect(!v.primary and !v.fcb_acd and v.fcv_dfc and !v.dir);
+    const d = Control.decode(0x80, .balanced);
+    try testing.expect(!d.primary and !d.fcb_acd and !d.fcv_dfc and d.dir);
+    try testing.expect(!Control.decode(0x80, .unbalanced).dir);
+    try testing.expectEqual(@as(u4, 0xB), Control.decode(0x4B, .unbalanced).function);
+}
+
+test "frame edges: an exactly sized output buffer, the shortest variable frame, the framer's room" {
+    var exact: [5]u8 = undefined;
+    _ = try encodeFixed(&exact, .one, 0x4A, 7);
+    var exact_none: [4]u8 = undefined;
+    _ = try encodeFixed(&exact_none, .none, 0x4A, 0);
+    try testing.expectError(error.BufferTooSmall, encodeFixed(exact[0..4], .one, 0x4A, 7));
+
+    // L counts C, A and the user data: with a one-octet address the shortest
+    // length octet is 2 (no user data). Pinned: such a frame is accepted, one
+    // octet less is not.
+    try testing.expectEqual(@as(?usize, 8), try frameLength(&[_]u8{ 0x68, 2, 2, 0x68 }, .one));
+    try testing.expectError(error.BadFrame, frameLength(&[_]u8{ 0x68, 1, 1, 0x68 }, .one));
+
+    var store: [max_frame_len]u8 = undefined;
+    var f = Framer.init(&store, .one);
+    try testing.expectEqual(max_frame_len, f.room());
+    try f.feed(&[_]u8{ 0, 0, 0 });
+    try testing.expectEqual(max_frame_len - 3, f.room());
+    const fill: [max_frame_len - 3]u8 = @splat(0);
+    try f.feed(&fill);
+    try testing.expectEqual(@as(usize, 0), f.room());
+    try testing.expectError(error.BufferTooSmall, f.feed(&[_]u8{0}));
+}

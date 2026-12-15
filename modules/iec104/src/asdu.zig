@@ -1098,6 +1098,16 @@ pub const Builder = struct {
     /// later `ioa` must equal `base + index`; a caller that violates that gets
     /// `error.NonSequentialAddress` rather than a silently wrong frame.
     pub fn add(self: *Builder, ioa: u32, element: Element, time: TimeTag) Error!void {
+        // A failed add leaves the builder as it was: the address is written
+        // before the element, and an error after it must not keep it.
+        const saved_len = self.len;
+        const saved_count = self.count;
+        const saved_base = self.base_ioa;
+        errdefer {
+            self.len = saved_len;
+            self.count = saved_count;
+            self.base_ioa = saved_base;
+        }
         if (self.count == std.math.maxInt(u7)) return error.TooManyObjects;
         if (ioa > self.params.maxIoa()) return error.AddressOutOfRange;
         if (@as(ElementKind, element) != self.shape.base) return error.UnsupportedTypeId;

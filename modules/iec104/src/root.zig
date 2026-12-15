@@ -619,6 +619,8 @@ const RigFiles = struct {
     sink_buf: [4000]u8 = undefined,
     sink_len: usize = 0,
     sink_ended: ?bool = null,
+    /// The source returns nothing: a failing disk.
+    fail_reads: bool = false,
 
     fn fill(self: *RigFiles) void {
         for (&self.data, 0..) |*b, i| b.* = @truncate(i *% 13 +% 5);
@@ -639,7 +641,7 @@ const RigFiles = struct {
 
     fn readFn(ctx: ?*anyopaque, nof: u16, offset: u32, out: []u8) usize {
         const self: *RigFiles = @ptrCast(@alignCast(ctx));
-        if (nof != 3 or offset >= self.data.len) return 0;
+        if (self.fail_reads or nof != 3 or offset >= self.data.len) return 0;
         const n = @min(out.len, self.data.len - offset);
         @memcpy(out[0..n], self.data[offset..][0..n]);
         return n;
@@ -711,6 +713,7 @@ test "round trip: a master lists and reads a file from the outstation through a 
     try testing.expectEqual(@as(?bool, true), master_files.sink_ended);
     try testing.expectEqualSlices(u8, &rtu_files.data, master_files.sink_buf[0..master_files.sink_len]);
     try testing.expect(rtu.outstation.takeFileResult().?.kind == .completed);
+    try testing.expect(rtu.outstation.takeFileResult() == null); // delivered once
     try testing.expect(master.conn.recv_seq > cfg.k);
 
     // A file the station does not have is refused, and the master is free again.
@@ -761,6 +764,116 @@ test "round trip: a master sends a file to the outstation's sink; without a sink
             try testing.expectEqualSlices(TypeId, &.{.f_fr_na_1}, rig.seen.items);
             master.abortFiles();
             try testing.expectError(error.FileNotFound, master.sendFile(47, 99, master_files.source(), 1500, rig.now));
+        }
+    }
+}
+
+test "round trip: sendFile honours its section length, and the result is delivered once" {
+    const gpa = testing.allocator;
+    var master_files = RigFiles{};
+    master_files.fill();
+    var rtu_files = RigFiles{};
+    var points = [_]Point{.{ .ioa = 101, .type_id = .m_sp_na_1, .element = .{ .siq = .{ .on = true } } }};
+    var wire = Wire{};
+    var m_end = MasterEnd{ .wire = &wire };
+    var r_end = RtuEnd{ .wire = &wire };
+    var m_frames: [apci.max_apdu_len * 2]u8 = undefined;
+    var r_frames: [apci.max_apdu_len * 2]u8 = undefined;
+    var r_queue: [4096]u8 = undefined;
+    var master = try Client.init(m_end.transportSeam(), &m_frames, .{});
+    var rtu = try OutstationServer.init(.{ .common_address = 47, .file_sink = rtu_files.sink() }, &points, r_end.transportSeam(), &r_frames, &r_queue, .{});
+    var rig = Rig{ .master = &master, .rtu = &rtu };
+    defer rig.deinit(gpa);
+    master.beginConnect(0);
+    master.onConnected(0);
+    rtu.onConnected(0);
+    try master.startDataTransfer(0);
+    try rig.settle(gpa);
+    // 4000 octets in sections of 1000: the station calls the file once and
+    // then each of the four sections.
+    try master.sendFile(47, 3, master_files.source(), 1000, rig.now);
+    try rig.settle(gpa);
+    var calls: usize = 0;
+    for (rig.seen.items) |t| {
+        if (t == .f_sc_na_1) calls += 1;
+    }
+    try testing.expectEqual(@as(usize, 1 + 4), calls);
+    try testing.expectEqual(file.Result.Kind.completed, master.takeFileResult().?.kind);
+    try testing.expect(master.takeFileResult() == null);
+    try testing.expectEqualSlices(u8, &master_files.data, rtu_files.sink_buf[0..rtu_files.sink_len]);
+}
+
+test "round trip: a station that cannot read its file ends the master's fetch with its negative acknowledgement" {
+    const gpa = testing.allocator;
+    var wire = Wire{};
+    var m_end = MasterEnd{ .wire = &wire };
+    var r_end = RtuEnd{ .wire = &wire };
+    var rtu_files = RigFiles{};
+    rtu_files.fill();
+    rtu_files.fail_reads = true;
+    var master_files = RigFiles{};
+    var points = [_]Point{.{ .ioa = 101, .type_id = .m_sp_na_1, .element = .{ .siq = .{ .on = true } } }};
+    var m_frames: [apci.max_apdu_len * 2]u8 = undefined;
+    var r_frames: [apci.max_apdu_len * 2]u8 = undefined;
+    var r_queue: [4096]u8 = undefined;
+    var master = try Client.init(m_end.transportSeam(), &m_frames, .{});
+    var rtu = try OutstationServer.init(.{ .common_address = 47, .files = rtu_files.source() }, &points, r_end.transportSeam(), &r_frames, &r_queue, .{});
+    var rig = Rig{ .master = &master, .rtu = &rtu };
+    defer rig.deinit(gpa);
+    master.beginConnect(0);
+    master.onConnected(0);
+    rtu.onConnected(0);
+    try master.startDataTransfer(0);
+    try rig.settle(gpa);
+    try master.fetchFile(47, 3, master_files.sink(), rig.now);
+    try rig.settle(gpa);
+    try testing.expectEqual(file.Result.Kind.peer_aborted, master.takeFileResult().?.kind);
+    try testing.expectEqual(@as(?bool, false), master_files.sink_ended);
+    try testing.expectEqual(file.Result.Kind.local_abort, rtu.outstation.takeFileResult().?.kind);
+}
+
+test "round trip: a file ASDU the send window refused goes out with the next acknowledgement, and not after abortFiles" {
+    const gpa = testing.allocator;
+    var master_files = RigFiles{};
+    master_files.fill();
+    var rtu_files = RigFiles{};
+    var points = [_]Point{.{ .ioa = 101, .type_id = .m_sp_na_1, .element = .{ .siq = .{ .on = true } } }};
+    const cfg = Config{ .k = 1, .w = 1, .t0_ms = 100_000, .t1_ms = 50_000, .t2_ms = 1_000, .t3_ms = 100_000 };
+    inline for ([_]bool{ true, false }) |keep| {
+        var wire = Wire{};
+        var m_end = MasterEnd{ .wire = &wire };
+        var r_end = RtuEnd{ .wire = &wire };
+        var m_frames: [apci.max_apdu_len * 2]u8 = undefined;
+        var r_frames: [apci.max_apdu_len * 2]u8 = undefined;
+        var r_queue: [4096]u8 = undefined;
+        var master = try Client.init(m_end.transportSeam(), &m_frames, .{ .config = cfg });
+        // Without a sink the station answers any file ASDU with a negative confirmation.
+        var rtu = try OutstationServer.init(.{
+            .common_address = 47,
+            .file_sink = if (keep) rtu_files.sink() else null,
+        }, &points, r_end.transportSeam(), &r_frames, &r_queue, cfg);
+        var rig = Rig{ .master = &master, .rtu = &rtu };
+        defer rig.deinit(gpa);
+        master.beginConnect(0);
+        master.onConnected(0);
+        rtu.onConnected(0);
+        try master.startDataTransfer(0);
+        try rig.settle(gpa);
+        // One I-frame outstanding fills the window of k = 1; the offer is built
+        // but cannot be sent yet.
+        try master.interrogate(47, .station, rig.now);
+        try master.sendFile(47, 3, master_files.source(), 1500, rig.now);
+        try testing.expect(master.file_out_len != 0);
+        if (keep) {
+            try rig.settle(gpa);
+            try testing.expectEqual(file.Result.Kind.completed, master.takeFileResult().?.kind);
+            try testing.expectEqualSlices(u8, &master_files.data, rtu_files.sink_buf[0..rtu_files.sink_len]);
+        } else {
+            master.abortFiles();
+            try testing.expectEqual(@as(usize, 0), master.file_out_len);
+            try rig.settle(gpa);
+            try testing.expect(!rig.saw_negative);
+            for (rig.seen.items) |t| try testing.expect(!t.isFileTransfer());
         }
     }
 }
