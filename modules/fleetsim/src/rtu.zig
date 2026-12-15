@@ -395,3 +395,26 @@ test "Framer: a gap of t1.5 + 1 spoils the frame, a gap of t1.5 does not; a gap 
     const got = c.push(req_a[4..], 4 * char_9600 + c.timing.t35_us).?;
     try testing.expectEqualSlices(u8, req_a[0..4], got);
 }
+
+test "Framer: bytes that follow an over-long frame back to back belong to the dropped frame; broken is counted after it" {
+    var f = Framer.initBaud(115200);
+    const big: [200]u8 = @splat(0x55);
+    const char: u64 = f.char_us;
+    _ = f.push(&big, 0);
+    _ = f.push(&big, 200 * char); // 400 > 256: dropped
+    // The dropped frame is still pending: the line has been idle for no time, so it ends t3.5 after its last byte.
+    try testing.expectEqual(@as(?u64, 400 * char + f.timing.t35_us), f.nextDeadlineUs());
+    // A request that follows with no silence is part of the same invalid frame, not a frame of its own.
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&req_a, 400 * char));
+    try testing.expectEqual(@as(?[]const u8, null), f.poll(100_000_000));
+    try testing.expectEqual(@as(u64, 0), f.stats.frames);
+    try testing.expectEqual(@as(u64, 1), f.stats.overlong);
+    try testing.expectEqual(@as(u64, 0), f.stats.broken);
+    // The over-long state does not leak into the next frame: a broken one is counted as broken.
+    const t = 200_000_000;
+    _ = f.push(req_a[0..4], t);
+    _ = f.push(req_a[4..], t + 4 * char + f.timing.t15_us + 1);
+    try testing.expectEqual(@as(?[]const u8, null), f.poll(400_000_000));
+    try testing.expectEqual(@as(u64, 1), f.stats.broken);
+    try testing.expectEqual(@as(u64, 1), f.stats.overlong);
+}

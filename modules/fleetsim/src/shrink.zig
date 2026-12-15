@@ -201,3 +201,21 @@ test "apply: an oversized frame is the fleet's business and the rest is still sc
         .{ .submit = .{ .node = 7, .at_ms = 0, .frame = &.{ 1, 2 } } },
     }));
 }
+
+test "shrinkInputs: an input at the end of the list that the failure needs is kept" {
+    var pdu: [8]u8 = undefined;
+    const p = try modbus.pdu.encodeReadRequest(&pdu, .read_holding_registers, 0, 1);
+    var adu: [modbus.tcp.max_adu_len]u8 = undefined;
+    const frame = try modbus.tcp.encodeAdu(&adu, 1, 1, p);
+    const inputs = [_]Input{
+        .{ .fault = .{ .at_ms = 5, .node = 0, .kind = .{ .trouble = .{ .on = true } } } },
+        .{ .fault = .{ .at_ms = 6, .node = 0, .kind = .{ .link = .{ .delay_ms = 1 } } } },
+        .{ .submit = .{ .node = 0, .at_ms = 10, .frame = frame } }, // the last input, and a needed one
+    };
+    var oracle: Oracle = .{};
+    const kept = try shrinkInputs(testing.allocator, &inputs, &oracle);
+    defer testing.allocator.free(kept);
+    try testing.expectEqual(@as(usize, 2), kept.len);
+    try testing.expect(kept[0] == .fault and kept[0].fault.kind == .trouble);
+    try testing.expect(kept[1] == .submit);
+}
