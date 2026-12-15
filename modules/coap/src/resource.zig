@@ -1251,3 +1251,162 @@ test "Reply.block1 and Reply.block2/size2: options are written in number order" 
     const back = try coap.parse(wire[0..n], &popts);
     try testing.expectEqual(@as(usize, wanted.len), back.options.len);
 }
+
+const forty_x: [40]u8 = @splat('x');
+const thirty_two: [32]u8 = @splat('y');
+
+fn fortyHandler(ctx: ?*anyopaque, req: coap.Message) Reply {
+    _ = ctx;
+    _ = req;
+    return .{ .code = .content, .payload = &forty_x };
+}
+
+fn thirtyTwoHandler(ctx: ?*anyopaque, req: coap.Message) Reply {
+    _ = ctx;
+    _ = req;
+    return .{ .code = .content, .payload = &thirty_two };
+}
+
+fn emptyHandler(ctx: ?*anyopaque, req: coap.Message) Reply {
+    _ = ctx;
+    _ = req;
+    return .{ .code = .content };
+}
+
+fn notFoundBodyHandler(ctx: ?*anyopaque, req: coap.Message) Reply {
+    _ = ctx;
+    _ = req;
+    return .{ .code = .not_found, .payload = &forty_x };
+}
+
+fn ownBlockHandler(ctx: ?*anyopaque, req: coap.Message) Reply {
+    _ = ctx;
+    _ = req;
+    return .{ .code = .content, .payload = forty_x[0..16], .block2 = .{ .num = 2, .more = true, .szx = 0 } };
+}
+
+fn ownObserveHandler(ctx: ?*anyopaque, req: coap.Message) Reply {
+    _ = ctx;
+    _ = req;
+    return .{ .code = .content, .payload = "v", .observe = 7 };
+}
+
+test "Resource.blockwise edges: the size floor, a body that exactly fits, empty and end-of-body blocks, a handler's own Block2, error answers" {
+    var st: [8]Resource = undefined;
+    var reg = Registry.init(&st);
+    try reg.add(.{ .path = "/f40", .handler = fortyHandler, .blockwise = true });
+    try reg.add(.{ .path = "/f32", .handler = thirtyTwoHandler, .blockwise = true });
+    try reg.add(.{ .path = "/empty", .handler = emptyHandler, .blockwise = true });
+    try reg.add(.{ .path = "/own", .handler = ownBlockHandler, .blockwise = true });
+    try reg.add(.{ .path = "/err", .handler = notFoundBodyHandler, .blockwise = true });
+    var rb: ReplyBuf = .{};
+    var opts: [6]coap.Option = undefined;
+    var bb: [3]u8 = undefined;
+    var doc: [16]u8 = undefined;
+
+    // A max_payload below 16 acts as 16: SZX 0 blocks, Size2 on the first.
+    const small = reg.dispatch(try blockReq(&.{"f40"}, &.{}, null, null, &opts, &bb), &rb, &doc, .{ .max_payload = 10 }).?;
+    try testing.expectEqual(@as(usize, 16), small.payload.len);
+    try testing.expectEqual(block.Block{ .num = 0, .more = true, .szx = 0 }, try block.Block.decode(optionOf(small, options.number.block2).?));
+    try testing.expectEqual(@as(u64, 40), options.decodeUint(optionOf(small, options.number.size2).?));
+
+    // A body of exactly max_payload octets goes out whole.
+    const fits = reg.dispatch(try blockReq(&.{"f40"}, &.{}, null, null, &opts, &bb), &rb, &doc, .{ .max_payload = 40 }).?;
+    try testing.expectEqual(@as(usize, 40), fits.payload.len);
+    try testing.expect(optionOf(fits, options.number.block2) == null);
+
+    // An empty body has exactly one (empty) block, NUM 0, and Size2 0.
+    const e = reg.dispatch(try blockReq(&.{"empty"}, &.{}, null, .{ .num = 0, .szx = 2 }, &opts, &bb), &rb, &doc, .{}).?;
+    try testing.expectEqual(coap.Code.content, e.code);
+    try testing.expectEqual(@as(usize, 0), e.payload.len);
+    try testing.expectEqual(block.Block{ .num = 0, .more = false, .szx = 2 }, try block.Block.decode(optionOf(e, options.number.block2).?));
+    try testing.expectEqual(@as(u64, 0), options.decodeUint(optionOf(e, options.number.size2).?));
+
+    // 32 octets in SZX 0 blocks: block 1 is the last, block 2 starts at the end and does not exist (4.02).
+    const last = reg.dispatch(try blockReq(&.{"f32"}, &.{}, null, .{ .num = 1, .szx = 0 }, &opts, &bb), &rb, &doc, .{}).?;
+    try testing.expectEqual(block.Block{ .num = 1, .more = false, .szx = 0 }, try block.Block.decode(optionOf(last, options.number.block2).?));
+    const at_end = reg.dispatch(try blockReq(&.{"f32"}, &.{}, null, .{ .num = 2, .szx = 0 }, &opts, &bb), &rb, &doc, .{}).?;
+    try testing.expectEqual(coap.Code.bad_option, at_end.code);
+
+    // A Block2 the handler set itself, and its payload, are left alone.
+    const own = reg.dispatch(try blockReq(&.{"own"}, &.{}, null, null, &opts, &bb), &rb, &doc, .{ .max_payload = 8 }).?;
+    try testing.expectEqual(@as(usize, 16), own.payload.len);
+    try testing.expectEqual(block.Block{ .num = 2, .more = true, .szx = 0 }, try block.Block.decode(optionOf(own, options.number.block2).?));
+    try testing.expect(optionOf(own, options.number.size2) == null);
+
+    // An error answer is never cut into blocks.
+    const err = reg.dispatch(try blockReq(&.{"err"}, &.{}, null, null, &opts, &bb), &rb, &doc, .{ .max_payload = 16 }).?;
+    try testing.expectEqual(coap.Code.not_found, err.code);
+    try testing.expectEqual(@as(usize, 40), err.payload.len);
+    try testing.expect(optionOf(err, options.number.block2) == null);
+}
+
+test "Observe hook edges: no hook, a handler's own sequence, an error answer" {
+    var log: HookLog = .{};
+    var st: [4]Resource = undefined;
+    var reg = Registry.init(&st);
+    try reg.add(.{ .path = "/nohook", .handler = hookedHandler });
+    try reg.add(.{ .path = "/own", .handler = ownObserveHandler, .ctx = &log, .observe_hook = hookFn });
+    try reg.add(.{ .path = "/err", .handler = notFoundBodyHandler, .ctx = &log, .observe_hook = hookFn });
+    var rb: ReplyBuf = .{};
+    var opts: [6]coap.Option = undefined;
+    var bb: [3]u8 = undefined;
+    var doc: [16]u8 = undefined;
+
+    // Observe 0 on a resource without a hook: answered, no Observe option.
+    const nh = reg.dispatch(try blockReq(&.{"nohook"}, &.{}, &.{}, null, &opts, &bb), &rb, &doc, .{}).?;
+    try testing.expectEqual(coap.Code.content, nh.code);
+    try testing.expect(optionOf(nh, options.number.observe) == null);
+
+    // The handler's own sequence (7) stands; the hook's (0x010203) fills only an absent one.
+    const own = reg.dispatch(try blockReq(&.{"own"}, &.{}, &.{}, null, &opts, &bb), &rb, &doc, .{}).?;
+    try testing.expectEqualSlices(u8, &.{7}, optionOf(own, options.number.observe).?);
+
+    // A hook that returns a sequence does not put it on a 4.04 from the handler.
+    const err = reg.dispatch(try blockReq(&.{"err"}, &.{}, &.{}, null, &opts, &bb), &rb, &doc, .{}).?;
+    try testing.expectEqual(coap.Code.not_found, err.code);
+    try testing.expect(optionOf(err, options.number.observe) == null);
+}
+
+test "discovery over Block2 (streamed): the block buffer caps the block, hidden resources stay out, Size2 only on NUM 0" {
+    var st: [10]Resource = undefined;
+    var reg = Registry.init(&st);
+    var names: [6][16]u8 = undefined;
+    for (0..6) |i| {
+        const path = try std.fmt.bufPrint(&names[i], "/sensors/s{d:0>2}", .{i});
+        try reg.add(.{ .path = path, .handler = tempHandler, .attrs = .{ .rt = "temperature-c", .if_ = "sensor", .ct = &.{0}, .obs = true } });
+    }
+    try reg.add(.{ .path = "/hidden-one", .handler = tempHandler, .hidden = true });
+    var small: [64]u8 = undefined;
+    var scratch: [128]u8 = undefined;
+    var rb: ReplyBuf = .{};
+    var opts: [6]coap.Option = undefined;
+    var bb: [3]u8 = undefined;
+
+    // The block is capped by the 64-octet buffer although max_payload is 1024: SZX 2, with Size2.
+    const first = reg.dispatch(try blockReq(&.{ ".well-known", "core" }, &.{}, null, null, &opts, &bb), &rb, &small, .{ .scratch = &scratch }).?;
+    try testing.expectEqual(coap.Code.content, first.code);
+    try testing.expectEqual(@as(usize, 64), first.payload.len);
+    try testing.expectEqual(block.Block{ .num = 0, .more = true, .szx = 2 }, try block.Block.decode(optionOf(first, options.number.block2).?));
+    try testing.expect(optionOf(first, options.number.size2) != null);
+    // The second block has no Size2.
+    const second = reg.dispatch(try blockReq(&.{ ".well-known", "core" }, &.{}, null, .{ .num = 1, .szx = 2 }, &opts, &bb), &rb, &small, .{ .scratch = &scratch }).?;
+    try testing.expectEqual(block.Block{ .num = 1, .more = true, .szx = 2 }, try block.Block.decode(optionOf(second, options.number.block2).?));
+    try testing.expect(optionOf(second, options.number.size2) == null);
+    // The whole document never lists the hidden resource.
+    var got: [4096]u8 = undefined;
+    const n = try fetchDiscovery(&reg, &.{}, .{ .scratch = &scratch, .max_payload = 32 }, &small, &got);
+    try testing.expect(n > 64);
+    try testing.expect(std.mem.find(u8, got[0..n], "hidden") == null);
+    // A multicast discovery that has links to list is answered.
+    try testing.expect(reg.dispatch(try blockReq(&.{ ".well-known", "core" }, &.{}, null, null, &opts, &bb), &rb, &small, .{ .scratch = &scratch, .multicast = true }) != null);
+
+    // A document that fits one answer carries neither Block2 nor Size2.
+    var st1: [2]Resource = undefined;
+    var one = Registry.init(&st1);
+    try one.add(.{ .path = "/a", .handler = tempHandler });
+    const whole = one.dispatch(try blockReq(&.{ ".well-known", "core" }, &.{}, null, null, &opts, &bb), &rb, &small, .{ .scratch = &scratch }).?;
+    try testing.expectEqualStrings("</a>", whole.payload);
+    try testing.expect(optionOf(whole, options.number.block2) == null);
+    try testing.expect(optionOf(whole, options.number.size2) == null);
+}

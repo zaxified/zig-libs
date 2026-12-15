@@ -1011,3 +1011,15 @@ test "uriFromOptions: which bytes stay literal in host, path and query, for all 
         try testing.expectEqualStrings(w, out[0..n]);
     }
 }
+
+test "optionsFromUri: the Uri-Port octets stay accounted for in scratch" {
+    var out: [8]Option = undefined;
+    var scratch: [8]u8 = undefined;
+    // 8 octets of scratch: the port keeps 2 of them, so an escaped segment of 8 octets of text has no room.
+    try testing.expectError(error.ScratchTooSmall, optionsFromUri("coap://h:1234/%41%42ab", &out, &scratch));
+    // One of 6 octets fits in the 6 that are left.
+    const o = try optionsFromUri("coap://h:1234/%41%42", &out, &scratch);
+    try testing.expectEqual(@as(usize, 3), o.len);
+    try testing.expectEqualSlices(u8, &.{ 0x04, 0xd2 }, o[1].value); // 1234
+    try testing.expectEqualStrings("AB", o[2].value);
+}

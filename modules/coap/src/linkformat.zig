@@ -799,3 +799,13 @@ test "Filter: names compare case-insensitively; an empty value matches nothing" 
     try testing.expect(!Filter.parse("rt=te").?.matches(l));
     try testing.expect(Filter.parse("rt=te*").?.matches(l));
 }
+
+test "Parser: a document starts with '<', and a control octet inside a quoted value is malformed" {
+    var p = Parser.init("x</a>");
+    try testing.expectError(error.Malformed, p.next());
+    var q = Parser.init("</a>;title=\"x\x1fy\"");
+    try testing.expectError(error.Malformed, q.next());
+    // HTAB is allowed inside a quoted-string.
+    var r = Parser.init("</a>;title=\"x\ty\"");
+    try testing.expect((try r.next()) != null);
+}

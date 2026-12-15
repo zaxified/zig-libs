@@ -1018,3 +1018,12 @@ test "serializeExtended: lengths 9..12 have no encoding; the maximum token round
     try testing.expectError(error.BufferTooSmall, serializeExtended(max_msg, wire[0 .. n - 1]));
     try testing.expectError(error.BadTokenLength, serializeExtended(.{ .type = .confirmable, .code = .get, .message_id = 1, .token = big }, wire));
 }
+
+test "serialize (not serializeExtended) rejects every token over 8 octets, the extended-length sizes included" {
+    var out: [400]u8 = undefined;
+    const tok: [300]u8 = @splat(0xaa);
+    for ([_]usize{ 9, 12, 13, 268, 269, 300 }) |n| {
+        const msg: Message = .{ .type = .confirmable, .code = .get, .message_id = 1, .token = tok[0..n] };
+        try testing.expectError(error.BadTokenLength, serialize(msg, &out));
+    }
+}

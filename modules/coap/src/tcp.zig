@@ -601,3 +601,65 @@ test "Session: CSM first, Ping/Pong, Release, Abort" {
     const plain = abortMessage(&ast, null, "");
     try testing.expectEqual(@as(usize, 0), plain.options.len);
 }
+
+test "framing edges: an 8-octet token, an exact buffer, big-endian extended lengths, limits at equality" {
+    var out: [32]u8 = undefined;
+    const tok8 = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const m: Message = .{ .code = .get, .token = &tok8 };
+    try testing.expectEqual(@as(usize, 10), encodedLen(m));
+    const n = try serialize(m, out[0..10]);
+    try testing.expectEqual(@as(usize, 10), n);
+    try testing.expectEqualSlices(u8, &.{ 0x08, 0x01, 1, 2, 3, 4, 5, 6, 7, 8 }, out[0..10]);
+    try testing.expectError(error.BufferTooSmall, serialize(m, out[0..9]));
+    const tok9: [9]u8 = @splat(0);
+    try testing.expectError(error.BadTokenLength, serialize(.{ .code = .get, .token = &tok9 }, &out));
+
+    // TKL 8 is valid for the frame length, 9 is reserved.
+    try testing.expectEqual(@as(usize, 10), try frameLen(&.{ 0x08, 0x01 }, default_max_body));
+    try testing.expectError(error.BadTokenLength, frameLen(&.{ 0x09, 0x01 }, default_max_body));
+    // A body of exactly max_body is accepted, one more is too large: Len 5 -> 1 + 1 + 5.
+    try testing.expectEqual(@as(usize, 7), try frameLen(&.{ 0x50, 0x45 }, 5));
+    try testing.expectError(error.TooLarge, frameLen(&.{ 0x50, 0x45 }, 4));
+    // RFC 8323 §3.2 by hand: Len 14 -> two octets (big-endian) + 269; Len 15 -> four octets + 65805.
+    try testing.expectEqual(@as(usize, 1 + 2 + 1 + (256 + 269)), try frameLen(&.{ 0xE0, 0x01, 0x00 }, default_max_body));
+    try testing.expectEqual(@as(usize, 1 + 4 + 1 + (256 + 65805)), try frameLen(&.{ 0xF0, 0, 0, 1, 0 }, default_max_body));
+
+    // Serializing: body 300 (marker + 299) -> 0xE0, 300 - 269 = 31 = 0x001F.
+    var p299: [299]u8 = @splat('p');
+    var buf: [400]u8 = undefined;
+    const n2 = try serialize(.{ .code = .content, .payload = &p299 }, &buf);
+    try testing.expectEqualSlices(u8, &.{ 0xE0, 0x00, 0x1F, 0x45, 0xFF }, buf[0..5]);
+    try testing.expectEqual(@as(usize, 3 + 1 + 300), n2);
+    // Body 70000 (marker + 69999) -> 0xF0, 70000 - 65805 = 4195 = 0x00001063.
+    const payload = try testing.allocator.alloc(u8, 69999);
+    defer testing.allocator.free(payload);
+    @memset(payload, 'q');
+    const big = try testing.allocator.alloc(u8, 70100);
+    defer testing.allocator.free(big);
+    const n3 = try serialize(.{ .code = .content, .payload = payload }, big);
+    try testing.expectEqualSlices(u8, &.{ 0xF0, 0x00, 0x00, 0x10, 0x63, 0x45, 0xFF }, big[0..7]);
+    try testing.expectEqual(@as(usize, 1 + 4 + 1 + 70000), n3);
+}
+
+test "Csm.from: a 4-octet Max-Message-Size is valid, 5 octets are not, a bad option is named" {
+    var bad: u16 = 0;
+    const ok = try Csm.from(.{ .code = code.csm, .options = &.{.{ .number = option.max_message_size, .value = &.{ 0, 1, 0, 0 } }} }, &bad);
+    try testing.expectEqual(@as(u32, 65536), ok.max_message_size);
+    bad = 0;
+    try testing.expectError(error.BadCsmOption, Csm.from(.{ .code = code.csm, .options = &.{.{ .number = option.max_message_size, .value = &.{ 0, 0, 0, 1, 0 } }} }, &bad));
+    try testing.expectEqual(@as(u16, 2), bad);
+    bad = 0;
+    try testing.expectError(error.BadCsmOption, Csm.from(.{ .code = code.csm, .options = &.{.{ .number = option.extended_token_length, .value = &.{1} }} }, &bad));
+    try testing.expectEqual(@as(u16, 6), bad);
+}
+
+test "Abort: a 2-octet Bad-CSM-Option number is read, another option is not taken for it" {
+    var s = Session.init(.{});
+    try testing.expect(s.onMessage(.{ .code = code.csm }) == .csm);
+    const a1 = s.onMessage(.{ .code = code.abort, .options = &.{.{ .number = option.bad_csm_option, .value = &.{ 0x01, 0x2c } }} });
+    try testing.expectEqual(@as(?u16, 300), a1.peer_abort.bad_csm_option);
+    var s2 = Session.init(.{});
+    try testing.expect(s2.onMessage(.{ .code = code.csm }) == .csm);
+    const a2 = s2.onMessage(.{ .code = code.abort, .options = &.{.{ .number = option.hold_off, .value = &.{7} }} });
+    try testing.expectEqual(@as(?u16, null), a2.peer_abort.bad_csm_option);
+}
