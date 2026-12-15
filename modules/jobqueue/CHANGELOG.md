@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-15** — **Fixed (three defects found by the whole-module mutation run):** `Cron.next` gave up after 9 years and returned null for an expression that does fire later (`0 0 29 2 */2` after 2032-03-01 fires 2048-02-29); the horizon is now 400 years, the Gregorian cycle of 146097 days, a whole number of weeks. `Cron.next` for a time before 1970 started at 1970-01-01 00:01 and so `Cron.matches(0)` was false for `* * * * *`; the first candidate is now the epoch minute itself, 00:00. `computeBackoff` with `backoff_base_ns = 0` returned the cap from attempt 1025 on (0 × inf = NaN counted as overflow); a zero base is now a zero delay at every attempt. Behaviour change only in these edge cases.
 - **2026-11-21** — New: `Cron` (`Cron.parse`, `next`, `matches`; `CronParseError`) — five-field Vixie cron expressions (UTC, minute resolution) whose `next` feeds `EnqueueOptions.run_at`. Additive.
 - **2026-11-21** — New: `DequeueOptions.weights` (+ `PartitionWeight`) — smooth weighted round-robin across partitions (Asynq/Sidekiq weighted queues); empty (the default) = the strict-priority dequeue unchanged. Additive.
 - **2026-11-21** — New: `EnqueueOptions.unique_ttl_ns` — a unique key lapses that many wall ns after the enqueue (Asynq `Unique(ttl)`); 0 = held until ack/cancel as before. A TTL'd job is stored as a version-3 record, so a store with TTL'd jobs is not readable by older builds (jobs without a TTL stay v1/v2). Additive otherwise.

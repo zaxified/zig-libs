@@ -54,18 +54,22 @@ pub const Cron = struct {
     }
 
     /// The first fire time strictly after `after_ns` (wall ns since the Unix
-    /// epoch; a time before 1970 counts as 1970), or null when the expression
-    /// can never fire (`0 0 31 2 *`).
+    /// epoch; any time before 1970 is before the epoch minute, so the first
+    /// candidate is 1970-01-01 00:00 itself), or null when the expression can
+    /// never fire (`0 0 31 2 *`).
     pub fn next(self: Cron, after_ns: i64) ?i64 {
         const secs: u64 = @intCast(@max(@divFloor(after_ns, std.time.ns_per_s), 0));
-        // Start at the next whole minute.
-        var t: u64 = (secs / 60 + 1) * 60;
+        // Start at the next whole minute (a negative time: the epoch minute).
+        var t: u64 = if (after_ns < 0) 0 else (secs / 60 + 1) * 60;
         const start_year = epoch.EpochSeconds.getEpochDay(.{ .secs = t }).calculateYearDay().year;
         while (true) {
             const es: epoch.EpochSeconds = .{ .secs = t };
             const day = es.getEpochDay();
             const yd = day.calculateYearDay();
-            if (yd.year > start_year + 9) return null; // never (Feb 29 recurs within 8)
+            // 400 years: the Gregorian calendar repeats after 146097 days, a
+            // whole number of weeks, so a date/weekday combination that has
+            // not occurred by then never will.
+            if (yd.year > start_year + 400) return null;
             const md = yd.calculateMonthDay();
             const mon: u4 = md.month.numeric();
             if (self.months & (@as(u16, 1) << mon) == 0) {
@@ -229,7 +233,12 @@ test "next: leap day, impossible dates, lists, ranges and steps" {
     try t.expectEqual(@as(?i64, ts(2026, 11, 22, 0, 55)), ns.next(ts(2026, 11, 22, 0, 50)));
     try t.expect(ns.matches(ts(2026, 11, 22, 0, 55) + 1));
     try t.expect(!ns.matches(ts(2026, 11, 22, 0, 56)));
-    try t.expectEqual(@as(?i64, ts(1970, 1, 1, 0, 1)), (try Cron.parse("* * * * *")).next(-5 * ns_per_min));
+    // before 1970 the epoch minute itself is the first candidate
+    try t.expectEqual(@as(?i64, 0), (try Cron.parse("* * * * *")).next(-5 * ns_per_min));
+    try t.expectEqual(@as(?i64, 0), (try Cron.parse("* * * * *")).next(-1));
+    try t.expectEqual(@as(?i64, ts(1970, 1, 1, 0, 1)), (try Cron.parse("* * * * *")).next(0));
+    try t.expect((try Cron.parse("* * * * *")).matches(0)); // 1970-01-01 00:00 is a firing minute
+    try t.expect(!(try Cron.parse("1 * * * *")).matches(0));
 }
 
 test "parse: refusals" {
@@ -237,4 +246,61 @@ test "parse: refusals" {
     for ([_][]const u8{ "", "* * * *", "* * * * * *", "60 * * * *", "* 24 * * *", "* * 0 * *", "* * 32 * *", "* * * 13 *", "* * * * 8", "*/0 * * * *", "5-1 * * * *", "a * * * *", "1,,2 * * * *", "@never", "-1 * * * *", "1- * * * *", "*/ * * * *", "* * * FOO *" }) |e| {
         try t.expectError(error.InvalidCron, Cron.parse(e));
     }
+}
+
+test "next: a date and weekday that meet rarely are found, and only an impossible one is null" {
+    const t = std.testing;
+    // Feb 29 on Sun/Tue/Thu/Sat (`*/2` is a star, so dom AND dow): the leap days fall on
+    // 2028 Tue, 2032 Sun, 2036 Fri, 2040 Wed, 2044 Mon, 2048 Sat (hand calendar), so
+    // after 2032-03-01 the next hit is 16 years away.
+    const c = try Cron.parse("0 0 29 2 */2");
+    try t.expectEqual(@as(?i64, ts(2048, 2, 29, 0, 0)), c.next(ts(2032, 3, 1, 0, 0)));
+    // after 2096 the next Feb 29 is 2104 (2100 is not a leap year)
+    try t.expectEqual(@as(?i64, ts(2104, 2, 29, 0, 0)), (try Cron.parse("0 0 29 2 *")).next(ts(2096, 3, 1, 0, 0)));
+    try t.expectEqual(@as(?i64, null), (try Cron.parse("0 0 31 2 *")).next(ts(2026, 1, 1, 0, 0)));
+    try t.expect(!(try Cron.parse("0 0 31 2 *")).matches(ts(2026, 2, 28, 0, 0)));
+    try t.expect(!(try Cron.parse("0 0 31 2 *")).matches(ts(2026, 3, 3, 0, 0)));
+}
+
+test "next: skipping a month lands on the first of the next one whatever its length" {
+    const t = std.testing;
+    // April has 30 days, February 28 (29 in 2028)
+    try t.expectEqual(@as(?i64, ts(2026, 5, 1, 0, 0)), (try Cron.parse("0 0 1 5 *")).next(ts(2026, 4, 15, 0, 0)));
+    try t.expectEqual(@as(?i64, ts(2026, 3, 1, 0, 0)), (try Cron.parse("0 0 1 3 *")).next(ts(2026, 2, 10, 0, 0)));
+    try t.expectEqual(@as(?i64, ts(2028, 3, 1, 0, 0)), (try Cron.parse("0 0 1 3 *")).next(ts(2028, 2, 10, 0, 0)));
+    // from the last day of an excluded month
+    try t.expectEqual(@as(?i64, ts(2027, 1, 1, 0, 0)), (try Cron.parse("0 0 1 1 *")).next(ts(2026, 12, 31, 12, 0)));
+    try t.expectEqual(@as(?i64, ts(2026, 12, 1, 0, 0)), (try Cron.parse("0 0 1 12 *")).next(ts(2026, 11, 30, 23, 59)));
+}
+
+test "aliases expand as in Vixie cron, whatever their case; blanks around an expression are ignored" {
+    const t = std.testing;
+    const from = ts(2026, 11, 21, 10, 30); // a Saturday
+    const cases = [_]struct { []const u8, i64 }{
+        .{ "@yearly", ts(2027, 1, 1, 0, 0) },
+        .{ "@annually", ts(2027, 1, 1, 0, 0) },
+        .{ "@monthly", ts(2026, 12, 1, 0, 0) },
+        .{ "@weekly", ts(2026, 11, 22, 0, 0) },
+        .{ "@daily", ts(2026, 11, 22, 0, 0) },
+        .{ "@midnight", ts(2026, 11, 22, 0, 0) },
+        .{ "@hourly", ts(2026, 11, 21, 11, 0) },
+        .{ "@DAILY", ts(2026, 11, 22, 0, 0) },
+        .{ "  @hourly \t", ts(2026, 11, 21, 11, 0) },
+        .{ " \t30 2 * * *  ", ts(2026, 11, 22, 2, 30) },
+    };
+    for (cases) |c| try t.expectEqual(@as(?i64, c[1]), (try Cron.parse(c[0])).next(from));
+    // @yearly is the 1st of January only (not "or a Monday"), and so is its twin
+    const y = ts(2027, 1, 1, 0, 0);
+    try t.expectEqual(@as(?i64, ts(2028, 1, 1, 0, 0)), (try Cron.parse("@yearly")).next(y));
+    try t.expectEqual(@as(?i64, ts(2028, 1, 1, 0, 0)), (try Cron.parse("@annually")).next(y));
+}
+
+test "parse: `?` is a star in day-of-month and day-of-week, and a one-value range is a value" {
+    const t = std.testing;
+    const from = ts(2026, 11, 21, 12, 0); // a Saturday
+    // `?` in dom is a star: dom AND Fridays = every Friday
+    try t.expectEqual(@as(?i64, ts(2026, 11, 27, 0, 0)), (try Cron.parse("0 0 ? * FRI")).next(from));
+    try t.expectEqual(@as(?i64, ts(2026, 11, 22, 0, 0)), (try Cron.parse("0 0 * * ?")).next(from));
+    try t.expectEqual(@as(?i64, ts(2026, 11, 22, 0, 5)), (try Cron.parse("5-5 0 * * *")).next(from));
+    try t.expectEqual(@as(?i64, ts(2026, 11, 23, 0, 0)), (try Cron.parse("0 0 23-23 * *")).next(from));
 }
