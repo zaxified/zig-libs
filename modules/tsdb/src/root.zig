@@ -4991,3 +4991,321 @@ test "aggregate: min, max, sum, count, last, avg per bucket; empty buckets are n
     // extreme window must not overflow the bucket arithmetic
     try testing.expectEqual(@as(usize, 3), Db.bucketCount(all_lo, all_hi, all_hi));
 }
+
+// ── mutation audit 2026-12-15: tests for the survivors of the whole-module run ──
+
+fn txnId(fx: *Fixture) !u64 {
+    var snap = try fx.tree.snapshot();
+    defer snap.release();
+    return snap.txn_id;
+}
+
+test "audit: a stored index value, counter or point value longer than 8 bytes is rejected, a retention record of 8 bytes is too short" {
+    const gpa = testing.allocator;
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        var idx: std.ArrayList(u8) = .empty;
+        defer idx.deinit(gpa);
+        try fx.db.indexKey(&idx, "nine", &.{});
+        try fx.tree.put(idx.items, "123456789"); // 9 bytes, not 8
+        try testing.expectError(error.CorruptIndex, fx.db.seriesId("nine", &.{}));
+        try testing.expectError(error.CorruptIndex, fx.db.lookupSeries("nine", &.{}));
+        var out: [1]SeriesId = undefined;
+        try testing.expectError(error.CorruptIndex, fx.db.seriesIds(&.{.{ .name = "nine", .labels = &.{} }}, &out));
+        var it = try fx.db.findSeries("nine", &.{});
+        defer it.deinit();
+        try testing.expectError(error.CorruptIndex, it.next(gpa));
+    }
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        try fx.tree.put(&codec.meta_key_next_series, "123456789"); // the id counter, 9 bytes
+        try testing.expectError(error.CorruptIndex, fx.db.seriesId("fresh", &.{}));
+    }
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        try fx.tree.put(&codec.meta_key_retention, "\x01" ++ "2345678"); // 8 bytes with a valid version byte: the version and cutoff need 9
+        try testing.expectError(error.CorruptIndex, fx.db.retentionState());
+    }
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("p", &.{});
+        try fx.tree.put(&codec.pointKey(s, 42), "123456789"); // a sample value is exactly 8 bytes
+        var r = try fx.db.range(s, 0, 100);
+        defer r.deinit();
+        try testing.expectError(error.CorruptPoint, r.next());
+    }
+}
+
+test "audit: seriesIds may fill max_series exactly in one batch" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    fx.db.opts.max_series = 3;
+    var ids: [3]SeriesId = undefined;
+    try fx.db.seriesIds(&.{
+        .{ .name = "a", .labels = &.{} },
+        .{ .name = "b", .labels = &.{} },
+        .{ .name = "c", .labels = &.{} },
+    }, &ids);
+    var one: [1]SeriesId = undefined;
+    try testing.expectError(error.TooManySeries, fx.db.seriesIds(&.{.{ .name = "d", .labels = &.{} }}, &one));
+}
+
+test "audit: keys of a foreign tenant or a malformed key beside the reverse index are not series" {
+    const gpa = testing.allocator;
+    {
+        // a foreign key of 9 bytes whose tag sorts after the series tags
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        fx.db.opts.max_series = 2;
+        _ = try fx.db.seriesId("a", &.{});
+        try fx.tree.put(&[_]u8{ 0x10, 0, 0, 0, 0, 0, 0, 0, 1 }, "x");
+        _ = try fx.db.seriesId("b", &.{}); // one series registered, limit 2: fits
+        var it = try fx.db.seriesIterator();
+        defer it.deinit();
+        var n: usize = 0;
+        while (try it.next(gpa)) |e_val| {
+            var e = e_val;
+            e.deinit(gpa);
+            n += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), n);
+    }
+    {
+        // a key in the reverse-index tag that is not 9 bytes long ends the listing and is not counted
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        fx.db.opts.max_series = 2;
+        _ = try fx.db.seriesId("a", &.{});
+        try fx.tree.put(&[_]u8{ codec.tag_series_rev, 0xFF, 0xFF, 0xFF }, "x");
+        _ = try fx.db.seriesId("b", &.{});
+        try testing.expectError(error.TooManySeries, fx.db.seriesId("c", &.{}));
+        var it = try fx.db.seriesIterator();
+        defer it.deinit();
+        var n: usize = 0;
+        while (try it.next(gpa)) |e_val| {
+            var e = e_val;
+            e.deinit(gpa);
+            n += 1;
+        }
+        try testing.expectEqual(@as(usize, 2), n);
+    }
+}
+
+test "audit: findSeries accepts a name of max_component_len and matches the whole name, not a prefix of it" {
+    const gpa = testing.allocator;
+    var fx = try Fixture.init(gpa);
+    defer fx.deinit();
+    const long: [codec.max_component_len]u8 = @splat('x');
+    _ = try fx.db.seriesId(&long, &.{});
+    var it = try fx.db.findSeries(&long, &.{});
+    {
+        defer it.deinit();
+        var e = (try it.next(gpa)).?;
+        defer e.deinit(gpa);
+        try testing.expectEqualStrings(&long, e.descriptor.name);
+        try testing.expect((try it.next(gpa)) == null);
+    }
+    const too_long: [codec.max_component_len + 1]u8 = @splat('x');
+    try testing.expectError(error.ComponentTooLong, fx.db.findSeries(&too_long, &.{}));
+
+    // two names of one length differing in the last byte
+    _ = try fx.db.seriesId("aa", &.{});
+    _ = try fx.db.seriesId("ab", &.{});
+    var it2 = try fx.db.findSeries("aa", &.{});
+    defer it2.deinit();
+    var e2 = (try it2.next(gpa)).?;
+    defer e2.deinit(gpa);
+    try testing.expectEqualStrings("aa", e2.descriptor.name);
+    try testing.expect((try it2.next(gpa)) == null);
+}
+
+test "audit: writes and housekeeping that change nothing commit nothing" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const s = try fx.db.seriesId("m", &.{});
+    for (0..5) |i| try fx.db.append(s, @intCast(100 + i), 1);
+    const v0 = try txnId(&fx);
+    try fx.db.appendMany(s, &.{});
+    try fx.db.appendBatch(&.{});
+    try fx.db.appendBatch(&.{.{ .series = s, .points = &.{} }});
+    const res = try fx.db.compact(50, .{ .min_run = 1 }); // every sample is above the horizon
+    try testing.expectEqual(@as(usize, 0), res.compacted);
+    try testing.expectEqual(@as(usize, 0), try fx.db.deleteRange(s, 10, 20)); // a window without samples
+    try testing.expectEqual(v0, try txnId(&fx));
+}
+
+test "audit: appendMany and appendBatch leave the registered-series count unchanged" {
+    for ([_]bool{ false, true }) |batch| {
+        var fx = try Fixture.init(testing.allocator);
+        defer fx.deinit();
+        fx.db.opts.max_series = 2;
+        const a = try fx.db.seriesId("a", &.{}); // the count is now known and valid
+        if (batch) {
+            try fx.db.appendBatch(&.{.{ .series = a, .points = &.{.{ .ts = 1, .value = 1 }} }});
+        } else {
+            try fx.db.appendMany(a, &.{.{ .ts = 1, .value = 1 }});
+        }
+        _ = try fx.db.seriesId("b", &.{}); // the second series still fits
+        try testing.expectError(error.TooManySeries, fx.db.seriesId("c", &.{}));
+    }
+}
+
+test "audit: compact coalesces into a block only while it is smaller than coalesce_below and the result fits max_block_samples" {
+    const gpa = testing.allocator;
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("m", &.{});
+        for (0..Db.coalesce_below) |i| try fx.db.append(s, @intCast(i), 1);
+        _ = try fx.db.compact(1000, .{ .min_run = 1 });
+        try testing.expectEqual(@as(usize, 1), try checkBlockInvariants(&fx.db));
+        for (100..110) |i| try fx.db.append(s, @intCast(i), 1);
+        _ = try fx.db.compact(1000, .{ .min_run = 1 });
+        // a block of exactly coalesce_below samples is not small: the new run gets a block of its own
+        try testing.expectEqual(@as(usize, 2), try checkBlockInvariants(&fx.db));
+    }
+    {
+        // SPEC §5b: a run past the end does not join the last block when the same run already wrote a block in the open transaction
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("m", &.{});
+        for (100..164) |i| try fx.db.append(s, @intCast(i), 1);
+        _ = try fx.db.compact(1000, .{ .min_run = 1 }); // B1: 64 samples
+        for (200..205) |i| try fx.db.append(s, @intCast(i), 1);
+        _ = try fx.db.compact(1000, .{ .min_run = 1 }); // B2: 5 samples, next to a block that is not small
+        try testing.expectEqual(@as(usize, 2), try checkBlockInvariants(&fx.db));
+        for (1..6) |i| try fx.db.append(s, @intCast(i), 1); // a gap run before B1
+        for (300..310) |i| try fx.db.append(s, @intCast(i), 1); // a run past B2
+        _ = try fx.db.compact(1000, .{ .min_run = 1 });
+        // the gap run is written first; the run past the end then gets its own block instead of joining B2
+        try testing.expectEqual(@as(usize, 4), try checkBlockInvariants(&fx.db));
+    }
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("m", &.{});
+        try fx.db.append(s, 0, 1);
+        _ = try fx.db.compact(1000, .{ .min_run = 1 });
+        for (0..chunk.max_block_samples - 1) |i| try fx.db.append(s, @intCast(100 + i), 1);
+        _ = try fx.db.compact(10_000, .{ .min_run = 1 });
+        // 1 + 1023 samples fill exactly one block
+        try testing.expectEqual(@as(usize, 1), try checkBlockInvariants(&fx.db));
+        const all_pts = try collect(gpa, &fx.db, s, std.math.minInt(i64), std.math.maxInt(i64));
+        defer gpa.free(all_pts);
+        try testing.expectEqual(@as(usize, chunk.max_block_samples), all_pts.len);
+    }
+}
+
+test "audit: a sweep keeps the sample AT the cutoff when it ends a block, and does not walk the later blocks of a series" {
+    const gpa = testing.allocator;
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("m", &.{});
+        for (0..10) |i| try fx.db.append(s, @intCast(i), 1);
+        _ = try fx.db.compact(1000, .{ .min_run = 1 });
+        const res = try fx.db.sweep(9, .{}); // the block's last sample is exactly the cutoff
+        try testing.expectEqual(@as(usize, 9), res.deleted);
+        const left = try collect(gpa, &fx.db, s, std.math.minInt(i64), std.math.maxInt(i64));
+        defer gpa.free(left);
+        try testing.expectEqual(@as(usize, 1), left.len);
+        try testing.expectEqual(@as(Timestamp, 9), left[0].ts);
+    }
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("m", &.{});
+        for (0..6 * 64) |i| try fx.db.append(s, @intCast(i), 1);
+        _ = try fx.db.compact(1000, .{ .min_run = 1, .chunk_points = 64 });
+        try testing.expectEqual(@as(usize, 6), try checkBlockInvariants(&fx.db));
+        const res = try fx.db.sweep(1, .{});
+        try testing.expectEqual(@as(usize, 1), res.deleted);
+        // SPEC: examined <= deleted + series_count + chunks — the five blocks after the straddling one are skipped by one seek
+        try testing.expect(res.examined <= res.deleted + 1 + res.chunks);
+    }
+}
+
+test "audit: deleteRange windows are half-open; deleteRangeChunked commits and counts chunks that removed something and caps whole blocks" {
+    const gpa = testing.allocator;
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("m", &.{});
+        for (1..4) |i| try fx.db.append(s, @intCast(i), 1);
+        try testing.expectEqual(@as(usize, 2), try fx.db.deleteRange(s, 1, 3)); // 1 and 2, not 3
+        const left = try collect(gpa, &fx.db, s, std.math.minInt(i64), std.math.maxInt(i64));
+        defer gpa.free(left);
+        try testing.expectEqual(@as(usize, 1), left.len);
+        try testing.expectEqual(@as(Timestamp, 3), left[0].ts);
+    }
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("m", &.{});
+        try fx.db.append(s, 100, 1);
+        try fx.db.append(s, 101, 1);
+        const res = try fx.db.deleteRangeChunked(s, 0, 50, .{});
+        try testing.expectEqual(@as(usize, 0), res.removed);
+        try testing.expectEqual(@as(usize, 0), res.chunks);
+    }
+    {
+        var fx = try Fixture.init(gpa);
+        defer fx.deinit();
+        const s = try fx.db.seriesId("m", &.{});
+        for (0..256) |i| try fx.db.append(s, @intCast(i), 1);
+        _ = try fx.db.compact(1000, .{ .min_run = 1, .chunk_points = 64 });
+        try testing.expectEqual(@as(usize, 4), try checkBlockInvariants(&fx.db)); // four blocks of 64
+        for (1000..1005) |i| try fx.db.append(s, @intCast(i), 2); // late raw samples after the last block
+        const res = try fx.db.deleteRangeChunked(s, 0, 2000, .{ .chunk_points = 64 });
+        // a chunk takes whole blocks until it holds chunk_points samples: one 64-sample block each
+        try testing.expectEqual(@as(usize, 4), res.chunks);
+        try testing.expectEqual(@as(usize, 256 + 5), res.removed);
+        const left = try collect(gpa, &fx.db, s, std.math.minInt(i64), std.math.maxInt(i64));
+        defer gpa.free(left);
+        try testing.expectEqual(@as(usize, 0), left.len);
+    }
+}
+
+test "audit: deleteSeries reaches blocks whose timestamps all lie before the epoch" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const s = try fx.db.seriesId("m", &.{});
+    for (0..10) |i| try fx.db.append(s, @as(Timestamp, @intCast(i)) - 10, 1); // -10 .. -1
+    _ = try fx.db.compact(0, .{ .min_run = 1 });
+    try testing.expectEqual(@as(usize, 1), try checkBlockInvariants(&fx.db));
+    const res = try fx.db.deleteSeries(s, .{});
+    try testing.expect(res.existed);
+    try testing.expectEqual(@as(usize, 10), res.deleted);
+    try testing.expectEqual(@as(usize, 0), try checkBlockInvariants(&fx.db));
+    try testing.expectEqual(@as(u64, 0), try fx.db.liveSize());
+}
+
+test "audit: Range opens no block cursor when only a foreign key follows the block tag" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const s = try fx.db.seriesId("m", &.{});
+    try fx.db.append(s, 1, 1);
+    try fx.tree.put(&[_]u8{ 0x09, 1, 2, 3 }, "foreign tenant"); // sorts after every tsdb tag
+    var r = try fx.db.range(s, 0, 10);
+    defer r.deinit();
+    try testing.expect(r.bcur == null);
+}
+
+test "audit: aggregate leaves empty buckets null whatever the output held, and writes a last bucket of one sample" {
+    var fx = try Fixture.init(testing.allocator);
+    defer fx.deinit();
+    const s = try fx.db.seriesId("m", &.{});
+    try fx.db.append(s, 25, 5); // only the third bucket of [0, 30) step 10 has a sample, and only one
+    var out: [3]?f64 = .{ 99, 99, 99 };
+    try testing.expectEqual(@as(usize, 3), try fx.db.aggregate(s, 0, 30, 10, .sum, &out));
+    try testing.expectEqual(@as(?f64, null), out[0]);
+    try testing.expectEqual(@as(?f64, null), out[1]);
+    try testing.expectEqual(@as(?f64, 5), out[2]);
+    // the bucket count of a degenerate step is 0, never a division by zero
+    try testing.expectEqual(@as(usize, 0), Db.bucketCount(0, 10, 0));
+    try testing.expectEqual(@as(usize, 0), Db.bucketCount(0, 10, -5));
+}
