@@ -642,3 +642,38 @@ test "observeTerm: adopts a strictly higher term, holds otherwise (mechanical ru
     try testing.expectEqual(TermObservation{ .term_advanced = false, .new_term = 5 }, observeTerm(5, 5));
     try testing.expectEqual(TermObservation{ .term_advanced = false, .new_term = 5 }, observeTerm(5, 2));
 }
+
+test "§5.2 RequestVote: a refusal records no vote" {
+    const my_log = LogInfo{ .last_index = 5, .last_term = 3 };
+    const behind = RequestVoteReq{ .term = 3, .candidate_id = 2, .last_log_index = 4, .last_log_term = 3 };
+    const d = handleRequestVote(3, types.no_vote, my_log, behind);
+    try testing.expect(!d.grant);
+    try testing.expectEqual(types.no_vote, d.voted_for);
+}
+
+test "§5.3 AppendEntries: a leader of the SAME term does not advance the term" {
+    const gpa = testing.allocator;
+    var l = try buildLog(gpa, &.{ 1, 2 });
+    defer l.deinit(gpa);
+    const req = AppendEntriesReq{ .term = 2, .leader_id = 0, .prev_log_index = 2, .prev_log_term = 2, .entries = &.{}, .leader_commit = 0 };
+    const o = handleAppendEntries(2, &l, 0, req);
+    try testing.expect(o.success and !o.term_advanced);
+    try testing.expectEqual(@as(Term, 2), o.new_term);
+}
+
+test "§5.4.2 commit: an entry of a LATER term than the leader's own is never counted (defensive branch)" {
+    const gpa = testing.allocator;
+    // Entry 1 has term 1 (< 2: stops the scan), entry 2 has term 3 (> 2: must be skipped, not committed).
+    var l = try buildLog(gpa, &.{ 1, 3 });
+    defer l.deinit(gpa);
+    const match = [_]LogIndex{ 2, 2, 2 };
+    try testing.expectEqual(@as(LogIndex, 0), leaderCommitIndex(2, 0, &match, 3, &l));
+    const all = [_]bool{ true, true, true };
+    try testing.expectEqual(@as(LogIndex, 0), leaderCommitIndexJoint(2, 0, &match, &all, null, &l));
+    // And a current-term entry above it still commits when it exists: terms 1,2,3 at term 2.
+    var m = try buildLog(gpa, &.{ 1, 2, 3 });
+    defer m.deinit(gpa);
+    const m3 = [_]LogIndex{ 3, 3, 3 };
+    try testing.expectEqual(@as(LogIndex, 2), leaderCommitIndex(2, 0, &m3, 3, &m));
+    try testing.expectEqual(@as(LogIndex, 2), leaderCommitIndexJoint(2, 0, &m3, &all, null, &m));
+}

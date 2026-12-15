@@ -280,3 +280,68 @@ test "Leader Completeness: a leader containing every committed entry holds; a ga
     const too_short = [_]LogEntry{.{ .term = 1, .command = 10 }}; // missing index 2 entirely
     try testing.expect(!leaderCompletenessHolds(&too_short, &committed));
 }
+
+test "a recorded violation is sticky: later records of any kind change nothing and cannot hide it" {
+    const gpa = testing.allocator;
+    var c = SafetyChecker{};
+    defer c.deinit(gpa);
+    try c.recordLeader(gpa, 1, 0);
+    try c.recordLeader(gpa, 1, 1);
+    try testing.expectError(error.ElectionSafety, c.check());
+    // None of these may overwrite the first verdict, nor even be stored.
+    try c.recordApply(gpa, 1, 5);
+    try c.recordApply(gpa, 1, 6);
+    try c.recordCommitted(gpa, .{ .index = 1, .term = 1, .command = 1 });
+    try c.recordCommitted(gpa, .{ .index = 1, .term = 1, .command = 2 });
+    try testing.expectError(error.ElectionSafety, c.check());
+    try testing.expectEqual(@as(usize, 0), c.applied.count());
+    try testing.expectEqual(@as(usize, 0), c.committed.count());
+    try c.recordLeader(gpa, 9, 3);
+    try testing.expectEqual(@as(usize, 1), c.leaders.count());
+}
+
+test "State Machine Safety: a committed index changing only its term, or only its command, is caught" {
+    const gpa = testing.allocator;
+    var a = SafetyChecker{};
+    defer a.deinit(gpa);
+    try a.recordCommitted(gpa, .{ .index = 3, .term = 2, .command = 7 });
+    try a.recordCommitted(gpa, .{ .index = 3, .term = 3, .command = 7 });
+    try testing.expectError(error.StateMachineSafety, a.check());
+    var b = SafetyChecker{};
+    defer b.deinit(gpa);
+    try b.recordCommitted(gpa, .{ .index = 3, .term = 2, .command = 7 });
+    try b.recordCommitted(gpa, .{ .index = 3, .term = 2, .command = 8 });
+    try testing.expectError(error.StateMachineSafety, b.check());
+}
+
+test "Log Matching: the first difference in term, in command or in kind inside a matching prefix is reported" {
+    // Both logs end in term 5 at index 2, so index 1 must be identical too.
+    const t = [_]LogEntry{ .{ .term = 1 }, .{ .term = 5 } };
+    const t2 = [_]LogEntry{ .{ .term = 2 }, .{ .term = 5 } };
+    try testing.expectEqual(@as(?LogIndex, 1), logMatchingViolation(&.{ &t, &t2 }));
+    const k1 = [_]LogEntry{ .{ .term = 1, .kind = .command }, .{ .term = 5 } };
+    const k2 = [_]LogEntry{ .{ .term = 1, .kind = .noop }, .{ .term = 5 } };
+    try testing.expectEqual(@as(?LogIndex, 1), logMatchingViolation(&.{ &k1, &k2 }));
+    const c1 = [_]LogEntry{ .{ .term = 1, .command = 1 }, .{ .term = 5 } };
+    const c2 = [_]LogEntry{ .{ .term = 1, .command = 2 }, .{ .term = 5 } };
+    try testing.expectEqual(@as(?LogIndex, 1), logMatchingViolation(&.{ &c1, &c2 }));
+}
+
+test "Leader Append-Only: a change of term, of command or of kind alone is an overwrite" {
+    const base = [_]LogEntry{.{ .term = 1, .kind = .command, .command = 4 }};
+    const t = [_]LogEntry{.{ .term = 2, .kind = .command, .command = 4 }};
+    const c = [_]LogEntry{.{ .term = 1, .kind = .command, .command = 5 }};
+    const k = [_]LogEntry{.{ .term = 1, .kind = .noop, .command = 4 }};
+    try testing.expect(appendOnlyHolds(&base, &base));
+    try testing.expect(!appendOnlyHolds(&base, &t));
+    try testing.expect(!appendOnlyHolds(&base, &c));
+    try testing.expect(!appendOnlyHolds(&base, &k));
+}
+
+test "Leader Completeness: a committed entry must match in term and command, and index 0 is not a free pass" {
+    const log = [_]LogEntry{.{ .term = 2, .command = 9 }};
+    try testing.expect(leaderCompletenessHolds(&log, &.{.{ .index = 1, .term = 2, .command = 9 }}));
+    try testing.expect(!leaderCompletenessHolds(&log, &.{.{ .index = 1, .term = 3, .command = 9 }}));
+    try testing.expect(!leaderCompletenessHolds(&log, &.{.{ .index = 1, .term = 2, .command = 8 }}));
+    try testing.expect(!leaderCompletenessHolds(&log, &.{.{ .index = 0, .term = 2, .command = 9 }}));
+}

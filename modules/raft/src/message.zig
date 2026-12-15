@@ -962,3 +962,49 @@ test "Membership: round-trips, and refuses every second spelling and every impos
         try testing.expectError(error.InvalidEncoding, Membership.decode(buf[0..k], &ids));
     }
 }
+
+test "decoder bounds: a full-size id buffer, trailing bytes, a request at term 0, a short snapshot body, the largest prev index, the largest term" {
+    // Membership: exactly as many ids as the caller's buffer holds is fine.
+    var enc: [64]u8 = undefined;
+    const m: Membership = .{ .voters = &.{ 0, 1, 2 } };
+    const n = m.encode(&enc);
+    var ids3: [3]NodeId = undefined;
+    const got = try Membership.decode(enc[0..n], &ids3);
+    try testing.expectEqualSlices(NodeId, &.{ 0, 1, 2 }, got.voters);
+    // One byte too many is not a second spelling of the same membership.
+    enc[n] = 0;
+    var ids8: [8]NodeId = undefined;
+    try testing.expectError(error.InvalidEncoding, Membership.decode(enc[0 .. n + 1], &ids8));
+
+    var buf: [512]u8 = undefined;
+    var scratch: [8]Entry = undefined;
+    // A vote request has always started a term: term 0 is refused.
+    const v0: Message = .{ .from = 1, .to = 2, .body = .{ .vote_req = .{ .term = 1, .last_log_index = 0, .last_log_term = 0 } } };
+    var len = v0.encode(&buf);
+    std.mem.writeInt(u64, buf[1..9], 0, .little);
+    try testing.expectError(error.InvalidEncoding, Message.decode(buf[0..len], 1, 2, &scratch));
+
+    // A snapshot whose body is one byte short of its declared data length is truncated, not malformed.
+    var cb: [64]u8 = undefined;
+    const cn = m.encode(&cb);
+    const sn: Message = .{ .from = 1, .to = 2, .body = .{ .snapshot = .{ .term = 2, .index = 3, .snap_term = 2, .conf = cb[0..cn], .data = "abc" } } };
+    len = sn.encode(&buf);
+    try testing.expectError(error.Truncated, Message.decode(buf[0 .. len - 1], 1, 2, &scratch));
+
+    // The last representable prev index with one entry after it: legal; the entry is at maxInt.
+    const top = std.math.maxInt(u64);
+    try roundTrip(.{ .from = 1, .to = 2, .body = .{ .append_req = .{
+        .term = 1,
+        .prev_log_index = top - 1,
+        .prev_log_term = 1,
+        .leader_commit = 0,
+        .entries = &.{.{ .index = top, .term = 1, .kind = .command, .data = "x" }},
+    } } });
+
+    // max_term itself is a valid term, one more is not.
+    try roundTrip(.{ .from = 1, .to = 2, .body = .{ .vote_resp = .{ .term = types.max_term, .granted = true } } });
+    const r: Message = .{ .from = 1, .to = 2, .body = .{ .vote_resp = .{ .term = 1, .granted = true } } };
+    len = r.encode(&buf);
+    std.mem.writeInt(u64, buf[1..9], types.max_term + 1, .little);
+    try testing.expectError(error.InvalidEncoding, Message.decode(buf[0..len], 1, 2, &scratch));
+}

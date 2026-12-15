@@ -3908,3 +3908,686 @@ test "restore: a snapshot plus the entries after it, checked like the rest" {
     bad.conf = conf[0..big];
     try testing.expectError(error.InvalidRestore, Node.init(gpa, cfg, .{ .hard_state = .{ .term = 3 }, .snapshot = bad }));
 }
+
+// ── whole-module mutation run, 2026-12: what it found unpinned ───────────────
+
+fn joinConf(buf: []u8, m: Membership) []const u8 {
+    return buf[0..m.encode(buf)];
+}
+
+fn grantVote(n: *Node, from: NodeId) !void {
+    try n.step(.{ .from = from, .to = n.cfg.id, .body = .{ .vote_resp = .{ .term = n.term, .granted = true } } });
+}
+
+fn confCfg() Config {
+    return .{ .id = 0, .cluster_size = 3, .max_servers = 6, .election_ticks = 2, .election_jitter_ticks = 0, .seed = 0 };
+}
+
+/// Drain, let node 1 acknowledge the whole log, drain again.
+fn commitAll(n: *Node) !void {
+    _ = try n.ready();
+    try n.advance();
+    try n.step(.{ .from = 1, .to = 0, .body = .{ .append_resp = .{ .term = n.term, .success = true, .index = n.lastIndex() } } });
+    _ = try n.ready();
+    try n.advance();
+}
+
+/// Node 0 of {0,1,2} (ids up to 5), leader of term 1 with its no-op committed.
+fn confLeader(gpa: Allocator) !Node {
+    var n = try Node.init(gpa, confCfg(), .{});
+    errdefer n.deinit();
+    while (n.role != .candidate) try n.tick();
+    try grantVote(&n, 1);
+    try testing.expectEqual(Role.leader, n.role);
+    try commitAll(&n);
+    return n;
+}
+
+test "init: the exact edges of a config and of a restore" {
+    const gpa = testing.allocator;
+    const base: Config = .{ .id = 0, .cluster_size = 3, .seed = 0 };
+    var c = base;
+    c.cluster_size = 0;
+    c.max_servers = 3;
+    try testing.expectError(error.InvalidConfig, Node.init(gpa, c, .{}));
+    c = base;
+    c.heartbeat_ticks = 0;
+    try testing.expectError(error.InvalidConfig, Node.init(gpa, c, .{}));
+    c = base;
+    c.max_append_entries = 0;
+    try testing.expectError(error.InvalidConfig, Node.init(gpa, c, .{}));
+    c = base;
+    c.max_servers = max_servers_limit + 1;
+    try testing.expectError(error.InvalidConfig, Node.init(gpa, c, .{}));
+    c.max_servers = max_servers_limit;
+    var ok = try Node.init(gpa, c, .{});
+    ok.deinit();
+    c = base;
+    c.election_ticks = 10;
+    c.election_jitter_ticks = std.math.maxInt(u32) - 10; // the largest jitter that cannot overflow
+    ok = try Node.init(gpa, c, .{});
+    ok.deinit();
+
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 1, 2 } });
+    try testing.expectError(error.InvalidRestore, Node.init(gpa, base, .{ .hard_state = .{ .term = std.math.maxInt(u64) } }));
+    try testing.expectError(error.InvalidRestore, Node.init(gpa, base, .{ .hard_state = .{ .term = 1, .voted_for = 3 } }));
+    const no_index: Snapshot = .{ .index = 0, .term = 1, .conf = cb, .data = "" };
+    try testing.expectError(error.InvalidRestore, Node.init(gpa, base, .{ .hard_state = .{ .term = 1 }, .snapshot = no_index }));
+    const no_term: Snapshot = .{ .index = 5, .term = 0, .conf = cb, .data = "" };
+    try testing.expectError(error.InvalidRestore, Node.init(gpa, base, .{ .hard_state = .{ .term = 1 }, .snapshot = no_term }));
+    const bad_conf = [_]Entry{.{ .index = 1, .term = 1, .kind = .config, .data = "bad" }};
+    try testing.expectError(error.InvalidRestore, Node.init(gpa, base, .{ .hard_state = .{ .term = 1 }, .entries = &bad_conf }));
+    const falling = [_]Entry{ .{ .index = 1, .term = 2 }, .{ .index = 2, .term = 1 } };
+    try testing.expectError(error.InvalidRestore, Node.init(gpa, base, .{ .hard_state = .{ .term = 2 }, .entries = &falling }));
+}
+
+test "isVoter and isMember are false past the last id" {
+    var n = try Node.init(testing.allocator, .{ .id = 0, .cluster_size = 3, .seed = 0 }, .{});
+    defer n.deinit();
+    try testing.expect(n.isVoter(2) and n.isMember(2));
+    try testing.expect(!n.isVoter(3) and !n.isMember(3));
+}
+
+test "the election timeout is redrawn within [election_ticks, election_ticks + jitter)" {
+    var n = try Node.init(testing.allocator, .{ .id = 0, .cluster_size = 3, .election_ticks = 10, .election_jitter_ticks = 10, .seed = 7 }, .{});
+    defer n.deinit();
+    var lo: u32 = std.math.maxInt(u32);
+    var hi: u32 = 0;
+    for (0..64) |_| {
+        n.resetElectionTimer();
+        lo = @min(lo, n.election_timeout);
+        hi = @max(hi, n.election_timeout);
+    }
+    try testing.expect(lo >= 10 and hi < 20);
+    try testing.expect(hi > lo);
+}
+
+fn jointNode(gpa: Allocator) !Node {
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 3, 4 }, .voters_outgoing = &.{ 0, 1, 2 } });
+    const ents = [_]Entry{.{ .index = 1, .term = 1, .kind = .config, .data = cb }};
+    var cfg = confCfg();
+    cfg.max_servers = 5;
+    var n = try Node.init(gpa, cfg, .{ .hard_state = .{ .term = 1 }, .entries = &ents });
+    errdefer n.deinit();
+    while (n.role != .candidate) try n.tick();
+    return n;
+}
+
+test "joint consensus election: a majority of C_new alone or of C_old alone never wins; both do" {
+    const gpa = testing.allocator;
+    // C_new = {0,3,4}, C_old = {0,1,2}.
+    var a = try jointNode(gpa);
+    defer a.deinit();
+    try grantVote(&a, 3);
+    try grantVote(&a, 4); // all of C_new, one of C_old
+    try testing.expectEqual(Role.candidate, a.role);
+    try grantVote(&a, 1); // now two of C_old as well
+    try testing.expectEqual(Role.leader, a.role);
+
+    var b = try jointNode(gpa);
+    defer b.deinit();
+    try grantVote(&b, 1);
+    try grantVote(&b, 2); // all of C_old, none of C_new but ourselves: ids outside C_new do not count for it
+    try testing.expectEqual(Role.candidate, b.role);
+    try grantVote(&b, 3);
+    try testing.expectEqual(Role.leader, b.role);
+}
+
+test "membership: refusals a leader owes (transfer under way, ids past the end, a voter demoted in joint consensus)" {
+    const gpa = testing.allocator;
+    var n = try confLeader(gpa);
+    defer n.deinit();
+    try n.transferLeadership(1);
+    try testing.expectError(error.ProposalDropped, n.proposeConfChange(&.{.{ .add_voter = 3 }}));
+    try n.transferLeadership(0); // cancels it
+    try testing.expectError(error.InvalidConfChange, n.proposeConfChange(&.{.{ .add_learner = 6 }}));
+    try testing.expectError(error.InvalidConfChange, n.proposeConfChange(&.{.{ .remove = 6 }}));
+    // Demoting 1 while adding 3 is two voter changes (joint), and a demotion cannot ride in one.
+    try testing.expectError(error.InvalidConfChange, n.proposeConfChange(&.{ .{ .add_learner = 1 }, .{ .add_voter = 3 } }));
+    try testing.expect(!n.joint);
+}
+
+test "membership: removing a learner takes it out of the learners; a new peer starts with fresh progress, known ones keep theirs" {
+    const gpa = testing.allocator;
+    var n = try confLeader(gpa);
+    defer n.deinit();
+    _ = try n.proposeConfChange(&.{.{ .add_learner = 3 }});
+    try commitAll(&n);
+    try testing.expectEqual(@as(usize, 1), n.membership().learners.len);
+    // Poke every kind of per-peer state, then add voter 4 (new); 3 (learner), 1 (voter), 5 (not a member) must keep theirs.
+    n.match[3] = 1;
+    n.next[3] = 2;
+    n.match[5] = 1;
+    n.next[5] = 2;
+    const m1 = n.match[1];
+    n.match[4] = 1;
+    n.next[4] = 2;
+    n.infl_count[4] = 2;
+    n.infl_bytes[4] = 5;
+    n.snap_pending[4] = 3;
+    n.recent_active[4] = false;
+    n.read_ack[4] = 8;
+    const idx = try n.proposeConfChange(&.{.{ .add_voter = 4 }});
+    try testing.expectEqual(idx, n.next[4]);
+    try testing.expectEqual(@as(LogIndex, 0), n.match[4]);
+    try testing.expectEqual(@as(u32, 0), n.infl_count[4]);
+    try testing.expectEqual(@as(u64, 0), n.infl_bytes[4]);
+    try testing.expectEqual(@as(LogIndex, 0), n.snap_pending[4]);
+    try testing.expect(n.recent_active[4]);
+    try testing.expectEqual(@as(u64, 0), n.read_ack[4]);
+    try testing.expectEqual(m1, n.match[1]);
+    try testing.expectEqual(@as(LogIndex, 1), n.match[3]);
+    try testing.expectEqual(@as(LogIndex, 2), n.next[3]);
+    try testing.expectEqual(@as(LogIndex, 1), n.match[5]);
+    try testing.expectEqual(@as(LogIndex, 2), n.next[5]);
+    try commitAll(&n);
+    try n.step(.{ .from = 2, .to = 0, .body = .{ .append_resp = .{ .term = n.term, .success = true, .index = n.lastIndex() } } });
+    _ = try n.proposeConfChange(&.{.{ .remove = 3 }});
+    try testing.expectEqual(@as(usize, 0), n.membership().learners.len);
+}
+
+test "membership: a change whose entry cannot fit one AppendEntries is refused, one that just fits is taken" {
+    const gpa = testing.allocator;
+    var cfg = confCfg();
+    cfg.cluster_size = 1;
+    cfg.max_servers = 4;
+    cfg.max_append_bytes = Message.entry_header_len + 20;
+    var n = try Node.init(gpa, cfg, .{});
+    defer n.deinit();
+    while (n.role != .leader) try n.tick();
+    _ = try n.ready();
+    try n.advance();
+    // {0,1,2} + C_old {0} = 12 + 4 * 4 = 28 bytes > 20; {0,1} = 12 + 8 = 20.
+    try testing.expectError(error.EntryTooLarge, n.proposeConfChange(&.{ .{ .add_voter = 1 }, .{ .add_voter = 2 } }));
+    _ = try n.proposeConfChange(&.{.{ .add_voter = 1 }});
+}
+
+test "transferLeadership: a follower tells an unknown target from its own non-leadership" {
+    var n = try Node.init(testing.allocator, .{ .id = 0, .cluster_size = 3, .seed = 0 }, .{});
+    defer n.deinit();
+    try testing.expectError(error.InvalidTarget, n.transferLeadership(3));
+    try testing.expectError(error.NotLeader, n.transferLeadership(1));
+}
+
+test "step: a frame for someone else or from one past the last id is dropped and counted" {
+    var n = try Node.init(testing.allocator, .{ .id = 0, .cluster_size = 3, .seed = 0 }, .{});
+    defer n.deinit();
+    const vr: message.Body = .{ .vote_req = .{ .term = 9, .last_log_index = 0, .last_log_term = 0 } };
+    try n.step(.{ .from = 1, .to = 2, .body = vr });
+    try n.step(.{ .from = 3, .to = 0, .body = vr });
+    try testing.expectEqual(@as(u64, 2), n.malformed_dropped);
+    try testing.expectEqual(@as(Term, 0), n.term);
+    // A snapshot whose membership names an id this node cannot hold is dropped before it is adopted.
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 1, 5 } });
+    try n.step(.{ .from = 1, .to = 0, .body = .{ .snapshot = .{ .term = 2, .index = 4, .snap_term = 2, .conf = cb, .data = "" } } });
+    try testing.expectEqual(@as(u64, 3), n.malformed_dropped);
+    try testing.expectEqual(@as(Term, 0), n.term);
+    try testing.expectEqual(@as(LogIndex, 0), n.log.snap_index);
+}
+
+test "hasReady: a step-down that moves only the term still has a Ready to persist" {
+    var n = try testLeader(testing.allocator, 0);
+    defer n.deinit();
+    try n.step(.{ .from = 1, .to = 0, .body = .{ .append_resp = .{ .term = 2, .success = false, .index = 0 } } });
+    try testing.expectEqual(Role.follower, n.role);
+    try testing.expect(n.hasReady());
+    const rd = try n.ready();
+    try testing.expectEqual(@as(Term, 2), rd.hard_state.?.term);
+    try n.advance();
+}
+
+test "learners are asked for neither pre-votes nor read probes" {
+    const gpa = testing.allocator;
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 1, 2 }, .learners = &.{3} });
+    const ents = [_]Entry{.{ .index = 1, .term = 1, .kind = .config, .data = cb }};
+    var cfg = confCfg();
+    cfg.max_servers = 4;
+    cfg.pre_vote = true;
+    var pv = try Node.init(gpa, cfg, .{ .hard_state = .{ .term = 1 }, .entries = &ents });
+    defer pv.deinit();
+    while (pv.role != .pre_candidate) try pv.tick();
+    var to_learner: usize = 0;
+    var to_voters: usize = 0;
+    for (pv.msgs.items) |m| {
+        if (m.body != .pre_vote_req) continue;
+        if (m.to == 3) to_learner += 1 else to_voters += 1;
+    }
+    try testing.expectEqual(@as(usize, 0), to_learner);
+    try testing.expectEqual(@as(usize, 2), to_voters);
+
+    cfg.pre_vote = false;
+    var n = try Node.init(gpa, cfg, .{ .hard_state = .{ .term = 1 }, .entries = &ents });
+    defer n.deinit();
+    while (n.role != .candidate) try n.tick();
+    try grantVote(&n, 1);
+    try commitAll(&n);
+    try n.readIndex(7);
+    var probes: usize = 0;
+    for (n.msgs.items) |m| {
+        if (m.body != .read_req) continue;
+        try testing.expect(m.to != 3);
+        probes += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), probes);
+}
+
+test "CheckQuorum lease: a request at OUR term inside the lease is still answered; a same-term pre-vote with no leader and no vote is granted" {
+    const gpa = testing.allocator;
+    var cfg = pvCfg(1);
+    cfg.check_quorum = true;
+    var n = try Node.init(gpa, cfg, .{});
+    defer n.deinit();
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 1, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 0, .entries = &.{} } } });
+    var from = n.msgs.items.len;
+    try n.step(.{ .from = 2, .to = 1, .body = .{ .pre_vote_req = .{ .term = 1, .last_log_index = 0, .last_log_term = 0 } } });
+    try testing.expect(!(try lastPreVoteResp(&n, from)).granted);
+    from = n.msgs.items.len;
+    try n.step(.{ .from = 2, .to = 1, .body = .{ .vote_req = .{ .term = 1, .last_log_index = 0, .last_log_term = 0 } } });
+    try testing.expectEqual(@as(usize, 1), countTag(&n, from, .vote_resp));
+
+    var f = try Node.init(gpa, pvCfg(1), .{ .hard_state = .{ .term = 1 } });
+    defer f.deinit();
+    from = f.msgs.items.len;
+    try f.step(.{ .from = 0, .to = 1, .body = .{ .pre_vote_req = .{ .term = 1, .last_log_index = 0, .last_log_term = 0 } } });
+    try testing.expect((try lastPreVoteResp(&f, from)).granted);
+}
+
+test "timeout_now: a learner never campaigns" {
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 1, 2 }, .learners = &.{3} });
+    const ents = [_]Entry{.{ .index = 1, .term = 1, .kind = .config, .data = cb }};
+    var cfg = confCfg();
+    cfg.id = 3;
+    cfg.max_servers = 4;
+    var n = try Node.init(testing.allocator, cfg, .{ .hard_state = .{ .term = 1 }, .entries = &ents });
+    defer n.deinit();
+    try n.step(.{ .from = 0, .to = 3, .body = .{ .timeout_now = .{ .term = 1 } } });
+    try testing.expectEqual(Role.follower, n.role);
+    try testing.expectEqual(@as(Term, 1), n.term);
+}
+
+test "becomeLeader: nothing of an earlier candidacy or leadership survives, and the leader's own durable log counts at once" {
+    const gpa = testing.allocator;
+    const ents = [_]Entry{ .{ .index = 1, .term = 1 }, .{ .index = 2, .term = 1 } };
+    var n = try Node.init(gpa, confCfg(), .{ .hard_state = .{ .term = 1 }, .entries = &ents });
+    defer n.deinit();
+    while (n.role != .candidate) try n.tick();
+    n.snap_pending[1] = 9;
+    n.read_ack[1] = 9;
+    n.read_seq = 9;
+    try n.reads.append(gpa, .{ .ctx = 1, .index = 0, .seq = 0 });
+    try grantVote(&n, 1);
+    try testing.expectEqual(Role.leader, n.role);
+    try testing.expectEqual(@as(LogIndex, 0), n.snap_pending[1]);
+    try testing.expectEqual(@as(u64, 0), n.read_ack[1]);
+    try testing.expectEqual(@as(u64, 0), n.read_seq);
+    try testing.expectEqual(@as(usize, 0), n.reads.items.len);
+    try testing.expectEqual(@as(LogIndex, 2), n.match[0]);
+}
+
+test "a follower: a same-term leader keeps its vote, a higher term forgets the leader, a same-term vote is persisted, a stale request gets our term" {
+    const gpa = testing.allocator;
+    var n = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .seed = 1 }, .{});
+    defer n.deinit();
+    const hb: message.AppendReq = .{ .term = 5, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 0, .entries = &.{} };
+    try n.step(.{ .from = 2, .to = 1, .body = .{ .vote_req = .{ .term = 5, .last_log_index = 0, .last_log_term = 0 } } });
+    try testing.expectEqual(@as(NodeId, 2), n.voted_for);
+    try n.step(.{ .from = 2, .to = 1, .body = .{ .append_req = hb } });
+    try testing.expectEqual(@as(NodeId, 2), n.voted_for); // the leader of OUR term is not a new ballot
+    var from = n.msgs.items.len;
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .vote_req = .{ .term = 5, .last_log_index = 0, .last_log_term = 0 } } });
+    try testing.expect(!n.msgs.items[from].body.vote_resp.granted);
+    try testing.expectEqual(@as(NodeId, 2), n.leader);
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .vote_req = .{ .term = 6, .last_log_index = 0, .last_log_term = 0 } } });
+    try testing.expectEqual(no_vote, n.leader);
+    // A same-term grant changes votedFor, so it must reach the caller's disk.
+    var m = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .seed = 1 }, .{});
+    defer m.deinit();
+    try m.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 1, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 0, .entries = &.{} } } });
+    _ = try m.ready();
+    try m.advance();
+    try m.step(.{ .from = 2, .to = 1, .body = .{ .vote_req = .{ .term = 1, .last_log_index = 0, .last_log_term = 0 } } });
+    const rd = try m.ready();
+    try testing.expectEqual(@as(NodeId, 2), rd.hard_state.?.voted_for);
+    try m.advance();
+    // A stale request is answered with our term.
+    var s = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .seed = 1 }, .{ .hard_state = .{ .term = 3 } });
+    defer s.deinit();
+    from = s.msgs.items.len;
+    try s.step(.{ .from = 2, .to = 1, .body = .{ .vote_req = .{ .term = 1, .last_log_index = 0, .last_log_term = 0 } } });
+    const r = s.msgs.items[from].body.vote_resp;
+    try testing.expect(!r.granted);
+    try testing.expectEqual(@as(Term, 3), r.term);
+}
+
+test "truncation: a cut at the persisted end deletes nothing on disk; several cuts report the lowest" {
+    const gpa = testing.allocator;
+    var n = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .seed = 1 }, .{});
+    defer n.deinit();
+    const e1 = [_]Entry{ .{ .index = 1, .term = 1 }, .{ .index = 2, .term = 1 }, .{ .index = 3, .term = 1 } };
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 1, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 0, .entries = &e1 } } });
+    _ = try n.ready();
+    try n.advance(); // 1..3 persisted
+    // 4 arrives (not persisted yet), then a newer leader overwrites it: the cut is AT the persisted end.
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 1, .prev_log_index = 3, .prev_log_term = 1, .leader_commit = 0, .entries = &.{.{ .index = 4, .term = 1 }} } } });
+    try n.step(.{ .from = 2, .to = 1, .body = .{ .append_req = .{ .term = 2, .prev_log_index = 3, .prev_log_term = 1, .leader_commit = 0, .entries = &.{.{ .index = 4, .term = 2 }} } } });
+    var rd = try n.ready();
+    try testing.expectEqual(@as(?LogIndex, null), rd.truncate_after);
+    try n.advance(); // 1..4 persisted
+    // Two cuts before the next Ready: to 1, then to 0.
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 3, .prev_log_index = 1, .prev_log_term = 1, .leader_commit = 0, .entries = &.{.{ .index = 2, .term = 3 }} } } });
+    try n.step(.{ .from = 2, .to = 1, .body = .{ .append_req = .{ .term = 4, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 0, .entries = &.{.{ .index = 1, .term = 4 }} } } });
+    rd = try n.ready();
+    try testing.expectEqual(@as(?LogIndex, 0), rd.truncate_after);
+    try n.advance();
+}
+
+test "heartbeats come every heartbeat_ticks, counted from the last broadcast" {
+    const gpa = testing.allocator;
+    var cfg = confCfg();
+    cfg.election_ticks = 10;
+    cfg.heartbeat_ticks = 3;
+    var n = try Node.init(gpa, cfg, .{});
+    defer n.deinit();
+    while (n.role != .candidate) try n.tick();
+    try grantVote(&n, 1);
+    _ = try n.ready();
+    try n.advance();
+    try n.tick();
+    try n.tick();
+    try testing.expectEqual(@as(usize, 0), countTag(&n, 0, .append_req));
+    try n.tick();
+    try testing.expect(countTag(&n, 0, .append_req) > 0);
+    _ = try n.ready();
+    try n.advance();
+    try n.tick();
+    try testing.expectEqual(@as(usize, 0), countTag(&n, 0, .append_req));
+}
+
+test "readIndex: an echo from an older term settles nothing; an echo is activity for CheckQuorum; a late lower echo never lowers a peer's ack" {
+    const gpa = testing.allocator;
+    var n = try testLeader(gpa, 0);
+    defer n.deinit();
+    try ackAll(&n, 1);
+    try n.readIndex(5);
+    try n.step(.{ .from = 1, .to = 0, .body = .{ .read_resp = .{ .term = 0, .seq = 1 } } });
+    try testing.expectEqual(@as(usize, 0), n.read_out.items.len);
+
+    var cfg = confCfg();
+    cfg.election_ticks = 4;
+    cfg.check_quorum = true;
+    var q = try Node.init(gpa, cfg, .{});
+    defer q.deinit();
+    while (q.role != .candidate) try q.tick();
+    try grantVote(&q, 1);
+    try commitAll(&q);
+    try q.readIndex(1);
+    for (0..4) |_| try q.tick(); // the ack of the no-op carries this period
+    try testing.expectEqual(Role.leader, q.role);
+    try q.step(.{ .from = 1, .to = 0, .body = .{ .read_resp = .{ .term = q.term, .seq = 1 } } });
+    for (0..4) |_| try q.tick(); // only the read echo is heard from in this one
+    try testing.expectEqual(Role.leader, q.role);
+
+    // Five servers: a quorum is three. Acks: 1 echoes 2, then late 1; 2 echoes 2.
+    var f = confCfg();
+    f.cluster_size = 5;
+    var l = try Node.init(gpa, f, .{});
+    defer l.deinit();
+    while (l.role != .candidate) try l.tick();
+    try grantVote(&l, 1);
+    try grantVote(&l, 2);
+    try testing.expectEqual(Role.leader, l.role);
+    _ = try l.ready();
+    try l.advance();
+    try ackAll(&l, 1);
+    try ackAll(&l, 2);
+    _ = try l.ready();
+    try l.advance();
+    try l.readIndex(1);
+    try l.readIndex(2);
+    try l.step(.{ .from = 1, .to = 0, .body = .{ .read_resp = .{ .term = l.term, .seq = 2 } } });
+    try l.step(.{ .from = 1, .to = 0, .body = .{ .read_resp = .{ .term = l.term, .seq = 1 } } });
+    try l.step(.{ .from = 2, .to = 0, .body = .{ .read_resp = .{ .term = l.term, .seq = 2 } } });
+    try testing.expectEqual(@as(usize, 2), l.read_out.items.len);
+}
+
+test "a message queued for a peer keeps its entry bytes when a later step truncates the leader's log" {
+    var n = try testLeader(testing.allocator, 0);
+    defer n.deinit();
+    _ = try n.propose("data1");
+    try n.tick(); // heartbeat: AppendEntries with the no-op and "data1"
+    try n.step(.{ .from = 2, .to = 0, .body = .{ .append_req = .{ .term = 2, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 0, .entries = &.{.{ .index = 1, .term = 2, .kind = .noop }} } } });
+    var seen = false;
+    for (n.msgs.items) |m| {
+        if (m.body != .append_req or m.to != 1) continue;
+        for (m.body.append_req.entries) |e| if (e.index == 2) {
+            seen = true;
+            try testing.expectEqualStrings("data1", e.data);
+        };
+    }
+    try testing.expect(seen);
+}
+
+test "sendSnapshot: starts a fresh pending period and an empty window" {
+    var n = try testLeader(testing.allocator, 0);
+    defer n.deinit();
+    n.infl_bytes[1] = 100;
+    n.infl_count[1] = 2;
+    n.snap_age[1] = 7;
+    try n.sendSnapshot(1);
+    try testing.expectEqual(@as(u64, 0), n.infl_bytes[1]);
+    try testing.expectEqual(@as(u32, 0), n.infl_count[1]);
+    try testing.expectEqual(@as(u32, 0), n.snap_age[1]);
+}
+
+test "InstallSnapshot receiver: a snapshot below or at the commit index neither lowers it nor replaces held entries" {
+    const gpa = testing.allocator;
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 1, 2 } });
+    var n = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .election_ticks = 10, .election_jitter_ticks = 0, .seed = 1 }, .{});
+    defer n.deinit();
+    const es = [_]Entry{ .{ .index = 1, .term = 2 }, .{ .index = 2, .term = 2 }, .{ .index = 3, .term = 2 } };
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 2, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 3, .entries = &es } } });
+    try testing.expectEqual(@as(LogIndex, 3), n.commit);
+    _ = try n.ready();
+    try n.advance();
+    var from = n.msgs.items.len;
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .snapshot = .{ .term = 2, .index = 2, .snap_term = 2, .conf = cb, .data = "" } } });
+    try testing.expectEqual(@as(LogIndex, 3), n.commit);
+    var r = n.msgs.items[from].body.append_resp;
+    try testing.expect(r.success);
+    try testing.expectEqual(@as(LogIndex, 3), r.index);
+    // At the commit index, with a term the committed entry does not have: ignored, never installed.
+    from = n.msgs.items.len;
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .snapshot = .{ .term = 2, .index = 3, .snap_term = 1, .conf = cb, .data = "" } } });
+    try testing.expectEqual(@as(LogIndex, 3), n.lastIndex());
+    try testing.expectEqual(@as(LogIndex, 0), n.log.snap_index);
+    r = n.msgs.items[from].body.append_resp;
+    try testing.expectEqual(@as(LogIndex, 3), r.index);
+}
+
+test "InstallSnapshot receiver: the sender becomes the leader, and the snapshot replaces a pending truncation" {
+    const gpa = testing.allocator;
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 1, 2 } });
+    var n = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .election_ticks = 10, .election_jitter_ticks = 0, .seed = 1 }, .{});
+    defer n.deinit();
+    const es = [_]Entry{ .{ .index = 1, .term = 1 }, .{ .index = 2, .term = 1 }, .{ .index = 3, .term = 1 } };
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 1, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 0, .entries = &es } } });
+    _ = try n.ready();
+    try n.advance();
+    try n.step(.{ .from = 2, .to = 1, .body = .{ .append_req = .{ .term = 2, .prev_log_index = 1, .prev_log_term = 1, .leader_commit = 0, .entries = &.{.{ .index = 2, .term = 2 }} } } });
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .snapshot = .{ .term = 3, .index = 9, .snap_term = 3, .conf = cb, .data = "img" } } });
+    try testing.expectEqual(@as(NodeId, 0), n.leader);
+    const rd = try n.ready();
+    try testing.expect(rd.snapshot != null);
+    try testing.expectEqual(@as(?LogIndex, null), rd.truncate_after);
+    try n.advance();
+}
+
+test "AppendEntries starting at or inside a snapshot is checked against the snapshot's own term" {
+    const gpa = testing.allocator;
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 1, 2 } });
+    const sn: Snapshot = .{ .index = 3, .term = 2, .conf = cb, .data = "img" };
+    var n = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .election_ticks = 10, .election_jitter_ticks = 0, .seed = 1 }, .{ .hard_state = .{ .term = 2 }, .snapshot = sn });
+    defer n.deinit();
+    // prev == the snapshot's last index but with another term: a mismatch, refused.
+    var from = n.msgs.items.len;
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 2, .prev_log_index = 3, .prev_log_term = 1, .leader_commit = 0, .entries = &.{} } } });
+    try testing.expect(!n.msgs.items[from].body.append_resp.success);
+    // prev below it, with the term the leader had THERE: the covered entries are skipped and the rest checked against the snapshot.
+    from = n.msgs.items.len;
+    const es = [_]Entry{ .{ .index = 2, .term = 2 }, .{ .index = 3, .term = 2 }, .{ .index = 4, .term = 2 } };
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 2, .prev_log_index = 1, .prev_log_term = 1, .leader_commit = 0, .entries = &es } } });
+    const r = n.msgs.items[from].body.append_resp;
+    try testing.expect(r.success);
+    try testing.expectEqual(@as(LogIndex, 4), r.index);
+}
+
+test "a stale AppendEntries is refused with our term; a follower ignores an AppendEntries response" {
+    const gpa = testing.allocator;
+    var n = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .seed = 1 }, .{ .hard_state = .{ .term = 3 } });
+    defer n.deinit();
+    try n.step(.{ .from = 0, .to = 1, .body = .{ .append_req = .{ .term = 1, .prev_log_index = 0, .prev_log_term = 0, .leader_commit = 0, .entries = &.{} } } });
+    const r = n.msgs.items[0].body.append_resp;
+    try testing.expect(!r.success);
+    try testing.expectEqual(@as(Term, 3), r.term);
+
+    const ents = [_]Entry{ .{ .index = 1, .term = 1 }, .{ .index = 2, .term = 1 } };
+    var f = try Node.init(gpa, .{ .id = 1, .cluster_size = 3, .seed = 1 }, .{ .hard_state = .{ .term = 1 }, .entries = &ents });
+    defer f.deinit();
+    f.match[0] = 2;
+    f.match[1] = 2;
+    try f.step(.{ .from = 2, .to = 1, .body = .{ .append_resp = .{ .term = 1, .success = true, .index = 2 } } });
+    try testing.expectEqual(@as(LogIndex, 0), f.commit);
+    try testing.expectEqual(@as(LogIndex, 0), f.match[2]);
+}
+
+test "an ack never lowers nextIndex below what is in flight; a hint resumes after the leader's own last entry of that term" {
+    const gpa = testing.allocator;
+    var n = try testLeader(gpa, 0);
+    defer n.deinit();
+    n.next[1] = 10;
+    try n.step(.{ .from = 1, .to = 0, .body = .{ .append_resp = .{ .term = 1, .success = true, .index = 1 } } });
+    try testing.expectEqual(@as(LogIndex, 1), n.match[1]);
+    try testing.expectEqual(@as(LogIndex, 10), n.next[1]);
+
+    const ents = [_]Entry{ .{ .index = 1, .term = 1 }, .{ .index = 2, .term = 1 }, .{ .index = 3, .term = 2 } };
+    var l = try Node.init(gpa, .{ .id = 0, .cluster_size = 3, .election_ticks = 2, .election_jitter_ticks = 0, .seed = 0 }, .{ .hard_state = .{ .term = 3 }, .entries = &ents });
+    defer l.deinit();
+    l.role = .leader;
+    l.leader = 0;
+    l.next[1] = 4;
+    try l.step(.{ .from = 1, .to = 0, .body = .{ .append_resp = .{ .term = 3, .success = false, .index = 0, .conflict_term = 1, .conflict_index = 1 } } });
+    try testing.expectEqual(@as(LogIndex, 3), l.next[1]); // after our entry 2, the last of term 1
+}
+
+test "firstIndexOfTerm and lastIndexOfTerm find the edges of a term" {
+    const gpa = testing.allocator;
+    const ents = [_]Entry{
+        .{ .index = 1, .term = 1 }, .{ .index = 2, .term = 1 }, .{ .index = 3, .term = 2 }, .{ .index = 4, .term = 2 },
+        .{ .index = 5, .term = 2 }, .{ .index = 6, .term = 4 }, .{ .index = 7, .term = 4 },
+    };
+    var n = try Node.init(gpa, .{ .id = 0, .cluster_size = 3, .seed = 0 }, .{ .hard_state = .{ .term = 4 }, .entries = &ents });
+    defer n.deinit();
+    try testing.expectEqual(@as(?LogIndex, 2), n.lastIndexOfTerm(1));
+    try testing.expectEqual(@as(?LogIndex, 5), n.lastIndexOfTerm(2));
+    try testing.expectEqual(@as(?LogIndex, null), n.lastIndexOfTerm(3));
+    try testing.expectEqual(@as(?LogIndex, 7), n.lastIndexOfTerm(4));
+    try testing.expectEqual(@as(?LogIndex, null), n.lastIndexOfTerm(5));
+    try testing.expectEqual(@as(?LogIndex, null), n.lastIndexOfTerm(0));
+    try testing.expectEqual(@as(LogIndex, 6), n.firstIndexOfTerm(7, 4));
+    try testing.expectEqual(@as(LogIndex, 3), n.firstIndexOfTerm(5, 2));
+    try testing.expectEqual(@as(LogIndex, 1), n.firstIndexOfTerm(2, 1));
+    const one = [_]Entry{.{ .index = 1, .term = 1 }};
+    var s = try Node.init(gpa, .{ .id = 0, .cluster_size = 3, .seed = 0 }, .{ .hard_state = .{ .term = 1 }, .entries = &one });
+    defer s.deinit();
+    try testing.expectEqual(@as(?LogIndex, 1), s.lastIndexOfTerm(1));
+}
+
+test "streaming: an ack that leaves exactly one entry unsent sends it at once" {
+    const gpa = testing.allocator;
+    var n = try Node.init(gpa, .{ .id = 0, .cluster_size = 2, .max_append_entries = 1, .election_ticks = 2, .election_jitter_ticks = 0, .seed = 0 }, .{});
+    defer n.deinit();
+    while (n.role != .candidate) try n.tick();
+    try grantVote(&n, 1);
+    _ = try n.propose("a");
+    _ = try n.propose("b");
+    _ = try n.ready();
+    try n.advance();
+    try n.step(.{ .from = 1, .to = 0, .body = .{ .append_resp = .{ .term = n.term, .success = true, .index = 1 } } });
+    const from = n.msgs.items.len;
+    try n.step(.{ .from = 1, .to = 0, .body = .{ .append_resp = .{ .term = n.term, .success = true, .index = 2 } } });
+    var sent: usize = 0;
+    for (n.msgs.items[from..]) |m| {
+        if (m.body != .append_req) continue;
+        try testing.expectEqual(@as(LogIndex, 2), m.body.append_req.prev_log_index);
+        try testing.expectEqual(@as(usize, 1), m.body.append_req.entries.len);
+        sent += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), sent);
+}
+
+test "joint consensus: a leader inherits a committed joint entry but leaves it only once its own no-op commits, keeping the learners" {
+    const gpa = testing.allocator;
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 0, 1 }, .voters_outgoing = &.{ 0, 2 }, .learners = &.{3} });
+    const ents = [_]Entry{.{ .index = 1, .term = 1, .kind = .config, .data = cb }};
+    var cfg = confCfg();
+    cfg.max_servers = 4;
+    var n = try Node.init(gpa, cfg, .{ .hard_state = .{ .term = 1 }, .entries = &ents, .applied = 1 });
+    defer n.deinit();
+    while (n.role != .candidate) try n.tick();
+    try grantVote(&n, 1);
+    try testing.expectEqual(Role.candidate, n.role); // C_old {0,2} has only us
+    try grantVote(&n, 2);
+    try testing.expectEqual(Role.leader, n.role);
+    _ = try n.ready();
+    try n.advance();
+    try testing.expect(n.joint);
+    try testing.expectEqual(@as(LogIndex, 2), n.lastIndex()); // the no-op only: no leave entry yet
+    try n.step(.{ .from = 1, .to = 0, .body = .{ .append_resp = .{ .term = n.term, .success = true, .index = 2 } } });
+    try n.step(.{ .from = 2, .to = 0, .body = .{ .append_resp = .{ .term = n.term, .success = true, .index = 2 } } });
+    try testing.expect(!n.joint);
+    try testing.expectEqual(@as(LogIndex, 3), n.lastIndex());
+    const m = n.membership();
+    try testing.expectEqualSlices(NodeId, &.{ 0, 1 }, m.voters);
+    try testing.expectEqualSlices(NodeId, &.{3}, m.learners);
+}
+
+test "a leader removed from the membership steps down once the change commits, and forgets it led" {
+    const gpa = testing.allocator;
+    var conf: [64]u8 = undefined;
+    const cb = joinConf(&conf, .{ .voters = &.{ 1, 2 } });
+    const ents = [_]Entry{.{ .index = 1, .term = 1, .kind = .config, .data = cb }};
+    var n = try Node.init(gpa, confCfg(), .{ .hard_state = .{ .term = 1 }, .entries = &ents, .applied = 1 });
+    defer n.deinit();
+    n.role = .leader;
+    n.leader = 0;
+    try n.maybeCommit();
+    try testing.expectEqual(Role.follower, n.role);
+    try testing.expectEqual(no_vote, n.leader);
+}
+
+test "fingerprint covers an entry's position, term, kind and bytes" {
+    const base: Entry = .{ .index = 1, .term = 1, .kind = .command, .data = "a" };
+    const f = fingerprint(base);
+    try testing.expectEqual(f, fingerprint(base));
+    var e = base;
+    e.index = 2;
+    try testing.expect(fingerprint(e) != f);
+    e = base;
+    e.term = 2;
+    try testing.expect(fingerprint(e) != f);
+    e = base;
+    e.kind = .noop;
+    try testing.expect(fingerprint(e) != f);
+    e = base;
+    e.data = "b";
+    try testing.expect(fingerprint(e) != f);
+}
