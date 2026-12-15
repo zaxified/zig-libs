@@ -173,3 +173,170 @@ pub fn shrink(gpa: Allocator, f: *Fabric, failing: *const Failing) Allocator.Err
     errdefer out.deinit();
     return .{ .trace = out, .before = before, .after = kept.len };
 }
+
+const scenario = @import("fabric.zig").scenario;
+
+test "run: the schedule is netsim's fuzzer trace for case.seed, and the fabric is given exactly it" {
+    const gpa = std.testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    const case = netsim.Case{ .seed = 7, .scenario = scenario, .protocol = f.protocol(), .until = 400 };
+    const cfg = netsim.FaultConfig{ .max_events = 6, .horizon = 300, .enable_partition = false };
+    var gr = try run(gpa, &f, case, cfg);
+    defer gr.trace.deinit();
+
+    const topo = try netsim.snapshotTopo(gpa, case);
+    defer gpa.free(topo.links);
+    var direct = try netsim.generateFaultTrace(gpa, 7, .{ .node_count = topo.node_count, .links = topo.links }, cfg);
+    defer direct.deinit();
+    try std.testing.expect(direct.events.len > 0);
+    try std.testing.expectEqual(direct.events.len, gr.trace.events.len);
+    for (direct.events, gr.trace.events) |a, b| try std.testing.expect(std.meta.eql(a, b));
+    try std.testing.expectEqual(@intFromPtr(gr.trace.events.ptr), @intFromPtr(f.schedule.ptr));
+    try std.testing.expectEqual(gr.trace.events.len, f.schedule.len);
+}
+
+test "shrink: noise events around the one that causes the loop are all removed" {
+    const gpa = std.testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 300 };
+    // Only link_down 1-0 @105 matters (the positive control of root.zig); the link_up events
+    // restore edges that are up already, so the fabric ignores them.
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    const evs = try arena.allocator().dupe(netsim.FaultEvent, &.{
+        .{ .time = 10, .kind = .{ .link_up = .{ .a = 2, .b = 3 } } },
+        .{ .time = 30, .kind = .{ .link_up = .{ .a = 1, .b = 2 } } },
+        .{ .time = 105, .kind = .{ .link_down = .{ .a = 1, .b = 0 } } },
+        .{ .time = 200, .kind = .{ .link_up = .{ .a = 3, .b = 0 } } },
+        .{ .time = 250, .kind = .{ .link_up = .{ .a = 2, .b = 3 } } },
+    });
+    var failing = Failing{ .case = case, .trace = .{ .arena = arena, .events = evs }, .err = error.ForwardingLoop };
+    defer failing.deinit();
+
+    var res = try shrink(gpa, &f, &failing);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 5), res.before);
+    try std.testing.expectEqual(@as(usize, 1), res.after);
+    try std.testing.expectEqual(@as(usize, 1), res.trace.events.len);
+    try std.testing.expectEqual(@as(netsim.Time, 105), res.trace.events[0].time);
+    try std.testing.expectEqual(netsim.Link{ .a = 1, .b = 0 }, res.trace.events[0].kind.link_down);
+}
+
+test "cloneSubset: keeps the chosen events in order and deep-copies partition cuts" {
+    const gpa = std.testing.allocator;
+    const cut = [_]netsim.NodeId{ 1, 2 };
+    const events = [_]netsim.FaultEvent{
+        .{ .time = 5, .kind = .{ .link_down = .{ .a = 0, .b = 1 } } },
+        .{ .time = 6, .kind = .{ .partition = .{ .id = 3, .cut = &cut } } },
+        .{ .time = 7, .kind = .{ .heal = .{ .id = 3 } } },
+        .{ .time = 8, .kind = .{ .link_up = .{ .a = 0, .b = 1 } } },
+    };
+    var out = try cloneSubset(gpa, &events, &.{ 1, 2, 3 });
+    defer out.deinit();
+    try std.testing.expectEqual(@as(usize, 3), out.events.len);
+    try std.testing.expectEqual(@as(netsim.Time, 6), out.events[0].time);
+    const p = out.events[0].kind.partition;
+    try std.testing.expectEqual(@as(u32, 3), p.id);
+    try std.testing.expectEqualSlices(netsim.NodeId, &cut, p.cut);
+    try std.testing.expect(p.cut.ptr != @as([*]const netsim.NodeId, &cut));
+    try std.testing.expectEqual(@as(u32, 3), out.events[1].kind.heal.id);
+    try std.testing.expectEqual(netsim.Link{ .a = 0, .b = 1 }, out.events[2].kind.link_up);
+}
+
+var scenario_calls: u32 = 0;
+
+/// A scenario that builds the ring the first time and fails from the second call on.
+fn failsOnSecondCall(sim: *netsim.Sim) anyerror!void {
+    scenario_calls += 1;
+    if (scenario_calls >= 2) return error.ScenarioFailed;
+    try scenario(sim);
+}
+
+fn alwaysFails(_: *netsim.Sim) anyerror!void {
+    return error.ScenarioFailed;
+}
+
+test "run: an error after the trace is generated frees the trace" {
+    const gpa = std.testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    const case = netsim.Case{ .seed = 3, .scenario = failsOnSecondCall, .protocol = f.protocol(), .until = 400 };
+    const cfg = netsim.FaultConfig{ .max_events = 6, .horizon = 300, .enable_partition = false };
+    scenario_calls = 0;
+    try std.testing.expectError(error.ScenarioFailed, run(gpa, &f, case, cfg));
+}
+
+fn loopTrace(arena: *std.heap.ArenaAllocator, extra_before: bool) ![]netsim.FaultEvent {
+    // Only link_down 1-0 @105 matters (the positive control of root.zig); the link_up
+    // events restore edges that are up already, so the fabric ignores them.
+    const a = arena.allocator();
+    if (extra_before) return a.dupe(netsim.FaultEvent, &.{
+        .{ .time = 10, .kind = .{ .link_up = .{ .a = 2, .b = 3 } } },
+        .{ .time = 105, .kind = .{ .link_down = .{ .a = 1, .b = 0 } } },
+        .{ .time = 200, .kind = .{ .link_up = .{ .a = 3, .b = 0 } } },
+        .{ .time = 250, .kind = .{ .link_up = .{ .a = 2, .b = 3 } } },
+    });
+    return a.dupe(netsim.FaultEvent, &.{
+        .{ .time = 10, .kind = .{ .link_up = .{ .a = 2, .b = 3 } } },
+        .{ .time = 30, .kind = .{ .link_up = .{ .a = 1, .b = 2 } } },
+        .{ .time = 105, .kind = .{ .link_down = .{ .a = 1, .b = 0 } } },
+        .{ .time = 200, .kind = .{ .link_up = .{ .a = 3, .b = 0 } } },
+        .{ .time = 250, .kind = .{ .link_up = .{ .a = 2, .b = 3 } } },
+    });
+}
+
+test "shrink: the loop event is found whichever chunk it sits in (a pass through two events)" {
+    const gpa = std.testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 300 };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    const evs = try loopTrace(&arena, true);
+    var failing = Failing{ .case = case, .trace = .{ .arena = arena, .events = evs }, .err = error.ForwardingLoop };
+    defer failing.deinit();
+    var res = try shrink(gpa, &f, &failing);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 4), res.before);
+    try std.testing.expectEqual(@as(usize, 1), res.after);
+    try std.testing.expectEqual(@as(netsim.Time, 105), res.trace.events[0].time);
+}
+
+test "ShrinkCtx.keeps: true only for a subset that reproduces the target error" {
+    const gpa = std.testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 300 };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const evs = try loopTrace(&arena, false);
+
+    var ctx = ShrinkCtx{ .gpa = gpa, .f = &f, .case = case, .target = error.ForwardingLoop, .events = evs };
+    try std.testing.expect(try ctx.keeps(&.{ 0, 1, 2, 3, 4 }));
+    try std.testing.expect(try ctx.keeps(&.{2}));
+    try std.testing.expect(!try ctx.keeps(&.{ 0, 1, 3, 4 })); // the loop event is missing: no violation
+    try std.testing.expect(!try ctx.keeps(&.{}));
+    // The same violation, but another error was asked for.
+    ctx.target = error.OutOfMemory;
+    try std.testing.expect(!try ctx.keeps(&.{2}));
+    // A replay that fails outright does not reproduce anything.
+    var broken = ShrinkCtx{ .gpa = gpa, .f = &f, .case = case, .target = error.ForwardingLoop, .events = evs };
+    broken.case.scenario = alwaysFails;
+    try std.testing.expect(!try broken.keeps(&.{2}));
+}
+
+test "shrink and cloneSubset: an allocation failure frees what was taken so far" {
+    const gpa = std.testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 300 };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    const evs = try loopTrace(&arena, false);
+    var failing = Failing{ .case = case, .trace = .{ .arena = arena, .events = evs }, .err = error.ForwardingLoop };
+    defer failing.deinit();
+    // ddmin takes `current`, then the first complement: failing the second allocation.
+    var fa = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, shrink(fa.allocator(), &f, &failing));
+
+    // A partition cut larger than the arena's first chunk needs a second backing
+    // allocation, which fails here after the first one succeeded.
+    var cut: [20000]netsim.NodeId = undefined;
+    for (&cut, 0..) |*c, i| c.* = @intCast(i % 4);
+    const events = [_]netsim.FaultEvent{.{ .time = 1, .kind = .{ .partition = .{ .id = 1, .cut = &cut } } }};
+    var fb = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 1 });
+    try std.testing.expectError(error.OutOfMemory, cloneSubset(fb.allocator(), &events, &.{0}));
+}

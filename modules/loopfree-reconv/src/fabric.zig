@@ -499,6 +499,7 @@ test "deliverAt: a reused frame slot starts clean; a short payload and an unmint
     f.up[0] = false;
     f.next_hop[1] = 3;
     f.slot_visited[0] = 1;
+    f.slot_last[0] = 3;
     f.next_pending_id = 4;
     f.applied_pending_id = 4;
     f.last_apply_time = 9;
@@ -509,6 +510,7 @@ test "deliverAt: a reused frame slot starts clean; a short payload and an unmint
     try testing.expect(f.up[0]);
     try testing.expectEqual(@as(?NodeId, null), f.next_hop[1]);
     try testing.expectEqual(@as(u8, 0), f.slot_visited[0]);
+    try testing.expectEqual(@as(u8, 0), f.slot_last[0]);
     try testing.expectEqual(std.math.maxInt(u32), f.slot_owner[0]);
     try testing.expectEqual(@as(u32, 0), f.next_frame_id);
     try testing.expectEqual(@as(u32, 0), f.retired_frame_id);
@@ -522,4 +524,206 @@ test "deliverAt: a reused frame slot starts clean; a short payload and an unmint
 
 test {
     std.testing.refAllDecls(@This());
+}
+
+test "applyTopologyChange: only a real ring-edge transition schedules updates, serialized behind the previous window" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    try f.applyInitialFib();
+    var log = netsim.Log{};
+    defer log.deinit(gpa);
+    var sim = netsim.Sim.init(gpa, 0, f.protocol(), &log, 1000, 1000);
+    defer sim.deinit();
+    try scenario(&sim);
+
+    // Not a topology event, not a ring edge (0-2), and "up" for an edge that is up: no-ops.
+    try f.applyTopologyChange(&sim, .{ .time = 0, .kind = .{ .crash_node = .{ .node = 1 } } });
+    try f.applyTopologyChange(&sim, .{ .time = 0, .kind = .{ .link_down = .{ .a = 0, .b = 2 } } });
+    try f.applyTopologyChange(&sim, .{ .time = 0, .kind = .{ .link_up = .{ .a = 0, .b = 1 } } });
+    try testing.expectEqual(@as(u64, 0), f.next_pending_id);
+    try testing.expect(std.mem.allEqual(bool, &f.up, true));
+
+    // Severing 1-0 (named backwards): dist 1:1, 2:2, 3:3 -> 12, 11, 10, all class B, descending
+    // old distance 3, 2, 1; next hops 3 -> 0, 2 -> 3, 1 -> 2. The window starts at
+    // max(now, last_apply_time + step_gap) = max(0, 0 + 50) = 50: updates at 50, 100, 150.
+    try f.applyTopologyChange(&sim, .{ .time = 0, .kind = .{ .link_down = .{ .a = 1, .b = 0 } } });
+    try testing.expect(!f.up[0]);
+    try testing.expectEqual(@as(u64, 3), f.next_pending_id);
+    try testing.expectEqual(@as(NodeId, 3), f.pending[0].node);
+    try testing.expectEqual(@as(?NodeId, 0), f.pending[0].next_hop);
+    try testing.expectEqual(@as(NodeId, 2), f.pending[1].node);
+    try testing.expectEqual(@as(?NodeId, 3), f.pending[1].next_hop);
+    try testing.expectEqual(@as(NodeId, 1), f.pending[2].node);
+    try testing.expectEqual(@as(?NodeId, 2), f.pending[2].next_hop);
+    try testing.expectEqual(@as(netsim.Time, 150), f.last_apply_time);
+
+    // Restoring 0-1 while the first window is still pending (now is still 0): the
+    // new window starts at last_apply_time + step_gap = 200, i.e. 200, 250, 300.
+    // Distances fall back to 1, 2, 3 (class A, ascending new distance 1, 2, 3).
+    try f.applyTopologyChange(&sim, .{ .time = 0, .kind = .{ .link_up = .{ .a = 0, .b = 1 } } });
+    try testing.expect(f.up[0]);
+    try testing.expectEqual(@as(u64, 6), f.next_pending_id);
+    try testing.expectEqual(@as(NodeId, 1), f.pending[3].node);
+    try testing.expectEqual(@as(?NodeId, 0), f.pending[3].next_hop);
+    try testing.expectEqual(@as(NodeId, 2), f.pending[4].node);
+    try testing.expectEqual(@as(?NodeId, 1), f.pending[4].next_hop);
+    try testing.expectEqual(@as(NodeId, 3), f.pending[5].node);
+    try testing.expectEqual(@as(?NodeId, 2), f.pending[5].next_hop);
+    try testing.expectEqual(@as(netsim.Time, 300), f.last_apply_time);
+}
+
+test "pending updates form a ring of MAX_PENDING slots, in the scheduler and in the timer" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    try f.applyInitialFib();
+    var log = netsim.Log{};
+    defer log.deinit(gpa);
+    var sim = netsim.Sim.init(gpa, 0, f.protocol(), &log, 1000, 1000);
+    defer sim.deinit();
+    try scenario(&sim);
+
+    // Three updates claim the ids 255, 256, 257: slots 255, 0, 1.
+    const cap: u64 = MAX_PENDING;
+    f.next_pending_id = cap - 1;
+    f.applied_pending_id = cap - 1;
+    try f.applyTopologyChange(&sim, .{ .time = 0, .kind = .{ .link_down = .{ .a = 0, .b = 1 } } });
+    try testing.expectEqual(cap + 2, f.next_pending_id);
+    try testing.expectEqual(@as(NodeId, 3), f.pending[MAX_PENDING - 1].node);
+    try testing.expectEqual(@as(NodeId, 2), f.pending[0].node);
+    try testing.expectEqual(@as(NodeId, 1), f.pending[1].node);
+
+    // The timer of id 257 applies slot 1 (node 1 -> 2); the id FIB_APPLY_BASE itself is
+    // an update timer too (slot 0: node 2 -> 3).
+    try Fabric.onTimer(&f, &sim, 0, FIB_APPLY_BASE + cap + 1);
+    try testing.expectEqual(@as(?NodeId, 2), f.next_hop[1]);
+    try testing.expectEqual(cap, f.applied_pending_id);
+    try Fabric.onTimer(&f, &sim, 0, FIB_APPLY_BASE);
+    try testing.expectEqual(@as(?NodeId, 3), f.next_hop[2]);
+    try testing.expectEqual(cap + 1, f.applied_pending_id);
+}
+
+test "deliverAt: revisiting an earlier node is a loop, a repeated delivery is absorbed, no route retires the frame" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    var log = netsim.Log{};
+    defer log.deinit(gpa);
+    var sim = netsim.Sim.init(gpa, 0, f.protocol(), &log, 1000, 1000);
+    defer sim.deinit();
+    try scenario(&sim);
+    f.next_hop[1] = 2;
+    f.next_hop[2] = 1;
+
+    try f.deliverAt(&sim, 1, 7);
+    try testing.expectEqual(@as(u8, 0b10), f.slot_visited[7]);
+    try testing.expectEqual(@as(u8, 2), f.slot_last[7]); // node 1, stored as node + 1
+    try f.deliverAt(&sim, 1, 7); // the same node again: absorbed
+    try testing.expectEqual(@as(u8, 0b10), f.slot_visited[7]);
+    try testing.expect(!f.loop_violation);
+    try f.deliverAt(&sim, 2, 7);
+    try testing.expectEqual(@as(u8, 0b110), f.slot_visited[7]);
+    try testing.expectEqual(@as(u8, 3), f.slot_last[7]);
+    try testing.expect(!f.loop_violation);
+    try testing.expectEqual(@as(u32, 0), f.retired_frame_id);
+
+    try f.deliverAt(&sim, 1, 7); // node 1 again, after node 2: a loop
+    try testing.expect(f.loop_violation);
+    try testing.expectEqual(@as(?u32, 7), f.loop_frame);
+    try testing.expectEqual(@as(?NodeId, 1), f.loop_node);
+    try testing.expectEqual(@as(u32, 1), f.retired_frame_id);
+    try testing.expectEqual(@as(u8, 0b110), f.slot_visited[7]);
+    try testing.expectEqual(@as(u8, 3), f.slot_last[7]);
+    try testing.expectError(error.ForwardingLoop, Fabric.check(&f, &sim));
+
+    // A frame that reaches the destination is delivered there, whatever the
+    // destination's own FIB entry says: retired, not forwarded.
+    var h = Fabric.init(gpa, .naive_bad);
+    h.next_hop[h.dest] = 1;
+    try h.deliverAt(&sim, h.dest, 20);
+    try testing.expectEqual(@as(u32, 1), h.retired_frame_id);
+    try testing.expect(!h.loop_violation);
+
+    // A node without a route drops the frame: retired, no loop.
+    var g = Fabric.init(gpa, .naive_bad);
+    try g.deliverAt(&sim, 3, 9);
+    try testing.expectEqual(@as(u32, 1), g.retired_frame_id);
+    try testing.expect(!g.loop_violation);
+    try Fabric.check(&g, &sim);
+}
+
+test "buildGraph keeps an isolated node in range" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    f.up = .{ true, true, false, false }; // 2-3 and 3-0 down: node 3 is isolated
+    var g = try f.buildGraph();
+    defer g.deinit();
+    var t = try spf.shortestPathTree(gpa, &g, 0);
+    defer t.deinit();
+    try testing.expectEqual(NODE_COUNT, t.dist.len);
+    try testing.expectEqualSlices(spf.Distance, &.{ 0, 1, 2, spf.unreachable_dist }, t.dist);
+    try testing.expectEqual(@as(?NodeId, null), t.pred[3]);
+}
+
+test "a link_down and a later link_up of one edge converge back to the initial FIB" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 1000 };
+    const trace = [_]netsim.FaultEvent{
+        .{ .time = 10, .kind = .{ .link_down = .{ .a = 0, .b = 1 } } },
+        .{ .time = 300, .kind = .{ .drop_once = .{ .a = 1, .b = 2 } } },
+        .{ .time = 500, .kind = .{ .link_up = .{ .a = 0, .b = 1 } } },
+    };
+    f.setSchedule(&trace);
+    const r = try netsim.replay(gpa, case, &trace, null);
+    try testing.expectEqual(netsim.RunOutcome.ok, r.outcome);
+    // Window 1 starts at max(10, 0 + 50) = 50 (50, 100, 150); window 2 at 500, 550, 600: all six ran.
+    try testing.expectEqual(@as(u64, 6), f.next_pending_id);
+    try testing.expectEqual(@as(u64, 6), f.applied_pending_id);
+    try testing.expectEqual(@as(netsim.Time, 600), f.last_apply_time);
+    try testing.expect(std.mem.allEqual(bool, &f.up, true));
+    try testing.expectEqual(@as(?NodeId, null), f.next_hop[0]);
+    try testing.expectEqual(@as(?NodeId, 0), f.next_hop[1]);
+    try testing.expectEqual(@as(?NodeId, 1), f.next_hop[2]);
+    try testing.expectEqual(@as(?NodeId, 2), f.next_hop[3]);
+}
+
+test "smoke counts: a frame leaves the origin every origin_period from the first period on" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .naive_bad);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 200 };
+    const r = try netsim.replay(gpa, case, &.{}, null);
+    try testing.expectEqual(netsim.RunOutcome.ok, r.outcome);
+    // Frames at t = 20, 40, ..., 200 (until is inclusive): ten leave; the last one is
+    // still on the wire (latency 5), the nine before it have been delivered.
+    try testing.expectEqual(@as(u32, 10), f.next_frame_id);
+    try testing.expectEqual(@as(u32, 9), f.retired_frame_id);
+}
+
+test "a conductor that crashes mid-transition re-converges the FIB on restart" {
+    const gpa = testing.allocator;
+    var f = Fabric.init(gpa, .ordered_fable);
+    const case = netsim.Case{ .seed = 1, .scenario = scenario, .protocol = f.protocol(), .until = 400 };
+    // 0-1 goes down at t=10: updates at 50 (node 3), 100 (node 2), 150 (node 1). The conductor
+    // (node 0, which owns those timers) is down from 60 to 300: the last two are lost.
+    // Its start hook, run again on restart, converges the FIB of the topology as it is then:
+    // without 0-1, node 1 -> 2, node 2 -> 3, node 3 -> 0.
+    const trace = [_]netsim.FaultEvent{
+        .{ .time = 10, .kind = .{ .link_down = .{ .a = 0, .b = 1 } } },
+        .{ .time = 60, .kind = .{ .crash_node = .{ .node = 0 } } },
+        .{ .time = 300, .kind = .{ .restart_node = .{ .node = 0 } } },
+    };
+    f.setSchedule(&trace);
+    _ = try netsim.replay(gpa, case, &trace, null);
+    try testing.expectEqual(@as(?NodeId, 2), f.next_hop[1]);
+    try testing.expectEqual(@as(?NodeId, 3), f.next_hop[2]);
+    try testing.expectEqual(@as(?NodeId, 0), f.next_hop[3]);
+}
+
+fn buildGraphOom(a: Allocator) !void {
+    var f = Fabric.init(a, .naive_bad);
+    var g = try f.buildGraph();
+    g.deinit();
+}
+
+test "buildGraph: no leak when any single allocation fails" {
+    try testing.checkAllAllocationFailures(testing.allocator, buildGraphOom, .{});
 }

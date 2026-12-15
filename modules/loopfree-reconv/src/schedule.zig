@@ -548,3 +548,263 @@ test "Ecmp.fromTree: both equal-cost next hops of a diamond are in the set" {
     try testing.expectEqualSlices(NodeId, &.{0}, e.hops[1]);
     try testing.expectEqual(@as(usize, 0), e.hops[0].len);
 }
+
+test "RankTable: a table with only class A (or only class B) ranks from 0" {
+    const gpa = testing.allocator;
+    // Nodes 1 and 2 both move their next hop. Only A: 1: 5 -> 2, 2: 9 -> 3
+    // (ascending new distance: node 1 is rank 0, node 2 rank 1).
+    var a_old = try synthTree(gpa, &.{ 0, 5, 9 }, &.{ null, 0, 1 });
+    defer a_old.deinit();
+    var a_new = try synthTree(gpa, &.{ 0, 2, 3 }, &.{ null, 2, 0 });
+    defer a_new.deinit();
+    var ta = try RankTable.init(gpa, &a_old, &a_new);
+    defer ta.deinit();
+    try testing.expectEqual(@as(?Rank, 0), ta.rankOf(1));
+    try testing.expectEqual(@as(?Rank, 1), ta.rankOf(2));
+    try testing.expectEqual(@as(Rank, 2), ta.rounds);
+
+    // Only B: 1: 2 -> 5, 2: 3 -> 9 (descending old distance: node 2 is rank 0).
+    var b_old = try synthTree(gpa, &.{ 0, 2, 3 }, &.{ null, 0, 1 });
+    defer b_old.deinit();
+    var b_new = try synthTree(gpa, &.{ 0, 5, 9 }, &.{ null, 2, 0 });
+    defer b_new.deinit();
+    var tb = try RankTable.init(gpa, &b_old, &b_new);
+    defer tb.deinit();
+    try testing.expectEqual(@as(?Rank, 1), tb.rankOf(1));
+    try testing.expectEqual(@as(?Rank, 0), tb.rankOf(2));
+    try testing.expectEqual(@as(Rank, 2), tb.rounds);
+    try testing.expectEqual(@as(?u64, 0), tb.delayOf(2, 100));
+    try testing.expectEqual(@as(?u64, 100), tb.delayOf(1, 100));
+}
+
+test "uniqueInPlace and levelOf: dense levels of a sorted key list" {
+    var empty: [0]Distance = .{};
+    try testing.expectEqual(@as(usize, 0), uniqueInPlace(&empty));
+    var one = [_]Distance{7};
+    try testing.expectEqual(@as(usize, 1), uniqueInPlace(&one));
+    var two_eq = [_]Distance{ 4, 4 };
+    try testing.expectEqual(@as(usize, 1), uniqueInPlace(&two_eq));
+    var runs = [_]Distance{ 1, 1, 2, 2, 2, 3 };
+    try testing.expectEqual(@as(usize, 3), uniqueInPlace(&runs));
+    try testing.expectEqualSlices(Distance, &.{ 1, 2, 3 }, runs[0..3]);
+
+    const asc = [_]Distance{ 2, 5, 9, 11 };
+    try testing.expectEqual(@as(Rank, 0), levelOf(&asc, 2, true));
+    try testing.expectEqual(@as(Rank, 1), levelOf(&asc, 5, true));
+    try testing.expectEqual(@as(Rank, 2), levelOf(&asc, 9, true));
+    try testing.expectEqual(@as(Rank, 3), levelOf(&asc, 11, true));
+    const desc = [_]Distance{ 11, 9, 5, 2 };
+    try testing.expectEqual(@as(Rank, 0), levelOf(&desc, 11, false));
+    try testing.expectEqual(@as(Rank, 1), levelOf(&desc, 9, false));
+    try testing.expectEqual(@as(Rank, 2), levelOf(&desc, 5, false));
+    try testing.expectEqual(@as(Rank, 3), levelOf(&desc, 2, false));
+    const single = [_]Distance{4};
+    try testing.expectEqual(@as(Rank, 0), levelOf(&single, 4, true));
+    try testing.expectEqual(@as(Rank, 0), levelOf(&single, 4, false));
+}
+
+test "Ecmp, changedNodesEcmp, initEcmp, computeUpdateOrderEcmp on the ring with 0-1 severed" {
+    const gpa = testing.allocator;
+    // Ring 0-1-2-3-0, weights 1, 1, 1 and 10. All up: 1:1, 2:2, 3:3 (node 3 reaches
+    // 0 directly at 10, not a shortest path). Without 0-1: 3:10, 2:11, 1:12.
+    var g_old = spf.Graph.init(gpa);
+    defer g_old.deinit();
+    try g_old.addEdge(0, 1, 1);
+    try g_old.addEdge(1, 2, 1);
+    try g_old.addEdge(2, 3, 1);
+    try g_old.addEdge(3, 0, 10);
+    var g_new = spf.Graph.init(gpa);
+    defer g_new.deinit();
+    try g_new.addEdge(1, 2, 1);
+    try g_new.addEdge(2, 3, 1);
+    try g_new.addEdge(3, 0, 10);
+    var t_old = try spf.shortestPathTree(gpa, &g_old, 0);
+    defer t_old.deinit();
+    var t_new = try spf.shortestPathTree(gpa, &g_new, 0);
+    defer t_new.deinit();
+    var e_old = try Ecmp.fromTree(gpa, &g_old, &t_old);
+    defer e_old.deinit();
+    var e_new = try Ecmp.fromTree(gpa, &g_new, &t_new);
+    defer e_new.deinit();
+
+    try testing.expectEqual(@as(NodeId, 0), e_old.root);
+    try testing.expectEqualSlices(Distance, &.{ 0, 1, 2, 3 }, e_old.dist);
+    try testing.expectEqualSlices(Distance, &.{ 0, 12, 11, 10 }, e_new.dist);
+    try testing.expectEqual(@as(usize, 0), e_old.hops[0].len);
+    try testing.expectEqualSlices(NodeId, &.{0}, e_old.hops[1]);
+    try testing.expectEqualSlices(NodeId, &.{1}, e_old.hops[2]);
+    try testing.expectEqualSlices(NodeId, &.{2}, e_old.hops[3]);
+    try testing.expectEqualSlices(NodeId, &.{2}, e_new.hops[1]);
+    try testing.expectEqualSlices(NodeId, &.{3}, e_new.hops[2]);
+    try testing.expectEqualSlices(NodeId, &.{0}, e_new.hops[3]);
+
+    const changed = try changedNodesEcmp(gpa, &e_old, &e_new);
+    defer gpa.free(changed);
+    try testing.expectEqualSlices(NodeId, &.{ 1, 2, 3 }, changed);
+
+    // All three distances increase: class B, descending old distance 3, 2, 1.
+    const order = try computeUpdateOrderEcmp(gpa, &e_old, &e_new);
+    defer gpa.free(order);
+    try testing.expectEqualSlices(NodeId, &.{ 3, 2, 1 }, order);
+
+    var tab = try RankTable.initEcmp(gpa, &e_old, &e_new);
+    defer tab.deinit();
+    try testing.expectEqual(@as(?Rank, null), tab.rankOf(0));
+    try testing.expectEqual(@as(?Rank, 2), tab.rankOf(1));
+    try testing.expectEqual(@as(?Rank, 1), tab.rankOf(2));
+    try testing.expectEqual(@as(?Rank, 0), tab.rankOf(3));
+    try testing.expectEqual(@as(Rank, 3), tab.rounds);
+}
+
+test "changedNodesEcmp: same-size sets with other members, and a set that grows from empty, are changes" {
+    const gpa = testing.allocator;
+    // Diamond 0-1, 0-2, 1-3, 2-3 (weight 1) plus an isolated node 4: node 3 has the
+    // hops {1, 2}. New: 1-3 is gone and 4 joins (0-4, 4-3): node 3 has {2, 4} (same
+    // size, other member), node 4 goes from no hop to {0}. Nodes 1 and 2 keep {0}.
+    var g_old = spf.Graph.init(gpa);
+    defer g_old.deinit();
+    try g_old.addEdge(0, 1, 1);
+    try g_old.addEdge(0, 2, 1);
+    try g_old.addEdge(1, 3, 1);
+    try g_old.addEdge(2, 3, 1);
+    try g_old.ensureNode(4);
+    var g_new = spf.Graph.init(gpa);
+    defer g_new.deinit();
+    try g_new.addEdge(0, 1, 1);
+    try g_new.addEdge(0, 2, 1);
+    try g_new.addEdge(2, 3, 1);
+    try g_new.addEdge(0, 4, 1);
+    try g_new.addEdge(4, 3, 1);
+    var t_old = try spf.shortestPathTree(gpa, &g_old, 0);
+    defer t_old.deinit();
+    var t_new = try spf.shortestPathTree(gpa, &g_new, 0);
+    defer t_new.deinit();
+    var e_old = try Ecmp.fromTree(gpa, &g_old, &t_old);
+    defer e_old.deinit();
+    var e_new = try Ecmp.fromTree(gpa, &g_new, &t_new);
+    defer e_new.deinit();
+    try testing.expectEqualSlices(NodeId, &.{ 1, 2 }, e_old.hops[3]);
+    try testing.expectEqualSlices(NodeId, &.{ 2, 4 }, e_new.hops[3]);
+    try testing.expectEqual(@as(usize, 0), e_old.hops[4].len);
+    try testing.expectEqualSlices(NodeId, &.{0}, e_new.hops[4]);
+
+    const changed = try changedNodesEcmp(gpa, &e_old, &e_new);
+    defer gpa.free(changed);
+    try testing.expectEqualSlices(NodeId, &.{ 3, 4 }, changed);
+    // Node 4 became reachable (class A, first); node 3 keeps distance 2 (class B).
+    const order = try computeUpdateOrderEcmp(gpa, &e_old, &e_new);
+    defer gpa.free(order);
+    try testing.expectEqualSlices(NodeId, &.{ 4, 3 }, order);
+}
+
+test "Ecmp.fromTree: arcs between unreachable nodes give no next hops" {
+    const gpa = testing.allocator;
+    var g = spf.Graph.init(gpa);
+    defer g.deinit();
+    try g.addEdge(0, 1, 1);
+    try g.addEdge(2, 3, 1);
+    var t = try spf.shortestPathTree(gpa, &g, 1); // root 1: the set remembers its root
+    defer t.deinit();
+    var e = try Ecmp.fromTree(gpa, &g, &t);
+    defer e.deinit();
+    try testing.expectEqual(@as(NodeId, 1), e.root);
+    try testing.expectEqualSlices(NodeId, &.{1}, e.hops[0]);
+    try testing.expectEqual(@as(usize, 0), e.hops[1].len);
+    try testing.expectEqual(@as(usize, 0), e.hops[2].len);
+    try testing.expectEqual(@as(usize, 0), e.hops[3].len);
+    try testing.expectEqual(spf.unreachable_dist, e.dist[2]);
+}
+
+test "computeBatch: hand-built two-destination timeline sorted by (rank, destination, node)" {
+    const gpa = testing.allocator;
+    // Destination 0: the mixed table of the RankTable test (ranks 1:0 6:0 2:1 4:2 3:3 7:3 5:4).
+    var old0 = try synthTree(gpa, &.{ 0, 10, 20, 30, 40, 3, 10, 30 }, &.{ null, 0, 0, 0, 0, 0, 0, 0 });
+    defer old0.deinit();
+    var new0 = try synthTree(gpa, &.{ 0, 5, 12, 45, 42, 3, 5, 45 }, &.{ null, 9, 9, 9, 9, 9, 9, 9 });
+    defer new0.deinit();
+    // Destination 1: node 0 9 -> 2 (class A, rank 0), node 2 4 -> 6 (class B, rank 1).
+    var old1 = try synthTree(gpa, &.{ 9, 0, 4 }, &.{ 1, null, 1 });
+    defer old1.deinit();
+    var new1 = try synthTree(gpa, &.{ 2, 0, 6 }, &.{ 2, null, 0 });
+    defer new1.deinit();
+    old1.root = 1;
+    new1.root = 1;
+
+    const batch = try computeBatch(gpa, &.{
+        .{ .old_tree = &old0, .new_tree = &new0 },
+        .{ .old_tree = &old1, .new_tree = &new1 },
+    });
+    defer gpa.free(batch);
+    const want = [_]DestUpdate{
+        .{ .dest = 0, .node = 1, .rank = 0 },
+        .{ .dest = 0, .node = 6, .rank = 0 },
+        .{ .dest = 1, .node = 0, .rank = 0 },
+        .{ .dest = 0, .node = 2, .rank = 1 },
+        .{ .dest = 1, .node = 2, .rank = 1 },
+        .{ .dest = 0, .node = 4, .rank = 2 },
+        .{ .dest = 0, .node = 3, .rank = 3 },
+        .{ .dest = 0, .node = 7, .rank = 3 },
+        .{ .dest = 0, .node = 5, .rank = 4 },
+    };
+    try testing.expectEqual(want.len, batch.len);
+    for (want, batch) |w, g| {
+        try testing.expectEqual(w.dest, g.dest);
+        try testing.expectEqual(w.node, g.node);
+        try testing.expectEqual(w.rank, g.rank);
+    }
+}
+
+fn rankTableOom(a: Allocator, o: *const Tree, n: *const Tree) !void {
+    var t = try RankTable.init(a, o, n);
+    t.deinit();
+}
+
+fn ecmpOom(a: Allocator, g: *const spf.Graph, t: *const Tree) !void {
+    var e = try Ecmp.fromTree(a, g, t);
+    e.deinit();
+}
+
+fn ecmpPairOom(a: Allocator, o: *const Ecmp, n: *const Ecmp) !void {
+    var t = try RankTable.initEcmp(a, o, n);
+    t.deinit();
+    const ord = try computeUpdateOrderEcmp(a, o, n);
+    a.free(ord);
+}
+
+fn batchOom(a: Allocator, pairs: []const TreePair) !void {
+    const b = try computeBatch(a, pairs);
+    a.free(b);
+}
+
+test "RankTable, Ecmp and computeBatch: no leak when any single allocation fails" {
+    const gpa = testing.allocator;
+    var old_t = try synthTree(gpa, &.{ 0, 10, 20, 30, 40, 3, 10, 30 }, &.{ null, 0, 0, 0, 0, 0, 0, 0 });
+    defer old_t.deinit();
+    var new_t = try synthTree(gpa, &.{ 0, 5, 12, 45, 42, 3, 5, 45 }, &.{ null, 9, 9, 9, 9, 9, 9, 9 });
+    defer new_t.deinit();
+    try testing.checkAllAllocationFailures(gpa, rankTableOom, .{ &old_t, &new_t });
+    const pairs = [_]TreePair{.{ .old_tree = &old_t, .new_tree = &new_t }};
+    try testing.checkAllAllocationFailures(gpa, batchOom, .{@as([]const TreePair, &pairs)});
+
+    var g_old = spf.Graph.init(gpa);
+    defer g_old.deinit();
+    try g_old.addEdge(0, 1, 1);
+    try g_old.addEdge(0, 2, 1);
+    try g_old.addEdge(1, 3, 1);
+    try g_old.addEdge(2, 3, 1);
+    var g_new = spf.Graph.init(gpa);
+    defer g_new.deinit();
+    try g_new.addEdge(0, 1, 1);
+    try g_new.addEdge(1, 3, 1);
+    try g_new.addEdge(2, 3, 5);
+    var t1 = try spf.shortestPathTree(gpa, &g_old, 0);
+    defer t1.deinit();
+    var t2 = try spf.shortestPathTree(gpa, &g_new, 0);
+    defer t2.deinit();
+    try testing.checkAllAllocationFailures(gpa, ecmpOom, .{ &g_old, &t1 });
+    var e1 = try Ecmp.fromTree(gpa, &g_old, &t1);
+    defer e1.deinit();
+    var e2 = try Ecmp.fromTree(gpa, &g_new, &t2);
+    defer e2.deinit();
+    try testing.checkAllAllocationFailures(gpa, ecmpPairOom, .{ &e1, &e2 });
+}

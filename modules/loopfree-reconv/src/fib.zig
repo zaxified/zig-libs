@@ -347,3 +347,52 @@ test "naiveBadOrder: returns exactly the changed set, ascending by id (not a stu
     defer gpa.free(order);
     try testing.expectEqualSlices(NodeId, &.{2}, order);
 }
+
+test "changedNodes: the first and the last node are examined" {
+    const gpa = testing.allocator;
+    var old_tree = try synthTree(gpa, &.{ 0, 1, 2 }, &.{ null, 0, 1 });
+    defer old_tree.deinit();
+    var new_tree = try synthTree(gpa, &.{ 0, 1, 2 }, &.{ 1, 0, 0 });
+    defer new_tree.deinit();
+    const changed = try changedNodes(gpa, &old_tree, &new_tree);
+    defer gpa.free(changed);
+    try testing.expectEqualSlices(NodeId, &.{ 0, 2 }, changed);
+}
+
+test "UpdateOrderCtx: class A before class B, ascending new / descending old distance, ties by ascending id, strict" {
+    // node: old -> new distance
+    //   1: 10 -> 5   2: 10 -> 5   5: 20 -> 12      (class A: new distance decreased)
+    //   3: 30 -> 45  4: 30 -> 45  6: 40 -> 41      (class B: increased)
+    //   7:  3 ->  3                                (class B: equal distance)
+    const old_dist = [_]spf.Distance{ 0, 10, 10, 30, 30, 20, 40, 3 };
+    const new_dist = [_]spf.Distance{ 0, 5, 5, 45, 45, 12, 41, 3 };
+    const ctx = UpdateOrderCtx{ .old_dist = &old_dist, .new_dist = &new_dist };
+    for ([_]NodeId{ 1, 2, 5 }) |n| try testing.expect(ctx.migratesEarly(n));
+    for ([_]NodeId{ 3, 4, 6, 7 }) |n| try testing.expect(!ctx.migratesEarly(n));
+
+    // Pairs (a, b) for which `a` sorts strictly before `b`.
+    const before = [_][2]NodeId{
+        .{ 1, 2 }, .{ 1, 5 }, .{ 2, 5 }, // A: ascending new distance, tie by id
+        .{ 6, 3 }, .{ 3, 4 }, .{ 4, 7 }, .{ 6, 7 }, // B: descending old distance, tie by id
+        .{ 5, 6 }, .{ 5, 3 }, .{ 1, 7 }, // every A before every B
+    };
+    for (before) |p| {
+        try testing.expect(ctx.lessThan(p[0], p[1]));
+        try testing.expect(!ctx.lessThan(p[1], p[0]));
+    }
+    for ([_]NodeId{ 1, 3, 5, 7 }) |n| try testing.expect(!ctx.lessThan(n, n));
+}
+
+fn orderThenFree(a: Allocator, o: *const Tree, n: *const Tree) !void {
+    const ord = try computeUpdateOrder(a, o, n);
+    a.free(ord);
+}
+
+test "computeUpdateOrder: no leak when any single allocation fails" {
+    const gpa = testing.allocator;
+    var old_tree = try synthTree(gpa, &.{ 0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 }, &.{ null, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    defer old_tree.deinit();
+    var new_tree = try synthTree(gpa, &.{ 0, 5, 12, 45, 42, 50, 61, 71, 81, 91, 101 }, &.{ null, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 });
+    defer new_tree.deinit();
+    try testing.checkAllAllocationFailures(gpa, orderThenFree, .{ &old_tree, &new_tree });
+}

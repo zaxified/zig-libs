@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run (244 of 261 killed,
+  17 equivalent or unobservable); only tests were added (update order, ranks, ECMP, batching,
+  conductor windows, `deliverAt`, shrinker, allocation failures), no production code moved.
+
 - **2026-11-21** — Per-node ranks (`RankTable`, `delayOf` = rank * max_fib, RFC 6976
   section 4 timer form), ECMP next-hop sets (`Ecmp`, `computeUpdateOrderEcmp`) and
   multi-destination batching (`computeBatch`, `DestUpdate`, `TreePair`). Additive;
