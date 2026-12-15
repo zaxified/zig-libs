@@ -337,8 +337,8 @@ ssh	ReleaseFast	pemstd	1	>=1	NO-OWN-SRC	2ba7559fa99a2188
 ssh	ReleaseFast	ecload	1	4	6629e5266f69ef9b	11673ef9495a7a7b
 ssh	ReleaseFast	ecsign	1	10	6629e5266f69ef9b	cc188f5c33786075
 # dnssec pair 2: P-256's range and identity verdicts. sign 10: as ssh ecsign. ocsp (P-384 only) 0 and 0.
-dnssec	ReleaseFast	sign	1	10	e0ebcf179bfc7ef6	684a3a3745820417
-dnssec	ReleaseFast	pair	1	2	e0ebcf179bfc7ef6	b6fd0d117a12eaf6
+dnssec	ReleaseFast	sign	1	10	0ba416d01ee87a1f	684a3a3745820417
+dnssec	ReleaseFast	pair	1	2	0ba416d01ee87a1f	b6fd0d117a12eaf6
 ocsp	ReleaseFast	sign	1	0	e153370a861e1acb	75c3acb5f838d2a4
 ocsp	ReleaseFast	pair	1	0	e153370a861e1acb	a44f0aa25d213744
 # ct25519 — columns below are `total_min in_file`, NOT "in_file total_min".
@@ -2343,11 +2343,11 @@ keycodec	ReleaseFast	pemder	1	0	6259a52e95274aac	3727ff639b8dfcc7
 #   A valid-length message vs the decoy differ by a 32-byte copy vs one SHA-256, but
 #   a ciphertext that decodes validly is one the sender knew the CEK of (the public
 #   key makes any such ciphertext), so no oracle is opened.
-jwe	ReleaseFast	content	1	16	35864c8111877550	5b95af95390d7044
-jwe	ReleaseFast	kw	1	5	a02cbfddfbc3edfb	29bdefbeeb697801
-jwe	ReleaseFast	ecdh	1	8	ca9623916c1b9c6b	0e8a78e319485b8a
-jwe	ReleaseFast	pbes2	1	3	a02cbfddfbc3edfb	45882587fad30673
-jwe	ReleaseFast	rsa	1	20	a02cbfddfbc3edfb	043474d84426957a
+jwe	ReleaseFast	content	1	16	8906106e7ee280a4	5b95af95390d7044
+jwe	ReleaseFast	kw	1	5	3e4c0924b94c4904	29bdefbeeb697801
+jwe	ReleaseFast	ecdh	1	8	cc2b016f3daf3e27	0e8a78e319485b8a
+jwe	ReleaseFast	pbes2	1	3	3e4c0924b94c4904	45882587fad30673
+jwe	ReleaseFast	rsa	1	20	3e4c0924b94c4904	043474d84426957a
 # webhooksig (2026-11-13) — the HMAC secrets, the signature comparison, the
 # `whsec_` / `whsk_` key text. Four targets; the harness taints only the secret
 # (the key text's prefix stays public) and prints hex of every witness.
@@ -2565,10 +2565,10 @@ aesct	ReleaseFast	dec	1	0	069fdedbd6db8470	adecbfd3117d1289	cpu=x86_64 control=6
 #       identity-result verdict x1, std curve25519.zig `ladder` identity verdict x1 (ecdhes.zig:324) -- see the SPEC list.
 #   W   the harness's std.debug.print printHex (Writer.zig:1944/1945), witness.
 # Not one is a jwe branch on a key.
-jwe	ReleaseFast	content	1	95	35864c8111877550	5b95af95390d7044	cpu=x86_64 control=100 trap=100
-jwe	ReleaseFast	kw	1	53	a02cbfddfbc3edfb	29bdefbeeb697801	cpu=x86_64 control=55 trap=55
-jwe	ReleaseFast	ecdh	1	52	ca9623916c1b9c6b	0e8a78e319485b8a	cpu=x86_64 control=51 trap=51
-jwe	ReleaseFast	pbes2	1	27	a02cbfddfbc3edfb	45882587fad30673	cpu=x86_64 control=29 trap=29
+jwe	ReleaseFast	content	1	95	8906106e7ee280a4	5b95af95390d7044	cpu=x86_64 control=100 trap=100
+jwe	ReleaseFast	kw	1	53	3e4c0924b94c4904	29bdefbeeb697801	cpu=x86_64 control=55 trap=55
+jwe	ReleaseFast	ecdh	1	52	cc2b016f3daf3e27	0e8a78e319485b8a	cpu=x86_64 control=51 trap=51
+jwe	ReleaseFast	pbes2	1	27	3e4c0924b94c4904	45882587fad30673	cpu=x86_64 control=29 trap=29
 # 2026-12-06 portable (cpu=x86_64), strict Ed25519: skey 33 -> 42 = the same +6 as native (edverify
 # isSmallOrder + verdict) and +3 std mulDoubleBasePublic/add contexts (cofactorless verifyStrict inlines
 # differently from the cofactored verify) over the same public points. msg trap 105 -> 111 = the same
