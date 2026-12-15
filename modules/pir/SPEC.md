@@ -6,7 +6,7 @@
 
 **Scope:** core — google/distributed_point_functions PIR (two-server DPF family) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-11-27 (223/240, 17 eq) · src e086884d139fb4ed
+**Audit:** review 2026-09-09 · mutation 2026-12-15 (262/280, 18 eq) · src 5da3ba0641620128
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, PIR_FUZZ) · ct 2026-09-09 (ctgrind)
 
@@ -899,6 +899,7 @@ That is the access-pattern claim in `answer`'s doc comment, made falsifiable.
   query wrappers, which hold only pointers, the public index and constants; a cuckoo bound at 2^32-1 keywords).
   The n/64 burn cuts are killed by `DeadStackResidue`. 10 tests in `src/mutation_test.zig`; the unused
   `burn.codec_burn` was removed (the share codec burns inside `fss`).
+- **Mutation run (2026-12-15, delta):** `cc6df3659` replaced `std.mem.readInt`/`writeInt` in the answer codecs and the word helpers with the new `lew.zig` (a plain unaligned load/store plus `littleToNative`). 40 mutants over `lew.readLe`/`writeLe`, `answerToBytes`, `answerFromBytes`, `reconstructFromBytes` and `wordAt`/`writeWord` in `pir.zig`, and `tagAnswerToBytes`, `tagAnswerFromBytes` and `reconstructFromBytesBody` in `verify.zig` (length checks, strides, word combine, the tag check): 39 killed, 1 equivalent (`start <= record.len` in `wordAt`: at `start == record.len` the copy length is 0). Not mutable by a runtime switch: `lew.exact` and the comptime fallback branch (comptime code; the widths in use all fill their storage). No new tests.
 
 ## Where the library stops
 
