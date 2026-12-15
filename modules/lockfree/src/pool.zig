@@ -445,3 +445,49 @@ test "cacheAt: a chunk that cannot be allocated is null, not an error" {
     defer pool.deinit();
     try testing.expect(pool.cacheAt(0) == null);
 }
+
+fn freeListLen(pool: anytype) usize {
+    var n: usize = 0;
+    var s = pool.free_head;
+    while (s) |slot| : (s = slot.next_free) n += 1;
+    return n;
+}
+
+test "the free list serves every released slot, newest first, before the pool allocates again" {
+    var pool = NodePool(TestNode).init(testing.allocator);
+    defer pool.deinit();
+    var nodes: [3]*TestNode = undefined;
+    for (&nodes) |*n| n.* = try pool.acquire();
+    try testing.expectEqual(@as(usize, 3), pool.all.items.len);
+    for (nodes) |n| pool.release(n);
+    try testing.expectEqual(@as(usize, 3), freeListLen(&pool));
+    try testing.expectEqual(nodes[2], try pool.acquire());
+    try testing.expectEqual(@as(usize, 2), freeListLen(&pool));
+    try testing.expectEqual(nodes[1], try pool.acquire());
+    try testing.expectEqual(nodes[0], try pool.acquire());
+    try testing.expectEqual(@as(usize, 0), freeListLen(&pool));
+    try testing.expectEqual(@as(usize, 3), pool.all.items.len); // nothing new was allocated
+}
+
+test "cache: a spill adds its batch to the shared free list and keeps what was there" {
+    const P = NodePool(TestNode);
+    var pool = P.init(testing.allocator);
+    defer pool.deinit();
+    const c = pool.cacheAt(0).?;
+    var nodes: [2 * P.cache_batch]*TestNode = undefined;
+    for (&nodes) |*n| n.* = try pool.acquireCached(c);
+    const loose = try pool.acquire();
+    pool.release(loose); // one slot already on the shared free list
+    for (nodes) |n| pool.releaseCached(c, n); // the last release spills one batch
+    try testing.expectEqual(@as(usize, P.cache_batch), c.len);
+    try testing.expectEqual(@as(usize, 1 + P.cache_batch), freeListLen(&pool));
+}
+
+test "flushCache on an empty cache does nothing" {
+    var pool = NodePool(TestNode).init(testing.allocator);
+    defer pool.deinit();
+    const c = pool.cacheAt(0).?;
+    pool.flushCache(c);
+    try testing.expectEqual(@as(usize, 0), c.len);
+    try testing.expectEqual(@as(usize, 0), freeListLen(&pool));
+}

@@ -434,3 +434,101 @@ test "Queue(T) carries a payload wider than a word, FIFO, and the pool canary st
     q.deinit();
     try np.verifyQuiescent();
 }
+
+fn poolFreeLen(np: *MpmcQueue.Pool) usize {
+    var n: usize = 0;
+    var s = np.free_head;
+    while (s) |slot| : (s = slot.next_free) n += 1;
+    return n;
+}
+
+test "deinit returns the dummy and every linked node to the pool" {
+    var d = try ebr.Domain.init(testing.allocator, .{ .max_participants = 1 });
+    defer d.deinit();
+    var np = MpmcQueue.Pool.init(testing.allocator);
+    defer np.deinit();
+    var q = try MpmcQueue.init(&np, &d);
+    const p = try d.register();
+    for (0..3) |i| try q.enqueue(p, i);
+    d.unregister(p);
+    try testing.expectEqual(@as(usize, 4), np.all.items.len); // the dummy and three items
+    try testing.expectEqual(@as(usize, 0), poolFreeLen(&np));
+    q.deinit();
+    try testing.expectEqual(@as(usize, 4), poolFreeLen(&np));
+    try np.verifyQuiescent();
+}
+
+test "a quiescent enqueue leaves tail on the node it linked" {
+    var d = try ebr.Domain.init(testing.allocator, .{ .max_participants = 1 });
+    defer d.deinit();
+    var np = MpmcQueue.Pool.init(testing.allocator);
+    defer np.deinit();
+    var q = try MpmcQueue.init(&np, &d);
+    const p = try d.register();
+    try q.enqueue(p, 5);
+    // Michael-Scott: with no other thread, the swing is done and tail is the last node.
+    const t = q.tail.value.load(.monotonic);
+    try testing.expectEqual(@as(u64, 5), t.value);
+    try testing.expectEqual(@as(?*MpmcQueue.Node, null), t.next.load(.monotonic));
+    try testing.expectEqual(@as(?u64, 5), q.dequeue(p));
+    d.unregister(p);
+    q.deinit();
+}
+
+test "an empty dequeue forces the epoch scan; a non-empty one only counts toward the period" {
+    var d = try ebr.Domain.init(testing.allocator, .{ .max_participants = 1, .advance_period = 1000 });
+    defer d.deinit();
+    var np = MpmcQueue.Pool.init(testing.allocator);
+    defer np.deinit();
+    var q = try MpmcQueue.init(&np, &d);
+    const p = try d.register();
+    try testing.expectEqual(@as(?u64, null), q.dequeue(p));
+    try testing.expectEqual(@as(u32, 0), p.since_advance); // forced: scanned and reset
+    try testing.expectEqual(@as(u64, 1), d.epoch()); // nobody pinned: the scan advanced
+    try q.enqueue(p, 1);
+    try testing.expectEqual(@as(?u64, 1), q.dequeue(p));
+    try testing.expectEqual(@as(u32, 1), p.since_advance); // 1 of 1000: no scan
+    try testing.expectEqual(@as(u64, 1), d.epoch());
+    d.unregister(p);
+    q.deinit();
+}
+
+test "a retired node returns to the retiring participant's cache" {
+    var d = try ebr.Domain.init(testing.allocator, .{ .max_participants = 1 });
+    defer d.deinit();
+    var np = MpmcQueue.Pool.init(testing.allocator);
+    defer np.deinit();
+    var q = try MpmcQueue.init(&np, &d);
+    const p = try d.register();
+    try q.enqueue(p, 1);
+    try testing.expectEqual(@as(?u64, 1), q.dequeue(p)); // retires the old dummy at epoch 0
+    for (0..3) |_| d.tryAdvance(p); // two advances make it reclaimable
+    const c = np.cacheAt(0).?;
+    try testing.expectEqual(@as(usize, 1), c.len);
+    try testing.expectEqual(@as(usize, 0), poolFreeLen(&np));
+    d.unregister(p);
+    q.deinit();
+}
+
+test "a participant past the cache range hands a retired node back to the pool itself" {
+    // `cacheAt` serves slot indices below 64 chunks of 64; a participant
+    // beyond that retires with the pool as its reclaim context.
+    var d = try ebr.Domain.init(testing.allocator, .{ .max_participants = 4100, .bag_reserve = 1 });
+    defer d.deinit();
+    var np = MpmcQueue.Pool.init(testing.allocator);
+    defer np.deinit();
+    var p: *ebr.Participant = undefined;
+    for (0..4097) |_| p = try d.register();
+    try testing.expectEqual(@as(usize, 4096), p.index);
+    try testing.expect(np.cacheAt(p.index) == null);
+    var q = try MpmcQueue.init(&np, &d);
+    try q.enqueue(p, 1);
+    const old_dummy = q.head.value.load(.monotonic);
+    try testing.expectEqual(@as(?u64, 1), q.dequeue(p));
+    for (0..3) |_| d.tryAdvance(p);
+    // The retired dummy, and only it, is on the pool's free list.
+    try testing.expectEqual(@as(usize, 1), poolFreeLen(&np));
+    try testing.expectEqual(old_dummy, &np.free_head.?.node);
+    d.unregister(p);
+    q.deinit();
+}
