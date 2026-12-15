@@ -6,7 +6,7 @@
 
 **Scope:** parity — OpenSSH 10.x (client/server), Go `x/crypto/ssh` as library yardstick (surveyed 2026-09-30; re-assessed 2026-12-04: every row of the Go parity table below is done, or omitted or deferred with a stated reason)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-11 (1313/1465, 152 eq) · src 4d59db9cba0df0eb
+**Audit:** review 2026-10-06 · mutation 2026-12-15 (1342/1502, 157 eq) · src efc3b287a7856616
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, SSH_FUZZ; ssh-pubkey added 2026-10-10) · ct 2026-12-13 (ctgrind; host-key PEM target `pem` added 2026-10-18, ECDSA host-key targets `ecload` and `ecsign` 2026-12-13) · panic 2026-12-04 (sweep of every pub entry point of `messages`, `transport`, `server`, `userauth`, `connection`, `keys`, `knownhosts`, `mldsa_ed25519`: every `@intCast` / `.?` / `unreachable` / `assert` / `@panic` / unchecked slice outside tests read against what reaches it. Peer bytes: none reaches one — every decoder is `messages.Cursor`, a message's body is sliced only after its type byte dispatched it, enum conversions are over non-exhaustive `MessageType`, copied peer strings are `@min`-clamped, channel windows are checked before they are subtracted, every peer string and count is capped (`max_*`), the pending queue by `max_pending_bytes`, auth by `max_attempts` / `max_auth_requests` / `max_kbd_rounds`, the client by `max_client_auth_steps`. Caller contracts, three findings fixed: `writePacket` cast a payload's length to `u32` before its frame check (a 4 GiB payload: UB in ReleaseFast), now `PacketTooLarge` first; `Transport.installCipher` before the first exchange unwrapped a null session id, now `KexFailed`; `messages.writeString` / `writeMpint` / `writeNameList` of 4 GiB or more and `SessionId.from` over 64 bytes are checked panics with a message instead of `@intCast`. Kept as checked panics: a host-key signature failing on a key validated at load (`server.zig`, the delta audit 2026-12-04's verdict) and the OS entropy source failing. Delta sweep, same day, of the S2 additions (`serverconn`, streamlocal, the legacy CBC/3DES/SHA-1 paths, `gssapi-with-mic`): no peer value reaches a panic — `serverconn` decodes through `Cursor`, its window arithmetic is checked before subtraction, an open-failure reason is a non-exhaustive enum, message text is `@min`-clamped; a streamlocal path is capped at `max_socket_path_len` before its `@intCast`; `cbcRun`'s block-multiple assert holds because every caller checked `% blockLen()` first or padded to it; the GSS exchange caps OIDs (32), tokens (`max_gss_token_len`), rounds (`gssapi.max_rounds`) and builds the MIC field in a buffer sized for the longest user and service, failing with `NameTooLong` otherwise)
 
@@ -524,7 +524,7 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   RFC 3526 prime bit-lengths, degenerate DH values, queued packets during a re-exchange and their
   sequence numbers, a re-exchange refusing a different host key, UNIMPLEMENTED handling, KEX messages
   outside an exchange refused, the guessing-server case (a discarded guess still counts a sequence
-  number), the group-exchange cap (`gexGroupBitsOk` at the cap and one bit over).
+  number), the group-exchange cap (`gexGroupBitsOk` at the cap and one bit over). ECDH on P-256 / P-384: an ephemeral scalar is accepted only in [1, n - 1] (`fromScalar` at 0, n - 1, n, n + 1 and all ones), a zero secret and an off-curve, compressed, wrong-length or identity peer point are `KexFailed`.
 - **Host/user keys:** `HostKey.fromOpenSSH` fixtures (ed25519, rsa, ecdsa P-256/384/521,
   ssh-mldsa44-ed25519, and passphrase-protected ed25519, ecdsa-p256 and ssh-mldsa44-ed25519) with `K_S`
   byte-compared against `ssh-keygen`'s `.pub`, ecdsa signature wire shape, error paths
@@ -661,6 +661,21 @@ proves interop). `zig build interop-ssh` drives the Go `x/crypto/ssh` oracle (`t
   equivalent/unobservable verdict. No defect was found in a MAC, signature, host-key, strict-KEX, userauth
   or `known_hosts` check.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
+- **Delta mutation 2026-12-15 (ECDSA and ECDH on P-256 / P-384 through the `p256` / `p384` modules, d1d57df36):** 37 mutants
+  over `server.zig` (the three `sign` arms, `signEcdsa`, `writeEcdsaSig`, `ecdsaPairFromScalar`, `ecdsaPairBody`, the
+  `parseEcdsaBody` call) and `transport.zig` (`EcdhNistKeyPair.fromScalar`, `ecdhNistShared`): 29 killed, 5 equivalent, 3 open
+  (ids 50-52: the three secret wipes in `signEcdsa` / `ecdsaPairBody`, which the ReleaseFast stack probe cannot see because the
+  `HostKey.sign` burn covers the same frames; they need ctgrind / a probe inside the call). The mutants on the host-key
+  signature name (RFC 5656 §6.2.1), `r` / `s` order and mpint encoding, the scalar range check at load (0, n, n + 1), the
+  endianness of the scalar and of the shared secret x coordinate, the uncompressed-point test and the ECDH product are all
+  killed by the existing suite; 2 new tests: `ecdhNistShared` refuses a zero secret (identity product, SP 800-56A) and
+  `fromScalar` accepts only [1, n - 1] (n from FIPS 186-4 D.1.2.3/4; killed the dropped canonical check and the identity
+  swallow). Equivalent: `ecdsaPairBody` ignoring a `fromSecretKeyInto` failure (the following `fromSec1` refuses the garbage
+  pair), the explicit zero test in `fromScalar` (`mul(0)` already fails with the identity error), the peer length `!=` to `<`
+  and the `0x04` test (`fromSec1` refuses those peers by its own length rules). The hash per curve is typed (SHA-256 /
+  SHA-384 come with the module type), so it has no runtime mutant: the P-256 signature is compared byte for byte with std's and
+  both are verified by std. Not mutated: `makeMemDefined` (ctgrind only), burn sizes (declarations), the P-521 arm of
+  `parseEcdsaBody` (unchanged body).
 - **Delta mutation 2026-12-11 (`agent.zig` `.mldsa44_ed25519` arm of `encodePrivateKey`, refusal removed from `add`):** 11 mutants (built over those lines only, `agent.test.` filter), 11 killed, none open, with no new test needed: the refusal reinstated, the certificate flag flipped or the `pk` part always/never written, the key type name dropped or replaced, `pk` dropped or replaced by the seed, `sk` dropped, replaced by `pk`, or truncated to 32 bytes.
 - **Delta mutation 2026-12-09 (ssh-agent key management, `session-bind@openssh.com`, agent forwarding):** 41
   mutants over `agent.zig` (`add` with its refusals, constraints and private-key encodings, certificates,
