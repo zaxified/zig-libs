@@ -147,3 +147,57 @@ test "shrinkInputs reduces a noisy run to the one fault and the one frame that m
     defer testing.allocator.free(none);
     try testing.expectEqual(@as(usize, 0), none.len);
 }
+
+test "shrinkInputs: the result still fails, and removing any one of its inputs makes it pass (1-minimal)" {
+    var pdu: [8]u8 = undefined;
+    const p = try modbus.pdu.encodeReadRequest(&pdu, .read_holding_registers, 0, 1);
+    var adu: [modbus.tcp.max_adu_len]u8 = undefined;
+    const frame = try modbus.tcp.encodeAdu(&adu, 1, 1, p);
+    const inputs = [_]Input{
+        .{ .submit = .{ .node = 0, .at_ms = 10, .frame = frame } },
+        .{ .fault = .{ .at_ms = 0, .node = 0, .kind = .heal } },
+        .{ .fault = .{ .at_ms = 5, .node = 0, .kind = .{ .trouble = .{ .on = true } } } },
+        .{ .submit = .{ .node = 0, .at_ms = 20, .frame = frame } },
+        .{ .fault = .{ .at_ms = 30, .node = 0, .kind = .restart } },
+    };
+    var oracle: Oracle = .{};
+    const kept = try shrinkInputs(testing.allocator, &inputs, &oracle);
+    defer testing.allocator.free(kept);
+    try testing.expect(try oracle.fails(kept));
+    try testing.expect(kept.len >= 2); // the failure needs a trouble fault and a read after it
+    for (0..kept.len) |skip| {
+        var rest: [inputs.len]Input = undefined;
+        var n: usize = 0;
+        for (kept, 0..) |k, i| if (i != skip) {
+            rest[n] = k;
+            n += 1;
+        };
+        try testing.expect(!(try oracle.fails(rest[0..n])));
+    }
+    // The kept inputs are a subsequence of the given ones (same order, same values).
+    var at: usize = 0;
+    for (kept) |k| {
+        while (at < inputs.len and !std.meta.eql(inputs[at], k)) at += 1;
+        try testing.expect(at < inputs.len);
+        at += 1;
+    }
+}
+
+test "apply: an oversized frame is the fleet's business and the rest is still scheduled; other errors stop it" {
+    var holding = [_]u16{ 1, 2, 3 };
+    var slave = adapters.Modbus.init(.{ .unit_id = 1, .framing = .tcp }, .{ .holding_registers = .{ .base = 0, .values = &holding } });
+    var fleet = try fleet_mod.Fleet.init(testing.allocator, .{ .max_frame_len = 4 });
+    defer fleet.deinit();
+    _ = try fleet.addNode(.{ .node = slave.node() });
+    const big: [5]u8 = @splat(0);
+    // 5 bytes > max_frame_len 4: FrameTooLarge is swallowed; the later fault is still added.
+    try apply(&fleet, &.{
+        .{ .submit = .{ .node = 0, .at_ms = 0, .frame = &big } },
+        .{ .fault = .{ .at_ms = 1, .node = 0, .kind = .heal } },
+    });
+    try testing.expectEqual(@as(usize, 1), fleet.faults.items.len);
+    // A submit to a node that does not exist is an error of the caller's input, not of the run.
+    try testing.expectError(error.UnknownNode, apply(&fleet, &.{
+        .{ .submit = .{ .node = 7, .at_ms = 0, .frame = &.{ 1, 2 } } },
+    }));
+}

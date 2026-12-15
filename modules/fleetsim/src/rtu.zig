@@ -288,3 +288,110 @@ test "Framer into the fleet: a Modbus RTU node answers each request the silence 
         try testing.expectEqualSlices(u8, &.{ 0x03, 0x04, 0x11, 0x11, 0x22, 0x22 }, reply[1..7]);
     }
 }
+
+test "Timing and init: the boundary baud, the character time of a fast line, init's own character time" {
+    // Spec: the fixed 750 / 1750 us apply strictly above 19200 baud.
+    const t = Timing.forBaud(19201);
+    try testing.expectEqual(@as(u32, 750), t.t15_us);
+    try testing.expectEqual(@as(u32, 1750), t.t35_us);
+    // 11 bits at 19200 baud: 11_000_000 / 19200 = 572 us (floor); 1.5 and 3.5 times that.
+    try testing.expectEqual(@as(u32, 572), Timing.charUs(19200));
+    // 11_000_000 / 100_000_000 floors to 0; a character takes at least 1 us.
+    try testing.expectEqual(@as(u32, 1), Timing.charUs(100_000_000));
+    // init derives the character time from t1.5: 750 * 2 / 3 = 500; 1 * 2 / 3 = 0 is raised to 1; 3 * 2 / 3 = 2.
+    try testing.expectEqual(@as(u32, 500), Framer.init(.{ .t15_us = 750, .t35_us = 1750 }).char_us);
+    try testing.expectEqual(@as(u32, 1), Framer.init(.{ .t15_us = 1, .t35_us = 3 }).char_us);
+    try testing.expectEqual(@as(u32, 2), Framer.init(.{ .t15_us = 3, .t35_us = 7 }).char_us);
+    // initBaud takes the true character time: 11_000_000 / 9600 = 1145 (floor), not init's 1717 * 2 / 3 = 1144.
+    try testing.expectEqual(@as(u32, 1145), Framer.initBaud(9600).char_us);
+    try testing.expectEqual(@as(u32, 95), Framer.initBaud(115200).char_us);
+}
+
+test "Framer: an empty chunk changes nothing; poll before the last byte ended is null" {
+    var f = Framer.initBaud(9600);
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&req_a, 1_000_000));
+    const end_a = 1_000_000 + 8 * @as(u64, f.char_us);
+    // Long after t3.5, but an empty chunk is not a byte: it neither ends the frame nor moves the line's last activity.
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&.{}, 50_000_000));
+    try testing.expectEqual(@as(?u64, end_a + f.timing.t35_us), f.nextDeadlineUs());
+    try testing.expectEqual(@as(?[]const u8, null), f.poll(0));
+    try testing.expectEqualSlices(u8, &req_a, f.poll(end_a + f.timing.t35_us).?);
+    try testing.expectEqual(@as(u64, 1), f.stats.frames);
+    // An empty chunk on an idle framer starts nothing.
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&.{}, 60_000_000));
+    try testing.expectEqual(@as(?u64, null), f.nextDeadlineUs());
+}
+
+test "Framer: 256 bytes is a frame, 257 is not; an over-long frame is not also counted broken" {
+    var f = Framer.initBaud(115200);
+    const full: [max_frame_len]u8 = @splat(0x42);
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&full, 0));
+    const got = f.poll(10_000_000).?;
+    try testing.expectEqual(@as(usize, 256), got.len);
+    try testing.expectEqual(@as(u64, 0), f.stats.overlong);
+    const over: [max_frame_len + 1]u8 = @splat(0x42);
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&over, 20_000_000));
+    try testing.expectEqual(@as(?[]const u8, null), f.poll(30_000_000));
+    try testing.expectEqual(@as(u64, 1), f.stats.overlong);
+    try testing.expectEqual(@as(u64, 0), f.stats.broken);
+    try testing.expectEqual(@as(u64, 1), f.stats.frames);
+}
+
+test "Framer: after an over-long frame the next frame, found by its own chunk, is intact" {
+    var f = Framer.initBaud(115200);
+    const big: [200]u8 = @splat(0x55);
+    const char: u64 = f.char_us;
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&big, 0));
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&big, 200 * char)); // 400 > 256: dropped, counted
+    // t3.5 after the last byte, with no poll in between: the spoiled (empty) frame ends, the new chunk begins a frame.
+    const t = 400 * char + f.timing.t35_us;
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&req_a, t));
+    try testing.expectEqualSlices(u8, &req_a, f.poll(t + 8 * char + f.timing.t35_us).?);
+    try testing.expectEqual(@as(u64, 1), f.stats.overlong);
+    try testing.expectEqual(@as(u64, 0), f.stats.broken);
+    try testing.expectEqual(@as(u64, 1), f.stats.frames);
+}
+
+test "Framer: a frame already broken by a gap, then grown past 256, is counted broken, not over-long" {
+    var f = Framer.initBaud(9600);
+    const char: u64 = f.char_us;
+    try testing.expectEqual(@as(?[]const u8, null), f.push(req_a[0..4], 0));
+    const resume_at = 4 * char + f.timing.t15_us + 1; // in (t1.5, t3.5): the frame is spoiled
+    try testing.expectEqual(@as(?[]const u8, null), f.push(req_a[4..6], resume_at));
+    const big: [253]u8 = @splat(0x11);
+    try testing.expectEqual(@as(?[]const u8, null), f.push(&big, resume_at + 2 * char)); // back to back
+    try testing.expectEqual(@as(?[]const u8, null), f.poll(10_000_000_000));
+    try testing.expectEqual(@as(u64, 1), f.stats.broken);
+    try testing.expectEqual(@as(u64, 0), f.stats.overlong);
+    // A broken frame is pending until t3.5 after its last byte.
+    var g = Framer.initBaud(9600);
+    _ = g.push(req_a[0..4], 0);
+    _ = g.push(req_a[4..], 4 * char + g.timing.t15_us + 1);
+    const end = 4 * char + g.timing.t15_us + 1 + 4 * char;
+    try testing.expectEqual(@as(?u64, end + g.timing.t35_us), g.nextDeadlineUs());
+    try testing.expectEqual(@as(?[]const u8, null), g.poll(end + g.timing.t35_us - 1));
+    try testing.expectEqual(@as(u64, 0), g.stats.broken); // not counted until the frame ends
+    try testing.expectEqual(@as(?[]const u8, null), g.poll(end + g.timing.t35_us));
+    try testing.expectEqual(@as(u64, 1), g.stats.broken);
+    try testing.expectEqual(@as(?u64, null), g.nextDeadlineUs());
+}
+
+test "Framer: a gap of t1.5 + 1 spoils the frame, a gap of t1.5 does not; a gap of t3.5 - 1 spoils, t3.5 ends" {
+    const char_9600: u64 = Framer.initBaud(9600).char_us;
+    // gap = t15 + 1: spoiled.
+    var a = Framer.initBaud(9600);
+    _ = a.push(req_a[0..4], 0);
+    _ = a.push(req_a[4..], 4 * char_9600 + a.timing.t15_us + 1);
+    try testing.expectEqual(@as(?[]const u8, null), a.poll(100_000_000));
+    try testing.expectEqual(@as(u64, 1), a.stats.broken);
+    // gap = t35 - 1: still the same (spoiled) frame, not two.
+    var b = Framer.initBaud(9600);
+    _ = b.push(req_a[0..4], 0);
+    try testing.expectEqual(@as(?[]const u8, null), b.push(req_a[4..], 4 * char_9600 + b.timing.t35_us - 1));
+    try testing.expectEqual(@as(u64, 0), b.stats.frames);
+    // gap = t35: the first four bytes are a frame of their own.
+    var c = Framer.initBaud(9600);
+    _ = c.push(req_a[0..4], 0);
+    const got = c.push(req_a[4..], 4 * char_9600 + c.timing.t35_us).?;
+    try testing.expectEqualSlices(u8, req_a[0..4], got);
+}

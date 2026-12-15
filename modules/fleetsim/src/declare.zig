@@ -250,3 +250,166 @@ test "a description with a duplicate name, an unknown fault node, a bad field or
         if (c.err == error.ParseZon) try testing.expect(text.len > 0);
     }
 }
+
+fn rtuReq(buf: []u8, unit: u8, fc: modbus.FunctionCode, addr: u16, n: u16) ![]const u8 {
+    var pdu: [8]u8 = undefined;
+    const p = try modbus.pdu.encodeReadRequest(&pdu, fc, addr, n);
+    return modbus.rtu.encodeAdu(buf, unit, p);
+}
+
+/// Submit one read to `node` at `at` and return the reply's PDU (the fleet's outbound list is cleared by `advance`).
+fn ask(d: *Declared, node: usize, frame: []const u8, at: u64) ![]const u8 {
+    try d.fleet.submit(@intCast(node), frame, at);
+    _ = try d.fleet.advance(at + 50);
+    try testing.expectEqual(@as(usize, 1), d.fleet.outbound().len);
+    return d.fleet.frameBytes(d.fleet.outbound()[0]);
+}
+
+test "every area of a described node answers at its own base with its own values" {
+    const d = try Declared.parse(testing.allocator,
+        \\.{ .nodes = .{ .{ .name = "a", .unit_id = 4,
+        \\    .holding = .{ .base = 100, .values = .{ 0x0102, 0x0304 } },
+        \\    .input = .{ .base = 200, .values = .{ 0x0A0B, 0x0C0D } },
+        \\    .coils = .{ .base = 8, .values = .{ true, false, true } },
+        \\    .discrete = .{ .base = 16, .values = .{ false, true } } } } }
+    , null);
+    defer d.deinit();
+    var buf: [modbus.tcp.max_adu_len]u8 = undefined;
+    var regs_out: [2]u16 = undefined;
+    var reply = try modbus.tcp.decodeAdu(try ask(d, 0, try readReq(&buf, 4, .read_holding_registers, 100, 2), 0));
+    try modbus.pdu.parseReadRegistersResponse(reply.pdu, .read_holding_registers, &regs_out);
+    try testing.expectEqualSlices(u16, &.{ 0x0102, 0x0304 }, &regs_out);
+    reply = try modbus.tcp.decodeAdu(try ask(d, 0, try readReq(&buf, 4, .read_input_registers, 200, 2), 100));
+    try modbus.pdu.parseReadRegistersResponse(reply.pdu, .read_input_registers, &regs_out);
+    try testing.expectEqualSlices(u16, &.{ 0x0A0B, 0x0C0D }, &regs_out);
+    var bits_out: [3]bool = undefined;
+    reply = try modbus.tcp.decodeAdu(try ask(d, 0, try readReq(&buf, 4, .read_coils, 8, 3), 200));
+    try modbus.pdu.parseReadBitsResponse(reply.pdu, .read_coils, &bits_out);
+    try testing.expectEqualSlices(bool, &.{ true, false, true }, &bits_out);
+    var dbits: [2]bool = undefined;
+    reply = try modbus.tcp.decodeAdu(try ask(d, 0, try readReq(&buf, 4, .read_discrete_inputs, 16, 2), 300));
+    try modbus.pdu.parseReadBitsResponse(reply.pdu, .read_discrete_inputs, &dbits);
+    try testing.expectEqualSlices(bool, &.{ false, true }, &dbits);
+}
+
+test "an RTU node answers RTU frames; accept_any_unit answers a foreign unit id, its absence does not" {
+    const d = try Declared.parse(testing.allocator,
+        \\.{ .nodes = .{
+        \\    .{ .name = "strict", .unit_id = 3, .framing = .rtu, .holding = .{ .values = .{ 0x1234 } } },
+        \\    .{ .name = "gateway", .unit_id = 3, .framing = .rtu, .accept_any_unit = true, .holding = .{ .values = .{ 0x5678 } } },
+        \\} }
+    , null);
+    defer d.deinit();
+    var buf: [modbus.rtu.max_adu_len]u8 = undefined;
+    var regs_out: [1]u16 = undefined;
+    // The right unit id, RTU framing: answered with a CRC-framed reply.
+    var reply = try modbus.rtu.decodeAdu(try ask(d, 0, try rtuReq(&buf, 3, .read_holding_registers, 0, 1), 0));
+    try testing.expectEqual(@as(u8, 3), reply.unit);
+    try modbus.pdu.parseReadRegistersResponse(reply.pdu, .read_holding_registers, &regs_out);
+    try testing.expectEqual(@as(u16, 0x1234), regs_out[0]);
+    // A foreign unit id (9): the strict node stays silent ...
+    try d.fleet.submit(0, try rtuReq(&buf, 9, .read_holding_registers, 0, 1), 100);
+    _ = try d.fleet.advance(150);
+    try testing.expectEqual(@as(usize, 0), d.fleet.outbound().len);
+    // ... the gateway answers it.
+    reply = try modbus.rtu.decodeAdu(try ask(d, 1, try rtuReq(&buf, 9, .read_holding_registers, 0, 1), 200));
+    try modbus.pdu.parseReadRegistersResponse(reply.pdu, .read_holding_registers, &regs_out);
+    try testing.expectEqual(@as(u16, 0x5678), regs_out[0]);
+}
+
+test "a node's declared link delays its replies; a fault names its own node; a binding keeps its node, host and port" {
+    const d = try Declared.parse(testing.allocator,
+        \\.{ .nodes = .{
+        \\    .{ .name = "a", .unit_id = 1, .holding = .{ .values = .{ 11 } } },
+        \\    .{ .name = "b", .unit_id = 2, .holding = .{ .values = .{ 22 } }, .link = .{ .delay_ms = 5 }, .listen_port = 5021 },
+        \\    .{ .name = "c", .unit_id = 3, .holding = .{ .values = .{ 33 } }, .listen_port = 5022 },
+        \\},
+        \\.faults = .{ .{ .at_ms = 20, .node = "b", .kind = .{ .trouble = .{ .on = true } } } } }
+    , null);
+    defer d.deinit();
+    var buf: [modbus.tcp.max_adu_len]u8 = undefined;
+    // b has delay_ms = 5 in each direction: the reply is emitted 10 ms after the submit, not before.
+    try d.fleet.submit(1, try readReq(&buf, 2, .read_holding_registers, 0, 1), 0);
+    _ = try d.fleet.advance(9);
+    try testing.expectEqual(@as(usize, 0), d.fleet.outbound().len);
+    _ = try d.fleet.advance(10);
+    try testing.expectEqual(@as(usize, 1), d.fleet.outbound().len);
+    try testing.expectEqual(@as(u64, 10), d.fleet.outbound()[0].time);
+    // The trouble fault at 20 names node "b" (id 1): b fails, a (id 0) and c (id 2) do not.
+    var regs_out: [1]u16 = undefined;
+    var reply = try modbus.tcp.decodeAdu(try ask(d, 1, try readReq(&buf, 2, .read_holding_registers, 0, 1), 30));
+    try testing.expectError(error.ServerDeviceFailure, modbus.pdu.parseReadRegistersResponse(reply.pdu, .read_holding_registers, &regs_out));
+    reply = try modbus.tcp.decodeAdu(try ask(d, 0, try readReq(&buf, 1, .read_holding_registers, 0, 1), 100));
+    try modbus.pdu.parseReadRegistersResponse(reply.pdu, .read_holding_registers, &regs_out);
+    try testing.expectEqual(@as(u16, 11), regs_out[0]);
+    reply = try modbus.tcp.decodeAdu(try ask(d, 2, try readReq(&buf, 3, .read_holding_registers, 0, 1), 200));
+    try modbus.pdu.parseReadRegistersResponse(reply.pdu, .read_holding_registers, &regs_out);
+    try testing.expectEqual(@as(u16, 33), regs_out[0]);
+    // The nodes' tags are their index.
+    try testing.expectEqual(@as(u64, 2), d.fleet.tagOf(2));
+    const bs = try d.bindings(.{ 10, 1, 2, 3 });
+    try testing.expectEqual(@as(usize, 2), bs.len);
+    try testing.expectEqual(@as(u32, 1), bs[0].node);
+    try testing.expectEqual(@as(u16, 5021), bs[0].address.ip4.port);
+    try testing.expectEqualSlices(u8, &.{ 10, 1, 2, 3 }, &bs[0].address.ip4.bytes);
+    try testing.expectEqual(@as(u32, 2), bs[1].node);
+    try testing.expectEqual(@as(u16, 5022), bs[1].address.ip4.port);
+}
+
+test "the seed of the description is the fleet's seed: same as a hand-built fleet, different from another seed" {
+    const Run = struct {
+        /// Which replies survived the lossy link: a hash of their emission times.
+        fn go(f: *fleet_mod.Fleet, node: u32) !u64 {
+            var buf: [modbus.tcp.max_adu_len]u8 = undefined;
+            for (0..64) |i| try f.submit(node, try readReq(&buf, 1, .read_holding_registers, 0, 1), @intCast(i));
+            _ = try f.advance(1000);
+            var h = std.hash.Wyhash.init(0);
+            for (f.outbound()) |o| h.update(std.mem.asBytes(&o.time));
+            return h.final();
+        }
+        fn hand(seed: u64) !u64 {
+            var h = [_]u16{5};
+            var s = adapters.Modbus.init(.{ .unit_id = 1, .framing = .tcp }, .{ .holding_registers = .{ .base = 0, .values = &h } });
+            var f = try fleet_mod.Fleet.init(testing.allocator, .{ .seed = seed });
+            defer f.deinit();
+            _ = try f.addNode(.{ .node = s.node(), .link = .{ .loss_permille = 500 } });
+            return go(&f, 0);
+        }
+    };
+    const d = try Declared.parse(testing.allocator,
+        \\.{ .seed = 7, .nodes = .{ .{ .name = "a", .holding = .{ .values = .{ 5 } }, .link = .{ .loss_permille = 500 } } } }
+    , null);
+    defer d.deinit();
+    const got = try Run.go(&d.fleet, 0);
+    try testing.expectEqual(try Run.hand(7), got);
+    // The check is sensitive to the seed: seed 0 makes a different run.
+    try testing.expect(try Run.hand(0) != got);
+}
+
+test "area limits: an area may end exactly at address 65535; one entry more is refused, for registers and bits alike" {
+    const ok = [_][:0]const u8{
+        ".{ .nodes = .{ .{ .name = \"a\", .holding = .{ .base = 65535, .values = .{ 1 } } } } }",
+        ".{ .nodes = .{ .{ .name = \"a\", .input = .{ .base = 65534, .values = .{ 1, 2 } } } } }",
+        ".{ .nodes = .{ .{ .name = \"a\", .coils = .{ .base = 65535, .values = .{ true } } } } }",
+        ".{ .nodes = .{ .{ .name = \"a\", .discrete = .{ .base = 65534, .values = .{ true, false } } } } }",
+    };
+    for (ok) |src| {
+        const d = try Declared.parse(testing.allocator, src, null);
+        d.deinit();
+    }
+    const bad = [_][:0]const u8{
+        ".{ .nodes = .{ .{ .name = \"a\", .input = .{ .base = 65535, .values = .{ 1, 2 } } } } }",
+        ".{ .nodes = .{ .{ .name = \"a\", .coils = .{ .base = 65535, .values = .{ true, false } } } } }",
+        ".{ .nodes = .{ .{ .name = \"a\", .discrete = .{ .base = 65535, .values = .{ true, false } } } } }",
+    };
+    for (bad) |src| try testing.expectError(error.AreaTooLarge, Declared.parse(testing.allocator, src, null));
+    // A duplicate that is not between the first two nodes is found too.
+    try testing.expectError(error.DuplicateName, Declared.parse(testing.allocator, ".{ .nodes = .{ .{ .name = \"a\" }, .{ .name = \"b\" }, .{ .name = \"b\" } } }", null));
+    // A fault naming the second declared node is accepted.
+    const d = try Declared.parse(testing.allocator, ".{ .nodes = .{ .{ .name = \"a\" }, .{ .name = \"b\" } }, .faults = .{ .{ .at_ms = 1, .node = \"b\", .kind = .restart } } }", null);
+    d.deinit();
+    const e = try Declared.parse(testing.allocator, ".{ .nodes = .{ .{ .name = \"a\" }, .{ .name = \"b\" } } }", null);
+    defer e.deinit();
+    try testing.expectEqual(@as(?usize, 1), e.indexOf("b"));
+    try testing.expectEqual(@as(?usize, null), e.indexOf("zz"));
+}
