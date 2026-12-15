@@ -173,6 +173,30 @@ const RefreshRun = struct {
     }
 };
 
+/// The digest every confirmation of a refresh carries, written out from its documented
+/// layout (`refresh.zig` § `confirmationDigest`): label, the aux session id and the epoch id
+/// of THIS party, the new table, then every party's N, N̂, s, t as 384 big-endian octets.
+fn expectRefreshDigest(p: *const er.Party, s: *const CoreKeyShare, x: *const AuxInfo) !void {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("zig-libs threshold_ecdsa refresh confirm v1");
+    var b8: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b8, p.aux_sid.len, .big);
+    h.update(&b8);
+    h.update(p.aux_sid);
+    h.update(&p.rid);
+    std.mem.writeInt(u64, &b8, s.public_shares.len, .big);
+    h.update(&b8);
+    for (s.public_shares) |*pt_| h.update(pt_);
+    for (x.n, x.pedersen) |*n, *ped| for ([_]*const Int{ n, &ped.hat_n, &ped.s, &ped.t }) |v| {
+        var mag_buf: [@import("num.zig").bits / 8]u8 = undefined;
+        const mag = v.magnitudeBE(&mag_buf);
+        var padded: [384]u8 = @splat(0);
+        @memcpy(padded[384 - mag.len ..], mag);
+        h.update(&padded);
+    };
+    try testing.expectEqualSlices(u8, &h.finalResult(), &p.expected);
+}
+
 /// Refresh a dealt `(t, n)` key (old primes `0..n`) with fresh primes `n..2n`, check the
 /// outputs, sign with signers `signers` and refuse a mix.
 fn refreshShape(comptime n: u16, t: u16, signers: []const u16) !void {
@@ -197,6 +221,7 @@ fn refreshShape(comptime n: u16, t: u16, signers: []const u16) !void {
         x.deinit();
     };
 
+    for (run.parties[0..n], &new_s, &new_a) |*p, *s, *x| try expectRefreshDigest(p, s, x);
     for (run.parties[0..n]) |*p| {
         try p.confirm(run.conf[0..n]);
         try testing.expectEqual(er.Stage.done, p.stage);
@@ -567,7 +592,10 @@ const ReshareRun = struct {
                 for (0..r.old_n) |i| mine[i] = r.shares[i][j];
                 var recv: [max_n]*const aux_info.Round3 = undefined;
                 for (0..nn) |k| recv[k] = &r.aux3[k * nn + j];
+                // a both-role process holds its own dealt share until the receiver has it, then wipes it
+                const own_s: ?[32]u8 = if (x.self_share) |s| s.s else null;
                 r.conf[j] = (try x.finish(r.dealings[0..r.old_n], mine[0..r.old_n], recv[0..nn], random)).?;
+                if (own_s) |sv| try testing.expect(std.mem.find(u8, std.mem.asBytes(&x.self_share), &sv) == null);
             } else {
                 try testing.expect(try x.finish(r.dealings[0..r.old_n], &.{}, &.{}, random) == null);
             }
@@ -685,6 +713,8 @@ test "reshare.Party (3,5) → (2,3): old-only, both-role and new-only processes;
         try ers.checkConfirmations(&run.xs[0].expected, run.xs[0].new_table, null, run.conf[0..3], &blame);
     }
     for (run.xs[2..5]) |*x| try x.confirm(run.conf[0..3]);
+    // `.done` is not yet `takeKeyShare`: the new share and aux info are still held (for the caller to persist)
+    for (run.xs[2..5]) |*x| try testing.expect(x.held() != null);
 
     var new_s: [3]CoreKeyShare = undefined;
     var new_a: [3]AuxInfo = undefined;
@@ -812,7 +842,10 @@ test "reshare.Party: a bad dealt share aborts the receiver blaming the dealer; a
     // dealing (old 1) holds garbage, which it must ignore
     run.shares[2][0].s[31] ^= 1;
     run.dealings[1] = .{ .session = @splat(0), .commitments = &.{} };
+    // the own dealt share of this both-role process is secret until the abort wipes it
+    const own_s = run.xs[0].self_share.?.s;
     try testing.expectError(error.InvalidShare, run.finish(prng.random()));
+    try testing.expect(std.mem.find(u8, std.mem.asBytes(&run.xs[0].self_share), &own_s) == null);
     try testing.expectEqual(protocol.bit(2), run.xs[0].blame_old);
     try testing.expectEqual(ers.Part.dealing, run.xs[0].failed_part.?);
     try testing.expectEqual(ers.Stage.failed, run.xs[0].stage);

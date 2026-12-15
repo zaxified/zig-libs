@@ -1130,11 +1130,11 @@ threshold_ecdsa	ReleaseFast	reshare	1	<=110	42b7a05dd4995e2d	2d7bccb3fa55f5a8
 # `signing.computeRound3` (std scalar addition compiled to a `je` on the carry).
 # `aux` leaves the peer's public work out (a whole two-party run takes ~33 min here; target
 # `auxparty`, by hand, 2026-12-12: 115 contexts, the same classes). `aux` ~10 min and `sign` ~5 min per run, three runs each.
-threshold_ecdsa	ReleaseFast	prims	1	4	a37d1c0650c2961d	78a8046a1e0205d7
-threshold_ecdsa	ReleaseFast	keygen	1	<=60	a37d1c0650c2961d	088bc4e9906e8505
-threshold_ecdsa	ReleaseFast	refresh	1	<=70	a37d1c0650c2961d	90c521a32c157100
-threshold_ecdsa	ReleaseFast	sign	1	<=190	a37d1c0650c2961d	e580dc5bbf4e20f5
-threshold_ecdsa	ReleaseFast	aux	1	<=125	a37d1c0650c2961d	6cf803c908ed8914
+threshold_ecdsa	ReleaseFast	prims	1	4	facc0c45da72d5c6	78a8046a1e0205d7
+threshold_ecdsa	ReleaseFast	keygen	1	<=60	facc0c45da72d5c6	088bc4e9906e8505
+threshold_ecdsa	ReleaseFast	refresh	1	<=70	facc0c45da72d5c6	90c521a32c157100
+threshold_ecdsa	ReleaseFast	sign	1	<=190	facc0c45da72d5c6	e580dc5bbf4e20f5
+threshold_ecdsa	ReleaseFast	aux	1	<=125	facc0c45da72d5c6	6cf803c908ed8914
 # 2026-12-13: `confirm` = `confirmation.make`, the proof of the new share that closes a refresh or a
 # reshare (the share, the nonce and its randomness tainted; `R` and the response are published).
 # Measured in-file: 7 native, 7 at `-Dcpu=x86_64`, all of the classes above: std
