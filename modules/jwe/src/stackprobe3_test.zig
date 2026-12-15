@@ -110,3 +110,86 @@ test "STACKPROBE: jwe key-management and content-encryption primitives leave no 
     ct_len = try enc.cbc_hmac.encrypt(.@"A256CBC-HS512", &cek, &iv16, "aad", &pt, &ct, tag64[0..32]);
     _ = try P.run("enc.cbc_hmac.decrypt A256CBC-HS512", cbcDecW, .{@as([]u8, &pt_out)}, &.{ &cek, &pt }, .{});
 }
+
+// ── JSON / compact entry points that draw or unwrap a CEK (2026-12-15) ─────────────
+// `encryptJsonRecipients` had no burn of its own: the shared CEK stayed 2887 B below the
+// call in ReleaseFast (mutation campaign, mutant "cek_buf wipe"). The CEK is the first
+// draw of a seeded generator, so a second generator with the same seed gives the needle.
+//
+// Generator trap (measured 2026-12-15, a first version reported a false leak): the probed function must
+// NOT seed the generator itself. `DefaultCsprng.init` builds its first ChaCha block on the caller's stack,
+// and that block is the CEK, so a re-seed inside the probed function plants the needle at ~600 B depth in
+// every entry point (a control that only re-seeds shows it). Hence the state is copied global-to-global
+// (`json_gen = json_gen0`), which leaves no temporary on the stack.
+
+const page = std.heap.page_allocator;
+const kek_a: [16]u8 = .{ 0x11, 0x92, 0x23, 0xb4, 0x45, 0xd6, 0x67, 0xf8, 0x09, 0x9a, 0x2b, 0xbc, 0x4d, 0xde, 0x6f, 0xe0 };
+const kek_b: [16]u8 = .{ 0x71, 0x02, 0x93, 0x24, 0xb5, 0x46, 0xd7, 0x68, 0xf9, 0x0a, 0x9b, 0x2c, 0xbd, 0x4e, 0xdf, 0x60 };
+var json_cek: [16]u8 = undefined;
+var json_doc: []u8 = &.{};
+var json_compact: []u8 = &.{};
+
+const json_seed: [32]u8 = .{ 0x5a, 0x13, 0xc7, 0x88, 0x21, 0xfe, 0x40, 0x9d, 0x6b, 0x02, 0xb3, 0x7e, 0x15, 0xa8, 0xd4, 0x39, 0xe6, 0x50, 0x0c, 0x97, 0x2f, 0xc1, 0x74, 0x8a, 0x3d, 0xf2, 0x66, 0x1b, 0xb9, 0x04, 0xcd, 0x72 };
+var json_gen0: std.Random.DefaultCsprng = undefined;
+var json_gen: std.Random.DefaultCsprng = undefined;
+/// The same generator state at every call (a global-to-global copy, no key schedule on the stack).
+fn jsonEntropy() jwe.Entropy {
+    json_gen = json_gen0;
+    return .{ .fixed_for_test = json_gen.random() };
+}
+fn recipientsW(form: jwe.JsonForm) !void {
+    const recipients = [_]jwe.JsonRecipient{
+        .{ .key_alg = .A128KW, .key = .{ .symmetric = &kek_a } },
+        .{ .key_alg = .A128KW, .key = .{ .symmetric = &kek_b } },
+    };
+    const one = [_]jwe.JsonRecipient{recipients[0]};
+    const d = try jwe.encryptJsonRecipients(page, form, .A128GCM, if (form == .general) &recipients else &one, "plain", jsonEntropy(), .{});
+    page.free(d);
+}
+fn encryptJsonW() !void {
+    const d = try jwe.encryptJson(page, .flattened, .A128KW, .A128GCM, .{ .symmetric = &kek_a }, "plain", jsonEntropy(), .{});
+    page.free(d);
+}
+fn encryptCompactW() !void {
+    const d = try jwe.encryptCompact(page, .A128KW, .A128GCM, .{ .symmetric = &kek_a }, "plain", "", jsonEntropy(), .{});
+    page.free(d);
+}
+fn decryptCompactW() !void {
+    const d = try jwe.decryptCompact(page, .{ .symmetric = &kek_a }, json_compact, .{});
+    page.free(d);
+}
+fn decryptJsonW() !void {
+    const d = try jwe.decryptJson(page, .{ .symmetric = &kek_a }, json_doc, .{});
+    page.free(d);
+}
+
+fn controlEntropyW() !void {
+    const e = jsonEntropy();
+    std.mem.doNotOptimizeAway(&e);
+}
+fn controlNothingW() !void {}
+
+test "STACKPROBE: jwe encrypt / decrypt entry points leave no CEK on the dead stack" {
+    try sp.skipUnlessOptimized();
+    // The CEK of every call below: the first 16 octets of the seeded generator (RFC 7516 §5.1 step 2: random CEK).
+    json_gen0 = std.Random.DefaultCsprng.init(json_seed);
+    var g = json_gen0;
+    g.random().bytes(&json_cek);
+
+    json_compact = try jwe.encryptCompact(page, .A128KW, .A128GCM, .{ .symmetric = &kek_a }, "plain", "", jsonEntropy(), .{});
+    defer page.free(json_compact);
+    json_doc = try jwe.encryptJson(page, .flattened, .A128KW, .A128GCM, .{ .symmetric = &kek_a }, "plain", jsonEntropy(), .{});
+    defer page.free(json_doc);
+
+    const needles: []const []const u8 = &.{ &json_cek, &kek_a, &kek_b };
+    var bad: usize = 0;
+    if (P.run("CONTROL entropy only", controlEntropyW, .{}, needles, .{ .burn = false })) |_| {} else |_| bad += 100;
+    if (P.run("CONTROL nothing", controlNothingW, .{}, needles, .{ .burn = false })) |_| {} else |_| bad += 100;
+    if (P.run("encryptJsonRecipients general, two A128KW recipients", recipientsW, .{jwe.JsonForm.general}, needles, .{})) |_| {} else |_| bad += 1;
+    if (P.run("encryptJsonRecipients flattened, one A128KW recipient", recipientsW, .{jwe.JsonForm.flattened}, needles, .{})) |_| {} else |_| bad += 1;
+    if (P.run("encryptJson flattened A128KW", encryptJsonW, .{}, needles, .{})) |_| {} else |_| bad += 1;
+    if (P.run("encryptCompact A128KW", encryptCompactW, .{}, needles, .{})) |_| {} else |_| bad += 1;
+    if (P.run("decryptCompact A128KW", decryptCompactW, .{}, needles, .{})) |_| {} else |_| bad += 1;
+    if (P.run("decryptJson A128KW", decryptJsonW, .{}, needles, .{})) |_| {} else |_| bad += 1;
+    try std.testing.expectEqual(@as(usize, 0), bad);
+}

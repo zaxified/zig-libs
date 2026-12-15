@@ -1267,6 +1267,7 @@ test {
     _ = @import("stackprobe2_test.zig");
     _ = @import("stackprobe3_test.zig");
     _ = @import("sweep_test.zig");
+    _ = @import("audit_test.zig");
 }
 
 test "dir + A128GCM real round-trip" {
