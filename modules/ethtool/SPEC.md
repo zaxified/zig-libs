@@ -6,7 +6,7 @@
 
 **Scope:** core — ethtool(8) 6.19 (surveyed 2026-09-30); raised from mvp 2026-09-30 with `-i` drvinfo and `-S` driver stats over ioctl
 
-**Audit:** review 2026-09-02 · mutation 2026-11-27 (737/781, 44 eq) · src 218e6f45c195d084
+**Audit:** review 2026-09-02 · mutation 2026-11-27 (737/781, 44 eq) · src f9ce97bf9904e402
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ETHTOOL_FUZZ) · ct n/a — netlink ethtool queries (keyword review, 2026-10-07)
 
@@ -449,6 +449,7 @@ test time and skips when no interface answers.
 
 `scripts/modtest ethtool`; the live and privileged tests skip where the machine cannot answer.
 
+- **Source re-pin 2026-12-15 (no run):** since the 2026-11-27 whole-module run (`d57d87675`) the only change under `src/` is `goldens.zig` (`4d3784a76`): the local `hex` helper is replaced by `testkit.hex.literal`. `21afc3c44` (wipe-order edits) and its revert `d046555ff` cancel out; the net diff of every production file is empty. No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation
   run and the delta runs after it.
 - **Mutation run (2026-11-27, whole module — the first one; the 2026-11-17 card covered RSS_GET only):** 781
