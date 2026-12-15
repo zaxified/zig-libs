@@ -10245,3 +10245,75 @@ test "PQ suites: a non-canonical ML-KEM init_key or encryption_key is refused at
         c.deinit(gpa);
     }
 }
+
+test "mutation 2026-12-15: a kem_output of the wrong width is refused at Welcome and external init, every suite (a longer one is not truncated)" {
+    // RFC 9420 §7.6 `HPKECiphertext.kem_output` is the KEM's encapsulation
+    // (RFC 9180 `Nenc`), which for the post-quantum KEMs is not the public-key
+    // width. A width that is not `Nenc` must be refused, in both directions: a
+    // short one cannot be a ciphertext, a long one would be silently cut.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    inline for (suite.pq_supported ++ .{suite.default}) |P| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const G = Group(P);
+        const alice = try SuiteClient(P).init(aa, "alice", 81);
+        var a: G = undefined;
+        try G.create(gpa, .{ .io = io, .group_id = "kem-width", .key_package_msg = alice.kp_msg, .encryption_priv = &alice.enc_priv }, &a);
+        defer a.deinit();
+        const widths = [_]usize{ 0, P.Nenc - 1, P.Nenc + 1, P.Kem.Npk };
+        for (widths) |n| {
+            if (n == P.Nenc) continue; // a DHKEM: the public key has the width of its encapsulation
+            const kem_output = try gpa.alloc(u8, n);
+            defer gpa.free(kem_output);
+            @memset(kem_output, 0x11);
+            const ct: treekem.HPKECiphertext = .{ .kem_output = kem_output, .ciphertext = &@as([P.Aead.tag_length]u8, @splat(0x22)) };
+            var init_kp: P.Kem.KeyPair = undefined; // never read: the width is checked first
+            try testing.expectError(error.WrongKeyLength, welcome_mod.decryptGroupSecrets(P, gpa, &init_kp, "encrypted group info", ct));
+            try testing.expectError(error.WrongKeyLength, a.externalInitSecret(kem_output));
+        }
+    }
+}
+
+test "mutation 2026-12-15: a receiver whose private key is not its leaf's is refused by processUpdatePath under a post-quantum KEM" {
+    // `PqKem.fromParts` rebuilds the receiver's key pair from its seed and
+    // checks it against the public key in the tree (a seed does not determine
+    // anything the tree can contradict for a DHKEM, so only a PQ pair is
+    // checked): a stale private key is `WrongKeyLength` at once, not a failed
+    // decryption.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const gpa = testing.allocator;
+    inline for (.{ suite.Mls128XWingAes128GcmSha256Ed25519, suite.Mls192MlKem1024Aes256GcmSha384P384 }) |P| {
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const G = Group(P);
+        const C = SuiteClient(P);
+        const alice = try C.init(aa, "alice", 91);
+        const bob = try C.init(aa, "bob", 92);
+        const carol = try C.init(aa, "carol", 93);
+        var a: G = undefined;
+        try G.create(gpa, .{ .io = io, .group_id = "pq-priv", .key_package_msg = alice.kp_msg, .encryption_priv = &alice.enc_priv }, &a);
+        defer a.deinit();
+        const c1 = try a.createCommit(gpa, .{ .io = io, .signature_key_pair = &alice.sig, .proposals = &.{
+            .{ .by_value = .{ .add = bob.kp } },
+            .{ .by_value = .{ .add = carol.kp } },
+        } });
+        defer c1.deinit(gpa);
+        var b: G = undefined;
+        try G.fromWelcome(gpa, .{ .welcome_msg = c1.welcome.?, .key_package_msg = bob.kp_msg, .init_priv = &bob.init_priv, .encryption_priv = &bob.enc_priv }, &b);
+        defer b.deinit();
+        var c: G = undefined;
+        try G.fromWelcome(gpa, .{ .welcome_msg = c1.welcome.?, .key_package_msg = carol.kp_msg, .init_priv = &carol.init_priv, .encryption_priv = &carol.enc_priv }, &c);
+        defer c.deinit();
+        const c2 = try b.createCommit(gpa, .{ .io = io, .signature_key_pair = &bob.sig });
+        defer c2.deinit(gpa);
+        c.my_encryption_priv[0] ^= 1;
+        try testing.expectError(error.WrongKeyLength, c.processCommit(.{ .commit_msg = c2.commit }));
+    }
+}
