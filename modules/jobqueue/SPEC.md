@@ -6,7 +6,7 @@
 
 **Scope:** core — Sidekiq (Ruby; lease/retry/dead-queue model) with Asynq as the closest embeddable peer (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-19 (37/38, 1 eq) · src 8c0e97a891b68f5a
+**Audit:** review 2026-10-04 · mutation 2026-12-15 (242/255, 13 eq) · src 9f176d5ef0a49258
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — job persistence (keyword review, 2026-10-07)
 
@@ -151,7 +151,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
   five-field Vixie syntax (lists, ranges, steps, `?`, month and weekday names, weekday 7, the `@hourly`
   .. `@yearly` aliases), dom/dow ORed when both are restricted. Reference: Vixie cron, which Asynq's
   scheduler (robfig/cron), Sidekiq-cron and BullMQ's repeat options follow. UTC, minute resolution,
-  null when no date matches. The result is meant for `EnqueueOptions.run_at`; the queue has no scheduler.
+  null when no date matches (searched 400 years ahead, the Gregorian cycle, so a rare date/weekday pair such as Feb 29 on a `*/2` weekday is still found; a time before 1970 starts at the epoch minute). The result is meant for `EnqueueOptions.run_at`; the queue has no scheduler.
   Not offered: `@every <duration>` and a time-zone argument (robfig has both; compute the offset or
   use `delay_ns`).
 - **Recovery ownership.** Every slot (`jobs`, unique index, pending/dlq) is reserved before a
@@ -215,7 +215,7 @@ deterministic.
   an excluded tombstone stays put), and records: keyless jobs are still version-1, `decodeJob`
   refuses what the module never writes (a keyless v2 record, a dead job with `max_attempts` 0),
   `open` refuses two live jobs with one key.
-- **TTL, weights, cron:** unique-key TTL (lapse at exactly the deadline, across a reopen, an old lapsed holder cancelled without freeing the new holder's key, v3 record only with a key), weighted dispatch (3:1 over a run, priority ignored across partitions, unlisted = 1, weight 0 passed over), and `Cron` (common expressions, the dom/dow OR rule, leap day and impossible dates, lists/ranges/steps, refusals).
+- **TTL, weights, cron:** unique-key TTL (lapse at exactly the deadline, across a reopen, an old lapsed holder cancelled without freeing the new holder's key, v3 record only with a key), weighted dispatch (3:1 over a run, priority ignored across partitions, unlisted = 1, weight 0 passed over), and `Cron` (common expressions, the dom/dow OR rule, leap day and impossible dates, a leap day on a star-step weekday 16 years out, month skips into 28/29/30-day months, lists/ranges/steps, the aliases, `?`, refusals, the epoch minute).
 - **Seeded sweeps:** a damaged-record sweep over `decodeJob` (v1 and v2 encodings with length
   fields, version, state/priority, attempt counts, truncation and random bytes damaged: always
   `CorruptRecord` or a job that keeps the invariants, with floors on how many inputs decode and how
@@ -225,6 +225,7 @@ deterministic.
   every job's status and all the counts with a model after every step.
 - **Fuzz:** the card records no fuzz obligation (the seeded sweeps above are ordinary tests, not an
   `JOBQUEUE_FUZZ` driver).
+- **Mutation 2026-12-15 (whole module, 255 mutants over root.zig and cron.zig):** heap order and sifting (against a sorted oracle), saturation of huge delays and timeouts, field caps at exactly `max_field_len`, the default backoff progression, jitter bounds, forged leases, `requeueDead` after a reopen and under a storage failure, rollback of a failed `nack`, every field of a record across a reopen (empty strings, priority, TTL deadline), v3 deadline and trailing-byte refusals, unique-key recovery (newer wins over an older TTL holder, lapsed at exactly the deadline, an orphan record at the counter), weighted dispatch with exclusion, a dry partition and not-yet-due partitions, whole-name exclusion, and cron aliases/`?`/month skips. The 13 equivalent mutants are redundant epoch bumps (defence in depth), invariants (`unique_until_ns` only with a key, dead jobs at `max_attempts`) and constants that only move where `null` is returned.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last
   whole-module mutation run and the delta runs after it.
 - **Dependents:** `writebehind` builds on this module; run its modtest after a change here.

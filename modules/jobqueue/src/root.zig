@@ -1056,7 +1056,8 @@ pub const Queue = struct {
         const grown = base * std.math.pow(f64, self.opts.backoff_factor, @floatFromInt(attempt - 1));
         const max_f: f64 = @floatFromInt(self.opts.backoff_max_ns);
         // The comparison is false for NaN/inf, so those cap too.
-        const capped: u64 = if (!(grown < max_f)) self.opts.backoff_max_ns else @intFromFloat(grown);
+        // A zero base is a zero delay at every attempt (0 * inf would be NaN).
+        const capped: u64 = if (self.opts.backoff_base_ns == 0) 0 else if (!(grown < max_f)) self.opts.backoff_max_ns else @intFromFloat(grown);
         if (self.opts.random) |r| return r.uintAtMost(u64, capped); // full jitter
         return capped;
     }
@@ -2486,6 +2487,456 @@ test "open refuses a store with two live jobs holding one unique key" {
         try q.persistJob(&forged);
     }
     try testing.expectError(Error.CorruptRecord, h.openQueue());
+}
+
+// ── tests added by the 2026-12 whole-module mutation run ──────────────────────
+
+fn lessReady(_: void, a: ReadyEntry, b: ReadyEntry) bool {
+    if (a.priority != b.priority) return a.priority > b.priority;
+    return a.id < b.id;
+}
+
+fn lessPending(_: void, a: PendingEntry, b: PendingEntry) bool {
+    if (a.run_at_ns != b.run_at_ns) return a.run_at_ns < b.run_at_ns;
+    return a.id < b.id;
+}
+
+test "the dispatch heaps pop in (priority desc, id) and (run_at, id) order whatever the push order" {
+    var prng = std.Random.DefaultPrng.init(0x6a6f_6271);
+    const rnd = prng.random();
+    const gpa = testing.allocator;
+    for (0..60) |round| {
+        const n = 1 + round * 2;
+        const r_in = try gpa.alloc(ReadyEntry, n);
+        defer gpa.free(r_in);
+        const p_in = try gpa.alloc(PendingEntry, n);
+        defer gpa.free(p_in);
+        for (r_in, p_in, 0..) |*r, *p, i| {
+            r.* = .{ .priority = rnd.uintLessThan(u8, 4), .id = i + 1 };
+            p.* = .{ .run_at_ns = rnd.uintLessThan(u8, 5), .id = i + 1 };
+        }
+        rnd.shuffle(ReadyEntry, r_in);
+        rnd.shuffle(PendingEntry, p_in);
+        var rh: PartitionHeap = .{};
+        defer rh.deinit(gpa);
+        var ph: PendingHeap = .{};
+        defer ph.deinit(gpa);
+        for (r_in) |e| {
+            try rh.ensureUnusedCapacity(gpa, 1);
+            rh.pushAssumeCapacity(e);
+        }
+        for (p_in) |e| {
+            try ph.ensureUnusedCapacity(gpa, 1);
+            ph.pushAssumeCapacity(e);
+        }
+        std.mem.sort(ReadyEntry, r_in, {}, lessReady);
+        std.mem.sort(PendingEntry, p_in, {}, lessPending);
+        for (r_in) |want| try testing.expectEqual(want, rh.pop().?);
+        for (p_in) |want| try testing.expectEqual(want, ph.pop().?);
+        try testing.expect(rh.pop() == null);
+        try testing.expect(ph.pop() == null);
+    }
+}
+
+test "saturation: a u64-max delay or timeout never overflows; the field caps are inclusive" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    const never = try q.enqueue("t", "later", .{ .delay_ns = std.math.maxInt(u64) });
+    h.wall.advance(1_000_000_000_000_000_000); // ~31 years
+    try testing.expectEqual(@as(?Status, .scheduled), q.status(never));
+    try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = one_ms })) == null);
+
+    _ = try q.enqueue("t", "now", .{});
+    h.mono.advance(one_ms);
+    const l = (try q.dequeue(.{ .visibility_timeout_ns = std.math.maxInt(u64) })).?;
+    try testing.expectEqualStrings("now", l.payload);
+    h.mono.advance(1_000_000_000_000_000_000);
+    try testing.expectEqual(@as(usize, 0), try q.reapExpiredLeases()); // a lease that never lapses
+    try q.extendLease(l, std.math.maxInt(u64));
+    try q.ack(l);
+
+    const at_cap = strRepeat("x", max_field_len);
+    const over = strRepeat("x", max_field_len + 1);
+    _ = try q.enqueue(at_cap, "", .{});
+    _ = try q.enqueue("t", "", .{ .partition = at_cap });
+    _ = try q.enqueue("t", "", .{ .unique_key = at_cap });
+    try testing.expectError(Error.FieldTooLarge, q.enqueue(over, "", .{}));
+    try testing.expectError(Error.FieldTooLarge, q.enqueue("t", "", .{ .partition = over }));
+    try testing.expectError(Error.FieldTooLarge, q.enqueue("t", "", .{ .unique_key = over }));
+}
+
+test "nack without an explicit backoff waits base * factor^(attempt-1) of wall time" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue(); // base 1 s, factor 2
+    defer q.close();
+    const s: u64 = std.time.ns_per_s;
+    const id = try q.enqueue("t", "x", .{});
+    try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{}); // failure 1: 1 s
+    h.wall.advance(s - 1);
+    try testing.expectEqual(@as(?Status, .scheduled), q.status(id));
+    h.wall.advance(1);
+    try testing.expectEqual(@as(?Status, .ready), q.status(id));
+    const l2 = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+    try testing.expectEqual(@as(u32, 2), l2.attempt);
+    try q.nack(l2, .{}); // failure 2: 2 s
+    h.wall.advance(2 * s - 1);
+    try testing.expectEqual(@as(?Status, .scheduled), q.status(id));
+    h.wall.advance(1);
+    try testing.expectEqual(@as(?Status, .ready), q.status(id));
+}
+
+test "computeBackoff: full jitter draws from [0, capped] with both ends reachable" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var prng = std.Random.DefaultPrng.init(7);
+    var q = try Queue.open(testing.allocator, h.sim.storage(), "jq", .{
+        .backoff_base_ns = 1,
+        .backoff_factor = 2.0,
+        .backoff_max_ns = 1000,
+        .random = prng.random(),
+    });
+    defer q.close();
+    var seen = [_]bool{ false, false, false };
+    for (0..300) |_| {
+        const d = q.computeBackoff(2); // 1 * 2^1 = 2
+        try testing.expect(d <= 2);
+        seen[@intCast(d)] = true;
+    }
+    try testing.expect(seen[0] and seen[1] and seen[2]);
+}
+
+test "computeBackoff: a zero base is a zero delay at any attempt; a positive base still caps on overflow" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var zero = try Queue.open(testing.allocator, h.sim.storage(), "jq0", .{ .backoff_base_ns = 0, .backoff_max_ns = 1000 });
+    defer zero.close();
+    try testing.expectEqual(@as(u64, 0), zero.computeBackoff(1));
+    try testing.expectEqual(@as(u64, 0), zero.computeBackoff(50));
+    try testing.expectEqual(@as(u64, 0), zero.computeBackoff(2000)); // 2^1999 overflows a double: 0 * inf
+    var one = try Queue.open(testing.allocator, h.sim.storage(), "jq1", .{ .backoff_base_ns = 1, .backoff_max_ns = 1000 });
+    defer one.close();
+    try testing.expectEqual(@as(u64, 1000), one.computeBackoff(2000));
+}
+
+test "a lease forged for a ready job that nobody holds is stale for every call" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    const id = try q.enqueue("t", "x", .{});
+    // epoch 0 is the job's own generation: only the missing lease can refuse it.
+    const forged: Lease = .{ .id = id, .attempt = 1, .job_type = "t", .payload = "x", .partition = "", .epoch = 0 };
+    try testing.expectError(Error.StaleLease, q.ack(forged));
+    try testing.expectError(Error.StaleLease, q.nack(forged, .{}));
+    try testing.expectError(Error.StaleLease, q.extendLease(forged, one_ms));
+    try testing.expectError(Error.StaleLease, q.release(forged, .{}));
+    try testing.expectEqual(@as(usize, 1), q.readyCount());
+    try testing.expectEqual(@as(?Status, .ready), q.status(id));
+}
+
+test "requeueDead: a recovered dead job comes back visible from now on, not before" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var id: JobId = undefined;
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        id = try q.enqueue("t", "x", .{ .max_attempts = 1 });
+        try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .backoff_ns = 0 });
+        try testing.expectEqual(@as(?Status, .dead), q.status(id));
+    }
+    // After the reopen the ready heap has no spare room: requeueDead must reserve it.
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expect(try q.requeueDead(id, .{}));
+    try testing.expectEqual(@as(?Status, .ready), q.status(id));
+    h.wall.retreat(one_ms); // run_at defaults to the requeue instant
+    try testing.expectEqual(@as(?Status, .scheduled), q.status(id));
+    try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = one_ms })) == null);
+    h.wall.advance(one_ms);
+    const l = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+    try testing.expectEqual(@as(u32, 1), l.attempt); // attempts were reset
+}
+
+test "a storage failure leaves requeueDead and nack exactly as they were" {
+    // requeueDead
+    {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try h.openQueue();
+        defer q.close();
+        const id = try q.enqueue("t", "x", .{ .max_attempts = 1 });
+        try q.nack((try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?, .{ .backoff_ns = 0 });
+        h.sim.ops_until_crash = 0;
+        if (q.requeueDead(id, .{})) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqual(@as(?Status, .dead), q.status(id));
+        try testing.expectEqual(@as(usize, 1), q.deadLetterCount());
+        try testing.expectEqual(@as(usize, 0), q.readyCount());
+    }
+    // nack of a job that still has attempts left: lease, attempt count and schedule unchanged
+    {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try h.openQueue();
+        defer q.close();
+        const id = try q.enqueue("t", "x", .{ .max_attempts = 3 });
+        const l = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        h.sim.ops_until_crash = 0;
+        if (q.nack(l, .{ .backoff_ns = 5 * one_ms })) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqual(@as(?Status, .leased), q.status(id));
+        try q.release(l, .{}); // still the current lease; no storage write
+        try testing.expectEqual(@as(?Status, .ready), q.status(id)); // no backoff was kept
+        const l2 = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        try testing.expectEqual(@as(u32, 1), l2.attempt); // the failed nack counted nothing
+    }
+    // nack of the last attempt: the job is not dead-lettered by a failed write
+    {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try h.openQueue();
+        defer q.close();
+        const id = try q.enqueue("t", "x", .{ .max_attempts = 1 });
+        const l = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        h.sim.ops_until_crash = 0;
+        if (q.nack(l, .{})) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqual(@as(?Status, .leased), q.status(id));
+        try testing.expectEqual(@as(usize, 0), q.deadLetterCount());
+    }
+}
+
+test "a reopen keeps every field: empty strings, priority, type, partition and a TTL deadline" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var id5: JobId = undefined;
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("", "", .{}); // id 1: nothing but the 31 fixed bytes
+        _ = try q.enqueue("typeX", "crit", .{ .partition = "part", .priority = .critical }); // 2
+        _ = try q.enqueue("t", "low", .{ .priority = .low }); // 3
+        _ = try q.enqueue("t", "high", .{ .priority = .high }); // 4
+        id5 = try q.enqueue("t", "ttl", .{ .unique_key = "k", .unique_ttl_ns = 10 * one_ms }); // 5
+    }
+    h.wall.advance(5 * one_ms);
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(?JobId, id5), q.findUnique("k")); // held until 10 ms
+    try testing.expectError(UniqueError.DuplicateJob, q.enqueue("t", "dup", .{ .unique_key = "k" }));
+    const a = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+    try testing.expectEqualStrings("typeX", a.job_type);
+    try testing.expectEqualStrings("part", a.partition);
+    try testing.expectEqualStrings("crit", a.payload);
+    try testing.expectEqual(@as(u32, 1), a.attempt);
+    const b = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+    try testing.expectEqualStrings("high", b.payload);
+    const c = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+    try testing.expectEqualStrings("", c.job_type);
+    try testing.expectEqualStrings("", c.partition);
+    try testing.expectEqualStrings("", c.payload);
+    const d = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+    try testing.expectEqualStrings("ttl", d.payload);
+    const e = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+    try testing.expectEqualStrings("low", e.payload);
+    h.wall.advance(5 * one_ms); // exactly the deadline
+    try testing.expectEqual(@as(?JobId, null), q.findUnique("k"));
+}
+
+test "decodeJob: a version-3 record needs a positive deadline and nothing may follow the declared lengths" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    const ttl: Job = .{ .id = 1, .job_type = @constCast("t"), .payload = @constCast("p"), .partition = @constCast(""), .priority = .normal, .state = .ready, .attempts = 0, .max_attempts = 2, .run_at_ns = 0, .lease_epoch = 0, .unique_key = @constCast("k"), .unique_until_ns = 7 };
+    const enc = try q.encodeJob(&ttl);
+    defer testing.allocator.free(enc);
+    try testing.expectEqual(@as(u8, 3), enc[0]);
+    const ok = try q.decodeJob(1, enc);
+    try testing.expectEqual(@as(i64, 7), ok.unique_until_ns);
+    q.freeJob(ok);
+    std.mem.writeInt(i64, enc[35..43], 0, .little);
+    try testing.expectError(Error.CorruptRecord, q.decodeJob(1, enc));
+    std.mem.writeInt(i64, enc[35..43], -1, .little);
+    try testing.expectError(Error.CorruptRecord, q.decodeJob(1, enc));
+    std.mem.writeInt(i64, enc[35..43], 7, .little);
+    const longer = try testing.allocator.alloc(u8, enc.len + 1);
+    defer testing.allocator.free(longer);
+    @memcpy(longer[0..enc.len], enc);
+    longer[enc.len] = 0;
+    try testing.expectError(Error.CorruptRecord, q.decodeJob(1, longer));
+    const v1: Job = .{ .id = 2, .job_type = @constCast("t"), .payload = @constCast(""), .partition = @constCast(""), .priority = .normal, .state = .ready, .attempts = 0, .max_attempts = 2, .run_at_ns = 0, .lease_epoch = 0 };
+    const enc1 = try q.encodeJob(&v1);
+    defer testing.allocator.free(enc1);
+    const longer1 = try testing.allocator.alloc(u8, enc1.len + 1);
+    defer testing.allocator.free(longer1);
+    @memcpy(longer1[0..enc1.len], enc1);
+    longer1[enc1.len] = 0;
+    try testing.expectError(Error.CorruptRecord, q.decodeJob(2, longer1));
+}
+
+/// Overwrite job `id`'s record with the same job holding `key` (deadline `until`, 0 = none).
+fn forgeKey(q: *Queue, id: JobId, key: []const u8, until: i64) !void {
+    const job = q.jobs.get(@backingInt(id)).?;
+    const forged: Job = .{ .id = job.id, .job_type = job.job_type, .payload = job.payload, .partition = job.partition, .priority = job.priority, .state = .ready, .attempts = 0, .max_attempts = job.max_attempts, .run_at_ns = job.run_at_ns, .lease_epoch = 0, .unique_key = @constCast(key), .unique_until_ns = until };
+    try q.persistJob(&forged);
+}
+
+test "open: of two records with one key the newer wins when the older has a TTL, and the older's removal leaves the key" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var a: JobId = undefined;
+    var b: JobId = undefined;
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        a = try q.enqueue("t", "old", .{ .unique_key = "k", .unique_ttl_ns = 100 * one_ms });
+        b = try q.enqueue("t", "new", .{ .unique_key = "other" });
+        try forgeKey(&q, b, "k", 0);
+    }
+    var q = try h.openQueue(); // neither deadline has passed: a clock that stepped back
+    defer q.close();
+    try testing.expectEqual(@as(?JobId, b), q.findUnique("k"));
+    try testing.expect(try q.cancel(a));
+    try testing.expectEqual(@as(?JobId, b), q.findUnique("k"));
+    try testing.expectError(UniqueError.DuplicateJob, q.enqueue("t", "c", .{ .unique_key = "k" }));
+}
+
+test "open: a TTL key at exactly its deadline is lapsed, so it is no duplicate of an older live holder" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var a: JobId = undefined;
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        a = try q.enqueue("t", "live", .{ .unique_key = "k" });
+        const b = try q.enqueue("t", "lapsed", .{ .unique_key = "z" });
+        try forgeKey(&q, b, "k", h.wall.ns); // deadline == the clock at the reopen
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(?JobId, a), q.findUnique("k"));
+    try testing.expectEqual(@as(usize, 2), q.totalCount());
+}
+
+test "enqueue over a lapsed holder, then removing the old holder, keeps the new holder's key" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    const a = try q.enqueue("t", "a", .{ .unique_key = "k", .unique_ttl_ns = 10 * one_ms });
+    h.wall.advance(10 * one_ms);
+    const b = try q.enqueue("t", "b", .{ .unique_key = "k" }); // the lapsed holder is still in the index
+    try testing.expect(try q.cancel(a));
+    try testing.expectEqual(@as(?JobId, b), q.findUnique("k"));
+    try testing.expectError(UniqueError.DuplicateJob, q.enqueue("t", "c", .{ .unique_key = "k" }));
+}
+
+test "weighted dispatch: exclusion applies, a dry partition restarts its credit, a not-yet-due job takes no part" {
+    // exclusion with weights
+    {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{ .partition = "a" });
+        _ = try q.enqueue("t", "b", .{ .partition = "b" });
+        const w = [_]PartitionWeight{ .{ .partition = "a", .weight = 1 }, .{ .partition = "b", .weight = 1 } };
+        const ex = [_][]const u8{"a"};
+        const l = (try q.dequeue(.{ .visibility_timeout_ns = one_ms, .weights = &w, .exclude = &ex })).?;
+        try testing.expectEqualStrings("b", l.payload);
+        try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = one_ms, .weights = &w, .exclude = &ex })) == null);
+    }
+    // credit restarts when a partition runs dry: a:1 c:3, c's job is served at once (credit 3 - 4 = -1),
+    // c runs dry; a new c job starts from 0 (3 against a's 2), it does not carry -1 (2 against 2: a's older top wins)
+    {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try h.openQueue();
+        defer q.close();
+        for (0..3) |_| _ = try q.enqueue("t", "a", .{ .partition = "a" });
+        _ = try q.enqueue("t", "c", .{ .partition = "c" });
+        const w = [_]PartitionWeight{ .{ .partition = "a", .weight = 1 }, .{ .partition = "c", .weight = 3 } };
+        const l1 = (try q.dequeue(.{ .visibility_timeout_ns = 100 * one_ms, .weights = &w })).?;
+        try testing.expectEqualStrings("c", l1.payload);
+        _ = try q.enqueue("t", "c", .{ .partition = "c" });
+        const l2 = (try q.dequeue(.{ .visibility_timeout_ns = 100 * one_ms, .weights = &w })).?;
+        try testing.expectEqualStrings("c", l2.payload);
+    }
+    // a partition whose only job is not due yet takes no part (a:3 c:1, b unlisted = 1 and oldest),
+    // be it an hour or a single nanosecond away
+    for ([_]u64{ 3600 * std.time.ns_per_s, 1 }) |b_delay| {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "b", .{ .partition = "b", .delay_ns = b_delay });
+        for (0..6) |_| _ = try q.enqueue("t", "a", .{ .partition = "a" });
+        for (0..2) |_| _ = try q.enqueue("t", "c", .{ .partition = "c" });
+        const w = [_]PartitionWeight{ .{ .partition = "a", .weight = 3 }, .{ .partition = "c", .weight = 1 } };
+        var seq: [8]u8 = undefined;
+        for (&seq) |*ch| ch.* = (try q.dequeue(.{ .visibility_timeout_ns = 100 * one_ms, .weights = &w })).?.payload[0];
+        // smooth weighted round-robin by hand: credits (a, c) after each pick
+        // (-1,1) a, (-2,2) a, (1,-1) c, (0,0) a, (-1,1) a, (-2,2) a, (1,-1) c, then a alone.
+        try testing.expectEqualStrings("aacaaaca", &seq);
+    }
+}
+
+test "dequeue exclude matches whole partition names, not prefixes" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    _ = try q.enqueue("t", "a", .{ .partition = "a" });
+    _ = try q.enqueue("t", "ab", .{ .partition = "ab" });
+    const ex_a = [_][]const u8{"a"};
+    const l1 = (try q.dequeue(.{ .visibility_timeout_ns = one_ms, .exclude = &ex_a })).?;
+    try testing.expectEqualStrings("ab", l1.payload);
+    try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = one_ms, .exclude = &ex_a })) == null);
+    const ex_ab = [_][]const u8{"ab"};
+    const l2 = (try q.dequeue(.{ .visibility_timeout_ns = one_ms, .exclude = &ex_ab })).?;
+    try testing.expectEqualStrings("a", l2.payload);
+}
+
+test "recovery replays ids below the durable counter only: a record at the counter is an orphan" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "real", .{}); // id 1, counter now 2
+        // The record of an enqueue that crashed before bumping the counter: id 2.
+        const orphan: Job = .{ .id = 2, .job_type = @constCast("t"), .payload = @constCast("orphan"), .partition = @constCast(""), .priority = .normal, .state = .ready, .attempts = 0, .max_attempts = 5, .run_at_ns = 0, .lease_epoch = 0 };
+        try q.persistJob(&orphan);
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(usize, 1), q.totalCount());
+    const fresh = try q.enqueue("t", "fresh", .{});
+    try testing.expectEqual(@as(u64, 2), @backingInt(fresh)); // the orphan's id is reused
+    try testing.expectEqual(@as(usize, 2), q.totalCount());
+    try testing.expectEqualStrings("real", (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?.payload);
+    try testing.expectEqualStrings("fresh", (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?.payload);
 }
 
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
