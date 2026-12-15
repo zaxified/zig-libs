@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — libseccomp 2.6.1 (and 2.6.0) builds wrong programs from several conditional rules on one syscall: with `a2 >= 0xffffffff` and then `a2 >= 1064063461 && a3 < 0xffffffff` (one action, `seccomp_rule_add_exact`), the second rule is missing from `seccomp_export_pfc`, and the kernel running the exported program lets `getppid(10, 0xffffffff, 1064063461, 0xfffffffe, …)` through; `tools/interop.zig` finds 166–284 such inputs per seed (`lib_defect`: no precedence question -- at most one rule matches, or all that match share an action -- and libseccomp still answers otherwise, both dropped rules and actions no rule names), this module 0 against the direct evaluation of the rules (test "seccomp.buildRules on the kernel: two conditional rules of one syscall on the same argument both hold (libseccomp 2.6.0 drops the second)") (measured 2026-10-27) · correctness — a `.u32` condition compares the low word, what the kernel acts on for an `int` parameter; libseccomp's `SCMP_A*_32` casts the datum to 32 bits and still compares 64, so a raw syscall with junk above bit 31 passes its rule (`tools/interop.zig` `u32_width`, ~20,000 inputs per seed; test "seccomp.buildRules on the kernel: argument conditions decide, a junk high word does not bypass a .u32 rule, ge is exact at the boundary") (measured 2026-10-27) · feature — rule sets of up to 24 conditional rules build in microseconds; libseccomp 2.6.1 spends over 5 s on 4–13 of 1,200 such sets per seed (`tools/interop.zig` `lib_timeout`, optimize level 1) (measured 2026-10-27)
 
-**Audit:** review 2026-11-07 · mutation 2026-11-07 (233/241, 8 eq) · src ff6fa70429a24cea
+**Audit:** review 2026-11-07 · mutation 2026-12-15 (397/431, 34 eq) · src fb5fc8c897d7aa0a
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — syscall filtering (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: Threads: past an 8 KiB /proc/self/status no longer skips the thread guard, idempotent Ruleset.deinit, maxInt ids refused before any change)
 
@@ -346,8 +346,9 @@ syscalls, not the code under test. `runInChild` checks `waitpid`'s return too.
 - **Fuzz:** none; the card's Hardening line records that no fuzz obligation applies. The seeded random-rule model
   test above plays that role for the codegen.
 - **Constant time:** n/a — syscall filtering, no secret.
-- **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run
-  and the delta runs after it.
+- **Audit:** the card's `**Audit:**` line is the score of the 2026-12-15 whole-module mutation run (431 mutants of
+  `root.zig` and `notify.zig`, 397 killed, 34 equivalent or unobservable, none open); see "Mutation record, whole run
+  (2026-12-15)".
 - **Bench:** `zig build bench-sandbox` (`tools/bench.zig`), see Performance.
 
 ## Performance
@@ -425,7 +426,31 @@ test can arrange). The `pread` length `buf.len - got` became a slice length (`ds
 The size floor of `checkedSizes` had no test on this kernel, so the policy became a pure `validateSizes` with one
 (the mutant is now killed). Left open: `recv`'s `ENOENT` mapping, reachable only by a target vanishing between
 `poll` and the ioctl. This is a sample of the new code, not a full delta of the module: the card's mutation figure
-is not updated.
+is not updated (superseded by the whole run below).
+
+### Mutation record, whole run (2026-12-15)
+
+The 2026-11-07 run predated `notify.zig` and about 70 production lines of `root.zig` (about 27 % of the production
+lines had changed), so the module was mutated whole: 431 schemata mutants (BPF generation, USER_NOTIF
+receive/validate/respond, Landlock ruleset building, privilege drop and rlimits, fd passing), one build, one run per
+mutant. 353 killed and 2 hung at once, 76 survived; after the tests below 42 of those were killed, 34 remain: 24
+equivalent (a kernel refusal with the same error, cost-only capacity or re-reads, clamped zero fields, a dead
+instruction behind an unconditional rule) and 10 unobservable. Unobservable, with the injection each would need: `recv`
+`ENOENT` (a notification withdrawn between `poll` and the ioctl), `respond` `EINPROGRESS` and `EINVAL`, `addFd`
+`EINTR` and `EINVAL`, `readTarget`'s own `pread` `EINTR`, the zeroing and the first `idValid` of `readTarget` (a target
+dying between the two checks needs a seam in the source), and two comptime constants (`Handled.everything`'s net and
+scope masks, which take no runtime switch; their values are pinned by a test against `landlock.h`).
+
+New tests, with the source of each expected value: `dropPrivileges` read back one id at a time, with capabilities
+(`capget`, man page), `PR_CAPBSET_DROP` order and stop at `EINVAL` (prctl man page), an `EINTR` retried once (an
+errno injected by a seccomp supervisor); `sendFd` `EINTR` retry and no surplus fd; `allowPath` fd flags read from
+`/proc/<pid>/fdinfo` (octal, proc man page); `SIGALRM` gives `Interrupted`; `addFd` errors (`ENOTTY`, `EBADF`,
+`EMFILE`, `seccomp_unotify` man page and the uapi header); request `flags`, instruction pointer bytes (`0F 05`,
+aarch64 `svc #0`); `readTarget` open flags and closed fd; `takeFrom`/`findListenerFd` limits; `ListenerExists` and
+`NoNewPrivsRequired`; a thread without `tsync` is not filtered; Landlock `initWith(.everything)` masks and the
+`allowPort` clamp; classic-BPF verifier rules (jumps land inside the program, the last instruction is a `ret`,
+4096 instructions at most) for both dispatches. Not covered here: the real-root paths (covered by the VM lane), ABI
+below 6 or at 9 and above, and `i386`-only branches.
 
 Finding from the libseccomp comparison: `seccomp_notify_respond` reports a failed ioctl as `-ECANCELED` with the
 cause in `errno` (its man page), so a late answer is `-ECANCELED`/`ENOENT` there and `error.TargetGone` here;

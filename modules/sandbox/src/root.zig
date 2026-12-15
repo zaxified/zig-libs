@@ -4719,6 +4719,12 @@ fn childInjectedFailures() void {
             if (seccomp.install(big)) |_| linux.exit(1) else |e| if (e != error.SeccompFailed) linux.exit(2);
             if (seccomp.installTsync(big)) |_| linux.exit(3) else |e| if (e != error.SeccompFailed) linux.exit(4);
         },
+        12 => { // /proc/self/status cannot be opened: the thread count is unknown (null), never a crash.
+            const open_nrs: []const linux.SYS = comptime if (@hasField(linux.SYS, "open")) &.{ @field(linux.SYS, "open"), .openat } else &.{.openat};
+            var b: [16]SockFilter = undefined;
+            if (!rawInstallSeccomp(errnoFilter(&b, open_nrs, @backingInt(E.NOENT)))) linux.exit(102);
+            if (threadCount() != null) linux.exit(1);
+        },
         else => linux.exit(99),
     }
     linux.exit(0);
@@ -4728,7 +4734,7 @@ test "injected syscall failures: every typed error branch reports the refusal, n
     try requireSeccompFilter();
     const landlock = if (requireLandlock()) |_| true else |_| false;
     var i: u8 = 0;
-    while (i <= 11) : (i += 1) {
+    while (i <= 12) : (i += 1) {
         if (!landlock and i >= 5 and i <= 8) continue;
         g_inj_case = i;
         const res = try runInChild(childInjectedFailures);
@@ -4856,4 +4862,99 @@ test "landlock on an emulated ABI 9 kernel: init() hands the kernel every right 
     const action: u32 = seccomp_ret_user_notif;
     if (linux.errno(linux.syscall3(.seccomp, 2, 0, @intFromPtr(&action))) != .SUCCESS) return error.SkipZigTest;
     try testing.expectEqual(@as(u32, 0), (try runInChild(childLandlockAbi9)).status);
+}
+
+// ── whole-module mutation run 2026-12-15: what the first one left ────────────
+
+test "Ruleset.initWith(.everything) handles every network right and scope the ABI has (bits 0-1 each, landlock.h)" {
+    const abi = try requireLandlock();
+    var rs = try Ruleset.initWith(.everything);
+    defer rs.deinit();
+    // LANDLOCK_ACCESS_NET_BIND_TCP | CONNECT_TCP (ABI 4+) = 3; LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | SIGNAL (ABI 6+) = 3.
+    try testing.expectEqual(@as(u64, if (abi >= 4) 3 else 0), rs.handled_net);
+    try testing.expectEqual(@as(u64, if (abi >= 6) 3 else 0), rs.scoped);
+}
+
+test "Ruleset.allowPort clamps a right the ruleset does not handle instead of handing it to the kernel" {
+    _ = try requireLandlock();
+    var rs = try Ruleset.initWith(.{ .net = Ruleset.access_net.bind_tcp });
+    defer rs.deinit();
+    if (rs.handled_net == 0) return error.SkipZigTest; // below ABI 4
+    // connect_tcp is not handled here: the kernel refuses a rule for it (EINVAL) unless it is cut off first.
+    try rs.allowPort(8080, Ruleset.access_net.bind_tcp | Ruleset.access_net.connect_tcp);
+}
+
+test "Ruleset.allowPath closes the descriptor it opened" {
+    _ = try requireLandlock();
+    var rs = try Ruleset.init();
+    defer rs.deinit();
+    const before = try lowestFreeFd();
+    try rs.allowPath("/", Ruleset.access.read_only);
+    try testing.expectEqual(before, try lowestFreeFd());
+}
+
+/// What the kernel's classic-BPF verifier demands of any filter (`bpf_check_classic`):
+/// every jump lands inside the program and the last instruction is a RET.
+fn verifyClassic(prog: []const SockFilter) !void {
+    try testing.expect(prog.len > 0 and prog.len <= seccomp.max_program_len);
+    try testing.expectEqual(@as(u16, bpf.ret | bpf.k), prog[prog.len - 1].code);
+    for (prog, 0..) |ins, i| switch (ins.code) {
+        bpf.jmp | bpf.ja => try testing.expect(i + 1 + ins.k < prog.len),
+        bpf.jmp | bpf.jeq | bpf.k, bpf.jmp | bpf.jgt | bpf.k, bpf.jmp | bpf.jge | bpf.k => {
+            try testing.expect(i + 1 + ins.jt < prog.len);
+            try testing.expect(i + 1 + ins.jf < prog.len);
+        },
+        else => {},
+    };
+}
+
+test "seccomp.buildRulesWith: every jump of a program with several rules on one number lands inside it, either dispatch" {
+    const gpa = testing.allocator;
+    const cond = [_]seccomp.ArgCmp{.{ .arg = 1, .op = .eq, .width = .u32, .value = 5 }};
+    const sets = [_][]const seccomp.Rule{
+        // unconditional first, conditional last: the last rule's failing compare still needs a place to land
+        &.{ .{ .sysno = .getpid }, .{ .sysno = .getpid, .when = &cond, .action = .{ .errno = 1 } } },
+        // conditional first, unconditional last
+        &.{ .{ .sysno = .getpid, .when = &cond, .action = .{ .errno = 1 } }, .{ .sysno = .getpid } },
+        // two conditional rules, then another number
+        &.{ .{ .sysno = .read, .when = &cond }, .{ .sysno = .read, .when = &cond, .action = .{ .errno = 2 } }, .{ .sysno = .write } },
+    };
+    for (sets) |rules| for ([_]seccomp.Dispatch{ .linear, .tree }) |d| {
+        const prog = try seccomp.buildRulesWith(gpa, rules, .kill_process, .{ .dispatch = d });
+        defer gpa.free(prog);
+        try verifyClassic(prog);
+    };
+}
+
+test "seccomp.buildRulesWith: 4097 instructions is ProgramTooLong (the kernel allows 4096)" {
+    const gpa = testing.allocator;
+    const target: usize = seccomp.max_program_len + 1;
+    // Same construction as the 4096 test above: heavy rules (15 each), then 3 + 2k of padding.
+    const conds: [6]seccomp.ArgCmp = @splat(.{ .arg = 0, .op = .eq, .width = .u32, .value = 1 });
+    var rules: [seccomp.max_rules]seccomp.Rule = @splat(.{ .sysno = .read, .when = &conds });
+    var n: usize = 1;
+    var len: usize = 0;
+    while (true) : (n += 1) {
+        const p = try seccomp.buildRulesWith(gpa, rules[0..n], .kill_process, .{});
+        defer gpa.free(p);
+        len = p.len;
+        if (len + 15 + 3 > target) break;
+    }
+    if ((target - len) % 2 == 0) {
+        n -= 1;
+        len -= 15;
+    }
+    rules[n] = .{ .sysno = .write };
+    n += 1;
+    len += 3;
+    while (len < target) : (n += 1) {
+        rules[n] = .{ .sysno = .write };
+        len += 2;
+    }
+    // The one before the last rule is 2 (or, when the padding is one rule, 3) short of the target.
+    const last_cost: usize = if (rules[n - 2].sysno == .write) 2 else 3;
+    const short = try seccomp.buildRulesWith(gpa, rules[0 .. n - 1], .kill_process, .{});
+    defer gpa.free(short);
+    try testing.expectEqual(target - last_cost, short.len);
+    try testing.expectError(error.ProgramTooLong, seccomp.buildRulesWith(gpa, rules[0..n], .kill_process, .{}));
 }
