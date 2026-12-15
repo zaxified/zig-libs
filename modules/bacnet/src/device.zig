@@ -4225,3 +4225,218 @@ test "fuzz driver: BACNET_FUZZ (fuzzDevice)" {
 test "fuzz harness: fuzzDevice, 400 seeds, reaches every outcome" {
     try fuzzDeviceMark.reach(fuzzDevice, "bacnet-device-device", 400);
 }
+
+// ── boundary tests from the whole-module mutation run (second half) ───────────
+//
+// Expected values are worked out by hand from clause 13.3 (the event
+// algorithms) and clause 15.9 (value types), not read back from the code.
+
+test "OUT_OF_RANGE: each limit, its deadband and its enable bit decide the state" {
+    const S = types.EventState;
+    // hi 100, lo 0, deadband 5, both limits enabled.
+    const w = struct {
+        fn f(st: S, pv: f32, hi_en: bool, lo_en: bool) ?S {
+            return rangeWant(st, pv, 100, 0, 5, hi_en, lo_en);
+        }
+    }.f;
+    // normal: strictly above the high limit, strictly below the low one, and only if enabled.
+    try testing.expectEqual(@as(?S, null), w(.normal, 100, true, true));
+    try testing.expectEqual(@as(?S, .high_limit), w(.normal, 100.5, true, true));
+    try testing.expectEqual(@as(?S, null), w(.normal, 200, false, true));
+    try testing.expectEqual(@as(?S, null), w(.normal, 0, true, true));
+    try testing.expectEqual(@as(?S, .low_limit), w(.normal, -1, true, true));
+    try testing.expectEqual(@as(?S, null), w(.normal, -1, true, false));
+    // high_limit: back to normal below hi - db (not at it), directly to low when below lo.
+    try testing.expectEqual(@as(?S, null), w(.high_limit, 95, true, true));
+    try testing.expectEqual(@as(?S, .normal), w(.high_limit, 94.5, true, true));
+    try testing.expectEqual(@as(?S, .normal), w(.high_limit, 200, false, true)); // high limit disabled
+    try testing.expectEqual(@as(?S, .normal), w(.high_limit, 0, true, true)); // 0 is not below lo
+    try testing.expectEqual(@as(?S, .low_limit), w(.high_limit, -1, true, true));
+    try testing.expectEqual(@as(?S, .normal), w(.high_limit, -1, true, false)); // low limit disabled
+    // low_limit: back to normal above lo + db (not at it), directly to high above hi.
+    try testing.expectEqual(@as(?S, null), w(.low_limit, 5, true, true));
+    try testing.expectEqual(@as(?S, null), w(.low_limit, 3, true, true));
+    try testing.expectEqual(@as(?S, null), w(.low_limit, -3, true, true));
+    try testing.expectEqual(@as(?S, .normal), w(.low_limit, 5.5, true, true));
+    try testing.expectEqual(@as(?S, .normal), w(.low_limit, -50, true, false)); // low limit disabled
+    try testing.expectEqual(@as(?S, .normal), w(.low_limit, 100, true, true)); // 100 is not above hi
+    try testing.expectEqual(@as(?S, .high_limit), w(.low_limit, 101, true, true));
+    try testing.expectEqual(@as(?S, .normal), w(.low_limit, 101, false, true)); // high limit disabled
+    // Other states ask for nothing.
+    try testing.expectEqual(@as(?S, null), w(.offnormal, 1000, true, true));
+}
+
+test "UNSIGNED_RANGE: no deadband, back to normal as soon as inside both limits" {
+    const S = types.EventState;
+    const w = struct {
+        fn f(st: S, pv: u64, hi: u64, lo: u64, hi_en: bool, lo_en: bool) ?S {
+            return unsignedRangeWant(st, pv, hi, lo, hi_en, lo_en);
+        }
+    }.f;
+    try testing.expectEqual(@as(?S, null), w(.normal, 100, 100, 10, true, true));
+    try testing.expectEqual(@as(?S, .high_limit), w(.normal, 101, 100, 10, true, true));
+    try testing.expectEqual(@as(?S, null), w(.normal, 200, 100, 10, false, true));
+    try testing.expectEqual(@as(?S, null), w(.normal, 10, 100, 10, true, true));
+    try testing.expectEqual(@as(?S, .low_limit), w(.normal, 9, 100, 10, true, true));
+    try testing.expectEqual(@as(?S, null), w(.normal, 0, 100, 10, true, false));
+    // Both conditions at once (a limit pair that crosses): the high limit is judged first.
+    try testing.expectEqual(@as(?S, .high_limit), w(.normal, 15, 10, 20, true, true));
+    // high_limit: below the low limit goes straight to low_limit, inside both is normal, above stays.
+    try testing.expectEqual(@as(?S, .low_limit), w(.high_limit, 9, 100, 10, true, true));
+    try testing.expectEqual(@as(?S, .normal), w(.high_limit, 50, 100, 10, true, true));
+    try testing.expectEqual(@as(?S, null), w(.high_limit, 101, 100, 10, true, true));
+    // low_limit: above the high limit goes straight to high_limit; inside is normal; below stays.
+    try testing.expectEqual(@as(?S, .high_limit), w(.low_limit, 200, 100, 10, true, true));
+    try testing.expectEqual(@as(?S, .normal), w(.low_limit, 50, 100, 10, true, true));
+    try testing.expectEqual(@as(?S, null), w(.low_limit, 9, 100, 10, true, true));
+}
+
+test "CHANGE_OF_STATE helpers: normal and offnormal follow the hit, a Boolean, an Unsigned and an Enumerated match their own choice" {
+    const S = types.EventState;
+    try testing.expectEqual(@as(?S, .offnormal), stateWant(.normal, true));
+    try testing.expectEqual(@as(?S, null), stateWant(.normal, false));
+    try testing.expectEqual(@as(?S, null), stateWant(.offnormal, true));
+    try testing.expectEqual(@as(?S, .normal), stateWant(.offnormal, false));
+    try testing.expectEqual(@as(?S, null), stateWant(.high_limit, true));
+    try testing.expectEqual(@as(?S, null), stateWant(.high_limit, false));
+
+    const PS = events.PropertyState;
+    // Boolean value true is choice 0 with value 1.
+    try testing.expect(stateMatches(.{ .boolean = true }, .{ .choice = PS.boolean_value, .value = 1 }));
+    try testing.expect(!stateMatches(.{ .boolean = true }, .{ .choice = PS.binary_value, .value = 1 }));
+    try testing.expect(!stateMatches(.{ .boolean = true }, .{ .choice = PS.boolean_value, .value = 0 }));
+    // Unsigned is choice 11 (unsigned-value).
+    try testing.expect(stateMatches(.{ .unsigned = 7 }, .{ .choice = PS.unsigned_value, .value = 7 }));
+    try testing.expect(!stateMatches(.{ .unsigned = 7 }, .{ .choice = PS.binary_value, .value = 7 }));
+    try testing.expect(!stateMatches(.{ .unsigned = 7 }, .{ .choice = PS.unsigned_value, .value = 8 }));
+    // An Enumerated matches any choice but the Boolean and the Unsigned ones.
+    try testing.expect(stateMatches(.{ .enumerated = 3 }, .{ .choice = PS.binary_value, .value = 3 }));
+    try testing.expect(!stateMatches(.{ .enumerated = 3 }, .{ .choice = PS.binary_value, .value = 4 }));
+    try testing.expect(!stateMatches(.{ .enumerated = 3 }, .{ .choice = PS.boolean_value, .value = 3 }));
+    try testing.expect(!stateMatches(.{ .enumerated = 3 }, .{ .choice = PS.unsigned_value, .value = 3 }));
+    try testing.expect(!stateMatches(.{ .real = 3 }, .{ .choice = PS.binary_value, .value = 3 }));
+}
+
+test "value comparison and parsing: same kind and same value, 32-bit limits, no trailing octets" {
+    try testing.expect(valueEql(.{ .boolean = true }, .{ .boolean = true }));
+    try testing.expect(!valueEql(.{ .boolean = true }, .{ .boolean = false }));
+    try testing.expect(!valueEql(.{ .boolean = true }, .{ .unsigned = 1 }));
+    try testing.expect(valueEql(.{ .unsigned = 5 }, .{ .unsigned = 5 }));
+    try testing.expect(!valueEql(.{ .unsigned = 5 }, .{ .unsigned = 6 }));
+    try testing.expect(!valueEql(.{ .unsigned = 5 }, .{ .enumerated = 5 }));
+    try testing.expect(valueEql(.{ .real = 1.5 }, .{ .real = 1.5 }));
+    try testing.expect(!valueEql(.{ .real = 1.5 }, .{ .real = 2.5 }));
+    try testing.expect(!valueEql(.{ .real = 1.5 }, .{ .double = 1.5 }));
+    try testing.expect(valueEql(.{ .enumerated = 2 }, .{ .enumerated = 2 }));
+    try testing.expect(!valueEql(.{ .enumerated = 2 }, .{ .enumerated = 3 }));
+
+    var buf: [16]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try w.appUnsigned(0xFFFF_FFFF);
+    try testing.expectEqual(@as(u32, 0xFFFF_FFFF), Value.parse(w.written()).?.unsigned);
+    w = tag.Writer.init(&buf);
+    try w.appUnsigned(0x1_0000_0000);
+    try testing.expect(Value.parse(w.written()) == null);
+    w = tag.Writer.init(&buf);
+    try w.appSigned(std.math.minInt(i32));
+    try testing.expectEqual(@as(i32, std.math.minInt(i32)), Value.parse(w.written()).?.signed);
+    w = tag.Writer.init(&buf);
+    try w.appSigned(std.math.maxInt(i32));
+    try testing.expectEqual(@as(i32, std.math.maxInt(i32)), Value.parse(w.written()).?.signed);
+    w = tag.Writer.init(&buf);
+    try w.appSigned(@as(i64, std.math.maxInt(i32)) + 1);
+    try testing.expect(Value.parse(w.written()) == null);
+    w = tag.Writer.init(&buf);
+    try w.appSigned(@as(i64, std.math.minInt(i32)) - 1);
+    try testing.expect(Value.parse(w.written()) == null);
+    // Two values in a row are not one value.
+    w = tag.Writer.init(&buf);
+    try w.appUnsigned(1);
+    try w.appUnsigned(2);
+    try testing.expect(Value.parse(w.written()) == null);
+}
+
+test "inUnsignedList and maskedEql: wrong kinds never match, different lengths never match" {
+    var buf: [16]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try w.appUnsigned(3);
+    try w.appUnsigned(9);
+    const list: Value = .{ .raw = w.written() };
+    try testing.expect(inUnsignedList(list, .{ .unsigned = 9 }));
+    try testing.expect(!inUnsignedList(list, .{ .unsigned = 4 }));
+    try testing.expect(!inUnsignedList(list, .{ .enumerated = 9 }));
+    try testing.expect(!inUnsignedList(.{ .unsigned = 9 }, .{ .unsigned = 9 }));
+
+    const mask: tag.BitString = .{ .unused_bits = 0, .bytes = &.{0x00} };
+    const one: tag.BitString = .{ .unused_bits = 0, .bytes = &.{0xFF} };
+    const two: tag.BitString = .{ .unused_bits = 0, .bytes = &.{ 0xFF, 0xFF } };
+    try testing.expect(!maskedEql(one, two, mask));
+    try testing.expect(maskedEql(one, one, mask));
+    // Under a mask only the masked bits count.
+    const m1: tag.BitString = .{ .unused_bits = 0, .bytes = &.{0x80} };
+    try testing.expect(maskedEql(.{ .unused_bits = 0, .bytes = &.{0x80} }, .{ .unused_bits = 0, .bytes = &.{0xBF} }, m1));
+    try testing.expect(!maskedEql(.{ .unused_bits = 0, .bytes = &.{0x80} }, .{ .unused_bits = 0, .bytes = &.{0x00} }, m1));
+}
+
+test "analog OUT_OF_RANGE plan: deadband defaults to 0, limit_enable bit 0 is the low limit and bit 1 the high one" {
+    var props = [_]Property{
+        .{ .id = .present_value, .value = .{ .real = 99.5 } },
+        .{ .id = .high_limit, .value = .{ .real = 100 } },
+        .{ .id = .low_limit, .value = .{ .real = 0 } },
+        .{ .id = .limit_enable, .value = .{ .bit_string = .{ .unused_bits = 6, .bytes = &.{0xC0} } } },
+    };
+    var obj: Object = .{ .id = .{ .type = .analog_input, .instance = 1 }, .properties = &props };
+    // No deadband property: 99.5 is below 100 - 0, so a high-limit alarm clears.
+    try testing.expectEqual(@as(?types.EventState, .normal), planAnalog(&obj, .high_limit).?.want);
+    // Only the low limit enabled (bit 0): a high value is not an alarm.
+    props[3].value = .{ .bit_string = .{ .unused_bits = 6, .bytes = &.{0x80} } };
+    props[0].value = .{ .real = 150 };
+    try testing.expectEqual(@as(?types.EventState, null), planAnalog(&obj, .normal).?.want);
+    props[0].value = .{ .real = -5 };
+    try testing.expectEqual(@as(?types.EventState, .low_limit), planAnalog(&obj, .normal).?.want);
+    // Only the high limit enabled (bit 1): a low value is not an alarm.
+    props[3].value = .{ .bit_string = .{ .unused_bits = 6, .bytes = &.{0x40} } };
+    try testing.expectEqual(@as(?types.EventState, null), planAnalog(&obj, .normal).?.want);
+    props[0].value = .{ .real = 150 };
+    try testing.expectEqual(@as(?types.EventState, .high_limit), planAnalog(&obj, .normal).?.want);
+}
+
+test "binary and multi-state plans need the value kinds the standard gives them" {
+    var bprops = [_]Property{
+        .{ .id = .present_value, .value = .{ .unsigned = 1 } },
+        .{ .id = .alarm_value, .value = .{ .enumerated = 1 } },
+    };
+    var bo: Object = .{ .id = .{ .type = .binary_input, .instance = 1 }, .properties = &bprops };
+    try testing.expect(planBinary(&bo, .normal) == null);
+    bprops[0].value = .{ .enumerated = 1 };
+    try testing.expectEqual(@as(?types.EventState, .offnormal), planBinary(&bo, .normal).?.want);
+    bprops[1].value = .{ .unsigned = 1 };
+    try testing.expect(planBinary(&bo, .normal) == null);
+
+    var list: [4]u8 = undefined;
+    var w = tag.Writer.init(&list);
+    try w.appUnsigned(2);
+    var mprops = [_]Property{
+        .{ .id = .present_value, .value = .{ .enumerated = 2 } },
+        .{ .id = .alarm_values, .value = .{ .raw = w.written() } },
+    };
+    var mo: Object = .{ .id = .{ .type = .multi_state_input, .instance = 1 }, .properties = &mprops };
+    try testing.expect(planMultiState(&mo, .normal) == null);
+    mprops[0].value = .{ .unsigned = 2 };
+    try testing.expectEqual(@as(?types.EventState, .offnormal), planMultiState(&mo, .normal).?.want);
+}
+
+test "EventData.sync publishes the acknowledged transitions as a three-bit BitString" {
+    var ed: EventData = .{};
+    var props = [_]Property{
+        .{ .id = .event_state, .value = .null },
+        .{ .id = .acked_transitions, .value = .null },
+        .{ .id = .event_time_stamps, .value = .null },
+    };
+    ed.acked = .{ .bits = 0b101 };
+    ed.sync(&props);
+    // bit 0 is the most significant of the octet: 1 0 1 -> 1010 0000, five unused bits.
+    try testing.expectEqual(@as(u3, 5), props[1].value.bit_string.unused_bits);
+    try testing.expectEqual(@as(u8, 0xA0), props[1].value.bit_string.bytes[0]);
+    try testing.expectEqual(@as(u32, 0), props[0].value.enumerated);
+}

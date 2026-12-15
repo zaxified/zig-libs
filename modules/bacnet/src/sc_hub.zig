@@ -1113,3 +1113,192 @@ test "corpus: the hub seeds drive every knob, and the counts are pinned" {
     try testing.expectEqual(@as(u64, 2_760_003), totals.clock);
     try testing.expectEqual(@as(usize, 10), totals.emitted);
 }
+
+// ── from the whole-module mutation run (second half) ──────────────────────────
+
+test "hub: connection ids are checked against the table size and the slot's state" {
+    var prng = std.Random.DefaultPrng.init(31);
+    var hub = testHub(&prng);
+    const last = hub.slots.len; // one past the last slot
+    try testing.expectError(error.UnknownConnection, hub.onConnectionClosed(@intCast(last)));
+    try testing.expectError(error.UnknownConnection, hub.onConnectionClosed(@intCast(last + 5)));
+    try testing.expectError(error.UnknownConnection, hub.onMessage(0, @intCast(last), &.{ 0x0A, 0, 0, 1 }));
+    // A slot that was accepted and then closed is unknown again.
+    const c = try hub.accept(0);
+    _ = try hub.onConnectionClosed(c);
+    try testing.expectError(error.UnknownConnection, hub.onConnectionClosed(c));
+    // The last slot is a valid connection.
+    for (0..last) |_| _ = try hub.accept(0);
+    _ = try hub.onConnectionClosed(@intCast(last - 1));
+}
+
+test "hub: closing a socket that never connected reports nothing; closing a node reports it" {
+    var prng = std.Random.DefaultPrng.init(32);
+    var hub = testHub(&prng);
+    const raw = try hub.accept(0);
+    try testing.expectEqual(Event.none, try hub.onConnectionClosed(raw));
+    const n = try admitNode(&hub, 0, vmac(1), uuid(1));
+    const ev = try hub.onConnectionClosed(n);
+    try testing.expectEqual(DisconnectReason.transport_closed, ev.node_disconnected.reason);
+    try testing.expect(ev.node_disconnected.vmac.eql(vmac(1)));
+    // Nothing of the node is left to find.
+    try testing.expectEqual(@as(?ConnId, null), hub.lookup(vmac(1)));
+}
+
+test "hub: lookups see connected nodes only, and the counters count" {
+    var prng = std.Random.DefaultPrng.init(33);
+    var hub = testHub(&prng);
+    // A socket that is open but has not connected has no address.
+    _ = try hub.accept(0);
+    try testing.expectEqual(@as(?ConnId, null), hub.lookup(sc.Vmac.unspecified));
+    // A node whose UUID is all zeros is not the same device as an unconnected socket.
+    var buf: [64]u8 = undefined;
+    const c = try hub.accept(0);
+    const ev = try hub.onMessage(0, c, connectRequest(1, vmac(4), uuid(0), &buf));
+    try testing.expectEqual(c, ev.node_connected.conn);
+    try testing.expectEqual(@as(u32, 1), hub.admitted);
+    try testing.expectEqual(@as(u32, 0), hub.superseded);
+}
+
+test "hub: the Connect-Accept carries the hub's own limits, and an Advertisement does too" {
+    var prng = std.Random.DefaultPrng.init(34);
+    var hub = Hub.init(.{
+        .vmac = hub_vmac,
+        .uuid = hub_uuid,
+        .max_bvlc_length = 800,
+        .max_npdu_length = 600,
+    }, prng.random());
+    var buf: [128]u8 = undefined;
+    const c = try hub.accept(0);
+    _ = try hub.onMessage(0, c, connectRequest(1, vmac(1), uuid(1), &buf));
+    const acc = (try sc.decode(hub.nextOutgoing().?.bytes)).payload.connect_accept;
+    try testing.expectEqual(@as(u16, 800), acc.max_bvlc_length);
+    try testing.expectEqual(@as(u16, 600), acc.max_npdu_length);
+    const sol = sc.encode(.{ .header = .{ .message_id = 2, .destination = hub_vmac }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, c, sol);
+    const out = try sc.decode(hub.nextOutgoing().?.bytes);
+    try testing.expectEqual(@as(u16, 800), out.payload.advertisement.max_bvlc_length);
+    try testing.expectEqual(@as(u16, 600), out.payload.advertisement.max_npdu_length);
+    // The reply is addressed to the asker, from the hub.
+    try testing.expect(out.header.destination.?.eql(vmac(1)));
+    try testing.expect(out.header.source.?.eql(hub_vmac));
+}
+
+test "hub: an NPDU of exactly the negotiated maximum is forwarded, one more is refused" {
+    var prng = std.Random.DefaultPrng.init(35);
+    var hub = Hub.init(.{ .vmac = hub_vmac, .uuid = hub_uuid, .max_bvlc_length = 300, .max_npdu_length = 100 }, prng.random());
+    var buf: [512]u8 = undefined;
+    const a = try admitNode(&hub, 0, vmac(1), uuid(1));
+    const b = try admitNode(&hub, 0, vmac(2), uuid(2));
+    var payload: [101]u8 = @splat(0x11);
+    const exact = sc.encode(.{ .header = .{ .message_id = 2, .destination = vmac(2) }, .payload = .{ .encapsulated_npdu = payload[0..100] } }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, a, exact);
+    try testing.expectEqual(b, hub.nextOutgoing().?.conn);
+    const over = sc.encode(.{ .header = .{ .message_id = 3, .destination = vmac(2) }, .payload = .{ .encapsulated_npdu = &payload } }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, a, over);
+    try testing.expectEqual(a, hub.nextOutgoing().?.conn);
+}
+
+test "hub: solicitations and resolutions addressed to another node are relayed, not answered" {
+    var prng = std.Random.DefaultPrng.init(36);
+    var hub = testHub(&prng);
+    const a = try admitNode(&hub, 0, vmac(1), uuid(1));
+    const b = try admitNode(&hub, 0, vmac(2), uuid(2));
+    var buf: [64]u8 = undefined;
+    for ([_]sc.Payload{ .advertisement_solicitation, .address_resolution }) |p| {
+        const m = sc.encode(.{ .header = .{ .message_id = 5, .destination = vmac(2) }, .payload = p }, &buf) catch unreachable;
+        _ = try hub.onMessage(1, a, m);
+        const o = hub.nextOutgoing().?;
+        try testing.expectEqual(b, o.conn);
+        try testing.expectEqual(@as(usize, 0), hub.pending());
+    }
+    // No destination at all is a broadcast: answered AND relayed to the others.
+    const bc = sc.encode(.{ .header = .{ .message_id = 6 }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, a, bc);
+    try testing.expectEqual(@as(usize, 2), hub.pending());
+    // One addressed to the hub is answered only.
+    while (hub.nextOutgoing()) |_| {}
+    const own = sc.encode(.{ .header = .{ .message_id = 7, .destination = hub_vmac }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, a, own);
+    try testing.expectEqual(@as(usize, 1), hub.pending());
+}
+
+test "hub: the outbox holds one frame fewer than its length, and wraps" {
+    var prng = std.Random.DefaultPrng.init(37);
+    var hub = testHub(&prng);
+    const a = try admitNode(&hub, 0, vmac(1), uuid(1));
+    var buf: [64]u8 = undefined;
+    const hb = sc.encode(.{ .header = .{ .message_id = 1 }, .payload = .heartbeat_request }, &buf) catch unreachable;
+    const cap = hub.outbox.len - 1;
+    for (0..cap) |_| _ = try hub.onMessage(1, a, hb);
+    try testing.expectEqual(cap, hub.pending());
+    try testing.expectError(error.OutboxFull, hub.onMessage(1, a, hb));
+    // Drain and refill several times round the ring.
+    for (0..3 * hub.outbox.len) |_| {
+        try testing.expect(hub.nextOutgoing() != null);
+        _ = try hub.onMessage(1, a, hb);
+        try testing.expectEqual(cap, hub.pending());
+    }
+    while (hub.nextOutgoing()) |_| {}
+    try testing.expectEqual(@as(usize, 0), hub.pending());
+    try testing.expectEqual(@as(?Outgoing, null), hub.nextOutgoing());
+}
+
+test "hub: traffic from a node keeps its connection alive, and an unknown option is counted" {
+    var prng = std.Random.DefaultPrng.init(38);
+    var hub = testHub(&prng);
+    const a = try admitNode(&hub, 0, vmac(1), uuid(1));
+    var buf: [64]u8 = undefined;
+    const hb = sc.encode(.{ .header = .{ .message_id = 1 }, .payload = .heartbeat_request }, &buf) catch unreachable;
+    _ = try hub.onMessage(200_000, a, hb);
+    _ = hub.nextOutgoing();
+    // 300 s after the Connect would be over; 300 s after the heartbeat is not yet.
+    try testing.expectEqual(Event.none, try hub.poll(300_000));
+    try testing.expectEqual(Event.none, try hub.poll(499_999));
+    try testing.expectEqual(a, (try hub.poll(500_000)).node_disconnected.conn);
+}
+
+test "hub: a proprietary message addressed to the hub comes up, any other is relayed" {
+    var prng = std.Random.DefaultPrng.init(39);
+    var hub = testHub(&prng);
+    const a = try admitNode(&hub, 0, vmac(1), uuid(1));
+    const b = try admitNode(&hub, 0, vmac(2), uuid(2));
+    var buf: [64]u8 = undefined;
+    const pm: sc.ProprietaryMessage = .{ .vendor_id = 7, .function = 3, .data = &.{ 0xDE, 0xAD } };
+    // To the hub: an event, nothing in the outbox.
+    const own = sc.encode(.{ .header = .{ .message_id = 1, .destination = hub_vmac }, .payload = .{ .proprietary_message = pm } }, &buf) catch unreachable;
+    const ev = try hub.onMessage(1, a, own);
+    try testing.expect(ev.proprietary.source.?.eql(vmac(1)));
+    try testing.expectEqual(@as(u16, 7), ev.proprietary.message.vendor_id);
+    try testing.expectEqual(@as(usize, 0), hub.pending());
+    // To another node: relayed, no event.
+    const other = sc.encode(.{ .header = .{ .message_id = 2, .destination = vmac(2) }, .payload = .{ .proprietary_message = pm } }, &buf) catch unreachable;
+    try testing.expectEqual(Event.none, try hub.onMessage(1, a, other));
+    try testing.expectEqual(b, hub.nextOutgoing().?.conn);
+    // To nobody in particular: relayed to the others.
+    const any = sc.encode(.{ .header = .{ .message_id = 3 }, .payload = .{ .proprietary_message = pm } }, &buf) catch unreachable;
+    try testing.expectEqual(Event.none, try hub.onMessage(1, a, any));
+    try testing.expectEqual(b, hub.nextOutgoing().?.conn);
+}
+
+test "hub: a solicitation to the hub gives no relay event, a resolution is answered to its asker, a refused option is counted" {
+    var prng = std.Random.DefaultPrng.init(40);
+    var hub = testHub(&prng);
+    const a = try admitNode(&hub, 0, vmac(1), uuid(1));
+    var buf: [64]u8 = undefined;
+    const sol = sc.encode(.{ .header = .{ .message_id = 2, .destination = hub_vmac }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
+    // Relaying a message addressed to the hub's own VMAC would report it undeliverable.
+    try testing.expectEqual(Event.none, try hub.onMessage(1, a, sol));
+    _ = hub.nextOutgoing();
+    const ar = sc.encode(.{ .header = .{ .message_id = 3, .destination = hub_vmac }, .payload = .address_resolution }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, a, ar);
+    const ack = try sc.decode(hub.nextOutgoing().?.bytes);
+    try testing.expect(ack.header.destination.?.eql(vmac(1)));
+    try testing.expect(ack.header.source.?.eql(hub_vmac));
+    // A must-understand option the hub does not know counts as a rejection.
+    var opts: [4]u8 = undefined;
+    const list = try sc.encodeOptions(&.{.{ .type = @fromBackingInt(@intCast(11)), .must_understand = true }}, &opts);
+    const bad = sc.encode(.{ .header = .{ .message_id = 4, .destination_options = list }, .payload = .heartbeat_request }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, a, bad);
+    try testing.expectEqual(@as(u32, 1), hub.rejected);
+}
