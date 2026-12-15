@@ -6,7 +6,7 @@
 
 **Scope:** core — Standard Webhooks / svix-webhooks v2.6.0 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-20 (123/125, 2 eq) · src fa984b7a537bfcd5
+**Audit:** review 2026-10-04 · mutation 2026-11-20 (123/125, 2 eq) · src ec944f20e660c8ce
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, WEBHOOKSIG_FUZZ) · ct 2026-11-13 (ctgrind: verify 0 in-file = the signature comparison and HMAC under a tainted secret raise no branch of the module (sha256/sha1/sha512, hex/base64, rotation set, Stripe, Slack, Standard Webhooks); sign 77 = the public MAC through the hex/base64 encoders; keys 1 = the SP/TAB trim of the `whsec_` text; ed25519 30 = public-signature base64 22, trims 2, std `rejectIdentity` 5, the embedded-public-half compare 1; itemised in `scripts/checks/ctgrind-expected.tsv`) · panic 2026-11-13 (sweep of every pub entry point: `Verifier.init`'s option preconditions were `std.debug.assert`, now `error.InvalidOptions`; no request-data crash found)
 
@@ -118,6 +118,7 @@ not zeroize it.
 - **Dead stack:** `src/burn.zig` runs every secret-touching entry point one frame down and burns it;
   `src/stackprobe_test.zig` and `src/stackprobe2_test.zig` (`standard.encodeSecret`) probe residue and the HMAC key /
   Ed25519 secret as needles (ReleaseFast only).
+- **Source re-pin 2026-12-15 (no run):** since the 2026-11-20 mutation run (`a30a978ae`) the changes under `src/` are comments and tests only: `c41597c24`, `e4d2afb42` (current-state doc comments and removed date remnants in `root.zig`, `burn.zig`, `fuzz_test.zig`, `sweep_test.zig`), `590ea67a0` and `d9939a885` (the new `stackprobe3_test.zig`, probes added to `stackprobe_test.zig`, the `_ = @import(...)` line in the `test {}` block of `root.zig`). No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation
   run and the delta runs after it. The last whole-module run put 125 mutants over `src/root.zig` (signature compare,
   timestamp window, header parse, key-count and signature-count caps, `Verifier.init` contracts, the middleware): 123 killed,

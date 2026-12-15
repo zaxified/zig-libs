@@ -6,7 +6,7 @@
 
 **Scope:** core — pyotp and pquerna/otp (surveyed 2026-09-30); raised from mvp 2026-09-30 with base32 secrets + `otpauth://` parse/format
 
-**Audit:** review 2026-07-18 · mutation 2026-11-21 (157/160, 3 eq) · src 718db0c8f588fdba
+**Audit:** review 2026-07-18 · mutation 2026-11-21 (157/160, 3 eq) · src 88437129baafe40b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OTP_FUZZ) · ct 2026-10-10 (ctgrind: secret through hotp/totp/fmt/verify, SHA-1/256/512, `code` 0 in-file after the truncation fix (was 18); `uri` 0 after base32 went constant-time (was 8))
 **Performance:** not measured
@@ -153,6 +153,7 @@ Format: Google Authenticator "Key Uri Format"
 - **ctgrind:** `scripts/checks/ctgrind.sh otp`, rows `code` (the secret through
   hotp/totp/fmt/verify, SHA-1/256/512) and `uri` (`otpauth.format` and `totpCode`).
 - **Dead stack:** `src/stackprobe_test.zig` (ReleaseFast).
+- **Source re-pin 2026-12-15 (no run):** since the 2026-11-21 mutation run (`794764d82`) the only changes under `src/` are the new `stackprobe2_test.zig` and its one-line `_ = @import(...)` in the `test {}` block of `root.zig` (`590ea67a0`, dead-stack coverage sweep). No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it. Mutants behind the
   comptime `Hmac` type selection cannot be switched at run time; every RFC vector
