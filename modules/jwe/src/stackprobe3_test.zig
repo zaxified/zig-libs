@@ -122,7 +122,7 @@ test "STACKPROBE: jwe key-management and content-encryption primitives leave no 
 // every entry point (a control that only re-seeds shows it). Hence the state is copied global-to-global
 // (`json_gen = json_gen0`), which leaves no temporary on the stack.
 
-const page = std.heap.page_allocator;
+const page = std.heap.page_allocator; // global-alloc-ok: the probed entry points run on the probe worker; testing.allocator is not usable there and the heap is not what the probe measures
 const kek_a: [16]u8 = .{ 0x11, 0x92, 0x23, 0xb4, 0x45, 0xd6, 0x67, 0xf8, 0x09, 0x9a, 0x2b, 0xbc, 0x4d, 0xde, 0x6f, 0xe0 };
 const kek_b: [16]u8 = .{ 0x71, 0x02, 0x93, 0x24, 0xb5, 0x46, 0xd7, 0x68, 0xf9, 0x0a, 0x9b, 0x2c, 0xbd, 0x4e, 0xdf, 0x60 };
 var json_cek: [16]u8 = undefined;
