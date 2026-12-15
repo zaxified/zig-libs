@@ -329,6 +329,21 @@ test "an answer whose tree would hold more than the budget is refused, one that 
     try testing.expectError(error.BodyTooLarge, whoami(&short, arena.allocator(), &refusal));
 }
 
+test "the largest answer read is max_response bytes: that many are read, one more is not" {
+    const text = try manyZeros(3); // "[0,0,0]"
+    defer testing.allocator.free(text);
+    var canned: Canned = .{ .body = text };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var refusal: Refusal = undefined;
+    var exact = try canned.open(.{ .max_response = text.len });
+    defer exact.deinit();
+    try whoami(&exact, arena.allocator(), &refusal);
+    var less = try canned.open(.{ .max_response = text.len - 1 });
+    defer less.deinit();
+    try testing.expectError(error.BodyTooLarge, whoami(&less, arena.allocator(), &refusal));
+}
+
 test "the budget refuses at its limit, counts nothing back, and tells itself from the child's end" {
     const Budget = @import("budget.zig").Budget;
     var b: Budget = .init(testing.allocator, 100);

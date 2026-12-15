@@ -1158,3 +1158,133 @@ test "no code, verifier or token is left in freed memory" {
         return error.TestUnexpectedResult;
     }
 }
+
+// ── closed by the mutation run of 2026-12-15 ────────────────────────────────
+
+test "a client ID is the characters %x20-7E (RFC 6749 appendix A.1)" {
+    try testing.expect(oauth.isClientId("a ~"));
+    try testing.expect(oauth.isClientId("s6BhdRkqt3"));
+    try testing.expect(!oauth.isClientId(""));
+    try testing.expect(!oauth.isClientId("a\x1fb"));
+    try testing.expect(!oauth.isClientId("a\x7fb"));
+    try testing.expect(!oauth.isClientId("caf\xc3\xa9"));
+}
+
+test "a new device ID takes the low five bits of each random byte from 32 letters and digits" {
+    const Fixed = struct {
+        var vtable: std.Io.VTable = undefined;
+        fn random(_: ?*anyopaque, out: []u8) std.Io.RandomSecureError!void {
+            const bytes = [_]u8{ 16, 17, 31, 0, 255, 224, 48, 94, 127, 128, 200, 7 };
+            @memcpy(out, bytes[0..out.len]);
+        }
+    };
+    Fixed.vtable = testing.io.vtable.*;
+    Fixed.vtable.randomSecure = Fixed.random;
+    const io: std.Io = .{ .userdata = testing.io.userdata, .vtable = &Fixed.vtable };
+    // The alphabet is ABCDEFGHJKLMNPQRSTUVWXYZ23456789 (no I, O, 0, 1): 16 is S, 17 T,
+    // 31 and 255 and 127 are 9, 0 and 224 and 128 are A, 48 is S, 94 is 8, 200 is J, 7 is H.
+    const id = try oauth.newDeviceId(io);
+    try testing.expectEqualStrings("ST9A9AS89AJH", &id);
+}
+
+test "a language tag of a translation has letters, digits and hyphens (RFC 7591 section 2.2)" {
+    const gpa = testing.allocator;
+    var r = spec_client;
+    r.translations = &.{.{ .field = .client_name, .language = "en-GB", .text = "My app" }};
+    const body = try r.json(gpa);
+    defer gpa.free(body);
+    try testing.expect(std.mem.find(u8, body, "\"client_name#en-GB\":\"My app\"") != null);
+    r.translations = &.{.{ .field = .client_name, .language = "en_GB", .text = "x" }};
+    try testing.expectError(error.InvalidArgument, r.json(gpa));
+}
+
+test "the HTTP client of a Client wipes its buffers, whatever its options say" {
+    var c: Client = try .init(testing.io, testing.allocator, "https://example.org", .{ .http = .{ .wipe_buffers = false } });
+    defer c.deinit();
+    try testing.expect(c.http_client.options.wipe_buffers);
+}
+
+test "every login, also by OAuth, is another epoch" {
+    var r: Rig = undefined;
+    try r.init(&exchanged, null);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    const m = try metadata(a, metadata_example, false);
+    var login = try r.authorization(&m);
+    defer login.deinit();
+    const before = r.c.epoch;
+    try r.c.finishOAuth(a, &login, callback_example, &r.refusal);
+    try testing.expectEqual(before + 1, r.c.epoch);
+    try r.done();
+}
+
+test "an answer that is no JSON is not a server without OAuth, whatever the refusal says before" {
+    const steps = [_]Step{.{ .url = metadata_step.url, .answer = "not json" }};
+    var r: Rig = undefined;
+    try r.init(&steps, null);
+    defer r.deinit();
+    r.refusal = .{ .status = 404, .errcode = "M_UNRECOGNIZED" };
+    try testing.expectError(error.MalformedAnswer, r.c.oauthMetadata(r.arena.allocator(), &r.refusal));
+    try r.done();
+}
+
+test "a client that does not allow plain http takes no plain http address from a server" {
+    {
+        const steps = [_]Step{.{ .url = metadata_step.url, .answer = tuwunel_metadata }};
+        var r: Rig = undefined;
+        try r.init(&steps, null);
+        defer r.deinit();
+        try testing.expectError(error.MalformedAnswer, r.c.oauthMetadata(r.arena.allocator(), &r.refusal));
+        try r.done();
+    }
+    {
+        // Metadata that somebody else checked less strictly: nothing is sent to it.
+        var r: Rig = undefined;
+        try r.init(&.{}, null);
+        defer r.deinit();
+        const a = r.arena.allocator();
+        const m = try metadata(a, tuwunel_metadata, true);
+        var screen: Screen = .{};
+        try testing.expectError(error.MalformedAnswer, r.c.loginDevice(a, &m, .{ .client_id = "s6BhdRkqt3", .device_id = "AAABBBCCCDDD", .prompt = screen.hook() }, &r.refusal));
+        try testing.expectEqual(0, screen.shown);
+        try r.done();
+    }
+}
+
+test "a login by the device grant without a device ID makes one, and asks for it" {
+    // `Known.io` hands out the random bytes 0, 1, 2, …: the letters at those places.
+    const id = "ABCDEFGHJKLM";
+    const request = "scope=urn%3Amatrix%3Aclient%3Aapi%3A%2A+urn%3Amatrix%3Aclient%3Adevice%3A" ++ id ++ "&client_id=s6BhdRkqt3";
+    const whoami_new = "{\"user_id\":\"@alice:localhost\",\"device_id\":\"" ++ id ++ "\"}";
+    const steps = [_]Step{ post("device", request, 200, device_answer), granted, whoamiStep("IiF1yq4QvhOdS9e2jxFiM22PzznFkATo", 200, whoami_new) };
+    var r: Rig = undefined;
+    try r.init(&steps, null);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    const m = try metadata(a, metadata_example, false);
+    var screen: Screen = .{};
+    try r.c.loginDevice(a, &m, .{ .client_id = "s6BhdRkqt3", .prompt = screen.hook() }, &r.refusal);
+    const s = (try r.c.session()).?;
+    defer r.c.freeSession(s);
+    try testing.expectEqualStrings(id, s.device_id);
+    try r.done();
+}
+
+test "tokens of a device login that cannot be kept are revoked at the revocation endpoint" {
+    const other = "{\"user_id\":\"@alice:localhost\",\"device_id\":\"OTHER\"}";
+    const steps = [_]Step{
+        asked,
+        granted,
+        whoamiStep("IiF1yq4QvhOdS9e2jxFiM22PzznFkATo", 200, other),
+        post("revoke", "token=refresh_FL9uV6mEKuEAp1Tkxtg0wqt7PVpsQKX2&token_type_hint=refresh_token&client_id=s6BhdRkqt3", 200, ""),
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, null);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    const m = try metadata(a, metadata_example, false);
+    var screen: Screen = .{};
+    try testing.expectError(error.MalformedAnswer, r.c.loginDevice(a, &m, .{ .client_id = "s6BhdRkqt3", .device_id = "AAABBBCCCDDD", .prompt = screen.hook() }, &r.refusal));
+    try testing.expectEqual(null, try r.c.session());
+    try r.done();
+}
