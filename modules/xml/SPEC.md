@@ -6,7 +6,7 @@
 
 **Scope:** core — libxml2 2.15 / libexpat 2.8 (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-15 (364/387, 23 eq) · src a2786c87a2b80e44
+**Audit:** review 2026-10-04 · mutation 2026-12-15 (364/387, 23 eq) · src 09bbec28cac3a588
 
 **Hardening:** fuzz 2026-10-04 (360,000 runs clean (XML_FUZZ)) · ct n/a — XML parsing (keyword review, 2026-10-07)
 
