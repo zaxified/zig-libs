@@ -538,6 +538,101 @@ test "fromInfo: maxMsgSize is clamped from below as well as above" {
     try testing.expectEqual(@as(usize, 2048), clientpin.Client.fromInfo(a, h.tr.transport(), h.rnd.random(), info).?.max_response);
 }
 
+// ── whole-module mutation run 2026-12-16 additions ───────────────────────────
+
+test "getinfo.get frees what it allocated on a status error and on a transport failure" {
+    // The testing allocator reports a leaked request or response buffer.
+    var h = harness(&.{&.{0x31}}, "");
+    defer h.deinit();
+    try testing.expectError(error.PinInvalid, getinfo.get(a, h.tr.transport(), 1200));
+    var h2 = harness(&.{&.{ 0x00, 0xa0 }}, "");
+    defer h2.deinit();
+    h2.tr.fail = true;
+    try testing.expectError(error.TransportFailed, getinfo.get(a, h2.tr.transport(), 1200));
+}
+
+test "validateNewPin: RFC 3629 section 4 well-formed UTF-8, every range edge, one code point each" {
+    // Table 3-7 of the RFC: C2..DF 80..BF; E0 A0..BF 80..BF; E1..EC 80..BF x2; ED 80..9F 80..BF;
+    // EE..EF 80..BF x2; F0 90..BF x3; F1..F3 80..BF x3; F4 80..8F 80..BF 80..BF.
+    const valid = [_][]const u8{
+        "\x7f",             "\xc2\x80",         "\xdf\xbf",         "\xe0\xa0\x80",
+        "\xe0\xbf\xbf",     "\xe1\x80\x80",     "\xec\xbf\xbf",     "\xed\x80\x80",
+        "\xed\x9f\xbf",     "\xee\x80\x80",     "\xef\xbf\xbf",     "\xf0\x90\x80\x80",
+        "\xf0\xbf\xbf\xbf", "\xf1\x80\x80\x80", "\xf3\xbf\xbf\xbf", "\xf4\x80\x80\x80",
+        "\xf4\x8f\xbf\xbf",
+    };
+    inline for (valid) |cp| {
+        try clientpin.validateNewPin("abc" ++ cp, 4); // 3 + 1 code points
+        try testing.expectError(error.PinTooShort, clientpin.validateNewPin("abc" ++ cp, 5));
+    }
+    // Everything the table does not list is refused: stray continuation bytes, C0/C1 leads, overlong
+    // forms, surrogates (ED A0..BF), above U+10FFFF (F4 90.., F5..FF), truncated and over-long runs.
+    const invalid = [_][]const u8{
+        "\x80",                 "\xbf",             "\xc0\x80",         "\xc1\xbf",
+        "\xc2",                 "\xc2\x7f",         "\xc2\xc0",         "\xc2\x80\x80",
+        "\xe0\x80\x80",         "\xe0\x9f\xbf",     "\xe0\xa0",         "\xe1\x80\x7f",
+        "\xe1\x80\xc0",         "\xed\xa0\x80",     "\xed\xbf\xbf",     "\xf0\x80\x80\x80",
+        "\xf0\x8f\xbf\xbf",     "\xf0\x90\x80",     "\xf0\x90\x80\x7f", "\xf0\x90\x80\x80\x80",
+        "\xf4\x90\x80\x80",     "\xf4\xbf\xbf\xbf", "\xf5\x80\x80\x80", "\xf7\xbf\xbf\xbf",
+        "\xf8\x88\x80\x80\x80", "\xfe",             "\xff",
+    };
+    inline for (invalid) |bad| {
+        try testing.expectError(error.PinNotUtf8, clientpin.validateNewPin(bad, 4));
+        try testing.expectError(error.PinNotUtf8, clientpin.validateNewPin("abcd" ++ bad, 4));
+        try testing.expectError(error.PinNotUtf8, clientpin.validateNewPin(bad ++ "abcd", 4));
+    }
+}
+
+test "normalizePin: an input of exactly max_normalize_input bytes is taken, an NFC form above it is refused" {
+    const gpa = a;
+    // 1024 ASCII bytes are their own NFC form and exactly fill the output cap.
+    const ok = try clientpin.normalizePin(gpa, strRepeat("1", clientpin.max_normalize_input));
+    defer gpa.free(ok);
+    try testing.expectEqual(@as(usize, clientpin.max_normalize_input), ok.len);
+    // U+0344 (2 bytes) decomposes to U+0308 U+0301 (4 bytes) and stays so in NFC (it is composition-
+    // excluded, UnicodeData.txt 0344;...;0308 0301): 512 of them are 1024 bytes in, 2048 bytes out.
+    try testing.expectError(error.PinTooLong, clientpin.normalizePin(gpa, strRepeat("\u{344}", 512)));
+    // ... and 256 of them (512 bytes in, 1024 out) fit exactly.
+    const fit = try clientpin.normalizePin(gpa, strRepeat("\u{344}", 256));
+    defer gpa.free(fit);
+    try testing.expectEqualStrings(strRepeat("\u{308}\u{301}", 256), fit);
+    // The input bound is on the INPUT: 342 x "e" + U+0301 is 1026 bytes that would compose to 684, and is
+    // refused all the same; 341 pairs (1023 bytes) are taken.
+    try testing.expectError(error.PinTooLong, clientpin.normalizePin(gpa, strRepeat("e\u{301}", 342)));
+    const pairs = try clientpin.normalizePin(gpa, strRepeat("e\u{301}", 341));
+    defer gpa.free(pairs);
+    try testing.expectEqualStrings(strRepeat("\u{e9}", 341), pairs);
+}
+
+test "getKeyAgreement: a coordinate longer than 32 bytes is rejected, not truncated" {
+    const pk = authKey();
+    const g = goodKeyEntries(&pk);
+    var long: [33]u8 = undefined;
+    @memcpy(long[0..32], &pk.x);
+    long[32] = 0x01;
+    const entries_x = [_]MapEntry{ g[0], g[1], g[2], .{ .key = Value.fromI64(-2), .value = .{ .bytes = &long } }, g[4] };
+    var ylong: [33]u8 = undefined;
+    @memcpy(ylong[0..32], &pk.y);
+    ylong[32] = 0x01;
+    const entries_y = [_]MapEntry{ g[0], g[1], g[2], g[3], .{ .key = Value.fromI64(-3), .value = .{ .bytes = &ylong } } };
+    for ([_][]const MapEntry{ &entries_x, &entries_y }) |entries| {
+        const r = try keyResp(entries);
+        defer a.free(r);
+        var h = harness(&.{r}, "");
+        defer h.deinit();
+        try testing.expectError(error.InvalidKeyAgreement, h.client(.one).getKeyAgreement());
+    }
+}
+
+test "changePin enforces the authenticator's minPINLength on the new PIN before any I/O" {
+    var h = harness(&.{}, "");
+    defer h.deinit();
+    var c = h.client(.two);
+    c.min_pin_length = 8;
+    try testing.expectError(error.PinTooShort, c.changePin("1234", "1234567"));
+    try testing.expectEqual(@as(usize, 0), h.tr.requests.items.len);
+}
+
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
 inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
     // One @splat + @bitCast, not a loop: a comptime loop writing into an

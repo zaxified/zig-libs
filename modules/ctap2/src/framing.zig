@@ -252,3 +252,8 @@ test "Transport.transact: a response that fills the buffer exactly is accepted" 
     const got = try t.transact(&.{0x04}, &buf);
     try std.testing.expectEqual(@as(usize, 4), got.len);
 }
+
+test "decodeMap: an allocation failure is OutOfMemory, not a malformed body" {
+    // {1: h'0102'} needs a map entry array from the allocator.
+    try std.testing.expectError(error.OutOfMemory, decodeMap(std.testing.failing_allocator, &.{ 0xa1, 0x01, 0x42, 0x01, 0x02 }));
+}

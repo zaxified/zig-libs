@@ -513,6 +513,7 @@ const FakeHid = struct {
     inject_error: ?u8 = null,
     caps: u8 = 0x04,
     cancels: usize = 0,
+    cancel_len: usize = 99,
 
     fn dev(self: *FakeHid) ReportDevice {
         return .{ .ctx = self, .writeFn = write, .readFn = read };
@@ -561,7 +562,10 @@ const FakeHid = struct {
                 @memcpy(out[1..], m.payload[1..]);
                 try self.push(m.cid, .cbor, out);
             },
-            .cancel => self.cancels += 1, // CANCEL has no response
+            .cancel => {
+                self.cancels += 1; // CANCEL has no response
+                self.cancel_len = m.payload.len;
+            },
             else => try self.push(m.cid, .@"error", &.{0x01}),
         }
     }
@@ -693,6 +697,8 @@ const ScriptDev = struct {
     a: std.mem.Allocator,
     queue: std.ArrayList(Packet) = .empty,
     flood_cid: ?u32 = null,
+    /// Every read is another client's INIT response on the broadcast channel.
+    flood_init: bool = false,
     reads: usize = 0,
 
     fn dev(self: *ScriptDev) ReportDevice {
@@ -710,6 +716,13 @@ const ScriptDev = struct {
     fn read(ctx: *anyopaque, report: *Packet) framing.TransportError!void {
         const self: *ScriptDev = @ptrCast(@alignCast(ctx));
         self.reads += 1;
+        if (self.flood_init) {
+            var resp: [17]u8 = @splat(0);
+            @memset(resp[0..8], 9); // not our nonce
+            var enc = Encoder.init(broadcast_cid, .init, &resp) catch unreachable;
+            _ = enc.next(report);
+            return;
+        }
         if (self.flood_cid) |cid| {
             var enc = Encoder.init(cid, .keepalive, &.{1}) catch unreachable;
             _ = enc.next(report);
@@ -733,6 +746,12 @@ test "Channel: a device that only ever sends other channels' reports is given up
     var ch: Channel = .{ .dev = sd.dev(), .cid = 7 };
     var out: [64]u8 = undefined;
     try testing.expectError(error.TransportFailed, ch.transact(&.{0x04}, &out));
+    try testing.expectEqual(@as(usize, max_foreign_packets + 1), sd.reads);
+}
+
+test "Channel.open: a device that only ever answers other clients' INITs is given up on" {
+    var sd: ScriptDev = .{ .a = testing.allocator, .flood_init = true };
+    try testing.expectError(error.TransportFailed, Channel.open(sd.dev(), .{ 1, 2, 3, 4, 5, 6, 7, 8 }));
     try testing.expectEqual(@as(usize, max_foreign_packets + 1), sd.reads);
 }
 
@@ -1025,4 +1044,5 @@ test "Channel: keep-alive statuses reach the handler in order; cancel is one CAN
     _ = try ch.transact(&.{ 0x04, 0xa0 }, &resp);
     try testing.expectEqualSlices(u8, &.{ 1, 2 }, probe.seen[0..probe.n]);
     try testing.expectEqual(@as(usize, 1), fake.cancels);
+    try testing.expectEqual(@as(usize, 0), fake.cancel_len);
 }

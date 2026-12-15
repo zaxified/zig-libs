@@ -6,7 +6,7 @@
 
 **Scope:** core — python-fido2 2.2.1 `ClientPin` (surveyed 2026-09-30): every clientPIN subcommand of CTAP 2.1 over both protocols, getInfo, CTAPHID framing; the rest of CTAP2 (makeCredential, getAssertion, credential management) is out of this module
 
-**Audit:** review 2026-10-03 · mutation 2026-11-21 (213/216, 3 eq) · src 7e11eb2b6755fd6a
+**Audit:** review 2026-10-03 · mutation 2026-12-16 (449/470, 21 eq) · src 983369ea8e0b3fd0
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, CTAP2_FUZZ) · ct 2026-10-10 (ctgrind: PIN + shared secret through PIN rules, padding, hashing, encrypt/MAC; token decrypt + MAC; `pin` 0 / `token` 0 after replacing std's UTF-8 code-point count (was 1))
 **Performance:** not measured
@@ -170,6 +170,39 @@ are absent), no NFC/BLE framing, and no device transport at all (by design).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it.
 - **Mutation run:** Whole-module mutation run (mutant schemata, ReleaseSafe; 216 mutants over `framing.zig`, `getinfo.zig`, `clientpin.zig` (PIN rules, constant-time UTF-8 count, key-agreement parse, request building, session), `ctaphid.zig`, `status.zig` `check`): 213 killed, 3 equivalent, 0 open. Equivalent: `inRangeMask` shifting by 7 instead of 8 (every range is narrower than 128, so the in-range difference never reaches bit 7); `three` ending at 0xf0 instead of 0xef (0xf0 is already in `four`, and `lead_need` ORs 2 into 3); `Encoder.packetCount` taking the formula instead of the early return at exactly 57 bytes (it gives 1 as well). Not mutated: the comptime status table (its rows are checked against the error set, not against the spec), and the wipes of local PIN buffers (stack only).
+- **Mutation run 2026-12-16 (whole module, replaces the 2026-11-21 card):** 470 mutants (one per condition x operator class)
+  over `framing.zig`, `status.zig`, `getinfo.zig`, `clientpin.zig`, `credential.zig`, `ctaphid.zig`; mutant schemata in
+  ReleaseSafe, one build, then a second build after the new tests. First run: 413 killed, 5 HANG, 52 survived. After the
+  new tests: 442 killed + 7 HANG (a loop that cannot end: the keep-alive / foreign-packet counters and the `attempts`
+  counter of `openSession`) = 449 killed, 21 equivalent or unobservable, 0 open. `root.zig` is a fuzz harness (test code)
+  and has no production mutant.
+  - **New tests** (expected values from the CTAP 2.1 text, RFC 3629 section 4, or hand arithmetic, never from the module's
+    output): the status table of section 8.2 typed out by hand and compared with `check` / `codeOf` (also closes the old
+    "not checked against the spec text" note for the listed rows); `validateNewPin` over the RFC 3629 valid and invalid
+    sequence lists; `normalizePin` at the 1024-byte limit (ASCII, U+0344 decomposition, "e"+U+0301 composition) both sides;
+    a 33-byte key-agreement coordinate; `changePin` below the authenticator's minimum length; `decodeMap` under a failing
+    allocator; `getinfo.get` leak check under the testing allocator on a status error and on a transport failure; user id
+    lengths 1..64; `getAssertions` command byte, `numberOfCredentials` 0 and 64; large-blob key lengths 31/32/33;
+    credential-descriptor members (transports, empty id, duplicate member, missing id/type, non-text name); `getAssertion`
+    pinUvAuthParam refusals; `attestationObject` canonical bytes (nested `attStmt` key order); a flood of foreign INITs
+    ends in `TransportFailed` after `max_foreign_packets + 1` reads; CTAPHID_CANCEL carries no payload; three STACKPROBE
+    tests for `Client.setPin`, `changePin`, `getPinToken` / `getPinUvAuthTokenUsingUv` under both protocols (needles: PIN,
+    PIN hash, platform scalar, shared secret).
+  - **Equivalent (12):** `>> 7` in `inRangeMask` / `zeroMask` (every range is narrower than 128, so the shifted bit is the
+    same); the `0xf0` end of `three`, the `0xf5` end of the f4 mask and the `at_lead` mask drops (only bytes the lead-class
+    `valid` mask already rejects, or leads that are invalid at a continuation position, change); the count bound for byte
+    `0xc0` and `valid != 0` vs `== 0xff` (`valid` is only 0 or 0xff and the count is read only for valid input);
+    `n >= 255` in getinfo (255 is an invalid wire value and skipped anyway); `Token.len < 32` (a token is at most 32 bytes
+    by construction); `packetCount` `<` vs `<=` at 57 (the formula gives 1 at both); the `Assembler` reinit after a foreign
+    INIT (the next INIT overwrites every field).
+  - **Unobservable (9):** two `errdefer`s on paths unreachable after validation (`clientpin.zig` request building); seven
+    `defer secureZero` wipes of callee-local buffers (`pinHash` full, the platform scalar, the PIN-encrypted buffer, two
+    padded PIN buffers, two hashes). Removing all seven wipes at once leaves the ReleaseFast dead-stack probe of `Client`
+    clean, so a single missing wipe cannot show either; seeing them needs a hook between the wipe point and the frame's
+    reuse. The wipes stay as defence in depth.
+  - **Functions without a mutant:** the comptime status table rows (covered by the spec-table test instead), the enum
+    constant tables and `Permissions.toInt` / `Command` / `SubCommand` numbers (covered by the oracle bytes), `ParseError`
+    declarations, the `normalizePin` out-of-memory arm.
 
 ## Non-goals
 
@@ -195,7 +228,8 @@ against the spec's layouts and by round trip (no external CTAPHID capture).
 ## Open
 
 - `status.zig` lists the status codes the author could verify; spec codes 0x16, 0x20, 0x29 and 0x2A (obsolete or
-  removed in CTAP 2.1) are `UnknownStatus`. Not checked against the spec text.
+  removed in CTAP 2.1) are `UnknownStatus`. The listed rows are checked against a hand-typed copy of section 8.2 (2026-12-16);
+  the four omitted codes are still not confirmed against the spec text.
 
 ## Backlog / deferred
 
