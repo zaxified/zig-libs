@@ -732,3 +732,31 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
     };
     return &rep_result;
 }
+
+test "canonicalize: components of max_component_len and a canonical form of max_canonical_len are accepted, one byte more is refused" {
+    const name: [max_component_len]u8 = @splat('n');
+    const key: [max_component_len]u8 = @splat('k');
+    const val: [max_component_len]u8 = @splat('v');
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(testing.allocator);
+
+    // 2 + 1024 + 2 + (2 + 1024 + 2 + 1016) = 3072 = max_canonical_len
+    try canonicalize(testing.allocator, &out, &name, &.{.{ .name = &key, .value = val[0..1016] }});
+    try testing.expectEqual(@as(usize, max_canonical_len), out.items.len);
+    out.clearRetainingCapacity();
+    try testing.expectError(error.SeriesTooLong, canonicalize(testing.allocator, &out, &name, &.{.{ .name = &key, .value = val[0..1017] }}));
+
+    // each component alone may be exactly max_component_len
+    out.clearRetainingCapacity();
+    try canonicalize(testing.allocator, &out, &name, &.{});
+    out.clearRetainingCapacity();
+    try canonicalize(testing.allocator, &out, "n", &.{.{ .name = &key, .value = "v" }});
+    out.clearRetainingCapacity();
+    try canonicalize(testing.allocator, &out, "n", &.{.{ .name = "k", .value = &val }});
+
+    const long: [max_component_len + 1]u8 = @splat('x');
+    out.clearRetainingCapacity();
+    try testing.expectError(error.ComponentTooLong, canonicalize(testing.allocator, &out, &long, &.{}));
+    try testing.expectError(error.ComponentTooLong, canonicalize(testing.allocator, &out, "n", &.{.{ .name = &long, .value = "v" }}));
+    try testing.expectError(error.ComponentTooLong, canonicalize(testing.allocator, &out, "n", &.{.{ .name = "k", .value = &long }}));
+}

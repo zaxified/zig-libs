@@ -6,7 +6,7 @@
 
 **Scope:** parity — Prometheus tsdb v3.15 as an embedded store (labelled series, `=`/`!=`/`=~`/`!~` matchers, label listing, retention by time and bytes, delete by range, compaction with Gorilla encoding, cardinality limit), against tsink, tstorage, VictoriaMetrics; deliberately not: WAL + in-memory head (every commit is durable instead — owner 2026-10-20), PromQL, exemplars/native histograms, mmap (kvtree's) (surveyed 2026-10-20; raised from core)
 
-**Audit:** review 2026-10-04 · mutation 2026-10-04 (102/112, 10 eq) · src ?
+**Audit:** review 2026-10-04 · mutation 2026-12-15 (355/397, 42 eq) · src 13be69f843cc0e45
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, TSDB_FUZZ) · ct n/a — time series store (keyword review, 2026-10-07) · panic 2026-10-30 (sweep of every pub entry point + blind review: on-disk counters/lengths checked at use, chunk options of 0 = default, retention chunk memory bounded, canonical form refused before work, series count valid across own commits; delta audit 39/39)
 
@@ -448,6 +448,16 @@ few samples gains little (the block key dominates, and a 1-sample block costs mo
   windows against a map; key-order property; codec fuzz).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+  2026-12-15 whole-module run (397 mutants over `root.zig`, `codec.zig`, `chunk.zig`; mutant schemata, ReleaseSafe):
+  355 killed (8 of them by a loop that cannot end), 40 equivalent, 2 unobservable, 0 open. The run found 79 survivors
+  of the existing suite; 14 new tests (`audit:` in `root.zig`, one each in `codec.zig` and `chunk.zig`) killed 37 of
+  them: stored values one byte too long, series-count bookkeeping after appends, foreign and malformed keys beside the
+  reverse index, name-prefix matching, coalescing at the 64-sample and 1024-sample limits, a block ending exactly at
+  the retention cutoff, the skip over later blocks of a series, half-open and chunk-capped range deletes, pre-epoch
+  blocks in `deleteSeries`, empty-bucket aggregation, the exact 1024/3072-byte limits of the canonical form. Left:
+  empty commits (kvtree commits nothing for an empty transaction), re-reads of keys the same transaction deleted,
+  rewrites that are byte-identical, and two unobservable ones (no-progress guard of `sweep`; the chunk in which a raw
+  sample shadowing a capped block's first sample goes in `deleteRangeChunked`) that need an injected stop.
 
 ## Performance
 

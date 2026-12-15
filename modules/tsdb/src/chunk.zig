@@ -1043,3 +1043,10 @@ test "rebind keeps the decode position on a moved copy" {
     }
     try testing.expect((try r.next()) == null);
 }
+
+test "firstTs: a block whose header says zero samples is Corrupt" {
+    var block: [2 + 8]u8 = @splat(0);
+    try testing.expectError(error.Corrupt, firstTs(&block));
+    block[1] = 1; // one sample: the first timestamp is the next 8 bytes
+    try testing.expectEqual(@as(i64, 0), try firstTs(&block));
+}
