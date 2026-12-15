@@ -3924,6 +3924,82 @@ test "a pid reaped out-of-band is not signalled: stillOurChild is the gate" {
     try testing.expect(!stillOurChild(pid));
 }
 
+test "deliver: a pid that is not our child is not signalled (a recycled pid, stood in for by a live stranger)" {
+    // The pid-recycling hazard of `stillOurChild`, made real without wrapping
+    // the pid counter: a grandchild whose parent has exited is alive but is
+    // not our child (`ECHILD`), exactly what a recycled pid looks like to
+    // `deliver`. Expected by waitid(2): ECHILD for a process that is not a
+    // child of the caller; kill(2) on it would end it.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+
+    var out = try run(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "sleep 30 >/dev/null 2>&1 & echo $!" },
+    }, "");
+    defer out.deinit(testing.allocator);
+    const stranger = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, out.stdout, " \n"), 10);
+    defer _ = std.posix.system.kill(stranger, .KILL);
+    try testing.expect(procReallyRunning(stranger));
+    try testing.expect(!stillOurChild(stranger));
+
+    var fake: std.process.Child = undefined;
+    fake.id = stranger;
+    deliver(&fake, .kill, 0);
+    sleepNs(300 * std.time.ns_per_ms);
+    try testing.expect(procReallyRunning(stranger));
+}
+
+fn ignoreUsr1(_: std.posix.SIG) callconv(.c) void {}
+
+test "waitExitNoReap: EINTR is retried, the wait ends with the child's exit" {
+    // waitid(2): a handler installed without SA_RESTART makes a blocked
+    // waitid fail with EINTR; the wait must go on until the child has exited.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    const L = std.os.linux;
+    const act: L.Sigaction = .{ .handler = .{ .handler = ignoreUsr1 }, .mask = L.sigemptyset(), .flags = 0 };
+    var old: L.Sigaction = undefined;
+    _ = L.sigaction(.USR1, &act, &old);
+    defer _ = L.sigaction(.USR1, &old, null);
+
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    ensureChildReaping();
+    var child = try std.process.spawn(io, .{
+        .argv = &.{ "sleep", "1" },
+        .stdin = .close,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    defer _ = waitTolerant(io, &child);
+    const pid = child.id.?;
+
+    const Kick = struct {
+        var stop = std.atomic.Value(bool).init(false);
+        // Keep signalling until the wait is over, so a signal that lands
+        // before `waitid` blocks cannot make this flaky.
+        fn run(tid: L.pid_t) void {
+            const ts: L.timespec = .{ .sec = 0, .nsec = 5_000_000 };
+            while (!stop.load(.acquire)) {
+                _ = L.tgkill(L.getpid(), tid, .USR1);
+                _ = L.nanosleep(&ts, null);
+            }
+        }
+    };
+    Kick.stop.store(false, .release);
+    const th = try std.Thread.spawn(.{}, Kick.run, .{L.gettid()});
+    waitExitNoReap(&child);
+    Kick.stop.store(true, .release);
+    th.join();
+    // `sleep 1` has ended (a zombie, not yet reaped): a wait cut short by a
+    // signal would have returned with the child still running.
+    try testing.expect(childExited(pid));
+}
+
 // ── graceful cancellation ───────────────────────────────────────────────────
 
 /// A shell that prints `ready`, then idles; on SIGTERM it either says
