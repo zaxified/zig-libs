@@ -2124,3 +2124,270 @@ test "TimeSynchronization carries one date and one time, application-tagged" {
     try testing.expectEqual(@as(u8, 50), back.time.time.hundredths);
     try testing.expectError(error.InvalidParameter, TimeSynchronization.decode(&hex("a47e0b1506" ++ "b40d050932" ++ "00")));
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+// Limits below are the widths the clause 21 productions give each field
+// (Unsigned32, Unsigned16, Unsigned8, priority 1..16, device instance < 2^22).
+
+test "ReadRange: the extreme 32-bit values survive a round trip; an index with no range reads all" {
+    var buf: [96]u8 = undefined;
+    const obj: ObjectId = .{ .type = .trend_log, .instance = 1 };
+    const by_pos: ReadRange = .{ .object = obj, .property = .log_buffer, .range = .{
+        .by_position = .{ .reference_index = std.math.maxInt(u32), .count = std.math.minInt(i32) },
+    } };
+    const p = (try ReadRange.decode(try enc(by_pos, &buf))).range.?.by_position;
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), p.reference_index);
+    try testing.expectEqual(@as(i32, std.math.minInt(i32)), p.count);
+
+    const by_seq: ReadRange = .{ .object = obj, .property = .log_buffer, .range = .{
+        .by_sequence = .{ .sequence_number = std.math.maxInt(u32), .count = std.math.maxInt(i32) },
+    } };
+    const s = (try ReadRange.decode(try enc(by_seq, &buf))).range.?.by_sequence;
+    try testing.expectEqual(@as(u32, std.math.maxInt(u32)), s.sequence_number);
+    try testing.expectEqual(@as(i32, std.math.maxInt(i32)), s.count);
+
+    const idx_only: ReadRange = .{ .object = obj, .property = .log_buffer, .array_index = 3 };
+    const back = try ReadRange.decode(try enc(idx_only, &buf));
+    try testing.expectEqual(@as(?u32, 3), back.array_index);
+    try testing.expect(back.range == null);
+}
+
+test "ReadRange: a position count that does not fit an i32 is InvalidParameter" {
+    var buf: [64]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try w.ctxObjectId(0, .{ .type = .trend_log, .instance = 1 });
+    try w.ctxEnumerated(1, 131);
+    try w.open(3);
+    try w.appUnsigned(1);
+    try w.appSigned(-2147483649); // minInt(i32) - 1
+    try w.close(3);
+    try testing.expectError(error.InvalidParameter, ReadRange.decode(w.written()));
+}
+
+test "WhoHas and WhoIs: both limits or neither, and each at most 2^22 - 1" {
+    var buf: [32]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    const target: WhoHas.Target = .{ .object_id = .{ .type = .device, .instance = 5 } };
+    try testing.expectError(error.InvalidParameter, (WhoHas{ .low = 1, .target = target }).encode(&w));
+    try testing.expectError(error.InvalidParameter, (WhoHas{ .high = 1, .target = target }).encode(&w));
+    // encode: either limit above 2^22 - 1 is refused on its own
+    try testing.expectError(error.InvalidParameter, (WhoIs{ .low = max_instance + 1, .high = 5 }).encode(&w));
+    try testing.expectError(error.InvalidParameter, (WhoIs{ .low = 5, .high = max_instance + 1 }).encode(&w));
+    try (WhoIs{ .low = max_instance, .high = max_instance }).encode(&w);
+    // decode: likewise
+    var hi_bad = tag.Writer.init(&buf);
+    try hi_bad.ctxUnsigned(0, 1);
+    try hi_bad.ctxUnsigned(1, max_instance + 1);
+    try testing.expectError(error.InvalidParameter, WhoIs.decode(hi_bad.written()));
+    var lo_bad = tag.Writer.init(&buf);
+    try lo_bad.ctxUnsigned(0, max_instance + 1);
+    try lo_bad.ctxUnsigned(1, 5);
+    try testing.expectError(error.InvalidParameter, WhoIs.decode(lo_bad.written()));
+}
+
+test "I-Am: Unsigned32 apdu size, Unsigned8 segmentation, Unsigned16 vendor id, each at its limit" {
+    var buf: [64]u8 = undefined;
+    const dev: ObjectId = .{ .type = .device, .instance = 7 };
+    {
+        var w = tag.Writer.init(&buf);
+        try w.appObjectId(dev);
+        try w.appUnsigned(std.math.maxInt(u32));
+        try w.appEnumerated(255);
+        try w.appUnsigned(65535);
+        const ok = try IAm.decode(w.written());
+        try testing.expectEqual(@as(u32, std.math.maxInt(u32)), ok.max_apdu_accepted);
+        try testing.expectEqual(@as(u8, 255), @backingInt(ok.segmentation));
+        try testing.expectEqual(@as(u16, 65535), ok.vendor_id);
+    }
+    const bad = [_][3]u64{
+        .{ @as(u64, std.math.maxInt(u32)) + 1, 0, 0 },
+        .{ 1476, 256, 0 },
+        .{ 1476, 0, 65536 },
+    };
+    for (bad) |b| {
+        var w = tag.Writer.init(&buf);
+        try w.appObjectId(dev);
+        try w.appUnsigned(b[0]);
+        try w.appEnumerated(@intCast(b[1]));
+        try w.appUnsigned(b[2]);
+        try testing.expectError(error.InvalidParameter, IAm.decode(w.written()));
+    }
+}
+
+test "priority 1..16 only: encode and decode refuse 0 and 17" {
+    var buf: [96]u8 = undefined;
+    const obj: ObjectId = .{ .type = .analog_output, .instance = 1 };
+    for ([_]u8{ 0, 17 }) |p| {
+        var w = tag.Writer.init(&buf);
+        const wp: WriteProperty = .{ .object = obj, .property = .present_value, .value = &.{0x00}, .priority = p };
+        try testing.expectError(error.InvalidParameter, wp.encode(&w));
+        var w2 = tag.Writer.init(&buf);
+        var b = WpmRequestBuilder.init(&w2);
+        try b.object(obj);
+        try testing.expectError(error.InvalidParameter, b.property(.{ .property = .present_value, .value = &.{0x00}, .priority = p }));
+        // the same value arriving on the wire, inside a WritePropertyMultiple value list
+        var w3 = tag.Writer.init(&buf);
+        try w3.ctxEnumerated(0, 85);
+        try w3.open(2);
+        try w3.raw(&.{0x00});
+        try w3.close(2);
+        try w3.ctxUnsigned(3, p);
+        var it: PropertyWriteIterator = .{ .r = tag.Reader.init(w3.written()) };
+        try testing.expectError(error.InvalidParameter, it.next());
+    }
+    var w4 = tag.Writer.init(&buf);
+    try w4.ctxEnumerated(0, 85);
+    try w4.open(2);
+    try w4.raw(&.{0x00});
+    try w4.close(2);
+    try w4.ctxUnsigned(3, 16);
+    var ok: PropertyWriteIterator = .{ .r = tag.Reader.init(w4.written()) };
+    try testing.expectEqual(@as(?u8, 16), (try ok.next()).?.priority);
+}
+
+test "a value block is a relinquish only when it is exactly one Null octet" {
+    const obj: ObjectId = .{ .type = .analog_output, .instance = 1 };
+    const cases = [_]struct { value: []const u8, want: bool }{
+        .{ .value = &.{0x00}, .want = true },
+        .{ .value = &.{ 0x00, 0x01 }, .want = false },
+        .{ .value = &.{0x01}, .want = false },
+        .{ .value = &.{}, .want = false },
+    };
+    for (cases) |c| {
+        const wp: WriteProperty = .{ .object = obj, .property = .present_value, .value = c.value };
+        try testing.expectEqual(c.want, wp.isRelinquish());
+        const pw: PropertyWrite = .{ .property = .present_value, .value = c.value };
+        try testing.expectEqual(c.want, pw.isRelinquish());
+    }
+}
+
+test "builders refuse a property outside an open specification, and close it only once" {
+    var buf: [128]u8 = undefined;
+    const obj: ObjectId = .{ .type = .analog_output, .instance = 1 };
+    var w = tag.Writer.init(&buf);
+    var b = WpmRequestBuilder.init(&w);
+    const pw: PropertyWrite = .{ .property = .present_value, .value = &.{0x00}, .priority = 8 };
+    try testing.expectError(error.MissingParameter, b.property(pw));
+    try b.object(obj);
+    try b.property(pw);
+    try b.finish();
+    const done = w.written().len;
+    try b.finish(); // nothing is open: nothing more to close
+    try testing.expectEqual(done, w.written().len);
+    try testing.expectError(error.MissingParameter, b.property(pw));
+
+    var w2 = tag.Writer.init(&buf);
+    var r = RpmRequestBuilder.init(&w2);
+    try testing.expectError(error.MissingParameter, r.property(.{ .property = .present_value }));
+    try r.object(obj);
+    try r.property(.{ .property = .present_value });
+    try r.finish();
+    const done2 = w2.written().len;
+    try r.finish();
+    try testing.expectEqual(done2, w2.written().len);
+    try testing.expectError(error.MissingParameter, r.property(.{ .property = .present_value }));
+
+    var w3 = tag.Writer.init(&buf);
+    var a = RpmAckBuilder.init(&w3);
+    try testing.expectError(error.MissingParameter, a.accessError(.present_value, null, @fromBackingInt(2), @fromBackingInt(32)));
+    try testing.expectError(error.MissingParameter, a.value(.present_value, null, &.{0x00}));
+}
+
+test "array indexes are Unsigned32: 2^32 is refused, never truncated" {
+    var buf: [64]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try w.ctxEnumerated(0, 85);
+    try w.ctxUnsigned(1, @as(u64, std.math.maxInt(u32)) + 1);
+    var it: PropertyWriteIterator = .{ .r = tag.Reader.init(w.written()) };
+    try testing.expectError(error.InvalidParameter, it.next());
+
+    var w2 = tag.Writer.init(&buf);
+    try w2.open(1);
+    try w2.ctxObjectId(0, .{ .type = .analog_output, .instance = 1 });
+    try w2.ctxEnumerated(1, 85);
+    try w2.ctxUnsigned(2, @as(u64, std.math.maxInt(u32)) + 1);
+    try w2.close(1);
+    try testing.expectError(error.InvalidParameter, FirstFailedWrite.decode(w2.written()));
+}
+
+test "passwords: 1..20 UTF-8 characters, a legacy code page is refused" {
+    var buf: [64]u8 = undefined;
+    const twenty = "abcdefghijklmnopqrst";
+    const twenty_one = "abcdefghijklmnopqrstu";
+    var w = tag.Writer.init(&buf);
+    try (DeviceCommunicationControl{ .state = .enable, .password = twenty }).encode(&w);
+    var w2 = tag.Writer.init(&buf);
+    try testing.expectError(error.InvalidParameter, (DeviceCommunicationControl{ .state = .enable, .password = twenty_one }).encode(&w2));
+    var w3 = tag.Writer.init(&buf);
+    try testing.expectError(error.InvalidParameter, (ReinitializeDevice{ .state = .coldstart, .password = "" }).encode(&w3));
+
+    // ISO 8859-1 (encoding octet 5) is not UTF-8: the password cannot be compared.
+    var w4 = tag.Writer.init(&buf);
+    try w4.ctxEnumerated(1, 0);
+    try w4.tagged(.context, 2, &.{ 0x05, 'a' });
+    try testing.expectError(error.InvalidValue, DeviceCommunicationControl.decode(w4.written()));
+    var w5 = tag.Writer.init(&buf);
+    try w5.ctxEnumerated(0, 0);
+    try w5.tagged(.context, 1, &.{ 0x05, 'a' });
+    try testing.expectError(error.InvalidValue, ReinitializeDevice.decode(w5.written()));
+}
+
+test "DeviceCommunicationControl duration is Unsigned16; ReinitializeDevice knows states 0..7" {
+    var buf: [32]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try w.ctxUnsigned(0, 65535);
+    try w.ctxEnumerated(1, 1);
+    try testing.expectEqual(@as(?u16, 65535), (try DeviceCommunicationControl.decode(w.written())).duration_minutes);
+    var w2 = tag.Writer.init(&buf);
+    try w2.ctxUnsigned(0, 65536);
+    try w2.ctxEnumerated(1, 1);
+    try testing.expectError(error.InvalidParameter, DeviceCommunicationControl.decode(w2.written()));
+
+    var w3 = tag.Writer.init(&buf);
+    try w3.ctxEnumerated(0, 7);
+    try testing.expectEqual(ReinitializedState.activate_changes, (try ReinitializeDevice.decode(w3.written())).state);
+    var w4 = tag.Writer.init(&buf);
+    try w4.ctxEnumerated(0, 8);
+    try testing.expectError(error.InvalidValue, ReinitializeDevice.decode(w4.written()));
+}
+
+test "a per-property access error carries Unsigned16 class and code" {
+    var buf: [48]u8 = undefined;
+    const cases = [_]struct { class: u64, code: u64, ok: bool }{
+        .{ .class = 65535, .code = 65535, .ok = true },
+        .{ .class = 65536, .code = 0, .ok = false },
+        .{ .class = 0, .code = 65536, .ok = false },
+    };
+    for (cases) |c| {
+        var w = tag.Writer.init(&buf);
+        try w.ctxEnumerated(2, 85);
+        try w.open(5);
+        try w.appEnumerated(@intCast(c.class));
+        try w.appEnumerated(@intCast(c.code));
+        try w.close(5);
+        var it: ResultElementIterator = .{ .r = tag.Reader.init(w.written()) };
+        if (c.ok) {
+            const e = (try it.next()).?;
+            try testing.expectEqual(@as(u16, 65535), @backingInt(e.outcome.access_error.class));
+            try testing.expectEqual(@as(u16, 65535), @backingInt(e.outcome.access_error.code));
+        } else {
+            try testing.expectError(error.InvalidParameter, it.next());
+        }
+    }
+}
+
+test "SubscribeCov is a cancellation only when both optional fields are absent" {
+    const obj: ObjectId = .{ .type = .analog_input, .instance = 1 };
+    try testing.expect(SubscribeCov.cancel(1, obj).isCancellation());
+    try testing.expect(!(SubscribeCov{ .process_id = 1, .object = obj, .confirmed = true }).isCancellation());
+    try testing.expect(!(SubscribeCov{ .process_id = 1, .object = obj, .lifetime = 5 }).isCancellation());
+}
+
+test "a COV list entry's array index is Unsigned32, never truncated" {
+    var buf: [32]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try w.ctxEnumerated(0, 85);
+    try w.ctxUnsigned(1, @as(u64, std.math.maxInt(u32)) + 1);
+    var it: CovValueIterator = .{ .r = tag.Reader.init(w.written()) };
+    try testing.expectError(error.InvalidParameter, it.next());
+}

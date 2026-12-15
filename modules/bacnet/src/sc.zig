@@ -1411,3 +1411,88 @@ test "fuzz driver: BACNET_FUZZ (fuzzOptions)" {
 test "fuzz harness: fuzzOptions, 400 seeds, reaches every outcome" {
     try fuzzOptionsMark.reach(fuzzOptions, "bacnet-sc-options", 400);
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+
+const ScriptedRandom = struct {
+    calls: usize = 0,
+    fn fill(self: *ScriptedRandom, buf: []u8) void {
+        const v: u8 = switch (self.calls) {
+            0 => 0xFF, // the broadcast VMAC
+            1 => 0x00, // the reserved "no address"
+            else => 0x42,
+        };
+        @memset(buf, v);
+        self.calls += 1;
+    }
+};
+
+test "Vmac.random skips both reserved values" {
+    var s: ScriptedRandom = .{};
+    const v = Vmac.random(std.Random.init(&s, ScriptedRandom.fill));
+    try testing.expectEqual(@as(usize, 3), s.calls);
+    try testing.expect(v.eql(.{ .octets = @splat(0x42) }));
+}
+
+test "Uuid.parse: exactly 36 characters, nibbles high first" {
+    try testing.expect(Uuid.parse("") == null);
+    try testing.expect(Uuid.parse("01020304-0506-0708-090a-0b0c0d0e0f1") == null); // 35
+    try testing.expect(Uuid.parse("01020304-0506-0708-090a-0b0c0d0e0f100") == null); // 37
+    const u = Uuid.parse("01020304-0506-0708-090a-0b0c0d0e0f10").?;
+    try testing.expectEqualSlices(u8, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 }, &u.octets);
+}
+
+test "Option.asProprietary refuses an option that is not proprietary" {
+    const o: Option = .{ .type = .secure_path, .must_understand = false, .data = &.{ 0, 1, 2 } };
+    try testing.expectError(error.InvalidBody, o.asProprietary());
+}
+
+test "an option list holds at most max_options (8) options, in both directions" {
+    const eight: [8]Option = @splat(.{ .type = .secure_path, .must_understand = false });
+    const nine: [9]Option = @splat(.{ .type = .secure_path, .must_understand = false });
+    var buf: [32]u8 = undefined;
+    const out = try encodeOptions(&eight, &buf);
+    try testing.expectEqual(@as(usize, 8), out.len);
+    try testing.expectEqual(@as(usize, 8), try scanOptions(out));
+    try testing.expectError(error.TooManyOptions, encodeOptions(&nine, &buf));
+    // nine secure-path markers, the last without the more bit
+    try testing.expectError(error.TooManyOptions, scanOptions(&.{ 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x81, 0x01 }));
+}
+
+test "encodeOptions and encodeProprietaryOptionData fit an exact buffer and refuse a shorter one" {
+    const with_data: Option = .{ .type = .proprietary, .must_understand = false, .data = &.{ 1, 2 } };
+    var buf: [8]u8 = undefined;
+    // marker + u16 length + two data octets
+    try testing.expectEqual(@as(usize, 5), (try encodeOptions(&.{with_data}, buf[0..5])).len);
+    try testing.expectError(error.NoSpace, encodeOptions(&.{with_data}, buf[0..4]));
+    const p: Option.Proprietary = .{ .vendor_id = 7, .option_type = 3, .data = &.{ 9, 9 } };
+    try testing.expectEqual(@as(usize, 5), (try encodeProprietaryOptionData(p, buf[0..5])).len);
+    try testing.expectError(error.NoSpace, encodeProprietaryOptionData(p, buf[0..4]));
+}
+
+test "an option's data block is at most 65535 octets" {
+    const gpa = testing.allocator;
+    const out = try gpa.alloc(u8, 70_000);
+    defer gpa.free(out);
+    const data = try gpa.alloc(u8, 65_536);
+    defer gpa.free(data);
+    @memset(data, 0);
+    const max: Option = .{ .type = .proprietary, .must_understand = false, .data = data[0..65_535] };
+    try testing.expectEqual(@as(usize, 65_538), (try encodeOptions(&.{max}, out)).len);
+    const over: Option = .{ .type = .proprietary, .must_understand = false, .data = data };
+    try testing.expectError(error.NoSpace, encodeOptions(&.{over}, out));
+}
+
+test "a Proprietary-Message body is at least vendor id and function: two octets are Truncated" {
+    try testing.expectError(error.Truncated, decode(&.{ 0x0C, 0x00, 0x00, 0x01, 0xAA, 0xBB }));
+    const m = try decode(&.{ 0x0C, 0x00, 0x00, 0x01, 0x00, 0x07, 0x09 });
+    try testing.expectEqual(@as(u16, 7), m.payload.proprietary_message.vendor_id);
+    try testing.expectEqual(@as(usize, 0), m.payload.proprietary_message.data.len);
+}
+
+test "encode fits an exact buffer" {
+    const hb: Message = .{ .header = .{ .message_id = 1 }, .payload = .heartbeat_request };
+    var buf: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), (try encode(hb, buf[0..4])).len);
+    try testing.expectError(error.NoSpace, encode(hb, buf[0..3]));
+}

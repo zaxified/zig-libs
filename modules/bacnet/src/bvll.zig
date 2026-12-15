@@ -671,3 +671,38 @@ test "fuzz driver: BACNET_FUZZ (fuzzBvlc)" {
 test "fuzz harness: fuzzBvlc, 400 seeds, reaches every outcome" {
     try fuzzBvlcMark.reach(fuzzBvlc, "bacnet-bvll-bvlc", 400);
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+
+test "BVLC bodies must have exactly the length their function defines" {
+    // Read-Foreign-Device-Table carries no body.
+    try testing.expectError(error.InvalidBody, decode(&.{ 0x81, 0x06, 0x00, 0x05, 0x00 }));
+    // Register-Foreign-Device is a two-octet TTL: a third octet is refused.
+    try testing.expect(std.meta.isError(decode(&.{ 0x81, 0x05, 0x00, 0x07, 0x00, 0x3C, 0x00 })));
+    // An FDT entry is ten octets: eleven are not a table.
+    var fdt_ack: [15]u8 = @splat(0);
+    fdt_ack[0] = 0x81;
+    fdt_ack[1] = 0x07;
+    fdt_ack[3] = 0x0F;
+    try testing.expectError(error.InvalidBody, decode(&fdt_ack));
+    // A Forwarded-NPDU with exactly the six address octets has an empty NPDU.
+    const m = try decode(&.{ 0x81, 0x04, 0x00, 0x0A, 192, 0, 2, 5, 0xBA, 0xC0 });
+    try testing.expectEqual(@as(usize, 0), m.forwarded_npdu.npdu.len);
+    try testing.expectEqual(@as(u16, 0xBAC0), m.forwarded_npdu.origin.port);
+}
+
+test "encode and the table encoders fit an exact buffer and refuse a shorter one" {
+    const npdu_b = [_]u8{ 1, 2, 3, 4 };
+    var buf: [16]u8 = undefined;
+    // 4 header + 4 NPDU = 8 octets.
+    try testing.expectEqual(@as(usize, 8), (try wrap(.original_unicast_npdu, &npdu_b, buf[0..8])).len);
+    try testing.expectError(error.NoSpace, wrap(.original_unicast_npdu, &npdu_b, buf[0..7]));
+
+    const bdt = [_]BdtEntry{.{ .address = .{ .ip = .{ 10, 0, 0, 1 } } }};
+    try testing.expectEqual(@as(usize, 10), (try encodeBdt(&bdt, buf[0..10])).len);
+    try testing.expectError(error.NoSpace, encodeBdt(&bdt, buf[0..9]));
+
+    const fdt = [_]FdtEntry{.{ .address = .{ .ip = .{ 10, 0, 0, 1 } }, .ttl_seconds = 60, .remaining_seconds = 90 }};
+    try testing.expectEqual(@as(usize, 10), (try encodeFdt(&fdt, buf[0..10])).len);
+    try testing.expectError(error.NoSpace, encodeFdt(&fdt, buf[0..9]));
+}

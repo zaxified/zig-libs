@@ -419,3 +419,34 @@ test "an incomplete frame asks for more instead of guessing" {
     try testing.expectEqual(Inbound.need_more, r.event);
     try testing.expectEqual(@as(usize, 0), r.consumed);
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+
+test "TLS without mutual authentication is not conforming, in either direction" {
+    try testing.expect(!(TlsAssertion{ .mutually_authenticated = true }).isConforming());
+    try testing.expect(!(TlsAssertion{ .tls = true }).isConforming());
+    try testing.expectEqual(@as(?sc.Option, null), securePathOption(.{ .mutually_authenticated = true }));
+}
+
+test "roleFromSubprotocol compares case-insensitively, like verifyNegotiated" {
+    try testing.expectEqual(Role.hub, try roleFromSubprotocol("HUB.BSC.BACNET.ORG"));
+    try testing.expectEqual(Role.direct, try roleFromSubprotocol("DC.BSC.BACNET.ORG"));
+}
+
+test "ping and pong frames surface as such, not as each other" {
+    inline for (.{ websocket.frame.Opcode.ping, websocket.frame.Opcode.pong }) |op| {
+        var wire: [32]u8 = undefined;
+        var w = std.Io.Writer.fixed(&wire);
+        try websocket.frame.writeFrame(&w, .{ .opcode = op, .fin = true, .payload = "hi", .mask_key = null });
+        var msg_buf: [64]u8 = undefined;
+        var conn = websocket.connection.Connection.init(.client, &msg_buf, 4096);
+        var inbox: [32]u8 = undefined;
+        const framed = w.buffered();
+        @memcpy(inbox[0..framed.len], framed);
+        const r = try receive(&conn, inbox[0..framed.len]);
+        switch (op) {
+            .ping => try testing.expectEqualStrings("hi", r.event.ping),
+            else => try testing.expectEqualStrings("hi", r.event.pong),
+        }
+    }
+}

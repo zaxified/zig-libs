@@ -776,3 +776,16 @@ test "well-known numeric values match the standard's tables" {
     try testing.expectEqual(@as(u8, 0), @backingInt(UnconfirmedService.i_am));
     try testing.expectEqual(@as(u8, 4), @backingInt(AbortReason.segmentation_not_supported));
 }
+
+// ── boundary tests added by the 2026-12 mutation audit ──────────────────────
+
+test "the vendor-proprietary ranges start at exactly 128 (object types) and 512 (properties)" {
+    const o127: ObjectType = @fromBackingInt(127);
+    const o128: ObjectType = @fromBackingInt(128);
+    try testing.expect(!o127.isProprietary());
+    try testing.expect(o128.isProprietary());
+    const p511: PropertyIdentifier = @fromBackingInt(511);
+    const p512: PropertyIdentifier = @fromBackingInt(512);
+    try testing.expect(!p511.isProprietary());
+    try testing.expect(p512.isProprietary());
+}
