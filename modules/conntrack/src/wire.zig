@@ -1082,6 +1082,18 @@ test "buildNewRequest: a helper name is 1 to 15 bytes with no NUL" {
     }
 }
 
+test "buildNewRequest: a 15-byte helper name fits CTA_HELP, the NUL is its 16th byte" {
+    if (builtin.cpu.arch.endian() != .little) return error.SkipZigTest;
+    const o: Tuple = .{ .src = .{ .v4 = .{ 1, 2, 3, 4 } }, .dst = .{ .v4 = .{ 5, 6, 7, 8 } }, .proto = IPPROTO.TCP, .src_port = 4000, .dst_port = 21 };
+    const got = try buildNewRequest(testing.allocator, 0, .ipv4, 0, .{ .orig = o, .reply = o.invert(), .helper = "0123456789abcde" });
+    defer testing.allocator.free(got);
+    // CTA_HELP (type 5, nested): 4 + CTA_HELP_NAME (type 1): 4 + 15 name bytes + NUL = 24 bytes, 4-aligned.
+    // linux/netfilter/nfnetlink_conntrack.h: CTA_HELP = 5, CTA_HELP_NAME = 1 (NLA_NUL_STRING, NF_CT_HELPER_NAME_LEN 16).
+    const want = "\x18\x00\x05\x80" ++ "\x14\x00\x01\x00" ++ "0123456789abcde\x00";
+    try testing.expectEqualSlices(u8, want, got[got.len - want.len ..]);
+    try testing.expectEqual(@as(u32, @intCast(got.len)), std.mem.readInt(u32, got[0..4], .little));
+}
+
 test "nfgenmsg res_id is big-endian both ways" {
     // `struct nfgenmsg { u8 family; u8 version; __be16 res_id; }`
     // (linux/netfilter/nfnetlink.h). The kernel writes 0 for conntrack, so a
