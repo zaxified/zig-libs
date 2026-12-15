@@ -6,7 +6,7 @@
 
 **Scope:** core — CertMagic OCSP stapling and nginx `ssl_stapling` (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-11-17 (105/106, 1 eq) · src e999a43b4e019ad1
+**Audit:** review 2026-09-03 · mutation 2026-11-17 (105/106, 1 eq) · src a62a227e45110ecc
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OCSPCACHE_FUZZ) · ct n/a — public response cache (keyword review, 2026-10-07)
 
@@ -294,6 +294,7 @@ Attribution: none required (same reasoning as `ocsp`'s `NOTICE` — a black-box 
 - **Fuzz:** deterministic driver prefix `OCSPCACHE_FUZZ` (`OCSPCACHE_FUZZ=<runs>[,<first seed>]`), harnesses `aia` (the responder-URL walk never panics) and `refresh` (a hostile responder body never panics; the genuine captured response is accepted and an altered one refused); reach and corpus-count tests run in every test run.
 - **Mutation:** the whole-module run covers `root.zig` (the AIA walk, `httpFetch`, `buildGetUrl`, `Cache`, `refresh`, `verifyAndStore`, export/import). Not mutated: the `follow_redirects = false` flag (pinned by the redirect test) and the allocation-failure arms of `refresh` and `buildGetUrl` (arid). `Config.max_age_seconds` handed to `ocsp.verify` is unobservable here: it matters only for a response without `nextUpdate`, and a signed one needs the RSA signer outside this module's graph (`nextUpdateFor` is tested directly and `ocsp` tests its own bound). `Entry.this_update_unix` is stored and nothing reads it (a test pins the stored value).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Source re-pin (2026-12-15, no run):** `70187c28e` (doc comments in `root.zig`, `goldens.zig`, `fuzz_test.zig`, `ocspcache_test.zig`) and `65c6b8ed6` (the test-only fuzz DER builder `derTlv` now calls `testkit.der.tlv`; every line it touches is below the first test in `root.zig`). No production line changed since the 2026-11-17 run, so no mutants were run; the counts and the date stay, only `src` moved.
 
 ## Backlog / deferred
 
