@@ -6,7 +6,7 @@
 
 **Scope:** core — protocolbuffers/protobuf 36 wire format (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-10-04 (24/24) · src ?
+**Audit:** review 2026-10-04 · mutation 2026-12-16 (259/272, 13 eq) · src ac7c6cf4b0224c10
 
 **Hardening:** fuzz 2026-10-04 (600,000 runs clean (PROTOBUF_FUZZ)) · ct n/a — data codec only (keyword review, 2026-10-07)
 
@@ -363,6 +363,7 @@ Four layers, in increasing order of what they can prove.
 - **Fuzz:** `fuzz_test.zig`, deterministic driver `PROTOBUF_FUZZ=<runs>[,<seed>]` (testkit; 300 seeds run in every test run), over random maps/oneofs/`Struct` documents damaged at tags, lengths and duplicated fields: no crash, hang or leak, intact input round-trips byte for byte, every accepted input is a fixed point after one re-encode, no decoded map keeps a duplicate key.
 - **Differential rig:** `tools/README.md` describes the live side-by-side rig (`probe.zig`, `oracle.py`, the `camp*.py` campaigns) against the reference over well-formed and hostile bytes; not wired into `zig build`.
 - **ctgrind:** n/a, a data codec.
+- **Mutation, whole module (2026-12-16):** 272 mutants (mutant schemata, one test binary, 5 s per mutant, baseline 0.7 s), 259 killed, 13 equivalent or unobservable, 0 open. First pass 234/266 killed; the 32 survivors asked for 13 new tests (`boundary_test.zig`, plus tests in `wire.zig`, `encode.zig`, `decode.zig`): negative enum as a ten-byte varint, bool read from any non-zero varint, uint32 truncation of a wider varint, a wire-type mismatch on a repeated packable field, the `max_depth` boundary for repeated-message and oneof-message members and on the encode side (hand-derived 14-byte chain), the size-cache threshold at depth 7/8, `copy_strings` for `bytes`, merging a short and a 150-byte occurrence (past the list's growth slack), `skipValue` refusing groups and returning bytes from its start, `CappedAllocator` budget/resize/remap, `encodeAlloc` under allocation failure, and `-0.0` in an implicit-presence float/double field written as the sign bit alone (a defect the run exposed: `isDefault` used `== 0`; fixed, protobuf.dev "Default Field Values"). Expected values come from the encoding spec's examples and arithmetic by hand. Equivalent argument classes: invariant (`atEnd` `>=` vs `==`, `!consumed`, a redundant `packable()`), bit-width (`| wire` in `tagLen`), no-op assignment (`depth > ctx.*`), weaker-recheck (emit-side and cached-pass `depth + 1` after the sizing pass already passed), redundant overwrite (oneof `= null`), cost-only (dedupe of one entry); unobservable: the two `e.pos != size` panics, which need an encoder defect to fire. Functions without a mutant: comptime schema derivation (`infosImpl`, `classify`, `checkElem`, `validateNumber`, `oneofMembers*`, `MapEntry`, `defaultOf`, `Lists`, `unknownFieldName`, `isMapEntry`, `isMessage`, `fieldRecs`; the switch is false in comptime code and their guards are `@compileError`), `keyOrder` (comptime type dispatch), `unknownOf`, `encodeAlloc`'s `comptime builtin.is_test` counter, and the `info.boxed` branches (comptime-selected arms); `conformance.zig` and the test helpers are fixtures.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
 ## What is deliberately not done

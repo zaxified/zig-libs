@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **FIX:** `-0.0` in an implicit-presence `float`/`double` field is now written. `isDefault` compared with `== 0`, which IEEE 754 makes true for `-0.0`, so the field was dropped and read back as `+0.0`; the proto3 language guide ("Default Field Values") says "If a float or double value is set to +0 it will not be serialized, but -0 is considered distinct and will be serialized", and the C++ reference does so. `isDefault` now compares the bit pattern for `.float` and `.double`; `+0.0` is still omitted. This corrects the F12 note below, which called the elision intended. Found by the whole-module mutation run; test `boundary_test.zig` "float/double: -0.0 is distinct from +0.0 and is written" (bytes derived by hand from the encoding spec, red before the fix).
 
 - **2026-10-18** — Ported to Zig 0.17.0. Schema derivation iterates fields through `schema.fieldRecs` (0.17 struct-of-arrays `@typeInfo`); `FieldAttributes`/enum `mode` spellings; `wait4` status cast. `pb_fields` is still honoured when `pub` (probed with `@hasDecl`, pub-only in 0.17).
 - **2026-10-04** — **mvp → core** (reference: protocolbuffers/protobuf).
@@ -166,8 +167,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
     `codec_test.zig`'s "F12: float pathology (NaN payload, +-Inf, denormal)
     round-trips bit-exact" — 7 `f64` + 7 `f32` bit patterns compared by
     bits, not by `==` (NaN != NaN, so `expectEqual` on the float itself
-    cannot express this case). `-0.0` excluded on purpose: `isDefault`
-    treats it as the type default (`-0.0 == 0` in IEEE 754) and proto3
+    cannot express this case). `-0.0` excluded on purpose (**wrong, fixed 2026-12-16**, see above): `isDefault`
+    treated it as the type default (`-0.0 == 0` in IEEE 754) and proto3
     implicit presence never puts it on the wire, so a round trip through
     an implicit-presence field cannot observe it either way. Measured:
     masking the sign bit off in `decode.zig`'s float/double branches fails
