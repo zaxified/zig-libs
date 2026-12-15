@@ -6,7 +6,7 @@
 
 **Scope:** core — miden-crypto 0.28.1 `Rpo256` and the RPO reference implementation (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-15 (158/161, 2 eq) · src 22696267837f4311
+**Audit:** review 2026-08-06 · mutation 2026-12-15 (159/161, 2 eq) · src 22696267837f4311
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RESCUE_FUZZ) · ct 2026-11-21 (ctgrind: Rpo256 permute/hash/merge and both S-box layers, state tainted, 0 in-file contexts after the flag barrier; found 147-168 before it)
 
@@ -349,7 +349,7 @@ Test classes:
   constants tables (comptime-evaluated, pinned by `constants_test.zig` against the deployed tables), the
   `@setEvalBranchQuota`/comptime `inv_mds` derivation, and constant-time-only differences (the barrier flags are
   covered by ctgrind, see *Constant time*, not by a value test).
-- **Mutation run (2026-12-15, delta):** `2ce23f353` routed the carry/borrow/compare flags of `condSub`, `add`, `sub` and `reduce128` through the new `blackBox` barrier. 19 mutants over those four functions and `blackBox`: 17 killed, 1 equivalent (`lo <= h1` in `reduce128`, the same one the whole run argued), 1 open-ct (`blackBox` as the identity, a barrier-only change that the functional tests cannot see; the ctgrind rows of `permute`, `hash`, `merge`, `sbox` and `sboxinv` count it). No new tests.
+- **Mutation run (2026-12-15, delta):** `2ce23f353` routed the carry/borrow/compare flags of `condSub`, `add`, `sub` and `reduce128` through the new `blackBox` barrier. 19 mutants over those four functions and `blackBox`: 18 killed, 1 equivalent (`lo <= h1` in `reduce128`, the same one the whole run argued). `blackBox` as the identity is a barrier-only change the functional tests cannot see; ctgrind killed it (ReleaseFast in-file contexts `permute` 0 → 147, `hash` 0 → 168, `merge` 0 → 147, `sboxinv` 0 → 21, native and `cpu=x86_64`). No new tests.
 
 ## Backlog / deferred
 
