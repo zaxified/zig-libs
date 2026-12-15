@@ -9863,3 +9863,26 @@ test "link kinds: every member of the IPv6 tunnels, vti, xfrm, bareudp and netki
     try testing.expectError(error.InvalidName, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "netkit", .kind_data = .{ .netkit = .{ .peer = "1234567890123456" } } }));
     try testing.expectError(error.InvalidName, buildLinkAddRequest(gpa, 1, f, .{ .name = "a", .kind = "netkit", .kind_data = .{ .netkit = .{ .peer = "" } } }));
 }
+
+test "mutation 2026-12-15: nexthop requests that cannot be built are refused before the kernel is asked" {
+    var s = Socket.open(testing.allocator) catch return error.SkipZigTest;
+    defer s.close();
+    try testing.expectError(error.InvalidRequest, s.nexthopGetWithFlags(0, 0));
+    try testing.expectError(error.InvalidRequest, s.nexthopBucketsFiltered(.{ .nh_id = 0 }));
+    // An allocation failure while building is OutOfMemory, not a bad request.
+    const real = s.gpa;
+    defer s.gpa = real;
+    var f1 = testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    s.gpa = f1.allocator();
+    try testing.expectError(error.OutOfMemory, s.nexthopGetWithFlags(5, 0));
+    var f2 = testing.FailingAllocator.init(real, .{ .fail_index = 0 });
+    s.gpa = f2.allocator();
+    try testing.expectError(error.OutOfMemory, s.nexthopBucketsFiltered(.{ .group_id = 5 }));
+}
+
+test "mutation 2026-12-15: collectBucket maps a payload shorter than nhmsg to MalformedReply and keeps nothing" {
+    var out: std.ArrayList(NexthopBucket) = .empty;
+    defer out.deinit(testing.allocator);
+    try testing.expectError(error.MalformedReply, collectBucket(testing.allocator, &out, "\x00\x00\x00"));
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+}
