@@ -6,7 +6,7 @@
 
 **Scope:** core — golang.org/x/crypto/ocsp and OpenSSL `ocsp` (surveyed 2026-09-30; raised from mvp 2026-09-30 with ECDSA P-384 responders)
 
-**Audit:** review 2026-09-03 · mutation 2026-11-25 (422/448, 26 eq) · src 912ae70c311406c5
+**Audit:** review 2026-09-03 · mutation 2026-12-15 (500/527, 27 eq) · src b3a57201a1405733
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, OCSP_FUZZ) · ct 2026-12-13 (ctgrind: ECDSA P-384 signing and key pair, `sign` 0 / `pair` 0 in-file; the codec is public data)
 
@@ -337,6 +337,7 @@ tests stay green, because none of them hashes a response `CertID` with SHA-1.
   7.2 KiB below the call.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 80 mutants over the responder side added since 2026-11-17 (purely additive, ~21 % of production lines, so a delta rather than a whole-module run); 79 killed, 1 equivalent (the `year > 9999` guard, redundant with the 15-byte GeneralizedTime buffer); four new tests in `src/responder_test.zig` built on hand-assembled DER requests.
+- **Delta mutation 2026-12-15:** 79 mutants over what changed since that run (signed requests and `verifyRequestSignature`, the `requestorName` and `Signature` parsers, `signMessage` for every key type, P-384 signing through `p384` and `p384PairFromScalar`, P-521 verification and signing, the Ed25519 burn and the P-384 wipes; ~18 % of production lines, so a delta); 78 killed (one hangs by design: a skipped `CertIterator` advance), 1 unobservable (`p384PairFromScalar` ignoring a `fromSecretKeyInto` failure: the garbage left in the local pair is refused by the next `fromSec1` with the same `InvalidKey`; it needs a `fromSecretKeyInto` that fails after leaving a valid point behind). The burn and wipe mutants ran in a ReleaseFast build (the stack probe is off in ReleaseSafe). 17 survivors of the first run got three new tests: `reqsig_test.zig` holds a received `Signature` and `requestorName` to every tag and closing length (one deviation per row, each from RFC 6960 §4.1 / X.690 DER, with the unmodified bytes as the control) and checks `InvalidSignerKey` for an off-curve P-384 key; `p521_test.zig` does the same for P-521 and for a signature that is not DER.
 
 ## What is deliberately not done
 

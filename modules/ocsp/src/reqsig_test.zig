@@ -405,6 +405,102 @@ test "the unsigned request's bytes do not depend on the signer field" {
     try testing.expect(req.signature == null and req.requestor_name == null);
 }
 
+// ── a received Signature, one deviation from its shape at a time ──
+//
+// Expected: every row is Malformed because RFC 6960 §4.1.1/§4.1.2 and X.690 DER give the tag
+// (`[0]` optionalSignature, SEQUENCE Signature, SEQUENCE AlgorithmIdentifier, OBJECT IDENTIFIER,
+// BIT STRING, `[0]` certs, SEQUENCE OF Certificate) and the exact closing length of each element;
+// the control row, the same bytes without the deviation, parses.
+
+const Shape = struct {
+    sig_tag: u8 = 0xa0,
+    seq_tag: u8 = 0x30,
+    alg_tag: u8 = 0x30,
+    oid_tag: u8 = 0x06,
+    bits_tag: u8 = 0x03,
+    /// BIT STRING content, the unused-bits octet first.
+    bits: []const u8 = &.{ 0, 1, 2, 3 },
+    certs_tag: u8 = 0xa0,
+    list_tag: u8 = 0x30,
+    /// Bytes after the certificate list inside `certs [0]`.
+    after_list: []const u8 = &.{},
+    /// Bytes after `certs [0]` inside `Signature`.
+    after_ctx: []const u8 = &.{},
+    /// Bytes after `Signature` inside `optionalSignature [0]`.
+    after_seq: []const u8 = &.{},
+    /// Bytes after `optionalSignature [0]` inside the OCSPRequest.
+    after_sig: []const u8 = &.{},
+};
+
+fn shaped(b: Builder, s: Shape) ![]const u8 {
+    const tbs = (try ocsp.parseRequest(openssl(.p256))).signature.?.tbs_request;
+    const alg = try b.tlv(s.alg_tag, try b.cat(&.{ try b.tlv(s.oid_tag, &oid_ecdsa_sha256), try b.null() }));
+    const bits = try b.tlv(s.bits_tag, s.bits);
+    const list = try b.tlv(s.list_tag, certOf(.p256));
+    const ctx = try b.tlv(s.certs_tag, try b.cat(&.{ list, s.after_list }));
+    const sig_seq = try b.tlv(s.seq_tag, try b.cat(&.{ alg, bits, ctx, s.after_ctx }));
+    const optional = try b.tlv(s.sig_tag, try b.cat(&.{ sig_seq, s.after_seq }));
+    return b.seq(&.{ tbs, optional, s.after_sig });
+}
+
+test "a received Signature is held to its shape: every tag, every closing length, the BIT STRING" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const b: Builder = .{ .a = arena.allocator() };
+    const junk = [_]u8{ 0x05, 0x00 }; // a well-formed TLV (NULL) that has no place there
+
+    const control = try ocsp.parseRequest(try shaped(b, .{}));
+    var it = control.signature.?.certIterator();
+    try testing.expectEqualSlices(u8, certOf(.p256), (try it.next()).?);
+    try testing.expectEqual(@as(?[]const u8, null), try it.next());
+
+    const deviations = [_]Shape{
+        .{ .sig_tag = 0xa1 },
+        .{ .after_sig = &junk },
+        .{ .seq_tag = 0x31 },
+        .{ .after_seq = &junk },
+        .{ .alg_tag = 0x31 },
+        .{ .oid_tag = 0x04 },
+        .{ .bits_tag = 0x04 },
+        .{ .bits = &.{} }, // no unused-bits octet at all
+        .{ .certs_tag = 0xa1 },
+        .{ .after_ctx = &junk },
+        .{ .list_tag = 0x31 },
+        .{ .after_list = &junk },
+    };
+    for (deviations) |s| try testing.expectError(error.Malformed, ocsp.parseRequest(try shaped(b, s)));
+}
+
+test "requestorName is held to its shape: one GeneralName in [1], one Name in [4]" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const b: Builder = .{ .a = arena.allocator() };
+    const base = try ocsp.parseRequest(openssl(.p256));
+    const name = base.requestor_name.?.directory_name;
+    const list = try b.tlv(0x30, base.requests);
+    const junk = [_]u8{ 0x05, 0x00 };
+
+    const control = try ocsp.parseRequest(try b.seq(&.{try b.seq(&.{ try b.explicit(1, try b.explicit(4, name)), list })}));
+    try testing.expectEqualSlices(u8, name, control.requestor_name.?.directory_name);
+
+    const extra_in_1 = try b.explicit(1, try b.cat(&.{ try b.explicit(4, name), &junk }));
+    try testing.expectError(error.Malformed, ocsp.parseRequest(try b.seq(&.{try b.seq(&.{ extra_in_1, list })})));
+    const extra_in_4 = try b.explicit(1, try b.tlv(0xa4, try b.cat(&.{ name, &junk })));
+    try testing.expectError(error.Malformed, ocsp.parseRequest(try b.seq(&.{try b.seq(&.{ extra_in_4, list })})));
+}
+
+test "verifyRequestSignature: a signer key that is not a point on its curve is InvalidSignerKey" {
+    const gpa = testing.allocator;
+    const req = try ocsp.parseRequest(openssl(.p384));
+    try ocsp.verifyRequestSignature(req, certOf(.p384)); // control: the genuine certificate
+    const cert = try gpa.dupe(u8, certOf(.p384));
+    defer gpa.free(cert);
+    // SubjectPublicKeyInfo BIT STRING of a P-384 key: 03 62 00 04 X(48) Y(48); flip the last bit of Y.
+    const at = std.mem.find(u8, cert, &.{ 0x03, 0x62, 0x00, 0x04 }).?;
+    cert[at + 3 + 96] ^= 1;
+    try testing.expectError(error.InvalidSignerKey, ocsp.verifyRequestSignature(req, cert));
+}
+
 // ── fuzz: parseRequest + verifyRequestSignature over damaged signed requests ──
 
 const ReqMark = fz.Marker(enum { empty, rejected, parsed, signed, verified, refused });

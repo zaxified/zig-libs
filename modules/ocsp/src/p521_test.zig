@@ -98,3 +98,20 @@ test "P-521: a response created by a delegated P-521 responder verifies" {
     bad[std.mem.find(u8, bad, "Z").? - 1] ^= 1; // the last digit of producedAt
     try testing.expectError(error.SignatureInvalid, ocsp.verify(try ocsp.parseResponse(bad), ca, leaf1, .{ .now_unix = now + 60 }));
 }
+
+test "P-521: a signer key that is not on the curve is InvalidSignerKey; a signature that is not DER is SignatureInvalid" {
+    const gpa = testing.allocator;
+    const theirs = try ocsp.parseRequest(signed_request);
+    try ocsp.verifyRequestSignature(theirs, resp_cert); // control
+    const cert = try gpa.dupe(u8, resp_cert);
+    defer gpa.free(cert);
+    // SubjectPublicKeyInfo BIT STRING of a P-521 key: 03 81 86 00 04 X(66) Y(66); flip the last bit of Y.
+    const at = std.mem.find(u8, cert, &.{ 0x03, 0x81, 0x86, 0x00, 0x04 }).?;
+    cert[at + 4 + 132] ^= 1;
+    try testing.expectError(error.InvalidSignerKey, ocsp.verifyRequestSignature(theirs, cert));
+
+    var bad: [signed_request.len]u8 = signed_request.*;
+    const sig = theirs.signature.?.signature;
+    bad[@intFromPtr(sig.ptr) - @intFromPtr(signed_request)] = 0x31; // the DER SEQUENCE becomes a SET
+    try testing.expectError(error.SignatureInvalid, ocsp.verifyRequestSignature(try ocsp.parseRequest(&bad), resp_cert));
+}
