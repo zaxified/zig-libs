@@ -336,8 +336,8 @@ pub const Netem = struct {
     reorder_pct: f64 = 0,
     /// Reorder correlation percent.
     reorder_correlation_pct: f64 = 0,
-    /// Deterministic reorder gap ("reorder … gap N"): every Nth packet
-    /// bypasses the delay queue. 0 = off (probabilistic reorder only).
+    /// "reorder … gap N": N > 1 is a deterministic gap (every Nth packet bypasses the delay queue); 0 with
+    /// `reorder_pct` > 0 is sent as 1, tc's default (kernel: gap 0 = no reordering); gap alone is outside tc's grammar.
     reorder_gap: u32 = 0,
     /// Random packet corruption probability percent ("corrupt Z%").
     corrupt_pct: f64 = 0,
@@ -453,7 +453,7 @@ fn appendNetemOptions(
         var qopt: [tc_netem_qopt_len]u8 = @splat(0);
         std.mem.writeInt(u32, qopt[4..8], n.limit, native_endian);
         std.mem.writeInt(u32, qopt[8..12], loss, native_endian);
-        std.mem.writeInt(u32, qopt[12..16], n.reorder_gap, native_endian);
+        std.mem.writeInt(u32, qopt[12..16], if (reorder_prob != 0 and n.reorder_gap == 0) 1 else n.reorder_gap, native_endian); // gap 0 = no reordering in the kernel
         std.mem.writeInt(u32, qopt[16..20], dup, native_endian);
         try codec.appendPadded(gpa, list, &qopt); // already 4-aligned (24 B)
     }
