@@ -218,3 +218,14 @@ test "parse: what the reference parsers refuse is null" {
     try std.testing.expect(parse("CET-1CEST,M3.5.0,M13.9.9") == null);
     try std.testing.expect(parse("CET-1CEST,M1.1.0,M12.5.6") != null);
 }
+
+test "parse: a missing end rule, a plus sign, the rule forms n = 0 and n = 365 (mutation 2026-12)" {
+    // a DST name with a start rule but no end rule cannot be placed
+    try std.testing.expect(parse("CET-1CEST,M3.5.0") == null);
+    // POSIX: an explicit + is west of UTC, like no sign
+    try std.testing.expectEqual(@as(i32, -3 * 3600), parse("ABC+3").?.utc_std);
+    // `n`: zero-based day of the year, 0 and 365 are both legal
+    const y = parse("ABC1DEF,0,365").?;
+    try std.testing.expectEqual(@as(i32, 0), y.dst.?.start.yday);
+    try std.testing.expectEqual(@as(i32, 365), y.dst.?.end.yday);
+}
