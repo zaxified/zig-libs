@@ -6,7 +6,7 @@
 
 **Scope:** parity — liblzma 5.8.1 (surveyed 2026-10-20)
 
-**Audit:** review 2026-10-31 · mutation 2026-12-04 (884/967, 77 eq) · src 12d85a9f4f357528
+**Audit:** review 2026-10-31 · mutation 2026-12-15 (1051/1141, 84 eq) · src ee471e0c8f4cd83a
 
 **Hardening:** fuzz 2026-10-20 (200,000 decoder runs + 5,000 round-trip runs clean, LZMA_FUZZ, every reach label hit; arbitrary and mutated streams of all four framings, synthetic .xz with correct header CRCs, chunked and failing readers and sinks, failing allocator; 3,000 seeds in every test run) · ct n/a — compression only, no secret is processed (keyword review, 2026-10-20) · panic 2026-10-31 (sweep + blind review: encoder offset wrap past 4 GiB, StreamWriter double finish, preset clamp, `max_output: ?u64` 256 MiB default; decoder clean; delta audit 19/20 + 1 argued)
 
@@ -251,6 +251,22 @@ None claimed: the data is public. There is no secret in this module.
   liblzma converters, cross-checked with xz 5.8.3 on small synthetic inputs. A one-shot failing allocator in the
   tests reaches worker errors std's `FailingAllocator` hides. The dead `encoder.State.in_total` was removed (two
   mutants on it dropped). 23 tests in `src/mutation_filters_test.zig`.
+
+- **Delta mutation 2026-12-15 (the three features added 2026-12-14: RISC-V filter, preset dictionaries, sync-flush, LZMA1 without the end marker):**
+  production changed since the last run: about 280 of about 6 000 production lines (5 %; `features.zig` is test-case data and was not mutated), so a delta, not a whole run.
+  174 mutants over `Stage.riscv` and its id/alignment/properties entries (84), `Decoder.setupDict`, the preset and LZMA2 reset paths of
+  `readInner` and `lzma2Control` (29), `Encoder.init`, `syncFlush`, the `lzEncode`/`lzma2Encode` action handling and `StreamWriter.syncFlush` (29),
+  the preset copy, the restart after a flush and the binary-tree defer in `lz_enc.zig` (27), and the preset use in `lzma_enc.zig` (5):
+  167 killed (2 by hang: with a flush action the loop in `lzEncode` only ends on a result other than `.ok`), 7 equivalent or unobservable,
+  0 open. Equivalent: 21 and 29 (`b1 & 0x0D == 0` leaves a low nibble of 0 or 2, so masking bit 3 changes nothing), 92 (output is at most `cap`, so the ring
+  never reaches `preset + cap`; the 16 bytes of slack are unreachable), 98 (every block's first chunk resets the dictionary again and a fresh decoder is zeroed),
+  173 (`encodeInit` with a flush action is not reached: raw LZMA1 cannot flush and LZMA2 returns earlier on an empty window). Unobservable
+  (needs an initialisation checker such as valgrind or MSan): 95 and 146 (bytes past the ring and past `write_pos` are only copied or clamped by `limit`).
+  Expected values: liblzma 5.8.1's frozen goldens for the RISC-V converter and every preset and flush case (all 82 RISC-V mutants but the two equivalent ones fail a golden),
+  arithmetic by hand for the new tests. New tests in `src/features_test.zig`: a preset longer than the window (max distance 4096 reaches the oldest kept byte; 90, 144),
+  a preset longer than the encoder's window buffer (143, 144), `max_dict` and `max_output` with a preset (91), `StreamWriter.syncFlush` empties its buffer (136) and reports `WriteFailed` without a cause (138).
+  Mutant 100 survived because an existing case of `mutation_dec_test.zig` declared a chunk size of 5 for 4 produced bytes and so failed for the wrong reason; the declared size is now 4 (5 in the valid variant).
+  **Fix found by the run:** a preset dictionary at least as long as the encoder's window buffer made `Mf.moveWindow` underflow `read_limit` (a panic in safe builds); it now wraps as liblzma's does.
 
 ## Performance
 

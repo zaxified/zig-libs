@@ -179,7 +179,11 @@ pub const Mf = struct {
         std.mem.copyForwards(u8, mf.buffer[0..move_size], mf.buffer[move_offset..][0..move_size]);
         mf.offset +%= move_offset;
         mf.read_pos -= move_offset;
-        mf.read_limit -= move_offset;
+        // Modular on purpose: after a preset dictionary that fills the window,
+        // read_limit is still 0 here, and liblzma wraps the same unsigned value;
+        // fillWindow recomputes read_limit straight afterwards (after the move
+        // write_pos >= keep_size_before > keep_size_after).
+        mf.read_limit -%= move_offset;
         mf.write_pos -= move_offset;
     }
 
