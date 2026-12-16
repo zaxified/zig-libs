@@ -162,13 +162,16 @@ pub const Listener = struct {
         while (!l.stopping.load(.acquire)) {
             var wait = l.opts.poll;
             if (l.opts.idle_interval) |every| {
-                const since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
+                var since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
                 if (since.nanoseconds >= every.nanoseconds) {
                     try l.handler.call(l.handler.ctx, .{ .idle = c });
                     last_idle = std.Io.Clock.awake.now(l.io);
-                } else if (every.nanoseconds - since.nanoseconds < wait.nanoseconds) {
-                    wait = .{ .nanoseconds = every.nanoseconds - since.nanoseconds };
+                    since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
                 }
+                // the wait ends when the next tick is due (after a tick too), but lasts at least a
+                // millisecond, so that an interval of zero still reads the connection
+                const left = every.nanoseconds - since.nanoseconds;
+                if (left < wait.nanoseconds) wait = .{ .nanoseconds = @max(left, std.time.ns_per_ms) };
             }
             var n = (try c.waitNotification(wait)) orelse continue;
             defer n.deinit(c.gpa);
@@ -222,6 +225,9 @@ test "the pause doubles up to its maximum, and never stays at zero" {
     }
     try testing.expectEqual(@as(i96, 1), nextDelay(.{ .nanoseconds = 0 }, max).nanoseconds);
     try testing.expectEqual(max, nextDelay(.fromSeconds(1000), max));
+    // below half the maximum the pause just doubles
+    try testing.expectEqual(@as(i96, 20_000), nextDelay(.fromSeconds(10), max).toMilliseconds());
+    try testing.expectEqual(@as(i96, 24_000), nextDelay(.fromSeconds(12), max).toMilliseconds());
 }
 
 const Recorder = struct {

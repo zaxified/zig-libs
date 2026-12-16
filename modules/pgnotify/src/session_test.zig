@@ -52,15 +52,45 @@ const Pipe = struct {
     dials: usize = 0,
     through: usize = 0,
     closed: usize = 0,
+    /// After its bytes the server says nothing: a read blocks until the
+    /// waiting task cancels it (a quiet socket).
+    block: ?std.Io = null,
+    blocker: Blocking = undefined,
 
-    const vtable: pg.conn.Transport.VTable = .{ .close = close };
+    const vtable: pg.conn.Transport.VTable = .{ .close = close, .readCanceled = readCanceled };
+
+    const Blocking = struct {
+        data: []const u8,
+        pos: usize = 0,
+        io: std.Io,
+        canceled: bool = false,
+        r: std.Io.Reader,
+
+        fn stream(r: *std.Io.Reader, w: *Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const t: *Blocking = @fieldParentPtr("r", r);
+            t.canceled = false;
+            if (t.pos < t.data.len) {
+                const n = try w.write(limit.sliceConst(t.data[t.pos..]));
+                t.pos += n;
+                return n;
+            }
+            t.io.sleep(.fromSeconds(3600), .awake) catch {
+                t.canceled = true;
+            };
+            return error.ReadFailed;
+        }
+    };
+
+    fn readCanceled(ctx: ?*anyopaque) bool {
+        const p: *Pipe = @ptrCast(@alignCast(ctx.?));
+        return p.blocker.canceled;
+    }
 
     fn deinit(p: *Pipe) void {
         p.written.deinit(p.gpa);
     }
 
     fn dial(ctx: ?*anyopaque, _: std.Io, _: pg.conn.DialTarget, read_buffer: []u8, write_buffer: []u8) pg.conn.DialError!pg.conn.Transport {
-        _ = read_buffer;
         const p: *Pipe = @ptrCast(@alignCast(ctx.?));
         const n = p.dials;
         p.dials += 1;
@@ -68,9 +98,13 @@ const Pipe = struct {
         if (n < p.fail.len and p.fail[n]) return error.ConnectFailed;
         const k = @min(p.through, p.scripts.len - 1);
         p.readers[p.through % p.readers.len] = .fixed(p.scripts[k]);
-        const r = &p.readers[p.through % p.readers.len];
+        var r = &p.readers[p.through % p.readers.len];
         p.through += 1;
         p.client = .{ .buffer = write_buffer, .vtable = &.{ .drain = drain } };
+        if (p.block) |bio| {
+            p.blocker = .{ .data = p.scripts[k], .io = bio, .r = .{ .vtable = &.{ .stream = Blocking.stream }, .buffer = read_buffer, .seek = 0, .end = 0 } };
+            r = &p.blocker.r;
+        }
         return .{ .reader = r, .writer = &p.client, .ctx = p, .vtable = &vtable };
     }
 
@@ -122,6 +156,10 @@ const Rec = struct {
     disconnects: usize = 0,
     /// The handler returns `error.Boom` for this event.
     fail_on: ?Tag = null,
+    stop_after_idles: usize = 99,
+    idles: usize = 0,
+    /// The handler takes this long on a notification.
+    note_ms: i64 = 0,
     /// `stop` when this event is seen.
     stop_on: ?Tag = null,
 
@@ -143,6 +181,11 @@ const Rec = struct {
             r.disconnects += 1;
             if (r.disconnects >= r.stop_at) r.l.stop();
         }
+        if (ev == .idle) {
+            r.idles += 1;
+            if (r.idles >= r.stop_after_idles) r.l.stop();
+        }
+        if (ev == .notification and r.note_ms > 0) r.io.sleep(.fromMilliseconds(r.note_ms), .awake) catch {};
         if (r.stop_on) |t| if (t == ev) r.l.stop();
         if (r.fail_on) |t| if (t == ev) return error.Boom;
     }
@@ -446,4 +489,49 @@ test "stop seen by the session between two events: it returns without a disconne
     // the stream ends after the notification, but nobody looks: `stop` was asked for
     try rec.tags(&.{ .connected, .notification });
     try testing.expectEqual(@as(usize, 1), p.closed);
+}
+
+test "idle ticks keep their interval on a quiet connection, counted from the last one and shortened by a slow handler" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ms = std.time.ns_per_ms;
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")}, .block = io };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = io, .stop_after_idles = 2, .note_ms = 90 };
+    var o = opts(&.{"c"});
+    o.idle_interval = .fromMilliseconds(150);
+    o.poll = .fromSeconds(1);
+    var l: Listener = .init(testing.allocator, io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // the notification is there at once; its handler takes 90 ms of the 150, so the wait
+    // that follows is the 60 ms left, not the interval and not the poll
+    try rec.tags(&.{ .connected, .notification, .idle, .idle });
+    try testing.expect(rec.gap(0, 2) >= 150 * ms);
+    try testing.expect(rec.gap(0, 2) < 200 * ms);
+    // a quiet wait of `interval` from the last tick
+    try testing.expect(rec.gap(2, 3) >= 150 * ms);
+    try testing.expect(rec.gap(2, 3) < 200 * ms);
+}
+
+test "a wait that times out is not the end of the session" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")}, .block = io };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = io, .stop_after_idles = 1 };
+    var o = opts(&.{"c"});
+    o.idle_interval = .fromMilliseconds(60);
+    o.poll = .fromMilliseconds(10);
+    var l: Listener = .init(testing.allocator, io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // several polls pass without a message before the idle tick; one session throughout
+    try rec.tags(&.{ .connected, .notification, .idle });
+    try testing.expectEqual(@as(usize, 1), p.dials);
+    try testing.expectEqual(@as(u64, 1), l.sessions.load(.acquire));
 }
