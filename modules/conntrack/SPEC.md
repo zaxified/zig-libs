@@ -325,12 +325,12 @@ conntrack-tools adds. The delete path is additionally proven end-to-end by the l
 
 ## Backlog / deferred
 
-
-- **Live-dump speed row:** the runner exists (2026-12-12): `zig build install-bench-conntrack`, then `unshare -rn zig-out/bench/bench-conntrack live 4000` (`tools/livedump.zig`; the Go side is the `live_dump` workload of `tools/go_bench`, ti-mo `Conn.Dump`). It inserts N flows through our `insert`, so both sides dump the same table, and checks that both add up the same flows (proved on N = 1000 and 4000). The ratio for the card (a kernel tie is expected; the first run, on a busy machine, is not a figure) is still to be measured on a quiet CPU. florianl/go-conntrack is not in the offline Go module cache, so ti-mo is the only second side.
+None open.
 
 ## Roadmap
 
 - **`nfnetlink_cttimeout` as its own module** — a different subsystem (cthelper and acct likewise); nothing in this module depends on it. Size: a new module for a different netlink subsystem (cttimeout, cthelper, acct), weeks.
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **Live-dump speed row:** the runner exists (2026-12-12): `zig build install-bench-conntrack`, then `unshare -rn zig-out/bench/bench-conntrack live 4000` (`tools/livedump.zig`; the Go side is the `live_dump` workload of `tools/go_bench`, ti-mo `Conn.Dump`). It inserts N flows through our `insert`, so both sides dump the same table, and checks that both add up the same flows (proved on N = 1000 and 4000). The ratio for the card (a kernel tie is expected; the first run, on a busy machine, is not a figure) is still to be measured on a quiet CPU. florianl/go-conntrack is not in the offline Go module cache, so ti-mo is the only second side.
 
 ## Anchoring
 

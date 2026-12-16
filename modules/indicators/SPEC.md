@@ -624,4 +624,4 @@ after the pre-check).
 
 ## Backlog / deferred
 
-- The pandas-ta functions listed under *What is deliberately not done* as unverifiable (HWC is done, 2026-12-11): when a definition is fetched.
+- *BOUNCED (waits-external):* Waits for a fetched definition. The pandas-ta functions listed under *What is deliberately not done* as unverifiable (HWC is done, 2026-12-11): when a definition is fetched.

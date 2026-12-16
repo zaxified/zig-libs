@@ -599,7 +599,7 @@ teeth pass where a tampered file must be refused. Taken 2026-11-25: 87 checks, 0
 
 ## Backlog / deferred
 
-- **Re-check two equivalence arguments** at the next whole-module mutation run: `compileText`'s `literalDepthOk` and
+- *Decided 2026-12-16 (owner): goes with the mutation campaign, not a backlog item.* **Re-check two equivalence arguments** at the next whole-module mutation run: `compileText`'s `literalDepthOk` and
   `cancelInflight`'s `conformingId` guard are judged equivalent because `std.json` and `Stringify` are bounded by a
   buffer.
 

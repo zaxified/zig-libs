@@ -508,9 +508,14 @@ formulas in nistz256's operation order, the Jacobian windowed multiply and comb)
 
 ## Backlog / deferred
 
-- **arm64, what is left after § s2n-bignum on aarch64 (2026-12-09):** variable-base `mul` is on s2n's `p256_montjscalarmul`. Still on the portable field on aarch64: the fixed-base comb (`combMulBase`: signing, key generation), verification (`mulDoubleBasePublic`) and the field core itself (a `umulh` product with the existing reduction, or s2n's `bignum_montmul_p256`). Source stays s2n-bignum (owner, 2026-12-04). Also open: a speed row on an arm64 machine against AWS-LC.
-- **Smaller levers**, each estimated: comb w = 7 (37 windows, 151 KB table) ≈ −3 µs on sign for +63 KB. std's `EcdsaP256Sha256.sign` spends ~8 µs over `ecdsaSign` in its generic nonce
+None open.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **arm64, what is left after § s2n-bignum on aarch64 (2026-12-09):** variable-base `mul` is on s2n's `p256_montjscalarmul`. Still on the portable field on aarch64: the fixed-base comb (`combMulBase`: signing, key generation), verification (`mulDoubleBasePublic`) and the field core itself (a `umulh` product with the existing reduction, or s2n's `bignum_montmul_p256`). Source stays s2n-bignum (owner, 2026-12-04). Also open: a speed row on an arm64 machine against AWS-LC.
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **Smaller levers**, each estimated: comb w = 7 (37 windows, 151 KB table) ≈ −3 µs on sign for +63 KB. std's `EcdsaP256Sha256.sign` spends ~8 µs over `ecdsaSign` in its generic nonce
   derivation and codecs, which this module cannot reach.
+
 ## Anchoring
 
 **Anchor grade:** class B · oracle EXTERNAL

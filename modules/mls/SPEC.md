@@ -1806,4 +1806,4 @@ Gaps that are unverified rather than unbuilt:
 
 ## Backlog / deferred
 
-- **Post-quantum cipher suites, open remainder** (PQ audit 2026-12-03; the eleven suites themselves exist since 2026-12-09, § Post-quantum cipher suites, § Post-quantum signature suites): (a) interop against an implementation once one ships these code points (OpenMLS #2348); (b) moving them into `suite.supported` once IANA assigns the values; (c) hedged signing through `SignWithLabel` (needs an `Io` on the signing path; deterministic today, as for every suite).
+- *BOUNCED (waits-external):* Waits for an interoperable PQ implementation. **Post-quantum cipher suites, open remainder** (PQ audit 2026-12-03; the eleven suites themselves exist since 2026-12-09, § Post-quantum cipher suites, § Post-quantum signature suites): (a) interop against an implementation once one ships these code points (OpenMLS #2348); (b) moving them into `suite.supported` once IANA assigns the values; (c) hedged signing through `SignWithLabel` (needs an `Io` on the signing path; deterministic today, as for every suite).

@@ -592,7 +592,7 @@ its clause citations live in this file and in the module's doc comments.
   explicit broadcast destination fails the `!d.eql(self.config.vmac)` test and is relayed only, although the comment says "or broadcast:
   answer". Whether the hub function answers a broadcast solicitation at all, and what an absent destination means on a hub connection,
   is for Annex AB to say (not in hand); then make both cases agree and pin them with a test.
-- **319 OPEN mutants of the 2026-12-15 run** (device 150, client 107, sc_node 44, events 18; list in the Verification section): worked
+- *Decided 2026-12-16 (owner): goes with the mutation campaign, not a backlog item.* **319 OPEN mutants of the 2026-12-15 run** (device 150, client 107, sc_node 44, events 18; list in the Verification section): worked
   down in batches of about 20, raw-APDU scenarios for the device first.
 
 ## Roadmap

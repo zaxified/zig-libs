@@ -511,7 +511,11 @@ ends. A larger frame turns it red rather than printing. The margin is small on x
 
 ## Backlog / deferred
 
-- Unmeasured levers for the 1420 B row: fewer ChaCha20 spills (about 183 `vmovdqa` per 8-block core), the L = 8 Poly1305 loop's spills (16 ymm registers for 10 accumulator halves plus the r/5r tables) and a carry chain split into two parallel halves (as OpenSSL's).
+None open.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* Unmeasured levers for the 1420 B row: fewer ChaCha20 spills (about 183 `vmovdqa` per 8-block core), the L = 8 Poly1305 loop's spills (16 ymm registers for 10 accumulator halves plus the r/5r tables) and a carry chain split into two parallel halves (as OpenSSL's).
 
 ## Anchoring
 

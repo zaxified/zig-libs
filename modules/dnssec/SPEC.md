@@ -224,7 +224,7 @@ Run: `scripts/modtest dnssec` (offline); `DNSSEC_FUZZ=<runs>` for the fuzz drive
 
 ## Backlog / deferred
 
-- **Chain walker against real Internet answers:** not run. The RRSIGs of a captured live answer expire (the window of a
+- *BOUNCED (waits-external):* Waits for a live answer that can be replayed. **Chain walker against real Internet answers:** not run. The RRSIGs of a captured live answer expire (the window of a
   live signature is days to weeks), so a capture cannot be replayed as a test; and a live resolver run is not
   repeatable, while every denial form, delegation form and rollover state is built with bytes under our control and
   judged by libunbound in `tools/unbound.zig` and `tools/nsec_denial.zig`.

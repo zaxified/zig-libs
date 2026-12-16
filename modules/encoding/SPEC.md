@@ -106,7 +106,11 @@ Limits a consumer relies on: decode output is at most 3 bytes per input byte (pl
 
 ## Backlog / deferred
 
-- **More opt-in pages:** DOS CP737/775/857/861/864/869 and EBCDIC 500/875/1026 have Unicode.org MICSFT tables and Python codecs but are not in golang.org/x/text `charmap`, so they were outside the 2026-12-12 slice; each is one `tools/gen_extra_pages.py` row plus an oracle row (`tools/gen_extra_oracle.py`).
+None open.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **More opt-in pages:** DOS CP737/775/857/861/864/869 and EBCDIC 500/875/1026 have Unicode.org MICSFT tables and Python codecs but are not in golang.org/x/text `charmap`, so they were outside the 2026-12-12 slice; each is one `tools/gen_extra_pages.py` row plus an oracle row (`tools/gen_extra_oracle.py`).
 
 ## Anchoring
 

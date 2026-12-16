@@ -843,9 +843,6 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
 ## Backlog / deferred
 
 - Decided: `sntrup761x25519-sha512`, OpenSSH's older PQ KEX, stays unoffered: only needed for OpenSSH 8.5-9.8 peers, which also speak curve25519.
-- ssh-agent key management (Design § ssh-agent key management), left: smartcard add/remove (§4.2.7, needs a PKCS#11 provider on the agent's side) and the
-  `restrict-destination-v00@openssh.com` constraint (`ssh-add -h`), which only matters to an agent that also gets `session-bind`.
-
 ## Roadmap
 
 - **Go `x/crypto/ssh` parity, phase P3** (owner goal: "our ssh qualitatively at the level of the Go
@@ -862,6 +859,8 @@ Consumer build options (CONVENTIONS §4.2), added 2026-10-18:
   `ssh` beyond a byte stream, which `subsystem` already gives. No sibling exists yet.
   Effort: large. Fits the scope.
   Size: weeks (a new module over `subsystem`, draft-02 v3 packets, OpenSSH sftp-server interop).
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* ssh-agent key management (Design § ssh-agent key management), left: smartcard add/remove (§4.2.7, needs a PKCS#11 provider on the agent's side) and the
+  `restrict-destination-v00@openssh.com` constraint (`ssh-add -h`), which only matters to an agent that also gets `session-bind`.
 
 ## Anchoring
 

@@ -555,5 +555,9 @@ flat/rotated/degraded images (33/37 each) and on all 24 perspective ones (24/24 
 
 ## Backlog / deferred
 
-- **Noise at three pixels per module:** 403 of 992 renders (193 before the smoothing; ZXing 307). A 3x3 mean is a whole module wide there; a smaller
+None open.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **Noise at three pixels per module:** 403 of 992 renders (193 before the smoothing; ZXing 307). A 3x3 mean is a whole module wide there; a smaller
   kernel was not tried.

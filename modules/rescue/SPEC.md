@@ -353,15 +353,18 @@ Test classes:
 
 ## Backlog / deferred
 
-- **RPX (Rescue-Prime eXtension) hasher.** miden-crypto (the reference) ships `Rpx256` next to `Rpo256`. A second
-  round function over the same Goldilocks field with its own vectors. miden-crypto is Apache-2.0, so its tests are
-  not readable under the survey playbook's MIT rule: the specification would come from the paper
-  (`eprint 2023/1045`) and vectors need a black-box run of miden-crypto. Size: M.
 
-- **Recover Winterfell's constant-generation invocation** and turn
+- *BOUNCED (waits-external):* Waits for the Winterfell authors. **Recover Winterfell's constant-generation invocation** and turn
   `xlix_constants.zig` into a derivation (divergence 4). Blocked on something outside this
   repository: the argument tuple (or script) the Winterfell authors ran; every combination the
   reference's seed format allows has been tried.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **RPX (Rescue-Prime eXtension) hasher.** miden-crypto (the reference) ships `Rpx256` next to `Rpo256`. A second
+  round function over the same Goldilocks field with its own vectors. miden-crypto is Apache-2.0, so its tests are
+  not readable under the survey playbook's MIT rule: the specification would come from the paper
+  (`eprint 2023/1045`) and vectors need a black-box run of miden-crypto. Size: M.
 
 ## Anchoring
 

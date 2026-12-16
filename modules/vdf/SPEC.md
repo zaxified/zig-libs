@@ -344,7 +344,11 @@ The class-group variant and Pietrzak's proof are the two biggest gaps against th
 competition; both are refused above under *What is deliberately not done* with a
 reason, so they are not repeated here as backlog. What is open:
 
-- **Squaring throughput against chiavdf's assembly pipeline.** The delay is defined by the sequential squaring
+None open.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **Squaring throughput against chiavdf's assembly pipeline.** The delay is defined by the sequential squaring
   rate; a user calibrating `T` against chiavdf needs the ratio, which is not measured (the ratio against OpenSSL's
   `BN_mod_exp` was measured once, see *`T` calibration and trust*; the timing tool was not kept, see
   `tools/README.md`). Effort: one measurement session, no code unless the ratio is bad.

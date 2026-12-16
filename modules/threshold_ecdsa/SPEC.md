@@ -756,11 +756,14 @@ The probe runs those three calls, so a deeper `validate` fails it as bytes below
 
 ## Backlog / deferred
 
-- **n-out-of-n variants** (keygen, refresh; see "What is deliberately not done"): only with a consumer, as a second key type.
-- **hd: path commitment (hardening beyond the crate).** A signer on another derivation path is blamed only when it is signer 0; otherwise the run fails with `InvalidPsi` against the honest signer 0 or `MismatchedDelta` with no blame (the crate behaves the same). Hashing the path into the sid or the echo would name the deviating signer, at the cost of byte-exactness with the crate's transcripts.
-- **shapes: what CI does not run** (A5). The committed fixture holds one of the four (6, 4) signer views and no aux-info proofs for n ≠ 3 (budget ≤ 400 KB); the Zig-only (5, 3) and (6, 4) runs (aux info with 5 and 6 parties) are opt-in for CI time. All of it runs with `CGGMP24_SHAPES_FULL` / `CGGMP24_ZIG_TRANSCRIPT` (`tools/cggmp24/README.md` § A5); a scheduled lane could set them once the fixture is regenerated there (≈ 15 min of oracle time).
-- **`refresh.shares` upstream pin:** `cggmp24-key-refresh` is upstream WIP. When upstream releases it or changes `threshold.rs`, move the pin (oracle `Cargo.toml` `rev`, `refresh.shares.upstream_rev`), regenerate `src/testdata/share_refresh.json` and rerun `refresh-reverse`.
+- *BOUNCED (waits-external):* Waits for the upstream release of `cggmp24-key-refresh`. **`refresh.shares` upstream pin:** `cggmp24-key-refresh` is upstream WIP. When upstream releases it or changes `threshold.rs`, move the pin (oracle `Cargo.toml` `rev`, `refresh.shares.upstream_rev`), regenerate `src/testdata/share_refresh.json` and rerun `refresh-reverse`.
 - **Reused single primes:** a pairwise gcd of new and old moduli would also catch a peer that reuses one old prime in `refresh.Party` / `reshare.Party`; not done (equality only, as decided).
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **n-out-of-n variants** (keygen, refresh; see "What is deliberately not done"): only with a consumer, as a second key type.
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **hd: path commitment (hardening beyond the crate).** A signer on another derivation path is blamed only when it is signer 0; otherwise the run fails with `InvalidPsi` against the honest signer 0 or `MismatchedDelta` with no blame (the crate behaves the same). Hashing the path into the sid or the echo would name the deviating signer, at the cost of byte-exactness with the crate's transcripts.
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **shapes: what CI does not run** (A5). The committed fixture holds one of the four (6, 4) signer views and no aux-info proofs for n ≠ 3 (budget ≤ 400 KB); the Zig-only (5, 3) and (6, 4) runs (aux info with 5 and 6 parties) are opt-in for CI time. All of it runs with `CGGMP24_SHAPES_FULL` / `CGGMP24_ZIG_TRANSCRIPT` (`tools/cggmp24/README.md` § A5); a scheduled lane could set them once the fixture is regenerated there (≈ 15 min of oracle time).
 
 ## Verification
 
