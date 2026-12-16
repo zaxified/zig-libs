@@ -292,9 +292,9 @@ Run with `scripts/modtest xml` (`zig build test-xml`).
   (VersionNum, BOM conflicts, the 512-byte declaration window, Latin-1 0x80-0xFF),
   the `[2]` `[4]` `[4a]` character-class tables at every range end and its neighbours,
   and the writer's refusals (names, characters, state). Added by the 2026-12-15
-  whole-module mutation run (386 mutants); two OPEN survivors are recorded as findings
-  (parameter-entity values are not parsed; an XMLDecl past 512 bytes cannot select
-  Latin-1/ASCII).
+  whole-module mutation run (386 mutants); the two survivors it found were settled the same day
+  (a PE reference in a parameter entity value is refused; the 512-byte declaration window is a
+  documented limit, pinned by a test).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over
   the last whole-module mutation run and the delta runs after it.
 

@@ -92,6 +92,16 @@ pub const DecodeError = error{
     InvalidEncoding,
 };
 
+/// A bool is one octet, 0 or 1 (as `message.zig` decodes it); any other value is not a
+/// message this codec wrote.
+fn boolFrom(b: u8) DecodeError!bool {
+    return switch (b) {
+        0 => false,
+        1 => true,
+        else => error.InvalidEncoding,
+    };
+}
+
 /// Validate an entry-kind byte instead of `@enumFromInt`-ing it, which panics
 /// with "invalid enum value" for anything outside the three defined kinds.
 fn entryKindFrom(b: u8) DecodeError!EntryKind {
@@ -205,7 +215,7 @@ pub const RequestVoteResp = struct {
         try checkTerm(term);
         return .{
             .term = term,
-            .vote_granted = p[9] != 0,
+            .vote_granted = try boolFrom(p[9]),
         };
     }
 };
@@ -305,7 +315,7 @@ pub const AppendEntriesResp = struct {
         try checkTerm(term);
         return .{
             .term = term,
-            .success = p[9] != 0,
+            .success = try boolFrom(p[9]),
             .match_index = std.mem.readInt(u64, p[10..18], .little),
         };
     }
@@ -987,11 +997,15 @@ test "corpus: every raft seed reaches its decoder, and what each accepted is pin
         const len: usize = smith.slice(&buf);
         if (len != 0) rv_nonempty += 1;
         if (RequestVoteReq.decode(buf[0..len])) |_| rv_reqs += 1 else |_| {}
-        if (RequestVoteResp.decode(buf[0..len])) |_| rv_resps += 1 else |_| {}
+        if (RequestVoteResp.decode(buf[0..len])) |_| {
+            rv_resps += 1;
+            try testing.expect(buf[9] <= 1); // the bool octet rule
+        } else |_| {}
     }
     try testing.expectEqual(request_vote_seeds.len - 1, rv_nonempty);
     try testing.expectEqual(@as(usize, 2), rv_reqs);
-    try testing.expectEqual(@as(usize, 6), rv_resps);
+    // 6 before the bool octet had to be 0 or 1 (2026-12-16): four of the six had another octet.
+    try testing.expectEqual(@as(usize, 2), rv_resps);
 
     var ae_nonempty: usize = 0;
     var ae_reqs: usize = 0;
@@ -1007,13 +1021,17 @@ test "corpus: every raft seed reaches its decoder, and what each accepted is pin
             ae_reqs += 1;
             ae_entries_walked += req.entries.len;
         } else |_| {}
-        if (AppendEntriesResp.decode(buf[0..len])) |_| ae_resps += 1 else |_| {}
+        if (AppendEntriesResp.decode(buf[0..len])) |_| {
+            ae_resps += 1;
+            try testing.expect(buf[9] <= 1); // the bool octet rule
+        } else |_| {}
     }
     try testing.expectEqual(append_entries_seeds.len - 1, ae_nonempty);
     try testing.expectEqual(@as(usize, 4), ae_reqs);
     // The number a heartbeat-only corpus cannot produce.
     try testing.expectEqual(@as(usize, 11), ae_entries_walked);
-    try testing.expectEqual(@as(usize, 12), ae_resps);
+    // 12 before the bool octet had to be 0 or 1 (2026-12-16); the other ten had another octet.
+    try testing.expectEqual(@as(usize, 2), ae_resps);
 
     var ps_nonempty: usize = 0;
     var ps_images: usize = 0;
@@ -1046,4 +1064,22 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+test "RequestVoteResp and AppendEntriesResp: a bool octet is 0 or 1, anything else is InvalidEncoding" {
+    var v: [RequestVoteResp.wire_len]u8 = undefined;
+    (RequestVoteResp{ .term = 3, .vote_granted = true }).encode(&v);
+    var m: [AppendEntriesResp.wire_len]u8 = undefined;
+    (AppendEntriesResp{ .term = 3, .success = true, .match_index = 7 }).encode(&m);
+    for ([_]struct { u8, ?bool }{ .{ 0, false }, .{ 1, true }, .{ 2, null }, .{ 0xff, null } }) |c| {
+        v[9] = c[0];
+        m[9] = c[0];
+        if (c[1]) |want| {
+            try testing.expectEqual(want, (try RequestVoteResp.decode(&v)).vote_granted);
+            try testing.expectEqual(want, (try AppendEntriesResp.decode(&m)).success);
+        } else {
+            try testing.expectError(error.InvalidEncoding, RequestVoteResp.decode(&v));
+            try testing.expectError(error.InvalidEncoding, AppendEntriesResp.decode(&m));
+        }
+    }
 }

@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Flatbush 4.6.2 + geoflatbush 2.2.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-16 (327/359, 29 eq) · src df1ac964ce557f07
+**Audit:** review 2026-08-06 · mutation 2026-12-16 (329/359, 30 eq) · src 7ff901949cff0a96
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GEOINDEX_FUZZ) · ct n/a — geo index (keyword review, 2026-10-07)
 
@@ -332,6 +332,7 @@ Run: `scripts/modtest geoindex`. Tests live in `src/root.zig` (oracle and contro
   a grid query that needs more and the `item_count` bound that always answers (a search bounded by `k` was considered; owner 2026-12-16: keep the estimate, as Flatbush and rstar, which grow
   their queue, give no bound either).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
+- **Delta 2026-12-16 (mutBM, 3 open re-run):** 99 and 100 (`gridCoord` guard on a zero-width axis weakened): killed by values off a zero-width frame (`gridCoord(4, 3, 3)` must be cell 0; the weakened guard divides by zero to +inf, the last cell) and by an inverted frame (`gridCoord(5, 10, 0)`). 290 (the haversine clamp `@min(h, 1.0)`): UNOBSERVABLE, it needs a term that rounds above 1 on the target's sin/cos; 300 000 random antipodes on x86_64 never reached one. Card 329/359, 30 eq, 0 open.
   mutation run and the delta runs after it.
 
 ## Anchoring

@@ -356,3 +356,58 @@ test "cggmp24 Πmod: KAT challenge, prove, verify, tamper" {
     try testing.expect(modulusOf(&too_small.n) == null);
     try testing.expect(modulusOf(&too_large.n) == null);
 }
+
+test "cggmp24 Πmod: a proof whose commitment holds the twin w + N, correctly re-signed, is refused" {
+    // The challenge hashes the commitment, so only a prover who signs the twin itself can make the
+    // equations hold (they are mod N); `verify` must still refuse it: the value is not below N.
+    var v = try tv.Vectors.load(testing.allocator);
+    defer v.deinit();
+    const f = tv.get(v.root(), &.{ "proofs", "mod" });
+    var ssb: [512]u8 = undefined;
+    const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
+    const data: Data = .{ .n = tv.int(f, &.{ "public", "n" }) };
+    const sec: Security = .{};
+    const sk: Secret = .{ .p = tv.int(f, &.{ "witness", "p" }), .q = tv.int(f, &.{ "witness", "q" }) };
+    const w = tv.int(f, &.{ "commitment", "w" });
+    const p = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(p);
+    try proveWithCommitment(ss, &data, &sec, &sk, &w, p);
+    try testing.expect(verify(ss, &data, &sec, p));
+
+    // The prover of `proveWithCommitmentUnburned`, with the challenge drawn over w + N.
+    const dn = modulusOf(&data.n).?;
+    var cp = try PrimeCtx.init(&sk.p);
+    var cq = try PrimeCtx.init(&sk.q);
+    const we = w.toElem() catch unreachable;
+    const w_p = cp.nonResidue(&we);
+    const one = Int.fromU64(1);
+    const phi = sk.p.sub(&one).mul(&sk.q.sub(&one));
+    var phi_e = phi.toElem() catch unreachable;
+    var d: Elem = undefined;
+    try testing.expect(dn.inverseOfModulus(&phi_e, &d));
+    const e_int = phi.add(&Int.fromU64(4)).shr1().shr1().shr1();
+    const e_b = e_int.toElem() catch unreachable;
+    const tw = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(tw);
+    tw.commitment = .{ .w = w.add(&data.n) };
+    var ch: Challenge = undefined;
+    ch.init(ss, &data, &sec, &tw.commitment, &dn);
+    for (&tw.points) |*pt| {
+        const y = ch.next();
+        const ye = y.toElem() catch unreachable;
+        pt.z = Int.fromElem(&dn.pow(&ye, &d));
+        const u_p = cp.nonResidue(&ye);
+        const u_q = cq.nonResidue(&ye);
+        const b = u_p != u_q;
+        const a = u_p != (b and w_p);
+        const neg = dn.neg(&ye);
+        const ya = Dm.select(a, &neg, &ye);
+        const yw = dn.mul(&ya, &we);
+        const y2 = Dm.select(b, &yw, &ya);
+        const r1 = dn.pow(&y2, &e_b);
+        pt.x = Int.fromElem(&dn.pow(&r1, &e_b));
+        pt.a = a;
+        pt.b = b;
+    }
+    try testing.expect(!verify(ss, &data, &sec, tw));
+}

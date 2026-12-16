@@ -3576,6 +3576,34 @@ test "membership: a leader that removes itself leads without counting itself, th
     try testing.expectEqualStrings("after", c.applied[l].items[c.applied[l].items.len - 1]);
 }
 
+test "membership: the ack that commits a leader's own removal ends its work: no append is sent after the step-down" {
+    var c = try Cluster(3).init(testing.allocator);
+    defer c.deinit();
+    try settle(&c, 20);
+    try testing.expectEqual(@as(?NodeId, 0), c.leaderId());
+    const idx = try c.nodes[0].?.proposeConfChange(&.{.{ .remove = 0 }});
+    try c.drain(0); // the removal entry goes out alone
+    // A later entry the removed leader still holds: the acks of `idx` leave it
+    // unreplicated, so a leader would stream it on.
+    _ = try c.nodes[0].?.propose("later");
+    try testing.expect(c.nodes[0].?.lastIndex() > idx);
+    var acked = false;
+    while (c.net.items.len > 0) {
+        const f = c.net.orderedRemove(0);
+        defer c.gpa.free(f.bytes);
+        if (c.cut[f.from] or c.cut[f.to]) continue;
+        const node = &c.nodes[f.to].?;
+        try node.stepBytes(f.from, f.bytes);
+        if (f.to == 0 and !acked and node.commit >= idx) {
+            acked = true;
+            try testing.expect(node.role != .leader); // the commit removed it
+            for (node.msgs.items) |m| try testing.expect(m.body != .append_req);
+        }
+        try c.drain(f.to);
+    }
+    try testing.expect(acked);
+}
+
 test "membership: several voters at once go through joint consensus, which needs BOTH majorities and is left by itself" {
     inline for (.{ false, true }) |bug| {
         var c = try ClusterOf(5, 3).init(testing.allocator);

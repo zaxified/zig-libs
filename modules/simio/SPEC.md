@@ -6,7 +6,7 @@
 
 **Scope:** core — tokio-rs/turmoil 0.7, sb2bg/marionette 0.7.2 (surveyed 2026-10-03)
 
-**Audit:** review 2026-10-01 · mutation 2026-12-16 (948/1030, 80 eq) · src ad66e270fe5cb889
+**Audit:** review 2026-10-01 · mutation 2026-12-16 (950/1030, 80 eq) · src 33ca76b4fbdb669a
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — deterministic IO simulation (keyword review, 2026-10-07)
 
@@ -257,6 +257,7 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
 - **Mutation:** schemata over `sched.zig`, `net.zig`, `fs.zig` and `search.zig`; the card's `**Audit:**`
   line is the current score.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
+- **Delta 2026-12-16 (mutBM, the last two survivors, 2/2 killed):** 383 (the copy of a duplicated datagram trails the original by exactly 1 ns): test `a duplicated datagram's copy trails the original by exactly 1 ns` (arrivals at 1 ms and 1 ms + 1 ns); the copy's spacing is now pinned, not just its existence. 410 (an ICMPv6 message whose type byte is neither echo request nor reply is dropped): test `an ICMPv6 message whose type byte was damaged on the way is dropped, not queued` (300 pings over a link that flips one bit of every datagram; no queued message has another type than 129). The six owner-decision rows (293, 294, 481, 484, 532, 536) and 759 were already killed or equivalent by the 2026-12-16 delta; their rows in the net/fs tables now say so. Card 950/1030, 80 eq, 0 open.
   mutation run and the delta runs after it.
 - **Whole-module mutation run 2026-12-16 (940/1028, 80 equivalent or unobservable, 8 open):** 1028 mutants over
   every source file (sched, net, fs, search, vtable, watchdog, stack), schemata build, ReleaseSafe, 8 s per mutant.
