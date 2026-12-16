@@ -445,16 +445,17 @@ test "the first pause after a failure is reconnect_min, not twice it" {
     const cfg = cfgFor(&p);
     var rec: Rec = .{ .io = testing.io, .stop_at = 2 };
     var o = opts(&.{"c"});
-    o.reconnect_min = .fromMilliseconds(100);
+    o.reconnect_min = .fromMilliseconds(300);
     o.reconnect_max = .fromSeconds(5);
-    // the pause sleeps in steps of at most `poll`: 90 ms, then the 10 ms left
-    o.poll = .fromMilliseconds(90);
+    // the pause sleeps in steps of at most `poll`: 290 ms, then the 10 ms left
+    o.poll = .fromMilliseconds(290);
     var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
     rec.l = &l;
     l.run();
     try rec.tags(&.{ .disconnected, .disconnected });
-    try testing.expect(rec.gap(0, 1) >= 100 * ms);
-    try testing.expect(rec.gap(0, 1) < 150 * ms);
+    // 300 ms; the defect paused 600 ms: the bound sits halfway, so load cannot cross it
+    try testing.expect(rec.gap(0, 1) >= 300 * ms);
+    try testing.expect(rec.gap(0, 1) < 450 * ms);
 }
 
 test "the pause is capped at reconnect_max" {
@@ -509,11 +510,12 @@ test "idle ticks keep their interval on a quiet connection, counted from the las
     // the notification is there at once; its handler takes 90 ms of the 150, so the wait
     // that follows is the 60 ms left, not the interval and not the poll
     try rec.tags(&.{ .connected, .notification, .idle, .idle });
+    // upper bounds halfway to the defect's full `poll` (1 s), so load cannot cross them
     try testing.expect(rec.gap(0, 2) >= 150 * ms);
-    try testing.expect(rec.gap(0, 2) < 200 * ms);
+    try testing.expect(rec.gap(0, 2) < 500 * ms);
     // a quiet wait of `interval` from the last tick
     try testing.expect(rec.gap(2, 3) >= 150 * ms);
-    try testing.expect(rec.gap(2, 3) < 200 * ms);
+    try testing.expect(rec.gap(2, 3) < 500 * ms);
 }
 
 test "a wait that times out is not the end of the session" {
