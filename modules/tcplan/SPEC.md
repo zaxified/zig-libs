@@ -6,7 +6,7 @@
 
 **Scope:** core — LibreQoS v2.2 shaping-tree generation (surveyed 2026-09-30; re-assessed 2026-10-06 against that survey, no new survey: mvp -> core after several classifiers per subscriber + HTB burst/cburst/prio/quantum knobs)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-15 (188/200, 12 eq) · src 745937190eda7f85
+**Audit:** review 2026-08-06 · mutation 2026-12-16 (191/203, 12 eq) · src b65fdd70f1e46088
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — CPU/queue planning (keyword review, 2026-10-07)
 
@@ -166,6 +166,7 @@ mq root  →  per-queue HTB roots  →  HTB classes (parents before children)
 | `CpuOutOfRange` | a node's `cpu >= queue_count` |
 | `CpuStraddle` | a descendant named a different `cpu` than its ancestor |
 | `CeilExceedsParent` | a child's effective ceil exceeds its parent's |
+| `CeilBelowRate` | a node's explicit `ceil_bps` (non-zero) is below its `rate_bps`: a guarantee above the maximum cannot be honoured (owner 2026-12-16; tc-htb(8) states no such constraint, the kernel accepts it) |
 | `ClassifierOnInterior` | a `match` was set on a non-leaf node |
 | `InvalidPrefix` | a `match` prefix length > 32 (IPv4) / > 128 (IPv6) — `tc`'s flower encoder would clamp it silently |
 | `OverlappingMatch` | two `match` entries anywhere in the topology (one subscriber's or two subscribers') share family and direction and one prefix covers the other, exact duplicates included — the lower filter prio would win silently. Checked in O(n log n): prefixes are laminar, so after sorting by (family, dir, masked start, length) any overlap appears between neighbours |
@@ -242,12 +243,13 @@ Run: `scripts/modtest tcplan`. Everything is pure logic, so the tests need no pr
   NLM_F_CREATE|NLM_F_EXCL; the oracle test ran only `.add`), `findHandleCollision` past filter ops (installing no handle),
   and `overlaps` across families and over IPv6 directions. Without a mutant: `meta`, constants, the `deinit` poisoning,
   `Resolved` field defaults, the `.cake`/`.htb` pass-through of the spec. `ceil_bps` below `rate_bps` is not refused (see Backlog).
+- **Delta 2026-12-16 (3/3):** `CeilBelowRate` (owner decision 2026-12-16). Three hand mutants of the new check in `assign()`: the `ceil_bps != 0` guard dropped (ceil 0 refused), `<` to `<=` (ceil == rate refused), the check removed; all three killed by the new test.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
 
 ## Backlog / deferred
 
-- **`ceil_bps != 0 and ceil_bps < rate_bps` compiles today** (`src/compile.zig`, `assign()`, which checks only the parent ceiling; tc-htb(8) states no such constraint). Refuse it as a typed error (e.g. `CeilBelowRate`, since a guarantee above the maximum cannot be honoured) or keep accepting: owner decision; found by the 2026-12-15 mutation run.
+None open.
 
 ## Roadmap
 

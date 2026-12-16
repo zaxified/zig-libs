@@ -44,6 +44,9 @@ pub const Error = std.mem.Allocator.Error || handles.Error || error{
     CpuStraddle,
     /// A child's ceil exceeds its parent's ceil (HTB requires ceil ≤ parent).
     CeilExceedsParent,
+    /// A node's explicit `ceil_bps` is below its `rate_bps`: the class could
+    /// never use the bandwidth it is guaranteed.
+    CeilBelowRate,
     /// A `match` was set on an interior (non-leaf) node; only leaves steer.
     ClassifierOnInterior,
     /// Two `match` entries — of one subscriber or of two — can match the
@@ -208,6 +211,7 @@ fn assign(
     }
     if (node.rate_bps == 0) return error.ZeroRate;
 
+    if (node.ceil_bps != 0 and node.ceil_bps < node.rate_bps) return error.CeilBelowRate;
     const eff_ceil = node.effectiveCeil();
     if (parent_ceil) |pc| {
         if (eff_ceil > pc) return error.CeilExceedsParent;
@@ -387,6 +391,25 @@ test "invariant: child ceil may not exceed parent ceil" {
     const sub = [_]Node{.{ .name = "sub", .rate_bps = 1000, .ceil_bps = 5000 }};
     const roots = [_]Node{.{ .name = "site", .rate_bps = 2000, .ceil_bps = 3000, .cpu = 0, .children = &sub }};
     try testing.expectError(error.CeilExceedsParent, compile(gpa, .{ .queue_count = 1, .roots = &roots }, 1));
+}
+
+test "invariant: an explicit ceil below the rate is refused, at the top level and in a child; ceil == rate and ceil 0 pass" {
+    const gpa = testing.allocator;
+    // Top level: guaranteed 2000, at most 1999.
+    const low_root = [_]Node{.{ .name = "site", .rate_bps = 2000, .ceil_bps = 1999, .cpu = 0 }};
+    try testing.expectError(error.CeilBelowRate, compile(gpa, .{ .queue_count = 1, .roots = &low_root }, 1));
+    // A child: guaranteed 1000, at most 500, under a parent that has room for both.
+    const low_sub = [_]Node{.{ .name = "sub", .rate_bps = 1000, .ceil_bps = 500 }};
+    const roots = [_]Node{.{ .name = "site", .rate_bps = 2000, .ceil_bps = 3000, .cpu = 0, .children = &low_sub }};
+    try testing.expectError(error.CeilBelowRate, compile(gpa, .{ .queue_count = 1, .roots = &roots }, 1));
+    // The boundary and the default: ceil == rate, and ceil 0 (meaning "= rate"), compile.
+    const eq_sub = [_]Node{
+        .{ .name = "eq", .rate_bps = 1000, .ceil_bps = 1000 },
+        .{ .name = "dflt", .rate_bps = 1000 },
+    };
+    const ok_roots = [_]Node{.{ .name = "site", .rate_bps = 2000, .ceil_bps = 3000, .cpu = 0, .children = &eq_sub }};
+    var p = try compile(gpa, .{ .queue_count = 1, .roots = &ok_roots }, 1);
+    p.deinit(gpa);
 }
 
 test "flowerFor: dir picks src vs dst field for both ipv4 and ipv6" {

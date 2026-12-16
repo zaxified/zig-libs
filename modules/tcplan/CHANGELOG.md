@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **Behaviour change:** `compile` refuses a node whose explicit `ceil_bps` is below its `rate_bps` with the new `Error.CeilBelowRate` (it used to compile a class that could never reach its guaranteed rate; `ceil_bps = 0` still means "= rate"). An exhaustive `switch` on `Error` needs the new prong.
 - **2026-12-15** — Tests: whole-module mutation run (200 mutants, 188 killed, 12 eq); an all-pairs reference for `OverlappingMatch`, `create` pass-through and handle-collision tests added; no source change.
 - **2026-10-06** — ADDED: several classifiers per subscriber and HTB class knobs. **BREAKING:**
   `Node.match` is now `[]const Match` (was `?Match`): write `.match = &.{m}` for one entry,
