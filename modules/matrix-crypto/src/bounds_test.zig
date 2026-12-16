@@ -795,3 +795,83 @@ test "a session with a device the server does not list is counted, until the ses
         }
     }
 }
+
+/// A table at its limit: the oldest `n` entries are of sessions that nobody lists, made up.
+fn fillStrangers(w: *World, n: usize, first_ms: i64) !void {
+    const a = w.a();
+    const made_up: [32]u8 = @splat(9);
+    for (0..n) |i| {
+        var id: [8]u8 = undefined;
+        std.mem.writeInt(u64, &id, i, .little);
+        const name = try store.join(a, &.{ &made_up, try a.print("@s{d}:example.org", .{i}), &made_up, &id });
+        try w.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{
+            .{ .table = .olm_sessions, .key = name, .value = "not read" },
+            .{ .table = .strangers, .key = name, .value = try record.encode(a, olm_channel.Stranger{ .created_ms = first_ms + @as(i64, @intCast(i)) }) },
+        }, .durable);
+    }
+}
+
+fn strangerNamed(w: *World, i: usize) ![]u8 {
+    const made_up: [32]u8 = @splat(9);
+    var id: [8]u8 = undefined;
+    std.mem.writeInt(u64, &id, i, .little);
+    return store.join(w.a(), &.{ &made_up, try w.a().print("@s{d}:example.org", .{i}), &made_up, &id });
+}
+
+test "a session that goes and one that comes in one step leave the table at its limit, and the oldest of what is left goes" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    var f: harness.Fake = undefined;
+    try f.init(&w.server, w.fixed.io(), bob, "BOBDEVICE");
+    var x: harness.Fake = undefined;
+    try x.init(&w.server, w.fixed.io(), "@new:example.org", "X");
+    // Five sessions of a device nobody lists, the first much older than the rest.
+    for (0..olm_channel.max_sessions) |i| {
+        try f.connect();
+        try f.send("org.example.ping", json.emptyObject());
+        try testing.expect((try w.receive(if (i == 0) t0 - 1000 else t0))[0] == .decrypted);
+    }
+    // The table is full with others, all newer than the first of them.
+    try fillStrangers(&w, olm_channel.max_strangers - olm_channel.max_sessions, t0 - 500);
+    try testing.expectEqual(olm_channel.max_strangers, try entries(&w, .strangers));
+    // A sixth session of his makes the first one go; one of a device that is new is stored in the same step.
+    try f.connect();
+    try f.send("org.example.ping", json.emptyObject());
+    try x.connect();
+    try x.send("org.example.ping", json.emptyObject());
+    const came = try w.receive(t0);
+    try testing.expectEqual(2, came.len);
+    for (came) |c| try testing.expect(c == .decrypted);
+    // The first of his is gone and was not counted twice; the oldest of the others made room for the new one.
+    try testing.expectEqual(olm_channel.max_strangers, try entries(&w, .strangers));
+    try testing.expect(try w.memory.store().get(a, .strangers, try strangerNamed(&w, 0)) == null);
+    try testing.expect(try w.memory.store().get(a, .strangers, try strangerNamed(&w, 1)) != null);
+}
+
+test "two devices with the same keys that the server stops listing together put their session into the table once" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    const a = w.a();
+    var f: harness.Fake = undefined;
+    try f.init(&w.server, w.fixed.io(), bob, "BOBDEVICE");
+    var g = f;
+    g.device = "BOBDEVICE2";
+    try (try w.server.devices.getOrPutValue(w.arena.allocator(), bob, json.emptyObject())).value_ptr.object.put(w.arena.allocator(), "BOBDEVICE2", try g.keys());
+    try w.m.trackUsers(&.{bob});
+    try w.pumpAll();
+    try f.connect();
+    try f.send("org.example.ping", json.emptyObject());
+    try testing.expect((try w.receive(t0))[0] == .decrypted);
+    // Both are listed: the session is nobody's stranger.
+    try testing.expectEqual(1, try entries(&w, .olm_sessions));
+    try testing.expectEqual(0, try entries(&w, .strangers));
+    try fillStrangers(&w, olm_channel.max_strangers - 1, t0 - 5000);
+    // The server lists neither any more.
+    w.server.devices.getPtr(bob).?.* = json.emptyObject();
+    _ = try w.refresh(bob);
+    try testing.expectEqual(olm_channel.max_strangers, try entries(&w, .strangers));
+    try testing.expect(try w.memory.store().get(a, .strangers, try strangerNamed(&w, 0)) != null);
+}

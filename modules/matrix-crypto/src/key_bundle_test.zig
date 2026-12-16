@@ -14,6 +14,8 @@ const record = @import("record.zig");
 const room_key = @import("room_key.zig");
 const room_test = @import("room_test.zig");
 const store = @import("store.zig");
+const txn = @import("txn.zig");
+const megolm = @import("megolm");
 
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -1164,4 +1166,174 @@ test "a bundle that comes again in a step is the newest of its sender's, when th
     try testing.expect(try has(&w, "!p:example.org", stranger));
     try testing.expect(!try has(&w, "!q:example.org", "@q:example.org"));
     try testing.expect(try has(&w, "!three:example.org", carol));
+}
+
+/// A bundle of `sender` that is here already, of nobody who is signed.
+fn shelve(w: *World, in: []const u8, sender: []const u8, at: i64) !void {
+    const value = try record.encode(w.a(), key_bundle.Record{
+        .key = @splat(1),
+        .iv = @splat(0),
+        .sha256 = @splat(0),
+        .url = url,
+        .sender_key = @splat(2),
+        .sender_ed25519 = @splat(3),
+        .signed_by = null,
+        .received_ms = at,
+    });
+    try w.memory.store().commit(.{ .table = .meta, .key = "none", .value = null }, &.{.{ .table = .key_bundles, .key = try store.join(w.a(), &.{ in, sender }), .value = value }}, .durable);
+}
+
+fn shelved(w: *World, in: []const u8, sender: []const u8) !bool {
+    return try w.memory.store().get(w.a(), .key_bundles, try store.join(w.a(), &.{ in, sender })) != null;
+}
+
+/// Carol, whose devices `signed` and `unsigned` are known here, and whom nobody follows
+/// any more; 15 bundles of hers, none signed, newer than any that is going to come.
+fn leftBehind(w: *World, devices: []harness.Fake, names: []const []const u8, signed: []const bool) !void {
+    const io = w.fixed.io();
+    const c = w.person(carol, 10);
+    try c.publish();
+    for (devices, names, signed) |*f, name, sign| {
+        try f.init(&w.server, io, carol, name);
+        if (sign) try c.signDevice(name);
+        try f.connect();
+    }
+    try w.m.trackUsers(&.{carol});
+    try w.pumpAll();
+    try w.sync(&.{}, &.{carol});
+    for (0..key_bundle.max_per_sender - 1) |i|
+        try shelve(w, try w.a().print("!r{d}:example.org", .{i}), carol, t0 + 100 + @as(i64, @intCast(i)));
+}
+
+fn sendBundle(w: *World, f: *harness.Fake, in: []const u8) !void {
+    const a = w.a();
+    var file: attachment.File = undefined;
+    try attachment.encrypt(&file, w.fixed.io(), try a.dupe(u8, "x"));
+    try f.send("m.room_key_bundle", try json.build(a, .{ .room_id = in, .file = try file.content(a, url) }));
+}
+
+test "a sender whose device is signed is known in the step his bundle came in, though nobody follows him" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var f: [1]harness.Fake = undefined;
+    try leftBehind(&w, &f, &.{"SIGNED"}, &.{true});
+    // He has 15 and sends two more in one step: the first of them is older than all he had.
+    try sendBundle(&w, &f[0], room);
+    try sendBundle(&w, &f[0], "!other:example.org");
+    try testing.expectEqual(2, (try w.receive(t0)).len);
+    // At 16, the one to go is of those nobody signed, the oldest of them.
+    try testing.expect(try shelved(&w, room, carol));
+    try testing.expect(try shelved(&w, "!other:example.org", carol));
+    try testing.expect(!try shelved(&w, "!r0:example.org", carol));
+    for (1..key_bundle.max_per_sender - 1) |i| try testing.expect(try shelved(&w, try w.a().print("!r{d}:example.org", .{i}), carol));
+}
+
+test "a bundle of a room that came again from a signed device of the sender makes it known, in the same step" {
+    var w: World = undefined;
+    try w.init();
+    defer w.deinit();
+    var f: [2]harness.Fake = undefined;
+    try leftBehind(&w, &f, &.{ "UNSIGNED", "SIGNED" }, &.{ false, true });
+    try sendBundle(&w, &f[0], room);
+    try sendBundle(&w, &f[1], room);
+    try sendBundle(&w, &f[1], "!other:example.org");
+    try testing.expectEqual(3, (try w.receive(t0)).len);
+    try testing.expect(try shelved(&w, room, carol));
+    try testing.expect(try shelved(&w, "!other:example.org", carol));
+    try testing.expect(!try shelved(&w, "!r0:example.org", carol));
+}
+
+/// Alice's session of the room from message `at` on, as a key of a file.
+fn keyFrom(w: *World, session_id: []const u8, at: u32) ![]const u8 {
+    var t: txn.Txn = undefined;
+    t.begin(&w.m);
+    defer t.end();
+    const entries = try t.scan(.inbound, try t.key(&.{ room, session_id }));
+    const r = try record.decode(room_key.Record, t.arena(), entries[0].value);
+    const s = try r.load(&t);
+    var k: megolm.ExportedSessionKey = undefined;
+    try testing.expect(s.exportAt(at, &k));
+    return k.toBase64(w.a());
+}
+
+/// What a key file or a bundle has of a session, made by the device with key `claimed`.
+fn claim(a: Allocator, session_key: []const u8, claimed: u8, shares: bool) !Value {
+    return json.build(a, .{
+        .algorithm = "m.megolm.v1.aes-sha2",
+        .session_key = session_key,
+        .sender_key = try json.base64(a, 32, &@as([32]u8, @splat(claimed))),
+        .sender_claimed_keys = .{ .ed25519 = try json.base64(a, 32, &@as([32]u8, @splat(claimed + 1))) },
+        .shared_history = shares,
+    });
+}
+
+fn inboundSession(a: Allocator, session_key: []const u8) !*megolm.InboundGroupSession {
+    const key = try a.create(megolm.ExportedSessionKey);
+    try megolm.ExportedSessionKey.fromBase64(a, session_key, key);
+    const s = try a.create(megolm.InboundGroupSession);
+    try megolm.InboundGroupSession.fromExportedKey(key, s);
+    return s;
+}
+
+test "a key a device gave us, or a file, comes before one out of a bundle, however far back the bundle reaches" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    try prepare(&p.w, &p.w.m, &.{alice.user}, shared);
+    _ = try say(&p.w, &p.w.m, "$1", "one");
+    const second = try say(&p.w, &p.w.m, "$2", "two");
+    const id = sessionOf(second);
+    const late = try keyFrom(&p.w, id, 1);
+    const early = try keyFrom(&p.w, id, 0);
+    var t: txn.Txn = undefined;
+    t.begin(&p.b.m);
+    defer t.end();
+    // Two claims about who made it, so that neither is the same as the other.
+    try testing.expect((try room_key.receiveExported(&t, a, room, id, try claim(a, late, 1, true), .imported, "")).?.new);
+    try testing.expect((try room_key.receiveExported(&t, a, room, id, try claim(a, early, 5, true), .bundle, carol)).?.new);
+    const e = (try room_key.exported(&t, room, id)).?;
+    try testing.expectEqual(.imported, e.source);
+    try testing.expectEqualSlices(u8, &@as([32]u8, @splat(1)), &e.sender_key);
+    // The ratchet goes back as far as any of them.
+    try testing.expectEqual(0, e.first_index);
+    try t.commit(.durable);
+    // And it is the first to open a message that both open.
+    const d = try p.b.m.decrypt(a, room, second, .{});
+    try expectBody("two", d);
+    try testing.expectEqual(.imported, d.source);
+    try testing.expectEqual(null, d.given_by);
+}
+
+test "a key file that does not share its history makes the history of a key a device gave us unshared, if it goes back further" {
+    var p: Two = undefined;
+    try p.init();
+    defer p.deinit();
+    const a = p.w.a();
+    try prepare(&p.w, &p.w.m, &.{alice.user}, shared);
+    _ = try say(&p.w, &p.w.m, "$1", "one");
+    const second = try say(&p.w, &p.w.m, "$2", "two");
+    const id = sessionOf(second);
+    const late = try keyFrom(&p.w, id, 1);
+    const early = try keyFrom(&p.w, id, 0);
+    var t: txn.Txn = undefined;
+    t.begin(&p.b.m);
+    defer t.end();
+    // A key the device gave us, from message 1 on, whose maker shares.
+    _ = try room_key.add(&t, a, room, id, .{ .sender = alice.user }, try inboundSession(a, late), .{
+        .pickle = undefined,
+        .source = .sender,
+        .sender_key = @splat(1),
+        .sender_ed25519 = @splat(2),
+        .sender_device = null,
+        .trust = .unknown_device,
+        .shared_history = true,
+    });
+    // A file with the start of the ratchet, whose maker does not.
+    try testing.expect((try room_key.receiveExported(&t, a, room, id, try claim(a, early, 5, false), .imported, "")).?.new);
+    const e = (try room_key.exported(&t, room, id)).?;
+    try testing.expectEqual(.sender, e.source);
+    try testing.expectEqual(0, e.first_index);
+    try testing.expect(!e.shared_history);
 }
