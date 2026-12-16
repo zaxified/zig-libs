@@ -411,6 +411,8 @@ test "cggmp24 Πfac: a twin x + N̂ of q, b or t that still fits the modulus lim
         while (true) : (tries += 1) {
             try testing.expect(tries < 2000);
             @field(nonces, spec[1]) = common.sampleHalfPm(prng.random(), &@field(rg, spec[2]));
+            // z1 = alpha + e·p is dominated by alpha (2^(l+eps)·√N against 2^l·p): its sign is alpha's
+            nonces.alpha = common.sampleHalfPm(prng.random(), &rg.ab);
             try proveWithNonces(ss, &aux, &data, &sec, &sk, &nonces, p);
             if (@field(p.commitment, spec[0]).add(&aux.hat_n_int).bitLen() > limb_bits) continue;
             tw.* = p.*;
