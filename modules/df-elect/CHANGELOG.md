@@ -6,10 +6,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 ## Unreleased
 
 - **2026-12-16** — **Directed fabric graph; the one-way-core known limit is
-  closed.** Behaviour change: `Hello` is 29 octets (was 25: new `heard`, the
+  closed.** **BREAKING** (wire): `Hello` is 29 octets (was 25: new `heard`, the
   sender's adjacency LSP as a 32-bit set of link neighbours), so 25-octet Hellos
-  are refused as Truncated; `DfElect.init` refuses more than 32 nodes
-  (`types.max_fabric_nodes`); the advertised `view` now holds only the members
+  are refused as Truncated; every member of one fabric must run the same
+  version. **BREAKING** (API): `DfElect.init` refuses a fabric of more than 32
+  nodes with `error.InvalidConfig` (`types.max_fabric_nodes`); there was no
+  node-count limit before. Behaviour change: the advertised `view` now holds only the members
   every BUM source reaches in the graph the node assembles from the LSPs, and a
   DF holds back a frame whose origin reaches a member outside its candidates
   that claims the tag (`DfElect.suppressed` counts them). Elections are

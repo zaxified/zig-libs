@@ -219,10 +219,15 @@ above, where deferring is right; what tells them apart is who can reach whom.
   the graph does not cover the outbound case without it (a member nobody hears
   has no inbound edge to tell it so), and it handles every peer the graph does
   keep. Elections are unchanged whenever every member is reachable from every
-  source, which includes all the FRR-pinned phases. Not covered: two peers that
-  disagree on an LSP for longer than its lifetime, and a peer that hears the DF
-  while the DF's graph excludes it: that peer yields on the DF's advertised view
-  (no claim), so the frames only it could receive are lost, not duplicated.
+  source, which includes all the FRR-pinned phases. Two members can hold
+  different graphs only while an LSP ages or floods (at most `stale_after` plus a
+  Hello period) or where flood reachability really differs, because every Hello
+  with its `heard` set is flooded fabric-wide with supersede semantics. A peer P
+  that hears the DF D (D is in P's view) and is seen by D cannot stay excluded
+  from D's candidates: D's Hello reached P over a path, every node x on it
+  reaches P and P's Hello reached D, so x's LSP reached D, so the edges of the
+  path are in D's graph and every source that reaches D reaches P through D.
+  Exclusion therefore lasts at most the ageing window, inside the zero-DF bound.
 
 A restarted member starts with no role and an empty view (RFC 7432 §8.5: a PE
 starts blocked); its Hellos and timers carry a start epoch so a timer armed
