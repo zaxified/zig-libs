@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review none · mutation 2026-12-16 (160/162, 2 eq) · src bf0c5979fea8e650
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, NUMSERIES_FUZZ `numseries-pattern` and `numseries-gaps`; `Store` is out of the harness) · ct n/a — document numbers are not secret
 
@@ -71,13 +71,20 @@ state.
 
 ## Verification
 
-- `scripts/modtest numseries` — patterns, periods, `format`/`match`, dates, `gaps`.
+- `scripts/modtest numseries` — patterns, periods, `format`/`match`, dates, `gaps`, and `src/boundary_test.zig` (calendar edges, pattern limits, `match` strictness, per-token
+  output, buffer edges).
 - `NUMSERIES_FUZZ=<runs> scripts/modtest numseries --fresh` — the deterministic driver over
   `src/fuzz_test.zig`: `numseries-pattern` (raw, mapped and model-built pattern text: a pattern is refused with an
   error its model names, or every number it formats has the declared length and shape, is read back by `match`,
   and a damaged number is rejected or round-trips; `periodKey`, `digitsOnly`, `Date.valid` by hand) and
   `numseries-gaps` (a set-based reference). `Store` needs a live PostgreSQL and is out of the harness.
-- `zig build interop-numseries` — the live oracle above.
+- `zig build interop-numseries` — the live oracle above, now also checking a refused date takes no number, a
+  zero counter is refused by the table (SQLSTATE 23514), an odd quoted table name works, a NUL name is
+  `BadTableName`, and (SafeAllocator) that no allocation leaks.
+- Mutation (2026-12-16, whole module, mutant schemata): 162 mutants, 160 killed (2 loops that cannot end), 2
+  EQUIVALENT (`findScalarPos` start offset; `has.m or has.d` after the day-without-month check), 0 open. The 26
+  `Store` mutants were run through a mutated copy of the interop program against the pinned PostgreSQL image
+  (baseline and a negative control first); the other 136 by the test binary.
 - The card's `**Audit:**` line is the current review/mutation state.
 
 ## What is deliberately not done

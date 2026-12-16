@@ -20,6 +20,9 @@
 //!   - **A full counter.** `{#}` hands out 1…9, then `CounterExhausted`, and
 //!     the counter stays at 9.
 //!   - **Wrong state.** Gapless outside a transaction is refused.
+//!   - **The table.** An invalid date takes no number; the counter table refuses
+//!     a counter of 0 (23514); a table name needing quotes works in all three
+//!     calls and one with a NUL byte is `BadTableName` in each.
 //!
 //! ## Usage
 //!
@@ -91,7 +94,22 @@ const Worker = struct {
 };
 
 pub fn main(init: std.process.Init) !u8 {
-    const gpa = init.gpa;
+    // the checks run on a leak-checking allocator: a leaked allocation (a
+    // result set never closed) is a failure, not a line on stderr
+    var sa: std.heap.SafeAllocator = .init(init.gpa, .{});
+    const rc = checks(init, sa.allocator()) catch |e| {
+        _ = sa.deinitLog(false);
+        return e;
+    };
+    const leaks = sa.deinit();
+    if (leaks != 0) {
+        std.debug.print("interop-numseries: {d} leaked allocation(s)\n", .{leaks});
+        return 1;
+    }
+    return rc;
+}
+
+fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
     const io = init.io;
     const env = init.environ_map;
 
@@ -205,6 +223,36 @@ pub fn main(init: std.process.Init) !u8 {
     }
     if (store.next(a, tiny, dec16, &buf)) |n| check(false, "tenth number {s}", .{n}) else |e| check(e == error.CounterExhausted, "full counter: {t}", .{e});
     check((try store.last(a, tiny, dec16)) == 9, "a full counter stays at 9", .{});
+
+    std.debug.print("interop-numseries: step table\n", .{});
+    // an invalid date is refused before any number is taken
+    try exec(a, "BEGIN");
+    const feb30: numseries.Date = .{ .year = 2026, .month = 2, .day = 30 };
+    if (store.next(a, fv, feb30, &buf)) |_| check(false, "an invalid date was numbered", .{}) else |e| check(e == error.InvalidDate, "invalid date: {t}", .{e});
+    check((try store.last(a, fv, feb30)) == 0, "an invalid date took a number", .{});
+    try exec(a, "ROLLBACK");
+    // the counter table never holds a counter below 1
+    if (a.exec("INSERT INTO numseries_counter (series, period, last_value) VALUES ('Z', '', 0)", .{})) |_| {
+        check(false, "the counter table took a counter of 0", .{});
+    } else |e| {
+        const state: []const u8 = if (a.serverError()) |se| &se.sqlstate.code else "";
+        check(e == error.ServerError and std.mem.eql(u8, state, "23514"), "counter 0: {t} {s}", .{ e, state });
+    }
+    // a table name with a quote, a space and SQL in it is one identifier
+    const odd: numseries.Store = .{ .table = "odd \"na;me\" --" };
+    try odd.ensure(a);
+    try exec(a, "BEGIN");
+    check(eqNum(odd.next(a, fv, dec16, &buf), "2612160001"), "a table name that needs quoting", .{});
+    check((try odd.last(a, fv, dec16)) == 1, "last in a quoted table", .{});
+    try exec(a, "ROLLBACK");
+    check((try odd.last(a, fv, dec16)) == 0, "rollback in a quoted table", .{});
+    // a table name that cannot be quoted (NUL) is refused by every call
+    const bad: numseries.Store = .{ .table = "a\x00b" };
+    if (bad.ensure(a)) |_| check(false, "ensure took a NUL table name", .{}) else |e| check(e == error.BadTableName, "ensure, bad table: {t}", .{e});
+    try exec(a, "BEGIN");
+    if (bad.next(a, fv, dec16, &buf)) |_| check(false, "next took a NUL table name", .{}) else |e| check(e == error.BadTableName, "next, bad table: {t}", .{e});
+    try exec(a, "ROLLBACK");
+    if (bad.last(a, fv, dec16)) |_| check(false, "last took a NUL table name", .{}) else |e| check(e == error.BadTableName, "last, bad table: {t}", .{e});
 
     if (failures.load(.monotonic) != 0) {
         std.debug.print("interop-numseries: {d} failure(s)\n", .{failures.load(.monotonic)});

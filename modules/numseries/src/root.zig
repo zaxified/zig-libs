@@ -398,6 +398,7 @@ const testing = std.testing;
 
 test {
     _ = @import("fuzz_test.zig");
+    _ = @import("boundary_test.zig");
 }
 
 const dec16: Date = .{ .year = 2026, .month = 12, .day = 16 };
