@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **Behaviour change:** `Store.init` refuses a manifest file longer than one 16-byte record with `error.CorruptManifest` (it used to read the first record and ignore the rest). Owner decision 2026-12-16; found by the 2026-12-15 mutation run.
 - **2026-10-06** — ADDED: merge-sorted scan across all shards — `Store.scan(ScanOptions)` →
   `Scan` (`next`/`deinit`), with `Bound` (unbounded / inclusive / exclusive) start and end,
   `limit` and `ScanDirection` (forward / reverse); new public `KV`, `Bound`, `ScanOptions`,

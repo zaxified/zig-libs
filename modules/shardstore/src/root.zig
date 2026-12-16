@@ -326,7 +326,9 @@ pub const Store = struct {
             try store.syncDir();
             return;
         }
-        if (size < manifest_len) return error.CorruptManifest;
+        // Exactly one record: shorter is torn, longer is not a file we wrote
+        // (owner 2026-12-16: trailing bytes are corruption, not an extension).
+        if (size != manifest_len) return error.CorruptManifest;
 
         var rec: [manifest_len]u8 = undefined;
         store.preadFull(h, &rec, 0) catch |e| switch (e) {
@@ -1292,6 +1294,20 @@ test "manifest: a foreign/corrupt file under the manifest name is refused, not o
     try testing.expectError(
         error.CorruptManifest,
         Store.init(testing.allocator, store, .{ .n_shards = 4, .name_prefix = "short" }),
+    );
+
+    // A valid record followed by anything is refused too: magic and count are
+    // right, but the file is longer than the one record this module writes.
+    {
+        var made = try Store.init(testing.allocator, store, .{ .n_shards = 4, .name_prefix = "long" });
+        made.deinit();
+    }
+    const h3 = try store.open("long.manifest", .open_or_create);
+    try store.writeAll(h3, "\x00", manifest_len);
+    store.close(h3);
+    try testing.expectError(
+        error.CorruptManifest,
+        Store.init(testing.allocator, store, .{ .n_shards = 4, .name_prefix = "long" }),
     );
 }
 
