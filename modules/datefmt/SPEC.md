@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — on 15 inputs whose validity the RFC 3339 §5.6 / RFC 5322 §3.3 grammar decides, ours answers as the grammar on every one, while humantime 2.4.0 departs on 2 (accepts an empty fraction `37.Z`, refuses the lower-case `t`/`z` the RFC allows), jiff 0.2.38 on 4 (accepts a `+24:00` offset, a time without seconds, zone `UTC`; refuses a 10-digit fraction) and chrono 0.4.45 on 1 (refuses the trailing CFWS RFC 5322 allows); outside the count, the leap second `:60` the crates take as `:59` is refused by design (test `lead: RFC 3339 / RFC 5322 grammar …`; `tools/rust_fast_bench --probe`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-06 (1147/1187, 40 eq) · src f9368ab5ed8d220b
+**Audit:** review 2026-11-07 · mutation 2026-12-16 (1303/1354, 51 eq) · src daba3828f6993b4d
 
 **Hardening:** fuzz 2026-10-25 (400,000 runs clean, DATEFMT_FUZZ; reach on every label) · ct n/a — date formatting (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point: no data-reachable panic; `isoWeek`, `isoWeekday` and `diffInYears` total at the i32/i64 edges)
 
@@ -166,6 +166,25 @@ Known limits a consumer relies on:
   from `tools/mail_date_oracle.py`). `zig build interop-datefmt -- --check` re-takes both. ISO week values come from
   Python `datetime.date.isocalendar()`.
 - **Constant time:** n/a — date formatting.
+- **Delta mutation run, 2026-12-16 (locale formats, commit 2f0e0a9d6):** 167 mutants over every
+  production function of `locale.zig` (the accessors, `findRow`, `localeDates`, `formatPattern`, `writeField`,
+  `writePadded`, `parseLocale`, `isoDate`, `fieldOrder`, `isSeparator`, `inLiterals`, `fold`, `prefixFolded`,
+  `allDigits`, `matchName`; one per condition and operator class, about 15 % of the module's production lines;
+  `cldr_dates.zig` is a generated table and `root.zig`'s change is re-exports); schemata build, baseline first,
+  per mutant the file's own tests. First pass 107 killed (4 of them by a loop that cannot end), 60 survivors; 6
+  new tests and 3 helpers killed 49 (table accessors and the 1-based month and weekday numbers, `@euro` suffix,
+  `''` inside and outside quoted text and a quote at the pattern's end, `yyy`..`yyyyyy` padding at 3..5
+  digits, the fields `GGGG`, `ddd`, `MMMMM`, `EEEEE`, `ccc` refused, ISO with trimmed tab/CR/LF, day 0, day 31,
+  a wrong separator, nine digits and a signed year, every one of the eight listed space-likes and bidi marks
+  as separators and U+0080 as none, nine- and ten-digit numbers, one-, two- and four-digit years, both ends of
+  the i32 year range, a third month name, a name that is a month and a weekday alike in br and co settled by the
+  pattern's order, an uppercase literal matching through the fold table). Expected values come from CLDR 46 as
+  the module documents it (the LDML rules for `''` and padding, the doc comment of `parseLocale`, the table's own
+  names) and hand arithmetic. Result: 156 killed, 11 equivalent, none open. Equivalent: `Ec`/`ML` in the
+  ambiguity rule (no locale has an ambiguous name and `c` or `L` in its full pattern, scanned), `n_nums == 3`
+  against `>= 3`, `k >= n_nums` against `>` (the final `k != n_nums` returns the same error), the month 0/13
+  guards that `daysInMonth` (0 outside 1..12) already makes redundant (four mutants), the truncated-sequence
+  guard on names that are valid UTF-8, and the empty-name test that `allDigits` repeats.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it. Mutation covered the production part of `root.zig`; the equivalent classes are `@rem`/`@mod`
   under divisibility or a non-negative year, the yoe formula at its boundary (exhaustive over the day-of-era range), the
@@ -177,7 +196,7 @@ Known limits a consumer relies on:
   date) in all four styles, and `parse_date` on its own all-number short and medium output plus an ISO date (838 lines;
   Babel reads no month names). `formatLocale` must equal every line, `parseLocale` must give Babel's date. Then
   `parseLocale` reads back every style of every locale on twelve dates (51 168 texts), Czech input as people type it
-  (and refusals), and is total on 20 000 hostile texts. `--check-table` regenerates the table in memory and fails when
+  (and refusals), and is total on 20 000 hostile texts; hand-derived tests pin the pattern writer's quoting, year padding and refused fields, the ISO and separator edges, the digit and year limits and the month/weekday ambiguity (br, co). `--check-table` regenerates the table in memory and fails when
   the file differs.
 - **Bench:** `zig build bench-datefmt` (`tools/bench.zig`, `BENCH_ROUNDS=5`; reference side `tools/go_bench`, fastest-in-field side
   `tools/rust_fast_bench`).
