@@ -8,7 +8,7 @@
 
 **Ahead:** feature — `parallel.compress` writes the same bytes for any worker count: at `.q9` on `/usr/share/ieee-data/oui.txt` (5.8 MB) and `/usr/share/misc/pci.ids` (1.6 MB), 1, 2, 4 and 8 workers give one stream each; rust-brotli 9.1.1 `compress_multi` cuts the input by its thread count (`enc/threading/mod.rs` `get_range`) and gives four different streams (oui.txt 1 093 996 / 1 097 379 / 1 099 267 / 1 119 003 B), google/brotli and andybalholm/brotli have no multithreaded single-stream compression; reproducible builds of compressed assets need the first (rust side: `tools/foreign_rust` workload `multi<N> <file>`; ours: the test "parallel: the bytes do not depend on the worker count") (measured 2026-10-27)
 
-**Audit:** review 2026-10-29 · mutation 2026-12-11 (153/188, 35 eq) · src 9e4a4ce2d1b9ba39
+**Audit:** review 2026-10-29 · mutation 2026-12-11 (153/188, 35 eq) · src 2cff2b17025fa65e
 
 **Hardening:** fuzz 2026-10-27 (240,000 runs clean, 4 seeds × 60 000, ReleaseSafe, after the decoder's checkless literal loop came back to life; 2026-10-15: 360,000 runs, ~25% decoded reach; input and exact output against a guard page) · ct n/a — compression only (keyword review, 2026-10-07) · panic 2026-10-28 (coordinator + independent sweep of every pub entry point: no data-reachable panic; one-shot input past 4 GiB through `StreamWriter`, `parallel` jobs ≤ 1 GiB, prepared dictionary indexes its tail, an unbuffered reader ends the input, an empty `StreamWriter` buffer works, two dictionaries a checked panic)
 
@@ -608,6 +608,7 @@ runs the live comparison against google/brotli (see below); `zig build bench-bro
   greedy splitter and the dictionary search; their survivors are argued equivalent or killed by crafted
   streams, and each killer is a committed test.
 - **ctgrind:** none — compression only, no secrets.
+- **Source re-pin 2026-12-16 (`9e4a4ce2d1b9ba39` → `2cff2b17025fa65e`):** type annotation only, `const …: usize = @min(…)` on `DictSearch` `hi` in `encoder.zig` (one-time `@min/@max` narrowing audit, owner 2026-12-16: the result was a narrow integer, the arithmetic after it stayed in range; no behaviour change, no new mutant).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Delta mutation 2026-11-25:** 41 mutants over the changes since 2026-10-29 (custom distance parameters, the parallel `compressPart` options, the `estimatePeakMemory` terms); 33 killed, 3 equivalent, 5 unobservable; five new tests in `src/sweep_test.zig` (StreamWriter vs one-shot bytes with an unaligned NDIRECT, `compressPart` option passing, history and window limits, `estimatePeakMemory` past 1 MiB).

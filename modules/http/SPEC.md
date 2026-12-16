@@ -8,7 +8,7 @@
 
 **Ahead:** speed — the HTTP/1.1 server codec is faster than every measured server on every workload of `zig build bench-http` (16 keep-alive requests per connection, socket-free: a browser-like GET, a 1 KiB POST, a chunked POST, a 64 KiB response, a 40-header proxied GET): 0.32–0.68× hyper 1.11.0 (Rust, the fastest measured, its `http1` server connection over the same wire in memory) and 0.12–0.27× Go 1.26 `net/http`'s request reader (`tools/rust_fast_bench`, `tools/go_bench`, 5 rounds) (measured 2026-10-25)
 
-**Audit:** review 2026-11-13 · mutation 2026-12-15 (792/912, 120 eq) · src 433ac8ad507254e4
+**Audit:** review 2026-11-13 · mutation 2026-12-15 (792/912, 120 eq) · src ff2eefe9cd8c6000
 
 **Hardening:** fuzz 2026-10-09 (200,000-run budget per harness clean, HTTP_FUZZ) · ct n/a — HTTP codec; creds pass through (keyword review, 2026-10-07) · panic 2026-10-28 (independent sweep of every pub entry point in four file groups: an Accept-Language range overflowed conneg's u8 subtag count; setHeader let a reflected control byte reach the h2 framer's assert, now refused like the inbound parser does; dispatched h2 streams shared one deflate state; buffered h2 request and upstream response bodies were unbounded by default, now capped; u31 stream ids and the request counter no longer overflow; interim 1xx heads capped at 8; caller-contract asserts → checked panics; HTTP_FUZZ after it; 2026-11-07 the h2 encoder/window/role, ChunkedWriter, ProxyHandler, normalizePathInto and initCompress contract panics, then every remaining one (Server/Client options checked at bind/request, bind/serve order, BYO stream buffers, pools, cleanPath, readBody, proxy credentials) → errors at the API boundary; no `@panic` left in production code) · wipe 2026-11-15 (h1 half: `serveStep` zeroes the used prefix of the request head, request-body scratch and trailer buffer on every exit before a `buffers_provider` slab is released or caller-owned buffers are reused; h2 half 2026-11-13; the gunzip scratch and the caller's own `Reader` buffer are not covered)
 
@@ -644,6 +644,7 @@ under *Anchoring*.
 - **Constant time:** n/a on the card (an HTTP codec; credentials pass through). The h1 field-value check is
   vector/SWAR (no table indexed by header bytes) and the HPACK encoder never indexes or Huffman-codes credentials
   (*Threat model*).
+- **Source re-pin 2026-12-16 (`433ac8ad507254e4` → `ff2eefe9cd8c6000`):** type annotation only, `const …: usize = @min(…)` on `subtagCount` `dashes` in `conneg.zig` (one-time `@min/@max` narrowing audit, owner 2026-12-16: the result was a narrow integer, the arithmetic after it stayed in range; no behaviour change, no new mutant).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and
   the delta runs after it; the grade line names what still caps it.
 - **Delta mutation 2026-11-28** (the 18 commits since the 2026-11-19 card: `held.zig` and `tls_listener.zig` whole, PROXY
