@@ -99,7 +99,8 @@ pub const Listener = struct {
     /// failure. Returns within about `Options.poll` of `stop`, or at once
     /// when `io` cancels it.
     pub fn run(l: *Listener) void {
-        var delay = l.opts.reconnect_min;
+        // the pause before the last attempt; null: no failure in a row yet
+        var delay: ?Duration = null;
         while (!l.stopping.load(.acquire)) {
             var msg_buf: [256]u8 = undefined;
             var msg: []const u8 = "";
@@ -109,8 +110,13 @@ pub const Listener = struct {
                 l.handler.call(l.handler.ctx, .{ .disconnected = .{ .err = e, .message = msg } }) catch {};
             };
             if (l.stopping.load(.acquire)) return;
-            delay = if (l.sessions.load(.acquire) != before) l.opts.reconnect_min else nextDelay(delay, l.opts.reconnect_max);
-            l.pause(delay) catch return;
+            // the first failure in a row (or the first after a session that connected) pauses `reconnect_min`
+            const pause_for: Duration = if (delay == null or l.sessions.load(.acquire) != before)
+                l.opts.reconnect_min
+            else
+                nextDelay(delay.?, l.opts.reconnect_max);
+            delay = pause_for;
+            l.pause(pause_for) catch return;
         }
     }
 
@@ -201,6 +207,10 @@ fn copy(buf: []u8, s: []const u8) []const u8 {
 // no server.
 
 const testing = std.testing;
+
+test {
+    _ = @import("session_test.zig");
+}
 
 test "the pause doubles up to its maximum, and never stays at zero" {
     const max: Duration = .fromSeconds(30);
