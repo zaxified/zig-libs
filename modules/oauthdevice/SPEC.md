@@ -58,9 +58,37 @@ resource server's to validate).
    returned; the type is not compared). 400/401: `error` required, `error_description` optional;
    `authorization_pending` polls again, `slow_down` adds 5 s to the interval for good, anything else
    ends the flow (the description, or for a 401 without one what is wrong with the client's
-   credentials, then the code — libpq's text). Other statuses end it. There is no deadline of our
-   own (libpq has none either: `expires_in` goes to the prompt only): the provider answers
-   `expired_token` when the code runs out. Each poll's request and answer live in an arena of
+   credentials, then the code — libpq's text). Other statuses end it. While the provider answers there
+   is no deadline of our own (libpq has none either: `expires_in` goes to the prompt only): the provider
+   answers `expired_token` when the code runs out.
+   **A poll that fails on the wire is retried (2026-12-16, beyond libpq, which ends the flow).** RFC 8628
+   §3.5: "On encountering a connection timeout, clients MUST unilaterally reduce their polling frequency
+   before retrying. The use of an exponential backoff algorithm to achieve this, such as doubling the
+   polling interval on each such connection timeout, is RECOMMENDED." "On the wire" is
+   `error.HttpFailed` from a token request: connect refused or timed out, DNS, TLS, reset, a body cut
+   short (the module cannot tell a timeout from the rest; oauth2-rs makes the same choice). A failure
+   waits the current interval doubled for each failure in a row, at most `max_backoff_s` = 60 s (and
+   never less than twice the interval, so a provider that asked for 40 s is waited 80 s); any answer
+   from the server, `authorization_pending` and `slow_down` included, starts the count again at the
+   plain interval; `slow_down` still adds 5 s to the interval for good, and the backoff doubles the
+   raised interval. The cap: the RFC's text is "doubling" with no limit; oauth2-rs caps at 10 s (and, by
+   `min(2*interval, 10 s)`, can even shorten a `slow_down`-raised interval). 10 s is below the 30 s many
+   providers allow; an uncapped doubling would let ten failed polls turn into a wait of minutes after
+   the network is back. 60 s keeps the user's wait short and the polling rate far below the RFC's
+   5 s. **The deadline:** a failure that happens when the next poll would come at or after `expires_in`
+   (the seconds slept since the device code was issued; request time is not counted, no clock is read)
+   ends the flow with `error.AuthorizationFailed`, `Diagnostic.code()` = `expired_token`, status 0 and
+   the last transport error in the message, as the provider's `expired_token` would (oauth2-rs
+   synthesizes the same error). **Caller-visible change:** an unreachable token endpoint no longer ends
+   the flow with `HttpFailed` at the first poll; it ends at `expires_in` (the Matrix Authentication
+   Service: 30 minutes) with the expiry error, no prompt having been shown if it never answered; a caller
+   cancels through its `Io`. Not retried, as before: every answer the flow refuses (`invalid_grant`,
+   `access_denied`, `expired_token`, a 5xx or other status, a content type, size or JSON refusal), the
+   device authorization and discovery requests (a failure there is `HttpFailed` at once). No opt-out:
+   neither reference has one; Go's `DeviceAccessToken` (`deviceauth.go`, the loop around
+   `retrieveToken`) returns any transport error at once, which contradicts the RFC's MUST. Tests:
+   `src/flow_test.zig` ("RFC 8628 3.5: …"; waits derived by hand from the interval), the fuzz model's
+   exhausted-provider path. Each poll's request and answer live in an arena of
    their own, reset before the next poll: a provider that keeps answering costs one answer's
    memory, not one per poll.
    **Beyond libpq (2026-12-05, from the scope survey; defaults are libpq's behaviour):**
@@ -93,6 +121,7 @@ deep; unknown fields are skipped.
 | answer size | 256 KiB | libpq's MAX_OAUTH_RESPONSE_SIZE |
 | JSON nesting | 16, the top-level object the first level | libpq's MAX_OAUTH_NESTING_LEVEL (checked live) |
 | polling interval | 1 s .. i32 max, default 5 s, `slow_down` +5 s | RFC 8628 §3.2, §3.5; libpq |
+| wait after failed polls | interval x 2^n, at most 60 s (twice the interval if longer); ends at `expires_in` | RFC 8628 §3.5; oauth2-rs |
 | redirects | none | OIDC Discovery §4 (an issuer's documents are not redirected) |
 
 ## Anchoring
@@ -195,9 +224,5 @@ read as a reference, remain beside it (the waits, allocation failure, the prompt
 See *Backlog / deferred*.
 
 ## Backlog / deferred
-
-- **A poll that fails on the wire ends the flow**, as in libpq. RFC 8628 §3.5 wants a client to poll
-  again after a connection timeout, at a lower rate (exponential backoff); a user who loses the
-  network for a moment has to begin again.
 
 A refresh flow stays out (libpq has none).

@@ -16,6 +16,8 @@ const Step = struct {
     status: u16 = 200,
     content_type: ?[]const u8 = "application/json",
     body: []const u8,
+    /// The request never gets an answer: the transport fails.
+    fail: bool = false,
 };
 
 const Provider = struct {
@@ -60,6 +62,7 @@ const Provider = struct {
             if (std.mem.eql(u8, h.name, "Content-Type")) p.ctype[i] = h.value;
         }
         p.log.appendSlice(std.testing.allocator, "R") catch {};
+        if (s.fail) return error.ConnectFailed;
         var hs: [1]http.Header = undefined;
         const headers: []const http.Header = if (s.content_type) |ct| blk: {
             hs[0] = .{ .name = "Content-Type", .value = ct };
@@ -193,6 +196,130 @@ test "the flow: discovery, device code, the first poll, the prompt, waits of the
     for (1..5) |i| try testing.expectEqualStrings("application/x-www-form-urlencoded", x.p.ctype[i]);
     // A successful flow leaves the Diagnostic empty.
     try testing.expectEqualStrings("", x.d.message());
+}
+
+const tok_url = "https://issuer.example/token";
+const dev_url = "https://issuer.example/device";
+/// Interval 2, `expires_in` as given.
+fn deviceExpiring(comptime secs: []const u8) []const u8 {
+    return "{\"device_code\":\"DC\",\"user_code\":\"UC-42\",\"verification_uri\":\"https://issuer.example/activate\",\"expires_in\":" ++ secs ++ ",\"interval\":2}";
+}
+fn f() Step {
+    return .{ .method = .post, .url = tok_url, .fail = true, .body = "" };
+}
+fn pend() Step {
+    return .{ .method = .post, .url = tok_url, .status = 400, .body = pending };
+}
+fn grant() Step {
+    return .{ .method = .post, .url = tok_url, .body = granted };
+}
+const front = [_]Step{
+    .{ .method = .get, .url = disc_url, .body = discovery_ok },
+    .{ .method = .post, .url = dev_url, .body = device_ok },
+};
+
+test "RFC 8628 3.5: a poll that fails on the wire is retried, the wait doubling from the interval; an answer starts it again" {
+    // Interval 2 (1.5 rounded up). Hand-derived: failures 1,2,3 wait 2*2=4, 2*4=8, 2*8=16;
+    // the pending answer resets the count, so it waits the plain interval 2; one more
+    // failure waits 4 again, then the token.
+    var x: Ctx = .{};
+    defer x.deinit();
+    const tok = try run(&(front ++ [_]Step{ f(), f(), f(), pend(), f(), grant() }), .{}, x.out());
+    defer testing.allocator.free(tok);
+    try testing.expectEqualStrings("tok-123", tok);
+    try testing.expectEqualSlices(i64, &.{ 4, 8, 16, 2, 4 }, x.c.waits[0..x.c.n]);
+    // The user is asked once, after the first answer (the pending one), not after a failure.
+    try testing.expectEqual(@as(usize, 1), x.pr.shown);
+    try testing.expectEqualStrings("RRRRRRPRR", x.p.log.items);
+}
+
+test "RFC 8628 3.5: the backoff stops at 60 s (twice the interval when that is longer)" {
+    // Interval 2: 4, 8, 16, 32, then 64 would be over the cap: 60.
+    var x: Ctx = .{};
+    defer x.deinit();
+    const tok = try run(&(front ++ [_]Step{ f(), f(), f(), f(), f(), grant() }), .{}, x.out());
+    defer testing.allocator.free(tok);
+    try testing.expectEqualSlices(i64, &.{ 4, 8, 16, 32, 60 }, x.c.waits[0..x.c.n]);
+    // Interval 40 (a slow server): the cap is twice that, 80; every failure waits longer than a poll.
+    var y: Ctx = .{};
+    defer y.deinit();
+    const tok2 = try run(&[_]Step{
+        front[0],
+        .{ .method = .post, .url = dev_url, .body = "{\"device_code\":\"DC\",\"user_code\":\"U\",\"verification_uri\":\"https://issuer.example/a\",\"expires_in\":900,\"interval\":40}" },
+        f(),
+        f(),
+        grant(),
+    }, .{}, y.out());
+    defer testing.allocator.free(tok2);
+    try testing.expectEqualSlices(i64, &.{ 80, 80 }, y.c.waits[0..y.c.n]);
+}
+
+test "RFC 8628 3.5: slow_down still adds 5 s, and the backoff doubles the raised interval" {
+    var x: Ctx = .{};
+    defer x.deinit();
+    const slow: Step = .{ .method = .post, .url = tok_url, .status = 400, .body = "{\"error\":\"slow_down\"}" };
+    const tok = try run(&(front ++ [_]Step{ slow, f(), grant() }), .{}, x.out());
+    defer testing.allocator.free(tok);
+    // Interval 2 -> 7 (slept 7); a failure waits 2*7 = 14.
+    try testing.expectEqualSlices(i64, &.{ 7, 14 }, x.c.waits[0..x.c.n]);
+}
+
+fn expiring(comptime secs: []const u8, n_fail: usize, x: *Ctx) od.Error![]u8 {
+    const steps = [_]Step{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = dev_url, .body = deviceExpiring(secs) },
+    } ++ @as([8]Step, @splat(f()));
+    return run(steps[0 .. 2 + n_fail], .{}, x.out());
+}
+
+test "RFC 8628 3.5: failures end with the expiry error once the next poll would come at or after expires_in" {
+    // expires_in 28: waits 4 (slept 4), 8 (12); the third would be 16 -> 28 >= 28: the flow ends there.
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(error.AuthorizationFailed, expiring("28", 3, &x));
+        try testing.expectEqualSlices(i64, &.{ 4, 8 }, x.c.waits[0..x.c.n]);
+        try testing.expectEqualStrings("expired_token", x.d.code());
+        try testing.expectEqual(@as(u16, 0), x.d.status);
+        try testing.expectEqualStrings("could not obtain access token: the device code expired while the token endpoint was unreachable (could not obtain access token: ConnectFailed) (expired_token)", x.d.message());
+        // 3 failed polls; the user was never asked (the endpoint never answered).
+        try testing.expectEqual(@as(usize, 0), x.pr.shown);
+        try testing.expectEqual(@as(usize, 5), x.p.at);
+    }
+    // expires_in 29: one more wait (16, slept 28 < 29), the next, 32, is over.
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(error.AuthorizationFailed, expiring("29", 4, &x));
+        try testing.expectEqualSlices(i64, &.{ 4, 8, 16 }, x.c.waits[0..x.c.n]);
+        try testing.expectEqualStrings("expired_token", x.d.code());
+    }
+    // expires_in 0 (already expired): the first failure ends it, no wait.
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(error.AuthorizationFailed, expiring("0", 1, &x));
+        try testing.expectEqual(@as(usize, 0), x.c.n);
+    }
+}
+
+test "RFC 8628 3.5: only a failure on the wire is retried; every answer the flow refuses still ends it" {
+    const Case = struct { second: Step, err: od.Error, code: []const u8 = "" };
+    for ([_]Case{
+        .{ .second = .{ .method = .post, .url = tok_url, .status = 400, .body = "{\"error\":\"invalid_grant\"}" }, .err = error.AuthorizationFailed, .code = "invalid_grant" },
+        .{ .second = .{ .method = .post, .url = tok_url, .status = 400, .body = "{\"error\":\"access_denied\"}" }, .err = error.AuthorizationFailed, .code = "access_denied" },
+        .{ .second = .{ .method = .post, .url = tok_url, .status = 400, .body = "{\"error\":\"expired_token\"}" }, .err = error.AuthorizationFailed, .code = "expired_token" },
+        .{ .second = .{ .method = .post, .url = tok_url, .status = 503, .body = "{}" }, .err = error.UnexpectedStatus },
+        .{ .second = .{ .method = .post, .url = tok_url, .content_type = "text/html", .body = "x" }, .err = error.UnexpectedContentType },
+        .{ .second = .{ .method = .post, .url = tok_url, .body = "[]" }, .err = error.InvalidResponse },
+    }) |cs| {
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(cs.err, run(&(front ++ [_]Step{ f(), cs.second }), .{}, x.out()));
+        // The failure was waited out (4 s), then the refusal ended the flow.
+        try testing.expectEqualSlices(i64, &.{4}, x.c.waits[0..x.c.n]);
+        try testing.expectEqualStrings(cs.code, x.d.code());
+    }
 }
 
 /// Hands out memory filled with 0xFF, as reused memory may be: nothing may be

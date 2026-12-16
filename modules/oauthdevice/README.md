@@ -4,7 +4,8 @@ The OAuth 2.0 Device Authorization Grant (RFC 8628), client side: how a
 command-line program gets a bearer token from an OAuth provider without a
 browser of its own. It discovers the issuer's endpoints, asks for a device
 code, shows the user where to enter it, and polls the token endpoint until the
-user has approved.
+user has approved. A poll that fails on the network is retried with an
+exponential backoff (RFC 8628 §3.5, at most 60 s) until the device code expires.
 
 - **Model after:** libpq's built-in OAuth flow (`libpq-oauth`, PostgreSQL
   18/19) — every check is libpq's: the discovery document's `issuer` must equal

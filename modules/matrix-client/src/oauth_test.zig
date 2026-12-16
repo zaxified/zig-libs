@@ -961,6 +961,25 @@ test "a login with the device grant" {
     try r.done();
 }
 
+/// The token endpoint cannot be reached.
+const poll_fails: Step = .{ .method = .post, .url = issuer ++ "token", .body = poll_body, .fails = true };
+
+test "a login with the device grant survives a poll that fails on the wire (RFC 8628 section 3.5)" {
+    // Interval 5: the first failure waits 5*2 = 10 s, the second 5*4 = 20 s, then the grant.
+    const steps = [_]Step{ asked, poll_fails, poll_fails, granted, whoamiStep("IiF1yq4QvhOdS9e2jxFiM22PzznFkATo", 200, alice) };
+    var r: Rig = undefined;
+    try r.init(&steps, null);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    const m = try metadata(a, metadata_example, false);
+    var screen: Screen = .{};
+    try r.c.loginDevice(a, &m, .{ .client_id = "s6BhdRkqt3", .device_id = "AAABBBCCCDDD", .prompt = screen.hook() }, &r.refusal);
+    try r.expectTokens("IiF1yq4QvhOdS9e2jxFiM22PzznFkATo", "refresh_FL9uV6mEKuEAp1Tkxtg0wqt7PVpsQKX2");
+    try testing.expectEqual(1, screen.shown);
+    try testing.expectEqual(30, Known.slept_s);
+    try r.done();
+}
+
 test "a device grant that does not end in a session" {
     const Case = struct { steps: []const Step, err: anyerror, code: []const u8 = "", status: ?u16 = null, declines: bool = false, shown: u32 = 1 };
     const bad_prompt = struct {
@@ -976,7 +995,10 @@ test "a device grant that does not end in a session" {
         .{ .steps = &.{post("device", device_request, 401, "{\"error\":\"invalid_client\"}")}, .err = error.Refused, .code = "invalid_client", .status = 401, .shown = 0 },
         .{ .steps = &.{post("device", device_request, 503, "{}")}, .err = error.Refused, .status = 503, .shown = 0 },
         .{ .steps = &.{.{ .method = .post, .url = issuer ++ "device", .body = device_request, .status = 307, .headers = &.{.{ .name = "Location", .value = "https://evil.example/" }} }}, .err = error.Refused, .status = 307, .shown = 0 },
-        .{ .steps = &.{ asked, pending, .{ .method = .post, .url = issuer ++ "token", .body = poll_body, .fails = true } }, .err = error.HttpFailed, .status = 0 },
+        // A token endpoint that never answers: every poll is retried with a doubling wait (10 s
+        // from interval 5, at most 60 s) until the next one would come at or after expires_in
+        // (1800 s: 31 waits, 1750 s slept), then the device code is expired. Never prompted.
+        .{ .steps = &([_]Step{asked} ++ @as([32]Step, @splat(poll_fails))), .err = error.Refused, .code = "expired_token", .status = 0, .shown = 0 },
         .{ .steps = &.{post("device", device_request, 200, "[]")}, .err = error.MalformedAnswer, .shown = 0 },
         .{ .steps = &.{ asked, pending }, .err = error.PromptDeclined, .declines = true },
         // What would be shown to the user is the server's text.
