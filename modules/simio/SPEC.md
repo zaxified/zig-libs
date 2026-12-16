@@ -6,7 +6,7 @@
 
 **Scope:** core — tokio-rs/turmoil 0.7, sb2bg/marionette 0.7.2 (surveyed 2026-10-03)
 
-**Audit:** review 2026-10-01 · mutation 2026-10-01 (42/46, 4 eq) · src ?
+**Audit:** review 2026-10-01 · mutation 2026-12-16 (940/1028, 80 eq) · src 0331dee6c7123be8
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — deterministic IO simulation (keyword review, 2026-10-07)
 
@@ -241,6 +241,18 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
   line is the current score.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **Whole-module mutation run 2026-12-16 (940/1028, 80 equivalent or unobservable, 8 open):** 1028 mutants over
+  every source file (sched, net, fs, search, vtable, watchdog, stack), schemata build, ReleaseSafe, 8 s per mutant.
+  The run killed 543 and hung 32 (a loop that cannot end counts as killed); its 453 survivors were triaged in three
+  file groups (bullets below), which killed 365 more. The schemata tree had one inserter defect: the site of mutant 926
+  in `vtable.zig` `completeReady` had lost its `else`, so the run's baseline never advanced `prev` past an operation
+  that was not ready (no test then had a ready operation behind a pending one; the triage added such tests). Kills
+  measured on it stand (the tests pass on the real code); the net/vtable/watchdog and sched groups re-ran their
+  survivors on a repaired tree. Owner 2026-12-16: 759 (a second `set_len(0)` journalled for `createFile(.truncate)`
+  on an already empty file) is equivalent, no byte differs before or after a crash. The 8 open ones are in the net
+  group's bullet; owner 2026-12-16 decided them: the accept backlog takes `backlog + 1` pending connections, a FIN to
+  a socket the application closed is ACKed, data that arrives after `shutdown(.recv)` is queued (all three as Linux),
+  and the fewer-hops tie-break between equal-latency routes goes into this SPEC with a test (Backlog).
 - **simio triage 2026-12-16, fs/search/stack group:** 163 survivors of the whole-module run (fs.zig 140,
   search.zig 19, stack.zig 4) → 142 killed / 17 eq / 3 unobservable / 1 open. Tests added: 31 in
   `src/fs_tests.zig` (`triage fs:` — a fresh tree's stat fields, clock stamps on every metadata change,
@@ -289,7 +301,14 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
 
 ## Backlog / deferred
 
-None open.
+- **Linux fidelity of the TCP model (owner 2026-12-16, from the mutation run's open ids 421, 481, 484/532/536):**
+  (a) a listener holds `backlog + 1` pending connections before it refuses (Linux `sk_acceptq_is_full` compares
+  with `>`; simio refuses at `>=`); (b) a FIN that reaches a socket the application has closed is ACKed (Linux:
+  the orphaned socket in FIN_WAIT2 ACKs it and goes to TIME_WAIT), not answered with RST; (c) data that arrives
+  after `shutdown(.recv)` is queued as Linux does, and the SPEC says what a read then returns. Each with a test
+  whose expected value comes from Linux behaviour, and the SPEC text.
+- **Route tie-break into the SPEC (owner 2026-12-16, open ids 293/294):** between equal-latency routes the one
+  with fewer hops wins; state it under the routing rules and pin it with a test.
 
 
 ## Anchoring
