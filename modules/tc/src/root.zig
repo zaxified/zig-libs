@@ -2009,6 +2009,26 @@ test "integration (netns/root): show() prefers the root qdisc over an ingress on
     try testing.expectEqual(root_h.raw, q.handle.raw);
 }
 
+test "integration (netns/root): show() returns a root whose handle is not 1:, not a child qdisc that has handle 1:" {
+    // `1:0` is the handle `add`/`change` give netem, but a root set up by someone else can
+    // have any handle and a child can hold `1:0`. The root (parent TC_H_ROOT) is the answer.
+    var sock = try openOrSkip();
+    defer sock.close();
+    const lo = try loIndex(&sock);
+    const root_h = Handle.init(2, 0);
+    sock.qdiscAdd(.{ .ifindex = lo, .handle = root_h, .parent = Handle.root }, .{ .prio = .{} }) catch |e| switch (e) {
+        error.AccessDenied => return skip("prio qdisc add"),
+        else => return e,
+    };
+    defer sock.qdiscDel(.{ .ifindex = lo, .handle = root_h, .parent = Handle.root }) catch {};
+    // prio creates its bands 2:1..2:3 itself; a qdisc with handle 1:0 goes under band 2:1.
+    const child_h = Handle.fromRaw(netem_handle);
+    try sock.qdiscAdd(.{ .ifindex = lo, .handle = child_h, .parent = Handle.init(2, 1) }, .{ .pfifo = .{} });
+    const q = (try sock.show(lo)).?;
+    try testing.expectEqual(root_h.raw, q.handle.raw);
+    try testing.expect(q.parent.isRoot());
+}
+
 test "F6: a dump record whose type does not match reply_type is excluded" {
     // A record typed RTM_NEWTCLASS arrives mixed into an RTM_GETQDISC dump
     // (e.g. a confused kernel path, or a future reply_type bug) — the
