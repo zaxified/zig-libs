@@ -2781,7 +2781,7 @@ const DictSearch = struct {
             for ([3]usize{ same, rest_len, all_len }, 0..) |have, u| {
                 if (have < 4) continue;
                 const lo = n - @min(n, have);
-                const hi = @min(n - 4, 9);
+                const hi: usize = @min(n - 4, 9);
                 if (lo > hi) continue;
                 for (forms[at[u][lo]..at[u][hi + 1]]) |f| {
                     const m = n - f.omit;
