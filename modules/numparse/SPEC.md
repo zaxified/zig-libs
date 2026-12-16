@@ -8,7 +8,7 @@
 
 **Ahead:** speed — 0.11× ICU4C 78.2 `DecimalFormat::parse` (strict) and 0.007–0.035× Babel 2.17 on every workload, both agreeing with us on every accepted line and value (`zig build bench-numparse`) (measured 2026-10-23) · correctness — Babel 2.17's strict `parse_decimal` refuses correctly grouped native-digit numbers (`١٬٢٣٤٫٥` under `ar_EG`, numbering system `default`: "not a properly formatted decimal number. Did you mean '1٬234٫5'?" — its check re-formats with Latin digits); this module reads them (tests "parse: native digits") (measured 2026-10-23) · feature — accounting negatives (`(1,234.56)`, `1,234.56-`) and percent (`12,5 %`), which Babel's `parse_decimal` does not read (test "parse: signs, accounting negatives, percent and exponent") (measured 2026-10-23)
 
-**Audit:** review 2026-10-29 · mutation 2026-11-07 (48/59, 11 eq) · src 819121b2841331d9
+**Audit:** review 2026-10-29 · mutation 2026-12-16 (79/96, 17 eq) · src a97b3d7f4f2c9b97
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — number parsing (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: no data-reachable panic; empty, 1 MiB and hostile input over the option grid and every CLDR row pinned by tests)
 
@@ -134,6 +134,15 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
   option grid; every `cldr_locales.zig` row names an existing numbering system (and the generator asserts the
   row properties: sorted, separators non-empty, distinct, not prefixes of each other, free of digits and signs).
 - **Fuzz / constant time:** no fuzz obligation under check-fuzz; ct n/a (number parsing).
+- **Delta mutation run, 2026-12-16 (`format`, commit 00991badc):** 37 mutants over `format`,
+  `firstGroupWidth`, `isGroupBoundary` and `writeDigit` (one per condition and operator class), about
+  12 % of the production lines; schemata build, baseline first. First pass 30 killed, 7 survivors; one new
+  test (digits written natively up to U+10FFFF and U+D7FF, ASCII past U+10FFFF and at the surrogates, expected
+  from the documented rule and the code point arithmetic) killed the boundary mutant. Result: 31 killed,
+  6 equivalent, none open. Equivalent: the emptiness test of the integer part (`toStringFixed` always writes
+  a digit), the `.none` guard and the `.none` arm that mask each other, `min_grouping = 0` against 1 (a number
+  of exactly the first group's width has no boundary inside), `right > 3` against `>= 3` after `right == 3`,
+  and the `zero == '0'` fast path of `writeDigit` (same byte).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Bench:** `zig build bench-numparse` (`tools/bench.zig`, `tools/bench_ref.py`, `tools/icu_bench`) against Babel and

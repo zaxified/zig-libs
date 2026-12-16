@@ -707,3 +707,155 @@ test "parseLocale is total on hostile input" {
         } else |_| {}
     }
 }
+
+fn expectPattern(date: DateParts, loc: LocaleDates, pat: []const u8, want: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try formatPattern(&w, date, loc, pat);
+    try testing.expectEqualStrings(want, w.buffered());
+}
+
+fn expectRefused(date: DateParts, loc: LocaleDates, pat: []const u8) !void {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try testing.expectError(error.UnsupportedField, formatPattern(&w, date, loc, pat));
+}
+
+fn expectDate(text: []const u8, loc: LocaleDates, opts: ParseLocaleOptions, y: i32, m: u32, d: u32) !void {
+    const got = parseLocale(text, loc, opts) catch |err| {
+        std.debug.print("'{s}': {t}\n", .{ text, err });
+        return err;
+    };
+    try testing.expectEqual(y, got.year);
+    try testing.expectEqual(m, got.month);
+    try testing.expectEqual(d, got.day);
+}
+
+test "the table accessors walk every row; month and weekday numbers are 1-based and closed" {
+    try testing.expectEqual(cldr.rows.len, localeCount());
+    try testing.expect(localeCount() > 1000);
+    for (0..localeCount()) |i| try testing.expectEqualStrings(cldr.rows[i].name, localeNameAt(i));
+    try testing.expectEqualStrings("aa", localeNameAt(0));
+    const en = localeDates("en").?;
+    try testing.expect(en.monthName(0, .wide, .format) == null);
+    try testing.expect(en.monthName(13, .wide, .format) == null);
+    try testing.expectEqualStrings("January", en.monthName(1, .wide, .format).?);
+    try testing.expectEqualStrings("December", en.monthName(12, .wide, .format).?);
+    try testing.expectEqualStrings("Dec", en.monthName(12, .abbreviated, .format).?);
+    try testing.expect(en.dayName(0, .wide, .format) == null);
+    try testing.expect(en.dayName(8, .wide, .format) == null);
+    try testing.expectEqualStrings("Monday", en.dayName(1, .wide, .format).?);
+    try testing.expectEqualStrings("Sunday", en.dayName(7, .wide, .format).?);
+    try testing.expectEqualStrings("Sun", en.dayName(7, .abbreviated, .format).?);
+    try testing.expectEqualStrings("cs_CZ", localeDates("cs_CZ@euro").?.name());
+    try testing.expectEqualStrings("cs", localeDates("cs@euro").?.name());
+}
+
+test "formatPattern: quotes, zero padding and the fields the module refuses" {
+    const en = localeDates("en").?;
+    const d: DateParts = .{ .year = 2026, .month = 12, .day = 5 };
+    // LDML: '' is an apostrophe, outside and inside quoted text
+    try expectPattern(d, en, "d ''MMM'' y", "5 'Dec' 2026");
+    try expectPattern(d, en, "d 'o''clock' MMM", "5 o'clock Dec");
+    try expectPattern(d, en, "'at' d", "at 5");
+    try expectPattern(d, en, "d 'x'", "5 x");
+    // a quote opened at the very end of the pattern writes what came before and reads nothing past the end
+    try expectPattern(d, en, "d '", "5 ");
+    // y pads from yyy up; 1 is unpadded; yy is the last two digits
+    const years = [_]struct { y: i32, pat: []const u8, want: []const u8 }{
+        .{ .y = 5, .pat = "yyyy", .want = "0005" },
+        .{ .y = 42, .pat = "yyyy", .want = "0042" },
+        .{ .y = 999, .pat = "yyyy", .want = "0999" },
+        .{ .y = 2026, .pat = "yyyy", .want = "2026" },
+        .{ .y = 12345, .pat = "yyyy", .want = "12345" },
+        .{ .y = 2026, .pat = "yyyyyy", .want = "002026" },
+        .{ .y = 2026, .pat = "yyy", .want = "2026" },
+        .{ .y = 5, .pat = "yyy", .want = "005" },
+        .{ .y = 2005, .pat = "yy", .want = "05" },
+        .{ .y = 5, .pat = "y", .want = "5" },
+    };
+    for (years) |c| try expectPattern(.{ .year = c.y, .month = 12, .day = 5 }, en, c.pat, c.want);
+    try expectPattern(.{ .year = 0, .month = 1, .day = 1 }, en, "y G", "1 BC");
+    try expectPattern(.{ .year = 1, .month = 1, .day = 1 }, en, "y G", "1 AD");
+    try expectPattern(d, en, "GGG", "AD");
+    try expectPattern(d, en, "EEEE", "Saturday");
+    try expectPattern(d, en, "EEE", "Sat");
+    try expectPattern(d, en, "cccc", "Saturday");
+    try expectPattern(d, en, "LLLL M", "December 12");
+    try expectPattern(d, en, "dd/MM", "05/12");
+    // the fields CLDR has and this module does not write
+    try expectRefused(d, en, "GGGG");
+    try expectRefused(d, en, "ddd");
+    try expectRefused(d, en, "MMMMM");
+    try expectRefused(d, en, "EEEEE");
+    try expectRefused(d, en, "ccc");
+    try expectRefused(d, en, "H");
+}
+
+test "parseLocale: ISO dates, separators and the shapes it refuses" {
+    const cs = localeDates("cs").?;
+    const en = localeDates("en").?;
+    // ISO first, the text trimmed of space, tab, CR, LF
+    try expectDate("\t2026-12-05\r\n", cs, .{}, 2026, 12, 5);
+    try expectDate("2026-12-31", cs, .{}, 2026, 12, 31);
+    try expectDate("2026-12-30", cs, .{}, 2026, 12, 30);
+    try expectDate("20261231", cs, .{}, 2026, 12, 31);
+    // not ISO: day 0, a wrong separator, nine digits, a signed year
+    try testing.expectError(error.InvalidDate, parseLocale("2026-12-00", cs, .{}));
+    try testing.expectError(error.InvalidDate, parseLocale("2026-12.05", en, .{}));
+    try testing.expectError(error.InvalidFormat, parseLocale("202612051", cs, .{}));
+    if (parseLocale("-026-12-05", cs, .{})) |p| try testing.expect(p.year != -26) else |_| {}
+    // between the numbers: any ASCII punctuation, the space-likes and bidi marks of the doc
+    try expectDate("5/12/2026", cs, .{}, 2026, 12, 5);
+    const seps = [_][]const u8{ "\u{A0}", "\u{2009}", "\u{202F}", "\u{200E}", "\u{200F}", "\u{061C}", "\u{200B}", "\u{3000}" };
+    for (seps) |sep| {
+        var buf: [64]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "5.{s}12.{s}2026", .{ sep, sep });
+        try expectDate(text, cs, .{}, 2026, 12, 5);
+    }
+    // not separators: a C1 control, letters that name nothing
+    try testing.expectError(error.InvalidFormat, parseLocale("5.\u{80}12.2026", cs, .{}));
+    try testing.expectError(error.InvalidFormat, parseLocale("5 x 12 y 2026", cs, .{}));
+    // a third month name has nowhere to go
+    try testing.expectError(error.InvalidFormat, parseLocale("1 pro pro pro 2026", cs, .{}));
+}
+
+test "parseLocale: numbers left over or missing, digit counts and the year" {
+    const cs = localeDates("cs").?;
+    const en = localeDates("en").?;
+    try testing.expectError(error.InvalidFormat, parseLocale("5.", cs, .{ .default_year = 2026 }));
+    try testing.expectError(error.InvalidFormat, parseLocale("12", en, .{ .default_year = 2026 }));
+    try testing.expectError(error.InvalidFormat, parseLocale("5. prosince 2026 7", cs, .{}));
+    // at most nine digits in a number; a year that is not two digits stays as typed
+    try testing.expectError(error.InvalidFormat, parseLocale("1.1.1234567890", cs, .{}));
+    try expectDate("1.1.123456789", cs, .{}, 123456789, 1, 1);
+    try expectDate("1.1.1999", cs, .{}, 1999, 1, 1);
+    try expectDate("1.1.0026", cs, .{}, 26, 1, 1);
+    try expectDate("1.1.5", cs, .{}, 5, 1, 1);
+    // the year range is closed at both ends
+    try expectDate("5. 12.", cs, .{ .default_year = std.math.minInt(i32) }, std.math.minInt(i32), 12, 5);
+    try expectDate("12/5 BC", en, .{ .default_year = -2147483646 }, 2147483647, 12, 5);
+    try testing.expectError(error.InvalidDate, parseLocale("12/5 BC", en, .{ .default_year = std.math.minInt(i32) }));
+}
+
+test "parseLocale: a name that is a month and a weekday alike is settled by the whole text" {
+    // br `Meurzh` is March and Tuesday; `Mezheven` is June only
+    const br = localeDates("br").?;
+    try expectDate("Mezheven 5 Meurzh 2026", br, .{}, 2026, 6, 5);
+    try expectDate("Meurzh 5 Mezheven 2026", br, .{}, 2026, 6, 5);
+    try expectDate("Meurzh 5 Meurzh 2026", br, .{}, 2026, 3, 5);
+    // co: `mar.` and `ghj.` are both a month and a weekday; the full pattern
+    // `EEEE d MMMM y` puts the weekday first, so the second name is the month
+    const co = localeDates("co").?;
+    try testing.expectEqualStrings("ghj.", co.monthName(1, .abbreviated, .format).?);
+    try testing.expectEqualStrings("mar.", co.monthName(3, .abbreviated, .format).?);
+    try expectDate("mar. 5 ghj. 2026", co, .{ .style = .short }, 2026, 1, 5);
+}
+
+test "parseLocale: a literal of the locale's pattern matches case-insensitively" {
+    // ru `d MMMM y 'г'.`: an uppercase Г is the same literal
+    const ru = localeDates("ru").?;
+    var buf: [64]u8 = undefined;
+    const text = try std.fmt.bufPrint(&buf, "5 {s} 2026\u{202F}\u{413}.", .{ru.monthName(12, .wide, .format).?});
+    try expectDate(text, ru, .{}, 2026, 12, 5);
+}
