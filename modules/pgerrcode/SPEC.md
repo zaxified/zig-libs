@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review none · mutation 2026-12-16 (43/49, 6 eq) · src 63ab8a202159ace7
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGERRCODE_FUZZ `pgerrcode-lookup`: the lookups against a scan of the table and the class rule) · ct n/a — SQLSTATE codes are not secret
 
@@ -65,7 +65,11 @@ and warning classes are not PL/pgSQL conditions; their rows rest on the generate
   the table and the SQL-standard class rule (class 00 success, 01/02 warning, else error): `lookup`, `name`,
   `classOf`, `kindOf`, `inClass`; the oracle is errcodes.txt's shape, not the functions' own output.
 - `zig build interop-pgerrcode` — the live oracle above.
+- The tests also pin the class rule for a code the table lacks, exact lookups (no prefix matches), the alias rule and `inClass` at its boundaries; `PGERRCODE_FUZZ=3000 scripts/modtest pgerrcode --fresh` kills two more mutants (the two-character `kindOf` cases).
 - The card's `**Audit:**` line is the current review/mutation state.
+
+**Mutation 2026-12-16 (whole module, 43/49, 6 equivalent).** One mutant per condition and operator class over `lookup`, `name`, `classOf`, `kindOf` and `inClass`; `codes.zig` is generated and not mutated. Expected values come from errcodes.txt and the SQL standard's class rule (00 success, 01 and 02 warning). The 6 equivalents: the length guard of `lookup` (`std.mem.eql` compares lengths first; three mutants), the alias fallback (no code of the table has only alias rows; two mutants) and the table shortcut in `kindOf` (every table code has the kind of its class).
+
 
 ## What is deliberately not done
 
