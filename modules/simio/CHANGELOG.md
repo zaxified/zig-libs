@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** about 60 mutation-triage tests added in `src/net_edge_tests.zig` (net, batch, memory-map and watchdog edge cases); no source changed.
+- **2026-12-16** — **FIX:** `connect` to an unreachable or blackholed host now fails with `error.Timeout` at `tcp_syn_timeout_ns` (127 s by default) as documented. Before, the give-up was only checked when the next SYN retry fired; with the 60 s RTO cap the retry schedule (1, 3, 7, 15, 31, 63, 123 s) put the failure at 183 s. The SYNs go out at the same instants as before.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** 32 tests added (simulated file system, fault search, stack mapping), written against POSIX and the simulated clock to kill mutation survivors; no source outside tests changed.
 - **2026-11-21** — **NO CONSUMER-VISIBLE CHANGE:** a pilot for `probe` (`LiveConnector` + `IoSleeper` against simulated targets) joins the pilots; `probe` is a new test dependency.
 - **2026-11-21** — **NO CONSUMER-VISIBLE CHANGE:** a pilot for `opcua` (server `Connection` driven by the pilot's own loop, client `SecureChannel` and `Session`, under loss, duplication and partitions) joins the pilots; `opcua` is a new test dependency.

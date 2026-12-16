@@ -251,6 +251,18 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
   (page rounding, unmap). The open one: `createFile(.truncate)` of an already empty file journals a
   second `set_len(0)` (an owner decision whether that is a truncation of its own); the unobservable ones
   need an `mprotect` failure or a netsim horizon of 0.
+- **simio triage 2026-12-16, net/vtable/watchdog group:** 200 survivors of the whole-module run (net.zig
+  156, vtable.zig 28, watchdog.zig 16) → 148 killed / 36 eq / 8 unobservable / 8 open (net 111/32/5/8,
+  vtable 26/2/0/0, watchdog 11/2/3/0). Tests added: about 60 in `src/net_edge_tests.zig`
+  (`triage-net:` — armed faults and link cuts, routing and address rules, port and listener rules,
+  SYN backoff and stalls with hand-computed virtual times, cancelation of every blocking op, ICMP/UDP
+  rules, batch list handling, lookup, memory maps, watchdog arming) and 2 in `src/net_tests.zig`
+  (blackholed connect: Timeout at 127 s by default, at 10 s with a 10 s `tcp_syn_timeout_ns`). The
+  measurement found the connect giving up at 183 s instead of the documented SYN timeout; fixed (the give-up
+  is now scheduled at `syn_deadline`). Open: hop-count tie-break between equal-latency routes, a FIN to a
+  closed socket (RST here, ACK on Linux), data after `shutdown(.recv)`, the accept backlog bound
+  (`>=` vs Linux `>`), duplicate-copy spacing, and a targeted ICMPv6 type-byte flip. Unobservable: OOM
+  at two allocation sites, a same-instant race, a yield point and a thread-count/tick introspection.
 
 ## What is deliberately not done
 
