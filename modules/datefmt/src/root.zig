@@ -21,13 +21,17 @@
 //!   SSS/SSSSSS/SSSSSSSSS fraction of a second, 3/6/9 digits (ms/µs/ns)
 //!   GGGG ISO week-year · WW/W ISO week number (01-53 / 1-53)
 //!   [text] literal · [*] wildcard (skip until next token)
+//!
+//! Locale formats (`locale.zig`): CLDR date patterns and month/weekday names
+//! for every Babel locale — `localeDates`, `formatLocale`, `formatPattern`,
+//! `parseLocale`.
 
 const std = @import("std");
 
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Civil calendar, token-based date/time parse/format, RFC 3339/5322/HTTP dates, Go-style durations and calendar arithmetic, correct before 1970.",
+    .doc = "Civil calendar, token-based date/time parse/format, CLDR locale date formats, RFC 3339/5322/HTTP dates, Go-style durations and calendar arithmetic, correct before 1970.",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -84,6 +88,21 @@ pub const date_tokens = [_]DateTokenDoc{
     .{ .token = "[text]", .meaning = "Literal text (escaped inside format string)", .example = "[T] → T" },
     .{ .token = "[*]", .meaning = "Wildcard — skip until the next token", .example = "skips Z, timezone suffix" },
 };
+
+// Locale date formats from CLDR (`locale.zig`, 2026-12-16).
+const locale_dates = @import("locale.zig");
+pub const DateStyle = locale_dates.DateStyle;
+pub const NameWidth = locale_dates.NameWidth;
+pub const NameContext = locale_dates.NameContext;
+pub const LocaleDates = locale_dates.LocaleDates;
+pub const ParseLocaleOptions = locale_dates.ParseLocaleOptions;
+pub const FormatPatternError = locale_dates.FormatPatternError;
+pub const localeDates = locale_dates.localeDates;
+pub const localeCount = locale_dates.localeCount;
+pub const localeNameAt = locale_dates.localeNameAt;
+pub const formatLocale = locale_dates.formatLocale;
+pub const formatPattern = locale_dates.formatPattern;
+pub const parseLocale = locale_dates.parseLocale;
 
 pub const ParseError = error{
     InvalidFormat,
@@ -3941,6 +3960,7 @@ test "unixToParts: any i64 instant saturates the year instead of trapping" {
 }
 
 test {
+    _ = @import("locale.zig");
     _ = @import("go_oracle_test.zig");
     _ = @import("audit_test.zig");
     _ = @import("lead_test.zig");

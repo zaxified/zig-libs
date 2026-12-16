@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""CLDR date data and goldens for datefmt's locale formats, from Babel (BSD-3-Clause).
+
+Babel is used as a black box through its public API only:
+
+    modules/datefmt/tools/cldr_dates_gen.py --gen-table   write src/cldr_dates.zig
+    modules/datefmt/tools/cldr_dates_gen.py --check-table exit 1 when src/cldr_dates.zig is stale
+    modules/datefmt/tools/cldr_dates_gen.py --golden      write src/testdata/babel_dates_golden.txt
+
+The table holds, for every locale identifier Babel knows, the Gregorian
+`dateFormats` patterns (short, medium, long, full), month names (format and
+stand-alone, wide and abbreviated), weekday names (format wide and
+abbreviated, stand-alone wide), and the abbreviated era names. Name sets and
+patterns are shared between locales (most locales inherit them). A case-fold
+map covers every letter of every name, so `parseLocale` can match names
+without a Unicode case table.
+
+The golden has two parts:
+  `F<TAB>locale<TAB>style<TAB>yyyy-mm-dd<TAB>text`  babel.dates.format_date
+  `P<TAB>locale<TAB>style<TAB>text<TAB>yyyy-mm-dd|-` babel.dates.parse_date on
+      its own short and medium output and on an ISO date (numbers only: Babel
+      reads no month names). Cases where Babel swaps day and month (a month
+      above 12) are not generated: datefmt refuses them.
+"""
+import datetime
+import os
+import random
+import re
+import sys
+
+import babel
+from babel import Locale, localedata
+from babel.dates import format_date, parse_date
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TABLE_PATH = os.path.join(HERE, "..", "src", "cldr_dates.zig")
+GOLDEN_PATH = os.path.join(HERE, "..", "src", "testdata", "babel_dates_golden.txt")
+STYLES = ("short", "medium", "long", "full")
+# CLDR pattern fields datefmt implements; the generator refuses anything else.
+FIELDS = {"G", "GG", "GGG", "y", "yy", "yyyy", "M", "MM", "MMM", "MMMM", "L", "LL", "LLL",
+          "LLLL", "d", "dd", "E", "EE", "EEE", "EEEE", "c", "ccc", "cccc"}
+FIELD_RE = re.compile(r"'(?:[^']|'')*'|''|([A-Za-z])\1*")
+
+
+def zig_str(s):
+    out = []
+    for ch in s:
+        o = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif 0x20 <= o < 0x7F:
+            out.append(ch)
+        else:
+            out.append("\\u{%X}" % o)
+    return '"' + "".join(out) + '"'
+
+
+def check_pattern(name, p):
+    for m in FIELD_RE.finditer(p):
+        if m.group(1) and m.group(0) not in FIELDS:
+            raise SystemExit(f"{name}: unsupported field {m.group(0)!r} in {p!r}")
+
+
+def locale_data(name):
+    loc = Locale.parse(name)
+    pats = [loc.date_formats[s].pattern for s in STYLES]
+    for p in pats:
+        check_pattern(name, p)
+    months = []
+    for ctx, width in (("format", "wide"), ("format", "abbreviated"),
+                       ("stand-alone", "wide"), ("stand-alone", "abbreviated")):
+        names = tuple(loc.months[ctx][width][m] for m in range(1, 13))
+        months.append(names)
+    days = []
+    for ctx, width in (("format", "wide"), ("format", "abbreviated"), ("stand-alone", "wide")):
+        days.append(tuple(loc.days[ctx][width][d] for d in range(7)))
+    eras = (loc.eras["abbreviated"][1], loc.eras["abbreviated"][0])
+    for s in [x for t in months + days for x in t] + list(eras):
+        # Names may hold digits: `12月` (ja, zh, ko), `1-р сар` (mn), root's
+        # `M01`, even all digits (`12`, dz). parseLocale tries names before
+        # numbers and skips the all-digit ones.
+        if not s:
+            raise SystemExit(f"{name}: empty name")
+    return pats, months, days, eras
+
+
+def fold_pairs(strings):
+    """Code point → its single-code-point casefold, for every letter in
+    `strings` and the uppercase of each."""
+    pairs = {}
+    for s in strings:
+        for c in s:
+            for x in {c, c.upper(), c.lower()}:
+                if len(x) != 1:
+                    continue
+                f = x.casefold()
+                if len(f) == 1 and f != x:
+                    pairs[ord(x)] = ord(f)
+    return sorted(pairs.items())
+
+
+def gen_table_text():
+    names = sorted(localedata.locale_identifiers(), key=lambda n: n.lower())
+    pat_ix, month_ix, day_ix = {}, {}, {}
+    pat_list, month_list, day_list = [], [], []
+    rows = []
+    every = []
+
+    def intern(table, lst, key):
+        if key not in table:
+            table[key] = len(lst)
+            lst.append(key)
+        return table[key]
+
+    for n in names:
+        pats, months, days, eras = locale_data(n)
+        rows.append((n, [intern(pat_ix, pat_list, p) for p in pats],
+                     [intern(month_ix, month_list, m) for m in months],
+                     [intern(day_ix, day_list, d) for d in days], eras))
+        every.extend(pats)
+        every.extend(x for t in months + days for x in t)
+        every.extend(eras)
+    assert len(pat_list) < 65536 and len(month_list) < 65536 and len(day_list) < 65536
+
+    o = []
+    o.append("// SPDX-License-Identifier: MIT AND Unicode-3.0")
+    o.append("// GENERATED by tools/cldr_dates_gen.py --gen-table; do not edit.")
+    o.append(f"// Source: Babel {babel.__version__} (CLDR data as Babel ships it); case folds from")
+    o.append("// Python's str.casefold. Data derived from Unicode CLDR (Unicode-3.0 licence) via")
+    o.append("// Babel (BSD-3-Clause); see ../NOTICE.")
+    o.append("")
+    o.append("/// One locale: indices into `patterns`, `month_sets` and `day_sets`.")
+    o.append("pub const Row = struct {")
+    o.append("    name: []const u8,")
+    o.append("    /// short, medium, long, full")
+    o.append("    patterns: [4]u16,")
+    o.append("    /// format wide, format abbreviated, stand-alone wide, stand-alone abbreviated")
+    o.append("    months: [4]u16,")
+    o.append("    /// format wide, format abbreviated, stand-alone wide (Monday first)")
+    o.append("    days: [3]u16,")
+    o.append("    /// abbreviated era names: AD (CE), BC (BCE)")
+    o.append("    era_ad: []const u8,")
+    o.append("    era_bc: []const u8,")
+    o.append("};")
+    o.append("")
+    o.append("pub const patterns = [_][]const u8{")
+    for p in pat_list:
+        o.append(f"    {zig_str(p)},")
+    o.append("};")
+    o.append("")
+    o.append("pub const month_sets = [_][12][]const u8{")
+    for m in month_list:
+        o.append("    .{ " + ", ".join(zig_str(x) for x in m) + " },")
+    o.append("};")
+    o.append("")
+    o.append("pub const day_sets = [_][7][]const u8{")
+    for d in day_list:
+        o.append("    .{ " + ", ".join(zig_str(x) for x in d) + " },")
+    o.append("};")
+    o.append("")
+    o.append("/// Sorted by name, ASCII case-insensitively.")
+    o.append("pub const rows = [_]Row{")
+    for (n, p, m, d, e) in rows:
+        o.append(f"    .{{ .name = {zig_str(n)}, .patterns = .{{ {p[0]}, {p[1]}, {p[2]}, {p[3]} }}, "
+                 f".months = .{{ {m[0]}, {m[1]}, {m[2]}, {m[3]} }}, .days = .{{ {d[0]}, {d[1]}, {d[2]} }}, "
+                 f".era_ad = {zig_str(e[0])}, .era_bc = {zig_str(e[1])} }},")
+    o.append("};")
+    o.append("")
+    o.append("/// Code point → casefold, sorted by the first; covers every letter of every")
+    o.append("/// name and pattern above, in either case.")
+    o.append("pub const folds = [_][2]u21{")
+    pairs = fold_pairs(every)
+    for pr in pairs:  # one per line: zig fmt aligns columns of a packed row
+        o.append("    .{ 0x%X, 0x%X }," % pr)
+    o.append("};")
+    o.append("")
+    return "\n".join(o)
+
+
+# Locales the golden checks every date on (the rest: one date each).
+SAMPLE = ["cs", "sk", "de", "de_CH", "en", "en_GB", "en_IN", "fr", "es", "it", "pl", "ru", "uk",
+          "hu", "fi", "sv", "nb", "da", "nl", "pt_BR", "ja", "zh", "zh_Hant", "ko", "ar_EG", "fa",
+          "he", "th", "tr", "el", "vi", "hi", "bn", "lt", "lv", "et", "ro", "bg", "hr", "sr",
+          "sr_Latn", "ka", "hy", "mn", "en_US_POSIX"]
+
+
+def golden():
+    rng = random.Random(20261216)
+    names = sorted(localedata.locale_identifiers(), key=lambda n: n.lower())
+    out = ["# datefmt locale golden: babel.dates format_date / parse_date, Babel "
+           + babel.__version__ + "; generated by tools/cldr_dates_gen.py --golden"]
+    # every month once, every weekday, single- and two-digit days, years
+    # below 1000 and a leap day
+    fixed = [datetime.date(2026, m, d) for m, d in
+             ((1, 2), (2, 14), (3, 9), (4, 30), (5, 1), (6, 15), (7, 4), (8, 31), (9, 7),
+              (10, 10), (11, 11), (12, 25))]
+    fixed += [datetime.date(2024, 2, 29), datetime.date(1999, 12, 31), datetime.date(905, 6, 3),
+              datetime.date(1, 1, 1), datetime.date(9999, 12, 31)]
+    for n in names:
+        dates = fixed if n in SAMPLE else [rng.choice(fixed)]
+        for d in dates:
+            for s in STYLES:
+                out.append(f"F\t{n}\t{s}\t{d.isoformat()}\t{format_date(d, s, locale=n)}")
+    for n in SAMPLE:
+        for d in fixed[:12] + [datetime.date(2024, 2, 29)]:
+            for s in ("short", "medium"):
+                text = format_date(d, s, locale=n)
+                if len(re.findall(r"\d+", text)) != 3:  # a month name: Babel reads numbers only
+                    continue
+                try:
+                    got = parse_date(text, locale=n, format=s).isoformat()
+                except Exception:
+                    got = "-"
+                out.append(f"P\t{n}\t{s}\t{text}\t{got}")
+        out.append(f"P\t{n}\tshort\t2026-03-09\t{parse_date('2026-03-09', locale=n, format='short').isoformat()}")
+    return "\n".join(out) + "\n"
+
+
+if __name__ == "__main__":
+    if "--gen-table" in sys.argv:
+        with open(TABLE_PATH, "w", encoding="utf-8") as f:
+            f.write(gen_table_text())
+        print(f"wrote {TABLE_PATH}", file=sys.stderr)
+    elif "--check-table" in sys.argv:
+        with open(TABLE_PATH, encoding="utf-8") as f:
+            same = f.read() == gen_table_text()
+        print("table up to date" if same else "table STALE: run --gen-table", file=sys.stderr)
+        sys.exit(0 if same else 1)
+    elif "--golden" in sys.argv:
+        with open(GOLDEN_PATH, "w", encoding="utf-8") as f:
+            f.write(golden())
+        print(f"wrote {GOLDEN_PATH}", file=sys.stderr)
+    else:
+        print(__doc__, file=sys.stderr)
+        sys.exit(2)
