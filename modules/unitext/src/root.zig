@@ -96,6 +96,12 @@ pub const UnaccentOptions = unaccent_mod.UnaccentOptions;
 pub const unaccent = unaccent_mod.unaccent;
 pub const unaccentTo = unaccent_mod.unaccentTo;
 
+// accent- and case-insensitive search with offsets in the original text
+const search_mod = @import("search.zig");
+pub const FoldedNeedle = search_mod.FoldedNeedle;
+pub const FoldMatch = search_mod.Match;
+pub const findFolded = search_mod.findFolded;
+
 // classification
 pub const GeneralCategory = props.GeneralCategory;
 pub const generalCategory = props.generalCategory;
@@ -144,6 +150,7 @@ pub const decompositionText = props.decompositionText;
 test {
     _ = ucd;
     _ = @import("utf8.zig");
+    _ = @import("search.zig");
     _ = case;
     _ = norm;
     _ = props;
