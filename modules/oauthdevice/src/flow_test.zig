@@ -24,13 +24,13 @@ const Provider = struct {
     steps: []const Step,
     at: usize = 0,
     /// What each request carried: its body and Authorization header.
-    bodies: [8][256]u8 = undefined,
-    body_lens: [8]usize = @splat(0),
-    auth: [8]?[]const u8 = @splat(null),
-    auth_buf: [8][128]u8 = undefined,
+    bodies: [80][256]u8 = undefined,
+    body_lens: [80]usize = @splat(0),
+    auth: [80]?[]const u8 = @splat(null),
+    auth_buf: [80][128]u8 = undefined,
     /// Each request's Accept and Content-Type headers ("" when absent).
-    accept: [8][]const u8 = @splat(""),
-    ctype: [8][]const u8 = @splat(""),
+    accept: [80][]const u8 = @splat(""),
+    ctype: [80][]const u8 = @splat(""),
     log: std.ArrayList(u8) = .empty,
 
     fn tripper(p: *Provider) http.Client.RoundTripper {
@@ -78,7 +78,7 @@ const Provider = struct {
 
 /// An `Io` whose sleep records the duration instead of waiting.
 const Clock = struct {
-    waits: [8]i64 = undefined,
+    waits: [80]i64 = undefined,
     n: usize = 0,
 
     fn sleep(ud: ?*anyopaque, t: std.Io.Timeout) std.Io.Cancelable!void {
@@ -319,6 +319,64 @@ test "RFC 8628 3.5: only a failure on the wire is retried; every answer the flow
         // The failure was waited out (4 s), then the refusal ended the flow.
         try testing.expectEqualSlices(i64, &.{4}, x.c.waits[0..x.c.n]);
         try testing.expectEqualStrings(cs.code, x.d.code());
+    }
+}
+
+test "RFC 8628 3.5: seventy failures in a row (the doubling must stop at the cap, never overflow)" {
+    // Interval 2, a lifetime far away. The doubling is cut at the cap: 4, 8, 16, 32, then 60
+    // for every later failure. An unbounded doubling of an i64 overflows after 62 steps.
+    var x: Ctx = .{};
+    defer x.deinit();
+    const far = [_]Step{ front[0], .{ .method = .post, .url = dev_url, .body = deviceExpiring("2000000000") } };
+    const tok = try run(&(far ++ @as([70]Step, @splat(f())) ++ [_]Step{grant()}), .{}, x.out());
+    defer testing.allocator.free(tok);
+    try testing.expectEqual(@as(usize, 70), x.c.n);
+    try testing.expectEqualSlices(i64, &.{ 4, 8, 16, 32, 60 }, x.c.waits[0..5]);
+    for (x.c.waits[5..70]) |w| try testing.expectEqual(@as(i64, 60), w);
+}
+
+test "RFC 8628 3.5: the time spent waiting between polls counts toward expires_in" {
+    const steps_head = [_]Step{
+        .{ .method = .get, .url = disc_url, .body = discovery_ok },
+        .{ .method = .post, .url = dev_url, .body = deviceExpiring("10") },
+    };
+    // Interval 2, three pending answers (slept 2+2+2 = 6), then a failure: delay 4, 6 + 4 >= 10: expired.
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(error.AuthorizationFailed, run(&(steps_head ++ [_]Step{ pend(), pend(), pend(), f() }), .{}, x.out()));
+        try testing.expectEqualSlices(i64, &.{ 2, 2, 2 }, x.c.waits[0..x.c.n]);
+        try testing.expectEqualStrings("expired_token", x.d.code());
+    }
+    // expires_in 11: the failure's wait of 4 fits (6 + 4 = 10 < 11); the next failure, 8, does not (10 + 8 >= 11).
+    {
+        const head11 = [_]Step{ steps_head[0], .{ .method = .post, .url = dev_url, .body = deviceExpiring("11") } };
+        var x: Ctx = .{};
+        defer x.deinit();
+        try testing.expectError(error.AuthorizationFailed, run(&(head11 ++ [_]Step{ pend(), pend(), pend(), f(), f() }), .{}, x.out()));
+        try testing.expectEqualSlices(i64, &.{ 2, 2, 2, 4 }, x.c.waits[0..x.c.n]);
+        try testing.expectEqualStrings("expired_token", x.d.code());
+    }
+}
+
+test "RFC 8628 3.5: a slow_down interval is what the deadline counts and what the backoff doubles" {
+    // Interval 2 -> 7 by slow_down (7 s slept); a failure waits 2 * 7 = 14: 7 + 14 = 21.
+    const slow: Step = .{ .method = .post, .url = tok_url, .status = 400, .body = "{\"error\":\"slow_down\"}" };
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        const head = [_]Step{ front[0], .{ .method = .post, .url = dev_url, .body = deviceExpiring("21") } };
+        try testing.expectError(error.AuthorizationFailed, run(&(head ++ [_]Step{ slow, f() }), .{}, x.out()));
+        try testing.expectEqualSlices(i64, &.{7}, x.c.waits[0..x.c.n]);
+        try testing.expectEqualStrings("expired_token", x.d.code());
+    }
+    // expires_in 22: that wait fits (21 < 22); the next failure's wait, 28, does not.
+    {
+        var x: Ctx = .{};
+        defer x.deinit();
+        const head = [_]Step{ front[0], .{ .method = .post, .url = dev_url, .body = deviceExpiring("22") } };
+        try testing.expectError(error.AuthorizationFailed, run(&(head ++ [_]Step{ slow, f(), f() }), .{}, x.out()));
+        try testing.expectEqualSlices(i64, &.{ 7, 14 }, x.c.waits[0..x.c.n]);
     }
 }
 

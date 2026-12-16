@@ -15633,3 +15633,159 @@ test "sampling tools: ClientResponse and a JSON-RPC error" {
     try testing.expectError(error.MalformedResult, rejected.samplingBlocksResult());
     try testing.expect(rejected.userRejected());
 }
+
+// ── mutation 2026-12-16 (delta: sampling with tools) ────────────────────────
+// Expected values come from the specification's schema (`CreateMessageResult`,
+// `SamplingMessageContentBlock`, `ToolUseContent`, `ToolResultContent`, `Tool`,
+// `Role`) or are arithmetic on the examples above; each refusal below names the
+// member the schema requires.
+
+test "mutation 2026-12-16: SamplingBlocksResult.parse refuses what the schema requires of a result and its blocks" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const bad = [_][]const u8{
+        // The result is an object; `role` a string, "user" or "assistant"; `model` a string.
+        "[]",
+        "{\"role\":1,\"content\":[],\"model\":\"m\"}",
+        "{\"role\":\"system\",\"content\":[],\"model\":\"m\"}",
+        "{\"role\":\"assistant\",\"content\":[],\"model\":1}",
+        // A block's `type` is a string; a tool_use `name` and a tool_result `toolUseId` are strings.
+        "{\"role\":\"assistant\",\"content\":{\"type\":1},\"model\":\"m\"}",
+        "{\"role\":\"assistant\",\"content\":{\"type\":\"tool_use\",\"id\":\"i\",\"name\":1,\"input\":{}},\"model\":\"m\"}",
+        "{\"role\":\"user\",\"content\":{\"type\":\"tool_result\",\"toolUseId\":1,\"content\":[]},\"model\":\"m\"}",
+    };
+    for (bad) |b| testing.expectError(error.MalformedResult, SamplingBlocksResult.parse(a, try parseJsonText(a, b))) catch |e| {
+        std.debug.print("input: {s}\n", .{b});
+        return e;
+    };
+    // An audio block keeps its kind (schema AudioContent), next to an image block.
+    const r = try SamplingBlocksResult.parse(a, try parseJsonText(a,
+        \\{"role":"user","content":[{"type":"audio","data":"aGk=","mimeType":"audio/wav"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"model":"m"}
+    ));
+    try testing.expect(r.content[0] == .audio);
+    try testing.expectEqualStrings("audio/wav", r.content[0].audio.mime_type);
+    try testing.expect(r.content[1] == .image);
+    try testing.expectEqual(Role.user, r.role);
+    // Without a `stopReason` the model did not ask for tools.
+    try testing.expect(!r.wantsToolUse());
+}
+
+test "mutation 2026-12-16: SamplingTool.fromTool carries the output schema and the annotations" {
+    const reg: Tool = .{
+        .name = "n",
+        .description = "dd",
+        .input_schema = weather_schema_min,
+        .output_schema = "{\"type\":\"object\"}",
+        .annotations = .{ .read_only_hint = true },
+        .handler = &typedHandler,
+    };
+    const f = SamplingTool.fromTool(reg);
+    try testing.expectEqualStrings("{\"type\":\"object\"}", f.output_schema);
+    try testing.expectEqual(@as(?bool, true), f.annotations.?.read_only_hint);
+}
+
+test "mutation 2026-12-16: a tool definition is written with title, outputSchema and annotations (schema Tool)" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const msgs = [_]SamplingMessage{.{ .role = .user, .content = .{ .text = "x" } }};
+    const line = try lineOf(a, 1, .{
+        .messages = &msgs,
+        .tools = &.{.{
+            .name = "get_weather",
+            .title = "Weather",
+            .description = "d",
+            .input_schema = weather_schema_min,
+            .output_schema = "{\"type\":\"object\"}",
+            .annotations = .{ .read_only_hint = true },
+        }},
+        .max_tokens = 1,
+    });
+    const v = try parseJsonText(a, line);
+    const tool = v.object.get("params").?.object.get("tools").?.array.items[0].object;
+    try testing.expectEqualStrings("get_weather", tool.get("name").?.string);
+    try testing.expectEqualStrings("Weather", tool.get("title").?.string);
+    try testing.expectEqualStrings("d", tool.get("description").?.string);
+    try testing.expectEqualStrings("object", tool.get("outputSchema").?.object.get("type").?.string);
+    try testing.expectEqualStrings("object", tool.get("inputSchema").?.object.get("type").?.string);
+    try testing.expectEqual(true, tool.get("annotations").?.object.get("readOnlyHint").?.bool);
+}
+
+test "mutation 2026-12-16: a tool_result with decoded content is written as that array; a message with no blocks as []" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    var aw: std.Io.Writer.Allocating = .init(a);
+    var jw: std.json.Stringify = .{ .writer = &aw.writer, .options = .{} };
+    // `raw_content` is written instead of `content` (ToolResultBlock docs).
+    const ignored = [_]Content{.{ .text = .{ .text = "ignored" } }};
+    try writeSamplingBlock(&jw, .{ .tool_result = .{
+        .tool_use_id = "c",
+        .content = &ignored,
+        .raw_content = try parseJsonText(a, "[{\"type\":\"text\",\"text\":\"x\"}]"),
+    } });
+    try testing.expectEqualStrings(
+        \\{"type":"tool_result","toolUseId":"c","content":[{"type":"text","text":"x"}]}
+    , aw.written());
+    // The empty content array of a block message is an empty JSON array, not a single block.
+    const line = try lineOf(a, 1, .{ .block_messages = &.{.{ .role = .user, .content = &.{} }}, .max_tokens = 1 });
+    try testing.expect(std.mem.find(u8, line,
+        \\{"role":"user","content":[]}
+    ) != null);
+}
+
+test "mutation 2026-12-16: without sampling.tools every tool block is refused on its own, and the result needs an object structuredContent" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const plain = ClientCapabilities{ .sampling = true };
+    const full = ClientCapabilities{ .sampling = true, .sampling_tools = true };
+    const empty = try parseJsonText(a, "{}");
+    const use = SamplingBlock{ .tool_use = .{ .id = "i", .name = "t", .input = empty } };
+    const res = SamplingBlock{ .tool_result = .{ .tool_use_id = "i" } };
+    // A lone tool_use, a lone tool_result: the capability gate answers, before any balance rule.
+    try testing.expectError(error.SamplingToolsNotSupported, checkSamplingRequest(a, plain, .{ .block_messages = &.{.{ .role = .assistant, .content = &.{use} }}, .max_tokens = 1 }));
+    try testing.expectError(error.SamplingToolsNotSupported, checkSamplingRequest(a, plain, .{ .block_messages = &.{.{ .role = .user, .content = &.{res} }}, .max_tokens = 1 }));
+    // With the capability the same two requests fail the balance rule instead.
+    try testing.expectError(error.ToolResultMismatch, checkSamplingRequest(a, full, .{ .block_messages = &.{.{ .role = .assistant, .content = &.{use} }}, .max_tokens = 1 }));
+    // structuredContent is an object (schema ToolResultContent).
+    const bad = SamplingBlock{ .tool_result = .{ .tool_use_id = "i", .structured_content = try parseJsonText(a, "[]") } };
+    try testing.expectError(error.MalformedBlock, checkSamplingRequest(a, full, .{ .block_messages = &.{ .{ .role = .assistant, .content = &.{use} }, .{ .role = .user, .content = &.{bad} } }, .max_tokens = 1 }));
+}
+
+test "mutation 2026-12-16: a tool schema nested past max_literal_depth is not JSON to the module, one at the cap is" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    for ([_]struct { usize, ?anyerror }{ .{ max_literal_depth, null }, .{ max_literal_depth + 1, error.SchemaNotJson } }) |c| {
+        var text: std.ArrayList(u8) = .empty;
+        for (0..c[0]) |_| try text.appendSlice(a, "{\"a\":");
+        try text.append(a, '1');
+        try text.appendNTimes(a, '}', c[0]);
+        const tools = [_]SamplingTool{.{ .name = "t", .input_schema = text.items }};
+        if (c[1]) |e| try testing.expectError(e, checkSamplingTools(a, &tools)) else try checkSamplingTools(a, &tools);
+    }
+}
+
+fn blocksHandler(ctx: ?*anyopaque, call: *ToolCall) bool {
+    _ = ctx;
+    if (call.input.samplingBlocks("k")) |r| {
+        const first = r.content[0].tool_use;
+        call.print("{d}|{s}|{s}|{s}", .{ r.content.len, first.id, first.name, r.model });
+    } else call.write("none");
+    return false;
+}
+
+test "mutation 2026-12-16: InputRound.samplingBlocks reads the spec's tool_use result, and answers null for one it cannot decode" {
+    var s = Server.init(testing.allocator, .{ .name = "srv", .version = "1" });
+    defer s.deinit();
+    try s.addTool(.{ .name = "b", .description = "d", .input_schema = "{\"type\":\"object\"}", .handler = &blocksHandler });
+    const head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"b\"," ++ mrtr_meta ++ ",\"inputResponses\":{\"k\":";
+    const ok = try replyTo(&s, head ++ spec_tool_use_result ++ "}}}");
+    defer testing.allocator.free(ok);
+    try testing.expect(std.mem.find(u8, ok, "\"text\":\"2|call_abc123|get_weather|claude-3-sonnet-20240307\"") != null);
+    const none = try replyTo(&s, head ++ "{\"role\":\"assistant\",\"content\":\"x\",\"model\":\"m\"}}}}");
+    defer testing.allocator.free(none);
+    try testing.expect(std.mem.find(u8, none, "\"text\":\"none\"") != null);
+}
