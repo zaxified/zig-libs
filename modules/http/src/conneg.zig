@@ -597,7 +597,7 @@ fn negotiateLanguageSlow(header: []const u8, tags: []const []const u8) ?Negotiat
 /// peer bytes of any length, so the count saturates at `maxInt(i16)`.
 fn subtagCount(range: []const u8) i16 {
     if (std.mem.eql(u8, range, "*")) return 0;
-    const dashes = @min(std.mem.count(u8, range, "-"), std.math.maxInt(i16) - 1);
+    const dashes: usize = @min(std.mem.count(u8, range, "-"), std.math.maxInt(i16) - 1);
     return @intCast(1 + dashes);
 }
 
