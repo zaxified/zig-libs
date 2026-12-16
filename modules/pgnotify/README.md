@@ -1,0 +1,58 @@
+# pgnotify
+
+**PostgreSQL LISTEN that stays up, over [`pg`](../pg):** a connection of its own LISTENs on the
+channels it is given and hands every NOTIFY to a handler; when the connection fails or the server
+restarts it connects again after a growing pause, LISTENs again and tells the handler, so the
+consumer can catch up on what it missed. Optional idle ticks give the handler the connection for
+a small periodic query.
+
+- **Model after:** jackc/pgxlisten (Go: a listener with a reconnect delay and a backlog handler
+  run on every connect). libpq has none: a libpq program writes this loop itself around
+  `PQconsumeInput`/`PQnotifies`.
+  **Platform:** any. **Role:** client. **Concurrency:** threadsafe (`run` on one task, `stop`
+  and `connected` from any). **Deps:** `pg`.
+- **Status: in development** (a new module; its first consumer is zig-bizui, which shows other
+  users' changes live).
+
+## Use
+
+```zig
+const pg = @import("pg");
+const pgnotify = @import("pgnotify");
+
+var cfg = try pg.Config.fromConninfo(gpa, "host=db user=app dbname=app", .none, null);
+defer cfg.deinit();
+
+const App = struct {
+    fn onEvent(ctx: ?*anyopaque, ev: pgnotify.Event) anyerror!void {
+        const app: *App = @ptrCast(@alignCast(ctx.?));
+        switch (ev) {
+            .connected => |c| try app.reload(c), // notifications sent while nobody listened are lost
+            .notification => |n| app.queue(n.channel, n.payload),
+            .idle => |c| try app.poll(c), // every `idle_interval`, on the same session
+            .disconnected => |f| std.log.warn("listener: {t} {s}", .{ f.err, f.message }),
+        }
+    }
+    // …
+};
+
+var l: pgnotify.Listener = .init(gpa, io, &cfg, .{ .channels = &.{ "orders", "stock" } }, .{ .ctx = &app, .call = App.onEvent });
+const thread = try std.Thread.spawn(.{}, pgnotify.Listener.run, .{&l});
+// …
+l.stop(); // run returns within Options.poll
+thread.join();
+```
+
+The handler runs on the listener's task, one event at a time; an error it returns from
+`.connected`, `.notification` or `.idle` ends the session as a dropped connection would.
+
+## Verify
+
+```
+scripts/modtest pgnotify           # the pause, failed connects, stop
+zig build interop-pgnotify         # NOTIFY, reconnect after pg_terminate_backend, idle, stop — live
+```
+
+Provenance: original work of the zig-libs authors (MIT). The behaviour follows the public
+documentation of jackc/pgxlisten and PostgreSQL's LISTEN/NOTIFY; no code from either was used,
+so no `NOTICE` entry is required (root [`NOTICE`](../../NOTICE) §0).

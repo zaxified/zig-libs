@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 289 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 290 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -303,7 +303,7 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 <!-- BEGIN GENERATED: check-portable-table (source: build.zig; regenerate with `zig build gen-portable-table`; do not hand-edit) -->
 ### Portability — claimed vs. verified
 
-Every one of the 289 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 289 modules — a linux64-only module has nothing further to show here.
+Every one of the 290 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 290 modules — a linux64-only module has nothing further to show here.
 
 50 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 68 declared pairs, 67 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
@@ -479,6 +479,7 @@ Every one of the 289 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`pg`](modules/pg/README.md) | 2 (S) | PostgreSQL client with libpq parity (in development): libpq's connection strings and files, TLS, SCRAM, OAuth and GSS, queries, pipelines, COPY, large objects, tracing; checked live against libpq | any | x509, tlsclient, keycodec, sasl, ldap, deadline, netaddr |
 | [`pgcatalog`](modules/pgcatalog/README.md) | 4? (A) | PostgreSQL catalog introspection over pg: tables and views, columns with type modifiers, defaults, identity/serial/generated, comments, collations, enum labels; primary key, unique, foreign-key (multi-column, actions) and check constraints; database encoding and text rules, the collation for a locale; SQLAlchemy Inspector as the model | any | pg |
 | [`pgerrcode`](modules/pgerrcode/README.md) | 4? (A) | PostgreSQL SQLSTATE codes by name: a constant per code, the condition name of a code, its class with the class's description, error/warning/success; generated from PostgreSQL's errcodes.txt (REL_19_0); Go's pgerrcode and psycopg.errors as the model | any | — |
+| [`pgnotify`](modules/pgnotify/README.md) | 4? (A) | PostgreSQL LISTEN that stays up over pg: its own connection, LISTEN on every channel, each NOTIFY to a handler, reconnect with a growing pause and LISTEN again, a connected event to catch up on, idle ticks on the same session; jackc/pgxlisten as the model | any | pg |
 | [`pgpool`](modules/pgpool/README.md) | 2 (S,E) | PostgreSQL connection pool over pg: min/max size, fair waiters with a deadline, lifetime and idle limits, a ping after idleness, rollback or close on release, reconnect backoff; pgxpool and psycopg_pool as the model | any | pg |
 | [`pgrepl`](modules/pgrepl/README.md) | 2 (S) | PostgreSQL streaming replication over `pg`: replication slots, START_REPLICATION, TIMELINE_HISTORY and BASE_BACKUP, XLogData/keepalive/standby status messages, and the pgoutput logical decoding format (protocol 1–4, streaming and two-phase); pglogrepl's shape | any | pg, pgtypes |
 | [`pgtypes`](modules/pgtypes/README.md) | 2 (S) | PostgreSQL data types for `pg` (in development): binary and text codecs of the built-in types, checked live against the server | any | pg, netaddr, datefmt, decimal |

@@ -1,0 +1,266 @@
+// SPDX-License-Identifier: MIT
+
+//! pgnotify — PostgreSQL LISTEN that stays up: a connection of its own that
+//! LISTENs on the channels it is given, hands every NOTIFY to a handler, and
+//! when the connection fails or the server restarts, connects again after a
+//! growing pause and LISTENs again, telling the handler each time so that it
+//! can catch up on what it missed.
+//!
+//!     var l: pgnotify.Listener = .init(gpa, io, &cfg, .{ .channels = &.{"orders"} }, .{ .ctx = &app, .call = App.onEvent });
+//!     var task = try io.concurrent(pgnotify.Listener.run, .{&l}); // or a thread
+//!     …
+//!     l.stop();
+//!     task.await(io);
+//!
+//! The handler runs on the listener's task, one event at a time:
+//!
+//!   - `.connected` — the connection is up and LISTENs on every channel. A
+//!     notification sent while no session listened is lost (PostgreSQL
+//!     keeps none for absent listeners), so this is where a consumer reloads
+//!     or reads a log table: pgxlisten's backlog handler.
+//!   - `.notification` — one NOTIFY, in the order the server sent them.
+//!   - `.idle` — every `Options.idle_interval` while connected, with the
+//!     connection: room for a small periodic query on the same session.
+//!   - `.disconnected` — the session ended (or never started) with an error;
+//!     the next attempt follows after the pause.
+//!
+//! An error returned by the handler from `.connected`, `.notification` or
+//! `.idle` ends the session as a connection failure does (and is reported
+//! by `.disconnected`); one from `.disconnected` is ignored.
+
+const std = @import("std");
+const pg = @import("pg");
+
+const Conn = pg.conn.Conn;
+const Duration = std.Io.Duration;
+
+pub const meta = .{
+    .doc = "PostgreSQL LISTEN that stays up over pg: its own connection, LISTEN on every channel, each NOTIFY to a handler, reconnect with a growing pause and LISTEN again, a connected event to catch up on, idle ticks on the same session; jackc/pgxlisten as the model",
+    .platform_note = "any",
+    .targets = .{.linux64},
+    .platform = .any,
+    .role = .client,
+    // `run` on one task; `stop` and `connected` from any other.
+    .concurrency = .threadsafe,
+    .model_after = "jackc/pgxlisten (Go: Listener with per-channel handlers, a reconnect delay, a backlog handler on connect)",
+    .deps = .{"pg"}, // pg: the connection, LISTEN, waitNotification
+};
+
+pub const Options = struct {
+    /// Channel names as SQL identifiers name them, unquoted ("orders",
+    /// "Mixed Case"); each is quoted for `LISTEN`.
+    channels: []const []const u8,
+    /// The pause after the first failure; doubled after each failure in a
+    /// row up to `reconnect_max`, back to this once a session connected.
+    reconnect_min: Duration = .fromMilliseconds(500),
+    reconnect_max: Duration = .fromSeconds(30),
+    /// `.idle` events this often while connected; null: none.
+    idle_interval: ?Duration = null,
+    /// The longest one wait lasts before `stop` is looked at again: how late
+    /// `run` may return after `stop`.
+    poll: Duration = .fromMilliseconds(250),
+};
+
+pub const Failure = struct {
+    err: anyerror,
+    /// The server's or the connect attempt's own words, when there are any.
+    message: []const u8,
+};
+
+pub const Event = union(enum) {
+    connected: *Conn,
+    notification: *const pg.conn.Notification,
+    idle: *Conn,
+    disconnected: Failure,
+};
+
+pub const Handler = struct {
+    ctx: ?*anyopaque = null,
+    call: *const fn (ctx: ?*anyopaque, event: Event) anyerror!void,
+};
+
+pub const Listener = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    cfg: *const pg.Config,
+    opts: Options,
+    handler: Handler,
+    stopping: std.atomic.Value(bool) = .init(false),
+    up: std.atomic.Value(bool) = .init(false),
+    /// Sessions that connected, the first included.
+    sessions: std.atomic.Value(u64) = .init(0),
+
+    /// `cfg` must outlive the listener.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, cfg: *const pg.Config, opts: Options, handler: Handler) Listener {
+        return .{ .gpa = gpa, .io = io, .cfg = cfg, .opts = opts, .handler = handler };
+    }
+
+    /// Listens until `stop`: connect, LISTEN, deliver, and again after a
+    /// failure. Returns within about `Options.poll` of `stop`, or at once
+    /// when `io` cancels it.
+    pub fn run(l: *Listener) void {
+        var delay = l.opts.reconnect_min;
+        while (!l.stopping.load(.acquire)) {
+            var msg_buf: [256]u8 = undefined;
+            var msg: []const u8 = "";
+            const before = l.sessions.load(.acquire);
+            l.session(&msg_buf, &msg) catch |e| {
+                if (e == error.Canceled) return;
+                l.handler.call(l.handler.ctx, .{ .disconnected = .{ .err = e, .message = msg } }) catch {};
+            };
+            if (l.stopping.load(.acquire)) return;
+            delay = if (l.sessions.load(.acquire) != before) l.opts.reconnect_min else nextDelay(delay, l.opts.reconnect_max);
+            l.pause(delay) catch return;
+        }
+    }
+
+    /// Asks `run` to return; safe from any task.
+    pub fn stop(l: *Listener) void {
+        l.stopping.store(true, .release);
+    }
+
+    /// A session is up and listening.
+    pub fn connected(l: *const Listener) bool {
+        return l.up.load(.acquire);
+    }
+
+    fn pause(l: *Listener, d: Duration) std.Io.Cancelable!void {
+        const deadline = std.Io.Clock.Timestamp.fromNow(l.io, .{ .raw = d, .clock = .awake });
+        while (!l.stopping.load(.acquire)) {
+            const left = deadline.durationFromNow(l.io).raw;
+            if (left.nanoseconds <= 0) return;
+            try l.io.sleep(if (left.nanoseconds < l.opts.poll.nanoseconds) left else l.opts.poll, .awake);
+        }
+    }
+
+    fn session(l: *Listener, msg_buf: []u8, msg: *[]const u8) !void {
+        var diag: pg.conn.Diagnostic = .{};
+        const c = pg.conn.connect(l.gpa, l.io, l.cfg, &diag) catch |e| {
+            msg.* = copy(msg_buf, diag.message());
+            return e;
+        };
+        defer c.close();
+        errdefer if (c.serverError()) |se| {
+            msg.* = copy(msg_buf, se.messageText());
+        };
+        for (l.opts.channels) |ch| {
+            var buf: [320]u8 = undefined;
+            _ = try c.exec(try listenSql(c, &buf, ch), .{});
+        }
+        l.up.store(true, .release);
+        defer l.up.store(false, .release);
+        _ = l.sessions.fetchAdd(1, .acq_rel);
+        try l.handler.call(l.handler.ctx, .{ .connected = c });
+
+        var last_idle = std.Io.Clock.awake.now(l.io);
+        while (!l.stopping.load(.acquire)) {
+            var wait = l.opts.poll;
+            if (l.opts.idle_interval) |every| {
+                const since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
+                if (since.nanoseconds >= every.nanoseconds) {
+                    try l.handler.call(l.handler.ctx, .{ .idle = c });
+                    last_idle = std.Io.Clock.awake.now(l.io);
+                } else if (every.nanoseconds - since.nanoseconds < wait.nanoseconds) {
+                    wait = .{ .nanoseconds = every.nanoseconds - since.nanoseconds };
+                }
+            }
+            var n = (try c.waitNotification(wait)) orelse continue;
+            defer n.deinit(c.gpa);
+            try l.handler.call(l.handler.ctx, .{ .notification = &n });
+        }
+    }
+};
+
+/// `LISTEN "<channel>"`, the name quoted as an identifier by the
+/// connection's rules (PQescapeIdentifier).
+fn listenSql(c: *const Conn, buf: []u8, channel: []const u8) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try w.writeAll("LISTEN ");
+    try c.escapeIdentifier(&w, channel);
+    return w.buffered();
+}
+
+/// The pause after one more failure in a row: double, at most `max`.
+pub fn nextDelay(d: Duration, max: Duration) Duration {
+    if (d.nanoseconds >= @divTrunc(max.nanoseconds, 2)) return max;
+    return .{ .nanoseconds = @max(d.nanoseconds * 2, 1) };
+}
+
+fn copy(buf: []u8, s: []const u8) []const u8 {
+    const n = @min(buf.len, s.len);
+    @memcpy(buf[0..n], s[0..n]);
+    return buf[0..n];
+}
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+//
+// The listening itself runs against a real server in `tools/interop.zig`
+// (the pinned PostgreSQL: NOTIFY from another session, the listener's
+// backend terminated and the session coming back, a channel name that
+// needs quoting, idle ticks, stop). These tests cover the parts that need
+// no server.
+
+const testing = std.testing;
+
+test "the pause doubles up to its maximum, and never stays at zero" {
+    const max: Duration = .fromSeconds(30);
+    var d: Duration = .fromMilliseconds(500);
+    const want = [_]i96{ 1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000 };
+    for (want) |ms| {
+        d = nextDelay(d, max);
+        try testing.expectEqual(ms, d.toMilliseconds());
+    }
+    try testing.expectEqual(@as(i96, 1), nextDelay(.{ .nanoseconds = 0 }, max).nanoseconds);
+    try testing.expectEqual(max, nextDelay(.fromSeconds(1000), max));
+}
+
+const Recorder = struct {
+    events: std.ArrayList(std.meta.Tag(Event)) = .empty,
+    last_err: ?anyerror = null,
+    listener: ?*Listener = null,
+
+    fn call(ctx: ?*anyopaque, ev: Event) anyerror!void {
+        const r: *Recorder = @ptrCast(@alignCast(ctx.?));
+        try r.events.append(testing.allocator, ev);
+        if (ev == .disconnected) {
+            r.last_err = ev.disconnected.err;
+            if (r.events.items.len >= 3) r.listener.?.stop();
+        }
+    }
+};
+
+test "a server that cannot be reached: disconnected events, a growing pause, stop ends run" {
+    const io = testing.io;
+    // A dialer that always fails: no socket, no server.
+    const Dial = struct {
+        fn dial(_: ?*anyopaque, _: std.Io, _: pg.conn.DialTarget, _: []u8, _: []u8) pg.conn.DialError!pg.conn.Transport {
+            return error.ConnectFailed;
+        }
+    };
+    const cfg: pg.Config = .{ .hosts = &.{.{ .hostaddr = "127.0.0.1" }}, .user = "u", .tls = .{ .mode = .disable }, .dial = .{ .dial = Dial.dial } };
+    var rec: Recorder = .{};
+    defer rec.events.deinit(testing.allocator);
+    var l: Listener = .init(testing.allocator, io, &cfg, .{
+        .channels = &.{"c"},
+        .reconnect_min = .fromMilliseconds(1),
+        .reconnect_max = .fromMilliseconds(4),
+        .poll = .fromMilliseconds(1),
+    }, .{ .ctx = &rec, .call = Recorder.call });
+    rec.listener = &l;
+    l.run();
+    try testing.expectEqual(@as(usize, 3), rec.events.items.len);
+    for (rec.events.items) |e| try testing.expectEqual(std.meta.Tag(Event).disconnected, e);
+    try testing.expect(rec.last_err != null);
+    try testing.expect(!l.connected());
+    try testing.expectEqual(@as(u64, 0), l.sessions.load(.acquire));
+}
+
+test "stop before run: run returns at once" {
+    const cfg: pg.Config = .{ .hosts = &.{.{ .hostaddr = "127.0.0.1" }}, .user = "u" };
+    var rec: Recorder = .{};
+    defer rec.events.deinit(testing.allocator);
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, .{ .channels = &.{} }, .{ .ctx = &rec, .call = Recorder.call });
+    l.stop();
+    l.run();
+    try testing.expectEqual(@as(usize, 0), rec.events.items.len);
+}
