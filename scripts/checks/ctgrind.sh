@@ -185,7 +185,7 @@ declare -A TARGETS=(
     # the ONLY one of suite/ctgrind counts/pin that goes red for a reason
     # about the comparison.
     [ecvrf]="prove verify p256_tai p256_sswu"
-    [ed448]="full ladder"
+    [ed448]="full ladder condsub"
     [k256]="field mul comb sign ecdsa combblind signblind ecdsablind"
     [montint]="small portable asmcore kara field ffcontrol dyn safeprime"
     # ── added 2026-09-09, A1 R2's first four ────────────────────────────────
@@ -383,7 +383,7 @@ declare -A MODES=(
     [decaf448]="ReleaseFast"
     [bn254]="ReleaseFast"
     [ecvrf]="ReleaseFast"
-    [ed448]="ReleaseFast"
+    [ed448]="ReleaseFast ReleaseSafe"
     [k256]="ReleaseFast"
     [montint]="ReleaseFast"
     [p256]="ReleaseFast"
@@ -483,6 +483,17 @@ declare -A MODES=(
     [minisign]="ReleaseFast"
     [tls13]="ReleaseFast"
 )
+# A target measured in fewer modes than its module (keyed "<module>/<target>";
+# absent = every mode in MODES[<module>]). MODES decides what is BUILT, this only
+# which (mode, target) rows are run. ed448 (2026-12-16): the `condsub` row isolates
+# `scalar.add`'s one `condSubBy`, whose `blackBox` barrier on the keep mask shows
+# only in ReleaseSafe (mutation campaign: dropping it moves in-file 9 -> 10 there,
+# nothing in ReleaseFast); `full`/`ladder` hit the 1000-error limit in ReleaseSafe
+# (checked arithmetic on the base), so they stay ReleaseFast-only.
+declare -A TARGET_MODES=(
+    [ed448/full]="ReleaseFast"
+    [ed448/ladder]="ReleaseFast"
+)
 # Keyed "<module>/<target>".
 declare -A PATTERN=(
     # bolt8 delegates its scalar multiplication to `k256` and its AEAD to std's
@@ -581,6 +592,7 @@ declare -A PATTERN=(
     [ecvrf/p256_sswu]='p256vrf[.]zig'
     [ed448/full]='ed448[.]zig|field[.]zig|x448[.]zig|scalar[.]zig'
     [ed448/ladder]='ed448[.]zig|field[.]zig|scalar[.]zig'
+    [ed448/condsub]='scalar[.]zig'
     # k256's own sources. `fast_core.zig` is in the field/mul/comb/sign
     # patterns because `field_asm_active` routes every `Fe.mul`/`Fe.sq` into
     # its inline asm on amd64 — memcheck sees that block as ordinary machine
@@ -1194,6 +1206,7 @@ declare -A LABEL=(
     [ecvrf/p256_sswu]='ecvrf P-256 SSWU KeyPair.init + prove (sk; Y declassified)'
     [ed448/full]='ed448 src'
     [ed448/ladder]='ed448 src'
+    [ed448/condsub]='ed448 scalar.add (condSubBy)'
     [k256/field]='k256 field+asm'
     [k256/mul]='k256 group+field'
     [k256/comb]='k256 group+field'
@@ -2301,6 +2314,7 @@ for m in "${MODULES[@]}"; do
     for mode in ${MODES[$m]}; do
         for target in ${TARGETS[$m]}; do
             key="$m/$target"
+            [[ " ${TARGET_MODES[$key]:-${MODES[$m]}} " == *" $mode "* ]] || continue
             pat="${PATTERN_OVERRIDE:-${PATTERN[$key]}}"
             lbl="${LABEL[$key]}"
             [[ -n "$PATTERN_OVERRIDE" ]] && lbl="(--pattern)"
