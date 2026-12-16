@@ -1,0 +1,444 @@
+// SPDX-License-Identifier: MIT
+
+//! The catalog functions over an in-memory `pg` transport (`pg.Config.dial`):
+//! the server's side is a fixed byte string (the result of each query, in the
+//! order the function sends them) and what the client writes is kept. These
+//! tests cover what the client side does with the rows of every query:
+//! reading the columns by position, the grouping, the defaults for NULLs, the
+//! kinds, the first-row rules, and what goes to the server as a parameter. The
+//! query texts themselves are checked against a live server by
+//! `tools/interop.zig`. Expected values come from the meaning of the catalog
+//! columns (PostgreSQL's system catalogs documentation: `pg_class.relkind`,
+//! `pg_type.typtype`, `pg_constraint.confupdtype`, `pg_database.datlocprovider`)
+//! and from the SPEC, written next to the rows that provoke them.
+
+const std = @import("std");
+const pg = @import("pg");
+const root = @import("root.zig");
+
+const testing = std.testing;
+const Writer = std.Io.Writer;
+
+inline fn msg(comptime tag: u8, comptime payload: []const u8) []const u8 {
+    comptime {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, payload.len + 4, .big);
+        return &[_]u8{tag} ++ len ++ payload[0..payload.len].*;
+    }
+}
+
+const trust_ok = msg('R', "\x00\x00\x00\x00") ++ msg('S', "client_encoding\x00UTF8\x00") ++
+    msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I");
+const parsed_bound = msg('1', "") ++ msg('2', "");
+
+const Val = ?[]const u8;
+const Row = []const Val;
+
+inline fn field(comptime v: Val) []const u8 {
+    comptime {
+        const x = v orelse return "\xff\xff\xff\xff";
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, x.len, .big);
+        return &(len ++ x[0..x.len].*);
+    }
+}
+
+inline fn dataRow(comptime vals: Row) []const u8 {
+    comptime {
+        var body: []const u8 = &[_]u8{ @intCast(vals.len >> 8), @intCast(vals.len & 0xff) };
+        for (vals) |v| body = body ++ field(v);
+        return msg('D', body);
+    }
+}
+
+inline fn rowDesc(comptime n: usize) []const u8 {
+    comptime {
+        var body: []const u8 = &[_]u8{ @intCast(n >> 8), @intCast(n & 0xff) };
+        for (0..n) |i| {
+            body = body ++ std.fmt.comptimePrint("c{d}", .{i}) ++ "\x00" ++ "\x00\x00\x00\x00" ++ "\x00\x00" ++
+                "\x00\x00\x00\x19" ++ "\xff\xff" ++ "\xff\xff\xff\xff" ++ "\x00\x00";
+        }
+        return msg('T', body);
+    }
+}
+
+/// The reply to one query of `ncols` text columns with these rows.
+inline fn result(comptime ncols: usize, comptime rows: []const Row) []const u8 {
+    comptime {
+        var out: []const u8 = parsed_bound ++ rowDesc(ncols);
+        for (rows) |r| out = out ++ dataRow(r);
+        return out ++ msg('C', std.fmt.comptimePrint("SELECT {d}\x00", .{rows.len})) ++ msg('Z', "I");
+    }
+}
+
+const Pipe = struct {
+    gpa: std.mem.Allocator,
+    server: std.Io.Reader,
+    client: Writer = undefined,
+    written: std.ArrayList(u8) = .empty,
+
+    const vtable: pg.conn.Transport.VTable = .{ .close = close };
+
+    fn deinit(p: *Pipe) void {
+        p.written.deinit(p.gpa);
+    }
+
+    fn dial(ctx: ?*anyopaque, _: std.Io, _: pg.conn.DialTarget, _: []u8, write_buffer: []u8) pg.conn.DialError!pg.conn.Transport {
+        const p: *Pipe = @ptrCast(@alignCast(ctx.?));
+        p.client = .{ .buffer = write_buffer, .vtable = &.{ .drain = drain } };
+        return .{ .reader = &p.server, .writer = &p.client, .ctx = p, .vtable = &vtable };
+    }
+
+    fn close(_: ?*anyopaque, _: std.Io) void {}
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const p: *Pipe = @fieldParentPtr("client", w);
+        p.written.appendSlice(p.gpa, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            p.written.appendSlice(p.gpa, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| p.written.appendSlice(p.gpa, last) catch return error.WriteFailed;
+        return n + last.len * splat;
+    }
+
+    fn count(p: *const Pipe, needle: []const u8) usize {
+        return std.mem.count(u8, p.written.items, needle);
+    }
+};
+
+fn open(p: *Pipe, cfg: *pg.Config) !*pg.conn.Conn {
+    cfg.* = .{ .hosts = &.{.{ .hostaddr = "127.0.0.1" }}, .user = "u", .tls = .{ .mode = .disable }, .dial = .{ .ctx = p, .dial = Pipe.dial } };
+    var diag: pg.conn.Diagnostic = .{};
+    return pg.conn.connect(testing.allocator, testing.io, cfg, &diag);
+}
+
+fn eq(comptime T: type, want: T, got: T) !void {
+    try testing.expectEqual(want, got);
+}
+
+// ── describe ──────────────────────────────────────────────────────────────────
+
+// numeric(12,2): ((12 << 16) | 2) + 4 = 786438
+const numeric_12_2 = "786438";
+
+const describe_script = trust_ok ++
+    // the relation: a second row would be ignored
+    result(5, &.{
+        &.{ "16385", "sales", "customer", "r", "The customers" },
+        &.{ "999", "other", "ignored", "v", null },
+    }) ++
+    // attnum, attname, typname, format_type, typmod, typtype, is array, not null, default,
+    // identity, generated, comment, collation, domain base, base typname
+    result(15, &.{
+        &.{ "1", "id", "int4", "integer", "-1", "b", "f", "t", "nextval('customer_id_seq'::regclass)", "", null, null, null, null, null },
+        &.{ "2", "name", "varchar", "character varying(40)", "44", "b", "f", "t", null, "", null, "Full name", "pg_catalog.\"cs-CZ-x-icu\"", null, null },
+        &.{ "3", "price", "numeric", "numeric(12,2)", numeric_12_2, "b", "f", "f", "0", "", null, null, null, null, null },
+        &.{ "5", "state", "mood", "mood", "-1", "e", "f", "f", null, "", null, null, null, null, null },
+        &.{ "6", "amount", "money_d", "money_d", numeric_12_2, "d", "f", "f", null, "", null, null, null, "numeric(12,2)", "numeric" },
+        &.{ "7", "seq", "int8", "bigint", "-1", "b", "f", "t", null, "a", null, null, null, null, null },
+        &.{ "8", "seq2", "int8", "bigint", "-1", "b", "f", "t", null, "d", null, null, null, null, null },
+        &.{ "9", "double", "int4", "integer", "-1", "b", "f", "f", null, "", "(id * 2)", null, null, null, null },
+        &.{ "10", "tags", "_text", "text[]", "-1", "b", "t", "f", null, "", null, null, null, null, null },
+        &.{ "11", "pt", "point_t", "point_t", "-1", "c", "f", "f", null, "", null, null, null, null, null },
+        &.{ "12", "any", "anyelement", "anyelement", "-1", "p", "f", "f", null, "", null, null, null, null, null },
+        &.{ "13", "rng", "int4range", "int4range", "-1", "r", "f", "f", null, "", null, null, null, null, null },
+        &.{ "14", "mrng", "int4multirange", "int4multirange", "-1", "m", "f", "f", null, "", null, null, null, null, null },
+        &.{ "15", "weird", "w", "w", "-1", "x", "f", "f", null, "", null, null, null, null, null },
+        &.{ "16", "level", "lvl", "lvl", "-1", "e", "f", "f", null, "", null, null, null, null, null },
+    }) ++
+    // enum labels: attnum, label (ordered by attnum, label order); one for a column
+    // that is not listed
+    result(2, &.{
+        &.{ "5", "new" },
+        &.{ "5", "open" },
+        &.{ "5", "closed" },
+        &.{ "99", "zz" },
+        &.{ "16", "lo" },
+        &.{ "16", "hi" },
+    }) ++
+    // constraints: name, contype, column, ref schema, ref table, ref column,
+    // confupdtype, confdeltype, deferrable, deferred, validated, definition
+    result(12, &.{
+        &.{ "customer_pkey", "p", "id", null, null, null, " ", " ", "f", "f", "t", "PRIMARY KEY (id)" },
+        &.{ "customer_name_key", "u", "name", null, null, null, " ", " ", "t", "t", "f", "UNIQUE (name)" },
+        &.{ "fk_one", "f", "id", "public", "region", "rid", "r", "n", "f", "f", "t", "FOREIGN KEY (id) REFERENCES region(rid)" },
+        &.{ "price_ck", "c", "price", null, null, null, " ", " ", "f", "f", "t", "CHECK ((price >= (0)::numeric))" },
+        &.{ "excl", "x", "name", null, null, null, " ", " ", "f", "f", "t", "EXCLUDE" },
+    });
+
+test "describe: the relation, then its columns, enum labels and constraints, each from its own query" {
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(describe_script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const t = try root.describe(c, arena.allocator(), .{ .schema = "sales", .name = "customer" });
+
+    try testing.expectEqualStrings("sales", t.schema);
+    try testing.expectEqualStrings("customer", t.name);
+    try testing.expectEqual(root.RelKind.table, t.kind);
+    try testing.expectEqualStrings("The customers", t.comment.?);
+    try testing.expectEqual(@as(usize, 15), t.columns.len);
+
+    // the name and the oid went to the server as parameters, the oid to each of the three queries after
+    try testing.expectEqual(@as(usize, 1), p.count("sales"));
+    try testing.expectEqual(@as(usize, 3), p.count("16385"));
+    try testing.expectEqual(@as(usize, 0), p.count("999"));
+
+    // a serial integer key
+    const id = t.columns[0];
+    try testing.expectEqual(@as(u16, 1), id.position);
+    try testing.expectEqualStrings("id", id.name);
+    try testing.expectEqualStrings("int4", id.type_name);
+    try testing.expectEqualStrings("int4", id.base_type_name);
+    try testing.expectEqualStrings("integer", id.type_text);
+    try testing.expectEqual(root.TypeKind.base, id.type_kind);
+    try testing.expect(!id.is_array);
+    try testing.expectEqual(root.Typmod{}, id.typmod);
+    try testing.expect(id.not_null);
+    try testing.expectEqualStrings("nextval('customer_id_seq'::regclass)", id.default_expr.?);
+    try testing.expectEqual(root.Identity.none, id.identity);
+    try testing.expect(id.serial);
+    try testing.expect(id.generated_expr == null and id.comment == null and id.collation == null and id.domain_base == null);
+    try testing.expectEqual(@as(usize, 0), id.enum_labels.len);
+    try testing.expect(id.hasServerValue());
+
+    // varchar(40) with a comment and a column collation; no server value
+    const name = t.columns[1];
+    try testing.expectEqual(@as(u16, 2), name.position);
+    try testing.expectEqual(@as(?u32, 40), name.typmod.max_len);
+    try testing.expectEqualStrings("character varying(40)", name.type_text);
+    try testing.expectEqualStrings("Full name", name.comment.?);
+    try testing.expectEqualStrings("pg_catalog.\"cs-CZ-x-icu\"", name.collation.?);
+    try testing.expect(name.default_expr == null and !name.serial and !name.hasServerValue());
+    try testing.expect(name.not_null);
+
+    // numeric(12,2) with a plain default
+    const price = t.columns[2];
+    try testing.expectEqual(@as(?u32, 12), price.typmod.precision);
+    try testing.expectEqual(@as(?i32, 2), price.typmod.scale);
+    try testing.expectEqualStrings("0", price.default_expr.?);
+    try testing.expect(!price.serial and !price.not_null and price.hasServerValue());
+
+    // a dropped column leaves a gap in the positions; an enum's labels in the order given
+    const state = t.columns[3];
+    try testing.expectEqual(@as(u16, 5), state.position);
+    try testing.expectEqual(root.TypeKind.@"enum", state.type_kind);
+    try testing.expectEqual(@as(usize, 3), state.enum_labels.len);
+    try testing.expectEqualStrings("new", state.enum_labels[0]);
+    try testing.expectEqualStrings("open", state.enum_labels[1]);
+    try testing.expectEqualStrings("closed", state.enum_labels[2]);
+    // a label of a column that is not listed is dropped; the next enum column starts clean
+    const level = t.columns[14];
+    try testing.expectEqual(@as(u16, 16), level.position);
+    try testing.expectEqual(@as(usize, 2), level.enum_labels.len);
+    try testing.expectEqualStrings("lo", level.enum_labels[0]);
+    try testing.expectEqualStrings("hi", level.enum_labels[1]);
+    for (t.columns[4..14]) |col| try testing.expectEqual(@as(usize, 0), col.enum_labels.len);
+
+    // a domain: stored as its base type, with the domain's own modifier
+    const amount = t.columns[4];
+    try testing.expectEqual(root.TypeKind.domain, amount.type_kind);
+    try testing.expectEqualStrings("money_d", amount.type_name);
+    try testing.expectEqualStrings("numeric", amount.base_type_name);
+    try testing.expectEqualStrings("numeric(12,2)", amount.domain_base.?);
+    try testing.expectEqual(@as(?u32, 12), amount.typmod.precision);
+    try testing.expectEqual(@as(?i32, 2), amount.typmod.scale);
+
+    // identity kinds, generated, arrays and the other type kinds (pg_type.typtype)
+    try testing.expectEqual(root.Identity.always, t.columns[5].identity);
+    try testing.expect(t.columns[5].hasServerValue() and t.columns[5].default_expr == null);
+    try testing.expectEqual(root.Identity.by_default, t.columns[6].identity);
+    try testing.expect(t.columns[6].hasServerValue());
+    try testing.expectEqualStrings("(id * 2)", t.columns[7].generated_expr.?);
+    try testing.expect(t.columns[7].default_expr == null and t.columns[7].hasServerValue());
+    try testing.expect(t.columns[8].is_array);
+    try testing.expectEqualStrings("_text", t.columns[8].type_name);
+    try testing.expectEqual(root.TypeKind.composite, t.columns[9].type_kind);
+    try testing.expectEqual(root.TypeKind.pseudo, t.columns[10].type_kind);
+    try testing.expectEqual(root.TypeKind.range, t.columns[11].type_kind);
+    try testing.expectEqual(root.TypeKind.multirange, t.columns[12].type_kind);
+    try testing.expectEqual(root.TypeKind.other, t.columns[13].type_kind);
+    try testing.expect(t.columns[4].identity == .none and !t.columns[4].hasServerValue());
+
+    // the lookups by name
+    try testing.expectEqualStrings("price", t.column("price").?.name);
+    try testing.expect(t.column("nope") == null);
+
+    // four constraints (the exclusion constraint is not reported)
+    try testing.expectEqual(@as(usize, 4), t.constraints.len);
+    const pk = t.constraints[0];
+    try testing.expectEqual(root.ConstraintKind.primary_key, pk.kind);
+    try testing.expectEqualStrings("customer_pkey", pk.name);
+    try testing.expectEqual(@as(usize, 1), pk.columns.len);
+    try testing.expectEqualStrings("id", pk.columns[0]);
+    try testing.expectEqualStrings("PRIMARY KEY (id)", pk.definition);
+    try testing.expect(!pk.deferrable and !pk.initially_deferred and pk.validated);
+    try testing.expect(pk.references == null);
+    const uq = t.constraints[1];
+    try testing.expectEqual(root.ConstraintKind.unique, uq.kind);
+    try testing.expect(uq.deferrable and uq.initially_deferred and !uq.validated);
+    const fk = t.constraints[2];
+    try testing.expectEqual(root.ConstraintKind.foreign_key, fk.kind);
+    try testing.expectEqualStrings("public", fk.references.?.schema);
+    try testing.expectEqualStrings("region", fk.references.?.table);
+    try testing.expectEqualStrings("rid", fk.references.?.columns[0]);
+    try testing.expectEqual(root.Action.restrict, fk.references.?.on_update);
+    try testing.expectEqual(root.Action.set_null, fk.references.?.on_delete);
+    const ck = t.constraints[3];
+    try testing.expectEqual(root.ConstraintKind.check, ck.kind);
+    try testing.expectEqualStrings("CHECK ((price >= (0)::numeric))", ck.definition);
+    try testing.expectEqualStrings("price", ck.columns[0]);
+    try testing.expect(t.isPrimaryKey("id") and !t.isPrimaryKey("name"));
+    try testing.expectEqualStrings("fk_one", t.foreignKeyOn("id").?.name);
+    try testing.expectEqualStrings("price_ck", t.constraint("price_ck").?.name);
+}
+
+test "describe: a name that resolves to nothing is NoSuchTable, after one query" {
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(trust_ok ++ result(5, &.{})) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.NoSuchTable, root.describe(c, arena.allocator(), root.Name.parse("ghost")));
+    // the schema is sent as NULL, the name as a value
+    try testing.expectEqual(@as(usize, 1), p.count("ghost"));
+}
+
+test "the foreign-key actions: the letters of pg_constraint.confupdtype" {
+    // a (no action), r restrict, c cascade, n set null, d set default
+    const rows: []const Row = &.{
+        &.{ "f1", "f", "a", "s", "t", "x", "a", "a", "f", "f", "t", "d" },
+        &.{ "f2", "f", "a", "s", "t", "x", "r", "r", "f", "f", "t", "d" },
+        &.{ "f3", "f", "a", "s", "t", "x", "c", "c", "f", "f", "t", "d" },
+        &.{ "f4", "f", "a", "s", "t", "x", "n", "n", "f", "f", "t", "d" },
+        &.{ "f5", "f", "a", "s", "t", "x", "d", "d", "f", "f", "t", "d" },
+    };
+    const script = comptime trust_ok ++ result(5, &.{&.{ "1", "s", "t", "r", null }}) ++ result(15, &.{}) ++ result(2, &.{}) ++ result(12, rows);
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const t = try root.describe(c, arena.allocator(), .{ .name = "t" });
+    try testing.expectEqual(@as(usize, 0), t.columns.len);
+    try testing.expect(t.comment == null);
+    const want = [_]root.Action{ .no_action, .restrict, .cascade, .set_null, .set_default };
+    for (t.constraints, want) |k, a| {
+        try testing.expectEqual(a, k.references.?.on_update);
+        try testing.expectEqual(a, k.references.?.on_delete);
+    }
+    try testing.expectEqual(@as(usize, 5), t.constraints.len);
+}
+
+test "listTables: kinds by pg_class.relkind, comments, an empty answer; the schema is a parameter" {
+    const script = comptime trust_ok ++
+        result(4, &.{
+            &.{ "sales", "orders", "r", "Orders" },
+            &.{ "sales", "orders_p", "p", null },
+            &.{ "sales", "v1", "v", null },
+            &.{ "sales", "mv", "m", "Cached" },
+            &.{ "sales", "ft", "f", null },
+            &.{ "sales", "idx", "i", null },
+        }) ++ result(4, &.{});
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ts = try root.listTables(c, arena.allocator(), "sales");
+    try testing.expectEqual(@as(usize, 6), ts.len);
+    const kinds = [_]root.RelKind{ .table, .partitioned_table, .view, .materialized_view, .foreign_table, .other };
+    for (ts, kinds) |t, k| try testing.expectEqual(k, t.kind);
+    try testing.expectEqualStrings("sales", ts[0].schema);
+    try testing.expectEqualStrings("orders", ts[0].name);
+    try testing.expectEqualStrings("Orders", ts[0].comment.?);
+    try testing.expect(ts[1].comment == null);
+    try testing.expectEqualStrings("Cached", ts[3].comment.?);
+    try testing.expectEqual(@as(usize, 1), p.count("sales"));
+    const none = try root.listTables(c, arena.allocator(), null);
+    try testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "enumLabels: in the order the server gave; none for a name that is no enum" {
+    const script = comptime trust_ok ++ result(1, &.{ &.{"b"}, &.{"a"}, &.{"c"} }) ++ result(1, &.{});
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const ls = try root.enumLabels(c, arena.allocator(), .{ .schema = "s", .name = "mood" });
+    try testing.expectEqual(@as(usize, 3), ls.len);
+    try testing.expectEqualStrings("b", ls[0]);
+    try testing.expectEqualStrings("a", ls[1]);
+    try testing.expectEqualStrings("c", ls[2]);
+    try testing.expectEqual(@as(usize, 1), p.count("mood"));
+    const none = try root.enumLabels(c, arena.allocator(), root.Name.parse("text"));
+    try testing.expectEqual(@as(usize, 0), none.len);
+}
+
+test "textRules: the provider letter (c libc, i icu, b builtin), the locale only for a provider that has one" {
+    const script = comptime trust_ok ++
+        result(5, &.{
+            &.{ "UTF8", "i", "cs-CZ", "en_US.UTF-8", "en_US.UTF-8" },
+            &.{ "ignored", "c", null, "x", "y" },
+        }) ++
+        // libc: a locale in the row (the jsonb field of a newer release) is not reported
+        result(5, &.{&.{ "LATIN2", "c", "stray", "cs_CZ", "cs_CZ" }}) ++
+        result(5, &.{&.{ "UTF8", "b", "C.UTF-8", "C", "C" }}) ++
+        result(5, &.{});
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const icu = try root.textRules(c, a);
+    try testing.expectEqualStrings("UTF8", icu.encoding);
+    try testing.expectEqual(root.Provider.icu, icu.provider);
+    try testing.expectEqualStrings("cs-CZ", icu.locale.?);
+    try testing.expectEqualStrings("en_US.UTF-8", icu.collate);
+    try testing.expectEqualStrings("en_US.UTF-8", icu.ctype);
+    const libc = try root.textRules(c, a);
+    try testing.expectEqualStrings("LATIN2", libc.encoding);
+    try testing.expectEqual(root.Provider.libc, libc.provider);
+    try testing.expect(libc.locale == null);
+    try testing.expectEqualStrings("cs_CZ", libc.collate);
+    const builtin = try root.textRules(c, a);
+    try testing.expectEqual(root.Provider.builtin, builtin.provider);
+    try testing.expectEqualStrings("C.UTF-8", builtin.locale.?);
+    try testing.expectError(error.NoRow, root.textRules(c, a));
+}
+
+test "collationFor: the first row the server ranks first; null for none; the locale is a parameter" {
+    const script = comptime trust_ok ++
+        result(1, &.{ &.{"pg_catalog.\"cs-CZ-x-icu\""}, &.{"pg_catalog.\"cs_CZ.utf8\""} }) ++
+        result(1, &.{});
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const got = try root.collationFor(c, arena.allocator(), "cs-CZ");
+    try testing.expectEqualStrings("pg_catalog.\"cs-CZ-x-icu\"", got.?);
+    try testing.expectEqual(@as(usize, 1), p.count("cs-CZ"));
+    try testing.expect((try root.collationFor(c, arena.allocator(), "xx-YY")) == null);
+}

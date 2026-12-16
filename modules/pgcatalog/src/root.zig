@@ -702,6 +702,7 @@ const testing = std.testing;
 
 test {
     _ = @import("fuzz_test.zig");
+    _ = @import("scripted_test.zig");
 }
 
 test "type modifiers: lengths, numeric precision and scale, seconds" {
