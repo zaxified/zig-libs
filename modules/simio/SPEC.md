@@ -241,6 +241,16 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
   line is the current score.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
+- **simio triage 2026-12-16, fs/search/stack group:** 163 survivors of the whole-module run (fs.zig 140,
+  search.zig 19, stack.zig 4) → 142 killed / 17 eq / 3 unobservable / 1 open. Tests added: 31 in
+  `src/fs_tests.zig` (`triage fs:` — a fresh tree's stat fields, clock stamps on every metadata change,
+  crash bookkeeping, per-sector tearing at file offsets, link/rename/delete accounting, POSIX path
+  resolution and errors, locks, capacity, streaming, console cap, listing; `triage search:` — fault
+  generation shape, replayed schedule direction and units, `findFailing` range, `shrink` over an
+  unrunnable replay, trace subsets, `checkDeterminism` on a differing outcome) and 1 in `src/stack.zig`
+  (page rounding, unmap). The open one: `createFile(.truncate)` of an already empty file journals a
+  second `set_len(0)` (an owner decision whether that is a truncation of its own); the unobservable ones
+  need an `mprotect` failure or a netsim horizon of 0.
 
 ## What is deliberately not done
 
