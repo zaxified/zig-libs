@@ -1082,14 +1082,36 @@ fn decoyCek(key: KeyMaterial, encrypted_key: []const u8, out: []u8) void {
     const secret: []const u8 = switch (key) {
         .symmetric => |k| k,
         .password => |p| p,
-        // Key types with no directly hashable byte slice here: the
-        // encrypted key alone still gives a per-token constant, which is
-        // all this needs — the CEK is wrong either way, and the point is
-        // that the work happens, not that the decoy is secret-keyed.
-        // (`RSA1_5` is the exception and calls `decoyFrom` with the raw RSA block.)
+        // Key types with no directly hashable byte slice here. RSA-OAEP and RSA1_5 do not come here on a padding
+        // failure: they key their decoy on the raw RSA block (`decoyFrom`), because an unkeyed decoy is computable
+        // by the sender and would turn the content tag into a padding oracle. What still reaches this arm with an
+        // RSA key is a public-input rejection (ciphertext length vs modulus), which the sender knows anyway.
+        // `ECDH-ES+AxxxKW`: the sender chose `epk`, so it knows the KEK and the AES-KW outcome already; an unkeyed
+        // decoy tells it nothing new.
         .rsa_private, .ec_private, .rsa_public, .ec_public => "",
     };
     decoyFrom(secret, encrypted_key, out);
+}
+
+/// The RSA arms' constant-time choice between the unwrapped CEK and the decoy keyed on the raw RSA block: the decoy is
+/// always computed and the bytes are picked by a mask, so `ok` (the padding verdict, secret) steers no branch. An
+/// `if (ok)` here cost one SHA-256 on the reject side only, a time difference of the kind the Marvin attack reads.
+fn pickCek(ok: bool, msg: []const u8, raw: []const u8, encrypted_key: []const u8, cek: []u8) void {
+    var decoy: [max_cek_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &decoy);
+    decoyFrom(raw, encrypted_key, decoy[0..cek.len]);
+    // The empty asm hides that `keep` is 0 or 0xFF: without it ReleaseFast turned the select back into a branch on
+    // `ok` (ctgrind `rsa` row, 4 contexts in `pickCek`, 2026-12-16), as ed448's `blackBox` documents.
+    const keep: u8 = blackBox(0 -% @as(u8, @intFromBool(ok)));
+    for (cek, msg[0..cek.len], decoy[0..cek.len]) |*o, m, d| o.* = (m & keep) | (d & ~keep);
+}
+
+inline fn blackBox(x: u8) u8 {
+    if (@inComptime()) return x;
+    return asm volatile (""
+        : [ret] "=r" (-> u8),
+        : [x] "0" (x),
+    );
 }
 
 /// `decoyCek`'s derivation with an explicit secret: SHA-256 over the domain tag, `secret` and the Encrypted Key.
@@ -1133,21 +1155,22 @@ fn unwrapCek(
                 .rsa_private => |s| s,
                 else => return error.KeyMaterialMismatch,
             };
-            const hash: alg.OaepHash = if (parsed.alg == .@"RSA-OAEP") .sha1 else .sha256;
-            // OAEP decrypt requires `out` sized to the worst-case recoverable
-            // message length regardless of the *expected* CEK length (so its
-            // own buffer-size check can't leak length info) — use a
-            // dedicated max-size scratch, then copy the actual CEK out.
-            var oaep_buf: [max_encrypted_key_len]u8 = undefined;
-            // Z1 (CONVENTIONS.md §2.1, audit F1): this scratch holds the
-            // full OAEP-decrypted message (the recovered CEK is a prefix of
-            // it) — module-owned, known death, not Z2/Z3. Registered before
-            // the fallible unwrap call so a failed/rejected unwrap still
-            // wipes whatever the RSA op wrote.
-            defer std.crypto.secureZero(u8, &oaep_buf);
-            const got = try alg.rsaOaepUnwrap(sk, hash, encrypted_key, &oaep_buf);
-            if (got.len != cek_len) return error.InvalidKey;
-            @memcpy(cek, got[0..cek_len]);
+            // Implicit rejection, as RSA1_5 below (RFC 7516 §11.5, RFC 8017 §7.1.2 note): `rsa.decryptOaepHNoFail`
+            // folds the OAEP padding and the CEK length (fixed by `enc`) into one constant-time `ok`, and on `!ok`
+            // the decoy CEK is keyed on the raw RSA block `c^d mod n`. Before 2026-12-16 a failed OAEP decode
+            // returned early and the decoy came from `decoyCek` with an EMPTY secret: `decoyFrom("", ek)` is
+            // computable from the token alone, so a sender could encrypt content under it and learn from the
+            // outcome whether OAEP decoding of a chosen Encrypted Key failed (found while adding RSA1_5).
+            var msg_buf: [max_cek_len]u8 = undefined;
+            defer std.crypto.secureZero(u8, &msg_buf);
+            // Z1 (CONVENTIONS.md §2.1, audit F1): the raw block is secret; module-owned, known death.
+            var raw_buf: [max_encrypted_key_len]u8 = undefined;
+            defer std.crypto.secureZero(u8, &raw_buf);
+            const r = switch (parsed.alg) {
+                .@"RSA-OAEP" => rsa.decryptOaepHNoFail(sk, std.crypto.hash.Sha1, std.crypto.hash.Sha1, .none, encrypted_key, "", cek_len, &msg_buf, &raw_buf),
+                else => rsa.decryptOaepHNoFail(sk, std.crypto.hash.sha2.Sha256, std.crypto.hash.sha2.Sha256, .none, encrypted_key, "", cek_len, &msg_buf, &raw_buf),
+            } catch return error.UnwrapFailed; // public checks only: ciphertext length vs modulus, buffer sizes
+            pickCek(r.ok, r.msg, r.raw, encrypted_key, cek[0..cek_len]);
         },
         .RSA1_5 => {
             if (!opts.allow_rsa1_5) return error.UnsupportedAlg;
@@ -1164,11 +1187,7 @@ fn unwrapCek(
             var raw_buf: [max_encrypted_key_len]u8 = undefined;
             defer std.crypto.secureZero(u8, &raw_buf);
             const r = rsa.decryptPkcs1v15NoFail(sk, .none, encrypted_key, cek_len, &msg_buf, &raw_buf) catch return error.UnwrapFailed;
-            if (r.ok) {
-                @memcpy(cek, r.msg[0..cek_len]);
-            } else {
-                decoyFrom(r.raw, encrypted_key, cek);
-            }
+            pickCek(r.ok, r.msg, r.raw, encrypted_key, cek[0..cek_len]);
         },
         .A128KW, .A192KW, .A256KW => {
             const kek = switch (key) {
@@ -2354,7 +2373,7 @@ test "content tags must be exactly the enc's length: one octet more is refused, 
     }
 }
 
-test "unwrapCek: wrapped CEKs of the wrong length and GCMKW iv/tag of the wrong length are InvalidKey" {
+test "unwrapCek: wrapped CEKs of the wrong length are InvalidKey (RSA-OAEP: the keyed decoy), GCMKW iv/tag likewise" {
     // A wrapped CEK must be exactly the enc's key length (RFC 7516 §5.2
     // step 9 hands it to the enc as-is); GCMKW's iv is 96 bits and its tag
     // 128 bits (RFC 7518 §4.7.1). Longer values were silently truncated
@@ -2369,10 +2388,16 @@ test "unwrapCek: wrapped CEKs of the wrong length and GCMKW iv/tag of the wrong 
     try rsa.generate(&kp, prng.random(), 1024, 65537);
     const rsa_parsed = try header.parse(a, "{\"alg\":\"RSA-OAEP\",\"enc\":\"A128GCM\"}");
     const cek17 = @as([17]u8, @splat(0x5a));
+    // RSA-OAEP (2026-12-16): the length is folded into `decryptOaepHNoFail`'s constant-time `ok`, so a valid wrap
+    // of a 15- or 17-byte message is not an error but the keyed decoy, exactly as a padding failure.
     for ([_]usize{ 15, 17 }) |n| {
         var ek_buf: [max_encrypted_key_len]u8 = undefined;
         const ek = try alg.rsaOaepWrap(kp.public_key, .sha1, seededForTest(), cek17[0..n], &ek_buf);
-        try std.testing.expectError(error.InvalidKey, unwrapCek(rsa_parsed, .{ .rsa_private = &kp.secret_key }, ek, &cek, 16, .{}));
+        try unwrapCek(rsa_parsed, .{ .rsa_private = &kp.secret_key }, ek, &cek, 16, .{});
+        const raw = try rsa.rsadpCrt(128, ek[0..128].*, &kp.secret_key);
+        var want: [16]u8 = undefined;
+        decoyFrom(&raw, ek, &want);
+        try std.testing.expectEqualSlices(u8, &want, &cek);
     }
 
     const kek = @as([16]u8, @splat(0x77));
@@ -2584,6 +2609,32 @@ test "the decoy CEK is keyed: a token sealed under the key-less hash of its Encr
     const forged_pw = try tokenWithCek(gpa, hdr, &bad_ek, forgedDecoy(&.{&bad_ek}), "forged");
     defer gpa.free(forged_pw);
     try std.testing.expectError(error.AuthenticationFailed, decryptCompact(gpa, .{ .password = "pw" }, forged_pw, .{}));
+
+    // RSA-OAEP / RSA-OAEP-256 (2026-12-16): this test covered only the symmetric keys, and the RSA-OAEP arm keyed
+    // its decoy on nothing. A modulus-length block that is not OAEP opened under `forgedDecoy(ek)`, so a sender
+    // could read OAEP validity of any chosen Encrypted Key off the content tag.
+    var prng = std.Random.DefaultPrng.init(0x6f61_6570_6465_6301);
+    var kp: rsa.KeyPair = undefined;
+    try rsa.generate(&kp, prng.random(), 1024, 65537);
+    defer kp.secret_key.deinit();
+    var em: [128]u8 = @splat(0xBB);
+    em[0] = 0;
+    const rsa_ek = try rsa.rsaep(128, em, kp.public_key);
+    for ([_][]const u8{ "{\"alg\":\"RSA-OAEP\",\"enc\":\"A128GCM\"}", "{\"alg\":\"RSA-OAEP-256\",\"enc\":\"A128GCM\"}" }) |rsa_hdr| {
+        const forged_rsa = try tokenWithCek(gpa, rsa_hdr, &rsa_ek, forgedDecoy(&.{&rsa_ek}), "forged");
+        defer gpa.free(forged_rsa);
+        try std.testing.expectError(error.AuthenticationFailed, decryptCompact(gpa, .{ .rsa_private = &kp.secret_key }, forged_rsa, .{}));
+        // The decoy that IS used: keyed on the raw block c^d mod n.
+        var arena = std.heap.ArenaAllocator.init(gpa);
+        defer arena.deinit();
+        const parsed = try header.parse(arena.allocator(), rsa_hdr);
+        var got: [16]u8 = undefined;
+        try unwrapCek(parsed, .{ .rsa_private = &kp.secret_key }, &rsa_ek, &got, 16, .{});
+        const raw = try rsa.rsadpCrt(128, rsa_ek, &kp.secret_key);
+        var want: [16]u8 = undefined;
+        decoyFrom(&raw, &rsa_ek, &want);
+        try std.testing.expectEqualSlices(u8, &want, &got);
+    }
 }
 
 test "PBES2 without p2s or without p2c is refused, not decrypted under made-up defaults" {
