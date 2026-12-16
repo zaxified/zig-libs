@@ -186,6 +186,6 @@ the test sends the signal to the test's thread and reads the same signal back.
 
 Each is new API; none is implemented.
 
-- *BOUNCED (hardware):* **Windows (`SetConsoleCtrlHandler`) and macOS/BSD (`kqueue` `EVFILT_SIGNAL`).** The CI has Linux jobs only and the development host is Linux, so neither could be
+- *DECIDED (owner 2026-12-16: no macOS/Windows CI job, stays `Unsupported`):* **Windows (`SetConsoleCtrlHandler`) and macOS/BSD (`kqueue` `EVFILT_SIGNAL`).** The CI has Linux jobs only and the development host is Linux, so neither could be
   tested; tokio `ctrl_c` and libuv have it, so this is the one gap a user of those would hit. `init`
   returns `error.Unsupported`.

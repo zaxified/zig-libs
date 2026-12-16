@@ -329,7 +329,8 @@ Run: `scripts/modtest geoindex`. Tests live in `src/root.zig` (oracle and contro
   `Filter.keep` (one call), `Frozen.load`/`itemCount` (forwarding).
 - **Source re-pin 2026-12-16 (`c5e71edd307253ff` → `df1ac964ce557f07`):** doc and test only. The run's note that
   `knnScratchLen` was not always enough was confirmed by a probe; its doc now calls it a working size, and a test pins
-  a grid query that needs more and the `item_count` bound that always answers (Backlog: a bound by `k`).
+  a grid query that needs more and the `item_count` bound that always answers (a search bounded by `k` was considered; owner 2026-12-16: keep the estimate, as Flatbush and rstar, which grow
+  their queue, give no bound either).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 
@@ -359,11 +360,5 @@ Run: `scripts/modtest geoindex`. Tests live in `src/root.zig` (oracle and contro
 
 ## Backlog / deferred
 
-- **kNN scratch bounded by k (owner decision, 2026-12-16).** `knnScratchLen` used to be documented as a safe upper
-  bound; the 2026-12-16 mutation run noticed it is not, and a probe confirmed it (300 grid points, fan-outs 2..16,
-  600 000 queries: 7 913 returned `ScratchTooSmall` at that size). The doc now calls it a working size and states the
-  real bound, `item_count` entries (the frontier is an antichain of the tree), pinned by a test. A guarantee that
-  scales with `k` instead of `item_count` needs a different search: drop a node whose lower bound exceeds the current
-  k-th candidate, and keep at most `k - emitted` pending points (a bounded max-heap beside the node queue). Flatbush
-  and rstar grow their queue on the heap, so neither gives a bound to copy. Open: keep the estimate, or bound it by `k`.
+None open.
 
