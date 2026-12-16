@@ -307,3 +307,53 @@ test "RSA1_5 implicit rejection: bad padding, wrong-length CEK, wrong key length
         try std.testing.expectError(error.AuthenticationFailed, root.decryptCompact(gpa, .{ .rsa_private = &sk }, tok, opts));
     }
 }
+
+/// RFC 7516 §A.2's token re-serialized as a flattened JWE JSON document (RFC 7516 §7.2.2): the same five members.
+fn a2Flattened(gpa: std.mem.Allocator) ![]u8 {
+    var it = std.mem.splitScalar(u8, a2_token, '.');
+    const hdr = it.next().?;
+    const ek = it.next().?;
+    const iv = it.next().?;
+    const ct = it.next().?;
+    const tag = it.next().?;
+    return gpa.print("{{\"protected\":\"{s}\",\"encrypted_key\":\"{s}\",\"iv\":\"{s}\",\"ciphertext\":\"{s}\",\"tag\":\"{s}\"}}", .{ hdr, ek, iv, ct, tag });
+}
+
+test "RFC 7516 A.2 in JSON serialization: RSA1_5 decrypts with the opt-in and is refused without it" {
+    const gpa = std.testing.allocator;
+    var sk: rsa.SecretKey = undefined;
+    try a2Key(&sk);
+    defer sk.deinit();
+    const doc = try a2Flattened(gpa);
+    defer gpa.free(doc);
+    const pt = try root.decryptJson(gpa, .{ .rsa_private = &sk }, doc, .{ .allow_rsa1_5 = true });
+    defer gpa.free(pt);
+    try std.testing.expectEqualStrings("Live long and prosper.", pt);
+    try std.testing.expectError(error.UnsupportedAlg, root.decryptJson(gpa, .{ .rsa_private = &sk }, doc, .{}));
+    try std.testing.expectError(error.UnsupportedAlg, root.decryptJson(gpa, .{ .rsa_private = &sk }, doc, .{ .allow_rsa1_5 = false }));
+}
+
+test "RSA1_5 is never offered as a recipient algorithm in JSON serialization, and a non-RSA key is a mismatch" {
+    const gpa = std.testing.allocator;
+    var sk: rsa.SecretKey = undefined;
+    try a2Key(&sk);
+    defer sk.deinit();
+    const recipients = [_]root.JsonRecipient{.{ .key_alg = .RSA1_5, .key = .{ .rsa_public = sk.publicKey() } }};
+    var prng = std.Random.DefaultPrng.init(2);
+    try std.testing.expectError(error.UnsupportedAlg, root.encryptJsonRecipients(gpa, .flattened, .A128GCM, &recipients, "x", .{ .fixed_for_test = prng.random() }, .{}));
+
+    // A symmetric key under `RSA1_5` is a configuration error (KeyMaterialMismatch), not a collapsed unwrap failure.
+    const sym: [16]u8 = @splat(7);
+    try std.testing.expectError(error.KeyMaterialMismatch, root.decryptCompact(gpa, .{ .symmetric = &sym }, a2_token, .{ .allow_rsa1_5 = true }));
+}
+
+test "RSA1_5 refusal comes before every other check of the header" {
+    // The opt-in gate is the first judgement on `alg` (DecryptOptions.allow_rsa1_5: "refused with UnsupportedAlg before
+    // anything else is read"): a mismatching `expect_alg` / `expect_enc` does not change the answer.
+    const gpa = std.testing.allocator;
+    var sk: rsa.SecretKey = undefined;
+    try a2Key(&sk);
+    defer sk.deinit();
+    try std.testing.expectError(error.UnsupportedAlg, root.decryptCompact(gpa, .{ .rsa_private = &sk }, a2_token, .{ .expect_alg = .dir }));
+    try std.testing.expectError(error.UnsupportedAlg, root.decryptCompact(gpa, .{ .rsa_private = &sk }, a2_token, .{ .expect_enc = .A128GCM }));
+}
