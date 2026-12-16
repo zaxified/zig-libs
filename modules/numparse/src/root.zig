@@ -15,6 +15,10 @@
 //!
 //! Parsing normalizes the grouped string and hands it to
 //! `decimal.Decimal.parse`.
+//!
+//! `parse(s, Options)` generalizes this to every CLDR locale (`locale`,
+//! `localeNative`); `format(w, d, Options, FormatOptions)` writes a value the
+//! way `parse` reads it back (Babel's `format_decimal`).
 
 const std = @import("std");
 const Decimal = @import("decimal").Decimal;
@@ -23,7 +27,7 @@ const cldr = @import("cldr_locales.zig");
 pub const meta = .{
     // The module catalog's one-line entry. This IS the source of truth:
     // README.md's table is rendered from it by `zig build gen-catalog`.
-    .doc = "Locale-aware grouped-number parsing (thousands/decimal separators) into an exact `decimal.Decimal`.",
+    .doc = "Locale-aware grouped-number parsing (thousands/decimal separators) into an exact `decimal.Decimal`, and formatting back.",
     // The catalog's Platform cell. Prose, because it carries nuance the
     // `platform` enum below cannot -- "any (packer: linux)", "amd64 asm +
     // portable fallback". Rendered by `gen-catalog` alongside `doc`.
@@ -451,6 +455,108 @@ fn sepAt(body: []const u8, i: usize, opts: Options) ?[]const u8 {
 }
 
 // ---------------------------------------------------------------------------
+// format: the inverse of parse (2026-12-16)
+// ---------------------------------------------------------------------------
+
+/// Rounding of `format`, re-exported from `decimal`.
+pub const RoundingMode = @import("decimal").RoundingMode;
+
+/// How `format` writes a number; the symbols come from `Options`.
+pub const FormatOptions = struct {
+    /// Fraction digits always written (`2` → `7,00`).
+    min_frac: u8 = 0,
+    /// Fraction digits at most; the value is rounded to them and trailing
+    /// zeros beyond `min_frac` are dropped. CLDR's default decimal pattern
+    /// (`#,##0.###`) has 3; `en_US_POSIX` (`0.######`) has 6. Raised to
+    /// `min_frac` when smaller.
+    max_frac: u8 = 3,
+    /// Write group separators (Babel's `group_separator`). Ignored under
+    /// `Grouping.none`.
+    group: bool = true,
+    /// Group only when the integer part has at least `min_grouping` digits
+    /// more than the first group would need: CLDR's `minimumGroupingDigits`
+    /// (2 for pl, es, pt_PT: `1234` but `12 345`). 1 groups every number,
+    /// as Babel does; the CLDR value per locale is not in the table.
+    min_grouping: u8 = 1,
+    /// Babel and ICU round half-even; invoices usually want `.half_up`
+    /// (`decimal`'s half away from zero).
+    rounding: RoundingMode = .half_even,
+};
+
+/// Write `d` the way `parse` reads it back under `opts`: Babel's
+/// `format_decimal(d, locale, format=<pattern>)` with the pattern's fraction
+/// digits from `f` (`12 345,5` under `locale("cs")`). Digits are `opts.zero`
+/// (native with `localeNative`), the separators `opts.group_sep` and
+/// `opts.decimal_sep`, grouping `opts.grouping`. The minus is ASCII `-`, like
+/// Babel (CLDR's own minus symbol, U+2212 in sv/fi/nb, is not used). A value
+/// that rounds to zero is written without a sign (Babel writes `-0`). Every
+/// result is read back by `parse(…, opts)` to the rounded value as long as the
+/// separators are distinct and non-empty and `opts.zero` is a real digit zero
+/// (one that is not a code point writes ASCII digits). No allocation.
+pub fn format(w: *std.Io.Writer, d: Decimal, opts: Options, f: FormatOptions) std.Io.Writer.Error!void {
+    const max_frac: u32 = @max(f.max_frac, f.min_frac);
+    // sign + 27 integer digits + '.' + 255 fraction digits
+    var buf: [1 + 27 + 1 + 255]u8 = undefined;
+    const text = d.toStringFixed(&buf, max_frac, f.rounding) catch unreachable;
+    var int_part = text;
+    var frac: []const u8 = "";
+    if (std.mem.findScalar(u8, text, '.')) |dot| {
+        int_part = text[0..dot];
+        frac = text[dot + 1 ..];
+    }
+    // toStringFixed writes no negative zero, so a '-' means a non-zero value.
+    if (int_part.len > 0 and int_part[0] == '-') {
+        try w.writeByte('-');
+        int_part = int_part[1..];
+    }
+    var keep = frac.len;
+    while (keep > f.min_frac and frac[keep - 1] == '0') keep -= 1;
+    frac = frac[0..keep];
+
+    const n = int_part.len;
+    const grouped = f.group and opts.grouping != .none and n >= firstGroupWidth(opts.grouping) + @max(f.min_grouping, 1);
+    for (int_part, 0..) |c, i| {
+        if (grouped and i > 0 and isGroupBoundary(opts.grouping, n - i)) try w.writeAll(opts.group_sep);
+        try writeDigit(w, c, opts.zero);
+    }
+    if (frac.len > 0) {
+        try w.writeAll(opts.decimal_sep);
+        for (frac) |c| try writeDigit(w, c, opts.zero);
+    }
+}
+
+/// Digits right of the first (lowest) group boundary.
+fn firstGroupWidth(g: Grouping) usize {
+    return switch (g) {
+        .western, .indian, .none => 3,
+        .two => 2,
+    };
+}
+
+/// Whether a group separator goes before the digit that has `right` digits
+/// after it in the integer part.
+fn isGroupBoundary(g: Grouping, right: usize) bool {
+    return switch (g) {
+        .western => right % 3 == 0,
+        .two => right % 2 == 0,
+        .indian => right == 3 or (right > 3 and (right - 3) % 2 == 0),
+        .none => false,
+    };
+}
+
+/// One digit of the numbering system `zero`; ASCII when `zero + digit` is not
+/// a code point UTF-8 can carry (a surrogate, past U+10FFFF), so a bad
+/// `Options.zero` cannot make `format` fail.
+fn writeDigit(w: *std.Io.Writer, c: u8, zero: u21) std.Io.Writer.Error!void {
+    if (zero == '0') return w.writeByte(c);
+    const cp: u32 = @as(u32, zero) + (c - '0');
+    var b: [4]u8 = undefined;
+    const len = if (cp <= 0x10FFFF) std.unicode.utf8Encode(@intCast(cp), &b) catch 0 else 0;
+    if (len == 0) return w.writeByte(c);
+    try w.writeAll(b[0..len]);
+}
+
+// ---------------------------------------------------------------------------
 // Tests — `Decimal.parse` returns an error union, so results are unwrapped
 // with `try Decimal.parse(...)`.
 // ---------------------------------------------------------------------------
@@ -751,6 +857,112 @@ test "parse: differential against Babel's strict parse_decimal over CLDR locales
     // The extended part: >= 40 locales in latn, native-digit lines among them.
     try testing.expect(locales_seen >= 40);
     try testing.expect(native_cases > 100);
+}
+
+fn formatted(buf: []u8, d: Decimal, opts: Options, f: FormatOptions) ![]const u8 {
+    var w: std.Io.Writer = .fixed(buf);
+    try format(&w, d, opts, f);
+    return w.buffered();
+}
+
+test "format: differential against Babel's format_decimal, and parse reads every result back" {
+    // `tools/babel-oracle.py --format-golden`: `locale<TAB>value<TAB>min,max,group<TAB>text`.
+    const golden = @embedFile("testdata/babel_format_golden.txt");
+    var lines = std.mem.splitScalar(u8, golden, '\n');
+    var cases: usize = 0;
+    var native_cases: usize = 0;
+    var round_trips: usize = 0;
+    var overflows: usize = 0;
+    var buf: [1024]u8 = undefined;
+    while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        var cols = std.mem.splitScalar(u8, line, '\t');
+        const full = cols.next().?;
+        const value = try Decimal.parse(cols.next().?);
+        var set = std.mem.splitScalar(u8, cols.next().?, ',');
+        const f: FormatOptions = .{
+            .min_frac = try std.fmt.parseInt(u8, set.next().?, 10),
+            .max_frac = try std.fmt.parseInt(u8, set.next().?, 10),
+            .group = std.mem.eql(u8, set.next().?, "1"),
+        };
+        const want = cols.next().?;
+        const native = std.mem.endsWith(u8, full, ":native");
+        const name = if (native) full[0 .. full.len - ":native".len] else full;
+        const opts = (if (native) localeNative(name) else locale(name)) orelse return error.UnknownLocaleInGolden;
+        native_cases += @intFromBool(native);
+        const got = try formatted(&buf, value, opts, f);
+        if (!std.mem.eql(u8, got, want)) {
+            std.debug.print("format({s}, {f}, {d}..{d} group={}) = '{s}', Babel '{s}'\n", .{ full, value, f.min_frac, f.max_frac, f.group, got, want });
+            return error.TestUnexpectedResult;
+        }
+        cases += 1;
+        // The rounded value is what parse must give back (null past the range).
+        const rounded = value.rescale(f.max_frac, .half_even) catch {
+            // only the largest Decimal rounds past the range
+            try testing.expectEqual(std.math.maxInt(i128), value.raw);
+            overflows += 1;
+            continue;
+        };
+        const back = parse(got, opts) orelse {
+            std.debug.print("parse('{s}', {s}) = null after format\n", .{ got, full });
+            return error.TestUnexpectedResult;
+        };
+        try testing.expect(back.eql(rounded));
+        round_trips += 1;
+    }
+    try testing.expect(cases > 10000);
+    try testing.expect(native_cases > 2000);
+    try testing.expectEqual(cases, round_trips + overflows);
+    try testing.expect(overflows < 400);
+}
+
+test "format: CLDR fraction digits, rounding, grouping kinds and minimumGroupingDigits" {
+    var buf: [256]u8 = undefined;
+    const cs = locale("cs").?;
+    const d = try Decimal.parse("12345.505");
+    try testing.expectEqualStrings("12\u{A0}345,505", try formatted(&buf, d, cs, .{}));
+    try testing.expectEqualStrings("12\u{A0}345,50", try formatted(&buf, d, cs, .{ .min_frac = 2, .max_frac = 2 }));
+    try testing.expectEqualStrings("12\u{A0}345,51", try formatted(&buf, d, cs, .{ .min_frac = 2, .max_frac = 2, .rounding = .half_up }));
+    try testing.expectEqualStrings("12345,51", try formatted(&buf, d, cs, .{ .min_frac = 2, .max_frac = 2, .rounding = .half_up, .group = false }));
+    // max_frac below min_frac is raised to it
+    try testing.expectEqualStrings("7,000", try formatted(&buf, try Decimal.fromInt(7), cs, .{ .min_frac = 3, .max_frac = 1 }));
+    // no negative zero; a negative value keeps its ASCII minus
+    try testing.expectEqualStrings("0", try formatted(&buf, try Decimal.parse("-0.0004"), cs, .{}));
+    try testing.expectEqualStrings("-0,001", try formatted(&buf, try Decimal.parse("-0.0005"), cs, .{ .rounding = .half_up }));
+    // minimumGroupingDigits: 2 leaves four-digit numbers alone (pl, es)
+    const pl = locale("pl").?;
+    try testing.expectEqualStrings("1234", try formatted(&buf, try Decimal.fromInt(1234), pl, .{ .min_grouping = 2 }));
+    try testing.expectEqualStrings("12\u{A0}345", try formatted(&buf, try Decimal.fromInt(12345), pl, .{ .min_grouping = 2 }));
+    try testing.expectEqualStrings("1\u{A0}234", try formatted(&buf, try Decimal.fromInt(1234), pl, .{ .min_grouping = 0 }));
+    // grouping kinds
+    try testing.expectEqualStrings("1,23,45,678", try formatted(&buf, try Decimal.fromInt(12345678), locale("en_IN").?, .{}));
+    try testing.expectEqualStrings("-1,234", try formatted(&buf, try Decimal.fromInt(-1234), locale("en_IN").?, .{}));
+    try testing.expectEqualStrings("123", try formatted(&buf, try Decimal.fromInt(123), locale("en_IN").?, .{}));
+    try testing.expectEqualStrings("1\u{A0}23", try formatted(&buf, try Decimal.fromInt(123), locale("tok").?, .{}));
+    try testing.expectEqualStrings("1234567", try formatted(&buf, try Decimal.fromInt(1234567), locale("en_US_POSIX").?, .{}));
+    // native digits and symbols
+    try testing.expectEqualStrings("١٬٢٣٤٫٥", try formatted(&buf, try Decimal.parse("1234.5"), localeNative("ar_EG").?, .{}));
+}
+
+test "format is total on any Options and every value, and too small a buffer is WriteFailed" {
+    var buf: [2048]u8 = undefined; // 4-byte digits: 27 + 255 of them, separators
+
+    const extremes = [_]Decimal{ .{ .raw = std.math.maxInt(i128) }, .{ .raw = std.math.minInt(i128) }, .{ .raw = 0 }, .{ .raw = -1 }, .{ .raw = 1 } };
+    const zeros = [_]u21{ '0', 0x660, 0x1E950, 0xD800, 0x10FFFF, std.math.maxInt(u21) };
+    for (extremes) |d| for (zeros) |z| for ([_]Grouping{ .western, .indian, .two, .none }) |g| {
+        const opts: Options = .{ .group_sep = "\u{202F}", .decimal_sep = ",", .grouping = g, .zero = z };
+        const f: FormatOptions = .{ .min_frac = 255, .max_frac = 255, .min_grouping = 255 };
+        _ = try formatted(&buf, d, opts, f);
+        _ = try formatted(&buf, d, opts, .{ .min_grouping = 0 });
+        // an unusable zero writes ASCII digits
+        if (z >= 0xD800 and z != 0x1E950) {
+            const t = try formatted(&buf, try Decimal.fromInt(5), opts, .{});
+            try testing.expectEqualStrings("5", t);
+        }
+    };
+    var small: [3]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&small);
+    try testing.expectError(error.WriteFailed, format(&w, try Decimal.fromInt(1234), locale("cs").?, .{}));
 }
 
 test "locale: CLDR table lookup" {
