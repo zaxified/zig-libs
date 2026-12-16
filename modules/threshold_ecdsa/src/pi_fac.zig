@@ -376,3 +376,51 @@ test "cggmp24 Πfac: a proof whose commitment holds the twin x + N̂ of q, b or 
         try testing.expect(!verify(ss, &aux, &data, &sec, tw));
     }
 }
+
+test "cggmp24 Πfac: a twin x + N̂ of q, b or t that still fits the modulus limbs, correctly re-signed, is refused by the group guard alone" {
+    // `DynModint` reads only the low limbs of an operand, so a twin x + N̂ >= 2^(64·L) is truncated
+    // and fails the equations by itself. A prover grinds one of the nonces behind the commitment
+    // until x + N̂ < 2^(64·L) (probability (2^(64L) - N̂)/N̂ per draw, 0.45 for the KAT N̂); then
+    // the twin is used at its true value, the equations hold and only `inMultGroup` refuses it.
+    var v = try tv.Vectors.load(testing.allocator);
+    defer v.deinit();
+    const f = tv.get(v.root(), &.{ "proofs", "fac" });
+    var ssb: [512]u8 = undefined;
+    const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
+    const aux = try tv.aux(f);
+    const data = try Data.init(&tv.int(f, &.{ "public", "n" }));
+    const sec: Security = .{};
+    const sk: Secret = .{ .p = tv.int(f, &.{ "witness", "p" }), .q = tv.int(f, &.{ "witness", "q" }) };
+    var kat: NonceSecret = undefined;
+    inline for (.{ "alpha", "beta", "mu", "nu", "r", "x", "y" }) |name| {
+        @field(kat, name) = tv.int(f, &.{ "private_commitment", name });
+    }
+    const rg = Ranges.of(&aux, &data, &sec);
+    const limb_bits = ((aux.hat_n_int.bitLen() + 63) / 64) * 64;
+    var prng = std.Random.DefaultPrng.init(0xfac7);
+    const p = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(p);
+    const tw = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(tw);
+    // commitment component -> the nonce that only shapes that component (and its response)
+    inline for (.{ .{ "q", "nu", "mn" }, .{ "b", "y", "xy" }, .{ "t", "r", "r" } }) |spec| {
+        var nonces = kat;
+        var tries: usize = 0;
+        while (true) : (tries += 1) {
+            try testing.expect(tries < 2000);
+            @field(nonces, spec[1]) = common.sampleHalfPm(prng.random(), &@field(rg, spec[2]));
+            try proveWithNonces(ss, &aux, &data, &sec, &sk, &nonces, p);
+            if (@field(p.commitment, spec[0]).add(&aux.hat_n_int).bitLen() <= limb_bits) break;
+        }
+        try testing.expect(verify(ss, &aux, &data, &sec, p));
+        tw.* = p.*;
+        @field(tw.commitment, spec[0]) = @field(p.commitment, spec[0]).add(&aux.hat_n_int);
+        const e = challenge(ss, &aux, &data, &sec, &tw.commitment);
+        tw.z1 = nonces.alpha.add(&e.mul(&sk.p));
+        tw.z2 = nonces.beta.add(&e.mul(&sk.q));
+        tw.w1 = nonces.x.add(&e.mul(&nonces.mu));
+        tw.w2 = nonces.y.add(&e.mul(&nonces.nu));
+        tw.v = nonces.r.sub(&e.mul(&nonces.nu.mul(&sk.p)));
+        try testing.expect(!verify(ss, &aux, &data, &sec, tw));
+    }
+}

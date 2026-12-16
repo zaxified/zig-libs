@@ -368,11 +368,32 @@ test "cggmp24 Πmod: a proof whose commitment holds the twin w + N, correctly re
     const data: Data = .{ .n = tv.int(f, &.{ "public", "n" }) };
     const sec: Security = .{};
     const sk: Secret = .{ .p = tv.int(f, &.{ "witness", "p" }), .q = tv.int(f, &.{ "witness", "q" }) };
-    const w = tv.int(f, &.{ "commitment", "w" });
+    // The KAT `w` is as large as N, so its twin w + N is wider than the modulus' limbs and the
+    // verifier's arithmetic would truncate it (`DynModint` reads only the low limbs of an operand).
+    try twinOfWIsRefused(ss, &data, &sec, &sk, &tv.int(f, &.{ "commitment", "w" }));
+    // A small non-residue `w` (the prover may pick any Jacobi -1 unit) has a twin w + N that
+    // still fits the limbs: it is read at its true value, the equations hold, and ONLY the
+    // `inMultGroup` guard on the commitment (the value is not below N) refuses it.
+    var cp0 = try PrimeCtx.init(&sk.p);
+    var cq0 = try PrimeCtx.init(&sk.q);
+    var small: u64 = 2;
+    while (small < 200) : (small += 1) {
+        const we0 = Int.fromU64(small).toElem() catch unreachable;
+        if (cp0.nonResidue(&we0) != cq0.nonResidue(&we0)) break;
+    }
+    try testing.expect(small < 200);
+    const w_small = Int.fromU64(small);
+    const limb_bits = ((data.n.bitLen() + 63) / 64) * 64;
+    try testing.expect(w_small.add(&data.n).bitLen() <= limb_bits);
+    try twinOfWIsRefused(ss, &data, &sec, &sk, &w_small);
+}
+
+fn twinOfWIsRefused(ss: []const u8, data: *const Data, sec: *const Security, sk: *const Secret, wp: *const Int) !void {
+    const w = wp.*;
     const p = try testing.allocator.create(Proof);
     defer testing.allocator.destroy(p);
-    try proveWithCommitment(ss, &data, &sec, &sk, &w, p);
-    try testing.expect(verify(ss, &data, &sec, p));
+    try proveWithCommitment(ss, data, sec, sk, &w, p);
+    try testing.expect(verify(ss, data, sec, p));
 
     // The prover of `proveWithCommitmentUnburned`, with the challenge drawn over w + N.
     const dn = modulusOf(&data.n).?;
@@ -391,7 +412,7 @@ test "cggmp24 Πmod: a proof whose commitment holds the twin w + N, correctly re
     defer testing.allocator.destroy(tw);
     tw.commitment = .{ .w = w.add(&data.n) };
     var ch: Challenge = undefined;
-    ch.init(ss, &data, &sec, &tw.commitment, &dn);
+    ch.init(ss, data, sec, &tw.commitment, &dn);
     for (&tw.points) |*pt| {
         const y = ch.next();
         const ye = y.toElem() catch unreachable;
@@ -409,5 +430,5 @@ test "cggmp24 Πmod: a proof whose commitment holds the twin w + N, correctly re
         pt.a = a;
         pt.b = b;
     }
-    try testing.expect(!verify(ss, &data, &sec, tw));
+    try testing.expect(!verify(ss, data, sec, tw));
 }
