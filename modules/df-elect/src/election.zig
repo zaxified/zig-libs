@@ -370,3 +370,65 @@ test "allowForward: everywhere except back onto the ingress segment" {
     try testing.expect(allowForward(2, 1));
     try testing.expect(!allowForward(1, 1));
 }
+
+// ── found by the 2026-12-16 whole-module mutation run ──────────────────────
+
+test "hrwDigest: CRC-32 of the 4-octet tag (network order) ++ the 10-octet ESI, most significant bit dropped (RFC 8584 section 3.2)" {
+    const esi = [10]u8{ 0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06 };
+    var saw_msb = false;
+    const tags = [_]Tag{ 0x0102_0304, 0xa0b0_c0d0, 0xffff_ffff, 0x0000_0100 };
+    var n: usize = 0;
+    while (n < 600 + tags.len) : (n += 1) {
+        const tag: Tag = if (n < 600) @intCast(n) else tags[n - 600];
+        // The RFC's definition, spelled out octet by octet.
+        const stream = [14]u8{
+            @truncate(tag >> 24), @truncate(tag >> 16), @truncate(tag >> 8), @truncate(tag),
+            esi[0],               esi[1],               esi[2],              esi[3],
+            esi[4],               esi[5],               esi[6],              esi[7],
+            esi[8],               esi[9],
+        };
+        const crc = std.hash.Crc32.hash(&stream);
+        if (crc & 0x8000_0000 != 0) saw_msb = true;
+        try testing.expectEqual(crc & 0x7fff_ffff, hrwDigest(tag, esi));
+        try testing.expect(hrwDigest(tag, esi) < 0x8000_0000);
+    }
+    try testing.expect(saw_msb); // the test really meets a CRC whose top bit is set
+}
+
+test "hrwDf: a tie on the weight goes to the numerically least address even when it is listed first" {
+    const esi = [10]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    // Same low 31 address bits, so the same weight; the list is sorted by address, as `validate` requires.
+    const sorted = [_]Member{ .{ .node = 7, .addr = 0x0000_0005 }, .{ .node = 8, .addr = 0x8000_0005 } };
+    try testing.expectEqual(hrwWeight(1, esi, sorted[0].addr), hrwWeight(1, esi, sorted[1].addr));
+    try testing.expectEqual(@as(?NodeId, 7), hrwDf(&sorted, 1, esi));
+}
+
+test "hrwDf: a member whose weight is 0 is still a candidate (the weight is a plain number, 0 is not 'none')" {
+    const esi = [10]u8{ 9, 8, 7, 6, 5, 4, 3, 2, 1, 0 };
+    const tag: Tag = 77;
+    // Solve Wrand(V, Es, Si) = 0 for Si by hand, mod 2^31:
+    //   (A * (inner ^ D) + C) = 0  =>  inner ^ D = -C * A^-1,  inner = A * Si + C  =>  Si = (inner - C) * A^-1
+    const a: u32 = 1103515245;
+    const c: u32 = 12345;
+    var inv: u32 = a; // Newton iteration for the inverse of an odd number mod 2^32
+    for (0..5) |_| inv *%= 2 -% a *% inv;
+    try testing.expectEqual(@as(u32, 1), a *% inv);
+    const d = hrwDigest(tag, esi);
+    const inner = ((0 -% c) *% inv) ^ d;
+    const addr = ((inner -% c) *% inv) & 0x7fff_ffff;
+    try testing.expectEqual(@as(u32, 0), hrwWeight(tag, esi, addr));
+    const only = [_]Member{.{ .node = 9, .addr = addr }};
+    try testing.expectEqual(@as(?NodeId, 9), hrwDf(&only, tag, esi));
+}
+
+test "operationalPref: a preference equal to the best (or worst) peer's counts as 'at least' ('at most') (RFC 9785 section 4.3)" {
+    const peers = [_]Member{
+        .{ .node = 4, .addr = 0x0a00_0004, .pref = 100, .dp = true },
+        .{ .node = 5, .addr = 0x0a00_0005, .pref = 50, .dp = true },
+    };
+    // Equal to the best peer: the returning member advertises that preference with DP=0, so it ties and the
+    // DP=1 incumbent keeps the role.
+    try testing.expectEqual(Advert{ .pref = 100, .dp = false }, operationalPref(.{ .pref = 100, .dp = true }, &peers));
+    // Equal to the worst peer: likewise the worst's preference with DP=0.
+    try testing.expectEqual(Advert{ .pref = 50, .dp = false }, operationalPref(.{ .pref = 50, .dp = true }, &peers));
+}

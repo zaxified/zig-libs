@@ -409,3 +409,17 @@ test "Nodes.at: only bit0 of flags marks a leaf; reserved bits do not" {
     buf[header_size + off_flags] = 0x03;
     try testing.expect((try nodes.at(0)).leaf);
 }
+
+test "load: the node region must fit to the last octet, trailing padding is fine; verifyBody refuses a short buffer itself" {
+    const nodes = 3;
+    var buf: [header_size + nodes * node_size_bytes + 5]u8 = @splat(0);
+    for (0..nodes) |i| encodeLeaf(&buf, header_size + i * node_size_bytes, 1, 2, @intCast(i));
+    const total = header_size + nodes * node_size_bytes;
+    const h = Header{ .flags = 0, .node_count = nodes, .fanout = 16, .item_count = 3, .root_index = 2 };
+    h.encode(&buf, buf[header_size..total]);
+    _ = try Header.load(buf[0..total]);
+    _ = try Header.load(&buf); // page-rounded: five spare octets
+    try testing.expectError(error.Truncated, Header.load(buf[0 .. total - 1]));
+    try h.verifyBody(buf[0..total]);
+    try testing.expectError(error.Truncated, h.verifyBody(buf[0 .. total - 1]));
+}

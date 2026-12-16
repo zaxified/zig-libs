@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — Whole-module mutation run (430/456, 26 equivalent or
+  unobservable, none open) with 35 new tests; no behaviour change. Doc fix:
+  `firstUnexplainedLoss` says a fault at most `settle` after the frame explains
+  the loss, as the code always did.
 - **2026-11-21** — Behaviour change: `Hello` is 25 octets (was 17: new `pref`,
   `flags`, `ac_down`, `lifetime`), so 17-octet Hellos are refused as Truncated;
   liveness is the sender-advertised lifetime (default `stale_after`, so default

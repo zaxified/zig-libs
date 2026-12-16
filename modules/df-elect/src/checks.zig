@@ -343,8 +343,8 @@ fn explainsLoss(kind: netsim.FaultKind) bool {
 /// The first frame in `originated` that a segment carrying its tag (other
 /// than the one it ingressed from) never received, unless the loss is
 /// explained. Explained means: the frame left within `window` after startup
-/// or after a disruption or drop (`explainsLoss`), or such a fault came less
-/// than `settle` after it left (it was in flight); or no live member of the
+/// or after a disruption or drop (`explainsLoss`), or such a fault came at most
+/// `settle` after it left (it was in flight); or no live member of the
 /// segment was reachable from the frame's origin over the links up at that
 /// moment (`reachable`); or it left less than `settle` before `until`.
 ///
@@ -376,7 +376,7 @@ pub fn firstUnexplainedLoss(
         var explained = false;
         for (trace) |e| {
             if (!explainsLoss(e.kind)) continue;
-            // Before the frame left (recovery), or while it was in flight.
+            // Within `window` before the frame left (recovery), or at most `settle` after it (in flight).
             if (e.time <= o.time and o.time - e.time <= window) explained = true;
             if (e.time > o.time and e.time - o.time <= settle) explained = true;
         }
@@ -761,4 +761,247 @@ test "firstUnexplainedLoss: a frame a reachable member never got is a loss unles
     // Delivered: no loss.
     try dc.recordDelivery(gpa, 610, 1, 7, 1, types.no_ingress);
     try testing.expectEqual(@as(?Loss, null), try S.loss(&dc, &sent, &.{}));
+}
+
+// ── found by the 2026-12-16 whole-module mutation run ──────────────────────
+
+test "DeliveryChecker: the first violation wins, whichever kind it is, and nothing is recorded after it" {
+    const gpa = testing.allocator;
+    // Split-horizon first, then a delivery that would be a (fatal) duplicate.
+    var dc = DeliveryChecker{ .duplicates_fatal = true };
+    defer dc.deinit(gpa);
+    try dc.recordDelivery(gpa, 1, 5, 10, 200, 5);
+    try dc.recordDelivery(gpa, 2, 1, 10, 300, types.no_ingress);
+    try dc.recordDelivery(gpa, 3, 1, 10, 300, types.no_ingress);
+    try testing.expectError(error.SplitHorizonViolation, dc.check());
+    try testing.expectEqual(@as(usize, 0), dc.duplicates.items.len);
+    // A fatal duplicate first, then a split-horizon violation.
+    var d2 = DeliveryChecker{ .duplicates_fatal = true };
+    defer d2.deinit(gpa);
+    try d2.recordDelivery(gpa, 1, 1, 10, 100, types.no_ingress);
+    try d2.recordDelivery(gpa, 2, 1, 10, 100, types.no_ingress);
+    try d2.recordDelivery(gpa, 3, 5, 10, 200, 5);
+    try testing.expectError(error.DuplicateDelivery, d2.check());
+}
+
+test "firstUnexplainedDuplicate: exactly heal, link_up and restart_node explain; the window is closed at both ends" {
+    const dup = [_]Duplicate{.{ .time = 110, .segment = 1, .tag = 10, .frame_id = 1 }};
+    const cut = [_]NodeId{1};
+    const kinds = [_]struct { kind: netsim.FaultKind, explains: bool }{
+        .{ .kind = .{ .heal = .{ .id = 1 } }, .explains = true },
+        .{ .kind = .{ .link_up = .{ .a = 0, .b = 1 } }, .explains = true },
+        .{ .kind = .{ .restart_node = .{ .node = 3 } }, .explains = true },
+        .{ .kind = .{ .link_down = .{ .a = 0, .b = 1 } }, .explains = false },
+        .{ .kind = .{ .partition = .{ .id = 1, .cut = &cut } }, .explains = false },
+        .{ .kind = .{ .crash_node = .{ .node = 3 } }, .explains = false },
+        .{ .kind = .{ .clock_jump = .{ .node = 3, .delta = 5 } }, .explains = false },
+        .{ .kind = .{ .drop_once = .{ .a = 0, .b = 1 } }, .explains = false },
+        .{ .kind = .{ .dup_once = .{ .a = 0, .b = 1 } }, .explains = false },
+        .{ .kind = .{ .delay_once = .{ .a = 0, .b = 1, .extra = 5 } }, .explains = false },
+    };
+    for (kinds) |c| {
+        const trace = [_]netsim.FaultEvent{.{ .time = 100, .kind = c.kind }};
+        try testing.expectEqual(c.explains, firstUnexplainedDuplicate(&dup, &trace, 20) == null);
+    }
+    // The window is [fault, fault + window]: both ends count, one tick outside does not.
+    const heal = struct {
+        fn at(t: Time) [1]netsim.FaultEvent {
+            return .{.{ .time = t, .kind = .{ .heal = .{ .id = 1 } } }};
+        }
+    }.at;
+    try testing.expectEqual(@as(?Duplicate, null), firstUnexplainedDuplicate(&dup, &heal(90), 20)); // 110 - 90 == window
+    try testing.expect(firstUnexplainedDuplicate(&dup, &heal(89), 20) != null);
+    try testing.expectEqual(@as(?Duplicate, null), firstUnexplainedDuplicate(&dup, &heal(110), 20)); // the same instant
+    try testing.expect(firstUnexplainedDuplicate(&dup, &heal(111), 20) != null);
+}
+
+test "worstZeroDfWindow: transitions of an unknown segment, node or tag change nothing" {
+    const tr = [_]DfTransition{
+        .{ .time = 0, .segment = 9, .tag = 7, .node = 10, .is_df = true }, // no such segment
+        .{ .time = 0, .segment = 1, .tag = 7, .node = 5, .is_df = true }, // not a member
+        .{ .time = 0, .segment = 1, .tag = 99, .node = 10, .is_df = true }, // the segment does not carry it
+    };
+    const zw = try worstZeroDfWindow(testing.allocator, &tr, &.{seg_a}, &.{}, &hub, 12, 1000);
+    try testing.expectEqual(@as(Time, 1000), zw.len);
+}
+
+test "worstZeroDfWindow: the holder that gives the role up with nobody else leaves a window to `until`" {
+    const tr = [_]DfTransition{
+        .{ .time = 0, .segment = 1, .tag = 7, .node = 10, .is_df = true },
+        .{ .time = 0, .segment = 1, .tag = 8, .node = 10, .is_df = true },
+        .{ .time = 400, .segment = 1, .tag = 7, .node = 10, .is_df = false },
+    };
+    const zw = try worstZeroDfWindow(testing.allocator, &tr, &.{seg_a}, &.{}, &hub, 12, 1000);
+    try testing.expectEqual(@as(Time, 600), zw.len);
+    try testing.expectEqual(@as(Time, 400), zw.start);
+    try testing.expectEqual(@as(Tag, 7), zw.tag);
+}
+
+test "worstZeroDfWindow: a stretch that starts after `until` is not counted" {
+    const tr = [_]DfTransition{
+        .{ .time = 0, .segment = 1, .tag = 7, .node = 10, .is_df = true },
+        .{ .time = 0, .segment = 1, .tag = 8, .node = 10, .is_df = true },
+        .{ .time = 1200, .segment = 1, .tag = 7, .node = 10, .is_df = false },
+    };
+    try testing.expectEqual(@as(Time, 0), (try worstZeroDfWindow(testing.allocator, &tr, &.{seg_a}, &.{}, &hub, 12, 1000)).len);
+}
+
+test "worstZeroDfWindow: the anchor is the last disruption at or before the end, in time order, whatever the trace order" {
+    // Tag 7 is held by nobody in [0, 150).
+    const tr = [_]DfTransition{
+        .{ .time = 0, .segment = 1, .tag = 8, .node = 10, .is_df = true },
+        .{ .time = 150, .segment = 1, .tag = 7, .node = 10, .is_df = true },
+    };
+    // A disruption exactly at the closing instant is the anchor: nothing is left to measure.
+    const at_end = [_]netsim.FaultEvent{.{ .time = 150, .kind = .{ .link_up = .{ .a = 5, .b = 6 } } }};
+    try testing.expectEqual(@as(Time, 0), (try worstZeroDfWindow(testing.allocator, &tr, &.{seg_a}, &at_end, &hub, 12, 1000)).len);
+    // Listed 500 then 100: the 500 is after the end, the 100 anchors the stretch at 100.
+    const unsorted = [_]netsim.FaultEvent{
+        .{ .time = 500, .kind = .{ .clock_jump = .{ .node = 3, .delta = 5 } } },
+        .{ .time = 100, .kind = .{ .link_up = .{ .a = 5, .b = 6 } } },
+    };
+    const zw = try worstZeroDfWindow(testing.allocator, &tr, &.{seg_a}, &unsorted, &hub, 12, 1000);
+    try testing.expectEqual(@as(Time, 50), zw.len);
+    try testing.expectEqual(@as(Time, 100), zw.start);
+}
+
+test "worstZeroDfWindow: a clock jump is a disruption, but one before the stretch does not pull its start back" {
+    const tr = [_]DfTransition{
+        .{ .time = 0, .segment = 1, .tag = 8, .node = 11, .is_df = true },
+        .{ .time = 450, .segment = 1, .tag = 7, .node = 11, .is_df = true },
+    };
+    const jump = [_]netsim.FaultEvent{.{ .time = 198, .kind = .{ .clock_jump = .{ .node = 10, .delta = 40 } } }};
+    const zw = try worstZeroDfWindow(testing.allocator, &tr, &.{seg_a}, &jump, &hub, 12, 1000);
+    try testing.expectEqual(@as(Time, 252), zw.len);
+    try testing.expectEqual(@as(Time, 198), zw.start);
+
+    // Stretch [500, 700): node 10 gives tag 7 up at 500, node 11 takes it at 700. A jump at 100 is older.
+    const tr2 = [_]DfTransition{
+        .{ .time = 0, .segment = 1, .tag = 7, .node = 10, .is_df = true },
+        .{ .time = 0, .segment = 1, .tag = 8, .node = 11, .is_df = true },
+        .{ .time = 500, .segment = 1, .tag = 7, .node = 10, .is_df = false },
+        .{ .time = 700, .segment = 1, .tag = 7, .node = 11, .is_df = true },
+    };
+    const old = [_]netsim.FaultEvent{.{ .time = 100, .kind = .{ .clock_jump = .{ .node = 10, .delta = 40 } } }};
+    const zw2 = try worstZeroDfWindow(testing.allocator, &tr2, &.{seg_a}, &old, &hub, 12, 1000);
+    try testing.expectEqual(@as(Time, 200), zw2.len);
+    try testing.expectEqual(@as(Time, 500), zw2.start);
+}
+
+test "worstZeroDfWindow: a crash or restart of a node outside the fabric, or a link to one, is ignored" {
+    const tr = [_]DfTransition{
+        .{ .time = 0, .segment = 1, .tag = 7, .node = 10, .is_df = true },
+        .{ .time = 0, .segment = 1, .tag = 8, .node = 10, .is_df = true },
+    };
+    const trace = [_]netsim.FaultEvent{
+        .{ .time = 100, .kind = .{ .crash_node = .{ .node = 12 } } },
+        .{ .time = 200, .kind = .{ .restart_node = .{ .node = 12 } } },
+        .{ .time = 300, .kind = .{ .crash_node = .{ .node = 99 } } },
+    };
+    const links = hub ++ [_]netsim.Link{ .{ .a = 0, .b = 12 }, .{ .a = 12, .b = 0 } };
+    try testing.expectEqual(@as(Time, 0), (try worstZeroDfWindow(testing.allocator, &tr, &.{seg_a}, &trace, &links, 12, 1000)).len);
+}
+
+const seg_one = EdgeSegment{ .id = 3, .esi = @splat(0), .members = members_a[0..1], .tags = &.{7} };
+const seg_far = EdgeSegment{ .id = 2, .esi = @splat(0), .members = &.{.{ .node = 12, .addr = 1 }}, .tags = &.{7} };
+
+fn lossAt(segments: []const EdgeSegment, links: []const netsim.Link, trace: []const netsim.FaultEvent, o: Origination) !?Loss {
+    var dc = DeliveryChecker{};
+    defer dc.deinit(testing.allocator);
+    return firstUnexplainedLoss(testing.allocator, &.{o}, &dc, segments, trace, links, 12, 100, 50, 1000);
+}
+
+fn frameAt(time: Time) Origination {
+    return .{ .time = time, .origin = 0, .frame_id = 1, .tag = 7, .ingress_segment = types.no_ingress };
+}
+
+test "firstUnexplainedLoss: the boundaries of what is owed and what a fault explains are exact" {
+    const crash5 = struct {
+        fn at(t: Time) [1]netsim.FaultEvent {
+            return .{.{ .time = t, .kind = .{ .crash_node = .{ .node = 5 } } }};
+        }
+    }.at;
+    const sg = &.{seg_a};
+    // Owed from `settle` before `until` exactly (950 + 50 == 1000 is still owed), and from the first tick after startup.
+    try testing.expect((try lossAt(sg, &hub, &.{}, frameAt(950))) != null);
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{}, frameAt(951)));
+    try testing.expect((try lossAt(sg, &hub, &.{}, frameAt(101))) != null);
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{}, frameAt(100)));
+    // A fault at the frame's own instant, exactly `window` before, exactly `settle` after: all explain.
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &crash5(600), frameAt(600)));
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &crash5(500), frameAt(600)));
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &crash5(650), frameAt(600)));
+    // One tick further out does not.
+    try testing.expect((try lossAt(sg, &hub, &crash5(499), frameAt(600))) != null);
+    try testing.expect((try lossAt(sg, &hub, &crash5(651), frameAt(600))) != null);
+}
+
+test "firstUnexplainedLoss: ids beyond the node count are never indexed" {
+    const links = hub ++ [_]netsim.Link{.{ .a = 0, .b = 12 }};
+    // A member at node 12 of a 12-node fabric is not reachable; the frame is not owed to it.
+    try testing.expectEqual(@as(?Loss, null), try lossAt(&.{seg_far}, &links, &.{}, frameAt(600)));
+    // A frame from node 12 reaches nobody.
+    var o = frameAt(600);
+    o.origin = 12;
+    try testing.expectEqual(@as(?Loss, null), try lossAt(&.{seg_a}, &links, &.{}, o));
+    // The link into node 12 is skipped, the rest of the fabric still floods.
+    try testing.expect((try lossAt(&.{seg_a}, &links, &.{}, frameAt(600))) != null);
+    // Crash and restart of node 12 are ignored.
+    const odd = [_]netsim.FaultEvent{
+        .{ .time = 100, .kind = .{ .crash_node = .{ .node = 12 } } },
+        .{ .time = 120, .kind = .{ .restart_node = .{ .node = 12 } } },
+    };
+    try testing.expect((try lossAt(&.{seg_a}, &links, &odd, frameAt(600))) != null);
+}
+
+test "firstUnexplainedLoss: a link fault cuts exactly the directed link it names" {
+    const sg = &.{seg_one};
+    const f = frameAt(600);
+    const down = struct {
+        fn of(a: NodeId, b: NodeId, t: Time) netsim.FaultEvent {
+            return .{ .time = t, .kind = .{ .link_down = .{ .a = a, .b = b } } };
+        }
+        fn up(a: NodeId, b: NodeId, t: Time) netsim.FaultEvent {
+            return .{ .time = t, .kind = .{ .link_up = .{ .a = a, .b = b } } };
+        }
+    };
+    // The link 0 -> 10 is the only way to member 10.
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{down.of(0, 10, 100)}, f));
+    // Other links with one matching end leave it alone.
+    try testing.expect((try lossAt(sg, &hub, &.{down.of(5, 10, 100)}, f)) != null);
+    try testing.expect((try lossAt(sg, &hub, &.{down.of(0, 5, 100)}, f)) != null);
+    try testing.expect((try lossAt(sg, &hub, &.{down.of(10, 0, 100)}, f)) != null);
+    // Down then up restores it, only for the same link.
+    try testing.expect((try lossAt(sg, &hub, &.{ down.of(0, 10, 100), down.up(0, 10, 150) }, f)) != null);
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{ down.of(0, 10, 100), down.up(5, 10, 150) }, f));
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{ down.of(0, 10, 100), down.up(0, 5, 150) }, f));
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{ down.of(0, 10, 100), down.up(10, 0, 150) }, f));
+    // Up first, down later: it is down.
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{ down.up(0, 10, 100), down.of(0, 10, 150) }, f));
+    // A fault after the frame left does not cut it (beyond `settle`).
+    try testing.expect((try lossAt(sg, &hub, &.{down.of(0, 10, 700)}, f)) != null);
+}
+
+test "firstUnexplainedLoss: a partition cuts only links with one end inside, until the heal of its own id" {
+    const sg = &.{seg_one};
+    const f = frameAt(600);
+    const cut = [_]NodeId{10};
+    const both = [_]NodeId{ 0, 10 };
+    const part = netsim.FaultEvent{ .time = 100, .kind = .{ .partition = .{ .id = 3, .cut = &cut } } };
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{part}, f));
+    // Both ends inside the cut: the link is whole.
+    const inside = netsim.FaultEvent{ .time = 100, .kind = .{ .partition = .{ .id = 3, .cut = &both } } };
+    try testing.expect((try lossAt(sg, &hub, &.{inside}, f)) != null);
+    // Healed in the same tick it was applied: healed.
+    try testing.expect((try lossAt(sg, &hub, &.{ part, .{ .time = 100, .kind = .{ .heal = .{ .id = 3 } } } }, f)) != null);
+    // A heal of another id, or one that came before the partition, or after the frame: still cut.
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{ part, .{ .time = 200, .kind = .{ .heal = .{ .id = 4 } } } }, f));
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{ .{ .time = 50, .kind = .{ .heal = .{ .id = 3 } } }, part }, f));
+    try testing.expectEqual(@as(?Loss, null), try lossAt(sg, &hub, &.{ part, .{ .time = 700, .kind = .{ .heal = .{ .id = 3 } } } }, f));
+}
+
+test "worstZeroDfWindow: a member beyond the node count is never serving, and no index goes out of range for it" {
+    const tr = [_]DfTransition{.{ .time = 0, .segment = 2, .tag = 7, .node = 12, .is_df = true }};
+    const trace = [_]netsim.FaultEvent{.{ .time = 50, .kind = .{ .link_up = .{ .a = 5, .b = 6 } } }};
+    try testing.expectEqual(@as(Time, 0), (try worstZeroDfWindow(testing.allocator, &tr, &.{seg_far}, &trace, &hub, 12, 1000)).len);
 }

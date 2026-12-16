@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Flatbush 4.6.2 + geoflatbush 2.2.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-10-05 (30/34, 4 eq) · src ?
+**Audit:** review 2026-08-06 · mutation 2026-12-16 (327/359, 29 eq) · src c5e71edd307253ff
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GEOINDEX_FUZZ) · ct n/a — geo index (keyword review, 2026-10-07)
 
@@ -296,6 +296,37 @@ Run: `scripts/modtest geoindex`. Tests live in `src/root.zig` (oracle and contro
 - **Positive controls:** a corrupted leaf value makes the index disagree with the oracle (and the body
   CRC catches it); a hand-crafted self-pointing child is rejected as `error.Corrupt`, not looped.
 - **Round trip:** in-memory answers equal the answers after build, freeze and load.
+- **Whole-module mutation run, 2026-12-16** (replaces the 2026-10-05 card): 359
+  mutants over every condition and operator class of `builder.zig`, `format.zig`
+  and `query.zig`, schemata build, baseline first (under 2 s), 8 s per-mutant
+  timeout (the one timeout, 359, is the heap sift-down whose only exit was
+  removed: a loop that cannot end). First pass 260 killed, 99 survivors; 20 new
+  tests: the eight range bounds of `add`/`addBox`, the extents flag per axis, the
+  header fan-out of an empty index, the exact run lengths of every packed level,
+  the Hilbert leaf order of the four frame corners and a reference
+  implementation of the documented order (frame of the item centres, 16-bit cell,
+  textbook Hilbert distance, tie-breaks by value, lat, lon, max_lat, max_lon)
+  over random points and boxes, a zero-width axis, a large first rectangle and
+  same-cell ties, `gridCoord` cells, the load/verify length edges, `isPoint` on
+  one-axis rectangles, empty result buffers, wrap-around truncation and the budget
+  shared by both halves, the exact `within` budget and its stack overflow, `knn`
+  with a short buffer and with k = 0, `knnScratchLen` by hand, rectangle corners
+  and nearest-point distance, exact ties, best-first node keys under a budget and
+  antipodal haversine. Expected values come from the documented order and
+  metric, the format layout and hand arithmetic. Result: 327 killed, 29
+  equivalent or unobservable, 3 open. Equivalent: capacity hints, clamp edges
+  that map to the same cell, a NaN radius, prune-only changes re-checked at pop,
+  sign or period invariance of the haversine terms, boundary values that give the
+  same distance, order among equal-distance nodes, identical tied items.
+  Unobservable: 200, 222, 246 (a node index sum overflowing `u32` needs a buffer
+  of about 2^32 nodes), 210, 273, 274 (the rounding pad of `within` needs a box
+  lower bound that rounds above a contained point's exact distance: inject a
+  lossy `Ranker.box`). Open: 99 and 100 (a zero-width axis with the guard
+  weakened turns a NaN into a cell; here it came out as 0, the same cell, but
+  `@intFromFloat(NaN)` is undefined), 290 (needs a haversine term that rounds
+  above 1). Functions without a mutant: `Builder.init/deinit/count`,
+  `freezeFromPoints` (a loop over `add`), `readF64`/`writeF64`, `Nodes.init`,
+  `Filter.keep` (one call), `Frozen.load`/`itemCount` (forwarding).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 
