@@ -4128,3 +4128,342 @@ test "exhaustion: a neighbour's claim at the top of the space (a forged copy of 
     try Fabric.onMessage(&fab, &d.sim, 1, 0, other);
     try testing.expect(!fab.holds(1, 3));
 }
+
+// ── mutation debt (2026-12-16): the counters, the lifecycle guards and the boundaries of the run ──
+
+test "stats.last_change: an origination, a pseudonode origination and a pseudonode purge each stamp the tick they happen at" {
+    var fab = try Fabric.init(testing.allocator, lan_topo, 0x1C);
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    try testing.expectEqual(@as(Time, 0), fab.stats.last_change);
+
+    // The tail node loses its only circuit: its re-originated LSP changes its LSDB at t = 777.
+    fab.nodes[4].link_failed[0] = true;
+    try fab.originate(4, 777);
+    try testing.expectEqual(@as(Time, 777), fab.stats.last_change);
+    try testing.expectEqual(@as(?u32, 2), fab.storedSequence(4, 4));
+
+    // The DIS drops member 0 from its view: the pseudonode LSP changes at t = 888 (the DIS itself
+    // does not change, so no router LSP is re-originated).
+    const dis = &fab.nodes[3].lan_circuits[0];
+    try testing.expect(dis.is_dis);
+    try fab.onLanEvent(3, .{ .time = 0, .lan = 0, .slot = 0, .kind = .down }, 888);
+    try testing.expectEqual(@as(Time, 888), fab.stats.last_change);
+    try testing.expectEqual(@as(?u32, 2), fab.pseudonodeSequence(3, 0, 3));
+    var members: [8]NodeId = undefined;
+    try testing.expectEqual(@as(?usize, 3), fab.pseudonodeMembers(3, 0, 3, &members));
+
+    // A resigning DIS purges it at t = 999.
+    try fab.purgePseudonode(3, dis, 999);
+    try testing.expectEqual(@as(Time, 999), fab.stats.last_change);
+    try testing.expect(fab.holdsPseudonodePurge(3, 0, 3));
+    try testing.expectEqual(@as(?u32, 3), fab.pseudonodeSequence(3, 0, 3));
+}
+
+test "a retired node and a dormant node originate nothing" {
+    var fab = try Fabric.init(testing.allocator, lan_topo, 0x2C);
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+
+    // Retired DIS: no pseudonode LSP, however the call is reached.
+    fab.retired[3] = true;
+    try fab.originatePseudonode(3, &fab.nodes[3].lan_circuits[0], 50);
+    try testing.expectEqual(@as(?u32, 1), fab.pseudonodeSequence(3, 0, 3));
+    try testing.expectEqual(@as(Time, 0), fab.stats.last_change);
+
+    // Dormant node: its circuit changed, its LSP did not follow.
+    fab.dormant[4] = true;
+    fab.nodes[4].link_failed[0] = true;
+    try fab.originate(4, 60);
+    try testing.expectEqual(@as(?u32, 1), fab.storedSequence(4, 4));
+    try testing.expectEqual(@as(Time, 0), fab.stats.last_change);
+}
+
+test "shutdown: an isolated node's purge is the last change at the tick of the shutdown" {
+    var fab = try Fabric.init(testing.allocator, .{ .node_count = 1, .edges = &.{} }, 0x3C);
+    defer fab.deinit();
+    try fab.shutdownAt(0, 2_000);
+    _ = try fab.runToConvergence(4_000);
+    try testing.expect(fab.holdsPurge(0, 0));
+    try testing.expectEqual(@as(Time, 2_000), fab.stats.last_change);
+}
+
+test "shutdown: only a DIS purges a pseudonode LSP, and does so once" {
+    // A member that is not the DIS has no pseudonode LSP to purge and must not invent one.
+    {
+        var fab = try Fabric.init(testing.allocator, lan_topo, 0x4C);
+        defer fab.deinit();
+        try fab.shutdownAt(1, 2_000);
+        _ = try fab.runToConvergence(lan_failover_step);
+        var n: NodeId = 0;
+        while (n < 6) : (n += 1) {
+            try testing.expectEqual(@as(?u32, null), fab.pseudonodeSequence(n, 0, 1));
+            try testing.expectEqual(@as(?u32, 1), fab.pseudonodeSequence(n, 0, 3));
+            try testing.expect(!fab.holdsPseudonodePurge(n, 0, 3));
+        }
+    }
+    // The DIS shuts down at 2000: its pseudonode LSP is purged everywhere (sequence 2). Node 1 takes the
+    // DIS at 5000; the retired node resigns nothing a second time.
+    var fab = try Fabric.init(testing.allocator, lan_topo, 0x5C);
+    defer fab.deinit();
+    try fab.shutdownAt(3, 2_000);
+    try fab.setLanPriorityAt(0, 1, 100, 5_000);
+    _ = try fab.runToConvergence(lan_failover_step);
+    var n: NodeId = 0;
+    while (n < 6) : (n += 1) {
+        try testing.expectEqual(@as(?u32, 2), fab.pseudonodeSequence(n, 0, 3));
+        try testing.expect(fab.holdsPseudonodePurge(n, 0, 3));
+    }
+    for ([_]NodeId{ 0, 1, 2, 4, 5 }) |m| try testing.expectEqual(@as(?u32, 1), fab.pseudonodeSequence(m, 0, 1));
+}
+
+test "LAN: a DIS that resigns and wins the election back originates its pseudonode LSP again, above the purge" {
+    var fab = try Fabric.init(testing.allocator, lan_topo, 0x6C);
+    defer fab.deinit();
+    try fab.setLanPriorityAt(0, 1, 100, 5_000);
+    try fab.setLanPriorityAt(0, 1, 0, 8_000);
+    try testing.expectEqual(Outcome.converged, try fab.runToConvergence(lan_failover_step));
+    var n: NodeId = 0;
+    while (n < 4) : (n += 1) try testing.expectEqual(@as(?NodeId, 3), fab.disOf(n, 0));
+    n = 0;
+    while (n < 6) : (n += 1) {
+        try testing.expect(fab.pseudonodeSequence(n, 0, 3).? >= 3);
+        try testing.expect(!fab.holdsPseudonodePurge(n, 0, 3));
+        try testing.expect(fab.holdsPseudonodePurge(n, 0, 1));
+    }
+}
+
+test "cold restart: a DIS re-asserts its pseudonode LSP, a member invents none" {
+    var fab = try Fabric.init(testing.allocator, lan_topo, 0x7C);
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    try fab.coldRestart(3, 50);
+    try testing.expect(fab.pseudonodeSequence(3, 0, 3) != null);
+    try testing.expect(!fab.holdsPseudonodePurge(3, 0, 3));
+    try testing.expect(fab.holds(3, 3));
+    try fab.coldRestart(1, 50);
+    try testing.expectEqual(@as(?u32, null), fab.pseudonodeSequence(1, 0, 1));
+    try testing.expect(fab.holds(1, 1));
+}
+
+test "aging: a refresh covers the node's own pseudonode LSP only while it is the DIS" {
+    var fab = try Fabric.initWithOptions(testing.allocator, lan_topo, 0x8C, .{ .aging = .{} });
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    // 950 ticks on: remaining lifetime 250, below the refresh threshold 300. The DIS refreshes both its router
+    // LSP and its pseudonode LSP, a member only its router LSP.
+    try fab.ageNode(&d.sim, 3, 950);
+    try testing.expectEqual(@as(u64, 2), fab.stats.refreshes);
+    try testing.expectEqual(@as(u32, 2), fab.selfSequence(3));
+    try testing.expectEqual(@as(?u32, 2), fab.pseudonodeSequence(3, 0, 3));
+    try fab.ageNode(&d.sim, 1, 950);
+    try testing.expectEqual(@as(u64, 3), fab.stats.refreshes);
+    try testing.expectEqual(@as(?u32, null), fab.pseudonodeSequence(1, 0, 1));
+}
+
+test "aging: a challenge to a pseudonode LSP the node no longer originates is not answered at the next tick" {
+    var fab = try Fabric.initWithOptions(testing.allocator, lan_topo, 0x9C, .{ .aging = .{} });
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    // Node 1 is a plain member; a peer claims a pseudonode LSP of node 1 at sequence 9.
+    var buf: [128]u8 = undefined;
+    const claim = try foreignCopy(&buf, fab.pseudonodeId(1, 0), 9);
+    try Fabric.onMessage(&fab, &d.sim, 1, 0, claim);
+    try fab.ageNode(&d.sim, 1, 10);
+    try testing.expectEqual(@as(u64, 0), fab.stats.refreshes);
+    try testing.expectEqual(@as(?u32, null), fab.pseudonodeSequence(1, 0, 1));
+}
+
+test "challenges: with refresh off a newer copy of our LSP is not answered, with refresh on it is" {
+    for ([_]bool{ false, true }) |refresh| {
+        var edges: [3]Edge = undefined;
+        var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 0xAC, .{ .aging = .{ .refresh = refresh } });
+        defer fab.deinit();
+        var d: Direct = .{};
+        try d.start(&fab);
+        defer d.deinit();
+        var buf: [128]u8 = undefined;
+        try Fabric.onMessage(&fab, &d.sim, 1, 0, try foreignCopy(&buf, lspIdOf(systemIdForNode(1), 0), 9));
+        try testing.expectEqual(@as(u32, if (refresh) 10 else 1), fab.selfSequence(1));
+    }
+}
+
+test "check: the aging allowance covers only a purge that was observed and then removed" {
+    var edges: [3]Edge = undefined;
+    const topo = lineTopology(&edges);
+    var log: netsim.Log = .{};
+    defer log.deinit(testing.allocator);
+    // Without aging nothing may disappear, purged or not.
+    {
+        var fab = try Fabric.init(testing.allocator, topo, 0xBC);
+        defer fab.deinit();
+        var sim = netsim.Sim.init(testing.allocator, 1, fab.protocol(), &log, 0, 1);
+        defer sim.deinit();
+        fab.seen_seq[0 * 4 + 3] = 4;
+        fab.seen_purge[0 * 4 + 3] = true;
+        try testing.expectError(error.SequenceRegression, Fabric.check(&fab, &sim));
+    }
+    // With aging: removal after a purge is legitimate; a roll-back to a live lower sequence is not.
+    {
+        var fab = try Fabric.initWithOptions(testing.allocator, topo, 0xBD, .{ .aging = .{} });
+        defer fab.deinit();
+        var sim = netsim.Sim.init(testing.allocator, 1, fab.protocol(), &log, 0, 1);
+        defer sim.deinit();
+        fab.seen_seq[0 * 4 + 3] = 4;
+        fab.seen_purge[0 * 4 + 3] = true;
+        try Fabric.check(&fab, &sim);
+        var buf: [128]u8 = undefined;
+        _ = try fab.nodes[0].lsdb.insert(try foreignCopy(&buf, lspIdOf(systemIdForNode(3), 0), 2), null, 0);
+        fab.seen_seq[0 * 4 + 3] = 4;
+        fab.seen_purge[0 * 4 + 3] = true;
+        try testing.expectError(error.SequenceRegression, Fabric.check(&fab, &sim));
+    }
+}
+
+test "check: the pseudonode rules are the same, and the highest sequence seen is remembered" {
+    const topo = lan_topo;
+    var log: netsim.Log = .{};
+    defer log.deinit(testing.allocator);
+    var fab = try Fabric.init(testing.allocator, topo, 0xBE);
+    defer fab.deinit();
+    var sim = netsim.Sim.init(testing.allocator, 1, fab.protocol(), &log, 0, 1);
+    defer sim.deinit();
+    const at = (0 * fab.lans.len + 0) * fab.nodes.len + 3; // node 0, LAN 0, origin 3
+    var buf: [128]u8 = undefined;
+    _ = try fab.nodes[0].lsdb.insert(try foreignCopy(&buf, fab.pseudonodeId(3, 0), 5), null, 0);
+    try Fabric.check(&fab, &sim);
+    try testing.expectEqual(@as(u32, 5), fab.seen_pn_seq[at]);
+    // Without aging a pseudonode LSP seen at 4 and now absent is a regression even when it was a purge.
+    var fab2 = try Fabric.init(testing.allocator, topo, 0xBF);
+    defer fab2.deinit();
+    var sim2 = netsim.Sim.init(testing.allocator, 1, fab2.protocol(), &log, 0, 1);
+    defer sim2.deinit();
+    fab2.seen_pn_seq[at] = 4;
+    fab2.seen_pn_purge[at] = true;
+    try testing.expectError(error.SequenceRegression, Fabric.check(&fab2, &sim2));
+}
+
+test "setPoll: an earlier request replaces a later armed poll, a later one does not replace an earlier" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 0xCC);
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    fab.nodes[1].poll_due = null;
+    try fab.setPoll(&d.sim, 1, 10);
+    try testing.expectEqual(@as(?Time, 10), fab.nodes[1].poll_due);
+    try fab.setPoll(&d.sim, 1, 3);
+    try testing.expectEqual(@as(?Time, 3), fab.nodes[1].poll_due);
+    try fab.setPoll(&d.sim, 1, 10);
+    try testing.expectEqual(@as(?Time, 3), fab.nodes[1].poll_due);
+}
+
+test "the hello timer re-arms for a tick due exactly at the horizon" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 0xDC, .{ .adjacency = .{ .hello_interval = 10 } });
+    defer fab.deinit();
+    _ = try fab.runToConvergence(100);
+    var at_100: usize = 0;
+    for (fab.last_log.entries.items) |e| {
+        if (e.tag == .timer and e.b == timer_hello and e.time == 100) at_100 += 1;
+    }
+    try testing.expectEqual(@as(usize, 4), at_100);
+}
+
+test "exhaustionWait: MaxAge + ZeroAgeLifetime + one aging tick" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 0xEC, .{ .aging = .{ .lifetime = 100, .zero_age_lifetime = 7, .tick_interval = 3, .refresh_threshold = 50 } });
+    defer fab.deinit();
+    try testing.expectEqual(@as(Time, 110), fab.exhaustionWait());
+    var fab2 = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 0xED, .{ .aging = .{} });
+    defer fab2.deinit();
+    try testing.expectEqual(@as(Time, 1_270), fab2.exhaustionWait());
+}
+
+test "a dormant node sends nothing when polled, a live one does" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 0xFC);
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    fab.horizon = 1_000;
+    fab.dormant[1] = true;
+    fab.resume_due[1] = 2_000;
+    try fab.pollAndSend(&d.sim, 1, 10);
+    try testing.expectEqual(@as(u64, 0), fab.stats.lsp_tx);
+    fab.dormant[1] = false;
+    try fab.pollAndSend(&d.sim, 1, 10);
+    try testing.expect(fab.stats.lsp_tx > 0);
+}
+
+test "a truncated poll re-arms for a tick that falls exactly on the horizon" {
+    var edges: [20]Edge = undefined;
+    for (&edges, 0..) |*e, i| e.* = .{ .a = 0, .b = @intCast(i + 1) };
+    var fab = try Fabric.init(testing.allocator, .{ .node_count = 21, .edges = &edges }, 7);
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    var buf: [128]u8 = undefined;
+    for ([_]NodeId{ 1, 2, 3 }) |o| _ = try fab.nodes[0].lsdb.insert(try foreignCopy(&buf, lspIdOf(systemIdForNode(o), 0), 1), null, 0);
+    fab.horizon = 1;
+    fab.nodes[0].poll_due = null;
+    try fab.pollAndSend(&d.sim, 0, 0);
+    try testing.expectEqual(@as(?Time, 1), fab.nodes[0].poll_due);
+}
+
+test "a PSNP is dropped like a CSNP when the SNP positive control is on, and acted on otherwise" {
+    for ([_]bool{ true, false }) |ignore| {
+        var edges: [3]Edge = undefined;
+        var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 0x1D);
+        defer fab.deinit();
+        var d: Direct = .{};
+        try d.start(&fab);
+        defer d.deinit();
+        fab.ignore_snp = ignore;
+        const own = lspIdOf(systemIdForNode(1), 0);
+        // Node 1 has flooded its LSP to node 0 (circuit 0) and has nothing left to send there.
+        fab.nodes[1].lsdb.clearSrm(own, 0);
+        try testing.expect(!fab.nodes[1].lsdb.srmIsSet(own, 0));
+        // Node 0 asks for it (sequence 0 = "send me yours"): the request sets SRM again, unless ignored.
+        const entries = [_]isis.tlvs.LspEntry{.{ .remaining_lifetime = 0, .lsp_id = own, .sequence_number = 0, .checksum = 0 }};
+        var scratch: [512]u8 = undefined;
+        try Fabric.onMessage(&fab, &d.sim, 1, 0, try isis_flood.snp.buildPsnp(&scratch, neighbourId7(systemIdForNode(0)), false, &entries));
+        try testing.expectEqual(!ignore, fab.nodes[1].lsdb.srmIsSet(own, 0));
+    }
+}
+
+test "exhaustion: a node that restarts into a second exhaustion is woken again, every time" {
+    var early = try exhaustionRun(.{ .aging = .{}, .retransmit_interval = 40, .csnp_interval = 20 }, 5_000, 100);
+    defer early.deinit();
+    try testing.expect(early.stats.sequence_exhaustions >= 3);
+}
+
+test "aging: a challenge to the pseudonode LSP of a node that resigned the DIS is not answered by re-originating it" {
+    var fab = try Fabric.initWithOptions(testing.allocator, lan_topo, 0xA2, .{ .aging = .{} });
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    // Node 3 resigns at t = 10 (node 1 takes the DIS): its pseudonode LSP is a purge now.
+    try fab.onLanEvent(3, .{ .time = 0, .lan = 0, .slot = 1, .kind = .{ .priority = 100 } }, 10);
+    try testing.expect(fab.holdsPseudonodePurge(3, 0, 3));
+    // A peer still holds a newer copy and floods it back: the challenge is recorded, not answered.
+    var buf: [128]u8 = undefined;
+    try Fabric.onMessage(&fab, &d.sim, 3, 0, try foreignCopy(&buf, fab.pseudonodeId(3, 0), 9));
+    try fab.ageNode(&d.sim, 3, 20);
+    try testing.expectEqual(@as(u64, 0), fab.stats.refreshes);
+    try testing.expect(fab.holdsPseudonodePurge(3, 0, 3));
+}

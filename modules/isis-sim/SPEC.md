@@ -6,7 +6,7 @@
 
 **Scope:** mvp — no direct reference; FRR topotests / containerlab for the use case (surveyed 2026-09-30; poc -> mvp 2026-09-30 after lossy medium, aging and LAN circuits)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-15 (107/146, 6 eq) · src 89a632b067dfa3cb
+**Audit:** review 2026-09-03 · mutation 2026-12-16 (131/146, 15 eq) · src 69c88799249bd652
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — IS-IS simulation (keyword review, 2026-10-07)
 
@@ -580,6 +580,19 @@ not `ok`).
   at the horizons, the `check` aging allowance). Not mutated: `fabric.zig` lines 1-1098 and 1727-end, `spec.zig`,
   `onStart`, `init*`, `reset`, `wipeState`, the query and quiescence functions, `runToConvergence`. The 33 open
   ones are not counted as killed in the card.
+- **Audit 2026-12-16 (the 33 open ones closed):** 24 killed by new tests at the end of `fabric.zig` (the
+  `last_change` stamps of an origination, a pseudonode origination and purge and a shutdown; the retired and
+  dormant guards; a DIS shutdown and a non-DIS shutdown; a DIS that resigns and wins back; the cold restart of a
+  DIS; the pseudonode refresh and its challenge guard; the `check` aging allowance and the pseudonode slot; the
+  earlier-poll rule of `setPoll`; the hello timer, the truncated poll and the aging tick due exactly on the horizon;
+  `exhaustionWait`; a dormant node's poll; the PSNP arm of the SNP positive control; refresh off versus a
+  challenge; a second exhaustion being woken again). 9 argued equivalent: adjacency-up and -down hellos arm no poll
+  (the next hello timer polls, latency only), the DIS-side clause of the CSNP filter (the DIS's own `dis_slot`
+  already fails the sender test), a non-live circuit's shutdown purge (nothing held to purge), `pn_live` of a
+  retired node (only read on paths that end in a retired guard or an idempotent purge), the `last_change` stamp of a
+  resume (`onStart` stamps it), the local node as its own election candidate (`outranks` is strict), the forced
+  write of a pseudonode LSP (every caller writes changed, challenged or due content) and `next_wakeup == now`
+  (reported only with `truncated`). Still not mutated: the rest of `fabric.zig` and `spec.zig`.
 
 Provenance: composes sibling modules over `netsim`; clean-room from ISO/IEC 10589, no third-party source
 ported (the README's `Provenance:` line).

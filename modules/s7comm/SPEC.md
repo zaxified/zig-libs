@@ -6,7 +6,7 @@
 
 **Scope:** mvp — Snap7 1.4.2; no cyclic services (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-17 · mutation 2026-12-15 (1479/1584, 48 eq) · src 711cd220b0a3bac6
+**Audit:** review 2026-09-17 · mutation 2026-12-16 (1520/1584, 59 eq) · src 9cebc9be10808e15
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, S7COMM_FUZZ) · ct n/a — PLC protocol, no auth in scope (keyword review, 2026-10-07)
 
@@ -322,6 +322,16 @@ downloads in `Config.download_buffer`.
   `TimedReader` error and timeout flags, and three S7CommPlus cursor bounds. No survivor bypasses the
   block-download opt-in or the security services. Multi-line conditions and functions without a
   mutable site were not mutated.
+- **Mutation 2026-12-16 (the 57 open ones):** 52 closed, 41 of them killed. A scripted peer (`Fake` in `s7plus_client.zig`)
+  answers the S7CommPlus client with hostile and boundary replies (wrong opcode, function and sequence number
+  for connect, read and write; no return code; an object-not-found code; exact-fit output and request buffers;
+  the integrity stamp of a V3 session; receive-buffer compaction, exact fit, an oversize announcement and a
+  length below the TPKT minimum), and the responder is driven with short, exact and over-long arguments and
+  values; the VLQ cursor, the blob bound and the depth check ahead of the octet read are pinned. The old blob
+  test had cemented a wrong expectation (its oversize length aliased a buffer overwritten one line later).
+  5 closed as equivalent (the always-true `rx_pos >= 0` compaction; four in the test-only `Paired` helper),
+  6 as unobservable here (the 65 535-record SZL ceiling needs a scripted multi-fragment peer; the
+  `TimedReader` flags need an `Io` that times out or is cancelled). 5 stay open: see Backlog.
 
 ### What is third-party-validated
 
@@ -637,7 +647,13 @@ robustness and containment, not confidentiality or integrity against an active a
 
 ## Backlog / deferred
 
-None open.
+- **IEC timer / counter and HS counter element widths** (`items.zig` `TransportSize.elementBytes`: 4, 4 and 2
+  octets). No source cited by this module states them, so a test could only repeat the number. Needs a
+  trace or a document that gives the on-wire element size of transport sizes 0x1E, 0x1F and 0x20.
+- **SZL 0x0424 record header octets** (`server.zig`, the first three octets of the synthesised record,
+  `0x51 0x44 0xFF`). The status octet is anchored (a third-party decoder reads it); the three octets before
+  it are not specified by a source this module cites. Needs the record layout from Siemens' SZL
+  documentation or a captured answer.
 
 ## Anchoring
 
