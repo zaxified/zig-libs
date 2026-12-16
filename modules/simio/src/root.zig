@@ -70,6 +70,7 @@ test {
     _ = @import("tests.zig");
     _ = @import("net_tests.zig");
     _ = @import("net_edge_tests.zig");
+    _ = @import("sched_edge_tests.zig");
     _ = @import("search.zig");
     _ = @import("fault_tests.zig");
     _ = @import("fs_tests.zig");
