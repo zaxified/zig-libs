@@ -965,6 +965,22 @@ test "format is total on any Options and every value, and too small a buffer is 
     try testing.expectError(error.WriteFailed, format(&w, try Decimal.fromInt(1234), locale("cs").?, .{}));
 }
 
+test "format: a digit is written natively up to and including U+10FFFF and U+D7FF, and ASCII where the numbering system leaves the code points" {
+    var buf: [64]u8 = undefined;
+    var o = locale("en").?;
+    // 0x10FFF6 + 9 = U+10FFFF, the last code point: UTF-8 F4 8F BF BF.
+    o.zero = 0x10FFF6;
+    try testing.expectEqualStrings("\u{10FFFF}", try formatted(&buf, try Decimal.fromInt(9), o, .{}));
+    // 0x10FFF7 + 9 = 0x110000: not a code point, so that digit is written as ASCII; the digit below it is still native.
+    o.zero = 0x10FFF7;
+    try testing.expectEqualStrings("9", try formatted(&buf, try Decimal.fromInt(9), o, .{}));
+    try testing.expectEqualStrings("\u{10FFF7}", try formatted(&buf, try Decimal.fromInt(0), o, .{}));
+    // 0xD7FF is the last code point before the surrogates; +1 is U+D800.
+    o.zero = 0xD7FF;
+    try testing.expectEqualStrings("\u{D7FF}", try formatted(&buf, try Decimal.fromInt(0), o, .{}));
+    try testing.expectEqualStrings("1", try formatted(&buf, try Decimal.fromInt(1), o, .{}));
+}
+
 test "locale: CLDR table lookup" {
     // The 25 original rows keep their Options.
     const de = locale("de").?;
