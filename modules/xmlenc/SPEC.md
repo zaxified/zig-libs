@@ -171,8 +171,11 @@ MGF1/lHash/separator-scan decode and reports a padding failure as `{.ok = false,
 public index `k - want - 1`, and PS nonzero and >= 8 octets; the message is read from the public offset `k - want`, so
 there is no separator scan, no secret index and no `blackBox` barrier left here. `rsaPkcs1v15Unwrap` is the wrapper: it
 derives the decoy CEK from the returned raw RSADP block (`.raw`, as `rsaOaepUnwrap` does), clears the rest of the caller's
-64-byte buffer, and reports `ok`. The one branch on secret-derived data is `if (!r.ok)`, the outcome itself; both outcomes
-collapse to the same `error.DecryptionError` at every caller, and `saml` collapses them again into
+64-byte buffer, and reports `ok`. Both RSA arms choose between the message and the decoy in `pickRsaCek`: the decoy is
+always derived and the bytes are picked by a mask behind an empty-asm barrier, so `ok` steers no branch before the
+content pass (until 2026-12-16 an `if (!r.ok)` there ran one SHA-256 on the reject side only). The one branch on
+`ok` is `decryptData`'s final `if (!un.ok)`, after the content pass, choosing between two results that are both
+`error.DecryptionError` unless the unwrap succeeded and the content authenticated; `saml` collapses them again into
 `AssertionDecryptionFailed`.
 
 **What is verified, and what is not.**
@@ -184,12 +187,13 @@ collapse to the same `error.DecryptionError` at every caller, and `saml` collaps
   (`decryptPkcs1v15NoFail`).
 - *Measured by ctgrind* (`src/ctgrind_harness.zig`, ReleaseFast, key / KEK tainted, `decryptData` driven end to end; rows
   in `scripts/checks/ctgrind-expected.tsv`, x86-64, Zig 0.17.1):
-  - `oaep`: rsa `privateOpCrtPtr`'s F3 fault-check verdict, xmlenc `rsaOaepUnwrap`'s `if (!r.ok)` (the one accept/reject
-    branch, choosing the decoy CEK; the same class as `rsaPkcs1v15Unwrap`'s `if (!r.ok)`), the aesgcm tag verdict.
-    The OAEP unpadding itself has no context (rsa's own `oaepnf` row).
+  - `oaep`: rsa `privateOpCrtPtr`'s F3 fault-check verdict, `decryptData`'s final `if (!un.ok)` (after the content pass;
+    since 2026-12-16 it replaces `rsaOaepUnwrap`'s `if (!r.ok)`, which chose the decoy CEK before it), the aesgcm tag
+    verdict. The OAEP unpadding itself has no context (rsa's own `oaepnf` row); `pickRsaCek` has none.
   - `cbc`: those two rsa/xmlenc contexts, the `aescbc.unpadXmlEnc` verdict, and xmlenc's `aesCbcDecrypt`
     `alloc(plain_len)` / `memcpy(plain_len)` — the plaintext LENGTH, which the API returns to the caller by contract.
-  - `rsa15`: rsa's F3 verdict, `rsaPkcs1v15Unwrap`'s `if (!r.ok)`, the aesgcm tag verdict.
+  - `rsa15`: rsa's F3 verdict, `decryptData`'s final `if (!un.ok)` (replaces `rsaPkcs1v15Unwrap`'s `if (!r.ok)`), the
+    aesgcm tag verdict.
   - `kw`: the aeskw integrity-check verdict and the aesgcm tag verdict (accept and reject).
   - The portable lane (`scripts/test.sh ctgrind-portable`, `cpu=x86_64` variant rows) adds std soft AES's `undefined` batch
     padding (A2) and the memcpy size classes of the documented plaintext-length copy (portable in-file cbc 16, kw 4 since

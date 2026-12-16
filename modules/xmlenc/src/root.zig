@@ -957,14 +957,34 @@ fn rsaOaepUnwrap(
         // operation runs).
         error.DecryptionError => return error.DecryptionError,
     };
-    if (!r.ok) {
-        // See `rsaPkcs1v15Unwrap`'s identical comment: `r.raw` is c^d mod n,
-        // which the peer cannot compute, so a decoy derived from it cannot be
-        // predicted or crafted around.
-        return .{ .cek = decoyCek(r.raw, want, out), .ok = false };
-    }
-    @memcpy(out[0..r.msg.len], r.msg);
-    return .{ .cek = out[0..r.msg.len], .ok = true };
+    // `r.raw` is c^d mod n, which the peer cannot compute, so a decoy derived
+    // from it cannot be predicted or crafted around. Picked without a branch.
+    return .{ .cek = pickRsaCek(r.ok, r.msg, r.raw, want, out), .ok = r.ok };
+}
+
+/// The RSA arms' choice between the unpadded CEK and the decoy keyed on the
+/// raw RSADP block: the decoy is always derived and the bytes are picked by a
+/// mask, so `ok` (the padding verdict, secret) steers no branch before the
+/// content pass. An `if (!r.ok)` here cost one SHA-256 on the reject side
+/// only, the kind of difference the Marvin attack reads (ctgrind `oaep` /
+/// `rsa15` rows, 2026-12-16). `msg` may alias `out` (PKCS#1 v1.5 unpads into it).
+fn pickRsaCek(ok: bool, msg: []const u8, raw: []const u8, want: usize, out: *[64]u8) []const u8 {
+    var decoy: [64]u8 = undefined;
+    defer std.crypto.secureZero(u8, &decoy);
+    _ = decoyCek(raw, want, &decoy);
+    // The empty asm hides that `keep` is 0 or 0xFF; without it LLVM may turn
+    // the select back into a branch on `ok` (as it did in jwe's `pickCek`).
+    const keep: u8 = blackBox(0 -% @as(u8, @intFromBool(ok)));
+    for (out[0..want], msg[0..want], decoy[0..want]) |*o, m, d| o.* = (m & keep) | (d & ~keep);
+    return out[0..want];
+}
+
+inline fn blackBox(x: u8) u8 {
+    if (@inComptime()) return x;
+    return asm volatile (""
+        : [ret] "=r" (-> u8),
+        : [x] "0" (x),
+    );
 }
 
 /// RSAES-PKCS#1 v1.5 decryption (RFC 8017 §7.2.2). Gated behind
@@ -985,13 +1005,10 @@ fn rsaPkcs1v15Unwrap(sk: *const rsa.SecretKey, wrapped: []const u8, out: *[64]u8
     const r = rsa.decryptPkcs1v15NoFail(sk, .none, wrapped, want, out, &raw_buf) catch return error.DecryptionError;
     // The caller's buffer is published in full: nothing past the CEK survives from before the call.
     @memset(out[want..], 0);
-    if (!r.ok) {
-        // `r.raw` is c^d mod n — the peer cannot compute it, which is what stops
-        // them crafting content that verifies under a decoy they predicted.
-        // See `Unwrapped`.
-        return .{ .cek = decoyCek(r.raw, want, out), .ok = false };
-    }
-    return .{ .cek = r.msg, .ok = true };
+    // `r.raw` is c^d mod n — the peer cannot compute it, which is what stops
+    // them crafting content that verifies under a decoy they predicted.
+    // See `Unwrapped` and `pickRsaCek`.
+    return .{ .cek = pickRsaCek(r.ok, r.msg, r.raw, want, out), .ok = r.ok };
 }
 
 fn aesKwUnwrap(kek: []const u8, wrapped: []const u8, out: *[64]u8, want: usize) Error!Unwrapped {
