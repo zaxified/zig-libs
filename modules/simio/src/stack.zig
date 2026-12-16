@@ -66,3 +66,19 @@ test "the guard page is below the usable range and the range is page aligned" {
     usable[s.top() - s.bottom() - 1] = 0x55;
     try std.testing.expectEqual(@as(u8, 0xaa), usable[0]);
 }
+
+test "a stack of an odd size is rounded up to whole pages, and unmapping gives the pages back" {
+    const page = std.heap.pageSize();
+    const s = try map(100);
+    try std.testing.expectEqual(@as(usize, 0), s.top() % page);
+    try std.testing.expect(s.top() - s.bottom() >= 100);
+    try std.testing.expectEqual(@as(usize, 2 * page), s.mapping.len); // 100 bytes -> one page, plus the guard
+    const t = try map(page + 1);
+    try std.testing.expectEqual(@as(usize, 3 * page), t.mapping.len);
+    unmap(t);
+    // After unmap the range is no longer mapped: mincore on it fails with ENOMEM.
+    var vec: [2]u8 = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mincore(s.mapping.ptr, s.mapping.len, &vec)));
+    unmap(s);
+    try std.testing.expectEqual(linux.E.NOMEM, linux.errno(linux.mincore(s.mapping.ptr, s.mapping.len, &vec)));
+}
