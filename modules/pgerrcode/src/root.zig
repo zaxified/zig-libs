@@ -106,6 +106,10 @@ pub fn inClass(sqlstate: []const u8, generic: []const u8) bool {
 
 const testing = std.testing;
 
+test {
+    _ = @import("fuzz_test.zig");
+}
+
 test "names of codes, aliases behind their PL/pgSQL name" {
     try testing.expectEqualStrings("unique_violation", name("23505").?);
     try testing.expectEqualStrings("foreign_key_violation", name(code.foreign_key_violation).?);
