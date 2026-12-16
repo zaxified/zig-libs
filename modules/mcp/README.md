@@ -96,7 +96,10 @@ Session path:
 - **Sampling / elicitation (server→client requests):**
   `sendSamplingRequest` (`sampling/createMessage`) and
   `sendElicitationRequest` (`elicitation/create`), plus `cancelRequest`
-  (`notifications/cancelled`). See "Server→client requests" below.
+  (`notifications/cancelled`). With the client's `sampling.tools`, a sampling
+  request may carry `tools`/`tool_choice` and tool-use / tool-result blocks
+  (`SamplingRequest.block_messages`, `SamplingBlocksResult.parse`,
+  `ToolUseBlock.argsAs`). See "Server→client requests" below.
 
 Malformed input **never panics** — it yields the proper JSON-RPC error
 (`-32700` parse, `-32600` invalid request, `-32601` method not found,
@@ -255,8 +258,15 @@ apply the same test yourself). It is a name heuristic, not a proof; it catches
 the accident, and the structural answer for a real credential is
 `.url` mode, where the value never transits the client at all.
 
-Not implemented: sampling-with-tools (`tools`/`toolChoice`), `includeContext`,
-`metadata`. `notifications/elicitation/complete`: `Server.sendElicitationComplete`.
+Sampling with tools (2025-11-25) is implemented: `SamplingRequest.tools` /
+`tool_choice` / `block_messages` build the request (refused with
+`error.SamplingToolsNotSupported` unless the client declared `sampling.tools`,
+and for unbalanced tool_use/tool_result messages), `SamplingBlocksResult.parse`
+reads a single block or an array incl. `tool_use` (`stopReason: "toolUse"`),
+`ToolUseBlock.argsAs(arena, T)` decodes the input, and `asMessage()` plus a
+user message of `ToolResultBlock`s builds the follow-up.
+
+Not implemented: `includeContext`, `metadata`. `notifications/elicitation/complete`: `Server.sendElicitationComplete`.
 
 ### Parity with the official SDKs' server side
 
