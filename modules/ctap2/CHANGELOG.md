@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **FIX:** `makeCredentialParams` / `getAssertionParams` (and the other requests that
+  carry a `pinUvAuthParam`) refuse a param whose length is not its protocol's — 16 bytes for PIN/UV Auth
+  Protocol One, 32 for Two (CTAP 2.1). Either length was accepted for either protocol, so a caller mix-up
+  went out as a request every authenticator refuses. Found by the 2026-12-15 mutation run.
+
 - **2026-12-05** — **NO CONSUMER-VISIBLE CHANGE:** the test-vector file `fido2_vectors.zig` now takes its `hex` decoder from `testkit.hex.literal` instead of a private copy; the file is test-only and the decoded bytes are identical.
 - **2026-11-27** — **API (error set grows):** follows cbor's `error.InvalidSimpleValue` (a hand-built `.simple` in 20..31 has no well-formed encoding): `encodeRequest` and `attestationObject` return `cbor.EncodeError`, and `CallError` includes it (a caller-built `params` value is encoded by `call`). No behaviour change for well-formed values.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `clientpin.SharedSecret` `authenticate` / `encrypt` / `decryptToken`, both PIN/UV protocols — the module's first probe (`src/stackprobe_test.zig`). Clean. Test only.

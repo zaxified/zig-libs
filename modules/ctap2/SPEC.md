@@ -6,7 +6,7 @@
 
 **Scope:** core — python-fido2 2.2.1 `ClientPin` (surveyed 2026-09-30): every clientPIN subcommand of CTAP 2.1 over both protocols, getInfo, CTAPHID framing; the rest of CTAP2 (makeCredential, getAssertion, credential management) is out of this module
 
-**Audit:** review 2026-10-03 · mutation 2026-12-16 (449/470, 21 eq) · src 983369ea8e0b3fd0
+**Audit:** review 2026-10-03 · mutation 2026-12-16 (451/472, 21 eq) · src cbf0432ae2c814c5
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, CTAP2_FUZZ) · ct 2026-10-10 (ctgrind: PIN + shared secret through PIN rules, padding, hashing, encrypt/MAC; token decrypt + MAC; `pin` 0 / `token` 0 after replacing std's UTF-8 code-point count (was 1))
 **Performance:** not measured
@@ -203,6 +203,10 @@ are absent), no NFC/BLE framing, and no device transport at all (by design).
   - **Functions without a mutant:** the comptime status table rows (covered by the spec-table test instead), the enum
     constant tables and `Permissions.toInt` / `Command` / `SubCommand` numbers (covered by the oracle bytes), `ParseError`
     declarations, the `normalizePin` out-of-memory arm.
+- **Delta 2026-12-16 (2 mutants, 2 killed, run by main):** the whole run noted that `checkAuth` took a 16- or
+  32-byte `pinUvAuthParam` for either protocol. CTAP 2.1 fixes the length per protocol (One: the first 16 bytes
+  of the HMAC, Two: all 32), so it now checks the protocol's length (FIX). The pre-fix rule and swapped lengths,
+  as mutants, both fail the extended `getAssertionParams` refusal test.
 
 ## Non-goals
 

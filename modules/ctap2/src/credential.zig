@@ -126,9 +126,19 @@ fn optionsMap(arena: Allocator, o: Options) Allocator.Error!?Value {
     return .{ .map = entries.items };
 }
 
+/// A pinUvAuthParam comes with its protocol, and its length is the protocol's:
+/// CTAP 2.1 PIN/UV Auth Protocol One `authenticate` keeps the first 16 bytes of
+/// the HMAC-SHA-256, Protocol Two all 32. (Accepting either length for either
+/// protocol sent a request every authenticator refuses; found 2026-12-16.)
 fn checkAuth(param: ?[]const u8, protocol: ?ctap2pin.Protocol) error{InvalidRequest}!void {
     if ((param == null) != (protocol == null)) return error.InvalidRequest;
-    if (param) |p| if (p.len != 16 and p.len != 32) return error.InvalidRequest;
+    if (param) |p| {
+        const want: usize = switch (protocol.?) {
+            .one => 16,
+            .two => 32,
+        };
+        if (p.len != want) return error.InvalidRequest;
+    }
 }
 
 /// The CBOR map of an `authenticatorMakeCredential` request (`encodeRequest(0x01, this)` is the message).
@@ -559,6 +569,10 @@ test "credential commands: refusals, typed statuses and malformed responses" {
     bad.pin_uv_auth_param = &(@as([20]u8, @splat(0))); // neither 16 nor 32
     bad.pin_uv_auth_protocol = .one;
     try testing.expectError(error.InvalidRequest, makeCredentialParams(a, bad));
+    bad = base;
+    bad.pin_uv_auth_param = &(@as([32]u8, @splat(0))); // Protocol One's param is 16 bytes
+    bad.pin_uv_auth_protocol = .one;
+    try testing.expectError(error.InvalidRequest, makeCredentialParams(a, bad));
     const long_id = @as([65]u8, @splat(1));
     bad = base;
     bad.user.id = &long_id;
@@ -795,6 +809,19 @@ test "getAssertionParams: a pinUvAuthParam needs its protocol, the protocol its 
     req.pin_uv_auth_param = &(@as([20]u8, @splat(0)));
     req.pin_uv_auth_protocol = .one;
     try testing.expectError(error.InvalidRequest, getAssertionParams(a, req)); // neither 16 nor 32
+    // The length belongs to the protocol (CTAP 2.1: One truncates to 16, Two keeps 32).
+    req = base;
+    req.pin_uv_auth_param = &(@as([32]u8, @splat(0)));
+    req.pin_uv_auth_protocol = .one;
+    try testing.expectError(error.InvalidRequest, getAssertionParams(a, req));
+    req.pin_uv_auth_param = &(@as([16]u8, @splat(0)));
+    req.pin_uv_auth_protocol = .two;
+    try testing.expectError(error.InvalidRequest, getAssertionParams(a, req));
+    req.pin_uv_auth_protocol = .one;
+    _ = try getAssertionParams(a, req);
+    req.pin_uv_auth_param = &(@as([32]u8, @splat(0)));
+    req.pin_uv_auth_protocol = .two;
+    _ = try getAssertionParams(a, req);
 }
 
 test "response fields: fmt must be text, an assertion's authData at least 37 bytes, a descriptor needs type and id" {
