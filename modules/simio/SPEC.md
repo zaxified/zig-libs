@@ -263,6 +263,18 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
   closed socket (RST here, ACK on Linux), data after `shutdown(.recv)`, the accept backlog bound
   (`>=` vs Linux `>`), duplicate-copy spacing, and a targeted ICMPv6 type-byte flip. Unobservable: OOM
   at two allocation sites, a same-instant race, a yield point and a thread-count/tick introspection.
+- **simio triage 2026-12-16, sched group:** 90 survivors of the whole-module run (sched.zig) → 75 killed /
+  12 eq / 3 unobservable / 0 open. Tests added: about 45 in `src/sched_edge_tests.zig` (`sched:` — host
+  setup and per-host random streams, crash/restart bookkeeping and fingerprint, `runFor` limits and the
+  invariant hook batches, fifo and same-instant timer/fault/packet order, stack pooling, stale timers
+  after a crash (with an allocator that reuses the dead fiber's address), `disk_error`/link/`dup_once`
+  faults, cancelation delivered once at every entry point, group cancelation and cancel-at-birth,
+  `futexWake` limits, yield points over seeds, an allocator-failure case for a futex timer, saturating
+  sleeps) and 2 in `src/sched.zig` for states `std.Io` cannot reach (a second cancel request; a group's
+  awaiter unregistered when it is woken). Equivalent: guards made redundant by another guard (stale-timer
+  state test next to the generation bump, `cancel_requested` early return), unread resets (`wait`,
+  `cancelable`, `Io.Group.state`, `awaiter_canceled`) and arithmetic that gives the same value. Unobservable:
+  a host crashing itself (a `@panic`) and the watchdog's abort-message bookkeeping.
 
 ## What is deliberately not done
 

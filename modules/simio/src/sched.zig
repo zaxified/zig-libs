@@ -1322,3 +1322,76 @@ pub const Sim = struct {
         }
     }
 };
+
+// ── tests of the scheduler's private bookkeeping ────────────────────────────
+// (mutation triage 2026-12-16: states the public `std.Io` API cannot reach)
+
+const CancelTwice = struct { phase: u8 = 0 };
+
+/// Runs on the scheduler after every task step: asks for the cancelation of
+/// the (only) task whenever it is blocked in a sleep, at most twice.
+fn cancelTwiceHook(sim: *Sim, ctx: ?*anyopaque) anyerror!void {
+    const s: *CancelTwice = @ptrCast(@alignCast(ctx.?));
+    if (sim.fibers.count() == 0) return;
+    const x = sim.fibers.keys()[0];
+    if (x.state == .blocked and x.wait == .sleep and s.phase < 2) {
+        sim.requestCancel(x);
+        s.phase += 1;
+    }
+}
+
+fn cancelTwiceBody(io: Io, sim: *Sim, out: *[3]u64) void {
+    io.sleep(.fromSeconds(1), .awake) catch {
+        out[0] = 1;
+    };
+    io.sleep(.fromSeconds(10), .awake) catch {
+        out[1] = 1;
+    };
+    out[2] = sim.now;
+}
+
+test "a second cancelation request on a task that already got Canceled changes nothing" {
+    var sim: Sim = undefined;
+    sim.init(std.testing.allocator, .{ .seed = 1, .schedule = .fifo, .stack_size = 256 * 1024 });
+    defer sim.deinit();
+    const h = try sim.addHost(.{});
+    var out: [3]u64 = .{ 0, 0, 0 };
+    var s: CancelTwice = .{};
+    sim.setInvariant(cancelTwiceHook, &s);
+    try h.spawn(cancelTwiceBody, .{ h.io(), &sim, &out });
+    try std.testing.expectEqual(Outcome.quiescent, sim.run().outcome);
+    try std.testing.expectEqual(@as(u8, 2), s.phase); // both requests were made
+    try std.testing.expectEqual(@as(u64, 1), out[0]); // the first sleep was canceled
+    try std.testing.expectEqual(@as(u64, 0), out[1]); // the second request: delivered once, so not again
+    try std.testing.expectEqual(@as(u64, 10 * std.time.ns_per_s), out[2]);
+}
+
+/// A group nobody awaits any more has no registered awaiter: it was woken.
+fn emptyGroupHook(sim: *Sim, ctx: ?*anyopaque) anyerror!void {
+    _ = ctx;
+    for (sim.groups.keys()) |g| {
+        if (g.members.items.len == 0 and g.awaiter != null) return error.StaleAwaiter;
+    }
+}
+
+fn oneSecondMember(io: Io) void {
+    io.sleep(.fromSeconds(1), .awake) catch {};
+}
+
+fn awaitOneMember(io: Io) !void {
+    var g: Io.Group = .init;
+    g.async(io, oneSecondMember, .{io});
+    try g.await(io);
+}
+
+test "the awaiter of a group is unregistered when its last member leaves and wakes it" {
+    var sim: Sim = undefined;
+    sim.init(std.testing.allocator, .{ .seed = 2, .schedule = .fifo, .stack_size = 256 * 1024 });
+    defer sim.deinit();
+    const h = try sim.addHost(.{});
+    sim.setInvariant(emptyGroupHook, null);
+    try h.spawn(awaitOneMember, .{h.io()});
+    const r = sim.run();
+    try std.testing.expectEqual(@as(?anyerror, null), r.violation);
+    try std.testing.expectEqual(Outcome.quiescent, r.outcome);
+}
