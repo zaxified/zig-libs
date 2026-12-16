@@ -6,7 +6,7 @@
 
 **Scope:** mvp — pycomm3 (client) and OpENer 2.3 (adapter) (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-06 · mutation 2026-12-15 (1771/1827, 56 eq) · src 9ccbf2c29e44f4f3
+**Audit:** review 2026-10-06 · mutation 2026-12-15 (1771/1827, 56 eq) · src e14f7229c552ce8d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, ENIP_FUZZ) · ct n/a — industrial protocol, no auth (keyword review, 2026-10-07)
 
