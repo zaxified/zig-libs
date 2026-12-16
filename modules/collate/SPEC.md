@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review none · mutation 2026-12-16 (237/279, 40 eq) · src d9187f947797f155
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
@@ -90,13 +90,20 @@ string so that no prefix is shared).
 
 - `scripts/modtest collate` — Czech order, locale names, strengths, shifted, implicit weights,
   ill-formed input, long mark runs, sort keys = compare over 5 locales × 5 strengths × 2
-  alternates, the CLDR conformance samples.
+  alternates, the CLDR conformance samples; `src/boundary_test.zig` (ill-formed UTF-8 table, locale-name
+  normalisation, sort-key layout per level, canonical equivalence incl. Hangul, discontiguous contractions,
+  implicit order, long inputs and window refill) and data-bound tests in `src/root.zig`.
 - `COLLATE_FUZZ=<runs> scripts/modtest collate --fresh` — the deterministic driver over `src/fuzz_test.zig`
   (`collate-compare`): strings from raw bytes, tricky fragments and a pool with canonically equivalent
   spellings, under random locale, strength and alternate; oracle = UTS #10 properties (`compare` is a total
   preorder, a coarser difference survives finer strengths, sort-key order = `compare`, canonical equivalence,
   ill-formed UTF-8 = U+FFFD per maximal subpart by a WHATWG reference decoder, ASCII case no primary difference).
 - `zig build example-collate` — a consumer example (`example/main.zig`, CONVENTIONS §7.2).
+- Mutation (2026-12-16, whole module, mutant schemata, `root.zig` only; the generated tables are data): 279 mutants,
+  237 killed (9 of them loops that cannot end; some only by `COLLATE_FUZZ=3000`), 40 EQUIVALENT (each argued in
+  the verdict table: facts of the generated data, redundant guards, cost-only window and compaction paths,
+  order-preserving weight shifts), 2 OPEN (implicit weight base and shift for unassigned code points against
+  explicit primaries `FBC1..FC04` in later expansion elements: needs an expansion-vs-implicit test not built).
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 

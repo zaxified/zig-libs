@@ -707,7 +707,67 @@ fn implicit(cp: u21, out: *[40]Ce) usize {
     return 2;
 }
 
+// ── tests of the private tables ─────────────────────────────────────────────
+
+test "data bounds the code relies on: decomposition length, combining classes, weights" {
+    var d: [8]u21 = undefined;
+    var cp: u21 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        // a canonical decomposition has at most 4 code points (UAX #15; Hangul 3)
+        const n = decompose(cp, &d);
+        try std.testing.expect(n >= 1 and n <= 4);
+    }
+    // nothing below U+0300 has a combining class; U+0080..BF have no canonical decomposition
+    cp = 0;
+    while (cp < 0x300) : (cp += 1) try std.testing.expectEqual(@as(u8, 0), unitext.combiningClass(cp));
+    cp = 0x80;
+    while (cp < 0xC0) : (cp += 1) {
+        if (unitext.decomposition(cp)) |dc| try std.testing.expect(dc.tag != null);
+    }
+    // no weight sits on the bounds of the variable range, secondary weights fit 20 bits
+    for (rt.ces) |v| {
+        const ce = fromRoot(v);
+        try std.testing.expect(ceS(ce) <= 0xFFFFF);
+        try std.testing.expect(ceP(ce) != var_lo and ceP(ce) != var_hi);
+    }
+    for (&tl.all) |*t| for (t.ces) |ce| {
+        try std.testing.expect(ceS(ce) <= 0xFFFFF);
+        try std.testing.expect(ceP(ce) != var_lo and ceP(ce) != var_hi);
+    };
+}
+
+test "data bounds the code relies on: a key that starts with a mark is made of marks" {
+    // so a key that starts at a non-first element of a canonical segment is loaded with that segment
+    for (rt.contractions) |c| {
+        const key = rt.contraction_cps[c.key_off..][0..c.key_len];
+        if (ccc(key[0]) != 0) for (key) |k| try std.testing.expect(ccc(k) != 0);
+    }
+    for (&tl.all) |*t| for (t.entries) |e| {
+        const key = t.cps[e.key_off..][0..e.key_len];
+        if (ccc(key[0]) != 0) for (key) |k| try std.testing.expect(ccc(k) != 0);
+    };
+}
+
+test "data bounds the code relies on: the shape of locale names" {
+    const check = struct {
+        fn name(n: []const u8) !void {
+            var it = std.mem.splitScalar(u8, n, '-');
+            const first = it.next().?;
+            // a first subtag is a 2 or 3 letter language, so the 4 and 5+ letter rules never apply to it
+            try std.testing.expect(first.len == 2 or first.len == 3);
+            while (it.next()) |sub| try std.testing.expect(sub.len != 3);
+        }
+    };
+    for (&tl.all) |*t| try check.name(t.name);
+    for (tl.unsupported) |u| try check.name(u);
+    for (tl.parents) |p| {
+        try check.name(p[0]);
+        try check.name(p[1]);
+    }
+}
+
 test {
     _ = @import("unit_test.zig");
+    _ = @import("boundary_test.zig");
     _ = @import("fuzz_test.zig");
 }
