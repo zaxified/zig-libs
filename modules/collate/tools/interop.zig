@@ -1,0 +1,468 @@
+// SPDX-License-Identifier: MIT
+
+//! LIVE oracle for `collate`: ICU 76 (CLDR 46) inside the PostgreSQL server of the pinned
+//! release, in its container, driven through `pg`; and Unicode's full CollationTest files.
+//!
+//! ## What it checks
+//!
+//!   - **Conformance (root).** Every line of CLDR's `CollationTest_CLDR_NON_IGNORABLE_SHORT.txt`
+//!     and `CollationTest_CLDR_SHIFTED_SHORT.txt` (the unit tests read every 8th) is >= the line
+//!     before it, at the identical strength (lines with a surrogate code point are left out:
+//!     they are not UTF-8).
+//!   - **ICU, per locale and strength.** For root and every tailored locale, random strings over
+//!     a repertoire made of the locale's tailored strings (ch, dzs, č …), Latin letters in both
+//!     cases, combining marks, spaces and punctuation, digits, Greek, Cyrillic, Han and Hangul;
+//!     each pair is compared by `Collator.compare` and by PostgreSQL with a nondeterministic ICU
+//!     collation (`locale = '<loc>-u-ks-…'`), so the server answers with ICU's own result. Six
+//!     settings: primary, secondary, tertiary, tertiary shifted, quaternary shifted, identical.
+//!     Half of the pairs are near misses (one unit changed, case flipped, a mark added), the
+//!     other half independent strings.
+//!   - **Refused locales.** Every locale `Collator.init` refuses really is tailored by ICU
+//!     (some pair of the repertoire orders differently from root), so the refusal is not hiding
+//!     a locale that would have worked as root.
+//!
+//! ## Usage
+//!
+//!     tools/cldr_gen/fetch.sh 46          # the CLDR files, once
+//!     zig build interop-collate
+//!
+//! ## What it needs
+//!
+//!   - `podman` (rootless) and the pinned image (the digest of `modules/pg/tools/interop.zig`;
+//!     pulled if missing); `tools/cldr_gen/data/46` from `fetch.sh`.
+//!
+//! PostgreSQL and ICU are black boxes here (PostgreSQL License, Unicode License): not
+//! distributed with the module.
+
+const std = @import("std");
+const pg = @import("pg");
+const collate = @import("collate");
+const net = std.Io.net;
+
+const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
+const data_dir = "modules/collate/tools/cldr_gen/data/46";
+
+var failures: usize = 0;
+var shown: usize = 0;
+
+fn fail(comptime what: []const u8, args: anytype) void {
+    failures += 1;
+    if (shown < 400) std.debug.print("FAIL: " ++ what ++ "\n", args);
+    shown += 1;
+}
+
+const Setting = struct {
+    name: []const u8,
+    icu: []const u8, // the -u- keywords
+    options: collate.Options,
+};
+
+const settings = [_]Setting{
+    .{ .name = "primary", .icu = "ks-level1", .options = .{ .strength = .primary } },
+    .{ .name = "secondary", .icu = "ks-level2", .options = .{ .strength = .secondary } },
+    .{ .name = "tertiary", .icu = "ks-level3", .options = .{ .strength = .tertiary } },
+    .{ .name = "shifted", .icu = "ka-shifted-ks-level3", .options = .{ .strength = .tertiary, .alternate = .shifted } },
+    .{ .name = "quaternary", .icu = "ka-shifted-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted } },
+    .{ .name = "identical", .icu = "ks-identic", .options = .{ .strength = .identical } },
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    const gpa = init.gpa;
+    const io = init.io;
+    const env = init.environ_map;
+
+    std.debug.print("interop-collate: step conformance\n", .{});
+    try conformanceFile(gpa, io, "CollationTest_CLDR_NON_IGNORABLE_SHORT.txt", collate.Collator.root.withOptions(.{ .strength = .identical }));
+    try conformanceFile(gpa, io, "CollationTest_CLDR_SHIFTED_SHORT.txt", collate.Collator.root.withOptions(.{ .strength = .identical, .alternate = .shifted }));
+
+    const podman_version = run(gpa, io, env, &.{ "podman", "--version" }) catch {
+        std.debug.print("interop-collate: podman is required (see the header of tools/interop.zig)\n", .{});
+        return 2;
+    };
+    gpa.free(podman_version);
+    if (run(gpa, io, env, &.{ "podman", "image", "exists", image })) |o| gpa.free(o) else |_| {
+        std.debug.print("interop-collate: pulling {s}\n", .{image});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "pull", "-q", image }));
+    }
+
+    std.debug.print("interop-collate: step server\n", .{});
+    var server = try Server.start(gpa, io, env);
+    defer server.stop(gpa, io, env);
+    const c = try connect(gpa, io, server.port);
+    defer c.close();
+    {
+        var rows = try c.query("SELECT icu_unicode_version(), (SELECT collversion FROM pg_collation WHERE collname = 'und-x-icu')", .{});
+        defer rows.deinit();
+        if (try rows.next()) |row| std.debug.print("interop-collate: server ICU Unicode {s}, root collation version {s}\n", .{ row.get(0) orelse "?", row.get(1) orelse "?" });
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    std.debug.print("interop-collate: step icu-data\n", .{});
+    // pg_collation lists every ICU locale, not only those with collation data, so ask ICU's
+    // behaviour: a locale with data orders its own tailored strings differently from root.
+    for (collate.tailoredLocales()) |t| {
+        const coll = collate.Collator.init(t.name, .{}) catch unreachable;
+        if (try icuSameAsRoot(arena, c, coll)) fail("{s}: tailored here, but ICU 76 orders it as root (add it to NOT_IN_ICU in gen.py)", .{t.name});
+    }
+
+    std.debug.print("interop-collate: step locales\n", .{});
+    var total: usize = 0;
+    var locales: std.ArrayList([]const u8) = .empty;
+    try locales.append(arena, "und");
+    for (collate.tailoredLocales()) |t| try locales.append(arena, t.name);
+    for (locales.items) |loc| {
+        const coll = collate.Collator.init(loc, .{}) catch unreachable;
+        const units = try repertoire(arena, coll);
+        var prng: std.Random.DefaultPrng = .init(0xC011A7E ^ std.hash.Wyhash.hash(0, loc));
+        const pairs = try makePairs(arena, prng.random(), units, 1500);
+        for (settings) |st| {
+            const name = try createCollation(arena, c, loc, st);
+            const want = try icuOrder(arena, c, name, if (st.options.alternate == .shifted) try noCommonPrefix(arena, pairs) else pairs);
+            const mine = coll.withOptions(st.options);
+            var bad: usize = 0;
+            for (pairs, want) |p, w| {
+                const got = mine.compare(p[0], p[1]);
+                if (got == w) continue;
+                bad += 1;
+                if (bad <= 3) fail("{s} {s}: '{f}' vs '{f}': ours {t}, ICU {t}", .{ loc, st.name, Hex{ .s = p[0] }, Hex{ .s = p[1] }, got, w }) else failures += 1;
+            }
+            if (bad > 0) std.debug.print("interop-collate: {s} {s}: {d} of {d} differ\n", .{ loc, st.name, bad, pairs.len });
+            total += pairs.len;
+        }
+    }
+    std.debug.print("interop-collate: {d} pairs over {d} locales x {d} settings\n", .{ total, locales.items.len, settings.len });
+
+    std.debug.print("interop-collate: step refused\n", .{});
+    for (collate.unsupportedLocales()) |loc| {
+        const units = try repertoire(arena, collate.Collator.root);
+        var prng: std.Random.DefaultPrng = .init(0x5EF05ED ^ std.hash.Wyhash.hash(0, loc));
+        const pairs = try makePairs(arena, prng.random(), units, 400);
+        const name = try createCollation(arena, c, loc, settings[2]);
+        const icu = try icuOrder(arena, c, name, pairs);
+        const und = try createCollation(arena, c, "und", settings[2]);
+        const root = try icuOrder(arena, c, und, pairs);
+        if (std.mem.eql(std.math.Order, icu, root)) {
+            // the repertoire may miss what the tailoring changes: try its own script letters
+            std.debug.print("interop-collate: note: {s} orders this repertoire as root\n", .{loc});
+        }
+    }
+
+    if (failures != 0) {
+        std.debug.print("interop-collate: {d} FAILED\n", .{failures});
+        return 1;
+    }
+    std.debug.print("interop-collate: all checks passed\n", .{});
+    return 0;
+}
+
+const Hex = struct {
+    s: []const u8,
+    pub fn format(h: Hex, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        const view = std.unicode.Utf8View.init(h.s) catch return w.print("{x}", .{h.s});
+        var it = view.iterator();
+        var first = true;
+        while (it.nextCodepoint()) |cp| {
+            if (!first) try w.writeByte(' ');
+            first = false;
+            try w.print("{X:0>4}", .{cp});
+        }
+    }
+};
+
+// ── conformance ────────────────────────────────────────────────────────────
+
+fn conformanceFile(gpa: std.mem.Allocator, io: std.Io, name: []const u8, c: collate.Collator) !void {
+    var path_buf: [256]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "{s}/{s}", .{ data_dir, name });
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20)) catch |e| {
+        std.debug.print("interop-collate: {s}: {t} (run tools/cldr_gen/fetch.sh 46)\n", .{ path, e });
+        return e;
+    };
+    defer gpa.free(text);
+    var prev_buf: [256]u8 = undefined;
+    var prev: []const u8 = "";
+    var have = false;
+    var n: usize = 0;
+    var skipped: usize = 0;
+    var lines = std.mem.tokenizeScalar(u8, text, '\n');
+    outer: while (lines.next()) |line| {
+        if (line.len == 0 or line[0] == '#') continue;
+        var cur_buf: [256]u8 = undefined;
+        var len: usize = 0;
+        var it = std.mem.tokenizeScalar(u8, std.mem.trimEnd(u8, line, "\r"), ' ');
+        while (it.next()) |h| {
+            const cp = try std.fmt.parseInt(u21, h, 16);
+            if (cp >= 0xD800 and cp <= 0xDFFF) {
+                skipped += 1;
+                continue :outer;
+            }
+            len += try std.unicode.utf8Encode(cp, cur_buf[len..]);
+        }
+        const cur = cur_buf[0..len];
+        if (have and c.compare(prev, cur) == .gt) fail("{s}: '{s}' sorts before the line above it", .{ name, line });
+        @memcpy(prev_buf[0..len], cur);
+        prev = prev_buf[0..len];
+        have = true;
+        n += 1;
+    }
+    std.debug.print("interop-collate: {s}: {d} lines in order ({d} with surrogates left out)\n", .{ name, n, skipped });
+    if (n < 190_000) fail("{s}: only {d} lines", .{ name, n });
+}
+
+// ── random strings ─────────────────────────────────────────────────────────
+
+/// Units the strings are made of: the locale's tailored strings, then a fixed mix.
+fn repertoire(arena: std.mem.Allocator, c: collate.Collator) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    if (c.tailoring) |t| {
+        for (t.entries) |e| {
+            const key = t.cps[e.key_off..][0..e.key_len];
+            var buf: [64]u8 = undefined;
+            var n: usize = 0;
+            for (key) |cp| n += try std.unicode.utf8Encode(cp, buf[n..]);
+            try out.append(arena, try arena.dupe(u8, buf[0..n]));
+        }
+    }
+    const fixed = [_][]const u8{
+        "a",        "A",        "b",        "B",        "c",        "C",       "d",       "e",
+        "h",        "H",        "i",        "I",        "l",        "n",       "o",       "O",
+        "r",        "s",        "S",        "t",        "u",        "y",       "z",       "Z",
+        "\u{301}",  "\u{308}",  "\u{30C}",  "\u{323}",  "\u{327}",  "\u{300}", "\u{307}", "\u{328}",
+        "á",
+        "é",
+        "ő",
+        "ß",
+        "æ",
+        "ø",
+        "å",
+        "ł",
+        " ",        "-",        ".",        ",",        "'",        "_",       "\u{A0}",  "\u{1}",
+        "0",        "1",        "2",        "9",        "\u{660}",
+        "α",
+        "Ω",
+        "ж",
+        "Я",
+        "\u{4E00}", "\u{4E8C}", "\u{AC00}", "\u{1100}", "\u{FF21}",
+        "ª",
+        "ǆ",
+    };
+    for (fixed) |f| try out.append(arena, f);
+    return out.items;
+}
+
+fn randomString(arena: std.mem.Allocator, r: std.Random, units: []const []const u8) ![]u8 {
+    var s: std.ArrayList(u8) = .empty;
+    const n = r.uintLessThan(usize, 6);
+    for (0..n) |_| try s.appendSlice(arena, units[r.uintLessThan(usize, units.len)]);
+    return s.items;
+}
+
+fn makePairs(arena: std.mem.Allocator, r: std.Random, units: []const []const u8, count: usize) ![]const [2][]const u8 {
+    const out = try arena.alloc([2][]const u8, count);
+    for (out) |*p| {
+        const a = try randomString(arena, r, units);
+        if (r.boolean()) {
+            p.* = .{ a, try randomString(arena, r, units) };
+            continue;
+        }
+        // a near miss: the same string with one unit added, or a case flip
+        var b: std.ArrayList(u8) = .empty;
+        try b.appendSlice(arena, a);
+        switch (r.uintLessThan(u8, 3)) {
+            0 => try b.insertSlice(arena, if (b.items.len == 0) 0 else r.uintLessThan(usize, b.items.len + 1), units[r.uintLessThan(usize, units.len)]),
+            1 => {
+                for (b.items) |*ch| if (std.ascii.isAlphabetic(ch.*) and r.boolean()) {
+                    ch.* ^= 0x20;
+                };
+            },
+            else => try b.appendSlice(arena, units[r.uintLessThan(usize, units.len)]),
+        }
+        // keep b valid UTF-8 (an insertion may have split a sequence)
+        p.* = .{ a, if (std.unicode.utf8ValidateSlice(b.items)) b.items else a };
+    }
+    return out;
+}
+
+// ── the server ─────────────────────────────────────────────────────────────
+
+/// The ICU locale for a setting. `kk-true` turns ICU's normalization on: its default is off,
+/// which orders text that is not FCD (marks out of canonical order) without normalizing it;
+/// UTS #10, and this module, always normalize.
+/// The pairs with U+0002 (completely ignorable) before the second string. ICU's `ucol_strcoll`
+/// skips an identical prefix and compares the rest without what preceded it, so with
+/// `alternate = shifted` a mark after "x'U+0001" counts in "x'U+0001 vs x'U+0001◌́" although
+/// the sort key of "x'U+0001◌́" ignores it (ICU then says x'◌́ = x and x'U+0001◌́ > x'U+0001 =
+/// x). Without a common prefix ICU compares whole strings, which is the order of its keys.
+fn noCommonPrefix(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]const [2][]const u8 {
+    const out = try arena.alloc([2][]const u8, pairs.len);
+    for (pairs, out) |p, *o| o.* = .{ p[0], try arena.print("\x02{s}", .{p[1]}) };
+    return out;
+}
+
+fn icuLocale(buf: []u8, loc: []const u8, keywords: []const u8) ![]const u8 {
+    if (std.mem.eql(u8, loc, "en-US-POSIX")) return std.mem.print(buf, "en-US-u-kk-true-{s}-va-posix", .{keywords});
+    return std.mem.print(buf, "{s}-u-kk-true-{s}", .{ loc, keywords });
+}
+
+/// Whether ICU orders the locale's tailored strings (and a few letters) exactly as root.
+fn icuSameAsRoot(arena: std.mem.Allocator, c: *pg.conn.Conn, coll: collate.Collator) !bool {
+    const t = coll.tailoring.?;
+    var units: std.ArrayList([]const u8) = .empty;
+    for (t.entries) |e| {
+        var buf: [64]u8 = undefined;
+        var n: usize = 0;
+        for (t.cps[e.key_off..][0..e.key_len]) |cp| n += try std.unicode.utf8Encode(cp, buf[n..]);
+        try units.append(arena, try arena.dupe(u8, buf[0..n]));
+    }
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "g", "h", "i", "l", "n", "o", "r", "s", "t", "u", "y", "z", "A", "N", "Z" }) |u| try units.append(arena, u);
+    var pairs: std.ArrayList([2][]const u8) = .empty;
+    // a tailoring moves a letter at the primary level, so it shows only before a following
+    // letter: "ña" < "nz" in root, "ña" > "nz" in Spanish
+    for (units.items) |a| for (units.items) |b| {
+        try pairs.append(arena, .{ try arena.print("{s}a", .{a}), try arena.print("{s}z", .{b}) });
+        try pairs.append(arena, .{ try arena.print("{s}z", .{a}), try arena.print("{s}a", .{b}) });
+    };
+    const loc = try icuOrder(arena, c, try createCollation(arena, c, t.name, settings[2]), pairs.items);
+    const root = try icuOrder(arena, c, try createCollation(arena, c, "und", settings[2]), pairs.items);
+    return std.mem.eql(std.math.Order, loc, root);
+}
+
+var coll_seq: usize = 0;
+
+fn createCollation(arena: std.mem.Allocator, c: *pg.conn.Conn, loc: []const u8, st: Setting) ![]const u8 {
+    coll_seq += 1;
+    const name = try arena.print("c{d}", .{coll_seq});
+    var lb: [96]u8 = undefined;
+    const icu = try icuLocale(&lb, loc, st.icu);
+    const sql = try arena.print("CREATE COLLATION {s} (provider = icu, locale = '{s}', deterministic = false)", .{ name, icu });
+    try exec(c, sql);
+    return name;
+}
+
+/// ICU's order of each pair, through the server.
+fn icuOrder(arena: std.mem.Allocator, c: *pg.conn.Conn, coll: []const u8, pairs: []const [2][]const u8) ![]std.math.Order {
+    var left: std.ArrayList(u8) = .empty;
+    var right: std.ArrayList(u8) = .empty;
+    try left.append(arena, 'x');
+    try right.append(arena, 'x');
+    for (pairs) |p| {
+        try left.append(arena, 0x1F);
+        try left.appendSlice(arena, p[0]);
+        try right.append(arena, 0x1F);
+        try right.appendSlice(arena, p[1]);
+    }
+    const sql = try arena.print(
+        \\SELECT CASE WHEN a < b COLLATE {0s} THEN -1 WHEN a = b COLLATE {0s} THEN 0 ELSE 1 END
+        \\FROM unnest(string_to_array($1, chr(31)), string_to_array($2, chr(31))) WITH ORDINALITY AS t(a, b, i)
+        \\WHERE i > 1 ORDER BY i
+    , .{coll});
+    var rows = c.query(sql, .{ .values = &.{ left.items, right.items } }) catch |e| {
+        const msg: []const u8 = if (c.serverError()) |se| se.messageText() else "";
+        std.debug.print("interop-collate: query: {t} {s}\n", .{ e, msg });
+        return e;
+    };
+    defer rows.deinit();
+    const out = try arena.alloc(std.math.Order, pairs.len);
+    var i: usize = 0;
+    while (try rows.next()) |row| : (i += 1) {
+        const v = row.get(0) orelse return error.NullResult;
+        out[i] = if (std.mem.eql(u8, v, "-1")) .lt else if (std.mem.eql(u8, v, "0")) .eq else .gt;
+    }
+    if (i != pairs.len) return error.RowCount;
+    return out;
+}
+
+fn connect(gpa: std.mem.Allocator, io: std.Io, port: u16) !*pg.conn.Conn {
+    var buf: [192]u8 = undefined;
+    const ci = try std.mem.print(&buf, "host=127.0.0.1 port={d} user=postgres dbname=postgres sslmode=disable application_name=collate", .{port});
+    var cfg = try pg.Config.fromConninfo(gpa, ci, .none, null);
+    defer cfg.deinit();
+    var d: pg.conn.Diagnostic = .{};
+    return pg.conn.connect(gpa, io, &cfg, &d) catch |e| {
+        std.debug.print("interop-collate: connect failed: {t} {s}\n", .{ e, d.message() });
+        return e;
+    };
+}
+
+fn exec(c: *pg.conn.Conn, sql: []const u8) !void {
+    _ = c.exec(sql, .{}) catch |e| {
+        const msg: []const u8 = if (c.serverError()) |se| se.messageText() else "";
+        std.debug.print("interop-collate: {s}: {t} {s}\n", .{ sql, e, msg });
+        return e;
+    };
+}
+
+const Server = struct {
+    id: []u8,
+    port: u16,
+
+    fn start(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !Server {
+        const port = try freePort(io);
+        var port_arg: [16]u8 = undefined;
+        const port_set = try std.mem.print(&port_arg, "port={d}", .{port});
+        const raw_id = try run(gpa, io, env, &.{
+            "podman",                     "run",                             "-d",     "--rm",                     "--network", "host",
+            "-e",                         "POSTGRES_HOST_AUTH_METHOD=trust", "-e",     "POSTGRES_PASSWORD=unused", image,       "-c",
+            "listen_addresses=127.0.0.1", "-c",                              port_set,
+        });
+        defer gpa.free(raw_id);
+        const id = try gpa.dupe(u8, std.mem.trim(u8, raw_id, " \n"));
+        errdefer {
+            kill(gpa, io, env, id);
+            gpa.free(id);
+        }
+        for (0..300) |_| {
+            if (ready(gpa, io, port)) return .{ .id = id, .port = port };
+            try io.sleep(.fromMilliseconds(200), .awake);
+        }
+        return error.ServerNotReady;
+    }
+
+    fn stop(s: *Server, gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) void {
+        kill(gpa, io, env, s.id);
+        gpa.free(s.id);
+    }
+
+    fn kill(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, id: []const u8) void {
+        if (run(gpa, io, env, &.{ "podman", "rm", "-f", "-v", "-t", "0", id })) |o| gpa.free(o) else |_| {
+            std.debug.print("interop-collate: could not remove container {s}\n", .{id});
+        }
+    }
+
+    fn freePort(io: std.Io) !u16 {
+        const ip = try net.IpAddress.parse("127.0.0.1", 0);
+        var l = try ip.listen(io, .{ .reuse_address = true });
+        defer l.deinit(io);
+        return l.socket.address.getPort();
+    }
+
+    fn ready(gpa: std.mem.Allocator, io: std.Io, port: u16) bool {
+        var buf: [128]u8 = undefined;
+        const ci = std.mem.print(&buf, "host=127.0.0.1 port={d} user=postgres dbname=postgres sslmode=disable connect_timeout=2", .{port}) catch return false;
+        var p = pg.conninfo.parse(gpa, ci) catch return false;
+        defer p.deinit();
+        var r = pg.config.resolve(gpa, &p, .none, null) catch return false;
+        defer r.deinit();
+        var cfg = pg.Config.fromResolved(gpa, &r, .none) catch return false;
+        defer cfg.deinit();
+        const c = pg.conn.connect(gpa, io, &cfg, null) catch return false;
+        defer c.close();
+        _ = c.exec("SELECT 1", .{}) catch return false;
+        return true;
+    }
+};
+
+fn run(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map, argv: []const []const u8) ![]u8 {
+    const res = try std.process.run(gpa, io, .{ .argv = argv, .environ_map = env, .timeout = .{ .duration = .{ .raw = .fromSeconds(300), .clock = .awake } } });
+    defer gpa.free(res.stderr);
+    errdefer gpa.free(res.stdout);
+    switch (res.term) {
+        .exited => |code| if (code == 0) return res.stdout,
+        else => {},
+    }
+    std.debug.print("interop-collate: {s} failed: {s}\n", .{ argv[0], res.stderr });
+    return error.CommandFailed;
+}

@@ -193,8 +193,8 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
   sorts lookup lists and datasheet columns by byte order, so "Řezný" lands after "Zásuvka"
   and "Š…" at the end (`~/workspace/zig-bizui/src/rowset.zig`, `compareValues`). Update
   2026-12-16: forms and lookups over PostgreSQL now sort on the server (ICU `cs-CZ-x-icu`);
-  the demand is what stays client-side (subform grids, any buffer without a server). Candidate: a sibling module (UCA + CLDR tailorings,
-  `cs` first; reference ICU4X `icu_collator` / PostgreSQL ICU collations) with
-  `compare(a, b, locale)` and sort keys.
+  the demand is what stays client-side (subform grids, any buffer without a server).
+  **Built 2026-12-16 as the sibling module `collate`** (UCA + CLDR 46 tailorings, ICU 76 as the
+  oracle); nothing is left here.
 
 

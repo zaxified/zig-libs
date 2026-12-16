@@ -64,3 +64,6 @@ tools/script-assets/
 # the file system) never see foreign source. dtls-mbedtls/ is Mbed TLS,
 # fetched, sha256-checked and built by modules/dtls/tools/mbedtls.sh.
 /.interop-peers/
+
+# The CLDR and UCD files collate's generator and oracle read (modules/collate/tools/cldr_gen/fetch.sh): re-fetchable.
+modules/collate/tools/cldr_gen/data/
