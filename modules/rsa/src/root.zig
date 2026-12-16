@@ -4808,6 +4808,61 @@ test "decryptPkcs1v15NoFail: valid block, PS = 8 boundary, and every failure is 
     try testing.expectError(error.BufferTooSmall, decryptPkcs1v15NoFail(&sk, .none, &ct0, 32, &out, raw[0..255]));
 }
 
+test "decryptPkcs1v15NoFail: each padding octet is checked at its own position, buffers may be exactly sized, public failures are errors" {
+    const sk = try kat2048.secretKey();
+    const pk = try kat2048.publicKey();
+    var out: [max_modulus_len]u8 = undefined;
+    var raw: [max_modulus_len]u8 = undefined;
+
+    // RFC 8017 §7.2.2 step 3: EM = 0x00 || 0x02 || PS || 0x00 || M, PS of >= 8 nonzero octets. A block that differs
+    // from a conforming one in exactly one octet of the frame is rejected: the leading octet, the first and the last
+    // octet of PS (a zero there is a separator at the wrong place, so M would not be `want` octets long).
+    const base = pkcs1v15TestEm(2, 221, 32, true);
+    {
+        const ct = try rsaep(256, base, pk);
+        const r = try decryptPkcs1v15NoFail(&sk, .none, &ct, 32, &out, &raw);
+        try testing.expect(r.ok); // control: the unmodified block is accepted
+    }
+    for ([_]usize{ 0, 2, 222 }) |pos| {
+        var em = base;
+        em[pos] = if (pos == 0) 0x01 else 0x00;
+        const ct = try rsaep(256, em, pk);
+        const r = try decryptPkcs1v15NoFail(&sk, .none, &ct, 32, &out, &raw);
+        testing.expect(!r.ok) catch |e| {
+            std.debug.print("position {d}\n", .{pos});
+            return e;
+        };
+        try testing.expect(std.mem.allEqual(u8, r.msg, 0));
+    }
+
+    // The documented minimum sizes are enough: `raw_out` of exactly k octets and `out` of exactly `want` octets.
+    {
+        const ct = try rsaep(256, base, pk);
+        const r = try decryptPkcs1v15NoFail(&sk, .none, &ct, 32, out[0..32], raw[0..256]);
+        try testing.expect(r.ok);
+        try testing.expectEqualSlices(u8, base[256 - 32 ..], r.msg);
+    }
+
+    // A ciphertext representative >= n is a public failure (RFC 8017 §7.2.2 step 2 / RSADP): DecryptionError.
+    const too_big: [256]u8 = @splat(0xff);
+    try testing.expectError(error.DecryptionError, decryptPkcs1v15NoFail(&sk, .none, &too_big, 32, &out, &raw));
+
+    // A modulus shorter than 11 octets (no room for 00 02 PS(8) 00) is a public failure as well, found before the
+    // RSA operation: the textbook key has k = 2.
+    var tiny: SecretKey = undefined;
+    try SecretKey.fromPrimesWith(&tiny, &.{61}, &.{53}, &.{17}, small_test_key);
+    defer tiny.deinit();
+    try testing.expectError(error.DecryptionError, decryptPkcs1v15NoFail(&tiny, .none, &.{ 0x00, 0x05 }, 1, &out, &raw));
+
+    // `.csprng` blinding draws its masking factor from the generator (Blinding docs): the generator moves.
+    var used = std.Random.DefaultPrng.init(0x7631_3562_6c69);
+    var idle = std.Random.DefaultPrng.init(0x7631_3562_6c69);
+    const ct = try rsaep(256, base, pk);
+    const r = try decryptPkcs1v15NoFail(&sk, .{ .csprng = used.random() }, &ct, 32, &out, &raw);
+    try testing.expect(r.ok);
+    try testing.expect(used.next() != idle.next());
+}
+
 test "encryptOaep/decryptOaep round-trip (hashes x labels x message lengths)" {
     const sk = try kat2048.secretKey();
     const pk = try kat2048.publicKey();
