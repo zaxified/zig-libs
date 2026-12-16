@@ -1173,6 +1173,7 @@ fn fuzzFlow(comptime S: type, src: *S, gpa: Allocator) !void {
     // The model of the polling.
     var waits: std.ArrayList(i64) = .empty;
     const cancel_at: ?usize = if (src.valueRangeAtMost(u8, 0, 9) == 0) src.index(4) else null;
+    var exhausted = false;
     if (!done) {
         var interval: i64 = if (interval_text) |t| intervalOf(numberOf(t)) else od.default_interval_s;
         var calls: usize = 2;
@@ -1220,7 +1221,33 @@ fn fuzzFlow(comptime S: type, src: *S, gpa: Allocator) !void {
             }
             if (finished) break;
         }
-        if (!finished) want = .{ .err = error.HttpFailed, .calls = calls + 1, .shown = shown };
+        if (!finished) {
+            // The provider has no more answers: every poll fails on the wire. Each
+            // failure waits the interval doubled (the doubling from the interval, not
+            // from the last wait), at most max(60, 2 * interval), until the next poll
+            // would come at or after expires_in; the Clock cancels the wait after 32.
+            exhausted = true;
+            const lifetime: i64 = expiresOf(numberOf(expires_text));
+            var slept: i64 = 0;
+            for (waits.items) |w| slept += w;
+            const cap = @max(@as(i64, 60), 2 * interval);
+            var delay: i64 = interval;
+            while (true) {
+                calls += 1;
+                delay = @min(delay * 2, cap);
+                if (slept + delay >= lifetime) {
+                    want = .{ .err = error.AuthorizationFailed, .calls = calls, .shown = shown };
+                    break;
+                }
+                const cancelled = if (cancel_at) |k| k == waits.items.len else false;
+                if (cancelled or waits.items.len == 32) {
+                    want = .{ .err = error.Canceled, .calls = calls, .shown = shown };
+                    break;
+                }
+                try waits.append(a, delay);
+                slept += delay;
+            }
+        }
     }
 
     var rig: Rig = .{
@@ -1251,8 +1278,8 @@ fn fuzzFlow(comptime S: type, src: *S, gpa: Allocator) !void {
         error.PromptDeclined => FlowMark.mark(.declined),
         error.Canceled => FlowMark.mark(.canceled),
         error.IntervalOverflow => FlowMark.mark(.interval_overflow),
-        error.HttpFailed => FlowMark.mark(.exhausted),
-        error.AuthorizationFailed => FlowMark.mark(.refused),
+        error.HttpFailed => {},
+        error.AuthorizationFailed => if (exhausted) FlowMark.mark(.exhausted) else FlowMark.mark(.refused),
         error.UnexpectedStatus => FlowMark.mark(.bad_status),
         error.UnexpectedContentType => FlowMark.mark(.bad_content_type),
         error.InvalidResponse => FlowMark.mark(.wrong_shape),

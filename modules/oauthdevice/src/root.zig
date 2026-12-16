@@ -41,7 +41,8 @@ pub const default_interval_s = 5;
 
 pub const Error = Allocator.Error || std.Io.Cancelable || error{
     /// The HTTP exchange failed (connection, TLS, timeout); `Diagnostic`
-    /// names the step.
+    /// names the step. Not returned for a token poll: that is retried with
+    /// a backoff until `expires_in` (`AuthorizationFailed`, `expired_token`).
     HttpFailed,
     /// A status the step does not allow (`Diagnostic` has it).
     UnexpectedStatus,
@@ -308,6 +309,14 @@ fn run(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic, compt
     // Polling, the user prompted after the first answer.
     const device_code = authz.get("device_code").?.string;
     var prompted = false;
+    // Seconds slept since the device code was issued, and the transport
+    // failures in a row (RFC 8628 §3.5 backoff). The deadline is counted in
+    // waits, not read from a clock: request time is not in it, so the last
+    // poll may come a little after `expires_in`, and the provider answers
+    // `expired_token` then.
+    var slept: i64 = 0;
+    var failures: u32 = 0;
+    const lifetime: i64 = prompt.expires_in;
     // Each poll's request and answer live in an arena of their own, reset
     // before the next poll: a provider that keeps answering
     // `authorization_pending` (libpq has no deadline either) costs one
@@ -323,7 +332,27 @@ fn run(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic, compt
         if (basic == null) try tp.append(pa, .{ .name = "client_id", .value = opts.client_id });
         if (opts.client_auth == .body) if (opts.client_secret) |secret| try tp.append(pa, .{ .name = "client_secret", .value = secret });
         try addExtra(pa, &tp, opts.token_params, d);
-        const res = try exchange(c, pa, .post, token_ep, try http.form.encodeAlloc(pa, tp.items), basic, d, "could not obtain access token");
+        const res = exchange(c, pa, .post, token_ep, try http.form.encodeAlloc(pa, tp.items), basic, d, "could not obtain access token") catch |e| {
+            // Only a failure on the wire is retried (connect, TLS, timeout,
+            // reset, a body cut short); an answer the module refuses is not.
+            if (e != error.HttpFailed) return e;
+            failures +|= 1;
+            const delay = backoff(interval, failures);
+            if (slept + delay >= lifetime) {
+                var last: [256]u8 = undefined;
+                const cause = last[0..@min(d.len, last.len)];
+                @memcpy(cause, d.buf[0..cause.len]);
+                d.set("could not obtain access token: the device code expired while the token endpoint was unreachable ({s}) (expired_token)", .{cause});
+                const ec = "expired_token";
+                @memcpy(d.code_buf[0..ec.len], ec);
+                d.code_len = ec.len;
+                return error.AuthorizationFailed;
+            }
+            try opts.io.sleep(.fromSeconds(delay), .awake);
+            slept += delay;
+            continue;
+        };
+        failures = 0;
         var got: ?Doc = null;
         var slow_down = false;
         if (res.status == 200) {
@@ -373,7 +402,24 @@ fn run(c: *http.Client, gpa: Allocator, opts: Options, diag: ?*Diagnostic, compt
             };
         }
         try opts.io.sleep(.fromSeconds(interval), .awake);
+        slept += interval;
     }
+}
+
+/// The longest wait after transport failures, unless the interval is already
+/// longer (then twice the interval: a failure always waits longer than a poll).
+pub const max_backoff_s = 60;
+
+/// The wait before the next poll after `failures` (>= 1) transport failures in a
+/// row: the interval doubled each time (RFC 8628 §3.5), at most `max_backoff_s`
+/// and never less than twice the interval. A server answer starts the count again.
+fn backoff(interval: i32, failures: u32) i64 {
+    const base: i64 = interval;
+    const cap = @max(@as(i64, max_backoff_s), 2 * base);
+    var wait = base;
+    var i: u32 = 0;
+    while (i < failures and wait < cap) : (i += 1) wait *= 2;
+    return @min(wait, cap);
 }
 
 fn isHttps(url: []const u8) bool {
