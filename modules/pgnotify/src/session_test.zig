@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: MIT
+
+//! `Listener` over an in-memory transport (`pg.Config.dial`): the server's
+//! side of every connection is a fixed byte string (what a PostgreSQL server
+//! would send: login, the replies to LISTEN, NOTIFYs, then the stream's end),
+//! what the client writes is kept. No socket and no live server; the live
+//! oracle is `tools/interop.zig`. The expected events and texts come from
+//! the SPEC and from PostgreSQL's protocol and `PQescapeIdentifier` rules
+//! (an identifier is quoted with double quotes), not from what the module
+//! prints.
+
+const std = @import("std");
+const pg = @import("pg");
+const root = @import("root.zig");
+
+const Listener = root.Listener;
+const Event = root.Event;
+const Tag = std.meta.Tag(Event);
+const testing = std.testing;
+const Writer = std.Io.Writer;
+
+inline fn msg(comptime tag: u8, comptime payload: []const u8) []const u8 {
+    comptime {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, payload.len + 4, .big);
+        return &[_]u8{tag} ++ len ++ payload[0..payload.len].*;
+    }
+}
+
+const trust_ok = msg('R', "\x00\x00\x00\x00") ++ msg('S', "client_encoding\x00UTF8\x00") ++
+    msg('K', "\x00\x00\x30\x39\x01\x02\x03\x04") ++ msg('Z', "I");
+const parsed_bound = msg('1', "") ++ msg('2', "");
+/// The reply to `LISTEN <channel>` (an extended-protocol command without rows).
+const listen_ok = parsed_bound ++ msg('n', "") ++ msg('C', "LISTEN\x00") ++ msg('Z', "I");
+
+inline fn note(comptime channel: []const u8, comptime payload: []const u8) []const u8 {
+    return msg('A', "\x00\x00\x30\x39" ++ channel ++ "\x00" ++ payload ++ "\x00");
+}
+
+const Pipe = struct {
+    gpa: std.mem.Allocator,
+    /// What the server sends on the n-th connection that gets through (the
+    /// last one repeats).
+    scripts: []const []const u8,
+    /// Dial n fails (`ConnectFailed`) when `fail[n]`; beyond the slice none.
+    fail: []const bool = &.{},
+    /// The first dial is cancelled.
+    cancel_first: bool = false,
+    readers: [16]std.Io.Reader = undefined,
+    client: Writer = undefined,
+    written: std.ArrayList(u8) = .empty,
+    dials: usize = 0,
+    through: usize = 0,
+    closed: usize = 0,
+    /// After its bytes the server says nothing: a read blocks until the
+    /// waiting task cancels it (a quiet socket).
+    block: ?std.Io = null,
+    blocker: Blocking = undefined,
+
+    const vtable: pg.conn.Transport.VTable = .{ .close = close, .readCanceled = readCanceled };
+
+    const Blocking = struct {
+        data: []const u8,
+        pos: usize = 0,
+        io: std.Io,
+        canceled: bool = false,
+        r: std.Io.Reader,
+
+        fn stream(r: *std.Io.Reader, w: *Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+            const t: *Blocking = @fieldParentPtr("r", r);
+            t.canceled = false;
+            if (t.pos < t.data.len) {
+                const n = try w.write(limit.sliceConst(t.data[t.pos..]));
+                t.pos += n;
+                return n;
+            }
+            t.io.sleep(.fromSeconds(3600), .awake) catch {
+                t.canceled = true;
+            };
+            return error.ReadFailed;
+        }
+    };
+
+    fn readCanceled(ctx: ?*anyopaque) bool {
+        const p: *Pipe = @ptrCast(@alignCast(ctx.?));
+        return p.blocker.canceled;
+    }
+
+    fn deinit(p: *Pipe) void {
+        p.written.deinit(p.gpa);
+    }
+
+    fn dial(ctx: ?*anyopaque, _: std.Io, _: pg.conn.DialTarget, read_buffer: []u8, write_buffer: []u8) pg.conn.DialError!pg.conn.Transport {
+        const p: *Pipe = @ptrCast(@alignCast(ctx.?));
+        const n = p.dials;
+        p.dials += 1;
+        if (p.cancel_first and n == 0) return error.Canceled;
+        if (n < p.fail.len and p.fail[n]) return error.ConnectFailed;
+        const k = @min(p.through, p.scripts.len - 1);
+        p.readers[p.through % p.readers.len] = .fixed(p.scripts[k]);
+        var r = &p.readers[p.through % p.readers.len];
+        p.through += 1;
+        p.client = .{ .buffer = write_buffer, .vtable = &.{ .drain = drain } };
+        if (p.block) |bio| {
+            p.blocker = .{ .data = p.scripts[k], .io = bio, .r = .{ .vtable = &.{ .stream = Blocking.stream }, .buffer = read_buffer, .seek = 0, .end = 0 } };
+            r = &p.blocker.r;
+        }
+        return .{ .reader = r, .writer = &p.client, .ctx = p, .vtable = &vtable };
+    }
+
+    fn close(ctx: ?*anyopaque, _: std.Io) void {
+        const p: *Pipe = @ptrCast(@alignCast(ctx.?));
+        p.closed += 1;
+    }
+
+    fn drain(w: *Writer, data: []const []const u8, splat: usize) Writer.Error!usize {
+        const p: *Pipe = @fieldParentPtr("client", w);
+        p.written.appendSlice(p.gpa, w.buffered()) catch return error.WriteFailed;
+        w.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            p.written.appendSlice(p.gpa, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| p.written.appendSlice(p.gpa, last) catch return error.WriteFailed;
+        return n + last.len * splat;
+    }
+
+    fn sent(p: *const Pipe, needle: []const u8) bool {
+        return std.mem.find(u8, p.written.items, needle) != null;
+    }
+
+    fn count(p: *const Pipe, needle: []const u8) usize {
+        return std.mem.count(u8, p.written.items, needle);
+    }
+};
+
+const Now = @TypeOf(std.Io.Clock.awake.now(@as(std.Io, undefined)));
+
+const Rec = struct {
+    const Item = struct {
+        tag: Tag,
+        text: [320]u8 = undefined,
+        len: usize = 0,
+        up: bool = false,
+        err: ?anyerror = null,
+        at: Now,
+    };
+    items: [32]Item = undefined,
+    n: usize = 0,
+    l: *Listener = undefined,
+    io: std.Io,
+    /// `stop` once this many `.disconnected` were seen.
+    stop_at: usize = 99,
+    disconnects: usize = 0,
+    /// The handler returns `error.Boom` for this event.
+    fail_on: ?Tag = null,
+    stop_after_idles: usize = 99,
+    idles: usize = 0,
+    /// The handler takes this long on a notification.
+    note_ms: i64 = 0,
+    /// `stop` when this event is seen.
+    stop_on: ?Tag = null,
+
+    fn call(ctx: ?*anyopaque, ev: Event) anyerror!void {
+        const r: *Rec = @ptrCast(@alignCast(ctx.?));
+        var it: Item = .{ .tag = ev, .up = r.l.connected(), .at = std.Io.Clock.awake.now(r.io) };
+        switch (ev) {
+            .notification => |nf| it.len = (std.mem.print(&it.text, "{s}|{s}", .{ nf.channel, nf.payload }) catch unreachable).len,
+            .disconnected => |f| {
+                it.err = f.err;
+                @memcpy(it.text[0..f.message.len], f.message);
+                it.len = f.message.len;
+            },
+            else => {},
+        }
+        r.items[r.n] = it;
+        r.n += 1;
+        if (ev == .disconnected) {
+            r.disconnects += 1;
+            if (r.disconnects >= r.stop_at) r.l.stop();
+        }
+        if (ev == .idle) {
+            r.idles += 1;
+            if (r.idles >= r.stop_after_idles) r.l.stop();
+        }
+        if (ev == .notification and r.note_ms > 0) r.io.sleep(.fromMilliseconds(r.note_ms), .awake) catch {};
+        if (r.stop_on) |t| if (t == ev) r.l.stop();
+        if (r.fail_on) |t| if (t == ev) return error.Boom;
+    }
+
+    fn text(r: *const Rec, i: usize) []const u8 {
+        return r.items[i].text[0..r.items[i].len];
+    }
+
+    fn tags(r: *const Rec, want: []const Tag) !void {
+        try testing.expectEqual(want.len, r.n);
+        for (want, 0..) |t, i| try testing.expectEqual(t, r.items[i].tag);
+    }
+
+    /// Nanoseconds from event `a` to event `b`.
+    fn gap(r: *const Rec, a: usize, b: usize) i96 {
+        return r.items[a].at.durationTo(r.items[b].at).nanoseconds;
+    }
+};
+
+fn cfgFor(p: *Pipe) pg.Config {
+    return .{ .hosts = &.{.{ .hostaddr = "127.0.0.1" }}, .user = "u", .tls = .{ .mode = .disable }, .dial = .{ .ctx = p, .dial = Pipe.dial } };
+}
+
+fn opts(channels: []const []const u8) root.Options {
+    return .{ .channels = channels, .reconnect_min = .fromMilliseconds(1), .reconnect_max = .fromMilliseconds(4), .poll = .fromMilliseconds(1) };
+}
+
+test "a session LISTENs on every channel, quoted, then delivers in order; the next session does the same" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{
+        trust_ok ++ listen_ok ++ listen_ok ++ note("orders", "p1") ++ note("Mixed Case", "p2"),
+        trust_ok ++ listen_ok ++ listen_ok,
+    } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 2 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{ "orders", "Mixed Case" }), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .connected, .notification, .notification, .disconnected, .connected, .disconnected });
+    try testing.expectEqualStrings("orders|p1", rec.text(1));
+    try testing.expectEqualStrings("Mixed Case|p2", rec.text(2));
+    // connected: the session is up (`connected()`), disconnected: it is not
+    try testing.expect(rec.items[0].up);
+    try testing.expect(rec.items[1].up);
+    try testing.expect(!rec.items[3].up);
+    try testing.expect(rec.items[4].up);
+    try testing.expect(!rec.items[5].up);
+    try testing.expectEqual(error.ConnectionLost, rec.items[3].err.?);
+    try testing.expectEqual(@as(u64, 2), l.sessions.load(.acquire));
+    try testing.expect(!l.connected());
+    try testing.expectEqual(@as(usize, 2), p.closed);
+    // PQescapeIdentifier: double quotes, once per session and channel
+    try testing.expectEqual(@as(usize, 2), p.count("LISTEN \"orders\""));
+    try testing.expectEqual(@as(usize, 2), p.count("LISTEN \"Mixed Case\""));
+}
+
+test "no channel, no LISTEN: the session is up at once" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .connected, .disconnected });
+    try testing.expect(!p.sent("LISTEN"));
+}
+
+test "a server error on LISTEN ends the session with the server's words" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{
+        trust_ok ++ msg('E', "SERROR\x00VERROR\x00C42501\x00Mpermission denied for channel\x00\x00") ++ msg('Z', "I"),
+    } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"c"}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{.disconnected});
+    try testing.expectEqual(error.ServerError, rec.items[0].err.?);
+    try testing.expectEqualStrings("permission denied for channel", rec.text(0));
+    try testing.expectEqual(@as(u64, 0), l.sessions.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), p.closed);
+}
+
+test "the server's words are cut at 256 bytes" {
+    const long: [300]u8 = @splat('x');
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{
+        trust_ok ++ msg('E', "SERROR\x00VERROR\x00C42501\x00M" ++ long ++ "\x00\x00") ++ msg('Z', "I"),
+    } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"c"}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try testing.expectEqual(@as(usize, 256), rec.items[0].len);
+    try testing.expectEqualSlices(u8, long[0..256], rec.text(0));
+}
+
+test "a login the server refuses: disconnected with its words, never connected" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{
+        msg('E', "SFATAL\x00VFATAL\x00C28P01\x00Mpassword authentication failed for user \"u\"\x00\x00"),
+    } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"c"}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{.disconnected});
+    try testing.expect(std.mem.find(u8, rec.text(0), "password authentication failed") != null);
+    try testing.expectEqual(@as(u64, 0), l.sessions.load(.acquire));
+    try testing.expect(!l.connected());
+}
+
+test "an error from the handler ends the session as a connection failure does" {
+    inline for (.{ Tag.connected, Tag.notification }) |t| {
+        var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")} };
+        defer p.deinit();
+        const cfg = cfgFor(&p);
+        var rec: Rec = .{ .io = testing.io, .stop_at = 1, .fail_on = t };
+        var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"c"}), .{ .ctx = &rec, .call = Rec.call });
+        rec.l = &l;
+        l.run();
+        if (t == .connected) {
+            try rec.tags(&.{ .connected, .disconnected });
+            try testing.expectEqual(error.Boom, rec.items[1].err.?);
+        } else {
+            try rec.tags(&.{ .connected, .notification, .disconnected });
+            try testing.expectEqual(error.Boom, rec.items[2].err.?);
+        }
+        try testing.expect(!rec.items[rec.n - 1].up);
+        try testing.expectEqual(@as(u64, 1), l.sessions.load(.acquire));
+    }
+}
+
+test "an error from the handler on .disconnected is ignored: the listener goes on" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok}, .fail = &.{ true, true, true, true } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 3, .fail_on = .disconnected };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"c"}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .disconnected, .disconnected, .disconnected });
+    try testing.expectEqual(@as(usize, 3), p.dials);
+}
+
+test "a cancelled connect ends run without a disconnected event" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok}, .cancel_first = true };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"c"}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try testing.expectEqual(@as(usize, 0), rec.n);
+    try testing.expectEqual(@as(usize, 1), p.dials);
+}
+
+test "idle events come with the connection while up, every interval; none without an interval" {
+    // an interval of zero is due at every turn of the loop: before each wait
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var o = opts(&.{"c"});
+    o.idle_interval = .{ .nanoseconds = 0 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .connected, .idle, .notification, .idle, .disconnected });
+    try testing.expect(rec.items[1].up and rec.items[3].up);
+
+    var p2: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")} };
+    defer p2.deinit();
+    const cfg2 = cfgFor(&p2);
+    var rec2: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var o2 = opts(&.{"c"});
+    o2.idle_interval = .fromSeconds(3600);
+    var l2: Listener = .init(testing.allocator, testing.io, &cfg2, o2, .{ .ctx = &rec2, .call = Rec.call });
+    rec2.l = &l2;
+    l2.run();
+    try rec2.tags(&.{ .connected, .notification, .disconnected });
+}
+
+test "a channel name too long for the LISTEN buffer fails the session, not the process" {
+    const long: [400]u8 = @splat('c');
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{&long}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{.disconnected});
+    try testing.expectEqual(@as(u64, 0), l.sessions.load(.acquire));
+}
+
+const StopAfter = struct {
+    fn run(l: *Listener, io: std.Io, ms: i64) void {
+        io.sleep(.fromMilliseconds(ms), .awake) catch {};
+        l.stop();
+    }
+};
+
+test "stop ends a long pause within about one poll, not at its end" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok}, .fail = &.{ true, true, true, true } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io };
+    var o = opts(&.{"c"});
+    o.reconnect_min = .fromSeconds(60);
+    o.reconnect_max = .fromSeconds(120);
+    o.poll = .fromMilliseconds(5);
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    const t0 = std.Io.Clock.awake.now(testing.io);
+    const th = try std.Thread.spawn(.{}, StopAfter.run, .{ &l, testing.io, 40 });
+    l.run();
+    th.join();
+    // one failed connect, one pause cut short by stop
+    try rec.tags(&.{.disconnected});
+    try testing.expect(t0.durationTo(std.Io.Clock.awake.now(testing.io)).toSeconds() < 10);
+}
+
+test "the pause between failed connects grows as the SPEC says; a session that connected resets it" {
+    const ms = std.time.ns_per_ms;
+    // three failures in a row, a session that connects and then ends, one more failure
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok}, .fail = &.{ true, true, true, true, false, true } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 6 };
+    var o = opts(&.{"c"});
+    o.reconnect_min = .fromMilliseconds(20);
+    o.reconnect_max = .fromSeconds(5);
+    o.poll = .fromMilliseconds(5);
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .disconnected, .disconnected, .disconnected, .disconnected, .connected, .disconnected, .disconnected });
+    // the n-th pause in a row is at least min * 2^(n-1)
+    try testing.expect(rec.gap(0, 1) >= 20 * ms);
+    try testing.expect(rec.gap(1, 2) >= 40 * ms);
+    try testing.expect(rec.gap(2, 3) >= 80 * ms);
+    // the session that connected resets the pause to min: far below what
+    // the four failures had grown it to (160 ms, then 320 ms)
+    try testing.expect(rec.gap(5, 6) >= 20 * ms);
+    try testing.expect(rec.gap(5, 6) < 250 * ms);
+}
+
+test "the first pause after a failure is reconnect_min, not twice it" {
+    const ms = std.time.ns_per_ms;
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok}, .fail = &.{ true, true } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 2 };
+    var o = opts(&.{"c"});
+    o.reconnect_min = .fromMilliseconds(100);
+    o.reconnect_max = .fromSeconds(5);
+    // the pause sleeps in steps of at most `poll`: 90 ms, then the 10 ms left
+    o.poll = .fromMilliseconds(90);
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .disconnected, .disconnected });
+    try testing.expect(rec.gap(0, 1) >= 100 * ms);
+    try testing.expect(rec.gap(0, 1) < 150 * ms);
+}
+
+test "the pause is capped at reconnect_max" {
+    const ms = std.time.ns_per_ms;
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok}, .fail = &.{ true, true, true, true, true } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 5 };
+    var o = opts(&.{"c"});
+    o.reconnect_min = .fromMilliseconds(10);
+    o.reconnect_max = .fromMilliseconds(30);
+    o.poll = .fromMilliseconds(5);
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // pauses 10, 20, 30, 30 ms
+    try testing.expect(rec.gap(0, 1) >= 10 * ms);
+    try testing.expect(rec.gap(1, 2) >= 20 * ms);
+    try testing.expect(rec.gap(2, 3) >= 30 * ms);
+    try testing.expect(rec.gap(3, 4) >= 30 * ms);
+    try testing.expect(rec.gap(3, 4) < 200 * ms);
+}
+
+test "stop seen by the session between two events: it returns without a disconnected event" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_on = .notification };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"c"}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // the stream ends after the notification, but nobody looks: `stop` was asked for
+    try rec.tags(&.{ .connected, .notification });
+    try testing.expectEqual(@as(usize, 1), p.closed);
+}
+
+test "idle ticks keep their interval on a quiet connection, counted from the last one and shortened by a slow handler" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const ms = std.time.ns_per_ms;
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")}, .block = io };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = io, .stop_after_idles = 2, .note_ms = 90 };
+    var o = opts(&.{"c"});
+    o.idle_interval = .fromMilliseconds(150);
+    o.poll = .fromSeconds(1);
+    var l: Listener = .init(testing.allocator, io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // the notification is there at once; its handler takes 90 ms of the 150, so the wait
+    // that follows is the 60 ms left, not the interval and not the poll
+    try rec.tags(&.{ .connected, .notification, .idle, .idle });
+    try testing.expect(rec.gap(0, 2) >= 150 * ms);
+    try testing.expect(rec.gap(0, 2) < 200 * ms);
+    // a quiet wait of `interval` from the last tick
+    try testing.expect(rec.gap(2, 3) >= 150 * ms);
+    try testing.expect(rec.gap(2, 3) < 200 * ms);
+}
+
+test "a wait that times out is not the end of the session" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ note("c", "x")}, .block = io };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = io, .stop_after_idles = 1 };
+    var o = opts(&.{"c"});
+    o.idle_interval = .fromMilliseconds(60);
+    o.poll = .fromMilliseconds(10);
+    var l: Listener = .init(testing.allocator, io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // several polls pass without a message before the idle tick; one session throughout
+    try rec.tags(&.{ .connected, .notification, .idle });
+    try testing.expectEqual(@as(usize, 1), p.dials);
+    try testing.expectEqual(@as(u64, 1), l.sessions.load(.acquire));
+}

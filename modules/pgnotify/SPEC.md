@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review none · mutation 2026-12-16 (54/60, 6 eq) · src 83ad8bd77603ba16
 
 **Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s)
 
@@ -58,7 +58,11 @@ a server that cannot be reached.
 
 - `scripts/modtest pgnotify` — the pause, repeated failed connects, stop before run.
 - `zig build interop-pgnotify` — the live oracle above.
+- The scripted-session tests (`src/session_test.zig`) run `Listener` over an in-memory `pg` transport: LISTEN per channel with quoting, events in order, server and login errors with their words, handler errors, idle ticks, stop, and the pauses (lower bounds from the SPEC; two upper bounds for the reset after a session and for the first pause).
 - The card's `**Audit:**` line is the current review/mutation state.
+
+**Mutation 2026-12-16 (whole module, 54/60, 6 equivalent).** One mutant per condition and operator class over `Listener.run`, `pause`, `session`, `listenSql`, `nextDelay` and `copy`. The run found two defects, both fixed in the same change (CHANGELOG): the first reconnect pause was twice `reconnect_min` (the doubling ran before the first pause), and after an idle tick the wait was a full `poll`, so ticks came every `poll` when `idle_interval` was shorter. The tests that kill the mutants of the pause and idle logic measure time (lower bounds from the SPEC, a few generous upper bounds). The 6 equivalents are one-nanosecond or one-millisecond-floor differences and a skipped early return that the loop condition repeats. The cancellation arm of `pause` (`catch return` on `error.Canceled`) has no mutant: the in-memory dialer cannot cancel a sleep.
+
 
 ## Open
 

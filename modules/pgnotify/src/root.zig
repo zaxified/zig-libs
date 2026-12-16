@@ -99,7 +99,8 @@ pub const Listener = struct {
     /// failure. Returns within about `Options.poll` of `stop`, or at once
     /// when `io` cancels it.
     pub fn run(l: *Listener) void {
-        var delay = l.opts.reconnect_min;
+        // the pause before the last attempt; null: no failure in a row yet
+        var delay: ?Duration = null;
         while (!l.stopping.load(.acquire)) {
             var msg_buf: [256]u8 = undefined;
             var msg: []const u8 = "";
@@ -109,8 +110,13 @@ pub const Listener = struct {
                 l.handler.call(l.handler.ctx, .{ .disconnected = .{ .err = e, .message = msg } }) catch {};
             };
             if (l.stopping.load(.acquire)) return;
-            delay = if (l.sessions.load(.acquire) != before) l.opts.reconnect_min else nextDelay(delay, l.opts.reconnect_max);
-            l.pause(delay) catch return;
+            // the first failure in a row (or the first after a session that connected) pauses `reconnect_min`
+            const pause_for: Duration = if (delay == null or l.sessions.load(.acquire) != before)
+                l.opts.reconnect_min
+            else
+                nextDelay(delay.?, l.opts.reconnect_max);
+            delay = pause_for;
+            l.pause(pause_for) catch return;
         }
     }
 
@@ -156,13 +162,16 @@ pub const Listener = struct {
         while (!l.stopping.load(.acquire)) {
             var wait = l.opts.poll;
             if (l.opts.idle_interval) |every| {
-                const since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
+                var since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
                 if (since.nanoseconds >= every.nanoseconds) {
                     try l.handler.call(l.handler.ctx, .{ .idle = c });
                     last_idle = std.Io.Clock.awake.now(l.io);
-                } else if (every.nanoseconds - since.nanoseconds < wait.nanoseconds) {
-                    wait = .{ .nanoseconds = every.nanoseconds - since.nanoseconds };
+                    since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
                 }
+                // the wait ends when the next tick is due (after a tick too), but lasts at least a
+                // millisecond, so that an interval of zero still reads the connection
+                const left = every.nanoseconds - since.nanoseconds;
+                if (left < wait.nanoseconds) wait = .{ .nanoseconds = @max(left, std.time.ns_per_ms) };
             }
             var n = (try c.waitNotification(wait)) orelse continue;
             defer n.deinit(c.gpa);
@@ -202,6 +211,10 @@ fn copy(buf: []u8, s: []const u8) []const u8 {
 
 const testing = std.testing;
 
+test {
+    _ = @import("session_test.zig");
+}
+
 test "the pause doubles up to its maximum, and never stays at zero" {
     const max: Duration = .fromSeconds(30);
     var d: Duration = .fromMilliseconds(500);
@@ -212,6 +225,9 @@ test "the pause doubles up to its maximum, and never stays at zero" {
     }
     try testing.expectEqual(@as(i96, 1), nextDelay(.{ .nanoseconds = 0 }, max).nanoseconds);
     try testing.expectEqual(max, nextDelay(.fromSeconds(1000), max));
+    // below half the maximum the pause just doubles
+    try testing.expectEqual(@as(i96, 20_000), nextDelay(.fromSeconds(10), max).toMilliseconds());
+    try testing.expectEqual(@as(i96, 24_000), nextDelay(.fromSeconds(12), max).toMilliseconds());
 }
 
 const Recorder = struct {

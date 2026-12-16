@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review none · mutation 2026-12-16 (183/192, 9 eq) · src e3737dba51212f14
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGCATALOG_FUZZ `pgcatalog-typmod`, `pgcatalog-names`, `pgcatalog-constraints`: the pure helpers; the queries are the live oracle's) · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s)
 
@@ -84,7 +84,11 @@ wrong join or a wrong order shows as a mismatch.
   constraints they describe; the `Table` lookups agree with a scan). The functions that query a server are
   out of the harness.
 - `zig build interop-pgcatalog` — the live oracle above; needs `podman` and the pinned image.
+- The scripted-session tests (`src/scripted_test.zig`) run every catalog function over an in-memory `pg` transport that replays fixed result sets; the query texts stay with the live oracle.
 - The card's `**Audit:**` line is the current review/mutation state.
+
+**Mutation 2026-12-16 (whole module, 183/192, 9 equivalent).** One mutant per condition and operator class over every production function except the eight query texts (`rel_sql`, `columns_sql`, `enums_sql`, `constraints_sql`, `tables_sql`, `enum_type_sql`, `text_rules_sql`, `collation_sql`): only a live server can judge those, and `tools/interop.zig` is their oracle. The row reading (`describe`, `listTables`, `enumLabels`, `textRules`, `collationFor`) is reached through a scripted `pg` transport. Expected values come from the catalog documentation (`relkind`, `typtype`, `confupdtype`, `datlocprovider`, `atttypmod` encodings) and are written beside the rows that provoke them. The 9 equivalents are values the catalog cannot produce (a NULL typmod, a varchar length of 0, numeric typmods below 5, an interval precision above 6, multi-character `"char"` values) and two bookkeeping lines of the constraint builder whose effect is overwritten at once.
+
 
 ## What is deliberately not done
 
