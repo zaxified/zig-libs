@@ -9,14 +9,17 @@
 //! Its licence is BSD-style plus an ODVA clause about products; none of its
 //! source is read for, copied into or linked into this module. What was read
 //! beyond its README and CMake files is its sample application's EDS data
-//! file, which names the assemblies and connection paths the sample serves.
+//! file, which names the assemblies and connection paths the sample serves,
+//! and the POSIX port's `ConfigureDomainName`, to explain why the domain name
+//! it reports followed the host's /etc/resolv.conf.
 //!
 //! ## What this program does
 //!
-//! 1. Starts OpENer inside a private network namespace (`unshare -rnu`, no
-//!    root needed): a dummy interface with a **made-up** MAC address, IP
-//!    address and host name, so nothing of the machine it runs on is in any
-//!    reply, and a capture contains no personal data to anonymise.
+//! 1. Starts OpENer inside private network, mount and UTS namespaces
+//!    (`unshare -rnum`, no root needed): a dummy interface with a **made-up**
+//!    MAC address, IP address and host name, and `tools/opener-resolv.conf`
+//!    bind-mounted over /etc/resolv.conf, so nothing of the machine it runs on
+//!    is in any reply, and a capture contains no personal data to anonymise.
 //! 2. **Compares**: for every request in the table below, the same octets go
 //!    to OpENer over TCP and to an `Adapter` configured as OpENer's sample
 //!    application (`opener_goldens.config`), and the two replies are compared
@@ -44,7 +47,7 @@
 //!     zig build interop-enip -- --break         # flip one byte of one reply: must FAIL
 //!     zig build interop-enip -- --opener <path>
 //!
-//! The program re-executes itself under `unshare -rnu` (needs unprivileged
+//! The program re-executes itself under `unshare -rnum` (needs unprivileged
 //! user namespaces), brings the interface up with `ip`, starts OpENer under
 //! `timeout` (a crashed run cannot leave it behind), and kills it by pid when
 //! it is done. Exit status 0 only when every check passed.
@@ -326,7 +329,7 @@ fn runCmd(io: std.Io, argv: []const []const u8) !void {
 fn runInNamespace(io: std.Io, gpa: std.mem.Allocator, self_exe: []const u8, args: []const []const u8) !u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     defer argv.deinit(gpa);
-    try argv.appendSlice(gpa, &.{ "unshare", "-rnu", self_exe });
+    try argv.appendSlice(gpa, &.{ "unshare", "-rnum", self_exe });
     try argv.appendSlice(gpa, args);
     var env = try child_env.?.clone(gpa);
     defer env.deinit();
@@ -347,7 +350,12 @@ fn runInNamespace(io: std.Io, gpa: std.mem.Allocator, self_exe: []const u8, args
     };
 }
 
+/// OpENer reads its domain name from /etc/resolv.conf; a fixed file in the
+/// private mount namespace keeps that reply the same on every machine.
+const resolv_fixture = "modules/enip/tools/opener-resolv.conf";
+
 fn setupNetwork(io: std.Io) !void {
+    try runCmd(io, &.{ "mount", "--bind", resolv_fixture, "/etc/resolv.conf" });
     try runCmd(io, &.{ "hostname", og.peer_host });
     try runCmd(io, &.{ "ip", "link", "add", iface, "address", peer_mac_str, "type", "dummy" });
     try runCmd(io, &.{ "ip", "addr", "add", "10.99.0.2/24", "dev", iface });

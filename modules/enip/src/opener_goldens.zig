@@ -115,7 +115,9 @@ pub fn config(assemblies: []const stdobj.Assembly) adapter_mod.Config {
             .ip_address = peer_ip,
             .network_mask = .{ 255, 255, 255, 0 },
             .host_name = peer_host,
-            // Measured: OpENer reports a one-character domain name.
+            // Measured: OpENer reports a one-character domain name. It comes
+            // from the resolv.conf the interop run mounts for it
+            // (tools/opener-resolv.conf); the host's own file decided it before.
             .domain_name = "#",
         },
         .allow_tcpip_set = false,
