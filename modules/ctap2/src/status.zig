@@ -179,3 +179,62 @@ test "reserved, extension, vendor and unassigned codes are UnknownStatus, never 
     try std.testing.expectError(error.UnknownStatus, check(0xE0)); // CTAP2_ERR_EXTENSION_FIRST
     try std.testing.expectError(error.UnknownStatus, check(0xF0)); // CTAP2_ERR_VENDOR_FIRST
 }
+
+test "the table holds the CTAP 2.1 section 8.2 status values, row for row" {
+    // Typed from the specification's error-code table (CTAP2_ERR_* / CTAP1_ERR_*), not from `table`.
+    const spec = [_]struct { code: u8, err: anyerror }{
+        .{ .code = 0x01, .err = error.InvalidCommand },
+        .{ .code = 0x02, .err = error.InvalidParameter },
+        .{ .code = 0x03, .err = error.InvalidLength },
+        .{ .code = 0x04, .err = error.InvalidSeq },
+        .{ .code = 0x05, .err = error.Timeout },
+        .{ .code = 0x06, .err = error.ChannelBusy },
+        .{ .code = 0x0A, .err = error.LockRequired },
+        .{ .code = 0x0B, .err = error.InvalidChannel },
+        .{ .code = 0x11, .err = error.CborUnexpectedType },
+        .{ .code = 0x12, .err = error.InvalidCbor },
+        .{ .code = 0x14, .err = error.MissingParameter },
+        .{ .code = 0x15, .err = error.LimitExceeded },
+        .{ .code = 0x17, .err = error.FpDatabaseFull },
+        .{ .code = 0x18, .err = error.LargeBlobStorageFull },
+        .{ .code = 0x19, .err = error.CredentialExcluded },
+        .{ .code = 0x21, .err = error.Processing },
+        .{ .code = 0x22, .err = error.InvalidCredential },
+        .{ .code = 0x23, .err = error.UserActionPending },
+        .{ .code = 0x24, .err = error.OperationPending },
+        .{ .code = 0x25, .err = error.NoOperations },
+        .{ .code = 0x26, .err = error.UnsupportedAlgorithm },
+        .{ .code = 0x27, .err = error.OperationDenied },
+        .{ .code = 0x28, .err = error.KeyStoreFull },
+        .{ .code = 0x2B, .err = error.UnsupportedOption },
+        .{ .code = 0x2C, .err = error.InvalidOption },
+        .{ .code = 0x2D, .err = error.KeepaliveCancel },
+        .{ .code = 0x2E, .err = error.NoCredentials },
+        .{ .code = 0x2F, .err = error.UserActionTimeout },
+        .{ .code = 0x30, .err = error.NotAllowed },
+        .{ .code = 0x31, .err = error.PinInvalid },
+        .{ .code = 0x32, .err = error.PinBlocked },
+        .{ .code = 0x33, .err = error.PinAuthInvalid },
+        .{ .code = 0x34, .err = error.PinAuthBlocked },
+        .{ .code = 0x35, .err = error.PinNotSet },
+        .{ .code = 0x36, .err = error.PuatRequired },
+        .{ .code = 0x37, .err = error.PinPolicyViolation },
+        .{ .code = 0x39, .err = error.RequestTooLarge },
+        .{ .code = 0x3A, .err = error.ActionTimeout },
+        .{ .code = 0x3B, .err = error.UpRequired },
+        .{ .code = 0x3C, .err = error.UvBlocked },
+        .{ .code = 0x3D, .err = error.IntegrityFailure },
+        .{ .code = 0x3E, .err = error.InvalidSubcommand },
+        .{ .code = 0x3F, .err = error.UvInvalid },
+        .{ .code = 0x40, .err = error.UnauthorizedPermission },
+        .{ .code = 0x7F, .err = error.Other },
+    };
+    try std.testing.expectEqual(spec.len, table.len);
+    for (spec) |s| {
+        try std.testing.expectError(s.err, check(s.code));
+        try std.testing.expectEqual(@as(?u8, s.code), codeOf(s.err));
+    }
+    // No code for UnknownStatus and for errors outside the set (the doc comment of `codeOf`).
+    try std.testing.expectEqual(@as(?u8, null), codeOf(error.UnknownStatus));
+    try std.testing.expectEqual(@as(?u8, null), codeOf(error.OutOfMemory));
+}

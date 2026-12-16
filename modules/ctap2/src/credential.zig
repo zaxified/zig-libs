@@ -641,3 +641,238 @@ test "the make-credential response's authenticator data is what webauthn parses"
     try testing.expectEqualSlices(u8, &hex(vectors.aaguid), &ad.attested_credential_data.?.aaguid);
     try testing.expectEqualSlices(u8, &hex(vectors.cred_id), ad.attested_credential_data.?.credential_id);
 }
+
+// ── whole-module mutation run 2026-12-16 additions ──────────────────────────
+
+/// `00 || canonical CBOR(map)`.
+fn okMessage(al: Allocator, entries: []const MapEntry) ![]u8 {
+    const body = try cbor.encode(al, .{ .map = entries }, .{ .canonical = true });
+    defer al.free(body);
+    const out = try al.alloc(u8, body.len + 1);
+    out[0] = 0x00;
+    @memcpy(out[1..], body);
+    return out;
+}
+
+test "makeCredentialParams: the user id is 1 to 64 bytes (WebAuthn user handle)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base: MakeCredentialRequest = .{ .client_data_hash = cdh, .rp = .{ .id = "x" }, .user = .{ .id = &.{1} }, .pub_key_cred_params = &.{-7} };
+    var req = base;
+    req.user.id = &(@as([64]u8, @splat(1)));
+    _ = try makeCredentialParams(a, req);
+    req.user.id = &.{};
+    try testing.expectError(error.InvalidRequest, makeCredentialParams(a, req));
+}
+
+test "getAssertions: no numberOfCredentials means one assertion from one transaction, command byte 0x02" {
+    var s = testutil.ScriptTransport.init(testing.allocator, caseByName("ga_minimal").responses);
+    defer s.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const list = try getAssertions(a, s.transport(), .{ .rp_id = "example.com", .client_data_hash = sha256("client data") }, default_max_response);
+    try testing.expectEqual(@as(usize, 1), list.len);
+    try testing.expectEqual(@as(usize, 1), s.requests.items.len);
+    try testing.expectEqualSlices(u8, caseByName("ga_minimal").requests[0], s.requests.items[0]);
+    try testing.expectEqual(@as(u8, 0x02), s.requests.items[0][0]); // authenticatorGetAssertion, CTAP 2.1 section 6.2
+}
+
+test "getAssertions: numberOfCredentials 0 is refused, max_assertions is followed to the last one" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ad = @as([37]u8, @splat(0));
+    const sig = @as([8]u8, @splat(1));
+    const req: GetAssertionRequest = .{ .rp_id = "x", .client_data_hash = cdh };
+
+    const zero = [_]MapEntry{ uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .bytes = &sig }), uintKey(5, .{ .uint = 0 }) };
+    var s0 = testutil.ScriptTransport.init(testing.allocator, &.{try okMessage(a, &zero)});
+    defer s0.deinit();
+    try testing.expectError(error.ValueOutOfRange, getAssertions(a, s0.transport(), req, default_max_response));
+    try testing.expectEqual(@as(usize, 1), s0.requests.items.len);
+
+    const first = [_]MapEntry{ uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .bytes = &sig }), uintKey(5, .{ .uint = max_assertions }) };
+    const more = [_]MapEntry{ uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .bytes = &sig }) };
+    var msgs: [max_assertions][]const u8 = undefined;
+    msgs[0] = try okMessage(a, &first);
+    for (msgs[1..]) |*m| m.* = try okMessage(a, &more);
+    var s = testutil.ScriptTransport.init(testing.allocator, &msgs);
+    defer s.deinit();
+    const list = try getAssertions(a, s.transport(), req, default_max_response);
+    try testing.expectEqual(@as(usize, max_assertions), list.len);
+    try testing.expectEqual(@as(?u32, max_assertions), list[0].number_of_credentials);
+    try testing.expectEqual(@as(usize, max_assertions), s.requests.items.len);
+    try testing.expectEqual(@as(u8, 0x02), s.requests.items[0][0]);
+    for (s.requests.items[1..]) |r| try testing.expectEqualSlices(u8, &.{0x08}, r); // authenticatorGetNextAssertion, section 6.3
+}
+
+test "largeBlobKey is exactly 32 bytes, in a makeCredential answer (0x05) and an assertion (0x07)" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ad = @as([37]u8, @splat(0));
+    const sig = @as([8]u8, @splat(1));
+    const key = @as([40]u8, @splat(7));
+    const enc = struct {
+        fn f(al: Allocator, entries: []const MapEntry) ![]u8 {
+            return cbor.encode(al, .{ .map = entries }, .{ .canonical = true });
+        }
+    }.f;
+    for ([_]usize{ 31, 33 }) |n| {
+        const mc = [_]MapEntry{ uintKey(1, text("none")), uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .map = &.{} }), uintKey(5, .{ .bytes = key[0..n] }) };
+        try testing.expectError(error.BadLength, parseMakeCredentialResponse(a, try enc(a, &mc)));
+        const ga = [_]MapEntry{ uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .bytes = &sig }), uintKey(7, .{ .bytes = key[0..n] }) };
+        try testing.expectError(error.BadLength, parseAssertionResponse(a, try enc(a, &ga)));
+    }
+    const mc = [_]MapEntry{ uintKey(1, text("none")), uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .map = &.{} }), uintKey(5, .{ .bytes = key[0..32] }) };
+    try testing.expectEqualSlices(u8, key[0..32], (try parseMakeCredentialResponse(a, try enc(a, &mc))).large_blob_key.?);
+    const ga = [_]MapEntry{ uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .bytes = &sig }), uintKey(7, .{ .bytes = key[0..32] }) };
+    try testing.expectEqualSlices(u8, key[0..32], (try parseAssertionResponse(a, try enc(a, &ga))).large_blob_key.?);
+}
+
+test "an assertion's credential descriptor: transports, an empty id, a duplicate member, a user without id" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ad = @as([37]u8, @splat(0));
+    const sig = @as([8]u8, @splat(1));
+    const id = @as([4]u8, @splat(9));
+    const head = [_]MapEntry{ uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .bytes = &sig }) };
+    const with = struct {
+        fn f(al: Allocator, h: []const MapEntry, key: u64, v: Value) ![]u8 {
+            const all = try al.alloc(MapEntry, h.len + 1);
+            @memcpy(all[0..h.len], h);
+            all[h.len] = uintKey(key, v);
+            return cbor.encode(al, .{ .map = all }, .{ .canonical = true });
+        }
+    }.f;
+    const ty = textKey("type", text("public-key"));
+    const idm = textKey("id", .{ .bytes = &id });
+
+    // Transports are read in order.
+    const tr = [_]Value{ text("usb"), text("nfc") };
+    const good = [_]MapEntry{ ty, idm, textKey("transports", .{ .array = &tr }) };
+    const parsed = try parseAssertionResponse(a, try with(a, &head, 1, .{ .map = &good }));
+    try testing.expectEqualSlices(u8, &id, parsed.credential.?.id);
+    try testing.expectEqual(@as(usize, 2), parsed.credential.?.transports.len);
+    try testing.expectEqualStrings("usb", parsed.credential.?.transports[0]);
+    try testing.expectEqualStrings("nfc", parsed.credential.?.transports[1]);
+    // transports must be an array of text.
+    const not_array = [_]MapEntry{ ty, idm, textKey("transports", text("usb")) };
+    try testing.expectError(error.UnexpectedType, parseAssertionResponse(a, try with(a, &head, 1, .{ .map = &not_array })));
+    const bad_item = [_]Value{.{ .uint = 1 }};
+    const not_text = [_]MapEntry{ ty, idm, textKey("transports", .{ .array = &bad_item }) };
+    try testing.expectError(error.UnexpectedType, parseAssertionResponse(a, try with(a, &head, 1, .{ .map = &not_text })));
+    // An empty credential id cannot name a credential (WebAuthn 6.5: credential IDs are at least 16 bytes).
+    const empty_id = [_]MapEntry{ ty, textKey("id", .{ .bytes = &.{} }) };
+    try testing.expectError(error.BadLength, parseAssertionResponse(a, try with(a, &head, 1, .{ .map = &empty_id })));
+    // The same member twice is DuplicateKey, not "the last one wins".
+    const dup = [_]MapEntry{ ty, idm, idm };
+    try testing.expectError(error.DuplicateKey, parseAssertionResponse(a, try with(a, &head, 1, .{ .map = &dup })));
+    // A user entity needs its id; name and displayName are text.
+    const no_id = [_]MapEntry{textKey("name", text("alice"))};
+    try testing.expectError(error.MissingField, parseAssertionResponse(a, try with(a, &head, 4, .{ .map = &no_id })));
+    const name_int = [_]MapEntry{ textKey("id", .{ .bytes = &id }), textKey("name", .{ .uint = 1 }) };
+    try testing.expectError(error.UnexpectedType, parseAssertionResponse(a, try with(a, &head, 4, .{ .map = &name_int })));
+    const dn_int = [_]MapEntry{ textKey("id", .{ .bytes = &id }), textKey("displayName", .{ .uint = 1 }) };
+    try testing.expectError(error.UnexpectedType, parseAssertionResponse(a, try with(a, &head, 4, .{ .map = &dn_int })));
+}
+
+test "getAssertionParams: a pinUvAuthParam needs its protocol, the protocol its param, and 16 or 32 bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const base: GetAssertionRequest = .{ .rp_id = "x", .client_data_hash = cdh };
+    var req = base;
+    req.pin_uv_auth_param = &(@as([16]u8, @splat(0)));
+    try testing.expectError(error.InvalidRequest, getAssertionParams(a, req)); // no protocol
+    req = base;
+    req.pin_uv_auth_protocol = .two;
+    try testing.expectError(error.InvalidRequest, getAssertionParams(a, req)); // no param
+    req = base;
+    req.pin_uv_auth_param = &(@as([20]u8, @splat(0)));
+    req.pin_uv_auth_protocol = .one;
+    try testing.expectError(error.InvalidRequest, getAssertionParams(a, req)); // neither 16 nor 32
+}
+
+test "response fields: fmt must be text, an assertion's authData at least 37 bytes, a descriptor needs type and id" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const ad = @as([37]u8, @splat(0));
+    const sig = @as([8]u8, @splat(1));
+    const enc = struct {
+        fn f(al: Allocator, entries: []const MapEntry) ![]u8 {
+            return cbor.encode(al, .{ .map = entries }, .{ .canonical = true });
+        }
+    }.f;
+    const fmt_int = [_]MapEntry{ uintKey(1, .{ .uint = 7 }), uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .map = &.{} }) };
+    try testing.expectError(error.UnexpectedType, parseMakeCredentialResponse(a, try enc(a, &fmt_int)));
+    const short_ad = [_]MapEntry{ uintKey(2, .{ .bytes = ad[0..36] }), uintKey(3, .{ .bytes = &sig }) };
+    try testing.expectError(error.BadLength, parseAssertionResponse(a, try enc(a, &short_ad)));
+    const no_id = [_]MapEntry{textKey("type", text("public-key"))};
+    const with_no_id = [_]MapEntry{ uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .bytes = &sig }), uintKey(1, .{ .map = &no_id }) };
+    try testing.expectError(error.MissingField, parseAssertionResponse(a, try enc(a, &with_no_id)));
+    const no_type = [_]MapEntry{textKey("id", .{ .bytes = &sig })};
+    const with_no_type = [_]MapEntry{ uintKey(2, .{ .bytes = &ad }), uintKey(3, .{ .bytes = &sig }), uintKey(1, .{ .map = &no_type }) };
+    try testing.expectError(error.MissingField, parseAssertionResponse(a, try enc(a, &with_no_type)));
+}
+
+test "attestationObject: canonical CBOR (RFC 8949 4.2.1), nested attStmt keys sorted too" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    // attStmt as the authenticator sent it: "sig" before "alg".
+    const stmt = [_]MapEntry{ textKey("sig", .{ .bytes = &.{0x01} }), textKey("alg", Value.fromI64(-7)) };
+    const obj = try attestationObject(a, .{ .fmt = "packed", .auth_data = &.{ 0xaa, 0xbb }, .att_stmt = .{ .map = &stmt } });
+    // a3 "fmt" "packed" "attStmt" a2 "alg" -7 "sig" h'01' "authData" h'aabb', keys by encoded bytes.
+    const want = [_]u8{
+        0xa3,
+        0x63,
+        'f',
+        'm',
+        't',
+        0x66,
+        'p',
+        'a',
+        'c',
+        'k',
+        'e',
+        'd',
+        0x67,
+        'a',
+        't',
+        't',
+        'S',
+        't',
+        'm',
+        't',
+        0xa2,
+        0x63,
+        'a',
+        'l',
+        'g',
+        0x26,
+        0x63,
+        's',
+        'i',
+        'g',
+        0x41,
+        0x01,
+        0x68,
+        'a',
+        'u',
+        't',
+        'h',
+        'D',
+        'a',
+        't',
+        'a',
+        0x42,
+        0xaa,
+        0xbb,
+    };
+    try testing.expectEqualSlices(u8, &want, obj);
+}
