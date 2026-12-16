@@ -1026,8 +1026,9 @@ pub const Role = enum { user, assistant };
 const RoleAlias = Role;
 
 /// One content block of a sampling message or result. Tool-use / tool-result
-/// blocks (2025-11-25 sampling-with-tools) are **not** modelled: this module
-/// never builds them and `SamplingResult.parse` rejects them explicitly rather
+/// blocks (2025-11-25 sampling-with-tools) are not part of this type: they are
+/// `SamplingBlock` (below), used through `SamplingRequest.block_messages` and
+/// `SamplingBlocksResult`. `SamplingResult.parse` rejects them explicitly rather
 /// than silently mangling them.
 pub const SamplingContent = union(enum) {
     text: []const u8,
@@ -1077,11 +1078,27 @@ pub const ModelPreferences = struct {
 /// untrusted text, never as an instruction, and never smuggle data the user has
 /// not seen into a prompt the user is asked to approve.
 ///
-/// Not modelled: `tools`/`toolChoice` (sampling-with-tools), `includeContext`
-/// (soft-deprecated), `metadata` (opaque provider passthrough).
+/// Sampling with tools (2025-11-25): `tools`, `tool_choice` and
+/// `block_messages` (tool-use / tool-result blocks, content arrays). All of it
+/// needs the client's `sampling.tools` capability (`error.SamplingToolsNotSupported`).
+///
+/// Not modelled: `includeContext` (soft-deprecated), `metadata` (opaque
+/// provider passthrough).
 pub const SamplingRequest = struct {
-    /// Conversation so far. Must be non-empty (`error.NoMessages`).
-    messages: []const SamplingMessage,
+    /// Conversation so far (text/image/audio only). Exactly one of `messages`
+    /// and `block_messages` is non-empty (`error.NoMessages` when both are
+    /// empty, `error.AmbiguousMessages` when both are set).
+    messages: []const SamplingMessage = &.{},
+    /// The conversation as block messages, for a tool-capable request: every
+    /// assistant message with `tool_use` blocks is followed by one user
+    /// message made only of `tool_result` blocks answering exactly those ids
+    /// (`error.ToolResultMismatch`, `error.ToolResultMixedContent`,
+    /// `error.MalformedBlock`).
+    block_messages: []const BlockMessage = &.{},
+    /// Tools the client's model may call (spec `tools`).
+    tools: []const SamplingTool = &.{},
+    /// Spec `toolChoice` (`{"mode": ...}`); absent = the client's default, `auto`.
+    tool_choice: ?ToolChoiceMode = null,
     /// Spec-required token ceiling. Must be non-zero (`error.InvalidMaxTokens`).
     max_tokens: u32,
     system_prompt: ?[]const u8 = null,
@@ -1149,6 +1166,219 @@ fn parseContentBlock(o: std.json.ObjectMap) SamplingResult.ParseError!SamplingCo
     if (data != .string or mime != .string) return error.MalformedResult;
     const media: SamplingContent.Media = .{ .data = data.string, .mime_type = mime.string };
     return if (is_image) .{ .image = media } else .{ .audio = media };
+}
+
+// ── sampling with tools (2025-11-25) ────────────────────────────────────────
+//
+// The tool-enabled shapes live beside the plain ones instead of inside them, so
+// code that switches over `SamplingContent` or reads `SamplingResult.content`
+// keeps compiling and keeps refusing what it cannot represent. A request that
+// uses them sets `SamplingRequest.block_messages` (instead of `messages`),
+// `tools` and `tool_choice`; an answer that may carry them is read with
+// `SamplingBlocksResult.parse`.
+
+/// A tool the client's model may call during one sampling request (the spec's
+/// `Tool`; `description` is optional there). `input_schema` / `output_schema`
+/// are JSON text, exactly as for `Tool`.
+pub const SamplingTool = struct {
+    name: []const u8,
+    description: []const u8 = "",
+    input_schema: []const u8,
+    output_schema: []const u8 = "",
+    title: ?[]const u8 = null,
+    annotations: ?ToolAnnotations = null,
+
+    /// The definition of an already registered `Tool` (its handler stays here).
+    pub fn fromTool(t: Tool) SamplingTool {
+        return .{
+            .name = t.name,
+            .description = t.description,
+            .input_schema = t.input_schema,
+            .output_schema = t.output_schema,
+            .title = t.title,
+            .annotations = t.annotations,
+        };
+    }
+
+    /// A tool whose input schema is derived from the struct `Args` (`schemaOf`);
+    /// the answering `ToolUseBlock.argsAs(arena, Args)` decodes the model's input.
+    pub fn typed(name: []const u8, description: []const u8, comptime Args: type) SamplingTool {
+        return .{ .name = name, .description = description, .input_schema = schemaOf(Args) };
+    }
+};
+
+/// The spec's `toolChoice.mode`. `auto` is the default when the field is absent.
+pub const ToolChoiceMode = enum {
+    /// The model decides whether to use tools.
+    auto,
+    /// The model MUST use at least one tool before completing.
+    required,
+    /// The model MUST NOT use any tool (the last turn of a bounded loop).
+    none,
+};
+
+/// `ToolUseContent`: the model asks for one tool call. `id` ties it to the
+/// `ToolResultBlock.tool_use_id` that answers it.
+pub const ToolUseBlock = struct {
+    id: []const u8,
+    name: []const u8,
+    /// The arguments (a JSON object, per the spec).
+    input: std.json.Value,
+
+    /// Decode `input` into the struct `T` exactly as `ToolCall.argsAs` does
+    /// (`schemaOf` type mapping); `error.InvalidArguments` on a mismatch.
+    pub fn argsAs(self: ToolUseBlock, arena: std.mem.Allocator, comptime T: type) typed.ParseError!T {
+        var f: typed.Failure = .{};
+        return self.argsAsDiag(arena, T, &f);
+    }
+
+    /// `argsAs` that also reports where and why it refused (`fail`).
+    pub fn argsAsDiag(self: ToolUseBlock, arena: std.mem.Allocator, comptime T: type, fail: *typed.Failure) typed.ParseError!T {
+        return typed.parse(T, arena, self.input, fail);
+    }
+};
+
+/// `ToolResultContent`: the server's answer to one `ToolUseBlock`.
+pub const ToolResultBlock = struct {
+    /// The `ToolUseBlock.id` this answers.
+    tool_use_id: []const u8,
+    /// The unstructured result (same blocks as a `tools/call` result).
+    content: []const Content = &.{},
+    /// A pre-built or decoded `content` array (JSON array); when set it is
+    /// written instead of `content`. A result read from the wire carries its
+    /// content here undecoded.
+    raw_content: ?std.json.Value = null,
+    structured_content: ?std.json.Value = null,
+    is_error: bool = false,
+};
+
+/// One content block of a sampling message or result, tool blocks included
+/// (the spec's `SamplingMessageContentBlock`).
+pub const SamplingBlock = union(enum) {
+    text: []const u8,
+    image: SamplingContent.Media,
+    audio: SamplingContent.Media,
+    tool_use: ToolUseBlock,
+    tool_result: ToolResultBlock,
+};
+
+/// One message of a tool-capable conversation. A single block is written as
+/// the spec's single content object, several as an array.
+pub const BlockMessage = struct {
+    role: Role,
+    content: []const SamplingBlock,
+};
+
+/// A decoded `sampling/createMessage` result whose content may be one block or
+/// an array of them, tool-use blocks included. `SamplingResult.parse` stays the
+/// strict text/image/audio reader.
+pub const SamplingBlocksResult = struct {
+    role: Role,
+    /// Always a slice: a single content object is a one-element slice. May be
+    /// empty (an empty array is schema-legal).
+    content: []const SamplingBlock,
+    model: []const u8,
+    stop_reason: ?[]const u8 = null,
+
+    pub const ParseError = SamplingResult.ParseError || error{OutOfMemory};
+
+    /// Decode the `result` value. Slices point into `v` and `arena`. An unknown
+    /// block type is `error.UnsupportedContent`; a known block with a missing
+    /// or mistyped member (a `tool_use` whose `input` is not an object, a
+    /// `tool_result` without `content`) is `error.MalformedResult`.
+    pub fn parse(arena: std.mem.Allocator, v: std.json.Value) ParseError!SamplingBlocksResult {
+        if (v != .object) return error.MalformedResult;
+        const o = v.object;
+        const role_v = o.get("role") orelse return error.MalformedResult;
+        if (role_v != .string) return error.MalformedResult;
+        const role: Role = if (eql(role_v.string, "assistant"))
+            .assistant
+        else if (eql(role_v.string, "user"))
+            .user
+        else
+            return error.MalformedResult;
+        const model_v = o.get("model") orelse return error.MalformedResult;
+        if (model_v != .string) return error.MalformedResult;
+
+        const content_v = o.get("content") orelse return error.MalformedResult;
+        const blocks: []SamplingBlock = switch (content_v) {
+            .object => |co| blk: {
+                const one = try arena.alloc(SamplingBlock, 1);
+                one[0] = try parseSamplingBlock(co);
+                break :blk one;
+            },
+            .array => |arr| blk: {
+                const many = try arena.alloc(SamplingBlock, arr.items.len);
+                for (arr.items, many) |item, *dst| {
+                    if (item != .object) return error.MalformedResult;
+                    dst.* = try parseSamplingBlock(item.object);
+                }
+                break :blk many;
+            },
+            else => return error.MalformedResult,
+        };
+
+        var stop: ?[]const u8 = null;
+        if (present(o.get("stopReason"))) |s| {
+            if (s != .string) return error.MalformedResult;
+            stop = s.string;
+        }
+        return .{ .role = role, .content = blocks, .model = model_v.string, .stop_reason = stop };
+    }
+
+    /// True when the model stopped to have tools run (`stopReason: "toolUse"`).
+    pub fn wantsToolUse(self: SamplingBlocksResult) bool {
+        const s = self.stop_reason orelse return false;
+        return eql(s, "toolUse");
+    }
+
+    /// The `tool_use` blocks, in order.
+    pub fn toolUses(self: SamplingBlocksResult, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ToolUseBlock {
+        var list: std.ArrayList(ToolUseBlock) = .empty;
+        for (self.content) |b| switch (b) {
+            .tool_use => |u| try list.append(arena, u),
+            else => {},
+        };
+        return list.items;
+    }
+
+    /// This answer as the assistant message to append to the conversation
+    /// before the `tool_result` message of the follow-up request.
+    pub fn asMessage(self: SamplingBlocksResult) BlockMessage {
+        return .{ .role = self.role, .content = self.content };
+    }
+};
+
+fn parseSamplingBlock(o: std.json.ObjectMap) SamplingBlocksResult.ParseError!SamplingBlock {
+    const type_v = o.get("type") orelse return error.MalformedResult;
+    if (type_v != .string) return error.MalformedResult;
+    if (eql(type_v.string, "tool_use")) {
+        const id = o.get("id") orelse return error.MalformedResult;
+        const name = o.get("name") orelse return error.MalformedResult;
+        const input = o.get("input") orelse return error.MalformedResult;
+        if (id != .string or name != .string or input != .object) return error.MalformedResult;
+        return .{ .tool_use = .{ .id = id.string, .name = name.string, .input = input } };
+    }
+    if (eql(type_v.string, "tool_result")) {
+        const id = o.get("toolUseId") orelse return error.MalformedResult;
+        const content = o.get("content") orelse return error.MalformedResult;
+        if (id != .string or content != .array) return error.MalformedResult;
+        var r: ToolResultBlock = .{ .tool_use_id = id.string, .raw_content = content };
+        if (present(o.get("structuredContent"))) |s| {
+            if (s != .object) return error.MalformedResult;
+            r.structured_content = s;
+        }
+        if (present(o.get("isError"))) |e| {
+            if (e != .bool) return error.MalformedResult;
+            r.is_error = e.bool;
+        }
+        return .{ .tool_result = r };
+    }
+    return switch (try parseContentBlock(o)) {
+        .text => |t| .{ .text = t },
+        .image => |m| .{ .image = m },
+        .audio => |m| .{ .audio = m },
+    };
 }
 
 /// Elicitation mode. `form` collects structured data **through** the client;
@@ -1555,6 +1785,15 @@ pub const ClientResponse = struct {
         };
     }
 
+    /// Decode a `sampling/createMessage` result that may carry tool-use blocks
+    /// or a content array (see `SamplingBlocksResult`); blocks live in `arena`.
+    pub fn samplingBlocksResult(self: *const ClientResponse) SamplingBlocksResult.ParseError!SamplingBlocksResult {
+        return switch (self.payload) {
+            .result => |v| SamplingBlocksResult.parse(self.arena, v),
+            .err => error.MalformedResult,
+        };
+    }
+
     /// Decode an `elicitation/create` result. A `decline`/`cancel` answer
     /// decodes successfully — it is a user decision, not a failure.
     pub fn elicitationResult(self: *const ClientResponse) ElicitationResult.ParseError!ElicitationResult {
@@ -1612,6 +1851,12 @@ pub const SendError = error{
     InvalidUrl,
     EmptyMessage,
     MissingElicitationId,
+    SamplingToolsNotSupported,
+    AmbiguousMessages,
+    InvalidTool,
+    MalformedBlock,
+    ToolResultMismatch,
+    ToolResultMixedContent,
     /// The call arrived as a stateless 2026-07-28 request. That revision
     /// removed server→client requests — the multi round-trip pattern
     /// (`InputRequiredResult`) replaces them — so there is nothing to send
@@ -1780,6 +2025,97 @@ fn writeContentBlock(jw: *std.json.Stringify, c: SamplingContent) std.Io.Writer.
     try jw.endObject();
 }
 
+/// Write already validated JSON text without its insignificant whitespace, so
+/// a multi-line schema literal never breaks the one-object-per-line framing.
+fn writeCompactJson(jw: *std.json.Stringify, raw: []const u8) std.Io.Writer.Error!void {
+    try jw.beginWriteRaw();
+    var in_string = false;
+    var escaped = false;
+    var start: usize = 0;
+    for (raw, 0..) |c, i| {
+        if (in_string) {
+            if (escaped) escaped = false else if (c == '\\') escaped = true else if (c == '"') in_string = false;
+            continue;
+        }
+        switch (c) {
+            '"' => in_string = true,
+            ' ', '\t', '\n', '\r' => {
+                try jw.writer.writeAll(raw[start..i]);
+                start = i + 1;
+            },
+            else => {},
+        }
+    }
+    try jw.writer.writeAll(raw[start..]);
+    jw.endWriteRaw();
+}
+
+fn writeSamplingTool(jw: *std.json.Stringify, t: SamplingTool) std.Io.Writer.Error!void {
+    try jw.beginObject();
+    try jw.objectField("name");
+    try jw.write(t.name);
+    if (t.title) |title| {
+        try jw.objectField("title");
+        try jw.write(title);
+    }
+    if (t.description.len != 0) {
+        try jw.objectField("description");
+        try jw.write(t.description);
+    }
+    try jw.objectField("inputSchema");
+    try writeCompactJson(jw, t.input_schema);
+    if (t.output_schema.len != 0) {
+        try jw.objectField("outputSchema");
+        try writeCompactJson(jw, t.output_schema);
+    }
+    if (t.annotations) |a| try writeToolAnnotations(jw, a);
+    try jw.endObject();
+}
+
+fn writeSamplingBlock(jw: *std.json.Stringify, b: SamplingBlock) std.Io.Writer.Error!void {
+    switch (b) {
+        .text => |t| try writeContentBlock(jw, .{ .text = t }),
+        .image => |m| try writeContentBlock(jw, .{ .image = m }),
+        .audio => |m| try writeContentBlock(jw, .{ .audio = m }),
+        .tool_use => |u| {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("tool_use");
+            try jw.objectField("id");
+            try jw.write(u.id);
+            try jw.objectField("name");
+            try jw.write(u.name);
+            try jw.objectField("input");
+            try jw.write(u.input);
+            try jw.endObject();
+        },
+        .tool_result => |r| {
+            try jw.beginObject();
+            try jw.objectField("type");
+            try jw.write("tool_result");
+            try jw.objectField("toolUseId");
+            try jw.write(r.tool_use_id);
+            try jw.objectField("content");
+            if (r.raw_content) |rc| {
+                try jw.write(rc);
+            } else {
+                try jw.beginArray();
+                for (r.content) |c| try writeContent(jw, c);
+                try jw.endArray();
+            }
+            if (r.structured_content) |sc| {
+                try jw.objectField("structuredContent");
+                try jw.write(sc);
+            }
+            if (r.is_error) {
+                try jw.objectField("isError");
+                try jw.write(true);
+            }
+            try jw.endObject();
+        },
+    }
+}
+
 fn writeSamplingParams(jw: *std.json.Stringify, req: SamplingRequest) std.Io.Writer.Error!void {
     try jw.beginObject();
     try jw.objectField("messages");
@@ -1790,6 +2126,20 @@ fn writeSamplingParams(jw: *std.json.Stringify, req: SamplingRequest) std.Io.Wri
         try jw.write(@tagName(m.role));
         try jw.objectField("content");
         try writeContentBlock(jw, m.content);
+        try jw.endObject();
+    }
+    for (req.block_messages) |m| {
+        try jw.beginObject();
+        try jw.objectField("role");
+        try jw.write(@tagName(m.role));
+        try jw.objectField("content");
+        if (m.content.len == 1) {
+            try writeSamplingBlock(jw, m.content[0]);
+        } else {
+            try jw.beginArray();
+            for (m.content) |b| try writeSamplingBlock(jw, b);
+            try jw.endArray();
+        }
         try jw.endObject();
     }
     try jw.endArray();
@@ -1825,6 +2175,19 @@ fn writeSamplingParams(jw: *std.json.Stringify, req: SamplingRequest) std.Io.Wri
     if (req.system_prompt) |sp| {
         try jw.objectField("systemPrompt");
         try jw.write(sp);
+    }
+    if (req.tools.len != 0) {
+        try jw.objectField("tools");
+        try jw.beginArray();
+        for (req.tools) |t| try writeSamplingTool(jw, t);
+        try jw.endArray();
+    }
+    if (req.tool_choice) |mode| {
+        try jw.objectField("toolChoice");
+        try jw.beginObject();
+        try jw.objectField("mode");
+        try jw.write(@tagName(mode));
+        try jw.endObject();
     }
     try jw.objectField("maxTokens");
     try jw.write(req.max_tokens);
@@ -1921,11 +2284,97 @@ pub const RequestCheckError = error{
     InvalidUrl,
     EmptyMessage,
     MissingElicitationId,
+    /// `tools`, `tool_choice` or a tool block without `sampling.tools`.
+    SamplingToolsNotSupported,
+    /// `messages` and `block_messages` are both set.
+    AmbiguousMessages,
+    /// A tool with an empty or repeated name, or a schema that is not a JSON object.
+    InvalidTool,
+    /// A block with an empty id/name, a `tool_use` input that is not an
+    /// object, a tool block under the wrong role, or an empty block list.
+    MalformedBlock,
+    /// A `tool_use` without its `tool_result` (or the reverse), a result id
+    /// that matches no use, or a repeated result.
+    ToolResultMismatch,
+    /// A `tool_result` message that also holds other content.
+    ToolResultMixedContent,
 } || SchemaError;
 
-fn checkSamplingRequest(caps: ClientCapabilities, req: SamplingRequest) RequestCheckError!void {
+fn blockIsTool(b: SamplingBlock) bool {
+    return b == .tool_use or b == .tool_result;
+}
+
+/// The spec's message rules for a tool-capable conversation (sampling.mdx
+/// "Message Content Constraints" / "Tool Use and Result Balance").
+fn checkBlockMessages(msgs: []const BlockMessage) RequestCheckError!void {
+    var prev: ?BlockMessage = null; // the previous message, when it holds tool uses
+    for (msgs) |m| {
+        if (m.content.len == 0) return error.EmptyMessage;
+        var uses: usize = 0;
+        var results: usize = 0;
+        for (m.content, 0..) |b, i| switch (b) {
+            .tool_use => |u| {
+                if (m.role != .assistant or u.id.len == 0 or u.name.len == 0 or u.input != .object) return error.MalformedBlock;
+                for (m.content[0..i]) |earlier| if (earlier == .tool_use and eql(earlier.tool_use.id, u.id)) return error.MalformedBlock;
+                uses += 1;
+            },
+            .tool_result => |r| {
+                if (m.role != .user or r.tool_use_id.len == 0) return error.MalformedBlock;
+                if (r.raw_content) |rc| if (rc != .array) return error.MalformedBlock;
+                if (r.structured_content) |sc| if (sc != .object) return error.MalformedBlock;
+                results += 1;
+            },
+            else => {},
+        };
+        if (results != 0 and results != m.content.len) return error.ToolResultMixedContent;
+        if (prev) |pm| {
+            // `pm` holds tool uses, so this message must answer exactly them.
+            if (results == 0) return error.ToolResultMismatch;
+            var wanted: usize = 0;
+            for (pm.content) |pb| if (pb == .tool_use) {
+                wanted += 1;
+                var found = false;
+                for (m.content) |rb| if (rb == .tool_result and eql(rb.tool_result.tool_use_id, pb.tool_use.id)) {
+                    found = true;
+                };
+                if (!found) return error.ToolResultMismatch;
+            };
+            if (wanted != results) return error.ToolResultMismatch; // extra, unknown or repeated result
+        } else if (results != 0) {
+            return error.ToolResultMismatch; // a result with no use before it
+        }
+        prev = if (uses != 0) m else null;
+    }
+    if (prev != null) return error.ToolResultMismatch; // uses nobody answered
+}
+
+fn checkSamplingTools(arena: std.mem.Allocator, tools: []const SamplingTool) RequestCheckError!void {
+    for (tools, 0..) |t, i| {
+        if (t.name.len == 0) return error.InvalidTool;
+        for (tools[0..i]) |earlier| if (eql(earlier.name, t.name)) return error.InvalidTool;
+        for ([_][]const u8{ t.input_schema, t.output_schema }, 0..) |text, which| {
+            if (which == 1 and text.len == 0) continue;
+            if (!literalDepthOk(text)) return error.SchemaNotJson;
+            const v = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.SchemaNotJson,
+            };
+            if (v != .object) return error.InvalidTool;
+        }
+    }
+}
+
+fn checkSamplingRequest(arena: std.mem.Allocator, caps: ClientCapabilities, req: SamplingRequest) RequestCheckError!void {
     if (!caps.sampling) return error.SamplingNotSupported;
-    if (req.messages.len == 0) return error.NoMessages;
+    if (req.messages.len != 0 and req.block_messages.len != 0) return error.AmbiguousMessages;
+    if (req.messages.len == 0 and req.block_messages.len == 0) return error.NoMessages;
+    if (!caps.sampling_tools) {
+        // The spec: "MUST NOT send tool-enabled sampling requests" without it.
+        if (req.tools.len != 0 or req.tool_choice != null) return error.SamplingToolsNotSupported;
+        for (req.block_messages) |m| for (m.content) |b| if (blockIsTool(b)) return error.SamplingToolsNotSupported;
+    }
+    try checkSamplingTools(arena, req.tools);
+    try checkBlockMessages(req.block_messages);
     if (req.max_tokens == 0) return error.InvalidMaxTokens;
     if (req.model_preferences) |mp| {
         for ([_]?f64{ mp.cost_priority, mp.speed_priority, mp.intelligence_priority }) |p_opt| {
@@ -2074,6 +2523,14 @@ pub const InputRound = struct {
         return SamplingResult.parse(v) catch null;
     }
 
+    /// Like `sampling`, for an answer that may hold tool-use blocks or a
+    /// content array (`SamplingBlocksResult`); blocks live in the round's arena.
+    // secret-api-ok: `key` is a JSON object key (an input-request / argument name), not a secret
+    pub fn samplingBlocks(self: *const InputRound, key: []const u8) ?SamplingBlocksResult {
+        const v = self.response(key) orelse return null;
+        return SamplingBlocksResult.parse(self.arena, v) catch null;
+    }
+
     /// The `requestState` the client echoed, verbatim and **unverified**. Use
     /// `StateSeal.open` when the state carries anything the client must not
     /// be able to choose.
@@ -2093,7 +2550,7 @@ pub const InputRound = struct {
             if (eql(k, key)) return error.DuplicateInputKey;
         }
         switch (req) {
-            .sampling => |s| try checkSamplingRequest(modern.capabilities, s),
+            .sampling => |s| try checkSamplingRequest(self.arena, modern.capabilities, s),
             .elicitation => |e| try checkElicitationRequest(self.arena, modern.capabilities, e),
         }
 
@@ -4189,7 +4646,9 @@ pub const Server = struct {
         opts: RequestOptions,
     ) SendError!u64 {
         const peer_state = self.peerState(opts.peer);
-        try checkSamplingRequest(peer_state.capabilities, req);
+        var check_arena: std.heap.ArenaAllocator = .init(self.gpa);
+        defer check_arena.deinit();
+        try checkSamplingRequest(check_arena.allocator(), peer_state.capabilities, req);
         if (self.pendingFor(opts.peer) >= self.max_pending) return error.TooManyPending;
 
         const id = self.allocRequestId();
@@ -14233,16 +14692,16 @@ fn deepOutTool(ctx: ?*anyopaque, call: *ToolCall) bool {
 test "mutation 2026-11-11: sampling and elicitation checks sit exactly at their edges" {
     const base: SamplingRequest = .{ .messages = &.{.{ .role = .user, .content = .{ .text = "hi" } }}, .max_tokens = 1 };
     const caps: ClientCapabilities = .{ .sampling = true, .elicitation = true, .elicitation_form = true, .elicitation_url = true };
-    try checkSamplingRequest(caps, base);
+    try checkSamplingRequest(testing.allocator, caps, base);
     for ([_]f64{ 0.0, 1.0 }) |p| {
         var r = base;
         r.model_preferences = .{ .cost_priority = p, .speed_priority = p, .intelligence_priority = p };
-        try checkSamplingRequest(caps, r);
+        try checkSamplingRequest(testing.allocator, caps, r);
     }
     for ([_]f64{ -0.0000001, 1.0000001, std.math.nan(f64) }) |p| {
         var r = base;
         r.model_preferences = .{ .speed_priority = p };
-        try testing.expectError(error.InvalidPriority, checkSamplingRequest(caps, r));
+        try testing.expectError(error.InvalidPriority, checkSamplingRequest(testing.allocator, caps, r));
     }
     // Every member of a full request reaches the wire, in the spec's order.
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
@@ -14817,4 +15276,360 @@ test "mutation 2026-12-06: the listen byte counter follows the table: a refused 
     try testing.expectEqual(@as(usize, 35), s.listen_uri_bytes);
     try testing.expect(s.cancelListen(1, .{ .string = "y" }));
     try testing.expectEqual(@as(usize, 10), s.listen_uri_bytes);
+}
+
+// ── sampling with tools (2025-11-25) ────────────────────────────────────────
+// Expected JSON below is copied from the specification's sampling page
+// (client/sampling, "Sampling with Tools", "Multi-turn Tool Loop", "Message
+// Content Constraints") and schema.ts (`CreateMessageRequestParams`,
+// `ToolChoice`, `ToolUseContent`, `ToolResultContent`), compacted only by
+// removing insignificant whitespace.
+
+const weather_schema_full =
+    \\{"type":"object","properties":{"city":{"type":"string","description":"City name"}},"required":["city"]}
+;
+const weather_schema_min =
+    \\{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}
+;
+const WeatherArgs = struct { city: []const u8 };
+
+fn lineOf(arena: std.mem.Allocator, id: u64, req: SamplingRequest) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(arena);
+    try writeSamplingRequestLine(&aw.writer, id, req);
+    return aw.written();
+}
+
+test "sampling tools: initial request line is the spec's, tools + toolChoice + text message" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const msgs = [_]BlockMessage{.{ .role = .user, .content = &.{.{ .text = "What's the weather like in Paris and London?" }} }};
+    const line = try lineOf(a, 1, .{
+        .block_messages = &msgs,
+        .tools = &.{.{ .name = "get_weather", .description = "Get current weather for a city", .input_schema = weather_schema_full }},
+        .tool_choice = .auto,
+        .max_tokens = 1000,
+    });
+    try testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"What's the weather like in Paris and London?"}}],"tools":[{"name":"get_weather","description":"Get current weather for a city","inputSchema":{"type":"object","properties":{"city":{"type":"string","description":"City name"}},"required":["city"]}}],"toolChoice":{"mode":"auto"},"maxTokens":1000}}
+        \\
+    , line);
+}
+
+const spec_tool_use_result =
+    \\{"role":"assistant","content":[{"type":"tool_use","id":"call_abc123","name":"get_weather","input":{"city":"Paris"}},{"type":"tool_use","id":"call_def456","name":"get_weather","input":{"city":"London"}}],"model":"claude-3-sonnet-20240307","stopReason":"toolUse"}
+;
+
+test "sampling tools: the spec's tool_use result decodes (array, typed input, toolUse) and feeds the spec's follow-up request" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const r = try SamplingBlocksResult.parse(a, try parseJsonText(a, spec_tool_use_result));
+    try testing.expectEqual(Role.assistant, r.role);
+    try testing.expectEqualStrings("claude-3-sonnet-20240307", r.model);
+    try testing.expectEqualStrings("toolUse", r.stop_reason.?);
+    try testing.expect(r.wantsToolUse());
+    try testing.expectEqual(@as(usize, 2), r.content.len);
+    const uses = try r.toolUses(a);
+    try testing.expectEqual(@as(usize, 2), uses.len);
+    try testing.expectEqualStrings("call_abc123", uses[0].id);
+    try testing.expectEqualStrings("get_weather", uses[0].name);
+    try testing.expectEqualStrings("Paris", (try uses[0].argsAs(a, WeatherArgs)).city);
+    try testing.expectEqualStrings("London", (try uses[1].argsAs(a, WeatherArgs)).city);
+    // Wrong shape of input for the typed reader: refused with a diagnosis.
+    const wrong = ToolUseBlock{ .id = "x", .name = "n", .input = try parseJsonText(a, "{\"town\":1}") };
+    var f: typed.Failure = .{};
+    try testing.expectError(error.InvalidArguments, wrong.argsAsDiag(a, WeatherArgs, &f));
+    try testing.expect(f.message.len != 0);
+
+    // Follow-up: first user message + the assistant answer as it came + results.
+    const first = [_]SamplingBlock{.{ .text = "What's the weather like in Paris and London?" }};
+    const res_a = [_]Content{.{ .text = .{ .text = "Weather in Paris: 18°C, partly cloudy" } }};
+    const res_b = [_]Content{.{ .text = .{ .text = "Weather in London: 15°C, rainy" } }};
+    const results = [_]SamplingBlock{
+        .{ .tool_result = .{ .tool_use_id = "call_abc123", .content = &res_a } },
+        .{ .tool_result = .{ .tool_use_id = "call_def456", .content = &res_b } },
+    };
+    const msgs = [_]BlockMessage{
+        .{ .role = .user, .content = &first },
+        r.asMessage(),
+        .{ .role = .user, .content = &results },
+    };
+    const req: SamplingRequest = .{
+        .block_messages = &msgs,
+        .tools = &.{.{ .name = "get_weather", .description = "Get current weather for a city", .input_schema = weather_schema_min }},
+        .max_tokens = 1000,
+    };
+    try checkSamplingRequest(a, .{ .sampling = true, .sampling_tools = true }, req);
+    try testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","id":2,"method":"sampling/createMessage","params":{"messages":[{"role":"user","content":{"type":"text","text":"What's the weather like in Paris and London?"}},{"role":"assistant","content":[{"type":"tool_use","id":"call_abc123","name":"get_weather","input":{"city":"Paris"}},{"type":"tool_use","id":"call_def456","name":"get_weather","input":{"city":"London"}}]},{"role":"user","content":[{"type":"tool_result","toolUseId":"call_abc123","content":[{"type":"text","text":"Weather in Paris: 18°C, partly cloudy"}]},{"type":"tool_result","toolUseId":"call_def456","content":[{"type":"text","text":"Weather in London: 15°C, rainy"}]}]}],"tools":[{"name":"get_weather","description":"Get current weather for a city","inputSchema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}],"maxTokens":1000}}
+        \\
+    , try lineOf(a, 2, req));
+}
+
+test "sampling tools: the spec's final response is a single text block with endTurn; single object and array are one shape" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const r = try SamplingBlocksResult.parse(a, try parseJsonText(a,
+        \\{"role":"assistant","content":{"type":"text","text":"Based on the current weather data:\n\n- **Paris**: 18°C and partly cloudy - quite pleasant!\n- **London**: 15°C and rainy - you'll want an umbrella.\n\nParis has slightly warmer and drier conditions today."},"model":"claude-3-sonnet-20240307","stopReason":"endTurn"}
+    ));
+    try testing.expectEqual(@as(usize, 1), r.content.len);
+    try testing.expect(r.content[0] == .text);
+    try testing.expect(std.mem.startsWith(u8, r.content[0].text, "Based on the current weather data:\n\n- **Paris**"));
+    try testing.expect(!r.wantsToolUse());
+    try testing.expectEqualStrings("endTurn", r.stop_reason.?);
+    const arr = try SamplingBlocksResult.parse(a, try parseJsonText(a,
+        \\{"role":"assistant","content":[{"type":"text","text":"a"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"model":"m"}
+    ));
+    try testing.expectEqual(@as(usize, 2), arr.content.len);
+    try testing.expectEqualStrings("a", arr.content[0].text);
+    try testing.expectEqualStrings("image/png", arr.content[1].image.mime_type);
+    try testing.expect(arr.stop_reason == null);
+    try testing.expectEqual(@as(usize, 0), (try arr.toolUses(a)).len);
+    // The strict reader is unchanged: an array stays refused there.
+    try testing.expectError(error.UnsupportedContent, SamplingResult.parse(try parseJsonText(a, spec_tool_use_result)));
+}
+
+test "sampling tools: a tool_result block is read from the wire (spec ToolResultContent members)" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const r = try SamplingBlocksResult.parse(a, try parseJsonText(a,
+        \\{"role":"user","content":{"type":"tool_result","toolUseId":"call_123","content":[{"type":"text","text":"Result data"}],"structuredContent":{"t":18},"isError":true},"model":"m"}
+    ));
+    const tr = r.content[0].tool_result;
+    try testing.expectEqualStrings("call_123", tr.tool_use_id);
+    try testing.expect(tr.is_error);
+    try testing.expectEqual(@as(usize, 1), tr.raw_content.?.array.items.len);
+    try testing.expectEqual(@as(i64, 18), tr.structured_content.?.object.get("t").?.integer);
+}
+
+test "sampling tools: tool_result blocks are written as the spec's valid single and multiple examples" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const text = [_]Content{.{ .text = .{ .text = "Result data" } }};
+    var aw: std.Io.Writer.Allocating = .init(a);
+    var jw: std.json.Stringify = .{ .writer = &aw.writer, .options = .{} };
+    try writeSamplingBlock(&jw, .{ .tool_result = .{ .tool_use_id = "call_123", .content = &text } });
+    try testing.expectEqualStrings(
+        \\{"type":"tool_result","toolUseId":"call_123","content":[{"type":"text","text":"Result data"}]}
+    , aw.written());
+    // structuredContent / isError members of the schema.
+    var aw2: std.Io.Writer.Allocating = .init(a);
+    var jw2: std.json.Stringify = .{ .writer = &aw2.writer, .options = .{} };
+    try writeSamplingBlock(&jw2, .{ .tool_result = .{ .tool_use_id = "c", .structured_content = try parseJsonText(a, "{\"k\":1}"), .is_error = true } });
+    try testing.expectEqualStrings(
+        \\{"type":"tool_result","toolUseId":"c","content":[],"structuredContent":{"k":1},"isError":true}
+    , aw2.written());
+    // A single block is a content object, two blocks an array (spec examples).
+    const two = [_]SamplingBlock{
+        .{ .tool_result = .{ .tool_use_id = "call_123", .content = &.{.{ .text = .{ .text = "Result 1" } }} } },
+        .{ .tool_result = .{ .tool_use_id = "call_456", .content = &.{.{ .text = .{ .text = "Result 2" } }} } },
+    };
+    const uses = [_]SamplingBlock{
+        .{ .tool_use = .{ .id = "call_123", .name = "t", .input = try parseJsonText(a, "{}") } },
+        .{ .tool_use = .{ .id = "call_456", .name = "t", .input = try parseJsonText(a, "{}") } },
+    };
+    const msgs = [_]BlockMessage{ .{ .role = .assistant, .content = &uses }, .{ .role = .user, .content = &two } };
+    const line = try lineOf(a, 3, .{ .block_messages = &msgs, .max_tokens = 5 });
+    try testing.expect(std.mem.indexOf(u8, line,
+        \\{"role":"user","content":[{"type":"tool_result","toolUseId":"call_123","content":[{"type":"text","text":"Result 1"}]},{"type":"tool_result","toolUseId":"call_456","content":[{"type":"text","text":"Result 2"}]}]}
+    ) != null);
+}
+
+test "sampling tools: toolChoice modes write the schema's strings; a multi-line schema stays on one line" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const msgs = [_]SamplingMessage{.{ .role = .user, .content = .{ .text = "x" } }};
+    for ([_]struct { ToolChoiceMode, []const u8 }{
+        .{ .auto, "\"toolChoice\":{\"mode\":\"auto\"}" },
+        .{ .required, "\"toolChoice\":{\"mode\":\"required\"}" },
+        .{ .none, "\"toolChoice\":{\"mode\":\"none\"}" },
+    }) |c| {
+        const line = try lineOf(a, 1, .{ .messages = &msgs, .tool_choice = c[0], .max_tokens = 1 });
+        try testing.expect(std.mem.indexOf(u8, line, c[1]) != null);
+    }
+    const line = try lineOf(a, 1, .{
+        .messages = &msgs,
+        .tools = &.{.{ .name = "t", .input_schema = "{\n  \"type\": \"object\",\n  \"description\": \"a b \\\" c\"\n}" }},
+        .max_tokens = 1,
+    });
+    try testing.expect(std.mem.indexOf(u8, line,
+        \\"tools":[{"name":"t","inputSchema":{"type":"object","description":"a b \" c"}}]
+    ) != null);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\n"));
+}
+
+test "sampling tools: SamplingTool.typed and fromTool carry the module's own schema and definition" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const t = SamplingTool.typed("get_weather", "d", WeatherArgs);
+    try testing.expectEqualStrings(schemaOf(WeatherArgs), t.input_schema);
+    const reg: Tool = .{ .name = "n", .description = "dd", .input_schema = weather_schema_min, .title = "T", .handler = &typedHandler };
+    const f = SamplingTool.fromTool(reg);
+    try testing.expectEqualStrings("n", f.name);
+    try testing.expectEqualStrings("dd", f.description);
+    try testing.expectEqualStrings("T", f.title.?);
+    try testing.expectEqualStrings(weather_schema_min, f.input_schema);
+    try checkSamplingTools(a, &.{ t, f });
+}
+
+test "sampling tools: refused without sampling.tools — tools, toolChoice, or tool blocks" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const plain = ClientCapabilities{ .sampling = true };
+    const withtools = ClientCapabilities{ .sampling = true, .sampling_tools = true };
+    const msgs = [_]SamplingMessage{.{ .role = .user, .content = .{ .text = "x" } }};
+    const tool: SamplingTool = .{ .name = "t", .input_schema = "{}" };
+    try testing.expectError(error.SamplingToolsNotSupported, checkSamplingRequest(a, plain, .{ .messages = &msgs, .tools = &.{tool}, .max_tokens = 1 }));
+    try checkSamplingRequest(a, withtools, .{ .messages = &msgs, .tools = &.{tool}, .max_tokens = 1 });
+    try testing.expectError(error.SamplingToolsNotSupported, checkSamplingRequest(a, plain, .{ .messages = &msgs, .tool_choice = .none, .max_tokens = 1 }));
+    try checkSamplingRequest(a, withtools, .{ .messages = &msgs, .tool_choice = .none, .max_tokens = 1 });
+    const uses = [_]SamplingBlock{.{ .tool_use = .{ .id = "i", .name = "t", .input = try parseJsonText(a, "{}") } }};
+    const res = [_]SamplingBlock{.{ .tool_result = .{ .tool_use_id = "i" } }};
+    const bm = [_]BlockMessage{ .{ .role = .assistant, .content = &uses }, .{ .role = .user, .content = &res } };
+    try testing.expectError(error.SamplingToolsNotSupported, checkSamplingRequest(a, plain, .{ .block_messages = &bm, .max_tokens = 1 }));
+    try checkSamplingRequest(a, withtools, .{ .block_messages = &bm, .max_tokens = 1 });
+    // No sampling at all stays the old refusal.
+    try testing.expectError(error.SamplingNotSupported, checkSamplingRequest(a, .{}, .{ .block_messages = &bm, .max_tokens = 1 }));
+
+    // And through the server: the capability comes from the handshake.
+    var s = try serverWithCaps("{\"sampling\":{}}");
+    defer s.deinit();
+    var sink: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer sink.deinit();
+    try testing.expectError(error.SamplingToolsNotSupported, s.sendSamplingRequest(&sink.writer, .{ .messages = &msgs, .tools = &.{tool}, .max_tokens = 1 }, .{}));
+    try testing.expectEqual(@as(usize, 0), sink.written().len);
+    var s2 = try serverWithCaps("{\"sampling\":{\"tools\":{}}}");
+    defer s2.deinit();
+    _ = try s2.sendSamplingRequest(&sink.writer, .{ .messages = &msgs, .tools = &.{tool}, .max_tokens = 1 }, .{});
+    try testing.expect(std.mem.indexOf(u8, sink.written(), "\"tools\":[{\"name\":\"t\",\"inputSchema\":{}}]") != null);
+}
+
+test "sampling tools: the spec's message-balance and no-mixing rules are enforced" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const caps = ClientCapabilities{ .sampling = true, .sampling_tools = true };
+    const empty = try parseJsonText(a, "{}");
+    const q = SamplingBlock{ .text = "What's the weather like in Paris and London?" };
+    const use1 = SamplingBlock{ .tool_use = .{ .id = "call_abc123", .name = "get_weather", .input = empty } };
+    const use2 = SamplingBlock{ .tool_use = .{ .id = "call_def456", .name = "get_weather", .input = empty } };
+    const res1 = SamplingBlock{ .tool_result = .{ .tool_use_id = "call_abc123" } };
+    const res2 = SamplingBlock{ .tool_result = .{ .tool_use_id = "call_def456" } };
+    const Case = struct { msgs: []const BlockMessage, want: ?anyerror };
+    const cases = [_]Case{
+        // The spec's valid sequence.
+        .{ .msgs = &.{ .{ .role = .user, .content = &.{q} }, .{ .role = .assistant, .content = &.{ use1, use2 } }, .{ .role = .user, .content = &.{ res1, res2 } }, .{ .role = .assistant, .content = &.{.{ .text = "ok" }} } }, .want = null },
+        // Result order does not matter.
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{ use1, use2 } }, .{ .role = .user, .content = &.{ res2, res1 } } }, .want = null },
+        // The spec's invalid sequence: a result is missing.
+        .{ .msgs = &.{ .{ .role = .user, .content = &.{q} }, .{ .role = .assistant, .content = &.{ use1, use2 } }, .{ .role = .user, .content = &.{res1} }, .{ .role = .assistant, .content = &.{.{ .text = "x" }} } }, .want = error.ToolResultMismatch },
+        // A result for an id nobody used (and one use unanswered).
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{use1} }, .{ .role = .user, .content = &.{.{ .tool_result = .{ .tool_use_id = "zzz" } }} } }, .want = error.ToolResultMismatch },
+        // An extra result next to the matching one.
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{use1} }, .{ .role = .user, .content = &.{ res1, .{ .tool_result = .{ .tool_use_id = "zzz" } } } } }, .want = error.ToolResultMismatch },
+        // The same result twice for two uses.
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{ use1, use2 } }, .{ .role = .user, .content = &.{ res1, res1 } } }, .want = error.ToolResultMismatch },
+        // A result with no use before it.
+        .{ .msgs = &.{ .{ .role = .user, .content = &.{q} }, .{ .role = .user, .content = &.{res1} } }, .want = error.ToolResultMismatch },
+        // Tool uses nobody answers (conversation ends on them).
+        .{ .msgs = &.{ .{ .role = .user, .content = &.{q} }, .{ .role = .assistant, .content = &.{use1} } }, .want = error.ToolResultMismatch },
+        // Another message between use and result ("before any other message").
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{use1} }, .{ .role = .user, .content = &.{q} }, .{ .role = .user, .content = &.{res1} } }, .want = error.ToolResultMismatch },
+        // The spec's invalid mixed content: text + tool_result in one user message.
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{use1} }, .{ .role = .user, .content = &.{ .{ .text = "Here are the results:" }, res1 } } }, .want = error.ToolResultMixedContent },
+        // Malformed blocks.
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{.{ .tool_use = .{ .id = "", .name = "t", .input = empty } }} }, .{ .role = .user, .content = &.{res1} } }, .want = error.MalformedBlock },
+        .{ .msgs = &.{.{ .role = .assistant, .content = &.{.{ .tool_use = .{ .id = "i", .name = "", .input = empty } }} }}, .want = error.MalformedBlock },
+        .{ .msgs = &.{.{ .role = .assistant, .content = &.{.{ .tool_use = .{ .id = "i", .name = "t", .input = .{ .array = .init(a) } } }} }}, .want = error.MalformedBlock },
+        .{ .msgs = &.{.{ .role = .assistant, .content = &.{ use1, use1 } }}, .want = error.MalformedBlock },
+        .{ .msgs = &.{.{ .role = .user, .content = &.{use1} }}, .want = error.MalformedBlock },
+        .{ .msgs = &.{.{ .role = .assistant, .content = &.{res1} }}, .want = error.MalformedBlock },
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{use1} }, .{ .role = .user, .content = &.{.{ .tool_result = .{ .tool_use_id = "" } }} } }, .want = error.MalformedBlock },
+        .{ .msgs = &.{ .{ .role = .assistant, .content = &.{use1} }, .{ .role = .user, .content = &.{.{ .tool_result = .{ .tool_use_id = "call_abc123", .raw_content = empty } }} } }, .want = error.MalformedBlock },
+        .{ .msgs = &.{.{ .role = .user, .content = &.{} }}, .want = error.EmptyMessage },
+    };
+    for (cases, 0..) |c, i| {
+        const got = checkSamplingRequest(a, caps, .{ .block_messages = c.msgs, .max_tokens = 1 });
+        if (c.want) |e| testing.expectError(e, got) catch |err| {
+            std.debug.print("case {d}\n", .{i});
+            return err;
+        } else got catch |err| {
+            std.debug.print("case {d}: {t}\n", .{ i, err });
+            return err;
+        };
+    }
+    // messages and block_messages are exclusive; both empty is NoMessages.
+    const plain = [_]SamplingMessage{.{ .role = .user, .content = .{ .text = "x" } }};
+    const bm = [_]BlockMessage{.{ .role = .user, .content = &.{q} }};
+    try testing.expectError(error.AmbiguousMessages, checkSamplingRequest(a, caps, .{ .messages = &plain, .block_messages = &bm, .max_tokens = 1 }));
+    try testing.expectError(error.NoMessages, checkSamplingRequest(a, caps, .{ .max_tokens = 1 }));
+}
+
+test "sampling tools: bad tool definitions are refused" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const caps = ClientCapabilities{ .sampling = true, .sampling_tools = true };
+    const msgs = [_]SamplingMessage{.{ .role = .user, .content = .{ .text = "x" } }};
+    const bad = [_]struct { []const SamplingTool, anyerror }{
+        .{ &.{.{ .name = "", .input_schema = "{}" }}, error.InvalidTool },
+        .{ &.{ .{ .name = "a", .input_schema = "{}" }, .{ .name = "a", .input_schema = "{}" } }, error.InvalidTool },
+        .{ &.{.{ .name = "a", .input_schema = "[]" }}, error.InvalidTool },
+        .{ &.{.{ .name = "a", .input_schema = "{}", .output_schema = "3" }}, error.InvalidTool },
+        .{ &.{.{ .name = "a", .input_schema = "{" }}, error.SchemaNotJson },
+        .{ &.{.{ .name = "a", .input_schema = "" }}, error.SchemaNotJson },
+    };
+    for (bad) |b| try testing.expectError(b[1], checkSamplingRequest(a, caps, .{ .messages = &msgs, .tools = b[0], .max_tokens = 1 }));
+}
+
+test "sampling tools: malformed result blocks are refused, unknown types are unsupported" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const bad = [_]struct { []const u8, anyerror }{
+        .{ "{\"role\":\"assistant\",\"content\":{\"type\":\"tool_use\",\"name\":\"t\",\"input\":{}},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":{\"type\":\"tool_use\",\"id\":\"i\",\"input\":{}},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":{\"type\":\"tool_use\",\"id\":\"i\",\"name\":\"t\"},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":{\"type\":\"tool_use\",\"id\":\"i\",\"name\":\"t\",\"input\":[1]},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":{\"type\":\"tool_use\",\"id\":1,\"name\":\"t\",\"input\":{}},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"user\",\"content\":{\"type\":\"tool_result\",\"content\":[]},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"user\",\"content\":{\"type\":\"tool_result\",\"toolUseId\":\"i\"},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"user\",\"content\":{\"type\":\"tool_result\",\"toolUseId\":\"i\",\"content\":{}},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"user\",\"content\":{\"type\":\"tool_result\",\"toolUseId\":\"i\",\"content\":[],\"isError\":\"yes\"},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"user\",\"content\":{\"type\":\"tool_result\",\"toolUseId\":\"i\",\"content\":[],\"structuredContent\":[]},\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"a\"},3],\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"}],\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":\"x\",\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":[],\"model\":\"m\",\"stopReason\":4}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"model\":\"m\"}", error.MalformedResult },
+        .{ "{\"role\":\"assistant\",\"content\":[{\"type\":\"resource_link\",\"uri\":\"x\"}],\"model\":\"m\"}", error.UnsupportedContent },
+        .{ "{\"role\":\"assistant\",\"content\":{\"type\":\"tool_call\"},\"model\":\"m\"}", error.UnsupportedContent },
+    };
+    for (bad) |b| testing.expectError(b[1], SamplingBlocksResult.parse(a, try parseJsonText(a, b[0]))) catch |e| {
+        std.debug.print("input: {s}\n", .{b[0]});
+        return e;
+    };
+    // An empty array is schema-legal: no blocks, no error.
+    const none = try SamplingBlocksResult.parse(a, try parseJsonText(a, "{\"role\":\"assistant\",\"content\":[],\"model\":\"m\"}"));
+    try testing.expectEqual(@as(usize, 0), none.content.len);
+}
+
+test "sampling tools: ClientResponse and a JSON-RPC error" {
+    var st = std.heap.ArenaAllocator.init(testing.allocator);
+    defer st.deinit();
+    const a = st.allocator();
+    const ok: ClientResponse = .{ .id = 1, .kind = .sampling, .arena = a, .payload = .{ .result = try parseJsonText(a, spec_tool_use_result) } };
+    const r = try ok.samplingBlocksResult();
+    try testing.expect(r.wantsToolUse());
+    try testing.expectEqual(@as(usize, 2), r.content.len);
+    const rejected: ClientResponse = .{ .id = 1, .kind = .sampling, .arena = a, .payload = .{ .err = .{ .code = -1, .message = "User rejected sampling request" } } };
+    try testing.expectError(error.MalformedResult, rejected.samplingBlocksResult());
+    try testing.expect(rejected.userRejected());
 }
