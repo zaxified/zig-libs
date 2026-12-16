@@ -590,3 +590,181 @@ test "minimize: a failure that needs a scheduled link failure keeps exactly it" 
     try testing.expectEqual(@as(usize, 1), left);
     try testing.expectEqual(@as(NodeId, 2), s.failures[0].a);
 }
+
+// ── mutation debt (2026-12-16, whole run): parse boundaries, build, components, random, minimize ──
+
+test "parse: CRLF line ends, every field of every directive, and the legal sharings the cross-checks must not refuse" {
+    {
+        var s = try parse(testing.allocator, "nodes 3\r\nedge 0 1 7\r\n");
+        defer s.deinit();
+        try testing.expectEqual(@as(u24, 7), s.edges[0].metric);
+    }
+    {
+        var s = try parse(testing.allocator, "nodes 4\nedge 1 2\nlan 25 0:100 3\nfail 3500 2 1\npriority 4000 0 3 120\nrestart 6000 2\ncrash 5000 1");
+        defer s.deinit();
+        try testing.expectEqual(@as(u24, 25), s.lans[0].metric);
+        try testing.expectEqual(@as(u7, 100), s.lans[0].members[0].priority);
+        try testing.expectEqual(Fail{ .time = 3500, .a = 2, .b = 1 }, s.failures[0]);
+        try testing.expectEqual(Priority{ .time = 4000, .lan = 0, .node = 3, .priority = 120 }, s.priorities[0]);
+        try testing.expectEqual(NodeTime{ .node = 1, .time = 5000 }, s.crash.?);
+        try testing.expectEqual(NodeTime{ .node = 2, .time = 6000 }, s.restart.?);
+    }
+    const ok = [_][]const u8{
+        "nodes 4\nlan 10 0 1\nlan 10 1 2", // two LANs sharing one router
+        "nodes 4\nlan 10 0 1\nlan 10 0 2",
+        "nodes 5\nedge 0 3\nlan 10 0 1", // an edge from a LAN member to a third router
+        "nodes 8\nlan 10 0 1 2 3 4 5 6 7", // exactly max_lan_members
+    };
+    for (ok) |text| {
+        var s = try parse(testing.allocator, text);
+        s.deinit();
+    }
+    const bad = [_]struct { text: []const u8, err: ParseError }{
+        .{ .text = "nodes 3\nedge 3 0", .err = error.NodeOutOfRange },
+        .{ .text = "nodes 3\nfail 5 3 0", .err = error.NodeOutOfRange },
+        .{ .text = "nodes 3\nfail 5 0 3", .err = error.NodeOutOfRange },
+        .{ .text = "nodes 3\nlan 10 0 3", .err = error.NodeOutOfRange },
+        .{ .text = "nodes 3\ncrash 5 3", .err = error.NodeOutOfRange },
+        .{ .text = "nodes 3\nrestart 5 3", .err = error.NodeOutOfRange },
+        .{ .text = "nodes 4\nedge 1 2\nfail 5 1 3", .err = error.NoSuchEdge },
+    };
+    for (bad) |c| try testing.expectError(c.err, parse(testing.allocator, c.text));
+    // 254 LANs are the most; the 255th is refused.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(testing.allocator);
+    try text.appendSlice(testing.allocator, "nodes 2\n");
+    for (0..254) |_| try text.appendSlice(testing.allocator, "lan 10 0\n");
+    {
+        var s = try parse(testing.allocator, text.items);
+        defer s.deinit();
+        try testing.expectEqual(@as(usize, 254), s.lans.len);
+    }
+    try text.appendSlice(testing.allocator, "lan 10 0\n");
+    try testing.expectError(error.TooManyLans, parse(testing.allocator, text.items));
+}
+
+test "build registers the whole schedule, and the horizon is the last scheduled time plus 4000" {
+    const cases = [_]struct { text: []const u8, horizon: Time }{
+        .{ .text = "nodes 3\nedge 0 1", .horizon = 4_000 },
+        .{ .text = "nodes 3\nedge 0 1\nedge 1 2\nfail 3000 0 1", .horizon = 7_000 },
+        .{ .text = "nodes 3\nlan 10 0 1\npriority 2500 0 1 90", .horizon = 6_500 },
+        .{ .text = "nodes 3\nedge 0 1\ncrash 2200 1", .horizon = 6_200 },
+        .{ .text = "nodes 3\nedge 0 1\nrestart 1800 1", .horizon = 5_800 },
+    };
+    for (cases) |c| {
+        var s = try parse(testing.allocator, c.text);
+        defer s.deinit();
+        try testing.expectEqual(c.horizon, s.horizon());
+        var fab = try s.build(testing.allocator, .{}, 1);
+        defer fab.deinit();
+        try testing.expectEqual(s.failures.len, fab.failures.items.len);
+        for (s.failures, fab.failures.items) |f, g| try testing.expectEqual(f.time, g.time);
+        try testing.expectEqual(s.priorities.len, fab.lan_events.items.len);
+        if (s.priorities.len == 1) try testing.expectEqual(@as(Time, 2500), fab.lan_events.items[0].time);
+        try testing.expectEqual(s.crash != null, fab.crash != null);
+        if (s.crash) |x| try testing.expect(fab.crash.?.node == x.node and fab.crash.?.time == x.time);
+        try testing.expectEqual(s.restart != null, fab.restart != null);
+        if (s.restart) |x| try testing.expect(fab.restart.?.node == x.node and fab.restart.?.time == x.time);
+    }
+}
+
+test "components: a failed link, a crashed node and a crashed LAN member split exactly what they should" {
+    {
+        // The failed link is 1-2; the edge 1-3 shares its first endpoint and must stay up.
+        var s = try parse(testing.allocator, "nodes 4\nedge 0 1\nedge 1 2\nedge 1 3\nfail 5 1 2");
+        defer s.deinit();
+        const l = try s.components(testing.allocator);
+        defer testing.allocator.free(l);
+        try testing.expect(l[0] == l[1] and l[1] == l[3] and l[2] != l[1]);
+    }
+    {
+        var s = try parse(testing.allocator, "nodes 4\nedge 0 1\nedge 1 2\nedge 2 3\ncrash 5 1");
+        defer s.deinit();
+        const l = try s.components(testing.allocator);
+        defer testing.allocator.free(l);
+        try testing.expect(l[2] == l[3] and l[0] != l[1] and l[1] != l[2] and l[0] != l[2]);
+    }
+    {
+        var s = try parse(testing.allocator, "nodes 3\nlan 10 0 1 2\ncrash 5 1");
+        defer s.deinit();
+        const l = try s.components(testing.allocator);
+        defer testing.allocator.free(l);
+        try testing.expect(l[0] == l[2] and l[1] != l[0]);
+    }
+}
+
+/// A `std.Random` that returns either the smallest word that std's rejection sampling accepts as
+/// the minimum of any range (`byte` 0: the integer 1, little endian; an all-zero word would be
+/// rejected for ever) or the largest word (`byte` 0xFF: the maximum of any range).
+const ByteRandom = struct {
+    byte: u8,
+    fn fill(p: *anyopaque, buf: []u8) void {
+        const s: *ByteRandom = @ptrCast(@alignCast(p));
+        @memset(buf, s.byte);
+        if (s.byte == 0 and buf.len > 0) buf[0] = 1;
+    }
+    fn random(s: *ByteRandom) std.Random {
+        return .{ .ptr = s, .fillFn = fill };
+    }
+};
+
+test "random: every draw at its minimum gives the star, every pair an edge, metric 1, the first failure at its window's start" {
+    var src: ByteRandom = .{ .byte = 0 };
+    var s = try random(testing.allocator, src.random(), .{ .min_nodes = 4, .max_nodes = 4, .max_metric = 7 });
+    defer s.deinit();
+    try testing.expectEqual(@as(u32, 4), s.node_count);
+    // A spanning tree of parent 0 (a star), then every remaining pair (0 < the 120 per mille).
+    try testing.expectEqual(@as(usize, 6), s.edges.len);
+    for (s.edges) |e| {
+        try testing.expect(e.a < e.b);
+        try testing.expectEqual(@as(u24, 1), e.metric);
+    }
+    for (s.edges[0..3], 1..) |e, i| try testing.expect(e.a == 0 and e.b == i);
+    // The first failure is edge 0 (0-1) at the start of [first_fail, first_fail + 2000); a second draw
+    // is the same edge, already failed.
+    try testing.expectEqual(@as(usize, 1), s.failures.len);
+    try testing.expectEqual(Fail{ .time = 1000, .a = 0, .b = 1 }, s.failures[0]);
+}
+
+test "random: every draw at its maximum gives the chain, no extra edge, metric max_metric; a bridge is never failed" {
+    var src: ByteRandom = .{ .byte = 0xFF };
+    var s = try random(testing.allocator, src.random(), .{ .min_nodes = 4, .max_nodes = 4, .max_metric = 7 });
+    defer s.deinit();
+    try testing.expectEqual(@as(usize, 3), s.edges.len);
+    for (s.edges, 0..) |e, i| {
+        try testing.expect(e.a == i and e.b == i + 1);
+        try testing.expectEqual(@as(u24, 7), e.metric);
+    }
+    // The only edge it can draw (the last) is a bridge of the chain: the failure is taken back.
+    try testing.expectEqual(@as(usize, 0), s.failures.len);
+
+    // With every pair an edge (999 < 1000) nothing is a bridge, and the last edge (1-3: tree 0-1 1-2 2-3, then 0-2 0-3 1-3) is drawn, at the last tick of the window.
+    var full = try random(testing.allocator, src.random(), .{ .min_nodes = 4, .max_nodes = 4, .max_metric = 7, .extra_edges_permille = 1000 });
+    defer full.deinit();
+    try testing.expectEqual(@as(usize, 6), full.edges.len);
+    for (full.edges) |e| try testing.expectEqual(@as(u24, 7), e.metric);
+    try testing.expectEqual(@as(usize, 1), full.failures.len);
+    try testing.expectEqual(Fail{ .time = 1000 + 1999, .a = 1, .b = 3 }, full.failures[0]);
+}
+
+test "minimize: removing a failure keeps the ones before and after it" {
+    var s = try parse(testing.allocator,
+        \\nodes 4
+        \\edge 0 1
+        \\edge 1 2
+        \\edge 2 3
+        \\edge 0 3
+        \\fail 1000 0 1
+        \\fail 1200 2 3
+        \\fail 1100 1 2
+    );
+    defer s.deinit();
+    const Needs = struct {
+        fn f(_: void, sp: *const Spec) anyerror!bool {
+            for (sp.failures) |x| if (x.a == 2 and x.b == 3) return true;
+            return false;
+        }
+    };
+    try testing.expectEqual(@as(usize, 1), try minimize(&s, {}, Needs.f));
+    try testing.expectEqual(Fail{ .time = 1200, .a = 2, .b = 3 }, s.failures[0]);
+}
