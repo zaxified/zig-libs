@@ -1456,3 +1456,29 @@ test "mutation: the inflated limit is exact, a corrupt body is INTERNAL, identit
         try testing.expect((try call.receive()) == null);
     }
 }
+
+test "mutBJ: readHead is idempotent: a second call on a Trailers-Only response neither waits again nor re-adopts the status" {
+    // Call.readHead doc: "Idempotent". A Trailers-Only response owns its status
+    // message once; asking for the head twice must not take a second copy.
+    const gpa = testing.allocator;
+    const fx = try Fx.init(gpa, .{});
+    defer fx.deinit();
+    var call = try fx.ch.start("/s/m", .{});
+    defer call.deinit();
+    try call.sendMessage("", true);
+    var peer = try Peer.init(fx.clientBytes());
+    defer peer.deinit();
+    try peer.conn.sendHeaders(&peer.wire, 1, &.{
+        .{ .name = ":status", .value = "200" },
+        .{ .name = "content-type", .value = "application/grpc+proto" },
+        .{ .name = "grpc-status", .value = "7" },
+        .{ .name = "grpc-message", .value = "no%20entry" },
+    }, true);
+    fx.reply(peer.wire.items);
+
+    try call.readHead();
+    try call.readHead();
+    try testing.expect(call.trailers_only);
+    try testing.expectEqual(grpc.Status.permission_denied, call.status.?);
+    try testing.expectEqualStrings("no entry", call.statusMessage());
+}

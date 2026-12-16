@@ -2215,3 +2215,254 @@ test "mutation: a request that stops mid-message is TruncatedRequest, binary and
         try testing.expect(std.mem.indexOf(u8, trailer, "grpc-message: TruncatedRequest") != null);
     }
 }
+
+// ── mutation debt run 2026-12-16 (the 16 survivors of the whole run) ────────
+
+fn bjRes(r: anyerror!void) []const u8 {
+    return if (r) |_| "ok" else |e| @errorName(e);
+}
+
+/// After the head is out: initial metadata and trailer declarations are
+/// refused (they ride in the head), a declared trailer is accepted, an
+/// undeclared one is refused. The outcome travels in the status message.
+fn bjLateMetaImpl(c: *server.Call) anyerror!void {
+    try c.declareTrailingMetadata(&.{"x-ok"});
+    try c.send("m");
+    const a = bjRes(c.addInitialMetadata(.{ .name = "x-late", .value = "1" }));
+    const d = bjRes(c.declareTrailingMetadata(&.{"x-late"}));
+    const s_ok = bjRes(c.setTrailingMetadata(.{ .name = "x-ok", .value = "1" }));
+    const s_bad = bjRes(c.setTrailingMetadata(.{ .name = "x-undeclared", .value = "1" }));
+    return c.failFmt(.aborted, "{s}|{s}|{s}|{s}", .{ a, d, s_ok, s_bad });
+}
+
+/// A trailing-metadata value too large for the response writer's header
+/// store, on a call that never sends a message (Trailers-Only).
+fn bjFatHeadImpl(c: *server.Call) anyerror!void {
+    const big = try c.arena.alloc(u8, 5000);
+    @memset(big, 'x');
+    try c.setTrailingMetadata(.{ .name = "x-tail", .value = big });
+}
+
+fn bjWebTrailerImpl(c: *server.Call) anyerror!void {
+    try c.setStatusDetails("\x08\x05\x12\x03abc");
+    try c.setTrailingMetadata(.{ .name = "x-tail", .value = "v1" });
+    return c.fail(.not_found, "gone");
+}
+
+const bj_service: server.Service = .{
+    .name = "bj.Svc",
+    .methods = &.{
+        server.Method.raw("LateMeta", bjLateMetaImpl),
+        server.Method.raw("FatHead", bjFatHeadImpl),
+        server.Method.raw("WebTrailer", bjWebTrailerImpl),
+    },
+};
+
+fn bjRouter() server.Router {
+    return .{ .gpa = testing.allocator, .services = &.{bj_service} };
+}
+
+test "mutBJ: after the head, initial metadata and trailer names are refused, a declared trailer is accepted, an undeclared one is not" {
+    // Call API contract (server.zig docs): addInitialMetadata and
+    // declareTrailingMetadata "must precede the first send"; a trailing field
+    // must have been advertised once the head is out (RFC 9110 6.6.2).
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = bjRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try startCall(&peer, "/bj.Svc/LateMeta", &.{"go"});
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expectEqualStrings("10", statusOf(r)); // ABORTED
+    try testing.expectEqualStrings("ResponseFailed|ResponseFailed|ok|TrailerNotDeclared", messageOf(r));
+    try testing.expectEqualStrings("1", r.trailer("x-ok").?);
+}
+
+test "mutBJ: Trailers-Only with metadata that does not fit is INTERNAL with the module's message" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = bjRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try startCall(&peer, "/bj.Svc/FatHead", &.{"go"});
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expect(r.isTrailersOnly());
+    try testing.expectEqualStrings("13", r.header("grpc-status").?); // INTERNAL, not the handler's OK
+    try testing.expectEqualStrings("response metadata could not be written", r.header("grpc-message").?);
+    try testing.expectEqual(@as(?[]const u8, null), r.header("x-tail"));
+}
+
+test "mutBJ: a trailer section that cannot hold the metadata carries the INTERNAL message too" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = defaultRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const req = try encodeReq(gpa, .{ .count = 4000 });
+    defer gpa.free(req);
+    const sid = try startCall(&peer, "/echo.Echo/FatMeta", &.{req});
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expectEqualStrings("13", r.trailer("grpc-status").?);
+    try testing.expectEqualStrings("response metadata could not be written", r.trailer("grpc-message").?);
+}
+
+fn bjWebText(gpa: Allocator, r: *const Collected) ![]u8 {
+    const plain = try gpa.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(r.body.items));
+    errdefer gpa.free(plain);
+    try std.base64.standard.Decoder.decode(plain, r.body.items);
+    return plain;
+}
+
+test "mutBJ: gRPC-Web has no trailer section: the head does not advertise one and the status frame carries details and trailing metadata" {
+    // gRPC-Web protocol: the status and trailing metadata are a last frame
+    // (flag 0x80) of `name: value\r\n` lines; there are no HTTP trailers.
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = bjRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const framed = try frame.encodeAlloc(gpa, "go");
+    defer gpa.free(framed);
+    const sid = try webCall(&peer, "/bj.Svc/WebTrailer", "application/grpc-web+proto", framed);
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expectEqual(@as(?hpack.HeaderList, null), r.trailers);
+    try testing.expectEqual(@as(?[]const u8, null), r.header("trailer"));
+    var none: std.ArrayList([]const u8) = .empty;
+    defer none.deinit(gpa);
+    const trailer = try webSplit(gpa, r.body.items, &none);
+    defer gpa.free(trailer);
+    try testing.expect(std.mem.startsWith(u8, trailer, "grpc-status: 5\r\n"));
+    try testing.expect(std.mem.indexOf(u8, trailer, "grpc-message: gone\r\n") != null);
+    try testing.expect(std.mem.indexOf(u8, trailer, "grpc-status-details-bin: CAUSA2FiYw\r\n") != null); // \x08\x05\x12\x03abc
+    try testing.expect(std.mem.indexOf(u8, trailer, "x-tail: v1\r\n") != null);
+}
+
+test "mutBJ: a gRPC-Web reply that sent a message has no HTTP trailer section either" {
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    var router = defaultRouter();
+    try peer.conn.sendPreface(&peer.wire);
+    const req = try encodeReq(gpa, .{ .text = "w", .count = 1 });
+    defer gpa.free(req);
+    const framed = try frame.encodeAlloc(gpa, req);
+    defer gpa.free(framed);
+    const sid = try webCall(&peer, "/echo.Echo/Unary", "application/grpc-web+proto", framed);
+    try runOffline(&peer, &router);
+    const r = peer.resp(sid);
+    try testing.expectEqual(@as(?hpack.HeaderList, null), r.trailers);
+    try testing.expectEqual(@as(?[]const u8, null), r.header("trailer"));
+    var msgs: std.ArrayList([]const u8) = .empty;
+    defer freeMsgs(gpa, &msgs);
+    const trailer = try webSplit(gpa, r.body.items, &msgs);
+    defer gpa.free(trailer);
+    try testing.expectEqual(@as(usize, 1), msgs.items.len);
+    try testing.expectEqualStrings("grpc-status: 0\r\n", trailer);
+}
+
+test "mutBJ: a read chunk below the frame header size still serves a call, binary and web-text" {
+    const gpa = testing.allocator;
+    for ([_]usize{ 0, 1 }) |chunk| {
+        var peer: TestPeer = .init(gpa);
+        defer peer.deinit();
+        var router = defaultRouter();
+        router.options.read_chunk = chunk;
+        try peer.conn.sendPreface(&peer.wire);
+        const req = try encodeReq(gpa, .{ .text = "tiny", .count = 3 });
+        defer gpa.free(req);
+        const sid = try startCall(&peer, "/echo.Echo/Unary", &.{req});
+        // grpc-web-text: base64 of the framed request, read one byte at a time.
+        const framed = try frame.encodeAlloc(gpa, req);
+        defer gpa.free(framed);
+        const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(framed.len));
+        defer gpa.free(b64);
+        _ = std.base64.standard.Encoder.encode(b64, framed);
+        const wsid = try webCall(&peer, "/echo.Echo/Unary", "application/grpc-web-text", b64);
+        try runOffline(&peer, &router);
+
+        const r = peer.resp(sid);
+        try testing.expectEqualStrings("0", statusOf(r));
+        var msgs: std.ArrayList([]const u8) = .empty;
+        defer freeMsgs(gpa, &msgs);
+        try r.messages(gpa, &msgs);
+        try testing.expectEqual(@as(usize, 1), msgs.items.len);
+        var d = try pb.decode(EchoReply, gpa, msgs.items[0], .{});
+        defer d.deinit();
+        try testing.expectEqualStrings("echo:tiny", d.value.text);
+
+        const plain = try bjWebText(gpa, peer.resp(wsid));
+        defer gpa.free(plain);
+        var wmsgs: std.ArrayList([]const u8) = .empty;
+        defer freeMsgs(gpa, &wmsgs);
+        const trailer = try webSplit(gpa, plain, &wmsgs);
+        defer gpa.free(trailer);
+        try testing.expectEqualStrings("grpc-status: 0\r\n", trailer);
+        try testing.expectEqual(@as(usize, 1), wmsgs.items.len);
+        var wd = try pb.decode(EchoReply, gpa, wmsgs.items[0], .{});
+        defer wd.deinit();
+        try testing.expectEqualStrings("echo:tiny", wd.value.text);
+        try testing.expectEqual(@as(i32, 3), wd.value.index);
+    }
+}
+
+/// A clock that moves only when the test says so; read from the handler
+/// thread and moved from the driver thread.
+const BjClock = struct {
+    ns: std.atomic.Value(u64) = .init(1_000_000_000),
+    fn nowFn(ctx: ?*anyopaque) u64 {
+        const f: *BjClock = @ptrCast(@alignCast(ctx.?));
+        return f.ns.load(.acquire);
+    }
+    fn clock(f: *BjClock) server.Clock {
+        return .{ .ctx = f, .nowFn = nowFn };
+    }
+};
+
+test "mutBJ: Watch ends with DEADLINE_EXCEEDED when the call's deadline passes while it waits for a change" {
+    // health-checking protocol: Watch streams until the RPC ends; the RPC's
+    // deadline (grpc-timeout, PROTOCOL-HTTP2.md) ends it with DEADLINE_EXCEEDED.
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    var h = health_mod.Health.init(threaded.io(), gpa);
+    defer h.deinit();
+    try h.set("svc", .serving);
+    var clk: BjClock = .{};
+    var router: server.Router = .{
+        .gpa = gpa,
+        .context = &h,
+        .services = &.{health_mod.service_from_context},
+    };
+    router.options.clock = clk.clock();
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+
+    const Mover = struct {
+        h: *health_mod.Health,
+        clk: *BjClock,
+        fn run(m: *@This()) void {
+            var d: WatchDriver = .{ .h = m.h };
+            d.waitDelivered(1); // the initial SERVING went out, the call is waiting
+            _ = m.clk.ns.fetchAdd(5 * std.time.ns_per_s, .acq_rel);
+        }
+    };
+    var mv: Mover = .{ .h = &h, .clk = &clk };
+    const t = try std.Thread.spawn(.{}, Mover.run, .{&mv});
+    const req = try pb.encodeAlloc(gpa, health_mod.HealthCheckRequest{ .service = "svc" }, .{});
+    defer gpa.free(req);
+    const sid = try timedCall(&peer, "/grpc.health.v1.Health/Watch", "1S", &.{req});
+    try runOffline(&peer, &router);
+    t.join();
+
+    const r = peer.resp(sid);
+    try testing.expectEqualStrings("4", r.trailer("grpc-status").?); // DEADLINE_EXCEEDED
+    var got: std.ArrayList(health_mod.ServingStatus) = .empty;
+    defer got.deinit(gpa);
+    try healthStatuses(r, &got);
+    try testing.expectEqualSlices(health_mod.ServingStatus, &.{.serving}, got.items);
+}

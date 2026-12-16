@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** killing tests for the last 62 open mutants of the whole-module mutation run (error-name mappings, PATH-search precedence, `SIG_IGN` across exec, `.ignore` per stream, the capture deadline and its grace, reaping after a failed run, the line framer); no production line changed.
 - **2026-12-15** — **FIX:** a run with an empty `argv` and `rlimit` set returns `error.FileNotFound`, as it already did without `rlimit`. The `ulimit` shell wrapper ran with nothing to exec and the run reported a clean exit (status 0). Found by the whole-module mutation run.
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** killing tests from the whole-module mutation run (spawn, signalling, reaping, stdio, rlimit and error-mapping tests only; no production line changed).
 - **2026-12-14** — **Contract made precise (no code change):** `Handle.ack` from a thread other than the one in `wait` needs a `retain`ed copy: `wait` can free a handle nobody retained between the last chunk's callback and that thread's `ack`. An `ack` from the callback itself is unchanged. If you ack from another thread, `retain` there and `release` when it is done.

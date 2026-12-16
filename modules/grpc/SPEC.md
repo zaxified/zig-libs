@@ -6,7 +6,7 @@
 
 **Scope:** mvp — grpc-go / gRPC C-core (surveyed 2026-09-30)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-15 (359/405, 30 eq) · src b5db910ba233387a
+**Audit:** review 2026-08-06 · mutation 2026-12-16 (374/405, 30 eq) · src e8f926e1f0537a6f
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GRPC_FUZZ) · ct n/a — RPC framing (keyword review, 2026-10-07)
 
@@ -408,7 +408,13 @@ being validated against a stack that has never seen our code.
   wake-ups, four sites that need a 4 GiB message, an injected response-write failure or a stream-table
   accessor), 16 open (late-metadata handlers, the metadata-lost status text, the web trailer frame
   contents, Watch deadlines, read-chunk edges). The run added the tests named `mutation: ...` at the ends of
-  the source files; the card's `**Audit:**` line is the score.
+  the source files; the card's `**Audit:**` line is the score. Debt run 2026-12-16 (the 16 open): 15 killed by
+  the `mutBJ: ...` tests (the late-metadata contract after the head, the INTERNAL status and its message when
+  metadata does not fit, in the head and in the trailer section, the gRPC-Web head without a trailer
+  advertisement and its status frame with details and trailing metadata, a read chunk of 0 and 1 byte binary
+  and web-text, `Watch` ending with DEADLINE_EXCEEDED while it waits with a clock the test moves, the
+  idempotent `readHead`; the two `Watch` mutants end in a timeout, counted as kills because the handler then
+  never ends), 1 open (duplicate service names, below).
 
 ### Fuzzing
 
@@ -454,7 +460,10 @@ Each item is refused with its reason here; the ones that are open work are also 
 
 ## Backlog / deferred
 
-None open.
+- **Duplicate service names in `Router.services`:** `Router.find` stops at the first service of a name and answers
+  UNIMPLEMENTED for a method only a later duplicate has (mutant 256, which would go on searching, survives).
+  gRPC does not specify it; grpc-go refuses the second registration. Decide: reject duplicates when the router is
+  built, or keep first-wins and pin it with a test. Open until decided.
 
 ## Roadmap
 

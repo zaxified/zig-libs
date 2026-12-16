@@ -4505,6 +4505,7 @@ test {
     // External evidence: replay of frozen Python `subprocess` results.
     _ = @import("oracle_test.zig");
     _ = @import("sweep_test.zig");
+    _ = @import("vfork_spawn.zig");
 }
 
 // ── pidfd signalling ────────────────────────────────────────────────────────
@@ -5672,4 +5673,500 @@ test "an empty argv is FileNotFound with and without rlimit (the shell wrapper w
     const io = testing.io;
     try testing.expectError(error.FileNotFound, run(testing.allocator, io, .{ .argv = &.{} }, ""));
     try testing.expectError(error.FileNotFound, run(testing.allocator, io, .{ .argv = &.{}, .rlimit = .{ .open_files = 64 } }, ""));
+}
+
+// ── mutation debt run 2026-12-16 ────────────────────────────────────────────
+
+fn bjSpawnQuiet(io: std.Io, argv: []const []const u8) !std.process.Child {
+    return std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+}
+
+test "mutBJ: waitExitWithin and terminate treat a child that is already gone as exited" {
+    // `waitExitWithin`: "true if it did [exit]" — a child with no pid has nothing left to wait for.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var gone: std.process.Child = .{ .id = null, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
+    try testing.expect(waitExitWithin(&gone, 1 * std.time.ns_per_s, null));
+
+    // A retained handle outlives `wait`; `terminate` on it reports the child as exited.
+    const h = try spawnStreaming(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "exit 0" }, .stdin = .ignore }, .{});
+    const again = h.retain();
+    _ = h.wait();
+    try testing.expect(again.terminate(1 * std.time.ns_per_s));
+    again.release();
+}
+
+test "mutBJ: waitPidExitWithin returns at once when the stop flag is raised, termThenKill reports whether SIGTERM was enough" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    ensureChildReaping();
+
+    // stop raised: `true` without waiting for the 30 s grace.
+    {
+        var c = try bjSpawnQuiet(io, &.{ "sleep", "30" });
+        const stop: std.atomic.Value(bool) = .init(true);
+        const t0 = monoNowNs();
+        try testing.expect(waitPidExitWithin(c.id.?, 30 * std.time.ns_per_s, &stop));
+        try testing.expect(monoNowNs() - t0 < 10 * std.time.ns_per_s);
+        deliver(&c, .kill, 0);
+        _ = waitTolerant(io, &c);
+    }
+    // A child that dies of SIGTERM: true, and it was SIGTERM that ended it.
+    {
+        var c = try bjSpawnQuiet(io, &.{ "sleep", "30" });
+        try testing.expect(termThenKill(&c, false, 10 * std.time.ns_per_s, null));
+        const t = waitTolerant(io, &c);
+        try testing.expect(t == .signal and t.signal == .TERM);
+    }
+    // A child that ignores SIGTERM: false after the grace, and SIGKILL ended it.
+    {
+        var c = try bjSpawnQuiet(io, &.{ "sh", "-c", "trap '' TERM; exec sleep 30" });
+        sleepNs(300 * std.time.ns_per_ms); // the trap is installed (and stays across exec)
+        try testing.expect(!termThenKill(&c, false, 200 * std.time.ns_per_ms, null));
+        const t = waitTolerant(io, &c);
+        try testing.expect(t == .signal and t.signal == .KILL);
+    }
+}
+
+test "mutBJ: a bare argv[0] under rlimit and an empty child PATH is resolved on the default PATH" {
+    // `PathPolicy.child_env` with no PATH in the child's environment: the same
+    // default as without rlimit. The resolved path is what the program is exec'd as.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    var out = try run(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "tr '\\0' ' ' < /proc/$$/cmdline" },
+        .env = &env,
+        .env_mode = .clear,
+        .path_policy = .child_env,
+        .rlimit = .{ .open_files = 1024 },
+    }, "");
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.term == .exited and out.term.exited == 0);
+    try testing.expect(std.mem.startsWith(u8, out.stdout, "/")); // argv[0] is a path, not the bare name
+}
+
+test "mutBJ: resolveArgv0ForRlimit skips a file that is not executable, like execvp" {
+    // execvp(3): a candidate without execute permission is passed over (EACCES) and the search goes on.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "d1");
+    try tmp.dir.createDirPath(io, "d2");
+    inline for (.{ .{ "d1/bjprog", 0o644 }, .{ "d2/bjprog", 0o755 } }) |e| {
+        const f = try tmp.dir.createFile(io, e[0], .{});
+        defer f.close(io);
+        try testing.expectEqual(@as(usize, 0), std.os.linux.fchmod(f.handle, e[1]));
+    }
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &pb);
+    var path_buf: [std.Io.Dir.max_path_bytes * 2 + 8]u8 = undefined;
+    const path = try std.mem.print(&path_buf, "{s}/d1:{s}/d2", .{ pb[0..n], pb[0..n] });
+    const got = (try resolveArgv0ForRlimit(testing.allocator, io, "bjprog", path)).?;
+    defer testing.allocator.free(got);
+    var want_buf: [std.Io.Dir.max_path_bytes + 16]u8 = undefined;
+    try testing.expectEqualStrings(try std.mem.print(&want_buf, "{s}/d2/bjprog", .{pb[0..n]}), got);
+}
+
+test "mutBJ: a spawn that fails closes the pipes made for every stream" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const before = wholeOpenFds();
+    for (0..6) |_| {
+        for ([_]Spec{
+            .{ .argv = &.{"/nonexistent-bj/prog"}, .stdin = .pipe },
+            .{ .argv = &.{"/nonexistent-bj/prog"}, .stdout = .pipe, .stderr = .ignore },
+            .{ .argv = &.{"/nonexistent-bj/prog"}, .stdout = .ignore, .stderr = .pipe },
+            .{ .argv = &.{"/nonexistent-bj/prog"}, .stdin = .pipe, .stdout = .pipe, .stderr = .pipe },
+        }) |spec| {
+            try testing.expectError(error.FileNotFound, run(testing.allocator, io, spec, ""));
+        }
+    }
+    try testing.expectEqual(before, wholeOpenFds());
+}
+
+test "mutBJ: ZIG_PROGRESS never reaches the child (std removes it when no progress node is passed)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("ZIG_PROGRESS", "3");
+    try env.put("BJ_KEEP", "yes");
+    var out = try run(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "echo ${ZIG_PROGRESS-unset} ${BJ_KEEP-lost}" },
+        .env = &env,
+        .env_mode = .clear,
+    }, "");
+    defer out.deinit(testing.allocator);
+    try testing.expectEqualStrings("unset yes\n", out.stdout);
+}
+
+fn bjLink(path: [:0]const u8, buf: []u8) ?[]const u8 {
+    const rc = std.os.linux.readlink(path, buf.ptr, buf.len);
+    if (std.os.linux.errno(rc) != .SUCCESS) return null;
+    return buf[0..rc];
+}
+
+test "mutBJ: .inherit hands the child the parent's own descriptors" {
+    // The child's fd N is the same open file as the parent's (same /proc link target).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var b0: [256]u8 = undefined;
+    var b1: [256]u8 = undefined;
+    var b2: [256]u8 = undefined;
+    const p0 = bjLink("/proc/self/fd/0", &b0) orelse return error.SkipZigTest;
+    const p1 = bjLink("/proc/self/fd/1", &b1) orelse return error.SkipZigTest;
+    const p2 = bjLink("/proc/self/fd/2", &b2) orelse return error.SkipZigTest;
+
+    // stdin and stdout inherited, the report goes through the stderr pipe.
+    var a = try run(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "a=$(readlink /proc/$$/fd/0); b=$(readlink /proc/$$/fd/1); echo \"$a\" >&2; echo \"$b\" >&2" },
+        .stdin = .inherit,
+        .stdout = .inherit,
+    }, "");
+    defer a.deinit(testing.allocator);
+    var want: [600]u8 = undefined;
+    try testing.expectEqualStrings(try std.mem.print(&want, "{s}\n{s}\n", .{ p0, p1 }), a.stderr);
+    // stderr inherited, the report goes through the stdout pipe.
+    var b = try run(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "readlink /proc/$$/fd/2" },
+        .stderr = .inherit,
+    }, "");
+    defer b.deinit(testing.allocator);
+    try testing.expectEqualStrings(try std.mem.print(&want, "{s}\n", .{p2}), b.stdout);
+}
+
+test "mutBJ: a captured stream's pipe is enlarged to 256 KiB, a stream written by the parent is not" {
+    // `PipeEnds.make` doc: "A captured stream gets a 256 KiB pipe (Linux, best effort)".
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const L = std.os.linux;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // Can this host grant 256 KiB at all (pipe-user-pages-soft, containers)?
+    var probe: [2]i32 = undefined;
+    if (L.errno(L.pipe2(&probe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SkipZigTest;
+    const granted = L.errno(L.fcntl(probe[0], L.F.SETPIPE_SZ, 256 * 1024)) == .SUCCESS;
+    _ = L.close(probe[0]);
+    _ = L.close(probe[1]);
+    if (!granted) return error.SkipZigTest;
+
+    var rd = try PipeEnds.make(.parent_reads);
+    defer {
+        rd.closeParent(io);
+        rd.closeChild(io);
+    }
+    var wr = try PipeEnds.make(.parent_writes);
+    defer {
+        wr.closeParent(io);
+        wr.closeChild(io);
+    }
+    try testing.expectEqual(@as(usize, 256 * 1024), L.fcntl(rd.parent.?.handle, L.F.GETPIPE_SZ, 0));
+    try testing.expect(L.fcntl(wr.parent.?.handle, L.F.GETPIPE_SZ, 0) < 256 * 1024);
+}
+
+/// An allocator that refuses the one request the stdout drain makes first (a
+/// 64 KiB byte buffer) and passes everything else on.
+const BjBigFail = struct {
+    parent: std.mem.Allocator,
+
+    fn allocator(s: *BjBigFail) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn refuses(len: usize, a: std.mem.Alignment) bool {
+        return len == 64 * 1024 and a == .@"1";
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *BjBigFail = @ptrCast(@alignCast(ctx));
+        if (refuses(len, a)) return null;
+        return s.parent.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const s: *BjBigFail = @ptrCast(@alignCast(ctx));
+        if (refuses(new_len, a)) return false;
+        return s.parent.rawResize(m, a, new_len, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const s: *BjBigFail = @ptrCast(@alignCast(ctx));
+        if (refuses(new_len, a)) return null;
+        return s.parent.rawRemap(m, a, new_len, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *BjBigFail = @ptrCast(@alignCast(ctx));
+        s.parent.rawFree(m, a, ra);
+    }
+};
+
+test "mutBJ: an out-of-memory in the capture thread is the error of the run, not a silently empty capture" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var fail: BjBigFail = .{ .parent = testing.allocator };
+    const r = run(fail.allocator(), io, .{ .argv = &.{ "echo", "hello" } }, "");
+    if (r) |o| {
+        var out = o;
+        out.deinit(fail.allocator());
+        return error.TestUnexpectedResult; // a capture that lost its buffer must not read as success
+    } else |e| try testing.expectEqual(error.OutOfMemory, e);
+}
+
+test "mutBJ: Spec.cancel_grace_ns keeps the capture open until the SIGKILL that follows the SIGTERM grace" {
+    // The child ignores SIGTERM and writes at 0.7 s; the deadline is 0.2 s, the
+    // grace 2 s: SIGKILL comes at 2.2 s, so the 0.7 s output belongs to the capture.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var out = try runTimeout(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "trap '' TERM; sleep 0.7; echo late; exec sleep 30" },
+        .cancel_grace_ns = 2 * std.time.ns_per_s,
+    }, "", 200 * std.time.ns_per_ms);
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.timed_out);
+    try testing.expect(out.grace_expired);
+    try testing.expectEqualStrings("late\n", out.stdout);
+    try testing.expect(!out.stdout_deadline_stopped);
+}
+
+test "mutBJ: runTimeout keeps output that arrives before the deadline (the capture's own deadline is later than the kill)" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var out = try runTimeout(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "sleep 0.6; echo a; exec sleep 30" },
+    }, "", 1200 * std.time.ns_per_ms);
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.timed_out);
+    try testing.expectEqualStrings("a\n", out.stdout);
+    try testing.expect(!out.stdout_deadline_stopped);
+}
+
+test "mutBJ: after a Cancel the capture waits its grace for a descendant that holds the pipe" {
+    // The drain deadline after a cancel kill is the pump grace (250 ms): the run
+    // cannot return sooner than that after the cancel while a descendant keeps the pipe.
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var cancel: Cancel = .{};
+    const t = try std.Thread.spawn(.{}, requestAfter, .{ &cancel, io, 300 });
+    defer t.join();
+    const start = monoNowNs();
+    var out = try run(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "sleep 3 & echo up; wait" },
+        .cancel = &cancel,
+    }, "");
+    defer out.deinit(testing.allocator);
+    const elapsed = monoNowNs() - start;
+    try testing.expect(out.canceled);
+    try testing.expect(out.stdout_deadline_stopped);
+    try testing.expect(elapsed >= 500 * std.time.ns_per_ms);
+}
+
+test "mutBJ: stderr_deadline_stopped reports a descendant that holds only stderr" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var out = try runTimeout(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "sleep 2 >/dev/null & exit 0" },
+    }, "", 300 * std.time.ns_per_ms);
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.stderr_deadline_stopped);
+    try testing.expect(!out.stdout_deadline_stopped);
+}
+
+test "mutBJ: with new_process_group the deadline kill reaches the whole group, grace or not" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var out = try runTimeout(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "sleep 5 & wait" },
+        .new_process_group = true,
+    }, "", 300 * std.time.ns_per_ms);
+    defer out.deinit(testing.allocator);
+    try testing.expect(out.timed_out);
+    // the descendant died with the group, so the pipes closed by themselves
+    try testing.expect(!out.stdout_deadline_stopped);
+    try testing.expect(!out.stderr_deadline_stopped);
+}
+
+test "mutBJ: terminateGroup without new_process_group is a no-op that returns false at once" {
+    // Handle.terminateGroup doc: "A documented no-op returning false unless Spec.new_process_group was set".
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const h = try spawnStreaming(testing.allocator, io, .{ .argv = &.{ "sleep", "30" }, .stdin = .ignore }, .{});
+    const t0 = monoNowNs();
+    try testing.expect(!h.terminateGroup(5 * std.time.ns_per_s));
+    try testing.expect(monoNowNs() - t0 < 2 * std.time.ns_per_s);
+    h.kill();
+    const t = h.wait();
+    try testing.expect(t == .signal and t.signal == .KILL); // never signalled by terminateGroup
+}
+
+test "mutBJ: a bounded stdin write to a descriptor that is not open is an error, even for no data" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try testing.expectError(error.Unexpected, writeBoundedLinux(-1, "", monoNowNs() + 5 * std.time.ns_per_s));
+}
+
+const BjCount = struct {
+    n: std.atomic.Value(u32) = .init(0),
+    fn on(cx: ?*anyopaque, chunk: []const u8) void {
+        _ = chunk;
+        const s: *BjCount = @ptrCast(@alignCast(cx.?));
+        _ = s.n.fetchAdd(1, .monotonic);
+    }
+};
+
+test "mutBJ: with one stream permit the stdout reader waits for the consumer's ack between chunks" {
+    // Callbacks doc: "the reader takes a permit before each call and the consumer acks once per call".
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var c: BjCount = .{};
+    const h = try spawnStreaming(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "echo a; sleep 0.15; echo b; sleep 0.15; echo c; exec sleep 30" },
+        .stdin = .ignore,
+        .stream_permits = 1,
+    }, .{ .ctx = &c, .on_stdout = BjCount.on });
+    sleepNs(700 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 1), c.n.load(.monotonic)); // "a" took the only permit
+    h.ack();
+    sleepNs(300 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(u32, 2), c.n.load(.monotonic)); // one ack, one more chunk
+    h.kill();
+    _ = h.wait();
+}
+
+const BjSink = struct {
+    out: *std.ArrayList(u8),
+    fn line(s: BjSink, bytes: []const u8, truncated: bool) void {
+        s.out.appendSlice(testing.allocator, bytes) catch @panic("oom");
+        s.out.append(testing.allocator, if (truncated) '!' else '|') catch @panic("oom");
+    }
+};
+
+test "mutBJ: LineFramer keeps a trailing CR on a line that was cut, and delivers an overflowed final line even when nothing fit" {
+    // Callbacks.on_stdout_line: ONE trailing CR is stripped from a line (before the
+    // newline); a longer line is delivered once, cut to its first max bytes, truncated.
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(testing.allocator);
+    const sink: BjSink = .{ .out = &got };
+    {
+        var f: LineFramer = .{ .gpa = testing.allocator, .max = 3 };
+        defer f.deinit();
+        f.feed("ab\r", sink);
+        f.feed("xyz\nq\r\n", sink);
+        f.finish(sink);
+        try testing.expectEqualStrings("ab\r!q|", got.items);
+    }
+    got.clearRetainingCapacity();
+    {
+        var f: LineFramer = .{ .gpa = testing.allocator, .max = 0 };
+        defer f.deinit();
+        f.feed("abc", sink); // an unterminated line, longer than max
+        f.finish(sink);
+        try testing.expectEqualStrings("!", got.items);
+    }
+}
+
+test "mutBJ: .ignore opens /dev/null for each stream on its own, whichever of the other two are .ignore" {
+    // Spec.stdin defaults to .ignore, which hides a stream that alone asks for
+    // /dev/null: each case here makes exactly one stream .ignore (stdin .close
+    // where the default would also be .ignore).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    // stderr alone
+    var a = try run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "readlink /proc/$$/fd/2" }, .stdin = .close, .stderr = .ignore }, "");
+    defer a.deinit(testing.allocator);
+    try testing.expectEqualStrings("/dev/null\n", a.stdout);
+    // stdin alone (the default), stdout and stderr captured. The parent's own
+    // fd 0 may already be /dev/null (a harness), which would hide a child that
+    // merely inherited it: point it at a pipe for the length of the call.
+    const L = std.os.linux;
+    const saved = L.dup(0);
+    const have_saved = L.errno(saved) == .SUCCESS;
+    var pfd: [2]i32 = undefined;
+    try testing.expectEqual(std.os.linux.E.SUCCESS, L.errno(L.pipe2(&pfd, .{ .CLOEXEC = true })));
+    try testing.expectEqual(std.os.linux.E.SUCCESS, L.errno(L.dup3(pfd[0], 0, 0)));
+    const b = run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "readlink /proc/$$/fd/0" } }, "");
+    if (have_saved) {
+        _ = L.dup3(@intCast(saved), 0, 0);
+        _ = L.close(@intCast(saved));
+    } else _ = L.close(0);
+    _ = L.close(pfd[0]);
+    _ = L.close(pfd[1]);
+    var bo = try b;
+    defer bo.deinit(testing.allocator);
+    try testing.expectEqualStrings("/dev/null\n", bo.stdout);
+    // stdout alone
+    var c = try run(testing.allocator, io, .{ .argv = &.{ "sh", "-c", "t=$(readlink /proc/$$/fd/1); echo \"$t\" >&2" }, .stdin = .close, .stdout = .ignore }, "");
+    defer c.deinit(testing.allocator);
+    try testing.expectEqualStrings("/dev/null\n", c.stderr);
+}
+
+test "mutBJ: a run that fails after the child exited still reaps the child" {
+    // wait(2): a child nobody waits for stays a zombie. `runTimeout` with a stdin
+    // body the child never reads fails with BrokenPipe; the child is gone by then
+    // and must have been collected (no waitable child is left).
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    if (!std.process.can_spawn) return error.SkipZigTest;
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const L = std.os.linux;
+    var stray = std.mem.zeroes(L.siginfo_t);
+    while (L.errno(L.waitid(.ALL, 0, &stray, L.W.NOHANG | L.W.EXITED, null)) == .SUCCESS and stray.code != 0) {
+        stray = std.mem.zeroes(L.siginfo_t); // earlier tests' leftovers, not ours
+    }
+    const body = try testing.allocator.alloc(u8, 1 << 20);
+    defer testing.allocator.free(body);
+    @memset(body, 'x');
+    try testing.expectError(error.BrokenPipe, runTimeout(testing.allocator, io, .{
+        .argv = &.{ "sh", "-c", "exit 0" },
+        .stdin = .pipe,
+    }, body, 30 * std.time.ns_per_s));
+    var info = std.mem.zeroes(L.siginfo_t);
+    const rc = L.waitid(.ALL, 0, &info, L.W.NOHANG | L.W.NOWAIT | L.W.EXITED, null);
+    // ECHILD (no child at all) or nothing waitable: both mean no zombie.
+    try testing.expect(L.errno(rc) == .CHILD or info.code == 0);
 }
