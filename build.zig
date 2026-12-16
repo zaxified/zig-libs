@@ -297,6 +297,7 @@ pub const module_list = [_]Module{
     .{ .name = "pgcatalog", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL catalog introspection over pg: columns, keys, constraints, comments, text rules; pg: the connection the catalog is read over
     .{ .name = "pgerrcode", .libs = &.{"net"}, .interop_deps = &.{"pg"} }, // PostgreSQL SQLSTATE codes by name, generated from errcodes.txt; no dependency: a code is five bytes; pg (interop only): the server that raises each condition
     .{ .name = "pgnotify", .libs = &.{"net"}, .deps = &.{"pg"} }, // PostgreSQL LISTEN that stays up over pg: reconnect, LISTEN again, a handler per event; pg: the connection
+    .{ .name = "numseries", .libs = &.{"net"}, .deps = &.{"pg"} }, // document number series: patterns, reset periods, gapless or sequence counters in PostgreSQL; pg: the connection
     .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
     .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{ "xml", "asn1ber" }, .test_deps = &.{"testkit"}, .loopback = true },
