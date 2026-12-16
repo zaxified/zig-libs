@@ -116,6 +116,66 @@ fn membersIn(seg: EdgeSegment, view: u32, buf: *[types.max_members]Member) []Mem
     return buf[0..n];
 }
 
+fn nodeBit(n: NodeId) u32 {
+    return @as(u32, 1) << @intCast(n);
+}
+
+/// The ids a `Hello.heard` of a fabric with `n` nodes may carry.
+fn fabricMask(n: usize) u32 {
+    return if (n >= types.max_fabric_nodes) std.math.maxInt(u32) else (@as(u32, 1) << @intCast(n)) - 1;
+}
+
+/// The directed fabric graph one node assembles from adjacency LSPs
+/// (`Hello.heard`): `in[v]` = the nodes `v` hears, `out[u]` = the nodes that
+/// hear `u`; an edge u -> v means traffic of `u` crosses one link to `v`.
+const Graph = struct {
+    /// Nodes whose adjacency is current (the node itself included).
+    known: u32,
+    in: [types.max_fabric_nodes]u32 = @splat(0),
+    out: [types.max_fabric_nodes]u32 = @splat(0),
+
+    /// Every node reached from `s` (itself included).
+    fn forward(self: *const Graph, s: NodeId) u32 {
+        return closure(&self.out, nodeBit(s));
+    }
+
+    /// Every node whose traffic reaches `me` (itself included).
+    fn backward(self: *const Graph, me: NodeId) u32 {
+        return closure(&self.in, nodeBit(me));
+    }
+
+    fn closure(adj: *const [types.max_fabric_nodes]u32, start: u32) u32 {
+        var seen = start;
+        var frontier = start;
+        while (frontier != 0) {
+            const u = @ctz(frontier);
+            frontier &= frontier - 1;
+            const fresh = adj[u] & ~seen;
+            seen |= fresh;
+            frontier |= fresh;
+        }
+        return seen;
+    }
+
+    /// The nodes every BUM source that reaches `me` also reaches: the sources
+    /// are the nodes whose traffic reaches `me`, less the members of `me`'s
+    /// own segment (their frames ingress from that very segment and are never
+    /// delivered to it). A member outside this set cannot be served by the
+    /// same sources as the rest, so it is no candidate. `me` itself is never
+    /// tested (a node cannot judge whether it is heard, only the peers can).
+    fn commonReach(self: *const Graph, me: NodeId, seg: EdgeSegment) u32 {
+        var sources = self.backward(me);
+        for (seg.members) |m| sources &= ~nodeBit(m.node);
+        var common: u32 = std.math.maxInt(u32);
+        while (sources != 0) {
+            const s: NodeId = @intCast(@ctz(sources));
+            sources &= sources - 1;
+            common &= self.forward(s);
+        }
+        return common;
+    }
+};
+
 fn segmentIndexOf(node: NodeId) ?usize {
     for (segments, 0..) |s, i| if (s.indexOf(node) != null) return i;
     return null;
@@ -196,6 +256,17 @@ pub const DfElect = struct {
     /// as heard: the latest arrival plus lifetime of a fresh Hello from ANY
     /// other fabric node; `null` = never since its start.
     last_heard: []?Time,
+    /// nbr_until[node*node_count + nbr] = the local time until which `node`
+    /// counts its link neighbour `nbr` as heard: the arrival of the last
+    /// Hello that came over that link plus `stale_after`. `node`'s own
+    /// adjacency LSP (`Hello.heard`) is the set of neighbours still heard.
+    nbr_until: []?Time,
+    /// The adjacency LSP `origin` last advertised to `node` (`Hello.heard`) and
+    /// the local time until which it is current (arrival plus the Hello's
+    /// lifetime), indexed like `last_seen` but kept for EVERY fabric node,
+    /// member or not: together they are the directed fabric graph `node` sees.
+    lsp_in: []u32,
+    lsp_until: []?Time,
     /// roles[node*MAX_TAGS + i] = `node`'s standing for its segment's
     /// `tags[i]`.
     roles: []election.Role,
@@ -214,6 +285,9 @@ pub const DfElect = struct {
     /// fell outside what this node's dedup state can represent. Every frame
     /// in this harness comes from our own `encode`, so it must stay 0.
     malformed_dropped: u64 = 0,
+    /// Frames a DF did not deliver because `claimedBeyondGraph` said a member
+    /// outside its carve claims the tag for them.
+    suppressed: u64 = 0,
 
     pub const InitError = Allocator.Error || error{InvalidConfig} || EdgeSegment.Error;
 
@@ -225,6 +299,7 @@ pub const DfElect = struct {
     /// first Hello round — only the negative control uses it.
     pub fn initUnchecked(gpa: Allocator, node_count: usize, cfg: ElectConfig, check_config: bool) InitError!DfElect {
         if (check_config and cfg.df_wait <= cfg.hello_period) return error.InvalidConfig;
+        if (node_count > types.max_fabric_nodes) return error.InvalidConfig; // `Hello.heard` is a 32-bit set
         for (segments) |s| {
             try s.validate();
             if (s.tags.len > MAX_TAGS) return error.InvalidConfig;
@@ -239,6 +314,12 @@ pub const DfElect = struct {
         errdefer gpa.free(last_view);
         const last_heard = try gpa.alloc(?Time, node_count);
         errdefer gpa.free(last_heard);
+        const nbr_until = try gpa.alloc(?Time, node_count * node_count);
+        errdefer gpa.free(nbr_until);
+        const lsp_in = try gpa.alloc(u32, node_count * node_count);
+        errdefer gpa.free(lsp_in);
+        const lsp_until = try gpa.alloc(?Time, node_count * node_count);
+        errdefer gpa.free(lsp_until);
         const last_pref = try gpa.alloc(u16, node_count * node_count);
         errdefer gpa.free(last_pref);
         const last_flags = try gpa.alloc(u8, node_count * node_count);
@@ -277,6 +358,9 @@ pub const DfElect = struct {
             .last_seen = last_seen,
             .last_view = last_view,
             .last_heard = last_heard,
+            .nbr_until = nbr_until,
+            .lsp_in = lsp_in,
+            .lsp_until = lsp_until,
             .last_pref = last_pref,
             .last_flags = last_flags,
             .last_ac = last_ac,
@@ -303,6 +387,9 @@ pub const DfElect = struct {
         gpa.free(self.last_seen);
         gpa.free(self.last_view);
         gpa.free(self.last_heard);
+        gpa.free(self.nbr_until);
+        gpa.free(self.lsp_in);
+        gpa.free(self.lsp_until);
         gpa.free(self.last_pref);
         gpa.free(self.last_flags);
         gpa.free(self.last_ac);
@@ -330,6 +417,9 @@ pub const DfElect = struct {
         @memset(self.last_seen, null);
         @memset(self.last_view, 0);
         @memset(self.last_heard, null);
+        @memset(self.nbr_until, null);
+        @memset(self.lsp_in, 0);
+        @memset(self.lsp_until, null);
         @memset(self.last_pref, 0);
         @memset(self.last_flags, 0);
         @memset(self.last_ac, 0);
@@ -369,6 +459,7 @@ pub const DfElect = struct {
         self.transitions.clearRetainingCapacity();
         self.originated.clearRetainingCapacity();
         self.malformed_dropped = 0;
+        self.suppressed = 0;
     }
 
     /// Start or RESTART: a restarted member comes back with an empty view and
@@ -380,6 +471,9 @@ pub const DfElect = struct {
         self.epoch[node] += 1;
         const e = self.epoch[node];
         self.last_heard[node] = null;
+        @memset(self.nbr_until[node * self.node_count ..][0..self.node_count], null);
+        @memset(self.lsp_in[node * self.node_count ..][0..self.node_count], 0);
+        @memset(self.lsp_until[node * self.node_count ..][0..self.node_count], null);
         self.own_ac[node] = 0;
         self.ready[node] = false;
         self.start_at[node] = localTime(sim, node);
@@ -477,6 +571,7 @@ pub const DfElect = struct {
             .flags = (if (adv.dp) types.Hello.flag_dp else 0) | (if (self.dpMember(node) and !self.ready[node]) flag_unready else 0),
             .ac_down = self.own_ac[node],
             .lifetime = @intCast(@min(self.cfg.stale_after, std.math.maxInt(u32))),
+            .heard = self.heardMask(localTime(sim, node), node),
         }).encode(&buf);
         self.hello_last_seq[node * self.node_count + node] = self.hello_seq[node];
         try floodFrom(sim, node, &buf, null);
@@ -506,9 +601,19 @@ pub const DfElect = struct {
             return;
         }
         const idx = node * self.node_count + h.origin;
+        const now = localTime(sim, node);
+        // Adjacency: anything that arrives over the link from `from` shows
+        // that `from` is heard, whether or not the Hello it carries is new.
+        if (from < self.node_count) self.nbr_until[node * self.node_count + from] = now +| self.cfg.stale_after;
         if (h.seq <= self.hello_last_seq[idx]) return; // stale or duplicate
         self.hello_last_seq[idx] = h.seq;
-        const now = localTime(sim, node);
+        const member_si = segmentIndexOf(node);
+        const view_before: u32 = if (member_si) |i| self.viewOf(sim, node, i) else 0;
+        if (h.origin != node) {
+            // The sender's adjacency LSP; a purge (lifetime 0) forgets it too.
+            self.lsp_in[idx] = h.heard & fabricMask(self.node_count);
+            self.lsp_until[idx] = if (h.lifetime == 0) null else now +| h.lifetime;
+        }
         if (h.origin != node) {
             const until = now +| h.lifetime;
             self.last_heard[node] = if (self.last_heard[node]) |old| @max(old, until) else until;
@@ -524,6 +629,10 @@ pub const DfElect = struct {
                 self.last_pref[idx] = h.pref;
                 self.last_flags[idx] = h.flags;
                 self.last_ac[idx] = h.ac_down;
+                try self.refreshRoles(sim, node, si);
+            } else if (h.origin != node and self.viewOf(sim, node, si) != view_before) {
+                // A Hello of another node changed the fabric graph so that
+                // the candidates changed: re-run now, not on the next tick.
                 try self.refreshRoles(sim, node, si);
             }
         }
@@ -551,6 +660,10 @@ pub const DfElect = struct {
             if (seg.tagIndex(f.tag)) |ti| {
                 try self.refreshRoles(sim, node, si);
                 if (self.roles[node * MAX_TAGS + ti].is_df and election.allowForward(f.ingress_segment, seg.id)) {
+                    if (self.claimedBeyondGraph(sim, node, si, f.origin, ti)) {
+                        self.suppressed += 1;
+                        return floodFrom(sim, node, payload, from);
+                    }
                     try self.delivery.recordDelivery(self.gpa, sim.timeNow(), seg.id, f.tag, f.id(), f.ingress_segment);
                 }
             }
@@ -579,17 +692,114 @@ pub const DfElect = struct {
     }
 
     /// `node`'s current view of its segment as a member bitmask (the value
-    /// its Hellos advertise): itself and the peers it `sees`, or 0 — without
-    /// even its own bit — while it is `isolated`.
+    /// its Hellos advertise): itself and the peers it `sees` AND that the
+    /// BUM sources reach (`unreachedMembers`), or 0 — without even its own
+    /// bit — while it is `isolated`.
     fn viewOf(self: *const DfElect, sim: *const Sim, node: NodeId, si: usize) u32 {
         const now = localTime(sim, node);
         if (self.isolated(now, node)) return 0;
+        const g = self.graphOf(now, node);
+        const common = g.commonReach(node, segments[si]);
         var mask: u32 = 0;
         for (segments[si].members, 0..) |m, i| {
             const bit = @as(u32, 1) << @intCast(i);
-            if (m.node == node or self.sees(now, node, m.node, bit)) mask |= bit;
+            if (m.node == node) {
+                mask |= bit;
+            } else if (self.sees(now, node, m.node, bit) and common & nodeBit(m.node) != 0) {
+                mask |= bit;
+            }
         }
         return mask;
+    }
+
+    /// The link neighbours `node` currently hears: its adjacency LSP.
+    fn heardMask(self: *const DfElect, now: Time, node: NodeId) u32 {
+        var mask: u32 = 0;
+        for (0..self.node_count) |n| {
+            if (self.nbr_until[node * self.node_count + n]) |until| {
+                if (now <= until) mask |= nodeBit(@intCast(n));
+            }
+        }
+        return mask;
+    }
+
+    /// The directed fabric graph as `node` knows it: its own adjacency and
+    /// every fresh adjacency LSP it holds.
+    fn graphOf(self: *const DfElect, now: Time, node: NodeId) Graph {
+        var g: Graph = .{ .known = nodeBit(node) };
+        g.in[node] = self.heardMask(now, node);
+        for (0..self.node_count) |o| {
+            if (o == node) continue;
+            const idx = node * self.node_count + o;
+            const until = self.lsp_until[idx] orelse continue;
+            if (now > until) continue;
+            g.known |= nodeBit(@intCast(o));
+            g.in[o] = self.lsp_in[idx];
+        }
+        // An edge u -> v needs both ends known: a source nobody heard lately
+        // is not a source.
+        var out: [types.max_fabric_nodes]u32 = @splat(0);
+        for (0..self.node_count) |v| {
+            if (g.known & nodeBit(@intCast(v)) == 0) continue;
+            g.in[v] &= g.known;
+            var m = g.in[v];
+            while (m != 0) {
+                const u = @ctz(m);
+                m &= m - 1;
+                out[u] |= nodeBit(@intCast(v));
+            }
+        }
+        g.out = out;
+        return g;
+    }
+
+    /// Does a frame of the BUM source `origin`, delivered over a link
+    /// to `node`, make a member of its segment that `node`'s view does NOT
+    /// count claim the frame's tag? Then `node` must not deliver: that member
+    /// (which the graph says the other sources cannot reach, and which cannot
+    /// hear `node` either) delivers every frame that reaches it, and a second
+    /// copy would be a duplicate. A per-ingress filter, the family of EVPN
+    /// split-horizon / local bias (RFC 8365 section 8.3.1): the origin of the
+    /// frame is known. When the graph cannot place the origin the answer is
+    /// "claimed": bounded loss is preferred to a duplicate.
+    fn claimedBeyondGraph(self: *const DfElect, sim: *const Sim, node: NodeId, si: usize, origin: NodeId, ti: usize) bool {
+        const seg = segments[si];
+        const now = localTime(sim, node);
+        const eff = self.viewOf(sim, node, si);
+        const g = self.graphOf(now, node);
+        const reach: u32 = if (origin < self.node_count and g.known & nodeBit(origin) != 0) g.forward(origin) else std.math.maxInt(u32);
+        for (seg.members, 0..) |x, xi| {
+            if (x.node == node or eff & (@as(u32, 1) << @intCast(xi)) != 0) continue;
+            if (reach & nodeBit(x.node) == 0) continue;
+            const until = self.last_seen[node * self.node_count + x.node] orelse continue;
+            if (now > until) continue; // not alive in my view: nothing to defer to
+            if (self.claims(now, node, seg, xi, ti, eff)) return true;
+        }
+        return false;
+    }
+
+    /// Would member `xi`, which `node` sees but does not count, hold the role
+    /// for tag index `ti`: the DF function over the view it advertised names
+    /// it, and so does the view of every peer it sees (`node`'s own included).
+    /// Its own `refreshRoles` rule, evaluated from `node`'s tables.
+    fn claims(self: *const DfElect, now: Time, node: NodeId, seg: EdgeSegment, xi: usize, ti: usize, eff: u32) bool {
+        const x = seg.members[xi];
+        const alg = types.algorithmFor(self.cfg, seg.tags[ti]);
+        const xview = self.last_view[node * self.node_count + x.node];
+        var buf: [types.max_members]Member = undefined;
+        if (election.designatedForwarder(alg, seg.esi, self.candidatesFor(node, seg, xview, ti, &buf), seg.tags[ti]) != x.node) return false;
+        for (seg.members, 0..) |q, qi| {
+            if (q.node == x.node or xview & (@as(u32, 1) << @intCast(qi)) == 0) continue;
+            var qview: u32 = eff;
+            if (q.node != node) {
+                const until = self.last_seen[node * self.node_count + q.node] orelse continue;
+                if (now > until) continue;
+                qview = self.last_view[node * self.node_count + q.node];
+            }
+            var qbuf: [types.max_members]Member = undefined;
+            if (election.designatedForwarder(alg, seg.esi, self.candidatesFor(node, seg, qview, ti, &qbuf), seg.tags[ti]) != x.node) return false;
+        }
+        return true;
     }
 
     /// Per-tick local state: apply due scripted AC events and, once the member
@@ -1132,31 +1342,165 @@ test "real: a member cut off OUTBOUND (nobody hears it) yields to the peers' car
     };
 }
 
-test "known limit: a one-way failure deeper in the core can still black-hole a segment" {
-    // core1 stops hearing core0 and core2 but they still hear it. Member 4
-    // (behind core1) hears core1, so it is not isolated; it hears no peer, so
-    // it claims every tag of segment A and receives no frame from core0.
-    // Members 3 and 5 still hear 4, whose view declares only itself, and the
-    // consensus makes them defer to it. Telling this from the outbound case
-    // (where deferring is right) needs the directed fabric graph, which a
-    // Hello flood carrying segment views alone does not give (SPEC Backlog).
-    // This test pins the limit; it flips the day that is built.
+/// core1 stops hearing core0 and core2 (they still hear it): member 4, behind
+/// core1, hears core1 only, so its view is {4}; it claims every tag of
+/// segment A and nothing from core0 ever reaches it. Segment B's member 6 is
+/// in the same position.
+const one_way_core = [_]netsim.FaultEvent{
+    .{ .time = 200, .kind = .{ .link_down = .{ .a = CORE0, .b = CORE1 } } },
+    .{ .time = 200, .kind = .{ .link_down = .{ .a = CORE2, .b = CORE1 } } },
+};
+
+test "directed graph: a one-way failure deeper in the core — core0 frames reach segment A through 3 and 5, frames sourced behind the cut only through 4, no loss, no duplicate" {
+    // This was the "known limit" until 2026-12-16: 3 and 5 deferred to the
+    // single-member view of 4, which received nothing from core0, so every
+    // network-side frame for segment A was lost for good (`firstLoss` found
+    // one). The adjacency LSPs show them that 4 is unreachable from core0.
     const gpa = testing.allocator;
     for (algorithms) |alg| {
-        const trace = [_]netsim.FaultEvent{
-            .{ .time = 200, .kind = .{ .link_down = .{ .a = CORE0, .b = CORE1 } } },
-            .{ .time = 200, .kind = .{ .link_down = .{ .a = CORE2, .b = CORE1 } } },
-        };
         var df = try DfElect.init(gpa, NODE_N, .{ .algorithm = alg });
         defer df.deinit(gpa);
+        df.delivery.duplicates_fatal = true; // not one duplicate, anywhere
         const case = netsim.Case{ .seed = 5, .scenario = scenario, .protocol = df.protocol(), .until = UNTIL };
-        _ = try netsim.replay(gpa, case, &trace, null);
-        const topo = try netsim.snapshotTopo(gpa, case);
-        defer gpa.free(topo.links);
-        const lost = (try firstLoss(&df, case, topo.links, &trace)).?;
-        try testing.expectEqual(SEG_A.id, lost.segment);
+        const r = try netsim.replay(gpa, case, &one_way_core, null);
+        try testing.expectEqual(netsim.RunOutcome.ok, r.outcome);
+        try expectNoLoss(&df, case, &one_way_core);
         try testing.expectEqual(@as(usize, 0), df.delivery.duplicates.items.len);
+        try testing.expect(try worstZeroDf(&df, case, &one_way_core) <= checks.maxZeroDfWindow(df.cfg));
+
+        // Settled roles: 4 claims every tag of A (it hears no peer), 3 and 5
+        // carve the tags among themselves; B: 6 claims all, 7 holds all.
+        const carve_a = [_]Member{ members_a[0], members_a[2] };
+        for (SEG_A.tags) |tag| {
+            var buf: [types.max_members]NodeId = undefined;
+            const h = df.holders(SEG_A, tag, &buf);
+            try testing.expectEqual(@as(usize, 2), h.len);
+            try testing.expect(h[0] == 4 or h[1] == 4);
+            try testing.expectEqual(election.designatedForwarder(alg, SEG_A.esi, &carve_a, tag).?, if (h[0] == 4) h[1] else h[0]);
+        }
+        for (SEG_B.tags) |tag| {
+            var buf: [types.max_members]NodeId = undefined;
+            try testing.expectEqual(@as(usize, 2), df.holders(SEG_B, tag, &buf).len);
+        }
+
+        // The frames sourced behind the cut (node 6) that segment A carries
+        // were delivered — once (the run is duplicate-fatal), so by 4 alone:
+        // the guard held 3 and 5 back (`suppressed`).
+        var from_behind: usize = 0;
+        for (df.originated.items) |o| {
+            if (o.origin != 6 or o.time < 700 or o.time + 100 > UNTIL or SEG_A.tagIndex(o.tag) == null) continue;
+            from_behind += 1;
+            try testing.expect(df.delivery.delivered.contains(.{ .frame_id = o.frame_id, .segment = SEG_A.id }));
+        }
+        try testing.expect(from_behind > 0);
+        try testing.expect(df.suppressed > 0);
     }
+}
+
+test "directed graph: the fully deaf member still black-holes until its peers carve around it — bounded, and never a duplicate" {
+    // Member 4 hears nothing from 3 and 5 and keeps claiming every tag
+    // (owner decision 2026-12-11: the bounded black hole stays, as EVPN's DF
+    // wait does). Network frames of the tags it held before the cut are lost
+    // until 3 and 5 have heard of the cut (adjacency LSP) and waited
+    // `df_wait`: with `modulo`, tag 10 and 13 were 4's. After that none is.
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, .{ .algorithm = .modulo });
+    defer df.deinit(gpa);
+    df.delivery.duplicates_fatal = true;
+    const case = netsim.Case{ .seed = 5, .scenario = scenario, .protocol = df.protocol(), .until = UNTIL };
+    _ = try netsim.replay(gpa, case, &one_way_core, null);
+    var lost_inside = false;
+    var last_lost: Time = 0;
+    for (df.originated.items) |o| {
+        if (o.origin != CORE0 or o.time <= 200 or SEG_A.tagIndex(o.tag) == null) continue;
+        if (df.delivery.delivered.contains(.{ .frame_id = o.frame_id, .segment = SEG_A.id })) continue;
+        if (o.time + 100 > UNTIL) continue; // still in flight at the end
+        lost_inside = true;
+        last_lost = o.time;
+    }
+    try testing.expect(lost_inside); // the black hole is real
+    // ... and bounded by the zero-DF bound after the cut.
+    try testing.expect(last_lost <= 200 + checks.maxZeroDfWindow(df.cfg));
+}
+
+test "directed graph: where the graph cannot place a frame's origin the DF holds back (bounded loss, not a duplicate); a placed origin outside the member's reach is delivered" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    fx.sim.now = 100;
+    // Node 3 hears core0; core0 hears 3. Member 4 is alive in 3's tables with
+    // a view that holds only itself, and no source known to 3 reaches it.
+    df.nbr_until[3 * NODE_N + CORE0] = 1000;
+    df.lsp_until[3 * NODE_N + CORE0] = 1000;
+    df.lsp_in[3 * NODE_N + CORE0] = nodeBit(3);
+    df.last_heard[3] = 1000;
+    df.last_seen[3 * NODE_N + 4] = 1000;
+    df.last_view[3 * NODE_N + 4] = 0b010;
+    df.lsp_until[3 * NODE_N + 4] = 1000;
+    df.lsp_in[3 * NODE_N + 4] = nodeBit(CORE1);
+    try testing.expectEqual(@as(u32, 0b001), df.viewOf(&fx.sim, 3, 0)); // 4 is not a candidate: core0 does not reach it
+    // Origin core1 is not in 3's graph: cannot decide, so 3 does not deliver.
+    try testing.expect(df.claimedBeyondGraph(&fx.sim, 3, 0, CORE1, 0));
+    // Origin core0 is placed and does not reach 4: 4 cannot get this frame.
+    try testing.expect(!df.claimedBeyondGraph(&fx.sim, 3, 0, CORE0, 0));
+    // 4's Hello is old: it is no longer a member to defer to.
+    df.last_seen[3 * NODE_N + 4] = 50;
+    try testing.expect(!df.claimedBeyondGraph(&fx.sim, 3, 0, CORE1, 0));
+    // 4 hears 3 (its view holds 3) but 3 does not count 4: 4 yields to 3's
+    // view, it does not claim.
+    df.last_seen[3 * NODE_N + 4] = 1000;
+    df.last_view[3 * NODE_N + 4] = 0b011;
+    try testing.expect(!df.claimedBeyondGraph(&fx.sim, 3, 0, CORE1, 1)); // tag 11: over {3, 4} the DF is 4, over 3's view {3} it is 3
+}
+
+test "directed graph: adjacency is recorded per link, aged like a Hello, and an LSP is stored and purged" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    fx.sim.now = 100;
+    var buf: [types.Hello.wire_len]u8 = undefined;
+    (types.Hello{ .origin = CORE1, .seq = 1, .segment = types.no_segment, .view = 0, .lifetime = 170, .heard = 0b1_0000 }).encode(&buf);
+    try df.handleHello(&fx.sim, 3, CORE0, &buf);
+    // The link neighbour that delivered it (core0) is heard until now + stale_after.
+    try testing.expectEqual(@as(?Time, 100 + 170), df.nbr_until[3 * NODE_N + CORE0]);
+    try testing.expectEqual(@as(u32, 0b1_0000), df.lsp_in[3 * NODE_N + CORE1]);
+    try testing.expectEqual(@as(?Time, 270), df.lsp_until[3 * NODE_N + CORE1]);
+    try testing.expectEqual(nodeBit(CORE0), df.heardMask(270, 3));
+    try testing.expectEqual(@as(u32, 0), df.heardMask(271, 3));
+    // A duplicate still refreshes the link, a purge forgets the LSP, and bits
+    // past the fabric are dropped.
+    fx.sim.now = 150;
+    try df.handleHello(&fx.sim, 3, CORE0, &buf);
+    try testing.expectEqual(@as(?Time, 320), df.nbr_until[3 * NODE_N + CORE0]);
+    (types.Hello{ .origin = CORE2, .seq = 1, .segment = types.no_segment, .view = 0, .lifetime = 170, .heard = 0xffff_ffff }).encode(&buf);
+    try df.handleHello(&fx.sim, 3, CORE0, &buf);
+    try testing.expectEqual(fabricMask(NODE_N), df.lsp_in[3 * NODE_N + CORE2]);
+    (types.Hello{ .origin = CORE2, .seq = 2, .segment = types.no_segment, .view = 0, .lifetime = 0, .heard = 1 }).encode(&buf);
+    try df.handleHello(&fx.sim, 3, CORE0, &buf);
+    try testing.expectEqual(@as(?Time, null), df.lsp_until[3 * NODE_N + CORE2]);
+}
+
+test "directed graph: reachability and the common-reach set of the sources" {
+    // 0 -> 1 -> 2 and 3 <-> 1 (edges from `in`: v hears u). Node 2 is the
+    // observer; the sources reaching it are 0, 1, 3 (and itself).
+    var g: Graph = .{ .known = 0b1111 };
+    g.in[1] = nodeBit(0) | nodeBit(3);
+    g.in[2] = nodeBit(1);
+    g.in[3] = nodeBit(1);
+    var out: [types.max_fabric_nodes]u32 = @splat(0);
+    out[0] = nodeBit(1);
+    out[1] = nodeBit(2) | nodeBit(3);
+    out[3] = nodeBit(1);
+    g.out = out;
+    try testing.expectEqual(@as(u32, 0b1111), g.backward(2));
+    try testing.expectEqual(@as(u32, 0b1110), g.forward(1));
+    try testing.expectEqual(@as(u32, 0b1111), g.forward(0));
+    const seg = EdgeSegment{ .id = 1, .esi = @splat(0), .members = &.{ .{ .node = 2, .addr = 1 }, .{ .node = 3, .addr = 2 } }, .tags = &.{} };
+    // Sources: 0, 1 (members 2 and 3 are the segment's own). 0 reaches all,
+    // 1 does not reach 0: common = {1, 2, 3}.
+    try testing.expectEqual(@as(u32, 0b1110), g.commonReach(2, seg));
 }
 
 /// Print the fault schedule and one `<segment, tag>`'s DF transitions — the

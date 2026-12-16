@@ -50,6 +50,9 @@ pub const Member = struct {
 /// this size; a real Ethernet segment is multihomed to a handful of PEs.
 pub const max_members = 16;
 
+/// Fabric nodes a `Hello.heard` bitset can name (node ids 0 .. 31).
+pub const max_fabric_nodes = 32;
+
 /// A customer site multihomed to N edge nodes (an EVPN Ethernet Segment).
 /// `members` must be sorted by strictly ascending `addr` with distinct nodes —
 /// the ordinal list RFC 7432 §8.5 step 3 builds — and at most `max_members`
@@ -208,7 +211,8 @@ pub const Hello = struct {
     /// link-state fabric does; that is what lets a member tell "my peers are
     /// gone" from "I hear nothing at all").
     segment: SegmentId,
-    /// The members `origin` currently sees on `segment`, itself included:
+    /// The members `origin` currently sees on `segment` and that the BUM
+    /// sources reach in its fabric graph (`heard`), itself included:
     /// bit i = `EdgeSegment.members[i]`. Receivers use it to notice that a
     /// peer does NOT see them (a one-way failure) and yield — see
     /// `protocol.DfElect.refreshRoles`. A view WITHOUT the sender's own bit
@@ -229,8 +233,15 @@ pub const Hello = struct {
     /// (refreshed every `hello_period`). 0 purges: the receiver forgets the
     /// origin at once.
     lifetime: u32 = 170,
+    /// The sender's adjacency LSP: bit n = the sender received a fresh
+    /// Hello directly from fabric node n (its link neighbour) within the
+    /// lifetime it advertises, so traffic of node n reaches the sender over
+    /// that one hop. Fabric node ids must be below `max_fabric_nodes`. The
+    /// receivers assemble these sets into the directed fabric graph (edge
+    /// n -> sender); see `protocol.DfElect.graphOf`.
+    heard: u32 = 0,
 
-    pub const wire_len = 25;
+    pub const wire_len = 29;
     pub const flag_dp: u8 = 1;
 
     pub fn encode(self: Hello, buf: *[wire_len]u8) void {
@@ -243,6 +254,7 @@ pub const Hello = struct {
         buf[19] = self.flags;
         buf[20] = self.ac_down;
         std.mem.writeInt(u32, buf[21..25], self.lifetime, .little);
+        std.mem.writeInt(u32, buf[25..29], self.heard, .little);
     }
 
     pub fn decode(payload: []const u8) DecodeError!Hello {
@@ -262,6 +274,7 @@ pub const Hello = struct {
             .flags = payload[19],
             .ac_down = payload[20],
             .lifetime = std.mem.readInt(u32, payload[21..25], .little),
+            .heard = std.mem.readInt(u32, payload[25..29], .little),
         };
     }
 };
@@ -331,6 +344,19 @@ test "Hello round-trips through its wire encoding" {
     const g = Hello{ .origin = 7, .seq = 900, .segment = 3, .view = 0b101, .pref = 65535, .flags = Hello.flag_dp, .ac_down = 0b1000_0001, .lifetime = 170 };
     g.encode(&buf);
     try testing.expectEqual(g, try Hello.decode(&buf));
+
+    // The heard-set: the documented layout, octet by octet (little-endian).
+    // tag 0 | origin 7 | seq 0x0102 | segment 3 | view 5 | pref 0x7fff (32767)
+    // | flags 1 | ac_down 2 | lifetime 170 | heard 0b1_0000_0110 (nodes 1, 2, 8).
+    const k = Hello{ .origin = 7, .seq = 0x0102, .segment = 3, .view = 5, .pref = 32767, .flags = 1, .ac_down = 2, .lifetime = 170, .heard = 0x106 };
+    k.encode(&buf);
+    const expect = [_]u8{
+        0x00, 0x07, 0,    0,    0,    0x02, 0x01, 0, 0,    0x03, 0, 0, 0, 0x05, 0, 0, 0,
+        0xff, 0x7f, 0x01, 0x02, 0xaa, 0,    0,    0, 0x06, 0x01, 0, 0,
+    };
+    try testing.expectEqualSlices(u8, &expect, &buf);
+    try testing.expectEqual(@as(u32, 0x106), (try Hello.decode(&expect)).heard);
+    try testing.expectEqual(@as(usize, 29), Hello.wire_len);
 }
 
 test "algorithmFor: the first matching tag range overrides the configured algorithm" {
@@ -481,17 +507,17 @@ test "corpus: every tag seed reaches tagOf, and the tags resolved are pinned" {
 }
 
 /// Whole frames, in the format the length draw reads. The buffer is
-/// `Hello.wire_len * 2` = 50 octets and the longest seed here is 50, which is
+/// `Hello.wire_len * 2` = 58 octets and the longest seed here is 58, which is
 /// the point: a seed longer than the buffer is not a large seed, it is the
 /// EMPTY one.
 const frame_seeds = [_][]const u8{
-    seedHex("0007000000010000000300000001000000ff7f01020a0000"), // Hello, one octet short of `wire_len` → Truncated
-    seedHex("0007000000010000000300000005000000ff7f01020a000000"), // Hello{ origin = 7, seq = 1, segment = 3, view = 0b101, pref = 32767, DP, ac_down = 2, lifetime = 10 }
+    seedHex("0007000000010000000300000001000000ff7f01020a000000000000"), // Hello, one octet short of `wire_len` → Truncated
+    seedHex("0007000000010000000300000005000000ff7f01020a00000006000000"), // Hello{ origin = 7, seq = 1, segment = 3, view = 0b101, pref = 32767, DP, ac_down = 2, lifetime = 10, heard = 0b110 }
     seedHex("010700000001000000ffffffff0a000000"), // BumFrame{ origin = 7, seq = 1, ingress = no_ingress, tag = 10 }
     seedHex("010700000001000000030000000b000000"), // BumFrame with a real segment id, tag = 11
     seedHex("010700000001000000ffffffff"), // a BUM frame in the old 13-octet layout, no tag → Truncated
-    seedHex("00ffffffffffffffffffffffffffffffffffffffffffffffff"), // Hello with every field saturated
-    seedHex("0007000000010000000300000001000000ff7f01020a000000" ++ "0007000000010000000300000001000000ff7f01020a000000"), // two Hellos back to back: 50 octets, the buffer exactly
+    seedHex("00ffffffffffffffffffffffffffffffffffffffffffffffffffffffff"), // Hello with every field saturated
+    seedHex("0007000000010000000300000001000000ff7f01020a00000000000000" ++ "0007000000010000000300000001000000ff7f01020a00000000000000"), // two Hellos back to back: 58 octets, the buffer exactly
     seedHex("7f0700000001000000030000000a000000"), // a tag that is neither: both decoders must refuse
     seedHex("00"), // a lone tag octet
     seedHex(""), // zero length; the collapsed harness's only input
@@ -533,7 +559,7 @@ test "corpus: every frame seed reaches both decoders, and what decodes is pinned
         } else |_| {}
     }
     // Measured 2026-09-07. Before: 1 round, 0 non-empty, 0 decoded, id sum 0.
-    // Seeds re-cut for the 25-octet Hello; same counts.
+    // Seeds re-cut for the 25-octet Hello; same counts. Re-cut again 2026-12-16 for the 29-octet Hello (`heard`).
     try testing.expectEqual(frame_seeds.len - 1, nonempty); // the deliberate empty seed
     try testing.expectEqual(@as(usize, 3), hellos);
     try testing.expectEqual(@as(usize, 2), bums);

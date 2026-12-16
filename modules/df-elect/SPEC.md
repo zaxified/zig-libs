@@ -32,7 +32,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 | RFC 7432 §8.5 / RFC 8584 (spec) | — | — | — | — | Ordinal `mod N` DF for N PEs, later preference-based and HRW algorithms. |
 | Zig / Rust ecosystem | — | — | — | — | Nothing found (`gh search repos 'evpn designated forwarder'`: no results). |
 
-**Where we are ahead:** the only reusable, dependency-free DF decision for a fabric without BGP; all three DF algorithms in the RFC 8584 registry that matter (mod N, HRW, preference) behind one function; the failover guarantees are stated as bounds and model-checked under partitions, one-way cuts, crashes, restarts and clock jumps — a restarted member starts blocked and cannot produce the long post-restart dual DF observed in FRR. **Where we are behind:** no BGP (by design — the input is a Hello flood), so a failover waits for Hello staleness plus `df_wait` instead of a route withdrawal; the one-way core failure described under *Known limit* is not closed (→ Backlog). Don't Preempt, the lowest-preference algorithm, per-tag algorithm ranges, AC-influenced DF, a dedicated DF-wait timer and sender-advertised lifetimes are implemented.
+**Where we are ahead:** the only reusable, dependency-free DF decision for a fabric without BGP; all three DF algorithms in the RFC 8584 registry that matter (mod N, HRW, preference) behind one function; the failover guarantees are stated as bounds and model-checked under partitions, one-way cuts, crashes, restarts and clock jumps — a restarted member starts blocked and cannot produce the long post-restart dual DF observed in FRR. **Where we are behind:** no BGP (by design — the input is a Hello flood), so a failover waits for Hello staleness plus `df_wait` instead of a route withdrawal; a member cut off from every other member by a one-way failure deeper in the core still black-holes the frames only it would have received, until its peers have carved around it (*Directed fabric graph*). Don't Preempt, the lowest-preference algorithm, per-tag algorithm ranges, AC-influenced DF, a dedicated DF-wait timer and sender-advertised lifetimes are implemented.
 
 ## The problem
 
@@ -133,7 +133,8 @@ clock (netsim's per-node clock, which the fuzzer jumps), and that Hello does
 not declare the peer isolated (below). A Hello with lifetime 0 is a purge: the peer
 is forgotten at once. The age is not decremented while flooding; hop delays are
 a few ticks and `stale_after` has the slack. Every Hello carries the sender's view —
-a bitmask of the members it currently sees, itself included. A member is
+a bitmask of the members it currently sees AND that the BUM sources reach
+(below), itself included. A member is
 **named** for a tag only when:
 
 1. the DF function over its own view names it, AND
@@ -162,15 +163,71 @@ ports go protodown once every uplink is gone). It is also why non-members
 flood Hellos: a lone surviving member must hear the fabric even when all its
 peers are dead.
 
-**Known limit.** A one-way failure deeper in the core — core1 no longer hears
-core0 and core2 while they still hear it — leaves the member behind core1
-hearing core1 (so not isolated) but no peer: it claims every tag and receives
-nothing, and its peers defer to its single-member view. From the members'
-side this looks exactly like the outbound case above, where deferring is
-right; telling them apart needs the directed fabric graph, which a flood of
-segment views does not carry (Backlog). `known limit: …` in `protocol.zig`
-pins it. The fuzz sweep never drew this schedule in 1 200 runs (it needs two
-specific unrepaired one-way core cuts at once).
+**Directed fabric graph** (replaces the *Known limit* of 2026-10-01; owner
+decisions 2026-12-11 and 2026-12-16). A one-way failure deeper in the core —
+core1 no longer hears core0 and core2 while they still hear it — leaves the
+member behind core1 (4) hearing core1 (so not isolated) but no peer: its view is
+itself alone, it claims every tag and receives nothing from core0, and its
+peers used to defer to that view, so every network-side frame for its segment
+was lost for good. From the members' side this looks like the outbound case
+above, where deferring is right; what tells them apart is who can reach whom.
+
+- **Adjacency LSP.** `Hello.heard` (octets 25..28, little-endian `u32`) is a
+  bitset over fabric node ids 0..31: bit n = the sender received a Hello over
+  its link from neighbour n within `stale_after` (`DfElect.nbr_until`; any Hello
+  arriving over that link counts, new or duplicate). `DfElect.init` refuses more
+  than `types.max_fabric_nodes` = 32 nodes. Receivers keep the latest set per
+  origin, member or not, aged exactly like the origin's Hello (arrival plus the
+  advertised lifetime; lifetime 0 purges it), and drop bits past the fabric.
+- **The graph** (`Graph`, `DfElect.graphOf`): node set = this node and every
+  origin with a fresh LSP; edge u -> v iff v's LSP has bit u and both ends are
+  known (a source nobody heard lately is no source). Everything is a pure
+  function of local tables and the node's own clock, so runs stay reproducible
+  from the simulator's seed.
+- **Reachability.** The BUM sources a member counts are the nodes whose traffic
+  reaches it in the graph, less the members of its own segment (their frames
+  ingress from that segment and are never delivered to it). A peer is a
+  *candidate* only if it is seen (as before) AND reachable from every one of
+  those sources (`Graph.commonReach`). The node's own bit is never tested: a
+  node cannot judge whether it is heard, only its peers can (the consensus
+  below). A member with no known source gets no exclusion.
+- **Carving.** The advertised `view` is this candidate set, itself included,
+  so `refreshRoles` carves the tag space among it unchanged: in the one-way
+  scenario 3 and 5 carve between themselves and 4's role comes from its own
+  view `{4}` alone. Peers outside the candidate set are also outside the
+  consensus condition 2, which is what stops 3 and 5 deferring to 4.
+- **Per-ingress filter.** Carving cannot be the whole story: a frame sourced
+  behind the cut (node 6, core1) reaches 4 AND 3/5 and 4 delivers it, so a copy
+  from 3 or 5 would be a duplicate. A DF therefore does not deliver a frame
+  whose origin, in its graph, reaches a seen member that its view does not
+  count, when that member would hold the tag (`claimedBeyondGraph`: the DF
+  function over the view it advertised names it, and so does the view of every
+  peer it sees, this node's included). The check runs per frame, on the
+  frame's origin. It is the same family as EVPN split-horizon / local bias (RFC
+  8365 section 8.3.1: the ingress PE of a BUM frame is known to the egress
+  PE), and it needs the same assumption: the origin of every frame is known (here
+  `BumFrame.origin`). Where the graph cannot place the origin the answer is
+  "claimed" and the DF does not deliver: bounded loss is preferred to a
+  duplicate, as everywhere in this module. Result: core0's frames reach segment
+  A through 3 and 5, frames sourced behind the cut only through 4.
+- **What stays.** The bounded black hole of the member that hears none of its
+  peers (decided 2026-12-11, as EVPN's DF wait): it keeps claiming every tag
+  and receives nothing, and the frames of the tags it held before the cut are
+  lost until its peers have heard of the cut (adjacency LSP flood, up to
+  `stale_after` plus a Hello period) and waited `df_wait`: at most
+  `maxZeroDfWindow` after the fault. The view consensus (condition 2) also stays:
+  the graph does not cover the outbound case without it (a member nobody hears
+  has no inbound edge to tell it so), and it handles every peer the graph does
+  keep. Elections are unchanged whenever every member is reachable from every
+  source, which includes all the FRR-pinned phases. Two members can hold
+  different graphs only while an LSP ages or floods (at most `stale_after` plus a
+  Hello period) or where flood reachability really differs, because every Hello
+  with its `heard` set is flooded fabric-wide with supersede semantics. A peer P
+  that hears the DF D (D is in P's view) and is seen by D cannot stay excluded
+  from D's candidates: D's Hello reached P over a path, every node x on it
+  reaches P and P's Hello reached D, so x's LSP reached D, so the edges of the
+  path are in D's graph and every source that reaches D reaches P through D.
+  Exclusion therefore lasts at most the ageing window, inside the zero-DF bound.
 
 A restarted member starts with no role and an empty view (RFC 7432 §8.5: a PE
 starts blocked); its Hellos and timers carry a start epoch so a timer armed
@@ -281,7 +338,12 @@ Run with `scripts/modtest df-elect` (`zig build test-df-elect`), offline.
   failure prints the fault schedule and the `<segment, tag>`'s DF transitions.
 - **One-way member cuts**: inbound (the member goes deaf, gives every role up,
   the segment keeps receiving) and outbound (it yields to the peers' carving,
-  no duplicate). The deeper core asymmetry is pinned as a known limit.
+  no duplicate). The deeper core asymmetry (core1 deaf to core0 and core2): no
+  frame lost beyond `maxZeroDfWindow`, no duplicate, core0's frames through 3/5
+  and the frames sourced behind the cut only through 4 (`suppressed > 0`); the
+  deaf member's black hole is bounded, never absent; the guard holds back where
+  the graph cannot place a frame's origin; heard-set aging, graph reachability
+  and the 29-octet Hello byte for byte.
 - **Fault-free**: no duplicate at all (`duplicates_fatal`), the roles settle on
   the RFC assignment over all members (`settledDf`), the startup zero window
   is real (> 0, the wait is observed) and within the bound.
@@ -346,17 +408,7 @@ Run with `scripts/modtest df-elect` (`zig build test-df-elect`), offline.
 
 ## Backlog / deferred
 
-- **Directed fabric graph** (owner decision 2026-12-11: keep the bounded black hole, as EVPN's DF-wait does;
-  build the graph). Let every Hello carry the set of nodes its sender
-  hears (an adjacency LSP); each member can then compute which members the
-  BUM sources reach and carve among those, replacing the deference heuristic
-  and closing the known limit (a one-way failure deeper in the core). Open
-  question: with the sets, the peers behind the intact side can tell that the
-  deaf member is unreachable from them, but the deaf member never hears them,
-  so it keeps claiming every tag; the choice was between a bounded black hole
-  (today) and duplicate delivery for the frames sourced behind the cut. Decided:
-  the bounded black hole stays — duplicate BUM delivery in L2 is worse than a
-  short, bounded loss, which is why RFC 8584 / FRR carry a DF-wait timer.
+- (none open for df-elect; the directed fabric graph was built 2026-12-16, see *Directed fabric graph*.)
 
 ## Anchoring
 

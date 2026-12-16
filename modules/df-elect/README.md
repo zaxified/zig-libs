@@ -13,8 +13,9 @@ FRRouting runs); it gives a role up at once and takes one only after
 crashes, restarts and clock jumps: split-horizon never fails, a duplicate
 happens only in the heal race right after connectivity returns, a dead or
 deaf DF is replaced within a bounded window, and no frame a reachable member
-could have delivered is lost outside such a window (one known limit: a
-one-way failure deeper in the core, SPEC "Known limit").
+could have delivered is lost outside such a window, also when a one-way
+failure deeper in the core cuts a member off from the BUM sources (the
+directed fabric graph, SPEC "Directed fabric graph").
 
 ```zig
 const dfe = @import("df-elect");
@@ -46,7 +47,8 @@ if (role.is_df and dfe.allowForward(frame.ingress_segment, segment.id)) deliver(
   `NodePref`, `AcEvent`, `algorithmFor`.
 - `Hello` (origin, seq, segment or `no_segment`, `view` = the members the
   origin sees; empty = it declares itself isolated; plus `pref`, `flags` with
-  Don't Preempt, `ac_down` and `lifetime`, 25 octets) / `BumFrame` (origin,
+  Don't Preempt, `ac_down`, `lifetime` and `heard` = the adjacency LSP, a
+  bitset of the link neighbours the origin hears, 29 octets) / `BumFrame` (origin,
   seq, ingress segment, tag; 17 octets) / `no_ingress` — the two wire
   messages; both decoders fail closed.
 - `preferenceDfBy`, `operationalPref`, `Advert` — RFC 9785 preference
@@ -55,7 +57,9 @@ if (role.is_df and dfe.allowForward(frame.ingress_segment, segment.id)) deliver(
 - `DfElect` — the `netsim.Protocol` that runs it all over a Hello flood. A
   member is named DF only when its own view AND every live peer's advertised
   view name it, which makes a one-way failure safe (the member nobody hears
-  yields); a member that hears no fabric node at all is isolated and holds
+  yields); a peer that the directed fabric graph shows unreachable from the
+  BUM sources is left out of the candidates, and a DF does not deliver a
+  frame whose origin reaches such a peer that claims the tag; a member that hears no fabric node at all is isolated and holds
   nothing (EVPN-MH core isolation). Every node floods Hellos.
   `BrokenAlwaysDf` — the positive control.
 - `DeliveryChecker`, `firstUnexplainedDuplicate` / `maxDuplicateWindow`,
