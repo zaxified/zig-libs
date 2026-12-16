@@ -259,3 +259,40 @@ test "cggmp24 Πenc: KAT prove, challenge, verify, tamper" {
     try testing.expectError(error.InvalidParams, prove(ss, &aux, &data, &wide, &sk, prng.random(), bad));
     try testing.expect(!verify(ss, &aux, &data, &wide, bad));
 }
+
+test "cggmp24 Πenc: a proof whose commitment c holds its twin c + N̂, correctly re-signed, is refused" {
+    // The challenge hashes the commitment, so only a prover who signs the twin itself can make the
+    // equations hold (they are mod N̂); `verify` must still refuse it: the value is not below N̂.
+    var v = try tv.Vectors.load(testing.allocator);
+    defer v.deinit();
+    const f = tv.get(v.root(), &.{ "proofs", "enc" });
+    var ssb: [512]u8 = undefined;
+    const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
+    const aux = try tv.aux(f);
+    const key = try PaillierKey.fromInt(&tv.int(f, &.{ "public", "n0" }));
+    const data: Data = .{ .key = &key, .k = tv.int(f, &.{ "public", "k" }) };
+    const sec: Security = .{};
+    const sk: Secret = .{ .plaintext = tv.int(f, &.{ "witness", "k" }), .nonce = tv.int(f, &.{ "witness", "rho" }) };
+    const nonces: NonceSecret = .{
+        .alpha = tv.int(f, &.{ "private_commitment", "alpha" }),
+        .mu = tv.int(f, &.{ "private_commitment", "mu" }),
+        .r = tv.int(f, &.{ "private_commitment", "r" }),
+        .gamma = tv.int(f, &.{ "private_commitment", "gamma" }),
+    };
+    const p = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(p);
+    try proveWithNonces(ss, &aux, &data, &sec, &sk, &nonces, p);
+    try testing.expect(verify(ss, &aux, &data, &sec, p));
+    const tw = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(tw);
+    tw.* = p.*;
+    tw.commitment.c = p.commitment.c.add(&aux.hat_n_int);
+    const e = challenge(ss, &aux, &data, &sec, &tw.commitment);
+    tw.z1 = nonces.alpha.add(&e.mul(&sk.plaintext));
+    const rho = try common.elemBelow(&key.n, &sk.nonce);
+    const r = try common.elemBelow(&key.n, &nonces.r);
+    const rho_e = try num.powPublic(&key.n, &rho, &e);
+    tw.z2 = Int.fromElem(&key.n.mul(&r, &rho_e));
+    tw.z3 = nonces.gamma.add(&e.mul(&nonces.mu));
+    try testing.expect(!verify(ss, &aux, &data, &sec, tw));
+}

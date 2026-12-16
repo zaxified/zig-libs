@@ -401,3 +401,22 @@ test "percentiles: every ticks-per-half-distance over a huge total ends" {
         }
     }
 }
+
+test "percentiles: a step below the float's resolution near 100 jumps to the end instead of repeating the tick" {
+    // 10^18 samples, 10^6 of them in the upper slot. Resumed at p = 99.99999999 with a
+    // huge ticks-per-half-distance, the next step (about 6e-18) is below half an ulp of p,
+    // so `p + step == p`: the walk must go to 100 and end there.
+    var h = try Histogram.init(testing.allocator, .{ .highest = 1_000_000, .sigfigs = 3 });
+    defer h.deinit();
+    const total: u64 = 1_000_000_000_000_000_000;
+    h.recordCount(5, total - 1_000_000);
+    h.recordCount(1000, 1_000_000);
+    var it: Percentiles = .{ .h = &h, .ticks = 1e9, .p = 99.99999999, .done = false };
+    const first = it.next().?;
+    try testing.expectEqual(@as(f64, 99.99999999), first.percentile);
+    try testing.expectEqual(total - 1_000_000, first.cumulative);
+    const second = it.next().?;
+    try testing.expectEqual(@as(f64, 100), second.percentile);
+    try testing.expectEqual(total, second.cumulative);
+    try testing.expect(it.next() == null);
+}

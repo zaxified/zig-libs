@@ -407,6 +407,10 @@ ecvrf	ReleaseFast	p256_tai	1	10	21ba4add458d6872	663bc7677e9568a2
 ecvrf	ReleaseFast	p256_sswu	1	10	21ba4add458d6872	f76f0676dd5adaed
 ed448	ReleaseFast	full	1	3	0cddbe27f24c4815	5853bb35135afb85
 ed448	ReleaseFast	ladder	1	0	76021f6217987e2f	43db8426e0d6c6e7
+# PENDING (mutation campaign 2026-12-16, ed448 mutant 8): the `condsub` row of modules/ed448/src/ctgrind_harness.zig
+# (`scalar.add` on two tainted canonical scalars = one `condSubBy`). Not wired: needs `condsub` in TARGETS[ed448] and
+# ReleaseSafe in MODES[ed448] (the barrier shows only there). Template, counts and digests to be measured by main:
+# ed448	ReleaseSafe	condsub	1	<in-file contexts>	<digest>	<digest>
 # k256 — the field layer is clean; every group/sign/ecdsa context is a
 # `rejectIdentity`, an input/output validation, or (in `ecdsa` alone) the RFC
 # 6979 §3.2 nonce-retry rejection, itemised line by line in

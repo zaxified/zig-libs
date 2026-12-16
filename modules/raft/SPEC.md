@@ -6,7 +6,7 @@
 
 **Scope:** mvp — etcd-io/raft v3.7.0 (surveyed 2026-09-30; poc -> mvp 2026-10-04 after `Node` landed)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-15 (739/784, 42 eq) · src d7f71600e9592d60
+**Audit:** review 2026-10-04 · mutation 2026-12-16 (742/784, 42 eq) · src 838a9217d03bf53b
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, RAFT_FUZZ) · ct n/a — consensus, no crypto (keyword review, 2026-10-07)
 
@@ -519,6 +519,7 @@ The extended paper §7 (Figure 13) and the thesis §5; etcd/raft (`Storage.Creat
 - **Mutation (2026-12-15, whole module):** 784 mutants over `log`, `safety`, `node`, `message`, `types` and `checks` (the model-check harness `server.zig` is not mutated). Tests added from the survivors: `Init`/`Restore` edges, joint-consensus election quorums, `proposeConfChange` refusals and per-peer progress after a membership change, learner exclusion from pre-votes and read probes, lease and same-term vote handling, truncation bookkeeping, the snapshot receiver's term checks, nextIndex on a late ack, `lastIndexOfTerm`/`firstIndexOfTerm`, joint leave with a pending no-op, the safety kernel's later-term guard, the checkers' sticky violation and per-field comparisons, and the codec bounds. Expected values come from the Raft paper (figures 2, 3, section 8, thesis chapter 4) and etcd/raft's documented semantics. Three survivors stay open: a leader removing itself mid-`onAppendResp`, and the lenient bool byte in the two legacy sim codecs.
 - **Constant time:** n/a: consensus, no secret.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
+- **Delta 2026-12-16 (mutBM, the last 3 open, 3/3 killed):** 601 (a leader whose commit removed it carries on in `onAppendResp`): test `the ack that commits a leader's own removal ends its work: no append is sent after the step-down`. 745 and 754 (the lenient bool octet in `RequestVoteResp.decode` / `AppendEntriesResp.decode`): main decided to make the codec strict like `message.zig`: a bool octet other than 0 or 1 is `InvalidEncoding` (BEHAVIOURAL, see CHANGELOG); test `a bool octet is 0 or 1, anything else is InvalidEncoding`; the corpus pins (`rv_resps` 6 to 2, `ae_resps` 12 to 2) count what the stricter decoder accepts, and every accepted seed now asserts its octet is 0 or 1. Card 742/784, 42 eq, 0 open.
 
 ## Performance
 

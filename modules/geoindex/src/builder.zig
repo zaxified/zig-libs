@@ -673,6 +673,11 @@ test "leaf order equals the reference for random points and boxes, a zero-width 
 test "gridCoord: the cell of a value in a frame, the edges of the frame, and a zero-width frame" {
     try testing.expectEqual(@as(u32, 0), gridCoord(3.0, 3.0, 3.0)); // zero width: cell 0, no division by zero
     try testing.expectEqual(@as(u32, 0), gridCoord(7.0, 7.0, 7.0));
+    // A value off a zero-width frame would divide by zero (+inf, which clamps to the last cell): still cell 0.
+    try testing.expectEqual(@as(u32, 0), gridCoord(4.0, 3.0, 3.0));
+    try testing.expectEqual(@as(u32, 0), gridCoord(2.0, 3.0, 3.0));
+    // An inverted frame (hi < lo) is no frame either: cell 0, not the mirrored cell.
+    try testing.expectEqual(@as(u32, 0), gridCoord(5.0, 10.0, 0.0));
     try testing.expectEqual(@as(u32, 0), gridCoord(0.0, 0.0, 10.0));
     try testing.expectEqual(@as(u32, 65535), gridCoord(10.0, 0.0, 10.0));
     // The middle of the frame is floor(0.5 * 65535) = 32767; a frame that starts below zero shifts the value.

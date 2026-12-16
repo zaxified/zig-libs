@@ -341,3 +341,38 @@ test "cggmp24 Πfac: KAT prove, challenge, verify, tamper" {
     try testing.expect(!verify(ss, &aux, &data, &wide, p));
     try testing.expectError(error.InvalidParams, prove(ss, &aux, &data, &wide, &sk, prng.random(), bad));
 }
+
+test "cggmp24 Πfac: a proof whose commitment holds the twin x + N̂ of q, b or t, correctly re-signed, is refused" {
+    // The challenge hashes the commitment, so only a prover who signs the twin itself can make the
+    // equations hold (they are mod N̂); `verify` must still refuse it: the value is not below N̂.
+    var v = try tv.Vectors.load(testing.allocator);
+    defer v.deinit();
+    const f = tv.get(v.root(), &.{ "proofs", "fac" });
+    var ssb: [512]u8 = undefined;
+    const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
+    const aux = try tv.aux(f);
+    const data = try Data.init(&tv.int(f, &.{ "public", "n" }));
+    const sec: Security = .{};
+    const sk: Secret = .{ .p = tv.int(f, &.{ "witness", "p" }), .q = tv.int(f, &.{ "witness", "q" }) };
+    var nonces: NonceSecret = undefined;
+    inline for (.{ "alpha", "beta", "mu", "nu", "r", "x", "y" }) |name| {
+        @field(nonces, name) = tv.int(f, &.{ "private_commitment", name });
+    }
+    const p = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(p);
+    try proveWithNonces(ss, &aux, &data, &sec, &sk, &nonces, p);
+    try testing.expect(verify(ss, &aux, &data, &sec, p));
+    const tw = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(tw);
+    inline for (.{ "q", "b", "t" }) |name| {
+        tw.* = p.*;
+        @field(tw.commitment, name) = @field(p.commitment, name).add(&aux.hat_n_int);
+        const e = challenge(ss, &aux, &data, &sec, &tw.commitment);
+        tw.z1 = nonces.alpha.add(&e.mul(&sk.p));
+        tw.z2 = nonces.beta.add(&e.mul(&sk.q));
+        tw.w1 = nonces.x.add(&e.mul(&nonces.mu));
+        tw.w2 = nonces.y.add(&e.mul(&nonces.nu));
+        tw.v = nonces.r.sub(&e.mul(&nonces.nu.mul(&sk.p)));
+        try testing.expect(!verify(ss, &aux, &data, &sec, tw));
+    }
+}

@@ -6,7 +6,7 @@
 
 **Scope:** parity — HdrHistogram_c 0.11.10 (percentiles, coordinated-omission correction, iterators, V2 interchange) and fping/ping summary statistics (moments) (surveyed 2026-09-30, re-surveyed and gaps closed 2026-11-02)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-15 (281/319, 37 eq) · src aa8b7fb4906bedf9
+**Audit:** review 2026-07-19 · mutation 2026-12-16 (282/319, 37 eq) · src c52cc5db6269e075
 
 **Hardening:** fuzz 2026-11-02 (`LATENCY_STATS_FUZZ=30000`, three harnesses, 30k seeds each clean, ReleaseSafe, every label reached: `wire.decode` with its specific refusals and iterators on hostile results, `recordCorrectedCount` against the one-by-one loop, `add`) · ct n/a — histogram statistics (keyword review, 2026-10-07) · panic 2026-10-31 (sweep + blind review: histogram counts saturate, percentile cast in range, NaN p = 0, `add()` min/max only on merged counts; delta audit 11/13 + 2 eq)
 
@@ -188,6 +188,7 @@ HdrHistogram implementations.
   `Histogram` against HdrHistogram_c, the Rust `hdrhistogram` and `hdrhistogram-go`; the card's
   Performance line holds the figures.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last
+- **Delta 2026-12-16 (mutBM, 1 open re-run):** 239 (the stall guard `np > self.p` in `Percentiles.next`): killed by a test that resumes the walk at p = 99.99999999 over 10^18 samples with ticks 1e9, where `p + step == p`; the walk must jump to 100 and end instead of repeating the tick. Card 282/319, 37 eq, 0 open.
   whole-module mutation run and the delta runs after it.
   Whole-module run 2026-12-15: 319 mutants over `root.zig`, `iter.zig` and `wire.zig` (accumulator and merge, median selection, histogram geometry, record/corrected record, add and its saturation, percentiles, the iterators, the V2 encode and decode limits), 281 killed, 37 equivalent, 1 open (the `Percentiles` stall guard `np > p`: no input found that reaches it). It added tests for merge edge cases, the widest legal geometry, slot queries with `lowest > 1`, exact-fit and saturated `add`, `recordCorrectedCount` with `n = 0`, the snapshot percentiles, iterator bin bounds and tick sequences, the V2 header bytes and the decode limits.
 

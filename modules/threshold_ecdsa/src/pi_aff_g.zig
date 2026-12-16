@@ -385,3 +385,65 @@ test "cggmp24 Πaff-g: KAT prove, challenge, verify, tamper" {
     try testing.expectError(error.InvalidParams, prove(ss, &aux, &data, &wide, &sk, prng.random(), bad));
     try testing.expect(!verify(ss, &aux, &data, &wide, p));
 }
+
+test "cggmp24 Πaff-g: a proof whose commitment holds the twin x + N̂ of s, f or t, correctly re-signed, is refused" {
+    // The challenge hashes the commitment, so only a prover who signs the twin itself can make the
+    // equations hold (they are mod N̂); `verify` must still refuse it: the value is not below N̂.
+    var v = try tv.Vectors.load(testing.allocator);
+    defer v.deinit();
+    const f = tv.get(v.root(), &.{ "proofs", "aff_g" });
+    var ssb: [512]u8 = undefined;
+    const ss = tv.bytes(&ssb, tv.str(f, &.{"shared_state_encoding"}));
+    const aux = try tv.aux(f);
+    const kj = try PaillierKey.fromInt(&tv.int(f, &.{ "public", "n_j" }));
+    const ki = try PaillierKey.fromInt(&tv.int(f, &.{ "public", "n_i" }));
+    const data: Data = .{
+        .key_j = &kj,
+        .key_i = &ki,
+        .c = tv.int(f, &.{ "public", "c" }),
+        .d = tv.int(f, &.{ "public", "d" }),
+        .y = tv.int(f, &.{ "public", "y" }),
+        .x = tv.fixed(33, f, &.{ "public", "x" }),
+    };
+    const sec: Security = .{};
+    const sk: Secret = .{
+        .x = tv.int(f, &.{ "witness", "x" }),
+        .y = tv.int(f, &.{ "witness", "y" }),
+        .nonce = tv.int(f, &.{ "witness", "nonce" }),
+        .nonce_y = tv.int(f, &.{ "witness", "nonce_y" }),
+    };
+    const nonces: NonceSecret = .{
+        .alpha = tv.int(f, &.{ "private_commitment", "alpha" }),
+        .beta = tv.int(f, &.{ "private_commitment", "beta" }),
+        .r = tv.int(f, &.{ "private_commitment", "r" }),
+        .r_y = tv.int(f, &.{ "private_commitment", "r_y" }),
+        .gamma = tv.int(f, &.{ "private_commitment", "gamma" }),
+        .delta = tv.int(f, &.{ "private_commitment", "delta" }),
+        .m = tv.int(f, &.{ "private_commitment", "m" }),
+        .mu = tv.int(f, &.{ "private_commitment", "mu" }),
+    };
+    const p = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(p);
+    try proveWithNonces(ss, &aux, &data, &sec, &sk, &nonces, p);
+    try testing.expect(verify(ss, &aux, &data, &sec, p));
+    const rho = try common.elemBelow(&kj.n, &sk.nonce);
+    const rho_y = try common.elemBelow(&ki.n, &sk.nonce_y);
+    const r = try common.elemBelow(&kj.n, &nonces.r);
+    const r_y = try common.elemBelow(&ki.n, &nonces.r_y);
+    const tw = try testing.allocator.create(Proof);
+    defer testing.allocator.destroy(tw);
+    inline for (.{ "s", "f", "t" }) |name| {
+        tw.* = p.*;
+        @field(tw.commitment, name) = @field(p.commitment, name).add(&aux.hat_n_int);
+        const e = challenge(ss, &aux, &data, &sec, &tw.commitment);
+        tw.z1 = nonces.alpha.add(&e.mul(&sk.x));
+        tw.z2 = nonces.beta.add(&e.mul(&sk.y));
+        tw.z3 = nonces.gamma.add(&e.mul(&nonces.m));
+        tw.z4 = nonces.delta.add(&e.mul(&nonces.mu));
+        const pe = try num.powPublic(&kj.n, &rho, &e);
+        tw.w = Int.fromElem(&kj.n.mul(&r, &pe));
+        const pe_y = try num.powPublic(&ki.n, &rho_y, &e);
+        tw.w_y = Int.fromElem(&ki.n.mul(&r_y, &pe_y));
+        try testing.expect(!verify(ss, &aux, &data, &sec, tw));
+    }
+}

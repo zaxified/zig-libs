@@ -87,12 +87,13 @@ fn reloadVolatile(comptime n: usize, s: *const [n]u8) [n]u8 {
     return out;
 }
 
-const Target = enum { full, ladder };
+const Target = enum { full, ladder, condsub };
 const Taint = enum { yes, no };
 
 fn parseTarget(s: []const u8) !Target {
     if (std.mem.eql(u8, s, "full")) return .full;
     if (std.mem.eql(u8, s, "ladder")) return .ladder;
+    if (std.mem.eql(u8, s, "condsub")) return .condsub;
     return error.UnknownTarget;
 }
 
@@ -159,6 +160,26 @@ pub fn main(init: std.process.Init.Minimal) !void {
             std.debug.print("base.x={x}\n", .{r.x.toBytes()});
             std.debug.print("base.y={x}\n", .{r.y.toBytes()});
             std.debug.print("base.z={x}\n", .{r.z.toBytes()});
+        },
+        .condsub => {
+            // `scalar.add` is limb additions and then ONE `condSubBy(l_limbs, ..)`: the only
+            // code between the tainted scalars and the result that decides on their value, and
+            // so the only place the `blackBox` barrier on the keep mask can show. Two canonical
+            // scalars (public values reduced from fixed digests, THEN tainted).
+            // The barrier is measurable only where the compiler would otherwise turn the select
+            // into a jump on the scalar's range: ReleaseSafe with the Valgrind requests
+            // (2026-12-14), not ReleaseFast, where the select stays a select with or without it.
+            // `ctgrind.sh` builds one mode list per module, so this row needs `ReleaseSafe` in
+            // `MODES[ed448]` (and the 1000-error saturation of the other rows then needs
+            // looking at); main wires it after measuring.
+            var a_bytes = scalar.reduceWide(secretBytes(114, "ctgrind-ed448-harness-condsub-a-v1"));
+            var b_bytes = scalar.reduceWide(secretBytes(114, "ctgrind-ed448-harness-condsub-b-v1"));
+            taintIf(tainted, &a_bytes);
+            taintIf(tainted, &b_bytes);
+            const a_s = reloadVolatile(57, &a_bytes);
+            const b_s = reloadVolatile(57, &b_bytes);
+            const sum = scalar.add(a_s, b_s);
+            std.debug.print("sum={x}\n", .{sum});
         },
     }
 }

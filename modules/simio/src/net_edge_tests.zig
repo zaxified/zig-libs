@@ -153,6 +153,14 @@ test "triage-net: an armed duplicate hits the next datagram only" {
     try testing.expectEqual(@as(usize, 1), ones);
 }
 
+test "triage-net: a duplicated datagram's copy trails the original by exactly 1 ns" {
+    // Default link: 1 ms latency, no jitter. The original arrives at 1 ms; its copy 1 ns later.
+    const out = try datagramRun(73, .{}, 1, 4, armDupOnce, false);
+    try testing.expectEqual(@as(usize, 2), out.n);
+    try testing.expectEqual(@as(u64, ns_per_ms), out.at[0]);
+    try testing.expectEqual(@as(u64, ns_per_ms + 1), out.at[1]);
+}
+
 test "triage-net: armed delays add up and are spent by the first datagram" {
     // Link latency 1 ms (default). The first datagram is held 5 + 7 ms on top
     // and arrives at 13 ms; the second finds the delay spent and arrives at 1 ms.
@@ -1463,6 +1471,44 @@ test "triage-net: an echo reply goes to the ICMP socket whose identifier it carr
     try a.spawn(pingRules, .{ a.io(), b.ip4 });
     _ = sim.run();
     try testing.expectEqual(@as(?anyerror, null), a.failure);
+}
+
+const V6Pings = struct { replies: u32 = 0, wrong_type: u32 = 0 };
+
+fn v6PingsOverNoisyLink(io: Io, to: *Host, out: *V6Pings) !void {
+    const s = try net.IpAddress.bind(&.{ .ip6 = .unspecified(7000) }, io, .{ .mode = .dgram, .protocol = .icmpv6 });
+    defer s.close(io);
+    const dest: net.IpAddress = .{ .ip6 = .{ .bytes = to.ip6, .port = 0 } };
+    var buf: [64]u8 = undefined;
+    for (0..300) |i| {
+        const req = [8]u8{ 128, 0, 0, 0, 0, 0, 0, @truncate(i) };
+        try s.send(io, &dest, &req);
+        const msg = s.receiveTimeout(io, &buf, within(5)) catch |err| switch (err) {
+            error.Timeout => continue,
+            else => return err,
+        };
+        out.replies += 1;
+        // ICMPv6 has no checked checksum here, so a flipped bit is delivered, but a
+        // message whose type is neither an echo request nor a reply never reaches a socket.
+        if (msg.data[0] != 129) out.wrong_type += 1;
+    }
+}
+
+test "triage-net: an ICMPv6 message whose type byte was damaged on the way is dropped, not queued" {
+    var sim: Sim = undefined;
+    newSim(&sim, 113);
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    // Every datagram on the link gets one random bit flipped, so over 300 pings
+    // the type byte of some reply is hit.
+    try sim.link(a, b, .{ .corrupt_permille = 1000 });
+    var out: V6Pings = .{};
+    try a.spawn(v6PingsOverNoisyLink, .{ a.io(), b, &out });
+    _ = sim.run();
+    try testing.expectEqual(@as(?anyerror, null), a.failure);
+    try testing.expect(out.replies > 50);
+    try testing.expectEqual(@as(u32, 0), out.wrong_type);
 }
 
 const Connected = struct { port: u16 = 0, got: u8 = 0, from_port: u16 = 0, timeout: bool = false };
