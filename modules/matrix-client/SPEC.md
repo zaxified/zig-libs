@@ -6,7 +6,7 @@
 
 **Scope:** core — matrix-rust-sdk `matrix-sdk` (login with a password or OAuth 2.0, sync, sending) and `matrix-sdk-base` (room state), with authenticated media, without encryption and stores (surveyed 2026-12-12 from the specification and the crates' documentation)
 
-**Audit:** review 2026-12-12 · mutation 2026-12-15 (680/699, 18 eq) · src 457fde152ce447ee
+**Audit:** review 2026-12-12 · mutation 2026-12-15 (680/699, 18 eq) · src ac1bad94d2d2be2d
 
 **Hardening:** fuzz 2026-12-12 (60,000 seeds per harness, ReleaseSafe, clean, MATRIX_CLIENT_FUZZ; every reach label hit); the three harnesses of the OAuth 2.0 login 2026-12-14 (500,000 seeds each, same conditions, clean) · ct n/a — the client holds access and refresh tokens but computes nothing on them: it copies them into a header or a form and wipes them; the `state` of an OAuth 2.0 redirect is compared with `timing_safe.eql` (pinned in `ct-compare-expected.tsv`), and the code, the verifier and the tokens of a login are wiped (a test looks at every freed block); the one comparison of tokens (a token against the header made from it, to see whether another task already renewed) is between two local copies that no outsider chooses or times · panic 2026-12-13 (every pub entry point and every unreachable, `.?`, `@intCast` and assert read against hostile answers, hostile snapshots and wrong calls; out of memory at every allocation of a whole session, discovery, every request builder and every reader; found and fixed: a 64 MiB answer cost ~6 GB (`max_answer_memory`), a logout ending a newer login, a request body with text that is not UTF-8 or a non-finite float written as wrong JSON, `Event.text` on a hand-built event)
 
