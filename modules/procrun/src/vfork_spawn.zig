@@ -480,3 +480,253 @@ fn bail(a: *const ChildArgs, c: ChildErr) noreturn {
     _ = linux.write(a.err_fd, std.mem.asBytes(&code).ptr, @sizeOf(u32));
     linux.exit_group(127);
 }
+
+// ── tests (mutation debt, 2026-12-16) ───────────────────────────────────────
+
+const testing = std.testing;
+
+fn bjSpawnErr(opts: Options) Error!void {
+    const pid = try spawn(testing.allocator, opts);
+    var status: i32 = 0;
+    while (true) switch (linux.errno(linux.wait4(pid, &status, 0, null))) {
+        .INTR => continue,
+        else => break,
+    };
+}
+
+fn bjStatus(pid: posix.pid_t) u32 {
+    var status: i32 = 0;
+    while (true) switch (linux.errno(linux.wait4(pid, &status, 0, null))) {
+        .INTR => continue,
+        else => break,
+    };
+    return @bitCast(status);
+}
+
+const bj_env: []const []const u8 = &.{"X=1"};
+
+test "ChildErr.toError: every code reaches the error of its own name" {
+    // The child reports a code on a pipe; the parent must raise the
+    // `std.process.SpawnError` that `std.process.spawn` raises for it.
+    try testing.expectError(error.AccessDenied, @as(Error!void, ChildErr.access_denied.toError()));
+    try testing.expectError(error.PermissionDenied, @as(Error!void, ChildErr.permission_denied.toError()));
+    try testing.expectError(error.FileNotFound, @as(Error!void, ChildErr.file_not_found.toError()));
+    try testing.expectError(error.NotDir, @as(Error!void, ChildErr.not_dir.toError()));
+    try testing.expectError(error.IsDir, @as(Error!void, ChildErr.is_dir.toError()));
+    try testing.expectError(error.InvalidExe, @as(Error!void, ChildErr.invalid_exe.toError()));
+    try testing.expectError(error.FileSystem, @as(Error!void, ChildErr.file_system.toError()));
+    try testing.expectError(error.FileBusy, @as(Error!void, ChildErr.file_busy.toError()));
+    try testing.expectError(error.SystemResources, @as(Error!void, ChildErr.system_resources.toError()));
+    try testing.expectError(error.ProcessFdQuotaExceeded, @as(Error!void, ChildErr.process_fd_quota.toError()));
+    try testing.expectError(error.SystemFdQuotaExceeded, @as(Error!void, ChildErr.system_fd_quota.toError()));
+    try testing.expectError(error.NameTooLong, @as(Error!void, ChildErr.name_too_long.toError()));
+    try testing.expectError(error.SymLinkLoop, @as(Error!void, ChildErr.sym_link_loop.toError()));
+    try testing.expectError(error.BadPathName, @as(Error!void, ChildErr.bad_path_name.toError()));
+    try testing.expectError(error.ResourceLimitReached, @as(Error!void, ChildErr.resource_limit.toError()));
+    try testing.expectError(error.InvalidUserId, @as(Error!void, ChildErr.invalid_user_id.toError()));
+    try testing.expectError(error.InvalidProcessGroupId, @as(Error!void, ChildErr.invalid_process_group_id.toError()));
+    try testing.expectError(error.ProcessAlreadyExec, @as(Error!void, ChildErr.process_already_exec.toError()));
+    try testing.expectError(error.Unexpected, @as(Error!void, ChildErr.unexpected.toError()));
+}
+
+test "execErr: the errnos of execve(2) map to the codes of the same meaning" {
+    // execve(2) ERRORS: E2BIG, EACCES, EINVAL (ELF interpreter), EISDIR (an ELF
+    // interpreter was a directory), ELIBBAD, ENAMETOOLONG, ENOENT, ENOEXEC,
+    // ENOMEM, ENOTDIR, EPERM, ETXTBSY.
+    try testing.expectEqual(ChildErr.system_resources, execErr(.@"2BIG"));
+    try testing.expectEqual(ChildErr.access_denied, execErr(.ACCES));
+    try testing.expectEqual(ChildErr.invalid_exe, execErr(.INVAL));
+    try testing.expectEqual(ChildErr.is_dir, execErr(.ISDIR));
+    try testing.expectEqual(ChildErr.invalid_exe, execErr(.LIBBAD));
+    try testing.expectEqual(ChildErr.name_too_long, execErr(.NAMETOOLONG));
+    try testing.expectEqual(ChildErr.file_not_found, execErr(.NOENT));
+    try testing.expectEqual(ChildErr.invalid_exe, execErr(.NOEXEC));
+    try testing.expectEqual(ChildErr.system_resources, execErr(.NOMEM));
+    try testing.expectEqual(ChildErr.not_dir, execErr(.NOTDIR));
+    try testing.expectEqual(ChildErr.permission_denied, execErr(.PERM));
+    try testing.expectEqual(ChildErr.file_busy, execErr(.TXTBSY));
+    try testing.expectEqual(ChildErr.process_fd_quota, execErr(.MFILE));
+    try testing.expectEqual(ChildErr.system_fd_quota, execErr(.NFILE));
+}
+
+test "spawn: an empty argv is FileNotFound, before anything is allocated for a child" {
+    if (!supported) return error.SkipZigTest;
+    try testing.expectError(error.FileNotFound, bjSpawnErr(.{ .argv = &.{}, .env = bj_env, .search_path = "/usr/bin:/bin" }));
+}
+
+test "spawn: a cwd that cannot be entered is reported by chdir(2)'s own error" {
+    // chdir(2): ELOOP "Too many symbolic links", ENAMETOOLONG "path is too long",
+    // EACCES "Search permission is denied for one of the components".
+    if (!supported) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &pb);
+    const base = pb[0..n];
+    const opts_for = struct {
+        fn f(cwd: []const u8) Options {
+            return .{ .argv = &.{"true"}, .cwd = cwd, .env = bj_env, .search_path = "/usr/bin:/bin" };
+        }
+    }.f;
+
+    // A symlink loop: a -> b, b -> a.
+    try tmp.dir.symLink(io, "b", "a", .{});
+    try tmp.dir.symLink(io, "a", "b", .{});
+    var loop_buf: [std.Io.Dir.max_path_bytes + 8]u8 = undefined;
+    const loop = try std.mem.print(&loop_buf, "{s}/a/x", .{base});
+    try testing.expectError(error.SymLinkLoop, bjSpawnErr(opts_for(loop)));
+
+    // A path longer than PATH_MAX.
+    const long = try testing.allocator.alloc(u8, posix.PATH_MAX + 64);
+    defer testing.allocator.free(long);
+    @memset(long, 'a');
+    long[0] = '/';
+    try testing.expectError(error.NameTooLong, bjSpawnErr(opts_for(long)));
+
+    // A directory without search permission (not testable as root).
+    if (linux.getuid() == 0) return;
+    try tmp.dir.createDirPath(io, "locked/inner");
+    var lk_buf: [std.Io.Dir.max_path_bytes + 16:0]u8 = undefined;
+    const lk_dir = try std.mem.printSentinel(&lk_buf, "{s}/locked", .{base}, 0);
+    try testing.expectEqual(@as(usize, 0), linux.chmod(lk_dir, 0));
+    defer _ = linux.chmod(lk_dir, 0o755);
+    var in_buf: [std.Io.Dir.max_path_bytes + 16]u8 = undefined;
+    const lk = try std.mem.print(&in_buf, "{s}/locked/inner", .{base});
+    try testing.expectError(error.AccessDenied, bjSpawnErr(opts_for(lk)));
+}
+
+test "spawn: setpgid into another session is PermissionDenied (setpgid(2) EPERM)" {
+    // setpgid(2): EPERM "An attempt was made to move a process into a process
+    // group in a different session". Process 1 leads a group in its own session.
+    if (!supported) return error.SkipZigTest;
+    const init_sid = linux.getsid(1);
+    if (linux.errno(init_sid) != .SUCCESS) return error.SkipZigTest;
+    if (init_sid == linux.getsid(0)) return error.SkipZigTest;
+    try testing.expectError(error.PermissionDenied, bjSpawnErr(.{
+        .argv = &.{"true"},
+        .env = bj_env,
+        .search_path = "/usr/bin:/bin",
+        .pgid = 1,
+    }));
+}
+
+test "spawn: a lifted descriptor copy is closed again, whatever the child did" {
+    // A stdio source below 3 on the wrong stream is moved out of the way first
+    // (dup2 ordering); the copy belongs to the parent and must not stay open.
+    if (!supported) return error.SkipZigTest;
+    if (linux.errno(linux.fcntl(2, linux.F.GETFD, 0)) != .SUCCESS) return error.SkipZigTest;
+    const open_before = bjOpenFds();
+    for (0..4) |_| {
+        try bjSpawnErr(.{
+            .argv = &.{"true"},
+            .env = bj_env,
+            .search_path = "/usr/bin:/bin",
+            .stdin = .ignore,
+            .stdout = .{ .fd = 2 }, // fd 2 on stream 1: lifted
+            .stderr = .ignore,
+        });
+    }
+    try testing.expectEqual(open_before, bjOpenFds());
+}
+
+fn bjOpenFds() usize {
+    var n: usize = 0;
+    var fd: posix.fd_t = 3;
+    while (fd < 256) : (fd += 1) {
+        if (linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) != .BADF) n += 1;
+    }
+    return n;
+}
+
+fn bjExe(dir: std.Io.Dir, name: []const u8, mode: u32, body: []const u8) !void {
+    const io = testing.io;
+    const f = try dir.createFile(io, name, .{});
+    defer f.close(io);
+    var wbuf: [128]u8 = undefined;
+    var w = f.writer(io, &wbuf);
+    try w.interface.writeAll(body);
+    try w.interface.flush();
+    try testing.expectEqual(@as(usize, 0), linux.fchmod(f.handle, mode));
+}
+
+test "spawn: PATH search keeps execvp's precedence: EACCES beats ENOENT/ENOTDIR, other errors stop the search" {
+    // glibc execvp(3): a candidate that fails with EACCES is remembered and
+    // reported if no later one runs; ENOENT/ENOTDIR move on to the next entry;
+    // any other error is returned at once.
+    if (!supported) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    try tmp.dir.createDir(io, "d1", .default_dir);
+    try tmp.dir.createDir(io, "d2", .default_dir);
+    try tmp.dir.createDir(io, "d3", .default_dir);
+    try bjExe(tmp.dir, "d1/prog", 0o644, "#!/bin/sh\nexit 0\n"); // exists, not executable: EACCES
+    try bjExe(tmp.dir, "d3/prog", 0o755, "\x01\x02 not a program\n"); // executable, no format: ENOEXEC
+    try bjExe(tmp.dir, "plain", 0o755, "#!/bin/sh\nexit 0\n"); // a file used as a directory: ENOTDIR
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &pb);
+    const base = pb[0..n];
+    var sp: [std.Io.Dir.max_path_bytes * 3]u8 = undefined;
+    const argv: []const []const u8 = &.{"prog"};
+
+    // d1 (EACCES) then d2 (no such file): AccessDenied, not FileNotFound.
+    const eacces_last = try std.mem.print(&sp, "{s}/d1:{s}/d2", .{ base, base });
+    try testing.expectError(error.AccessDenied, bjSpawnErr(.{ .argv = argv, .env = bj_env, .search_path = eacces_last }));
+    // d1 alone.
+    const only = try std.mem.print(&sp, "{s}/d1", .{base});
+    try testing.expectError(error.AccessDenied, bjSpawnErr(.{ .argv = argv, .env = bj_env, .search_path = only }));
+    // d2 (ENOENT) then d1 (EACCES): still AccessDenied.
+    const eacces_first = try std.mem.print(&sp, "{s}/d2:{s}/d1", .{ base, base });
+    try testing.expectError(error.AccessDenied, bjSpawnErr(.{ .argv = argv, .env = bj_env, .search_path = eacces_first }));
+    // Only a directory that is not one: ENOTDIR is the answer (glibc leaves errno at the last failure).
+    const notdir = try std.mem.print(&sp, "{s}/plain", .{base});
+    try testing.expectError(error.NotDir, bjSpawnErr(.{ .argv = argv, .env = bj_env, .search_path = notdir }));
+    // ENOEXEC in d3 ends the search: InvalidExe, although d2/d1 would answer otherwise.
+    const noexec = try std.mem.print(&sp, "{s}/d3:{s}/d1", .{ base, base });
+    try testing.expectError(error.InvalidExe, bjSpawnErr(.{ .argv = argv, .env = bj_env, .search_path = noexec }));
+}
+
+test "spawn: a file open for writing cannot be executed (ETXTBSY is FileBusy)" {
+    // execve(2): ETXTBSY "The specified executable was open for writing by one
+    // or more processes."
+    if (!supported) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = testing.io;
+    const f = try tmp.dir.createFile(io, "busy", .{});
+    defer f.close(io);
+    var wbuf: [64]u8 = undefined;
+    var w = f.writer(io, &wbuf);
+    try w.interface.writeAll("#!/bin/sh\nexit 0\n");
+    try w.interface.flush();
+    try testing.expectEqual(@as(usize, 0), linux.fchmod(f.handle, 0o755));
+    var pb: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &pb);
+    var full: [std.Io.Dir.max_path_bytes + 8]u8 = undefined;
+    const path = try std.mem.print(&full, "{s}/busy", .{pb[0..n]});
+    try testing.expectError(error.FileBusy, bjSpawnErr(.{ .argv = &.{path}, .env = bj_env, .search_path = "/usr/bin:/bin" }));
+}
+
+test "spawn: a signal the parent ignores stays ignored in the child (execve(2))" {
+    // execve(2): "Signals set to be ignored in the calling process are set to
+    // be ignored in the new process" (signal(7)). The child kills itself with
+    // SIGUSR1 and must survive to exit 0.
+    if (!supported) return error.SkipZigTest;
+    var old: posix.Sigaction = undefined;
+    posix.sigaction(posix.SIG.USR1, null, &old);
+    defer posix.sigaction(posix.SIG.USR1, &old, null);
+    const ign: posix.Sigaction = .{ .handler = .{ .handler = posix.SIG.IGN }, .mask = posix.sigemptyset(), .flags = 0 };
+    posix.sigaction(posix.SIG.USR1, &ign, null);
+    const pid = try spawn(testing.allocator, .{
+        .argv = &.{ "sh", "-c", "kill -USR1 $$; exit 7" },
+        .env = bj_env,
+        .search_path = "/usr/bin:/bin",
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    const st = bjStatus(pid);
+    try testing.expect(linux.W.IFEXITED(st));
+    try testing.expectEqual(@as(u32, 7), linux.W.EXITSTATUS(st));
+}
