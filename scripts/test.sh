@@ -1925,6 +1925,7 @@ cmd_changed() {
 phase_checks_fast() {
     step "fmt check" zig fmt --check build.zig build.zig.zon modules
     phase_checks_fast_tail
+    phase_checks_fast_slow
 }
 
 # Everything in here was measured at 0.0-1.3 s on 2026-08-24, twelve steps for
@@ -1932,10 +1933,10 @@ phase_checks_fast() {
 # are cheap enough to run before anything expensive starts, which is what makes
 # them a fail-fast gate rather than one more thing to wait for.
 phase_checks_fast_tail() {
-    # The three self-tests that build throwaway git repos run under a decoy
-    # GIT_DIR, the way the pre-push hook starts them (lib/with-decoy-gitdir.sh).
+    # The self-tests that build throwaway git repos run under a decoy GIT_DIR,
+    # the way the pre-push hook starts them (lib/with-decoy-gitdir.sh); the
+    # auto-release one (~9 s) runs with the slow checks at the end.
     step "hook self-test" ./scripts/lib/with-decoy-gitdir.sh ./scripts/hooks/test-pre-commit.sh
-    step "auto-release self-test" ./scripts/lib/with-decoy-gitdir.sh ./scripts/lib/test-tag.sh
     step "release-notes self-test" ./scripts/lib/with-decoy-gitdir.sh python3 -I scripts/lib/release-notes.py --self-test
     step "ci-red-issue self-test" python3 -I scripts/lib/ci-red-issue.py --self-test
     step "mutation score self-test" python3 -I scripts/mutation/score.py --self-test
@@ -1945,10 +1946,6 @@ phase_checks_fast_tail() {
     step "check-package" zig build check-package
     step "check-catalog" zig build check-catalog
     step "check-build-options" ./scripts/checks/check-build-options.py
-    # ⭐ NOT sub-second (16-20 s), and here anyway (CI audit D3, 2026-11-14): a
-    # stale ct-compare pin was seen only by the full `checks` lane, after the
-    # push -- twice in ten days. Here it is red before the push instead.
-    step "check-ct-compare" ./scripts/checks/check-ct-compare.py
 
     # Zig 0.17's `@hasDecl` sees only `pub` declarations, so a probe for an
     # optional capability goes quietly false when the capability is private:
@@ -1984,17 +1981,6 @@ phase_checks_fast_tail() {
     # A class C/D card whose evidence is a model names it (plan E-W4, 2026-11-15).
     step "check-model-field" ./scripts/checks/check-model-field.py
 
-    # A passing test that writes to stderr fails every full lane (test-lib.sh's
-    # "OK-but-stderr"), but nothing before the full matrix ran tests: at least
-    # ten full-CI rounds were lost to it (2026-08..11). This static half stops
-    # it in the push lane; scripts/modtest is the dynamic half. ~5 s.
-    step "check-test-stderr" ./scripts/checks/check-test-stderr.py
-
-    # Any edit to a file a ctgrind row pins (a test-only one included) fails
-    # the full CI's ctgrind lane; the source-pin half needs no build and no
-    # valgrind, so it runs here (tag CI 43023357233, 2026-11-11). ~5 s.
-    step "check-ctgrind-digests" ./scripts/checks/ctgrind.sh --verify-digests
-
     # A Zig bump must move build.zig.zon, every setup-zig `version:` and every
     # count-insns baseline header together; the count lane refused a stale
     # header only in full CI (42929122017, 2026-11-11). <1 s.
@@ -2013,32 +1999,6 @@ phase_checks_fast_tail() {
     # reached main red four times in 2026-11-08..15 (clock, indicators x2,
     # stopsignal). Same zl-gates tool as the two steps above, so ~0.1 s here.
     step "check-example-rule" zig build check-example-rule
-
-    # `zig build check-fuzz` proves a harness EXISTS; this proves it READS its
-    # input. A `Smith` ranged draw returns the range MINIMUM unless the eight
-    # bytes it reads as a little-endian u64 already lie inside the range, so a
-    # harness that opens with one -- or that slices its drawn bytes to a length
-    # that came from one -- replays every corpus seed, and every crash `--fuzz`
-    # minimises into a seed, as the same fixed input. 416 of 474 targets did at
-    # landing. `--advisory` printed that burn-down without failing anything --
-    # but a gate that never fails protects nothing, and the burn-down is being
-    # done a module at a time over many sessions, so a module fixed in week one
-    # could regress in week three with no signal at all. `--ratchet` compares
-    # against `scripts/checks/fuzz-reach-baseline.txt`, a ceiling PER MODULE: it fails
-    # only where a module got worse, names the modules that have improved since
-    # the file was written, and comes off entirely when the baseline is empty.
-    # The ceiling is per module rather than one total on purpose -- a total lets
-    # one module regress while another improves and still reads green.
-    # It still FAILS on a malformed or stale exemption.
-    step "check-fuzz-reach" ./scripts/checks/check-fuzz-reach.py --ratchet
-
-    # The static half of the dead-stack rule, over the whole tree (~2.5 min,
-    # no build). Until 2026-12-08 it ran only in `changed`, which is no longer
-    # run anywhere (local module work closes with `modtest`, CI runs
-    # `checks-fast`/`checks`): 158 findings had piled up unseen in nine modules
-    # written after that, among them unburned Ed25519 signing in x3dh's OMEMO
-    # profile and pg's whole password path.
-    step "check-secret-api" ./scripts/checks/check-secret-api.py --ratchet
 
     # `run-examples` builds and runs each example in the LANE's optimize mode,
     # so in a ReleaseFast lane every `std.debug.assert` in one is compiled out
@@ -2086,6 +2046,60 @@ phase_checks_fast_tail() {
     step "check-portable-table" zig build check-portable-table
     step "check-libs-table" zig build check-libs-table
     step "check-catalog-table" zig build check-catalog-table
+}
+
+# The slow ones (5 s .. 2 min each, ~3 min together), after every cheap check
+# (owner 2026-12-16: a red cheap check shows in seconds). Off CI they are skipped
+# once a cheap check has failed -- the gate is red anyway; CI runs them all so
+# one run lists every failure.
+phase_checks_fast_slow() {
+    if [[ -z "${CI:-}" ]] && (( ${#_ZL_FAILED[@]} > 0 )); then
+        echo "  (slow checks skipped: a cheap check failed; fix it first. CI runs them all.)"
+        return 0
+    fi
+    # A passing test that writes to stderr fails every full lane (test-lib.sh's
+    # "OK-but-stderr"), but nothing before the full matrix ran tests: at least
+    # ten full-CI rounds were lost to it (2026-08..11). This static half stops
+    # it in the push lane; scripts/modtest is the dynamic half. ~5 s.
+    step "check-test-stderr" ./scripts/checks/check-test-stderr.py
+
+    # Any edit to a file a ctgrind row pins (a test-only one included) fails
+    # the full CI's ctgrind lane; the source-pin half needs no build and no
+    # valgrind, so it runs here (tag CI 43023357233, 2026-11-11). ~5 s.
+    step "check-ctgrind-digests" ./scripts/checks/ctgrind.sh --verify-digests
+
+    # `zig build check-fuzz` proves a harness EXISTS; this proves it READS its
+    # input. A `Smith` ranged draw returns the range MINIMUM unless the eight
+    # bytes it reads as a little-endian u64 already lie inside the range, so a
+    # harness that opens with one -- or that slices its drawn bytes to a length
+    # that came from one -- replays every corpus seed, and every crash `--fuzz`
+    # minimises into a seed, as the same fixed input. 416 of 474 targets did at
+    # landing. `--advisory` printed that burn-down without failing anything --
+    # but a gate that never fails protects nothing, and the burn-down is being
+    # done a module at a time over many sessions, so a module fixed in week one
+    # could regress in week three with no signal at all. `--ratchet` compares
+    # against `scripts/checks/fuzz-reach-baseline.txt`, a ceiling PER MODULE: it fails
+    # only where a module got worse, names the modules that have improved since
+    # the file was written, and comes off entirely when the baseline is empty.
+    # The ceiling is per module rather than one total on purpose -- a total lets
+    # one module regress while another improves and still reads green.
+    # It still FAILS on a malformed or stale exemption.
+    step "check-fuzz-reach" ./scripts/checks/check-fuzz-reach.py --ratchet
+
+    step "auto-release self-test" ./scripts/lib/with-decoy-gitdir.sh ./scripts/lib/test-tag.sh
+
+    # ⭐ NOT sub-second (16-20 s), and here anyway (CI audit D3, 2026-11-14): a
+    # stale ct-compare pin was seen only by the full `checks` lane, after the
+    # push -- twice in ten days. Here it is red before the push instead.
+    step "check-ct-compare" ./scripts/checks/check-ct-compare.py
+
+    # The static half of the dead-stack rule, over the whole tree (~2.5 min,
+    # no build). Until 2026-12-08 it ran only in `changed`, which is no longer
+    # run anywhere (local module work closes with `modtest`, CI runs
+    # `checks-fast`/`checks`): 158 findings had piled up unseen in nine modules
+    # written after that, among them unburned Ed25519 signing in x3dh's OMEMO
+    # profile and pg's whole password path.
+    step "check-secret-api" ./scripts/checks/check-secret-api.py --ratchet
 }
 
 # The rest of the checks: 76 s on amd64, 104 s on arm64, and NOT arch-dependent
@@ -2900,6 +2914,7 @@ phase_all_checks() {
     # module was being tested locally at all. The hook stops that landing in a
     # commit -- but only while the hook itself works, which is what this checks.
     phase_checks_fast_tail
+    phase_checks_fast_slow
     phase_checks
     # The class no other gate can see: Zig analyses a function body only when
     # something references it, so a `pub fn` no test reaches can be outright
