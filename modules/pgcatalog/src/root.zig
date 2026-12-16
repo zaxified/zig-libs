@@ -121,6 +121,10 @@ pub const Column = struct {
     /// The type's own name (`pg_type.typname`): `varchar`, `int4`, `_text`
     /// for `text[]`, the enum's or domain's name.
     type_name: []const u8,
+    /// The type the values are stored as: a domain's base type (`numeric`
+    /// for a domain over `numeric(12,2)`), else `type_name`. What a form
+    /// picks its editor by.
+    base_type_name: []const u8,
     /// The type as SQL writes it, with its modifier: `character varying(40)`,
     /// `numeric(12,2)`, `text[]` (`format_type`).
     type_text: []const u8,
@@ -346,11 +350,12 @@ pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
             const typmod_raw = int(i32, r.get(4)) orelse -1;
             // a domain's modifier is the domain's own (`typtypmod`), read
             // by its base type's name
-            const base_name: []const u8 = r.get(14) orelse type_name;
+            const base_name: []const u8 = if (r.get(14)) |b| try dupe(arena, b) else type_name;
             try cols.append(arena, .{
                 .position = int(u16, r.get(0)) orelse 0,
                 .name = try dupe(arena, r.get(1)),
                 .type_name = type_name,
+                .base_type_name = base_name,
                 .type_text = try dupe(arena, r.get(3)),
                 .type_kind = kind,
                 .is_array = yes(r.get(6)),

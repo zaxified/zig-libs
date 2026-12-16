@@ -180,6 +180,7 @@ fn customerStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
 
     const id = t.column("id") orelse return error.NoColumn;
     expectStr("id type", id.type_name, "int4");
+    expectStr("id base type", id.base_type_name, "int4");
     check(id.serial and id.not_null and id.identity == .none, "id serial {} not_null {} identity {t}", .{ id.serial, id.not_null, id.identity });
     expectStr("id default", id.default_expr, "nextval('customer_id_seq'::regclass)");
     check(t.isPrimaryKey("id"), "id is the primary key", .{});
@@ -240,6 +241,7 @@ fn invoiceStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     const amount = t.column("amount") orelse return error.NoColumn;
     check(amount.type_kind == .domain, "amount kind {t}", .{amount.type_kind});
     expectStr("amount type", amount.type_name, "price");
+    expectStr("amount base type", amount.base_type_name, "numeric");
     expectStr("amount domain base", amount.domain_base, "numeric(12,2)");
     check(amount.typmod.precision == 12 and amount.typmod.scale == 2, "amount typmod {any}", .{amount.typmod});
 
