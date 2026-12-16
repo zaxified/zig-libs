@@ -862,7 +862,7 @@ fn actionOfChar(c: u8) Action {
     };
 }
 
-pub fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
