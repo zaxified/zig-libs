@@ -6,7 +6,7 @@
 
 **Scope:** core — go-jose v4.1.5 / panva jose (JWE compact) (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-16 (295/323, 28 eq) · src 03b326dbb4c6121c
+**Audit:** review 2026-09-03 · mutation 2026-12-16 (326/361, 35 eq) · src 09d6d492a5234ad8
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JWE_FUZZ) · ct 2026-11-13 (ctgrind, decrypt side, tainted key per kind: dir CEK 16 (18 before the 2026-11-26 burn of `cbc_hmac`: the same verdicts on fewer stacks), AxxxKW/GCMKW KEK 5, ECDH-ES static key 8, PBES2 password 3, RSA-OAEP key 4 in-file (20 before the 2026-12-16 implicit rejection), unattributed 0; every context is a designed public verdict, itemised under Constant-time; the encrypt side draws its secrets internally and emits only public ciphertext, so it takes no tainted input) · panic 2026-11-13 (sweep of every pub entry point: an `apu`/`apv`/`iv`/`tag`/`p2s`/`epk` member over 128 bytes overran the header encoder's base64 scratch, now `HeaderTooLarge`/`BufferTooSmall`; the Concat KDF accepts an empty output and panics with a checked message beyond its 32-bit fields; a GCM plaintext past 2^36 - 32 bytes is `BufferTooSmall`)
 
@@ -266,6 +266,7 @@ Run: `scripts/modtest jwe`. Tests sit beside the code (`src/root.zig`, `enc.zig`
   `enc.zig`'s CBC-HS tag check) is killed by `check-ct-compare` in `checks-fast`: the file's pinned constant-time count
   drops from 1 to 0 (run 2026-12-16 on the mutated tree). The run had looked only at the tests, ctgrind and
   `check-secret-api` and filed it as a gap; no new gate was needed.
+- **Delta mutation 2026-12-16** (2016cf405 RSA1_5 decrypt behind `allow_rsa1_5`, 10dc1c820 RSA-OAEP implicit rejection with a keyed decoy, 178f64bda's shared mask pick): 38 mutants over the RSA1_5 opt-in guards, `decoyCek`, `decoyFrom`, `pickCek` and the OAEP and RSA1_5 arms of `unwrapCek`: 31 killed, 1 equivalent (19: `m | (d & ~keep)` for `(m & keep) | …`, the message is all zero when the padding fails), 6 unobservable (15 and 34-38: wipes, a ReleaseFast stack probe with an injected burn would see them), 0 open. The three constant-time shape mutants of `pickCek` (14: the decoy hashed only when the padding fails; 16: the `blackBox` barrier dropped; 17: `keep` built by a branch) pass every functional test and are killed by ctgrind (the `rsa` row in-file 4 -> 8, native and `cpu=x86_64`). New tests: the RFC 7516 A.2 token as flattened JSON with and without the opt-in, RSA1_5 refused on encrypt and for a symmetric key, the opt-in checked before `expect_alg`/`expect_enc`, `decoyFrom` against an independent SHA-256 of domain || secret || encrypted key, and RSA-OAEP with a wrong key type or a non-modulus-sized Encrypted Key.
 - **JSON, several recipients** (`root.zig` tests): a five-recipient General document (A128KW, A256KW, RSA-OAEP, ECDH-ES+A128KW with
   `apu` / `apv`, A128GCMKW) with `aad` under A128GCM, A256GCM and A128CBC-HS256 decrypts for every recipient's key, a
   changed `aad` is `AuthenticationFailed`, the Flattened form with an empty `aad`, `dir` alone, and the refusals (`dir` next

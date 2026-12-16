@@ -6,7 +6,7 @@
 
 **Scope:** core — xmlsec 1.3.12 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-11-25 (231/262, 31 eq) · src 92c72911523280b7
+**Audit:** review 2026-09-03 · mutation 2026-12-16 (252/289, 37 eq) · src 75bdf2f035902276
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, XMLENC_FUZZ) · ct 2026-11-13 (ctgrind: RSA secret members tainted for rsa-oaep-mgf1p + GCM / CBC and rsa-1_5 + GCM, KEK tainted for kw-aes256 + GCM; no xmlenc-own context except the CBC plaintext length; the rsa-1_5 extraction loop was compiled to a secret-dependent branch and is fixed; oaep 3 / cbc 14 / rsa15 3 / kw 4 in-file, itemised in scripts/checks/ctgrind-expected.tsv) · panic 2026-11-13 (sweep of every pub entry point: `decryptDataToDocument` use-after-free, its element cap, heap-stack CipherValue walk)
 
@@ -269,6 +269,7 @@ Run: `scripts/modtest xmlenc`; deterministic fuzz: `XMLENC_FUZZ=<runs>[,<first s
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the
   delta runs after it.
 - **Delta mutation 2026-11-25:** 54 mutants over the functions added since 2026-11-17 (`encryptData`, the ECDH-ES key agreement `ecdhEsKek` / `concatKdf` / `kdfParam`, the digest and MGF URI maps, and the decrypt dispatch that reaches them; ~35 % of production lines, all new, so a delta rather than a whole-module run); 50 killed, 1 equivalent, 3 unobservable. The ECDH-ES stack probe goes red when any of the four wipes on the encrypt side (CEK, ephemeral key, shared secret, KEK) is skipped; the other three wipes are overwritten before return or run under `decryptData`'s burn.
+- **Delta mutation 2026-12-16** (2016cf405 `decryptPkcs1v15NoFail` moved to `rsa`, 178f64bda the RSA decoy CEK picked by mask): 27 mutants over the tail of `rsaOaepUnwrap`, `pickRsaCek` and `rsaPkcs1v15Unwrap`: 21 killed, 2 equivalent (11: `m | (d & ~keep)`, the message is all zero on failure; 15: the `want == 0` guard, `rsa.decryptPkcs1v15NoFail` refuses it with the same error), 4 unobservable (14, 19, 26, 27: wipes), 0 open. The constant-time shape mutants of `pickRsaCek` (8: the decoy derived only on failure; 9: the `blackBox` barrier dropped; 10: `keep` by a branch) are killed by ctgrind (the `oaep` and `rsa15` rows in-file 3 -> 4, native and `cpu=x86_64`). New test: keys exactly as long as the CEK buffer (64 octets) unwrap for OAEP-SHA1 and v1.5, and SHA-384 OAEP on a 1024-bit modulus (room 30 < 32) is refused.
 
 ## What is deliberately not done
 
