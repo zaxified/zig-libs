@@ -8,7 +8,7 @@
 
 **Audit:** review none · mutation none · src ?
 
-**Hardening:** fuzz n/a — no parser of its own: every input is a catalog row `pg` has already parsed, and the one decoder (`typmodOf`, a server integer to lengths and precisions) is covered by unit tests and the live oracle · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s)
+**Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGCATALOG_FUZZ `pgcatalog-typmod`, `pgcatalog-names`, `pgcatalog-constraints`: the pure helpers; the queries are the live oracle's) · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s)
 
 **Performance:** n/a — a handful of catalog queries per table, run when a schema is read, not in a hot path
 
@@ -77,6 +77,12 @@ wrong join or a wrong order shows as a mismatch.
 ## Verification
 
 - `scripts/modtest pgcatalog` — modifiers, constraint grouping, the `Table` lookups.
+- `PGCATALOG_FUZZ=<runs> scripts/modtest pgcatalog --fresh` — the deterministic driver: `pgcatalog-typmod`
+  (`typmodOf` against PostgreSQL's `atttypmod` encodings and a plain-arithmetic decoder), `pgcatalog-names`
+  (`Name.parse` splits at the first dot and loses no byte; `isSerialDefault` is the `nextval(` prefix) and
+  `pgcatalog-constraints` (generated constraint rows, ordered as the query orders them, group into exactly the
+  constraints they describe; the `Table` lookups agree with a scan). The functions that query a server are
+  out of the harness.
 - `zig build interop-pgcatalog` — the live oracle above; needs `podman` and the pinned image.
 - The card's `**Audit:**` line is the current review/mutation state.
 

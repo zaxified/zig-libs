@@ -395,6 +395,11 @@ pub const Store = struct {
 // transaction state). These tests cover the patterns.
 
 const testing = std.testing;
+
+test {
+    _ = @import("fuzz_test.zig");
+}
+
 const dec16: Date = .{ .year = 2026, .month = 12, .day = 16 };
 
 test "the owner's default: YYMMDD and a 4-digit daily counter, 10 digits" {

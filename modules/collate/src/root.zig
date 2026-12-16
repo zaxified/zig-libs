@@ -709,4 +709,5 @@ fn implicit(cp: u21, out: *[40]Ce) usize {
 
 test {
     _ = @import("unit_test.zig");
+    _ = @import("fuzz_test.zig");
 }

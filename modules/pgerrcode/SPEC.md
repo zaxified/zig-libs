@@ -8,7 +8,7 @@
 
 **Audit:** review none · mutation none · src ?
 
-**Hardening:** fuzz n/a — no parser: a lookup compares five bytes against a constant table · ct n/a — SQLSTATE codes are not secret
+**Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGERRCODE_FUZZ `pgerrcode-lookup`: the lookups against a scan of the table and the class rule) · ct n/a — SQLSTATE codes are not secret
 
 **Performance:** n/a — looked up on an error path, a linear scan over 269 entries
 
@@ -60,6 +60,10 @@ and warning classes are not PL/pgSQL conditions; their rows rest on the generate
 
 - `scripts/modtest pgerrcode` — the table's shape (every code well-formed and in a known class,
   every class populated, a constant per row and a row per constant) and the lookups.
+- `PGERRCODE_FUZZ=<runs> scripts/modtest pgerrcode --fresh` — the deterministic driver over
+  `src/fuzz_test.zig` (`pgerrcode-lookup`): arbitrary bytes and damaged table rows against a linear scan of
+  the table and the SQL-standard class rule (class 00 success, 01/02 warning, else error): `lookup`, `name`,
+  `classOf`, `kindOf`, `inClass`; the oracle is errcodes.txt's shape, not the functions' own output.
 - `zig build interop-pgerrcode` — the live oracle above.
 - The card's `**Audit:**` line is the current review/mutation state.
 
