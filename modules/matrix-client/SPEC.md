@@ -121,6 +121,9 @@ Where matrix-rust-sdk (2eebe29c, read 2026-12-14) does otherwise: it revokes the
 
 ## Backlog / deferred
 
-- **Look-alike letters** (Latin `a`, Cyrillic `а`) in display names: matrix-sdk-base finds them with a confusables table (`decancer`); ours would need that table's data, which is large for one check.
-- **Simplified sliding sync (MSC4186):** not in specification v1.19.
+- *BOUNCED (waits-external):* Not in the specification (waits for it). **Simplified sliding sync (MSC4186):** not in specification v1.19.
 - **`Client.currentEpoch`** (client.zig) is dead code: nothing calls it, so it is not even compiled. Delete it with the next change to client.zig (deleting it alone would only make the audited src hash stale).
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **Look-alike letters** (Latin `a`, Cyrillic `а`) in display names: matrix-sdk-base finds them with a confusables table (`decancer`); ours would need that table's data, which is large for one check.

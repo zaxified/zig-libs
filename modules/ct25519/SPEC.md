@@ -788,7 +788,11 @@ Consumer build options (CONVENTIONS §4.2), added at the router-tool consumer's 
 
 ## Backlog / deferred
 
-- **arm64 fast path, what is left after § P14 (2026-12-09):** the X25519 shared secret is on s2n-bignum's aarch64 code. Still on `std`'s field on aarch64: the comb (`mulBase`, X25519 key generation, signing), `verifyEd25519Strict` and `mul`'s window ladder; the source stays s2n-bignum (owner, 2026-12-04: `edwards25519_*` and the 4×64 field ops, MIT-0). Effort: medium per routine (the generator is there). Also open: the speed row of § P14 against AWS-LC on an arm64 machine (no host here; CI runners are shared and noisy), and `_alt` vs the SIMD variant per core.
+None open.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **arm64 fast path, what is left after § P14 (2026-12-09):** the X25519 shared secret is on s2n-bignum's aarch64 code. Still on `std`'s field on aarch64: the comb (`mulBase`, X25519 key generation, signing), `verifyEd25519Strict` and `mul`'s window ladder; the source stays s2n-bignum (owner, 2026-12-04: `edwards25519_*` and the 4×64 field ops, MIT-0). Effort: medium per routine (the generator is there). Also open: the speed row of § P14 against AWS-LC on an arm64 machine (no host here; CI runners are shared and noisy), and `_alt` vs the SIMD variant per core.
 
 ## Anchoring
 

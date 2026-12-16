@@ -500,18 +500,6 @@ the integers from the lattice basis) with zero-run wNAF; sign rides the fixed-ba
 ## Backlog / deferred
 
 - **arm64 fast path: source decided (owner, 2026-12-04).** When this module needs an aarch64 fast path, take it from AWS s2n-bignum (https://github.com/awslabs/s2n-bignum): formally verified (HOL Light) assembly for x86-64 and aarch64, licensed `Apache-2.0 OR ISC OR MIT-0`, used under MIT-0, which carries no condition for source or binaries. Relevant routines: `secp256k1_jdouble`/`secp256k1_jadd`, `bignum_mul_p256k1`/`bignum_sqr_p256k1`. Correctness on arm64 via `-fqemu`; speed only on the CI's arm64 runners (no arm64 host here).
-- **Verify speed toward libsecp256k1** (O4, 2026-12-10: ECDSA verify 0.99×, BIP340 0.97×, recovery
-  1.02×): what is left is the limb multiply's instruction count (field mul latency ~80 cycles:
-  product rows ~27, reduction ~25, store/load), a still wider G table (libsecp's 15; 12 costs
-  128 KiB and +5 s comptime, each step ×4) and recovery's `lift_x` square root. A double-base with two
-  arbitrary points still runs the RCB `glvCombine` (neither ECDSA/BIP340 verify nor recovery uses it). Each change that
-  touches a constant-time path needs ctgrind re-measured.
-- **Secret-path `mul` speed** (O4, 2026-12-10: GLV halved the doublings, ECDH 1.87× → 1.26×
-  libsecp256k1): libsecp's `ecmult_const` keeps the per-call odd multiples at one common Z (affine
-  on an isomorphic curve, no inversion) and accumulates in Jacobian coordinates with mixed
-  additions (8M + 3S, its exceptional cases handled by masks), where ours runs the complete RCB
-  formulas (12M per add, 6M + 2S per doubling) on a projective table. That is the next lever,
-  with ctgrind and the stack probe re-measured.
 - *BOUNCED (hardware):* **aarch64 field asm**: arm64 (Lightning nodes on ARM boards, phones) runs the portable limb-level
   path only; decred's package ships amd64 assembly, libsecp256k1 has 32/64-bit generic and ARM asm.
   Effort M-L, untestable without arm64 CI. Fits §2.
@@ -528,3 +516,15 @@ Project-size items; not Backlog, they do not block the mutation campaign.
   exist here (`Secp256k1.mul`, `add`). Effort M. Fits §2; a separate module (`bip352`) rather than
   `k256`.
   Size: a new module (`bip352`: input hashing, the shared-secret tweak, labels, scanning) with BIP352's vectors.
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **Verify speed toward libsecp256k1** (O4, 2026-12-10: ECDSA verify 0.99×, BIP340 0.97×, recovery
+  1.02×): what is left is the limb multiply's instruction count (field mul latency ~80 cycles:
+  product rows ~27, reduction ~25, store/load), a still wider G table (libsecp's 15; 12 costs
+  128 KiB and +5 s comptime, each step ×4) and recovery's `lift_x` square root. A double-base with two
+  arbitrary points still runs the RCB `glvCombine` (neither ECDSA/BIP340 verify nor recovery uses it). Each change that
+  touches a constant-time path needs ctgrind re-measured.
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **Secret-path `mul` speed** (O4, 2026-12-10: GLV halved the doublings, ECDH 1.87× → 1.26×
+  libsecp256k1): libsecp's `ecmult_const` keeps the per-call odd multiples at one common Z (affine
+  on an isomorphic curve, no inversion) and accumulates in Jacobian coordinates with mixed
+  additions (8M + 3S, its exceptional cases handled by masks), where ours runs the complete RCB
+  formulas (12M per add, 6M + 2S per doubling) on a projective table. That is the next lever,
+  with ctgrind and the stack probe re-measured.

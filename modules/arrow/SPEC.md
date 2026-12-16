@@ -520,4 +520,8 @@ The P line (measured 2026-12-10, bench shield, ReleaseFast, warm allocator both 
 
 ## Backlog / deferred
 
-- Performance levers left: `write` -- the column copies, the Utf8 rebase and ASCII check, the offsets' ordering check twice (`textBytes`, `writeRange`, ~5 %); `read` -- the 4 MB of offsets widened to `usize` that pyarrow does not write (`dataframe`'s layout).
+None open.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* Performance levers left: `write` -- the column copies, the Utf8 rebase and ASCII check, the offsets' ordering check twice (`textBytes`, `writeRange`, ~5 %); `read` -- the 4 MB of offsets widened to `usize` that pyarrow does not write (`dataframe`'s layout).

@@ -495,7 +495,12 @@ bare `Parser` and `max_heap_bytes = null`.
 
 ## Backlog / deferred
 
-- **A new line still walks every live simple key once.** Since 2026-12-11 (O12) the per-token checks are O(1)
+None open.
+
+## Roadmap
+
+None open.
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **A new line still walks every live simple key once.** Since 2026-12-11 (O12) the per-token checks are O(1)
   amortized: the live keys' marks and token numbers ascend with the flow level (only the innermost level is ever
   saved), so "may the head token go" looks at the first key only, and on an unchanged line the 1024-character cap
   stales a prefix (`possible_head`). Measured with `key_probes` on 1000 open `[` and 400 entries on one line:
@@ -503,7 +508,3 @@ bare `Parser` and `max_heap_bytes = null`.
   lines and a flow-sequence one may not (`{` x 500 with 400 entries one per line: 509 809 before, 132 398 after,
   O(lines x live keys)). Closing that needs a separate list of the line-sensitive keys (block level 0 and flow
   sequences). Pinned in `sweep_test.zig`.
-
-## Roadmap
-
-None open.

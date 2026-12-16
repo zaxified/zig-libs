@@ -585,7 +585,7 @@ foreign SA master computes the same.
 
 ## Backlog / deferred
 
-- **Mutation, 273 open (2026-12-15).** The open mutants are test gaps, not known defects: `outstation.zig` (about 190:
+- *Decided 2026-12-16 (owner): goes with the mutation campaign, not a backlog item.* **Mutation, 273 open (2026-12-15).** The open mutants are test gaps, not known defects: `outstation.zig` (about 190:
   event-buffer and select/confirm state resets, response packing against the output-buffer limit, unsolicited path,
   command bookkeeping, the outstation `Session` link-confirm and retransmit state) and `master.zig` (about 80: task
   scheduler, command encoding, retry state). The WRITE, g121 READ, g34 record-length and `Measurements` tests were added

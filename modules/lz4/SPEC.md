@@ -254,7 +254,11 @@ and python3 with python-lz4, `tools/README.md`) and `zig build bench-lz4` are th
 
 ## Backlog / deferred
 
-- **B6** Speed, what is left: (a) the decoder's layout lottery is closed by the asm fast loop (Speed); the ENCODER is
+None open.
+
+## Roadmap
+
+- *Moved from Backlog 2026-12-16 (owner approved the backlog-rest proposal).* **B6** Speed, what is left: (a) the decoder's layout lottery is closed by the asm fast loop (Speed); the ENCODER is
   still compiled Zig and moves with layout — `runs` compress 0.98–0.99× padded, 1.00–1.04× in a default build (shield
   2026-12-11, after the sink fix; 1.05–1.09× before); the same cure as the decoder's would have to cover the whole per-match path, not the search: measured 2026-12-11, the
   search loop alone as an aligned asm block (its fused `cmp`+`je` crossed a 32-byte boundary in the default build) moved
