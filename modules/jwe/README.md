@@ -33,6 +33,7 @@ below. AES-192 (every `A192*`) runs on the `aes192` block cipher and
 |---|---|
 | `dir` (key management) | **REAL** |
 | `RSA-OAEP` / `RSA-OAEP-256` (key management) | **REAL** (wraps `rsa`'s OAEP; RFC 7516 A.1 KAT) |
+| `RSA1_5` (key management) | **decrypt only, off by default**: `DecryptOptions.allow_rsa1_5`, implicit rejection (RFC 7516 A.2 KAT); never produced |
 | `A128GCMKW` / `A256GCMKW` (key management) | **REAL** (`aesgcm`) |
 | `A128KW` / `A256KW` (key management) | **REAL** (RFC 3394 AES Key Wrap; §4.1 + RFC 7516 A.3 KATs) |
 | `PBES2-HS256+A128KW` / `PBES2-HS512+A256KW` | **REAL** (PBKDF2 KDF feeding the AES Key Wrap above) |

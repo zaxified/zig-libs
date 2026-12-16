@@ -2251,6 +2251,75 @@ noinline fn decryptOaepHNoFailUnburned(
     return .{ .msg = out[0..want], .raw = raw_out[0..k], .ok = valid == 1 };
 }
 
+/// RSAES-PKCS1-v1_5 decrypt (RFC 8017 §7.2.2) in the **implicit-rejection form
+/// only**, for protocol modules that must still read v1.5 key transport from old
+/// peers (`xmlenc` `rsa-1_5`, `jwe` `RSA1_5`), both behind an explicit opt-in.
+/// Owner decision 2026-12-16 (jwe `RSA1_5` opt-in); see SPEC.md "RSAES-PKCS1-v1_5".
+///
+/// There is deliberately no failing variant and no encrypt: a bad block is never
+/// reported as an error. The result is `OaepUnwrapResult`, parallel to
+/// `decryptOaepHNoFail`: `msg` is always `want` bytes (the message when `ok`,
+/// all zero otherwise, NOT a decoy), `raw` the RSADP block `c^d mod n`, which
+/// the peer cannot compute and from which the caller derives its decoy
+/// (implicit rejection) so that padding, length and content-tag failures end in
+/// the same place with the same work.
+///
+/// `want` (the key length the protocol fixes) is folded into the same
+/// branch-free validity mask as the padding. Because a valid block is
+/// `00 02 PS 00 M` with `|M| == want`, the separator can only sit at the public
+/// index `k - want - 1`: the check is "`em[k-want-1] == 0` and every octet of
+/// PS before it is nonzero", and `M` is read from the public offset `k - want`
+/// (no secret index, no search, no secret-dependent length). The only early
+/// returns are on public data (`ct.len`, `k`, `want`, buffer sizes); a modulus
+/// too short for `want` (`k < want + 11`) yields `ok = false` after the RSA
+/// operation. `raw_out` must be at least `k` bytes, `out` at least `want`.
+pub fn decryptPkcs1v15NoFail(
+    sk: *const SecretKey,
+    blinding: Blinding,
+    ct: []const u8,
+    want: usize,
+    out: []u8,
+    raw_out: []u8,
+) DecryptOaepError!OaepUnwrapResult {
+    const r = decryptPkcs1v15NoFailUnburned(sk, blinding, ct, want, out, raw_out);
+    burn.stack(burn.private_op_burn);
+    return r;
+}
+
+noinline fn decryptPkcs1v15NoFailUnburned(
+    sk: *const SecretKey,
+    blinding: Blinding,
+    ct: []const u8,
+    want: usize,
+    out: []u8,
+    raw_out: []u8,
+) DecryptOaepError!OaepUnwrapResult {
+    const k = byteLen(sk.n.bits());
+    if (ct.len != k or k < 11 or want == 0) return error.DecryptionError;
+    if (raw_out.len < k or out.len < want) return error.BufferTooSmall;
+
+    var em_buf: [max_modulus_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, em_buf[0..k]);
+    const em = em_buf[0..k];
+    privateOpCrtPtr(sk, ct, em, blinding) catch return error.DecryptionError;
+    @memcpy(raw_out[0..k], em);
+
+    // `fits` is a function of public k and want. PS is em[2..sep] with
+    // sep = k - want - 1 and needs >= 8 octets, i.e. sep >= 10.
+    const fits = k >= want + 11;
+    if (!fits) {
+        @memset(out[0..want], 0);
+        return .{ .msg = out[0..want], .raw = raw_out[0..k], .ok = false };
+    }
+    const sep = k - want - 1;
+    var good: u8 = ctEqByte(em[0], 0x00) & ctEqByte(em[1], 0x02) & ctEqByte(em[sep], 0x00);
+    for (em[2..sep]) |b| good &= ctEqByte(b, 0x00) ^ 1;
+
+    const vmask: u8 = 0 -% good;
+    for (out[0..want], em[k - want ..]) |*o, b| o.* = b & vmask;
+    return .{ .msg = out[0..want], .raw = raw_out[0..k], .ok = good == 1 };
+}
+
 // ── P3: RSASSA-PSS (RFC 8017 §8.1) ───────────────────────────────────────────
 //
 // PSS operates on emBits = modBits - 1 bits (§8.1.1 step 2), so the encoded
@@ -4657,6 +4726,86 @@ test "decryptOaepHNoFail: decoupled hash (LabelHash != MgfHash) round-trips too"
     const r = try decryptOaepHNoFail(&sk, Sha256, Sha1, .none, c, "xmlenc-label", msg.len, &out, &raw);
     try testing.expect(r.ok);
     try testing.expectEqualStrings(msg, r.msg);
+}
+
+fn pkcs1v15TestEm(b1: u8, ps_len: usize, msg_len: usize, terminate: bool) [256]u8 {
+    var em: [256]u8 = @splat(0xBB);
+    em[0] = 0;
+    em[1] = b1;
+    if (terminate) {
+        std.debug.assert(2 + ps_len + 1 + msg_len == 256);
+        em[2 + ps_len] = 0;
+        for (em[2 + ps_len + 1 ..], 0..) |*b, i| b.* = @intCast(i % 251 + 1);
+    }
+    return em;
+}
+
+test "decryptPkcs1v15NoFail: valid block, PS = 8 boundary, and every failure is data (ok=false, zero msg, raw populated)" {
+    const sk = try kat2048.secretKey();
+    const pk = try kat2048.publicKey();
+    var out: [max_modulus_len]u8 = undefined;
+    var raw: [max_modulus_len]u8 = undefined;
+
+    // Valid: PS = 8 (the boundary) and a long PS, CEK-sized messages.
+    for ([_]usize{ 8, 213 }) |ps_len| {
+        const msg_len = 256 - 3 - ps_len;
+        const em = pkcs1v15TestEm(2, ps_len, msg_len, true);
+        const ct = try rsaep(256, em, pk);
+        @memset(&out, 0xAA);
+        const r = try decryptPkcs1v15NoFail(&sk, .none, &ct, msg_len, &out, &raw);
+        try testing.expect(r.ok);
+        try testing.expectEqualSlices(u8, em[256 - msg_len ..], r.msg);
+        try testing.expectEqualSlices(u8, &em, r.raw);
+    }
+    // A 16-byte message under `.csprng` blinding decrypts the same.
+    {
+        var prng = std.Random.DefaultPrng.init(0x7631_355f_6e66);
+        const em = pkcs1v15TestEm(2, 237, 16, true);
+        const ct = try rsaep(256, em, pk);
+        const r = try decryptPkcs1v15NoFail(&sk, .{ .csprng = prng.random() }, &ct, 16, &out, &raw);
+        try testing.expect(r.ok);
+        try testing.expectEqualSlices(u8, em[240..], r.msg);
+    }
+
+    const Case = struct { em: [256]u8, want: usize };
+    const bad = [_]Case{
+        .{ .em = pkcs1v15TestEm(1, 221, 32, true), .want = 32 }, // block type 1
+        .{ .em = pkcs1v15TestEm(2, 221, 32, false), .want = 32 }, // no separator
+        .{ .em = pkcs1v15TestEm(2, 7, 246, true), .want = 246 }, // PS = 7
+        .{ .em = pkcs1v15TestEm(2, 221, 32, true), .want = 16 }, // conforming, wrong length (too long)
+        .{ .em = pkcs1v15TestEm(2, 237, 16, true), .want = 32 }, // conforming, wrong length (too short)
+        .{ .em = pkcs1v15TestEm(2, 253, 0, true), .want = 1 }, // empty message
+        .{ .em = pkcs1v15TestEm(2, 221, 32, true), .want = 250 }, // want does not fit the modulus (k < want + 11)
+    };
+    for (bad, 0..) |c, i| {
+        const em = c.em;
+        const ct = try rsaep(256, em, pk);
+        @memset(&out, 0xAA);
+        const r = try decryptPkcs1v15NoFail(&sk, .none, &ct, c.want, &out, &raw);
+        testing.expect(!r.ok) catch |e| {
+            std.debug.print("case {d}\n", .{i});
+            return e;
+        };
+        try testing.expectEqual(c.want, r.msg.len);
+        try testing.expect(std.mem.allEqual(u8, r.msg, 0));
+        try testing.expectEqualSlices(u8, &em, r.raw);
+    }
+
+    // A zero octet in the middle of PS ends the padding early: the message would be shorter than `want`.
+    {
+        var em = pkcs1v15TestEm(2, 221, 32, true);
+        em[100] = 0;
+        const ct = try rsaep(256, em, pk);
+        const r = try decryptPkcs1v15NoFail(&sk, .none, &ct, 32, &out, &raw);
+        try testing.expect(!r.ok);
+    }
+
+    // Public preconditions are errors: ciphertext length, want == 0, buffers.
+    try testing.expectError(error.DecryptionError, decryptPkcs1v15NoFail(&sk, .none, raw[0..255], 32, &out, &raw));
+    const ct0 = try rsaep(256, pkcs1v15TestEm(2, 221, 32, true), pk);
+    try testing.expectError(error.DecryptionError, decryptPkcs1v15NoFail(&sk, .none, &ct0, 0, &out, &raw));
+    try testing.expectError(error.BufferTooSmall, decryptPkcs1v15NoFail(&sk, .none, &ct0, 32, out[0..31], &raw));
+    try testing.expectError(error.BufferTooSmall, decryptPkcs1v15NoFail(&sk, .none, &ct0, 32, &out, raw[0..255]));
 }
 
 test "encryptOaep/decryptOaep round-trip (hashes x labels x message lengths)" {

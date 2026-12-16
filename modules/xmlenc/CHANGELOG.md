@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** `rsa-1_5` unpadding now calls `rsa.decryptPkcs1v15NoFail` (the constant-time code moved to `rsa`, shared with `jwe`); behaviour and the `TEETH` tests are unchanged, the mask-helper test moved with the helpers.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing test and ECDH-ES stack-probe coverage of `encryptData` from the 2026-11-25 delta mutation run.
 - **2026-11-21** — ADDED ECDH-ES key agreement (XML Encryption 1.1 §5.6.4, ConcatKDF §5.4.1; P-256 / P-384 / P-521): `EncryptKey.ecdh_es` (`EcdhEs`: `recipient`, `wrap_bits`, `digest`, `algorithm_id`, `party_u_info`, `party_v_info`, `recipient_key_name`), `Options.ec_private_key`, `EcPublicKey`, `EcPrivateKey`, `EcCurve`, `dsig11_ns`, `max_kdf_param_len`; an EncryptedKey with an `AgreementMethod` takes its `kw-aes*` key from the agreement instead of `Options.kek`. **Source-breaking:** `EncryptKey` gains a variant (an exhaustive `switch` needs the arm; `encryptData` is unreleased). New dependency `jwe` (`jwe.ecdhes`). Verified against xmlsec1 1.3.9 in both directions.
 - **2026-11-21** — ADDED `encryptData` with `EncryptKey` (`rsa_oaep` / `aes_kw`), `ContentEnc`, `EncryptOptions`, `EncryptError`, `OaepDigest`: writes an `<xenc:EncryptedData>` (random content key, RSA-OAEP or AES key wrap, AES-GCM or AES-CBC content) that `decryptData` reads. The module doc string in `meta` changed (catalog row).

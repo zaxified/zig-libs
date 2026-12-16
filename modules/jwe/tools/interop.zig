@@ -10,7 +10,8 @@
 //!     ECDH-ES+A128KW, PBES2-HS256+A128KW), and, for each `enc`, one flattened document per `alg` (plus direct
 //!     ECDH-ES). go-jose must open every recipient of every document with that recipient's key, to the plaintext.
 //!   * theirs to ours: go-jose writes the same set (multi-recipient and flattened, with and without `aad`);
-//!     `jwe.decryptJson` must open every recipient with that recipient's key, to the plaintext.
+//!     `jwe.decryptJson` must open every recipient with that recipient's key, to the plaintext. `RSA1_5` (flattened,
+//!     go-jose encrypts, we decrypt with `allow_rsa1_5`) is only in this direction: this module never encrypts it.
 //!
 //! THIS IS A PROGRAM, NOT A TEST. `zig build interop-jwe` runs it and `zig build check-interop` compiles it. Needs
 //! `go` (>= 1.24) with go-jose v4.1.4 in the module cache (`GOPROXY=off`, nothing is downloaded). No network. Run from
@@ -29,7 +30,9 @@ const b64url = std.base64.url_safe_no_pad;
 
 const encs = [_]jwe.Enc{ .A128GCM, .A256GCM, .@"A128CBC-HS256", .@"A256CBC-HS512" };
 /// The recipient slots shared with `gojose/main.go`.
-const slot_algs = [_]jwe.Alg{ .A128KW, .A256KW, .A128GCMKW, .@"RSA-OAEP", .@"RSA-OAEP-256", .@"ECDH-ES+A128KW", .@"PBES2-HS256+A128KW", .@"ECDH-ES" };
+const slot_algs = [_]jwe.Alg{ .A128KW, .A256KW, .A128GCMKW, .@"RSA-OAEP", .@"RSA-OAEP-256", .@"ECDH-ES+A128KW", .@"PBES2-HS256+A128KW", .@"ECDH-ES", .RSA1_5 };
+/// Slots this module encrypts to. `RSA1_5` (the last) is decrypt-only: go-jose writes it, `decryptJson` reads it behind `allow_rsa1_5`.
+const ours_slots = slot_algs.len - 1;
 const general_slots = [_]i64{ 0, 1, 2, 3, 4, 5, 6 };
 
 const Keys = struct {
@@ -42,7 +45,7 @@ const Keys = struct {
             .key_alg = slot_algs[slot],
             .key = switch (slot) {
                 0, 1, 2 => .{ .symmetric = self.sym[slot] },
-                3, 4 => .{ .rsa_public = self.rsa_kp.public_key },
+                3, 4, 8 => .{ .rsa_public = self.rsa_kp.public_key },
                 5, 7 => .{ .ec_public = self.ec.public },
                 else => .{ .password = password },
             },
@@ -53,7 +56,7 @@ const Keys = struct {
     fn decryptionKey(self: *const Keys, slot: usize) jwe.KeyMaterial {
         return switch (slot) {
             0, 1, 2 => .{ .symmetric = self.sym[slot] },
-            3, 4 => .{ .rsa_private = &self.rsa_kp.secret_key },
+            3, 4, 8 => .{ .rsa_private = &self.rsa_kp.secret_key },
             5, 7 => .{ .ec_private = &self.ec.private },
             else => .{ .password = password },
         };
@@ -121,7 +124,7 @@ fn writeOurs(arena: std.mem.Allocator, io: std.Io, keys: *const Keys, random: st
             try out.append(arena, '\n');
             count += 1;
         }
-        for (0..slot_algs.len) |slot| {
+        for (0..ours_slots) |slot| {
             const name = try arena.print("flattened/{s}/{s}", .{ @tagName(slot_algs[slot]), @tagName(enc) });
             const pt = try arena.print("zig-libs to go-jose: {s}", .{name});
             const one = [_]jwe.JsonRecipient{keys.recipient(slot)};
@@ -160,7 +163,7 @@ fn readTheirs(arena: std.mem.Allocator, io: std.Io, keys: *const Keys, path: []c
             // One CEK is shared by every recipient, so `decryptJson` on the whole document opens the first
             // recipient a key serves; each recipient is opened alone, in a document that carries only its entry.
             const doc = if (l.slots.len > 1) try onlyRecipient(arena, l.doc, pos) else l.doc;
-            const pt = jwe.decryptJson(arena, keys.decryptionKey(slot), doc, .{}) catch |e| {
+            const pt = jwe.decryptJson(arena, keys.decryptionKey(slot), doc, .{ .allow_rsa1_5 = true }) catch |e| {
                 std.debug.print("interop-jwe: go-jose to zig-libs {s} slot {d} ({s}): {s}\n", .{ l.name, slot, @tagName(slot_algs[slot]), @errorName(e) });
                 failures += 1;
                 continue;

@@ -970,112 +970,28 @@ fn rsaOaepUnwrap(
 /// RSAES-PKCS#1 v1.5 decryption (RFC 8017 §7.2.2). Gated behind
 /// `allow_weak_rsa15`.
 ///
-/// Bleichenbacher hardening, stated precisely (see `SPEC.md` §"Constant-time
-/// posture" for what is and is not verified):
-///
-///   * Every validity check accumulates into one all-ones/all-zeros mask built
-///     from `ctEqByteMask` / `ctGeMaskUsize`, which are pure integer arithmetic.
-///     No `if`, no `while` condition and no array index anywhere in this
-///     function depends on the *contents* of `em`.
-///   * The separator search always walks the whole block; the message copy
-///     always performs the same fixed number of byte operations, over indices
-///     derived only from the (public) modulus length.
-///   * `out` is written with a fixed-length masked copy, so a rejected block
-///     leaves it all-zero rather than skipping the write.
-///   * Exactly one branch on secret-derived data remains — the final
-///     accept/reject — and it is the outcome itself, with nothing but the
-///     return after it. Both outcomes collapse to one `error.DecryptionError`
-///     at every caller.
-///
-/// `em.len`, the loop bounds and `wrapped.len` are all functions of the public
-/// modulus length. (std does not let us hide the RSADP range check, which is on
-/// the public ciphertext anyway.)
+/// The Bleichenbacher/Marvin-hardened unpadding lives in `rsa.decryptPkcs1v15NoFail`
+/// (shared with `jwe`'s `RSA1_5`; see that function and `rsa/SPEC.md` for the
+/// constant-time posture). It reports a bad block as data, never as an error;
+/// here the raw RSADP block it hands back keys the decoy CEK (implicit
+/// rejection), so every rejected input does the same downstream work.
 fn rsaPkcs1v15Unwrap(sk: *const rsa.SecretKey, wrapped: []const u8, out: *[64]u8, want: usize) Error!Unwrapped {
     // `want` is the content algorithm's key length, decided by a public
     // algorithm URI, so refusing an impossible one here leaks nothing — and the
     // decoy is written into `out`, which this bounds.
     if (want == 0 or want > out.len) return error.DecryptionError;
-    var em_buf: [rsa.max_modulus_len]u8 = undefined;
-    defer std.crypto.secureZero(u8, &em_buf);
-    const em = try rsaRawPrivate(sk, wrapped, &em_buf);
-    // EM = 0x00 || 0x02 || PS || 0x00 || M, PS >= 8 nonzero octets (RFC 8017
-    // §7.2.2). `em.len` is the modulus byte length: public.
-    if (em.len < 11) return error.DecryptionError;
-    const all_ones = ~@as(usize, 0);
-    var good: usize = all_ones;
-    good &= ctEqByteMask(em[0], 0x00);
-    good &= ctEqByteMask(em[1], 0x02);
-    // Locate the first 0x00 at index >= 2; PS is everything before it and must
-    // be all-nonzero and >= 8 bytes.
-    var seen_sep: usize = 0;
-    var sep_idx: usize = 0;
-    var i: usize = 2;
-    while (i < em.len) : (i += 1) {
-        const is_zero = ctEqByteMask(em[i], 0x00);
-        // Record the first separator position without branching on it.
-        const first = ~seen_sep & is_zero;
-        sep_idx = ctSelectUsize(first, i, sep_idx);
-        seen_sep |= is_zero;
+    var raw_buf: [rsa.max_modulus_len]u8 = undefined;
+    defer std.crypto.secureZero(u8, &raw_buf);
+    const r = rsa.decryptPkcs1v15NoFail(sk, .none, wrapped, want, out, &raw_buf) catch return error.DecryptionError;
+    // The caller's buffer is published in full: nothing past the CEK survives from before the call.
+    @memset(out[want..], 0);
+    if (!r.ok) {
+        // `r.raw` is c^d mod n — the peer cannot compute it, which is what stops
+        // them crafting content that verifies under a decoy they predicted.
+        // See `Unwrapped`.
+        return .{ .cek = decoyCek(r.raw, want, out), .ok = false };
     }
-    good &= seen_sep; // a 0x00 terminator must exist
-    // PS length = sep_idx - 2 must be >= 8, i.e. sep_idx >= 10.
-    good &= ctGeMaskUsize(sep_idx, 10);
-    // `sep_idx <= em.len - 1` always holds (it is either an in-range index or
-    // the 0 initialiser), so this cannot underflow and needs no guard.
-    const msg_len = em.len - sep_idx - 1;
-    good &= ~ctEqMaskUsize(msg_len, 0); // a zero-length message is not a CEK
-    good &= ctGeMaskUsize(out.len, msg_len); // and it must fit the CEK buffer
-    // The content algorithm's key length is folded in HERE rather than checked
-    // by the caller. A conforming block carrying a differently-sized key is one
-    // of the three arms a Bleichenbacher search separates, and checking it one
-    // frame up put it back on the fast path — measured at 97% classifier
-    // accuracy over a 3 MiB content ciphertext.
-    good &= ctEqMaskUsize(msg_len, want);
-
-    // Fixed-shape message extraction. Rather than reading `em` at the
-    // secret-derived offset `sep_idx + 1` (a data-dependent memory access), try
-    // every *public* separator position and keep the one that matches. The work
-    // done is a function of `em.len` alone.
-    var msg_buf: [64]u8 = @splat(0);
-    defer std.crypto.secureZero(u8, &msg_buf);
-    var s: usize = 2;
-    while (s + 1 < em.len) : (s += 1) {
-        const m: u8 = @truncate(blackBox(ctEqMaskUsize(s, sep_idx)));
-        const take = @min(em.len - s - 1, msg_buf.len);
-        for (msg_buf[0..take], em[s + 1 ..][0..take]) |*o, v| o.* |= v & m;
-    }
-    // Publish under the validity mask: on rejection `out` becomes all-zero
-    // rather than being left untouched, so the write is unconditional and no
-    // recovered plaintext survives in the caller's buffer.
-    const pub_mask: u8 = @truncate(good);
-    for (out, &msg_buf) |*o, v| o.* = v & pub_mask;
-
-    if (good == 0) {
-        // Not an error: a decoy of the right length, so the caller decrypts the
-        // content either way. `em` is c^d mod n — the peer cannot compute it,
-        // which is what stops them crafting content that verifies under a decoy
-        // they predicted. See `Unwrapped`.
-        return .{ .cek = decoyCek(em, want, out), .ok = false };
-    }
-    return .{ .cek = out[0..want], .ok = true };
-}
-
-/// Raw RSADP over the module's CRT primitive. `rsadpCrt` needs a comptime
-/// modulus length, so dispatch on the (public) modulus byte length across the
-/// realistic RSA key sizes. `wrapped.len` must equal k.
-fn rsaRawPrivate(sk: *const rsa.SecretKey, wrapped: []const u8, out: *[rsa.max_modulus_len]u8) Error![]const u8 {
-    const k = (sk.n.bits() + 7) / 8;
-    if (wrapped.len != k) return error.DecryptionError;
-    inline for (.{ 64, 128, 192, 256, 384, 512 }) |L| {
-        if (k == L) {
-            var c: [L]u8 = undefined;
-            @memcpy(&c, wrapped[0..L]);
-            const m = rsa.rsadpCrt(L, c, sk) catch return error.DecryptionError;
-            @memcpy(out[0..L], &m);
-            return out[0..L];
-        }
-    }
-    return error.DecryptionError; // non-standard modulus size
+    return .{ .cek = r.msg, .ok = true };
 }
 
 fn aesKwUnwrap(kek: []const u8, wrapped: []const u8, out: *[64]u8, want: usize) Error!Unwrapped {
@@ -1364,56 +1280,6 @@ fn decodeBase64Fixed(text: []const u8, out: []u8) Error![]const u8 {
 
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
-}
-
-// These return an all-ones / all-zeros *mask*, not a 0/1 flag, and are written
-// as pure integer arithmetic so that no comparison operator (which lowers to a
-// branch or a conditional move at the compiler's discretion) sits on a secret.
-// `std.crypto.timing_safe` offers no scalar select or equality mask — only
-// `eql`/`compare` over slices and the valgrind `classify`/`declassify`
-// annotations — so these are the minimum that has to be hand-rolled.
-//
-// The mask width is `usize` throughout so that masks can be combined with
-// index arithmetic without a widening step.
-
-const usize_bits = @bitSizeOf(usize);
-
-/// All-ones iff `a == b`, all-zeros otherwise. Branch-free.
-fn ctEqByteMask(a: u8, b: u8) usize {
-    // `d | -d` has its top bit set for every d != 0, and is 0 for d == 0.
-    const d: usize = a ^ b;
-    const nonzero = (d | (0 -% d)) >> (usize_bits - 1);
-    return nonzero -% 1;
-}
-
-/// All-ones iff `a == b`, all-zeros otherwise. Branch-free (`rsa`'s, the one copy).
-const ctEqMaskUsize = rsa.ctEqMaskUsize;
-
-/// Optimization barrier for a mask built from a secret. Without it LLVM can see
-/// that `ctEqMaskUsize` yields 0 or all-ones and lowers the masked accumulate in
-/// `rsaPkcs1v15Unwrap`'s extraction loop to `if (s == sep_idx) { ... }`: a branch
-/// on the padding-separator position, measured under valgrind (ctgrind row
-/// `xmlenc/rsa15`, `rsaPkcs1v15Unwrap` line of the `ctEqMaskUsize(s, sep_idx)`
-/// call, 2026-11-13) although the source has none.
-inline fn blackBox(x: usize) usize {
-    return asm volatile (""
-        : [ret] "=r" (-> usize),
-        : [x] "0" (x),
-    );
-}
-
-/// All-ones iff `a >= b` (unsigned), all-zeros otherwise. Branch-free.
-fn ctGeMaskUsize(a: usize, b: usize) usize {
-    // Hacker's Delight §2-12: the borrow out of `a - b` — which is exactly the
-    // predicate `a < b` for unsigned operands — is the top bit of
-    // `(~a & b) | (~(a ^ b) & (a - b))`.
-    const lt = ((~a & b) | (~(a ^ b) & (a -% b))) >> (usize_bits - 1);
-    return lt -% 1;
-}
-
-/// `a` when `mask` is all-ones, `b` when it is all-zeros. Branch-free.
-fn ctSelectUsize(mask: usize, a: usize, b: usize) usize {
-    return (a & mask) | (b & ~mask);
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
@@ -1863,30 +1729,6 @@ test "TEETH (F3 OAEP arm): the decoy is unpredictable and input-bound, not a con
     try testing.expect(!std.mem.eql(u8, un_a.cek, &zero));
     // Two different rejected ciphertexts must not decoy to the same key.
     try testing.expect(!std.mem.eql(u8, un_a.cek, un_b.cek));
-}
-
-test "constant-time mask helpers (exhaustive over u8, table over usize)" {
-    const ones = ~@as(usize, 0);
-
-    // ctEqByteMask: all 65536 byte pairs.
-    var a: usize = 0;
-    while (a < 256) : (a += 1) {
-        var b: usize = 0;
-        while (b < 256) : (b += 1) {
-            const want: usize = if (a == b) ones else 0;
-            try testing.expectEqual(want, ctEqByteMask(@intCast(a), @intCast(b)));
-        }
-    }
-
-    const vals = [_]usize{ 0, 1, 2, 8, 9, 10, 11, 63, 64, 65, 255, 512, ones >> 1, ones - 1, ones };
-    for (vals) |x| {
-        for (vals) |y| {
-            try testing.expectEqual(@as(usize, if (x == y) ones else 0), ctEqMaskUsize(x, y));
-            try testing.expectEqual(@as(usize, if (x >= y) ones else 0), ctGeMaskUsize(x, y));
-            try testing.expectEqual(x, ctSelectUsize(ones, x, y));
-            try testing.expectEqual(y, ctSelectUsize(0, x, y));
-        }
-    }
 }
 
 // ── whole-module mutation 2026-11-17 ─────────────────────────────────────────

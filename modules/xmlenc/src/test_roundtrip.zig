@@ -1167,7 +1167,7 @@ fn buildFuzzCase(
     @memcpy(raw[0..raw_len], payload[0..raw_len]);
     const sc = XmlEncScript.read(if (seed.len < xmlenc_script_len) seed else seed[0..xmlenc_script_len]);
 
-    // The wrapped-CEK text. Length `k` is the only one `rsaRawPrivate`
+    // The wrapped-CEK text. Length `k` is the only one `rsa.decryptPkcs1v15NoFail`
     // accepts, so give the fuzzer that shape explicitly as well as free rein.
     const key_text: []const u8 = switch (sc.key_text_kind) {
         0 => try b64(a, raw[0..k]), // exact RSA block: reaches the private op

@@ -14,6 +14,7 @@
 //
 //	0 A128KW  1 A256KW  2 A128GCMKW  3 RSA-OAEP  4 RSA-OAEP-256  5 ECDH-ES+A128KW  6 PBES2-HS256+A128KW
 //	7 ECDH-ES (direct: a sole recipient only)
+//	8 RSA1_5 (go-jose encrypts, we decrypt behind `allow_rsa1_5`: a flattened document only, never in `decrypt` mode input)
 //
 // Exit 0 = every document agreed.
 package main
@@ -52,7 +53,7 @@ type line struct {
 
 var slotAlgs = []jose.KeyAlgorithm{
 	jose.A128KW, jose.A256KW, jose.A128GCMKW, jose.RSA_OAEP, jose.RSA_OAEP_256,
-	jose.ECDH_ES_A128KW, jose.PBES2_HS256_A128KW, jose.ECDH_ES,
+	jose.ECDH_ES_A128KW, jose.PBES2_HS256_A128KW, jose.ECDH_ES, jose.RSA1_5,
 }
 
 var encs = []jose.ContentEncryption{jose.A128GCM, jose.A256GCM, jose.A128CBC_HS256, jose.A256CBC_HS512}
@@ -107,7 +108,7 @@ func (k *keys) private(slot int) any {
 	switch slot {
 	case 0, 1, 2:
 		return k.sym[slot]
-	case 3, 4:
+	case 3, 4, 8:
 		return k.rsa
 	case 5, 7:
 		return k.ec
@@ -121,7 +122,7 @@ func (k *keys) recipient(slot int) jose.Recipient {
 	switch slot {
 	case 0, 1, 2:
 		r.Key = k.sym[slot]
-	case 3, 4:
+	case 3, 4, 8:
 		r.Key = &k.rsa.PublicKey
 	case 5, 7:
 		r.Key = &k.ec.PublicKey

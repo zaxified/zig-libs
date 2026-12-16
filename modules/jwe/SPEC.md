@@ -22,7 +22,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 
 | Project | Language | Licence | Stars | Last release / push | What a user notices against this module |
 |---|---|---|--:|---|---|
-| [go-jose/go-jose](https://github.com/go-jose/go-jose) — **reference** (with `panva/jose`) | Go | Apache-2.0 | 536 | v4.1.5 (2026-09-03) | README table (read): RSA1_5, RSA-OAEP(-256), A128/192/256KW, A*GCMKW, ECDH-ES(+AxxxKW), dir, PBES2; A128/192/256CBC-HS*, A*GCM; DEFLATE (`zip`: DEF); compact and JSON serialization, multiple recipients. Here: compact only, no RSA1_5, no `zip`. |
+| [go-jose/go-jose](https://github.com/go-jose/go-jose) — **reference** (with `panva/jose`) | Go | Apache-2.0 | 536 | v4.1.5 (2026-09-03) | README table (read): RSA1_5, RSA-OAEP(-256), A128/192/256KW, A*GCMKW, ECDH-ES(+AxxxKW), dir, PBES2; A128/192/256CBC-HS*, A*GCM; DEFLATE (`zip`: DEF); compact and JSON serialization, multiple recipients. Here: compact and JSON, RSA1_5 decrypt-only behind `allow_rsa1_5`, no `zip`. |
 | [panva/jose](https://github.com/panva/jose) | TypeScript | MIT | 7.8k | v6.2.12 (2026-09-05) | README (read): JWE compact, flattened and general JSON serialization, EncryptJWT (encrypted JWTs), JWK/JWKS. Here: compact only; JWKs are handled as parsed `KeyMaterial`, JWKS is out of this module. |
 | [lestrrat-go/jwx](https://github.com/lestrrat-go/jwx) | Go | MIT | 2.4k | v4.5.0 (2026-09-08) | Full JOSE suite (JWA/JWE/JWK/JWS/JWT); feature list not read this run *(inferred)*. |
 | [hidekatsu-izuno/josekit-rs](https://github.com/hidekatsu-izuno/josekit-rs) | Rust | Apache-2.0 | 94 | v0.8.2 (2023-02-05; push 2025-05) | JOSE for Rust on OpenSSL bindings (links C) *(inferred)*; stale releases. |
@@ -31,7 +31,7 @@ Surveyed 2026-09-30 per `SURVEY-PLAYBOOK.md`; stars and activity as of that date
 **Where we are ahead:** the only Zig JWE known; RFC 7516 Appendix A worked examples as tests;
 verify-before-decrypt CBC-HMAC with a single error for tag or padding failure; refuses `zip`
 outright (a deliberate anti-zip-bomb stance that go-jose, which implements DEF, does not take)
-and caps PBES2 iterations (`default_max_p2c`). **Where we are behind:** RSA1_5 (refused, see *What is deliberately not done*). ECDH-ES on P-256, P-384, P-521 and X25519 is implemented.
+and caps PBES2 iterations (`default_max_p2c`). **Where we are behind:** RSA1_5 is decrypt-only and opt-in (see *What is deliberately not done*). ECDH-ES on P-256, P-384, P-521 and X25519 is implemented.
 
 Design + threat notes for auditors. Usage: see ./README.md.
 Attribution/provenance: see ./NOTICE (module-local — see its own note on
@@ -268,9 +268,18 @@ Run: `scripts/modtest jwe`. Tests sit beside the code (`src/root.zig`, `enc.zig`
 
 ## What is deliberately not done
 
-- **RSA1_5** (RSAES-PKCS1-v1_5) — not offered, following `rsa`'s "What is deliberately not done". A JWE
-  producer can always choose RSA-OAEP, unlike the SAML IdPs that force `xmlenc` into `rsa-1_5`, and
-  RFC 8725 §3.2 advises against RSA1_5. go-jose offers it; here it would be off by default and with implicit rejection, as in `xmlenc`.
+- **RSA1_5 encryption** (RSAES-PKCS1-v1_5) — never produced. A JWE producer can always choose RSA-OAEP and RFC 8725 §3.2
+  advises against RSA1_5; `encryptCompact` / `encryptJsonRecipients` return `UnsupportedAlg`. **Decryption is offered, off
+  by default** (owner decision 2026-12-16, for old producers such as go-jose with `RSA1_5`): `DecryptOptions.allow_rsa1_5`
+  must be set, else a token naming it is refused with `UnsupportedAlg` before any key work. With it, the unwrap is
+  `rsa.decryptPkcs1v15NoFail` (the one constant-time unpadding, shared with `xmlenc`); a bad padding or a CEK of the wrong
+  length for `enc` yields `ok = false`, and the CEK is replaced by a decoy `SHA-256("zig-libs/jwe decoy CEK v1" || raw RSA
+  block || Encrypted Key)`: deterministic for the same token, different per token and per private key, so the failure
+  is the same `AuthenticationFailed` as for a wrong tag, after the same content work (RFC 7516 §11.5; the decoy path of
+  every other `alg` is `decoyFrom` with a different secret). Tests: RFC 7516 A.2 (decrypt), refused without the opt-in,
+  eight broken-padding / wrong-length / wrong-size Encrypted Keys all `AuthenticationFailed`, the decoy's determinism
+  and keying (`root.zig`), and `tools/interop.zig` (go-jose v4.1.4 encrypts RSA1_5, we decrypt). ctgrind: the jwe `rsa`
+  row does not drive RSA1_5; the same function is measured through `xmlenc`'s `rsa15` row and `rsa`'s own harness.
 - **`zip` (DEFLATE) compression** — refused outright (`UnsupportedZip`), see *Threat model*; go-jose
   implements it, this module takes the anti-zip-bomb stance.
 

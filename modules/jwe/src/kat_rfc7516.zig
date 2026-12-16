@@ -8,6 +8,7 @@
 //!   only the DECRYPT direction, since RSA-OAEP encryption is randomized
 //!   (a fresh OAEP seed each time means re-encrypting never reproduces the
 //!   RFC's exact ciphertext bytes; the RFC says as much in its own §A.1.8).
+//! - **A.2** (RSA1_5 + A128CBC-HS256): decrypt only, behind `allow_rsa1_5`; see the tests at the end.
 //! - **A.3** (A128KW + A128CBC-HS256): everything here is deterministic
 //!   (RFC §A.3.8 notes both AES Key Wrap and the CBC-HMAC construction are
 //!   deterministic given these inputs), so this asserts byte-exact in BOTH
@@ -150,3 +151,159 @@ const FixedStream = struct {
         self.pos += buf.len;
     }
 };
+
+// ── RFC 7516 §A.2 and the RSA1_5 opt-in ─────────────────────────────────────
+
+// RFC 7516 §A.2 — RSAES-PKCS1-v1_5 (`RSA1_5`) + A128CBC-HS256, transcribed from the RFC text by script.
+// Plaintext "Live long and prosper.". Decrypt direction only: this module never encrypts with RSA1_5, and the
+// RFC's own ciphertext is the only fixed vector (v1.5 encryption is randomized).
+const a2_p_b64 = "9gY2w6I6S6L0juEKsbeDAwpd9WMfgqFoeA9vEyEUuk4kLwBKcoe1x4HG68ik" ++
+    "918hdDSE9vDQSccA3xXHOAFOPJ8R9EeIAbTi1VwBYnbTp87X-xcPWlEPkrdo" ++
+    "UKW60tgs1aNd_Nnc9LEVVPMS390zbFxt8TN_biaBgelNgbC95sM";
+const a2_q_b64 = "uKlCKvKv_ZJMVcdIs5vVSU_6cPtYI1ljWytExV_skstvRSNi9r66jdd9-yBh" ++
+    "VfuG4shsp2j7rGnIio901RBeHo6TPKWVVykPu1iYhQXw1jIABfw-MVsN-3bQ" ++
+    "76WLdt2SDxsHs7q7zPyUyHXmps7ycZ5c72wGkUwNOjYelmkiNS0";
+const a2_e_b64 = "AQAB";
+const a2_token = "eyJhbGciOiJSU0ExXzUiLCJlbmMiOiJBMTI4Q0JDLUhTMjU2In0.UGhIOguC" ++
+    "7IuEvf_NPVaXsGMoLOmwvc1GyqlIKOK1nN94nHPoltGRhWhw7Zx0-kFm1NJn" ++
+    "8LE9XShH59_i8J0PH5ZZyNfGy2xGdULU7sHNF6Gp2vPLgNZ__deLKxGHZ7Pc" ++
+    "HALUzoOegEI-8E66jX2E4zyJKx-YxzZIItRzC5hlRirb6Y5Cl_p-ko3Yvkky" ++
+    "sZIFNPccxRU7qve1WYPxqbb2Yw8kZqa2rMWI5ng8OtvzlV7elprCbuPhcCdZ" ++
+    "6XDP0_F8rkXds2vE4X-ncOIM8hAYHHi29NX0mcKiRaD0-D-ljQTP-cFPgwCp" ++
+    "6X-nZZd9OHBv-B3oWh2TbqmScqXMR4gp_A.AxY8DCtDaGlsbGljb3RoZQ.KD" ++
+    "lTtXchhZTGufMYmOYGS4HffxPSUrfmqCHXaI9wOGY.9hH0vgRfYgPnAHOd8s" ++
+    "tkvw";
+
+fn a2Key(sk: *rsa.SecretKey) !void {
+    const dec = std.base64.url_safe_no_pad.Decoder;
+    var p_buf: [150]u8 = undefined;
+    var q_buf: [150]u8 = undefined;
+    var e_buf: [8]u8 = undefined;
+    const p = p_buf[0..try dec.calcSizeForSlice(a2_p_b64)];
+    try dec.decode(p, a2_p_b64);
+    const q = q_buf[0..try dec.calcSizeForSlice(a2_q_b64)];
+    try dec.decode(q, a2_q_b64);
+    const e = e_buf[0..try dec.calcSizeForSlice(a2_e_b64)];
+    try dec.decode(e, a2_e_b64);
+    try rsa.SecretKey.fromPrimes(sk, p, q, e);
+}
+
+test "RFC 7516 A.2: RSA1_5 + A128CBC-HS256 decrypts with the opt-in, byte-exact plaintext" {
+    var sk: rsa.SecretKey = undefined;
+    try a2Key(&sk);
+    defer sk.deinit();
+    const plaintext = try root.decryptCompact(std.testing.allocator, .{ .rsa_private = &sk }, a2_token, .{
+        .allow_rsa1_5 = true,
+        .expect_alg = .RSA1_5,
+        .expect_enc = .@"A128CBC-HS256",
+    });
+    defer std.testing.allocator.free(plaintext);
+    try std.testing.expectEqualStrings("Live long and prosper.", plaintext);
+}
+
+test "RFC 7516 A.2: RSA1_5 is refused without the opt-in, and never offered for encryption" {
+    var sk: rsa.SecretKey = undefined;
+    try a2Key(&sk);
+    defer sk.deinit();
+    try std.testing.expectError(error.UnsupportedAlg, root.decryptCompact(std.testing.allocator, .{ .rsa_private = &sk }, a2_token, .{}));
+    try std.testing.expectError(error.UnsupportedAlg, root.decryptCompact(std.testing.allocator, .{ .rsa_private = &sk }, a2_token, .{ .allow_rsa1_5 = false, .expect_alg = .RSA1_5 }));
+    var prng = std.Random.DefaultPrng.init(1);
+    try std.testing.expectError(error.UnsupportedAlg, root.encryptCompact(
+        std.testing.allocator,
+        .RSA1_5,
+        .A128GCM,
+        .{ .rsa_public = sk.publicKey() },
+        "x",
+        "",
+        .{ .fixed_for_test = prng.random() },
+        .{},
+    ));
+}
+
+/// `b0 || b1 || PS(ps_len nonzero) || 00 || M(msg_len)` of exactly 256 bytes (the A.2 key's modulus size);
+/// `terminate = false` leaves no 0x00 separator at all.
+fn a2Em(b1: u8, ps_len: usize, msg_len: usize, terminate: bool) [256]u8 {
+    var em: [256]u8 = @splat(0xBB);
+    em[0] = 0;
+    em[1] = b1;
+    if (terminate) {
+        std.debug.assert(2 + ps_len + 1 + msg_len == 256);
+        em[2 + ps_len] = 0;
+        for (em[2 + ps_len + 1 ..], 0..) |*b, i| b.* = @intCast(i % 251 + 1);
+    }
+    return em;
+}
+
+test "RSA1_5 implicit rejection: bad padding, wrong-length CEK, wrong key length and a wrong tag all end in AuthenticationFailed" {
+    const gpa = std.testing.allocator;
+    var sk: rsa.SecretKey = undefined;
+    try a2Key(&sk);
+    defer sk.deinit();
+    const pk = sk.publicKey();
+    const b64 = std.base64.url_safe_no_pad;
+
+    var it = std.mem.splitScalar(u8, a2_token, '.');
+    const hdr = it.next().?;
+    _ = it.next().?; // the RFC's Encrypted Key
+    const iv = it.next().?;
+    const ct = it.next().?;
+    const tag = it.next().?;
+
+    const opts: root.DecryptOptions = .{ .allow_rsa1_5 = true };
+
+    // Control: the genuine token decrypts, so every failure below is the unwrap's, not the fixture's.
+    {
+        const pt = try root.decryptCompact(gpa, .{ .rsa_private = &sk }, a2_token, opts);
+        gpa.free(pt);
+    }
+
+    // The RFC's Encrypted Key with the last byte flipped: a random-looking block, padding invalid with
+    // overwhelming probability.
+    var ek_ok: [256]u8 = undefined;
+    {
+        var it2 = std.mem.splitScalar(u8, a2_token, '.');
+        _ = it2.next();
+        try b64.Decoder.decode(&ek_ok, it2.next().?);
+    }
+    var flipped = ek_ok;
+    flipped[255] ^= 1;
+
+    const cases = [_][256]u8{
+        flipped,
+        try rsa.rsaep(256, a2Em(0x01, 221, 32, true), pk), // block type 1
+        try rsa.rsaep(256, a2Em(0x02, 221, 32, false), pk), // no separator
+        try rsa.rsaep(256, a2Em(0x02, 7, 246, true), pk), // PS shorter than 8
+        try rsa.rsaep(256, a2Em(0x02, 221, 32, true), pk), // conforming, right length, wrong CEK for this content
+        try rsa.rsaep(256, a2Em(0x02, 229, 24, true), pk), // conforming, 24-byte CEK for a 32-byte enc
+        try rsa.rsaep(256, a2Em(0x02, 237, 16, true), pk), // conforming, 16-byte CEK
+        try rsa.rsaep(256, a2Em(0x02, 253, 0, true), pk), // conforming, empty message
+    };
+    for (cases, 0..) |ek, i| {
+        var eb: [342]u8 = undefined;
+        const ek_b64 = b64.Encoder.encode(&eb, &ek);
+        const tok = try std.mem.join(gpa, ".", &.{ hdr, ek_b64, iv, ct, tag });
+        defer gpa.free(tok);
+        std.testing.expectError(error.AuthenticationFailed, root.decryptCompact(gpa, .{ .rsa_private = &sk }, tok, opts)) catch |e| {
+            std.debug.print("case {d}\n", .{i});
+            return e;
+        };
+    }
+
+    // An Encrypted Key that is not the modulus length is a public property and collapses the same way.
+    {
+        const tok = try std.mem.join(gpa, ".", &.{ hdr, "AAAA", iv, ct, tag });
+        defer gpa.free(tok);
+        try std.testing.expectError(error.AuthenticationFailed, root.decryptCompact(gpa, .{ .rsa_private = &sk }, tok, opts));
+    }
+
+    // The same token with a wrong tag: the error every case above must be indistinguishable from.
+    {
+        var bad_tag: [16]u8 = undefined;
+        try b64.Decoder.decode(&bad_tag, tag);
+        bad_tag[0] ^= 1;
+        var tb: [24]u8 = undefined;
+        const tok = try std.mem.join(gpa, ".", &.{ hdr, a2_token[hdr.len + 1 ..][0..342], iv, ct, b64.Encoder.encode(&tb, &bad_tag) });
+        defer gpa.free(tok);
+        try std.testing.expectError(error.AuthenticationFailed, root.decryptCompact(gpa, .{ .rsa_private = &sk }, tok, opts));
+    }
+}
