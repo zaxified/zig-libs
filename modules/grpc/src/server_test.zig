@@ -805,6 +805,27 @@ test "server: an unknown service or method is UNIMPLEMENTED, Trailers-Only" {
     );
 }
 
+test "server: with two services of one name the first answers, the later one is never reached" {
+    // `Router.services` names are meant to be unique (grpc-go refuses a second registration; the
+    // router here is a slice the caller writes, so there is no registration to refuse). The rule
+    // is the documented first-wins: a method only the later duplicate has is UNIMPLEMENTED.
+    const gpa = testing.allocator;
+    var peer: TestPeer = .init(gpa);
+    defer peer.deinit();
+    const later: server.Service = .{ .name = "echo.Echo", .methods = &.{M.unary("OnlyLater", unaryImpl)} };
+    var router: server.Router = .{ .gpa = testing.allocator, .services = &.{ echo_service, later } };
+
+    try peer.conn.sendPreface(&peer.wire);
+    const first = try startCall(&peer, "/echo.Echo/Unary", &.{""});
+    const shadowed = try startCall(&peer, "/echo.Echo/OnlyLater", &.{""});
+    try runOffline(&peer, &router);
+
+    try testing.expectEqualStrings("0", peer.resp(first).trailer("grpc-status").?);
+    const r = peer.resp(shadowed);
+    try testing.expect(r.isTrailersOnly());
+    try testing.expectEqualStrings("12", r.header("grpc-status").?); // UNIMPLEMENTED
+}
+
 test "server: a request compressed with an encoding that is not enabled is UNIMPLEMENTED + accept-encoding" {
     const gpa = testing.allocator;
     var peer: TestPeer = .init(gpa);

@@ -255,6 +255,9 @@ pub const Router = struct {
     /// Backs each call's arena and the deframer's reassembly buffer. Must be
     /// thread-safe if more than one connection is served at a time.
     gpa: Allocator,
+    /// Service names are unique. With a duplicate, the first service of the
+    /// name answers every call to it and a later one is never reached (a
+    /// method only the later one has is UNIMPLEMENTED).
     services: []const Service,
     options: Options = .{},
     /// Passed to every handler as `Call.context` — the seam for server
