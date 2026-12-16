@@ -1503,6 +1503,181 @@ test "directed graph: reachability and the common-reach set of the sources" {
     try testing.expectEqual(@as(u32, 0b1110), g.commonReach(2, seg));
 }
 
+test "directed graph: the fabric id set is exact at its edges, and a fabric of max_fabric_nodes is the largest accepted" {
+    try testing.expectEqual(@as(u32, 1), nodeBit(0));
+    try testing.expectEqual(@as(u32, 0x8000_0000), nodeBit(31));
+    try testing.expectEqual(@as(u32, 0x20), nodeBit(5));
+    try testing.expectEqual(@as(u32, 1), fabricMask(1));
+    try testing.expectEqual(@as(u32, 0xff), fabricMask(8));
+    try testing.expectEqual(@as(u32, 0x7fff_ffff), fabricMask(31));
+    try testing.expectEqual(@as(u32, 0xffff_ffff), fabricMask(32));
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, types.max_fabric_nodes, .{});
+    df.deinit(gpa);
+    try testing.expectError(error.InvalidConfig, DfElect.init(gpa, types.max_fabric_nodes + 1, .{}));
+    try testing.expectError(error.InvalidConfig, DfElect.initUnchecked(gpa, types.max_fabric_nodes + 1, .{}, false));
+}
+
+test "directed graph: the common reach leaves out every member of the observer's own segment, not just the observer" {
+    // 0 -> 1, 0 -> 2, 0 -> 3; node 3 (a member) hears 0 only and reaches nobody
+    // else. Observer 2 (a member too) hears 0 and 3. Sources reaching 2: 0, 3
+    // (and itself); the members 2 and 3 are not sources, so only 0 counts and
+    // it reaches all four. Were 3 a source, `common` would shrink to {3}.
+    var g: Graph = .{ .known = 0b1111 };
+    g.in[1] = nodeBit(0);
+    g.in[2] = nodeBit(0) | nodeBit(3);
+    g.in[3] = nodeBit(0);
+    var out: [types.max_fabric_nodes]u32 = @splat(0);
+    out[0] = nodeBit(1) | nodeBit(2) | nodeBit(3);
+    out[3] = nodeBit(2);
+    g.out = out;
+    const seg = EdgeSegment{ .id = 1, .esi = @splat(0), .members = &.{ .{ .node = 2, .addr = 1 }, .{ .node = 3, .addr = 2 } }, .tags = &.{} };
+    try testing.expectEqual(@as(u32, 0b1111), g.commonReach(2, seg));
+    // No source at all (the observer hears nobody): every node is common.
+    var lone: Graph = .{ .known = 0b100 };
+    lone.in[2] = 0;
+    try testing.expectEqual(@as(u32, 0xffff_ffff), lone.commonReach(2, seg));
+}
+
+test "directed graph: graphOf takes the observer's adjacency and the fresh LSPs, drops edges from nodes it has no LSP of, and an LSP is current AT its deadline" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    fx.sim.now = 100;
+    // Node 3 hears core0.
+    df.nbr_until[3 * NODE_N + CORE0] = 1000;
+    // core0: LSP current exactly now; it hears 3 and core1 (core1 has no LSP).
+    df.lsp_until[3 * NODE_N + CORE0] = 100;
+    df.lsp_in[3 * NODE_N + CORE0] = nodeBit(3) | nodeBit(CORE1);
+    // 4: current; it hears core0 and 5 (5 has no LSP).
+    df.lsp_until[3 * NODE_N + 4] = 1000;
+    df.lsp_in[3 * NODE_N + 4] = nodeBit(CORE0) | nodeBit(5);
+    // core2: LSP one tick old: not part of the graph, whatever it says.
+    df.lsp_until[3 * NODE_N + CORE2] = 99;
+    df.lsp_in[3 * NODE_N + CORE2] = 0xff;
+    const g = df.graphOf(100, 3);
+    try testing.expectEqual(nodeBit(3) | nodeBit(CORE0) | nodeBit(4), g.known);
+    try testing.expectEqual(nodeBit(CORE0), g.in[3]);
+    try testing.expectEqual(nodeBit(3), g.in[CORE0]); // core1 has no LSP: no edge core1 -> core0
+    try testing.expectEqual(nodeBit(CORE0), g.in[4]); // nor 5 -> 4
+    try testing.expectEqual(@as(u32, 0), g.in[CORE2]);
+    try testing.expectEqual(nodeBit(3) | nodeBit(4), g.out[CORE0]); // 3 and 4 hear core0
+    try testing.expectEqual(nodeBit(CORE0), g.out[3]); // core0 hears 3
+    try testing.expectEqual(@as(u32, 0), g.out[4]);
+    try testing.expectEqual(@as(u32, 0), g.out[CORE1]);
+    try testing.expectEqual(@as(u32, 0), g.out[5]);
+    // One tick later core0's LSP is gone and so is everything it carried.
+    const late = df.graphOf(101, 3);
+    try testing.expectEqual(nodeBit(3) | nodeBit(4), late.known);
+    try testing.expectEqual(@as(u32, 0), late.in[CORE0]);
+    // The observer still hears core0 (until 1000), but an edge needs both ends known.
+    try testing.expectEqual(@as(u32, 0), late.in[3]);
+    try testing.expectEqual(@as(u32, 0), late.in[4]);
+}
+
+fn tagWithDf(cands: []const Member, want: NodeId) !usize {
+    for (SEG_A.tags, 0..) |t, i| {
+        if (election.designatedForwarder(.modulo, SEG_A.esi, cands, t).? == want) return i;
+    }
+    return error.NoSuchTag;
+}
+
+test "directed graph: a peer that is not in my view yields in viewOf, however well the graph reaches it" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    fx.sim.now = 100;
+    df.last_heard[3] = 1000;
+    // Nobody is seen: the view is the node itself, though no source is known
+    // that would exclude 4 and 5.
+    try testing.expectEqual(@as(u32, 0b001), df.viewOf(&fx.sim, 3, 0));
+    df.last_seen[3 * NODE_N + 4] = 1000;
+    df.last_view[3 * NODE_N + 4] = 0b011;
+    try testing.expectEqual(@as(u32, 0b011), df.viewOf(&fx.sim, 3, 0));
+}
+
+test "directed graph: a member the view counts is never claimed beyond the graph; a Hello is alive AT its deadline" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    fx.sim.now = 100;
+    df.last_heard[3] = 1000;
+    // Counted: 4 advertises itself and 3; 4 is the DF of this tag over {3, 4}.
+    const ti = try tagWithDf(&.{ members_a[0], members_a[1] }, 4);
+    df.last_seen[3 * NODE_N + 4] = 1000;
+    df.last_view[3 * NODE_N + 4] = 0b011;
+    try testing.expectEqual(@as(u32, 0b011), df.viewOf(&fx.sim, 3, 0));
+    try testing.expect(!df.claimedBeyondGraph(&fx.sim, 3, 0, CORE1, ti));
+    // core0 hears 3 and nothing else is known: nothing reaches 4, so 3 does
+    // not count it. 4 sees only itself, so it claims the tag it is the DF of
+    // over {4} (origin core1 is outside the graph: unplaced, hence "reaches").
+    df.nbr_until[3 * NODE_N + CORE0] = 1000;
+    df.lsp_until[3 * NODE_N + CORE0] = 1000;
+    df.lsp_in[3 * NODE_N + CORE0] = nodeBit(3);
+    df.last_view[3 * NODE_N + 4] = 0b010;
+    try testing.expectEqual(@as(u32, 0b001), df.viewOf(&fx.sim, 3, 0));
+    // Its Hello is current exactly now ...
+    df.last_seen[3 * NODE_N + 4] = 100;
+    try testing.expect(df.claimedBeyondGraph(&fx.sim, 3, 0, CORE1, ti));
+    // ... and one tick later it is not.
+    df.last_seen[3 * NODE_N + 4] = 99;
+    try testing.expect(!df.claimedBeyondGraph(&fx.sim, 3, 0, CORE1, ti));
+}
+
+test "directed graph: claims needs the DF function over the member's own view to name it, and every peer of that view to agree" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    fx.sim.now = 100;
+    df.last_heard[3] = 1000;
+    const eff: u32 = 0b001; // node 3 counts nobody else
+    const x = 1; // member 4
+    // 4 sees {4, 5}; the DF over that is 5 for this tag: 4 does not claim it,
+    // even though 5 (which sees only 4) would agree it is 4's.
+    const t5 = try tagWithDf(&.{ members_a[1], members_a[2] }, 5);
+    df.last_seen[3 * NODE_N + 4] = 1000;
+    df.last_view[3 * NODE_N + 4] = 0b110;
+    df.last_seen[3 * NODE_N + 5] = 1000;
+    df.last_view[3 * NODE_N + 5] = 0b010;
+    try testing.expect(!df.claims(100, 3, SEG_A, x, t5, eff));
+    // The DF over {4, 5} is 4 for this tag: 4 claims it when 5's view agrees ...
+    const t4 = try tagWithDf(&.{ members_a[1], members_a[2] }, 4);
+    df.last_view[3 * NODE_N + 5] = 0b110;
+    try testing.expect(df.claims(100, 3, SEG_A, x, t4, eff));
+    // ... not when 5's view is {5} alone ...
+    df.last_view[3 * NODE_N + 5] = 0b100;
+    try testing.expect(!df.claims(100, 3, SEG_A, x, t4, eff));
+    // ... unless 5's Hello is too old to be weighed.
+    df.last_seen[3 * NODE_N + 5] = 99;
+    try testing.expect(df.claims(100, 3, SEG_A, x, t4, eff));
+}
+
+test "directed graph: a Hello of a node outside the segment that changes the view re-runs the roles at once, not on the next tick" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    fx.sim.now = 100;
+    df.last_heard[3] = 1000;
+    df.last_seen[3 * NODE_N + 4] = 1000;
+    df.last_view[3 * NODE_N + 4] = 0b011;
+    // The tag whose DF over {3, 4} is 4 and over {3} alone is 3.
+    const ti = try tagWithDf(&.{ members_a[0], members_a[1] }, 4);
+    try df.refreshRoles(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(?Time, null), df.roles[3 * MAX_TAGS + ti].want_since);
+    // core0 hears 3 and nothing else: from it nothing reaches 4, so 3 drops 4
+    // from its view and is the DF of the tag over {3}: the wait starts now.
+    var buf: [types.Hello.wire_len]u8 = undefined;
+    (types.Hello{ .origin = CORE0, .seq = 1, .segment = types.no_segment, .view = 0, .lifetime = 170, .heard = nodeBit(3) }).encode(&buf);
+    try df.handleHello(&fx.sim, 3, CORE0, &buf);
+    try testing.expectEqual(@as(u32, 0b001), df.viewOf(&fx.sim, 3, 0));
+    try testing.expectEqual(@as(?Time, 100), df.roles[3 * MAX_TAGS + ti].want_since);
+}
+
 /// Print the fault schedule and one `<segment, tag>`'s DF transitions — the
 /// reproducer a failing sweep leaves behind.
 fn dumpReproducer(trace: []const netsim.FaultEvent, transitions: []const checks.DfTransition, segment: SegmentId, tag: Tag) void {
@@ -1848,6 +2023,10 @@ test "reset: every table, log and counter returns to its initial value" {
     @memset(df.bum_seq, 7);
     @memset(df.epoch, 7);
     @memset(df.tag_cursor, 7);
+    @memset(df.nbr_until, @as(?Time, 7));
+    @memset(df.lsp_in, 7);
+    @memset(df.lsp_until, @as(?Time, 7));
+    df.suppressed = 7;
     try df.delivery.recordDelivery(gpa, 1, 1, 10, 100, types.no_ingress);
     try df.delivery.recordDelivery(gpa, 2, 1, 10, 100, types.no_ingress);
     df.delivery.violation = error.DuplicateDelivery;
@@ -1887,6 +2066,10 @@ test "reset: every table, log and counter returns to its initial value" {
     try testing.expectEqual(@as(usize, 0), df.transitions.items.len);
     try testing.expectEqual(@as(usize, 0), df.originated.items.len);
     try testing.expectEqual(@as(u64, 0), df.malformed_dropped);
+    try testing.expectEqual(@as(u64, 0), df.suppressed);
+    for (df.nbr_until) |v| try testing.expectEqual(@as(?Time, null), v);
+    for (df.lsp_in) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (df.lsp_until) |v| try testing.expectEqual(@as(?Time, null), v);
 }
 
 test "restart: a started node clears its own rows only and logs the roles it gives up" {
@@ -1911,6 +2094,9 @@ test "restart: a started node clears its own rows only and logs the roles it giv
         @memset(df.last_pref[n * NODE_N ..][0..NODE_N], 9);
         @memset(df.last_flags[n * NODE_N ..][0..NODE_N], 9);
         @memset(df.last_ac[n * NODE_N ..][0..NODE_N], 9);
+        @memset(df.nbr_until[n * NODE_N ..][0..NODE_N], @as(?Time, 55));
+        @memset(df.lsp_in[n * NODE_N ..][0..NODE_N], 5);
+        @memset(df.lsp_until[n * NODE_N ..][0..NODE_N], @as(?Time, 55));
         df.roles[n * MAX_TAGS + 0] = .{ .is_df = true };
         df.roles[n * MAX_TAGS + 1] = .{ .want_since = 5 };
     }
@@ -1928,6 +2114,9 @@ test "restart: a started node clears its own rows only and logs the roles it giv
         try testing.expectEqual(@as(u16, 0), df.last_pref[4 * NODE_N + m]);
         try testing.expectEqual(@as(u8, 0), df.last_flags[4 * NODE_N + m]);
         try testing.expectEqual(@as(u8, 0), df.last_ac[4 * NODE_N + m]);
+        try testing.expectEqual(@as(?Time, null), df.nbr_until[4 * NODE_N + m]);
+        try testing.expectEqual(@as(u32, 0), df.lsp_in[4 * NODE_N + m]);
+        try testing.expectEqual(@as(?Time, null), df.lsp_until[4 * NODE_N + m]);
     }
     for (0..SEG_A.tags.len) |ti| {
         try testing.expect(!df.roles[4 * MAX_TAGS + ti].is_df);
@@ -1942,6 +2131,9 @@ test "restart: a started node clears its own rows only and logs the roles it giv
     try testing.expectEqual(@as(u8, 3), df.own_ac[3]);
     try testing.expect(df.ready[3]);
     try testing.expectEqual(@as(?Time, 55), df.last_seen[3 * NODE_N + 4]);
+    try testing.expectEqual(@as(?Time, 55), df.nbr_until[3 * NODE_N + 4]);
+    try testing.expectEqual(@as(u32, 5), df.lsp_in[3 * NODE_N + 4]);
+    try testing.expectEqual(@as(?Time, 55), df.lsp_until[3 * NODE_N + 4]);
     try testing.expect(df.roles[3 * MAX_TAGS + 0].is_df);
 }
 
