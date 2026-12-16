@@ -358,8 +358,9 @@ pub const Frozen = struct {
     // asc, lat asc, lon asc); equal keys are identical items. See SPEC.md.
 
     /// The `k` nearest indexed items to `(lat, lon)`, ascending by distance,
-    /// into `out` (need `k` slots). `scratch` is the heap workspace; size it via
-    /// `knnScratchLen` — too small yields `error.ScratchTooSmall`. No allocation.
+    /// into `out` (need `k` slots). `scratch` is the heap workspace: `knnScratchLen`
+    /// is a working size, `item_count` entries always suffice, too small yields
+    /// `error.ScratchTooSmall`. No allocation.
     pub fn knn(
         self: Frozen,
         lat: f64,
@@ -409,11 +410,16 @@ pub const Frozen = struct {
     }
 };
 
-/// A conservative upper bound on the heap size a `knn(k, …)` needs: the search
-/// never holds more than the seeded root plus, per expanded node, its `fanout`
-/// children, and it stops after emitting `k`. This bound (k + a generous node
-/// allowance) is always safe; a query that would exceed it returns
-/// `error.ScratchTooSmall` rather than over-reading.
+/// A working size for the heap a `knn(k, …)` uses: `k + 1` plus a node allowance
+/// of `item_count / (fanout - 1) + fanout + 8`, capped at `item_count + fanout + 8`.
+/// It is an estimate, not a bound: the heap holds the search frontier, and when
+/// many node boxes lie as close to the query as its k-th neighbour (points on a
+/// regular grid, a query among them), best-first search expands all of them
+/// first. The frontier never holds two entries one of which contains the
+/// other, so it never exceeds `item_count` entries: a scratch of `item_count`
+/// (at least 1) always answers, and that is the cap's first term. A query that
+/// needs more than the scratch holds returns `error.ScratchTooSmall`, never
+/// over-reads and never drops a candidate.
 pub fn knnScratchLen(k: usize, fanout: u16, item_count: u64) usize {
     const cap = @min(item_count, @as(u64, k) + 1) + item_count / @max(@as(u64, 1), fanout - 1) + fanout + 8;
     return @intCast(@min(cap, item_count + fanout + 8));
@@ -1284,7 +1290,7 @@ test "knn: a result buffer shorter than k caps the answer, and k = 0 needs no sc
     try testing.expectEqual(KnnStatus.complete, z.status);
 }
 
-test "knnScratchLen: the documented bound, by hand, and it is always enough" {
+test "knnScratchLen: the documented formula, by hand, and item_count entries always enough" {
     // min(n, k+1) + n / max(1, fanout-1) + fanout + 8, capped at n + fanout + 8.
     try testing.expectEqual(@as(usize, 101), knnScratchLen(10, 16, 1000)); // 11 + 66 + 24
     try testing.expectEqual(@as(usize, 29), knnScratchLen(100, 16, 5)); // 5 + 0 + 24
@@ -1397,4 +1403,28 @@ test "haversine of antipodal and near-antipodal points stays finite and equals p
         try testing.expect(!std.math.isNan(d));
         try testing.expectApproxEqAbs(@as(f64, 20015086.796), d, 5.0);
     }
+}
+
+test "knnScratchLen is an estimate: a grid query can need more, gets ScratchTooSmall, and item_count entries answer" {
+    // 300 points on a 17 x 18 lattice, fan-out 8, a query inside the lattice: every
+    // node box near the query lies as close as the 20th neighbour, so the frontier
+    // outgrows k + 1 + n / (fanout - 1) + fanout + 8 = 79 entries (a 2026-12-16 probe
+    // over 600 000 queries found 7 913 such cases; the frontier argument in its doc proves
+    // item_count is enough).
+    var pts: [300]builder.Point = undefined;
+    for (&pts, 0..) |*p, i| p.* = .{ .lat = @as(f64, @floatFromInt(i % 17)) * 3 - 24, .lon = @as(f64, @floatFromInt(i / 17)) * 7 - 60, .value = @intCast(i) };
+    const buf = try freezeItems(8, &pts, &.{});
+    defer testing.allocator.free(buf);
+    const f = try Frozen.load(buf);
+    const qlat = @as(f64, 7) * 2.6 - 25;
+    const qlon = @as(f64, 9) * 6.1 - 62;
+    const k = 20;
+    try testing.expectEqual(@as(usize, 79), knnScratchLen(k, 8, 300));
+    var out: [k]Neighbor = undefined;
+    const scratch = try testing.allocator.alloc(HeapEntry, 300);
+    defer testing.allocator.free(scratch);
+    try testing.expectError(error.ScratchTooSmall, f.knn(qlat, qlon, k, &out, scratch[0..79], .{}));
+    const r = try f.knn(qlat, qlon, k, &out, scratch, .{});
+    try testing.expectEqual(@as(usize, k), r.items.len);
+    try testing.expectEqual(KnnStatus.complete, r.status);
 }

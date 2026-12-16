@@ -113,8 +113,10 @@ bounds-checked either way.
 
 `knn` holds its priority queue in the caller-supplied `scratch`. Too small
 returns `error.ScratchTooSmall` (never a crash) — enlarge and retry.
-`knnScratchLen(k, fanout, item_count)` gives a safe upper bound; a fixed
-few-thousand-entry buffer is ample for typical `k`.
+`knnScratchLen(k, fanout, item_count)` gives a working size (about `k` plus one
+entry per internal node), not a guarantee: a query inside a dense regular grid
+can need more. `item_count` entries always suffice, because the queue never
+holds an entry together with one inside it.
 
 ### Memory
 
