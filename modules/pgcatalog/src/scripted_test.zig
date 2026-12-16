@@ -165,7 +165,7 @@ const describe_script = trust_ok ++
     result(12, &.{
         &.{ "customer_pkey", "p", "id", null, null, null, " ", " ", "f", "f", "t", "PRIMARY KEY (id)" },
         &.{ "customer_name_key", "u", "name", null, null, null, " ", " ", "t", "t", "f", "UNIQUE (name)" },
-        &.{ "fk_one", "f", "id", "public", "region", "rid", "r", "n", "f", "f", "t", "FOREIGN KEY (id) REFERENCES region(rid)" },
+        &.{ "fk_one", "f", "id", "public", "region", "rid", "r", "n", "t", "f", "t", "FOREIGN KEY (id) REFERENCES region(rid)" },
         &.{ "price_ck", "c", "price", null, null, null, " ", " ", "f", "f", "t", "CHECK ((price >= (0)::numeric))" },
         &.{ "excl", "x", "name", null, null, null, " ", " ", "f", "f", "t", "EXCLUDE" },
     });
@@ -286,6 +286,7 @@ test "describe: the relation, then its columns, enum labels and constraints, eac
     try testing.expect(uq.deferrable and uq.initially_deferred and !uq.validated);
     const fk = t.constraints[2];
     try testing.expectEqual(root.ConstraintKind.foreign_key, fk.kind);
+    try testing.expect(fk.deferrable and !fk.initially_deferred and fk.validated);
     try testing.expectEqualStrings("public", fk.references.?.schema);
     try testing.expectEqualStrings("region", fk.references.?.table);
     try testing.expectEqualStrings("rid", fk.references.?.columns[0]);
@@ -394,7 +395,7 @@ test "enumLabels: in the order the server gave; none for a name that is no enum"
 test "textRules: the provider letter (c libc, i icu, b builtin), the locale only for a provider that has one" {
     const script = comptime trust_ok ++
         result(5, &.{
-            &.{ "UTF8", "i", "cs-CZ", "en_US.UTF-8", "en_US.UTF-8" },
+            &.{ "UTF8", "i", "cs-CZ", "en_US.UTF-8", "cs_CZ.UTF-8" },
             &.{ "ignored", "c", null, "x", "y" },
         }) ++
         // libc: a locale in the row (the jsonb field of a newer release) is not reported
@@ -414,7 +415,7 @@ test "textRules: the provider letter (c libc, i icu, b builtin), the locale only
     try testing.expectEqual(root.Provider.icu, icu.provider);
     try testing.expectEqualStrings("cs-CZ", icu.locale.?);
     try testing.expectEqualStrings("en_US.UTF-8", icu.collate);
-    try testing.expectEqualStrings("en_US.UTF-8", icu.ctype);
+    try testing.expectEqualStrings("cs_CZ.UTF-8", icu.ctype);
     const libc = try root.textRules(c, a);
     try testing.expectEqualStrings("LATIN2", libc.encoding);
     try testing.expectEqual(root.Provider.libc, libc.provider);
@@ -441,4 +442,32 @@ test "collationFor: the first row the server ranks first; null for none; the loc
     try testing.expectEqualStrings("pg_catalog.\"cs-CZ-x-icu\"", got.?);
     try testing.expectEqual(@as(usize, 1), p.count("cs-CZ"));
     try testing.expect((try root.collationFor(c, arena.allocator(), "xx-YY")) == null);
+}
+
+test "typmodOf: -1 is 'no modifier' for every type that reads one, and the array types read it like their element" {
+    // atttypmod -1: bit, bit varying, timestamp without a precision, interval
+    for ([_][]const u8{ "bit", "varbit", "timestamp", "timestamptz", "time", "timetz", "interval", "_bpchar", "_numeric", "varchar", "bpchar", "numeric" }) |t| {
+        try testing.expectEqual(root.Typmod{}, root.typmodOf(t, -1));
+    }
+    // char(3)[]: 3 + 4; numeric(7,3)[]: ((7 << 16) | 3) + 4
+    try testing.expectEqual(@as(?u32, 3), root.typmodOf("_bpchar", 7).max_len);
+    const n = root.typmodOf("_numeric", (7 << 16 | 3) + 4);
+    try testing.expectEqual(@as(?u32, 7), n.precision);
+    try testing.expectEqual(@as(?i32, 3), n.scale);
+    // bit(8), bit varying(16)
+    try testing.expectEqual(@as(?u32, 8), root.typmodOf("bit", 8).max_len);
+    try testing.expectEqual(@as(?u32, 16), root.typmodOf("varbit", 16).max_len);
+    // time(6), timetz(2), timestamp(0)
+    try testing.expectEqual(@as(?u32, 6), root.typmodOf("time", 6).precision);
+    try testing.expectEqual(@as(?u32, 2), root.typmodOf("timetz", 2).precision);
+    try testing.expectEqual(@as(?u32, 0), root.typmodOf("timestamp", 0).precision);
+    // numeric(4,0) is ((4 << 16) | 0) + 4: a scale of zero is a scale
+    const z = root.typmodOf("numeric", (4 << 16) + 4);
+    try testing.expectEqual(@as(?u32, 4), z.precision);
+    try testing.expectEqual(@as(?i32, 0), z.scale);
+    // the largest 11-bit scale, 1000 (positive), and the most negative, -1000
+    try testing.expectEqual(@as(?i32, 1000), root.typmodOf("numeric", (1000 << 16 | 1000) + 4).scale);
+    try testing.expectEqual(@as(?i32, -1000), root.typmodOf("numeric", (5 << 16 | (0x800 - 1000)) + 4).scale);
+    // interval(6) with a field range (day to second): the precision sits in the low 16 bits
+    try testing.expectEqual(@as(?u32, 6), root.typmodOf("interval", (0x1000 << 16) | 6).precision);
 }
