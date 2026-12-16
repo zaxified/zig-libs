@@ -1476,3 +1476,513 @@ test "lifetime: a Hello advertising lifetime 0 purges its origin at once; a long
     try p.onMessageFn(p.ctx, &sim, 3, CORE0, &buf);
     try testing.expectEqual(@as(?Time, null), df.last_seen[3 * NODE_N + 4]);
 }
+
+// ── found by the 2026-12-16 whole-module mutation run ──────────────────────
+
+test "reset: every table, log and counter returns to its initial value" {
+    const gpa = testing.allocator;
+    const events = [_]types.AcEvent{.{ .time = 1, .node = 3, .tag_index = 0, .down = true }};
+    var df = try DfElect.init(gpa, NODE_N, .{ .ac_events = &events });
+    defer df.deinit(gpa);
+    @memset(df.hello_last_seq, 7);
+    @memset(df.bum_seen, 7);
+    @memset(df.last_seen, @as(?Time, 7));
+    @memset(df.last_view, 7);
+    @memset(df.last_heard, @as(?Time, 7));
+    @memset(df.last_pref, 7);
+    @memset(df.last_flags, 7);
+    @memset(df.last_ac, 7);
+    @memset(df.own_ac, 7);
+    @memset(df.ready, true);
+    @memset(df.op_pref, 7);
+    @memset(df.op_dp, true);
+    @memset(df.start_at, 7);
+    @memset(df.dfw_due, @as(?Time, 7));
+    @memset(df.ac_applied, true);
+    @memset(df.roles, .{ .is_df = true, .want_since = 7 });
+    @memset(df.hello_seq, 7);
+    @memset(df.bum_seq, 7);
+    @memset(df.epoch, 7);
+    @memset(df.tag_cursor, 7);
+    try df.delivery.recordDelivery(gpa, 1, 1, 10, 100, types.no_ingress);
+    try df.delivery.recordDelivery(gpa, 2, 1, 10, 100, types.no_ingress);
+    df.delivery.violation = error.DuplicateDelivery;
+    try df.transitions.append(gpa, .{ .time = 1, .segment = 1, .tag = 10, .node = 3, .is_df = true });
+    try df.originated.append(gpa, .{ .time = 1, .origin = 3, .frame_id = 1, .tag = 10, .ingress_segment = 1 });
+    df.malformed_dropped = 7;
+
+    const p = df.protocol();
+    p.resetFn(p.ctx);
+
+    for (df.hello_last_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (df.bum_seen) |v| try testing.expectEqual(@as(u64, 0), v);
+    for (df.last_seen) |v| try testing.expectEqual(@as(?Time, null), v);
+    for (df.last_view) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (df.last_heard) |v| try testing.expectEqual(@as(?Time, null), v);
+    for (df.last_pref) |v| try testing.expectEqual(@as(u16, 0), v);
+    for (df.last_flags) |v| try testing.expectEqual(@as(u8, 0), v);
+    for (df.last_ac) |v| try testing.expectEqual(@as(u8, 0), v);
+    for (df.own_ac) |v| try testing.expectEqual(@as(u8, 0), v);
+    for (df.ready) |v| try testing.expect(!v);
+    for (df.op_pref) |v| try testing.expectEqual(@as(u16, 0), v);
+    for (df.op_dp) |v| try testing.expect(!v);
+    for (df.start_at) |v| try testing.expectEqual(@as(Time, 0), v);
+    for (df.dfw_due) |v| try testing.expectEqual(@as(?Time, null), v);
+    for (df.ac_applied) |v| try testing.expect(!v);
+    for (df.roles) |v| {
+        try testing.expect(!v.is_df);
+        try testing.expectEqual(@as(?Time, null), v.want_since);
+    }
+    for (df.hello_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (df.bum_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (df.epoch) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (df.tag_cursor) |v| try testing.expectEqual(@as(u32, 0), v);
+    try testing.expectEqual(@as(u32, 0), df.delivery.delivered.count());
+    try testing.expectEqual(@as(usize, 0), df.delivery.duplicates.items.len);
+    try df.delivery.check();
+    try testing.expectEqual(@as(usize, 0), df.transitions.items.len);
+    try testing.expectEqual(@as(usize, 0), df.originated.items.len);
+    try testing.expectEqual(@as(u64, 0), df.malformed_dropped);
+}
+
+test "restart: a started node clears its own rows only and logs the roles it gives up" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var log: netsim.Log = .{};
+    defer log.deinit(gpa);
+    var sim = netsim.Sim.init(gpa, 0, df.protocol(), &log, UNTIL, 10_000);
+    defer sim.deinit();
+    try scenario(&sim);
+    const p = df.protocol();
+
+    for ([_]NodeId{ 3, 4 }) |n| {
+        df.last_heard[n] = 999;
+        df.own_ac[n] = 3;
+        df.ready[n] = true;
+        df.start_at[n] = 99;
+        df.dfw_due[n] = 123;
+        @memset(df.last_seen[n * NODE_N ..][0..NODE_N], @as(?Time, 55));
+        @memset(df.last_view[n * NODE_N ..][0..NODE_N], 5);
+        @memset(df.last_pref[n * NODE_N ..][0..NODE_N], 9);
+        @memset(df.last_flags[n * NODE_N ..][0..NODE_N], 9);
+        @memset(df.last_ac[n * NODE_N ..][0..NODE_N], 9);
+        df.roles[n * MAX_TAGS + 0] = .{ .is_df = true };
+        df.roles[n * MAX_TAGS + 1] = .{ .want_since = 5 };
+    }
+    try p.onStartFn.?(p.ctx, &sim, 4);
+
+    try testing.expectEqual(@as(u32, 1), df.epoch[4]);
+    try testing.expectEqual(@as(?Time, null), df.last_heard[4]);
+    try testing.expectEqual(@as(u8, 0), df.own_ac[4]);
+    try testing.expect(!df.ready[4]);
+    try testing.expectEqual(@as(Time, 0), df.start_at[4]); // the node's own clock now, 0 in a fresh sim
+    try testing.expectEqual(@as(?Time, null), df.dfw_due[4]);
+    for (0..NODE_N) |m| {
+        try testing.expectEqual(@as(?Time, null), df.last_seen[4 * NODE_N + m]);
+        try testing.expectEqual(@as(u32, 0), df.last_view[4 * NODE_N + m]);
+        try testing.expectEqual(@as(u16, 0), df.last_pref[4 * NODE_N + m]);
+        try testing.expectEqual(@as(u8, 0), df.last_flags[4 * NODE_N + m]);
+        try testing.expectEqual(@as(u8, 0), df.last_ac[4 * NODE_N + m]);
+    }
+    for (0..SEG_A.tags.len) |ti| {
+        try testing.expect(!df.roles[4 * MAX_TAGS + ti].is_df);
+        try testing.expectEqual(@as(?Time, null), df.roles[4 * MAX_TAGS + ti].want_since);
+    }
+    // The role it held is logged as given up, once; nothing else.
+    try testing.expectEqual(@as(usize, 1), df.transitions.items.len);
+    const t = df.transitions.items[0];
+    try testing.expectEqual(DfTransitionLite{ .segment = SEG_A.id, .tag = SEG_A.tags[0], .node = 4, .is_df = false }, DfTransitionLite{ .segment = t.segment, .tag = t.tag, .node = t.node, .is_df = t.is_df });
+    // Node 3 was not touched.
+    try testing.expectEqual(@as(?Time, 999), df.last_heard[3]);
+    try testing.expectEqual(@as(u8, 3), df.own_ac[3]);
+    try testing.expect(df.ready[3]);
+    try testing.expectEqual(@as(?Time, 55), df.last_seen[3 * NODE_N + 4]);
+    try testing.expect(df.roles[3 * MAX_TAGS + 0].is_df);
+}
+
+const DfTransitionLite = struct { segment: SegmentId, tag: Tag, node: NodeId, is_df: bool };
+
+test "BUM origination: the network origin and the first member of each segment, cycling their tags in order" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    const case = netsim.Case{ .seed = 7, .scenario = scenario, .protocol = df.protocol(), .until = UNTIL };
+    _ = try netsim.replay(gpa, case, &.{}, null);
+    var next: [NODE_N]usize = @splat(0);
+    for (df.originated.items) |o| {
+        const k = next[o.origin];
+        switch (o.origin) {
+            CORE0 => {
+                try testing.expectEqual(all_tags[k % all_tags.len], o.tag);
+                try testing.expectEqual(types.no_ingress, o.ingress_segment);
+            },
+            3 => {
+                try testing.expectEqual(SEG_A.tags[k % SEG_A.tags.len], o.tag);
+                try testing.expectEqual(SEG_A.id, o.ingress_segment);
+            },
+            6 => {
+                try testing.expectEqual(SEG_B.tags[k % SEG_B.tags.len], o.tag);
+                try testing.expectEqual(SEG_B.id, o.ingress_segment);
+            },
+            else => return error.UnexpectedOrigin,
+        }
+        next[o.origin] += 1;
+    }
+    // bum_period 40 over UNTIL 1500: every originator cycled through its tags more than once.
+    try testing.expect(next[CORE0] > all_tags.len);
+    try testing.expect(next[3] > SEG_A.tags.len);
+    try testing.expect(next[6] > SEG_B.tags.len);
+}
+
+test "the DF-wait timer clears its pending mark; the protocol's check reports a recorded violation" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var log: netsim.Log = .{};
+    defer log.deinit(gpa);
+    var sim = netsim.Sim.init(gpa, 0, df.protocol(), &log, UNTIL, 10_000);
+    defer sim.deinit();
+    try scenario(&sim);
+    const p = df.protocol();
+    df.dfw_due[3] = 123;
+    try p.onTimerFn.?(p.ctx, &sim, 3, timerId(DFW_TIMER, df.epoch[3]));
+    try testing.expectEqual(@as(?Time, null), df.dfw_due[3]);
+
+    try p.checkFn.?(p.ctx, &sim);
+    df.delivery.violation = error.SplitHorizonViolation;
+    try testing.expectError(error.SplitHorizonViolation, p.checkFn.?(p.ctx, &sim));
+}
+
+test "a Hello advertising a huge lifetime budget does not overflow the wire field" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, .{ .stale_after = 1 << 40 });
+    defer df.deinit(gpa);
+    var log: netsim.Log = .{};
+    defer log.deinit(gpa);
+    var sim = netsim.Sim.init(gpa, 0, df.protocol(), &log, UNTIL, 10_000);
+    defer sim.deinit();
+    try scenario(&sim);
+    const p = df.protocol();
+    // The HELLO timer of node 3 originates a Hello whose lifetime is `stale_after` capped at the u32 wire field.
+    try p.onTimerFn.?(p.ctx, &sim, 3, timerId(HELLO_TIMER, df.epoch[3]));
+    try testing.expectEqual(@as(u32, 1), df.hello_seq[3]);
+}
+
+test "Hello edges: origin == node_count is malformed, a member's own Hello and a non-member's claim are not peers, last_heard keeps the longest" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var edge: [types.Hello.wire_len]u8 = undefined;
+    (types.Hello{ .origin = NODE_N, .seq = 1, .segment = SEG_A.id, .view = 0b111 }).encode(&edge);
+    var bum_edge: [types.BumFrame.wire_len]u8 = undefined;
+    (types.BumFrame{ .origin = NODE_N, .seq = 1, .ingress_segment = types.no_ingress, .tag = 10 }).encode(&bum_edge);
+    try feedFrames(&df, &.{ &edge, &bum_edge });
+    try testing.expectEqual(@as(u64, 2), df.malformed_dropped);
+    for (df.hello_last_seq) |s| try testing.expectEqual(@as(u32, 0), s);
+    for (df.bum_seen) |s| try testing.expectEqual(@as(u64, 0), s);
+
+    // Its own Hello coming back, and a segment B member claiming segment A.
+    var own: [types.Hello.wire_len]u8 = undefined;
+    (types.Hello{ .origin = 3, .seq = 1, .segment = SEG_A.id, .view = 0b111 }).encode(&own);
+    var claim: [types.Hello.wire_len]u8 = undefined;
+    (types.Hello{ .origin = 6, .seq = 1, .segment = SEG_A.id, .view = 0b111 }).encode(&claim);
+    try feedFrames(&df, &.{&own});
+    // Hearing itself is neither a peer nor proof that the fabric is alive.
+    try testing.expectEqual(@as(?Time, null), df.last_seen[3 * NODE_N + 3]);
+    try testing.expectEqual(@as(?Time, null), df.last_heard[3]);
+    try feedFrames(&df, &.{&claim});
+    // Segment B's node 6 is not a member of segment A, whatever the Hello says: no peer record...
+    try testing.expectEqual(@as(?Time, null), df.last_seen[3 * NODE_N + 6]);
+    // ...but it is another fabric node speaking, so the fabric counts as heard.
+    try testing.expect(df.last_heard[3] != null);
+}
+
+test "last_heard is the latest arrival plus lifetime: a later Hello with a shorter lifetime does not shorten it" {
+    const gpa = testing.allocator;
+    var df = try DfElect.init(gpa, NODE_N, DEFAULT_CFG);
+    defer df.deinit(gpa);
+    var long: [types.Hello.wire_len]u8 = undefined;
+    (types.Hello{ .origin = 4, .seq = 1, .segment = SEG_A.id, .view = 0b111, .lifetime = 1000 }).encode(&long);
+    var short: [types.Hello.wire_len]u8 = undefined;
+    (types.Hello{ .origin = 5, .seq = 1, .segment = SEG_A.id, .view = 0b111, .lifetime = 10 }).encode(&short);
+    try feedFrames(&df, &.{ &long, &short });
+    try testing.expectEqual(@as(?Time, 1000), df.last_heard[3]);
+}
+
+/// Node 3's table as if it had heard the whole fabric and both peers (4, 5) of segment A, each
+/// advertising the full view, until `until`.
+fn hearEveryone(df: *DfElect, until: Time) void {
+    df.last_heard[3] = until;
+    for ([_]NodeId{ 4, 5 }) |m| {
+        df.last_seen[3 * NODE_N + m] = until;
+        df.last_view[3 * NODE_N + m] = 0b111;
+    }
+}
+
+const Fixture = struct {
+    df: DfElect,
+    log: netsim.Log = .{},
+    sim: Sim = undefined,
+
+    fn start(self: *Fixture, cfg: ElectConfig) !void {
+        self.df = try DfElect.init(testing.allocator, NODE_N, cfg);
+        self.log = .{};
+        self.sim = netsim.Sim.init(testing.allocator, 0, self.df.protocol(), &self.log, UNTIL, 10_000);
+        try scenario(&self.sim);
+    }
+
+    fn stop(self: *Fixture) void {
+        self.sim.deinit();
+        self.log.deinit(testing.allocator);
+        self.df.deinit(testing.allocator);
+    }
+};
+
+test "liveness is closed at its deadline: a peer or the fabric is alive AT `until`, gone after" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    df.last_seen[3 * NODE_N + 4] = 100;
+    df.last_view[3 * NODE_N + 4] = 0b010;
+    try testing.expect(df.sees(100, 3, 4, 0b010));
+    try testing.expect(!df.sees(101, 3, 4, 0b010));
+    try testing.expect(!df.sees(100, 3, 4, 0b100)); // its advertised view does not contain the asker
+    try testing.expect(!df.sees(0, 3, 5, 0b100)); // never heard
+    try testing.expect(df.isolated(0, 3)); // nothing heard yet
+    df.last_heard[3] = 100;
+    try testing.expect(!df.isolated(100, 3));
+    try testing.expect(df.isolated(101, 3));
+}
+
+test "a node is ready after exactly df_wait, advertising its configured values until then" {
+    var fx: Fixture = undefined;
+    try fx.start(.{ .prefs = &.{.{ .node = 3, .pref = 100, .dp = true }} });
+    defer fx.stop();
+    const df = &fx.df;
+    df.op_pref[3] = 5;
+    df.op_dp[3] = true;
+    fx.sim.now = 149;
+    df.tickState(&fx.sim, 3, 0);
+    try testing.expect(!df.ready[3]);
+    try testing.expectEqual(election.Advert{ .pref = 100, .dp = true }, df.advertOf(3));
+    fx.sim.now = 150;
+    df.tickState(&fx.sim, 3, 0);
+    try testing.expect(df.ready[3]);
+    // Admin 100 with no peer heard: unchanged.
+    try testing.expectEqual(@as(u16, 100), df.op_pref[3]);
+    try testing.expect(df.op_dp[3]);
+    df.op_pref[3] = 5;
+    try testing.expectEqual(election.Advert{ .pref = 5, .dp = true }, df.advertOf(3));
+    try testing.expectEqual(election.Advert{ .pref = 0, .dp = false }, df.advertOf(CORE0));
+}
+
+test "ready: the operational preference looks at the peers it sees and that are themselves ready, not at the others" {
+    var fx: Fixture = undefined;
+    try fx.start(.{ .prefs = &.{.{ .node = 3, .pref = 100, .dp = true }} });
+    defer fx.stop();
+    const df = &fx.df;
+    df.last_seen[3 * NODE_N + 4] = 10_000;
+    df.last_view[3 * NODE_N + 4] = 0b111;
+    df.last_pref[3 * NODE_N + 4] = 300;
+    // Node 5 advertised 50 once but is no longer seen: it does not count (else admin 100 would sit
+    // between worst 50 and best 300 and stay 100).
+    df.last_pref[3 * NODE_N + 5] = 50;
+    fx.sim.now = 150;
+    df.tickState(&fx.sim, 3, 0);
+    // Admin 100 <= the only peer's 300 (RFC 9785 section 4.3: at most the worst): advertise 300, DP off.
+    try testing.expectEqual(@as(u16, 300), df.op_pref[3]);
+    try testing.expect(!df.op_dp[3]);
+
+    // Now node 5 is seen but flagged not-ready: it does not count either.
+    df.ready[3] = false;
+    df.last_seen[3 * NODE_N + 5] = 10_000;
+    df.last_view[3 * NODE_N + 5] = 0b111;
+    df.last_flags[3 * NODE_N + 5] = flag_unready;
+    df.tickState(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(u16, 300), df.op_pref[3]);
+    // Ready and seen, 50 is the worst and 300 the best: admin 100 lies between, unchanged and still DP.
+    df.ready[3] = false;
+    df.last_flags[3 * NODE_N + 5] = 0;
+    df.tickState(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(u16, 100), df.op_pref[3]);
+    try testing.expect(df.op_dp[3]);
+}
+
+test "scripted AC events apply once, at their time, to their own node" {
+    var fx: Fixture = undefined;
+    try fx.start(.{ .ac_events = &.{
+        .{ .time = 100, .node = 3, .tag_index = 1, .down = true },
+        .{ .time = 100, .node = 4, .tag_index = 0, .down = true },
+    } });
+    defer fx.stop();
+    const df = &fx.df;
+    fx.sim.now = 99;
+    df.tickState(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(u8, 0), df.own_ac[3]);
+    fx.sim.now = 100;
+    df.tickState(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(u8, 0b10), df.own_ac[3]);
+    try testing.expectEqual(@as(u8, 0), df.own_ac[4]); // not its event
+    try testing.expect(df.ac_applied[0] and !df.ac_applied[1]);
+    // Applied once: a later tick does not redo it.
+    df.own_ac[3] = 0;
+    fx.sim.now = 120;
+    df.tickState(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(u8, 0), df.own_ac[3]);
+}
+
+test "the candidate list leaves out a member whose AC is down for the tag, a not-ready peer, and a not-yet-ready DP self" {
+    var fx: Fixture = undefined;
+    try fx.start(.{ .prefs = &.{.{ .node = 3, .pref = 100, .dp = true }} });
+    defer fx.stop();
+    const df = &fx.df;
+    const seg = SEG_A;
+    var buf: [types.max_members]Member = undefined;
+    df.ready[3] = true;
+    df.last_pref[3 * NODE_N + 4] = 77;
+    df.last_flags[3 * NODE_N + 4] = types.Hello.flag_dp;
+    var c = df.candidatesFor(3, seg, 0b111, 0, &buf);
+    try testing.expectEqual(@as(usize, 3), c.len);
+    try testing.expectEqual(@as(NodeId, 4), c[1].node);
+    try testing.expectEqual(@as(u16, 77), c[1].pref);
+    try testing.expect(c[1].dp);
+    try testing.expect(!c[2].dp);
+    // A peer that has not frozen its preference is left out.
+    df.last_flags[3 * NODE_N + 4] = flag_unready;
+    c = df.candidatesFor(3, seg, 0b111, 0, &buf);
+    try testing.expectEqual(@as(usize, 2), c.len);
+    try testing.expectEqual(@as(NodeId, 5), c[1].node);
+    // A peer whose AC for tag index 0 is down: out for that tag only.
+    df.last_flags[3 * NODE_N + 4] = 0;
+    df.last_ac[3 * NODE_N + 5] = 0b1;
+    c = df.candidatesFor(3, seg, 0b111, 0, &buf);
+    try testing.expectEqual(@as(usize, 2), c.len);
+    c = df.candidatesFor(3, seg, 0b111, 1, &buf);
+    try testing.expectEqual(@as(usize, 3), c.len);
+    // Own AC down: self out.
+    df.own_ac[3] = 0b1;
+    c = df.candidatesFor(3, seg, 0b111, 0, &buf);
+    try testing.expectEqual(@as(usize, 1), c.len);
+    // A DP member that is not ready is out of its own list; a non-DP one is in.
+    df.own_ac[3] = 0;
+    df.ready[3] = false;
+    c = df.candidatesFor(3, seg, 0b111, 1, &buf);
+    try testing.expectEqual(@as(usize, 2), c.len);
+    try testing.expectEqual(@as(NodeId, 4), c[0].node);
+    df.ready[4] = false; // node 4 is not node 3's concern; node 4 is a non-DP member
+    c = df.candidatesFor(4, seg, 0b111, 1, &buf);
+    try testing.expectEqual(@as(usize, 3), c.len);
+    try testing.expectEqual(@as(NodeId, 4), c[1].node);
+}
+
+test "roles: an unnamed node gains nothing; a named one takes the role after exactly df_wait and logs it once" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    // Isolated (heard nothing): the view is empty, nobody is named, nothing is pending.
+    try df.refreshRoles(&fx.sim, 3, 0);
+    for (0..SEG_A.tags.len) |ti| {
+        try testing.expect(!df.roles[3 * MAX_TAGS + ti].is_df);
+        try testing.expectEqual(@as(?Time, null), df.roles[3 * MAX_TAGS + ti].want_since);
+    }
+    try testing.expectEqual(@as(?Time, null), df.dfw_due[3]);
+
+    // Everyone heard: modulo over the three members (addresses ascending 3, 4, 5) names node 3 for the
+    // tags with tag mod 3 == 0, i.e. 12 and 15 (RFC 7432 section 8.5).
+    hearEveryone(df, 100_000);
+    try df.refreshRoles(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(usize, 0), df.transitions.items.len);
+    try testing.expectEqual(@as(?Time, 0), df.roles[3 * MAX_TAGS + 2].want_since);
+    try testing.expectEqual(@as(?Time, 0), df.roles[3 * MAX_TAGS + 5].want_since);
+    try testing.expectEqual(@as(?Time, null), df.roles[3 * MAX_TAGS + 0].want_since);
+    // The DF-wait timer is armed for the moment the wait ends: 0 + df_wait.
+    try testing.expectEqual(@as(?Time, 150), df.dfw_due[3]);
+
+    fx.sim.now = 149;
+    try df.refreshRoles(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(usize, 0), df.transitions.items.len);
+    fx.sim.now = 150;
+    try df.refreshRoles(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(usize, 2), df.transitions.items.len);
+    try testing.expectEqual(DfTransitionLite{ .segment = 1, .tag = 12, .node = 3, .is_df = true }, litOf(df.transitions.items[0]));
+    try testing.expectEqual(DfTransitionLite{ .segment = 1, .tag = 15, .node = 3, .is_df = true }, litOf(df.transitions.items[1]));
+    try testing.expectEqual(@as(Time, 150), df.transitions.items[0].time);
+    // Nothing changed: no further entries.
+    try df.refreshRoles(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(usize, 2), df.transitions.items.len);
+}
+
+fn litOf(t: checks.DfTransition) DfTransitionLite {
+    return .{ .segment = t.segment, .tag = t.tag, .node = t.node, .is_df = t.is_df };
+}
+
+test "the DF-wait timer is armed for the earliest pending end, and only moved earlier" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    hearEveryone(df, 100_000);
+    // Tag 12 pending since 0, tag 15 since 40 (index 2 and 5): at 60 both still wait; earliest end 150.
+    df.roles[3 * MAX_TAGS + 2] = .{ .want_since = 0 };
+    df.roles[3 * MAX_TAGS + 5] = .{ .want_since = 40 };
+    fx.sim.now = 60;
+    try df.refreshRoles(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(?Time, 150), df.dfw_due[3]);
+    // Armed earlier already: kept.
+    df.dfw_due[3] = 100;
+    try df.refreshRoles(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(?Time, 100), df.dfw_due[3]);
+    // Armed later: moved earlier.
+    df.dfw_due[3] = 400;
+    try df.refreshRoles(&fx.sim, 3, 0);
+    try testing.expectEqual(@as(?Time, 150), df.dfw_due[3]);
+}
+
+test "a BUM frame refreshes the roles first and is delivered only by a DF, never back onto its ingress segment" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    hearEveryone(df, 100_000);
+    df.roles[3 * MAX_TAGS + 2] = .{ .want_since = 0 };
+    fx.sim.now = 150;
+    const p = df.protocol();
+    var from_ingress: [types.BumFrame.wire_len]u8 = undefined;
+    (types.BumFrame{ .origin = 4, .seq = 1, .ingress_segment = SEG_A.id, .tag = 12 }).encode(&from_ingress);
+    try p.onMessageFn(p.ctx, &fx.sim, 3, CORE0, &from_ingress);
+    // Node 3 became DF for tag 12 by that very frame, but the frame came from its own segment.
+    try testing.expect(df.roles[3 * MAX_TAGS + 2].is_df);
+    try testing.expectEqual(@as(u32, 0), df.delivery.delivered.count());
+    var from_net: [types.BumFrame.wire_len]u8 = undefined;
+    (types.BumFrame{ .origin = 0, .seq = 2, .ingress_segment = types.no_ingress, .tag = 12 }).encode(&from_net);
+    try p.onMessageFn(p.ctx, &fx.sim, 3, CORE0, &from_net);
+    try testing.expectEqual(@as(u32, 1), df.delivery.delivered.count());
+    // A tag the segment does not carry changes nothing, and a frame seen twice is dropped.
+    var other: [types.BumFrame.wire_len]u8 = undefined;
+    (types.BumFrame{ .origin = 0, .seq = 3, .ingress_segment = types.no_ingress, .tag = 99 }).encode(&other);
+    try p.onMessageFn(p.ctx, &fx.sim, 3, CORE0, &other);
+    try p.onMessageFn(p.ctx, &fx.sim, 3, CORE0, &from_net);
+    try testing.expectEqual(@as(u32, 1), df.delivery.delivered.count());
+    try df.delivery.check();
+}
+
+test "the DF-wait timer itself re-runs the election: the role is taken when the wait ends, without another frame" {
+    var fx: Fixture = undefined;
+    try fx.start(.{});
+    defer fx.stop();
+    const df = &fx.df;
+    hearEveryone(df, 100_000);
+    df.roles[3 * MAX_TAGS + 2] = .{ .want_since = 0 };
+    df.dfw_due[3] = 150;
+    fx.sim.now = 150;
+    const p = df.protocol();
+    try p.onTimerFn.?(p.ctx, &fx.sim, 3, timerId(DFW_TIMER, df.epoch[3]));
+    try testing.expect(df.roles[3 * MAX_TAGS + 2].is_df);
+    // Tag 15 (also node 3's, by tag mod 3) starts its own wait now and is armed for 150 + df_wait.
+    try testing.expectEqual(@as(?Time, null), df.roles[3 * MAX_TAGS + 2].want_since);
+    try testing.expectEqual(@as(?Time, 150), df.roles[3 * MAX_TAGS + 5].want_since);
+    try testing.expectEqual(@as(?Time, 300), df.dfw_due[3]);
+}

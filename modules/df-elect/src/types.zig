@@ -566,3 +566,20 @@ test "decode refuses the sibling message: identical layouts must not cross-decod
     try testing.expectEqual(@as(u32, 3), (try Hello.decode(&hello_buf)).segment);
     try testing.expectEqual(no_ingress, (try BumFrame.decode(&bum_buf)).ingress_segment);
 }
+
+// ── found by the 2026-12-16 whole-module mutation run ──────────────────────
+
+test "EdgeSegment.validate: max_members members are valid, one more is TooManyMembers" {
+    var ms: [max_members + 1]Member = undefined;
+    for (&ms, 0..) |*m, i| m.* = .{ .node = @intCast(i), .addr = @intCast(i + 1) };
+    try (EdgeSegment{ .id = 1, .esi = @splat(0), .members = ms[0..max_members], .tags = &.{} }).validate();
+    try testing.expectError(error.TooManyMembers, (EdgeSegment{ .id = 1, .esi = @splat(0), .members = &ms, .tags = &.{} }).validate());
+}
+
+test "algorithmFor: a tag range is closed at both ends" {
+    const cfg = ElectConfig{ .algorithm = .modulo, .tag_policy = &.{.{ .first = 10, .last = 12, .algorithm = .hrw }} };
+    try testing.expectEqual(Algorithm.modulo, algorithmFor(cfg, 9));
+    try testing.expectEqual(Algorithm.hrw, algorithmFor(cfg, 10));
+    try testing.expectEqual(Algorithm.hrw, algorithmFor(cfg, 12));
+    try testing.expectEqual(Algorithm.modulo, algorithmFor(cfg, 13));
+}
