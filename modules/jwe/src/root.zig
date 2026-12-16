@@ -2836,3 +2836,52 @@ test "RSA1_5 implicit rejection: the decoy CEK is deterministic, input-bound and
     // Without the opt-in the arm refuses before touching the key.
     try std.testing.expectError(error.UnsupportedAlg, unwrapCek(parsed, .{ .rsa_private = &kp1.secret_key }, &ek_a, &c1, 16, .{}));
 }
+
+test "decoyFrom: SHA-256 over the domain tag, the secret and the Encrypted Key, truncated, zero-extended past 32 octets" {
+    // The derivation is stated in decoyFrom's doc comment; the expected bytes are computed here with std's SHA-256,
+    // piece by piece, not by calling the module.
+    const Sha256 = std.crypto.hash.sha2.Sha256;
+    var want: [32]u8 = undefined;
+    {
+        var h = Sha256.init(.{});
+        h.update("zig-libs/jwe decoy CEK v1");
+        h.update("secret-bytes");
+        h.update("encrypted-key");
+        h.final(&want);
+    }
+    var out16: [16]u8 = @splat(0xAA);
+    decoyFrom("secret-bytes", "encrypted-key", &out16);
+    try std.testing.expectEqualSlices(u8, want[0..16], &out16);
+
+    var out32: [32]u8 = @splat(0xAA);
+    decoyFrom("secret-bytes", "encrypted-key", &out32);
+    try std.testing.expectEqualSlices(u8, &want, &out32);
+
+    // A 48-octet CEK (A192CBC-HS384) wants more than one digest: the tail is zero, not stale.
+    var out48: [48]u8 = @splat(0xAA);
+    decoyFrom("secret-bytes", "encrypted-key", &out48);
+    try std.testing.expectEqualSlices(u8, &want, out48[0..32]);
+    try std.testing.expect(std.mem.allEqual(u8, out48[32..], 0));
+}
+
+test "RSA-OAEP: a wrong key type is KeyMaterialMismatch, an Encrypted Key that is not modulus-sized collapses to AuthenticationFailed" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const hdr = "{\"alg\":\"RSA-OAEP\",\"enc\":\"A128GCM\"}";
+    const parsed = try header.parse(arena.allocator(), hdr);
+    const sym: [16]u8 = @splat(0x11);
+    var cek: [16]u8 = undefined;
+    try std.testing.expectError(error.KeyMaterialMismatch, unwrapCek(parsed, .{ .symmetric = &sym }, "x", &cek, 16, .{}));
+
+    var prng = std.Random.DefaultPrng.init(0x6f61_6570_6c65_6e01);
+    var kp: rsa.KeyPair = undefined;
+    try rsa.generate(&kp, prng.random(), 1024, 65537);
+    defer kp.secret_key.deinit();
+    // Not 128 octets: a public property of the token, rejected by the unwrap itself ...
+    try std.testing.expectError(error.UnwrapFailed, unwrapCek(parsed, .{ .rsa_private = &kp.secret_key }, "AAAA", &cek, 16, .{}));
+    // ... and indistinguishable from a wrong tag at the API (RFC 7516 §11.5).
+    const tok = try tokenWithCek(gpa, hdr, "AAAA", @as([16]u8, @splat(0x33)), "p");
+    defer gpa.free(tok);
+    try std.testing.expectError(error.AuthenticationFailed, decryptCompact(gpa, .{ .rsa_private = &kp.secret_key }, tok, .{}));
+}

@@ -1780,6 +1780,40 @@ test "the unwrappers refuse a key length of 0 or above the CEK buffer" {
     }
 }
 
+test "the unwrappers accept a key length equal to the CEK buffer (64), and an OAEP digest too large for the modulus is a public DecryptionError" {
+    var kp = try v15TestKey(1024);
+    defer kp.secret_key.deinit();
+    var out: [64]u8 = undefined;
+    var doc = try oaepEncKeyEl();
+    defer doc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x64_0b_64_0b);
+
+    // RSAES-OAEP (RFC 8017 §7.1.1): k = 128, SHA-1: a message of up to k - 2*20 - 2 = 86 octets fits; 64 do.
+    var msg: [64]u8 = undefined;
+    for (&msg, 0..) |*b, i| b.* = @intCast(i + 1);
+    var ct_buf: [rsa.max_modulus_len]u8 = undefined;
+    const ct = try rsa.encryptOaepH(kp.public_key, std.crypto.hash.Sha1, std.crypto.hash.Sha1, prng.random(), &msg, "", &ct_buf);
+    const un = try rsaOaepUnwrap(&kp.secret_key, .{ .digest = .sha1, .mgf = .sha1 }, doc.root, ct, &out, 64);
+    try testing.expect(un.ok);
+    try testing.expectEqualSlices(u8, &msg, un.cek);
+
+    // RSAES-PKCS1-v1_5 (RFC 8017 §7.2.1): EM = 00 || 02 || PS || 00 || M with |PS| = 128 - 3 - 64 = 61 >= 8.
+    var em: [128]u8 = @splat(0x55);
+    em[0] = 0;
+    em[1] = 2;
+    em[63] = 0;
+    @memcpy(em[64..], &msg);
+    const ct15 = try rsa.rsaep(128, em, kp.public_key);
+    const un15 = try rsaPkcs1v15Unwrap(&kp.secret_key, &ct15, &out, 64);
+    try testing.expect(un15.ok);
+    try testing.expectEqualSlices(u8, &msg, un15.cek);
+
+    // SHA-384 on a 1024-bit modulus leaves k - 2*48 - 2 = 30 octets for the message: a 32-octet key cannot be carried.
+    // That is a property of the public algorithm URI and key size, reported as the one generic error (never another).
+    const blob: [128]u8 = @splat(0x33);
+    try testing.expectError(error.DecryptionError, rsaOaepUnwrap(&kp.secret_key, .{ .digest = .sha384, .mgf = .sha384 }, doc.root, &blob, &out, 32));
+}
+
 test "aesKwUnwrap: short blobs are refused, a 64-octet key is not an error, a wrong-length key is not ok" {
     var out: [64]u8 = undefined;
     const kek = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f };
