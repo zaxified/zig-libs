@@ -4467,3 +4467,588 @@ test "aging: a challenge to the pseudonode LSP of a node that resigned the DIS i
     try testing.expectEqual(@as(u64, 0), fab.stats.refreshes);
     try testing.expect(fab.holdsPseudonodePurge(3, 0, 3));
 }
+
+// ── mutation debt (2026-12-16, whole run): construction, registration, reset, inspection ──
+//
+// Expected values here come from the SPEC / ISO 10589 / arithmetic by hand, not
+// from a run: system-ids are `node + 1` big-endian, a run ends at its horizon
+// (inclusive), a reset returns every piece of per-run state to its t=0 value.
+
+const two_lan_a = [_]LanMember{ .{ .node = 0 }, .{ .node = 1 } };
+const two_lan_b = [_]LanMember{ .{ .node = 1 }, .{ .node = 2 } };
+const two_lans = [_]Lan{ .{ .members = &two_lan_a }, .{ .members = &two_lan_b } };
+const lan3_a = [_]LanMember{ .{ .node = 0 }, .{ .node = 1 } };
+const lan3_b = [_]LanMember{ .{ .node = 2 }, .{ .node = 3 }, .{ .node = 4 } };
+const lan3_lans = [_]Lan{ .{ .members = &lan3_a }, .{ .members = &lan3_b } };
+
+fn timersAt(fab: *const Fabric, id: u64, at: Time) usize {
+    var n: usize = 0;
+    for (fab.last_log.entries.items) |e| {
+        if (e.tag == .timer and e.b == id and e.time == at) n += 1;
+    }
+    return n;
+}
+
+test "systemIdForNode: node + 1, big-endian in the last two octets" {
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 0, 1 }, systemIdForNode(0));
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 0, 0x80 }, systemIdForNode(127));
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 1, 0 }, systemIdForNode(255));
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 1, 0x2C }, systemIdForNode(299));
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 0xFF, 0xFF }, systemIdForNode(65_534));
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 1);
+    defer fab.deinit();
+    try testing.expectEqual(SystemId{ 0, 0, 0, 0, 0, 3 }, fab.systemIdOf(2));
+}
+
+test "a new Fabric: nothing has run, every flag and high-water mark is clear and every per-node array has one slot per node" {
+    var fab = try Fabric.init(testing.allocator, lan_topo, 1);
+    defer fab.deinit();
+    const n = 6;
+    try testing.expectEqual(@as(usize, n), fab.retired.len);
+    try testing.expectEqual(@as(usize, n), fab.rebooted.len);
+    try testing.expectEqual(@as(usize, n), fab.dormant.len);
+    try testing.expectEqual(@as(usize, n), fab.resume_due.len);
+    try testing.expectEqual(@as(usize, n), fab.resume_armed.len);
+    try testing.expectEqual(@as(usize, n * n), fab.seen_seq.len);
+    try testing.expectEqual(@as(usize, n * n), fab.seen_purge.len);
+    try testing.expectEqual(@as(usize, n * n * 1), fab.seen_pn_seq.len);
+    for (0..n) |i| {
+        try testing.expect(!fab.retired[i] and !fab.rebooted[i] and !fab.dormant[i] and !fab.resume_armed[i]);
+        try testing.expectEqual(@as(Time, 0), fab.resume_due[i]);
+        try testing.expectEqual(@as(u32, 0), fab.selfSequence(@intCast(i)));
+        try testing.expect(!fab.holdsPurge(@intCast(i), 0));
+    }
+    for (fab.seen_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (fab.seen_pn_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (fab.seen_purge) |v| try testing.expect(!v);
+    for (fab.seen_pn_purge) |v| try testing.expect(!v);
+    // capacity: one slot per node, 8 spare, one per LAN member (4); the count bound is nodes + members.
+    try testing.expectEqual(@as(u32, 6 + 8 + 4), fab.lsdb_capacity);
+    try testing.expectEqual(@as(usize, 10), fab.count_bound);
+    try testing.expect(!fab.holdsPseudonodePurge(0, 0, 3));
+}
+
+test "init: a node on two LANs gets two distinct circuits, and a LAN's own link and priorities are used" {
+    var fab = try Fabric.init(testing.allocator, .{ .node_count = 3, .edges = &.{}, .lans = &two_lans }, 1);
+    defer fab.deinit();
+    try testing.expectEqual(@as(u8, 0), fab.nodes[1].lan_circuits[0].iface);
+    try testing.expectEqual(@as(u8, 1), fab.nodes[1].lan_circuits[1].iface);
+    try testing.expectEqual(@as(usize, 2), fab.nodes[1].link_failed.len);
+    try testing.expectEqual(Outcome.converged, try fab.runToConvergence(2_000));
+    try testing.expect(fab.lsdbsAgree());
+    var n: NodeId = 0;
+    while (n < 3) : (n += 1) {
+        var o: NodeId = 0;
+        while (o < 3) : (o += 1) try testing.expect((try fab.reaches(testing.allocator, n, o)) != null or n == o);
+    }
+
+    // The member with the highest priority is the DIS, whatever its node number.
+    const prio = [_]LanMember{ .{ .node = 0, .priority = 100 }, .{ .node = 1 }, .{ .node = 2 } };
+    const lans = [_]Lan{.{ .members = &prio }};
+    var p = try Fabric.init(testing.allocator, .{ .node_count = 3, .edges = &.{}, .lans = &lans }, 1);
+    defer p.deinit();
+    try testing.expectEqual(Outcome.converged, try p.runToConvergence(2_000));
+    try testing.expectEqual(@as(?NodeId, 0), p.disOf(1, 0));
+    try testing.expect(p.isDis(0, 0));
+
+    // A LAN's own `link` impairs every pair on it: here it drops everything.
+    const dead_lan = [_]Lan{.{ .members = &two_lan_a, .link = .{ .latency = 2, .loss_permille = 1000 } }};
+    var l = try Fabric.init(testing.allocator, .{ .node_count = 2, .edges = &.{}, .lans = &dead_lan }, 1);
+    defer l.deinit();
+    _ = try l.runToConvergence(300);
+    try testing.expectEqual(@as(u64, 0), l.stats.net_delivered);
+    try testing.expect(l.stats.net_dropped > 0);
+}
+
+test "a LAN with a member numbered above 255: its pseudonode LSP lists it by its real node number" {
+    const members = [_]LanMember{ .{ .node = 299 }, .{ .node = 300 } };
+    const lans = [_]Lan{.{ .members = &members }};
+    var fab = try Fabric.init(testing.allocator, .{ .node_count = 301, .edges = &.{}, .lans = &lans }, 1);
+    defer fab.deinit();
+    try testing.expectEqual(Outcome.converged, try fab.runToConvergence(2_000));
+    var out: [8]NodeId = undefined;
+    try testing.expectEqual(@as(?usize, 2), fab.pseudonodeMembers(299, 0, 300, &out));
+    try testing.expectEqualSlices(NodeId, &.{ 299, 300 }, out[0..2]);
+}
+
+test "capacity: one LSDB holds every node's LSP plus a pseudonode LSP per LAN" {
+    // 12 nodes, each the only member (so the DIS) of its own LAN: 24 LSPs everywhere,
+    // more than nodes + 8 = 20, so the per-member allowance is what lets it fit.
+    var members: [12][1]LanMember = undefined;
+    var lans: [12]Lan = undefined;
+    var edges: [11]Edge = undefined;
+    for (0..12) |i| {
+        members[i] = .{.{ .node = @intCast(i) }};
+        lans[i] = .{ .members = &members[i] };
+        if (i > 0) edges[i - 1] = .{ .a = @intCast(i - 1), .b = @intCast(i) };
+    }
+    var fab = try Fabric.init(testing.allocator, .{ .node_count = 12, .edges = &edges, .lans = &lans }, 3);
+    defer fab.deinit();
+    try testing.expectEqual(Outcome.converged, try fab.runToConvergence(5_000));
+    try testing.expectEqual(@as(?anyerror, null), fab.violation);
+    try testing.expect(fab.lsdbsAgree());
+}
+
+test "registration: failLinkAt, failLink, shutdownAt and setLanPriorityAt record exactly what they were given" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 1);
+    defer fab.deinit();
+    // The default failure time is after the fabric has converged on its own.
+    try testing.expectEqual(Outcome.converged, try fab.runToConvergence(5_000));
+    const converged_at = fab.stats.last_change;
+    try fab.failLinkAt(1, 2, 777);
+    try testing.expectEqual(@as(Time, 777), fab.failures.items[0].time);
+    try testing.expectEqual(@as(NodeId, 1), fab.failures.items[0].a);
+    try testing.expectEqual(@as(NodeId, 2), fab.failures.items[0].b);
+    try fab.failLink(0, 1);
+    try testing.expect(fab.failures.items[1].time > converged_at);
+    try fab.shutdownAt(1, 300);
+    try testing.expectEqual(@as(NodeId, 1), fab.shutdown.?.node);
+    try testing.expectEqual(@as(Time, 300), fab.shutdown.?.time);
+    try testing.expectEqual(@as(usize, 2 + 2), fab.failures.items.len);
+    try testing.expectEqual(@as(Time, 300 + shutdown_grace), fab.failures.items[2].time);
+
+    var lan = try Fabric.init(testing.allocator, .{ .node_count = 5, .edges = &.{}, .lans = &lan3_lans }, 1);
+    defer lan.deinit();
+    try lan.setLanPriorityAt(1, 3, 90, 123);
+    const ev = lan.lan_events.items[0];
+    try testing.expectEqual(@as(Time, 123), ev.time);
+    try testing.expectEqual(@as(u16, 1), ev.lan);
+    try testing.expectEqual(@as(u8, 1), ev.slot);
+    try testing.expectEqual(@as(u7, 90), ev.kind.priority);
+}
+
+test "reset: every piece of per-run state goes back to its t=0 baseline" {
+    var fab = try Fabric.init(testing.allocator, lan_topo, 1);
+    defer fab.deinit();
+    for (fab.nodes) |*ns| {
+        ns.seq = 9;
+        ns.poll_due = 77;
+        @memset(ns.link_failed, true);
+        for (ns.lan_circuits) |*c| {
+            _ = fab.runElection(0, c, 0);
+            c.is_dis = true;
+            c.dis_slot = 2;
+            c.pn_live = true;
+            c.pn_seq = 5;
+            c.alive[0] = false;
+            c.prio[0] = 1;
+        }
+    }
+    @memset(fab.seen_seq, 3);
+    @memset(fab.seen_purge, true);
+    @memset(fab.seen_pn_seq, 3);
+    @memset(fab.seen_pn_purge, true);
+    @memset(fab.retired, true);
+    @memset(fab.rebooted, true);
+    @memset(fab.dormant, true);
+    @memset(fab.resume_armed, true);
+    fab.violation = error.Dirty;
+    fab.wipe_done = true;
+    fab.stats.hello_tx = 5;
+    Fabric.reset(&fab);
+    for (fab.nodes) |*ns| {
+        try testing.expectEqual(@as(u32, 0), ns.seq);
+        try testing.expectEqual(@as(?Time, null), ns.poll_due);
+        for (ns.link_failed) |f| try testing.expect(!f);
+        for (ns.lan_circuits) |*c| {
+            try testing.expect(!c.is_dis and !c.pn_live and c.election.current == null);
+            try testing.expectEqual(@as(u8, 0), c.dis_slot);
+            try testing.expectEqual(@as(u32, 0), c.pn_seq);
+            try testing.expect(c.alive[0]);
+            try testing.expectEqual(@as(u7, 64), c.prio[0]);
+        }
+    }
+    for (fab.seen_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (fab.seen_pn_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (fab.seen_purge) |v| try testing.expect(!v);
+    for (fab.seen_pn_purge) |v| try testing.expect(!v);
+    for (0..6) |i| try testing.expect(!fab.retired[i] and !fab.rebooted[i] and !fab.dormant[i] and !fab.resume_armed[i]);
+    try testing.expectEqual(@as(?anyerror, null), fab.violation);
+    try testing.expect(!fab.wipe_done);
+    try testing.expectEqual(@as(u64, 0), fab.stats.hello_tx);
+}
+
+test "wipeState clears the high-water marks of the restarting node, and only its" {
+    var fab = try Fabric.init(testing.allocator, lan_topo, 1);
+    defer fab.deinit();
+    @memset(fab.seen_seq, 7);
+    @memset(fab.seen_purge, true);
+    @memset(fab.seen_pn_seq, 7);
+    @memset(fab.seen_pn_purge, true);
+    fab.wipeState(2);
+    for (0..6) |node| {
+        const gone = node == 2;
+        for (0..6) |o| {
+            try testing.expectEqual(if (gone) @as(u32, 0) else 7, fab.seen_seq[node * 6 + o]);
+            try testing.expectEqual(!gone, fab.seen_purge[node * 6 + o]);
+        }
+        for (0..6) |k| {
+            try testing.expectEqual(if (gone) @as(u32, 0) else 7, fab.seen_pn_seq[node * 6 + k]);
+            try testing.expectEqual(!gone, fab.seen_pn_purge[node * 6 + k]);
+        }
+    }
+}
+
+test "isDead: a crash counts from its time, a restart inside the horizon undoes it, a dormant node is dead" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 1);
+    defer fab.deinit();
+    fab.horizon = 1_000;
+    try testing.expect(!fab.isDead(1));
+    fab.crash = .{ .node = 1, .time = 1_000 };
+    try testing.expect(fab.isDead(1) and !fab.isDead(0));
+    fab.crash = .{ .node = 1, .time = 1_001 };
+    try testing.expect(!fab.isDead(1));
+    fab.crash = .{ .node = 1, .time = 500 };
+    fab.restart_crashed = 1_000;
+    try testing.expect(!fab.isDead(1));
+    fab.restart_crashed = 1_001;
+    try testing.expect(fab.isDead(1));
+    fab.crash = null;
+    fab.restart_crashed = null;
+    fab.dormant[2] = true;
+    try testing.expect(fab.isDead(2));
+    // Every node dead: nothing left to disagree.
+    @memset(fab.dormant, true);
+    try testing.expect(fab.lsdbsAgree());
+}
+
+test "lsdbsAgree: a difference at the last originator, or in a sequence number, is a disagreement" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 1);
+    defer fab.deinit();
+    try testing.expectEqual(Outcome.converged, try fab.runToConvergence(5_000));
+    try testing.expect(fab.lsdbsAgree());
+    var buf: [128]u8 = undefined;
+    _ = try fab.nodes[0].lsdb.insert(try foreignCopy(&buf, lspIdOf(systemIdForNode(3), 0), 99), null, 0);
+    try testing.expect(!fab.lsdbsAgree());
+}
+
+test "verify: a described fabric whose databases differ is lsdbs_disagree; a crash is judged on the survivors" {
+    const spec_mod = @import("spec.zig");
+    var s = try spec_mod.parse(testing.allocator, "nodes 4\nedge 0 1\nedge 1 2\nedge 2 3\n");
+    defer s.deinit();
+    var r = try s.run(testing.allocator, .{}, 1);
+    defer r.fab.deinit();
+    try testing.expectEqual(spec_mod.Spec.Verdict.ok, try s.verify(testing.allocator, &r.fab, r.outcome));
+    var buf: [128]u8 = undefined;
+    _ = try r.fab.nodes[0].lsdb.insert(try foreignCopy(&buf, lspIdOf(systemIdForNode(3), 0), 99), null, 0);
+    try testing.expectEqual(spec_mod.Spec.Verdict.lsdbs_disagree, try s.verify(testing.allocator, &r.fab, r.outcome));
+
+    var c = try spec_mod.parse(testing.allocator, "nodes 4\nedge 0 1\nedge 1 2\nedge 2 3\nedge 3 0\ncrash 2000 1\n");
+    defer c.deinit();
+    var cr = try c.run(testing.allocator, .{}, 2);
+    defer cr.fab.deinit();
+    try testing.expectEqual(spec_mod.Spec.Verdict.ok, try c.verify(testing.allocator, &cr.fab, cr.outcome));
+}
+
+test "the run ends at its horizon: an event one tick after it does not happen, one at it does" {
+    var edges: [3]Edge = undefined;
+    var late = try Fabric.init(testing.allocator, lineTopology(&edges), 1);
+    defer late.deinit();
+    try late.failLinkAt(1, 2, 3_001);
+    _ = try late.runToConvergence(3_000);
+    try testing.expectEqual(@as(u32, 1), late.selfSequence(1));
+    var on = try Fabric.init(testing.allocator, lineTopology(&edges), 1);
+    defer on.deinit();
+    try on.failLinkAt(1, 2, 3_000);
+    _ = try on.runToConvergence(3_000);
+    try testing.expectEqual(@as(u32, 2), on.selfSequence(1));
+}
+
+test "timers armed at start are inclusive of the horizon: hello, aging tick, LAN event, shutdown, restart" {
+    var edges: [3]Edge = undefined;
+    {
+        var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .adjacency = .{} });
+        defer fab.deinit();
+        _ = try fab.runToConvergence(10);
+        try testing.expectEqual(@as(usize, 4), timersAt(&fab, timer_hello, 10));
+        // ... and the first hello of every circuit goes out at start.
+        var early = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .adjacency = .{} });
+        defer early.deinit();
+        _ = try early.runToConvergence(5);
+        try testing.expect(early.stats.hello_tx > 0);
+    }
+    {
+        var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .aging = .{} });
+        defer fab.deinit();
+        _ = try fab.runToConvergence(10);
+        try testing.expectEqual(@as(usize, 4), timersAt(&fab, timer_age, 10));
+    }
+    {
+        var fab = try Fabric.init(testing.allocator, lan_topo, 1);
+        defer fab.deinit();
+        try fab.setLanPriorityAt(0, 0, 127, 100);
+        _ = try fab.runToConvergence(100);
+        try testing.expectEqual(@as(usize, 4), timersAt(&fab, lan_timer_base, 100));
+        try testing.expect(fab.isDis(0, 0));
+    }
+    {
+        var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 1);
+        defer fab.deinit();
+        try fab.shutdownAt(1, 100);
+        _ = try fab.runToConvergence(100);
+        try testing.expectEqual(@as(usize, 1), timersAt(&fab, timer_shutdown, 100));
+        try testing.expect(fab.holdsPurge(1, 1));
+    }
+    {
+        var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 1);
+        defer fab.deinit();
+        fab.restart = .{ .node = 1, .time = 100 };
+        _ = try fab.runToConvergence(100);
+        try testing.expectEqual(@as(usize, 1), timersAt(&fab, timer_restart, 100));
+    }
+}
+
+test "preset_sequence on a keyed fabric: the preset copy carries the authentication TLV, nothing is refused" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .auth = .{ .keys = &auth_keys } });
+    defer fab.deinit();
+    fab.preset_sequence = .{ .node = 1, .sequence = 5 };
+    try testing.expectEqual(Outcome.converged, try fab.runToConvergence(5_000));
+    try testing.expectEqual(@as(u32, 6), fab.selfSequence(1));
+    try testing.expectEqual(@as(u64, 0), fab.stats.auth_refused);
+    try testing.expect(fab.lsdbsAgree());
+}
+
+test "extra faults: a registered drop_once is applied, once, on its hop" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 4242, lossy_opts_base);
+    defer fab.deinit();
+    try fab.extra_faults.append(testing.allocator, .{ .time = 0, .kind = .{ .drop_once = .{ .a = 0, .b = 1 } } });
+    _ = try fab.runToConvergence(lossy_step_cap);
+    try testing.expectEqual(@as(u64, 1), fab.dropsBetween(0, 1));
+    try testing.expectEqual(@as(u64, 0), fab.dropsBetween(1, 0));
+}
+
+test "stats: the network counters are the event log's delivered, dropped and duplicated entries" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 7, .{
+        .link = .{ .latency = link_latency, .loss_permille = 200, .dup_permille = 200 },
+        .retransmit_interval = 40,
+        .csnp_interval = 20,
+    });
+    defer fab.deinit();
+    _ = try fab.runToConvergence(2_000);
+    var deliver: u64 = 0;
+    var drop: u64 = 0;
+    var dup: u64 = 0;
+    for (fab.last_log.entries.items) |e| switch (e.tag) {
+        .deliver => deliver += 1,
+        .drop => drop += 1,
+        .dup => dup += 1,
+        else => {},
+    };
+    try testing.expect(deliver > 0 and drop > 0 and dup > 0);
+    try testing.expectEqual(deliver, fab.stats.net_delivered);
+    try testing.expectEqual(drop, fab.stats.net_dropped);
+    try testing.expectEqual(dup, fab.stats.net_duplicated);
+}
+
+test "link overrides: only the named link or pair is impaired, though it shares an endpoint with others" {
+    const star = [_]Edge{ .{ .a = 0, .b = 1 }, .{ .a = 0, .b = 2 }, .{ .a = 0, .b = 3 } };
+    const only01 = [_]LinkOverride{.{ .a = 0, .b = 1, .link = .{ .latency = link_latency, .loss_permille = 1000 } }};
+    var opts = lossy_opts_base;
+    opts.link_overrides = &only01;
+    var fab = try Fabric.initWithOptions(testing.allocator, .{ .node_count = 4, .edges = &star }, 3, opts);
+    defer fab.deinit();
+    _ = try fab.runToConvergence(2_000);
+    try testing.expect(fab.dropsBetween(0, 1) + fab.dropsBetween(1, 0) > 0);
+    for ([_]NodeId{ 2, 3 }) |o| try testing.expectEqual(@as(u64, 0), fab.dropsBetween(0, o) + fab.dropsBetween(o, 0));
+
+    const members = [_]LanMember{ .{ .node = 0 }, .{ .node = 1 }, .{ .node = 2 } };
+    const lans = [_]Lan{.{ .members = &members }};
+    var lopts = lossy_opts_base;
+    lopts.link_overrides = &only01;
+    var l = try Fabric.initWithOptions(testing.allocator, .{ .node_count = 3, .edges = &.{}, .lans = &lans }, 3, lopts);
+    defer l.deinit();
+    _ = try l.runToConvergence(2_000);
+    try testing.expect(l.dropsBetween(0, 1) + l.dropsBetween(1, 0) > 0);
+    try testing.expectEqual(@as(u64, 0), l.dropsBetween(0, 2) + l.dropsBetween(2, 0) + l.dropsBetween(1, 2) + l.dropsBetween(2, 1));
+}
+
+test "aging: remaining lifetime is read at the end of the run; a crashed node's frozen database has expired by then" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .aging = .{} });
+    defer fab.deinit();
+    _ = try fab.runToConvergence(500);
+    // Originated at t = 0 with MaxAge 1200: 700 remain at t = 500.
+    try testing.expectEqual(@as(?u16, 700), fab.remainingLifetime(0, 0));
+
+    var ring = try Fabric.initWithOptions(testing.allocator, .{ .node_count = 4, .edges = &age_ring }, 1, .{ .aging = .{} });
+    defer ring.deinit();
+    ring.crash = .{ .node = 1, .time = 100 };
+    _ = try ring.runToConvergence(1_500);
+    // Node 1 never ticked again: every copy in its database ran out of lifetime at ~1 200.
+    try testing.expect((try ring.reaches(testing.allocator, 1, 0)) == null);
+
+    var lan = try Fabric.initWithOptions(testing.allocator, lan_topo, 1, .{ .aging = .{} });
+    defer lan.deinit();
+    lan.crash = .{ .node = 2, .time = 100 };
+    _ = try lan.runToConvergence(1_500);
+    var out: [8]NodeId = undefined;
+    try testing.expect(lan.pseudonodeMembers(0, 0, 3, &out) != null);
+}
+
+test "aging: Options.aging's refresh_threshold and zero_age_lifetime are the database's" {
+    var edges: [3]Edge = undefined;
+    const aging: Aging = .{ .lifetime = 400, .refresh_threshold = 100, .zero_age_lifetime = 20, .tick_interval = 10 };
+    // Refresh at 100 remaining = age 300: about 5 refreshes per node in 1 500 ticks (a threshold of 300 would give 14).
+    {
+        var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .aging = aging });
+        defer fab.deinit();
+        _ = try fab.runToConvergence(1_500);
+        try testing.expect(fab.stats.refreshes >= 12 and fab.stats.refreshes <= 24);
+    }
+    // A purge is held for 20 ticks, not the default 60.
+    var held = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .aging = aging });
+    defer held.deinit();
+    held.crash = .{ .node = 3, .time = 50 };
+    _ = try held.runToConvergence(425);
+    for ([_]NodeId{ 0, 1, 2 }) |n| try testing.expect(held.holdsPurge(n, 3));
+    var gone = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .aging = aging });
+    defer gone.deinit();
+    gone.crash = .{ .node = 3, .time = 50 };
+    _ = try gone.runToConvergence(450);
+    for ([_]NodeId{ 0, 1, 2 }) |n| try testing.expect(!gone.holds(n, 3));
+}
+
+test "reboot: a restarted node starts with every adjacency down; a crash is judged by the tick it happens at" {
+    {
+        var fab = try Fabric.initWithOptions(testing.allocator, .{ .node_count = 4, .edges = &square }, 21, .{ .adjacency = .{}, .retransmit_interval = 40, .csnp_interval = 20 });
+        defer fab.deinit();
+        fab.crash = .{ .node = 2, .time = 1_500 };
+        fab.restart_crashed = 3_500;
+        _ = try fab.runToConvergence(3_500);
+        var ids: [8][7]u8 = undefined;
+        // At the restart tick nothing has been heard yet: no circuit is Up, so the new LSP names nobody.
+        try testing.expectEqual(@as(usize, 0), try neighbourIdsOf(&fab, 2, 2, &ids));
+    }
+    {
+        // A crash in the first ticks, before the node has flooded anything, then a restart.
+        var edges: [3]Edge = undefined;
+        var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 6, lossy_opts_base);
+        defer fab.deinit();
+        fab.crash = .{ .node = 1, .time = 1 };
+        fab.restart_crashed = 400;
+        try testing.expectEqual(Outcome.converged, try fab.runToConvergence(5_000));
+        try testing.expect(fab.lsdbsAgree() and fab.rebooted[1]);
+    }
+    {
+        // A crash at the very tick the node starts: it started normally, it was not rebooted.
+        var edges: [3]Edge = undefined;
+        var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 6, lossy_opts_base);
+        defer fab.deinit();
+        fab.crash = .{ .node = 1, .time = 0 };
+        _ = try fab.runToConvergence(200);
+        try testing.expect(!fab.rebooted[1]);
+    }
+    {
+        // A node that is an endpoint of a failing link and crashes later still reacts to the failure.
+        var edges: [3]Edge = undefined;
+        var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 7);
+        defer fab.deinit();
+        try fab.failLinkAt(1, 2, 1_000);
+        fab.crash = .{ .node = 2, .time = 3_000 };
+        _ = try fab.runToConvergence(4_000);
+        try testing.expectEqual(@as(u32, 2), fab.selfSequence(2));
+    }
+}
+
+test "quiescence: a request pending on a LAN circuit alone keeps a member busy" {
+    var fab = try Fabric.init(testing.allocator, lan_topo, 8);
+    defer fab.deinit();
+    try testing.expect(fab.quiescent(2));
+    const unknown = lspIdOf(systemIdForNode(42), 0);
+    const entries = [_]isis.tlvs.LspEntry{.{ .remaining_lifetime = 1_000, .lsp_id = unknown, .sequence_number = 5, .checksum = 0x5555 }};
+    var scratch: [512]u8 = undefined;
+    // Node 2's only circuit is the LAN (iface 0): the DIS's CSNP makes it ask for the LSP it lacks.
+    try fab.nodes[2].lsdb.reconcileCsnpBytes(try isis_flood.snp.buildCsnp(&scratch, neighbourId7(systemIdForNode(3)), false, @splat(0), @splat(0xFF), &entries), 0, 0);
+    var it = fab.nodes[2].lsdb.ssnIterator(0);
+    try testing.expect(it.next() != null);
+    try testing.expect(!fab.quiescent(2));
+}
+
+/// An allocator that hands out 0xFF-filled memory (non-zero, and a set low bit, so a `bool` reads as
+/// true): a field the code under test forgets to initialise shows up as garbage instead of a lucky zero page.
+const PoisonAllocator = struct {
+    child: Allocator,
+
+    fn allocator(self: *PoisonAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const s: *PoisonAllocator = @ptrCast(@alignCast(ctx));
+        const p = s.child.rawAlloc(len, a, ra) orelse return null;
+        @memset(p[0..len], 0xFF);
+        return p;
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const s: *PoisonAllocator = @ptrCast(@alignCast(ctx));
+        return s.child.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const s: *PoisonAllocator = @ptrCast(@alignCast(ctx));
+        return s.child.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *PoisonAllocator = @ptrCast(@alignCast(ctx));
+        s.child.rawFree(m, a, ra);
+    }
+};
+
+test "a new Fabric on an allocator that poisons its memory: every flag and mark still starts clear" {
+    var poison: PoisonAllocator = .{ .child = testing.allocator };
+    var fab = try Fabric.init(poison.allocator(), lan_topo, 1);
+    defer fab.deinit();
+    for (0..6) |i| {
+        try testing.expect(!fab.retired[i] and !fab.rebooted[i] and !fab.dormant[i] and !fab.resume_armed[i]);
+        try testing.expectEqual(@as(Time, 0), fab.resume_due[i]);
+    }
+    for (fab.seen_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (fab.seen_pn_seq) |v| try testing.expectEqual(@as(u32, 0), v);
+    for (fab.seen_purge) |v| try testing.expect(!v);
+    for (fab.seen_pn_purge) |v| try testing.expect(!v);
+}
+
+test "adjacency circuits: every point-to-point circuit gets its own non-zero circuit ids" {
+    var edges: [3]Edge = undefined;
+    var fab = try Fabric.initWithOptions(testing.allocator, lineTopology(&edges), 1, .{ .adjacency = .{} });
+    defer fab.deinit();
+    const a = fab.nodes[1].adjs;
+    try testing.expectEqual(@as(usize, 2), a.len);
+    try testing.expect(a[0].cfg.extended_local_circuit_id != 0 and a[1].cfg.extended_local_circuit_id != 0);
+    try testing.expect(a[0].cfg.extended_local_circuit_id != a[1].cfg.extended_local_circuit_id);
+    try testing.expect(a[0].cfg.local_circuit_id != 0 and a[1].cfg.local_circuit_id != 0);
+    try testing.expect(a[0].cfg.local_circuit_id != a[1].cfg.local_circuit_id);
+}
+
+test "LAN crash: a member of the second LAN is declared dead on that LAN, the first is untouched" {
+    var fab = try Fabric.init(testing.allocator, .{ .node_count = 5, .edges = &.{}, .lans = &lan3_lans }, 4);
+    defer fab.deinit();
+    // Node 4 is the DIS of LAN 1 (highest SNPA); its peers drop it after `lan_hold_time`.
+    fab.crash = .{ .node = 4, .time = 100 };
+    _ = try fab.runToConvergence(600);
+    try testing.expectEqual(@as(?NodeId, 3), fab.disOf(2, 1));
+    try testing.expectEqual(@as(?NodeId, 3), fab.disOf(3, 1));
+    try testing.expect(fab.isDis(3, 1));
+    // LAN 0 saw nothing: node 1 still leads it in every member's view.
+    try testing.expectEqual(@as(?NodeId, 1), fab.disOf(0, 0));
+    try testing.expectEqual(@as(?NodeId, 1), fab.disOf(1, 0));
+}
+
+test "verify: a connected survivor set whose routes are gone is unreachable_pair" {
+    const spec_mod = @import("spec.zig");
+    var s = try spec_mod.parse(testing.allocator, "nodes 4\nedge 0 1\nedge 1 2\nedge 2 3\ncrash 2000 3\n");
+    defer s.deinit();
+    var r = try s.run(testing.allocator, .{}, 1);
+    defer r.fab.deinit();
+    try testing.expectEqual(spec_mod.Spec.Verdict.ok, try s.verify(testing.allocator, &r.fab, r.outcome));
+    // Node 0 loses its database but keeps its own LSP: it still has a route to itself, none to anyone else.
+    const own = r.fab.nodes[1].lsdb.get(lspIdOf(systemIdForNode(0), 0), 0).?;
+    r.fab.wipeState(0);
+    _ = try r.fab.nodes[0].lsdb.insert(own.bytes, null, 0);
+    try testing.expectEqual(spec_mod.Spec.Verdict.unreachable_pair, try s.verify(testing.allocator, &r.fab, r.outcome));
+}

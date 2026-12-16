@@ -6,7 +6,7 @@
 
 **Scope:** mvp — no direct reference; FRR topotests / containerlab for the use case (surveyed 2026-09-30; poc -> mvp 2026-09-30 after lossy medium, aging and LAN circuits)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-16 (131/146, 15 eq) · src 69c88799249bd652
+**Audit:** review 2026-09-03 · mutation 2026-12-16 (495/537, 34 eq) · src c3658be2ce427d03
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — IS-IS simulation (keyword review, 2026-10-07)
 
@@ -565,21 +565,19 @@ not `ok`).
 - **Authentication** (§13): keyed P2P, aging and LAN fabrics, `auth_snp = false`, a wrong-key node with the
   exact refusal count, and direct injection of unsigned and wrong-key CSNPs/PSNPs (`queuedAuth` reads the
   queued payloads, because a receiver with `auth_snp` off accepts unsigned SNPs unchecked).
-- **Spec and random fabrics** (`src/spec.zig`): every directive and every malformed input, a described ring with a failure, a described partition, a described LAN with a priority change, 24 random fabrics of up to 24 nodes, determinism, the verdict's teeth, both `minimize` outcomes.
+- **Spec and random fabrics** (`src/spec.zig`): every directive and every malformed input, the parse boundaries (node numbers equal to the count, 8 LAN members, 254 LANs), a described ring with a failure, a described partition, a described LAN with a priority change, 24 random fabrics of up to 24 nodes, `random` at its minimum and maximum draws, determinism, the verdict's teeth (a differing database, lost routes, a crash), `components`, the built schedule and horizon, both `minimize` outcomes and one that keeps the failures around the removed one.
 - **Adjacency** (§14): line, hold-timer detection against the shim (timing windows), crash detection against the static harness, a lossy medium across 8 seeds, a wrong key refusing the hello, replay, an LSP before any hello ignored.
 - **Lifecycle** (§15): shutdown purge on both modes, the crash control, restart with a challenge; sequence exhaustion
   (mid-wait and after the restart, with adjacencies, the early-restart negative control, a forged claim at the top).
 - **Fuzz:** none; the card's Hardening line says why (no fuzz obligation).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
-- **Audit 2026-12-15 (partial whole run):** 146 hand-written mutants in `fabric.zig` lines 1099-1727
+- **Audit 2026-12-15 / 2026-12-16 (the whole run, in two parts).** Part 1 (2026-12-15): 146 hand-written mutants in `fabric.zig` lines 1099-1727
   (cold restart, message and LAN-event handling, timers, aging, pseudonode origination and purge, election,
   `check`, `originate`, sequence-exhaustion wait, polling, sending). 107 killed, 6 equivalent (a re-read of the
   LSDB sequence after origination, a poll due never in the past, a dormant guard shadowed by an early return),
   33 open (no test yet: statistics and `last_change` counters, DIS restart re-assertion, boundary comparisons
-  at the horizons, the `check` aging allowance). Not mutated: `fabric.zig` lines 1-1098 and 1727-end, `spec.zig`,
-  `onStart`, `init*`, `reset`, `wipeState`, the query and quiescence functions, `runToConvergence`. The 33 open
-  ones are not counted as killed in the card.
+  at the horizons, the `check` aging allowance); the 33 open ones were not counted as killed until the next bullet.
 - **Audit 2026-12-16 (the 33 open ones closed):** 24 killed by new tests at the end of `fabric.zig` (the
   `last_change` stamps of an origination, a pseudonode origination and purge and a shutdown; the retired and
   dormant guards; a DIS shutdown and a non-DIS shutdown; a DIS that resigns and wins back; the cold restart of a
@@ -592,7 +590,32 @@ not `ok`).
   retired node (only read on paths that end in a retired guard or an idempotent purge), the `last_change` stamp of a
   resume (`onStart` stamps it), the local node as its own election candidate (`outranks` is strict), the forced
   write of a pseudonode LSP (every caller writes changed, challenged or due content) and `next_wakeup == now`
-  (reported only with `truncated`). Still not mutated: the rest of `fabric.zig` and `spec.zig`.
+  (reported only with `truncated`). Part 1 ended at 131 killed, 15 equivalent, 0 open of 146.
+- **Audit 2026-12-16 (part 2, the rest of the production code):** 391 further mutants (ids 147-537), so the card is
+  the complete run: 537 mutants, 495 killed, 34 equivalent or unobservable, 8 open. Mutated: `fabric.zig` outside
+  1099-1727 (the system-id and LSP-id helpers, `init`/`deinit` and their resolved defaults, the LSDB and scheduler
+  configuration, the registration calls, `reset`, `resetLanCircuit`, `onStart`, `wipeState`, `runToConvergence`
+  and the counters it fills, `isDead`, `quiescent`, `lsdbsAgree`/`agreeOn`, every inspection accessor,
+  `buildScenario`) and all of `spec.zig` (`parse` and its cross-checks, `build`, `horizon`, `components`,
+  `verify`, `random`, `minimize`). 244 were killed by the existing suite; 113 more by new tests (the system-id
+  octets, a fresh `Fabric`'s flags and per-node array sizes, a node on two LANs, LAN priority and LAN link,
+  a LAN member above node 255, the LSDB capacity, the registration records, a direct `reset` and `wipeState`
+  against dirty state, `isDead` at the horizon, a tampered last originator in `lsdbsAgree`, `verify` on a
+  differing database, on a crash and on lost routes, timers armed at start on the horizon, a keyed preset
+  sequence, a `drop_once` fault, the counters against the event log, link overrides sharing an endpoint,
+  remaining lifetime and the frozen database of a crashed node at the end of the run, non-default aging
+  parameters, a restart with adjacencies, a crash on the second LAN, a poison-filled allocator, and in
+  `spec.zig` the parse boundaries, the built schedule, `components`, `random` driven by a constant-word source
+  at its minimum and maximum, and a `minimize` that must keep the failures before and after the removed one);
+  3 loops that cannot end count as killed. 15 argued equivalent (init-time LAN state that `reset` rewrites
+  before any run, the SNPA offset, the election's pseudonode id the harness never reads, the SNP-auth flag
+  without keys, a reboot's LAN view that the replayed events rebuild, `now` in `agreeOn` and
+  `pseudonodeMembers`, the link creation order, the `connected` guards that are read only without a crash, and
+  the all-dead corner of `lsdbsAgree`). 4 unobservable: the seed offset needs an oracle for netsim's seed-to-draw
+  mapping; three conditions of the random failure picker need a scripted `std.Random` that yields two different
+  edges in a row. 8 open: six zero-fills of boolean arrays at `init` (a test must read them as bytes, since
+  `Allocator.alloc` fills 0xAA, which a `bool` reads as false), the adjacency reset on a reboot and the stale
+  poll on a reboot (no state that differs at the end of a run was found).
 
 Provenance: composes sibling modules over `netsim`; clean-room from ISO/IEC 10589, no third-party source
 ported (the README's `Provenance:` line).
