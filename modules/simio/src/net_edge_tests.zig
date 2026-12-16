@@ -2308,3 +2308,61 @@ test "triage-net: data that arrives after shutdown(.recv) is queued and read fir
     try testing.expectEqual(@as(usize, 5), out[0]);
     try testing.expectEqual(@as(usize, 0), out[1]);
 }
+
+const RecvShutReset = struct { first: usize = 7, first_err: ?anyerror = null, second_err: ?anyerror = null };
+
+fn recvShutResetServer(io: Io, out: *RecvShutReset) !void {
+    var l = try listen4(io, 43, .{});
+    defer l.deinit(io);
+    const s = try l.accept(io);
+    defer s.close(io);
+    // One byte the client never reads, so its close() is a reset.
+    var wbuf: [8]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    try w.interface.writeAll("x");
+    try w.interface.flush();
+    try s.shutdown(io, .recv);
+    try io.sleep(.fromMilliseconds(100), .awake); // "hello" and then the reset arrive meanwhile
+    var rbuf: [16]u8 = undefined;
+    var r = s.reader(io, &rbuf);
+    // One read each (readSliceShort would try to fill the buffer and lose the
+    // five bytes to the reset that follows them).
+    const got = r.interface.peekGreedy(1) catch blk: {
+        out.first_err = r.err;
+        break :blk &.{};
+    };
+    out.first = got.len;
+    r.interface.toss(got.len);
+    _ = r.interface.peekGreedy(1) catch {
+        out.second_err = r.err;
+    };
+}
+
+fn recvShutResetClient(io: Io, to: net.IpAddress) !void {
+    const s = try to.connect(io, .{ .mode = .stream });
+    try io.sleep(.fromMilliseconds(20), .awake); // the server's byte arrives, unread
+    var wbuf: [8]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    try w.interface.writeAll("hello");
+    try w.interface.flush();
+    try io.sleep(.fromMilliseconds(20), .awake); // "hello" is on its way before the reset
+    s.close(io); // unread data: a reset, as on Linux
+}
+
+test "triage-net: after shutdown(.recv), queued bytes are read before a pending reset" {
+    // Linux (measured 2026-12-16): SHUT_RD, the peer sends b"hello" and then
+    // resets; recv gives b"hello" first, then ECONNRESET.
+    var sim: Sim = undefined;
+    newSim(&sim, 321);
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    try sim.link(a, b, .{});
+    var out: RecvShutReset = .{};
+    try b.spawn(recvShutResetServer, .{ b.io(), &out });
+    try a.spawn(recvShutResetClient, .{ a.io(), addr4(b, 43) });
+    _ = sim.run();
+    try testing.expectEqual(@as(?anyerror, null), out.first_err);
+    try testing.expectEqual(@as(usize, 5), out.first);
+    try testing.expectEqual(@as(?anyerror, error.ConnectionResetByPeer), out.second_err);
+}

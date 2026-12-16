@@ -6,7 +6,7 @@
 
 **Scope:** core — tokio-rs/turmoil 0.7, sb2bg/marionette 0.7.2 (surveyed 2026-10-03)
 
-**Audit:** review 2026-10-01 · mutation 2026-12-16 (940/1028, 80 eq) · src 0331dee6c7123be8
+**Audit:** review 2026-10-01 · mutation 2026-12-16 (948/1030, 80 eq) · src ad66e270fe5cb889
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — deterministic IO simulation (keyword review, 2026-10-07)
 
@@ -270,6 +270,14 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
   group's bullet; owner 2026-12-16 decided them: the accept backlog takes `backlog + 1` pending connections, a FIN to
   a socket the application closed is ACKed, data that arrives after `shutdown(.recv)` is queued (all three as Linux),
   and the fewer-hops tie-break between equal-latency routes goes into this SPEC with a test (Backlog).
+- **Delta 2026-12-16 (8/8; 6 open survivors re-run):** the owner decisions of 2026-12-16 built (TCP as Linux, route
+  tie-break). Hand mutants of every changed condition, run against the new tests: 293 and 294 (route cost without or
+  with a doubled per-hop nanosecond), 481 (no ACK for an orphan's FIN), 484 and 536 (data after `shutdown(.recv)`
+  dropped or hidden), 532 (a pending reset reported before queued bytes: killed by a test added in main, since the
+  first version read through `readSliceShort`, which loses the bytes to the error that follows them), plus two new
+  ones (the backlog back to `@max(backlog, 1)`, no orphan entry on a clean close); all killed. Still open: 383 and
+  410. Known gap: an orphan's entry survives a crash of its host, so a FIN that reaches the rebooted host is ACKed,
+  where Linux, which lost the socket, would reset.
 - **simio triage 2026-12-16, fs/search/stack group:** 163 survivors of the whole-module run (fs.zig 140,
   search.zig 19, stack.zig 4) → 142 killed / 17 eq / 3 unobservable / 1 open. Tests added: 31 in
   `src/fs_tests.zig` (`triage fs:` — a fresh tree's stat fields, clock stamps on every metadata change,

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** a test pins that bytes queued after `shutdown(.recv)` are read before a pending reset (Linux, measured); behaviour as in the entry below.
 - **2026-12-16** — **Behaviour change** (TCP model as Linux, measured on loopback): a listener with `kernel_backlog = n` now holds `n + 1` pending connections before it drops the next SYN (it was `n`, and `0` counted as `1`); a FIN reaching a socket the application closed cleanly is ACKed instead of answered with a reset, so the peer's later read ends at end of stream without `error.ConnectionResetByPeer` (data for a closed socket, a close with unread data and a FIN after a host crash still reset); data arriving after `shutdown(.recv)` is queued and read before the end of stream instead of being dropped. Between equal-latency routes the one with fewer hops wins (unchanged, now specified and tested). Seeded runs that depend on the old behaviour differ.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** about 45 mutation-triage tests added in `src/sched_edge_tests.zig` and 2 test blocks at the end of `src/sched.zig` (scheduler edge cases); no production code changed.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** about 60 mutation-triage tests added in `src/net_edge_tests.zig` (net, batch, memory-map and watchdog edge cases); no source changed.
