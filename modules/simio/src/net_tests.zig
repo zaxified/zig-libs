@@ -1158,3 +1158,33 @@ test "a SYN retried after the server closed the half-open connection is reset, n
     try testing.expectEqual(@as(?anyerror, error.ConnectionResetByPeer), err);
     try testing.expectEqual(@as(usize, 0), a.failures);
 }
+
+test "connect to a blackholed host fails with Timeout after the SYN timeout (Linux: 127 s)" {
+    var sim: Sim = undefined;
+    newSim(&sim, 21);
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    try sim.link(a, b, .{});
+    try sim.setLinkUp(a, b, false);
+    var out: ConnectOutcome = .{};
+    try a.spawn(tryConnect, .{ a.io(), &sim, addr4(b, 80), .none, &out });
+    _ = sim.run();
+    try testing.expectEqual(@as(?anyerror, error.Timeout), out.err);
+    try testing.expectEqual(@as(u64, 127 * ns_per_s), out.at_ns);
+}
+
+test "a SYN timeout of 10 s: SYNs at 0, 1, 3 and 7 s, then Timeout at 10 s" {
+    var sim: Sim = undefined;
+    sim.init(testing.allocator, .{ .seed = 22, .stack_size = 512 * 1024, .net = .{ .tcp_syn_timeout_ns = 10 * ns_per_s } });
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    try sim.link(a, b, .{});
+    try sim.setLinkUp(a, b, false);
+    var out: ConnectOutcome = .{};
+    try a.spawn(tryConnect, .{ a.io(), &sim, addr4(b, 80), .none, &out });
+    _ = sim.run();
+    try testing.expectEqual(@as(?anyerror, error.Timeout), out.err);
+    try testing.expectEqual(@as(u64, 10 * ns_per_s), out.at_ns);
+}

@@ -72,7 +72,9 @@ pub const NetOptions = struct {
     tcp_mss: usize = 1460,
     tcp_rto_min_ns: u64 = 200 * ns_per_ms,
     tcp_rto_max_ns: u64 = 60 * ns_per_s,
-    /// How long `connect` keeps retrying SYN (Linux: ~127 s).
+    /// How long `connect` keeps retrying SYN (Linux: ~127 s); the connect
+    /// fails with `Timeout` exactly then. With the 60 s `tcp_rto_max_ns` cap the
+    /// SYNs go out at 0, 1, 3, 7, 15, 31, 63 and 123 s (Linux sends none at 123 s: its cap is 120 s).
     tcp_syn_timeout_ns: u64 = 127 * ns_per_s,
     /// How long a stream keeps retransmitting into a dead path before the
     /// connection fails with `Timeout` (Linux `tcp_retries2`: ~15 min).
@@ -787,7 +789,8 @@ pub const Net = struct {
 
     fn sendSyn(n: *Net, s: *Sock) void {
         n.control(.syn, s.host.id, s.peer_host, sourceOf(s), s.remote, s.sid, 0);
-        n.sim.scheduleNet(n.sim.now + s.syn_rto, .{ .syn_retry = s.sid }) catch {};
+        // The next retry, or the give-up when the SYN timeout comes first.
+        n.sim.scheduleNet(@min(n.sim.now + s.syn_rto, s.syn_deadline), .{ .syn_retry = s.sid }) catch {};
     }
 
     fn synRetry(n: *Net, sid: u64) void {
