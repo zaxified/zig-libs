@@ -614,11 +614,16 @@ const Fake = struct {
     integ: [4]u32 = undefined,
     integ_n: usize = 0,
     writes: usize = 0,
+    /// Octets of each packet handed to the client, in order.
+    sizes: [8]usize = undefined,
+    sent: usize = 0,
 
     fn seam(self: *Fake) transport.Transport {
         return .{ .ctx = self, .vtable = &.{ .read = readFn, .write = writeFn } };
     }
     fn enqueue(self: *Fake, bytes: []const u8) void {
+        self.sizes[self.sent] = bytes.len;
+        self.sent += 1;
         @memcpy(self.queue[self.queue_len..][0..bytes.len], bytes);
         self.queue_len += bytes.len;
     }
@@ -808,18 +813,12 @@ test "client framing: the receive half is exactly as large as the largest packet
     var l2: usize = 0;
     {
         var fake = Fake{};
-        var big: [2048]u8 = undefined;
-        var c = Client.init(fake.seam(), &big, .{});
-        try c.cotpConnect();
-        l1 = c.rx_pos;
-    }
-    {
-        var fake = Fake{};
         fake.pushConnect(.response, .create_object, 1);
         var big: [2048]u8 = undefined;
         var c = Client.init(fake.seam(), &big, .{});
         try c.connect();
-        l2 = c.rx_pos; // the CC was dropped by compaction
+        l1 = fake.sizes[0]; // the CC
+        l2 = fake.sizes[1]; // the CreateObject reply
         try testing.expect(l1 + l2 > @max(l1, l2));
     }
     // The CC fills the receive half to the last octet: accepted.
