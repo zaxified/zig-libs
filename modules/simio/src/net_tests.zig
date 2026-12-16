@@ -959,7 +959,7 @@ fn readAfterPeerGone(io: Io, to: net.IpAddress, got: *[6]u8, ok: *bool) !void {
     const s = try to.connect(io, .{ .mode = .stream });
     defer s.close(io);
     try io.sleep(.fromMilliseconds(50), .awake); // the answer and the FIN are here
-    try s.shutdown(io, .send); // our FIN reaches a closed socket: it answers RST
+    try s.shutdown(io, .send); // our FIN reaches a closed socket: the orphan ACKs it
     try io.sleep(.fromMilliseconds(50), .awake);
     var rbuf: [8]u8 = undefined;
     var r = s.reader(io, &rbuf);

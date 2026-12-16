@@ -691,14 +691,19 @@ test "triage-net: queued connections are accepted in arrival order, as the conne
     try testing.expect(out.ports[0] < out.ports[1] and out.ports[1] < out.ports[2]);
 }
 
-test "triage-net: a full accept queue makes the next client wait for its SYN retry" {
-    // backlog 1, the server accepts nothing for 5 s: the first client is queued
-    // at once, the other two connect only after the accepts have begun.
-    const out = try fifoRun(88, 1, 5000);
-    try testing.expectEqual(@as(usize, 3), out.n);
-    try testing.expect(out.connected_at[0] < ns_per_s);
-    try testing.expect(out.connected_at[1] >= 5 * ns_per_s);
-    try testing.expect(out.connected_at[2] >= 5 * ns_per_s);
+test "triage-net: a listener holds backlog + 1 pending connections, the next client waits for its SYN retry" {
+    // Linux (measured on 2026-12-16 with listen(n) on loopback and connects
+    // that are never accepted): n = 0, 1, 2 let 1, 2, 3 connects complete.
+    // Nothing accepts for 5 s: clients 1..backlog+1 are queued at once, the
+    // rest connect only after the accepts have begun (their SYN is retried).
+    const queued = [_]usize{ 1, 2, 3 };
+    for (queued, 0..) |want, backlog| {
+        const out = try fifoRun(88 + backlog, @intCast(backlog), 5000);
+        try testing.expectEqual(@as(usize, 3), out.n);
+        for (out.connected_at, 0..) |at, i| {
+            if (i < want) try testing.expect(at < ns_per_s) else try testing.expect(at >= 5 * ns_per_s);
+        }
+    }
 }
 
 test "triage-net: a listener with backlog 0 still takes a connection" {
@@ -2122,4 +2127,184 @@ test "triage-net: the watchdog counts from the last progress, not from the start
     _ = sim.run();
     // 540 ms of run, but never 200 ms without the scheduler running.
     try testing.expect(!sim.watchdogFired());
+}
+
+// ── routing tie-break: latency, then fewer hops ─────────────────────────────
+
+/// One datagram from `s` to `d`; the sink records the arrival time.
+fn routeRun(sim: *Sim, s: *Host, d: *Host, out: *Arrivals) !void {
+    try d.spawn(sink, .{ d.io(), sim, 9, out });
+    try s.spawn(burst, .{ s.io(), addr4(d, 9), 1, 1 });
+    const r = sim.run();
+    try testing.expectEqual(sched.Outcome.quiescent, r.outcome);
+}
+
+test "triage-net: between equal-latency routes the one with fewer hops wins" {
+    // s-a 9 ms + a-d 1 ms (2 hops) against s-b 1 ms + b-c 1 ms + c-d 8 ms
+    // (3 hops): both 10 ms. The 3-hop route is the one the search reaches
+    // first (its hosts are nearer), and its b-c link loses every packet, so
+    // a datagram that arrives took the 2-hop route.
+    var sim: Sim = undefined;
+    newSim(&sim, 300);
+    defer sim.deinit();
+    const s = try sim.addHost(.{});
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    const c = try sim.addHost(.{});
+    const d = try sim.addHost(.{});
+    try sim.link(s, b, .{ .latency_ns = 1 * ns_per_ms });
+    try sim.link(b, c, .{ .latency_ns = 1 * ns_per_ms, .loss_permille = 1000 });
+    try sim.link(c, d, .{ .latency_ns = 8 * ns_per_ms });
+    try sim.link(s, a, .{ .latency_ns = 9 * ns_per_ms });
+    try sim.link(a, d, .{ .latency_ns = 1 * ns_per_ms });
+    var out: Arrivals = .{};
+    try routeRun(&sim, s, d, &out);
+    try testing.expectEqual(@as(usize, 1), out.n);
+    try testing.expectEqual(10 * ns_per_ms, out.at[0]);
+}
+
+test "triage-net: a route faster by more than one nanosecond per extra hop beats the shorter one" {
+    // s-a 1 ms + a-d 9 ms (2 hops, 10 ms; the s-a link loses every packet)
+    // against s-b 4 ms + b-c 4 ms + c-d 2 ms - 2 ns (3 hops, 10 ms - 2 ns).
+    // Cost is latency plus 1 ns per hop: 10 ms + 2 ns against 10 ms + 1 ns,
+    // so the 3-hop route is taken and the datagram arrives 2 ns early.
+    var sim: Sim = undefined;
+    newSim(&sim, 301);
+    defer sim.deinit();
+    const s = try sim.addHost(.{});
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    const c = try sim.addHost(.{});
+    const d = try sim.addHost(.{});
+    try sim.link(s, a, .{ .latency_ns = 1 * ns_per_ms, .loss_permille = 1000 });
+    try sim.link(a, d, .{ .latency_ns = 9 * ns_per_ms });
+    try sim.link(s, b, .{ .latency_ns = 4 * ns_per_ms });
+    try sim.link(b, c, .{ .latency_ns = 4 * ns_per_ms });
+    try sim.link(c, d, .{ .latency_ns = 2 * ns_per_ms - 2 });
+    var out: Arrivals = .{};
+    try routeRun(&sim, s, d, &out);
+    try testing.expectEqual(@as(usize, 1), out.n);
+    try testing.expectEqual(10 * ns_per_ms - 2, out.at[0]);
+}
+
+// ── FIN to a closed socket, data after shutdown(.recv) ──────────────────────
+
+const Orphan = struct { got: usize = 0, eof_err: ?anyerror = null, shut_recv: ?anyerror = null, write_err: ?anyerror = null };
+
+fn orphanServer(io: Io) !void {
+    var l = try listen4(io, 41, .{});
+    defer l.deinit(io);
+    const s = try l.accept(io);
+    var wbuf: [8]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    try w.interface.writeAll("answer");
+    try w.interface.flush();
+    s.close(io); // clean close, nothing unread: FIN_WAIT2 orphan
+}
+
+fn orphanClient(io: Io, to: net.IpAddress, out: *Orphan, send_data: bool) !void {
+    const s = try to.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    try io.sleep(.fromMilliseconds(50), .awake); // the answer and the server's FIN are here
+    if (send_data) {
+        // Data for the closed socket: Linux answers RST (measured: the next send fails with EPIPE).
+        var wbuf: [8]u8 = undefined;
+        var w = s.writer(io, &wbuf);
+        try w.interface.writeAll("d");
+        try w.interface.flush();
+        try io.sleep(.fromMilliseconds(50), .awake);
+        var failed = false;
+        w.interface.writeAll("e") catch {
+            failed = true;
+        };
+        w.interface.flush() catch {
+            failed = true;
+        };
+        if (failed) out.write_err = w.err orelse error.WriteFailed;
+        return;
+    }
+    try s.shutdown(io, .send); // our FIN reaches the orphan: it is ACKed, not reset
+    try io.sleep(.fromMilliseconds(50), .awake);
+    if (s.shutdown(io, .recv)) |_| {} else |e| out.shut_recv = e;
+    var rbuf: [16]u8 = undefined;
+    var r = s.reader(io, &rbuf);
+    var all: [16]u8 = undefined;
+    out.got = r.interface.readSliceShort(&all) catch blk: {
+        out.eof_err = r.err;
+        break :blk 0;
+    };
+}
+
+fn orphanRun(seed: u64, send_data: bool) !Orphan {
+    var sim: Sim = undefined;
+    newSim(&sim, seed);
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    try sim.link(a, b, .{});
+    var out: Orphan = .{};
+    try b.spawn(orphanServer, .{b.io()});
+    try a.spawn(orphanClient, .{ a.io(), addr4(b, 41), &out, send_data });
+    const r = sim.run();
+    try testing.expectEqual(sched.Outcome.quiescent, r.outcome);
+    try testing.expectEqual(@as(?anyerror, null), a.failure);
+    return out;
+}
+
+test "triage-net: a FIN for a socket the application closed is ACKed, not reset" {
+    // Linux (measured 2026-12-16): after close() the peer's FIN moves the
+    // orphan FIN_WAIT2 -> TIME_WAIT; the peer sees no error and reads EOF.
+    const out = try orphanRun(310, false);
+    try testing.expectEqual(@as(?anyerror, null), out.shut_recv);
+    try testing.expectEqual(@as(?anyerror, null), out.eof_err);
+    try testing.expectEqual(@as(usize, 6), out.got);
+}
+
+test "triage-net: data for a socket the application closed is still reset" {
+    // Linux (measured): data to the FIN_WAIT2 orphan is answered with RST,
+    // the sender's next send fails.
+    const out = try orphanRun(311, true);
+    try testing.expect(out.write_err != null);
+}
+
+fn recvShutServer(io: Io, out: *[2]usize) !void {
+    var l = try listen4(io, 42, .{});
+    defer l.deinit(io);
+    const s = try l.accept(io);
+    defer s.close(io);
+    try s.shutdown(io, .recv);
+    try io.sleep(.fromMilliseconds(100), .awake); // the client's bytes arrive after the shutdown
+    var rbuf: [16]u8 = undefined;
+    var r = s.reader(io, &rbuf);
+    var buf: [16]u8 = undefined;
+    out[0] = r.interface.readSliceShort(&buf) catch 99; // queued bytes first, then end of stream
+    out[1] = r.interface.readSliceShort(&buf) catch 99;
+}
+
+fn recvShutClient(io: Io, to: net.IpAddress) !void {
+    const s = try to.connect(io, .{ .mode = .stream });
+    defer s.close(io);
+    try io.sleep(.fromMilliseconds(20), .awake);
+    var wbuf: [8]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    try w.interface.writeAll("hello");
+    try w.interface.flush();
+    try io.sleep(.fromMilliseconds(200), .awake);
+}
+
+test "triage-net: data that arrives after shutdown(.recv) is queued and read first, then end of stream" {
+    // Linux (measured 2026-12-16): SHUT_RD, then the peer sends "hello":
+    // recv gives b"hello", then b"" (and bytes queued before SHUT_RD read the same way).
+    var sim: Sim = undefined;
+    newSim(&sim, 320);
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    try sim.link(a, b, .{});
+    var out: [2]usize = .{ 7, 7 };
+    try b.spawn(recvShutServer, .{ b.io(), &out });
+    try a.spawn(recvShutClient, .{ a.io(), addr4(b, 42) });
+    _ = sim.run();
+    try testing.expectEqual(@as(usize, 5), out[0]);
+    try testing.expectEqual(@as(usize, 0), out[1]);
 }

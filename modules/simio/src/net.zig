@@ -217,6 +217,11 @@ pub const Net = struct {
     socks: std.AutoHashMapUnmanaged(u64, *Sock) = .empty,
     pipes: std.AutoArrayHashMapUnmanaged(*Pipe, void) = .empty,
     syn_seen: std.AutoHashMapUnmanaged(u64, u64) = .empty,
+    /// Streams the application closed cleanly (its FIN went out, nothing unread):
+    /// orphans in FIN_WAIT2, which ACK the peer's FIN while data still meets a
+    /// reset. A crash or a close that reset leaves no entry. Entries are kept
+    /// like the `syn_seen` tombstones (a FIN may still be in flight).
+    orphans: std.AutoHashMapUnmanaged(u64, void) = .empty,
     /// Unix socket paths: "<host id>/<path>" → the listener's sid.
     unix: std.StringHashMapUnmanaged(u64) = .empty,
     next_sid: u64 = 1,
@@ -238,6 +243,7 @@ pub const Net = struct {
         for (n.pipes.keys()) |p| freePipe(gpa, p);
         n.pipes.deinit(gpa);
         n.syn_seen.deinit(gpa);
+        n.orphans.deinit(gpa);
         var ui = n.unix.keyIterator();
         while (ui.next()) |k| gpa.free(k.*);
         n.unix.deinit(gpa);
@@ -739,7 +745,9 @@ pub const Net = struct {
             n.control(.rst, p.dst_host, p.src_host, p.dst, p.src, 0, p.from_sid);
             return;
         };
-        if (listener.accept_q.items.len >= listener.backlog) return; // the client retries
+        // Linux refuses only when the queue already holds more than `backlog`, so
+        // `backlog + 1` connections wait; the client's SYN is retried.
+        if (listener.accept_q.items.len > listener.backlog) return;
         listener.accept_q.ensureUnusedCapacity(gpa, 1) catch return;
         n.syn_seen.ensureUnusedCapacity(gpa, 1) catch return;
         n.pipes.ensureUnusedCapacity(gpa, 1) catch return;
@@ -884,8 +892,11 @@ pub const Net = struct {
 
     fn deliverSeg(n: *Net, p: *Pipe, seg: Seg) void {
         const r = n.socks.get(p.to_sid) orelse {
-            // The receiver is gone: data or a FIN for a closed socket is
-            // answered with a reset; a bare window update (an ACK) is not.
+            // The receiver is gone: data for a closed socket is answered with
+            // a reset, and so is a FIN when no orphan is left to ACK it (the
+            // host crashed); a FIN for an orphaned closed socket is ACKed, a
+            // bare window update (an ACK) is not answered.
+            if (seg.kind == .fin and n.orphans.contains(p.to_sid)) return;
             if (seg.kind == .data or seg.kind == .fin) {
                 const hosts = n.sim.hosts.items;
                 n.control(.rst, p.to_host, p.from_host, ownAddress(hosts[p.to_host], .ip4, 0), ownAddress(hosts[p.from_host], .ip4, 0), 0, p.from_sid);
@@ -893,7 +904,7 @@ pub const Net = struct {
             return;
         };
         switch (seg.kind) {
-            .data => if (!r.rx_shut) r.rx.appendSlice(n.sim.gpa, seg.data) catch {},
+            .data => r.rx.appendSlice(n.sim.gpa, seg.data) catch {}, // queued even after shutdown(.recv), as Linux
             .fin => r.rx_fin = true,
             .rst => r.err = .reset,
             .window => r.inflight -= @min(seg.n, r.inflight),
@@ -912,7 +923,7 @@ pub const Net = struct {
             local.setPort(ephemeralPort(h, .listener) orelse return error.AddressInUse);
         } else if (portTaken(h, .listener, local.getPort(), options.reuse_address)) return error.AddressInUse;
         const s = n.newSock(h, .listener, local) catch return error.SystemResources;
-        s.backlog = @max(options.kernel_backlog, 1);
+        s.backlog = options.kernel_backlog;
         s.reuse = options.reuse_address;
         _ = n.giveHandle(s) catch {
             n.destroySock(s);
@@ -1073,11 +1084,11 @@ pub const Net = struct {
         const avail = s.buffered();
         // Bytes already received come first; the error after them, as
         // Linux reports a pending socket error only once the queue is read.
-        if (s.err) |e| if (avail == 0 or s.rx_shut) return switch (e) {
+        if (s.err) |e| if (avail == 0) return switch (e) {
             .reset, .refused => error.ConnectionResetByPeer,
             .timeout => error.ConnectionTimedOut,
         };
-        if (avail > 0 and !s.rx_shut) {
+        if (avail > 0) {
             var cap: usize = 0;
             for (data) |d| cap += d.len;
             var want = @min(avail, cap);
@@ -1176,6 +1187,8 @@ pub const Net = struct {
                 // Unread data turns a close into a reset, as on Linux.
                 const kind: @FieldType(Seg, "kind") = if (s.buffered() > 0) .rst else .fin;
                 if (kind == .rst or !s.tx_shut) n.pushSeg(s.tx.?, .{ .at = 0, .kind = kind }) catch {};
+                // A clean close leaves an orphan that ACKs the peer's FIN.
+                if (kind == .fin) n.orphans.put(n.sim.gpa, s.sid, {}) catch {};
             },
             .listener => for (s.accept_q.items) |c| {
                 n.pushSeg(c.tx.?, .{ .at = 0, .kind = .rst }) catch {};

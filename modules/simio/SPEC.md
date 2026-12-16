@@ -138,7 +138,11 @@ consumer's to remove.
 - **Routed paths.** netsim delivers only between direct neighbours; simio hosts talk
   by IP across a topology. A packet follows the shortest path over netsim links; its
   latency is the sum of the edge latencies along it (jitter drawn per edge), and a
-  down edge or partition anywhere on it breaks the path. This generalizes the router-tool consumer's simulator
+  down edge or partition anywhere on it breaks the path. "Shortest" is by latency, and a
+  hop costs 1 ns on top: between routes of equal total latency the one with fewer hops wins,
+  and a route faster by at least 2 ns beats a route one hop shorter (cost = latency + 1 ns per
+  hop; the cheaper cost wins, the first one found keeps a tie; jitter and loss do not take part).
+  Pinned by two tests in `net_edge_tests.zig` (the lossy link marks which route was taken). This generalizes the router-tool consumer's simulator
   tree model (the router-tool consumer's simulator (`src/fleet.zig`) `treePath`/`pathLatencyMs`: walk to the lowest
   common ancestor and back, summing edge latencies) to any graph.
 - **Network model.** Links, latency, jitter, loss, duplication, reorder, bandwidth,
@@ -172,7 +176,20 @@ consumer's to remove.
   (`tcp_rto_min_ns`..`tcp_rto_max_ns`), partition backoff and a user timeout (a stream read that times
   out reports `error.ConnectionTimedOut`: the 0.17 `NetRead` error set has no `Timeout`), a flow-control
   window, FIN/RST on close, shutdown, seeded short reads. Data already received is read before a later
-  reset. A connection to a loopback address comes from 127.0.0.1. `SO_REUSEADDR` follows Linux (both
+  reset. A connection to a loopback address comes from 127.0.0.1.
+  **As Linux (measured on loopback 2026-12-16; owner decision):** (1) a listener with `kernel_backlog = n`
+  holds `n + 1` not yet accepted connections (n = 0, 1, 2 let 1, 2, 3 connects complete); a SYN that
+  finds the queue full is dropped and the client retries it on the SYN schedule (Linux with
+  `tcp_abort_on_overflow = 0`: the client sees a delay then a timeout, not a refusal). (2) A FIN that
+  reaches a socket the application closed cleanly (its own FIN went out, nothing unread) is ACKed: the
+  orphan goes FIN_WAIT2 to TIME_WAIT and the sender sees nothing, reads end of stream and keeps no
+  error; the orphan is not modelled further (no TIME_WAIT delay on its port). Still a reset: data that
+  reaches a closed socket (the sender's next write fails), a close with unread data, a segment for a
+  port with no socket or listener, a FIN for a socket that vanished in a crash. (3) Data that arrives
+  after `shutdown(.recv)` is queued like any data (it counts against the window, so a sender stalls once
+  the window is full). A read returns the queued bytes first, then 0 (end of stream); bytes that arrived
+  before the shutdown read the same way. A pending reset is reported after the queued bytes, as without
+  shutdown. `shutdown(.recv)` still does not end the sending side. `SO_REUSEADDR` follows Linux (both
   sockets must set it; a listener always conflicts).
 - **Datagrams and ICMP:** a receive buffer drops the overflow; an oversized datagram is truncated and
   flagged `trunc`; `MSG_PEEK` leaves it queued. ICMP echo is answered by the target's stack (ping-socket
@@ -271,9 +288,9 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
   rules, batch list handling, lookup, memory maps, watchdog arming) and 2 in `src/net_tests.zig`
   (blackholed connect: Timeout at 127 s by default, at 10 s with a 10 s `tcp_syn_timeout_ns`). The
   measurement found the connect giving up at 183 s instead of the documented SYN timeout; fixed (the give-up
-  is now scheduled at `syn_deadline`). Open: hop-count tie-break between equal-latency routes, a FIN to a
-  closed socket (RST here, ACK on Linux), data after `shutdown(.recv)`, the accept backlog bound
-  (`>=` vs Linux `>`), duplicate-copy spacing, and a targeted ICMPv6 type-byte flip. Unobservable: OOM
+  is now scheduled at `syn_deadline`). Open: duplicate-copy spacing and a targeted ICMPv6 type-byte flip. Settled by owner decision the
+  same day: the hop-count tie-break (SPEC routing rules), a FIN to a closed socket, data after
+  `shutdown(.recv)` and the accept backlog bound (the *Streams* bullet). Unobservable: OOM
   at two allocation sites, a same-instant race, a yield point and a thread-count/tick introspection.
 - **simio triage 2026-12-16, sched group:** 90 survivors of the whole-module run (sched.zig) → 75 killed /
   12 eq / 3 unobservable / 0 open. Tests added: about 45 in `src/sched_edge_tests.zig` (`sched:` — host
@@ -300,15 +317,6 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
   the code under test calls.
 
 ## Backlog / deferred
-
-- **Linux fidelity of the TCP model (owner 2026-12-16, from the mutation run's open ids 421, 481, 484/532/536):**
-  (a) a listener holds `backlog + 1` pending connections before it refuses (Linux `sk_acceptq_is_full` compares
-  with `>`; simio refuses at `>=`); (b) a FIN that reaches a socket the application has closed is ACKed (Linux:
-  the orphaned socket in FIN_WAIT2 ACKs it and goes to TIME_WAIT), not answered with RST; (c) data that arrives
-  after `shutdown(.recv)` is queued as Linux does, and the SPEC says what a read then returns. Each with a test
-  whose expected value comes from Linux behaviour, and the SPEC text.
-- **Route tie-break into the SPEC (owner 2026-12-16, open ids 293/294):** between equal-latency routes the one
-  with fewer hops wins; state it under the routing rules and pin it with a test.
 
 
 ## Anchoring
