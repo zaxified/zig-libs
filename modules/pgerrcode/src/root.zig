@@ -173,3 +173,71 @@ test "the table: well-formed codes, a class for each, a constant for each" {
     }
     try testing.expectEqual(code.all.len, constants);
 }
+
+test "a code the table lacks takes its class's rule: 00 success, 01 and 02 warning, the rest error" {
+    // (SQL standard class values; errcodes.txt: Section 00 S, 01 W, 02 W, then E)
+    try testing.expectEqual(Kind.success, kindOf("00ZZZ"));
+    try testing.expectEqual(Kind.warning, kindOf("01ZZZ"));
+    try testing.expectEqual(Kind.warning, kindOf("02ZZZ"));
+    try testing.expectEqual(Kind.err, kindOf("03ZZZ"));
+    try testing.expectEqual(Kind.err, kindOf("0AZZZ"));
+    try testing.expectEqual(Kind.err, kindOf("10ZZZ"));
+    try testing.expectEqual(Kind.err, kindOf("2QZZZ"));
+    // too short to have a class
+    try testing.expectEqual(Kind.err, kindOf(""));
+    try testing.expectEqual(Kind.err, kindOf("0"));
+    try testing.expectEqual(Kind.err, kindOf("1"));
+    // every code of the table has the kind of its class: 00 success, 01 and 02 warning, else error
+    for (code.all) |c| {
+        const want: Kind = if (std.mem.eql(u8, c.sqlstate[0..2], "00")) .success else if (std.mem.eql(u8, c.sqlstate[0..2], "01") or std.mem.eql(u8, c.sqlstate[0..2], "02")) .warning else .err;
+        try testing.expectEqual(want, c.kind);
+    }
+}
+
+test "lookups are exact: five characters, and the whole code" {
+    // a code that shares four characters with real ones is not a code
+    try testing.expect(lookup("2350Z") == null);
+    try testing.expect(lookup("2359") == null);
+    try testing.expect(lookup("") == null);
+    try testing.expect(lookup("23505 ") == null);
+    try testing.expect(lookup("23505").?.sqlstate[4] == '5');
+    try testing.expect(lookup("23P01") != null);
+    try testing.expect(lookup("23P02") == null);
+    // case matters: SQLSTATE letters are upper case
+    try testing.expect(lookup("23p01") == null);
+    // all aliases: the PL/pgSQL name, never the second macro
+    try testing.expectEqualStrings("array_subscript_error", name("2202E").?);
+    try testing.expectEqualStrings("datetime_field_overflow", name("22008").?);
+    try testing.expectEqualStrings("invalid_sql_statement_name", name("26000").?);
+    try testing.expectEqualStrings("invalid_catalog_name", name("3D000").?);
+    try testing.expectEqualStrings("invalid_schema_name", name("3F000").?);
+    try testing.expect(!lookup("3F000").?.alias);
+}
+
+test "classes: two characters are enough, fewer are not" {
+    try testing.expectEqualStrings("Integrity Constraint Violation", classOf("23").?.description);
+    try testing.expectEqualStrings("Integrity Constraint Violation", classOf("23ZZZ").?.description);
+    try testing.expect(classOf("") == null);
+    try testing.expect(classOf("3") == null);
+    try testing.expect(classOf("32505") == null);
+    try testing.expectEqualSlices(u8, "23", &classOf("23505").?.code);
+    // a class is read from the front, not from the second character
+    try testing.expect(classOf("X23") == null);
+}
+
+test "inClass: five characters against a generic code of two or more" {
+    try testing.expect(inClass("23505", code.integrity_constraint_violation));
+    try testing.expect(inClass("23505", "23"));
+    try testing.expect(inClass("23505", "23505"));
+    try testing.expect(inClass("23P01", "23000"));
+    try testing.expect(!inClass("23505", "2"));
+    try testing.expect(!inClass("23505", ""));
+    try testing.expect(!inClass("23505", "32000"));
+    try testing.expect(!inClass("23505", "24000"));
+    try testing.expect(!inClass("23505", "13000"));
+    try testing.expect(!inClass("235050", "23000"));
+    try testing.expect(!inClass("2350", "23000"));
+    try testing.expect(!inClass("", "23000"));
+    // the characters after the class never matter, those before the third do
+    try testing.expect(inClass("23ZZZ", "23AAA"));
+}
