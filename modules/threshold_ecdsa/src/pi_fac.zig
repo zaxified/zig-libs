@@ -382,6 +382,8 @@ test "cggmp24 Πfac: a twin x + N̂ of q, b or t that still fits the modulus lim
     // and fails the equations by itself. A prover grinds one of the nonces behind the commitment
     // until x + N̂ < 2^(64·L) (probability (2^(64L) - N̂)/N̂ per draw, 0.45 for the KAT N̂); then
     // the twin is used at its true value, the equations hold and only `inMultGroup` refuses it.
+    // A twin that is a pow BASE needs a non-negative exponent as well (`e`, and `z1` for q): a
+    // negative one inverts the base first and `Dm.inverse` refuses an operand >= N̂ by itself.
     var v = try tv.Vectors.load(testing.allocator);
     defer v.deinit();
     const f = tv.get(v.root(), &.{ "proofs", "fac" });
@@ -410,17 +412,18 @@ test "cggmp24 Πfac: a twin x + N̂ of q, b or t that still fits the modulus lim
             try testing.expect(tries < 2000);
             @field(nonces, spec[1]) = common.sampleHalfPm(prng.random(), &@field(rg, spec[2]));
             try proveWithNonces(ss, &aux, &data, &sec, &sk, &nonces, p);
-            if (@field(p.commitment, spec[0]).add(&aux.hat_n_int).bitLen() <= limb_bits) break;
+            if (@field(p.commitment, spec[0]).add(&aux.hat_n_int).bitLen() > limb_bits) continue;
+            tw.* = p.*;
+            @field(tw.commitment, spec[0]) = @field(p.commitment, spec[0]).add(&aux.hat_n_int);
+            const e = challenge(ss, &aux, &data, &sec, &tw.commitment);
+            tw.z1 = nonces.alpha.add(&e.mul(&sk.p));
+            tw.z2 = nonces.beta.add(&e.mul(&sk.q));
+            tw.w1 = nonces.x.add(&e.mul(&nonces.mu));
+            tw.w2 = nonces.y.add(&e.mul(&nonces.nu));
+            tw.v = nonces.r.sub(&e.mul(&nonces.nu.mul(&sk.p)));
+            if (!e.isNeg() and !tw.z1.isNeg()) break;
         }
         try testing.expect(verify(ss, &aux, &data, &sec, p));
-        tw.* = p.*;
-        @field(tw.commitment, spec[0]) = @field(p.commitment, spec[0]).add(&aux.hat_n_int);
-        const e = challenge(ss, &aux, &data, &sec, &tw.commitment);
-        tw.z1 = nonces.alpha.add(&e.mul(&sk.p));
-        tw.z2 = nonces.beta.add(&e.mul(&sk.q));
-        tw.w1 = nonces.x.add(&e.mul(&nonces.mu));
-        tw.w2 = nonces.y.add(&e.mul(&nonces.nu));
-        tw.v = nonces.r.sub(&e.mul(&nonces.nu.mul(&sk.p)));
         try testing.expect(!verify(ss, &aux, &data, &sec, tw));
     }
 }

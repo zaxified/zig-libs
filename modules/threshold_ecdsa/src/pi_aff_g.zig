@@ -453,6 +453,8 @@ test "cggmp24 Πaff-g: a twin x + N̂ of s, f or t that still fits the modulus l
     // and fails the equations by itself. A prover grinds the nonce behind the commitment until
     // x + N̂ < 2^(64·L) (probability (2^(64L) - N̂)/N̂ per draw, 0.45 for the KAT N̂); then the
     // twin is used at its true value, the equations hold and only `inMultGroup` refuses it.
+    // A twin that is a pow BASE (s, t: raised to e) needs e >= 0 as well: a negative exponent
+    // inverts the base first and `Dm.inverse` refuses an operand >= N̂ by itself.
     var v = try tv.Vectors.load(testing.allocator);
     defer v.deinit();
     const f = tv.get(v.root(), &.{ "proofs", "aff_g" });
@@ -500,19 +502,21 @@ test "cggmp24 Πaff-g: a twin x + N̂ of s, f or t that still fits the modulus l
     const specs = .{ .{ "s", "m", &hat_lx }, .{ "f", "delta", &hat_lx_eps }, .{ "t", "mu", &hat_lx } };
     inline for (specs) |spec| {
         var nonces = kat;
+        var e: Int = undefined;
         var tries: usize = 0;
         while (true) : (tries += 1) {
             try testing.expect(tries < 2000);
             @field(nonces, spec[1]) = common.sampleHalfPm(prng.random(), spec[2]);
             try proveWithNonces(ss, &aux, &data, &sec, &sk, &nonces, p);
-            if (@field(p.commitment, spec[0]).add(&aux.hat_n_int).bitLen() <= limb_bits) break;
+            if (@field(p.commitment, spec[0]).add(&aux.hat_n_int).bitLen() > limb_bits) continue;
+            tw.* = p.*;
+            @field(tw.commitment, spec[0]) = @field(p.commitment, spec[0]).add(&aux.hat_n_int);
+            e = challenge(ss, &aux, &data, &sec, &tw.commitment);
+            if (!e.isNeg()) break;
         }
         try testing.expect(verify(ss, &aux, &data, &sec, p));
         const r = try common.elemBelow(&kj.n, &nonces.r);
         const r_y = try common.elemBelow(&ki.n, &nonces.r_y);
-        tw.* = p.*;
-        @field(tw.commitment, spec[0]) = @field(p.commitment, spec[0]).add(&aux.hat_n_int);
-        const e = challenge(ss, &aux, &data, &sec, &tw.commitment);
         tw.z1 = nonces.alpha.add(&e.mul(&sk.x));
         tw.z2 = nonces.beta.add(&e.mul(&sk.y));
         tw.z3 = nonces.gamma.add(&e.mul(&nonces.m));
