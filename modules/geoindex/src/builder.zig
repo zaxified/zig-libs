@@ -437,3 +437,279 @@ test "every parent bbox encloses its children (packed R-tree invariant)" {
         }
     }
 }
+
+// ── found by the 2026-12-16 whole-module mutation run ──────────────────────
+
+test "add and addBox: each of the eight bounds is refused one step outside and accepted on the edge" {
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    try testing.expectError(error.OutOfRange, b.add(-90.0001, 0, 1));
+    try testing.expectError(error.OutOfRange, b.add(90.0001, 0, 1));
+    try testing.expectError(error.OutOfRange, b.add(0, -180.0001, 1));
+    try testing.expectError(error.OutOfRange, b.add(0, 180.0001, 1));
+    try testing.expectError(error.OutOfRange, b.addBox(-90.0001, 0, 0, 0, 1));
+    try testing.expectError(error.OutOfRange, b.addBox(0, 0, 90.0001, 0, 1));
+    try testing.expectError(error.OutOfRange, b.addBox(0, -180.0001, 0, 0, 1));
+    try testing.expectError(error.OutOfRange, b.addBox(0, 0, 0, 180.0001, 1));
+    try testing.expectError(error.InvertedBox, b.addBox(1, 0, 0, 0, 1));
+    try testing.expectError(error.InvertedBox, b.addBox(0, 1, 0, 0, 1));
+    try testing.expectError(error.NotFinite, b.addBox(0, 0, 0, std.math.nan(f64), 1));
+    try testing.expectEqual(@as(usize, 0), b.count());
+    try b.addBox(-90, -180, 90, 180, 1); // the whole globe, edges inclusive
+    try testing.expectEqual(@as(usize, 1), b.count());
+}
+
+fn headerOf(buf: []const u8) !format.Header {
+    return format.Header.load(buf);
+}
+
+test "the extents flag is set by a box with extent on either axis alone, never by a degenerate box or a point" {
+    const cases = [_][4]f64{ .{ 0, 0, 5, 0 }, .{ 0, 0, 0, 5 }, .{ 0, 0, 5, 5 } };
+    for (cases) |c| {
+        var b = Builder.init(testing.allocator);
+        defer b.deinit();
+        try b.addBox(c[0], c[1], c[2], c[3], 1);
+        const buf = try b.freeze(testing.allocator);
+        defer testing.allocator.free(buf);
+        try testing.expectEqual(format.flag_extents, (try headerOf(buf)).flags);
+    }
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    try b.addBox(3, 4, 3, 4, 1);
+    try b.add(1, 2, 2);
+    const buf = try b.freeze(testing.allocator);
+    defer testing.allocator.free(buf);
+    try testing.expectEqual(@as(u32, 0), (try headerOf(buf)).flags);
+}
+
+test "the empty index records the default fan-out" {
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    b.fanout = 3;
+    const buf = try b.freeze(testing.allocator);
+    defer testing.allocator.free(buf);
+    try testing.expectEqual(default_fanout, (try headerOf(buf)).fanout);
+}
+
+/// The i-th node record of a frozen buffer, read by the documented layout.
+const Rec = struct { leaf: bool, min_lat: f64, min_lon: f64, max_lat: f64, max_lon: f64, data: u32, child_count: u16 };
+fn recAt(buf: []const u8, i: usize) Rec {
+    const p = format.header_size + i * format.node_size_bytes;
+    return .{
+        .leaf = buf[p + format.off_flags] & format.leaf_bit != 0,
+        .min_lat = format.readF64(buf, p + format.off_min_lat),
+        .min_lon = format.readF64(buf, p + format.off_min_lon),
+        .max_lat = format.readF64(buf, p + format.off_max_lat),
+        .max_lon = format.readF64(buf, p + format.off_max_lon),
+        .data = std.mem.readInt(u32, buf[p + format.off_data ..][0..4], .little),
+        .child_count = std.mem.readInt(u16, buf[p + format.off_child_count ..][0..2], .little),
+    };
+}
+
+test "packing: every level is cut into runs of exactly `fanout` children, the last run takes the rest" {
+    // 10 leaves, fan-out 3: levels 10 -> 4 (3,3,3,1) -> 2 (3,1) -> 1 (2): 17 nodes, root last.
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    b.fanout = 3;
+    for (0..10) |i| try b.add(@floatFromInt(i), @floatFromInt(i * 2), @intCast(i));
+    const buf = try b.freeze(testing.allocator);
+    defer testing.allocator.free(buf);
+    const h = try headerOf(buf);
+    try testing.expectEqual(@as(u32, 17), h.node_count);
+    try testing.expectEqual(@as(u32, 16), h.root_index);
+    try testing.expectEqual(@as(u16, 3), h.fanout);
+    const want = [_]u16{ 3, 3, 3, 1, 3, 1, 2 };
+    const first = [_]u32{ 0, 3, 6, 9, 10, 13, 14 };
+    for (want, first, 0..) |cc, fc, k| {
+        const r = recAt(buf, 10 + k);
+        try testing.expect(!r.leaf);
+        try testing.expectEqual(cc, r.child_count);
+        try testing.expectEqual(fc, r.data);
+    }
+    for (0..10) |i| try testing.expect(recAt(buf, i).leaf);
+}
+
+/// Independent reference for the leaf order (SPEC "Hilbert order"): the grid frame is the bounding box of the item
+/// CENTRES, a centre maps to a cell floor(t * 65535) of a 65536 x 65536 grid (x = longitude, y = latitude, a
+/// zero-width axis maps to cell 0), the cell to the textbook Hilbert distance, and ties break by value, then
+/// lat, lon, max_lat, max_lon ascending.
+const RefItem = struct { lat: f64, lon: f64, max_lat: f64, max_lon: f64, value: u32, h: u32 = 0 };
+
+fn refCell(v: f64, lo: f64, hi: f64) u32 {
+    if (!(hi > lo)) return 0;
+    const s = (v - lo) / (hi - lo) * 65535.0;
+    return @intFromFloat(std.math.clamp(@floor(s), 0.0, 65535.0));
+}
+
+fn refD(x_in: u32, y_in: u32) u32 {
+    var x = x_in;
+    var y = y_in;
+    var d: u32 = 0;
+    var s: u32 = 32768;
+    while (s > 0) : (s /= 2) {
+        const rx: u32 = @intFromBool(x & s != 0);
+        const ry: u32 = @intFromBool(y & s != 0);
+        d += s * s * ((3 * rx) ^ ry);
+        if (ry == 0) {
+            if (rx == 1) {
+                x = 65535 - x;
+                y = 65535 - y;
+            }
+            std.mem.swap(u32, &x, &y);
+        }
+    }
+    return d;
+}
+
+fn refLess(_: void, a: RefItem, b: RefItem) bool {
+    if (a.h != b.h) return a.h < b.h;
+    if (a.value != b.value) return a.value < b.value;
+    if (a.lat != b.lat) return a.lat < b.lat;
+    if (a.lon != b.lon) return a.lon < b.lon;
+    if (a.max_lat != b.max_lat) return a.max_lat < b.max_lat;
+    return a.max_lon < b.max_lon;
+}
+
+fn expectLeafOrder(items: []RefItem) !void {
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    for (items) |it| {
+        if (it.lat == it.max_lat and it.lon == it.max_lon) try b.add(it.lat, it.lon, it.value) else try b.addBox(it.lat, it.lon, it.max_lat, it.max_lon, it.value);
+    }
+    const buf = try b.freeze(testing.allocator);
+    defer testing.allocator.free(buf);
+    const mid = struct {
+        fn of(lo: f64, hi: f64) f64 {
+            return lo + (hi - lo) / 2;
+        }
+    }.of;
+    var lo_lat = mid(items[0].lat, items[0].max_lat);
+    var hi_lat = lo_lat;
+    var lo_lon = mid(items[0].lon, items[0].max_lon);
+    var hi_lon = lo_lon;
+    for (items) |it| {
+        lo_lat = @min(lo_lat, mid(it.lat, it.max_lat));
+        hi_lat = @max(hi_lat, mid(it.lat, it.max_lat));
+        lo_lon = @min(lo_lon, mid(it.lon, it.max_lon));
+        hi_lon = @max(hi_lon, mid(it.lon, it.max_lon));
+    }
+    for (items) |*it| it.h = refD(refCell(mid(it.lon, it.max_lon), lo_lon, hi_lon), refCell(mid(it.lat, it.max_lat), lo_lat, hi_lat));
+    std.mem.sort(RefItem, items, {}, refLess);
+    for (items, 0..) |it, i| {
+        const r = recAt(buf, i);
+        try testing.expect(r.leaf);
+        try testing.expectEqual(it.value, r.data);
+        try testing.expectEqual(it.lat, r.min_lat);
+        try testing.expectEqual(it.lon, r.min_lon);
+        try testing.expectEqual(it.max_lat, r.max_lat);
+        try testing.expectEqual(it.max_lon, r.max_lon);
+    }
+}
+
+test "leaf order: the four corners of the frame come out in Hilbert order, whatever order they were added" {
+    // x = longitude, y = latitude; the curve visits (0,0), (0,1), (1,1), (1,0).
+    var items = [_]RefItem{
+        .{ .lat = 0, .lon = 1, .max_lat = 0, .max_lon = 1, .value = 20 }, // x=1, y=0: last
+        .{ .lat = 1, .lon = 0, .max_lat = 1, .max_lon = 0, .value = 10 }, // x=0, y=1: second
+        .{ .lat = 0, .lon = 0, .max_lat = 0, .max_lon = 0, .value = 40 }, // origin: first
+        .{ .lat = 1, .lon = 1, .max_lat = 1, .max_lon = 1, .value = 30 }, // third
+    };
+    var b = Builder.init(testing.allocator);
+    defer b.deinit();
+    for (items) |it| try b.add(it.lat, it.lon, it.value);
+    const buf = try b.freeze(testing.allocator);
+    defer testing.allocator.free(buf);
+    const want = [_]u32{ 40, 10, 30, 20 };
+    for (want, 0..) |v, i| try testing.expectEqual(v, recAt(buf, i).data);
+    try expectLeafOrder(&items);
+}
+
+test "leaf order equals the reference for random points and boxes, a zero-width axis, and same-cell ties" {
+    var prng = std.Random.DefaultPrng.init(0x6e0_1de5);
+    const rnd = prng.random();
+    var list: std.ArrayListUnmanaged(RefItem) = .empty;
+    defer list.deinit(testing.allocator);
+
+    // Random mix: points and boxes.
+    for (0..300) |i| {
+        const lat = rnd.float(f64) * 170.0 - 85.0;
+        const lon = rnd.float(f64) * 350.0 - 175.0;
+        if (i % 3 == 0) {
+            try list.append(testing.allocator, .{ .lat = lat, .lon = lon, .max_lat = lat + rnd.float(f64) * 5, .max_lon = lon + rnd.float(f64) * 5, .value = @intCast(i) });
+        } else try list.append(testing.allocator, .{ .lat = lat, .lon = lon, .max_lat = lat, .max_lon = lon, .value = @intCast(i) });
+    }
+    try expectLeafOrder(list.items);
+
+    // One meridian: the longitude axis has zero width.
+    list.clearRetainingCapacity();
+    for (0..40) |i| try list.append(testing.allocator, .{ .lat = @as(f64, @floatFromInt(i)) * 2.0 - 40.0, .lon = 10, .max_lat = @as(f64, @floatFromInt(i)) * 2.0 - 40.0, .max_lon = 10, .value = @intCast(100 - i) });
+    try expectLeafOrder(list.items);
+    // One parallel: the latitude axis has zero width.
+    list.clearRetainingCapacity();
+    for (0..40) |i| try list.append(testing.allocator, .{ .lat = 7, .lon = @as(f64, @floatFromInt(i)) * 3.0 - 60.0, .max_lat = 7, .max_lon = @as(f64, @floatFromInt(i)) * 3.0 - 60.0, .value = @intCast(100 - i) });
+    try expectLeafOrder(list.items);
+
+    // Items that fall into one grid cell (the frame spans the globe, a cell is ~0.0055 degrees): every
+    // tie-break level in turn.
+    list.clearRetainingCapacity();
+    try list.append(testing.allocator, .{ .lat = -90, .lon = -180, .max_lat = -90, .max_lon = -180, .value = 1 });
+    try list.append(testing.allocator, .{ .lat = 90, .lon = 180, .max_lat = 90, .max_lon = 180, .value = 2 });
+    const eps = 1e-7;
+    // differ in value only
+    try list.append(testing.allocator, .{ .lat = 10, .lon = 20, .max_lat = 10, .max_lon = 20, .value = 9 });
+    try list.append(testing.allocator, .{ .lat = 10, .lon = 20, .max_lat = 10, .max_lon = 20, .value = 5 });
+    // same value, differ in lat / in lon (the centres stay in the cell)
+    try list.append(testing.allocator, .{ .lat = 10 + eps, .lon = 20, .max_lat = 10 + eps, .max_lon = 20, .value = 5 });
+    try list.append(testing.allocator, .{ .lat = 10, .lon = 20 + eps, .max_lat = 10, .max_lon = 20 + eps, .value = 5 });
+    try list.append(testing.allocator, .{ .lat = 10 - eps, .lon = 20 + 2 * eps, .max_lat = 10 - eps, .max_lon = 20 + 2 * eps, .value = 5 });
+    // same value and minimum corner, differ in the maximum corner
+    try list.append(testing.allocator, .{ .lat = 30.1, .lon = 40.1, .max_lat = 30.1 + 2 * eps, .max_lon = 40.1 + 2 * eps, .value = 6 });
+    try list.append(testing.allocator, .{ .lat = 30.1, .lon = 40.1, .max_lat = 30.1 + eps, .max_lon = 40.1 + 2 * eps, .value = 6 });
+    try list.append(testing.allocator, .{ .lat = 30.1, .lon = 40.1, .max_lat = 30.1 + eps, .max_lon = 40.1 + eps, .value = 6 });
+    try list.append(testing.allocator, .{ .lat = 30.1, .lon = 40.1, .max_lat = 30.1 + 2 * eps, .max_lon = 40.1 + eps, .value = 6 });
+    try expectLeafOrder(list.items);
+}
+
+test "gridCoord: the cell of a value in a frame, the edges of the frame, and a zero-width frame" {
+    try testing.expectEqual(@as(u32, 0), gridCoord(3.0, 3.0, 3.0)); // zero width: cell 0, no division by zero
+    try testing.expectEqual(@as(u32, 0), gridCoord(7.0, 7.0, 7.0));
+    try testing.expectEqual(@as(u32, 0), gridCoord(0.0, 0.0, 10.0));
+    try testing.expectEqual(@as(u32, 65535), gridCoord(10.0, 0.0, 10.0));
+    // The middle of the frame is floor(0.5 * 65535) = 32767; a frame that starts below zero shifts the value.
+    try testing.expectEqual(@as(u32, 32767), gridCoord(5.0, 0.0, 10.0));
+    try testing.expectEqual(@as(u32, 32767), gridCoord(-5.0, -10.0, 0.0));
+    try testing.expectEqual(@as(u32, 16383), gridCoord(2.5, 0.0, 10.0)); // floor(0.25 * 65535) = 16383
+}
+
+test "leaf order: the frame is the box of the item CENTRES, also when the first item is a large rectangle" {
+    var prng = std.Random.DefaultPrng.init(0x31f);
+    const rnd = prng.random();
+    var items: [12]RefItem = undefined;
+    items[0] = .{ .lat = 0, .lon = 0, .max_lat = 60, .max_lon = 60, .value = 1 }; // centre (30, 30)
+    for (items[1..], 0..) |*it, i| {
+        const lat = 30 + rnd.float(f64) * 30;
+        const lon = 30 + rnd.float(f64) * 30;
+        it.* = .{ .lat = lat, .lon = lon, .max_lat = lat, .max_lon = lon, .value = @intCast(i + 2) };
+    }
+    try expectLeafOrder(&items);
+    // The same with the large rectangle last and a longitude-only extent first.
+    var items2: [12]RefItem = undefined;
+    items2[0] = .{ .lat = 45, .lon = 0, .max_lat = 45, .max_lon = 80, .value = 1 }; // centre (45, 40)
+    for (items2[1..], 0..) |*it, i| {
+        const lat = 40 + rnd.float(f64) * 20;
+        const lon = 40 + rnd.float(f64) * 30;
+        it.* = .{ .lat = lat, .lon = lon, .max_lat = lat, .max_lon = lon, .value = @intCast(i + 2) };
+    }
+    try expectLeafOrder(&items2);
+}
+
+test "leaf order: equal value and minimum latitude, ordered by minimum longitude before the maximum corner" {
+    const eps = 1e-7;
+    var items = [_]RefItem{
+        .{ .lat = -90, .lon = -180, .max_lat = -90, .max_lon = -180, .value = 1 },
+        .{ .lat = 90, .lon = 180, .max_lat = 90, .max_lon = 180, .value = 2 },
+        .{ .lat = 10, .lon = 20 + eps, .max_lat = 10 + eps, .max_lon = 20 + 2 * eps, .value = 8 },
+        .{ .lat = 10, .lon = 20, .max_lat = 10 + 2 * eps, .max_lon = 20 + 2 * eps, .value = 8 },
+    };
+    try expectLeafOrder(&items);
+}

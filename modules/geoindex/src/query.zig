@@ -1176,3 +1176,225 @@ test "Ranker.box is a lower bound on the distance to every point inside the box,
         }
     }
 }
+
+// ── found by the 2026-12-16 whole-module mutation run ──────────────────────
+
+fn freezeItems(fanout: u16, points: []const builder.Point, boxes: []const [5]f64) ![]u8 {
+    var b = builder.Builder.init(testing.allocator);
+    defer b.deinit();
+    b.fanout = fanout;
+    for (points) |p| try b.add(p.lat, p.lon, p.value);
+    for (boxes) |x| try b.addBox(x[0], x[1], x[2], x[3], @intFromFloat(x[4]));
+    return b.freeze(testing.allocator);
+}
+
+test "Match.isPoint: a rectangle with extent on one axis only is not a point" {
+    const buf = try freezeItems(16, &.{.{ .lat = 1, .lon = 1, .value = 1 }}, &.{ .{ 0, 0, 0, 5, 2 }, .{ 0, 0, 5, 0, 3 } });
+    defer testing.allocator.free(buf);
+    const f = try Frozen.load(buf);
+    var out: [4]Match = undefined;
+    const r = try f.bbox(-90, 90, -180, 180, &out, .{});
+    try testing.expectEqual(@as(usize, 3), r.items.len);
+    for (r.items) |m| try testing.expectEqual(m.value == 1, m.isPoint());
+}
+
+test "bbox: an empty result buffer and an empty index are told apart whatever the rectangle" {
+    const buf = try freezeItems(16, &.{.{ .lat = 10, .lon = 10, .value = 1 }}, &.{});
+    defer testing.allocator.free(buf);
+    const f = try Frozen.load(buf);
+    var none: [0]Match = undefined;
+    // Nothing matches, but there was no room to say so: a capacity truncation.
+    try testing.expectEqual(BboxStatus.truncated_capacity, (try f.bbox(50, 60, 50, 60, &none, .{})).status);
+    // A point outside the rectangle is not reported, even when the root is that leaf.
+    var one: [1]Match = undefined;
+    const miss = try f.bbox(50, 60, 50, 60, &one, .{});
+    try testing.expectEqual(@as(usize, 0), miss.items.len);
+    try testing.expectEqual(BboxStatus.complete, miss.status);
+
+    const empty = try freezeItems(16, &.{}, &.{});
+    defer testing.allocator.free(empty);
+    const e = try Frozen.load(empty);
+    try testing.expectEqual(BboxStatus.complete, (try e.bbox(-90, 90, -180, 180, &none, .{})).status);
+    try testing.expectEqual(BboxStatus.complete, (try e.bbox(-90, 90, -180, 180, &one, .{})).status);
+}
+
+test "bbox: a wrapping rectangle stops at the first half that truncated, and the visit budget is shared by both halves" {
+    // Two points east of 100 degrees, one west of -100.
+    const east2 = try freezeItems(16, &.{ .{ .lat = 0, .lon = 150, .value = 1 }, .{ .lat = 0, .lon = 160, .value = 2 } }, &.{});
+    defer testing.allocator.free(east2);
+    var one: [1]Match = undefined;
+    const cut = try (try Frozen.load(east2)).bbox(-90, 90, 100, -100, &one, .{});
+    try testing.expectEqual(@as(usize, 1), cut.items.len);
+    try testing.expectEqual(BboxStatus.truncated_capacity, cut.status);
+
+    const both = try freezeItems(16, &.{ .{ .lat = 0, .lon = 150, .value = 1 }, .{ .lat = 0, .lon = -150, .value = 2 } }, &.{});
+    defer testing.allocator.free(both);
+    const f = try Frozen.load(both);
+    var out: [4]Match = undefined;
+    // East pass: the root and the east leaf (2 nodes). West pass: the root and the west leaf (2 more).
+    const full = try f.bbox(-90, 90, 100, -100, &out, .{ .max_visited = 4 });
+    try testing.expectEqual(BboxStatus.complete, full.status);
+    try testing.expectEqual(@as(usize, 2), full.items.len);
+    const short = try f.bbox(-90, 90, 100, -100, &out, .{ .max_visited = 3 });
+    try testing.expectEqual(BboxStatus.truncated_budget, short.status);
+    try testing.expectEqual(@as(usize, 1), short.items.len);
+}
+
+test "within: an empty buffer is a capacity truncation even when nothing is in range; the visit budget is exact; a node with too many children overflows the stack" {
+    const buf = try freezeItems(16, &.{ .{ .lat = 0, .lon = 0.1, .value = 1 }, .{ .lat = 0, .lon = 0.2, .value = 2 } }, &.{});
+    defer testing.allocator.free(buf);
+    const f = try Frozen.load(buf);
+    var none: [0]Neighbor = undefined;
+    try testing.expectEqual(WithinStatus.truncated_capacity, (try f.within(60, 60, 1, &none, .{})).status);
+    var out: [4]Neighbor = undefined;
+    // The root is decoded (1), then the next pop would be the 2nd node: a budget of 1 stops right there.
+    const one = try f.within(0, 0, 1, &out, .{ .max_visited = 1 });
+    try testing.expectEqual(WithinStatus.truncated_budget, one.status);
+    try testing.expectEqual(@as(usize, 0), one.items.len);
+    const all = try f.within(0, 0, 1, &out, .{ .max_visited = 3 });
+    try testing.expectEqual(WithinStatus.complete, all.status);
+    try testing.expectEqual(@as(usize, 2), all.items.len);
+
+    // 5000 leaves under one root of fan-out 65535: more children than the 4096-entry stack.
+    var b = builder.Builder.init(testing.allocator);
+    defer b.deinit();
+    b.fanout = builder.fanout_max;
+    for (0..5000) |i| try b.add(@as(f64, @floatFromInt(i)) * 0.001, 0, @intCast(i));
+    const big = try b.freeze(testing.allocator);
+    defer testing.allocator.free(big);
+    const fb = try Frozen.load(big);
+    try testing.expectError(error.StackOverflow, fb.within(2.5, 0, 10, &out, .{ .max_visited = 0 }));
+}
+
+test "knn: a result buffer shorter than k caps the answer, and k = 0 needs no scratch" {
+    var pts: [6]builder.Point = undefined;
+    for (&pts, 0..) |*p, i| p.* = .{ .lat = @floatFromInt(i), .lon = 0, .value = @intCast(i) };
+    const buf = try build(&pts);
+    defer testing.allocator.free(buf);
+    const f = try Frozen.load(buf);
+    var scratch: [64]HeapEntry = undefined;
+    var out: [3]Neighbor = undefined;
+    const r = try f.knn(0, 0, 10, &out, &scratch, .{});
+    try testing.expectEqual(@as(usize, 3), r.items.len);
+    try testing.expectEqual(KnnStatus.complete, r.status);
+    for (r.items, 0..) |n, i| try testing.expectEqual(@as(u32, @intCast(i)), n.value);
+    var no_scratch: [0]HeapEntry = undefined;
+    const z = try f.knn(0, 0, 0, &out, &no_scratch, .{});
+    try testing.expectEqual(@as(usize, 0), z.items.len);
+    try testing.expectEqual(KnnStatus.complete, z.status);
+}
+
+test "knnScratchLen: the documented bound, by hand, and it is always enough" {
+    // min(n, k+1) + n / max(1, fanout-1) + fanout + 8, capped at n + fanout + 8.
+    try testing.expectEqual(@as(usize, 101), knnScratchLen(10, 16, 1000)); // 11 + 66 + 24
+    try testing.expectEqual(@as(usize, 29), knnScratchLen(100, 16, 5)); // 5 + 0 + 24
+    try testing.expectEqual(@as(usize, 25), knnScratchLen(0, 16, 3)); // 1 + 0 + 24
+    try testing.expectEqual(@as(usize, 110), knnScratchLen(1000, 2, 100)); // 100 + 100 + 10 = 210, capped at 100 + 10
+    // Asking for every item (a frontier never holds more than the number of leaves), exactly that much
+    // scratch answers, for several fan-outs.
+    var pts: [300]builder.Point = undefined;
+    for (&pts, 0..) |*p, i| p.* = .{ .lat = @as(f64, @floatFromInt(i % 17)) * 3 - 24, .lon = @as(f64, @floatFromInt(i / 17)) * 7 - 60, .value = @intCast(i) };
+    for ([_]u16{ 2, 3, 4, 16 }) |fan| {
+        const buf = try freezeItems(fan, &pts, &.{});
+        defer testing.allocator.free(buf);
+        const f = try Frozen.load(buf);
+        for ([_]usize{300}) |k| {
+            const scratch = try testing.allocator.alloc(HeapEntry, knnScratchLen(k, fan, 300));
+            defer testing.allocator.free(scratch);
+            const out = try testing.allocator.alloc(Neighbor, k);
+            defer testing.allocator.free(out);
+            const r = try f.knn(1, 2, k, out, scratch, .{ .max_visited = 0 });
+            try testing.expectEqual(k, r.items.len);
+        }
+    }
+}
+
+test "knn and within report a rectangle's own corners, measure to its nearest point, and break exact ties by value, lat, lon" {
+    // Rectangles, so that the root is an internal node and the leaf entries are built from node views.
+    const buf = try freezeItems(16, &.{}, &.{ .{ 10, 20, 12, 25, 1 }, .{ 30, 40, 31, 42, 2 }, .{ 0, 5, 10, 5, 3 } });
+    defer testing.allocator.free(buf);
+    const f = try Frozen.load(buf);
+    var scratch: [64]HeapEntry = undefined;
+    var out: [3]Neighbor = undefined;
+    const r = try f.knn(11, 22, 3, &out, &scratch, .{});
+    try testing.expectEqual(@as(u32, 1), r.items[0].value); // the query is inside rectangle 1
+    try testing.expectEqual(@as(f64, 0), r.items[0].dist2);
+    try testing.expectEqual(@as(f64, 10), r.items[0].lat);
+    try testing.expectEqual(@as(f64, 20), r.items[0].lon);
+    try testing.expectEqual(@as(f64, 12), r.items[0].max_lat);
+    try testing.expectEqual(@as(f64, 25), r.items[0].max_lon);
+    // The vertical segment lon = 5, lat 0..10: the query (5, 5) lies ON it, distance 0 (not 5, the distance to its corner).
+    var wout: [3]Neighbor = undefined;
+    const w = try f.within(5, 5, 0.5, &wout, .{});
+    try testing.expectEqual(@as(usize, 1), w.items.len);
+    try testing.expectEqual(@as(u32, 3), w.items[0].value);
+    try testing.expectEqual(@as(f64, 0), w.items[0].dist2);
+    const k1 = try f.knn(5, 5, 1, &out, &scratch, .{});
+    try testing.expectEqual(@as(u32, 3), k1.items[0].value);
+    try testing.expectEqual(@as(f64, 0), k1.items[0].dist2);
+    try testing.expectEqual(@as(f64, 10), k1.items[0].max_lat);
+    try testing.expectEqual(@as(f64, 5), k1.items[0].max_lon);
+
+    // Four points at the same distance 1 from the origin, one value: lat ascending, then lon ascending.
+    const ties = try freezeItems(16, &.{
+        .{ .lat = 1, .lon = 0, .value = 7 },
+        .{ .lat = 0, .lon = 1, .value = 7 },
+        .{ .lat = -1, .lon = 0, .value = 7 },
+        .{ .lat = 0, .lon = -1, .value = 7 },
+    }, &.{});
+    defer testing.allocator.free(ties);
+    var tout: [4]Neighbor = undefined;
+    const t = try (try Frozen.load(ties)).knn(0, 0, 4, &tout, &scratch, .{});
+    const want = [_][2]f64{ .{ -1, 0 }, .{ 0, -1 }, .{ 0, 1 }, .{ 1, 0 } };
+    try testing.expectEqual(@as(usize, 4), t.items.len);
+    for (want, t.items) |wl, n| {
+        try testing.expectEqual(wl[0], n.lat);
+        try testing.expectEqual(wl[1], n.lon);
+    }
+}
+
+test "knn: internal nodes are keyed by their lower bound, so a nearby point is reached within the budget a best-first search needs" {
+    // 16 points clustered near (10, -100) fill the first leaf group; one point far away at the end of the curve
+    // forms the second group. A query inside the cluster needs: the root, the cluster node, the nearest point.
+    var pts: [17]builder.Point = undefined;
+    for (pts[0..16], 0..) |*p, i| p.* = .{ .lat = 10 + @as(f64, @floatFromInt(i / 4)) * 0.1, .lon = -100 + @as(f64, @floatFromInt(i % 4)) * 0.1, .value = @intCast(i) };
+    pts[16] = .{ .lat = -60, .lon = 170, .value = 99 };
+    const buf = try build(&pts);
+    defer testing.allocator.free(buf);
+    const f = try Frozen.load(buf);
+    var scratch: [64]HeapEntry = undefined;
+    var out: [1]Neighbor = undefined;
+    const r = try f.knn(10.01, -99.99, 1, &out, &scratch, .{ .max_visited = 3 });
+    try testing.expectEqual(KnnStatus.complete, r.status);
+    try testing.expectEqual(@as(usize, 1), r.items.len);
+    try testing.expectEqual(@as(u32, 0), r.items[0].value);
+}
+
+test "great-circle: antipodal points are half a circumference apart, not NaN" {
+    var lat: f64 = 5;
+    while (lat < 85) : (lat += 7.5) {
+        const buf = try freezeItems(16, &.{.{ .lat = -lat, .lon = 180, .value = 1 }}, &.{});
+        defer testing.allocator.free(buf);
+        const f = try Frozen.load(buf);
+        var scratch: [8]HeapEntry = undefined;
+        var out: [1]Neighbor = undefined;
+        const r = try f.knn(lat, 0, 1, &out, &scratch, .{ .metric = .great_circle });
+        try testing.expectEqual(@as(usize, 1), r.items.len);
+        // pi * 6371000 m
+        try testing.expectApproxEqAbs(@as(f64, 20015086.796), r.items[0].dist(), 1.0);
+    }
+}
+
+test "haversine of antipodal and near-antipodal points stays finite and equals pi * R" {
+    var prng = std.Random.DefaultPrng.init(0xa17);
+    const rnd = prng.random();
+    for (0..3000) |_| {
+        const lat = rnd.float(f64) * 180.0 - 90.0;
+        const lon = rnd.float(f64) * 360.0 - 180.0;
+        const rk = Ranker.init(.great_circle, lat, lon);
+        const alon = if (lon > 0) lon - 180.0 else lon + 180.0;
+        const d = rk.sphere(-lat, alon);
+        try testing.expect(!std.math.isNan(d));
+        try testing.expectApproxEqAbs(@as(f64, 20015086.796), d, 5.0);
+    }
+}
