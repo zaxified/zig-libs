@@ -1663,7 +1663,9 @@ pglogrepl and Npgsql's replication API) — and query-level tracing (`trace.Even
 - **libpq's event procs and PGresult builders** (`PQregisterEventProc`, `PQinstanceData`, …,
   `PQmakeEmptyPGresult`, `PQsetvalue`, …) are `subsumed`: a caller keeps its own state in its
   own types around `Conn` and `Result`, and `Result` is a plain struct with public fields.
-- **An SQLSTATE table:** libpq has none either. The five-character code is passed through.
+- **An SQLSTATE table:** libpq has none either. The five-character code is passed through;
+  the table of names is the module [`pgerrcode`](../pgerrcode/SPEC.md) (as Go's pgerrcode sits
+  beside pgx). *Never here.*
 - **A blocking flag and the socket** (`PQsetnonblocking`, `PQisnonblocking`, `PQsocket`):
   `std.Io` decides whether a call blocks the thread, and an evented `Io` never does; waiting
   goes through `consumeInput` / `waitNotification` with a bound. *Never.*

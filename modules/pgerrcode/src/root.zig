@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: MIT
+
+//! pgerrcode — PostgreSQL's SQLSTATE codes by name: a constant per code
+//! (`pgerrcode.code.unique_violation` is "23505"), the condition name of a
+//! code the server sent, its class and the class's description, and whether
+//! it is an error, a warning or a success.
+//!
+//!     if (std.mem.eql(u8, &se.sqlstate.code, pgerrcode.code.unique_violation)) …
+//!     if (pgerrcode.inClass(&se.sqlstate.code, pgerrcode.code.integrity_constraint_violation)) …
+//!     log.warn("{s}", .{pgerrcode.name(&se.sqlstate.code) orelse "unknown"});
+//!
+//! `pg` passes the five characters through as libpq does (its SPEC refuses a
+//! table); this module is the table, as Go's `pgerrcode` sits beside pgx. The
+//! codes are generated from PostgreSQL's own list (`src/codes.zig`, recipe
+//! `tools/gen-codes.py`), at the release `pg` follows. No dependency: a code
+//! is a five-byte string, wherever it came from.
+
+const std = @import("std");
+
+pub const meta = .{
+    .doc = "PostgreSQL SQLSTATE codes by name: a constant per code, the condition name of a code, its class with the class's description, error/warning/success; generated from PostgreSQL's errcodes.txt (REL_19_0); Go's pgerrcode and psycopg.errors as the model",
+    .platform_note = "any",
+    .targets = .{.linux64},
+    .platform = .any,
+    .role = .util,
+    .concurrency = .reentrant,
+    .model_after = "jackc/pgerrcode (Go: a constant per SQLSTATE beside pgx); psycopg.errors.lookup (a code to its condition name); PL/pgSQL's condition names (plerrcodes.h) for the names",
+    .deps = .{},
+};
+
+pub const Kind = enum { success, warning, err };
+
+pub const Code = struct {
+    sqlstate: [5]u8,
+    kind: Kind,
+    /// The PL/pgSQL condition name (`unique_violation`), or for an alias
+    /// the C macro's name without `ERRCODE_`, lower-cased. Not unique: five
+    /// names belong to two codes each (`string_data_right_truncation` is the
+    /// warning 01004 and the error 22001); the constants in `code` are.
+    name: []const u8,
+    /// A second C name for a code listed again under its PL/pgSQL name.
+    alias: bool,
+};
+
+pub const Class = struct {
+    code: [2]u8,
+    /// errcodes.txt's description, without its parenthesized remark:
+    /// "Integrity Constraint Violation".
+    description: []const u8,
+};
+
+/// The generated table: `code.all`, `code.classes`, `code.release`, and one
+/// constant per code named after PostgreSQL's C macro without `ERRCODE_`.
+pub const code = @import("codes.zig");
+
+/// The code's entry (the one with a PL/pgSQL name where there are two), or
+/// null for a code PostgreSQL does not define (an extension's, a newer
+/// release's, a malformed one).
+pub fn lookup(sqlstate: []const u8) ?*const Code {
+    if (sqlstate.len != 5) return null;
+    var alias: ?*const Code = null;
+    for (&code.all) |*c| {
+        if (!std.mem.eql(u8, &c.sqlstate, sqlstate)) continue;
+        if (!c.alias) return c;
+        alias = alias orelse c;
+    }
+    return alias;
+}
+
+/// The condition name of a code: "23505" → "unique_violation".
+pub fn name(sqlstate: []const u8) ?[]const u8 {
+    return if (lookup(sqlstate)) |c| c.name else null;
+}
+
+/// The class of a code (its first two characters), if PostgreSQL defines it.
+pub fn classOf(sqlstate: []const u8) ?*const Class {
+    if (sqlstate.len < 2) return null;
+    for (&code.classes) |*k| if (std.mem.eql(u8, &k.code, sqlstate[0..2])) return k;
+    return null;
+}
+
+/// Success, warning or error. A code the table lacks takes its class's
+/// rule (the SQL standard's: class 00 success, 01 and 02 warnings), and any
+/// other code is an error.
+pub fn kindOf(sqlstate: []const u8) Kind {
+    if (lookup(sqlstate)) |c| return c.kind;
+    if (sqlstate.len >= 2 and sqlstate[0] == '0') switch (sqlstate[1]) {
+        '0' => return .success,
+        '1', '2' => return .warning,
+        else => {},
+    };
+    return .err;
+}
+
+/// Whether `sqlstate` is in the class of `generic` (any code of the class,
+/// usually its `…000` constant): `inClass(state, code.integrity_constraint_violation)`.
+pub fn inClass(sqlstate: []const u8, generic: []const u8) bool {
+    return sqlstate.len == 5 and generic.len >= 2 and std.mem.eql(u8, sqlstate[0..2], generic[0..2]);
+}
+
+// ── tests ─────────────────────────────────────────────────────────────────────
+//
+// The names are checked against a running server by `tools/interop.zig`
+// (PL/pgSQL raises each condition by name, the server reports its SQLSTATE).
+// These tests check the table's own shape and the lookups.
+
+const testing = std.testing;
+
+test "names of codes, aliases behind their PL/pgSQL name" {
+    try testing.expectEqualStrings("unique_violation", name("23505").?);
+    try testing.expectEqualStrings("foreign_key_violation", name(code.foreign_key_violation).?);
+    try testing.expectEqualStrings("query_canceled", name("57014").?);
+    try testing.expectEqualStrings("lock_not_available", name("55P03").?);
+    // 34000 is listed twice; the PL/pgSQL name wins over the second macro
+    try testing.expectEqualStrings("invalid_cursor_name", name("34000").?);
+    try testing.expectEqualStrings(code.invalid_cursor_name, code.undefined_cursor);
+    // one condition name, two codes: the constants keep them apart
+    try testing.expectEqualStrings("01004", code.warning_string_data_right_truncation);
+    try testing.expectEqualStrings("22001", code.string_data_right_truncation);
+    try testing.expectEqualStrings("string_data_right_truncation", name("01004").?);
+    try testing.expect(name("ZZ999") == null);
+    try testing.expect(name("2350") == null);
+    try testing.expect(name("235050") == null);
+}
+
+test "classes and kinds" {
+    try testing.expectEqualStrings("Integrity Constraint Violation", classOf("23505").?.description);
+    try testing.expectEqualStrings("System Error", classOf("58030").?.description);
+    try testing.expect(classOf("ZZ000") == null);
+    try testing.expect(classOf("2") == null);
+    try testing.expectEqual(Kind.success, kindOf("00000"));
+    try testing.expectEqual(Kind.warning, kindOf("01004"));
+    try testing.expectEqual(Kind.warning, kindOf("02000"));
+    try testing.expectEqual(Kind.err, kindOf("23505"));
+    // not in the table: by class
+    try testing.expectEqual(Kind.warning, kindOf("01ZZZ"));
+    try testing.expectEqual(Kind.err, kindOf("ZZ999"));
+    try testing.expect(inClass("23505", code.integrity_constraint_violation));
+    try testing.expect(!inClass("22001", code.integrity_constraint_violation));
+    try testing.expect(!inClass("23", code.integrity_constraint_violation));
+}
+
+test "the table: well-formed codes, a class for each, a constant for each" {
+    for (code.all) |c| {
+        for (c.sqlstate) |ch| try testing.expect(std.ascii.isDigit(ch) or std.ascii.isUpper(ch));
+        try testing.expect(classOf(&c.sqlstate) != null);
+        // every class's generic code is a success, warning or error as the class says
+        try testing.expectEqual(c.kind, kindOf(&c.sqlstate));
+        const first = lookup(&c.sqlstate).?;
+        try testing.expect(!first.alias);
+    }
+    // every class has codes, and its generic `…000` one, except class 10
+    // (XQuery Error), which PostgreSQL lists with 10608 alone
+    for (code.classes) |k| {
+        var n: usize = 0;
+        for (code.all) |c| n += @intFromBool(inClass(&c.sqlstate, &k.code));
+        try testing.expect(n > 0);
+        try testing.expect(lookup(&(k.code ++ "000".*)) != null or std.mem.eql(u8, &k.code, "10"));
+    }
+    // every constant names a code in the table, and every table row has one
+    const info = @typeInfo(code).@"struct";
+    var constants: usize = 0;
+    inline for (info.decl_names) |d| {
+        const v = @field(code, d);
+        if (@TypeOf(v) == *const [5:0]u8) {
+            constants += 1;
+            try testing.expect(lookup(v) != null);
+        }
+    }
+    try testing.expectEqual(code.all.len, constants);
+}
