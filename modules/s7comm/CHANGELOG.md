@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** tests only: a scripted peer drives the S7CommPlus client through hostile and boundary replies (wrong opcode, function or sequence number, short replies, exact-fit buffers, integrity stamping, receive-buffer compaction) and the responder's argument and size checks; the VLQ cursor and the blob bound of the S7CommPlus value codec are pinned.
+
 - **2026-12-15** — **NO CONSUMER-VISIBLE CHANGE:** whole-module mutation run (1584 mutants, 16 files): 1479 killed, 48 equivalent, 57 open. About 80 new tests pin framing limits and exact-fit buffers (TPKT, COTP, S7 header, items, variable lists), userdata and block-service layouts, the block-transfer decoders, the responder's download/upload sequencing and fragment limits, the client's fragment ceilings and reply-shape checks, TCP transport reads and writes, and the S7CommPlus value codec bounds. No production code changed; the survivors that stay open are listed in SPEC.md Verification.
 
 - **2026-12-04** — **NO CONSUMER-VISIBLE CHANGE:** `DateTime.weekdayOf` and the day-of-month check of `DateTime.validate` use `datefmt.isoWeekday` / `datefmt.daysInMonth` instead of private copies (duplicate-code pass); same results for every month 1..12 (a month outside 1..12 used to trap in `weekdayOf`). New dependency: `datefmt`.

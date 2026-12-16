@@ -981,6 +981,12 @@ test "cursor and skipper: consumed octets, element widths, depth and size limits
     var cur = Cursor{ .bytes = &[_]u8{ 0x82, 0x2C, 0x55 } };
     try testing.expectEqual(@as(u32, 300), try cur.varUint(u32, 5));
     try testing.expectEqual(@as(u8, 0x55), try cur.byte());
+    // A signed VLQ consumes its octets too: 5, then -65 (0xFF 0x3F), then 64 (0x80 0x40).
+    var ci = Cursor{ .bytes = &[_]u8{ 0x05, 0xFF, 0x3F, 0x80, 0x40 } };
+    try testing.expectEqual(@as(i64, 5), try ci.varInt(i64, 5));
+    try testing.expectEqual(@as(i64, -65), try ci.varInt(i64, 5));
+    try testing.expectEqual(@as(i64, 64), try ci.varInt(i64, 5));
+    try testing.expectEqual(@as(usize, 5), ci.pos);
     // 8-octet scalars: flags, datatype, eight octets.
     for ([_]u8{ 0x0D, 0x0F, 0x10 }) |dt| {
         const v = [_]u8{ 0x00, dt, 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -989,6 +995,9 @@ test "cursor and skipper: consumed octets, element widths, depth and size limits
     var budget: u32 = 1000;
     var c2 = Cursor{ .bytes = &[_]u8{ 0x00, 0x01, 0x01 } };
     try testing.expectError(error.DepthExceeded, skipValue(&c2, 0, &budget));
+    // Depth is checked before an octet is read: an empty cursor at depth 0 is DepthExceeded, not Truncated.
+    var c2e = Cursor{ .bytes = &.{} };
+    try testing.expectError(error.DepthExceeded, skipValue(&c2e, 0, &budget));
     var c3 = Cursor{ .bytes = &[_]u8{0x01} };
     try testing.expectError(error.DepthExceeded, skipBody(&c3, Flags.scalar(), .bool, 0, &budget));
     // An array of more than max_elements is refused; max_elements itself is not (it just runs out of octets).
@@ -1004,13 +1013,15 @@ test "cursor and skipper: consumed octets, element widths, depth and size limits
     @memcpy(arr[2..][0..at.len], at);
     var c5 = Cursor{ .bytes = arr[0 .. 2 + at.len] };
     if (skipValue(&c5, 8, &budget)) |_| unreachable else |e| try testing.expect(e != error.TooLong);
-    // The same bound for a blob length.
+    // The same bound for a blob length (`over` aliases `vb`, which `at` has just overwritten: encode it again).
+    var vb2: [8]u8 = undefined;
+    const over2 = try putVarUint(max_elements + 1, &vb2);
     var blob: [16]u8 = undefined;
     blob[0] = 0x00;
     blob[1] = 0x14;
-    @memcpy(blob[2..][0..over.len], over);
-    var c6 = Cursor{ .bytes = blob[0 .. 2 + over.len] };
-    try testing.expectError(error.Truncated, skipValue(&c6, 8, &budget));
+    @memcpy(blob[2..][0..over2.len], over2);
+    var c6 = Cursor{ .bytes = blob[0 .. 2 + over2.len] };
+    try testing.expectError(error.TooLong, skipValue(&c6, 8, &budget));
     @memcpy(blob[2..][0..at.len], at);
     var c7 = Cursor{ .bytes = blob[0 .. 2 + at.len] };
     if (skipValue(&c7, 8, &budget)) |_| unreachable else |e| try testing.expect(e != error.TooLong);

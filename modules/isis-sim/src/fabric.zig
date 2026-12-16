@@ -4450,3 +4450,20 @@ test "exhaustion: a node that restarts into a second exhaustion is woken again, 
     defer early.deinit();
     try testing.expect(early.stats.sequence_exhaustions >= 3);
 }
+
+test "aging: a challenge to the pseudonode LSP of a node that resigned the DIS is not answered by re-originating it" {
+    var fab = try Fabric.initWithOptions(testing.allocator, lan_topo, 0xA2, .{ .aging = .{} });
+    defer fab.deinit();
+    var d: Direct = .{};
+    try d.start(&fab);
+    defer d.deinit();
+    // Node 3 resigns at t = 10 (node 1 takes the DIS): its pseudonode LSP is a purge now.
+    try fab.onLanEvent(3, .{ .time = 0, .lan = 0, .slot = 1, .kind = .{ .priority = 100 } }, 10);
+    try testing.expect(fab.holdsPseudonodePurge(3, 0, 3));
+    // A peer still holds a newer copy and floods it back: the challenge is recorded, not answered.
+    var buf: [128]u8 = undefined;
+    try Fabric.onMessage(&fab, &d.sim, 3, 0, try foreignCopy(&buf, fab.pseudonodeId(3, 0), 9));
+    try fab.ageNode(&d.sim, 3, 20);
+    try testing.expectEqual(@as(u64, 0), fab.stats.refreshes);
+    try testing.expect(fab.holdsPseudonodePurge(3, 0, 3));
+}
