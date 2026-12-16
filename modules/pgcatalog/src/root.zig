@@ -700,6 +700,10 @@ fn int(comptime T: type, v: ?[]const u8) ?T {
 
 const testing = std.testing;
 
+test {
+    _ = @import("fuzz_test.zig");
+}
+
 test "type modifiers: lengths, numeric precision and scale, seconds" {
     // varchar(40): 44; char(3): 7
     try testing.expectEqual(@as(?u32, 40), typmodOf("varchar", 44).max_len);
@@ -817,4 +821,209 @@ test "table lookups: primary key, a single-column link, an ambiguous one" {
     try testing.expect(t.foreignKeyOn("c") == null);
     try testing.expect(t.foreignKeyOn("b") == null);
     try testing.expectEqualStrings("fk2", t.constraint("fk2").?.name);
+}
+
+// ── deterministic fuzz driver (PGCATALOG_FUZZ): constraint rows ──────────────
+//
+// Harness `pgcatalog-constraints`: rows of `constraints_sql` as the query
+// orders them (by kind, name, key position; one row per key column, a check
+// over no column has one row with a null column) are generated from a model
+// of the constraints they describe, plus constraints of a kind the module
+// does not report. The builder must return exactly the model's reportable
+// constraints in order -- kind, name, columns in key order, a foreign key's
+// target and actions, flags, definition -- and the `Table` lookups over the
+// result must agree with a scan of the model.
+
+const fz = @import("fuzz_test.zig");
+const CMark = fz.Marker(enum { primary_key, unique, foreign_key, check, unknown_kind, check_without_column, multi_column, same_name_two_kinds, null_ref_schema, lookups_unique_fk });
+
+const ModelCon = struct {
+    name: []const u8,
+    kind: ConstraintKind,
+    columns: []const []const u8,
+    ref_schema: []const u8,
+    ref_table: []const u8,
+    ref_columns: []const []const u8,
+    on_update: Action,
+    on_delete: Action,
+    definition: []const u8,
+    deferrable: bool,
+    deferred: bool,
+    validated: bool,
+};
+
+fn actionOfChar(c: u8) Action {
+    return switch (c) {
+        'r' => .restrict,
+        'c' => .cascade,
+        'n' => .set_null,
+        'd' => .set_default,
+        else => .no_action,
+    };
+}
+
+pub fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The first draw is raw bytes: they seed the flags and characters.
+    var raw: [16]u8 = undefined;
+    const raw_len = src.slice(&raw);
+
+    var b: ConstraintBuilder = .{ .arena = arena };
+    var model: std.ArrayList(ModelCon) = .empty;
+    const kinds = "pufcx";
+    var prev_name: []const u8 = "";
+    var prev_type: u8 = 0;
+    const n_cons = src.index(7);
+    for (0..n_cons) |i| {
+        const contype = kinds[src.value(u64) % kinds.len];
+        // consecutive constraints with one name only when their kinds differ
+        // (the query's order makes equal (kind, name) pairs one constraint)
+        var name: []const u8 = try arena.print("n{d}", .{i});
+        if (i > 0 and src.index(3) == 0 and contype != prev_type and contype != 'x' and prev_type != 'x') {
+            name = prev_name;
+            CMark.mark(.same_name_two_kinds);
+        }
+        prev_name = name;
+        prev_type = contype;
+        const ncols: usize = switch (contype) {
+            'c' => src.index(3),
+            'x' => 1 + src.index(2),
+            else => 1 + src.index(3),
+        };
+        var cols: std.ArrayList([]const u8) = .empty;
+        var refs: std.ArrayList([]const u8) = .empty;
+        const on_update = "arcnd?"[src.index(6)];
+        const on_delete = "arcnd?"[src.index(6)];
+        const null_schema = src.index(5) == 0;
+        const flags = if (raw_len > 0) raw[i % raw_len] else 0;
+        const row_flags: [3]bool = .{ flags & 1 != 0, flags & 2 != 0, flags & 4 != 0 };
+        const definition = try arena.print("def{d}", .{i});
+        const rows = @max(ncols, 1);
+        for (0..rows) |k| {
+            const col: ?[]const u8 = if (ncols == 0) null else try arena.print("c{d}", .{k});
+            const ref_col: ?[]const u8 = if (contype == 'f' and src.index(8) != 0) try arena.print("r{d}", .{k}) else null;
+            if (col) |c| try cols.append(arena, c);
+            if (ref_col) |c| try refs.append(arena, c);
+            try b.add(.{
+                .name = name,
+                .contype = contype,
+                .column = col,
+                .ref_schema = if (contype == 'f' and !null_schema) "refs" else null,
+                .ref_table = if (contype == 'f') "tbl" else null,
+                .ref_column = ref_col,
+                .on_update = on_update,
+                .on_delete = on_delete,
+                .deferrable = row_flags[0],
+                .deferred = row_flags[1],
+                .validated = row_flags[2],
+                .definition = definition,
+            });
+        }
+        const kind: ConstraintKind = switch (contype) {
+            'p' => .primary_key,
+            'u' => .unique,
+            'f' => .foreign_key,
+            'c' => .check,
+            else => {
+                CMark.mark(.unknown_kind);
+                continue;
+            },
+        };
+        switch (kind) {
+            .primary_key => CMark.mark(.primary_key),
+            .unique => CMark.mark(.unique),
+            .foreign_key => CMark.mark(.foreign_key),
+            .check => CMark.mark(.check),
+        }
+        if (kind == .check and ncols == 0) CMark.mark(.check_without_column);
+        if (ncols > 1) CMark.mark(.multi_column);
+        if (kind == .foreign_key and null_schema) CMark.mark(.null_ref_schema);
+        try model.append(arena, .{
+            .name = name,
+            .kind = kind,
+            .columns = cols.items,
+            .ref_schema = if (null_schema) "" else "refs",
+            .ref_table = "tbl",
+            .ref_columns = refs.items,
+            .on_update = actionOfChar(on_update),
+            .on_delete = actionOfChar(on_delete),
+            .definition = definition,
+            .deferrable = row_flags[0],
+            .deferred = row_flags[1],
+            .validated = row_flags[2],
+        });
+    }
+    const got = try b.finish();
+    if (got.len != model.items.len) return error.ConstraintCount;
+    for (got, model.items) |g, m| {
+        if (g.kind != m.kind or !std.mem.eql(u8, g.name, m.name)) return error.ConstraintIdentity;
+        if (g.columns.len != m.columns.len) return error.ColumnCount;
+        for (g.columns, m.columns) |x, y| if (!std.mem.eql(u8, x, y)) return error.ColumnOrder;
+        if (!std.mem.eql(u8, g.definition, m.definition)) return error.Definition;
+        if (g.deferrable != m.deferrable or g.initially_deferred != m.deferred or g.validated != m.validated) return error.Flags;
+        if (m.kind == .foreign_key) {
+            const r = g.references orelse return error.ForeignKeyWithoutTarget;
+            if (!std.mem.eql(u8, r.schema, m.ref_schema) or !std.mem.eql(u8, r.table, m.ref_table)) return error.ReferenceTarget;
+            if (r.on_update != m.on_update or r.on_delete != m.on_delete) return error.ReferenceActions;
+            if (r.columns.len != m.ref_columns.len) return error.ReferenceColumnCount;
+            for (r.columns, m.ref_columns) |x, y| if (!std.mem.eql(u8, x, y)) return error.ReferenceColumnOrder;
+        } else if (g.references != null) return error.TargetOnANonForeignKey;
+    }
+
+    // the Table lookups against a scan of the model
+    var column_list: [3]Column = undefined;
+    const col_names = [_][]const u8{ "c0", "c1", "c2" };
+    for (&column_list, 0..) |*c, i| c.* = .{ .position = @intCast(i + 1), .name = col_names[i], .type_name = "t", .base_type_name = "t", .type_text = "t", .type_kind = .base, .is_array = false, .typmod = .{}, .not_null = false, .default_expr = null, .identity = .none, .serial = false, .generated_expr = null, .comment = null, .collation = null, .domain_base = null };
+    const t: Table = .{ .schema = "s", .name = "t", .kind = .table, .comment = null, .columns = &column_list, .constraints = got };
+    for ([_][]const u8{ "c0", "c1", "c2", "zz" }) |probe| {
+        var fks: usize = 0;
+        var which: ?usize = null;
+        for (model.items, 0..) |m, i| if (m.kind == .foreign_key and m.columns.len == 1 and std.mem.eql(u8, m.columns[0], probe)) {
+            fks += 1;
+            which = i;
+        };
+        const fk = t.foreignKeyOn(probe);
+        if (fks == 1) {
+            if (fk == null or !std.mem.eql(u8, fk.?.name, model.items[which.?].name)) return error.ForeignKeyOn;
+            CMark.mark(.lookups_unique_fk);
+        } else if (fk != null) return error.ForeignKeyOnAmbiguous;
+        var pk_first: ?usize = null;
+        for (model.items, 0..) |m, i| if (m.kind == .primary_key and pk_first == null) {
+            pk_first = i;
+        };
+        const is_pk = if (pk_first) |i| model.items[i].columns.len == 1 and std.mem.eql(u8, model.items[i].columns[0], probe) else false;
+        if (t.isPrimaryKey(probe) != is_pk) return error.IsPrimaryKey;
+        const has_col = !std.mem.eql(u8, probe, "zz");
+        if ((t.column(probe) != null) != has_col) return error.ColumnLookup;
+    }
+    const pk = t.primaryKey();
+    var first_pk: ?usize = null;
+    for (model.items, 0..) |m, i| if (m.kind == .primary_key and first_pk == null) {
+        first_pk = i;
+    };
+    if ((pk == null) != (first_pk == null)) return error.PrimaryKeyPresence;
+    if (pk) |p| if (!std.mem.eql(u8, p.name, model.items[first_pk.?].name)) return error.PrimaryKeyIdentity;
+    for (model.items) |m| {
+        const c = t.constraint(m.name) orelse return error.ConstraintByName;
+        if (!std.mem.eql(u8, c.name, m.name)) return error.ConstraintByName;
+    }
+}
+
+fn fuzzConstraintsSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzConstraints(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: constraint rows group into the constraints they describe" {
+    try testing.fuzz({}, fuzzConstraintsSmith, .{});
+}
+
+test "fuzz driver: PGCATALOG_FUZZ (constraints)" {
+    try fz.fuzz_driver.run(fuzzConstraints, .{ .prefix = "PGCATALOG_FUZZ", .name = "pgcatalog-constraints" });
+}
+
+test "fuzz harness: constraints, 500 seeds, reaches every label" {
+    try CMark.reach(fuzzConstraints, "pgcatalog-constraints", 500);
 }
