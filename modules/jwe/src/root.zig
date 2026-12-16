@@ -23,6 +23,7 @@
 //! **Key management (`alg`, RFC 7518 §4)**:
 //!   - `dir` — REAL (trivial: the CEK is the shared key).
 //!   - `RSA-OAEP` / `RSA-OAEP-256` — REAL (wraps the `rsa` module's OAEP).
+//!   - `RSA1_5` — DECRYPT ONLY, off by default (`DecryptOptions.allow_rsa1_5`), implicit rejection; never produced.
 //!   - `A128KW`/`A192KW`/`A256KW` — REAL (RFC 3394 AES Key Wrap; byte-exact
 //!     against RFC 3394 §4.1/§4.2 and RFC 7516 A.3). See the shared `aeskw`
 //!     module.
@@ -124,6 +125,10 @@ pub const Alg = enum {
     @"ECDH-ES+A128KW",
     @"ECDH-ES+A192KW",
     @"ECDH-ES+A256KW",
+    /// RSAES-PKCS1-v1_5 (RFC 7518 §4.2). DECRYPT ONLY and OFF BY DEFAULT: a token that names it is refused with
+    /// `UnsupportedAlg` unless `DecryptOptions.allow_rsa1_5` is set (RFC 8725 §3.2 advises against it; owner decision
+    /// 2026-12-16: read old producers' tokens, never produce one). Implicit rejection, see `unwrapCek`.
+    RSA1_5,
     unknown,
 
     pub fn fromString(s: []const u8) Alg {
@@ -249,6 +254,13 @@ pub const DecryptOptions = struct {
     /// Ceiling on the PBES2 iteration count a received token may command.
     /// See `default_max_p2c` — this is a work bound, not a size bound.
     max_p2c: u32 = default_max_p2c,
+    /// Accept `"alg":"RSA1_5"` (RSAES-PKCS1-v1_5, RFC 7518 §4.2). Off by default: with `false` a token naming it is
+    /// refused with `error.UnsupportedAlg` before anything else is read. RFC 8725 §3.2 advises against the algorithm
+    /// (Bleichenbacher/Marvin class); this exists only to read tokens from old producers. When on, a bad padding or a
+    /// wrong-length CEK is implicitly rejected: a CEK derived from the private key and the Encrypted Key replaces the
+    /// recovered one, so the failure surfaces exactly like a wrong tag (`AuthenticationFailed`). The module never
+    /// encrypts with `RSA1_5` (`encryptCompact` returns `UnsupportedAlg`).
+    allow_rsa1_5: bool = false,
 };
 
 pub const EncryptError = error{
@@ -479,7 +491,7 @@ fn wrapKey(
             w.epk_curve = curve;
             break :blk ek;
         },
-        .unknown => unreachable,
+        .unknown, .RSA1_5 => unreachable, // refused by the callers: decrypt-only, see `Alg.RSA1_5`
     };
 }
 
@@ -516,7 +528,7 @@ pub fn encryptCompact(
         .fixed_for_test => |r| r,
     };
     if (aad_extra.len != 0) return error.CompactSerializationNoAad;
-    if (key_alg == .unknown) return error.UnsupportedAlg;
+    if (key_alg == .unknown or key_alg == .RSA1_5) return error.UnsupportedAlg;
     if (content_enc == .unknown) return error.UnsupportedEnc;
     const cek_len = content_enc.cekLen() orelse return error.UnsupportedEnc;
 
@@ -636,6 +648,7 @@ fn decryptCompactBody(
     const header_json = try decodeSegmentAlloc(arena, header_b64);
     const parsed = try header.parse(arena, header_json);
     if (parsed.alg == .unknown) return error.UnsupportedAlg;
+    if (parsed.alg == .RSA1_5 and !opts.allow_rsa1_5) return error.UnsupportedAlg;
     if (parsed.enc == .unknown) return error.UnsupportedEnc;
     if (opts.expect_alg) |want| if (want != parsed.alg) return error.AlgMismatch;
     if (opts.expect_enc) |want| if (want != parsed.enc) return error.EncMismatch;
@@ -829,7 +842,7 @@ pub fn encryptJsonRecipients(
     const Out = struct { header: []const u8, ek_b64: []const u8 };
     const outs = try arena.alloc(Out, recipients.len);
     for (recipients, outs) |r, *out| {
-        if (r.key_alg == .unknown) return error.UnsupportedAlg;
+        if (r.key_alg == .unknown or r.key_alg == .RSA1_5) return error.UnsupportedAlg;
         var w: Wrapped = .{};
         try wrapKey(&w, r.key_alg, content_enc, r.key, entropy, random, r.opts, cek, shared);
         var header_buf: [header.max_header_json_len]u8 = undefined;
@@ -1024,7 +1037,7 @@ fn decryptJsonBody(
             last_err = e;
             continue;
         };
-        if (parsed.alg == .unknown) {
+        if (parsed.alg == .unknown or (parsed.alg == .RSA1_5 and !opts.allow_rsa1_5)) {
             last_err = error.UnsupportedAlg;
             continue;
         }
@@ -1064,20 +1077,26 @@ fn decryptJsonBody(
 /// Domain-separated, and bound to the encrypted key so the same token always
 /// takes the same path.
 fn decoyCek(key: KeyMaterial, encrypted_key: []const u8, out: []u8) void {
-    var h = std.crypto.hash.sha2.Sha256.init(.{});
-    h.update("zig-libs/jwe decoy CEK v1");
     // Secret material the sender of a forged token does not have. Which arm is
     // present depends on `alg`; any of them is unpredictable to the peer.
-    switch (key) {
-        .symmetric => |k| h.update(k),
-        .password => |p| h.update(p),
-        .rsa_private, .ec_private, .rsa_public, .ec_public => {
-            // Key types with no directly hashable byte slice here: the
-            // encrypted key alone still gives a per-token constant, which is
-            // all this needs — the CEK is wrong either way, and the point is
-            // that the work happens, not that the decoy is secret-keyed.
-        },
-    }
+    const secret: []const u8 = switch (key) {
+        .symmetric => |k| k,
+        .password => |p| p,
+        // Key types with no directly hashable byte slice here: the
+        // encrypted key alone still gives a per-token constant, which is
+        // all this needs — the CEK is wrong either way, and the point is
+        // that the work happens, not that the decoy is secret-keyed.
+        // (`RSA1_5` is the exception and calls `decoyFrom` with the raw RSA block.)
+        .rsa_private, .ec_private, .rsa_public, .ec_public => "",
+    };
+    decoyFrom(secret, encrypted_key, out);
+}
+
+/// `decoyCek`'s derivation with an explicit secret: SHA-256 over the domain tag, `secret` and the Encrypted Key.
+fn decoyFrom(secret: []const u8, encrypted_key: []const u8, out: []u8) void {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update("zig-libs/jwe decoy CEK v1");
+    h.update(secret);
     h.update(encrypted_key);
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     defer std.crypto.secureZero(u8, &digest);
@@ -1129,6 +1148,27 @@ fn unwrapCek(
             const got = try alg.rsaOaepUnwrap(sk, hash, encrypted_key, &oaep_buf);
             if (got.len != cek_len) return error.InvalidKey;
             @memcpy(cek, got[0..cek_len]);
+        },
+        .RSA1_5 => {
+            if (!opts.allow_rsa1_5) return error.UnsupportedAlg;
+            const sk = switch (key) {
+                .rsa_private => |s| s,
+                else => return error.KeyMaterialMismatch,
+            };
+            // Implicit rejection (RFC 8017 §7.2.2, RFC 7516 §11.5): `rsa.decryptPkcs1v15NoFail` folds the padding and
+            // the CEK length (fixed by `enc`) into one constant-time `ok`. On `!ok` the CEK becomes a decoy keyed on
+            // the raw RSA block `c^d mod n` (needs the private key) and bound to the Encrypted Key, so content
+            // decryption runs and fails its tag check like any wrong key; nothing here returns early on the padding.
+            var msg_buf: [max_cek_len]u8 = undefined;
+            defer std.crypto.secureZero(u8, &msg_buf);
+            var raw_buf: [max_encrypted_key_len]u8 = undefined;
+            defer std.crypto.secureZero(u8, &raw_buf);
+            const r = rsa.decryptPkcs1v15NoFail(sk, .none, encrypted_key, cek_len, &msg_buf, &raw_buf) catch return error.UnwrapFailed;
+            if (r.ok) {
+                @memcpy(cek, r.msg[0..cek_len]);
+            } else {
+                decoyFrom(r.raw, encrypted_key, cek);
+            }
         },
         .A128KW, .A192KW, .A256KW => {
             const kek = switch (key) {
@@ -2683,4 +2723,65 @@ test "encryptJsonRecipients: flattened with aad, the sole direct recipient, refu
     // A wrong key for the one recipient it was not made for fails closed.
     const other: [32]u8 = @splat(0x34);
     try std.testing.expectError(error.AuthenticationFailed, decryptJson(gpa, .{ .symmetric = &other }, flat, .{}));
+}
+
+test "RSA1_5 implicit rejection: the decoy CEK is deterministic, input-bound and keyed on the private key" {
+    const gpa = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const parsed = try header.parse(arena.allocator(), "{\"alg\":\"RSA1_5\",\"enc\":\"A128GCM\"}");
+    var prng = std.Random.DefaultPrng.init(0x7273_6131_5f35_0001);
+    var kp1: rsa.KeyPair = undefined;
+    try rsa.generate(&kp1, prng.random(), 1024, 65537);
+    defer kp1.secret_key.deinit();
+    var kp2: rsa.KeyPair = undefined;
+    try rsa.generate(&kp2, prng.random(), 1024, 65537);
+    defer kp2.secret_key.deinit();
+
+    // Two conforming-length but unpadded blocks (leading 0x00 0x01), as ciphertexts under key 1.
+    var em_a: [128]u8 = @splat(0xBB);
+    em_a[0] = 0;
+    em_a[1] = 1;
+    var em_b = em_a;
+    em_b[77] ^= 1;
+    const ek_a = try rsa.rsaep(128, em_a, kp1.public_key);
+    const ek_b = try rsa.rsaep(128, em_b, kp1.public_key);
+
+    const opts: DecryptOptions = .{ .allow_rsa1_5 = true };
+    var c1: [16]u8 = undefined;
+    var c2: [16]u8 = undefined;
+    var c3: [16]u8 = undefined;
+    try unwrapCek(parsed, .{ .rsa_private = &kp1.secret_key }, &ek_a, &c1, 16, opts);
+    try unwrapCek(parsed, .{ .rsa_private = &kp1.secret_key }, &ek_a, &c2, 16, opts);
+    try std.testing.expectEqualSlices(u8, &c1, &c2); // deterministic for the same input
+    try unwrapCek(parsed, .{ .rsa_private = &kp1.secret_key }, &ek_b, &c3, 16, opts);
+    try std.testing.expect(!std.mem.eql(u8, &c1, &c3)); // differs between inputs
+
+    // Keyed on the raw RSA block c^d mod n: it is exactly `decoyFrom(raw, ek)`, which needs the private key.
+    const raw = try rsa.rsadpCrt(128, ek_a, &kp1.secret_key);
+    var want: [16]u8 = undefined;
+    decoyFrom(&raw, &ek_a, &want);
+    try std.testing.expectEqualSlices(u8, &want, &c1);
+    var unkeyed: [16]u8 = undefined;
+    decoyFrom("", &ek_a, &unkeyed); // what a peer who only sees the ciphertext could compute
+    try std.testing.expect(!std.mem.eql(u8, &unkeyed, &c1));
+
+    // A conforming block of the right length is not a decoy: the CEK comes back as sent.
+    var em_ok: [128]u8 = @splat(0xBB);
+    em_ok[0] = 0;
+    em_ok[1] = 2;
+    em_ok[128 - 17] = 0;
+    for (em_ok[128 - 16 ..], 0..) |*b, i| b.* = @intCast(i + 1);
+    const ek_ok = try rsa.rsaep(128, em_ok, kp1.public_key);
+    var c4: [16]u8 = undefined;
+    try unwrapCek(parsed, .{ .rsa_private = &kp1.secret_key }, &ek_ok, &c4, 16, opts);
+    try std.testing.expectEqualSlices(u8, em_ok[128 - 16 ..], &c4);
+
+    // A different private key gives a different decoy for the same bytes (ek_a is out of range or junk for key 2).
+    var c5: [16]u8 = undefined;
+    try unwrapCek(parsed, .{ .rsa_private = &kp2.secret_key }, &ek_a, &c5, 16, opts);
+    try std.testing.expect(!std.mem.eql(u8, &c1, &c5));
+
+    // Without the opt-in the arm refuses before touching the key.
+    try std.testing.expectError(error.UnsupportedAlg, unwrapCek(parsed, .{ .rsa_private = &kp1.secret_key }, &ek_a, &c1, 16, .{}));
 }

@@ -334,6 +334,18 @@ What the figures depend on:
 
 - **RSAES-PKCS1-v1_5 encryption and decryption** (decided 2026-09-30). *Never* as a
   general-purpose decrypt; the encrypt side *not now*.
+  - **Amended 2026-12-16 (owner decision: jwe `RSA1_5` opt-in).** Still no failing PKCS#1 v1.5 decrypt and no
+    encrypt. What exists is `decryptPkcs1v15NoFail(sk, blinding, ct, want, out, raw_out)`, the implicit-rejection form
+    only, parallel to `decryptOaepHNoFail`: it never reports a padding or length failure, it returns
+    `{ok, msg (want bytes, zero unless ok), raw (c^d mod n)}` so a protocol module can derive a decoy key from `raw` and
+    carry on (implicit rejection). Its two callers are `xmlenc` (`rsa-1_5`, `allow_weak_rsa15`) and `jwe` (`RSA1_5`,
+    `allow_rsa1_5`), both off by default; the one copy of the constant-time unpadding lives here, which is why it moved
+    out of `xmlenc`. `want` is part of the same branch-free validity mask; because a valid block is `00 02 PS 00 M`
+    with `|M| = want`, the separator can only sit at the public index `k - want - 1`, so the check is a mask over
+    `em[0]`, `em[1]`, `em[k-want-1]` and "every PS octet nonzero", and `M` is read from the public offset `k - want`.
+    Early returns are on public data only (`ct.len`, `k`, `want`, buffer sizes); `k < want + 11` is `ok = false` after the
+    RSA operation. A caller that uses the result without a decoy (returning an error on `!ok`) rebuilds the oracle this
+    entry exists to refuse.
   - **Why no decrypt.** Whether a v1.5 decrypt succeeds is itself the secret a Bleichenbacher
     attacker needs, and the timing variant (the Marvin attack, 2023) was found in OpenSSL,
     GnuTLS, NSS, Mbed TLS, BouncyCastle, Apple corecrypto and the Linux kernel — code with far

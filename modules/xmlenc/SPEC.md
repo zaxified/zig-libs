@@ -163,41 +163,33 @@ key-length check is part of the unwrap's mask for the same reason. All three RSA
 
 OAEP's decode is the `rsa` module's: `rsa.decryptOaepHNoFail` shares `decryptOaepHBlinded`'s RSADP and branch-free
 MGF1/lHash/separator-scan decode and reports a padding failure as `{.ok = false, .raw = <the RSADP output>}` instead of an
-`error`; `rsaOaepUnwrap` derives its decoy from `.raw`. `rsaPkcs1v15Unwrap` is the one place in this module with its own
-secret-dependent arithmetic. (GCM tag comparison is std's inside `aesgcm`; AES-KW integrity uses
+`error`; `rsaOaepUnwrap` derives its decoy from `.raw`. `rsa.decryptPkcs1v15NoFail` does the same for PKCS#1 v1.5. (GCM tag comparison is std's inside `aesgcm`; AES-KW integrity uses
 `std.crypto.timing_safe.eql`; algorithm-URI comparisons are over public strings.)
 
-**What `rsaPkcs1v15Unwrap` does.**
-
-- Every validity check — leading `00`, block type `02`, the `00` separator's existence, PS ≥ 8, the message-length
-  bounds — is an all-ones/all-zeros mask produced by `ctEqByteMask` / `ctEqMaskUsize` (`rsa.ctEqMaskUsize`) /
-  `ctGeMaskUsize`, which are pure integer arithmetic (`|`, `&`, `~`, `-%`, shift). No comparison operator is applied to a
-  secret-derived value.
-- The separator scan always walks the whole block. The message extraction tries every *public* separator position under a
-  mask instead of reading `em` at the secret offset `sep_idx + 1`, so the memory-access pattern is a function of the
-  modulus length only. LLVM lowered that masked loop to a branch on the separator position although the source has none;
-  a `blackBox` barrier on the mask prevents it, and the `rsa15` ctgrind row is the regression test.
-- The write into the caller's CEK buffer is a fixed 64-byte masked copy on every path. A rejected block leaves the buffer
-  all-zero; it is neither skipped nor sized by `msg_len`, and no recovered plaintext survives there.
-- **One** branch on secret-derived data remains: the final accept/reject. It is the outcome itself and nothing follows it
-  but the return. Both outcomes collapse to the same `error.DecryptionError` at every caller, and `saml` collapses them
-  again into `AssertionDecryptionFailed`.
+**What `rsaPkcs1v15Unwrap` does.** Since 2026-12-16 the unpadding is `rsa.decryptPkcs1v15NoFail` (shared with `jwe`'s
+`RSA1_5`; its constant-time shape is described in `rsa/SPEC.md`): one mask over the leading `00 02`, the separator at the
+public index `k - want - 1`, and PS nonzero and >= 8 octets; the message is read from the public offset `k - want`, so
+there is no separator scan, no secret index and no `blackBox` barrier left here. `rsaPkcs1v15Unwrap` is the wrapper: it
+derives the decoy CEK from the returned raw RSADP block (`.raw`, as `rsaOaepUnwrap` does), clears the rest of the caller's
+64-byte buffer, and reports `ok`. The one branch on secret-derived data is `if (!r.ok)`, the outcome itself; both outcomes
+collapse to the same `error.DecryptionError` at every caller, and `saml` collapses them again into
+`AssertionDecryptionFailed`.
 
 **What is verified, and what is not.**
 
 - *Verified by the suite:* the fixed-length, unconditional, zero-on-reject shape of the message copy (two `TEETH (F3)`
   tests in `src/root.zig`, which go red against a `@memcpy(out[0..msg_len], em[sep_idx + 1 ..])` behind an early
   `return error`); that a failed unwrap still decrypts the content (`TEETH (F3)`: both outcomes cost the same); and the
-  mask helpers, exhaustively over all 65 536 byte pairs plus a boundary table for the `usize` forms. The helpers are
-  load-bearing — a wrong mask turns the RFC 8017 §7.2.2 teeth tests red.
+  RFC 8017 §7.2.2 teeth tests. The mask arithmetic itself (`ctEqByte`) is `rsa`'s; its tests live there
+  (`decryptPkcs1v15NoFail`).
 - *Measured by ctgrind* (`src/ctgrind_harness.zig`, ReleaseFast, key / KEK tainted, `decryptData` driven end to end; rows
   in `scripts/checks/ctgrind-expected.tsv`, x86-64, Zig 0.17.1):
   - `oaep`: rsa `privateOpCrtPtr`'s F3 fault-check verdict, xmlenc `rsaOaepUnwrap`'s `if (!r.ok)` (the one accept/reject
-    branch, choosing the decoy CEK; the same class as `rsaPkcs1v15Unwrap`'s `if (good == 0)`), the aesgcm tag verdict.
+    branch, choosing the decoy CEK; the same class as `rsaPkcs1v15Unwrap`'s `if (!r.ok)`), the aesgcm tag verdict.
     The OAEP unpadding itself has no context (rsa's own `oaepnf` row).
   - `cbc`: those two rsa/xmlenc contexts, the `aescbc.unpadXmlEnc` verdict, and xmlenc's `aesCbcDecrypt`
     `alloc(plain_len)` / `memcpy(plain_len)` — the plaintext LENGTH, which the API returns to the caller by contract.
-  - `rsa15`: rsa's F3 verdict, `rsaPkcs1v15Unwrap`'s `if (good == 0)`, the aesgcm tag verdict.
+  - `rsa15`: rsa's F3 verdict, `rsaPkcs1v15Unwrap`'s `if (!r.ok)`, the aesgcm tag verdict.
   - `kw`: the aeskw integrity-check verdict and the aesgcm tag verdict (accept and reject).
   - The portable lane (`scripts/test.sh ctgrind-portable`, `cpu=x86_64` variant rows) adds std soft AES's `undefined` batch
     padding (A2) and the memcpy size classes of the documented plaintext-length copy (portable in-file cbc 16, kw 4 since
