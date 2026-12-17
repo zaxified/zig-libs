@@ -157,6 +157,8 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
 
 ## Backlog / deferred
 
+- **Three locale-name resolvers in one family (review 2026-12-17).** `numparse.locale` matches a row exactly (`cs_CZ.UTF-8`, `de-AT-1996` → null), `datefmt.localeDates` cuts a POSIX suffix and drops subtags, `collate` canonicalises, follows CLDR parents and refuses. One shared resolver (BCP 47 + POSIX, CLDR parentLocales, `-u-` keywords left to the caller) would make `cs_CZ.UTF-8` mean the same everywhere; where it lives (unitext? a small `locale` module) is open.
+- **`min_grouping` per locale (review 2026-12-17).** `FormatOptions.min_grouping` defaults to 1, so `format` writes `1 234` where CLDR's `minimumGroupingDigits` = 2 gives `1234` (pl, es, pt-PT …). The table lacks that CLDR value; generate it and make it the locale's default.
 ## Anchoring
 
 **Anchor grade:** class D · oracle n/a

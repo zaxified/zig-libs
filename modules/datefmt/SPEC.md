@@ -262,6 +262,8 @@ source change (`parseRfc3339`, which shares the helpers, did not move). `datafra
 
 ## Backlog / deferred
 
+- **Own case-fold table duplicates `unitext.foldCp` (review 2026-12-17).** `cldr.folds` (generated from Python's `casefold`, one-to-one pairs only) and its binary search in `locale.zig` repeat `unitext.foldCp`; datefmt has no dependencies today, so taking `unitext` is a decision (closure size vs one fold everywhere).
+- **No external oracle for month/weekday/era NAME parsing (review 2026-12-17).** Babel's `parse_date` reads no names, so `parseLocale`'s "month names in any case and grammatical case" is checked only by round trips of `formatLocale` and hand-picked cases. Candidate: ICU through PostgreSQL (`to_date` with `TM` reads localized names; libc locales) or ICU4X's parser.
 ## Anchoring
 
 **Anchor grade:** class C · oracle n/a

@@ -128,6 +128,7 @@ string so that no prefix is shared).
 
 ## Backlog / deferred
 
+- **Own UTF-8 decoder duplicates `unitext` (review 2026-12-17).** `decode` (root.zig, U+FFFD per maximal subpart, Table 3-7 ranges) has the contract of `unitext`'s internal `utf8.step`. Needs `unitext` to export `step` (with `Step`) first, then `decode` goes; delta mutation of both after. Also: three locale-name resolvers in the family (see numparse's backlog).
 - **`[reorder]`** (script groups from the root primaries), which unlocks 45 refused locales
   (ru, uk, bg, el, ar, he, hi …); then `caseFirst upper` (da, mt), `backwards 2` (fr-CA).
 - **Numeric ordering** (`-u-kn`: "Faktura 2" < "Faktura 10"), wanted by business UIs.

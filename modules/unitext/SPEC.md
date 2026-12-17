@@ -191,6 +191,7 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
 
 ## Backlog / deferred
 
+- **An ill-formed byte in the needle matches the start of a valid sequence (review 2026-12-17, LOW).** `\xC4` folds "as itself" and is compared bytewise, so it matches the first byte of `ĥ` (`C4 A5`). The whole-string fold reference does the same; semantically an ill-formed byte should match only the same ill-formed byte. Fix with the folded sliding window above.
 - **`findFolded` speed (review 2026-12-17).** Each candidate start folds the haystack's code points again (O(n·m) folds, each through `unaccentTo` + `casefoldTo` for non-ASCII), so a long non-ASCII haystack costs far more than a byte search. A folded sliding window (each code point folded once, its fold and source offset kept until it leaves the window) makes it O(n + m) folds. Not done yet: the first consumer searches short cells.
 - **Consumer demand for collation (2026-12-16, a business UI).** Collation stays out of this
   module (*What is deliberately not done*), but a consumer now needs it: a Czech business UI
