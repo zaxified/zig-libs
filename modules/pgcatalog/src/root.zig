@@ -332,7 +332,9 @@ const constraints_sql =
 /// connection, DDL committed between them can mix two states of the table.
 /// Run `describe` inside a `REPEATABLE READ` transaction for one snapshot.
 pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
-    // `""` is no identifier (`to_regclass('"".x')` is a syntax error)
+    // An empty part names nothing: answered here, before the server sees `""`. (PostgreSQL 19
+    // gives NULL for it, and the USAGE arm of `rel_sql` already maps an empty schema to NULL;
+    // the guards keep the answer independent of the server's parser.)
     if (name.name.len == 0) return error.NoSuchTable;
     if (name.schema) |sch| if (sch.len == 0) return error.NoSuchTable;
     var found: ?Table = null;
