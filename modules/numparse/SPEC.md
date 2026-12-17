@@ -60,6 +60,13 @@ native digit) follows — so a run too long for `Decimal` is null, not its first
 is not skipped. The work is bounded: only the first `96 * (digit_bytes + sep_bytes) + 32` bytes
 are tried, whatever the input length.
 
+`isPartial(s, opts)` tells a field that takes typed numbers whether its text can still become one
+(React Aria's `isValidPartialNumber`): `-`, `1 23`, `12,`, `(1`, `1e-` are partial, `1x`, `0 1`,
+`1 2345` are not. It asks `parse` itself, on `s` plus each short completion (up to three digits of
+the numbering system, then `)` or `%)`), so it cannot drift from the grammar; every prefix of an
+accepted number is partial (tested). A range is the caller's: a field with a non-negative minimum
+refuses the leading minus itself. Up to `max_partial` (512) bytes.
+
 ## Design — `format(w, d, opts, FormatOptions)`
 
 The inverse of `parse` (2026-12-16, for a consumer that grouped by hand): writes `d` with
