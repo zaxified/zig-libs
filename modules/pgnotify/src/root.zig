@@ -249,6 +249,16 @@ test "copy: a failure message is cut on a UTF-8 boundary, never inside a sequenc
     try testing.expectEqualStrings("", copy(buf[0..0], "x"));
 }
 
+test "copy: input that is not UTF-8 (continuation bytes only) is cut without crashing, as a prefix" {
+    // RFC 3629 forbids a continuation byte (10xxxxxx) at the start of a sequence: there is no
+    // boundary to back off to, and the cut must still return (a prefix of at most `buf.len`).
+    var buf: [4]u8 = undefined;
+    const garbage = "\x80\x80\x80\x80\x80\x80";
+    const got = copy(&buf, garbage);
+    try testing.expect(got.len <= buf.len);
+    try testing.expect(std.mem.startsWith(u8, garbage, got));
+}
+
 test {
     _ = @import("session_test.zig");
 }
