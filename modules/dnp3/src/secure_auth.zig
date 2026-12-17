@@ -1539,6 +1539,28 @@ test "SA: aggressive mode with no payload between g120v3 and g120v9 is accepted,
     try testing.expectEqual(@as(u32, 1), rig.auth.stats.successful_authentications);
 }
 
+test "SA: every response the outstation sends counts in messages_sent, an aggressive-mode one too" {
+    var rig: Rig = .{};
+    rig.setup(.{}, true);
+    try rig.installKeys(1, 0);
+    const before = rig.auth.stats.messages_sent;
+    // A critical request: the challenge is a response sent.
+    _ = (try rig.send(&[_]u8{ 0xC4, 0x0D }, 10)).?;
+    try testing.expectEqual(before + 1, rig.auth.stats.messages_sent);
+    var req: [64]u8 = undefined;
+    @memcpy(req[0..2], &[_]u8{ 0xC6, 0x0D });
+    var n: usize = 2;
+    var amr: [6]u8 = undefined;
+    _ = try (sa.AggressiveModeRequest{ .challenge_seq_num = rig.auth.csq + 1, .user_number = 1 }).encode(&amr);
+    n += (try sa.encodeObject(.aggressive_mode_request, &amr, req[n..])).len;
+    var m: [16]u8 = undefined;
+    const tag = try sa.mac.computeTwo(.hmac_sha256_trunc_16, &kat_control_key, rig.auth.challenge_buf[0..rig.auth.challenge_len], req[0..n], &m);
+    n += (try sa.encodeObject(.aggregate_mac, tag, req[n..])).len;
+    try testing.expect((try rig.send(req[0..n], 20)) != null);
+    try testing.expectEqual(@as(u32, 1), rig.auth.stats.aggressive_mode_accepted);
+    try testing.expectEqual(before + 2, rig.auth.stats.messages_sent);
+}
+
 test "SA: key-change failures are counted; a status request is counted; the monitoring key is installed" {
     var rig: Rig = .{};
     rig.setup(.{}, true);

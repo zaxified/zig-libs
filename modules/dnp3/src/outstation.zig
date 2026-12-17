@@ -6249,6 +6249,477 @@ test "mutation: an event a solicited response has in flight does not make an uns
     try testing.expectEqual(@as(?Reply, null), try station.unsolicited(13, &out));
 }
 
+test "mutation: EventBuffer.confirm retires the events of every channel; unsolicited() has nothing to say without an unsent event in an enabled class" {
+    const ev: Event = .{ .kind = .binary_input, .index = 0, .class = .class1, .variation = 2, .flags = .{ .online = true }, .value = .{ .binary = true }, .time_ms = 0 };
+    var st: [3]Event = undefined;
+    var eb = EventBuffer.init(&st);
+    for (0..3) |_| eb.push(ev);
+    eb.markInFlight(0, .unsolicited);
+    eb.markInFlight(2, .solicited);
+    eb.confirm(); // the doc says: whatever response carries them
+    try testing.expectEqual(@as(usize, 1), eb.len);
+    try testing.expectEqual(@as(usize, 0), eb.in_flight);
+
+    // "Null when there is nothing to report": an event in a class that is not
+    // enabled is nothing to report, so even a buffer too small for any header
+    // is no reason for an error.
+    var fix = Fixture{};
+    var station = fix.station(.{ .unsolicited_supported = true });
+    station.restart = false;
+    station.unsolicited_enabled = .{ true, false, false };
+    station.update(.analog_input, 0, .{ .analog_int = 4 }, 12); // class 2
+    var tiny: [1]u8 = undefined;
+    try testing.expectEqual(@as(?Reply, null), try station.unsolicited(13, &tiny));
+}
+
+test "mutation: a broadcast READ puts the events it started to carry back on the queue" {
+    // IEEE 1815: a broadcast is executed, never answered, so nobody confirms
+    // what it carried; the events must stay offerable.
+    var binaries: [8]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .static_variation = 2, .event_variation = 2, .class = .class1 };
+    var storage: [8]Event = undefined;
+    var station = Outstation.init(
+        .{ .address = 10, .master_address = 1, .max_tx_fragment = 40 },
+        .{ .binary_inputs = &binaries },
+        EventBuffer.init(&storage),
+    );
+    for (0..5) |i| station.update(.binary_input, @intCast(i), .{ .binary = i % 2 == 0 }, 1000 + i);
+    var rx: [512]u8 = undefined;
+    var scratch: [256]u8 = undefined;
+    var tx: [512]u8 = undefined;
+    var out: [512]u8 = undefined;
+    var frame_buf: [128]u8 = undefined;
+    var req: [32]u8 = undefined;
+    var session = Session.init(&station, &rx, &scratch, &tx);
+    const poll = try buildRead(&req, 3, &.{objects.g60.readClassHeader(.class1)});
+    const frame = try frameFor(0xFFFF, 1, poll, &frame_buf);
+    try testing.expectEqual(@as(?[]u8, null), try session.feedFrame(frame, 100, &out));
+    try testing.expectEqual(@as(?Outstation.Cursor, null), station.cursor);
+    try testing.expectEqual(@as(usize, 5), station.events.len);
+    try testing.expectEqual(@as(usize, 0), station.events.in_flight);
+}
+
+fn bareStation(db: Database) Outstation {
+    return Outstation.init(.{}, db, EventBuffer.init(&.{}));
+}
+
+test "mutation: a static run fills the buffer exactly (5-octet header, 7 past index 255); a short buffer stops the series" {
+    // Wire format: g, v, qualifier, start, stop = 5 octets; g1v2 is 1 octet per point.
+    var binaries: [300]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .static_variation = 2, .class = null };
+    var st = bareStation(.{ .binary_inputs = &binaries });
+    var buf: [600]u8 = undefined;
+    for (0..20) |n| {
+        var pos: usize = 0;
+        var ip: u64 = 0;
+        const done = st.emitStatics(.binary_input, 0, 0, 9, buf[0..n], &pos, &ip);
+        const fit: usize = if (n < 6) 0 else @min(10, n - 5);
+        try testing.expectEqual(fit == 10, done);
+        try testing.expectEqual(fit, @as(usize, @intCast(ip)));
+        try testing.expectEqual(@as(usize, if (fit == 0) 0 else 5 + fit), pos);
+    }
+    // 0..255 still fits a one-octet range, 0..256 needs two.
+    var pos: usize = 0;
+    var ip: u64 = 0;
+    try testing.expect(st.emitStatics(.binary_input, 0, 0, 255, &buf, &pos, &ip));
+    try testing.expectEqual(@as(usize, 5 + 256), pos);
+    try testing.expectEqual(@as(u8, 0x00), buf[2]);
+    pos = 0;
+    ip = 0;
+    try testing.expect(st.emitStatics(.binary_input, 0, 0, 256, &buf, &pos, &ip));
+    try testing.expectEqual(@as(usize, 7 + 257), pos);
+    try testing.expectEqual(@as(u8, 0x01), buf[2]);
+
+    // g30v1: 5 octets per point (flags + i32). With 1 to 4 octets of room after the header, nothing fits.
+    var analogs: [6]AnalogInput = undefined;
+    for (&analogs) |*p| p.* = .{ .static_variation = 1, .class = null };
+    var sa = bareStation(.{ .analog_inputs = &analogs });
+    for (0..40) |n| {
+        pos = 0;
+        ip = 0;
+        const done = sa.emitStatics(.analog_input, 0, 0, 5, buf[0..n], &pos, &ip);
+        const fit: usize = if (n < 6) 0 else @min(6, (n - 5) / 5);
+        try testing.expectEqual(fit == 6, done);
+        try testing.expectEqual(fit, @as(usize, @intCast(ip)));
+        try testing.expectEqual(@as(usize, if (fit == 0) 0 else 5 + 5 * fit), pos);
+    }
+
+    // A counter above 0xFFFF read as g20v2 (3 octets) cannot be carried: it is skipped, the
+    // points before and after it are served, and the master is told with PARAMETER_ERROR.
+    var counters: [6]Counter = undefined;
+    for (&counters, 0..) |*p, i| p.* = .{ .value = @intCast(i + 1), .static_variation = 2, .class = null };
+    counters[3].value = 70_000;
+    var sc = bareStation(.{ .counters = &counters });
+    pos = 0;
+    ip = 0;
+    try testing.expect(sc.emitStatics(.counter, 0, 0, 5, &buf, &pos, &ip));
+    try testing.expectEqual(@as(u64, 6), ip);
+    try testing.expect(sc.pending_extra_iin.parameter_error);
+    // Points 0..2 take 5 + 3*3 octets; the run after the skipped point 3 is 4..5.
+    try testing.expectEqualSlices(u8, &.{ 20, 2, 0x00, 4, 5 }, buf[14..19]);
+    try testing.expectEqual(@as(usize, 14 + 5 + 2 * 3), pos);
+}
+
+test "mutation: security statistics and deadbands fill the buffer exactly and pick their variation by value" {
+    var buf: [600]u8 = undefined;
+    // g121v1: flags + association id + u32 = 7 octets; 18 statistics; 5-octet header.
+    var pending: [64]u8 = undefined;
+    var dummy: u8 = 0;
+    const Rnd = struct {
+        fn fill(_: *anyopaque, b: []u8) void {
+            @memset(b, 0);
+        }
+    };
+    var auth = secure_auth.SecureAuth.init(.{}, &.{}, .{ .ctx = &dummy, .fill = Rnd.fill }, &pending);
+    auth.stats.unexpected_messages = 0x0102;
+    var st = bareStation(.{});
+    st.secure_auth = &auth;
+    for (0..140) |n| {
+        var pos: usize = 0;
+        var ip: u64 = 0;
+        const done = st.emitSecurityStats(0, 17, buf[0..n], &pos, &ip);
+        const fit: usize = if (n < 12) 0 else @min(18, (n - 5) / 7);
+        try testing.expectEqual(fit == 18, done);
+        try testing.expectEqual(fit, @as(usize, @intCast(ip)));
+        try testing.expectEqual(@as(usize, if (fit == 0) 0 else 5 + 7 * fit), pos);
+        if (fit == 18) {
+            try testing.expectEqualSlices(u8, &.{ 121, 1, 0x00, 0, 17 }, buf[0..5]);
+            try testing.expectEqualSlices(u8, &.{ 0x02, 0x01, 0, 0 }, buf[8..12]);
+        }
+    }
+
+    // g34 deadbands: v1 = 2 octets, v2 = 4, v3 = 4 (float).
+    var analogs: [300]AnalogInput = undefined;
+    for (&analogs) |*p| p.* = .{ .deadband = 5, .class = null };
+    var sa = bareStation(.{ .analog_inputs = &analogs });
+    for (0..30) |n| {
+        var pos: usize = 0;
+        var ip: u64 = 0;
+        const done = sa.emitDeadbands(0, 0, 5, buf[0..n], &pos, &ip);
+        const fit: usize = if (n < 7) 0 else @min(6, (n - 5) / 2);
+        try testing.expectEqual(fit == 6, done);
+        try testing.expectEqual(fit, @as(usize, @intCast(ip)));
+        try testing.expectEqual(@as(usize, if (fit == 0) 0 else 5 + 2 * fit), pos);
+        if (fit > 0 and !done) {
+            // The next fragment resumes at the first point not sent and finishes the range.
+            pos = 0;
+            try testing.expect(sa.emitDeadbands(0, 0, 5, &buf, &pos, &ip));
+            try testing.expectEqual(@as(u64, 6), ip);
+            try testing.expectEqual(@as(usize, 5 + 2 * (6 - fit)), pos);
+        }
+    }
+    // The smallest variation that carries every value: 65535 fits v1, 65536 needs v2,
+    // 4294967295 still fits v2, above it or negative or fractional needs the float.
+    const Case = struct { d: f64, v: u8 };
+    for ([_]Case{
+        .{ .d = 65535, .v = 1 },
+        .{ .d = 65536, .v = 2 },
+        .{ .d = 4294967295, .v = 2 },
+        .{ .d = 4294967296, .v = 3 },
+        .{ .d = -1, .v = 3 },
+        .{ .d = 1.5, .v = 3 },
+    }) |c| {
+        for (analogs[0..6]) |*p| p.deadband = c.d;
+        var pos: usize = 0;
+        var ip: u64 = 0;
+        try testing.expect(sa.emitDeadbands(0, 0, 5, &buf, &pos, &ip));
+        try testing.expectEqual(c.v, buf[1]);
+    }
+    // Asked for v2 explicitly, a deadband above 16 bits is carried whole.
+    for (analogs[0..6]) |*p| p.deadband = 70_000;
+    var pos: usize = 0;
+    var ip: u64 = 0;
+    try testing.expect(sa.emitDeadbands(2, 0, 5, &buf, &pos, &ip));
+    try testing.expectEqual(@as(u32, 70_000), std.mem.readInt(u32, buf[5..9], .little));
+    // Points 0..255 use a one-octet range (5-octet header), 0..256 two (7).
+    for (&analogs) |*p| p.deadband = 0;
+    pos = 0;
+    ip = 0;
+    try testing.expect(sa.emitDeadbands(0, 0, 255, &buf, &pos, &ip));
+    try testing.expectEqual(@as(u8, 0x00), buf[2]);
+    try testing.expectEqual(@as(usize, 5 + 2 * 256), pos);
+    pos = 0;
+    ip = 0;
+    try testing.expect(sa.emitDeadbands(0, 0, 256, &buf, &pos, &ip));
+    try testing.expectEqual(@as(u8, 0x01), buf[2]);
+    try testing.expectEqual(@as(usize, 7 + 2 * 257), pos);
+}
+
+test "mutation: event records fill the buffer exactly; a g51 time costs 10 octets and restarts after 16 bits" {
+    var storage: [8]Event = undefined;
+    var st = Outstation.init(.{}, .{}, EventBuffer.init(&storage));
+    var buf: [200]u8 = undefined;
+    const base: Event = .{ .kind = .binary_input, .index = 2, .class = .class1, .variation = 3, .flags = .{ .online = true }, .value = .{ .binary = true }, .time_ms = 1000 };
+
+    // One g2v3 event: g51 (4 + 6) + g2 header 4 + 1-octet index + flags + 2-octet offset = 18.
+    st.events.push(base);
+    for (0..30) |n| {
+        var pos: usize = 0;
+        for (st.events.storage[0..1]) |*e| e.in_flight = .none;
+        st.events.in_flight = 0;
+        const w = st.emitEvents(buf[0..n], &pos, null, 0, .{ true, true, true }, null, .solicited);
+        try testing.expectEqual(@as(usize, if (n >= 18) 1 else 0), w);
+        try testing.expectEqual(@as(usize, if (n >= 18) 18 else 0), pos);
+    }
+    // g2v1 (flags only). Narrow: header (g, v, qualifier, 1-octet count) 4 + index 1 + flags 1 = 6.
+    // Wide (index above 255): header 5 (2-octet count) + index 2 + flags 1 = 8 octets on the wire; the
+    // check reserves one more (see the SPEC backlog), so n == 8 is left unasserted.
+    var narrow = base;
+    narrow.variation = 1;
+    var wide = narrow;
+    wide.index = 300;
+    for ([_]Event{ narrow, wide }, [_]usize{ 6, 8 }, [_]usize{ 6, 9 }, [_]usize{ 6, 8 }) |e, lo, hi, size| {
+        st.events.clear();
+        st.events.push(e);
+        for (0..14) |n| {
+            if (n >= lo and n < hi) continue;
+            var pos: usize = 0;
+            st.events.release(null);
+            const w = st.emitEvents(buf[0..n], &pos, null, 0, .{ true, true, true }, null, .solicited);
+            try testing.expectEqual(@as(usize, if (n >= hi) 1 else 0), w);
+            try testing.expectEqual(@as(usize, if (n >= hi) size else 0), pos);
+        }
+    }
+
+    // Offsets from one g51: 0 (same time), 0xFFFF (the largest 16-bit offset) share it;
+    // 0x10000 starts a new g51.
+    st.events.clear();
+    for ([_]u48{ 1000, 1000, 1000 + 0xFFFF, 1000 + 0x10000 }) |t| {
+        var e = base;
+        e.time_ms = t;
+        st.events.push(e);
+    }
+    var pos: usize = 0;
+    const w = st.emitEvents(&buf, &pos, null, 0, .{ true, true, true }, null, .solicited);
+    try testing.expectEqual(@as(usize, 4), w);
+    try testing.expectEqual(@as(usize, 10 + 8 + 8 + 8 + 10 + 8), pos);
+    try testing.expectEqual(@as(u8, 51), buf[0]);
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, buf[16..18], .little));
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, buf[24..26], .little));
+    try testing.expectEqual(@as(u16, 0xFFFF), std.mem.readInt(u16, buf[32..34], .little));
+    try testing.expectEqual(@as(u8, 51), buf[10 + 8 + 8 + 8]);
+}
+
+test "mutation: command responses fill the buffer exactly and leave state alone when they cannot start" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var req: [32]u8 = undefined;
+    var out: [64]u8 = undefined;
+    const frag = try buildCrob(&req, 1, .direct_operate, 3, .latch_on);
+    const body = frag[2..];
+    // Reply: 4 (header) + 4 (g12v1 header) + 1 (index) + 11 (CROB with status) = 20.
+    for (0..24) |n| {
+        fix.bouts[3].value = false;
+        if (n >= 20) {
+            const r = (try station.doCommand(.direct_operate, 1, body, null, 100, out[0..n], true)).?;
+            try testing.expectEqual(@as(usize, 20), r.fragment.len);
+        } else {
+            try testing.expectError(error.BufferTooSmall, station.doCommand(.direct_operate, 1, body, null, 100, out[0..n], true));
+        }
+    }
+    // want_reply = false executes and says nothing.
+    fix.bouts[3].value = false;
+    try testing.expectEqual(@as(?Reply, null), try station.doCommand(.direct_operate, 1, body, null, 100, &out, false));
+    try testing.expect(fix.bouts[3].value);
+
+    // An empty body is a PARAMETER_ERROR with a header-only reply, which needs exactly 4 octets;
+    // with less, the armed select survives.
+    var sel_req: [32]u8 = undefined;
+    const sel = try buildCrob(&sel_req, 1, .select, 3, .latch_on);
+    _ = (try station.handle(sel, 200, &out)).?;
+    try testing.expect(station.select != null);
+    try testing.expectError(error.BufferTooSmall, station.doCommand(.operate, 2, &.{}, null, 210, out[0..3], true));
+    try testing.expect(station.select != null);
+    const r4 = (try station.doCommand(.operate, 2, &.{}, null, 210, out[0..4], true)).?;
+    try testing.expectEqual(@as(usize, 4), r4.fragment.len);
+    try testing.expect((try responseIin(r4.fragment)).parameter_error);
+    var rr: [8]u8 = undefined;
+    const empty = (try station.handle(rawRequest(&rr, 3, .direct_operate, &.{}), 300, &out)).?;
+    try testing.expect((try responseIin(empty.fragment)).parameter_error);
+}
+
+test "mutation: restart and delay measure fill the buffer exactly; unsolicited control needs an object; the no-ack freeze is silent" {
+    var out: [16]u8 = undefined;
+    var rr: [8]u8 = undefined;
+    // 4 (header) + 4 (g52v2 header) + 2 (time) = 10.
+    for (6..13) |n| {
+        var fix = Fixture{};
+        var station = fix.station(.{ .allow_restart = true });
+        if (n >= 10) {
+            const r = (try station.handle(rawRequest(&rr, 0, .cold_restart, &.{}), 100, out[0..n])).?;
+            try testing.expectEqual(@as(usize, 10), r.fragment.len);
+        } else {
+            try testing.expectError(error.BufferTooSmall, station.handle(rawRequest(&rr, 0, .cold_restart, &.{}), 100, out[0..n]));
+        }
+        var fix2 = Fixture{};
+        var station2 = fix2.station(.{});
+        if (n >= 10) {
+            const r = (try station2.handle(rawRequest(&rr, 0, .delay_measure, &.{}), 100, out[0..n])).?;
+            try testing.expectEqual(@as(usize, 10), r.fragment.len);
+        } else {
+            try testing.expectError(error.BufferTooSmall, station2.handle(rawRequest(&rr, 0, .delay_measure, &.{}), 100, out[0..n]));
+        }
+    }
+    var fix = Fixture{};
+    var station = fix.station(.{ .unsolicited_supported = true });
+    const r = (try station.handle(rawRequest(&rr, 1, .enable_unsolicited, &.{}), 100, &out)).?;
+    try testing.expect((try responseIin(r.fragment)).parameter_error);
+    try testing.expectEqual(@as(?Reply, null), try station.handle(rawRequest(&rr, 2, .immediate_freeze_no_ack, &.{}), 200, &out));
+
+    // CROB NUL changes nothing.
+    var req: [32]u8 = undefined;
+    var big: [64]u8 = undefined;
+    fix.bouts[1].value = false;
+    const nul = try buildCrob(&req, 3, .direct_operate, 1, .nul);
+    _ = (try station.handle(nul, 300, &big)).?;
+    try testing.expect(!fix.bouts[1].value);
+}
+
+test "mutation: a failed g34 WRITE header stops the rest of the WRITE; SELECT expiry remembers its peer and a new SELECT forgets the expiry" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .need_time_at_start = false });
+    var out: [64]u8 = undefined;
+    var rr: [32]u8 = undefined;
+    // g34v1 start-stop 3..4 (point 4 does not exist) = 9, 9; then g34v1 0..0 = 77.
+    const body = [_]u8{ 34, 1, 0x00, 3, 4, 9, 0, 9, 0, 34, 1, 0x00, 0, 0, 77, 0 };
+    const r = (try station.handle(rawRequest(&rr, 0, .write, &body), 100, &out)).?;
+    try testing.expect((try responseIin(r.fragment)).parameter_error);
+    try testing.expectEqual(@as(f64, 9), fix.analogs[3].deadband);
+    try testing.expectEqual(@as(f64, 0), fix.analogs[0].deadband); // the second header never ran
+
+    // An expired arm answers TIMEOUT to its own peer, NO_SELECT to another.
+    var req: [32]u8 = undefined;
+    for ([_]u16{ 7, 8 }) |operate_peer| {
+        var f = Fixture{};
+        var s = f.station(.{ .select_timeout_ms = 100 });
+        _ = (try s.handleFrom(try buildCrob(&req, 4, .select, 3, .latch_on), 7, 1000, &out)).?;
+        s.tick(2000);
+        const op = (try s.handleFrom(try buildCrob(&req, 5, .operate, 3, .latch_on), operate_peer, 2000, &out)).?;
+        const want: CommandStatus = if (operate_peer == 7) .timeout else .no_select;
+        try testing.expectEqual(want, try commandStatus(op.fragment));
+    }
+    // After a new SELECT, a restart drops that arm; the old expiry is gone, so no TIMEOUT.
+    var f = Fixture{};
+    var s = f.station(.{ .select_timeout_ms = 100, .allow_restart = true });
+    _ = (try s.handle(try buildCrob(&req, 4, .select, 3, .latch_on), 1000, &out)).?;
+    s.tick(2000);
+    _ = (try s.handle(try buildCrob(&req, 4, .select, 3, .latch_on), 2100, &out)).?;
+    _ = (try s.handle(rawRequest(&rr, 6, .cold_restart, &.{}), 2150, &out)).?;
+    const op = (try s.handle(try buildCrob(&req, 7, .operate, 3, .latch_on), 2200, &out)).?;
+    try testing.expectEqual(CommandStatus.no_select, try commandStatus(op.fragment));
+}
+
+test "mutation: an analog command hook's verdict decides the command" {
+    const Hook = struct {
+        verdict: CommandStatus = .blocked,
+        fn onCommand(ctx: *anyopaque, kind: CommandKind, command: Command) CommandStatus {
+            _ = kind;
+            _ = command;
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.verdict;
+        }
+    };
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var hook = Hook{};
+    station.setCommandHook(.{ .ctx = &hook, .onCommandFn = Hook.onCommand });
+    var out: [64]u8 = undefined;
+    var rr: [16]u8 = undefined;
+    // g41v2 (i16) setpoint 10 at index 0, 1-octet prefix, count 1; the last octet is the status.
+    const body = [_]u8{ 41, 2, 0x17, 1, 0, 10, 0, 0 };
+    const vetoed = (try station.handle(rawRequest(&rr, 1, .direct_operate, &body), 100, &out)).?;
+    try testing.expectEqual(CommandStatus.blocked, try commandStatus(vetoed.fragment));
+    try testing.expectEqual(@as(f64, 0), fix.aouts[0].value);
+    hook.verdict = .success;
+    const ok = (try station.handle(rawRequest(&rr, 2, .direct_operate, &body), 200, &out)).?;
+    try testing.expectEqual(CommandStatus.success, try commandStatus(ok.fragment));
+    try testing.expectEqual(@as(f64, 10), fix.aouts[0].value);
+}
+
+test "mutation: Session: broadcast link requests get no answer; link-confirm frames go to the master and the transport sequence continues" {
+    var rx: [512]u8 = undefined;
+    var scratch: [256]u8 = undefined;
+    var dscratch: [256]u8 = undefined;
+    var tx: [512]u8 = undefined;
+    var out: [1024]u8 = undefined;
+    var frame_buf: [128]u8 = undefined;
+    var req: [64]u8 = undefined;
+    const command = try buildCrob(&req, 1, .direct_operate, 2, .latch_on);
+    {
+        var fix = Fixture{};
+        var station = fix.station(.{ .address = 10, .master_address = 1 });
+        var session = Session.init(&station, &rx, &scratch, &tx);
+        const control = link.Control{ .dir = true, .prm = true, .function = @backingInt(link.PrimaryFunction.request_link_status) };
+        const to_all = try link.encodeFrame(control, 0xFFFF, 1, &.{}, &frame_buf);
+        try testing.expectEqual(@as(?[]u8, null), try session.feedFrame(to_all, 100, &out));
+        const to_us = try link.encodeFrame(control, 10, 1, &.{}, &frame_buf);
+        const r = (try session.feedFrame(to_us, 100, &out)).?;
+        try testing.expectEqual(link.SecondaryFunction.link_status, (try link.decodeFrame(r, &dscratch)).control.secondaryFunction());
+    }
+    {
+        // Confirmed user data to a broadcast address needs no RESET first and is not ACKed.
+        var fix = Fixture{};
+        var station = fix.station(.{ .address = 10, .master_address = 1 });
+        var session = Session.init(&station, &rx, &scratch, &tx);
+        const frame = try confirmedFrameFor(0xFFFF, 1, true, command, &frame_buf);
+        try testing.expectEqual(@as(?[]u8, null), try session.feedFrame(frame, 100, &out));
+        try testing.expect(fix.bouts[2].value);
+    }
+    {
+        var fix = Fixture{};
+        var station = fix.station(.{ .address = 10, .master_address = 1, .link_confirms = true, .link_response_timeout_ms = 100, .link_retries = 1 });
+        var session = Session.init(&station, &rx, &scratch, &tx);
+        const f1 = (try session.feedFrame(try frameFor(10, 1, command, &frame_buf), 1000, &out)).?;
+        try testing.expectEqual(link.PrimaryFunction.reset_link_states, (try link.decodeFrame(f1, &dscratch)).control.primaryFunction());
+        // No ACK of the RESET: it is the RESET that is sent again, to the master.
+        const again = (try session.pollLink(1100, &out)).?;
+        const da = try link.decodeFrame(again, &dscratch);
+        try testing.expectEqual(link.PrimaryFunction.reset_link_states, da.control.primaryFunction());
+        try testing.expectEqual(@as(u16, 1), da.dest);
+        // The ACK of the reset releases the data frame, also addressed to the master.
+        const f2 = (try session.feedFrame(try masterAck(10, 1, .ack, &frame_buf), 1110, &out)).?;
+        const d2 = try link.decodeFrame(f2, &dscratch);
+        try testing.expectEqual(link.PrimaryFunction.confirmed_user_data, d2.control.primaryFunction());
+        try testing.expectEqual(@as(u16, 1), d2.dest);
+        try testing.expectEqual(@as(u8, 0), dscratch[0] & 0x3F); // transport sequence 0
+        try testing.expectEqual(@as(?[]u8, null), try session.feedFrame(try masterAck(10, 1, .ack, &frame_buf), 1120, &out));
+        // The next fragment continues the sequence at 1.
+        var small = [_]u8{ 0xC0, 0x81, 0, 0 };
+        var fr = try session.sendFragment(&small, 2000, &out);
+        var dd = try link.decodeFrame(fr, &dscratch);
+        if (dd.control.primaryFunction() == .reset_link_states) {
+            fr = (try session.feedFrame(try masterAck(10, 1, .ack, &frame_buf), 2010, &out)).?;
+            dd = try link.decodeFrame(fr, &dscratch);
+        }
+        try testing.expectEqual(link.PrimaryFunction.confirmed_user_data, dd.control.primaryFunction());
+        try testing.expectEqual(@as(u8, 1), dscratch[0] & 0x3F);
+    }
+}
+
+test "mutation: with SA attached every response the outstation sends counts in messages_sent" {
+    var pending: [64]u8 = undefined;
+    var dummy: u8 = 0;
+    const Rnd = struct {
+        fn fill(_: *anyopaque, b: []u8) void {
+            @memset(b, 1);
+        }
+    };
+    var auth = secure_auth.SecureAuth.init(.{}, &.{}, .{ .ctx = &dummy, .fill = Rnd.fill }, &pending);
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    station.setSecureAuth(&auth);
+    var out: [128]u8 = undefined;
+    var req: [32]u8 = undefined;
+    // A non-critical request passes the screen and is answered.
+    _ = (try station.handle(try buildRead(&req, 1, &.{objects.g60.readClassHeader(.class1)}), 100, &out)).?;
+    try testing.expectEqual(@as(u32, 1), auth.stats.messages_received);
+    try testing.expectEqual(@as(u32, 1), auth.stats.messages_sent);
+    // A critical one is answered with a challenge, which is also a response sent.
+    _ = (try station.handle(try buildCrob(&req, 2, .direct_operate, 1, .latch_on), 200, &out)).?;
+    try testing.expectEqual(@as(u32, 2), auth.stats.messages_received);
+    try testing.expectEqual(@as(u32, 2), auth.stats.messages_sent);
+}
+
 test "mutation: READ parsing: trailing octets, unknown groups and variations, an empty analog database" {
     var fix = Fixture{};
     var station = fix.station(.{});
