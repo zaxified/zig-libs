@@ -5793,3 +5793,387 @@ test "WRITE g34: deadbands go to the point named by the range or the index prefi
     // An unknown variation, and a variation 1 range with a prefix that is neither 1 nor 2 octets.
     try testing.expect((try writeIin(&station, &[_]u8{ 34, 9, 0x00, 0, 0, 0 }, 9)).object_unknown);
 }
+
+// ── mutation-campaign tests (event buffer, IIN, unsolicited path, READ parsing and event selection) ──
+
+fn rawRequest(buf: []u8, seq: u4, function: FunctionCode, body: []const u8) []const u8 {
+    buf[0] = (application.AppControl{ .fir = true, .fin = true, .seq = seq }).toByte();
+    buf[1] = @backingInt(function);
+    @memcpy(buf[2..][0..body.len], body);
+    return buf[0 .. 2 + body.len];
+}
+
+test "mutation: the event buffer keeps in_flight and head consistent" {
+    const ev: Event = .{ .kind = .binary_input, .index = 0, .class = .class1, .variation = 2, .flags = .{ .online = true }, .value = .{ .binary = true }, .time_ms = 0 };
+    var st: [3]Event = undefined;
+    var eb = EventBuffer.init(&st);
+    for (0..3) |_| eb.push(ev);
+    eb.in_flight = 2;
+    eb.push(ev); // full: the oldest event, which was in flight, is dropped
+    try testing.expectEqual(@as(usize, 1), eb.in_flight);
+    try testing.expectEqual(@as(usize, 1), eb.head);
+    try testing.expect(eb.overflowed);
+    // A confirm never retires more than the buffer holds.
+    eb.in_flight = 5;
+    eb.confirm();
+    try testing.expectEqual(@as(usize, 0), eb.len);
+    try testing.expect(!eb.overflowed);
+    // clear() resets every field.
+    eb.push(ev);
+    eb.push(ev);
+    eb.in_flight = 1;
+    eb.overflowed = true;
+    try testing.expect(eb.head != 0);
+    eb.clear();
+    try testing.expectEqual(@as(usize, 0), eb.head);
+    try testing.expectEqual(@as(usize, 0), eb.len);
+    try testing.expectEqual(@as(usize, 0), eb.in_flight);
+    try testing.expect(!eb.overflowed);
+}
+
+test "mutation: iin() reports local control, device trouble and corrupt configuration; update() writes every kind" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    station.local_control = true;
+    station.device_trouble = true;
+    station.config_corrupt = true;
+    const bits = station.iin();
+    try testing.expect(bits.local_control and bits.device_trouble and bits.config_corrupt);
+    try testing.expect(!station.iin().event_buffer_overflow);
+
+    station.update(.binary_input, 1, .{ .binary = true }, 1);
+    try testing.expect(fix.binaries[1].value);
+    station.update(.double_bit_input, 0, .{ .double_bit = .determined_on }, 1);
+    try testing.expectEqual(records.DoubleBit.determined_on, fix.dbits[0].value);
+    station.update(.binary_output_status, 0, .{ .binary = true }, 1);
+    try testing.expect(fix.bouts[0].value);
+    station.update(.counter, 0, .{ .counter = 7 }, 1);
+    try testing.expectEqual(@as(u32, 7), fix.counters[0].value);
+    station.update(.frozen_counter, 0, .{ .counter = 9 }, 1);
+    try testing.expectEqual(@as(u32, 9), fix.frozen[0].value);
+    station.update(.analog_output_status, 0, .{ .analog_int = 3 }, 1);
+    try testing.expectEqual(@as(f64, 3), fix.aouts[0].value);
+}
+
+test "mutation: a zero deadband reports every update, even one that changes nothing" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    station.update(.analog_input, 0, .{ .analog_int = 0 }, 1);
+    station.update(.analog_input, 0, .{ .analog_int = 0 }, 2);
+    try testing.expectEqual(@as(usize, 2), station.events.countOf(.class2));
+}
+
+test "mutation: confirmTimedOut drops the pending unsolicited response and the unfinished read" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .unsolicited_supported = true, .unsolicited_enabled_at_start = true });
+    station.restart = false;
+    var out: [512]u8 = undefined;
+    station.update(.binary_input, 1, .{ .binary = true }, 1);
+    _ = (try station.unsolicited(2, &out)).?;
+    try testing.expect(station.unsolicited_pending and station.awaiting_confirm and station.events.in_flight == 1);
+    station.confirmTimedOut();
+    try testing.expect(!station.unsolicited_pending and !station.awaiting_confirm and station.events.in_flight == 0);
+    // An unfinished multi-fragment read goes as well.
+    var binaries: [200]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .value = true, .static_variation = 2, .class = null };
+    var storage: [4]Event = undefined;
+    var big = Outstation.init(.{ .max_tx_fragment = 100 }, .{ .binary_inputs = &binaries }, EventBuffer.init(&storage));
+    var req: [8]u8 = undefined;
+    var o2: [256]u8 = undefined;
+    const r = (try big.handle(rawRequest(&req, 0, .read, &.{ 60, 1, 0x06 }), 1, &o2)).?;
+    try testing.expect(r.more and big.cursor != null);
+    big.confirmTimedOut();
+    try testing.expect(big.cursor == null);
+}
+
+test "mutation: the unsolicited response is FIR+FIN+CON+UNS with its own sequence, which advances per response" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .unsolicited_supported = true, .unsolicited_enabled_at_start = true });
+    station.restart = false;
+    var out: [512]u8 = undefined;
+    station.update(.binary_input, 1, .{ .binary = true }, 10);
+    const r1 = (try station.unsolicited(20, &out)).?;
+    const c1 = (try application.decodeResponseHeader(r1.fragment)).header.control;
+    try testing.expect(c1.fir and c1.fin and c1.con and c1.uns);
+    try testing.expectEqual(@as(u4, 0), c1.seq);
+    try testing.expect(station.awaiting_confirm);
+    try testing.expectEqual(@as(u4, 1), station.unsolicited_seq);
+    const confirm = [_]u8{ 0xD0, 0x00 };
+    try testing.expectEqual(@as(?Reply, null), try station.handle(&confirm, 30, &out));
+    try testing.expect(!station.awaiting_confirm and !station.unsolicited_pending);
+    station.update(.binary_input, 2, .{ .binary = true }, 40);
+    const r2 = (try station.unsolicited(50, &out)).?;
+    try testing.expectEqual(@as(u4, 1), (try application.decodeResponseHeader(r2.fragment)).header.control.seq);
+}
+
+test "mutation: unsolicited reporting follows the enabled classes, the support flag and the room in the buffer" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .unsolicited_supported = true });
+    station.restart = false;
+    var out: [512]u8 = undefined;
+    // Only class 3 enabled: a counter event (class 3) goes out, a binary one (class 1) does not.
+    station.unsolicited_enabled = .{ false, false, true };
+    station.update(.binary_input, 1, .{ .binary = true }, 10);
+    try testing.expectEqual(@as(?Reply, null), try station.unsolicited(11, &out));
+    station.update(.counter, 0, .{ .counter = 5 }, 12);
+    const r = (try station.unsolicited(13, &out)).?;
+    try testing.expectEqual(@as(usize, 1), station.events.in_flight);
+    var headers: [4]objects.ObjectHeader = undefined;
+    try testing.expectEqual(@as(usize, 1), try objectHeaders(r.fragment, &headers));
+    try testing.expectEqual(@as(u8, 22), headers[0].group);
+    // Only class 1 enabled, both events pending: only the class 1 one is carried.
+    var fix2 = Fixture{};
+    var s2 = fix2.station(.{ .unsolicited_supported = true });
+    s2.restart = false;
+    s2.unsolicited_enabled = .{ true, false, false };
+    s2.update(.counter, 0, .{ .counter = 5 }, 12);
+    s2.update(.binary_input, 1, .{ .binary = true }, 10);
+    const r2 = (try s2.unsolicited(13, &out)).?;
+    try testing.expectEqual(@as(usize, 1), s2.events.in_flight);
+    try testing.expectEqual(@as(usize, 1), try objectHeaders(r2.fragment, &headers));
+    // Not supported: silent, even with the classes enabled and an event waiting.
+    var fix3 = Fixture{};
+    var s3 = fix3.station(.{ .unsolicited_supported = false });
+    s3.restart = false;
+    s3.unsolicited_enabled = .{ true, true, true };
+    s3.update(.binary_input, 1, .{ .binary = true }, 10);
+    try testing.expectEqual(@as(?Reply, null), try s3.unsolicited(11, &out));
+    // No room for even one event: nothing is sent and nothing is marked in flight.
+    var fix4 = Fixture{};
+    var s4 = fix4.station(.{ .unsolicited_supported = true, .unsolicited_enabled_at_start = true });
+    s4.restart = false;
+    s4.update(.binary_input, 1, .{ .binary = true }, 10);
+    try testing.expectEqual(@as(?Reply, null), try s4.unsolicited(11, out[0..5]));
+    try testing.expectEqual(@as(usize, 0), s4.events.in_flight);
+    try testing.expect(!s4.unsolicited_pending);
+}
+
+test "mutation: an event a solicited response has in flight does not make an unsolicited response due" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .unsolicited_supported = true });
+    station.restart = false;
+    station.unsolicited_enabled = .{ true, false, false };
+    var out: [512]u8 = undefined;
+    var req: [8]u8 = undefined;
+    station.update(.binary_input, 0, .{ .binary = true }, 10);
+    _ = (try station.handle(rawRequest(&req, 0, .read, &.{ 60, 2, 0x06 }), 11, &out)).?; // class 1 poll, CON set, event 0 in flight
+    try testing.expectEqual(@as(usize, 1), station.events.in_flight);
+    station.update(.analog_input, 0, .{ .analog_int = 4 }, 12); // class 2: not enabled
+    try testing.expectEqual(@as(?Reply, null), try station.unsolicited(13, &out));
+}
+
+test "mutation: READ parsing: trailing octets, unknown groups and variations, an empty analog database" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [512]u8 = undefined;
+    var req: [16]u8 = undefined;
+    // A class poll followed by one stray octet: answered, with PARAMETER_ERROR.
+    const r1 = (try station.handle(rawRequest(&req, 0, .read, &.{ 60, 2, 0x06, 0xFF }), 1, &out)).?;
+    try testing.expect((try responseIin(r1.fragment)).parameter_error);
+    // An unknown group is OBJECT_UNKNOWN; a g34, g2 variation that does not exist as well.
+    for ([_][]const u8{ &.{ 99, 1, 0x06 }, &.{ 34, 9, 0x06 }, &.{ 2, 9, 0x06 } }) |body| {
+        const r = (try station.handle(rawRequest(&req, 1, .read, body), 2, &out)).?;
+        const iin = try responseIin(r.fragment);
+        try testing.expect(iin.object_unknown and !iin.parameter_error);
+    }
+    // No analog inputs at all: g34 is unknown, not an empty range.
+    var binaries: [2]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .value = true, .class = null };
+    var storage: [2]Event = undefined;
+    var bare = Outstation.init(.{}, .{ .binary_inputs = &binaries }, EventBuffer.init(&storage));
+    const r2 = (try bare.handle(rawRequest(&req, 0, .read, &.{ 34, 0, 0x06 }), 1, &out)).?;
+    try testing.expect((try responseIin(r2.fragment)).object_unknown);
+    // The smallest buffer a read can use: header + 4 octets. A read with nothing to emit still answers in 7 octets.
+    try testing.expectError(error.BufferTooSmall, station.handle(rawRequest(&req, 2, .read, &.{ 60, 2, 0x06 }), 3, out[0..7]));
+    const r3 = (try station.handle(rawRequest(&req, 2, .read, &.{ 60, 2, 0x06 }), 3, out[0..8])).?;
+    try testing.expect(!r3.more);
+    const r4 = (try station.handle(rawRequest(&req, 3, .read, &.{ 99, 1, 0x06 }), 4, out[0..7])).?;
+    try testing.expect((try responseIin(r4.fragment)).object_unknown);
+}
+
+test "mutation: the no-acknowledge freeze variants send nothing, RECORD_CURRENT_TIME answers cleanly" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [256]u8 = undefined;
+    var req: [16]u8 = undefined;
+    try testing.expectEqual(@as(?Reply, null), try station.handle(rawRequest(&req, 0, .freeze_clear_no_ack, &.{ 20, 0, 0x06 }), 1, &out));
+    try testing.expectEqual(@as(?Reply, null), try station.handle(rawRequest(&req, 0, .immediate_freeze_no_ack, &.{ 20, 0, 0x06 }), 1, &out));
+    const r = (try station.handle(rawRequest(&req, 0, .record_current_time, &.{}), 1, &out)).?;
+    const iin = try responseIin(r.fragment);
+    try testing.expect(!iin.func_not_supported and !iin.parameter_error and !iin.object_unknown);
+}
+
+test "mutation: event reads: the selected kind and count span fragments, and the fragments say CON and FIN correctly" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .max_tx_fragment = 40 }); // 4 + 3 * 12: three g2v2 events per fragment
+    var out: [512]u8 = undefined;
+    var req: [16]u8 = undefined;
+    for (0..5) |i| station.update(.binary_input, @intCast(i), .{ .binary = true }, 100 + i);
+    for (0..2) |i| station.update(.analog_input, @intCast(i), .{ .analog_int = 1 }, 200 + i);
+    // g2v0 all: only the five binary events, three then two.
+    const r1 = (try station.handle(rawRequest(&req, 3, .read, &.{ 2, 0, 0x06 }), 300, &out)).?;
+    var headers: [8]objects.ObjectHeader = undefined;
+    try testing.expect(r1.more and r1.confirm_requested);
+    try testing.expectEqual(@as(usize, 3), try objectHeaders(r1.fragment, &headers));
+    try testing.expectEqual(@as(usize, 3), station.events.in_flight);
+    // (No CONFIRM in between: the skip count is events_sent, which is only right while nothing was retired.)
+    const r2 = (try station.next(302, &out)).?;
+    try testing.expectEqual(@as(usize, 2), try objectHeaders(r2.fragment, &headers));
+    try testing.expect(!r2.more);
+    // Count 4: three, then one.
+    var fix2 = Fixture{};
+    var s2 = fix2.station(.{ .max_tx_fragment = 40 });
+    for (0..5) |i| s2.update(.binary_input, @intCast(i), .{ .binary = true }, 100 + i);
+    const q4 = rawRequest(&req, 0, .read, &.{ 2, 0, 0x07, 4 });
+    const a1 = (try s2.handle(q4, 300, &out)).?;
+    try testing.expect(a1.more);
+    try testing.expectEqual(@as(usize, 3), try objectHeaders(a1.fragment, &headers));
+    const a2 = (try s2.next(302, &out)).?;
+    try testing.expectEqual(@as(usize, 1), try objectHeaders(a2.fragment, &headers));
+    try testing.expect(!a2.more);
+    // Count 1 of 5 in one fragment: complete, with CON and the one event in flight.
+    var fix3 = Fixture{};
+    var s3 = fix3.station(.{});
+    for (0..5) |i| s3.update(.binary_input, @intCast(i), .{ .binary = true }, 100 + i);
+    const b1 = (try s3.handle(rawRequest(&req, 0, .read, &.{ 2, 0, 0x07, 1 }), 300, &out)).?;
+    try testing.expect(!b1.more and b1.confirm_requested);
+    try testing.expectEqual(@as(usize, 1), s3.events.in_flight);
+    // A static read carries no CON.
+    const s = (try s3.handle(rawRequest(&req, 1, .read, &.{ 1, 2, 0x00, 0, 1 }), 301, &out)).?;
+    try testing.expect(!s.confirm_requested and !s.more);
+}
+
+test "mutation: two object headers in one READ each start at their own first point" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [512]u8 = undefined;
+    var req: [16]u8 = undefined;
+    const r = (try station.handle(rawRequest(&req, 0, .read, &.{ 1, 2, 0x00, 0, 2, 20, 1, 0x00, 0, 1 }), 1, &out)).?;
+    try testing.expectEqual(@as(usize, 5), try countPoints(r.fragment));
+}
+
+test "mutation: event indices 255 and 256 are written with one and two octet prefixes" {
+    var binaries: [300]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .value = false, .class = .class1, .static_variation = 2, .event_variation = 2 };
+    var storage: [4]Event = undefined;
+    var station = Outstation.init(.{}, .{ .binary_inputs = &binaries }, EventBuffer.init(&storage));
+    station.update(.binary_input, 255, .{ .binary = true }, 5);
+    station.update(.binary_input, 256, .{ .binary = true }, 6);
+    var out: [128]u8 = undefined;
+    var req: [8]u8 = undefined;
+    const r = (try station.handle(rawRequest(&req, 0, .read, &.{ 60, 2, 0x06 }), 7, &out)).?;
+    // 4 octets of response header, then g2v2 index 255 (qualifier 0x17, count 1, index FF, flags, 6 octets of time) ...
+    try testing.expectEqual(@as(usize, 4 + 12 + 14), r.fragment.len);
+    try testing.expectEqualSlices(u8, &.{ 2, 2, 0x17, 1, 0xFF }, r.fragment[4..9]);
+    // ... then index 256 with 2-octet prefix and count (qualifier 0x28, count 1 0, index 00 01).
+    try testing.expectEqualSlices(u8, &.{ 2, 2, 0x28, 1, 0, 0, 1 }, r.fragment[16..23]);
+}
+
+test "mutation: the smallest accepted buffer is 6 octets" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [16]u8 = undefined;
+    var req: [8]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, station.handle(rawRequest(&req, 0, .record_current_time, &.{}), 1, out[0..5]));
+    const r = (try station.handle(rawRequest(&req, 0, .record_current_time, &.{}), 1, out[0..6])).?;
+    try testing.expectEqual(@as(usize, 4), r.fragment.len);
+}
+
+test "mutation: a packed binary run packs eight points per octet; a point with a variation nobody can encode is skipped" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [16]u8 = undefined;
+    var req: [8]u8 = undefined;
+    // g1v1 points 0..5 in the 10 octets of 4 (header) + 5 (object header) + 1 (data): fixture values T,F,T,F,T,F.
+    const r = (try station.handle(rawRequest(&req, 0, .read, &.{ 1, 1, 0x00, 0, 5 }), 1, out[0..10])).?;
+    try testing.expect(!r.more);
+    try testing.expectEqual(@as(usize, 10), r.fragment.len);
+    try testing.expectEqual(@as(u8, 0x15), r.fragment[9]);
+    // A binary input declared with a variation the module has no layout for: the class 0 scan steps over it and ends.
+    var binaries: [3]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .value = true, .class = null, .static_variation = 9 };
+    var storage: [2]Event = undefined;
+    var odd = Outstation.init(.{}, .{ .binary_inputs = &binaries }, EventBuffer.init(&storage));
+    var big: [128]u8 = undefined;
+    const r2 = (try odd.handle(rawRequest(&req, 0, .read, &.{ 1, 0, 0x06 }), 1, &big)).?;
+    try testing.expect(!r2.more);
+}
+
+test "mutation: WRITE g50 v3 clears NEED_TIME like v1" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [64]u8 = undefined;
+    var req: [16]u8 = undefined;
+    station.need_time = true;
+    const r = (try station.handle(rawRequest(&req, 0, .write, &.{ 50, 3, 0x07, 1, 1, 2, 3, 4, 5, 6 }), 1, &out)).?;
+    try testing.expect(!station.need_time);
+    try testing.expect(!(try responseIin(r.fragment)).parameter_error);
+}
+
+test "mutation: restart resets NEED_TIME to its configured start value and a cold restart disables unsolicited" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .allow_restart = true, .need_time_at_start = true, .unsolicited_supported = true, .unsolicited_enabled_at_start = true });
+    var out: [64]u8 = undefined;
+    var req: [8]u8 = undefined;
+    station.need_time = false;
+    _ = (try station.handle(rawRequest(&req, 0, .warm_restart, &.{}), 1, &out)).?;
+    try testing.expect(station.need_time and station.restart);
+    try testing.expect(station.unsolicited_enabled[0] and station.unsolicited_enabled[1] and station.unsolicited_enabled[2]);
+    _ = (try station.handle(rawRequest(&req, 1, .cold_restart, &.{}), 2, &out)).?;
+    try testing.expect(!station.unsolicited_enabled[0] and !station.unsolicited_enabled[1] and !station.unsolicited_enabled[2]);
+}
+
+test "mutation: freeze takes counts up to the counter total, copies flags and raises the frozen event" {
+    var counters: [3]Counter = undefined;
+    for (&counters, 0..) |*p, i| p.* = .{ .value = @intCast(10 + i), .class = null, .flags = .{ .online = true } };
+    var frozen: [2]FrozenCounter = undefined;
+    for (&frozen) |*p| p.* = .{ .value = 0, .class = .class1, .flags = .{ .online = false } };
+    var storage: [8]Event = undefined;
+    var station = Outstation.init(.{}, .{ .counters = &counters, .frozen_counters = &frozen }, EventBuffer.init(&storage));
+    var out: [64]u8 = undefined;
+    var req: [16]u8 = undefined;
+    // Count 3 = every counter: accepted (only 2 frozen counters exist: the extra counter is ignored, not indexed).
+    const r = (try station.handle(rawRequest(&req, 0, .immediate_freeze, &.{ 20, 0, 0x07, 3 }), 1, &out)).?;
+    try testing.expect(!(try responseIin(r.fragment)).parameter_error);
+    try testing.expectEqual(@as(u32, 10), frozen[0].value);
+    try testing.expectEqual(@as(u32, 11), frozen[1].value);
+    try testing.expect(frozen[0].flags.online and frozen[1].flags.online);
+    try testing.expectEqual(@as(usize, 2), station.events.countOf(.class1));
+    // Count 4 is more than there are.
+    const r2 = (try station.handle(rawRequest(&req, 1, .immediate_freeze, &.{ 20, 0, 0x07, 4 }), 2, &out)).?;
+    try testing.expect((try responseIin(r2.fragment)).parameter_error);
+}
+
+test "mutation: ASSIGN_CLASS maps variations 2, 3, 4 to classes 1, 2, 3 and checks its ranges exactly" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [64]u8 = undefined;
+    var req: [16]u8 = undefined;
+    const cls = [_]struct { v: u8, c: EventClass }{ .{ .v = 2, .c = .class1 }, .{ .v = 3, .c = .class2 }, .{ .v = 4, .c = .class3 } };
+    for (cls) |k| {
+        for (&fix.binaries) |*p| p.class = null;
+        const r = (try station.handle(rawRequest(&req, 0, .assign_class, &.{ 60, k.v, 0x06, 1, 0, 0x06 }), 1, &out)).?;
+        try testing.expect(!(try responseIin(r.fragment)).parameter_error);
+        for (fix.binaries) |p| try testing.expectEqual(@as(?EventClass, k.c), p.class);
+    }
+    // Count 2 of 6: only the first two.
+    for (&fix.binaries) |*p| p.class = null;
+    _ = (try station.handle(rawRequest(&req, 0, .assign_class, &.{ 60, 2, 0x06, 1, 0, 0x07, 2 }), 1, &out)).?;
+    try testing.expectEqual(@as(?EventClass, .class1), fix.binaries[1].class);
+    try testing.expectEqual(@as(?EventClass, null), fix.binaries[2].class);
+    // A range of exactly one point is fine; one past the last point is not.
+    const one = (try station.handle(rawRequest(&req, 0, .assign_class, &.{ 60, 3, 0x06, 1, 0, 0x00, 2, 2 }), 1, &out)).?;
+    try testing.expect(!(try responseIin(one.fragment)).parameter_error);
+    try testing.expectEqual(@as(?EventClass, .class2), fix.binaries[2].class);
+    const past = (try station.handle(rawRequest(&req, 0, .assign_class, &.{ 60, 3, 0x06, 1, 0, 0x00, 0, 6 }), 1, &out)).?;
+    try testing.expect((try responseIin(past.fragment)).parameter_error);
+}
+
+test "mutation: a binary value stored into an analog point is 1.0" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    station.update(.analog_input, 0, .{ .binary = true }, 1);
+    try testing.expectEqual(@as(f64, 1), fix.analogs[0].value);
+    station.update(.analog_input, 0, .{ .binary = false }, 2);
+    try testing.expectEqual(@as(f64, 0), fix.analogs[0].value);
+}
