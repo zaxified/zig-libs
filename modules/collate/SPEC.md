@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation 2026-12-16 (237/279, 40 eq) · src d9187f947797f155
+**Audit:** review none · mutation 2026-12-17 (239/279, 40 eq) · src aa0809bfbb09f106
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
@@ -102,8 +102,10 @@ string so that no prefix is shared).
 - Mutation (2026-12-16, whole module, mutant schemata, `root.zig` only; the generated tables are data): 279 mutants,
   237 killed (9 of them loops that cannot end; some only by `COLLATE_FUZZ=3000`), 40 EQUIVALENT (each argued in
   the verdict table: facts of the generated data, redundant guards, cost-only window and compaction paths,
-  order-preserving weight shifts), 2 OPEN (implicit weight base and shift for unassigned code points against
-  explicit primaries `FBC1..FC04` in later expansion elements: needs an expansion-vs-implicit test not built).
+  order-preserving weight shifts), 2 OPEN (implicit weight base and shift for unassigned code points).
+  2026-12-17: both KILLED (now 239/279, 40 eq, 0 open) by a sort-key test of U+50000 and U+10FFFD whose
+  weights are UTS #10 §10.1.3's arithmetic; no order test can see them, since no explicit primary meets an
+  implicit `FBC0+n` at the same position (`FBC1..FC04` occur only as the second element after `FB40`).
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 
@@ -120,9 +122,6 @@ string so that no prefix is shared).
 
 ## Backlog / deferred
 
-- **Mutation 2026-12-16, 2 OPEN (247, 248):** the implicit-weight base and the `cp >> 15` shift for
-  unassigned code points; a killing test needs an expansion whose later CE has a primary in
-  FBC1..FC04 opposite an implicit first CE at the same position (UTS #10 §10.1.3).
 - **`[reorder]`** (script groups from the root primaries), which unlocks 45 refused locales
   (ru, uk, bg, el, ar, he, hi …); then `caseFirst upper` (da, mt), `backwards 2` (fr-CA).
 - **Numeric ordering** (`-u-kn`: "Faktura 2" < "Faktura 10"), wanted by business UIs.
