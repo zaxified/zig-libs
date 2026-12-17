@@ -1557,6 +1557,7 @@ pub const Outstation = struct {
             },
             .range = .{ .start_stop = .{ .start = first, .stop = last } },
         };
+        const header_at = pos.*;
         const hdr = objects.encodeObjectHeader(header, out[pos.*..]) catch return .{ .emitted = 0 };
         pos.* += hdr.len;
 
@@ -1585,7 +1586,20 @@ pub const Outstation = struct {
                     0,
                     0,
                     out[pos.*..],
-                ) catch return .{ .emitted = @intCast(i), .unencodable = true };
+                ) catch {
+                    // The header above announced `fit` points; it must name only the
+                    // ones written (none: no header at all), or the count overruns
+                    // the records that follow it.
+                    if (i == 0) {
+                        pos.* = header_at;
+                    } else {
+                        var cut = header;
+                        cut.range.start_stop.stop = first + @as(u32, @intCast(i)) - 1;
+                        // Same qualifier, so the same length: rewritten in place.
+                        _ = objects.encodeObjectHeader(cut, out[header_at..][0..hdr.len]) catch unreachable;
+                    }
+                    return .{ .emitted = @intCast(i), .unencodable = true };
+                };
                 pos.* += bytes.len;
             }
         }
@@ -3293,6 +3307,44 @@ test "events: a multi-fragment event response confirmed fragment by fragment del
         try testing.expectEqual(@as(usize, 5), delivered);
         try testing.expectEqual(@as(?Reply, null), try station.handle(try confirmFrame(&cbuf, seq, false), 2200, &out));
         try testing.expect(station.events.isEmpty());
+    }
+}
+
+test "static read: a point the requested variation cannot carry ends its run's header at the last point written" {
+    // READ g20v2 (16-bit counter with flag, 3 octets a point) over counters 0..2. A value
+    // above 0xFFFF cannot be carried, so that point is stepped over (PARAMETER_ERROR). The
+    // header in front of the records must count only the records that follow it.
+    inline for (.{ 1, 0 }) |bad| {
+        var fix = Fixture{};
+        var station = fix.station(.{});
+        fix.counters[bad].value = 0x1_0000;
+        var out: [256]u8 = undefined;
+        var req: [32]u8 = undefined;
+        const read = try buildRead(&req, 0, &.{.{
+            .group = 20,
+            .variation = 2,
+            .qualifier = .{ .prefix_code = .none, .range_code = .start_stop_1b },
+            .range = .{ .start_stop = .{ .start = 0, .stop = 2 } },
+        }});
+        const reply = (try station.handle(read, 100, &out)).?;
+        try testing.expect((try responseIin(reply.fragment)).parameter_error);
+        var headers: [4]objects.ObjectHeader = undefined;
+        const n = try objectHeaders(reply.fragment, &headers);
+        if (bad == 1) {
+            // [0..0] and [2..2]: 4 (response header) + 2 * (5 + 3) octets.
+            try testing.expectEqual(@as(usize, 2), n);
+            try testing.expectEqual(@as(u32, 0), headers[0].range.start_stop.start);
+            try testing.expectEqual(@as(u32, 0), headers[0].range.start_stop.stop);
+            try testing.expectEqual(@as(u32, 2), headers[1].range.start_stop.start);
+            try testing.expectEqual(@as(u32, 2), headers[1].range.start_stop.stop);
+            try testing.expectEqual(@as(usize, 4 + 2 * (5 + 3)), reply.fragment.len);
+        } else {
+            // No header for the bad first point: [1..2] alone, 4 + 5 + 2 * 3 octets.
+            try testing.expectEqual(@as(usize, 1), n);
+            try testing.expectEqual(@as(u32, 1), headers[0].range.start_stop.start);
+            try testing.expectEqual(@as(u32, 2), headers[0].range.start_stop.stop);
+            try testing.expectEqual(@as(usize, 4 + 5 + 2 * 3), reply.fragment.len);
+        }
     }
 }
 
