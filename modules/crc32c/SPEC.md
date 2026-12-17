@@ -6,7 +6,7 @@
 
 **Scope:** parity — Go `hash/crc32` Castagnoli + google/crc32c 1.1.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-11 (70/74, 3 eq) · src 12efec9102bb3393
+**Audit:** review 2026-10-04 · mutation 2026-12-17 (70/74, 4 eq) · src 12efec9102bb3393
 
 **Hardening:** fuzz 2026-10-07 (200,000 runs clean, CRC32C_FUZZ) · ct n/a — checksum only (keyword review, 2026-10-07) · panic 2026-10-30 (sweep + blind review: nothing to fix; edge cases pinned)
 
@@ -136,7 +136,8 @@ None: every length, every alignment (loads are unaligned `readInt`s), and
 - **Instruction count:** `tools/count.tsv` holds the cost per 4 KiB round for `scripts/count-insns` (`src/count.zig`).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it. The one
   survivor of that run is CPUID bit 30 for bit 20 (alive only because the test host has both RDRAND and
-  SSE4.2; the bit number is the SDM's). The delta over the inline-asm block (27 mutants: `X86.block3`'s seeds, start index, the three end-of-block bases and the three stores; `threeWay`'s block threshold, advance, joins, tail steps and the dispatch to the block) has 24 killed and 3 equivalent, all cost-only: the block and tail thresholds at `>` (the bytes left over take the next path, which gives the same checksum) and the plain loop in place of the asm block (the same value, only the code layout differs). The asm text and its comptime clobbers are not mutated; the plain loop is compiled out on x86-64 LLVM and is covered by the arm64 and self-hosted runs.
+  SSE4.2; the bit number is the SDM's; recorded UNOBSERVABLE 2026-12-17, see below). The delta over the inline-asm block (27 mutants: `X86.block3`'s seeds, start index, the three end-of-block bases and the three stores; `threeWay`'s block threshold, advance, joins, tail steps and the dispatch to the block) has 24 killed and 3 equivalent, all cost-only: the block and tail thresholds at `>` (the bytes left over take the next path, which gives the same checksum) and the plain loop in place of the asm block (the same value, only the code layout differs). The asm text and its comptime clobbers are not mutated; the plain loop is compiled out on x86-64 LLVM and is covered by the arm64 and self-hosted runs.
+- **Survivor re-classification 2026-12-17 (no schemata run):** the card's one open survivor, CPUID.01H:ECX bit 30 (RDRAND) read for bit 20 (SSE4_2) in `cpuidSse42`, is recorded UNOBSERVABLE: it differs from the original only on a CPU that has exactly one of the two bits, and the test host has both; killing it needs an injectable CPUID word, and the function executes the instruction inline. 70/74, 3 eq became 70/74, 4 eq.
 - **Bench:** `zig build bench-crc32c` (`tools/bench.zig`) against Go `hash/crc32` Castagnoli (`tools/go_bench`).
 
 ## Performance
