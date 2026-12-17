@@ -1810,6 +1810,16 @@ pub const Outstation = struct {
         var pos: usize = application.response_header_len;
         if (out.len < pos) return error.BufferTooSmall;
 
+        // The reply echoes the request's objects, never more octets than they
+        // take. When they do not fit after the response header, no command runs
+        // and the master gets PARAMETER_ERROR: a command must not be executed
+        // when its reply cannot be built (opendnp3 checks the same before it
+        // processes SELECT / OPERATE / DIRECT_OPERATE). Without a reply
+        // (DIRECT_OPERATE_NR) nothing is echoed, so nothing is refused.
+        if (want_reply and pos + body.len > @min(out.len, self.config.max_tx_fragment)) {
+            return try self.errorResponse(seq, .{ .parameter_error = true }, out);
+        }
+
         // For OPERATE, the select must be armed by *this* peer, unexpired, for
         // the previous sequence number, and carry byte-identical objects.
         var select_status: ?CommandStatus = null;
@@ -1906,9 +1916,14 @@ pub const Outstation = struct {
 
             // Echo the request's own object header, then each object with a
             // status byte replacing the request's.
-            if (pos + header_bytes.len > out.len) return error.BufferTooSmall;
-            @memcpy(out[pos..][0..header_bytes.len], header_bytes);
-            pos += header_bytes.len;
+            // Without a reply nothing is echoed. With one, the check before the
+            // first command guarantees room: the echo is never longer than the
+            // request's objects.
+            if (want_reply) {
+                std.debug.assert(pos + header_bytes.len <= out.len);
+                @memcpy(out[pos..][0..header_bytes.len], header_bytes);
+                pos += header_bytes.len;
+            }
 
             var i: u64 = 0;
             while (i < count) : (i += 1) {
@@ -1945,7 +1960,8 @@ pub const Outstation = struct {
 
                 const status = select_status orelse self.executeCommand(kind, h, index, object, now_ms);
 
-                if (pos + prefix_len + record_len > out.len) return error.BufferTooSmall;
+                if (!want_reply) continue;
+                std.debug.assert(pos + prefix_len + record_len <= out.len);
                 if (prefix_len > 0) {
                     @memcpy(out[pos..][0..prefix_len], (rest.ptr - record_len - prefix_len)[0..prefix_len]);
                     pos += prefix_len;
@@ -1989,13 +2005,12 @@ pub const Outstation = struct {
             self.select_expired_peer = null;
         }
 
+        if (!want_reply) return null;
         _ = application.encodeResponseHeader(.{
             .control = .{ .fir = true, .fin = true, .seq = seq },
             .function = .response,
             .iin = self.mergeIin(extra),
-        }, out) catch return error.BufferTooSmall;
-
-        if (!want_reply) return null;
+        }, out) catch unreachable; // `out.len >= response_header_len`, checked first
         return .{ .fragment = out[0..pos], .confirm_requested = false, .more = false };
     }
 
@@ -6513,13 +6528,30 @@ test "mutation: command responses fill the buffer exactly and leave state alone 
         if (n >= 20) {
             const r = (try station.doCommand(.direct_operate, 1, body, null, 100, out[0..n], true)).?;
             try testing.expectEqual(@as(usize, 20), r.fragment.len);
+            try testing.expect(fix.bouts[3].value);
+        } else if (n >= 4) {
+            // The echo cannot fit: nothing runs, a header-only PARAMETER_ERROR answers.
+            const r = (try station.doCommand(.direct_operate, 1, body, null, 100, out[0..n], true)).?;
+            try testing.expectEqual(@as(usize, 4), r.fragment.len);
+            try testing.expect((try responseIin(r.fragment)).parameter_error);
+            try testing.expect(!fix.bouts[3].value);
         } else {
             try testing.expectError(error.BufferTooSmall, station.doCommand(.direct_operate, 1, body, null, 100, out[0..n], true));
+            try testing.expect(!fix.bouts[3].value);
         }
     }
-    // want_reply = false executes and says nothing.
+    // The fragment limit counts, not just the buffer: 19 octets of max_tx_fragment refuse too.
+    var small = fix.station(.{ .max_tx_fragment = 19 });
+    fix.bouts[3].value = false;
+    const rs = (try small.doCommand(.direct_operate, 1, body, null, 100, &out, true)).?;
+    try testing.expectEqual(@as(usize, 4), rs.fragment.len);
+    try testing.expect(!fix.bouts[3].value);
+    // want_reply = false executes and says nothing, whatever room `out` has past the header.
     fix.bouts[3].value = false;
     try testing.expectEqual(@as(?Reply, null), try station.doCommand(.direct_operate, 1, body, null, 100, &out, false));
+    try testing.expect(fix.bouts[3].value);
+    fix.bouts[3].value = false;
+    try testing.expectEqual(@as(?Reply, null), try station.doCommand(.direct_operate, 1, body, null, 100, out[0..4], false));
     try testing.expect(fix.bouts[3].value);
 
     // An empty body is a PARAMETER_ERROR with a header-only reply, which needs exactly 4 octets;

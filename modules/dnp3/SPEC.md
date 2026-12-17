@@ -99,6 +99,7 @@ which is a local programming mistake.
 
 ## Outstation behaviour worth pinning down
 
+- **A command runs only when its reply can be built.** SELECT, OPERATE and DIRECT_OPERATE echo the request's objects, never more octets than the request carries them in. When they do not fit after the response header in `min(out.len, max_tx_fragment)`, no command runs and the reply is a header-only PARAMETER_ERROR (opendnp3 refuses the same way, before it processes the commands). DIRECT_OPERATE_NR echoes nothing, so it runs whatever room `out` has. Before 2026-12-17 the commands of a request ran one by one and the reply could fail with `BufferTooSmall` after some had executed (mutation campaign, mutants 1627/2047).
 - **Restart IIN.** Set at construction and after every honoured restart. Cleared *only* by an
   explicit WRITE of g80v1 index 7 with the bit clear (§5.1.4.1) — a master that never clears it
   keeps being told, which is the point.
@@ -593,7 +594,7 @@ foreign SA master computes the same.
 ## Backlog / deferred
 
 - **Event in-flight bookkeeping (found 2026-12-17 by the mutation tests, being redesigned).** `EventBuffer.in_flight` is a prefix count, but what a response emits is not always a prefix. Two symptoms: an unsolicited response re-emits events a solicited response already has in flight (and `in_flight` can exceed `len`); after the master CONFIRMs the first fragment of a multi-fragment event read, the next fragment skips `events_sent` events that were never sent (the confirm retired the sent ones from the buffer), ends with FIN and leaves them buffered.
-- **Mutation, 3 open (2026-12-17, after the in-flight fix).** `doCommand` (mutants 1627, 2047): the echo-header bound `pos + header_bytes.len > out.len` only decides whether BufferTooSmall comes before or after the command has executed. Open design question: should a command be refused before it executes when its reply cannot be built? Mutant 1973 (wide event header reservation) is OPEN because main's fix 0ee445c3b changed that line; it is re-run in the post-fix delta. The emitRun mutants 1944, 1950, 1963 were run before main's fix 481e2ba5c and need a re-run over the new code.
+- **Mutation, open after the 2026-12-17 fixes.** Mutant 1973 (wide event header reservation, line changed by `0ee445c3b`) and the emitRun mutants 1944, 1950, 1963 (run before `481e2ba5c`) are re-run in the post-fix delta. 1627 and 2047 (the echo-header bound in `doCommand`) are void: the bound became an assert when the reply size is checked before any command runs (below).
 
 - *BOUNCED (paywalled):* **Secure Authentication, what the outstation integration leaves out** (the object layouts and procedures are in IEEE 1815-2012 Annex A / SAv5-SAv6 text, which is paywalled and not in hand): the SAv5/SAv6
   asymmetric update-key change (g120 v8/v10-v15), the g122 security-statistic *events* (g121 reads
