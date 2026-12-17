@@ -5,10 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-17** — **BREAKING (fix, review):** `Pattern.periodKey` returns
+  `error{InvalidDate}![]const u8`: a date `Date.valid` refuses (a year above 9999 overflowed its
+  10-byte key behind `catch unreachable`, a panic or undefined behaviour). `Store.last` checks
+  the date too (it returned 0 for February 30), and reads a non-number in the counter column as
+  `NoRow`, not 0. `Store.next` refuses an `out` shorter than the pattern with `NoSpaceLeft`
+  before the counter moves (before, the number was taken and lost). `next` documents the
+  isolation levels (40001 under REPEATABLE READ/SERIALIZABLE).
 - **2026-12-16** — New module: document number series — `Pattern` (`{YYYY}`, `{YY}`, `{MM}`,
   `{DD}`, a fixed-width `{#…#}` counter, the reset period derived and repeating patterns
   refused, `format`, `match`, `periodKey`), `Store.next` gapless (in the document's
   transaction) or as a sequence, `Store.last`, `gaps`, `digitsOnly`. Verified live by
   `tools/interop.zig` against the pinned PostgreSQL 19 (rollback gives the number back, a second
   writer of the series waits, 8 concurrent writers end with 1…N and no gap, a full counter
-  refuses and stays). Built for zig-bizui's invoices (owner default `{YY}{MM}{DD}{####}`).
+  refuses and stays). Built for invoice numbering (`{YY}{MM}{DD}{####}`, daily, gapless).

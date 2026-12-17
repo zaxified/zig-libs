@@ -44,6 +44,9 @@ the document exists. **Never:** reading the clock — the date is the document's
   held until COMMIT or ROLLBACK, a rollback restores the counter, and two first numbers of a
   period cannot race. `next` refuses to run outside a transaction (`NotInTransaction`): taken in
   its own transaction a number is committed before its document, the classic gap factory.
+  Under READ COMMITTED a second writer of the series waits and then takes the next number; under
+  REPEATABLE READ or SERIALIZABLE it fails with `serialization_failure` (40001) once the first
+  commits, and the caller retries the whole transaction (documented on `next`).
 - **Sequence = outside any transaction.** The same statement in autocommit: no lock held, gaps
   on rollback. `next` refuses to run inside a transaction (`InTransaction`), where it would hold
   the lock after all.
@@ -55,11 +58,13 @@ the document exists. **Never:** reading the clock — the date is the document's
 
 - `max_counter_digits` = 18 (every such counter fits a u64); `max_len` = 40 bytes per number;
   `max_tokens` = 16 pieces per pattern. Ours, sized for document numbers (Flexi's limit is 20).
-- Dates are checked (`Date.valid`: month, day in month, leap years; year ≤ 9999).
+- Dates are checked (`Date.valid`: month, day in month, leap years; year ≤ 9999) by every
+  function that takes one: `format`, `periodKey`, `Store.next`, `Store.last` (`InvalidDate`).
+- `next` refuses an `out` shorter than the pattern (`NoSpaceLeft`) before the counter moves.
 
 ## Anchoring
 
-The pattern functions are tested against hand-written expectations (the owner's default and the
+The pattern functions are tested against hand-written expectations (`{YY}{MM}{DD}{####}` and the
 presets in README). The counters are anchored externally by `tools/interop.zig` against the
 pinned PostgreSQL 19 image: rollback, commit, a new period, a second writer held up by the row
 lock (its `lock_timeout` fires with 55P03), another series not held up, 8 threads on their own

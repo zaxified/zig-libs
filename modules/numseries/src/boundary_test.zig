@@ -105,12 +105,30 @@ test "match: month, day and counter fields are read strictly" {
 test "periodKey: the year is always four digits, month and day in order" {
     var key: [10]u8 = undefined;
     const yy = try ns.Pattern.parse("{YY}{MM}{DD}{#}");
-    try testing.expectEqualStrings("2026-12-16", yy.periodKey(d(2026, 12, 16), &key));
-    try testing.expectEqualStrings("0099-01-02", yy.periodKey(d(99, 1, 2), &key));
+    try testing.expectEqualStrings("2026-12-16", try yy.periodKey(d(2026, 12, 16), &key));
+    try testing.expectEqualStrings("0099-01-02", try yy.periodKey(d(99, 1, 2), &key));
     const ym = try ns.Pattern.parse("{YY}{MM}{#}");
-    try testing.expectEqualStrings("2026-05", ym.periodKey(d(2026, 5, 31), &key));
+    try testing.expectEqualStrings("2026-05", try ym.periodKey(d(2026, 5, 31), &key));
     const y = try ns.Pattern.parse("{YY}{#}");
-    try testing.expectEqualStrings("2007", y.periodKey(d(2007, 5, 31), &key));
+    try testing.expectEqualStrings("2007", try y.periodKey(d(2007, 5, 31), &key));
+}
+
+test "periodKey refuses an invalid date: a five-digit year, February 30, month 0, for every reset" {
+    var key: [10]u8 = undefined;
+    for ([_][]const u8{ "{YY}{MM}{DD}{#}", "{YY}{MM}{#}", "{YYYY}{#}", "{#}" }) |text| {
+        const p = try ns.Pattern.parse(text);
+        // 65535 printed as "65535-12-31" would not fit `key`
+        try testing.expectError(error.InvalidDate, p.periodKey(d(65535, 12, 31), &key));
+        try testing.expectError(error.InvalidDate, p.periodKey(d(10000, 1, 1), &key));
+        try testing.expectError(error.InvalidDate, p.periodKey(d(2026, 2, 30), &key));
+        try testing.expectError(error.InvalidDate, p.periodKey(d(2026, 0, 1), &key));
+        try testing.expectEqual(@as(usize, switch (p.reset) {
+            .never => 0,
+            .year => 4,
+            .month => 7,
+            .day => 10,
+        }), (try p.periodKey(d(9999, 12, 31), &key)).len);
+    }
 }
 
 test "format: every token shows its own date part, padded" {

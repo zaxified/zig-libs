@@ -7,7 +7,7 @@
 //!
 //!   - **Gapless.** Numbers taken in a transaction that rolls back come back
 //!     (the next one is the same); committed ones move on; a new day starts
-//!     at 1; the owner's default pattern gives `2612160001`.
+//!     at 1; the pattern `{YY}{MM}{DD}{####}` gives `2612160001`.
 //!   - **Serialized.** While one transaction holds a number of a series, a
 //!     second one waiting for the same series runs into its `lock_timeout`
 //!     (55P03); another series is not held up.
@@ -229,7 +229,11 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
     try exec(a, "BEGIN");
     const feb30: numseries.Date = .{ .year = 2026, .month = 2, .day = 30 };
     if (store.next(a, fv, feb30, &buf)) |_| check(false, "an invalid date was numbered", .{}) else |e| check(e == error.InvalidDate, "invalid date: {t}", .{e});
-    check((try store.last(a, fv, feb30)) == 0, "an invalid date took a number", .{});
+    if (store.last(a, fv, feb30)) |_| check(false, "last read an invalid date", .{}) else |e| check(e == error.InvalidDate, "last, invalid date: {t}", .{e});
+    // a buffer too short for the number is refused before the counter moves
+    const before = try store.last(a, fv, dec16);
+    if (store.next(a, fv, dec16, buf[0 .. fv.pattern.len - 1])) |n| check(false, "a short buffer got {s}", .{n}) else |e| check(e == error.NoSpaceLeft, "short buffer: {t}", .{e});
+    check((try store.last(a, fv, dec16)) == before, "a short buffer took a number", .{});
     try exec(a, "ROLLBACK");
     // the counter table never holds a counter below 1
     if (a.exec("INSERT INTO numseries_counter (series, period, last_value) VALUES ('Z', '', 0)", .{})) |_| {

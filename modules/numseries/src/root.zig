@@ -21,8 +21,7 @@
 //! refused. The date is the caller's (the document's issue date): the module
 //! reads no clock.
 //!
-//! Czech practice, for which the defaults were chosen (research in the
-//! consumer's campaign notes): the law asks for a unique number in one or
+//! Czech practice, for which the defaults were chosen: the law asks for a unique number in one or
 //! more series, not a gapless one, but a gapless series is what an auditor
 //! expects to see; a number of at most 10 digits is also the payment's
 //! variabilní symbol (`digitsOnly`).
@@ -185,7 +184,11 @@ pub const Pattern = struct {
     /// The period a date's number belongs to: "" (never resets), "2026",
     /// "2026-12" or "2026-12-16" — always the full year, so a two-digit
     /// year in the pattern never merges two centuries' counters.
-    pub fn periodKey(p: *const Pattern, date: Date, buf: *[10]u8) []const u8 {
+    /// `InvalidDate` for a date `Date.valid` refuses (also when the pattern
+    /// never resets: one rule for every pattern).
+    pub fn periodKey(p: *const Pattern, date: Date, buf: *[10]u8) error{InvalidDate}![]const u8 {
+        if (!date.valid()) return error.InvalidDate;
+        // A valid date has a year of at most 4 digits: "YYYY-MM-DD" fills `buf` exactly.
         return switch (p.reset) {
             .never => "",
             .year => std.mem.print(buf, "{d:0>4}", .{date.year}) catch unreachable,
@@ -344,9 +347,21 @@ pub const Store = struct {
     /// `gapless` must run inside the transaction that stores the document
     /// (take the number last, just before the INSERT, to hold the lock
     /// briefly); `sequence` outside any transaction. `CounterExhausted`
-    /// leaves the counter as it was.
+    /// leaves the counter as it was. `InvalidDate` and `NoSpaceLeft` (`out`
+    /// shorter than `series.pattern.len`) are returned before any number is
+    /// taken.
+    ///
+    /// Isolation: under the default READ COMMITTED a second writer of the
+    /// same series waits for the first one's transaction and then takes the
+    /// next number. Under REPEATABLE READ or SERIALIZABLE it fails instead
+    /// with `serialization_failure` (SQLSTATE 40001, "could not serialize
+    /// access due to concurrent update") once the first one commits: retry
+    /// the whole transaction, as for any such conflict.
     pub fn next(s: Store, c: *Conn, series: Series, date: Date, out: []u8) Error![]const u8 {
         if (!date.valid()) return error.InvalidDate;
+        // Checked before the counter moves: a number taken and then not
+        // written would be a gap (sequence) or a lost row lock (gapless).
+        if (out.len < series.pattern.len) return error.NoSpaceLeft;
         switch (series.mode) {
             .gapless => if (c.transactionStatus() != .in_transaction) return error.NotInTransaction,
             .sequence => if (c.transactionStatus() != .idle) return error.InTransaction,
@@ -357,7 +372,7 @@ pub const Store = struct {
         c.escapeIdentifier(&w, s.table) catch return error.BadTableName;
         w.writeAll(" AS c (series, period, last_value) VALUES ($1, $2, 1) ON CONFLICT (series, period) DO UPDATE SET last_value = c.last_value + 1 WHERE c.last_value < $3::bigint RETURNING last_value") catch return error.BadTableName;
         var key_buf: [10]u8 = undefined;
-        const period = series.pattern.periodKey(date, &key_buf);
+        const period = try series.pattern.periodKey(date, &key_buf);
         var max_buf: [24]u8 = undefined;
         const max = std.mem.print(&max_buf, "{d}", .{series.pattern.maxCounter()}) catch unreachable;
         var rows = try c.query(w.buffered(), .{ .values = &.{ series.code, period, max } });
@@ -371,18 +386,21 @@ pub const Store = struct {
     }
 
     /// The last counter handed out in `date`'s period (0: none yet),
-    /// without taking a number or a lock.
+    /// without taking a number or a lock. `InvalidDate` as for `next`.
     pub fn last(s: Store, c: *Conn, series: Series, date: Date) Error!u64 {
+        var key_buf: [10]u8 = undefined;
+        const period = try series.pattern.periodKey(date, &key_buf);
         var sql_buf: [256]u8 = undefined;
         var w: std.Io.Writer = .fixed(&sql_buf);
         w.writeAll("SELECT last_value FROM ") catch unreachable;
         c.escapeIdentifier(&w, s.table) catch return error.BadTableName;
         w.writeAll(" WHERE series = $1 AND period = $2") catch return error.BadTableName;
-        var key_buf: [10]u8 = undefined;
-        var rows = try c.query(w.buffered(), .{ .values = &.{ series.code, series.pattern.periodKey(date, &key_buf) } });
+        var rows = try c.query(w.buffered(), .{ .values = &.{ series.code, period } });
         defer rows.deinit();
         var value: u64 = 0;
-        while (try rows.next()) |r| value = std.fmt.parseInt(u64, r.get(0) orelse "0", 10) catch 0;
+        // The column is `bigint NOT NULL CHECK (last_value > 0)`: anything
+        // else is not our table, and is not read as "no number yet".
+        while (try rows.next()) |r| value = std.fmt.parseInt(u64, r.get(0) orelse return error.NoRow, 10) catch return error.NoRow;
         return value;
     }
 };
@@ -403,7 +421,7 @@ test {
 
 const dec16: Date = .{ .year = 2026, .month = 12, .day = 16 };
 
-test "the owner's default: YYMMDD and a 4-digit daily counter, 10 digits" {
+test "YYMMDD and a 4-digit daily counter: 10 digits, a valid variabilni symbol" {
     const p = try Pattern.parse("{YY}{MM}{DD}{####}");
     try testing.expectEqual(Reset.day, p.reset);
     try testing.expectEqual(@as(u8, 10), p.len);
@@ -414,7 +432,7 @@ test "the owner's default: YYMMDD and a 4-digit daily counter, 10 digits" {
     try testing.expectError(error.CounterExhausted, p.format(&buf, dec16, 10000));
     try testing.expectError(error.CounterExhausted, p.format(&buf, dec16, 0));
     var key: [10]u8 = undefined;
-    try testing.expectEqualStrings("2026-12-16", p.periodKey(dec16, &key));
+    try testing.expectEqualStrings("2026-12-16", try p.periodKey(dec16, &key));
     const m = p.match("2612160123").?;
     try testing.expectEqual(@as(u64, 123), m.counter);
     try testing.expectEqual(@as(?u16, 26), m.year);
@@ -427,13 +445,13 @@ test "other presets and literals" {
     const yearly = try Pattern.parse("{YYYY}{######}");
     try testing.expectEqual(Reset.year, yearly.reset);
     try testing.expectEqualStrings("2026000123", try yearly.format(&buf, dec16, 123));
-    try testing.expectEqualStrings("2026", yearly.periodKey(dec16, &key));
+    try testing.expectEqualStrings("2026", try yearly.periodKey(dec16, &key));
     const lit = try Pattern.parse("FV-{YYYY}/{MM}-{####}");
     try testing.expectEqual(Reset.month, lit.reset);
     const n = try lit.format(&buf, dec16, 7);
     try testing.expectEqualStrings("FV-2026/12-0007", n);
     try testing.expectEqual(@as(usize, lit.len), n.len);
-    try testing.expectEqualStrings("2026-12", lit.periodKey(dec16, &key));
+    try testing.expectEqualStrings("2026-12", try lit.periodKey(dec16, &key));
     try testing.expectEqual(@as(u64, 7), lit.match(n).?.counter);
     try testing.expect(lit.match("FV-2026/13-0007") == null); // month 13
     try testing.expect(lit.match("FX-2026/12-0007") == null);
@@ -443,7 +461,7 @@ test "other presets and literals" {
     try testing.expectEqualStrings("2026120007", digitsOnly(n, &d).?);
     const never = try Pattern.parse("ORD{#####}");
     try testing.expectEqual(Reset.never, never.reset);
-    try testing.expectEqualStrings("", never.periodKey(dec16, &key));
+    try testing.expectEqualStrings("", try never.periodKey(dec16, &key));
     try testing.expectEqualStrings("ORD00042", try never.format(&buf, dec16, 42));
     // `{{` is one literal brace
     const brace = try Pattern.parse("{{{##}");

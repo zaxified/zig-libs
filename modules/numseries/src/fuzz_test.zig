@@ -331,7 +331,7 @@ pub fn fuzzPattern(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
 
     // period key
     var key: [10]u8 = undefined;
-    const k = p.periodKey(date, &key);
+    const k = try p.periodKey(date, &key);
     var yk: [10]u8 = undefined;
     const want_len: usize = switch (p.reset) {
         .never => 0,

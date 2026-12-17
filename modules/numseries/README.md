@@ -11,7 +11,7 @@ back (`match`), a gap list for an audit, the digits for a payment reference.
   iDoklad, Fakturoid: date tokens, yearly reset, a number of ≤ 10 digits that doubles as the
   variabilní symbol). **Platform:** any. **Role:** client. **Concurrency:** reentrant (state is
   in the database). **Deps:** `pg`.
-- **Status: in development** (a new module; its first consumer is zig-bizui, whose default for
+- **Status: in development** (a new module; its first consumer is a business UI, whose default for
   issued invoices is `{YY}{MM}{DD}{####}`, daily, gapless).
 
 ## Use
