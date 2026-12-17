@@ -5128,3 +5128,713 @@ test "mutBP Who-Has: the instance range is inclusive at both ends; GetAlarmSumma
     const rj = (try mbGet(&rig, &rb)).?.reject;
     try testing.expectEqual(types.RejectReason.too_many_arguments, rj.reason);
 }
+
+// ── tests: the survivors mutBP left open (enrollment planning, event evaluation) ──
+//
+// Expected values are clause 13.3 / 13.12 / 15.5 / 15.9 / 21 written out by hand;
+// the plans are driven through the helpers directly, the evaluation through EvFx.
+
+const mu_dev: ObjectId = .{ .type = .device, .instance = 599 };
+
+const PlanFx = struct {
+    parb: [160]u8 = undefined,
+    refb: [32]u8 = undefined,
+    ee: [6]Property = undefined,
+    n: usize = 0,
+    mon: [3]Property = undefined,
+    objs: [2]Object = undefined,
+    ed: EventData = .{},
+
+    fn init(self: *PlanFx, params: events.EventParameters, ref: events.PropertyReference, pv: Value) !void {
+        var pw = tag.Writer.init(&self.parb);
+        try params.encode(&pw);
+        var rw = tag.Writer.init(&self.refb);
+        try ref.encode(&rw);
+        self.ee[0] = .{ .id = .object_identifier, .value = .{ .object_id = ee1 } };
+        self.ee[1] = .{ .id = .event_parameters, .value = .{ .raw = pw.written() } };
+        self.ee[2] = .{ .id = .object_property_reference, .value = .{ .raw = rw.written() } };
+        self.n = 3;
+        self.mon = .{
+            .{ .id = .object_identifier, .value = .{ .object_id = av1 } },
+            .{ .id = .present_value, .value = pv },
+            .{ .id = .units, .value = .{ .unsigned = 1 } },
+        };
+        self.objs = .{ .{ .id = ee1, .properties = &self.ee }, .{ .id = av1, .properties = &self.mon } };
+    }
+
+    fn add(self: *PlanFx, p: Property) void {
+        self.ee[self.n] = p;
+        self.n += 1;
+    }
+
+    fn plan(self: *PlanFx) ?Plan {
+        self.objs[0].properties = self.ee[0..self.n];
+        return planEnrollment(&self.objs, mu_dev, &self.objs[0], &self.ed);
+    }
+};
+
+test "mutBU plan enrollment: a reference with an array index, the time_delay override, malformed inputs" {
+    const oor: events.EventParameters = .{ .out_of_range = .{ .time_delay = 3, .low_limit = 10, .high_limit = 90, .deadband = 0 } };
+    var f: PlanFx = .{};
+    try f.init(oor, pv_ref, .{ .real = 50 });
+    // Clause 21: an array index is not readable here.
+    const r = resolveRef(&f.objs, mu_dev, .{ .object = av1, .property = .present_value, .array_index = 0 });
+    try testing.expectEqual(types.Reliability.configuration_error, r.fault);
+    try testing.expect(resolveRef(&f.objs, mu_dev, pv_ref) == .ok);
+
+    // The delay comes from the parameters; a `time_delay` property of the enrollment replaces it.
+    try testing.expectEqual(@as(u32, 3), f.plan().?.delay);
+    f.add(.{ .id = .time_delay, .value = .{ .unsigned = 7 } });
+    try testing.expectEqual(@as(u32, 7), f.plan().?.delay);
+    f.n -= 1;
+
+    // Either property not a raw encoding: no plan at all.
+    const keep_ref = f.ee[2].value;
+    f.ee[2].value = .null;
+    try testing.expect(f.plan() == null);
+    f.ee[2].value = keep_ref;
+    const keep_par = f.ee[1].value;
+    f.ee[1].value = .null;
+    try testing.expect(f.plan() == null);
+    f.ee[1].value = keep_par;
+
+    // A malformed reference or malformed parameters: configuration error, unless the
+    // enrollment already carries a reliability of its own, which stays.
+    const junk = [_]u8{0xFF};
+    f.ee[2].value = .{ .raw = &junk };
+    try testing.expectEqual(types.Reliability.configuration_error, f.plan().?.reliability);
+    f.add(.{ .id = .reliability, .value = .{ .enumerated = @backingInt(types.Reliability.open_loop) } });
+    try testing.expectEqual(types.Reliability.open_loop, f.plan().?.reliability);
+    f.n -= 1;
+    f.ee[2].value = keep_ref;
+    f.ee[1].value = .{ .raw = &junk };
+    try testing.expectEqual(types.Reliability.configuration_error, f.plan().?.reliability);
+    f.add(.{ .id = .reliability, .value = .{ .enumerated = @backingInt(types.Reliability.open_loop) } });
+    try testing.expectEqual(types.Reliability.open_loop, f.plan().?.reliability);
+}
+
+test "mutBU plan enrollment: each algorithm needs its own kind of value" {
+    const oor: events.EventParameters = .{ .out_of_range = .{ .time_delay = 0, .low_limit = 10, .high_limit = 90, .deadband = 0 } };
+    var u: PlanFx = .{};
+    try u.init(oor, pv_ref, .{ .unsigned = 5 });
+    var pl = u.plan().?;
+    try testing.expectEqual(types.Reliability.configuration_error, pl.reliability);
+    try testing.expectEqual(@as(?types.EventState, null), pl.want);
+
+    const fl: events.EventParameters = .{ .floating_limit = .{ .time_delay = 0, .setpoint = pv_ref, .low_diff_limit = 1, .high_diff_limit = 2, .deadband = 0 } };
+    var g: PlanFx = .{};
+    try g.init(fl, pv_ref, .{ .unsigned = 5 });
+    try testing.expectEqual(types.Reliability.configuration_error, g.plan().?.reliability);
+    // A Real value, but the setpoint is an Unsigned.
+    const fl_bad: events.EventParameters = .{ .floating_limit = .{ .time_delay = 0, .setpoint = .{ .object = av1, .property = .units }, .low_diff_limit = 1, .high_diff_limit = 2, .deadband = 0 } };
+    var g2: PlanFx = .{};
+    try g2.init(fl_bad, pv_ref, .{ .real = 50 });
+    try testing.expectEqual(types.Reliability.configuration_error, g2.plan().?.reliability);
+    var g3: PlanFx = .{};
+    try g3.init(fl, pv_ref, .{ .real = 50 });
+    try testing.expectEqual(types.Reliability.no_fault_detected, g3.plan().?.reliability);
+
+    const ur: events.EventParameters = .{ .unsigned_range = .{ .time_delay = 0, .low_limit = 10, .high_limit = 90 } };
+    var r: PlanFx = .{};
+    try r.init(ur, pv_ref, .{ .real = 50 });
+    try testing.expectEqual(types.Reliability.configuration_error, r.plan().?.reliability);
+
+    // CHANGE_OF_STATE over an Enumerated value: the state's choice is the one the list names.
+    var sb: [16]u8 = undefined;
+    var sw = tag.Writer.init(&sb);
+    try (events.PropertyState{ .choice = events.PropertyState.reliability, .value = 3 }).encode(&sw);
+    const cs: events.EventParameters = .{ .change_of_state = .{ .time_delay = 0, .values = sw.written() } };
+    var c: PlanFx = .{};
+    try c.init(cs, pv_ref, .{ .enumerated = 3 });
+    pl = c.plan().?;
+    try testing.expectEqual(events.PropertyState.reliability, pl.ctx.change_of_state.choice);
+    try testing.expectEqual(@as(?types.EventState, .offnormal), pl.want);
+}
+
+test "mutBU plan enrollment: CHANGE_OF_VALUE keeps its state, its width limit and its mode" {
+    const inc: events.EventParameters = .{ .change_of_value = .{ .time_delay = 0, .criteria = .{ .increment = 1 } } };
+    var a: PlanFx = .{};
+    try a.init(inc, pv_ref, .{ .real = 100 });
+    a.ed.cov_init = true;
+    a.ed.cov_real = 0;
+    // Only from normal does a change report: from an off-normal state it asks for nothing.
+    a.ed.state = .offnormal;
+    try testing.expectEqual(@as(?types.EventState, null), a.plan().?.want);
+    a.ed.state = .normal;
+    try testing.expectEqual(@as(?types.EventState, .normal), a.plan().?.want);
+
+    // The saved copy of a bit string holds 16 octets; 17 are a configuration error.
+    const mask16: [16]u8 = @splat(0xFF);
+    const mask17: [17]u8 = @splat(0xFF);
+    const val16: [16]u8 = @splat(0x55);
+    const val17: [17]u8 = @splat(0x55);
+    const p16: events.EventParameters = .{ .change_of_value = .{ .time_delay = 0, .criteria = .{ .bitmask = .{ .unused_bits = 0, .bytes = &mask16 } } } };
+    var b16: PlanFx = .{};
+    try b16.init(p16, pv_ref, .{ .bit_string = .{ .unused_bits = 0, .bytes = &val16 } });
+    try testing.expectEqual(types.Reliability.no_fault_detected, b16.plan().?.reliability);
+    const p17: events.EventParameters = .{ .change_of_value = .{ .time_delay = 0, .criteria = .{ .bitmask = .{ .unused_bits = 0, .bytes = &mask17 } } } };
+    var b17: PlanFx = .{};
+    try b17.init(p17, pv_ref, .{ .bit_string = .{ .unused_bits = 0, .bytes = &val17 } });
+    try testing.expectEqual(types.Reliability.configuration_error, b17.plan().?.reliability);
+
+    // A value first seen in Real mode and now a bit string: remembered, nothing reported.
+    const mask2 = [_]u8{ 0xFF, 0xFF };
+    const val2 = [_]u8{ 0xF0, 0x0F };
+    const pb: events.EventParameters = .{ .change_of_value = .{ .time_delay = 0, .criteria = .{ .bitmask = .{ .unused_bits = 0, .bytes = &mask2 } } } };
+    var m: PlanFx = .{};
+    try m.init(pb, pv_ref, .{ .bit_string = .{ .unused_bits = 0, .bytes = &val2 } });
+    m.ed.cov_init = true;
+    m.ed.cov_is_bits = false;
+    try testing.expectEqual(@as(?types.EventState, null), m.plan().?.want);
+    try testing.expect(m.ed.cov_is_bits);
+
+    // In bit mode a change reports only from normal.
+    var o: PlanFx = .{};
+    try o.init(pb, pv_ref, .{ .bit_string = .{ .unused_bits = 0, .bytes = &val2 } });
+    o.ed.cov_init = true;
+    o.ed.cov_is_bits = true;
+    o.ed.saveBits(.{ .unused_bits = 0, .bytes = &[_]u8{ 0, 0 } });
+    o.ed.state = .offnormal;
+    try testing.expectEqual(@as(?types.EventState, null), o.plan().?.want);
+    o.ed.state = .normal;
+    try testing.expectEqual(@as(?types.EventState, .normal), o.plan().?.want);
+}
+
+test "mutBU event values: the status octet, the side of the limit that was crossed, class priorities, destinations" {
+    var sp = [_]Property{.{ .id = .status_flags, .value = .{ .bit_string = .{ .unused_bits = 4, .bytes = &[_]u8{0x20} } } }};
+    var mo: Object = .{ .id = av1, .properties = &sp };
+    var pl: Plan = .{ .monitored = &mo, .ctx = .{ .out_of_range = .{ .pv = 120, .db = 5, .hi = 100, .lo = 10 } } };
+    // One octet is enough: bit 2 is "overridden".
+    const sf = statusFlagsFor(pl, .normal);
+    try testing.expect(sf.overridden and !sf.in_alarm and !sf.fault);
+
+    const Case = struct { from: types.EventState, to: types.EventState, hi: bool };
+    const cases = [_]Case{
+        .{ .from = .normal, .to = .high_limit, .hi = true },
+        .{ .from = .high_limit, .to = .normal, .hi = true },
+        .{ .from = .normal, .to = .low_limit, .hi = false },
+        .{ .from = .low_limit, .to = .normal, .hi = false },
+        .{ .from = .high_limit, .to = .low_limit, .hi = false },
+        .{ .from = .low_limit, .to = .high_limit, .hi = true },
+    };
+    for (cases) |cs| {
+        var buf: [96]u8 = undefined;
+        var w = tag.Writer.init(&buf);
+        try testing.expect(try writeEventValues(&w, pl, cs.from, cs.to));
+        const v = (try events.EventValues.decode(.out_of_range, w.written()[1 .. w.written().len - 1])).?;
+        try testing.expectEqual(@as(f32, if (cs.hi) 100 else 10), v.out_of_range.exceeded_limit);
+    }
+    pl.ctx = .{ .floating_limit = .{ .pv = 120, .sp = 50, .lo_diff = 3, .hi_diff = 4 } };
+    for (cases) |cs| {
+        var buf: [96]u8 = undefined;
+        var w = tag.Writer.init(&buf);
+        try testing.expect(try writeEventValues(&w, pl, cs.from, cs.to));
+        const v = (try events.EventValues.decode(.floating_limit, w.written()[1 .. w.written().len - 1])).?;
+        try testing.expectEqual(@as(f32, if (cs.hi) 4 else 3), v.floating_limit.error_limit);
+    }
+
+    // classPriority: Unsigned values above 255 are 255; a property that is not a list is 255.
+    var pb: [16]u8 = undefined;
+    var pw = tag.Writer.init(&pb);
+    try pw.appUnsigned(300);
+    try pw.appUnsigned(255);
+    try pw.appUnsigned(254);
+    var cp = [_]Property{.{ .id = .priority, .value = .{ .raw = pw.written() } }};
+    var cls: Object = .{ .id = .{ .type = .notification_class, .instance = 3 }, .properties = &cp };
+    try testing.expectEqual(@as(u8, 255), classPriority(&cls, .to_offnormal));
+    try testing.expectEqual(@as(u8, 255), classPriority(&cls, .to_fault));
+    try testing.expectEqual(@as(u8, 254), classPriority(&cls, .to_normal));
+    cp[0].value = .null;
+    try testing.expectEqual(@as(u8, 255), classPriority(&cls, .to_normal));
+    try testing.expectEqual(@as(u8, 255), classPriority(null, .to_normal));
+}
+
+test "mutBU parseDestination: only network 0 with a six-octet MAC is an address; a process id is 32 bits" {
+    const head = "8201feb400000000b4173b3b63";
+    const tail = "1f" ++ "2107" ++ "10" ++ "8205e0";
+    const ok = hex(head ++ "1e" ++ "2100" ++ "6506c0000201bac0" ++ tail);
+    var r = tag.Reader.init(&ok);
+    const d = try parseDestination(&r);
+    try testing.expect(d.address.?.eql(BipAddress{ .ip = .{ 192, 0, 2, 1 } }));
+    try testing.expectEqual(@as(u32, 7), d.process_id);
+    try testing.expect(!d.confirmed);
+
+    // Network 5: a remote station, not served.
+    const far = hex(head ++ "1e" ++ "2105" ++ "6506c0000201bac0" ++ tail);
+    r = tag.Reader.init(&far);
+    try testing.expectEqual(@as(?BipAddress, null), (try parseDestination(&r)).address);
+    // Network 0 but a four-octet MAC (not a BACnet/IP address).
+    const short = hex(head ++ "1e" ++ "2100" ++ "6504c0000201" ++ tail);
+    r = tag.Reader.init(&short);
+    try testing.expectEqual(@as(?BipAddress, null), (try parseDestination(&r)).address);
+    // Network 5 with a four-octet MAC.
+    const both = hex(head ++ "1e" ++ "2105" ++ "6504c0000201" ++ tail);
+    r = tag.Reader.init(&both);
+    try testing.expectEqual(@as(?BipAddress, null), (try parseDestination(&r)).address);
+
+    // 2^32 - 1 is a process identifier; 2^32 is not.
+    const top = hex(head ++ "1e" ++ "2100" ++ "6506c0000201bac0" ++ "1f" ++ "24ffffffff" ++ "10" ++ "8205e0");
+    r = tag.Reader.init(&top);
+    try testing.expectEqual(@as(u32, 0xFFFF_FFFF), (try parseDestination(&r)).process_id);
+    const over = hex(head ++ "1e" ++ "2100" ++ "6506c0000201bac0" ++ "1f" ++ "25050100000000" ++ "10" ++ "8205e0");
+    r = tag.Reader.init(&over);
+    try testing.expectError(error.InvalidValue, parseDestination(&r));
+}
+
+fn muOor(f: *EvFx, delay: u32) !void {
+    monAnalog(f, .{ .real = 50 });
+    try f.setEnrollment(.{ .out_of_range = .{ .time_delay = delay, .low_limit = 10, .high_limit = 90, .deadband = 0 } }, pv_ref);
+}
+
+fn muRel(f: *EvFx, r: types.Reliability) void {
+    // The enrollment's own reliability; one of the monitored object always reads as `monitored_object_fault`.
+    f.iniProp(.reliability).value = .{ .enumerated = @backingInt(r) };
+}
+
+test "mutBU fault flow: a changed reliability is a new fault, the same one is not repeated, a returning fault is reported again" {
+    var f: EvFx = .{};
+    f.start(ee1, av1);
+    try muOor(&f, 0);
+    f.cls[3].value = .{ .bit_string = .{ .unused_bits = 5, .bytes = &.{0xE0} } }; // every transition wants an acknowledgement
+    f.finish();
+    f.monProp(.present_value).value = .{ .real = 95 };
+    var g = (try f.step(0)).?; // seq 1
+    try testing.expectEqual(types.EventState.high_limit, g.to);
+    try testing.expectEqual(@as(u3, 0b110), f.ed.acked.bits);
+
+    f.monProp(.present_value).value = .{ .real = 50 };
+    muRel(&f, .open_loop);
+    g = (try f.step(1)).?; // seq 2
+    try testing.expectEqual(types.EventState.fault, g.to);
+    try testing.expectEqual(@as(?types.EventState, .high_limit), g.from);
+    // The same fault is not announced again.
+    try testing.expectEqual(@as(?Got, null), try f.step(2));
+    // Another reliability while in fault: fault to fault, with the new reason.
+    muRel(&f, .shorted_loop);
+    g = (try f.step(3)).?; // seq 3
+    try testing.expectEqual(@as(?types.EventState, .fault), g.from);
+    try testing.expectEqual(types.EventState.fault, g.to);
+    try testing.expectEqual(types.Reliability.shorted_loop, g.vals.?.change_of_reliability.reliability);
+    // Cleared: back to normal; the object itself is inside its limits.
+    muRel(&f, .no_fault_detected);
+    g = (try f.step(4)).?; // seq 4
+    try testing.expectEqual(types.EventState.normal, g.to);
+    try testing.expectEqual(@as(?Got, null), try f.step(5));
+    // The same fault that was cleared before is a new fault.
+    muRel(&f, .shorted_loop);
+    g = (try f.step(6)).?; // seq 5
+    try testing.expectEqual(types.EventState.fault, g.to);
+    try testing.expectEqual(@as(?types.EventState, .normal), g.from);
+    muRel(&f, .no_fault_detected);
+    g = (try f.step(7)).?; // seq 6: to-normal out of a fault is a CHANGE_OF_RELIABILITY
+    try testing.expectEqual(events.EventType.change_of_reliability, g.etype);
+
+    // Acknowledging that to-normal repeats the event type it was sent with (clause 13.5.2).
+    const dev_addr = f.rig.device_ep.address;
+    _ = try f.c.acknowledgeAlarm(dev_addr, .{
+        .process_id = 7,
+        .event_object = ee1,
+        .state = .normal,
+        .time_stamp = .{ .sequence_number = 6 },
+        .source = "op",
+        .time_of_ack = .{ .sequence_number = 500 },
+    }, 8);
+    try testing.expectEqual(types.EventState.normal, (try f.dev.poll(8)).alarm_acknowledged.state);
+    const a = (try hear1(&f.c, 8)).?;
+    try testing.expectEqual(events.EventType.change_of_reliability, a.etype);
+    try testing.expectEqual(@as(?bool, null), a.ack_required);
+}
+
+test "mutBU events: a repeated change waits its own delay; an enabled transition no class asks to acknowledge is acknowledged" {
+    var f: EvFx = .{};
+    f.start(ee1, av1);
+    monAnalog(&f, .{ .real = 50 });
+    try f.setEnrollment(.{ .change_of_value = .{ .time_delay = 2, .criteria = .{ .increment = 1 } } }, pv_ref);
+    f.finish();
+    try testing.expectEqual(@as(?Got, null), try f.step(0)); // remembered
+    f.monProp(.present_value).value = .{ .real = 52 };
+    try testing.expectEqual(@as(?Got, null), try f.step(0));
+    try testing.expectEqual(@as(?Got, null), try f.step(1999));
+    _ = (try f.step(2000)).?;
+    try testing.expectEqual(@as(u3, 0b111), f.ed.acked.bits);
+    // The next change starts a new delay of its own, measured from its own start.
+    f.monProp(.present_value).value = .{ .real = 54 };
+    try testing.expectEqual(@as(?Got, null), try f.step(2000));
+    try testing.expectEqual(@as(?Got, null), try f.step(3999));
+    _ = (try f.step(4000)).?;
+}
+
+test "mutBU events: a bit string change is remembered once it was reported" {
+    var b: EvFx = .{};
+    b.start(ee1, av1);
+    monAnalog(&b, .{ .bit_string = .{ .unused_bits = 4, .bytes = &.{0xA0} } });
+    try b.setEnrollment(.{ .change_of_value = .{ .time_delay = 0, .criteria = .{ .bitmask = .{ .unused_bits = 4, .bytes = &.{0xC0} } } } }, pv_ref);
+    b.finish();
+    try testing.expectEqual(@as(?Got, null), try b.step(0));
+    b.monProp(.present_value).value = .{ .bit_string = .{ .unused_bits = 4, .bytes = &.{0x70} } };
+    _ = (try b.step(1)).?;
+    // The same value again is no change.
+    try testing.expectEqual(@as(?Got, null), try b.step(2));
+}
+
+test "mutBU events: no notification while initiation is disabled, none for a recipient list that is not a list; the class is found by type and instance" {
+    // Communication control: the transition happens, nothing is sent.
+    var f: EvFx = .{};
+    f.start(ee1, av1);
+    try muOor(&f, 0);
+    f.finish();
+    f.dev.comm = .disable_initiation;
+    f.monProp(.present_value).value = .{ .real = 95 };
+    try testing.expect((try f.dev.poll(0)) == .event_transition);
+    try testing.expectEqual(@as(?Got, null), try hear1(&f.c, 0));
+
+    // A recipient_list that is not an encoded list: nobody to tell, and no crash.
+    var g: EvFx = .{};
+    g.start(ee1, av1);
+    try muOor(&g, 0);
+    g.cls[4].value = .null;
+    g.finish();
+    g.monProp(.present_value).value = .{ .real = 95 };
+    try testing.expect((try g.dev.poll(0)) == .event_transition);
+    try testing.expectEqual(@as(?Got, null), try hear1(&g.c, 0));
+
+    // The event-initiating object has the instance number of the class (3) but is not a class.
+    var h: EvFx = .{};
+    h.start(.{ .type = .event_enrollment, .instance = 3 }, av1);
+    try muOor(&h, 0);
+    h.finish();
+    h.monProp(.present_value).value = .{ .real = 95 };
+    try testing.expectEqual(types.EventState.high_limit, (try h.step(0)).?.to);
+}
+
+test "mutBU events: an object without notify_type is announced as an alarm" {
+    var f: EvFx = .{};
+    f.start(ee1, av1);
+    try muOor(&f, 0);
+    // Spec silent (Notify_Type is required for intrinsic reporting): the device's default is ALARM.
+    f.iniProp(.notify_type).* = .{ .id = .description, .value = .null };
+    f.finish();
+    f.monProp(.present_value).value = .{ .real = 95 };
+    _ = try f.dev.poll(0);
+    var heard: [2]Heard = undefined;
+    try testing.expectEqual(@as(usize, 1), try hearEvents(&f.c, 0, &heard));
+    try testing.expectEqual(events.NotifyType.alarm, heard[0].notify);
+}
+
+test "mutBU events: two confirmed notifications carry consecutive invoke ids" {
+    var rig: Rig = .{};
+    rig.wire();
+    var adb: AlarmDb = .{};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .intrinsic_reporting = true }, adb.wire());
+    const ai1: ObjectId = .{ .type = .analog_input, .instance = 1 };
+    var ids: [4]u8 = undefined;
+    var n: usize = 0;
+    var rb: [transport.max_datagram]u8 = undefined;
+
+    try dev.update(ai1, .present_value, .{ .real = 90 }, 0);
+    _ = try dev.poll(0);
+    try testing.expectEqual(types.EventState.high_limit, (try dev.poll(2_000)).event_transition.to);
+    while (try mbGet(&rig, &rb)) |a| {
+        if (a == .confirmed_request and a.confirmed_request.service == .confirmed_event_notification) {
+            ids[n] = a.confirmed_request.invoke_id;
+            n += 1;
+        }
+    }
+    // High limit straight to the low limit: another to-offnormal for both destinations.
+    try dev.update(ai1, .present_value, .{ .real = 5 }, 2_000);
+    _ = try dev.poll(2_000);
+    try testing.expectEqual(types.EventState.low_limit, (try dev.poll(4_000)).event_transition.to);
+    while (try mbGet(&rig, &rb)) |a| {
+        if (a == .confirmed_request and a.confirmed_request.service == .confirmed_event_notification) {
+            ids[n] = a.confirmed_request.invoke_id;
+            n += 1;
+        }
+    }
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(ids[0] +% 1, ids[1]);
+    // The counter has moved once per notification, and the id sent is the one it had.
+    try testing.expectEqual(ids[0], dev.next_invoke -% 2);
+}
+
+test "mutBU LifeSafetyOperation: a life safety zone is as good as a point" {
+    var rig: Rig = .{};
+    rig.wire();
+    const lsz: ObjectId = .{ .type = .life_safety_zone, .instance = 4 };
+    var zp = [_]Property{.{ .id = .object_identifier, .value = .{ .object_id = lsz } }};
+    var objs = [_]Object{.{ .id = lsz, .properties = &zp }};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, &objs);
+    var c = client.DefaultClient.init(rig.client_ep.transport(), .{});
+    _ = try c.lifeSafetyOperation(rig.device_ep.address, .{ .process_id = 7, .source = "op", .request = .silence, .object = lsz }, 0);
+    try testing.expectEqual(@as(?ObjectId, lsz), (try dev.poll(0)).life_safety_operation.object);
+    try testing.expectEqual(types.ConfirmedService.life_safety_operation, (try c.poll(1)).simple_ack.svc);
+}
+
+const GeiFx = struct {
+    eds: [6]EventData = .{ .{}, .{}, .{}, .{}, .{}, .{} },
+    props: [6][3]Property = undefined,
+    pri: [3]Property = undefined,
+    objects: [7]Object = undefined,
+    count: usize = 0,
+
+    fn wire(self: *GeiFx, count: usize) []Object {
+        self.count = count;
+        for (0..count) |i| {
+            const id: ObjectId = .{ .type = .analog_input, .instance = @intCast(i + 1) };
+            self.props[i] = .{
+                .{ .id = .object_identifier, .value = .{ .object_id = id } },
+                .{ .id = .notification_class, .value = .{ .unsigned = 3 } },
+                .{ .id = .event_state, .value = .{ .enumerated = 0 }, .event = &self.eds[i] },
+            };
+            self.objects[i] = .{ .id = id, .properties = &self.props[i] };
+        }
+        self.pri = .{
+            .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .notification_class, .instance = 3 } } },
+            .{ .id = .notification_class, .value = .{ .unsigned = 3 } },
+            .{ .id = .priority, .value = .{ .raw = &alarm_priorities } },
+        };
+        self.objects[count] = .{ .id = .{ .type = .notification_class, .instance = 3 }, .properties = &self.pri };
+        return self.objects[0 .. count + 1];
+    }
+};
+
+const GeiAnswer = struct { n: usize, more: bool, first: ?ObjectId };
+
+fn geiAsk(rig: *Rig, dev: anytype, last: ?ObjectId, max: apdu.MaxApdu, now: u64) !GeiAnswer {
+    var req: [8]u8 = undefined;
+    var w = tag.Writer.init(&req);
+    if (last) |l| try w.ctxObjectId(0, l);
+    try mbPut(rig, rig.client_ep.address, .{ .confirmed_request = .{ .invoke_id = 1, .service = .get_event_information, .max_apdu = max, .data = w.written() } });
+    _ = try dev.poll(now);
+    var rb: [transport.max_datagram]u8 = undefined;
+    const a = (try mbGet(rig, &rb)).?;
+    const ack = try events.GetEventInformationAck.decode(a.complex_ack.data);
+    var it = ack.summaries();
+    var out: GeiAnswer = .{ .n = 0, .more = ack.more_events, .first = null };
+    while (try it.next()) |s| {
+        if (out.n == 0) out.first = s.object;
+        out.n += 1;
+    }
+    return out;
+}
+
+test "mutBU GetEventInformation: what is listed, where a page resumes" {
+    var rig: Rig = .{};
+    rig.wire();
+    var fx: GeiFx = .{};
+    fx.eds[0].state = .high_limit; // in alarm, everything acknowledged: still listed
+    fx.eds[1].acked = .{ .bits = 0b011 }; // normal, one transition waiting: listed
+    // fx.eds[2]: normal, everything acknowledged: not listed
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, fx.wire(3));
+    const ai = struct {
+        fn at(i: u22) ObjectId {
+            return .{ .type = .analog_input, .instance = i };
+        }
+    }.at;
+    var a = try geiAsk(&rig, &dev, null, .up_to_1476, 0);
+    try testing.expectEqual(@as(usize, 2), a.n);
+    try testing.expect(!a.more);
+    try testing.expectEqual(@as(?ObjectId, ai(1)), a.first);
+    // Resuming after the first object lists the second only.
+    a = try geiAsk(&rig, &dev, ai(1), .up_to_1476, 1);
+    try testing.expectEqual(@as(usize, 1), a.n);
+    try testing.expectEqual(@as(?ObjectId, ai(2)), a.first);
+    // After the second: nothing left (the third is not an event).
+    a = try geiAsk(&rig, &dev, ai(2), .up_to_1476, 2);
+    try testing.expectEqual(@as(usize, 0), a.n);
+}
+
+/// The encoded size of one summary with the time stamps `ts`, as the reply carries it.
+fn geiSize(ts: [3]events.TimeStamp) !usize {
+    var buf: [96]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try (events.EventSummary{
+        .object = .{ .type = .analog_input, .instance = 1 },
+        .state = .high_limit,
+        .acked_transitions = .all,
+        .time_stamps = ts,
+        .notify_type = .alarm,
+        .event_enable = .all,
+        .priorities = .{ 100, 150, 200 },
+    }).encode(&w);
+    return w.written().len;
+}
+
+test "mutBU GetEventInformation: the answer fills the requester's APDU less 6 octets, to the octet" {
+    const Choice = [3]events.TimeStamp;
+    const choices = [_]events.TimeStamp{ events.TimeStamp.unspecified, .{ .sequence_number = 1 }, .{ .sequence_number = 300 } };
+    // One combination of time stamps for each summary size there is.
+    var rep: [64]?Choice = @splat(null);
+    for (0..27) |k| {
+        const ts: Choice = .{ choices[k % 3], choices[k / 3 % 3], choices[k / 9] };
+        rep[try geiSize(ts)] = ts;
+    }
+    // Six objects whose summaries add up to the room of a 206-octet requester (200), or one more.
+    for ([_]usize{ 200, 201 }) |target| {
+        var pick: [6]usize = undefined;
+        var found = false;
+        search: for (31..41) |a| for (31..41) |b| for (31..41) |c| for (31..41) |d| for (31..41) |e| {
+            if (rep[a] == null or rep[b] == null or rep[c] == null or rep[d] == null or rep[e] == null) continue;
+            const g = target -% (a + b + c + d + e);
+            if (g >= 64 or rep[g] == null) continue;
+            pick = .{ a, b, c, d, e, g };
+            found = true;
+            break :search;
+        };
+        try testing.expect(found);
+
+        var rig: Rig = .{};
+        rig.wire();
+        var fx: GeiFx = .{};
+        for (0..6) |i| {
+            fx.eds[i].state = .high_limit;
+            fx.eds[i].stamps = rep[pick[i]].?;
+        }
+        var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, fx.wire(6));
+        const a = try geiAsk(&rig, &dev, null, .up_to_206, 0);
+        if (target == 200) {
+            try testing.expectEqual(@as(usize, 6), a.n);
+            try testing.expect(!a.more);
+        } else {
+            try testing.expectEqual(@as(usize, 5), a.n);
+            try testing.expect(a.more);
+        }
+    }
+    // A requester that takes 50 octets does not get what the device alone could carry.
+    var rig: Rig = .{};
+    rig.wire();
+    var fx: GeiFx = .{};
+    for (0..4) |i| fx.eds[i].state = .high_limit;
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, fx.wire(4));
+    const a = try geiAsk(&rig, &dev, null, .up_to_50, 0);
+    try testing.expect(a.more);
+    try testing.expect(a.n < 4);
+}
+
+test "mutBU ReadProperty: the last slot of a priority array is index 16, 17 is beyond it" {
+    var rig: Rig = .{};
+    rig.wire();
+    var cmd: Cmd = .{};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, cmd.wire());
+    var c = client.DefaultClient.init(rig.client_ep.transport(), .{});
+    const to = rig.device_ep.address;
+    const av9: ObjectId = .{ .type = .analog_value, .instance = 9 };
+    try writeReal(&c, to, 16, 33.0, 0);
+    _ = try dev.poll(0);
+    _ = try c.poll(1);
+    _ = try c.readProperty(to, av9, .priority_array, 16, 2);
+    _ = try dev.poll(2);
+    const last = try service.ReadPropertyAck.decode((try c.poll(3)).complex_ack.data);
+    var r = tag.Reader.init(last.value);
+    try testing.expectEqual(@as(f32, 33.0), (try r.appValue()).real);
+    _ = try c.readProperty(to, av9, .priority_array, 15, 4);
+    _ = try dev.poll(4);
+    const empty = try service.ReadPropertyAck.decode((try c.poll(5)).complex_ack.data);
+    var r2 = tag.Reader.init(empty.value);
+    try testing.expect((try r2.appValue()) == .null);
+    _ = try c.readProperty(to, av9, .priority_array, 17, 6);
+    _ = try dev.poll(6);
+    try testing.expectEqual(types.ErrorCode.invalid_array_index, (try c.poll(7)).err.code);
+}
+
+test "mutBU WriteProperty: a relinquish is refused where there is nothing to hand back, and only there" {
+    var rig: Rig = .{};
+    rig.wire();
+    var np = [_]Property{
+        .{ .id = .object_identifier, .value = .{ .object_id = av1 } },
+        .{ .id = .description, .value = .null, .writable = true },
+        .{ .id = .present_value, .value = .{ .real = 1 }, .writable = true },
+    };
+    var objs = [_]Object{.{ .id = av1, .properties = &np }};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, &objs);
+    const peer = rig.client_ep.address;
+    var rb: [transport.max_datagram]u8 = undefined;
+    // A property whose value is Null accepts the Null.
+    const null_prop = [_]u8{ 0x0C, 0x00, 0x80, 0x00, 0x01, 0x19, 0x1C, 0x3E, 0x00, 0x3F };
+    try mbPut(&rig, peer, .{ .confirmed_request = .{ .invoke_id = 1, .service = .write_property, .data = &null_prop } });
+    _ = try dev.poll(0);
+    try testing.expectEqual(types.ConfirmedService.write_property, (try mbGet(&rig, &rb)).?.simple_ack.service);
+    // A Real property without a priority array has nothing to hand back to.
+    const real_prop = [_]u8{ 0x0C, 0x00, 0x80, 0x00, 0x01, 0x19, 0x55, 0x3E, 0x00, 0x3F };
+    try mbPut(&rig, peer, .{ .confirmed_request = .{ .invoke_id = 2, .service = .write_property, .data = &real_prop } });
+    _ = try dev.poll(1);
+    try testing.expectEqual(types.ErrorCode.optional_functionality_not_supported, (try mbGet(&rig, &rb)).?.err.code);
+}
+
+test "mutBU Who-Has: the I-Have goes back the way the question came" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, db.wire());
+    const peer = rig.client_ep.address;
+    const body = [_]u8{ 0x2C, 0x00, 0x80, 0x00, 0x01 };
+    var rx: [transport.max_datagram]u8 = undefined;
+    for ([_]bvll.Function{ .original_unicast_npdu, .original_broadcast_npdu }) |f| {
+        var a_buf: [64]u8 = undefined;
+        const ab = try apdu.encode(.{ .unconfirmed_request = .{ .service = .who_has, .data = &body } }, &a_buf);
+        var n_buf: [96]u8 = undefined;
+        const nb = try npdu.encode(.{}, ab, &n_buf);
+        var d_buf: [transport.max_datagram]u8 = undefined;
+        rig.device_ep.inject(peer, try bvll.wrap(f, nb, &d_buf));
+        try testing.expect((try dev.poll(0)) == .answered_who_has);
+        const got = (try rig.client_ep.transport().recv(&rx)).?;
+        try testing.expectEqual(f, (try bvll.decode(got.bytes)).function());
+        mbDrain(&rig);
+    }
+}
+
+test "mutBU RPM: the event names the last object asked for" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, db.wire());
+    // av 1 present_value, then ai 5 present_value.
+    const req = [_]u8{ 0x0C, 0x00, 0x80, 0x00, 0x01, 0x1E, 0x09, 0x55, 0x1F, 0x0C, 0x00, 0x00, 0x00, 0x05, 0x1E, 0x09, 0x55, 0x1F };
+    try mbPut(&rig, rig.client_ep.address, .{ .confirmed_request = .{ .invoke_id = 1, .service = .read_property_multiple, .data = &req } });
+    const ev = try dev.poll(0);
+    try testing.expectEqual(@as(ObjectId, .{ .type = .analog_input, .instance = 5 }), ev.read.object);
+}
+
+test "mutBU RPM: a reply of exactly 8192 octets is segmented, one octet more is refused" {
+    var rig: Rig = .{};
+    rig.wire();
+    const peer = rig.client_ep.address;
+    var a: [4000]u8 = @splat(0xA5);
+    var b: [4000]u8 = @splat(0xA5);
+    var c3: [174]u8 = @splat(0xA5);
+    var out: [8]MbSeg = undefined;
+    var others: usize = 0;
+    var rb: [transport.max_datagram]u8 = undefined;
+    // Object id 5, `1E`, three properties of 4 octets of framing each, `1F`: 19 octets besides the values.
+    for ([_]usize{ 173, 174 }) |third| {
+        var props = [_]Property{
+            .{ .id = .object_identifier, .value = .{ .object_id = mu_dev } },
+            .{ .id = .object_list, .value = .{ .raw = &a } },
+            .{ .id = .description, .value = .{ .raw = &b } },
+            .{ .id = .protocol_object_types_supported, .value = .{ .raw = c3[0..third] } },
+        };
+        var objs = [_]Object{.{ .id = mu_dev, .properties = &props }};
+        var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .segmented_responses = true }, &objs);
+        const req = [_]u8{ 0x0C, 0x02, 0x00, 0x02, 0x57, 0x1E, 0x09, 0x4C, 0x09, 0x1C, 0x09, 0x60, 0x1F };
+        try mbPut(&rig, peer, .{ .confirmed_request = .{
+            .segmented_response_accepted = true,
+            .max_segments = .unspecified,
+            .max_apdu = .up_to_1476,
+            .invoke_id = 1,
+            .service = .read_property_multiple,
+            .data = &req,
+        } });
+        const ev = try dev.poll(0);
+        if (third == 173) {
+            // 8192 = 5 * 1471 + 837: six segments, the first window of four sent.
+            try testing.expect(ev == .read);
+            try testing.expectEqual(@as(usize, 8192), dev.seg.len);
+            try testing.expectEqual(@as(u16, 6), dev.seg.total);
+            try testing.expectEqual(@as(usize, 4), try mbSegs(&rig, &out, &others));
+        } else {
+            // The reply does not even fit the device's own buffer.
+            try testing.expect(ev != .read);
+            try testing.expectEqual(types.AbortReason.buffer_overflow, (try mbGet(&rig, &rb)).?.abort.reason);
+        }
+        mbDrain(&rig);
+    }
+}

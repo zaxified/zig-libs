@@ -1787,3 +1787,49 @@ test "mutBP events: a life safety operation with trailing octets is refused" {
     try w.ctxUnsigned(4, 1);
     try testing.expectError(error.InvalidParameter, LifeSafetyOperationRequest.decode(w.written()));
 }
+
+test "mutBU events: a decode into reused storage leaves no optional field of the previous input behind" {
+    const full: EventNotification = .{
+        .process_id = 1,
+        .initiating_device = .{ .type = .device, .instance = 1 },
+        .event_object = .{ .type = .analog_input, .instance = 1 },
+        .time_stamp = .{ .sequence_number = 5 },
+        .notification_class = 1,
+        .priority = 1,
+        .event_type = .out_of_range,
+        .notify_type = .alarm,
+        .ack_required = true,
+        .from_state = .normal,
+        .to_state = .high_limit,
+    };
+    var bare = full;
+    bare.ack_required = null;
+    bare.from_state = null;
+    var b1: [128]u8 = undefined;
+    var b2: [128]u8 = undefined;
+    var w1 = tag.Writer.init(&b1);
+    var w2 = tag.Writer.init(&b2);
+    try full.encode(&w1);
+    try bare.encode(&w2);
+    var slot: EventNotification = undefined;
+    slot = try EventNotification.decode(w1.written());
+    try testing.expectEqual(@as(?bool, true), slot.ack_required);
+    slot = try EventNotification.decode(w2.written());
+    try testing.expectEqual(@as(?bool, null), slot.ack_required);
+    try testing.expectEqual(@as(?EventState, null), slot.from_state);
+
+    const ref_full: PropertyReference = .{ .object = .{ .type = .analog_input, .instance = 1 }, .property = .present_value, .array_index = 3, .device = .{ .type = .device, .instance = 9 } };
+    const ref_bare: PropertyReference = .{ .object = .{ .type = .analog_input, .instance = 1 }, .property = .present_value };
+    var w3 = tag.Writer.init(&b1);
+    var w4 = tag.Writer.init(&b2);
+    try ref_full.encode(&w3);
+    try ref_bare.encode(&w4);
+    var rs: PropertyReference = undefined;
+    var r3 = tag.Reader.init(w3.written());
+    rs = try PropertyReference.decode(&r3);
+    try testing.expectEqual(@as(?u32, 3), rs.array_index);
+    var r4 = tag.Reader.init(w4.written());
+    rs = try PropertyReference.decode(&r4);
+    try testing.expectEqual(@as(?u32, null), rs.array_index);
+    try testing.expectEqual(@as(?ObjectId, null), rs.device);
+}
