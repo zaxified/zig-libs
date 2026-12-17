@@ -1356,3 +1356,430 @@ test "Measurements: packed points, index prefixes, exact fits and one-octet-shor
     var gs: Measurements = .{ .rest = &[_]u8{ 51, 1, 0x07, 1, 1, 2, 3, 4, 5 } };
     try testing.expect(gs.next() == null and !gs.ok);
 }
+
+// ── mutation-campaign tests (scheduler, command wire format, retry state) ───
+
+/// A response (or unsolicited response) fragment as the outstation would send it.
+fn fragmentOf(buf: []u8, ctl: application.AppControl, function: application.FunctionCode, iin: Iin, body: []const u8) []const u8 {
+    const h = application.encodeResponseHeader(.{ .control = ctl, .function = function, .iin = iin }, buf) catch unreachable;
+    @memcpy(buf[h.len..][0..body.len], body);
+    return buf[0 .. h.len + body.len];
+}
+
+/// The final-fragment response to the request outstanding in `m`.
+fn answer(m: *Master, now: u64, iin: Iin, body: []const u8) !Handled {
+    var rb: [64]u8 = undefined;
+    var cb: [16]u8 = undefined;
+    const f = fragmentOf(&rb, .{ .fir = true, .fin = true, .seq = m.req_seq }, .response, iin, body);
+    return try m.handle(f, now, &cb);
+}
+
+fn objectHeaderOf(request: []const u8) struct { g: u8, v: u8 } {
+    return .{ .g = request[2], .v = request[3] };
+}
+
+test "mutation: the startup chain skips the stages the config turns off" {
+    var out: [64]u8 = undefined;
+    // No DISABLE_UNSOLICITED: the first request is the integrity poll (4 object headers).
+    var a = Master.init(.{ .disable_unsolicited_on_startup = false });
+    const ra = (try a.poll(0, &out)).request.?;
+    try testing.expectEqual(application.FunctionCode.read, (try application.decodeRequestHeader(ra)).header.function);
+    try testing.expectEqual(@as(usize, 2 + 4 * 3), ra.len);
+    // Neither: the first request is ENABLE_UNSOLICITED.
+    var b = Master.init(.{ .disable_unsolicited_on_startup = false, .startup_integrity_poll = false });
+    const rb = (try b.poll(0, &out)).request.?;
+    try testing.expectEqual(application.FunctionCode.enable_unsolicited, (try application.decodeRequestHeader(rb)).header.function);
+    // Nothing at all: idle.
+    var c = Master.init(quietCfg());
+    try testing.expectEqual(@as(?[]const u8, null), (try c.poll(0, &out)).request);
+    try testing.expectEqual(@as(?u64, null), c.nextWakeup());
+}
+
+test "mutation: the startup ENABLE_UNSOLICITED is scheduled once, later integrity polls do not repeat it" {
+    var m = Master.init(.{ .clear_restart_iin = false });
+    var out: [64]u8 = undefined;
+    _ = try m.poll(0, &out); // DISABLE
+    _ = try answer(&m, 1, .{}, &.{});
+    _ = try m.poll(1, &out); // integrity
+    _ = try answer(&m, 2, .{}, &.{});
+    try testing.expect(!m.startup_pending);
+    _ = try m.poll(2, &out); // ENABLE
+    _ = try answer(&m, 3, .{}, &.{});
+    try testing.expectEqual(@as(?u64, null), m.nextWakeup());
+    m.integrityPoll(10);
+    _ = try m.poll(10, &out);
+    _ = try answer(&m, 11, .{}, &.{});
+    try testing.expectEqual(@as(?u64, null), m.nextWakeup());
+}
+
+test "mutation: periodic polls are due one period after they start, and the class number picks the task" {
+    var out: [64]u8 = undefined;
+    var m = Master.init(.{
+        .disable_unsolicited_on_startup = false,
+        .startup_integrity_poll = false,
+        .enable_unsolicited_on_startup = false,
+        .clear_restart_iin = false,
+        .integrity_poll_ms = 1000,
+        .class_poll_ms = .{ null, 700, null },
+    });
+    try testing.expectEqual(@as(?[]const u8, null), (try m.poll(50, &out)).request);
+    try testing.expectEqual(@as(?u64, 750), m.nextWakeup());
+    try testing.expectEqual(@as(?u64, 1050), m.due[@backingInt(TaskKind.integrity_poll)]);
+    try testing.expectEqual(@as(?u64, null), m.due[@backingInt(TaskKind.class_poll_1)]);
+    // Class 2 first (g60v3), then the integrity poll; each reschedules one period after its answer.
+    const r = (try m.poll(750, &out)).request.?;
+    const oh = objectHeaderOf(r);
+    try testing.expectEqual(@as(u8, 60), oh.g);
+    try testing.expectEqual(@as(u8, 3), oh.v);
+    _ = try answer(&m, 760, .{}, &.{});
+    try testing.expectEqual(@as(?u64, 1460), m.due[@backingInt(TaskKind.class_poll_2)]);
+    _ = try m.poll(1050, &out);
+    _ = try answer(&m, 1060, .{}, &.{});
+    try testing.expectEqual(@as(?u64, 2060), m.due[@backingInt(TaskKind.integrity_poll)]);
+}
+
+test "mutation: classPoll 0 is an integrity poll; the earliest due task sets the wakeup; a queued command wakes at once" {
+    var m = Master.init(quietCfg());
+    var out: [64]u8 = undefined;
+    m.classPoll(0, 5);
+    try testing.expectEqual(@as(?u64, 5), m.due[@backingInt(TaskKind.integrity_poll)]);
+    const r = (try m.poll(5, &out)).request.?;
+    try testing.expectEqual(@as(usize, 2 + 4 * 3), r.len);
+
+    var w = Master.init(quietCfg());
+    w.integrityPoll(100);
+    w.classPoll(1, 50);
+    try testing.expectEqual(@as(?u64, 50), w.nextWakeup());
+    w.integrityPoll(200); // an later schedule never postpones
+    try testing.expectEqual(@as(?u64, 100), w.due[@backingInt(TaskKind.integrity_poll)]);
+
+    var q = Master.init(quietCfg());
+    try testing.expectEqual(@as(?u64, null), q.nextWakeup());
+    try q.queueCommand(.{ .index = 0, .body = .{ .analog_i16 = 1 } });
+    try testing.expectEqual(@as(?u64, 0), q.nextWakeup());
+}
+
+test "mutation: the IIN bits schedule only what the config asks for" {
+    var out: [64]u8 = undefined;
+    // time_sync = none: NEED_TIME schedules nothing.
+    var a = Master.init(quietCfg());
+    a.classPoll(1, 0);
+    _ = try a.poll(0, &out);
+    _ = try answer(&a, 1, .{ .need_time = true }, &.{});
+    try testing.expectEqual(@as(?u64, null), a.nextWakeup());
+    // time_sync = lan without NEED_TIME: nothing either.
+    var cfg = quietCfg();
+    cfg.time_sync = .lan;
+    var b = Master.init(cfg);
+    b.classPoll(1, 0);
+    _ = try b.poll(0, &out);
+    _ = try answer(&b, 1, .{}, &.{});
+    try testing.expectEqual(@as(?u64, null), b.nextWakeup());
+    // Class 2 and 3 bits each schedule their own poll.
+    var c = Master.init(quietCfg());
+    c.classPoll(1, 0);
+    _ = try c.poll(0, &out);
+    _ = try answer(&c, 1, .{ .class_2_events = true, .class_3_events = true }, &.{});
+    try testing.expectEqual(@as(?u64, 1), c.due[@backingInt(TaskKind.class_poll_2)]);
+    try testing.expectEqual(@as(?u64, 1), c.due[@backingInt(TaskKind.class_poll_3)]);
+    try testing.expectEqual(@as(?u64, null), c.due[@backingInt(TaskKind.class_poll_1)]);
+    // scan_on_event_iin off: no class poll from the bits.
+    var cfg2 = quietCfg();
+    cfg2.scan_on_event_iin = false;
+    var d = Master.init(cfg2);
+    d.integrityPoll(0);
+    _ = try d.poll(0, &out);
+    _ = try answer(&d, 1, .{ .class_1_events = true }, &.{});
+    try testing.expectEqual(@as(?u64, null), d.nextWakeup());
+}
+
+test "mutation: CLEAR_RESTART is WRITE g80v1 index 7 with a zero octet, and needs exactly 8 octets of buffer" {
+    var m = Master.init(.{ .disable_unsolicited_on_startup = false, .startup_integrity_poll = false, .enable_unsolicited_on_startup = false });
+    var out: [64]u8 = undefined;
+    m.integrityPoll(0);
+    _ = try m.poll(0, &out);
+    _ = try answer(&m, 1, .{ .device_restart = true }, &.{});
+    const r = (try m.poll(2, &out)).request.?;
+    // control FIR|FIN seq 1, WRITE, g80 v1, qualifier 0x00 (start-stop, 1 octet), 7..7, state 0 = restart cleared
+    try testing.expectEqualSlices(u8, &.{ 0xC1, 0x02, 80, 1, 0x00, 7, 7, 0x00 }, r);
+
+    var t = Master.init(.{ .disable_unsolicited_on_startup = false, .startup_integrity_poll = false, .enable_unsolicited_on_startup = false });
+    t.due[@backingInt(TaskKind.clear_restart)] = 0;
+    var seven: [7]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, t.poll(0, &seven));
+    var eight: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 8), (try t.poll(0, &eight)).request.?.len);
+}
+
+test "mutation: command wire format, indices 255 and 256, every analog variation" {
+    var out: [32]u8 = undefined;
+    var pos: usize = 0;
+    // 255 still fits one octet: prefix 1 octet (1), count 1 octet (7).
+    try Master.encodeCommand(.{ .index = 255, .body = .{ .analog_i16 = 0x0102 } }, &out, &pos);
+    try testing.expectEqualSlices(u8, &.{ 41, 2, 0x17, 1, 0xFF, 0x02, 0x01, 0x00 }, out[0..pos]);
+    // 256 needs two: prefix 2 octets (2), count 2 octets (8).
+    pos = 0;
+    try Master.encodeCommand(.{ .index = 256, .body = .{ .analog_i16 = 0 } }, &out, &pos);
+    try testing.expectEqualSlices(u8, &.{ 41, 2, 0x28, 1, 0, 0x00, 0x01, 0, 0, 0 }, out[0..pos]);
+    pos = 0;
+    try Master.encodeCommand(.{ .index = 3, .body = .{ .analog_i32 = 1 } }, &out, &pos);
+    try testing.expectEqualSlices(u8, &.{ 41, 1, 0x17, 1, 3, 1, 0, 0, 0, 0 }, out[0..pos]);
+    pos = 0;
+    try Master.encodeCommand(.{ .index = 3, .body = .{ .analog_f32 = 1.0 } }, &out, &pos);
+    try testing.expectEqualSlices(u8, &.{ 41, 3, 0x17, 1, 3, 0, 0, 0x80, 0x3F, 0 }, out[0..pos]);
+    pos = 0;
+    try Master.encodeCommand(.{ .index = 3, .body = .{ .analog_f64 = 1.0 } }, &out, &pos);
+    try testing.expectEqualSlices(u8, &.{ 41, 4, 0x17, 1, 3, 0, 0, 0, 0, 0, 0, 0xF0, 0x3F, 0 }, out[0..pos]);
+    // The index octet needs room: 4 octets hold the header only.
+    var four: [4]u8 = undefined;
+    pos = 0;
+    try testing.expectError(error.BufferTooSmall, Master.encodeCommand(.{ .index = 3, .body = .{ .analog_i16 = 0 } }, &four, &pos));
+    var five: [5]u8 = undefined;
+    pos = 0;
+    try testing.expectError(error.BufferTooSmall, Master.encodeCommand(.{ .index = 3, .body = .{ .analog_i16 = 0 } }, &five, &pos));
+}
+
+test "mutation: queued commands run in order, and a finished command leaves no state behind" {
+    var rig = Rig{};
+    rig.setup(.{ .need_time_at_start = false });
+    var m = Master.init(quietCfg());
+    var a: [512]u8 = undefined;
+    var b: [2048]u8 = undefined;
+    var c: [512]u8 = undefined;
+    const crob: objects.g12.V1 = .{ .control_code = .{ .op_type = .latch_on }, .count = 1, .on_time_ms = 0, .off_time_ms = 0 };
+    try m.queueCommand(.{ .index = 0, .body = .{ .crob = crob } });
+    try m.queueCommand(.{ .index = 1, .body = .{ .crob = crob } });
+    const h1 = (try drive(&m, &rig, 10, &a, &b, &c)).?;
+    try testing.expectEqual(@as(u16, 0), h1.event.?.command_done.index);
+    const h2 = (try drive(&m, &rig, 11, &a, &b, &c)).?;
+    try testing.expectEqual(@as(u16, 1), h2.event.?.command_done.index);
+    try testing.expect(m.cmd == null and !m.cmd_operate_phase and m.retries == 0 and m.expect_frag_seq == null);
+    // SBO: the whole run (SELECT then OPERATE) ends with the phase cleared.
+    try m.queueCommand(.{ .select_before_operate = true, .index = 0, .body = .{ .crob = crob } });
+    _ = (try drive(&m, &rig, 20, &a, &b, &c)).?;
+    try testing.expect(m.cmd_operate_phase);
+    _ = (try drive(&m, &rig, 21, &a, &b, &c)).?;
+    try testing.expect(m.cmd == null and !m.cmd_operate_phase);
+}
+
+test "mutation: an OPERATE that times out after a successful SELECT clears the phase" {
+    var rig = Rig{};
+    rig.setup(.{ .need_time_at_start = false });
+    var m = Master.init(quietCfg());
+    var a: [512]u8 = undefined;
+    var b: [2048]u8 = undefined;
+    var c: [512]u8 = undefined;
+    const crob: objects.g12.V1 = .{ .control_code = .{ .op_type = .latch_on }, .count = 1, .on_time_ms = 0, .off_time_ms = 0 };
+    try m.queueCommand(.{ .select_before_operate = true, .index = 0, .body = .{ .crob = crob } });
+    _ = (try drive(&m, &rig, 10, &a, &b, &c)).?;
+    try testing.expect(m.cmd_operate_phase);
+    _ = try m.poll(11, &a); // the OPERATE, never answered
+    const t = try m.poll(11 + 5000, &a);
+    try testing.expectEqual(objects.g12.CommandStatus.timeout, t.event.?.command_done.status);
+    try testing.expect(m.cmd == null and !m.cmd_operate_phase);
+}
+
+test "mutation: a timed-out command is dropped for good and resets the retry state" {
+    var cfg = quietCfg();
+    cfg.max_task_retries = 1;
+    cfg.response_timeout_ms = 100;
+    cfg.task_retry_ms = 50;
+    var m = Master.init(cfg);
+    var a: [64]u8 = undefined;
+    m.classPoll(2, 0);
+    _ = try m.poll(0, &a);
+    try testing.expectEqual(@as(?Event, null), (try m.poll(100, &a)).event); // retries = 1
+    try testing.expectEqual(@as(u8, 1), m.retries);
+    try testing.expectEqual(@as(?u64, 150), m.nextWakeup());
+    // A command overtakes the retry and times out.
+    try m.queueCommand(.{ .select_before_operate = true, .index = 0, .body = .{ .analog_i16 = 1 } });
+    _ = try m.poll(110, &a);
+    try testing.expectEqual(@as(u16, 0), (try m.poll(210, &a)).event.?.command_done.index);
+    try testing.expect(m.cmd == null and !m.cmd_operate_phase and m.retries == 0 and m.expect_frag_seq == null);
+    // The dropped command is not sent again: the overdue poll retry goes out instead.
+    const again = (try m.poll(211, &a)).request.?;
+    try testing.expectEqual(@as(u8, 60), objectHeaderOf(again).g);
+    // The poll's retry budget is whole again: its first failure is a retry, not a drop.
+    try testing.expectEqual(@as(?Event, null), (try m.poll(311, &a)).event);
+}
+
+test "mutation: a response completes the task, resets the retries and reports ok" {
+    var cfg = quietCfg();
+    cfg.response_timeout_ms = 100;
+    cfg.task_retry_ms = 50;
+    cfg.class_poll_ms = .{ null, null, 300 };
+    var m = Master.init(cfg);
+    var a: [64]u8 = undefined;
+    m.classPoll(3, 0);
+    _ = try m.poll(0, &a);
+    _ = try m.poll(100, &a); // one failure
+    try testing.expectEqual(@as(u8, 1), m.retries);
+    _ = try m.poll(150, &a);
+    const h = try answer(&m, 160, .{}, &.{});
+    try testing.expect(h.event.?.task_done.ok);
+    try testing.expectEqual(@as(u8, 0), m.retries);
+    try testing.expect(m.expect_frag_seq == null);
+    // The class period applies per class: class 3 uses its own entry.
+    try testing.expectEqual(@as(?u64, 460), m.due[@backingInt(TaskKind.class_poll_3)]);
+}
+
+test "mutation: a failed periodic task keeps its schedule, a failed DISABLE_UNSOLICITED goes on with the startup" {
+    var cfg = quietCfg();
+    cfg.max_task_retries = 1;
+    cfg.task_retry_ms = 10;
+    cfg.response_timeout_ms = 100;
+    cfg.integrity_poll_ms = 1000;
+    cfg.class_poll_ms = .{ 400, null, null };
+    var m = Master.init(cfg);
+    var a: [64]u8 = undefined;
+    _ = try m.poll(0, &a);
+    // Class 1 due at 400, integrity at 1000.
+    _ = try m.poll(400, &a);
+    try testing.expectEqual(@as(?Event, null), (try m.poll(500, &a)).event); // retry in 10 ms
+    _ = try m.poll(510, &a);
+    const f1 = try m.poll(610, &a);
+    try testing.expect(!f1.event.?.task_done.ok);
+    try testing.expectEqual(@as(u8, 0), m.retries);
+    try testing.expectEqual(@as(?u64, 1010), m.due[@backingInt(TaskKind.class_poll_1)]);
+    _ = try m.poll(1000, &a);
+    try testing.expectEqual(@as(?Event, null), (try m.poll(1100, &a)).event);
+    _ = try m.poll(1110, &a);
+    const f2 = try m.poll(1210, &a);
+    try testing.expectEqual(TaskKind.integrity_poll, f2.event.?.task_done.kind);
+    try testing.expectEqual(@as(?u64, 2210), m.due[@backingInt(TaskKind.integrity_poll)]);
+    // A one-shot task that fails is dropped without scheduling the startup chain.
+    var o = Master.init(.{ .disable_unsolicited_on_startup = false, .startup_integrity_poll = false, .enable_unsolicited_on_startup = false, .max_task_retries = 0 });
+    o.due[@backingInt(TaskKind.write_time)] = 0;
+    _ = try o.poll(0, &a);
+    _ = try o.poll(5000, &a);
+    try testing.expectEqual(@as(?u64, null), o.nextWakeup());
+    // DISABLE_UNSOLICITED that never answers: the integrity poll follows.
+    var d = Master.init(.{ .max_task_retries = 0, .response_timeout_ms = 100 });
+    _ = try d.poll(0, &a);
+    _ = try d.poll(100, &a);
+    try testing.expectEqual(@as(?u64, 100), d.due[@backingInt(TaskKind.integrity_poll)]);
+}
+
+test "mutation: the response filters: unsolicited needs UNS, a first fragment needs FIR, IIN of unsolicited counts" {
+    var m = Master.init(quietCfg());
+    var out: [64]u8 = undefined;
+    var cb: [16]u8 = undefined;
+    var rb: [16]u8 = undefined;
+    // UNS clear on an unsolicited response: ignored altogether.
+    const noun = fragmentOf(&rb, .{ .fir = true, .fin = true, .uns = false, .seq = 0 }, .unsolicited_response, .{ .class_1_events = true }, &.{});
+    const h0 = try m.handle(noun, 0, &cb);
+    try testing.expect(h0.data == null and h0.confirm == null);
+    try testing.expectEqual(@as(?u64, null), m.nextWakeup());
+    // With UNS set the IIN schedules the class poll.
+    const un = fragmentOf(&rb, .{ .fir = true, .fin = true, .uns = true, .seq = 0 }, .unsolicited_response, .{ .class_1_events = true }, &.{});
+    const h1 = try m.handle(un, 7, &cb);
+    try testing.expect(h1.data.?.unsolicited);
+    try testing.expectEqual(@as(?u64, 7), m.due[@backingInt(TaskKind.class_poll_1)]);
+    // A response whose first fragment lacks FIR is ignored.
+    m.classPoll(2, 8);
+    _ = try m.poll(8, &out);
+    const nofir = fragmentOf(&rb, .{ .fir = false, .fin = true, .seq = m.req_seq }, .response, .{}, &.{});
+    const h2 = try m.handle(nofir, 9, &cb);
+    try testing.expect(h2.event == null and h2.data == null and m.state == .wait_response);
+    // The proper one is not an unsolicited one.
+    const h3 = try answer(&m, 10, .{}, &.{});
+    try testing.expect(!h3.data.?.unsolicited);
+}
+
+test "mutation: the last fragment of a multi-fragment response leaves no expected sequence" {
+    var m = Master.init(quietCfg());
+    var out: [64]u8 = undefined;
+    var cb: [16]u8 = undefined;
+    var rb: [16]u8 = undefined;
+    m.classPoll(1, 0);
+    _ = try m.poll(0, &out);
+    const f1 = fragmentOf(&rb, .{ .fir = true, .fin = false, .seq = m.req_seq }, .response, .{}, &.{});
+    _ = try m.handle(f1, 1, &cb);
+    try testing.expectEqual(@as(?u4, m.req_seq +% 1), m.expect_frag_seq);
+    const f2 = fragmentOf(&rb, .{ .fir = false, .fin = true, .seq = m.req_seq +% 1 }, .response, .{}, &.{});
+    const h = try m.handle(f2, 2, &cb);
+    try testing.expect(h.event.?.task_done.ok);
+    try testing.expect(m.expect_frag_seq == null and m.state == .idle);
+    // A timeout in the middle of a response clears it as well.
+    m.classPoll(1, 3);
+    _ = try m.poll(3, &out);
+    const g1 = fragmentOf(&rb, .{ .fir = true, .fin = false, .seq = m.req_seq }, .response, .{}, &.{});
+    _ = try m.handle(g1, 4, &cb);
+    try testing.expect(m.expect_frag_seq != null);
+    _ = try m.poll(4 + 5000, &out);
+    try testing.expect(m.expect_frag_seq == null and m.state == .idle);
+}
+
+fn echoBody(g: u8, v: u8, idx: []const u8, obj: []const u8) [32]u8 {
+    var b: [32]u8 = @splat(0xEE);
+    const q: u8 = if (idx.len == 1) 0x17 else 0x28;
+    const head = [_]u8{ g, v, q, 1 };
+    @memcpy(b[0..4], &head);
+    @memcpy(b[4..][0..idx.len], idx);
+    @memcpy(b[4 + idx.len ..][0..obj.len], obj);
+    return b;
+}
+
+test "mutation: the echoed command status is read from the right octet of each object" {
+    const S = objects.g12.CommandStatus;
+    // Every octet before the status is 0 (= success), so a wrong offset reads success instead of NOT_SUPPORTED (4).
+    const i32c: Command = .{ .index = 1, .body = .{ .analog_i32 = 0 } };
+    const b1 = echoBody(41, 1, &.{1}, &.{ 0, 0, 0, 0, 4 });
+    try testing.expectEqual(S.not_supported, commandStatus(i32c, b1[0 .. 5 + 5]));
+    const i16c: Command = .{ .index = 1, .body = .{ .analog_i16 = 0 } };
+    const b2 = echoBody(41, 2, &.{1}, &.{ 0, 0, 4 });
+    try testing.expectEqual(S.not_supported, commandStatus(i16c, b2[0 .. 5 + 3]));
+    const f32c: Command = .{ .index = 1, .body = .{ .analog_f32 = 0 } };
+    const b3 = echoBody(41, 3, &.{1}, &.{ 0, 0, 0, 0, 4 });
+    try testing.expectEqual(S.not_supported, commandStatus(f32c, b3[0 .. 5 + 5]));
+    const f64c: Command = .{ .index = 1, .body = .{ .analog_f64 = 0 } };
+    const b4 = echoBody(41, 4, &.{1}, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 4 });
+    try testing.expectEqual(S.not_supported, commandStatus(f64c, b4[0 .. 5 + 9]));
+    const crob: Command = .{ .index = 1, .body = .{ .crob = .{ .control_code = .{ .op_type = .latch_on }, .count = 1, .on_time_ms = 0, .off_time_ms = 0 } } };
+    const b5 = echoBody(12, 1, &.{1}, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4 });
+    try testing.expectEqual(S.not_supported, commandStatus(crob, b5[0 .. 5 + 11]));
+    // One octet short of the object (the status is missing): FORMAT_ERROR, never a read past the data.
+    try testing.expectEqual(S.format_error, commandStatus(crob, b5[0 .. 5 + 10]));
+    try testing.expectEqual(S.format_error, commandStatus(i16c, b2[0 .. 5 + 2]));
+    // The right group with the wrong variation, and the right variation of another group: FORMAT_ERROR.
+    const wrong_var = echoBody(12, 2, &.{1}, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try testing.expectEqual(S.format_error, commandStatus(crob, wrong_var[0 .. 5 + 11]));
+    const wrong_grp = echoBody(13, 1, &.{1}, &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    try testing.expectEqual(S.format_error, commandStatus(crob, wrong_grp[0 .. 5 + 11]));
+    // Index 255 is one octet wide; 256 is two.
+    const c255: Command = .{ .index = 255, .body = i16c.body };
+    const b6 = echoBody(41, 2, &.{0xFF}, &.{ 0, 0, 4 });
+    try testing.expectEqual(S.not_supported, commandStatus(c255, b6[0 .. 5 + 3]));
+    const c256: Command = .{ .index = 256, .body = i16c.body };
+    const b7 = [_]u8{ 41, 2, 0x28, 1, 0, 0, 1, 0, 0, 4 };
+    try testing.expectEqual(S.not_supported, commandStatus(c256, &b7));
+}
+
+test "mutation: the delay response is g52v2 with at least two octets" {
+    try testing.expectEqual(@as(?u16, 0x0201), delayFromResponse(&.{ 52, 2, 0x07, 1, 0x01, 0x02 }));
+    try testing.expectEqual(@as(?u16, null), delayFromResponse(&.{ 52, 1, 0x07, 1, 0x01, 0x02 }));
+    try testing.expectEqual(@as(?u16, null), delayFromResponse(&.{ 53, 2, 0x07, 1, 0x01, 0x02 }));
+    try testing.expectEqual(@as(?u16, null), delayFromResponse(&.{ 52, 2, 0x07, 1, 0x01 }));
+}
+
+test "mutation: Measurements stay finished after an error, packed blocks restart, a prefixed record needs its octets" {
+    // An unknown object ends the walk; what follows it is never read.
+    var dead: Measurements = .{ .rest = &[_]u8{ 50, 1, 0x07, 0, 1, 1, 0x00, 0, 0, 0x01 } };
+    try testing.expect(dead.next() == null and !dead.ok);
+    try testing.expect(dead.next() == null);
+    // Two packed blocks: each starts at its own first bit.
+    var two: Measurements = .{ .rest = &[_]u8{ 1, 1, 0x00, 0, 2, 0x05, 1, 1, 0x00, 10, 11, 0x02 } };
+    for ([_]bool{ true, false, true }) |w| try testing.expectEqual(w, two.next().?.value.binary);
+    const m10 = two.next().?;
+    try testing.expectEqual(@as(u32, 10), m10.index);
+    try testing.expect(!m10.value.binary);
+    const m11 = two.next().?;
+    try testing.expectEqual(@as(u32, 11), m11.index);
+    try testing.expect(m11.value.binary);
+    try testing.expect(two.next() == null and two.ok);
+    // A record with an index prefix and no octets at all.
+    var none: Measurements = .{ .rest = &[_]u8{ 2, 1, 0x17, 1 } };
+    try testing.expect(none.next() == null and !none.ok);
+    var half: Measurements = .{ .rest = &[_]u8{ 2, 1, 0x27, 1, 7 } };
+    try testing.expect(half.next() == null and !half.ok);
+}
