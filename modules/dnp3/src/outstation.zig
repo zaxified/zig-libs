@@ -3364,6 +3364,33 @@ test "static read: a point the requested variation cannot carry ends its run's h
     }
 }
 
+test "static read: an unencodable point after several written ends the header at the last point written" {
+    // READ g20v2 (3 octets a point) over counters 0..4; counter 3 is above 0xFFFF. Points
+    // 0..2 are written, so the header must say 0..2 (three records), not fewer.
+    var counters: [5]Counter = undefined;
+    for (&counters, 0..) |*p, i| p.* = .{ .value = @intCast(i), .class = null };
+    counters[3].value = 0x1_0000;
+    var station = Outstation.init(.{}, .{ .counters = &counters }, EventBuffer.init(&.{}));
+    var out: [256]u8 = undefined;
+    var req: [32]u8 = undefined;
+    const read = try buildRead(&req, 0, &.{.{
+        .group = 20,
+        .variation = 2,
+        .qualifier = .{ .prefix_code = .none, .range_code = .start_stop_1b },
+        .range = .{ .start_stop = .{ .start = 0, .stop = 4 } },
+    }});
+    const reply = (try station.handle(read, 100, &out)).?;
+    try testing.expect((try responseIin(reply.fragment)).parameter_error);
+    var headers: [4]objects.ObjectHeader = undefined;
+    const n = try objectHeaders(reply.fragment, &headers);
+    // [0..2], then [4..4] after the stepped-over point: 4 + (5 + 3 * 3) + (5 + 3) octets.
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(u32, 0), headers[0].range.start_stop.start);
+    try testing.expectEqual(@as(u32, 2), headers[0].range.start_stop.stop);
+    try testing.expectEqual(@as(u32, 4), headers[1].range.start_stop.start);
+    try testing.expectEqual(@as(usize, 4 + (5 + 3 * 3) + (5 + 3)), reply.fragment.len);
+}
+
 test "events: an event with a 2-octet index fits a fragment of exactly its size" {
     // g2v1 (flags only, 1 octet) at index 256: response header 4, object header 5
     // (g, v, qualifier, 2-octet count), index prefix 2, record 1 = 12 octets.

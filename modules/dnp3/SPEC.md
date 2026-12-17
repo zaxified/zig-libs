@@ -6,7 +6,7 @@
 
 **Scope:** mvp — opendnp3 3.1.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-17 (2202/2262, 57 eq) · src d0a43f1f69e8ea4d
+**Audit:** review 2026-09-02 · mutation 2026-12-17 (2224/2281, 57 eq) · src 01eba5757aa15c25
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DNP3_FUZZ: `dnp3-fragment` and `dnp3-session` over the structured hostile-field generator, plus damaged genuine reads and damaged link frames; `dnp3-sa` Secure Authentication wrap / MAC / g120 objects as an oracle; 2026-11-19 `dnp3-sa` extended to the SAv5 status-bound wrap, 4 × 50,000 seeds clean) · ct 2026-11-19 (ctgrind: SA session key through every MAC + reply MAC 0; update/session keys through key wrap 2 = aeskw integrity verdict; SAv5 status-bound wrap `keys5` 6 = the same verdict per call site, see "Key-wrap layout")
 **Performance:** not measured
@@ -498,6 +498,7 @@ foreign SA master computes the same.
 ## Verification
 
 - **Mutation 2026-12-17 (after the in-flight fix `8beb6fdfd`).** The 66 delta mutants over the per-event marks (`EventBuffer.push/markInFlight/retire/release*`, `abandonSolicited`, `unsentCount`, `emitEvents`, `onConfirm`, the READ event cursor) all died. 13 earlier mutants whose code the fix replaced left the table (VOID); of the other 20 that leaned on the old bookkeeping one is equivalent (the `len == in_flight` pre-check). The last 77 open ids died to new tests (exact-fit fragment sweeps with sizes computed from the wire format, the command reply sizes, restart and delay-measure sizes, the select-expiry peer, an analog hook verdict, the Session broadcast and link-confirm frames, SA message counters) or are argued equivalent; 3 stay open (Backlog). Total 2262 after the 13 voids and 66 new ids. Earlier pass: 2087 of 2209 killed, 42 equivalent, 80 open. The pass added tests for the master scheduler, command wire format and retry state, `Measurements`, the event buffer, IIN bits, the unsolicited path, READ parsing and event selection, restart, freeze and ASSIGN_CLASS.
+- **Mutation 2026-12-17 (post-fix delta, after `481e2ba5c`, `0ee445c3b`, `1b6e883c7`).** 21 new mutants over the lines those fixes added (emitRun's cut header and unencodable flag, the 5-octet wide event header in the fit check, the `doCommand` reply-fit check and the `want_reply` paths) plus 1944, 1950, 1963 and 1973 re-anchored on the new code. All died but one (an emitRun cut `stop = first`), which a new test kills (five counters, the fourth above 0xFFFF: the header must say 0..2); 1950 survives as before and stays equivalent. 1627 and 2047 are void (the bound became an assert), 15 voids in all. Total 2281 = 2275 earlier ids + 21 new - 15 void.
 - **Run:** `scripts/modtest dnp3` (the same suite as `zig build test-dnp3`, optionally with
   `-Doptimize=ReleaseFast`). Offline: the interop captures are in-tree goldens, no peer is needed.
 - **Test classes by area.** `link`: CRC catalogue check value and known-answer vectors, control-octet
@@ -594,7 +595,6 @@ foreign SA master computes the same.
 ## Backlog / deferred
 
 - **Event in-flight bookkeeping (found 2026-12-17 by the mutation tests, being redesigned).** `EventBuffer.in_flight` is a prefix count, but what a response emits is not always a prefix. Two symptoms: an unsolicited response re-emits events a solicited response already has in flight (and `in_flight` can exceed `len`); after the master CONFIRMs the first fragment of a multi-fragment event read, the next fragment skips `events_sent` events that were never sent (the confirm retired the sent ones from the buffer), ends with FIN and leaves them buffered.
-- **Mutation, open after the 2026-12-17 fixes.** Mutant 1973 (wide event header reservation, line changed by `0ee445c3b`) and the emitRun mutants 1944, 1950, 1963 (run before `481e2ba5c`) are re-run in the post-fix delta. 1627 and 2047 (the echo-header bound in `doCommand`) are void: the bound became an assert when the reply size is checked before any command runs (below).
 
 - *BOUNCED (paywalled):* **Secure Authentication, what the outstation integration leaves out** (the object layouts and procedures are in IEEE 1815-2012 Annex A / SAv5-SAv6 text, which is paywalled and not in hand): the SAv5/SAv6
   asymmetric update-key change (g120 v8/v10-v15), the g122 security-statistic *events* (g121 reads
