@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-17 · mutation 2026-12-17 (239/279, 40 eq) · src aa0809bfbb09f106
+**Audit:** review 2026-12-17 · mutation 2026-12-17 (319/363, 44 eq) · src b86615c6f34e19a7
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
@@ -112,6 +112,7 @@ string so that no prefix is shared).
   2026-12-17: both KILLED (now 239/279, 40 eq, 0 open) by a sort-key test of U+50000 and U+10FFFD whose
   weights are UTS #10 §10.1.3's arithmetic; no order test can see them, since no explicit primary meets an
   implicit `FBC0+n` at the same position (`FBC1..FC04` occur only as the second element after `FB40`).
+- **Delta mutation 2026-12-17 (`root.zig`: `applyKeywords` and `applyKeyword`, added in `e66ecc7c0`, and the call in `Collator.init`):** 84 mutants in one ReleaseSafe schemata build (the `@key=value` loop and its separators and case, the `.`/`@` end of the name, the `-`/`_` split, the singleton, `x` and `u` handling and their case, the attribute before a key, closing a key at a singleton, a new key and the end, the value counter, each key of the valueless and second-value lists, each arm of `applyKeyword`, the level and alternate results, the false-only and punct-only checks, the `kr`/`vt` refusal), 80 killed, 4 equivalent, 0 open. Expected values from BCP 47 / UTS #35 (a key is two characters, values three to eight, a singleton ends the extension, `x` makes the rest private, names and values are case-insensitive), ICU's keyword meanings (`ks level1..level4/identic`, `ka noignore/shifted`, `co standard`) and the module's own doc comment (`@collation=standard` only; a key without a value means `true`; second values refused). New test `-u- keywords: the extension grammar ...` in `src/boundary_test.zig`: a language or a `-t-` source language that spells a key (`ks`, `kv`, `co`, `cs-t-kn`), `U`/`X` in capitals, an attribute before the first key, a valueless key closed by `x`, `t` and the next key, `.`/`@` ends of the keywords, the `@` form (case, `;`, a second keyword, `@euro`), every collation key without a value and with a second value, `kb`/`kh`/`kc`/`kf`/`kn` true, `kr` and `vt` with one value, upper-case names, and the keywords reaching `compare`. The equivalents: `key = null` after a singleton (observable only when a second `-u-` reopens the extension, which is not a well-formed tag, and closing a key twice is a no-op); `sub.len <= 2` for `== 2` (a singleton never gets there, the tokenizer yields no empty subtag); `kr` and `vt` in the second-value list (a second value is reached only when the first passed, and the `kr`/`vt` arm refuses the first).
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 
