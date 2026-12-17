@@ -505,10 +505,11 @@ test "tlsclient ↔ Server: HelloRetryRequest for a group the client has no shar
     var fx: Fixture = undefined;
     try fx.init();
     const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
-    // tlsclient's default shares are X25519MLKEM768 and X25519; a server
-    // with neither asks for its group on the second ClientHello. The suite
-    // decides the hash of `message_hash` (RFC 8446 §4.4.1).
-    for ([_]u16{ tls13.kex.secp256r1_group, tls13.kex.secp384r1_group }) |g| {
+    // tlsclient's default shares are X25519MLKEM768 and P-384 (Go 1.26.12;
+    // X25519 before 2026-12-17); a server with neither asks for its group on
+    // the second ClientHello. The suite decides the hash of `message_hash`
+    // (RFC 8446 §4.4.1).
+    for ([_]u16{ tls13.kex.secp256r1_group, tls13.kex.x25519_group }) |g| {
         for ([_]record.CipherSuite{ .aes_128_gcm_sha256, .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }) |suite| {
             var storage: [16 * 1024]u8 = undefined;
             var info: ZlClient.ConnectionInfo = .init(&storage);
@@ -522,6 +523,20 @@ test "tlsclient ↔ Server: HelloRetryRequest for a group the client has no shar
             try testing.expectEqualStrings("hello there", o.echoed);
         }
     }
+}
+
+test "tlsclient ↔ Server: a server with only P-384 takes tlsclient's default P-384 share, no retry" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    const ck: server_mod.CertifiedKey = .{ .chain = &p256_chain, .key = .{ .ecdsa_p256 = &fx.p256 } };
+    var storage: [16 * 1024]u8 = undefined;
+    var info: ZlClient.ConnectionInfo = .init(&storage);
+    const o = try handshake(ZlClient, testing.allocator, &ck, .{ .groups = &.{tls13.kex.secp384r1_group} }, .{ .info = &info });
+    defer testing.allocator.free(o.echoed);
+    try testing.expect(!info.hello_retry_request);
+    try testing.expect(!o.retried);
+    try testing.expectEqual(tls13.kex.secp384r1_group, o.group);
+    try testing.expectEqualStrings("hello there", o.echoed);
 }
 
 test "tlsclient ↔ Server: KeyUpdate both ways, every suite" {
