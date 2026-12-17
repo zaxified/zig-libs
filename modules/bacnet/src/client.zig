@@ -2117,3 +2117,523 @@ test "fuzz driver: BACNET_FUZZ (fuzzClient)" {
 test "fuzz harness: fuzzClient, 400 seeds, reaches every outcome" {
     try fuzzClientMark.reach(fuzzClient, "bacnet-client-client", 400);
 }
+
+// ── tests: survivors of the second half of the whole-module mutation run ───
+//
+// Reassembly of a segmented response, segmentation of a request, the peer
+// table. State is read from the client's own fields where the standard
+// (clause 5.4) fixes what it must be; every expected value is written out by
+// hand from the clause.
+
+fn mbCSeg(peer: *Peer, to: BipAddress, inv: u8, seq: u8, window: u8, more: bool, data: []const u8) !void {
+    try peer.reply(to, .{ .complex_ack = .{
+        .invoke_id = inv,
+        .service = .read_property,
+        .segment = .{ .sequence_number = seq, .window_size = window, .more_follows = more },
+        .data = data,
+    } });
+}
+
+fn mbCAck(peer: *Peer, negative: bool, seq: u8, window: u8, inv: u8) !void {
+    const r = (try peer.recvApdu()).?;
+    const a = r.a.segment_ack;
+    try testing.expectEqual(negative, a.negative);
+    try testing.expect(!a.server);
+    try testing.expectEqual(inv, a.invoke_id);
+    try testing.expectEqual(seq, a.sequence_number);
+    try testing.expectEqual(window, a.actual_window_size);
+}
+
+fn mbCDrain(peer: *Peer) void {
+    while (peer.recvApdu() catch null) |_| {}
+}
+
+fn mbCNone(peer: *Peer) !void {
+    try testing.expect((try peer.recvApdu()) == null);
+}
+
+test "mutBP client: the segments a reassembly buffer can honestly offer" {
+    var big: [45 * 65]u8 = undefined;
+    const Case = struct { len: usize, want: apdu.MaxSegments };
+    const cases = [_]Case{
+        .{ .len = 44, .want = .unspecified },
+        .{ .len = 89, .want = .unspecified },
+        .{ .len = 90, .want = .two },
+        .{ .len = 179, .want = .two },
+        .{ .len = 180, .want = .four },
+        .{ .len = 359, .want = .four },
+        .{ .len = 360, .want = .eight },
+        .{ .len = 45 * 16 - 1, .want = .eight },
+        .{ .len = 45 * 16, .want = .sixteen },
+        .{ .len = 45 * 32 - 1, .want = .sixteen },
+        .{ .len = 45 * 32, .want = .thirty_two },
+        .{ .len = 45 * 64 - 1, .want = .thirty_two },
+        .{ .len = 45 * 64, .want = .sixty_four },
+        .{ .len = 45 * 65 - 1, .want = .sixty_four },
+        .{ .len = 45 * 65, .want = .more_than_64 },
+    };
+    // 50 octets of APDU leave 45 per segment.
+    for (cases) |cs| {
+        try testing.expectEqual(cs.want, maxSegmentsFor(.{ .max_apdu = .up_to_50, .reassembly = big[0..cs.len] }));
+    }
+    try testing.expectEqual(apdu.MaxSegments.unspecified, maxSegmentsFor(.{ .max_apdu = .up_to_50 }));
+    // A reserved code counts as 50.
+    try testing.expectEqual(apdu.MaxSegments.two, maxSegmentsFor(.{ .max_apdu = @fromBackingInt(@intCast(9)), .reassembly = big[0..90] }));
+}
+
+test "mutBP client: the peer table, the request body buffer and the next deadline" {
+    var rig: Rig = .{};
+    rig.wire();
+    var c = DefaultClient.init(rig.client_ep.transport(), .{ .apdu_timeout_ms = 5000 });
+    const a1: BipAddress = .{ .ip = .{ 10, 0, 0, 1 } };
+    c.learnPeer(a1, 10, .none);
+    try testing.expectEqual(@as(u16, 50), c.peerCaps(a1).?.max_apdu);
+    c.learnPeer(a1, 5000, .both);
+    try testing.expectEqual(@as(u16, 1476), c.peerCaps(a1).?.max_apdu);
+    // Sixteen peers are kept; the seventeenth replaces the oldest, nothing else.
+    for (1..16) |i| c.learnPeer(.{ .ip = .{ 10, 0, 1, @intCast(i) } }, 480, .receive);
+    try testing.expect(c.peerCaps(a1) != null);
+    for (1..16) |i| try testing.expect(c.peerCaps(.{ .ip = .{ 10, 0, 1, @intCast(i) } }) != null);
+    c.learnPeer(.{ .ip = .{ 10, 0, 1, 16 } }, 480, .receive);
+    try testing.expect(c.peerCaps(a1) == null);
+    for (1..17) |i| try testing.expect(c.peerCaps(.{ .ip = .{ 10, 0, 1, @intCast(i) } }) != null);
+
+    // The scratch is used unless the caller's buffer is larger; a segmented request in flight owns it.
+    var scratch: [64]u8 = undefined;
+    var rb_eq: [64]u8 = undefined;
+    var rb_big: [128]u8 = undefined;
+    try testing.expectEqual(@intFromPtr(&scratch), @intFromPtr((try c.bodyBuf(&scratch)).ptr));
+    c.config.request_buffer = &rb_eq;
+    try testing.expectEqual(@intFromPtr(&scratch), @intFromPtr((try c.bodyBuf(&scratch)).ptr));
+    c.config.request_buffer = &rb_big;
+    try testing.expectEqual(@intFromPtr(&rb_big), @intFromPtr((try c.bodyBuf(&scratch)).ptr));
+    c.sq.active = true;
+    try testing.expectError(error.TooManyTransactions, c.bodyBuf(&scratch));
+    c.sq.active = false;
+
+    // The earliest of the outstanding deadlines, as a distance from now.
+    const dev = rig.device_ep.address;
+    const obj: ObjectId = .{ .type = .device, .instance = 599 };
+    _ = try c.readProperty(dev, obj, .object_name, null, 1000);
+    _ = try c.readProperty(dev, obj, .object_name, null, 0);
+    try testing.expectEqual(@as(?u64, 3000), c.nextDeadline(2000));
+    try testing.expectEqual(@as(?u64, 0), c.nextDeadline(5500));
+}
+
+test "mutBP client: reassembly: claimed segments, window, cadence, exact fit, overflow, timeout" {
+    var rig: Rig = .{};
+    rig.wire();
+    var ep3 = transport.LoopTransport.init(.{ .ip = .{ 192, 0, 2, 3 } });
+    rig.net.attach(&ep3);
+    var peer: Peer = .{ .tp = &rig.device_ep };
+    var other: Peer = .{ .tp = &ep3 };
+    var reasm: [10]u8 = undefined;
+    var c = DefaultClient.init(rig.client_ep.transport(), .{ .reassembly = &reasm, .segment_window = 2, .segment_timeout_ms = 100, .apdu_timeout_ms = 1000, .retries = 0 });
+    const me = rig.client_ep.address;
+    const dev = rig.device_ep.address;
+    const obj: ObjectId = .{ .type = .device, .instance = 599 };
+
+    // Transfer 1: segments of 3, 2, 2, 3 octets fill the buffer exactly; the sender offers 4, we agree on 2.
+    const id0 = try c.readProperty(dev, obj, .object_list, null, 0);
+    mbCDrain(&peer);
+    // A segment under another invoke id, or from another host, belongs to nobody.
+    try mbCSeg(&peer, me, id0 +% 1, 0, 4, true, "abc");
+    try testing.expectEqual(apdu.PduType.complex_ack, (try c.poll(1)).unhandled.pdu_type);
+    try mbCSeg(&other, me, id0, 0, 4, true, "abc");
+    try testing.expectEqual(apdu.PduType.complex_ack, (try c.poll(1)).unhandled.pdu_type);
+    try testing.expect(!c.rs.active);
+    try mbCNone(&peer);
+    try mbCSeg(&peer, me, id0, 0, 4, true, "abc");
+    try testing.expect((try c.poll(2)) == .none);
+    try testing.expectEqual(@as(u8, 2), c.rs.window);
+    try mbCNone(&peer);
+    // The first segment again while the transfer is open: out of order, a negative acknowledgement.
+    try mbCSeg(&peer, me, id0, 0, 4, true, "abc");
+    try testing.expect((try c.poll(3)) == .none);
+    try mbCAck(&peer, true, 0, 2, id0);
+    try testing.expectEqual(@as(usize, 3), c.rs.len);
+    try mbCSeg(&peer, me, id0, 1, 4, true, "de");
+    try testing.expect((try c.poll(4)) == .none);
+    try mbCAck(&peer, false, 1, 2, id0);
+    try mbCSeg(&peer, me, id0, 2, 4, true, "fg");
+    try testing.expect((try c.poll(5)) == .none);
+    try mbCNone(&peer);
+    try mbCSeg(&peer, me, id0, 3, 4, false, "hij");
+    const done = try c.poll(6);
+    try testing.expectEqualStrings("abcdefghij", done.complex_ack.data);
+    try mbCAck(&peer, false, 3, 2, id0);
+    try testing.expect(!c.rs.active);
+    try testing.expectEqual(@as(usize, 0), c.pendingCount());
+
+    // A stale transfer record does not make a stray segment "ours": the next request reuses the
+    // invoke id and the peer, and a segment in the middle is still refused.
+    c.next_id = id0;
+    const id1 = try c.readProperty(dev, obj, .object_list, null, 10);
+    try testing.expectEqual(id0, id1);
+    mbCDrain(&peer);
+    try mbCSeg(&peer, me, id1, 2, 4, true, "x");
+    try testing.expectEqual(apdu.PduType.complex_ack, (try c.poll(11)).unhandled.pdu_type);
+    try testing.expectEqual(types.AbortReason.invalid_apdu_in_this_state, (try peer.recvApdu()).?.a.abort.reason);
+    try testing.expect(!c.rs.active);
+
+    // Windows: 1 offered gives 1, 0 offered gives 1.
+    for ([_]u8{ 1, 0 }) |w| {
+        c.rs.active = false;
+        try mbCSeg(&peer, me, id1, 0, w, true, "abc");
+        try testing.expect((try c.poll(12)) == .none);
+        try testing.expectEqual(@as(u8, 1), c.rs.window);
+        try mbCAck(&peer, false, 0, 1, id1);
+    }
+    // ... and the transfer goes on to its last segment.
+    try mbCSeg(&peer, me, id1, 1, 1, false, "de");
+    try testing.expectEqualStrings("abcde", (try c.poll(13)).complex_ack.data);
+    mbCDrain(&peer);
+
+    // A second request of the same peer is not this transfer: a segment of it in the middle is refused.
+    const id2 = try c.readProperty(dev, obj, .object_list, null, 20);
+    const id3 = try c.readProperty(dev, obj, .object_list, null, 20);
+    mbCDrain(&peer);
+    try mbCSeg(&peer, me, id2, 0, 4, true, "abc");
+    _ = try c.poll(21);
+    try mbCSeg(&peer, me, id3, 3, 4, true, "x");
+    try testing.expectEqual(apdu.PduType.complex_ack, (try c.poll(22)).unhandled.pdu_type);
+    try testing.expectEqual(types.AbortReason.invalid_apdu_in_this_state, (try peer.recvApdu()).?.a.abort.reason);
+    // A request to another host that happens to carry the same invoke id is not it either.
+    const id4 = try c.readProperty(ep3.address, obj, .object_list, null, 23);
+    for (&c.pending) |*p| {
+        if (p.active and p.invoke_id == id4) p.invoke_id = id2;
+    }
+    mbCDrain(&peer);
+    mbCDrain(&other);
+    try mbCSeg(&other, me, id2, 3, 4, true, "x");
+    try testing.expectEqual(apdu.PduType.complex_ack, (try c.poll(24)).unhandled.pdu_type);
+    try testing.expectEqual(types.AbortReason.invalid_apdu_in_this_state, (try other.recvApdu()).?.a.abort.reason);
+    try testing.expect(c.rs.peer.eql(dev));
+
+    // Silence: measured from the last segment, expires at exactly the timeout, and says which request.
+    for (&c.pending) |*p| p.active = false;
+    c.rs.active = false;
+    c.next_id = 50;
+    const id5 = try c.readProperty(dev, obj, .object_list, null, 1000);
+    const id6 = try c.readProperty(dev, obj, .object_list, null, 1000);
+    mbCDrain(&peer);
+    try mbCSeg(&peer, me, id5, 0, 4, true, "abc");
+    _ = try c.poll(1000);
+    try mbCSeg(&peer, me, id5, 1, 4, true, "de");
+    _ = try c.poll(1060);
+    try mbCAck(&peer, false, 1, 2, id5);
+    for (c.pending) |p| {
+        if (p.active and p.invoke_id == id5) try testing.expectEqual(@as(u64, 1160), p.deadline_ms);
+        if (p.active and p.invoke_id == id6) try testing.expectEqual(@as(u64, 2000), p.deadline_ms);
+    }
+    try testing.expect((try c.poll(1159)) == .none);
+    try testing.expect(c.rs.active);
+    const to = try c.poll(1160);
+    try testing.expectEqual(id5, to.timeout.invoke_id);
+    try testing.expectEqual(types.ConfirmedService.read_property, to.timeout.svc);
+    try testing.expect(!c.rs.active);
+    try testing.expectEqual(@as(usize, 1), c.pendingCount());
+
+    // Overflow: the second segment does not fit what is left; Abort, and the transaction is over.
+    const id7 = try c.readProperty(dev, obj, .object_list, null, 1200);
+    mbCDrain(&peer);
+    try mbCSeg(&peer, me, id7, 0, 4, true, "abcdef");
+    _ = try c.poll(1201);
+    try mbCSeg(&peer, me, id7, 1, 4, true, "ghijkl");
+    const ov = try c.poll(1202);
+    try testing.expectEqual(id7, ov.segmented_response.invoke_id);
+    try testing.expectEqual(types.AbortReason.buffer_overflow, (try peer.recvApdu()).?.a.abort.reason);
+    try testing.expect(!c.rs.active);
+    for (c.pending) |p| try testing.expect(!(p.active and p.invoke_id == id7));
+}
+
+test "mutBP client: a segmented request: the size it takes to segment, segment size, window and acknowledgements" {
+    var rig: Rig = .{};
+    rig.wire();
+    var ep3 = transport.LoopTransport.init(.{ .ip = .{ 192, 0, 2, 3 } });
+    rig.net.attach(&ep3);
+    var peer: Peer = .{ .tp = &rig.device_ep };
+    var rb: [400]u8 = undefined;
+    var c = DefaultClient.init(rig.client_ep.transport(), .{ .request_buffer = &rb, .segment_window = 2, .retries = 1, .segment_timeout_ms = 100, .apdu_timeout_ms = 1000 });
+    const me = rig.client_ep.address;
+    const dev = rig.device_ep.address;
+    c.learnPeer(dev, 128, .receive);
+    var body: [401]u8 = @splat(0x11);
+    const svc: types.ConfirmedService = .write_property_multiple;
+
+    // 4 octets of header and 124 of body just fit 128: one plain request; 125 do not: two segments of 122 and 3.
+    const plain = try c.sendConfirmed(dev, svc, body[0..124], 0);
+    var r = (try peer.recvApdu()).?;
+    try testing.expect(r.a.confirmed_request.segment == null);
+    try testing.expectEqual(@as(usize, 124), r.a.confirmed_request.data.len);
+    try peer.reply(me, .{ .simple_ack = .{ .invoke_id = plain, .service = svc } });
+    _ = try c.poll(0);
+    _ = try c.sendConfirmed(dev, svc, body[0..125], 0);
+    r = (try peer.recvApdu()).?;
+    const first = r.a.confirmed_request;
+    try testing.expectEqual(@as(u8, 0), first.segment.?.sequence_number);
+    try testing.expect(first.segment.?.more_follows);
+    try testing.expectEqual(@as(usize, 122), first.data.len);
+    // No reassembly buffer: the peer is told it may not segment its answer.
+    try testing.expect(!first.segmented_response_accepted);
+    try testing.expectEqual(apdu.MaxSegments.unspecified, first.max_segments);
+    r = (try peer.recvApdu()).?;
+    try testing.expectEqual(@as(u8, 1), r.a.confirmed_request.segment.?.sequence_number);
+    try testing.expect(!r.a.confirmed_request.segment.?.more_follows);
+    try testing.expectEqual(@as(usize, 3), r.a.confirmed_request.data.len);
+    try mbCNone(&peer);
+    c.sq.active = false;
+    for (&c.pending) |*p| p.active = false;
+
+    // 400 octets: four segments, the window of 2 sends two; the timers and the retry budget are armed.
+    const id = try c.sendConfirmed(dev, svc, body[0..400], 1000);
+    var n: usize = 0;
+    while (try peer.recvApdu()) |x| {
+        try testing.expectEqual(@as(u8, 2), x.a.confirmed_request.segment.?.window_size);
+        n += 1;
+    }
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expect(c.sq.active and !c.sq.awaiting);
+    try testing.expectEqual(@as(u16, 4), c.sq.total);
+    try testing.expectEqual(@as(u8, 1), c.sq.retries_left);
+    try testing.expectEqual(@as(u64, 1100), c.sq.deadline_ms);
+    for (c.pending) |p| {
+        if (p.active) {
+            try testing.expect(p.segmented);
+            try testing.expectEqual(@as(u64, 1100), p.deadline_ms);
+        }
+    }
+    // The window is resent whole at its deadline, once.
+    _ = try c.poll(1100);
+    n = 0;
+    while (try peer.recvApdu()) |x| : (n += 1) try testing.expectEqual(@as(u8, @intCast(n)), x.a.confirmed_request.segment.?.sequence_number);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(u8, 0), c.sq.retries_left);
+
+    // Acknowledgements that cannot be right change nothing: wrong sender flag, wrong invoke id, wrong host,
+    // a segment never sent, one already acknowledged.
+    try peer.reply(me, .{ .segment_ack = .{ .server = false, .invoke_id = id, .sequence_number = 1, .actual_window_size = 1 } });
+    try testing.expectEqual(apdu.PduType.segment_ack, (try c.poll(1110)).unhandled.pdu_type);
+    try peer.reply(me, .{ .segment_ack = .{ .server = true, .invoke_id = id +% 1, .sequence_number = 1, .actual_window_size = 1 } });
+    try testing.expectEqual(apdu.PduType.segment_ack, (try c.poll(1110)).unhandled.pdu_type);
+    var other: Peer = .{ .tp = &ep3 };
+    try other.reply(me, .{ .segment_ack = .{ .server = true, .invoke_id = id, .sequence_number = 1, .actual_window_size = 1 } });
+    try testing.expectEqual(apdu.PduType.segment_ack, (try c.poll(1110)).unhandled.pdu_type);
+    try peer.reply(me, .{ .segment_ack = .{ .server = true, .invoke_id = id, .sequence_number = 3, .actual_window_size = 1 } });
+    try testing.expect((try c.poll(1110)) == .none);
+    try testing.expectEqual(@as(u16, 0), c.sq.base);
+    try mbCNone(&peer);
+
+    // Acknowledged up to segment 1 with a window of 1: only segment 2 goes out; the retry budget is whole again.
+    try peer.reply(me, .{ .segment_ack = .{ .server = true, .invoke_id = id, .sequence_number = 1, .actual_window_size = 0 } });
+    try testing.expect((try c.poll(1120)) == .none);
+    try testing.expectEqual(@as(u16, 2), c.sq.base);
+    try testing.expectEqual(@as(u8, 1), c.sq.window);
+    try testing.expectEqual(@as(u8, 1), c.sq.retries_left);
+    try testing.expectEqual(@as(u64, 1220), c.sq.deadline_ms);
+    r = (try peer.recvApdu()).?;
+    try testing.expectEqual(@as(u8, 2), r.a.confirmed_request.segment.?.sequence_number);
+    try mbCNone(&peer);
+    // The same acknowledgement again is stale.
+    try peer.reply(me, .{ .segment_ack = .{ .server = true, .invoke_id = id, .sequence_number = 0, .actual_window_size = 1 } });
+    try testing.expect((try c.poll(1121)) == .none);
+    try testing.expectEqual(@as(u16, 2), c.sq.base);
+    // A negative acknowledgement naming the segment just before the base: go back to it.
+    try peer.reply(me, .{ .segment_ack = .{ .negative = true, .server = true, .invoke_id = id, .sequence_number = 1, .actual_window_size = 4 } });
+    try testing.expect((try c.poll(1122)) == .none);
+    try testing.expectEqual(@as(u8, 2), c.sq.window);
+    n = 0;
+    while (try peer.recvApdu()) |_| n += 1;
+    try testing.expectEqual(@as(usize, 2), n);
+    // An acknowledgement of everything sent opens the next window (the window offered is capped at ours).
+    try peer.reply(me, .{ .segment_ack = .{ .server = true, .invoke_id = id, .sequence_number = 3, .actual_window_size = 0 } });
+    try testing.expect((try c.poll(1130)) == .none);
+    try testing.expect(c.sq.awaiting);
+    try testing.expectEqual(@as(u16, 4), c.sq.base);
+    // A repeated acknowledgement of the last segment does not postpone the wait for the answer.
+    try peer.reply(me, .{ .segment_ack = .{ .server = true, .invoke_id = id, .sequence_number = 3, .actual_window_size = 1 } });
+    _ = try c.poll(1140);
+    try testing.expectEqual(@as(u64, 2130), c.sq.deadline_ms);
+    // Everything acknowledged: now only the answer is awaited, for a whole APDU timeout, and silence is a timeout.
+    try testing.expectEqual(@as(u64, 2130), c.sq.deadline_ms);
+    for (c.pending) |p| {
+        if (p.active and p.invoke_id == id) try testing.expectEqual(@as(u64, 2130), p.deadline_ms);
+    }
+    try testing.expectEqual(@as(?u64, 1000), c.nextDeadline(1130));
+    const t = try c.poll(2130);
+    try testing.expectEqual(id, t.timeout.invoke_id);
+    try testing.expectEqual(@as(usize, 0), c.pendingCount());
+    try testing.expect(!c.sq.active);
+    // A late acknowledgement belongs to nobody.
+    try peer.reply(me, .{ .segment_ack = .{ .server = true, .invoke_id = id, .sequence_number = 3, .actual_window_size = 1 } });
+    try testing.expectEqual(apdu.PduType.segment_ack, (try c.poll(2131)).unhandled.pdu_type);
+}
+
+test "mutBP client: a segmented request: a window sent twice, windows and flags of the header" {
+    var rig: Rig = .{};
+    rig.wire();
+    var peer: Peer = .{ .tp = &rig.device_ep };
+    var rb: [400]u8 = undefined;
+    var reasm: [4096]u8 = undefined;
+    var body: [401]u8 = @splat(0x22);
+    const dev = rig.device_ep.address;
+    const svc: types.ConfirmedService = .write_property_multiple;
+
+    // A configured window of 200 is announced as 127; with a reassembly buffer the peer may segment its answer.
+    var c = DefaultClient.init(rig.client_ep.transport(), .{ .request_buffer = &rb, .segment_window = 200, .reassembly = &reasm, .retries = 0, .segment_timeout_ms = 100 });
+    c.learnPeer(dev, 128, .both);
+    _ = try c.sendConfirmed(dev, svc, body[0..400], 0);
+    var r = (try peer.recvApdu()).?;
+    try testing.expectEqual(@as(u8, 127), r.a.confirmed_request.segment.?.window_size);
+    try testing.expect(r.a.confirmed_request.segmented_response_accepted);
+    mbCDrain(&peer);
+    // retries 0: the first unacknowledged window is the last.
+    const t = try c.poll(100);
+    try testing.expectEqual(svc, t.timeout.svc);
+    try testing.expectEqual(@as(usize, 0), c.pendingCount());
+    try testing.expect(!c.sq.active);
+
+    // A configured window of 0 is announced as 1.
+    var c0 = DefaultClient.init(rig.client_ep.transport(), .{ .request_buffer = &rb, .segment_window = 0 });
+    c0.learnPeer(dev, 128, .both);
+    _ = try c0.sendConfirmed(dev, svc, body[0..400], 0);
+    r = (try peer.recvApdu()).?;
+    try testing.expectEqual(@as(u8, 1), r.a.confirmed_request.segment.?.window_size);
+    mbCDrain(&peer);
+
+    // Who may segment: not a peer that cannot receive, nor one that only transmits, nor while another is in flight.
+    var c2 = DefaultClient.init(rig.client_ep.transport(), .{ .request_buffer = &rb });
+    c2.learnPeer(dev, 128, .none);
+    try testing.expectError(error.RequestTooLarge, c2.sendConfirmed(dev, svc, body[0..400], 0));
+    c2.learnPeer(dev, 128, .transmit);
+    try testing.expectError(error.RequestTooLarge, c2.sendConfirmed(dev, svc, body[0..400], 0));
+    c2.learnPeer(dev, 128, .receive);
+    c2.sq.active = true;
+    try testing.expectError(error.RequestTooLarge, c2.sendConfirmed(dev, svc, body[0..400], 0));
+    c2.sq.active = false;
+    // The body may be the request buffer itself (no copy), exactly as long as the buffer.
+    @memset(&rb, 0x33);
+    _ = try c2.sendConfirmed(dev, svc, rb[0..400], 0);
+    r = (try peer.recvApdu()).?;
+    try testing.expectEqual(@as(usize, 122), r.a.confirmed_request.data.len);
+    try testing.expectEqual(@as(u8, 0x33), r.a.confirmed_request.data[0]);
+    mbCDrain(&peer);
+    c2.sq.active = false;
+    for (&c2.pending) |*p| p.active = false;
+    // A body outside the buffer as long as the buffer is accepted and copied; one octet more is refused.
+    _ = try c2.sendConfirmed(dev, svc, body[0..400], 0);
+    r = (try peer.recvApdu()).?;
+    try testing.expectEqual(@as(u8, 0x11 + 0x11), r.a.confirmed_request.data[0]);
+    mbCDrain(&peer);
+    c2.sq.active = false;
+    try testing.expectError(error.RequestTooLarge, c2.sendConfirmed(dev, svc, body[0..401], 0));
+
+    // 255 segments are the most a request may have: 255 * 122 octets go, one octet more does not.
+    var huge: [255 * 122 + 1]u8 = undefined;
+    var c3 = DefaultClient.init(rig.client_ep.transport(), .{ .request_buffer = &huge });
+    c3.learnPeer(dev, 128, .receive);
+    _ = try c3.sendConfirmed(dev, svc, huge[0 .. 255 * 122], 0);
+    try testing.expectEqual(@as(u16, 255), c3.sq.total);
+    mbCDrain(&peer);
+    c3.sq.active = false;
+    try testing.expectError(error.RequestTooLarge, c3.sendConfirmed(dev, svc, huge[0 .. 255 * 122 + 1], 0));
+}
+
+test "mutBP client: the expiry of a segmented request whose state went missing, and of a plain one" {
+    var rig: Rig = .{};
+    rig.wire();
+    var peer: Peer = .{ .tp = &rig.device_ep };
+    var rb: [400]u8 = undefined;
+    var body: [400]u8 = @splat(0x44);
+    const dev = rig.device_ep.address;
+    const svc: types.ConfirmedService = .write_property_multiple;
+
+    // sq inactive though the request is pending (as after a restart of the sender): the request is dropped, silently.
+    // sq active under another invoke id: the same.
+    for ([_]u8{ 0, 1 }) |kind| {
+        var c = DefaultClient.init(rig.client_ep.transport(), .{ .request_buffer = &rb, .segment_window = 2, .segment_timeout_ms = 100, .retries = 3 });
+        c.learnPeer(dev, 128, .receive);
+        _ = try c.sendConfirmed(dev, svc, &body, 0);
+        mbCDrain(&peer);
+        if (kind == 0) c.sq.active = false else c.sq.invoke_id +%= 1;
+        try testing.expect((try c.poll(100)) == .none);
+        try testing.expectEqual(@as(usize, 0), c.pendingCount());
+        try testing.expectEqual(@as(usize, 0), try mbCCount(&peer));
+    }
+
+    // Unacknowledged with retries left: a resend that is not an event; at the end a timeout, and nothing outstanding.
+    var c = DefaultClient.init(rig.client_ep.transport(), .{ .request_buffer = &rb, .segment_window = 2, .segment_timeout_ms = 100, .retries = 1 });
+    c.learnPeer(dev, 128, .receive);
+    const id = try c.sendConfirmed(dev, svc, &body, 0);
+    mbCDrain(&peer);
+    try testing.expect((try c.poll(100)) == .none);
+    try testing.expectEqual(@as(usize, 2), try mbCCount(&peer));
+    try testing.expectEqual(@as(u16, 0), c.sq.next - 2);
+    const t = try c.poll(200);
+    try testing.expectEqual(id, t.timeout.invoke_id);
+    try testing.expectEqual(@as(usize, 0), c.pendingCount());
+    try testing.expect(!c.sq.active);
+
+    // A plain request is resent byte for byte, and its next deadline is a whole timeout away.
+    var c1 = DefaultClient.init(rig.client_ep.transport(), .{ .apdu_timeout_ms = 1000, .retries = 1 });
+    const obj: ObjectId = .{ .type = .device, .instance = 599 };
+    const id1 = try c1.readProperty(dev, obj, .object_name, null, 0);
+    const first = (try peer.recvApdu()).?.a.confirmed_request;
+    var keep: [64]u8 = undefined;
+    @memcpy(keep[0..first.data.len], first.data);
+    const klen = first.data.len;
+    try testing.expect((try c1.poll(1000)) == .none);
+    const again = (try peer.recvApdu()).?.a.confirmed_request;
+    try testing.expectEqual(id1, again.invoke_id);
+    try testing.expectEqualSlices(u8, keep[0..klen], again.data);
+    try testing.expectEqual(@as(?u64, 1000), c1.nextDeadline(1000));
+    try testing.expectEqual(id1, (try c1.poll(2000)).timeout.invoke_id);
+}
+
+fn mbCCount(peer: *Peer) !usize {
+    var n: usize = 0;
+    while (try peer.recvApdu()) |_| n += 1;
+    return n;
+}
+
+test "mutBP client: a segmented request from a device, invoke ids that are free again, a retired answer leaves the other transfer" {
+    var rig: Rig = .{};
+    rig.wire();
+    var peer: Peer = .{ .tp = &rig.device_ep };
+    const me = rig.client_ep.address;
+    const dev = rig.device_ep.address;
+    const obj: ObjectId = .{ .type = .device, .instance = 599 };
+    var rb: [400]u8 = undefined;
+    var c = DefaultClient.init(rig.client_ep.transport(), .{ .request_buffer = &rb });
+
+    // A confirmed request that is itself segmented is refused with an Abort, whatever the service.
+    try peer.reply(me, .{ .confirmed_request = .{
+        .invoke_id = 9,
+        .service = .confirmed_cov_notification,
+        .segment = .{ .sequence_number = 0, .window_size = 1, .more_follows = true },
+        .data = &.{0},
+    } });
+    try testing.expectEqual(@as(u8, 9), (try c.poll(0)).segmented_response.invoke_id);
+    try testing.expectEqual(types.AbortReason.segmentation_not_supported, (try peer.recvApdu()).?.a.abort.reason);
+
+    // A slot that was answered is free: its invoke id comes round again when the counter does.
+    const a = try c.readProperty(dev, obj, .object_name, null, 0);
+    mbCDrain(&peer);
+    try peer.reply(me, .{ .complex_ack = .{ .invoke_id = a, .service = .read_property, .data = &.{0} } });
+    _ = try c.poll(1);
+    c.next_id = a;
+    try testing.expectEqual(a, try c.readProperty(dev, obj, .object_name, null, 2));
+    mbCDrain(&peer);
+    for (&c.pending) |*p| p.active = false;
+
+    // Answering a plain request does not end a segmented one in flight.
+    c.learnPeer(dev, 128, .receive);
+    var body: [400]u8 = @splat(0x55);
+    const seg_id = try c.sendConfirmed(dev, .write_property_multiple, &body, 10);
+    const plain = try c.readProperty(dev, obj, .object_name, null, 10);
+    mbCDrain(&peer);
+    try peer.reply(me, .{ .complex_ack = .{ .invoke_id = plain, .service = .read_property, .data = &.{0} } });
+    try testing.expect((try c.poll(11)) == .complex_ack);
+    try testing.expect(c.sq.active);
+    try testing.expectEqual(seg_id, c.sq.invoke_id);
+}

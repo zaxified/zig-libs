@@ -1490,3 +1490,263 @@ test "corpus: the node seeds drive every knob, and the counts are pinned" {
     try testing.expectEqual(@as(u64, 3_680_004), totals.clock);
     try testing.expectEqual(@as(usize, 4), totals.emitted);
 }
+
+// ── tests: survivors of the second half of the whole-module mutation run ───
+//
+// Message-id rotation, the lifecycle bookkeeping, the reconnect ladder with
+// its jitter, the negotiated limits on send, and the addressing of what the
+// node reports. Expected values are Annex AB's rules written out by hand.
+
+fn mbNak(id: u16, code: types.ErrorCode, buf: []u8) []u8 {
+    return hubFrame(sc.nak(.connect_request, id, hub_vmac, null, .{ .class = .communication, .code = code }), buf);
+}
+
+test "mutBP sc_node: message ids rotate and skip zero; every request takes a fresh one" {
+    var prng = std.Random.DefaultPrng.init(31);
+    var node = testNode(&prng);
+    try testing.expectEqual(@as(u16, 1), node.takeMessageId());
+    try testing.expectEqual(@as(u16, 2), node.takeMessageId());
+    node.next_message_id = 0xFFFE;
+    try testing.expectEqual(@as(u16, 0xFFFE), node.takeMessageId());
+    try testing.expectEqual(@as(u16, 0xFFFF), node.takeMessageId());
+    // After 0xFFFF the counter does not hand out zero.
+    try testing.expectEqual(@as(u16, 1), node.next_message_id);
+
+    // The Connect-Request and the Disconnect-Request carry the id the node remembers, and it is a new one each time.
+    var buf: [64]u8 = undefined;
+    var node2 = testNode(&prng);
+    _ = node2.start(0);
+    _ = try node2.onWebSocketOpen(0);
+    const req = try sc.decode(node2.nextOutgoing().?);
+    try testing.expectEqual(@as(u16, 1), req.header.message_id);
+    try testing.expectEqual(@as(u16, 1), node2.pending_id);
+    _ = try node2.onMessage(0, connectAccept(1, 1497, 1497, &buf));
+    _ = try node2.stop(1);
+    const bye = try sc.decode(node2.nextOutgoing().?);
+    try testing.expectEqual(@as(u16, 2), bye.header.message_id);
+    try testing.expectEqual(@as(u16, 2), node2.pending_id);
+}
+
+test "mutBP sc_node: start and open record their time; stopping an unconnected node forgets the peer" {
+    var prng = std.Random.DefaultPrng.init(32);
+    var node = testNode(&prng);
+    node.backoff_ms = 8_000;
+    _ = node.start(500);
+    try testing.expectEqual(@as(u32, 0), node.backoff_ms);
+    try testing.expectEqual(@as(u32, 1), node.attempts);
+    try testing.expectEqual(@as(u64, 500), node.last_rx_ms);
+    _ = try node.onWebSocketOpen(700);
+    try testing.expectEqual(@as(u64, 700), node.last_rx_ms);
+    try testing.expectEqual(@as(u64, 10_700), node.deadline_ms);
+
+    var other = testNode(&prng);
+    other.peer = .{ .vmac = hub_vmac, .uuid = hub_uuid, .max_bvlc_length = 1497, .max_npdu_length = 1497 };
+    other.state = .awaiting_websocket;
+    try testing.expectEqual(Event.close_websocket, try other.stop(0));
+    try testing.expect(other.peer == null);
+}
+
+test "mutBP sc_node: a closed transport is a no-op when stopped or idle, and says why otherwise" {
+    var prng = std.Random.DefaultPrng.init(33);
+    var node = testNode(&prng);
+    try testing.expectEqual(Event.none, node.onWebSocketClosed(0));
+    try testing.expectEqual(State.idle, node.state);
+    _ = try node.stop(0);
+    try testing.expectEqual(State.stopped, node.state);
+    try testing.expectEqual(Event.none, node.onWebSocketClosed(1));
+    try testing.expectEqual(State.stopped, node.state);
+
+    // A transport that goes away while we were leaving politely is what we asked for.
+    var buf: [64]u8 = undefined;
+    var n2 = testNode(&prng);
+    _ = try bringUp(&n2, 0, &buf);
+    _ = try n2.stop(1);
+    try testing.expectEqual(DisconnectReason.local_request, n2.onWebSocketClosed(2).disconnected);
+    try testing.expectEqual(State.backoff, n2.state);
+    var n3 = testNode(&prng);
+    _ = try bringUp(&n3, 0, &buf);
+    try testing.expectEqual(DisconnectReason.transport_closed, n3.onWebSocketClosed(2).disconnected);
+}
+
+test "mutBP sc_node: the reconnect ladder alternates the hubs and its jitter is real, one-sided and under a quarter" {
+    var prng = std.Random.DefaultPrng.init(34);
+    var node = testNode(&prng);
+    var now: u64 = 0;
+    _ = node.start(now);
+    var any_less = false;
+    var any_more = false;
+    var buf: [64]u8 = undefined;
+    for (0..12) |i| {
+        _ = try node.onWebSocketOpen(now);
+        while (node.nextOutgoing()) |_| {}
+        now += 10_000;
+        try testing.expectEqual(DisconnectReason.connect_timeout, (try node.poll(now)).disconnected);
+        // Primary, failover, primary, ...: each failure switches.
+        try testing.expectEqual(if (i % 2 == 0) HubChoice.failover else HubChoice.primary, node.hub);
+        const delay = node.retry_at_ms - now;
+        if (delay < node.backoff_ms) any_less = true;
+        if (delay * 4 > @as(u64, node.backoff_ms) * 3) any_more = true;
+        // The retry is not due one millisecond early.
+        try testing.expectEqual(Event.none, try node.poll(node.retry_at_ms - 1));
+        try testing.expectEqual(State.backoff, node.state);
+        now = node.retry_at_ms;
+        const ev = try node.poll(now);
+        try testing.expectEqualStrings(if (i % 2 == 0) "wss://192.0.2.2/" else "wss://192.0.2.1/", ev.open_websocket.uri);
+    }
+    try testing.expect(any_less);
+    try testing.expect(any_more);
+
+    // Connecting on the failover hub says so, and clears the backoff and records the hub.
+    _ = try node.onWebSocketOpen(now);
+    const request = try sc.decode(node.nextOutgoing().?);
+    _ = try node.onMessage(now, connectAccept(request.header.message_id, 1497, 1497, &buf));
+    try testing.expectEqual(State.connected, node.state);
+    try testing.expect(node.backoff_ms == 0);
+    try testing.expect(node.peer.?.vmac.eql(hub_vmac));
+    try testing.expectEqual(sc.HubConnectionStatus.connected_to_primary, node.hubStatus());
+    // (twelve failures from the primary leave it on the primary)
+    var n2 = testNode(&prng);
+    _ = n2.start(0);
+    _ = try n2.onWebSocketOpen(0);
+    while (n2.nextOutgoing()) |_| {}
+    _ = try n2.poll(10_000);
+    _ = try n2.poll(n2.retry_at_ms);
+    _ = try n2.onWebSocketOpen(n2.retry_at_ms);
+    const r2 = try sc.decode(n2.nextOutgoing().?);
+    _ = try n2.onMessage(n2.retry_at_ms, connectAccept(r2.header.message_id, 1497, 1497, &buf));
+    try testing.expectEqual(sc.HubConnectionStatus.connected_to_failover, n2.hubStatus());
+}
+
+test "mutBP sc_node: timers end a disconnect or a refused connect in backoff; a heartbeat timeout is measured from the last frame" {
+    var prng = std.Random.DefaultPrng.init(35);
+    var buf: [64]u8 = undefined;
+    var node = testNode(&prng);
+    _ = try bringUp(&node, 0, &buf);
+    _ = try node.stop(0);
+    try testing.expectEqual(DisconnectReason.disconnect_timeout, (try node.poll(10_000)).disconnected);
+    try testing.expectEqual(State.backoff, node.state);
+
+    // A Result that is not a NAK is no refusal.
+    var n2 = testNode(&prng);
+    _ = n2.start(0);
+    _ = try n2.onWebSocketOpen(0);
+    var rbuf: [32]u8 = undefined;
+    const ok = hubFrame(.{ .header = .{ .message_id = 1 }, .payload = .{ .result = .{ .function = .connect_request, .code = .ack } } }, &rbuf);
+    try testing.expectEqual(Event.none, try n2.onMessage(1, ok));
+    try testing.expectEqual(State.awaiting_accept, n2.state);
+    // A NAK is, and ends the attempt in backoff.
+    var nbuf: [64]u8 = undefined;
+    try testing.expectEqual(DisconnectReason.connect_rejected, (try n2.onMessage(2, mbNak(1, .not_a_bacnet_sc_hub, &nbuf))).disconnected);
+    try testing.expectEqual(State.backoff, n2.state);
+
+    // Heartbeat: a node that connected late in the day is not already silent for 300 s.
+    var n3 = testNode(&prng);
+    _ = try bringUp(&n3, 1_000_000, &buf);
+    try testing.expectEqual(Event.none, try n3.poll(1_000_100));
+    try testing.expectEqual(State.connected, n3.state);
+    // Any frame from the peer restarts the clock.
+    var abuf: [16]u8 = undefined;
+    const hb = hubFrame(.{ .header = .{ .message_id = 9 }, .payload = .heartbeat_ack }, &abuf);
+    _ = try n3.onMessage(1_250_000, hb);
+    try testing.expectEqual(@as(u64, 1_250_000), n3.last_rx_ms);
+    try testing.expectEqual(Event.none, try n3.poll(1_300_000));
+    try testing.expectEqual(DisconnectReason.heartbeat_timeout, (try n3.poll(1_550_000)).disconnected);
+}
+
+test "mutBP sc_node: a duplicate VMAC retries at the floor of the ladder; a Result in the connected state" {
+    var prng = std.Random.DefaultPrng.init(36);
+    var buf: [64]u8 = undefined;
+    var node = testNode(&prng);
+    _ = node.start(0);
+    _ = try node.onWebSocketOpen(0);
+    node.backoff_ms = 20_000;
+    const ev = try node.onMessage(7_000, mbNak(1, .node_duplicate_vmac, &buf));
+    try testing.expectEqual(DisconnectReason.vmac_collision, ev.disconnected);
+    try testing.expectEqual(@as(u32, 2_000), node.backoff_ms);
+    try testing.expectEqual(@as(u64, 9_000), node.retry_at_ms);
+
+    var n2 = testNode(&prng);
+    _ = try bringUp(&n2, 0, &buf);
+    var rbuf: [64]u8 = undefined;
+    const nak = hubFrame(sc.nak(.encapsulated_npdu, 5, hub_vmac, null, .{ .class = .communication, .code = .not_a_bacnet_sc_hub }), &rbuf);
+    try testing.expectEqual(types.ErrorCode.not_a_bacnet_sc_hub, (try n2.onMessage(1, nak)).rejected.err.?.code);
+    var obuf: [32]u8 = undefined;
+    const ok = hubFrame(.{ .header = .{ .message_id = 6 }, .payload = .{ .result = .{ .function = .encapsulated_npdu, .code = .ack } } }, &obuf);
+    try testing.expectEqual(Event.none, try n2.onMessage(2, ok));
+}
+
+test "mutBP sc_node: our own limits are what we propose, advertise and negotiate against; addresses are reported as they came" {
+    var prng = std.Random.DefaultPrng.init(37);
+    var cfg = testConfig();
+    cfg.max_bvlc_length = 1200;
+    cfg.max_npdu_length = 1100;
+    var node = Node.init(cfg, prng.random());
+    var buf: [64]u8 = undefined;
+    _ = node.start(0);
+    _ = try node.onWebSocketOpen(0);
+    const req = try sc.decode(node.nextOutgoing().?);
+    try testing.expectEqual(@as(u16, 1200), req.payload.connect_request.max_bvlc_length);
+    try testing.expectEqual(@as(u16, 1100), req.payload.connect_request.max_npdu_length);
+    const ev = try node.onMessage(0, connectAccept(req.header.message_id, 1497, 1497, &buf));
+    try testing.expectEqual(@as(u16, 1200), ev.connected.max_bvlc_length);
+    try testing.expectEqual(@as(u16, 1100), ev.connected.max_npdu_length);
+
+    // Advertisement-Solicitation: the answer carries our maxima.
+    var sbuf: [16]u8 = undefined;
+    _ = try node.onMessage(1, hubFrame(.{ .header = .{ .message_id = 31, .source = hub_vmac }, .payload = .advertisement_solicitation }, &sbuf));
+    const adv = (try sc.decode(node.nextOutgoing().?)).payload.advertisement;
+    try testing.expectEqual(@as(u16, 1200), adv.max_bvlc_length);
+    try testing.expectEqual(@as(u16, 1100), adv.max_npdu_length);
+
+    // Address-Resolution: the answer goes back to its sender, under its id.
+    var qbuf: [16]u8 = undefined;
+    _ = try node.onMessage(2, hubFrame(.{ .header = .{ .message_id = 44, .source = hub_vmac }, .payload = .address_resolution }, &qbuf));
+    const ack = try sc.decode(node.nextOutgoing().?);
+    try testing.expect(ack.header.destination.?.eql(hub_vmac));
+    try testing.expectEqual(@as(u16, 44), ack.header.message_id);
+
+    // What the peer sends is reported with its own source and destination.
+    var nbuf: [64]u8 = undefined;
+    const other_vmac = sc.Vmac{ .octets = .{ 9, 9, 9, 9, 9, 9 } };
+    const got = try node.onMessage(3, hubFrame(.{
+        .header = .{ .message_id = 5, .source = other_vmac, .destination = node_vmac },
+        .payload = .{ .encapsulated_npdu = "xyz" },
+    }, &nbuf));
+    try testing.expect(got.npdu.source.?.eql(other_vmac));
+    try testing.expect(got.npdu.destination.?.eql(node_vmac));
+    var abuf: [64]u8 = undefined;
+    const adv_ev = try node.onMessage(4, hubFrame(.{
+        .header = .{ .message_id = 6, .source = other_vmac },
+        .payload = .{ .advertisement = .{ .hub_status = .connected_to_primary, .direct_connections = .supported, .max_bvlc_length = 900, .max_npdu_length = 800 } },
+    }, &abuf));
+    try testing.expect(adv_ev.advertisement.source.?.eql(other_vmac));
+    var rbuf: [64]u8 = undefined;
+    const ar_ev = try node.onMessage(5, hubFrame(.{
+        .header = .{ .message_id = 7, .source = other_vmac },
+        .payload = .{ .address_resolution_ack = "wss://x/" },
+    }, &rbuf));
+    try testing.expect(ar_ev.address_resolution_ack.source.?.eql(other_vmac));
+}
+
+test "mutBP sc_node: an NPDU or a frame exactly as large as was negotiated is sent, one octet more is not" {
+    var prng = std.Random.DefaultPrng.init(38);
+    var node = testNode(&prng);
+    var buf: [64]u8 = undefined;
+    _ = try bringUp(&node, 0, &buf);
+    var data: [200]u8 = @splat(0x5A);
+    node.negotiated_npdu = 100;
+    try node.sendNpdu(null, data[0..100]);
+    _ = node.nextOutgoing();
+    try testing.expectError(error.MessageTooLong, node.sendNpdu(null, data[0..101]));
+
+    node.negotiated_npdu = 1497;
+    const whole = sc.encodedLen(.{
+        .header = .{ .message_id = 1, .source = node_vmac, .destination = null },
+        .payload = .{ .encapsulated_npdu = data[0..50] },
+    });
+    node.negotiated_bvlc = @intCast(whole);
+    try node.sendNpdu(null, data[0..50]);
+    _ = node.nextOutgoing();
+    node.negotiated_bvlc = @intCast(whole - 1);
+    try testing.expectError(error.MessageTooLong, node.sendNpdu(null, data[0..50]));
+}

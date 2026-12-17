@@ -1661,3 +1661,129 @@ test "OUT_OF_RANGE values: each Real is four octets under its own number, the fl
     // limit missing its close
     try mustFail(OutOfRange.decodeValues(&hex("5e0c42b700001a04802c400000003c42b40000")));
 }
+
+// ── tests: survivors of the second half of the whole-module mutation run ───
+
+/// Fills the stack below the caller with 0xFF, so that a decoder that leaves
+/// a field of an `undefined` result unwritten shows it (a field that merely
+/// happens to hold zeroes would hide the omission).
+noinline fn mbDirtyStack() void {
+    var a: [16384]u8 = undefined;
+    @memset(&a, 0xFF);
+    std.mem.doNotOptimizeAway(&a);
+}
+
+test "mutBP events: an event notification without its optional parts decodes them as absent; priority is one octet" {
+    var buf: [128]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try (EventNotification{
+        .process_id = 3,
+        .initiating_device = .{ .type = .device, .instance = 5 },
+        .event_object = .{ .type = .analog_input, .instance = 1 },
+        .time_stamp = .{ .sequence_number = 7 },
+        .notification_class = 9,
+        .priority = 255,
+        .event_type = .out_of_range,
+        .notify_type = .alarm,
+        .to_state = .high_limit,
+    }).encode(&w);
+    mbDirtyStack();
+    const n = try EventNotification.decode(w.written());
+    try testing.expectEqual(@as(u8, 255), n.priority);
+    try testing.expectEqual(@as(?[]const u8, null), n.message_text);
+    try testing.expectEqual(@as(?bool, null), n.ack_required);
+    try testing.expectEqual(@as(?EventState, null), n.from_state);
+    try testing.expectEqual(@as(?[]const u8, null), n.values);
+
+    // Priority 256 is not an octet: the same bytes with the priority spelled in two octets.
+    const at = std.mem.indexOf(u8, w.written(), &.{ 0x59, 0xFF }).?;
+    var big: [128]u8 = undefined;
+    @memcpy(big[0..at], w.written()[0..at]);
+    big[at] = 0x5A;
+    big[at + 1] = 0x01;
+    big[at + 2] = 0x00;
+    const tail = w.written()[at + 2 ..];
+    @memcpy(big[at + 3 ..][0..tail.len], tail);
+    try testing.expectError(error.InvalidParameter, EventNotification.decode(big[0 .. at + 3 + tail.len]));
+}
+
+test "mutBP events: a property reference without index or device has neither; a block with trailing octets is refused" {
+    var buf: [64]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try (PropertyReference{ .object = .{ .type = .analog_input, .instance = 1 }, .property = .present_value, .array_index = null, .device = null }).encode(&w);
+    var r = tag.Reader.init(w.written());
+    mbDirtyStack();
+    const ref = try PropertyReference.decode(&r);
+    try testing.expectEqual(@as(?u32, null), ref.array_index);
+    try testing.expectEqual(@as(?ObjectId, null), ref.device);
+
+    // `[1] { ref, [5] ... }`: something after the reference inside its block.
+    var b2: [64]u8 = undefined;
+    var w2 = tag.Writer.init(&b2);
+    try w2.open(1);
+    try (PropertyReference{ .object = .{ .type = .analog_input, .instance = 1 }, .property = .present_value, .array_index = null, .device = null }).encode(&w2);
+    try w2.ctxUnsigned(5, 1);
+    try w2.close(1);
+    var r2 = tag.Reader.init(w2.written());
+    try testing.expectError(error.InvalidParameter, PropertyReference.decodeCtx(&r2, 1));
+}
+
+test "mutBP events: status flags are `[n]` with two octets; a property state is one to four octets" {
+    // CHANGE_OF_BITSTRING values, the flags under the wrong context number.
+    try testing.expectError(error.UnexpectedTag, ChangeOfBitstring.decodeValues(&hex("0e0a04f05a04000f")));
+    // ... and the right number with three octets whose third could pass for the close.
+    try testing.expectError(error.UnexpectedTag, ChangeOfBitstring.decodeValues(&hex("0e0a04f01b04000f0f")));
+    // OUT_OF_RANGE: the same with a flags tag of three octets whose third passes for the next tag.
+    try testing.expectError(error.UnexpectedTag, OutOfRange.decodeValues(&hex("5e0c42b700001b04802c400000003c42b400005f")));
+
+    var r0 = tag.Reader.init(&hex("28"));
+    try testing.expectError(error.InvalidLength, PropertyState.decode(&r0));
+    var r5 = tag.Reader.init(&hex("2d0501020304"));
+    try testing.expectError(error.InvalidLength, PropertyState.decode(&r5));
+}
+
+test "mutBP events: event parameters: [20] carries no data, and nothing follows a body or a criteria" {
+    // `[20]` with one octet of content.
+    try testing.expectError(error.InvalidLength, EventParameters.decode(&hex("f91400")));
+    // OUT_OF_RANGE body with an extra element after the deadband.
+    var buf: [64]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try w.open(5);
+    try w.ctxUnsigned(0, 0);
+    try w.ctxReal(1, 1.0);
+    try w.ctxReal(2, 9.0);
+    try w.ctxReal(3, 0.5);
+    try w.ctxReal(4, 7.0);
+    try w.close(5);
+    try testing.expectError(error.InvalidParameter, EventParameters.decode(w.written()));
+    // The same without the extra element is fine.
+    var b2: [64]u8 = undefined;
+    var w2 = tag.Writer.init(&b2);
+    try w2.open(5);
+    try w2.ctxUnsigned(0, 0);
+    try w2.ctxReal(1, 1.0);
+    try w2.ctxReal(2, 9.0);
+    try w2.ctxReal(3, 0.5);
+    try w2.close(5);
+    _ = try EventParameters.decode(w2.written());
+    // CHANGE_OF_VALUE with two criteria.
+    var b3: [64]u8 = undefined;
+    var w3 = tag.Writer.init(&b3);
+    try w3.open(2);
+    try w3.ctxUnsigned(0, 0);
+    try w3.open(1);
+    try w3.ctxReal(1, 1.0);
+    try w3.ctxReal(1, 2.0);
+    try w3.close(1);
+    try w3.close(2);
+    try testing.expectError(error.InvalidParameter, EventParameters.decode(w3.written()));
+}
+
+test "mutBP events: a life safety operation with trailing octets is refused" {
+    var buf: [64]u8 = undefined;
+    var w = tag.Writer.init(&buf);
+    try (LifeSafetyOperationRequest{ .process_id = 1, .source = "op", .request = @fromBackingInt(1), .object = .{ .type = .life_safety_point, .instance = 2 } }).encode(&w);
+    _ = try LifeSafetyOperationRequest.decode(w.written());
+    try w.ctxUnsigned(4, 1);
+    try testing.expectError(error.InvalidParameter, LifeSafetyOperationRequest.decode(w.written()));
+}
