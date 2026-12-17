@@ -128,6 +128,7 @@ const setup_sql = [_][]const u8{
     "CREATE COLLATION \"xx_yy.utf-8\" (provider = libc, locale = 'en_US.utf8')", // matches `xx-yy` as `xx_YY.utf8` does
     "CREATE COLLATION \"cs_CZ.utf8\" (provider = libc, locale = 'en_US.utf8')",
     "CREATE ROLE clerk",
+    "CREATE TYPE sales.tier AS ENUM ('gold', 'silver')", // read by `clerk`, who has USAGE on `sales` but no CREATE
     "GRANT USAGE ON SCHEMA sales TO clerk",
     "GRANT SELECT ON sales.invoice TO clerk",
     "CREATE DATABASE icu TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C.UTF-8' LOCALE_PROVIDER icu ICU_LOCALE 'cs-CZ'",
@@ -453,7 +454,13 @@ fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     // no SELECT on a table of a schema it may use: still described (the catalogs are readable)
     const no_select = pgcatalog.describe(c, arena, .{ .schema = "sales", .name = "item" });
     const no_usage_enum = pgcatalog.enumLabels(c, arena, .{ .schema = "Odd Schema", .name = "Odd Kind" });
+    const clerk_enum = pgcatalog.enumLabels(c, arena, .{ .schema = "sales", .name = "tier" });
     try exec(c, "RESET ROLE");
+    if (clerk_enum) |l| expectList("enum labels with USAGE only", l, &.{ "gold", "silver" }) else |e| check(false, "enum with USAGE only: {t}", .{e});
+    // an empty name, or a schema that does not exist, has no labels (and is no error)
+    expectList("enum labels, empty name", try pgcatalog.enumLabels(c, arena, .{ .name = "" }), &.{});
+    expectList("enum labels, empty name in a schema", try pgcatalog.enumLabels(c, arena, .parse("sales.")), &.{});
+    expectList("enum labels, no such schema", try pgcatalog.enumLabels(c, arena, .{ .schema = "no_such_schema", .name = "mood" }), &.{});
     if (no_usage_enum) |l| check(l.len == 0, "clerk read {d} labels of an enum in a schema without USAGE", .{l.len}) else |e| check(false, "enum without USAGE: {t}", .{e});
     expectList("enum labels, empty schema", try pgcatalog.enumLabels(c, arena, .parse(".mood")), &.{});
     if (no_usage) |_| check(false, "clerk described a table in a schema without USAGE", .{}) else |e| check(e == error.NoSuchTable, "no USAGE: {t}", .{e});

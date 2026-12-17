@@ -162,6 +162,8 @@ const Rec = struct {
     note_ms: i64 = 0,
     /// `stop` when this event is seen.
     stop_on: ?Tag = null,
+    /// Run this command on the connection of every `.connected` event (a handler may use it).
+    connected_exec: ?[]const u8 = null,
 
     fn call(ctx: ?*anyopaque, ev: Event) anyerror!void {
         const r: *Rec = @ptrCast(@alignCast(ctx.?));
@@ -177,6 +179,9 @@ const Rec = struct {
         }
         r.items[r.n] = it;
         r.n += 1;
+        if (ev == .connected) {
+            if (r.connected_exec) |sql| _ = try ev.connected.exec(sql, .{});
+        }
         if (ev == .disconnected) {
             r.disconnects += 1;
             if (r.disconnects >= r.stop_at) r.l.stop();
@@ -537,4 +542,29 @@ test "a wait that times out is not the end of the session" {
     try rec.tags(&.{ .connected, .notification, .idle });
     try testing.expectEqual(@as(usize, 1), p.dials);
     try testing.expectEqual(@as(usize, 1), l.sessions.load(.acquire));
+}
+
+test "notificationsDropped counts what a live session lost, summed over sessions, not what the LISTEN reply lost" {
+    // PostgreSQL protocol: a NotificationResponse ('A') may arrive in any reply. `max_pending_notifications`
+    // is 2: a notification arriving at a full queue drops the oldest one (pg's Config documentation).
+    // session 1: three notes inside the LISTEN reply (queue 2, one dropped before the session is up: not
+    // counted), then the handler's own command is answered with four more (four drops, all counted)
+    const listen3 = parsed_bound ++ note("c", "1") ++ note("c", "2") ++ note("c", "3") ++ msg('n', "") ++ msg('C', "LISTEN\x00") ++ msg('Z', "I");
+    const set4 = parsed_bound ++ note("c", "4") ++ note("c", "5") ++ note("c", "6") ++ note("c", "7") ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I");
+    // session 2: an empty queue takes two, the third drops one
+    const set3 = parsed_bound ++ note("c", "a") ++ note("c", "b") ++ note("c", "c") ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I");
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{
+        trust_ok ++ listen3 ++ set4,
+        trust_ok ++ listen_ok ++ set3,
+    } };
+    defer p.deinit();
+    var cfg = cfgFor(&p);
+    cfg.max_pending_notifications = 2;
+    var rec: Rec = .{ .io = testing.io, .stop_at = 2, .connected_exec = "SET application_name = 'x'" };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"c"}), .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    try testing.expectEqual(@as(usize, 0), l.notificationsDropped());
+    l.run();
+    try testing.expectEqual(@as(usize, 2), l.sessions.load(.acquire));
+    try testing.expectEqual(@as(usize, 4 + 1), l.notificationsDropped());
 }
