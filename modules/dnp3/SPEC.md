@@ -103,9 +103,15 @@ which is a local programming mistake.
   explicit WRITE of g80v1 index 7 with the bit clear (§5.1.4.1) — a master that never clears it
   keeps being told, which is the point.
 - **Events are retired on CONFIRM, not on send.** A response carrying events sets CON; the events
-  stay in the buffer, marked in-flight, until the master's CONFIRM arrives. `confirmTimedOut()`
-  un-marks them so the next poll offers the same ones again. Overflow drops the *oldest* and
-  latches IIN2.3 until the buffer drains completely.
+  stay in the buffer, each marked in flight with the response that carries it (solicited or
+  unsolicited), until the master's CONFIRM for that response arrives: a confirm with UNS set
+  retires only the unsolicited response's events, one without UNS only the solicited one's. The
+  marked events need not be the oldest (a class poll or an unsolicited response takes only the
+  classes it reports). A marked event is not offered again by another response, so an unsolicited
+  response never repeats what a solicited one carries, and each fragment of a multi-fragment event
+  response takes the next unmarked events. A new request abandons a solicited response and
+  un-marks its events; `confirmTimedOut()` un-marks all of them, so the next poll offers the same
+  ones again. Overflow drops the *oldest* and latches IIN2.3 until the buffer drains completely.
 - **Fragmentation.** Each fragment of a multi-fragment response carries the *next* application
   sequence number (§5.1.6.2) and clears FIR after the first. Reusing the request's sequence for
   every fragment is a classic interop failure (opendnp3 stalls with "Response with bad sequence").
