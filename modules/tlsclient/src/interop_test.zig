@@ -1468,6 +1468,10 @@ test "default key shares with other groups: Go's rule -- the first group, and a 
         // The hybrid first, its curve not listed: the hybrid alone.
         .{ .groups = &.{ .x25519_ml_kem768, .secp384r1 }, .shares = "\x11\xec" },
         .{ .groups = &.{ Client.secp384r1_mlkem1024, .secp384r1 }, .shares = "\x11\xed\x00\x18" },
+        // SecP256r1MLKEM768 first: its ECDH half is P-256 (0x0017), added only when listed
+        // (mutation 2026-12-17; draft-ietf-tls-ecdhe-mlkem, Go's `clientKeyShares`).
+        .{ .groups = &.{ Client.secp256r1_mlkem768, .secp256r1, .x25519 }, .shares = "\x11\xeb\x00\x17" },
+        .{ .groups = &.{ Client.secp256r1_mlkem768, .x25519 }, .shares = "\x11\xeb" },
         // A classical curve first: that one share, no P-384 added.
         .{ .groups = &.{ .x25519, .secp256r1 }, .shares = "\x00\x1d" },
         .{ .groups = &.{.secp256r1}, .shares = "\x00\x17" },
@@ -1490,6 +1494,22 @@ test "default key shares with other groups: Go's rule -- the first group, and a 
     const h = try clientHelloWith(&a, .{ .groups = &.{ .x25519, .secp256r1 }, .key_share_groups = &.{ .x25519, .secp256r1 } });
     const ks_at = std.mem.find(u8, h, "\x00\x33").?;
     try testing.expectEqual(@as(u16, 4 + 32 + 4 + 65), std.mem.readInt(u16, h[ks_at + 4 ..][0..2], .big));
+}
+
+test "TLS 1.2 only: the ClientHello carries no key_share (RFC 8446 §4.2.8 is TLS 1.3's), TLS 1.3 does (mutation 2026-12-17)" {
+    var a: [4096]u8 = undefined;
+    // record(5) handshake(4) version(2) random(32) session id(33), then the
+    // cipher_suites vector, the compression methods (1 + 1), the extensions.
+    const cs = 5 + 4 + 2 + 32 + 33;
+    const h13 = try clientHelloWith(&a, .{});
+    const ext13 = cs + 2 + std.mem.readInt(u16, h13[cs..][0..2], .big) + 2;
+    try testing.expectEqualSlices(u8, "\x01\x00", h13[ext13 - 2 ..][0..2]);
+    _ = try findExt(h13, ext13, 0x0033);
+    var b: [4096]u8 = undefined;
+    const h12 = try clientHelloWith(&b, .{ .max_version = .tls_1_2 });
+    const ext12 = cs + 2 + std.mem.readInt(u16, h12[cs..][0..2], .big) + 2;
+    try testing.expectEqualSlices(u8, "\x01\x00", h12[ext12 - 2 ..][0..2]);
+    try testing.expectError(error.TestExtensionMissing, findExt(h12, ext12, 0x0033));
 }
 
 test "options: versions and groups are checked before anything is sent" {
