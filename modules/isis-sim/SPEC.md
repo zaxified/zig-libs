@@ -6,7 +6,7 @@
 
 **Scope:** mvp — no direct reference; FRR topotests / containerlab for the use case (surveyed 2026-09-30; poc -> mvp 2026-09-30 after lossy medium, aging and LAN circuits)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-16 (495/537, 34 eq) · src c3658be2ce427d03
+**Audit:** review 2026-09-03 · mutation 2026-12-17 (503/537, 34 eq) · src 22e3494d80fecef8
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — IS-IS simulation (keyword review, 2026-10-07)
 
@@ -592,6 +592,7 @@ not `ok`).
   write of a pseudonode LSP (every caller writes changed, challenged or due content) and `next_wakeup == now`
   (reported only with `truncated`). Part 1 ended at 131 killed, 15 equivalent, 0 open of 146.
 - **Audit 2026-12-16 (part 2, the rest of the production code):** 391 further mutants (ids 147-537), so the card is
+- **Audit 2026-12-17 (the 8 open ones closed, mutBN):** 8 killed by new tests at the end of `fabric.zig`, 0 open (card 503/537, 34 eq). 180, 183, 185, 187, 189, 193 (the `@memset(..., false)` of `seen_purge`, `seen_pn_purge`, `retired`, `rebooted`, `dormant`, `resume_armed` at init): `init: every per-run flag array starts all-zero bytes` views each array through `std.mem.sliceAsBytes`, because a safe-build allocation is 0xAA and a bool read from it is not a defined value. 276 (`resetAdjacencies` on a reboot): after a crash the adjacencies are still Up; without the reset the restart's `adj.start` reports a stopped event for each, so `stats.adj_down` is 2 (the two neighbours) plus one per circuit; with it, exactly 2. 277 (`poll_due = null` on a reboot): a poll armed before the crash (due 0, its timer died) would make `setPoll` keep the stale due instead of arming a new one at `now + poll_delay`.
   the complete run: 537 mutants, 495 killed, 34 equivalent or unobservable, 8 open. Mutated: `fabric.zig` outside
   1099-1727 (the system-id and LSP-id helpers, `init`/`deinit` and their resolved defaults, the LSDB and scheduler
   configuration, the registration calls, `reset`, `resetLanCircuit`, `onStart`, `wipeState`, `runToConvergence`
