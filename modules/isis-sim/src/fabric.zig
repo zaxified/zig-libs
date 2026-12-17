@@ -4957,6 +4957,57 @@ test "reboot: a restarted node starts with every adjacency down; a crash is judg
     }
 }
 
+test "init: every per-run flag array starts all-zero bytes (allocations come back 0xAA in safe builds)" {
+    // A bool read from a 0xAA byte is not a defined value, so the bytes are what
+    // is checked, not `!flag`. `lan_topo` has LANs, so the pseudonode table is not empty.
+    var fab = try Fabric.init(testing.allocator, lan_topo, 3);
+    defer fab.deinit();
+    const arrays = [_][]const u8{
+        std.mem.sliceAsBytes(fab.seen_purge),
+        std.mem.sliceAsBytes(fab.seen_pn_purge),
+        std.mem.sliceAsBytes(fab.retired),
+        std.mem.sliceAsBytes(fab.rebooted),
+        std.mem.sliceAsBytes(fab.dormant),
+        std.mem.sliceAsBytes(fab.resume_armed),
+    };
+    for (arrays) |bytes| {
+        try testing.expect(bytes.len > 0);
+        for (bytes) |b| try testing.expectEqual(@as(u8, 0), b);
+    }
+}
+
+test "reboot: a crash with adjacencies Up loses them without a down event, and a poll armed before the crash does not suppress the new one" {
+    {
+        // Square, node 2 crashes at 1500 and restarts at 3500. Its two neighbours
+        // each notice the crash through the hold timer: 2 adjacency-down events.
+        // The restarted node starts every circuit Down (SPEC §15, control-plane
+        // state lost), so its own start reports no further event: still 2.
+        var fab = try Fabric.initWithOptions(testing.allocator, .{ .node_count = 4, .edges = &square }, 21, .{ .adjacency = .{}, .retransmit_interval = 40, .csnp_interval = 20 });
+        defer fab.deinit();
+        fab.crash = .{ .node = 2, .time = 1_500 };
+        fab.restart_crashed = 3_500;
+        _ = try fab.runToConvergence(3_500);
+        try testing.expect(fab.rebooted[2]);
+        try testing.expectEqual(@as(u64, 2), fab.stats.adj_down);
+    }
+    {
+        // A poll armed for this very tick (due 0) whose timer died with the crash must not
+        // make the restarted node believe one is pending: its first poll is armed
+        // `poll_delay` (1) after the restart, so poll_due ends at 1, not at the stale 0.
+        var edges: [3]Edge = undefined;
+        var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 5);
+        defer fab.deinit();
+        var d: Direct = .{};
+        try d.start(&fab);
+        defer d.deinit();
+        fab.resume_armed[1] = true; // makes the next start of node 1 a reboot
+        fab.nodes[1].poll_due = 0; // >= now (0) and <= now + poll_delay: `setPoll` would keep it
+        try Fabric.onStart(&fab, &d.sim, 1);
+        try testing.expectEqual(@as(?Time, d.sim.timeNow() + poll_delay), fab.nodes[1].poll_due);
+        try testing.expect(fab.rebooted[1]);
+    }
+}
+
 test "quiescence: a request pending on a LAN circuit alone keeps a member busy" {
     var fab = try Fabric.init(testing.allocator, lan_topo, 8);
     defer fab.deinit();
