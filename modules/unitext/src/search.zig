@@ -199,6 +199,14 @@ test "findFolded: expansions, from, ill-formed bytes" {
     try expectMatch("aßb", "sb", "ßb");
     try expectMatch("aßb", "ssb", "ßb");
     try expectMatch("aßb", "sss", null);
+    // the last fold byte of a code point whose fold has a lead byte after its first (U+0587 folds to U+0565 U+0582)
+    try expectMatch("\u{587}", "\u{582}", "\u{587}");
+    try expectMatch("x\u{587}y", "\u{565}\u{582}y", "\u{587}y");
+    // a needle that ends inside a later code point's fold takes that code point
+    try expectMatch("Straße", "stras", "Straß");
+    // an ill-formed byte that is a continuation byte compares as itself, also as the first byte of a match
+    try expectMatch("a\x80b", "\x80b", "\x80b");
+    try expectMatch("a\x80b", "\x80", "\x80");
     const n = try FoldedNeedle.init("ab");
     const h = "AB xx ab";
     const m1 = findFolded(h, &n, 0).?;
