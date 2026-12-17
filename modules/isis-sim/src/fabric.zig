@@ -4991,9 +4991,9 @@ test "reboot: a crash with adjacencies Up loses them without a down event, and a
         try testing.expectEqual(@as(u64, 2), fab.stats.adj_down);
     }
     {
-        // A poll armed for the next tick whose timer died with the crash must not
+        // A poll armed for this very tick (due 0) whose timer died with the crash must not
         // make the restarted node believe one is pending: its first poll is armed
-        // `poll_delay` after the restart.
+        // `poll_delay` (1) after the restart, so poll_due ends at 1, not at the stale 0.
         var edges: [3]Edge = undefined;
         var fab = try Fabric.init(testing.allocator, lineTopology(&edges), 5);
         defer fab.deinit();
@@ -5001,7 +5001,7 @@ test "reboot: a crash with adjacencies Up loses them without a down event, and a
         try d.start(&fab);
         defer d.deinit();
         fab.resume_armed[1] = true; // makes the next start of node 1 a reboot
-        fab.nodes[1].poll_due = 1; // >= now (0) and <= now + poll_delay
+        fab.nodes[1].poll_due = 0; // >= now (0) and <= now + poll_delay: `setPoll` would keep it
         try Fabric.onStart(&fab, &d.sim, 1);
         try testing.expectEqual(@as(?Time, d.sim.timeNow() + poll_delay), fab.nodes[1].poll_due);
         try testing.expect(fab.rebooted[1]);
