@@ -46,6 +46,99 @@ pub const Error = tag.Error || apdu.Error || service.Error || bvll.Error ||
 /// A property value the device can store and serve. `raw` is the escape
 /// hatch: pre-encoded tagged octets for anything richer than a primitive (an
 /// array, a constructed type, a priority array).
+/// How one element of a standard BACnetARRAY sits in its tagged octets: one
+/// datum (an application value, or a CHOICE such as BACnetTimeStamp: one
+/// tagged alternative), or a SEQUENCE of context-tagged fields whose tag
+/// numbers rise within the element and start again with the next one.
+const ArrayShape = enum { datum, sequence };
+
+/// The BACnetARRAY properties (ASHRAE 135) a device may store as `.raw`, with
+/// the shape of one element; null = not an array, so an array index on it is
+/// PROPERTY_IS_NOT_AN_ARRAY. `alarm_values` / `fault_values` are BACnetLISTs.
+fn arrayShape(id: types.PropertyIdentifier) ?ArrayShape {
+    return switch (id) {
+        .object_list,
+        .structured_object_list,
+        .configuration_files,
+        .action,
+        .action_text,
+        .priority_array,
+        .priority,
+        .event_time_stamps,
+        .event_message_texts,
+        .event_message_texts_config,
+        .subordinate_annotations,
+        .state_text,
+        .weekly_schedule,
+        => .datum,
+        // BACnetSpecialEvent, BACnetDeviceObjectReference.
+        .exception_schedule, .subordinate_list => .sequence,
+        else => null,
+    };
+}
+
+const ArrayAt = union(enum) { count: u32, element: []const u8, out_of_range };
+
+const Refusal = struct { class: types.ErrorClass, code: types.ErrorCode };
+
+/// Writes the value of `p` into `vw`, or with `index` one element of it
+/// (ReadProperty and ReadPropertyMultiple alike): 0 is the element count,
+/// 1..n one element (ASHRAE 135 clause 15.5.1.1.3). An index is honoured on a
+/// priority array and on a `.raw` value of a property the standard defines as
+/// a BACnetARRAY; anywhere else it is refused, never ignored.
+fn encodeIndexed(p: *const Property, index: ?u32, vw: *tag.Writer) !?Refusal {
+    const ix = index orelse {
+        try p.value.encode(vw);
+        return null;
+    };
+    switch (p.value) {
+        .priority_array => |slots| {
+            if (ix == 0) {
+                try vw.appUnsigned(16);
+            } else if (ix <= 16) {
+                if (slots[ix - 1]) |v| try v.encode(vw) else try vw.appNull();
+            } else return .{ .class = .property, .code = .invalid_array_index };
+        },
+        .raw => |raw| {
+            const shape = arrayShape(p.id) orelse
+                return .{ .class = .property, .code = .property_is_not_an_array };
+            // A raw array the device cannot walk is its own problem.
+            const at = rawArrayElement(raw, shape, ix) catch
+                return .{ .class = .device, .code = .operational_problem };
+            switch (at) {
+                .count => |n| try vw.appUnsigned(n),
+                .element => |e| try vw.raw(e),
+                .out_of_range => return .{ .class = .property, .code = .invalid_array_index },
+            }
+        },
+        else => return .{ .class = .property, .code = .property_is_not_an_array },
+    }
+    return null;
+}
+
+/// With `index` 0 the number of elements of the raw array, else element
+/// `index` (1-based) as its tagged octets. A malformed array is an error.
+fn rawArrayElement(raw: []const u8, shape: ArrayShape, index: u32) tag.Error!ArrayAt {
+    var r = tag.Reader.init(raw);
+    var n: u32 = 0;
+    while (!r.atEnd()) {
+        const start = r.pos;
+        var last = (try r.peek()).number;
+        try r.skip();
+        if (shape == .sequence) {
+            while (!r.atEnd()) {
+                const t = try r.peek();
+                if (t.class != .context or t.number <= last) break;
+                last = t.number;
+                try r.skip();
+            }
+        }
+        n += 1;
+        if (n == index) return .{ .element = raw[start..r.pos] };
+    }
+    return if (index == 0) .{ .count = n } else .out_of_range;
+}
+
 pub const Value = union(enum) {
     null,
     boolean: bool,
@@ -1553,30 +1646,12 @@ pub fn Device(comptime max_subscriptions: usize) type {
                 return self.refuse(to, r.invoke_id, .read_property, .object, .unknown_object);
             const p = obj.find(rp.property) orelse
                 return self.refuse(to, r.invoke_id, .read_property, .property, .unknown_property);
-            // An array index on a property this device stores as a scalar is
-            // an error, not something to ignore.
-            if (rp.array_index != null and p.value != .raw and p.value != .priority_array) {
-                return self.refuse(to, r.invoke_id, .read_property, .property, .property_is_not_an_array);
-            }
-
             var body: [max_segmented_reply]u8 = undefined;
             var w = tag.Writer.init(if (self.config.segmented_responses) &body else body[0..transport.max_datagram]);
             var vbuf: [4096]u8 = undefined;
             var vw = tag.Writer.init(if (self.config.segmented_responses) &vbuf else vbuf[0..512]);
-            if (rp.array_index != null and p.value == .priority_array) {
-                // Index 0 is the array's size, 1..16 one slot.
-                const ix = rp.array_index.?;
-                const slots = p.value.priority_array;
-                if (ix == 0) {
-                    try vw.appUnsigned(16);
-                } else if (ix <= 16) {
-                    if (slots[ix - 1]) |v| try v.encode(&vw) else try vw.appNull();
-                } else {
-                    return self.refuse(to, r.invoke_id, .read_property, .property, .invalid_array_index);
-                }
-            } else {
-                try p.value.encode(&vw);
-            }
+            if (try encodeIndexed(p, rp.array_index, &vw)) |e|
+                return self.refuse(to, r.invoke_id, .read_property, e.class, e.code);
             (service.ReadPropertyAck{
                 .object = rp.object,
                 .property = rp.property,
@@ -1630,7 +1705,7 @@ pub fn Device(comptime max_subscriptions: usize) type {
                                 else => unreachable,
                             };
                             if (!wanted) continue;
-                            self.emitValue(&b, prop) catch
+                            self.emitValue(&b, prop, null) catch
                                 return self.abortOverflow(to, r.invoke_id);
                         }
                         continue;
@@ -1640,7 +1715,7 @@ pub fn Device(comptime max_subscriptions: usize) type {
                             return self.abortOverflow(to, r.invoke_id);
                         continue;
                     };
-                    self.emitValue(&b, prop) catch return self.abortOverflow(to, r.invoke_id);
+                    self.emitValue(&b, prop, ref.array_index) catch return self.abortOverflow(to, r.invoke_id);
                 }
             }
             if (!any) {
@@ -1660,11 +1735,11 @@ pub fn Device(comptime max_subscriptions: usize) type {
             return .{ .read = .{ .object = last, .property = .all } };
         }
 
-        fn emitValue(self: *Self, b: *service.RpmAckBuilder, prop: *const Property) Error!void {
+        fn emitValue(self: *Self, b: *service.RpmAckBuilder, prop: *const Property, index: ?u32) Error!void {
             var vbuf: [4096]u8 = undefined;
             var vw = tag.Writer.init(if (self.config.segmented_responses) &vbuf else vbuf[0..512]);
-            try prop.value.encode(&vw);
-            try b.value(prop.id, null, vw.written());
+            if (try encodeIndexed(prop, index, &vw)) |e| return b.accessError(prop.id, index, e.class, e.code);
+            try b.value(prop.id, index, vw.written());
         }
 
         fn handleWriteProperty(
@@ -5127,4 +5202,108 @@ test "mutBP Who-Has: the instance range is inclusive at both ends; GetAlarmSumma
     _ = try dev.poll(9);
     const rj = (try mbGet(&rig, &rb)).?.reject;
     try testing.expectEqual(types.RejectReason.too_many_arguments, rj.reason);
+}
+
+test "ReadProperty: an array index on a raw BACnetARRAY reads its size or one element" {
+    var rig: Rig = .{};
+    rig.wire();
+    var big: BigList = .{};
+    const objects = big.wire(3);
+    // A structured view whose subordinate_list holds two BACnetDeviceObjectReference
+    // elements: the first with its optional [0] device, the second without.
+    const subs = [_]u8{
+        0x0C, 0x02, 0x00, 0x02, 0x57, 0x1C, 0x00, 0x00, 0x00, 0x01, // [0] device 599, [1] AI 1
+        0x1C, 0x00, 0x40, 0x00, 0x02, // [1] AO 2
+    };
+    const alarms = [_]u8{ 0x91, 0x02, 0x91, 0x03 }; // a BACnetLIST, not an array
+    const broken = [_]u8{ 0x75, 0x05, 0x00 }; // a string cut short
+    var view_props = [_]Property{
+        .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .structured_view, .instance = 1 } } },
+        .{ .id = .subordinate_list, .value = .{ .raw = &subs } },
+        .{ .id = .alarm_values, .value = .{ .raw = &alarms } },
+        .{ .id = .state_text, .value = .{ .raw = &broken } },
+    };
+    var all = [_]Object{ objects[0], .{ .id = .{ .type = .structured_view, .instance = 1 }, .properties = &view_props } };
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, &all);
+    var c = client.DefaultClient.init(rig.client_ep.transport(), .{});
+    const to = rig.device_ep.address;
+    const devid: ObjectId = .{ .type = .device, .instance = 599 };
+    const view: ObjectId = .{ .type = .structured_view, .instance = 1 };
+
+    const Read = struct {
+        fn value(cc: anytype, d: anytype, dst: BipAddress, obj: ObjectId, prop: types.PropertyIdentifier, ix: ?u32, now: u64) !client.Event {
+            _ = try cc.readProperty(dst, obj, prop, ix, now);
+            _ = try d.poll(now);
+            return cc.poll(now + 1);
+        }
+    };
+
+    // object_list[0] is the element count, [2] the second object, [4] out of range.
+    var ev = try Read.value(&c, &dev, to, devid, .object_list, 0, 0);
+    var r = tag.Reader.init((try service.ReadPropertyAck.decode(ev.complex_ack.data)).value);
+    try testing.expectEqual(@as(u64, 3), (try r.appValue()).unsigned);
+    try testing.expect(r.atEnd());
+    ev = try Read.value(&c, &dev, to, devid, .object_list, 2, 10);
+    try testing.expectEqualSlices(u8, big.list[5..10], (try service.ReadPropertyAck.decode(ev.complex_ack.data)).value);
+    ev = try Read.value(&c, &dev, to, devid, .object_list, 4, 20);
+    try testing.expectEqual(types.ErrorCode.invalid_array_index, ev.err.code);
+
+    // A SEQUENCE element runs while its context tags rise.
+    ev = try Read.value(&c, &dev, to, view, .subordinate_list, 0, 30);
+    r = tag.Reader.init((try service.ReadPropertyAck.decode(ev.complex_ack.data)).value);
+    try testing.expectEqual(@as(u64, 2), (try r.appValue()).unsigned);
+    ev = try Read.value(&c, &dev, to, view, .subordinate_list, 1, 40);
+    try testing.expectEqualSlices(u8, subs[0..10], (try service.ReadPropertyAck.decode(ev.complex_ack.data)).value);
+    ev = try Read.value(&c, &dev, to, view, .subordinate_list, 2, 50);
+    try testing.expectEqualSlices(u8, subs[10..], (try service.ReadPropertyAck.decode(ev.complex_ack.data)).value);
+
+    // A raw property that is no array refuses the index; without one it reads whole.
+    ev = try Read.value(&c, &dev, to, view, .alarm_values, 1, 60);
+    try testing.expectEqual(types.ErrorCode.property_is_not_an_array, ev.err.code);
+    ev = try Read.value(&c, &dev, to, view, .alarm_values, null, 70);
+    try testing.expectEqualSlices(u8, &alarms, (try service.ReadPropertyAck.decode(ev.complex_ack.data)).value);
+    // A raw array the device cannot walk is its own problem, not the requester's.
+    ev = try Read.value(&c, &dev, to, view, .state_text, 1, 80);
+    try testing.expectEqual(types.ErrorClass.device, ev.err.class);
+    try testing.expectEqual(types.ErrorCode.operational_problem, ev.err.code);
+}
+
+test "ReadPropertyMultiple: an array index reads one element, and is refused on a scalar" {
+    var rig: Rig = .{};
+    rig.wire();
+    var big: BigList = .{};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, big.wire(3));
+    var c = client.DefaultClient.init(rig.client_ep.transport(), .{});
+
+    _ = try c.readPropertyMultiple(rig.device_ep.address, &.{.{
+        .object = .{ .type = .device, .instance = 599 },
+        .properties = &.{
+            .{ .property = .object_list, .array_index = 0 },
+            .{ .property = .object_list, .array_index = 3 },
+            .{ .property = .object_list, .array_index = 4 },
+            .{ .property = .object_name, .array_index = 1 },
+            .{ .property = .object_list },
+        },
+    }}, 0);
+    _ = try dev.poll(0);
+    const ev = try c.poll(1);
+    var it = service.RpmAckIterator.init(ev.complex_ack.data);
+    var els = (try it.next()).?.results();
+
+    var e = (try els.next()).?;
+    try testing.expectEqual(@as(?u32, 0), e.array_index);
+    var r = tag.Reader.init(e.outcome.value);
+    try testing.expectEqual(@as(u64, 3), (try r.appValue()).unsigned);
+    e = (try els.next()).?;
+    try testing.expectEqual(@as(?u32, 3), e.array_index);
+    try testing.expectEqualSlices(u8, big.list[10..15], e.outcome.value);
+    e = (try els.next()).?;
+    try testing.expectEqual(types.ErrorCode.invalid_array_index, e.outcome.access_error.code);
+    e = (try els.next()).?;
+    try testing.expectEqual(types.PropertyIdentifier.object_name, e.property);
+    try testing.expectEqual(types.ErrorCode.property_is_not_an_array, e.outcome.access_error.code);
+    e = (try els.next()).?;
+    try testing.expectEqual(@as(?u32, null), e.array_index);
+    try testing.expectEqualSlices(u8, big.list[0..big.list_len], e.outcome.value);
+    try testing.expect((try els.next()) == null);
 }
