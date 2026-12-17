@@ -161,6 +161,23 @@ test "findFolded: expansions, from, ill-formed bytes" {
     try expectMatch("\xc3", "a", null);
 }
 
+test "findFolded: marks inside a match fold away, a match never starts on one, partial matches are refused" {
+    // a mark between two letters of the match folds to nothing (LIKE over the folded text)
+    try expectMatch("e\u{301}x", "ex", "e\u{301}x");
+    try expectMatch("xe\u{301}\u{302}y", "ey", "e\u{301}\u{302}y");
+    // a match never starts on a mark: the start is the next letter
+    try expectMatch("\u{301}e", "e", "e");
+    // the haystack ends inside the needle
+    try expectMatch("ab", "abc", null);
+    try expectMatch("a", "ab", null);
+    // U+0080 is a well-formed code point; a lone 0x80 byte is ill-formed and compares as itself
+    try expectMatch("\u{80}", "\x80", null);
+    try expectMatch("\u{80}x", "\u{80}x", "\u{80}x");
+    // from at the end of the haystack finds nothing
+    const n = try FoldedNeedle.init("a");
+    try std.testing.expectEqual(@as(?Match, null), findFolded("aa", &n, 2));
+}
+
 test "FoldedNeedle: capacity" {
     const long: [FoldedNeedle.capacity]u8 = @splat('x');
     _ = try FoldedNeedle.init(&long);
