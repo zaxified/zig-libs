@@ -707,6 +707,16 @@ for ucd in 16.0.0 18.0.0; do
         && echo "UCD $ucd: OK" || echo "UCD $ucd: fetch failed"
 done
 else not_needed regex; fi
+# collate's interop reads CLDR 46 (allkeys, the CollationTest files, the tailorings) and
+# UCD 16.0.0 text files: gitignored, fetched from unicode.org / the CLDR repository by
+# its fetch.sh (the generator reads the same files).
+if needs collate; then
+cldr=modules/collate/tools/cldr_gen/data/46
+[[ -s "$cldr/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt" ]] \
+    || bash modules/collate/tools/cldr_gen/fetch.sh 46 >/tmp/collate-fetch.log 2>&1
+[[ -s "$cldr/CollationTest_CLDR_NON_IGNORABLE_SHORT.txt" && -s "$cldr/allkeys_CLDR.txt" ]] \
+    && echo "CLDR 46 (collate): OK" || { echo "CLDR 46 (collate): fetch failed"; tail -20 /tmp/collate-fetch.log; }
+else not_needed collate; fi
 # validate: python-jsonschema is imported by the SYSTEM python3 (version is
 # part of the committed vectors' header: 4.19.2); pydantic is judged in the
 # fastapi venv (2.13.5, ditto). mcp's oracles import jsonschema as well.
