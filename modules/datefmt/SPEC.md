@@ -148,6 +148,25 @@ because Babel lets a locale inherit its parent's (`pt_GW` reports `pt_PT`'s Sund
 (`isoWeek` = `.mon`, 4): checked against Babel's `format_date` "w"/"Y" around each new year 2019–2028 for one locale of
 each of the nine kinds of week data (1620 golden lines), and against `isoWeek` for every day 1990–2060.
 
+**Time of day in the locale (2026-12-17).** The table also holds each locale's CLDR `timeFormats` short and medium
+(`LocaleDates.timePattern`: cs `H:mm`, en `h:mm a`, ko `a h:mm`, nds `'Kl'. H.mm`), the `dateTimeFormats` glue short
+and medium (`dateTimeGlue`: cs `{1} {0}`, en `{1}, {0}`, eu `{1} ({0})`, ee `{0} {1}` time first), the abbreviated
+AM/PM names (`dayPeriodName`: cs `dop.`/`odp.`) and `hourCycle` (`h12` when the short pattern has `h`). A CLDR `B`
+(flexible day period; four zh_Hant locales) is kept as `a`: no day-period rules, so those locales' times are left out
+of the golden. `formatPattern` writes `H` `HH` `h` `hh` `m` `mm` `s` `ss` `a`. `formatTimeLocale` and
+`formatDateTimeLocale` (date and time in the same length, as Babel's `format_datetime`) are checked against Babel on
+one locale per kind of time data and the sample locales (3712 time and 928 date-time golden lines), and every golden
+line reads back. `parseTimeLocale` reads `14:30`, `9:05:07`, `14.30`, the hour alone, the locale's AM/PM name before or
+after (case-folded; only the locale's own names, so `2 PM` is no Czech time), the patterns' literal text (fr_CA
+`14 h 30`, dz, nds `Kl. 0.00`; a `:` or `.` outside the numbers only as the patterns' leading or trailing text has
+it, so `14::30` and `14::` are refused) and a fraction of a second (PostgreSQL's `time` text). `parseDateTimeLocale`
+reads ISO with `T` or a space and an offset (`Z`, `±hh`, `±hhmm`, `±hh:mm` into `off_min`: PostgreSQL's
+`timestamptz` text), else a date alone, else splits after a space or comma, the last split where the date and the
+time both read (the glue's literal text around the time skipped; time first where the glue puts it first).
+`isPartialTimeLocale` and `isPartialDateTimeLocale` are the keystroke checks: endings that make the whole parse (a
+digit, `00`, `:00`, the rest of an AM/PM name); every prefix of a time 16 sample locales write is partial, and of four
+Czech date-times typed key by key.
+
 ## Threat model / Limits
 Not security-sensitive; the contract is calendar-arithmetic correctness. Malformed format strings
 or out-of-range parse input return typed `ParseError` values (`InvalidFormat`/`InvalidDate`/

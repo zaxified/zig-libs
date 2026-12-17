@@ -10,7 +10,9 @@ Babel is used as a black box through its public API only:
 The table holds, for every locale identifier Babel knows, the Gregorian
 `dateFormats` patterns (short, medium, long, full), month names (format and
 stand-alone, wide and abbreviated), weekday names (format wide and
-abbreviated, stand-alone wide), the abbreviated era names, and the week
+abbreviated, stand-alone wide), the abbreviated era names, the
+`timeFormats` patterns (short, medium) with the abbreviated AM/PM names and
+the `dateTimeFormats` glue (short, medium: `{1} {0}`, date first), and the week
 data of the locale's region (CLDR `weekData`: first day, minimal days of
 week 1, weekend). Week data belongs to a region: a locale without one takes
 its likely region (`cs` -> `cs_Latn_CZ` -> CZ, CLDR `likelySubtags`), which
@@ -19,8 +21,14 @@ patterns are shared between locales (most locales inherit them). A case-fold
 map covers every letter of every name, so `parseLocale` can match names
 without a Unicode case table.
 
-The golden has two parts:
+A time pattern's `B` (flexible day period: 中午, 晚上; four zh_Hant locales) is
+written as `a` (AM/PM): datefmt keeps no day-period rules. The golden skips
+those locales' times.
+
+The golden has these parts:
   `F<TAB>locale<TAB>style<TAB>yyyy-mm-dd<TAB>text`  babel.dates.format_date
+  `T<TAB>locale<TAB>style<TAB>hh:mm:ss<TAB>text`  babel.dates.format_time
+  `D<TAB>locale<TAB>style<TAB>yyyy-mm-ddThh:mm:ss<TAB>text`  babel.dates.format_datetime
   `W<TAB>locale<TAB>yyyy-mm-dd<TAB>week<TAB>week year`  format_date "w" / "Y"
   `P<TAB>locale<TAB>style<TAB>text<TAB>yyyy-mm-dd|-` babel.dates.parse_date on
       its own short and medium output and on an ISO date (numbers only: Babel
@@ -37,7 +45,7 @@ import sys
 import babel
 from babel import Locale, localedata
 from babel.core import get_global
-from babel.dates import format_date, parse_date
+from babel.dates import format_date, format_datetime, format_time, parse_date
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TABLE_PATH = os.path.join(HERE, "..", "src", "cldr_dates.zig")
@@ -50,6 +58,9 @@ STYLES = ("short", "medium", "long", "full")
 # (the tables keep no abbreviated stand-alone weekdays).
 FIELDS = {"G", "GG", "GGG", "y", "yy", "yyyy", "M", "MM", "MMM", "MMMM", "L", "LL", "LLL",
           "LLLL", "d", "dd", "E", "EE", "EEE", "EEEE", "cccc"}
+# Time pattern fields (`writeField` too): hour 0-23 and 1-12, minute, second,
+# AM/PM. `B` is rewritten to `a` before the check (see the module doc).
+TIME_FIELDS = {"H", "HH", "h", "hh", "m", "mm", "s", "ss", "a"}
 FIELD_RE = re.compile(r"'(?:[^']|'')*'|''|([A-Za-z])\1*")
 
 
@@ -68,10 +79,34 @@ def zig_str(s):
     return '"' + "".join(out) + '"'
 
 
-def check_pattern(name, p):
+def check_pattern(name, p, fields=FIELDS):
     for m in FIELD_RE.finditer(p):
-        if m.group(1) and m.group(0) not in FIELDS:
+        if m.group(1) and m.group(0) not in fields:
             raise SystemExit(f"{name}: unsupported field {m.group(0)!r} in {p!r}")
+
+
+def time_pattern(p):
+    """`B` (flexible day period) written as `a`, outside quoted text."""
+    return FIELD_RE.sub(lambda m: "a" * len(m.group(0)) if m.group(1) == "B" else m.group(0), p)
+
+
+def time_data(name):
+    """Short and medium time patterns, the glue of date and time (short,
+    medium), and the abbreviated AM and PM names."""
+    loc = Locale.parse(name)
+    times = [time_pattern(loc.time_formats[s].pattern) for s in ("short", "medium")]
+    for p in times:
+        check_pattern(name, p, TIME_FIELDS)
+    glues = [loc.datetime_formats[s] for s in ("short", "medium")]
+    for g in glues:
+        check_pattern(name, g, set())
+        if g.count("{0}") != 1 or g.count("{1}") != 1:
+            raise SystemExit(f"{name}: glue {g!r}")
+    ab = loc.day_periods["format"]["abbreviated"]
+    periods = (ab["am"], ab["pm"])
+    if not periods[0] or not periods[1] or periods[0] == periods[1]:
+        raise SystemExit(f"{name}: AM/PM {periods!r}")
+    return times, glues, periods
 
 
 def locale_data(name):
@@ -158,8 +193,8 @@ def fold_pairs(strings):
 
 def gen_table_text():
     names = sorted(localedata.locale_identifiers(), key=lambda n: n.lower())
-    pat_ix, month_ix, day_ix = {}, {}, {}
-    pat_list, month_list, day_list = [], [], []
+    pat_ix, month_ix, day_ix, time_ix, glue_ix = {}, {}, {}, {}, {}
+    pat_list, month_list, day_list, time_list, glue_list = [], [], [], [], []
     rows = []
     every = []
     regions = week_by_region()
@@ -172,13 +207,17 @@ def gen_table_text():
 
     for n in names:
         pats, months, days, eras = locale_data(n)
+        times, glues, periods = time_data(n)
         rows.append((n, [intern(pat_ix, pat_list, p) for p in pats],
                      [intern(month_ix, month_list, m) for m in months],
-                     [intern(day_ix, day_list, d) for d in days], eras, week_data(n, regions)))
+                     [intern(day_ix, day_list, d) for d in days], eras, week_data(n, regions),
+                     [intern(time_ix, time_list, t) for t in times],
+                     [intern(glue_ix, glue_list, g) for g in glues], periods))
         every.extend(pats)
         every.extend(x for t in months + days for x in t)
         every.extend(eras)
-    assert len(pat_list) < 65536 and len(month_list) < 65536 and len(day_list) < 65536
+        every.extend(periods)
+    assert max(len(pat_list), len(month_list), len(day_list), len(time_list), len(glue_list)) < 65536
 
     o = []
     o.append("// SPDX-License-Identifier: MIT AND Unicode-3.0")
@@ -202,11 +241,28 @@ def gen_table_text():
     o.append("    /// week data of the locale's (likely) region: first day (ISO, 1 = Monday),")
     o.append("    /// minimal days of the year's week 1, weekend start and end (ISO)")
     o.append("    week: [4]u8,")
+    o.append("    /// time patterns short, medium (indices into `time_patterns`)")
+    o.append("    times: [2]u16,")
+    o.append("    /// date-time glue short, medium (indices into `glues`): `{1}` the date, `{0}` the time")
+    o.append("    glues: [2]u16,")
+    o.append("    /// abbreviated AM and PM names")
+    o.append("    am: []const u8,")
+    o.append("    pm: []const u8,")
     o.append("};")
     o.append("")
     o.append("pub const patterns = [_][]const u8{")
     for p in pat_list:
         o.append(f"    {zig_str(p)},")
+    o.append("};")
+    o.append("")
+    o.append("pub const time_patterns = [_][]const u8{")
+    for p in time_list:
+        o.append(f"    {zig_str(p)},")
+    o.append("};")
+    o.append("")
+    o.append("pub const glues = [_][]const u8{")
+    for g in glue_list:
+        o.append(f"    {zig_str(g)},")
     o.append("};")
     o.append("")
     o.append("pub const month_sets = [_][12][]const u8{")
@@ -221,10 +277,11 @@ def gen_table_text():
     o.append("")
     o.append("/// Sorted by name, ASCII case-insensitively.")
     o.append("pub const rows = [_]Row{")
-    for (n, p, m, d, e, w) in rows:
+    for (n, p, m, d, e, w, t, g, ap) in rows:
         o.append(f"    .{{ .name = {zig_str(n)}, .patterns = .{{ {p[0]}, {p[1]}, {p[2]}, {p[3]} }}, "
                  f".months = .{{ {m[0]}, {m[1]}, {m[2]}, {m[3]} }}, .days = .{{ {d[0]}, {d[1]}, {d[2]} }}, "
-                 f".era_ad = {zig_str(e[0])}, .era_bc = {zig_str(e[1])}, .week = .{{ {w[0]}, {w[1]}, {w[2]}, {w[3]} }} }},")
+                 f".era_ad = {zig_str(e[0])}, .era_bc = {zig_str(e[1])}, .week = .{{ {w[0]}, {w[1]}, {w[2]}, {w[3]} }}, "
+                 f".times = .{{ {t[0]}, {t[1]} }}, .glues = .{{ {g[0]}, {g[1]} }}, .am = {zig_str(ap[0])}, .pm = {zig_str(ap[1])} }},")
     o.append("};")
     o.append("")
     o.append("/// Code point → casefold, sorted by the first; covers every letter of every")
@@ -293,7 +350,34 @@ def golden():
             for k in range(-9, 9):
                 d = datetime.date(y, 1, 1) + datetime.timedelta(days=k)
                 out.append(f"W\t{n}\t{d.isoformat()}\t{format_date(d, 'w', locale=n)}\t{format_date(d, 'Y', locale=n)}")
+    # `T<TAB>locale<TAB>style<TAB>hh:mm:ss<TAB>text` and
+    # `D<TAB>locale<TAB>style<TAB>yyyy-mm-ddThh:mm:ss<TAB>text`: one locale per
+    # kind of time data (patterns, AM/PM, glue), SAMPLE always; not the
+    # locales whose pattern has `B` (written as `a`, so not Babel's text).
+    times = [datetime.time(h, m, sec) for h, m, sec in
+             ((0, 0, 0), (0, 5, 9), (9, 5, 7), (11, 59, 59), (12, 0, 0), (12, 30, 1), (13, 45, 30), (23, 59, 59))]
+    seen = set()
+    for n in names:
+        loc = Locale.parse(n)
+        raw = [loc.time_formats[s].pattern for s in ("short", "medium")]
+        if any("B" in time_pattern_fields(p) for p in raw):
+            continue
+        key = tuple(time_data(n)[0]) + tuple(time_data(n)[1]) + time_data(n)[2]
+        if key in seen and n not in SAMPLE:
+            continue
+        seen.add(key)
+        for t in times:
+            for s in ("short", "medium"):
+                out.append(f"T\t{n}\t{s}\t{t.isoformat()}\t{format_time(t, s, locale=n)}")
+        for d, t in ((datetime.date(2026, 12, 17), times[6]), (datetime.date(2024, 2, 29), times[1])):
+            dt = datetime.datetime.combine(d, t)
+            for s in ("short", "medium"):
+                out.append(f"D\t{n}\t{s}\t{dt.isoformat()}\t{format_datetime(dt, s, locale=n)}")
     return "\n".join(out) + "\n"
+
+
+def time_pattern_fields(p):
+    return {m.group(1) for m in FIELD_RE.finditer(p) if m.group(1)}
 
 
 if __name__ == "__main__":

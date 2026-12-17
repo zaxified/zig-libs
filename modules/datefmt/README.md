@@ -185,6 +185,16 @@ const en = datefmt.localeDates("en").?; // en → US: en.firstWeekday() == .sun,
 _ = cs.weekend(); // Saturday and Sunday
 ```
 
+Time of day the same way: CLDR's time patterns, AM/PM names and the date-time glue of every locale.
+
+```zig
+try datefmt.formatTimeLocale(&w, .{ .hour = 13, .minute = 45 }, cs, .short); // 13:45
+try datefmt.formatDateTimeLocale(&w, dt, cs, .medium); // 17. 12. 2026 13:45:30
+const t = try datefmt.parseTimeLocale("2:30 odp.", cs); // 14:30
+const dt2 = try datefmt.parseDateTimeLocale("17. 12. 2026 14:30", cs, .{ .style = .medium });
+_ = datefmt.isPartialTimeLocale("14:3", cs); // true: a time field's keystroke check
+```
+
 ## Verify
 
 ```

@@ -104,6 +104,14 @@ pub const max_partial_locale = locale_dates.max_partial;
 pub const localeCount = locale_dates.localeCount;
 pub const localeNameAt = locale_dates.localeNameAt;
 pub const formatLocale = locale_dates.formatLocale;
+pub const TimeStyle = locale_dates.TimeStyle;
+pub const HourCycle = locale_dates.HourCycle;
+pub const formatTimeLocale = locale_dates.formatTimeLocale;
+pub const formatDateTimeLocale = locale_dates.formatDateTimeLocale;
+pub const parseTimeLocale = locale_dates.parseTimeLocale;
+pub const isPartialTimeLocale = locale_dates.isPartialTimeLocale;
+pub const parseDateTimeLocale = locale_dates.parseDateTimeLocale;
+pub const isPartialDateTimeLocale = locale_dates.isPartialDateTimeLocale;
 pub const formatPattern = locale_dates.formatPattern;
 pub const parseLocale = locale_dates.parseLocale;
 
