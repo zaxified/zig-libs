@@ -448,7 +448,20 @@ fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     // a role sees only what it may read
     try exec(c, "SET ROLE clerk");
     const clerk = try pgcatalog.listTables(c, arena, null);
+    // a schema without USAGE resolves to nothing (to_regclass alone raises 42501 there)
+    const no_usage = pgcatalog.describe(c, arena, .{ .schema = "Odd Schema", .name = "Odd Tab" });
+    // no SELECT on a table of a schema it may use: still described (the catalogs are readable)
+    const no_select = pgcatalog.describe(c, arena, .{ .schema = "sales", .name = "item" });
+    const no_usage_enum = pgcatalog.enumLabels(c, arena, .{ .schema = "Odd Schema", .name = "Odd Kind" });
     try exec(c, "RESET ROLE");
+    if (no_usage_enum) |l| check(l.len == 0, "clerk read {d} labels of an enum in a schema without USAGE", .{l.len}) else |e| check(false, "enum without USAGE: {t}", .{e});
+    expectList("enum labels, empty schema", try pgcatalog.enumLabels(c, arena, .parse(".mood")), &.{});
+    if (no_usage) |_| check(false, "clerk described a table in a schema without USAGE", .{}) else |e| check(e == error.NoSuchTable, "no USAGE: {t}", .{e});
+    if (no_select) |t| expectStr("no SELECT, described", t.name, "item") else |e| check(false, "no SELECT: {t}", .{e});
+    // an empty schema or name is no identifier: refused before the server sees it
+    for ([_]pgcatalog.Name{ .parse(".customer"), .parse("sales."), .{ .name = "" } }) |n| {
+        if (pgcatalog.describe(c, arena, n)) |_| check(false, "empty part resolved", .{}) else |e| check(e == error.NoSuchTable, "empty part: {t}", .{e});
+    }
     check(clerk.len == 1 and eqStr(clerk[0].name, "invoice"), "clerk sees {d} tables", .{clerk.len});
 }
 

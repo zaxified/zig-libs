@@ -140,7 +140,8 @@ pub const Column = struct {
     identity: Identity,
     /// The default takes the next value of a sequence (`serial`).
     serial: bool,
-    /// `GENERATED ALWAYS AS (expr) STORED`: the expression.
+    /// `GENERATED ALWAYS AS (expr)`: the expression, `STORED` or (PostgreSQL
+    /// 18) `VIRTUAL`.
     generated_expr: ?[]const u8,
     comment: ?[]const u8,
     /// The column's collation when it is not the type's default (a
@@ -251,7 +252,7 @@ pub const Table = struct {
 };
 
 pub const Error = pg.conn.CallError || pg.conn.RowsError || Allocator.Error || error{
-    /// `describe`: the name does not resolve, or the role may not see it.
+    /// `describe`: the name does not resolve (see `describe`).
     NoSuchTable,
     /// The server answered a catalog query with no row where one is certain.
     NoRow,
@@ -260,12 +261,15 @@ pub const Error = pg.conn.CallError || pg.conn.RowsError || Allocator.Error || e
 // ── describe ──────────────────────────────────────────────────────────────────
 
 /// The relation `name` names, resolved by the server (`to_regclass`): its
-/// oid, schema, name, kind and comment.
+/// oid, schema, name, kind and comment. A schema the role has no USAGE on
+/// (or that does not exist) resolves to nothing: `to_regclass` itself raises
+/// 42501 for a qualified name in such a schema.
 const rel_sql =
     \\SELECT c.oid::text, n.nspname, c.relname, c.relkind, obj_description(c.oid, 'pg_class')
     \\FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     \\WHERE c.oid = to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2)
-    \\                          ELSE quote_ident($1) || '.' || quote_ident($2) END)
+    \\  WHEN has_schema_privilege((SELECT oid FROM pg_namespace WHERE nspname = $1), 'USAGE')
+    \\  THEN quote_ident($1) || '.' || quote_ident($2) END)
 ;
 
 const columns_sql =
@@ -317,9 +321,20 @@ const constraints_sql =
 ;
 
 /// The table (or view) `name` with its columns and constraints; every
-/// string in `arena`. `error.NoSuchTable` when the name does not resolve
-/// (or the role may not see it).
+/// string in `arena`. `error.NoSuchTable` when the name does not resolve:
+/// no such relation, an empty schema or name, a schema the role has no
+/// USAGE on (an unqualified name skips such schemas in `search_path`).
+/// No privilege on the table itself is needed (PostgreSQL's catalogs are
+/// readable by every role), so a table `listTables` leaves out (no SELECT)
+/// is still described; reading its rows is what fails then.
+///
+/// The four catalog queries run as separate statements: on an idle
+/// connection, DDL committed between them can mix two states of the table.
+/// Run `describe` inside a `REPEATABLE READ` transaction for one snapshot.
 pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
+    // `""` is no identifier (`to_regclass('"".x')` is a syntax error)
+    if (name.name.len == 0) return error.NoSuchTable;
+    if (name.schema) |sch| if (sch.len == 0) return error.NoSuchTable;
     var found: ?Table = null;
     var oid: []const u8 = "";
     {
@@ -535,13 +550,17 @@ pub fn listTables(conn: *Conn, arena: Allocator, schema: ?[]const u8) Error![]co
 const enum_type_sql =
     \\SELECT e.enumlabel FROM pg_enum e
     \\WHERE e.enumtypid = to_regtype(CASE WHEN $1::text IS NULL THEN quote_ident($2)
-    \\                               ELSE quote_ident($1) || '.' || quote_ident($2) END)
+    \\  WHEN has_schema_privilege((SELECT oid FROM pg_namespace WHERE nspname = $1), 'USAGE')
+    \\  THEN quote_ident($1) || '.' || quote_ident($2) END)
     \\ORDER BY e.enumsortorder
 ;
 
 /// The labels of enum type `name`, in its order; empty when the name is not
-/// an enum type.
+/// an enum type, has an empty part, or is in a schema the role has no USAGE
+/// on (as for `describe`).
 pub fn enumLabels(conn: *Conn, arena: Allocator, name: Name) Error![]const []const u8 {
+    if (name.name.len == 0) return &.{};
+    if (name.schema) |sch| if (sch.len == 0) return &.{};
     var rows = try conn.query(enum_type_sql, .{ .values = &.{ name.schema, name.name } });
     defer rows.deinit();
     var out: std.ArrayList([]const u8) = .empty;
@@ -634,15 +653,19 @@ pub fn collationFor(conn: *Conn, arena: Allocator, locale: []const u8) Error!?[]
 
 /// `atttypmod` spelled out for the types whose modifier means something to
 /// a form: character lengths, numeric precision and scale, fractional
-/// seconds, bit lengths. Anything else (and -1, "no modifier") gives none.
+/// seconds, bit lengths; an array type (`_varchar`, `_timestamptz`) as its
+/// element type. Anything else (and -1, "no modifier") gives none. A domain
+/// over a domain is given by its immediate base, so it has none either.
 pub fn typmodOf(type_name: []const u8, typmod: i32) Typmod {
     if (typmod < 0) return .{};
     const eq = std.mem.eql;
-    if (eq(u8, type_name, "varchar") or eq(u8, type_name, "bpchar") or eq(u8, type_name, "_varchar") or eq(u8, type_name, "_bpchar")) {
+    // PostgreSQL names an array type `_` + its element type
+    if (type_name.len > 1 and type_name[0] == '_') return typmodOf(type_name[1..], typmod);
+    if (eq(u8, type_name, "varchar") or eq(u8, type_name, "bpchar")) {
         // VARHDRSZ (4) is added to the declared length
         return if (typmod >= 4) .{ .max_len = @intCast(typmod - 4) } else .{};
     }
-    if (eq(u8, type_name, "numeric") or eq(u8, type_name, "_numeric")) {
+    if (eq(u8, type_name, "numeric")) {
         if (typmod < 4) return .{};
         const v: u32 = @intCast(typmod - 4);
         // the scale is an 11-bit signed field since PostgreSQL 15 (a
@@ -710,6 +733,10 @@ test "type modifiers: lengths, numeric precision and scale, seconds" {
     try testing.expectEqual(@as(?u32, 40), typmodOf("varchar", 44).max_len);
     try testing.expectEqual(@as(?u32, 3), typmodOf("bpchar", 7).max_len);
     try testing.expectEqual(@as(?u32, 40), typmodOf("_varchar", 44).max_len);
+    // every array type as its element type
+    try testing.expectEqual(@as(?u32, 3), typmodOf("_timestamptz", 3).precision);
+    try testing.expectEqual(@as(?u32, 8), typmodOf("_bit", 8).max_len);
+    try testing.expectEqual(Typmod{}, typmodOf("_", 8));
     // numeric(12,2): ((12 << 16) | 2) + 4
     const n = typmodOf("numeric", (12 << 16 | 2) + 4);
     try testing.expectEqual(@as(?u32, 12), n.precision);

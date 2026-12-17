@@ -37,8 +37,12 @@ its own on top of this one; caching of answers — the consumer knows when its s
 
 - **Names are values.** The schema and name go to the server as parameters, quoted by
   `quote_ident` and resolved by `to_regclass` (or `to_regtype`), so they are never SQL text, an
-  unqualified name follows `search_path`, and a name the role may not see resolves to nothing:
-  `error.NoSuchTable`, never a permission error halfway through.
+  unqualified name follows `search_path`, and a name in a schema the role has no USAGE on
+  resolves to nothing: `error.NoSuchTable`, never a permission error halfway through. (A
+  qualified name needs a `has_schema_privilege` guard for that: `to_regclass` and `to_regtype`
+  raise 42501 for a schema without USAGE; found by review 2026-12-17, pinned by the live oracle
+  as role `clerk`.) No privilege on the table is needed: the catalogs are readable by every
+  role, so `describe` answers for a table `listTables` leaves out (no SELECT).
 - **One query per kind, not per column.** `describe` runs four: the relation, its columns, the
   enum labels of its enum columns (and of domains over enums), and its constraints, one row per
   constraint column (`unnest(conkey) WITH ORDINALITY`), grouped on the client in key order.
