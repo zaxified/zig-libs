@@ -198,6 +198,27 @@ test "implicit weights: Tangut < Nushu < Khitan < Han < Han extension < unassign
     }
 }
 
+test "implicit weights of a code point without an entry: AAAA = FBC0 + (cp >> 15), BBBB = (cp & 7FFF) | 8000 (UTS #10 10.1.3)" {
+    // The primary level of the sort key holds each weight W as W >> 8, W & 0xFF and 0x80
+    // (this module's key format, `widen`); the weights are the specification's arithmetic.
+    // Order tests cannot see a shifted base: no other primary meets these at the same position
+    // (mutation 2026-12-16, ids 247 and 248).
+    const gpa = testing.allocator;
+    const c = root.withOptions(.{ .strength = .primary });
+    const Case = struct { []const u8, [6]u8 };
+    const cases = [_]Case{
+        // U+50000, plane 5 (unassigned): FBC0 + 0xA = FBCA; 0x0000 | 0x8000.
+        .{ "\u{50000}", .{ 0xFB, 0xCA, 0x80, 0x80, 0x00, 0x80 } },
+        // U+10FFFD, private use (no entry): FBC0 + 0x21 = FBE1; 0x7FFD | 0x8000 = FFFD.
+        .{ "\u{10FFFD}", .{ 0xFB, 0xE1, 0x80, 0xFF, 0xFD, 0x80 } },
+    };
+    for (cases) |k| {
+        const key = try c.sortKeyAlloc(gpa, k[0]);
+        defer gpa.free(key);
+        try testing.expectEqualSlices(u8, &k[1], key);
+    }
+}
+
 test "long inputs: the window of the normaliser is refilled, not exhausted" {
     var a: [101]u8 = undefined;
     var b: [101]u8 = undefined;
