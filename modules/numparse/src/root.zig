@@ -400,6 +400,45 @@ pub fn parsePrefix(s: []const u8, opts: Options) ?PrefixMatch {
     return null;
 }
 
+/// Longest text `isPartial` judges; longer is not partial.
+pub const max_partial = 512;
+
+/// Whether `s` can still become a number `parse` accepts under `opts` by
+/// text typed at its end: the empty text, `-`, `1 23` (a group not full
+/// yet), `12,` (no fraction digit yet), `1e-`, `(1` and `12,5 ` before a
+/// percent when `opts` allows them. A field taking typed numbers keeps a
+/// keystroke only while its text stays partial (React Aria's
+/// `isValidPartialNumber`). `1x`, `0 1` (a grouped number starting with 0)
+/// and `1 2345` are not. A field whose minimum is not negative refuses a
+/// leading minus itself: `opts` knows no range.
+///
+/// Decided by `parse` itself on `s` plus each short completion (up to
+/// three digits of the numbering system, then `)` or `%)`), so it can never
+/// disagree with the grammar. `s` longer than `max_partial` gives false.
+/// No allocation.
+pub fn isPartial(s: []const u8, opts: Options) bool {
+    if (s.len == 0) return true;
+    if (s.len > max_partial) return false;
+    var one: [4]u8 = undefined;
+    const ol = std.unicode.utf8Encode(@as(u21, opts.zero) + 1, &one) catch return false;
+    var buf: [max_partial + 3 * 4 + 2]u8 = undefined;
+    @memcpy(buf[0..s.len], s);
+    for (0..4) |digits| {
+        var n = s.len;
+        for (0..digits) |_| {
+            @memcpy(buf[n..][0..ol], one[0..ol]);
+            n += ol;
+        }
+        const tails = [_][]const u8{ "", ")", "%", "%)" };
+        for (tails) |t| {
+            if (t.len > 0 and t[0] == '%' and digits > 0) continue;
+            @memcpy(buf[n..][0..t.len], t);
+            if (parse(buf[0 .. n + t.len], opts) != null) return true;
+        }
+    }
+    return false;
+}
+
 /// Whether a digit of the numbering system `zero` starts at `s[i]`.
 fn digitAt(s: []const u8, i: usize, zero: u21) bool {
     if (i >= s.len) return false;
@@ -772,6 +811,76 @@ test "parsePrefix, delta audit: the byte cap never cuts a long number, and the w
         var o = locale("en").?;
         o.parentheses = true;
         try testing.expectEqual(@as(usize, 1), parsePrefix(big, o).?.len);
+    }
+}
+
+test "isPartial: what can still become a number by typing at the end" {
+    const cs: Options = .{ .group_sep = "\u{00A0}", .decimal_sep = ",", .lenient_spaces = true };
+    for ([_][]const u8{ "", "-", "\u{2212}", "+", "1", "12", "1 2", "1 23", "1 234", "1 234,", "1 234,5", ",", ",5", "1\u{00A0}23", "12 345 6" }) |s| {
+        if (!isPartial(s, cs)) {
+            std.debug.print("expected partial: \"{s}\"\n", .{s});
+            return error.TestExpectedPartial;
+        }
+    }
+    // a letter, a grouped number starting with 0, a first group of four, two
+    // decimal separators, two signs, a point under a comma locale, a group
+    // separator after the fraction
+    for ([_][]const u8{ "1x", "1acd", "x", "0 1", "1234 5", "1,2,", "--", "-+", "1.", "1,5 2", "1 2345", "1 23 4", " 1" }) |s| {
+        if (isPartial(s, cs)) {
+            std.debug.print("expected not partial: \"{s}\"\n", .{s});
+            return error.TestExpectedNotPartial;
+        }
+    }
+    // the optional parts only when allowed
+    try std.testing.expect(!isPartial("(", cs));
+    try std.testing.expect(!isPartial("1e", cs));
+    try std.testing.expect(!isPartial("12,5 ", cs));
+    var acc = cs;
+    acc.parentheses = true;
+    acc.percent = true;
+    acc.trailing_minus = true;
+    for ([_][]const u8{ "(", "(1", "(1 23", "(1 234,5", "12,5 ", "12,5 %", "(12 %", "5-" }) |s| try std.testing.expect(isPartial(s, acc));
+    var e: Options = .{};
+    e.exponent = true;
+    for ([_][]const u8{ "1e", "1e-", "1.5E+", "1.5e3" }) |s| try std.testing.expect(isPartial(s, e));
+    try std.testing.expect(!isPartial("1,234e", e)); // an exponent only after an ungrouped number
+    // western and Indian groups not full yet
+    try std.testing.expect(isPartial("1,2", .{}));
+    try std.testing.expect(isPartial("1,00,0", .{ .grouping = .indian }));
+    try std.testing.expect(!isPartial("1,000,0000", .{}));
+    // native digits complete with the system's own digits
+    const ar = localeNative("ar_EG").?;
+    try std.testing.expect(isPartial("\u{0661}\u{066C}\u{0662}", ar));
+    try std.testing.expect(!isPartial("1x", ar));
+    // React Spectrum NumberParser cases (dossier N22): fr-FR "1.000" is no number
+    try std.testing.expect(!isPartial("1.000", locale("fr_FR").?));
+    // too long
+    var long: [max_partial + 1]u8 = @splat('1');
+    try std.testing.expect(!isPartial(&long, .{}));
+    try std.testing.expect(isPartial(long[0..20], .{}));
+}
+
+test "isPartial: every prefix of an accepted number is partial" {
+    const cases = [_]struct { s: []const u8, o: Options }{
+        .{ .s = "-1\u{00A0}234\u{00A0}567,891", .o = locale("cs").? },
+        .{ .s = "1,234,567.25", .o = .{} },
+        .{ .s = "(12,34,567.5)", .o = .{ .grouping = .indian, .parentheses = true } },
+        .{ .s = "12,5 %", .o = .{ .group_sep = ".", .decimal_sep = ",", .percent = true } },
+        .{ .s = "-1.5e-12", .o = .{ .exponent = true } },
+        .{ .s = "1\u{202F}234,5", .o = locale("fr").? },
+        .{ .s = "\u{0661}\u{066C}\u{0662}\u{0663}\u{0664}\u{066B}\u{0665}", .o = localeNative("ar_EG").? },
+    };
+    for (cases) |c| {
+        try std.testing.expect(parse(c.s, c.o) != null);
+        var i: usize = 0;
+        while (i <= c.s.len) : (i += 1) {
+            // whole characters only: typing adds a code point at a time
+            if (i < c.s.len and c.s[i] & 0xC0 == 0x80) continue;
+            if (!isPartial(c.s[0..i], c.o)) {
+                std.debug.print("prefix \"{s}\" of \"{s}\" not partial\n", .{ c.s[0..i], c.s });
+                return error.TestExpectedPartial;
+            }
+        }
     }
 }
 
