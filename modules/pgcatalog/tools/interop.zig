@@ -16,6 +16,10 @@
 //! single-column one with ON DELETE RESTRICT, a check over one column, one
 //! over none, one NOT VALID; a view, a partitioned table and its partition, a
 //! table with a mixed-case name, a role that may read only one table.
+//! Added after mutating the eight query texts against it: an enum extended `BEFORE`
+//! a label, a domain over an enum, a materialized and a foreign table, schemas
+//! and collations that need quoting or only look like system ones, an exclusion
+//! constraint, composite unique keys, a LATIN1 and a libc database.
 //! `describe`, `listTables`, `enumLabels`, `textRules` and `collationFor`
 //! must give what that schema means: every expected value below is written
 //! from the DDL, not captured from a run. A name that would be SQL if spliced
@@ -87,10 +91,48 @@ const setup_sql = [_][]const u8{
     "CREATE TABLE log (at date, msg text) PARTITION BY RANGE (at)",
     "CREATE TABLE log_2026 PARTITION OF log FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
     "CREATE TABLE \"Mixed Case\" (\"Odd Col\" int)",
+    // enum labels follow `enumsortorder`, not creation order: `angry` is created last
+    "ALTER TYPE mood ADD VALUE 'angry' BEFORE 'sad'",
+    "CREATE TYPE shirt AS ENUM ('s', 'm', 'l')",
+    "CREATE DOMAIN feeling AS mood",
+    "CREATE TABLE wardrobe (id int, fit shirt, feel feeling, other shirt)",
+    // a foreign key that may be deferred but starts immediate, and an exclusion constraint (not reported)
+    \\CREATE TABLE booking (
+    \\  id int PRIMARY KEY, room int, cust int,
+    \\  CONSTRAINT booking_ab UNIQUE (room, cust), CONSTRAINT booking_ba UNIQUE (cust, room),
+    \\  CONSTRAINT booking_customer_fk FOREIGN KEY (cust) REFERENCES customer (id) DEFERRABLE INITIALLY IMMEDIATE,
+    \\  CONSTRAINT booking_no_overlap EXCLUDE (room WITH =)
+    \\)
+    ,
+    "CREATE MATERIALIZED VIEW mv AS SELECT id FROM customer",
+    "CREATE FOREIGN DATA WRAPPER nowhere",
+    "CREATE SERVER nowhere_srv FOREIGN DATA WRAPPER nowhere",
+    "CREATE FOREIGN TABLE ft (a int) SERVER nowhere_srv",
+    "CREATE TYPE pair AS (a int, b int)",
+    // schema names that begin with `pg` but are not system schemas; names that need quoting
+    "CREATE SCHEMA pgx",
+    "CREATE TABLE pgx.t (a int)",
+    "CREATE SCHEMA \"Odd Schema\"",
+    "CREATE COLLATION \"Odd Schema\".\"oq_PP.utf8\" (provider = libc, locale = 'en_US.utf8')",
+    "CREATE TABLE \"Odd Schema\".\"Odd Tab\" (x text COLLATE \"Odd Schema\".\"oq_PP.utf8\")",
+    "CREATE TYPE \"Odd Schema\".\"Odd Kind\" AS ENUM ('a', 'b')",
+    "CREATE TYPE \"Odd Mood\" AS ENUM ('x', 'y')",
+    // collations a user made: an ICU one found by its locale, libc ones found by a hyphenated locale
+    "CREATE COLLATION zz_natural (provider = icu, locale = 'sk-u-co-search')",
+    "CREATE COLLATION \"sk_u_co_search.utf8\" (provider = libc, locale = 'en_US.utf8')",
+    "CREATE COLLATION \"xx_YY.utf8\" (provider = libc, locale = 'en_US.utf8')",
+    "CREATE COLLATION \"zz_ZZ.utf-8\" (provider = libc, locale = 'en_US.utf8')",
+    "CREATE COLLATION \"qx-x-icu\" (provider = icu, locale = 'cs-CZ')", // named for `qx`, its locale is another
+    "CREATE COLLATION aa_qx (provider = icu, locale = 'qx')", // its locale is `qx`, its name sorts first
+    "CREATE COLLATION \"En_US.utf8\" (provider = libc, locale = 'en_US.utf8')", // sorts before the system's `en_US.utf8`
+    "CREATE COLLATION \"xx_yy.utf-8\" (provider = libc, locale = 'en_US.utf8')", // matches `xx-yy` as `xx_YY.utf8` does
+    "CREATE COLLATION \"cs_CZ.utf8\" (provider = libc, locale = 'en_US.utf8')",
     "CREATE ROLE clerk",
     "GRANT USAGE ON SCHEMA sales TO clerk",
     "GRANT SELECT ON sales.invoice TO clerk",
     "CREATE DATABASE icu TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C.UTF-8' LOCALE_PROVIDER icu ICU_LOCALE 'cs-CZ'",
+    "CREATE DATABASE latin TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'",
+    "CREATE DATABASE lc TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8'",
 };
 
 var failures: usize = 0;
@@ -166,6 +208,7 @@ pub fn main(init: std.process.Init) !u8 {
 fn customerStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     const t = try pgcatalog.describe(c, arena, .parse("customer"));
     expectStr("customer schema", t.schema, "public");
+    expectStr("customer name", t.name, "customer");
     check(t.kind == .table, "customer kind {t}", .{t.kind});
     expectStr("customer comment", t.comment, "Zákazníci");
 
@@ -199,7 +242,7 @@ fn customerStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
 
     const mood = t.column("mood") orelse return error.NoColumn;
     check(mood.type_kind == .@"enum" and !mood.not_null, "mood kind {t}", .{mood.type_kind});
-    expectList("mood labels", mood.enum_labels, &.{ "sad", "ok", "happy" });
+    expectList("mood labels", mood.enum_labels, &.{ "angry", "sad", "ok", "happy" });
     expectStr("mood default", mood.default_expr, "'ok'::mood");
     expectStr("mood collation", mood.collation, null);
 
@@ -214,6 +257,10 @@ fn customerStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
 
     const note = t.column("note") orelse return error.NoColumn;
     check(note.typmod.max_len == null and note.default_expr == null, "note plain", .{});
+    // `text` has the default collation, the column's own is the type's: nothing to report
+    expectStr("note collation", note.collation, null);
+    expectStr("id domain base", id.domain_base, null);
+    check(id.enum_labels.len == 0 and note.enum_labels.len == 0, "labels of a column that is no enum: {d} {d}", .{ id.enum_labels.len, note.enum_labels.len });
 
     // primary key, then the unique key on code, by kind
     check(t.constraints.len == 2, "customer constraints {d}", .{t.constraints.len});
@@ -233,6 +280,7 @@ fn invoiceStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
 
     const t = try pgcatalog.describe(c, arena, .parse("sales.invoice"));
     expectStr("invoice schema", t.schema, "sales");
+    expectStr("invoice name", t.name, "invoice");
     expectStr("invoice comment", t.comment, null);
 
     const id = t.column("id") orelse return error.NoColumn;
@@ -318,6 +366,35 @@ fn namesStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     }
     _ = try pgcatalog.describe(c, arena, .parse("customer"));
 
+    // a schema and a table that need quoting
+    const odd = try pgcatalog.describe(c, arena, .{ .schema = "Odd Schema", .name = "Odd Tab" });
+    check(odd.columns.len == 1 and eqStr(odd.schema, "Odd Schema"), "Odd Tab columns {d}", .{odd.columns.len});
+    expectStr("Odd Tab name", odd.name, "Odd Tab");
+    if (odd.columns.len == 1) expectStr("Odd Tab collation", odd.columns[0].collation, "\"Odd Schema\".\"oq_PP.utf8\"");
+
+    // enum columns: each column's labels in the enum's order, also through a domain over the enum
+    const wardrobe = try pgcatalog.describe(c, arena, .parse("wardrobe"));
+    const fit = wardrobe.column("fit") orelse return error.NoColumn;
+    const feel = wardrobe.column("feel") orelse return error.NoColumn;
+    const other = wardrobe.column("other") orelse return error.NoColumn;
+    expectList("fit labels", fit.enum_labels, &.{ "s", "m", "l" });
+    expectList("feel labels (domain over mood)", feel.enum_labels, &.{ "angry", "sad", "ok", "happy" });
+    expectList("other labels", other.enum_labels, &.{ "s", "m", "l" });
+    check(feel.type_kind == .domain and fit.type_kind == .@"enum", "wardrobe kinds {t} {t}", .{ feel.type_kind, fit.type_kind });
+    expectStr("feel base type", feel.base_type_name, "mood");
+    expectStr("feel domain base", feel.domain_base, "mood");
+    expectStr("fit domain base", fit.domain_base, null);
+
+    // a foreign key that is deferrable but immediate; the exclusion constraint is not reported
+    const booking = try pgcatalog.describe(c, arena, .parse("booking"));
+    // two composite unique keys: each one's columns stay together, in its own order
+    check(booking.constraints.len == 4, "booking constraints {d}", .{booking.constraints.len});
+    expectList("booking_ab columns", (booking.constraint("booking_ab") orelse return error.NoKey).columns, &.{ "room", "cust" });
+    expectList("booking_ba columns", (booking.constraint("booking_ba") orelse return error.NoKey).columns, &.{ "cust", "room" });
+    check(booking.constraint("booking_no_overlap") == null, "exclusion constraint left out", .{});
+    const bfk = booking.constraint("booking_customer_fk") orelse return error.NoKey;
+    check(bfk.deferrable and !bfk.initially_deferred and bfk.validated, "booking fk deferrable {} deferred {}", .{ bfk.deferrable, bfk.initially_deferred });
+
     const view = try pgcatalog.describe(c, arena, .parse("sales.open_invoice"));
     check(view.kind == .view and view.constraints.len == 0 and view.columns.len == 2, "view kind {t}", .{view.kind});
     expectStr("view comment", view.comment, "Neuhrazené");
@@ -325,18 +402,28 @@ fn namesStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     const log = try pgcatalog.describe(c, arena, .parse("log"));
     check(log.kind == .partitioned_table, "log kind {t}", .{log.kind});
 
-    expectList("enum labels", try pgcatalog.enumLabels(c, arena, .parse("mood")), &.{ "sad", "ok", "happy" });
+    expectList("enum labels", try pgcatalog.enumLabels(c, arena, .parse("mood")), &.{ "angry", "sad", "ok", "happy" });
     expectList("enum labels of a non-enum", try pgcatalog.enumLabels(c, arena, .parse("price")), &.{});
+    expectList("enum labels, quoted type", try pgcatalog.enumLabels(c, arena, .{ .name = "Odd Mood" }), &.{ "x", "y" });
+    expectList("enum labels, quoted schema and type", try pgcatalog.enumLabels(c, arena, .{ .schema = "Odd Schema", .name = "Odd Kind" }), &.{ "a", "b" });
     expectList("enum labels of nothing", try pgcatalog.enumLabels(c, arena, .parse("no_such_type")), &.{});
 }
 
 fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     const all = try pgcatalog.listTables(c, arena, null);
     // by schema, then name; the partition stands under its parent
+    // (`relname` is a `name`: C order, capitals first). Not here: sequences, indexes,
+    // the composite type `pair`, the partition, `pg_catalog`, `information_schema`, `pg_toast`.
     const want = [_][2][]const u8{
+        .{ "Odd Schema", "Odd Tab" },
+        .{ "pgx", "t" },
         .{ "public", "Mixed Case" },
+        .{ "public", "booking" },
         .{ "public", "customer" },
+        .{ "public", "ft" },
         .{ "public", "log" },
+        .{ "public", "mv" },
+        .{ "public", "wardrobe" },
         .{ "sales", "invoice" },
         .{ "sales", "item" },
         .{ "sales", "open_invoice" },
@@ -345,6 +432,12 @@ fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     if (all.len == want.len) for (all, want) |got, w| {
         check(eqStr(got.schema, w[0]) and eqStr(got.name, w[1]), "listTables {s}.{s}, want {s}.{s}", .{ got.schema, got.name, w[0], w[1] });
     };
+    if (all.len == want.len) {
+        check(all[5].kind == .foreign_table, "ft kind {t}", .{all[5].kind});
+        check(all[7].kind == .materialized_view, "mv kind {t}", .{all[7].kind});
+        check(all[6].kind == .partitioned_table, "log kind {t}", .{all[6].kind});
+        check(all[4].kind == .table, "customer kind {t}", .{all[4].kind});
+    }
     const sales = try pgcatalog.listTables(c, arena, "sales");
     check(sales.len == 3, "listTables(sales) {d}", .{sales.len});
     if (sales.len == 3) {
@@ -370,6 +463,36 @@ fn textStep(gpa: std.mem.Allocator, io: std.Io, port: u16, c: *pg.conn.Conn, are
     expectStr("collation for cs-CZ", try pgcatalog.collationFor(c, arena, "cs-CZ"), "pg_catalog.\"cs-CZ-x-icu\"");
     expectStr("collation for en-US", try pgcatalog.collationFor(c, arena, "en-US"), "pg_catalog.\"en-US-x-icu\"");
     expectStr("collation for nothing", try pgcatalog.collationFor(c, arena, "xx-QQ-nonsense"), null);
+
+    // a user's ICU collation found by its locale, not by a name that ends in `-x-icu`
+    expectStr("collation by locale", try pgcatalog.collationFor(c, arena, "sk-u-co-search"), "public.zz_natural");
+    // libc ones by the hyphen turned into an underscore and `.utf8` or `.utf-8`, any case
+    expectStr("collation xx-yy", try pgcatalog.collationFor(c, arena, "xx-yy"), "public.\"xx_YY.utf8\"");
+    expectStr("collation zz-zz", try pgcatalog.collationFor(c, arena, "zz-ZZ"), "public.\"zz_ZZ.utf-8\"");
+    // the system's libc collation, with no ICU twin of this spelling
+    expectStr("collation en_US", try pgcatalog.collationFor(c, arena, "en_US"), "pg_catalog.\"en_US.utf8\"");
+    // an ICU collation outranks a libc one that matches too (`cs_CZ.utf8` exists as a libc collation)
+    expectStr("collation cs-CZ beside a libc one", try pgcatalog.collationFor(c, arena, "cs-CZ"), "pg_catalog.\"cs-CZ-x-icu\"");
+
+    expectStr("collation by name", try pgcatalog.collationFor(c, arena, "qx"), "public.\"qx-x-icu\"");
+    expectStr("collation in a quoted schema", try pgcatalog.collationFor(c, arena, "oq-pp"), "\"Odd Schema\".\"oq_PP.utf8\"");
+    expectStr("collation xx-yy, two libc ones, the name order decides", try pgcatalog.collationFor(c, arena, "xx-yy"), "public.\"xx_YY.utf8\"");
+    expectStr("collation en_US, the system's before a user's", try pgcatalog.collationFor(c, arena, "en_US"), "pg_catalog.\"en_US.utf8\"");
+    // the builtin provider's `C.UTF-8` is neither an ICU nor a libc collation
+    expectStr("collation for C.UTF-8", try pgcatalog.collationFor(c, arena, "C.UTF-8"), null);
+    // a database in another encoding: the UTF8 libc collations do not serve it, the ICU ones do
+    const latin = try connect(gpa, io, port, "latin");
+    defer latin.close();
+    expectStr("collation en_US in LATIN1", try pgcatalog.collationFor(latin, arena, "en_US"), null);
+    expectStr("collation en-US in LATIN1", try pgcatalog.collationFor(latin, arena, "en-US"), "pg_catalog.\"en-US-x-icu\"");
+
+    // libc: the collation and the character class of a database may differ
+    const lc = try connect(gpa, io, port, "lc");
+    defer lc.close();
+    const lcr = try pgcatalog.textRules(lc, arena);
+    check(lcr.provider == .libc and lcr.locale == null, "lc provider {t}", .{lcr.provider});
+    expectStr("lc collate", lcr.collate, "C");
+    expectStr("lc ctype", lcr.ctype, "en_US.utf8");
 
     const ic = try connect(gpa, io, port, "icu");
     defer ic.close();
