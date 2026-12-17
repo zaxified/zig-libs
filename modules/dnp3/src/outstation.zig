@@ -297,7 +297,15 @@ pub const Event = struct {
     flags: Flags,
     value: records.Value,
     time_ms: u48,
+    /// Which response carries this event while it waits for the master's
+    /// confirm. Bookkeeping of `EventBuffer`; a new event is `.none`.
+    in_flight: Channel = .none,
 };
+
+/// The response an in-flight event rides in. A solicited and an unsolicited
+/// response are confirmed separately (the confirm's UNS bit says which), so
+/// each confirm retires only its own events.
+pub const Channel = enum(u2) { none, solicited, unsolicited };
 
 /// A bounded, caller-owned event ring shared by all three classes. Events are
 /// reported oldest-first and retired only on CONFIRM. When it is full the
@@ -308,8 +316,10 @@ pub const EventBuffer = struct {
     storage: []Event,
     head: usize = 0,
     len: usize = 0,
-    /// How many of the oldest events are currently in flight, awaiting the
-    /// master's application confirm.
+    /// How many buffered events are in flight, awaiting the master's
+    /// application confirm. Each such event says which response carries it
+    /// (`Event.in_flight`); they need not be the oldest ones, since a class
+    /// poll or an unsolicited response takes only the classes it reports.
     in_flight: usize = 0,
     overflowed: bool = false,
 
@@ -329,13 +339,23 @@ pub const EventBuffer = struct {
         if (self.len == self.storage.len) {
             // Drop the oldest. If it was in flight the master will never get
             // it; the overflow bit is exactly how it finds out.
+            if (self.storage[self.head].in_flight != .none) self.in_flight -= 1;
             self.head = (self.head + 1) % self.storage.len;
             self.len -= 1;
-            if (self.in_flight > 0) self.in_flight -= 1;
             self.overflowed = true;
         }
-        self.storage[(self.head + self.len) % self.storage.len] = event;
+        var fresh = event;
+        fresh.in_flight = .none;
+        self.storage[(self.head + self.len) % self.storage.len] = fresh;
         self.len += 1;
+    }
+
+    /// Marks buffered event `i` as carried by a response on `channel`.
+    pub fn markInFlight(self: *EventBuffer, i: usize, channel: Channel) void {
+        std.debug.assert(channel != .none);
+        const ev = self.at(i);
+        if (ev.in_flight == .none) self.in_flight += 1;
+        ev.in_flight = channel;
     }
 
     pub fn countOf(self: *const EventBuffer, class: EventClass) usize {
@@ -350,21 +370,55 @@ pub const EventBuffer = struct {
         return self.len == 0;
     }
 
-    /// Retires the `in_flight` prefix — called when the master confirms.
+    /// Retires every in-flight event, whatever response carries it.
     pub fn confirm(self: *EventBuffer) void {
-        var remaining = self.in_flight;
-        while (remaining > 0 and self.len > 0) : (remaining -= 1) {
-            self.head = (self.head + 1) % self.storage.len;
-            self.len -= 1;
+        self.retire(null);
+    }
+
+    /// Retires the events in flight on `channel` — called when the master
+    /// confirms that response. The others keep their order.
+    pub fn confirmOf(self: *EventBuffer, channel: Channel) void {
+        std.debug.assert(channel != .none);
+        self.retire(channel);
+    }
+
+    fn retire(self: *EventBuffer, channel: ?Channel) void {
+        var kept: usize = 0;
+        for (0..self.len) |i| {
+            const ev = self.at(i).*;
+            const goes = if (channel) |c| ev.in_flight == c else ev.in_flight != .none;
+            if (goes) {
+                self.in_flight -= 1;
+                continue;
+            }
+            self.at(kept).* = ev;
+            kept += 1;
         }
-        self.in_flight = 0;
+        self.len = kept;
         if (self.len == 0) self.overflowed = false;
     }
 
-    /// Un-marks the in-flight prefix — called when a confirm times out, so
+    /// Un-marks every in-flight event — called when a confirm times out, so
     /// the same events are offered again on the next poll.
     pub fn releaseInFlight(self: *EventBuffer) void {
-        self.in_flight = 0;
+        self.release(null);
+    }
+
+    /// Un-marks the events in flight on `channel` (a response that will never
+    /// be confirmed, e.g. one a new request abandoned).
+    pub fn releaseOf(self: *EventBuffer, channel: Channel) void {
+        std.debug.assert(channel != .none);
+        self.release(channel);
+    }
+
+    fn release(self: *EventBuffer, channel: ?Channel) void {
+        for (0..self.len) |i| {
+            const ev = self.at(i);
+            if (ev.in_flight == .none) continue;
+            if (channel) |c| if (ev.in_flight != c) continue;
+            ev.in_flight = .none;
+            self.in_flight -= 1;
+        }
     }
 
     pub fn clear(self: *EventBuffer) void {
@@ -892,9 +946,17 @@ pub const Outstation = struct {
 
     /// Any new request abandons an unfinished multi-fragment response.
     fn beginRequest(self: *Outstation, seq: u4) void {
+        self.abandonSolicited();
+        self.last_request_seq = seq;
+    }
+
+    /// Drops an unfinished or unconfirmed solicited response: its events go
+    /// back on the queue (the master will never confirm it). An unsolicited
+    /// response in flight is not touched; it has its own confirm.
+    fn abandonSolicited(self: *Outstation) void {
         self.cursor = null;
         self.awaiting_confirm = false;
-        self.last_request_seq = seq;
+        self.events.releaseOf(.solicited);
     }
 
     fn dispatch(
@@ -959,18 +1021,14 @@ pub const Outstation = struct {
         if (self.events.len == self.events.in_flight) return null;
 
         // Is anything pending in an enabled class?
-        var any = false;
-        for (self.events.in_flight..self.events.len) |i| {
-            const cls = self.events.at(i).class;
-            if (self.unsolicited_enabled[@as(usize, @backingInt(cls)) - 1]) any = true;
-        }
-        if (!any) return null;
+        // Is anything not yet in flight pending in an enabled class? (Events a
+        // solicited response carries are not offered again here.)
+        if (self.unsentCount(null, self.unsolicited_enabled) == 0) return null;
 
         const seq = self.unsolicited_seq;
         var pos = (try self.writeHeader(seq, .unsolicited_response, self.iin(), true, out)).len;
-        const emitted = self.emitEvents(out, &pos, null, 0, self.unsolicited_enabled, null);
+        const emitted = self.emitEvents(out, &pos, null, 0, self.unsolicited_enabled, null, .unsolicited);
         if (emitted == 0) return null;
-        self.events.in_flight += emitted;
         self.unsolicited_seq +%= 1;
         self.unsolicited_pending = true;
         self.awaiting_confirm = true;
@@ -988,7 +1046,7 @@ pub const Outstation = struct {
 
     fn onConfirm(self: *Outstation, uns: bool) void {
         if (uns) self.unsolicited_pending = false;
-        self.events.confirm();
+        self.events.confirmOf(if (uns) .unsolicited else .solicited);
         self.awaiting_confirm = false;
     }
 
@@ -1184,19 +1242,19 @@ pub const Outstation = struct {
                 .security_stats => |d| self.emitSecurityStats(d.start, d.stop, out[0..limit], &pos, &cursor.item_pos),
                 .deadbands => |d| self.emitDeadbands(d.variation, d.start, d.stop, out[0..limit], &pos, &cursor.item_pos),
                 .events => |e| blk: {
-                    const before = cursor.events_sent;
+                    const max: ?usize = if (e.limit == 0) null else e.limit;
                     const emitted = self.emitEvents(
                         out[0..limit],
                         &pos,
                         e.kind,
-                        before,
+                        cursor.events_sent,
                         .{ true, true, true },
-                        if (e.limit == 0) null else e.limit,
+                        max,
+                        .solicited,
                     );
-                    cursor.events_sent = before + emitted;
-                    const total = self.pendingEventCount(e.kind);
-                    const want = if (e.limit == 0) total else @min(e.limit, total);
-                    break :blk cursor.events_sent >= want;
+                    cursor.events_sent += emitted;
+                    if (max) |m| if (cursor.events_sent >= m) break :blk true;
+                    break :blk self.unsentCount(e.kind, .{ true, true, true }) == 0;
                 },
             };
             if (!done) {
@@ -1226,7 +1284,6 @@ pub const Outstation = struct {
         }, out) catch return error.BufferTooSmall;
         self.first_fragment_sent = !complete;
 
-        if (carries_events) self.events.in_flight = cursor.events_sent;
         if (complete) {
             self.cursor = null;
             self.first_fragment_sent = false;
@@ -1245,10 +1302,14 @@ pub const Outstation = struct {
         return .{ .fragment = out[0..pos], .confirm_requested = con, .more = !complete };
     }
 
-    fn pendingEventCount(self: *const Outstation, kind: ?PointKind) usize {
+    /// Buffered events of `kind` (any when null) in `classes` that no
+    /// response carries yet.
+    fn unsentCount(self: *const Outstation, kind: ?PointKind, classes: [3]bool) usize {
         var n: usize = 0;
         for (0..self.events.len) |i| {
             const ev = self.events.at(i);
+            if (ev.in_flight != .none) continue;
+            if (!classes[@as(usize, @backingInt(ev.class)) - 1]) continue;
             if (kind == null or ev.kind == kind.?) n += 1;
         }
         return n;
@@ -1281,15 +1342,9 @@ pub const Outstation = struct {
 
         var enabled = [3]bool{ false, false, false };
         enabled[class - 1] = true;
-        const before = cursor.events_sent;
-        const emitted = self.emitEvents(out, pos, null, before, enabled, null);
-        cursor.events_sent = before + emitted;
-        // Everything in this class that was pending has now been offered.
-        var pending: usize = 0;
-        for (0..self.events.len) |i| {
-            if (@backingInt(self.events.at(i).class) == class) pending += 1;
-        }
-        return cursor.events_sent >= pending;
+        cursor.events_sent += self.emitEvents(out, pos, null, 0, enabled, null, .solicited);
+        // Done once every event of this class is offered (in flight).
+        return self.unsentCount(null, enabled) == 0;
     }
 
     /// Stride reserved per point kind inside a class-0 cursor. It has to
@@ -1544,11 +1599,12 @@ pub const Outstation = struct {
         out: []u8,
         pos: *usize,
         kind_filter: ?PointKind,
-        skip: usize,
+        /// Events this response series already carries (counted against `limit`).
+        already: usize,
         classes: [3]bool,
         limit: ?usize,
+        channel: Channel,
     ) usize {
-        var seen: usize = 0;
         var written: usize = 0;
         var i: usize = 0;
         // The common time of occurrence (g51) the relative-time events being
@@ -1557,14 +1613,15 @@ pub const Outstation = struct {
         var cto: ?u48 = null;
         while (i < self.events.len) : (i += 1) {
             const ev = self.events.at(i);
+            // Already carried by a response (an earlier fragment of this one,
+            // or the other channel's), awaiting its confirm.
+            if (ev.in_flight != .none) continue;
             if (!classes[@as(usize, @backingInt(ev.class)) - 1]) continue;
             if (kind_filter) |k| {
                 if (ev.kind != k) continue;
             }
-            seen += 1;
-            if (seen <= skip) continue;
             if (limit) |max| {
-                if (skip + written >= max) break;
+                if (already + written >= max) break;
             }
 
             const group = ev.kind.eventGroup();
@@ -1613,6 +1670,7 @@ pub const Outstation = struct {
             const rel_ms: u16 = if (relative) @intCast(ev.time_ms - cto.?) else 0;
             const bytes = records.encode(layout, ev.flags, ev.value, ev.time_ms, rel_ms, out[pos.*..]) catch break;
             pos.* += bytes.len;
+            self.events.markInFlight(i, channel);
             written += 1;
         }
         return written;
@@ -2333,8 +2391,7 @@ pub const Session = struct {
             // response the application layer built is dropped here, and any
             // multi-fragment series it started is abandoned so a later
             // `nextFrames` cannot leak the reply the broadcast must not get.
-            self.outstation.cursor = null;
-            self.outstation.awaiting_confirm = false;
+            self.outstation.abandonSolicited();
             return null;
         }
         const reply = maybe_reply orelse {
@@ -3044,7 +3101,7 @@ test "events: a direct read of an event group works, with and without a count li
     try testing.expectEqual(@as(usize, 3), try objectHeaders(reply2.fragment, &headers));
 }
 
-test "event buffer: overflow drops the oldest and latches, confirm retires the prefix" {
+test "event buffer: overflow drops the oldest and latches, confirm retires the in-flight events" {
     var storage: [3]Event = undefined;
     var buffer = EventBuffer.init(&storage);
     const template = Event{
@@ -3072,20 +3129,171 @@ test "event buffer: overflow drops the oldest and latches, confirm retires the p
     try testing.expectEqual(@as(u16, 1), buffer.at(0).index); // index 0 was dropped
     try testing.expectEqual(@as(u16, 99), buffer.at(2).index);
 
-    buffer.in_flight = 2;
+    buffer.markInFlight(0, .solicited);
+    buffer.markInFlight(1, .solicited);
+    try testing.expectEqual(@as(usize, 2), buffer.in_flight);
     buffer.confirm();
     try testing.expectEqual(@as(usize, 1), buffer.len);
+    try testing.expectEqual(@as(usize, 0), buffer.in_flight);
     try testing.expectEqual(@as(u16, 99), buffer.at(0).index);
     try testing.expect(buffer.overflowed); // still latched: not empty yet
-    buffer.in_flight = 1;
-    buffer.confirm();
+    buffer.markInFlight(0, .unsolicited);
+    buffer.confirmOf(.solicited); // not the channel that carries it
+    try testing.expectEqual(@as(usize, 1), buffer.len);
+    buffer.confirmOf(.unsolicited);
     try testing.expect(!buffer.overflowed);
+    try testing.expectEqual(@as(usize, 0), buffer.len);
+
+    // Overflow drops the oldest even while it is in flight; the count follows.
+    for (0..3) |i| {
+        var e = template;
+        e.index = @intCast(i);
+        buffer.push(e);
+    }
+    buffer.markInFlight(0, .solicited);
+    buffer.push(template);
+    try testing.expectEqual(@as(usize, 0), buffer.in_flight);
+    // A middle event retires alone; the others keep their order.
+    buffer.markInFlight(1, .solicited);
+    buffer.confirmOf(.solicited);
+    try testing.expectEqual(@as(usize, 2), buffer.len);
+    try testing.expectEqual(@as(u16, 1), buffer.at(0).index);
+    try testing.expectEqual(@as(u16, 0), buffer.at(1).index);
 
     // A zero-capacity buffer never crashes; it just overflows.
     var none = EventBuffer.init(&.{});
     none.push(template);
     try testing.expect(none.overflowed);
     try testing.expect(none.isEmpty());
+}
+
+fn confirmFrame(buf: []u8, seq: u4, uns: bool) ![]u8 {
+    return try application.encodeRequestHeader(.{
+        .control = .{ .fir = true, .fin = true, .uns = uns, .seq = seq },
+        .function = .confirm,
+    }, buf);
+}
+
+test "events: a class 1 poll's confirm retires only the class 1 events, not an older class 2 one" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [512]u8 = undefined;
+    var req: [64]u8 = undefined;
+    var cbuf: [4]u8 = undefined;
+
+    station.update(.analog_input, 0, .{ .analog_float = 7 }, 1000); // class 2, oldest
+    station.update(.binary_input, 0, .{ .binary = false }, 1100); // class 1
+    const read = try buildRead(&req, 3, &.{objects.g60.readClassHeader(.class1)});
+    const reply = (try station.handle(read, 2000, &out)).?;
+    try testing.expectEqual(@as(usize, 1), try countPoints(reply.fragment));
+    try testing.expectEqual(@as(usize, 1), station.events.in_flight);
+
+    try testing.expectEqual(@as(?Reply, null), try station.handle(try confirmFrame(&cbuf, 3, false), 2100, &out));
+    try testing.expectEqual(@as(usize, 1), station.events.len);
+    try testing.expectEqual(PointKind.analog_input, station.events.at(0).kind);
+    try testing.expectEqual(@as(usize, 0), station.events.in_flight);
+}
+
+test "events: an unsolicited response leaves out events a solicited response carries, and each confirm retires its own" {
+    var fix = Fixture{};
+    var station = fix.station(.{
+        .unsolicited_supported = true,
+        .unsolicited_enabled_at_start = true,
+    });
+    station.restart = false;
+    var out: [512]u8 = undefined;
+    var req: [64]u8 = undefined;
+    var cbuf: [4]u8 = undefined;
+
+    station.update(.binary_input, 0, .{ .binary = false }, 1000); // A, class 1
+    const read = try buildRead(&req, 5, &.{objects.g60.readClassHeader(.class1)});
+    const sol = (try station.handle(read, 1100, &out)).?;
+    try testing.expectEqual(@as(usize, 1), try countPoints(sol.fragment));
+    try testing.expect(sol.confirm_requested);
+
+    // Only A is buffered and it is in flight: nothing for an unsolicited response.
+    try testing.expectEqual(@as(?Reply, null), try station.unsolicited(1150, &out));
+
+    station.update(.analog_input, 0, .{ .analog_float = 3 }, 1200); // B, class 2
+    const uns = (try station.unsolicited(1300, &out)).?;
+    try testing.expectEqual(@as(usize, 1), try countPoints(uns.fragment)); // B alone
+    try testing.expectEqual(@as(usize, 2), station.events.in_flight);
+    try testing.expectEqual(@as(usize, 2), station.events.len);
+    const uns_seq = (try application.decodeResponseHeader(uns.fragment)).header.control.seq;
+
+    // The unsolicited confirm retires B; A still waits for its own confirm.
+    try testing.expectEqual(@as(?Reply, null), try station.handle(try confirmFrame(&cbuf, uns_seq, true), 1400, &out));
+    try testing.expectEqual(@as(usize, 1), station.events.len);
+    try testing.expectEqual(PointKind.binary_input, station.events.at(0).kind);
+    try testing.expectEqual(@as(usize, 1), station.events.in_flight);
+    try testing.expectEqual(@as(?Reply, null), try station.handle(try confirmFrame(&cbuf, 5, false), 1500, &out));
+    try testing.expect(station.events.isEmpty());
+}
+
+test "events: a new request puts a solicited response's unconfirmed events back, not an unsolicited one's" {
+    var fix = Fixture{};
+    var station = fix.station(.{
+        .unsolicited_supported = true,
+        .unsolicited_enabled_at_start = true,
+    });
+    station.restart = false;
+    var out: [512]u8 = undefined;
+    var req: [64]u8 = undefined;
+
+    station.update(.analog_input, 0, .{ .analog_float = 3 }, 1000); // class 2
+    _ = (try station.unsolicited(1100, &out)).?;
+    station.update(.binary_input, 0, .{ .binary = false }, 1200); // class 1
+    const read = try buildRead(&req, 1, &.{objects.g60.readClassHeader(.class1)});
+    _ = (try station.handle(read, 1300, &out)).?;
+    try testing.expectEqual(@as(usize, 2), station.events.in_flight);
+
+    // The master never confirms and polls class 1 again: the event is offered again.
+    const again = try buildRead(&req, 2, &.{objects.g60.readClassHeader(.class1)});
+    const reply = (try station.handle(again, 1400, &out)).?;
+    try testing.expectEqual(@as(usize, 1), try countPoints(reply.fragment));
+    try testing.expectEqual(@as(usize, 2), station.events.in_flight);
+    try testing.expectEqual(Channel.unsolicited, station.events.at(0).in_flight);
+}
+
+test "events: a multi-fragment event response confirmed fragment by fragment delivers every event once" {
+    var binaries: [8]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .static_variation = 2, .event_variation = 2, .class = .class1 };
+    inline for (.{ false, true }) |by_class| {
+        var storage: [8]Event = undefined;
+        var station = Outstation.init(
+            .{ .max_tx_fragment = 40 },
+            .{ .binary_inputs = &binaries },
+            EventBuffer.init(&storage),
+        );
+        var out: [256]u8 = undefined;
+        var req: [32]u8 = undefined;
+        var cbuf: [4]u8 = undefined;
+        for (0..5) |i| station.update(.binary_input, @intCast(i), .{ .binary = i % 2 == 0 }, 1000 + i);
+
+        const header: objects.ObjectHeader = if (by_class) objects.g60.readClassHeader(.class1) else .{
+            .group = 2,
+            .variation = 0,
+            .qualifier = .{ .prefix_code = .none, .range_code = .all_values },
+            .range = .{ .all_values = {} },
+        };
+        var reply = (try station.handle(try buildRead(&req, 3, &.{header}), 2000, &out)).?;
+        // g2v2 with a 1-octet index: 4 + 1 + 7 octets per event, 3 fit in 40 with the header.
+        var delivered = try countPoints(reply.fragment);
+        try testing.expectEqual(@as(usize, 3), delivered);
+        try testing.expect(reply.more);
+        var seq = (try application.decodeResponseHeader(reply.fragment)).header.control.seq;
+        var rounds: usize = 0;
+        while (reply.more) : (rounds += 1) {
+            try testing.expect(rounds < 4);
+            try testing.expectEqual(@as(?Reply, null), try station.handle(try confirmFrame(&cbuf, seq, false), 2100, &out));
+            reply = (try station.next(2100, &out)).?;
+            delivered += try countPoints(reply.fragment);
+            seq = (try application.decodeResponseHeader(reply.fragment)).header.control.seq;
+        }
+        try testing.expectEqual(@as(usize, 5), delivered);
+        try testing.expectEqual(@as(?Reply, null), try station.handle(try confirmFrame(&cbuf, seq, false), 2200, &out));
+        try testing.expect(station.events.isEmpty());
+    }
 }
 
 // ── SELECT / OPERATE ────────────────────────────────────────────────────────
