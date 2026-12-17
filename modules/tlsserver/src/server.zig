@@ -4827,6 +4827,23 @@ test "server_order: the suite and the group in the server's order, else the clie
     try testing.expect(s.usedHelloRetryRequest());
 }
 
+test "server_order: no group in common is a handshake_failure, never a HelloRetryRequest" {
+    // RFC 8446 §4.1.1 / §4.2.7: a HelloRetryRequest only names a group the
+    // client lists; with none in common the server aborts, in either order.
+    for ([_]bool{ false, true }) |server_order| {
+        var prng = std.Random.DefaultPrng.init(1);
+        const cfg: Config = .{
+            .certificate = .{ .fixed = testKey() },
+            .groups = &.{ 0x0017, 0x0018 },
+            .server_order = server_order,
+            .random = prng.random(),
+        };
+        const r = try refuse(.{ .groups = &.{ 0x001d, 0x0100 }, .shares = &.{.{ 0x001d, "" }} }, cfg);
+        try testing.expectEqual(error.HandshakeFailure, r.err);
+        try testing.expectEqual(@as(u8, 40), r.alert.?[1]);
+    }
+}
+
 test "server_suite_order: the suite in the server's order, the group in the client's, no HelloRetryRequest" {
     const h: Hello = .{
         .suites = &.{ 0x1301, 0x1302 },
