@@ -2637,3 +2637,47 @@ test "mutBP client: a segmented request from a device, invoke ids that are free 
     try testing.expect(c.sq.active);
     try testing.expectEqual(seg_id, c.sq.invoke_id);
 }
+
+test "mutBU client: an inactive transaction claims no segments; a segment moves the deadline of its own peer's transaction only" {
+    var rig: Rig = .{};
+    rig.wire();
+    var ep3 = transport.LoopTransport.init(.{ .ip = .{ 192, 0, 2, 3 } });
+    rig.net.attach(&ep3);
+    var peer: Peer = .{ .tp = &rig.device_ep };
+    var other: Peer = .{ .tp = &ep3 };
+    var reasm: [10]u8 = undefined;
+    var c = DefaultClient.init(rig.client_ep.transport(), .{ .reassembly = &reasm, .segment_window = 2, .segment_timeout_ms = 100, .apdu_timeout_ms = 1000, .retries = 0 });
+    const me = rig.client_ep.address;
+    const dev = rig.device_ep.address;
+    const obj: ObjectId = .{ .type = .device, .instance = 599 };
+
+    // The request is no longer outstanding (its slot kept the id and the peer): its segments are strays.
+    const id0 = try c.readProperty(dev, obj, .object_list, null, 0);
+    mbCDrain(&peer);
+    for (&c.pending) |*p| {
+        if (p.active and p.invoke_id == id0) p.active = false;
+    }
+    try mbCSeg(&peer, me, id0, 0, 4, true, "abc");
+    try testing.expectEqual(apdu.PduType.complex_ack, (try c.poll(1)).unhandled.pdu_type);
+    try testing.expect(!c.rs.active);
+
+    // Two transactions to different hosts that carry the same invoke id.
+    for (&c.pending) |*p| p.active = false;
+    const ida = try c.readProperty(dev, obj, .object_list, null, 100);
+    const idb = try c.readProperty(ep3.address, obj, .object_list, null, 100);
+    for (&c.pending) |*p| {
+        if (p.active and p.invoke_id == idb) p.invoke_id = ida;
+    }
+    mbCDrain(&peer);
+    mbCDrain(&other);
+    try mbCSeg(&peer, me, ida, 0, 4, true, "abc");
+    try testing.expect((try c.poll(150)) == .none);
+    var seen: usize = 0;
+    for (c.pending) |p| {
+        if (!p.active) continue;
+        seen += 1;
+        // The peer that sent the segment: now + segment timeout; the other one keeps its own.
+        try testing.expectEqual(@as(u64, if (p.peer.eql(dev)) 250 else 1100), p.deadline_ms);
+    }
+    try testing.expectEqual(@as(usize, 2), seen);
+}
