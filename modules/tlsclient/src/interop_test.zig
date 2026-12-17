@@ -508,7 +508,8 @@ test "interop: HelloRetryRequest -- a server limited to P-256 / P-384 / P-521 ge
     var bundle = try rootBundle(io, tmp.dir);
     defer bundle.deinit(testing.allocator);
     const T = std.crypto.tls.NamedGroup;
-    inline for (.{ .{ "P-256", T.secp256r1 }, .{ "P-384", T.secp384r1 }, .{ "P-521", T.secp521r1 } }) |c| {
+    // Go 1.26.12's shares are X25519MLKEM768 and P-384: X25519 alone is asked for too.
+    inline for (.{ .{ "P-256", T.secp256r1 }, .{ "P-521", T.secp521r1 }, .{ "X25519", T.x25519 } }) |c| {
         var srv = try Server.startWith(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-groups", c[0], "-rev" });
         defer srv.stop(io);
         const s = try session(io, srv.port, &bundle, .{});
@@ -518,11 +519,11 @@ test "interop: HelloRetryRequest -- a server limited to P-256 / P-384 / P-521 ge
     }
     {
         // A share for its group already in the first hello: no HRR.
-        var srv = try Server.startWith(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-groups", "X25519", "-rev" });
+        var srv = try Server.startWith(io, tmp.dir, "leaf.pem", "leaf.key.pem", "inter.pem", &.{ "-groups", "P-384", "-rev" });
         defer srv.stop(io);
         const s = try session(io, srv.port, &bundle, .{});
         try testing.expect(!s.hrr);
-        try testing.expectEqual(@as(?T, .x25519), s.group);
+        try testing.expectEqual(@as(?T, .secp384r1), s.group);
     }
     {
         // No share at all (an empty key_share): the server must ask.
@@ -644,8 +645,8 @@ test "ServerHello with a 253..255-byte session id echo is refused, not a u8 over
 
 test "HelloRetryRequest (offline): refusals -- a group we shared, no change, not offered, a second HRR, not TLS 1.3" {
     var a: [8192]u8 = undefined;
-    // X25519 already had a share.
-    try testing.expectEqual(error.TlsIllegalParameter, (try afterHrr(&a, versions_13 ++ "\x00\x33\x00\x02\x00\x1d", false)).err);
+    // P-384 already had a share.
+    try testing.expectEqual(error.TlsIllegalParameter, (try afterHrr(&a, versions_13 ++ "\x00\x33\x00\x02\x00\x18", false)).err);
     // Neither a group nor a cookie: nothing would change.
     try testing.expectEqual(error.TlsIllegalParameter, (try afterHrr(&a, versions_13, false)).err);
     // A group we never listed (ffdhe2048).
@@ -1435,26 +1436,60 @@ test "std profile: with std's groups and shares the ClientHello is std's, plus t
     try testing.expectEqualSlices(u8, theirs[cs + 2 .. ins], ours[cs + 2 .. ins]);
 }
 
-test "default options: Go 1.26's shape -- seven groups listed, shares for X25519MLKEM768 and X25519 only" {
+test "default options: Go 1.26.12's shape -- seven groups listed, shares for X25519MLKEM768 and P-384 only" {
     var a: [4096]u8 = undefined;
     var b: [4096]u8 = undefined;
     const go = try clientHelloWith(&a, .{});
     const std_shape = try clientHello(Client, &b, &.{});
-    // Two shares instead of four: P-256 (65 + 4) and P-384 (97 + 4) bytes
+    // Two shares instead of four: P-256 (65 + 4) and X25519 (32 + 4) bytes
     // gone, SecP256r1MLKEM768, SecP384r1MLKEM1024 and P-521 (2 each) added
     // to supported_groups; then Go's requests:
     // status_request (9), signed_certificate_timestamp (4),
     // extended_master_secret (4), renegotiation_info (5).
-    try testing.expectEqual(std_shape.len - (65 + 4) - (97 + 4) + 3 * 2 + 9 + 4 + 4 + 5, go.len);
+    try testing.expectEqual(std_shape.len - (65 + 4) - (32 + 4) + 3 * 2 + 9 + 4 + 4 + 5, go.len);
     try testing.expect(std.mem.endsWith(u8, go, "\x00\x05\x00\x05\x01\x00\x00\x00\x00" ++ "\x00\x12\x00\x00" ++ "\x00\x17\x00\x00" ++ "\xff\x01\x00\x01\x00"));
-    // Go 1.26's `defaultCurvePreferences` order.
-    const groups = "\x00\x0a\x00\x10\x00\x0e\x11\xec\x11\xeb\x11\xed\x00\x1d\x00\x17\x00\x18\x00\x19";
+    // Go 1.26.12's `defaultCurvePreferences` order: P-384 and P-521 ahead
+    // of X25519 and P-256.
+    const groups = "\x00\x0a\x00\x10\x00\x0e\x11\xec\x11\xeb\x11\xed\x00\x18\x00\x19\x00\x1d\x00\x17";
     try testing.expect(std.mem.find(u8, go, groups) != null);
-    // key_share: X25519MLKEM768 (1184 + 32) then X25519 (32).
+    // key_share: X25519MLKEM768 (1184 + 32) then P-384 (97).
     const ks_at = std.mem.find(u8, go, "\x00\x33").?;
-    try testing.expectEqual(@as(u16, 4 + 1216 + 4 + 32), std.mem.readInt(u16, go[ks_at + 4 ..][0..2], .big));
+    try testing.expectEqual(@as(u16, 4 + 1216 + 4 + 97), std.mem.readInt(u16, go[ks_at + 4 ..][0..2], .big));
     try testing.expectEqualSlices(u8, "\x11\xec\x04\xc0", go[ks_at + 6 ..][0..4]);
-    try testing.expectEqualSlices(u8, "\x00\x1d\x00\x20", go[ks_at + 6 + 4 + 1216 ..][0..4]);
+    try testing.expectEqualSlices(u8, "\x00\x18\x00\x61\x04", go[ks_at + 6 + 4 + 1216 ..][0..5]);
+}
+
+test "default key shares with other groups: Go's rule -- the first group, and a hybrid's ECDH half when listed" {
+    var a: [4096]u8 = undefined;
+    const Case = struct { groups: []const std.crypto.tls.NamedGroup, shares: []const u8 };
+    const cases = [_]Case{
+        // The hybrid first and its curve listed: both shares (Go before 1.26.12).
+        .{ .groups = &.{ .x25519_ml_kem768, .x25519, .secp256r1 }, .shares = "\x11\xec\x00\x1d" },
+        // The hybrid first, its curve not listed: the hybrid alone.
+        .{ .groups = &.{ .x25519_ml_kem768, .secp384r1 }, .shares = "\x11\xec" },
+        .{ .groups = &.{ Client.secp384r1_mlkem1024, .secp384r1 }, .shares = "\x11\xed\x00\x18" },
+        // A classical curve first: that one share, no P-384 added.
+        .{ .groups = &.{ .x25519, .secp256r1 }, .shares = "\x00\x1d" },
+        .{ .groups = &.{.secp256r1}, .shares = "\x00\x17" },
+    };
+    for (cases) |c| {
+        const h = try clientHelloWith(&a, .{ .groups = c.groups });
+        const ks_at = std.mem.find(u8, h, "\x00\x33").?;
+        const list_len = std.mem.readInt(u16, h[ks_at + 4 ..][0..2], .big);
+        var got: [8]u8 = undefined;
+        var n: usize = 0;
+        var at: usize = ks_at + 6;
+        while (at < ks_at + 6 + list_len) {
+            @memcpy(got[n..][0..2], h[at..][0..2]);
+            n += 2;
+            at += 4 + std.mem.readInt(u16, h[at + 2 ..][0..2], .big);
+        }
+        try testing.expectEqualSlices(u8, c.shares, got[0..n]);
+    }
+    // Shares set explicitly are taken as given, Go's rule or not.
+    const h = try clientHelloWith(&a, .{ .groups = &.{ .x25519, .secp256r1 }, .key_share_groups = &.{ .x25519, .secp256r1 } });
+    const ks_at = std.mem.find(u8, h, "\x00\x33").?;
+    try testing.expectEqual(@as(u16, 4 + 32 + 4 + 65), std.mem.readInt(u16, h[ks_at + 4 ..][0..2], .big));
 }
 
 test "options: versions and groups are checked before anything is sent" {

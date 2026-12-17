@@ -249,8 +249,12 @@ pub const Options = struct {
     groups: []const tls.NamedGroup = &default_groups,
     /// The groups of `groups` that get a key share in the first ClientHello.
     /// A TLS 1.3 server that wants another of `groups` asks for it with a
-    /// HelloRetryRequest, answered with a second ClientHello. Go's default is
-    /// these two; std sent a share for every group (`std_groups`, 4 shares).
+    /// HelloRetryRequest, answered with a second ClientHello. Left at this
+    /// default, the shares are Go's (1.26.12, `clientKeyShares`):
+    /// X25519MLKEM768 and P-384 with the default `groups`; with other
+    /// `groups`, the first of them, and a hybrid's ECDH half when its curve
+    /// is listed too. std sent a share for every group (`std_groups`, 4
+    /// shares).
     key_share_groups: []const tls.NamedGroup = &default_key_share_groups,
     /// The handshake signature schemes offered in signature_algorithms, most
     /// preferred first (OpenSSL `-sigalgs`, rustls's `CryptoProvider`; Go
@@ -833,7 +837,9 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     // zig-libs tlsclient: the ClientHello is built at run time (hello.zig)
     // from the options; std's comptime shape is `std_groups` with every addition off.
     try checkVersions(options.min_version, options.max_version);
-    try checkGroups(options.groups, options.key_share_groups);
+    var go_shares_buf: [2]tls.NamedGroup = undefined;
+    const key_share_groups = keyShareGroups(options.groups, options.key_share_groups, &go_shares_buf);
+    try checkGroups(options.groups, key_share_groups);
     try checkSchemes(options.signature_algorithms);
     if (options.anchors.len > verify.max_extra_anchors) return error.AnchorsInvalid;
     // zig-libs tlsclient: ECH (RFC 9849) forces TLS 1.3, as Go's client does.
@@ -949,7 +955,7 @@ fn initBodyImpl(input: *Reader, output: *Writer, options: Options, track: *u64) 
     if (ticket_offered) hello_params.session_ticket = if (offer12) |*o| o.ticket() else "";
     var shares_buf: [supported_groups.len]hello.Share = undefined;
     // In TLS 1.2 only, no key_share is sent (RFC 8446 §4.2.8 is TLS 1.3's).
-    const share_groups = if (options.max_version == .tls_1_3) options.key_share_groups else &.{};
+    const share_groups = if (options.max_version == .tls_1_3) key_share_groups else &.{};
     for (share_groups, 0..) |g, i| {
         key_share.ensure(g) catch return error.InsufficientEntropy; // only an all-zero seed fails
         shares_buf[i] = .{ .group = g, .key = key_share.publicKey(g) };
@@ -2527,6 +2533,30 @@ fn checkVersions(min: tls.ProtocolVersion, max: tls.ProtocolVersion) error{Versi
     if (!ok or @backingInt(min) > @backingInt(max)) return error.VersionsInvalid;
 }
 
+/// The groups that get a share in the first ClientHello. `key_share_groups`
+/// set by the caller is used as given. Left at its default, Go's rule
+/// (1.26.12 `clientKeyShares`): the default pair with the default `groups`;
+/// otherwise the first of `groups`, with a hybrid's ECDH half when that
+/// curve is in `groups` too.
+fn keyShareGroups(groups: []const tls.NamedGroup, key_share_groups: []const tls.NamedGroup, buf: *[2]tls.NamedGroup) []const tls.NamedGroup {
+    if (!mem.eql(tls.NamedGroup, key_share_groups, &default_key_share_groups)) return key_share_groups;
+    if (groups.len == 0 or mem.eql(tls.NamedGroup, groups, &default_groups)) return key_share_groups;
+    buf[0] = groups[0];
+    const half: ?tls.NamedGroup = if (groups[0] == .x25519_ml_kem768)
+        .x25519
+    else if (groups[0] == secp256r1_mlkem768)
+        .secp256r1
+    else if (groups[0] == secp384r1_mlkem1024)
+        .secp384r1
+    else
+        null;
+    if (half) |h| if (mem.findScalar(tls.NamedGroup, groups, h) != null) {
+        buf[1] = h;
+        return buf[0..2];
+    };
+    return buf[0..1];
+}
+
 fn checkGroups(groups: []const tls.NamedGroup, shares: []const tls.NamedGroup) error{GroupsInvalid}!void {
     if (groups.len == 0 or groups.len > supported_groups.len) return error.GroupsInvalid;
     for (groups, 0..) |g, i| {
@@ -3817,10 +3847,12 @@ fn big(x: anytype) @TypeOf(x) {
     };
 }
 
-/// zig-libs tlsclient: Go 1.26's `defaultCurvePreferences`, the ML-KEM
-/// hybrids first (Go `CurvePreferences`): every group listed, key shares for
-/// the two Go sends; the others are reached through a HelloRetryRequest.
-pub const default_groups = [_]tls.NamedGroup{ .x25519_ml_kem768, secp256r1_mlkem768, secp384r1_mlkem1024, .x25519, .secp256r1, .secp384r1, .secp521r1 };
+/// zig-libs tlsclient: Go's `defaultCurvePreferences` (1.26.12, Go
+/// `CurvePreferences`): the ML-KEM hybrids first, then P-384 and P-521 ahead
+/// of X25519 and P-256 (Go 1.28, backported to 1.26.12: a contingency after
+/// the NSA advisory of 2026-12-02). Every group listed, key shares for the
+/// two Go sends; the others are reached through a HelloRetryRequest.
+pub const default_groups = [_]tls.NamedGroup{ .x25519_ml_kem768, secp256r1_mlkem768, secp384r1_mlkem1024, .secp384r1, .secp521r1, .x25519, .secp256r1 };
 /// The groups this client can do ECDHE/KEM with: the defaults and, on
 /// request, standalone ML-KEM-1024 (2026-12-03; OpenSSL 3.5 serves it, Go,
 /// rustls and BoringSSL do not list it by default -- a 1568-octet share each
@@ -3833,7 +3865,9 @@ pub const mlkem1024: tls.NamedGroup = @fromBackingInt(0x0202);
 /// the ECDH share first (std names 0x11EB `secp256r1_ml_kem256`).
 pub const secp256r1_mlkem768: tls.NamedGroup = @fromBackingInt(0x11eb);
 pub const secp384r1_mlkem1024: tls.NamedGroup = @fromBackingInt(0x11ed);
-pub const default_key_share_groups = [_]tls.NamedGroup{ .x25519_ml_kem768, .x25519 };
+/// Go 1.26.12's initial shares with its default groups: X25519MLKEM768 and a
+/// standalone P-384 (no standalone X25519 any more).
+pub const default_key_share_groups = [_]tls.NamedGroup{ .x25519_ml_kem768, .secp384r1 };
 /// std's ClientHello shape: these groups, a share for each.
 pub const std_groups = [_]tls.NamedGroup{ .x25519_ml_kem768, .secp256r1, .secp384r1, .x25519 };
 

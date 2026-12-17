@@ -181,6 +181,11 @@ var ov: Override = .{};
 
 /// `Client.initInto` over `input` with the fixed entropy; on success the
 /// application stream is read to its end (`close_notify`).
+/// The recorded flights answer an X25519 share (Go's default shares before
+/// 1.26.12), so the client offers that pair here rather than today's
+/// default (X25519MLKEM768 + P-384).
+const flight_key_shares = [_]std.crypto.tls.NamedGroup{ .x25519_ml_kem768, .x25519 };
+
 fn runClient(input: []const u8, out_copy: ?*Writer) Outcome {
     return runClientHook(input, out_copy, null);
 }
@@ -207,7 +212,7 @@ fn runClientHook(input: []const u8, out_copy: ?*Writer, hook: ?*const fn () void
         .connection_info = &info,
         .client_auth_select = ov.select,
         .groups = ov.groups orelse &Client.default_groups,
-        .key_share_groups = ov.key_share orelse &Client.default_key_share_groups,
+        .key_share_groups = ov.key_share orelse &flight_key_shares,
         .min_version = ov.min_version,
         .alpn_protocols = ov.alpn,
         .session_cache = ov.cache,
@@ -1230,6 +1235,7 @@ test "a full record with the caller's plaintext still buffered is record_overflo
         .read_buffer = &read_buf,
         .entropy = &tm.entropy,
         .realtime_now = .{ .nanoseconds = 0 },
+        .key_share_groups = &flight_key_shares,
     });
     // Room after 300 buffered octets: min_buffer_len - 300 < 2^14 + 1.
     comptime std.debug.assert(Client.min_buffer_len - small.len < big_inner.len);
@@ -1246,6 +1252,7 @@ test "a full record with the caller's plaintext still buffered is record_overflo
         .entropy = &tm.entropy,
         .realtime_now = .{ .nanoseconds = 0 },
         .allow_truncation_attacks = true,
+        .key_share_groups = &flight_key_shares,
     });
     var got: usize = 0;
     while (sink.reader.peekGreedy(1)) |b| {
@@ -1827,6 +1834,7 @@ fn runClientSigs(input: []const u8, out_copy: ?*Writer, sigs: []const tls.Signat
         .connection_info = &info,
         .client_auth_select = .{ .select = selectNone },
         .signature_algorithms = sigs,
+        .key_share_groups = &flight_key_shares,
     };
     var o: Outcome = .{};
     if (Client.initInto(&sink, &reader, w, opts)) |_| {

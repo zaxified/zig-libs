@@ -49,9 +49,10 @@ excludes serverAuth. `http.Client` uses this module for every https dial.
 
 ## Go's defaults, and the options beyond std's
 
-With no extra options the handshake is Go's client's: groups X25519MLKEM768,
-X25519, P-256, P-384, P-521 with shares for the first two (a server wanting
-another asks with a HelloRetryRequest), OCSP and SCTs requested, TLS 1.2
+With no extra options the handshake is Go's client's (Go 1.26.12): groups
+X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024, P-384, P-521, X25519,
+P-256 with shares for X25519MLKEM768 and P-384 (a server wanting another asks
+with a HelloRetryRequest), OCSP and SCTs requested, TLS 1.2
 extended master secret and renegotiation_info offered, host names matched
 against SANs only (RFC 9525; an IP host against iPAddress SANs, sent without
 SNI), a server's request for a client certificate answered with an empty

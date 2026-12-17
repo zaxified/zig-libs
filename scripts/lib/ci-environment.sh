@@ -525,6 +525,15 @@ echo "::group::interop: router (Go module cache)"
     && echo "router go modules: OK" || echo "router go modules: download failed"
 echo "::endgroup::"
 
+echo "::group::interop: tlsclient tlsserver (Go 1.26.12 toolchain)"
+# Their Go peers run one pinned release (`go_toolchain` in each tools/interop.zig):
+# Go's TLS defaults move between patch releases (1.26.12 sends a P-384 share
+# where 1.26.11 sent X25519), and the runner image's own Go changes with the
+# image (full CI 49962117635 / 49993208781: red on ubuntu26/20261214.36 only).
+# tlsclient's oracle builds with GOPROXY=off, so the toolchain is fetched here.
+GOTOOLCHAIN=go1.26.12 go version 2>&1 | tail -1
+echo "::endgroup::"
+
 echo "::group::interop: syslog (rsyslogd)"
 # Installed for /usr/sbin/rsyslogd and its plugins; tools/rsyslog_oracle.py
 # runs a copy, unconfined, inside `unshare -rn`. journald comes with systemd.

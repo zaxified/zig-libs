@@ -23,9 +23,9 @@
 //! so "OpenSSL / Go accepted it" keeps being checked in every test lane,
 //! with neither there.
 //!
-//! Needs `openssl` (3.x) and `go` (1.25+: `ConnectionState.CurveID`) on
-//! PATH; the Go client is built into `.zig-cache/tlsserver-interop` first
-//! (`GOTOOLCHAIN=local`, nothing downloaded). Run from the repository root (`zig build`
+//! Needs `openssl` (3.x) and `go` on PATH; the Go client is built into
+//! `.zig-cache/tlsserver-interop` first, with Go `go_toolchain` (1.26.12: a
+//! P-384 share beside X25519MLKEM768), fetched once into the module cache. Run from the repository root (`zig build`
 //! does) or pass `--repo-root <path>`.
 
 const std = @import("std");
@@ -74,6 +74,10 @@ const Case = struct {
     /// Run live only, never written by `--capture` (the replay does not
     /// know its configuration).
     live_only: bool = false,
+    /// The Go client runs with `GODEBUG=tlsdemote256ecc=0`: the group order
+    /// and key shares Go sent before 1.26.12 (X25519MLKEM768 + X25519; P-384
+    /// behind X25519 and P-256), which these cases were recorded with.
+    go_pre_1_26_12_shares: bool = false,
     alpn: []const []const u8 = &.{},
     /// Extra client arguments (`s_client`'s, or go-client's flags).
     args: []const []const u8 = &.{},
@@ -237,10 +241,11 @@ const cases = [_]Case{
     .{ .name = "go-rsa2048-pss", .client = .go, .why = "an RSA certificate signed with RSA-PSS", .cert = .rsa2048, .seed = 27, .expect = &.{"peer_certs: 1"} },
     .{ .name = "go-alpn-h2", .client = .go, .why = "ALPN: the server's choice among Go's offers", .seed = 28, .alpn = &.{ "h2", "http/1.1" }, .args = &.{ "-alpn", "http/1.1,h2" }, .expect = &.{"alpn: h2"} },
     .{ .name = "go-no-sni", .client = .go, .why = "Go without server_name (verified by hand)", .seed = 29, .args = &.{"-nosni"}, .expect = &.{"peer_certs: 1"} },
-    .{ .name = "go-no-hybrid", .client = .go, .why = "a server without X25519MLKEM768: Go's X25519 share, no retry", .seed = 30, .groups = &.{ tlsserver.server.default_groups[1], tlsserver.server.default_groups[2] }, .expect = &.{"group: X25519\n"} },
-    .{ .name = "go-hrr-p256", .client = .go, .why = "HelloRetryRequest: Go's X25519MLKEM768 + X25519 shares, a server with only secp256r1", .seed = 31, .groups = &.{tlsserver.server.default_groups[2]}, .expect = &.{ "group: CurveP256", "hrr: true" } },
+    .{ .name = "go-no-hybrid", .client = .go, .why = "a server without X25519MLKEM768: Go's X25519 share, no retry", .seed = 30, .go_pre_1_26_12_shares = true, .groups = &.{ tlsserver.server.default_groups[1], tlsserver.server.default_groups[2] }, .expect = &.{"group: X25519\n"} },
+    .{ .name = "go-hrr-p256", .client = .go, .why = "HelloRetryRequest: Go's X25519MLKEM768 + P-384 shares, a server with only secp256r1", .seed = 31, .groups = &.{tlsserver.server.default_groups[2]}, .expect = &.{ "group: CurveP256", "hrr: true" } },
+    .{ .name = "go-p384-share", .client = .go, .why = "Go 1.26.12's default shares: a server with only secp384r1 takes Go's P-384 share, no retry", .seed = 37, .groups = &.{tlsserver.server.default_groups[3]}, .expect = &.{ "group: CurveP384", "hrr: false" } },
     .{ .name = "go-keyupdate", .client = .go, .why = "KeyUpdate: the server asks (update_requested), Go answers", .seed = 33, .key_update = true, .expect = &.{"suite: TLS_AES_128_GCM_SHA256"} },
-    .{ .name = "go-hrr-p384-aes256", .client = .go, .why = "HelloRetryRequest for secp384r1 under TLS_AES_256_GCM_SHA384", .seed = 32, .suites = &.{.aes_256_gcm_sha384}, .groups = &.{tlsserver.server.default_groups[3]}, .expect = &.{ "group: CurveP384", "suite: TLS_AES_256_GCM_SHA384", "hrr: true" } },
+    .{ .name = "go-hrr-p384-aes256", .client = .go, .why = "HelloRetryRequest for secp384r1 under TLS_AES_256_GCM_SHA384", .seed = 32, .go_pre_1_26_12_shares = true, .suites = &.{.aes_256_gcm_sha384}, .groups = &.{tlsserver.server.default_groups[3]}, .expect = &.{ "group: CurveP384", "suite: TLS_AES_256_GCM_SHA384", "hrr: true" } },
     .{ .name = "go-resume-new", .client = .go, .why = "tickets: Go saves the session", .seed = 34, .tickets = true, .args = &.{ "-sess-out", "go.sess" }, .expect = &.{ "resumed: false", "saved: true" } },
     .{ .name = "go-resume", .client = .go, .why = "resumption: Go offers the saved ticket", .seed = 35, .tickets = true, .resumed = true, .args = &.{ "-sess-in", "go.sess" }, .expect = &.{"resumed: true"} },
     .{ .name = "go-resume-hrr", .client = .go, .why = "resumption after a HelloRetryRequest", .seed = 36, .tickets = true, .resumed = true, .groups = &.{tlsserver.server.default_groups[2]}, .args = &.{ "-sess-in", "go.sess" }, .expect = &.{ "resumed: true", "hrr: true" } },
@@ -581,10 +586,15 @@ fn runCase(gpa: std.mem.Allocator, io: std.Io, work: std.Io.Dir, keys: *const Ke
         .go_quic => unreachable, // no exporter case over QUIC
     });
 
+    var go_env: std.process.Environ.Map = undefined;
+    if (c.go_pre_1_26_12_shares) {
+        go_env = try child_env.?.clone(gpa);
+        try go_env.put("GODEBUG", "tlsdemote256ecc=0");
+    }
     var child = try std.process.spawn(io, .{
         .argv = argv.items,
         .cwd = .{ .dir = work },
-        .environ_map = child_env,
+        .environ_map = if (c.go_pre_1_26_12_shares) &go_env else child_env,
         .stdin = .pipe,
         .stdout = .pipe,
         .stderr = .pipe,
@@ -1164,6 +1174,9 @@ fn buildGoClient(io: std.Io, work: std.Io.Dir) !void {
     }
 }
 
+/// The Go release the Go client is built with.
+const go_toolchain = "go1.26.12";
+
 pub fn main(init: std.process.Init.Minimal) !u8 {
     var da: std.heap.DebugAllocator(.{}) = .init;
     defer _ = da.deinit();
@@ -1187,8 +1200,11 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
             return bogo_shim.run(gpa, io, &env_map, &shim_args);
         }
     }
-    // The Go client is built with the installed toolchain only.
-    try env_map.put("GOTOOLCHAIN", "local");
+    // The Go client is built with one pinned Go release: its default key
+    // shares move between patch releases (1.26.12 sends P-384 where 1.26.11
+    // sent X25519, 2026-12), which decides the HelloRetryRequest cases. The
+    // BoGo runner below sets its own (local) toolchain.
+    try env_map.put("GOTOOLCHAIN", go_toolchain);
     child_env = &env_map;
 
     var capture = false;

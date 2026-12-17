@@ -345,6 +345,9 @@ fn interleavedResumption(env: *Env, c: *const Case) ![]const u8 {
     return env.arena.dupe(u8, l);
 }
 
+/// The Go release the oracle runs (the SPEC Scope's reference version).
+const go_toolchain = "go1.26.12";
+
 pub fn main(init: std.process.Init) !u8 {
     const io = init.io;
     const arena = init.arena.allocator();
@@ -357,7 +360,12 @@ pub fn main(init: std.process.Init) !u8 {
     const filters = if (args.len > 1) args[1..] else &[_][:0]const u8{};
 
     var env_map = try init.environ_map.clone(arena);
-    try env_map.put("GOTOOLCHAIN", "local");
+    // The oracle is Go's client and server at one pinned release: their
+    // defaults move between patch releases (1.26.12 put P-384 ahead of
+    // X25519, 2026-12), so the installed `go` would make the verdicts depend
+    // on the machine. Fetched once into the module cache
+    // (`scripts/lib/ci-environment.sh` does it in CI); GOPROXY stays off.
+    try env_map.put("GOTOOLCHAIN", go_toolchain);
     try env_map.put("GOPROXY", "off");
     try env_map.put("GOFLAGS", "-mod=readonly");
     const exe = try arena.print("{s}/go_oracle", .{abs});
