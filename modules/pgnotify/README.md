@@ -11,7 +11,7 @@ a small periodic query.
   `PQconsumeInput`/`PQnotifies`.
   **Platform:** any. **Role:** client. **Concurrency:** threadsafe (`run` on one task, `stop`
   and `connected` from any). **Deps:** `pg`.
-- **Status: in development** (a new module; its first consumer is zig-bizui, which shows other
+- **Status: in development** (a new module; its first consumer is a business UI that shows other
   users' changes live).
 
 ## Use

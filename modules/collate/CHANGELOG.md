@@ -15,4 +15,4 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `sortKey`/`sortKeyAlloc`, strengths primary…identical, `alternate = shifted`. No allocation
   in `compare`. Verified by CLDR's full CollationTest files (NON_IGNORABLE, SHIFTED) and by
   `tools/interop.zig` against ICU 76 in the pinned PostgreSQL (405 000 pairs, 45 locales, six
-  settings, no difference). Built for zig-bizui's client-side sorting.
+  settings, no difference). Built for a business UI's client-side sorting.

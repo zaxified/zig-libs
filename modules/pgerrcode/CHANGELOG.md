@@ -9,4 +9,4 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `lookup`/`name`/`classOf`/`kindOf`/`inClass` — generated from `errcodes.txt` (REL_19_0) by
   `tools/gen-codes.py`. Verified live by `tools/interop.zig`: PL/pgSQL raises each of the 252
   error conditions by name on the pinned PostgreSQL 19, and a dozen statements that fail for a
-  known reason are named as meant. Extracted from zig-bizui's literal codes, its first consumer.
+  known reason are named as meant. Extracted from its first consumer's literal codes.

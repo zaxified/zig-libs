@@ -62,7 +62,7 @@ are tried, whatever the input length.
 
 ## Design — `format(w, d, opts, FormatOptions)`
 
-The inverse of `parse` (2026-12-16, from the zig-bizui POC, which grouped by hand): writes `d` with
+The inverse of `parse` (2026-12-16, for a consumer that grouped by hand): writes `d` with
 `opts`' separators, grouping and digits — Babel's `format_decimal(d, locale, format=<pattern>)`
 with the pattern's integer part from the locale and the fraction digits from `FormatOptions`
 (`min_frac`, `max_frac`, default 0..3 as CLDR's `#,##0.###`; `group`; `rounding`, default

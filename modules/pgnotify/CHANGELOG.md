@@ -15,4 +15,4 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   pause, LISTEN again on every connect, `stop` from any task. jackc/pgxlisten as the model.
   Verified live by `tools/interop.zig` against the pinned PostgreSQL 19 (delivery and order,
   quoted channel names, COMMIT/ROLLBACK, `pg_terminate_backend` and the session coming back,
-  a failing handler, idle ticks, stop). Extracted from zig-bizui's `Listener`, its first consumer.
+  a failing handler, idle ticks, stop). Extracted from its first consumer's listener.

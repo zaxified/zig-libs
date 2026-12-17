@@ -11,7 +11,7 @@ shifted`). The order PostgreSQL gives with `COLLATE "cs-CZ-x-icu"`, computed in 
   options), ICU4X `icu_collator`, PostgreSQL's ICU collations. **Platform:** any. **Role:**
   util. **Concurrency:** reentrant (a `Collator` is two words, the tables are constant).
   **Deps:** `unitext` (decompositions, combining classes).
-- **Status: in development** (a new module; its first consumer is zig-bizui, whose grids sort
+- **Status: in development** (a new module; its first consumer is a business UI, whose grids sort
   buffers that never went through the server — subforms, lookup lists, local filters).
 
 ## Use

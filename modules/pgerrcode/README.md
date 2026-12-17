@@ -10,7 +10,7 @@ release [`pg`](../pg) follows.
   psycopg's `errors.lookup`; PL/pgSQL's condition names for the names.
   **Platform:** any. **Role:** util. **Concurrency:** reentrant (constant data).
   **Deps:** none — a code is five bytes, from `pg.ServerError.sqlstate.code` or anywhere else.
-- **Status: in development** (a new module; its first consumer is zig-bizui, which maps
+- **Status: in development** (a new module; its first consumer is a business UI that maps
   constraint violations to Czech messages by code).
 
 `pg` passes the SQLSTATE through as libpq does and keeps no table (its SPEC, *What is

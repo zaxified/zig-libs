@@ -13,7 +13,7 @@ and the server's collation for a locale. Every answer is one value in the caller
   `pg_attribute`, `pg_constraint`, `pg_database` and `pg_collation`, and what `psql \d` shows.
   **Platform:** any. **Role:** client. **Concurrency:** reentrant (each call runs its queries on
   the connection it is given). **Deps:** `pg`.
-- **Status: in development** (a new module; its first consumer is zig-bizui, which builds its
+- **Status: in development** (a new module; its first consumer is a business UI that builds its
   forms from what `describe` returns).
 
 ## Use

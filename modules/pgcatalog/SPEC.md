@@ -109,6 +109,6 @@ wrong join or a wrong order shows as a mismatch.
 - **Survey** (SURVEY-PLAYBOOK.md): SQLAlchemy `Inspector` (reference), sea-schema, `pg_dump`'s
   catalog queries, Go's `pgx`-based introspection; sets Scope.
 - **Indexes** (`get_indexes`: columns, expressions, partial predicate, method, uniqueness),
-  **sequences**, **view definitions**: when a consumer asks (zig-bizui's lookup ordering may).
+  **sequences**, **view definitions**: when a consumer asks (a form's lookup ordering may).
 - **Older servers in the oracle:** run `interop-pgcatalog` against PostgreSQL 13 and 17 images
   too, so the release claim is tested.

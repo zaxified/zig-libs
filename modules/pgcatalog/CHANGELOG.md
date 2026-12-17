@@ -11,4 +11,4 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   domain bases; primary key, unique, foreign-key and check constraints), `listTables`,
   `enumLabels`, `textRules`, `collationFor`. SQLAlchemy's `Inspector` as the model. Verified
   live by `tools/interop.zig` against the pinned PostgreSQL 19 on a schema written for it.
-  Extracted from zig-bizui's `db.describe`, its first consumer.
+  Extracted from its first consumer's table description code.
