@@ -6068,3 +6068,112 @@ test "mutation: event indices 255 and 256 are written with one and two octet pre
     // ... then index 256 with 2-octet prefix and count (qualifier 0x28, count 1 0, index 00 01).
     try testing.expectEqualSlices(u8, &.{ 2, 2, 0x28, 1, 0, 0, 1 }, r.fragment[16..23]);
 }
+
+test "mutation: the smallest accepted buffer is 6 octets" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [16]u8 = undefined;
+    var req: [8]u8 = undefined;
+    try testing.expectError(error.BufferTooSmall, station.handle(rawRequest(&req, 0, .record_current_time, &.{}), 1, out[0..5]));
+    const r = (try station.handle(rawRequest(&req, 0, .record_current_time, &.{}), 1, out[0..6])).?;
+    try testing.expectEqual(@as(usize, 4), r.fragment.len);
+}
+
+test "mutation: a packed binary run packs eight points per octet; a point with a variation nobody can encode is skipped" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [16]u8 = undefined;
+    var req: [8]u8 = undefined;
+    // g1v1 points 0..5 in the 10 octets of 4 (header) + 5 (object header) + 1 (data): fixture values T,F,T,F,T,F.
+    const r = (try station.handle(rawRequest(&req, 0, .read, &.{ 1, 1, 0x00, 0, 5 }), 1, out[0..10])).?;
+    try testing.expect(!r.more);
+    try testing.expectEqual(@as(usize, 10), r.fragment.len);
+    try testing.expectEqual(@as(u8, 0x15), r.fragment[9]);
+    // A binary input declared with a variation the module has no layout for: the class 0 scan steps over it and ends.
+    var binaries: [3]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .value = true, .class = null, .static_variation = 9 };
+    var storage: [2]Event = undefined;
+    var odd = Outstation.init(.{}, .{ .binary_inputs = &binaries }, EventBuffer.init(&storage));
+    var big: [128]u8 = undefined;
+    const r2 = (try odd.handle(rawRequest(&req, 0, .read, &.{ 1, 0, 0x06 }), 1, &big)).?;
+    try testing.expect(!r2.more);
+}
+
+test "mutation: WRITE g50 v3 clears NEED_TIME like v1" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [64]u8 = undefined;
+    var req: [16]u8 = undefined;
+    station.need_time = true;
+    const r = (try station.handle(rawRequest(&req, 0, .write, &.{ 50, 3, 0x07, 1, 1, 2, 3, 4, 5, 6 }), 1, &out)).?;
+    try testing.expect(!station.need_time);
+    try testing.expect(!(try responseIin(r.fragment)).parameter_error);
+}
+
+test "mutation: restart resets NEED_TIME to its configured start value and a cold restart disables unsolicited" {
+    var fix = Fixture{};
+    var station = fix.station(.{ .allow_restart = true, .need_time_at_start = true, .unsolicited_supported = true, .unsolicited_enabled_at_start = true });
+    var out: [64]u8 = undefined;
+    var req: [8]u8 = undefined;
+    station.need_time = false;
+    _ = (try station.handle(rawRequest(&req, 0, .warm_restart, &.{}), 1, &out)).?;
+    try testing.expect(station.need_time and station.restart);
+    try testing.expect(station.unsolicited_enabled[0] and station.unsolicited_enabled[1] and station.unsolicited_enabled[2]);
+    _ = (try station.handle(rawRequest(&req, 1, .cold_restart, &.{}), 2, &out)).?;
+    try testing.expect(!station.unsolicited_enabled[0] and !station.unsolicited_enabled[1] and !station.unsolicited_enabled[2]);
+}
+
+test "mutation: freeze takes counts up to the counter total, copies flags and raises the frozen event" {
+    var counters: [3]Counter = undefined;
+    for (&counters, 0..) |*p, i| p.* = .{ .value = @intCast(10 + i), .class = null, .flags = .{ .online = true } };
+    var frozen: [2]FrozenCounter = undefined;
+    for (&frozen) |*p| p.* = .{ .value = 0, .class = .class1, .flags = .{ .online = false } };
+    var storage: [8]Event = undefined;
+    var station = Outstation.init(.{}, .{ .counters = &counters, .frozen_counters = &frozen }, EventBuffer.init(&storage));
+    var out: [64]u8 = undefined;
+    var req: [16]u8 = undefined;
+    // Count 3 = every counter: accepted (only 2 frozen counters exist: the extra counter is ignored, not indexed).
+    const r = (try station.handle(rawRequest(&req, 0, .immediate_freeze, &.{ 20, 0, 0x07, 3 }), 1, &out)).?;
+    try testing.expect(!(try responseIin(r.fragment)).parameter_error);
+    try testing.expectEqual(@as(u32, 10), frozen[0].value);
+    try testing.expectEqual(@as(u32, 11), frozen[1].value);
+    try testing.expect(frozen[0].flags.online and frozen[1].flags.online);
+    try testing.expectEqual(@as(usize, 2), station.events.countOf(.class1));
+    // Count 4 is more than there are.
+    const r2 = (try station.handle(rawRequest(&req, 1, .immediate_freeze, &.{ 20, 0, 0x07, 4 }), 2, &out)).?;
+    try testing.expect((try responseIin(r2.fragment)).parameter_error);
+}
+
+test "mutation: ASSIGN_CLASS maps variations 2, 3, 4 to classes 1, 2, 3 and checks its ranges exactly" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    var out: [64]u8 = undefined;
+    var req: [16]u8 = undefined;
+    const cls = [_]struct { v: u8, c: EventClass }{ .{ .v = 2, .c = .class1 }, .{ .v = 3, .c = .class2 }, .{ .v = 4, .c = .class3 } };
+    for (cls) |k| {
+        for (&fix.binaries) |*p| p.class = null;
+        const r = (try station.handle(rawRequest(&req, 0, .assign_class, &.{ 60, k.v, 0x06, 1, 0, 0x06 }), 1, &out)).?;
+        try testing.expect(!(try responseIin(r.fragment)).parameter_error);
+        for (fix.binaries) |p| try testing.expectEqual(@as(?EventClass, k.c), p.class);
+    }
+    // Count 2 of 6: only the first two.
+    for (&fix.binaries) |*p| p.class = null;
+    _ = (try station.handle(rawRequest(&req, 0, .assign_class, &.{ 60, 2, 0x06, 1, 0, 0x07, 2 }), 1, &out)).?;
+    try testing.expectEqual(@as(?EventClass, .class1), fix.binaries[1].class);
+    try testing.expectEqual(@as(?EventClass, null), fix.binaries[2].class);
+    // A range of exactly one point is fine; one past the last point is not.
+    const one = (try station.handle(rawRequest(&req, 0, .assign_class, &.{ 60, 3, 0x06, 1, 0, 0x00, 2, 2 }), 1, &out)).?;
+    try testing.expect(!(try responseIin(one.fragment)).parameter_error);
+    try testing.expectEqual(@as(?EventClass, .class2), fix.binaries[2].class);
+    const past = (try station.handle(rawRequest(&req, 0, .assign_class, &.{ 60, 3, 0x06, 1, 0, 0x00, 0, 6 }), 1, &out)).?;
+    try testing.expect((try responseIin(past.fragment)).parameter_error);
+}
+
+test "mutation: a binary value stored into an analog point is 1.0" {
+    var fix = Fixture{};
+    var station = fix.station(.{});
+    station.update(.analog_input, 0, .{ .binary = true }, 1);
+    try testing.expectEqual(@as(f64, 1), fix.analogs[0].value);
+    station.update(.analog_input, 0, .{ .binary = false }, 2);
+    try testing.expectEqual(@as(f64, 0), fix.analogs[0].value);
+}
