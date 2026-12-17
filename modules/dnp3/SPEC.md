@@ -6,7 +6,7 @@
 
 **Scope:** mvp — opendnp3 3.1.2 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-17 (2087/2209, 42 eq) · src 9f845b305f97a8ff
+**Audit:** review 2026-09-02 · mutation 2026-12-17 (2202/2262, 57 eq) · src d0a43f1f69e8ea4d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DNP3_FUZZ: `dnp3-fragment` and `dnp3-session` over the structured hostile-field generator, plus damaged genuine reads and damaged link frames; `dnp3-sa` Secure Authentication wrap / MAC / g120 objects as an oracle; 2026-11-19 `dnp3-sa` extended to the SAv5 status-bound wrap, 4 × 50,000 seeds clean) · ct 2026-11-19 (ctgrind: SA session key through every MAC + reply MAC 0; update/session keys through key wrap 2 = aeskw integrity verdict; SAv5 status-bound wrap `keys5` 6 = the same verdict per call site, see "Key-wrap layout")
 **Performance:** not measured
@@ -496,7 +496,7 @@ foreign SA master computes the same.
 
 ## Verification
 
-- **Mutation 2026-12-17.** 2087 of 2209 mutants killed, 42 argued equivalent, 80 open (Backlog). The pass added tests for the master scheduler, command wire format and retry state, `Measurements`, the event buffer, IIN bits, the unsolicited path, READ parsing and event selection, restart, freeze and ASSIGN_CLASS.
+- **Mutation 2026-12-17 (after the in-flight fix `8beb6fdfd`).** The 66 delta mutants over the per-event marks (`EventBuffer.push/markInFlight/retire/release*`, `abandonSolicited`, `unsentCount`, `emitEvents`, `onConfirm`, the READ event cursor) all died. 13 earlier mutants whose code the fix replaced left the table (VOID); of the other 20 that leaned on the old bookkeeping one is equivalent (the `len == in_flight` pre-check). The last 77 open ids died to new tests (exact-fit fragment sweeps with sizes computed from the wire format, the command reply sizes, restart and delay-measure sizes, the select-expiry peer, an analog hook verdict, the Session broadcast and link-confirm frames, SA message counters) or are argued equivalent; 3 stay open (Backlog). Total 2262 after the 13 voids and 66 new ids. Earlier pass: 2087 of 2209 killed, 42 equivalent, 80 open. The pass added tests for the master scheduler, command wire format and retry state, `Measurements`, the event buffer, IIN bits, the unsolicited path, READ parsing and event selection, restart, freeze and ASSIGN_CLASS.
 - **Run:** `scripts/modtest dnp3` (the same suite as `zig build test-dnp3`, optionally with
   `-Doptimize=ReleaseFast`). Offline: the interop captures are in-tree goldens, no peer is needed.
 - **Test classes by area.** `link`: CRC catalogue check value and known-answer vectors, control-octet
@@ -593,7 +593,7 @@ foreign SA master computes the same.
 ## Backlog / deferred
 
 - **Event in-flight bookkeeping (found 2026-12-17 by the mutation tests, being redesigned).** `EventBuffer.in_flight` is a prefix count, but what a response emits is not always a prefix. Two symptoms: an unsolicited response re-emits events a solicited response already has in flight (and `in_flight` can exceed `len`); after the master CONFIRMs the first fragment of a multi-fragment event read, the next fragment skips `events_sent` events that were never sent (the confirm retired the sent ones from the buffer), ends with FIN and leaves them buffered.
-- **Mutation, 80 open (2026-12-17).** The master half is done (every mutant killed or argued equivalent). Left in `outstation.zig`, all test gaps and none a known defect, in these groups: SA message counters and the select-expiry peer (1722, 1738-1740, 2085, 2086, 1630, 1645-1650, 1651-1652, 2097, 2105, 2129, 2130: need a Secure Authentication rig and the select timer), exact-fit buffer boundaries of the g121, g34 and static-run emitters (1601-1612, 1909-1950), the event emitter's exact-fit and relative-time boundaries (1621, 1963, 1973, 1979-1983), the WRITE/command buffer fits (1623-1629, 2041-2072), the `Session` link-confirm and retransmit state (1653-1662, 2180-2206), and the freeze touched-flag (2136).
+- **Mutation, 3 open (2026-12-17, after the in-flight fix).** `doCommand` (mutants 1627, 2047): the echo-header bound `pos + header_bytes.len > out.len` only decides whether BufferTooSmall comes before or after the command has executed. Open design question: should a command be refused before it executes when its reply cannot be built? Mutant 1973 (wide event header reservation) is OPEN because main's fix 0ee445c3b changed that line; it is re-run in the post-fix delta. The emitRun mutants 1944, 1950, 1963 were run before main's fix 481e2ba5c and need a re-run over the new code.
 
 - *BOUNCED (paywalled):* **Secure Authentication, what the outstation integration leaves out** (the object layouts and procedures are in IEEE 1815-2012 Annex A / SAv5-SAv6 text, which is paywalled and not in hand): the SAv5/SAv6
   asymmetric update-key change (g120 v8/v10-v15), the g122 security-statistic *events* (g121 reads
