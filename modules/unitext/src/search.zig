@@ -12,8 +12,9 @@
 //! starts on a code point whose fold is not empty and takes in the
 //! nonspacing marks that follow its last code point (they fold to nothing),
 //! so `Cafe\u{301}` matched by `cafe` is highlighted whole. A needle that
-//! ends inside one code point's fold takes that code point (`s` in `ß`,
-//! which folds to `ss`), as a LIKE over the folded text finds it. Ill-formed
+//! starts or ends inside one code point's fold takes that code point (`s`
+//! in `ß`, which folds to `ss`; `se` in `Straße` is `ße`, `eu` in `Œuvre` is
+//! `Œu`), as a LIKE over the folded text finds it. Ill-formed
 //! bytes compare as themselves. Per code point folding differs from folding
 //! the whole string only where NFC composes two code points that are not a
 //! base and a nonspacing mark (Hangul jamo, some Indic vowel signs).
@@ -66,31 +67,48 @@ pub fn findFolded(haystack: []const u8, needle: *const FoldedNeedle, from: usize
     const nd = needle.slice();
     if (nd.len == 0) return null;
     var fb: [fold_max]u8 = undefined;
+    var first_fb: [fold_max]u8 = undefined;
     var start = from;
     while (start < haystack.len) {
         const first = utf8.step(haystack, start);
         defer start += first.len;
-        var j = start;
-        var k: usize = 0;
-        while (k < nd.len and j < haystack.len) {
-            const st = utf8.step(haystack, j);
-            const f = foldOne(haystack[j..][0..st.len], st, &fb);
-            if (j == start and f.len == 0) break; // a match does not start on a mark
-            const m = @min(f.len, nd.len - k);
-            if (!std.mem.eql(u8, f[0..m], nd[k..][0..m])) break;
-            k += m;
-            j += st.len;
+        // A match does not start on a mark (its fold is empty), but it may
+        // start at any code point of a longer fold: `se` in `ße` (`sse`).
+        // Never inside one: U+0080's fold `C2 80` does not hold a lone `80`.
+        const first_fold = foldOne(haystack[start..][0..first.len], first, &first_fb);
+        for (0..first_fold.len) |skip| {
+            if (skip > 0 and first_fold[skip] & 0xC0 == 0x80) continue;
+            if (matchFrom(haystack, start, first_fold[skip..], first.len, nd, &fb)) |end|
+                return .{ .start = start, .end = end };
         }
-        if (k < nd.len) continue;
-        // take in the marks that fold to nothing after the last code point
-        while (j < haystack.len) {
-            const st = utf8.step(haystack, j);
-            if (foldOne(haystack[j..][0..st.len], st, &fb).len != 0) break;
-            j += st.len;
-        }
-        return .{ .start = start, .end = j };
     }
     return null;
+}
+
+/// Whether `nd` matches the folded haystack from `head` (the rest of the
+/// fold of the code point at `start`, `head_len` bytes long in the
+/// haystack) onwards; the end of the range, marks after it taken in.
+fn matchFrom(haystack: []const u8, start: usize, head: []const u8, head_len: usize, nd: []const u8, fb: *[fold_max]u8) ?usize {
+    const m0 = @min(head.len, nd.len);
+    if (!std.mem.eql(u8, head[0..m0], nd[0..m0])) return null;
+    var k = m0;
+    var j = start + head_len;
+    while (k < nd.len) {
+        if (j >= haystack.len) return null;
+        const st = utf8.step(haystack, j);
+        const f = foldOne(haystack[j..][0..st.len], st, fb);
+        const m = @min(f.len, nd.len - k);
+        if (!std.mem.eql(u8, f[0..m], nd[k..][0..m])) return null;
+        k += m;
+        j += st.len;
+    }
+    // take in the marks that fold to nothing after the last code point
+    while (j < haystack.len) {
+        const st = utf8.step(haystack, j);
+        if (foldOne(haystack[j..][0..st.len], st, fb).len != 0) break;
+        j += st.len;
+    }
+    return j;
 }
 
 /// Longest fold of one code point: unaccent gives at most 3 ASCII letters
@@ -98,9 +116,14 @@ pub fn findFolded(haystack: []const u8, needle: *const FoldedNeedle, from: usize
 /// after NFC; casefold of that is at most 3 code points per code point.
 const fold_max = 64;
 
-/// `casefold(unaccent(cp))` into `out`; the bytes themselves when ill-formed
-/// (or, never expected, when a step runs out of room).
+/// `casefold(unaccent(cp))` into `out`; the bytes themselves when ill-formed.
+/// The fallback for a step that runs out of room never fires: the test
+/// "foldOne: every code point folds within its buffers" walks all of them.
 fn foldOne(bytes: []const u8, st: utf8.Step, out: *[fold_max]u8) []const u8 {
+    return foldChecked(bytes, st, out) catch bytes;
+}
+
+fn foldChecked(bytes: []const u8, st: utf8.Step, out: *[fold_max]u8) ![]const u8 {
     if (!st.valid) return bytes;
     if (st.cp < 0x80) {
         out[0] = std.ascii.toLower(@intCast(st.cp));
@@ -110,10 +133,26 @@ fn foldOne(bytes: []const u8, st: utf8.Step, out: *[fold_max]u8) []const u8 {
     var fba: std.heap.FixedBufferAllocator = .init(&scratch);
     var mid_buf: [fold_max]u8 = undefined;
     var mid: std.Io.Writer = .fixed(&mid_buf);
-    unaccent_mod.unaccentTo(fba.allocator(), &mid, bytes, .{}) catch return bytes;
+    try unaccent_mod.unaccentTo(fba.allocator(), &mid, bytes, .{});
     var w: std.Io.Writer = .fixed(out);
-    case.casefoldTo(&w, mid.buffered(), .{}) catch return bytes;
+    try case.casefoldTo(&w, mid.buffered(), .{});
     return w.buffered();
+}
+
+test "foldOne: every code point folds within its buffers" {
+    var out: [fold_max]u8 = undefined;
+    var enc: [4]u8 = undefined;
+    var cp: u21 = 0x80;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        if (cp >= 0xD800 and cp <= 0xDFFF) continue;
+        const n = std.unicode.utf8Encode(cp, &enc) catch unreachable;
+        const st = utf8.step(enc[0..n], 0);
+        try std.testing.expect(st.valid and st.len == n);
+        _ = foldChecked(enc[0..n], st, &out) catch |e| {
+            std.debug.print("U+{X:0>4}: {t}\n", .{ cp, e });
+            return e;
+        };
+    }
 }
 
 fn expectMatch(haystack: []const u8, needle: []const u8, want: ?[]const u8) !void {
@@ -150,6 +189,16 @@ test "findFolded: expansions, from, ill-formed bytes" {
     try expectMatch("Straße", "ss", "ß");
     try expectMatch("Straße", "s", "S");
     try expectMatch("Œuvre", "oeu", "Œu");
+    // a match may start inside a code point's fold, as LIKE over the folded text finds it
+    try expectMatch("Straße", "se", "ße");
+    try expectMatch("Straße", "sse", "ße");
+    try expectMatch("STRASSE", "se", "SE");
+    try expectMatch("Œuvre", "eu", "Œu");
+    try expectMatch("Œuvre", "e", "Œ");
+    try expectMatch("ﬁle", "ile", "ﬁle");
+    try expectMatch("aßb", "sb", "ßb");
+    try expectMatch("aßb", "ssb", "ßb");
+    try expectMatch("aßb", "sss", null);
     const n = try FoldedNeedle.init("ab");
     const h = "AB xx ab";
     const m1 = findFolded(h, &n, 0).?;
@@ -193,7 +242,8 @@ test "FoldedNeedle: capacity" {
 test "findFolded agrees with a find in the whole-string fold (random strings)" {
     const a = std.testing.allocator;
     const unitext_unaccent = unaccent_mod.unaccent;
-    const pieces = [_][]const u8{ "a", "A", "b", "e", "E", "á", "Á", "č", "Č", "ł", "\u{301}", "\u{30C}", " ", "x" };
+    // expansions (ß → ss, Œ → oe, ﬁ → fi) put matches that start or end inside one code point's fold
+    const pieces = [_][]const u8{ "a", "A", "b", "e", "E", "á", "Á", "č", "Č", "ł", "\u{301}", "\u{30C}", " ", "x", "s", "S", "ß", "o", "Œ", "œ", "f", "i", "ﬁ" };
     var prng = std.Random.DefaultPrng.init(0x5ea7c4);
     const r = prng.random();
     var hb: [64]u8 = undefined;
