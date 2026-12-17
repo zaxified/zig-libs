@@ -27,6 +27,10 @@
 //! An error returned by the handler from `.connected`, `.notification` or
 //! `.idle` ends the session as a connection failure does (and is reported
 //! by `.disconnected`); one from `.disconnected` is ignored.
+//!
+//! Everything an event points to (the connection, the notification, the
+//! failure's message) is valid only during that handler call: copy what
+//! outlives it.
 
 const std = @import("std");
 const pg = @import("pg");
@@ -63,7 +67,8 @@ pub const Options = struct {
 
 pub const Failure = struct {
     err: anyerror,
-    /// The server's or the connect attempt's own words, when there are any.
+    /// The server's or the connect attempt's own words, when there are any:
+    /// at most 256 bytes (cut on a UTF-8 boundary), valid during the call.
     message: []const u8,
 };
 
@@ -89,6 +94,9 @@ pub const Listener = struct {
     up: std.atomic.Value(bool) = .init(false),
     /// Sessions that connected, the first included.
     sessions: std.atomic.Value(u64) = .init(0),
+    /// Notifications `pg` dropped because more than
+    /// `Config.max_pending_notifications` waited (summed over sessions).
+    dropped: std.atomic.Value(u64) = .init(0),
 
     /// `cfg` must outlive the listener.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, cfg: *const pg.Config, opts: Options, handler: Handler) Listener {
@@ -130,6 +138,14 @@ pub const Listener = struct {
         return l.up.load(.acquire);
     }
 
+    /// Notifications lost on live sessions because the connection's queue was
+    /// full (`Config.max_pending_notifications`): when it grows, what the
+    /// handler saw is incomplete and it should catch up as after `.connected`.
+    /// Safe from any task.
+    pub fn notificationsDropped(l: *const Listener) u64 {
+        return l.dropped.load(.acquire);
+    }
+
     fn pause(l: *Listener, d: Duration) std.Io.Cancelable!void {
         const deadline = std.Io.Clock.Timestamp.fromNow(l.io, .{ .raw = d, .clock = .awake });
         while (!l.stopping.load(.acquire)) {
@@ -150,9 +166,15 @@ pub const Listener = struct {
             msg.* = copy(msg_buf, se.messageText());
         };
         for (l.opts.channels) |ch| {
-            var buf: [320]u8 = undefined;
-            _ = try c.exec(try listenSql(c, &buf, ch), .{});
+            // any length: PostgreSQL itself cuts a channel name to 63 bytes (with a NOTICE),
+            // and NOTIFY cuts it the same way
+            var aw: std.Io.Writer.Allocating = .init(l.gpa);
+            defer aw.deinit();
+            try listenSql(c, &aw.writer, ch);
+            _ = try c.exec(aw.written(), .{});
         }
+        const dropped_before = c.notifications_dropped;
+        defer _ = l.dropped.fetchAdd(c.notifications_dropped - dropped_before, .acq_rel);
         l.up.store(true, .release);
         defer l.up.store(false, .release);
         _ = l.sessions.fetchAdd(1, .acq_rel);
@@ -182,11 +204,9 @@ pub const Listener = struct {
 
 /// `LISTEN "<channel>"`, the name quoted as an identifier by the
 /// connection's rules (PQescapeIdentifier).
-fn listenSql(c: *const Conn, buf: []u8, channel: []const u8) ![]const u8 {
-    var w: std.Io.Writer = .fixed(buf);
+fn listenSql(c: *const Conn, w: *std.Io.Writer, channel: []const u8) !void {
     try w.writeAll("LISTEN ");
-    try c.escapeIdentifier(&w, channel);
-    return w.buffered();
+    try c.escapeIdentifier(w, channel);
 }
 
 /// The pause after one more failure in a row: double, at most `max`.
@@ -195,8 +215,10 @@ pub fn nextDelay(d: Duration, max: Duration) Duration {
     return .{ .nanoseconds = @max(d.nanoseconds * 2, 1) };
 }
 
+/// `s` cut to `buf`, never inside a UTF-8 sequence.
 fn copy(buf: []u8, s: []const u8) []const u8 {
-    const n = @min(buf.len, s.len);
+    var n = @min(buf.len, s.len);
+    if (n < s.len) while (n > 0 and s[n] & 0xC0 == 0x80) : (n -= 1) {};
     @memcpy(buf[0..n], s[0..n]);
     return buf[0..n];
 }
@@ -210,6 +232,21 @@ fn copy(buf: []u8, s: []const u8) []const u8 {
 // no server.
 
 const testing = std.testing;
+
+test "copy: a failure message is cut on a UTF-8 boundary, never inside a sequence" {
+    var buf: [4]u8 = undefined;
+    try testing.expectEqualStrings("abcd", copy(&buf, "abcdef"));
+    try testing.expectEqualStrings("abc", copy(&buf, "abc"));
+    // a sequence that ends exactly at the cut stays whole
+    try testing.expectEqualStrings("ab\u{10D}", copy(&buf, "ab\u{10D}d"));
+    try testing.expectEqualStrings("a\u{20AC}", copy(&buf, "a\u{20AC}x"));
+    try testing.expectEqualStrings("\u{1F600}", copy(&buf, "\u{1F600}x"));
+    // a sequence the cut would split is left out whole
+    try testing.expectEqualStrings("abc", copy(&buf, "abc\u{10D}"));
+    try testing.expectEqualStrings("ab", copy(&buf, "ab\u{20AC}"));
+    try testing.expectEqualStrings("a", copy(&buf, "a\u{1F600}"));
+    try testing.expectEqualStrings("", copy(buf[0..0], "x"));
+}
 
 test {
     _ = @import("session_test.zig");

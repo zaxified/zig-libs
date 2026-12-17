@@ -40,6 +40,10 @@ const net = std.Io.net;
 
 const image = "docker.io/library/postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e";
 
+/// Longer than PostgreSQL's 63-byte identifiers (and than the 320-byte LISTEN buffer the
+/// first version had): LISTEN and NOTIFY both cut it to 63 bytes.
+const long_channel: [200]u8 = @splat('q');
+
 var failures: usize = 0;
 
 fn check(ok: bool, comptime what: []const u8, args: anytype) void {
@@ -169,7 +173,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var rec: Recorder = .{ .io = io };
     var l: pgnotify.Listener = .init(gpa, io, &cfg, .{
-        .channels = &.{ "orders", "Mixed \"Case\"" },
+        .channels = &.{ "orders", "Mixed \"Case\"", &long_channel },
         .reconnect_min = .fromMilliseconds(50),
         .reconnect_max = .fromMilliseconds(400),
         .idle_interval = .fromMilliseconds(200),
@@ -200,8 +204,9 @@ pub fn main(init: std.process.Init) !u8 {
     try exec(c, "NOTIFY orders, 'never'");
     try exec(c, "ROLLBACK");
     try exec(c, "NOTIFY elsewhere, 'not ours'");
+    try exec(c, "NOTIFY " ++ long_channel ++ ", 'l'");
     try exec(c, "NOTIFY orders, 'end'");
-    const want = [_][]const u8{ "orders=a", "Mixed \"Case\"=b", "orders=c", "orders=d1", "orders=d2", "orders=end" };
+    const want = [_][]const u8{ "orders=a", "Mixed \"Case\"=b", "orders=c", "orders=d1", "orders=d2", long_channel[0..63] ++ "=l", "orders=end" };
     try rec.waitFor(1 + want.len);
     for (want, 1..) |w, i| {
         const s = rec.at(i);

@@ -373,7 +373,7 @@ test "idle events come with the connection while up, every interval; none withou
     try rec2.tags(&.{ .connected, .notification, .disconnected });
 }
 
-test "a channel name too long for the LISTEN buffer fails the session, not the process" {
+test "a channel name of any length is LISTENed whole (the server cuts it to 63 bytes, as NOTIFY does)" {
     const long: [400]u8 = @splat('c');
     var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok} };
     defer p.deinit();
@@ -382,8 +382,9 @@ test "a channel name too long for the LISTEN buffer fails the session, not the p
     var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{&long}), .{ .ctx = &rec, .call = Rec.call });
     rec.l = &l;
     l.run();
-    try rec.tags(&.{.disconnected});
-    try testing.expectEqual(@as(u64, 0), l.sessions.load(.acquire));
+    try rec.tags(&.{ .connected, .disconnected }); // the script's stream ends after LISTEN
+    try testing.expectEqual(@as(u64, 1), l.sessions.load(.acquire));
+    try testing.expect(p.sent("LISTEN \"" ++ long ++ "\""));
 }
 
 const StopAfter = struct {
