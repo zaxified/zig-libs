@@ -114,10 +114,22 @@ pub const Collator = struct {
     /// The CLDR root order (what an unknown language gets).
     pub const root: Collator = .{};
 
-    /// The collator for `locale` (BCP 47 `cs-CZ` or POSIX `cs_CZ.UTF-8`; `-u-` extensions are
-    /// ignored). A language without a CLDR tailoring sorts as root.
+    /// The collator for `locale` (BCP 47 `cs-CZ` or POSIX `cs_CZ.UTF-8`). A language without a
+    /// CLDR tailoring sorts as root.
+    ///
+    /// The collation keywords of a `-u-` extension are applied as ICU applies them, and win over
+    /// `options` (the name is the more specific: PostgreSQL's ICU collations carry them, e.g.
+    /// `und-u-ks-level2`): `ks` (`level1`…`level4`, `identic`) sets the strength, `ka` (`noignore`,
+    /// `shifted`) the alternate handling. Keywords naming a setting this module does not apply
+    /// are `UnsupportedLocale`, never approximated: `co` other than `standard`, `kn`, `kf`, `kc`,
+    /// `kb`, `kh` other than `false`, `kr`, `kv` other than `punct`, `vt`. Other
+    /// `-u-` keys (`ca`, `nu`, …), `-t-` and `-x-` (`cs-CZ-x-icu`) do not change the order and are
+    /// ignored. ICU's `@key=value` form takes only `collation=standard`; a glibc modifier
+    /// (`@euro`) is ignored.
     pub fn init(locale_name: []const u8, options: Options) Error!Collator {
-        return .{ .tailoring = try resolve(locale_name), .options = options };
+        var opts = options;
+        try applyKeywords(locale_name, &opts);
+        return .{ .tailoring = try resolve(locale_name), .options = opts };
     }
 
     /// The CLDR locale whose rules apply ("cs"), or "root".
@@ -236,6 +248,77 @@ fn find(tag: []const u8) ?*const tl.Tailoring {
 fn parentOf(tag: []const u8) ?[]const u8 {
     for (tl.parents) |p| if (std.mem.eql(u8, p[0], tag)) return p[1];
     return null;
+}
+
+/// The collation keywords of `name` (see `Collator.init`) applied to `opts`.
+fn applyKeywords(name: []const u8, opts: *Options) Error!void {
+    // ICU's `@key=value;…` (and glibc's `@modifier`)
+    if (std.mem.findScalar(u8, name, '@')) |at| {
+        var kws = std.mem.tokenizeScalar(u8, name[at + 1 ..], ';');
+        while (kws.next()) |kw| {
+            const eq = std.mem.findScalar(u8, kw, '=') orelse continue; // `@euro`
+            if (!std.ascii.eqlIgnoreCase(kw[0..eq], "collation") or
+                !std.ascii.eqlIgnoreCase(kw[eq + 1 ..], "standard")) return error.UnsupportedLocale;
+        }
+    }
+    const end = std.mem.findAny(u8, name, ".@") orelse name.len;
+    var it = std.mem.tokenizeAny(u8, name[0..end], "-_");
+    var in_u = false;
+    var key: ?[]const u8 = null; // the open keyword
+    var values: usize = 0;
+    while (it.next()) |sub| {
+        if (sub.len == 1) { // a singleton: `u`, `t`, `x`, …
+            if (key) |k| try applyKeyword(k, null, values, opts);
+            key = null;
+            if (std.ascii.toLower(sub[0]) == 'x') return; // private use: the rest is opaque
+            in_u = std.ascii.toLower(sub[0]) == 'u';
+            continue;
+        }
+        if (!in_u) continue;
+        if (sub.len == 2) { // a new key
+            if (key) |k| try applyKeyword(k, null, values, opts);
+            key = sub;
+            values = 0;
+        } else if (key) |k| { // a value of the open key (an attribute before any key is skipped)
+            try applyKeyword(k, sub, values, opts);
+            values += 1;
+        }
+    }
+    if (key) |k| try applyKeyword(k, null, values, opts);
+}
+
+/// One `-u-` keyword: `value` null closes the key (`values` values were seen; none means `true`).
+fn applyKeyword(key: []const u8, value: ?[]const u8, values: usize, opts: *Options) Error!void {
+    const eq = std.ascii.eqlIgnoreCase;
+    if (value == null) {
+        if (values > 0) return;
+        // a key without a value means `true`
+        for ([_][]const u8{ "co", "ks", "ka", "kn", "kf", "kc", "kb", "kh", "kr", "kv", "vt" }) |k|
+            if (eq(key, k)) return error.UnsupportedLocale;
+        return;
+    }
+    const v = value.?;
+    if (values > 0) { // a second value: only `kr` (refused anyway) and non-collation keys have them
+        for ([_][]const u8{ "co", "ks", "ka", "kn", "kf", "kc", "kb", "kh", "kv", "kr", "vt" }) |k|
+            if (eq(key, k)) return error.UnsupportedLocale;
+        return;
+    }
+    if (eq(key, "co")) {
+        if (!eq(v, "standard")) return error.UnsupportedLocale;
+    } else if (eq(key, "ks")) {
+        opts.strength = if (eq(v, "level1")) .primary else if (eq(v, "level2")) .secondary else if (eq(v, "level3"))
+            .tertiary
+        else if (eq(v, "level4")) .quaternary else if (eq(v, "identic")) .identical else return error.UnsupportedLocale;
+    } else if (eq(key, "ka")) {
+        opts.alternate = if (eq(v, "noignore")) .non_ignorable else if (eq(v, "shifted")) .shifted else return error.UnsupportedLocale;
+    } else if (eq(key, "kn") or eq(key, "kf") or eq(key, "kc") or eq(key, "kb") or eq(key, "kh")) {
+        if (!eq(v, "false")) return error.UnsupportedLocale;
+    } else if (eq(key, "kv")) {
+        if (!eq(v, "punct")) return error.UnsupportedLocale;
+    } else if (eq(key, "kr") or eq(key, "vt")) {
+        return error.UnsupportedLocale;
+    }
+    // `kk` (normalization: this module always normalizes) and non-collation keys: no effect
 }
 
 /// `cs_CZ.UTF-8@euro` -> `cs-CZ`; `SR-latn-rs` -> `sr-Latn-RS`; stops at `-u-`, `-x-`, `-t-`.

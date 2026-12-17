@@ -56,7 +56,13 @@ ICU's sort-key byte format. Each is refused or absent, never approximated.
   Stream-Safe Text Format); usually the first level decides.
 - **Locale names.** BCP 47 or POSIX (`cs_CZ.UTF-8@euro`), case-insensitive; subtags are dropped
   from the end until a tailored or refused locale is found; CLDR parentLocales (`nb`, `nn` → `no`)
-  apply; extensions (`-u-…`) are ignored.
+  apply. **`-u-` collation keywords (2026-12-17, review):** `ks` (`level1`…`level4`,
+  `identic`) and `ka` (`noignore`, `shifted`) are applied and win over `Options` (PostgreSQL's
+  ICU collation names carry them: `und-u-ks-level2`); a keyword naming a setting not applied
+  here (`co` ≠ `standard`, `kn`/`kf`/`kc`/`kb`/`kh` ≠ `false`, `kr`, `kv` ≠ `punct`, `vt`) is
+  `UnsupportedLocale`, as are ICU `@key=value` keywords other than `collation=standard`.
+  Non-collation `-u-` keys, `-t-`, `-x-` (`cs-CZ-x-icu`) and a glibc `@modifier` have no effect.
+  Before this the whole extension was dropped, so `de-u-co-phonebk` silently sorted as `de`.
 - **Ill-formed UTF-8** counts as U+FFFD per maximal subpart (ICU, WHATWG).
 
 ## Limits and refusals

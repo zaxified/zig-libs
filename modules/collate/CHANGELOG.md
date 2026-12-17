@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-17** — **BEHAVIOURAL (fix, review):** `Collator.init` reads the `-u-` collation keywords instead of dropping the extension: `ks-level1`…`level4`/`identic` and `ka-noignore`/`shifted` set the strength and alternate handling (over `Options`, as PostgreSQL's ICU collation names `und-u-ks-level2` expect); keywords for settings the module does not apply (`co-phonebk`, `kn-true`, `kf-upper`, `kr`, …) and ICU `@collation=search` are `UnsupportedLocale`, as the SPEC promised ("refused or absent, never approximated"). `-x-icu`, `-t-`, other `-u-` keys and `@euro` are unchanged.
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** a test pins the implicit weights of a code point without an entry (UTS #10 §10.1.3) in the sort key; it kills the last two open mutants of the 2026-12-16 audit.
 - **2026-12-16** — New module: language-sensitive string order — the UCA over the CLDR 46 root
   collation (UCA 16.0.0, the data of ICU 76) with the CLDR tailorings ICU applies for 44
