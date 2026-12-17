@@ -4440,3 +4440,691 @@ test "EventData.sync publishes the acknowledged transitions as a three-bit BitSt
     try testing.expectEqual(@as(u8, 0xA0), props[1].value.bit_string.bytes[0]);
     try testing.expectEqual(@as(u32, 0), props[0].value.enumerated);
 }
+
+// ── tests: survivors of the second half of the whole-module mutation run ───
+//
+// Segmentation, the communication-control timer, COV bookkeeping. Requests
+// are injected as raw APDUs so that each test controls the peer, the invoke
+// id and every segment number; the expected values are the clause 5.4 / 13.14
+// / 16.1 rules written out by hand.
+
+fn mbPut(rig: *Rig, from: BipAddress, a: apdu.Apdu) !void {
+    var a_buf: [transport.max_datagram]u8 = undefined;
+    const ab = try apdu.encode(a, &a_buf);
+    var n_buf: [transport.max_datagram]u8 = undefined;
+    const nb = try npdu.encode(.{ .expecting_reply = true }, ab, &n_buf);
+    var d_buf: [transport.max_datagram]u8 = undefined;
+    const d = try bvll.wrap(.original_unicast_npdu, nb, &d_buf);
+    rig.device_ep.inject(from, d);
+}
+
+/// The next datagram the client endpoint received, as an APDU borrowed from `buf`.
+fn mbGet(rig: *Rig, buf: *[transport.max_datagram]u8) !?apdu.Apdu {
+    const d = (try rig.client_ep.transport().recv(buf)) orelse return null;
+    return try apdu.decode((try npdu.decode((try bvll.decode(d.bytes)).npdu().?)).payload.apdu);
+}
+
+fn mbDrain(rig: *Rig) void {
+    var b: [transport.max_datagram]u8 = undefined;
+    while (rig.client_ep.transport().recv(&b) catch null) |_| {}
+}
+
+const MbSeg = struct { inv: u8, svc: types.ConfirmedService, seq: u8, window: u8, more: bool, len: usize };
+
+/// Reads everything the client endpoint has: the segments of ComplexACKs go to
+/// `out`, every other PDU is only counted in `others`. Returns the segment count.
+fn mbSegs(rig: *Rig, out: []MbSeg, others: *usize) !usize {
+    var n: usize = 0;
+    others.* = 0;
+    var b: [transport.max_datagram]u8 = undefined;
+    while (try mbGet(rig, &b)) |a| {
+        switch (a) {
+            .complex_ack => |c| if (c.segment) |s| {
+                out[n] = .{ .inv = c.invoke_id, .svc = c.service, .seq = s.sequence_number, .window = s.window_size, .more = s.more_follows, .len = c.data.len };
+                n += 1;
+            } else {
+                others.* += 1;
+            },
+            else => others.* += 1,
+        }
+    }
+    return n;
+}
+
+const mb_rp_name = [_]u8{ 0x0C, 0x02, 0x00, 0x02, 0x57, 0x19, 0x4D };
+const mb_rp_list = [_]u8{ 0x0C, 0x02, 0x00, 0x02, 0x57, 0x19, 0x4C };
+
+fn mbSeg(rig: *Rig, from: BipAddress, inv: u8, svc: types.ConfirmedService, seq: u8, window: u8, more: bool, data: []const u8) !void {
+    try mbPut(rig, from, .{ .confirmed_request = .{
+        .invoke_id = inv,
+        .service = svc,
+        .segment = .{ .sequence_number = seq, .window_size = window, .more_follows = more },
+        .data = data,
+    } });
+}
+
+fn mbExpectSegAck(rig: *Rig, negative: bool, seq: u8, window: u8, inv: u8) !void {
+    var b: [transport.max_datagram]u8 = undefined;
+    const a = (try mbGet(rig, &b)).?;
+    try testing.expectEqual(negative, a.segment_ack.negative);
+    try testing.expect(a.segment_ack.server);
+    try testing.expectEqual(inv, a.segment_ack.invoke_id);
+    try testing.expectEqual(seq, a.segment_ack.sequence_number);
+    try testing.expectEqual(window, a.segment_ack.actual_window_size);
+}
+
+fn mbRpList(rig: *Rig, from: BipAddress, inv: u8, max: apdu.MaxApdu, segs: apdu.MaxSegments) !void {
+    try mbPut(rig, from, .{ .confirmed_request = .{
+        .segmented_response_accepted = true,
+        .max_segments = segs,
+        .max_apdu = max,
+        .invoke_id = inv,
+        .service = .read_property,
+        .data = &mb_rp_list,
+    } });
+}
+
+/// A Device object whose `object_list` is `n` arbitrary octets, stored raw.
+const MbBig = struct {
+    buf: [3000]u8 = @splat(0xA5),
+    props: [3]Property = undefined,
+    objects: [1]Object = undefined,
+
+    fn wire(self: *MbBig, n: usize) []Object {
+        self.props = .{
+            .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .device, .instance = 599 } } },
+            .{ .id = .object_name, .value = .{ .string = "BIG" } },
+            .{ .id = .object_list, .value = .{ .raw = self.buf[0..n] } },
+        };
+        self.objects = .{.{ .id = .{ .type = .device, .instance = 599 }, .properties = &self.props }};
+        return &self.objects;
+    }
+};
+
+test "mutBP segmented request: agreed window, acknowledgement cadence, exact fit, timeout, stray requests" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var buf: [7]u8 = undefined;
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .reassembly = &buf, .segment_window = 2, .segment_timeout_ms = 100 }, db.wire());
+    const peer = rig.client_ep.address;
+    const other: BipAddress = .{ .ip = .{ 192, 0, 2, 9 } };
+    var rb: [transport.max_datagram]u8 = undefined;
+
+    // Five segments of 2, 1, 1, 1 and 2 octets into a buffer of exactly 7. The sender
+    // offers a window of 4, this device 2: acknowledged after the 2nd and the 4th
+    // segment and after the last one, always saying 2.
+    const parts = [_][]const u8{ mb_rp_name[0..2], mb_rp_name[2..3], mb_rp_name[3..4], mb_rp_name[4..5], mb_rp_name[5..7] };
+    for (parts, 0..) |p, i| {
+        try mbSeg(&rig, peer, 9, .read_property, @intCast(i), 4, i + 1 < parts.len, p);
+        const ev = try dev.poll(@as(u64, i) * 10);
+        switch (i) {
+            0 => {
+                try testing.expectEqual(@as(u8, 2), dev.rx_seg.window);
+                try testing.expect((try mbGet(&rig, &rb)) == null);
+            },
+            1, 3 => try mbExpectSegAck(&rig, false, @intCast(i), 2, 9),
+            2 => try testing.expect((try mbGet(&rig, &rb)) == null),
+            else => {
+                try mbExpectSegAck(&rig, false, 4, 2, 9);
+                const ca = (try mbGet(&rig, &rb)).?;
+                try testing.expectEqual(types.ConfirmedService.read_property, ca.complex_ack.service);
+                try testing.expectEqual(@as(u8, 9), ca.complex_ack.invoke_id);
+                try testing.expect(ev == .read);
+                try testing.expect(!dev.rx_seg.active);
+            },
+        }
+    }
+
+    // A sender offering 1 gets 1 (acknowledged after every segment); one offering 0 gets 1 too.
+    for ([_]u8{ 1, 0 }, 0..) |w, k| {
+        const inv: u8 = 10 + @as(u8, @intCast(k));
+        const t: u64 = 100 + @as(u64, k) * 10;
+        try mbSeg(&rig, peer, inv, .read_property, 0, w, true, mb_rp_name[0..2]);
+        _ = try dev.poll(t);
+        try mbExpectSegAck(&rig, false, 0, 1, inv);
+        try mbSeg(&rig, peer, inv, .read_property, 1, w, false, mb_rp_name[2..7]);
+        _ = try dev.poll(t + 1);
+        try mbExpectSegAck(&rig, false, 1, 1, inv);
+        try testing.expect((try mbGet(&rig, &rb)).?.complex_ack.invoke_id == inv);
+        try testing.expect(!dev.rx_seg.active);
+    }
+
+    // Silence is measured from the last segment that arrived, and expires at exactly the timeout.
+    try mbSeg(&rig, peer, 12, .read_property, 0, 4, true, mb_rp_name[0..2]);
+    _ = try dev.poll(1000);
+    try mbSeg(&rig, peer, 12, .read_property, 1, 4, true, mb_rp_name[2..3]);
+    _ = try dev.poll(1050);
+    try mbExpectSegAck(&rig, false, 1, 2, 12);
+    _ = try dev.poll(1149);
+    try testing.expect(dev.rx_seg.active);
+    _ = try dev.poll(1150);
+    try testing.expect(!dev.rx_seg.active);
+
+    // A second transfer while one is open, from the same peer or under the same invoke id from
+    // another one, is a different transfer: out of resources, the first stays.
+    try mbSeg(&rig, peer, 13, .read_property, 0, 4, true, mb_rp_name[0..2]);
+    _ = try dev.poll(2000);
+    try mbSeg(&rig, peer, 14, .read_property, 0, 4, true, mb_rp_name[0..2]);
+    var ev = try dev.poll(2001);
+    try testing.expectEqual(types.ErrorCode.abort_other, ev.refused.code);
+    try testing.expectEqual(types.AbortReason.out_of_resources, (try mbGet(&rig, &rb)).?.abort.reason);
+    try testing.expectEqual(@as(u8, 13), dev.rx_seg.invoke_id);
+    try mbSeg(&rig, other, 13, .read_property, 0, 4, true, mb_rp_name[0..2]);
+    ev = try dev.poll(2002);
+    try testing.expectEqual(types.ErrorCode.abort_other, ev.refused.code);
+    try testing.expect(dev.rx_seg.peer.eql(peer));
+
+    // A segment of another service under the same invoke id is out of order: a negative
+    // acknowledgement naming the last good segment, nothing appended.
+    try mbSeg(&rig, peer, 13, .write_property, 1, 4, false, mb_rp_name[2..3]);
+    _ = try dev.poll(2003);
+    try mbExpectSegAck(&rig, true, 0, 2, 13);
+    try testing.expectEqual(@as(usize, 2), dev.rx_seg.len);
+
+    // An Abort ends the transfer only when invoke id and peer both match.
+    try mbPut(&rig, peer, .{ .abort = .{ .invoke_id = 99, .reason = .other } });
+    _ = try dev.poll(2004);
+    try testing.expect(dev.rx_seg.active);
+    try mbPut(&rig, other, .{ .abort = .{ .invoke_id = 13, .reason = .other } });
+    _ = try dev.poll(2005);
+    try testing.expect(dev.rx_seg.active);
+    try mbPut(&rig, peer, .{ .abort = .{ .invoke_id = 13, .reason = .other } });
+    _ = try dev.poll(2006);
+    try testing.expect(!dev.rx_seg.active);
+}
+
+test "mutBP segmented reply: window, acknowledgements, a second transfer after the first" {
+    var rig: Rig = .{};
+    rig.wire();
+    var big: MbBig = .{};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .segmented_responses = true, .segment_window = 2, .segment_timeout_ms = 100, .segment_retries = 1 }, big.wire(2650));
+    const peer = rig.client_ep.address;
+    const other: BipAddress = .{ .ip = .{ 192, 0, 2, 9 } };
+    var out: [8]MbSeg = undefined;
+    var others: usize = 0;
+    var rb: [transport.max_datagram]u8 = undefined;
+
+    // 2650 octets of value are 2659 of data: six segments of 475 (the last 284), window 2.
+    try mbRpList(&rig, peer, 5, .up_to_480, .unspecified);
+    var ev = try dev.poll(0);
+    try testing.expect(ev == .read);
+    var n = try mbSegs(&rig, &out, &others);
+    try testing.expectEqual(@as(usize, 2), n);
+    for (out[0..2], 0..) |s, i| {
+        try testing.expectEqual(@as(u8, 5), s.inv);
+        try testing.expectEqual(@as(u8, @intCast(i)), s.seq);
+        try testing.expectEqual(@as(u8, 2), s.window);
+        try testing.expect(s.more);
+        try testing.expectEqual(@as(usize, 475), s.len);
+    }
+
+    // The reply slot is busy: a second request that needs it is aborted.
+    try mbRpList(&rig, peer, 6, .up_to_480, .unspecified);
+    ev = try dev.poll(1);
+    try testing.expectEqual(types.ErrorCode.abort_other, ev.refused.code);
+    try testing.expectEqual(types.AbortReason.out_of_resources, (try mbGet(&rig, &rb)).?.abort.reason);
+
+    // An acknowledgement for another invoke id, or from another peer, changes nothing.
+    try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 6, .sequence_number = 1, .actual_window_size = 4 } });
+    _ = try dev.poll(2);
+    try mbPut(&rig, other, .{ .segment_ack = .{ .invoke_id = 5, .sequence_number = 1, .actual_window_size = 4 } });
+    _ = try dev.poll(3);
+    try testing.expectEqual(@as(usize, 0), try mbSegs(&rig, &out, &others));
+    try testing.expectEqual(@as(u16, 0), dev.seg.base);
+
+    // Window 1 offered: only the next segment goes out.
+    try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 5, .sequence_number = 1, .actual_window_size = 1 } });
+    _ = try dev.poll(4);
+    n = try mbSegs(&rig, &out, &others);
+    try testing.expectEqual(@as(usize, 1), n);
+    try testing.expectEqual(@as(u8, 2), out[0].seq);
+    try testing.expectEqual(@as(u8, 1), out[0].window);
+    // Window 4 offered, ours is 2: two segments.
+    try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 5, .sequence_number = 2, .actual_window_size = 4 } });
+    _ = try dev.poll(5);
+    n = try mbSegs(&rig, &out, &others);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(u8, 3), out[0].seq);
+    try testing.expectEqual(@as(u8, 4), out[1].seq);
+    // Window 0 offered: still one segment, the last (more follows clear, 284 octets).
+    try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 5, .sequence_number = 4, .actual_window_size = 0 } });
+    _ = try dev.poll(6);
+    n = try mbSegs(&rig, &out, &others);
+    try testing.expectEqual(@as(usize, 1), n);
+    try testing.expectEqual(@as(u8, 5), out[0].seq);
+    try testing.expect(!out[0].more);
+    try testing.expectEqual(@as(usize, 284), out[0].len);
+    // The acknowledgement of the last segment completes it.
+    try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 5, .sequence_number = 5, .actual_window_size = 2 } });
+    ev = try dev.poll(7);
+    try testing.expectEqual(@as(u16, 6), ev.segmented_reply_sent.segments);
+    try testing.expect(!dev.seg.active);
+    // ... and a late one is ignored.
+    try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 5, .sequence_number = 0, .actual_window_size = 2 } });
+    ev = try dev.poll(8);
+    try testing.expect(ev == .none);
+    try testing.expectEqual(@as(usize, 0), try mbSegs(&rig, &out, &others));
+
+    // A second transfer starts from the first segment with its own window: 1409 octets of data,
+    // three segments, two of them at once.
+    big.props[2].value = .{ .raw = big.buf[0..1400] };
+    try mbRpList(&rig, peer, 7, .up_to_480, .unspecified);
+    ev = try dev.poll(20);
+    try testing.expect(ev == .read);
+    n = try mbSegs(&rig, &out, &others);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(u8, 7), out[0].inv);
+    try testing.expectEqual(@as(u8, 0), out[0].seq);
+    // The window is resent exactly at the deadline, not before; then, retries spent, Abort.
+    _ = try dev.poll(119);
+    try testing.expectEqual(@as(usize, 0), try mbSegs(&rig, &out, &others));
+    _ = try dev.poll(120);
+    n = try mbSegs(&rig, &out, &others);
+    try testing.expectEqual(@as(usize, 2), n);
+    try testing.expectEqual(@as(usize, 0), others);
+    _ = try dev.poll(220);
+    try testing.expectEqual(@as(usize, 0), try mbSegs(&rig, &out, &others));
+    try testing.expectEqual(@as(usize, 1), others);
+    try testing.expect(!dev.seg.active);
+}
+
+test "mutBP segmented reply: the retries are granted per transfer and renewed by an acknowledgement" {
+    var rig: Rig = .{};
+    rig.wire();
+    var big: MbBig = .{};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .segmented_responses = true, .segment_window = 2, .segment_timeout_ms = 100, .segment_retries = 1 }, big.wire(1400));
+    const peer = rig.client_ep.address;
+    var out: [8]MbSeg = undefined;
+    var others: usize = 0;
+
+    try mbRpList(&rig, peer, 3, .up_to_480, .unspecified);
+    _ = try dev.poll(0);
+    try testing.expectEqual(@as(usize, 2), try mbSegs(&rig, &out, &others));
+    // The one retry is spent on the first timeout.
+    _ = try dev.poll(100);
+    try testing.expectEqual(@as(usize, 2), try mbSegs(&rig, &out, &others));
+    try testing.expectEqual(@as(usize, 0), others);
+    // An acknowledgement gives it back.
+    try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 3, .sequence_number = 1, .actual_window_size = 4 } });
+    _ = try dev.poll(150);
+    try testing.expectEqual(@as(usize, 1), try mbSegs(&rig, &out, &others));
+    _ = try dev.poll(250);
+    try testing.expectEqual(@as(usize, 1), try mbSegs(&rig, &out, &others));
+    try testing.expectEqual(@as(usize, 0), others);
+    try testing.expect(dev.seg.active);
+}
+
+test "mutBP segmented reply: service, window floor and an Abort that matches invoke id and peer" {
+    var rig: Rig = .{};
+    rig.wire();
+    var big: MbBig = .{};
+    // A configured window of 0 still sends one segment at a time.
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .segmented_responses = true, .segment_window = 0 }, big.wire(1400));
+    const peer = rig.client_ep.address;
+    const other: BipAddress = .{ .ip = .{ 192, 0, 2, 9 } };
+    var out: [8]MbSeg = undefined;
+    var others: usize = 0;
+
+    // ReadPropertyMultiple of the object list: the segments say what service they answer.
+    try mbPut(&rig, peer, .{ .confirmed_request = .{
+        .segmented_response_accepted = true,
+        .max_apdu = .up_to_480,
+        .invoke_id = 4,
+        .service = .read_property_multiple,
+        .data = &.{ 0x0C, 0x02, 0x00, 0x02, 0x57, 0x1E, 0x09, 0x4C, 0x1F },
+    } });
+    _ = try dev.poll(0);
+    const n = try mbSegs(&rig, &out, &others);
+    try testing.expectEqual(@as(usize, 1), n);
+    try testing.expectEqual(types.ConfirmedService.read_property_multiple, out[0].svc);
+    try testing.expectEqual(@as(u8, 4), out[0].inv);
+    try testing.expectEqual(@as(u8, 1), out[0].window);
+
+    try mbPut(&rig, peer, .{ .abort = .{ .invoke_id = 99, .reason = .other } });
+    _ = try dev.poll(1);
+    try testing.expect(dev.seg.active);
+    try mbPut(&rig, other, .{ .abort = .{ .invoke_id = 4, .reason = .other } });
+    _ = try dev.poll(2);
+    try testing.expect(dev.seg.active);
+    try mbPut(&rig, peer, .{ .abort = .{ .invoke_id = 4, .reason = .other } });
+    _ = try dev.poll(3);
+    try testing.expect(!dev.seg.active);
+}
+
+test "mutBP segmented reply: the size at which a reply is segmented, and how many segments a peer accepts" {
+    var rig: Rig = .{};
+    rig.wire();
+    var big: MbBig = .{};
+    var out: [8]MbSeg = undefined;
+    var others: usize = 0;
+    var rb: [transport.max_datagram]u8 = undefined;
+    const peer = rig.client_ep.address;
+
+    // Limit 480: the data (9 octets of framing and the value) fits whole up to 477 octets,
+    // 3 of ComplexACK header included; 478 is segmented into 475 + 3.
+    for ([_]usize{ 468, 469, 941 }) |value_len| {
+        var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .segmented_responses = true }, big.wire(value_len));
+        try mbRpList(&rig, peer, 1, .up_to_480, .unspecified);
+        _ = try dev.poll(0);
+        const n = try mbSegs(&rig, &out, &others);
+        switch (value_len) {
+            468 => {
+                try testing.expectEqual(@as(usize, 0), n);
+                try testing.expectEqual(@as(usize, 1), others);
+            },
+            469 => {
+                try testing.expectEqual(@as(usize, 2), n);
+                try testing.expectEqual(@as(usize, 475), out[0].len);
+                try testing.expectEqual(@as(usize, 3), out[1].len);
+                try testing.expect(!out[1].more);
+            },
+            else => {
+                // 950 octets are exactly two segments, not three.
+                try testing.expectEqual(@as(usize, 2), n);
+                try testing.expectEqual(@as(usize, 475), out[1].len);
+                try testing.expect(!out[1].more);
+            },
+        }
+    }
+
+    // A peer that accepts N segments gets a reply of exactly N, and is refused one more.
+    const Case = struct { segs: apdu.MaxSegments, accepted: usize };
+    const cases = [_]Case{
+        .{ .segs = .two, .accepted = 2 },
+        .{ .segs = .four, .accepted = 4 },
+        .{ .segs = .eight, .accepted = 8 },
+        .{ .segs = .sixteen, .accepted = 16 },
+        .{ .segs = .thirty_two, .accepted = 32 },
+        .{ .segs = .sixty_four, .accepted = 64 },
+    };
+    for (cases) |cs| {
+        var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .segmented_responses = true }, big.wire(cs.accepted * 45 - 9));
+        try mbRpList(&rig, peer, 2, .up_to_50, cs.segs);
+        const ev = try dev.poll(0);
+        try testing.expect(ev == .read);
+        mbDrain(&rig);
+        var dev2 = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .segmented_responses = true }, big.wire(cs.accepted * 45 - 9 + 1));
+        try mbRpList(&rig, peer, 3, .up_to_50, cs.segs);
+        const ev2 = try dev2.poll(0);
+        try testing.expectEqual(types.ErrorCode.abort_buffer_overflow, ev2.refused.code);
+        try testing.expectEqual(types.AbortReason.apdu_too_long, (try mbGet(&rig, &rb)).?.abort.reason);
+        mbDrain(&rig);
+    }
+}
+
+test "mutBP DeviceCommunicationControl: the lapse is now plus the minutes, exact to the millisecond; Reinitialize is served while disabled" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, db.wire());
+    var c = client.DefaultClient.init(rig.client_ep.transport(), .{});
+    const to = rig.device_ep.address;
+
+    _ = try c.deviceCommunicationControl(to, .{ .state = .disable_initiation, .duration_minutes = 2 }, 5000);
+    _ = try dev.poll(5000);
+    try testing.expectEqual(@as(?u64, 5000 + 120_000), dev.comm_until_ms);
+    _ = try dev.poll(124_999);
+    try testing.expectEqual(service.CommunicationState.disable_initiation, dev.comm);
+    _ = try dev.poll(125_000);
+    try testing.expectEqual(service.CommunicationState.enable, dev.comm);
+    try testing.expectEqual(@as(?u64, null), dev.comm_until_ms);
+
+    _ = try c.deviceCommunicationControl(to, .{ .state = .disable }, 130_000);
+    _ = try dev.poll(130_000);
+    _ = try c.reinitializeDevice(to, .{ .state = .warmstart }, 130_001);
+    try testing.expectEqual(service.ReinitializedState.warmstart, (try dev.poll(130_001)).reinitialize.state);
+}
+
+test "mutBP a request in a Forwarded-NPDU is answered to the originating address, not to the BBMD" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, db.wire());
+    const bbmd: BipAddress = .{ .ip = .{ 192, 0, 2, 9 } };
+    var a_buf: [64]u8 = undefined;
+    const ab = try apdu.encode(.{ .confirmed_request = .{ .invoke_id = 21, .service = .read_property, .data = &mb_rp_name } }, &a_buf);
+    var n_buf: [96]u8 = undefined;
+    const nb = try npdu.encode(.{ .expecting_reply = true }, ab, &n_buf);
+    var d_buf: [128]u8 = undefined;
+    const d = try bvll.encode(.{ .forwarded_npdu = .{ .origin = rig.client_ep.address, .npdu = nb } }, &d_buf);
+    rig.device_ep.inject(bbmd, d);
+    _ = try dev.poll(0);
+    var rb: [transport.max_datagram]u8 = undefined;
+    try testing.expectEqual(@as(u8, 21), (try mbGet(&rig, &rb)).?.complex_ack.invoke_id);
+}
+
+fn mbSub(rig: *Rig, dev: anytype, from: BipAddress, process: u32, obj: ObjectId, cancel: bool, confirmed: bool, lifetime: u32, now: u64) !void {
+    var body: [32]u8 = undefined;
+    var w = tag.Writer.init(&body);
+    if (cancel) {
+        try service.SubscribeCov.cancel(process, obj).encode(&w);
+    } else {
+        try (service.SubscribeCov{ .process_id = process, .object = obj, .confirmed = confirmed, .lifetime = lifetime }).encode(&w);
+    }
+    try mbPut(rig, from, .{ .confirmed_request = .{ .invoke_id = 1, .service = .subscribe_cov, .data = w.written() } });
+    _ = try dev.poll(now);
+    mbDrain(rig);
+}
+
+test "mutBP COV: a subscription is identified by process, object and subscriber, in renewal and in cancellation" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, db.wire());
+    const ai: ObjectId = .{ .type = .analog_input, .instance = 5 };
+    const av: ObjectId = .{ .type = .analog_value, .instance = 1 };
+    const peer = rig.client_ep.address;
+    const other: BipAddress = .{ .ip = .{ 192, 0, 2, 9 } };
+
+    try mbSub(&rig, &dev, peer, 7, ai, false, false, 0, 0); // slot 0
+    try mbSub(&rig, &dev, peer, 8, ai, false, false, 0, 0); // another process
+    try mbSub(&rig, &dev, peer, 7, av, false, false, 0, 0); // another object
+    try mbSub(&rig, &dev, other, 7, ai, false, false, 0, 0); // another subscriber
+    try testing.expectEqual(@as(usize, 4), dev.subscriptionCount());
+
+    // Cancelling one of them cancels exactly that one.
+    try mbSub(&rig, &dev, peer, 7, ai, true, false, 0, 1);
+    try testing.expect(!dev.subs[0].active);
+    try testing.expect(dev.subs[1].active and dev.subs[2].active and dev.subs[3].active);
+
+    // A cancelled subscription is not renewed: its slot is only reused as the first free one.
+    try mbSub(&rig, &dev, peer, 8, ai, true, false, 0, 2);
+    try testing.expect(!dev.subs[1].active);
+    try mbSub(&rig, &dev, peer, 8, ai, false, false, 0, 3);
+    try testing.expect(dev.subs[0].active);
+    try testing.expectEqual(@as(u32, 8), dev.subs[0].process_id);
+    try testing.expect(!dev.subs[1].active);
+}
+
+test "mutBP COV lifetime: a request above the limit is granted the limit" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .max_cov_lifetime_s = 60 }, db.wire());
+    const ai: ObjectId = .{ .type = .analog_input, .instance = 5 };
+    try mbSub(&rig, &dev, rig.client_ep.address, 7, ai, false, false, 100, 1000);
+    try testing.expectEqual(@as(?u64, 61_000), dev.subs[0].expires_ms);
+    try mbSub(&rig, &dev, rig.client_ep.address, 7, ai, false, false, 30, 2000);
+    try testing.expectEqual(@as(?u64, 32_000), dev.subs[0].expires_ms);
+}
+
+test "mutBP COV: an acknowledgement or an Abort clears the outstanding notification of its own subscription only" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, db.wire());
+    const ai: ObjectId = .{ .type = .analog_input, .instance = 5 };
+    const peer = rig.client_ep.address;
+
+    try mbSub(&rig, &dev, peer, 7, ai, false, true, 0, 0);
+    try mbSub(&rig, &dev, peer, 8, ai, false, true, 0, 0);
+    // Each confirmed notification took the next invoke id, and remembers it.
+    try testing.expectEqual(@as(?u8, 0), dev.subs[0].outstanding);
+    try testing.expectEqual(@as(?u8, 1), dev.subs[1].outstanding);
+    // Subscription 0 is cancelled: inactive, its record untouched.
+    try mbSub(&rig, &dev, peer, 7, ai, true, false, 0, 1);
+    try testing.expect(!dev.subs[0].active);
+
+    try mbPut(&rig, peer, .{ .simple_ack = .{ .invoke_id = 77, .service = .confirmed_cov_notification } });
+    _ = try dev.poll(2);
+    try testing.expectEqual(@as(?u8, 0), dev.subs[0].outstanding);
+    try testing.expectEqual(@as(?u8, 1), dev.subs[1].outstanding);
+    try mbPut(&rig, peer, .{ .simple_ack = .{ .invoke_id = 0, .service = .confirmed_cov_notification } });
+    _ = try dev.poll(3);
+    try testing.expectEqual(@as(?u8, 0), dev.subs[0].outstanding);
+    try testing.expectEqual(@as(?u8, 1), dev.subs[1].outstanding);
+
+    try mbPut(&rig, peer, .{ .abort = .{ .invoke_id = 55, .reason = .other } });
+    _ = try dev.poll(4);
+    try testing.expectEqual(@as(?u8, 0), dev.subs[0].outstanding);
+    try testing.expectEqual(@as(?u8, 1), dev.subs[1].outstanding);
+    try mbPut(&rig, peer, .{ .abort = .{ .invoke_id = 0, .reason = .other } });
+    _ = try dev.poll(5);
+    try testing.expectEqual(@as(?u8, 0), dev.subs[0].outstanding);
+    try testing.expectEqual(@as(?u8, 1), dev.subs[1].outstanding);
+
+    try mbPut(&rig, peer, .{ .simple_ack = .{ .invoke_id = 1, .service = .confirmed_cov_notification } });
+    _ = try dev.poll(6);
+    try testing.expectEqual(@as(?u8, null), dev.subs[1].outstanding);
+    // A renewal sends the next confirmed notification, and an Abort answers it.
+    try mbSub(&rig, &dev, peer, 8, ai, false, true, 0, 7);
+    try testing.expectEqual(@as(?u8, 2), dev.subs[1].outstanding);
+    try mbPut(&rig, peer, .{ .abort = .{ .invoke_id = 2, .reason = .other } });
+    _ = try dev.poll(8);
+    try testing.expectEqual(@as(?u8, null), dev.subs[1].outstanding);
+}
+
+test "mutBP COV_Increment applies to a Real present_value only; a notification goes to the subscribers of that object" {
+    var rig: Rig = .{};
+    rig.wire();
+    var dprops = [_]Property{
+        .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .device, .instance = 599 } } },
+        .{ .id = .object_name, .value = .{ .string = "D" } },
+    };
+    var xprops = [_]Property{
+        .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .analog_value, .instance = 3 } } },
+        .{ .id = .object_name, .value = .{ .string = "X" } },
+        .{ .id = .present_value, .value = .{ .unsigned = 5 }, .cov_reported = true },
+        .{ .id = .high_limit, .value = .{ .real = 1.0 }, .cov_reported = true },
+        .{ .id = .cov_increment, .value = .{ .real = 10.0 } },
+    };
+    var yprops = [_]Property{
+        .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .analog_value, .instance = 4 } } },
+        .{ .id = .object_name, .value = .{ .string = "Y" } },
+        .{ .id = .present_value, .value = .{ .real = 1.0 }, .cov_reported = true },
+    };
+    var objects = [_]Object{
+        .{ .id = .{ .type = .device, .instance = 599 }, .properties = &dprops },
+        .{ .id = .{ .type = .analog_value, .instance = 3 }, .properties = &xprops },
+        .{ .id = .{ .type = .analog_value, .instance = 4 }, .properties = &yprops },
+    };
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, &objects);
+    const x: ObjectId = .{ .type = .analog_value, .instance = 3 };
+    try mbSub(&rig, &dev, rig.client_ep.address, 7, x, false, false, 0, 0);
+
+    // A non-Real present_value always notifies, whatever the increment.
+    try dev.update(x, .present_value, .{ .unsigned = 6 }, 1);
+    try testing.expectEqual(@as(usize, 1), rig.device_ep.sent_count - 2);
+    // So does any other property, the increment being about the present_value.
+    try dev.update(x, .high_limit, .{ .real = 1.5 }, 2);
+    try dev.update(x, .high_limit, .{ .real = 1.6 }, 3);
+    try testing.expectEqual(@as(usize, 3), rig.device_ep.sent_count - 2);
+    // A change of an object nobody subscribed to notifies nobody.
+    try dev.update(.{ .type = .analog_value, .instance = 4 }, .present_value, .{ .real = 2.0 }, 4);
+    try testing.expectEqual(@as(usize, 3), rig.device_ep.sent_count - 2);
+}
+
+test "mutBP a stray middle segment is aborted as a server, a late acknowledgement leaves the finished transfer alone" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var buf: [16]u8 = undefined;
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .reassembly = &buf }, db.wire());
+    const peer = rig.client_ep.address;
+    var rb: [transport.max_datagram]u8 = undefined;
+
+    // Segment 3 of something never started: Abort invalid-apdu-in-this-state, sent by the server.
+    try mbSeg(&rig, peer, 21, .read_property, 3, 4, true, mb_rp_name[0..2]);
+    const ev = try dev.poll(0);
+    try testing.expect(ev == .unhandled);
+    const ab = (try mbGet(&rig, &rb)).?.abort;
+    try testing.expect(ab.server);
+    try testing.expectEqual(@as(u8, 21), ab.invoke_id);
+    try testing.expectEqual(types.AbortReason.invalid_apdu_in_this_state, ab.reason);
+
+    // A reply of 6 segments (window 2), acknowledged to the end; a repeated acknowledgement
+    // afterwards must not move the (finished) transfer.
+    var big: MbBig = .{};
+    var dev2 = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599, .segmented_responses = true, .segment_window = 2, .segment_timeout_ms = 100 }, big.wire(2650));
+    var out: [8]MbSeg = undefined;
+    var others: usize = 0;
+    try mbRpList(&rig, peer, 5, .up_to_480, .unspecified);
+    _ = try dev2.poll(0);
+    _ = try mbSegs(&rig, &out, &others);
+    for ([_]u8{ 1, 3, 5 }, 1..) |seq, t| {
+        try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 5, .sequence_number = seq, .actual_window_size = 2 } });
+        _ = try dev2.poll(@intCast(t));
+        _ = try mbSegs(&rig, &out, &others);
+    }
+    try testing.expect(!dev2.seg.active);
+    try testing.expectEqual(@as(u16, 6), dev2.seg.base);
+    try mbPut(&rig, peer, .{ .segment_ack = .{ .invoke_id = 5, .sequence_number = 1, .actual_window_size = 2 } });
+    _ = try dev2.poll(10);
+    try testing.expectEqual(@as(u16, 6), dev2.seg.base);
+    try testing.expectEqual(@as(usize, 0), try mbSegs(&rig, &out, &others));
+}
+
+test "mutBP WritePropertyMultiple that cannot be decoded: a Reject when nothing was written, an Error after a write" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, db.wire());
+    const peer = rig.client_ep.address;
+    var rb: [transport.max_datagram]u8 = undefined;
+
+    const garbage = [_]u8{0xFF};
+    try mbPut(&rig, peer, .{ .confirmed_request = .{ .invoke_id = 3, .service = .write_property_multiple, .data = &garbage } });
+    _ = try dev.poll(0);
+    const rj = (try mbGet(&rig, &rb)).?.reject;
+    try testing.expectEqual(types.RejectReason.invalid_tag, rj.reason);
+    try testing.expectEqual(@as(u8, 3), rj.invoke_id);
+
+    // AV 1 present_value := 40.0 (a good write), then garbage.
+    const good_then_bad = [_]u8{ 0x0C, 0x00, 0x80, 0x00, 0x01, 0x1E, 0x09, 0x55, 0x2E, 0x44, 0x42, 0x20, 0x00, 0x00, 0x2F, 0x1F, 0xFF };
+    try mbPut(&rig, peer, .{ .confirmed_request = .{ .invoke_id = 4, .service = .write_property_multiple, .data = &good_then_bad } });
+    _ = try dev.poll(1);
+    const er = (try mbGet(&rig, &rb)).?.err;
+    try testing.expectEqual(@as(u8, 4), er.invoke_id);
+    try testing.expectEqual(types.ConfirmedService.write_property_multiple, er.service);
+    // The first failed write names object instance 4194303 (22 bits set).
+    try testing.expect(std.mem.indexOf(u8, er.extra, &[_]u8{ 0x3F, 0xFF, 0xFF }) != null);
+}
+
+test "mutBP Who-Has: the instance range is inclusive at both ends; GetAlarmSummary takes no arguments" {
+    var rig: Rig = .{};
+    rig.wire();
+    var db = Db.init();
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, db.wire());
+    const peer = rig.client_ep.address;
+    var rb: [transport.max_datagram]u8 = undefined;
+    const obj = [_]u8{ 0x2C, 0x00, 0x80, 0x00, 0x01 };
+    const cases = [_]struct { lo: u8, hi: u8, answer: bool }{
+        .{ .lo = 0x57, .hi = 0x57, .answer = true }, // 599..599
+        .{ .lo = 0x58, .hi = 0x58, .answer = false }, // 600..600
+        .{ .lo = 0x56, .hi = 0x56, .answer = false }, // 598..598
+        .{ .lo = 0x56, .hi = 0x58, .answer = true },
+    };
+    for (cases, 0..) |c, i| {
+        const body = [_]u8{ 0x0A, 0x02, c.lo, 0x1A, 0x02, c.hi } ++ obj;
+        try mbPut(&rig, peer, .{ .unconfirmed_request = .{ .service = .who_has, .data = &body } });
+        const ev = try dev.poll(@intCast(i));
+        try testing.expectEqual(c.answer, ev == .answered_who_has);
+        mbDrain(&rig);
+    }
+
+    try mbPut(&rig, peer, .{ .confirmed_request = .{ .invoke_id = 8, .service = .get_alarm_summary, .data = &[_]u8{0x00} } });
+    _ = try dev.poll(9);
+    const rj = (try mbGet(&rig, &rb)).?.reject;
+    try testing.expectEqual(types.RejectReason.too_many_arguments, rj.reason);
+}
