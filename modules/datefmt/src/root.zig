@@ -98,6 +98,9 @@ pub const LocaleDates = locale_dates.LocaleDates;
 pub const ParseLocaleOptions = locale_dates.ParseLocaleOptions;
 pub const FormatPatternError = locale_dates.FormatPatternError;
 pub const localeDates = locale_dates.localeDates;
+pub const isPartialLocale = locale_dates.isPartialLocale;
+/// Longest text `isPartialLocale` looks for an ending of.
+pub const max_partial_locale = locale_dates.max_partial;
 pub const localeCount = locale_dates.localeCount;
 pub const localeNameAt = locale_dates.localeNameAt;
 pub const formatLocale = locale_dates.formatLocale;
@@ -203,6 +206,34 @@ pub fn isoWeek(parts: DateParts) IsoWeek {
     // out-of-range month/day the quotient leaves u32 (or goes negative): clamp (sweep DF-1).
     const week: u32 = @intCast(std.math.clamp(@divFloor(thursday - ymdToEpochDay(ty, 1, 1), 7) + 1, 0, std.math.maxInt(u32)));
     return .{ .year = ty, .week = week };
+}
+
+/// The week of the year `parts` falls in, for weeks that start on `first`
+/// and a week 1 that is the first week holding at least `min_days` days of
+/// the year (CLDR's `w` with its week year `Y`, Babel `format_date(d, "w")`,
+/// ICU's `WEEK_OF_YEAR`; `LocaleDates.firstWeekday` and `minWeekDays` give
+/// a locale's). A day before week 1 is in the last week of the year
+/// before, a day of the week that is the next year's week 1 in that one.
+/// `isoWeek` is `weekOfYear(parts, .mon, 4)`. `min_days` is clamped to 1..7.
+pub fn weekOfYear(parts: DateParts, first: Weekday, min_days: u32) IsoWeek {
+    const day = ymdToEpochDay(parts.year, parts.month, parts.day);
+    const y = epochDayToYmd(day).year;
+    const md: i64 = std.math.clamp(min_days, 1, 7);
+    const start = week1Start(y, first, md);
+    if (day < start) {
+        const prev = week1Start(y -| 1, first, md);
+        return .{ .year = y -| 1, .week = @intCast(@divFloor(day - prev, 7) + 1) };
+    }
+    if (day >= week1Start(y +| 1, first, md)) return .{ .year = y +| 1, .week = 1 };
+    return .{ .year = y, .week = @intCast(@divFloor(day - start, 7) + 1) };
+}
+
+/// Epoch day week 1 of `year` starts on (`weekOfYear`).
+fn week1Start(year: i32, first: Weekday, min_days: i64) i64 {
+    const jan1 = ymdToEpochDay(year, 1, 1);
+    const into: i64 = first.daysUntil(Weekday.fromNumber(isoWeekday(jan1)).?);
+    // the days of `year` in the week that holds Jan 1: 7 - into
+    return if (7 - into >= min_days) jan1 - into else jan1 - into + 7;
 }
 
 /// Day of the year of `parts`, 1..366 (strftime `%j`, Go `YearDay`, the
@@ -4247,4 +4278,36 @@ test "parseIsoDuration: junk before the P, and a unit letter that does not exist
         try t.expectError(error.InvalidDuration, parseIsoDuration(bad));
         try t.expectError(error.InvalidDuration, parseIsoDurationUnits(bad, 1_000_000));
     }
+}
+
+test "weekOfYear: ISO 8601 is Monday with 4 days, every day of 1990..2060" {
+    var ed = ymdToEpochDay(1990, 1, 1);
+    const end = ymdToEpochDay(2060, 12, 31);
+    while (ed <= end) : (ed += 1) {
+        const p = epochDayToYmd(ed);
+        const a = weekOfYear(p, .mon, 4);
+        const b = isoWeek(p);
+        if (a.week != b.week or a.year != b.year) {
+            std.debug.print("{d}-{d}-{d}: {d}/{d}, ISO {d}/{d}\n", .{ p.year, p.month, p.day, a.week, a.year, b.week, b.year });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "weekOfYear: Sunday weeks with 1 day (US), Friday weeks, min_days 7 and the clamp" {
+    // 2026-01-01 is a Thursday; US week 1 starts Sunday 2025-12-28
+    try std.testing.expectEqual(IsoWeek{ .year = 2026, .week = 1 }, weekOfYear(.{ .year = 2025, .month = 12, .day = 28 }, .sun, 1));
+    try std.testing.expectEqual(IsoWeek{ .year = 2025, .week = 52 }, weekOfYear(.{ .year = 2025, .month = 12, .day = 27 }, .sun, 1));
+    // 2027-01-01 (Friday) is in ISO week 53 of 2026
+    try std.testing.expectEqual(IsoWeek{ .year = 2026, .week = 53 }, weekOfYear(.{ .year = 2027, .month = 1, .day = 1 }, .mon, 4));
+    // whole weeks only: 2026's first full Monday week starts Jan 5
+    try std.testing.expectEqual(IsoWeek{ .year = 2025, .week = 52 }, weekOfYear(.{ .year = 2026, .month = 1, .day = 4 }, .mon, 7));
+    try std.testing.expectEqual(IsoWeek{ .year = 2026, .week = 1 }, weekOfYear(.{ .year = 2026, .month = 1, .day = 5 }, .mon, 7));
+    try std.testing.expectEqual(weekOfYear(.{ .year = 2026, .month = 1, .day = 4 }, .mon, 7), weekOfYear(.{ .year = 2026, .month = 1, .day = 4 }, .mon, 99));
+    try std.testing.expectEqual(weekOfYear(.{ .year = 2026, .month = 1, .day = 4 }, .mon, 1), weekOfYear(.{ .year = 2026, .month = 1, .day = 4 }, .mon, 0));
+    // Friday weeks (MV): 2026-01-01 Thursday is in the week from Friday 2025-12-26
+    try std.testing.expectEqual(IsoWeek{ .year = 2026, .week = 1 }, weekOfYear(.{ .year = 2025, .month = 12, .day = 26 }, .fri, 1));
+    // the year range's ends do not overflow
+    _ = weekOfYear(.{ .year = std.math.maxInt(i32), .month = 12, .day = 31 }, .sun, 1);
+    _ = weekOfYear(.{ .year = std.math.minInt(i32), .month = 1, .day = 1 }, .sat, 7);
 }

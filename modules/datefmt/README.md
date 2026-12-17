@@ -176,7 +176,14 @@ Every locale Babel 2.17 knows (1066): CLDR's short/medium/long/full patterns, mo
 weekday and era names (`LocaleDates.monthName`, `dayName`, `eraName`). `formatPattern` takes a CLDR pattern of your own.
 `parseLocale` reads the locale's numeric order, month names in any case and grammatical case, ISO dates, two-digit
 years (`century_start`) and dates without a year (`default_year`). Checked against Babel's `format_date`/`parse_date`;
-every locale's every style reads back.
+every locale's every style reads back. `isPartialLocale` tells whether typed text can still become such a date (a
+date field's keystroke check: `5. pros` yes, `5. 13. 2026` no). Week data of the locale's region:
+
+```zig
+const w = datefmt.weekOfYear(.{ .year = 2027, .month = 1, .day = 1 }, cs.firstWeekday(), cs.minWeekDays()); // 2026 week 53
+const en = datefmt.localeDates("en").?; // en → US: en.firstWeekday() == .sun, en.minWeekDays() == 1
+_ = cs.weekend(); // Saturday and Sunday
+```
 
 ## Verify
 

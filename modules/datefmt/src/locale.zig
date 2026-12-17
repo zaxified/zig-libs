@@ -8,6 +8,9 @@
 //!   parseLocale   what a person types: the locale's numeric order of day,
 //!                 month and year, month names in any case and grammatical
 //!                 case CLDR has, weekday and era names, ISO `2026-12-05`
+//!   isPartialLocale  whether typed text can still become such a date
+//!   LocaleDates.firstWeekday / minWeekDays / weekend  CLDR week data of the
+//!                 locale's region (2026-12-17)
 //!
 //! Re-exported from `root.zig`. No allocation.
 
@@ -59,6 +62,35 @@ pub const LocaleDates = struct {
     /// Abbreviated era: AD for `year >= 1`, else BC (CLDR's `G`).
     pub fn eraName(self: LocaleDates, year: i32) []const u8 {
         return if (year >= 1) self.row.era_ad else self.row.era_bc;
+    }
+
+    // CLDR week data (`supplemental/weekData`) belongs to a region; a locale
+    // without one has its likely region's (`likelySubtags`: cs → CZ, en → US,
+    // ar → EG), a region CLDR does not list has the world's (001).
+
+    /// The first day of a week: cs Monday, en (US) Sunday, ar (EG) Saturday.
+    pub fn firstWeekday(self: LocaleDates) root.Weekday {
+        return root.Weekday.fromNumber(self.row.week[0]).?;
+    }
+
+    /// The fewest days of a year its week 1 holds (CLDR `minDays`): cs 4
+    /// (ISO 8601's rule), en 1. With `firstWeekday`, the arguments of
+    /// `weekOfYear`.
+    pub fn minWeekDays(self: LocaleDates) u32 {
+        return self.row.week[1];
+    }
+
+    /// The weekend: CLDR's `weekendStart` to `weekendEnd`, both included,
+    /// wrapping past Sunday: cs Saturday and Sunday, he Friday and Saturday,
+    /// fa (IR) Friday alone.
+    pub fn weekend(self: LocaleDates) root.WeekdaySet {
+        var d = root.Weekday.fromNumber(self.row.week[2]).?;
+        const end = root.Weekday.fromNumber(self.row.week[3]).?;
+        var set: root.WeekdaySet = .empty;
+        while (true) : (d = d.next()) {
+            set = set.with(d);
+            if (d == end) return set;
+        }
     }
 };
 
@@ -361,6 +393,110 @@ pub fn parseLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptio
     return p;
 }
 
+/// Longest text `isPartialLocale` looks for an ending of.
+pub const max_partial = 128;
+
+/// Whether `text` can still become a date `parseLocale(…, loc, opts)` reads
+/// once more is typed after it: for a date field that keeps only the
+/// keystrokes that can (numparse's `isPartial` for dates). It answers true
+/// only when it finds such an ending and the whole parses, so a true is
+/// exact. Endings tried: the rest of a month, weekday or era name being
+/// typed (`5. pros` → `5. prosince`), a digit or two for the last number
+/// (`04` makes a year a leap one), one or two more numbers, a month name,
+/// and the rest of an ISO date
+/// (`2026-1` → `2026-11-01`, `20261` → `20261101`). Every prefix of a date
+/// `formatLocale` writes is partial (tested over the sample locales and
+/// every style); an ending nobody types (a five-digit leap year after
+/// `29. 2. 2025`) is not tried. The empty text is partial; text longer than
+/// `max_partial` is partial only when it parses already. No allocation.
+pub fn isPartialLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptions) bool {
+    const text = std.mem.trimStart(u8, text_in, " \t\r\n");
+    if (text.len == 0) return true;
+    if (parseLocale(text, loc, opts)) |_| return true else |_| {}
+    if (text.len > max_partial) return false;
+    var buf: [max_partial + 192]u8 = undefined;
+    if (isoEnding(&buf, text, loc, opts)) return true;
+    if (endings(&buf, text, loc, opts)) return true;
+    // A name being typed: a tail of the text that starts some name, the
+    // name put in its place. Tails start at a character, at most 64 bytes back.
+    var j = text.len;
+    while (j > 0 and text.len - j < 64) {
+        j -= 1;
+        if (text[j] & 0xC0 == 0x80) continue;
+        // a name may start with digits (mn `12-р сар`, ja `12月`)
+        const tail = text[j..];
+        var found = false;
+        for (loc.row.months) |si| {
+            for (cldr.month_sets[si]) |nm| found = found or nameEnding(&buf, text[0..j], tail, nm, loc, opts);
+        }
+        for (loc.row.days) |si| {
+            for (cldr.day_sets[si]) |nm| found = found or nameEnding(&buf, text[0..j], tail, nm, loc, opts);
+        }
+        found = found or nameEnding(&buf, text[0..j], tail, loc.row.era_ad, loc, opts);
+        found = found or nameEnding(&buf, text[0..j], tail, loc.row.era_bc, loc, opts);
+        if (found) return true;
+    }
+    return false;
+}
+
+/// `head` ++ `name` with its endings parses, `tail` being the start of `name`.
+fn nameEnding(buf: []u8, head: []const u8, tail: []const u8, name: []const u8, loc: LocaleDates, opts: ParseLocaleOptions) bool {
+    if (name.len == 0 or allDigits(name) or !startsName(tail, name)) return false;
+    var base: [max_partial + 64]u8 = undefined;
+    if (head.len + name.len > base.len) return false;
+    @memcpy(base[0..head.len], head);
+    @memcpy(base[head.len..][0..name.len], name);
+    return endings(buf, base[0 .. head.len + name.len], loc, opts);
+}
+
+/// `tail` is, case-folded, the start of `name` (all of it, or less).
+fn startsName(tail: []const u8, name: []const u8) bool {
+    var ti: usize = 0;
+    var ni: usize = 0;
+    while (ti < tail.len) {
+        if (ni >= name.len) return false;
+        const tl = std.unicode.utf8ByteSequenceLength(tail[ti]) catch return false;
+        const nl = std.unicode.utf8ByteSequenceLength(name[ni]) catch return false;
+        if (ti + tl > tail.len or ni + nl > name.len) return false;
+        const tc = std.unicode.utf8Decode(tail[ti..][0..tl]) catch return false;
+        const nc = std.unicode.utf8Decode(name[ni..][0..nl]) catch return false;
+        if (fold(tc) != fold(nc)) return false;
+        ti += tl;
+        ni += nl;
+    }
+    return true;
+}
+
+/// `base` with a digit or two more and up to two more fields parses.
+fn endings(buf: []u8, base: []const u8, loc: LocaleDates, opts: ParseLocaleOptions) bool {
+    const month = loc.monthName(1, .wide, .format).?;
+    // `04` after a year makes it a leap one (100·y + 4), `4` is a leap year
+    // too: `29. 2. 2` and `29. 2.` have an ending
+    const digits = [_][]const u8{ "", "1", "01", "04" };
+    const more = [_][]const u8{ "", " 1", " 4", " 1 1", " 1 4", " M", " M 1", " M 4" };
+    for (digits) |dg| for (more) |mo| {
+        var w: std.Io.Writer = .fixed(buf);
+        w.writeAll(base) catch return false;
+        w.writeAll(dg) catch return false;
+        for (mo) |c| (if (c == 'M') w.writeAll(month) else w.writeByte(c)) catch return false;
+        if (parseLocale(w.buffered(), loc, opts)) |_| return true else |_| {}
+    };
+    return false;
+}
+
+/// `text` is the start of an ISO date (`yyyy-mm-dd` or `yyyymmdd`) that a
+/// day and month can finish.
+fn isoEnding(buf: []u8, text: []const u8, loc: LocaleDates, opts: ParseLocaleOptions) bool {
+    const forms = [_][]const u8{ "0000-01-01", "0000-10-10", "0000-10-30", "00000101", "00001010", "00001030" };
+    for (forms) |f| {
+        if (text.len > f.len) continue;
+        @memcpy(buf[0..text.len], text);
+        @memcpy(buf[text.len..f.len], f[text.len..]);
+        if (parseLocale(buf[0..f.len], loc, opts)) |_| return true else |_| {}
+    }
+    return false;
+}
+
 const Num = struct { value: u32, digits: u8 };
 
 fn isoDate(t: []const u8) ?DateParts {
@@ -537,12 +673,27 @@ test "formatLocale and parseLocale: differential against Babel format_date / par
     var lines = std.mem.splitScalar(u8, golden, '\n');
     var formats: usize = 0;
     var parses: usize = 0;
+    var weeks: usize = 0;
     var buf: [256]u8 = undefined;
     while (lines.next()) |line| {
         if (line.len == 0 or line[0] == '#') continue;
         var cols = std.mem.splitScalar(u8, line, '\t');
         const kind = cols.next().?;
         const name = cols.next().?;
+        if (kind[0] == 'W') {
+            // week of year by the locale's week data (Babel "w" / "Y")
+            const loc = localeDates(name) orelse return error.UnknownLocaleInGolden;
+            const date = try isoParts(cols.next().?);
+            const want_week = try std.fmt.parseInt(u32, cols.next().?, 10);
+            const want_year = try std.fmt.parseInt(i32, cols.next().?, 10);
+            const got = root.weekOfYear(date, loc.firstWeekday(), loc.minWeekDays());
+            if (got.week != want_week or got.year != want_year) {
+                std.debug.print("week {s} {d}-{d}-{d}: {d}/{d}, Babel {d}/{d}\n", .{ name, date.year, date.month, date.day, got.week, got.year, want_week, want_year });
+                return error.TestUnexpectedResult;
+            }
+            weeks += 1;
+            continue;
+        }
         const style = try styleOf(cols.next().?);
         const loc = localeDates(name) orelse return error.UnknownLocaleInGolden;
         try testing.expectEqualStrings(name, loc.name());
@@ -570,6 +721,7 @@ test "formatLocale and parseLocale: differential against Babel format_date / par
     }
     try testing.expect(formats > 7000);
     try testing.expect(parses > 800);
+    try testing.expect(weeks > 1500);
 }
 
 test "parseLocale reads back every style of every locale" {
@@ -858,4 +1010,85 @@ test "parseLocale: a literal of the locale's pattern matches case-insensitively"
     var buf: [64]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "5 {s} 2026\u{202F}\u{413}.", .{ru.monthName(12, .wide, .format).?});
     try expectDate(text, ru, .{}, 2026, 12, 5);
+}
+
+test "week data of the locale's region, a locale without one its likely region's" {
+    const cs = localeDates("cs").?;
+    try testing.expectEqual(root.Weekday.mon, cs.firstWeekday());
+    try testing.expectEqual(@as(u32, 4), cs.minWeekDays());
+    try testing.expect(cs.weekend().contains(.sat) and cs.weekend().contains(.sun) and cs.weekend().len() == 2);
+    // en → US: Sunday, 1; en_GB: Monday, 4
+    try testing.expectEqual(root.Weekday.sun, localeDates("en").?.firstWeekday());
+    try testing.expectEqual(@as(u32, 1), localeDates("en").?.minWeekDays());
+    try testing.expectEqual(root.Weekday.mon, localeDates("en_GB").?.firstWeekday());
+    try testing.expectEqual(@as(u32, 4), localeDates("en-GB").?.minWeekDays());
+    // he (IL): Sunday, weekend Friday and Saturday; fa (IR): Saturday, Friday alone
+    try testing.expectEqual(root.Weekday.sun, localeDates("he").?.firstWeekday());
+    try testing.expect(localeDates("he").?.weekend().contains(.fri) and localeDates("he").?.weekend().contains(.sat));
+    try testing.expectEqual(root.Weekday.sat, localeDates("fa").?.firstWeekday());
+    try testing.expectEqual(@as(u32, 1), localeDates("fa").?.weekend().len());
+    try testing.expect(localeDates("fa").?.weekend().contains(.fri));
+    // a region CLDR does not list has the world's, not a parent locale's (Babel: pt_GW gets pt_PT's Sunday)
+    try testing.expectEqual(root.Weekday.mon, localeDates("pt_GW").?.firstWeekday());
+    try testing.expectEqual(root.Weekday.sun, localeDates("pt_PT").?.firstWeekday());
+    // every row: a weekday, 1..7 days, a weekend of 1..7 days
+    for (0..localeCount()) |i| {
+        const l = localeDates(localeNameAt(i)).?;
+        _ = l.firstWeekday();
+        try testing.expect(l.minWeekDays() >= 1 and l.minWeekDays() <= 7);
+        try testing.expect(l.weekend().len() >= 1 and l.weekend().len() <= 7);
+    }
+}
+
+test "isPartialLocale: every prefix of every style's date in the sample locales can still become it" {
+    const names = [_][]const u8{ "cs", "sk", "de", "en", "en_GB", "fr", "es", "pl", "ru", "hu", "ja", "zh", "ko", "ar_EG", "fa", "he", "th", "el", "lt", "ka", "hy", "mn" };
+    const dates = [_]DateParts{
+        .{ .year = 2026, .month = 12, .day = 5 }, .{ .year = 2024, .month = 2, .day = 29 },
+        .{ .year = 905, .month = 6, .day = 3 },
+    };
+    var buf: [256]u8 = undefined;
+    var checked: usize = 0;
+    for (names) |n| {
+        const loc = localeDates(n).?;
+        for ([_]DateStyle{ .short, .medium, .long, .full }) |style| {
+            for (dates) |d| {
+                const text = try fmtBuf(&buf, d, loc, style);
+                var i: usize = 0;
+                while (i <= text.len) : (i += 1) {
+                    if (i < text.len and text[i] & 0xC0 == 0x80) continue;
+                    if (!isPartialLocale(text[0..i], loc, .{ .style = style })) {
+                        std.debug.print("{s} {t} '{s}': prefix '{s}' refused\n", .{ n, style, text, text[0..i] });
+                        return error.TestUnexpectedResult;
+                    }
+                    checked += 1;
+                }
+            }
+        }
+    }
+    try testing.expect(checked > 2000);
+    // ISO, both forms, typed digit by digit
+    const cs = localeDates("cs").?;
+    for ([_][]const u8{ "2026-12-05", "20261205" }) |iso| {
+        for (0..iso.len + 1) |i| try testing.expect(isPartialLocale(iso[0..i], cs, .{}));
+    }
+}
+
+test "isPartialLocale: what cannot become a Czech date" {
+    const cs = localeDates("cs").?;
+    for ([_][]const u8{ "5. pros", "5. PROSI", "5.12.", "5. 12. 2", "5. 13.", "sob", "  5", "2026-1", "32" }) |t| {
+        if (!isPartialLocale(t, cs, .{})) {
+            std.debug.print("expected partial: '{s}'\n", .{t});
+            return error.TestUnexpectedResult;
+        }
+    }
+    for ([_][]const u8{ "x", "5x", "5. prosx", "5. 12. 2026 1", "5. 13. 2026", "2026-13", "2026-02-3", "1234567890", "5. 12. 2026 prosince" }) |t| {
+        if (isPartialLocale(t, cs, .{})) {
+            std.debug.print("expected not partial: '{s}'\n", .{t});
+            return error.TestUnexpectedResult;
+        }
+    }
+    // longer than the bound: partial only when it parses as it is
+    const long = "5. 12. 2026" ++ @as([120]u8, @splat(' '));
+    try testing.expect(isPartialLocale(long, cs, .{}));
+    try testing.expect(!isPartialLocale("5. 12." ++ @as([130]u8, @splat(' ')) ++ "x", cs, .{}));
 }

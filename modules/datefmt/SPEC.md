@@ -133,6 +133,21 @@ names (dz) are numbers. Two-digit years land in `[century_start, century_start +
 window is `now - 80`), and `default_year` lets `5. 12.` through. Unlike Babel, a month above 12 is refused, not swapped
 with the day.
 
+**Typing a date and week data (2026-12-17).** `isPartialLocale(text, loc, opts)` says whether typed text can still become
+a date `parseLocale` reads, for a field that keeps only the keystrokes that can (numparse's `isPartial` for dates). It
+looks for a concrete ending and parses the whole: the rest of a month, weekday or era name being typed (any tail of up
+to 64 bytes that starts a name, case-folded; names may start with digits, mn `12-р сар`), then a digit or two for the
+last number (`04` turns any year into a leap one), one or two more numbers, a month name, or the rest of an ISO date
+in either form. So a true is exact; the claim on the other side is tested, not proved: every prefix of every style's
+date in 22 sample locales is partial. Text over `max_partial_locale` (128 bytes) is partial only when it parses.
+`LocaleDates.firstWeekday`, `minWeekDays` and `weekend` are CLDR's `weekData` for the locale's region: a locale with
+no region takes its likely one (`likelySubtags`: cs → CZ Monday/4, en → US Sunday/1, ar → EG Saturday), a region CLDR
+does not list the world's (001: Monday/1, Saturday–Sunday). The generator reads each Babel data file's own week keys,
+because Babel lets a locale inherit its parent's (`pt_GW` reports `pt_PT`'s Sunday/4, `cs` the world's minDays 1).
+`weekOfYear(parts, first, min_days)` is CLDR's `w` with its week year `Y` for any first day and minimal days
+(`isoWeek` = `.mon`, 4): checked against Babel's `format_date` "w"/"Y" around each new year 2019–2028 for one locale of
+each of the nine kinds of week data (1620 golden lines), and against `isoWeek` for every day 1990–2060.
+
 ## Threat model / Limits
 Not security-sensitive; the contract is calendar-arithmetic correctness. Malformed format strings
 or out-of-range parse input return typed `ParseError` values (`InvalidFormat`/`InvalidDate`/

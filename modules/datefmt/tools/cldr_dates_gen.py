@@ -10,13 +10,18 @@ Babel is used as a black box through its public API only:
 The table holds, for every locale identifier Babel knows, the Gregorian
 `dateFormats` patterns (short, medium, long, full), month names (format and
 stand-alone, wide and abbreviated), weekday names (format wide and
-abbreviated, stand-alone wide), and the abbreviated era names. Name sets and
+abbreviated, stand-alone wide), the abbreviated era names, and the week
+data of the locale's region (CLDR `weekData`: first day, minimal days of
+week 1, weekend). Week data belongs to a region: a locale without one takes
+its likely region (`cs` -> `cs_Latn_CZ` -> CZ, CLDR `likelySubtags`), which
+Babel's own `Locale('cs').min_week_days` does not do (it answers 001's 1). Name sets and
 patterns are shared between locales (most locales inherit them). A case-fold
 map covers every letter of every name, so `parseLocale` can match names
 without a Unicode case table.
 
 The golden has two parts:
   `F<TAB>locale<TAB>style<TAB>yyyy-mm-dd<TAB>text`  babel.dates.format_date
+  `W<TAB>locale<TAB>yyyy-mm-dd<TAB>week<TAB>week year`  format_date "w" / "Y"
   `P<TAB>locale<TAB>style<TAB>text<TAB>yyyy-mm-dd|-` babel.dates.parse_date on
       its own short and medium output and on an ISO date (numbers only: Babel
       reads no month names). Cases where Babel swaps day and month (a month
@@ -24,12 +29,14 @@ The golden has two parts:
 """
 import datetime
 import os
+import pickle
 import random
 import re
 import sys
 
 import babel
 from babel import Locale, localedata
+from babel.core import get_global
 from babel.dates import format_date, parse_date
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -90,6 +97,50 @@ def locale_data(name):
     return pats, months, days, eras
 
 
+def own_data(name):
+    """A locale's own data file, nothing inherited. Read directly:
+    `localedata.load(name, merge_inherited=False)` would leave the unmerged
+    dict in Babel's cache for every later `Locale(name)`."""
+    with open(os.path.join(localedata._dirname, f"{name}.dat"), "rb") as f:
+        return pickle.load(f)
+
+
+def week_by_region():
+    """Region -> (first day, min days, weekend start, weekend end), ISO
+    numbers (1 = Monday). CLDR keeps week data per region; Babel writes a
+    region's own values into its locales' files only and lets the rest
+    inherit, from the parent locale (`pt_GW` gets `pt_PT`'s Sunday) or from
+    root. So the map is built from each file's own data (no inheritance),
+    a key it lacks taken from root's (region 001)."""
+    keys = ("first_day", "min_days", "weekend_start", "weekend_end")
+    root = dict(own_data("root")["week_data"])
+    out = {}
+    for n in localedata.locale_identifiers():
+        loc = Locale.parse(n)
+        if not loc.territory:
+            continue
+        own = own_data(n).get("week_data", {})
+        v = {**root, **dict(own)}
+        w = (v["first_day"] + 1, v["min_days"], v["weekend_start"] + 1, v["weekend_end"] + 1)
+        if out.setdefault(loc.territory, w) != w:
+            raise SystemExit(f"{n}: week data differs within region {loc.territory}")
+    out["001"] = (root["first_day"] + 1, root["min_days"], root["weekend_start"] + 1, root["weekend_end"] + 1)
+    assert set(keys) <= set(root)
+    return out
+
+
+def week_data(name, regions):
+    loc = Locale.parse(name)
+    region = loc.territory
+    if not region:
+        likely = get_global("likely_subtags")
+        full = (likely.get(f"{loc.language}_{loc.script}") if loc.script else None) or likely.get(loc.language)
+        # `cs_Latn_CZ`: the region is the last subtag (two letters or three digits)
+        last = full.split("_")[-1] if full else ""
+        region = last if (len(last) == 2 and last.isupper()) or (len(last) == 3 and last.isdigit()) else None
+    return regions.get(region or "001", regions["001"])
+
+
 def fold_pairs(strings):
     """Code point → its single-code-point casefold, for every letter in
     `strings` and the uppercase of each."""
@@ -111,6 +162,7 @@ def gen_table_text():
     pat_list, month_list, day_list = [], [], []
     rows = []
     every = []
+    regions = week_by_region()
 
     def intern(table, lst, key):
         if key not in table:
@@ -122,7 +174,7 @@ def gen_table_text():
         pats, months, days, eras = locale_data(n)
         rows.append((n, [intern(pat_ix, pat_list, p) for p in pats],
                      [intern(month_ix, month_list, m) for m in months],
-                     [intern(day_ix, day_list, d) for d in days], eras))
+                     [intern(day_ix, day_list, d) for d in days], eras, week_data(n, regions)))
         every.extend(pats)
         every.extend(x for t in months + days for x in t)
         every.extend(eras)
@@ -147,6 +199,9 @@ def gen_table_text():
     o.append("    /// abbreviated era names: AD (CE), BC (BCE)")
     o.append("    era_ad: []const u8,")
     o.append("    era_bc: []const u8,")
+    o.append("    /// week data of the locale's (likely) region: first day (ISO, 1 = Monday),")
+    o.append("    /// minimal days of the year's week 1, weekend start and end (ISO)")
+    o.append("    week: [4]u8,")
     o.append("};")
     o.append("")
     o.append("pub const patterns = [_][]const u8{")
@@ -166,10 +221,10 @@ def gen_table_text():
     o.append("")
     o.append("/// Sorted by name, ASCII case-insensitively.")
     o.append("pub const rows = [_]Row{")
-    for (n, p, m, d, e) in rows:
+    for (n, p, m, d, e, w) in rows:
         o.append(f"    .{{ .name = {zig_str(n)}, .patterns = .{{ {p[0]}, {p[1]}, {p[2]}, {p[3]} }}, "
                  f".months = .{{ {m[0]}, {m[1]}, {m[2]}, {m[3]} }}, .days = .{{ {d[0]}, {d[1]}, {d[2]} }}, "
-                 f".era_ad = {zig_str(e[0])}, .era_bc = {zig_str(e[1])} }},")
+                 f".era_ad = {zig_str(e[0])}, .era_bc = {zig_str(e[1])}, .week = .{{ {w[0]}, {w[1]}, {w[2]}, {w[3]} }} }},")
     o.append("};")
     o.append("")
     o.append("/// Code point → casefold, sorted by the first; covers every letter of every")
@@ -219,6 +274,25 @@ def golden():
                     got = "-"
                 out.append(f"P\t{n}\t{s}\t{text}\t{got}")
         out.append(f"P\t{n}\tshort\t2026-03-09\t{parse_date('2026-03-09', locale=n, format='short').isoformat()}")
+    # `W<TAB>locale<TAB>yyyy-mm-dd<TAB>w<TAB>Y`: week of year and week year,
+    # Babel format_date "w" / "Y", around every new year 2019..2028. One
+    # locale per kind of week data (first day, min days), only locales with a
+    # region whose Babel data is the region's own (Babel lets `pt_GW` inherit
+    # `pt_PT`'s week).
+    regions = week_by_region()
+    seen = set()
+    for n in names:
+        loc = Locale.parse(n)
+        if not loc.territory:
+            continue
+        w = (loc.first_week_day + 1, loc.min_week_days)
+        if w != regions[loc.territory][:2] or (w in seen and n not in ("cs_CZ", "en_US", "en_GB")):
+            continue
+        seen.add(w)
+        for y in range(2019, 2029):
+            for k in range(-9, 9):
+                d = datetime.date(y, 1, 1) + datetime.timedelta(days=k)
+                out.append(f"W\t{n}\t{d.isoformat()}\t{format_date(d, 'w', locale=n)}\t{format_date(d, 'Y', locale=n)}")
     return "\n".join(out) + "\n"
 
 
