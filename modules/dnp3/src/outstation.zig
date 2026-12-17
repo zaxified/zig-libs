@@ -1643,7 +1643,8 @@ pub const Outstation = struct {
             if (layout.isPacked()) continue; // no packed event variations exist
 
             const wide = ev.index > 0xFF;
-            const header_len: usize = if (wide) 6 else 4; // g/v/qual + count + prefix
+            // g/v/qualifier + a 1- or 2-octet count; the index prefix is in `each`.
+            const header_len: usize = if (wide) 5 else 4;
             const each = layout.wireLen().? + @as(usize, if (wide) 2 else 1);
             const relative = layout.time == .rel16;
             const need_cto = relative and (cto == null or ev.time_ms < cto.? or ev.time_ms - cto.? > 0xFFFF);
@@ -3346,6 +3347,22 @@ test "static read: a point the requested variation cannot carry ends its run's h
             try testing.expectEqual(@as(usize, 4 + 5 + 2 * 3), reply.fragment.len);
         }
     }
+}
+
+test "events: an event with a 2-octet index fits a fragment of exactly its size" {
+    // g2v1 (flags only, 1 octet) at index 256: response header 4, object header 5
+    // (g, v, qualifier, 2-octet count), index prefix 2, record 1 = 12 octets.
+    var binaries: [300]BinaryInput = undefined;
+    for (&binaries) |*p| p.* = .{ .static_variation = 1, .event_variation = 1, .class = .class1 };
+    var storage: [2]Event = undefined;
+    var station = Outstation.init(.{ .max_tx_fragment = 12 }, .{ .binary_inputs = &binaries }, EventBuffer.init(&storage));
+    station.update(.binary_input, 256, .{ .binary = true }, 1000);
+    var out: [64]u8 = undefined;
+    var req: [32]u8 = undefined;
+    const reply = (try station.handle(try buildRead(&req, 0, &.{objects.g60.readClassHeader(.class1)}), 2000, &out)).?;
+    try testing.expectEqual(@as(usize, 12), reply.fragment.len);
+    try testing.expectEqual(@as(usize, 1), try countPoints(reply.fragment));
+    try testing.expect(!reply.more);
 }
 
 // ── SELECT / OPERATE ────────────────────────────────────────────────────────
