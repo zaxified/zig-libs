@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-17 · mutation 2026-12-16 (160/162, 2 eq) · src bf0c5979fea8e650
+**Audit:** review 2026-12-17 · mutation 2026-12-17 (168/171, 3 eq) · src 63cf888a0cad5929
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, NUMSERIES_FUZZ `numseries-pattern` and `numseries-gaps`; `Store` is out of the harness) · ct n/a — document numbers are not secret
 
@@ -91,6 +91,8 @@ state.
   `Store` mutants were run through a mutated copy of the interop program against the pinned PostgreSQL image
   (baseline and a negative control first); the other 136 by the test binary.
 - The card's `**Audit:**` line is the current review/mutation state.
+
+**Mutation 2026-12-17 (delta: the review fixes, 8/9, 1 equivalent).** One mutant per condition and operator class over `periodKey`'s `date.valid()` guard, `Store.next`'s `out.len < series.pattern.len` guard (dropped, `<=`, `>`) and its `try` on `periodKey`, `Store.last`'s `try` on `periodKey` and the `NoRow` mapping of a NULL and of a non-number counter. The two `periodKey` mutants were killed by the unit tests; the other six by the live oracle `tools/interop.zig` (one build with a runtime switch, one container per mutant). Two survived at first and `tools/interop.zig` gained, with expected values from the DDL and the documented contract: `next` with a buffer of exactly the pattern's length (`2612160001` for `{YY}{MM}{DD}{####}`; kills `<=`), and `last` on a table whose counter is NULL or the text `abc` (`NoRow`; the table's declared column is `bigint NOT NULL`) and on one holding `7` (reads 7). The equivalent: `next`'s `try` on `periodKey` (`next` returns `InvalidDate` on the same `Date.valid` predicate before it, so the error cannot reach it).
 
 ## What is deliberately not done
 

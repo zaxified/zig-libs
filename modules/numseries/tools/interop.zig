@@ -250,6 +250,20 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
     check((try odd.last(a, fv, dec16)) == 1, "last in a quoted table", .{});
     try exec(a, "ROLLBACK");
     check((try odd.last(a, fv, dec16)) == 0, "rollback in a quoted table", .{});
+    // `out` of exactly the pattern's length is enough: only a shorter one is refused
+    try exec(a, "BEGIN");
+    check(eqNum(odd.next(a, fv, dec16, buf[0..fv.pattern.len]), "2612160001"), "a buffer of exactly the pattern's length", .{});
+    try exec(a, "ROLLBACK");
+    // `last` reads a counter table of its own shape only: a NULL or a non-number is `NoRow`, not "no number yet"
+    try exec(a, "CREATE TABLE ns_nullable (series text, period text, last_value bigint)");
+    try exec(a, "INSERT INTO ns_nullable VALUES ('FV', '2026-12-16', NULL)");
+    const nullable: numseries.Store = .{ .table = "ns_nullable" };
+    if (nullable.last(a, fv, dec16)) |v| check(false, "last read a NULL counter as {d}", .{v}) else |e| check(e == error.NoRow, "last, NULL counter: {t}", .{e});
+    try exec(a, "CREATE TABLE ns_text (series text, period text, last_value text)");
+    try exec(a, "INSERT INTO ns_text VALUES ('FV', '2026-12-16', 'abc'), ('FV', '2026-12-17', '7')");
+    const texty: numseries.Store = .{ .table = "ns_text" };
+    if (texty.last(a, fv, dec16)) |v| check(false, "last read 'abc' as {d}", .{v}) else |e| check(e == error.NoRow, "last, non-number counter: {t}", .{e});
+    check((texty.last(a, fv, dec17) catch 0) == 7, "last read a counter of '7'", .{});
     // a table name that cannot be quoted (NUL) is refused by every call
     const bad: numseries.Store = .{ .table = "a\x00b" };
     if (bad.ensure(a)) |_| check(false, "ensure took a NUL table name", .{}) else |e| check(e == error.BadTableName, "ensure, bad table: {t}", .{e});
