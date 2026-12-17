@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-17** — **NO API CHANGE:** `targets` widened to linux32, windows and wasm32 (as `pg`); a fuzz harness indexed with a `u64`, which did not compile on 32-bit targets.
 - **2026-12-17** — **BEHAVIOURAL (fix, review):** `describe` and `enumLabels` of a schema-qualified name in a schema the role has no USAGE on answer `NoSuchTable` / no labels, as the SPEC promised; before, `to_regclass`/`to_regtype` raised 42501 (`ServerError`). An empty schema or name is refused before the query (it was a server syntax error). `typmodOf` reads every array type as its element type (`_timestamptz`, `_bit`; before only `_varchar`, `_bpchar`, `_numeric`). Docs: `describe` needs no privilege on the table, its four queries share no snapshot unless the caller's transaction gives one, `generated_expr` also holds PostgreSQL 18 virtual columns.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** Deterministic fuzz harnesses (`PGCATALOG_FUZZ`): `typmodOf` against PostgreSQL's `atttypmod` encodings, `Name.parse`, `isSerialDefault`, and the constraint-row grouping against a model; the private builder harness lives in `root.zig`, file-private (not `pub`). No production code changed.
 - **2026-12-16** — New module: PostgreSQL catalog introspection over `pg` — `describe` (columns

@@ -29,7 +29,7 @@ const Conn = pg.conn.Conn;
 pub const meta = .{
     .doc = "PostgreSQL catalog introspection over pg: tables and views, columns with type modifiers, defaults, identity/serial/generated, comments, collations, enum labels; primary key, unique, foreign-key (multi-column, actions) and check constraints; database encoding and text rules, the collation for a locale; SQLAlchemy Inspector as the model",
     .platform_note = "any",
-    .targets = .{.linux64},
+    .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
     .role = .client,
     // Each call runs a few queries on the connection it is given; it keeps
@@ -906,7 +906,7 @@ fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     var prev_type: u8 = 0;
     const n_cons = src.index(7);
     for (0..n_cons) |i| {
-        const contype = kinds[src.value(u64) % kinds.len];
+        const contype = kinds[@intCast(src.value(u64) % kinds.len)];
         // consecutive constraints with one name only when their kinds differ
         // (the query's order makes equal (kind, name) pairs one constraint)
         var name: []const u8 = try arena.print("n{d}", .{i});

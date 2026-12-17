@@ -234,7 +234,7 @@ test "a session LISTENs on every channel, quoted, then delivers in order; the ne
     try testing.expect(rec.items[4].up);
     try testing.expect(!rec.items[5].up);
     try testing.expectEqual(error.ConnectionLost, rec.items[3].err.?);
-    try testing.expectEqual(@as(u64, 2), l.sessions.load(.acquire));
+    try testing.expectEqual(@as(usize, 2), l.sessions.load(.acquire));
     try testing.expect(!l.connected());
     try testing.expectEqual(@as(usize, 2), p.closed);
     // PQescapeIdentifier: double quotes, once per session and channel
@@ -267,7 +267,7 @@ test "a server error on LISTEN ends the session with the server's words" {
     try rec.tags(&.{.disconnected});
     try testing.expectEqual(error.ServerError, rec.items[0].err.?);
     try testing.expectEqualStrings("permission denied for channel", rec.text(0));
-    try testing.expectEqual(@as(u64, 0), l.sessions.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), l.sessions.load(.acquire));
     try testing.expectEqual(@as(usize, 1), p.closed);
 }
 
@@ -298,7 +298,7 @@ test "a login the server refuses: disconnected with its words, never connected" 
     l.run();
     try rec.tags(&.{.disconnected});
     try testing.expect(std.mem.find(u8, rec.text(0), "password authentication failed") != null);
-    try testing.expectEqual(@as(u64, 0), l.sessions.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), l.sessions.load(.acquire));
     try testing.expect(!l.connected());
 }
 
@@ -319,7 +319,7 @@ test "an error from the handler ends the session as a connection failure does" {
             try testing.expectEqual(error.Boom, rec.items[2].err.?);
         }
         try testing.expect(!rec.items[rec.n - 1].up);
-        try testing.expectEqual(@as(u64, 1), l.sessions.load(.acquire));
+        try testing.expectEqual(@as(usize, 1), l.sessions.load(.acquire));
     }
 }
 
@@ -383,7 +383,7 @@ test "a channel name of any length is LISTENed whole (the server cuts it to 63 b
     rec.l = &l;
     l.run();
     try rec.tags(&.{ .connected, .disconnected }); // the script's stream ends after LISTEN
-    try testing.expectEqual(@as(u64, 1), l.sessions.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), l.sessions.load(.acquire));
     try testing.expect(p.sent("LISTEN \"" ++ long ++ "\""));
 }
 
@@ -536,5 +536,5 @@ test "a wait that times out is not the end of the session" {
     // several polls pass without a message before the idle tick; one session throughout
     try rec.tags(&.{ .connected, .notification, .idle });
     try testing.expectEqual(@as(usize, 1), p.dials);
-    try testing.expectEqual(@as(u64, 1), l.sessions.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), l.sessions.load(.acquire));
 }

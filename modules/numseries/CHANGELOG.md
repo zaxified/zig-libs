@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-17** — **NO API CHANGE:** `targets` widened to linux32, windows and wasm32 (as `pg`). Docs: `Store.table` is one identifier (no schema), `}` needs no escape in a pattern.
 - **2026-12-17** — **BREAKING (fix, review):** `Pattern.periodKey` returns
   `error{InvalidDate}![]const u8`: a date `Date.valid` refuses (a year above 9999 overflowed its
   10-byte key behind `catch unreachable`, a panic or undefined behaviour). `Store.last` checks

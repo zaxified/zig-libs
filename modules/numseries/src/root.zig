@@ -15,7 +15,7 @@
 //!
 //! Patterns: literal text, and in braces `{YYYY}`, `{YY}`, `{MM}`, `{DD}` and
 //! the counter `{#…#}` (as many digits as `#`, exactly once; `{{` is a
-//! literal brace). The period the counter restarts in follows from the date
+//! literal `{`; a `}` outside a token is plain text and needs no escape). The period the counter restarts in follows from the date
 //! tokens (`{DD}` daily, `{MM}` monthly, a year yearly, none never), and a
 //! pattern that would repeat a number (a day without its month or year) is
 //! refused. The date is the caller's (the document's issue date): the module
@@ -34,7 +34,7 @@ const Conn = pg.conn.Conn;
 pub const meta = .{
     .doc = "Document number series: patterns with date tokens and a fixed-width counter ({YY}{MM}{DD}{####}), the reset period derived from them, the next number kept in PostgreSQL gapless (in the document's transaction) or as a sequence; parse a number back, list the gaps; Frappe naming series, Odoo ir.sequence date ranges and Czech invoicing practice as the model",
     .platform_note = "any",
-    .targets = .{.linux64},
+    .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
     .role = .client,
     .concurrency = .reentrant,
@@ -319,7 +319,11 @@ pub const Series = struct {
 };
 
 pub const Store = struct {
-    /// The counter table, an unquoted identifier (quoted when used).
+    /// The counter table: ONE identifier, quoted when used (`a.b` is a
+    /// table named "a.b", not table b of schema a; the table is found by
+    /// `search_path`). At most about 100 bytes: longer names do not fit the
+    /// statement buffers and are `BadTableName` (PostgreSQL cuts identifiers
+    /// to 63 bytes anyway).
     table: []const u8 = "numseries_counter",
 
     pub const Error = pg.conn.CallError || pg.conn.RowsError || Pattern.FormatError || error{
@@ -328,7 +332,8 @@ pub const Store = struct {
         NotInTransaction,
         /// `sequence` inside a transaction: it would hold the counter's lock.
         InTransaction,
-        /// The table name cannot be quoted (a NUL byte, an encoding error).
+        /// The table name cannot be quoted (a NUL byte, an encoding error) or
+        /// is too long for the statement buffers.
         BadTableName,
         NoRow,
     };

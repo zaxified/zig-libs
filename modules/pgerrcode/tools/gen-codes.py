@@ -42,7 +42,7 @@ def main(path):
             classes.append((m.group(1), desc))
             continue
         f = line.split()
-        if len(f) not in (3, 4) or not re.fullmatch(r"[0-9A-Z]{5}", f[0]) or f[1] not in "EWS":
+        if len(f) not in (3, 4) or not re.fullmatch(r"[0-9A-Z]{5}", f[0]) or f[1] not in ("E", "W", "S"):
             sys.exit(f"gen-codes: unexpected line: {raw!r}")
         macro = f[2]
         if not macro.startswith("ERRCODE_"):

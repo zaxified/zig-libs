@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-17** — **BREAKING (minor):** `Listener.sessions` is an atomic `usize` (was `u64`): mips32 has no 64-bit atomics. `targets` widened to linux32 and windows (not wasm32: wasi is single-threaded).
 - **2026-12-17** — **NEW (additive), fixes (review):** `Listener.notificationsDropped()` — notifications `pg` dropped on a live session because its queue was full (`Config.max_pending_notifications`); before, a consumer had no way to learn it missed some. A channel name of any length is LISTENed (a name past ~150 bytes overflowed a 320-byte buffer and the listener retried forever; PostgreSQL cuts names to 63 bytes in LISTEN and NOTIFY alike). `Failure.message` is cut on a UTF-8 boundary; the docs state that everything an event points to is valid only during the handler call.
 - **2026-12-16** — **BEHAVIOURAL, not breaking:** the first reconnect pause after a failure is
   `reconnect_min` as `Options` and the SPEC say; it was twice that (the doubling ran before the

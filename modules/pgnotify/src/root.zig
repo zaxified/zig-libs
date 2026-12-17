@@ -41,7 +41,7 @@ const Duration = std.Io.Duration;
 pub const meta = .{
     .doc = "PostgreSQL LISTEN that stays up over pg: its own connection, LISTEN on every channel, each NOTIFY to a handler, reconnect with a growing pause and LISTEN again, a connected event to catch up on, idle ticks on the same session; jackc/pgxlisten as the model",
     .platform_note = "any",
-    .targets = .{.linux64},
+    .targets = .{ .linux64, .linux32, .windows }, // not wasm32: wasi is single-threaded and the listener runs on a task of its own
     .platform = .any,
     .role = .client,
     // `run` on one task; `stop` and `connected` from any other.
@@ -93,10 +93,11 @@ pub const Listener = struct {
     stopping: std.atomic.Value(bool) = .init(false),
     up: std.atomic.Value(bool) = .init(false),
     /// Sessions that connected, the first included.
-    sessions: std.atomic.Value(u64) = .init(0),
+    /// `usize`: 32-bit targets (mips32) have no 64-bit atomics.
+    sessions: std.atomic.Value(usize) = .init(0),
     /// Notifications `pg` dropped because more than
     /// `Config.max_pending_notifications` waited (summed over sessions).
-    dropped: std.atomic.Value(u64) = .init(0),
+    dropped: std.atomic.Value(usize) = .init(0),
 
     /// `cfg` must outlive the listener.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, cfg: *const pg.Config, opts: Options, handler: Handler) Listener {
@@ -142,7 +143,7 @@ pub const Listener = struct {
     /// full (`Config.max_pending_notifications`): when it grows, what the
     /// handler saw is incomplete and it should catch up as after `.connected`.
     /// Safe from any task.
-    pub fn notificationsDropped(l: *const Listener) u64 {
+    pub fn notificationsDropped(l: *const Listener) usize {
         return l.dropped.load(.acquire);
     }
 
@@ -174,7 +175,7 @@ pub const Listener = struct {
             _ = try c.exec(aw.written(), .{});
         }
         const dropped_before = c.notifications_dropped;
-        defer _ = l.dropped.fetchAdd(c.notifications_dropped - dropped_before, .acq_rel);
+        defer _ = l.dropped.fetchAdd(@truncate(c.notifications_dropped - dropped_before), .acq_rel);
         l.up.store(true, .release);
         defer l.up.store(false, .release);
         _ = l.sessions.fetchAdd(1, .acq_rel);
@@ -305,7 +306,7 @@ test "a server that cannot be reached: disconnected events, a growing pause, sto
     for (rec.events.items) |e| try testing.expectEqual(std.meta.Tag(Event).disconnected, e);
     try testing.expect(rec.last_err != null);
     try testing.expect(!l.connected());
-    try testing.expectEqual(@as(u64, 0), l.sessions.load(.acquire));
+    try testing.expectEqual(@as(usize, 0), l.sessions.load(.acquire));
 }
 
 test "stop before run: run returns at once" {
