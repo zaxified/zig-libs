@@ -37,8 +37,12 @@ TABLE_PATH = os.path.join(HERE, "..", "src", "cldr_dates.zig")
 GOLDEN_PATH = os.path.join(HERE, "..", "src", "testdata", "babel_dates_golden.txt")
 STYLES = ("short", "medium", "long", "full")
 # CLDR pattern fields datefmt implements; the generator refuses anything else.
+# Exactly the fields `writeField` in src/locale.zig implements: `formatLocale` turns an
+# UnsupportedField into `unreachable`, so a table pattern outside this set must stop the
+# generator. Not `c` (numeric local weekday: needs the first day of the week) nor `ccc`
+# (the tables keep no abbreviated stand-alone weekdays).
 FIELDS = {"G", "GG", "GGG", "y", "yy", "yyyy", "M", "MM", "MMM", "MMMM", "L", "LL", "LLL",
-          "LLLL", "d", "dd", "E", "EE", "EEE", "EEEE", "c", "ccc", "cccc"}
+          "LLLL", "d", "dd", "E", "EE", "EEE", "EEEE", "cccc"}
 FIELD_RE = re.compile(r"'(?:[^']|'')*'|''|([A-Za-z])\1*")
 
 
