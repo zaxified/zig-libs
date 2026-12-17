@@ -6016,20 +6016,30 @@ test "mutation: the event buffer keeps in_flight and head consistent" {
     var st: [3]Event = undefined;
     var eb = EventBuffer.init(&st);
     for (0..3) |_| eb.push(ev);
-    eb.in_flight = 2;
+    eb.markInFlight(0, .solicited);
+    eb.markInFlight(1, .solicited);
+    eb.markInFlight(1, .solicited); // marking twice counts once
+    try testing.expectEqual(@as(usize, 2), eb.in_flight);
     eb.push(ev); // full: the oldest event, which was in flight, is dropped
     try testing.expectEqual(@as(usize, 1), eb.in_flight);
     try testing.expectEqual(@as(usize, 1), eb.head);
     try testing.expect(eb.overflowed);
-    // A confirm never retires more than the buffer holds.
-    eb.in_flight = 5;
+    // A pushed event starts unmarked whatever the caller's copy says.
+    var marked = ev;
+    marked.in_flight = .unsolicited;
+    eb.push(marked);
+    try testing.expectEqual(Channel.none, eb.at(2).in_flight);
+    try testing.expectEqual(@as(usize, 0), eb.in_flight); // the marked one was dropped again
+    // A confirm retires exactly the marked events.
+    for (0..3) |i| eb.markInFlight(i, .solicited);
     eb.confirm();
     try testing.expectEqual(@as(usize, 0), eb.len);
+    try testing.expectEqual(@as(usize, 0), eb.in_flight);
     try testing.expect(!eb.overflowed);
     // clear() resets every field.
     eb.push(ev);
     eb.push(ev);
-    eb.in_flight = 1;
+    eb.markInFlight(0, .solicited);
     eb.overflowed = true;
     try testing.expect(eb.head != 0);
     eb.clear();
