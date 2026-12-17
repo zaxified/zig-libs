@@ -5230,6 +5230,11 @@ test "mutBU plan enrollment: each algorithm needs its own kind of value" {
     var g2: PlanFx = .{};
     try g2.init(fl_bad, pv_ref, .{ .real = 50 });
     try testing.expectEqual(types.Reliability.configuration_error, g2.plan().?.reliability);
+    // An Unsigned value with a Real setpoint is still the value that is wrong.
+    var g4: PlanFx = .{};
+    try g4.init(fl_bad, pv_ref, .{ .unsigned = 5 });
+    g4.mon[2].value = .{ .real = 40 };
+    try testing.expectEqual(types.Reliability.configuration_error, g4.plan().?.reliability);
     var g3: PlanFx = .{};
     try g3.init(fl, pv_ref, .{ .real = 50 });
     try testing.expectEqual(types.Reliability.no_fault_detected, g3.plan().?.reliability);
@@ -5331,6 +5336,15 @@ test "mutBU event values: the status octet, the side of the limit that was cross
         try testing.expect(try writeEventValues(&w, pl, cs.from, cs.to));
         const v = (try events.EventValues.decode(.floating_limit, w.written()[1 .. w.written().len - 1])).?;
         try testing.expectEqual(@as(f32, if (cs.hi) 4 else 3), v.floating_limit.error_limit);
+    }
+
+    pl.ctx = .{ .unsigned_range = .{ .pv = 120, .hi = 100, .lo = 10 } };
+    for (cases) |cs| {
+        var buf: [96]u8 = undefined;
+        var w = tag.Writer.init(&buf);
+        try testing.expect(try writeEventValues(&w, pl, cs.from, cs.to));
+        const v = (try events.EventValues.decode(.unsigned_range, w.written()[1 .. w.written().len - 1])).?;
+        try testing.expectEqual(@as(u64, if (cs.hi) 100 else 10), v.unsigned_range.exceeded_limit);
     }
 
     // classPriority: Unsigned values above 255 are 255; a property that is not a list is 255.
