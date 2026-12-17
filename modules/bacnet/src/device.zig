@@ -6031,3 +6031,162 @@ test "mutBU RPM: a reply of exactly 8192 octets is segmented, one octet more is 
         mbDrain(&rig);
     }
 }
+
+test "mutBV array index: each BACnetARRAY shape, the element boundaries and every refusal's class" {
+    var rig: Rig = .{};
+    rig.wire();
+    var big: BigList = .{};
+    const objects = big.wire(3);
+    // BACnetTimeStamp CHOICE x3 (to-offnormal, to-fault, to-normal): time [0], sequence number [1], time [0].
+    const stamps = [_]u8{ 0x0C, 1, 2, 3, 4, 0x19, 5, 0x0C, 5, 6, 7, 8 };
+    // BACnetDailySchedule x2: [0] { time, boolean }.
+    const week = [_]u8{ 0x0E, 0xB4, 8, 0, 0, 0, 0x10, 0x0F, 0x0E, 0xB4, 9, 0, 0, 0, 0x11, 0x0F };
+    // BACnetSpecialEvent x2: calendarReference [1], listOfTimeValues [2] { time, boolean }, eventPriority [3].
+    const special = [_]u8{
+        0x1C, 0x01, 0x80, 0x00, 0x01, 0x2E, 0xB4, 8, 0, 0, 0, 0x10, 0x2F, 0x39, 5, // element 1
+        0x1C, 0x01, 0x80, 0x00, 0x02, 0x2E, 0xB4, 9, 0, 0, 0, 0x11, 0x2F, 0x39, 6, // element 2
+    };
+    // A context-tagged element followed by an application-tagged octet string: the element ends there.
+    const subs = [_]u8{ 0x1C, 0x00, 0x40, 0x00, 0x02, 0x91, 0x02 };
+    // Three fields whose numbers are 0, 2, then 1: the third starts a new element.
+    const fields = [_]u8{ 0x09, 1, 0x29, 2, 0x19, 3 };
+    const alarms = [_]u8{ 0x91, 0x02 };
+    const slots: [16]?Value = @splat(null);
+    var view_props = [_]Property{
+        .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .structured_view, .instance = 1 } } },
+        .{ .id = .event_time_stamps, .value = .{ .raw = &stamps } },
+        .{ .id = .weekly_schedule, .value = .{ .raw = &week } },
+        .{ .id = .exception_schedule, .value = .{ .raw = &special } },
+        .{ .id = .subordinate_list, .value = .{ .raw = &subs } },
+        .{ .id = .alarm_values, .value = .{ .raw = &alarms } },
+        .{ .id = .priority_array, .value = .{ .priority_array = &slots } },
+    };
+    var view2_props = [_]Property{
+        .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .structured_view, .instance = 2 } } },
+        .{ .id = .subordinate_list, .value = .{ .raw = &fields } },
+    };
+    var all = [_]Object{
+        objects[0],
+        .{ .id = .{ .type = .structured_view, .instance = 1 }, .properties = &view_props },
+        .{ .id = .{ .type = .structured_view, .instance = 2 }, .properties = &view2_props },
+    };
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, &all);
+    var c = client.DefaultClient.init(rig.client_ep.transport(), .{});
+    const to = rig.device_ep.address;
+    const devid: ObjectId = .{ .type = .device, .instance = 599 };
+    const view: ObjectId = .{ .type = .structured_view, .instance = 1 };
+    const view2: ObjectId = .{ .type = .structured_view, .instance = 2 };
+
+    const Read = struct {
+        var now: u64 = 0;
+        fn ev(cc: anytype, d: anytype, dst: BipAddress, obj: ObjectId, prop: types.PropertyIdentifier, ix: ?u32) !client.Event {
+            now += 10;
+            _ = try cc.readProperty(dst, obj, prop, ix, now);
+            _ = try d.poll(now);
+            return cc.poll(now + 1);
+        }
+        fn data(cc: anytype, d: anytype, dst: BipAddress, obj: ObjectId, prop: types.PropertyIdentifier, ix: ?u32) ![]const u8 {
+            const e = try ev(cc, d, dst, obj, prop, ix);
+            return (try service.ReadPropertyAck.decode(e.complex_ack.data)).value;
+        }
+        fn count(cc: anytype, d: anytype, dst: BipAddress, obj: ObjectId, prop: types.PropertyIdentifier) !u64 {
+            var r = tag.Reader.init(try data(cc, d, dst, obj, prop, 0));
+            return (try r.appValue()).unsigned;
+        }
+    };
+
+    // event_time_stamps: three one-datum elements although [0] then [1] rise.
+    try testing.expectEqual(@as(u64, 3), try Read.count(&c, &dev, to, view, .event_time_stamps));
+    try testing.expectEqualSlices(u8, stamps[5..7], try Read.data(&c, &dev, to, view, .event_time_stamps, 2));
+    try testing.expectEqualSlices(u8, stamps[7..], try Read.data(&c, &dev, to, view, .event_time_stamps, 3));
+    // weekly_schedule: two constructed elements.
+    try testing.expectEqual(@as(u64, 2), try Read.count(&c, &dev, to, view, .weekly_schedule));
+    try testing.expectEqualSlices(u8, week[8..], try Read.data(&c, &dev, to, view, .weekly_schedule, 2));
+    // exception_schedule: two SEQUENCE elements, the second starts at the falling tag.
+    try testing.expectEqual(@as(u64, 2), try Read.count(&c, &dev, to, view, .exception_schedule));
+    try testing.expectEqualSlices(u8, special[0..15], try Read.data(&c, &dev, to, view, .exception_schedule, 1));
+    try testing.expectEqualSlices(u8, special[15..], try Read.data(&c, &dev, to, view, .exception_schedule, 2));
+    // An element ends at the first octet that is not context-tagged.
+    try testing.expectEqual(@as(u64, 2), try Read.count(&c, &dev, to, view, .subordinate_list));
+    try testing.expectEqualSlices(u8, subs[5..], try Read.data(&c, &dev, to, view, .subordinate_list, 2));
+    // The rising number is compared with the LAST field of the element, not the first.
+    try testing.expectEqual(@as(u64, 2), try Read.count(&c, &dev, to, view2, .subordinate_list));
+    try testing.expectEqualSlices(u8, fields[4..], try Read.data(&c, &dev, to, view2, .subordinate_list, 2));
+
+    // Every refusal: class and code.
+    var e = try Read.ev(&c, &dev, to, view, .priority_array, 17);
+    try testing.expectEqual(types.ErrorClass.property, e.err.class);
+    try testing.expectEqual(types.ErrorCode.invalid_array_index, e.err.code);
+    e = try Read.ev(&c, &dev, to, devid, .object_list, 4);
+    try testing.expectEqual(types.ErrorClass.property, e.err.class);
+    try testing.expectEqual(types.ErrorCode.invalid_array_index, e.err.code);
+    e = try Read.ev(&c, &dev, to, view, .alarm_values, 1);
+    try testing.expectEqual(types.ErrorClass.property, e.err.class);
+    try testing.expectEqual(types.ErrorCode.property_is_not_an_array, e.err.code);
+    e = try Read.ev(&c, &dev, to, devid, .object_name, 1);
+    try testing.expectEqual(types.ErrorClass.property, e.err.class);
+    try testing.expectEqual(types.ErrorCode.property_is_not_an_array, e.err.code);
+}
+
+test "mutBV ReadPropertyMultiple: a refused index is reported with the index and its class; a wildcard ignores an index" {
+    var rig: Rig = .{};
+    rig.wire();
+    var big: BigList = .{};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, big.wire(3));
+    var c = client.DefaultClient.init(rig.client_ep.transport(), .{});
+
+    _ = try c.readPropertyMultiple(rig.device_ep.address, &.{.{
+        .object = .{ .type = .device, .instance = 599 },
+        .properties = &.{
+            .{ .property = .object_list, .array_index = 4 },
+            .{ .property = .object_name, .array_index = 1 },
+            .{ .property = .all, .array_index = 1 },
+        },
+    }}, 0);
+    _ = try dev.poll(0);
+    const ev = try c.poll(1);
+    var it = service.RpmAckIterator.init(ev.complex_ack.data);
+    var els = (try it.next()).?.results();
+
+    var e = (try els.next()).?;
+    try testing.expectEqual(@as(?u32, 4), e.array_index);
+    try testing.expectEqual(types.ErrorClass.property, e.outcome.access_error.class);
+    try testing.expectEqual(types.ErrorCode.invalid_array_index, e.outcome.access_error.code);
+    e = (try els.next()).?;
+    try testing.expectEqual(@as(?u32, 1), e.array_index);
+    try testing.expectEqual(types.ErrorClass.property, e.outcome.access_error.class);
+    try testing.expectEqual(types.ErrorCode.property_is_not_an_array, e.outcome.access_error.code);
+    // `all` lists every property whole: the index is not applied to any of them.
+    var n: usize = 0;
+    while (try els.next()) |w| : (n += 1) {
+        try testing.expectEqual(@as(?u32, null), w.array_index);
+        try testing.expect(w.outcome == .value);
+        if (w.property == .object_list) try testing.expectEqualSlices(u8, big.list[0..big.list_len], w.outcome.value);
+    }
+    try testing.expectEqual(@as(usize, 3), n);
+}
+
+test "mutBV ReadPropertyMultiple: an array the device cannot walk is a device operational_problem" {
+    var rig: Rig = .{};
+    rig.wire();
+    const broken = [_]u8{ 0x75, 0x05, 0x00 }; // a string cut short
+    var props = [_]Property{
+        .{ .id = .object_identifier, .value = .{ .object_id = .{ .type = .device, .instance = 599 } } },
+        .{ .id = .state_text, .value = .{ .raw = &broken } },
+    };
+    var objs = [_]Object{.{ .id = .{ .type = .device, .instance = 599 }, .properties = &props }};
+    var dev = DefaultDevice.init(rig.device_ep.transport(), .{ .instance = 599 }, &objs);
+    var c = client.DefaultClient.init(rig.client_ep.transport(), .{});
+    _ = try c.readPropertyMultiple(rig.device_ep.address, &.{.{
+        .object = .{ .type = .device, .instance = 599 },
+        .properties = &.{.{ .property = .state_text, .array_index = 1 }},
+    }}, 0);
+    _ = try dev.poll(0);
+    const ev = try c.poll(1);
+    var it = service.RpmAckIterator.init(ev.complex_ack.data);
+    var els = (try it.next()).?.results();
+    const e = (try els.next()).?;
+    try testing.expectEqual(@as(?u32, 1), e.array_index);
+    try testing.expectEqual(types.ErrorClass.device, e.outcome.access_error.class);
+    try testing.expectEqual(types.ErrorCode.operational_problem, e.outcome.access_error.code);
+}
