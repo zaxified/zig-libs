@@ -128,7 +128,9 @@ of era; `formatPattern` takes a CLDR pattern of the caller's and refuses other f
 pattern, a month name in place of the month number (format or stand-alone, wide or abbreviated, case-folded with the
 table's fold pairs; the longest name wins, so cs `července` is July and `června` June), weekday names (ignored) and era
 names (BC), separated by ASCII punctuation, the space-likes and bidi marks, or any character of the locale's own pattern
-literals. A name that is a month and a weekday alike (br `Meurzh`) is settled after the whole text is read. All-digit
+literals. With a named month, a number of three or four digits is the year when the name stands between the two numbers (`2026 Dec 5`)
+or the locale writes them in that order (so cs `2026-13` is no start of `2026-13 ledna`); other pairs go by a pattern that writes the name: the style's own, or the long one when the style has a month number (sv short `y-MM-dd`,
+long `d MMMM y`: `29 januari 24` is 2024-01-29). A day the month does not have is refused, never read as the year. A name that is a month and a weekday alike (br `Meurzh`) is settled after the whole text is read. All-digit
 names (dz) are numbers. Two-digit years land in `[century_start, century_start + 99]` (2000, Babel's choice; ICU's
 window is `now - 80`), and `default_year` lets `5. 12.` through. Unlike Babel, a month above 12 is refused, not swapped
 with the day.
@@ -303,7 +305,6 @@ source change (`parseRfc3339`, which shares the helpers, did not move). `datafra
 ## Backlog / deferred
 
 - **Own case-fold table duplicates `unitext.foldCp` (review 2026-12-17).** `cldr.folds` (generated from Python's `casefold`, one-to-one pairs only) and its binary search in `locale.zig` repeat `unitext.foldCp`; datefmt has no dependencies today, so taking `unitext` is a decision (closure size vs one fold everywhere).
-- **A month name does not change the field order (found 2026-12-18).** `parseLocale` takes the order of day and year from `opts.style`'s pattern also when the month is a name, so under the default `.short` 48 of the 1066 locales refuse their own long date with `InvalidDate` (sv short `y-MM-dd`: `29 januari 2024` reads as year 29, day 2024; also af, fa, kk, lv, my, ug and others); `.style = .long` reads it. Candidate: with a month name, when the style's order gives no date, try the order of the `.long` pattern (and the same in `isPartialLocale`).
 - **No external oracle for month/weekday/era NAME parsing (review 2026-12-17).** Babel's `parse_date` reads no names, so `parseLocale`'s "month names in any case and grammatical case" is checked only by round trips of `formatLocale` and hand-picked cases. Candidate: ICU through PostgreSQL (`to_date` with `TM` reads localized names; libc locales) or ICU4X's parser.
 ## Anchoring
 

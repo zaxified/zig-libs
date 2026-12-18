@@ -367,6 +367,9 @@ pub const ParseLocaleOptions = struct {
     /// Whose pattern gives the order of day, month and year in an all-number
     /// date (cs `d. M. y`, en `M/d/yy`, hu `y. MM. dd.`). The four styles
     /// agree on it in nearly every locale.
+    /// With the month as a name and a two-digit year the order comes from a
+    /// pattern that names it: this style's, or the long one when this one has a
+    /// month number.
     style: DateStyle = .short,
     /// A year typed with exactly two digits (and no BC era) is the first year at or after
     /// `century_start` that ends in them. 2000 (Babel: `26` → 2026, `99` →
@@ -384,7 +387,10 @@ pub const ParseLocaleOptions = struct {
 ///     `5. 12. 26`, `2026. 12. 05.`), or two plus `opts.default_year`;
 ///   - a month name instead of the month number, in the format or stand-alone
 ///     form, wide or abbreviated (`5. prosince 2026`, `5 prosinec 2026`,
-///     `Dec 5, 2026`), matched case-insensitively (CLDR's case folds);
+///     `Dec 5, 2026`), matched case-insensitively (CLDR's case folds); a number
+///     of three or four digits is then the year, on either side of the name
+///     (`2026 Dec 5`), and two short ones are in the order of the pattern that writes the name
+///     (sv `29 januari 24`, though its short date is `2024-01-29`);
 ///   - a weekday name anywhere (ignored) and an era name (`BC` makes the year
 ///     a BC one);
 ///   - between them, any ASCII punctuation or space, U+00A0/U+202F/U+2009,
@@ -404,6 +410,7 @@ pub fn parseLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptio
     // Names that can be a month; some are a weekday too (br `Meurzh` is
     // March and Tuesday), settled once the whole text is read.
     var months: [2]NameMatch = undefined;
+    var nums_before: [2]usize = undefined; // numbers typed before each
     var n_months: usize = 0;
     var bc = false;
     var i: usize = 0;
@@ -412,6 +419,7 @@ pub fn parseLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptio
             if (m.month != null) {
                 if (n_months == months.len) return error.InvalidFormat;
                 months[n_months] = m;
+                nums_before[n_months] = n_nums;
                 n_months += 1;
             }
             if (m.era_bc) bc = true;
@@ -437,64 +445,88 @@ pub fn parseLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptio
         i += len;
     }
 
-    const month_by_name: ?u32 = switch (n_months) {
+    const which: ?usize = switch (n_months) {
         0 => null,
-        1 => months[0].month,
+        1 => 0,
         // two: one of them is the weekday
         else => blk: {
             const a = months[0];
             const b = months[1];
-            if (a.weekday and !b.weekday) break :blk b.month;
-            if (b.weekday and !a.weekday) break :blk a.month;
+            if (a.weekday and !b.weekday) break :blk 1;
+            if (b.weekday and !a.weekday) break :blk 0;
             if (!a.weekday) return error.InvalidFormat; // two months
             // both can be either: the full pattern's order of weekday and month decides
             const full = loc.pattern(.full);
             const e = std.mem.findAny(u8, full, "Ec") orelse return error.InvalidFormat;
             const mi = std.mem.findAny(u8, full, "ML") orelse return error.InvalidFormat;
-            break :blk if (e < mi) b.month else a.month;
+            break :blk if (e < mi) 1 else 0;
         },
     };
 
-    // The pattern's order of the fields that are numbers here.
-    const order = fieldOrder(loc.pattern(opts.style));
-    var y: ?Num = null;
-    var mo: ?u32 = month_by_name;
-    var d: ?u32 = null;
-    var k: usize = 0;
-    const has_year_number = n_nums == 3 or (n_nums == 2 and month_by_name != null);
-    for (order) |f| {
-        switch (f) {
-            'y' => if (has_year_number) {
-                y = nums[k];
-                k += 1;
-            },
-            'M' => if (month_by_name == null) {
-                if (k >= n_nums) return error.InvalidFormat;
-                mo = nums[k].value;
-                k += 1;
-            },
-            'd' => {
-                if (k >= n_nums) return error.InvalidFormat;
-                d = nums[k].value;
-                k += 1;
-            },
-            else => unreachable,
-        }
+    const own = fieldOrder(loc.pattern(opts.style));
+    const w = which orelse return (Typed{ .nums = nums[0..n_nums], .month = null, .bc = bc }).date(own, opts);
+    const typed: Typed = .{ .nums = nums[0..n_nums], .month = months[w].month, .bc = bc };
+    // A named month leaves day and year. A number of three or four digits is
+    // the year, if the name stands between the two or the locale writes them
+    // in that order; else they go by a pattern that writes the name, the
+    // style's own or the long one (sv `y-MM-dd`, but `d MMMM y`).
+    if (n_nums == 2 and nums[0].isYear() != nums[1].isYear()) {
+        const year_first = nums[0].isYear();
+        if (nums_before[w] == 1 or writesYearFirst(loc, year_first))
+            return typed.date(if (year_first) "yMd".* else "dMy".*, opts);
     }
-    if (k != n_nums) return error.InvalidFormat;
-    var year: i64 = if (y) |yn| blk: {
-        if (yn.digits == 2 and !bc) {
-            const start: i64 = opts.century_start;
-            break :blk start + @mod(@as(i64, yn.value) - start, 100);
-        }
-        break :blk yn.value;
-    } else opts.default_year orelse return error.InvalidFormat;
-    if (bc) year = 1 - year;
-    if (year < std.math.minInt(i32) or year > std.math.maxInt(i32)) return error.InvalidDate;
-    const p: DateParts = .{ .year = @intCast(year), .month = mo.?, .day = d.? };
-    if (p.month < 1 or p.month > 12 or p.day < 1 or p.day > root.daysInMonth(p.year, p.month)) return error.InvalidDate;
-    return p;
+    return typed.date(if (namesMonth(loc.pattern(opts.style))) own else fieldOrder(loc.pattern(.long)), opts);
 }
+
+/// What `parseLocale` read: the numbers in the order typed, and the month
+/// and era given by name.
+const Typed = struct {
+    nums: []const Num,
+    month: ?u32,
+    bc: bool,
+
+    /// The date with the numbers taken in `order` (a `fieldOrder`).
+    fn date(self: Typed, order: [3]u8, opts: ParseLocaleOptions) ParseError!DateParts {
+        const nums = self.nums;
+        var y: ?Num = null;
+        var mo: ?u32 = self.month;
+        var d: ?u32 = null;
+        var k: usize = 0;
+        const has_year_number = nums.len == 3 or (nums.len == 2 and self.month != null);
+        for (order) |f| {
+            switch (f) {
+                'y' => if (has_year_number) {
+                    y = nums[k];
+                    k += 1;
+                },
+                'M' => if (self.month == null) {
+                    if (k >= nums.len) return error.InvalidFormat;
+                    mo = nums[k].value;
+                    k += 1;
+                },
+                'd' => {
+                    if (k >= nums.len) return error.InvalidFormat;
+                    d = nums[k].value;
+                    k += 1;
+                },
+                else => unreachable,
+            }
+        }
+        if (k != nums.len) return error.InvalidFormat;
+        var year: i64 = if (y) |yn| blk: {
+            if (yn.digits == 2 and !self.bc) {
+                const start: i64 = opts.century_start;
+                break :blk start + @mod(@as(i64, yn.value) - start, 100);
+            }
+            break :blk yn.value;
+        } else opts.default_year orelse return error.InvalidFormat;
+        if (self.bc) year = 1 - year;
+        if (year < std.math.minInt(i32) or year > std.math.maxInt(i32)) return error.InvalidDate;
+        const p: DateParts = .{ .year = @intCast(year), .month = mo.?, .day = d.? };
+        if (p.month < 1 or p.month > 12 or p.day < 1 or p.day > root.daysInMonth(p.year, p.month)) return error.InvalidDate;
+        return p;
+    }
+};
 
 /// Longest text `isPartialLocale` looks for an ending of.
 pub const max_partial = 128;
@@ -1116,7 +1148,15 @@ fn isoDateTime(text: []const u8, loc: LocaleDates) ParseError!DateParts {
     return out;
 }
 
-const Num = struct { value: u32, digits: u8 };
+const Num = struct {
+    value: u32,
+    digits: u8,
+
+    /// Written as only a year is.
+    fn isYear(self: Num) bool {
+        return self.digits == 3 or self.digits == 4;
+    }
+};
 
 fn isoDate(t: []const u8) ?DateParts {
     var b: [8]u8 = undefined;
@@ -1159,6 +1199,35 @@ fn fieldOrder(pat: []const u8) [3]u8 {
     // every CLDR date pattern names all three (asserted by a test over the table)
     std.debug.assert(n == 3);
     return out;
+}
+
+/// Whether a pattern of the locale has the year before the day (`year_first`),
+/// or after it.
+fn writesYearFirst(loc: LocaleDates, year_first: bool) bool {
+    for ([_]DateStyle{ .short, .medium, .long, .full }) |st| {
+        const o = fieldOrder(loc.pattern(st));
+        const y = std.mem.findScalar(u8, &o, 'y').?;
+        const d = std.mem.findScalar(u8, &o, 'd').?;
+        if ((y < d) == year_first) return true;
+    }
+    return false;
+}
+
+/// Whether the pattern writes the month as a name (`MMM` and longer), not a number.
+fn namesMonth(pat: []const u8) bool {
+    var i: usize = 0;
+    while (i < pat.len) : (i += 1) {
+        if (pat[i] == '\'') {
+            i += 1;
+            while (i < pat.len and pat[i] != '\'') i += 1;
+            continue;
+        }
+        if (pat[i] != 'M' and pat[i] != 'L') continue;
+        var n: usize = 1;
+        while (i + n < pat.len and pat[i + n] == pat[i]) n += 1;
+        return n >= 3;
+    }
+    return false;
 }
 
 fn isSeparator(cp: u21) bool {
@@ -1407,6 +1476,77 @@ test "parseLocale reads back every style of every locale" {
         }
     }
     try testing.expect(checked == localeCount() * 4 * dates.len);
+}
+
+test "parseLocale: with the month named, every locale reads its own date under any style option" {
+    const dates = [_]DateParts{ .{ .year = 2024, .month = 1, .day = 29 }, .{ .year = 2031, .month = 12, .day = 3 } };
+    var buf: [256]u8 = undefined;
+    var named: usize = 0;
+    for (0..localeCount()) |li| {
+        const loc = localeDates(localeNameAt(li)).?;
+        for ([_]DateStyle{ .short, .medium, .long, .full }) |written| {
+            if (!namesMonth(loc.pattern(written))) continue;
+            for (dates) |d| for ([_]DateStyle{ .short, .medium, .long, .full }) |opt| {
+                const text = try fmtBuf(&buf, d, loc, written);
+                const got = parseLocale(text, loc, .{ .style = opt }) catch |err| {
+                    std.debug.print("{s} {t} '{s}' read as {t}: {t}\n", .{ loc.name(), written, text, opt, err });
+                    return error.TestUnexpectedResult;
+                };
+                if (got.year != d.year or got.month != d.month or got.day != d.day) {
+                    std.debug.print("{s} {t} '{s}' read as {t} → {d}-{d}-{d}\n", .{ loc.name(), written, text, opt, got.year, got.month, got.day });
+                    return error.TestUnexpectedResult;
+                }
+                named += 1;
+            };
+        }
+    }
+    try testing.expect(named > 20_000);
+}
+
+test "parseLocale: a named month takes the order of the pattern that writes it (sv y-MM-dd, d MMMM y)" {
+    const sv = localeDates("sv").?;
+    try expectDate("29 januari 2024", sv, .{}, 2024, 1, 29);
+    // two short numbers fit both orders: the long pattern's decides
+    try expectDate("29 januari 24", sv, .{}, 2024, 1, 29);
+    try expectDate("29 januari 24", sv, .{ .style = .long }, 2024, 1, 29);
+    // a day the month does not have is refused, not read the other way round
+    try testing.expectError(error.InvalidDate, parseLocale("31 april 24", sv, .{}));
+    // three or four digits are the year, on either side of the name
+    try expectDate("2024 januari 29", sv, .{}, 2024, 1, 29);
+    try expectDate("2024 januari 29", sv, .{ .style = .long }, 2024, 1, 29);
+    try expectDate("29 januari", sv, .{ .default_year = 2027 }, 2027, 1, 29);
+    // numbers alone keep the style's order
+    try expectDate("24-01-29", sv, .{}, 2024, 1, 29);
+    try testing.expectError(error.InvalidDate, parseLocale("29-01-2024", sv, .{}));
+    try expectDate("29 januari 824", sv, .{}, 824, 1, 29);
+    try expectDate("824 januari 29", sv, .{}, 824, 1, 29);
+    try testing.expectError(error.InvalidDate, parseLocale("2024 januari 2029", sv, .{}));
+    try testing.expectError(error.InvalidDate, parseLocale("12024 januari 29", sv, .{}));
+    // both numbers on one side of the name: only in an order the locale writes
+    try expectDate("2024 29 januari", sv, .{}, 2024, 1, 29);
+    const cs = localeDates("cs").?;
+    try expectDate("2026 prosinec 5", cs, .{}, 2026, 12, 5);
+    try testing.expectError(error.InvalidDate, parseLocale("2026 5. prosince", cs, .{}));
+    // kk writes `y 'ж'. d MMMM` long, dd.MM.yy short
+    const kk = localeDates("kk").?;
+    try expectDate("2024 29 қаңтар", kk, .{}, 2024, 1, 29);
+    try expectDate("29 2024 қаңтар", kk, .{}, 2024, 1, 29);
+    try expectDate("24 29 қаңтар", kk, .{}, 2024, 1, 29);
+    // no such day, or no year at all
+    try testing.expectError(error.InvalidDate, parseLocale("30 februari 2024", sv, .{}));
+    try testing.expectError(error.InvalidFormat, parseLocale("29 januari", sv, .{}));
+    // a style that names the month itself keeps its own order (mg `y MMM d`, long `d MMMM y`)
+    const mg = localeDates("mg").?;
+    try expectDate("24 jan 29", mg, .{ .style = .medium }, 2024, 1, 29);
+    try expectDate("24 jan 29", mg, .{ .style = .long }, 2029, 1, 24);
+    // typed letter by letter under the short style
+    const text = "29 januari 2024";
+    for (0..text.len + 1) |i| try testing.expect(isPartialLocale(text[0..i], sv, .{}));
+}
+
+test "namesMonth: a run of three or more M or L outside quotes" {
+    for ([_][]const u8{ "d MMMM y", "MMM d", "LLLL y", "'M' MMM", "'MM' d. MMMM" }) |p| try testing.expect(namesMonth(p));
+    for ([_][]const u8{ "y-MM-dd", "d. M. y", "'MMMM' d.M.y", "d 'MMM' L y", "", "y", "d 'MMM" }) |p| try testing.expect(!namesMonth(p));
 }
 
 test "parseLocale: Czech input as people type it" {
