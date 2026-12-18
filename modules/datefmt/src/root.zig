@@ -4001,6 +4001,7 @@ test "unixToParts: any i64 instant saturates the year instead of trapping" {
 test {
     _ = @import("locale.zig");
     _ = @import("go_oracle_test.zig");
+    _ = @import("week_time_test.zig");
     _ = @import("audit_test.zig");
     _ = @import("lead_test.zig");
     _ = @import("model_fuzz_test.zig");
