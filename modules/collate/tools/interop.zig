@@ -13,8 +13,10 @@
 //!     a repertoire made of the locale's tailored strings (ch, dzs, č …), Latin letters in both
 //!     cases, combining marks, spaces and punctuation, digits, Greek, Cyrillic, Han and Hangul;
 //!     each pair is compared by `Collator.compare` and by PostgreSQL with a nondeterministic ICU
-//!     collation (`locale = '<loc>-u-ks-…'`), so the server answers with ICU's own result. Six
-//!     settings: primary, secondary, tertiary, tertiary shifted, quaternary shifted, identical.
+//!     collation (`locale = '<loc>-u-ks-…'`), so the server answers with ICU's own result. Nine
+//!     settings: primary, secondary, tertiary, tertiary shifted, quaternary shifted, identical,
+//!     and numeric order (`kn-true`) at tertiary, quaternary shifted and identical strength, on
+//!     strings with runs of digits (leading zeros, other scripts, up to 520 digits).
 //!     Half of the pairs are near misses (one unit changed, case flipped, a mark added), the
 //!     other half independent strings.
 //!   - **Refused locales.** Every locale `Collator.init` refuses really is tailored by ICU
@@ -64,6 +66,9 @@ const settings = [_]Setting{
     .{ .name = "shifted", .icu = "ka-shifted-ks-level3", .options = .{ .strength = .tertiary, .alternate = .shifted } },
     .{ .name = "quaternary", .icu = "ka-shifted-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted } },
     .{ .name = "identical", .icu = "ks-identic", .options = .{ .strength = .identical } },
+    .{ .name = "numeric", .icu = "kn-true-ks-level3", .options = .{ .numeric = true } },
+    .{ .name = "numeric quaternary", .icu = "ka-shifted-kn-true-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted, .numeric = true } },
+    .{ .name = "numeric identical", .icu = "kn-true-ks-identic", .options = .{ .strength = .identical, .numeric = true } },
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -117,10 +122,18 @@ pub fn main(init: std.process.Init) !u8 {
         const coll = collate.Collator.init(loc, .{}) catch unreachable;
         const units = try repertoire(arena, coll);
         var prng: std.Random.DefaultPrng = .init(0xC011A7E ^ std.hash.Wyhash.hash(0, loc));
-        const pairs = try makePairs(arena, prng.random(), units, 1500);
+        const plain_pairs = try makePairs(arena, prng.random(), units, 1500);
+        const digit_pairs = try makeDigitPairs(arena, prng.random(), units, 1500);
         for (settings) |st| {
+            const pairs = if (!st.options.numeric) plain_pairs else if (st.options.strength == .identical) try withoutForeignPrefix(arena, digit_pairs) else digit_pairs;
             const name = try createCollation(arena, c, loc, st);
-            const want = try icuOrder(arena, c, name, if (st.options.alternate == .shifted) try noCommonPrefix(arena, pairs) else pairs);
+            const asked = if (st.options.alternate == .shifted)
+                try noCommonPrefix(arena, pairs)
+            else if (st.options.numeric and st.options.strength != .identical)
+                try noCommonDigits(arena, pairs)
+            else
+                pairs;
+            const want = try icuOrder(arena, c, name, asked);
             const mine = coll.withOptions(st.options);
             var bad: usize = 0;
             for (pairs, want) |p, w| {
@@ -286,6 +299,67 @@ fn makePairs(arena: std.mem.Allocator, r: std.Random, units: []const []const u8,
     return out;
 }
 
+/// A run of digits: mostly short, some around the 254 digits ICU takes as one number, with
+/// leading zeros, in ASCII or another script.
+fn appendDigits(arena: std.mem.Allocator, s: *std.ArrayList(u8), r: std.Random) !void {
+    for (0..if (r.boolean()) 0 else r.uintLessThan(usize, 4)) |_| try s.append(arena, '0');
+    const n = switch (r.uintLessThan(u8, 20)) {
+        0 => r.intRangeAtMost(usize, 250, 260),
+        1 => r.intRangeAtMost(usize, 500, 520),
+        2, 3, 4 => r.intRangeAtMost(usize, 5, 40),
+        else => r.intRangeAtMost(usize, 1, 4),
+    };
+    const zero: u21 = switch (r.uintLessThan(u8, 8)) {
+        0 => 0x660,
+        1 => 0xFF10,
+        2 => 0x1D7CE,
+        else => '0',
+    };
+    // long runs share their digits, so that the pairs differ late
+    const repeat = r.boolean();
+    for (0..n) |_| {
+        var b: [4]u8 = undefined;
+        const d: u21 = if (repeat or n > 200) 1 else r.uintLessThan(u21, 10);
+        try s.appendSlice(arena, b[0..try std.unicode.utf8Encode(zero + d, &b)]);
+    }
+}
+
+fn digitString(arena: std.mem.Allocator, r: std.Random, units: []const []const u8) ![]u8 {
+    var s: std.ArrayList(u8) = .empty;
+    const number_like = [_][]const u8{ "²", "½", "①", "〇", "Ⅷ", "൰", "$", "-", ".", "\u{1}", "\u{301}", "a" };
+    for (0..1 + r.uintLessThan(usize, 4)) |_| switch (r.uintLessThan(u8, 5)) {
+        0 => try s.appendSlice(arena, units[r.uintLessThan(usize, units.len)]),
+        1 => try s.appendSlice(arena, number_like[r.uintLessThan(usize, number_like.len)]),
+        else => try appendDigits(arena, &s, r),
+    };
+    return s.items;
+}
+
+/// Pairs for the numeric settings: independent strings, or one ASCII digit changed, put in or
+/// taken out.
+fn makeDigitPairs(arena: std.mem.Allocator, r: std.Random, units: []const []const u8, count: usize) ![]const [2][]const u8 {
+    const out = try arena.alloc([2][]const u8, count);
+    for (out) |*p| {
+        const a = try digitString(arena, r, units);
+        const at = std.mem.findAny(u8, a, "0123456789");
+        if (at == null or r.uintLessThan(u8, 3) == 0) {
+            p.* = .{ a, try digitString(arena, r, units) };
+            continue;
+        }
+        var b: std.ArrayList(u8) = .empty;
+        try b.appendSlice(arena, a);
+        var i = r.uintLessThan(usize, a.len);
+        if (!std.ascii.isDigit(a[i])) i = at.?;
+        switch (r.uintLessThan(u8, 3)) {
+            0 => b.items[i] = r.intRangeAtMost(u8, '0', '9'),
+            1 => try b.insert(arena, i, r.intRangeAtMost(u8, '0', '9')),
+            else => _ = b.orderedRemove(i),
+        }
+        p.* = .{ a, b.items };
+    }
+    return out;
+}
+
 // ── the server ─────────────────────────────────────────────────────────────
 
 /// The ICU locale for a setting. `kk-true` turns ICU's normalization on: its default is off,
@@ -300,6 +374,40 @@ fn noCommonPrefix(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]con
     const out = try arena.alloc([2][]const u8, pairs.len);
     for (pairs, out) |p, *o| o.* = .{ p[0], try arena.print("\x02{s}", .{p[1]}) };
     return out;
+}
+
+/// The same for the pairs with a digit outside ASCII. `ucol_strcoll` goes back from the end of an
+/// identical prefix to the start of a number, but in a tailored locale it takes only ASCII digits
+/// for digits there (it asks the tailoring's own table, not the root's), so "\u{661}\u{661}\u{662}"
+/// and "\u{661}\u{662}" are compared from the middle of the number. ICU's sort keys, and its
+/// comparison without a common prefix, take the whole numbers.
+fn noCommonDigits(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]const [2][]const u8 {
+    const out = try arena.alloc([2][]const u8, pairs.len);
+    const split = try noCommonPrefix(arena, pairs);
+    for (pairs, split, out) |p, s, *o| o.* = if (foreignDigits(p[0]) or foreignDigits(p[1])) s else p;
+    return out;
+}
+
+/// For the identical level, where U+0002 counts: the pairs `noCommonDigits` changes, left out
+/// if they share their start. The other numeric settings compare them.
+fn withoutForeignPrefix(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]const [2][]const u8 {
+    var out: std.ArrayList([2][]const u8) = .empty;
+    for (pairs) |p| {
+        const shared = p[0].len > 0 and p[1].len > 0 and p[0][0] == p[1][0];
+        if (shared and (foreignDigits(p[0]) or foreignDigits(p[1]))) continue;
+        try out.append(arena, p);
+    }
+    return out.items;
+}
+
+/// Whether `s` has a digit of `appendDigits`' scripts other than ASCII.
+fn foreignDigits(s: []const u8) bool {
+    var it = (std.unicode.Utf8View.init(s) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0x660...0x669, 0xFF10...0xFF19, 0x1D7CE...0x1D7D7 => return true,
+        else => {},
+    };
+    return false;
 }
 
 fn icuLocale(buf: []u8, loc: []const u8, keywords: []const u8) ![]const u8 {

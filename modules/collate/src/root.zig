@@ -23,6 +23,9 @@
 //! three levels ("de luca" = "deluca" = "de-luca" at tertiary strength), ICU's
 //! `UCOL_ALTERNATE_HANDLING = UCOL_SHIFTED`.
 //!
+//! `numeric = true` (or the name `cs-u-kn`) orders runs of digits by their value: "Faktura 2"
+//! before "Faktura 10", ICU's `UCOL_NUMERIC_COLLATION`.
+//!
 //! A locale is a BCP 47 tag or a POSIX name (`cs`, `cs-CZ`, `cs_CZ.UTF-8`, `nb-NO`); unknown
 //! languages sort as root, as in ICU. CLDR tailorings that need rules this module does not
 //! apply yet (`[reorder]` script order for Cyrillic, Greek, Arabic …; `caseFirst` for Danish;
@@ -32,12 +35,13 @@
 //! CLDR also tailors aa, bal, sa, ssy, vo and wae, but ICU 76 ships no data for them and sorts
 //! them as root; so does this module (`not_in_icu`), so that a client agrees with the server.
 //!
-//! Two places where ICU (and so PostgreSQL) answers differently, by ICU's own choice: ICU's
+//! Three places where ICU (and so PostgreSQL) answers differently: ICU's
 //! default `normalization = off` does not reorder marks typed out of canonical order (text that
 //! is not FCD; PostgreSQL collations with `-u-kk-true` agree with this module), and
 //! `ucol_strcoll` with `alternate = shifted` compares what follows an identical prefix without
 //! the "after a variable" context, so a mark after "x'U+0001" can count there although ICU's
-//! own sort key ignores it. This module follows UTS #10 and ICU's sort keys in both.
+//! own sort key ignores it; and with `-u-kn` in a tailored locale it can compare from the middle
+//! of a number written in digits outside ASCII. This module follows UTS #10 and ICU's sort keys.
 //!
 //! Input is UTF-8; an ill-formed sequence counts as U+FFFD per maximal subpart (ICU does the
 //! same). Nothing allocates except `sortKeyAlloc`.
@@ -50,7 +54,7 @@ const tl = @import("tailorings.zig");
 pub const not_in_icu = tl.not_in_icu;
 
 pub const meta = .{
-    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 44 locales (cs, sk, pl, hu, es, sv, lt …); compare, sort keys, strength primary…identical, alternate shifted; CLDR 46 = ICU 76",
+    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 44 locales (cs, sk, pl, hu, es, sv, lt …); compare, sort keys, strength primary…identical, alternate shifted, numbers by value; CLDR 46 = ICU 76",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -90,6 +94,12 @@ pub const Alternate = enum {
 pub const Options = struct {
     strength: Strength = .tertiary,
     alternate: Alternate = .non_ignorable,
+    /// A run of decimal digits (of any script) counts as one number: "a2" < "a10", and
+    /// "a02" = "a2" at every strength but `.identical` (ICU `UCOL_NUMERIC_COLLATION`, `-u-kn`).
+    /// Only the digits count, not signs, decimal points or group separators ("1.10" > "1.9"),
+    /// and "²", "①" or "½" are no digits: they sort after every number. As in ICU, a run longer
+    /// than 254 digits after its leading zeros is several numbers of at most 254 digits.
+    numeric: bool = false,
 };
 
 pub const Error = error{
@@ -120,9 +130,9 @@ pub const Collator = struct {
     /// The collation keywords of a `-u-` extension are applied as ICU applies them, and win over
     /// `options` (the name is the more specific: PostgreSQL's ICU collations carry them, e.g.
     /// `und-u-ks-level2`): `ks` (`level1`…`level4`, `identic`) sets the strength, `ka` (`noignore`,
-    /// `shifted`) the alternate handling. Keywords naming a setting this module does not apply
-    /// are `UnsupportedLocale`, never approximated: `co` other than `standard`, `kn`, `kf`, `kc`,
-    /// `kb`, `kh` other than `false`, `kr`, `kv` other than `punct`, `vt`. Other
+    /// `shifted`) the alternate handling, `kn` (`true`, `false`; no value is `true`) `numeric`.
+    /// Keywords naming a setting this module does not apply are `UnsupportedLocale`, never
+    /// approximated: `co` other than `standard`, `kf`, `kc`, `kb`, `kh` other than `false`, `kr`, `kv` other than `punct`, `vt`. Other
     /// `-u-` keys (`ca`, `nu`, …), `-t-` and `-x-` (`cs-CZ-x-icu`) do not change the order and are
     /// ignored. ICU's `@key=value` form takes only `collation=standard`; a glibc modifier
     /// (`@euro`) is ignored.
@@ -293,7 +303,8 @@ fn applyKeyword(key: []const u8, value: ?[]const u8, values: usize, opts: *Optio
     if (value == null) {
         if (values > 0) return;
         // a key without a value means `true`
-        for ([_][]const u8{ "co", "ks", "ka", "kn", "kf", "kc", "kb", "kh", "kr", "kv", "vt" }) |k|
+        if (eq(key, "kn")) opts.numeric = true;
+        for ([_][]const u8{ "co", "ks", "ka", "kf", "kc", "kb", "kh", "kr", "kv", "vt" }) |k|
             if (eq(key, k)) return error.UnsupportedLocale;
         return;
     }
@@ -311,7 +322,9 @@ fn applyKeyword(key: []const u8, value: ?[]const u8, values: usize, opts: *Optio
         else if (eq(v, "level4")) .quaternary else if (eq(v, "identic")) .identical else return error.UnsupportedLocale;
     } else if (eq(key, "ka")) {
         opts.alternate = if (eq(v, "noignore")) .non_ignorable else if (eq(v, "shifted")) .shifted else return error.UnsupportedLocale;
-    } else if (eq(key, "kn") or eq(key, "kf") or eq(key, "kc") or eq(key, "kb") or eq(key, "kh")) {
+    } else if (eq(key, "kn")) {
+        opts.numeric = if (eq(v, "true")) true else if (eq(v, "false")) false else return error.UnsupportedLocale;
+    } else if (eq(key, "kf") or eq(key, "kc") or eq(key, "kb") or eq(key, "kh")) {
         if (!eq(v, "false")) return error.UnsupportedLocale;
     } else if (eq(key, "kv")) {
         if (!eq(v, "punct")) return error.UnsupportedLocale;
@@ -619,6 +632,27 @@ fn tailoredWith(t: *const tl.Tailoring, first: u21) EntryIter(tl.Entry) {
     return .{ .items = runOf(tl.Entry, t.entries, t.cps, first) };
 }
 
+// ── numbers (`numeric`) ─────────────────────────────────────────────────────
+
+/// Digits of one number (ICU splits a longer run).
+const max_digits = 254;
+/// Digits in one element after the first, the most that fit 24 bits.
+const group_digits = 7;
+/// A number's first primary is `number_base` plus its count of digits (1..254). These primaries
+/// lie between the last currency sign and "0", where ICU puts numbers; the root data leave 255.
+const number_base: u32 = ((zero_primary - 1) << 8) | 0x80;
+const zero_primary: u32 = rt.ces[rootEntry('0') >> 8] >> 15;
+/// Added to the digits of a group: past the variable primaries, and never 0.
+const group_base: u32 = var_hi + 1;
+
+/// The value of a decimal digit that the root collation knows. (`unitext` may know a later
+/// Unicode: a digit new there has implicit weights here, like any unassigned code point.)
+fn digitOf(cp: u21) ?u32 {
+    if (cp < 0x660) return if (cp >= '0' and cp <= '9') cp - '0' else null;
+    const d = unitext.decimalValue(cp) orelse return null;
+    return if (rootEntry(cp) != 0) d else null;
+}
+
 /// The UCA main algorithm (UTS #10 §7, S2) over the NFD queue: collation elements, then their
 /// weights at one level.
 const Iter = struct {
@@ -689,6 +723,10 @@ const Iter = struct {
         if (!self.ensure(1)) return false;
         const t = self.c.tailoring;
         const cp0 = self.q.cps[self.q.head];
+        if (self.c.options.numeric and digitOf(cp0) != null) {
+            self.number();
+            return true;
+        }
 
         // S2.1: the longest contiguous key starting here
         var key: [16]u21 = undefined;
@@ -743,6 +781,34 @@ const Iter = struct {
             self.n = implicit(cp0, &self.ces);
         }
         return true;
+    }
+
+    /// Load the digits at the queue's head as one number: an element for the count of digits
+    /// without leading zeros, then the digits, seven to an element, the last one filled up with
+    /// zeros. Equal counts give equally many elements, so the order is that of the values.
+    fn number(self: *Iter) void {
+        var len: u32 = 0;
+        var group: u32 = 0;
+        self.n = 1;
+        while (len < max_digits and self.ensure(1)) {
+            const d = digitOf(self.q.cps[self.q.head]) orelse break;
+            self.q.head += 1;
+            if (len == 1 and group == 0) len = 0; // the digit before was a leading zero
+            group = group * 10 + d;
+            len += 1;
+            if (len % group_digits == 0) {
+                self.ces[self.n] = @as(Ce, group_base + group) << 40;
+                self.n += 1;
+                group = 0;
+            }
+        }
+        if (len % group_digits != 0) {
+            for (len % group_digits..group_digits) |_| group *= 10;
+            self.ces[self.n] = @as(Ce, group_base + group) << 40;
+            self.n += 1;
+        }
+        self.ces[0] = (@as(Ce, number_base + len) << 40) | (@as(Ce, widen(0x20)) << 16) | widen(0x02);
+        self.i = 0;
     }
 };
 
@@ -829,6 +895,34 @@ test "data bounds the code relies on: a key that starts with a mark is made of m
         const key = t.cps[e.key_off..][0..e.key_len];
         if (ccc(key[0]) != 0) for (key) |k| try std.testing.expect(ccc(k) != 0);
     };
+}
+
+test "data bounds the code relies on: digits and the primaries of numbers" {
+    // every digit has one root element of its own value and stands in no key but, in
+    // en-US-POSIX, alone: so a number never takes the start of a contraction
+    var digits: usize = 0;
+    var cp: u21 = 0;
+    while (cp <= 0x10FFFF) : (cp += 1) {
+        const d = digitOf(cp) orelse {
+            if (unitext.decimalValue(cp) != null) try std.testing.expectEqual(@as(u32, 0), rootEntry(cp));
+            continue;
+        };
+        digits += 1;
+        const e = rootEntry(cp);
+        try std.testing.expectEqual(@as(u32, 1 << 1), e & 0xFF);
+        try std.testing.expectEqual(zero_primary + d, rt.ces[e >> 8] >> 15);
+    }
+    try std.testing.expectEqual(@as(usize, 760), digits); // Nd of Unicode 16
+    for (rt.contraction_cps) |k| try std.testing.expect(digitOf(k) == null);
+    for (&tl.all) |*t| for (t.entries) |e| {
+        if (e.key_len > 1) for (t.cps[e.key_off..][0..e.key_len]) |k| try std.testing.expect(digitOf(k) == null);
+    };
+    // no other element uses the primaries of the numbers
+    for (rt.ces) |v| try std.testing.expect(ceP(fromRoot(v)) <= number_base or ceP(fromRoot(v)) > number_base + max_digits);
+    for (&tl.all) |*t| for (t.ces) |ce| try std.testing.expect(ceP(ce) <= number_base or ceP(ce) > number_base + max_digits);
+    // a full group fits 24 bits, and a number of 254 digits the element buffer
+    try std.testing.expect(group_base + 9_999_999 <= 0xFFFFFF);
+    try std.testing.expect(1 + (max_digits + group_digits - 1) / group_digits <= 40);
 }
 
 test "data bounds the code relies on: the shape of locale names" {

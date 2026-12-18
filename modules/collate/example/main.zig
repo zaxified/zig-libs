@@ -93,7 +93,15 @@ pub fn main() !void {
     must(collate.tailoredLocales().len > 0, @src());
     if (collate.Collator.init("ru", .{})) |_| must(false, @src()) else |err| must(err == error.UnsupportedLocale, @src());
 
-    // 8. Ill-formed UTF-8 counts as U+FFFD, so a damaged name still sorts, next to the
+    // 8. Numbers inside text by their value: invoice 2 before invoice 10.
+    const numeric = cs.withOptions(.{ .numeric = true });
+    must(cs.compare("Faktura 10", "Faktura 2") == .lt, @src());
+    must(numeric.compare("Faktura 10", "Faktura 2") == .gt, @src());
+    must(numeric.equal("Faktura 002", "Faktura 2"), @src());
+    const by_name = try collate.Collator.init("cs-u-kn", .{});
+    must(by_name.options.numeric, @src());
+
+    // 9. Ill-formed UTF-8 counts as U+FFFD, so a damaged name still sorts, next to the
     // replacement character.
     must(cs.compare("a\xffb", "a\u{fffd}b") == .eq, @src());
 

@@ -6,8 +6,8 @@
 //! Three strings come from raw bytes (any UTF-8 or not), from bytes mapped
 //! onto an alphabet of tricky fragments (Czech letters, combining marks, cut
 //! multi-byte sequences, 0xFF), or from a pool of whole characters (with
-//! canonically equivalent spellings). Under a random locale, strength and
-//! alternate handling the properties are UTS #10's and the SPEC's:
+//! canonically equivalent spellings). Under a random locale, strength,
+//! alternate handling and `numeric` the properties are UTS #10's and the SPEC's:
 //!   - `compare` is a total preorder: `compare(a, a)` is equal, swapping the
 //!     arguments reverses the answer, and on a triple `<=` and `==` are
 //!     transitive (and `<` with either);
@@ -25,6 +25,8 @@
 //!     one) are equal at every strength;
 //!   - for ASCII letters a change of case is no primary difference (locales
 //!     whose tailoring makes `i`/`I` differ are not drawn for this property);
+//!   - with `numeric`, zeros put before a leading number change nothing below
+//!     the identical strength;
 //!   - a locale in `unsupportedLocales()` is refused with `UnsupportedLocale`,
 //!     one in `tailoredLocales()` is the one its collator reports.
 //! The data are checked against ICU by `tools/interop.zig`, not here.
@@ -35,7 +37,7 @@ const testkit = @import("testkit");
 const collate = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, identical, case_property };
+const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -50,7 +52,7 @@ const fragments = [_][]const u8{
     "a",            "A",            "b",                "c",    "C",        "h",        "H",        "ch",       "Ch",           "z",
     " ",            "-",            "'",                "1",    "\xc3\xa1", "\xc4\x8d", "\xc5\x82", "\xc3\xa4", "\xc3\x9f",     "\xcc\x81",
     "\xcc\x8c",     "\xcc\xa3",     "\xff",             "\xc0", "\xe2\x82", "\xed\xa0", "\xf0\x9f", "\x80",     "\xef\xbf\xbd", "\x00",
-    "\xe1\x84\x92", "\xea\xb0\x80", "\xf0\x9f\x98\x80",
+    "\xe1\x84\x92", "\xea\xb0\x80", "\xf0\x9f\x98\x80", "0",    "00",       "9",        "10",       "\xd9\xa3", "12345678",     "\xc2\xb2",
 };
 
 /// Whole characters with a canonically equivalent second spelling.
@@ -74,6 +76,9 @@ const pool = [_]Pair{
     .{ .a = "\u{ac00}", .b = "\u{1100}\u{1161}" },
     .{ .a = "\u{fffd}", .b = "\u{fffd}" },
     .{ .a = "\u{301}", .b = "\u{301}" },
+    .{ .a = "0", .b = "0" },
+    .{ .a = "2", .b = "2" },
+    .{ .a = "1234567", .b = "1234567" },
 };
 
 const strengths = [_]collate.Strength{ .primary, .secondary, .tertiary, .quaternary, .identical };
@@ -172,7 +177,9 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     const alternate: collate.Alternate = if (src.value(bool)) .shifted else .non_ignorable;
     if (alternate == .shifted) mark(.shifted);
     if (strength == .identical) mark(.identical);
-    const opts: collate.Options = .{ .strength = strength, .alternate = alternate };
+    const numeric = src.value(bool);
+    if (numeric) mark(.numeric);
+    const opts: collate.Options = .{ .strength = strength, .alternate = alternate, .numeric = numeric };
     const c = try collate.Collator.init(locale_name, opts);
 
     var bufs: [3][40]u8 = undefined;
@@ -252,7 +259,7 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
 
     // a coarser difference survives every finer strength
     for (strengths) |other| {
-        const oc = c.withOptions(.{ .strength = other, .alternate = alternate });
+        const oc = c.withOptions(.{ .strength = other, .alternate = alternate, .numeric = numeric });
         const coarse = if (@backingInt(other) < @backingInt(strength)) oc else c;
         const fine = if (@backingInt(other) < @backingInt(strength)) c else oc;
         const r = coarse.compare(a, b);
@@ -284,6 +291,16 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         if (c.compare(s, clean) != .eq) return error.IllFormedNotReplacement;
     }
 
+    // leading zeros, before a string that starts with a number
+    if (numeric and strength != .identical and a.len > 0 and std.ascii.isDigit(a[0])) {
+        var zb: [64]u8 = undefined;
+        const zeros = 1 + src.index(20);
+        @memset(zb[0..zeros], '0');
+        @memcpy(zb[zeros..][0..a.len], a);
+        if (c.compare(a, zb[0 .. zeros + a.len]) != .eq) return error.LeadingZerosCount;
+        mark(.leading_zeros);
+    }
+
     // ASCII case is no primary difference
     for (case_safe_locales) |l| if (std.mem.eql(u8, l, locale_name)) {
         var up: [40]u8 = undefined;
@@ -291,7 +308,7 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         for (a) |ch| ascii = ascii and std.ascii.isAlphabetic(ch);
         if (ascii and a.len > 0) {
             for (a, 0..) |ch, i| up[i] = std.ascii.toUpper(ch);
-            const p = c.withOptions(.{ .strength = .primary, .alternate = alternate });
+            const p = c.withOptions(.{ .strength = .primary, .alternate = alternate, .numeric = numeric });
             if (p.compare(a, up[0..a.len]) != .eq) return error.CaseIsAPrimaryDifference;
             mark(.case_property);
         }

@@ -170,6 +170,8 @@ const sample_words = [_][]const u8{
     "ø",
     "o",        "1",               "2",
     "10",       " ",               "!",
+    "010",      "9a",
+    "²",
     "€",
     "Ω",
     "ω",
@@ -180,12 +182,102 @@ const sample_words = [_][]const u8{
     "zlin",     "ZLIN",
 };
 
+test "numeric: numbers by value, whatever the script and the leading zeros" {
+    const Order = std.math.Order;
+    const cs = try Collator.init("cs", .{ .numeric = true });
+    try expectSorted(cs, &.{ "Faktura", "Faktura 2", "Faktura 10", "Faktura 10a", "Faktura 10b", "Faktura 100", "Fakturace 1" });
+    try expectSorted(Collator.root, &.{ "Faktura 10", "Faktura 100", "Faktura 2" });
+    // the sizes ICU writes in two, three, four bytes and in pairs of digits
+    try expectSorted(cs, &.{ "0", "1", "9", "10", "73", "74", "99", "100", "10233", "10234", "999999", "1000000", "1042489", "1042490", "9999999", "10000000", "99999999999999", "100000000000000", "100000000000001" });
+    // a number: after symbols and currency signs, before the characters that only mean a number, and letters
+    try expectSorted(cs, &.{ "-", "$", "₿", "0", "99999999999999999999", "〇", "①", "²", "a", "č" });
+    // leading zeros and the digits' script count only at the identical level
+    for ([_]collate.Strength{ .primary, .secondary, .tertiary, .quaternary }) |st| {
+        const c = cs.withOptions(.{ .numeric = true, .strength = st });
+        for ([_][2][]const u8{ .{ "01", "1" }, .{ "000", "0" }, .{ "a007b", "a7b" }, .{ "٣", "3" }, .{ "1٣", "0013" }, .{ "４２", "42" }, .{ "\u{1D7CE}\u{1D7D9}", "1" } }) |p| {
+            try testing.expectEqual(Order.eq, c.compare(p[0], p[1]));
+            try testing.expectEqual(Order.eq, c.compare(p[1], p[0]));
+        }
+    }
+    try testing.expectEqual(Order.lt, cs.withOptions(.{ .numeric = true, .strength = .identical }).compare("01", "1"));
+    // what follows equal numbers decides, also after leading zeros
+    try testing.expectEqual(Order.lt, cs.compare("x01y", "x1z"));
+    try testing.expectEqual(Order.lt, cs.compare("7a", "07A"));
+    // only digits: a sign, a point, a separator or an ignorable ends the number
+    try expectSorted(cs, &.{ "1.2", "1.9", "1.10" });
+    try testing.expectEqual(Order.lt, cs.compare("1\u{1}2", "12"));
+    try testing.expectEqual(Order.lt, cs.compare("1\u{301}2", "12"));
+    try testing.expectEqual(Order.lt, cs.compare("1 000", "999"));
+    // a digit of a later Unicode than the collation data is unassigned here, so no number
+    try testing.expectEqual(Order.gt, cs.compare("\u{11DE1}", "2"));
+    // en-US-POSIX tailors the digits themselves; numbers still go before its letters
+    const posix = try Collator.init("en-US-POSIX", .{ .numeric = true });
+    try expectSorted(posix, &.{ "2", "10", "A", "a" });
+    // numbers are not variable
+    const sh = cs.withOptions(.{ .numeric = true, .alternate = .shifted });
+    try testing.expectEqual(Order.eq, sh.compare("a-2", "a2"));
+    try testing.expectEqual(Order.lt, sh.compare("a-2", "a10"));
+    try testing.expectEqual(Order.gt, sh.compare("12345678", "1234567"));
+    try testing.expectEqual(Order.gt, sh.compare("0", ""));
+}
+
+test "numeric: random numbers of 1 to 254 digits order by count of digits, then digits" {
+    var prng: std.Random.DefaultPrng = .init(0x2718);
+    const r = prng.random();
+    const c: Collator = .{ .options = .{ .numeric = true } };
+    const gpa = testing.allocator;
+    var close: usize = 0;
+    for (0..4000) |_| {
+        var bufs: [2][300]u8 = undefined;
+        var digits: [2][]u8 = undefined; // without leading zeros
+        var text: [2][]u8 = undefined;
+        const len = r.intRangeAtMost(usize, 1, if (r.boolean()) 16 else 254);
+        for (&bufs, &digits, &text, 0..) |*b, *d, *t, i| {
+            const zeros = r.uintLessThan(usize, 40);
+            @memset(b[0..zeros], '0');
+            const n = if (i == 1 and r.uintLessThan(u8, 4) == 0) r.intRangeAtMost(usize, 1, 254) else len;
+            if (i == 1 and n == len and r.boolean()) { // one digit changed
+                @memcpy(b[zeros..][0..n], digits[0]);
+                const at = r.uintLessThan(usize, n);
+                b[zeros + at] = r.intRangeAtMost(u8, if (at == 0) '1' else '0', '9');
+                close += 1;
+            } else {
+                for (b[zeros..][0..n]) |*ch| ch.* = r.intRangeAtMost(u8, '0', '9');
+                if (b[zeros] == '0') b[zeros] = '1';
+            }
+            d.* = b[zeros..][0..n];
+            t.* = b[0 .. zeros + n];
+        }
+        const by_len = std.math.order(digits[0].len, digits[1].len);
+        const want = if (by_len == .eq) std.mem.order(u8, digits[0], digits[1]) else by_len;
+        try testing.expectEqual(want, c.compare(text[0], text[1]));
+        const ka = try c.sortKeyAlloc(gpa, text[0]);
+        defer gpa.free(ka);
+        const kb = try c.sortKeyAlloc(gpa, text[1]);
+        defer gpa.free(kb);
+        try testing.expectEqual(want, std.mem.order(u8, ka, kb));
+    }
+    try testing.expect(close > 1000);
+}
+
+test "numeric: a run of more than 254 digits is several numbers, as in ICU" {
+    const Order = std.math.Order;
+    const c: Collator = .{ .options = .{ .numeric = true } };
+    const d254 = "1" ++ @as([253]u8, @splat('2'));
+    try testing.expectEqual(Order.lt, c.compare(d254, d254 ++ "0"));
+    try testing.expectEqual(Order.eq, c.compare(d254 ++ "01", d254 ++ "1"));
+    try testing.expectEqual(Order.eq, c.compare("000" ++ d254 ++ "1", d254 ++ "001"));
+    try testing.expectEqual(Order.lt, c.compare(d254 ++ "2", d254 ++ "10"));
+    try testing.expectEqual(Order.gt, c.compare("2" ++ @as([254]u8, @splat('0')), "1" ++ @as([299]u8, @splat('0'))));
+}
+
 test "sort keys order like compare, at every strength and both alternates" {
     const gpa = testing.allocator;
     for ([_][]const u8{ "root", "cs", "hu", "lt", "es" }) |loc| {
         for ([_]collate.Strength{ .primary, .secondary, .tertiary, .quaternary, .identical }) |st| {
-            for ([_]collate.Alternate{ .non_ignorable, .shifted }) |alt| {
-                const c = try Collator.init(if (std.mem.eql(u8, loc, "root")) "und" else loc, .{ .strength = st, .alternate = alt });
+            for ([_]collate.Options{ .{}, .{ .alternate = .shifted }, .{ .numeric = true }, .{ .alternate = .shifted, .numeric = true } }) |o| {
+                const alt = o.alternate;
+                const c = try Collator.init(if (std.mem.eql(u8, loc, "root")) "und" else loc, .{ .strength = st, .alternate = alt, .numeric = o.numeric });
                 var keys: [sample_words.len][]u8 = undefined;
                 for (sample_words, 0..) |w, i| keys[i] = try c.sortKeyAlloc(gpa, w);
                 defer for (keys) |k| gpa.free(k);

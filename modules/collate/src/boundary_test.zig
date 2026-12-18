@@ -312,7 +312,7 @@ test "-u- keywords: ks and ka are applied and win over options, the rest is refu
     for ([_][]const u8{ "cs-u-co-standard", "cs-u-kn-false", "cs-u-kf-false", "cs-u-kc-false", "cs-u-kb-false", "cs-u-kh-false", "cs-u-kv-punct", "cs-u-kk", "cs-u-kk-true", "cs-u-nu-latn", "cs-CZ-x-icu", "cs-t-en-x-icu", "cs-x-u-co-phonebk" }) |name|
         try testing.expectEqualStrings("cs", (try Collator.init(name, .{})).locale());
     // settings this module does not apply are refused, never approximated
-    for ([_][]const u8{ "de-u-co-phonebk", "cs-u-co-search", "sv-u-co-eor", "cs-u-kn", "cs-u-kn-true", "da-u-kf-upper", "cs-u-kc-true", "fr-u-kb", "cs-u-kh-true", "cs-u-kr-latn-digit", "cs-u-kv-space", "cs-u-vt-0041", "cs-u-ks-level5", "cs-u-ka-blanked", "cs-u-ks", "cs-u-ka", "cs-u-co-standard-phonebk" }) |name|
+    for ([_][]const u8{ "de-u-co-phonebk", "cs-u-co-search", "sv-u-co-eor", "cs-u-kn-yes", "da-u-kf-upper", "cs-u-kc-true", "fr-u-kb", "cs-u-kh-true", "cs-u-kr-latn-digit", "cs-u-kv-space", "cs-u-vt-0041", "cs-u-ks-level5", "cs-u-ka-blanked", "cs-u-ks", "cs-u-ka", "cs-u-co-standard-phonebk" }) |name|
         try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
 }
 
@@ -328,9 +328,22 @@ test "-u- keywords: the extension grammar (singletons, case, attributes, a langu
     _ = try Collator.init("cs-X-u-co-phonebk", .{});
     _ = try Collator.init("cs-u-ks-level2-x-co-phonebk", .{});
     // a key without a value closes at a singleton and at the next key
-    try testing.expectError(error.UnsupportedLocale, Collator.init("cs-u-kn-x-icu", .{}));
-    try testing.expectError(error.UnsupportedLocale, Collator.init("cs-u-kn-t-en", .{}));
-    try testing.expectError(error.UnsupportedLocale, Collator.init("cs-u-kn-ks-level2", .{}));
+    try testing.expectError(error.UnsupportedLocale, Collator.init("cs-u-kb-x-icu", .{}));
+    try testing.expectError(error.UnsupportedLocale, Collator.init("cs-u-kb-t-en", .{}));
+    try testing.expectError(error.UnsupportedLocale, Collator.init("cs-u-kb-ks-level2", .{}));
+    // `kn` is the one that has a meaning without a value: `true`
+    for ([_][]const u8{ "cs-u-kn", "cs-u-kn-x-icu", "cs-u-kn-t-en", "cs-u-kn-ks-level2", "cs-u-ks-level2-kn", "cs-u-kn-true", "CS-U-KN-TRUE", "cs_u_kn.UTF-8" }) |name| {
+        const c = try Collator.init(name, .{});
+        try testing.expect(c.options.numeric);
+        try testing.expectEqual(Order.lt, c.compare("a2", "a10"));
+        try testing.expectEqualStrings("cs", c.locale());
+    }
+    try testing.expectEqual(collate.Strength.secondary, (try Collator.init("cs-u-kn-ks-level2", .{})).options.strength);
+    try testing.expect(!(try Collator.init("cs-u-kn-false", .{ .numeric = true })).options.numeric);
+    try testing.expect((try Collator.init("cs-u-ks-level2", .{ .numeric = true })).options.numeric);
+    try testing.expect(!(try Collator.init("cs-t-kn", .{})).options.numeric);
+    for ([_][]const u8{ "cs-u-kn-true-true", "cs-u-kn-true-false", "cs-u-kn-maybe" }) |name|
+        try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
     // keywords stop at `.` and `@`
     try testing.expectEqual(collate.Strength.secondary, (try Collator.init("cs-u-ks-level2.UTF-8", .{})).options.strength);
     try testing.expectEqual(collate.Strength.secondary, (try Collator.init("cs-u-ks-level2@euro", .{})).options.strength);
@@ -343,8 +356,8 @@ test "-u- keywords: the extension grammar (singletons, case, attributes, a langu
     try testing.expectError(error.UnsupportedLocale, Collator.init("cs@foo=bar;collation=phonebook", .{}));
     try testing.expectError(error.UnsupportedLocale, Collator.init("cs@euro;collation=phonebook", .{}));
     try testing.expectError(error.UnsupportedLocale, Collator.init("cs@collation=standard;collation=search", .{}));
-    // a key that is given no value means `true`: refused for every collation key
-    for ([_][]const u8{ "co", "ks", "ka", "kn", "kf", "kc", "kb", "kh", "kr", "kv", "vt" }) |key| {
+    // a key that is given no value means `true`: refused for every other collation key
+    for ([_][]const u8{ "co", "ks", "ka", "kf", "kc", "kb", "kh", "kr", "kv", "vt" }) |key| {
         var buf: [32]u8 = undefined;
         try testing.expectError(error.UnsupportedLocale, Collator.init(try std.fmt.bufPrint(&buf, "cs-u-{s}", .{key}), .{}));
         try testing.expectError(error.UnsupportedLocale, Collator.init(try std.fmt.bufPrint(&buf, "cs-u-{s}-x-icu", .{key}), .{}));
@@ -360,7 +373,7 @@ test "-u- keywords: the extension grammar (singletons, case, attributes, a langu
     for ([_][]const u8{ "cs-u-kr-latn", "cs-u-kr-digit", "cs-u-vt-0041" }) |name|
         try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
     // true values of the on/off keys, refused
-    for ([_][]const u8{ "cs-u-kb-true", "cs-u-kh-true", "cs-u-kc-true", "cs-u-kf-true", "cs-u-kn-true", "cs-u-ks-level1-level2" }) |name|
+    for ([_][]const u8{ "cs-u-kb-true", "cs-u-kh-true", "cs-u-kc-true", "cs-u-kf-true", "cs-u-ks-level1-level2" }) |name|
         try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
     // names and values are case-insensitive
     const up = try Collator.init("CS-U-KA-SHIFTED-KS-LEVEL2", .{});

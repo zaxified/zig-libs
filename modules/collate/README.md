@@ -5,9 +5,9 @@ root collation, with the CLDR tailorings ICU applies — Czech (`ch` after `h`, 
 Slovak, Polish, Hungarian (`cs`, `dzs` …), Spanish (`ñ`), Swedish, Norwegian, Icelandic,
 Lithuanian, Latvian, Romanian, Turkish, Vietnamese and 30 more. `compare`, sort keys, the five
 strengths (base letters only … code points), punctuation-blind comparison (`alternate =
-shifted`). The order PostgreSQL gives with `COLLATE "cs-CZ-x-icu"`, computed in the client.
+shifted`), numbers by value (`numeric`). The order PostgreSQL gives with `COLLATE "cs-CZ-x-icu"`, computed in the client.
 
-- **Model after:** ICU `Collator` (`ucol_strcoll`, `ucol_getSortKey`, the `-u-ks-`/`-u-ka-`
+- **Model after:** ICU `Collator` (`ucol_strcoll`, `ucol_getSortKey`, the `-u-ks-`/`-u-ka-`/`-u-kn`
   options), ICU4X `icu_collator`, PostgreSQL's ICU collations. **Platform:** any. **Role:**
   util. **Concurrency:** reentrant (a `Collator` is two words, the tables are constant).
   **Deps:** `unitext` (decompositions, combining classes).
@@ -29,6 +29,9 @@ if (blind.equal(cell, query)) {}
 
 // "de luca" = "deluca" = "de-luca"
 const loose = cs.withOptions(.{ .alternate = .shifted });
+
+// numbers by value: "Faktura 2" < "Faktura 10" (also as the name "cs-u-kn")
+const numeric = cs.withOptions(.{ .numeric = true });
 
 // keys for sorting many rows once: std.mem.order on the keys is compare's order
 const key = try cs.sortKeyAlloc(gpa, name);
@@ -53,7 +56,7 @@ silently sorted as root (`unsupportedLocales()`).
 ```
 scripts/modtest collate                 # Czech order, strengths, keys = compare, every 8th line of CLDR's tests
 tools/cldr_gen/fetch.sh 46              # the CLDR data, once
-zig build interop-collate               # all of CLDR's tests + ICU 76 in PostgreSQL, 405 000 pairs
+zig build interop-collate               # all of CLDR's tests + ICU 76 in PostgreSQL, 594 646 pairs
 ```
 
 Provenance: original work of the zig-libs authors (MIT); the tables are generated from CLDR and

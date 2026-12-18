@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-17 · mutation 2026-12-17 (319/363, 44 eq) · src b86615c6f34e19a7
 
-**Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
+**Hardening:** fuzz 2026-12-18 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
 **Performance:** not measured
 
@@ -27,8 +27,8 @@ module's reference is ICU, version for version (CLDR 46 = ICU 76 = the pinned Po
 **Not here (not now):** `[reorder]` script reordering (and with it the Cyrillic, Greek, Arabic,
 Hebrew and Indic locales whose CLDR tailoring starts with it), `caseFirst` (Danish, Maltese),
 `backwards 2` (fr-CA), `[before 2|3]`, `[first|last …]`, prefix rules (`|`), the CJK collations
-(pinyin, stroke, Japanese), collation variants (`-u-co-phonebk`, `search`, `eor`), numeric
-ordering (`-u-kn`), `caseLevel`, `maxVariable` other than punctuation, a streaming sort-key API,
+(pinyin, stroke, Japanese), collation variants (`-u-co-phonebk`, `search`, `eor`),
+`caseLevel`, `maxVariable` other than punctuation, a streaming sort-key API,
 ICU's sort-key byte format. Each is refused or absent, never approximated.
 **Never:** linking ICU or loading its data files; locale data from the OS.
 
@@ -51,15 +51,24 @@ ICU's sort-key byte format. Each is refused or absent, never approximated.
   wae) sorts as root, as in ICU, so a client agrees with the server (`not_in_icu`). A locale whose
   tailoring needs an unapplied rule is refused, not sorted as root: a wrong order that looks
   plausible is worse than an error.
+- **Numbers by value (`Options.numeric`, `-u-kn`; 2026-12-18).** A run of decimal digits (Nd of any
+  script that the root collation knows) is one number, as ICU's `UCOL_NUMERIC_COLLATION` makes it: an
+  element whose primary holds the count of digits without leading zeros, then the digits, seven to an
+  element. The counts 1..254 take the free weights between the last currency sign and "0", so a number
+  sorts after symbols, before the characters that only denote one (〇, ①, ², ½) and before letters,
+  where ICU puts it. Leading zeros and the script of the digits show only at the identical level. ICU
+  starts a new number after 254 digits; so does this module, which also bounds the memory. Signs,
+  decimal points and group separators are not read ("1.10" > "1.9", "1 000" < "999").
 - **No allocation in `compare`.** Level by level over both strings with a fixed window (64 code
   points of NFD text; a longer run of marks on one letter is cut as if U+034F stood there, UAX #15
   Stream-Safe Text Format); usually the first level decides.
 - **Locale names.** BCP 47 or POSIX (`cs_CZ.UTF-8@euro`), case-insensitive; subtags are dropped
   from the end until a tailored or refused locale is found; CLDR parentLocales (`nb`, `nn` → `no`)
   apply. **`-u-` collation keywords (2026-12-17, review):** `ks` (`level1`…`level4`,
-  `identic`) and `ka` (`noignore`, `shifted`) are applied and win over `Options` (PostgreSQL's
-  ICU collation names carry them: `und-u-ks-level2`); a keyword naming a setting not applied
-  here (`co` ≠ `standard`, `kn`/`kf`/`kc`/`kb`/`kh` ≠ `false`, `kr`, `kv` ≠ `punct`, `vt`) is
+  `identic`), `ka` (`noignore`, `shifted`) and `kn` (`true`, also when it has no value, or `false`)
+  are applied and win over `Options` (PostgreSQL's ICU collation names carry them:
+  `und-u-ks-level2`); a keyword naming a setting not applied
+  here (`co` ≠ `standard`, `kf`/`kc`/`kb`/`kh` ≠ `false`, `kr`, `kv` ≠ `punct`, `vt`) is
   `UnsupportedLocale`, as are ICU `@key=value` keywords other than `collation=standard`.
   Non-collation `-u-` keys, `-t-`, `-x-` (`cs-CZ-x-icu`) and a glibc `@modifier` have no effect.
   Before this the whole extension was dropped, so `de-u-co-phonebk` silently sorted as `de`.
@@ -80,15 +89,20 @@ oracle all 430 000). The tailorings and the options are anchored externally by
 `tools/interop.zig` against ICU 76 in the pinned PostgreSQL 19 image: random strings over each
 locale's tailored strings and a mixed repertoire (Latin with marks, punctuation, digits, Greek,
 Cyrillic, Han, Hangul, ignorables), half near misses; root and 44 locales × primary, secondary,
-tertiary, tertiary shifted, quaternary shifted, identical; 405 000 pairs, no difference. It also
+tertiary, tertiary shifted, quaternary shifted, identical, and numeric order at tertiary, quaternary
+shifted and identical strength on strings with runs of digits (leading zeros, four scripts, up to 520
+digits); 594 646 pairs, no difference (2026-12-18). It also
 checks that ICU really tailors every locale the module tailors. A hand mutant (discontiguous
 contractions off) was caught by both the unit tests and the oracle.
 
-Two ICU behaviours are kept out of the comparison, by design: `normalization = off` (the oracle
+Three ICU behaviours are kept out of the comparison, by design: `normalization = off` (the oracle
 asks ICU with `kk-true`), and `ucol_strcoll`'s identical-prefix shortcut, which with `shifted`
 compares a mark after "x'U+0001" without the variable context (ICU then answers
 x'U+0001◌́ > x'U+0001 while x'U+0001◌́ = x = x'U+0001; the oracle puts U+0002 before the second
-string so that no prefix is shared).
+string so that no prefix is shared). The same shortcut breaks numeric order in a tailored locale for
+digits outside ASCII: ICU goes back from the end of the shared prefix only over ASCII digits there, so
+under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４１４０００１１１１" although its own sort keys
+(and root) tell them apart; the oracle breaks the prefix of those pairs too.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -101,9 +115,10 @@ string so that no prefix is shared).
   implicit order, long inputs and window refill) and data-bound tests in `src/root.zig`.
 - `COLLATE_FUZZ=<runs> scripts/modtest collate --fresh` — the deterministic driver over `src/fuzz_test.zig`
   (`collate-compare`): strings from raw bytes, tricky fragments and a pool with canonically equivalent
-  spellings, under random locale, strength and alternate; oracle = UTS #10 properties (`compare` is a total
+  spellings, under random locale, strength, alternate and `numeric`; oracle = UTS #10 properties (`compare` is a total
   preorder, a coarser difference survives finer strengths, sort-key order = `compare`, canonical equivalence,
-  ill-formed UTF-8 = U+FFFD per maximal subpart by a WHATWG reference decoder, ASCII case no primary difference).
+  ill-formed UTF-8 = U+FFFD per maximal subpart by a WHATWG reference decoder, ASCII case no primary difference,
+  leading zeros without effect under `numeric`).
 - `zig build example-collate` — a consumer example (`example/main.zig`, CONVENTIONS §7.2).
 - Mutation (2026-12-16, whole module, mutant schemata, `root.zig` only; the generated tables are data): 279 mutants,
   237 killed (9 of them loops that cannot end; some only by `COLLATE_FUZZ=3000`), 40 EQUIVALENT (each argued in
@@ -132,6 +147,5 @@ string so that no prefix is shared).
 - **Own UTF-8 decoder duplicates `unitext` (review 2026-12-17).** `decode` (root.zig, U+FFFD per maximal subpart, Table 3-7 ranges) has the contract of `unitext`'s internal `utf8.step`. Needs `unitext` to export `step` (with `Step`) first, then `decode` goes; delta mutation of both after. Also: three locale-name resolvers in the family (see numparse's backlog).
 - **`[reorder]`** (script groups from the root primaries), which unlocks 45 refused locales
   (ru, uk, bg, el, ar, he, hi …); then `caseFirst upper` (da, mt), `backwards 2` (fr-CA).
-- **Numeric ordering** (`-u-kn`: "Faktura 2" < "Faktura 10"), wanted by business UIs.
 - **CJK collations** (zh pinyin/stroke, ja) — large data; when a consumer asks.
 - **Survey** (SURVEY-PLAYBOOK.md): ICU4X, Rust `feruca`, Go `x/text/collate`, PostgreSQL ICU.
