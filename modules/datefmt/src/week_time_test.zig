@@ -279,3 +279,52 @@ test "parseTimeLocale: a flexible period named like AM or PM reads as AM or PM" 
     try expectTime(try dt.parseTimeLocale("上午1:00", hant), 1, 0, 0, 0);
     try expectTime(try dt.parseTimeLocale("下午1:00", hant), 13, 0, 0, 0);
 }
+
+test "isPartialLocale: each ending tried finishes a text no other one does" {
+    const T = struct { loc: []const u8, text: []const u8 };
+    for ([_]T{
+        .{ .loc = "en", .text = "1 1 J" }, // January, nothing more
+        .{ .loc = "en", .text = "2/29/2" }, // 04: the year 204 is a leap one
+        .{ .loc = "en", .text = "Feb 29" }, // 4: so is the year 4
+        .{ .loc = "cs", .text = "30 2" }, // a month name: 30 January of the year 2, no 30 February
+        .{ .loc = "en", .text = ".20" }, // a month name and a year: no month 20
+        .{ .loc = "en", .text = "J" }, // January, a day and a year
+        .{ .loc = "cs", .text = "sob" }, // sobota, then a whole date
+        .{ .loc = "cs", .text = "1900-0" }, // 1900-01-01
+        .{ .loc = "cs", .text = "1900-09-3" }, // 1900-09-30, September has no 31st
+        .{ .loc = "cs", .text = "19000" }, // 19000101
+        .{ .loc = "cs", .text = "1900093" }, // 19000930
+    }) |t| {
+        if (!dt.isPartialLocale(t.text, loc(t.loc), .{})) {
+            std.debug.print("expected partial: {s} '{s}'\n", .{ t.loc, t.text });
+            return error.TestUnexpectedResult;
+        }
+    }
+    // 1900-02-29 was no day, no other day or year starts so
+    try testing.expect(!dt.isPartialLocale("1900-02-3", loc("cs"), .{}));
+    try testing.expect(!dt.isPartialLocale("1900023", loc("cs"), .{}));
+}
+
+test "isPartialTimeLocale: each ending tried finishes a text no other one does" {
+    const hant = loc("zh_Hant");
+    try testing.expect(dt.isPartialTimeLocale("1:00 A", loc("en"))); // AM, nothing more
+    // CLDR zh_Hant: evening 19:00-24:00, midnight 00:00, early morning 05:00-08:00
+    for ([_][]const u8{
+        "晚上1", // 晚上10
+        "午夜1", // only 午夜12
+        "午", // 午夜12
+        "清", // 清晨5
+        "晚", // 晚上8
+    }) |t| {
+        if (!dt.isPartialTimeLocale(t, hant)) {
+            std.debug.print("expected partial: '{s}'\n", .{t});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "isPartialDateTimeLocale: a time-first text splits only after a space or comma (ee)" {
+    // `1:45` and `12` are a time and a date begun, but nothing separates them
+    try testing.expect(dt.isPartialDateTimeLocale("1:45 12", loc("ee"), .{}));
+    try testing.expect(!dt.isPartialDateTimeLocale("1:4512", loc("ee"), .{}));
+}

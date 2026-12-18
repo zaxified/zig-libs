@@ -170,7 +170,7 @@ reads ISO with `T` or a space and an offset (`Z`, `±hh`, `±hhmm`, `±hh:mm` in
 are errors, as are `24:00` and `:60`), else a date alone, else splits after a space or comma, the last split where the date and the
 time both read (the glue's literal text around the time skipped; time first where the glue puts it first).
 `isPartialTimeLocale` and `isPartialDateTimeLocale` are the keystroke checks: endings that make the whole parse (a
-digit, `00`, `:00`, the rest of an AM/PM name); every prefix of a time 16 sample locales write is partial, and of four
+digit, the rest of an AM/PM name, an hour after a name typed first); every prefix of a time 16 sample locales write is partial, and of four
 Czech date-times typed key by key.
 
 ## Threat model / Limits

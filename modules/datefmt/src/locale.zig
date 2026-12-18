@@ -499,6 +499,21 @@ pub fn parseLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptio
 /// Longest text `isPartialLocale` looks for an ending of.
 pub const max_partial = 128;
 
+/// The longest month, weekday or era name of the table in bytes (osa's
+/// months have 67): a text of `max_partial` bytes and a name fit the buffers.
+const longest_name = blk: {
+    @setEvalBranchQuota(100_000);
+    var n: usize = 0;
+    for (cldr.month_sets) |set| {
+        for (set) |nm| n = @max(n, nm.len);
+    }
+    for (cldr.day_sets) |set| {
+        for (set) |nm| n = @max(n, nm.len);
+    }
+    for (cldr.rows) |r| n = @max(n, r.era_ad.len, r.era_bc.len);
+    break :blk n;
+};
+
 /// Whether `text` can still become a date `parseLocale(…, loc, opts)` reads
 /// once more is typed after it: for a date field that keeps only the
 /// keystrokes that can (numparse's `isPartial` for dates). It answers true
@@ -517,7 +532,7 @@ pub fn isPartialLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleO
     if (text.len == 0) return true;
     if (parseLocale(text, loc, opts)) |_| return true else |_| {}
     if (text.len > max_partial) return false;
-    var buf: [max_partial + 192]u8 = undefined;
+    var buf: [max_partial + 2 * longest_name + 8]u8 = undefined;
     if (isoEnding(&buf, text, loc, opts)) return true;
     if (endings(&buf, text, loc, opts)) return true;
     // A name being typed: a tail of the text that starts some name, the
@@ -544,9 +559,8 @@ pub fn isPartialLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleO
 
 /// `head` ++ `name` with its endings parses, `tail` being the start of `name`.
 fn nameEnding(buf: []u8, head: []const u8, tail: []const u8, name: []const u8, loc: LocaleDates, opts: ParseLocaleOptions) bool {
-    if (name.len == 0 or allDigits(name) or !startsName(tail, name)) return false;
-    var base: [max_partial + 64]u8 = undefined;
-    if (head.len + name.len > base.len) return false;
+    if (name.len == 0 or !startsName(tail, name)) return false;
+    var base: [max_partial + longest_name]u8 = undefined;
     @memcpy(base[0..head.len], head);
     @memcpy(base[head.len..][0..name.len], name);
     return endings(buf, base[0 .. head.len + name.len], loc, opts);
@@ -570,28 +584,26 @@ fn startsName(tail: []const u8, name: []const u8) bool {
     return true;
 }
 
-/// `base` with a digit or two more and up to two more fields parses.
+/// `base` with a digit or two more and up to two more fields parses. Each
+/// entry ends a text no other does (tested); more digits and fields add none.
 fn endings(buf: []u8, base: []const u8, loc: LocaleDates, opts: ParseLocaleOptions) bool {
     const month = loc.monthName(1, .wide, .format).?;
-    // `04` after a year makes it a leap one (100·y + 4), `4` is a leap year
-    // too: `29. 2. 2` and `29. 2.` have an ending
-    const digits = [_][]const u8{ "", "1", "01", "04" };
-    const more = [_][]const u8{ "", " 1", " 4", " 1 1", " 1 4", " M", " M 1", " M 4" };
-    for (digits) |dg| for (more) |mo| {
+    // `M` is a month name of 31 days; `04` after a year makes it a leap one
+    // (100·y + 4), `4` is a leap year too: `29. 2. 2` and `Feb 29` have an ending
+    for ([_][]const u8{ "", "04", " 4", " M", " M 1", "1 1", "1 1 1" }) |end| {
         var w: std.Io.Writer = .fixed(buf);
         w.writeAll(base) catch return false;
-        w.writeAll(dg) catch return false;
-        for (mo) |c| (if (c == 'M') w.writeAll(month) else w.writeByte(c)) catch return false;
+        for (end) |c| (if (c == 'M') w.writeAll(month) else w.writeByte(c)) catch return false;
         if (parseLocale(w.buffered(), loc, opts)) |_| return true else |_| {}
-    };
+    }
     return false;
 }
 
 /// `text` is the start of an ISO date (`yyyy-mm-dd` or `yyyymmdd`) that a
 /// day and month can finish.
 fn isoEnding(buf: []u8, text: []const u8, loc: LocaleDates, opts: ParseLocaleOptions) bool {
-    const forms = [_][]const u8{ "0000-01-01", "0000-10-10", "0000-10-30", "00000101", "00001010", "00001030" };
-    for (forms) |f| {
+    // day 01 ends all but `2026-09-3`, which only 30 does in a short month
+    for ([_][]const u8{ "0000-01-01", "0000-10-30", "00000101", "00001030" }) |f| {
         if (text.len > f.len) continue;
         @memcpy(buf[0..text.len], text);
         @memcpy(buf[text.len..f.len], f[text.len..]);
@@ -692,7 +704,7 @@ pub fn parseTimeLocale(text_in: []const u8, loc: LocaleDates) ParseError!DatePar
 /// Whether `text` can still become a time `parseTimeLocale` reads once more
 /// is typed after it (a time field's mask): `1`, `14:`, `14:3`, `2:30 o`
 /// (cs `odp.` begun), `下` (zh `下午` begun, written first). True only when an ending makes
-/// the whole parse: a digit, `00`, `:00`, the rest of a day period's name, or an
+/// the whole parse: a digit, the rest of a day period's name, or an
 /// hour after a name typed first. The empty text is partial. No allocation.
 pub fn isPartialTimeLocale(text_in: []const u8, loc: LocaleDates) bool {
     const text = std.mem.trimStart(u8, text_in, " \t\r\n");
@@ -700,7 +712,7 @@ pub fn isPartialTimeLocale(text_in: []const u8, loc: LocaleDates) bool {
     if (parseTimeLocale(text, loc)) |_| return true else |_| {}
     if (text.len > max_partial) return false;
     var buf: [max_partial + 64]u8 = undefined;
-    if (timeEndings(&buf, text, "", loc)) return true;
+    if (timeEndings(&buf, text, loc)) return true;
     // an AM/PM name being typed: a tail of the text that starts one
     var j = text.len;
     while (j > 0 and text.len - j < 32) {
@@ -715,23 +727,19 @@ pub fn isPartialTimeLocale(text_in: []const u8, loc: LocaleDates) bool {
             var w: std.Io.Writer = .fixed(&base);
             w.writeAll(text[0..j]) catch continue;
             w.writeAll(nm) catch continue;
-            // the name after the time, or before an hour it can name
-            for ([_][]const u8{ "", " 1", " 12", " 5", " 8" }) |hour| {
-                if (timeEndings(&buf, w.buffered(), hour, loc)) return true;
-            }
+            if (timeEndings(&buf, w.buffered(), loc)) return true;
         }
     }
     return false;
 }
 
-/// `base` with one of the time endings (then `then`) parses.
-fn timeEndings(buf: []u8, base: []const u8, then: []const u8, loc: LocaleDates) bool {
-    const ends = [_][]const u8{ "", "0", "00", ":00", "0:00", "1", "2" };
-    for (ends) |e| {
+/// `base` with one of the time endings parses: a digit more (`14:`, `午夜1`),
+/// or, after a day period's name, an hour it can name (12, 5 or 8 for every flexible one).
+fn timeEndings(buf: []u8, base: []const u8, loc: LocaleDates) bool {
+    for ([_][]const u8{ "", "0", "2", " 12", " 5", " 8" }) |end| {
         var w: std.Io.Writer = .fixed(buf);
         w.writeAll(base) catch return false;
-        w.writeAll(e) catch return false;
-        w.writeAll(then) catch return false;
+        w.writeAll(end) catch return false;
         if (parseTimeLocale(w.buffered(), loc)) |_| return true else |_| {}
     }
     return false;
