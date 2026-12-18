@@ -506,6 +506,10 @@ pub const Field = struct {
 
 const testing = std.testing;
 
+test {
+    _ = @import("fuzz_test.zig");
+}
+
 fn shows(f: *const Field, want: []const u8) !void {
     var buf: [max_bytes]u8 = undefined;
     try testing.expectEqualStrings(want, try f.display(&buf));
