@@ -968,6 +968,38 @@ test "isPartial: over every text of up to five characters, each prefix of a numb
     }
 }
 
+test "isPartial: the length cap, and group separators of every length never write past the buffer" {
+    // the cap counts bytes of `s`: 512 are judged, 513 are not (a separator long enough
+    // that "1<sep>111" is a number makes both texts reachable)
+    var sep: [max_partial + 1]u8 = @splat('x');
+    var text: [max_partial + 1 + 1 + 3]u8 = undefined;
+    for ([_]usize{ max_partial - 1, max_partial }) |n| {
+        const o: Options = .{ .group_sep = sep[0..n] };
+        text[0] = '1';
+        @memcpy(text[1..][0..n], sep[0..n]);
+        @memcpy(text[1 + n ..][0..3], "111");
+        try std.testing.expect(parse(text[0 .. 1 + n + 3], o) != null);
+        try std.testing.expectEqual(n == max_partial - 1, isPartial(text[0 .. 1 + n], o));
+    }
+    // a separator of any length: no write past the buffer (the answer for a very long one is false)
+    const wide: Options = .{ .require_grouping = true, .zero = 0x1D7CE };
+    const big: [2 * max_partial + 40]u8 = @splat('x');
+    for (900..1040) |n| {
+        var o = wide;
+        o.group_sep = big[0..n];
+        _ = isPartial("1", o);
+        o.zero = '0';
+        _ = isPartial("1", o);
+        _ = isPartial("\u{1D7CF}", o);
+    }
+    // a parenthesis around a number followed by a blank and a percent sign
+    var acc: Options = .{ .group_sep = ".", .decimal_sep = ",", .parentheses = true, .percent = true };
+    try std.testing.expect(isPartial("(12 ", acc));
+    try std.testing.expect(isPartial("(12,5 ", acc));
+    acc.percent = false;
+    try std.testing.expect(!isPartial("(12 ", acc));
+}
+
 test "parseGroupedNumber: American format" {
     try testing.expectEqual((try Decimal.parse("1234.56")).raw, parseGroupedNumber("1,234.56", ',', '.').?.raw);
     try testing.expectEqual((try Decimal.parse("-1234567")).raw, parseGroupedNumber("-1,234,567", ',', '.').?.raw);
