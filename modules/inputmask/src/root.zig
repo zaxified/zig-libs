@@ -496,9 +496,9 @@ pub const Field = struct {
             },
             .slot => if (!f.put(i, cp)) return false,
         };
-        // a value with no literal in it is the typed form, unless the mask
-        // has none either
-        return any_literal or f.mask.positions() == f.mask.len;
+        // a mask of positions only reads positionally, except a typed-form value
+        // under `!` (no stored literals), which goes into the last positions
+        return any_literal or (f.mask.positions() == f.mask.len and (f.mask.store_literals or !f.mask.right_to_left));
     }
 };
 
@@ -816,4 +816,152 @@ test "any mask and any typing: the caret stays on a position or the end, one cod
         }
     }
     try testing.expect(parsed > 5_000);
+}
+
+test "any position: no control character, the C1 range refused, a no-break space taken" {
+    for ([_]Slot{ .any, .any_opt }) |s| {
+        for ([_]u21{ 0x1f, 0x80, 0x9f }) |cp| try testing.expect(!s.accepts(cp));
+        for ([_]u21{ 0x20, 0xa0 }) |cp| try testing.expect(s.accepts(cp));
+    }
+}
+
+test "parse: each mask character is its position, quotes protect `;` and `\\`, non-ASCII literals, `1`, a quote as placeholder" {
+    const chars = try Mask.parse("09#L?Aa&C", .{});
+    const want = [_]Slot{ .digit, .digit_opt, .digit_sign, .letter, .letter_opt, .alnum, .alnum_opt, .any, .any_opt };
+    try testing.expectEqual(@as(usize, want.len), chars.slice().len);
+    for (want, chars.slice()) |w, it| try testing.expectEqual(w, it.slot.kind);
+    // a backslash inside quotes is a literal and escapes nothing; the quote closes
+    const q = try Mask.parse("\"a\\\"0;0", .{});
+    try testing.expect(q.store_literals);
+    try testing.expectEqual(@as(usize, 3), q.slice().len);
+    try testing.expectEqual(@as(u21, 'a'), q.slice()[0].literal);
+    try testing.expectEqual(@as(u21, '\\'), q.slice()[1].literal);
+    try testing.expect(q.slice()[2] == .slot);
+    // a `;` inside quotes does not end the section
+    const s = try Mask.parse("\"a;b\"0", .{});
+    try testing.expect(!s.store_literals);
+    try testing.expectEqual(@as(usize, 4), s.slice().len);
+    try testing.expectEqual(@as(u21, ';'), s.slice()[1].literal);
+    // literals beyond ASCII, below and above 0xff
+    const w = try Mask.parse("0€0é0", .{});
+    var f: Field = .init(&w);
+    try shows(&f, "_€_é_");
+    // `1` as the second section: only what was typed is stored
+    try testing.expect(!(try Mask.parse("00;1", .{})).store_literals);
+    // a single quote is a one-character placeholder, not `""`
+    try testing.expectEqual(@as(u21, '"'), (try Mask.parse("00;;\"", .{})).placeholder);
+    // the right length for its first byte but not UTF-8
+    try testing.expectError(error.InvalidUtf8, Mask.parse("00;;\xe2\x28\xa1", .{}));
+    // `:` takes the caller's time separator
+    const t = try Mask.parse("0:0", .{ .time = 'h' });
+    f = .init(&t);
+    try shows(&f, "_h_");
+}
+
+test "editing: the first position, the end, a click past the end, literals skipped only when allowed" {
+    // a mask that starts with a position
+    const z = try Mask.parse("00", .{});
+    var f = typed(&z, "1");
+    f.backspace();
+    try shows(&f, "__");
+    try testing.expectEqual(@as(u8, 0), f.caret);
+    f = typed(&z, "1");
+    f.home();
+    f.end();
+    try testing.expectEqual(@as(u8, 1), f.caret);
+    // end of an empty field is the first position
+    const m = try Mask.parse("(000) 000-0000", .{});
+    f = .init(&m);
+    f.right();
+    f.right();
+    f.end();
+    try testing.expectEqual(@as(u8, 1), f.caret);
+    // a click past the last column puts the caret past the end
+    f.moveTo(100);
+    try testing.expectEqual(@as(u8, m.len), f.caret);
+    // `)` typed over a filled position skips to after the literal; a required empty one before it forbids
+    f = typed(&m, "206");
+    f.home();
+    try testing.expect(f.typeCp(')'));
+    try testing.expectEqual(@as(u8, 6), f.caret);
+    const r = try Mask.parse("0)0", .{});
+    f = .init(&r);
+    try testing.expect(!f.typeCp(')'));
+    try testing.expectEqual(@as(u8, 0), f.caret);
+    // a skipped literal counts as taken; text no position takes is refused
+    const o = try Mask.parse("99-000;0", .{});
+    f = .init(&o);
+    try testing.expect(f.typeCp('-'));
+    try testing.expectEqual(@as(u8, 3), f.caret);
+    const p = try Mask.parse("99", .{});
+    f = .init(&p);
+    try testing.expect(!f.typeCp('x'));
+    try testing.expectEqual(@as(u8, 0), f.caret);
+    // a paste: refused code points are not counted, text that is not UTF-8 types nothing
+    const d = try Mask.parse("000", .{});
+    f = .init(&d);
+    try testing.expectEqual(@as(usize, 2), f.typeText("1x2"));
+    try shows(&f, "12_");
+    f = .init(&d);
+    try testing.expectEqual(@as(usize, 0), f.typeText("1\xff2"));
+    try shows(&f, "___");
+}
+
+test "a mask of 64 positions: at the end Delete and Right change nothing" {
+    const full: Mask = try .parse(&@as([64]u8, @splat('&')), .{});
+    var f: Field = .init(&full);
+    for (0..64) |_| try testing.expect(f.typeCp('x'));
+    try testing.expectEqual(@as(u8, 64), f.caret);
+    f.delete();
+    f.right();
+    try testing.expectEqual(@as(u8, 64), f.caret);
+    try testing.expect(!f.isEmpty() and f.isComplete());
+    var buf: [max_bytes]u8 = undefined;
+    try testing.expectEqual(@as(usize, 64), (try f.display(&buf)).len);
+}
+
+test "load: the caret goes home; a failed literal form leaves nothing of itself" {
+    const m = try Mask.parse("(000) 000-0000;0;_", .{});
+    var f = typed(&m, "2065550248");
+    try testing.expectEqual(@as(u8, m.len), f.caret);
+    f.load("(206) 555-0248");
+    try testing.expectEqual(@as(u8, 1), f.caret);
+    // `00-00` read as a literal form puts 1 and 2, then fails at the `x`: the typed form takes over
+    // from the right with `!`, and what the failed attempt put is gone
+    const r = try Mask.parse("!99-00", .{});
+    f = .init(&r);
+    f.load("5-");
+    try testing.expectEqual(@as(?u21, null), f.chars[0]);
+    try testing.expectEqual(@as(?u21, null), f.chars[1]);
+}
+
+test "load under `!`: a typed-form value goes into the last positions, the literal form (stored literals) stays positional" {
+    var f: Field = undefined;
+    const r = try Mask.parse("!00", .{});
+    f = .init(&r);
+    f.load("4");
+    try shows(&f, "_4");
+    f.load("42");
+    try shows(&f, "42");
+    // with the literals stored the value is positional: "4_" stored as "4" reads back as "4_"
+    const s = try Mask.parse("!99;0", .{});
+    f = .init(&s);
+    f.load("4");
+    try shows(&f, "4_");
+    try stores(&f, "4");
+    // a typed-form value (no literal in it) into a literal-storing mask with `!`: the last positions
+    const t = try Mask.parse("!99-00;0", .{});
+    f = .init(&t);
+    f.load("12");
+    try shows(&f, "__-12");
+    // without `!` a mask of positions only is read from the left
+    const l = try Mask.parse("00", .{});
+    f = .init(&l);
+    f.load("4");
+    try shows(&f, "4_");
+}
+
+test "parse: spaces around the second section are ignored" {
+    try testing.expect((try Mask.parse("00; 0 ;_", .{})).store_literals);
+    try testing.expect(!(try Mask.parse("00; ;_", .{})).store_literals);
 }

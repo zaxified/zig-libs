@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-18 · mutation none · src ?
+**Audit:** review 2026-12-18 · mutation 2026-12-18 (207/214, 7 eq) · src 828468431a093f22
 
 **Hardening:** fuzz none · ct n/a — a mask edits what a user types; nothing secret
 
@@ -43,6 +43,7 @@ dynamic masks).
   display from right to left […] Characters typed into the mask always fill it from left to
   right"), and typing here does fill from the left. A second section other than `0`, `1` or empty
   and a placeholder of no or several characters are errors.
+  Spaces around the second section (`00; 0 ;_`) are ignored.
 - **Separators from the caller.** Access shows `. , : /` as the Windows regional decimal,
   thousands, time and date separators (`Separators`; the per-character mapping is the
   conventional one, the Microsoft page names the four roles without pairing each to a character
@@ -71,6 +72,9 @@ dynamic masks).
 - **Reading a stored value back:** the literal form position by position; otherwise its
   characters in order, from the left or, with `!`, into the last positions; a character a
   position refuses is dropped and an optional position is passed over for it.
+  A mask of positions only is read positionally too, except a value without literals under `!`
+  when the mask does not store its literals: that goes into the last positions. With `;0` the
+  stored value is positional by definition (`!99;0`: `4_` is stored as `4` and reads back as `4_`).
 
 ## Limits and refusals
 
@@ -99,6 +103,18 @@ every refusal); what each mask character takes, Unicode case; the editing operat
 stored value of either form back, `!`, junk and hostile input; buffers too small; random masks
 under random typing (the caret on a position or the end, one code point per item, a value stored
 with its literals reads back the same).
+
+**Mutation 2026-12-18 (whole module, 214 mutants):** `Slot.required`/`accepts`/`of`, `Mask.parse` (section split,
+quotes, escapes, every refusal, placeholder), `add`, `positions`, every `Field` method, `load` and `loadPositional`;
+schemata build, baseline first. First pass 170 killed, 4 hung (loops that cannot end), 36 survivors; new tests (the
+boundaries of what `&` takes, each mask character as its position, quotes protecting `;` and `\`, non-ASCII literals,
+`1`, a quote as placeholder, the first position, `end`, a click past the end, a typed literal over filled positions,
+a paste with refusals, a 64-position mask at its end, `load` homing the caret and `!`) expected from the Slot doc comments,
+the SPEC sentences and Microsoft's page. Two decisions of the owner came out of it: `!` reads a literal-free value into the
+last positions unless the mask stores its literals, and spaces around the second section are ignored. Result: 207
+killed (4 of them hangs), 7 equivalent, none open. Equivalent: an arm order, a literal item's `slotAtOrAfter(i)`
+against `(i + 1)`, two tests of `chars[i] != null` that imply a slot (only slots are written), `continue` against `break` at
+the item limit, the shift by `positions - n = 0`, and `!right_to_left` where positional and sequential reading agree.
 
 ## What is deliberately not done
 
