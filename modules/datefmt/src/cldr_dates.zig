@@ -26,7 +26,12 @@ pub const Row = struct {
     /// abbreviated AM and PM names
     am: []const u8,
     pm: []const u8,
+    /// index into `flex_sets` when a time pattern has `B`
+    flex: ?u8 = null,
 };
+
+/// A CLDR day period: the seconds of the day `from..to` (`to` excluded).
+pub const DayPeriod = struct { from: u32, to: u32, name: []const u8 };
 
 pub const patterns = [_][]const u8{
     "dd/MM/yy",
@@ -323,6 +328,8 @@ pub const time_patterns = [_][]const u8{
     "H:m:s",
     "ah:mm",
     "ah:mm:ss",
+    "Bh:mm",
+    "Bh:mm:ss",
 };
 
 pub const glues = [_][]const u8{
@@ -334,6 +341,19 @@ pub const glues = [_][]const u8{
     "{1} ({0})",
     "{1}\u{60C}\u{200F} {0}",
     "{1} - {0}",
+};
+
+/// The first entry that holds a time names it (midnight before the span it lies in).
+pub const flex_sets = [_][]const DayPeriod{
+    &.{
+        .{ .from = 0, .to = 1, .name = "\u{5348}\u{591C}" },
+        .{ .from = 0, .to = 18000, .name = "\u{51CC}\u{6668}" },
+        .{ .from = 18000, .to = 28800, .name = "\u{6E05}\u{6668}" },
+        .{ .from = 28800, .to = 43200, .name = "\u{4E0A}\u{5348}" },
+        .{ .from = 43200, .to = 46800, .name = "\u{4E2D}\u{5348}" },
+        .{ .from = 46800, .to = 68400, .name = "\u{4E0B}\u{5348}" },
+        .{ .from = 68400, .to = 86400, .name = "\u{665A}\u{4E0A}" },
+    },
 };
 
 pub const month_sets = [_][12][]const u8{
@@ -2596,11 +2616,11 @@ pub const rows = [_]Row{
     .{ .name = "zh_Hans_MO", .patterns = .{ 21, 142, 142, 143 }, .months = .{ 625, 258, 15, 15 }, .days = .{ 559, 560, 14 }, .era_ad = "\u{516C}\u{5143}", .era_bc = "\u{516C}\u{5143}\u{524D}", .week = .{ 7, 1, 6, 7 }, .times = .{ 37, 38 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}" },
     .{ .name = "zh_Hans_MY", .patterns = .{ 113, 142, 142, 143 }, .months = .{ 625, 258, 15, 15 }, .days = .{ 559, 560, 14 }, .era_ad = "\u{516C}\u{5143}", .era_bc = "\u{516C}\u{5143}\u{524D}", .week = .{ 1, 1, 6, 7 }, .times = .{ 37, 38 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}" },
     .{ .name = "zh_Hans_SG", .patterns = .{ 0, 142, 142, 143 }, .months = .{ 625, 258, 15, 15 }, .days = .{ 559, 560, 14 }, .era_ad = "\u{516C}\u{5143}", .era_bc = "\u{516C}\u{5143}\u{524D}", .week = .{ 7, 1, 6, 7 }, .times = .{ 37, 38 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}" },
-    .{ .name = "zh_Hant", .patterns = .{ 113, 142, 142, 251 }, .months = .{ 258, 15, 15, 15 }, .days = .{ 559, 563, 14 }, .era_ad = "\u{897F}\u{5143}", .era_bc = "\u{897F}\u{5143}\u{524D}", .week = .{ 7, 1, 6, 7 }, .times = .{ 37, 38 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}" },
+    .{ .name = "zh_Hant", .patterns = .{ 113, 142, 142, 251 }, .months = .{ 258, 15, 15, 15 }, .days = .{ 559, 563, 14 }, .era_ad = "\u{897F}\u{5143}", .era_bc = "\u{897F}\u{5143}\u{524D}", .week = .{ 7, 1, 6, 7 }, .times = .{ 39, 40 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}", .flex = 0 },
     .{ .name = "zh_Hant_HK", .patterns = .{ 14, 142, 142, 143 }, .months = .{ 258, 15, 15, 15 }, .days = .{ 559, 563, 14 }, .era_ad = "\u{516C}\u{5143}", .era_bc = "\u{516C}\u{5143}\u{524D}", .week = .{ 7, 1, 6, 7 }, .times = .{ 37, 38 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}" },
     .{ .name = "zh_Hant_MO", .patterns = .{ 14, 142, 142, 143 }, .months = .{ 258, 15, 15, 15 }, .days = .{ 559, 563, 14 }, .era_ad = "\u{516C}\u{5143}", .era_bc = "\u{516C}\u{5143}\u{524D}", .week = .{ 7, 1, 6, 7 }, .times = .{ 37, 38 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}" },
     .{ .name = "zh_Hant_MY", .patterns = .{ 113, 142, 142, 251 }, .months = .{ 258, 15, 15, 15 }, .days = .{ 559, 563, 14 }, .era_ad = "\u{897F}\u{5143}", .era_bc = "\u{897F}\u{5143}\u{524D}", .week = .{ 1, 1, 6, 7 }, .times = .{ 37, 38 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}" },
-    .{ .name = "zh_Hant_TW", .patterns = .{ 113, 142, 142, 251 }, .months = .{ 258, 15, 15, 15 }, .days = .{ 559, 563, 14 }, .era_ad = "\u{897F}\u{5143}", .era_bc = "\u{897F}\u{5143}\u{524D}", .week = .{ 7, 1, 6, 7 }, .times = .{ 37, 38 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}" },
+    .{ .name = "zh_Hant_TW", .patterns = .{ 113, 142, 142, 251 }, .months = .{ 258, 15, 15, 15 }, .days = .{ 559, 563, 14 }, .era_ad = "\u{897F}\u{5143}", .era_bc = "\u{897F}\u{5143}\u{524D}", .week = .{ 7, 1, 6, 7 }, .times = .{ 39, 40 }, .glues = .{ 0, 0 }, .am = "\u{4E0A}\u{5348}", .pm = "\u{4E0B}\u{5348}", .flex = 0 },
     .{ .name = "zh_Latn", .patterns = .{ 8, 24, 25, 26 }, .months = .{ 15, 15, 15, 15 }, .days = .{ 14, 14, 14 }, .era_ad = "CE", .era_bc = "BCE", .week = .{ 1, 1, 6, 7 }, .times = .{ 2, 3 }, .glues = .{ 0, 0 }, .am = "AM", .pm = "PM" },
     .{ .name = "zh_Latn_CN", .patterns = .{ 8, 24, 25, 26 }, .months = .{ 15, 15, 15, 15 }, .days = .{ 14, 14, 14 }, .era_ad = "CE", .era_bc = "BCE", .week = .{ 1, 1, 6, 7 }, .times = .{ 2, 3 }, .glues = .{ 0, 0 }, .am = "AM", .pm = "PM" },
     .{ .name = "zu", .patterns = .{ 16, 17, 18, 63 }, .months = .{ 627, 628, 15, 15 }, .days = .{ 564, 565, 14 }, .era_ad = "AD", .era_bc = "BC", .week = .{ 7, 1, 6, 7 }, .times = .{ 2, 3 }, .glues = .{ 0, 0 }, .am = "AM", .pm = "PM" },

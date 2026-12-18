@@ -36,9 +36,11 @@ switch (try field.value(&buf)) {
 
 Mask characters: `0` digit, `9` digit or space, `#` digit, space, `+` or `-` (all but `0`
 optional), `L`/`?` letter, `A`/`a` letter or digit, `&`/`C` any character (upper case required,
-lower case optional); `<` `>` lower/upper case for what follows; `!` a short value is read in
-from the right; `\x` and `"text"` literals; `. , : /` the caller's decimal, thousands, time and
-date separators (`Separators`).
+lower case optional); `<` `>` lower/upper case for what follows; `!` a short stored value is
+read into the last positions (typing always fills from the left); `\x` and `"text"` literals; `. , : /` the caller's decimal, thousands, time and
+date separators (`Separators`). A position is one code point, so give the field composed (NFC) text.
+
+A runnable version with checks: [`example/main.zig`](example/main.zig).
 
 ## Verify
 

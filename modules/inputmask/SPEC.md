@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation none · src ?
+**Audit:** review 2026-12-18 · mutation none · src ?
 
 **Hardening:** fuzz none · ct n/a — a mask edits what a user types; nothing secret
 
@@ -33,27 +33,41 @@ dynamic masks).
 
 ## Design decisions
 
-- **Syntax is Access's.** `0 9 # L ? A a & C` are positions, `< >` set the case of what follows,
-  `!` reads a short value in from the right, `\x` and `"…"` are literals, any other character is
-  a literal. Three sections split by an unquoted, unescaped `;`: the mask, `0` to store the
+- **Syntax is Access's.** `0 9 # L ? A a & C` are positions, `< >` convert the case, `\x` and
+  `"…"` are literals, any other character is a literal. Three sections split by an unquoted, unescaped `;`: the mask, `0` to store the
   literals (`1` or nothing: only what was typed), the placeholder (default `_`, `" "` a space).
+- **Our reading where Microsoft's page is silent or general** (SELF, unchecked in Access):
+  `<` and `>` convert the positions after them (the page says "all characters", its own sample
+  `>L<??????????????` needs "what follows"). `!` makes `Field.load` put a short value into the
+  last positions; the page describes it as a display direction only ("Causes the input mask to
+  display from right to left […] Characters typed into the mask always fill it from left to
+  right"), and typing here does fill from the left. A second section other than `0`, `1` or empty
+  and a placeholder of no or several characters are errors.
 - **Separators from the caller.** Access shows `. , : /` as the Windows regional decimal,
   thousands, time and date separators (`Separators`; the per-character mapping is the
   conventional one, the Microsoft page names the four roles without pairing each to a character
-  — inferred). `-` and `;` stay as written.
+  — inferred). `-` and `;` stay as written, though the page lists them with the separators: a
+  Windows region has no setting for them.
 - **Letters are Unicode letters** (`unitext.isAlphaCp`: Lu Ll Lt Lm Lo), digits only ASCII 0–9 (the
   page: "Digit (0 to 9)"). Case conversion is Unicode's simple mapping (`Č` ↔ `č`; `ß` stays).
   Access on a Czech Windows takes `Č` in `L`; its exact letter set is not documented.
+- **A position is one code point**, and one column of `display`. Text is expected composed (NFC):
+  a combining mark is refused by the letter positions, so a decomposed `é` loses its accent and a
+  script that needs marks (Thai, Devanagari) cannot be typed into `L`. A wide character counts as
+  one column: a UI that draws CJK text maps the caret itself.
 - **A space in an optional position leaves it empty** (Access: "If skipped, Access enters a blank
   space"); in `&` (any character, required) it is a character.
 - **A typed literal skips ahead** to the same literal when only filled or optional positions lie
   before it: `(206) 555-0248` typed in full fits `(000) 000-0000`, `-123` fits `99-000`. A
-  required empty position stops it.
+  required empty position stops it. A literal the caret has just moved past is taken too and
+  changes nothing (`)` after `(206`, when the caret is already behind `) `).
 - **The value is written only when complete** (`Value.incomplete`): the Microsoft support page,
   "Access won't write the data until the area code data is added". Nothing typed is `empty`
   (store null).
 - **Stored with literals:** an empty optional position is a space, trailing ones dropped
-  (`00000-9999` → `98115-`). A space typed into `&` is kept.
+  (`00000-9999` → `98115-`). A space typed into `&` is kept. Stored without them, the blanks of
+  skipped optional positions are lost: ` 12` typed into `999` stores `12` and reads back `12 `.
+  Where the place matters, store the literals.
 - **Reading a stored value back:** the literal form position by position; otherwise its
   characters in order, from the left or, with `!`, into the last positions; a character a
   position refuses is dropped and an optional position is passed over for it.
@@ -62,7 +76,7 @@ dynamic masks).
 
 `max_items` = 64 items (positions and literals); `Mask.parse` refuses more (`TooLong`), an empty
 mask, a mask with no position, a fourth section, an unterminated quote, a trailing `\`, a second
-section other than `0`/`1`/empty, a multi-character placeholder, invalid UTF-8, and `Password`
+section other than `0`/`1`/empty, a placeholder of several characters or none (`""`), invalid UTF-8, and `Password`
 (`PasswordMask`: a password field is the UI's, it shows `*`). `display`/`value` refuse a buffer too
 small (`NoSpaceLeft`) instead of cutting the text; `max_bytes` is always enough.
 
@@ -82,7 +96,9 @@ typed literals) are our own reading of the page's prose ("always entered in Over
 
 `scripts/modtest inputmask`: the Access samples; parsing (sections, quotes, escapes, separators,
 every refusal); what each mask character takes, Unicode case; the editing operations; reading a
-stored value of either form back, `!`, junk and hostile input; buffers too small.
+stored value of either form back, `!`, junk and hostile input; buffers too small; random masks
+under random typing (the caret on a position or the end, one code point per item, a value stored
+with its literals reads back the same).
 
 ## What is deliberately not done
 
@@ -97,7 +113,7 @@ None.
 
 ## Backlog / deferred
 
-- A fuzz harness over `typeText`/`load` (any bytes, any mask): the module has bounds everywhere,
-  but no driver has walked them.
+- A fuzz harness over `Mask.parse` and `load` (any bytes); the random test walks masks and typing
+  from a fixed alphabet only.
 - `!` affects only reading a value back; whether Access also right-aligns what is shown while a
   field is being typed is not documented — check in Access.

@@ -63,8 +63,10 @@ are tried, whatever the input length.
 `isPartial(s, opts)` tells a field that takes typed numbers whether its text can still become one
 (React Aria's `isValidPartialNumber`): `-`, `1 23`, `12,`, `(1`, `1e-` are partial, `1x`, `0 1`,
 `1 2345` are not. It asks `parse` itself, on `s` plus each short completion (up to three digits of
-the numbering system, then `)` or `%)`), so it cannot drift from the grammar; every prefix of an
-accepted number is partial (tested). A range is the caller's: a field with a non-negative minimum
+the numbering system, then `)` or `%)`; with `require_grouping` also a first group separator and
+its digits), so a true always names a number `parse` accepts; every prefix of an accepted number
+is partial (tested, exhaustively up to five characters). Whole characters only: a multi-byte
+separator cut in the middle is not partial. A range is the caller's: a field with a non-negative minimum
 refuses the leading minus itself. Up to `max_partial` (512) bytes.
 
 ## Design — `format(w, d, opts, FormatOptions)`

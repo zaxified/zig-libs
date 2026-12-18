@@ -413,24 +413,47 @@ pub const max_partial = 512;
 /// leading minus itself: `opts` knows no range.
 ///
 /// Decided by `parse` itself on `s` plus each short completion (up to
-/// three digits of the numbering system, then `)` or `%)`), so it can never
-/// disagree with the grammar. `s` longer than `max_partial` gives false.
-/// No allocation.
+/// three digits of the numbering system, then `)` or `%)`; with
+/// `require_grouping` also a first group separator and its digits), so a
+/// true always names a number `parse` accepts. `s` is whole characters: a
+/// multi-byte separator cut in the middle is not partial. `s` longer than
+/// `max_partial` gives false. No allocation.
 pub fn isPartial(s: []const u8, opts: Options) bool {
     if (s.len == 0) return true;
     if (s.len > max_partial) return false;
     var one: [4]u8 = undefined;
     const ol = std.unicode.utf8Encode(@as(u21, opts.zero) + 1, &one) catch return false;
-    var buf: [max_partial + 3 * 4 + 2]u8 = undefined;
+    var buf: [2 * max_partial]u8 = undefined;
     @memcpy(buf[0..s.len], s);
-    for (0..4) |digits| {
+    if (completes(&buf, s.len, one[0..ol], opts)) return true;
+    if (!opts.require_grouping) return false;
+    // `1`, `-`, `(12`: no group separator yet, and only one can make it a number
+    for (0..2) |first| {
         var n = s.len;
-        for (0..digits) |_| {
+        if (n + ol + opts.group_sep.len + completion_bytes > buf.len) return false;
+        if (first == 1) {
             @memcpy(buf[n..][0..ol], one[0..ol]);
             n += ol;
         }
-        const tails = [_][]const u8{ "", ")", "%", "%)" };
-        for (tails) |t| {
+        @memcpy(buf[n..][0..opts.group_sep.len], opts.group_sep);
+        if (completes(&buf, n + opts.group_sep.len, one[0..ol], opts)) return true;
+    }
+    return false;
+}
+
+/// The most bytes `completes` appends: three digits and `%)`.
+const completion_bytes = 3 * 4 + 2;
+
+/// `buf[0..len]` followed by up to three of the digit `one`, then nothing,
+/// `)` or a percent, is a number.
+fn completes(buf: []u8, len: usize, one: []const u8, opts: Options) bool {
+    for (0..4) |digits| {
+        var n = len;
+        for (0..digits) |_| {
+            @memcpy(buf[n..][0..one.len], one);
+            n += one.len;
+        }
+        for ([_][]const u8{ "", ")", "%", "%)" }) |t| {
             if (t.len > 0 and t[0] == '%' and digits > 0) continue;
             @memcpy(buf[n..][0..t.len], t);
             if (parse(buf[0 .. n + t.len], opts) != null) return true;
@@ -852,7 +875,7 @@ test "isPartial: what can still become a number by typing at the end" {
     const ar = localeNative("ar_EG").?;
     try std.testing.expect(isPartial("\u{0661}\u{066C}\u{0662}", ar));
     try std.testing.expect(!isPartial("1x", ar));
-    // React Spectrum NumberParser cases (dossier N22): fr-FR "1.000" is no number
+    // as React Spectrum's NumberParser: fr-FR "1.000" is no number
     try std.testing.expect(!isPartial("1.000", locale("fr_FR").?));
     // too long
     var long: [max_partial + 1]u8 = @splat('1');
@@ -881,6 +904,67 @@ test "isPartial: every prefix of an accepted number is partial" {
                 return error.TestExpectedPartial;
             }
         }
+    }
+}
+
+test "isPartial: with require_grouping a number not grouped yet is partial, one that cannot be grouped is not" {
+    const g: Options = .{ .require_grouping = true, .parentheses = true, .percent = true };
+    for ([_][]const u8{ "", "-", "1", "12", "123", "-1", "1,", "1,2", "1,234", "1,234.", "(", "(1", "(12,345", "1,234 " }) |s| {
+        if (!isPartial(s, g)) {
+            std.debug.print("expected partial: \"{s}\"\n", .{s});
+            return error.TestExpectedPartial;
+        }
+    }
+    // a first group of four, one starting with 0, a fraction before any group
+    for ([_][]const u8{ "1234", "0", "01", "1.", ".5", "1%", "1,2345" }) |s| {
+        if (isPartial(s, g)) {
+            std.debug.print("expected not partial: \"{s}\"\n", .{s});
+            return error.TestExpectedNotPartial;
+        }
+    }
+    try testing.expect(isPartial("12", .{ .require_grouping = true, .grouping = .indian }));
+    try testing.expect(!isPartial("123", .{ .require_grouping = true, .grouping = .indian }));
+    try testing.expect(isPartial("12", .{ .require_grouping = true, .grouping = .two }));
+    // no grouping at all and grouping required: nothing is a number
+    try testing.expect(!isPartial("1", .{ .require_grouping = true, .grouping = .none }));
+    // a separator too long for any completion is refused, not written past the buffer
+    const long: [2 * max_partial]u8 = @splat('x');
+    try testing.expect(!isPartial("1", .{ .require_grouping = true, .group_sep = &long }));
+}
+
+test "isPartial: over every text of up to five characters, each prefix of a number is partial" {
+    // the grammar's own characters, whatever the options allow
+    const chars = "10,.-()%e";
+    const settings = [_]Options{
+        .{},
+        .{ .require_grouping = true },
+        .{ .grouping = .two },
+        .{ .grouping = .indian, .require_grouping = true },
+        .{ .grouping = .none, .exponent = true, .allow_plus = false },
+        .{ .trailing_minus = true },
+        .{ .parentheses = true, .percent = true, .trailing_minus = true, .exponent = true },
+    };
+    for (settings) |o| {
+        var numbers: usize = 0;
+        for (1..6) |len| {
+            var total: usize = 1;
+            for (0..len) |_| total *= chars.len;
+            for (0..total) |code| {
+                var t: [5]u8 = undefined;
+                var c = code;
+                for (t[0..len]) |*x| {
+                    x.* = chars[c % chars.len];
+                    c /= chars.len;
+                }
+                if (parse(t[0..len], o) == null) continue;
+                numbers += 1;
+                for (0..len + 1) |k| if (!isPartial(t[0..k], o)) {
+                    std.debug.print("prefix \"{s}\" of \"{s}\" not partial\n", .{ t[0..k], t[0..len] });
+                    return error.TestExpectedPartial;
+                };
+            }
+        }
+        try testing.expect(numbers > 0);
     }
 }
 

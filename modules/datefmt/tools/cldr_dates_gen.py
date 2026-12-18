@@ -21,9 +21,9 @@ patterns are shared between locales (most locales inherit them). A case-fold
 map covers every letter of every name, so `parseLocale` can match names
 without a Unicode case table.
 
-A time pattern's `B` (flexible day period: 中午, 晚上; four zh_Hant locales) is
-written as `a` (AM/PM): datefmt keeps no day-period rules. The golden skips
-those locales' times.
+A locale whose time pattern has `B` (flexible day period: 中午, 晚上; zh_Hant
+and zh_Hant_TW) also gets its CLDR `dayPeriods` rules as a list of spans of the
+day with their names (`flex_sets`); no other locale's rules are kept.
 
 The golden has these parts:
   `F<TAB>locale<TAB>style<TAB>yyyy-mm-dd<TAB>text`  babel.dates.format_date
@@ -59,8 +59,8 @@ STYLES = ("short", "medium", "long", "full")
 FIELDS = {"G", "GG", "GGG", "y", "yy", "yyyy", "M", "MM", "MMM", "MMMM", "L", "LL", "LLL",
           "LLLL", "d", "dd", "E", "EE", "EEE", "EEEE", "cccc"}
 # Time pattern fields (`writeField` too): hour 0-23 and 1-12, minute, second,
-# AM/PM. `B` is rewritten to `a` before the check (see the module doc).
-TIME_FIELDS = {"H", "HH", "h", "hh", "m", "mm", "s", "ss", "a"}
+# AM/PM, flexible day period (only with the locale's rules, see `flex_data`).
+TIME_FIELDS = {"H", "HH", "h", "hh", "m", "mm", "s", "ss", "a", "B"}
 FIELD_RE = re.compile(r"'(?:[^']|'')*'|''|([A-Za-z])\1*")
 
 
@@ -85,16 +85,41 @@ def check_pattern(name, p, fields=FIELDS):
             raise SystemExit(f"{name}: unsupported field {m.group(0)!r} in {p!r}")
 
 
-def time_pattern(p):
-    """`B` (flexible day period) written as `a`, outside quoted text."""
-    return FIELD_RE.sub(lambda m: "a" * len(m.group(0)) if m.group(1) == "B" else m.group(0), p)
+def flex_data(name):
+    """The day as spans `(from, to, name)` in seconds, `to` excluded, for a
+    locale whose short or medium time pattern has `B`; None for the rest. CLDR
+    `dayPeriodRules` with the abbreviated format names `B` writes. An `at` rule
+    (midnight) is the one second Babel gives it and comes before the span it
+    lies in: the first span that holds a time names it."""
+    loc = Locale.parse(name)
+    if not any("B" in time_pattern_fields(loc.time_formats[s].pattern) for s in ("short", "medium")):
+        return None
+    names = loc.day_periods["format"]["abbreviated"]
+    points, spans = [], []
+    for period, rules in loc.day_period_rules[None].items():
+        for rule in rules:
+            if "at" in rule:
+                points.append((rule["at"], rule["at"] + 1, names[period]))
+            elif rule["from"] < rule["before"]:
+                spans.append((rule["from"], rule["before"], names[period]))
+            else:  # across midnight
+                spans.append((rule["from"], 86400, names[period]))
+                if rule["before"]:
+                    spans.append((0, rule["before"], names[period]))
+    spans.sort()
+    # the spans cover the day without a gap, and none holds one clock hour twice
+    if [x[0] for x in spans] != [0] + [x[1] for x in spans[:-1]] or spans[-1][1] != 86400:
+        raise SystemExit(f"{name}: day periods do not cover the day: {spans!r}")
+    if any(x[1] - x[0] > 43200 for x in spans):
+        raise SystemExit(f"{name}: a day period longer than 12 hours: {spans!r}")
+    return tuple(sorted(points) + spans)
 
 
 def time_data(name):
     """Short and medium time patterns, the glue of date and time (short,
     medium), and the abbreviated AM and PM names."""
     loc = Locale.parse(name)
-    times = [time_pattern(loc.time_formats[s].pattern) for s in ("short", "medium")]
+    times = [loc.time_formats[s].pattern for s in ("short", "medium")]
     for p in times:
         check_pattern(name, p, TIME_FIELDS)
     glues = [loc.datetime_formats[s] for s in ("short", "medium")]
@@ -193,8 +218,8 @@ def fold_pairs(strings):
 
 def gen_table_text():
     names = sorted(localedata.locale_identifiers(), key=lambda n: n.lower())
-    pat_ix, month_ix, day_ix, time_ix, glue_ix = {}, {}, {}, {}, {}
-    pat_list, month_list, day_list, time_list, glue_list = [], [], [], [], []
+    pat_ix, month_ix, day_ix, time_ix, glue_ix, flex_ix = {}, {}, {}, {}, {}, {}
+    pat_list, month_list, day_list, time_list, glue_list, flex_list = [], [], [], [], [], []
     rows = []
     every = []
     regions = week_by_region()
@@ -208,15 +233,18 @@ def gen_table_text():
     for n in names:
         pats, months, days, eras = locale_data(n)
         times, glues, periods = time_data(n)
+        flex = flex_data(n)
         rows.append((n, [intern(pat_ix, pat_list, p) for p in pats],
                      [intern(month_ix, month_list, m) for m in months],
                      [intern(day_ix, day_list, d) for d in days], eras, week_data(n, regions),
                      [intern(time_ix, time_list, t) for t in times],
-                     [intern(glue_ix, glue_list, g) for g in glues], periods))
+                     [intern(glue_ix, glue_list, g) for g in glues], periods,
+                     None if flex is None else intern(flex_ix, flex_list, flex)))
         every.extend(pats)
         every.extend(x for t in months + days for x in t)
         every.extend(eras)
         every.extend(periods)
+        every.extend(x[2] for x in flex or ())
     assert max(len(pat_list), len(month_list), len(day_list), len(time_list), len(glue_list)) < 65536
 
     o = []
@@ -248,7 +276,12 @@ def gen_table_text():
     o.append("    /// abbreviated AM and PM names")
     o.append("    am: []const u8,")
     o.append("    pm: []const u8,")
+    o.append("    /// index into `flex_sets` when a time pattern has `B`")
+    o.append("    flex: ?u8 = null,")
     o.append("};")
+    o.append("")
+    o.append("/// A CLDR day period: the seconds of the day `from..to` (`to` excluded).")
+    o.append("pub const DayPeriod = struct { from: u32, to: u32, name: []const u8 };")
     o.append("")
     o.append("pub const patterns = [_][]const u8{")
     for p in pat_list:
@@ -265,6 +298,15 @@ def gen_table_text():
         o.append(f"    {zig_str(g)},")
     o.append("};")
     o.append("")
+    o.append("/// The first entry that holds a time names it (midnight before the span it lies in).")
+    o.append("pub const flex_sets = [_][]const DayPeriod{")
+    for fx in flex_list:
+        o.append("    &.{")
+        for (a, b, nm) in fx:
+            o.append(f"        .{{ .from = {a}, .to = {b}, .name = {zig_str(nm)} }},")
+        o.append("    },")
+    o.append("};")
+    o.append("")
     o.append("pub const month_sets = [_][12][]const u8{")
     for m in month_list:
         o.append("    .{ " + ", ".join(zig_str(x) for x in m) + " },")
@@ -277,11 +319,11 @@ def gen_table_text():
     o.append("")
     o.append("/// Sorted by name, ASCII case-insensitively.")
     o.append("pub const rows = [_]Row{")
-    for (n, p, m, d, e, w, t, g, ap) in rows:
+    for (n, p, m, d, e, w, t, g, ap, fx) in rows:
         o.append(f"    .{{ .name = {zig_str(n)}, .patterns = .{{ {p[0]}, {p[1]}, {p[2]}, {p[3]} }}, "
                  f".months = .{{ {m[0]}, {m[1]}, {m[2]}, {m[3]} }}, .days = .{{ {d[0]}, {d[1]}, {d[2]} }}, "
                  f".era_ad = {zig_str(e[0])}, .era_bc = {zig_str(e[1])}, .week = .{{ {w[0]}, {w[1]}, {w[2]}, {w[3]} }}, "
-                 f".times = .{{ {t[0]}, {t[1]} }}, .glues = .{{ {g[0]}, {g[1]} }}, .am = {zig_str(ap[0])}, .pm = {zig_str(ap[1])} }},")
+                 f".times = .{{ {t[0]}, {t[1]} }}, .glues = .{{ {g[0]}, {g[1]} }}, .am = {zig_str(ap[0])}, .pm = {zig_str(ap[1])}" + ("" if fx is None else f", .flex = {fx}") + " },")
     o.append("};")
     o.append("")
     o.append("/// Code point → casefold, sorted by the first; covers every letter of every")
@@ -352,21 +394,18 @@ def golden():
                 out.append(f"W\t{n}\t{d.isoformat()}\t{format_date(d, 'w', locale=n)}\t{format_date(d, 'Y', locale=n)}")
     # `T<TAB>locale<TAB>style<TAB>hh:mm:ss<TAB>text` and
     # `D<TAB>locale<TAB>style<TAB>yyyy-mm-ddThh:mm:ss<TAB>text`: one locale per
-    # kind of time data (patterns, AM/PM, glue), SAMPLE always; not the
-    # locales whose pattern has `B` (written as `a`, so not Babel's text).
+    # kind of time data (patterns, AM/PM, glue), SAMPLE always; a locale whose
+    # pattern has `B` at every hour, on the hour and past it.
     times = [datetime.time(h, m, sec) for h, m, sec in
              ((0, 0, 0), (0, 5, 9), (9, 5, 7), (11, 59, 59), (12, 0, 0), (12, 30, 1), (13, 45, 30), (23, 59, 59))]
     seen = set()
     for n in names:
-        loc = Locale.parse(n)
-        raw = [loc.time_formats[s].pattern for s in ("short", "medium")]
-        if any("B" in time_pattern_fields(p) for p in raw):
-            continue
         key = tuple(time_data(n)[0]) + tuple(time_data(n)[1]) + time_data(n)[2]
         if key in seen and n not in SAMPLE:
             continue
         seen.add(key)
-        for t in times:
+        hours = [datetime.time(h, m, x) for h in range(24) for m, x in ((0, 0), (0, 1), (59, 59))] if flex_data(n) else []
+        for t in times + hours:
             for s in ("short", "medium"):
                 out.append(f"T\t{n}\t{s}\t{t.isoformat()}\t{format_time(t, s, locale=n)}")
         for d, t in ((datetime.date(2026, 12, 17), times[6]), (datetime.date(2024, 2, 29), times[1])):

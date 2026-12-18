@@ -69,8 +69,8 @@ pub const LocaleDates = struct {
     }
 
     /// The CLDR time pattern: cs `H:mm` / `H:mm:ss`, en `h:mm a`, ko
-    /// `a h:mm`. Fields: `H` `HH` `h` `hh` `m` `mm` `s` `ss` `a`; a CLDR `B`
-    /// (flexible day period, four zh_Hant locales) is kept as `a`.
+    /// `a h:mm`. Fields: `H` `HH` `h` `hh` `m` `mm` `s` `ss` `a`
+    /// `B` (the flexible day period, zh_Hant and zh_Hant_TW `Bh:mm`).
     pub fn timePattern(self: LocaleDates, style: TimeStyle) []const u8 {
         return cldr.time_patterns[self.row.times[@backingInt(style)]];
     }
@@ -86,6 +86,17 @@ pub const LocaleDates = struct {
     /// abbreviated): cs `dop.` / `odp.`, en `AM` / `PM`.
     pub fn dayPeriodName(self: LocaleDates, pm: bool) []const u8 {
         return if (pm) self.row.pm else self.row.am;
+    }
+
+    /// The name a pattern's `B` writes for a time (CLDR `dayPeriods` rules:
+    /// zh_Hant_TW 20:05 `晚上`, 00:05 `凌晨`, 00:00:00 `午夜`). Null for a locale
+    /// whose own time patterns have no `B`: the table keeps no rules for it.
+    pub fn flexDayPeriodName(self: LocaleDates, hour: u32, minute: u32, second: u32) ?[]const u8 {
+        const set = self.row.flex orelse return null;
+        if (hour > 23 or minute > 59) return null;
+        const t = hour * 3600 + minute * 60 + @min(second, 59);
+        for (cldr.flex_sets[set]) |p| if (t >= p.from and t < p.to) return p.name;
+        return null;
     }
 
     /// 12 hours when the short time pattern counts them so (`h`), else 24.
@@ -321,6 +332,10 @@ fn writeField(w: *std.Io.Writer, date: DateParts, loc: LocaleDates, c: u8, n: us
         'a' => {
             if (n > 3) return error.UnsupportedField;
             try w.writeAll(loc.dayPeriodName(date.hour >= 12));
+        },
+        'B' => {
+            if (n > 3) return error.UnsupportedField;
+            try w.writeAll(loc.flexDayPeriodName(date.hour, date.minute, date.second) orelse return error.UnsupportedField);
         },
         else => return error.UnsupportedField,
     }
@@ -592,23 +607,26 @@ fn isoEnding(buf: []u8, text: []const u8, loc: LocaleDates, opts: ParseLocaleOpt
 /// Read a time of day typed in the locale's conventions or exported:
 /// `14:30`, `9:05:07`, `14.30`, `14` (the hour alone), `2:30 PM`,
 /// `2:30 odp.`, `下午2:30` (the locale's AM/PM name before or after,
-/// matched case-insensitively; not English `AM` in another locale), seconds with a
+/// matched case-insensitively; not English `AM` in another locale), a flexible
+/// day period where the locale writes one (zh_Hant_TW `晚上8:05`), seconds with a
 /// fraction (`14:30:05.25`, PostgreSQL's `time` text). Between the numbers:
-/// `:`, `.` or the literal text of the locale's time patterns (fr_CA `h`).
-/// An hour 1–12 with an AM/PM name, else 0–23; minutes and seconds 0–59.
+/// `:`, `.` or the literal text of the locale's time patterns (fr_CA `h`);
+/// a space alone does not separate them (`14 30`).
+/// An hour 1–12 with a day period's name, else 0–23; minutes and seconds 0–59
+/// (no `24:00`, no leap second `:60`).
 /// Sets `hour`, `minute`, `second`, `nanosecond`; the date fields keep their
 /// defaults. `error.InvalidFormat` for another shape, `error.InvalidTime`
 /// for a value out of range. No allocation.
 pub fn parseTimeLocale(text_in: []const u8, loc: LocaleDates) ParseError!DateParts {
     var t = trimSpaces(text_in);
-    var pm: ?bool = null;
+    var period: ?Period = null;
     // literal text before the hour (dz `ཆུ་ཚོད་ h …`, nds `'Kl'. H.mm`): a
     // `:` or `.` only as the patterns' own leading text has it
     const lead = skipSeparators(t, loc);
     if (punctuation(t[0 .. t.len - lead.len]) > literalPunctuation(loc, .leading)) return error.InvalidFormat;
     t = lead;
     if (periodAt(t, loc)) |p| {
-        pm = p.pm;
+        period = p;
         t = skipSeparators(t[p.len..], loc);
     }
     var out: DateParts = .{};
@@ -645,19 +663,26 @@ pub fn parseTimeLocale(text_in: []const u8, loc: LocaleDates) ParseError!DatePar
     const after = skipSeparators(t, loc);
     if (punctuation(t[0 .. t.len - after.len]) > literalPunctuation(loc, .trailing)) return error.InvalidFormat;
     t = after;
-    if (pm == null) if (periodAt(t, loc)) |p| {
-        pm = p.pm;
+    if (period == null) if (periodAt(t, loc)) |p| {
+        period = p;
         t = skipSeparators(t[p.len..], loc);
     };
     if (t.len != 0) return error.InvalidFormat;
-    if (pm) |is_pm| {
+    if (m > 59 or sec > 59) return error.InvalidTime;
+    if (period) |p| {
         if (h < 1 or h > 12) return error.InvalidTime;
-        out.hour = h % 12 + @as(u32, if (is_pm) 12 else 0);
+        out.hour = switch (p.kind) {
+            .am => h % 12,
+            .pm => h % 12 + 12,
+            // the half of the day in which the period names this time
+            .flex => |name| for ([_]u32{ h % 12, h % 12 + 12 }) |hour| {
+                if (inFlexPeriod(loc, name, hour * 3600 + m * 60 + sec)) break hour;
+            } else return error.InvalidTime,
+        };
     } else {
         if (h > 23) return error.InvalidTime;
         out.hour = h;
     }
-    if (m > 59 or sec > 59) return error.InvalidTime;
     out.minute = m;
     out.second = sec;
     out.nanosecond = ns;
@@ -667,7 +692,7 @@ pub fn parseTimeLocale(text_in: []const u8, loc: LocaleDates) ParseError!DatePar
 /// Whether `text` can still become a time `parseTimeLocale` reads once more
 /// is typed after it (a time field's mask): `1`, `14:`, `14:3`, `2:30 o`
 /// (cs `odp.` begun), `下` (zh `下午` begun, written first). True only when an ending makes
-/// the whole parse: a digit, `00`, `:00`, the rest of an AM/PM name, or an
+/// the whole parse: a digit, `00`, `:00`, the rest of a day period's name, or an
 /// hour after a name typed first. The empty text is partial. No allocation.
 pub fn isPartialTimeLocale(text_in: []const u8, loc: LocaleDates) bool {
     const text = std.mem.trimStart(u8, text_in, " \t\r\n");
@@ -682,13 +707,18 @@ pub fn isPartialTimeLocale(text_in: []const u8, loc: LocaleDates) bool {
         j -= 1;
         if (text[j] & 0xC0 == 0x80) continue;
         const tail = text[j..];
-        for (periodNames(loc)) |nm| {
+        var names: PeriodNames = .{ .loc = loc };
+        while (names.next()) |nk| {
+            const nm = nk.name;
             if (!startsName(tail, nm)) continue;
             var base: [max_partial + 32]u8 = undefined;
             var w: std.Io.Writer = .fixed(&base);
             w.writeAll(text[0..j]) catch continue;
             w.writeAll(nm) catch continue;
-            if (timeEndings(&buf, w.buffered(), "", loc) or timeEndings(&buf, w.buffered(), " 1", loc)) return true;
+            // the name after the time, or before an hour it can name
+            for ([_][]const u8{ "", " 1", " 12", " 5", " 8" }) |hour| {
+                if (timeEndings(&buf, w.buffered(), hour, loc)) return true;
+            }
         }
     }
     return false;
@@ -696,7 +726,7 @@ pub fn isPartialTimeLocale(text_in: []const u8, loc: LocaleDates) bool {
 
 /// `base` with one of the time endings (then `then`) parses.
 fn timeEndings(buf: []u8, base: []const u8, then: []const u8, loc: LocaleDates) bool {
-    const ends = [_][]const u8{ "", "0", "00", ":00", "0:00", "1" };
+    const ends = [_][]const u8{ "", "0", "00", ":00", "0:00", "1", "2" };
     for (ends) |e| {
         var w: std.Io.Writer = .fixed(buf);
         w.writeAll(base) catch return false;
@@ -707,18 +737,49 @@ fn timeEndings(buf: []u8, base: []const u8, then: []const u8, loc: LocaleDates) 
     return false;
 }
 
-fn periodNames(loc: LocaleDates) [2][]const u8 {
-    return .{ loc.row.am, loc.row.pm };
+/// The names a time may carry: AM, PM, then the locale's flexible day
+/// periods (a name that is AM's or PM's too reads as that).
+const PeriodNames = struct {
+    loc: LocaleDates,
+    i: usize = 0,
+
+    const Named = struct { name: []const u8, kind: Period.Kind };
+
+    fn next(self: *PeriodNames) ?Named {
+        const i = self.i;
+        self.i += 1;
+        if (i == 0) return .{ .name = self.loc.row.am, .kind = .am };
+        if (i == 1) return .{ .name = self.loc.row.pm, .kind = .pm };
+        const set = cldr.flex_sets[self.loc.row.flex orelse return null];
+        if (i - 2 >= set.len) return null;
+        return .{ .name = set[i - 2].name, .kind = .{ .flex = set[i - 2].name } };
+    }
+};
+
+const Period = struct {
+    len: usize,
+    kind: Kind,
+
+    const Kind = union(enum) { am, pm, flex: []const u8 };
+};
+
+/// Whether the flexible period `name` holds second `t` of the day. Any of its
+/// spans counts, not just the one `flexDayPeriodName` would pick: 00:00:01 is
+/// written `凌晨12:00` without its seconds, and reads back as 00:00.
+fn inFlexPeriod(loc: LocaleDates, name: []const u8, t: u32) bool {
+    for (cldr.flex_sets[loc.row.flex orelse return false]) |p| {
+        if (t >= p.from and t < p.to and std.mem.eql(u8, p.name, name)) return true;
+    }
+    return false;
 }
 
-const Period = struct { len: usize, pm: bool };
-
-/// The longest of the locale's AM/PM names at the start of `t`.
+/// The longest of the locale's day period names at the start of `t`.
 fn periodAt(t: []const u8, loc: LocaleDates) ?Period {
     var best: ?Period = null;
-    for (periodNames(loc), 0..) |nm, i| {
-        const len = prefixFolded(t, nm) orelse continue;
-        if (best == null or len > best.?.len) best = .{ .len = len, .pm = i % 2 == 1 };
+    var names: PeriodNames = .{ .loc = loc };
+    while (names.next()) |nk| {
+        const len = prefixFolded(t, nk.name) orelse continue;
+        if (best == null or len > best.?.len) best = .{ .len = len, .kind = nk.kind };
     }
     return best;
 }
@@ -735,13 +796,13 @@ fn takeNumber(t: *[]const u8, max: usize) ?u32 {
 }
 
 /// The length of a separator between two time numbers at the start of `t`
-/// (one `:` or `.`, spaces and the time patterns' literal text around
-/// them), or null when no digit follows one.
+/// (one `:` or `.` or the time patterns' literal text, spaces around it), or
+/// null when there are only spaces or no digit follows.
 fn timeSeparator(t: []const u8, loc: LocaleDates) ?usize {
     const rest = skipSeparators(t, loc);
     if (rest.len == t.len) return null;
     const sep = t[0 .. t.len - rest.len];
-    if (std.mem.count(u8, sep, ":") + std.mem.count(u8, sep, ".") > 1) return null;
+    if (punctuation(sep) > 1 or onlySpaces(sep)) return null;
     if (rest.len == 0 or !std.ascii.isDigit(rest[0])) return null;
     return t.len - rest.len;
 }
@@ -755,12 +816,29 @@ fn skipSeparators(t: []const u8, loc: LocaleDates) []const u8 {
         const c = std.unicode.utf8Decode(t[i..][0..len]) catch break;
         // an AM/PM name may begin with a literal's letter (dz)
         if (periodAt(t[i..], loc) != null) break;
-        const ok = c == ':' or c == '.' or c == ' ' or c == '\t' or c == 0xA0 or c == 0x202F or c == 0x2009 or
-            c == 0x200E or c == 0x200F or c == 0x061C or inTimeLiterals(c, loc);
-        if (!ok) break;
+        if (!(c == ':' or c == '.' or isSpaceOrMark(c) or inTimeLiterals(c, loc))) break;
         i += len;
     }
     return t[i..];
+}
+
+/// Spaces and bidi marks alone, the ones `skipSeparators` passes.
+fn onlySpaces(t: []const u8) bool {
+    var i: usize = 0;
+    while (i < t.len) {
+        const len = std.unicode.utf8ByteSequenceLength(t[i]) catch return false;
+        const c = std.unicode.utf8Decode(t[i..][0..len]) catch return false;
+        if (!isSpaceOrMark(c)) return false;
+        i += len;
+    }
+    return true;
+}
+
+fn isSpaceOrMark(c: u21) bool {
+    return switch (c) {
+        ' ', '\t', 0xA0, 0x202F, 0x2009, 0x200E, 0x200F, 0x061C => true,
+        else => false,
+    };
 }
 
 fn punctuation(t: []const u8) usize {
@@ -820,11 +898,15 @@ fn inTimeLiterals(cp: u21, loc: LocaleDates) bool {
 /// Read a date and a time of day: `17. 12. 2026 14:30`, `17.12.26 2:30
 /// odp.`, `Dec 17, 2026, 1:45 PM`, ISO `2026-12-17T14:30:00` or
 /// `2026-12-17 14:30:00+01` (PostgreSQL's `timestamptz` text; the offset in
-/// `off_min`), and a date alone (midnight). The date part as `parseLocale`
+/// `off_min`), and a date alone (midnight). Of PostgreSQL's output the forms a
+/// `DateParts` holds: a four-digit year, an offset in whole minutes; a ` BC`
+/// date, `infinity` and the offsets with seconds of old local mean times
+/// (`+00:57:44`) are errors. The date part as `parseLocale`
 /// reads it, the time as `parseTimeLocale`: the time starts after a space
 /// or comma, the last such split where both halves read (`17. 12. 14:30`
-/// is 17 December 14:30, `17. 12. 2026` a date alone). Text longer than
-/// 256 bytes is refused. No allocation.
+/// is 17 December 14:30, `17. 12. 2026` a date alone). `opts.style` picks the
+/// date's field order, as in `parseLocale`. The split is looked for in up to
+/// 256 bytes. No allocation.
 pub fn parseDateTimeLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLocaleOptions) ParseError!DateParts {
     const text = trimSpaces(text_in);
     if (isoDateTime(text, loc)) |dt| return dt else |_| {}
@@ -855,8 +937,8 @@ pub fn parseDateTimeLocale(text_in: []const u8, loc: LocaleDates, opts: ParseLoc
 /// The locale's glue writes the time first (`{0} {1}`, ee).
 fn timeFirst(loc: LocaleDates) bool {
     const g = loc.dateTimeGlue(.short);
-    const t0 = std.mem.indexOf(u8, g, "{0}") orelse return false;
-    const d1 = std.mem.indexOf(u8, g, "{1}") orelse return false;
+    const t0 = std.mem.find(u8, g, "{0}") orelse return false;
+    const d1 = std.mem.find(u8, g, "{1}") orelse return false;
     return t0 < d1;
 }
 
@@ -1004,7 +1086,7 @@ fn isoDateTime(text: []const u8, loc: LocaleDates) ParseError!DateParts {
     if (t.len > 0 and (t[t.len - 1] == 'Z' or t[t.len - 1] == 'z')) {
         off = 0;
         t = t[0 .. t.len - 1];
-    } else if (std.mem.lastIndexOfAny(u8, t, "+-")) |at| {
+    } else if (std.mem.findLastAny(u8, t, "+-")) |at| {
         const o = t[at + 1 ..];
         var hh: i32 = 0;
         var mm: i32 = 0;
@@ -1677,8 +1759,7 @@ test "time of day: the locale's patterns, AM/PM names and hour cycle" {
     try testing.expectEqual(HourCycle.h12, localeDates("en").?.hourCycle());
     try testing.expectEqual(HourCycle.h23, localeDates("en_GB").?.hourCycle());
     try testing.expectEqual(HourCycle.h12, localeDates("ko").?.hourCycle());
-    // a pattern's `B` is kept as `a`
-    try testing.expectEqualStrings("ah:mm", localeDates("zh_Hant").?.timePattern(.short));
+    try testing.expectEqualStrings("Bh:mm", localeDates("zh_Hant").?.timePattern(.short));
     var buf: [64]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try formatDateTimeLocale(&w, .{ .year = 2026, .month = 12, .day = 17, .hour = 14, .minute = 30 }, cs, .medium);
@@ -1688,7 +1769,53 @@ test "time of day: the locale's patterns, AM/PM names and hour cycle" {
         const p = cldr.time_patterns[ti];
         try testing.expect(patternHas(p, 'H') or patternHas(p, 'h'));
         try testing.expect(patternHas(p, 'm'));
+        // the rules of `B` are there exactly where a pattern has it
+        if (patternHas(p, 'B')) try testing.expect(r.flex != null);
     };
+}
+
+test "flexible day periods: zh_Hant_TW writes and reads them (CLDR dayPeriods, as Babel's format_time)" {
+    const tw = localeDates("zh_Hant_TW").?;
+    try testing.expectEqualStrings("晚上", tw.flexDayPeriodName(20, 5, 0).?);
+    try testing.expectEqualStrings("午夜", tw.flexDayPeriodName(0, 0, 0).?);
+    try testing.expectEqualStrings("凌晨", tw.flexDayPeriodName(0, 0, 1).?);
+    try testing.expectEqualStrings("晚上", tw.flexDayPeriodName(23, 59, 60).?); // a leap second
+    try testing.expect(tw.flexDayPeriodName(24, 0, 0) == null);
+    try testing.expect(tw.flexDayPeriodName(0, 60, 0) == null);
+    try testing.expect(localeDates("cs").?.flexDayPeriodName(20, 5, 0) == null);
+    try expectTime("晚上8:05", tw, 20, 5, 0);
+    try expectTime("凌晨12:05", tw, 0, 5, 0);
+    try expectTime("中午12:05", tw, 12, 5, 0);
+    try expectTime("午夜12:00", tw, 0, 0, 0);
+    try expectTime("凌晨12:00", tw, 0, 0, 0); // 00:00:01 written without its seconds
+    try expectTime("清晨 5:00", tw, 5, 0, 0);
+    try expectTime("8:05 晚上", tw, 20, 5, 0);
+    // AM and PM as such, also at an hour the flexible rules name otherwise
+    try expectTime("下午8:05", tw, 20, 5, 0);
+    try expectTime("上午2:30", tw, 2, 30, 0);
+    try expectTime("20:05", tw, 20, 5, 0);
+    // no such time in the period, an hour outside 1..12
+    for ([_][]const u8{ "晚上2:00", "中午3:00", "午夜12:05", "晚上20:05", "晚上0:05" }) |t| {
+        try testing.expectError(error.InvalidTime, parseTimeLocale(t, tw));
+    }
+    // every key typed, for every hour; `zh` (simplified) has no `B` of its own
+    var buf: [64]u8 = undefined;
+    for (0..24) |h| for ([_]u32{ 0, 59 }) |m| {
+        var w: std.Io.Writer = .fixed(&buf);
+        try formatTimeLocale(&w, .{ .hour = @intCast(h), .minute = m }, tw, .medium);
+        const text = w.buffered();
+        for (0..text.len + 1) |i| {
+            if (i < text.len and text[i] & 0xC0 == 0x80) continue;
+            if (!isPartialTimeLocale(text[0..i], tw)) {
+                std.debug.print("'{s}': prefix '{s}' refused\n", .{ text, text[0..i] });
+                return error.TestUnexpectedResult;
+            }
+        }
+    };
+    for ([_][]const u8{ "晚上2", "中午3", "晨" }) |t| try testing.expect(!isPartialTimeLocale(t, tw));
+    var w: std.Io.Writer = .fixed(&buf);
+    try testing.expectError(error.UnsupportedField, formatPattern(&w, .{ .hour = 1 }, localeDates("cs").?, "B h"));
+    try testing.expectError(error.UnsupportedField, formatPattern(&w, .{ .hour = 1 }, tw, "BBBB h"));
 }
 
 fn expectTime(text: []const u8, loc: LocaleDates, h: u32, m: u32, sec: u32) !void {
@@ -1729,7 +1856,7 @@ test "parseTimeLocale: Czech input as people type it, other locales, refusals" {
     try expectTime("PM 2:30", localeDates("ko").?, 14, 30, 0);
     try expectTime("下午2:30", localeDates("zh").?, 14, 30, 0);
     try expectTime("14 h 30", localeDates("fr_CA").?, 14, 30, 0);
-    for ([_][]const u8{ "", "x", "24:00", "14:60", "14:30:60", "13 odp.", "0 dop.", "2 PM", "14:30 x", "123", "14:300", "1:2:3:4", ":30", "14::30", "2:30 odp. dop.", "14:30:05.1234567890" }) |t| {
+    for ([_][]const u8{ "", "x", "24:00", "14:60", "14:30:60", "13 odp.", "0 dop.", "2 PM", "14:30 x", "123", "14:300", "1:2:3:4", ":30", "14::30", "2:30 odp. dop.", "14:30:05.1234567890", "14 30", "1 2 3", "14:30 5", "14\u{A0}30" }) |t| {
         if (parseTimeLocale(t, cs)) |got| {
             std.debug.print("'{s}' read as {d}:{d}:{d}\n", .{ t, got.hour, got.minute, got.second });
             return error.TestUnexpectedResult;
@@ -1767,7 +1894,7 @@ test "isPartialTimeLocale: every prefix of a time the locale writes, Czech refus
             return error.TestUnexpectedResult;
         }
     }
-    for ([_][]const u8{ "x", "25", "14:6x", "14:61", "14:30 x", "14:30 odp.", "123", "14:30:61", "a", "2:30 p", "14::" }) |t| {
+    for ([_][]const u8{ "x", "25", "14:6x", "14:61", "14:30 x", "14:30 odp.", "123", "14:30:61", "a", "2:30 p", "14::", "14 3" }) |t| {
         if (isPartialTimeLocale(t, cs)) {
             std.debug.print("expected not partial: '{s}'\n", .{t});
             return error.TestUnexpectedResult;
@@ -1818,6 +1945,17 @@ test "parseDateTimeLocale and isPartialDateTimeLocale: Czech date and time, ISO,
             std.debug.print("'{s}' read\n", .{t});
             return error.TestUnexpectedResult;
         } else |_| {}
+    }
+    // a space does not separate hours from minutes: no 14:30 out of a date's numbers
+    try testing.expect(std.meta.isError(parseDateTimeLocale("5. 12. 14 30", cs, opts)));
+    // PostgreSQL output a DateParts cannot hold is an error, in a year-first locale too
+    for ([_][]const u8{ "0044-03-15 12:00:00+00 BC", "1890-01-01 00:57:44+00:57:44", "infinity", "-infinity", "10000-01-01 00:00:00+00" }) |t| {
+        for ([_][]const u8{ "cs", "en", "hu" }) |n| {
+            if (parseDateTimeLocale(t, localeDates(n).?, opts)) |got| {
+                std.debug.print("{s} '{s}' read as {any}\n", .{ n, t, got });
+                return error.TestUnexpectedResult;
+            } else |_| {}
+        }
     }
     // typed key by key
     for ([_][]const u8{ "17. 12. 2026 14:30", "17.12.26 2:30 odp.", "2026-12-17T14:30:00", "2026-12-17 14:30" }) |full| {

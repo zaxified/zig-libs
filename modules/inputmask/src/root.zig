@@ -49,7 +49,7 @@ pub const Error = error{
     TrailingBackslash,
     /// The second section is not `0`, `1` or empty.
     BadLiteralSection,
-    /// The third section is more than one character.
+    /// The third section is more than one character, or `""` (a blank is `" "`).
     BadPlaceholder,
     /// More than three sections.
     TooManySections,
@@ -93,7 +93,8 @@ pub const Slot = enum {
     pub fn accepts(s: Slot, cp: u21) bool {
         const digit = cp >= '0' and cp <= '9';
         const letter = unitext.isAlphaCp(cp);
-        const printable = cp >= 0x20 and cp != 0x7f and !(cp >= 0x80 and cp < 0xa0);
+        // no controls, and only what UTF-8 can hold (no surrogate half)
+        const printable = cp >= 0x20 and cp != 0x7f and !(cp >= 0x80 and cp < 0xa0) and std.unicode.utf8ValidCodepoint(cp);
         return switch (s) {
             .digit => digit,
             .digit_opt => digit or cp == ' ',
@@ -153,8 +154,9 @@ pub const Mask = struct {
     /// The third section: what an empty position shows (default `_`; `" "`
     /// is a space).
     placeholder: u21 = '_',
-    /// `!`: a value shorter than the mask is read back into its last
-    /// positions (Access fills such a mask from the right).
+    /// `!`: `Field.load` reads a value shorter than the mask into its last
+    /// positions. Microsoft describes `!` as a display direction only and
+    /// says typing always fills from the left; this reading is ours.
     right_to_left: bool = false,
 
     /// Reads an Access input mask. An unquoted, unescaped `;` ends a
@@ -219,6 +221,7 @@ pub const Mask = struct {
         if (sections[2].len > 0) {
             var ph = sections[2];
             if (ph.len >= 2 and ph[0] == '"' and ph[ph.len - 1] == '"') ph = ph[1 .. ph.len - 1];
+            if (ph.len == 0) return error.BadPlaceholder; // `""`
             const n = std.unicode.utf8ByteSequenceLength(ph[0]) catch return error.InvalidUtf8;
             if (ph.len != n) return error.BadPlaceholder;
             m.placeholder = std.unicode.utf8Decode(ph) catch return error.InvalidUtf8;
@@ -254,7 +257,10 @@ pub const Value = union(enum) {
 };
 
 /// The editing state of one field (overtype, as Access types into a mask).
+/// A position holds one code point: text is expected composed (NFC), a
+/// combining mark is refused by the letter positions.
 pub const Field = struct {
+    /// Must outlive the field.
     mask: *const Mask,
     /// What each item's position holds (null: empty; literals unused).
     chars: [max_items]?u21 = @splat(null),
@@ -309,8 +315,11 @@ pub const Field = struct {
             f.caret = f.slotAtOrAfter(f.caret + 1);
             return true;
         }
-        // the literal just before the caret (typed `(` at the start)
-        if (f.caret > 0 and f.mask.items[f.caret - 1] == .literal and f.mask.items[f.caret - 1].literal == cp) return true;
+        // one of the literals the caret has just passed (`(` at the start, `)` after `(206`)
+        var b: usize = f.caret;
+        while (b > 0 and f.mask.items[b - 1] == .literal) : (b -= 1) {
+            if (f.mask.items[b - 1].literal == cp) return true;
+        }
         var i: usize = f.caret;
         while (i < f.mask.len) : (i += 1) {
             switch (f.mask.items[i]) {
@@ -325,7 +334,8 @@ pub const Field = struct {
     }
 
     /// Types `text` from the caret (a paste); returns how many code points
-    /// were taken. Invalid UTF-8 stops it.
+    /// were taken (refused ones are skipped). Text that is not UTF-8 types
+    /// nothing.
     pub fn typeText(f: *Field, text: []const u8) usize {
         var n: usize = 0;
         var it = (std.unicode.Utf8View.init(text) catch return 0).iterator();
@@ -557,6 +567,14 @@ test "the literals typed too are skipped over; without the second section only w
     f = .init(&m);
     try testing.expect(f.typeCp('('));
     try testing.expectEqual(@as(u8, 1), f.caret);
+    // every literal of a run the caret has passed, in any order; the caret stays
+    f = typed(&m, "(206");
+    try testing.expectEqual(@as(u8, 6), f.caret);
+    try testing.expect(f.typeCp(')') and f.typeCp(' ') and f.typeCp(')'));
+    try testing.expectEqual(@as(u8, 6), f.caret);
+    try testing.expect(!f.typeCp('(')); // not one from before the last position
+    f = .init(&m);
+    try testing.expectEqual(@as(usize, 14), f.typeText("(206) 555-0248")); // nothing refused
     // a typed literal skips the empty optional positions before it
     const z = try Mask.parse("99-000;0", .{});
     f = typed(&z, "-123");
@@ -615,11 +633,11 @@ test "mask characters: what each position takes; case conversion is Unicode" {
         .{ .s = .digit, .yes = &.{ '0', '9' }, .no = &.{ ' ', '+', 'a', 0x660 } },
         .{ .s = .digit_opt, .yes = &.{ '5', ' ' }, .no = &.{ '+', '-', 'x' } },
         .{ .s = .digit_sign, .yes = &.{ '5', ' ', '+', '-' }, .no = &.{ 'x', '.' } },
-        .{ .s = .letter, .yes = &.{ 'a', 'Z', 'Č', 'ß', 'ж' }, .no = &.{ ' ', '1', '-' } },
+        .{ .s = .letter, .yes = &.{ 'a', 'Z', 'Č', 'ß', 'ж' }, .no = &.{ ' ', '1', '-', 0x301 } },
         .{ .s = .letter_opt, .yes = &.{ 'ř', ' ' }, .no = &.{'7'} },
         .{ .s = .alnum, .yes = &.{ 'q', '7', 'Ž' }, .no = &.{ ' ', '-' } },
         .{ .s = .alnum_opt, .yes = &.{ 'q', '7', ' ' }, .no = &.{'-'} },
-        .{ .s = .any, .yes = &.{ ' ', '-', 'x', '€' }, .no = &.{ 0x7, 0x7f, 0x85 } },
+        .{ .s = .any, .yes = &.{ ' ', '-', 'x', '€' }, .no = &.{ 0x7, 0x7f, 0x85, 0xD800, 0xDFFF, 0x110000 } },
         .{ .s = .any_opt, .yes = &.{ ' ', '-' }, .no = &.{'\t'} },
     }) |c| {
         for (c.yes) |cp| try testing.expect(c.s.accepts(cp));
@@ -665,6 +683,8 @@ test "parse: quoted and escaped literals, the sections, separators, refusals" {
         .{ .mask = ";0;_", .err = error.EmptyMask },
         .{ .mask = "00;2", .err = error.BadLiteralSection },
         .{ .mask = "00;;__", .err = error.BadPlaceholder },
+        .{ .mask = "00;0;\"\"", .err = error.BadPlaceholder },
+        .{ .mask = "00;0;\xff", .err = error.InvalidUtf8 },
         .{ .mask = "00;0;_;x", .err = error.TooManySections },
         .{ .mask = "\"00", .err = error.UnterminatedQuote },
         .{ .mask = "00\\", .err = error.TrailingBackslash },
@@ -750,4 +770,50 @@ test "display and value refuse a buffer too small instead of cutting the text" {
     var g: Field = .init(&all);
     for (0..64) |_| try testing.expect(g.typeCp('€'));
     try testing.expectEqual(@as(usize, 64 * 3), (try g.display(&big)).len);
+}
+
+test "any mask and any typing: the caret stays on a position or the end, one code point is shown per item, a stored value reads back" {
+    var prng: std.Random.DefaultPrng = .init(20261218);
+    const rnd = prng.random();
+    const mask_chars = "0099##LL??AAaa&&CC<>!()- .,/:\\\";01_";
+    const typed_chars = [_]u21{ '0', '7', 'a', 'Z', 'č', 'ß', ' ', '-', '+', '(', ')', '.', '/', 0x301, 0xD800, '€' };
+    var parsed: usize = 0;
+    for (0..20_000) |_| {
+        var text: [14]u8 = undefined;
+        const len = rnd.intRangeAtMost(usize, 0, text.len);
+        for (text[0..len]) |*c| c.* = mask_chars[rnd.uintLessThan(usize, mask_chars.len)];
+        const m = Mask.parse(text[0..len], .{}) catch continue;
+        parsed += 1;
+        var f: Field = .init(&m);
+        for (0..rnd.uintLessThan(usize, 24)) |_| {
+            switch (rnd.uintLessThan(u8, 12)) {
+                0 => f.backspace(),
+                1 => f.delete(),
+                2 => f.left(),
+                3 => f.right(),
+                4 => f.end(),
+                5 => f.moveTo(rnd.uintLessThan(usize, 80)),
+                else => _ = f.typeCp(typed_chars[rnd.uintLessThan(usize, typed_chars.len)]),
+            }
+            try testing.expect(f.caret == m.len or m.items[f.caret] == .slot);
+        }
+        var b1: [max_bytes]u8 = undefined;
+        try testing.expectEqual(@as(usize, m.len), try std.unicode.utf8CountCodepoints(try f.display(&b1)));
+        // with its literals stored a value reads back as it was
+        if (!m.store_literals) continue;
+        switch (try f.value(&b1)) {
+            .text => |t| {
+                var g: Field = .init(&m);
+                g.load(t);
+                var b2: [max_bytes]u8 = undefined;
+                const again = try g.value(&b2);
+                if (again != .text or !std.mem.eql(u8, t, again.text)) {
+                    std.debug.print("mask \"{s}\": stored \"{s}\", read back {any}\n", .{ text[0..len], t, again });
+                    return error.TestValueDoesNotReadBack;
+                }
+            },
+            else => {},
+        }
+    }
+    try testing.expect(parsed > 5_000);
 }
