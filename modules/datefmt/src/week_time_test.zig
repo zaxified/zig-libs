@@ -77,6 +77,21 @@ test "week and time tables: the bounds the partial-text code relies on" {
                 }
             }
         }
+        // no day period name starts another one, so the first that fits is the longest
+        var periods: [26][]const u8 = undefined;
+        periods[0] = l.dayPeriodName(false);
+        periods[1] = l.dayPeriodName(true);
+        for (periods[2..], 0..) |*p, h| p.* = l.flexDayPeriodName(@intCast(h), 1, 0) orelse periods[0];
+        for (periods) |a| {
+            for (periods) |b| try chk(l, 5, a.len == b.len or !std.ascii.startsWithIgnoreCase(a, b));
+        }
+        // a quoted h, m, s or H stands between no `:` or `.` and the outermost number field
+        for ([_]dt.TimeStyle{ .short, .medium }) |st| {
+            const pat = l.timePattern(st);
+            const real = fieldSpan(pat, false);
+            const any = fieldSpan(pat, true);
+            try chk(l, 6, dots(pat[0..real[0]]) == dots(pat[0..any[0]]) and dots(pat[real[1]..]) == dots(pat[any[1]..]));
+        }
         // a flexible day period never holds a time and the time 12 hours later
         var minute: u32 = 0;
         while (minute < 1440) : (minute += 1) {
@@ -94,6 +109,24 @@ fn hasField(pat: []const u8, c: u8) bool {
         if (x == '\'') quoted = !quoted else if (!quoted and x == c) return true;
     }
     return false;
+}
+
+/// Where the first and past where the last h, m, s or H of `pat` is, quoted ones counted or not.
+fn fieldSpan(pat: []const u8, with_quoted: bool) [2]usize {
+    var quoted = false;
+    var first: ?usize = null;
+    var end: usize = 0;
+    for (pat, 0..) |c, i| {
+        if (c == '\'') quoted = !quoted;
+        if ((quoted and !with_quoted) or std.mem.findScalar(u8, "Hhms", c) == null) continue;
+        if (first == null) first = i;
+        end = i + 1;
+    }
+    return .{ first orelse 0, end };
+}
+
+fn dots(t: []const u8) usize {
+    return std.mem.countScalar(u8, t, ':') + std.mem.countScalar(u8, t, '.');
 }
 
 fn timeFirst(g: []const u8) bool {
