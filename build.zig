@@ -367,6 +367,7 @@ pub const module_list = [_]Module{
     .{ .name = "csvstream", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "csvsafe", .libs = &.{"format"}, .deps = &.{"csvstream"} },
     .{ .name = "numparse", .libs = &.{"format"}, .deps = &.{"decimal"} },
+    .{ .name = "inputmask", .libs = &.{"format"}, .deps = &.{"unitext"} }, // Access InputMask pattern masks and a field's overtype editing state
     .{ .name = "argsafe", .libs = &.{"os"}, .test_deps = &.{"testkit"} },
     .{ .name = "sessions", .libs = &.{"web"}, .deps = &.{ "router", "http", "cookies", "ramcache", "entropy", "kv", "clock" }, .test_deps = &.{"testkit"} },
     .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock" } },
