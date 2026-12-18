@@ -229,6 +229,7 @@ pub fn main(init: std.process.Init) !u8 {
     check(rec.at(base).kind == .disconnected, "after terminate: {t}", .{rec.at(base).kind});
     check(rec.at(base + 1).kind == .connected, "then: {t}", .{rec.at(base + 1).kind});
     check(l.sessions.load(.acquire) == 2, "sessions {d}", .{l.sessions.load(.acquire)});
+    check(l.epoch() == 2, "epoch {d}: two sessions, nothing dropped", .{l.epoch()});
     try exec(c, "NOTIFY orders, 'after'");
     try rec.waitFor(base + 3);
     check(std.mem.eql(u8, rec.at(base + 2).str(), "orders=after"), "after reconnect: {s}", .{rec.at(base + 2).str()});

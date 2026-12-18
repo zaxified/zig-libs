@@ -43,6 +43,10 @@ l.stop(); // run returns within Options.poll
 thread.join();
 ```
 
+A consumer that polls from its own loop instead can compare `l.epoch()` with the value it kept from
+before it last read the data: it grows with each session that connected and each notification lost to
+a full queue (`Config.max_pending_notifications`; `notificationsDropped` counts those alone).
+
 The handler runs on the listener's task, one event at a time; an error it returns from
 `.connected`, `.notification` or `.idle` ends the session as a dropped connection would.
 

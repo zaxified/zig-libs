@@ -96,7 +96,8 @@ pub const Listener = struct {
     /// `usize`: 32-bit targets (mips32) have no 64-bit atomics.
     sessions: std.atomic.Value(usize) = .init(0),
     /// Notifications `pg` dropped because more than
-    /// `Config.max_pending_notifications` waited (summed over sessions).
+    /// `Config.max_pending_notifications` waited (summed over sessions, the
+    /// live one included).
     dropped: std.atomic.Value(usize) = .init(0),
 
     /// `cfg` must outlive the listener.
@@ -142,9 +143,28 @@ pub const Listener = struct {
     /// Notifications lost on live sessions because the connection's queue was
     /// full (`Config.max_pending_notifications`): when it grows, what the
     /// handler saw is incomplete and it should catch up as after `.connected`.
-    /// Safe from any task.
+    /// Grows while the session is up: a loss is counted before the next event
+    /// is handed over, and at the latest when the wait it happened in ends
+    /// (`Options.poll`). Safe from any task.
     pub fn notificationsDropped(l: *const Listener) usize {
         return l.dropped.load(.acquire);
+    }
+
+    /// Grows whenever the notifications seen may be incomplete: with every
+    /// session that connected (nobody listened before it) and with every
+    /// notification lost on a live one. A consumer that keeps a copy of the
+    /// data remembers the value from before it read the data, and reads again
+    /// when this differs. 0 before the first session. Safe from any task.
+    pub fn epoch(l: *const Listener) usize {
+        return l.sessions.load(.acquire) +% l.dropped.load(.acquire);
+    }
+
+    /// Adds what `c` dropped since `seen` to the counter.
+    fn countDropped(l: *Listener, c: *const Conn, seen: *u64) void {
+        const now = c.notifications_dropped;
+        if (now == seen.*) return;
+        _ = l.dropped.fetchAdd(@truncate(now - seen.*), .acq_rel);
+        seen.* = now;
     }
 
     fn pause(l: *Listener, d: Duration) std.Io.Cancelable!void {
@@ -174,8 +194,9 @@ pub const Listener = struct {
             try listenSql(c, &aw.writer, ch);
             _ = try c.exec(aw.written(), .{});
         }
-        const dropped_before = c.notifications_dropped;
-        defer _ = l.dropped.fetchAdd(@truncate(c.notifications_dropped - dropped_before), .acq_rel);
+        // what the LISTEN replies dropped is not counted: `.connected` is the catch-up for it
+        var dropped_seen = c.notifications_dropped;
+        defer l.countDropped(c, &dropped_seen);
         l.up.store(true, .release);
         defer l.up.store(false, .release);
         _ = l.sessions.fetchAdd(1, .acq_rel);
@@ -183,6 +204,8 @@ pub const Listener = struct {
 
         var last_idle = std.Io.Clock.awake.now(l.io);
         while (!l.stopping.load(.acquire)) {
+            // a handler's own command may have dropped some
+            l.countDropped(c, &dropped_seen);
             var wait = l.opts.poll;
             if (l.opts.idle_interval) |every| {
                 var since = last_idle.durationTo(std.Io.Clock.awake.now(l.io));
@@ -198,6 +221,7 @@ pub const Listener = struct {
             }
             var n = (try c.waitNotification(wait)) orelse continue;
             defer n.deinit(c.gpa);
+            l.countDropped(c, &dropped_seen);
             try l.handler.call(l.handler.ctx, .{ .notification = &n });
         }
     }

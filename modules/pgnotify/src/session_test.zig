@@ -145,6 +145,9 @@ const Rec = struct {
         len: usize = 0,
         up: bool = false,
         err: ?anyerror = null,
+        /// `notificationsDropped` and `epoch` as the handler sees them.
+        dropped: usize = 0,
+        epoch: usize = 0,
         at: Now,
     };
     items: [32]Item = undefined,
@@ -167,7 +170,7 @@ const Rec = struct {
 
     fn call(ctx: ?*anyopaque, ev: Event) anyerror!void {
         const r: *Rec = @ptrCast(@alignCast(ctx.?));
-        var it: Item = .{ .tag = ev, .up = r.l.connected(), .at = std.Io.Clock.awake.now(r.io) };
+        var it: Item = .{ .tag = ev, .up = r.l.connected(), .dropped = r.l.notificationsDropped(), .epoch = r.l.epoch(), .at = std.Io.Clock.awake.now(r.io) };
         switch (ev) {
             .notification => |nf| it.len = (std.mem.print(&it.text, "{s}|{s}", .{ nf.channel, nf.payload }) catch unreachable).len,
             .disconnected => |f| {
@@ -567,4 +570,87 @@ test "notificationsDropped counts what a live session lost, summed over sessions
     l.run();
     try testing.expectEqual(@as(usize, 2), l.sessions.load(.acquire));
     try testing.expectEqual(@as(usize, 4 + 1), l.notificationsDropped());
+}
+
+test "notificationsDropped and epoch grow while the session is up: the next event already sees the loss" {
+    // The queue takes two; the handler's own command is answered with four notes: two are lost, two
+    // delivered. One session throughout, and it never ends by itself (a quiet socket).
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const set4 = parsed_bound ++ note("c", "1") ++ note("c", "2") ++ note("c", "3") ++ note("c", "4") ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I");
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ set4}, .block = io };
+    defer p.deinit();
+    var cfg = cfgFor(&p);
+    cfg.max_pending_notifications = 2;
+    var rec: Rec = .{ .io = io, .stop_after_idles = 1, .connected_exec = "SET application_name = 'x'" };
+    var o = opts(&.{"c"});
+    o.idle_interval = .fromMilliseconds(60);
+    o.poll = .fromMilliseconds(10);
+    var l: Listener = .init(testing.allocator, io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    try testing.expectEqual(@as(usize, 0), l.epoch());
+    l.run();
+    try rec.tags(&.{ .connected, .notification, .notification, .idle });
+    try testing.expectEqualStrings("c|3", rec.text(1));
+    try testing.expectEqualStrings("c|4", rec.text(2));
+    const want_dropped = [_]usize{ 0, 2, 2, 2 };
+    for (want_dropped, rec.items[0..4]) |d, it| {
+        try testing.expectEqual(d, it.dropped);
+        try testing.expectEqual(1 + d, it.epoch); // one session
+    }
+    // counted once, not again when the session ends
+    try testing.expectEqual(@as(usize, 2), l.notificationsDropped());
+    try testing.expectEqual(@as(usize, 3), l.epoch());
+}
+
+test "a loss while the listener waits is seen by the notification that follows it" {
+    // After LISTEN the server sends five notes by itself; the queue takes two.
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const burst = note("c", "1") ++ note("c", "2") ++ note("c", "3") ++ note("c", "4") ++ note("c", "5");
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ burst}, .block = io };
+    defer p.deinit();
+    var cfg = cfgFor(&p);
+    cfg.max_pending_notifications = 2;
+    var rec: Rec = .{ .io = io, .stop_after_idles = 1 };
+    var o = opts(&.{"c"});
+    o.idle_interval = .fromMilliseconds(60);
+    o.poll = .fromMilliseconds(10);
+    var l: Listener = .init(testing.allocator, io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+    rec.l = &l;
+    l.run();
+    // what was delivered plus what was counted as lost is what the server sent, seen before the first one
+    try testing.expectEqual(Tag.connected, rec.items[0].tag);
+    try testing.expectEqual(Tag.notification, rec.items[1].tag);
+    const lost = rec.items[1].dropped;
+    try testing.expect(lost > 0);
+    try testing.expectEqual(@as(usize, 5), (rec.n - 2) + lost);
+    try testing.expectEqualStrings("c|5", rec.text(rec.n - 2));
+    try testing.expectEqual(lost, l.notificationsDropped());
+}
+
+test "a loss in a handler's own command is counted before an idle tick that comes first, and when that handler fails" {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const set4 = parsed_bound ++ note("c", "1") ++ note("c", "2") ++ note("c", "3") ++ note("c", "4") ++ msg('n', "") ++ msg('C', "SET\x00") ++ msg('Z', "I");
+    for ([_]bool{ false, true }) |fails| {
+        var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ set4}, .block = io };
+        defer p.deinit();
+        var cfg = cfgFor(&p);
+        cfg.max_pending_notifications = 2;
+        var rec: Rec = .{ .io = io, .stop_after_idles = 1, .stop_at = 1, .connected_exec = "SET application_name = 'x'" };
+        if (fails) rec.fail_on = .connected;
+        var o = opts(&.{"c"});
+        o.idle_interval = .fromNanoseconds(0); // due at once, before the two notes that wait
+        var l: Listener = .init(testing.allocator, io, &cfg, o, .{ .ctx = &rec, .call = Rec.call });
+        rec.l = &l;
+        l.run();
+        // `stop` is looked at between waits: a note already queued still comes after the idle tick
+        try rec.tags(if (fails) &.{ .connected, .disconnected } else &.{ .connected, .idle, .notification });
+        try testing.expectEqual(@as(usize, 2), rec.items[1].dropped);
+        try testing.expectEqual(@as(usize, 2), l.notificationsDropped());
+    }
 }

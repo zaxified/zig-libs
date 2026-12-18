@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-17 · mutation 2026-12-17 (71/78, 7 eq) · src 213321818125507b
+**Audit:** review 2026-12-18 · mutation 2026-12-18 (82/90, 8 eq) · src 0bb70ca5460dacbe
 
 **Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s)
 
@@ -40,6 +40,12 @@ up from its own data.
 - **Channel names are identifiers.** Each is quoted with the connection's own rules
   (`escapeIdentifier`, PQescapeIdentifier) for `LISTEN`, so `Mixed "Case"` works and a name is
   never SQL text.
+- **Losses are visible at once.** `pg` drops the oldest waiting notification when its queue is full
+  and counts it on the connection; `run` adds the difference to `notificationsDropped` before it
+  hands over the next event and before each wait, so it grows while the session stays up.
+  `epoch` = sessions + losses: one number that differs whenever a copy of the data may be stale.
+  What the replies to LISTEN drop is not counted: the `.connected` event that follows is the
+  catch-up for it.
 - **Stop.** `stop` sets a flag; `run` looks at it between waits of at most `Options.poll` and in
   the pause, so it returns within about `poll`.
 
@@ -65,6 +71,8 @@ a server that cannot be reached.
 
 
 **Mutation 2026-12-17 (delta: the review fixes, 17/18, 1 equivalent).** One mutant per condition and operator class over `copy`'s UTF-8 back-off (`n < s.len`, the continuation test and its mask, `n > 0`, the step, `@min`), the allocating `LISTEN` writer (the writer call, its release, the old 320-byte cut, the escape), the `dropped` accounting (`dropped_before`, the sign of the difference, the swap for the add, no add) and `notificationsDropped`. All ran in the in-memory test binary. Survivors got tests: the counter is checked through a scripted session with `max_pending_notifications = 2` whose LISTEN reply carries three notifications (one dropped before the session is up, not counted) and whose first handler command is answered with four more (four drops); a second session with an empty queue drops one of three: the total is 4 + 1, by the queue rule of `pg`'s Config documentation (a notification arriving at a full queue drops the oldest). A string of continuation bytes only (not UTF-8, RFC 3629) must be cut without a crash and as a prefix (kills the dropped `n > 0` guard, which underflows). The equivalent: `n > 1` for `n > 0`, which differs only for input that starts with a continuation byte, where there is no sequence to cut: one garbage byte instead of none.
+
+**Mutation 2026-12-18 (delta: losses counted on a live session, 11/12, 1 equivalent).** One mutant per condition and operator class over `epoch`, `countDropped` (the early return, the difference, the add, the remembered value), the start value in `session` and its three call sites (the session's end, before each wait, before a notification). The equivalent: the early return skipped adds zero (cost-only).
 
 ## Open
 
