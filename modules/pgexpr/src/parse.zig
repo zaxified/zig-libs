@@ -1,0 +1,1005 @@
+// SPDX-License-Identifier: MIT
+
+//! Text to typed tree: a lexer after PostgreSQL's rules (operator runs,
+//! quoted identifiers, `E''`), a precedence parser after its operator table
+//! and the part of its type resolution the subset needs.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const BigDecimal = @import("decimal").BigDecimal;
+const ast = @import("ast.zig");
+const eval = @import("eval.zig");
+const Node = ast.Node;
+const Type = ast.Type;
+
+pub const Error = error{
+    /// Not an expression PostgreSQL would read.
+    Syntax,
+    /// PostgreSQL may read it, this module does not.
+    Unsupported,
+    UnknownColumn,
+    /// Types no operator or function of the subset takes together.
+    TypeMismatch,
+    /// A literal that is no value of the type it has to have.
+    InvalidLiteral,
+    /// Nested or chained deeper than `max_depth`.
+    TooDeep,
+    OutOfMemory,
+};
+
+/// Where and why `compile` refused a text.
+pub const Diagnostic = struct {
+    /// Byte offset of the token the parser stood at.
+    offset: usize = 0,
+    /// A short reason in English; "" when the error says it all.
+    reason: []const u8 = "",
+};
+
+pub const max_depth = 250;
+
+/// Why an order of texts is refused.
+pub const text_order = "the order of texts depends on the collation";
+
+const Token = struct {
+    kind: Kind,
+    /// Identifier (folded or unquoted), string contents, number or operator.
+    text: []const u8,
+    at: usize,
+
+    const Kind = enum { end, ident, quoted, string, number, op, lparen, rparen, lbracket, rbracket, comma, typecast };
+};
+
+/// Words that cannot be a column name without quotes (the reserved ones of
+/// PostgreSQL's keyword table an expression can meet).
+const reserved: std.StaticStringMap(void) = .initComptime(.{
+    .{"all"},         .{"analyse"},      .{"analyze"},         .{"and"},          .{"any"},            .{"array"},             .{"as"},           .{"asc"},
+    .{"asymmetric"},  .{"both"},         .{"case"},            .{"cast"},         .{"check"},          .{"collate"},           .{"column"},       .{"constraint"},
+    .{"create"},      .{"current_date"}, .{"current_catalog"}, .{"current_role"}, .{"current_time"},   .{"current_timestamp"}, .{"current_user"}, .{"default"},
+    .{"deferrable"},  .{"desc"},         .{"distinct"},        .{"do"},           .{"else"},           .{"end"},               .{"except"},       .{"false"},
+    .{"fetch"},       .{"for"},          .{"foreign"},         .{"from"},         .{"grant"},          .{"group"},             .{"having"},       .{"in"},
+    .{"initially"},   .{"intersect"},    .{"into"},            .{"lateral"},      .{"leading"},        .{"limit"},             .{"localtime"},    .{"localtimestamp"},
+    .{"not"},         .{"null"},         .{"offset"},          .{"on"},           .{"only"},           .{"or"},                .{"order"},        .{"placing"},
+    .{"primary"},     .{"references"},   .{"returning"},       .{"select"},       .{"session_user"},   .{"some"},              .{"symmetric"},    .{"system_user"},
+    .{"table"},       .{"then"},         .{"to"},              .{"trailing"},     .{"true"},           .{"union"},             .{"unique"},       .{"user"},
+    .{"using"},       .{"variadic"},     .{"when"},            .{"where"},        .{"window"},         .{"with"},              .{"collation"},    .{"concurrently"},
+    .{"cross"},       .{"freeze"},       .{"full"},            .{"ilike"},        .{"inner"},          .{"is"},                .{"isnull"},       .{"join"},
+    .{"left"},        .{"like"},         .{"natural"},         .{"notnull"},      .{"outer"},          .{"overlaps"},          .{"right"},        .{"similar"},
+    .{"tablesample"}, .{"verbose"},      .{"authorization"},   .{"binary"},       .{"current_schema"},
+});
+
+/// Binding powers, loosest first (PostgreSQL's operator precedence table).
+const Prec = struct {
+    const none = 0;
+    const @"or" = 1;
+    const @"and" = 2;
+    const not = 3;
+    const is = 4;
+    const cmp = 5;
+    /// BETWEEN, IN, LIKE
+    const range = 6;
+    /// `||` and every operator without a place of its own
+    const other = 7;
+    const add = 8;
+    const mul = 9;
+    const sign = 11;
+};
+
+pub const Parser = struct {
+    arena: Allocator,
+    src: []const u8,
+    columns: []const ast.Column,
+    pos: usize = 0,
+    tok: Token = .{ .kind = .end, .text = "", .at = 0 },
+    nesting: u16 = 0,
+    reason: []const u8 = "",
+    /// Indices of the columns met, each once, in the order they appear.
+    used: std.ArrayList(u32) = .empty,
+    /// The number literal read last, for a sign before it.
+    last_number: ?struct { node: *const Node, text: []const u8 } = null,
+
+    pub fn run(p: *Parser) Error!*const Node {
+        try p.next();
+        const n = try p.expr(Prec.none);
+        if (p.tok.kind != .end) return p.fail(error.Syntax, "the expression goes on after its end");
+        return n;
+    }
+
+    fn fail(p: *Parser, e: Error, reason: []const u8) Error {
+        if (p.reason.len == 0) p.reason = reason;
+        return e;
+    }
+
+    // ---- lexer ---------------------------------------------------------
+
+    fn isIdentStart(c: u8) bool {
+        return std.ascii.isAlphabetic(c) or c == '_' or c >= 0x80;
+    }
+
+    fn isOpChar(c: u8) bool {
+        return std.mem.findScalar(u8, "+-*/<>=~!@#%^&|`?", c) != null;
+    }
+
+    fn next(p: *Parser) Error!void {
+        const s = p.src;
+        while (p.pos < s.len) {
+            if (std.mem.findScalar(u8, " \t\r\n\x0b\x0c", s[p.pos]) != null) {
+                p.pos += 1;
+            } else if (std.mem.startsWith(u8, s[p.pos..], "--")) {
+                p.pos = std.mem.findAnyPos(u8, s, p.pos, "\r\n") orelse s.len;
+            } else break;
+        }
+        const at = p.pos;
+        p.tok = .{ .kind = .end, .text = "", .at = at };
+        if (at >= s.len) return;
+        const c = s[at];
+        switch (c) {
+            '(', ')', '[', ']', ',' => {
+                p.pos += 1;
+                p.tok = .{ .at = at, .text = s[at..p.pos], .kind = switch (c) {
+                    '(' => .lparen,
+                    ')' => .rparen,
+                    '[' => .lbracket,
+                    ']' => .rbracket,
+                    else => .comma,
+                } };
+            },
+            ':' => {
+                if (!std.mem.startsWith(u8, s[at..], "::")) return p.fail(error.Syntax, "a single colon");
+                p.pos += 2;
+                p.tok = .{ .kind = .typecast, .text = "::", .at = at };
+            },
+            '\'' => {
+                p.pos += 1;
+                p.tok = .{ .kind = .string, .text = try p.string(false), .at = at };
+            },
+            '"' => {
+                p.pos += 1;
+                p.tok = .{ .kind = .quoted, .text = try p.doubled('"'), .at = at };
+                if (p.tok.text.len == 0) return p.fail(error.Syntax, "an empty quoted identifier");
+            },
+            '0'...'9', '.' => {
+                p.tok = .{ .kind = .number, .text = try p.number(), .at = at };
+            },
+            else => {
+                if (isIdentStart(c)) {
+                    if ((c == 'e' or c == 'E') and at + 1 < s.len and s[at + 1] == '\'') {
+                        p.pos += 2;
+                        p.tok = .{ .kind = .string, .text = try p.string(true), .at = at };
+                        return;
+                    }
+                    var end = at + 1;
+                    while (end < s.len and (isIdentStart(s[end]) or std.ascii.isDigit(s[end]) or s[end] == '$')) end += 1;
+                    // b'1', x'ff', n'…', u&'…': other kinds of literal
+                    if (end < s.len and end == at + 1 and (s[end] == '\'' or (s[end] == '&' and end + 1 < s.len and (s[end + 1] == '\'' or s[end + 1] == '"'))) and
+                        std.mem.findScalar(u8, "bBxXnNuU", c) != null) return p.fail(error.Unsupported, "a literal with this prefix");
+                    p.pos = end;
+                    const name = try p.arena.dupe(u8, s[at..end]);
+                    for (name) |*x| x.* = std.ascii.toLower(x.*);
+                    p.tok = .{ .kind = .ident, .text = name, .at = at };
+                } else if (isOpChar(c)) {
+                    p.tok = .{ .kind = .op, .text = try p.operator(), .at = at };
+                } else return p.fail(error.Syntax, "a character no expression has");
+            },
+        }
+    }
+
+    /// The longest run of operator characters that is one operator: it stops
+    /// before a comment, and a run of several characters ends with `+` or
+    /// `-` only when it holds one of `~ ! @ # % ^ & | ` ?`.
+    fn operator(p: *Parser) Error![]const u8 {
+        const s = p.src;
+        const at = p.pos;
+        var end = at;
+        while (end < s.len and isOpChar(s[end])) : (end += 1) {
+            if (std.mem.startsWith(u8, s[end..], "--") or std.mem.startsWith(u8, s[end..], "/*")) break;
+        }
+        if (end == at) return p.fail(error.Unsupported, "a comment");
+        if (std.mem.findAny(u8, s[at..end], "~!@#%^&|`?") == null) {
+            while (end - at > 1 and (s[end - 1] == '+' or s[end - 1] == '-')) end -= 1;
+        }
+        p.pos = end;
+        return if (std.mem.eql(u8, s[at..end], "!=")) "<>" else s[at..end];
+    }
+
+    fn number(p: *Parser) Error![]const u8 {
+        const s = p.src;
+        const at = p.pos;
+        var i = at;
+        var digits: usize = 0;
+        while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) digits += 1;
+        if (i < s.len and s[i] == '.') {
+            i += 1;
+            while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) digits += 1;
+        }
+        if (digits == 0) return p.fail(error.Syntax, "a lone point");
+        if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
+            i += 1;
+            if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
+            const from = i;
+            while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
+            if (i == from) return p.fail(error.Syntax, "an exponent without digits");
+        }
+        if (i < s.len and (isIdentStart(s[i]) or s[i] == '.')) {
+            // 0x1F, 1_000 are numbers to PostgreSQL 16 and later, 12ab is none
+            return p.fail(if (s[i] == '_' or s[at] == '0') error.Unsupported else error.Syntax, "letters after a number");
+        }
+        p.pos = i;
+        return s[at..i];
+    }
+
+    /// The rest of a string literal, `pos` after its opening quote.
+    fn string(p: *Parser, escapes: bool) Error![]const u8 {
+        if (!escapes) return p.doubled('\'');
+        var out: std.ArrayList(u8) = .empty;
+        while (p.pos < p.src.len) {
+            const c = p.src[p.pos];
+            p.pos += 1;
+            if (c == '\'') {
+                if (p.pos >= p.src.len or p.src[p.pos] != '\'') return out.items;
+                p.pos += 1;
+                try out.append(p.arena, '\'');
+            } else if (c == '\\') {
+                if (p.pos >= p.src.len) break;
+                const e = p.src[p.pos];
+                p.pos += 1;
+                try out.append(p.arena, switch (e) {
+                    '\\', '\'' => e,
+                    'n' => '\n',
+                    'r' => '\r',
+                    't' => '\t',
+                    else => return p.fail(error.Unsupported, "a backslash escape"),
+                });
+            } else try out.append(p.arena, c);
+        }
+        return p.fail(error.Syntax, "a string without its closing quote");
+    }
+
+    fn doubled(p: *Parser, quote: u8) Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        while (p.pos < p.src.len) {
+            const c = p.src[p.pos];
+            p.pos += 1;
+            if (c == quote) {
+                if (p.pos >= p.src.len or p.src[p.pos] != quote) return out.items;
+                p.pos += 1;
+            }
+            try out.append(p.arena, c);
+        }
+        return p.fail(error.Syntax, "a text without its closing quote");
+    }
+
+    fn word(p: *const Parser, w: []const u8) bool {
+        return p.tok.kind == .ident and std.mem.eql(u8, p.tok.text, w);
+    }
+
+    fn takeWord(p: *Parser, w: []const u8) Error!bool {
+        if (!p.word(w)) return false;
+        try p.next();
+        return true;
+    }
+
+    fn needWord(p: *Parser, w: []const u8) Error!void {
+        if (!try p.takeWord(w)) return p.fail(error.Syntax, "a keyword is missing");
+    }
+
+    fn need(p: *Parser, kind: Token.Kind) Error!void {
+        if (p.tok.kind != kind) return p.fail(error.Syntax, switch (kind) {
+            .rparen => "a closing parenthesis is missing",
+            .lparen => "an opening parenthesis is missing",
+            .rbracket => "a closing bracket is missing",
+            else => "a part is missing",
+        });
+        try p.next();
+    }
+
+    /// The character after the current token, blanks skipped.
+    fn peekByte(p: *const Parser) u8 {
+        var i = p.pos;
+        while (i < p.src.len and std.mem.findScalar(u8, " \t\r\n\x0b\x0c", p.src[i]) != null) i += 1;
+        return if (i < p.src.len) p.src[i] else 0;
+    }
+
+    // ---- nodes ---------------------------------------------------------
+
+    fn node(p: *Parser, t: Type, op: Node.Op) Error!*const Node {
+        var depth: u16 = 0;
+        switch (op) {
+            .constant, .column, .today => {},
+            .cast => |c| depth = c.arg.depth,
+            .neg, .not => |a| depth = a.depth,
+            .@"and", .@"or", .concat => |ab| depth = @max(ab[0].depth, ab[1].depth),
+            inline .cmp, .arith, .distinct => |x| depth = @max(x.a.depth, x.b.depth),
+            .is => |x| depth = x.arg.depth,
+            .like => |x| depth = @max(x.arg.depth, x.pattern.depth),
+            .any => |x| {
+                depth = x.arg.depth;
+                for (x.list) |n| depth = @max(depth, n.depth);
+            },
+            .case => |x| {
+                if (x.default) |d| depth = d.depth;
+                for (x.whens) |w| depth = @max(depth, w.cond.depth, w.then.depth);
+            },
+            .call => |x| for (x.args) |n| {
+                depth = @max(depth, n.depth);
+            },
+        }
+        if (depth >= max_depth) return p.fail(error.TooDeep, "");
+        const n = try p.arena.create(Node);
+        n.* = .{ .type = t, .op = op, .depth = depth + 1 };
+        return n;
+    }
+
+    fn unknownNode(p: *Parser, v: ast.Value) Error!*const Node {
+        const n = try p.arena.create(Node);
+        n.* = .{ .type = .text, .op = .{ .constant = v }, .unknown = true };
+        return n;
+    }
+
+    /// `n` as a value of `t`, where PostgreSQL converts it by itself: an
+    /// undecided literal to anything, a number to a wider one.
+    fn coerce(p: *Parser, n: *const Node, t: Type) Error!*const Node {
+        if (n.unknown) {
+            const v = n.op.constant;
+            if (t == .other) return p.fail(error.Unsupported, "a type the module has no values of");
+            if (v == .null) return p.node(t, .{ .constant = .null });
+            return p.node(t, .{ .constant = try p.literal(v.text, t) });
+        }
+        if (n.type == t) return n;
+        if (n.type.isNumber() and t.isNumber() and @backingInt(n.type) < @backingInt(t))
+            return p.node(t, .{ .cast = .{ .arg = n, .mod = .none } });
+        if (n.type == .other or t == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+        return p.fail(error.TypeMismatch, "the types do not go together");
+    }
+
+    /// The text of a literal as a value of `t`.
+    fn literal(p: *Parser, s: []const u8, t: Type) Error!ast.Value {
+        return eval.input(p.arena, s, t) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.Unsupported => p.fail(error.Unsupported, "a literal the module has no value for"),
+            else => p.fail(error.InvalidLiteral, "a literal that is no value of its type"),
+        };
+    }
+
+    /// The type both become in an operation (`select_common_type`).
+    fn common(p: *Parser, list: []const *const Node) Error!Type {
+        var t: ?Type = null;
+        for (list) |n| {
+            if (n.unknown) continue;
+            if (n.type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+            const have = t orelse {
+                t = n.type;
+                continue;
+            };
+            if (have == n.type) continue;
+            if (!have.isNumber() or !n.type.isNumber()) return p.fail(error.TypeMismatch, "the types do not go together");
+            if (@backingInt(n.type) > @backingInt(have)) t = n.type;
+        }
+        return t orelse .text;
+    }
+
+    fn boolean(p: *Parser, n: *const Node) Error!*const Node {
+        if (!n.unknown and n.type != .bool) return p.fail(error.TypeMismatch, "a condition is expected");
+        return p.coerce(n, .bool);
+    }
+
+    /// An operator that orders texts needs the column's collation.
+    fn ordered(p: *Parser, t: Type) Error!void {
+        if (t == .text) return p.fail(error.Unsupported, text_order);
+    }
+
+    fn compare(p: *Parser, op: ast.Cmp, a: *const Node, b: *const Node) Error!*const Node {
+        const t = try p.common(&.{ a, b });
+        if (op != .eq and op != .ne) try p.ordered(t);
+        return p.node(.bool, .{ .cmp = .{ .op = op, .a = try p.coerce(a, t), .b = try p.coerce(b, t) } });
+    }
+
+    fn arith(p: *Parser, op: ast.Arith, a: *const Node, b: *const Node) Error!*const Node {
+        if (a.type == .other or b.type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+        if (a.type == .date or b.type == .date) {
+            // date ± integer, date - date; an undecided literal beside a date
+            // is an interval or another date to PostgreSQL
+            if (a.unknown or b.unknown) {
+                if (op == .sub and b.unknown) return p.dateMinus(a, try p.coerce(b, .date));
+                if (op == .sub and a.unknown) return p.dateMinus(try p.coerce(a, .date), b);
+                return p.fail(error.Unsupported, "a literal beside a date: write its type");
+            }
+            if (op == .sub and a.type == .date) return p.dateMinus(a, b);
+            if (op == .add and a.type == .date and (b.type == .int2 or b.type == .int4))
+                return p.node(.date, .{ .arith = .{ .op = .add, .a = a, .b = try p.coerce(b, .int4) } });
+            if (op == .add and b.type == .date and (a.type == .int2 or a.type == .int4))
+                return p.node(.date, .{ .arith = .{ .op = .add, .a = b, .b = try p.coerce(a, .int4) } });
+            return p.fail(error.TypeMismatch, "no such operation with a date");
+        }
+        if (a.unknown and b.unknown) return p.fail(error.TypeMismatch, "two literals without a type");
+        const t = try p.common(&.{ a, b });
+        if (!t.isNumber()) return p.fail(error.TypeMismatch, "a number is expected");
+        return p.node(t, .{ .arith = .{ .op = op, .a = try p.coerce(a, t), .b = try p.coerce(b, t) } });
+    }
+
+    fn dateMinus(p: *Parser, a: *const Node, b: *const Node) Error!*const Node {
+        if (b.type == .date) return p.node(.int4, .{ .arith = .{ .op = .sub, .a = a, .b = b } });
+        if (b.type == .int2 or b.type == .int4) return p.node(.date, .{ .arith = .{ .op = .sub, .a = a, .b = try p.coerce(b, .int4) } });
+        return p.fail(error.TypeMismatch, "no such operation with a date");
+    }
+
+    fn concat(p: *Parser, a: *const Node, b: *const Node) Error!*const Node {
+        if (a.type == .other or b.type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+        if (a.type != .text and b.type != .text) return p.fail(error.TypeMismatch, "|| needs a text");
+        return p.node(.text, .{ .concat = .{ try p.asText(a), try p.asText(b) } });
+    }
+
+    fn asText(p: *Parser, n: *const Node) Error!*const Node {
+        if (n.unknown) return p.coerce(n, .text);
+        return if (n.type == .text) n else p.node(.text, .{ .cast = .{ .arg = n, .mod = .none } });
+    }
+
+    // ---- grammar -------------------------------------------------------
+
+    fn expr(p: *Parser, min: u8) Error!*const Node {
+        if (p.nesting >= max_depth) return p.fail(error.TooDeep, "");
+        p.nesting += 1;
+        defer p.nesting -= 1;
+
+        var left = try p.prefix();
+        // a comparison does not chain, `a < b < c` is an error, and neither
+        // does what ends with the operand of a LIKE or a BETWEEN
+        var compared = false;
+        var ranged = false;
+        while (true) {
+            const t = p.tok;
+            switch (t.kind) {
+                .op => {
+                    const c = comparison(t.text);
+                    const prec: u8 = if (c != null) Prec.cmp else if (std.mem.eql(u8, t.text, "+") or std.mem.eql(u8, t.text, "-"))
+                        Prec.add
+                    else if (std.mem.eql(u8, t.text, "*") or std.mem.eql(u8, t.text, "/") or std.mem.eql(u8, t.text, "%"))
+                        Prec.mul
+                    else if (std.mem.eql(u8, t.text, "^")) 10 else Prec.other;
+                    if (prec <= min) return left;
+                    if (c) |op| {
+                        if (compared) return p.fail(error.Syntax, "comparisons do not chain");
+                        try p.next();
+                        // ANY (…) ends with its parenthesis: another may follow
+                        compared = !(p.word("any") or p.word("some") or p.word("all"));
+                        left = if (compared) try p.compare(op, left, try p.expr(prec)) else try p.anyOf(left, op);
+                        ranged = false;
+                        continue;
+                    }
+                    const like = std.mem.eql(u8, t.text, "~~");
+                    if (like or std.mem.eql(u8, t.text, "!~~")) {
+                        try p.next();
+                        left = try p.likeOf(left, try p.expr(prec), !like);
+                    } else if (std.mem.eql(u8, t.text, "||")) {
+                        try p.next();
+                        left = try p.concat(left, try p.expr(prec));
+                    } else if (t.text.len == 1 and std.mem.findScalar(u8, "+-*/%", t.text[0]) != null) {
+                        try p.next();
+                        left = try p.arith(switch (t.text[0]) {
+                            '+' => .add,
+                            '-' => .sub,
+                            '*' => .mul,
+                            '/' => .div,
+                            else => .mod,
+                        }, left, try p.expr(prec));
+                    } else return p.fail(error.Unsupported, "an operator the module does not have");
+                    compared = false;
+                    ranged = false;
+                },
+                .ident => {
+                    var operand_last = false;
+                    if (p.word("and")) {
+                        if (Prec.@"and" <= min) return left;
+                        try p.next();
+                        const r = try p.expr(Prec.@"and");
+                        left = try p.node(.bool, .{ .@"and" = .{ try p.boolean(left), try p.boolean(r) } });
+                    } else if (p.word("or")) {
+                        if (Prec.@"or" <= min) return left;
+                        try p.next();
+                        const r = try p.expr(Prec.@"or");
+                        left = try p.node(.bool, .{ .@"or" = .{ try p.boolean(left), try p.boolean(r) } });
+                    } else if (p.word("is")) {
+                        if (Prec.is <= min) return left;
+                        try p.next();
+                        left = try p.isTest(left);
+                    } else if (p.word("isnull") or p.word("notnull")) {
+                        if (Prec.is <= min) return left;
+                        const negate = p.word("notnull");
+                        try p.next();
+                        left = try p.isNode(left, .null, negate);
+                    } else {
+                        const not = p.word("not");
+                        const operators: std.StaticStringMap(void) = .initComptime(.{
+                            .{"not"}, .{"between"}, .{"in"}, .{"like"}, .{"ilike"}, .{"similar"}, .{"collate"}, .{"at"}, .{"overlaps"},
+                        });
+                        // THEN, FROM, AS …: the caller's
+                        if (Prec.range <= min or !operators.has(p.tok.text)) return left;
+                        if (not) {
+                            try p.next();
+                            // what may follow NOT here
+                            if (!p.word("between") and !p.word("in") and !p.word("like") and !p.word("ilike") and !p.word("similar"))
+                                return p.fail(error.Syntax, "NOT between two values");
+                        }
+                        if (ranged) return p.fail(error.Syntax, "LIKE, IN and BETWEEN do not chain");
+                        if (try p.takeWord("between")) {
+                            left = try p.between(left, not);
+                            operand_last = true;
+                        } else if (try p.takeWord("in")) {
+                            left = try p.inList(left, not);
+                        } else if (try p.takeWord("like")) {
+                            const pat = try p.expr(Prec.range);
+                            if (p.word("escape")) return p.fail(error.Unsupported, "LIKE … ESCAPE");
+                            left = try p.likeOf(left, pat, not);
+                            operand_last = true;
+                        } else return p.fail(error.Unsupported, "an operator the module does not have");
+                    }
+                    compared = false;
+                    ranged = operand_last;
+                },
+                else => return left,
+            }
+        }
+    }
+
+    fn comparison(op: []const u8) ?ast.Cmp {
+        const map: std.StaticStringMap(ast.Cmp) = .initComptime(.{
+            .{ "=", .eq }, .{ "<>", .ne }, .{ "<", .lt }, .{ "<=", .le }, .{ ">", .gt }, .{ ">=", .ge },
+        });
+        return map.get(op);
+    }
+
+    fn likeOf(p: *Parser, a: *const Node, b: *const Node, negate: bool) Error!*const Node {
+        for ([_]*const Node{ a, b }) |n| if (n.type != .text) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "LIKE takes texts");
+        return p.node(.bool, .{ .like = .{ .arg = try p.coerce(a, .text), .pattern = try p.coerce(b, .text), .negate = negate } });
+    }
+
+    fn isNode(p: *Parser, arg: *const Node, what: anytype, negate: bool) Error!*const Node {
+        return p.node(.bool, .{ .is = .{ .arg = arg, .what = what, .negate = negate } });
+    }
+
+    fn isTest(p: *Parser, left: *const Node) Error!*const Node {
+        const negate = try p.takeWord("not");
+        if (try p.takeWord("null")) return p.isNode(left, .null, negate);
+        if (try p.takeWord("true")) return p.isNode(try p.boolean(left), .true, negate);
+        if (try p.takeWord("false")) return p.isNode(try p.boolean(left), .false, negate);
+        if (try p.takeWord("unknown")) return p.isNode(try p.boolean(left), .null, negate);
+        if (try p.takeWord("distinct")) {
+            try p.needWord("from");
+            const right = try p.expr(Prec.is);
+            if (p.word("is") or p.word("isnull") or p.word("notnull")) return p.fail(error.Syntax, "IS does not chain after DISTINCT FROM");
+            const t = try p.common(&.{ left, right });
+            return p.node(.bool, .{ .distinct = .{ .a = try p.coerce(left, t), .b = try p.coerce(right, t), .negate = negate } });
+        }
+        return p.fail(if (p.tok.kind == .ident) error.Unsupported else error.Syntax, "IS takes NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM");
+    }
+
+    fn between(p: *Parser, x: *const Node, negate: bool) Error!*const Node {
+        if (p.word("symmetric")) return p.fail(error.Unsupported, "BETWEEN SYMMETRIC");
+        _ = try p.takeWord("asymmetric");
+        // the bounds are above the comparisons, so AND is BETWEEN's own
+        const lo = try p.expr(Prec.range);
+        try p.needWord("and");
+        const hi = try p.expr(Prec.range);
+        if (negate) return p.node(.bool, .{ .@"or" = .{ try p.compare(.lt, x, lo), try p.compare(.gt, x, hi) } });
+        return p.node(.bool, .{ .@"and" = .{ try p.compare(.ge, x, lo), try p.compare(.le, x, hi) } });
+    }
+
+    fn inList(p: *Parser, x: *const Node, negate: bool) Error!*const Node {
+        try p.need(.lparen);
+        if (p.word("select") or p.word("with")) return p.fail(error.Unsupported, "a subquery");
+        const list = try p.exprList(.rparen);
+        if (list.len == 0) return p.fail(error.Syntax, "an empty list");
+        return p.listNode(x, if (negate) .ne else .eq, list, negate);
+    }
+
+    fn listNode(p: *Parser, x: *const Node, op: ast.Cmp, list: []*const Node, all: bool) Error!*const Node {
+        const every = try p.arena.alloc(*const Node, list.len + 1);
+        every[0] = x;
+        @memcpy(every[1..], list);
+        const t = try p.common(every);
+        if (op != .eq and op != .ne) try p.ordered(t);
+        for (list) |*n| n.* = try p.coerce(n.*, t);
+        return p.node(.bool, .{ .any = .{ .arg = try p.coerce(x, t), .op = op, .list = list, .all = all } });
+    }
+
+    /// `x = ANY (ARRAY[…])`, as PostgreSQL prints an `IN` list, with the
+    /// casts it puts on the elements and on the array.
+    fn anyOf(p: *Parser, x: *const Node, op: ast.Cmp) Error!*const Node {
+        const all = p.word("all");
+        try p.next();
+        try p.need(.lparen);
+        const items = try p.array();
+        try p.need(.rparen);
+        return p.listNode(x, op, items, all);
+    }
+
+    fn array(p: *Parser) Error![]*const Node {
+        if (p.nesting >= max_depth) return p.fail(error.TooDeep, "");
+        p.nesting += 1;
+        defer p.nesting -= 1;
+        var items: []*const Node = undefined;
+        if (p.tok.kind == .lparen) {
+            try p.next();
+            items = try p.array();
+            try p.need(.rparen);
+        } else {
+            if (!p.word("array")) return p.fail(error.Unsupported, "ANY and ALL take ARRAY[…] only");
+            try p.next();
+            try p.need(.lbracket);
+            items = try p.exprList(.rbracket);
+            const t = try p.common(items);
+            for (items) |*n| n.* = try p.coerce(n.*, t);
+        }
+        while (p.tok.kind == .typecast) {
+            try p.next();
+            const ty = try p.typeName();
+            try p.need(.lbracket);
+            try p.need(.rbracket);
+            for (items) |*n| n.* = try p.castNode(n.*, ty);
+        }
+        return items;
+    }
+
+    fn exprList(p: *Parser, close: Token.Kind) Error![]*const Node {
+        var out: std.ArrayList(*const Node) = .empty;
+        if (p.tok.kind != close) while (true) {
+            try out.append(p.arena, try p.expr(Prec.none));
+            if (p.tok.kind != .comma) break;
+            try p.next();
+        };
+        try p.need(close);
+        return out.items;
+    }
+
+    fn prefix(p: *Parser) Error!*const Node {
+        const t = p.tok;
+        if (t.kind == .op and (std.mem.eql(u8, t.text, "-") or std.mem.eql(u8, t.text, "+"))) {
+            try p.next();
+            const arg = try p.expr(Prec.sign);
+            // the sign belongs to a literal before its type is chosen:
+            // -2147483648 is an integer, 2147483648 a bigint
+            if (p.last_number) |l| if (l.node == arg and t.text[0] == '-')
+                return p.numberNode(if (l.text[0] == '-') l.text[1..] else try p.arena.print("-{s}", .{l.text}));
+            if (arg.unknown or !arg.type.isNumber()) return p.fail(if (arg.unknown or arg.type == .other) error.Unsupported else error.TypeMismatch, "a sign before something that is no number");
+            return if (t.text[0] == '+') arg else p.node(arg.type, .{ .neg = arg });
+        }
+        if (t.kind == .ident and std.mem.eql(u8, t.text, "not")) {
+            try p.next();
+            return p.node(.bool, .{ .not = try p.boolean(try p.expr(Prec.not)) });
+        }
+        return p.postfix(try p.primary());
+    }
+
+    fn postfix(p: *Parser, n: *const Node) Error!*const Node {
+        var left = n;
+        while (p.tok.kind == .typecast) {
+            try p.next();
+            const ty = try p.typeName();
+            if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "an array");
+            left = try p.castNode(left, ty);
+        }
+        if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "a subscript");
+        return left;
+    }
+
+    const TypeName = struct { type: Type, mod: ast.Mod };
+
+    fn typeName(p: *Parser) Error!TypeName {
+        if (p.tok.kind == .quoted) return p.fail(error.Unsupported, "a type the module does not have");
+        if (p.tok.kind != .ident) return p.fail(error.Syntax, "a type is missing");
+        var name = p.tok.text;
+        try p.next();
+        if (std.mem.eql(u8, name, "character") and p.word("varying")) {
+            try p.next();
+            name = "character varying";
+        }
+        // an array's name ends before its brackets
+        const t = ast.names.get(name) orelse return p.fail(error.Unsupported, "a type the module does not have");
+        var mod: ast.Mod = .none;
+        if (p.tok.kind == .lparen) {
+            try p.next();
+            const first = try p.typeArg();
+            var second: ?u16 = null;
+            if (p.tok.kind == .comma) {
+                try p.next();
+                second = try p.typeArg();
+            }
+            try p.need(.rparen);
+            if (t == .numeric) {
+                const scale = second orelse 0;
+                if (first < 1 or first > 1000) return p.fail(error.Syntax, "numeric's precision is 1 to 1000");
+                if (scale > first) return p.fail(error.Unsupported, "a scale above the precision");
+                mod = .{ .numeric = .{ .precision = first, .scale = scale } };
+            } else if (t == .text and second == null and !std.mem.eql(u8, name, "text")) {
+                if (first < 1) return p.fail(error.Syntax, "a length of at least 1");
+                mod = .{ .length = first };
+            } else return p.fail(error.Syntax, "a type without a size");
+        }
+        return .{ .type = t, .mod = mod };
+    }
+
+    fn typeArg(p: *Parser) Error!u16 {
+        if (p.tok.kind == .op) return p.fail(error.Unsupported, "a negative scale");
+        if (p.tok.kind != .number) return p.fail(error.Syntax, "a size is a number");
+        const n = std.fmt.parseInt(u16, p.tok.text, 10) catch return p.fail(error.Unsupported, "a size this large");
+        try p.next();
+        return n;
+    }
+
+    fn castNode(p: *Parser, n: *const Node, ty: TypeName) Error!*const Node {
+        const from = n.type;
+        const to = ty.type;
+        if (!n.unknown and from == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+        const arg = if (n.unknown) try p.coerce(n, to) else n;
+        if (!n.unknown and from != to) {
+            const ok = from == .text or to == .text or (from.isNumber() and to.isNumber()) or
+                (from == .bool and to == .int4) or (from == .int4 and to == .bool);
+            if (!ok) return p.fail(error.TypeMismatch, "no such conversion");
+        }
+        if (arg.type == to and ty.mod == .none) return arg;
+        return p.node(to, .{ .cast = .{ .arg = arg, .mod = ty.mod } });
+    }
+
+    fn primary(p: *Parser) Error!*const Node {
+        const t = p.tok;
+        switch (t.kind) {
+            .number => {
+                try p.next();
+                return p.numberNode(t.text);
+            },
+            .string => {
+                try p.next();
+                // two strings with a line end between them are one to SQL
+                if (p.tok.kind == .string) return p.fail(error.Unsupported, "a string in two parts");
+                return p.unknownNode(.{ .text = t.text });
+            },
+            .lparen => {
+                try p.next();
+                if (p.word("select") or p.word("with")) return p.fail(error.Unsupported, "a subquery");
+                const n = try p.expr(Prec.none);
+                if (p.tok.kind == .comma) return p.fail(error.Unsupported, "a row of values");
+                try p.need(.rparen);
+                return n;
+            },
+            .quoted => {
+                try p.next();
+                if (p.tok.kind == .lparen) return p.call(t.text);
+                return p.columnNode(t.text);
+            },
+            .ident => return p.wordNode(t.text),
+            .end => return p.fail(error.Syntax, "the expression ends too early"),
+            .op => return p.fail(if (std.mem.eql(u8, t.text, "*")) error.Syntax else error.Unsupported, "an operator where a value is expected"),
+            else => return p.fail(error.Syntax, "a value is expected"),
+        }
+    }
+
+    fn numberNode(p: *Parser, s: []const u8) Error!*const Node {
+        const whole = std.mem.findAny(u8, s, ".eE") == null;
+        const n = if (whole) std.fmt.parseInt(i64, s, 10) catch null else null;
+        const made = if (n) |x|
+            try p.node(if (std.math.cast(i32, x) != null) .int4 else .int8, .{ .constant = .{ .int = x } })
+        else
+            try p.node(.numeric, .{ .constant = try p.literal(s, .numeric) });
+        p.last_number = .{ .node = made, .text = s };
+        return made;
+    }
+
+    fn columnNode(p: *Parser, name: []const u8) Error!*const Node {
+        if (p.tok.kind == .number and p.tok.text.len > 0 and p.tok.text[0] == '.') return p.fail(error.Syntax, "a number after a name");
+        for (p.columns, 0..) |c, i| if (std.mem.eql(u8, c.name, name)) {
+            const idx: u32 = @intCast(i);
+            if (std.mem.findScalar(u32, p.used.items, idx) == null) try p.used.append(p.arena, idx);
+            return p.node(c.type, .{ .column = idx });
+        };
+        return p.fail(error.UnknownColumn, "no such column");
+    }
+
+    fn wordNode(p: *Parser, w: []const u8) Error!*const Node {
+        const eq = std.mem.eql;
+        if (eq(u8, w, "true") or eq(u8, w, "false")) {
+            try p.next();
+            return p.node(.bool, .{ .constant = .{ .bool = w[0] == 't' } });
+        }
+        if (eq(u8, w, "null")) {
+            try p.next();
+            return p.unknownNode(.null);
+        }
+        if (eq(u8, w, "current_date")) {
+            try p.next();
+            return p.node(.date, .today);
+        }
+        if (eq(u8, w, "case")) return p.caseNode();
+        if (eq(u8, w, "cast")) {
+            try p.next();
+            try p.need(.lparen);
+            const n = try p.expr(Prec.none);
+            try p.needWord("as");
+            const ty = try p.typeName();
+            if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "an array");
+            try p.need(.rparen);
+            return p.castNode(n, ty);
+        }
+        if (eq(u8, w, "array") or eq(u8, w, "row") and p.peekByte() == '(' or eq(u8, w, "exists") and p.peekByte() == '(')
+            return p.fail(error.Unsupported, "an array, a row or a subquery");
+        if (eq(u8, w, "current_timestamp") or eq(u8, w, "localtimestamp") or eq(u8, w, "current_time") or eq(u8, w, "localtime") or
+            eq(u8, w, "current_user") or eq(u8, w, "session_user") or eq(u8, w, "user") or eq(u8, w, "current_role"))
+            return p.fail(error.Unsupported, "a value only the server has");
+        if (p.peekByte() == '(') {
+            if (reserved.has(w) and !eq(u8, w, "left") and !eq(u8, w, "right")) return p.fail(error.Syntax, "a keyword where a value is expected");
+            try p.next();
+            return p.call(w);
+        }
+        // `date '2026-01-01'`
+        if (p.peekByte() == '\'' and !reserved.has(w)) {
+            const ty = try p.typeName();
+            if (p.tok.kind != .string) return p.fail(error.Syntax, "a literal is expected");
+            const s = p.tok.text;
+            try p.next();
+            return p.castNode(try p.unknownNode(.{ .text = s }), ty);
+        }
+        if (reserved.has(w)) return p.fail(error.Syntax, "a keyword where a value is expected");
+        try p.next();
+        return p.columnNode(w);
+    }
+
+    fn caseNode(p: *Parser) Error!*const Node {
+        try p.next();
+        const subject: ?*const Node = if (p.word("when")) null else try p.expr(Prec.none);
+        var whens: std.ArrayList(ast.When) = .empty;
+        var results: std.ArrayList(*const Node) = .empty;
+        while (try p.takeWord("when")) {
+            const c = try p.expr(Prec.none);
+            try p.needWord("then");
+            const r = try p.expr(Prec.none);
+            const cond = if (subject) |s| try p.compare(.eq, s, c) else try p.boolean(c);
+            try whens.append(p.arena, .{ .cond = cond, .then = r });
+            try results.append(p.arena, r);
+        }
+        if (whens.items.len == 0) return p.fail(error.Syntax, "CASE without WHEN");
+        var default: ?*const Node = null;
+        if (try p.takeWord("else")) {
+            default = try p.expr(Prec.none);
+            try results.append(p.arena, default.?);
+        }
+        try p.needWord("end");
+        const t = try p.common(results.items);
+        for (whens.items) |*w| w.then = try p.coerce(w.then, t);
+        if (default) |d| default = try p.coerce(d, t);
+        return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
+    }
+
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract };
+
+    /// A function call, the token at its opening parenthesis.
+    fn call(p: *Parser, name: []const u8) Error!*const Node {
+        const f = std.meta.stringToEnum(Called, name) orelse return p.fail(error.Unsupported, "a function the module does not have");
+        try p.need(.lparen);
+        switch (f) {
+            .trim => return p.trim(),
+            .extract => return p.extract(),
+            else => {},
+        }
+        if (p.tok.kind == .op and std.mem.eql(u8, p.tok.text, "*")) return p.fail(error.Syntax, "");
+        if (p.word("distinct") or p.word("all")) return p.fail(error.Unsupported, "an aggregate");
+        const args = try p.exprList(.rparen);
+        switch (f) {
+            .coalesce, .greatest, .least => {
+                if (args.len == 0) return p.fail(error.Syntax, "a function without arguments");
+                const t = try p.common(args);
+                if (f != .coalesce) try p.ordered(t);
+                for (args) |*a| a.* = try p.coerce(a.*, t);
+                return p.callNode(t, switch (f) {
+                    .coalesce => .coalesce,
+                    .greatest => .greatest,
+                    else => .least,
+                }, args);
+            },
+            .nullif => {
+                if (args.len != 2) return p.fail(error.Syntax, "NULLIF takes two values");
+                const t = try p.common(args);
+                // two integers are compared as they are, and the first keeps its type
+                const first = args[0].type;
+                const result = if (t.isInt() and !args[0].unknown) first else t;
+                for (args) |*a| a.* = try p.coerce(a.*, t);
+                return p.callNode(result, .nullif, args);
+            },
+            .mod => {
+                try p.count(args, 2, 2);
+                if (args[0].unknown or args[1].unknown) return p.fail(error.Unsupported, "a literal without a type");
+                return p.arith(.mod, args[0], args[1]);
+            },
+            .abs => {
+                try p.count(args, 1, 1);
+                try p.number1(args[0]);
+                return p.callNode(args[0].type, .abs, args);
+            },
+            .round, .trunc, .ceil, .ceiling, .floor => {
+                try p.count(args, 1, if (f == .round or f == .trunc) 2 else 1);
+                try p.number1(args[0]);
+                // of one integer PostgreSQL takes the double precision function
+                if (args.len == 1 and args[0].type != .numeric) return p.fail(error.Unsupported, "rounding an integer gives a double precision");
+                args[0] = try p.coerce(args[0], .numeric);
+                if (args.len == 2) {
+                    if (args[1].type == .int8 or args[1].type == .numeric) return p.fail(error.TypeMismatch, "the places are an integer");
+                    args[1] = try p.coerce(args[1], .int4);
+                }
+                return p.callNode(.numeric, switch (f) {
+                    .round => .round,
+                    .trunc => .trunc,
+                    .floor => .floor,
+                    else => .ceil,
+                }, args);
+            },
+            .length, .char_length, .character_length => {
+                try p.count(args, 1, 1);
+                args[0] = try p.coerce(args[0], .text);
+                return p.callNode(.int4, .length, args);
+            },
+            .btrim, .ltrim, .rtrim => {
+                try p.count(args, 1, 2);
+                for (args) |*a| a.* = try p.coerce(a.*, .text);
+                return p.callNode(.text, switch (f) {
+                    .btrim => .btrim,
+                    .ltrim => .ltrim,
+                    else => .rtrim,
+                }, args);
+            },
+            .left, .right => {
+                try p.count(args, 2, 2);
+                args[0] = try p.coerce(args[0], .text);
+                args[1] = try p.coerce(args[1], .int4);
+                return p.callNode(.text, if (f == .left) .left else .right, args);
+            },
+            .trim, .extract => unreachable,
+        }
+    }
+
+    fn callNode(p: *Parser, t: Type, f: ast.Func, args: []const *const Node) Error!*const Node {
+        return p.node(t, .{ .call = .{ .func = f, .args = args } });
+    }
+
+    fn count(p: *Parser, args: []const *const Node, lo: usize, hi: usize) Error!void {
+        if (args.len < lo or args.len > hi) return p.fail(error.TypeMismatch, "the number of arguments");
+    }
+
+    fn number1(p: *Parser, n: *const Node) Error!void {
+        if (n.unknown) return p.fail(error.Unsupported, "a literal without a type");
+        if (!n.type.isNumber()) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "a number is expected");
+    }
+
+    /// `TRIM([BOTH|LEADING|TRAILING] [characters] FROM text)`, `TRIM(text)`.
+    fn trim(p: *Parser) Error!*const Node {
+        const f: ast.Func = if (try p.takeWord("leading")) .ltrim else if (try p.takeWord("trailing")) .rtrim else blk: {
+            _ = try p.takeWord("both");
+            break :blk .btrim;
+        };
+        const args = try p.arena.alloc(*const Node, 2);
+        var n: usize = 1;
+        if (try p.takeWord("from")) {
+            args[0] = try p.coerce(try p.expr(Prec.none), .text);
+        } else {
+            const first = try p.coerce(try p.expr(Prec.none), .text);
+            if (try p.takeWord("from")) {
+                args[0] = try p.coerce(try p.expr(Prec.none), .text);
+                args[1] = first;
+                n = 2;
+            } else args[0] = first;
+        }
+        if (p.tok.kind == .comma) return p.fail(error.Unsupported, "TRIM with a list");
+        try p.need(.rparen);
+        return p.callNode(.text, f, args[0..n]);
+    }
+
+    fn extract(p: *Parser) Error!*const Node {
+        if (p.tok.kind != .ident and p.tok.kind != .string) return p.fail(error.Syntax, "EXTRACT needs a field");
+        const field = std.meta.stringToEnum(ast.Field, p.tok.text) orelse return p.fail(error.Unsupported, "a field of EXTRACT the module does not have");
+        try p.next();
+        try p.needWord("from");
+        const n = try p.expr(Prec.none);
+        try p.need(.rparen);
+        if (n.unknown) return p.fail(error.Unsupported, "a literal without a type");
+        if (n.type != .date) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "EXTRACT takes a date");
+        const args = try p.arena.alloc(*const Node, 1);
+        args[0] = n;
+        return p.node(.numeric, .{ .call = .{ .func = .extract, .args = args, .field = field } });
+    }
+};

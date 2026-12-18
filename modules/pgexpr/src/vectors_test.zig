@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: MIT
+
+//! Expressions with the answers of a live PostgreSQL server
+//! (`tools/gen_vectors.py` wrote `testdata/vectors.tsv`).
+
+const std = @import("std");
+const testing = std.testing;
+const root = @import("root.zig");
+
+const text_order = @import("parse.zig").text_order;
+const file = @embedFile("testdata/vectors.tsv");
+
+/// The errors of evaluation, and of a literal read while compiling, as
+/// SQLSTATEs; null for a refusal before anything is computed.
+fn sqlstate(e: anyerror) ?[]const []const u8 {
+    return switch (e) {
+        error.DivisionByZero => &.{"22012"},
+        error.OutOfRange => &.{ "22003", "22008" },
+        error.InvalidText, error.InvalidLiteral => &.{ "22P02", "22007" },
+        error.InvalidPattern => &.{"22025"},
+        else => null,
+    };
+}
+
+test "a live server's answers" {
+    const gpa = testing.allocator;
+    var cols: std.ArrayList(root.Column) = .empty;
+    defer cols.deinit(gpa);
+    var rows: [8][16]?[]const u8 = undefined;
+    var row_count: usize = 0;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+
+    var checked: usize = 0;
+    var wrong: usize = 0;
+    var lines = std.mem.splitScalar(u8, file, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        var it = std.mem.splitScalar(u8, line, '\t');
+        const first = it.next().?;
+        if (std.mem.eql(u8, first, "# columns")) {
+            while (it.next()) |c| {
+                const sp = std.mem.findScalar(u8, c, ' ').?;
+                try cols.append(gpa, .{ .name = c[0..sp], .type = .of(c[sp + 1 ..]) });
+            }
+            continue;
+        }
+        if (std.mem.eql(u8, first, "# row")) {
+            for (rows[row_count][0..cols.items.len]) |*v| {
+                const x = it.next().?;
+                v.* = if (std.mem.eql(u8, x, "\\N")) null else x;
+            }
+            row_count += 1;
+            continue;
+        }
+        if (line[0] == '#') continue;
+        _ = arena.reset(.retain_capacity);
+        const row: root.Row = .{ .values = rows[try std.fmt.parseInt(usize, first, 10)][0..cols.items.len] };
+        const type_name = it.next().?;
+        const want = it.next().?;
+        const src = it.rest();
+        checked += 1;
+        const got = answer(arena.allocator(), src, cols.items, row);
+        if (!agree(got, type_name, want)) {
+            wrong += 1;
+            if (wrong <= 25) std.debug.print("{s}\n   row {s}: server {s} {s}, here {s}\n", .{ src, first, type_name, want, got.text(arena.allocator()) });
+        }
+    }
+    try testing.expect(checked > 3000);
+    if (wrong > 0) {
+        std.debug.print("{d} of {d} differ\n", .{ wrong, checked });
+        return error.DiffersFromTheServer;
+    }
+}
+
+const Answer = union(enum) {
+    refused: root.CompileError,
+    /// `t < t`: the server answers by its collation, the module refuses.
+    text_order,
+    failed: root.EvalError,
+    value: struct { type: root.Type, text: ?[]const u8 },
+
+    fn text(a: Answer, arena: std.mem.Allocator) []const u8 {
+        return switch (a) {
+            .refused => |e| arena.print("refused {t}", .{e}) catch "?",
+            .text_order => "refused: an order of texts",
+            .failed => |e| arena.print("failed {t}", .{e}) catch "?",
+            .value => |v| arena.print("{t} {s}", .{ v.type, v.text orelse "null" }) catch "?",
+        };
+    }
+};
+
+fn answer(arena: std.mem.Allocator, src: []const u8, cols: []const root.Column, row: root.Row) Answer {
+    var d: root.Diagnostic = .{};
+    var e = root.compile(testing.allocator, src, cols, &d) catch |err|
+        return if (std.mem.eql(u8, d.reason, text_order)) .text_order else .{ .refused = err };
+    defer e.deinit(testing.allocator);
+    const t = e.text(arena, row) catch |err| return .{ .failed = err };
+    // the text of a constant is the tree's
+    return .{ .value = .{ .type = e.type, .text = if (t) |s| arena.dupe(u8, s) catch return .{ .failed = error.OutOfMemory } else null } };
+}
+
+fn agree(got: Answer, type_name: []const u8, want: []const u8) bool {
+    if (got == .text_order) return true;
+    switch (want[0]) {
+        '!' => {
+            const state = want[1..];
+            // a class 42 error is a refusal before anything is computed
+            if (std.mem.startsWith(u8, state, "42")) return got == .refused;
+            const e: anyerror = switch (got) {
+                .refused => |e| e,
+                .failed => |e| e,
+                .value, .text_order => return false,
+            };
+            for (sqlstate(e) orelse return false) |s| if (std.mem.eql(u8, s, state)) return true;
+            return false;
+        },
+        else => {
+            if (got != .value or got.value.type != root.Type.of(type_name)) return false;
+            const t = got.value.text orelse return want[0] != '=';
+            return want[0] == '=' and std.mem.eql(u8, want[1..], t);
+        },
+    }
+}

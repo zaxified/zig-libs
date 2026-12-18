@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: MIT
+
+//! Deterministic fuzz harness (`PGEXPR_FUZZ=<runs>[,<seed>]`, testkit's
+//! driver; harness name `pgexpr-expression`).
+//!
+//! The expression is raw bytes, a row of tokens, or built by the grammar so
+//! that most of it compiles; the record's values are in the form a server
+//! sends or raw bytes. Properties, from the SPEC:
+//!   - a refusal says where, inside the text;
+//!   - an expression reads exactly the columns it names: ascending, each
+//!     once, and the others' values change nothing;
+//!   - its value is null or of its static type, the same each time;
+//!   - the text of a value reads back as that value;
+//!   - parentheses change nothing; `IS NULL`, `isTrue` and `holds` agree
+//!     with the value.
+
+const std = @import("std");
+const testing = std.testing;
+const testkit = @import("testkit");
+const pgexpr = @import("root.zig");
+const eval = @import("eval.zig");
+const fuzz_driver = testkit.fuzz.driver;
+
+const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns };
+
+var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
+
+fn mark(comptime l: Label) void {
+    counts[@backingInt(l)] += 1;
+    fuzz_driver.hit(@tagName(l));
+}
+
+const cols = [_]pgexpr.Column{
+    .{ .name = "b", .type = .bool },
+    .{ .name = "s", .type = .int2 },
+    .{ .name = "i", .type = .int4 },
+    .{ .name = "l", .type = .int8 },
+    .{ .name = "n", .type = .numeric },
+    .{ .name = "t", .type = .text },
+    .{ .name = "d", .type = .date },
+    .{ .name = "o", .type = .other },
+};
+
+const samples = [cols.len][]const []const u8{
+    &.{ "t", "f" },
+    &.{ "0", "7", "-32768", "32767" },
+    &.{ "0", "12", "-2147483648", "2147483647" },
+    &.{ "1", "-9223372036854775808", "9223372036854775807" },
+    &.{ "0.00", "19.90", "-0.005", "1234567890123456789012.5", "0.00000000000000000001" },
+    &.{ "", "abc", " a%b_\\ ", "k\u{16F}\u{148}", "12", "\xff\xc3" },
+    &.{ "2026-01-31", "0001-01-01", "0044-03-15 BC", "5874897-12-31", "4714-11-24 BC" },
+    &.{ "2026-01-01 10:00:00+00", "{1,2}" },
+};
+
+const tokens = [_][]const u8{
+    "b",   "s",   "i",     "l",        "n",     "t",    "d",       "o",    "x",            "1",    "0",    "2.50", "1e3", "'abc'", "'2026-01-31'", "E'\\\\'", "\"b\"", "(",     ")",        "[",    "]",  ",",       "+",    "-",    "*",    "/",    "%",
+    "||",  "=",   "<>",    "<",        ">=",    "~~",   "::",      "int",  "numeric(5,2)", "text", "date", "and",  "or",  "not",   "is",           "null",    "true",  "false", "distinct", "from", "in", "between", "like", "case", "when", "then", "else",
+    "end", "any", "array", "coalesce", "round", "left", "extract", "year", "current_date", "cast", "as",   "trim", "--",  "/*",    "*/",           ";",       "$1",
+};
+
+const Kind = enum { bool, int, num, text, date };
+
+/// An expression the grammar allows; most of them compile.
+fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.Error!void {
+    if (depth == 0) return leaf(src, w, kind);
+    const d = depth - 1;
+    const any: Kind = @fromBackingInt(@intCast(src.index(5)));
+    switch (src.index(8)) {
+        0 => return leaf(src, w, kind),
+        1 => {
+            try w.writeAll("case when ");
+            try build(src, w, .bool, d);
+            try w.writeAll(" then ");
+            try build(src, w, kind, d);
+            if (src.value(bool)) {
+                try w.writeAll(" else ");
+                try build(src, w, kind, d);
+            }
+            return w.writeAll(" end");
+        },
+        2 => {
+            const f = [_][]const u8{ "coalesce(", "nullif(" };
+            return call(src, w, f[src.index(f.len)], kind, kind, d);
+        },
+        else => {},
+    }
+    switch (kind) {
+        .bool => switch (src.index(7)) {
+            0 => try infix(src, w, &.{ " = ", " <> ", " is distinct from ", " is not distinct from " }, any, any, d),
+            1 => try infix(src, w, &.{ " < ", " <= ", " > ", " >= " }, .num, .int, d),
+            2 => try infix(src, w, &.{ " and ", " or " }, .bool, .bool, d),
+            3 => {
+                try w.writeAll("not ");
+                try operand(src, w, .bool, d);
+            },
+            4 => {
+                try operand(src, w, any, d);
+                try w.writeAll(if (src.value(bool)) " is null" else " is not null");
+            },
+            5 => try infix(src, w, &.{ " like ", " not like ", " ~~ " }, .text, .text, d),
+            else => {
+                try operand(src, w, any, d);
+                try w.writeAll(if (src.value(bool)) " in (" else " not in (");
+                for (0..1 + src.index(3)) |i| {
+                    if (i > 0) try w.writeAll(", ");
+                    try build(src, w, any, d);
+                }
+                try w.writeAll(")");
+            },
+        },
+        .int => switch (src.index(4)) {
+            0 => try infix(src, w, &.{ " + ", " - ", " * ", " / ", " % " }, .int, .int, d),
+            1 => try infix(src, w, &.{" - "}, .date, .date, d),
+            2 => {
+                try w.writeAll("- ");
+                try operand(src, w, .int, d);
+            },
+            else => {
+                try operand(src, w, any, d);
+                try w.writeAll("::int");
+            },
+        },
+        .num => switch (src.index(4)) {
+            0, 1 => try infix(src, w, &.{ " + ", " - ", " * ", " / ", " % " }, .num, if (src.value(bool)) .num else .int, d),
+            2 => {
+                const f = [_][]const u8{ "round(", "trunc(" };
+                try call(src, w, f[src.index(f.len)], .num, .int, d);
+            },
+            else => {
+                try operand(src, w, any, d);
+                try w.writeAll("::numeric(8,3)");
+            },
+        },
+        .text => switch (src.index(4)) {
+            0 => try infix(src, w, &.{" || "}, .text, any, d),
+            1 => {
+                const f = [_][]const u8{ "left(", "right(" };
+                try call(src, w, f[src.index(f.len)], .text, .int, d);
+            },
+            2 => {
+                const f = [_][]const u8{ "btrim(", "ltrim(", "rtrim(" };
+                try call(src, w, f[src.index(f.len)], .text, .text, d);
+            },
+            else => {
+                try operand(src, w, any, d);
+                try w.writeAll(if (src.value(bool)) "::text" else "::varchar(3)");
+            },
+        },
+        .date => switch (src.index(2)) {
+            0 => try infix(src, w, &.{ " + ", " - " }, .date, .int, d),
+            else => {
+                try operand(src, w, .text, d);
+                try w.writeAll("::date");
+            },
+        },
+    }
+}
+
+fn leaf(src: anytype, w: *std.Io.Writer, kind: Kind) std.Io.Writer.Error!void {
+    const of: []const []const u8 = switch (kind) {
+        .bool => &.{ "b", "true", "false", "null::bool", "o is null" },
+        .int => &.{ "s", "i", "l", "0", "1", "-1", "2147483647", "9223372036854775807" },
+        .num => &.{ "n", "0.5", "1e30", "0.000001", "99999999999999999999" },
+        .text => &.{ "t", "''::text", "'a%'::text", "'2026-02-28'::text", "'17'::text" },
+        .date => &.{ "d", "current_date", "date '2024-02-29'" },
+    };
+    try w.writeAll(of[src.index(of.len)]);
+}
+
+fn operand(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.Error!void {
+    try w.writeAll("(");
+    try build(src, w, kind, depth);
+    try w.writeAll(")");
+}
+
+fn infix(src: anytype, w: *std.Io.Writer, ops: []const []const u8, a: Kind, b: Kind, depth: u8) std.Io.Writer.Error!void {
+    try operand(src, w, a, depth);
+    try w.writeAll(ops[src.index(ops.len)]);
+    try operand(src, w, b, depth);
+}
+
+fn call(src: anytype, w: *std.Io.Writer, name: []const u8, a: Kind, b: Kind, depth: u8) std.Io.Writer.Error!void {
+    try w.writeAll(name);
+    try build(src, w, a, depth);
+    try w.writeAll(", ");
+    try build(src, w, b, depth);
+    try w.writeAll(")");
+}
+
+/// `text` of the same expression again, or the error it ends with.
+fn again(gpa: std.mem.Allocator, arena: std.mem.Allocator, text: []const u8, row: pgexpr.Row) !?[]const u8 {
+    var e = try pgexpr.compile(gpa, text, &cols, null);
+    defer e.deinit(gpa);
+    const t = try e.text(arena, row) orelse return null;
+    return try arena.dupe(u8, t);
+}
+
+fn same(a: ?[]const u8, b: ?[]const u8) bool {
+    return if (a) |x| b != null and std.mem.eql(u8, x, b.?) else b == null;
+}
+
+pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var buf: [16 << 10]u8 = undefined;
+    // First draw: raw bytes, so a corpus entry is the expression.
+    var raw: [200]u8 = undefined;
+    const n = src.slice(&raw);
+    var text: []const u8 = raw[0..n];
+    switch (src.index(6)) {
+        0 => mark(.raw),
+        1 => {
+            var w: std.Io.Writer = .fixed(&buf);
+            for (raw[0..@min(n, 40)]) |c| try w.print("{s} ", .{tokens[c % tokens.len]});
+            text = w.buffered();
+            mark(.tokens);
+        },
+        else => {
+            var w: std.Io.Writer = .fixed(&buf);
+            // what does not fit ends in the middle: one more text to refuse
+            build(src, &w, @fromBackingInt(@intCast(src.index(5))), @intCast(src.index(5))) catch {};
+            text = w.buffered();
+            mark(.built);
+        },
+    }
+
+    var row_buf: [cols.len][12]u8 = undefined;
+    var values: [cols.len]?[]const u8 = undefined;
+    const raw_row = src.index(8) == 0;
+    if (raw_row) mark(.raw_row);
+    for (&values, samples, &row_buf) |*v, of, *b| {
+        v.* = if (src.index(4) == 0) null else if (raw_row) b[0..src.slice(b)] else of[src.index(of.len)];
+    }
+    const row: pgexpr.Row = .{ .values = &values, .today = src.valueRangeAtMost(i64, -800_000, 3_000_000) };
+
+    var diag: pgexpr.Diagnostic = .{};
+    var e = pgexpr.compile(gpa, text, &cols, &diag) catch |err| {
+        mark(.refused);
+        if (err == error.OutOfMemory) return err;
+        if (diag.offset > text.len) return error.RefusedOutsideTheText;
+        return;
+    };
+    defer e.deinit(gpa);
+    mark(.accepted);
+    if (e.columns.len > 0) mark(.reads_columns);
+    for (e.columns, 0..) |c, i| if (c >= cols.len or (i > 0 and c <= e.columns[i - 1])) return error.BadColumnList;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const got = e.value(arena, row);
+
+    // the values of other columns change nothing
+    var others = values;
+    for (&others, 0..) |*v, i| if (std.mem.findScalar(u32, e.columns, @intCast(i)) == null) {
+        v.* = "?";
+    };
+    const row2: pgexpr.Row = .{ .values = &others, .today = row.today };
+    const wrapped = try arena.print("( {s}\n)", .{text});
+
+    const v = got catch |err| {
+        mark(.failed);
+        switch (err) {
+            error.OutOfMemory => return err,
+            error.DivisionByZero => mark(.division_by_zero),
+            error.OutOfRange => mark(.out_of_range),
+            error.InvalidText => mark(.invalid_text),
+            error.InvalidPattern, error.Unsupported => {},
+        }
+        if (again(gpa, arena, wrapped, row2)) |_| return error.FailedOnlyOnce else |err2| {
+            if (err2 != err) return error.OtherErrorInParentheses;
+        }
+        return;
+    };
+    switch (v) {
+        .null => mark(.null_value),
+        .bool => mark(.boolean),
+        .int, .numeric => mark(.number),
+        .text => mark(.text),
+        .date => mark(.date),
+    }
+    const fits = switch (v) {
+        .null => true,
+        .bool => e.type == .bool,
+        .int => |x| switch (e.type) {
+            .int2 => std.math.cast(i16, x) != null,
+            .int4 => std.math.cast(i32, x) != null,
+            .int8 => true,
+            else => false,
+        },
+        .numeric => |x| e.type == .numeric and x.exponent <= 0,
+        .text => e.type == .text or e.type == .other,
+        .date => e.type == .date,
+    };
+    if (!fits) return error.ValueIsNotOfItsType;
+
+    const shown = try eval.print(arena, v);
+    if (!same(shown, try again(gpa, arena, wrapped, row2))) return error.DiffersInParentheses;
+    if (shown) |s| if (v != .null and e.type != .other) {
+        mark(.value);
+        const back = try eval.print(arena, try eval.input(arena, s, e.type));
+        if (!same(shown, back)) return error.ValueDoesNotReadBack;
+    };
+    const is_null = try arena.print("({s}\n) is null", .{text});
+    if (again(gpa, arena, is_null, row)) |t| {
+        if ((v == .null) != std.mem.eql(u8, t.?, "t")) return error.IsNullDisagrees;
+    } else |err| if (err != error.TooDeep) return err;
+    const no = v == .bool and !v.bool;
+    if (try e.holds(arena, row) == no) return error.HoldsDisagrees;
+    if (try e.isTrue(arena, row) != (v == .bool and v.bool)) return error.IsTrueDisagrees;
+}
+
+fn fuzzExpressionSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzExpression(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: any text, any record" {
+    try testing.fuzz({}, fuzzExpressionSmith, .{});
+}
+
+test "fuzz driver: PGEXPR_FUZZ" {
+    try fuzz_driver.runAll(.{.{ fuzzExpression, .{ .prefix = "PGEXPR_FUZZ", .name = "pgexpr-expression" } }});
+}
+
+test "fuzz harness: 2000 seeds reach every label" {
+    counts = @splat(0);
+    for (0..2000) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var rng: fuzz_driver.Rng = .{ .r = prng.random() };
+        fuzzExpression(fuzz_driver.Rng, &rng, testing.allocator) catch |e| {
+            std.debug.print("seed {d}: {t}\n", .{ seed, e });
+            return e;
+        };
+    }
+    for (counts, 0..) |c, i| if (c == 0) {
+        std.debug.print("reach: label {t} never hit in 2000 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        return error.HarnessDoesNotReach;
+    };
+}

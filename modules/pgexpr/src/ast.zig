@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: MIT
+
+//! The typed tree `parse.zig` builds and `eval.zig` walks.
+
+const std = @import("std");
+const BigDecimal = @import("decimal").BigDecimal;
+
+/// A PostgreSQL type this module computes with. `int2`…`int8` keep their own
+/// ranges: `int4 * int4` overflows where the server's does.
+pub const Type = enum {
+    bool,
+    int2,
+    int4,
+    int8,
+    numeric,
+    /// `text` and `character varying`.
+    text,
+    date,
+    /// Any other type (timestamps, uuid, json, arrays, `char(n)`, floats …):
+    /// such a column can only be asked whether it is null.
+    other,
+
+    /// The type of a `pg_type.typname` or of a name as SQL writes it
+    /// (`int4`, `integer`, `character varying(20)`); `other` for the rest.
+    pub fn of(name: []const u8) Type {
+        const end = std.mem.findScalar(u8, name, '(') orelse name.len;
+        // an array is none of its element's type
+        if (std.mem.findScalar(u8, name, '[') != null or (name.len > 0 and name[0] == '_')) return .other;
+        return names.get(std.mem.trim(u8, name[0..end], " ")) orelse .other;
+    }
+
+    pub fn isInt(t: Type) bool {
+        return t == .int2 or t == .int4 or t == .int8;
+    }
+
+    pub fn isNumber(t: Type) bool {
+        return t.isInt() or t == .numeric;
+    }
+};
+
+pub const names: std.StaticStringMap(Type) = .initComptime(.{
+    .{ "bool", .bool },
+    .{ "boolean", .bool },
+    .{ "int2", .int2 },
+    .{ "smallint", .int2 },
+    .{ "int4", .int4 },
+    .{ "int", .int4 },
+    .{ "integer", .int4 },
+    .{ "int8", .int8 },
+    .{ "bigint", .int8 },
+    .{ "numeric", .numeric },
+    .{ "decimal", .numeric },
+    .{ "text", .text },
+    .{ "varchar", .text },
+    .{ "character varying", .text },
+    .{ "date", .date },
+});
+
+pub const Column = struct {
+    name: []const u8,
+    type: Type,
+};
+
+/// A value as the evaluator carries it; which one a node gives follows from
+/// its static type (the three integer types share `int`).
+pub const Value = union(enum) {
+    null,
+    bool: bool,
+    int: i64,
+    /// `exponent` is never positive: its negative is PostgreSQL's display
+    /// scale (`1.50` is 150 × 10^-2).
+    numeric: BigDecimal,
+    text: []const u8,
+    /// Days since 1970-01-01.
+    date: i64,
+};
+
+/// `numeric(p, s)` and `varchar(n)` of a cast.
+pub const Mod = union(enum) {
+    none,
+    numeric: struct { precision: u16, scale: u16 },
+    length: u32,
+};
+
+pub const Cmp = enum {
+    eq,
+    ne,
+    lt,
+    le,
+    gt,
+    ge,
+
+    pub fn holds(c: Cmp, o: std.math.Order) bool {
+        return switch (c) {
+            .eq => o == .eq,
+            .ne => o != .eq,
+            .lt => o == .lt,
+            .le => o != .gt,
+            .gt => o == .gt,
+            .ge => o != .lt,
+        };
+    }
+};
+
+pub const Arith = enum { add, sub, mul, div, mod };
+
+pub const Func = enum {
+    coalesce,
+    nullif,
+    greatest,
+    least,
+    abs,
+    round,
+    trunc,
+    ceil,
+    floor,
+    length,
+    btrim,
+    ltrim,
+    rtrim,
+    left,
+    right,
+    extract,
+};
+
+pub const Field = enum { year, quarter, month, day, dow, isodow, doy };
+
+pub const When = struct { cond: *const Node, then: *const Node };
+
+pub const Node = struct {
+    type: Type,
+    op: Op,
+    /// A string literal or NULL whose type the context decides (PostgreSQL's
+    /// `unknown`); `type` is text then.
+    unknown: bool = false,
+    depth: u16 = 1,
+
+    pub const Op = union(enum) {
+        constant: Value,
+        column: u32,
+        today,
+        cast: struct { arg: *const Node, mod: Mod },
+        neg: *const Node,
+        not: *const Node,
+        @"and": [2]*const Node,
+        @"or": [2]*const Node,
+        cmp: struct { op: Cmp, a: *const Node, b: *const Node },
+        arith: struct { op: Arith, a: *const Node, b: *const Node },
+        concat: [2]*const Node,
+        /// `IS [NOT] NULL / TRUE / FALSE` (`IS UNKNOWN` is null of a boolean).
+        is: struct { arg: *const Node, what: enum { null, true, false }, negate: bool },
+        /// `IS [NOT] DISTINCT FROM`.
+        distinct: struct { a: *const Node, b: *const Node, negate: bool },
+        /// `x op ANY (list)`, or `ALL`.
+        any: struct { arg: *const Node, op: Cmp, list: []const *const Node, all: bool },
+        like: struct { arg: *const Node, pattern: *const Node, negate: bool },
+        case: struct { whens: []const When, default: ?*const Node },
+        call: struct { func: Func, args: []const *const Node, field: Field = .year },
+    };
+};
