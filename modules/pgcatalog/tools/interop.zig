@@ -131,6 +131,15 @@ const setup_sql = [_][]const u8{
     "CREATE TYPE sales.tier AS ENUM ('gold', 'silver')", // read by `clerk`, who has USAGE on `sales` but no CREATE
     "GRANT USAGE ON SCHEMA sales TO clerk",
     "GRANT SELECT ON sales.invoice TO clerk",
+    "COMMENT ON CONSTRAINT amount_sane ON sales.invoice IS 'Below a million'",
+    "COMMENT ON CONSTRAINT invoice_pkey ON sales.invoice IS 'Číslo v roce'",
+    // `teller`: privileges on single columns, on a table without SELECT, on a view
+    "CREATE ROLE teller",
+    "GRANT USAGE ON SCHEMA sales TO teller",
+    "GRANT SELECT (id, amount), UPDATE (amount) ON sales.invoice TO teller",
+    "GRANT INSERT, DELETE ON sales.item TO teller",
+    "GRANT SELECT ON sales.open_invoice TO teller",
+    "GRANT SELECT (id, xmin) ON customer TO teller",
     "CREATE DATABASE icu TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C.UTF-8' LOCALE_PROVIDER icu ICU_LOCALE 'cs-CZ'",
     "CREATE DATABASE latin TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'",
     "CREATE DATABASE lc TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8'",
@@ -195,6 +204,7 @@ pub fn main(init: std.process.Init) !u8 {
     try namesStep(c, arena);
     std.debug.print("interop-pgcatalog: step list\n", .{});
     try listStep(c, arena);
+    try privilegeStep(c, arena);
     std.debug.print("interop-pgcatalog: step text rules\n", .{});
     try textStep(gpa, io, server.port, c, arena);
 
@@ -470,6 +480,53 @@ fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
         if (pgcatalog.describe(c, arena, n)) |_| check(false, "empty part resolved", .{}) else |e| check(e == error.NoSuchTable, "empty part: {t}", .{e});
     }
     check(clerk.len == 1 and eqStr(clerk[0].name, "invoice"), "clerk sees {d} tables", .{clerk.len});
+}
+
+/// What a role may do, and the constraints' comments.
+fn privilegeStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+    const all_cols: pgcatalog.ColumnPrivileges = .{ .select = true, .insert = true, .update = true };
+    // the owner
+    const own = try pgcatalog.describe(c, arena, .parse("sales.invoice"));
+    expectTable("owner", own.privileges, .{ .select = true, .insert = true, .update = true, .delete = true, .select_xmin = true });
+    for (own.columns) |col| expectColumn("owner", col, all_cols);
+    expectStr("amount_sane comment", (own.constraint("amount_sane") orelse return error.NoKey).comment, "Below a million");
+    expectStr("invoice_pkey comment", (own.constraint("invoice_pkey") orelse return error.NoKey).comment, "Číslo v roce");
+    expectStr("invoice_id_key comment", (own.constraint("invoice_id_key") orelse return error.NoKey).comment, null);
+
+    // SELECT on the whole table, nothing else
+    try exec(c, "SET ROLE clerk");
+    const read = try pgcatalog.describe(c, arena, .parse("sales.invoice"));
+    const none = try pgcatalog.describe(c, arena, .parse("sales.item"));
+    try exec(c, "SET ROLE teller");
+    const cols = try pgcatalog.describe(c, arena, .parse("sales.invoice"));
+    const blind = try pgcatalog.describe(c, arena, .parse("sales.item"));
+    const view = try pgcatalog.describe(c, arena, .parse("sales.open_invoice"));
+    const named = try pgcatalog.describe(c, arena, .parse("customer"));
+    try exec(c, "RESET ROLE");
+    expectTable("clerk invoice", read.privileges, .{ .select = true, .select_xmin = true });
+    for (read.columns) |col| expectColumn("clerk invoice", col, .{ .select = true });
+    expectTable("clerk item", none.privileges, .{});
+    for (none.columns) |col| expectColumn("clerk item", col, .{});
+    // grants on single columns: the table has the privilege, `xmin` has not
+    expectTable("teller invoice", cols.privileges, .{ .select = true, .update = true });
+    for (cols.columns) |col| expectColumn("teller invoice", col, .{
+        .select = eqStr(col.name, "id") or eqStr(col.name, "amount"),
+        .update = eqStr(col.name, "amount"),
+    });
+    expectTable("teller item", blind.privileges, .{ .insert = true, .delete = true });
+    for (blind.columns) |col| expectColumn("teller item", col, .{ .insert = true });
+    // a view has no system columns
+    expectTable("teller view", view.privileges, .{ .select = true });
+    // `xmin` granted by name
+    expectTable("teller customer", named.privileges, .{ .select = true, .select_xmin = true });
+}
+
+fn expectTable(comptime what: []const u8, got: pgcatalog.TablePrivileges, want: pgcatalog.TablePrivileges) void {
+    check(std.meta.eql(got, want), what ++ ": table privileges {any}, want {any}", .{ got, want });
+}
+
+fn expectColumn(comptime what: []const u8, col: pgcatalog.Column, want: pgcatalog.ColumnPrivileges) void {
+    check(std.meta.eql(col.privileges, want), what ++ ".{s}: {any}, want {any}", .{ col.name, col.privileges, want });
 }
 
 fn textStep(gpa: std.mem.Allocator, io: std.Io, port: u16, c: *pg.conn.Conn, arena: std.mem.Allocator) !void {

@@ -151,11 +151,38 @@ pub const Column = struct {
     enum_labels: []const []const u8 = &.{},
     /// A domain column: the type the domain is over, as SQL writes it.
     domain_base: ?[]const u8,
+    /// What the session's role may do with this column, through a grant on
+    /// the table or on the column (`has_column_privilege`).
+    privileges: ColumnPrivileges = .{},
 
     /// The server fills the value in when the insert gives none.
     pub fn hasServerValue(c: *const Column) bool {
         return c.default_expr != null or c.identity != .none or c.generated_expr != null;
     }
+};
+
+/// The session role's privileges on a column; a grant on the whole table
+/// counts. Row-level security is not in them: a policy hides or refuses
+/// rows, whatever these say.
+pub const ColumnPrivileges = struct {
+    select: bool = false,
+    insert: bool = false,
+    update: bool = false,
+};
+
+/// The session role's privileges on a table.
+pub const TablePrivileges = struct {
+    /// SELECT, INSERT, UPDATE on at least one column
+    /// (`has_any_column_privilege`): `Column.privileges` says which.
+    select: bool = false,
+    insert: bool = false,
+    update: bool = false,
+    delete: bool = false,
+    /// The system columns (`xmin`, `ctid`) are readable: SELECT on the whole
+    /// table, or on `xmin` by name. A role with SELECT on single columns is
+    /// refused them, which a client that reads `xmin` as a row's version
+    /// has to know.
+    select_xmin: bool = false,
 };
 
 pub const ConstraintKind = enum { primary_key, unique, foreign_key, check };
@@ -204,6 +231,8 @@ pub const Constraint = struct {
     initially_deferred: bool,
     /// `NOT VALID` constraints are not checked against existing rows.
     validated: bool,
+    /// `COMMENT ON CONSTRAINT`.
+    comment: ?[]const u8 = null,
 };
 
 pub const Table = struct {
@@ -216,6 +245,7 @@ pub const Table = struct {
     /// Primary key first, then unique, foreign-key and check constraints,
     /// each kind by name.
     constraints: []const Constraint,
+    privileges: TablePrivileges = .{},
 
     pub fn column(t: *const Table, name: []const u8) ?*const Column {
         for (t.columns) |*c| if (std.mem.eql(u8, c.name, name)) return c;
@@ -264,8 +294,14 @@ pub const Error = pg.conn.CallError || pg.conn.RowsError || Allocator.Error || e
 /// oid, schema, name, kind and comment. A schema the role has no USAGE on
 /// (or that does not exist) resolves to nothing: `to_regclass` itself raises
 /// 42501 for a qualified name in such a schema.
+///
+/// The privileges come with it; `xmin` is asked for by its number (-2),
+/// which gives NULL for a view, where its name would be an error.
 const rel_sql =
-    \\SELECT c.oid::text, n.nspname, c.relname, c.relkind, obj_description(c.oid, 'pg_class')
+    \\SELECT c.oid::text, n.nspname, c.relname, c.relkind, obj_description(c.oid, 'pg_class'),
+    \\       has_any_column_privilege(c.oid, 'SELECT'), has_any_column_privilege(c.oid, 'INSERT'),
+    \\       has_any_column_privilege(c.oid, 'UPDATE'), has_table_privilege(c.oid, 'DELETE'),
+    \\       has_column_privilege(c.oid, (-2)::int2, 'SELECT')
     \\FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
     \\WHERE c.oid = to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2)
     \\  WHEN has_schema_privilege((SELECT oid FROM pg_namespace WHERE nspname = $1), 'USAGE')
@@ -282,7 +318,10 @@ const columns_sql =
     \\       CASE WHEN a.attcollation <> 0 AND a.attcollation <> t.typcollation
     \\            THEN quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END,
     \\       CASE WHEN t.typtype = 'd' THEN format_type(t.typbasetype, t.typtypmod) END,
-    \\       bt.typname
+    \\       bt.typname,
+    \\       has_column_privilege(a.attrelid, a.attnum, 'SELECT'),
+    \\       has_column_privilege(a.attrelid, a.attnum, 'INSERT'),
+    \\       has_column_privilege(a.attrelid, a.attnum, 'UPDATE')
     \\FROM pg_attribute a
     \\JOIN pg_type t ON t.oid = a.atttypid
     \\LEFT JOIN pg_type bt ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype END
@@ -309,7 +348,7 @@ const enums_sql =
 const constraints_sql =
     \\SELECT c.conname, c.contype, a.attname, fn.nspname, fc.relname, fa.attname,
     \\       c.confupdtype, c.confdeltype, c.condeferrable, c.condeferred, c.convalidated,
-    \\       pg_get_constraintdef(c.oid)
+    \\       pg_get_constraintdef(c.oid), obj_description(c.oid, 'pg_constraint')
     \\FROM pg_constraint c
     \\LEFT JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum, ord) ON true
     \\LEFT JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
@@ -352,6 +391,13 @@ pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
                 .comment = try dupeOpt(arena, r.get(4)),
                 .columns = &.{},
                 .constraints = &.{},
+                .privileges = .{
+                    .select = yes(r.get(5)),
+                    .insert = yes(r.get(6)),
+                    .update = yes(r.get(7)),
+                    .delete = yes(r.get(8)),
+                    .select_xmin = yes(r.get(9)),
+                },
             };
         }
     }
@@ -389,6 +435,7 @@ pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
                 .comment = try dupeOpt(arena, r.get(11)),
                 .collation = try dupeOpt(arena, r.get(12)),
                 .domain_base = try dupeOpt(arena, r.get(13)),
+                .privileges = .{ .select = yes(r.get(15)), .insert = yes(r.get(16)), .update = yes(r.get(17)) },
             });
         }
     }
@@ -431,6 +478,7 @@ const ConstraintRow = struct {
     deferred: bool,
     validated: bool,
     definition: []const u8,
+    comment: ?[]const u8 = null,
 };
 
 fn readConstraints(conn: *Conn, arena: Allocator, oid: []const u8) ![]const Constraint {
@@ -451,6 +499,7 @@ fn readConstraints(conn: *Conn, arena: Allocator, oid: []const u8) ![]const Cons
             .deferred = yes(r.get(9)),
             .validated = yes(r.get(10)),
             .definition = r.get(11) orelse "",
+            .comment = r.get(12),
         });
     }
     return b.finish();
@@ -492,6 +541,7 @@ const ConstraintBuilder = struct {
                 .deferrable = r.deferrable,
                 .initially_deferred = r.deferred,
                 .validated = r.validated,
+                .comment = try dupeOpt(b.arena, r.comment),
             });
             b.open = true;
         }
@@ -784,6 +834,7 @@ fn row(name: []const u8, contype: u8, col: ?[]const u8, ref_col: ?[]const u8) Co
         .deferred = false,
         .validated = true,
         .definition = "def",
+        .comment = if (contype == 'c') "why" else null,
     };
 }
 
@@ -817,6 +868,8 @@ test "constraint rows group by constraint, columns in key order" {
     try testing.expectEqualStrings("z", cs[3].references.?.columns[0]);
     try testing.expectEqual(@as(usize, 0), cs[4].columns.len);
     try testing.expectEqualStrings("c", cs[5].columns[0]);
+    try testing.expectEqualStrings("why", cs[5].comment.?);
+    try testing.expect(cs[2].comment == null);
 }
 
 test "table lookups: primary key, a single-column link, an ambiguous one" {

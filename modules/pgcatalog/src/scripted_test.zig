@@ -126,29 +126,31 @@ fn eq(comptime T: type, want: T, got: T) !void {
 const numeric_12_2 = "786438";
 
 const describe_script = trust_ok ++
-    // the relation: a second row would be ignored
-    result(5, &.{
-        &.{ "16385", "sales", "customer", "r", "The customers" },
-        &.{ "999", "other", "ignored", "v", null },
+    // the relation, its privileges (select, insert, update, delete, xmin): a
+    // second row would be ignored
+    result(10, &.{
+        &.{ "16385", "sales", "customer", "r", "The customers", "t", "f", "t", "f", "t" },
+        &.{ "999", "other", "ignored", "v", null, "f", "t", "f", "t", null },
     }) ++
     // attnum, attname, typname, format_type, typmod, typtype, is array, not null, default,
-    // identity, generated, comment, collation, domain base, base typname
-    result(15, &.{
-        &.{ "1", "id", "int4", "integer", "-1", "b", "f", "t", "nextval('customer_id_seq'::regclass)", "", null, null, null, null, null },
-        &.{ "2", "name", "varchar", "character varying(40)", "44", "b", "f", "t", null, "", null, "Full name", "pg_catalog.\"cs-CZ-x-icu\"", null, null },
-        &.{ "3", "price", "numeric", "numeric(12,2)", numeric_12_2, "b", "f", "f", "0", "", null, null, null, null, null },
-        &.{ "5", "state", "mood", "mood", "-1", "e", "f", "f", null, "", null, null, null, null, null },
-        &.{ "6", "amount", "money_d", "money_d", numeric_12_2, "d", "f", "f", null, "", null, null, null, "numeric(12,2)", "numeric" },
-        &.{ "7", "seq", "int8", "bigint", "-1", "b", "f", "t", null, "a", null, null, null, null, null },
-        &.{ "8", "seq2", "int8", "bigint", "-1", "b", "f", "t", null, "d", null, null, null, null, null },
-        &.{ "9", "double", "int4", "integer", "-1", "b", "f", "f", null, "", "(id * 2)", null, null, null, null },
-        &.{ "10", "tags", "_text", "text[]", "-1", "b", "t", "f", null, "", null, null, null, null, null },
-        &.{ "11", "pt", "point_t", "point_t", "-1", "c", "f", "f", null, "", null, null, null, null, null },
-        &.{ "12", "any", "anyelement", "anyelement", "-1", "p", "f", "f", null, "", null, null, null, null, null },
-        &.{ "13", "rng", "int4range", "int4range", "-1", "r", "f", "f", null, "", null, null, null, null, null },
-        &.{ "14", "mrng", "int4multirange", "int4multirange", "-1", "m", "f", "f", null, "", null, null, null, null, null },
-        &.{ "15", "weird", "w", "w", "-1", "x", "f", "f", null, "", null, null, null, null, null },
-        &.{ "16", "level", "lvl", "lvl", "-1", "e", "f", "f", null, "", null, null, null, null, null },
+    // identity, generated, comment, collation, domain base, base typname,
+    // privileges (select, insert, update)
+    result(18, &.{
+        &.{ "1", "id", "int4", "integer", "-1", "b", "f", "t", "nextval('customer_id_seq'::regclass)", "", null, null, null, null, null, "t", "f", "f" },
+        &.{ "2", "name", "varchar", "character varying(40)", "44", "b", "f", "t", null, "", null, "Full name", "pg_catalog.\"cs-CZ-x-icu\"", null, null, "t", "t", "t" },
+        &.{ "3", "price", "numeric", "numeric(12,2)", numeric_12_2, "b", "f", "f", "0", "", null, null, null, null, null, "f", "t", "f" },
+        &.{ "5", "state", "mood", "mood", "-1", "e", "f", "f", null, "", null, null, null, null, null, "f", "f", "t" },
+        &.{ "6", "amount", "money_d", "money_d", numeric_12_2, "d", "f", "f", null, "", null, null, null, "numeric(12,2)", "numeric", "t", "t", "t" },
+        &.{ "7", "seq", "int8", "bigint", "-1", "b", "f", "t", null, "a", null, null, null, null, null, "t", "t", "t" },
+        &.{ "8", "seq2", "int8", "bigint", "-1", "b", "f", "t", null, "d", null, null, null, null, null, "t", "t", "t" },
+        &.{ "9", "double", "int4", "integer", "-1", "b", "f", "f", null, "", "(id * 2)", null, null, null, null, "t", "t", "t" },
+        &.{ "10", "tags", "_text", "text[]", "-1", "b", "t", "f", null, "", null, null, null, null, null, "t", "t", "t" },
+        &.{ "11", "pt", "point_t", "point_t", "-1", "c", "f", "f", null, "", null, null, null, null, null, "t", "t", "t" },
+        &.{ "12", "any", "anyelement", "anyelement", "-1", "p", "f", "f", null, "", null, null, null, null, null, "t", "t", "t" },
+        &.{ "13", "rng", "int4range", "int4range", "-1", "r", "f", "f", null, "", null, null, null, null, null, "t", "t", "t" },
+        &.{ "14", "mrng", "int4multirange", "int4multirange", "-1", "m", "f", "f", null, "", null, null, null, null, null, "t", "t", "t" },
+        &.{ "15", "weird", "w", "w", "-1", "x", "f", "f", null, "", null, null, null, null, null, "t", "t", "t" },
+        &.{ "16", "level", "lvl", "lvl", "-1", "e", "f", "f", null, "", null, null, null, null, null, "t", "t", "t" },
     }) ++
     // enum labels: attnum, label (ordered by attnum, label order); one for a column
     // that is not listed
@@ -161,13 +163,14 @@ const describe_script = trust_ok ++
         &.{ "16", "hi" },
     }) ++
     // constraints: name, contype, column, ref schema, ref table, ref column,
-    // confupdtype, confdeltype, deferrable, deferred, validated, definition
-    result(12, &.{
-        &.{ "customer_pkey", "p", "id", null, null, null, " ", " ", "f", "f", "t", "PRIMARY KEY (id)" },
-        &.{ "customer_name_key", "u", "name", null, null, null, " ", " ", "t", "t", "f", "UNIQUE (name)" },
-        &.{ "fk_one", "f", "id", "public", "region", "rid", "r", "n", "t", "f", "t", "FOREIGN KEY (id) REFERENCES region(rid)" },
-        &.{ "price_ck", "c", "price", null, null, null, " ", " ", "f", "f", "t", "CHECK ((price >= (0)::numeric))" },
-        &.{ "excl", "x", "name", null, null, null, " ", " ", "f", "f", "t", "EXCLUDE" },
+    // confupdtype, confdeltype, deferrable, deferred, validated, definition,
+    // comment
+    result(13, &.{
+        &.{ "customer_pkey", "p", "id", null, null, null, " ", " ", "f", "f", "t", "PRIMARY KEY (id)", null },
+        &.{ "customer_name_key", "u", "name", null, null, null, " ", " ", "t", "t", "f", "UNIQUE (name)", null },
+        &.{ "fk_one", "f", "id", "public", "region", "rid", "r", "n", "t", "f", "t", "FOREIGN KEY (id) REFERENCES region(rid)", null },
+        &.{ "price_ck", "c", "price", null, null, null, " ", " ", "f", "f", "t", "CHECK ((price >= (0)::numeric))", "A price is not negative" },
+        &.{ "excl", "x", "name", null, null, null, " ", " ", "f", "f", "t", "EXCLUDE", null },
     });
 
 test "describe: the relation, then its columns, enum labels and constraints, each from its own query" {
@@ -299,10 +302,18 @@ test "describe: the relation, then its columns, enum labels and constraints, eac
     try testing.expect(t.isPrimaryKey("id") and !t.isPrimaryKey("name"));
     try testing.expectEqualStrings("fk_one", t.foreignKeyOn("id").?.name);
     try testing.expectEqualStrings("price_ck", t.constraint("price_ck").?.name);
+    try testing.expectEqualStrings("A price is not negative", ck.comment.?);
+    try testing.expect(pk.comment == null and fk.comment == null);
+
+    // each privilege from its own column of the answer
+    try testing.expectEqual(root.TablePrivileges{ .select = true, .insert = false, .update = true, .delete = false, .select_xmin = true }, t.privileges);
+    try testing.expectEqual(root.ColumnPrivileges{ .select = true, .insert = false, .update = false }, id.privileges);
+    try testing.expectEqual(root.ColumnPrivileges{ .select = false, .insert = true, .update = false }, price.privileges);
+    try testing.expectEqual(root.ColumnPrivileges{ .select = false, .insert = false, .update = true }, state.privileges);
 }
 
 test "describe: a name that resolves to nothing is NoSuchTable, after one query" {
-    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(trust_ok ++ result(5, &.{})) };
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(trust_ok ++ result(10, &.{})) };
     defer p.deinit();
     var cfg: pg.Config = undefined;
     const c = try open(&p, &cfg);
@@ -317,13 +328,13 @@ test "describe: a name that resolves to nothing is NoSuchTable, after one query"
 test "the foreign-key actions: the letters of pg_constraint.confupdtype" {
     // a (no action), r restrict, c cascade, n set null, d set default
     const rows: []const Row = &.{
-        &.{ "f1", "f", "a", "s", "t", "x", "a", "a", "f", "f", "t", "d" },
-        &.{ "f2", "f", "a", "s", "t", "x", "r", "r", "f", "f", "t", "d" },
-        &.{ "f3", "f", "a", "s", "t", "x", "c", "c", "f", "f", "t", "d" },
-        &.{ "f4", "f", "a", "s", "t", "x", "n", "n", "f", "f", "t", "d" },
-        &.{ "f5", "f", "a", "s", "t", "x", "d", "d", "f", "f", "t", "d" },
+        &.{ "f1", "f", "a", "s", "t", "x", "a", "a", "f", "f", "t", "d", null },
+        &.{ "f2", "f", "a", "s", "t", "x", "r", "r", "f", "f", "t", "d", null },
+        &.{ "f3", "f", "a", "s", "t", "x", "c", "c", "f", "f", "t", "d", null },
+        &.{ "f4", "f", "a", "s", "t", "x", "n", "n", "f", "f", "t", "d", null },
+        &.{ "f5", "f", "a", "s", "t", "x", "d", "d", "f", "f", "t", "d", null },
     };
-    const script = comptime trust_ok ++ result(5, &.{&.{ "1", "s", "t", "r", null }}) ++ result(15, &.{}) ++ result(2, &.{}) ++ result(12, rows);
+    const script = comptime trust_ok ++ result(10, &.{&.{ "1", "s", "t", "r", null, "t", "t", "t", "t", "t" }}) ++ result(18, &.{}) ++ result(2, &.{}) ++ result(13, rows);
     var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
     defer p.deinit();
     var cfg: pg.Config = undefined;

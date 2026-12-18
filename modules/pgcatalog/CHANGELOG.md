@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-18** — `describe` also reads `Constraint.comment` (`COMMENT ON CONSTRAINT`) and what the session's role may do: `Column.privileges` (select, insert, update; a grant on the table or on the column) and `Table.privileges` (the same on any column, delete, and `select_xmin`: whether the system columns are readable, which a grant on single columns does not give). Same four queries. The new fields have defaults.
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** tests only (delta mutation run, `tools/interop.zig`): `enumLabels` for a schema with USAGE but no CREATE, for an empty name and for a schema that does not exist.
 - **2026-12-17** — **NO API CHANGE:** `targets` widened to linux32, windows and wasm32 (as `pg`); a fuzz harness indexed with a `u64`, which did not compile on 32-bit targets.
 - **2026-12-17** — **BEHAVIOURAL (fix, review):** `describe` and `enumLabels` of a schema-qualified name in a schema the role has no USAGE on answer `NoSuchTable` / no labels, as the SPEC promised; before, `to_regclass`/`to_regtype` raised 42501 (`ServerError`). An empty schema or name is refused before the query (it was a server syntax error). `typmodOf` reads every array type as its element type (`_timestamptz`, `_bit`; before only `_varchar`, `_bpchar`, `_numeric`). Docs: `describe` needs no privilege on the table, its four queries share no snapshot unless the caller's transaction gives one, `generated_expr` also holds PostgreSQL 18 virtual columns.

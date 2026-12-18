@@ -3,8 +3,9 @@
 **What a PostgreSQL database says about its own tables, read over [`pg`](../pg):** the tables
 and views a role may read, a table's columns (type with its modifier, nullability, default,
 identity / serial / generated, comment, collation, enum labels, domain base), its primary key,
-unique, foreign-key and check constraints (multi-column, with the referential actions and
-deferrability), the table comment, the database's encoding and text rules (provider, locale),
+unique, foreign-key and check constraints (multi-column, with the referential actions,
+deferrability and comments), the table comment, what the session's role may do with the table and
+each column, the database's encoding and text rules (provider, locale),
 and the server's collation for a locale. Every answer is one value in the caller's arena.
 
 - **Model after:** SQLAlchemy's `Inspector` with the PostgreSQL dialect (`get_columns`,

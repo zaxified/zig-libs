@@ -26,8 +26,7 @@ and is the model for what is asked; the catalog columns and functions (`format_t
 `pg_get_expr`, `pg_get_constraintdef`, `to_regclass`) are PostgreSQL's own.
 
 **Not here (not now):** indexes other than the unique constraints (`Inspector.get_indexes`),
-sequences, views' definitions, functions, triggers, row-level security policies, privileges per
-column, partition bounds, exclusion constraints, table inheritance, materialized view refresh
+sequences, views' definitions, functions, triggers, row-level security policies, partition bounds, exclusion constraints, table inheritance, materialized view refresh
 state. Each is a further query of the same kind; they wait for a consumer (*Backlog*).
 
 **Not here (never):** writing to the catalog (DDL generation, migrations) — that is a module of
@@ -55,6 +54,10 @@ its own on top of this one; caching of answers — the consumer knows when its s
   form uses: character lengths (minus `VARHDRSZ`), numeric precision and scale (the scale an
   11-bit signed field since 15), fractional-second precision, bit lengths. A domain column's
   modifier is the domain's (`typtypmod`), read by its base type's name.
+- **Privileges are the session role's.** `has_column_privilege` and its siblings answer for
+  `current_user`, memberships included, so `describe` after `SET ROLE` describes that role. `xmin`
+  is asked for by its attribute number: a view has none, and by name that is an error. Row-level
+  security is not in them: a policy depends on the row.
 - **Collation only when it differs.** `Column.collation` is set only when the column's
   collation is not its type's default — a `COLLATE` the column itself carries.
 
