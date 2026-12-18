@@ -303,6 +303,7 @@ source change (`parseRfc3339`, which shares the helpers, did not move). `datafra
 ## Backlog / deferred
 
 - **Own case-fold table duplicates `unitext.foldCp` (review 2026-12-17).** `cldr.folds` (generated from Python's `casefold`, one-to-one pairs only) and its binary search in `locale.zig` repeat `unitext.foldCp`; datefmt has no dependencies today, so taking `unitext` is a decision (closure size vs one fold everywhere).
+- **A month name does not change the field order (found 2026-12-18).** `parseLocale` takes the order of day and year from `opts.style`'s pattern also when the month is a name, so under the default `.short` 48 of the 1066 locales refuse their own long date with `InvalidDate` (sv short `y-MM-dd`: `29 januari 2024` reads as year 29, day 2024; also af, fa, kk, lv, my, ug and others); `.style = .long` reads it. Candidate: with a month name, when the style's order gives no date, try the order of the `.long` pattern (and the same in `isPartialLocale`).
 - **No external oracle for month/weekday/era NAME parsing (review 2026-12-17).** Babel's `parse_date` reads no names, so `parseLocale`'s "month names in any case and grammatical case" is checked only by round trips of `formatLocale` and hand-picked cases. Candidate: ICU through PostgreSQL (`to_date` with `TM` reads localized names; libc locales) or ICU4X's parser.
 ## Anchoring
 
