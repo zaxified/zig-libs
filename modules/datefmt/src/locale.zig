@@ -1532,6 +1532,13 @@ test "parseLocale: a named month takes the order of the pattern that writes it (
     try expectDate("2024 29 қаңтар", kk, .{}, 2024, 1, 29);
     try expectDate("29 2024 қаңтар", kk, .{}, 2024, 1, 29);
     try expectDate("24 29 қаңтар", kk, .{}, 2024, 1, 29);
+    try testing.expectError(error.InvalidDate, parseLocale("prosinec 2026 5", cs, .{}));
+    // ckb writes `d MMMM y` in the long style only, the others with the year first
+    const ckb = localeDates("ckb").?;
+    try expectDate("29 ئازار 24", ckb, .{}, 2024, 3, 29);
+    try expectDate("29 2024 ئازار", ckb, .{ .style = .medium }, 2024, 3, 29);
+    // the year is told by its own digits, not by the other number
+    try testing.expectError(error.InvalidDate, parseLocale("005 januari 12345", sv, .{}));
     // no such day, or no year at all
     try testing.expectError(error.InvalidDate, parseLocale("30 februari 2024", sv, .{}));
     try testing.expectError(error.InvalidFormat, parseLocale("29 januari", sv, .{}));
@@ -1805,6 +1812,13 @@ test "parseLocale: a name that is a month and a weekday alike is settled by the 
     try testing.expectEqualStrings("ghj.", co.monthName(1, .abbreviated, .format).?);
     try testing.expectEqualStrings("mar.", co.monthName(3, .abbreviated, .format).?);
     try expectDate("mar. 5 ghj. 2026", co, .{ .style = .short }, 2026, 1, 5);
+    // which of the two is the month also says what stands before it (br `Meurzh`, a Tuesday first)
+    try expectDate("Meurzh 2026 Kerzu 5", br, .{}, 2026, 12, 5);
+    // rw `kan.` is August and Thursday, and the full pattern `y MMMM d, EEEE` puts the month first
+    const rw = localeDates("rw").?;
+    try testing.expectEqualStrings("kan.", rw.monthName(8, .abbreviated, .format).?);
+    try expectDate("kan. 5 mut. 2026", rw, .{}, 2026, 1, 5);
+    try expectDate("5 kan. 2026 kan.", rw, .{}, 2026, 8, 5);
 }
 
 test "parseLocale: a literal of the locale's pattern matches case-insensitively" {

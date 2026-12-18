@@ -190,7 +190,7 @@ test "numeric: numbers by value, whatever the script and the leading zeros" {
     // the sizes ICU writes in two, three, four bytes and in pairs of digits
     try expectSorted(cs, &.{ "0", "1", "9", "10", "73", "74", "99", "100", "10233", "10234", "999999", "1000000", "1042489", "1042490", "9999999", "10000000", "99999999999999", "100000000000000", "100000000000001" });
     // a number: after symbols and currency signs, before the characters that only mean a number, and letters
-    try expectSorted(cs, &.{ "-", "$", "₿", "0", "99999999999999999999", "〇", "①", "²", "a", "č" });
+    try expectSorted(cs, &.{ "-", "$", "\u{20C0}", "0", "99999999999999999999", "〇", "①", "²", "a", "č" });
     // leading zeros and the digits' script count only at the identical level
     for ([_]collate.Strength{ .primary, .secondary, .tertiary, .quaternary }) |st| {
         const c = cs.withOptions(.{ .numeric = true, .strength = st });
@@ -203,6 +203,12 @@ test "numeric: numbers by value, whatever the script and the leading zeros" {
     // what follows equal numbers decides, also after leading zeros
     try testing.expectEqual(Order.lt, cs.compare("x01y", "x1z"));
     try testing.expectEqual(Order.lt, cs.compare("7a", "07A"));
+    // a zero, or seven of them in a long number, still holds its place before what follows
+    try testing.expectEqual(Order.lt, cs.compare("0b", "1a"));
+    try testing.expectEqual(Order.lt, cs.compare("10000000000000b", "10000000000001a"));
+    // a number has the accent weight of a letter: a mark before it is not a mark after it
+    try testing.expectEqual(cs.compare("\u{301}a", "a\u{301}"), cs.compare("\u{301}1", "1\u{301}"));
+    try testing.expectEqual(Order.gt, cs.compare("\u{301}1", "1\u{301}"));
     // only digits: a sign, a point, a separator or an ignorable ends the number
     try expectSorted(cs, &.{ "1.2", "1.9", "1.10" });
     try testing.expectEqual(Order.lt, cs.compare("1\u{1}2", "12"));

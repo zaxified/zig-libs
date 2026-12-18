@@ -784,8 +784,8 @@ const Iter = struct {
     }
 
     /// Load the digits at the queue's head as one number: an element for the count of digits
-    /// without leading zeros, then the digits, seven to an element, the last one filled up with
-    /// zeros. Equal counts give equally many elements, so the order is that of the values.
+    /// without leading zeros, then the digits, seven to an element. Equal counts split alike, so
+    /// the order is that of the values.
     fn number(self: *Iter) void {
         var len: u32 = 0;
         var group: u32 = 0;
@@ -803,7 +803,6 @@ const Iter = struct {
             }
         }
         if (len % group_digits != 0) {
-            for (len % group_digits..group_digits) |_| group *= 10;
             self.ces[self.n] = @as(Ce, group_base + group) << 40;
             self.n += 1;
         }

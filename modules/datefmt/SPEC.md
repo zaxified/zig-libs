@@ -8,7 +8,7 @@
 
 **Ahead:** correctness — on 15 inputs whose validity the RFC 3339 §5.6 / RFC 5322 §3.3 grammar decides, ours answers as the grammar on every one, while humantime 2.4.0 departs on 2 (accepts an empty fraction `37.Z`, refuses the lower-case `t`/`z` the RFC allows), jiff 0.2.38 on 4 (accepts a `+24:00` offset, a time without seconds, zone `UTC`; refuses a 10-digit fraction) and chrono 0.4.45 on 1 (refuses the trailing CFWS RFC 5322 allows); outside the count, the leap second `:60` the crates take as `:59` is refused by design (test `lead: RFC 3339 / RFC 5322 grammar …`; `tools/rust_fast_bench --probe`) (measured 2026-10-25)
 
-**Audit:** review 2026-11-07 · mutation 2026-12-18 (1527/1640, 113 eq) · src 61767a008d4f0c31
+**Audit:** review 2026-11-07 · mutation 2026-12-18 (1615/1732, 117 eq) · src 9faf81e413e05f49
 
 **Hardening:** fuzz 2026-10-25 (400,000 runs clean, DATEFMT_FUZZ; reach on every label) · ct n/a — date formatting (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point: no data-reachable panic; `isoWeek`, `isoWeekday` and `diffInYears` total at the i32/i64 edges)
 
@@ -208,6 +208,12 @@ Known limits a consumer relies on:
   from `tools/mail_date_oracle.py`). `zig build interop-datefmt -- --check` re-takes both. ISO week values come from
   Python `datetime.date.isocalendar()`.
 - **Constant time:** n/a — date formatting.
+- **Delta mutation run, 2026-12-18 (order with a named month, `parseLocale`, `Typed.date`, `Num.isYear`, `writesYearFirst`,
+  `namesMonth`):** 92 mutants in one ReleaseSafe schemata build, 88 killed, 4 equivalent, 0 open. A scan of all locales found the
+  data that tell the last eight apart: ckb writes day before year in the long style only, rw `kan.` is August and Thursday with
+  the month first in the full pattern, br `Meurzh 2026 Kerzu 5`. Equivalent: the count of numbers unchecked before the year rule
+  (with one or three numbers every order gives the same error); month below 1 and above 12 (`daysInMonth` is 0 there, so the day
+  check refuses them); the medium pattern left out of `writesYearFirst` (no locale writes an order only in medium).
 - **Delta mutation run, 2026-12-16 (locale formats, commit 2f0e0a9d6):** 167 mutants over every
   production function of `locale.zig` (the accessors, `findRow`, `localeDates`, `formatPattern`, `writeField`,
   `writePadded`, `parseLocale`, `isoDate`, `fieldOrder`, `isSeparator`, `inLiterals`, `fold`, `prefixFolded`,

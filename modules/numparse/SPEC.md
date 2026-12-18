@@ -8,7 +8,7 @@
 
 **Ahead:** speed — 0.11× ICU4C 78.2 `DecimalFormat::parse` (strict) and 0.007–0.035× Babel 2.17 on every workload, both agreeing with us on every accepted line and value (`zig build bench-numparse`) (measured 2026-10-23) · correctness — Babel 2.17's strict `parse_decimal` refuses correctly grouped native-digit numbers (`١٬٢٣٤٫٥` under `ar_EG`, numbering system `default`: "not a properly formatted decimal number. Did you mean '1٬234٫5'?" — its check re-formats with Latin digits); this module reads them (tests "parse: native digits") (measured 2026-10-23) · feature — accounting negatives (`(1,234.56)`, `1,234.56-`) and percent (`12,5 %`), which Babel's `parse_decimal` does not read (test "parse: signs, accounting negatives, percent and exponent") (measured 2026-10-23)
 
-**Audit:** review 2026-10-29 · mutation 2026-12-18 (112/135, 23 eq) · src 30f682cc70b4531f
+**Audit:** review 2026-10-29 · mutation 2026-12-18 (126/151, 25 eq) · src 66e37df6bf5735ab
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — number parsing (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: no data-reachable panic; empty, 1 MiB and hostile input over the option grid and every CLDR row pinned by tests)
 
@@ -145,6 +145,9 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
   option grid; every `cldr_locales.zig` row names an existing numbering system (and the generator asserts the
   row properties: sorted, separators non-empty, distinct, not prefixes of each other, free of digits and signs).
 - **Fuzz / constant time:** no fuzz obligation under check-fuzz; ct n/a (number parsing).
+- **Delta mutation run, 2026-12-18 (`min_grouping`: `locale`, `localeNative`, the grouping condition of `format`):** 16 mutants,
+  14 killed, 2 equivalent, 0 open. Equivalent: `Grouping.none` left out of the condition (`isGroupBoundary` is false for it) and a
+  minimum of 0 taken as 0 (a number of exactly one group has no boundary inside).
 - **Delta mutation run, 2026-12-16 (`format`, commit 00991badc):** 37 mutants over `format`,
   `firstGroupWidth`, `isGroupBoundary` and `writeDigit` (one per condition and operator class), about
   12 % of the production lines; schemata build, baseline first. First pass 30 killed, 7 survivors; one new
