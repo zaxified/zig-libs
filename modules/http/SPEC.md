@@ -402,6 +402,18 @@ forwarded by `connMain`; working memory from the stream's arena only for a gzip 
 - *Dispatcher `.close`:* a worker whose handler returned `.close` shuts the socket's receive side down
   (`ConnControl.wakeRead`) so the connection task leaves its blocking read at once (Go closes after GOAWAY); a BYO
   transport has no socket and keeps the old wait.
+- *Graceful stop over a BYO transport:* `StreamOptions.draining` and `h2_server.Options.draining`/`.idle`, the
+  caller-owned counterpart of `ConnControl` (which only the socket server builds). `draining` is read where `control`
+  is: h1 when a response head is written (a streamed one included), h2 at the top of the session loop (GOAWAY
+  once, then the same `drained` test) and when a read ends. The module cannot end a blocked read on a transport it
+  does not own, so `idle` tells the caller when it may: `jobs` and `detached` both empty, stored under the session
+  lock at the three places that change it while a read is or will be pending (the loop before it waits, the end of
+  `processEvents` so that a handler on the connection's own task is never reported idle, a worker retiring its
+  stream). The caller polls: a worker may publish right after the caller looked. A caller that acts on a stale `true`
+  loses no request already received (a receive-side shutdown leaves those readable on Linux), only an upload whose
+  first frame arrived in that instant: it is reset with REFUSED_STREAM, so the client may repeat it. A connection
+  error during the stop keeps its own GOAWAY as the last one. One GOAWAY, not the two-step form of §6.8 (2^31-1
+  first), as with `ConnControl`.
 - *Head hook:* `ResponseWriter.on_head` (`Server.HeadHook`) fires once, right after the response head is written
   (h1 text or h2 fields), with the final status readable; Go's `WriteHeader` moment (`metrics` builds its
   time-to-write-header histogram on it).

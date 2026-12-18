@@ -273,6 +273,23 @@ connections are not tracked (Go does not either): the shutdown hook is how they
 learn. A connection accepted while a shutdown runs sees it at its first wait
 and closes.
 
+A connection served over your own transport (`serveStream`, `serveStep`, `h2_server.serveStream`)
+takes the same stop through a flag you own:
+
+```zig
+var draining: std.atomic.Value(bool) = .init(false);
+var idle: std.atomic.Value(bool) = .init(false); // one per h2 connection
+http.h2_server.serveStream(gpa, in, out, peer, .{ .handler = h, .draining = &draining, .idle = &idle });
+// From another thread: draining.store(true, .monotonic), then until the connection has
+// returned, every now and then: if idle is true, shut the RECEIVE side of its socket down.
+```
+
+h2 says GOAWAY, refuses newer streams and finishes the open ones; h1 (`StreamOptions.draining`)
+puts `Connection: close` on the next response head and ends after it. A connection blocked in a read
+does not see the flag, hence the second half. h1 has no `idle`: wait for the first byte of each
+request yourself and call `serveStep`, then you know when the receive side may go. With
+`serveByAlpn`, set the flag in both `h1` and `h2`.
+
 ### Held-open responses and a gone peer (SSE push, long poll, cancellation)
 
 The handler stays in the handler, as in Go. `Server.Hold` keeps a response open

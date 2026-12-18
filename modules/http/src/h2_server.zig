@@ -279,8 +279,34 @@ pub const Options = struct {
     /// The socket server's connection control (`Server.shutdownGraceful`):
     /// when the server drains, the connection sends GOAWAY (NO_ERROR),
     /// finishes the streams it has and closes; an idle one closes at once.
-    /// Null when served by hand.
+    /// Null when served by hand: there `draining` and `idle` do this.
     control: ?*Server.ConnControl = null,
+    /// Graceful stop of a connection served over the caller's own transport.
+    /// Set it, from any thread, and the connection says GOAWAY (NO_ERROR),
+    /// refuses newer streams, finishes the ones it has and returns.
+    ///
+    /// The flag is read before each wait for the peer, so a connection whose
+    /// peer is silent does not see it: end that wait with `idle`. Nothing here
+    /// bounds the stop: an upload that stalls, or a detached stream nobody
+    /// closes, holds it until the caller closes the transport.
+    draining: ?*const std.atomic.Value(bool) = null,
+    /// Published by the connection, for the caller's side of `draining`: true
+    /// while no stream is open (a detached one counts as open), which is when
+    /// the connection owes the peer nothing and only waits for it. The caller
+    /// that set `draining` and reads true here shuts the RECEIVE side of its
+    /// transport down; the read ends, GOAWAY goes out and the connection
+    /// returns. Receive side only: the GOAWAY, and the answer to a request
+    /// that arrived meanwhile, still have to be sent. A request of which only
+    /// a part arrived is reset with REFUSED_STREAM, which the client may
+    /// repeat.
+    ///
+    /// One flag per connection, false to begin with; its value means nothing
+    /// once the connection has returned.
+    ///
+    /// Look again until the connection has returned, not once: the last
+    /// stream may finish right after the first look, and then nothing but the
+    /// next one ends the wait.
+    idle: ?*std.atomic.Value(bool) = null,
     /// DoS-hardening limits; the defaults are safe for exposure.
     limits: Limits = .{},
     /// Per-request opt-in to the **incremental request body** (see the
@@ -848,7 +874,8 @@ const Session = struct {
     jobs: std.AutoArrayHashMapUnmanaged(u31, Job) = .empty,
     req_index: u32 = 0,
     peer_goaway: bool = false,
-    /// We sent GOAWAY because the server drains (`Options.control`).
+    /// We sent GOAWAY because the server drains (`Options.control`,
+    /// `Options.draining`).
     local_goaway: bool = false,
     /// Streams a handler detached (`ResponseWriter.detach`): response open,
     /// request state already freed, DATA pushed through `Detached` between
@@ -1046,6 +1073,21 @@ const Session = struct {
         s.conn.deinit();
     }
 
+    /// Whether our side asked for the graceful stop: the socket server's
+    /// (`Options.control`) or the caller's own (`Options.draining`).
+    fn isDraining(s: *const Session) bool {
+        if (s.opts.control) |c| if (c.server.isDraining()) return true;
+        return if (s.opts.draining) |d| d.load(.monotonic) else false;
+    }
+
+    /// Bring `Options.idle` up to date. **Caller holds the lock.** Called
+    /// wherever the set of open streams may have changed and the connection
+    /// task may be about to wait, or already waiting.
+    fn publishIdle(s: *Session) void {
+        const flag = s.opts.idle orelse return;
+        flag.store(s.jobs.count() == 0 and s.detached.items.len == 0, .monotonic);
+    }
+
     fn fireConnState(s: *Session, state: Server.ConnState) void {
         if (s.opts.on_conn_state) |hook| hook(s.opts.on_conn_state_ctx, s.opts.peer, state);
     }
@@ -1120,10 +1162,11 @@ const Session = struct {
                 s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                 s.flushWire() catch {};
             }
-            // Our own graceful shutdown (`Server.shutdownGraceful`): say
-            // GOAWAY once, with the last stream we took (§6.8), then finish
-            // what is open exactly as for the peer's GOAWAY below.
-            if (!s.local_goaway and s.opts.control != null and s.opts.control.?.server.isDraining()) {
+            // Our own graceful shutdown (`Server.shutdownGraceful`, or the
+            // caller's `Options.draining`): say GOAWAY once, with the last
+            // stream we took (§6.8), then finish what is open exactly as for
+            // the peer's GOAWAY below.
+            if (!s.local_goaway and s.isDraining()) {
                 s.local_goaway = true;
                 s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                 s.flushWire() catch {};
@@ -1140,6 +1183,7 @@ const Session = struct {
                 s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
                 s.flushWire() catch {};
             }
+            s.publishIdle();
             s.unlock();
             if (over_total or drained) return;
             // The embedder's turn, before the loop blocks on the peer: with
@@ -1157,6 +1201,9 @@ const Session = struct {
                             return;
                         },
                     }
+                    // The hook may have closed the last one. (No lock: this
+                    // branch is the sequential engine's.)
+                    s.publishIdle();
                 }
             }
             // Nothing open: the connection is idle while it waits, and a
@@ -1174,13 +1221,20 @@ const Session = struct {
                 return;
             }
             s.pump() catch {
-                // A claimed idle connection: the read side is gone, the write
+                // A stop ended the wait: it claimed the idle connection
+                // (`control`; it was draining before it did), or the caller
+                // acted on `Options.idle`. The read side is gone, the write
                 // side may still carry the GOAWAY.
-                if (idle and s.opts.control.?.state.load(.seq_cst) == .closing and !s.local_goaway) {
+                if (s.isDraining()) {
                     s.lock();
-                    s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
-                    s.flushWire() catch {};
-                    s.unlock();
+                    defer s.unlock();
+                    // A connection error has said its GOAWAY, with the code
+                    // the peer has to see last.
+                    if (s.conn.violation == null) {
+                        if (!s.local_goaway) s.conn.sendGoaway(&s.wire, .no_error, "") catch {};
+                        s.refuseUnfinished();
+                        s.flushWire() catch {};
+                    }
                 }
                 return;
             };
@@ -1238,6 +1292,18 @@ const Session = struct {
         }
     }
 
+    /// The read side ended while we drain: a request still arriving will never
+    /// be whole, and no handler has seen it. The GOAWAY counts its stream as
+    /// one we took, so say REFUSED_STREAM (§8.7): the client may repeat even a
+    /// request that is not idempotent. A stream that is ready (or with its
+    /// handler already) is left to the workers. **Caller holds the lock.**
+    fn refuseUnfinished(s: *Session) void {
+        for (s.jobs.values()) |*job| {
+            if (job.complete or job.over_cap or job.streaming) continue;
+            s.conn.sendRstStream(&s.wire, job.id, .refused_stream) catch {};
+        }
+    }
+
     /// RST_STREAM(REFUSED_STREAM) + drop the state. **Caller holds `mu`.**
     fn refuse(s: *Session, id: u31) void {
         // Marked dispatched by `dispatchReady` a moment ago and never handed
@@ -1284,6 +1350,8 @@ const Session = struct {
             // A slot just freed: pull the next ready stream in now rather
             // than at the next wire event (see `dispatchReady`).
             s.dispatchReady();
+            // The connection task may be waiting for the peer already.
+            s.publishIdle();
             s.unlock();
         }
     };
@@ -1444,6 +1512,10 @@ const Session = struct {
             else => {},
         };
         s.events.clearRetainingCapacity();
+        // Before the handler of a stream that just arrived runs: with no
+        // dispatcher it runs on this task, and the loop's own publish is
+        // behind it.
+        s.publishIdle();
     }
 
     fn onHeaders(s: *Session, hd: *@FieldType(h2.Event, "headers")) void {
@@ -8098,6 +8170,441 @@ test "mutation run 2: after the server's own GOAWAY (drain), a newer stream is R
     // One GOAWAY, naming the last stream taken: a second one after the
     // refused stream would carry a HIGHER last-stream-id (§6.8 forbids it).
     try testing.expectEqual(@as(?u31, sid_c), peer.conn.goaway_recv);
+}
+
+/// The caller's side of a graceful stop (`Options.draining`, `Options.idle`)
+/// without a socket: hands out `bytes`, and at the first read past them
+/// begins the stop, waits for `idle` and ends the stream -- what a caller's
+/// receive-side shutdown looks like from in here.
+const StopReader = struct {
+    io: std.Io,
+    bytes: []const u8,
+    off: usize = 0,
+    draining: std.atomic.Value(bool) = .init(false),
+    idle: std.atomic.Value(bool) = .init(false),
+    /// The connection is blocked in its read, the stop has begun.
+    parked: std.atomic.Value(bool) = .init(false),
+    idle_seen: bool = false,
+    /// Still arrives after `idle` was seen, before the end of the stream.
+    late: []const u8 = "",
+    reader: Reader,
+
+    fn init(io: std.Io, bytes: []const u8, buffer: []u8) StopReader {
+        return .{
+            .io = io,
+            .bytes = bytes,
+            .reader = .{ .vtable = &.{ .stream = streamFn }, .buffer = buffer, .seek = 0, .end = 0 },
+        };
+    }
+
+    fn streamFn(r: *Reader, w: *Writer, limit: std.Io.Limit) Reader.StreamError!usize {
+        const sr: *StopReader = @alignCast(@fieldParentPtr("reader", r));
+        const src = limit.sliceConst(sr.bytes[sr.off..]);
+        if (src.len != 0) {
+            try w.writeAll(src);
+            sr.off += src.len;
+            return src.len;
+        }
+        sr.draining.store(true, .release);
+        sr.parked.store(true, .release);
+        awaitFlag(sr.io, &sr.idle) catch return error.ReadFailed;
+        sr.idle_seen = true;
+        if (sr.late.len == 0) return error.EndOfStream;
+        sr.bytes = sr.late;
+        sr.off = 0;
+        sr.late = "";
+        return 0;
+    }
+};
+
+test "draining: a connection with nothing open says GOAWAY when the caller ends its read; without the flag it ends silently" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    for ([_]bool{ true, false }) |stop| {
+        var peer: TestPeer = .init(gpa, .{});
+        defer peer.deinit();
+        try peer.conn.sendPreface(&peer.wire);
+        const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/a"), true);
+        var rbuf: [4096]u8 = undefined;
+        var sr: StopReader = .init(threaded.io(), peer.wire.items, &rbuf);
+        var out_buf: [8192]u8 = undefined;
+        var out: Writer = .fixed(&out_buf);
+        var opts = streamOpts();
+        opts.idle = &sr.idle;
+        if (stop) opts.draining = &sr.draining;
+        serve(gpa, opts, &sr.reader, &out);
+        peer.wire.clearRetainingCapacity();
+        try peer.feed(out.buffered());
+
+        try testing.expect(sr.idle_seen);
+        try testing.expect(peer.resp(sid).end);
+        try testing.expectEqual(@as(?h2.ErrorCode, if (stop) .no_error else null), peer.goaway);
+        try testing.expectEqual(@as(?u31, if (stop) sid else null), peer.conn.goaway_recv);
+    }
+}
+
+test "draining: set before the session starts, the connection says GOAWAY and returns without reading" {
+    const gpa = testing.allocator;
+    var draining: std.atomic.Value(bool) = .init(true);
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    var in: Reader = .failing;
+    var out_buf: [1024]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var opts = streamOpts();
+    opts.draining = &draining;
+    serve(gpa, opts, &in, &out);
+    try peer.feed(out.buffered());
+    try testing.expectEqual(@as(?h2.ErrorCode, .no_error), peer.goaway);
+    try testing.expectEqual(@as(?u31, 0), peer.conn.goaway_recv);
+}
+
+test "draining: without a dispatcher, a newer stream is REFUSED, the open one finishes and the connection returns by itself" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const T = struct {
+        var draining: std.atomic.Value(bool) = .init(false);
+        var idle: std.atomic.Value(bool) = .init(false);
+        var idle_in_handler: bool = false;
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            if (idle.load(.monotonic)) idle_in_handler = true;
+            if (std.mem.eql(u8, req.path, "/drainme")) draining.store(true, .monotonic);
+            try rw.writeAll("ok");
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const stage0 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage0);
+    peer.wire.clearRetainingCapacity();
+    const sid_a = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/drainme"), true);
+    const sid_c = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/c"), false);
+    const stage1 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage1);
+    peer.wire.clearRetainingCapacity();
+    const sid_b = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/b"), true);
+    try peer.conn.sendData(&peer.wire, sid_c, "x", true);
+    // Stage 0 is read only once the connection, with nothing open yet, has
+    // said so. The last stage never comes: the connection has to leave.
+    var never: std.Io.Event = .unset;
+    const stages = [_]StagedReader.Stage{
+        .{ .gate = &T.idle, .bytes = stage0 },
+        .{ .bytes = stage1 },
+        .{ .bytes = peer.wire.items },
+        .{ .event = &never, .bytes = "x" },
+    };
+    var rbuf: [4096]u8 = undefined;
+    var sr: StagedReader = .init(io, &stages, &rbuf);
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{ .handler = T.handler, .draining = &T.draining, .idle = &T.idle }, &sr.reader, &out);
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+
+    try testing.expect(!T.idle_in_handler);
+    try testing.expect(T.idle.load(.monotonic));
+    try testing.expectEqual(@as(u16, 200), peer.resp(sid_a).status);
+    try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), peer.resp(sid_b).rst);
+    try testing.expectEqualStrings("ok", peer.resp(sid_c).body.items);
+    try testing.expect(peer.resp(sid_c).end);
+    // Said once, however many turns the open stream took.
+    try testing.expectEqual(@as(usize, 1), countGoaways(out.buffered()));
+    try testing.expectEqual(@as(?h2.ErrorCode, .no_error), peer.goaway);
+    try testing.expectEqual(@as(?u31, sid_c), peer.conn.goaway_recv);
+}
+
+test "draining: a client that leaves after the GOAWAY, its upload unfinished, is not sent another" {
+    const gpa = testing.allocator;
+    const T = struct {
+        var draining: std.atomic.Value(bool) = .init(false);
+
+        fn handler(_: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            draining.store(true, .monotonic);
+            try rw.writeAll("ok");
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/a"), true);
+    const sid_up = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/never-ends"), false);
+    var out_buf: [8192]u8 = undefined;
+    var in: Reader = .fixed(peer.wire.items);
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{ .handler = T.handler, .draining = &T.draining }, &in, &out);
+
+    try testing.expectEqual(@as(usize, 1), countGoaways(out.buffered()));
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+    try testing.expectEqualStrings("ok", peer.resp(sid).body.items);
+    // No handler saw the upload, and the client can tell.
+    try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), peer.resp(sid_up).rst);
+}
+
+fn countGoaways(bytes: []const u8) usize {
+    var n: usize = 0;
+    var rest = bytes;
+    while (rest.len >= 9) {
+        if (rest[3] == 0x7) n += 1;
+        rest = rest[9 + std.mem.readInt(u24, rest[0..3], .big) ..];
+    }
+    return n;
+}
+
+test "draining: a connection error while the stop begins is the only GOAWAY, with its own code" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    var rbuf: [4096]u8 = undefined;
+    var sr: StopReader = .init(threaded.io(), peer.wire.items, &rbuf);
+    sr.late = &.{ 0, 0, 0, 0, 0, 0, 0, 0, 0 }; // DATA on stream 0 (§6.1)
+    var out_buf: [1024]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var opts = streamOpts();
+    opts.draining = &sr.draining;
+    opts.idle = &sr.idle;
+    serve(gpa, opts, &sr.reader, &out);
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+
+    try testing.expect(sr.idle_seen);
+    try testing.expectEqual(@as(usize, 1), countGoaways(out.buffered()));
+    try testing.expectEqual(@as(?h2.ErrorCode, .protocol_error), peer.goaway);
+}
+
+test "draining: the read ends, only a request nobody can finish is REFUSED; ready and running ones are left to the workers" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Ctx = struct {
+        sr: *StopReader,
+        out: *Writer,
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(req.context.?));
+            if (std.mem.eql(u8, req.path, "/first")) {
+                // Let the read end only now, and hold the one worker slot
+                // until the connection task has said what it has to say.
+                try awaitFlag(c.sr.io, &c.sr.parked);
+                const before = @atomicLoad(usize, &c.out.end, .acquire);
+                c.sr.idle.store(true, .release);
+                const deadline = nowNs(c.sr.io) + @as(i96, gate_timeout_ms) * std.time.ns_per_ms;
+                while (@atomicLoad(usize, &c.out.end, .acquire) == before) {
+                    if (nowNs(c.sr.io) >= deadline) return error.GateTimeout;
+                    std.Thread.yield() catch std.atomic.spinLoopHint();
+                }
+            }
+            try rw.writeAll("ok");
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid_first = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/first"), true);
+    const sid_part = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/part"), false);
+    const sid_ready = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/ready"), true);
+    const sid_up = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/stream-up"), false);
+    const sid_big = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/big"), false);
+    try peer.conn.sendData(&peer.wire, sid_big, "too large", false);
+
+    var rbuf: [4096]u8 = undefined;
+    var sr: StopReader = .init(io, peer.wire.items, &rbuf);
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    var ctx: Ctx = .{ .sr = &sr, .out = &out };
+    var pd = try PoolDispatcher.init(gpa, io, 1, 8);
+    defer pd.deinit();
+    serve(gpa, .{
+        .handler = Ctx.handler,
+        .context = &ctx,
+        .stream_request = streamRoutes,
+        .dispatcher = pd.iface(1),
+        .max_body_bytes = 4,
+        .draining = &sr.draining,
+    }, &sr.reader, &out);
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+
+    try testing.expect(sr.idle_seen);
+    try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), peer.resp(sid_part).rst);
+    for ([_]u31{ sid_first, sid_ready, sid_up }) |sid| {
+        try testing.expectEqualStrings("ok", peer.resp(sid).body.items);
+        try testing.expect(peer.resp(sid).rst != .refused_stream);
+    }
+    try testing.expectEqual(@as(u16, 413), peer.resp(sid_big).status);
+    try testing.expect(peer.resp(sid_big).rst != .refused_stream);
+    try testing.expectEqual(@as(?u31, sid_big), peer.conn.goaway_recv);
+}
+
+test "draining: a worker that finishes the last stream reports idle to a connection already blocked in its read" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Ctx = struct {
+        sr: *StopReader,
+        idle_in_handler: bool = false,
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(req.context.?));
+            // Not before the connection task is in the read that only
+            // `idle` ends.
+            try awaitFlag(c.sr.io, &c.sr.parked);
+            c.idle_in_handler = c.sr.idle.load(.monotonic);
+            try rw.writeAll("late");
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/late"), true);
+    var rbuf: [4096]u8 = undefined;
+    var sr: StopReader = .init(io, peer.wire.items, &rbuf);
+    var ctx: Ctx = .{ .sr = &sr };
+    var pd = try PoolDispatcher.init(gpa, io, 2, 8);
+    defer pd.deinit();
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{
+        .handler = Ctx.handler,
+        .context = &ctx,
+        .dispatcher = pd.iface(8),
+        .draining = &sr.draining,
+        .idle = &sr.idle,
+    }, &sr.reader, &out);
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+
+    try testing.expect(sr.idle_seen); // false: the wait timed out
+    try testing.expect(!ctx.idle_in_handler);
+    try testing.expectEqualStrings("late", peer.resp(sid).body.items);
+    try testing.expect(peer.resp(sid).end);
+    try testing.expectEqual(@as(?h2.ErrorCode, .no_error), peer.goaway);
+    try testing.expectEqual(@as(?u31, sid), peer.conn.goaway_recv);
+}
+
+test "draining: with a dispatcher, an upload in progress is read to its end and answered, a newer stream REFUSED" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const Ctx = struct {
+        draining: std.atomic.Value(bool) = .init(false),
+        idle: std.atomic.Value(bool) = .init(false),
+        entered: std.atomic.Value(bool) = .init(false),
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            const c: *@This() = @ptrCast(@alignCast(req.context.?));
+            c.draining.store(true, .monotonic);
+            c.entered.store(true, .release);
+            var buf: [64]u8 = undefined;
+            const n = try req.reader().readSliceShort(&buf);
+            try rw.writeAll(buf[0..n]);
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid_up = try peer.conn.startStream(&peer.wire, &fieldsFor("POST", "/stream-up"), false);
+    const stage0 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage0);
+    peer.wire.clearRetainingCapacity();
+    try peer.conn.sendData(&peer.wire, sid_up, "first ", false);
+    const stage1 = try gpa.dupe(u8, peer.wire.items);
+    defer gpa.free(stage1);
+    peer.wire.clearRetainingCapacity();
+    const sid_new = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/new"), true);
+    try peer.conn.sendData(&peer.wire, sid_up, "second", true);
+
+    var ctx: Ctx = .{};
+    var rbuf: [4096]u8 = undefined;
+    // The stop begins while the connection waits for stage 1, whose frame is
+    // what lets it see the flag; stage 2 then comes after the GOAWAY.
+    var sr: StagedReader = .init(io, &.{
+        .{ .bytes = stage0 },
+        .{ .gate = &ctx.entered, .bytes = stage1 },
+        .{ .bytes = peer.wire.items },
+        .{ .gate = &ctx.idle, .bytes = "" },
+    }, &rbuf);
+    var pd = try PoolDispatcher.init(gpa, io, 2, 8);
+    defer pd.deinit();
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{
+        .handler = Ctx.handler,
+        .context = &ctx,
+        .stream_request = streamRoutes,
+        .dispatcher = pd.iface(8),
+        .draining = &ctx.draining,
+        .idle = &ctx.idle,
+    }, &sr.reader, &out);
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+
+    try testing.expectEqualStrings("first second", peer.resp(sid_up).body.items);
+    try testing.expect(peer.resp(sid_up).end);
+    try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), peer.resp(sid_new).rst);
+    try testing.expectEqual(@as(?h2.ErrorCode, .no_error), peer.goaway);
+    try testing.expectEqual(@as(?u31, sid_up), peer.conn.goaway_recv);
+}
+
+test "draining: a detached stream is an open one; closed by the hook, the connection is idle" {
+    const gpa = testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{});
+    defer threaded.deinit();
+    const T = struct {
+        var sr: *StopReader = undefined;
+        var sid_g: ?u32 = null;
+        var calls: u32 = 0;
+        var idle_in_hook: ?bool = null;
+
+        fn handler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
+            sid_g = req.stream_id;
+            try rw.writer().writeAll("retry: 1000\n\n");
+            try rw.flush();
+            rw.detach();
+        }
+
+        fn hook(_: ?*anyopaque, d: Detached) IdleVerdict {
+            calls += 1;
+            idle_in_hook = sr.idle.load(.monotonic);
+            d.close(@intCast(sid_g.?));
+            d.flush() catch {};
+            return .proceed;
+        }
+    };
+    var peer: TestPeer = .init(gpa, .{});
+    defer peer.deinit();
+    try peer.conn.sendPreface(&peer.wire);
+    const sid = try peer.conn.startStream(&peer.wire, &fieldsFor("GET", "/sse"), true);
+    var rbuf: [4096]u8 = undefined;
+    var sr: StopReader = .init(threaded.io(), peer.wire.items, &rbuf);
+    T.sr = &sr;
+    var out_buf: [8192]u8 = undefined;
+    var out: Writer = .fixed(&out_buf);
+    serve(gpa, .{
+        .handler = T.handler,
+        .on_detached_idle = T.hook,
+        .draining = &sr.draining,
+        .idle = &sr.idle,
+    }, &sr.reader, &out);
+    peer.wire.clearRetainingCapacity();
+    try peer.feed(out.buffered());
+
+    try testing.expectEqual(@as(u32, 1), T.calls);
+    try testing.expectEqual(@as(?bool, false), T.idle_in_hook);
+    try testing.expect(sr.idle_seen);
+    try testing.expect(peer.resp(sid).data_end_stream);
+    try testing.expectEqual(@as(?h2.ErrorCode, .no_error), peer.goaway);
 }
 
 test "mutation run 2: on_error reports what h1 reports — 413 request_refused for an over-cap body, 500 handler_failed before the head, status 0 after it" {
