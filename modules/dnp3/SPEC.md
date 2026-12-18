@@ -594,8 +594,6 @@ foreign SA master computes the same.
 
 ## Backlog / deferred
 
-- **Event in-flight bookkeeping (found 2026-12-17 by the mutation tests, being redesigned).** `EventBuffer.in_flight` is a prefix count, but what a response emits is not always a prefix. Two symptoms: an unsolicited response re-emits events a solicited response already has in flight (and `in_flight` can exceed `len`); after the master CONFIRMs the first fragment of a multi-fragment event read, the next fragment skips `events_sent` events that were never sent (the confirm retired the sent ones from the buffer), ends with FIN and leaves them buffered.
-
 - *BOUNCED (paywalled):* **Secure Authentication, what the outstation integration leaves out** (the object layouts and procedures are in IEEE 1815-2012 Annex A / SAv5-SAv6 text, which is paywalled and not in hand): the SAv5/SAv6
   asymmetric update-key change (g120 v8/v10-v15), the g122 security-statistic *events* (g121 reads
   are served), authenticated responses in the monitoring direction,
