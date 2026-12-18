@@ -8312,6 +8312,8 @@ test "draining: without a dispatcher, a newer stream is REFUSED, the open one fi
     try testing.expectEqual(@as(?h2.ErrorCode, .refused_stream), peer.resp(sid_b).rst);
     try testing.expectEqualStrings("ok", peer.resp(sid_c).body.items);
     try testing.expect(peer.resp(sid_c).end);
+    // Said once, however many turns the open stream took.
+    try testing.expectEqual(@as(usize, 1), countGoaways(out.buffered()));
     try testing.expectEqual(@as(?h2.ErrorCode, .no_error), peer.goaway);
     try testing.expectEqual(@as(?u31, sid_c), peer.conn.goaway_recv);
 }
