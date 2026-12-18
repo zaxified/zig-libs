@@ -2546,7 +2546,9 @@ pub const StreamOptions = struct {
     /// `Connection: close` and is the last. A response whose head is already
     /// out stays as it is, and a request that follows it is still answered. A
     /// connection waiting for a request does not see the flag: shut the
-    /// receive side of the transport down to end that wait.
+    /// receive side of the transport down to end that wait. Only while it
+    /// waits, or a request still arriving is cut short: a caller that has to
+    /// know runs the wait itself (`serveStep`).
     draining: ?*const std.atomic.Value(bool) = null,
     /// Lend this connection its working memory one request at a time instead
     /// of taking the caller's for the whole connection. Null keeps the
@@ -3053,6 +3055,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         .date = date,
         .server_name = opts.server_name,
         .close_connection = !keep_alive,
+        .serving = &opts,
         .compression = if (compression_on) opts.compression else null,
         .gzip_scratch = if (compression_on) bufs.gzip else null,
         .accept_gzip = compression_on and gzip.acceptsGzip(head.header("accept-encoding")),
@@ -3127,10 +3130,6 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
         rw.flush() catch return .close;
         return .close;
     }
-    // A shutdown that began while the handler ran still gets its
-    // `Connection: close` when the head has not gone out yet — Go decides
-    // keep-alive when it writes the head, not when it reads the request.
-    if (!rw.sent_head and mustClose(&opts)) rw.close_connection = true;
     rw.end() catch {
         // Framing failed. When nothing hit the wire yet (e.g. the body did
         // not match a declared Content-Length), a 500 still fits; either
@@ -3952,6 +3951,9 @@ pub const ResponseWriter = struct {
     head_request: bool,
     http1_0: bool,
     close_connection: bool,
+    /// See `InitOptions.serving`. Null once the connection left HTTP
+    /// (`upgrade`, `tunnel`).
+    serving: ?*const StreamOptions = null,
     /// An `Expect: 100-continue` the handler has not answered by asking for
     /// the body (`Request.reader`): the response closes the connection. See
     /// `serveOne`.
@@ -4123,6 +4125,11 @@ pub const ResponseWriter = struct {
         server_name: ?[]const u8 = null,
         /// Emit `Connection: close` (the connection won't be reused).
         close_connection: bool = false,
+        /// The h1 serving loop's options, asked once more when the head is
+        /// written whether a graceful stop began meanwhile
+        /// (`Connection: close`). Must outlive the writer. Null everywhere
+        /// but in that loop.
+        serving: ?*const StreamOptions = null,
         /// An `Expect: 100-continue` awaiting the handler's first body read;
         /// see `ResponseWriter.continue_pending`.
         continue_pending: bool = false,
@@ -4178,6 +4185,7 @@ pub const ResponseWriter = struct {
             .head_request = opts.head_request,
             .http1_0 = opts.http1_0,
             .close_connection = opts.close_connection,
+            .serving = opts.serving,
             .continue_pending = opts.continue_pending,
             .compression = opts.compression,
             .gzip_scratch = opts.gzip_scratch,
@@ -4904,6 +4912,7 @@ pub const ResponseWriter = struct {
         // A 101 ends the HTTP exchange; `Connection: close` would contradict
         // the `Connection: Upgrade` above, and the loop stops either way.
         rw.close_connection = false;
+        rw.serving = null;
         rw.body = .discard;
         try rw.writeHead(.none);
         rw.ended = true;
@@ -4933,6 +4942,7 @@ pub const ResponseWriter = struct {
         // The tunnel, not HTTP, now owns the connection: neither
         // `Connection: close` nor the HTTP/1.0 `keep-alive` echo applies.
         rw.close_connection = false;
+        rw.serving = null;
         rw.http1_0 = false;
         rw.body = .discard;
         try rw.writeHead(.none);
@@ -5334,6 +5344,12 @@ pub const ResponseWriter = struct {
         if (rw.compression != null and !vary_covered)
             try out.writeAll("Vary: Accept-Encoding\r\n");
         if (rw.content_encoding) |ce| try out.print("Content-Encoding: {s}\r\n", .{ce});
+        // A shutdown that began while the handler ran still gets its
+        // `Connection: close`, a streamed head included — Go decides
+        // keep-alive when it writes the head, not when it reads the request.
+        if (rw.serving) |opts| if (mustClose(opts)) {
+            rw.close_connection = true;
+        };
         if (rw.close_connection or rw.continue_pending)
             try out.writeAll("Connection: close\r\n")
         else if (rw.http1_0)
@@ -10330,8 +10346,9 @@ test "draining: the next head to go out says Connection: close and ends the conn
     const H = struct {
         fn handle(req: *Request, rw: *ResponseWriter) anyerror!void {
             const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(req.context.?));
-            if (std.mem.eql(u8, req.path, "/during")) flag.store(true, .monotonic);
+            if (std.mem.startsWith(u8, req.path, "/during")) flag.store(true, .monotonic);
             try rw.writeAll("ok");
+            if (std.mem.eql(u8, req.path, "/during-streamed")) try rw.flush();
             if (std.mem.eql(u8, req.path, "/head-out")) {
                 try rw.flush();
                 flag.store(true, .monotonic);
@@ -10344,8 +10361,8 @@ test "draining: the next head to go out says Connection: close and ends the conn
         .{ .set_before = false, .first = "/plain", .answers = 3, .closes = 0 },
         .{ .set_before = true, .first = "/plain", .answers = 1, .closes = 1 },
         .{ .set_before = false, .first = "/during", .answers = 1, .closes = 1 },
-        // The head leaves from inside the handler, so it has to know already.
-        .{ .set_before = true, .first = "/head-out", .answers = 1, .closes = 1 },
+        // The head leaves from inside the handler, after the stop began.
+        .{ .set_before = false, .first = "/during-streamed", .answers = 1, .closes = 1 },
         // Too late for the first answer; the second carries it.
         .{ .set_before = false, .first = "/head-out", .answers = 2, .closes = 1 },
     }) |c| {
@@ -11882,6 +11899,7 @@ const UpgradeProbe = struct {
     protocol: []const u8 = "websocket",
     /// Write a body byte first, so the head is on the wire before `upgrade`.
     send_first: bool = false,
+    draining: ?*const std.atomic.Value(bool) = null,
     result: ?ResponseWriter.UpgradeError!void = null,
 };
 
@@ -11908,7 +11926,7 @@ fn runUpgrade(probe: *UpgradeProbe, wire: []const u8, out_buf: []u8, residue: *[
     var request_body_buf: [256]u8 = undefined;
     var response_body_buf: [64]u8 = undefined;
     var chunk_buf: [128]u8 = undefined;
-    const d = serveStep(.{ .handler = upgradeHandler, .context = probe }, &in, &out, .{
+    const d = serveStep(.{ .handler = upgradeHandler, .context = probe, .draining = probe.draining }, &in, &out, .{
         .head = &head_buf,
         .request_body = &request_body_buf,
         .response_body = &response_body_buf,
@@ -11937,7 +11955,9 @@ test "upgrade: 101 on the wire, the loop stops, and bytes behind the head stay i
 }
 
 test "upgrade: a client that asked to close still gets a 101 without Connection: close" {
-    var probe: UpgradeProbe = .{ .protocol = "foo/2" };
+    // Nor does a server that is stopping (`StreamOptions.draining`) say it.
+    const draining: std.atomic.Value(bool) = .init(true);
+    var probe: UpgradeProbe = .{ .protocol = "foo/2", .draining = &draining };
     var out_buf: [512]u8 = undefined;
     var residue: []const u8 = undefined;
     const got, _ = runUpgrade(&probe, "GET / HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n", &out_buf, &residue);
@@ -12031,6 +12051,7 @@ test "serveStream: authority-form is CONNECT's alone, and a bare authority" {
 
 const TunnelProbe = struct {
     status: u16 = 200,
+    draining: ?*const std.atomic.Value(bool) = null,
     result: ?ResponseWriter.TunnelError!void = null,
     /// What the tunnel read from the client, and whether `upgraded` gave it.
     read_buf: [16]u8 = undefined,
@@ -12062,7 +12083,7 @@ fn runTunnel(probe: *TunnelProbe, wire: []const u8, out_buf: []u8) struct { []co
     var request_body_buf: [256]u8 = undefined;
     var response_body_buf: [64]u8 = undefined;
     var chunk_buf: [128]u8 = undefined;
-    const d = serveStep(.{ .handler = tunnelHandler, .context = probe }, &in, &out, .{
+    const d = serveStep(.{ .handler = tunnelHandler, .context = probe, .draining = probe.draining }, &in, &out, .{
         .head = &head_buf,
         .request_body = &request_body_buf,
         .response_body = &response_body_buf,
@@ -12072,8 +12093,9 @@ fn runTunnel(probe: *TunnelProbe, wire: []const u8, out_buf: []u8) struct { []co
 }
 
 test "tunnel: a 2xx to CONNECT without framing, then the connection is the tunnel" {
+    const draining: std.atomic.Value(bool) = .init(true);
     for ([_][]const u8{ "HTTP/1.1", "HTTP/1.0" }) |version| {
-        var probe: TunnelProbe = .{};
+        var probe: TunnelProbe = .{ .draining = &draining };
         var out_buf: [512]u8 = undefined;
         var wire_buf: [128]u8 = undefined;
         // The client may send tunnel bytes right behind its request.

@@ -285,8 +285,10 @@ http.h2_server.serveStream(gpa, in, out, peer, .{ .handler = h, .draining = &dra
 ```
 
 h2 says GOAWAY, refuses newer streams and finishes the open ones; h1 (`StreamOptions.draining`)
-answers `Connection: close` on the next response. A connection blocked in a read does not see the
-flag, hence the second half.
+puts `Connection: close` on the next response head and ends after it. A connection blocked in a read
+does not see the flag, hence the second half. h1 has no `idle`: wait for the first byte of each
+request yourself and call `serveStep`, then you know when the receive side may go. With
+`serveByAlpn`, set the flag in both `h1` and `h2`.
 
 ### Held-open responses and a gone peer (SSE push, long poll, cancellation)
 
