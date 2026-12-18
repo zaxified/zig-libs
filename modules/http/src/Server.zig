@@ -2971,8 +2971,8 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // (RFC 9112 §9.3; Go oracle `http10-keepalive-pipeline`), and its
     // response then needs a known length (`beginStreaming` closes when there
     // is none). `force_close` (per-connection request cap reached) also ends it.
-    const keep_alive = (!head.http1_0 or head.connection_keep_alive) and !head.connection_close and !force_close and
-        !mustClose(&opts);
+    // A graceful stop does too, asked when the head is written (`writeHead`).
+    const keep_alive = (!head.http1_0 or head.connection_keep_alive) and !head.connection_close and !force_close;
 
     // Body cap, declared-length half: refuse before the handler runs (and
     // before any 100-continue invites the body onto the wire) — the nginx
@@ -4125,9 +4125,8 @@ pub const ResponseWriter = struct {
         server_name: ?[]const u8 = null,
         /// Emit `Connection: close` (the connection won't be reused).
         close_connection: bool = false,
-        /// The h1 serving loop's options, asked once more when the head is
-        /// written whether a graceful stop began meanwhile
-        /// (`Connection: close`). Must outlive the writer. Null everywhere
+        /// The h1 serving loop's options, asked when the head is written
+        /// whether a graceful stop began (`Connection: close`). Must outlive the writer. Null everywhere
         /// but in that loop.
         serving: ?*const StreamOptions = null,
         /// An `Expect: 100-continue` awaiting the handler's first body read;
