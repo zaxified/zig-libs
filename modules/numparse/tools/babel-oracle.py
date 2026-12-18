@@ -13,6 +13,9 @@ Two jobs, both through Babel's public API only:
    numbering system that appears. Digit zeros come from Python's
    `unicodedata` (Babel exposes no digit data): the code point named
    "<SCRIPT> DIGIT ZERO", checked to start ten consecutive decimal digits 0..9.
+   CLDR's minimumGroupingDigits, which Babel does not carry, is MIN_GROUPING below.
+1c. `--check-cldr DIR`: compare MIN_GROUPING with the XML of an unpacked
+   https://unicode.org/Public/cldr/46/cldr-common-46.0.zip.
 2. default: write `src/testdata/babel_golden.txt` — one line per case,
    `locale<TAB>input<TAB>expected`, where `expected` is what
    `babel.numbers.parse_decimal(input, locale, strict=True)` returns as a
@@ -63,6 +66,39 @@ TABLE = [
 ]
 
 
+# CLDR's <minimumGroupingDigits> (common/main/<locale>.xml, release 46), which
+# Babel's data does not carry: every file with a value, root's is 1. Drafts below
+# `contributed` (oc_ES) are left out, as ICU leaves them out. `--check-cldr DIR`
+# compares the list with an unpacked cldr-common-46.0.zip.
+MIN_GROUPING = {
+    "root": 1, "be": 2, "bg": 2, "ee": 3, "es": 2, "es_419": 1, "et": 2, "hu": 2,
+    "ia": 2, "ie": 2, "it": 2, "ka": 2, "lv": 2, "pl": 2, "pt_AO": 1, "pt_PT": 2,
+    "ru_UA": 2, "sl": 2, "sq": 2,
+}
+
+
+def min_grouping(ident):
+    """The value of the nearest CLDR parent: Babel's parent exceptions (es_MX ->
+    es_419, pt_AO -> pt_PT) are CLDR's parentLocales."""
+    exceptions = babel.core.get_global("parent_exceptions")
+    while ident not in MIN_GROUPING:
+        ident = exceptions.get(ident) or (ident.rpartition("_")[0] or "root")
+    return MIN_GROUPING[ident]
+
+
+def check_cldr(root):
+    import re
+    found = {}
+    main = os.path.join(root, "common", "main")
+    for f in os.listdir(main):
+        m = re.search(r'<minimumGroupingDigits(?: draft="(\w+)")?>(\d+)<', open(os.path.join(main, f), encoding="utf-8").read())
+        if m and m.group(1) in (None, "contributed", "approved"):
+            found[f[:-4]] = int(m.group(2))
+    ok = found == MIN_GROUPING
+    print("minimumGroupingDigits: %d files, %s" % (len(found), "up to date" if ok else "MISMATCH %r" % found))
+    return ok
+
+
 GROUPING_BY_SIZES = {(3, 3): "western", (3, 2): "indian", (2, 2): "two", (1000, 1000): "none"}
 
 # CLDR 46 is what Babel 2.17 ships; Babel has no API for the version
@@ -111,7 +147,7 @@ def locale_rows():
         # uses them: the CLDR `alias` entries (ne, as, ccp, ...) resolve to latn.
         rows.append((ident, lat["group"], lat["decimal"], grouping_kind(loc), ns,
                      get_group_symbol(loc, numbering_system="default"),
-                     get_decimal_symbol(loc, numbering_system="default")))
+                     get_decimal_symbol(loc, numbering_system="default"), min_grouping(ident)))
     return rows
 
 
@@ -132,7 +168,7 @@ def check_rows(rows):
     reserved = set("+-%()eE\u2212") | set("0123456789")
     folded = [n.lower().replace("-", "_") for (n, *_rest) in rows]
     assert folded == sorted(folded) and len(set(folded)) == len(folded), "row names not strictly sorted under the Zig fold"
-    for (n, g, d, _k, ns, ng, nd) in rows:
+    for (n, g, d, _k, ns, ng, nd, _m) in rows:
         z = zero_of(ns)
         native_digits = {chr(z + i) for i in range(10)}
         for grp, dec, digits in ((g, d, set()), (ng, nd, native_digits)):
@@ -189,14 +225,17 @@ def gen_table_text():
     o.append("    native: u8,")
     o.append("    native_group: []const u8,")
     o.append("    native_decimal: []const u8,")
+    o.append("    /// CLDR `minimumGroupingDigits`, where it is not 1.")
+    o.append("    min_grouping: u8 = 1,")
     o.append("};")
     o.append("")
     o.append("/// Sorted by `name` lowercased (byte order).")
     o.append("pub const rows = [_]Row{")
-    for (n, g, d, k, ns, ng, nd) in rows:
+    for (n, g, d, k, ns, ng, nd, m) in rows:
         o.append("    .{ .name = %s, .group = %s, .decimal = %s, .grouping = .%s, .native = %d, "
-                 ".native_group = %s, .native_decimal = %s },"
-                 % (zig_str(n), zig_str(g), zig_str(d), k, systems.index(ns), zig_str(ng), zig_str(nd)))
+                 ".native_group = %s, .native_decimal = %s%s },"
+                 % (zig_str(n), zig_str(g), zig_str(d), k, systems.index(ns), zig_str(ng), zig_str(nd),
+                    "" if m == 1 else ", .min_grouping = %d" % m))
     o.append("};")
     o.append("")
     return "\n".join(o)
@@ -332,7 +371,7 @@ def main():
     rng = random.Random(20261020)
     seen = set()
     old = {r[0] for r in TABLE}
-    for (name, group, dec, kind, ns, ngroup, ndec) in extended_sample(locale_rows()):
+    for (name, group, dec, kind, ns, ngroup, ndec, _mg) in extended_sample(locale_rows()):
         if name in old:
             continue
         for _ in range(8):
@@ -392,7 +431,7 @@ def format_golden():
     rows = locale_rows()
     old = {r[0] for r in TABLE}
     pick = [r for r in rows if r[0] in old] + [r for r in extended_sample(rows) if r[0] not in old]
-    for (name, group, dec, kind, ns, ngroup, ndec) in pick:
+    for (name, group, dec, kind, ns, ngroup, ndec, _mg) in pick:
         ip = int_pattern(name)
         for native in ([False, True] if ns != "latn" else [False]):
             for v in format_values(rng):
@@ -415,6 +454,8 @@ if __name__ == "__main__":
     if "--format-golden" in sys.argv:
         format_golden()
         sys.exit(0)
+    if "--check-cldr" in sys.argv:
+        sys.exit(0 if check_cldr(sys.argv[sys.argv.index("--check-cldr") + 1]) else 1)
     if "--check-table" in sys.argv:
         sys.exit(0 if check_table() else 1)
     if "--gen-table" in sys.argv:

@@ -4,8 +4,9 @@ numparse — third-party attribution
 the locale data of Babel 2.17.0 (BSD-3-Clause; the script reads it through
 Babel's public API, no Babel code or data file is copied). That data is the
 Unicode CLDR (release 46), so the table reproduces CLDR facts: per locale
-identifier the group and decimal separators, the grouping pattern class and
-the default numbering system. The digit-zero code points of the numbering
+identifier the group and decimal separators, the grouping pattern class, the
+minimum grouping digits (read from the CLDR XML itself) and the default
+numbering system. The digit-zero code points of the numbering
 systems come from the Unicode Character Database (Python `unicodedata`).
 `src/testdata/babel_golden.txt` holds Babel's verdicts on inputs chosen by
 the script. Everything else in the module is this collection's own. The

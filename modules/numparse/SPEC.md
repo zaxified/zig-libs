@@ -77,9 +77,11 @@ with the pattern's integer part from the locale and the fraction digits from `Fo
 (`min_frac`, `max_frac`, default 0..3 as CLDR's `#,##0.###`; `group`; `rounding`, default
 half-even like Babel and ICU). `Decimal.toStringFixed` does the rounding, `format` drops trailing
 zeros down to `min_frac` and inserts separators by the digit's distance from the point. Like Babel the
-minus is ASCII `-`; unlike Babel a value that rounds to zero has no sign (`-0`). `min_grouping` is
-CLDR's `minimumGroupingDigits` (2 in pl/es), off by default because Babel ignores it and the table does
-not carry it. Invariant, tested over the golden: `parse(format(d), opts)` is `d` rounded to `max_frac`.
+minus is ASCII `-`; unlike Babel a value that rounds to zero has no sign (`-0`). The first group
+follows CLDR's `minimumGroupingDigits` (`Options.min_grouping`, from the table: 2 in pl, es, it, hu, pt_PT …, so `1234` but
+`12 345`; 3 in ee; else 1), as ICU writes it and unlike Babel, which ignores the value; `FormatOptions.min_grouping` overrides
+it (1 = group every number). The values come from CLDR 46's XML (`--check-cldr`); over all 1066 locales the first grouped
+length equals ICU 78's but for hy and hy_AM, which a later CLDR changed (2026-12-18). Invariant, tested over the golden: `parse(format(d), opts)` is `d` rounded to `max_frac`.
 An unusable `Options.zero` writes ASCII digits rather than fail. No allocation.
 
 ## Design & invariants — legacy `parseGroupedNumber`
@@ -172,12 +174,11 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
 - **Currency symbols.** Babel's `parse_decimal` reads none either; the module hands the ungrouped half of the job to `decimal`.
 - **Likely-subtag resolution of unknown locale names.** `locale` matches CLDR identifiers only
   (ASCII case-insensitive, `-` as `_`); an unknown name is null.
-- **CJK 4-digit myriad grouping, the native percent sign (`٪`) and prefix percent (tr `%12`), CLDR's `minimumGroupingDigits`.** The reference (Babel's `parse_decimal`) reads none of them; by the owner policy (items the reference lacks) they are not built.
+- **CJK 4-digit myriad grouping, the native percent sign (`٪`) and prefix percent (tr `%12`).** The reference (Babel's `parse_decimal`) reads none of them; by the owner policy (items the reference lacks) they are not built.
 
 ## Backlog / deferred
 
 - **Three locale-name resolvers in one family (review 2026-12-17).** `numparse.locale` matches a row exactly (`cs_CZ.UTF-8`, `de-AT-1996` → null), `datefmt.localeDates` cuts a POSIX suffix and drops subtags, `collate` canonicalises, follows CLDR parents and refuses. One shared resolver (BCP 47 + POSIX, CLDR parentLocales, `-u-` keywords left to the caller) would make `cs_CZ.UTF-8` mean the same everywhere; where it lives (unitext? a small `locale` module) is open.
-- **`min_grouping` per locale (review 2026-12-17).** `FormatOptions.min_grouping` defaults to 1, so `format` writes `1 234` where CLDR's `minimumGroupingDigits` = 2 gives `1234` (pl, es, pt-PT …). The table lacks that CLDR value; generate it and make it the locale's default.
 ## Anchoring
 
 **Anchor grade:** class D · oracle n/a

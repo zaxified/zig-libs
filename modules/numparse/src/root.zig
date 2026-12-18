@@ -124,6 +124,11 @@ pub const Options = struct {
     group_sep: []const u8 = ",",
     decimal_sep: []const u8 = ".",
     grouping: Grouping = .western,
+    /// What `format` does with the first group: it groups only when the integer
+    /// part has at least this many digits before the first separator. CLDR's
+    /// `minimumGroupingDigits`: 2 in pl, es, it, hu … (`1234`, `12 345`), 3 in
+    /// ee, 1 elsewhere. `parse` reads either spelling.
+    min_grouping: u8 = 1,
     /// Also accept any of ' ', U+00A0, U+202F, U+2009 as the group separator
     /// when `group_sep` is one of them — typed and exported text mixes them
     /// freely. CLDR (and Babel's strict mode) accept only the locale's own.
@@ -193,7 +198,7 @@ fn findRow(name: []const u8) ?*const cldr.Row {
 /// `_`; an unknown name gives null. Binary search, no allocation.
 pub fn locale(name: []const u8) ?Options {
     const r = findRow(name) orelse return null;
-    return .{ .group_sep = r.group, .decimal_sep = r.decimal, .grouping = r.grouping };
+    return .{ .group_sep = r.group, .decimal_sep = r.decimal, .grouping = r.grouping, .min_grouping = r.min_grouping };
 }
 
 /// Like `locale`, but with the locale's own default numbering system: its
@@ -205,6 +210,7 @@ pub fn localeNative(name: []const u8) ?Options {
         .group_sep = r.native_group,
         .decimal_sep = r.native_decimal,
         .grouping = r.grouping,
+        .min_grouping = r.min_grouping,
         .zero = cldr.systems[r.native].zero,
     };
 }
@@ -535,11 +541,10 @@ pub const FormatOptions = struct {
     /// Write group separators (Babel's `group_separator`). Ignored under
     /// `Grouping.none`.
     group: bool = true,
-    /// Group only when the integer part has at least `min_grouping` digits
-    /// more than the first group would need: CLDR's `minimumGroupingDigits`
-    /// (2 for pl, es, pt_PT: `1234` but `12 345`). 1 groups every number,
-    /// as Babel does; the CLDR value per locale is not in the table.
-    min_grouping: u8 = 1,
+    /// Overrides `Options.min_grouping`, the locale's own minimum (pl, es, it:
+    /// `1234` but `12 345`). 1 groups every number, as Babel does; null keeps
+    /// the locale's.
+    min_grouping: ?u8 = null,
     /// Babel and ICU round half-even; invoices usually want `.half_up`
     /// (`decimal`'s half away from zero).
     rounding: RoundingMode = .half_even,
@@ -547,7 +552,8 @@ pub const FormatOptions = struct {
 
 /// Write `d` the way `parse` reads it back under `opts`: Babel's
 /// `format_decimal(d, locale, format=<pattern>)` with the pattern's fraction
-/// digits from `f` (`12 345,5` under `locale("cs")`). Digits are `opts.zero`
+/// digits from `f` (`12 345,5` under `locale("cs")`), and CLDR's minimum for
+/// the first group, which Babel ignores and ICU applies (`1234` under `pl`). Digits are `opts.zero`
 /// (native with `localeNative`), the separators `opts.group_sep` and
 /// `opts.decimal_sep`, grouping `opts.grouping`. The minus is ASCII `-`, like
 /// Babel (CLDR's own minus symbol, U+2212 in sv/fi/nb, is not used). A value
@@ -576,7 +582,7 @@ pub fn format(w: *std.Io.Writer, d: Decimal, opts: Options, f: FormatOptions) st
     frac = frac[0..keep];
 
     const n = int_part.len;
-    const grouped = f.group and opts.grouping != .none and n >= firstGroupWidth(opts.grouping) + @max(f.min_grouping, 1);
+    const grouped = f.group and opts.grouping != .none and n >= firstGroupWidth(opts.grouping) + @max(f.min_grouping orelse opts.min_grouping, 1);
     for (int_part, 0..) |c, i| {
         if (grouped and i > 0 and isGroupBoundary(opts.grouping, n - i)) try w.writeAll(opts.group_sep);
         try writeDigit(w, c, opts.zero);
@@ -1109,6 +1115,7 @@ test "format: differential against Babel's format_decimal, and parse reads every
             .min_frac = try std.fmt.parseInt(u8, set.next().?, 10),
             .max_frac = try std.fmt.parseInt(u8, set.next().?, 10),
             .group = std.mem.eql(u8, set.next().?, "1"),
+            .min_grouping = 1, // Babel ignores CLDR's minimumGroupingDigits
         };
         const want = cols.next().?;
         const native = std.mem.endsWith(u8, full, ":native");
@@ -1141,6 +1148,30 @@ test "format: differential against Babel's format_decimal, and parse reads every
     try testing.expect(overflows < 400);
 }
 
+test "minimumGroupingDigits: CLDR's value by the locale's parents, the same with native digits" {
+    // values from CLDR 46 common/main; es_419 and pt_AO set theirs back to 1
+    const Case = struct { []const u8, u8 };
+    for ([_]Case{
+        .{ "en", 1 },    .{ "cs", 1 },    .{ "de_AT", 1 }, .{ "pl", 2 },    .{ "pl_PL", 2 }, .{ "es", 2 }, .{ "es_ES", 2 }, .{ "es_419", 1 },
+        .{ "es_MX", 1 }, .{ "pt", 1 },    .{ "pt_PT", 2 }, .{ "pt_MZ", 2 }, .{ "pt_AO", 1 }, .{ "it", 2 }, .{ "it-CH", 2 }, .{ "hu", 2 },
+        .{ "ru", 1 },    .{ "ru_UA", 2 }, .{ "ee", 3 },    .{ "ar_EG", 1 },
+    }) |c| {
+        try testing.expectEqual(c[1], locale(c[0]).?.min_grouping);
+        try testing.expectEqual(c[1], localeNative(c[0]).?.min_grouping);
+    }
+    var n: usize = 0;
+    for (cldr.rows) |r| n += @intFromBool(r.min_grouping != 1);
+    try testing.expectEqual(@as(usize, 50), n);
+    var buf: [32]u8 = undefined;
+    const ee = locale("ee").?;
+    try testing.expectEqualStrings("12345", try formatted(&buf, try Decimal.fromInt(12345), ee, .{}));
+    try testing.expectEqualStrings("123,456", try formatted(&buf, try Decimal.fromInt(123456), ee, .{}));
+    // either spelling reads back
+    const pl = locale("pl").?;
+    try testing.expectEqual((try Decimal.fromInt(1234)).raw, parse("1234", pl).?.raw);
+    try testing.expectEqual((try Decimal.fromInt(1234)).raw, parse("1\u{A0}234", pl).?.raw);
+}
+
 test "format: CLDR fraction digits, rounding, grouping kinds and minimumGroupingDigits" {
     var buf: [256]u8 = undefined;
     const cs = locale("cs").?;
@@ -1154,11 +1185,16 @@ test "format: CLDR fraction digits, rounding, grouping kinds and minimumGrouping
     // no negative zero; a negative value keeps its ASCII minus
     try testing.expectEqualStrings("0", try formatted(&buf, try Decimal.parse("-0.0004"), cs, .{}));
     try testing.expectEqualStrings("-0,001", try formatted(&buf, try Decimal.parse("-0.0005"), cs, .{ .rounding = .half_up }));
-    // minimumGroupingDigits: 2 leaves four-digit numbers alone (pl, es)
+    // minimumGroupingDigits: the locale's own, 2 leaves four-digit numbers alone
     const pl = locale("pl").?;
-    try testing.expectEqualStrings("1234", try formatted(&buf, try Decimal.fromInt(1234), pl, .{ .min_grouping = 2 }));
-    try testing.expectEqualStrings("12\u{A0}345", try formatted(&buf, try Decimal.fromInt(12345), pl, .{ .min_grouping = 2 }));
+    try testing.expectEqualStrings("1234", try formatted(&buf, try Decimal.fromInt(1234), pl, .{}));
+    try testing.expectEqualStrings("-1234,5", try formatted(&buf, try Decimal.parse("-1234.5"), pl, .{}));
+    try testing.expectEqualStrings("12\u{A0}345", try formatted(&buf, try Decimal.fromInt(12345), pl, .{}));
+    try testing.expectEqualStrings("1\u{A0}234\u{A0}567", try formatted(&buf, try Decimal.fromInt(1234567), pl, .{}));
+    // the caller's wins over it, in both directions
+    try testing.expectEqualStrings("1\u{A0}234", try formatted(&buf, try Decimal.fromInt(1234), pl, .{ .min_grouping = 1 }));
     try testing.expectEqualStrings("1\u{A0}234", try formatted(&buf, try Decimal.fromInt(1234), pl, .{ .min_grouping = 0 }));
+    try testing.expectEqualStrings("12345", try formatted(&buf, try Decimal.fromInt(12345), pl, .{ .min_grouping = 3 }));
     // grouping kinds
     try testing.expectEqualStrings("1,23,45,678", try formatted(&buf, try Decimal.fromInt(12345678), locale("en_IN").?, .{}));
     try testing.expectEqualStrings("-1,234", try formatted(&buf, try Decimal.fromInt(-1234), locale("en_IN").?, .{}));

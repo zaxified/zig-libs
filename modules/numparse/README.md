@@ -84,7 +84,7 @@ try numparse.format(&w, d, numparse.locale("cs").?, .{ .min_frac = 2, .max_frac 
 ```
 
 `FormatOptions`: `min_frac`/`max_frac` (default 0..3, CLDR's `#,##0.###`), `group`, `min_grouping`
-(CLDR's `minimumGroupingDigits`, 1 = always group, as Babel) and `rounding` (half-even by default, as
+(default the locale's CLDR `minimumGroupingDigits`: pl `1234`, `12 345`; 1 = always group) and `rounding` (half-even by default, as
 Babel and ICU). Native digits with `localeNative`. Checked against Babel's `format_decimal` on 11 154
 lines; `parse` reads every result back. The minus is ASCII `-`; no negative zero.
 
