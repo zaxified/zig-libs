@@ -2541,6 +2541,13 @@ pub const StreamOptions = struct {
     /// `Request.setReadDeadline` / `setWriteDeadline` answer
     /// `error.Unsupported`.
     control: ?*ConnControl = null,
+    /// Graceful stop of a connection served over the caller's own transport:
+    /// set it, from any thread, and the next response head to go out says
+    /// `Connection: close` and is the last. A response whose head is already
+    /// out stays as it is, and a request that follows it is still answered. A
+    /// connection waiting for a request does not see the flag: shut the
+    /// receive side of the transport down to end that wait.
+    draining: ?*const std.atomic.Value(bool) = null,
     /// Lend this connection its working memory one request at a time instead
     /// of taking the caller's for the whole connection. Null keeps the
     /// buffers passed to `serveStream`, which is what every caller did before
@@ -2660,6 +2667,13 @@ fn serveLoop(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers
         fireConnState(&opts, .idle);
     }
     fireConnState(&opts, .closed);
+}
+
+/// Whether the response being made ends the connection: the socket server
+/// says so (`ConnControl.mustClose`) or the caller does (`draining`).
+fn mustClose(opts: *const StreamOptions) bool {
+    if (opts.control) |c| if (c.mustClose()) return true;
+    return if (opts.draining) |d| d.load(.monotonic) else false;
 }
 
 /// Serve exactly one request that is already known to be arriving -- the
@@ -2956,7 +2970,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // response then needs a known length (`beginStreaming` closes when there
     // is none). `force_close` (per-connection request cap reached) also ends it.
     const keep_alive = (!head.http1_0 or head.connection_keep_alive) and !head.connection_close and !force_close and
-        !(if (opts.control) |c| c.mustClose() else false);
+        !mustClose(&opts);
 
     // Body cap, declared-length half: refuse before the handler runs (and
     // before any 100-continue invites the body onto the wire) — the nginx
@@ -3116,9 +3130,7 @@ fn serveOne(opts: StreamOptions, in: *Reader, out: *Writer, bufs: StreamBuffers,
     // A shutdown that began while the handler ran still gets its
     // `Connection: close` when the head has not gone out yet — Go decides
     // keep-alive when it writes the head, not when it reads the request.
-    if (opts.control) |c| if (!rw.sent_head and c.mustClose()) {
-        rw.close_connection = true;
-    };
+    if (!rw.sent_head and mustClose(&opts)) rw.close_connection = true;
     rw.end() catch {
         // Framing failed. When nothing hit the wire yet (e.g. the body did
         // not match a declared Content-Length), a 500 still fits; either
@@ -10312,6 +10324,46 @@ test "setReadDeadline/setWriteDeadline: Unsupported when served socket-free" {
     var chunk: [64]u8 = undefined;
     serveStream(.{ .handler = H.handle }, &in, &out, .{ .head = &head, .request_body = &rbody, .response_body = &resp, .chunk = &chunk });
     try testing.expect(std.mem.endsWith(u8, out.buffered(), "\r\n\r\nok"));
+}
+
+test "draining: the next head to go out says Connection: close and ends the connection" {
+    const H = struct {
+        fn handle(req: *Request, rw: *ResponseWriter) anyerror!void {
+            const flag: *std.atomic.Value(bool) = @ptrCast(@alignCast(req.context.?));
+            if (std.mem.eql(u8, req.path, "/during")) flag.store(true, .monotonic);
+            try rw.writeAll("ok");
+            if (std.mem.eql(u8, req.path, "/head-out")) {
+                try rw.flush();
+                flag.store(true, .monotonic);
+            }
+        }
+    };
+    const Case = struct { set_before: bool, first: []const u8, answers: usize, closes: usize };
+    for ([_]Case{
+        // Not draining at all: everything that was sent is answered.
+        .{ .set_before = false, .first = "/plain", .answers = 3, .closes = 0 },
+        .{ .set_before = true, .first = "/plain", .answers = 1, .closes = 1 },
+        .{ .set_before = false, .first = "/during", .answers = 1, .closes = 1 },
+        // The head leaves from inside the handler, so it has to know already.
+        .{ .set_before = true, .first = "/head-out", .answers = 1, .closes = 1 },
+        // Too late for the first answer; the second carries it.
+        .{ .set_before = false, .first = "/head-out", .answers = 2, .closes = 1 },
+    }) |c| {
+        errdefer std.debug.print("case {s} set_before={}\n", .{ c.first, c.set_before });
+        var flag: std.atomic.Value(bool) = .init(c.set_before);
+        var req_buf: [256]u8 = undefined;
+        const next = "GET /n HTTP/1.1\r\nHost: t\r\n\r\n";
+        var in: Reader = .fixed(try std.mem.print(&req_buf, "GET {s} HTTP/1.1\r\nHost: t\r\n\r\n" ++ next ++ next, .{c.first}));
+        var out_buf: [2048]u8 = undefined;
+        var out: Writer = .fixed(&out_buf);
+        var head: [512]u8 = undefined;
+        var rbody: [64]u8 = undefined;
+        var resp: [64]u8 = undefined;
+        var chunk: [64]u8 = undefined;
+        serveStream(.{ .handler = H.handle, .context = &flag, .draining = &flag }, &in, &out, .{ .head = &head, .request_body = &rbody, .response_body = &resp, .chunk = &chunk });
+        try testing.expectEqual(c.answers, std.mem.count(u8, out.buffered(), "HTTP/1.1 200 "));
+        try testing.expectEqual(c.closes, std.mem.count(u8, out.buffered(), "Connection: close\r\n"));
+    }
 }
 
 test "integration: request_timeout_ms bounds the WHOLE request even when no single stall does (F6)" {
