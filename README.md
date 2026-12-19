@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 297 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 298 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -289,10 +289,10 @@ those crypto and format modules are yours too without going looking.
 | Library | Filed here | Also worth reaching for from here (own library in brackets) |
 |---|---:|---|
 | `web` | 37 | [`netaddr`](modules/netaddr/README.md) (net) · [`zstd`](modules/zstd/README.md) (format) · [`entropy`](modules/entropy/README.md) (crypto) · [`rsa`](modules/rsa/README.md) (crypto) · [`regex`](modules/regex/README.md) (format) · [`oauthdevice`](modules/oauthdevice/README.md) (net) · [`protobuf`](modules/protobuf/README.md) (format) · [`p256`](modules/p256/README.md) (crypto) · [`keycodec`](modules/keycodec/README.md) (crypto) |
-| `net` | 87 | [`http`](modules/http/README.md) (web) · [`ramcache`](modules/ramcache/README.md) (storage) · [`resilience`](modules/resilience/README.md) (web) · [`kvtree`](modules/kvtree/README.md) (storage) · [`rsa`](modules/rsa/README.md) (crypto) · [`sasl`](modules/sasl/README.md) (crypto) · [`xml`](modules/xml/README.md) (web) · [`x509`](modules/x509/README.md) (crypto) · [`tlsclient`](modules/tlsclient/README.md) (crypto) · [`tlsserver`](modules/tlsserver/README.md) (crypto) · [`sphinx`](modules/sphinx/README.md) (crypto) · [`aesgcm`](modules/aesgcm/README.md) (crypto) · [`asn1ber`](modules/asn1ber/README.md) (format) |
+| `net` | 88 | [`http`](modules/http/README.md) (web) · [`ramcache`](modules/ramcache/README.md) (storage) · [`resilience`](modules/resilience/README.md) (web) · [`kvtree`](modules/kvtree/README.md) (storage) · [`rsa`](modules/rsa/README.md) (crypto) · [`sasl`](modules/sasl/README.md) (crypto) · [`xml`](modules/xml/README.md) (web) · [`x509`](modules/x509/README.md) (crypto) · [`tlsclient`](modules/tlsclient/README.md) (crypto) · [`tlsserver`](modules/tlsserver/README.md) (crypto) · [`sphinx`](modules/sphinx/README.md) (crypto) · [`aesgcm`](modules/aesgcm/README.md) (crypto) · [`asn1ber`](modules/asn1ber/README.md) (format) |
 | `storage` | 18 | [`lz4`](modules/lz4/README.md) (format) · [`zstd`](modules/zstd/README.md) (format) · [`crc32`](modules/crc32/README.md) (format) · [`crc32c`](modules/crc32c/README.md) (format) · [`crc64`](modules/crc64/README.md) (format) · [`hashdigest`](modules/hashdigest/README.md) (crypto) |
 | `crypto` | 100 | [`http`](modules/http/README.md) (web) · [`aescbc`](modules/aescbc/README.md) (web) · [`matrix-json`](modules/matrix-json/README.md) (format) · [`asn1ber`](modules/asn1ber/README.md) (format) |
-| `format` | 35 | [`http`](modules/http/README.md) (web) · [`decimal`](modules/decimal/README.md) (storage) |
+| `format` | 39 | [`http`](modules/http/README.md) (web) · [`decimal`](modules/decimal/README.md) (storage) |
 | `os` | 16 | [`framing`](modules/framing/README.md) (format) |
 <!-- END GENERATED: check-libs-table -->
 
@@ -303,9 +303,9 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 <!-- BEGIN GENERATED: check-portable-table (source: build.zig; regenerate with `zig build gen-portable-table`; do not hand-edit) -->
 ### Portability — claimed vs. verified
 
-Every one of the 294 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 294 modules — a linux64-only module has nothing further to show here.
+Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 298 modules — a linux64-only module has nothing further to show here.
 
-57 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 88 declared pairs, 87 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
+61 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 98 declared pairs, 97 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
 **A blank cell means the module never claimed that target.** That is a different fact from a `known-failing` cell next to it — one is an absent claim, the other is a claim currently broken and tracked — and this table exists so the two are never shown as the same thing.
 
@@ -329,6 +329,7 @@ Every one of the 294 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `diskusage` | compiles | — | — |
 | `dns` | compiles | — | — |
 | `encoding` | — | compiles | — |
+| `fontsubset` | compiles | compiles | compiles |
 | `framing` | compiles | — | — |
 | `hashdigest` | compiles | — | — |
 | `icmp` | compiles | — | — |
@@ -344,12 +345,14 @@ Every one of the 294 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `numparse` | — | compiles | — |
 | `numseries` | compiles | compiles | compiles |
 | `pathmtu` | compiles | — | — |
+| `pdfwrite` | compiles | compiles | compiles |
 | `pg` | compiles | compiles | compiles |
 | `pgcatalog` | compiles | compiles | compiles |
 | `pgerrcode` | compiles | compiles | compiles |
 | `pgexpr` | compiles | compiles | compiles |
 | `pgnotify` | compiles | compiles | — |
 | `pgpool` | compiles | compiles | compiles |
+| `plural` | — | compiles | — |
 | `probe` | compiles | — | — |
 | `procnet` | compiles | — | — |
 | `procrun` | — | compiles | — |
@@ -361,6 +364,7 @@ Every one of the 294 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `sealedbox` | compiles | — | — |
 | `sntp` | compiles | — | — |
 | `sort` | compiles | compiles | compiles |
+| `spayd` | compiles | compiles | compiles |
 | `stun` | compiles | — | — |
 | `tar` | compiles | — | — |
 | `traceroute` | compiles | — | — |
@@ -487,7 +491,7 @@ Every one of the 294 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`pg`](modules/pg/README.md) | 2 (S) | PostgreSQL client with libpq parity (in development): libpq's connection strings and files, TLS, SCRAM, OAuth and GSS, queries, pipelines, COPY, large objects, tracing; checked live against libpq | any | x509, tlsclient, keycodec, sasl, ldap, deadline, netaddr |
 | [`pgcatalog`](modules/pgcatalog/README.md) | 3? (H) | PostgreSQL catalog introspection over pg: tables and views, columns with type modifiers, defaults, identity/serial/generated, comments, collations, enum labels; primary key, unique, foreign-key (multi-column, actions) and check constraints; database encoding and text rules, the collation for a locale; SQLAlchemy Inspector as the model | any | pg |
 | [`pgerrcode`](modules/pgerrcode/README.md) | 3? (H) | PostgreSQL SQLSTATE codes by name: a constant per code, the condition name of a code, its class with the class's description, error/warning/success; generated from PostgreSQL's errcodes.txt (REL_19_0); Go's pgerrcode and psycopg.errors as the model | any | — |
-| [`pgexpr`](modules/pgexpr/README.md) | 4? (A) | A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server | any | decimal, datefmt |
+| [`pgexpr`](modules/pgexpr/README.md) | 3? (H) | A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server | any | decimal, datefmt |
 | [`pgnotify`](modules/pgnotify/README.md) | 3? (H) | PostgreSQL LISTEN that stays up over pg: its own connection, LISTEN on every channel, each NOTIFY to a handler, reconnect with a growing pause and LISTEN again, a connected event to catch up on, idle ticks on the same session; jackc/pgxlisten as the model | any | pg |
 | [`pgpool`](modules/pgpool/README.md) | 2 (S,E) | PostgreSQL connection pool over pg: min/max size, fair waiters with a deadline, lifetime and idle limits, a ping after idleness, rollback or close on release, reconnect backoff; pgxpool and psycopg_pool as the model | any | pg |
 | [`pgrepl`](modules/pgrepl/README.md) | 2 (S) | PostgreSQL streaming replication over `pg`: replication slots, START_REPLICATION, TIMELINE_HISTORY and BASE_BACKUP, XLogData/keepalive/standby status messages, and the pgoutput logical decoding format (protocol 1–4, streaming and two-phase); pglogrepl's shape | any | pg, pgtypes |
@@ -706,7 +710,7 @@ Every one of the 294 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`csvstream`](modules/csvstream/README.md) | 2 (S,E,P) | Streaming RFC 4180 CSV reader that preserves byte offsets, with bounded memory regardless of file size. | any | — |
 | [`datefmt`](modules/datefmt/README.md) | 1 | Civil calendar, token-based date/time parse/format, CLDR locale date formats, RFC 3339/5322/HTTP dates, Go-style durations and calendar arithmetic, correct before 1970. | any | — |
 | [`encoding`](modules/encoding/README.md) | 2 (S,E,P) | Text decoding to and from UTF-8: every WHATWG single-byte code page plus DOS CP437/850/852 and custom pages, the CJK encodings (`encoding.cjk`: Shift_JIS, EUC-JP, ISO-2022-JP, EUC-KR, gb18030, GBK, Big5), UTF-8, UTF-16 and UTF-32 with BOM sniffing, streaming decoder and encoder, caller-buffer API, unmappable modes, fatal mode (WHATWG semantics). | any | — |
-| [`fontsubset`](modules/fontsubset/README.md) | 4? (A) | TrueType (glyf) font reader and subsetter for embedding fonts in documents: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; typst's subsetter as the model, fontTools as the oracle | any | — |
+| [`fontsubset`](modules/fontsubset/README.md) | 3? (H,P) | TrueType (glyf) font reader and subsetter for embedding fonts in documents: cmap (formats 4 and 12), advance widths, vertical metrics, PostScript name, embedding permission, TTC faces, and a subset of the glyphs used, renumbered in their order of use, with the components of composite glyphs, hinting kept or dropped; typst's subsetter as the model, fontTools as the oracle | any | — |
 | [`framing`](modules/framing/README.md) | 2 (S) | Length-prefixed stream framing (`writeFrame`/`readFrame`) plus a generic JSON tagged-union envelope codec. | any | jsontext |
 | [`ini`](modules/ini/README.md) | 2 (S,E,P) | INI reader and layout-preserving writer — sections, key = value, comments, typed getters, [DEFAULT] and interpolation; Python configparser and Desktop Entry (GKeyFile) dialects. | any | — |
 | [`inputmask`](modules/inputmask/README.md) | 3? (E,H) | Pattern input masks in Microsoft Access InputMask syntax ((000) 000-0000, >L0L 0L0, quoted and escaped literals, the stored-literals and placeholder sections) and the overtype editing state of a one-line field: typing per position with literals skipped, Backspace/Delete, required vs optional positions, the stored value with or without literals and read back; Access InputMask as the model | any | unitext |
@@ -718,12 +722,13 @@ Every one of the 294 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`lzma`](modules/lzma/README.md) | 2 (S,P) | LZMA1, LZMA2 and the .xz / .lzma containers: streaming decoder with a dictionary cap, and a liblzma-compatible encoder | any | crc64 |
 | [`matrix-json`](modules/matrix-json/README.md) | 3 (S,P) | Matrix JSON layer: canonical JSON (exact integers, duplicate keys refused), signed JSON (sign, add, strict verify) and the identifier grammar (user, room, event, alias, server name, mxc, key IDs), and matrix: URIs / matrix.to links. | any | jsontext, ct25519, netaddr |
 | [`numparse`](modules/numparse/README.md) | 1 | Locale-aware grouped-number parsing (thousands/decimal separators) into an exact `decimal.Decimal`, and formatting back. | any | decimal |
-| [`pdfwrite`](modules/pdfwrite/README.md) | 4? (A) | PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information; streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model | any | fontsubset |
+| [`pdfwrite`](modules/pdfwrite/README.md) | 3? (E,H,P) | PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information; streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model | any | fontsubset |
+| [`plural`](modules/plural/README.md) | 3? (A,H,P) | CLDR plural rules: the cardinal (1 day, 2 days) and ordinal (1st, 2nd) category of a number in 220 languages, decimals and compact exponents included; table-driven, no allocation. | any | — |
 | [`protobuf`](modules/protobuf/README.md) | 3 (S,E,H,P) | Protocol Buffers wire format (proto3) codec — schema derived at comptime from Zig structs (oneof, map, well-known types incl. Any/Struct), no `.proto` compiler; untrusted-input hardened. | any | — |
 | [`qr`](modules/qr/README.md) | 3 (S,E,H,P) | QR Code encoder and decoder (ISO/IEC 18004 model 2) — versions 1–40, levels L/M/Q/H, numeric/alphanumeric/byte modes, Reed-Solomon error correction, structured append; SVG and terminal renderers, allocation-free. | any | — |
 | [`qrscan`](modules/qrscan/README.md) | 4 (S) | Locate a QR symbol in a grayscale image (luma + stride, camera or canvas) at any rotation and moderate tilt, and sample it into a `qr.Matrix`; block-adaptive binarisation, connected-component finder location, allocation-free. | any | qr |
 | [`regex`](modules/regex/README.md) | 2 (P) | RE2-syntax regular expressions at parity with Go regexp — linear time, comptime compile, alloc-free match | any | unitext |
-| [`spayd`](modules/spayd/README.md) | 4? (A) | SPAYD (Short Payment Descriptor, the Czech/Slovak "QR Platba" text): write with every field checked (IBAN mod 97, symbols, lengths, amount), parse with percent-decoding and checksum, and Czech/Slovak domestic account numbers (mod 11) to IBAN | any | — |
+| [`spayd`](modules/spayd/README.md) | 3? (E,H) | SPAYD (Short Payment Descriptor, the Czech/Slovak "QR Platba" text): write with every field checked (IBAN mod 97, symbols, lengths, amount), parse with percent-decoding and checksum, and Czech/Slovak domestic account numbers (mod 11) to IBAN | any | — |
 | [`tar`](modules/tar/README.md) | 2 (S,P) | ustar/GNU tar reader+writer (preserves uid/gid/mtime) + gzip. | any (packer: linux) | — |
 | [`tz`](modules/tz/README.md) | 2 (S,E,P) | IANA time-zone offset lookup — zone name → UTC offset/DST/abbreviation at a given instant (598 zones + POSIX-TZ footer). | any | datefmt |
 | [`unitext`](modules/unitext/README.md) | 3 (S) | Unicode text algorithms on UTF-8: full case mapping (lower/upper/title/capitalize/swapcase/casefold), NFC/NFD/NFKC/NFKD normalization, unaccent, Python-str classification, IDNA, stringprep/SASLprep; Unicode 18.0.0 | any | — |

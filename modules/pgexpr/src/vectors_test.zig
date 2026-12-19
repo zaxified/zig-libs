@@ -61,7 +61,7 @@ test "a live server's answers" {
         const src = it.rest();
         checked += 1;
         const got = answer(arena.allocator(), src, cols.items, row);
-        if (!agree(got, type_name, want)) {
+        if (!agree(got, type_name, want) or (got == .text_order and !ordersText(src))) {
             wrong += 1;
             if (wrong <= 25) std.debug.print("{s}\n   row {s}: server {s} {s}, here {s}\n", .{ src, first, type_name, want, got.text(arena.allocator()) });
         }
@@ -100,13 +100,24 @@ fn answer(arena: std.mem.Allocator, src: []const u8, cols: []const root.Column, 
     return .{ .value = .{ .type = e.type, .text = if (t) |s| arena.dupe(u8, s) catch return .{ .failed = error.OutOfMemory } else null } };
 }
 
+/// Whether the expression has anything that asks for an order.
+fn ordersText(src: []const u8) bool {
+    for ([_][]const u8{ "greatest", "least", "GREATEST", "LEAST", "between", "BETWEEN" }) |w| if (std.mem.find(u8, src, w) != null) return true;
+    for (src, 0..) |c, i| switch (c) {
+        '<' => if (i + 1 == src.len or src[i + 1] != '>') return true,
+        '>' => if (i == 0 or src[i - 1] != '<') return true,
+        else => {},
+    };
+    return false;
+}
+
 fn agree(got: Answer, type_name: []const u8, want: []const u8) bool {
     if (got == .text_order) return true;
     switch (want[0]) {
         '!' => {
             const state = want[1..];
-            // a class 42 error is a refusal before anything is computed
-            if (std.mem.startsWith(u8, state, "42")) return got == .refused;
+            // a class 42 error, or a size no type has, is a refusal before anything is computed
+            if (std.mem.startsWith(u8, state, "42") or std.mem.eql(u8, state, "22023")) return got == .refused;
             const e: anyerror = switch (got) {
                 .refused => |e| e,
                 .failed => |e| e,

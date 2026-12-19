@@ -370,6 +370,7 @@ pub const module_list = [_]Module{
     .{ .name = "fontsubset", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // TrueType (glyf) reader and subsetter for embedding fonts in documents
     .{ .name = "pdfwrite", .libs = &.{"format"}, .deps = &.{"fontsubset"}, .test_deps = &.{"testkit"} }, // PDF 1.7 writer: text in embedded fonts, lines, images, links, bookmarks
     .{ .name = "spayd", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // Short Payment Descriptor: the text of Czech/Slovak payment QR codes
+    .{ .name = "plural", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // CLDR plural rules: the cardinal and ordinal category of a number in a language
     .{ .name = "inputmask", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // Access InputMask pattern masks and a field's overtype editing state
     .{ .name = "pgexpr", .libs = &.{"net"}, .deps = &.{ "decimal", "datefmt" }, .test_deps = &.{"testkit"} }, // a subset of PostgreSQL scalar expressions computed on the client; decimal: numeric; datefmt: the calendar
     .{ .name = "argsafe", .libs = &.{"os"}, .test_deps = &.{"testkit"} },

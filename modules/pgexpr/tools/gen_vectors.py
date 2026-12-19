@@ -37,6 +37,44 @@ NUMS = ["0.5", "1.0", "2.50", "0.335", ".1", "3.", "1e3", "1.5e-3", "12345678901
 TEXTS = ["''", "'abc'", "'a'", "'x'", "'1'", "'kůň'", "' a '", "'it''s'", "E'a\\\\b'", "'ABC'", "'12.50'", "'true'"]
 PATTERNS = ["'a%'", "'%b%'", "'_bc'", "'%'", "''", "'a\\_b%'", "'%X%X_'", "'a__'", "'k_ň'", "'%\\\\b'", "'abc'", "'a%c'", "'b\\'"]
 DATES = ["'2026-01-31'::date", "DATE '2024-02-29'", "CAST('2000-01-01' AS date)"]
+
+
+def late(text, kind):
+    """A literal converted while computing, not while the text is read."""
+    return f"('{text}' || left(t, 0))::{kind}"
+
+
+# Where a rule changes: asked over every row. No error may hide in a part the
+# server computes ahead of time but never reaches.
+EDGES = [
+    # the lexer and the precedences
+    "i >-1", "i >+1", "i !=-1", "E'it''s' || t", "t || E'a'", "t || i + 1", "t || i - 1", "t || i * 2", "12ab", "* 5", "1.2.3", "i 5",
+    "-2147483648", "-9223372036854775808", "- 9223372036854775808", "-(2147483648)", "-i::numeric", "-t", "i & ", "not b and c", "not b = c",
+    "b ISNULL", "t NOTNULL", "i < 1 IS NULL = false", "t LIKE 'a%' = ANY (ARRAY[true, false]) IN (true)", "b IS DISTINCT FROM c",
+    "b IS DISTINCT FROM c IS NULL", "b IS DISTINCT FROM c ISNULL", "b IS DISTINCT FROM c NOTNULL", "b IS DISTINCT FROM c AND b",
+    "i BETWEEN 1 AND 2 LIKE 'a'", "t LIKE 'a' LIKE 'b'", "i BETWEEN 1 AND 2 IN (true)", "i < 1 < 2", "i IS 5",
+    # types
+    "t = 'abc'", "t <> 'abc'", "coalesce(t, 'x')", "i + '1'", "'1' + i", "d - '2026-01-01'", "'2026-02-01' - d", "b::boolean", "d::date", "i::integer",
+    "nullif(i, p)", "nullif('12', i)", "nullif(s, l)", "nullif(l, s)", "p::numeric(1)", "0.5::numeric(1)", "n::numeric(1000)", "p::numeric(0)",
+    "p::numeric(1001)", "i::int4(3)", "t::text(3)", "t::varchar(3, 2)", "t::varchar(0)", "i = t", "d = t", "b = i", "case when i then 1 end",
+    # functions
+    "length(i)", "length(b)", "length()", "length(t, t)", "left(i, 1)", "left(t, 9000000000)", "left(t)", "left(t, '2')", "round(p, '1')", "round(t)",
+    "round(p, 1.0)", "round(p, l)", "round()", "round(p, 1, 1)", "floor(p, 1)", "abs()", "abs(i, i)", "abs(t)", "mod(i)", "mod(i, 2, 3)", "btrim(i)",
+    "btrim(t, t, t)", "trim(from ' a ')", "trim(from t)", "extract(year from t)", "extract(year from '0001-12-31 BC'::date)",
+    "extract(year from '0044-03-15 BC'::date)", "length('1e1000'::numeric::text)", "greatest(b, c)", "coalesce()",
+    # where a list stops
+    "i IN (1 / (i - i), abs(7), 3)", "i IN (1 / (i - i), CASE WHEN true THEN 7 END, 3)", "i IN (i, CASE WHEN 1 / (i - i) > 0 THEN 1 END, 3, 4)",
+    "i IN (i, CASE WHEN false THEN 1 ELSE 1 / (i - i) END, 3, 4)", "i IN (i, CASE WHEN true THEN 1 / (i - i) END, 3, 4)",
+    # LIKE
+    "'abc' LIKE 'ab%bc'", "t LIKE '%Xc'", "t LIKE '%bX%c'", "'a_b' LIKE 'a\\_b'", "'abc' LIKE 'a\\_c'", "t LIKE 'abc\\'", "t || 'd' LIKE 'abc\\'",
+    # text to value
+    *[late(x, "boolean") for x in ("true", "t", "yes", "ye", "on", "o", "1", "false", "fals", "no", "n", "of", "off", "0", " on ", "", "falsee", "2")],
+    *[late(x, "integer") for x in ("1.5", "x1", "1-2", "-", " 12 ", "+5", "", "2147483648", "-2147483648")],
+    *[late(x, "numeric") for x in ("1.5e2", "1e", ".", "x", "1-2", " 1.50 ")],
+    *[late(x, "date") for x in ("1000000-01-01", "0000-01-01", "2026-00-10", "2026-13-10", "2026-01-00", "2026-02-29", "2024-02-29", "4714-11-24 BC",
+                                "4714-11-23 BC", "5874897-12-31", "5874898-01-01", "0001-01-01 BC")],
+    late("5874897-12-31", "date") + " + 1", late("4714-11-24 BC", "date") + " - 1",
+]
 SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date"}
 
 # A literal stands between \x01 and \x03, its type after \x02: plain() drops the
@@ -260,7 +298,7 @@ def main():
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "../src/testdata/vectors.tsv"))
     a = ap.parse_args()
     g = Gen(a.seed)
-    exprs = []
+    exprs = [(e, e, False) for e in EDGES]
     for k in range(a.count):
         if k % 12 == 11:
             e, boolean = g.wrong(), False
@@ -280,7 +318,8 @@ def main():
     sql += ["CREATE TABLE y AS SELECT k, 0 AS o, e, u FROM x;",
             "INSERT INTO y SELECT k, 1, printed(e), u FROM x WHERE cond;",
             "\\pset format unaligned", "\\pset tuples_only on", "SELECT 'server ' || current_setting('server_version');",
-            "SELECT r || E'\\t' || a || E'\\t' || e FROM y, LATERAL (SELECT (k + o) % 6 AS r UNION SELECT (k + o + 1 + k / 6 % 5) % 6) rr,"
+            "SELECT r || E'\\t' || a || E'\\t' || e FROM y, LATERAL (SELECT (k + o) % 6 AS r UNION SELECT (k + o + 1 + k / 6 % 5) % 6"
+            f" UNION SELECT generate_series(0, 5) WHERE k < {len(EDGES)}) rr,"
             " LATERAL (SELECT answer(r, e) AS a, answer(r, u) AS b OFFSET 0) z WHERE e IS NOT NULL AND length(e) <= 600 AND length(a) < 300"
             " AND split_part(a, E'\\t', 2) = split_part(b, E'\\t', 2) ORDER BY k, o, r;",
             "ROLLBACK;"]

@@ -663,6 +663,124 @@ fn tableOf(data: []const u8, name: *const [4]u8) ![]const u8 {
     return dir.need(name);
 }
 
+/// The fixture with one field of a table changed, parsed and given up.
+fn parsePatched(name: *const [4]u8, off: usize, v: u16) !Font {
+    const bytes = try testing.allocator.dupe(u8, fixture);
+    defer testing.allocator.free(bytes);
+    put(u16, bytes, @intFromPtr((try tableOf(fixture, name)).ptr) - @intFromPtr(fixture.ptr) + off, v);
+    return .parse(bytes, 0); // only its numbers may be looked at
+}
+
+/// The same with a table's record in the directory changed.
+fn parseRecord(name: *const [4]u8, new_name: *const [4]u8, cut: u32) !Font {
+    const bytes = try testing.allocator.dupe(u8, fixture);
+    defer testing.allocator.free(bytes);
+    const rec = std.mem.find(u8, bytes, name).?;
+    bytes[rec..][0..4].* = new_name.*;
+    put(u32, bytes, rec + 12, try at(u32, bytes, rec + 12) - cut);
+    return .parse(bytes, 0);
+}
+
+test "the limits of a font's numbers" {
+    for ([_]u16{ 16, 16384 }) |upem| try testing.expectEqual(upem, (try parsePatched("head", 18, upem)).units_per_em);
+    for ([_]u16{ 15, 16385 }) |upem| try testing.expectError(error.Malformed, parsePatched("head", 18, upem));
+    // `subset` copies all 54 bytes of `head`
+    try testing.expectError(error.Malformed, parseRecord("head", "head", @intCast((try tableOf(fixture, "head")).len - 53)));
+    // `loca` has an entry more than there are glyphs
+    const f: Font = try .parse(fixture, 0);
+    const entry: u32 = if (f.long_loca) 4 else 2;
+    const spare: u32 = @intCast(f.loca.len - (@as(usize, f.glyph_count) + 1) * entry);
+    _ = try parseRecord("loca", "loca", spare);
+    try testing.expectError(error.Malformed, parseRecord("loca", "loca", spare + entry));
+    // more advances than glyphs, though the table holds them
+    try testing.expect(f.metric_count > 2);
+    try testing.expectError(error.Malformed, parsePatched("maxp", 4, f.metric_count - 1));
+    _ = try parsePatched("maxp", 4, f.metric_count);
+    // either of the PostScript tables names the reason
+    for ([_]*const [4]u8{ "CFF ", "CFF2" }) |name| try testing.expectError(error.CffOutlines, parseRecord("glyf", name, 0));
+    // the heights came with version 2 of OS/2
+    const two = try parsePatched("OS/2", 0, 2);
+    try testing.expectEqual(f.x_height.?, two.x_height.?);
+    try testing.expectEqual(f.cap_height.?, two.cap_height.?);
+    const one = try parsePatched("OS/2", 0, 1);
+    try testing.expect(one.x_height == null and one.cap_height == null);
+}
+
+test "a font with the basic plane's map only" {
+    const bytes = try testing.allocator.dupe(u8, fixture);
+    defer testing.allocator.free(bytes);
+    const cmap = bytes[@intFromPtr((try tableOf(fixture, "cmap")).ptr) - @intFromPtr(fixture.ptr) ..];
+    for (0..try at(u16, cmap, 2)) |i| {
+        if (try at(u16, cmap, try at(u32, cmap, 8 + i * 8)) == 12) put(u16, cmap, 4 + i * 8, 9); // no such platform
+    }
+    const f: Font = try .parse(bytes, 0);
+    try testing.expectEqual(.segments, f.cmap.?.format);
+    try testing.expectEqual(@as(?u16, 2), f.glyph('A'));
+    try testing.expectEqual(@as(?u16, null), f.glyph(0x1f600));
+}
+
+test "a character whose glyph the font does not have" {
+    var f: Font = try .parse(fixture, 0);
+    const a = f.glyph('A').?;
+    f.glyph_count = a + 1;
+    try testing.expectEqual(@as(?u16, a), f.glyph('A'));
+    f.glyph_count = a;
+    try testing.expectEqual(@as(?u16, null), f.glyph('A'));
+}
+
+test "names: wide, odd, at the end of the table, after an empty one" {
+    const name = struct {
+        fn of(s: []const u8, wide: bool) ?[]const u8 {
+            const S = struct {
+                var buf: [4]u8 = undefined;
+            };
+            return asciiName(s, wide, &S.buf);
+        }
+    }.of;
+    try testing.expectEqualStrings("AB", name("\x00A\x00B", true).?);
+    try testing.expectEqualStrings("ABCD", name("ABCD", false).?);
+    try testing.expect(name("ABCDE", false) == null and name("", false) == null);
+    try testing.expect(name("\x00A\x00", true) == null);
+    try testing.expect(name("\x00A\x01B", true) == null);
+
+    // two records, platform 1: an empty string where the table ends, "Ab" before it
+    var t: [32]u8 = @splat(0);
+    put(u16, &t, 2, 2);
+    put(u16, &t, 4, 30);
+    for ([_][3]u16{ .{ 6, 0, 2 }, .{ 18, 2, 0 } }) |r| {
+        put(u16, &t, r[0], 1);
+        put(u16, &t, r[0] + 6, 6);
+        put(u16, &t, r[0] + 8, r[1]);
+        put(u16, &t, r[0] + 10, r[2]);
+    }
+    t[30..32].* = "Ab".*;
+    var buf: [63]u8 = undefined;
+    try testing.expectEqualStrings("Ab", (try findName(&t, 6, &buf)).?);
+    put(u16, &t, 18 + 8, 3);
+    try testing.expectError(error.Malformed, findName(&t, 6, &buf));
+}
+
+test "equal advances at the end are written once" {
+    const gpa = testing.allocator;
+    const f: Font = try .parse(fixture, 0);
+    var set: GlyphSet = try .init(gpa);
+    defer set.deinit(gpa);
+    for ("AB") |c| _ = try set.add(gpa, f.glyph(c).?);
+    try testing.expectEqual(f.advance(2), f.advance(3));
+    const got = try subset(gpa, &f, &set, .{});
+    defer gpa.free(got);
+    try testing.expectEqual(2, (try Font.parse(got, 0)).metric_count);
+    try testing.expectEqual(2 * 4 + 2, (try tableOf(got, "hmtx")).len);
+}
+
+test "glyphs without outlines" {
+    const f: Font = try .parse(fixture, 0);
+    try testing.expectEqual(0, (try f.outline(f.glyph(' ').?)).len);
+    const none: [10]u8 = @splat(0); // no contours, only the box
+    try testing.expect(try Components.init(&none) == null);
+    try testing.expectError(error.Malformed, Components.init(none[0..9]));
+}
+
 test "characters, advances and left side bearings as fontTools reads them" {
     const f: Font = try .parse(fixture, 0);
     var lines = std.mem.tokenizeScalar(u8, @embedFile("testdata/glyphs.tsv"), '\n');
@@ -709,6 +827,7 @@ test "metrics, names and permission" {
     try testing.expect(f.embedding.allowsSubset());
     var buf: [63]u8 = undefined;
     try testing.expectEqualStrings("Fixture-SemiBold", f.postscriptName(&buf).?);
+    try testing.expectEqualStrings("Fixture-SemiBold", f.postscriptName(buf[0..16]).?);
     try testing.expectEqual(@as(?[]const u8, null), f.postscriptName(buf[0..15]));
 }
 
@@ -721,6 +840,8 @@ test "a width in thousandths of the em is rounded" {
     try testing.expectEqual(293, f.advanceMille(a)); // 292.97
     f.units_per_em = 2000;
     try testing.expectEqual(300, f.advanceMille(a));
+    f.units_per_em = 1777;
+    try testing.expectEqual(338, f.advanceMille(a)); // 337.65
 }
 
 /// The glyphs of the goldens, with every component, in ascending order.
@@ -773,17 +894,22 @@ test "the file: directory sorted, sums right, tables aligned" {
     try testing.expectEqual(3, try at(u16, got, 8));
     try testing.expectEqual(16, try at(u16, got, 10));
     var last: [4]u8 = @splat(0);
+    var padding: usize = 0;
     for (0..9) |i| {
         const rec = got[12 + i * 16 ..][0..16];
         try testing.expect(std.mem.order(u8, &last, rec[0..4]) == .lt);
         last = rec[0..4].*;
         const off = try at(u32, rec, 8);
         try testing.expectEqual(0, off % 4);
-        const padded = std.mem.alignForward(usize, try at(u32, rec, 12), 4);
+        const len = try at(u32, rec, 12);
+        const padded = std.mem.alignForward(usize, len, 4);
+        for (got[off + len .. off + padded]) |b| try testing.expectEqual(0, b);
+        padding += padded - len;
         var sum = checksum(got[off..][0..padded]);
         if (std.mem.eql(u8, rec[0..4], "head")) sum -%= try at(u32, got, off + 8);
         try testing.expectEqual(try at(u32, rec, 4), sum);
     }
+    try testing.expect(padding > 0);
 }
 
 test "ids follow the order of use and components come behind" {
@@ -938,6 +1064,9 @@ test "permission to embed" {
     try testing.expectEqual(E{ .level = .preview_and_print }, E.fromFsType(4));
     try testing.expectEqual(E{ .level = .editable }, E.fromFsType(8));
     try testing.expectEqual(E{ .level = .preview_and_print }, E.fromFsType(6)); // the least strict
+    // bit 0 is reserved and says nothing
+    try testing.expectEqual(E{ .level = .installable }, E.fromFsType(1));
+    try testing.expectEqual(E{ .level = .restricted }, E.fromFsType(3));
     try testing.expect(E.fromFsType(4).allowsSubset());
     for ([_]u16{ 2, 0x100, 0x200 }) |fs| {
         const gpa = testing.allocator;
@@ -972,7 +1101,8 @@ test "glyphs that are not there, components in a circle, outlines that overlap" 
     var set: GlyphSet = try .init(gpa);
     defer set.deinit(gpa);
     gpa.free(try subset(gpa, &f, &set, .{}));
-    put(u16, &glyf, 12, 1); // a component the font does not have
+    put(u16, &glyf, 12, 1); // a component the font does not have, though `loca` goes on
+    put(u16, &loca, 4, 8);
     try testing.expectError(error.Malformed, subset(gpa, &f, &set, .{}));
     // two glyphs, both all of the bytes
     put(i16, &glyf, 0, 0);

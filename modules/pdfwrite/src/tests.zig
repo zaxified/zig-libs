@@ -47,7 +47,9 @@ pub const File = struct {
             if (!std.mem.startsWith(u8, bytes[o.*..], start)) return error.TablePointsElsewhere;
             if (i > 0 and bytes[o.* - 1] != '\n') return error.ObjectInsideALine;
         }
-        if (!std.mem.startsWith(u8, rest[count * 20 ..], "trailer\n")) return error.NoTrailer;
+        var size_buf: [48]u8 = undefined;
+        const trailer = try std.mem.print(&size_buf, "trailer\n<< /Size {d} ", .{count});
+        if (!std.mem.startsWith(u8, rest[count * 20 ..], trailer)) return error.NoTrailer;
         return .{ .bytes = bytes, .offsets = offsets };
     }
 
@@ -371,6 +373,8 @@ test "a link" {
     }.draw);
     defer m.deinit();
     const id = try m.file.ref(5, "/Annots ");
+    var buf: [32]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, try m.file.after(5, "/Annots "), try std.mem.print(&buf, "[{d} 0 R ] >>", .{id})));
     try testing.expectEqualStrings("<< /Type /Annot /Subtype /Link /F 4 /Border [0 0 0] /Rect [10 75 40 80 ] /A << /S /URI /URI (https://example.org/a\\(b\\)) >> >>", m.file.object(id));
 }
 
@@ -424,7 +428,10 @@ test "the header of a JPEG" {
     try testing.expectEqual(pdf.JpegInfo{ .width = 517, .height = 258, .channels = 3 }, try pdf.jpegInfo(&jpeg_head));
     var b = jpeg_head;
     b[18] = 1;
+    try testing.expectError(error.BadImage, pdf.jpegInfo(&b)); // the length is three channels'
+    b[12] = 11;
     try testing.expectEqual(1, (try pdf.jpegInfo(&b)).channels);
+    _ = try pdf.jpegInfo(jpeg_head[0..28]); // nothing behind the header
     const bad = [_]struct { usize, u8 }{
         .{ 18, 4 }, // CMYK
         .{ 18, 0 },
@@ -447,8 +454,8 @@ test "the header of a JPEG" {
     b[15] = 0;
     try testing.expectError(error.BadImage, pdf.jpegInfo(&b));
     for (0..28) |n| try testing.expectError(error.BadImage, pdf.jpegInfo(jpeg_head[0..n]));
-    // a Huffman table and markers without a length before the header
-    const more = [_]u8{ 0xff, 0xd8, 0xff, 0xc4, 0, 3, 0, 0xff, 0x01, 0xff, 0xd0 } ++ jpeg_head[10 - 1 ..].*;
+    // an empty comment, a Huffman table and markers without a length before the header
+    const more = [_]u8{ 0xff, 0xd8, 0xff, 0xfe, 0, 2, 0xff, 0xc4, 0, 3, 0, 0xff, 0x01, 0xff, 0xd0 } ++ jpeg_head[10 - 1 ..].*;
     try testing.expectEqual(517, (try pdf.jpegInfo(&more)).width);
 }
 
@@ -467,7 +474,7 @@ test "what is not a number, text that is not UTF-8" {
     defer d.deinit();
     const font = try d.addFont(fixture, 0);
     for ([_]f64{ std.math.nan(f64), std.math.inf(f64), 2e9, 0, -1 }) |v|
-        try testing.expectError(error.BadNumber, d.addPage(.{ .w = v, .h = 10 }));
+        for ([_]pdf.Size{ .{ .w = v, .h = 10 }, .{ .w = 10, .h = v } }) |s| try testing.expectError(error.BadNumber, d.addPage(s));
     var p = try d.addPage(.a4);
     defer p.deinit();
     const nan = std.math.nan(f64);
@@ -501,6 +508,9 @@ test "numbers as PDF writes them" {
 test "page sizes" {
     try testing.expectApproxEqAbs(595.2756, pdf.Size.a4.w, 1e-4);
     try testing.expectApproxEqAbs(841.8898, pdf.Size.a4.h, 1e-4);
+    var mm: f64 = 254; // not known at compile time
+    _ = &mm;
+    try testing.expectEqual(pdf.Size{ .w = 720, .h = 1440 }, pdf.Size.mm(mm, 2 * mm));
     const l = pdf.Size.a4.landscape();
     try testing.expectEqual(pdf.Size.a4.w, l.h);
     try testing.expectEqual(pdf.Size.a4.h, l.w);
@@ -698,6 +708,72 @@ test "an address is ASCII, percent-coded where it has to be" {
     try p.end();
     try d.finish();
     try testing.expect(std.mem.find(u8, out.written(), "/URI (http://a.cz/%C4%8D%20\\(1\\)\\\\%0A%20~%7F)") != null);
+}
+
+test "the writer is flushed and the document named after its bytes" {
+    const Sink = struct {
+        w: std.Io.Writer,
+        got: std.ArrayList(u8) = .empty,
+
+        fn drain(w: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const s: *@This() = @fieldParentPtr("w", w);
+            s.got.appendSlice(testing.allocator, w.buffered()) catch return error.WriteFailed;
+            w.end = 0;
+            var n: usize = 0;
+            for (data, 1..) |d, i| for (0..if (i == data.len) splat else 1) |_| {
+                s.got.appendSlice(testing.allocator, d) catch return error.WriteFailed;
+                n += d.len;
+            };
+            return n;
+        }
+    };
+    var ids: [2][32]u8 = undefined;
+    for (&ids, 0..) |*id, i| {
+        var buf: [16384]u8 = undefined; // the whole document: only a flush lets it out
+        var sink: Sink = .{ .w = .{ .buffer = &buf, .vtable = &.{ .drain = Sink.drain } } };
+        defer sink.got.deinit(testing.allocator);
+        var d: pdf.Document = try .init(testing.allocator, &sink.w, .{ .title = if (i == 0) "a" else "b" });
+        defer d.deinit();
+        try d.finish();
+        try testing.expect(std.mem.endsWith(u8, sink.got.items, "%%EOF\n"));
+        id.* = sink.got.items[std.mem.find(u8, sink.got.items, "/ID [<").? + 6 ..][0..32].*;
+    }
+    try testing.expect(!std.mem.eql(u8, &ids[0], &ids[1]));
+}
+
+test "room for a character each time, the letters before a font's name" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{});
+    defer d.deinit();
+    const font = try d.addFont(fixture, 0);
+    d.fonts.items[0].chars.shrinkAndFree(testing.allocator, 1);
+    var p = try d.addPage(.a4);
+    defer p.deinit();
+    try p.text(.{ .font = font, .size = 10 }, 0, 10, "ABx");
+    try p.end();
+    try d.finish();
+    const tag = out.written()[std.mem.find(u8, out.written(), "/BaseFont /").? + 11 ..][0..7];
+    try testing.expectEqual('+', tag[6]);
+    try testing.expect(!std.mem.allEqual(u8, tag[0..6], tag[0]));
+}
+
+test "the first character past the basic plane" {
+    var buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try pdf.test_hooks.toUnicode(&w, &.{ 0, 0xffff, 0x10000 });
+    try testing.expect(std.mem.find(u8, w.buffered(), "<0001> <ffff>\n<0002> <d800dc00>\n") != null);
+}
+
+test "a dash without a gap, the shortest one" {
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{});
+    defer d.deinit();
+    var p = try d.addPage(.a4);
+    defer p.deinit();
+    for ([_][2]f64{ .{ 3, 0 }, .{ 0, 3 }, .{ 0.001, 0 } }) |dash| try p.line(0, 0, 9, 9, .{ .dash = dash });
+    for ([_][2]f64{ .{ 0.0009, 0 }, .{ 3, -1 }, .{ -1, 3 } }) |dash|
+        try testing.expectError(error.BadNumber, p.line(0, 0, 9, 9, .{ .dash = dash }));
 }
 
 test "dates that are none, JPEG kinds PDF has not" {

@@ -598,6 +598,7 @@ test "the limits themselves are fine" {
     p.retry_days = 30;
     p.due = .{ .year = 2000, .month = 2, .day = 29 };
     try check(&p);
+    p.account.bic = "RZBCCZ2P"; // digits only behind the bank and the country
     p.notify = .{ .phone = "00420123456789" };
     p.due = .{ .year = 9999, .month = 12, .day = 31 };
     try check(&p);
@@ -618,6 +619,12 @@ test "IBANs" {
         "GB29NWBK60161331926819GB29NWBK60161331926819",
     };
     for (bad) |s| try testing.expect(!validIban(s));
+    // 34 characters are the most; a letter is no check digit, whatever the sum says
+    try testing.expect(validIban("GB61NWBK12345678901234567890123456"));
+    for ([_][]const u8{ "GB65NWBK123456789012345678901234567", "DEA5000000000000000016", "DE5A000000000000000063" }) |s| {
+        try testing.expectEqual(1, mod97(s));
+        try testing.expect(!validIban(s));
+    }
     // right check digits, the wrong length or a letter for the country
     try testing.expectEqual(1, mod97("CZ340800000019200014539"));
     try testing.expect(!validIban("CZ340800000019200014539"));
@@ -633,6 +640,7 @@ test "domestic account numbers" {
         .{ .cz, "1265098001/5500", "CZ5855000000001265098001" }, // the format's own page
         .{ .cz, "000019-2000145399/0800", "CZ6508000000192000145399" },
         .{ .cz, "123/0600", "CZ9106000000000000000123" },
+        .{ .cz, "19/0800", "CZ3308000000000000000019" }, // two digits, the fewest
     };
     for (good) |g| {
         const iban = try domesticIban(&out, g[0], g[1]);
@@ -640,10 +648,12 @@ test "domestic account numbers" {
         try testing.expect(validIban(iban));
     }
     const bad = [_][]const u8{
-        "19-2000145398/0800",  "18-2000145399/0800", "2000145399",         "2000145399/080",      "2000145399/08000",
-        "-2000145399/0800",    "19-/0800",           "5/0800",             "00/0800",             "1234567-2000145399/0800",
-        "12000145399/0800",    "20001x5399/0800",    "19-2000145399/08a0", "19-2000145399/0800/", "",
+        "19-2000145398/0800",  "18-2000145399/0800", "2000145399",              "2000145399/080",      "2000145399/08000",
+        "-2000145399/0800",    "19-/0800",           "5/0800",                  "00/0800",             "1234567-2000145399/0800",
+        "12000145399/0800",    "20001x5399/0800",    "19-2000145399/08a0",      "19-2000145399/0800/", "",
         "19-20-2000145399/01",
+        // a digit too many, a zero, would pass the sums
+        "02000145399/0800",   "0000019-2000145399/0800",
     };
     for (bad) |s| try testing.expectError(error.BadAccount, domesticIban(&out, .cz, s));
 }
@@ -660,6 +670,7 @@ test "what parse takes beyond its own writing" {
     // too long: the characters the format allows, from the left
     const long = try parse("SPD*1.0*ACC:CZ9106000000000000000123*RN:" ++ "ě" ++ &@as([40]u8, @splat('y')), &buf);
     try testing.expectEqualStrings("ě" ++ &@as([34]u8, @splat('y')), long.recipient);
+    try testing.expectEqual(max_amount, (try parse("SPD*1.0*ACC:CZ9106000000000000000123*AM:9999999.99", &buf)).amount.?);
     // a channel without an address, an address without a channel
     try testing.expectEqual(null, (try parse("SPD*1.0*ACC:CZ9106000000000000000123*NT:P", &buf)).notify);
     try testing.expectEqual(null, (try parse("SPD*1.0*ACC:CZ9106000000000000000123*NTA:5", &buf)).notify);
@@ -688,6 +699,9 @@ test "what parse refuses" {
         .{ error.Malformed, acc ++ "ALT-ACC:CZ9106000000000000000123,CZ9106000000000000000123,CZ9106000000000000000123" }, .{ error.BadIban, "SPD*1.0*ACC:CZ9106000000000000000124" },
         .{ error.Malformed, acc ++ "CRC32:" },                                                                             .{ error.Malformed, acc ++ "CRC32:123456789" },
         .{ error.Malformed, acc ++ "CRC32:XYZ" },
+        // the right sum with a digit too many; the right sum, then the empty attribute
+                                                                                 .{ error.Malformed, acc ++ "CRC32:00D84DCA8" },
+        .{ error.Malformed, "SPD*1.0*CRC32:0D84DCA8**ACC:CZ9106000000000000000123" },
     };
     for (cases) |c| {
         var buf: [256]u8 = undefined;

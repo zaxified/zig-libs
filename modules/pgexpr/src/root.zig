@@ -209,13 +209,22 @@ test "the limits of numeric, as the server has them" {
     huge[0] = '1';
     try testing.expectEqual(131_071, (try sq.text(a, .{ .values = &.{ null, null, null, huge[0..65_536], null, null, null } })).?.len);
     try testing.expectError(error.OutOfRange, sq.text(a, .{ .values = &.{ null, null, null, huge[0..65_537], null, null, null } }));
+    var ten = try compile(gpa, "price * price * 10", &cols, null);
+    defer ten.deinit(gpa);
+    try testing.expectEqual(131_072, (try ten.text(a, .{ .values = &.{ null, null, null, huge[0..65_536], null, null, null } })).?.len);
     // `decimal` reads 100 000 digits: a longer value is the server's to judge
     try testing.expectError(error.Unsupported, sq.text(a, .{ .values = &.{ null, null, null, huge, null, null, null } }));
+    // at that very length it is the exponent that is too large
+    const power = "1e99999999999";
+    @memcpy(huge[100_000 - power.len ..][0..power.len], power);
+    huge[0] = '0';
+    try testing.expectError(error.OutOfRange, sq.text(a, .{ .values = &.{ null, null, null, huge[0..100_000], null, null, null } }));
 }
 
 test "the constraint definitions of other kinds have no condition" {
     try testing.expectEqual(@as(?[]const u8, null), checkCondition("PRIMARY KEY (id)"));
     try testing.expectEqual(@as(?[]const u8, null), checkCondition("CHECK ("));
+    try testing.expectEqual(@as(?[]const u8, null), checkCondition("CHECK ((a > 0)) AND MORE"));
     try testing.expectEqualStrings("(a > 0)", checkCondition("CHECK ((a > 0)) NO INHERIT").?);
     try testing.expectEqualStrings("(a > 0)", checkCondition("CHECK ((a > 0)) NO INHERIT NOT VALID").?);
 }
@@ -241,25 +250,152 @@ test "what is refused, and where" {
         .{ error.TypeMismatch, 7, "NOT qty" },
         .{ error.InvalidLiteral, 11, "qty = 'abc'" },
         .{ error.InvalidLiteral, 21, "issued > '2026-02-30'" },
+        // the lexer
+        .{ error.UnknownColumn, 3, "\u{100} = 1" },
+        .{ error.Unsupported, 0, "b'1'" },
+        .{ error.Unsupported, 0, "u&'x'" },
+        .{ error.Unsupported, 0, "u&\"x\"" },
+        .{ error.UnknownColumn, 1, "u&" },
+        .{ error.Unsupported, 7, "kind ||/* c */ 'x'" },
+        .{ error.Unsupported, 4, "qty !=-1" },
+        .{ error.Unsupported, 4, "qty & 2" },
+        .{ error.Unsupported, 4, "qty *| 2" },
+        .{ error.Syntax, 0, "." },
+        .{ error.Syntax, 0, "1e" },
+        .{ error.Syntax, 0, "12ab" },
+        .{ error.Syntax, 0, "1.2.3" },
+        .{ error.Unsupported, 0, "1_000" },
+        .{ error.Unsupported, 0, "0x1F" },
+        .{ error.Syntax, 0, "E'abc" },
+        .{ error.Syntax, 0, "E'abc\\" },
+        // chains
+        .{ error.Syntax, 15, "kind LIKE 'a%' LIKE 'b'" },
+        .{ error.Syntax, 20, "qty BETWEEN 1 AND 2 LIKE 'a'" },
+        .{ error.Syntax, 27, "paid IS DISTINCT FROM paid IS NULL" },
+        .{ error.Syntax, 7, "qty IS 5" },
+        .{ error.Unsupported, 7, "qty IS DOCUMENT" },
+        // values and types
+        .{ error.Syntax, 0, "* 5" },
+        .{ error.Unsupported, 0, "~5" },
+        .{ error.UnknownColumn, 4, "foo 5" },
+        .{ error.Unsupported, 0, "ARRAY[1]" },
+        .{ error.Unsupported, 0, "ROW (1, 2)" },
+        .{ error.Unsupported, 0, "EXISTS (SELECT 1)" },
+        .{ error.Unsupported, 8, "qty IN (SELECT 1)" },
+        .{ error.Unsupported, 1, "(WITH x AS (SELECT 1) SELECT 1)" },
+        .{ error.Unsupported, 4, "-'5'" },
+        .{ error.TypeMismatch, 5, "-kind" },
+        .{ error.Unsupported, 8, "-paid_at" },
+        .{ error.Unsupported, 15, "kind::character(5)" },
+        .{ error.Unsupported, 16, "issued + paid_at" },
+        .{ error.Unsupported, 12, "issued + '1'" },
+        .{ error.Unsupported, 21, "'2026-01-01' + issued" },
+        .{ error.Unsupported, 15, "kind || paid_at" },
+        .{ error.Unsupported, 16, "paid_at LIKE 'a'" },
+        .{ error.TypeMismatch, 12, "qty LIKE 'a'" },
+        // functions
+        .{ error.Unsupported, 15, "length(paid_at)" },
+        .{ error.TypeMismatch, 12, "length(paid)" },
+        .{ error.Unsupported, 9, "coalesce(DISTINCT kind)" },
+        .{ error.Unsupported, 19, "greatest(kind, 'a')" },
+        .{ error.Unsupported, 13, "mod('5', qty)" },
+        .{ error.Unsupported, 8, "abs('5')" },
+        .{ error.TypeMismatch, 9, "abs(kind)" },
+        .{ error.Unsupported, 12, "abs(paid_at)" },
+        .{ error.TypeMismatch, 11, "round(kind)" },
+        .{ error.Unsupported, 26, "extract(year from paid_at)" },
+        .{ error.TypeMismatch, 23, "extract(year from kind)" },
     };
+    var wrong: usize = 0;
     for (cases) |c| {
         var d: Diagnostic = .{};
         if (compile(testing.allocator, c[2], &cols, &d)) |e| {
             var x = e;
             x.deinit(testing.allocator);
             std.debug.print("accepted: {s}\n", .{c[2]});
-            return error.TestUnexpectedResult;
+            wrong += 1;
         } else |e| if (e != c[0] or d.offset != c[1]) {
             std.debug.print("{s}: {t} at {d} ({s})\n", .{ c[2], e, d.offset, d.reason });
-            return error.TestUnexpectedResult;
+            wrong += 1;
+        }
+    }
+    try testing.expectEqual(0, wrong);
+}
+
+test "the reason is the innermost one" {
+    var d: Diagnostic = .{};
+    try testing.expectError(error.Syntax, compile(testing.allocator, "coalesce(qty < 1 < 2)", &cols, &d));
+    try testing.expectEqualStrings("comparisons do not chain", d.reason);
+}
+
+test "a comment ends an operator" {
+    const row = [_]?[]const u8{ null, null, "3", null, "a", null, null };
+    try expectText("5", "qty +-- two\n 2", &row);
+    try expectText("ax", "kind ||-- c\n 'x'", &row);
+}
+
+test "a tree as deep as it may be takes nothing around it" {
+    const gpa = testing.allocator;
+    var buf: [2][8192]u8 = undefined;
+    var text_chain: std.Io.Writer = .fixed(&buf[0]);
+    try text_chain.writeAll("kind");
+    for (0..max_depth - 1) |_| try text_chain.writeAll("||kind");
+    var bool_chain: std.Io.Writer = .fixed(&buf[1]);
+    try bool_chain.writeAll("paid");
+    for (0..max_depth - 1) |_| try bool_chain.writeAll(" AND paid");
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "", text_chain.buffered(), "" },
+        .{ "", bool_chain.buffered(), "" },
+    }) |c| {
+        var e = try compile(gpa, c[1], &cols, null);
+        e.deinit(gpa);
+    }
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "", text_chain.buffered(), "||kind" },
+        .{ "", text_chain.buffered(), " = kind" },
+        .{ "", text_chain.buffered(), " LIKE 'a'" },
+        .{ "", text_chain.buffered(), " IS NULL" },
+        .{ "", text_chain.buffered(), " = ANY (ARRAY['a', 'b'])" },
+        .{ "kind = ANY (ARRAY[", text_chain.buffered(), ", 'b'])" },
+        .{ "coalesce('a', ", text_chain.buffered(), ")" },
+        .{ "coalesce(", text_chain.buffered(), ", 'a')" },
+        .{ "(", text_chain.buffered(), ")::date" },
+        .{ "CASE WHEN paid THEN ", text_chain.buffered(), " END" },
+        .{ "CASE WHEN paid THEN 'a' ELSE ", text_chain.buffered(), " END" },
+        .{ "", bool_chain.buffered(), " AND paid" },
+        .{ "", bool_chain.buffered(), " OR paid" },
+        .{ "NOT (", bool_chain.buffered(), ")" },
+        .{ "CASE WHEN ", bool_chain.buffered(), " THEN 1 END" },
+    }) |c| {
+        const src = try std.mem.concat(gpa, u8, &.{ c[0], c[1], c[2] });
+        defer gpa.free(src);
+        testing.expectError(error.TooDeep, compile(gpa, src, &cols, null)) catch |e| {
+            std.debug.print("{s}…{s}\n", .{ c[0], c[2] });
+            return e;
+        };
+    }
+    // parentheses around an empty array have nothing else to stop them
+    for ([_]usize{ 248, 249 }) |n| {
+        const left: [249]u8 = @splat('(');
+        const right: [249]u8 = @splat(')');
+        const src = try std.mem.concat(gpa, u8, &.{ "qty = ANY (", left[0..n], "ARRAY[]::int[]", right[0..n], ")" });
+        defer gpa.free(src);
+        if (compile(gpa, src, &cols, null)) |e| {
+            var x = e;
+            x.deinit(gpa);
+            try testing.expectEqual(248, n);
+        } else |e| {
+            try testing.expectEqual(error.TooDeep, e);
+            try testing.expectEqual(249, n);
         }
     }
 }
 
 test "too deep is refused, before and after the parser's own nesting" {
     var buf: [4 * max_depth + 8]u8 = undefined;
-    @memset(buf[0 .. max_depth + 1], '(');
-    try testing.expectError(error.TooDeep, compile(testing.allocator, buf[0 .. max_depth + 1], &cols, null));
+    @memset(buf[0..max_depth], '(');
+    try testing.expectError(error.TooDeep, compile(testing.allocator, buf[0..max_depth], &cols, null));
+    try testing.expectError(error.Syntax, compile(testing.allocator, buf[0 .. max_depth - 1], &cols, null));
     // 1+1+1+… nests only in the tree
     var w: std.Io.Writer = .fixed(&buf);
     try w.writeAll("1");
@@ -305,6 +441,12 @@ test "an operand used twice is computed once" {
     }
 }
 
+test "LIKE goes back to what stands behind the last %" {
+    // answers of PostgreSQL 19.0
+    try expectText("f", "'aXbc' LIKE '%Xc'", &.{});
+    try expectText("t", "'aXbXc' LIKE '%Xc'", &.{});
+}
+
 test "a record shorter than the columns" {
     try testing.expectError(error.Unsupported, expectText(null, "qty", &.{ "t", null }));
 }
@@ -318,6 +460,20 @@ test "values the module has no form for are left to the server" {
     try testing.expectError(error.Unsupported, e.value(a, .{ .values = &.{ null, null, null, "NaN", null, null, null } }));
     try testing.expectError(error.Unsupported, e.value(a, .{ .values = &.{ null, null, null, "-Infinity", null, null, null } }));
     try testing.expectError(error.InvalidText, e.value(a, .{ .values = &.{ null, null, null, "12,5", null, null, null } }));
+    // forms PostgreSQL 16 and later know; an exponent or a scale past what is kept
+    for ([_][]const u8{ "1_000", "0x1F", "1e1001", "1e-16384" }) |x|
+        try testing.expectError(error.Unsupported, e.value(a, .{ .values = &.{ null, null, null, x, null, null, null } }));
+    for ([_][]const u8{ "1e1000", "1e-16383" }) |x| try testing.expect((try e.value(a, .{ .values = &.{ null, null, null, x, null, null, null } })).bool);
+    var i = try compile(testing.allocator, "qty", &cols, null);
+    defer i.deinit(testing.allocator);
+    for ([_][]const u8{ "1_000", "0x1F" }) |x| try testing.expectError(error.Unsupported, i.value(a, .{ .values = &.{ null, null, x } }));
+    for ([_][]const u8{ "1.5", "1-5" }) |x| try testing.expectError(error.InvalidText, i.value(a, .{ .values = &.{ null, null, x } }));
+    var day = try compile(testing.allocator, "issued", &cols, null);
+    defer day.deinit(testing.allocator);
+    for ([_][]const u8{ "99-01-01", "10000000-01-01", "2026-01-1", "2026-01-011", "2026-01x01", "2026-1-001" }) |x|
+        try testing.expectError(error.Unsupported, day.value(a, .{ .values = &.{ null, null, null, null, null, x } }));
+    // a text that is not UTF-8 is trimmed byte by byte
+    try expectText("\x80", "rtrim(kind)", &.{ null, null, null, null, "\x80 " });
     var t = try compile(testing.allocator, "issued < CURRENT_DATE", &cols, null);
     defer t.deinit(testing.allocator);
     try testing.expectError(error.Unsupported, t.value(a, .{ .values = &.{ null, null, null, null, null, "2026-01-01", null } }));
@@ -343,5 +499,6 @@ test "type names" {
     try testing.expectEqual(Type.other, Type.of("bpchar"));
     try testing.expectEqual(Type.other, Type.of("_int4"));
     try testing.expectEqual(Type.other, Type.of("integer[]"));
+    try testing.expectEqual(Type.other, Type.of("numeric(12,2)[]"));
     try testing.expectEqual(Type.other, Type.of(""));
 }

@@ -312,6 +312,21 @@ test "describe: the relation, then its columns, enum labels and constraints, eac
     try testing.expectEqual(root.ColumnPrivileges{ .select = false, .insert = false, .update = true }, state.privileges);
 }
 
+test "describe: the table's privileges the other way round" {
+    const script = trust_ok ++
+        result(10, &.{&.{ "7", "public", "t", "r", null, "f", "t", "t", "f", "t" }}) ++
+        result(18, &.{}) ++ result(2, &.{}) ++ result(13, &.{});
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const t = try root.describe(c, arena.allocator(), .{ .name = "t" });
+    try testing.expectEqual(root.TablePrivileges{ .select = false, .insert = true, .update = true, .delete = false, .select_xmin = true }, t.privileges);
+}
+
 test "describe: a name that resolves to nothing is NoSuchTable, after one query" {
     var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(trust_ok ++ result(10, &.{})) };
     defer p.deinit();

@@ -791,6 +791,7 @@ pub fn jpegInfo(bytes: []const u8) error{BadImage}!JpegInfo {
                     .channels = s[5],
                 };
                 if (s[0] != 8 or info.width == 0 or info.height == 0 or (info.channels != 1 and info.channels != 3)) return error.BadImage;
+                if (len != 8 + 3 * @as(usize, info.channels)) return error.BadImage; // three bytes for each
                 return info;
             },
             else => pos += len,
