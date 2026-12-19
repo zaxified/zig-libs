@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: MIT
+
+//! Deterministic fuzz harness (`SPAYD_FUZZ=<runs>[,<seed>]`, testkit's
+//! driver; harness name `spayd-both-ways`).
+//!
+//! A descriptor built from pieces, right and wrong, some of its bytes
+//! changed. Properties:
+//!   - it is refused with an `Error`, or the payment read from it can be
+//!     written, and what is written reads back as the same payment;
+//!   - what is written has only printable ASCII, and a star only between
+//!     attributes;
+//!   - a domestic account number is refused or gives a valid IBAN.
+
+const std = @import("std");
+const testing = std.testing;
+const testkit = @import("testkit");
+const spayd = @import("root.zig");
+const fuzz_driver = testkit.fuzz.driver;
+
+const Label = enum { refused, read, account_refused, account_read };
+
+var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
+
+fn mark(comptime l: Label) void {
+    counts[@backingInt(l)] += 1;
+    fuzz_driver.hit(@tagName(l));
+}
+
+pub fn fuzzBothWays(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    _ = gpa;
+    const pieces = [_][]const u8{
+        "AM:1.5",                                    "AM:9999999.99",                                             "AM:0",     "CC:CZK",          "DT:20240229", "MSG: a ",   "MSG:%2A%25%2b%C4%8d",
+        "MSG:",                                      "RN:x:y",                                                    "RF:12",    "PT:IP",           "PT:PP",       "NT:P",      "NT:E",
+        "NTA:+420123",                               "NTA:a%2Bb@c.cz",                                            "X-PER:30", "X-VS:0",          "X-SS:1",      "X-KS:0308", "X-ID:%09",
+        "X-URL:HTTP://A.B",                          "X-OTHER:1",                                                 "CRC32:1",  "MSG:\u{10d}\x01", "MSG:%C2%A0a", "AM:1.",     "",
+        "ALT-ACC:CZ5855000000001265098001+RZBCCZPP", "ALT-ACC:CZ9106000000000000000123,SK3112000000198742637541",
+    };
+    var text_buf: [1024]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&text_buf);
+    w.writeAll("SPD*1.0*ACC:CZ9106000000000000000123") catch unreachable;
+    for (0..src.index(8)) |_| w.print("*{s}", .{pieces[src.index(pieces.len)]}) catch unreachable;
+    const text = w.buffered();
+    if (src.index(3) == 0) for (0..src.index(3)) |_| {
+        const odd = "*:%+-.0A\xff ";
+        text[src.index(text.len)] = if (src.index(2) == 0) odd[src.index(odd.len)] else src.value(u8);
+    };
+
+    var buf: [1024]u8 = undefined;
+    if (spayd.parse(text, &buf)) |p| {
+        mark(.read);
+        var again_buf: [4096]u8 = undefined;
+        var again: std.Io.Writer = .fixed(&again_buf);
+        try spayd.write(&again, &p);
+        for (again.buffered()) |c| if (c < ' ' or c > '~') return error.NotPrintable;
+        if (std.mem.find(u8, again.buffered(), "**") != null) return error.EmptyAttribute;
+        var buf2: [4096]u8 = undefined;
+        const q = try spayd.parse(again.buffered(), &buf2);
+        // white space around a value is not kept
+        var trimmed = p;
+        inline for (.{ "message", "recipient", "payer_id", "url" }) |name|
+            @field(trimmed, name) = std.mem.trim(u8, @field(p, name), " \t\r\n");
+        if (trimmed.notify) |*n| if (n.* == .email) {
+            n.email = std.mem.trim(u8, n.email, " \t\r\n");
+            if (n.email.len == 0) trimmed.notify = null;
+        };
+        try testing.expectEqualDeep(trimmed, q);
+    } else |_| mark(.refused);
+
+    var number: [18]u8 = undefined;
+    const chars = "0000123456789-/";
+    for (&number) |*c| c.* = chars[src.index(chars.len)];
+    if (src.index(2) == 0) number[13..18].* = "/0800".*;
+    if (src.index(4) == 0) @memset(number[0..11], '0');
+    const from = src.index(12);
+    var iban: [24]u8 = undefined;
+    if (spayd.domesticIban(&iban, .cz, number[from..])) |s| {
+        mark(.account_read);
+        if (!spayd.validIban(s)) return error.NotAnIban;
+    } else |_| mark(.account_refused);
+}
+
+fn fuzzBothWaysSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzBothWays(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: descriptors both ways" {
+    try testing.fuzz({}, fuzzBothWaysSmith, .{});
+}
+
+test "fuzz driver: SPAYD_FUZZ" {
+    try fuzz_driver.runAll(.{.{ fuzzBothWays, .{ .prefix = "SPAYD_FUZZ", .name = "spayd-both-ways" } }});
+}
+
+test "fuzz harness: 2000 seeds reach every label" {
+    counts = @splat(0);
+    for (0..2000) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var rng: fuzz_driver.Rng = .{ .r = prng.random() };
+        fuzzBothWays(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+    }
+    for (counts, 0..) |c, i| if (c == 0) {
+        std.debug.print("reach: label {t} never hit in 2000 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        return error.HarnessDoesNotReach;
+    };
+}
