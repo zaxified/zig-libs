@@ -306,8 +306,8 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     while (i < all.order.items.len) : (i += 1) {
         const data = try font.outline(all.order.items[i]);
         raw_len += data.len;
-        // glyphs do not share bytes; a `loca` that says they do would make
-        // the subset of a small file grow without bound
+        // offsets only rise in a right `loca`, so glyphs share no bytes; one
+        // that falls could make the subset of a small file grow without bound
         if (raw_len > font.glyf.len) return error.Malformed;
         var it = try Components.init(data) orelse continue;
         while (try it.next()) |c| {

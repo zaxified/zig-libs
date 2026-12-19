@@ -129,7 +129,7 @@ const describe_script = trust_ok ++
     // the relation, its privileges (select, insert, update, delete, xmin): a
     // second row would be ignored
     result(10, &.{
-        &.{ "16385", "sales", "customer", "r", "The customers", "t", "f", "t", "f", "t" },
+        &.{ "16385", "sales", "customer", "r", "The customers", "t", "f", "f", "t", "f" },
         &.{ "999", "other", "ignored", "v", null, "f", "t", "f", "t", null },
     }) ++
     // attnum, attname, typname, format_type, typmod, typtype, is array, not null, default,
@@ -306,7 +306,7 @@ test "describe: the relation, then its columns, enum labels and constraints, eac
     try testing.expect(pk.comment == null and fk.comment == null);
 
     // each privilege from its own column of the answer
-    try testing.expectEqual(root.TablePrivileges{ .select = true, .insert = false, .update = true, .delete = false, .select_xmin = true }, t.privileges);
+    try testing.expectEqual(root.TablePrivileges{ .select = true, .insert = false, .update = false, .delete = true, .select_xmin = false }, t.privileges);
     try testing.expectEqual(root.ColumnPrivileges{ .select = true, .insert = false, .update = false }, id.privileges);
     try testing.expectEqual(root.ColumnPrivileges{ .select = false, .insert = true, .update = false }, price.privileges);
     try testing.expectEqual(root.ColumnPrivileges{ .select = false, .insert = false, .update = true }, state.privileges);

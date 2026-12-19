@@ -33,11 +33,14 @@ pub const meta = .{
 pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || error{
     /// Text that is not UTF-8.
     InvalidUtf8,
-    /// A position, size or width that is not a number, or past ±1e9.
+    /// A position, size or width that is not a number, or past ±1e9; a width
+    /// or dash below zero, a dash of nothing but zeros; a date that is none.
     BadNumber,
     /// The pixels do not fit the width and height, or a JPEG that is damaged
     /// or of a kind PDF viewers do not show alike (CMYK, 12 bits).
     BadImage,
+    /// `popClip` without a clip of this page to end.
+    NoClip,
 };
 
 pub const Color = struct {
@@ -82,8 +85,15 @@ pub const Date = struct {
     hour: u8 = 0,
     minute: u8 = 0,
     second: u8 = 0,
-    /// Minutes east of UTC; null: unknown.
+    /// Minutes east of UTC, less than a day; null: unknown.
     offset: ?i16 = null,
+
+    /// Every field has the digits the file gives it.
+    fn valid(c: Date) bool {
+        if (c.offset) |o| if (@abs(o) >= 24 * 60) return false;
+        return c.year <= 9999 and c.month >= 1 and c.month <= 12 and c.day >= 1 and c.day <= 31 and
+            c.hour <= 23 and c.minute <= 59 and c.second <= 59;
+    }
 };
 
 pub const Options = struct {
@@ -136,6 +146,8 @@ const Font = struct {
     used: fontsubset.GlyphSet,
     /// The character each glyph of the subset stands for; 0 for none.
     chars: std.ArrayList(u21),
+    /// A text names it, if only with characters it lacks.
+    named: bool = false,
 };
 
 const Bookmark = struct { level: u8, title: []u8, page: u32, y: f64 };
@@ -163,10 +175,13 @@ pub const Document = struct {
     bookmarks: std.ArrayList(Bookmark) = .empty,
 
     /// Starts the document. `out` and the strings of `opts` must outlive it.
-    /// After an error the document is good only for `deinit`.
+    /// A call refused for what it was given (any error but `OutOfMemory` and
+    /// `WriteFailed`) leaves the document as it was; after those two, or an
+    /// error of `finish`, it is good only for `deinit`.
     pub fn init(gpa: Allocator, out: *Writer, opts: Options) Error!Document {
         for ([_][]const u8{ opts.title, opts.author, opts.subject, opts.creator, opts.language }) |s|
             if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
+        if (opts.created) |c| if (!c.valid()) return error.BadNumber;
         const window = try gpa.alloc(u8, if (opts.compress) std.compress.flate.max_window_len else 0);
         errdefer gpa.free(window);
         var d: Document = .{
@@ -203,7 +218,7 @@ pub const Document = struct {
     }
 
     /// Takes a TrueType font into the document; its bytes must outlive it.
-    /// Only the glyphs used go into the file, nothing when none is.
+    /// Only the glyphs used go into the file, nothing when no text names it.
     pub fn addFont(d: *Document, bytes: []const u8, face: u32) Error!FontId {
         const font: fontsubset.Font = try .parse(bytes, face);
         if (!font.embedding.allowsSubset()) return error.EmbeddingForbidden;
@@ -267,7 +282,8 @@ pub const Document = struct {
         return d.imageObject(info.width, info.height, if (info.channels == 1) "/DeviceGray" else "/DeviceRGB", null, bytes, .jpeg);
     }
 
-    /// Starts a page. Finish it with `Page.end` before the next one.
+    /// Starts a page. Finish it with `Page.end` before the next one; a page
+    /// freed without it is not in the document, nor are its bookmarks.
     pub fn addPage(d: *Document, size: Size) Error!Page {
         try checkNumbers(&.{ size.w, size.h });
         if (size.w <= 0 or size.h <= 0) return error.BadNumber;
@@ -285,7 +301,7 @@ pub const Document = struct {
         }
         const font_ids = try gpa.alloc(u32, d.fonts.items.len);
         defer gpa.free(font_ids);
-        for (d.fonts.items, font_ids) |*f, *id| id.* = if (f.used.glyphs().len > 1) try d.writeFont(f) else 0;
+        for (d.fonts.items, font_ids) |*f, *id| id.* = if (f.named) try d.writeFont(f) else 0;
 
         {
             const w = d.begin();
@@ -344,8 +360,8 @@ pub const Document = struct {
         const w = d.begin();
         try w.print("xref\n0 {d}\n0000000000 65535 f \n", .{d.offsets.items.len + 1});
         for (d.offsets.items) |off| {
-            std.debug.assert(off != 0); // every number given out was written
-            try w.print("{d:0>10} 00000 n \n", .{off});
+            // a page that was not ended left its number free
+            if (off == 0) try w.writeAll("0000000000 65535 f \n") else try w.print("{d:0>10} 00000 n \n", .{off});
         }
         try w.print("trailer\n<< /Size {d} /Root {d} 0 R /Info {d} 0 R /ID [<{x}> <{x}>] >>\nstartxref\n{d}\n%%EOF\n", .{
             d.offsets.items.len + 1, id_catalog, id_info, digest[0..16], digest[0..16], table_at,
@@ -564,6 +580,12 @@ pub const Page = struct {
     clips: u32 = 0,
 
     pub fn deinit(p: *Page) void {
+        const d = p.doc;
+        if (d.offsets.items[p.id - 1] == 0) while (d.bookmarks.getLastOrNull()) |b| {
+            if (b.page != p.id) break;
+            d.gpa.free(b.title);
+            _ = d.bookmarks.pop();
+        };
         p.content.deinit();
         p.links.deinit(p.doc.gpa);
         p.* = undefined;
@@ -578,6 +600,7 @@ pub const Page = struct {
         const f = &d.fonts.items[@backingInt(style.font)];
         var it = (try std.unicode.Utf8View.init(s)).iterator();
         if (s.len == 0) return;
+        f.named = true;
         const w = &p.content.writer;
         try writeColor(w, style.color, false);
         try w.print(" BT /F{d} ", .{@backingInt(style.font)});
@@ -599,6 +622,7 @@ pub const Page = struct {
 
     pub fn line(p: *Page, x1: f64, y1: f64, x2: f64, y2: f64, stroke: Stroke) Error!void {
         try checkNumbers(&.{ x1, y1, x2, y2 });
+        try checkStroke(stroke);
         const w = &p.content.writer;
         try p.beginStroke(stroke);
         try writeNumbers(w, &.{ x1, p.size.h - y1 });
@@ -610,6 +634,8 @@ pub const Page = struct {
 
     /// The outline of a rectangle; half the stroke lies outside of it.
     pub fn strokeRect(p: *Page, r: Rect, stroke: Stroke) Error!void {
+        try checkRect(r);
+        try checkStroke(stroke);
         try p.beginStroke(stroke);
         try p.rectPath(r);
         try p.content.writer.writeAll("S\n");
@@ -624,6 +650,7 @@ pub const Page = struct {
     /// matters for bar codes.
     pub fn fillRects(p: *Page, rects: []const Rect, color: Color) Error!void {
         if (rects.len == 0) return;
+        for (rects) |r| try checkRect(r);
         const w = &p.content.writer;
         try writeColor(w, color, false);
         try w.writeByte(' ');
@@ -632,7 +659,7 @@ pub const Page = struct {
     }
 
     pub fn image(p: *Page, id: ImageId, r: Rect) Error!void {
-        try checkNumbers(&.{ r.x, r.y, r.w, r.h });
+        try checkRect(r);
         const w = &p.content.writer;
         try w.writeAll("q ");
         try writeNumbers(w, &.{ r.w, 0, 0, r.h, r.x, p.size.h - r.y - r.h });
@@ -642,6 +669,7 @@ pub const Page = struct {
     /// What follows is drawn only inside the rectangle (and inside those
     /// already pushed) until `popClip`.
     pub fn pushClip(p: *Page, r: Rect) Error!void {
+        try checkRect(r);
         try p.content.writer.writeAll("q ");
         try p.rectPath(r);
         try p.content.writer.writeAll("W n\n");
@@ -649,14 +677,15 @@ pub const Page = struct {
     }
 
     pub fn popClip(p: *Page) Error!void {
-        std.debug.assert(p.clips > 0);
+        if (p.clips == 0) return error.NoClip;
         p.clips -= 1;
         try p.content.writer.writeAll("Q\n");
     }
 
-    /// Opens the address when the rectangle is clicked.
+    /// Opens the address when the rectangle is clicked. Bytes an address cannot
+    /// have (spaces, controls, anything past ASCII) are percent-coded.
     pub fn link(p: *Page, r: Rect, uri: []const u8) Error!void {
-        try checkNumbers(&.{ r.x, r.y, r.w, r.h });
+        try checkRect(r);
         const d = p.doc;
         try p.links.ensureUnusedCapacity(d.gpa, 1);
         const id = try d.newId();
@@ -664,7 +693,13 @@ pub const Page = struct {
         try w.writeAll("<< /Type /Annot /Subtype /Link /F 4 /Border [0 0 0] /Rect [");
         try writeNumbers(w, &.{ r.x, p.size.h - r.y - r.h, r.x + r.w, p.size.h - r.y });
         try w.writeAll("] /A << /S /URI /URI ");
-        try writeBytes(w, uri);
+        try w.writeByte('(');
+        for (uri) |c| switch (c) {
+            '(', ')', '\\' => try w.writeAll(&.{ '\\', c }),
+            '!'...'\'', '*'...'[', ']'...'~' => try w.writeByte(c),
+            else => try w.print("%{X:0>2}", .{c}),
+        };
+        try w.writeByte(')');
         try w.writeAll(" >> >>");
         try d.end(id);
         p.links.appendAssumeCapacity(id);
@@ -702,7 +737,6 @@ pub const Page = struct {
     }
 
     fn rectPath(p: *Page, r: Rect) Error!void {
-        try checkNumbers(&.{ r.x, r.y, r.w, r.h });
         const w = &p.content.writer;
         try writeNumbers(w, &.{ r.x, p.size.h - r.y - r.h, r.w, r.h });
         try w.writeAll("re ");
@@ -746,7 +780,9 @@ pub fn jpegInfo(bytes: []const u8) error{BadImage}!JpegInfo {
         const len: usize = std.mem.readInt(u16, bytes[pos..][0..2], .big);
         if (len < 2 or len > bytes.len - pos) return error.BadImage;
         switch (marker) {
-            0xc0...0xc3, 0xc5...0xc7, 0xc9...0xcb, 0xcd...0xcf => {
+            // lossless, hierarchical and arithmetic frames: not for DCTDecode
+            0xc3, 0xc5...0xc7, 0xc9...0xcb, 0xcd...0xcf => return error.BadImage,
+            0xc0...0xc2 => {
                 if (len < 8) return error.BadImage;
                 const s = bytes[pos + 2 ..];
                 const info: JpegInfo = .{
@@ -769,9 +805,22 @@ fn checkNumbers(values: []const f64) error{BadNumber}!void {
     for (values) |v| if (!(@abs(v) <= 1e9)) return error.BadNumber;
 }
 
-/// At most four decimals, no exponent: PDF knows none.
+fn checkRect(r: Rect) error{BadNumber}!void {
+    return checkNumbers(&.{ r.x, r.y, r.w, r.h });
+}
+
+fn checkStroke(s: Stroke) error{BadNumber}!void {
+    try checkNumbers(&.{s.width});
+    if (s.width < 0) return error.BadNumber;
+    const dash = s.dash orelse return;
+    try checkNumbers(&dash);
+    // a dash of 0 as it is written would be one, too
+    if (dash[0] < 0 or dash[1] < 0 or dash[0] + dash[1] < 0.001) return error.BadNumber;
+}
+
+/// At most four decimals, no exponent: PDF knows none. `v` is a number that
+/// was checked, or a sum of up to three of them.
 fn writeNumber(w: *Writer, v: f64) Error!void {
-    try checkNumbers(&.{v});
     const n: i64 = @intFromFloat(@round(v * 10000));
     const a = @abs(n);
     if (n < 0) try w.writeByte('-');

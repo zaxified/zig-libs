@@ -49,7 +49,10 @@ proprietary), EPC/SEPA codes of other countries, whether a bank code exists.
 
 ## Limits and refusals
 
-See `Error` and `ParseError`. `parse` needs a buffer as long as the text.
+See `Error` and `ParseError`. `parse` needs a buffer as long as the text, and reads at most
+`max_text` = 4296 bytes, the capitals and digits the largest QR code holds (`TooLong`): sorting for the
+checksum without memory is quadratic. The length of an IBAN is checked for Czech and Slovak ones; others
+need 15 to 34 characters and right check digits.
 
 ## Anchoring
 

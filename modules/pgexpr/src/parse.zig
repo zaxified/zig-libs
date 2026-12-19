@@ -94,6 +94,8 @@ pub const Parser = struct {
     reason: []const u8 = "",
     /// Indices of the columns met, each once, in the order they appear.
     used: std.ArrayList(u32) = .empty,
+    /// How many operands are `shared`.
+    slots: u32 = 0,
     /// The number literal read last, for a sign before it.
     last_number: ?struct { node: *const Node, text: []const u8 } = null,
 
@@ -211,7 +213,10 @@ pub const Parser = struct {
             i += 1;
             while (i < s.len and std.ascii.isDigit(s[i])) : (i += 1) digits += 1;
         }
-        if (digits == 0) return p.fail(error.Syntax, "a lone point");
+        if (digits == 0) {
+            if (i < s.len and (isIdentStart(s[i]) or s[i] == '"')) return p.fail(error.Unsupported, "a name with its table or schema");
+            return p.fail(error.Syntax, "a lone point");
+        }
         if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
             i += 1;
             if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
@@ -322,11 +327,47 @@ pub const Parser = struct {
             .call => |x| for (x.args) |n| {
                 depth = @max(depth, n.depth);
             },
+            .shared => |x| depth = x.arg.depth,
         }
         if (depth >= max_depth) return p.fail(error.TooDeep, "");
         const n = try p.arena.create(Node);
-        n.* = .{ .type = t, .op = op, .depth = depth + 1 };
+        n.* = .{ .type = t, .op = op, .depth = depth + 1, .vars = readsColumn(op) };
         return n;
+    }
+
+    fn readsColumn(op: Node.Op) bool {
+        return switch (op) {
+            .constant, .today => false,
+            .column => true,
+            inline .cast, .is, .shared => |x| x.arg.vars,
+            .neg, .not => |a| a.vars,
+            .@"and", .@"or", .concat => |ab| ab[0].vars or ab[1].vars,
+            inline .cmp, .arith, .distinct => |x| x.a.vars or x.b.vars,
+            .like => |x| x.arg.vars or x.pattern.vars,
+            .any => |x| x.arg.vars or anyVars(x.list),
+            .case => |x| {
+                if (x.default) |d| if (d.vars) return true;
+                for (x.whens) |w| if (w.cond.vars or w.then.vars) return true;
+                return false;
+            },
+            .call => |x| anyVars(x.args),
+        };
+    }
+
+    fn anyVars(list: []const *const Node) bool {
+        for (list) |n| if (n.vars) return true;
+        return false;
+    }
+
+    /// `n` for use at several places: without this, each BETWEEN around
+    /// another one would double the work.
+    fn shared(p: *Parser, n: *const Node) Error!*const Node {
+        switch (n.op) {
+            .constant, .column, .today, .shared => return n,
+            else => {},
+        }
+        p.slots += 1;
+        return p.node(n.type, .{ .shared = .{ .arg = n, .slot = p.slots - 1 } });
     }
 
     fn unknownNode(p: *Parser, v: ast.Value) Error!*const Node {
@@ -572,7 +613,8 @@ pub const Parser = struct {
         return p.fail(if (p.tok.kind == .ident) error.Unsupported else error.Syntax, "IS takes NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM");
     }
 
-    fn between(p: *Parser, x: *const Node, negate: bool) Error!*const Node {
+    fn between(p: *Parser, operand: *const Node, negate: bool) Error!*const Node {
+        const x = try p.shared(operand);
         if (p.word("symmetric")) return p.fail(error.Unsupported, "BETWEEN SYMMETRIC");
         _ = try p.takeWord("asymmetric");
         // the bounds are above the comparisons, so AND is BETWEEN's own
@@ -583,12 +625,26 @@ pub const Parser = struct {
         return p.node(.bool, .{ .@"and" = .{ try p.compare(.ge, x, lo), try p.compare(.le, x, hi) } });
     }
 
-    fn inList(p: *Parser, x: *const Node, negate: bool) Error!*const Node {
+    /// As PostgreSQL takes a list apart (`transformAExprIn`): two or more items
+    /// without a column become one array, computed whole; the others are
+    /// compared one by one behind it, and none after the first that decides.
+    fn inList(p: *Parser, operand: *const Node, negate: bool) Error!*const Node {
+        const x = try p.shared(operand);
         try p.need(.lparen);
         if (p.word("select") or p.word("with")) return p.fail(error.Unsupported, "a subquery");
         const list = try p.exprList(.rparen);
         if (list.len == 0) return p.fail(error.Syntax, "an empty list");
-        return p.listNode(x, if (negate) .ne else .eq, list, negate);
+        const op: ast.Cmp = if (negate) .ne else .eq;
+        var fixed: std.ArrayList(*const Node) = .empty;
+        for (list) |n| if (!n.vars) try fixed.append(p.arena, n);
+        const as_array = fixed.items.len > 1;
+        var r: ?*const Node = if (as_array) try p.listNode(x, op, fixed.items, negate) else null;
+        for (list) |n| {
+            if (as_array and !n.vars) continue;
+            const one = try p.compare(op, x, n);
+            r = if (r) |l| try p.node(.bool, if (negate) .{ .@"and" = .{ l, one } } else .{ .@"or" = .{ l, one } }) else one;
+        }
+        return r.?;
     }
 
     fn listNode(p: *Parser, x: *const Node, op: ast.Cmp, list: []*const Node, all: bool) Error!*const Node {
@@ -843,7 +899,7 @@ pub const Parser = struct {
 
     fn caseNode(p: *Parser) Error!*const Node {
         try p.next();
-        const subject: ?*const Node = if (p.word("when")) null else try p.expr(Prec.none);
+        const subject: ?*const Node = if (p.word("when")) null else try p.shared(try p.expr(Prec.none));
         var whens: std.ArrayList(ast.When) = .empty;
         var results: std.ArrayList(*const Node) = .empty;
         while (try p.takeWord("when")) {

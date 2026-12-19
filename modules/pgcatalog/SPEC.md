@@ -55,7 +55,7 @@ its own on top of this one; caching of answers — the consumer knows when its s
   11-bit signed field since 15), fractional-second precision, bit lengths. A domain column's
   modifier is the domain's (`typtypmod`), read by its base type's name.
 - **Privileges are the session role's.** `has_column_privilege` and its siblings answer for
-  `current_user`, memberships included, so `describe` after `SET ROLE` describes that role. `xmin`
+  `current_user` and the memberships it inherits (not a `NOINHERIT` one), so `describe` after `SET ROLE` describes that role. `xmin`
   is asked for by its attribute number: a view has none, and by name that is an error. Row-level
   security is not in them: a policy depends on the row.
 - **Collation only when it differs.** `Column.collation` is set only when the column's

@@ -29,7 +29,8 @@ pub const Error = error{
 /// What an expression is computed over.
 pub const Row = struct {
     /// Per column of `compile`'s list: the value in PostgreSQL's text form
-    /// (as a query returns it), null for NULL.
+    /// (as a query returns it), null for NULL. A column past its end is
+    /// `Unsupported`.
     values: []const ?[]const u8,
     /// `CURRENT_DATE`, in days since 1970-01-01.
     today: ?i64 = null,
@@ -183,6 +184,8 @@ fn dayInRange(day: i64) Error!i64 {
 const Ctx = struct {
     a: Allocator,
     row: Row,
+    /// The values of `shared` nodes computed so far.
+    slots: []?Value,
 
     fn get(c: Ctx, n: *const Node) Error!Value {
         switch (n.op) {
@@ -195,6 +198,7 @@ const Ctx = struct {
                 return .{ .numeric = d };
             },
             .column => |i| {
+                if (i >= c.row.values.len) return error.Unsupported;
                 const s = c.row.values[i] orelse return .null;
                 // only a test for null reaches a column of another type
                 if (n.type == .other) return .{ .text = s };
@@ -287,6 +291,12 @@ const Ctx = struct {
                 return if (x.default) |d| c.get(d) else .null;
             },
             .call => |x| return c.call(x.func, x.args, x.field),
+            .shared => |x| {
+                if (c.slots[x.slot]) |v| return v;
+                const v = try c.get(x.arg);
+                c.slots[x.slot] = v;
+                return v;
+            },
         }
     }
 
@@ -568,8 +578,9 @@ fn like(s: []const u8, p: []const u8) Error!bool {
 }
 
 /// The value of `n` over `row`; what it points to lives in `a` (an arena),
-/// in `row` or in the tree.
-pub fn run(a: Allocator, n: *const Node, row: Row) Error!Value {
-    const c: Ctx = .{ .a = a, .row = row };
+/// in `row` or in the tree. `slots`: how many `shared` nodes the tree has.
+pub fn run(a: Allocator, n: *const Node, slots: u32, row: Row) Error!Value {
+    const c: Ctx = .{ .a = a, .row = row, .slots = try a.alloc(?Value, slots) };
+    @memset(c.slots, null);
     return c.get(n);
 }

@@ -52,9 +52,10 @@ installable fonts.
 
 ## Limits and refusals
 
-Every offset and length is checked. A `loca` that gives the same bytes to several glyphs is
-refused (`Malformed`): offsets ascend by the format, and without the rule a file of 100 KB could
-ask for gigabytes. A subset is never larger than the source's outlines, one padding byte per
+Every offset and length is checked. Offsets in `loca` ascend by the format, so
+glyphs share no bytes; glyphs that together ask for more than all of `glyf` are refused (`Malformed`),
+or a file of 100 KB could ask for gigabytes. A damaged optional table (`cmap`, `OS/2`, `post`)
+refuses the font, also when the subset would not need it. A subset is never larger than the source's outlines, one padding byte per
 glyph and the fixed tables. Left side bearings missing at the end of `hmtx` read as 0.
 
 ## Anchoring

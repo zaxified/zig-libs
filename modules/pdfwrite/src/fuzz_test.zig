@@ -5,10 +5,10 @@
 //!
 //! Any calls in any order, with numbers at their limits and text of any
 //! bytes. Properties:
-//!   - a call answers an `Error` or the document stays whole: its table
+//!   - calls refused and pages given up leave the document whole: its table
 //!     points at every object, every stream has its length and inflates;
 //!   - `q` and `Q` balance on every page;
-//!   - every object that is named exists.
+//!   - every object and font that is named exists.
 //! And any bytes as a JPEG: an `Error` or a size that is not zero.
 
 const std = @import("std");
@@ -18,7 +18,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, whole, text, image, link, bookmark, clip, pages, jpeg_read, jpeg_refused };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, pages, jpeg_read, jpeg_refused };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -63,13 +63,15 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
     defer out.deinit();
     draw(src, gpa, &out.writer) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return err,
-        else => return mark(.refused),
+        error.BadNumber, error.InvalidUtf8 => return mark(.refused), // of `init` or `addPage`
+        else => return err,
     };
     mark(.whole);
 
     const f: tests.File = try .read(gpa, out.written());
     defer f.deinit(gpa);
     for (1..f.offsets.len) |id| {
+        if (f.offsets[id] == 0) continue; // the number of a page given up
         const o = f.object(id);
         if (std.mem.find(u8, o, "/Length ") != null) gpa.free(try f.stream(gpa, id));
         // "n 0 R": the object must be there
@@ -79,7 +81,7 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
             while (from > 0 and std.ascii.isDigit(rest[from - 1])) from -= 1;
             if (from == at) continue; // inside a string
             const n = std.fmt.parseInt(usize, rest[from..at], 10) catch continue;
-            if (n == 0 or n >= f.offsets.len) return error.NamesAnObjectThatIsNot;
+            if (n == 0 or n >= f.offsets.len or f.offsets[n] == 0) return error.NamesAnObjectThatIsNot;
         }
     }
     const ids = try f.pageIds(gpa);
@@ -95,6 +97,8 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
             if (depth < 0) return error.StateNotBalanced;
         }
         if (depth != 0) return error.StateNotBalanced;
+        if (std.mem.count(u8, c, " BT ") != std.mem.count(u8, c, " ET\n")) return error.TextNotBalanced;
+        if (std.mem.find(u8, c, "/F0 ") != null and std.mem.find(u8, f.object(3), "/F0 ") == null) return error.NamesAFontThatIsNot;
     }
 }
 
@@ -108,39 +112,52 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
     for (0..src.index(4)) |_| {
         var p = try d.addPage(.{ .w = 100 + number(src), .h = 100 });
         defer p.deinit();
-        for (0..src.index(12)) |_| switch (src.index(10)) {
-            0, 1 => {
-                try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, &buf));
-                mark(.text);
-            },
-            2 => try p.line(number(src), number(src), number(src), number(src), .{ .width = number(src), .dash = if (src.index(2) == 0) .{ number(src), number(src) } else null }),
-            3 => try p.fillRects(&.{ rect(src), rect(src) }, .{ .r = src.value(u8) }),
-            4 => try p.strokeRect(rect(src), .{}),
-            5 => {
-                try p.pushClip(rect(src));
-                mark(.clip);
-            },
-            6 => if (p.clips > 0) try p.popClip(),
-            7 => {
-                var pixels: [16]u8 = undefined;
-                for (&pixels) |*b| b.* = src.value(u8);
-                if (image == null) image = try d.addImage(.{ .width = 2, .height = @intCast(1 + src.index(2)), .pixels = .{ .rgba = pixels[0..if (src.index(8) == 0) 8 else 16] } });
-                try p.image(image.?, rect(src));
-                mark(.image);
-            },
-            8 => {
-                try p.link(rect(src), text(src, &buf));
-                mark(.link);
-            },
-            else => {
-                try p.bookmark(src.value(u8) % 5, text(src, &buf), number(src));
-                mark(.bookmark);
-            },
-        };
+        for (0..src.index(12)) |_| call(src, &d, &p, font, &image, &buf) catch |err| try refused(err);
+        if (src.index(10) == 0) continue; // a page given up
         try p.end();
         mark(.pages);
     }
     try d.finish();
+}
+
+fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *?pdf.ImageId, buf: []u8) !void {
+    switch (src.index(10)) {
+        0, 1 => {
+            try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, buf));
+            mark(.text);
+        },
+        2 => try p.line(number(src), number(src), number(src), number(src), .{ .width = number(src), .dash = if (src.index(2) == 0) .{ number(src), number(src) } else null }),
+        3 => try p.fillRects(&.{ rect(src), rect(src) }, .{ .r = src.value(u8) }),
+        4 => try p.strokeRect(rect(src), .{}),
+        5 => {
+            try p.pushClip(rect(src));
+            mark(.clip);
+        },
+        6 => try p.popClip(),
+        7 => {
+            var pixels: [16]u8 = undefined;
+            for (&pixels) |*b| b.* = src.value(u8);
+            if (image.* == null) image.* = try d.addImage(.{ .width = 2, .height = @intCast(1 + src.index(2)), .pixels = .{ .rgba = pixels[0..if (src.index(8) == 0) 8 else 16] } });
+            try p.image(image.*.?, rect(src));
+            mark(.image);
+        },
+        8 => {
+            try p.link(rect(src), text(src, buf));
+            mark(.link);
+        },
+        else => {
+            try p.bookmark(src.value(u8) % 5, text(src, buf), number(src));
+            mark(.bookmark);
+        },
+    }
+}
+
+/// A call refused for its arguments leaves the document whole; go on.
+fn refused(err: anyerror) !void {
+    switch (err) {
+        error.BadNumber, error.InvalidUtf8, error.BadImage, error.NoClip => mark(.call_refused),
+        else => return err,
+    }
 }
 
 fn fuzzCallsSmith(_: void, smith: *testing.Smith) !void {

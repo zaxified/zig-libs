@@ -190,8 +190,11 @@ class Gen:
 
         def in_list():
             k = kind()
-            items = ", ".join(r.choice([self.sub(k, 1), self.sub(k, 1), lit("null", SQL[k])]) for _ in range(r.randint(1, 4)))
-            return f"{self.sub(k, d)} {nots()}in ({items})"
+            x = self.sub(k, d)
+            # x itself and a division by zero: where does the search stop?
+            odd = [x, "i / (j - j)"] if k in ("int", "num") else [x]
+            items = ", ".join(r.choice([self.sub(k, 1), self.sub(k, 1), lit("null", SQL[k]), r.choice(odd)]) for _ in range(r.randint(1, 4)))
+            return f"{x} {nots()}in ({items})"
 
         def any_array():
             k = r.choice(["int", "num", "date"])

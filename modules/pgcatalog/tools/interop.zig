@@ -140,6 +140,7 @@ const setup_sql = [_][]const u8{
     "GRANT INSERT, DELETE ON sales.item TO teller",
     "GRANT SELECT ON sales.open_invoice TO teller",
     "GRANT SELECT (id, xmin) ON customer TO teller",
+    "GRANT DELETE ON customer TO teller",
     "CREATE DATABASE icu TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C.UTF-8' LOCALE_PROVIDER icu ICU_LOCALE 'cs-CZ'",
     "CREATE DATABASE latin TEMPLATE template0 ENCODING 'LATIN1' LC_COLLATE 'C' LC_CTYPE 'C'",
     "CREATE DATABASE lc TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'en_US.utf8'",
@@ -517,8 +518,8 @@ fn privilegeStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     for (blind.columns) |col| expectColumn("teller item", col, .{ .insert = true });
     // a view has no system columns
     expectTable("teller view", view.privileges, .{ .select = true });
-    // `xmin` granted by name
-    expectTable("teller customer", named.privileges, .{ .select = true, .select_xmin = true });
+    // `xmin` granted by name; DELETE without INSERT
+    expectTable("teller customer", named.privileges, .{ .select = true, .delete = true, .select_xmin = true });
 }
 
 fn expectTable(comptime what: []const u8, got: pgcatalog.TablePrivileges, want: pgcatalog.TablePrivileges) void {

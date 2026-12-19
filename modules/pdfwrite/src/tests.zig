@@ -36,6 +36,10 @@ pub const File = struct {
                 o.* = 0;
                 continue;
             }
+            if (std.mem.eql(u8, entry, "0000000000 65535 f \n")) { // a number not used
+                o.* = 0;
+                continue;
+            }
             if (!std.mem.eql(u8, entry[10..], " 00000 n \n")) return error.BadEntry;
             o.* = try std.fmt.parseInt(usize, entry[0..10], 10);
             var buf: [32]u8 = undefined;
@@ -580,4 +584,141 @@ test "out of memory or of room frees everything" {
     var w: std.Io.Writer = .fixed(small);
     try Run.draw(testing.allocator, &w);
     try testing.expectEqualSlices(u8, out.written(), w.buffered());
+}
+
+test "a refused call leaves the document as it was" {
+    const gpa = testing.allocator;
+    var outs: [2][]u8 = undefined;
+    for (&outs, 0..) |*o, with_errors| {
+        var out: std.Io.Writer.Allocating = .init(gpa);
+        defer out.deinit();
+        var d: pdf.Document = try .init(gpa, &out.writer, .{ .compress = false });
+        defer d.deinit();
+        const font = try d.addFont(fixture, 0);
+        var p = try d.addPage(.{ .w = 100, .h = 1e9 });
+        defer p.deinit();
+        const style: pdf.TextStyle = .{ .font = font, .size = 12 };
+        const nan = std.math.nan(f64);
+        const bad: pdf.Rect = .{ .x = 0, .y = nan, .w = 1, .h = 1 };
+        const good: pdf.Rect = .{ .x = 0, .y = 0, .w = 1, .h = 1 };
+        if (with_errors == 1) {
+            const e = error.BadNumber;
+            try testing.expectError(e, p.link(bad, "u"));
+            try testing.expectError(e, p.pushClip(bad));
+            try testing.expectError(e, p.image(@fromBackingInt(0), bad));
+            try testing.expectError(e, p.fillRects(&.{ good, bad }, .black));
+            try testing.expectError(e, p.strokeRect(bad, .{}));
+            try testing.expectError(e, p.text(style, 0, nan, "A"));
+            try testing.expectError(error.InvalidUtf8, p.text(style, 0, 0, "A\xff"));
+            try testing.expectError(error.InvalidUtf8, p.bookmark(0, "\xff", 0));
+            try testing.expectError(error.NoClip, p.popClip());
+            for ([_]pdf.Stroke{
+                .{ .width = nan },       .{ .width = -1 },        .{ .dash = .{ nan, 1 } }, .{ .dash = .{ 1, nan } },
+                .{ .dash = .{ -1, 2 } }, .{ .dash = .{ 2, -1 } }, .{ .dash = .{ 0, 0 } },   .{ .dash = .{ 0.00001, 0 } },
+            }) |s| {
+                try testing.expectError(e, p.line(0, 0, 1, 1, s));
+                try testing.expectError(e, p.strokeRect(good, s));
+            }
+        }
+        // sums of numbers at their limit are written, not refused halfway
+        try p.text(style, 0, -1e9, "A");
+        try p.link(.{ .x = 1e9, .y = -1e9, .w = 1e9, .h = -1e9 }, "u");
+        try p.line(0, 0, 1, 1, .{ .width = 0, .dash = .{ 0, 1 } });
+        try p.bookmark(0, "b", -1e9);
+        try p.end();
+        try d.finish();
+        o.* = try out.toOwnedSlice();
+    }
+    defer for (outs) |o| gpa.free(o);
+    try testing.expectEqualStrings(outs[0], outs[1]);
+    const f: File = try .read(gpa, outs[0]);
+    defer f.deinit(gpa);
+    const c = try f.page(gpa, 0);
+    defer gpa.free(c);
+    try testing.expect(std.mem.find(u8, c, "0 2000000000 Td") != null);
+    try testing.expect(std.mem.find(u8, outs[0], "/Rect [1000000000 3000000000 2000000000 2000000000 ]") != null);
+}
+
+test "a page that is not ended is not in the document" {
+    const gpa = testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var d: pdf.Document = try .init(gpa, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    for (0..3) |i| {
+        var p = try d.addPage(.a4);
+        defer p.deinit();
+        try p.bookmark(0, if (i == 1) "gone" else "kept", 0);
+        try p.bookmark(1, if (i == 1) "gone" else "kept", 0);
+        if (i != 1) try p.end();
+    }
+    try d.finish();
+    const f: File = try .read(gpa, out.written());
+    defer f.deinit(gpa);
+    const ids = try f.pageIds(gpa);
+    defer gpa.free(ids);
+    try testing.expectEqual(2, ids.len);
+    try testing.expectEqual(1, std.mem.countScalar(usize, f.offsets[1..], 0));
+    try testing.expect(std.mem.find(u8, out.written(), "gone") == null);
+    try testing.expectEqual(4, std.mem.count(u8, out.written(), "(kept)"));
+}
+
+test "a font only asked for what it lacks is in the document" {
+    const gpa = testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var d: pdf.Document = try .init(gpa, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    _ = try d.addFont(fixture, 0); // no text names it
+    const font = try d.addFont(fixture, 0);
+    var p = try d.addPage(.a4);
+    defer p.deinit();
+    try p.text(.{ .font = font, .size = 12 }, 10, 10, "\u{2603}");
+    try p.end();
+    try d.finish();
+    const f: File = try .read(gpa, out.written());
+    defer f.deinit(gpa);
+    const c = try f.page(gpa, 0);
+    defer gpa.free(c);
+    try testing.expect(std.mem.find(u8, c, "/F1 12 Tf") != null);
+    try testing.expect(std.mem.find(u8, c, "<0000> Tj") != null);
+    try testing.expect(std.mem.find(u8, f.object(3), "/F1 ") != null);
+    try testing.expect(std.mem.find(u8, f.object(3), "/F0 ") == null);
+}
+
+test "an address is ASCII, percent-coded where it has to be" {
+    const gpa = testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var d: pdf.Document = try .init(gpa, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    var p = try d.addPage(.a4);
+    defer p.deinit();
+    try p.link(.{ .x = 0, .y = 0, .w = 1, .h = 1 }, "http://a.cz/\u{10d} (1)\\\n%20~\x7f");
+    try p.end();
+    try d.finish();
+    try testing.expect(std.mem.find(u8, out.written(), "/URI (http://a.cz/%C4%8D%20\\(1\\)\\\\%0A%20~%7F)") != null);
+}
+
+test "dates that are none, JPEG kinds PDF has not" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const ok: pdf.Date = .{ .year = 9999, .month = 12, .day = 31, .hour = 23, .minute = 59, .second = 59, .offset = -1439 };
+    var d: pdf.Document = try .init(testing.allocator, &out.writer, .{ .created = ok });
+    d.deinit();
+    inline for (.{
+        .{ "year", 10000 }, .{ "month", 0 },   .{ "month", 13 },    .{ "day", 0 },        .{ "day", 32 }, .{ "hour", 24 },
+        .{ "minute", 60 },  .{ "second", 60 }, .{ "offset", 1440 }, .{ "offset", -1440 },
+    }) |c| {
+        var bad = ok;
+        @field(bad, c[0]) = c[1];
+        try testing.expectError(error.BadNumber, pdf.Document.init(testing.allocator, &out.writer, .{ .created = bad }));
+    }
+    for (0xc0..0xd0) |marker| {
+        var j = jpeg_head;
+        j[10] = @intCast(marker);
+        const read = pdf.jpegInfo(&j);
+        // T.81 table B.1: baseline, extended and progressive, Huffman coded
+        if (marker <= 0xc2) _ = try read else try testing.expectError(error.BadImage, read);
+    }
 }

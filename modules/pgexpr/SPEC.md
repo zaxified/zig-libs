@@ -45,6 +45,11 @@ rule the client cannot compute is simply not checked early.
 - **Three-valued logic, the server's order of evaluation:** `AND`/`OR` stop at the operand that
   decides, `CASE` and `COALESCE` compute only what they reach. The planner's constant folding is
   not imitated: `CASE WHEN false THEN 1/0 END` is NULL here, an error on the server.
+- **An `IN` list is taken apart as the server does** (`transformAExprIn`): two or more items without a
+  column are one array, computed whole and first; the others are compared one by one and none after
+  the first that decides. `= ANY (ARRAY[…])` computes every element.
+- **An operand used more than once** (of `BETWEEN`, `IN`, `CASE x WHEN`) is computed once, so the work grows
+  with the text and not with its nesting.
 - **Texts are compared only for equality**, byte by byte, as every deterministic collation does.
   `<` on texts is `Unsupported`. A column with a nondeterministic collation must be given as
   `.other`.
@@ -58,6 +63,10 @@ rule the client cannot compute is simply not checked early.
 
 ## Limits and refusals
 
+**Server and session assumed:** PostgreSQL 17 (older ones differ: `extract` is a float before 14,
+`1_000` and `0x1F` are refused here and numbers since 16), `DateStyle` ISO, `standard_conforming_strings` on, a
+UTF-8 database and connection (`length`, `left`, `LIKE '_'` count characters).
+
 `max_depth` = 250 levels of nesting, also for a chain of one operator (`1+1+…`): `TooDeep`. A
 `numeric` value or literal beyond 10^1000 in exponent form, with more than 16383 places or more
 than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc` clamp their scale as PostgreSQL 17 does (16 and older stop at
@@ -65,12 +74,12 @@ than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc`
 
 ## Anchoring
 
-`src/testdata/vectors.tsv` holds 3,890 answers of a live PostgreSQL server (17.11) to random
+`src/testdata/vectors.tsv` holds 3,340 answers of a live PostgreSQL server (17.11) to random
 expressions over six records, each condition also in the text `pg_get_expr` prints;
 `tools/gen_vectors.py` wrote it and writes new ones. A vector whose answer changes when its
 literals are hidden in subqueries is left out: it shows the planner's constant folding, not the
-expression. Compared, not committed: seeds 7 to 10 with 12,000 expressions each, about 133,000
-vectors, no difference.
+expression. Compared, not committed, 2026-12-19: seeds 11 and 12 against
+17.11 and 13 against 19.0, 12,000 expressions each, 100,004 vectors, no difference.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -96,5 +105,7 @@ None.
 
 - `timestamp` and `time` (comparison, `+ interval`): needs a first rule that uses them.
 - `LIKE … ESCAPE`, `ILIKE`, `lower`/`upper`: the case of non-ASCII letters is the collation's.
+- A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
+  of thousands of digits.
 - `position`, `substr`, `replace`, `starts_with`, regular expressions (`~`).
 - `BETWEEN SYMMETRIC`, `numeric` scale above its precision or negative.

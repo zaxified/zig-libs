@@ -58,6 +58,9 @@ date typed other than `yyyy-mm-dd`).
 | Forms | `CASE` (both), `CAST(x AS t)`, `x::t`, `t 'literal'`, `'…'`, `E'…'`, comments |
 | Functions | `coalesce nullif greatest least abs round trunc ceil ceiling floor mod length btrim ltrim rtrim trim left right extract` (of a date), `CURRENT_DATE` |
 
+**A text column whose collation is nondeterministic** (`pg_collation.collisdeterministic` false) must be
+given as `.other`: `Type.of` sees only the type's name, and such a collation calls different texts equal.
+
 Refused, not guessed: an order of texts (`t < 'b'`: it depends on the collation), floats,
 timestamps, regular expressions, `LIKE … ESCAPE`, subqueries, aggregates, other functions.
 

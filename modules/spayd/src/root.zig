@@ -36,7 +36,8 @@ pub const Error = error{
     BadDate,
     /// A symbol or reference that is not digits, or too many of them.
     BadNumber,
-    /// More characters than the format allows.
+    /// More characters than the format allows, or a descriptor longer than
+    /// `max_text`.
     TooLong,
     /// Text that is not UTF-8.
     InvalidUtf8,
@@ -287,11 +288,16 @@ pub const ParseError = Error || error{
     NoSpaceLeft,
 };
 
+/// The longest descriptor `parse` reads: what the largest QR code holds of
+/// capitals and digits.
+pub const max_text = 4296;
+
 /// Reads a descriptor. Strings of the result stand in `buf`, which must be at
 /// least as long as `text`. Keys this module does not know are passed over;
 /// a longer text than the format allows is cut, as the format says.
 pub fn parse(text: []const u8, buf: []u8) ParseError!Payment {
     if (!std.mem.startsWith(u8, text, "SPD*1.")) return error.NotSpayd;
+    if (text.len > max_text) return error.TooLong; // `checksumHolds` is quadratic
     const version_end = std.mem.findScalarPos(u8, text, 6, '*') orelse return error.NotSpayd;
     if (version_end == 6) return error.NotSpayd;
     for (text[6..version_end]) |c| if (!std.ascii.isDigit(c)) return error.NotSpayd;
@@ -440,8 +446,8 @@ fn nextInPlace(text: []const u8, pos: *usize) ?[]const u8 {
     return null;
 }
 
-/// The smallest attribute greater than `last`, by key and then value. A key
-/// cannot stand there twice, so none is equal.
+/// The smallest attribute greater than `last`, by key, then value, then place
+/// (a key we do not know may stand there twice).
 fn nextSorted(attributes: []const u8, last: ?[]const u8) ?[]const u8 {
     var best: ?[]const u8 = null;
     var pos: usize = 0;
@@ -455,7 +461,9 @@ fn nextSorted(attributes: []const u8, last: ?[]const u8) ?[]const u8 {
 
 fn order(a: []const u8, b: []const u8) std.math.Order {
     const key = std.mem.order(u8, std.mem.sliceTo(a, ':'), std.mem.sliceTo(b, ':'));
-    return if (key != .eq) key else std.mem.order(u8, a, b);
+    if (key != .eq) return key;
+    const whole = std.mem.order(u8, a, b);
+    return if (whole != .eq) whole else std.math.order(@intFromPtr(a.ptr), @intFromPtr(b.ptr));
 }
 
 // ── tests ───────────────────────────────────────────────────────────────────
@@ -687,6 +695,22 @@ test "what parse refuses" {
     }
     var small: [example.len - 1]u8 = undefined;
     try testing.expectError(error.NoSpaceLeft, parse(example, &small));
+}
+
+test "a key we do not know twice, the checksum over both" {
+    // zlib's crc32 of "SPD*1.0*ACC:CZ9106000000000000000123*X-A:1*X-A:1*", the sorted text
+    var buf: [128]u8 = undefined;
+    _ = try parse("SPD*1.0*X-A:1*ACC:CZ9106000000000000000123*X-A:1*CRC32:F5BE6E8A", &buf);
+}
+
+test "a descriptor no QR code holds" {
+    const head = "SPD*1.0*ACC:CZ9106000000000000000123";
+    var text: [max_text + 1]u8 = @splat('1');
+    text[0..head.len].* = head.*;
+    text[head.len..][0..5].* = "*X-A:".*;
+    var buf: [max_text + 1]u8 = undefined;
+    _ = try parse(text[0..max_text], &buf);
+    try testing.expectError(error.TooLong, parse(&text, &buf));
 }
 
 test "checksums as programs make them" {

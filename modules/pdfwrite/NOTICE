@@ -7,3 +7,6 @@ Apache-2.0, were read for which dictionaries and keys a document with CID
 fonts, a ToUnicode map, bookmarks and links consists of, and the limit of a
 hundred entries in a bfchar block. No code was copied; the formats follow
 ISO 32000-1.
+
+`src/testdata/fixture.ttf` is the font `fontsubset` draws for its tests
+(`modules/fontsubset/tools/make_fixtures.py`): our own shapes.

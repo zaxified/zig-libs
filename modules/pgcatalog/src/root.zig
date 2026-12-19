@@ -170,7 +170,8 @@ pub const ColumnPrivileges = struct {
     update: bool = false,
 };
 
-/// The session role's privileges on a table.
+/// The session role's privileges on a table. False when not read: a value
+/// made by hand allows nothing.
 pub const TablePrivileges = struct {
     /// SELECT, INSERT, UPDATE on at least one column
     /// (`has_any_column_privilege`): `Column.privileges` says which.
@@ -178,8 +179,8 @@ pub const TablePrivileges = struct {
     insert: bool = false,
     update: bool = false,
     delete: bool = false,
-    /// The system columns (`xmin`, `ctid`) are readable: SELECT on the whole
-    /// table, or on `xmin` by name. A role with SELECT on single columns is
+    /// The system column `xmin` is readable: SELECT on the whole table (then
+    /// the others, as `ctid`, are too), or on `xmin` by name. A role with SELECT on single columns is
     /// refused them, which a client that reads `xmin` as a row's version
     /// has to know.
     select_xmin: bool = false,

@@ -53,6 +53,8 @@ pub const Expr = struct {
     type: Type,
     /// The columns it reads, as indices into `compile`'s list, ascending.
     columns: []const u32,
+    /// Operands whose value is kept while it is computed.
+    slots: u32,
 
     pub fn deinit(e: *Expr, gpa: Allocator) void {
         e.arena.promote(gpa).deinit();
@@ -61,7 +63,7 @@ pub const Expr = struct {
 
     /// The value over `row`. Its memory is `arena`'s, or `row`'s.
     pub fn value(e: *const Expr, arena: Allocator, row: Row) EvalError!Value {
-        return eval.run(arena, e.root, row);
+        return eval.run(arena, e.root, e.slots, row);
     }
 
     /// The value as the server would return it in text; null for NULL, `t`
@@ -95,7 +97,7 @@ pub fn compile(gpa: Allocator, text: []const u8, columns: []const Column, diag: 
         return e;
     };
     std.mem.sort(u32, p.used.items, {}, std.sort.asc(u32));
-    return .{ .arena = arena.state, .root = root, .type = root.type, .columns = p.used.items };
+    return .{ .arena = arena.state, .root = root, .type = root.type, .columns = p.used.items, .slots = p.slots };
 }
 
 /// The condition of a `CHECK` constraint as `pg_get_constraintdef` prints
@@ -230,6 +232,9 @@ test "what is refused, and where" {
         .{ error.UnknownColumn, 11, "\"due date\" IS NULL" },
         .{ error.Unsupported, 5, "lower(kind) = kind" },
         .{ error.Unsupported, 10, "kind < 'b'" },
+        .{ error.Unsupported, 1, "t.qty = 1" },
+        .{ error.Unsupported, 1, "t.\"qty\" = 1" },
+        .{ error.Syntax, 3, "qty. = 1" },
         .{ error.Unsupported, 15, "paid_at = 'now'" },
         .{ error.Unsupported, 1, "(SELECT 1) = qty" },
         .{ error.TypeMismatch, 10, "kind = qty" },
@@ -263,6 +268,45 @@ test "too deep is refused, before and after the parser's own nesting" {
     e.deinit(testing.allocator);
     try w.writeAll("+1");
     try testing.expectError(error.TooDeep, compile(testing.allocator, w.buffered(), &cols, null));
+}
+
+test "an IN list stops where the server's does" {
+    // answers of PostgreSQL 17.11; qty = 12, price = 0
+    const row = [_]?[]const u8{ null, null, "12", "0", null, null, null };
+    try expectText("t", "qty IN (12, qty / price)", &row);
+    try expectText("t", "qty IN (qty + price, qty / price)", &row);
+    try expectText("f", "qty NOT IN (12, qty / price)", &row);
+    // two constants are an array, ahead of the rest
+    try expectText("t", "qty IN (qty / price, 12, 3)", &row);
+    try expectText("t", "qty IN (NULL, qty)", &row);
+    try expectText(null, "qty IN (NULL, price)", &row);
+    try expectText(null, "qty NOT IN (NULL, 1, price)", &row);
+    for ([_][]const u8{
+        "qty IN (qty / price, 12)", "qty IN (qty / price)",               "qty IN (NULL, qty / price)",
+        "qty IN (12, 1 / 0)",       "qty = ANY (ARRAY[12, qty / price])",
+    }) |src| try testing.expectError(error.DivisionByZero, expectText(null, src, &row));
+}
+
+test "an operand used twice is computed once" {
+    // each would double, or triple, the work of the one inside it
+    const forms = [_][2][]const u8{
+        .{ "CASE WHEN (", ") BETWEEN 1 AND 12 THEN 1 ELSE 0 END" },
+        .{ "CASE WHEN (", ") NOT BETWEEN 1 AND 12 THEN 0 ELSE 1 END" },
+        .{ "CASE (", ") WHEN 7 THEN 0 WHEN 8 THEN 0 ELSE 1 END" },
+        .{ "CASE WHEN (", ") IN (qty + 1, qty - 11, 5) THEN 1 ELSE 0 END" },
+    };
+    var buf: [8192]u8 = undefined;
+    for (forms) |f| {
+        var w: std.Io.Writer = .fixed(&buf);
+        for (0..40) |_| try w.writeAll(f[0]);
+        try w.writeAll("qty - 11");
+        for (0..40) |_| try w.writeAll(f[1]);
+        try expectText("1", w.buffered(), &.{ null, null, "12", null, null, null, null });
+    }
+}
+
+test "a record shorter than the columns" {
+    try testing.expectError(error.Unsupported, expectText(null, "qty", &.{ "t", null }));
 }
 
 test "values the module has no form for are left to the server" {

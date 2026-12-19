@@ -57,9 +57,12 @@ kerning, reading or changing PDF files, encryption, forms, PDF/A and tagged PDF 
 ## Limits and refusals
 
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
-their size (`BadImage`); a font is refused for `fontsubset`'s reasons. After an error from the writer or
-the allocator the document can only be released. `popClip` without `pushClip` is a programming
-error (asserted); clips left open close with the page.
+their size (`BadImage`), a JPEG be baseline or progressive; a font is refused for `fontsubset`'s
+reasons. Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
+refuses for its arguments leaves the document as it was. After an error from the writer or
+the allocator, or of `finish`, the document can only be released. `popClip` without `pushClip` is
+`NoClip`; clips left open close with the page. A page freed without `end` is not in the document, nor are
+its bookmarks; its number stays free in the table of objects.
 
 ## Anchoring
 
@@ -78,8 +81,8 @@ the objects' text is compared with strings written by hand from ISO 32000-1.
 
 `scripts/modtest pdfwrite`: every drawing call's operators, the font's dictionaries, the character
 map's blocks, strings and dates, the tree of bookmarks, images and JPEG headers with every
-truncation, numbers, refusals, equal bytes for equal calls, every allocation failing, a writer
-out of room. `src/fuzz_test.zig`: any calls, the document read back.
+truncation, numbers, refusals (the document stays as it was), equal bytes for equal calls, every allocation failing, a writer
+out of room. `src/fuzz_test.zig`: any calls, refused ones and pages given up among them, the document read back.
 
 ## What is deliberately not done
 

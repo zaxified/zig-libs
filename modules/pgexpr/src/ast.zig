@@ -134,6 +134,8 @@ pub const Node = struct {
     /// `unknown`); `type` is text then.
     unknown: bool = false,
     depth: u16 = 1,
+    /// It reads a column.
+    vars: bool = false,
 
     pub const Op = union(enum) {
         constant: Value,
@@ -156,5 +158,8 @@ pub const Node = struct {
         like: struct { arg: *const Node, pattern: *const Node, negate: bool },
         case: struct { whens: []const When, default: ?*const Node },
         call: struct { func: Func, args: []const *const Node, field: Field = .year },
+        /// An operand that stands at several places of the tree: computed at
+        /// the first one reached, its value then kept in `slot`.
+        shared: struct { arg: *const Node, slot: u32 },
     };
 };
