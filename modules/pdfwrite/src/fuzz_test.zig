@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: MIT
+
+//! Deterministic fuzz harness (`PDFWRITE_FUZZ=<runs>[,<seed>]`, testkit's
+//! driver; harness name `pdfwrite-calls`).
+//!
+//! Any calls in any order, with numbers at their limits and text of any
+//! bytes. Properties:
+//!   - a call answers an `Error` or the document stays whole: its table
+//!     points at every object, every stream has its length and inflates;
+//!   - `q` and `Q` balance on every page;
+//!   - every object that is named exists.
+//! And any bytes as a JPEG: an `Error` or a size that is not zero.
+
+const std = @import("std");
+const testing = std.testing;
+const testkit = @import("testkit");
+const pdf = @import("root.zig");
+const tests = @import("tests.zig");
+const fuzz_driver = testkit.fuzz.driver;
+
+const Label = enum { refused, whole, text, image, link, bookmark, clip, pages, jpeg_read, jpeg_refused };
+
+var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
+
+fn mark(comptime l: Label) void {
+    counts[@backingInt(l)] += 1;
+    fuzz_driver.hit(@tagName(l));
+}
+
+fn number(src: anytype) f64 {
+    const edges = [_]f64{ 0, -1, 1e9, -1e9, 1.0000001e9, 0.00005, std.math.inf(f64), std.math.nan(f64) };
+    if (src.index(60) == 0) return edges[src.index(edges.len)];
+    return @as(f64, @floatFromInt(src.value(u16))) / 64;
+}
+
+fn rect(src: anytype) pdf.Rect {
+    return .{ .x = number(src), .y = number(src), .w = number(src), .h = number(src) };
+}
+
+fn text(src: anytype, buf: []u8) []const u8 {
+    const pieces = [_][]const u8{ "A", "B", " ", "\u{1fa}", "\u{1f600}", "\u{416}", "(", "\\", "\n", "\x00", "\u{10ffff}" };
+    var w: std.Io.Writer = .fixed(buf);
+    for (0..src.index(8)) |_| w.writeAll(pieces[src.index(pieces.len)]) catch unreachable;
+    if (src.index(50) == 0) w.writeByte(0xff) catch unreachable;
+    return w.buffered();
+}
+
+pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var jpeg: [40]u8 = undefined;
+    const marks = [_]u8{ 0xff, 0xd8, 0xc0, 0xc2, 0xda, 0, 1, 3, 8, 17 };
+    for (&jpeg) |*b| b.* = if (src.index(3) == 0) src.value(u8) else marks[src.index(marks.len)];
+    if (src.index(4) != 0) jpeg[0..4].* = .{ 0xff, 0xd8, 0xff, 0xc0 };
+    if (src.index(2) == 0) { // a frame header, nearly always right
+        jpeg[4..7].* = .{ 0, 17, 8 };
+        jpeg[11] = if (src.index(2) == 0) 1 else 3;
+    }
+    if (pdf.jpegInfo(jpeg[0..src.index(jpeg.len + 1)])) |i| {
+        mark(.jpeg_read);
+        if (i.width == 0 or i.height == 0 or (i.channels != 1 and i.channels != 3)) return error.JpegWithoutSize;
+    } else |_| mark(.jpeg_refused);
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    draw(src, gpa, &out.writer) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return err,
+        else => return mark(.refused),
+    };
+    mark(.whole);
+
+    const f: tests.File = try .read(gpa, out.written());
+    defer f.deinit(gpa);
+    for (1..f.offsets.len) |id| {
+        const o = f.object(id);
+        if (std.mem.find(u8, o, "/Length ") != null) gpa.free(try f.stream(gpa, id));
+        // "n 0 R": the object must be there
+        var rest = o;
+        while (std.mem.find(u8, rest, " 0 R")) |at| : (rest = rest[at + 4 ..]) {
+            var from = at;
+            while (from > 0 and std.ascii.isDigit(rest[from - 1])) from -= 1;
+            if (from == at) continue; // inside a string
+            const n = std.fmt.parseInt(usize, rest[from..at], 10) catch continue;
+            if (n == 0 or n >= f.offsets.len) return error.NamesAnObjectThatIsNot;
+        }
+    }
+    const ids = try f.pageIds(gpa);
+    defer gpa.free(ids);
+    for (0..ids.len) |i| {
+        const c = try f.page(gpa, i);
+        defer gpa.free(c);
+        var depth: i32 = 0;
+        var it = std.mem.tokenizeAny(u8, c, " \n");
+        while (it.next()) |t| {
+            if (std.mem.eql(u8, t, "q")) depth += 1;
+            if (std.mem.eql(u8, t, "Q")) depth -= 1;
+            if (depth < 0) return error.StateNotBalanced;
+        }
+        if (depth != 0) return error.StateNotBalanced;
+    }
+}
+
+fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
+    var buf: [64]u8 = undefined;
+    var title: [64]u8 = undefined;
+    var d: pdf.Document = try .init(gpa, w, .{ .title = text(src, &title), .compress = src.index(2) == 0, .hinting = src.index(2) == 0 });
+    defer d.deinit();
+    const font = try d.addFont(tests.fixture, 0);
+    var image: ?pdf.ImageId = null;
+    for (0..src.index(4)) |_| {
+        var p = try d.addPage(.{ .w = 100 + number(src), .h = 100 });
+        defer p.deinit();
+        for (0..src.index(12)) |_| switch (src.index(10)) {
+            0, 1 => {
+                try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, &buf));
+                mark(.text);
+            },
+            2 => try p.line(number(src), number(src), number(src), number(src), .{ .width = number(src), .dash = if (src.index(2) == 0) .{ number(src), number(src) } else null }),
+            3 => try p.fillRects(&.{ rect(src), rect(src) }, .{ .r = src.value(u8) }),
+            4 => try p.strokeRect(rect(src), .{}),
+            5 => {
+                try p.pushClip(rect(src));
+                mark(.clip);
+            },
+            6 => if (p.clips > 0) try p.popClip(),
+            7 => {
+                var pixels: [16]u8 = undefined;
+                for (&pixels) |*b| b.* = src.value(u8);
+                if (image == null) image = try d.addImage(.{ .width = 2, .height = @intCast(1 + src.index(2)), .pixels = .{ .rgba = pixels[0..if (src.index(8) == 0) 8 else 16] } });
+                try p.image(image.?, rect(src));
+                mark(.image);
+            },
+            8 => {
+                try p.link(rect(src), text(src, &buf));
+                mark(.link);
+            },
+            else => {
+                try p.bookmark(src.value(u8) % 5, text(src, &buf), number(src));
+                mark(.bookmark);
+            },
+        };
+        try p.end();
+        mark(.pages);
+    }
+    try d.finish();
+}
+
+fn fuzzCallsSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzCalls(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: any calls" {
+    try testing.fuzz({}, fuzzCallsSmith, .{});
+}
+
+test "fuzz driver: PDFWRITE_FUZZ" {
+    try fuzz_driver.runAll(.{.{ fuzzCalls, .{ .prefix = "PDFWRITE_FUZZ", .name = "pdfwrite-calls" } }});
+}
+
+test "fuzz harness: 300 seeds reach every label" {
+    counts = @splat(0);
+    for (0..300) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var rng: fuzz_driver.Rng = .{ .r = prng.random() };
+        fuzzCalls(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+    }
+    for (counts, 0..) |c, i| if (c == 0) {
+        std.debug.print("reach: label {t} never hit in 300 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        return error.HarnessDoesNotReach;
+    };
+}

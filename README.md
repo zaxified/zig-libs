@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 295 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 296 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -718,6 +718,7 @@ Every one of the 294 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`lzma`](modules/lzma/README.md) | 2 (S,P) | LZMA1, LZMA2 and the .xz / .lzma containers: streaming decoder with a dictionary cap, and a liblzma-compatible encoder | any | crc64 |
 | [`matrix-json`](modules/matrix-json/README.md) | 3 (S,P) | Matrix JSON layer: canonical JSON (exact integers, duplicate keys refused), signed JSON (sign, add, strict verify) and the identifier grammar (user, room, event, alias, server name, mxc, key IDs), and matrix: URIs / matrix.to links. | any | jsontext, ct25519, netaddr |
 | [`numparse`](modules/numparse/README.md) | 1 | Locale-aware grouped-number parsing (thousands/decimal separators) into an exact `decimal.Decimal`, and formatting back. | any | decimal |
+| [`pdfwrite`](modules/pdfwrite/README.md) | 4? (A) | PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information; streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model | any | fontsubset |
 | [`protobuf`](modules/protobuf/README.md) | 3 (S,E,H,P) | Protocol Buffers wire format (proto3) codec — schema derived at comptime from Zig structs (oneof, map, well-known types incl. Any/Struct), no `.proto` compiler; untrusted-input hardened. | any | — |
 | [`qr`](modules/qr/README.md) | 3 (S,E,H,P) | QR Code encoder and decoder (ISO/IEC 18004 model 2) — versions 1–40, levels L/M/Q/H, numeric/alphanumeric/byte modes, Reed-Solomon error correction, structured append; SVG and terminal renderers, allocation-free. | any | — |
 | [`qrscan`](modules/qrscan/README.md) | 4 (S) | Locate a QR symbol in a grayscale image (luma + stride, camera or canvas) at any rotation and moderate tilt, and sample it into a `qr.Matrix`; block-adaptive binarisation, connected-component finder location, allocation-free. | any | qr |

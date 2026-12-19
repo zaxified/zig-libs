@@ -1,0 +1,9 @@
+pdfwrite — provenance note
+
+typst/pdf-writer 0.16.0 (https://github.com/typst/pdf-writer, commit
+7177ebad8df558272cbd2c621012b7fe608ca415), MIT OR Apache-2.0, and
+LaurenzV/krilla (commit 3f7041ef1fa0a7c21f03b4e37760f3c3d549f235), MIT OR
+Apache-2.0, were read for which dictionaries and keys a document with CID
+fonts, a ToUnicode map, bookmarks and links consists of, and the limit of a
+hundred entries in a bfchar block. No code was copied; the formats follow
+ISO 32000-1.
