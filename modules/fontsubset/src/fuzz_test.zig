@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: MIT
+
+//! Deterministic fuzz harness (`FONTSUBSET_FUZZ=<runs>[,<seed>]`, testkit's
+//! driver; harness name `fontsubset-damaged`).
+//!
+//! The fixture font with some bytes changed, some offsets and counts replaced
+//! by values at their limits, or its end cut off. Properties:
+//!   - reading answers an `Error` or a font, never a crash;
+//!   - any character and any glyph id can be asked for;
+//!   - a subset is refused or is a font again: with every glyph asked for in
+//!     its place, its advance kept, its sums right, and no more outline bytes
+//!     than the source has (plus padding);
+//!   - a subset of the whole subset is the same file.
+
+const std = @import("std");
+const testing = std.testing;
+const testkit = @import("testkit");
+const fs = @import("root.zig");
+const fuzz_driver = testkit.fuzz.driver;
+
+const fixture = @embedFile("testdata/fixture.ttf");
+
+const Label = enum { refused, parsed, no_cmap, found, not_found, subset_refused, subset_made, components_added };
+
+var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
+
+fn mark(comptime l: Label) void {
+    counts[@backingInt(l)] += 1;
+    fuzz_driver.hit(@tagName(l));
+}
+
+pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var buf: [fixture.len]u8 = fixture.*;
+    const edges = [_]u16{ 0, 1, 0x7fff, 0x8000, 0xfffe, 0xffff, 0x20, 0x100 };
+    for (0..src.index(6)) |_| {
+        const off = src.index(buf.len - 1);
+        switch (src.index(3)) {
+            0 => buf[off] = src.value(u8),
+            1 => buf[off] ^= @as(u8, 1) << @intCast(src.index(8)),
+            else => std.mem.writeInt(u16, buf[off & ~@as(usize, 1) ..][0..2], edges[src.index(edges.len)], .big),
+        }
+    }
+    const data: []const u8 = if (src.index(8) == 0) buf[0..src.index(buf.len)] else &buf;
+
+    const f = fs.Font.parse(data, 0) catch return mark(.refused);
+    mark(.parsed);
+    if (f.cmap == null) mark(.no_cmap);
+    var name: [63]u8 = undefined;
+    _ = f.postscriptName(&name);
+
+    var set: fs.GlyphSet = try .init(gpa);
+    defer set.deinit(gpa);
+    const near = [_]u21{ 0x20, 0x41, 0xc1, 0xbd, 0x1f9, 0x300, 0x410, 0x2200, 0x1f5ff, 0x10ffff };
+    for (0..src.index(12)) |_| {
+        const cp: u21 = @intCast(@min(0x10ffff, @as(u32, near[src.index(near.len)]) + @as(u32, @intCast(src.index(12)))));
+        if (f.glyph(cp)) |g| {
+            mark(.found);
+            if (g == 0 or g >= f.glyph_count) return error.GlyphNotInTheFont;
+            _ = try set.add(gpa, g);
+        } else mark(.not_found);
+    }
+    _ = f.advance(src.value(u16));
+
+    const opts: fs.Options = .{ .hinting = src.index(2) == 0, .ignore_embedding = src.index(4) != 0 };
+    const out = fs.subset(gpa, &f, &set, opts) catch |err| switch (err) {
+        error.OutOfMemory, error.NoSuchGlyph => return err,
+        else => return mark(.subset_refused),
+    };
+    defer gpa.free(out);
+    mark(.subset_made);
+    const s = try fs.Font.parse(out, 0);
+    if (s.glyph_count < set.glyphs().len) return error.GlyphsLost;
+    if (s.glyph_count > set.glyphs().len) mark(.components_added);
+    if (s.glyf.len > f.glyf.len + s.glyph_count) return error.OutlinesGrew;
+    for (set.glyphs(), 0..) |old, new| if (f.advance(old) != s.advance(@intCast(new))) return error.AdvanceChanged;
+    var sum: u32 = 0;
+    for (std.mem.bytesAsSlice([4]u8, out)) |w| sum +%= std.mem.readInt(u32, &w, .big);
+    if (sum != 0xb1b0afba) return error.ChecksumWrong;
+
+    var again: fs.GlyphSet = try .init(gpa);
+    defer again.deinit(gpa);
+    for (0..s.glyph_count) |g| _ = try again.add(gpa, @intCast(g));
+    const twice = try fs.subset(gpa, &s, &again, opts);
+    defer gpa.free(twice);
+    if (!std.mem.eql(u8, out, twice)) return error.SecondSubsetDiffers;
+}
+
+fn fuzzDamagedSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzDamaged(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: a damaged font" {
+    try testing.fuzz({}, fuzzDamagedSmith, .{});
+}
+
+test "fuzz driver: FONTSUBSET_FUZZ" {
+    try fuzz_driver.runAll(.{.{ fuzzDamaged, .{ .prefix = "FONTSUBSET_FUZZ", .name = "fontsubset-damaged" } }});
+}
+
+test "fuzz harness: 2000 seeds reach every label" {
+    counts = @splat(0);
+    for (0..2000) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var rng: fuzz_driver.Rng = .{ .r = prng.random() };
+        fuzzDamaged(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+    }
+    for (counts, 0..) |c, i| if (c == 0) {
+        std.debug.print("reach: label {t} never hit in 2000 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        return error.HarnessDoesNotReach;
+    };
+}

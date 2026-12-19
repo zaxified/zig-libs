@@ -1,0 +1,11 @@
+fontsubset — provenance note
+
+typst/subsetter 0.2.6 (https://github.com/typst/subsetter, commit
+e7db1a2de20f2b43213593be800bba39841c6002), MIT OR Apache-2.0, was read for
+what a subset for embedding consists of: the closure over the components of
+composite glyphs, glyphs renumbered in their order of use, which tables are
+kept, the choice of the loca format and the check sums. No code was copied;
+the file formats follow Microsoft's OpenType specification.
+
+fontTools (MIT) generated the expected files in src/testdata from a font of
+our own (tools/make_fixtures.py); none of its code is here.
