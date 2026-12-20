@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-20** — **Added:** `calculate(s, opts)`, the value of a calculation typed in a number field (`12*3,5`, `(1 200 + 300) / 4`): `+ - * /`,
+  parentheses, one sign per operand, the locale's numbers through `parsePrefix`, every step in `Decimal`; `CalculateError` says syntax, division by zero
+  or overflow. No names, functions, percent or exponents.
 - **2026-12-18** — **BEHAVIOURAL + ADDITIVE:** `format` follows the locale's CLDR `minimumGroupingDigits`: in 50 locales (pl, es, it, hu, bg, sl, lv, et, pt_PT …) a four-digit number is written without a separator (`1234`, `12 345`), as ICU does. New field `Options.min_grouping` (set by `locale` and `localeNative`, 1 by default); `FormatOptions.min_grouping` is now `?u8`, null = the locale's, and `1` gives the old output. `parse` is unchanged and reads both spellings.
 - **2026-12-17** — **Added:** `isPartial(s, opts)`, whether typed text can still become a number `parse` accepts (React Aria's `isValidPartialNumber`): decided by `parse` on `s` plus each short completion (with `require_grouping` a first group separator too), so a true always names a number; every prefix of an accepted number is partial. `max_partial` = 512. Requested by a consumer's number field that refuses keystrokes leading nowhere.
 - **2026-12-16** — **Added:** `format(w, d, opts, FormatOptions)`, the inverse of `parse`: the locale's separators, grouping (western, Indian, two, none) and digits (`localeNative`), `min_frac`/`max_frac`, `group`, `min_grouping` (CLDR `minimumGroupingDigits`) and `rounding` (half-even default); `RoundingMode` re-exported from `decimal`. Checked against Babel 2.17 `format_decimal` on 11 154 golden lines (`tools/babel-oracle.py --format-golden`), and `parse` reads every result back. Requested by a consumer that grouped by hand.

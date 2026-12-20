@@ -73,6 +73,18 @@ an exponent after a grouped number, two signs. Checked against Babel's strict `p
 it took (`"1,234.56 USD"` → 1234.56, 8); a digit run is never cut. The legacy `parseGroupedNumber`
 above is unchanged.
 
+## `calculate` — a calculation typed as a number
+
+```zig
+numparse.calculate("12*3,5", cs);                 // → 42
+numparse.calculate("(1 200 + 300) / 4", cs);      // → 375 (with lenient_spaces)
+numparse.calculate("1/0", cs);                    // → error.DivisionByZero
+```
+
+`+ - * /` (also `× · ÷` and U+2212), parentheses, one sign per operand, the numbers as `parse` reads them.
+Exact `Decimal` steps: `0,1+0,2` is 0.3, `1/3` is rounded at the 12th place. No names, functions, percent or
+exponents; a leading `=` is the caller's to take off.
+
 ## `format` — the inverse of `parse`
 
 ```zig
