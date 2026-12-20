@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: MIT
+
+//! What a program may open when a person clicks a web address, an e-mail
+//! address or a phone number kept as text: the text in, an `http(s):`,
+//! `mailto:` or `tel:` URL out, or nothing.
+//!
+//!     if (try safelink.target(gpa, .web, "www.example.org/a b")) |url| …  // null: a space
+//!     try safelink.target(gpa, .web, "example.org")      // "https://example.org"
+//!     try safelink.target(gpa, .email, "a+b@example.org") // "mailto:a+b@example.org"
+//!     try safelink.target(gpa, .phone, "+420 123 456 789") // "tel:+420123456789"
+//!
+//! The text is data, perhaps somebody else's. The result is written anew
+//! from what was understood, never the text passed on: printable ASCII
+//! without quotes, backslashes and angle brackets, a scheme of the kind asked
+//! for, no user name in front of the host, the host as IDNA has it.
+
+const std = @import("std");
+const unitext = @import("unitext");
+const Allocator = std.mem.Allocator;
+
+pub const meta = .{
+    .doc = "The URL a program may open for a web address, an e-mail address or a phone number kept as text: http, https, mailto and tel only, rewritten from what was understood (IDNA host, no user name, no header fields, no control characters), or nothing",
+    .platform_note = "any",
+    .targets = .{ .linux64, .windows },
+    .platform = .any,
+    .role = .util,
+    .concurrency = .reentrant,
+    .model_after = "the allow-list practice of OWASP (unvalidated redirects, scheme allow-lists) over the URL syntax of RFC 3986, mailto of RFC 6068 and tel of RFC 3966",
+    .deps = .{"unitext"},
+};
+
+pub const Kind = enum {
+    /// A page: `http` or `https`.
+    web,
+    /// One address: `mailto`.
+    email,
+    /// One number: `tel`.
+    phone,
+};
+
+/// Longer texts are no link.
+pub const max_text = 2048;
+
+/// The URL to open for `text` read as a `kind`, or null when it is none (an
+/// empty text too). Free it with `gpa`.
+///
+/// - `web`: with `http://` or `https://`, or without a scheme when it starts
+///   with a host that has a dot and does not end in a number (`1.2.2026` is
+///   no address); then `https`. Refused: any other scheme, a user name
+///   (`https://bank.example@evil.example`), a host that is not a name of
+///   letters, digits, `-`, `_` (after IDNA), a strict IPv4 or a bracketed
+///   IPv6 address, a port that is none; spaces, control characters,
+///   `\ " < > ` and the backtick anywhere. Other characters of the path are
+///   percent-encoded where RFC 3986 wants it.
+/// - `email`: one `local@domain`, a dot-atom without quotes and comments, a
+///   domain with a dot; a `mailto:` in front is taken off and its escapes read. Header fields
+///   (`?cc=…`) are refused, not dropped.
+/// - `phone`: 3 to 20 digits with a `+` in front, and between them spaces,
+///   `- . / ( )`; a `tel:` in front is taken off, and so is the `(0)` of
+///   `+44 (0)20 …`, which is not dialled.
+pub fn target(gpa: Allocator, kind: Kind, text: []const u8) Allocator.Error!?[]u8 {
+    if (text.len > max_text) return null;
+    const t = trim(text);
+    if (t.len == 0) return null;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(gpa);
+    const ok = switch (kind) {
+        .web => try web(gpa, &out, t),
+        .email => blk: {
+            const bare = withoutScheme(t, "mailto:");
+            if (bare.len == t.len) break :blk try email(gpa, &out, t);
+            // in a URL `%2F` stands for `/`
+            const plain = try gpa.dupe(u8, bare);
+            defer gpa.free(plain);
+            break :blk try email(gpa, &out, std.Uri.percentDecodeInPlace(plain));
+        },
+        .phone => try phone(gpa, &out, withoutScheme(t, "tel:")),
+    };
+    if (!ok) return null;
+    return try out.toOwnedSlice(gpa);
+}
+
+/// Whether `url` has the form `target` writes: for the code that starts the
+/// program, as the last look before it. Says which kind it is.
+pub fn isTarget(url: []const u8) ?Kind {
+    if (url.len > 8 * max_text) return null;
+    for (url) |ch| if (!plainAscii(ch)) return null;
+    for ([_]struct { []const u8, Kind }{ .{ "https://", .web }, .{ "http://", .web }, .{ "mailto:", .email }, .{ "tel:", .phone } }) |x| {
+        if (!std.mem.startsWith(u8, url, x[0])) continue;
+        const rest = url[x[0].len..];
+        if (rest.len == 0) return null;
+        switch (x[1]) {
+            .web => {
+                const a = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
+                if (a.len == 0 or std.mem.findScalar(u8, a, '@') != null) return null;
+            },
+            .email => if (std.mem.countScalar(u8, rest, '@') != 1 or std.mem.findAny(u8, rest, "?&#,;:/") != null) return null,
+            .phone => for (rest, 0..) |ch, i| if (!std.ascii.isDigit(ch) and !(i == 0 and ch == '+')) return null,
+        }
+        return x[1];
+    }
+    return null;
+}
+
+/// Printable ASCII that cannot end a quoted argument or a tag.
+fn plainAscii(ch: u8) bool {
+    return ch > ' ' and ch < 0x7f and std.mem.findScalar(u8, "\\\"<>`", ch) == null;
+}
+
+const blanks = [_][]const u8{ " ", "\t", "\r", "\n", "\u{00A0}", "\u{202F}" };
+
+fn trim(text: []const u8) []const u8 {
+    var t = text;
+    outer: while (true) {
+        for (blanks) |b| {
+            if (std.mem.startsWith(u8, t, b)) {
+                t = t[b.len..];
+                continue :outer;
+            }
+            if (std.mem.endsWith(u8, t, b)) {
+                t = t[0 .. t.len - b.len];
+                continue :outer;
+            }
+        }
+        return t;
+    }
+}
+
+fn withoutScheme(t: []const u8, scheme: []const u8) []const u8 {
+    return if (std.ascii.startsWithIgnoreCase(t, scheme)) t[scheme.len..] else t;
+}
+
+fn web(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error!bool {
+    for (t) |ch| if (ch < 0x80 and !plainAscii(ch)) return false;
+    if (!std.unicode.utf8ValidateSlice(t)) return false;
+    var rest = t;
+    var bare = false;
+    if (std.ascii.startsWithIgnoreCase(t, "https://")) {
+        try out.appendSlice(gpa, "https://");
+        rest = t["https://".len..];
+    } else if (std.ascii.startsWithIgnoreCase(t, "http://")) {
+        try out.appendSlice(gpa, "http://");
+        rest = t["http://".len..];
+    } else {
+        // what stands before a colon is a host only with a port behind it
+        // (below): `javascript:…` fails there, its "port" is no number
+        try out.appendSlice(gpa, "https://");
+        bare = true;
+    }
+    const end = std.mem.findAny(u8, rest, "/?#") orelse rest.len;
+    if (!try authority(gpa, out, rest[0..end], bare)) return false;
+    var i = end;
+    while (i < rest.len) : (i += 1) {
+        const ch = rest[i];
+        const escape = ch == '%' and i + 2 < rest.len and std.ascii.isHex(rest[i + 1]) and std.ascii.isHex(rest[i + 2]);
+        if (escape or (ch < 0x80 and std.mem.findScalar(u8, "%^{|}", ch) == null)) try out.append(gpa, ch) else try percent(gpa, out, ch);
+    }
+    return true;
+}
+
+/// `host[:port]`. `bare`: no scheme stood before it, so it has to look like
+/// the name of a host on the internet.
+fn authority(gpa: Allocator, out: *std.ArrayList(u8), a: []const u8, bare: bool) Allocator.Error!bool {
+    if (a.len == 0 or std.mem.findScalar(u8, a, '@') != null) return false;
+    var name = a;
+    var port: []const u8 = "";
+    if (a[0] == '[') {
+        if (bare) return false;
+        const close = std.mem.findScalar(u8, a, ']') orelse return false;
+        const in = a[1..close];
+        for (in) |ch| if (!std.ascii.isHex(ch) and ch != ':' and ch != '.') return false;
+        _ = std.Io.net.Ip6Address.parse(in, 0) catch return false;
+        name = a[0 .. close + 1];
+        if (close + 1 < a.len) {
+            if (a[close + 1] != ':') return false;
+            port = a[close + 2 ..];
+            if (port.len == 0) return false;
+        }
+        for (name) |ch| try out.append(gpa, std.ascii.toLower(ch));
+    } else {
+        if (std.mem.findScalar(u8, a, ':')) |at| {
+            name = a[0..at];
+            port = a[at + 1 ..];
+            if (port.len == 0) return false;
+        }
+        if (!try host(gpa, out, name, bare)) return false;
+    }
+    if (port.len == 0) return true;
+    if (port.len > 5) return false;
+    for (port) |ch| if (!std.ascii.isDigit(ch)) return false;
+    const n = std.fmt.parseInt(u32, port, 10) catch return false;
+    if (n == 0 or n > 65535) return false;
+    try out.print(gpa, ":{d}", .{n});
+    return true;
+}
+
+/// A host's name as DNS has it, or an IPv4 address written in full.
+/// `dotted`: it must be a name with a dot.
+fn host(gpa: Allocator, out: *std.ArrayList(u8), name: []const u8, dotted: bool) Allocator.Error!bool {
+    if (name.len == 0 or name.len > 1024) return false;
+    for (name) |ch| if (ch < 0x80 and !hostByte(ch)) return false;
+    const ascii = unitext.idna.toAscii(gpa, name, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer gpa.free(ascii);
+    if (ascii.len == 0 or ascii.len > 253) return false;
+    var labels = std.mem.splitScalar(u8, ascii, '.');
+    var last: []const u8 = "";
+    var n: usize = 0;
+    while (labels.next()) |l| {
+        // (a full stop at the end is an empty label: not written by people)
+        if (l.len == 0 or l.len > 63 or l[0] == '-' or l[l.len - 1] == '-') return false;
+        // the mapping may have brought a byte no host has
+        for (l) |ch| if (!hostByte(ch)) return false;
+        last = l;
+        n += 1;
+    }
+    if (dotted and n < 2) return false;
+    // programs read `0x7f.1` and `2130706433` as addresses too
+    if (std.ascii.isDigit(last[0])) {
+        const all = for (last) |ch| {
+            if (!std.ascii.isDigit(ch)) break false;
+        } else true;
+        if (all or std.ascii.startsWithIgnoreCase(last, "0x")) {
+            if (dotted) return false;
+            const ip = std.Io.net.Ip4Address.parse(ascii, 0) catch return false;
+            var buf: [15]u8 = undefined;
+            const same = std.mem.print(&buf, "{d}.{d}.{d}.{d}", .{ ip.bytes[0], ip.bytes[1], ip.bytes[2], ip.bytes[3] }) catch return false;
+            if (!std.mem.eql(u8, same, ascii)) return false;
+        }
+    }
+    try out.appendSlice(gpa, ascii);
+    return true;
+}
+
+fn hostByte(ch: u8) bool {
+    return std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_' or ch == '.';
+}
+
+fn percent(gpa: Allocator, out: *std.ArrayList(u8), ch: u8) Allocator.Error!void {
+    try out.print(gpa, "%{X:0>2}", .{ch});
+}
+
+fn email(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error!bool {
+    const at = std.mem.findScalar(u8, t, '@') orelse return false;
+    const local = t[0..at];
+    if (local.len == 0 or local.len > 64) return false;
+    if (local[0] == '.' or local[local.len - 1] == '.' or std.mem.find(u8, local, "..") != null) return false;
+    if (!std.unicode.utf8ValidateSlice(local)) return false;
+    try out.appendSlice(gpa, "mailto:");
+    var view = std.unicode.Utf8View.initUnchecked(local).iterator();
+    while (view.nextCodepointSlice()) |s| {
+        if (s.len > 1) {
+            // RFC 6531 lets letters of every language in; controls, spaces
+            // and marks of direction are none
+            const cp = std.unicode.utf8Decode(s) catch return false;
+            if (cp < 0xA1 or (cp >= 0x2000 and cp <= 0x206F) or cp == 0x3000 or cp == 0xFEFF or cp == 0xAD) return false;
+            for (s) |ch| try percent(gpa, out, ch);
+            continue;
+        }
+        const ch = s[0];
+        if (std.ascii.isAlphanumeric(ch) or std.mem.findScalar(u8, ".-_~+", ch) != null)
+            try out.append(gpa, ch)
+        else if (std.mem.findScalar(u8, "!#$%&'*/=?^`{|}", ch) != null)
+            try percent(gpa, out, ch)
+        else
+            return false;
+    }
+    try out.append(gpa, '@');
+    return host(gpa, out, t[at + 1 ..], true);
+}
+
+fn phone(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error!bool {
+    try out.appendSlice(gpa, "tel:");
+    const abroad = std.mem.startsWith(u8, t, "+");
+    if (abroad) try out.append(gpa, '+');
+    var rest = if (abroad) t[1..] else t;
+    var digits: usize = 0;
+    outer: while (rest.len > 0) {
+        if (abroad and std.mem.startsWith(u8, rest, "(0)")) {
+            rest = rest[3..];
+            continue;
+        }
+        if (std.ascii.isDigit(rest[0])) {
+            try out.append(gpa, rest[0]);
+            digits += 1;
+            rest = rest[1..];
+            continue;
+        }
+        for ([_][]const u8{ " ", "-", ".", "/", "(", ")", "\u{00A0}", "\u{202F}", "\u{2011}", "\u{2013}" }) |x| if (std.mem.startsWith(u8, rest, x)) {
+            rest = rest[x.len..];
+            continue :outer;
+        };
+        return false;
+    }
+    return digits >= 3 and digits <= 20;
+}
+
+const testing = std.testing;
+
+fn expectTarget(kind: Kind, want: ?[]const u8, text: []const u8) !void {
+    const got = try target(testing.allocator, kind, text);
+    defer if (got) |g| testing.allocator.free(g);
+    errdefer std.debug.print("{t} \"{s}\" gave {?s}\n", .{ kind, text, got });
+    if (want) |w| {
+        try testing.expect(got != null);
+        try testing.expectEqualStrings(w, got.?);
+        try testing.expectEqual(kind, isTarget(got.?).?);
+    } else try testing.expect(got == null);
+}
+
+test "web: what is opened" {
+    for ([_][2][]const u8{
+        .{ "https://example.org/a", "https://example.org/a" },
+        .{ "HTTP://Example.ORG/Path", "http://example.org/Path" },
+        .{ "example.org", "https://example.org" },
+        .{ "  www.x.cz/p?q=1#top \n", "https://www.x.cz/p?q=1#top" },
+        .{ "example.org:8080/x", "https://example.org:8080/x" },
+        .{ "http://localhost:3000", "http://localhost:3000" },
+        .{ "http://intranet/wiki", "http://intranet/wiki" },
+        .{ "http://my_host.local/", "http://my_host.local/" },
+        .{ "https://192.168.1.10/a", "https://192.168.1.10/a" },
+        .{ "https://[2001:DB8::1]:8443/a", "https://[2001:db8::1]:8443/a" },
+        .{ "https://háčky.cz/cesta/žlutá", "https://xn--hky-ela4t.cz/cesta/%C5%BElut%C3%A1" },
+        .{ "https://x.cz/?a=1&b=2;c=(3)'", "https://x.cz/?a=1&b=2;c=(3)'" },
+        .{ "https://x.cz/a%20b%zz%", "https://x.cz/a%20b%25zz%25" },
+        .{ "https://x.cz/{a}|b^", "https://x.cz/%7Ba%7D%7Cb%5E" },
+        // the sign of a user name after the host is a character of the path
+        .{ "https://x.cz/@name", "https://x.cz/@name" },
+        .{ "https://x.cz?mail=a@b.cz", "https://x.cz?mail=a@b.cz" },
+        .{ "https://x.cz/javascript:alert(1)", "https://x.cz/javascript:alert(1)" },
+        .{ "https://x.cz:00443/", "https://x.cz:443/" },
+        // U+2044 is a letter of a name, and looks like one when it is shown
+        .{ "https://x.cz\u{2044}.evil.cz", "https://x.xn--cz-d6t.evil.cz" },
+    }) |c| try expectTarget(.web, c[1], c[0]);
+}
+
+test "web: what is not" {
+    for ([_][]const u8{
+        "",                          "   ",                           "javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",       "javascript://x.cz/%0aalert(1)", "java\tscript:alert(1)",
+        "file:///etc/passwd",        "data:text/html,x",              "ftp://h.cz/f",
+        "vbscript:x",                "ms-settings:display",           "smb://server.cz/share",
+        "//host.cz/x",               "/etc/passwd",                   "C:\\Windows\\calc.exe",
+        "C:/Windows/calc.exe",       "\\\\server\\share",             "https:",
+        "https://",                  "https:///a",                    "https:/x.cz",
+        "https:x.cz",                "https://exa mple.org",          "https://example.org/a b",
+        "https://user:pw@host.cz/",  "https://bank.cz@evil.cz",       "https://bank.cz%40evil.cz",
+        "https://evil.cz\\@bank.cz", "https://x.cz/\"><script>",      "https://x.cz/`id`",
+        "https://x.cz/\x00",         "https://x.cz/\n-x",             "https://x.cz/\x7f",
+        "-oProxyCommand=x",          "--help",                        "-x.cz",
+        "https://-x.cz",             "https://x-.cz",                 "https://x..cz",
+        "https://.cz",               "https://x.cz.",                 "https://x.cz:",
+        "https://x.cz:0",            "https://x.cz:65536",            "https://x.cz:8a",
+        "https://x.cz:-1",           "https://x.cz:99999999999",      "https://a:b:c",
+        "https://2130706433/",       "https://0x7f.1/",               "https://127.1/",
+        "https://127.0.0.01/",       "https://1.2.3.4.5/",            "https://256.1.1.1/",
+        "https://[::1",              "https://[::1]x",                "https://[::1]:",
+        "https://[fe80::1%eth0]/",   "https://[x]/",                  "[::1]",
+        "word",                      "localhost:8080",                "1.2.2026",
+        "12.5",                      "192.168.1.10",                  "a.b:c",
+        "https://x.cz/\xff",         "https://\u{202E}x.cz",          "https://x\u{3002}",
+        "two words.cz",
+    }) |t| try expectTarget(.web, null, t);
+    // a full stop of another script is mapped to a dot before the host is judged
+    try expectTarget(.web, "https://x.cz", "https://x\u{3002}cz");
+    // one that maps to a slash or a colon is not let in
+    for ([_][]const u8{ "https://x\u{FF0F}evil.cz", "https://x\u{FF1A}80", "https://x\u{FF20}evil.cz", "https://\u{2100}.cz" }) |t|
+        try expectTarget(.web, null, t);
+    const long = try testing.allocator.alloc(u8, max_text + 1);
+    defer testing.allocator.free(long);
+    @memset(long, 'a');
+    @memcpy(long[0.."https://x.cz/".len], "https://x.cz/");
+    try expectTarget(.web, null, long);
+    try expectTarget(.web, long[0..max_text], long[0..max_text]);
+}
+
+test "e-mail" {
+    for ([_][2][]const u8{
+        .{ "a@b.cz", "mailto:a@b.cz" },
+        .{ " a+tag@B.co.uk ", "mailto:a+tag@b.co.uk" },
+        .{ "MAILTO:a@b.cz", "mailto:a@b.cz" },
+        .{ "a&b=c?d#e%f@b.cz", "mailto:a%26b%3Dc%3Fd%23e%25f@b.cz" },
+        .{ "mailto:a%26b%2Bc@b.cz", "mailto:a%26b+c@b.cz" },
+        .{ "a%26b@b.cz", "mailto:a%2526b@b.cz" },
+        .{ "o'neil@b.cz", "mailto:o%27neil@b.cz" },
+        .{ "jiří@háčky.cz", "mailto:ji%C5%99%C3%AD@xn--hky-ela4t.cz" },
+    }) |c| try expectTarget(.email, c[1], c[0]);
+    for ([_][]const u8{
+        "",                     "a",                 "a@b",                  "@b.cz",         "a@",            "a@@b.cz",
+        "a@.cz",                "a@b..cz",           ".a@b.cz",              "a.@b.cz",       "a..b@c.cz",     "a b@c.cz",
+        "a@b.cz?cc=x@y.z",      "a@b.cz,c@d.cz",     "a@b.cz;c@d.cz",        "a@b.cz c@d.cz", "\"a\"@b.cz",    "a(x)@b.cz",
+        "a@1.2.3.4",            "a@[1.2.3.4]",       "a@b.cz/x",             "a@b.cz:25",     "A <a@b.cz>",    "a\n@b.cz",
+        "a,b@c.cz",             "a:b@c.cz",          "a\u{202E}@b.cz",       "a\xff@b.cz",    "http://a@b.cz", "a\\b@c.cz",
+        "mailto:a%40b.cz@c.cz", "mailto:a%0Ab@c.cz", "mailto:a@b.cz%3Fcc=x",
+    }) |t| try expectTarget(.email, null, t);
+    const long: [65]u8 = @splat('a');
+    var buf: [80]u8 = undefined;
+    try expectTarget(.email, null, try std.mem.print(&buf, "{s}@b.cz", .{long}));
+    try expectTarget(.email, "mailto:" ++ @as([64]u8, @splat('a')) ++ "@b.cz", try std.mem.print(&buf, "{s}@b.cz", .{long[0..64]}));
+}
+
+test "phone" {
+    for ([_][2][]const u8{
+        .{ "+420 123 456 789", "tel:+420123456789" },
+        .{ "(02) 1234-5678", "tel:0212345678" },
+        .{ "+44 (0)20 7946 0018", "tel:+442079460018" },
+        .{ "(0)20 7946", "tel:0207946" },
+        .{ "tel:112", "tel:112" },
+        .{ "123\u{A0}456/7.8", "tel:12345678" },
+        .{ "12345678901234567890", "tel:12345678901234567890" },
+    }) |c| try expectTarget(.phone, c[1], c[0]);
+    for ([_][]const u8{ "", "+", "12", "+12", "1+23", "++123", "123a", "123 ext. 4", "123;ext=4", "*21#", "123,456", "123456789012345678901", "---", "\u{661}\u{662}\u{663}" }) |t|
+        try expectTarget(.phone, null, t);
+}
+
+test "isTarget: only what target writes" {
+    for ([_][]const u8{
+        "",        "https://",  "https:///x",      "HTTPS://x.cz",        "javascript:alert(1)", "https://a@b.cz/", "https://x.cz/a b",
+        "mailto:", "mailto:a",  "mailto:a@b@c",    "mailto:a@b.cz?cc=x",  "mailto:a@b.cz,c",     "tel:",            "tel:12-3",
+        "tel:1+2", "file:///x", "https://x.cz/\"", "https://x.cz/\u{E9}", "-x",                  "ftp://x.cz",
+    }) |t| try testing.expect(isTarget(t) == null);
+}
+
+test "target: memory running out leaks nothing" {
+    const S = struct {
+        fn run(gpa: Allocator) !void {
+            for ([_]struct { Kind, []const u8 }{ .{ .web, "https://háčky.cz/žlutá?a=b" }, .{ .email, "jiří@háčky.cz" }, .{ .phone, "+420 123 456 789" } }) |x| {
+                const t = (try target(gpa, x[0], x[1])).?;
+                gpa.free(t);
+            }
+        }
+    };
+    try testing.checkAllAllocationFailures(testing.allocator, S.run, .{});
+}
+
+test {
+    _ = @import("fuzz_test.zig");
+}
