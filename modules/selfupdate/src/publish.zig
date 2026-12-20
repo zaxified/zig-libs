@@ -1,0 +1,117 @@
+// SPDX-License-Identifier: MIT
+
+//! The other half: puts a release into the directory the programs read.
+
+const std = @import("std");
+const minisign = @import("minisign");
+const selfupdate = @import("root.zig");
+const swapping = @import("swap.zig");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const Manifest = selfupdate.Manifest;
+
+pub const Release = struct {
+    app: []const u8,
+    version: []const u8,
+    min_version: ?[]const u8 = null,
+    notes: []const u8 = "",
+    released: i64,
+    expires: ?i64 = null,
+    files: []const Built,
+
+    pub const Built = struct {
+        /// As `selfupdate.native_target` of that build: `x86_64-windows`.
+        target: []const u8,
+        path: []const u8,
+    };
+};
+
+pub const Error = error{
+    /// A name, a version, notes or a target that cannot be, two files for one
+    /// target, or none.
+    BadRelease,
+    /// The directory offers this version or a newer one.
+    NotNewer,
+    /// What is in the directory is not signed with this key.
+    ForeignManifest,
+};
+
+/// Copies the files as `<app>-<version>-<target>`, then writes and signs the
+/// manifest, last, so that nobody sees a version whose files are not there.
+/// Files of older versions stay: somebody may be downloading one.
+pub fn publish(gpa: Allocator, io: Io, key: *const minisign.KeyPair, release: *const Release, to: Io.Dir) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const version = std.SemanticVersion.parse(release.version) catch return error.BadRelease;
+    if (release.min_version) |v| {
+        const least = std.SemanticVersion.parse(v) catch return error.BadRelease;
+        if (least.order(version) == .gt) return error.BadRelease;
+    }
+    if (!selfupdate.goodName(release.app) or release.files.len == 0 or !std.unicode.utf8ValidateSlice(release.notes)) return error.BadRelease;
+    for (release.files, 0..) |f, i| {
+        if (!selfupdate.goodName(f.target)) return error.BadRelease;
+        for (release.files[0..i]) |g| if (std.mem.eql(u8, f.target, g.target)) return error.BadRelease;
+    }
+    if (try current(a, io, key, to)) |m| {
+        if (!std.mem.eql(u8, m.app, release.app)) return error.ForeignManifest;
+        const there = std.SemanticVersion.parse(m.version) catch return error.ForeignManifest;
+        if (version.order(there) != .gt) return error.NotNewer;
+    }
+    const files = try a.alloc(Manifest.File, release.files.len);
+    for (release.files, files) |f, *out| {
+        const name = try a.print("{s}-{s}-{s}{s}", .{ release.app, release.version, f.target, if (std.mem.endsWith(u8, f.target, "-windows")) ".exe" else "" });
+        out.* = try put(a, io, f.path, to, name);
+        out.target = f.target;
+    }
+    const m: Manifest = .{
+        .app = release.app,
+        .version = release.version,
+        .min_version = release.min_version,
+        .notes = release.notes,
+        .released = release.released,
+        .expires = release.expires,
+        .files = files,
+    };
+    const text = try a.print("{f}\n", .{std.json.fmt(m, .{ .whitespace = .indent_2 })});
+    const signature = try sign(a, key, text, try a.print("{s} {s}", .{ release.app, release.version }));
+    try swapping.writeWhole(io, to, selfupdate.signature_name, signature);
+    try swapping.writeWhole(io, to, selfupdate.manifest_name, text);
+}
+
+/// The text of `manifest.json.minisig`, as the minisign program writes it.
+pub fn sign(a: Allocator, key: *const minisign.KeyPair, text: []const u8, comment: []const u8) ![]const u8 {
+    const s = try minisign.signFile(a, key, text, .prehashed, comment);
+    var out: Io.Writer.Allocating = .init(a);
+    try minisign.writeSignatureFile(&out.writer, minisign.default_signature_comment, s.signature, comment, s.global_signature);
+    return out.written();
+}
+
+fn current(a: Allocator, io: Io, key: *const minisign.KeyPair, to: Io.Dir) !?Manifest {
+    const text = to.readFileAlloc(io, selfupdate.manifest_name, a, .limited(selfupdate.max_manifest)) catch |e| return if (e == error.FileNotFound) null else e;
+    const signature = to.readFileAlloc(io, selfupdate.signature_name, a, .limited(selfupdate.max_manifest)) catch |e| return if (e == error.FileNotFound) error.ForeignManifest else e;
+    return selfupdate.verify(a, &.{key.publicKey()}, text, signature) catch |e| if (e == error.OutOfMemory) e else error.ForeignManifest;
+}
+
+fn put(a: Allocator, io: Io, path: []const u8, to: Io.Dir, name: []const u8) !Manifest.File {
+    const from = try Io.Dir.cwd().openFile(io, path, .{});
+    defer from.close(io);
+    var out = try to.createFileAtomic(io, name, .{ .replace = true, .permissions = .executable_file });
+    defer out.deinit(io);
+    const buf = try a.alloc(u8, 64 * 1024);
+    var r = from.reader(io, &.{});
+    var hash: std.crypto.hash.sha2.Sha256 = .init(.{});
+    var size: u64 = 0;
+    while (true) {
+        const n = try r.interface.readSliceShort(buf);
+        hash.update(buf[0..n]);
+        size += n;
+        try out.file.writeStreamingAll(io, buf[0..n]);
+        if (n < buf.len) break;
+    }
+    if (size == 0) return error.BadRelease;
+    try out.file.sync(io);
+    try out.replace(io);
+    const digest = hash.finalResult();
+    return .{ .target = "", .name = name, .size = size, .sha256 = try a.print("{x}", .{&digest}) };
+}
