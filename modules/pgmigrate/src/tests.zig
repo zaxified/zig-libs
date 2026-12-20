@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: MIT
+
+//! The parts that need no server; the rest is `tools/interop.zig`.
+
+const std = @import("std");
+const testing = std.testing;
+const pgmigrate = @import("root.zig");
+const Migration = pgmigrate.Migration;
+
+const two = pgmigrate.list(&.{
+    .{ .file = "0001_init.sql", .sql = "CREATE TABLE a (id int)" },
+    .{ .file = "0002_index.sql", .sql = "-- an index\n\n-- pgmigrate: no-transaction\r\n--pgmigrate:compatible \nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON a (id); -- pgmigrate: none\n" },
+});
+
+test "files: versions, names, directives before the first statement" {
+    try testing.expectEqual(2, two[1].version);
+    try testing.expectEqualStrings("index", two[1].name);
+    try testing.expect(two[0].transaction and !two[0].compatible);
+    try testing.expect(!two[1].transaction and two[1].compatible);
+    // after a statement it is a comment like any other
+    _ = try Migration.parse(.{ .file = "1_a.sql", .sql = "SELECT 1;\n-- pgmigrate: nonsense" });
+    try testing.expectError(error.UnknownDirective, Migration.parse(.{ .file = "1_a.sql", .sql = "-- pgmigrate: notransaction\nSELECT 1" }));
+    for ([_][]const u8{ "a.sql", "1.sql", "1_.sql", "_a.sql", "0_a.sql", "1_A.sql", "1_a b.sql", "1_a", "-1_a.sql", "+1_a.sql", "1_a'.sql", "2147483648_a.sql", "99999999999999999999_a.sql", "1_" ++ @as([64]u8, @splat('a')) ++ ".sql" }) |f| {
+        try testing.expectError(error.BadFileName, Migration.parse(.{ .file = f, .sql = "" }));
+    }
+    try testing.expectEqual(2147483647, (try Migration.parse(.{ .file = "2147483647_" ++ @as([63]u8, @splat('a')) ++ ".sql", .sql = "" })).version);
+}
+
+test "files: 1, 2, 3 without a gap" {
+    try pgmigrate.check(&two);
+    try pgmigrate.check(&.{});
+    try testing.expectError(error.NotConsecutive, pgmigrate.check(two[1..]));
+    try testing.expectError(error.NotConsecutive, pgmigrate.check(&.{ two[0], two[0] }));
+    try testing.expectError(error.BadFileName, pgmigrate.check(&.{.{ .version = 1, .name = "a'b", .sql = "" }}));
+}
+
+test "checksum: of the text, whatever the line ends and the byte order mark" {
+    const of = struct {
+        fn of(sql: []const u8) Migration.Checksum {
+            return (Migration{ .version = 1, .name = "a", .sql = sql }).checksum();
+        }
+    }.of;
+    // FIPS 180-2, appendix B.1
+    try testing.expectEqualStrings("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", &of("abc"));
+    try testing.expectEqualStrings(&of("a\nb\n\nc\n"), &of("\xEF\xBB\xBFa\r\nb\r\n\r\nc\r\n"));
+    // a CR by itself is of the text
+    for ([_][]const u8{ "a\rb", "a\r", "a\n", "a", "a\r\r\n" }, 0..) |x, i| {
+        for ([_][]const u8{ "a\rb", "a\r", "a\n", "a", "a\r\r\n" }, 0..) |y, j| {
+            try testing.expectEqual(i == j, std.mem.eql(u8, &of(x), &of(y)));
+        }
+    }
+}
+
+test "the lock is of the component and the table, and never changes" {
+    const key = pgmigrate.lockKey(.{});
+    // programs of different ages have to meet at one number
+    try testing.expectEqual(pgmigrate.lockKey(.{ .component = "main", .table = "schema_history" }), key);
+    try testing.expectEqual(@as(i64, pinned_key), key);
+    try testing.expect(key != pgmigrate.lockKey(.{ .component = "other" }));
+    try testing.expect(key != pgmigrate.lockKey(.{ .table = "other" }));
+    try testing.expect(pgmigrate.lockKey(.{ .table = "ab", .component = "c" }) != pgmigrate.lockKey(.{ .table = "a", .component = "bc" }));
+}
+
+/// SHA-256("pgmigrate\0schema_history\0main"), the first 8 bytes as a
+/// little-endian i64: python3 -c 'import hashlib,struct;
+/// print(struct.unpack("<q", hashlib.sha256(b"pgmigrate\0schema_history\0main").digest()[:8])[0])'
+const pinned_key = -1040635357172507928;
+
+test "the script: what waits, each after the version before it" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try pgmigrate.writeScript(&out.writer, &two, 1, .{ .component = "it's", .app_version = "1.2\\3" });
+    const text = out.written();
+    try testing.expect(std.mem.find(u8, text, "CREATE TABLE a") == null);
+    try testing.expect(std.mem.find(u8, text, "BEGIN;\n") == null); // not in a transaction
+    try testing.expect(std.mem.find(u8, text, "WHERE component = 'it''s') <> 1 THEN") != null);
+    try testing.expect(std.mem.find(u8, text, "VALUES ('it''s', 2, 'index', '") != null);
+    try testing.expect(std.mem.find(u8, text, "', true,  E'1.2\\\\3');") != null);
+    out.clearRetainingCapacity();
+    try pgmigrate.writeScript(&out.writer, two[0..1], 0, .{});
+    try testing.expect(std.mem.find(u8, out.written(), "BEGIN;\nDO ") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "CREATE TABLE a (id int)\n;\n") != null);
+    try testing.expect(std.mem.endsWith(u8, out.written(), "false, NULL);\nCOMMIT;\n"));
+    try testing.expectError(error.NotConsecutive, pgmigrate.writeScript(&out.writer, &two, 3, .{}));
+    for ([_]pgmigrate.Options{ .{ .table = "" }, .{ .component = "" }, .{ .component = "a\x00" }, .{ .table = &@as([64]u8, @splat('t')) }, .{ .app_version = "\x00" } }) |o| {
+        try testing.expectError(error.BadOption, pgmigrate.writeScript(&out.writer, &two, 0, o));
+    }
+}

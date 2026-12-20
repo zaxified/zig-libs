@@ -298,6 +298,7 @@ pub const module_list = [_]Module{
     .{ .name = "pgerrcode", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"pg"} }, // PostgreSQL SQLSTATE codes by name, generated from errcodes.txt; no dependency: a code is five bytes; pg (interop only): the server that raises each condition
     .{ .name = "pgnotify", .libs = &.{"net"}, .deps = &.{"pg"} }, // PostgreSQL LISTEN that stays up over pg: reconnect, LISTEN again, a handler per event; pg: the connection
     .{ .name = "numseries", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // document number series: patterns, reset periods, gapless or sequence counters in PostgreSQL; pg: the connection
+    .{ .name = "pgmigrate", .libs = &.{"net"}, .deps = &.{"pg"} }, // schema versions carried and applied by the program: history table, advisory lock, a transaction per file; pg: the connection the files run on
     .{ .name = "collate", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"pg"} }, // language-sensitive order: UCA + CLDR root and tailorings (cs first); unitext: decompositions and combining classes; pg (interop only): ICU 76 in PostgreSQL as the oracle
     .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
