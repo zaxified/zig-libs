@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-21 · mutation 2026-12-21 (167/173, 6 eq) · src 499f8c9d42fd232b
+**Audit:** review 2026-12-21 · mutation 2026-12-22 (210/222, 12 eq) · src 45f765772118de4c
 
 **Hardening:** fuzz 2026-12-20 (300,000-run driver verdict clean, SAFELINK_FUZZ `safelink-target`) · ct n/a — a link is on the screen
 
@@ -46,6 +46,14 @@ Texts over 2048 bytes are no link; the result is at most three times as long. Na
 Hand-written tables from the RFCs and the WHATWG URL Standard; the IDNA example by Python's `idna` codec; `std.Uri` reads every
 web address of the fuzz harness back.
 
+**ada 4.1.1** (the WHATWG URL parser of Node.js, through PyPI `ada-url` 4.1.2) as a black box, 2026-12-22: every URL `target`
+wrote for 15002 inputs (this module's test strings, WPT `urltestdata.json`, generated IDNA, IPv4/IPv6, port, percent-escape and
+scheme cases; 2891 results as `web`, `email` and `phone`) parses there with the same scheme, host and port, and the 6672 IPv6
+literals tried (78 valid) are taken by `target` exactly when ada takes them. Tables `src/testdata/ada_verdicts.tsv`,
+`ada_ipv6.tsv`, replayed by `src/ada_oracle_test.zig`; recipe `tools/README.md`. The run found one defect, fixed (`::` standing
+for no group next to an IPv4 tail). Recorded, not a defect: `target` keeps an IPv6 literal as typed, lower-cased; a browser
+writes the canonical form of the same address, so the test compares those hosts by address.
+
 **Anchor grade:** class D · oracle n/a
 
 ## Verification
@@ -61,10 +69,17 @@ of addresses and of attacks: the result is known again by `isTarget`, gives itse
   authority, of an empty name and an empty ASCII form, the host-byte check before the IDNA mapping (each refused later by
   the label checks), and the re-print check of an IPv4 address (`Ip4Address.parse` accepts only the canonical form).
 
+- **Mutation delta 2026-12-22 (`ipv6Literal`, 49 mutants, schemata build, baseline first):** 43 killed, 6 equivalent, none open.
+  One survivor of the first pass (a number of the IPv4 tail ended by a character that is neither a dot nor a digit, `::1.2:3.4`,
+  `::1.2a3.4`) got two refusal cases in the test and was killed in the second pass. Equivalent: `piece >= 8` for `== 8` (twice: it
+  never exceeds 8 where it is read), the refusal of a `.` after no digits (the number loop refuses it at once), a fifth number or
+  a fifth dot (`seen != 4` refuses it later; twice), and counting the second piece of the tail at the third number instead of the
+  fourth (`piece` is not read inside the tail loop).
+
 **Fuzz-reach exemption:** STRUCTURED via fuzzTargetSmith
 
 The harness puts a text together from parts of addresses; random bytes are refused at the first one.
 
 ## Backlog / deferred
 
-- A comparison with ada (the WHATWG URL parser) as a black box: every result must parse there with the same host.
+- ~~A comparison with ada (the WHATWG URL parser) as a black box: every result must parse there with the same host.~~ **Done 2026-12-22** (Anchoring: ada 4.1.1, 2891 results and 6672 IPv6 literals, one defect found and fixed).
