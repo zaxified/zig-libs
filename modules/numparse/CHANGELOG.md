@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **BEHAVIOURAL + DEPENDENCY:** `locale` and `localeNative` read the name through the new `localeid` module (as `collate` and `datefmt` do): a POSIX name (`cs_CZ.UTF-8@euro`) and a BCP 47 name with a variant or extension (`de-AT-1996-u-nu-latn`) now find their locale instead of null, and a name the table lacks falls to its CLDR parent or a shorter name (`en_USS` → `en`). Null stays for an unknown language. Rows the table has answer as before.
 - **2026-12-21** — Review of `calculate`: its rounding of tiny products, the error said first and the signs it takes documented.
 - **2026-12-20** — **Added:** `calculate(s, opts)`, the value of a calculation typed in a number field (`12*3,5`, `(1 200 + 300) / 4`): `+ - * /`,
   parentheses, one sign per operand, the locale's numbers through `parsePrefix`, every step in `Decimal`; `CalculateError` says syntax, division by zero

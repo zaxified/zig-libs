@@ -9,6 +9,7 @@
 //! ASCII digits (`Operands.parse`).
 
 const std = @import("std");
+const localeid = @import("localeid");
 const cldr = @import("cldr_plurals.zig");
 
 pub const meta = .{
@@ -19,7 +20,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "ICU PluralRules",
-    .deps = .{},
+    .deps = .{"localeid"},
 };
 
 /// CLDR's names of the forms. They are names, not counts: `one` is also 21 in
@@ -144,11 +145,10 @@ pub const Rules = struct {
 /// (`cs_CZ.UTF-8`, `@euro`) is cut first. Null when CLDR does not know the
 /// language's rules. No allocation.
 pub fn rules(locale: []const u8) ?Rules {
-    var n = locale;
-    if (std.mem.findAny(u8, n, ".@")) |i| n = n[0..i];
-    while (n.len > 0) {
+    // CLDR gives plurals no parentLocales: shorter names only
+    var fb: localeid.Fallback = .init(locale, '_', &.{});
+    while (fb.next()) |n| {
         if (std.sort.binarySearch(cldr.Row, &cldr.rows, n, compareName)) |i| return .{ .row = &cldr.rows[i] };
-        n = n[0 .. std.mem.findLastAny(u8, n, "_-") orelse return null];
     }
     return null;
 }

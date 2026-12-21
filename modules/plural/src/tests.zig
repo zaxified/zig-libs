@@ -182,9 +182,9 @@ test "rules: names" {
     inline for (.{
         .{ "cs", "cs" },          .{ "CS-cz", "cs" },      .{ "pt", "pt" }, .{ "pt-pt", "pt_PT" }, .{ "pt_PT@euro", "pt_PT" }, .{ "pt_PT_x", "pt_PT" },
         .{ "pt_AO", "pt" },       .{ "zh_Hant_TW", "zh" }, .{ "af", "af" }, .{ "zu", "zu" },       .{ "fil_PH", "fil" },       .{ "sr_Latn", "sr" },
-        .{ "en_US_POSIX", "en" },
+        .{ "en_US_POSIX", "en" }, .{ "-cs", "cs" },
     }) |c| try testing.expectEqualStrings(c[1], plural.rules(c[0]).?.name());
-    for ([_][]const u8{ "", "C", "POSIX", "xx", "xx_CZ", "c", "csx", "root", ".UTF-8", "@", "_", "-cs", "aa", "zz" }) |n|
+    for ([_][]const u8{ "", "C", "POSIX", "xx", "xx_CZ", "c", "csx", "root", ".UTF-8", "@", "_", "aa", "zz" }) |n|
         try testing.expectEqual(null, plural.rules(n));
     for (cldr.rows[1..], cldr.rows[0 .. cldr.rows.len - 1]) |b, a| try testing.expect(std.ascii.lessThanIgnoreCase(a.name, b.name));
 }

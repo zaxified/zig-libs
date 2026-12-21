@@ -21,6 +21,7 @@
 //! way `parse` reads it back (Babel's `format_decimal`).
 
 const std = @import("std");
+const localeid = @import("localeid");
 const Decimal = @import("decimal").Decimal;
 const cldr = @import("cldr_locales.zig");
 
@@ -37,7 +38,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant, // no shared state, no allocation
     .model_after = "ICU NumberFormat parse (western 3-digit grouping subset)",
-    .deps = .{"decimal"},
+    .deps = .{ "decimal", "localeid" },
 };
 
 /// Parses a number in thousands-grouped format, generalised over both
@@ -175,6 +176,12 @@ fn nameOrder(name: []const u8, row_name: []const u8) std.math.Order {
     return std.math.order(name.len, row_name.len);
 }
 
+fn resolve(name: []const u8) ?*const cldr.Row {
+    var fb: localeid.Fallback = .init(name, '_', &localeid.parents.main);
+    while (fb.next()) |n| if (findRow(n)) |r| return r;
+    return null;
+}
+
 fn findRow(name: []const u8) ?*const cldr.Row {
     var lo: usize = 0;
     var hi: usize = cldr.rows.len;
@@ -193,11 +200,13 @@ fn findRow(name: []const u8) ?*const cldr.Row {
 /// CLDR 46): group and decimal separator and grouping, with Latin digits —
 /// the `numbering_system='latn'` reading of Babel's `parse_decimal`. Read off
 /// Babel's data by `tools/babel-oracle.py --gen-table` into
-/// `src/cldr_locales.zig`. `name` is a CLDR identifier (`en`, `pt_BR`,
-/// `zh_Hant_TW`, `en_US_POSIX`), matched ASCII case-insensitively with `-` or
-/// `_`; an unknown name gives null. Binary search, no allocation.
+/// `src/cldr_locales.zig`. `name` is a locale name, BCP 47 or POSIX (`en`,
+/// `pt-BR`, `zh_Hant_TW`, `cs_CZ.UTF-8`), read by `localeid.Fallback` with
+/// CLDR's main parentLocales: a name the table lacks falls to its parent or a
+/// shorter name (`de-AT-1996` → `de_AT`); null when not even the language is
+/// known. No allocation.
 pub fn locale(name: []const u8) ?Options {
-    const r = findRow(name) orelse return null;
+    const r = resolve(name) orelse return null;
     return .{ .group_sep = r.group, .decimal_sep = r.decimal, .grouping = r.grouping, .min_grouping = r.min_grouping };
 }
 
@@ -205,7 +214,7 @@ pub fn locale(name: []const u8) ?Options {
 /// digits (`zero`) and its group/decimal symbols (`ar_EG` → Arabic-Indic digits,
 /// `٬` and `٫`). For the 954 locales whose default is Latin this equals `locale`.
 pub fn localeNative(name: []const u8) ?Options {
-    const r = findRow(name) orelse return null;
+    const r = resolve(name) orelse return null;
     return .{
         .group_sep = r.native_group,
         .decimal_sep = r.native_decimal,
@@ -1260,8 +1269,10 @@ test "locale: CLDR table lookup" {
     try testing.expectEqualStrings(locale("zh_Hant_TW").?.group_sep, locale("ZH-hant-tw").?.group_sep);
     try testing.expect(locale("pt-br") != null);
     try testing.expect(locale("EN_us_posix") != null);
-    // Unknown, empty, a prefix of a real name, a real name plus junk.
-    for ([_][]const u8{ "", "xx", "e", "en_U", "en_USS", "english", "en US", "zz_ZZ" }) |n| {
+    // A real name plus junk subtags falls back to the shorter name (localeid).
+    for ([_][]const u8{ "en_U", "en_USS" }) |n| try testing.expectEqualStrings(locale("en").?.group_sep, locale(n).?.group_sep);
+    // Unknown, empty, a prefix of a real name, junk in the language subtag.
+    for ([_][]const u8{ "", "xx", "e", "english", "en US", "zz_ZZ" }) |n| {
         try testing.expect(locale(n) == null);
         try testing.expect(localeNative(n) == null);
     }
@@ -1599,4 +1610,18 @@ test "locale tables: every row names a numbering system that exists (sweep NP-2)
 
 test {
     _ = calc;
+}
+
+test "locale: POSIX names, extensions and unknown regions fall back like datefmt's" {
+    const cs = locale("cs").?;
+    const posix = locale("cs_CZ.UTF-8@euro").?;
+    try std.testing.expectEqualStrings(cs.group_sep, posix.group_sep);
+    try std.testing.expectEqualStrings(cs.decimal_sep, posix.decimal_sep);
+    const de_at = locale("de_AT").?;
+    const variant = locale("de-AT-1996-u-nu-latn").?;
+    try std.testing.expectEqualStrings(de_at.group_sep, variant.group_sep);
+    // en_XX is not a CLDR locale: the shorter name answers
+    try std.testing.expectEqualStrings(locale("en").?.group_sep, locale("en-XX").?.group_sep);
+    try std.testing.expectEqual(@as(?Options, null), locale("qq_ZZ"));
+    try std.testing.expectEqual(@as(?Options, null), locale(".UTF-8"));
 }

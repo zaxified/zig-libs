@@ -35,7 +35,7 @@ keeps them (`az_Arab` stops), as CLDR and ICU do.
 ## What this module is, and what it is not
 
 One reading of locale names for the collection, and CLDR 46's `parentLocales`. A module with
-locale data (`collate`, `datefmt`, `numparse`) walks `Fallback` against its own table.
+locale data (`collate`, `datefmt`, `numparse`, `plural`) walks `Fallback` against its own table.
 
 **Not here:** locale data, likely-subtag resolution (`und_CZ` → `cs_Latn_CZ`), alias
 replacement (`iw` → `he`), `-u-` keyword parsing (the caller's, as `collate` does).
@@ -83,5 +83,4 @@ None.
 
 ## Backlog / deferred
 
-- `numparse.locale` and `plural.rules` still match names their own way (`numparse`: exact row
-  only); move them onto `Fallback` (owner decision on `numparse`'s behaviour change pending).
+None.
