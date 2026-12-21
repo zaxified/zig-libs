@@ -81,6 +81,18 @@ Windows refuses. Not anchored: Windows itself (compiled, never run), a real web 
 
 **Anchor grade:** class B · oracle EXTERNAL
 
+## Verification
+
+- **Mutation 2026-12-21 (whole module, 165 mutants, schemata build, baseline first):** first pass 125 killed (one by a
+  hang), 40 survivors. New tests: the state file holds `pending` until a version is settled, `confirm` deletes only
+  `<name>.<version>.old` and `<name>.bad.old`, the longest name and `max_size` exactly, a manifest caught between its two
+  files, a part file that cannot become the new file, installs whose state cannot be kept or whose swap fails (directories
+  made read-only; skipped as root and on Windows), the last eight bad versions, and what `publish` writes. Result: 157
+  killed, 8 equivalent or unobservable, none open. Equivalent: the state reloaded after a failed `installReady` (every
+  failing path leaves it as loaded), a name with a leading dot (refused by `goodName` before), and two deletes of stale
+  files that the following link-or-copy and rename replace anyway. Unobservable without a crash or a second process: the
+  three `fsync` calls and the arguments copied for `restart`.
+
 ## Backlog / deferred
 
 - Run the swap and the restart on Windows (NTFS, Defender, a program on a share).

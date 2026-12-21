@@ -182,6 +182,13 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
   against `1`, the require-grouping early return (cost only), the exact buffer limit refusing one byte early (a possible
   true becomes false, nothing is written out of bounds), the two attempts tried in the other order, and the skip of
   `%` after digits (the percent sign only sets a flag).
+- **Mutation 2026-12-21 (delta: `calculate`, `src/calc.zig`, 40 mutants):** every operator, precedence and refusal
+  branch, the depth and length limits, the scan for the end of a number; schemata build, baseline first. First pass 30
+  killed (two by hangs), 10 survivors. Two new tests (a depth of 32 and 33 counted from the operand whatever operator
+  stands before it; an operator or a parenthesis ends a number also where the locale's separator is one) killed 5.
+  Result: 35 killed, 5 equivalent, none open. Equivalent: `parentheses` and `trailing_minus` switched off for the number
+  text (the text is already cut at every parenthesis and ASCII minus), two `skipBlanks` after a `take` that has skipped
+  them, and the sign scan (every sign is an operator character, so the text handed on is empty and refused).
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Bench:** `zig build bench-numparse` (`tools/bench.zig`, `tools/bench_ref.py`, `tools/icu_bench`) against Babel and

@@ -53,6 +53,14 @@ web address of the fuzz harness back.
 `scripts/modtest safelink`: what is opened and what is not, for each kind; memory running out. `src/fuzz_test.zig`: texts from pieces
 of addresses and of attacks: the result is known again by `isTarget`, gives itself when read again, and has no user name for `std.Uri`.
 
+- **Mutation 2026-12-21 (whole module, 173 mutants, schemata build, baseline first):** first pass 130 killed (five by
+  hangs), 43 survivors. New tests: the text length of `isTarget` at exactly `8 * max_text` and one over; ports, IPv6 forms
+  and percent escapes at their edges; names of 253/254 bytes, labels of 63/64, 1024 bytes before the mapping; every
+  invisible range of the e-mail check with the code points just outside each edge (Default_Ignorable_Code_Point, spaces,
+  controls). Result: 167 killed, 6 equivalent, none open. Equivalent: the early refusal of an empty text, of an `@` in the
+  authority, of an empty name and an empty ASCII form, the host-byte check before the IDNA mapping (each refused later by
+  the label checks), and the re-print check of an IPv4 address (`Ip4Address.parse` accepts only the canonical form).
+
 **Fuzz-reach exemption:** STRUCTURED via fuzzTargetSmith
 
 The harness puts a text together from parts of addresses; random bytes are refused at the first one.

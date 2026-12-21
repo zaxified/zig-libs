@@ -51,6 +51,12 @@ The naive reading in `src/fuzz_test.zig` follows the definition (a row's ancesto
 `scripts/modtest hiertree`: the order, siblings, moves, loops, a chain of 100,000 rows; memory running out. `src/fuzz_test.zig`: up to 24
 random links with loops and missing parents, everything the result says compared with the naive reading.
 
+- **Mutation 2026-12-21 (whole module, 84 mutants, schemata build, baseline first):** first pass 81 killed (five by
+  hangs), 3 survivors. New tests: `link` with exactly `max_rows` rows (a slice never read, the allocation that follows the
+  checks fails) and one more; `shown` asks `isOpen` only about rows with children, as its doc comment says. Result: 83
+  killed, 1 unobservable, none open: the same limit in `build`, which reads every link before it allocates, so the
+  boundary needs `max_rows` real links (16 GB).
+
 **Fuzz-reach exemption:** STRUCTURED via fuzzTargetSmith
 
 ## Backlog / deferred

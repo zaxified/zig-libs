@@ -70,6 +70,18 @@ anchored: Windows (compiled, never run), KWallet, KeePassXC.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
+## Verification
+
+- **Mutation 2026-12-21 (whole module, 205 mutants, schemata build, baseline first; one more did not compile):** first pass
+  154 killed, 51 survivors. New tests: the bodies of every call against bytes written from the Secret Service and D-Bus
+  specifications, the limits inclusive (the longest secret and id reach the store), answers at and one byte over
+  `max_message`, a fake bus on an abstract socket (`src/testsock.zig`) that hangs up, answers badly or prompts, and
+  allocator spies that find a secret left in freed memory. The spies bite only in ReleaseFast/Small: in Debug and
+  ReleaseSafe `Allocator.free` overwrites the bytes itself, so the five wipe mutants are killed in a ReleaseFast run.
+  Result: 201 killed, 4 equivalent, none open. Equivalent: two `pad(8)` calls at offsets already 8-aligned (a fresh body;
+  right after `begin(8)`), `pad(4)` against `pad(8)` at offset 16, and the flush of `BEGIN` left out (the `Hello` call that
+  follows flushes the same bytes in the same order).
+
 ## Backlog / deferred
 
 - Search only the default collection (`Collection.SearchItems` on the alias), as go-keyring does, when a
