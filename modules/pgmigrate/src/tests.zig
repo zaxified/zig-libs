@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const pg = @import("pg");
 const pgmigrate = @import("root.zig");
 const Migration = pgmigrate.Migration;
 
@@ -93,4 +94,61 @@ test "the script: what waits, each after the version before it" {
     for ([_]pgmigrate.Options{ .{ .table = "" }, .{ .component = "" }, .{ .component = "a\x00" }, .{ .table = &@as([64]u8, @splat('t')) }, .{ .app_version = "\x00" } }) |o| {
         try testing.expectError(error.BadOption, pgmigrate.writeScript(&out.writer, &two, 0, o));
     }
+}
+
+// `list` runs at compile time, where a mutant (or a defect of the build) does not show: at run time too.
+test "files: the same directives and digits read at run time" {
+    const p = struct {
+        fn p(file: []const u8, sql: []const u8) !Migration {
+            return Migration.parse(.{ .file = file, .sql = sql });
+        }
+    }.p;
+    const m = try p("0002_index.sql", "-- an index\n\n-- pgmigrate: no-transaction\r\n--pgmigrate:compatible \nCREATE INDEX CONCURRENTLY IF NOT EXISTS i ON a (id); -- pgmigrate: none\n");
+    try testing.expect(!m.transaction and m.compatible); // after a blank line, both of them
+    // the byte order mark is no part of the first line
+    const bom = try p("1_a.sql", "\xEF\xBB\xBF-- pgmigrate: no-transaction\nSELECT 1");
+    try testing.expect(!bom.transaction and !bom.compatible);
+    try testing.expectError(error.UnknownDirective, p("1_a.sql", "\xEF\xBB\xBF-- pgmigrate: nonsense\nSELECT 1"));
+    // every digit is a digit
+    try testing.expectEqual(9, (try p("9_a.sql", "")).version);
+    try testing.expectEqual(90, (try p("90_a.sql", "")).version);
+    try testing.expectEqual(123456789, (try p("0123456789_a.sql", "")).version);
+    try testing.expectError(error.BadFileName, p("1:_a.sql", ""));
+    try testing.expectError(error.BadFileName, p("/_a.sql", ""));
+}
+
+/// A connection that is never touched: every call below has to refuse before the server is asked
+/// (a call that does not refuse dereferences it and dies).
+fn nowhere() *pg.conn.Conn {
+    return @ptrFromInt(@alignOf(pg.conn.Conn));
+}
+
+test "refusals come before the server is asked" {
+    const c = nowhere();
+    const bad = two[1..]; // starts at version 2
+    try testing.expectError(error.NotConsecutive, pgmigrate.inspect(c, bad, .{}));
+    try testing.expectError(error.BadOption, pgmigrate.inspect(c, &two, .{ .table = "" }));
+    try testing.expectError(error.NotConsecutive, pgmigrate.apply(c, bad, .{}, null));
+    try testing.expectError(error.BadOption, pgmigrate.apply(c, &two, .{ .component = "" }, null));
+    try testing.expectError(error.NotConsecutive, pgmigrate.baseline(c, bad, 1, .{}));
+    try testing.expectError(error.BadOption, pgmigrate.baseline(c, &two, 1, .{ .table = "" }));
+    try testing.expectError(error.NotConsecutive, pgmigrate.baseline(c, &two, 0, .{}));
+    try testing.expectError(error.NotConsecutive, pgmigrate.baseline(c, &two, 3, .{}));
+}
+
+test "the script: a bad list is refused, the whole list is the end, every file has its heading" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.NotConsecutive, pgmigrate.writeScript(&out.writer, two[1..], 0, .{}));
+    // everything applied: no file, and still no error
+    try pgmigrate.writeScript(&out.writer, &two, 2, .{});
+    try testing.expect(std.mem.find(u8, out.written(), "-- 000") == null);
+    out.clearRetainingCapacity();
+    try pgmigrate.writeScript(&out.writer, &two, 0, .{});
+    try testing.expect(std.mem.find(u8, out.written(), "\n-- 0001_init\nBEGIN;\n") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "\n-- 0002_index\nDO ") != null);
+    // a name of 63 bytes is a name
+    out.clearRetainingCapacity();
+    const long: [63]u8 = @splat('t');
+    try pgmigrate.writeScript(&out.writer, &two, 2, .{ .table = &long, .component = &long });
 }

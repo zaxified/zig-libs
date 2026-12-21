@@ -72,6 +72,19 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
+## Verification
+
+- **Mutation 2026-12-21 (whole module, 205 mutants, schemata build, baseline first):** the unit tests killed 70 (one by a
+  hang); the 135 survivors were run again under `tools/interop.zig` (the switch set from the environment by the interop
+  program), which killed 92 more. Of the 43 left, new tests killed 38: the same directives read at run time (`list()` is
+  comptime, where every mutant is off), every refusal of `inspect`, `apply` and `baseline` before the server is asked,
+  the script's heading lines, `cut` and `lineAt` on multi-byte text, a name of 63 bytes; and interop steps for the
+  observer's events, nothing to apply, a history of version 0, a file that leaves a transaction open, lock retries and
+  their pauses, a deadlock, and `baseline` under the lock. Result: 200 killed, 5 equivalent, none open. Equivalent: the
+  reset in `Fault.set` (always called on a fresh value), the null branch of `yes()` (its columns are NOT NULL), `>=`
+  against `>` on elapsed nanoseconds, the server-error guard around the fault (`run` sets it only for `ServerError`),
+  and the ROLLBACK on a failed `once` (`Session.end` rolls back a transaction that is not idle).
+
 ## Backlog / deferred
 
 - A fuzz harness of `Migration.parse` (names, directives).

@@ -65,6 +65,56 @@ fn four(sql: []const u8) [4]Migration {
     return files ++ [_]Migration{Migration.parse(.{ .file = "0004_more.sql", .sql = sql }) catch unreachable};
 }
 
+/// An observer that writes the events down: `a1` applying version 1, `d1` applied, `r1` retrying,
+/// `w` waiting. It says no after the `applied` of `stop_after` (0: never).
+const Tape = struct {
+    n: usize = 0,
+    kind: [32]u8 = undefined,
+    version: [32]u32 = undefined,
+    retries: u32 = 0,
+    waits: u32 = 0,
+    stop_after: u32 = 0,
+
+    fn see(p: ?*anyopaque, e: pgmigrate.Event) bool {
+        const t: *Tape = @ptrCast(@alignCast(p.?));
+        var kind: u8 = 'w';
+        var v: u32 = 0;
+        switch (e) {
+            .waiting => t.waits += 1,
+            .applying => |m| {
+                kind = 'a';
+                v = m.version;
+            },
+            .applied => |a| {
+                kind = 'd';
+                v = a.migration.version;
+            },
+            .retrying => |m| {
+                kind = 'r';
+                v = m.version;
+                t.retries += 1;
+            },
+        }
+        if (kind != 'w' and t.n < t.kind.len) {
+            t.kind[t.n] = kind;
+            t.version[t.n] = v;
+            t.n += 1;
+        }
+        return !(kind == 'd' and v == t.stop_after);
+    }
+
+    fn observer(t: *Tape) pgmigrate.Options.Observer {
+        return .{ .ctx = t, .func = see };
+    }
+
+    /// The events but `waiting` as text: `a1d1a2d2`.
+    fn story(t: *const Tape, buf: []u8) []const u8 {
+        var w: std.Io.Writer = .fixed(buf);
+        for (t.kind[0..t.n], t.version[0..t.n]) |k, v| w.print("{c}{d}", .{ k, v }) catch break;
+        return w.buffered();
+    }
+};
+
 const Runner = struct {
     port: u16,
     gpa: std.mem.Allocator,
@@ -75,6 +125,7 @@ const Runner = struct {
     /// When set: connected, the runner waits until this many are, then applies.
     barrier: ?*std.atomic.Value(u32) = null,
     together: u32 = 0,
+    observer: ?pgmigrate.Options.Observer = null,
     applied: u32 = 0,
     err: ?anyerror = null,
     fault: pgmigrate.Fault = .{},
@@ -89,7 +140,7 @@ const Runner = struct {
             _ = b.fetchAdd(1, .acq_rel);
             while (b.load(.acquire) < r.together) std.atomic.spinLoopHint();
         }
-        var o: pgmigrate.Options = .{};
+        var o: pgmigrate.Options = .{ .observer = r.observer };
         if (r.component) |name| o.component = name;
         r.applied = pgmigrate.apply(c, r.migrations, o, &r.fault) catch |e| {
             r.err = e;
@@ -180,8 +231,24 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         const bad = four("CREATE TABLE half (id int);\n\nINSERT INTO half VALUES (1);\nINSERT INTO half (nic) VALUES (1);");
         expectErr(error.ServerError, pgmigrate.apply(c, &bad, .{}, &fault), "a wrong file");
         check(fault.version == 4 and std.mem.eql(u8, &fault.sqlstate, "42703") and fault.line == 4, "fault: {d} {s} line {d} {s}", .{ fault.version, fault.sqlstate, fault.line, fault.message() });
+        check(std.mem.find(u8, fault.message(), "\"nic\"") != null, "fault message: {s}", .{fault.message()});
         check(try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'half'") == 0, "half of a file stayed", .{});
         check((try pgmigrate.inspect(c, &bad, .{})).state.pending == 1, "the failed one still waits", .{});
+        {
+            // a wrong file is not a table in use: no second try
+            var tape: Tape = .{};
+            expectErr(error.ServerError, pgmigrate.apply(c, &bad, .{ .observer = tape.observer() }, &fault), "a wrong file, observed");
+            check(tape.retries == 0 and std.mem.eql(u8, &fault.sqlstate, "42703"), "a wrong file was tried {d} more times", .{tape.retries});
+            // the message keeps whole characters: 801 bytes of the server's, 512 fit, a character of two
+            // bytes straddles the end
+            const wide = four("DO $$ BEGIN RAISE EXCEPTION '%', 'a' || repeat('\u{e9}', 400); END $$");
+            expectErr(error.ServerError, pgmigrate.apply(c, &wide, .{}, &fault), "a long message");
+            check(fault.message().len == 511 and fault.message()[0] == 'a' and std.unicode.utf8ValidateSlice(fault.message()) and fault.line == 0, "a long message: {d} bytes, line {d}", .{ fault.message().len, fault.line });
+            // exactly the buffer
+            const exact = four("DO $$ BEGIN RAISE EXCEPTION '%', repeat('b', 512); END $$");
+            expectErr(error.ServerError, pgmigrate.apply(c, &exact, .{}, &fault), "a message of 512 bytes");
+            check(fault.message().len == 512 and fault.version == 4, "a message of 512 bytes: {d}", .{fault.message().len});
+        }
         const good = four("CREATE TABLE half (id int); SELECT pg_catalog.set_config('search_path', '', false); SET statement_timeout = 1");
         check(try pgmigrate.apply(c, &good, .{}, &fault) == 1, "the mended one", .{});
         check(try count(c, "SELECT count(*) FROM half") == 0, "search_path did not come back", .{});
@@ -411,6 +478,163 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
             check(false, "the script ran twice", .{});
         } else |_| {}
         check(try count(c, "SELECT count(*) FROM schema_history") == 4, "a second run of the script wrote", .{});
+    }
+
+    step("observer");
+    {
+        // the order of the events, and `false` after a file is applied: stopped before the next, but
+        // not after the last
+        const c = try x.fresh("obs");
+        defer c.close();
+        var buf: [64]u8 = undefined;
+        var tape: Tape = .{};
+        check(try pgmigrate.apply(c, &files, .{ .observer = tape.observer() }, &fault) == 3, "observed run", .{});
+        check(std.mem.eql(u8, tape.story(&buf), "a1d1a2d2a3d3"), "events: {s}", .{tape.story(&buf)});
+
+        const c2 = try x.fresh("obs2");
+        defer c2.close();
+        tape = .{ .stop_after = 2 };
+        expectErr(error.Stopped, pgmigrate.apply(c2, &files, .{ .observer = tape.observer() }, &fault), "stopped after 2");
+        check(std.mem.eql(u8, tape.story(&buf), "a1d1a2d2"), "events: {s}", .{tape.story(&buf)});
+        check(try count(c2, "SELECT count(*) FROM schema_history") == 2, "stopped: the applied ones stay", .{});
+
+        const c3 = try x.fresh("obs3");
+        defer c3.close();
+        tape = .{ .stop_after = 3 };
+        check(try pgmigrate.apply(c3, &files, .{ .observer = tape.observer() }, &fault) == 3, "no after the last one is no stop", .{});
+        check(try count(c3, "SELECT count(*) FROM schema_history") == 3, "the last one is there", .{});
+    }
+
+    step("nothing to apply");
+    {
+        // no versions at all: nothing is made, not even the history
+        const c = try x.fresh("nothing");
+        defer c.close();
+        check(try pgmigrate.apply(c, &[_]Migration{}, .{}, &fault) == 0, "no migrations", .{});
+        check(try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'schema_history'") == 0, "a history for nothing", .{});
+    }
+
+    step("history of version 0");
+    {
+        const c = try x.fresh("zero");
+        defer c.close();
+        _ = try pgmigrate.apply(c, files[0..1], .{}, &fault);
+        try exec(c, "ALTER TABLE schema_history DROP CONSTRAINT schema_history_version_check");
+        try exec(c, "INSERT INTO schema_history (component, version, name, checksum) VALUES ('main', 0, 'x', 'y')");
+        expectErr(error.BadHistory, pgmigrate.inspect(c, &files, .{}), "a version 0 in the history");
+    }
+
+    step("a long setting");
+    {
+        // the caller's search_path of exactly 256 bytes (what the module keeps) is kept and comes back
+        const c = try x.fresh("longset");
+        defer c.close();
+        try exec(c, "SELECT set_config('search_path', 'public' || repeat(' ', 250), false)");
+        check(try count(c, "SELECT length(current_setting('search_path'))") == 256, "the setting is not 256 bytes", .{});
+        check(try pgmigrate.apply(c, files[0..1], .{}, &fault) == 1, "a setting of 256 bytes", .{});
+        check(try count(c, "SELECT length(current_setting('search_path'))") == 256, "the setting did not come back", .{});
+    }
+
+    step("a file that opens a transaction");
+    {
+        // outside a transaction, a file whose one statement is BEGIN leaves the connection in one:
+        // it is rolled back at the end, the caller's connection is idle
+        const c = try x.fresh("opentx");
+        defer c.close();
+        try exec(c, "SET lock_timeout = 77");
+        const open = [_]Migration{try Migration.parse(.{ .file = "0001_open.sql", .sql = "-- pgmigrate: no-transaction\nBEGIN" })};
+        _ = pgmigrate.apply(c, &open, .{}, &fault) catch {};
+        check(c.transactionStatus() == .idle, "the connection was left in a transaction: {t}", .{c.transactionStatus()});
+        check(try count(c, "SELECT count(*) WHERE current_setting('lock_timeout') = '77ms'") == 1, "the caller's lock_timeout did not come back", .{});
+        check(try count(c, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'") == 0, "the lock stayed", .{});
+    }
+
+    step("retries");
+    {
+        const c = try x.fresh("retries");
+        defer c.close();
+        _ = try pgmigrate.apply(c, &files, .{}, &fault);
+        const d = try connect(gpa, io, server.port, "retries", "postgres");
+        defer d.close();
+        const slow = four("SELECT pg_sleep(0.1); ALTER TABLE a ADD COLUMN z int");
+        try exec(d, "BEGIN");
+        try exec(d, "LOCK TABLE a IN ACCESS SHARE MODE");
+        var tape: Tape = .{};
+        const t0 = std.Io.Clock.awake.now(io);
+        expectErr(error.ServerError, pgmigrate.apply(c, &slow, .{ .lock_timeout_ms = 100, .lock_tries = 3, .observer = tape.observer() }, &fault), "three tries");
+        const took = t0.durationTo(std.Io.Clock.awake.now(io)).toMilliseconds();
+        check(tape.retries == 2 and std.mem.eql(u8, &fault.sqlstate, "55P03") and fault.version == 4, "three tries: {d} retries, {s}", .{ tape.retries, fault.sqlstate });
+        // three files of 0.2 s and a pause before each new try
+        check(took >= 1400, "three tries took {d} ms: no pause between them", .{took});
+        // 0 tries is one
+        tape = .{};
+        expectErr(error.ServerError, pgmigrate.apply(c, &slow, .{ .lock_timeout_ms = 100, .lock_tries = 0, .observer = tape.observer() }, &fault), "no tries");
+        check(tape.retries == 0, "no tries, {d} retries", .{tape.retries});
+        try exec(d, "ROLLBACK");
+        check(try pgmigrate.apply(c, &slow, .{ .lock_tries = 0 }, &fault) == 1, "a file is tried once at least", .{});
+    }
+
+    step("deadlock");
+    {
+        // the file locks a, then waits for b, which the other connection holds, and the other asks for
+        // a: the server breaks it by ending the one that has waited longer, the file; it is tried again
+        const c = try x.fresh("deadlock");
+        defer c.close();
+        _ = try pgmigrate.apply(c, &files, .{}, &fault);
+        const d = try connect(gpa, io, server.port, "deadlock", "postgres");
+        defer d.close();
+        const cross = four("LOCK TABLE a IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(0.3); LOCK TABLE b IN ACCESS EXCLUSIVE MODE");
+        try exec(d, "BEGIN");
+        try exec(d, "LOCK TABLE b IN ACCESS EXCLUSIVE MODE");
+        var tape: Tape = .{};
+        var r: Runner = .{ .port = server.port, .gpa = gpa, .io = io, .db = "deadlock", .migrations = &cross, .observer = tape.observer() };
+        const t = try std.Thread.spawn(.{}, Runner.run, .{&r});
+        for (0..200) |_| {
+            if (try count(c, "SELECT count(*) FROM pg_locks WHERE NOT granted AND relation = 'b'::regclass") == 1) break;
+            try io.sleep(.fromMilliseconds(50), .awake);
+        } else check(false, "the file did not wait for b", .{});
+        try exec(d, "LOCK TABLE a IN ACCESS EXCLUSIVE MODE");
+        try exec(d, "ROLLBACK");
+        t.join();
+        check(r.err == null and r.applied == 1, "after a deadlock: {any} {d}", .{ r.err, r.applied });
+        check(tape.retries == 1 and std.mem.eql(u8, &r.fault.sqlstate, "40P01"), "after a deadlock: {d} retries, {s}", .{ tape.retries, r.fault.sqlstate });
+    }
+
+    step("baseline: lock, whole list, one transaction");
+    {
+        // the lock of the component: another session holds it, the baseline waits and gives up
+        const c = try x.fresh("blocked");
+        defer c.close();
+        const d = try connect(gpa, io, server.port, "blocked", "postgres");
+        defer d.close();
+        var kb: [24]u8 = undefined;
+        var sql: [64]u8 = undefined;
+        const key = try std.mem.print(&kb, "{d}", .{pgmigrate.lockKey(.{})});
+        try exec(d, try std.mem.print(&sql, "SELECT pg_advisory_lock({s})", .{key}));
+        var tape: Tape = .{};
+        expectErr(error.Busy, pgmigrate.baseline(c, &files, 1, .{ .wait = .fromMilliseconds(1000), .observer = tape.observer() }), "a baseline under a held lock");
+        // told with every try, a try every 200 ms: a handful, not a loop without a pause
+        check(tape.waits >= 2 and tape.waits <= 10, "waiting told {d} times in a second", .{tape.waits});
+        check(try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'schema_history'") == 0, "a refused baseline wrote", .{});
+        try exec(d, "SELECT pg_advisory_unlock_all()");
+        try pgmigrate.baseline(c, &files, 1, .{});
+        check(try count(c, "SELECT count(*) FROM schema_history") == 1, "the baseline after the lock was freed", .{});
+
+        // the last version is a version
+        const c2 = try x.fresh("whole");
+        defer c2.close();
+        try exec(c2, "CREATE TABLE a (id int PRIMARY KEY, t text)");
+        try pgmigrate.baseline(c2, &files, 3, .{});
+        check((try pgmigrate.inspect(c2, &files, .{})).state == .current, "a baseline of every version", .{});
+        check(try count(c2, "SELECT count(*) FROM schema_history WHERE millis IS NULL") == 3, "baseline rows", .{});
+
+        // one transaction: a version that cannot be written takes the ones before it back
+        const c3 = try x.fresh("atomic");
+        defer c3.close();
+        try exec(c3, "CREATE TABLE schema_history (component text NOT NULL, version integer NOT NULL, name text NOT NULL, checksum text NOT NULL, compatible boolean NOT NULL DEFAULT false, applied_at timestamptz NOT NULL DEFAULT now(), applied_by text NOT NULL DEFAULT current_user, app_version text, millis integer, PRIMARY KEY (component, version), CHECK (version < 2))");
+        expectErr(error.ServerError, pgmigrate.baseline(c3, &files, 2, .{}), "a baseline that fails in the second row");
+        check(try count(c3, "SELECT count(*) FROM schema_history") == 0, "a baseline that failed left a row", .{});
+        check(c3.transactionStatus() == .idle, "a baseline that failed left a transaction", .{});
     }
 
     if (failures.load(.monotonic) != 0) {

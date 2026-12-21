@@ -756,3 +756,39 @@ fn writeLiteral(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
 test {
     _ = @import("tests.zig");
 }
+
+test "cut: whole characters only, the whole text when it fits" {
+    const t = std.testing;
+    try t.expectEqual(3, cut("abc", 3)); // as long as the buffer
+    try t.expectEqual(3, cut("abc", 5));
+    try t.expectEqual(3, cut("abcdef", 3)); // a boundary of characters: nothing to give back
+    try t.expectEqual(1, cut("a\xC3\xA9", 2)); // the second byte of a character is not let in alone
+    try t.expectEqual(3, cut("a\xC3\xA9", 3));
+    try t.expectEqual(1, cut("a\xE2\x82\xAC", 3)); // 3 bytes, cut after the second
+    try t.expectEqual(0, cut("\xE2\x82\xAC", 2));
+    try t.expectEqual(0, cut("\xA9\xA9\xA9\xA9", 2)); // nothing but continuation bytes: nothing fits
+    try t.expectEqual(0, cut("abc", 0));
+}
+
+test "lineAt: the position counts characters from 1, the line from 1" {
+    const t = std.testing;
+    try t.expectEqual(0, lineAt("a\nb", 0)); // the server said nothing
+    try t.expectEqual(1, lineAt("a\nb", 1));
+    try t.expectEqual(1, lineAt("a\nb", 2)); // the line feed ends its own line
+    try t.expectEqual(2, lineAt("a\nb", 3));
+    try t.expectEqual(1, lineAt("a\nb\nc", 1));
+    try t.expectEqual(3, lineAt("a\nb\nc", 5));
+    // a character of two bytes is one position
+    try t.expectEqual(1, lineAt("\xC3\xA9\nx", 2));
+    try t.expectEqual(2, lineAt("\xC3\xA9\nx", 3));
+}
+
+test "checkOptions: 63 bytes of a name fit, 64 do not" {
+    const t = std.testing;
+    const a63: [63]u8 = @splat('t');
+    const a64: [64]u8 = @splat('t');
+    try checkOptions(&.{ .table = &a63, .component = &a63 });
+    try t.expectError(error.BadOption, checkOptions(&.{ .table = &a64 }));
+    try t.expectError(error.BadOption, checkOptions(&.{ .component = &a64 }));
+    try t.expectError(error.BadOption, checkOptions(&.{ .table = "" }));
+}
