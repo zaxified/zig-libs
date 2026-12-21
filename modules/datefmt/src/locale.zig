@@ -17,6 +17,7 @@
 const std = @import("std");
 const root = @import("root.zig");
 const cldr = @import("cldr_dates.zig");
+const unitext = @import("unitext");
 
 const DateParts = root.DateParts;
 const ParseError = root.ParseError;
@@ -1260,16 +1261,9 @@ fn inLiterals(cp: u21, loc: LocaleDates) bool {
     return false;
 }
 
+/// Simple case folding (`unitext.foldCp`, CaseFolding.txt C+S).
 fn fold(cp: u21) u21 {
-    var lo: usize = 0;
-    var hi: usize = cldr.folds.len;
-    while (lo < hi) {
-        const mid = lo + (hi - lo) / 2;
-        const k = cldr.folds[mid][0];
-        if (k == cp) return cldr.folds[mid][1];
-        if (k < cp) lo = mid + 1 else hi = mid;
-    }
-    return cp;
+    return unitext.foldCp(cp);
 }
 
 /// Bytes of `text` that `name` matches from the start, case-folded, or null.

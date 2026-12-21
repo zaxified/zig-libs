@@ -351,7 +351,7 @@ pub const module_list = [_]Module{
     .{ .name = "jsontext", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "unitext", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "framing", .libs = &.{ "format", "os" }, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
-    .{ .name = "datefmt", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
+    .{ .name = "datefmt", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} },
     .{ .name = "diagnostics", .libs = &.{"os"} },
     .{ .name = "json5", .libs = &.{"format"}, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
     .{ .name = "ini", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
