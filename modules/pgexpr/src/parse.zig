@@ -747,12 +747,27 @@ pub const Parser = struct {
 
     fn between(p: *Parser, operand: *const Node, negate: bool) Error!*const Node {
         const x = try p.shared(operand);
-        if (p.word("symmetric")) return p.fail(error.Unsupported, "BETWEEN SYMMETRIC");
-        _ = try p.takeWord("asymmetric");
+        const symmetric = try p.takeWord("symmetric");
+        if (!symmetric) _ = try p.takeWord("asymmetric");
         // the bounds are above the comparisons, so AND is BETWEEN's own
-        const lo = try p.expr(Prec.range);
+        const first = try p.expr(Prec.range);
         try p.needWord("and");
-        const hi = try p.expr(Prec.range);
+        const second = try p.expr(Prec.range);
+        if (symmetric) {
+            // As PostgreSQL expands it (`transformAExprBetween`): each bound is read twice
+            const lo = try p.shared(first);
+            const hi = try p.shared(second);
+            if (negate) {
+                const below = try p.node(.bool, .{ .@"or" = .{ try p.compare(.lt, x, lo), try p.compare(.gt, x, hi) } });
+                const above = try p.node(.bool, .{ .@"or" = .{ try p.compare(.lt, x, hi), try p.compare(.gt, x, lo) } });
+                return p.node(.bool, .{ .@"and" = .{ below, above } });
+            }
+            const up = try p.node(.bool, .{ .@"and" = .{ try p.compare(.ge, x, lo), try p.compare(.le, x, hi) } });
+            const down = try p.node(.bool, .{ .@"and" = .{ try p.compare(.ge, x, hi), try p.compare(.le, x, lo) } });
+            return p.node(.bool, .{ .@"or" = .{ up, down } });
+        }
+        const lo = first;
+        const hi = second;
         if (negate) return p.node(.bool, .{ .@"or" = .{ try p.compare(.lt, x, lo), try p.compare(.gt, x, hi) } });
         return p.node(.bool, .{ .@"and" = .{ try p.compare(.ge, x, lo), try p.compare(.le, x, hi) } });
     }

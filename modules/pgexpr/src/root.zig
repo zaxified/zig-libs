@@ -525,6 +525,43 @@ test "quarters, trimming characters of several bytes, no integer minus a date" {
         try testing.expectError(error.Unsupported, compile(testing.allocator, src, &.{}, null));
 }
 
+test "BETWEEN SYMMETRIC: the bounds in either order, as the server expands it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // PostgreSQL: `a BETWEEN SYMMETRIC x AND y` is `(a >= x AND a <= y) OR (a >= y AND a <= x)`, and
+    // `a NOT BETWEEN SYMMETRIC x AND y` is `(a < x OR a > y) AND (a < y OR a > x)`
+    for ([_][2][]const u8{
+        .{ "5 BETWEEN SYMMETRIC 10 AND 1", "t" },
+        .{ "5 BETWEEN SYMMETRIC 1 AND 10", "t" },
+        .{ "11 BETWEEN SYMMETRIC 10 AND 1", "f" },
+        .{ "0 BETWEEN SYMMETRIC 1 AND 10", "f" },
+        .{ "10 BETWEEN SYMMETRIC 10 AND 1", "t" },
+        .{ "1 BETWEEN SYMMETRIC 10 AND 1", "t" },
+        .{ "5 BETWEEN ASYMMETRIC 10 AND 1", "f" },
+        .{ "5 NOT BETWEEN SYMMETRIC 10 AND 1", "f" },
+        .{ "11 NOT BETWEEN SYMMETRIC 10 AND 1", "t" },
+        .{ "0 NOT BETWEEN SYMMETRIC 1 AND 10", "t" },
+        .{ "5 BETWEEN SYMMETRIC 5 AND 5", "t" },
+        .{ "4.5 BETWEEN SYMMETRIC 10 AND 1.5", "t" },
+        // a NULL anywhere: the three-valued logic of the expansion
+        .{ "7 BETWEEN SYMMETRIC NULL AND 5", "null" },
+        .{ "7 NOT BETWEEN SYMMETRIC 5 AND NULL", "null" },
+        .{ "NULL::int BETWEEN SYMMETRIC 1 AND 2", "null" },
+        .{ "NULL::int NOT BETWEEN SYMMETRIC 2 AND 1", "null" },
+        // a bound read twice is computed once and decides the same way both times
+        .{ "5 BETWEEN SYMMETRIC (2 * 5) AND (1 + 0)", "t" },
+    }) |c| {
+        var e = try compile(testing.allocator, c[0], &.{}, null);
+        defer e.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const got = try e.text(arena.allocator(), .{ .values = &.{} });
+        try testing.expectEqualStrings(c[1], got orelse "null");
+    }
+    // 42601 on the server: one keyword, both bounds
+    for ([_][]const u8{ "1 BETWEEN SYMMETRIC 1", "1 BETWEEN SYMMETRIC ASYMMETRIC 1 AND 2", "1 BETWEEN SYMMETRIC 1 AND 2 LIKE 'a'" }) |src|
+        try testing.expectError(error.Syntax, compile(testing.allocator, src, &.{}, null));
+}
+
 test "the constraint definitions of other kinds have no condition" {
     try testing.expectEqual(@as(?[]const u8, null), checkCondition("PRIMARY KEY (id)"));
     try testing.expectEqual(@as(?[]const u8, null), checkCondition("CHECK ("));

@@ -184,4 +184,4 @@ None.
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
 - Regular expressions (`~`, `SUBSTRING` with a pattern or `SIMILAR`).
-- `BETWEEN SYMMETRIC`, `numeric` scale above its precision or negative.
+- `numeric` scale above its precision or negative.
