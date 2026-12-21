@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-21 (1400/1468, 68 eq) · src fca47a904de67337
+**Audit:** review 2026-12-19 · mutation 2026-12-21 (1463/1535, 72 eq) · src f7daeb9d56ee18cb
 
 **Hardening:** fuzz 2026-12-19 (800,000-run driver verdict clean, PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -154,6 +154,17 @@ an equal pair never reaches the guard; a remainder taken before a checked sum; c
 Unobservable: an allocation failure inside `columnBounds`'s scratch arena (its first chunk covers a bound), error
 mappings for errors the temporal arithmetic never returns, an unreachable arm of the temporal operators, undefined
 memory of a safe build read as null.
+
+**Delta mutation 2026-12-21 (the day's additions: text functions, `extract` and `date_trunc` of the temporal types,
+an interval times a number, `age`, `justify_*`, the `double precision` factor; 71 mutants).** First pass 59 killed,
+12 survivors. Four were code with no effect, removed with their mutants: the empty-range guard of `substr` (the
+end is never before the start, a count is not negative), the type check of `textArgs` (`coerce` refuses the same),
+the day test of `date_trunc` (from a day up the rest of the day is 0) and a copy of the microseconds in `justify`.
+New tests in `datetime_kill_test.zig` (answers of PostgreSQL 17.12): `age` borrowing seconds, minutes and a fraction
+of a second all the way to the day, the ISO year and week before the era. Equivalent: the upper bound of `substr`'s
+start (the end is at most the length either way), the borrow of a month from the year in `age` (the result counts
+`year * 12 + months`), floor for truncation in `justify_days`/`justify_hours` (the sign fix-up after it gives back
+the same fields). On the final code 67 mutants, 63 killed, 4 equivalent, 0 open.
 
 ## What is deliberately not done
 

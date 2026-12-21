@@ -151,3 +151,26 @@ test "where the server's own answer is broken at the edge of 64 bits, the module
         .{ "'294276-12-31 23:59:59.4'::timestamp(0)", "294276-12-31 23:59:59" },
     }, row);
 }
+
+test "age borrows each field from the next; the ISO year before the era (mutation 2026-12-21, PostgreSQL 17.12)" {
+    const cols = [_]pgexpr.Column{};
+    const cases = [_][2][]const u8{
+        .{ "00:00:00.5", "age('2026-01-01 10:00:00'::timestamp, '2026-01-01 09:59:59.5'::timestamp)" },
+        .{ "23:59:30", "age('2026-01-01 10:00:00'::timestamp, '2025-12-31 10:00:30'::timestamp)" },
+        .{ "23:30:00", "age('2026-01-01 10:00:00'::timestamp, '2025-12-31 10:30:00'::timestamp)" },
+        .{ "9 mons 26 days", "age('2026-01-15'::timestamp, '2025-03-20'::timestamp)" },
+        // a fraction borrowed all the way to the day
+        .{ "23:59:59.5", "age('2026-01-02 10:00:00'::timestamp, '2026-01-01 10:00:00.5'::timestamp)" },
+        .{ "-9 mons -26 days -00:00:00.25", "age('2025-03-20'::timestamp, '2026-01-15 00:00:00.25'::timestamp)" },
+        .{ "-2", "extract(isoyear from '0001-01-01 BC'::date)" },
+        .{ "-3", "extract(isoyear from '0002-01-01 BC'::date)" },
+        .{ "53", "extract(week from '0002-01-01 BC'::date)" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (cases) |c| {
+        var e = try pgexpr.compile(testing.allocator, c[1], &cols, null);
+        defer e.deinit(testing.allocator);
+        try testing.expectEqualStrings(c[0], (try e.text(arena.allocator(), .{ .values = &.{} })).?);
+    }
+}

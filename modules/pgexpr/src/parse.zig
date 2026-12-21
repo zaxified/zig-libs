@@ -1330,10 +1330,7 @@ pub const Parser = struct {
 
     /// Text arguments: an undecided literal becomes text, another type is no match.
     fn textArgs(p: *Parser, args: []*const Node) Error!void {
-        for (args) |*a| {
-            if (!a.*.unknown) try p.texts(&.{a.*}, "a text is expected");
-            a.* = try p.coerce(a.*, .text);
-        }
+        for (args) |*a| a.* = try p.coerce(a.*, .text);
     }
 
     /// `POSITION(sub IN text)`: the operands are `b_expr`, which has no `IN`.

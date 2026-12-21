@@ -482,11 +482,10 @@ pub fn justify(i: Interval, days: bool, hours: bool) Error!Interval {
         const whole = @divTrunc(r.days, 30);
         r.days -= whole * 30;
         r.months = std.math.add(i32, r.months, whole) catch return error.OutOfRange;
-        const t: i64 = if (hours) r.micros else 0;
-        if (r.months > 0 and (r.days < 0 or (hours and r.days == 0 and t < 0))) {
+        if (r.months > 0 and (r.days < 0 or (hours and r.days == 0 and r.micros < 0))) {
             r.days += 30;
             r.months -= 1;
-        } else if (r.months < 0 and (r.days > 0 or (hours and r.days == 0 and t > 0))) {
+        } else if (r.months < 0 and (r.days > 0 or (hours and r.days == 0 and r.micros > 0))) {
             r.days -= 30;
             r.months += 1;
         }

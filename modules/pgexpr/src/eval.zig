@@ -627,7 +627,8 @@ const Ctx = struct {
                 return .{ .int = @intCast(characters(a.text[0..at]) + 1) };
             },
             .substr => {
-                // characters start .. start + count - 1, counted from 1; before the first is nothing
+                // characters start .. start + count - 1, counted from 1; before the first is nothing;
+                // `to` is never below `from`: a count is not negative
                 const start: i64 = b.int;
                 const len: i64 = @intCast(characters(a.text));
                 const end: i64 = if (args.len > 2) blk: {
@@ -636,7 +637,6 @@ const Ctx = struct {
                 } else len + 1;
                 const from: u64 = @intCast(std.math.clamp(start, 1, len + 1) - 1);
                 const to: u64 = @intCast(std.math.clamp(end, 1, len + 1) - 1);
-                if (to <= from) return .{ .text = "" };
                 const head = prefix(a.text, from).len;
                 return .{ .text = a.text[head..][0..prefix(a.text[head..], to - from).len] };
             },
@@ -809,7 +809,8 @@ const Ctx = struct {
             .hour => 3_600 * datetime.usecs_per_sec,
             else => datetime.usecs_per_day,
         };
-        const local = (start_day - datetime.epoch_day) * datetime.usecs_per_day + (if (step < datetime.usecs_per_day) tod - @mod(tod, step) else 0);
+        // from a day up `step` is a day, which leaves no rest of `tod`
+        const local = (start_day - datetime.epoch_day) * datetime.usecs_per_day + tod - @mod(tod, step);
         const r = switch (v) {
             .timestamp => local,
             else => if (step < datetime.usecs_per_day)
