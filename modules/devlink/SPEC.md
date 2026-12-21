@@ -6,7 +6,7 @@
 
 **Scope:** mvp — iproute2 `devlink` 7.2.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-11-28 (149/155, 4 eq) · src 9991b8d865b8adab
+**Audit:** review 2026-09-02 · mutation 2026-12-21 (151/155, 4 eq) · src 9991b8d865b8adab
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, DEVLINK_FUZZ) · ct n/a — netlink device info (keyword review, 2026-10-07)
 
@@ -253,6 +253,11 @@ trip.
   `client.zig` (the `newPort` and `portParam` echoes, the `portParams` skips and filter, the `FMSG` validation) were
   unobservable until the same day's transport seam: `Devlink` is `Client(genl.Socket)`, and the tests run the whole
   client over a socket that replays scripted reply datagrams (`ScriptSock` in `client.zig`), which killed all 7.
+- **Survivor re-run 2026-12-21:** the two survivors of the 2026-10-05 run (`param`'s name-echo compare and `collect` keeping the
+  first family message), whose test the seam made possible but which nobody re-ran, are killed: dropping the compare
+  (`TestExpectedError`) and keeping the last message instead of the first (`UnexpectedHandle`) both fail `scripted client: param
+  binds the reply to the name, and collect keeps the first reply`. 2 mutants, 2 killed, 0 open; the card carries no unexplained
+  mutant. No source change.
 - **UAPI constants:** `scripts/checks/check-uapi-consts.py` checks the module's kernel-ABI enum values against the
   kernel header.
 - **Bounds pinned by tests:** `value_max` (128) at `value_max` and `value_max + 1` on both the `.binary` and the unknown
