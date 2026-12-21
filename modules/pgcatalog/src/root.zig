@@ -4,9 +4,11 @@
 //! from the system catalog over `pg`: the tables and views a role can see,
 //! a table's columns (type with its modifiers, nullability, default,
 //! identity / serial / generated, comment, collation, enum labels, domain
-//! base), its primary key, unique, foreign-key and check constraints (multi-
-//! column, with the referential actions), the table comment, the database's
-//! encoding and text rules, and the server's collation for a locale.
+//! base, an array's element type), its primary key, unique, foreign-key,
+//! check and exclusion constraints (multi-column, with the referential
+//! actions), the foreign keys of other tables that point to it, the table
+//! comment, the database's encoding and text rules, and the server's
+//! collation for a locale.
 //!
 //!     const t = try pgcatalog.describe(conn, arena, .parse("customer"));
 //!     for (t.columns) |c| std.debug.print("{s} {s}{s}\n", .{ c.name, c.type_text, if (c.not_null) " NOT NULL" else "" });
@@ -27,7 +29,7 @@ const Allocator = std.mem.Allocator;
 const Conn = pg.conn.Conn;
 
 pub const meta = .{
-    .doc = "PostgreSQL catalog introspection over pg: tables and views, columns with type modifiers, defaults, identity/serial/generated, comments, collations, enum labels; primary key, unique, foreign-key (multi-column, actions) and check constraints; database encoding and text rules, the collation for a locale; SQLAlchemy Inspector as the model",
+    .doc = "PostgreSQL catalog introspection over pg: tables and views, columns with type modifiers, defaults, identity/serial/generated, comments, collations, enum labels (of arrays' elements too); primary key, unique, foreign-key (multi-column, actions), check and exclusion constraints, the foreign keys that reference a table; database encoding and text rules, the collation for a locale; SQLAlchemy Inspector as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -147,8 +149,14 @@ pub const Column = struct {
     /// The column's collation when it is not the type's default (a
     /// `COLLATE` in the column definition), quoted as SQL writes it.
     collation: ?[]const u8,
-    /// An enum column's labels, in the type's order.
+    /// An enum column's labels, in the type's order. For an array column
+    /// (`is_array`) they are its elements' (`weekday[]`), through a domain
+    /// over the enum or over the array too.
     enum_labels: []const []const u8 = &.{},
+    /// An array column's element type (`pg_type.typname`): `text` for
+    /// `text[]`, the enum's name for `weekday[]`, the base array's element
+    /// for a domain over an array. Null for a column that is no array.
+    element_type_name: ?[]const u8 = null,
     /// A domain column: the type the domain is over, as SQL writes it.
     domain_base: ?[]const u8,
     /// What the session's role may do with this column, through a grant on
@@ -186,7 +194,17 @@ pub const TablePrivileges = struct {
     select_xmin: bool = false,
 };
 
-pub const ConstraintKind = enum { primary_key, unique, foreign_key, check };
+pub const ConstraintKind = enum {
+    primary_key,
+    unique,
+    foreign_key,
+    check,
+    /// `EXCLUDE USING gist (room WITH =, during WITH &&)`: no two rows whose
+    /// values all match by the listed operators. `columns` are the plain
+    /// column elements (an expression element has none); the operators are
+    /// in `definition`. SQLSTATE 23P01 names it.
+    exclusion,
+};
 
 /// ON UPDATE / ON DELETE of a foreign key.
 pub const Action = enum {
@@ -243,8 +261,8 @@ pub const Table = struct {
     comment: ?[]const u8,
     /// In `position` order.
     columns: []const Column,
-    /// Primary key first, then unique, foreign-key and check constraints,
-    /// each kind by name.
+    /// Primary key first, then unique, foreign-key, check and exclusion
+    /// constraints, each kind by name.
     constraints: []const Constraint,
     privileges: TablePrivileges = .{},
 
@@ -322,10 +340,12 @@ const columns_sql =
     \\       bt.typname,
     \\       has_column_privilege(a.attrelid, a.attnum, 'SELECT'),
     \\       has_column_privilege(a.attrelid, a.attnum, 'INSERT'),
-    \\       has_column_privilege(a.attrelid, a.attnum, 'UPDATE')
+    \\       has_column_privilege(a.attrelid, a.attnum, 'UPDATE'),
+    \\       et.typname
     \\FROM pg_attribute a
     \\JOIN pg_type t ON t.oid = a.atttypid
     \\LEFT JOIN pg_type bt ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype END
+    \\LEFT JOIN pg_type et ON et.oid = CASE WHEN t.typcategory = 'A' THEN coalesce(bt.typelem, t.typelem) END
     \\LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
     \\LEFT JOIN pg_collation co ON co.oid = a.attcollation
     \\LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
@@ -333,19 +353,26 @@ const columns_sql =
     \\ORDER BY a.attnum
 ;
 
-/// Enum labels of the enum columns (a domain over an enum included).
+/// Enum labels of the enum columns, and of the elements of arrays of an enum:
+/// a domain is looked through (over the enum, over the array, or as the
+/// array's element), `typelem` taken only for a true array (`typcategory`
+/// 'A': `name` and `point` have a `typelem` too). A domain's category is its
+/// base type's.
 const enums_sql =
     \\SELECT a.attnum, e.enumlabel
     \\FROM pg_attribute a
     \\JOIN pg_type t ON t.oid = a.atttypid
-    \\JOIN pg_enum e ON e.enumtypid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
+    \\JOIN pg_type t1 ON t1.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
+    \\JOIN pg_type t2 ON t2.oid = CASE WHEN t1.typcategory = 'A' THEN t1.typelem ELSE t1.oid END
+    \\JOIN pg_enum e ON e.enumtypid = CASE WHEN t2.typtype = 'd' THEN t2.typbasetype ELSE t2.oid END
     \\WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped
     \\ORDER BY a.attnum, e.enumsortorder
 ;
 
 /// One row per constraint column (one row with no column for a check over
-/// none). `contype` 'n' (NOT NULL, PostgreSQL 18) and 'x' (exclusion) are
-/// left out: nullability is the column's, exclusion is not a key.
+/// none, or for an exclusion element that is an expression: its `conkey`
+/// entry is 0). `contype` 'n' (NOT NULL, PostgreSQL 18) and 't' (constraint
+/// triggers) are left out: nullability is the column's.
 const constraints_sql =
     \\SELECT c.conname, c.contype, a.attname, fn.nspname, fc.relname, fa.attname,
     \\       c.confupdtype, c.confdeltype, c.condeferrable, c.condeferred, c.convalidated,
@@ -356,8 +383,8 @@ const constraints_sql =
     \\LEFT JOIN pg_attribute fa ON fa.attrelid = c.confrelid AND fa.attnum = c.confkey[k.ord]
     \\LEFT JOIN pg_class fc ON fc.oid = c.confrelid
     \\LEFT JOIN pg_namespace fn ON fn.oid = fc.relnamespace
-    \\WHERE c.conrelid = $1::oid AND c.contype IN ('p', 'u', 'f', 'c')
-    \\ORDER BY CASE c.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'f' THEN 2 ELSE 3 END, c.conname, k.ord
+    \\WHERE c.conrelid = $1::oid AND c.contype IN ('p', 'u', 'f', 'c', 'x')
+    \\ORDER BY CASE c.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'f' THEN 2 WHEN 'c' THEN 3 ELSE 4 END, c.conname, k.ord
 ;
 
 /// The table (or view) `name` with its columns and constraints; every
@@ -437,6 +464,7 @@ pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
                 .collation = try dupeOpt(arena, r.get(12)),
                 .domain_base = try dupeOpt(arena, r.get(13)),
                 .privileges = .{ .select = yes(r.get(15)), .insert = yes(r.get(16)), .update = yes(r.get(17)) },
+                .element_type_name = try dupeOpt(arena, r.get(18)),
             });
         }
     }
@@ -521,6 +549,7 @@ const ConstraintBuilder = struct {
             'u' => .unique,
             'f' => .foreign_key,
             'c' => .check,
+            'x' => .exclusion,
             else => return,
         };
         const same = b.open and b.out.items[b.out.items.len - 1].kind == kind and
@@ -563,6 +592,92 @@ const ConstraintBuilder = struct {
         return b.out.toOwnedSlice(b.arena);
     }
 };
+
+// ── keys that point here ──────────────────────────────────────────────────────
+
+/// A foreign key of another table that references the described one: psql's
+/// "Referenced by". `key.columns` are the referencing table's,
+/// `key.references` names the described table and its columns.
+pub const IncomingKey = struct {
+    schema: []const u8,
+    table: []const u8,
+    key: Constraint,
+};
+
+/// The foreign keys that reference the table, one row per key column, as
+/// `constraints_sql` has them, plus the referencing table. A key that a
+/// partition inherits from its partitioned parent (`conparentid` set) is the
+/// parent's: left out, as psql does.
+const incoming_sql =
+    \\SELECT c.conname, c.contype, a.attname, fn.nspname, fc.relname, fa.attname,
+    \\       c.confupdtype, c.confdeltype, c.condeferrable, c.condeferred, c.convalidated,
+    \\       pg_get_constraintdef(c.oid), obj_description(c.oid, 'pg_constraint'),
+    \\       c.oid::text, n.nspname, r.relname
+    \\FROM pg_constraint c
+    \\JOIN pg_class r ON r.oid = c.conrelid
+    \\JOIN pg_namespace n ON n.oid = r.relnamespace
+    \\JOIN pg_class fc ON fc.oid = c.confrelid
+    \\JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+    \\LEFT JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum, ord) ON true
+    \\LEFT JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
+    \\LEFT JOIN pg_attribute fa ON fa.attrelid = c.confrelid AND fa.attnum = c.confkey[k.ord]
+    \\WHERE c.confrelid = $1::oid AND c.contype = 'f' AND c.conparentid = 0
+    \\ORDER BY n.nspname, r.relname, c.conname, c.oid, k.ord
+;
+
+/// The foreign keys of other tables (and the table's own, if it references
+/// itself) that point to the table `name` names, ordered by the referencing
+/// table's schema and name, then the key's name; every string in `arena`.
+/// The name resolves as for `describe` (`error.NoSuchTable` the same way).
+/// A referencing table in a schema the role has no USAGE on is listed too:
+/// the catalog is readable by every role, as for psql's `\d`.
+pub fn referencedBy(conn: *Conn, arena: Allocator, name: Name) Error![]const IncomingKey {
+    if (name.name.len == 0) return error.NoSuchTable;
+    if (name.schema) |sch| if (sch.len == 0) return error.NoSuchTable;
+    var oid: ?[]const u8 = null;
+    {
+        var rows = try conn.query(rel_sql, .{ .values = &.{ name.schema, name.name } });
+        defer rows.deinit();
+        while (try rows.next()) |r| {
+            if (oid == null) oid = try dupe(arena, r.get(0));
+        }
+    }
+    const rel = oid orelse return error.NoSuchTable;
+
+    var rows = try conn.query(incoming_sql, .{ .values = &.{rel} });
+    defer rows.deinit();
+    var b: ConstraintBuilder = .{ .arena = arena };
+    var owners: std.ArrayList([2][]const u8) = .empty;
+    var last_oid: []const u8 = "";
+    while (try rows.next()) |r| {
+        const con_oid = r.get(13) orelse "";
+        // keys of two tables may share a name: a new constraint oid starts a new key
+        if (!std.mem.eql(u8, con_oid, last_oid)) {
+            try b.close();
+            last_oid = try dupe(arena, con_oid);
+            try owners.append(arena, .{ try dupe(arena, r.get(14)), try dupe(arena, r.get(15)) });
+        }
+        try b.add(.{
+            .name = r.get(0) orelse "",
+            .contype = 'f', // the query's own filter: every key is kept, so `owners` stays aligned
+            .column = r.get(2),
+            .ref_schema = r.get(3),
+            .ref_table = r.get(4),
+            .ref_column = r.get(5),
+            .on_update = char(r.get(6)),
+            .on_delete = char(r.get(7)),
+            .deferrable = yes(r.get(8)),
+            .deferred = yes(r.get(9)),
+            .validated = yes(r.get(10)),
+            .definition = r.get(11) orelse "",
+            .comment = r.get(12),
+        });
+    }
+    const keys = try b.finish();
+    const out = try arena.alloc(IncomingKey, keys.len);
+    for (out, keys, owners.items) |*o, k, own| o.* = .{ .schema = own[0], .table = own[1], .key = k };
+    return out;
+}
 
 // ── listing ───────────────────────────────────────────────────────────────────
 
@@ -852,9 +967,15 @@ test "constraint rows group by constraint, columns in key order" {
     try b.add(row("fk_c", 'f', "c", "z"));
     try b.add(row("ck_any", 'c', null, null)); // a check over no column
     try b.add(row("ck_c", 'c', "c", null));
-    try b.add(row("ex", 'x', "c", null)); // not a kind this module reports
+    try b.add(row("ex", 'x', "c", null));
+    try b.add(row("ex", 'x', "d", null));
+    try b.add(row("t_c_not_null", 'n', "c", null)); // not a kind this module reports
     const cs = try b.finish();
-    try testing.expectEqual(@as(usize, 6), cs.len);
+    try testing.expectEqual(@as(usize, 7), cs.len);
+    try testing.expectEqual(ConstraintKind.exclusion, cs[6].kind);
+    try testing.expectEqual(@as(usize, 2), cs[6].columns.len);
+    try testing.expectEqualStrings("d", cs[6].columns[1]);
+    try testing.expect(cs[6].references == null);
     try testing.expectEqual(ConstraintKind.primary_key, cs[0].kind);
     try testing.expectEqual(@as(usize, 2), cs[0].columns.len);
     try testing.expectEqualStrings("b", cs[0].columns[1]);
@@ -919,7 +1040,7 @@ test "table lookups: primary key, a single-column link, an ambiguous one" {
 // result must agree with a scan of the model.
 
 const fz = @import("fuzz_test.zig");
-const CMark = fz.Marker(enum { primary_key, unique, foreign_key, check, unknown_kind, check_without_column, multi_column, same_name_two_kinds, null_ref_schema, lookups_unique_fk });
+const CMark = fz.Marker(enum { primary_key, unique, foreign_key, check, exclusion, unknown_kind, check_without_column, multi_column, same_name_two_kinds, null_ref_schema, lookups_unique_fk });
 
 const ModelCon = struct {
     name: []const u8,
@@ -957,7 +1078,7 @@ fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
 
     var b: ConstraintBuilder = .{ .arena = arena };
     var model: std.ArrayList(ModelCon) = .empty;
-    const kinds = "pufcx";
+    const kinds = "pufcxn";
     var prev_name: []const u8 = "";
     var prev_type: u8 = 0;
     const n_cons = src.index(7);
@@ -966,7 +1087,7 @@ fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         // consecutive constraints with one name only when their kinds differ
         // (the query's order makes equal (kind, name) pairs one constraint)
         var name: []const u8 = try arena.print("n{d}", .{i});
-        if (i > 0 and src.index(3) == 0 and contype != prev_type and contype != 'x' and prev_type != 'x') {
+        if (i > 0 and src.index(3) == 0 and contype != prev_type and contype != 'n' and prev_type != 'n') {
             name = prev_name;
             CMark.mark(.same_name_two_kinds);
         }
@@ -974,7 +1095,7 @@ fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         prev_type = contype;
         const ncols: usize = switch (contype) {
             'c' => src.index(3),
-            'x' => 1 + src.index(2),
+            'n' => 1,
             else => 1 + src.index(3),
         };
         var cols: std.ArrayList([]const u8) = .empty;
@@ -1011,6 +1132,7 @@ fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
             'u' => .unique,
             'f' => .foreign_key,
             'c' => .check,
+            'x' => .exclusion,
             else => {
                 CMark.mark(.unknown_kind);
                 continue;
@@ -1021,6 +1143,7 @@ fn fuzzConstraints(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
             .unique => CMark.mark(.unique),
             .foreign_key => CMark.mark(.foreign_key),
             .check => CMark.mark(.check),
+            .exclusion => CMark.mark(.exclusion),
         }
         if (kind == .check and ncols == 0) CMark.mark(.check_without_column);
         if (ncols > 1) CMark.mark(.multi_column);

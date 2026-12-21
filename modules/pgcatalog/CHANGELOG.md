@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **BEHAVIOURAL (consumer requests):** `describe` reports exclusion constraints (`ConstraintKind.exclusion`, last in `Table.constraints`; a switch over `ConstraintKind` needs the new arm); `Column.enum_labels` holds the labels of an array's elements (`weekday[]`, through domains), and the new `Column.element_type_name` names an array's element type. New `referencedBy`: the foreign keys of other tables that point to a table (psql's "Referenced by"), grouped by constraint, a partition's copy left out.
 - **2026-12-18** — `describe` also reads `Constraint.comment` (`COMMENT ON CONSTRAINT`) and what the session's role may do: `Column.privileges` (select, insert, update; a grant on the table or on the column) and `Table.privileges` (the same on any column, delete, and `select_xmin`: whether the system columns are readable, which a grant on single columns does not give). Same four queries. The new fields have defaults.
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** tests only (delta mutation run, `tools/interop.zig`): `enumLabels` for a schema with USAGE but no CREATE, for an empty name and for a schema that does not exist.
 - **2026-12-17** — **NO API CHANGE:** `targets` widened to linux32, windows and wasm32 (as `pg`); a fuzz harness indexed with a `u64`, which did not compile on 32-bit targets.

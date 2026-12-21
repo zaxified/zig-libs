@@ -31,10 +31,15 @@ const t = try pgcatalog.describe(conn, arena, .parse("sales.invoice"));
 for (t.columns) |c| {
     // c.type_text "numeric(12,2)", c.typmod.precision 12, c.not_null, c.default_expr,
     // c.identity, c.serial, c.generated_expr, c.comment, c.collation, c.enum_labels
+    // (of an array's elements too: `weekday[]`), c.element_type_name of an array
     _ = c;
 }
 if (t.primaryKey()) |pk| _ = pk.columns; // in key order
 if (t.foreignKeyOn("customer_id")) |fk| _ = fk.references.?.table; // a single-column link
+// t.constraints: primary key, unique, foreign key, check, exclusion (`EXCLUDE USING gist …`)
+
+// psql's "Referenced by": the keys of other tables that point here (a detail, a link table)
+for (try pgcatalog.referencedBy(conn, arena, .parse("sales.invoice"))) |k| _ = .{ k.schema, k.table, k.key.columns };
 
 const tables = try pgcatalog.listTables(conn, arena, null); // every schema the role may read
 const rules = try pgcatalog.textRules(conn, arena); // encoding, provider, locale

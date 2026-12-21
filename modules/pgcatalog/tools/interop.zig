@@ -20,7 +20,12 @@
 //! a label, a domain over an enum, a materialized and a foreign table, schemas
 //! and collations that need quoting or only look like system ones, an exclusion
 //! constraint, composite unique keys, a LATIN1 and a libc database.
-//! `describe`, `listTables`, `enumLabels`, `textRules` and `collationFor`
+//! Added with exclusion constraints, `referencedBy` and the labels of enum
+//! arrays (2026-12-21): an exclusion over a column and an expression, a key
+//! of a partitioned table named as another table's, arrays of an enum, of a
+//! domain over it and a domain over such an array, `name` and `point`
+//! (a `typelem`, but no array).
+//! `describe`, `referencedBy`, `listTables`, `enumLabels`, `textRules` and `collationFor`
 //! must give what that schema means: every expected value below is written
 //! from the DDL, not captured from a run. A name that would be SQL if spliced
 //! must resolve to nothing; a second database with the ICU provider must
@@ -95,15 +100,22 @@ const setup_sql = [_][]const u8{
     "ALTER TYPE mood ADD VALUE 'angry' BEFORE 'sad'",
     "CREATE TYPE shirt AS ENUM ('s', 'm', 'l')",
     "CREATE DOMAIN feeling AS mood",
-    "CREATE TABLE wardrobe (id int, fit shirt, feel feeling, other shirt)",
-    // a foreign key that may be deferred but starts immediate, and an exclusion constraint (not reported)
+    // arrays of an enum, of a domain over it, a domain over the array; `name` and `point` have a
+    // `typelem` but are no arrays
+    "CREATE DOMAIN shirts AS shirt[]",
+    "CREATE TABLE wardrobe (id int, fit shirt, feel feeling, other shirt, sizes shirt[], feels feeling[], pack shirts, nums int[], nm name, pt point)",
+    // a foreign key that may be deferred but starts immediate, and an exclusion constraint over a
+    // column and an expression
     \\CREATE TABLE booking (
     \\  id int PRIMARY KEY, room int, cust int,
     \\  CONSTRAINT booking_ab UNIQUE (room, cust), CONSTRAINT booking_ba UNIQUE (cust, room),
     \\  CONSTRAINT booking_customer_fk FOREIGN KEY (cust) REFERENCES customer (id) DEFERRABLE INITIALLY IMMEDIATE,
-    \\  CONSTRAINT booking_no_overlap EXCLUDE (room WITH =)
+    \\  CONSTRAINT booking_no_overlap EXCLUDE (room WITH =, (cust + 1) WITH =)
     \\)
     ,
+    // a key of a partitioned table (its partition gets a copy, `conparentid` set) with the same
+    // name as `booking`'s: `referencedBy` must keep the two apart and leave the copy out
+    "ALTER TABLE log ADD COLUMN cust int CONSTRAINT booking_customer_fk REFERENCES customer (id)",
     "CREATE MATERIALIZED VIEW mv AS SELECT id FROM customer",
     "CREATE FOREIGN DATA WRAPPER nowhere",
     "CREATE SERVER nowhere_srv FOREIGN DATA WRAPPER nowhere",
@@ -203,6 +215,7 @@ pub fn main(init: std.process.Init) !u8 {
     try invoiceStep(c, arena);
     try itemStep(c, arena);
     try namesStep(c, arena);
+    try referencedStep(c, arena);
     std.debug.print("interop-pgcatalog: step list\n", .{});
     try listStep(c, arena);
     try privilegeStep(c, arena);
@@ -396,14 +409,42 @@ fn namesStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     expectStr("feel base type", feel.base_type_name, "mood");
     expectStr("feel domain base", feel.domain_base, "mood");
     expectStr("fit domain base", fit.domain_base, null);
+    // arrays: the labels are the elements'; `typelem` of `name`/`point` is not an array's
+    const sizes = wardrobe.column("sizes") orelse return error.NoColumn;
+    const feels = wardrobe.column("feels") orelse return error.NoColumn;
+    const pack = wardrobe.column("pack") orelse return error.NoColumn;
+    const nums = wardrobe.column("nums") orelse return error.NoColumn;
+    const nm = wardrobe.column("nm") orelse return error.NoColumn;
+    const pt = wardrobe.column("pt") orelse return error.NoColumn;
+    expectList("sizes labels (shirt[])", sizes.enum_labels, &.{ "s", "m", "l" });
+    expectList("feels labels (feeling[])", feels.enum_labels, &.{ "angry", "sad", "ok", "happy" });
+    expectList("pack labels (domain over shirt[])", pack.enum_labels, &.{ "s", "m", "l" });
+    expectList("nums labels", nums.enum_labels, &.{});
+    expectList("name labels", nm.enum_labels, &.{});
+    expectList("point labels", pt.enum_labels, &.{});
+    check(sizes.is_array and feels.is_array and pack.is_array and nums.is_array and !nm.is_array and !pt.is_array, "array flags", .{});
+    expectStr("sizes element", sizes.element_type_name, "shirt");
+    expectStr("feels element", feels.element_type_name, "feeling");
+    expectStr("pack element", pack.element_type_name, "shirt");
+    expectStr("nums element", nums.element_type_name, "int4");
+    expectStr("name element", nm.element_type_name, null);
+    expectStr("point element", pt.element_type_name, null);
+    expectStr("fit element", fit.element_type_name, null);
 
-    // a foreign key that is deferrable but immediate; the exclusion constraint is not reported
+    // a foreign key that is deferrable but immediate; the exclusion constraint comes last
     const booking = try pgcatalog.describe(c, arena, .parse("booking"));
     // two composite unique keys: each one's columns stay together, in its own order
-    check(booking.constraints.len == 4, "booking constraints {d}", .{booking.constraints.len});
+    check(booking.constraints.len == 5, "booking constraints {d}", .{booking.constraints.len});
     expectList("booking_ab columns", (booking.constraint("booking_ab") orelse return error.NoKey).columns, &.{ "room", "cust" });
     expectList("booking_ba columns", (booking.constraint("booking_ba") orelse return error.NoKey).columns, &.{ "cust", "room" });
-    check(booking.constraint("booking_no_overlap") == null, "exclusion constraint left out", .{});
+    if (booking.constraints.len == 5) {
+        const ex = booking.constraints[4];
+        expectStr("exclusion name", ex.name, "booking_no_overlap");
+        check(ex.kind == .exclusion and ex.references == null and !ex.deferrable and ex.validated, "exclusion kind {t}", .{ex.kind});
+        // the expression element has no column
+        expectList("exclusion columns", ex.columns, &.{"room"});
+        expectStr("exclusion definition", ex.definition, "EXCLUDE USING btree (room WITH =, ((cust + 1)) WITH =)");
+    }
     const bfk = booking.constraint("booking_customer_fk") orelse return error.NoKey;
     check(bfk.deferrable and !bfk.initially_deferred and bfk.validated, "booking fk deferrable {} deferred {}", .{ bfk.deferrable, bfk.initially_deferred });
 
@@ -419,6 +460,43 @@ fn namesStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     expectList("enum labels, quoted type", try pgcatalog.enumLabels(c, arena, .{ .name = "Odd Mood" }), &.{ "x", "y" });
     expectList("enum labels, quoted schema and type", try pgcatalog.enumLabels(c, arena, .{ .schema = "Odd Schema", .name = "Odd Kind" }), &.{ "a", "b" });
     expectList("enum labels of nothing", try pgcatalog.enumLabels(c, arena, .parse("no_such_type")), &.{});
+}
+
+fn referencedStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+    // ordered by the referencing schema, table and key name; two keys named alike stay two;
+    // the partition's copy of `log`'s key is left out
+    const to_customer = try pgcatalog.referencedBy(c, arena, .parse("customer"));
+    const want = [_][3][]const u8{
+        .{ "public", "booking", "booking_customer_fk" },
+        .{ "public", "log", "booking_customer_fk" },
+        .{ "sales", "invoice", "invoice_customer_id_fkey" },
+    };
+    check(to_customer.len == want.len, "referencedBy(customer) {d}, want {d}", .{ to_customer.len, want.len });
+    if (to_customer.len == want.len) {
+        for (to_customer, want) |k, w| {
+            check(eqStr(k.schema, w[0]) and eqStr(k.table, w[1]) and eqStr(k.key.name, w[2]), "referencedBy {s}.{s} {s}, want {s}.{s} {s}", .{ k.schema, k.table, k.key.name, w[0], w[1], w[2] });
+            check(k.key.kind == .foreign_key, "referencedBy kind {t}", .{k.key.kind});
+            expectStr("referencedBy target", k.key.references.?.table, "customer");
+            expectList("referencedBy target columns", k.key.references.?.columns, &.{"id"});
+        }
+        expectList("booking key columns", to_customer[0].key.columns, &.{"cust"});
+        check(to_customer[0].key.deferrable and !to_customer[0].key.initially_deferred, "booking key deferrable", .{});
+        expectList("log key columns", to_customer[1].key.columns, &.{"cust"});
+        expectList("invoice key columns", to_customer[2].key.columns, &.{"customer_id"});
+        check(to_customer[2].key.references.?.on_delete == .restrict, "invoice key ON DELETE {t}", .{to_customer[2].key.references.?.on_delete});
+    }
+    const to_invoice = try pgcatalog.referencedBy(c, arena, .parse("sales.invoice"));
+    check(to_invoice.len == 1, "referencedBy(sales.invoice) {d}", .{to_invoice.len});
+    if (to_invoice.len == 1) {
+        expectStr("item key", to_invoice[0].key.name, "item_invoice_fk");
+        expectList("item key columns", to_invoice[0].key.columns, &.{ "inv_no", "inv_year" });
+        expectList("item key target columns", to_invoice[0].key.references.?.columns, &.{ "no", "year" });
+        expectStr("item key target schema", to_invoice[0].key.references.?.schema, "sales");
+    }
+    check((try pgcatalog.referencedBy(c, arena, .parse("booking"))).len == 0, "nothing references booking", .{});
+    if (pgcatalog.referencedBy(c, arena, .parse("no_such_table"))) |_| {
+        check(false, "referencedBy resolved no_such_table", .{});
+    } else |e| check(e == error.NoSuchTable, "referencedBy(no_such_table): {t}", .{e});
 }
 
 fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
