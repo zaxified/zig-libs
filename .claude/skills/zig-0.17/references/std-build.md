@@ -43,7 +43,7 @@ pub fn build(b: *std.Build) void {
   that used to run inside a make function belongs in a host executable run by a Run step
   (`b.addRunArtifact(tool)`, `run.has_side_effects = true`, `run.setCwd(b.path("."))`, values
   from `b` passed as arguments, e.g. `run.addPrefixedFileArg("--zig=", b.graph.path(.zig_exe, ""))`).
-  Details and a compiled example: SKILL.md > Build system.
+  Details and a compiled example: changes-0.17.md > Build system.
 - The first `zig build` after installing Zig compiles the maker once (measured twice: 108 s
   and 115 s, Zig 0.17.0, x86_64 Linux, 8-core machine).
 
@@ -382,7 +382,7 @@ exe.root_module.addOptions("build_options", options);
 
 ### Named top-level steps (`b.step`)
 
-This creates a *named step* that other steps hang off; it does not create a new kind of step. User-defined step logic (`makeFn`) is gone in 0.17: write a host executable and run it with a Run step (see SKILL.md, "Custom build steps are gone").
+This creates a *named step* that other steps hang off; it does not create a new kind of step. User-defined step logic (`makeFn`) is gone in 0.17: write a host executable and run it with a Run step (see changes-0.17.md, "Custom build steps are gone").
 
 ```zig
 // Named top-level step (visible in `zig build --list-steps`)

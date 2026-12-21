@@ -1,24 +1,32 @@
 {
   "repository": "https://github.com/zaxified/zig-skills",
-  "tag": "v0.17.1-r1",
-  "commit": "87c299c3448e7bb09750d7de48d326d1f076d43b",
-  "content_id": "950bd509844bccba6d818a5fa0bf0b2e7554022b676aec337bd50894fa7cb911",
+  "tag": "v0.17.1-r2",
+  "commit": "78745dbe803d3b0af345157abd331f28d6924145",
+  "content_id": "b2edf0430b46bb68f19385081e7fbab89fa8a9dea74c638af81de66ea221c8e3",
   "files": [
     {
       "path": "SKILL.md",
-      "sha256": "069f1b077f88943d9451ec8ecf8409f50b28b78cd2d65bb6f2b852c2c97a78d6"
+      "sha256": "57a06f081525970b1a13a5194e6e6f5accc142561ee740271887805e1b384392"
     },
     {
       "path": "references/builtins.md",
-      "sha256": "d7c9a1f2c57d91bf46bedf424834b1fc8063f813fe4394945e58d05b2db21c46"
+      "sha256": "580f58a5be899f1d903c1c241041986889189b12d7fdab2731dd460e74d51ed1"
     },
     {
       "path": "references/c-interop.md",
       "sha256": "e24f74fda58557fb3578c3113999170ad057e4a48301f7f7504b0c91070c4ace"
     },
     {
+      "path": "references/changes-0.17.md",
+      "sha256": "d5e3d05e85b587ab82f06b2a68e1a34384284baa79e9e24ad1677b138ca00332"
+    },
+    {
+      "path": "references/changes-older.md",
+      "sha256": "5fcd8a2bf7cc078787e54b1cdabcc46e40dc6416a1cbc6d919d4b588b5bcf168"
+    },
+    {
       "path": "references/code-review.md",
-      "sha256": "aa420d4d57595a036da164ba6c29974b9e6a881f9df5157cd7991477b093f271"
+      "sha256": "ccef97cb729c4cd3c48b91adf194e19e4dda2b5792c889a889e9a86b89a3c416"
     },
     {
       "path": "references/comptime.md",
@@ -38,7 +46,7 @@
     },
     {
       "path": "references/patterns.md",
-      "sha256": "099d8fb9f5180907e594ba5362aa2aad0ac9c65fec8b89d83ba25ee3f1533f2f"
+      "sha256": "5434f510f9391a6b1c71e028d8a82b21ac9f28c57f541d08d8468ba01760c6a7"
     },
     {
       "path": "references/production-patterns.md",
@@ -54,7 +62,7 @@
     },
     {
       "path": "references/std-allocators.md",
-      "sha256": "ac81877e6748e1b707c5a5008399db5fab387a798f63cdff49277b610e620300"
+      "sha256": "3cf709efd8c4496f5feda186385d9ae6b11d0266e019a8d8162e8f1f54ae02ee"
     },
     {
       "path": "references/std-array-hash-map.md",
@@ -86,7 +94,7 @@
     },
     {
       "path": "references/std-build.md",
-      "sha256": "94f98bd2758a31920b42a1b227e476280ef80caff356312b57233cb781f29761"
+      "sha256": "5a604741991888e0b1b03d4dea796d24d1dc6a8757648aebacfbe1e8e589ce72"
     },
     {
       "path": "references/std-c.md",
@@ -98,7 +106,7 @@
     },
     {
       "path": "references/std-crypto.md",
-      "sha256": "b94058ccf2000ab92fab67512e747e5cd15a442e4ef56a77d570e1c8e81ed95a"
+      "sha256": "bcdb9f3b0d42f1c2e95ee52b2f3b37c41beafd15fcf9c5bf9d81673469e1e2b0"
     },
     {
       "path": "references/std-debug.md",
@@ -162,11 +170,11 @@
     },
     {
       "path": "references/std-net.md",
-      "sha256": "7907a9365d3a943dd041ad8328fef5046c3370721f1f27949828876ea16dd3cf"
+      "sha256": "0bb9ad0297aa2f6c3f9e5bc308e55e9a17f3698db81ff9ed9c021bc6e68bfbff"
     },
     {
       "path": "references/std-os.md",
-      "sha256": "5869670aa1cfef16c8b3f65fa6a9e01b6c13ec8466342e1ef4aeec2e3465407a"
+      "sha256": "0830a39c8903a3842584027b34cfcd8afcf0a34326e00fa3b87c8ee4ea4b6779"
     },
     {
       "path": "references/std-priority-dequeue.md",
@@ -178,11 +186,11 @@
     },
     {
       "path": "references/std-process.md",
-      "sha256": "097b1acdc776794c9d451896ce0efaf10b5cb53768173fcc4e80b1d0c0bf5667"
+      "sha256": "6e5f56c1c735d6609453d7203dcbe97d8bb8a38424cb5cca1bb2c9ae8d356961"
     },
     {
       "path": "references/std-random.md",
-      "sha256": "e2c0f9219839c6055bd276134b25dce2b15961834fd6327ee91ff30003169f14"
+      "sha256": "e2885b2d964d9f453bddf69e23f85031b18e84d9451b739bf8df0f63bd0c0316"
     },
     {
       "path": "references/std-segmented-list.md",
@@ -206,7 +214,7 @@
     },
     {
       "path": "references/std-testing.md",
-      "sha256": "2e7e2f9d5345b8c14811f6bb7cfc43d7d9e05b7b3ae133ae27232c0ef69e821e"
+      "sha256": "db2e99b629b7b274b714363798d65796e913841eb48ff23ee44fea758b688380"
     },
     {
       "path": "references/std-thread.md",
@@ -249,8 +257,12 @@
       "sha256": "4d1444d51421675dd78025efc52cb94ed5371c844c8a64c295553c0272356a0f"
     },
     {
+      "path": "references/tooling.md",
+      "sha256": "14c9c81ddda3ffb74f82944543f4abc7ff5595458a1fc80068d7dfa7889bce26"
+    },
+    {
       "path": "references/zig-gotchas.md",
-      "sha256": "3689033d0654f8cad89bf79be92ef688248cb1cd11e677c6da0b57ae7136f375"
+      "sha256": "f31a7308c0d1d792cc100128e5abbb2896d2a3ece2d49dd9f9c02346faa0a340"
     }
   ]
 }

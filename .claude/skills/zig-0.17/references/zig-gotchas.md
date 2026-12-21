@@ -203,7 +203,7 @@ and `-OReleaseSafe` still work — keep the old spellings in scripts that must a
   big-endian target an array-to-integer cast gives a different value than in 0.16. Little-endian
   results are unchanged. Run-verified in a migration on s390x under qemu (ReleaseSafe): dropping
   the old big-endian byte swap before such a cast took a ChaCha20-Poly1305 module from 27 to 49
-  of 55 tests (0.16: 49), see SKILL.md "Silent changes". (A cast from or to an `extern struct` stopped compiling — both
+  of 55 tests (0.16: 49), see changes-0.17.md "Silent changes". (A cast from or to an `extern struct` stopped compiling — both
   directions — so it cannot go silently wrong.) The replacement for the "bytes as they lie in
   memory" idiom (a network-order address in a `u32` field, a kernel-ABI word) is
   `std.mem.bytesToValue(u32, &bytes)` / `std.mem.toBytes(x)` (`mem.zig` `bytesToValue`,
@@ -258,7 +258,7 @@ and `-OReleaseSafe` still work — keep the old spellings in scripts that must a
   `ZIG_GLOBAL_CACHE_DIR` pays it once per lane. On a developer machine the cache usually already
   has the maker from another 0.17 project (a first build of a small project, ~4.3k
   lines, took 5.7 s in total; maker already in the global cache, Zig 0.17.0, x86_64 Linux, 8-core machine).
-- **Custom build steps (`makeFn`) no longer exist** — see SKILL.md "Build system" for the
+- **Custom build steps (`makeFn`) no longer exist** — see changes-0.17.md "Build system" for the
   host-tool + Run-step replacement.
 - **`zig build` prints a trailing `failed command: <test binary> ... --listen=-` line after
   the output of a test that wrote to stderr, although the step succeeded** (reproduced on
@@ -422,6 +422,42 @@ const v = try fail();
 o.* = .{ .b = v };
 ```
 
+The same ordering bites a payload expression that reads the destination itself. Measured on
+0.17.1: Debug and ReleaseSafe panic with "access of union field 'int' while field 'float' is
+active", ReleaseFast silently computes from garbage.
+
+```zig
+// WRONG: the tag is already .float when c.int is read
+c.* = .{ .float = @floatFromInt(c.int) };
+
+// CORRECT: read into a local first
+const n = c.int;
+c.* = .{ .float = @floatFromInt(n) };
+```
+
+### Assigning `undefined` to an optional makes the null flag undefined too
+
+Measured on 0.17.1. `opt = undefined` does not mean "non-null, payload to be filled in"; the
+whole optional, flag included, is undefined, and the `.?` after it is illegal behaviour. Debug
+(both backends) read the flag as non-null in every type tried, so Debug tests pass; ReleaseSafe
+read null for a struct or `u8` payload and panics with "attempt to use null value".
+
+```zig
+// WRONG: passes in Debug, panics in ReleaseSafe
+c.stream = undefined;
+c.stream.?.init(key);
+
+// CORRECT: a non-null optional whose payload is undefined
+c.stream = @as(Stream, undefined);
+c.stream.?.init(key);
+```
+
+The reverse trap hides missing initialization. `Allocator.alloc` returns undefined memory, and a
+slice of `?u8` or `?Struct` that the code forgot to `@memset(values, null)` read as null in
+ReleaseSafe, as if it had been initialized, and as non-null in Debug (0.17.1, x86_64; ReleaseFast
+gives whatever the memory held). Run tests in Debug and in an optimized mode: each one hides what
+the other shows.
+
 ### A pointer into a by-value parameter dangles
 
 Measured on 0.17.0 (LLVM; Debug, ReleaseSafe and ReleaseFast all return garbage, no safety
@@ -485,6 +521,172 @@ const byte = reader.interface.takeByte() catch |e| switch (e) {
 A protocol module that must tell cancel from I/O failure has to take the concrete reader,
 or its caller has to inspect `.err` after `ReadFailed`. Do not flatten errors into
 `ReadFailed` at module boundaries.
+
+### `readFileAlloc` returns an empty buffer for `/proc` files
+
+Measured on 0.17.1. `Dir.readFileAlloc` reads through `Io.Writer.Allocating.sendFile`, which
+sizes the read from `stat`; a procfs file reports size 0, so it ends at once with an
+empty slice and no error. The same holds for any other file that reports 0 (`/sys/kernel/security/lsm`);
+ordinary sysfs attributes report 4096 and are read correctly. Code that parses `/proc/cpuinfo` or `/proc/<pid>/stat` then sees no
+lines and takes its "not found" branch, which in a test usually means it skips or counts zero
+forever.
+
+```zig
+// WRONG: always "" for /proc/cpuinfo, no error
+const text = try std.Io.Dir.cwd().readFileAlloc(io, "/proc/cpuinfo", gpa, .limited(1 << 20));
+
+// CORRECT: read until a read returns 0, never trusting the stat size
+var file = try std.Io.Dir.cwd().openFile(io, "/proc/cpuinfo", .{});
+defer file.close(io);
+var buf: [4096]u8 = undefined;
+var r = file.readerStreaming(io, &buf);
+const text = try r.interface.allocRemaining(gpa, .limited(1 << 20)); // StreamTooLong above the limit
+defer gpa.free(text);
+```
+
+### `error.Canceled` is delivered once; swallowing it can block `cancel` forever
+
+`Future.cancel` requests the cancelation and waits for the task. Only the next cancelation point in the task returns
+`error.Canceled`; after that the task runs on as if nothing had happened (documented in `Io.zig`, `Future.cancel`). A connection handler
+that reads with `catch return` eats the error, the accept loop around it calls `accept` again, and the `cancel` in
+`stop()` never returns. It happens only when a connection is open at that moment, so it shows up as a rare hang in CI.
+
+Run for this skill on 0.17.1: a task that did `io.sleep(.fromSeconds(30), .awake) catch {};` and then slept 2 s more kept `cancel`
+waiting for 2000 ms; with `try` in both places it returned in 0 ms.
+
+```zig
+fn serveOne(io: std.Io, stream: std.Io.net.Stream) std.Io.Cancelable!void {
+    defer stream.close(io);
+    var buf: [1024]u8 = undefined;
+    var reader = stream.reader(io, &buf);
+    while (true) {
+        _ = reader.interface.takeByte() catch {
+            // WRONG here: `return;` for every error. The accept loop would go on
+            if (reader.err) |e| if (e == error.Canceled) return error.Canceled;
+            return; // the peer is gone
+        };
+    }
+}
+```
+
+Code that must go on after a cancelation (a cleanup) calls `io.recancel()` afterwards, which arms it again
+(only after `error.Canceled` was received; it asserts that).
+
+### `IpAddress.connect` with a timeout panics
+
+Run for this skill on 0.17.1: `addr.connect(io, .{ .mode = .stream, .timeout = … })` with anything but `.none` ends in
+`panic: TODO implement netConnectIpPosix with timeout` (`Io/Threaded.zig`; the Windows branch has the same line). The option exists in the
+API, so it compiles. Race the connect against a sleep:
+
+```zig
+const std = @import("std");
+const net = std.Io.net;
+
+fn connectTimeout(io: std.Io, addr: net.IpAddress, limit: std.Io.Duration) !net.Stream {
+    const Race = union(enum) {
+        stream: net.IpAddress.ConnectError!net.Stream,
+        expired: std.Io.Cancelable!void,
+    };
+    var buf: [2]Race = undefined;
+    var race: std.Io.Select(Race) = .init(io, &buf);
+    defer while (race.cancel()) |late| switch (late) {
+        .stream => |r| if (r) |s| s.close(io) else |_| {}, // connected just after the deadline
+        .expired => {},
+    };
+    try race.concurrent(.stream, net.IpAddress.connect, .{ &addr, io, .{ .mode = .stream } });
+    try race.concurrent(.expired, std.Io.sleep, .{ io, limit, .awake });
+    return switch (try race.await()) {
+        .stream => |r| r,
+        .expired => |r| if (r) |_| error.ConnectTimeout else |e| e,
+    };
+}
+
+test connectTimeout {
+    const io = std.testing.io;
+    var server = try (try net.IpAddress.parse("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    const stream = try connectTimeout(io, server.socket.address, .fromSeconds(5));
+    stream.close(io);
+}
+```
+
+Against an address that never answers, a 300 ms limit returned `error.ConnectTimeout` after 301 ms.
+
+### `std.posix.errno` on a raw Linux syscall reads an error as success once libc is linked
+
+Run for this skill on 0.17.1 with `close(9999)`:
+
+| | without libc | with `-lc` |
+|---|---|---|
+| `std.posix.errno(rc)` | `BADF` | `SUCCESS` |
+| `std.os.linux.errno(rc)` | `BADF` | `BADF` |
+
+`std.os.linux.*` returns `-errno` in the result. With libc linked `std.posix.errno` follows libc's convention and looks only for -1.
+A library tested without libc passes and then ignores every syscall error in a program that links it. Pair `std.os.linux.*` with
+`std.os.linux.errno`, and `std.posix.system.*` with `std.posix.errno`.
+
+### `io.random`, and every std `KeyPair.generate`, falls back to a weak seed without an error
+
+Read from the 0.17.1 source. `io.random` returns `void`. `Io.Threaded` seeds it from `randomSecure`, and when the system has no
+entropy to give (`error.EntropyUnavailable`: a sandbox that refuses `getrandom`, an early boot) it builds the seed from the process id, the clock
+and an address (`Io/Threaded.zig` `randomMainThread`, `fallbackSeed`). All three can be guessed, and the caller is not told.
+
+`std.crypto` draws from it: `KeyPair.generate(io)` of Ed25519, X25519, ECDSA, ML-KEM and ML-DSA, `scalar.random`, and the salts of argon2, bcrypt and scrypt.
+For a key that lives longer than a connection take the seed from `io.randomSecure`, whose error stops the operation:
+
+```zig
+const std = @import("std");
+const Ed25519 = std.crypto.sign.Ed25519;
+
+fn generateKey(io: std.Io) !Ed25519.KeyPair {
+    var seed: [Ed25519.KeyPair.seed_length]u8 = undefined;
+    defer std.crypto.secureZero(u8, &seed);
+    try io.randomSecure(&seed); // fails instead of guessing
+    return Ed25519.KeyPair.generateDeterministic(seed);
+}
+
+test generateKey {
+    const a = try generateKey(std.testing.io);
+    const b = try generateKey(std.testing.io);
+    try std.testing.expect(!std.mem.eql(u8, &a.public_key.bytes, &b.public_key.bytes));
+}
+```
+
+### `writeVecAll` and `writeSplatAll` write into the slice array they are given
+
+Measured on 0.17.1. Both advance `data[i]` in place as they consume it. Passing a
+`@constCast` of a literal hands them memory that may be read-only. Whether it crashes depends on
+where the compiler puts the literal: one program died with SIGSEGV only in ReleaseFast, another only
+in Debug built with LLVM, while its other modes printed the right text. A pass proves nothing.
+
+```zig
+// WRONG: SIGSEGV in some build modes
+try w.writeVecAll(@constCast(&[_][]const u8{ "hello", " ", "world" }));
+
+// CORRECT: a mutable local array
+var vec = [_][]const u8{ "hello", " ", "world" };
+try w.writeVecAll(&vec);
+```
+
+### `io.async` runs inline once `async_limit` is used up, and `io.concurrent` threads count
+
+Read from the 0.17.1 source (`Io/Threaded.zig`). `async_limit` defaults to the logical CPU count
+minus one, and the threads started by `io.concurrent` raise the same busy count it is checked
+against. When the limit is reached, `io.async` and `Group.async` run the task on the caller,
+to completion, before returning. On a 4-vCPU CI runner, two `concurrent` stub servers plus one
+task already use it up; on one CPU every `io.async` task runs inline, on two only one at a time overlaps the caller. A test that asserts
+overlap (every server was asked, A and B ran at the same time) then fails only on small
+machines, and a longer wait does not help, because the work never started.
+
+```zig
+// Tests of concurrent behaviour: do not depend on the runner's CPU count
+var threaded: std.Io.Threaded = .init(gpa, .{ .async_limit = .unlimited });
+defer threaded.deinit();
+const io = threaded.io();
+```
+
+Code that needs the tasks to really run in parallel uses `io.concurrent` (fails with
+`error.ConcurrencyUnavailable`) rather than `io.async`.
 
 ### `std.Io.fiber.contextSwitch` miscompiles when inlined
 
@@ -597,12 +799,86 @@ seed loop in an ordinary test binary, with a timeout per input.
 The fuzzer explores raw bytes poorly; give harnesses a structured half built from
 `smith.value(T)` and friends. See [std.testing](std-testing.md).
 
+### `refAllDecls` skips generic and private functions; a filter without a match passes
+
+Run for this skill on 0.17.1. Zig analyses a function only when something uses it, and
+`std.testing.refAllDecls(@This())` takes the address of each `pub` declaration. That analyses an ordinary public function, but not:
+
+- a **generic** function (`anytype` or a `comptime` parameter) or a method of a generic type: there is nothing to
+  analyse until it is instantiated. A library shipped a public generic function that did not compile at all; the first
+  example that called it found it;
+- a **private** function nothing calls: `std.meta.declarations` lists only `pub` names.
+
+```zig
+const std = @import("std");
+
+pub fn Box(comptime T: type) type {
+    return struct {
+        pub fn bad(x: T) u32 {
+            return x.noSuchMethod(); // never analysed
+        }
+    };
+}
+
+test "passes although Box(T).bad cannot compile for any T" {
+    std.testing.refAllDecls(@This());
+}
+```
+
+Give every public generic function a test that calls it with a real type.
+
+`zig test file.zig --test-filter zzz` prints `All 0 tests passed.` and exits with 0 when nothing matches. A renamed
+test makes a filtered run green. Read the count, not the exit code.
+
+### 0.17.1: the self-hosted Debug backend computes wrong results silently
+
+Run for this skill on 0.17.1, x86_64 Linux; LLVM is right in all three cases. A Debug build for that target uses the
+self-hosted backend unless told otherwise, so this is the default `zig build test`.
+
+**A comparison result is lost across an atomic read-modify-write.** The backend keeps the result in the CPU flags and
+the `lock xadd` (or `cmpxchg` loop) that follows overwrites them:
+
+```zig
+const std = @import("std");
+const V = enum(u8) { v3 = 4, v5 = 5 };
+
+noinline fn isV5(v: *const V, calls: *std.atomic.Value(u64)) bool {
+    const is5 = v.* == .v5;
+    _ = calls.fetchAdd(1, .monotonic); // overwrites the flags `is5` lives in
+    return is5;
+}
+
+pub fn main() void {
+    var v: V = .v5;
+    _ = &v;
+    var calls: std.atomic.Value(u64) = .init(7);
+    // passes with -fllvm, panics with -fno-llvm
+    if (!isV5(&v, &calls)) @panic("the comparison result is gone");
+}
+```
+
+**A reset fills the undefined parts with `0xAA`.** `p.* = .{}` or `p.* = null` with a constant that has undefined parts (a field
+defaulting to `undefined`, the payload of a null optional) writes `0xAA` over them, also over memory the program has just
+zeroed. LLVM leaves the zeros. A test that wipes a secret, resets the struct and expects zeros fails on this backend only.
+The language allows both, so do not rely on either: wipe after the reset.
+
+**The address of an empty buffer is not a user address.** `&.{}` has a pointer like `0xaaaa…`, and the kernel answers
+`EFAULT` even for length 0: `sendmsg` of an empty datagram fails.
+
+The inline assembler is also narrower than LLVM's: besides instructions the target CPU lacks (see "The self-hosted x86_64
+backend cannot encode what the target CPU lacks"), `movabsq` and `movnti` fail with `invalid mnemonic`, and an operand used as an
+address, `(%[p])`, with `invalid memory operand`. These at least stop the build.
+
+Consequence: neither a failure nor a pass on the self-hosted backend is evidence. Build tests with LLVM (next section), and
+repeat a strange failure with `-fllvm` before searching for the bug in the code.
+
 ### Two backends: self-hosted for the edit loop, LLVM for test runs
 
-Still true in 0.17.0. The timings below are from 0.16.0. New in 0.17: `-fincremental --watch`
+Still true in 0.17.1. The timings below are from 0.16.0. New in 0.17: `-fincremental --watch`
 makes the self-hosted edit loop near-instant (measured 14 ms and 6 ms per edit of a 10-line
 program, Zig 0.17.0, x86_64 Linux, 8-core machine), while an LLVM build gains nothing from it (a full 2–3 s
-rebuild per edit).
+rebuild per edit). Do not expect that from a large module: on 0.17.1 one HTTP library (x86_64, 8 threads, a few edits) took 92 to 245 s
+per edit with `--watch -fincremental` against 81 s for a one-shot check without a binary. Measure before adopting it.
 
 A Debug build for x86_64 Linux uses the self-hosted backend; every Release mode, and Debug on
 most other targets, uses LLVM. `builtin.zig_backend` says which one built the code
@@ -631,7 +907,7 @@ at that limit.
 
 Which build for what:
 
-- **Editing** ("does it compile", a quick test while typing): the default Debug build.
+- **Editing** ("does it compile"): the default Debug build, or no binary at all (`-fno-emit-bin`), where the backend does not run.
 - **Running tests while iterating**: Debug with LLVM. Same safety checks, faster code.
 - **Before a release**: ReleaseSafe (the mode most programs ship in) and ReleaseFast. Only an
   optimized build shows bugs that depend on inlining (`@frameAddress()`, `@returnAddress()`),
@@ -669,7 +945,7 @@ project's test binary spent 323 of ~344 s of its compile in Sema on 22 such copi
 comptime tables from whole values (`@splat`, `++`, a `@bitCast` of a nested array) instead of
 a store loop, and when one compile is slow, time `-fno-emit-bin` first to split Sema from code
 generation, then look for `@setEvalBranchQuota` next to a comptime loop. The `**` replacement
-recipe in SKILL.md uses the fast form.
+recipe in changes-0.17.md uses the fast form.
 
 ### `std.HashMap` never rehashes away its tombstones
 
@@ -702,6 +978,49 @@ const V = @Vector(32, u8);
 const words: [*]volatile V = @ptrCast(@alignCast(buf.ptr));
 for (0..buf.len / 32) |k| words[k] = @splat(0);
 ```
+
+### `std.Io.Mutex` sleeps at the first contention
+
+Read from the 0.17.1 source (`Io.zig` `Mutex.lockUncancelable`): one compare-and-swap, then a futex wait, with no spinning in between.
+When several threads hold a lock for a few dozen instructions each, every collision costs a sleep and a wake-up. In a
+connection pool (8 tasks, 2 CPUs, `std.Io.Threaded`) trying up to 64 times first took 4000 acquire/release pairs from 1.46 ms to 0.65 ms:
+
+```zig
+fn lockSpinning(m: *std.Io.Mutex, io: std.Io) void {
+    for (0..64) |_| {
+        if (m.tryLock()) return;
+        std.atomic.spinLoopHint();
+    }
+    m.lockUncancelable(io);
+}
+```
+
+Only for short sections that never suspend while holding the lock, and only after a profile shows the time in the kernel's futex code.
+
+### Returning a small error union can stall on its own stores
+
+Measured on 0.17.1 (ReleaseFast, x86_64, a database row decoder). `return if (ok) v else error.E;` and
+`return std.math.cast(T, x) orelse error.E;` build both results in memory field by field, then load the chosen one with a wider
+read, which has to wait for the narrow stores. In that decoder, on one CPU model, the load took 17 to 50 % of the time of a function
+called once per field; profile before applying this elsewhere.
+One `return` per branch removes it:
+
+```zig
+// SLOW in a hot loop
+return if (x == .bool) x.bool else error.TypeMismatch;
+// FAST
+if (x != .bool) return error.TypeMismatch;
+return x.bool;
+```
+
+For a struct result write through an `out: *T` parameter. Sign in a profile: a hot load right after narrower stores to the same stack slot.
+
+### A second caller can slow down the first
+
+LLVM inlines a helper that has one call site and may stop when a second one appears: one decoder lost about 30 % when
+unrelated code began to call the same generic helper, without a change of its own (0.17.1, ReleaseFast). When a benchmark regresses after a
+change elsewhere, look for helpers that now appear as separate symbols in the profile, and mark the small fast path
+`inline fn`. Keep run-time dispatch out of what is inlined into a loop.
 
 ### `?Big = null` and `.{}` memset the whole value
 
@@ -752,6 +1071,22 @@ server (a CA:FALSE leaf signing a certificate for another name was accepted). Co
 - Code that builds its own chain check must reject an issuer without `CA:TRUE`.
 - Separate defects of the same client: see the `readIndirect` entry below (do not use the
   client against untrusted servers).
+
+### std ECDSA on P-256 and P-384 branches on bits of the secret key
+
+Run for this skill on 0.17.1, x86_64, with the secret marked undefined under valgrind: a program whose only point multiplication is
+`KeyPair.fromSecretKey` has conditional jumps on secret-dependent values inside the field addition (`cmovznzU64` in
+`crypto/pcurves/p256/p256_64.zig` and `p384/p384_64.zig`). P-256: ReleaseSafe and ReleaseFast, `-mcpu=x86_64` and
+`x86_64_v3`; P-384: ReleaseFast, `x86_64_v3`. Each ReleaseFast `x86_64_v3` binary has 21 such places. The source computes with a mask; LLVM turns it into a branch
+on the borrow bit. `KeyPair.generate` and signing multiply the base point the same way.
+
+It depends on the rest of the program: where another point is also multiplied (ECDH, a verification) the same harness can come
+out clean, so a clean result in one binary says nothing about another. `X25519.recoverPublicKey` had no such jump in the same test, and
+`Ed25519` only the check that rejects the identity element.
+
+The threat is anyone who can time the signing process: another tenant of the machine, or a client of a server that signs on
+request. Prefer Ed25519 or X25519 where the protocol allows it. Where it demands ECDSA, check the binary that ships, or use an
+implementation made for it (a dependency is the user's decision: ask).
 
 ### `std.mem.find` over secret text is not constant-time
 
@@ -820,7 +1155,7 @@ Checked on 0.16.0. In 0.17.0 fetched packages are also copied into `zig-pkg/` in
 
 ### The self-hosted x86_64 backend cannot encode what the target CPU lacks
 
-Still true in 0.17.0 (same `InvalidInstruction` for `pclmulqdq`, `crc32q`, `aesenc`).
+Still true in 0.17.1 (same `InvalidInstruction` for `pclmulqdq`, `crc32q`, `aesenc`).
 
 A path chosen at run time by a CPUID check (`pclmulqdq`, the SSE4.2 `crc32`, AES-NI, `pshufb`
 in inline asm) is compiled for every x86_64 target. LLVM assembles it for any CPU model; the
@@ -886,6 +1221,13 @@ test "the carry-less multiply path" {
 The same applies to every other gate on such a path: the dispatcher, `available()`-style
 queries and test helpers all test the comptime condition before the run-time one.
 
+### WebAssembly: 64-bit memory is an architecture, tail calls are a CPU feature
+
+Checked on 0.17.1. There is no `memory64` feature: build for `wasm64-freestanding` (LLVM; every `usize` in an export is a BigInt in
+JavaScript, and engines without memory64 refuse the module). `@call(.always_tail, …)` for `wasm32` is a compile error with the
+baseline CPU (`does not support tail calls on target architecture 'wasm32'`): add the feature, `-mcpu=lime1+tail_call`. The
+self-hosted wasm backend has no tail calls at all.
+
 ### One global package cache shared by 0.16 and 0.17
 
 Seen once, cause not isolated: after 0.17 had fetched an archive (an SQLite amalgamation zip)
@@ -894,7 +1236,7 @@ failed with `hash mismatch: manifest declares ... but the fetched package has ..
 `zig-pkg/<hash>/` kept the archive's top-level directory unstripped. Existing 0.16 checkouts
 with a filled `zig-pkg/` were unaffected, and copying the 0.16-unpacked package directory in
 fixed it. While both toolchains are in use, pass a separate `ZIG_GLOBAL_CACHE_DIR=... zig build` per
-toolchain (SKILL.md recommends the shared cache otherwise: that applies when only one toolchain
+toolchain (changes-0.17.md recommends the shared cache otherwise: that applies when only one toolchain
 fetches), or ask the user before changing their environment.
 
 ### Fixed in 0.17.0
@@ -923,8 +1265,13 @@ fetches), or ask the user before changing their environment.
 - **`std.crypto.ff.Error` gained `DivisionByZeroError`** (`crypto/ff.zig:56-59`, raised by
   `divRemPublic` and `gcdPublic`; 0.16 `ff.zig` has no `DivisionByZero`). An `else =>` arm over
   a switch on an ff error set now silently absorbs it; list the arms explicitly.
-- **Soft AES is bitsliced unless `std.options.side_channels_mitigations == .none`**
-  (`crypto/aes/soft.zig:6-8`, `:294`): `optimal_parallel_blocks` is `bitsliced.width` (1 on
+- **Soft AES: the rounds are bitsliced, the key schedule is not.** On a CPU without AES instructions (any
+  `-Dcpu=x86_64` build) encryption is constant-time unless `std.options.side_channels_mitigations == .none`, but
+  `expandKey` still looks key bytes up in an S-box table, and `invert` in a second one (`crypto/aes/soft.zig:491-534`):
+  40 loads with a key-dependent address for one `Aes128.initEnc` reported by valgrind on 0.17.1, ReleaseFast.
+  `sbox_lookup` (`:830`) has a cache-line countermeasure, but with the default `.medium` its stride is two
+  `std.atomic.cache_line` (2 × 128 on x86_64), which covers the whole 256-byte table: the lookup stays a plain one there.
+  Also new (`:6-8`, `:294`): `optimal_parallel_blocks` is `bitsliced.width` (1 on
   0.16), and the software context is large (3024 bytes on s390x, 4112 on mips in a migration
   probe). Code that sizes a buffer from `optimal_parallel_blocks` or asserts
   `@sizeOf(AesCtx)` changes on targets without AES hardware (and in tests of them).
@@ -976,7 +1323,7 @@ Fixed in 0.17.1:
 | `bf93660` | `stack_protector` is not part of the cache key: stale objects after toggling it |
 | `a81a808` | `@shrExact` emitted LLVM `shr_exact` even with safety on, so the exactness check could be optimized away |
 | `388c02e`, `c629ee4` | `Io.net` control-message (cmsg) alignment; `Stream` read after control data |
-| `46173d2`, `a6dddfa` | `Io.net`: IPv6 with an IPv4 tail; `Ip4Address.fromAny` returns `?Ip4Address` |
+| `46173d2`, `a6dddfa` | `Io.net`: IPv6 with an IPv4 tail parses (0.17.0 accepted only `::ffff:a.b.c.d`, so NAT64 `64:ff9b::192.0.2.1` was `ParseFailed`); `Ip4Address.fromAny` returns `?Ip4Address`. **Output changes too:** the IPv6 formatter now prints the RFC 6052 prefix `64:ff9b::/96` with a dotted tail (`64:ff9b::192.0.2.1`; 0.17.0 and glibc `inet_ntop` print `64:ff9b::c000:201`), and it still prints IPv4-compatible `::a.b.c.d` in hex where glibc prints it dotted. Code that must match the C tools' address text cannot rely on std's formatter |
 | `4428d52`, `975d74f` | `Io.Threaded`: `renamePreserve` on kernels without `renameat2` flags; EACCES on file reads |
 | `a4b8ba9` | `std.Io` writer spins on flush when the underlying io keeps failing |
 | `15c1d31` | `std.http` request bodies: POST with an empty body, `discardBody`, bodies on GET/DELETE/OPTIONS |

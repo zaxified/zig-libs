@@ -124,7 +124,7 @@ Remove `volatile` qualifier from pointer.
 ```
 Reinterpret bits as different type. Sizes must match. Return type inferred.
 
-0.17: arrays and vectors behave as little-endian on every target (a `[N]u8` cast is not "the bytes as they lie in memory" on big-endian), `@bitCast` of an extern struct is a compile error in both directions (use `@ptrCast` / `std.mem.bytesToValue`), and a `[N]u8` <-> wider-lane vector or >= 16-byte integer cast (N >= 16) compiles to a byte loop (`[4]u8` <-> `u32` and `[8]u8` <-> `u64` stay a single load). See SKILL.md "Silent changes" and zig-gotchas.md "`@bitCast` between a byte array and wider lanes".
+0.17: arrays and vectors behave as little-endian on every target (a `[N]u8` cast is not "the bytes as they lie in memory" on big-endian), `@bitCast` of an extern struct is a compile error in both directions (use `@ptrCast` / `std.mem.bytesToValue`), and a cast between `[N]u8` (N > 8) and wider lanes, or between bytes and an integer other than `u8`/`u16`/`u32`/`u64` (`u48`, `u96`, `u128`, …), compiles to a byte loop (`[4]u8` <-> `u32` and `[8]u8` <-> `u64` stay a single load). See changes-0.17.md "Silent changes" and zig-gotchas.md "`@bitCast` between a byte array and wider lanes".
 ```zig
 const bits: u32 = @bitCast(@as(f32, 1.0));
 const f: f32 = @bitCast(@as(u32, 0x3f800000));
@@ -532,7 +532,7 @@ const name = @typeName(u32);  // "u32"
 ```zig
 @hasDecl(comptime T: type, comptime name: []const u8) bool
 ```
-Check if type has declaration (const, fn, etc.). **0.17: sees only `pub` declarations**, also from inside the same file (see SKILL.md "Silent changes").
+Check if type has declaration (const, fn, etc.). **0.17: sees only `pub` declarations**, also from inside the same file (see changes-0.17.md "Silent changes").
 ```zig
 if (@hasDecl(T, "init")) { T.init(); }
 ```
@@ -761,7 +761,7 @@ const c = @import("c");
 still exists (the toolchain ships the translator; `.createModule()` gives the module). The
 release notes call it deprecated in favor of the package, but the 0.17.0 std source carries no
 deprecation marker. The built-in step needs no dependency and no network; the package has more
-options: https://codeberg.org/ziglang/translate-c#options (SKILL.md, "Removed syntax and
+options: https://codeberg.org/ziglang/translate-c#options (changes-0.17.md, "Removed syntax and
 builtins", has the details and what was and was not run).
 
 ### @extern

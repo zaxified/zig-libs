@@ -240,7 +240,8 @@ test {
     _ = @import("other_module.zig");
 }
 
-// Force semantic analysis of all declarations (catches unused code errors)
+// Force semantic analysis of the public declarations. NOT covered: generic functions and methods
+// of generic types (they need a test that calls them) and private functions; see zig-gotchas.md
 comptime {
     std.testing.refAllDecls(@This());
 }
@@ -414,6 +415,6 @@ test "arena for test allocations" {
 ```bash
 zig build test                    # Run all tests
 zig test src/lib.zig              # Test single file
-zig test src/lib.zig --test-filter "name"  # Filter by name substring
+zig test src/lib.zig --test-filter "name"  # Filter by name substring (no match: "All 0 tests passed", exit code 0)
 zig build test --summary all      # Show every step and test count
 ```

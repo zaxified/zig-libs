@@ -69,6 +69,9 @@ const stream2 = try addr.connect(io, .{ .mode = .stream });
 defer stream2.close(io);
 ```
 
+Do not set `.timeout` in the connect options: on 0.17.1 it panics with "TODO". A `connectTimeout` that works is in
+zig-gotchas.md, "`IpAddress.connect` with a timeout panics".
+
 ### TCP Server Migration
 
 `net.Address` becomes `Io.net.IpAddress`. `listen` and `accept` require the `io` instance.

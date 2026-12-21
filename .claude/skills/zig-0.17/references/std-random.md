@@ -400,7 +400,7 @@ const MyPrng = struct {
 
 - `DefaultPrng` is `Xoshiro256` - fast, high quality, not cryptographic
 - `DefaultCsprng` is `ChaCha` - cryptographically secure with forward secrecy
-- For crypto: `std.crypto.random` is **removed in 0.16** — use `io.randomSecure(&buf)`. Without an `Io` on Linux, call `std.os.linux.getrandom` in a loop that checks `linux.errno(rc)` and advances by `rc` (SKILL.md, "`std.crypto.random` Removed"); never discard its result
+- For crypto: `std.crypto.random` is **removed in 0.16** — use `io.randomSecure(&buf)`. Without an `Io` on Linux, call `std.os.linux.getrandom` in a loop that checks `linux.errno(rc)` and advances by `rc` (changes-older.md, "`std.crypto.random` Removed"); never discard its result
 - `uintLessThan`/`intRangeLessThan` may reject values (not constant-time)
 - Use biased variants (`*Biased`) for timing-sensitive applications
 - `jump()` on Xoshiro256 advances 2^128 steps for parallel streams

@@ -68,7 +68,7 @@ Every child-process operation needs an `Io` instance. In an executable use `init
 `Io.Threaded` must be given `.environ`: with a bare `.init(gpa, .{})` the child starts with an
 EMPTY environment** (probe on 0.17.0: `/usr/bin/env` printed 108 lines through `init.io` and 0
 lines through a bare `.init(gpa, .{})`). When you build your own `Io.Threaded` (e.g. to put it on
-another allocator), pass `.environ = init.minimal.environ` (and `.argv0`, see SKILL.md "Naming
+another allocator), pass `.environ = init.minimal.environ` (and `.argv0`, see changes-older.md "Naming
 Changes"); without access to `init` (a library test harness) children get an empty environment:
 
 ```zig
@@ -101,6 +101,10 @@ switch (term) {
 `std.process.spawn` takes `std.process.SpawnOptions`; `argv` is the only required
 field. It returns a `std.process.Child`. `child.wait(io)` blocks until the child
 exits, returns its `Term`, and cleans up its resources.
+
+The child inherits the parent's blocked signals, as after any POSIX fork and exec (std does not reset the mask). A parent that
+blocks `SIGTERM` for a `signalfd` starts children that `child.kill(io)` does not stop, and `kill` then waits for them to end
+on their own (run on 0.17.1: 4 s for a `sleep 4`). Block the signal after spawning, or let the child unblock it.
 
 ### Capture Output
 

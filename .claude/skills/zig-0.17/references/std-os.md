@@ -163,7 +163,7 @@ _ = linux.kill(pid, linux.SIG.TERM);
 const linux = std.os.linux;
 
 // The raw wrappers take u32 flags/ops and return the raw syscall result (usize):
-// check it with linux.errno().
+// check it with linux.errno(), never std.posix.errno(): that one reports SUCCESS once libc is linked.
 const epfd_rc = linux.epoll_create1(linux.EPOLL.CLOEXEC);
 if (linux.errno(epfd_rc) != .SUCCESS) return error.EpollCreateFailed;
 const epfd: i32 = @intCast(epfd_rc);

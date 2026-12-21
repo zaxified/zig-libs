@@ -14,7 +14,7 @@ Comprehensive cryptographic primitives: hashing, encryption, signatures, key exc
 | **KEM** | `kem.ml_kem.*` (post-quantum) |
 | **Password** | `pwhash.argon2`, `pwhash.scrypt`, `pwhash.bcrypt`, `pwhash.pbkdf2` |
 | **KDF** | `kdf.hkdf.HkdfSha256`, `kdf.hkdf.HkdfSha512` |
-| **Random** | removed in 0.16 — `io.randomSecure(&buf)`; `std.Random.DefaultCsprng` seeded from it |
+| **Random** | removed in 0.16 — `io.randomSecure(&buf)` (`KeyPair.generate(io)` uses the weaker `io.random`, see zig-gotchas.md); `std.Random.DefaultCsprng` seeded from it |
 | **Utilities** | `secureZero`, `timing_safe.*`, `codecs.*` |
 
 ## Choosing Algorithms
@@ -136,8 +136,10 @@ try Aes256Gcm.decrypt(&decrypted, &ciphertext, tag, associated_data, nonce, key)
 // Returns error.AuthenticationFailed if tag doesn't verify
 ```
 
-0.17.0 on targets without AES hardware: the software AES is bitsliced unless
-`std.options.side_channels_mitigations == .none` (`crypto/aes/soft.zig:6-8,294`), so
+On targets without AES hardware (any `-Dcpu=x86_64` build) the rounds of the software AES are bitsliced unless
+`std.options.side_channels_mitigations == .none` (`crypto/aes/soft.zig:6-8,294`), but the key schedule still
+indexes an S-box table with key bytes (`:491-534`): creating a context is not constant-time there, and the default
+`.medium` countermeasure does not change that on x86_64 (zig-gotchas.md). Also,
 `optimal_parallel_blocks` is larger than 1 and the context is several KB (3024 bytes on s390x
 in a migration probe). See zig-gotchas.md "Known 0.17 library behaviour".
 
@@ -260,7 +262,8 @@ Key lengths:
 ```zig
 const EcdsaP256Sha256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 
-// Generate key pair
+// Generate key pair. P-256 and P-384: not constant-time in optimized x86_64 builds, see
+// zig-gotchas.md "std ECDSA on P-256 and P-384 branches on bits of the secret key"
 const kp = EcdsaP256Sha256.KeyPair.generate(io);
 
 // Sign
