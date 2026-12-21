@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — Review of `calculate`: its rounding of tiny products, the error said first and the signs it takes documented.
 - **2026-12-20** — **Added:** `calculate(s, opts)`, the value of a calculation typed in a number field (`12*3,5`, `(1 200 + 300) / 4`): `+ - * /`,
   parentheses, one sign per operand, the locale's numbers through `parsePrefix`, every step in `Decimal`; `CalculateError` says syntax, division by zero
   or overflow. No names, functions, percent or exponents.

@@ -192,6 +192,42 @@ test "a version that never confirms is taken back and not offered again" {
     try testing.expectEqualStrings("1.1.1", (try u.check(t.a())).?.version);
 }
 
+test "review 2026-12-21: the state file names no file to bring back; confirm deletes only its own" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    {
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        try u.download(&(try u.check(t.a())).?, null);
+        try u.install();
+    }
+    // somebody writes the state: the version before is "victim"
+    const state = try t.read("state/update.json");
+    const at = std.mem.find(u8, state, "shop.1.0.0.old").?;
+    try t.write("state/update.json", try std.mem.concat(t.a(), u8, &.{ state[0..at], "victim", state[at + "shop.1.0.0.old".len ..] }));
+    try t.write("app/victim", "not a program");
+    for (0..3) |_| {
+        var u = try t.updater("1.1.0");
+        defer u.deinit();
+        try testing.expectEqual(.run, try u.begin());
+    }
+    try testing.expectEqualStrings("version 1.1.0", try t.read("app/shop"));
+    try testing.expectEqualStrings("not a program", try t.read("app/victim"));
+    // confirm: the old program goes, files of other owners that look alike stay
+    try t.write("app/shop.config.old", "x");
+    try t.write("app/shop.1.0.old", "x");
+    try t.write("app/shop.bad.old", "x");
+    var u = try t.updater("1.1.0");
+    defer u.deinit();
+    u.confirm();
+    try testing.expect(!t.exists("app/shop.1.0.0.old"));
+    try testing.expect(!t.exists("app/shop.bad.old"));
+    try testing.expect(t.exists("app/shop.config.old"));
+    try testing.expect(t.exists("app/shop.1.0.old"));
+}
+
 test "a file that is another version than its manifest says is installed once" {
     var t: Trial = undefined;
     try t.init();

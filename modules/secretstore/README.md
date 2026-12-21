@@ -32,13 +32,15 @@ _ = try store.delete(id); // false: there was none
 | `Locked` | only with `.prompt = false`: the store is locked and may not ask |
 | `Dismissed` | the user closed the store's window |
 | `BadSecret` | empty, or longer than 2560 bytes (the limit of Windows, kept everywhere) |
+| `BadId` | a service or an account empty, over 513 bytes or with a NUL (checked before any store is asked) |
 | `StoreFailed` | the store refused in another way |
 
 - **The calls wait**, with a locked store for as long as its window is open: never call from the thread
   that draws. `.prompt = false` looks without a window.
 - A secret is bytes. `label` is what the user sees in the store's own window (Linux).
 - Any program of the same user can read what is kept: that is what these stores are. They keep a
-  secret from other users and from a copied disk.
+  secret from other users and from a copied disk. On Linux the secret crosses the user's session bus as it is (the `plain`
+  session of the Secret Service), where such a program could watch it too.
 
 ## Verify
 

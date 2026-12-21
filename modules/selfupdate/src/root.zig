@@ -275,7 +275,10 @@ pub const Updater = struct {
                 u.store(a, &s) catch |e| if (e != error.StateNotKept) return @errorCast(e);
                 return .run;
             } else {
+                // the state file is the user's to write: only a file this
+                // module makes beside the program is brought back
                 const previous = p.previous;
+                const known = u.isOld(previous);
                 try addBad(a, &s, p.version);
                 s.pending = null;
                 // (kept first: a version marked bad and still running is
@@ -284,6 +287,7 @@ pub const Updater = struct {
                     error.StateNotKept => return .run,
                     else => |x| return x,
                 };
+                if (!known) return .run;
                 swapping.back(u.files(), builtin.os.tag == .windows, u.name, previous, try u.beside(a, "bad.old")) catch return .run;
                 return .restart;
             }
@@ -321,11 +325,22 @@ pub const Updater = struct {
         }
         var it = u.place.iterate();
         while (it.next(u.io) catch null) |entry| {
-            const rest = std.mem.cutPrefix(u8, entry.name, u.name) orelse continue;
-            if (rest.len > 5 and rest[0] == '.' and std.mem.endsWith(u8, rest, ".old"))
-                // (on Windows one that still runs stays until the next time)
-                u.place.deleteFile(u.io, entry.name) catch {};
+            // (on Windows one that still runs stays until the next time)
+            if (u.isOld(entry.name)) u.place.deleteFile(u.io, entry.name) catch {};
         }
+    }
+
+    /// A file this module makes beside the program: `<name>.<version>.old`
+    /// (the version before) or `<name>.bad.old`. Nothing else is renamed back
+    /// or deleted (`app.exe.config.old` is somebody else's).
+    fn isOld(u: *const Updater, file: []const u8) bool {
+        const rest = std.mem.cutPrefix(u8, file, u.name) orelse return false;
+        const dotted = std.mem.cutPrefix(u8, rest, ".") orelse return false;
+        const middle = std.mem.cutSuffix(u8, dotted, ".old") orelse return false;
+        if (!goodName(file)) return false;
+        if (std.mem.eql(u8, middle, "bad")) return true;
+        _ = std.SemanticVersion.parse(middle) catch return false;
+        return true;
     }
 
     /// Starts the program again with `args` (without its own name). On POSIX

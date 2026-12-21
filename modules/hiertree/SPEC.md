@@ -37,7 +37,8 @@ Rows with parents as a forest that does not change: built, asked, thrown away. *
 
 ## Limits and refusals
 
-2^32 - 3 rows (an assertion). Memory: 25 bytes for a row, nothing else while building; `link` needs a hash map of the keys meanwhile.
+2^32 - 3 rows (`error.TooManyRows`); a link to a place that is not a row is `error.BadLink` (`build` checks every link before
+it allocates, as links may come from anywhere). Memory: 25 bytes for a row, nothing else while building; `link` needs a hash map of the keys meanwhile.
 
 ## Anchoring
 

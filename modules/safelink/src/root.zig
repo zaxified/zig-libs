@@ -11,7 +11,7 @@
 //!
 //! The text is data, perhaps somebody else's. The result is written anew
 //! from what was understood, never the text passed on: printable ASCII
-//! without quotes, backslashes and angle brackets, a scheme of the kind asked
+//! without quotes (`"` and `'`), backslashes, angle brackets and backticks, a scheme of the kind asked
 //! for, no user name in front of the host, the host as IDNA has it.
 
 const std = @import("std");
@@ -51,7 +51,9 @@ pub const max_text = 2048;
 ///   letters, digits, `-`, `_` (after IDNA), a strict IPv4 or a bracketed
 ///   IPv6 address, a port that is none; spaces, control characters,
 ///   `\ " < > ` and the backtick anywhere. Other characters of the path are
-///   percent-encoded where RFC 3986 wants it.
+///   percent-encoded where RFC 3986 wants it, and `'` too (as WHATWG does in
+///   the query of an `http(s)` URL), so that no quote of either kind reaches
+///   the result.
 /// - `email`: one `local@domain`, a dot-atom without quotes and comments, a
 ///   domain with a dot; a `mailto:` in front is taken off and its escapes read. Header fields
 ///   (`?cc=…`) are refused, not dropped.
@@ -81,7 +83,10 @@ pub fn target(gpa: Allocator, kind: Kind, text: []const u8) Allocator.Error!?[]u
 }
 
 /// Whether `url` has the form `target` writes: for the code that starts the
-/// program, as the last look before it. Says which kind it is.
+/// program, as the last look before it. Says which kind it is. A look at the
+/// form only (the scheme, the characters, no user name, one `@` of an
+/// address, the count of a number's digits): the host, the port and the
+/// escapes are `target`'s to check, so pass only what `target` wrote.
 pub fn isTarget(url: []const u8) ?Kind {
     if (url.len > 8 * max_text) return null;
     for (url) |ch| if (!plainAscii(ch)) return null;
@@ -94,17 +99,31 @@ pub fn isTarget(url: []const u8) ?Kind {
                 const a = rest[0 .. std.mem.findAny(u8, rest, "/?#") orelse rest.len];
                 if (a.len == 0 or std.mem.findScalar(u8, a, '@') != null) return null;
             },
-            .email => if (std.mem.countScalar(u8, rest, '@') != 1 or std.mem.findAny(u8, rest, "?&#,;:/") != null) return null,
-            .phone => for (rest, 0..) |ch, i| if (!std.ascii.isDigit(ch) and !(i == 0 and ch == '+')) return null,
+            .email => {
+                const at = std.mem.findScalar(u8, rest, '@') orelse return null;
+                if (std.mem.countScalar(u8, rest, '@') != 1 or std.mem.findAny(u8, rest, "?&#,;:/") != null) return null;
+                if (at == 0 or at + 1 == rest.len) return null;
+            },
+            .phone => {
+                for (rest, 0..) |ch, i| if (!std.ascii.isDigit(ch) and !(i == 0 and ch == '+')) return null;
+                const digits = rest.len - @intFromBool(rest[0] == '+');
+                if (digits < 3 or digits > 20) return null;
+            },
         }
         return x[1];
     }
     return null;
 }
 
+/// Printable ASCII that a web address may hold as typed: `'` is taken (a
+/// name such as O'Brien in a path) and percent-encoded on the way out.
+fn typedAscii(ch: u8) bool {
+    return ch == '\'' or plainAscii(ch);
+}
+
 /// Printable ASCII that cannot end a quoted argument or a tag.
 fn plainAscii(ch: u8) bool {
-    return ch > ' ' and ch < 0x7f and std.mem.findScalar(u8, "\\\"<>`", ch) == null;
+    return ch > ' ' and ch < 0x7f and std.mem.findScalar(u8, "\\\"'<>`", ch) == null;
 }
 
 const blanks = [_][]const u8{ " ", "\t", "\r", "\n", "\u{00A0}", "\u{202F}" };
@@ -131,7 +150,7 @@ fn withoutScheme(t: []const u8, scheme: []const u8) []const u8 {
 }
 
 fn web(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error!bool {
-    for (t) |ch| if (ch < 0x80 and !plainAscii(ch)) return false;
+    for (t) |ch| if (ch < 0x80 and !typedAscii(ch)) return false;
     if (!std.unicode.utf8ValidateSlice(t)) return false;
     var rest = t;
     var bare = false;
@@ -153,7 +172,7 @@ fn web(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error!b
     while (i < rest.len) : (i += 1) {
         const ch = rest[i];
         const escape = ch == '%' and i + 2 < rest.len and std.ascii.isHex(rest[i + 1]) and std.ascii.isHex(rest[i + 2]);
-        if (escape or (ch < 0x80 and std.mem.findScalar(u8, "%^{|}", ch) == null)) try out.append(gpa, ch) else try percent(gpa, out, ch);
+        if (escape or (ch < 0x80 and std.mem.findScalar(u8, "%^{|}'", ch) == null)) try out.append(gpa, ch) else try percent(gpa, out, ch);
     }
     return true;
 }
@@ -252,10 +271,11 @@ fn email(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error
     var view = std.unicode.Utf8View.initUnchecked(local).iterator();
     while (view.nextCodepointSlice()) |s| {
         if (s.len > 1) {
-            // RFC 6531 lets letters of every language in; controls, spaces
-            // and marks of direction are none
+            // RFC 6531 lets letters of every language in; controls, spaces,
+            // marks of direction and characters that show nothing (fillers,
+            // variation selectors, tags, the joiner of graphemes) are none
             const cp = std.unicode.utf8Decode(s) catch return false;
-            if (cp < 0xA1 or (cp >= 0x2000 and cp <= 0x206F) or cp == 0x3000 or cp == 0xFEFF or cp == 0xAD) return false;
+            if (invisible(cp)) return false;
             for (s) |ch| try percent(gpa, out, ch);
             continue;
         }
@@ -269,6 +289,13 @@ fn email(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error
     }
     try out.append(gpa, '@');
     return host(gpa, out, t[at + 1 ..], true);
+}
+
+fn invisible(cp: u21) bool {
+    return cp < 0xA1 or cp == 0xAD or cp == 0x034F or cp == 0x061C or cp == 0x115F or cp == 0x1160 or
+        cp == 0x1680 or cp == 0x180E or (cp >= 0x2000 and cp <= 0x206F) or cp == 0x3000 or cp == 0x3164 or
+        (cp >= 0xFE00 and cp <= 0xFE0F) or cp == 0xFEFF or cp == 0xFFA0 or (cp >= 0xFFF9 and cp <= 0xFFFC) or
+        (cp >= 0xE0000 and cp <= 0xE0FFF);
 }
 
 fn phone(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error!bool {
@@ -323,7 +350,8 @@ test "web: what is opened" {
         .{ "https://192.168.1.10/a", "https://192.168.1.10/a" },
         .{ "https://[2001:DB8::1]:8443/a", "https://[2001:db8::1]:8443/a" },
         .{ "https://háčky.cz/cesta/žlutá", "https://xn--hky-ela4t.cz/cesta/%C5%BElut%C3%A1" },
-        .{ "https://x.cz/?a=1&b=2;c=(3)'", "https://x.cz/?a=1&b=2;c=(3)'" },
+        .{ "https://x.cz/?a=1&b=2;c=(3)'", "https://x.cz/?a=1&b=2;c=(3)%27" },
+        .{ "https://x.cz/O'Brien", "https://x.cz/O%27Brien" },
         .{ "https://x.cz/a%20b%zz%", "https://x.cz/a%20b%25zz%25" },
         .{ "https://x.cz/{a}|b^", "https://x.cz/%7Ba%7D%7Cb%5E" },
         // the sign of a user name after the host is a character of the path
@@ -421,6 +449,24 @@ test "isTarget: only what target writes" {
         "mailto:", "mailto:a",  "mailto:a@b@c",    "mailto:a@b.cz?cc=x",  "mailto:a@b.cz,c",     "tel:",            "tel:12-3",
         "tel:1+2", "file:///x", "https://x.cz/\"", "https://x.cz/\u{E9}", "-x",                  "ftp://x.cz",
     }) |t| try testing.expect(isTarget(t) == null);
+}
+
+test "review 2026-12-21: no quote of either kind, a number's digits, both sides of an address, invisible letters" {
+    for ([_][]const u8{ "https://x.cz/'", "tel:+", "tel:12", "tel:+123456789012345678901", "mailto:@b.cz", "mailto:a@" }) |t|
+        try testing.expect(isTarget(t) == null);
+    try testing.expectEqual(Kind.phone, isTarget("tel:+123").?);
+    try testing.expectEqual(Kind.phone, isTarget("tel:12345678901234567890").?);
+    try testing.expectEqual(Kind.email, isTarget("mailto:a@b").?);
+    // U+061C arabic letter mark, U+FE0F variation selector, U+E0041 tag, U+3164 hangul filler, U+180E
+    for ([_][]const u8{ "a\u{061C}b@x.cz", "a\u{FE0F}@x.cz", "a\u{E0041}@x.cz", "\u{3164}@x.cz", "a\u{180E}b@x.cz" }) |t| {
+        const got = try target(testing.allocator, .email, t);
+        defer if (got) |g| testing.allocator.free(g);
+        try testing.expect(got == null);
+    }
+    // a letter outside them still passes, percent-encoded
+    const ok = (try target(testing.allocator, .email, "\u{010D}@x.cz")).?;
+    defer testing.allocator.free(ok);
+    try testing.expectEqualStrings("mailto:%C4%8D@x.cz", ok);
 }
 
 test "target: memory running out leaks nothing" {

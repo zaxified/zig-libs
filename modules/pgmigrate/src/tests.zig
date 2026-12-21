@@ -61,6 +61,11 @@ test "the lock is of the component and the table, and never changes" {
     try testing.expect(pgmigrate.lockKey(.{ .table = "ab", .component = "c" }) != pgmigrate.lockKey(.{ .table = "a", .component = "bc" }));
 }
 
+test "the lock while a history table is made is one for all, and never changes" {
+    // SHA-256("pgmigrate\0history table\0"), the first 8 bytes as a little-endian i64 (hashlib)
+    try testing.expectEqual(@as(i64, 159247952021101644), pgmigrate.historyLockKey());
+}
+
 /// SHA-256("pgmigrate\0schema_history\0main"), the first 8 bytes as a
 /// little-endian i64: python3 -c 'import hashlib,struct;
 /// print(struct.unpack("<q", hashlib.sha256(b"pgmigrate\0schema_history\0main").digest()[:8])[0])'
@@ -72,7 +77,10 @@ test "the script: what waits, each after the version before it" {
     try pgmigrate.writeScript(&out.writer, &two, 1, .{ .component = "it's", .app_version = "1.2\\3" });
     const text = out.written();
     try testing.expect(std.mem.find(u8, text, "CREATE TABLE a") == null);
-    try testing.expect(std.mem.find(u8, text, "BEGIN;\n") == null); // not in a transaction
+    try testing.expect(std.mem.find(u8, text, "BEGIN;\nDO ") == null); // not in a transaction
+    // the history table is made in a transaction of its own, under the lock of every component
+    try testing.expect(std.mem.startsWith(u8, text, "\\set ON_ERROR_STOP on\nSET lock_timeout = '5s';\nBEGIN;\nSELECT pg_advisory_xact_lock(159247952021101644);\nCREATE TABLE IF NOT EXISTS \"schema_history\" ("));
+    try testing.expect(std.mem.find(u8, text, "TO PUBLIC;\nCOMMIT;\n") != null);
     try testing.expect(std.mem.find(u8, text, "WHERE component = 'it''s') <> 1 THEN") != null);
     try testing.expect(std.mem.find(u8, text, "VALUES ('it''s', 2, 'index', '") != null);
     try testing.expect(std.mem.find(u8, text, "', true,  E'1.2\\\\3');") != null);

@@ -66,6 +66,11 @@ Beside the program `<program>`: `.new.part` while it is downloaded (locked), `.n
   first drawn window), not after a login.
 - The permissions of the new file are those of the old one; owner, ACL and extended attributes are not
   kept. Where the directory cannot be written `download` says `NotWritable`.
+- Windows: when the program has been renamed away and neither the new file nor the old one can be renamed
+  to its name (a scanner holding both), the name has no file; nothing that runs can mend that, an installer
+  can (`<name>.<version>.old` is the old program). Linux has no such window: one rename over the name.
+- The state file is read as data: only `<name>.<version>.old` and `<name>.bad.old` beside the program are
+  brought back (`begin`) or deleted (`confirm`), whatever the file says (review 2026-12-21).
 
 ## Anchoring
 

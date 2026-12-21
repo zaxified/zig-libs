@@ -71,6 +71,10 @@ const Runner = struct {
     io: std.Io,
     db: []const u8,
     migrations: []const Migration,
+    component: ?[]const u8 = null,
+    /// When set: connected, the runner waits until this many are, then applies.
+    barrier: ?*std.atomic.Value(u32) = null,
+    together: u32 = 0,
     applied: u32 = 0,
     err: ?anyerror = null,
     fault: pgmigrate.Fault = .{},
@@ -81,7 +85,13 @@ const Runner = struct {
             return;
         };
         defer c.close();
-        r.applied = pgmigrate.apply(c, r.migrations, .{}, &r.fault) catch |e| {
+        if (r.barrier) |b| {
+            _ = b.fetchAdd(1, .acq_rel);
+            while (b.load(.acquire) < r.together) std.atomic.spinLoopHint();
+        }
+        var o: pgmigrate.Options = .{};
+        if (r.component) |name| o.component = name;
+        r.applied = pgmigrate.apply(c, r.migrations, o, &r.fault) catch |e| {
             r.err = e;
             return;
         };
@@ -243,6 +253,30 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         }
         check(total == 5, "50 programs applied {d}", .{total});
         check(try count(c, "SELECT count(*) FROM schema_history") == 5, "history of 50 programs", .{});
+    }
+
+    step("20 components at once");
+    {
+        // each its own lock, one history table that none of them finds: its creation must not
+        // make one of them fail (found by review 2026-12-21: 23505/42P07 from concurrent
+        // CREATE TABLE IF NOT EXISTS)
+        const c = try x.fresh("comps");
+        defer c.close();
+        const one = [_]Migration{try Migration.parse(.{ .file = "0001_one.sql", .sql = "SELECT pg_sleep(0.05)" })};
+        var names: [20][8]u8 = undefined;
+        var rs: [20]Runner = undefined;
+        var ts: [20]std.Thread = undefined;
+        var ready: std.atomic.Value(u32) = .init(0);
+        for (&rs, &ts, &names, 0..) |*r, *t, *nb, i| {
+            r.* = .{ .port = server.port, .gpa = gpa, .io = io, .db = "comps", .migrations = &one, .component = try std.mem.print(nb, "c{d}", .{i}), .barrier = &ready, .together = rs.len };
+            t.* = try std.Thread.spawn(.{}, Runner.run, .{r});
+        }
+        for (&rs, &ts) |*r, t| {
+            t.join();
+            if (r.err) |e| check(false, "a component: {t} {s} {s}", .{ e, &r.fault.sqlstate, r.fault.message() });
+            check(r.err != null or r.applied == 1, "a component applied {d}", .{r.applied});
+        }
+        check(try count(c, "SELECT count(*) FROM schema_history") == 20, "history of 20 components", .{});
     }
 
     step("ended in the middle");

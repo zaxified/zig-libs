@@ -91,7 +91,10 @@ business applications; the `=` is the caller's). Recursive descent over `+ - * /
 per operand. Operands go through `parsePrefix`, so a number means the same as in `parse`; `percent`, `exponent`,
 `parentheses` and `trailing_minus` are switched off, because each would give one text two readings (`5-3`, `2*(3)`). Two signs
 in a row (`--3`) are refused: they are more often a slip than a wish; `2--3` is a difference of a negative number. Arithmetic is
-`Decimal`'s own, a product or a quotient rounded at the 12th place. Three errors, so that a field can say what is wrong.
+`Decimal`'s own, a product or a quotient rounded at the 12th place (a product of two tiny numbers is 0, without an error).
+Three errors, so that a field can say what is wrong; the text is worked out as it is read, so the first one met is the one
+said (`1/0+` is `DivisionByZero`, not a syntax error). Signed operands take `-`, `+` and U+2212 only: a locale whose sign
+begins with a mark of direction (ar, fa, he) is refused, not misread (review 2026-12-21).
 A language of names and functions is not meant to grow here (`pgexpr`, `jinja` have one).
 
 ## Design & invariants — legacy `parseGroupedNumber`

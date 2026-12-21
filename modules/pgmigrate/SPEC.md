@@ -33,6 +33,10 @@ reading files or clocks for the caller, backups. **Not now:** other databases, a
   add a switch for it). The key is one `bigint` from SHA-256 of the table and the component, a space
   apart from the application's own two-key locks. It must never change: programs of different ages have
   to meet at it (pinned by a test).
+- **The history table is made under a lock of its own**, one number for every table and component, held
+  by the transaction that makes it (`historyLockKey`): two components meet at one table with two different
+  run locks, and two `CREATE TABLE IF NOT EXISTS` at once make one of them fail (23505 on `pg_type`). Found
+  by the review of 2026-12-21, reproduced by 20 components started at once against the pinned server.
 - **No "dirty" mark.** The file and its row of the history are one transaction, so a failure leaves
   nothing. golang-migrate needs the mark because it has no such transaction.
 - **A file outside a transaction is one statement**, held to that by the extended protocol (42601
@@ -71,4 +75,6 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
 ## Backlog / deferred
 
 - A fuzz harness of `Migration.parse` (names, directives).
+- A caller's `search_path` (or another of the four settings) longer than 256 bytes is `BadOption`; a heap copy
+  would lift it (review 2026-12-21).
 - `pg_stat_activity` of the one that holds the lock, so that the waiting program can say who it is.

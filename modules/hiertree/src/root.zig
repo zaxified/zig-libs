@@ -56,8 +56,17 @@ pub const Link = enum(u32) {
     }
 };
 
-/// The most rows `build` takes.
+/// The most rows `build` and `link` take.
 pub const max_rows = std.math.maxInt(u32) - 2;
+
+pub const Error = Allocator.Error || error{
+    /// More than `max_rows` rows.
+    TooManyRows,
+    /// `build`: a link names a place that is not among the rows
+    /// (`Link.to(i)` with `i >= links.len`). `link`: `keys` and `parents`
+    /// differ in length.
+    BadLink,
+};
 
 pub const Kind = enum(u8) {
     root,
@@ -72,8 +81,9 @@ pub const Kind = enum(u8) {
 /// Links of rows whose parents are known by key. A parent equal to no key is
 /// `.missing`, a null one `.none`; of equal keys the first row counts. Free it
 /// with `gpa`.
-pub fn link(gpa: Allocator, keys: []const []const u8, parents: []const ?[]const u8) Allocator.Error![]Link {
-    std.debug.assert(keys.len == parents.len and keys.len <= max_rows);
+pub fn link(gpa: Allocator, keys: []const []const u8, parents: []const ?[]const u8) Error![]Link {
+    if (keys.len != parents.len) return error.BadLink;
+    if (keys.len > max_rows) return error.TooManyRows;
     const out = try gpa.alloc(Link, keys.len);
     errdefer gpa.free(out);
     var at: std.StringHashMapUnmanaged(u32) = .empty;
@@ -87,11 +97,14 @@ pub fn link(gpa: Allocator, keys: []const []const u8, parents: []const ?[]const 
     return out;
 }
 
-/// The rows as a forest. `links[i]` is the parent of row `i`, less than
-/// `links.len`. Free it with `Forest.deinit`.
-pub fn build(gpa: Allocator, links: []const Link) Allocator.Error!Forest {
-    std.debug.assert(links.len <= max_rows);
+/// The rows as a forest. `links[i]` is the parent of row `i`; a place not
+/// among the rows is `error.BadLink`, checked before anything is allocated
+/// (links may come from anywhere: `Link.to` and `@fromBackingInt` check
+/// nothing). Free it with `Forest.deinit`.
+pub fn build(gpa: Allocator, links: []const Link) Error!Forest {
+    if (links.len > max_rows) return error.TooManyRows;
     const n: u32 = @intCast(links.len);
+    for (links) |l| if (l.row()) |p| if (p >= n) return error.BadLink;
     var f: Forest = .{ .parents = &.{}, .kinds = &.{}, .depths = &.{}, .order = &.{}, .place = &.{}, .ends = &.{} };
     errdefer f.deinit(gpa);
     f.parents = try gpa.alloc(?u32, n);
@@ -416,6 +429,16 @@ test "nothing, a long chain, a star" {
     var star = try build(testing.allocator, links);
     defer star.deinit(testing.allocator);
     for (star.order, 0..) |row, i| try testing.expectEqual(i, row);
+}
+
+test "a link to a place that is not among the rows is refused" {
+    try testing.expectError(error.BadLink, build(testing.allocator, &.{Link.to(5)}));
+    try testing.expectError(error.BadLink, build(testing.allocator, &.{ .none, Link.to(2) }));
+    // the highest place that is a row still is one
+    var f = try build(testing.allocator, &.{ Link.to(1), .none });
+    defer f.deinit(testing.allocator);
+    try testing.expectEqual(@as(?u32, 1), f.parents[0]);
+    try testing.expectError(error.BadLink, link(testing.allocator, &.{ "a", "b" }, &.{null}));
 }
 
 test "out of memory" {

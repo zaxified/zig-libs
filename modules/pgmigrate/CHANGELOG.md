@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — Review: the history table is made under `historyLockKey`, a lock of the transaction shared by
+  every component (two components on a new database failed with 23505 before); `Fault` carries the server's error only
+  when the server refused the file; the run's end rolls back an open transaction before it unlocks and restores the
+  settings; `writeScript` makes the history table in a transaction of its own.
 - **2026-12-20** — New module: PostgreSQL schema versions carried by the program — `list` (files
   checked at compile time), `inspect` (current, pending, newer, unmanaged, differs), `apply` (one
   session-level advisory lock, a transaction per file, `no-transaction` files, retries when a table is

@@ -43,6 +43,11 @@ pub const Id = struct {
 /// everywhere, so that a program behaves the same.
 pub const max_secret = 2560;
 
+/// Windows takes a user name of at most 513 characters
+/// (CRED_MAX_USERNAME_LENGTH); a service and an account each at most this
+/// many bytes, the same everywhere.
+pub const max_id = 513;
+
 pub const Error = Allocator.Error || error{
     /// There is no store: no session bus (a server, SSH, a container), or
     /// nobody on it who keeps secrets.
@@ -53,11 +58,16 @@ pub const Error = Allocator.Error || error{
     Dismissed,
     /// Longer than `max_secret`, or empty.
     BadSecret,
+    /// A service or an account that is empty, longer than `max_id` bytes,
+    /// or holds a NUL (Windows would cut the name there, and two ids would
+    /// meet).
+    BadId,
     /// The store failed in another way.
     StoreFailed,
 };
 
 /// Wipes and frees what `get` returned.
+// secret-api-ok: it is the wipe itself; no secret passes through its own frame.
 pub fn free(gpa: Allocator, secret: []u8) void {
     std.crypto.secureZero(u8, secret);
     gpa.free(secret);
@@ -73,6 +83,7 @@ pub const Store = struct {
 
     /// The secret (`free` it), null when none is kept under `id`.
     pub fn get(s: Store, gpa: Allocator, id: Id) Error!?[]u8 {
+        try checkId(id);
         return switch (builtin.os.tag) {
             .linux => service.get(s, gpa, id),
             .windows => windows.get(s.gpa, gpa, id),
@@ -82,8 +93,11 @@ pub const Store = struct {
 
     /// Keeps the secret, in place of the one kept under `id`. `label`: what
     /// the user sees in the store's own window.
+    // secret-api-ok: the secret stays the caller's slice; its copies are the message body (heap, wiped by `Body.deinit`),
+    // the connection's buffers (wiped by `Link.close`) and Windows' own (review 2026-12-21: no stack copy on any path).
     pub fn put(s: Store, id: Id, label: []const u8, secret: []const u8) Error!void {
         if (secret.len == 0 or secret.len > max_secret) return error.BadSecret;
+        try checkId(id);
         return switch (builtin.os.tag) {
             .linux => service.put(s, id, label, secret),
             .windows => windows.put(s.gpa, id, secret),
@@ -93,6 +107,7 @@ pub const Store = struct {
 
     /// False: there was none.
     pub fn delete(s: Store, id: Id) Error!bool {
+        try checkId(id);
         return switch (builtin.os.tag) {
             .linux => service.delete(s, id),
             .windows => windows.delete(s.gpa, id),
@@ -101,11 +116,19 @@ pub const Store = struct {
     }
 };
 
+fn checkId(id: Id) error{BadId}!void {
+    for ([_][]const u8{ id.service, id.account }) |x| {
+        if (x.len == 0 or x.len > max_id or std.mem.findScalar(u8, x, 0) != null) return error.BadId;
+    }
+}
+
 // ---- Linux -----------------------------------------------------------------
 
 /// Secret Service API 0.2. The secret crosses the session bus as it is
-/// (algorithm `plain`): the socket is the user's own, and the bus does not
-/// show one client's messages to another.
+/// (algorithm `plain`): the socket is the user's own. A process of the same
+/// user can watch the bus (`dbus-monitor`) and read it, as it can ask the
+/// store itself or read the program's memory; the other algorithm (DH) would
+/// not keep it out either (SPEC "The session is `plain`").
 pub const service = struct {
     const name = "org.freedesktop.secrets";
     const root_path = "/org/freedesktop/secrets";
@@ -224,6 +247,8 @@ pub const service = struct {
         return try gpa.dupe(u8, try c.bytes());
     }
 
+    // secret-api-ok: the secret goes only into the message body on the heap (wiped by `Body.deinit` on every path) and
+    // the bus's write buffer (wiped by `Link.close`); no local holds it (review 2026-12-21).
     pub fn putInto(bus: *dbus.Bus, prompt: bool, id: Id, label: []const u8, secret: []const u8) Failure!void {
         var session = try openSession(bus);
         defer session.deinit(bus.gpa);
@@ -441,6 +466,23 @@ fn targetName(a: Allocator, id: Id) Allocator.Error![]u8 {
 test {
     _ = dbus;
     _ = @import("tests.zig");
+}
+
+test "an id is checked before any store is asked" {
+    const s: Store = .{ .gpa = std.testing.allocator, .io = undefined, .bus = "unix:path=/nonexistent" };
+    const long: [max_id + 1]u8 = @splat('a');
+    for ([_]Id{
+        .{ .service = "", .account = "a" },
+        .{ .service = "a", .account = "" },
+        .{ .service = "a", .account = "b\x00c" },
+        .{ .service = "a\x00", .account = "b" },
+        .{ .service = "a", .account = &long },
+        .{ .service = &long, .account = "a" },
+    }) |id| {
+        try std.testing.expectError(error.BadId, s.get(std.testing.allocator, id));
+        try std.testing.expectError(error.BadId, s.put(id, "x", "secret"));
+        try std.testing.expectError(error.BadId, s.delete(id));
+    }
 }
 
 test targetName {

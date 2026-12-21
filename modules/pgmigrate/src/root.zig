@@ -441,6 +441,17 @@ pub fn lockKey(o: Options) i64 {
     return std.mem.readInt(i64, h.finalResult()[0..8], .little);
 }
 
+/// The number of the lock held while a history table is made: one for every
+/// table and component, because two components of one table hold two
+/// different `lockKey`s, and two `CREATE TABLE IF NOT EXISTS` at once make
+/// the second fail (23505 on `pg_type`, or 42P07). A lock of the transaction
+/// the table is made in; never changes (programs of different ages meet at it).
+pub fn historyLockKey() i64 {
+    var h: Sha256 = .init(.{});
+    h.update("pgmigrate\x00history table\x00");
+    return std.mem.readInt(i64, h.finalResult()[0..8], .little);
+}
+
 /// Session settings the files run with; the caller's come back at the end.
 const Session = struct {
     const names = [_][]const u8{ "search_path", "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout" };
@@ -485,6 +496,9 @@ const Session = struct {
     }
 
     fn end(s: *const Session) void {
+        // an error between BEGIN and COMMIT may leave the transaction open (or
+        // failed): neither the unlock nor the settings would run in it
+        if (s.c.transactionStatus() != .idle) _ = s.c.exec("ROLLBACK", .{}) catch {};
         if (s.locked) {
             var buf: [24]u8 = undefined;
             _ = s.c.exec("SELECT pg_advisory_unlock($1::bigint)", .{ .values = &.{s.key(&buf)} }) catch {};
@@ -576,7 +590,10 @@ fn createHistory(c: *Conn, p: *const Place) Error!void {
     try script(c, w.buffered());
 }
 
+/// The history table, made under `historyLockKey` held for the transaction
+/// the text runs in (one message of several statements is one transaction).
 fn writeHistory(w: *std.Io.Writer, table: []const u8) std.Io.Writer.Error!void {
+    try w.print("SELECT pg_advisory_xact_lock({d});\n", .{historyLockKey()});
     try w.print(
         \\CREATE TABLE IF NOT EXISTS {s} (
         \\    component   text        NOT NULL,
@@ -611,8 +628,9 @@ fn run(s: *Session, p: *const Place, m: *const Migration, fault: ?*Fault) Error!
         left -= 1;
         const t0 = std.Io.Clock.awake.now(c.io);
         return once(s, p, m, t0) catch |e| {
-            var f: Fault = .{};
-            f.set(m, c);
+            var f: Fault = .{ .version = m.version };
+            // the server's last error is that of this file only when the server refused it
+            if (e == error.ServerError) f.set(m, c);
             if (fault) |x| x.* = f;
             if (c.transactionStatus() != .idle) _ = c.exec("ROLLBACK", .{}) catch {};
             const in_use = std.mem.eql(u8, &f.sqlstate, "55P03") or std.mem.eql(u8, &f.sqlstate, "40P01");
@@ -695,8 +713,9 @@ pub fn writeScript(w: *std.Io.Writer, migrations: []const Migration, applied: u3
     var tw: std.Io.Writer = .fixed(&tbuf);
     writeIdent(&tw, o.table) catch return error.BadOption;
     const table = tw.buffered();
-    try w.writeAll("\\set ON_ERROR_STOP on\nSET lock_timeout = '5s';\n");
+    try w.writeAll("\\set ON_ERROR_STOP on\nSET lock_timeout = '5s';\nBEGIN;\n");
     try writeHistory(w, table);
+    try w.writeAll("COMMIT;\n");
     for (migrations[applied..]) |*m| {
         try w.print("\n-- {d:0>4}_{s}\n", .{ m.version, m.name });
         if (m.transaction) try w.writeAll("BEGIN;\n");

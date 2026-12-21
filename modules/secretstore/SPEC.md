@@ -32,7 +32,8 @@ Keychain of macOS, Flatpak's secret portal.
   be a state to look after and a name on the bus.
 - **The session is `plain`.** The other algorithm (DH over a 1024-bit group, AES-128-CBC, not
   authenticated) protects against somebody who reads the user's bus, and that one can ask the store
-  itself. The specification defines both; that GNOME Keyring
+  itself. Who can read it: a process of the same user (`dbus-monitor`, `BecomeMonitor`), which can read the
+  program's memory too; no other user. The specification defines both; that GNOME Keyring
   takes `plain` is anchored below.
 - **Attributes are `service` and `account`**, no `xdg:schema`: a search finds what another program wrote
   with the same two. libsecret finds ours with `DONT_MATCH_NAME`.
@@ -50,7 +51,12 @@ Keychain of macOS, Flatpak's secret portal.
 - A store's window has no timeout: the call ends when the user answers, the bus closes or the task is
   cancelled.
 - On Linux `get` returns the first of several items with the same two attributes (another program may
-  have made them); `put` replaces one, `delete` deletes one.
+  have made them); `put` replaces one, `delete` deletes one. As libsecret's `secret_password_lookup` and
+  `secret_password_store`: `get` and `delete` look in every collection, `put` writes into the default one,
+  so an item under the same id in another collection can answer `get` after a `put` (go-keyring and
+  python-keyring search the collection they write to; review 2026-12-21, kept, Backlog).
+- An id is a service and an account of 1 to 513 bytes (`max_id`, Windows' limit of a user name), without
+  a NUL: `BadId` on every system, before the store is asked.
 - `std.Io.net.UnixAddress.connect` of Zig 0.17.1 connects to a wrong abstract name (it counts a NUL after
   it); abstract addresses go through the system calls here.
 - Messages over 1 MiB are refused.
@@ -66,6 +72,8 @@ anchored: Windows (compiled, never run), KWallet, KeePassXC.
 
 ## Backlog / deferred
 
+- Search only the default collection (`Collection.SearchItems` on the alias), as go-keyring does, when a
+  consumer meets an item of the same id in a second collection (review 2026-12-21).
 - Run the Windows half on Windows.
 - KWallet (`ksecretd`) and KeePassXC in the interop program: both want a display for their first window.
 - A fuzz harness of `Bus.receive` (the unit test damages every byte of one conversation).
