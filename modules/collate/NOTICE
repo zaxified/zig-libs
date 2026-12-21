@@ -18,7 +18,9 @@ https://github.com/unicode-org/cldr, tag release-46), and from `PropList.txt`,
 ranges of the implicit weights of UTS #10 §10.1.3). It is a TRANSFORMED form of
 the data: the collation elements re-encoded as 32-bit words behind a two-stage
 lookup table, the contractions as a sorted list, the implicit-weight classes as
-ranges. The sha256 of every input is in the file's header.
+ranges. The sha256 of every input is in the file's header. The set of DUCET
+tertiary weights ICU marks uppercase (`upper_tertiaries`) is derived from
+`common/uca/FractionalUCA.txt` of the same release.
 
 ## CLDR tailorings — `src/tailorings.zig`
 
@@ -26,7 +28,9 @@ ranges. The sha256 of every input is in the file's header.
 default) collation rules of `common/collation/*.xml` and the parentLocales of
 `common/supplemental/supplementalData.xml`, CLDR release 46: the rules are
 applied to the root collation and stored as resolved weights per tailored
-string, not as rule text.
+string, not as rule text. The script reordering ranges (`[reorder]`) are derived
+from the script groups ("first primary" lines) of `common/uca/FractionalUCA.txt`,
+CLDR release 46.
 
 ## CLDR conformance tests — `src/testdata/collation_test_*.txt`
 

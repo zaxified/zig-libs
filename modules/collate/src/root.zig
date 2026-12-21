@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 
 //! collate — language-sensitive string order: the Unicode Collation Algorithm (UTS #10) over
-//! the CLDR root collation, with the CLDR tailorings ICU 76 applies, for 44 locales (Czech "ch" after "h",
-//! "č" after "c"; Slovak, Polish, Hungarian, Spanish "ñ", the Nordic and Baltic orders …).
+//! the CLDR root collation, with the CLDR tailorings ICU 76 applies, for 94 locales (Czech "ch" after "h",
+//! "č" after "c"; Slovak, Polish, Hungarian, Spanish "ñ", the Nordic and Baltic orders; Russian,
+//! Greek, Hebrew, Hindi … with their own script first; Danish uppercase first; French Canadian accents …).
 //!
 //!     const c = try collate.Collator.init("cs-CZ", .{});
 //!     c.compare("chata", "hrad") // .gt: in Czech "ch" is a letter after "h"
@@ -27,21 +28,27 @@
 //! before "Faktura 10", ICU's `UCOL_NUMERIC_COLLATION`.
 //!
 //! A locale is a BCP 47 tag or a POSIX name (`cs`, `cs-CZ`, `cs_CZ.UTF-8`, `nb-NO`); unknown
-//! languages sort as root, as in ICU. CLDR tailorings that need rules this module does not
-//! apply yet (`[reorder]` script order for Cyrillic, Greek, Arabic …; `caseFirst` for Danish;
-//! French Canadian backwards accents; Chinese pinyin/stroke and Japanese) are refused with
-//! `error.UnsupportedLocale` instead of being sorted as root; `unsupportedLocales` lists them.
+//! languages sort as root, as in ICU. A tailoring's settings apply as in ICU: `[reorder]` (the
+//! locale's scripts before Latin, by ICU's script groups), `[caseFirst upper]` (Danish, Maltese),
+//! `[backwards 2]` (French Canadian), `[suppressContractions]` (Serbian, Macedonian …);
+//! `case_first` and `backwards` set them for any locale. CLDR tailorings that need rules this
+//! module does not apply (Chinese pinyin/stroke, Japanese, Korean Hanja; Arabic's `[before 2]`,
+//! Burmese, Thai, Church Slavonic) are refused with `error.UnsupportedLocale` instead of being sorted as root;
+//! `unsupportedLocales` lists them.
 //!
-//! CLDR also tailors aa, bal, sa, ssy, vo and wae, but ICU 76 ships no data for them and sorts
-//! them as root; so does this module (`not_in_icu`), so that a client agrees with the server.
+//! CLDR also tailors aa, bal, dz, sa, ssy, vo and wae, but ICU 76 sorts them as root; so does
+//! this module (`not_in_icu`), so that a client agrees with the server. kk-Arab gets the kk order,
+//! as in ICU 76.
 //!
-//! Three places where ICU (and so PostgreSQL) answers differently: ICU's
+//! Four places where ICU (and so PostgreSQL) answers differently: ICU's
 //! default `normalization = off` does not reorder marks typed out of canonical order (text that
 //! is not FCD; PostgreSQL collations with `-u-kk-true` agree with this module), and
 //! `ucol_strcoll` with `alternate = shifted` compares what follows an identical prefix without
 //! the "after a variable" context, so a mark after "x'U+0001" can count there although ICU's
 //! own sort key ignores it; and with `-u-kn` in a tailored locale it can compare from the middle
-//! of a number written in digits outside ASCII. This module follows UTS #10 and ICU's sort keys.
+//! of a number written in digits outside ASCII; with backwards accents it compares what follows
+//! an identical prefix alone (pa-u-kb: U+0A3C < U+0A3C U+0A70 there, > in ICU's sort keys). This
+//! module follows UTS #10 and ICU's sort keys.
 //!
 //! Input is UTF-8; an ill-formed sequence counts as U+FFFD per maximal subpart (ICU does the
 //! same). Nothing allocates except `sortKeyAlloc`.
@@ -55,7 +62,7 @@ const tl = @import("tailorings.zig");
 pub const not_in_icu = tl.not_in_icu;
 
 pub const meta = .{
-    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 44 locales (cs, sk, pl, hu, es, sv, lt …); compare, sort keys, strength primary…identical, alternate shifted, numbers by value; CLDR 46 = ICU 76",
+    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 94 locales (cs, sk, pl, ru, el, he, hi, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted, numbers by value, script reordering, case first, backwards accents; CLDR 46 = ICU 76",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -79,7 +86,7 @@ pub const Strength = enum {
     /// Plus the fourth level; with `alternate = .shifted` it orders strings that differ only
     /// in ignored spaces and punctuation. With `.non_ignorable` it is the same as tertiary.
     quaternary,
-    /// Plus the code points (NFD) of strings equal at every level.
+    /// Plus the code points (NFD) of strings equal at every level (U+FFFE first, as in ICU).
     identical,
 };
 
@@ -101,7 +108,15 @@ pub const Options = struct {
     /// and "²", "①" or "½" are no digits: they sort after every number. As in ICU, a run longer
     /// than 254 digits after its leading zeros is several numbers of at most 254 digits.
     numeric: bool = false,
+    /// Which case sorts first at the tertiary level; null keeps the locale's own setting (Danish and
+    /// Maltese: uppercase first, every other locale `.off`). ICU `UCOL_CASE_FIRST`, `-u-kf`.
+    case_first: ?CaseFirst = null,
+    /// Accents compare from the end of the string ("cote" < "côte" < "coté" < "côté"); null keeps the
+    /// locale's own setting (French Canadian: true). ICU `UCOL_FRENCH_COLLATION`, `-u-kb`.
+    backwards: ?bool = null,
 };
+
+pub const CaseFirst = tl.CaseFirst;
 
 pub const Error = error{
     /// CLDR tailors the locale with rules this module does not apply (see `unsupportedLocales`).
@@ -131,9 +146,11 @@ pub const Collator = struct {
     /// The collation keywords of a `-u-` extension are applied as ICU applies them, and win over
     /// `options` (the name is the more specific: PostgreSQL's ICU collations carry them, e.g.
     /// `und-u-ks-level2`): `ks` (`level1`…`level4`, `identic`) sets the strength, `ka` (`noignore`,
-    /// `shifted`) the alternate handling, `kn` (`true`, `false`; no value is `true`) `numeric`.
-    /// Keywords naming a setting this module does not apply are `UnsupportedLocale`, never
-    /// approximated: `co` other than `standard`, `kf`, `kc`, `kb`, `kh` other than `false`, `kr`, `kv` other than `punct`, `vt`. Other
+    /// `shifted`) the alternate handling, `kn` (`true`, `false`; no value is `true`) `numeric`,
+    /// `kf` (`upper`, `lower`, `false`) `case_first`, `kb` (`true`, `false`; no value is `true`)
+    /// `backwards`. Keywords naming a setting this module does not apply are `UnsupportedLocale`,
+    /// never approximated: `co` other than `standard`, `kc`, `kh` other than `false`, `kr`, `kv`
+    /// other than `punct`, `vt`. Other
     /// `-u-` keys (`ca`, `nu`, …), `-t-` and `-x-` (`cs-CZ-x-icu`) do not change the order and are
     /// ignored. ICU's `@key=value` form takes only `collation=standard`; a glibc modifier
     /// (`@euro`) is ignored.
@@ -157,6 +174,19 @@ pub const Collator = struct {
         const top = self.topLevel();
         var level: u3 = 1;
         while (level <= top) : (level += 1) {
+            if (level == 2 and self.backwards()) {
+                var ba: Backwards = .{ .c = &self, .s = a };
+                var bb: Backwards = .{ .c = &self, .s = b };
+                while (true) {
+                    const wa = ba.next();
+                    const wb = bb.next();
+                    if (wa == null and wb == null) break;
+                    if (wa == null) return .lt;
+                    if (wb == null) return .gt;
+                    if (wa.? != wb.?) return std.math.order(wa.?, wb.?);
+                }
+                continue;
+            }
             var ia: Iter = .init(&self, a);
             var ib: Iter = .init(&self, b);
             while (true) {
@@ -189,13 +219,18 @@ pub const Collator = struct {
         var level: u3 = 1;
         while (level <= top) : (level += 1) {
             if (level > 1) try w.splatByteAll(0, levelWidth(level - 1));
+            if (level == 2 and self.backwards()) {
+                var bw: Backwards = .{ .c = &self, .s = s };
+                while (bw.next()) |wt| try writeWeight(w, wt, levelWidth(level));
+                continue;
+            }
             var it: Iter = .init(&self, s);
             while (it.nextWeight(level)) |wt| try writeWeight(w, wt, levelWidth(level));
         }
         if (self.options.strength == .identical) {
             try w.splatByteAll(0, levelWidth(top));
             var n: Nfd = .{ .s = s };
-            while (n.next()) |cp| try writeWeight(w, cp, 3);
+            while (n.next()) |cp| try writeWeight(w, identicalWeight(cp), 3);
         }
     }
 
@@ -205,6 +240,18 @@ pub const Collator = struct {
         defer aw.deinit();
         self.sortKey(&aw.writer, s) catch return error.OutOfMemory;
         return aw.toOwnedSlice();
+    }
+
+    /// The case order in effect: the options', else the locale's.
+    fn caseFirst(self: Collator) CaseFirst {
+        if (self.options.case_first) |cf| return cf;
+        return if (self.tailoring) |t| t.case_first else .off;
+    }
+
+    /// Whether secondary weights compare from the end: the options', else the locale's.
+    fn backwards(self: Collator) bool {
+        if (self.options.backwards) |b| return b;
+        return if (self.tailoring) |t| t.backwards else false;
     }
 
     fn topLevel(self: Collator) u3 {
@@ -290,7 +337,8 @@ fn applyKeyword(key: []const u8, value: ?[]const u8, values: usize, opts: *Optio
         if (values > 0) return;
         // a key without a value means `true`
         if (eq(key, "kn")) opts.numeric = true;
-        for ([_][]const u8{ "co", "ks", "ka", "kf", "kc", "kb", "kh", "kr", "kv", "vt" }) |k|
+        if (eq(key, "kb")) opts.backwards = true;
+        for ([_][]const u8{ "co", "ks", "ka", "kf", "kc", "kh", "kr", "kv", "vt" }) |k|
             if (eq(key, k)) return error.UnsupportedLocale;
         return;
     }
@@ -310,7 +358,14 @@ fn applyKeyword(key: []const u8, value: ?[]const u8, values: usize, opts: *Optio
         opts.alternate = if (eq(v, "noignore")) .non_ignorable else if (eq(v, "shifted")) .shifted else return error.UnsupportedLocale;
     } else if (eq(key, "kn")) {
         opts.numeric = if (eq(v, "true")) true else if (eq(v, "false")) false else return error.UnsupportedLocale;
-    } else if (eq(key, "kf") or eq(key, "kc") or eq(key, "kb") or eq(key, "kh")) {
+    } else if (eq(key, "kf")) {
+        opts.case_first = if (eq(v, "upper")) .upper else if (eq(v, "lower")) .lower else if (eq(v, "false"))
+            .off
+        else
+            return error.UnsupportedLocale;
+    } else if (eq(key, "kb")) {
+        opts.backwards = if (eq(v, "true")) true else if (eq(v, "false")) false else return error.UnsupportedLocale;
+    } else if (eq(key, "kc") or eq(key, "kh")) {
         if (!eq(v, "false")) return error.UnsupportedLocale;
     } else if (eq(key, "kv")) {
         if (!eq(v, "punct")) return error.UnsupportedLocale;
@@ -391,8 +446,15 @@ fn compareNfd(a: []const u8, b: []const u8) std.math.Order {
         if (x == null and y == null) return .eq;
         if (x == null) return .lt;
         if (y == null) return .gt;
-        if (x.? != y.?) return std.math.order(x.?, y.?);
+        if (x.? != y.?) return std.math.order(identicalWeight(x.?), identicalWeight(y.?));
     }
+}
+
+/// A code point's weight at the identical level: its value, except the merge separator U+FFFE,
+/// which sorts before every other code point (after the end of the string), as in ICU's
+/// `compareNFDIter`.
+fn identicalWeight(cp: u21) u32 {
+    return if (cp == 0xFFFE) 0 else @as(u32, cp) + 1;
 }
 
 /// A window of the NFD text: whole canonical segments (a starter and its non-starters,
@@ -456,30 +518,68 @@ const Queue = struct {
 
 // ── collation elements ──────────────────────────────────────────────────────
 
-/// A run-time collation element: p (24 bits) << 40 | s (24) << 16 | t (16). A root weight w
-/// is (w << 8) | 0x80; tailored weights sit in the gaps (`tools/cldr_gen/gen.py`).
+/// A run-time collation element: p (24 bits) << 40 | case (2) << 38 | s (22) << 16 | t (16). A
+/// root weight w is (w << 8) | 0x80, a secondary one (w << 12) | 0x800; tailored weights sit in the
+/// gaps (`tools/cldr_gen/gen.py`). The case is ICU's case bits (0 lower, 1 mixed, 2 upper).
 const Ce = u64;
 
 fn ceP(ce: Ce) u32 {
     return @intCast(ce >> 40);
 }
 fn ceS(ce: Ce) u32 {
-    return @intCast((ce >> 16) & 0xFFFFFF);
+    return @intCast((ce >> 16) & 0x3FFFFF);
 }
 fn ceT(ce: Ce) u32 {
     return @intCast(ce & 0xFFFF);
 }
+fn ceCase(ce: Ce) u32 {
+    return @intCast((ce >> 38) & 3);
+}
 
+/// A primary or tertiary root weight at run time.
 fn widen(w: u32) u32 {
     return if (w == 0) 0 else (w << 8) | 0x80;
 }
 
+/// A secondary root weight at run time (more room: up to 2047 tailored weights after one).
+fn widenS(w: u32) u32 {
+    return if (w == 0) 0 else (w << 12) | 0x800;
+}
+
+const case_upper: Ce = 2 << 38;
+
 fn fromRoot(v: u32) Ce {
     const p = widen(v >> 15);
-    const s = widen((v >> 6) & 0x1FF);
-    const t = widen((v >> 1) & 0x1F);
-    return (@as(Ce, p) << 40) | (@as(Ce, s) << 16) | t;
+    const s = widenS((v >> 6) & 0x1FF);
+    const t5: u5 = @intCast((v >> 1) & 0x1F);
+    // ICU's case bits of a root element follow from its tertiary weight
+    const upper = (rt.upper_tertiaries >> t5) & 1 != 0;
+    return (@as(Ce, p) << 40) | (if (upper) case_upper else 0) | (@as(Ce, s) << 16) | widen(t5);
 }
+
+/// `ce`'s primary weight after the locale's `[reorder]`. The second element of an implicit
+/// weight and the digits of a number (no secondary weight) are not a script's and keep theirs.
+fn reordered(moves: []const tl.Reorder, ce: Ce) u32 {
+    const p = ceP(ce);
+    if (ceS(ce) == 0) return p;
+    const hi = p >> 8;
+    for (moves) |m| if (hi >= m.lo and hi <= m.hi) return ((hi - m.lo + m.to) << 8) | (p & 0xFF);
+    return p;
+}
+
+/// `ce`'s tertiary weight under `case_first` (ICU's CollationCompare): the case bits ahead of the
+/// weight, uppercase first by inverting them; a tertiary element (no primary, no secondary weight)
+/// counts as one more than uppercase there.
+fn cased(case_first: CaseFirst, ce: Ce) u32 {
+    const t = ceT(ce);
+    if (t == 0 or case_first == .off) return t;
+    const c = ceCase(ce);
+    const rank = if (case_first == .lower) c else if (ceS(ce) == 0) c + 1 else c ^ 3;
+    return (rank << 14) | t;
+}
+
+/// The primary of U+FFFE, which splits a string into segments for `backwards`.
+const merge_separator: u32 = widen(rt.ces[rootEntry(0xFFFE) >> 8] >> 15);
 
 const var_lo: u32 = @as(u32, rt.variable_lo) << 8;
 const var_hi: u32 = (@as(u32, rt.variable_hi) << 8) | 0xFF;
@@ -508,13 +608,19 @@ fn lookup(t: ?*const tl.Tailoring, key: []const u21) ?Match {
         if (e == 0) return null;
         return .{ .root = .{ .off = @intCast(e >> 8), .len = @intCast((e >> 1) & 0x1F) } };
     }
-    if (rootEntry(key[0]) & 1 == 0) return null;
+    if (rootEntry(key[0]) & 1 == 0 or suppressed(t, key[0])) return null;
     var it = rootContractions(key[0]);
     while (it.next()) |c| {
         if (std.mem.eql(u21, rt.contraction_cps[c.key_off..][0..c.key_len], key))
             return .{ .root = .{ .off = c.ce_off, .len = c.ce_len } };
     }
     return null;
+}
+
+/// Whether the tailoring suppresses the root contractions that start with `cp`.
+fn suppressed(t: ?*const tl.Tailoring, cp: u21) bool {
+    const tt = t orelse return false;
+    return std.mem.findScalar(u21, tt.suppressed, cp) != null;
 }
 
 fn findTailored(t: *const tl.Tailoring, key: []const u21) ?tl.Entry {
@@ -559,6 +665,69 @@ fn tailoredWith(t: *const tl.Tailoring, first: u21) EntryIter(tl.Entry) {
     return .{ .items = runOf(tl.Entry, t.entries, t.cps, first) };
 }
 
+// ── backwards secondaries (`backwards`) ────────────────────────────────────
+
+/// The secondary weights of a string in the order `backwards` compares them (ICU's
+/// CollationCompare): each segment between merge separators from its end, the separator after it
+/// as weight 1 (below every secondary weight, so a shorter segment sorts first). No allocation: a
+/// chunk of a segment is loaded by reading the string again from its start.
+const Backwards = struct {
+    c: *const Collator,
+    s: []const u8,
+    /// The current segment: its first weight, and where it ends (null: not found yet), as indexes
+    /// into the forward sequence of `Iter.nextSecondary`.
+    seg: usize = 0,
+    end: ?usize = null,
+    /// Whether the segment ends the string (no separator after it).
+    last: bool = false,
+    /// Weights of the segment not returned yet.
+    left: usize = 0,
+    buf: [chunk]u32 = undefined,
+    buf_lo: usize = 0,
+    buf_n: usize = 0,
+
+    const chunk = 64;
+
+    fn next(self: *Backwards) ?u32 {
+        if (self.end == null) self.scan();
+        if (self.left == 0) {
+            if (self.last) return null;
+            self.seg = self.end.? + 1;
+            self.end = null;
+            return 1;
+        }
+        self.left -= 1;
+        const i = self.seg + self.left;
+        if (i < self.buf_lo or i >= self.buf_lo + self.buf_n) self.load(i);
+        return self.buf[i - self.buf_lo];
+    }
+
+    /// Skip to weight `from` of a new forward pass.
+    fn forward(self: *Backwards, from: usize) Iter {
+        var it: Iter = .init(self.c, self.s);
+        for (0..from) |_| _ = it.nextSecondary();
+        return it;
+    }
+
+    fn scan(self: *Backwards) void {
+        var it = self.forward(self.seg);
+        var n = self.seg;
+        self.last = while (it.nextSecondary()) |w| : (n += 1) {
+            if (w == 1) break false;
+        } else true;
+        self.end = n;
+        self.left = n - self.seg;
+    }
+
+    /// Load the chunk of the segment that ends at weight `i`.
+    fn load(self: *Backwards, i: usize) void {
+        self.buf_lo = @max(self.seg, (i + 1) -| chunk);
+        var it = self.forward(self.buf_lo);
+        self.buf_n = i + 1 - self.buf_lo;
+        for (self.buf[0..self.buf_n]) |*w| w.* = it.nextSecondary().?;
+    }
+};
+
 // ── numbers (`numeric`) ─────────────────────────────────────────────────────
 
 /// Digits of one number (ICU splits a longer run).
@@ -591,9 +760,11 @@ const Iter = struct {
     n: usize = 0,
     i: usize = 0,
     after_variable: bool = false,
+    moves: []const tl.Reorder,
+    case_first: CaseFirst,
 
     fn init(c: *const Collator, s: []const u8) Iter {
-        return .{ .c = c, .s = s };
+        return .{ .c = c, .s = s, .moves = if (c.tailoring) |t| t.reorder else &.{}, .case_first = c.caseFirst() };
     }
 
     fn ensure(self: *Iter, count: usize) bool {
@@ -623,9 +794,9 @@ const Iter = struct {
 
     fn weight(self: *Iter, ce: Ce, level: u3) u32 {
         if (self.c.options.alternate == .non_ignorable) return switch (level) {
-            1 => ceP(ce),
+            1 => reordered(self.moves, ce),
             2 => ceS(ce),
-            3 => ceT(ce),
+            3 => cased(self.case_first, ce),
             else => 0,
         };
         // UTS #10 §4, Shifted (Table 11)
@@ -638,11 +809,21 @@ const Iter = struct {
             if (self.after_variable) return 0;
         } else self.after_variable = false;
         return switch (level) {
-            1 => ceP(ce),
+            1 => reordered(self.moves, ce),
             2 => ceS(ce),
-            3 => ceT(ce),
+            3 => cased(self.case_first, ce),
             else => 0xFFFFFF,
         };
+    }
+
+    /// The next secondary weight that is not zero, 1 for a merge separator (U+FFFE); null at the end.
+    fn nextSecondary(self: *Iter) ?u32 {
+        while (self.nextCe()) |ce| {
+            const w = self.weight(ce, 2);
+            if (ceP(ce) == merge_separator) return 1;
+            if (w != 0) return w;
+        }
+        return null;
     }
 
     /// Match the longest key at the queue's head and load its elements.
@@ -733,7 +914,7 @@ const Iter = struct {
             self.ces[self.n] = @as(Ce, group_base + group) << 40;
             self.n += 1;
         }
-        self.ces[0] = (@as(Ce, number_base + len) << 40) | (@as(Ce, widen(0x20)) << 16) | widen(0x02);
+        self.ces[0] = (@as(Ce, number_base + len) << 40) | (@as(Ce, widenS(0x20)) << 16) | widen(0x02);
         self.i = 0;
     }
 };
@@ -745,7 +926,7 @@ fn longestKeyFrom(t: ?*const tl.Tailoring, first: u21) usize {
         var it = tailoredWith(tt, first);
         while (it.next()) |e| m = @max(m, e.key_len);
     }
-    if (rootEntry(first) & 1 != 0) {
+    if (rootEntry(first) & 1 != 0 and !suppressed(t, first)) {
         var it = rootContractions(first);
         while (it.next()) |c| m = @max(m, c.key_len);
     }
@@ -777,7 +958,7 @@ fn implicit(cp: u21, out: *[40]Ce) usize {
             break;
         }
     }
-    out[0] = (@as(Ce, widen(base)) << 40) | (@as(Ce, widen(0x20)) << 16) | widen(0x02);
+    out[0] = (@as(Ce, widen(base)) << 40) | (@as(Ce, widenS(0x20)) << 16) | widen(0x02);
     out[1] = @as(Ce, widen(bbbb)) << 40;
     return 2;
 }
@@ -799,14 +980,17 @@ test "data bounds the code relies on: decomposition length, combining classes, w
     while (cp < 0xC0) : (cp += 1) {
         if (unitext.decomposition(cp)) |dc| try std.testing.expect(dc.tag != null);
     }
-    // no weight sits on the bounds of the variable range, secondary weights fit 20 bits
+    // no weight sits on the bounds of the variable range; secondary weights fit their 22 bits and
+    // are never 1 (`nextSecondary`'s merge separator); tertiary weights leave the top two bits of
+    // a 16-bit key weight to the case rank (`cased`)
     for (rt.ces) |v| {
         const ce = fromRoot(v);
-        try std.testing.expect(ceS(ce) <= 0xFFFFF);
+        try std.testing.expect(widenS((v >> 6) & 0x1FF) <= 0x3FFFFF);
+        try std.testing.expect(ceS(ce) != 1 and ceT(ce) < 1 << 14);
         try std.testing.expect(ceP(ce) != var_lo and ceP(ce) != var_hi);
     }
     for (&tl.all) |*t| for (t.ces) |ce| {
-        try std.testing.expect(ceS(ce) <= 0xFFFFF);
+        try std.testing.expect(ceS(ce) != 1 and ceT(ce) < 1 << 14);
         try std.testing.expect(ceP(ce) != var_lo and ceP(ce) != var_hi);
     };
 }
@@ -873,4 +1057,5 @@ test {
     _ = @import("unit_test.zig");
     _ = @import("boundary_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("settings_test.zig");
 }

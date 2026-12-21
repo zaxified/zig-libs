@@ -7,7 +7,8 @@
 //! onto an alphabet of tricky fragments (Czech letters, combining marks, cut
 //! multi-byte sequences, 0xFF), or from a pool of whole characters (with
 //! canonically equivalent spellings). Under a random locale, strength,
-//! alternate handling and `numeric` the properties are UTS #10's and the SPEC's:
+//! alternate handling, `numeric`, `case_first` and `backwards` the properties
+//! are UTS #10's and the SPEC's:
 //!   - `compare` is a total preorder: `compare(a, a)` is equal, swapping the
 //!     arguments reverses the answer, and on a triple `<=` and `==` are
 //!     transitive (and `<` with either);
@@ -37,7 +38,7 @@ const testkit = @import("testkit");
 const collate = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property };
+const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -79,6 +80,13 @@ const pool = [_]Pair{
     .{ .a = "0", .b = "0" },
     .{ .a = "2", .b = "2" },
     .{ .a = "1234567", .b = "1234567" },
+    // scripts a [reorder] moves, a contraction some locales suppress, a mixed-case letter, the merge separator
+    .{ .a = "\u{439}", .b = "\u{438}\u{306}" },
+    .{ .a = "\u{3ac}", .b = "\u{3b1}\u{301}" },
+    .{ .a = "\u{1c5}", .b = "\u{1c5}" },
+    .{ .a = "\u{628}", .b = "\u{628}" },
+    .{ .a = "\u{958}", .b = "\u{915}\u{93c}" },
+    .{ .a = "\u{fffe}", .b = "\u{fffe}" },
 };
 
 const strengths = [_]collate.Strength{ .primary, .secondary, .tertiary, .quaternary, .identical };
@@ -179,7 +187,20 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     if (strength == .identical) mark(.identical);
     const numeric = src.value(bool);
     if (numeric) mark(.numeric);
-    const opts: collate.Options = .{ .strength = strength, .alternate = alternate, .numeric = numeric };
+    const case_first: ?collate.CaseFirst = switch (src.index(5)) {
+        0 => .upper,
+        1 => .lower,
+        2 => .off,
+        else => null,
+    };
+    if (case_first != null) mark(.case_first);
+    const backwards: ?bool = switch (src.index(4)) {
+        0 => true,
+        1 => false,
+        else => null,
+    };
+    if (backwards orelse false) mark(.backwards);
+    const opts: collate.Options = .{ .strength = strength, .alternate = alternate, .numeric = numeric, .case_first = case_first, .backwards = backwards };
     const c = try collate.Collator.init(locale_name, opts);
 
     var bufs: [3][40]u8 = undefined;
@@ -259,7 +280,7 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
 
     // a coarser difference survives every finer strength
     for (strengths) |other| {
-        const oc = c.withOptions(.{ .strength = other, .alternate = alternate, .numeric = numeric });
+        const oc = c.withOptions(.{ .strength = other, .alternate = alternate, .numeric = numeric, .case_first = case_first, .backwards = backwards });
         const coarse = if (@backingInt(other) < @backingInt(strength)) oc else c;
         const fine = if (@backingInt(other) < @backingInt(strength)) c else oc;
         const r = coarse.compare(a, b);
@@ -308,7 +329,7 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         for (a) |ch| ascii = ascii and std.ascii.isAlphabetic(ch);
         if (ascii and a.len > 0) {
             for (a, 0..) |ch, i| up[i] = std.ascii.toUpper(ch);
-            const p = c.withOptions(.{ .strength = .primary, .alternate = alternate, .numeric = numeric });
+            const p = c.withOptions(.{ .strength = .primary, .alternate = alternate, .numeric = numeric, .case_first = case_first, .backwards = backwards });
             if (p.compare(a, up[0..a.len]) != .eq) return error.CaseIsAPrimaryDifference;
             mark(.case_property);
         }

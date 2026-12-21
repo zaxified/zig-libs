@@ -91,7 +91,7 @@ pub fn main() !void {
     // 7. A locale whose CLDR rules are not applied is refused, never sorted as root.
     must(collate.unsupportedLocales().len > 0, @src());
     must(collate.tailoredLocales().len > 0, @src());
-    if (collate.Collator.init("ru", .{})) |_| must(false, @src()) else |err| must(err == error.UnsupportedLocale, @src());
+    if (collate.Collator.init("ko", .{})) |_| must(false, @src()) else |err| must(err == error.UnsupportedLocale, @src());
 
     // 8. Numbers inside text by their value: invoice 2 before invoice 10.
     const numeric = cs.withOptions(.{ .numeric = true });

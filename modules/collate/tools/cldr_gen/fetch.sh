@@ -11,7 +11,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 dir="$here/data/$v"
 mkdir -p "$dir/collation" "$here/data/ucd16"
 raw="https://raw.githubusercontent.com/unicode-org/cldr/release-$v"
-for f in allkeys_CLDR.txt CollationTest_CLDR_NON_IGNORABLE_SHORT.txt CollationTest_CLDR_SHIFTED_SHORT.txt; do
+for f in allkeys_CLDR.txt FractionalUCA.txt CollationTest_CLDR_NON_IGNORABLE_SHORT.txt CollationTest_CLDR_SHIFTED_SHORT.txt; do
     curl -sfL --max-time 300 -o "$dir/$f" "$raw/common/uca/$f"
 done
 curl -sfL --max-time 300 -o "$dir/supplementalData.xml" "$raw/common/supplemental/supplementalData.xml"
