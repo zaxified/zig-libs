@@ -195,9 +195,45 @@ pub const Func = enum {
     substr,
     replace,
     starts_with,
+    /// `date_trunc(unit, timestamp)`; the unit is `field`.
+    date_trunc,
 };
 
-pub const Field = enum { year, quarter, month, day, dow, isodow, doy };
+pub const Field = enum {
+    year,
+    quarter,
+    month,
+    day,
+    dow,
+    isodow,
+    doy,
+    week,
+    isoyear,
+    epoch,
+    hour,
+    minute,
+    second,
+    milliseconds,
+    microseconds,
+
+    /// Whether `extract` takes this field of a value of `t` (the server
+    /// refuses the others with 0A000).
+    pub fn of(f: Field, t: Type) bool {
+        return switch (t) {
+            .date => @backingInt(f) <= @backingInt(Field.epoch),
+            .timestamp, .timestamptz => true,
+            .time => @backingInt(f) >= @backingInt(Field.epoch),
+            .interval => switch (f) {
+                .dow, .isodow, .doy, .week, .isoyear => false,
+                else => true,
+            },
+            else => false,
+        };
+    }
+};
+
+/// The units of `date_trunc`.
+pub const Unit = enum { microseconds, milliseconds, second, minute, hour, day, week, month, quarter, year };
 
 pub const When = struct { cond: *const Node, then: *const Node };
 
@@ -234,7 +270,7 @@ pub const Node = struct {
         /// `LIKE`, `ILIKE` (`fold`: both sides through `lower` first).
         like: struct { arg: *const Node, pattern: *const Node, negate: bool, fold: bool = false },
         case: struct { whens: []const When, default: ?*const Node },
-        call: struct { func: Func, args: []const *const Node, field: Field = .year },
+        call: struct { func: Func, args: []const *const Node, field: Field = .year, unit: Unit = .day },
         /// An operand that stands at several places of the tree: computed at
         /// the first one reached, its value then kept in `slot`.
         shared: struct { arg: *const Node, slot: u32 },

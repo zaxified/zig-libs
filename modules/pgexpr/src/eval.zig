@@ -344,7 +344,7 @@ const Ctx = struct {
                 }
                 return if (x.default) |d| c.get(d) else .null;
             },
-            .call => |x| return c.call(x.func, x.args, x.field),
+            .call => |x| return c.call(x.func, x.args, x.field, x.unit),
             .shared => |x| {
                 if (c.slots[x.slot]) |v| return v;
                 const v = try c.get(x.arg);
@@ -551,7 +551,7 @@ const Ctx = struct {
         }
     }
 
-    fn call(c: Ctx, f: ast.Func, args: []const *const Node, field: ast.Field) Error!Value {
+    fn call(c: Ctx, f: ast.Func, args: []const *const Node, field: ast.Field, unit: ast.Unit) Error!Value {
         switch (f) {
             .coalesce => {
                 for (args) |n| {
@@ -637,23 +637,127 @@ const Ctx = struct {
                 return .{ .text = out };
             },
             .starts_with => return .{ .bool = std.mem.startsWith(u8, a.text, b.text) },
-            .extract => {
-                const d = datefmt.epochDayToYmd(a.date);
-                const iso: i64 = datefmt.isoWeekday(a.date);
-                const n: i64 = switch (field) {
-                    .year => if (d.year > 0) d.year else d.year - 1,
-                    .quarter => (d.month - 1) / 3 + 1,
-                    .month => d.month,
-                    .day => d.day,
-                    .isodow => iso,
-                    .dow => @mod(iso, 7),
-                    .doy => a.date - datefmt.ymdToEpochDay(d.year, 1, 1) + 1,
-                };
-                return .{ .numeric = BigDecimal.fromInt(c.a, n) catch return error.OutOfMemory };
-            },
+            .extract => return .{ .numeric = try c.extract(field, a) },
+            .date_trunc => return c.dateTrunc(unit, a),
         }
     }
+
+    /// `extract(field FROM v)`: a `numeric`, with 6 places for `second` and
+    /// `epoch` of a time of day, 3 for `milliseconds` (PostgreSQL 14 and later).
+    fn extract(c: Ctx, field: ast.Field, v: Value) Error!BigDecimal {
+        const us_hour = 3_600 * datetime.usecs_per_sec;
+        const us_min = 60 * datetime.usecs_per_sec;
+        if (v == .interval) {
+            const i = v.interval;
+            const years = @divTrunc(i.months, 12);
+            const months = @rem(i.months, 12);
+            const hours = @divTrunc(i.micros, us_hour);
+            const minutes = @divTrunc(i.micros - hours * us_hour, us_min);
+            const sec_us = i.micros - hours * us_hour - minutes * us_min;
+            return switch (field) {
+                .year => fixed(c.a, years, 0),
+                .quarter => fixed(c.a, @divTrunc(months, 3) + 1, 0),
+                .month => fixed(c.a, months, 0),
+                .day => fixed(c.a, i.days, 0),
+                .hour => fixed(c.a, hours, 0),
+                .minute => fixed(c.a, minutes, 0),
+                .second => fixed(c.a, sec_us, 6),
+                .milliseconds => fixed(c.a, sec_us, 3),
+                .microseconds => fixed(c.a, sec_us, 0),
+                // a year of 365.25 days, a month of 30
+                .epoch => fixed(c.a, @as(i128, years) * 31_557_600 * datetime.usecs_per_sec +
+                    (@as(i128, months) * 30 + i.days) * datetime.usecs_per_day + i.micros, 6),
+                .dow, .isodow, .doy, .week, .isoyear => unreachable,
+            };
+        }
+        // the day (since 1970) and the microseconds into it, on the wall clock
+        const day: i64, const tod: i64 = switch (v) {
+            .date => |d| .{ d, 0 },
+            .time => |t| .{ 0, t },
+            .timestamp => |t| .{ datetime.dayOf(t), t - (datetime.dayOf(t) - datetime.epoch_day) * datetime.usecs_per_day },
+            .timestamptz => |u| blk: {
+                const t = datetime.toLocal(u, try zoneOf(c.row));
+                break :blk .{ datetime.dayOf(t), t - (datetime.dayOf(t) - datetime.epoch_day) * datetime.usecs_per_day };
+            },
+            else => unreachable,
+        };
+        const d = datefmt.epochDayToYmd(day);
+        const iso: i64 = datefmt.isoWeekday(day);
+        const sec_us = @mod(tod, us_min);
+        return switch (field) {
+            .year => fixed(c.a, if (d.year > 0) d.year else d.year - 1, 0),
+            .quarter => fixed(c.a, (d.month - 1) / 3 + 1, 0),
+            .month => fixed(c.a, d.month, 0),
+            .day => fixed(c.a, d.day, 0),
+            .isodow => fixed(c.a, iso, 0),
+            .dow => fixed(c.a, @mod(iso, 7), 0),
+            .doy => fixed(c.a, day - datefmt.ymdToEpochDay(d.year, 1, 1) + 1, 0),
+            .week => fixed(c.a, datefmt.isoWeek(d).week, 0),
+            .isoyear => blk: {
+                const y = datefmt.isoWeek(d).year;
+                break :blk fixed(c.a, if (y > 0) y else y - 1, 0);
+            },
+            .hour => fixed(c.a, @divTrunc(tod, us_hour), 0),
+            .minute => fixed(c.a, @mod(@divTrunc(tod, us_min), 60), 0),
+            .second => fixed(c.a, sec_us, 6),
+            .milliseconds => fixed(c.a, sec_us, 3),
+            .microseconds => fixed(c.a, sec_us, 0),
+            .epoch => switch (v) {
+                .date => fixed(c.a, @as(i128, day) * 86_400, 0),
+                .time => |t| fixed(c.a, t, 6),
+                // a timestamp is read as UTC, a timestamptz is its instant
+                .timestamp, .timestamptz => |t| fixed(c.a, @as(i128, t) + datetime.unix_epoch, 6),
+                else => unreachable,
+            },
+        };
+    }
+
+    /// `date_trunc(unit, v)`: a timestamptz is cut on the session's wall clock;
+    /// from a day up its offset is found again, below that it keeps its own.
+    fn dateTrunc(c: Ctx, unit: ast.Unit, v: Value) Error!Value {
+        const zone: ?*const datetime.Zone = if (v == .timestamptz) try zoneOf(c.row) else null;
+        const t = switch (v) {
+            .timestamp => |t| t,
+            .timestamptz => |u| datetime.toLocal(u, zone.?),
+            else => unreachable,
+        };
+        const day = datetime.dayOf(t);
+        const tod = t - (day - datetime.epoch_day) * datetime.usecs_per_day;
+        const d = datefmt.epochDayToYmd(day);
+        const start_day: i64 = switch (unit) {
+            .microseconds, .milliseconds, .second, .minute, .hour, .day => day,
+            .week => day - (@as(i64, datefmt.isoWeekday(day)) - 1),
+            .month => datefmt.ymdToEpochDay(d.year, d.month, 1),
+            .quarter => datefmt.ymdToEpochDay(d.year, (d.month - 1) / 3 * 3 + 1, 1),
+            .year => datefmt.ymdToEpochDay(d.year, 1, 1),
+        };
+        const step: i64 = switch (unit) {
+            .microseconds => 1,
+            .milliseconds => 1_000,
+            .second => datetime.usecs_per_sec,
+            .minute => 60 * datetime.usecs_per_sec,
+            .hour => 3_600 * datetime.usecs_per_sec,
+            else => datetime.usecs_per_day,
+        };
+        const local = (start_day - datetime.epoch_day) * datetime.usecs_per_day + (if (step < datetime.usecs_per_day) tod - @mod(tod, step) else 0);
+        const r = switch (v) {
+            .timestamp => local,
+            else => if (step < datetime.usecs_per_day)
+                local - (t - v.timestamptz)
+            else
+                datetime.toUtc(local, zone.?) catch |e| return dtErr(e),
+        };
+        const in = datetime.inRange(r) catch |e| return dtErr(e);
+        return if (v == .timestamp) .{ .timestamp = in } else .{ .timestamptz = in };
+    }
 };
+
+/// `n` × 10^-`scale` as a numeric with that display scale.
+fn fixed(a: Allocator, n: i128, scale: i32) Error!BigDecimal {
+    var d = BigDecimal.fromInt(a, n) catch return error.OutOfMemory;
+    d.exponent = -scale;
+    return d;
+}
 
 /// Digits after the point of a quotient, after PostgreSQL's
 /// `select_div_scale`: at least 16 significant digits, estimated from the

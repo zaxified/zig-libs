@@ -88,6 +88,24 @@ EDGES = [
     "replace(t, 'b', 'XY')", "replace(t, '', 'x')", "replace(t, 'abc', '')", "replace('aaaa', 'aa', 'b')", "replace('žluť', 'ť', 't')", "replace(t, 'b')",
     "replace(i, '1', '2')", "replace(v, '_', NULL)",
     "starts_with(t, 'ab')", "starts_with(t, '')", "starts_with(t, 'abcd')", "starts_with(v, 'A')", "starts_with(t)", "starts_with(i, '1')",
+    # extract and date_trunc of the temporal types (2026-12-21)
+    "extract(second from w)", "extract(epoch from w)", "extract(epoch from o)", "extract(hour from o)", "extract(day from o)", "extract(minute from m)",
+    "extract(milliseconds from m)", "extract(microseconds from w)", "extract(epoch from m)", "extract(hour from m)", "extract(year from '10:00'::time)",
+    "extract(hour from '2026-01-01'::date)", "extract(epoch from d)", "extract(week from d)", "extract(isoyear from d)", "extract(week from '2021-01-03'::date)",
+    "extract(isoyear from '2021-01-03'::date)", "extract(isoyear from '0001-01-01'::date)", "extract(week from '0001-01-01 BC'::date)",
+    "extract(epoch from k)", "extract(day from k)", "extract(hour from k)", "extract(second from k)", "extract(dow from interval '1 day')", "extract(week from interval '1 day')",
+    "extract(epoch from interval '1 year')", "extract(epoch from interval '-1 year -1 mon')", "extract(quarter from interval '-5 mons')",
+    "extract(quarter from interval '11 mons')", "extract(month from interval '-14 mons')", "extract(year from interval '-14 mons')",
+    "extract(hour from interval '-1 day -25:30:00.5')", "extract(second from interval '-00:00:01.25')", "extract(minute from interval '100:59:00')",
+    "extract(hour from '24:00'::time)", "extract(second from '23:59:59.999999'::time)", "extract(year from '0044-03-15 10:00 BC'::timestamp)",
+    "extract(hour from '2026-03-29 02:30'::timestamptz)", "extract(hour from '2026-10-25 02:30:00+01'::timestamptz)", "extract(EPOCH from w)",
+    "extract('hour' from w)", "extract(dow from w)", "extract(doy from o)", 
+    "date_trunc('day', o)", "date_trunc('hour', o)", "date_trunc('minute', o)", "date_trunc('week', w)", "date_trunc('quarter', w)", "date_trunc('Month', w)",
+    "date_trunc('year', d)", "date_trunc('day', d)", "date_trunc('second', w)", "date_trunc('milliseconds', '2026-01-01 10:00:00.123456'::timestamp)",
+    "date_trunc('microseconds', w)", "date_trunc('day', '2026-03-29 12:00'::timestamptz)", "date_trunc('hour', '2026-10-25 02:30:00+01'::timestamptz)",
+    "date_trunc('hour', '2026-10-25 02:30:00+02'::timestamptz)", "date_trunc('day', '2026-10-25 02:30:00+01'::timestamptz)",
+    "date_trunc('week', '0001-01-03 BC'::timestamp)", "date_trunc('foo', timestamp '2026-01-01')", "date_trunc('day', i)", "date_trunc('day')",
+    "date_trunc('year', '4714-11-24 BC'::timestamp)", "date_trunc('week', '4714-11-24 00:00 BC'::timestamp)",
     # where a list stops
     "i IN (1 / (i - i), abs(7), 3)", "i IN (1 / (i - i), CASE WHEN true THEN 7 END, 3)", "i IN (i, CASE WHEN 1 / (i - i) > 0 THEN 1 END, 3, 4)",
     "i IN (i, CASE WHEN false THEN 1 ELSE 1 / (i - i) END, 3, 4)", "i IN (i, CASE WHEN true THEN 1 / (i - i) END, 3, 4)",
@@ -122,6 +140,8 @@ EDGES = [
     *[late(x, "interval") for x in ("1 day", "2 hours 30 minutes", "1 year 2 months", "-1 days +02:00:00", "1 week", "1 mon 1 mon", "10:00", "-00:00:01",
                                     "100:00:00", "1 millisecond", "1.5 milliseconds", "2147483648 days", "178956971 years", "1 days -1 hours", "")],
 ]
+FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds"]
+UNITS = ["microseconds", "milliseconds", "second", "minute", "hour", "day", "week", "month", "quarter", "year"]
 SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date", "ts": "timestamp", "tz": "timestamptz", "time": "time", "iv": "interval"}
 
 # A literal stands between \x01 and \x03, its type after \x02: plain() drops the
@@ -198,7 +218,10 @@ class Gen:
             lambda: f"coalesce({self.num(d - 1)}, {self.sub(any_number(), d)})",
             lambda: f"nullif({self.num(d - 1)}, {self.sub(any_number(), d)})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.num(d - 1)}, {self.sub(any_number(), d)})",
-            lambda: f"extract({r.choice(['year', 'quarter', 'month', 'day', 'dow', 'isodow', 'doy'])} from {self.date(d - 1)})",
+            lambda: f"extract({r.choice(['year', 'quarter', 'month', 'day', 'dow', 'isodow', 'doy', 'week', 'isoyear', 'epoch'])} from {self.date(d - 1)})",
+            lambda: f"extract({r.choice(FIELDS)} from {r.choice([self.ts, self.tz])(d - 1)})",
+            lambda: f"extract({r.choice(['hour', 'minute', 'second', 'milliseconds', 'microseconds', 'epoch'])} from {self.time(d - 1)})",
+            lambda: f"extract({r.choice(['year', 'quarter', 'month', 'day', 'hour', 'minute', 'second', 'milliseconds', 'microseconds', 'epoch'])} from {self.iv(d - 1)})",
             lambda: self.case("num", d),
         )
 
@@ -255,6 +278,7 @@ class Gen:
             lambda: f"({self.tz(d - 1)})::timestamp",
             lambda: f"({self.date(d - 1)})::timestamp",
             lambda: f"({self.ts(d - 1)})::timestamp({r.choice('0126')})",
+            lambda: f"date_trunc('{r.choice(UNITS)}', {self.ts(d - 1)})",
             lambda: f"coalesce({self.ts(d - 1)}, {lit(r.choice(TSS))})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.ts(d - 1)}, {self.sub(r.choice(['ts', 'date']), d)})",
             lambda: self.case("ts", d),
@@ -272,6 +296,7 @@ class Gen:
             lambda: f"({self.ts(d - 1)})::timestamptz",
             lambda: f"({self.date(d - 1)})::timestamptz",
             lambda: f"({self.tz(d - 1)})::timestamptz({r.choice('016')})",
+            lambda: f"date_trunc('{r.choice(UNITS)}', {self.tz(d - 1)})",
             lambda: f"coalesce({self.tz(d - 1)}, {lit(r.choice(TZS))})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.tz(d - 1)}, {self.sub(r.choice(['ts', 'date', 'tz']), d)})",
             lambda: self.case("tz", d),

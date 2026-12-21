@@ -82,6 +82,13 @@ rule the client cannot compute is simply not checked early.
   null, as is a constant that cannot be computed (`1 / 0`, `CURRENT_DATE`). A bound is the constant's printed
   text in the comparison's type, so a number stays exact; of two bounds at one end the tighter wins, an
   exclusive one at an equal value. A contradictory range (`> 5 AND < 3`) is returned as it is.
+- **`extract` and `date_trunc`** (2026-12-21): `extract` of a date, a timestamp (a `timestamptz` on the session's
+  wall clock), a time or an interval gives a `numeric` as PostgreSQL 14 and later do: `second` with 6 places,
+  `milliseconds` with 3, `epoch` of an interval with a year of 365.25 days and a month of 30. A field the server
+  refuses for the type (0A000: `hour` of a date, `dow` of an interval) is `Unsupported` when compiled.
+  `date_trunc(unit, v)` takes the ten units from `microseconds` to `year` as a literal; a `timestamptz` is cut on
+  the wall clock, its offset found again from a day up and kept below (the second 02:30 of a night when the clocks
+  go back stays at its own offset), a date is taken as a `timestamptz`, the type the server prefers.
 - **Text functions** (`strpos`, `position(… IN …)`, `substr`, `substring` with `FROM`/`FOR` or commas,
   `replace`, `starts_with`): characters as the server counts them in UTF-8, comparison byte by byte (every
   deterministic collation). A `substring` whose second argument is text is the regular expression form:
@@ -112,7 +119,9 @@ expression. Compared, not committed, 2026-12-19: seeds 11 and 12 against
 2026-12-21, against 17.12: seeds 11 to 13 in Europe/Prague (about 33,500 vectors each), 14 in
 Australia/Lord_Howe (half-hour summer time) and 15 in America/St_Johns (an offset of −3:30), no difference
 (`PGEXPR_ZONE` names the zone). With the text functions, 2026-12-21, against 17.12: seeds 11 and 12 (about
-33,800 vectors each, some 3,000 of them with the new functions), no difference.
+33,800 vectors each, some 3,000 of them with the new functions), no difference. With `extract` and `date_trunc`
+of the temporal types, the same day: seeds 11 and 12 in Europe/Prague, 14 in Australia/Lord_Howe, 15 in
+America/St_Johns (about 34,150 vectors each, some 2,250 of them with the two functions), no difference.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -149,8 +158,8 @@ None.
 
 ## Backlog / deferred
 
-- The rest of the temporal types: `interval * number` and `/`, `extract` and `date_trunc` of a timestamp,
-  `age`, `justify_*`, intervals written with `@`, ISO 8601 or `ago`, zone names inside literals
+- The rest of the temporal types: `interval * number` and `/`, `age`, `justify_*`, `date_trunc` of an interval
+  or with a zone, the other fields of `extract` (`timezone`, `century`, `julian` …), intervals written with `@`, ISO 8601 or `ago`, zone names inside literals
   (`'… Europe/Prague'`), `AT TIME ZONE`.
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.

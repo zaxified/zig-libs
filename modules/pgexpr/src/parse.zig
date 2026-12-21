@@ -1093,7 +1093,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, strpos, position, substr, substring, replace, starts_with };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, strpos, position, substr, substring, replace, starts_with };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1212,6 +1212,28 @@ pub const Parser = struct {
                 try p.textArgs(args);
                 return p.callNode(.bool, .starts_with, args);
             },
+            .date_trunc => {
+                // date_trunc(unit, value [, zone]): the unit a literal here
+                if (args.len == 3) return p.fail(error.Unsupported, "DATE_TRUNC with a time zone");
+                try p.count(args, 2, 2);
+                const u = args[0];
+                if (!u.unknown and u.type != .text) return p.fail(if (u.type == .other) error.Unsupported else error.TypeMismatch, "the unit is a text");
+                if (u.op != .constant or u.op.constant == .null) return p.fail(error.Unsupported, "a unit that is not a literal");
+                var lower: [16]u8 = undefined;
+                const unit_text = u.op.constant.text;
+                if (unit_text.len > lower.len) return p.fail(error.Unsupported, "a unit of DATE_TRUNC the module does not have");
+                const unit = std.meta.stringToEnum(ast.Unit, std.ascii.lowerString(&lower, unit_text)) orelse
+                    return p.fail(error.Unsupported, "a unit of DATE_TRUNC the module does not have");
+                var v = args[1];
+                if (v.unknown) return p.fail(error.Unsupported, "a literal without a type");
+                // a date is taken as a timestamptz, the type the server prefers
+                if (v.type == .date) v = try p.coerce(v, .timestamptz);
+                if (v.type == .interval) return p.fail(error.Unsupported, "DATE_TRUNC of an interval");
+                if (v.type != .timestamp and v.type != .timestamptz) return p.fail(if (v.type == .other) error.Unsupported else error.TypeMismatch, "DATE_TRUNC takes a timestamp");
+                const one = try p.arena.alloc(*const Node, 1);
+                one[0] = v;
+                return p.node(v.type, .{ .call = .{ .func = .date_trunc, .args = one, .unit = unit } });
+            },
             .trim, .extract, .position, .substring => unreachable,
         }
     }
@@ -1313,8 +1335,8 @@ pub const Parser = struct {
         const n = try p.expr(Prec.none);
         try p.need(.rparen);
         if (n.unknown) return p.fail(error.Unsupported, "a literal without a type");
-        if (n.type.isTemporal() and n.type != .date) return p.fail(error.Unsupported, "EXTRACT of a timestamp, a time or an interval");
-        if (n.type != .date) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "EXTRACT takes a date");
+        if (!n.type.isTemporal()) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "EXTRACT takes a date, a timestamp, a time or an interval");
+        if (!field.of(n.type)) return p.fail(error.Unsupported, "a field EXTRACT does not have for this type");
         const args = try p.arena.alloc(*const Node, 1);
         args[0] = n;
         return p.node(.numeric, .{ .call = .{ .func = .extract, .args = args, .field = field } });

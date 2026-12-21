@@ -882,3 +882,15 @@ test "text functions: SUBSTRING with a pattern is refused, the place given" {
     try testing.expectError(error.Unsupported, compile(testing.allocator, "substring(kind similar 'a%' escape '#')", &cols, null));
     try testing.expectError(error.NegativeLength, expectText(null, "substr(kind, 1, -1)", &row));
 }
+
+test "extract and date_trunc: what the module refuses" {
+    const tcols = [_]Column{ .{ .name = "o", .type = .timestamptz }, .{ .name = "k", .type = .interval }, .{ .name = "t", .type = .text } };
+    for ([_][]const u8{
+        "extract(timezone from o)",        "extract(dow from k)",         "date_trunc('day', k)",                        "date_trunc('millennium', o)", "date_trunc(t, o)",
+        "date_trunc('day', '2026-01-01')", "date_trunc('day', o, 'UTC')", "date_trunc('a_unit_longer_than_sixteen', o)",
+    }) |src| {
+        try testing.expectError(error.Unsupported, compile(testing.allocator, src, &tcols, null));
+    }
+    try testing.expectError(error.TypeMismatch, compile(testing.allocator, "date_trunc(1, o)", &tcols, null));
+    try testing.expectError(error.TypeMismatch, compile(testing.allocator, "extract(year from t)", &tcols, null));
+}
