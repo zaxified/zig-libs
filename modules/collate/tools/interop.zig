@@ -13,10 +13,14 @@
 //!     a repertoire made of the locale's tailored strings (ch, dzs, č …), Latin letters in both
 //!     cases, combining marks, spaces and punctuation, digits, Greek, Cyrillic, Han and Hangul;
 //!     each pair is compared by `Collator.compare` and by PostgreSQL with a nondeterministic ICU
-//!     collation (`locale = '<loc>-u-ks-…'`), so the server answers with ICU's own result. Nine
-//!     settings: primary, secondary, tertiary, tertiary shifted, quaternary shifted, identical,
-//!     and numeric order (`kn-true`) at tertiary, quaternary shifted and identical strength, on
-//!     strings with runs of digits (leading zeros, other scripts, up to 520 digits).
+//!     collation (`locale = '<loc>-u-ks-…'`), so the server answers with ICU's own result. Fifteen
+//!     settings: primary, secondary, tertiary, tertiary shifted, quaternary shifted, identical;
+//!     numeric order (`kn-true`) at tertiary, quaternary shifted and identical strength, on
+//!     strings with runs of digits (leading zeros, other scripts, up to 520 digits); case first
+//!     (`kf-upper`, `kf-lower`, `kf-false`); backwards accents (`kb-true` at tertiary and
+//!     quaternary shifted, `kb-false` at secondary). The locale's own settings (`[reorder]`,
+//!     `[caseFirst]`, `[backwards 2]`) apply in every setting that does not override them, and
+//!     the repertoire has a letter of each script a CLDR `[reorder]` names and of its neighbours.
 //!     Half of the pairs are near misses (one unit changed, case flipped, a mark added), the
 //!     other half independent strings.
 //!   - **Refused locales.** Every locale `Collator.init` refuses really is tailored by ICU
@@ -69,6 +73,12 @@ const settings = [_]Setting{
     .{ .name = "numeric", .icu = "kn-true-ks-level3", .options = .{ .numeric = true } },
     .{ .name = "numeric quaternary", .icu = "ka-shifted-kn-true-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted, .numeric = true } },
     .{ .name = "numeric identical", .icu = "kn-true-ks-identic", .options = .{ .strength = .identical, .numeric = true } },
+    .{ .name = "upper first", .icu = "kf-upper-ks-level3", .options = .{ .case_first = .upper } },
+    .{ .name = "lower first", .icu = "kf-lower-ks-level3", .options = .{ .case_first = .lower } },
+    .{ .name = "no case first", .icu = "kf-false-ks-level3", .options = .{ .case_first = .off } },
+    .{ .name = "backwards", .icu = "kb-true-ks-level3", .options = .{ .backwards = true } },
+    .{ .name = "backwards shifted", .icu = "ka-shifted-kb-true-ks-level4", .options = .{ .strength = .quaternary, .alternate = .shifted, .backwards = true } },
+    .{ .name = "forwards", .icu = "kb-false-ks-level2", .options = .{ .strength = .secondary, .backwards = false } },
 };
 
 pub fn main(init: std.process.Init) !u8 {
@@ -125,9 +135,18 @@ pub fn main(init: std.process.Init) !u8 {
         const plain_pairs = try makePairs(arena, prng.random(), units, 1500);
         const digit_pairs = try makeDigitPairs(arena, prng.random(), units, 1500);
         for (settings) |st| {
-            const pairs = if (!st.options.numeric) plain_pairs else if (st.options.strength == .identical) try withoutForeignPrefix(arena, digit_pairs) else digit_pairs;
+            // the locale's own [backwards 2] (fr-CA) or the setting's
+            const backwards = st.options.backwards orelse if (coll.tailoring) |t| t.backwards else false;
+            const pairs = if (st.options.numeric and st.options.strength == .identical)
+                try withoutForeignPrefix(arena, digit_pairs)
+            else if (st.options.numeric)
+                digit_pairs
+            else if (backwards and st.options.strength == .identical)
+                try withoutSharedStart(arena, plain_pairs)
+            else
+                plain_pairs;
             const name = try createCollation(arena, c, loc, st);
-            const asked = if (st.options.alternate == .shifted)
+            const asked = if (st.options.alternate == .shifted or (backwards and st.options.strength != .identical))
                 try noCommonPrefix(arena, pairs)
             else if (st.options.numeric and st.options.strength != .identical)
                 try noCommonDigits(arena, pairs)
@@ -227,6 +246,39 @@ fn conformanceFile(gpa: std.mem.Allocator, io: std.Io, name: []const u8, c: coll
 
 // ── random strings ─────────────────────────────────────────────────────────
 
+/// A letter of each script a CLDR `[reorder]` names, and of the groups beside them.
+const script_letters = [_][]const u8{
+    "α",
+    "ж",
+    "ⲁ",
+    "ა",
+    "ա",
+    "א",
+    "\u{800}",
+    "ب",
+    "ܐ",
+    "ሀ",
+    "क",
+    "ক",
+    "ਕ",
+    "ક",
+    "କ",
+    "அ",
+    "క",
+    "ಕ",
+    "ക",
+    "ක",
+    "ཀ",
+    "།",
+    "ກ",
+    "ក",
+    "ᠠ",
+    "Ꭰ",
+    "ꠀ",
+    "\u{17000}",
+    "\u{50000}",
+};
+
 /// Units the strings are made of: the locale's tailored strings, then a fixed mix.
 fn repertoire(arena: std.mem.Allocator, c: collate.Collator) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -254,15 +306,16 @@ fn repertoire(arena: std.mem.Allocator, c: collate.Collator) ![]const []const u8
         "ł",
         " ",        "-",        ".",        ",",        "'",        "_",       "\u{A0}",  "\u{1}",
         "0",        "1",        "2",        "9",        "\u{660}",
-        "α",
         "Ω",
-        "ж",
         "Я",
         "\u{4E00}", "\u{4E8C}", "\u{AC00}", "\u{1100}", "\u{FF21}",
         "ª",
         "ǆ",
+        "ǅ",
+        "Ǆ",
+        "\u{FFFE}", // the merge separator: segments of backwards accents
     };
-    for (fixed) |f| try out.append(arena, f);
+    for (fixed ++ script_letters) |f| try out.append(arena, f);
     return out.items;
 }
 
@@ -376,6 +429,19 @@ fn noCommonPrefix(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]con
     return out;
 }
 
+/// For the identical level with backwards accents, where U+0002 counts: the pairs that do not
+/// share their first byte. `ucol_strcoll` skips an identical prefix there too, and with
+/// backwards secondaries a string can then compare differently from its sort key (U+0A3C against
+/// U+0A3C U+0A70 in pa-u-kb: the key says greater, the shortcut less).
+fn withoutSharedStart(arena: std.mem.Allocator, pairs: []const [2][]const u8) ![]const [2][]const u8 {
+    var out: std.ArrayList([2][]const u8) = .empty;
+    for (pairs) |p| {
+        if (p[0].len > 0 and p[1].len > 0 and p[0][0] == p[1][0]) continue;
+        try out.append(arena, p);
+    }
+    return out.items;
+}
+
 /// The same for the pairs with a digit outside ASCII. `ucol_strcoll` goes back from the end of an
 /// identical prefix to the start of a number, but in a tailored locale it takes only ASCII digits
 /// for digits there (it asks the tailoring's own table, not the root's), so "\u{661}\u{661}\u{662}"
@@ -425,7 +491,8 @@ fn icuSameAsRoot(arena: std.mem.Allocator, c: *pg.conn.Conn, coll: collate.Colla
         for (t.cps[e.key_off..][0..e.key_len]) |cp| n += try std.unicode.utf8Encode(cp, buf[n..]);
         try units.append(arena, try arena.dupe(u8, buf[0..n]));
     }
-    for ([_][]const u8{ "a", "b", "c", "d", "e", "g", "h", "i", "l", "n", "o", "r", "s", "t", "u", "y", "z", "A", "N", "Z" }) |u| try units.append(arena, u);
+    // a [reorder] shows on the letters of the scripts it moves
+    for ([_][]const u8{ "a", "b", "c", "d", "e", "g", "h", "i", "l", "n", "o", "r", "s", "t", "u", "y", "z", "A", "N", "Z" } ++ script_letters) |u| try units.append(arena, u);
     var pairs: std.ArrayList([2][]const u8) = .empty;
     // a tailoring moves a letter at the primary level, so it shows only before a following
     // letter: "ña" < "nz" in root, "ña" > "nz" in Spanish
@@ -433,6 +500,9 @@ fn icuSameAsRoot(arena: std.mem.Allocator, c: *pg.conn.Conn, coll: collate.Colla
         try pairs.append(arena, .{ try arena.print("{s}a", .{a}), try arena.print("{s}z", .{b}) });
         try pairs.append(arena, .{ try arena.print("{s}z", .{a}), try arena.print("{s}a", .{b}) });
     };
+    // a setting shows on pairs that differ below the primary level: backwards accents, case
+    // first, a suppressed contraction
+    for ([_][2][]const u8{ .{ "côte", "coté" }, .{ "A", "a" }, .{ "Aa", "aA" }, .{ "йа", "иб" } }) |p| try pairs.append(arena, p);
     const loc = try icuOrder(arena, c, try createCollation(arena, c, t.name, settings[2]), pairs.items);
     const root = try icuOrder(arena, c, try createCollation(arena, c, "und", settings[2]), pairs.items);
     return std.mem.eql(std.math.Order, loc, root);

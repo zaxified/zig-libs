@@ -6,8 +6,11 @@
     python3 -I tools/cldr_gen/gen.py --cldr tools/cldr_gen/data/46 --ucd tools/cldr_gen/data/ucd16 -out src
     python3 -I tools/cldr_gen/gen.py --cldr tools/cldr_gen/data/46 --ucd tools/cldr_gen/data/ucd16 -check src
 
-Reads allkeys_CLDR.txt, collation/*.xml (CLDR release 46), and PropList.txt, Blocks.txt,
-DerivedGeneralCategory.txt of UCD 16.0.0 (the implicit weights of UTS #10 §10.1.3). Rule strings
+Reads allkeys_CLDR.txt, FractionalUCA.txt, collation/*.xml (CLDR release 46), and PropList.txt,
+Blocks.txt, DerivedGeneralCategory.txt of UCD 16.0.0 (the implicit weights of UTS #10 §10.1.3).
+FractionalUCA.txt is the same root order in ICU's form: its `[top_byte]` lines give the reordering
+groups (`[reorder]` moves whole groups, and scripts that share a group move together, as in ICU) and
+its tertiary bytes ICU's case bits (`[caseFirst]`). Rule strings
 are normalized with Python's `unicodedata`, which must be Unicode 16.0.0 (Python 3.14), the
 version of the data. Needs `zig` on PATH only for `zig fmt --stdin`. The data are Unicode's
 (Unicode License v3, see the module's NOTICE); the encoding and this code are ours.
@@ -21,17 +24,22 @@ tailorings do the same within the weights of their primary (and secondary).
 Rules (UTS #35 Part 5 §3, the ICU syntax). Applied: `&` resets (with `[before 1]`), the relations
 `<` `<<` `<<<` `=` and their `*` star forms with ranges, contractions, extensions (`/`), quoting
 and escapes, `[import xx]`, `[normalization on]` and `[optimize …]` (no effect here: input is
-always normalized). A locale whose standard rules use anything else (`[reorder]`, `[caseFirst]`,
-`[backwards 2]`, `[before 2|3]`, `[first|last …]`, prefixes `|`, `[suppressContractions]`,
+always normalized), and the settings `[reorder …]` (scripts, not the special groups), `[caseFirst
+upper|lower|off]` and `[backwards 2]`, which the run time applies. A locale whose standard rules use
+anything else (`[before 2|3]`, `[first|last …]`, prefixes `|`, `[suppressContractions]`,
 `[alternate]`, `[caseLevel]`) is listed in `unsupported`, and `Collator.init` refuses it
 rather than sorting it as root.
 
 The placement follows ICU's CollationBuilder: a new item goes right after its reset (before
 items an earlier rule put there), a chained item right after the previous one, `[before 1]`
-right before the reset at the primary level.
+right before the reset at the primary level. Case bits of a tailored string follow ICU's
+CollationBuilder::setCaseBits: each primary element takes the case of the string's root elements,
+the last one "mixed" when the string has more root primaries than tailored ones and their cases
+differ; secondary elements are uncased, tertiary ones uppercase.
 """
 
 import argparse
+import bisect
 import hashlib
 import os
 import re
@@ -43,10 +51,17 @@ if unicodedata.unidata_version != "16.0.0":
     sys.exit(f"gen.py needs Python's unicodedata at 16.0.0 (CLDR 46), this one is {unicodedata.unidata_version}")
 
 # CLDR locales ICU 76 ships no collation data for: ICU sorts them as root (aa, bal, ssy, vo are
-# not ICU locales at all; for sa and wae ICU orders their own tailored strings as root), and so
-# does this module, so that a client agrees with the server's ICU collations.
+# not ICU locales at all; for sa and wae ICU orders their own tailored strings as root; ICU
+# orders dz, whose CLDR tailoring is draft="unconfirmed", as root too), and so does this module, so that a client
+# agrees with the server's ICU collations. kk_Arab is new in CLDR 46: ICU 76 gives "kk-Arab" the kk
+# (Cyrillic) order, and so does this module, which drops the script subtag and finds kk.
 # tools/interop.zig checks every other tailored locale against the server.
-NOT_IN_ICU = {"aa", "bal", "bal_Latn", "sa", "ssy", "vo", "wae"}
+NOT_IN_ICU = {"aa", "bal", "bal_Latn", "dz", "kk_Arab", "sa", "ssy", "vo", "wae"}
+# Tailorings left out on purpose (refused, with the reason): ko's standard collation orders some
+# 4900 Hanja as secondary differences of Hangul syllables (up to 1332 after one syllable, which the
+# secondary room above already holds); with it tailorings.zig grows from 125 KB to 1.28 MB, which
+# every consumer would carry. Like the CJK collations, it waits for a consumer who needs it.
+DEFERRED = {"ko": "Hanja after Hangul: large data, deferred until a consumer needs it"}
 SAMPLE = 8  # every SAMPLE-th line of the conformance files goes into src/testdata
 COMMON_S = 0x20
 COMMON_T = 0x02
@@ -196,6 +211,123 @@ def implicit_ces(cp, rows):
 
 
 # ---------------------------------------------------------------------------------------------
+# Reordering groups and case bits (FractionalUCA.txt)
+
+# ICU's reorder codes of the groups that always stay first (UColReorderCode SPACE..DIGIT)
+SPECIAL_GROUPS = {"SPACE": "space", "PUNCTUATION": "punct", "SYMBOL": "symbol", "CURRENCY": "currency", "DIGIT": "digit"}
+# the Han group has no DUCET entries: its implicit primaries (UTS #10 §10.1.3), up to the
+# primaries of unassigned code points, which never move
+HAN_IMPLICIT = (0xFB40, 0xFBC0)
+HAN_SCRIPTS = ("Hani", "Hans", "Hant")
+SCRIPT_ALIASES = {"Hira": ("Hrkt",), "Kana": ("Hrkt",)}
+
+
+class Fractional:
+    """The reordering groups of the root order, as ranges of DUCET primaries, and the DUCET
+    tertiary weights ICU marks uppercase.
+
+    A group starts at each "first primary" line (FDD1 xxxx) of FractionalUCA.txt: one per script
+    and one per special group; lines with the same primary open one group (Hiragana and
+    Katakana). An entry belongs to the last group whose first primary is not above its own."""
+
+    def __init__(self, path):
+        starts, names = [], []  # fractional first primary and names of each group, in order
+        entries = []  # (fractional primary, script code, DUCET primary)
+        upper, lower = set(), set()
+        for raw in open(path, encoding="utf-8"):
+            m = re.match(r"FDD1 [0-9A-F]+;\s*\[([0-9A-F ]+),[^\]]*\]\s*#\s*(.*?) first primary", raw)
+            if m:
+                first = tuple(int(x, 16) for x in m.group(1).split())
+                if starts and starts[-1] == first:
+                    names[-1].append(m.group(2))
+                else:
+                    assert not starts or starts[-1] < first, "first primaries out of order"
+                    starts.append(first)
+                    names.append([m.group(2)])
+                continue
+            m = re.match(r"[0-9A-F ]+;\s*((?:\[[^\]]*\])+)\s*#\s*(?:(\w{4})\s)?[^\[]*((?:\[\*?[0-9A-F]{4}\.[0-9A-F]{4}\.[0-9A-F]{4}\])+)", raw)
+            if not m:
+                continue
+            frac = [[x.strip() for x in f.split(",")] for f in re.findall(r"\[([^\]]*)\]", m.group(1))]
+            duc = [tuple(int(x, 16) for x in w) for w in re.findall(r"\[\*?([0-9A-F]{4})\.([0-9A-F]{4})\.([0-9A-F]{4})\]", m.group(3))]
+            if frac[0][0].startswith("U+"):
+                continue  # "same as that character" (radicals): the character itself is listed
+            if duc[0][0] and frac[0][0]:
+                entries.append((tuple(int(x, 16) for x in frac[0][0].split()), m.group(2), duc[0][0]))
+            if len(frac) == len(duc):  # ICU merges some elements; where it does not, one by one
+                for f, (p, s, t) in zip(frac, duc):
+                    if (p or s) and f[2]:
+                        (upper if int(f[2].split()[0], 16) >> 6 == 2 else lower).add(t)
+        assert not (upper & lower), f"case is not a function of the tertiary weight: {sorted(upper & lower)}"
+        self.upper = upper
+        assert names[0] == ["SPACE"] and names[-1] == ["unassigned"] and names[-2] == ["HAN"]
+        n = len(starts) - 1  # the unassigned group never moves
+        han = n - 1
+        lo, scripts = {}, [set() for _ in range(n)]
+        for first, code, p in entries:
+            g = bisect.bisect_right(starts, first) - 1
+            if g < 0 or g >= n:
+                continue  # before the first group (ignorables) or after Han (trailing)
+            lo[g] = min(lo.get(g, p), p)
+            if code not in (None, "Zyyy", "Zinh", "Zzzz") and names[g][0] not in SPECIAL_GROUPS:
+                scripts[g].add(code)
+                scripts[g].update(SCRIPT_ALIASES.get(code, ()))
+        assert han not in lo and len(lo) == han, "a group without DUCET entries"
+        lo[han] = HAN_IMPLICIT[0]
+        scripts[han].update(HAN_SCRIPTS)
+        for g in range(n):
+            if names[g][0] in SPECIAL_GROUPS:
+                scripts[g] = {SPECIAL_GROUPS[names[g][0]]}
+        self.by_code = {}
+        for g in range(n):
+            assert scripts[g], f"group {names[g]} has no script"
+            for code in scripts[g]:
+                assert code.lower() not in self.by_code, f"script {code} in two groups"
+                self.by_code[code.lower()] = g
+        for g in range(1, n):
+            assert lo[g - 1] < lo[g], f"groups {names[g - 1]} and {names[g]} out of order in the DUCET primaries"
+        self.movable = list(range(n))
+        self.start = lo
+        self.limit = {g: lo[g + 1] if g + 1 < n else HAN_IMPLICIT[1] for g in range(n)}
+        self.groups = names
+        self.specials = [g for g in range(n) if names[g][0] in SPECIAL_GROUPS]
+        assert self.specials == list(range(len(SPECIAL_GROUPS)))
+
+    def reorder(self, codes):
+        """ICU's CollationData::makeReorderRanges for script codes: the special groups stay first,
+        the listed groups follow in the order given, then the others in root order. Returns the
+        moved ranges of DUCET primaries as (lo, hi, new lo)."""
+        listed = []
+        for code in codes:
+            g = self.by_code.get(code.lower())
+            if g is None or g in self.specials or g not in self.movable:
+                raise Unsupported(f"[reorder {code}]")
+            if g in listed:
+                raise Unsupported(f"[reorder] lists the group of {code} twice")
+            listed.append(g)
+        order = self.specials + listed + [g for g in self.movable if g not in self.specials and g not in listed]
+        out = []
+        at = self.start[self.movable[0]]
+        for g in order:
+            lo, hi = self.start[g], self.limit[g] - 1
+            if at != lo:
+                if out and out[-1][1] + 1 == lo and out[-1][2] - out[-1][0] == at - lo:
+                    out[-1] = (out[-1][0], hi, out[-1][2])
+                else:
+                    out.append((lo, hi, at))
+            at += hi - lo + 1
+        assert at == self.limit[self.movable[-1]]
+        return out
+
+    def group_of(self, primary):
+        """The movable group of a DUCET primary, or None."""
+        for g in self.movable:
+            if self.start[g] <= primary < self.limit[g]:
+                return g
+        return None
+
+
+# ---------------------------------------------------------------------------------------------
 # Symbolic weights for tailoring
 
 
@@ -218,32 +350,54 @@ def base_of(key):
     return key[-1]
 
 
+LOWER, MIXED, UPPER = 0, 1, 2  # ICU's case bits
+# A root weight w is w << SHIFT[level] | the middle of the low bits at run time; tailored weights take
+# the places after it (and, for the first primary of a group, before it). Secondary weights get 11
+# places of room: Korean puts up to 1332 Hanja secondary after one Hangul syllable.
+SHIFT = {1: 8, 2: 12, 3: 8}
+TERTIARY_ELEMENT_BASE = 0x20  # above every DUCET tertiary weight (5 bits)
+
+
 class Builder:
-    def __init__(self, root):
+    def __init__(self, root, frac):
         self.root = root  # (singles, contractions, implicit rows, sorted root primaries)
-        self.overlay = {}
+        self.upper = frac.upper  # DUCET tertiary weights of uppercase elements
+        self.group_of = frac.group_of
+        self.overlay = {}  # key -> elements (p, s, t, variable, case)
         self.lists = {}
+        self.reorder = []  # script codes of [reorder]
+        self.case_first = "off"
+        self.backwards = False
+        self.suppressed = set()  # first code points of root contractions not used
 
     # -- lookup over root + overlay (UCA main algorithm on NFD input)
 
-    def has(self, key):
-        return key in self.overlay or (len(key) > 1 and key in self.root[1]) or (len(key) == 1 and key[0] in self.root[0])
+    def has(self, key, root_only=False):
+        if not root_only and key in self.overlay:
+            return True
+        if len(key) > 1 and not root_only and key[0] in self.suppressed:
+            return False
+        return (len(key) > 1 and key in self.root[1]) or (len(key) == 1 and key[0] in self.root[0])
 
-    def get(self, key):
-        if key in self.overlay:
+    def root_ce(self, ce):
+        p, s, t, var = ce
+        assert p or s or not t, "a tertiary element in the root"
+        return (p, s, t, var, UPPER if (p or s) and t in self.upper else LOWER)
+
+    def get(self, key, root_only=False):
+        if not root_only and key in self.overlay:
             return self.overlay[key]
-        if len(key) == 1:
-            return self.root[0].get(key[0])
-        return self.root[1].get(key)
+        got = self.root[0].get(key[0]) if len(key) == 1 else self.root[1].get(key)
+        return None if got is None else [self.root_ce(ce) for ce in got]
 
-    def ces_of(self, cps):
+    def ces_of(self, cps, root_only=False):
         cps = list(cps)
         out = []
         i = 0
         while i < len(cps):
             best = 1
             for n in range(min(len(cps) - i, 8), 1, -1):
-                if self.has(tuple(cps[i : i + n])):
+                if self.has(tuple(cps[i : i + n]), root_only):
                     best = n
                     break
             s = list(cps[i : i + best])
@@ -256,18 +410,57 @@ class Builder:
                 if c == 0:
                     break
                 if last_ccc == 0 or last_ccc < c:
-                    if self.has(tuple(s + [cps[k]])):
+                    if self.has(tuple(s + [cps[k]]), root_only):
                         s.append(cps[k])
                         del cps[k]
                         continue
                 last_ccc = c
                 k += 1
-            got = self.get(tuple(s))
+            got = self.get(tuple(s), root_only)
             if got is None:
                 assert len(s) == 1
-                got = implicit_ces(s[0], self.root[2])
+                got = [self.root_ce(ce) for ce in implicit_ces(s[0], self.root[2])]
             out.extend(got)
             i = j
+        return out
+
+    def set_case_bits(self, key, ces):
+        """ICU's CollationBuilder::setCaseBits for the elements `ces` of the tailored string `key`
+        (NFD, before an extension). The second element of an implicit weight ([BBBB.0000.0000])
+        is part of one ICU element, so it counts as no primary of its own."""
+
+        def primary(ce):
+            return ce[0] != 0 and (ce[1] != 0 or ce[2] != 0)
+
+        tailored = sum(1 for ce in ces if primary(ce))
+        cases = []
+        if tailored:
+            last = LOWER
+            based = 0
+            for ce in self.ces_of(key, root_only=True):
+                if not primary(ce):
+                    continue
+                based += 1
+                c = ce[4]
+                if based < tailored:
+                    cases.append(c)
+                elif based == tailored:
+                    last = c
+                elif c != last:
+                    last = MIXED
+                    break
+            if based >= tailored:
+                cases.append(last)
+        out = []
+        for ce in ces:
+            p, s, t, var, _ = ce
+            if primary(ce):
+                c = cases.pop(0) if cases else LOWER
+            elif p or s:
+                c = LOWER  # a secondary element, or an implicit weight's second half
+            else:
+                c = UPPER if t else LOWER  # tertiary elements are uppercase
+            out.append((p, s, t, var, c))
         return out
 
     # -- insertion
@@ -288,30 +481,31 @@ class Builder:
         return node
 
     def after(self, level, ce):
-        p, s, t, var = ce
+        """A new element right after `ce` at `level` (its case bits are set later)."""
+        p, s, t, var, _ = ce
         if level == 1:
             if p == 0:
                 raise Unsupported("primary relation after an ignorable reset")
             node = p if isinstance(p, Node) else None
             key = p.key if node else ("p", p)
-            return (self.insert(key, node), COMMON_S, COMMON_T, var)
+            return (self.insert(key, node), COMMON_S, COMMON_T, var, LOWER)
         if level == 2:
             if s == 0:
                 raise Unsupported("secondary relation after a secondary-ignorable reset")
             node = s if isinstance(s, Node) else None
             key = s.key if node else ("s", wid(p), s)
-            return (p, self.insert(key, node), COMMON_T, var)
+            return (p, self.insert(key, node), COMMON_T, var, LOWER)
         node = t if isinstance(t, Node) else None
         key = t.key if node else ("t", wid(p), wid(s), t)
-        return (p, s, self.insert(key, node), var)
+        return (p, s, self.insert(key, node), var, LOWER)
 
     def before1(self, ce):
-        p, s, t, var = ce
+        p, s, t, var, _ = ce
         if isinstance(p, Node):
             lst = self.lists[p.key]
             node = Node(p.key)
             lst.insert(lst.index(p), node)
-            return (node, COMMON_S, COMMON_T, var)
+            return (node, COMMON_S, COMMON_T, var, LOWER)
         prims = self.root[3]
         import bisect
 
@@ -319,16 +513,29 @@ class Builder:
         if k == 0:
             raise Unsupported("[before 1] the first primary")
         prev = prims[k - 1]
-        return (self.append(("p", prev)), COMMON_S, COMMON_T, var)
+        if self.group_of(prev) != self.group_of(p):
+            # ICU's root has a "first primary" of each script group (U+FDD1 + a letter in
+            # FractionalUCA.txt), so the new item stays in the group of `p` and moves with it
+            return (self.append(("pb", p)), COMMON_S, COMMON_T, var, LOWER)
+        return (self.append(("p", prev)), COMMON_S, COMMON_T, var, LOWER)
 
     def resolve(self, w, level):
+        shift = SHIFT[level]
+        mid = 1 << (shift - 1)
         if isinstance(w, int):
-            return (w << 8) | 0x80 if w else 0
+            return (w << shift) | mid if w else 0
         lst = self.lists[w.key]
         i = lst.index(w)
-        if i + 1 >= 0x80:
-            raise Unsupported("more than 127 tailored weights in one gap")
-        return (base_of(w.key) << 8) | (0x80 + 1 + i)
+        if i + 1 >= mid:
+            raise Unsupported(f"more than {mid - 1} tailored weights in one gap")
+        if w.key[0] == "pb":  # before the first primary of a group, in its own weight
+            return (base_of(w.key) << shift) | (mid - len(lst) + i)
+        base = base_of(w.key)
+        if w.key[0] == "t" and w.key[1] == w.key[2] == ("r", 0):
+            # a tertiary element (no primary, no secondary weight): ICU gives these tertiary
+            # weights above all others ("[first secondary ignorable [,, 3D 02]]")
+            base = TERTIARY_ELEMENT_BASE
+        return (base << shift) | (mid + 1 + i)
 
 
 class Unsupported(Exception):
@@ -427,6 +634,31 @@ def tokenize(rules):
     return toks
 
 
+def unicode_set(text):
+    """The code points of a simple UnicodeSet: `[` characters, ranges `a-b` and escapes `]`."""
+    if not (text.startswith("[") and text.endswith("]")):
+        raise Unsupported(f"UnicodeSet {text}")
+    cps = []
+    for kind, v in tokenize(text[1:-1].replace("-", " - ")):
+        if kind == "op" and v == "-":
+            cps.append("-")
+        elif kind == "str":
+            cps.extend(v)
+        else:
+            raise Unsupported(f"UnicodeSet {text}")
+    out = set()
+    k = 0
+    while k < len(cps):
+        if k + 2 < len(cps) and cps[k + 1] == "-":
+            out.update(range(cps[k], cps[k + 2] + 1))
+            k += 3
+        else:
+            assert cps[k] != "-", text
+            out.add(cps[k])
+            k += 1
+    return out
+
+
 def nfd(cps):
     return tuple(ord(c) for c in unicodedata.normalize("NFD", "".join(map(chr, cps))))
 
@@ -454,6 +686,18 @@ def apply_rules(b, rules, load_rules, depth=0):
             word = val.split()[0]
             if word in ("normalization", "optimize"):
                 continue
+            if word == "reorder":
+                b.reorder = val.split()[1:]
+                continue
+            if word == "caseFirst" and val.split()[1:] in (["upper"], ["lower"], ["off"]):
+                b.case_first = val.split()[1]
+                continue
+            if val == "backwards 2":
+                b.backwards = True
+                continue
+            if word == "suppressContractions":
+                b.suppressed |= unicode_set(val[len(word) :].strip())
+                continue
             if word == "import":
                 if depth > 4:
                     raise Unsupported("import depth")
@@ -464,6 +708,11 @@ def apply_rules(b, rules, load_rules, depth=0):
         if kind == "op" and val == "&":
             i += 1
             before = False
+            if i < len(toks) and toks[i] == ("opt", "last tertiary ignorable"):
+                # ICU: there is no tertiary ignorable but the completely ignorable element
+                i += 1
+                anchor = [(0, 0, 0, False, LOWER)]
+                continue
             if i < len(toks) and toks[i][0] == "opt":
                 if toks[i][1] != "before 1":
                     raise Unsupported(f"[{toks[i][1]}]")
@@ -500,7 +749,7 @@ def apply_rules(b, rules, load_rules, depth=0):
             for s in strings:
                 key = nfd(s)
                 if level == 0:
-                    ces = list(anchor)
+                    ces = b.set_case_bits(key, list(anchor))
                     b.overlay[key] = ces + (b.ces_of(nfd(ext)) if ext else [])
                     anchor = ces
                     continue
@@ -512,7 +761,7 @@ def apply_rules(b, rules, load_rules, depth=0):
                     before = False
                 else:
                     new = b.after(level, last)
-                ces = anchor[:-1] + [new]
+                ces = b.set_case_bits(key, anchor[:-1] + [new])
                 b.overlay[key] = ces + (b.ces_of(nfd(ext)) if ext else [])
                 anchor = ces
             continue
@@ -532,7 +781,7 @@ def standard_rules(xml, typ=None):
     """The rules of the locale's default collation (`standard` unless <defaultCollation> says
     otherwise), None when the file has none (the locale sorts as root)."""
     typ = typ or default_type(xml)
-    m = re.search(r'<collation type="' + re.escape(typ) + r'"[^>]*>\s*<cr><!\[CDATA\[(.*?)\]\]></cr>', xml, re.S)
+    m = re.search(r'<collation type="' + re.escape(typ) + r'"[^>]*>\s*(?:<!--.*?-->\s*)*<cr><!\[CDATA\[(.*?)\]\]></cr>', xml, re.S)
     if m is None and typ != "standard":
         raise Unsupported(f"default collation {typ} has no rules here")
     return m.group(1) if m else None
@@ -571,8 +820,10 @@ def enc_root(ce):
 
 
 def enc64(b, ce):
-    p, s, t, _ = ce
-    return (b.resolve(p, 1) << 40) | (b.resolve(s, 2) << 16) | b.resolve(t, 3)
+    p, s, t, _, case = ce
+    s = b.resolve(s, 2)
+    assert s < 1 << 22
+    return (b.resolve(p, 1) << 40) | (case << 38) | (s << 16) | b.resolve(t, 3)
 
 
 def hexrows(vals, width, per):
@@ -584,7 +835,7 @@ def hexrows(vals, width, per):
     return "\n".join(lines)
 
 
-def gen_root(version, singles, contractions, var_range, rows, sources):
+def gen_root(version, singles, contractions, var_range, rows, upper, sources):
     pool = []
     pool_index = {}
 
@@ -643,6 +894,9 @@ def gen_root(version, singles, contractions, var_range, rows, sources):
     out.append(f"/// Primaries in [lo, hi] are variable (spaces and punctuation; `alternate = .shifted` ignores them).")
     out.append(f"pub const variable_lo: u16 = 0x{var_range[0]:04X};")
     out.append(f"pub const variable_hi: u16 = 0x{var_range[1]:04X};")
+    out.append("/// Bit t is set when ICU marks an element of tertiary weight t (with a primary or a secondary")
+    out.append("/// weight) uppercase: its case bits, which `caseFirst` orders by (FractionalUCA.txt).")
+    out.append(f"pub const upper_tertiaries: u32 = 0x{sum(1 << t for t in upper):08X};")
     out.append("")
     out.append("/// Collation elements: p << 15 | s << 6 | t << 1 | variable.")
     out.append(f"pub const ces = [_]u32{{\n{hexrows(pool, 8, 16)}\n}};")
@@ -680,14 +934,34 @@ def gen_tailorings(done, unsupported, parents, sources):
     out.append("")
     out.append("//! The CLDR \"standard\" tailorings, resolved to weights (see `tools/cldr_gen/gen.py`).")
     out.append("")
-    out.append("/// A tailored string (NFD) and its collation elements: p << 40 | s << 16 | t, run-time weights.")
+    out.append("/// A tailored string (NFD) and its collation elements: p << 40 | case << 38 | s << 16 | t, run-time")
+    out.append("/// weights; case is ICU's case bits (0 lower, 1 mixed, 2 upper).")
     out.append("pub const Entry = struct { key_off: u16, key_len: u8, ce_off: u16, ce_len: u8 };")
+    out.append("/// Root primaries (16 bits) lo..hi move to to..to + hi - lo: a reordering group or several.")
+    out.append("pub const Reorder = struct { lo: u16, hi: u16, to: u16 };")
+    out.append("/// Which case sorts first at the tertiary level (ICU `UCOL_CASE_FIRST`).")
+    out.append("pub const CaseFirst = enum {")
+    out.append("    /// By the tertiary weights alone (ICU's default): \"a\" < \"A\", but case is one difference among others.")
+    out.append("    off,")
+    out.append("    /// Lowercase before mixed case before uppercase, ahead of the other tertiary differences.")
+    out.append("    lower,")
+    out.append("    /// Uppercase before mixed case before lowercase, ahead of the other tertiary differences.")
+    out.append("    upper,")
+    out.append("};")
     out.append("pub const Tailoring = struct {")
     out.append("    name: []const u8,")
     out.append("    cps: []const u21,")
     out.append("    /// Sorted by first code point, longer keys first.")
     out.append("    entries: []const Entry,")
     out.append("    ces: []const u64,")
+    out.append("    /// `[reorder …]`: the moved ranges, by `lo`.")
+    out.append("    reorder: []const Reorder = &.{},")
+    out.append("    /// `[caseFirst …]`.")
+    out.append("    case_first: CaseFirst = .off,")
+    out.append("    /// `[backwards 2]`: secondary weights compare from the end (French accents).")
+    out.append("    backwards: bool = false,")
+    out.append("    /// `[suppressContractions …]`: root contractions that start with these are not used.")
+    out.append("    suppressed: []const u21 = &.{},")
     out.append("};")
     out.append("")
     for name, b, items in done:
@@ -703,12 +977,25 @@ def gen_tailorings(done, unsupported, parents, sources):
         out.append(f"const {ident}_ces = [_]u64{{\n{hexrows(ces, 16, 4)}\n}};")
         rs = " ".join(f".{{ .key_off = {a}, .key_len = {b_}, .ce_off = {c}, .ce_len = {d} }}," for a, b_, c, d in rows)
         out.append(f"const {ident}_entries = [_]Entry{{ {rs} }};")
+        if b.reorder:
+            moves = " ".join(f".{{ .lo = 0x{lo:04X}, .hi = 0x{hi:04X}, .to = 0x{to:04X} }}," for lo, hi, to in b.moves)
+            out.append(f"/// [reorder {' '.join(b.reorder)}]")
+            out.append(f"const {ident}_reorder = [_]Reorder{{ {moves} }};")
         out.append("")
     out.append("/// Sorted by name.")
     out.append("pub const all = [_]Tailoring{")
-    for name, _, _ in done:
+    for name, b, _ in done:
         ident = name.replace("-", "_")
-        out.append(f'    .{{ .name = "{name}", .cps = &{ident}_cps, .entries = &{ident}_entries, .ces = &{ident}_ces }},')
+        extra = ""
+        if b.reorder:
+            extra += f", .reorder = &{ident}_reorder"
+        if b.case_first != "off":
+            extra += f", .case_first = .{b.case_first}"
+        if b.backwards:
+            extra += ", .backwards = true"
+        if b.suppressed:
+            extra += ", .suppressed = &.{ " + ", ".join(f"0x{c:X}" for c in sorted(b.suppressed)) + " }"
+        out.append(f'    .{{ .name = "{name}", .cps = &{ident}_cps, .entries = &{ident}_entries, .ces = &{ident}_ces{extra} }},')
     out.append("};")
     out.append("")
     out.append("/// Locales CLDR tailors with rules this module does not apply (the reason after each).")
@@ -717,7 +1004,7 @@ def gen_tailorings(done, unsupported, parents, sources):
         out.append(f'    "{name}", // {why}')
     out.append("};")
     out.append("")
-    out.append("/// CLDR tailors these, but ICU 76 ships no data for them: they sort as root here too.")
+    out.append("/// CLDR tailors these, but ICU 76 does not apply the tailoring: they sort as root here too (kk-Arab as kk).")
     out.append("pub const not_in_icu = [_][]const u8{ " + ", ".join(f'"{n.replace("_", "-")}"' for n in sorted(NOT_IN_ICU)) + " };")
     out.append("")
     out.append("/// CLDR parentLocales that lead to a tailored locale: name, parent.")
@@ -755,7 +1042,9 @@ def main():
     rows = implicit_ranges(ucd)
     prims = sorted({c[0] for ces in list(singles.values()) + list(contractions.values()) for c in ces if c[0]})
     root = (singles, contractions, rows, prims)
-    sources = [("allkeys_CLDR.txt", sha(allkeys))] + [
+    fractional = os.path.join(a.cldr, "FractionalUCA.txt")
+    frac = Fractional(fractional)
+    sources = [("allkeys_CLDR.txt", sha(allkeys)), ("FractionalUCA.txt", sha(fractional))] + [
         (f, sha(os.path.join(a.ucd, f))) for f in ("PropList.txt", "Blocks.txt", "DerivedGeneralCategory.txt")
     ]
 
@@ -782,12 +1071,15 @@ def main():
     for name in sorted(xmls):
         if name == "root" or name in NOT_IN_ICU:
             continue
-        b = Builder(root)
+        b = Builder(root, frac)
         try:
+            if name in DEFERRED:
+                raise Unsupported(DEFERRED[name])
             rules = standard_rules(xmls[name])
             if rules is None:
                 continue
             apply_rules(b, rules, load_rules)
+            b.moves = frac.reorder(b.reorder) if b.reorder else []
             items = [(k, [enc64(b, ce) for ce in v]) for k, v in b.overlay.items()]
         except Unsupported as e:
             unsupported.append((name.replace("_", "-"), str(e)))
@@ -803,8 +1095,8 @@ def main():
 
     coll_sources = [("collation/" + n + ".xml", sha(os.path.join(a.cldr, "collation", n + ".xml"))) for n in sorted(xmls)]
     files = {
-        "root_table.zig": zig_fmt(gen_root(version, singles, contractions, var_range, rows, sources)),
-        "tailorings.zig": zig_fmt(gen_tailorings(done, unsupported, parents, [("allkeys_CLDR.txt", sha(allkeys)), ("supplementalData.xml", sha(os.path.join(a.cldr, "supplementalData.xml")))] + coll_sources)),
+        "root_table.zig": zig_fmt(gen_root(version, singles, contractions, var_range, rows, frac.upper, sources)),
+        "tailorings.zig": zig_fmt(gen_tailorings(done, unsupported, parents, [("allkeys_CLDR.txt", sha(allkeys)), ("FractionalUCA.txt", sha(fractional)), ("supplementalData.xml", sha(os.path.join(a.cldr, "supplementalData.xml")))] + coll_sources)),
     }
     for kind in ("NON_IGNORABLE", "SHIFTED"):
         src = os.path.join(a.cldr, f"CollationTest_CLDR_{kind}_SHORT.txt")

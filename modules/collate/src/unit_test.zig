@@ -81,8 +81,10 @@ test "the locale name: BCP 47, POSIX, parents, root and refused tailorings" {
     try testing.expectEqualStrings("root", (try Collator.init("de", .{})).locale());
     try testing.expectEqualStrings("root", (try Collator.init("", .{})).locale());
     try testing.expectEqualStrings("root", (try Collator.init("C", .{})).locale());
-    try testing.expectError(error.UnsupportedLocale, Collator.init("ru", .{}));
-    try testing.expectError(error.UnsupportedLocale, Collator.init("sr-Latn-RS", .{}));
+    try testing.expectEqualStrings("ru", (try Collator.init("ru-RU", .{})).locale());
+    try testing.expectEqualStrings("sr-Latn", (try Collator.init("sr-Latn-RS", .{})).locale());
+    try testing.expectError(error.UnsupportedLocale, Collator.init("ar-EG", .{}));
+    try testing.expectError(error.UnsupportedLocale, Collator.init("ko-KR", .{}));
     try testing.expectError(error.UnsupportedLocale, Collator.init("zh-CN", .{}));
     for (collate.unsupportedLocales()) |name| try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
     for (collate.tailoredLocales()) |t| try testing.expectEqualStrings(t.name, (try Collator.init(t.name, .{})).locale());
