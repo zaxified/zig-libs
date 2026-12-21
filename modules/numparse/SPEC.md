@@ -8,7 +8,7 @@
 
 **Ahead:** speed — 0.11× ICU4C 78.2 `DecimalFormat::parse` (strict) and 0.007–0.035× Babel 2.17 on every workload, both agreeing with us on every accepted line and value (`zig build bench-numparse`) (measured 2026-10-23) · correctness — Babel 2.17's strict `parse_decimal` refuses correctly grouped native-digit numbers (`١٬٢٣٤٫٥` under `ar_EG`, numbering system `default`: "not a properly formatted decimal number. Did you mean '1٬234٫5'?" — its check re-formats with Latin digits); this module reads them (tests "parse: native digits") (measured 2026-10-23) · feature — accounting negatives (`(1,234.56)`, `1,234.56-`) and percent (`12,5 %`), which Babel's `parse_decimal` does not read (test "parse: signs, accounting negatives, percent and exponent") (measured 2026-10-23)
 
-**Audit:** review 2026-10-29 · mutation 2026-12-21 (161/191, 30 eq) · src 85e2e46ce2e9250b
+**Audit:** review 2026-10-29 · mutation 2026-12-21 (165/195, 30 eq) · src d3785e6f21b0606d
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — number parsing (keyword review, 2026-10-07) · panic 2026-10-29 (sweep of every pub entry point + blind review: no data-reachable panic; empty, 1 MiB and hostile input over the option grid and every CLDR row pinned by tests)
 
@@ -189,6 +189,10 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
   Result: 35 killed, 5 equivalent, none open. Equivalent: `parentheses` and `trailing_minus` switched off for the number
   text (the text is already cut at every parenthesis and ASCII minus), two `skipBlanks` after a `take` that has skipped
   them, and the sign scan (every sign is an operator character, so the text handed on is empty and refused).
+- **Mutation 2026-12-21 (delta: `resolve` on `localeid.Fallback`, its calls in `locale` and `localeNative`, 4 mutants):**
+  first pass 2 killed, 2 survivors (no parent list; `localeNative` without the fallback). New test `locale: CLDR
+  parentLocales decide before a shorter name` (`es-JP` → `es_419`, `pt_FR` → `pt_PT`, `ht` → `fr_HT`, `ky_Arab` → null,
+  `localeNative` of a POSIX name) killed both. Result: 4 killed, none open.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module
   mutation run and the delta runs after it.
 - **Bench:** `zig build bench-numparse` (`tools/bench.zig`, `tools/bench_ref.py`, `tools/icu_bench`) against Babel and

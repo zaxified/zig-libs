@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-17 · mutation 2026-12-18 (358/404, 46 eq) · src 1a76fd1ebdefe49f
+**Audit:** review 2026-12-17 · mutation 2026-12-21 (364/410, 46 eq) · src 36d9558fee3c02a3
 
 **Hardening:** fuzz 2026-12-18 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
@@ -134,6 +134,9 @@ under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４
   lowered to U+0080 (the first other decimal digit is U+0660; cost only) and a number without a tertiary weight (with equal
   primaries and secondaries the numbers stand at the same places in both strings). New tests: a zero group before a letter, a mark
   before and after a number, U+20C0 as the last symbol before numbers.
+- **Delta mutation 2026-12-21 (the duplicates removed: `resolve` on `localeid.Fallback`, `decode` on `unitext.utf8Step`):**
+  6 mutants in one ReleaseSafe schemata build, 6 killed, 0 open: no parent list, `-` read as `_`, the tailoring match and
+  the unsupported check skipped, a step of one byte, U+FFFD for every scalar. No new test was needed.
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 

@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review none · mutation 2026-12-19 (53/54, 1 eq) · src b5c2af5f3784c6e7
+**Audit:** review none · mutation 2026-12-21 (54/55, 1 eq) · src 2196db156ab76dcc
 
 **Hardening:** fuzz 2026-12-19 (6,000,000-run driver verdict clean, PLURAL_FUZZ `plural-number`: the grammar of a number, and a compact one against the same written out) · ct n/a — a number shown to its reader
 
@@ -65,6 +65,9 @@ up to `max_exponent` (999), nothing else.
 `scripts/modtest plural`: the anchors above, refusals of `parse`, long numbers, names.
 `src/fuzz_test.zig` (`PLURAL_FUZZ=<runs>`): the grammar of `parse` against a second reading of it,
 a compact number against the same written out.
+
+Delta mutation 2026-12-21 (`rules` on `localeid.Fallback`, no parent list): 1 mutant (no fallback past the first name),
+killed.
 
 **Fuzz-reach exemption:** STRUCTURED via fuzzNumberSmith
 

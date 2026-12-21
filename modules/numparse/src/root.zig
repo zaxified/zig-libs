@@ -1625,3 +1625,21 @@ test "locale: POSIX names, extensions and unknown regions fall back like datefmt
     try std.testing.expectEqual(@as(?Options, null), locale("qq_ZZ"));
     try std.testing.expectEqual(@as(?Options, null), locale(".UTF-8"));
 }
+
+test "locale: CLDR parentLocales decide before a shorter name (mutation 2026-12-21)" {
+    const t = std.testing;
+    // es_JP is not in the table; its CLDR parent is es_419 (`,` groups), not es (`.` groups)
+    try t.expectEqualStrings(locale("es_419").?.group_sep, locale("es-JP").?.group_sep);
+    try t.expectEqualStrings(locale("es_419").?.decimal_sep, locale("es-JP").?.decimal_sep);
+    try t.expectEqualStrings(localeNative("es_419").?.group_sep, localeNative("es-JP").?.group_sep);
+    // pt_FR → pt_PT (a no-break space groups), not pt
+    try t.expectEqualStrings(locale("pt_PT").?.group_sep, locale("pt_FR").?.group_sep);
+    // ht has no row of its own: CLDR sends it to fr_HT
+    try t.expectEqualStrings(locale("fr_HT").?.group_sep, locale("ht").?.group_sep);
+    try t.expectEqualStrings(localeNative("fr_HT").?.decimal_sep, localeNative("ht_HT").?.decimal_sep);
+    // ky_Arab ends at root, so it does not take ky's data
+    try t.expectEqual(@as(?Options, null), locale("ky_Arab"));
+    try t.expectEqual(@as(?Options, null), localeNative("ky-Arab"));
+    // localeNative reads POSIX names like locale
+    try t.expectEqualStrings(localeNative("cs").?.group_sep, localeNative("cs_CZ.UTF-8").?.group_sep);
+}

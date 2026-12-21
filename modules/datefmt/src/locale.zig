@@ -2143,3 +2143,13 @@ test "parseTimeLocale and parseDateTimeLocale are total on hostile input" {
         _ = isPartialDateTimeLocale(buf[0..n], cs, .{});
     }
 }
+
+test "localeDates: CLDR parentLocales decide before a shorter name (mutation 2026-12-21)" {
+    // es_JP, pt_FR and ht have no rows: CLDR sends them to es_419, pt_PT and fr_HT
+    try testing.expectEqualStrings("es_419", localeDates("es-JP").?.name());
+    try testing.expectEqualStrings("pt_PT", localeDates("pt_FR").?.name());
+    try testing.expectEqualStrings("fr_HT", localeDates("ht").?.name());
+    try testing.expectEqualStrings("fr_HT", localeDates("ht_HT.UTF-8").?.name());
+    // ky_Arab's parent is root: no data, not ky's
+    try testing.expect(localeDates("ky_Arab") == null);
+}
