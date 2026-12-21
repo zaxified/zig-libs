@@ -31,7 +31,8 @@ try doc.finish(); // fonts, page tree, table of objects; flushes the writer
 
 Also: `fillRect`, `fillRects` (one shape, for bar codes), `strokeRect`, dashes, `pushClip`/`popClip`,
 `addImage` (grey, RGB, RGB with alpha) and `addJpeg` (passed through), `link`, `bookmark` (a tree),
-page sizes and `landscape`, `compress = false` to read the contents.
+`textRotated` (any angle), curves (`path` with `m l c v y h`, `ellipse`, `arc`, `roundedRect`, `pushClipPath`)
+and gradients (`addAxialShading` / `addRadialShading`, painted by `shade` / `fillShading`), page sizes and `landscape`, `compress = false` to read the contents.
 
 Every font goes in as a subset of the glyphs used, with the characters they stand for, so text of
 any script can be searched and copied. A font whose licence bits forbid that is refused.

@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — Rotated text, curves and gradients: `Page.textRotated` (degrees counterclockwise, a `Tm`
+  rotation matrix); `Page.path` with `Segment`s (`m l c v y h`) painted by a `PathStyle` (fill, stroke or
+  both, nonzero or even-odd), `Page.pushClipPath`, and the shapes `ellipse`, `arc` and `roundedRect`, built of
+  Bezier curves of at most a quarter turn; `Document.addAxialShading` / `addRadialShading` (shading types 2
+  and 3, a type 2 function for two stops, a type 3 stitching function for more) painted by `Page.shade` and
+  `Page.fillShading` with `sh`; new errors `BadPath` and `BadShading`. The resource dictionary gains
+  `/Shading` only when a shading exists, so earlier files are byte for byte the same.
 - **2026-12-21** — PDF/A-3b and attached files: `Options.pdfa` (an ICC profile from the caller, XMP with
   `pdfaid`, `dc` and `xmp`, a caller's extension schema, the output intent), `Document.attach` (an
   `EmbeddedFile` with `Params`, a `Filespec` with `AFRelationship`, the catalog's `AF` and
