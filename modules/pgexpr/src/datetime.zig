@@ -450,17 +450,17 @@ pub fn timeAdd(t: i64, us: i64) i64 {
     return @mod(@rem(t, usecs_per_day) + @rem(us, usecs_per_day), usecs_per_day);
 }
 
-/// A typmod's places of a second: half away from zero, around `around`
-/// (the server's epoch for a timestamp).
-pub fn round(t: i64, places: u8, around: i64) i64 {
+/// A typmod's places of a second: half away from zero (from the server's
+/// epoch, for a timestamp).
+pub fn round(t: i64, places: u8) i64 {
     if (places >= 6) return t;
     var scale: i64 = 1;
     for (places..6) |_| scale *= 10;
-    const x = t - around;
-    const r = if (x >= 0) @divTrunc(x + @divTrunc(scale, 2), scale) * scale else -@divTrunc(-x + @divTrunc(scale, 2), scale) * scale;
-    return r + around;
+    return if (t >= 0) @divTrunc(t + @divTrunc(scale, 2), scale) * scale else -@divTrunc(-t + @divTrunc(scale, 2), scale) * scale;
 }
 
+/// Rounding past the last timestamp is `Unsupported`: the server keeps a
+/// value beyond its own range there, which it can neither read back nor add to.
 pub fn roundTimestamp(t: i64, places: u8) Error!i64 {
-    return inRange(round(t, places, 0));
+    return inRange(round(t, places)) catch error.Unsupported;
 }

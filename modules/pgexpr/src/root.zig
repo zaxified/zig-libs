@@ -228,6 +228,8 @@ test {
     _ = eval;
     _ = @import("vectors_test.zig");
     _ = @import("fuzz_test.zig");
+    _ = @import("datetime_kill_test.zig");
+    _ = @import("kill_test.zig");
 }
 
 // ---- tests -----------------------------------------------------------------
@@ -491,6 +493,31 @@ test "rules over timestamps, with the caller's clock and time zone" {
     var day = try compile(testing.allocator, "CURRENT_DATE", &hcols, null);
     defer day.deinit(testing.allocator);
     try testing.expectEqualStrings("2024-10-04", (try day.text(a, .{ .values = row.values, .today = 20_000, .now = now, .time_zone = prague })).?);
+}
+
+test "quarters, trimming characters of several bytes, no integer minus a date" {
+    // answers of PostgreSQL 17.12
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "extract(quarter from date '2026-05-01')", "2" },
+        .{ "extract(quarter from date '2026-12-31')", "4" },
+        .{ "extract(quarter from date '2026-03-31')", "1" },
+        .{ "rtrim('xéé', 'é')", "x" },
+        .{ "btrim('éxé', 'é')", "x" },
+        .{ "rtrim('xé', 'ěé')", "x" },
+    }) |c| {
+        var e = try compile(testing.allocator, c[0], &.{}, null);
+        defer e.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try testing.expectEqualStrings(c[1], (try e.text(arena.allocator(), .{ .values = &.{} })).?);
+    }
+    // 42883 on the server
+    for ([_][]const u8{ "1 - CURRENT_DATE", "1.5 + CURRENT_DATE" }) |src|
+        try testing.expectError(error.TypeMismatch, compile(testing.allocator, src, &.{}, null));
+    // the SQL standard's `time with time zone` is a type the module does not have
+    for ([_][]const u8{ "'10:00'::time with time zone", "CAST('10:00' AS time with time zone)" }) |src|
+        try testing.expectError(error.Unsupported, compile(testing.allocator, src, &.{}, null));
 }
 
 test "the constraint definitions of other kinds have no condition" {
@@ -758,6 +785,8 @@ test "lower, upper and ILIKE change the case as the collation's provider does" {
     var e = try compileWith(testing.allocator, "lower(kind)", &cols, .{}, null);
     defer e.deinit(testing.allocator);
     try testing.expectError(error.Unsupported, e.value(arena.allocator(), .{ .values = &.{ null, null, null, null, "\xff" } }));
+    // a first byte that promises a second the text does not have
+    try testing.expectError(error.Unsupported, e.value(arena.allocator(), .{ .values = &.{ null, null, null, null, "\xc3(" } }));
     var full = try compileWith(testing.allocator, "upper(kind)", &cols, .{ .case_mapping = .full }, null);
     defer full.deinit(testing.allocator);
     try testing.expectError(error.Unsupported, full.value(arena.allocator(), .{ .values = &.{ null, null, null, null, "a\xc3" } }));

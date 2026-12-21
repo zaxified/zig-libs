@@ -408,7 +408,11 @@ const Ctx = struct {
             },
             .time => |x| switch (b) {
                 .time => |y| return .{ .interval = .{ .micros = x - y } },
-                else => return .{ .time = datetime.timeAdd(x, if (op == .add) b.interval.micros else -@rem(b.interval.micros, day)) },
+                else => {
+                    // the server adds in 64 bits and wraps past them: its answer is no time of day
+                    if (op == .add) _ = std.math.add(i64, x, b.interval.micros) catch return error.Unsupported;
+                    return .{ .time = datetime.timeAdd(x, if (op == .add) b.interval.micros else -@rem(b.interval.micros, day)) };
+                },
             },
             .interval => |x| return .{ .interval = try datetime.intervalAdd(x, if (op == .add) b.interval else try datetime.negate(b.interval)) },
             else => {},
@@ -501,8 +505,8 @@ const Ctx = struct {
             .precision => |p| return switch (r) {
                 .timestamp => |t| .{ .timestamp = datetime.roundTimestamp(t, p) catch |e| return dtErr(e) },
                 .timestamptz => |t| .{ .timestamptz = datetime.roundTimestamp(t, p) catch |e| return dtErr(e) },
-                .time => |t| .{ .time = datetime.round(t, p, 0) },
-                .interval => |i| .{ .interval = .{ .months = i.months, .days = i.days, .micros = datetime.round(i.micros, p, 0) } },
+                .time => |t| .{ .time = datetime.round(t, p) },
+                .interval => |i| .{ .interval = .{ .months = i.months, .days = i.days, .micros = datetime.round(i.micros, p) } },
                 else => unreachable,
             },
             .none => return if (r == .int) .{ .int = try inRange(r.int, to) } else r,

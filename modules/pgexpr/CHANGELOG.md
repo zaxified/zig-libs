@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — Two answers the server breaks at the edge of 64 bits are `Unsupported` (left to the server):
+  a timestamp rounded past its last value (`'294276-12-31 23:59:59.5'::timestamp(0)`, which the server keeps beyond
+  its own range) and `time + interval` whose sum wraps round. Tests from the whole-module mutation run.
 - **2026-12-21** — `timestamp`, `timestamptz`, `time` and `interval` (with a precision): comparisons, also with
   `date`; `date + time`, `± interval`, the difference of two timestamps; `now()`, `CURRENT_TIMESTAMP`,
   `LOCALTIMESTAMP`, `LOCALTIME`. The clock and the session's time zone are the caller's: new `Row.now` and
