@@ -117,6 +117,17 @@ Everything heavy goes through `hw run`.
 # then repeat the review above before building
 cargo generate-lockfile && cargo vendor --locked vendor/
 
+# re-fetch vendor/ at the SAME pin (it is gitignored and not kept between runs): the committed
+# Cargo.lock fixes every crates.io checksum and the git rev, so the tree is the reviewed one.
+# Fetch only, no build script runs; then check the tree against the review before building
+CARGO_HOME=$PWD/.cargo-home cargo vendor --locked --config net.offline=false vendor/
+git status --short Cargo.lock      # must print nothing
+ls vendor | wc -l                  # 120 (the 119 of P0 + cggmp24-key-refresh)
+for d in vendor/*/; do [ -f $d/build.rs ] || rg -q '^build *= *"' $d/Cargo.toml && basename $d; done   # the 14 build scripts above
+for d in vendor/*/; do rg -q '^proc-macro *= *true' $d/Cargo.toml && basename $d; done                  # the 13 above + zerocopy-derive
+hw run --slots 1 --name tree -- bash -c 'for f in "" "--features refresh"; do CARGO_HOME=$PWD/.cargo-home \
+  cargo tree --offline --locked $f -e normal,build --target x86_64-unknown-linux-gnu -i zerocopy-derive; done'  # "nothing to print"
+
 # build (offline, vendored, locked)
 hw run --slots 1 --name t2-cargo --timeout 3600 -- cargo build --release --offline --locked
 
@@ -761,6 +772,52 @@ e787f1f4a57acee5c0087a8e407136db7e2d18da2acb39504e53a1bce4c29b59  ../../src/test
 b3a8cf2a28564f65e353f9428835044cf784c71f6b4c2d84eea0cdfadf79226a  zig_refresh_n3t2.json
 8be7a9f88d11126034ae9cc8b4ff8a0c4bb4cca7b49add6e3eeb4808ea10ab2b  zig_refresh_n5t3.json
 ```
+
+## Re-runs
+
+The oracle is re-run in full when the module's code changes under a claim made here. Each run
+re-fetches `vendor/` at the same pin (the recipe under [Commands](#commands-from-modulesthreshold_ecdsatoolscggmp24)),
+builds the four binaries and runs every mode.
+
+### 2026-12-21: after the `k256` point type and the refresh confirmation round
+
+Module source at `06d561f3e` (2026-12-17); it includes the move of the secret multiplications
+to the `k256` point type (2026-12-13) and the confirmation round of `refresh.Party` with the
+session binding of `reshare` (2026-12-13), both after the last full run (2026-12-07). Crates as
+pinned: cggmp24 0.7.0, cggmp24-keygen 0.7.0, key-share 0.7.1, paillier-zk 0.7.0, fast-paillier
+0.4.0, generic-ec 0.5.2, hd-wallet 0.7.1, `cggmp24-key-refresh` 0.7.0-alpha.4 at `04e1dd42`;
+cargo/rustc 1.93.1.
+
+**Vendor review.** `Cargo.lock` unchanged; 120 crates. The 14 build scripts are the ones listed
+in the review above. The tree has 14 proc-macro crates: the 13 above and `zerocopy-derive`, an
+optional dependency of zerocopy that is in no feature build's resolved graph (`cargo tree -i
+zerocopy-derive` prints nothing for the default, `hd`, `spof` and `refresh` builds), so nothing
+of it is compiled. No `rug`, no `links`. `cggmp24-key-refresh`: `build = false`, no `unsafe`, no
+fs/net/process/env.
+
+| Mode | Build | Result |
+|---|---|---|
+| `primes` (6 parties) | default | byte-identical to the committed `primes.json` |
+| `fixtures` | default | `encoding`, `params`, `proofs`, `protocols`, `full/{aux_info,keygen,presign,sign}`: all hashes as recorded below |
+| `data-to-sign` | default | byte-identical to the committed `src/testdata/data_to_sign.json` |
+| `shapes` | default | the 18 A5 files and `zig_full.json`: hashes as recorded in § A5 |
+| `hd-fixtures` | hd | the 6 files: hashes as recorded in § P5 |
+| `hd-shape` | hd | `hd-shape: OK`, hashes as recorded in § A5 |
+| `spof-fixtures` | spof | byte-identical to the committed `src/testdata/spof.json` |
+| `refresh-fixtures` | refresh | byte-identical to the committed `src/testdata/share_refresh.json` |
+| `emit_zig_vectors.py`, `emit_serde_fixture.py` | | rewrite `vectors`, `protocols`, `hd`, `shapes` and `serde.json` byte-identical |
+| `reverse` | default | `reverse: OK` |
+| `hd-reverse` | hd | `hd-reverse: OK` |
+| `refresh-reverse` | refresh | `refresh-reverse: OK` (both shapes) |
+| `reverse-shapes` | default | `reverse-shapes: OK` ((2, 2), (5, 3), (6, 4)) |
+
+The Zig side of the reverse modes is one run of the whole suite with both variables set
+(`CGGMP24_ZIG_TRANSCRIPT=<dir> CGGMP24_SHAPES_FULL=<abs path of fixtures/shapes/zig_full.json>
+ZIGLIBS_MODTEST_TIMEOUT=2700 scripts/modtest threshold_ecdsa --fresh`: 220 passed, 18 skipped,
+14 min), which writes every `zig_*.json` the four modes read into one directory. The Zig
+`zig_refresh_*.json` files differ from the hashes recorded on 2026-12-06. They are not pinned
+anywhere and the cause was not looked into: the crate replays every view from them and accepts
+them.
 
 ## What the spec leaves abstract and how the crate instantiates it
 

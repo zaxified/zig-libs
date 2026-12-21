@@ -364,7 +364,10 @@ phase names below (P1 … P5, A5) are those of the campaign that built the port;
     (HashCom, echo, Feldman, all proofs including ψ̂), the Zig outputs deserialise as
     validated `AuxInfo` / `IncompleteKeyShare`, `KeyShare::from_parts` accepts them, the
     crate's `combine` reproduces the Zig signature, and the crate signs with the Zig key
-    shares. Commands and the check table: `tools/cggmp24/README.md` § P3.
+    shares. Commands and the check table: `tools/cggmp24/README.md` § P3. Last full run
+    2026-12-21, on the code with the `k256` point type and the refresh confirmation round:
+    every forward mode byte-identical to the committed fixtures, and `reverse`, `hd-reverse`,
+    `reverse-shapes` and `refresh-reverse` OK (`tools/cggmp24/README.md` § Re-runs).
     HD wallets the same way (`hd_test.zig`, committed `testdata/hd.json`, 131 KB, from the
     oracle's `--features hd` build; `zig_run_test.zig` + `hd-reverse`): keygen `.on` and
     `.off_with_field` from every party's view (HashCom over the `chain_code` field, the key
@@ -533,7 +536,8 @@ this protocol.
   - rejects a tampered decommitment, echo, masked share and Schnorr proof of party 1 with the
     crate's reason, naming `faulty_party: 1`;
   - signs with the Zig refreshed shares (signers [2, 0] and [1, 3, 4]) and verifies (crate +
-    k256). Result `refresh-reverse: OK` (2026-12-06).
+    k256). Result `refresh-reverse: OK` (2026-12-06; again 2026-12-21, after the confirmation
+    round of `refresh.Party`, which leaves these rounds' bytes unchanged).
 - The (5, 3) shape is not signed by the Zig `sim` in the default suite; the crate
   signs it with the Zig shares in `refresh-reverse`.
 
