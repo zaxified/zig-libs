@@ -46,6 +46,14 @@ Texts over 2048 bytes are no link; the result is at most three times as long. Na
 Hand-written tables from the RFCs and the WHATWG URL Standard; the IDNA example by Python's `idna` codec; `std.Uri` reads every
 web address of the fuzz harness back.
 
+**ada 4.1.1** (the WHATWG URL parser of Node.js, through PyPI `ada-url` 4.1.2) as a black box, 2026-12-22: every URL `target`
+wrote for 15002 inputs (this module's test strings, WPT `urltestdata.json`, generated IDNA, IPv4/IPv6, port, percent-escape and
+scheme cases; 2891 results as `web`, `email` and `phone`) parses there with the same scheme, host and port, and the 6672 IPv6
+literals tried (78 valid) are taken by `target` exactly when ada takes them. Tables `src/testdata/ada_verdicts.tsv`,
+`ada_ipv6.tsv`, replayed by `src/ada_oracle_test.zig`; recipe `tools/README.md`. The run found one defect, fixed (`::` standing
+for no group next to an IPv4 tail). Recorded, not a defect: `target` keeps an IPv6 literal as typed, lower-cased; a browser
+writes the canonical form of the same address, so the test compares those hosts by address.
+
 **Anchor grade:** class D · oracle n/a
 
 ## Verification
@@ -67,4 +75,4 @@ The harness puts a text together from parts of addresses; random bytes are refus
 
 ## Backlog / deferred
 
-- A comparison with ada (the WHATWG URL parser) as a black box: every result must parse there with the same host.
+- ~~A comparison with ada (the WHATWG URL parser) as a black box: every result must parse there with the same host.~~ **Done 2026-12-22** (Anchoring: ada 4.1.1, 2891 results and 6672 IPv6 literals, one defect found and fixed).

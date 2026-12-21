@@ -177,6 +177,72 @@ fn web(gpa: Allocator, out: *std.ArrayList(u8), t: []const u8) Allocator.Error!b
     return true;
 }
 
+/// Whether `in` (the text between `[` and `]`) is an IPv6 address by the
+/// WHATWG URL Standard's IPv6 parser (host parsing, "IPv6 parser"), written
+/// out step by step because `std.Io.net.Ip6Address.parse` is laxer: it takes
+/// `1:2:3:4:5:6::1.2.3.4`, where `::` stands for no group at all.
+///   - `::` at the start needs a second `:` (step 5); a second `::` fails (6.5);
+///   - a group is at most four hex digits; a `.` after digits starts an IPv4
+///     tail, which is allowed only when the piece index is at most 6 (6.6.3),
+///     has four decimal numbers of at most 255 without a leading zero (6.6.5),
+///     and fills two pieces;
+///   - a lone `:` ends neither the text nor a group (6.7), nothing else may
+///     follow a group (6.8), and more than eight pieces fail (6.1);
+///   - without `::` exactly eight pieces are needed (8, 10).
+fn ipv6Literal(in: []const u8) bool {
+    var piece: usize = 0;
+    var compress = false;
+    var p: usize = 0;
+    if (in.len > 0 and in[0] == ':') {
+        if (in.len < 2 or in[1] != ':') return false;
+        p = 2;
+        piece = 1;
+        compress = true;
+    }
+    while (p < in.len) {
+        if (piece == 8) return false;
+        if (in[p] == ':') {
+            if (compress) return false;
+            p += 1;
+            piece += 1;
+            compress = true;
+            continue;
+        }
+        var len: usize = 0;
+        while (len < 4 and p + len < in.len and std.ascii.isHex(in[p + len])) len += 1;
+        p += len;
+        if (p < in.len and in[p] == '.') {
+            if (len == 0 or piece > 6) return false;
+            p -= len;
+            var seen: usize = 0;
+            while (p < in.len) {
+                if (seen > 0) {
+                    if (in[p] != '.' or seen >= 4) return false;
+                    p += 1;
+                }
+                if (p >= in.len or !std.ascii.isDigit(in[p])) return false;
+                var n: u32 = 0;
+                var digits: usize = 0;
+                while (p < in.len and std.ascii.isDigit(in[p])) : (p += 1) {
+                    if (digits > 0 and n == 0) return false;
+                    n = n * 10 + (in[p] - '0');
+                    digits += 1;
+                    if (n > 255) return false;
+                }
+                seen += 1;
+                if (seen == 2 or seen == 4) piece += 1;
+            }
+            if (seen != 4) return false;
+            break;
+        } else if (p < in.len and in[p] == ':') {
+            p += 1;
+            if (p >= in.len) return false;
+        } else if (p < in.len) return false;
+        piece += 1;
+    }
+    return compress or piece == 8;
+}
+
 /// `host[:port]`. `bare`: no scheme stood before it, so it has to look like
 /// the name of a host on the internet.
 fn authority(gpa: Allocator, out: *std.ArrayList(u8), a: []const u8, bare: bool) Allocator.Error!bool {
@@ -188,7 +254,7 @@ fn authority(gpa: Allocator, out: *std.ArrayList(u8), a: []const u8, bare: bool)
         const close = std.mem.findScalar(u8, a, ']') orelse return false;
         const in = a[1..close];
         for (in) |ch| if (!std.ascii.isHex(ch) and ch != ':' and ch != '.') return false;
-        _ = std.Io.net.Ip6Address.parse(in, 0) catch return false;
+        if (!ipv6Literal(in)) return false;
         name = a[0 .. close + 1];
         if (close + 1 < a.len) {
             if (a[close + 1] != ':') return false;
@@ -580,6 +646,29 @@ test "e-mail: characters that show nothing, both edges of every range (Default_I
     }
 }
 
+test "ipv6Literal: the WHATWG IPv6 parser, both sides (verdicts as ada gives them)" {
+    const valid = [_][]const u8{
+        "::",                  "::1",         "1::",            "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:7::",    "::2:3:4:5:6:7:8",
+        "1:2:3:4:5:6:1.2.3.4", "::1.2.3.4",   "::ffff:1.2.3.4", "1::1.2.3.4",      "1:2:3:4:5::1.2.3.4", "0:0:0:0:0:0:0.0.0.0",
+        "1:2:3:4:5:6::8",      "ABCD:ef01::", "0001::",         "1:2:3:4:5:6:7:8", "::1.255.255.255",    "::1:2.3.4.5",
+    };
+    const invalid = [_][]const u8{
+        "",                  ":",                    ":1",                    "1:",               "1:::2",             "1::2::3",
+        "1:2:3:4:5:6:7:8::", "1:2:3:4:5:6::1.2.3.4", "1:2:3:4:5:6:7:1.2.3.4", "1:2:3:4:5:6:7",    "1:2:3:4:5:6:7:8:9", "::1:2:3:4:5:6:7:8",
+        "12345::",           "g::",                  "1.2.3.4",               "::1.2.3",          "::1.2.3.4.5",       "::1.2.3.256",
+        "::01.2.3.4",        "::1.2.3.04",           "::1..3.4",              "::.1.2.3",         "::1.2.3.4.",        "::1:2.3.4",
+        "1:2:3:4:5:6:7:8:",  "::1:",                 "::1%25eth0",            "1:2:3:4:5:6:7:8 ",
+    };
+    for (valid) |v| try testing.expect(ipv6Literal(v));
+    for (invalid) |v| try testing.expect(!ipv6Literal(v));
+    const a = testing.allocator;
+    for ([_][]const u8{ "http://[1:2:3:4:5:6:1.2.3.4]/", "http://[::1.2.3.4]", "http://[1:2:3:4:5:6:7::]:80" }) |u| {
+        const out = (try target(a, .web, u)).?;
+        a.free(out);
+    }
+    for ([_][]const u8{ "http://[1:2:3:4:5:6::1.2.3.4]/", "http://[1:2:3:4:5:6:7:8::]", "http://[::1.2.3.04]" }) |u| try testing.expect((try target(a, .web, u)) == null);
+}
+
 test "target: memory running out leaks nothing" {
     const S = struct {
         fn run(gpa: Allocator) !void {
@@ -594,4 +683,5 @@ test "target: memory running out leaks nothing" {
 
 test {
     _ = @import("fuzz_test.zig");
+    _ = @import("ada_oracle_test.zig");
 }
