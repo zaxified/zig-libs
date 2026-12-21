@@ -4,8 +4,8 @@
 root collation, with the CLDR tailorings ICU applies — Czech (`ch` after `h`, `č` after `c`),
 Slovak, Polish, Hungarian (`cs`, `dzs` …), Spanish (`ñ`), Swedish, Norwegian, Icelandic,
 Lithuanian, Latvian, Romanian, Turkish, Vietnamese; Russian, Ukrainian, Serbian, Greek, Hebrew,
-Persian, Hindi, Tamil, Georgian, Armenian … with their own script before Latin; Danish and
-Maltese uppercase first; French-Canadian accents from the end; 94 locales in all. `compare`, sort
+Arabic, Persian, Hindi, Tamil, Burmese, Georgian, Armenian … with their own script before Latin;
+Danish and Maltese uppercase first; French-Canadian accents from the end; 96 locales in all. `compare`, sort
 keys, the five strengths (base letters only … code points), punctuation-blind comparison
 (`alternate = shifted`), numbers by value (`numeric`), case first and backwards accents for any
 locale (`case_first`, `backwards`). The order PostgreSQL gives with `COLLATE "cs-CZ-x-icu"`, computed in the client.
@@ -54,7 +54,7 @@ const key = try cs.sortKeyAlloc(gpa, name);
 
 A language CLDR does not tailor sorts as root, as in ICU (`en`, `de`, `fr`, `it`, `nl`, `pt`:
 their order *is* root). Locales whose tailoring needs rules this module does not apply — Chinese,
-Japanese and Korean; Arabic (`[before 2]`), Burmese, Thai and Church Slavonic — are refused with
+Japanese and Korean, Thai and Church Slavonic — are refused with
 `error.UnsupportedLocale`, not silently sorted as root (`unsupportedLocales()`).
 
 ## Verify
@@ -62,7 +62,7 @@ Japanese and Korean; Arabic (`[before 2]`), Burmese, Thai and Church Slavonic �
 ```
 scripts/modtest collate                 # Czech order, strengths, keys = compare, every 8th line of CLDR's tests
 tools/cldr_gen/fetch.sh 46              # the CLDR data, once
-zig build interop-collate               # all of CLDR's tests + ICU 76 in PostgreSQL, 594 646 pairs
+zig build interop-collate               # all of CLDR's tests + ICU 76 in PostgreSQL, 2 154 252 pairs
 ```
 
 Provenance: original work of the zig-libs authors (MIT); the tables are generated from CLDR and

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Writes src/settings_test.zig: pairs of strings under the CLDR settings `[reorder]`,
-`[caseFirst]`, `[backwards 2]` and `[suppressContractions]`, and in locales whose rules the
-generator once missed, each with the order ICU gives it.
+`[caseFirst]`, `[backwards 2]`, `[suppressContractions]`, `[before 2]` and `[last secondary
+ignorable]` (Arabic), in a gap of more tailored primaries than one byte holds (Burmese), and in
+locales whose rules the generator once missed, each with the order ICU gives it.
 
 Every expected order comes from ICU, never from this module: the script sends each pair to a
 PostgreSQL server built with ICU (a nondeterministic ICU collation per locale tag; the tags carry
@@ -49,7 +50,7 @@ CASES = [
     ("he-u-kk", "א", "a", "Hebrew"),
     ("he-u-kk", "ࠀ", "a", "Samaritan does not move with Hebrew"),
     ("yi-u-kk", "א", "a", "Yiddish"),
-    ("ar-u-kk", "ب", "a", "Arabic: refused (the tailoring has [before 2]); pair kept for the oracle"),
+    ("ar-u-kk", "ب", "a", "Arabic"),
     ("fa-u-kk", "ب", "a", "Persian"),
     ("ur-u-kk", "ب", "a", "Urdu"),
     ("ps-u-kk", "ب", "a", "Pashto"),
@@ -159,6 +160,63 @@ CASES = [
     ("fr-CA-u-kk", "cœur", "coeur", "an expansion"),
     ("fr-CA-u-kk", "e\ufffee", "\u0301e\ufffee", "a segment that ends first is less"),
     ("pa-u-kk-kb", "\u0002\u0a3c", "\u0a3c\u0a70", "marks with only a secondary weight, from the end (U+0002: no shared prefix)"),
+    # [before 2] (ar): an item right before the common secondary weight of a letter
+    ("ar-u-kk", "\u0629", "\u062a", "Arabic: teh marbuta secondary before teh"),
+    ("ar-u-kk-ks-level1", "\u0629", "\u062a", "… the same primary"),
+    ("ar-u-kk", "\u0629\u0628", "\u062a\u0627", "… so a later letter decides"),
+    ("ar-u-kk", "\u0629", "\u062a\u064e", "… before teh with a vowel mark"),
+    ("ar-u-kk", "\u062b", "\u0629", "… and after the letter before teh"),
+    ("ar-u-kk", "\u06cc", "\u0649", "a second [before 2]: Farsi yeh before alef maksura"),
+    ("ar-u-kk", "\u0649", "\u064a", "… both before yeh"),
+    ("ar-u-kk", "\u06cc", "\u064a", "… Farsi yeh before yeh"),
+    ("ar-u-kk-ks-level2", "\u0649", "\u064a", "… at the secondary level"),
+    ("ar-u-kk-kb", "\u0629\u062a", "\u062a\u0629", "backwards: the last secondary weight first"),
+    ("ar-u-kk-kf-upper", "\u0629", "\u062a", "uppercase first"),
+    ("ar-u-kk-ka-shifted-ks-level4", "\u0629-", "\u062a", "shifted"),
+    # ar: hamza forms as secondary differences, alef among them, alef with madda as an expansion
+    ("ar-u-kk", "\u0621", "\u0623", "hamza before alef with hamza above"),
+    ("ar-u-kk-ks-level1", "\u0621", "\u0627", "alef has hamza's primary"),
+    ("ar-u-kk", "\u0626", "\u0627", "yeh with hamza before alef"),
+    ("ar-u-kk", "\u0627", "\u0628", "alef before beh"),
+    ("ar-u-kk", "\u0621\u0627", "\u0622", "alef with madda after hamza + alef"),
+    ("ar-u-kk", "\u0622", "\u0621\u0628", "… which is an expansion"),
+    # [last secondary ignorable] (ar): vowel marks as tertiary elements
+    ("ar-u-kk", "\u0628\u064b", "\u0628\u064c", "fathatan before dammatan"),
+    ("ar-u-kk-ks-level2", "\u0628\u064b", "\u0628", "a vowel mark has no secondary weight"),
+    ("ar-u-kk", "a\u064bb", "aB", "above every other tertiary weight"),
+    ("ar-u-kk", "a\u064bb", "a\uff42", "… above a fullwidth letter too"),
+    ("ar-u-kk", "a\u0670", "a\u064b", "the last mark of the list after the first"),
+    ("ar-u-kk-kf-upper", "a\u064bb", "aB", "… with uppercase first"),
+    ("ar-u-kk", "\ufdf2", "\u0627\u0644\u0644\u0647", "presentation forms: a ligature a tertiary difference"),
+    ("ar-u-kk", "\ufe91", "\u0628", "… an initial form identical"),
+    ("ar-u-kk-ks-identic", "\ufe91", "\u0628", "… up to the identical level"),
+    # my: some 265 tailored primaries after one root letter (U+1034), more than one byte holds
+    ("my-u-kk", "\u1034", "\u1036", "Burmese: the root letter before the first item of the gap"),
+    ("my-u-kk", "\u1036", "\u102d\u102f", "the first two items"),
+    ("my-u-kk", "\u1031\u102c\u1011\u1039", "\u102d\u102f\u1011\u1039", "items 126 and 127"),
+    ("my-u-kk", "\u102d\u102f\u1011\u1039", "\u1012\u1039", "items 127 and 128"),
+    ("my-u-kk", "\u1012\u1039", "\u102c\u1012\u1039", "items 128 and 129"),
+    ("my-u-kk", "\u1031\u1011\u1039", "\u1012\u1039", "items 125 and 128"),
+    ("my-u-kk", "\u103b\u103d\u103e", "\u103c\u103d\u103e", "the last two items"),
+    ("my-u-kk", "\u103c\u103d\u103e", "\u1062", "the last item before the next root letter"),
+    ("my-u-kk", "\u1034\u4e00", "\u1036", "the root letter and Han against the first item"),
+    ("my-u-kk-kb", "\u1000\u103a\u1036\u1000\u1039", "\u1000\u1039\u1036\u1000\u103a", "backwards across the first item of the gap"),
+    ("my-u-kk", "\u1000\u1037\u1038", "\u1000\u1038\u1037", "a key that starts with a mark and ends in the next segment"),
+    ("my-u-kk", "\u1000\u1037\u103a\u1038", "\u1000\u1037\u1038", "… with a mark between"),
+    ("my-u-kk", "\u1000\u1037\u108c", "\u1000\u1038", "… and without its second code point"),
+    ("my-u-kk", "\u102d\u102fa", "\u102d\u102f\u1000\u1039", "a shorter item and a letter against a longer item"),
+    ("my-u-kk", "\u1036\u1036", "\u102d\u102f", "two items against one"),
+    ("my-u-kk", "\u1000\u1039", "\u1000\u103a", "a secondary difference inside the gap"),
+    ("my-u-kk-ks-level1", "\u1000\u1039", "\u1000\u103a", "… equal at the primary level"),
+    ("my-u-kk", "\u102c\u1000\u103a", "\u102b\u1000\u1039", "a chain of secondary differences"),
+    ("my-u-kk", "\u1021\u102d\u1000\u1039", "\u1023\u1000\u1039", "a tertiary difference after an item"),
+    ("my-u-kk", "\u1000", "a", "[reorder Mymr]: Burmese before Latin"),
+    ("my-u-kk-kf-upper", "\u1000\u1039A", "\u1000\u1039a", "uppercase first after an item"),
+    ("my-u-kk-kb", "\u1000\u1039\u1000\u103a", "\u1000\u103a\u1000\u1039", "backwards after items"),
+    ("my-u-kk-ka-shifted-ks-level4", "\u1000\u1039-", "\u1000\u1039", "shifted after an item"),
+    ("my-u-kk-ka-shifted", "-\u1036", "\u1036", "shifted before an item"),
+    ("my-u-kk-kn", "\u1000\u10392", "\u1000\u103910", "a number after an item"),
+    ("my-u-kk-ks-identic", "\u1000\u1039", "\u1000\u103a", "the identical level"),
     # pairs the delta mutation of 2026-12-21 asked for
     ("ru-u-kk", "\u2ce3", "z", "the last Coptic primary moves with its range"),
     ("ru-u-kk-ka-shifted", "я", "a", "[reorder] with shifted"),
@@ -209,6 +267,7 @@ def main():
         return '"' + "".join(c if c.isascii() and c.isprintable() and c not in '"\\' else f"\\u{{{ord(c):X}}}" for c in s) + '"'
 
     o = sys.stdout
+    o.write("// SPDX-License-Identifier: MIT\n")
     o.write("// Generated by tools/cldr_gen/settings_cases.py; do not edit.\n")
     o.write(f"// Every expected order is ICU's ({version}, ICU collation version {icu}).\n\n")
     o.write('const std = @import("std");\nconst testing = std.testing;\nconst collate = @import("root.zig");\n\n')
@@ -219,15 +278,10 @@ def main():
         o.write(f"    .{{ .locale = {zs(loc)}, .a = {zs(x)}, .b = {zs(y)}, .icu = {order}, .what = {zs(what)} }},\n")
     o.write("};\n\n")
     o.write(
-        """test "CLDR settings ([reorder], [caseFirst], [backwards 2], [suppressContractions]) order as ICU does" {
+        """test "CLDR settings ([reorder], [caseFirst], [backwards 2], [suppressContractions], [before 2]) and long gaps order as ICU does" {
     const gpa = testing.allocator;
-    var refused: usize = 0;
     for (cases) |c| {
-        const coll = collate.Collator.init(c.locale, .{}) catch |err| {
-            try testing.expectEqual(error.UnsupportedLocale, err);
-            refused += 1;
-            continue;
-        };
+        const coll = try collate.Collator.init(c.locale, .{});
         const got = coll.compare(c.a, c.b);
         if (got != c.icu) {
             std.debug.print("{s}: {s} vs {s}: ICU {t}, collate {t} ({s})\\n", .{ c.locale, c.a, c.b, c.icu, got, c.what });
@@ -240,8 +294,6 @@ def main():
         defer gpa.free(kb);
         try testing.expectEqual(c.icu, std.mem.order(u8, ka, kb));
     }
-    // ar is the one refused locale in the table ([before 2])
-    try testing.expectEqual(@as(usize, 1), refused);
 }
 """
     )

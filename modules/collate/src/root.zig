@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 
 //! collate — language-sensitive string order: the Unicode Collation Algorithm (UTS #10) over
-//! the CLDR root collation, with the CLDR tailorings ICU 76 applies, for 94 locales (Czech "ch" after "h",
+//! the CLDR root collation, with the CLDR tailorings ICU 76 applies, for 96 locales (Czech "ch" after "h",
 //! "č" after "c"; Slovak, Polish, Hungarian, Spanish "ñ", the Nordic and Baltic orders; Russian,
-//! Greek, Hebrew, Hindi … with their own script first; Danish uppercase first; French Canadian accents …).
+//! Greek, Hebrew, Arabic, Hindi, Burmese … with their own script first; Danish uppercase first; French
+//! Canadian accents …).
 //!
 //!     const c = try collate.Collator.init("cs-CZ", .{});
 //!     c.compare("chata", "hrad") // .gt: in Czech "ch" is a letter after "h"
@@ -32,8 +33,8 @@
 //! locale's scripts before Latin, by ICU's script groups), `[caseFirst upper]` (Danish, Maltese),
 //! `[backwards 2]` (French Canadian), `[suppressContractions]` (Serbian, Macedonian …);
 //! `case_first` and `backwards` set them for any locale. CLDR tailorings that need rules this
-//! module does not apply (Chinese pinyin/stroke, Japanese, Korean Hanja; Arabic's `[before 2]`,
-//! Burmese, Thai, Church Slavonic) are refused with `error.UnsupportedLocale` instead of being sorted as root;
+//! module does not apply (Chinese pinyin/stroke, Japanese, Korean Hanja, Thai, Church Slavonic)
+//! are refused with `error.UnsupportedLocale` instead of being sorted as root;
 //! `unsupportedLocales` lists them.
 //!
 //! CLDR also tailors aa, bal, dz, sa, ssy, vo and wae, but ICU 76 sorts them as root; so does
@@ -62,7 +63,7 @@ const tl = @import("tailorings.zig");
 pub const not_in_icu = tl.not_in_icu;
 
 pub const meta = .{
-    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 94 locales (cs, sk, pl, ru, el, he, hi, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted, numbers by value, script reordering, case first, backwards accents; CLDR 46 = ICU 76",
+    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 96 locales (cs, sk, pl, ru, el, he, ar, hi, my, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted, numbers by value, script reordering, case first, backwards accents; CLDR 46 = ICU 76",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -995,16 +996,28 @@ test "data bounds the code relies on: decomposition length, combining classes, w
     };
 }
 
-test "data bounds the code relies on: a key that starts with a mark is made of marks" {
-    // so a key that starts at a non-first element of a canonical segment is loaded with that segment
+test "data bounds the code relies on: a key that starts with a mark is made of marks, or is two code points long" {
+    // so a key that starts at a non-first element of a canonical segment is loaded with that
+    // segment; or, two code points long (Burmese U+1037 U+1038, a dot below and a visarga), it
+    // needs the next segment only when its mark ends the segment, and `Queue.compact` then moves
+    // nothing but the key's first code point, which `refill` has read already
     for (rt.contractions) |c| {
         const key = rt.contraction_cps[c.key_off..][0..c.key_len];
         if (ccc(key[0]) != 0) for (key) |k| try std.testing.expect(ccc(k) != 0);
     }
+    var mixed: usize = 0;
     for (&tl.all) |*t| for (t.entries) |e| {
         const key = t.cps[e.key_off..][0..e.key_len];
-        if (ccc(key[0]) != 0) for (key) |k| try std.testing.expect(ccc(k) != 0);
+        if (ccc(key[0]) == 0) continue;
+        const marks = for (key) |k| {
+            if (ccc(k) == 0) break false;
+        } else true;
+        if (!marks) {
+            try std.testing.expectEqual(@as(usize, 2), key.len);
+            mixed += 1;
+        }
     };
+    try std.testing.expectEqual(@as(usize, 1), mixed);
 }
 
 test "data bounds the code relies on: digits and the primaries of numbers" {

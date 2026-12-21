@@ -21,12 +21,13 @@ leaves 127 places after it (and 127 before) for tailored weights: a tailored pri
 root primary P is (P << 8) | 0x80 + 1 + i, i its place in the gap. Secondary and tertiary
 tailorings do the same within the weights of their primary (and secondary).
 
-Rules (UTS #35 Part 5 §3, the ICU syntax). Applied: `&` resets (with `[before 1]`), the relations
+Rules (UTS #35 Part 5 §3, the ICU syntax). Applied: `&` resets (with `[before 1]`, `[before 2]`,
+`[last tertiary ignorable]` and `[last secondary ignorable]`), the relations
 `<` `<<` `<<<` `=` and their `*` star forms with ranges, contractions, extensions (`/`), quoting
 and escapes, `[import xx]`, `[normalization on]` and `[optimize …]` (no effect here: input is
 always normalized), and the settings `[reorder …]` (scripts, not the special groups), `[caseFirst
-upper|lower|off]` and `[backwards 2]`, which the run time applies. A locale whose standard rules use
-anything else (`[before 2|3]`, `[first|last …]`, prefixes `|`, `[suppressContractions]`,
+upper|lower|off]`, `[backwards 2]` and `[suppressContractions]`, which the run time applies. A
+locale whose standard rules use anything else (`[before 3]`, other `[first|last …]`, prefixes `|`,
 `[alternate]`, `[caseLevel]`) is listed in `unsupported`, and `Collator.init` refuses it
 rather than sorting it as root.
 
@@ -356,6 +357,10 @@ LOWER, MIXED, UPPER = 0, 1, 2  # ICU's case bits
 # places of room: Korean puts up to 1332 Hanja secondary after one Hangul syllable.
 SHIFT = {1: 8, 2: 12, 3: 8}
 TERTIARY_ELEMENT_BASE = 0x20  # above every DUCET tertiary weight (5 bits)
+# The tertiary weight of ICU's constructed [last secondary ignorable] element (FractionalUCA.txt
+# [,, 3D 02]): no character has it; tertiary elements reset to it sort above those after
+# [last tertiary ignorable].
+LAST_SECONDARY_IGNORABLE = "last secondary ignorable"
 
 
 class Builder:
@@ -519,23 +524,66 @@ class Builder:
             return (self.append(("pb", p)), COMMON_S, COMMON_T, var, LOWER)
         return (self.append(("p", prev)), COMMON_S, COMMON_T, var, LOWER)
 
+    def before2(self, ce):
+        """A new element right before `ce` at the secondary level (ICU's CollationBuilder for
+        `&[before 2]`): before a tailored secondary weight, in its place; before the common
+        secondary weight of a primary, after the items an earlier `[before 2]` put there, below
+        the common weight ("BEFORE_WEIGHT16"). The primary stays."""
+        p, s, t, var, _ = ce
+        if p == 0:
+            raise Unsupported("[before 2] on a primary ignorable")
+        if isinstance(s, Node):
+            lst = self.lists[s.key]
+            node = Node(s.key)
+            lst.insert(lst.index(s), node)
+            return (p, node, COMMON_T, var, LOWER)
+        if s != COMMON_S:
+            # ICU would go to the root's secondary weight before this one; no CLDR locale needs it
+            raise Unsupported("[before 2] on an uncommon root secondary weight")
+        return (p, self.append(("sb", wid(p))), COMMON_T, var, LOWER)
+
     def resolve(self, w, level):
         shift = SHIFT[level]
         mid = 1 << (shift - 1)
         if isinstance(w, int):
             return (w << shift) | mid if w else 0
+        if w == LAST_SECONDARY_IGNORABLE:
+            raise Unsupported("= [last secondary ignorable]")
         lst = self.lists[w.key]
         i = lst.index(w)
+        if w.key[0] == "p" and level == 1 and len(lst) >= mid:
+            return (base_of(w.key) << shift) | (mid + 1)  # a long gap: see `continuation`
         if i + 1 >= mid:
             raise Unsupported(f"more than {mid - 1} tailored weights in one gap")
         if w.key[0] == "pb":  # before the first primary of a group, in its own weight
             return (base_of(w.key) << shift) | (mid - len(lst) + i)
+        if w.key[0] == "sb":  # before the common secondary weight of a primary ([before 2])
+            return (COMMON_S << shift) | (mid - len(lst) + i)
         base = base_of(w.key)
         if w.key[0] == "t" and w.key[1] == w.key[2] == ("r", 0):
             # a tertiary element (no primary, no secondary weight): ICU gives these tertiary
             # weights above all others ("[first secondary ignorable [,, 3D 02]]")
-            base = TERTIARY_ELEMENT_BASE
+            base = TERTIARY_ELEMENT_BASE + (1 if w.key[3] == LAST_SECONDARY_IGNORABLE else 0)
         return (base << shift) | (mid + 1 + i)
+
+    def continuation(self, p):
+        """The second element of a tailored primary in a gap with more tailored primaries than its
+        low byte holds (Burmese puts some 300 after one letter), or None. ICU gives such items
+        longer primary weights; here every item of the gap gets the same first primary (the gap's
+        first place) and a second element [8000+n.0.0] with its place n (1, 2, …) in the gap, as
+        an implicit weight's [BBBB.0000.0000] (UTS #10 §10.1.3): it has no secondary or tertiary
+        weight, no case, is not variable and is not moved by [reorder], so primaries compare as
+        one long weight and the other levels as ICU's single element. (8000+n keeps it clear of
+        the merge separator's primary 0001, which `backwards` looks for, and of the variable
+        range.) Returns the run-time primary."""
+        if not isinstance(p, Node) or p.key[0] != "p":
+            return None
+        lst = self.lists[p.key]
+        if len(lst) < 1 << (SHIFT[1] - 1):
+            return None
+        n = lst.index(p) + 1
+        assert n < 0x8000
+        return ((0x8000 + n) << SHIFT[1]) | (1 << (SHIFT[1] - 1))
 
 
 class Unsupported(Exception):
@@ -546,6 +594,9 @@ class Unsupported(Exception):
 # Rule syntax
 
 SYNTAX = set("&<=/|[]'\\#*-")
+# Pattern_White_Space (UAX #31), which ICU's rule parser skips between tokens: the Arabic rules put
+# a LEFT-TO-RIGHT MARK (U+200E) before most strings.
+PATTERN_WS = set("\t\n\v\f\r \x85\u200e\u200f\u2028\u2029")
 
 
 def tokenize(rules):
@@ -555,7 +606,7 @@ def tokenize(rules):
     toks = []
     while i < n:
         c = rules[i]
-        if c.isspace():
+        if c in PATTERN_WS:
             i += 1
             continue
         if c == "#":
@@ -624,7 +675,7 @@ def tokenize(rules):
                     cps.append(ord(rules[i + 1]))
                     i += 2
                 continue
-            if not quoted and (c.isspace() or c in SYNTAX):
+            if not quoted and (c in PATTERN_WS or c in SYNTAX):
                 break
             cps.append(ord(c))
             i += 1
@@ -707,16 +758,23 @@ def apply_rules(b, rules, load_rules, depth=0):
             raise Unsupported(f"[{val}]")
         if kind == "op" and val == "&":
             i += 1
-            before = False
+            before = 0
             if i < len(toks) and toks[i] == ("opt", "last tertiary ignorable"):
                 # ICU: there is no tertiary ignorable but the completely ignorable element
                 i += 1
                 anchor = [(0, 0, 0, False, LOWER)]
                 continue
+            if i < len(toks) and toks[i] == ("opt", "last secondary ignorable"):
+                # ICU: the root's last secondary ignorable is a constructed tertiary element
+                # [,, 3D 02] (FractionalUCA.txt) that no character has; items after it are
+                # tertiary elements above those after [last tertiary ignorable]
+                i += 1
+                anchor = [(0, 0, LAST_SECONDARY_IGNORABLE, False, LOWER)]
+                continue
             if i < len(toks) and toks[i][0] == "opt":
-                if toks[i][1] != "before 1":
+                if toks[i][1] not in ("before 1", "before 2"):
                     raise Unsupported(f"[{toks[i][1]}]")
-                before = True
+                before = int(toks[i][1][-1])
                 i += 1
             anchor = b.ces_of(nfd(take("str")))
             continue
@@ -748,6 +806,8 @@ def apply_rules(b, rules, load_rules, depth=0):
                     ext = take("str")
             for s in strings:
                 key = nfd(s)
+                if level == 0 and before:
+                    raise Unsupported(f"[before {before}] followed by =")
                 if level == 0:
                     ces = b.set_case_bits(key, list(anchor))
                     b.overlay[key] = ces + (b.ces_of(nfd(ext)) if ext else [])
@@ -755,10 +815,10 @@ def apply_rules(b, rules, load_rules, depth=0):
                     continue
                 last = anchor[-1]
                 if before:
-                    if level != 1:
-                        raise Unsupported("[before 1] followed by a weaker relation")
-                    new = b.before1(last)
-                    before = False
+                    if level != before:
+                        raise Unsupported(f"[before {before}] followed by a relation of another strength")
+                    new = b.before1(last) if before == 1 else b.before2(last)
+                    before = 0
                 else:
                     new = b.after(level, last)
                 ces = b.set_case_bits(key, anchor[:-1] + [new])
@@ -820,10 +880,15 @@ def enc_root(ce):
 
 
 def enc64(b, ce):
+    """The run-time elements of one symbolic element: one, or two in a long gap (`continuation`)."""
     p, s, t, _, case = ce
     s = b.resolve(s, 2)
     assert s < 1 << 22
-    return (b.resolve(p, 1) << 40) | (case << 38) | (s << 16) | b.resolve(t, 3)
+    out = [(b.resolve(p, 1) << 40) | (case << 38) | (s << 16) | b.resolve(t, 3)]
+    cont = b.continuation(p)
+    if cont is not None:
+        out.append(cont << 40)
+    return out
 
 
 def hexrows(vals, width, per):
@@ -1080,7 +1145,8 @@ def main():
                 continue
             apply_rules(b, rules, load_rules)
             b.moves = frac.reorder(b.reorder) if b.reorder else []
-            items = [(k, [enc64(b, ce) for ce in v]) for k, v in b.overlay.items()]
+            items = [(k, [w for ce in v for w in enc64(b, ce)]) for k, v in b.overlay.items()]
+            assert all(len(v) <= 40 for _, v in items), f"{name}: an expansion longer than Iter.ces"
         except Unsupported as e:
             unsupported.append((name.replace("_", "-"), str(e)))
             continue
