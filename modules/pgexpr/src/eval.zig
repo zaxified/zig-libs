@@ -490,7 +490,7 @@ const Ctx = struct {
             },
             .timestamp => switch (v) {
                 .date => |d| .{ .timestamp = datetime.dayStart(d) catch |e| return dtErr(e) },
-                .timestamptz => |t| .{ .timestamp = datetime.toLocal(t, try zoneOf(c.row)) },
+                .timestamptz => |t| .{ .timestamp = datetime.inRange(datetime.toLocal(t, try zoneOf(c.row))) catch |e| return dtErr(e) },
                 else => try input(c.a, v.text, to, zone),
             },
             .timestamptz => switch (v) {

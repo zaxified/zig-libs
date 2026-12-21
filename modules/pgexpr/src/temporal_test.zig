@@ -146,6 +146,15 @@ test "date_trunc: the long units, an interval, a zone (PostgreSQL 17.12)" {
     });
 }
 
+test "a timestamptz at the end of the range read in a zone east of UTC is no timestamp (PostgreSQL 17.12)" {
+    try expectEvalError(error.OutOfRange, "timestamptz '294276-12-31 23:59:59+00'::timestamp");
+    try expectEvalError(error.OutOfRange, "(timezone(interval '00:00:00.5', timestamp '294276-12-31 23:59:59'))::timestamp");
+    try expectCases(&.{
+        .{ "(timestamptz '294276-12-31 23:59:59+00')::date", "294277-01-01" },
+        .{ "(timestamptz '294276-12-31 23:59:59+00')::time", "00:59:59" },
+    });
+}
+
 test "AT TIME ZONE and timezone() (PostgreSQL 17.12)" {
     try expectCases(&.{
         .{ "timestamp '2026-07-15 12:00' at time zone 'UTC'", "2026-07-15 14:00:00+02" },
