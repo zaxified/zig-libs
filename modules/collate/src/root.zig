@@ -369,37 +369,9 @@ fn canonical(name: []const u8, buf: []u8) []const u8 {
 
 /// The next scalar at `s[pos.*..]`; an ill-formed maximal subpart is U+FFFD.
 fn decode(s: []const u8, pos: *usize) u21 {
-    const b0 = s[pos.*];
-    if (b0 < 0x80) {
-        pos.* += 1;
-        return b0;
-    }
-    const need: usize, var cp: u21, const lo: u8, const hi: u8 = switch (b0) {
-        0xC2...0xDF => .{ 1, b0 & 0x1F, 0x80, 0xBF },
-        0xE0 => .{ 2, b0 & 0x0F, 0xA0, 0xBF },
-        0xE1...0xEC, 0xEE, 0xEF => .{ 2, b0 & 0x0F, 0x80, 0xBF },
-        0xED => .{ 2, b0 & 0x0F, 0x80, 0x9F },
-        0xF0 => .{ 3, b0 & 0x07, 0x90, 0xBF },
-        0xF1...0xF3 => .{ 3, b0 & 0x07, 0x80, 0xBF },
-        0xF4 => .{ 3, b0 & 0x07, 0x80, 0x8F },
-        else => {
-            pos.* += 1;
-            return 0xFFFD;
-        },
-    };
-    var i: usize = 1;
-    while (i <= need) : (i += 1) {
-        const p = pos.* + i;
-        const first_lo = if (i == 1) lo else 0x80;
-        const first_hi = if (i == 1) hi else 0xBF;
-        if (p >= s.len or s[p] < first_lo or s[p] > first_hi) {
-            pos.* += i;
-            return 0xFFFD;
-        }
-        cp = (cp << 6) | (s[p] & 0x3F);
-    }
-    pos.* += need + 1;
-    return cp;
+    const st = unitext.utf8Step(s, pos.*);
+    pos.* += st.len;
+    return st.cp;
 }
 
 const hangul_s: u21 = 0xAC00;

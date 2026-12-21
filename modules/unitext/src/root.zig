@@ -96,6 +96,13 @@ pub const UnaccentOptions = unaccent_mod.UnaccentOptions;
 pub const unaccent = unaccent_mod.unaccent;
 pub const unaccentTo = unaccent_mod.unaccentTo;
 
+// one UTF-8 decoding step with this module's ill-formed-input policy (Unicode 17 Table 3-7,
+// U+FFFD per maximal subpart); public for sibling modules that walk scalars themselves
+const utf8_mod = @import("utf8.zig");
+pub const Utf8Step = utf8_mod.Step;
+/// Decode the unit at `s[i]` (`i < s.len`): `.cp` (U+FFFD when `!valid`), `.len` 1..4.
+pub const utf8Step = utf8_mod.step;
+
 // accent- and case-insensitive search with offsets in the original text
 const search_mod = @import("search.zig");
 pub const FoldedNeedle = search_mod.FoldedNeedle;

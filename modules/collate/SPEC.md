@@ -150,7 +150,7 @@ under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４
 
 ## Backlog / deferred
 
-- **Own UTF-8 decoder duplicates `unitext` (review 2026-12-17).** `decode` (root.zig, U+FFFD per maximal subpart, Table 3-7 ranges) has the contract of `unitext`'s internal `utf8.step`. Needs `unitext` to export `step` (with `Step`) first, then `decode` goes; delta mutation of both after. Also: three locale-name resolvers in the family (see numparse's backlog).
+- **Three locale-name resolvers in the family** (see numparse's backlog). The own UTF-8 decoder of the 2026-12-17 review is gone (2026-12-21: `unitext.utf8Step`).
 - **`[reorder]`** (script groups from the root primaries), which unlocks 45 refused locales
   (ru, uk, bg, el, ar, he, hi …); then `caseFirst upper` (da, mt), `backwards 2` (fr-CA).
 - **CJK collations** (zh pinyin/stroke, ja) — large data; when a consumer asks.
