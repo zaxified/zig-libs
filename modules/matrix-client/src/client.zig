@@ -868,12 +868,6 @@ pub const Client = struct {
         return std.mem.concat(c.gpa, u8, &.{ bearer, s.access_token });
     }
 
-    fn currentEpoch(c: *Client) std.Io.Cancelable!u64 {
-        try c.lock.lock(c.io);
-        defer c.lock.unlock(c.io);
-        return c.epoch;
-    }
-
     /// Whether `header`'s token is still the one in use. With `lock` held.
     fn inUse(c: *Client, header: []const u8) bool {
         const s = c.current orelse return false;
