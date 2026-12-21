@@ -40,7 +40,7 @@ and a pinned sha256, aliases marked (six codes under two macros), the five ambig
 names handled; **`kindOf` and `classOf` also sort a code the table lacks** (an extension's), where
 Go returns "" and Rust keeps `Other`; every condition name checked against a live server
 (`RAISE <name>`), not only generated. · **Where we are behind:** no "is this error worth a
-retry" predicate (Npgsql), no condition-name → code lookup (psycopg) (→ Backlog items).
+retry" predicate (Npgsql) (→ Backlog item); the condition-name lookup (psycopg) was added 2026-12-21.
 
 ## What this module is, and what it is not
 
@@ -132,8 +132,7 @@ and warning classes are not PL/pgSQL conditions; their rows rest on the generate
   record names each code's source (PostgreSQL docs "Appendix A", the retry notes in the
   transaction-isolation chapter). Effort S. Decide first whether `pg` keeps its two-code
   `isRetryable` (it has no table, by design) and the module owns the wider one.
-- **Lookup by condition name** (psycopg `lookup("UNDEFINED_TABLE")`): `byName(name) ?*const Code`,
-  ASCII case-insensitive, for configuration ("ignore these errors") and for readers of logs;
-  the five names that belong to two codes return the first row and the other is reachable
-  through `all`. Effort S; extend the fuzz harness's oracle (a scan of the table).
+- ~~**Lookup by condition name**~~ — done 2026-12-21: `byName(name) ?*const Code`, ASCII
+  case-insensitive; the five two-code names return the first row, the other is in `all`. The fuzz
+  oracle scans the table.
 - **New release:** rerun `tools/gen-codes.py` when `pg` moves to PostgreSQL 20.

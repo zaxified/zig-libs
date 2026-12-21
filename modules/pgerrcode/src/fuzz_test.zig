@@ -15,6 +15,7 @@
 //!     `x[0..2]`, and exists for every code of the table;
 //!   - `kindOf(x)` is the entry's kind, else by class: `00` success, `01` and
 //!     `02` warning, anything else an error;
+//!   - `byName(x)` is the first row whose name equals `x` ignoring ASCII case;
 //!   - `inClass(x, g)` holds exactly when `x` has five characters, `g` at
 //!     least two, and their first two characters agree.
 
@@ -112,6 +113,23 @@ fn check(x: []const u8, src: anytype) !void {
         if (by_class != .err) mark(.class_rule_miss);
     }
 
+    // byName: x as a name, and the entry's own name (upper-cased) against a scan
+    var first: ?*const root.Code = null;
+    for (&root.code.all) |*c| {
+        if (c.name.len == x.len and std.ascii.eqlIgnoreCase(c.name, x)) {
+            first = c;
+            break;
+        }
+    }
+    if (root.byName(x) != first) return error.ByNameDisagreesWithScan;
+    if (got) |c| {
+        var up: [64]u8 = undefined;
+        const n = std.ascii.upperString(&up, c.name);
+        const want_row = for (&root.code.all) |*o| {
+            if (std.mem.eql(u8, o.name, c.name)) break o;
+        } else unreachable;
+        if (root.byName(n) != want_row) return error.ByNameOfUpperCase;
+    }
     // inClass against a generic code of the table, a random string, or x itself
     var gbuf: [4]u8 = undefined;
     const gl = src.slice(&gbuf);

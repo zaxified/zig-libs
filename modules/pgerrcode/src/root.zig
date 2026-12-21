@@ -67,6 +67,19 @@ pub fn lookup(sqlstate: []const u8) ?*const Code {
     return alias;
 }
 
+/// The entry whose condition name is `cond_name` ("undefined_table"), compared
+/// ASCII case-insensitively ("UNDEFINED_TABLE" works too), or null if no code
+/// has that name. For configuration ("ignore these errors") and for readers of
+/// logs; psycopg's `errors.lookup("UNDEFINED_TABLE")` is the model.
+///
+/// Five names belong to two codes each (see `Code.name`); the first row of
+/// `code.all` wins and the other is reachable through `code.all`. The name of
+/// an alias row (`undefined_cursor`, the second macro of 34000) is found too.
+pub fn byName(cond_name: []const u8) ?*const Code {
+    for (&code.all) |*c| if (std.ascii.eqlIgnoreCase(c.name, cond_name)) return c;
+    return null;
+}
+
 /// The condition name of a code: "23505" → "unique_violation".
 pub fn name(sqlstate: []const u8) ?[]const u8 {
     return if (lookup(sqlstate)) |c| c.name else null;
@@ -240,4 +253,24 @@ test "inClass: five characters against a generic code of two or more" {
     try testing.expect(!inClass("", "23000"));
     // the characters after the class never matter, those before the third do
     try testing.expect(inClass("23ZZZ", "23AAA"));
+}
+
+test "byName: case-insensitive, exact, the first row of an ambiguous name" {
+    try testing.expectEqualStrings("42P01", &byName("undefined_table").?.sqlstate);
+    try testing.expectEqualStrings("42P01", &byName("UNDEFINED_TABLE").?.sqlstate);
+    try testing.expectEqualStrings("23505", &byName("Unique_Violation").?.sqlstate);
+    try testing.expect(byName("no_such_condition") == null);
+    try testing.expect(byName("") == null);
+    try testing.expect(byName("undefined_tabl") == null);
+    try testing.expect(byName("undefined_table ") == null);
+    try testing.expect(byName("undefined_tables") == null);
+    // five names belong to two codes: errcodes.txt's first row wins (the warning)
+    try testing.expectEqualStrings("01004", &byName("string_data_right_truncation").?.sqlstate);
+    // an alias row's own name is found, and it is the alias
+    try testing.expect(byName("undefined_cursor").?.alias);
+    // every named row is found by its name, to a row of that very name
+    for (code.all) |c| {
+        const got = byName(c.name).?;
+        try testing.expect(std.ascii.eqlIgnoreCase(got.name, c.name));
+    }
 }
