@@ -332,6 +332,9 @@ pub const Store = struct {
         NotInTransaction,
         /// `sequence` inside a transaction: it would hold the counter's lock.
         InTransaction,
+        /// Inside a transaction an earlier statement made fail: the server
+        /// would refuse any statement (25P02) until ROLLBACK.
+        TransactionFailed,
         /// The table name cannot be quoted (a NUL byte, an encoding error) or
         /// is too long for the statement buffers.
         BadTableName,
@@ -367,6 +370,7 @@ pub const Store = struct {
         // Checked before the counter moves: a number taken and then not
         // written would be a gap (sequence) or a lost row lock (gapless).
         if (out.len < series.pattern.len) return error.NoSpaceLeft;
+        if (c.transactionStatus() == .in_error) return error.TransactionFailed;
         switch (series.mode) {
             .gapless => if (c.transactionStatus() != .in_transaction) return error.NotInTransaction,
             .sequence => if (c.transactionStatus() != .idle) return error.InTransaction,

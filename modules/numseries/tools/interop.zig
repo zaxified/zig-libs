@@ -140,6 +140,11 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
 
     std.debug.print("interop-numseries: step gapless\n", .{});
     if (store.next(a, fv, dec16, &buf)) |_| check(false, "gapless outside a transaction was allowed", .{}) else |e| check(e == error.NotInTransaction, "gapless outside: {t}", .{e});
+    // a failed transaction is named as such, in both modes
+    try exec(a, "BEGIN");
+    _ = a.exec("SELECT 1/0", .{}) catch {};
+    if (store.next(a, fv, dec16, &buf)) |_| check(false, "gapless in a failed transaction was allowed", .{}) else |e| check(e == error.TransactionFailed, "gapless, failed transaction: {t}", .{e});
+    try exec(a, "ROLLBACK");
     try exec(a, "BEGIN");
     check(eqNum(store.next(a, fv, dec16, &buf), "2612160001"), "the first number is not 2612160001", .{});
     check(eqNum(store.next(a, fv, dec16, &buf), "2612160002"), "second in the same transaction", .{});
@@ -211,6 +216,8 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
     const seq: numseries.Series = .{ .code = "ORD", .pattern = try .parse("ORD{#####}"), .mode = .sequence };
     try exec(a, "BEGIN");
     if (store.next(a, seq, dec16, &buf)) |_| check(false, "sequence inside a transaction was allowed", .{}) else |e| check(e == error.InTransaction, "sequence inside: {t}", .{e});
+    _ = a.exec("SELECT 1/0", .{}) catch {};
+    if (store.next(a, seq, dec16, &buf)) |_| check(false, "sequence in a failed transaction was allowed", .{}) else |e| check(e == error.TransactionFailed, "sequence, failed transaction: {t}", .{e});
     try exec(a, "ROLLBACK");
     check(eqNum(store.next(a, seq, dec16, &buf), "ORD00001"), "sequence 1", .{});
     check(eqNum(store.next(a, seq, dec17, &buf), "ORD00002"), "sequence 2, never resets", .{});

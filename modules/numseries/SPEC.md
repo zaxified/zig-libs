@@ -104,10 +104,6 @@ state.
 
 ## Backlog / deferred
 
-- **A gapless call inside a FAILED transaction** (`transactionStatus() == .in_error`) returns
-  `NotInTransaction`; it is in a transaction, a failed one (the server would answer 25P02). A
-  distinct error, or letting the statement reach the server, would name it right (noted by the
-  2026-12-16 mutation run).
 - **Survey** (SURVEY-PLAYBOOK.md): Frappe naming series, Odoo `ir.sequence`, Pohoda / Money /
   Fakturoid / iDoklad číselné řady, SAP number ranges; sets Scope.
 - **Fiscal year start month**, **a reason table for explained gaps** (Flexi, Money): when a
