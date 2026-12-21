@@ -14,10 +14,12 @@
 //! so `Cafe\u{301}` matched by `cafe` is highlighted whole. A needle that
 //! starts or ends inside one code point's fold takes that code point (`s`
 //! in `ß`, which folds to `ss`; `se` in `Straße` is `ße`, `eu` in `Œuvre` is
-//! `Œu`), as a LIKE over the folded text finds it. Ill-formed
-//! bytes compare as themselves. Per code point folding differs from folding
-//! the whole string only where NFC composes two code points that are not a
-//! base and a nonspacing mark (Hangul jamo, some Indic vowel signs).
+//! `Œu`), as a LIKE over the folded text finds it. An ill-formed byte
+//! matches only the same ill-formed byte, not a byte of a valid sequence
+//! (`\xD0` does not match the start of `ж`, `D0 B6`). Per code point
+//! folding differs from folding the whole string only where NFC composes
+//! two code points that are not a base and a nonspacing mark (Hangul jamo,
+//! some Indic vowel signs).
 //!
 //! ICU's `usearch` at primary strength is the full-blown relative (collation
 //! elements, locale tailoring, grapheme-aligned matches); Go's
@@ -38,6 +40,9 @@ pub const FoldedNeedle = struct {
 
     buf: [capacity]u8 = undefined,
     len: usize = 0,
+    /// Which bytes of `buf` are ill-formed input kept as itself: such a byte
+    /// matches only the same ill-formed byte, never a byte of a valid sequence.
+    ill: std.StaticBitSet(capacity) = .empty,
 
     /// `casefold(unaccent(needle))`, code point by code point.
     /// `error.TooLarge` when the fold is longer than `capacity`.
@@ -50,6 +55,7 @@ pub const FoldedNeedle = struct {
             const f = foldOne(needle[i..][0..st.len], st, &fb);
             if (n.len + f.len > capacity) return error.TooLarge;
             @memcpy(n.buf[n.len..][0..f.len], f);
+            if (!st.valid) n.ill.setRangeValue(.{ .start = n.len, .end = n.len + f.len }, true);
             n.len += f.len;
             i += st.len;
         }
@@ -63,49 +69,81 @@ pub const FoldedNeedle = struct {
 
 /// The first match of `needle` in `haystack` at or after byte `from`
 /// (a code point boundary), or null; an empty needle matches nothing.
+/// Each code point of the haystack is folded once: the folded bytes pass
+/// through a ring as long as the needle plus one fold.
 pub fn findFolded(haystack: []const u8, needle: *const FoldedNeedle, from: usize) ?Match {
     const nd = needle.slice();
     if (nd.len == 0) return null;
-    var fb: [fold_max]u8 = undefined;
-    var first_fb: [fold_max]u8 = undefined;
-    var start = from;
-    while (start < haystack.len) {
-        const first = utf8.step(haystack, start);
-        defer start += first.len;
-        // A match does not start on a mark (its fold is empty), but it may
-        // start at any code point of a longer fold: `se` in `ße` (`sse`).
-        // Never inside one: U+0080's fold `C2 80` does not hold a lone `80`.
-        const first_fold = foldOne(haystack[start..][0..first.len], first, &first_fb);
-        for (0..first_fold.len) |skip| {
-            if (skip > 0 and first_fold[skip] & 0xC0 == 0x80) continue;
-            if (matchFrom(haystack, start, first_fold[skip..], first.len, nd, &fb)) |end|
-                return .{ .start = start, .end = end };
+    var w: Window = .{};
+    var pos = from; // the next code point to fold
+    var p: usize = 0; // the candidate start, counted in folded bytes
+    while (true) {
+        while (w.len - p < nd.len) {
+            if (pos >= haystack.len) return null;
+            pos = w.push(haystack, pos);
         }
+        // A match may start at any byte of a fold (`se` in `ße`, `sse`), but
+        // never inside a UTF-8 sequence: a valid needle starts on a lead
+        // byte, and an ill-formed needle byte matches only ill-formed input.
+        if (w.matches(p, needle)) {
+            const last = (p + nd.len - 1) & Window.mask;
+            return .{ .start = w.src_start[p & Window.mask], .end = marksAfter(haystack, w.src_end[last]) };
+        }
+        p += 1;
     }
-    return null;
 }
 
-/// Whether `nd` matches the folded haystack from `head` (the rest of the
-/// fold of the code point at `start`, `head_len` bytes long in the
-/// haystack) onwards; the end of the range, marks after it taken in.
-fn matchFrom(haystack: []const u8, start: usize, head: []const u8, head_len: usize, nd: []const u8, fb: *[fold_max]u8) ?usize {
-    const m0 = @min(head.len, nd.len);
-    if (!std.mem.eql(u8, head[0..m0], nd[0..m0])) return null;
-    var k = m0;
-    var j = start + head_len;
-    while (k < nd.len) {
-        if (j >= haystack.len) return null;
-        const st = utf8.step(haystack, j);
-        const f = foldOne(haystack[j..][0..st.len], st, fb);
-        const m = @min(f.len, nd.len - k);
-        if (!std.mem.eql(u8, f[0..m], nd[k..][0..m])) return null;
-        k += m;
-        j += st.len;
+/// Folded haystack bytes in a ring, each with the code point it came from;
+/// byte `i` of the folded haystack sits at `i & mask`. The search holds at
+/// most a needle less one byte plus one fold (256 + 64), within `cap`.
+const Window = struct {
+    const cap = 2 * FoldedNeedle.capacity;
+    const mask = cap - 1;
+    comptime {
+        std.debug.assert(cap & mask == 0 and cap >= FoldedNeedle.capacity + fold_max);
     }
-    // take in the marks that fold to nothing after the last code point
+
+    bytes: [cap]u8 = undefined,
+    /// The code point's byte range in the haystack.
+    src_start: [cap]usize = undefined,
+    src_end: [cap]usize = undefined,
+    /// Ill-formed input kept as itself.
+    ill: [cap]bool = undefined,
+    /// Folded bytes pushed so far.
+    len: usize = 0,
+
+    /// Folds the code point at `pos`, appends its fold; the next position.
+    fn push(w: *Window, haystack: []const u8, pos: usize) usize {
+        var fb: [fold_max]u8 = undefined;
+        const st = utf8.step(haystack, pos);
+        const f = foldOne(haystack[pos..][0..st.len], st, &fb);
+        for (f, 0..) |b, k| {
+            const i = (w.len + k) & mask;
+            w.bytes[i] = b;
+            w.src_start[i] = pos;
+            w.src_end[i] = pos + st.len;
+            w.ill[i] = !st.valid;
+        }
+        w.len += f.len;
+        return pos + st.len;
+    }
+
+    fn matches(w: *const Window, p: usize, needle: *const FoldedNeedle) bool {
+        for (needle.slice(), 0..) |c, i| {
+            const j = (p + i) & mask;
+            if (w.bytes[j] != c or w.ill[j] != needle.ill.isSet(i)) return false;
+        }
+        return true;
+    }
+};
+
+/// `j` moved past the marks that fold to nothing after the last code point.
+fn marksAfter(haystack: []const u8, j0: usize) usize {
+    var fb: [fold_max]u8 = undefined;
+    var j = j0;
     while (j < haystack.len) {
         const st = utf8.step(haystack, j);
-        if (foldOne(haystack[j..][0..st.len], st, fb).len != 0) break;
+        if (foldOne(haystack[j..][0..st.len], st, &fb).len != 0) break;
         j += st.len;
     }
     return j;
@@ -218,6 +256,65 @@ test "findFolded: expansions, from, ill-formed bytes" {
     try expectMatch("\xc3", "a", null);
 }
 
+test "findFolded: an ill-formed byte matches only the same ill-formed byte (review 2026-12-17)" {
+    // `\xD0` alone is ill-formed; `Ж` folds to `ж`, `D0 B6` (no accent to strip)
+    try expectMatch("Ж", "\xD0", null);
+    try expectMatch("aЖ", "a\xD0", null);
+    try expectMatch("Ж \xD0x", "\xD0", "\xD0");
+    try expectMatch("Ж \xD0x", "\xD0X", "\xD0x");
+    // a valid needle matches the same valid bytes, never ill-formed bytes that spell it apart
+    try expectMatch("\xD0\xB6", "ж", "\xD0\xB6");
+    try expectMatch("\xD0 \xB6", "ж", null);
+    // an ill-formed byte at the start of a match after the ring has turned
+    var h: [700]u8 = undefined;
+    @memset(h[0..600], 'z');
+    @memcpy(h[600..603], "\xD0zx");
+    @memcpy(h[603..605], "Ж");
+    @memset(h[605..], 'z');
+    var long: [200]u8 = undefined;
+    long[0] = 0xD0;
+    @memset(long[1..], 'z');
+    try expectMatch(&h, &long, null);
+    try expectMatch(&h, "\xD0zx", "\xD0zx");
+    try expectMatch("\xE0\xA0", "\xE0\xA0", "\xE0\xA0");
+}
+
+test "findFolded: a long haystack moves the window, offsets stay in the original bytes" {
+    var h: [3000]u8 = undefined;
+    var n: usize = 0;
+    // 1000 × `Ž` (2 bytes), then `Řezný`, then `ß` × 200
+    for (0..1000) |_| {
+        @memcpy(h[n..][0..2], "Ž");
+        n += 2;
+    }
+    const at = n;
+    @memcpy(h[n..][0.."Řezný".len], "Řezný");
+    n += "Řezný".len;
+    for (0..200) |_| {
+        @memcpy(h[n..][0..2], "ß");
+        n += 2;
+    }
+    const hay = h[0..n];
+    const r = try FoldedNeedle.init("zrezny");
+    const m = findFolded(hay, &r, 0).?;
+    try std.testing.expectEqual(at - 2, m.start);
+    try std.testing.expectEqual(at + "Řezný".len, m.end);
+    // a needle at full capacity across the ß run: 128 × ß folds to 256 bytes of `s`
+    var full: FoldedNeedle = .{};
+    @memset(full.buf[0..FoldedNeedle.capacity], 's');
+    full.len = FoldedNeedle.capacity;
+    const m2 = findFolded(hay, &full, 0).?;
+    try std.testing.expectEqual(at + "Řezný".len, m2.start);
+    try std.testing.expectEqual(at + "Řezný".len + 256, m2.end);
+    // `from` past the start of the first match finds the one after it
+    const m3 = findFolded(hay, &full, m2.start + 2).?;
+    try std.testing.expectEqual(m2.start + 2, m3.start);
+    // 201 ß: one too many
+    full.buf[0] = 'z';
+    try std.testing.expectEqual(@as(?Match, null), findFolded(hay, &full, at + 2));
+    try std.testing.expectEqual(@as(?Match, null), findFolded(hay, &r, m.start + 2));
+}
+
 test "findFolded: marks inside a match fold away, a match never starts on one, partial matches are refused" {
     // a mark between two letters of the match folds to nothing (LIKE over the folded text)
     try expectMatch("e\u{301}x", "ex", "e\u{301}x");
@@ -254,11 +351,12 @@ test "findFolded agrees with a find in the whole-string fold (random strings)" {
     const pieces = [_][]const u8{ "a", "A", "b", "e", "E", "á", "Á", "č", "Č", "ł", "\u{301}", "\u{30C}", " ", "x", "s", "S", "ß", "o", "Œ", "œ", "f", "i", "ﬁ" };
     var prng = std.Random.DefaultPrng.init(0x5ea7c4);
     const r = prng.random();
-    var hb: [64]u8 = undefined;
+    var hb: [1024]u8 = undefined;
     var nb: [16]u8 = undefined;
-    for (0..20000) |_| {
+    for (0..20000) |round| {
         var hl: usize = 0;
-        for (0..r.uintLessThan(usize, 10)) |_| {
+        // every tenth haystack is long enough to move the window
+        for (0..r.uintLessThan(usize, if (round % 10 == 0) 300 else 10)) |_| {
             const p = pieces[r.uintLessThan(usize, pieces.len)];
             @memcpy(hb[hl..][0..p.len], p);
             hl += p.len;

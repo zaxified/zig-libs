@@ -6,7 +6,7 @@
 
 **Scope:** core — CPython `str` + `unicodedata`, Rust std (`str::to_lowercase`, `to_uppercase`) + `unicode-normalization`, Go `golang.org/x/text` (`unicode/norm`, `cases`, `runes`), ICU (surveyed 2026-11-09 from their documentation, not by reading their source; CPython and Rust were then RUN over the module's inputs, see Anchoring). What a pandas / polars string column user needs is here; what a Go or ICU user also expects and is missing (language-tailored case, `unicodedata.name`, grapheme and sentence segmentation) is under *What is deliberately not done* with reasons.
 
-**Audit:** review 2026-11-09 · mutation 2026-12-17 (438/483, 45 eq) · src 62100bfe63714d7f
+**Audit:** review 2026-11-09 · mutation 2026-12-21 (454/499, 45 eq) · src ed572eec23e70606
 
 **Hardening:** fuzz 2026-11-09 (300,000 runs clean in ReleaseSafe after the UR-1 fix, `UNITEXT_FUZZ`, 15 s; the harness is described under Anchoring; no planted-mutant check yet, see Open) · ct n/a — no secret: the module transforms caller-supplied text · panic 2026-11-09 (independent sweep of every pub entry point, `src/unit_test.zig` "sweep: …": per-code-point functions clamp any `u21` (surrogates, above U+10FFFF) to the default record before indexing; every string form decodes through `utf8.step`, whose reads are guarded by `i + k >= s.len`; the 256-byte emitter block is checked before each append; `ListOut` checks `bytes.len > cap - len` with `len <= cap` by construction; the normalization working buffer is capped by `max_segment` and the output by `max_output`, zero caps give `error.TooLarge` or an empty result; sort and compose are linear or n log n, Final_Sigma look-ahead crosses each case-ignorable run at most once; no finding, no `unreachable`/`assert` on a caller value)
 
@@ -171,6 +171,18 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over that whole-module run and the delta runs
   after it.
 - **Delta mutation 2026-12-17 (`search.zig`: `FoldedNeedle.init`, `findFolded`, `foldOne`, added in `f7c76e884`):** 30 mutants (capacity test and the fold copy, the empty-needle guard, the scan bounds and advances, the mark-start rule, the match-length cap, the comparison, the end-of-match mark loop, the returned range, the ill-formed, ASCII and fold fallbacks), 27 killed, 3 equivalent or unobservable, 0 open. Expected values from the module's own doc (PostgreSQL's `unaccent` plus full casefold, marks fold to nothing, ill-formed bytes compare as themselves) and the code points' encodings. New test `findFolded: marks inside a match fold away, a match never starts on one, partial matches are refused` (a mark between two letters, two marks at the end of a match, a leading mark, haystack ending inside the needle, U+0080 against a lone 0x80 byte, `from` at the end). Equivalent: `k += m` as `k += f.len` (k is only compared with the needle length, which both reach). Unobservable: the two `catch return bytes` of `foldOne`, which need a fold longer than its 64-byte buffer (no code point has one; the size is comptime). `fold_max` and `capacity` are comptime constants and were not mutated.
+- **Delta mutation 2026-12-21 (`search.zig`: `findFolded` rewritten over a ring of folded bytes, `FoldedNeedle.ill`):**
+  the two review items of 2026-12-17 closed together. Each haystack code point is folded once and its bytes pass through a
+  512-byte ring with their source range and an ill-formed flag; an ill-formed byte matches only the same ill-formed byte
+  (`\xD0` no longer matches the start of `ж`). A/B against the old per-start scan, ReleaseFast, outside the shield:
+  `Ž`×20 000 with `z`×30+`x` 23–25× faster, 88 KB of Czech text 1.09–1.32×, a 40-byte cell 1.3×. A first version (a window
+  compacted by copying, a start-allowed flag per byte) left 6 of 21 mutants alive: the flag is redundant (a valid needle
+  starts on a lead byte, an ill-formed one matches only ill-formed input) and the compaction copies of the range and flags
+  are never read (a candidate's last byte is always pushed after the latest compaction); both went, and the ring replaced
+  the compaction. On the final code 16 mutants (the needle's ill mask, the empty guard, the fill bound and end, the last
+  byte and the returned range, the advance, the ring index and length, the stored range and flag, both halves of the
+  comparison, the trailing marks), 16 killed, 0 open. The test that named `ĥ` was wrong (`ĥ` folds to `h`); the new tests use
+  `Ж` and an ill-formed byte after the ring has turned.
 - **Delta mutation 2026-12-17, second (`search.zig`: the start-inside-a-fold change `ead869570`: the `for (0..first_fold.len) |skip|` loop and its continuation-byte skip, `matchFrom` (head compare, the loop over the rest, the end-of-haystack return, the trailing-marks loop), `foldOne`/`foldChecked`, the empty-needle guard):** 35 mutants in one ReleaseSafe schemata build, 33 killed, 2 equivalent, 0 open. Expected values worked out by hand from `casefold(unaccent(haystack))` (ß folds to ss, U+0587 folds to U+0565 U+0582, marks fold to nothing, ill-formed bytes compare as themselves). New cases in `findFolded: expansions, from, ill-formed bytes`: U+0587 (a fold whose second code point starts with a lead byte, so a continuation test with a wrong mask skips it), a needle ending inside a later code point's fold (`stras` in `Straße`), and a lone 0x80 byte as the first byte of a match (the continuation-byte skip applies only after the first fold byte). Equivalent: `k += f.len` for `k += m` (once they differ k is past the needle length either way); dropping `!st.valid` in `foldChecked` (cost-only: an ill-formed step has U+FFFD, `unaccentTo` rejects it under the default policy, and `foldOne` returns the bytes).
 
 ## What is deliberately not done
@@ -192,8 +204,9 @@ The CPython comparison covers the tables where 16.0.0, 17.0.0 and 18.0.0 all agr
 
 ## Backlog / deferred
 
-- **An ill-formed byte in the needle matches the start of a valid sequence (review 2026-12-17, LOW).** `\xC4` folds "as itself" and is compared bytewise, so it matches the first byte of `ĥ` (`C4 A5`). The whole-string fold reference does the same; semantically an ill-formed byte should match only the same ill-formed byte. Fix with the folded sliding window above.
-- **`findFolded` speed (review 2026-12-17).** Each candidate start folds the haystack's code points again (O(n·m) folds, each through `unaccentTo` + `casefoldTo` for non-ASCII), so a long non-ASCII haystack costs far more than a byte search. A folded sliding window (each code point folded once, its fold and source offset kept until it leaves the window) makes it O(n + m) folds. Not done yet: the first consumer searches short cells.
+- **The fold of one non-ASCII code point costs ~30 ns** (`foldOne`: `unaccentTo` then `casefoldTo` through fixed writers),
+  so `findFolded` reads Czech text at ~30 MB/s. A small cache of recent folds, or a fast path for Latin letters, when a
+  consumer searches long texts.
 - **Consumer demand for collation (2026-12-16, a business UI).** Collation stays out of this
   module (*What is deliberately not done*), but a consumer now needs it: a Czech business UI
   sorts lookup lists and datasheet columns by byte order, so "Řezný" lands after "Zásuvka"
