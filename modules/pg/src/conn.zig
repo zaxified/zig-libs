@@ -1249,8 +1249,80 @@ pub const Diagnostic = struct {
     auth_requested: bool = false,
     message_buf: [256]u8 = undefined,
     message_len: usize = 0,
+    /// The verdict of the last attempt, also when `attempts` is full.
+    last_verdict: ?Attempt.Verdict = null,
 
     pub const max_attempts = 16;
+
+    /// Why a connect failed, in the terms a user is told (`cause`).
+    pub const Cause = enum {
+        /// The server refused the password (28P01). PostgreSQL answers the
+        /// same for a user that does not exist, so as not to tell them apart.
+        wrong_password,
+        /// The server asked for a password and none was given.
+        password_required,
+        /// The server's rules (`pg_hba.conf`) do not let this user in from
+        /// here, or the role may not log in (28000).
+        not_allowed,
+        /// No database of that name (3D000).
+        no_such_database,
+        /// The server, the role or the database is at its connection limit (53300).
+        too_many_connections,
+        /// The server is starting up, shutting down or in recovery (57P03).
+        starting_up,
+        /// The host name did not resolve.
+        host_unknown,
+        /// No server answered at the address (refused, no route, closed at once).
+        no_answer,
+        /// `connect_timeout` passed.
+        timed_out,
+        /// The server's certificate did not verify: not signed by a trusted
+        /// root, another host's name, revoked, or no valid CRL for it.
+        certificate_not_trusted,
+        /// Encryption is required and the server offers none.
+        no_encryption,
+        /// Anything else: `err` and `message` tell it.
+        other,
+    };
+
+    /// The cause of the failed connect that returned `err` and filled this
+    /// diagnostic, for the last host tried: what an interactive client words
+    /// for its user, while which error and SQLSTATE mean what stays here.
+    /// Any error is taken (a caller's wider set included); an error that is
+    /// not one of the named causes is `.other`.
+    pub fn cause(d: *const Diagnostic, err: anyerror) Cause {
+        return switch (err) {
+            error.ServerError => if (d.sqlstate) |code| sqlstateCause(&code) else .other,
+            error.PasswordRequired => .password_required,
+            error.ServerCertificateInvalid,
+            error.ServerNameMismatch,
+            error.CertificateRevoked,
+            error.CrlMissing,
+            error.CrlInvalid,
+            => .certificate_not_trusted,
+            error.SslNotSupported, error.GssEncryptionRequired => .no_encryption,
+            error.ConnectionFailed => switch (d.last_verdict orelse return .other) {
+                .lookup_failed => .host_unknown,
+                .unreachable_address => .no_answer,
+                .timed_out => .timed_out,
+                // a host starting up ends the pass with error.ServerError (57P03)
+                else => .other,
+            },
+            else => .other,
+        };
+    }
+
+    fn sqlstateCause(code: *const [5]u8) Cause {
+        const map = [_]struct { []const u8, Cause }{
+            .{ "28P01", .wrong_password },
+            .{ "28000", .not_allowed },
+            .{ "3D000", .no_such_database },
+            .{ "53300", .too_many_connections },
+            .{ "57P03", .starting_up },
+        };
+        for (map) |e| if (std.mem.eql(u8, e[0], code)) return e[1];
+        return .other;
+    }
 
     /// One host, or one of its addresses, and how it went.
     pub const Attempt = struct {
@@ -1295,6 +1367,7 @@ pub const Diagnostic = struct {
     }
 
     fn record(d: *Diagnostic, a: Attempt) void {
+        d.last_verdict = a.outcome;
         if (d.attempt_count < max_attempts) d.attempts[d.attempt_count] = a else d.attempts_dropped += 1;
         d.attempt_count += 1;
     }
@@ -3168,6 +3241,26 @@ fn parseServerVersion(v: []const u8) i32 {
         else => 0,
     };
     return std.math.cast(i32, r) orelse 0;
+}
+
+test "Diagnostic.cause: the last attempt's verdict, also past max_attempts" {
+    const C = Diagnostic.Cause;
+    var d: Diagnostic = .{};
+    d.record(.{ .host_index = 0, .outcome = .lookup_failed });
+    try std.testing.expectEqual(C.host_unknown, d.cause(error.ConnectionFailed));
+    d.record(.{ .host_index = 1, .outcome = .timed_out });
+    try std.testing.expectEqual(C.timed_out, d.cause(error.ConnectionFailed));
+    d.record(.{ .host_index = 2, .outcome = .port_out_of_range });
+    try std.testing.expectEqual(C.other, d.cause(error.ConnectionFailed));
+    // the list keeps the first max_attempts; the cause reads the last one
+    var full: Diagnostic = .{};
+    for (0..Diagnostic.max_attempts) |i| full.record(.{ .host_index = i, .outcome = .timed_out });
+    full.record(.{ .host_index = 99, .outcome = .lookup_failed });
+    try std.testing.expectEqual(C.host_unknown, full.cause(error.ConnectionFailed));
+    try std.testing.expectEqual(@as(usize, 1), full.attempts_dropped);
+    // certificate verdicts need no attempt
+    for ([_]anyerror{ error.CertificateRevoked, error.CrlMissing, error.CrlInvalid }) |e|
+        try std.testing.expectEqual(C.certificate_not_trusted, d.cause(e));
 }
 
 test "parseServerVersion: libpq's three styles" {

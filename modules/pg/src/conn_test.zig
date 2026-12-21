@@ -701,7 +701,58 @@ test "hosts: an unreachable address moves on" {
     b.finish();
     // Nothing reachable at all.
     var d2: conn.Diagnostic = .{};
-    try testing.expectError(error.ConnectionFailed, connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{dead_port}), &d2));
+    const got = connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1 port={d} sslmode=disable", .{dead_port}), &d2);
+    try testing.expectError(error.ConnectionFailed, got);
+    try testing.expectEqual(conn.Diagnostic.Cause.no_answer, d2.cause(error.ConnectionFailed));
+    // The verdict of the last host counts, not the first: a dead port, then a host starting up.
+    var a: Fake = undefined;
+    try a.start(io, &.{&.{ .startup, .{ .send = errorFields("57P03", "the database system is starting up") } }});
+    var d3: conn.Diagnostic = .{};
+    const got3 = connectTo(io, try std.fmt.bufPrint(&buf, "host=127.0.0.1,127.0.0.1 port={d},{d} sslmode=disable", .{ dead_port, a.port() }), &d3);
+    if (got3) |c3| c3.close() else |_| {}
+    a.finish();
+    const e3 = if (got3) |_| return error.TestUnexpectedResult else |e| e;
+    try testing.expectEqual(conn.Diagnostic.Cause.starting_up, d3.cause(e3));
+}
+
+fn expectCause(script: []const Step, comptime info_fmt: []const u8, want: conn.Diagnostic.Cause) !void {
+    var threaded = std.Io.Threaded.init(testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    var f: Fake = undefined;
+    try f.start(io, &.{script});
+    var buf: [192]u8 = undefined;
+    var d: conn.Diagnostic = .{};
+    const got = connectTo(io, try std.fmt.bufPrint(&buf, info_fmt, .{f.port()}), &d);
+    if (got) |c| c.close() else |_| {}
+    f.finish();
+    const e = if (got) |_| return error.TestUnexpectedResult else |e| e;
+    try testing.expectEqual(want, d.cause(e));
+}
+
+test "Diagnostic.cause: what a user is told about a failed connect" {
+    const plain = "host=127.0.0.1 port={d} sslmode=disable";
+    const C = conn.Diagnostic.Cause;
+    try expectCause(&.{ .startup, .{ .send = errorFields("28P01", "password authentication failed for user \"x\"") } }, plain, C.wrong_password);
+    try expectCause(&.{ .startup, .{ .send = errorFields("28000", "no pg_hba.conf entry for host") } }, plain, C.not_allowed);
+    try expectCause(&.{ .startup, .{ .send = errorFields("3D000", "database \"x\" does not exist") } }, plain, C.no_such_database);
+    try expectCause(&.{ .startup, .{ .send = errorFields("53300", "sorry, too many clients already") } }, plain, C.too_many_connections);
+    try expectCause(&.{ .startup, .{ .send = errorFields("57P03", "the database system is starting up") } }, plain, C.starting_up);
+    try expectCause(&.{ .startup, .{ .send = errorFields("XX000", "something else") } }, plain, C.other);
+    try expectCause(&.{ .startup, .{ .send = msg('R', "\x00\x00\x00\x03") } }, plain, C.password_required);
+    try expectCause(&.{ .ssl_request, .{ .send = "N" } }, "host=127.0.0.1 port={d} sslmode=require", C.no_encryption);
+    // a protocol error is none of the named causes
+    try expectCause(&.{ .ssl_request, .{ .send = "X" } }, "host=127.0.0.1 port={d} sslmode=prefer", C.other);
+}
+
+test "Diagnostic.cause: a diagnostic with no attempt, and errors outside the connect" {
+    const d: conn.Diagnostic = .{};
+    try testing.expectEqual(conn.Diagnostic.Cause.other, d.cause(error.ConnectionFailed));
+    try testing.expectEqual(conn.Diagnostic.Cause.other, d.cause(error.ServerError));
+    try testing.expectEqual(conn.Diagnostic.Cause.certificate_not_trusted, d.cause(error.ServerNameMismatch));
+    try testing.expectEqual(conn.Diagnostic.Cause.certificate_not_trusted, d.cause(error.ServerCertificateInvalid));
+    try testing.expectEqual(conn.Diagnostic.Cause.no_encryption, d.cause(error.GssEncryptionRequired));
+    try testing.expectEqual(conn.Diagnostic.Cause.other, d.cause(error.OutOfMemory));
 }
 
 test "options refused before connecting" {

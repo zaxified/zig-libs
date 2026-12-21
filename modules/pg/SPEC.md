@@ -6,7 +6,7 @@
 
 **Scope:** parity — libpq 19.0 (surveyed 2026-12-02, re-taken 2026-12-03; field: pgx v5, rust-postgres, sqlx, psycopg 3, asyncpg, Npgsql, node-postgres, pg.zig, qail-zig; the survey's gaps are in, some as siblings: the OAuth device flow `oauthdevice`, replication decoding `pgrepl`, typed values and binary COPY `pgtypes`, a pool `pgpool`; query and connect tracing, the error cursor in every encoding; what stays out is argued under "What is deliberately not done")
 
-**Audit:** review 2026-11-30 · mutation 2026-12-08 (4353/4704, 351 eq) · src f72a0c24c8db8e6d
+**Audit:** review 2026-11-30 · mutation 2026-12-21 (4368/4719, 351 eq) · src 709c3af6441fc071
 
 **Hardening:** fuzz 2026-12-01 (`pg-oauth-trace`, P2.4: the OAuth error result against std.json's reading, issuer identifiers from well-known URIs, the startup machine over damaged OAUTHBEARER exchanges — never in with OAuth asked for and no token sent —, the PQtrace formatter over random messages; 16,000,000 runs, 8 jobs, 30 s, clean; its one finding was the oracle's, a damaged reply reading as AuthenticationOk at once) · fuzz 2026-12-01 (`pg-escape`, P2.3: literals and identifiers decode back to their text and lex as one token, PQescapeStringConn's output with invalid characters never ends its string early, bytea round-trips, `interpolate` over SQL generated from tokens of known kind gives exactly the expected text, 10 encodings; 16,000,000 runs, 8 jobs, 14 s, clean) · fuzz 2026-12-01 (`pg-api`, the query API over an in-memory transport: `query`/`exec`/`simpleQuery`/`batch`, and since P2.1 `prepare` with the statement run and `cache_statement` miss + hit (800,000 runs, 47 s, clean after it found a DataRow answering a Describe and a failed prepare leaving its cursor open), rows read whole, in part (D3 drain) or collected, batches abandoned midway, generated reply streams damaged or with a well-formed row one column too wide; oracle: the genuine stream gives every operation its planned outcome, a broken connection answers every later call `ConnectionBroken`; 800,000 runs, 8 jobs, 54 s, clean; `pg-replies` 1,600,000 runs again after `stream_rows`, clean; planted mutants: a drain that stops at the first null and a missing row-width check, both found — each only after the harness gained what it lacked, an abandoned batch and a wide row) · fuzz 2026-11-30 (deterministic driver, PG_FUZZ: `pg-startup` 160,000 runs over the recorded cleartext, MD5 and SCRAM sessions, damaged — a SCRAM session gets in only with every authentication message intact; `pg-replies` 1,600,000 runs of generated reply streams for random commands, one at a time and pipelined, damaged or a message dropped — the genuine stream answers every command with its results; `pg-conninfo` 1,600,000 connection strings with damaged password and service files; `pg-message` 1,600,000 error texts; reach 100 %, every outcome label hit; 8 jobs, 37 s, clean. The first runs found the overflow of a server's absurd error position, also found by the sweep. Harness check by planted mutants: a skipped server-signature check, a sync popped by an error at the sync point, a frame length under 4, a DataRow of the wrong width, an abort that swallows the sync — all 5 found within 20,000 seeds, after two misses asked for an error at the sync point, a wrong-width row and a result-shape oracle) · ct 2026-11-30 (ctgrind: `scram` PBKDF2, keys, proof and the server-signature check with the password tainted, `md5` the MD5 response; in-file 0 for both, the proof, the MD5 response and the verdict declassified where they go on the wire or are the call's answer; found and fixed: the MD5 inner digest — password-equivalent — went through std's table hex; positive control: a branch on the verdict and std's hex add 1 and 2 contexts) · panic 2026-11-30 (independent sweep of every pub entry point: a server's position of 20+ digits overflowed the error cursor; malformed root certificates reached std's parser; an announced 1 GiB message was allocated from its header; endless ParameterStatus names, startup messages and unread NOTIFYs grew without bound, now capped (256 names, 10,000 startup messages, 65,536 NOTIFYs with the oldest dropped and counted); a password file was read once per host; a lookup with over 256 addresses deadlocked; a 65–82 kB message over TLS stalled `consumeInput`; a Bind over 2 GiB left a Parse half sent; caller-contract asserts → checked panics or totals (`Result.value` out of range is null, as PQgetvalue's NULL), a hand-made cancel token and a year-plus wait are checked)
 
@@ -83,6 +83,11 @@ text in PQerrorMessage): host, address, the server's SQLSTATE when it refused, a
 (connected, lookup failed, port out of range, unreachable, timed out, starting up (57P03),
 wrong server, rejected by `after_connect`, or failed with the error that ended the connect).
 The first 16 are kept, the rest counted (`attempts_dropped`); no allocation.
+`Diagnostic.cause(err)` names why the connect failed, for the last host tried, in the terms a
+user is told: wrong password (28P01; PostgreSQL answers the same for an unknown user), password
+needed, not allowed (28000), no such database (3D000), too many connections (53300), starting up
+(57P03), host unknown, no answer, timed out, certificate not trusted, no encryption offered, or
+other. The wording is the client's; which error and SQLSTATE mean what is the driver's.
 
 **Per-connection hooks** (libpq's are process-wide, e.g. PG 18's PQsetAuthDataHook):
 - `credentials`: the password for each attempt, asked for when the attempt starts (rotating
@@ -1579,6 +1584,13 @@ Recorded, not changed (each is libpq's behaviour):
 - **Delta audit 2026-12-06 (`ldapservice` maps ldap's new `InvalidPageSize`):** the production delta since the last run is one switch arm of the service-entry lookup's error text (`ldap_err2string(LDAP_PARAM_ERROR)`, "Bad parameter to an ldap routine"); the `config.parseLdapUrl` change is a doc comment. 1 mutant (the arm's text replaced), 0 killed, 1 unobservable, 0 open. Unobservable: `InvalidPageSize` sits in the shared `ldap.Error` set but only `searchPaged` returns it (`ldap` `root.zig`: `page_size == 0`) and this lookup calls `search`; the arm exists only because the switch is exhaustive. Observing it would need a seam that injects `error.InvalidPageSize` into `ldap.Client.search` (none exists, and a live LDAP server cannot produce it). Not run: nothing reaches the arm. No ctgrind row is affected (no source file touched).
 - **Source re-pin 2026-12-14 (no run):** the only change under `src/` is in one test of `conn_tls_test.zig` (a pause before the short record, so that the connect's last read cannot take it).
 - **Delta audit 2026-12-08 (dead-stack burns on `startup.md5Secret` and `Startup.handle`, wipe of `Conn.encryptPassword(.md5)`'s `out`; side wave 2026-12-08):** own review of the production diff: `md5Secret` and `Startup.handle` run their bodies one frame down under `burn.run` (`md5_burn` 2 KiB, `step_burn` 16 KiB; the SCRAM math keeps its own burn in `sasl`), and the stored secret `out` of `encryptPassword(.md5)` is wiped after the `dupe`. `handle`'s error path (`state = .failed`) is unchanged. No behaviour change, no consumer-reachable panic; the other changed files only gained `secret-api-ok` / `burn-arms-ok` comments. 7 mutants (ReleaseFast schemata with the switch inside the callee, kit README section 5; MD5 and cleartext paths, no AES, one backend): each burn removed, halved and cut to an eighth, and the `out` wipe dropped. 5 killed, 2 equivalent, 0 open. Equivalent: both half-size burns (the measured bodies are 4.3 KiB and 0.4 KiB, so 8 KiB and 1 KiB still cover them). One gap closed: the `out` wipe of `encryptPassword` had no probe (the old probe reached `md5Secret` only); `stackprobe_test.zig` now calls `Conn.encryptPassword(.md5)` (with an explicit algorithm it never reads the connection) and names the stored secret's hex as a needle.
+- **Delta mutation 2026-12-21 (`Diagnostic.cause`, `Cause`, `sqlstateCause`, `last_verdict` in `record`):** 16 mutants in
+  one ReleaseSafe schemata build, 15 killed, 1 survivor: the `.starting_up` arm of a `ConnectionFailed` verdict, which no
+  connect reaches (a host starting up ends the pass with `error.ServerError` and 57P03), so the arm was removed and the
+  mutant with it: 15/15 on the final code. Tests: `Diagnostic.cause: what a user is told about a failed connect`
+  (`conn_test.zig`, every SQLSTATE, a missing password and no TLS against the fake server), the dead-port tests
+  (no answer; a dead port then a host starting up), and `Diagnostic.cause: the last attempt's verdict, also past
+  max_attempts` (`conn.zig`: lookup, timeout, a 17th attempt, the certificate errors).
 
 ## Compared with
 
@@ -1708,11 +1720,6 @@ is gone from here.
 
 **Consumer requests:**
 
-- **The cause of a failed connect as an enum** (2026-12-20): `Diagnostic.cause(err)` for the last host
-  tried: wrong password, password needed, not allowed (28000), no such database (3D000), too many
-  connections (53300), starting up (57P03), host unknown, unreachable/refused, timed out, certificate not
-  trusted, no encryption offered, other. Every interactive client words these for its user; which error
-  and SQLSTATE mean what is the driver's knowledge.
 
 **Left from earlier phases:**
 
