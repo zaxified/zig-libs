@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-19 (345/352, 7 eq) · src 627d9df933371b8a
+**Audit:** review 2026-12-19 · mutation 2026-12-21 (448/455, 7 eq) · src fcd1982c9623b7c3
 
 **Hardening:** fuzz 2026-12-19 (60,000-run driver verdict clean, PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document; any bytes as a JPEG) · ct n/a — a document for people to read
 
@@ -135,6 +135,19 @@ constants and bounds changed, statements left out, in every function. Equivalent
 undefined after deinit; zero is taken by the branch before; four bytes hold no frame header, the
 loop refuses them; a segment ending there can hold no frame header; a length of 8 fits no number of
 channels; UTF-8 checked before: 0x80 never comes first.
+
+**Mutation 2026-12-21 (delta: the PDF/A and attachment code, 103/103, 0 equivalent).** `attach` and
+`checkAttachment`, the catalog's `AF` and names, the XMP packet and its date, escaping and properties,
+the markup check of the caller's blocks, the profile header, the output intent, the relationship names
+and the new lines of `init`/`deinit`; the moved PDF date function too. One survivor on the first run
+(the space between the names tree's entries) got its test and died; the rest died at once. Not
+mutated: the cost-only choice to deflate the profile and the attachment's bytes, and the literals of
+the packet, which a test compares whole.
+
+**PDF/A-3b (2026-12-21):** `src/pdfa_tests.zig` (the packet byte by byte, the output intent, every
+relationship, names sorted, refusals of profiles, markup, attachments, allocation failures and a writer
+out of room) and `tools/verapdf_check.py` (veraPDF 1.30.4: PDF/A-3B compliant, 0 failed rules, and the
+oracle refuses the three broken variants).
 
 ## What is deliberately not done
 
