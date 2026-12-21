@@ -47,10 +47,11 @@ ESCAPES = ["'!'", "''", "'\\'", "'ř'", "'%'", "'_'", "'ab'"]
 PATTERNS = ["'a%'", "'%b%'", "'_bc'", "'%'", "''", "'a\\_b%'", "'%X%X_'", "'a__'", "'k_ň'", "'%\\\\b'", "'abc'", "'a%c'", "'b\\'"]
 DATES = ["'2026-01-31'::date", "DATE '2024-02-29'", "CAST('2000-01-01' AS date)"]
 TSS = ["'2026-03-29 02:30'::timestamp", "TIMESTAMP '2024-02-29 12:00:00.5'", "'0001-01-01 00:00:00 BC'::timestamp", "timestamp without time zone '2026-01-31 23:00'"]
-TZS = ["'2026-10-25 02:30:00'::timestamptz", "'2026-01-01 00:00:00+05:30'::timestamptz", "timestamptz '1950-06-01 12:00'", "TIMESTAMP WITH TIME ZONE '2026-03-29 01:59:59.999999+00'",
+TZS = ["'2026-07-15 12:00 Europe/Prague'::timestamptz", "timestamptz '2026-03-29 02:30 America/New_York'", "'1890-01-01 12:00 Asia/Tokyo'::timestamptz",
+       "'2026-10-25 02:30:00'::timestamptz", "'2026-01-01 00:00:00+05:30'::timestamptz", "timestamptz '1950-06-01 12:00'", "TIMESTAMP WITH TIME ZONE '2026-03-29 01:59:59.999999+00'",
        "'2026-03-29 02:30'::timestamp with time zone"]
 TIMES = ["time '10:00'", "'23:59:59.999999'::time", "'24:00:00'::time", "TIME WITHOUT TIME ZONE '00:00:01'"]
-IVS = ["interval '1 day'", "'1 mon'::interval", "interval '-1 day +02:00'", "interval '90 minutes'", "interval '1 year 2 mons 3 days 04:05:06.789'", "'25:00:00'::interval",
+IVS = ["interval '1 day ago'", "'@ 1 day 2 hours ago'::interval", "interval 'P1Y2M3DT4H5M6S'", "'P0001-02-03T04:05:06'::interval", "interval 'PT1.5H'", "interval '1 day'", "'1 mon'::interval", "interval '-1 day +02:00'", "interval '90 minutes'", "interval '1 year 2 mons 3 days 04:05:06.789'", "'25:00:00'::interval",
        "interval '0.5 seconds'", "interval '7 days'", "interval '1 hour'", "'-1 week'::interval"]
 
 
@@ -120,6 +121,133 @@ EDGES = [
     "justify_days(interval '-1 mon 40 days')", "justify_hours(interval '1 day -50 hours')", "justify_hours(interval '-1 day 50:00')",
     "justify_interval(interval '1 mon -1 hour')", "justify_interval(interval '-1 mon 1 hour')", "justify_interval(interval '1 mon -31 days 25:00')",
     "justify_days(interval '2147483647 mons 30 days')", "justify_hours(m)", "justify_days(i)", "justify_interval('25 hours')",
+    # the rest of the temporal types (2026-12-22): the other fields of extract
+    "extract(century from d)", "extract(century from e)", "extract(century from o)", "extract(century from w)", "extract(millennium from w)", "extract(decade from w)",
+    "extract(julian from d)", "extract(julian from w)", "extract(julian from o)", "extract(century from k)", "extract(decade from k)", "extract(millennium from k)",
+    "extract(century from '0001-12-31 BC'::date)", "extract(century from '0100-01-01 BC'::date)", "extract(century from '0101-01-01 BC'::date)",
+    "extract(century from '0100-12-31'::date)", "extract(century from '0101-01-01'::date)", "extract(century from '2000-12-31'::date)", "extract(century from '2001-01-01'::date)",
+    "extract(millennium from '2000-12-31'::date)", "extract(millennium from '2001-01-01'::date)", "extract(millennium from '0001-01-01 BC'::date)",
+    "extract(millennium from '1000-01-01 BC'::date)", "extract(millennium from '1001-01-01 BC'::date)", "extract(decade from '0001-01-01 BC'::date)",
+    "extract(decade from '0010-12-31 BC'::date)", "extract(decade from '0011-01-01 BC'::date)", "extract(decade from '2029-12-31'::date)",
+    "extract(decade from '2030-01-01'::date)", "extract(decade from '0009-12-31'::date)", "extract(decade from '0010-01-01'::date)",
+    "extract(julian from '4714-11-24 BC'::date)", "extract(julian from '5874897-12-31'::date)", "extract(julian from '1970-01-01'::date)", "extract(julian from '0001-01-01'::date)",
+    "extract(julian from '2026-07-15 00:00:00'::timestamp)", "extract(julian from '2026-07-15 00:00:00.000001'::timestamp)",
+    "extract(julian from '2026-07-15 23:59:59.999999'::timestamp)", "extract(julian from '2026-07-15 12:00'::timestamp)",
+    "extract(julian from '2026-07-15 07:13:11.123456'::timestamp)", "extract(julian from '0044-03-15 12:00 BC'::timestamp)",
+    "extract(julian from '4714-11-24 00:00 BC'::timestamp)", "extract(julian from '294276-12-31 23:59:59.999999'::timestamp)",
+    "extract(julian from '2026-03-29 02:30'::timestamptz)", "extract(julian from '2026-10-25 02:30:00+01'::timestamptz)", "extract(century from '4714-11-24 BC'::timestamp)",
+    "extract(century from interval '250 years')", "extract(century from interval '-250 years')", "extract(century from interval '99 years')",
+    "extract(century from interval '-100 years')", "extract(decade from interval '-25 years')", "extract(decade from interval '9 years')",
+    "extract(millennium from interval '2500 years')", "extract(millennium from interval '-1999 years')", "extract(millennium from interval '178956970 years')",
+    "extract(century from '10:00'::time)",
+    
+    "extract(timezone from o)", "extract(timezone_hour from o)", "extract(timezone_minute from o)",
+    "extract(timezone from '2026-07-15 12:00'::timestamptz)", "extract(timezone from '2026-01-15 12:00'::timestamptz)",
+    "extract(timezone from '1890-01-01 12:00'::timestamptz)", "extract(timezone_minute from '1890-01-01 12:00'::timestamptz)",
+    "extract(timezone_hour from '2026-07-15 12:00'::timestamptz)", "extract(timezone from '2026-07-15 12:00:00+05:30'::timestamptz)",
+    "extract(timezone from '2026-07-15 12:00 Asia/Kolkata'::timestamptz)", "extract(timezone_minute from '2026-07-15 12:00 America/St_Johns'::timestamptz)",
+    "extract(timezone from '1900-01-01 12:00 America/St_Johns'::timestamptz)", "extract(timezone from '2026-03-29 02:30'::timestamptz)",
+    "extract(timezone from '2026-10-25 02:30'::timestamptz)", "extract(timezone from date_trunc('day', o))", 
+    # date_trunc of the long units, of an interval, and with a zone
+    "date_trunc('millennium', w)", "date_trunc('century', w)", "date_trunc('decade', w)", "date_trunc('millennium', o)", "date_trunc('century', o)", "date_trunc('decade', o)",
+    "date_trunc('millennium', '2026-07-15 12:34:56'::timestamp)", "date_trunc('millennium', '2001-07-15 12:34:56'::timestamp)",
+    "date_trunc('millennium', '2000-07-15 12:34:56'::timestamp)", "date_trunc('century', '2000-07-15 12:34:56'::timestamp)",
+    "date_trunc('century', '2001-01-01 00:00:00'::timestamp)", "date_trunc('century', '0001-07-15 12:34:56 BC'::timestamp)",
+    "date_trunc('century', '0100-07-15 12:34:56 BC'::timestamp)", "date_trunc('century', '0101-07-15 12:34:56 BC'::timestamp)",
+    "date_trunc('millennium', '0001-07-15 12:34:56 BC'::timestamp)", "date_trunc('millennium', '1001-07-15 12:34:56 BC'::timestamp)",
+    "date_trunc('millennium', '4714-11-24 00:00 BC'::timestamp)", "date_trunc('century', '4714-11-24 00:00 BC'::timestamp)",
+    "date_trunc('decade', '2026-07-15 12:34:56'::timestamp)", "date_trunc('decade', '0001-07-15 BC'::timestamp)", "date_trunc('decade', '0011-07-15 BC'::timestamp)",
+    "date_trunc('decade', '0009-07-15'::timestamp)", "date_trunc('decade', '2030-01-01'::timestamp)", "date_trunc('decade', '2029-12-31 23:59:59'::timestamp)",
+    "date_trunc('century', '2026-07-15 12:34:56'::timestamptz)", "date_trunc('millennium', '2026-07-15 12:34:56'::timestamptz)",
+    "date_trunc('century', '1890-07-15 12:34:56'::timestamptz)", "date_trunc('decade', '2026-03-29 12:00'::timestamptz)", "date_trunc('century', d)", "date_trunc('decade', e)",
+    "date_trunc('hour', '1 year 2 mons 3 days 04:05:06.789'::interval)", "date_trunc('day', '1 year 2 mons 3 days 04:05:06.789'::interval)",
+    "date_trunc('month', '1 year 2 mons 3 days 04:05:06.789'::interval)", "date_trunc('quarter', '1 year 5 mons 3 days 04:05:06.789'::interval)",
+    "date_trunc('quarter', '-1 year -5 mons 3 days 04:05:06.789'::interval)", "date_trunc('year', '-1 year -5 mons 3 days 04:05:06.789'::interval)",
+    "date_trunc('week', '1 year 5 mons 10 days'::interval)", "date_trunc('decade', '25 years 5 mons 10 days'::interval)",
+    "date_trunc('century', '125 years 5 mons 10 days'::interval)", "date_trunc('millennium', '2125 years 5 mons 10 days'::interval)",
+    "date_trunc('microseconds', '1 day 00:00:00.123456'::interval)", "date_trunc('milliseconds', '1 day -00:00:00.123456'::interval)",
+    "date_trunc('second', '-1 day -00:00:01.123456'::interval)", "date_trunc('minute', '-1 day -00:01:01.123456'::interval)",
+    "date_trunc('hour', '-100:01:01.123456'::interval)", "date_trunc('day', '-100:01:01.123456'::interval)", "date_trunc('hour', '1 mon 5 days'::interval)",
+    "date_trunc('day', '2147483647 mons'::interval)", "date_trunc('hour', '-2147483648 mons'::interval)", "date_trunc('FOO', '1 mon'::interval)",
+    "date_trunc('hour', k)", "date_trunc('day', k)", "date_trunc('month', k)", "date_trunc('year', k)", "date_trunc('minute', k)",
+    "date_trunc('milliseconds', k)", "date_trunc('second', k)", "date_trunc('quarter', k)", "date_trunc('decade', k)", "date_trunc('millennium', k)",
+    "date_trunc('day', m)", "date_trunc('hour', m::interval)",
+    "date_trunc('hour', '2026-07-15 12:34:56'::timestamptz, 'Europe/Prague')", "date_trunc('day', '2026-07-15 12:34:56'::timestamptz, 'America/New_York')",
+    "date_trunc('day', '2026-07-15 02:34:56'::timestamptz, 'America/New_York')", "date_trunc('day', '2026-03-29 12:34:56'::timestamptz, 'Pacific/Auckland')",
+    "date_trunc('hour', '2026-10-25 02:30:00+01'::timestamptz, 'Europe/Prague')", "date_trunc('hour', '2026-10-25 02:30:00+02'::timestamptz, 'Europe/Prague')",
+    "date_trunc('hour', '2026-10-25 02:30:00+02'::timestamptz, 'America/St_Johns')", "date_trunc('minute', '2026-10-25 02:30:00+02'::timestamptz, 'Asia/Kolkata')",
+    "date_trunc('day', '2026-10-25 02:30:00+02'::timestamptz, 'UTC')", "date_trunc('day', '2026-10-25 02:30:00+02'::timestamptz, 'utc')",
+    "date_trunc('day', '2026-10-25 02:30:00'::timestamp, 'UTC')", "date_trunc('day', '2026-10-25 02:30:00+02'::timestamptz, 'Nowhere/City')",
+    "date_trunc('day', '2026-10-25 02:30:00+02'::timestamptz, NULL)", "date_trunc('day', '2026-10-25 02:30:00+02'::timestamptz, 'Etc/GMT+5')",
+    "date_trunc('week', '2026-03-29 12:34:56'::timestamptz, 'Europe/Prague')", "date_trunc('month', '2026-03-31 23:34:56+00'::timestamptz, 'Europe/Prague')",
+    "date_trunc('day', '2026-03-29 12:00'::timestamptz, 'America/Sao_Paulo')", "date_trunc('day', '1890-03-29 12:00'::timestamptz, 'Europe/Prague')",
+    "date_trunc('day', '2026-03-29'::date, 'UTC')", "date_trunc('day', '2026-03-29', 'UTC')", "date_trunc('day', '2026-03-29 12:00+00', 'UTC')",
+    "date_trunc('day', '2026-03-29 12:00'::timestamptz, 'Asia/Tehran')", "date_trunc('day', o, 'Europe/Prague')", "date_trunc('day', o, 'Asia/Tokyo')",
+    "date_trunc('day', w, 'Asia/Tokyo')", "date_trunc('hour', d, 'America/New_York')", "date_trunc('century', o, 'Asia/Tokyo')", "date_trunc('day', o, t)", "date_trunc('day', o, '')",
+    "date_trunc('day', k, 'UTC')", "date_trunc('day', o, 'UTC', 'UTC')", "date_trunc('day', o, 1)", "date_trunc('week', o, 'Pacific/Auckland')",
+    "date_trunc('microseconds', '4714-11-24 00:00 BC'::timestamptz, 'Asia/Tokyo')", "date_trunc('day', '294276-12-31 23:59:59'::timestamptz, 'Asia/Tokyo')",
+    "date_trunc('day', '294276-12-31 23:59:59'::timestamptz, 'Pacific/Kiritimati')",
+    # AT TIME ZONE and timezone()
+    "w at time zone 'UTC'", "w at time zone 'Europe/Prague'", "'2026-03-29 02:30'::timestamp at time zone 'Europe/Prague'",
+    "'2026-10-25 02:30'::timestamp at time zone 'Europe/Prague'", "'2026-03-29 02:30'::timestamp at time zone 'America/New_York'",
+    "'2026-03-08 02:30'::timestamp at time zone 'America/New_York'", "'2026-11-01 01:30'::timestamp at time zone 'America/New_York'",
+    "o at time zone 'America/New_York'", "o at time zone 'Asia/Kolkata'", "o at time zone 'utc'", "o at time zone 'UTC'", "o at time zone 'Z'", "o at time zone 'GMT'",
+    "o at time zone 'Etc/GMT-3'", "o at time zone 'Nowhere/City'", "o at time zone ''", "o at time zone NULL", "NULL::timestamp at time zone 'UTC'",
+    "o at time zone t", "w at time zone t", "o at time zone interval '3 hours'", "o at time zone interval '-3 hours 30 min'", "o at time zone interval '1 day'",
+    "o at time zone interval '1 mon'", "o at time zone interval '24:00:00'", "o at time zone interval '15:59:59'", "o at time zone interval '00:00:00.5'",
+    "o at time zone interval '-00:00:00.5'", "o at time zone k", "w at time zone k", "w at time zone interval '3 hours'", "w at time zone interval '-3 hours'",
+    "w at time zone interval '00:00:00.5'", "d at time zone 'UTC'", "'2026-03-29'::date at time zone 'America/New_York'", "'2026-07-15 12:00' at time zone 'UTC'",
+    "'2026-07-15 12:00+00' at time zone 'UTC'", "w at time zone 'UTC' at time zone 'Asia/Tokyo'", "(w at time zone 'UTC') at time zone 'Asia/Tokyo'",
+    "timezone('UTC', w)", "timezone('UTC', o)", "timezone(interval '2 hours', o)", "timezone('Asia/Tokyo', '2026-07-15 12:00')", "timezone(t, o)", "timezone(1, o)", 
+    "timezone('UTC', i)", "w at time zone 1", "i at time zone 'UTC'", "t at time zone 'UTC'", "k at time zone 'UTC'",
+    "'294276-12-31 23:59:59'::timestamp at time zone 'Asia/Tokyo'", "'4713-11-24 00:00 BC'::timestamp at time zone 'Asia/Tokyo'",
+    "'4713-11-24 00:00 BC'::timestamp at time zone 'America/New_York'", "'294276-12-31 23:59:59+00'::timestamptz at time zone 'Asia/Tokyo'",
+    "'4713-11-24 00:00:00+00 BC'::timestamptz at time zone 'America/New_York'", "'1890-01-01 12:00'::timestamp at time zone 'Europe/Prague'",
+    "'1890-01-01 12:00+00'::timestamptz at time zone 'Europe/Prague'", "'2026-07-15 12:00:00.123456'::timestamp at time zone 'Europe/Prague'",
+    "'2026-07-15 12:00:00+00'::timestamptz at time zone 'America/Argentina/Buenos_Aires'", "'2026-07-15 12:00:00+00'::timestamptz at time zone 'Australia/Lord_Howe'",
+    "'2026-04-05 01:45:00'::timestamp at time zone 'Australia/Lord_Howe'", "'2026-10-04 02:15:00'::timestamp at time zone 'Australia/Lord_Howe'",
+    "w at time zone 'UTC' + interval '1 hour'", "w at time zone 'UTC' - w at time zone 'Asia/Tokyo'", "-k at time zone 'UTC'", "w at time zone 'UTC' = o",
+    "w at time zone 'UTC' > w at time zone 'Asia/Tokyo' AND b", "w at time zone 'U' || 'TC'", "i + 1 at time zone 'UTC'", "w + interval '1 day' at time zone 'UTC'",
+    "w at time zone 'UTC' at time zone", "w at time zone", "w at time", "w at 'UTC'", "extract(hour from o at time zone 'Asia/Tokyo')",
+    "date_trunc('day', o at time zone 'Asia/Tokyo')", "coalesce(w at time zone 'UTC', o)", "(w at time zone 'UTC')::date", "case when b then w at time zone 'UTC' else o end",
+    "o BETWEEN w at time zone 'UTC' AND o", "o BETWEEN o AND w at time zone 'UTC'", "o BETWEEN (w at time zone 'UTC') AND o", "o NOT BETWEEN SYMMETRIC (w at time zone 'UTC') AND w at time zone 'UTC'", "o BETWEEN w at time zone 'UTC' AND w at time zone 'UTC'",
+    "o BETWEEN CASE WHEN b THEN w at time zone 'UTC' END AND o", "(o BETWEEN o AND o) AND w at time zone 'UTC' = o", "o BETWEEN - interval '1 day' + o AND o",
+    # a zone inside a literal
+    "'2026-07-15 12:00 Europe/Prague'::timestamptz", "'2026-07-15 12:00 America/New_York'::timestamptz", "'2026-03-29 02:30 Europe/Prague'::timestamptz",
+    "'2026-10-25 02:30 Europe/Prague'::timestamptz", "'2026-07-15 12:00:00.5 Asia/Kolkata'::timestamptz", "'2026-07-15 12:00 Europe/Prague BC'::timestamptz",
+    "'0044-03-15 12:00 Europe/Prague BC'::timestamptz", "'2026-07-15 12:00 Nowhere/City'::timestamptz", "'2026-07-15 12:00 UTC'::timestamptz", "'2026-07-15 12:00 utc'::timestamptz",
+    "'2026-07-15 12:00 Z'::timestamptz", "'2026-07-15 12:00Z'::timestamptz", "'2026-07-15 12:00 GMT'::timestamptz", "'2026-07-15 12:00 Etc/GMT+5'::timestamptz",
+    "'2026-07-15 Europe/Prague'::timestamptz", "'2026-07-15T12:00 Europe/Prague'::timestamptz",
+    "'1890-01-01 12:00 Asia/Tokyo'::timestamptz", "'294276-12-31 23:59:59 Asia/Tokyo'::timestamptz",
+    "'294276-12-31 23:59:59 America/New_York'::timestamptz", "'4713-11-24 00:00 BC Asia/Tokyo'::timestamptz", "'2026-07-15 12:00 Europe/Prague'::timestamp",
+    "'2026-07-15 12:00 Nowhere/City'::timestamp", "'2026-07-15 12:00 America/New_York'::timestamp", "'2026-07-15 12:00 Asia/Kolkata'::timestamptz",
+    "'2026-07-15 12:00:00 Australia/Lord_Howe'::timestamptz", "'2026-04-05 01:45:00 Australia/Lord_Howe'::timestamptz", "'2026-04-05 01:15:00 Australia/Lord_Howe'::timestamptz",
+    "'2026-10-04 02:15:00 Australia/Lord_Howe'::timestamptz", "'2026-07-15 12:00 Europe/Prague'::timestamptz = o", "'2026-07-15 12:00 Europe/Prague'::timestamptz - o",
+    "o < '2026-07-15 12:00 America/New_York'", "o = '2026-01-01 10:00:00 Europe/London'", "'1900-01-01 00:00 America/St_Johns'::timestamptz",
+    *[late(x, "timestamptz") for x in ("2026-07-15 12:00 Europe/Prague", "2026-07-15 12:00 Nowhere/City", "2026-03-29 02:30 America/New_York", "2026-07-15 Asia/Tokyo")],
+    *[late(x, "timestamp") for x in ("2026-07-15 12:00 Europe/Prague", "2026-07-15 12:00 Nowhere/City")],
+    # intervals written with @, ago, ISO 8601
+    "interval '1 day ago'", "interval '1 day 2 hours ago'", "interval '1 day ago ago'", "interval 'ago'", "interval '1 day -2 hours ago'", "interval '@ 1 day'",
+    "interval '@ 1 day 2 hours ago'", "interval '@1 day'", "interval '@ 1 day @ 2 hours'", "interval '@'", "interval '@ ago'", "interval '1 day 02:00:00 ago'",
+    "interval '-02:00:00 ago'", "interval '1.5 days ago'", "interval '1 year 2 mons ago'", "interval '1 hour ago 2 minutes'", "interval '1 year 2 mons 3 days 04:05:06.7 ago'",
+    "interval '1 day AGO'", "interval '-1 day ago'", "interval '2147483647 days ago'", "interval '-2147483648 days ago'", "interval '1 week ago'",
+    "interval '@ 1 mon ago'", "interval '1 sec ago'", "interval '100:00:00 ago'",
+    "interval 'P1Y2M3DT4H5M6S'", "interval 'P1Y'", "interval 'P1M'", "interval 'P1W'", "interval 'P1W2D'", "interval 'P2D1W'", "interval 'PT1M'", "interval 'PT1H30M'",
+    "interval 'PT0.5S'", "interval 'PT1.234567S'", "interval 'P-1Y-2M'", "interval 'P1Y-2M'", "interval 'PT-1H'", "interval 'P1.5M'", "interval 'P1.5D'",
+    "interval 'PT1.5H'", "interval 'PT1.5M'", "interval 'P1Y2M3D'", "interval 'P1D1D'", "interval 'P'", "interval 'PT'", 
+    "interval 'P0001-02-03T04:05:06'", "interval 'P0001-02-03'", "interval 'P0001-02-03T04:05:06.5'", "interval 'P0001-02-03T04:05'", 
+    "interval 'P1-2-3T4:5:6'", "interval 'P0001-14-03T04:05:06'", "interval 'P0001-02-31T04:05:06'", "interval 'P0001-02-03T25:05:06'",
+    "interval 'P0001-02-03T04:60:06'", "interval 'P-0001-02-03T04:05:06'", "interval 'P1Y2M3DT4H5M6S ago'", "interval 'P2147483647Y'",
+    "interval 'P1Y2M3DT4H5M6.789S'", "interval 'P1YT1H'", "interval 'PT1H1H'", "interval 'P1DT'", "interval 'P 1Y'", "interval 'P1Y2W3D'", "interval 'PT36H'",
+    "interval 'P400D'", "interval 'P1.5W'", "interval 'P1Y1Y'", "interval 'P0.3M'", "interval 'P2147483647M'", "interval 'P-2147483648M'", "interval 'P1X'", "interval 'PT1D'",
+    "interval 'P1H'", "interval 'P1MT1M'", "interval 'PT1M1S'", "interval 'PTT1M'", "interval 'P1Y2M3DT4H5M6S' + w", "w + interval 'P1M'", "k = interval 'P1DT02:00:00'",
+    "interval 'P1D' * 2", "interval 'PT1H' / 3", "date_trunc('hour', interval 'P1DT5H30M')", "extract(hour from interval 'P1DT5H30M')", "interval 'P1D' < interval '1 day ago'",
+    # age of one timestamp: from CURRENT_DATE
+    "age(w)", "age(o)", "age(d)", "age(e)", "age('2026-01-01'::timestamp)", "age('2026-01-01 12:30:15.5'::timestamp)", "age('2026-01-01 12:30:15.5'::timestamptz)",
+    "age('2026-12-22'::timestamp)", "age('2026-12-21 23:59:59'::timestamp)", "age('2026-12-23'::timestamp)", "age('2027-03-31 10:00'::timestamp)", "age('1900-01-01'::timestamp)",
+    "age('0044-03-15 BC'::timestamp)", "age('2000-02-29'::date)", "age('2026-01-31'::date)", "age('2026-03-31'::timestamp)", "age(m)", "age(k)", "age(i)", "age('2026-01-01')", "age()",
+    "age(w, w)", "age(w) = age(current_date::timestamp, w)", "age(o) = age(current_date::timestamptz, o)", "age(d) = age(d::timestamptz)", "age(w) + interval '1 day'",
+    "extract(year from age(w))", "age('2026-07-15 12:00 America/New_York'::timestamptz)",
     # BETWEEN SYMMETRIC (2026-12-21): bounds in either order, NULL bounds, NOT, the other bound read twice
     "i BETWEEN SYMMETRIC 1 AND 10", "i BETWEEN SYMMETRIC 10 AND 1", "i NOT BETWEEN SYMMETRIC 10 AND 1", "i NOT BETWEEN SYMMETRIC 1 AND 10",
     "i BETWEEN SYMMETRIC 5 AND 5", "i NOT BETWEEN SYMMETRIC 5 AND 5", "i BETWEEN SYMMETRIC NULL AND 5", "i BETWEEN SYMMETRIC 5 AND NULL",
@@ -173,8 +301,16 @@ EDGES = [
     *[late(x, "interval") for x in ("1 day", "2 hours 30 minutes", "1 year 2 months", "-1 days +02:00:00", "1 week", "1 mon 1 mon", "10:00", "-00:00:01",
                                     "100:00:00", "1 millisecond", "1.5 milliseconds", "2147483648 days", "178956971 years", "1 days -1 hours", "")],
 ]
-FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds"]
-UNITS = ["microseconds", "milliseconds", "second", "minute", "hour", "day", "week", "month", "quarter", "year"]
+FIELDS = ["year", "quarter", "month", "day", "dow", "isodow", "doy", "week", "isoyear", "epoch", "hour", "minute", "second", "milliseconds", "microseconds",
+          "century", "decade", "millennium", "julian"]
+# only a timestamptz has these
+TZFIELDS = ["timezone", "timezone_hour", "timezone_minute"]
+UNITS = ["microseconds", "milliseconds", "second", "minute", "hour", "day", "week", "month", "quarter", "year", "decade", "century", "millennium"]
+# an interval has no week
+IUNITS = [u for u in UNITS if u != "week"]
+# zones the module reads: the database's names with a slash, and UTC
+ZONES = ["UTC", "Europe/Prague", "America/New_York", "Asia/Kolkata", "Australia/Lord_Howe", "America/St_Johns", "Pacific/Auckland", "Etc/GMT+5", "Asia/Tokyo"]
+IZONES = ["interval '3 hours'", "interval '-3 hours 30 minutes'", "interval '00:00:00.5'", "interval '24:00:00'"]
 SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date", "ts": "timestamp", "tz": "timestamptz", "time": "time", "iv": "interval"}
 
 # A literal stands between \x01 and \x03, its type after \x02: plain() drops the
@@ -251,10 +387,11 @@ class Gen:
             lambda: f"coalesce({self.num(d - 1)}, {self.sub(any_number(), d)})",
             lambda: f"nullif({self.num(d - 1)}, {self.sub(any_number(), d)})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.num(d - 1)}, {self.sub(any_number(), d)})",
-            lambda: f"extract({r.choice(['year', 'quarter', 'month', 'day', 'dow', 'isodow', 'doy', 'week', 'isoyear', 'epoch'])} from {self.date(d - 1)})",
+            lambda: f"extract({r.choice(['year', 'quarter', 'month', 'day', 'dow', 'isodow', 'doy', 'week', 'isoyear', 'epoch', 'century', 'decade', 'millennium', 'julian'])} from {self.date(d - 1)})",
             lambda: f"extract({r.choice(FIELDS)} from {r.choice([self.ts, self.tz])(d - 1)})",
+            lambda: f"extract({r.choice(FIELDS + TZFIELDS)} from {self.tz(d - 1)})",
             lambda: f"extract({r.choice(['hour', 'minute', 'second', 'milliseconds', 'microseconds', 'epoch'])} from {self.time(d - 1)})",
-            lambda: f"extract({r.choice(['year', 'quarter', 'month', 'day', 'hour', 'minute', 'second', 'milliseconds', 'microseconds', 'epoch'])} from {self.iv(d - 1)})",
+            lambda: f"extract({r.choice(['year', 'quarter', 'month', 'day', 'hour', 'minute', 'second', 'milliseconds', 'microseconds', 'epoch', 'century', 'decade', 'millennium'])} from {self.iv(d - 1)})",
             lambda: self.case("num", d),
         )
 
@@ -312,6 +449,8 @@ class Gen:
             lambda: f"({self.date(d - 1)})::timestamp",
             lambda: f"({self.ts(d - 1)})::timestamp({r.choice('0126')})",
             lambda: f"date_trunc('{r.choice(UNITS)}', {self.ts(d - 1)})",
+            lambda: f"({self.tz(d - 1)}) at time zone {self.zone()}",
+            lambda: f"timezone({self.zone()}, {self.tz(d - 1)})",
             lambda: f"coalesce({self.ts(d - 1)}, {lit(r.choice(TSS))})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.ts(d - 1)}, {self.sub(r.choice(['ts', 'date']), d)})",
             lambda: self.case("ts", d),
@@ -330,6 +469,9 @@ class Gen:
             lambda: f"({self.date(d - 1)})::timestamptz",
             lambda: f"({self.tz(d - 1)})::timestamptz({r.choice('016')})",
             lambda: f"date_trunc('{r.choice(UNITS)}', {self.tz(d - 1)})",
+            lambda: f"date_trunc('{r.choice(UNITS)}', {self.sub(r.choice(['tz', 'ts', 'date']), d)}, '{r.choice(ZONES)}')",
+            lambda: f"({self.ts(d - 1)}) at time zone {self.zone()}",
+            lambda: f"timezone({self.zone()}, {self.sub('ts', d)})",
             lambda: f"coalesce({self.tz(d - 1)}, {lit(r.choice(TZS))})",
             lambda: f"{r.choice(['greatest', 'least'])}({self.tz(d - 1)}, {self.sub(r.choice(['ts', 'date', 'tz']), d)})",
             lambda: self.case("tz", d),
@@ -366,9 +508,15 @@ class Gen:
             lambda: f"{r.choice([lit('2'), lit('0.1'), 'i', 'p'])} * {self.sub('iv', d)}",
             lambda: f"age({self.ts(d - 1)}, {self.ts(d - 1)})",
             lambda: f"age({self.tz(d - 1)}, {self.tz(d - 1)})",
+            lambda: f"age({self.sub(r.choice(['ts', 'tz', 'date']), d)})",
+            lambda: f"date_trunc('{r.choice(IUNITS)}', {self.iv(d - 1)})",
             lambda: f"{r.choice(['justify_days', 'justify_hours', 'justify_interval'])}({self.iv(d - 1)})",
             lambda: self.case("iv", d),
         )
+
+    def zone(self):
+        r = self.r
+        return r.choice([f"'{r.choice(ZONES)}'", f"'{r.choice(ZONES)}'", r.choice(IZONES)])
 
     def any(self, d):
         return getattr(self, self.r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv"]))(d)
@@ -511,7 +659,7 @@ def main():
         sql.append(f"INSERT INTO x VALUES ({k}, {quote(e)}, {quote(u)}, {str(boolean).lower()});")
     sql += ["CREATE TABLE y AS SELECT k, 0 AS o, e, u FROM x;",
             "INSERT INTO y SELECT k, 1, printed(e), u FROM x WHERE cond;",
-            "\\pset format unaligned", "\\pset tuples_only on", "SELECT 'server ' || current_setting('server_version');",
+            "\\pset format unaligned", "\\pset tuples_only on", "SELECT 'server ' || current_setting('server_version');", "SELECT 'today ' || current_date;",
             "SELECT r || E'\\t' || a || E'\\t' || e FROM y, LATERAL (SELECT (k + o) % 6 AS r UNION SELECT (k + o + 1 + k / 6 % 5) % 6"
             f" UNION SELECT generate_series(0, 5) WHERE k < {len(EDGES)}) rr,"
             " LATERAL (SELECT answer(r, e) AS a, answer(r, u) AS b OFFSET 0) z WHERE e IS NOT NULL AND length(e) <= 600 AND length(a) < 300"
@@ -526,11 +674,13 @@ def main():
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(f"# PostgreSQL {lines[0].split()[1]}, tools/gen_vectors.py --seed {a.seed} --count {a.count}\n")
         f.write(f"# zone\t{ZONE}\n")
+        # CURRENT_DATE of the transaction the answers came from: what `age(x)` counts from
+        f.write("# today\t" + lines[1].split()[1] + "\n")
         f.write("# columns\t" + "\t".join(f"{n} {t}" for n, t in COLUMNS) + "\n")
         for r in rows:
             f.write("# " + r + "\n")
-        f.write("\n".join(lines[1:]) + "\n")
-    print(len(lines) - 1, "vectors")
+        f.write("\n".join(lines[2:]) + "\n")
+    print(len(lines) - 2, "vectors")
 
 
 main()

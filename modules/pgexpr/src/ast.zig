@@ -206,6 +206,9 @@ pub const Func = enum {
     justify_days,
     justify_hours,
     justify_interval,
+    /// `timezone(zone, v)` and `v AT TIME ZONE zone`: a `timestamp` becomes a
+    /// `timestamptz` and the other way round. `zone` is a text or an interval.
+    timezone,
 };
 
 pub const Field = enum {
@@ -224,16 +227,33 @@ pub const Field = enum {
     second,
     milliseconds,
     microseconds,
+    century,
+    decade,
+    millennium,
+    julian,
+    timezone,
+    timezone_hour,
+    timezone_minute,
 
     /// Whether `extract` takes this field of a value of `t` (the server
     /// refuses the others with 0A000).
     pub fn of(f: Field, t: Type) bool {
+        const clock = switch (f) {
+            .hour, .minute, .second, .milliseconds, .microseconds, .epoch => true,
+            else => false,
+        };
+        const zoned = switch (f) {
+            .timezone, .timezone_hour, .timezone_minute => true,
+            else => false,
+        };
         return switch (t) {
-            .date => @backingInt(f) <= @backingInt(Field.epoch),
-            .timestamp, .timestamptz => true,
-            .time => @backingInt(f) >= @backingInt(Field.epoch),
+            // the calendar fields; the clock ones are a timestamp's
+            .date => !zoned and (!clock or f == .epoch),
+            .timestamp => !zoned,
+            .timestamptz => true,
+            .time => clock,
             .interval => switch (f) {
-                .dow, .isodow, .doy, .week, .isoyear => false,
+                .dow, .isodow, .doy, .week, .isoyear, .julian, .timezone, .timezone_hour, .timezone_minute => false,
                 else => true,
             },
             else => false,
@@ -242,7 +262,7 @@ pub const Field = enum {
 };
 
 /// The units of `date_trunc`.
-pub const Unit = enum { microseconds, milliseconds, second, minute, hour, day, week, month, quarter, year };
+pub const Unit = enum { microseconds, milliseconds, second, minute, hour, day, week, month, quarter, year, decade, century, millennium };
 
 pub const When = struct { cond: *const Node, then: *const Node };
 

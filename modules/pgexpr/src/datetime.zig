@@ -77,7 +77,7 @@ fn unixSeconds(t: i64) i64 {
 // ---- reading ---------------------------------------------------------------
 
 /// A date and time as written, and the offset written after it, if any.
-const Written = struct { local: i64, offset: ?i32 = null };
+const Written = struct { local: i64, offset: ?i32 = null, zone: ?Where = null };
 
 fn digits(s: []const u8) Error!u32 {
     if (s.len == 0) return error.Unsupported;
@@ -154,33 +154,45 @@ pub fn date(x: []const u8, bc: bool) Error!i64 {
 
 /// `yyyy-mm-dd[ hh:mm[:ss[.f]]][offset][ BC]`, also with `T`.
 fn written(text: []const u8) Error!Written {
-    const bc = std.mem.endsWith(u8, text, " BC");
-    var s = if (bc) text[0 .. text.len - 3] else text;
+    // `BC` ends the text, or stands before a zone's name
+    const bc_end = std.mem.endsWith(u8, text, " BC");
+    const bc_inline = !bc_end and std.mem.find(u8, text, " BC ") != null;
+    const bc = bc_end or bc_inline;
+    var s = if (bc_end) text[0 .. text.len - 3] else text;
     const cut = std.mem.findAny(u8, s, " T") orelse s.len;
     const day = try date(s[0..cut], bc);
     // the callers check the range: of the instant, for a timestamptz
     var r: Written = .{ .local = try mul64(day - epoch_day, usecs_per_day) };
     if (cut == s.len) return r;
     s = s[cut + 1 ..];
-    // the time ends where its offset begins
+    // the time ends where its offset or zone begins; a date may be followed by the zone alone
     var end: usize = 0;
-    while (end < s.len and (std.ascii.isDigit(s[end]) or s[end] == ':' or s[end] == '.')) end += 1;
-    r.local += try timeOfDay(s[0..end]);
-    const rest = std.mem.trimStart(u8, s[end..], " ");
-    if (rest.len > 0) r.offset = try offset(rest);
+    if (s.len == 0 or !std.ascii.isAlphabetic(s[0])) {
+        while (end < s.len and (std.ascii.isDigit(s[end]) or s[end] == ':' or s[end] == '.')) end += 1;
+        r.local += try timeOfDay(s[0..end]);
+    }
+    var rest = std.mem.trimStart(u8, s[end..], " ");
+    if (bc_inline) {
+        if (!std.mem.startsWith(u8, rest, "BC ")) return error.Unsupported;
+        rest = std.mem.trimStart(u8, rest[3..], " ");
+    }
+    if (rest.len > 0) {
+        if (offset(rest)) |o| r.offset = o else |_| r.zone = try zoneNamed(rest);
+    }
     return r;
 }
 
-/// `timestamp`: an offset written after it is ignored, as the server does.
+/// `timestamp`: an offset or a zone written after it is ignored, as the server does.
 pub fn timestamp(s: []const u8) Error!i64 {
     return inRange((try written(s)).local);
 }
 
-/// `timestamptz`: with its offset, or in `zone`. Only the instant must be in
+/// `timestamptz`: with its offset or the zone it names, or in `zone`. Only the instant must be in
 /// range, not the time written: in Prague `294277-01-01 00:59:59` is.
 pub fn timestamptz(s: []const u8, zone: ?*const Zone) Error!i64 {
     const w = try written(s);
     if (w.offset) |o| return inRange(w.local - @as(i64, o) * usecs_per_sec);
+    if (w.zone) |named| return whereToUtc(named, w.local);
     return inRange(try toUtc(w.local, zone orelse return error.NeedsZone));
 }
 
@@ -214,15 +226,27 @@ fn mul64(a: i64, b: i64) Error!i64 {
 }
 
 /// `n unit` pairs and one `[+-]hh:mm[:ss[.f]]`, as the server writes an
-/// interval and as people do (`1 hour`, `7 days`, `1 day 02:00:00`).
+/// interval and as people do (`1 hour`, `7 days`, `1 day 02:00:00`); an `@`
+/// before a field is noise, and `ago` at the end negates every field. ISO 8601
+/// (`P1Y2M3DT4H5M6S`, `P0001-02-03T04:05:06`) is `isoInterval`.
 pub fn interval(text: []const u8) Error!Interval {
+    if (text.len > 0 and text[0] == 'P') return isoInterval(text);
     var r: Interval = .{};
     var it = std.mem.tokenizeAny(u8, text, " \t");
     // each field once, as the server's field mask has it: `1 day 1 day`
     // is no interval
     var seen: std.EnumSet(Unit) = .empty;
     var any = false;
-    while (it.next()) |tok| {
+    var ago = false;
+    while (it.next()) |raw| {
+        if (std.ascii.eqlIgnoreCase(raw, "ago")) {
+            // the last word, after at least one field
+            if (!any or it.peek() != null) return error.InvalidText;
+            ago = true;
+            break;
+        }
+        const tok = std.mem.trimStart(u8, raw, "@");
+        if (tok.len == 0) continue;
         any = true;
         const sign: i64 = if (tok[0] == '-') -1 else 1;
         const body = if (tok[0] == '-' or tok[0] == '+') tok[1..] else tok;
@@ -255,38 +279,156 @@ pub fn interval(text: []const u8) Error!Interval {
         }
         // a fraction of a second takes its smaller fields too
         try claim(&seen, if (frac != 0 and unit == .second) &.{ .second, .milli, .micro } else &.{unit});
-        switch (unit) {
-            .micro => {
-                if (frac != 0) return error.Unsupported;
-                r.micros = try add64(r.micros, n);
-            },
-            .milli => {
-                if (@rem(frac, 1000) != 0) return error.Unsupported;
-                r.micros = try add64(r.micros, try add64(try mul64(n, 1000), @divExact(frac, 1000)));
-            },
-            .second => r.micros = try add64(r.micros, try add64(try mul64(n, usecs_per_sec), frac)),
-            .minute => r.micros = try add64(r.micros, try add64(try mul64(n, 60 * usecs_per_sec), frac * 60)),
-            .hour => r.micros = try add64(r.micros, try add64(try mul64(n, 3600 * usecs_per_sec), frac * 3600)),
-            .day => {
-                r.days = try add32(r.days, n);
-                try spread(&r, frac);
-            },
-            .week => {
-                r.days = try add32(r.days, try mul64(n, 7));
-                try spread(&r, frac * 7);
-            },
-            .month => {
-                r.months = try add32(r.months, n);
-                // a month of 30 days
-                try spread(&r, frac * 30);
-            },
-            .year => {
-                if (frac != 0) return error.Unsupported;
-                r.months = try add32(r.months, try mul64(n, 12));
-            },
-        }
+        try addField(&r, n, frac, unit);
     }
     if (!any) return error.InvalidText;
+    return if (ago) negate(r) else r;
+}
+
+/// `n` of `unit` and `frac` millionths more, both with the number's sign, added to `r`.
+fn addField(r: *Interval, n: i64, frac: i64, unit: Unit) Error!void {
+    switch (unit) {
+        .micro => {
+            if (frac != 0) return error.Unsupported;
+            r.micros = try add64(r.micros, n);
+        },
+        .milli => {
+            if (@rem(frac, 1000) != 0) return error.Unsupported;
+            r.micros = try add64(r.micros, try add64(try mul64(n, 1000), @divExact(frac, 1000)));
+        },
+        .second => r.micros = try add64(r.micros, try add64(try mul64(n, usecs_per_sec), frac)),
+        .minute => r.micros = try add64(r.micros, try add64(try mul64(n, 60 * usecs_per_sec), frac * 60)),
+        .hour => r.micros = try add64(r.micros, try add64(try mul64(n, 3600 * usecs_per_sec), frac * 3600)),
+        .day => {
+            r.days = try add32(r.days, n);
+            try spread(r, frac);
+        },
+        .week => {
+            r.days = try add32(r.days, try mul64(n, 7));
+            try spread(r, frac * 7);
+        },
+        .month => {
+            r.months = try add32(r.months, n);
+            // a month of 30 days
+            try spread(r, frac * 30);
+        },
+        .year => {
+            if (frac != 0) return error.Unsupported;
+            r.months = try add32(r.months, try mul64(n, 12));
+        },
+    }
+}
+
+/// ISO 8601 as the server reads it: `P1Y2M3W4DT5H6M7.5S` (a designator may
+/// repeat and the amounts add; `M` is a month before the `T` and a minute
+/// after it), or `P0001-02-03T04:05:06` (fields as written, no range of their own).
+/// A fraction of a year, a number with no designator and a fraction of more than
+/// six places are `Unsupported`.
+fn isoInterval(text: []const u8) Error!Interval {
+    const body = text[1..];
+    if (body.len == 0) return error.InvalidText;
+    var r: Interval = .{};
+    // the alternative form has a dash after the first number, the designators a letter
+    var first: usize = if (body[0] == '-' or body[0] == '+') 1 else 0;
+    while (first < body.len and std.ascii.isDigit(body[first])) first += 1;
+    if (first < body.len and body[first] == '-') {
+        const t = std.mem.findScalar(u8, body, 'T');
+        const date_part = body[0 .. t orelse body.len];
+        var parts = std.mem.splitScalar(u8, date_part, '-');
+        // a sign belongs to the year alone
+        var year_text = parts.next().?;
+        var negative = false;
+        if (year_text.len > 0 and (year_text[0] == '-' or year_text[0] == '+')) {
+            negative = year_text[0] == '-';
+            year_text = year_text[1..];
+        }
+        if (year_text.len == 0 and date_part.len > 0 and date_part[0] == '-') {
+            // `-0001-02-03` splits into an empty piece first
+            negative = true;
+            year_text = parts.next() orelse return error.Unsupported;
+        }
+        const month_text = parts.next() orelse return error.Unsupported;
+        const day_text = parts.next() orelse return error.Unsupported;
+        if (parts.next() != null) return error.Unsupported;
+        const years: i64 = @as(i64, try digits(year_text)) * @as(i64, if (negative) -1 else 1);
+        r.months = try add32(0, try add64(try mul64(years, 12), try digits(month_text)));
+        r.days = try add32(0, try digits(day_text));
+        if (t) |at| {
+            const clock = body[at + 1 ..];
+            var f = std.mem.splitScalar(u8, clock, ':');
+            const h = try digits(f.next().?);
+            const m = try digits(f.next() orelse return error.Unsupported);
+            var micros = try add64(try mul64(h, 3600 * usecs_per_sec), try mul64(m, 60 * usecs_per_sec));
+            if (f.next()) |sec| {
+                if (f.next() != null) return error.Unsupported;
+                const point = std.mem.findScalar(u8, sec, '.');
+                micros = try add64(micros, try mul64(try digits(if (point) |p| sec[0..p] else sec), usecs_per_sec));
+                if (point) |p| {
+                    const frac = sec[p + 1 ..];
+                    if (frac.len == 0 or frac.len > 6) return error.Unsupported;
+                    var us: i64 = try digits(frac);
+                    for (frac.len..6) |_| us *= 10;
+                    micros = try add64(micros, us);
+                }
+            }
+            r.micros = micros;
+        }
+        return r;
+    }
+    var in_time = false;
+    var i: usize = 0;
+    while (i < body.len) {
+        if (body[i] == 'T') {
+            // as often as written: `PTT1M` is a minute
+            in_time = true;
+            i += 1;
+            continue;
+        }
+        const sign: i64 = if (body[i] == '-') -1 else 1;
+        if (body[i] == '-' or body[i] == '+') i += 1;
+        const start = i;
+        while (i < body.len and std.ascii.isDigit(body[i])) i += 1;
+        const whole = body[start..i];
+        var frac: i64 = 0;
+        if (i < body.len and body[i] == '.') {
+            const f_start = i + 1;
+            i = f_start;
+            while (i < body.len and std.ascii.isDigit(body[i])) i += 1;
+            const f = body[f_start..i];
+            if (f.len == 0 or f.len > 6) return error.Unsupported;
+            frac = try digits(f);
+            for (f.len..6) |_| frac *= 10;
+            frac *= sign;
+        }
+        // a number with no designator after it
+        if (whole.len == 0 and i == start) return error.InvalidText;
+        if (i >= body.len) return error.Unsupported;
+        const n = sign * @as(i64, try digits(whole));
+        const unit: Unit = switch (body[i]) {
+            'Y' => if (in_time) return error.InvalidText else .year,
+            'W' => if (in_time) return error.InvalidText else .week,
+            'D' => if (in_time) return error.InvalidText else .day,
+            'M' => if (in_time) .minute else .month,
+            'H' => if (in_time) .hour else return error.InvalidText,
+            'S' => if (in_time) .second else return error.InvalidText,
+            // `P1DT02:00:00`: a clock after the `T`, to the end
+            ':' => {
+                if (!in_time or sign < 0 or frac != 0) return error.Unsupported;
+                var buf: [16]u8 = undefined;
+                const clock = body[i..];
+                if (clock.len + 2 > buf.len) return error.Unsupported;
+                @memcpy(buf[0..2], "00");
+                @memcpy(buf[2..][0..clock.len], clock);
+                const hours = try digits(whole);
+                const t = try timeOfDay(buf[0 .. clock.len + 2]);
+                r.micros = try add64(r.micros, try add64(try mul64(hours, 3600 * usecs_per_sec), t));
+                return r;
+            },
+            else => return error.InvalidText,
+        };
+        i += 1;
+        try addField(&r, n, frac, unit);
+    }
     return r;
 }
 
@@ -321,6 +463,53 @@ pub fn toUtc(local: i64, zone: *const Zone) Error!i64 {
 
 pub fn toLocal(utc: i64, zone: *const Zone) i64 {
     return utc + offsetAt(utc, zone);
+}
+
+/// A zone a text or an interval names (`AT TIME ZONE`, `date_trunc`, a literal).
+pub const Where = union(enum) {
+    zone: *const Zone,
+    /// Microseconds east of UTC.
+    fixed: i64,
+};
+
+/// `UTC`, `GMT` and `Z`, and the IANA names with a slash (`Europe/Prague`, `Etc/GMT+5`)
+/// spelled as the database has them. What else the server reads (abbreviations
+/// such as `CET`, which are a fixed offset there, POSIX strings, other spellings of
+/// the case, the links) is `Unsupported`: the module cannot tell what it means there.
+pub fn zoneNamed(name: []const u8) Error!Where {
+    if (std.ascii.eqlIgnoreCase(name, "utc") or std.ascii.eqlIgnoreCase(name, "gmt") or std.ascii.eqlIgnoreCase(name, "z")) return .{ .fixed = 0 };
+    if (std.mem.findScalar(u8, name, '/') == null) return error.Unsupported;
+    const z = tz.full.find(name) orelse return error.Unsupported;
+    if (z.canonical != null) return error.Unsupported;
+    return .{ .zone = z };
+}
+
+/// An interval as a zone: its time, whole seconds (the rest is cut off), east of UTC.
+/// Months and days are the server's error 22023, which the module does not have.
+pub fn zoneInterval(i: Interval) Error!Where {
+    if (i.months != 0 or i.days != 0) return error.Unsupported;
+    return .{ .fixed = @divTrunc(i.micros, usecs_per_sec) * usecs_per_sec };
+}
+
+/// The offset of `w` at the UTC instant `utc`, in microseconds.
+pub fn whereOffset(w: Where, utc: i64) i64 {
+    return switch (w) {
+        .zone => |z| offsetAt(utc, z),
+        .fixed => |f| f,
+    };
+}
+
+/// The wall clock of the instant `utc` in `w`.
+pub fn whereToLocal(w: Where, utc: i64) Error!i64 {
+    return inRange(utc + whereOffset(w, utc));
+}
+
+/// The instant a wall clock names in `w` (a zone: as `toUtc`).
+pub fn whereToUtc(w: Where, local: i64) Error!i64 {
+    return switch (w) {
+        .zone => |z| toUtc(local, z),
+        .fixed => |f| inRange(local - f),
+    };
 }
 
 // ---- printing --------------------------------------------------------------

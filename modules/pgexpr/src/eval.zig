@@ -96,7 +96,11 @@ pub fn inputDt(a: Allocator, s: []const u8, t: Type, zone: ?*const datetime.Zone
         .timestamp => return .{ .timestamp = datetime.timestamp(x) catch |e| return dtErr(e) },
         .timestamptz => return .{ .timestamptz = datetime.timestamptz(x, zone) catch |e| return if (e == error.NeedsZone) error.NeedsZone else dtErr(e) },
         .time => return .{ .time = datetime.time(x) catch |e| return dtErr(e) },
-        .interval => return .{ .interval = datetime.interval(x) catch |e| return dtErr(e) },
+        .interval => {
+            // the server refuses blanks round an ISO 8601 interval, which the trim above cannot show
+            if (x.len > 0 and x[0] == 'P' and x.len != s.len) return error.Unsupported;
+            return .{ .interval = datetime.interval(x) catch |e| return dtErr(e) };
+        },
         else => return inputPlain(a, s, t),
     }
 }
@@ -647,7 +651,19 @@ const Ctx = struct {
             },
             .starts_with => return .{ .bool = std.mem.startsWith(u8, a.text, b.text) },
             .extract => return .{ .numeric = try c.extract(field, a) },
-            .date_trunc => return c.dateTrunc(unit, a),
+            .date_trunc => return c.dateTrunc(unit, a, if (args.len > 1) b else null),
+            .timezone => {
+                const w = (switch (a) {
+                    .text => |z| datetime.zoneNamed(z),
+                    .interval => |i| datetime.zoneInterval(i),
+                    else => unreachable,
+                }) catch |e| return dtErr(e);
+                return switch (b) {
+                    .timestamp => |t| .{ .timestamptz = datetime.whereToUtc(w, t) catch |e| return dtErr(e) },
+                    .timestamptz => |u| .{ .timestamp = datetime.whereToLocal(w, u) catch |e| return dtErr(e) },
+                    else => unreachable,
+                };
+            },
             .age => return .{ .interval = try c.age(a, b) },
             .justify_days => return .{ .interval = datetime.justify(a.interval, true, false) catch |e| return dtErr(e) },
             .justify_hours => return .{ .interval = datetime.justify(a.interval, false, true) catch |e| return dtErr(e) },
@@ -696,8 +712,23 @@ const Ctx = struct {
                 // a year of 365.25 days, a month of 30
                 .epoch => fixed(c.a, @as(i128, years) * 31_557_600 * datetime.usecs_per_sec +
                     (@as(i128, months) * 30 + i.days) * datetime.usecs_per_day + i.micros, 6),
-                .dow, .isodow, .doy, .week, .isoyear => unreachable,
+                .century => fixed(c.a, @divTrunc(years, 100), 0),
+                .decade => fixed(c.a, @divTrunc(years, 10), 0),
+                .millennium => fixed(c.a, @divTrunc(years, 1000), 0),
+                .dow, .isodow, .doy, .week, .isoyear, .julian, .timezone, .timezone_hour, .timezone_minute => unreachable,
             };
+        }
+        switch (field) {
+            // the offset at the instant, in seconds east of UTC
+            .timezone, .timezone_hour, .timezone_minute => {
+                const east = @divTrunc(datetime.offsetAt(v.timestamptz, try zoneOf(c.row)), datetime.usecs_per_sec);
+                return fixed(c.a, switch (field) {
+                    .timezone => east,
+                    .timezone_hour => @divTrunc(east, 3600),
+                    else => @rem(@divTrunc(east, 60), 60),
+                }, 0);
+            },
+            else => {},
         }
         // the day (since 1970) and the microseconds into it, on the wall clock
         const day: i64, const tod: i64 = switch (v) {
@@ -713,7 +744,23 @@ const Ctx = struct {
         const d = datefmt.epochDayToYmd(day);
         const iso: i64 = datefmt.isoWeekday(day);
         const sec_us = @mod(tod, us_min);
+        // the year as the server counts it, 1 BC being 0
+        const yr: i64 = d.year;
         return switch (field) {
+            .century => fixed(c.a, if (yr > 0) @divTrunc(yr + 99, 100) else -@divTrunc(99 - (yr - 1), 100), 0),
+            .decade => fixed(c.a, if (yr > 0) @divTrunc(yr, 10) else -@divTrunc(8 - (yr - 1), 10), 0),
+            .millennium => fixed(c.a, if (yr > 0) @divTrunc(yr + 999, 1000) else -@divTrunc(999 - (yr - 1), 1000), 0),
+            .julian => blk: {
+                // the Julian day number of 1970-01-01 is 2440588
+                const number = try fixed(c.a, day + 2_440_588, 0);
+                if (v == .date) break :blk number;
+                // plus the part of the day, a quotient as the server divides
+                const part = try fixed(c.a, tod, 0);
+                const whole_day = try fixed(c.a, datetime.usecs_per_day, 0);
+                const q = BigDecimal.div(c.a, part, whole_day, try quotientScale(c.a, part, whole_day), .half_up) catch |e| return decErr(e);
+                break :blk BigDecimal.add(c.a, number, q) catch |e| return decErr(e);
+            },
+            .timezone, .timezone_hour, .timezone_minute => unreachable,
             .year => fixed(c.a, if (d.year > 0) d.year else d.year - 1, 0),
             .quarter => fixed(c.a, (d.month - 1) / 3 + 1, 0),
             .month => fixed(c.a, d.month, 0),
@@ -782,24 +829,34 @@ const Ctx = struct {
         return .{ .months = months, .days = days, .micros = ((r.hour * 60 + r.min) * 60 + r.sec) * datetime.usecs_per_sec + r.fsec };
     }
 
-    /// `date_trunc(unit, v)`: a timestamptz is cut on the session's wall clock;
-    /// from a day up its offset is found again, below that it keeps its own.
-    fn dateTrunc(c: Ctx, unit: ast.Unit, v: Value) Error!Value {
-        const zone: ?*const datetime.Zone = if (v == .timestamptz) try zoneOf(c.row) else null;
+    /// `date_trunc(unit, v [, zone])`: a timestamptz is cut on the wall clock of
+    /// `zone` (the session's without one); from a day up its offset is found
+    /// again, below that it keeps its own. An interval is cut field by field.
+    fn dateTrunc(c: Ctx, unit: ast.Unit, v: Value, zone_arg: ?Value) Error!Value {
+        if (v == .interval) return .{ .interval = truncInterval(v.interval, unit) };
+        const where: ?datetime.Where = if (zone_arg) |z|
+            datetime.zoneNamed(z.text) catch |e| return dtErr(e)
+        else if (v == .timestamptz) .{ .zone = try zoneOf(c.row) } else null;
         const t = switch (v) {
             .timestamp => |t| t,
-            .timestamptz => |u| datetime.toLocal(u, zone.?),
+            // the wall clock may lie past the range of a timestamp: the cut need not
+            .timestamptz => |u| u + datetime.whereOffset(where.?, u),
             else => unreachable,
         };
         const day = datetime.dayOf(t);
         const tod = t - (day - datetime.epoch_day) * datetime.usecs_per_day;
         const d = datefmt.epochDayToYmd(day);
+        // the year as the server counts it, 1 BC being 0
+        const y: i64 = d.year;
         const start_day: i64 = switch (unit) {
             .microseconds, .milliseconds, .second, .minute, .hour, .day => day,
             .week => day - (@as(i64, datefmt.isoWeekday(day)) - 1),
             .month => datefmt.ymdToEpochDay(d.year, d.month, 1),
             .quarter => datefmt.ymdToEpochDay(d.year, (d.month - 1) / 3 * 3 + 1, 1),
             .year => datefmt.ymdToEpochDay(d.year, 1, 1),
+            .decade => datefmt.ymdToEpochDay(@intCast(if (y > 0) @divTrunc(y, 10) * 10 else -@divTrunc(8 - (y - 1), 10) * 10), 1, 1),
+            .century => datefmt.ymdToEpochDay(@intCast(if (y > 0) @divTrunc(y + 99, 100) * 100 - 99 else -@divTrunc(99 - (y - 1), 100) * 100 + 1), 1, 1),
+            .millennium => datefmt.ymdToEpochDay(@intCast(if (y > 0) @divTrunc(y + 999, 1000) * 1000 - 999 else -@divTrunc(999 - (y - 1), 1000) * 1000 + 1), 1, 1),
         };
         const step: i64 = switch (unit) {
             .microseconds => 1,
@@ -816,12 +873,59 @@ const Ctx = struct {
             else => if (step < datetime.usecs_per_day)
                 local - (t - v.timestamptz)
             else
-                datetime.toUtc(local, zone.?) catch |e| return dtErr(e),
+                datetime.whereToUtc(where.?, local) catch |e| return dtErr(e),
         };
         const in = datetime.inRange(r) catch |e| return dtErr(e);
         return if (v == .timestamp) .{ .timestamp = in } else .{ .timestamptz = in };
     }
 };
+
+/// `date_trunc` of an interval (PostgreSQL's `interval_trunc`): its fields as the
+/// server splits them, every one of them below `unit` set to 0, each cut
+/// towards zero. `week` has no meaning for one and the parser refuses it.
+fn truncInterval(i: datetime.Interval, unit: ast.Unit) datetime.Interval {
+    const us_hour = 3_600 * datetime.usecs_per_sec;
+    const us_min = 60 * datetime.usecs_per_sec;
+    var years: i64 = @divTrunc(i.months, 12);
+    var mon: i64 = @rem(i.months, 12);
+    var days: i64 = i.days;
+    var hour: i64 = @divTrunc(i.micros, us_hour);
+    var min: i64 = @divTrunc(@rem(i.micros, us_hour), us_min);
+    var sec: i64 = @divTrunc(@rem(i.micros, us_min), datetime.usecs_per_sec);
+    var fsec: i64 = @rem(i.micros, datetime.usecs_per_sec);
+    // the fields fall through, from the largest unit to the smallest
+    const rank: u8 = switch (unit) {
+        .millennium => 0,
+        .century => 1,
+        .decade => 2,
+        .year => 3,
+        .quarter => 4,
+        .month => 5,
+        .day => 6,
+        .hour => 7,
+        .minute => 8,
+        .second => 9,
+        .milliseconds => 10,
+        .microseconds => 11,
+        .week => unreachable,
+    };
+    if (rank <= 0) years = @divTrunc(years, 1000) * 1000;
+    if (rank <= 1) years = @divTrunc(years, 100) * 100;
+    if (rank <= 2) years = @divTrunc(years, 10) * 10;
+    if (rank <= 3) mon = 0;
+    if (rank <= 4) mon = @divTrunc(mon, 3) * 3;
+    if (rank <= 5) days = 0;
+    if (rank <= 6) hour = 0;
+    if (rank <= 7) min = 0;
+    if (rank <= 8) sec = 0;
+    if (rank <= 9) fsec = 0;
+    if (rank == 10) fsec = @divTrunc(fsec, 1000) * 1000;
+    return .{
+        .months = @intCast(years * 12 + mon),
+        .days = @intCast(days),
+        .micros = ((hour * 60 + min) * 60 + sec) * datetime.usecs_per_sec + fsec,
+    };
+}
 
 /// The fields of a wall-clock timestamp, as the server's `pg_tm` holds them.
 const Fields = struct {
