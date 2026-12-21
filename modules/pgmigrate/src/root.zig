@@ -764,6 +764,7 @@ fn writeLiteral(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
 
 test {
     _ = @import("tests.zig");
+    _ = @import("fuzz_test.zig");
 }
 
 test "cut: whole characters only, the whole text when it fits" {

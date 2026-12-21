@@ -5,6 +5,10 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — Fuzz harness `pgmigrate-parse` (`PGMIGRATE_FUZZ=<runs>[,<seed>]`, testkit's deterministic driver) of
+  `Migration.parse`: file names and directive lines drawn from parts, with an oracle built from the parts (name
+  errors, unknown directives before the first statement only, the two flags, the checksum without the byte order
+  mark and CR of CRLF). `testkit` is a test dependency.
 - **2026-12-21** — The caller's `search_path` and the three timeouts are kept in a heap copy (`c.gpa`), so a value
   longer than 256 bytes is no longer `BadOption`; the API is unchanged. Live-checked at 256, 257 and 5000 bytes.
 - **2026-12-21** — Review: the history table is made under `historyLockKey`, a lock of the transaction shared by

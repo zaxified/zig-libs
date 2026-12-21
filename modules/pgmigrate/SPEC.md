@@ -87,5 +87,4 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
 
 ## Backlog / deferred
 
-- A fuzz harness of `Migration.parse` (names, directives).
 - `pg_stat_activity` of the one that holds the lock, so that the waiting program can say who it is.
