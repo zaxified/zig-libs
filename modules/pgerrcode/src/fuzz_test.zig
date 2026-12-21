@@ -15,7 +15,8 @@
 //!     `x[0..2]`, and exists for every code of the table;
 //!   - `kindOf(x)` is the entry's kind, else by class: `00` success, `01` and
 //!     `02` warning, anything else an error;
-//!   - `byName(x)` is the first row whose name equals `x` ignoring ASCII case;
+//!   - `byName(x)` is the first row whose name equals `x` ignoring ASCII case, and
+//!     `isTransient(x)` holds exactly for Npgsql's 22 codes (listed again here);
 //!   - `inClass(x, g)` holds exactly when `x` has five characters, `g` at
 //!     least two, and their first two characters agree.
 
@@ -25,7 +26,7 @@ const testkit = @import("testkit");
 const root = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { random_input, table_exact, table_damaged, alias_row, short_input, class_rule_miss, in_class_true, in_class_false };
+const Label = enum { random_input, table_exact, table_damaged, alias_row, short_input, class_rule_miss, in_class_true, in_class_false, transient_true };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -130,6 +131,16 @@ fn check(x: []const u8, src: anytype) !void {
         } else unreachable;
         if (root.byName(n) != want_row) return error.ByNameOfUpperCase;
     }
+    // isTransient: Npgsql's list, written out again here as the oracle
+    const npgsql = "40001 40P01 55P03 55006 55000 53000 53100 53200 53300 53400 57P01 57P02 57P03 57P05 58000 58030 08000 08001 08003 08004 08006 08007 ";
+    const in_list = x.len == 5 and std.mem.find(u8, npgsql, x) != null and blk: {
+        var it = std.mem.tokenizeScalar(u8, npgsql, ' ');
+        while (it.next()) |t| if (std.mem.eql(u8, t, x)) break :blk true;
+        break :blk false;
+    };
+    if (root.isTransient(x) != in_list) return error.IsTransientDisagrees;
+    if (in_list) mark(.transient_true);
+
     // inClass against a generic code of the table, a random string, or x itself
     var gbuf: [4]u8 = undefined;
     const gl = src.slice(&gbuf);

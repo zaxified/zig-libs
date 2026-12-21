@@ -111,6 +111,70 @@ pub fn inClass(sqlstate: []const u8, generic: []const u8) bool {
     return sqlstate.len == 5 and generic.len >= 2 and std.mem.eql(u8, sqlstate[0..2], generic[0..2]);
 }
 
+/// Whether an error with this SQLSTATE is one where running the operation
+/// again, later, can succeed without the caller changing it: a resource
+/// limit, a server going away or not yet accepting connections, a lost
+/// connection, a lock or a concurrent transaction in the way. Not "retry the
+/// same transaction" (that is `pg.ServerError.isRetryable`, the two codes
+/// 40001 and 40P01 the PostgreSQL documentation tells applications to rerun
+/// as they were): after a connection error the whole operation, on a new
+/// connection, is what is repeated, and a caller decides whether the work
+/// is idempotent. A code outside the set, or one the table lacks, is false.
+///
+/// The set is Npgsql's `PostgresException.IsTransient` (22 codes, read from
+/// its source 2026-12-21), each confirmed against PostgreSQL's documentation:
+///   - 40001 serialization_failure, 40P01 deadlock_detected: the
+///     transaction-isolation chapter ("applications using this level must be
+///     prepared to retry transactions due to serialization failures") and the
+///     deadlock section of the explicit-locking chapter.
+///   - 55P03 lock_not_available (NOWAIT / lock_timeout), 55006 object_in_use,
+///     55000 object_not_in_prerequisite_state: Appendix A, class 55; the
+///     blocking session ends, or the prerequisite becomes true.
+///   - 53000 insufficient_resources, 53100 disk_full, 53200 out_of_memory,
+///     53300 too_many_connections, 53400 configuration_limit_exceeded:
+///     Appendix A, class 53; a resource that is freed again.
+///   - 57P01 admin_shutdown, 57P02 crash_shutdown, 57P03 cannot_connect_now
+///     (startup, recovery, shutdown), 57P05 idle_session_timeout: Appendix A,
+///     class 57; the server or session comes back on a new connection.
+///   - 58000 system_error, 58030 io_error: Appendix A, class 58, errors
+///     external to PostgreSQL (Npgsql counts them; they can clear).
+///   - 08000, 08001, 08003, 08004, 08006, 08007: Appendix A, class 08
+///     connection exceptions (08007 transaction_resolution_unknown: the
+///     outcome of a commit is unknown, so only an idempotent operation may
+///     be repeated). 08P01 protocol_violation is a bug, not transient.
+/// Differences from Npgsql: none in the set; the SQLSTATE is given as a
+/// string, so an extension's code is simply not in it.
+pub fn isTransient(sqlstate: []const u8) bool {
+    if (sqlstate.len != 5) return false;
+    for (transient_codes) |t| if (std.mem.eql(u8, t, sqlstate)) return true;
+    return false;
+}
+
+const transient_codes = [_][]const u8{
+    code.t_r_serialization_failure,
+    code.t_r_deadlock_detected,
+    code.lock_not_available,
+    code.object_in_use,
+    code.object_not_in_prerequisite_state,
+    code.insufficient_resources,
+    code.disk_full,
+    code.out_of_memory,
+    code.too_many_connections,
+    code.configuration_limit_exceeded,
+    code.admin_shutdown,
+    code.crash_shutdown,
+    code.cannot_connect_now,
+    code.idle_session_timeout,
+    code.system_error,
+    code.io_error,
+    code.connection_exception,
+    code.sqlclient_unable_to_establish_sqlconnection,
+    code.connection_does_not_exist,
+    code.sqlserver_rejected_establishment_of_sqlconnection,
+    code.connection_failure,
+    code.transaction_resolution_unknown,
+};
+
 // ── tests ─────────────────────────────────────────────────────────────────────
 //
 // The names are checked against a running server by `tools/interop.zig`
@@ -273,4 +337,23 @@ test "byName: case-insensitive, exact, the first row of an ambiguous name" {
         const got = byName(c.name).?;
         try testing.expect(std.ascii.eqlIgnoreCase(got.name, c.name));
     }
+}
+
+test "isTransient: Npgsql's 22 codes, nothing near them" {
+    const yes = [_][]const u8{
+        "40001", "40P01", "55P03", "55006", "55000", "53000", "53100", "53200", "53300", "53400", "57P01",
+        "57P02", "57P03", "57P05", "58000", "58030", "08000", "08001", "08003", "08004", "08006", "08007",
+    };
+    for (yes) |c| {
+        try testing.expect(isTransient(c));
+        try testing.expect(lookup(c) != null);
+    }
+    try testing.expectEqual(@as(usize, 22), transient_codes.len);
+    const no = [_][]const u8{
+        "23505", "42P01", "08P01", "57014", "57000",  "40000",  "40002", "40003", "55P02", "53500", "58P01",
+        "58001", "00000", "",      "4000",  "40001 ", "400011", "40p01", "XX000", "53",
+    };
+    for (no) |c| try testing.expect(!isTransient(c));
+    // the set is a subset of the table, and the two retry-the-transaction codes are in it
+    for (transient_codes) |c| try testing.expect(lookup(c) != null);
 }
