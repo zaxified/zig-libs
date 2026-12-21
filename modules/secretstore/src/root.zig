@@ -498,3 +498,73 @@ test targetName {
         try std.testing.expectEqualStrings(c[1], t);
     }
 }
+
+test "plain: what the caller is told of a failure" {
+    var bus: dbus.Bus = .{ .gpa = std.testing.allocator, .r = undefined, .w = undefined };
+    const is = struct {
+        fn f(want: anyerror, got: anyerror) !void {
+            try std.testing.expectEqualStrings(@errorName(want), @errorName(got));
+        }
+    }.f;
+    try is(error.OutOfMemory, service.plain(&bus, error.OutOfMemory));
+    try is(error.Locked, service.plain(&bus, error.Locked));
+    try is(error.Dismissed, service.plain(&bus, error.Dismissed));
+    try is(error.StoreFailed, service.plain(&bus, error.BusFailed));
+    try is(error.StoreFailed, service.plain(&bus, error.BadMessage));
+    try is(error.StoreFailed, service.plain(&bus, error.MessageTooLarge));
+    // a refusal says there is no store only when the bus says nobody is there to ask
+    for ([_][]const u8{ "ServiceUnknown", "NameHasNoOwner", "Spawn.ServiceNotFound", "Spawn.ExecFailed", "Spawn.ChildExited" }) |why| {
+        const name = try std.fmt.allocPrint(std.testing.allocator, "org.freedesktop.DBus.Error.{s}", .{why});
+        defer std.testing.allocator.free(name);
+        bus.refusal_len = name.len;
+        @memcpy(bus.refusal_buf[0..name.len], name);
+        try is(error.Unavailable, service.plain(&bus, error.Refused));
+    }
+    for ([_][]const u8{
+        "org.freedesktop.DBus.Error.Failed",
+        "org.freedesktop.DBus.Error.AccessDenied",
+        "org.freedesktop.DBus.Error.ServiceUnknownX",
+        "org.freedesktop.Secret.Error.IsLocked",
+        "ServiceUnknown",
+        "",
+    }) |name| {
+        bus.refusal_len = name.len;
+        @memcpy(bus.refusal_buf[0..name.len], name);
+        try is(error.StoreFailed, service.plain(&bus, error.Refused));
+    }
+}
+
+test "Link.close: the buffers are wiped and the stream is closed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const linux = std.os.linux;
+    var fds: [2]linux.fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)));
+    defer _ = linux.close(fds[1]);
+    var l: service.Link = .{ .stream = .{ .socket = .{ .handle = fds[0], .address = .{ .ip4 = .loopback(0) } } } };
+    @memset(&l.rb, 0xA5);
+    @memset(&l.wb, 0xA5);
+    l.close(.{ .gpa = std.testing.allocator, .io = std.testing.io });
+    try std.testing.expect(std.mem.allEqual(u8, &l.rb, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &l.wb, 0));
+    // closed: the number is no longer a descriptor
+    try std.testing.expectEqual(linux.E.BADF, linux.errno(linux.fcntl(fds[0], linux.F.GETFD, 0)));
+}
+
+test "Link.abstract: a name as long as the address holds, and one byte more" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const ts = @import("testsock.zig");
+    var name: [108]u8 = undefined; // all of sun_path: the NUL and 107 bytes of name
+    name[0] = 0;
+    const rest = try std.mem.print(name[1..], "secretstore-abstract-{d}-", .{std.os.linux.getpid()});
+    @memset(name[1 + rest.len ..], 'z');
+    const fd = try ts.listenAbstract(&name);
+    defer _ = std.os.linux.close(fd);
+    const stream = try service.Link.abstract(&name);
+    stream.close(std.testing.io);
+
+    var long: [109]u8 = @splat('z');
+    long[0] = 0;
+    try std.testing.expectError(error.Unavailable, service.Link.abstract(&long));
+    // nobody listens under this name
+    try std.testing.expectError(error.Unavailable, service.Link.abstract("\x00secretstore-nobody-listens"));
+}

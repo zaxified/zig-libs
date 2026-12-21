@@ -563,3 +563,371 @@ test "over HTTPS" {
     defer u.deinit();
     try testing.expectError(error.Unreachable, u.check(t.a()));
 }
+
+// ---- review 2026-12-21: mutation survivors ------------------------------------
+
+fn canChmod() bool {
+    return std.Io.File.Permissions.has_executable_bit and std.os.linux.geteuid() != 0;
+}
+
+fn stateText(t: *Trial) ![]const u8 {
+    return t.read("state/update.json");
+}
+
+fn has(text: []const u8, needle: []const u8) bool {
+    return std.mem.find(u8, text, needle) != null;
+}
+
+/// Installs 1.1.0 over 1.0.0 (what the next start finds: `pending`).
+fn installed(t: *Trial) !void {
+    try t.publish("1.1.0");
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    try u.download(&(try u.check(t.a())).?, null);
+    try u.install();
+}
+
+test "review 2026-12-21: the state file holds `pending` until the version is settled" {
+    // installed: the state names the file of the version before; ready is spent
+    {
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try installed(&t);
+        const s = try stateText(&t);
+        try testing.expect(has(s, "\"previous\""));
+        try testing.expect(!has(s, "\"sha256\""));
+    }
+    // the file is another version than the manifest said: pending is dropped, the version is bad
+    {
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try installed(&t);
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        try testing.expectEqual(.run, try u.begin());
+        const s = try stateText(&t);
+        try testing.expect(!has(s, "\"previous\""));
+        try testing.expect(has(s, "\"1.1.0\""));
+    }
+    // taken back after max_starts: pending is dropped
+    {
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try installed(&t);
+        for (0..3) |_| {
+            var u = try t.updater("1.1.0");
+            defer u.deinit();
+            _ = try u.begin();
+        }
+        try testing.expect(!has(try stateText(&t), "\"previous\""));
+    }
+    // confirmed: pending is dropped
+    {
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try installed(&t);
+        var u = try t.updater("1.1.0");
+        defer u.deinit();
+        try testing.expectEqual(.run, try u.begin());
+        try testing.expect(has(try stateText(&t), "\"previous\""));
+        u.confirm();
+        try testing.expect(!has(try stateText(&t), "\"previous\""));
+    }
+}
+
+test "review 2026-12-21: a ready file that is not installed is forgotten by begin" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    const offer = (try u.check(t.a())).?;
+    try u.download(&offer, null);
+    try testing.expect(has(try stateText(&t), "\"sha256\""));
+    try t.write("app/shop.new", "version 6.6.6");
+    try testing.expectEqual(.run, try u.begin());
+    try testing.expect(!has(try stateText(&t), "\"sha256\""));
+    try testing.expect(!t.exists("app/shop.new"));
+}
+
+test "review 2026-12-21: confirm deletes only <name>.<version>.old and <name>.bad.old" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.write("app/shop1.0.0.old", "x"); // no dot after the name
+    try t.write("app/shop.1.0.0", "x"); // no .old
+    try t.write("app/shop.bad", "x"); // no .old
+    try t.write("app/shop.2.0.0.old", "x");
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    u.confirm();
+    try testing.expect(t.exists("app/shop1.0.0.old"));
+    try testing.expect(t.exists("app/shop.1.0.0"));
+    try testing.expect(t.exists("app/shop.bad"));
+    try testing.expect(!t.exists("app/shop.2.0.0.old"));
+    try testing.expect(t.exists("app/shop"));
+}
+
+test "review 2026-12-21: goodName: 200 characters are the longest" {
+    const long: [201]u8 = @splat('a');
+    try testing.expect(selfupdate.goodName(long[0..200]));
+    try testing.expect(!selfupdate.goodName(long[0..201]));
+}
+
+test "review 2026-12-21: max_size is the size that still passes" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0"); // "version 1.1.0": 13 bytes
+    var o = t.options("1.0.0");
+    o.max_size = 13;
+    {
+        var u = try t.updaterWith(o);
+        defer u.deinit();
+        try testing.expectEqual(@as(u64, 13), (try u.check(t.a())).?.file.size);
+    }
+    o.max_size = 12;
+    var u = try t.updaterWith(o);
+    defer u.deinit();
+    try testing.expectError(error.BadManifest, u.check(t.a()));
+}
+
+test "review 2026-12-21: a manifest caught between its two files is read again after retry_ms" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    const good = try t.read("source/manifest.json.minisig");
+    try t.write("source/manifest.json.minisig", "not a signature");
+    const Late = struct {
+        t: *Trial,
+        sig: []const u8,
+        fn run(l: *@This()) void {
+            io.sleep(.fromMilliseconds(40), .awake) catch return;
+            l.t.write("source/manifest.json.minisig", l.sig) catch {};
+        }
+    };
+    var late: Late = .{ .t = &t, .sig = good };
+    const th = try std.Thread.spawn(.{}, Late.run, .{&late});
+    defer th.join();
+    var o = t.options("1.0.0");
+    o.retry_ms = 400;
+    var u = try t.updaterWith(o);
+    defer u.deinit();
+    try testing.expectEqualStrings("1.1.0", (try u.check(t.a())).?.version);
+}
+
+test "review 2026-12-21: download restarts the count and a leftover .new.part" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    const offer = (try u.check(t.a())).?;
+    const junk: [100]u8 = @splat('x');
+    try t.write("app/shop.new.part", &junk);
+    var done: std.atomic.Value(u64) = .init(5);
+    try u.download(&offer, &done);
+    try testing.expectEqual(offer.file.size, done.raw);
+    // exactly the new file: nothing of the leftover behind it
+    try testing.expectEqualStrings("version 1.1.0", try t.read("app/shop.new"));
+    try testing.expect(!t.exists("app/shop.new.part"));
+    // a second call finds it there and counts all of it again
+    done.store(7, .monotonic);
+    try u.download(&offer, &done);
+    try testing.expectEqual(offer.file.size, done.raw);
+}
+
+test "review 2026-12-21: a part that cannot become the new file is removed" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    const offer = (try u.check(t.a())).?;
+    try t.tmp.dir.createDirPath(io, "app/shop.new"); // a name that no file can take
+    try testing.expectError(error.NotWritable, u.download(&offer, null));
+    try testing.expect(!t.exists("app/shop.new.part"));
+}
+
+test "review 2026-12-21: a stale file of the version before is replaced by install" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    try t.write("app/shop.1.0.0.old", "leftover");
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    try u.download(&(try u.check(t.a())).?, null);
+    try u.install();
+    try testing.expectEqualStrings("version 1.0.0", try t.read("app/shop.1.0.0.old"));
+    try testing.expectEqualStrings("version 1.1.0", try t.read("app/shop"));
+}
+
+test "review 2026-12-21: install whose state cannot be kept does not touch the program" {
+    // comptime-known on Windows, so the chmod below is never compiled there
+    if (!std.Io.File.Permissions.has_executable_bit or !canChmod()) return error.SkipZigTest;
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    try u.download(&(try u.check(t.a())).?, null);
+    var dir = try t.tmp.dir.openDir(io, "state", .{ .iterate = true });
+    defer dir.close(io);
+    try dir.setPermissions(io, .fromMode(0o555));
+    defer dir.setPermissions(io, .fromMode(0o755)) catch {};
+    try testing.expectError(error.StateNotKept, u.install());
+    try testing.expectEqualStrings("version 1.0.0", try t.read("app/shop"));
+}
+
+test "review 2026-12-21: install that cannot swap gives the ready file back" {
+    // comptime-known on Windows, so the chmod below is never compiled there
+    if (!std.Io.File.Permissions.has_executable_bit or !canChmod()) return error.SkipZigTest;
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.publish("1.1.0");
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    try u.download(&(try u.check(t.a())).?, null);
+    {
+        var dir = try t.tmp.dir.openDir(io, "app", .{ .iterate = true });
+        defer dir.close(io);
+        try dir.setPermissions(io, .fromMode(0o555));
+        defer dir.setPermissions(io, .fromMode(0o755)) catch {};
+        try testing.expectError(error.NotWritable, u.install());
+    }
+    const s = try stateText(&t);
+    try testing.expect(!has(s, "\"previous\""));
+    try testing.expect(has(s, "\"sha256\""));
+    // and it can be installed once the directory is writable again
+    try u.install();
+    try testing.expectEqualStrings("version 1.1.0", try t.read("app/shop"));
+}
+
+test "review 2026-12-21: a bad version is brought back by begin only when the state can be kept" {
+    // comptime-known on Windows, so the chmod below is never compiled there
+    if (!std.Io.File.Permissions.has_executable_bit or !canChmod()) return error.SkipZigTest;
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try installed(&t);
+    for (0..2) |_| {
+        var u = try t.updater("1.1.0");
+        defer u.deinit();
+        try testing.expectEqual(.run, try u.begin());
+    }
+    var dir = try t.tmp.dir.openDir(io, "state", .{ .iterate = true });
+    defer dir.close(io);
+    try dir.setPermissions(io, .fromMode(0o555));
+    defer dir.setPermissions(io, .fromMode(0o755)) catch {};
+    var u = try t.updater("1.1.0");
+    defer u.deinit();
+    try testing.expectEqual(.run, try u.begin());
+    try testing.expectEqualStrings("version 1.1.0", try t.read("app/shop"));
+}
+
+test "review 2026-12-21: the list of bad versions keeps the last eight" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.tmp.dir.createDirPath(io, "state");
+    try t.write("state/update.json",
+        \\{"bad":["0.0.1","0.0.2","0.0.3","0.0.4","0.0.5","0.0.6","0.0.7"],
+        \\ "pending":{"version":"1.1.0","previous":"shop.gone.old","swapped":true,"starts":9}}
+    );
+    var u = try t.updater("1.1.0");
+    defer u.deinit();
+    try testing.expectEqual(.run, try u.begin());
+    const s = try stateText(&t);
+    for ([_][]const u8{ "0.0.1", "0.0.2", "0.0.3", "0.0.4", "0.0.5", "0.0.6", "0.0.7", "1.1.0" }) |v|
+        try testing.expect(has(s, try t.a().print("\"{s}\"", .{v})));
+    // a ninth drops the oldest
+    try t.write("state/update.json",
+        \\{"bad":["0.0.1","0.0.2","0.0.3","0.0.4","0.0.5","0.0.6","0.0.7","0.0.8"],
+        \\ "pending":{"version":"1.1.0","previous":"shop.gone.old","swapped":true,"starts":9}}
+    );
+    try testing.expectEqual(.run, try u.begin());
+    const s2 = try stateText(&t);
+    try testing.expect(!has(s2, "\"0.0.1\""));
+    try testing.expect(has(s2, "\"0.0.2\""));
+    try testing.expect(has(s2, "\"0.0.8\""));
+    try testing.expect(has(s2, "\"1.1.0\""));
+}
+
+test "review 2026-12-21: publish: an existing manifest that is signed but not ours to read" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    // signed by this key, a version that is none
+    try t.manifest("{\"format\":1,\"app\":\"shop\",\"version\":\"1.10\",\"files\":[]}");
+    try testing.expectError(error.ForeignManifest, t.publish("1.1.0"));
+    // a manifest with no signature file beside it
+    try t.tmp.dir.deleteFile(io, "source/manifest.json.minisig");
+    try testing.expectError(error.ForeignManifest, t.publish("1.1.0"));
+}
+
+test "review 2026-12-21: publish: file names, min_version and expires reach the manifest" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    var r = try t.release("1.2.0");
+    try t.write("built-win", "windows build");
+    r.files = try t.a().dupe(selfupdate.Release.Built, &.{
+        r.files[0],
+        .{ .target = "x86_64-windows", .path = try t.a().print("{s}/built-win", .{t.root}) },
+    });
+    r.min_version = "1.1.0";
+    try t.publishWith(&t.key, &r);
+    try testing.expect(t.exists("source/shop-1.2.0-x86_64-linux"));
+    try testing.expect(t.exists("source/shop-1.2.0-x86_64-windows.exe"));
+    try testing.expect(!t.exists("source/shop-1.2.0-x86_64-linux.exe"));
+    try testing.expect(!t.exists("source/shop-1.2.0-x86_64-windows"));
+    {
+        var u = try t.updater("1.0.0");
+        defer u.deinit();
+        try testing.expect((try u.check(t.a())).?.required);
+    }
+    var r2 = try t.release("1.3.0");
+    r2.expires = Trial.released + 5; // the trial's clock is 10 s after the release
+    try t.publishWith(&t.key, &r2);
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    try testing.expectError(error.Stale, u.check(t.a()));
+}
+
+test "review 2026-12-21: publish: an empty file leaves no temporary file in the directory" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    const r = try t.release("1.1.0");
+    try t.write("built-1.1.0", "");
+    try testing.expectError(error.BadRelease, t.publishWith(&t.key, &r));
+    var dir = try t.tmp.dir.openDir(io, "source", .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    try testing.expectEqual(null, try it.next(io));
+}
+
+test "review 2026-12-21: writeWhole that fails leaves no temporary file" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.tmp.dir.createDirPath(io, "w/update.json"); // a directory where the file should go
+    var dir = try t.tmp.dir.openDir(io, "w", .{ .iterate = true });
+    defer dir.close(io);
+    if (@import("swap.zig").writeWhole(io, dir, "update.json", "{}")) |_| return error.TestUnexpectedResult else |_| {}
+    var it = dir.iterate();
+    var n: usize = 0;
+    while (try it.next(io)) |_| n += 1;
+    try testing.expectEqual(@as(usize, 1), n);
+}

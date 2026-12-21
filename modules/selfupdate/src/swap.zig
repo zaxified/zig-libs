@@ -83,6 +83,9 @@ const Fake = struct {
     can_link: bool = true,
     /// At some point the program's name had no file.
     gap: bool = false,
+    /// Only the n-th step (counted from 1) is refused; the others work.
+    only: ?usize = null,
+    count: usize = 0,
 
     fn at(f: *Fake, name: []const u8) ?usize {
         for (f.names, 0..) |n, i| if (n) |x| if (std.mem.eql(u8, x, name)) return i;
@@ -99,6 +102,8 @@ const Fake = struct {
         return f.content[f.at(name) orelse return null];
     }
     fn step(f: *Fake) !void {
+        f.count += 1;
+        if (f.only == f.count) return error.Refused;
         if (f.left == 0) return error.Refused;
         f.left -= 1;
     }
@@ -164,4 +169,37 @@ test "a step that fails leaves the program as it was" {
             try testing.expectEqual('1', f.get("app.old").?);
         } else try testing.expectEqual('1', f.get("app").?);
     };
+}
+
+test "a refused step is taken back, whatever the others do" {
+    // Windows: the second rename (new over program) fails, the first is undone
+    {
+        var f: Fake = .{ .running = '1', .windows = true, .only = 2 };
+        f.put("app", '1');
+        f.put("app.new", '2');
+        if (forward(&f, true, "app", "app.new", "app.old")) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqual(@as(?u8, '1'), f.get("app"));
+        try testing.expectEqual(@as(?u8, '2'), f.get("app.new"));
+        try testing.expectEqual(@as(?u8, null), f.get("app.old"));
+    }
+    // POSIX: the rename fails after the second name was made: that name goes again
+    for ([_]bool{ true, false }) |can_link| {
+        var f: Fake = .{ .running = '1', .windows = false, .only = 2, .can_link = can_link };
+        f.put("app", '1');
+        f.put("app.new", '2');
+        if (forward(&f, false, "app", "app.new", "app.old")) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqual(@as(?u8, '1'), f.get("app"));
+        try testing.expectEqual(@as(?u8, '2'), f.get("app.new"));
+        try testing.expectEqual(@as(?u8, null), f.get("app.old"));
+    }
+    // back on Windows: the second rename fails, the program is put back from `aside`
+    {
+        var f: Fake = .{ .running = '2', .windows = true, .only = 2 };
+        f.put("app", '2');
+        f.put("app.old", '1');
+        if (back(&f, true, "app", "app.old", "app.bad")) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqual(@as(?u8, '2'), f.get("app"));
+        try testing.expectEqual(@as(?u8, '1'), f.get("app.old"));
+        try testing.expectEqual(@as(?u8, null), f.get("app.bad"));
+    }
 }

@@ -6,6 +6,7 @@
 const std = @import("std");
 const dbus = @import("dbus.zig");
 const secretstore = @import("root.zig");
+const builtin = @import("builtin");
 const testing = std.testing;
 const gpa = testing.allocator;
 const service = secretstore.service;
@@ -124,10 +125,30 @@ const Client = struct {
     bus: dbus.Bus,
 
     fn init(c: *Client, p: *const Peer) !void {
+        try c.initWith(p, gpa);
+    }
+
+    /// The bus allocates from `a`.
+    fn initWith(c: *Client, p: *const Peer, a: std.mem.Allocator) !void {
         c.r = .fixed(p.out.items);
         c.sent = .init(gpa);
         errdefer c.sent.deinit();
-        c.bus = try .open(gpa, &c.r, &c.sent.writer, 1000);
+        c.bus = try .open(a, &c.r, &c.sent.writer, 1000);
+    }
+
+    /// The body of the `n`th message the client sent (0: Hello); alignment counts from its start.
+    fn bodyOf(c: *Client, n: usize) !dbus.Cursor {
+        const text = c.sent.written();
+        var at = std.mem.find(u8, text, "BEGIN\r\n").? + 7;
+        var i: usize = 0;
+        while (at < text.len) : (i += 1) {
+            const body_len = std.mem.readInt(u32, text[at + 4 ..][0..4], .little);
+            const fields_len = std.mem.readInt(u32, text[at + 12 ..][0..4], .little);
+            const head = std.mem.alignForward(usize, 16 + fields_len, 8);
+            if (i == n) return .{ .data = text[at + head ..][0..body_len] };
+            at += head + body_len;
+        }
+        return error.TooFewCalls;
     }
 
     fn deinit(c: *Client) void {
@@ -344,4 +365,480 @@ test "the limits of a secret, and no store at all" {
     try testing.expectError(error.Unavailable, store.delete(id));
     const gone: secretstore.Store = .{ .gpa = gpa, .io = testing.io, .bus = "unix:path=/nonexistent/bus" };
     try testing.expectError(error.Unavailable, gone.get(gpa, id));
+}
+
+// ---- the review's kill tests (mutation run 2026-12-21) ---------------------------------------
+
+/// An allocator that counts the frees of memory that still holds `secret_text`: a secret left behind.
+const Spy = struct {
+    secret_text: []const u8,
+    leaked: usize = 0,
+
+    fn allocator(s: *Spy) std.mem.Allocator {
+        return .{ .ptr = s, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(_: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        return gpa.rawAlloc(len, a, ra);
+    }
+
+    // (never in place: a grown buffer is a new one, freed through `free`)
+    fn resize(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) bool {
+        return false;
+    }
+
+    fn remap(_: *anyopaque, _: []u8, _: std.mem.Alignment, _: usize, _: usize) ?[*]u8 {
+        return null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, a: std.mem.Alignment, ra: usize) void {
+        const s: *Spy = @ptrCast(@alignCast(ctx));
+        if (std.mem.find(u8, memory, s.secret_text) != null) s.leaked += 1;
+        gpa.rawFree(memory, a, ra);
+    }
+};
+
+const secret_text = "hunter2-needle-0123";
+
+/// `Allocator.free` overwrites what it frees with 0xaa in a safe build, before any allocator
+/// sees it: a wipe cannot be told from none there. The tests that look at freed memory run
+/// where that does not happen (ReleaseFast, ReleaseSmall).
+fn freedBytesVisible() !void {
+    if (std.debug.runtime_safety) return error.SkipZigTest;
+}
+
+test "a secret is wiped before its memory goes back (free, Body)" {
+    try freedBytesVisible();
+    var spy: Spy = .{ .secret_text = secret_text };
+    const a = spy.allocator();
+    // the spy does see a secret that is left behind
+    const bare = try a.dupe(u8, "x" ++ secret_text ++ "y");
+    a.free(bare);
+    try testing.expectEqual(1, spy.leaked);
+    spy.leaked = 0;
+
+    const kept = try a.dupe(u8, "x" ++ secret_text ++ "y");
+    secretstore.free(a, kept);
+    try testing.expectEqual(0, spy.leaked);
+
+    var body: dbus.Body = .{ .gpa = a };
+    try body.reserve(64);
+    try body.bytes(secret_text);
+    body.deinit();
+    try testing.expectEqual(0, spy.leaked);
+}
+
+test "an answer with a secret in it is wiped when it is let go" {
+    try freedBytesVisible();
+    var spy: Spy = .{ .secret_text = secret_text };
+    var p = try Peer.init();
+    defer p.deinit();
+    try p.secretIs(2, secret_text);
+    var c: Client = undefined;
+    try c.initWith(&p, spy.allocator());
+    defer c.deinit();
+    var m = try c.bus.call(.{ .destination = "a.b", .path = "/a", .interface = "a.b", .member = "GetSecret" });
+    try testing.expect(std.mem.find(u8, m.data, secret_text) != null);
+    m.deinit(spy.allocator());
+    try testing.expectEqual(0, spy.leaked);
+}
+
+test "a message that cannot be read is wiped before it is freed" {
+    try freedBytesVisible();
+    var spy: Spy = .{ .secret_text = secret_text };
+    var p = try Peer.init();
+    defer p.deinit();
+    // a method return whose only header field has a type that is not known, then the secret
+    var sizes: [12]u8 = undefined;
+    std.mem.writeInt(u32, sizes[0..4], secret_text.len, .little);
+    std.mem.writeInt(u32, sizes[4..8], 900, .little);
+    std.mem.writeInt(u32, sizes[8..12], 4, .little);
+    try p.out.appendSlice(gpa, &.{ 'l', 2, 0, 1 });
+    try p.out.appendSlice(gpa, &sizes);
+    try p.out.appendSlice(gpa, &.{ 1, 1, 'x', 0, 0, 0, 0, 0 });
+    try p.out.appendSlice(gpa, secret_text);
+    var c: Client = undefined;
+    try c.initWith(&p, spy.allocator());
+    defer c.deinit();
+    try testing.expectError(error.BadMessage, c.bus.call(.{ .destination = "a.b", .path = "/a", .interface = "a.b", .member = "M" }));
+    try testing.expectEqual(0, spy.leaked);
+}
+
+test "put: the body is sized in advance, so that no growth leaves a copy of the secret" {
+    try freedBytesVisible();
+    var buf: [900]u8 = @splat(0xA5);
+    var spy: Spy = .{ .secret_text = buf[0..8] };
+    for (8..buf.len) |n| {
+        var p = try Peer.init();
+        defer p.deinit();
+        try p.session(2);
+        try p.reply(3, "aoo", &.{ .{ .paths = &.{} }, .{ .s = "/" } });
+        try p.reply(4, "oo", &.{ .{ .s = "/c/5" }, .{ .s = "/" } });
+        var c: Client = undefined;
+        try c.initWith(&p, spy.allocator());
+        defer c.deinit();
+        try service.putInto(&c.bus, false, id, "label", buf[0..n]);
+        try testing.expectEqual(0, spy.leaked);
+    }
+}
+
+/// `a{ss}` of `service` and `account`, exactly as long as it says (D-Bus: dict entries 8-aligned).
+fn expectAttributes(k: *dbus.Cursor, service_name: []const u8, account: []const u8) !void {
+    const end = try k.array(8);
+    for ([_][]const u8{ "service", service_name, "account", account }, 0..) |want, i| {
+        if (i % 2 == 0) try k.pad(8);
+        try testing.expectEqualStrings(want, try k.string());
+    }
+    try testing.expectEqual(end, k.at);
+}
+
+test "get: the bodies of the calls" {
+    // a locked item, asked for its unlock: Hello, OpenSession, SearchItems, Unlock, AddMatch, Prompt, GetSecret
+    const other: secretstore.Id = .{ .service = "abc", .account = "novak@db" };
+    var p = try Peer.init();
+    defer p.deinit();
+    try p.session(2);
+    try p.found(3, &.{}, &.{"/c/9"});
+    try p.reply(4, "aoo", &.{ .{ .paths = &.{} }, .{ .s = "/p/1" } });
+    try p.reply(5, "", &.{});
+    try p.completed("/p/1", false);
+    try p.reply(6, "", &.{});
+    try p.secretIs(7, "x");
+    var c: Client = undefined;
+    try c.init(&p);
+    defer c.deinit();
+    const secret = (try service.getFrom(&c.bus, true, gpa, other)).?;
+    secretstore.free(gpa, secret);
+
+    // OpenSession(algorithm "plain", input v "s" "")
+    var k = try c.bodyOf(1);
+    try testing.expectEqualStrings("plain", try k.string());
+    try testing.expectEqualStrings("s", try k.signature());
+    try testing.expectEqualStrings("", try k.string());
+    try testing.expect(k.done());
+    // SearchItems(a{ss})
+    k = try c.bodyOf(2);
+    try expectAttributes(&k, "abc", "novak@db");
+    try testing.expect(k.done());
+    // Unlock(ao)
+    k = try c.bodyOf(3);
+    const end = try k.array(4);
+    try testing.expectEqualStrings("/c/9", try k.string());
+    try testing.expectEqual(end, k.at);
+    try testing.expect(k.done());
+    // AddMatch(s), then Prompt(s window-id)
+    k = try c.bodyOf(4);
+    try testing.expectEqualStrings("type='signal',sender='org.freedesktop.secrets',interface='org.freedesktop.Secret.Prompt',member='Completed'", try k.string());
+    try testing.expect(k.done());
+    k = try c.bodyOf(5);
+    try testing.expectEqualStrings("", try k.string());
+    try testing.expect(k.done());
+    // GetSecret(o session)
+    k = try c.bodyOf(6);
+    try testing.expectEqualStrings("/s/1", try k.string());
+    try testing.expect(k.done());
+}
+
+test "put: the body, for every length of the label" {
+    // the dict entries are 8-aligned wherever the label ends
+    const label = "abcdefghijklmnop";
+    for (0..label.len) |n| {
+        var p = try Peer.init();
+        defer p.deinit();
+        try p.session(2);
+        try p.reply(3, "aoo", &.{ .{ .paths = &.{} }, .{ .s = "/" } });
+        try p.reply(4, "oo", &.{ .{ .s = "/c/5" }, .{ .s = "/" } });
+        var c: Client = undefined;
+        try c.init(&p);
+        defer c.deinit();
+        try service.putInto(&c.bus, false, id, label[0..n], "s3cret");
+        try c.expectMembers(&.{ "Hello", "OpenSession", "Unlock", "CreateItem" });
+
+        // Unlock(ao): the default collection
+        var k = try c.bodyOf(2);
+        const unlock_end = try k.array(4);
+        try testing.expectEqualStrings("/org/freedesktop/secrets/aliases/default", try k.string());
+        try testing.expectEqual(unlock_end, k.at);
+        try testing.expect(k.done());
+
+        // CreateItem(a{sv} (oayays) b)
+        k = try c.bodyOf(3);
+        const props_end = try k.array(8);
+        try k.pad(8);
+        try testing.expectEqualStrings("org.freedesktop.Secret.Item.Label", try k.string());
+        try testing.expectEqualStrings("s", try k.signature());
+        try testing.expectEqualStrings(label[0..n], try k.string());
+        try k.pad(8);
+        try testing.expectEqualStrings("org.freedesktop.Secret.Item.Attributes", try k.string());
+        try testing.expectEqualStrings("a{ss}", try k.signature());
+        try expectAttributes(&k, "Billing", "novak@db");
+        try testing.expectEqual(props_end, k.at);
+        try k.pad(8);
+        try testing.expectEqualStrings("/s/1", try k.string());
+        try testing.expectEqualStrings("", try k.bytes());
+        try testing.expectEqualStrings("s3cret", try k.bytes());
+        try testing.expectEqualStrings("text/plain; charset=utf8", try k.string());
+        try testing.expect(try k.boolean());
+        try testing.expect(k.done());
+    }
+}
+
+test "put and delete: a prompt in the answer is shown, or the store is Locked" {
+    for ([_]enum { quiet, dismissed, done }{ .quiet, .dismissed, .done }) |how| {
+        {
+            var p = try Peer.init();
+            defer p.deinit();
+            try p.session(2);
+            try p.reply(3, "aoo", &.{ .{ .paths = &.{} }, .{ .s = "/" } });
+            try p.reply(4, "oo", &.{ .{ .s = "/c/5" }, .{ .s = "/p/1" } });
+            try p.reply(5, "", &.{}); // AddMatch
+            try p.completed("/p/1", how == .dismissed);
+            try p.reply(6, "", &.{}); // Prompt
+            var c: Client = undefined;
+            try c.init(&p);
+            defer c.deinit();
+            const got = service.putInto(&c.bus, how != .quiet, id, "l", "s3cret");
+            switch (how) {
+                .quiet => try testing.expectError(error.Locked, got),
+                .dismissed => try testing.expectError(error.Dismissed, got),
+                .done => try got,
+            }
+        }
+        {
+            var p = try Peer.init();
+            defer p.deinit();
+            try p.found(2, &.{"/c/1"}, &.{});
+            try p.reply(3, "o", &.{.{ .s = "/p/1" }}); // Delete
+            try p.reply(4, "", &.{}); // AddMatch
+            try p.completed("/p/1", how == .dismissed);
+            try p.reply(5, "", &.{}); // Prompt
+            var c: Client = undefined;
+            try c.init(&p);
+            defer c.deinit();
+            const got = service.deleteFrom(&c.bus, how != .quiet, id);
+            switch (how) {
+                .quiet => try testing.expectError(error.Locked, got),
+                .dismissed => try testing.expectError(error.Dismissed, got),
+                .done => try testing.expect(try got),
+            }
+        }
+    }
+}
+
+test "a call the service refuses: Refused, and why (as far as it fits)" {
+    {
+        const why = "org.freedesktop.DBus.Error.ServiceUnknown";
+        var p = try Peer.init();
+        defer p.deinit();
+        try p.refuse(2, why);
+        var c: Client = undefined;
+        try c.init(&p);
+        defer c.deinit();
+        try testing.expectError(error.Refused, service.getFrom(&c.bus, false, gpa, id));
+        try testing.expectEqualStrings(why, c.bus.refusal());
+    }
+    {
+        // a name longer than the 255 bytes the protocol allows is cut, not trusted
+        const long: [300]u8 = @splat('E');
+        var p = try Peer.init();
+        defer p.deinit();
+        try p.refuse(2, &long);
+        var c: Client = undefined;
+        try c.init(&p);
+        defer c.deinit();
+        try testing.expectError(error.Refused, service.getFrom(&c.bus, false, gpa, id));
+        try testing.expectEqualStrings(long[0..255], c.bus.refusal());
+    }
+}
+
+test "answers at the limit are read, one byte more is too large" {
+    // the header alone: the body or the fields are promised, and then the stream ends
+    const cases = [_]struct { u32, u32, anyerror }{
+        .{ dbus.max_message, 0, error.BusFailed },
+        .{ dbus.max_message + 1, 0, error.MessageTooLarge },
+        .{ 0, dbus.max_message, error.BusFailed },
+        .{ 0, dbus.max_message + 1, error.MessageTooLarge },
+    };
+    for (cases) |case| {
+        var p = try Peer.init();
+        defer p.deinit();
+        var head: [16]u8 = @splat(0);
+        head[0..4].* = .{ 'l', 2, 0, 1 };
+        std.mem.writeInt(u32, head[4..8], case[0], .little);
+        std.mem.writeInt(u32, head[8..12], 900, .little);
+        std.mem.writeInt(u32, head[12..16], case[1], .little);
+        try p.out.appendSlice(gpa, &head);
+        var c: Client = undefined;
+        try c.init(&p);
+        defer c.deinit();
+        try testing.expectError(case[2], c.bus.call(.{ .destination = "a.b", .path = "/a", .interface = "a.b", .member = "M" }));
+    }
+}
+
+test "an answer's header: the sender, the signature, what it answers" {
+    var p = try Peer.init();
+    defer p.deinit();
+    try p.message(2, 2, &.{.{ "\x07", ":1.42" }}, "s", &.{.{ .s = "x" }});
+    var c: Client = undefined;
+    try c.init(&p);
+    defer c.deinit();
+    var m = try c.bus.call(.{ .destination = "a.b", .path = "/a", .interface = "a.b", .member = "M" });
+    defer m.deinit(gpa);
+    try testing.expectEqualStrings(":1.42", m.sender);
+    try testing.expectEqualStrings("s", m.signature);
+    try testing.expectEqual(2, m.reply_serial);
+    try testing.expectEqualStrings("x", try m.body.string());
+}
+
+test "dbus: a boolean is 0 or 1 (D-Bus Specification, BOOLEAN)" {
+    for ([_]struct { u32, ?bool }{ .{ 0, false }, .{ 1, true }, .{ 2, null }, .{ 0x01000000, null }, .{ 0xffffffff, null } }) |case| {
+        var le: [4]u8 = undefined;
+        std.mem.writeInt(u32, &le, case[0], .little);
+        var k: dbus.Cursor = .{ .data = &le };
+        if (case[1]) |want| {
+            try testing.expectEqual(want, try k.boolean());
+        } else {
+            try testing.expectError(error.BadMessage, k.boolean());
+        }
+    }
+}
+
+test "dbus: only a Unix address is a socket" {
+    var buf: [108]u8 = undefined;
+    const path = dbus.socketPath;
+    try testing.expectEqual(null, path(&buf, "tcp:path=/x"));
+    try testing.expectEqual(null, path(&buf, "tcp:abstract=/x"));
+    try testing.expectEqualStrings("/b", path(&buf, "tcp:path=/x,host=a;unix:path=/b").?);
+    // a key that is not the first one of a non-Unix address names no socket either
+    try testing.expectEqual(null, path(&buf, "tcp:host=a,path=/x"));
+    try testing.expectEqual(null, path(&buf, "tcp:host=a,abstract=/x"));
+    try testing.expectEqualStrings("/b", path(&buf, "tcp:host=a,path=/x;unix:path=/b").?);
+}
+
+/// Reads what the client flushed, and only gives answers when it has flushed what they answer.
+const Wire = struct {
+    sunk: std.ArrayList(u8) = .empty,
+    writer: std.Io.Writer,
+    wbuf: [4096]u8 = undefined,
+    reader: std.Io.Reader,
+    rbuf: [4096]u8 = undefined,
+    chunks: [2][]const u8,
+    next: usize = 0,
+
+    fn start(w: *Wire, chunks: [2][]const u8) void {
+        w.* = .{
+            .writer = .{ .vtable = &.{ .drain = drain }, .buffer = &w.wbuf, .end = 0 },
+            .reader = .{ .vtable = &.{ .stream = stream }, .buffer = &w.rbuf, .seek = 0, .end = 0 },
+            .chunks = chunks,
+        };
+    }
+
+    fn drain(wr: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+        const w: *Wire = @alignCast(@fieldParentPtr("writer", wr));
+        w.sunk.appendSlice(gpa, wr.buffer[0..wr.end]) catch return error.WriteFailed;
+        wr.end = 0;
+        var n: usize = 0;
+        for (data[0 .. data.len - 1]) |d| {
+            w.sunk.appendSlice(gpa, d) catch return error.WriteFailed;
+            n += d.len;
+        }
+        const last = data[data.len - 1];
+        for (0..splat) |_| {
+            w.sunk.appendSlice(gpa, last) catch return error.WriteFailed;
+            n += last.len;
+        }
+        return n;
+    }
+
+    /// Chunk 0 answers the AUTH line, chunk 1 the Hello call.
+    fn ready(w: *const Wire, i: usize) bool {
+        const s = w.sunk.items;
+        if (i == 0) return std.mem.startsWith(u8, s, "\x00AUTH EXTERNAL ") and std.mem.endsWith(u8, s, "\r\n");
+        const at = (std.mem.find(u8, s, "BEGIN\r\n") orelse return false) + 7;
+        if (s.len < at + 16) return false;
+        const body_len = std.mem.readInt(u32, s[at + 4 ..][0..4], .little);
+        const fields_len = std.mem.readInt(u32, s[at + 12 ..][0..4], .little);
+        return s.len >= at + std.mem.alignForward(usize, 16 + fields_len, 8) + body_len;
+    }
+
+    fn stream(r: *std.Io.Reader, wr: *std.Io.Writer, limit: std.Io.Limit) std.Io.Reader.StreamError!usize {
+        const w: *Wire = @alignCast(@fieldParentPtr("reader", r));
+        if (w.next >= w.chunks.len) return error.EndOfStream;
+        if (!w.ready(w.next)) return error.ReadFailed;
+        const part = limit.sliceConst(w.chunks[w.next]);
+        w.next += 1;
+        try wr.writeAll(part);
+        return part.len;
+    }
+};
+
+test "dbus: what is asked is flushed before its answer is waited for" {
+    var p = try Peer.init();
+    defer p.deinit();
+    const ok = "OK 1234deadbeef\r\n";
+    try testing.expectEqualStrings(ok, p.out.items[0..ok.len]);
+    var w: Wire = undefined;
+    w.start(.{ p.out.items[0..ok.len], p.out.items[ok.len..] });
+    defer w.sunk.deinit(gpa);
+    const bus = try dbus.Bus.open(gpa, &w.reader, &w.writer, 1000);
+    _ = bus;
+    try testing.expectEqual(2, w.next);
+}
+
+fn doOp(s: secretstore.Store, op: usize) anyerror!void {
+    switch (op) {
+        0 => if (try s.get(gpa, id)) |got| secretstore.free(gpa, got),
+        1 => try s.put(id, "l", "secret"),
+        else => _ = try s.delete(id),
+    }
+}
+
+test "a bus that hangs up or answers badly: Unavailable or StoreFailed, and the link is closed" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const ts = @import("testsock.zig");
+    var p = try Peer.init();
+    defer p.deinit();
+    try p.out.appendSlice(gpa, "xxxxxxxxxxxxxxxx"); // not a D-Bus message
+    {
+        // the bus hangs up after the AUTH line
+        var nb: [96]u8 = undefined;
+        const name = try ts.uniqueName(&nb, "hangup");
+        var f: ts.Fake = undefined;
+        try f.start(name, "");
+        var ab: [128]u8 = undefined;
+        const address = try std.mem.print(&ab, "unix:abstract={s}", .{name[1..]});
+        const err = doOp(.{ .gpa = gpa, .io = testing.io, .bus = address, .prompt = false }, 0);
+        _ = f.finish();
+        try testing.expectError(error.Unavailable, err);
+    }
+    // get, put, delete: the answer to the first call is not D-Bus; the client must close its end
+    for (0..3) |op| {
+        var nb: [96]u8 = undefined;
+        var tb: [8]u8 = undefined;
+        const name = try ts.uniqueName(&nb, try std.mem.print(&tb, "op{d}", .{op}));
+        var f: ts.Fake = undefined;
+        try f.start(name, p.out.items);
+        var ab: [128]u8 = undefined;
+        const address = try std.mem.print(&ab, "unix:abstract={s}", .{name[1..]});
+        const err = doOp(.{ .gpa = gpa, .io = testing.io, .bus = address, .prompt = false }, op);
+        const hung_up = f.finish();
+        try testing.expectError(error.StoreFailed, err);
+        try testing.expect(hung_up);
+    }
+}
+
+test "the limits are inclusive: the longest secret and id go on to the store" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest; // (Windows has a store: not touched here)
+    const store: secretstore.Store = .{ .gpa = gpa, .io = testing.io, .bus = "unix:path=/nonexistent/bus" };
+    const secret: [secretstore.max_secret]u8 = @splat('x');
+    try testing.expectError(error.Unavailable, store.put(id, "l", &secret));
+    const longest: [secretstore.max_id]u8 = @splat('a');
+    for ([_]secretstore.Id{
+        .{ .service = &longest, .account = "a" },
+        .{ .service = "a", .account = &longest },
+    }) |long| {
+        try testing.expectError(error.Unavailable, store.get(gpa, long));
+        try testing.expectError(error.Unavailable, store.put(long, "l", "x"));
+        try testing.expectError(error.Unavailable, store.delete(long));
+    }
 }

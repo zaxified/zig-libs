@@ -233,6 +233,32 @@ test "calculate: depth and length" {
     try expect("100001", long[0..200_001], .{});
 }
 
+/// `lead`, `n` opening parentheses, `1`, `n` closing ones.
+fn nested(buf: []u8, lead: []const u8, n: usize) []const u8 {
+    @memcpy(buf[0..lead.len], lead);
+    @memset(buf[lead.len..][0..n], '(');
+    buf[lead.len + n] = '1';
+    @memset(buf[lead.len + n + 1 ..][0..n], ')');
+    return buf[0 .. lead.len + 2 * n + 1];
+}
+
+test "calculate: max_depth counts from the operand, whatever stands before it" {
+    var buf: [2 * max_depth + 8]u8 = undefined;
+    // parentheses in parentheses are counted, the length of the sum or product before them is not
+    for ([_][2][]const u8{ .{ "1+", "2" }, .{ "1-", "0" }, .{ "2*", "2" }, .{ "2/", "2" }, .{ "1+1+", "3" }, .{ "2*1*", "2" }, .{ "1+2*", "3" } }) |c| {
+        try expect(c[1], nested(&buf, c[0], max_depth), .{});
+        try testing.expectError(error.InvalidSyntax, calculate(nested(&buf, c[0], max_depth + 1), .{}));
+    }
+}
+
+test "calculate: an operator or a parenthesis ends a number, also where the locale's separator is one" {
+    // `parsePrefix` alone would read `3·5` as 3.5 here; the operator comes first (the code's own rule)
+    try expect("15", "3\u{B7}5", .{ .decimal_sep = "\u{B7}" });
+    try expect("12", "3/1,5*6", .{ .decimal_sep = ",", .group_sep = "." });
+    try testing.expectError(error.InvalidSyntax, calculate("3(5", .{ .decimal_sep = "(" }));
+    try testing.expectError(error.InvalidSyntax, calculate("3)5", .{ .decimal_sep = ")" }));
+}
+
 /// An expression drawn at random, written as text and worked out beside it
 /// by plain recursion over the tree: parentheses only where the tree needs
 /// them, or at random.

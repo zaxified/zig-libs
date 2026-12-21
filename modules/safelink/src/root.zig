@@ -469,6 +469,117 @@ test "review 2026-12-21: no quote of either kind, a number's digits, both sides 
     try testing.expectEqualStrings("mailto:%C4%8D@x.cz", ok);
 }
 
+/// `name` of the labels of the given lengths ('a' for the first, 'b' for the next ...), joined with dots.
+fn labelsOf(buf: []u8, lens: []const usize) []u8 {
+    var n: usize = 0;
+    for (lens, 0..) |l, k| {
+        if (k > 0) {
+            buf[n] = '.';
+            n += 1;
+        }
+        @memset(buf[n..][0..l], @as(u8, 'a') + @as(u8, @intCast(k)));
+        n += l;
+    }
+    return buf[0..n];
+}
+
+test "limits: text length of isTarget, ports, names, labels (SPEC: limits and refusals)" {
+    const gpa = testing.allocator;
+    // isTarget: 8 * max_text bytes of form pass, one more does not
+    const long = try gpa.alloc(u8, 8 * max_text + 1);
+    defer gpa.free(long);
+    @memset(long, 'a');
+    @memcpy(long[0.."https://x.cz/".len], "https://x.cz/");
+    try testing.expectEqual(Kind.web, isTarget(long[0 .. 8 * max_text]).?);
+    try testing.expect(isTarget(long) == null);
+
+    // a port: 1..65535, at most five digits (leading zeros included), digits only
+    try expectTarget(.web, "https://x.cz:65535/", "https://x.cz:65535/");
+    try expectTarget(.web, "https://x.cz:1", "https://x.cz:1");
+    for ([_][]const u8{ "https://x.cz:000080/", "https://x.cz:+80/", "https://x.cz:8_0/" }) |t| try expectTarget(.web, null, t);
+
+    // a bracketed IPv6 address: with and without a port, mapped IPv4 tail, only a real address
+    try expectTarget(.web, "https://[::1]", "https://[::1]");
+    try expectTarget(.web, "https://[::ffff:1.2.3.4]/", "https://[::ffff:1.2.3.4]/");
+    for ([_][]const u8{ "https://[::1]x80/", "https://[1:2]/", "https://[:]/", "https://[ab]/", "https://[1::2::3]/" }) |t|
+        try expectTarget(.web, null, t);
+
+    // percent escapes: only a `%` with two hex digits behind it is kept
+    try expectTarget(.web, "https://x.cz/%5Eab", "https://x.cz/^ab");
+    try expectTarget(.web, "https://x.cz/%7Bab", "https://x.cz/{ab");
+    try expectTarget(.web, "https://x.cz/a%254", "https://x.cz/a%4");
+    try expectTarget(.web, "https://x.cz/%25z4", "https://x.cz/%z4");
+    try expectTarget(.web, "https://x.cz/%254z", "https://x.cz/%4z");
+
+    // a host that is a number in another spelling: the last label starts with 0x
+    for ([_][]const u8{ "https://127.0x1/", "https://0x7f/" }) |t| try expectTarget(.web, null, t);
+
+    // names of 253 bytes, labels of 63
+    var nbuf: [400]u8 = undefined;
+    var ubuf: [420]u8 = undefined;
+    const ok253 = labelsOf(&nbuf, &.{ 63, 63, 63, 61 });
+    try testing.expectEqual(@as(usize, 253), ok253.len);
+    try expectTarget(.web, try std.mem.print(&ubuf, "https://{s}", .{ok253}), try std.mem.print(&ubuf, "https://{s}", .{ok253}));
+    const bad254 = labelsOf(&nbuf, &.{ 63, 63, 63, 62 });
+    try expectTarget(.web, null, try std.mem.print(&ubuf, "https://{s}", .{bad254}));
+    const bad64 = labelsOf(&nbuf, &.{ 64, 2 });
+    try expectTarget(.web, null, try std.mem.print(&ubuf, "https://{s}", .{bad64}));
+
+    // the limit of 1024 bytes before the mapping: U+00AD maps to nothing, so a short name can be long as typed
+    var sbuf: [1300]u8 = undefined;
+    var wbuf: [1400]u8 = undefined;
+    for ([_]struct { usize, ?[]const u8 }{ .{ 510, "https://a.cz" }, .{ 511, null } }) |c| {
+        var n: usize = 0;
+        sbuf[n] = 'a';
+        n += 1;
+        for (0..c[0]) |_| {
+            @memcpy(sbuf[n..][0..2], "\u{AD}");
+            n += 2;
+        }
+        @memcpy(sbuf[n..][0..3], ".cz");
+        n += 3;
+        try testing.expectEqual(1 + 2 * c[0] + 3, n);
+        try expectTarget(.web, c[1], try std.mem.print(&wbuf, "https://{s}", .{sbuf[0..n]}));
+    }
+}
+
+test "e-mail: characters that show nothing, both edges of every range (Default_Ignorable_Code_Point, spaces, controls)" {
+    const gpa = testing.allocator;
+    // refused: every code point of the ranges and the single ones, and the first and the last of each range
+    const hidden = [_]u21{
+        0x80,   0x9F,   0xA0,   0xAD,   0x034F, 0x061C, 0x115F,  0x1160,  0x1680,  0x180E,
+        0x2000, 0x200B, 0x200F, 0x2028, 0x202E, 0x2060, 0x206F,  0x3000,  0x3164,  0xFE00,
+        0xFE0F, 0xFEFF, 0xFFA0, 0xFFF9, 0xFFFB, 0xFFFC, 0xE0000, 0xE0041, 0xE0FFF,
+    };
+    // let in: the code point just outside each edge, as letters of any language are
+    const shown = [_]u21{
+        0xA1,   0xAE,    0x034E,  0x0350, 0x061B, 0x061D, 0x115E, 0x1161, 0x167F, 0x1681, 0x180D, 0x180F,
+        0x1FFF, 0x2070,  0x3001,  0x3163, 0x3165, 0xFDFF, 0xFE10, 0xFEFE, 0xFF00, 0xFF9F, 0xFFA1, 0xFFF8,
+        0xFFFD, 0xDFFFF, 0xE1000,
+    };
+    for (hidden) |cp| {
+        var enc: [4]u8 = undefined;
+        const l = try std.unicode.utf8Encode(cp, &enc);
+        const text = try std.mem.concat(gpa, u8, &.{ "a", enc[0..l], "b@x.cz" });
+        defer gpa.free(text);
+        errdefer std.debug.print("U+{X} must be refused\n", .{cp});
+        try expectTarget(.email, null, text);
+    }
+    for (shown) |cp| {
+        var enc: [4]u8 = undefined;
+        const l = try std.unicode.utf8Encode(cp, &enc);
+        const text = try std.mem.concat(gpa, u8, &.{ "a", enc[0..l], "b@x.cz" });
+        defer gpa.free(text);
+        var want: std.ArrayList(u8) = .empty;
+        defer want.deinit(gpa);
+        try want.appendSlice(gpa, "mailto:a");
+        for (enc[0..l]) |byte| try want.print(gpa, "%{X:0>2}", .{byte});
+        try want.appendSlice(gpa, "b@x.cz");
+        errdefer std.debug.print("U+{X} must be let in\n", .{cp});
+        try expectTarget(.email, want.items, text);
+    }
+}
+
 test "target: memory running out leaks nothing" {
     const S = struct {
         fn run(gpa: Allocator) !void {

@@ -390,6 +390,36 @@ test "closed rows hide theirs" {
     try testing.expectEqualSlices(u32, f.order, f.shown(&buf, open));
 }
 
+test "shown asks isOpen only about rows with children" {
+    // the doc comment of `shown`: "asked only about shown rows with children"
+    var f = try make(&.{ -1, 0, -1, 1, 0, 2 });
+    defer f.deinit(testing.allocator);
+    const Ask = struct {
+        leaf_asked: *bool,
+        pub fn isOpen(a: @This(), row: u32) bool {
+            // rows 3, 4 and 5 have no children
+            if (row >= 3) a.leaf_asked.* = true;
+            return true;
+        }
+    };
+    var leaf_asked = false;
+    var buf: [6]u32 = undefined;
+    try testing.expectEqualSlices(u32, f.order, f.shown(&buf, Ask{ .leaf_asked = &leaf_asked }));
+    try testing.expect(!leaf_asked);
+}
+
+test "link: exactly max_rows rows are not too many" {
+    // the limit is "more than max_rows" (Error.TooManyRows); the lengths are checked before
+    // any key is read, so a slice that is never dereferenced stands for max_rows rows, and the
+    // allocation that follows the checks is the first thing to fail
+    const keys = @as([*]const []const u8, @ptrFromInt(0x1000))[0..max_rows];
+    const parents = @as([*]const ?[]const u8, @ptrFromInt(0x1000))[0..max_rows];
+    try testing.expectError(error.OutOfMemory, link(testing.failing_allocator, keys, parents));
+    const more_keys = @as([*]const []const u8, @ptrFromInt(0x1000))[0 .. max_rows + 1];
+    const more_parents = @as([*]const ?[]const u8, @ptrFromInt(0x1000))[0 .. max_rows + 1];
+    try testing.expectError(error.TooManyRows, link(testing.failing_allocator, more_keys, more_parents));
+}
+
 test "chosen rows without those under another chosen one" {
     var f = try make(&.{ -1, 0, -1, 1, 0 });
     defer f.deinit(testing.allocator);
