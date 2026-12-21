@@ -217,6 +217,10 @@ test "attachments are sorted in the names, listed in AF in the same order, defla
         _ = it.next();
     }
     try testing.expectEqual(@as(usize, 3), n);
+    // and the names tree is one list of key and reference pairs, a space between
+    const tree = try testing.allocator.print("/Names [(B.xml) {d} 0 R (a.xml) {d} 0 R (b.xml) {d} 0 R] >> >>", .{ specs[0], specs[1], specs[2] });
+    defer testing.allocator.free(tree);
+    try testing.expect(std.mem.find(u8, cat, tree) != null);
     try testing.expect(std.mem.startsWith(u8, f.object(specs[0]), "<< /Type /Filespec /F (B.xml)"));
     try testing.expect(std.mem.startsWith(u8, f.object(specs[1]), "<< /Type /Filespec /F (a.xml)"));
     try testing.expect(std.mem.startsWith(u8, f.object(specs[2]), "<< /Type /Filespec /F (b.xml)"));
