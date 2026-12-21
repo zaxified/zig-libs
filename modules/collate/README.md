@@ -5,7 +5,7 @@ root collation, with the CLDR tailorings ICU applies — Czech (`ch` after `h`, 
 Slovak, Polish, Hungarian (`cs`, `dzs` …), Spanish (`ñ`), Swedish, Norwegian, Icelandic,
 Lithuanian, Latvian, Romanian, Turkish, Vietnamese; Russian, Ukrainian, Serbian, Greek, Hebrew,
 Persian, Hindi, Tamil, Georgian, Armenian … with their own script before Latin; Danish and
-Maltese uppercase first; French-Canadian accents from the end; 89 locales in all. `compare`, sort
+Maltese uppercase first; French-Canadian accents from the end; 94 locales in all. `compare`, sort
 keys, the five strengths (base letters only … code points), punctuation-blind comparison
 (`alternate = shifted`), numbers by value (`numeric`), case first and backwards accents for any
 locale (`case_first`, `backwards`). The order PostgreSQL gives with `COLLATE "cs-CZ-x-icu"`, computed in the client.

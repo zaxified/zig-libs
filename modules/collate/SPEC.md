@@ -6,7 +6,7 @@
 
 **Scope:** core — ICU 76 (the collations of the pinned PostgreSQL image), compared with ICU4X `icu_collator`, Rust `feruca`, Go `golang.org/x/text/collate` and Zig `later` (surveyed 2026-12-21 from their documentation and READMEs; ICU's answers through PostgreSQL). Everything ICU 76 does for 94 CLDR locales and root, with every option a sorted list or a lookup needs; what is missing (CJK, Arabic, Burmese, Thai, collation variants, `kr`/`kc`/`kv`) is under Backlog.
 
-**Audit:** review 2026-12-17 · mutation 2026-12-21 (364/410, 46 eq) · src 36d9558fee3c02a3
+**Audit:** review 2026-12-17 · mutation 2026-12-21 (413/463, 50 eq) · src 0b4203cb6812ab57
 
 **Hardening:** fuzz 2026-12-18 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
@@ -126,7 +126,7 @@ them); 2 109 835 pairs, no difference (2026-12-21; 594 646 pairs over 44 locales
 also checks that ICU really tailors every locale the module tailors (with pairs that show a setting
 below the primary level: côte/coté, A/a, йа/иб). Its first run on 2026-12-21 found the identical
 level's U+FFFE (fixed: ICU's `compareNFDIter` puts it before every code point). The 2026-12-21 unit
-test `src/settings_test.zig` holds 137 pairs whose order was asked of the same ICU (the recipe:
+test `src/settings_test.zig` holds 149 pairs whose order was asked of the same ICU (the recipe:
 `tools/cldr_gen/settings_cases.py`). A hand mutant (discontiguous
 contractions off) was caught by both the unit tests and the oracle.
 
@@ -147,7 +147,7 @@ under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４
 
 - `scripts/modtest collate` — Czech order, locale names, strengths, shifted, implicit weights,
   ill-formed input, long mark runs, sort keys = compare over 5 locales × 5 strengths × 2
-  alternates, the CLDR conformance samples; `src/settings_test.zig` (generated, 137 pairs with ICU's
+  alternates, the CLDR conformance samples; `src/settings_test.zig` (generated, 149 pairs with ICU's
   order: `[reorder]` in 45 locales incl. the special groups, Han, Tangut, unassigned and a
   `[before 1]` that stays in its group, `[suppressContractions]`, case first upper/lower/off with
   mixed case and tertiary elements, backwards accents with U+FFFE segments and a segment longer than
@@ -178,6 +178,19 @@ under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４
 - **Delta mutation 2026-12-21 (the duplicates removed: `resolve` on `localeid.Fallback`, `decode` on `unitext.utf8Step`):**
   6 mutants in one ReleaseSafe schemata build, 6 killed, 0 open: no parent list, `-` read as `_`, the tailoring match and
   the unsupported check skipped, a step of one byte, U+FFFD for every scalar. No new test was needed.
+- **Delta mutation 2026-12-21 (the CLDR settings: the backwards paths of `compare` and `sortKey`, `Backwards`,
+  `nextSecondary`, `reordered`, `cased`, `ceCase`, `widenS`, `fromRoot`, `suppressed` and its two callers,
+  `identicalWeight`, the `kf`/`kb` arms of `applyKeyword`, `weight`'s case and reorder steps):** 53 mutants in one
+  ReleaseSafe schemata build, 49 killed (2 of them loops that cannot end), 4 equivalent, 0 open. A first run left 12
+  alive; each became an ICU-answered case in `settings_test.zig` (the last Coptic primary, which moves with its range
+  in ru; a variable-weight pair in shifted ru; numbers in ru-kn, whose digits are not reordered; Tongan's acute/grave;
+  a tailored Gurmukhi secondary against the next root one; Danish `TH`/`Th`/`th` against `Þ`; under upper-first a
+  completely ignorable control, a Khmer sign reset to `[last tertiary ignorable]` and an Urdu tertiary-only sign; that
+  sign again under `kb`), which killed 8; the other 4 are equivalent: the suppressed check of
+  `lookup` for keys longer than one (no tailoring has a longer key starting with a suppressed code point; generated
+  data) and of `longestKeyFrom` (cost only: `lookup` refuses the same contraction), and the common secondary of the
+  first element of an implicit weight and of a number (their primaries belong to them alone, so the secondary meets
+  only its twin or a mark's, which is above both values).
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 - `python3 -I tools/cldr_gen/settings_cases.py --psql '…'` — regenerates `src/settings_test.zig`

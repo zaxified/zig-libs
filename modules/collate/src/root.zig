@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! collate — language-sensitive string order: the Unicode Collation Algorithm (UTS #10) over
-//! the CLDR root collation, with the CLDR tailorings ICU 76 applies, for 89 locales (Czech "ch" after "h",
+//! the CLDR root collation, with the CLDR tailorings ICU 76 applies, for 94 locales (Czech "ch" after "h",
 //! "č" after "c"; Slovak, Polish, Hungarian, Spanish "ñ", the Nordic and Baltic orders; Russian,
 //! Greek, Hebrew, Hindi … with their own script first; Danish uppercase first; French Canadian accents …).
 //!
@@ -62,7 +62,7 @@ const tl = @import("tailorings.zig");
 pub const not_in_icu = tl.not_in_icu;
 
 pub const meta = .{
-    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 89 locales (cs, sk, pl, ru, el, he, hi, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted, numbers by value, script reordering, case first, backwards accents; CLDR 46 = ICU 76",
+    .doc = "Language-sensitive string order: the Unicode Collation Algorithm over the CLDR root collation with the CLDR tailorings ICU 76 applies, for 94 locales (cs, sk, pl, ru, el, he, hi, da, fr-CA …); compare, sort keys, strength primary…identical, alternate shifted, numbers by value, script reordering, case first, backwards accents; CLDR 46 = ICU 76",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
