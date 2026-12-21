@@ -6,7 +6,7 @@
 
 **Scope:** core — jackc/pgerrcode, rust-postgres `SqlState`, Npgsql `PostgresErrorCodes` (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-17 · mutation 2026-12-17 (43/49, 6 eq) · src c81aee180c8dd59e
+**Audit:** review 2026-12-17 · mutation 2026-12-21 (71/78, 7 eq) · src b92c258956029408
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGERRCODE_FUZZ `pgerrcode-lookup`: the lookups against a scan of the table and the class rule) · ct n/a — SQLSTATE codes are not secret
 
@@ -39,8 +39,7 @@ opened): **only its published documentation** was used, no source. Zig alternati
 and a pinned sha256, aliases marked (six codes under two macros), the five ambiguous condition
 names handled; **`kindOf` and `classOf` also sort a code the table lacks** (an extension's), where
 Go returns "" and Rust keeps `Other`; every condition name checked against a live server
-(`RAISE <name>`), not only generated. · **Where we are behind:** no "is this error worth a
-retry" predicate (Npgsql), no condition-name → code lookup (psycopg) (→ Backlog items).
+(`RAISE <name>`), not only generated. · **Where we are behind:** nothing adopted is open (the retry predicate and the name lookup were added 2026-12-21).
 
 ## What this module is, and what it is not
 
@@ -96,6 +95,8 @@ and warning classes are not PL/pgSQL conditions; their rows rest on the generate
 
 **Delta mutation 2026-12-17 (0 mutants).** The only source change since the whole-module run is `meta.targets` (linux32, windows, wasm32 added after `portable-pgerrcode-*` compiled): no condition or operator to mutate; the card's counts stay those of 2026-12-16.
 
+**Delta mutation 2026-12-21 (`byName`, `isTransient`; 29 mutants, 28 killed, 1 equivalent, 0 open).** Case-insensitive compare turned case-sensitive and negated, the not-found result, the length guard, both returns, an extra code added to the set (08P01), and each of the 22 codes dropped from the set. Equivalent: the length guard of `isTransient` (`std.mem.eql` compares lengths first). Expected values: Npgsql's list (source read 2026-12-21) written out again in the test and in the fuzz oracle; names from the table. Verdicts: the campaign's `survey-gaps-mut/pgerrcode-delta.tsv`.
+
 **Mutation 2026-12-16 (whole module, 43/49, 6 equivalent).** One mutant per condition and operator class over `lookup`, `name`, `classOf`, `kindOf` and `inClass`; `codes.zig` is generated and not mutated. Expected values come from errcodes.txt and the SQL standard's class rule (00 success, 01 and 02 warning). The 6 equivalents: the length guard of `lookup` (`std.mem.eql` compares lengths first; three mutants), the alias fallback (no code of the table has only alias rows; two mutants) and the table shortcut in `kindOf` (every table code has the kind of its class).
 
 
@@ -125,15 +126,11 @@ and warning classes are not PL/pgSQL conditions; their rows rest on the generate
     a search of the server source finds them (design decision above).
   - **Deliberately not: a perfect-hash lookup** (rust-postgres `phf`): the lookup runs on an
     error path over 269 entries (card: Performance n/a); revisit only with a measured consumer.
-- **`isTransient(sqlstate)`** (Npgsql `PostgresException.IsTransient`, a list of ~20
-  conditions; `pg.ServerError.isRetryable` knows only 40001 and 40P01): a documented, tested
-  set of codes where retrying the operation (not necessarily the same transaction) can succeed,
-  with the reason per code in the table's doc comment. The set is a judgement, so the decision
-  record names each code's source (PostgreSQL docs "Appendix A", the retry notes in the
-  transaction-isolation chapter). Effort S. Decide first whether `pg` keeps its two-code
-  `isRetryable` (it has no table, by design) and the module owns the wider one.
-- **Lookup by condition name** (psycopg `lookup("UNDEFINED_TABLE")`): `byName(name) ?*const Code`,
-  ASCII case-insensitive, for configuration ("ignore these errors") and for readers of logs;
-  the five names that belong to two codes return the first row and the other is reachable
-  through `all`. Effort S; extend the fuzz harness's oracle (a scan of the table).
+- ~~**`isTransient(sqlstate)`**~~ — done 2026-12-21: Npgsql's 22 codes, each with its source in the
+  doc comment (Appendix A classes 08/40/53/55/57/58 and the transaction-isolation chapter). Decision:
+  `pg.ServerError.isRetryable` stays as is (40001 and 40P01, retry the same transaction); this
+  function is the wider "retry the operation, perhaps on a new connection" set.
+- ~~**Lookup by condition name**~~ — done 2026-12-21: `byName(name) ?*const Code`, ASCII
+  case-insensitive; the five two-code names return the first row, the other is in `all`. The fuzz
+  oracle scans the table.
 - **New release:** rerun `tools/gen-codes.py` when `pg` moves to PostgreSQL 20.

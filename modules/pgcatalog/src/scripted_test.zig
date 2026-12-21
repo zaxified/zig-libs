@@ -491,6 +491,109 @@ test "enumLabels: in the order the server gave; none for a name that is no enum"
     try testing.expectEqual(@as(usize, 0), none.len);
 }
 
+fn scripted(comptime script: []const u8, comptime body: fn (*pg.conn.Conn, *Pipe, std.mem.Allocator) anyerror!void) !void {
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try body(c, &p, arena.allocator());
+}
+
+test "listEnums: rows grouped by type in the order given; a type without labels stays; the schema is a parameter" {
+    const script = comptime trust_ok ++ result(3, &.{
+        &.{ "Odd Schema", "Odd Kind", "a" },
+        &.{ "Odd Schema", "Odd Kind", "b" },
+        &.{ "public", "hollow", null },
+        &.{ "public", "mood", "sad" },
+        &.{ "public", "mood", "ok" },
+        &.{ "sales", "mood", "x" },
+    }) ++ result(3, &.{});
+    try scripted(script, struct {
+        fn run(c: *pg.conn.Conn, p: *Pipe, a: std.mem.Allocator) anyerror!void {
+            const es = try root.listEnums(c, a, "zzschema");
+            try testing.expectEqual(@as(usize, 1), p.count("zzschema"));
+            try testing.expectEqual(@as(usize, 4), es.len);
+            try testing.expectEqualStrings("Odd Schema", es[0].schema);
+            try testing.expectEqualStrings("Odd Kind", es[0].name);
+            try testing.expectEqual(@as(usize, 2), es[0].labels.len);
+            try testing.expectEqualStrings("b", es[0].labels[1]);
+            try testing.expectEqualStrings("hollow", es[1].name);
+            try testing.expectEqual(@as(usize, 0), es[1].labels.len);
+            try testing.expectEqual(@as(usize, 2), es[2].labels.len);
+            try testing.expectEqualStrings("sad", es[2].labels[0]);
+            // the same type name in another schema is another type
+            try testing.expectEqualStrings("sales", es[3].schema);
+            try testing.expectEqual(@as(usize, 1), es[3].labels.len);
+            try testing.expectEqual(@as(usize, 0), (try root.listEnums(c, a, null)).len);
+        }
+    }.run);
+}
+
+test "viewDefinition: the first row; no row, an empty part: NoSuchTable" {
+    const script = comptime trust_ok ++ result(1, &.{
+        &.{" SELECT 1;"},
+        &.{" SELECT 2;"},
+    }) ++ result(1, &.{});
+    try scripted(script, struct {
+        fn run(c: *pg.conn.Conn, p: *Pipe, a: std.mem.Allocator) anyerror!void {
+            try testing.expectEqualStrings(" SELECT 1;", try root.viewDefinition(c, a, .{ .schema = "sales", .name = "v" }));
+            try testing.expectEqual(@as(usize, 1), p.count("sales"));
+            try testing.expectError(error.NoSuchTable, root.viewDefinition(c, a, .parse("ghost")));
+            try testing.expectError(error.NoSuchTable, root.viewDefinition(c, a, .{ .name = "" }));
+            try testing.expectError(error.NoSuchTable, root.viewDefinition(c, a, .parse(".v")));
+        }
+    }.run);
+}
+
+test "indexes: rows grouped by index oid; keys, expressions, INCLUDE columns, flags, predicate" {
+    // columns: oid, name, method, unique, primary, constraint, valid, predicate, ord, include,
+    // attname, part text, desc, nulls first, definition
+    const script = comptime trust_ok ++
+        result(10, &.{&.{ "16385", "sales", "t", "r", null, "t", "t", "t", "t", "t" }}) ++
+        result(15, &.{
+            &.{ "50", "t_lower", "btree", "f", "f", "f", "t", null, "0", "f", null, "lower(a)", "f", "f", "CREATE INDEX t_lower ON sales.t USING btree (lower(a), b DESC)" },
+            &.{ "50", "t_lower", "btree", "f", "f", "f", "t", null, "1", "f", "b", "b", "t", "t", "CREATE INDEX t_lower ON sales.t USING btree (lower(a), b DESC)" },
+            &.{ "40", "t_pkey", "btree", "t", "t", "t", "t", null, "0", "f", "id", "id", "f", "f", "CREATE UNIQUE INDEX t_pkey ON sales.t USING btree (id)" },
+            &.{ "60", "t_part", "hash", "t", "f", "f", "f", "(c > 0)", "0", "f", "c", "c", "f", "f", "CREATE UNIQUE INDEX t_part ON sales.t USING hash (c) INCLUDE (d) WHERE (c > 0)" },
+            &.{ "60", "t_part", "hash", "t", "f", "f", "f", "(c > 0)", "1", "t", "d", "d", "f", "f", "CREATE UNIQUE INDEX t_part ON sales.t USING hash (c) INCLUDE (d) WHERE (c > 0)" },
+        }) ++ result(10, &.{}) ++ result(10, &.{&.{ "7", "public", "v", "v", null, "t", "f", "f", "f", null }}) ++ result(15, &.{});
+    try scripted(script, struct {
+        fn run(c: *pg.conn.Conn, p: *Pipe, a: std.mem.Allocator) anyerror!void {
+            const ix = try root.indexes(c, a, .{ .schema = "sales", .name = "t" });
+            // the oid went to the second query as a parameter
+            try testing.expectEqual(@as(usize, 1), p.count("16385"));
+            try testing.expectEqual(@as(usize, 3), ix.len);
+            try testing.expectEqualStrings("t_lower", ix[0].name);
+            try testing.expectEqual(@as(usize, 2), ix[0].keys.len);
+            try testing.expect(ix[0].keys[0].column == null);
+            try testing.expectEqualStrings("lower(a)", ix[0].keys[0].text);
+            try testing.expectEqualStrings("b", ix[0].keys[1].column.?);
+            try testing.expect(ix[0].keys[1].descending and ix[0].keys[1].nulls_first and !ix[0].keys[0].descending);
+            try testing.expect(!ix[0].unique and !ix[0].primary and !ix[0].constraint_backed and ix[0].valid);
+            try testing.expect(ix[0].predicate == null and ix[0].include.len == 0);
+            try testing.expectEqualStrings("btree", ix[0].method);
+            try testing.expect(ix[1].unique and ix[1].primary and ix[1].constraint_backed);
+            try testing.expectEqualStrings("t_part", ix[2].name);
+            try testing.expectEqualStrings("hash", ix[2].method);
+            try testing.expect(ix[2].unique and !ix[2].primary and !ix[2].valid);
+            try testing.expectEqual(@as(usize, 1), ix[2].keys.len);
+            try testing.expectEqual(@as(usize, 1), ix[2].include.len);
+            try testing.expectEqualStrings("d", ix[2].include[0]);
+            try testing.expectEqualStrings("(c > 0)", ix[2].predicate.?);
+            try testing.expect(std.mem.endsWith(u8, ix[2].definition, "WHERE (c > 0)"));
+            // not found / empty part
+            try testing.expectError(error.NoSuchTable, root.indexes(c, a, .parse("ghost")));
+            try testing.expectError(error.NoSuchTable, root.indexes(c, a, .{ .name = "" }));
+            try testing.expectError(error.NoSuchTable, root.indexes(c, a, .parse("t.")));
+            // a view: no index rows
+            try testing.expectEqual(@as(usize, 0), (try root.indexes(c, a, .parse("v"))).len);
+        }
+    }.run);
+}
+
 test "textRules: the provider letter (c libc, i icu, b builtin), the locale only for a provider that has one" {
     const script = comptime trust_ok ++
         result(5, &.{

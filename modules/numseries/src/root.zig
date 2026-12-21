@@ -263,6 +263,87 @@ pub const Pattern = struct {
     }
 };
 
+/// What one byte of every number of a pattern can be. A range is cut to its
+/// leading digit (a month starts with 0 or 1, a day with 0 to 3): the rest of
+/// the range (a month of at most 12, a day of at most the month's length, a
+/// counter of at least 1) is left out, so the check below can say "may" but
+/// never misses a collision.
+const Cell = union(enum) {
+    lit: u8,
+    digit,
+    month_lead,
+    day_lead,
+
+    fn admits(c: Cell, b: u8) bool {
+        return switch (c) {
+            .lit => |l| l == b,
+            .digit => std.ascii.isDigit(b),
+            .month_lead => b == '0' or b == '1',
+            .day_lead => b >= '0' and b <= '3',
+        };
+    }
+};
+
+fn cellAt(p: *const Pattern, pos: usize) Cell {
+    var at: usize = 0;
+    for (p.tokens()) |t| {
+        const w: usize = switch (t) {
+            .literal => |s| s.len,
+            .year4 => 4,
+            .year2, .month, .day => 2,
+            .counter => |n| n,
+        };
+        if (pos < at + w) return switch (t) {
+            .literal => |s| .{ .lit = s[pos - at] },
+            .month => if (pos == at) .month_lead else .digit,
+            .day => if (pos == at) .day_lead else .digit,
+            else => .digit,
+        };
+        at += w;
+    }
+    unreachable; // `pos` is below `p.len`, which the tokens add up to
+}
+
+/// Whether two patterns may hand out the same number: every number of a
+/// pattern has `len` bytes, and the patterns may collide when each byte
+/// position admits a byte both allow (a literal against a literal or a
+/// digit, a month's or a day's leading digit, any other digit). "May": the
+/// ranges of a month (at most 12), a day (at most the month's length) and a
+/// counter (at least 1) are not followed beyond their leading digit, so a
+/// true answer can be one for numbers no date and counter produce, a false
+/// one is certain. The counters of two series are keyed by `(code, period)`;
+/// two codes with colliding patterns can hand out one number twice
+/// (POHODA warns about this).
+pub fn mayCollide(a: *const Pattern, b: *const Pattern) bool {
+    if (a.len != b.len) return false;
+    for (0..a.len) |pos| {
+        const ca = cellAt(a, pos);
+        const cb = cellAt(b, pos);
+        var common = false;
+        for (0..256) |byte| {
+            if (ca.admits(@intCast(byte)) and cb.admits(@intCast(byte))) {
+                common = true;
+                break;
+            }
+        }
+        if (!common) return false;
+    }
+    return true;
+}
+
+/// The first two series of the list, under different codes, whose patterns
+/// `mayCollide`, as their indexes; null when none do. Two series of one code
+/// share their counters, so they are not a pair.
+pub fn firstCollision(list: []const Series) ?[2]usize {
+    for (list, 0..) |x, i| {
+        for (list[i + 1 ..], i + 1..) |y, j| {
+            if (std.mem.eql(u8, x.code, y.code)) continue;
+            if (mayCollide(&x.pattern, &y.pattern)) return .{ i, j };
+        }
+    }
+    return null;
+}
+
 fn digits(comptime T: type, s: []const u8) ?T {
     for (s) |c| if (!std.ascii.isDigit(c)) return null;
     return std.fmt.parseInt(T, s, 10) catch null;
@@ -339,7 +420,19 @@ pub const Store = struct {
         /// is too long for the statement buffers.
         BadTableName,
         NoRow,
+        /// `adopt`: the number is not one of the series' pattern.
+        NotThisSeries,
+        /// `adopt`: the number shows other date parts than the date given.
+        WrongPeriod,
     };
+
+    fn requireState(c: *Conn, mode: Mode) Error!void {
+        if (c.transactionStatus() == .in_error) return error.TransactionFailed;
+        switch (mode) {
+            .gapless => if (c.transactionStatus() != .in_transaction) return error.NotInTransaction,
+            .sequence => if (c.transactionStatus() != .idle) return error.InTransaction,
+        }
+    }
 
     /// Creates the counter table if it is missing.
     pub fn ensure(s: Store, c: *Conn) Error!void {
@@ -370,11 +463,7 @@ pub const Store = struct {
         // Checked before the counter moves: a number taken and then not
         // written would be a gap (sequence) or a lost row lock (gapless).
         if (out.len < series.pattern.len) return error.NoSpaceLeft;
-        if (c.transactionStatus() == .in_error) return error.TransactionFailed;
-        switch (series.mode) {
-            .gapless => if (c.transactionStatus() != .in_transaction) return error.NotInTransaction,
-            .sequence => if (c.transactionStatus() != .idle) return error.InTransaction,
-        }
+        try requireState(c, series.mode);
         var sql_buf: [384]u8 = undefined;
         var w: std.Io.Writer = .fixed(&sql_buf);
         w.writeAll("INSERT INTO ") catch unreachable;
@@ -392,6 +481,51 @@ pub const Store = struct {
         }
         // no row: the conflict's WHERE refused, the counter is at its maximum
         return series.pattern.format(out, date, value orelse return error.CounterExhausted);
+    }
+
+    /// Moves the counter of `series` in `date`'s period forward to `value`,
+    /// for a start value (a series that begins at 1000) or numbers imported
+    /// from an old system: the next number is `value + 1`. Only forward:
+    /// returns true when the counter moved, false when it already was at
+    /// `value` or beyond (nothing changes), and for `value` 0 (a counter
+    /// below 1 does not exist). `CounterExhausted` when `value` is more than
+    /// the pattern's counter can show. Same transaction rules, errors and
+    /// locking as `next` (a gapless series inside the document's
+    /// transaction, a sequence outside any).
+    pub fn setCounter(s: Store, c: *Conn, series: Series, date: Date, value: u64) Error!bool {
+        if (!date.valid()) return error.InvalidDate;
+        if (value > series.pattern.maxCounter()) return error.CounterExhausted;
+        try requireState(c, series.mode);
+        if (value == 0) return false;
+        var sql_buf: [384]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&sql_buf);
+        w.writeAll("INSERT INTO ") catch unreachable;
+        c.escapeIdentifier(&w, s.table) catch return error.BadTableName;
+        w.writeAll(" AS c (series, period, last_value) VALUES ($1, $2, $3::bigint) ON CONFLICT (series, period) DO UPDATE SET last_value = EXCLUDED.last_value WHERE c.last_value < EXCLUDED.last_value RETURNING last_value") catch return error.BadTableName;
+        var key_buf: [10]u8 = undefined;
+        const period = try series.pattern.periodKey(date, &key_buf);
+        var val_buf: [24]u8 = undefined;
+        const text = std.mem.print(&val_buf, "{d}", .{value}) catch unreachable;
+        var rows = try c.query(w.buffered(), .{ .values = &.{ series.code, period, text } });
+        defer rows.deinit();
+        var moved = false;
+        while (try rows.next()) |_| moved = true;
+        return moved;
+    }
+
+    /// `setCounter` to the counter of a number the series already issued
+    /// elsewhere (an imported document): the number must be one this
+    /// pattern writes for `date` (`NotThisSeries` when it does not read
+    /// back, `WrongPeriod` when it reads back but shows another date's
+    /// digits, since it would raise another period's counter). Returns as
+    /// `setCounter` does.
+    pub fn adopt(s: Store, c: *Conn, series: Series, date: Date, number: []const u8) Error!bool {
+        if (!date.valid()) return error.InvalidDate;
+        const m = series.pattern.match(number) orelse return error.NotThisSeries;
+        var buf: [max_len]u8 = undefined;
+        const again = try series.pattern.format(&buf, date, m.counter);
+        if (!std.mem.eql(u8, again, number)) return error.WrongPeriod;
+        return s.setCounter(c, series, date, m.counter);
     }
 
     /// The last counter handed out in `date`'s period (0: none yet),
@@ -510,4 +644,84 @@ test "gaps in a series" {
     // past `last`: ignored; more gaps than room: the first ones
     try testing.expectEqualSlices(u64, &.{2}, gaps(&.{ 1, 3, 9 }, 3, &out));
     try testing.expectEqual(@as(usize, 2), gaps(&.{}, 100, out[0..2]).len);
+}
+
+fn collides(a: []const u8, b: []const u8) !bool {
+    const pa = try Pattern.parse(a);
+    const pb = try Pattern.parse(b);
+    const ab = mayCollide(&pa, &pb);
+    // symmetric
+    try testing.expectEqual(ab, mayCollide(&pb, &pa));
+    return ab;
+}
+
+test "mayCollide: same shape, a literal that differs, a different length" {
+    try testing.expect(try collides("{YY}{MM}{DD}{####}", "{YY}{MM}{DD}{####}"));
+    // an equal-length shape of other tokens: 8 digit-ish bytes against 8
+    try testing.expect(try collides("{YY}{MM}{####}", "{YYYY}{####}"));
+    try testing.expect(try collides("FV{####}", "FV{####}"));
+    // the prefix decides: 'V' against 'A'
+    try testing.expect(!try collides("FV{####}", "FA{####}"));
+    // a different length: a number of one cannot be one of the other
+    try testing.expect(!try collides("FV{####}", "FV{#####}"));
+    try testing.expect(!try collides("FV{####}", "{####}"));
+    // a literal digit against a digit field; a letter against it
+    try testing.expect(try collides("2026{####}", "{YYYY}{####}"));
+    try testing.expect(!try collides("A026{####}", "{YYYY}{####}"));
+    // a letter against a digit field, in the first place and in the last
+    try testing.expect(!try collides("x{###}", "{YY}{##}"));
+    try testing.expect(!try collides("FV{####}", "FV{###}x"));
+    // a literal byte of any value, the highest too
+    try testing.expect(try collides("\xff{#}", "\xff{#}"));
+    try testing.expect(!try collides("\xff{#}", "\xfe{#}"));
+}
+
+test "mayCollide: the leading digit of a month and of a day" {
+    // a month starts with 0 or 1, a day with 0 to 3 (the rest of the range is not followed)
+    try testing.expect(!try collides("{YYYY}5{##}", "{YYYY}{MM}{#}"));
+    try testing.expect(try collides("{YYYY}1{##}", "{YYYY}{MM}{#}"));
+    try testing.expect(try collides("{YYYY}0{##}", "{YYYY}{MM}{#}"));
+    try testing.expect(!try collides("{YYYY}2{##}", "{YYYY}{MM}{#}"));
+    try testing.expect(!try collides("{YYYY}{MM}4{##}", "{YYYY}{MM}{DD}{#}"));
+    try testing.expect(try collides("{YYYY}{MM}3{##}", "{YYYY}{MM}{DD}{#}"));
+    try testing.expect(try collides("{YYYY}{MM}0{##}", "{YYYY}{MM}{DD}{#}"));
+    // the second digit of a month or a day is any digit
+    try testing.expect(try collides("{YYYY}{MM}{DD}{#}", "{YYYY}{#####}"));
+    // ... and a literal there is checked too
+    try testing.expect(!try collides("{YYYY}{MM}{DD}{#}", "{YYYY}{MM}x9{#}"));
+}
+
+test "firstCollision: the first pair of different codes; one code is one counter" {
+    const fv: Series = .{ .code = "FV", .pattern = try .parse("{YY}{MM}{####}") };
+    const fa: Series = .{ .code = "FA", .pattern = try .parse("{YY}{MM}{####}") };
+    const ob: Series = .{ .code = "OB", .pattern = try .parse("OB{YYYY}{####}") };
+    const fv2: Series = .{ .code = "FV", .pattern = try .parse("{YY}{MM}{####}") };
+    try testing.expectEqual(@as(?[2]usize, null), firstCollision(&.{}));
+    try testing.expectEqual(@as(?[2]usize, null), firstCollision(&.{fv}));
+    try testing.expectEqual(@as(?[2]usize, null), firstCollision(&.{ fv, ob }));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 1 }), firstCollision(&.{ fv, fa }));
+    try testing.expectEqual(@as(?[2]usize, .{ 1, 2 }), firstCollision(&.{ ob, fv, fa }));
+    // the same code twice shares its counters: not a pair
+    try testing.expectEqual(@as(?[2]usize, null), firstCollision(&.{ fv, fv2 }));
+    try testing.expectEqual(@as(?[2]usize, .{ 0, 3 }), firstCollision(&.{ fv, fv2, ob, fa }));
+}
+
+test "Store: an invalid date is refused before the connection is touched" {
+    // the connection is never used: every refusal below happens before the first statement
+    const c: *Conn = undefined;
+    const series: Series = .{ .code = "X", .pattern = try .parse("{YYYY}{####}") };
+    const bad: Date = .{ .year = 2026, .month = 2, .day = 30 };
+    const store: Store = .{};
+    try testing.expectError(error.InvalidDate, store.setCounter(c, series, bad, 5));
+    try testing.expectError(error.InvalidDate, store.setCounter(c, series, bad, 0));
+    // a number that does not read back is still the date's fault first
+    try testing.expectError(error.InvalidDate, store.adopt(c, series, bad, "not a number"));
+    try testing.expectError(error.InvalidDate, store.adopt(c, series, bad, "20260005"));
+    // a number that is not the pattern's, on a valid date
+    try testing.expectError(error.NotThisSeries, store.adopt(c, series, dec16, "not a number"));
+    try testing.expectError(error.NotThisSeries, store.adopt(c, series, dec16, "20260000"));
+    // a counter beyond the width: refused before any statement
+    try testing.expectError(error.CounterExhausted, store.setCounter(c, series, dec16, 10000));
+    // digits of another year
+    try testing.expectError(error.WrongPeriod, store.adopt(c, series, dec16, "20250005"));
 }

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **NEW (additive):** `Listener.listen(channel)`, `unlisten(channel)` and `deinit()` — the channel set can change from any task while `run` is going; the live session runs the `LISTEN` / `UNLISTEN` between waits (within about `poll`) and every later session starts from the changed set. A listener that never calls them allocates nothing and needs no `deinit`.
 - **2026-12-18** — **NEW (additive):** `Listener.epoch()` — grows with every session that connected and every notification lost, so one number says when to read the data again. **BEHAVIOURAL, not breaking:** `notificationsDropped()` grows while the session is up, as its doc promised; it used to change only when the session ended, so a consumer on a connection that stayed up never learned of a loss. A loss is counted before the next event is handed over. Requested by a consumer that counted the losses itself on idle ticks.
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** tests only (delta mutation run): the dropped-notification counter (summed over sessions, the LISTEN reply's drops not counted) and the UTF-8 cut of a failure message on input that is not UTF-8.
 - **2026-12-17** — **BREAKING (minor):** `Listener.sessions` is an atomic `usize` (was `u64`): mips32 has no 64-bit atomics. `targets` widened to linux32 and windows (not wasm32: wasi is single-threaded).

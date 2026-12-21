@@ -24,6 +24,10 @@
 //!   - `.disconnected` — the session ended (or never started) with an error;
 //!     the next attempt follows after the pause.
 //!
+//! `Listener.listen` / `unlisten` change the channel set from any task while
+//! `run` is going (the live session runs them between two waits; later sessions
+//! start from the changed set); a listener that used them needs `deinit`.
+//!
 //! An error returned by the handler from `.connected`, `.notification` or
 //! `.idle` ends the session as a connection failure does (and is reported
 //! by `.disconnected`); one from `.disconnected` is ignored.
@@ -99,10 +103,107 @@ pub const Listener = struct {
     /// `Config.max_pending_notifications` waited (summed over sessions, the
     /// live one included).
     dropped: std.atomic.Value(usize) = .init(0),
+    /// Guards `chans`, `seeded` and `pending`: `listen` and `unlisten` run on any task, `run` on its own.
+    mu: std.Io.Mutex = .init,
+    /// Once `listen` or `unlisten` has been called: the channels the next session LISTENs on
+    /// (`Options.channels` as changed since), owned by the listener. Before that `Options.channels` is used
+    /// and nothing is allocated.
+    chans: std.ArrayList([]u8) = .empty,
+    seeded: bool = false,
+    /// Changes the live session has not run yet, in call order.
+    pending: std.ArrayList(Change) = .empty,
+
+    const Change = struct { listen: bool, name: []u8 };
 
     /// `cfg` must outlive the listener.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, cfg: *const pg.Config, opts: Options, handler: Handler) Listener {
         return .{ .gpa = gpa, .io = io, .cfg = cfg, .opts = opts, .handler = handler };
+    }
+
+    /// Frees what `listen` and `unlisten` allocated; call after `run` has returned (a listener that never
+    /// used them owns nothing).
+    pub fn deinit(l: *Listener) void {
+        for (l.chans.items) |n| l.gpa.free(n);
+        l.chans.deinit(l.gpa);
+        l.dropPending();
+        l.pending.deinit(l.gpa);
+    }
+
+    /// Also LISTEN on `channel` (an identifier, unquoted, as in `Options.channels`), from any task, while
+    /// `run` is going. The live session runs the `LISTEN` between two waits, so it takes effect within about
+    /// `Options.poll` (or at once when the session is not up yet), and every later session listens on it
+    /// too. A channel already in the set is left alone. Delivery of what was sent before the `LISTEN` ran
+    /// is not promised: the `.connected` rule of catching up applies here too.
+    pub fn listen(l: *Listener, channel: []const u8) std.mem.Allocator.Error!void {
+        return l.change(true, channel);
+    }
+
+    /// Stop listening on `channel`, with the same timing as `listen`; later sessions do not LISTEN on it
+    /// either. A channel that is not in the set is left alone. A notification already received (waiting
+    /// in the connection's queue) is still delivered.
+    pub fn unlisten(l: *Listener, channel: []const u8) std.mem.Allocator.Error!void {
+        return l.change(false, channel);
+    }
+
+    fn change(l: *Listener, add: bool, channel: []const u8) std.mem.Allocator.Error!void {
+        l.mu.lockUncancelable(l.io);
+        defer l.mu.unlock(l.io);
+        try l.seed();
+        var at: ?usize = null;
+        for (l.chans.items, 0..) |n, i| if (std.mem.eql(u8, n, channel)) {
+            at = i;
+            break;
+        };
+        if (add == (at != null)) return;
+        try l.pending.ensureUnusedCapacity(l.gpa, 1);
+        const op = try l.gpa.dupe(u8, channel);
+        errdefer l.gpa.free(op);
+        if (add) {
+            try l.chans.ensureUnusedCapacity(l.gpa, 1);
+            l.chans.appendAssumeCapacity(try l.gpa.dupe(u8, channel));
+        } else {
+            l.gpa.free(l.chans.orderedRemove(at.?));
+        }
+        l.pending.appendAssumeCapacity(.{ .listen = add, .name = op });
+    }
+
+    /// The first change copies `Options.channels` into `chans` (caller holds `mu`).
+    fn seed(l: *Listener) std.mem.Allocator.Error!void {
+        if (l.seeded) return;
+        errdefer {
+            for (l.chans.items) |n| l.gpa.free(n);
+            l.chans.clearRetainingCapacity();
+        }
+        try l.chans.ensureTotalCapacity(l.gpa, l.opts.channels.len + 1);
+        for (l.opts.channels) |n| l.chans.appendAssumeCapacity(try l.gpa.dupe(u8, n));
+        l.seeded = true;
+    }
+
+    fn dropPending(l: *Listener) void {
+        for (l.pending.items) |op| l.gpa.free(op.name);
+        l.pending.clearRetainingCapacity();
+    }
+
+    /// Runs the changes made since the last call on the live session.
+    fn applyPending(l: *Listener, c: *Conn) !void {
+        l.mu.lockUncancelable(l.io);
+        var ops = l.pending;
+        l.pending = .empty;
+        l.mu.unlock(l.io);
+        defer {
+            for (ops.items) |op| l.gpa.free(op.name);
+            ops.deinit(l.gpa);
+        }
+        for (ops.items) |op| try l.command(c, if (op.listen) "LISTEN " else "UNLISTEN ", op.name);
+    }
+
+    fn command(l: *Listener, c: *Conn, verb: []const u8, channel: []const u8) !void {
+        // any length: PostgreSQL itself cuts a channel name to 63 bytes (with a NOTICE),
+        // and NOTIFY cuts it the same way
+        var aw: std.Io.Writer.Allocating = .init(l.gpa);
+        defer aw.deinit();
+        try commandSql(c, &aw.writer, verb, channel);
+        _ = try c.exec(aw.written(), .{});
     }
 
     /// Listens until `stop`: connect, LISTEN, deliver, and again after a
@@ -186,13 +287,27 @@ pub const Listener = struct {
         errdefer if (c.serverError()) |se| {
             msg.* = copy(msg_buf, se.messageText());
         };
-        for (l.opts.channels) |ch| {
-            // any length: PostgreSQL itself cuts a channel name to 63 bytes (with a NOTICE),
-            // and NOTIFY cuts it the same way
-            var aw: std.Io.Writer.Allocating = .init(l.gpa);
-            defer aw.deinit();
-            try listenSql(c, &aw.writer, ch);
-            _ = try c.exec(aw.written(), .{});
+        // the set as it is now; changes made before this point are in it, so the queue starts empty
+        var snap: std.ArrayList([]u8) = .empty;
+        defer {
+            for (snap.items) |n| l.gpa.free(n);
+            snap.deinit(l.gpa);
+        }
+        var use_snap = false;
+        {
+            l.mu.lockUncancelable(l.io);
+            defer l.mu.unlock(l.io);
+            if (l.seeded) {
+                use_snap = true;
+                try snap.ensureTotalCapacity(l.gpa, l.chans.items.len);
+                for (l.chans.items) |n| snap.appendAssumeCapacity(try l.gpa.dupe(u8, n));
+                l.dropPending();
+            }
+        }
+        if (use_snap) {
+            for (snap.items) |ch| try l.command(c, "LISTEN ", ch);
+        } else {
+            for (l.opts.channels) |ch| try l.command(c, "LISTEN ", ch);
         }
         // what the LISTEN replies dropped is not counted: `.connected` is the catch-up for it
         var dropped_seen = c.notifications_dropped;
@@ -204,6 +319,7 @@ pub const Listener = struct {
 
         var last_idle = std.Io.Clock.awake.now(l.io);
         while (!l.stopping.load(.acquire)) {
+            try l.applyPending(c);
             // a handler's own command may have dropped some
             l.countDropped(c, &dropped_seen);
             var wait = l.opts.poll;
@@ -227,10 +343,10 @@ pub const Listener = struct {
     }
 };
 
-/// `LISTEN "<channel>"`, the name quoted as an identifier by the
+/// `LISTEN "<channel>"` or `UNLISTEN "<channel>"` (`verb` with its trailing space), the name quoted as an identifier by the
 /// connection's rules (PQescapeIdentifier).
-fn listenSql(c: *const Conn, w: *std.Io.Writer, channel: []const u8) !void {
-    try w.writeAll("LISTEN ");
+fn commandSql(c: *const Conn, w: *std.Io.Writer, verb: []const u8, channel: []const u8) !void {
+    try w.writeAll(verb);
     try c.escapeIdentifier(w, channel);
 }
 
