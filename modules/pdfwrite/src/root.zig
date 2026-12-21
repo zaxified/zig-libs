@@ -41,6 +41,15 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     BadImage,
     /// `popClip` without a clip of this page to end.
     NoClip,
+    /// PDF/A: the colour profile is not one a PDF/A-3 output intent may hold
+    /// (an RGB profile of a version 2 or 4 file).
+    BadProfile,
+    /// PDF/A: a text with a character XML 1.0 forbids, or a block of XMP that
+    /// is not balanced markup.
+    BadMetadata,
+    /// An attached file whose name, media type, description or date cannot
+    /// be written, or whose name is already taken.
+    BadAttachment,
 };
 
 pub const Color = struct {
@@ -96,7 +105,53 @@ pub const Date = struct {
     }
 };
 
+/// How an attached file relates to the document (`AFRelationship`, ISO
+/// 19005-3 6.8): a Factur-X invoice's XML is `.data`, or `.alternative` for
+/// another rendering of the same content.
+pub const Relationship = enum { source, data, alternative, supplement, unspecified };
+
+/// A file carried inside the document (an invoice's XML). The caller makes the
+/// bytes; the module only wraps them.
+pub const Attachment = struct {
+    /// Printable ASCII without `/` and `\`, unique in the document.
+    name: []const u8,
+    data: []const u8,
+    /// `type/subtype` of letters, digits and `.+-_`: "text/xml".
+    media_type: []const u8 = "application/octet-stream",
+    description: []const u8 = "",
+    relationship: Relationship = .unspecified,
+    /// When the file was last changed.
+    modified: ?Date = null,
+};
+
+/// Asks for a PDF/A-3b file (ISO 19005-3, level B). The module writes the XMP
+/// metadata, the output intent, the identifier and a list of the attached
+/// files; it embeds every font. Every colour it draws is in a device space,
+/// which PDF/A allows only against an output intent, so the profile is
+/// required. What cannot be made conforming is refused by `Document.init`.
+pub const PdfA = struct {
+    /// An ICC profile of the RGB colours drawn, normally sRGB; the bytes
+    /// outlive the document. The module ships none (as it ships no font).
+    profile: []const u8,
+    /// `OutputConditionIdentifier`, the name of the profile.
+    condition: []const u8 = "sRGB IEC61966-2.1",
+    /// Items `<rdf:li rdf:parseType="Resource">…</rdf:li>` of a `pdfaSchema`
+    /// list, declaring the properties of `properties`; XMP's own schemas
+    /// (dc, pdf, xmp, pdfaid) need none. A sanity check on the tags is made,
+    /// not a validation: a tag's attribute values hold no `>`.
+    extension_schemas: []const u8 = "",
+    /// `<rdf:Description rdf:about="" xmlns:p="…">…</rdf:Description>` blocks
+    /// with the properties of a schema declared above (Factur-X's).
+    properties: []const u8 = "",
+
+    fn check(pa: PdfA, o: *const Options) Error!void {
+        return checkPdfA(pa, o);
+    }
+};
+
 pub const Options = struct {
+    /// Make a PDF/A-3b file; null: a plain PDF 1.7.
+    pdfa: ?PdfA = null,
     title: []const u8 = "",
     author: []const u8 = "",
     subject: []const u8 = "",
@@ -150,6 +205,8 @@ const Font = struct {
     named: bool = false,
 };
 
+const Attached = struct { name: []u8, spec: u32 };
+
 const Bookmark = struct { level: u8, title: []u8, page: u32, y: f64 };
 
 const id_catalog = 1;
@@ -173,6 +230,7 @@ pub const Document = struct {
     images: std.ArrayList(u32) = .empty,
     pages: std.ArrayList(u32) = .empty,
     bookmarks: std.ArrayList(Bookmark) = .empty,
+    attachments: std.ArrayList(Attached) = .empty,
 
     /// Starts the document. `out` and the strings of `opts` must outlive it.
     /// A call refused for what it was given (any error but `OutOfMemory` and
@@ -182,6 +240,7 @@ pub const Document = struct {
         for ([_][]const u8{ opts.title, opts.author, opts.subject, opts.creator, opts.language }) |s|
             if (!std.unicode.utf8ValidateSlice(s)) return error.InvalidUtf8;
         if (opts.created) |c| if (!c.valid()) return error.BadNumber;
+        if (opts.pdfa) |pa| try pa.check(&opts);
         const window = try gpa.alloc(u8, if (opts.compress) std.compress.flate.max_window_len else 0);
         errdefer gpa.free(window);
         var d: Document = .{
@@ -209,6 +268,8 @@ pub const Document = struct {
         d.fonts.deinit(gpa);
         for (d.bookmarks.items) |b| gpa.free(b.title);
         d.bookmarks.deinit(gpa);
+        for (d.attachments.items) |a| gpa.free(a.name);
+        d.attachments.deinit(gpa);
         d.images.deinit(gpa);
         d.pages.deinit(gpa);
         d.offsets.deinit(gpa);
@@ -282,6 +343,45 @@ pub const Document = struct {
         return d.imageObject(info.width, info.height, if (info.channels == 1) "/DeviceGray" else "/DeviceRGB", null, bytes, .jpeg);
     }
 
+    /// Puts a file into the document. It is listed in the catalog's `AF`
+    /// array and `EmbeddedFiles` names, as PDF/A-3 wants for every file; viewers
+    /// offer it for saving. A refused file leaves the document as it was.
+    pub fn attach(d: *Document, a: Attachment) Error!void {
+        try checkAttachment(a);
+        for (d.attachments.items) |x| if (std.mem.eql(u8, x.name, a.name)) return error.BadAttachment;
+        try d.attachments.ensureUnusedCapacity(d.gpa, 1);
+        const name = try d.gpa.dupe(u8, a.name);
+        errdefer d.gpa.free(name);
+
+        const file_id = try d.newId();
+        var buf: [512]u8 = undefined;
+        var w: Writer = .fixed(&buf);
+        // the media type is a name: its slash is written as #2F
+        w.writeAll("/Type /EmbeddedFile /Subtype /") catch unreachable;
+        for (a.media_type) |c| if (c == '/') w.writeAll("#2F") catch unreachable else w.writeByte(c) catch unreachable;
+        w.print(" /Params << /Size {d}", .{a.data.len}) catch unreachable;
+        if (a.modified) |m| {
+            w.writeAll(" /ModDate ") catch unreachable;
+            writePdfDate(&w, m) catch unreachable;
+        }
+        w.writeAll(" >>") catch unreachable;
+        try d.writeStream(file_id, w.buffered(), a.data, .deflate);
+
+        const spec = try d.newId();
+        const s = d.begin();
+        try s.writeAll("<< /Type /Filespec /F ");
+        try writeString(s, a.name);
+        try s.writeAll(" /UF ");
+        try writeString(s, a.name);
+        if (a.description.len > 0) {
+            try s.writeAll(" /Desc ");
+            try writeString(s, a.description);
+        }
+        try s.print(" /AFRelationship /{s} /EF << /F {d} 0 R /UF {d} 0 R >> >>", .{ relationshipName(a.relationship), file_id, file_id });
+        try d.end(spec);
+        d.attachments.appendAssumeCapacity(.{ .name = name, .spec = spec });
+    }
+
     /// Starts a page. Finish it with `Page.end` before the next one; a page
     /// freed without it is not in the document, nor are its bookmarks.
     pub fn addPage(d: *Document, size: Size) Error!Page {
@@ -331,19 +431,39 @@ pub const Document = struct {
                 try writeString(w, e[1]);
             };
             if (o.created) |c| {
-                try w.print(" /CreationDate (D:{d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}", .{ c.year, c.month, c.day, c.hour, c.minute, c.second });
-                if (c.offset) |off| {
-                    const m = @abs(off);
-                    if (m == 0) try w.writeByte('Z') else try w.print("{c}{d:0>2}'{d:0>2}'", .{ @as(u8, if (off < 0) '-' else '+'), m / 60, m % 60 });
-                }
-                try w.writeByte(')');
+                try w.writeAll(" /CreationDate ");
+                try writePdfDate(w, c);
             }
             try w.writeAll(" >>");
             try d.end(id_info);
         }
+        var metadata_id: u32 = 0;
+        var intent_id: u32 = 0;
+        if (d.opts.pdfa) |pa| {
+            metadata_id = try d.writeXmp(pa);
+            intent_id = try d.writeOutputIntent(pa);
+        }
+        // a name tree is sorted by its keys
+        std.mem.sort(Attached, d.attachments.items, {}, struct {
+            fn less(_: void, a: Attached, b: Attached) bool {
+                return std.mem.lessThan(u8, a.name, b.name);
+            }
+        }.less);
         {
             const w = d.begin();
             try w.print("<< /Type /Catalog /Pages {d} 0 R", .{id_pages});
+            if (metadata_id != 0) try w.print(" /Metadata {d} 0 R /OutputIntents [{d} 0 R]", .{ metadata_id, intent_id });
+            if (d.attachments.items.len > 0) {
+                try w.writeAll(" /AF [");
+                for (d.attachments.items, 0..) |a, i| try w.print("{s}{d} 0 R", .{ if (i == 0) "" else " ", a.spec });
+                try w.writeAll("] /Names << /EmbeddedFiles << /Names [");
+                for (d.attachments.items, 0..) |a, i| {
+                    if (i > 0) try w.writeByte(' ');
+                    try writeString(w, a.name);
+                    try w.print(" {d} 0 R", .{a.spec});
+                }
+                try w.writeAll("] >> >>");
+            }
             if (outline) |id| try w.print(" /Outlines {d} 0 R /PageMode /UseOutlines", .{id});
             if (d.opts.language.len > 0) {
                 try w.writeAll(" /Lang ");
@@ -399,7 +519,7 @@ pub const Document = struct {
         try d.emit("\nendobj\n");
     }
 
-    const Filter = enum { deflate, jpeg };
+    const Filter = enum { deflate, jpeg, raw };
 
     /// Writes a stream object. `dict` is the inside of its dictionary without
     /// the length and the filter.
@@ -408,6 +528,7 @@ pub const Document = struct {
         var body = data;
         switch (filter) {
             .jpeg => filter_name = " /Filter /DCTDecode",
+            .raw => {},
             .deflate => if (d.opts.compress) {
                 d.scratch.clearRetainingCapacity();
                 const w = &d.scratch.writer;
@@ -516,6 +637,32 @@ pub const Document = struct {
         const id = try d.newId();
         const w = d.begin();
         try w.print("<< /Type /Font /Subtype /Type0 /BaseFont /{s} /Encoding /Identity-H /DescendantFonts [{d} 0 R] /ToUnicode {d} 0 R >>", .{ name, cid_id, unicode_id });
+        try d.end(id);
+        return id;
+    }
+
+    /// The XMP packet (ISO 19005-3 6.6.2): not filtered, so any reader sees it.
+    fn writeXmp(d: *Document, pa: PdfA) Error!u32 {
+        var xmp: Writer.Allocating = .init(d.gpa);
+        defer xmp.deinit();
+        try writeXmpPacket(&xmp.writer, &d.opts, pa);
+        const id = try d.newId();
+        try d.writeStream(id, "/Type /Metadata /Subtype /XML", xmp.written(), .raw);
+        return id;
+    }
+
+    /// The output intent with its profile (6.2.2); returns the intent's number.
+    fn writeOutputIntent(d: *Document, pa: PdfA) Error!u32 {
+        const profile = try d.newId();
+        // N: the profile's channels, which `check` made sure are three
+        try d.writeStream(profile, "/N 3 /Alternate /DeviceRGB", pa.profile, .deflate);
+        const id = try d.newId();
+        const w = d.begin();
+        try w.writeAll("<< /Type /OutputIntent /S /GTS_PDFA1 /OutputConditionIdentifier ");
+        try writeString(w, pa.condition);
+        try w.writeAll(" /Info ");
+        try writeString(w, pa.condition);
+        try w.print(" /DestOutputProfile {d} 0 R >>", .{profile});
         try d.end(id);
         return id;
     }
@@ -800,6 +947,189 @@ pub fn jpegInfo(bytes: []const u8) error{BadImage}!JpegInfo {
     return error.BadImage;
 }
 
+// ── PDF/A ───────────────────────────────────────────────────────────────────
+
+fn relationshipName(r: Relationship) []const u8 {
+    return switch (r) {
+        .source => "Source",
+        .data => "Data",
+        .alternative => "Alternative",
+        .supplement => "Supplement",
+        .unspecified => "Unspecified",
+    };
+}
+
+/// A name the file system of any viewer takes, and a key of the name tree.
+fn checkAttachment(a: Attachment) error{BadAttachment}!void {
+    if (a.name.len == 0 or a.name.len > 200) return error.BadAttachment;
+    for (a.name) |c| if (c < ' ' or c > '~' or c == '/' or c == '\\') return error.BadAttachment;
+    if (!std.unicode.utf8ValidateSlice(a.description)) return error.BadAttachment;
+    if (a.modified) |m| if (!m.valid()) return error.BadAttachment;
+    const mt = a.media_type;
+    if (mt.len < 3 or mt.len > 127) return error.BadAttachment;
+    const slash = std.mem.findScalar(u8, mt, '/') orelse return error.BadAttachment;
+    if (slash == 0 or slash == mt.len - 1) return error.BadAttachment;
+    for (mt, 0..) |c, i| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '.', '+', '-', '_' => {},
+        '/' => if (i != slash) return error.BadAttachment,
+        else => return error.BadAttachment,
+    };
+}
+
+/// A date as PDF writes it, in parentheses: `(D:20261219093000+01'00')`.
+fn writePdfDate(w: *Writer, c: Date) Error!void {
+    try w.print("(D:{d:0>4}{d:0>2}{d:0>2}{d:0>2}{d:0>2}{d:0>2}", .{ c.year, c.month, c.day, c.hour, c.minute, c.second });
+    if (c.offset) |off| {
+        const m = @abs(off);
+        if (m == 0) try w.writeByte('Z') else try w.print("{c}{d:0>2}'{d:0>2}'", .{ @as(u8, if (off < 0) '-' else '+'), m / 60, m % 60 });
+    }
+    try w.writeByte(')');
+}
+
+/// A date as XMP writes it (ISO 8601): `2026-12-19T09:30:00+01:00`; without a
+/// zone when the offset is unknown.
+fn writeXmpDate(w: *Writer, c: Date) Error!void {
+    try w.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}", .{ c.year, c.month, c.day, c.hour, c.minute, c.second });
+    if (c.offset) |off| {
+        const m = @abs(off);
+        if (m == 0) try w.writeByte('Z') else try w.print("{c}{d:0>2}:{d:0>2}", .{ @as(u8, if (off < 0) '-' else '+'), m / 60, m % 60 });
+    }
+}
+
+/// Characters XML 1.0 allows.
+fn xmlChars(s: []const u8) bool {
+    var it = (std.unicode.Utf8View.init(s) catch return false).iterator();
+    while (it.nextCodepoint()) |cp| switch (cp) {
+        0x9, 0xa, 0xd, 0x20...0xd7ff, 0xe000...0xfffd, 0x10000...0x10ffff => {},
+        else => return false,
+    };
+    return true;
+}
+
+/// Text inside an element or an attribute.
+fn writeXml(w: *Writer, s: []const u8) Error!void {
+    for (s) |c| switch (c) {
+        '&' => try w.writeAll("&amp;"),
+        '<' => try w.writeAll("&lt;"),
+        '>' => try w.writeAll("&gt;"),
+        '"' => try w.writeAll("&quot;"),
+        '\'' => try w.writeAll("&apos;"),
+        else => try w.writeByte(c),
+    };
+}
+
+/// Elements only, opened and closed in order, XML characters: what can be put
+/// inside the packet without breaking it. Comments, processing instructions and
+/// CDATA are refused; entities and attribute values are not looked into.
+fn checkFragment(s: []const u8) error{BadMetadata}!void {
+    if (!xmlChars(s)) return error.BadMetadata;
+    var stack: [32][]const u8 = undefined;
+    var depth: usize = 0;
+    var at: usize = 0;
+    while (std.mem.findScalarPos(u8, s, at, '<')) |lt| {
+        const gt = std.mem.findScalarPos(u8, s, lt, '>') orelse return error.BadMetadata;
+        const tag = s[lt + 1 .. gt];
+        at = gt + 1;
+        if (tag.len == 0 or tag[0] == '!' or tag[0] == '?') return error.BadMetadata;
+        if (tag[0] == '/') {
+            const name = std.mem.trimEnd(u8, tag[1..], " \t\r\n");
+            if (depth == 0 or !std.mem.eql(u8, name, stack[depth - 1])) return error.BadMetadata;
+            depth -= 1;
+            continue;
+        }
+        const empty = tag[tag.len - 1] == '/';
+        const body = if (empty) tag[0 .. tag.len - 1] else tag;
+        const name = body[0 .. std.mem.findAny(u8, body, " \t\r\n") orelse body.len];
+        if (name.len == 0) return error.BadMetadata;
+        if (empty) continue;
+        if (depth == stack.len) return error.BadMetadata;
+        stack[depth] = name;
+        depth += 1;
+    }
+    if (depth != 0) return error.BadMetadata;
+}
+
+/// An ICC profile of RGB colours that ISO 19005-3 6.2.2 lets an output intent
+/// carry (ICC.1:2001-04 or ICC.1:2010 header): its size, "acsp", a colour
+/// space of three channels, and a class that describes a device.
+fn checkProfile(p: []const u8) error{BadProfile}!void {
+    if (p.len < 128 or std.mem.readInt(u32, p[0..4], .big) != p.len) return error.BadProfile;
+    if (!std.mem.eql(u8, p[36..40], "acsp") or !std.mem.eql(u8, p[16..20], "RGB ")) return error.BadProfile;
+    if (p[8] != 2 and p[8] != 4) return error.BadProfile;
+    for ([_][]const u8{ "mntr", "prtr", "scnr", "spac" }) |class| {
+        if (std.mem.eql(u8, p[12..16], class)) return;
+    }
+    return error.BadProfile;
+}
+
+fn checkPdfA(pa: PdfA, o: *const Options) Error!void {
+    try checkProfile(pa.profile);
+    if (!std.unicode.utf8ValidateSlice(pa.condition)) return error.InvalidUtf8;
+    // the strings of `o` become XML text
+    for ([_][]const u8{ o.title, o.author, o.subject, o.creator, o.language, pa.condition }) |s|
+        if (!xmlChars(s)) return error.BadMetadata;
+    try checkFragment(pa.extension_schemas);
+    try checkFragment(pa.properties);
+}
+
+/// Text of one property: `<tag>text</tag>`, or the language alternative or the
+/// sequence XMP has for it.
+fn writeXmpProperty(w: *Writer, tag: []const u8, container: []const u8, s: []const u8) Error!void {
+    if (s.len == 0) return;
+    try w.print("   <{s}>", .{tag});
+    if (container.len == 0) {
+        try writeXml(w, s);
+    } else {
+        try w.print("<rdf:{s}><rdf:li", .{container});
+        if (std.mem.eql(u8, container, "Alt")) try w.writeAll(" xml:lang=\"x-default\"");
+        try w.writeByte('>');
+        try writeXml(w, s);
+        try w.writeAll("</rdf:li>");
+        try w.print("</rdf:{s}>", .{container});
+    }
+    try w.print("</{s}>\n", .{tag});
+}
+
+/// The packet: `pdfaid` part 3, conformance B (ISO 19005-3 6.6.4), the
+/// document's information in `dc` and `xmp`, then the caller's schemas.
+fn writeXmpPacket(w: *Writer, o: *const Options, pa: PdfA) Error!void {
+    try w.writeAll("<?xpacket begin=\"\u{feff}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n");
+    try w.writeAll(
+        \\<x:xmpmeta xmlns:x="adobe:ns:meta/">
+        \\ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        \\  <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
+        \\   <pdfaid:part>3</pdfaid:part>
+        \\   <pdfaid:conformance>B</pdfaid:conformance>
+        \\  </rdf:Description>
+        \\  <rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">
+        \\
+    );
+    try writeXmpProperty(w, "dc:title", "Alt", o.title);
+    try writeXmpProperty(w, "dc:creator", "Seq", o.author);
+    try writeXmpProperty(w, "dc:description", "Alt", o.subject);
+    try w.writeAll("  </rdf:Description>\n  <rdf:Description rdf:about=\"\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\">\n");
+    try writeXmpProperty(w, "xmp:CreatorTool", "", o.creator);
+    if (o.created) |c| for ([_][]const u8{ "xmp:CreateDate", "xmp:ModifyDate", "xmp:MetadataDate" }) |tag| {
+        try w.print("   <{s}>", .{tag});
+        try writeXmpDate(w, c);
+        try w.print("</{s}>\n", .{tag});
+    };
+    try w.writeAll("  </rdf:Description>\n");
+    if (pa.extension_schemas.len > 0) {
+        try w.writeAll(
+            \\  <rdf:Description rdf:about="" xmlns:pdfaExtension="http://www.aiim.org/pdfa/ns/extension/" xmlns:pdfaSchema="http://www.aiim.org/pdfa/ns/schema#" xmlns:pdfaProperty="http://www.aiim.org/pdfa/ns/property#">
+            \\   <pdfaExtension:schemas><rdf:Bag>
+        );
+        try w.writeAll(pa.extension_schemas);
+        try w.writeAll("</rdf:Bag></pdfaExtension:schemas>\n  </rdf:Description>\n");
+    }
+    if (pa.properties.len > 0) {
+        try w.writeAll(pa.properties);
+        try w.writeByte('\n');
+    }
+    try w.writeAll(" </rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>");
+}
+
 // ── text of the file ────────────────────────────────────────────────────────
 
 fn checkNumbers(values: []const f64) error{BadNumber}!void {
@@ -918,9 +1248,14 @@ fn writeToUnicode(w: *Writer, chars: []const u21) Error!void {
 pub const test_hooks = if (@import("builtin").is_test) struct {
     pub const number = writeNumber;
     pub const toUnicode = writeToUnicode;
+    pub const xmpPacket = writeXmpPacket;
+    pub const fragment = checkFragment;
+    pub const profile = checkProfile;
+    pub const xmpDate = writeXmpDate;
 } else struct {};
 
 test {
     _ = @import("tests.zig");
+    _ = @import("pdfa_tests.zig");
     _ = @import("fuzz_test.zig");
 }

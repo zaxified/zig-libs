@@ -36,6 +36,12 @@ page sizes and `landscape`, `compress = false` to read the contents.
 Every font goes in as a subset of the glyphs used, with the characters they stand for, so text of
 any script can be searched and copied. A font whose licence bits forbid that is refused.
 
+**PDF/A-3b with an attached file** (an invoice with its XML inside, Factur-X style): give
+`Options.pdfa` an ICC profile (the module ships none) and call `doc.attach(.{ .name = "factur-x.xml",
+.data = xml, .media_type = "text/xml", .relationship = .data })`; the module writes the XMP, the
+output intent, the file specification and the `AF` array. A profile that is not RGB, markup that is
+not in order, a name that is taken: refused. The example does it with a third argument (a profile).
+
 A runnable page with a table, a picture and links: [`example/main.zig`](example/main.zig).
 
 ## Verify
@@ -43,6 +49,7 @@ A runnable page with a table, a picture and links: [`example/main.zig`](example/
 ```
 scripts/modtest pdfwrite
 python3 modules/pdfwrite/tools/check.py <example binary> <font.ttf>   # qpdf, poppler, ghostscript
+python3 modules/pdfwrite/tools/verapdf_check.py <example binary> <font.ttf> src/testdata/srgb.icc <verapdf>   # PDF/A-3b
 ```
 
 Provenance: original work of the zig-libs authors (MIT). typst's `pdf-writer` and `krilla` were
