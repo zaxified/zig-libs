@@ -16,7 +16,8 @@
 //!                     raw invalid UTF-8. Writes `src/problem_oracle_vectors.zig`.
 //!   --phase sse       Our server streams events, curl fetches them, and
 //!                     sseclient-py and httpx-sse dispatch them; each must be
-//!                     what the WHATWG §9.2.6 rules make of what we sent. Teeth:
+//!                     what the WHATWG §9.2.6 rules make of what we sent,
+//!                     events without data (dispatch nothing) included. Teeth:
 //!                     the same stream with one event terminator removed must
 //!                     fail. Writes `src/sse_oracle_vectors.zig`.
 //!
@@ -244,9 +245,13 @@ pub fn problemPhase(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator
 
 const SseCase = struct {
     ev: http.sse.Event,
-    /// What a client must dispatch for it (WHATWG §9.2.6).
+    /// What a client must dispatch for it (WHATWG §9.2.6); null: nothing.
+    /// An event without data (`ev.data == null`, no `data:` line) leaves
+    /// the data buffer empty, so dispatch sets the last event ID (step 1),
+    /// resets the event type buffer and returns (step 2): no event. Its
+    /// `retry` has already set the reconnection time while it was parsed.
     want_type: []const u8 = "message",
-    want_data: []const u8,
+    want_data: ?[]const u8,
 };
 
 const ten_k = strRepeat("0123456789abcdef", 640);
@@ -278,6 +283,16 @@ const sse_cases = [_]SseCase{
     .{ .ev = .{ .id = " spaced id", .data = "x" }, .want_data = "x" },
     .{ .ev = .{ .id = "", .data = "x" }, .want_data = "x" },
     .{ .ev = .{ .retry = 3000, .data = "x" }, .want_data = "x" },
+    // Events without data (2026-12-12, `Event.data` optional): none of them
+    // dispatches, and the event after each shows what it left behind.
+    .{ .ev = .{ .retry = 5000, .data = null }, .want_data = null },
+    .{ .ev = .{ .data = "after retry-only" }, .want_data = "after retry-only" },
+    .{ .ev = .{ .id = "8", .data = null }, .want_data = null },
+    .{ .ev = .{ .data = "after id-only" }, .want_data = "after id-only" }, // last event ID "8"
+    .{ .ev = .{ .event = "dropped", .data = null }, .want_data = null },
+    .{ .ev = .{ .data = "after event-only" }, .want_data = "after event-only" }, // type reset
+    .{ .ev = .{ .event = "ping", .id = "9", .retry = 1000, .data = null }, .want_data = null },
+    .{ .ev = .{ .data = "after all three" }, .want_data = "after all three" },
     .{ .ev = .{ .retry = 0, .event = "last", .id = "z", .data = "end" }, .want_type = "last", .want_data = "end" },
 };
 
@@ -292,14 +307,39 @@ fn wantId(i: usize) []const u8 {
     return id;
 }
 
-/// A client's departure from §9.2.6 at event `at` (`>= sse_cases.len`: an
-/// event dispatched where the rules dispatch none).
-const SseDivergence = struct { lib: []const u8, at: usize, why: []const u8 };
+/// The index of the case whose dispatched data is `data`.
+fn caseOf(comptime data: []const u8) usize {
+    for (sse_cases, 0..) |c, i| {
+        if (c.want_data) |d| if (std.mem.eql(u8, d, data)) return i;
+    }
+    @compileError("no sse case dispatches " ++ data);
+}
+
+/// A client's departure from §9.2.6 at block `at`: an index into
+/// `sse_cases`, or `sse_cases.len + k` for comment `k`.
+const SseDivergence = struct {
+    lib: []const u8,
+    at: usize,
+    kind: enum {
+        /// The client dispatches an event for a block the rules dispatch none for.
+        extra,
+        /// The client dispatches the block's event, but not as the rules make it.
+        differs,
+    },
+    why: []const u8,
+};
 
 const sse_divergences = [_]SseDivergence{
-    .{ .lib = "httpx-sse", .at = sse_cases.len, .why = "a block holding only a comment leaves the data buffer empty, and dispatch then returns without an event (WHATWG §9.2.6, dispatch step 1); httpx-sse dispatches an empty message for it" },
-    .{ .lib = "httpx-sse", .at = sse_cases.len + 1, .why = "as above (an empty comment)" },
-    .{ .lib = "httpx-sse", .at = sse_cases.len + 2, .why = "as above" },
+    .{ .lib = "httpx-sse", .at = caseOf("after retry-only") - 1, .kind = .extra, .why = "a block with no `data:` line leaves the data buffer empty, and dispatch returns without an event after it has set the last event ID (WHATWG §9.2.6, dispatch the event, steps 1 and 2); httpx-sse dispatches an empty message for any block that set event, id or retry, here a bare retry" },
+    .{ .lib = "httpx-sse", .at = caseOf("after id-only") - 1, .kind = .extra, .why = "as above (a bare id)" },
+    .{ .lib = "httpx-sse", .at = caseOf("after event-only") - 1, .kind = .extra, .why = "as above (a bare event type)" },
+    .{ .lib = "httpx-sse", .at = caseOf("after all three") - 1, .kind = .extra, .why = "as above (event, id and retry, no data)" },
+    .{ .lib = "sseclient", .at = caseOf("after id-only"), .kind = .differs, .why = "sseclient-py drops a block with no data whole, its id with it, and keeps no last event ID of its own (the parser above carries the id of dispatched events forward); the rules set the last event ID from the bare id before they drop the block, so the next event's last event ID is the bare id" },
+    .{ .lib = "sseclient", .at = caseOf("after event-only"), .kind = .differs, .why = "as above: the bare id stays lost until an event carries an id of its own" },
+    .{ .lib = "sseclient", .at = caseOf("after all three"), .kind = .differs, .why = "as above (and the id of a block with event, id and retry, no data, is lost the same way)" },
+    .{ .lib = "httpx-sse", .at = sse_cases.len, .kind = .extra, .why = "a block holding only a comment leaves the data buffer empty, and dispatch then returns without an event (WHATWG §9.2.6, dispatch the event, step 2); httpx-sse dispatches an empty message for it once a last event ID is set" },
+    .{ .lib = "httpx-sse", .at = sse_cases.len + 1, .kind = .extra, .why = "as above (an empty comment)" },
+    .{ .lib = "httpx-sse", .at = sse_cases.len + 2, .kind = .extra, .why = "as above" },
 };
 
 fn sseHandler(req: *Server.Request, rw: *Server.ResponseWriter) anyerror!void {
@@ -329,44 +369,69 @@ const sse_parser =
     \\    print(json.dumps(["httpx-sse", e.event, e.data, e.id, e.retry]))
 ;
 
-/// Unlisted differences between the clients' events and §9.2.6.
+fn jsonStr(v: std.json.Value) ?[]const u8 {
+    return if (v == .string) v.string else null;
+}
+
+/// Does a client's event `v` (`[lib, type, data, last_id, retry]`) equal what
+/// §9.2.6 dispatches for case `at`?
+fn sseAgrees(at: usize, v: [5]std.json.Value) bool {
+    const c = sse_cases[at];
+    const want_retry: ?i64 = if (c.ev.retry) |r| r else null;
+    const got_retry: ?i64 = if (v[4] == .integer) v[4].integer else null;
+    const t = jsonStr(v[1]) orelse return false;
+    const d = jsonStr(v[2]) orelse return false;
+    const id = jsonStr(v[3]) orelse return false;
+    return std.mem.eql(u8, t, c.want_type) and std.mem.eql(u8, d, c.want_data.?) and
+        std.mem.eql(u8, id, wantId(at)) and want_retry == got_retry;
+}
+
+/// Unlisted differences between the clients' events and §9.2.6. Walks the
+/// blocks in stream order: a block the rules dispatch takes the client's
+/// next event, which must agree (or differ, if listed); a block they do not
+/// dispatch takes none, unless an `.extra` departure is listed for it, which
+/// takes one event with empty data. An event left over is dispatched where
+/// the rules dispatch none.
 fn sseCompare(arena: std.mem.Allocator, out: []const u8, quiet: bool) !usize {
     var bad: usize = 0;
-    var used = @as([sse_divergences.len]bool, @splat(false));
     for ([_][]const u8{ "sseclient", "httpx-sse" }) |lib| {
-        var at: usize = 0;
+        const Got = struct { v: [5]std.json.Value, line: []const u8 };
+        var got: std.ArrayList(Got) = .empty;
         var lines = std.mem.splitScalar(u8, out, '\n');
         while (lines.next()) |line| {
             if (line.len == 0) continue;
             const v = try std.json.parseFromSliceLeaky([5]std.json.Value, arena, line, .{});
-            if (!std.mem.eql(u8, v[0].string, lib)) continue;
-            defer at += 1;
-            const ok = at < sse_cases.len and blk: {
-                const c = sse_cases[at];
-                const want_retry: ?i64 = if (c.ev.retry) |r| r else null;
-                const got_retry: ?i64 = if (v[4] == .integer) v[4].integer else null;
-                break :blk std.mem.eql(u8, v[1].string, c.want_type) and
-                    std.mem.eql(u8, v[2].string, c.want_data) and
-                    std.mem.eql(u8, v[3].string, wantId(at)) and
-                    want_retry == got_retry;
-            };
-            const listed = for (sse_divergences, 0..) |d, i| {
-                if (std.mem.eql(u8, d.lib, lib) and d.at == at) break i;
-            } else null;
-            if (listed) |i| used[i] = true;
-            if (ok == (listed == null)) continue;
-            bad += 1;
-            if (!quiet) std.debug.print("sse {s} event {d}: {s}: {s}\n", .{ lib, at, if (ok) "listed but agrees" else "differs", line });
+            if (std.mem.eql(u8, jsonStr(v[0]) orelse "", lib)) try got.append(arena, .{ .v = v, .line = line });
         }
-        if (at < sse_cases.len) {
-            if (!quiet) std.debug.print("sse {s}: dispatched {d} of {d} events\n", .{ lib, at, sse_cases.len });
+        var next: usize = 0;
+        for (0..sse_cases.len + sse_comments.len) |at| {
+            const listed: ?SseDivergence = for (sse_divergences) |d| {
+                if (std.mem.eql(u8, d.lib, lib) and d.at == at) break d;
+            } else null;
+            const dispatches = at < sse_cases.len and sse_cases[at].want_data != null;
+            if (!dispatches and listed == null) continue;
+            if (next == got.items.len) {
+                if (!quiet) std.debug.print("sse {s} block {d}: no event left for it ({d} dispatched)\n", .{ lib, at, got.items.len });
+                bad += 1;
+                continue;
+            }
+            const v = got.items[next].v;
+            const line = got.items[next].line;
+            next += 1;
+            const ok = if (listed) |d| switch (d.kind) {
+                // The listed departure: an empty event where none belongs.
+                .extra => if (jsonStr(v[2])) |data| data.len == 0 else false,
+                .differs => !sseAgrees(at, v),
+            } else sseAgrees(at, v);
+            if (ok) continue;
             bad += 1;
+            if (!quiet) std.debug.print("sse {s} block {d}: {s}: {s}\n", .{ lib, at, if (listed != null) "listed, but the client does not depart as listed" else "differs", line });
+        }
+        if (next < got.items.len) {
+            if (!quiet) std.debug.print("sse {s}: {d} events dispatched where the rules dispatch none\n", .{ lib, got.items.len - next });
+            bad += got.items.len - next;
         }
     }
-    for (sse_divergences, used) |d, u| if (!u) {
-        if (!quiet) std.debug.print("sse: divergence {s}@{d} names no event\n", .{ d.lib, d.at });
-        bad += 1;
-    };
     return bad;
 }
 
@@ -411,8 +476,9 @@ pub fn ssePhase(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, en
         \\// SPDX-License-Identifier: MIT
         \\// GENERATED by `zig build interop-http -- --phase sse --write` (modules/http/tools/oracles.zig)
         \\// -- do not hand-edit. Our server streamed `events` then `comments`, curl fetched the stream,
-        \\// and sseclient-py and httpx-sse dispatched exactly what WHATWG §9.2.6 makes of it (httpx-sse's
-        \\// dispatch of comment-only blocks listed there). Replayed by `sse_oracle.zig`.
+        \\// and sseclient-py and httpx-sse dispatched exactly what WHATWG §9.2.6 makes of it (their
+        \\// departures listed there: httpx-sse dispatches blocks without data, sseclient-py loses their
+        \\// id). An event with `.data = null` dispatches nothing. Replayed by `sse_oracle.zig`.
         \\
         \\const sse = @import("sse.zig");
         \\
@@ -425,7 +491,7 @@ pub fn ssePhase(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, en
         try w.writeAll(", .id = ");
         try optStr(w, c.ev.id);
         try w.writeAll(", .data = ");
-        try zigStr(w, c.ev.data.?); // every case dispatches, so every case has data
+        try optStr(w, c.ev.data); // null: no `data:` line, nothing dispatched
         if (c.ev.retry) |r| try w.print(", .retry = {d}", .{r});
         try w.writeAll(" },\n");
     }
