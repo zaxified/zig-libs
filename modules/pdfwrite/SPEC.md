@@ -117,7 +117,10 @@ without PDF/A, one without `AFRelationship`, one with a wrong conformance level 
 In `src/tests.zig` a small reader of our own walks the table of objects and inflates the streams;
 the objects' text is compared with strings written by hand from ISO 32000-1.
 
-**Anchor grade:** class B · oracle MIXED (PDF/A: veraPDF)
+**Anchor grade:** class B · oracle MIXED
+
+The PDF/A-3b output's outside half is veraPDF (the reference PDF/A validator, run as a foreign program by
+`tools/verapdf_check.py`).
 
 ## Verification
 

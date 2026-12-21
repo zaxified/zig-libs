@@ -6,7 +6,7 @@
 
 **Scope:** core — ICU 76 (the collations of the pinned PostgreSQL image), compared with ICU4X `icu_collator`, Rust `feruca`, Go `golang.org/x/text/collate` and Zig `later` (surveyed 2026-12-21 from their documentation and READMEs; ICU's answers through PostgreSQL). Everything ICU 76 does for 94 CLDR locales and root, with every option a sorted list or a lookup needs; what is missing (CJK, Arabic, Burmese, Thai, collation variants, `kr`/`kc`/`kv`) is under Backlog.
 
-**Audit:** review 2026-12-17 · mutation 2026-12-21 (413/463, 50 eq) · src 0b4203cb6812ab57
+**Audit:** review 2026-12-17 · mutation 2026-12-21 (413/463, 50 eq) · src 957b16212900c1b1
 
 **Hardening:** fuzz 2026-12-18 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
@@ -179,6 +179,7 @@ under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４
   6 mutants in one ReleaseSafe schemata build, 6 killed, 0 open: no parent list, `-` read as `_`, the tailoring match and
   the unsupported check skipped, a step of one byte, U+FFFD for every scalar. No new test was needed.
 - **Delta mutation 2026-12-21 (the CLDR settings: the backwards paths of `compare` and `sortKey`, `Backwards`,
+- **Source re-pin 2026-12-22 (no run):** the only change under `src/` since that run is the `SPDX-License-Identifier` line added on top of the generated `settings_test.zig` (a comment); counts and date unchanged.
   `nextSecondary`, `reordered`, `cased`, `ceCase`, `widenS`, `fromRoot`, `suppressed` and its two callers,
   `identicalWeight`, the `kf`/`kb` arms of `applyKeyword`, `weight`'s case and reorder steps):** 53 mutants in one
   ReleaseSafe schemata build, 49 killed (2 of them loops that cannot end), 4 equivalent, 0 open. A first run left 12
