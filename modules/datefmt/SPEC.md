@@ -242,10 +242,12 @@ Known limits a consumer relies on:
 - **Locale oracle:** `tools/cldr_dates_gen.py --golden` writes `src/testdata/babel_dates_golden.txt`: Babel's
   `format_date` for every locale (45 locales on 17 dates incl. years 1, 905 and 9999 and a leap day, the rest on one
   date) in all four styles, and `parse_date` on its own all-number short and medium output plus an ISO date (838 lines;
-  Babel reads no month names). `formatLocale` must equal every line, `parseLocale` must give Babel's date. Then
+  Babel reads no month names; ICU does, see the next bullet). `formatLocale` must equal every line, `parseLocale` must give Babel's date. Then
   `parseLocale` reads back every style of every locale on twelve dates (51 168 texts), Czech input as people type it
   (and refusals), and is total on 20 000 hostile texts; hand-derived tests pin the pattern writer's quoting, year padding and refused fields, the ISO and separator edges, the digit and year limits and the month/weekday ambiguity (br, co). `--check-table` regenerates the table in memory and fails when
   the file differs.
+- **Name oracle:** `tools/icu_names_oracle.sh` (container, ICU through PyICU) writes `src/testdata/icu_names_golden.txt`; the
+  replay is `src/names_oracle_test.zig` (§ Backlog lists the four gaps it pins).
 - **Bench:** `zig build bench-datefmt` (`tools/bench.zig`, `BENCH_ROUNDS=5`; reference side `tools/go_bench`, fastest-in-field side
   `tools/rust_fast_bench`).
 - **Delta audit 2026-12-04 (the 2026-11-21 additions: strftime syntax `tokenizeStrftime`, `ParseOptions` flexible width and strict in `parseTokens`/`fieldLen`/`startsWithDigit`, lenient HTTP date `checkHttp`/`checkDayName`, `Weekday`/`Month`/`WeekdaySet`/`Week`, `addTimeOfDay`; more than 20 % of the production lines changed since the 2026-11-17 run, so a whole-module run is owed at the next full audit):** own review: no consumer-reachable panic found (the new parsers check lengths before slicing; `addTimeOfDay` computes in `i128`), no production change. 149 mutants, 148 killed, 1 equivalent, 0 open. 18 survived the first run and needed 8 new tests in `flex_test.zig` (expected values from chrono's and RFC 9110's reading rules: `%G` on 2021-01-01 is 2020, the 12-hour range 1..12 for both hour tokens, `%.3` needs its `f`, the exact 64-token limit for `%T`, the error kind of a field that is followed by a number, `+hh` followed by a single digit, `WeekdaySet` union/with overlap and the seventh-day wrap of `firstFrom`, `:60` in the RFC 850 and asctime forms, a foreign day name). Equivalent: `checkHttp`'s `q.second = 59` (a 58 validates the rest of the date just as well; `q` is read by nothing else). The audit's own specs had one defect, corrected before the run: mutant 124 (`addTimeOfDay`'s `total`) was not the identity when inactive, which made the baseline fail.
@@ -314,12 +316,29 @@ source change (`parseRfc3339`, which shares the helpers, did not move). `datafra
 
 ## Backlog / deferred
 
-- **No external oracle for month/weekday/era NAME parsing (review 2026-12-17).** Babel's `parse_date` reads no names, so `parseLocale`'s "month names in any case and grammatical case" is checked only by round trips of `formatLocale` and hand-picked cases. Candidate: ICU through PostgreSQL (`to_date` with `TM` reads localized names; libc locales) or ICU4X's parser.
+- ~~**No external oracle for month/weekday/era NAME parsing (review 2026-12-17).**~~ **Done 2026-12-21:** `tools/icu_names_oracle.sh`
+  (labelled Debian container, python3-icu, ICU 76.1 `SimpleDateFormat.parse`; PostgreSQL's `to_date` was ruled out: it reads
+  English names only and ignores `TM` on input) writes `src/testdata/icu_names_golden.txt` (7435 texts, 82 locales: month and
+  weekday names, format and stand-alone forms, wide and abbreviated, as written, upper and lower case; the expected date is what
+  ICU reads back). `src/names_oracle_test.zig` replays it against `parseLocale`: 7372 agree; 63 do not, in four gaps the test
+  pins by count (below). Era names are not in the table (ICU's era is a separate field).
+- **Gap: stand-alone abbreviated weekday names are not read** (oracle 2026-12-21; de `Di`, cy `Gwe`; 42 rows): the table keeps
+  the stand-alone wide names and the format abbreviated ones only (`Di.`, `Gwen`). Fix: add the stand-alone abbreviated names to
+  `tools/cldr_dates_gen.py`'s table, or accept a name without its abbreviation dot.
+- **Gap: am `yMMMEd` separator U+1363** (`ማክሰ፣ ጃን 6 2026`; 12 rows): the Ethiopic comma after the weekday is not accepted between
+  fields (only the date pattern's own literals are).
+- **Gap: Turkic capital I** (az `AXŞAMI`, `IYUN`; tr `SALI`; 5 rows): text typed in capitals has `I` for both `ı` and `i`; the
+  fold takes `I` to `i` only. ICU reads them.
+- **Gap: decomposed Greek capitals** (el `ΜΑΪ́ΟΥ`, U+0399 U+0308 U+0301; 4 rows): not equal to the composed letter of the name;
+  Python's `upper()` writes that form, a keyboard writes the composed one. ICU reads it.
 ## Anchoring
 
 **Anchor grade:** class C · oracle n/a
 
 - **Class C** — internal algorithm or data structure — no outside exists, so correctness is defined by invariants or a brute-force reference. Not anchor debt.
 - **Oracle n/a** — class C/D carries no anchor debt, so there is no oracle grade to give.
+- **Foreign readers of locale names (2026-12-21):** month and weekday NAME parsing in `parseLocale` is anchored on ICU 76.1
+  (`tools/icu_names_oracle.sh` → `src/testdata/icu_names_golden.txt`, replayed by `src/names_oracle_test.zig`); Babel anchors
+  the number-only dates and `formatLocale`. Four disagreements are recorded in § Backlog and pinned by count.
 
 **What the tests actually contain.** internal calendar/date-epoch arithmetic (Hinnant's algorithm), no wire

@@ -4007,6 +4007,7 @@ test {
     _ = @import("model_fuzz_test.zig");
     _ = @import("parity_test.zig");
     _ = @import("flex_test.zig");
+    _ = @import("names_oracle_test.zig");
 }
 
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
