@@ -588,11 +588,10 @@ its clause citations live in this file and in the module's doc comments.
 
 ## Backlog / deferred
 
-- **Hub: an Advertisement-Solicitation with the broadcast VMAC as its destination is relayed, not answered** (mutation run 2026-12-15).
-  `sc_hub.zig` answers a solicitation without a destination, or with the hub's own VMAC, and relays the first one to all; one with an
-  explicit broadcast destination fails the `!d.eql(self.config.vmac)` test and is relayed only, although the comment says "or broadcast:
-  answer". Whether the hub function answers a broadcast solicitation at all, and what an absent destination means on a hub connection,
-  is for Annex AB to say (not in hand); then make both cases agree and pin them with a test.
+- **Does a hub function answer a broadcast Advertisement-Solicitation at all?** Since 2026-12-21 both spellings of a broadcast
+  (no destination, the all-ones VMAC) are answered by the hub and relayed to the other nodes, as one addressed to the hub is
+  answered; before, the all-ones one was only relayed. Annex AB (not in hand; no public hub implementation handles the message)
+  should confirm that the hub answers a broadcast at all.
 - **Mutants no test can see** (2026-12-17, from the 2026-12-15 run; ids in the campaign verdict table `bacnet-verdicts.tsv`). `events` 1316, 1317, 1348, 1349 write `null` into a result struct that starts `undefined` (`EventNotification.decode`, `PropertyReference.decode`): the optimizer places the field where the stack already reads as null, and a decode into reused storage after a decode that set the fields showed nothing either. They need memory poisoning of the result slot (an MSan-like injection). 1130, 1134 and 1136 (ReadProperty array index) were re-anchored on the code of the array-index fix and killed in the 2026-12-17 post-fix delta (below).
 - **Array-index post-fix delta** (2026-12-17): 52 new mutants on `arrayShape`, `encodeIndexed`, `rawArrayElement`, `emitValue` and the two call sites (ids 1712-1763) plus 1130, 1134, 1136 re-anchored; 55 of 55 killed (13 survived the first run: the `exception_schedule`, `weekly_schedule` and `event_time_stamps` arms, every refusal's class, a datum element holding context tags, an element ending at an application tag, the wildcard index, the index and class of an RPM access error; three new tests killed them). Expected values come from clause 15.5.1.1.3 / 15.7 and hand-built tagged octets.
 

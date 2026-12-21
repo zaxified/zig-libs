@@ -475,11 +475,10 @@ pub fn HubWith(
                     return self.relay(conn, msg);
                 },
                 .advertisement_solicitation => {
-                    if (msg.header.destination) |d| {
-                        if (!d.eql(self.config.vmac)) return self.relay(conn, msg);
-                    }
-                    // Addressed to the hub itself, or broadcast: answer for
-                    // ourselves and let the broadcast reach the others too.
+                    // Addressed to the hub itself, or broadcast (no destination
+                    // or the all-ones VMAC, as `Message.isBroadcast` reads it):
+                    // answer for ourselves and let the broadcast reach the others too.
+                    if (!msg.isBroadcast() and !msg.header.destination.?.eql(self.config.vmac)) return self.relay(conn, msg);
                     try self.queue(conn, .{
                         .header = .{
                             .message_id = msg.header.message_id,
@@ -1216,8 +1215,21 @@ test "hub: solicitations and resolutions addressed to another node are relayed, 
     const bc = sc.encode(.{ .header = .{ .message_id = 6 }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
     _ = try hub.onMessage(1, a, bc);
     try testing.expectEqual(@as(usize, 2), hub.pending());
-    // One addressed to the hub is answered only.
+    // The all-ones VMAC is the same broadcast.
     while (hub.nextOutgoing()) |_| {}
+    const ff = sc.encode(.{ .header = .{ .message_id = 8, .destination = sc.Vmac.broadcast }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
+    _ = try hub.onMessage(1, a, ff);
+    try testing.expectEqual(@as(usize, 2), hub.pending());
+    var answered = false;
+    while (hub.nextOutgoing()) |o| {
+        const m = try sc.decode(o.bytes);
+        if (m.payload == .advertisement) {
+            answered = true;
+            try testing.expectEqual(a, o.conn);
+        } else try testing.expectEqual(b, o.conn);
+    }
+    try testing.expect(answered);
+    // One addressed to the hub is answered only.
     const own = sc.encode(.{ .header = .{ .message_id = 7, .destination = hub_vmac }, .payload = .advertisement_solicitation }, &buf) catch unreachable;
     _ = try hub.onMessage(1, a, own);
     try testing.expectEqual(@as(usize, 1), hub.pending());

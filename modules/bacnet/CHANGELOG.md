@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **Fix (BEHAVIOURAL):** the SC hub answers an Advertisement-Solicitation sent to the
+  all-ones broadcast VMAC (and relays it), as it already did one without a destination; it was relayed only.
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** tests only: array indexes on raw BACnetARRAY properties (each element shape, element boundaries, the class and code of every refusal, the index carried by an RPM access error, a wildcard ignoring an index); 55 mutants of the array-index fix killed.
 - **2026-12-17** — **BEHAVIOURAL:** an array index on a property the device stores as `Value.raw` is now honoured when the standard defines the property as a BACnetARRAY (`object_list`, `state_text`, `priority`, `event_time_stamps`, `subordinate_list`, `weekly_schedule`, …): `[0]` reads the element count, `[k]` one element, beyond the end is `property: invalid_array_index`; on any other raw property it is `property: property_is_not_an_array`, and a raw array the device cannot walk is `device: operational_problem`. ReadProperty used to return the whole raw value under the index. ReadPropertyMultiple ignored the array index on every property (it answered the whole value without the index); it now follows the same rules, with a refusal as a per-property access error. Found by mutation testing (2026-12-17).
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** tests only: event enrollment planning, event evaluation, GetEventInformation paging, the client's segment claim and the event decoders gain tests for mutants the earlier pass left open.
