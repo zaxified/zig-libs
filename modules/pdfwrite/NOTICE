@@ -10,3 +10,9 @@ ISO 32000-1.
 
 `src/testdata/fixture.ttf` is the font `fontsubset` draws for its tests
 (`modules/fontsubset/tools/make_fixtures.py`): our own shapes.
+
+`src/testdata/srgb.icc` is written by `tools/make_srgb_icc.py` from the numbers of the sRGB
+standard (IEC 61966-2-1: primaries, white point, transfer curve): our own file, MIT like the rest,
+no profile of anyone's was copied. veraPDF (GPLv3/MPLv2) is run by `tools/verapdf_check.py` as a
+foreign program and nothing of it is part of this repository; the PDF/A rules were taken from
+ISO 19005-3 and veraPDF's reports on our files.

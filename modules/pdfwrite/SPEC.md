@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-19 (345/352, 7 eq) · src 627d9df933371b8a
+**Audit:** review 2026-12-19 · mutation 2026-12-21 (448/455, 7 eq) · src fcd1982c9623b7c3
 
 **Hardening:** fuzz 2026-12-19 (60,000-run driver verdict clean, PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document; any bytes as a JPEG) · ct n/a — a document for people to read
 
@@ -23,7 +23,7 @@ any viewer and printer takes. It knows the width of text (the font says so) and 
 about layout.
 
 **Not here:** line breaking, tables, pagination, shaping (ligatures, marks, right-to-left),
-kerning, reading or changing PDF files, encryption, forms, PDF/A and tagged PDF (see Backlog).
+kerning, reading or changing PDF files, encryption, forms, tagged PDF and the other PDF/A parts and levels (see Backlog).
 
 ## Design decisions
 
@@ -54,6 +54,43 @@ kerning, reading or changing PDF files, encryption, forms, PDF/A and tagged PDF 
 - **A bookmark's level** that skips some counts as one down: the tree has no holes.
 - **An empty document** gets one empty A4 page: viewers reject a document without pages.
 
+## PDF/A-3b and attached files (done 2026-12-21)
+
+`Options.pdfa` makes a PDF/A-3b file (ISO 19005-3, level B); `Document.attach` puts a file inside
+(an invoice's XML), with or without PDF/A. What the module writes for it:
+
+- **XMP packet** (uncompressed `/Type /Metadata /Subtype /XML` stream, catalog `/Metadata`):
+  `pdfaid` part 3, conformance B; `dc:title`, `dc:creator`, `dc:description` and `xmp:CreatorTool`
+  from the options; the three `xmp` dates from `created`. The caller may add a block of
+  extension-schema items (`PdfA.extension_schemas`, put into `pdfaExtension:schemas`) and
+  `rdf:Description` blocks with the properties they declare (`PdfA.properties`): Factur-X's
+  `fx:` schema is such a case, and the example carries it. Both are checked as markup only
+  (elements opened and closed in order, XML 1.0 characters); a mistake inside an attribute
+  value or an entity is the caller's.
+- **Output intent** `GTS_PDFA1` with the caller's ICC profile as `DestOutputProfile`, `N 3`. The
+  module ships no profile, as it ships no font: the caller gives one (`PdfA.profile`, an RGB
+  profile of ICC version 2 or 4, class monitor, printer, scanner or colour space). Every colour
+  the module draws is DeviceRGB or DeviceGray, which PDF/A allows against an output intent.
+  `tools/make_srgb_icc.py` writes the sRGB test profile (`src/testdata/srgb.icc`) from the
+  numbers of IEC 61966-2-1, so no one's profile is copied.
+- **Attached files**: an `EmbeddedFile` stream (`/Subtype` the media type as a name, `/Params`
+  `/Size` and `/ModDate`), a `Filespec` with `F`, `UF`, `Desc`, `AFRelationship` and `EF`, the
+  catalog's `/AF` array and `/Names /EmbeddedFiles`. A name is printable ASCII (the names tree
+  is sorted by bytes); a media type letters, digits and `.+-_` around one slash.
+- Already so: every font embedded (a font that forbids it is refused), no encryption, `/ID` in
+  the trailer, no LZW, link annotations with the print flag, a classic table of objects.
+
+**Refused by `Document.init` with `BadProfile` / `BadMetadata`:** a profile that is not an RGB
+ICC profile of version 2 or 4 whose size says its length; text with a character XML 1.0 lacks;
+extension markup that is not in order. Attachments: `BadAttachment`. A document the API cannot
+make conforming is not offered: there is no way to get PDF/A without the profile, and no other
+level than 3b.
+
+**Not checked:** that the profile describes the colours the caller means (an sRGB profile for
+sRGB pictures; a JPEG in another space is drawn as DeviceRGB/DeviceGray, as before); that the
+attached XML is what its schema says; that extension schemas the caller wrote are valid
+(veraPDF says so, `tools/verapdf_check.py`).
+
 ## Limits and refusals
 
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
@@ -70,12 +107,17 @@ its bookmarks; its number stays free in the table of objects.
 11 and later (`--check`, no warning), poppler (`pdftotext` gives back the Czech text, `pdffonts` an
 embedded subset with characters, `pdfinfo` the information and links) and the pixels both
 poppler and ghostscript draw at chosen places (a filled row, a fading picture, a clipped cell).
-Run 2026-12-19 with Inter 4.1: all claims hold. No validator of PDF/A was at hand, and none is claimed.
+Run 2026-12-19 with Inter 4.1: all claims hold.
+
+PDF/A-3b: `tools/verapdf_check.py` runs the example with a profile and asks veraPDF 1.30.4 (the
+reference validator, GPL/MPL, a foreign program) for the PDF/A-3b profile: compliant, 0 failed
+rules (2026-12-21, DejaVu Sans). It also asks that the oracle can say no: the same document
+without PDF/A, one without `AFRelationship`, one with a wrong conformance level or part: all fail.
 
 In `src/tests.zig` a small reader of our own walks the table of objects and inflates the streams;
 the objects' text is compared with strings written by hand from ISO 32000-1.
 
-**Anchor grade:** class B · oracle MIXED
+**Anchor grade:** class B · oracle MIXED (PDF/A: veraPDF)
 
 ## Verification
 
@@ -94,6 +136,19 @@ undefined after deinit; zero is taken by the branch before; four bytes hold no f
 loop refuses them; a segment ending there can hold no frame header; a length of 8 fits no number of
 channels; UTF-8 checked before: 0x80 never comes first.
 
+**Mutation 2026-12-21 (delta: the PDF/A and attachment code, 103/103, 0 equivalent).** `attach` and
+`checkAttachment`, the catalog's `AF` and names, the XMP packet and its date, escaping and properties,
+the markup check of the caller's blocks, the profile header, the output intent, the relationship names
+and the new lines of `init`/`deinit`; the moved PDF date function too. One survivor on the first run
+(the space between the names tree's entries) got its test and died; the rest died at once. Not
+mutated: the cost-only choice to deflate the profile and the attachment's bytes, and the literals of
+the packet, which a test compares whole.
+
+**PDF/A-3b (2026-12-21):** `src/pdfa_tests.zig` (the packet byte by byte, the output intent, every
+relationship, names sorted, refusals of profiles, markup, attachments, allocation failures and a writer
+out of room) and `tools/verapdf_check.py` (veraPDF 1.30.4: PDF/A-3B compliant, 0 failed rules, and the
+oracle refuses the three broken variants).
+
 ## What is deliberately not done
 
 - **Layout:** a report engine or a typesetter does it, with its own rules.
@@ -105,7 +160,7 @@ None.
 
 ## Backlog / deferred
 
-- PDF/A-3 (XMP, an output intent, attached files): needed for invoices with their XML inside.
+- PDF/A-3 level U and A (tagged), and PDF/A-1/2: only 3b is made.
 - Tagged PDF for screen readers.
 - Rotated text, curves and gradients.
 - Kerning (`TJ`), once `fontsubset` reads `GPOS`.

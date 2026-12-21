@@ -3,10 +3,12 @@
 //! An invoice-like page written with `pdfwrite`: a heading, a table with
 //! right-aligned numbers, a picture, a clipped cell, a link and bookmarks.
 //!
-//!     example [font.ttf out.pdf]
+//!     example [font.ttf out.pdf [srgb.icc]]
 //!
 //! Without arguments it draws the parts that need no font and checks them.
-//! `tools/check.py` runs it and asks qpdf and poppler what they see.
+//! `tools/check.py` runs it and asks qpdf and poppler what they see. With a
+//! profile as third argument the file is PDF/A-3b with an invoice's XML
+//! attached (Factur-X's shape); `tools/verapdf_check.py` asks veraPDF.
 
 const std = @import("std");
 const pdfwrite = @import("pdfwrite");
@@ -30,8 +32,46 @@ pub fn main(init: std.process.Init) !void {
     defer file.close(init.io);
     var buf: [16 << 10]u8 = undefined;
     var w = file.writer(init.io, &buf);
-    try invoice(gpa, &w.interface, font);
+    const icc_path = args.next();
+    const icc = if (icc_path) |path| try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20)) else null;
+    defer if (icc) |b| gpa.free(b);
+    try invoice(gpa, &w.interface, font, icc);
 }
+
+/// What the invoice says, as data for a machine (the caller's business; this is
+/// only the shape of a Factur-X file).
+const invoice_xml =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<rsm:CrossIndustryInvoice xmlns:rsm="urn:un:unece:uncefact:data:standard:CrossIndustryInvoice:100">
+    \\ <rsm:ExchangedDocument><ram:ID xmlns:ram="urn:un:unece:uncefact:data:standard:ReusableAggregateBusinessInformationEntity:100">2026/0001</ram:ID></rsm:ExchangedDocument>
+    \\</rsm:CrossIndustryInvoice>
+    \\
+;
+
+/// The Factur-X extension schema of ISO 19005-3: the properties it adds to
+/// XMP, as the PDF/A extension mechanism declares them.
+const facturx_schema =
+    \\<rdf:li rdf:parseType="Resource">
+    \\ <pdfaSchema:schema>Factur-X PDFA Extension Schema</pdfaSchema:schema>
+    \\ <pdfaSchema:namespaceURI>urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#</pdfaSchema:namespaceURI>
+    \\ <pdfaSchema:prefix>fx</pdfaSchema:prefix>
+    \\ <pdfaSchema:property><rdf:Seq>
+    \\  <rdf:li rdf:parseType="Resource"><pdfaProperty:name>DocumentFileName</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>The name of the embedded XML document</pdfaProperty:description></rdf:li>
+    \\  <rdf:li rdf:parseType="Resource"><pdfaProperty:name>DocumentType</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>The type of the hybrid document</pdfaProperty:description></rdf:li>
+    \\  <rdf:li rdf:parseType="Resource"><pdfaProperty:name>Version</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>The version of the embedded XML</pdfaProperty:description></rdf:li>
+    \\  <rdf:li rdf:parseType="Resource"><pdfaProperty:name>ConformanceLevel</pdfaProperty:name><pdfaProperty:valueType>Text</pdfaProperty:valueType><pdfaProperty:category>external</pdfaProperty:category><pdfaProperty:description>The conformance level of the embedded XML</pdfaProperty:description></rdf:li>
+    \\ </rdf:Seq></pdfaSchema:property>
+    \\</rdf:li>
+;
+
+const facturx_properties =
+    \\<rdf:Description rdf:about="" xmlns:fx="urn:factur-x:pdfa:CrossIndustryDocument:invoice:1p0#">
+    \\ <fx:DocumentFileName>factur-x.xml</fx:DocumentFileName>
+    \\ <fx:DocumentType>INVOICE</fx:DocumentType>
+    \\ <fx:Version>1.0</fx:Version>
+    \\ <fx:ConformanceLevel>MINIMUM</fx:ConformanceLevel>
+    \\</rdf:Description>
+;
 
 fn shapes(gpa: std.mem.Allocator) !void {
     var out: std.Io.Writer.Allocating = .init(gpa);
@@ -48,8 +88,13 @@ fn shapes(gpa: std.mem.Allocator) !void {
     must(std.mem.find(u8, out.written(), "0.2 g 0 831.8898 100 10 re f\n") != null, @src());
 }
 
-fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8) !void {
+fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8) !void {
     var doc: pdfwrite.Document = try .init(gpa, w, .{
+        .pdfa = if (icc) |profile| .{
+            .profile = profile,
+            .extension_schemas = facturx_schema,
+            .properties = facturx_properties,
+        } else null,
         .title = "Faktura 2026/0001 – Žluťoučký kůň",
         .author = "Example (s. r. o.)",
         .creator = "pdfwrite example",
@@ -99,5 +144,13 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8) !v
         try page.link(.{ .x = left, .y = 790, .w = 80, .h = 12 }, address);
         try page.end();
     }
+    if (icc != null) try doc.attach(.{
+        .name = "factur-x.xml",
+        .data = invoice_xml,
+        .media_type = "text/xml",
+        .description = "Factur-X invoice",
+        .relationship = .data,
+        .modified = .{ .year = 2026, .month = 12, .day = 19, .hour = 9, .minute = 30, .offset = 60 },
+    });
     try doc.finish();
 }
