@@ -542,6 +542,15 @@ test "BETWEEN SYMMETRIC: the bounds in either order, as the server expands it" {
         .{ "11 NOT BETWEEN SYMMETRIC 10 AND 1", "t" },
         .{ "0 NOT BETWEEN SYMMETRIC 1 AND 10", "t" },
         .{ "5 BETWEEN SYMMETRIC 5 AND 5", "t" },
+        // a value equal to a bound is inside, in either order, and is not "not between"
+        .{ "1 BETWEEN SYMMETRIC 1 AND 10", "t" },
+        .{ "10 BETWEEN SYMMETRIC 1 AND 10", "t" },
+        .{ "1 NOT BETWEEN SYMMETRIC 1 AND 10", "f" },
+        .{ "10 NOT BETWEEN SYMMETRIC 1 AND 10", "f" },
+        .{ "1 NOT BETWEEN SYMMETRIC 10 AND 1", "f" },
+        .{ "10 NOT BETWEEN SYMMETRIC 10 AND 1", "f" },
+        .{ "5 NOT BETWEEN SYMMETRIC 5 AND 5", "f" },
+        .{ "6 NOT BETWEEN SYMMETRIC 5 AND 5", "t" },
         .{ "4.5 BETWEEN SYMMETRIC 10 AND 1.5", "t" },
         // a NULL anywhere: the three-valued logic of the expansion
         .{ "7 BETWEEN SYMMETRIC NULL AND 5", "null" },

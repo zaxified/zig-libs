@@ -58,6 +58,11 @@ pub fn fuzzParse(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
         try vtext.append(gpa, '0');
         ndigits = 0;
     }
+    if (digits_kind == 5) {
+        // the edge of the history's `integer`, and of 32 and 33 bits
+        try vtext.appendSlice(gpa, ([_][]const u8{ "2147483646", "2147483647", "2147483648", "02147483647", "4294967295", "4294967296" })[src.index(6)]);
+        ndigits = 0;
+    }
     for (0..lead_zeros) |_| try vtext.append(gpa, '0');
     for (0..ndigits) |_| try vtext.append(gpa, '0' + @as(u8, @intCast(src.index(10))));
     if (digits_kind == 4 and vtext.items.len > 0) vtext.items[src.index(vtext.items.len)] = "+-x "[src.index(4)];

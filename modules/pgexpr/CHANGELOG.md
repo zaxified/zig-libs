@@ -5,9 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation of `BETWEEN SYMMETRIC` (16/18, 2 equivalent); tests for a value equal to a bound
+  (the unit test and 84 more answers of the server) were the only addition.
 - **2026-12-21** — **NEW (additive):** `BETWEEN SYMMETRIC` and `NOT BETWEEN SYMMETRIC` (before: `Unsupported`), expanded as
   PostgreSQL does (`a >= x AND a <= y OR a >= y AND a <= x`; the negation as the matching `AND` of `OR`s), so a NULL bound
-  gives what the server gives; `ASYMMETRIC` stays accepted. 282 answers of a live PostgreSQL 17 server were added to the
+  gives what the server gives; `ASYMMETRIC` stays accepted. 366 answers of a live PostgreSQL 17 server were added to the
   vectors.
 - **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** delta mutation of the day's additions (63/67, 4 equivalent): four lines with no effect removed (`substr`'s empty-range guard, `textArgs`' type check, `date_trunc`'s day test, a copy in `justify`), tests for `age`'s borrows and the ISO year before the era.
 - **2026-12-21** — **NEW (additive):** `interval * number`, `number * interval`, `interval / number` (also of a time, which becomes an interval), with PostgreSQL 17's `double precision` factor and its carrying of fractions; `double precision` is read only as such a factor (`k * (p)::double precision`, the printed form; `ast.Mod.float8`). `age(a, b)` of two timestamps (`ast.Func.age`; `age(x)` stays `Unsupported`), `justify_days`, `justify_hours`, `justify_interval`. The test that held `span * 2` as `Unsupported` now holds `span * '2'` (an interval literal beside an interval).
