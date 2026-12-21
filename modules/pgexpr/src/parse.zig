@@ -309,7 +309,7 @@ pub const Parser = struct {
     fn node(p: *Parser, t: Type, op: Node.Op) Error!*const Node {
         var depth: u16 = 0;
         switch (op) {
-            .constant, .column, .today => {},
+            .constant, .column, .today, .clock => {},
             .cast => |c| depth = c.arg.depth,
             .neg, .not => |a| depth = a.depth,
             .@"and", .@"or", .concat => |ab| depth = @max(ab[0].depth, ab[1].depth),
@@ -337,7 +337,7 @@ pub const Parser = struct {
 
     fn readsColumn(op: Node.Op) bool {
         return switch (op) {
-            .constant, .today => false,
+            .constant, .today, .clock => false,
             .column => true,
             inline .cast, .is, .shared => |x| x.arg.vars,
             .neg, .not => |a| a.vars,
@@ -363,7 +363,7 @@ pub const Parser = struct {
     /// another one would double the work.
     fn shared(p: *Parser, n: *const Node) Error!*const Node {
         switch (n.op) {
-            .constant, .column, .today, .shared => return n,
+            .constant, .column, .today, .clock, .shared => return n,
             else => {},
         }
         p.slots += 1;
@@ -383,22 +383,56 @@ pub const Parser = struct {
             const v = n.op.constant;
             if (t == .other) return p.fail(error.Unsupported, "a type the module has no values of");
             if (v == .null) return p.node(t, .{ .constant = .null });
+            // without an offset, the session's time zone reads it
+            if (t == .timestamptz and try p.needsZone(v.text))
+                return p.node(t, .{ .cast = .{ .arg = try p.node(.text, .{ .constant = v }), .mod = .none } });
             return p.node(t, .{ .constant = try p.literal(v.text, t) });
         }
         if (n.type == t) return n;
-        if (n.type.isNumber() and t.isNumber() and @backingInt(n.type) < @backingInt(t))
-            return p.node(t, .{ .cast = .{ .arg = n, .mod = .none } });
+        if (widens(n.type, t)) return p.node(t, .{ .cast = .{ .arg = n, .mod = .none } });
         if (n.type == .other or t == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
         return p.fail(error.TypeMismatch, "the types do not go together");
     }
 
+    /// A number to a wider one, a date to a timestamp, a timestamp to one
+    /// with a time zone: what the server does by itself.
+    fn widens(from: Type, to: Type) bool {
+        return (from.isNumber() and to.isNumber() or from.isPoint() and to.isPoint()) and @backingInt(from) < @backingInt(to) or
+            from == .time and to == .interval;
+    }
+
+    /// A `timestamptz` literal that only the session's time zone can read.
+    fn needsZone(p: *Parser, s: []const u8) Error!bool {
+        _ = eval.inputDt(p.arena, s, .timestamptz, null) catch |e| return e == error.NeedsZone;
+        return false;
+    }
+
     /// The text of a literal as a value of `t`.
     fn literal(p: *Parser, s: []const u8, t: Type) Error!ast.Value {
-        return eval.input(p.arena, s, t) catch |e| switch (e) {
+        return eval.input(p.arena, s, t, null) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             error.Unsupported => p.fail(error.Unsupported, "a literal the module has no value for"),
             else => p.fail(error.InvalidLiteral, "a literal that is no value of its type"),
         };
+    }
+
+    /// The type of the operands of an operator: a time and an interval
+    /// meet as intervals, the time converted by itself; else `common`.
+    fn operands(p: *Parser, list: []const *const Node) Error!Type {
+        return if (timeAndInterval(list)) .interval else p.common(list);
+    }
+
+    /// A time beside an interval: two categories of type, which only an
+    /// operator brings together.
+    fn timeAndInterval(list: []const *const Node) bool {
+        var time = false;
+        var interval = false;
+        for (list) |n| if (!n.unknown) switch (n.type) {
+            .time => time = true,
+            .interval => interval = true,
+            else => return false,
+        };
+        return time and interval;
     }
 
     /// The type both become in an operation (`select_common_type`).
@@ -412,8 +446,12 @@ pub const Parser = struct {
                 continue;
             };
             if (have == n.type) continue;
-            if (!have.isNumber() or !n.type.isNumber()) return p.fail(error.TypeMismatch, "the types do not go together");
-            if (@backingInt(n.type) > @backingInt(have)) t = n.type;
+            // a CASE of a time and an interval is refused (42804): two categories
+            if (have == .time and n.type == .interval or have == .interval and n.type == .time)
+                return p.fail(error.TypeMismatch, "the types do not go together");
+            if (widens(have, n.type)) {
+                t = n.type;
+            } else if (!widens(n.type, have)) return p.fail(error.TypeMismatch, "the types do not go together");
         }
         return t orelse .text;
     }
@@ -429,13 +467,22 @@ pub const Parser = struct {
     }
 
     fn compare(p: *Parser, op: ast.Cmp, a: *const Node, b: *const Node) Error!*const Node {
-        const t = try p.common(&.{ a, b });
+        const t = try p.operands(&.{ a, b });
         if (op != .eq and op != .ne) try p.ordered(t);
-        return p.node(.bool, .{ .cmp = .{ .op = op, .a = try p.coerce(a, t), .b = try p.coerce(b, t) } });
+        return p.node(.bool, .{ .cmp = .{ .op = op, .a = try p.forComparison(a, t), .b = try p.forComparison(b, t) } });
+    }
+
+    /// `coerce` for an operand of a comparison: a date or a timestamp
+    /// widened to a type whose range it leaves is compared, not refused.
+    fn forComparison(p: *Parser, n: *const Node, t: Type) Error!*const Node {
+        if (n.unknown or n.type == t or !n.type.isPoint() or !t.isPoint()) return p.coerce(n, t);
+        return p.node(t, .{ .cast = .{ .arg = n, .mod = .compared } });
     }
 
     fn arith(p: *Parser, op: ast.Arith, a: *const Node, b: *const Node) Error!*const Node {
         if (a.type == .other or b.type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
+        // a date with a number, another date or a literal is the date's own case
+        for ([_]*const Node{ a, b }) |n| if (!n.unknown and n.type.isTemporal() and n.type != .date) return p.temporalArith(op, a, b);
         if (a.type == .date or b.type == .date) {
             // date ± integer, date - date; an undecided literal beside a date
             // is an interval or another date to PostgreSQL
@@ -455,6 +502,54 @@ pub const Parser = struct {
         const t = try p.common(&.{ a, b });
         if (!t.isNumber()) return p.fail(error.TypeMismatch, "a number is expected");
         return p.node(t, .{ .arith = .{ .op = op, .a = try p.coerce(a, t), .b = try p.coerce(b, t) } });
+    }
+
+    /// Timestamps, times and intervals, with the operands put in the order
+    /// the evaluator takes them: a point in time first, an interval second.
+    fn temporalArith(p: *Parser, op: ast.Arith, a_in: *const Node, b_in: *const Node) Error!*const Node {
+        var a = a_in;
+        var b = b_in;
+        // an undecided literal: the other's own type where the server finds
+        // that operator, an interval where only that one fits
+        if (a.unknown or b.unknown) {
+            const known = if (a.unknown) b.type else a.type;
+            const own = op == .sub and b.unknown;
+            const as: Type = switch (known) {
+                .interval => .interval,
+                .timestamp, .timestamptz, .time => if (own) known else if (op == .add) .interval else return p.fail(error.Unsupported, "a literal before a time: write its type"),
+                else => return p.fail(error.Unsupported, "a literal beside a date: write its type"),
+            };
+            if (a.unknown) a = try p.coerce(a, as) else b = try p.coerce(b, as);
+        }
+        if (op != .add and op != .sub)
+            return p.fail(if (a.type == .interval or b.type == .interval) error.Unsupported else error.TypeMismatch, "only + and - with a date or a time");
+        const swap = std.mem.swap;
+        if (op == .add and ((a.type == .interval and b.type != .interval) or (a.type == .time and b.type == .date))) swap(*const Node, &a, &b);
+        // the server's own operators of a time
+        if (a.type == .date and b.type == .time) return p.node(.timestamp, .{ .arith = .{ .op = op, .a = a, .b = b } });
+        if (a.type == .time and b.type == .interval) return p.node(.time, .{ .arith = .{ .op = op, .a = a, .b = b } });
+        if (a.type == .time and b.type == .time) {
+            // two times added are ambiguous to the server (42725)
+            if (op == .add) return p.fail(error.TypeMismatch, "two times added");
+            return p.node(.interval, .{ .arith = .{ .op = .sub, .a = a, .b = b } });
+        }
+        // elsewhere a time is an interval, by itself
+        if (a.type == .time) a = try p.coerce(a, .interval);
+        if (b.type == .time) b = try p.coerce(b, .interval);
+        if (op == .add and a.type == .interval and b.type != .interval) swap(*const Node, &a, &b);
+        if (b.type == .interval) {
+            return switch (a.type) {
+                // a date moved by an interval is a timestamp
+                .date => p.node(.timestamp, .{ .arith = .{ .op = op, .a = try p.coerce(a, .timestamp), .b = b } }),
+                .timestamp, .timestamptz, .interval => p.node(a.type, .{ .arith = .{ .op = op, .a = a, .b = b } }),
+                else => p.fail(error.TypeMismatch, "no such operation with an interval"),
+            };
+        }
+        if (op == .sub and a.type.isPoint() and b.type.isPoint()) {
+            const t = try p.common(&.{ a, b });
+            return p.node(.interval, .{ .arith = .{ .op = .sub, .a = try p.coerce(a, t), .b = try p.coerce(b, t) } });
+        }
+        return p.fail(error.TypeMismatch, "no such operation with a date or a time");
     }
 
     fn dateMinus(p: *Parser, a: *const Node, b: *const Node) Error!*const Node {
@@ -623,8 +718,8 @@ pub const Parser = struct {
             try p.needWord("from");
             const right = try p.expr(Prec.is);
             if (p.word("is") or p.word("isnull") or p.word("notnull")) return p.fail(error.Syntax, "IS does not chain after DISTINCT FROM");
-            const t = try p.common(&.{ left, right });
-            return p.node(.bool, .{ .distinct = .{ .a = try p.coerce(left, t), .b = try p.coerce(right, t), .negate = negate } });
+            const t = try p.operands(&.{ left, right });
+            return p.node(.bool, .{ .distinct = .{ .a = try p.forComparison(left, t), .b = try p.forComparison(right, t), .negate = negate } });
         }
         return p.fail(if (p.tok.kind == .ident) error.Unsupported else error.Syntax, "IS takes NULL, TRUE, FALSE, UNKNOWN or DISTINCT FROM");
     }
@@ -653,7 +748,11 @@ pub const Parser = struct {
         const op: ast.Cmp = if (negate) .ne else .eq;
         var fixed: std.ArrayList(*const Node) = .empty;
         for (list) |n| if (!n.vars) try fixed.append(p.arena, n);
-        const as_array = fixed.items.len > 1;
+        // an array needs one type of the items and the operand; else each
+        // item is compared by itself
+        try fixed.append(p.arena, x);
+        const as_array = fixed.items.len > 2 and !timeAndInterval(fixed.items);
+        _ = fixed.pop();
         var r: ?*const Node = if (as_array) try p.listNode(x, op, fixed.items, negate) else null;
         for (list) |n| {
             if (as_array and !n.vars) continue;
@@ -667,10 +766,10 @@ pub const Parser = struct {
         const every = try p.arena.alloc(*const Node, list.len + 1);
         every[0] = x;
         @memcpy(every[1..], list);
-        const t = try p.common(every);
+        const t = try p.operands(every);
         if (op != .eq and op != .ne) try p.ordered(t);
         for (list) |*n| n.* = try p.coerce(n.*, t);
-        return p.node(.bool, .{ .any = .{ .arg = try p.coerce(x, t), .op = op, .list = list, .all = all } });
+        return p.node(.bool, .{ .any = .{ .arg = try p.forComparison(x, t), .op = op, .list = list, .all = all } });
     }
 
     /// `x = ANY (ARRAY[…])`, as PostgreSQL prints an `IN` list, with the
@@ -731,7 +830,10 @@ pub const Parser = struct {
             // -2147483648 is an integer, 2147483648 a bigint
             if (p.last_number) |l| if (l.node == arg and t.text[0] == '-')
                 return p.numberNode(if (l.text[0] == '-') l.text[1..] else try p.arena.print("-{s}", .{l.text}));
-            if (arg.unknown or !arg.type.isNumber()) return p.fail(if (arg.unknown or arg.type == .other) error.Unsupported else error.TypeMismatch, "a sign before something that is no number");
+            if (t.text[0] == '-' and !arg.unknown and arg.type == .interval) return p.node(.interval, .{ .neg = arg });
+            // a time negated is an interval
+            if (t.text[0] == '-' and !arg.unknown and arg.type == .time) return p.node(.interval, .{ .neg = try p.coerce(arg, .interval) });
+            if (arg.unknown or !arg.type.isNumber()) return p.fail(if (arg.type == .interval) error.Unsupported else if (arg.unknown or arg.type == .other) error.Unsupported else error.TypeMismatch, "a sign before something that is no number");
             return if (t.text[0] == '+') arg else p.node(arg.type, .{ .neg = arg });
         }
         if (t.kind == .ident and std.mem.eql(u8, t.text, "not")) {
@@ -764,6 +866,26 @@ pub const Parser = struct {
             try p.next();
             name = "character varying";
         }
+        const eq = std.mem.eql;
+        if (eq(u8, name, "timestamp") or eq(u8, name, "time") or eq(u8, name, "timestamptz") or eq(u8, name, "interval")) {
+            var places: ?u16 = null;
+            if (p.tok.kind == .lparen) {
+                try p.next();
+                places = try p.typeArg();
+                try p.need(.rparen);
+            }
+            if ((eq(u8, name, "timestamp") or eq(u8, name, "time")) and (p.word("with") or p.word("without"))) {
+                const with = p.word("with");
+                try p.next();
+                try p.needWord("time");
+                try p.needWord("zone");
+                if (with and eq(u8, name, "time")) return p.fail(error.Unsupported, "a type the module does not have");
+                name = if (eq(u8, name, "time")) "time" else if (with) "timestamptz" else "timestamp";
+            }
+            if (eq(u8, name, "interval") and p.tok.kind == .ident and fields.has(p.tok.text)) return p.fail(error.Unsupported, "an interval with fields");
+            // more places than six are six, with a warning
+            return .{ .type = ast.names.get(name).?, .mod = if (places) |n| .{ .precision = @intCast(@min(n, 6)) } else .none };
+        }
         // an array's name ends before its brackets
         const t = ast.names.get(name) orelse return p.fail(error.Unsupported, "a type the module does not have");
         var mod: ast.Mod = .none;
@@ -789,6 +911,21 @@ pub const Parser = struct {
         return .{ .type = t, .mod = mod };
     }
 
+    /// What may follow an interval's name or literal: `interval '1' hour`.
+    const fields: std.StaticStringMap(void) = .initComptime(.{ .{"year"}, .{"month"}, .{"day"}, .{"hour"}, .{"minute"}, .{"second"} });
+
+    /// The word after the current token, folded to lower case; "" for none.
+    fn peekWord(p: *const Parser, buf: []u8) []const u8 {
+        var i = p.pos;
+        while (i < p.src.len and std.mem.findScalar(u8, " \t\r\n\x0b\x0c", p.src[i]) != null) i += 1;
+        var n: usize = 0;
+        while (i < p.src.len and n < buf.len and (isIdentStart(p.src[i]) or std.ascii.isDigit(p.src[i]))) : (i += 1) {
+            buf[n] = std.ascii.toLower(p.src[i]);
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
     fn typeArg(p: *Parser) Error!u16 {
         if (p.tok.kind == .op) return p.fail(error.Unsupported, "a negative scale");
         if (p.tok.kind != .number) return p.fail(error.Syntax, "a size is a number");
@@ -804,7 +941,8 @@ pub const Parser = struct {
         const arg = if (n.unknown) try p.coerce(n, to) else n;
         if (!n.unknown and from != to) {
             const ok = from == .text or to == .text or (from.isNumber() and to.isNumber()) or
-                (from == .bool and to == .int4) or (from == .int4 and to == .bool);
+                (from == .bool and to == .int4) or (from == .int4 and to == .bool) or
+                (from.isPoint() and to.isPoint() or (from == .timestamp or from == .timestamptz or from == .interval) and to == .time or from == .time and to == .interval);
             if (!ok) return p.fail(error.TypeMismatch, "no such conversion");
         }
         if (arg.type == to and ty.mod == .none) return arg;
@@ -879,6 +1017,18 @@ pub const Parser = struct {
             try p.next();
             return p.node(.date, .today);
         }
+        const clocks: std.StaticStringMap(@FieldType(Node.Op, "clock")) = .initComptime(.{
+            .{ "current_timestamp", .now }, .{ "localtimestamp", .localtimestamp }, .{ "localtime", .localtime },
+        });
+        if (clocks.get(w)) |k| {
+            try p.next();
+            if (p.tok.kind == .lparen) return p.fail(error.Unsupported, "a clock with its precision");
+            return p.node(switch (k) {
+                .now => .timestamptz,
+                .localtimestamp => .timestamp,
+                .localtime => .time,
+            }, .{ .clock = k });
+        }
         if (eq(u8, w, "case")) return p.caseNode();
         if (eq(u8, w, "cast")) {
             try p.next();
@@ -900,12 +1050,16 @@ pub const Parser = struct {
             try p.next();
             return p.call(w);
         }
-        // `date '2026-01-01'`
-        if (p.peekByte() == '\'' and !reserved.has(w)) {
+        // `date '2026-01-01'`, `timestamp with time zone '…'`
+        var buf: [8]u8 = undefined;
+        const after = p.peekWord(&buf);
+        const zoned = (eq(u8, w, "timestamp") or eq(u8, w, "time")) and (eq(u8, after, "with") or eq(u8, after, "without"));
+        if ((p.peekByte() == '\'' or zoned) and !reserved.has(w)) {
             const ty = try p.typeName();
             if (p.tok.kind != .string) return p.fail(error.Syntax, "a literal is expected");
             const s = p.tok.text;
             try p.next();
+            if (ty.type == .interval and p.tok.kind == .ident and fields.has(p.tok.text)) return p.fail(error.Unsupported, "an interval with fields");
             return p.castNode(try p.unknownNode(.{ .text = s }), ty);
         }
         if (reserved.has(w)) return p.fail(error.Syntax, "a keyword where a value is expected");
@@ -939,7 +1093,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1025,6 +1179,10 @@ pub const Parser = struct {
                 try p.count(args, 2, 2);
                 return p.likeEscape(args[0], args[1]);
             },
+            .now, .transaction_timestamp => {
+                try p.count(args, 0, 0);
+                return p.node(.timestamptz, .{ .clock = .now });
+            },
             .left, .right => {
                 try p.count(args, 2, 2);
                 args[0] = try p.coerce(args[0], .text);
@@ -1079,6 +1237,7 @@ pub const Parser = struct {
         const n = try p.expr(Prec.none);
         try p.need(.rparen);
         if (n.unknown) return p.fail(error.Unsupported, "a literal without a type");
+        if (n.type.isTemporal() and n.type != .date) return p.fail(error.Unsupported, "EXTRACT of a timestamp, a time or an interval");
         if (n.type != .date) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "EXTRACT takes a date");
         const args = try p.arena.alloc(*const Node, 1);
         args[0] = n;

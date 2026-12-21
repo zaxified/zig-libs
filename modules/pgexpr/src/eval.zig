@@ -8,6 +8,7 @@ const BigDecimal = @import("decimal").BigDecimal;
 const datefmt = @import("datefmt");
 const unitext = @import("unitext");
 const ast = @import("ast.zig");
+const datetime = @import("datetime.zig");
 const Node = ast.Node;
 const Type = ast.Type;
 const Value = ast.Value;
@@ -22,7 +23,10 @@ pub const Error = error{
     /// A LIKE pattern that ends with its escape character: 22025.
     InvalidPattern,
     /// A value this module has no form for (`NaN`, `infinity`, a date typed
-    /// other than `yyyy-mm-dd`) or `CURRENT_DATE` without `Row.today`: ask the server.
+    /// other than `yyyy-mm-dd`), or what the caller did not give: `CURRENT_DATE`
+    /// without `Row.today` (or `now` and `time_zone`), `now()` without
+    /// `Row.now`, a time zone the session's would decide without `Row.time_zone`.
+    /// Ask the server.
     Unsupported,
     OutOfMemory,
 };
@@ -33,9 +37,29 @@ pub const Row = struct {
     /// (as a query returns it), null for NULL. A column past its end is
     /// `Unsupported`.
     values: []const ?[]const u8,
-    /// `CURRENT_DATE`, in days since 1970-01-01.
+    /// `CURRENT_DATE`, in days since 1970-01-01. Without it, the day of
+    /// `now` in `time_zone`.
     today: ?i64 = null,
+    /// `now()` and `CURRENT_TIMESTAMP`: the start of the transaction, in
+    /// microseconds since 1970-01-01 00:00 UTC.
+    now: ?i64 = null,
+    /// The session's `TimeZone` (`tz.find("Europe/Prague")`): what a
+    /// `timestamp with time zone` reads and prints in. `tz.zones` begin in
+    /// 1970; for older instants give a zone of `tz.full`.
+    time_zone: ?*const datetime.Zone = null,
 };
+
+fn dtErr(e: datetime.Error) Error {
+    return switch (e) {
+        error.OutOfRange => error.OutOfRange,
+        error.InvalidText => error.InvalidText,
+        error.Unsupported, error.NeedsZone => error.Unsupported,
+    };
+}
+
+fn zoneOf(row: Row) Error!*const datetime.Zone {
+    return row.time_zone orelse error.Unsupported;
+}
 
 /// The dates of PostgreSQL: 4714-11-24 BC to 5874897-12-31.
 const day_min = datefmt.ymdToEpochDay(-4713, 11, 24);
@@ -54,8 +78,28 @@ const blanks = " \t\r\n\x0b\x0c";
 
 // ---- text to value ---------------------------------------------------------
 
-/// The value of type `t` PostgreSQL's input function reads from `s`.
-pub fn input(a: Allocator, s: []const u8, t: Type) Error!Value {
+/// The value of type `t` PostgreSQL's input function reads from `s`;
+/// `zone` is the session's, for a `timestamptz` written without an offset.
+pub fn input(a: Allocator, s: []const u8, t: Type, zone: ?*const datetime.Zone) Error!Value {
+    return inputDt(a, s, t, zone) catch |e| switch (e) {
+        error.NeedsZone => error.Unsupported,
+        else => |x| x,
+    };
+}
+
+/// `input`, telling apart a `timestamptz` that only lacks the zone.
+pub fn inputDt(a: Allocator, s: []const u8, t: Type, zone: ?*const datetime.Zone) (Error || error{NeedsZone})!Value {
+    const x = std.mem.trim(u8, s, blanks);
+    switch (t) {
+        .timestamp => return .{ .timestamp = datetime.timestamp(x) catch |e| return dtErr(e) },
+        .timestamptz => return .{ .timestamptz = datetime.timestamptz(x, zone) catch |e| return if (e == error.NeedsZone) error.NeedsZone else dtErr(e) },
+        .time => return .{ .time = datetime.time(x) catch |e| return dtErr(e) },
+        .interval => return .{ .interval = datetime.interval(x) catch |e| return dtErr(e) },
+        else => return inputPlain(a, s, t),
+    }
+}
+
+fn inputPlain(a: Allocator, s: []const u8, t: Type) Error!Value {
     switch (t) {
         .text => return .{ .text = s },
         .bool => return .{ .bool = try inputBool(std.mem.trim(u8, s, blanks)) },
@@ -76,6 +120,7 @@ pub fn input(a: Allocator, s: []const u8, t: Type) Error!Value {
             return .{ .numeric = try inputNumeric(a, x) };
         },
         .date => return .{ .date = try inputDate(std.mem.trim(u8, s, blanks)) },
+        .timestamp, .timestamptz, .time, .interval => unreachable,
         .other => return error.Unsupported,
     }
 }
@@ -115,28 +160,15 @@ fn inputNumeric(a: Allocator, x: []const u8) Error!BigDecimal {
 /// `DateStyle` reads the same way and the server prints under ISO.
 fn inputDate(text: []const u8) Error!i64 {
     const bc = std.mem.endsWith(u8, text, " BC");
-    const x = if (bc) text[0 .. text.len - 3] else text;
-    const y = std.mem.findScalar(u8, x, '-') orelse return error.Unsupported;
-    if (y < 4 or y > 7 or x.len != y + 6 or x[y + 3] != '-') return error.Unsupported;
-    var n: [3]u32 = undefined;
-    for ([_][]const u8{ x[0..y], x[y + 1 ..][0..2], x[y + 4 ..] }, &n) |part, *out| {
-        for (part) |c| if (!std.ascii.isDigit(c)) return error.Unsupported;
-        out.* = std.fmt.parseInt(u32, part, 10) catch return error.Unsupported;
-    }
-    if (n[0] < 1 or n[1] < 1 or n[1] > 12 or n[2] < 1) return error.OutOfRange;
-    // 1 BC is the year 0
-    const year: i32 = @intCast(n[0]);
-    const day = datefmt.ymdToEpochDay(if (bc) 1 - year else year, n[1], n[2]);
-    const back = datefmt.epochDayToYmd(day);
-    if (back.month != n[1] or back.day != n[2]) return error.OutOfRange;
-    return dayInRange(day);
+    return dayInRange(datetime.date(if (bc) text[0 .. text.len - 3] else text, bc) catch |e| return dtErr(e));
 }
 
 // ---- value to text ---------------------------------------------------------
 
 /// PostgreSQL's text of a value; null for NULL. A boolean is `t` or `f`, as
-/// a query returns it (a cast to text spells it out).
-pub fn print(a: Allocator, v: Value) Error!?[]const u8 {
+/// a query returns it (a cast to text spells it out). A `timestamptz` is
+/// printed in `zone`.
+pub fn print(a: Allocator, v: Value, zone: ?*const datetime.Zone) Error!?[]const u8 {
     return switch (v) {
         .null => null,
         .bool => |b| if (b) "t" else "f",
@@ -152,6 +184,14 @@ pub fn print(a: Allocator, v: Value) Error!?[]const u8 {
             const year: u32 = @abs(if (d.year > 0) d.year else d.year - 1);
             return try a.print("{d:0>4}-{d:0>2}-{d:0>2}{s}", .{ year, d.month, d.day, if (d.year > 0) "" else " BC" });
         },
+        .timestamp => |t| try datetime.printTimestamp(a, t, null),
+        .timestamptz => |t| {
+            const z = zone orelse return error.Unsupported;
+            const off = datetime.offsetAt(t, z);
+            return try datetime.printTimestamp(a, t + off, off);
+        },
+        .time => |t| try datetime.printTime(a, t),
+        .interval => |i| try datetime.printInterval(a, i),
     };
 }
 
@@ -204,9 +244,16 @@ const Ctx = struct {
                 const s = c.row.values[i] orelse return .null;
                 // only a test for null reaches a column of another type
                 if (n.type == .other) return .{ .text = s };
-                return input(c.a, s, n.type);
+                return input(c.a, s, n.type, c.row.time_zone);
             },
-            .today => return .{ .date = try dayInRange(c.row.today orelse return error.Unsupported) },
+            .today => return .{ .date = try dayInRange(c.row.today orelse
+                datetime.dayOf(datetime.toLocal(try c.now(), try zoneOf(c.row)))) },
+            .clock => |k| {
+                const now_ = try c.now();
+                if (k == .now) return .{ .timestamptz = now_ };
+                const local = datetime.toLocal(now_, try zoneOf(c.row));
+                return if (k == .localtimestamp) .{ .timestamp = local } else .{ .time = @mod(local, datetime.usecs_per_day) };
+            },
             .cast => |x| return c.cast(try c.get(x.arg), x.arg.type, n.type, x.mod),
             .neg => |x| switch (try c.get(x)) {
                 .int => |v| return .{ .int = try inRange(std.math.negate(v) catch return error.OutOfRange, n.type) },
@@ -215,6 +262,7 @@ const Ctx = struct {
                     r.negate();
                     return .{ .numeric = r };
                 },
+                .interval => |i| return .{ .interval = datetime.negate(i) catch |e| return dtErr(e) },
                 else => return .null,
             },
             .not => |x| return switch (try c.get(x)) {
@@ -304,6 +352,12 @@ const Ctx = struct {
         }
     }
 
+    /// `Row.now` from the server's epoch.
+    fn now(c: Ctx) Error!i64 {
+        const unix = c.row.now orelse return error.Unsupported;
+        return datetime.inRange(std.math.sub(i64, unix, datetime.unix_epoch) catch return error.OutOfRange) catch |e| dtErr(e);
+    }
+
     /// Both of one type, neither null.
     fn order(c: Ctx, a: Value, b: Value) Error!std.math.Order {
         return switch (a) {
@@ -315,13 +369,49 @@ const Ctx = struct {
             // deterministic collation
             .text => |x| std.mem.order(u8, x, b.text),
             .date => |x| std.math.order(x, b.date),
+            .timestamp => |x| std.math.order(x, b.timestamp),
+            .timestamptz => |x| std.math.order(x, b.timestamptz),
+            .time => |x| std.math.order(x, b.time),
+            .interval => |x| std.math.order(x.span(), b.interval.span()),
         };
     }
 
     fn arith(c: Ctx, op: ast.Arith, a: Value, b: Value, t: Type) Error!Value {
-        if (a == .date) {
-            if (b == .date) return .{ .int = a.date - b.date };
-            return .{ .date = try dayInRange(if (op == .add) a.date + b.int else a.date - b.int) };
+        return c.arithDt(op, a, b, t) catch |e| switch (e) {
+            error.NeedsZone => error.Unsupported,
+            error.OutOfRange => error.OutOfRange,
+            error.InvalidText => error.InvalidText,
+            error.Unsupported => error.Unsupported,
+            error.DivisionByZero => error.DivisionByZero,
+            error.InvalidPattern => error.InvalidPattern,
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    }
+
+    /// The operands as the parser put them: a point in time or a time of
+    /// day first, an interval second (`date + time`: the date first).
+    fn arithDt(c: Ctx, op: ast.Arith, a: Value, b: Value, t: Type) (Error || datetime.Error)!Value {
+        const day = datetime.usecs_per_day;
+        switch (a) {
+            .date => |x| switch (b) {
+                .date => |y| return .{ .int = x - y },
+                .time => |y| return .{ .timestamp = try datetime.inRange(try datetime.dayStart(x) + if (op == .add) y else -y) },
+                else => return .{ .date = try dayInRange(if (op == .add) x + b.int else x - b.int) },
+            },
+            .timestamp => |x| switch (b) {
+                .timestamp => |y| return .{ .interval = try datetime.difference(x, y) },
+                else => return .{ .timestamp = try datetime.timestampAdd(x, if (op == .add) b.interval else try datetime.negate(b.interval)) },
+            },
+            .timestamptz => |x| switch (b) {
+                .timestamptz => |y| return .{ .interval = try datetime.difference(x, y) },
+                else => return .{ .timestamptz = try datetime.timestamptzAdd(x, if (op == .add) b.interval else try datetime.negate(b.interval), c.row.time_zone) },
+            },
+            .time => |x| switch (b) {
+                .time => |y| return .{ .interval = .{ .micros = x - y } },
+                else => return .{ .time = datetime.timeAdd(x, if (op == .add) b.interval.micros else -@rem(b.interval.micros, day)) },
+            },
+            .interval => |x| return .{ .interval = try datetime.intervalAdd(x, if (op == .add) b.interval else try datetime.negate(b.interval)) },
+            else => {},
         }
         if (a == .int) {
             const x = a.int;
@@ -360,19 +450,61 @@ const Ctx = struct {
 
     fn cast(c: Ctx, v: Value, from: Type, to: Type, mod: ast.Mod) Error!Value {
         if (v == .null) return .null;
+        if (mod == .compared) return c.castCompared(v, from, to) catch |e| switch (e) {
+            error.OutOfRange => switch (to) {
+                // past either end of the range: below or above every timestamp
+                .timestamp => .{ .timestamp = datetime.beyond(v) },
+                else => .{ .timestamptz = datetime.beyond(v) },
+            },
+            else => e,
+        };
+        const zone = c.row.time_zone;
+        const day = datetime.usecs_per_day;
         const r: Value = if (from == to or (from.isInt() and to.isInt())) v else switch (to) {
-            .text => .{ .text = if (v == .bool) (if (v.bool) "true" else "false") else (try print(c.a, v)).? },
-            .numeric => if (v == .int) .{ .numeric = BigDecimal.fromInt(c.a, v.int) catch return error.OutOfMemory } else try input(c.a, v.text, to),
+            .text => .{ .text = if (v == .bool) (if (v.bool) "true" else "false") else (try print(c.a, v, zone)).? },
+            .numeric => if (v == .int) .{ .numeric = BigDecimal.fromInt(c.a, v.int) catch return error.OutOfMemory } else try input(c.a, v.text, to, zone),
             .int2, .int4, .int8 => switch (v) {
                 .numeric => |d| .{ .int = (try scaled(c.a, d, 0, .half_up)).coeff.toInt(i64) catch return error.OutOfRange },
                 .bool => |b| .{ .int = @intFromBool(b) },
-                else => try input(c.a, v.text, to),
+                else => try input(c.a, v.text, to, zone),
             },
-            .bool => if (v == .int) .{ .bool = v.int != 0 } else try input(c.a, v.text, to),
-            .date => try input(c.a, v.text, to),
+            .bool => if (v == .int) .{ .bool = v.int != 0 } else try input(c.a, v.text, to, zone),
+            .date => switch (v) {
+                .timestamp => |t| .{ .date = datetime.dayOf(t) },
+                .timestamptz => |t| .{ .date = datetime.dayOf(datetime.toLocal(t, try zoneOf(c.row))) },
+                else => try input(c.a, v.text, to, zone),
+            },
+            .timestamp => switch (v) {
+                .date => |d| .{ .timestamp = datetime.dayStart(d) catch |e| return dtErr(e) },
+                .timestamptz => |t| .{ .timestamp = datetime.toLocal(t, try zoneOf(c.row)) },
+                else => try input(c.a, v.text, to, zone),
+            },
+            .timestamptz => switch (v) {
+                .date => |d| .{ .timestamptz = datetime.toUtc(datetime.dayStart(d) catch |e| return dtErr(e), try zoneOf(c.row)) catch |e| return dtErr(e) },
+                .timestamp => |t| .{ .timestamptz = datetime.toUtc(t, try zoneOf(c.row)) catch |e| return dtErr(e) },
+                else => try input(c.a, v.text, to, zone),
+            },
+            .time => switch (v) {
+                .timestamp => |t| .{ .time = @mod(t, day) },
+                .interval => |i| .{ .time = @mod(i.micros, day) },
+                .timestamptz => |t| .{ .time = @mod(datetime.toLocal(t, try zoneOf(c.row)), day) },
+                else => try input(c.a, v.text, to, zone),
+            },
+            .interval => switch (v) {
+                .time => |t| .{ .interval = .{ .micros = t } },
+                else => try input(c.a, v.text, to, zone),
+            },
             .other => return error.Unsupported,
         };
         switch (mod) {
+            .compared => unreachable,
+            .precision => |p| return switch (r) {
+                .timestamp => |t| .{ .timestamp = datetime.roundTimestamp(t, p) catch |e| return dtErr(e) },
+                .timestamptz => |t| .{ .timestamptz = datetime.roundTimestamp(t, p) catch |e| return dtErr(e) },
+                .time => |t| .{ .time = datetime.round(t, p, 0) },
+                .interval => |i| .{ .interval = .{ .months = i.months, .days = i.days, .micros = datetime.round(i.micros, p, 0) } },
+                else => unreachable,
+            },
             .none => return if (r == .int) .{ .int = try inRange(r.int, to) } else r,
             .length => |n| return .{ .text = prefix(r.text, n) },
             .numeric => |m| {
@@ -381,6 +513,10 @@ const Ctx = struct {
                 return .{ .numeric = d };
             },
         }
+    }
+
+    fn castCompared(c: Ctx, v: Value, from: Type, to: Type) Error!Value {
+        return c.cast(v, from, to, .none);
     }
 
     /// `lower` or `upper` of the collation's provider.

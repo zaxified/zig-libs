@@ -1,0 +1,466 @@
+// SPDX-License-Identifier: MIT
+
+//! `timestamp`, `timestamp with time zone`, `time` and `interval`: their
+//! text in `DateStyle` ISO and `IntervalStyle` postgres, and their
+//! arithmetic, after PostgreSQL's (checked against a live server).
+
+const std = @import("std");
+const datefmt = @import("datefmt");
+const tz = @import("tz");
+
+pub const Zone = tz.Zone;
+
+pub const Error = error{
+    /// 22008, 22015.
+    OutOfRange,
+    /// 22007.
+    InvalidText,
+    /// A form or a value the module does not read.
+    Unsupported,
+    /// The session's time zone is needed and the caller gave none.
+    NeedsZone,
+};
+
+pub const usecs_per_sec: i64 = 1_000_000;
+pub const usecs_per_day: i64 = 86_400 * usecs_per_sec;
+
+/// PostgreSQL's three fields, none carried into another.
+pub const Interval = struct {
+    months: i32 = 0,
+    days: i32 = 0,
+    micros: i64 = 0,
+
+    /// The value comparisons see: a month of 30 days, a day of 24 hours.
+    pub fn span(i: Interval) i128 {
+        return (@as(i128, i.months) * 30 + i.days) * usecs_per_day + i.micros;
+    }
+};
+
+/// Timestamps count microseconds from 2000-01-01 00:00, as the server's do
+/// (the wall clock for `timestamp`, UTC for `timestamptz`): from 1970 the
+/// last one, in 294276, would not fit.
+pub const epoch_day = datefmt.ymdToEpochDay(2000, 1, 1);
+/// 2000-01-01 in Unix microseconds.
+pub const unix_epoch: i64 = epoch_day * usecs_per_day;
+const ts_min = (datefmt.ymdToEpochDay(-4713, 11, 24) - epoch_day) * usecs_per_day;
+const ts_end = (datefmt.ymdToEpochDay(294277, 1, 1) - epoch_day) * usecs_per_day;
+
+pub fn inRange(t: i64) Error!i64 {
+    return if (t < ts_min or t >= ts_end) error.OutOfRange else t;
+}
+
+/// A value for a date or a timestamp `v` that left the range: one before
+/// the first timestamp or after the last, as `v` lies.
+pub fn beyond(v: anytype) i64 {
+    const late = switch (v) {
+        .date => |d| d > 0,
+        .timestamp, .timestamptz => |t| t > 0,
+        else => unreachable,
+    };
+    return if (late) ts_end else ts_min - 1;
+}
+
+/// Midnight of a day (days since 1970), as a timestamp.
+pub fn dayStart(d: i64) Error!i64 {
+    return inRange(try mul64(d - epoch_day, usecs_per_day));
+}
+
+/// The day (since 1970) of a timestamp.
+pub fn dayOf(t: i64) i64 {
+    return @divFloor(t, usecs_per_day) + epoch_day;
+}
+
+fn unixSeconds(t: i64) i64 {
+    return @divFloor(t, usecs_per_sec) + epoch_day * 86_400;
+}
+
+// ---- reading ---------------------------------------------------------------
+
+/// A date and time as written, and the offset written after it, if any.
+const Written = struct { local: i64, offset: ?i32 = null };
+
+fn digits(s: []const u8) Error!u32 {
+    if (s.len == 0) return error.Unsupported;
+    for (s) |c| if (!std.ascii.isDigit(c)) return error.Unsupported;
+    return std.fmt.parseInt(u32, s, 10) catch error.Unsupported;
+}
+
+/// `hh:mm[:ss[.ffffff]]` in microseconds; 24:00:00 is allowed, as is a 60th
+/// second.
+fn timeOfDay(s: []const u8) Error!i64 {
+    if (s.len < 5 or s[2] != ':') return error.Unsupported;
+    const h = try digits(s[0..2]);
+    const m = try digits(s[3..5]);
+    var sec: u32 = 0;
+    var frac: i64 = 0;
+    if (s.len > 5) {
+        if (s[5] != ':' or s.len < 8) return error.Unsupported;
+        sec = try digits(s[6..8]);
+        if (s.len > 8) {
+            if (s[8] != '.') return error.Unsupported;
+            const f = s[9..];
+            // more places than a microsecond would be rounded half to even
+            if (f.len == 0 or f.len > 6) return error.Unsupported;
+            frac = try digits(f);
+            for (f.len..6) |_| frac *= 10;
+        }
+    }
+    if (m > 59 or sec > 60 or h > 24) return error.OutOfRange;
+    const t = (@as(i64, h) * 3600 + @as(i64, m) * 60 + sec) * usecs_per_sec + frac;
+    if (t > usecs_per_day) return error.OutOfRange;
+    return t;
+}
+
+/// `+hh`, `+hhmm`, `+hh:mm`, `+hh:mm:ss`, `Z`, `UTC`, `GMT`: seconds east.
+fn offset(s: []const u8) Error!i32 {
+    if (std.ascii.eqlIgnoreCase(s, "z") or std.ascii.eqlIgnoreCase(s, "utc") or std.ascii.eqlIgnoreCase(s, "gmt")) return 0;
+    if (s.len < 3 or (s[0] != '+' and s[0] != '-')) return error.Unsupported;
+    const r = s[1..];
+    var h: u32 = 0;
+    var m: u32 = 0;
+    var sec: u32 = 0;
+    if (r.len == 2) {
+        h = try digits(r);
+    } else if (r.len == 4) {
+        h = try digits(r[0..2]);
+        m = try digits(r[2..4]);
+    } else if (r.len == 5 and r[2] == ':') {
+        h = try digits(r[0..2]);
+        m = try digits(r[3..5]);
+    } else if (r.len == 8 and r[2] == ':' and r[5] == ':') {
+        h = try digits(r[0..2]);
+        m = try digits(r[3..5]);
+        sec = try digits(r[6..8]);
+    } else return error.Unsupported;
+    if (h > 15 or m > 59 or sec > 59) return error.Unsupported;
+    const v: i32 = @intCast(h * 3600 + m * 60 + sec);
+    return if (s[0] == '-') -v else v;
+}
+
+/// The date of `yyyy-mm-dd` (four to seven digits of year), as days.
+pub fn date(x: []const u8, bc: bool) Error!i64 {
+    const y = std.mem.findScalar(u8, x, '-') orelse return error.Unsupported;
+    if (y < 4 or y > 7 or x.len != y + 6 or x[y + 3] != '-') return error.Unsupported;
+    var n: [3]u32 = undefined;
+    for ([_][]const u8{ x[0..y], x[y + 1 ..][0..2], x[y + 4 ..] }, &n) |part, *out| out.* = try digits(part);
+    if (n[0] < 1 or n[1] < 1 or n[1] > 12 or n[2] < 1) return error.OutOfRange;
+    // 1 BC is the year 0
+    const year: i32 = @intCast(n[0]);
+    const day = datefmt.ymdToEpochDay(if (bc) 1 - year else year, n[1], n[2]);
+    const back = datefmt.epochDayToYmd(day);
+    if (back.month != n[1] or back.day != n[2]) return error.OutOfRange;
+    return day;
+}
+
+/// `yyyy-mm-dd[ hh:mm[:ss[.f]]][offset][ BC]`, also with `T`.
+fn written(text: []const u8) Error!Written {
+    const bc = std.mem.endsWith(u8, text, " BC");
+    var s = if (bc) text[0 .. text.len - 3] else text;
+    const cut = std.mem.findAny(u8, s, " T") orelse s.len;
+    const day = try date(s[0..cut], bc);
+    // the callers check the range: of the instant, for a timestamptz
+    var r: Written = .{ .local = try mul64(day - epoch_day, usecs_per_day) };
+    if (cut == s.len) return r;
+    s = s[cut + 1 ..];
+    // the time ends where its offset begins
+    var end: usize = 0;
+    while (end < s.len and (std.ascii.isDigit(s[end]) or s[end] == ':' or s[end] == '.')) end += 1;
+    r.local += try timeOfDay(s[0..end]);
+    const rest = std.mem.trimStart(u8, s[end..], " ");
+    if (rest.len > 0) r.offset = try offset(rest);
+    return r;
+}
+
+/// `timestamp`: an offset written after it is ignored, as the server does.
+pub fn timestamp(s: []const u8) Error!i64 {
+    return inRange((try written(s)).local);
+}
+
+/// `timestamptz`: with its offset, or in `zone`. Only the instant must be in
+/// range, not the time written: in Prague `294277-01-01 00:59:59` is.
+pub fn timestamptz(s: []const u8, zone: ?*const Zone) Error!i64 {
+    const w = try written(s);
+    if (w.offset) |o| return inRange(w.local - @as(i64, o) * usecs_per_sec);
+    return inRange(try toUtc(w.local, zone orelse return error.NeedsZone));
+}
+
+pub fn time(s: []const u8) Error!i64 {
+    return timeOfDay(s);
+}
+
+const Unit = enum { micro, milli, second, minute, hour, day, week, month, year };
+
+const units: std.StaticStringMap(Unit) = .initComptime(.{
+    .{ "microsecond", .micro }, .{ "microseconds", .micro }, .{ "usec", .micro },   .{ "usecs", .micro }, .{ "us", .micro },
+    .{ "millisecond", .milli }, .{ "milliseconds", .milli }, .{ "msec", .milli },   .{ "msecs", .milli }, .{ "ms", .milli },
+    .{ "second", .second },     .{ "seconds", .second },     .{ "sec", .second },   .{ "secs", .second }, .{ "s", .second },
+    .{ "minute", .minute },     .{ "minutes", .minute },     .{ "min", .minute },   .{ "mins", .minute }, .{ "m", .minute },
+    .{ "hour", .hour },         .{ "hours", .hour },         .{ "hr", .hour },      .{ "hrs", .hour },    .{ "h", .hour },
+    .{ "day", .day },           .{ "days", .day },           .{ "d", .day },        .{ "week", .week },   .{ "weeks", .week },
+    .{ "w", .week },            .{ "month", .month },        .{ "months", .month }, .{ "mon", .month },   .{ "mons", .month },
+    .{ "year", .year },         .{ "years", .year },         .{ "yr", .year },      .{ "yrs", .year },    .{ "y", .year },
+});
+
+fn add32(a: i32, b: i64) Error!i32 {
+    return std.math.cast(i32, @as(i64, a) + b) orelse error.OutOfRange;
+}
+
+fn add64(a: i64, b: i64) Error!i64 {
+    return std.math.add(i64, a, b) catch error.OutOfRange;
+}
+
+fn mul64(a: i64, b: i64) Error!i64 {
+    return std.math.mul(i64, a, b) catch error.OutOfRange;
+}
+
+/// `n unit` pairs and one `[+-]hh:mm[:ss[.f]]`, as the server writes an
+/// interval and as people do (`1 hour`, `7 days`, `1 day 02:00:00`).
+pub fn interval(text: []const u8) Error!Interval {
+    var r: Interval = .{};
+    var it = std.mem.tokenizeAny(u8, text, " \t");
+    // each field once, as the server's field mask has it: `1 day 1 day`
+    // is no interval
+    var seen: std.EnumSet(Unit) = .empty;
+    var any = false;
+    while (it.next()) |tok| {
+        any = true;
+        const sign: i64 = if (tok[0] == '-') -1 else 1;
+        const body = if (tok[0] == '-' or tok[0] == '+') tok[1..] else tok;
+        if (std.mem.findScalar(u8, body, ':')) |colon| {
+            try claim(&seen, &.{ .hour, .minute, .second, .milli, .micro });
+            // the hours may run past a day: 25:00:00
+            if (colon == 0 or colon > 9) return error.Unsupported;
+            const h = try digits(body[0..colon]);
+            // the minutes and seconds read as a time of day after 00
+            var buf: [16]u8 = undefined;
+            const rest = body[colon..];
+            if (rest.len + 2 > buf.len) return error.Unsupported;
+            @memcpy(buf[0..2], "00");
+            @memcpy(buf[2..][0..rest.len], rest);
+            const t = try timeOfDay(buf[0 .. rest.len + 2]);
+            r.micros = try add64(r.micros, sign * try add64(try mul64(h, 3600 * usecs_per_sec), t));
+            continue;
+        }
+        const unit = units.get(it.next() orelse return error.Unsupported) orelse return error.Unsupported;
+        const point = std.mem.findScalar(u8, body, '.');
+        const n = sign * @as(i64, try digits(if (point) |p| body[0..p] else body));
+        // the fraction in millionths of the unit, with the number's sign
+        var frac: i64 = 0;
+        if (point) |p| {
+            const f = body[p + 1 ..];
+            if (f.len == 0 or f.len > 6) return error.Unsupported;
+            frac = try digits(f);
+            for (f.len..6) |_| frac *= 10;
+            frac *= sign;
+        }
+        // a fraction of a second takes its smaller fields too
+        try claim(&seen, if (frac != 0 and unit == .second) &.{ .second, .milli, .micro } else &.{unit});
+        switch (unit) {
+            .micro => {
+                if (frac != 0) return error.Unsupported;
+                r.micros = try add64(r.micros, n);
+            },
+            .milli => {
+                if (@rem(frac, 1000) != 0) return error.Unsupported;
+                r.micros = try add64(r.micros, try add64(try mul64(n, 1000), @divExact(frac, 1000)));
+            },
+            .second => r.micros = try add64(r.micros, try add64(try mul64(n, usecs_per_sec), frac)),
+            .minute => r.micros = try add64(r.micros, try add64(try mul64(n, 60 * usecs_per_sec), frac * 60)),
+            .hour => r.micros = try add64(r.micros, try add64(try mul64(n, 3600 * usecs_per_sec), frac * 3600)),
+            .day => {
+                r.days = try add32(r.days, n);
+                try spread(&r, frac);
+            },
+            .week => {
+                r.days = try add32(r.days, try mul64(n, 7));
+                try spread(&r, frac * 7);
+            },
+            .month => {
+                r.months = try add32(r.months, n);
+                // a month of 30 days
+                try spread(&r, frac * 30);
+            },
+            .year => {
+                if (frac != 0) return error.Unsupported;
+                r.months = try add32(r.months, try mul64(n, 12));
+            },
+        }
+    }
+    if (!any) return error.InvalidText;
+    return r;
+}
+
+fn claim(seen: *std.EnumSet(Unit), list: []const Unit) Error!void {
+    for (list) |u| {
+        if (seen.contains(u)) return error.InvalidText;
+        seen.insert(u);
+    }
+}
+
+/// Millionths of a day: the whole days, the rest as time.
+fn spread(r: *Interval, millionths: i64) Error!void {
+    r.days = try add32(r.days, @divTrunc(millionths, 1_000_000));
+    r.micros = try add64(r.micros, @rem(millionths, 1_000_000) * 86_400);
+}
+
+// ---- the session's time zone -----------------------------------------------
+
+/// The offset of `zone` at the UTC instant `t`, in microseconds.
+pub fn offsetAt(t: i64, zone: *const Zone) i64 {
+    return @as(i64, tz.offsetAt(zone, unixSeconds(t)).off) * usecs_per_sec;
+}
+
+/// The instant a local wall-clock time names in `zone`. A time the clocks
+/// skipped takes the offset before the change, a time they showed twice the
+/// offset after it: the later instant either way, as the server does.
+pub fn toUtc(local: i64, zone: *const Zone) Error!i64 {
+    const sec = unixSeconds(local);
+    const utc = tz.localToUtc(zone, sec, .later) catch unreachable;
+    return inRange(local - (sec - utc) * usecs_per_sec);
+}
+
+pub fn toLocal(utc: i64, zone: *const Zone) i64 {
+    return utc + offsetAt(utc, zone);
+}
+
+// ---- printing --------------------------------------------------------------
+
+fn writeTime(w: *std.Io.Writer, t: i64) std.Io.Writer.Error!void {
+    const s = @divTrunc(t, usecs_per_sec);
+    try w.print("{d:0>2}:{d:0>2}:{d:0>2}", .{ @as(u64, @intCast(@divTrunc(s, 3600))), @as(u64, @intCast(@mod(@divTrunc(s, 60), 60))), @as(u64, @intCast(@mod(s, 60))) });
+    try fraction(w, @intCast(@mod(t, usecs_per_sec)));
+}
+
+fn fraction(w: *std.Io.Writer, f: u64) std.Io.Writer.Error!void {
+    if (f == 0) return;
+    var buf: [6]u8 = undefined;
+    _ = std.fmt.bufPrint(&buf, "{d:0>6}", .{f}) catch unreachable;
+    try w.print(".{s}", .{std.mem.trimEnd(u8, &buf, "0")});
+}
+
+/// `2026-01-01 10:00:00[.5][+01][ BC]`.
+pub fn printTimestamp(a: std.mem.Allocator, local: i64, off: ?i64) error{OutOfMemory}![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    const d = datefmt.epochDayToYmd(dayOf(local));
+    const year: u32 = @abs(if (d.year > 0) d.year else d.year - 1);
+    w.print("{d:0>4}-{d:0>2}-{d:0>2} ", .{ year, d.month, d.day }) catch return error.OutOfMemory;
+    writeTime(w, @mod(local, usecs_per_day)) catch return error.OutOfMemory;
+    if (off) |o| {
+        const s = @divTrunc(o, usecs_per_sec);
+        const v: u64 = @abs(s);
+        w.print("{c}{d:0>2}", .{ @as(u8, if (s < 0) '-' else '+'), v / 3600 }) catch return error.OutOfMemory;
+        if (v % 3600 != 0) w.print(":{d:0>2}", .{v / 60 % 60}) catch return error.OutOfMemory;
+        if (v % 60 != 0) w.print(":{d:0>2}", .{v % 60}) catch return error.OutOfMemory;
+    }
+    if (d.year <= 0) w.writeAll(" BC") catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+pub fn printTime(a: std.mem.Allocator, t: i64) error{OutOfMemory}![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    writeTime(&out.writer, t) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+/// `IntervalStyle` postgres: `1 year 2 mons -3 days +04:05:06.5`.
+pub fn printInterval(a: std.mem.Allocator, i: Interval) error{OutOfMemory}![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    const w = &out.writer;
+    var zero = true;
+    var before = false;
+    const parts = [_]struct { i64, []const u8 }{
+        .{ @divTrunc(i.months, 12), "year" },
+        .{ @rem(i.months, 12), "mon" },
+        .{ i.days, "day" },
+    };
+    for (parts) |p| {
+        if (p[0] == 0) continue;
+        w.print("{s}{s}{d} {s}{s}", .{ if (zero) "" else " ", if (before and p[0] > 0) "+" else "", p[0], p[1], if (p[0] != 1) "s" else "" }) catch return error.OutOfMemory;
+        before = p[0] < 0;
+        zero = false;
+    }
+    if (zero or i.micros != 0) {
+        const minus = i.micros < 0;
+        const t: u64 = @abs(i.micros);
+        const s = t / 1_000_000;
+        w.print("{s}{s}{d:0>2}:{d:0>2}:{d:0>2}", .{ if (zero) "" else " ", if (minus) "-" else if (before) "+" else "", s / 3600, s / 60 % 60, s % 60 }) catch return error.OutOfMemory;
+        fraction(w, t % 1_000_000) catch return error.OutOfMemory;
+    }
+    return out.toOwnedSlice();
+}
+
+// ---- computing -------------------------------------------------------------
+
+/// `t` (a wall clock) moved by the months and days of `i`, the day of the
+/// month cut to the month's last.
+fn calendar(t: i64, months: i32, days: i32) Error!i64 {
+    var day = dayOf(t);
+    const tod = @mod(t, usecs_per_day);
+    if (months != 0) {
+        const d = datefmt.epochDayToYmd(day);
+        const m0: i64 = @as(i64, d.year) * 12 + (d.month - 1) + months;
+        const y: i32 = std.math.cast(i32, @divFloor(m0, 12)) orelse return error.OutOfRange;
+        if (y < -4713 or y > 294276) return error.OutOfRange;
+        const m: u32 = @intCast(@mod(m0, 12) + 1);
+        day = datefmt.ymdToEpochDay(y, m, @min(d.day, datefmt.daysInMonth(y, m)));
+    }
+    day += days;
+    return inRange(try add64(try dayStart(day), tod));
+}
+
+pub fn timestampAdd(t: i64, i: Interval) Error!i64 {
+    return inRange(try add64(try calendar(t, i.months, i.days), i.micros));
+}
+
+/// In `zone`'s calendar: months, then days, each step read back in the zone.
+pub fn timestamptzAdd(t: i64, i: Interval, zone: ?*const Zone) Error!i64 {
+    var r = t;
+    if (i.months != 0 or i.days != 0) {
+        const z = zone orelse return error.NeedsZone;
+        if (i.months != 0) r = try toUtc(try calendar(toLocal(r, z), i.months, 0), z);
+        if (i.days != 0) r = try toUtc(try calendar(toLocal(r, z), 0, i.days), z);
+    }
+    return inRange(try add64(r, i.micros));
+}
+
+pub fn negate(i: Interval) Error!Interval {
+    return .{
+        .months = std.math.negate(i.months) catch return error.OutOfRange,
+        .days = std.math.negate(i.days) catch return error.OutOfRange,
+        .micros = std.math.negate(i.micros) catch return error.OutOfRange,
+    };
+}
+
+pub fn intervalAdd(x: Interval, y: Interval) Error!Interval {
+    return .{
+        .months = std.math.add(i32, x.months, y.months) catch return error.OutOfRange,
+        .days = std.math.add(i32, x.days, y.days) catch return error.OutOfRange,
+        .micros = try add64(x.micros, y.micros),
+    };
+}
+
+/// The difference of two instants: whole days and the rest, of one sign.
+pub fn difference(x: i64, y: i64) Error!Interval {
+    const d = std.math.sub(i64, x, y) catch return error.OutOfRange;
+    return .{ .days = std.math.cast(i32, @divTrunc(d, usecs_per_day)) orelse return error.OutOfRange, .micros = @rem(d, usecs_per_day) };
+}
+
+pub fn timeAdd(t: i64, us: i64) i64 {
+    return @mod(@rem(t, usecs_per_day) + @rem(us, usecs_per_day), usecs_per_day);
+}
+
+/// A typmod's places of a second: half away from zero, around `around`
+/// (the server's epoch for a timestamp).
+pub fn round(t: i64, places: u8, around: i64) i64 {
+    if (places >= 6) return t;
+    var scale: i64 = 1;
+    for (places..6) |_| scale *= 10;
+    const x = t - around;
+    const r = if (x >= 0) @divTrunc(x + @divTrunc(scale, 2), scale) * scale else -@divTrunc(-x + @divTrunc(scale, 2), scale) * scale;
+    return r + around;
+}
+
+pub fn roundTimestamp(t: i64, places: u8) Error!i64 {
+    return inRange(round(t, places, 0));
+}

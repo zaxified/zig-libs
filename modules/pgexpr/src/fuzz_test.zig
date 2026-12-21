@@ -19,9 +19,10 @@ const testing = std.testing;
 const testkit = @import("testkit");
 const pgexpr = @import("root.zig");
 const eval = @import("eval.zig");
+const tz = @import("tz");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns };
+const Label = enum { raw, tokens, built, refused, accepted, failed, null_value, value, boolean, number, text, date, division_by_zero, out_of_range, invalid_text, raw_row, reads_columns, temporal, no_zone };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -39,6 +40,10 @@ const cols = [_]pgexpr.Column{
     .{ .name = "t", .type = .text },
     .{ .name = "d", .type = .date },
     .{ .name = "o", .type = .other },
+    .{ .name = "ts", .type = .timestamp },
+    .{ .name = "tz", .type = .timestamptz },
+    .{ .name = "tm", .type = .time },
+    .{ .name = "iv", .type = .interval },
 };
 
 const samples = [cols.len][]const []const u8{
@@ -50,21 +55,26 @@ const samples = [cols.len][]const []const u8{
     &.{ "", "abc", " a%b_\\ ", "k\u{16F}\u{148}", "12", "\xff\xc3" },
     &.{ "2026-01-31", "0001-01-01", "0044-03-15 BC", "5874897-12-31", "4714-11-24 BC" },
     &.{ "2026-01-01 10:00:00+00", "{1,2}" },
+    &.{ "2026-03-29 02:30:00", "0044-03-15 10:00:00.5 BC", "294276-12-31 23:59:59.999999", "4714-11-24 00:00:00 BC", "2000-01-01 00:00:00" },
+    &.{ "2026-10-25 02:30:00+01", "2026-03-29 01:59:59.999999+00", "1900-01-01 00:00:00+00:57:44", "294276-12-31 23:59:59+00" },
+    &.{ "00:00:00", "24:00:00", "12:34:56.789" },
+    &.{ "1 day", "-1 days +02:00:00", "1 year 2 mons -3 days 04:05:06.5", "00:00:00", "-178000000 years" },
 };
 
 const tokens = [_][]const u8{
-    "b",   "s",   "i",     "l",        "n",     "t",    "d",       "o",    "x",            "1",    "0",    "2.50", "1e3", "'abc'", "'2026-01-31'", "E'\\\\'", "\"b\"", "(",     ")",        "[",     "]",     ",",       "+",     "-",    "*",    "/",    "%",
-    "||",  "=",   "<>",    "<",        ">=",    "~~",   "::",      "int",  "numeric(5,2)", "text", "date", "and",  "or",  "not",   "is",           "null",    "true",  "false", "distinct", "from",  "in",    "between", "like",  "case", "when", "then", "else",
-    "end", "any", "array", "coalesce", "round", "left", "extract", "year", "current_date", "cast", "as",   "trim", "--",  "/*",    "*/",           ";",       "$1",    "ilike", "escape",   "lower", "upper", "~~*",     "'A!%'", "'!'",
+    "b",   "s",     "i",        "l",        "n",                  "t",         "d",       "o",    "x",            "1",              "0",           "2.50", "1e3", "'abc'", "'2026-01-31'", "E'\\\\'", "\"b\"", "(",     ")",        "[",     "]",     ",",       "+",     "-",    "*",    "/",    "%",
+    "||",  "=",     "<>",       "<",        ">=",                 "~~",        "::",      "int",  "numeric(5,2)", "text",           "date",        "and",  "or",  "not",   "is",           "null",    "true",  "false", "distinct", "from",  "in",    "between", "like",  "case", "when", "then", "else",
+    "end", "any",   "array",    "coalesce", "round",              "left",      "extract", "year", "current_date", "cast",           "as",          "trim", "--",  "/*",    "*/",           ";",       "$1",    "ilike", "escape",   "lower", "upper", "~~*",     "'A!%'", "'!'",  "ts",   "tz",   "tm",
+    "iv",  "now()", "interval", "'1 hour'", "'2026-03-29 02:30'", "timestamp", "with",    "time", "zone",         "localtimestamp", "timestamptz",
 };
 
-const Kind = enum { bool, int, num, text, date };
+const Kind = enum { bool, int, num, text, date, ts };
 
 /// An expression the grammar allows; most of them compile.
 fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.Error!void {
     if (depth == 0) return leaf(src, w, kind);
     const d = depth - 1;
-    const any: Kind = @fromBackingInt(@intCast(src.index(5)));
+    const any: Kind = @fromBackingInt(@intCast(src.index(6)));
     switch (src.index(8)) {
         0 => return leaf(src, w, kind),
         1 => {
@@ -85,7 +95,7 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
         else => {},
     }
     switch (kind) {
-        .bool => switch (src.index(7)) {
+        .bool => switch (src.index(8)) {
             0 => try infix(src, w, &.{ " = ", " <> ", " is distinct from ", " is not distinct from " }, any, any, d),
             1 => try infix(src, w, &.{ " < ", " <= ", " > ", " >= " }, .num, .int, d),
             2 => try infix(src, w, &.{ " and ", " or " }, .bool, .bool, d),
@@ -98,6 +108,7 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(if (src.value(bool)) " is null" else " is not null");
             },
             5 => try infix(src, w, &.{ " like ", " not like ", " ~~ ", " ilike ", " not ilike ", " ~~* " }, .text, .text, d),
+            6 => try infix(src, w, &.{ " < ", " = ", " >= ", " is distinct from " }, .ts, if (src.value(bool)) .ts else .date, d),
             else => {
                 try operand(src, w, any, d);
                 try w.writeAll(if (src.value(bool)) " in (" else " not in (");
@@ -150,6 +161,21 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll(if (src.value(bool)) "::text" else "::varchar(3)");
             },
         },
+        .ts => switch (src.index(3)) {
+            0 => {
+                try operand(src, w, .ts, d);
+                const ivs = [_][]const u8{ " + interval '1 day'", " - interval '1 mon -2 hours'", " + iv", " - iv", " + '90 minutes'", " - interval '1 year 0.5 seconds'" };
+                try w.writeAll(ivs[src.index(ivs.len)]);
+            },
+            1 => {
+                try operand(src, w, .date, d);
+                try w.writeAll(if (src.value(bool)) "::timestamp" else "::timestamptz(0)");
+            },
+            else => {
+                try operand(src, w, .text, d);
+                try w.writeAll(if (src.value(bool)) "::timestamptz" else "::timestamp(3)");
+            },
+        },
         .date => switch (src.index(2)) {
             0 => try infix(src, w, &.{ " + ", " - " }, .date, .int, d),
             else => {
@@ -167,6 +193,7 @@ fn leaf(src: anytype, w: *std.Io.Writer, kind: Kind) std.Io.Writer.Error!void {
         .num => &.{ "n", "0.5", "1e30", "0.000001", "99999999999999999999" },
         .text => &.{ "t", "''::text", "'a%'::text", "'2026-02-28'::text", "'17'::text" },
         .date => &.{ "d", "current_date", "date '2024-02-29'" },
+        .ts => &.{ "ts", "tz", "now()", "localtimestamp", "timestamptz '2026-03-29 02:30'", "timestamp '2026-10-25 02:30:00.5'", "tm + d" },
     };
     try w.writeAll(of[src.index(of.len)]);
 }
@@ -220,7 +247,7 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         else => {
             var w: std.Io.Writer = .fixed(&buf);
             // what does not fit ends in the middle: one more text to refuse
-            build(src, &w, @fromBackingInt(@intCast(src.index(5))), @intCast(src.index(5))) catch {};
+            build(src, &w, @fromBackingInt(@intCast(src.index(6))), @intCast(src.index(5))) catch {};
             text = w.buffered();
             mark(.built);
         },
@@ -233,7 +260,14 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     for (&values, samples, &row_buf) |*v, of, *b| {
         v.* = if (src.index(4) == 0) null else if (raw_row) b[0..src.slice(b)] else of[src.index(of.len)];
     }
-    const row: pgexpr.Row = .{ .values = &values, .today = src.valueRangeAtMost(i64, -800_000, 3_000_000) };
+    const zone = if (src.index(4) == 0) null else tz.full.find("Europe/Prague").?;
+    if (zone == null) mark(.no_zone);
+    const row: pgexpr.Row = .{
+        .values = &values,
+        .today = if (src.value(bool)) src.valueRangeAtMost(i64, -800_000, 3_000_000) else null,
+        .now = src.valueRangeAtMost(i64, -2_000_000_000_000_000, 4_000_000_000_000_000),
+        .time_zone = zone,
+    };
 
     var diag: pgexpr.Diagnostic = .{};
     var e = pgexpr.compile(gpa, text, &cols, &diag) catch |err| {
@@ -257,7 +291,7 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
     for (&others, 0..) |*v, i| if (std.mem.findScalar(u32, e.columns, @intCast(i)) == null) {
         v.* = "?";
     };
-    const row2: pgexpr.Row = .{ .values = &others, .today = row.today };
+    const row2: pgexpr.Row = .{ .values = &others, .today = row.today, .now = row.now, .time_zone = row.time_zone };
     const wrapped = try arena.print("( {s}\n)", .{text});
 
     const v = got catch |err| {
@@ -280,6 +314,7 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .int, .numeric => mark(.number),
         .text => mark(.text),
         .date => mark(.date),
+        .timestamp, .timestamptz, .time, .interval => mark(.temporal),
     }
     const fits = switch (v) {
         .null => true,
@@ -293,14 +328,19 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
         .numeric => |x| e.type == .numeric and x.exponent <= 0,
         .text => e.type == .text or e.type == .other,
         .date => e.type == .date,
+        .timestamp => e.type == .timestamp,
+        .timestamptz => e.type == .timestamptz,
+        .time => |x| e.type == .time and x >= 0 and x <= 86_400_000_000,
+        .interval => e.type == .interval,
     };
     if (!fits) return error.ValueIsNotOfItsType;
 
-    const shown = try eval.print(arena, v);
+    // without the session's zone a timestamptz has no text
+    const shown = eval.print(arena, v, row.time_zone) catch |err| return if (err == error.Unsupported and v == .timestamptz and row.time_zone == null) {} else err;
     if (!same(shown, try again(gpa, arena, wrapped, row2))) return error.DiffersInParentheses;
     if (shown) |s| if (v != .null and e.type != .other) {
         mark(.value);
-        const back = try eval.print(arena, try eval.input(arena, s, e.type));
+        const back = try eval.print(arena, try eval.input(arena, s, e.type, row.time_zone), row.time_zone);
         if (!same(shown, back)) return error.ValueDoesNotReadBack;
     };
     const is_null = try arena.print("({s}\n) is null", .{text});

@@ -377,7 +377,7 @@ pub const module_list = [_]Module{
     .{ .name = "spayd", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // Short Payment Descriptor: the text of Czech/Slovak payment QR codes
     .{ .name = "plural", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // CLDR plural rules: the cardinal and ordinal category of a number in a language
     .{ .name = "inputmask", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // Access InputMask pattern masks and a field's overtype editing state
-    .{ .name = "pgexpr", .libs = &.{"net"}, .deps = &.{ "decimal", "datefmt", "unitext" }, .test_deps = &.{"testkit"} }, // a subset of PostgreSQL scalar expressions computed on the client; decimal: numeric; datefmt: the calendar; unitext: lower, upper, ILIKE
+    .{ .name = "pgexpr", .libs = &.{"net"}, .deps = &.{ "decimal", "datefmt", "unitext", "tz" }, .test_deps = &.{"testkit"} }, // a subset of PostgreSQL scalar expressions computed on the client; decimal: numeric; datefmt: the calendar; unitext: lower, upper, ILIKE; tz: the session time zone
     .{ .name = "argsafe", .libs = &.{"os"}, .test_deps = &.{"testkit"} },
     .{ .name = "sessions", .libs = &.{"web"}, .deps = &.{ "router", "http", "cookies", "ramcache", "entropy", "kv", "clock" }, .test_deps = &.{"testkit"} },
     .{ .name = "jobqueue", .libs = &.{"storage"}, .deps = &.{ "kv", "clock" } },

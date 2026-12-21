@@ -22,6 +22,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const parse = @import("parse.zig");
 const eval = @import("eval.zig");
+const tz = @import("tz");
 
 pub const meta = .{
     .doc = "A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server",
@@ -31,7 +32,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "PostgreSQL's expression evaluation (parse_expr.c's type resolution, numeric.c, like_match.c), checked against a live server",
-    .deps = .{ "decimal", "datefmt", "unitext" },
+    .deps = .{ "decimal", "datefmt", "unitext", "tz" },
 };
 
 pub const Type = ast.Type;
@@ -71,7 +72,7 @@ pub const Expr = struct {
     /// The value as the server would return it in text; null for NULL, `t`
     /// and `f` for booleans.
     pub fn text(e: *const Expr, arena: Allocator, row: Row) EvalError!?[]const u8 {
-        return eval.print(arena, try e.value(arena, row));
+        return eval.print(arena, try e.value(arena, row), row.time_zone);
     }
 
     /// As `WHERE` reads a condition: NULL is not true. False for a value
@@ -165,7 +166,7 @@ fn bounds(a: Allocator, n: *const ast.Node, idx: u32, slots: u32, b: *Bounds) Al
             if (other.vars) return false;
             const v = eval.run(a, other, slots, .{ .values = &.{} }, .simple) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
             if (v == .null) return false;
-            const text = (eval.print(a, v) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
+            const text = (eval.print(a, v, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
             const bound: Bound = .{ .text = text, .type = other.type, .inclusive = x.op != .lt and x.op != .gt };
             const op: ast.Cmp = if (left) x.op else switch (x.op) {
                 .lt => .gt,
@@ -201,7 +202,7 @@ fn tighter(a: Allocator, end: *?Bound, new: Bound, v: ast.Value, inward: std.mat
         end.* = new;
         return true;
     };
-    const ov = eval.input(a, old.text, old.type) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    const ov = eval.input(a, old.text, old.type, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
     const o = eval.order(a, v, ov) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
     if (o == inward or (o == .eq and !new.inclusive)) end.* = new;
     return true;
@@ -394,6 +395,102 @@ test "the range a CHECK allows a column" {
             gpa.free(b.max.?.text);
         }
     }.run, .{&bcols});
+}
+
+test "rules over timestamps, with the caller's clock and time zone" {
+    // definitions and answers of PostgreSQL 17.12, TimeZone Europe/Prague
+    const hcols = [_]Column{
+        .{ .name = "changed_at", .type = .of("timestamp with time zone") },
+        .{ .name = "started_at", .type = .of("timestamp without time zone") },
+        .{ .name = "ended_at", .type = .of("timestamp(0) without time zone") },
+        .{ .name = "due", .type = .date },
+        .{ .name = "at", .type = .of("time without time zone") },
+        .{ .name = "span", .type = .of("interval") },
+    };
+    const prague = tz.find("Europe/Prague").?;
+    // 2026-03-30 10:00:00+02, after the change to summer time
+    const now: i64 = 1_774_857_600_000_000;
+    const row: Row = .{
+        .values = &.{ "2026-03-28 10:00:00+01", "2026-03-30 08:00:00", "2026-03-30 07:59:59", "2026-03-30", "17:00:00", "08:00:00.000001" },
+        .now = now,
+        .time_zone = prague,
+    };
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "CHECK ((changed_at > (CURRENT_DATE - 7)))", "t" },
+        .{ "CHECK ((changed_at < (now() - '01:00:00'::interval)))", "t" },
+        .{ "CHECK ((ended_at >= started_at))", "f" },
+        .{ "CHECK ((span <= '08:00:00'::interval))", "f" },
+        .{ "CHECK ((changed_at <= CURRENT_TIMESTAMP))", "t" },
+        .{ "CHECK ((started_at < LOCALTIMESTAMP))", "t" },
+        .{ "CHECK (((at >= '08:00:00'::time without time zone) AND (at <= '17:00:00'::time without time zone)))", "t" },
+        .{ "CHECK (((started_at)::date = due))", "t" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (cases) |c| {
+        var e = try compile(testing.allocator, checkCondition(c[0]).?, &hcols, null);
+        defer e.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try testing.expectEqualStrings(c[1], (try e.text(a, row)).?);
+    }
+    const values = [_]struct { []const u8, []const u8 }{
+        .{ "now()", "2026-03-30 10:00:00+02" },
+        .{ "transaction_timestamp()", "2026-03-30 10:00:00+02" },
+        .{ "CURRENT_DATE", "2026-03-30" },
+        .{ "LOCALTIMESTAMP", "2026-03-30 10:00:00" },
+        .{ "LOCALTIME", "10:00:00" },
+        .{ "now() - changed_at", "1 day 23:00:00" },
+        // a day in the zone's calendar is 23 hours across the change
+        .{ "changed_at + interval '1 day'", "2026-03-29 10:00:00+02" },
+        .{ "changed_at + interval '24 hours'", "2026-03-29 11:00:00+02" },
+        .{ "'2026-03-29 02:30'::timestamptz", "2026-03-29 03:30:00+02" },
+        .{ "'2026-10-25 02:30'::timestamptz", "2026-10-25 02:30:00+01" },
+        .{ "due + at", "2026-03-30 17:00:00" },
+        .{ "ended_at - started_at", "-00:00:01" },
+        // the range is the instant's: the wall clock may be past its last year
+        .{ "'294276-12-31 23:59:59+00'::timestamptz", "294277-01-01 00:59:59+01" },
+        .{ "'294277-01-01 00:59:59'::timestamptz", "294277-01-01 00:59:59+01" },
+    };
+    for (values) |c| {
+        var e = try compile(testing.allocator, c[0], &hcols, null);
+        defer e.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try testing.expectEqualStrings(c[1], (try e.text(a, row)).?);
+    }
+    // a literal past the range is refused when compiled, as the server's parser does
+    for ([_][]const u8{ "'294277-01-01 01:00:00+01'::timestamptz", "'294277-01-01 00:59:59'::timestamp" }) |src|
+        try testing.expectError(error.InvalidLiteral, compile(testing.allocator, src, &hcols, null));
+    // what the caller did not give is the server's to answer
+    for ([_]struct { []const u8, Row }{
+        .{ "now()", .{ .values = row.values, .time_zone = prague } },
+        .{ "CURRENT_DATE", .{ .values = row.values, .time_zone = prague } },
+        .{ "CURRENT_DATE", .{ .values = row.values, .now = now } },
+        .{ "LOCALTIMESTAMP", .{ .values = row.values, .now = now } },
+        .{ "changed_at", .{ .values = row.values } },
+        .{ "changed_at > due", .{ .values = row.values } },
+        .{ "changed_at + interval '1 day'", .{ .values = row.values } },
+        .{ "'2026-01-01 10:00'::timestamptz", .{ .values = row.values } },
+    }) |c| {
+        var e = try compile(testing.allocator, c[0], &hcols, null);
+        defer e.deinit(testing.allocator);
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        try testing.expectError(error.Unsupported, e.text(a, c[1]));
+    }
+    // an offset written, or an hour that is no matter of the calendar, needs no zone
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "changed_at > '2026-03-28 08:00:00+00'", "t" },
+        .{ "changed_at + interval '1 hour' = '2026-03-28 11:00:00+01'", "t" },
+        .{ "now() > changed_at", "t" },
+    }) |c| {
+        var e = try compile(testing.allocator, c[0], &hcols, null);
+        defer e.deinit(testing.allocator);
+        try testing.expectEqualStrings(c[1], (try e.text(a, .{ .values = row.values, .now = now })).?);
+    }
+    // CURRENT_DATE given outright wins over the clock
+    var day = try compile(testing.allocator, "CURRENT_DATE", &hcols, null);
+    defer day.deinit(testing.allocator);
+    try testing.expectEqualStrings("2024-10-04", (try day.text(a, .{ .values = row.values, .today = 20_000, .now = now, .time_zone = prague })).?);
 }
 
 test "the constraint definitions of other kinds have no condition" {

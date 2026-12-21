@@ -2,14 +2,14 @@
 
 **A subset of PostgreSQL's scalar expressions, compiled against a record's columns and computed
 on the client with the server's results**: three-valued logic, `numeric` arithmetic with its
-display scales and half-away rounding, integers that overflow where the server's do, dates,
+display scales and half-away rounding, integers that overflow where the server's do, dates, timestamps,
 `CASE`, `IN`, `BETWEEN`, `LIKE`, `ILIKE`, `lower`, `upper`, `COALESCE`, and the text `pg_get_constraintdef` prints. What it
 does not know it refuses, so the caller leaves that rule to the server.
 
 - **Model after:** PostgreSQL's parser and executor (type resolution, `numeric`, `LIKE`),
   version 17. **Platform:** any. **Role:** util. **Concurrency:** reentrant (a compiled `Expr`
   may be computed by several threads at once). **Deps:** `decimal` (`numeric`), `datefmt` (the
-  calendar), `unitext` (the case of letters).
+  calendar), `unitext` (the case of letters), `tz` (the session's time zone).
 - **Status: in development** (a new module; its first consumer is a business UI's forms).
 
 ## Use
@@ -19,7 +19,7 @@ const pgexpr = @import("pgexpr");
 
 const columns = [_]pgexpr.Column{
     .{ .name = "paid", .type = .of("boolean") },
-    .{ .name = "paid_at", .type = .of("timestamp with time zone") }, // .other: only IS NULL
+    .{ .name = "paid_at", .type = .of("timestamp with time zone") },
     .{ .name = "qty", .type = .of("integer") },
     .{ .name = "price", .type = .of("numeric(12,2)") },
 };
@@ -56,14 +56,25 @@ not). Errors while computing are the server's (`DivisionByZero`, `OutOfRange`, `
 `InvalidPattern`) or `Unsupported`: a value the module has no form for (`NaN`, `infinity`, a
 date typed other than `yyyy-mm-dd`).
 
+**The clock and the time zone are the caller's:** `Row.now` (Unix microseconds, UTC) gives `now()`,
+`CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `LOCALTIME` and `CURRENT_DATE`; `Row.time_zone` (a `tz.Zone`, the session's
+`TimeZone`) reads and prints `timestamptz` and adds days and months to it in the zone's calendar. Without them,
+what needs them is `Unsupported`. `tz.find` knows each zone from 1970 on; for older instants the server's answers
+need `tz.full.find`.
+
+```zig
+const row: pgexpr.Row = .{ .values = …, .now = unix_us, .time_zone = tz.find("Europe/Prague").? };
+// CHECK ((changed_at > (CURRENT_DATE - 7)))   CHECK ((changed_at < (now() - '01:00:00'::interval)))
+```
+
 ## What it reads
 
 | | |
 |---|---|
-| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric(p,s)`, `text`, `varchar(n)`, `date`; a column of any other type only under `IS [NOT] NULL` |
+| Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric(p,s)`, `text`, `varchar(n)`, `date`, `timestamp(p)`, `timestamptz(p)`, `time(p)`, `interval`; a column of any other type only under `IS [NOT] NULL` |
 | Operators | `+ - * / %`, `= <> != < <= > >=`, `\|\|`, `AND OR NOT`, `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `[NOT] BETWEEN`, `[NOT] IN (…)`, `op ANY/ALL (ARRAY[…])`, `[NOT] LIKE`, `[NOT] ILIKE`, `… ESCAPE e`, `~~`, `!~~`, `~~*`, `!~~*` |
-| Forms | `CASE` (both), `CAST(x AS t)`, `x::t`, `t 'literal'`, `'…'`, `E'…'`, comments |
-| Functions | `coalesce nullif greatest least abs round trunc ceil ceiling floor mod length btrim ltrim rtrim trim left right lower upper like_escape extract` (of a date), `CURRENT_DATE` |
+| Forms | `CASE` (both), `CAST(x AS t)`, `x::t`, `t 'literal'`, `'…'`, `E'…'`, comments; `date ± integer`, `date + time`, `± interval`, the difference of two timestamps |
+| Functions | `coalesce nullif greatest least abs round trunc ceil ceiling floor mod length btrim ltrim rtrim trim left right lower upper like_escape extract` (of a date), `now transaction_timestamp`, `CURRENT_DATE CURRENT_TIMESTAMP LOCALTIMESTAMP LOCALTIME` |
 
 **The case of letters** (`lower`, `upper`, `ILIKE`) depends on the provider of the database's collation, which
 the text does not say: `compileWith(…, .{ .case_mapping = … }, …)` with `.simple` (a libc locale, the default, and
@@ -74,8 +85,8 @@ in a newer Unicode keeps its case there.
 **A text column whose collation is nondeterministic** (`pg_collation.collisdeterministic` false) must be
 given as `.other`: `Type.of` sees only the type's name, and such a collation calls different texts equal.
 
-Refused, not guessed: an order of texts (`t < 'b'`: it depends on the collation), floats,
-timestamps, regular expressions, `SIMILAR TO`, subqueries, aggregates, other functions.
+Refused, not guessed: an order of texts (`t < 'b'`: it depends on the collation), floats, `time with time
+zone`, `interval` times a number, `extract`/`date_trunc` of a timestamp, zone names in literals, regular expressions, `SIMILAR TO`, subqueries, aggregates, other functions.
 
 ## Verify
 

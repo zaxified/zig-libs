@@ -60,8 +60,21 @@ rule the client cannot compute is simply not checked early.
 - **`char(n)` is `other`:** its comparisons ignore trailing blanks.
 - **Values are PostgreSQL's text form**, both ways; a date only `yyyy-mm-dd` (also `… BC` and
   longer years), because any other form depends on `DateStyle`.
-- **`CURRENT_DATE` is the caller's** (`Row.today`): the module reads no clock. The server's is
-  the session time zone's day.
+- **The clock and the time zone are the caller's** (`Row.now`, Unix microseconds UTC; `Row.time_zone`, a
+  `tz.Zone`): the module reads neither. `now()`, `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`, `LOCALTIME` and
+  `CURRENT_DATE` come from them (`Row.today`, when given, wins for the date); what needs a missing one is
+  `Unsupported` when computed (a `timestamptz` read or printed, a literal without an offset, a day added to a
+  `timestamptz`), not when compiled. An hour that does not exist in the zone is read as the later instant, an
+  hour that exists twice too, as the server does.
+- **`timestamp`, `timestamptz`, `time`, `interval`** (consumer request 2026-12-19): microseconds since
+  2000-01-01 as the server counts them, its range (4713 BC to 294276 AD), its text with `IntervalStyle`
+  postgres. `timestamptz ± interval` steps months, then days in the zone's calendar, then the microseconds
+  (`+ interval '1 day'` across the change to summer time is 23 hours, `'24 hours'` is 24). An `interval` is
+  compared by its span with 30-day months. `time` becomes an `interval` beside an operator that wants one, but
+  `CASE`, `COALESCE` and `greatest` do not mix them (42804) and `time + time` is ambiguous (42725), as on the
+  server. A date compared with a timestamp out of the other's range is beyond every value of it, no error.
+  An interval is read with each unit once, fractions spread to the smaller units (`1.5 days` is `1 day
+  12:00:00`); `@`, ISO 8601, `ago` and a fraction of years are `Unsupported`.
 - **The range of a column** (`columnBounds`, consumer request 2026-12-20; schema tools derive a field's range
   this way): read off the compiled tree, not the text, so every form the server prints (`(s)::numeric > 0.5`,
   `('-10'::integer)::numeric`, `0 < s`, `BETWEEN`) gives the same answer. Only comparisons of the column with
@@ -85,13 +98,16 @@ than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc`
 
 ## Anchoring
 
-`src/testdata/vectors.tsv` holds 4,352 answers of a live PostgreSQL server (17.12) to expressions
+`src/testdata/vectors.tsv` holds 4,934 answers of a live PostgreSQL server (17.12) to expressions
 picked by hand where a rule changes (`EDGES` in the generator, over every row) and to random
 expressions over six records, each condition also in the text `pg_get_expr` prints;
 `tools/gen_vectors.py` wrote it and writes new ones. A vector whose answer changes when its
 literals are hidden in subqueries is left out: it shows the planner's constant folding, not the
 expression. Compared, not committed, 2026-12-19: seeds 11 and 12 against
-17.11 and 13 against 19.0, 12,000 expressions each, 100,004 vectors, no difference.
+17.11 and 13 against 19.0, 12,000 expressions each, 100,004 vectors, no difference. With the temporal types,
+2026-12-21, against 17.12: seeds 11 to 13 in Europe/Prague (about 33,500 vectors each), 14 in
+Australia/Lord_Howe (half-hour summer time) and 15 in America/St_Johns (an offset of −3:30), no difference
+(`PGEXPR_ZONE` names the zone).
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -116,8 +132,8 @@ null; undefined after deinit; the text then ends with the opening parenthesis.
 
 ## What is deliberately not done
 
-- **Floats, `money`, `interval`:** their text depends on settings, or their arithmetic on the
-  platform.
+- **Floats, `money`:** their text depends on settings, or their arithmetic on the platform.
+- **`time with time zone`:** the SQL standard's, which the PostgreSQL documentation itself advises against.
 - **User-defined functions and operators:** the client cannot know them.
 
 ## Open
@@ -126,11 +142,9 @@ None.
 
 ## Backlog / deferred
 
-- **`timestamp`, `timestamptz` and `time`** (consumer request 2026-12-19, a first rule that uses them now exists):
-  `=`, `<`, `BETWEEN` and comparison with `CURRENT_DATE` and `now()`; `± interval` (`changed_at > CURRENT_DATE - 7`,
-  `changed_at < now() - interval '1 hour'`, a CHECK `ended_at >= started_at`). `now()` and the session's time zone
-  for `timestamptz` are the caller's, as `Row.today` is; the results must be the server's (vectors against it).
-  Equivalents: DevExpress/Excel date-time rules ("in the last 7 days").
+- The rest of the temporal types: `interval * number` and `/`, `extract` and `date_trunc` of a timestamp,
+  `age`, `justify_*`, intervals written with `@`, ISO 8601 or `ago`, zone names inside literals
+  (`'… Europe/Prague'`), `AT TIME ZONE`.
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
 - `position`, `substr`, `replace`, `starts_with`, regular expressions (`~`).

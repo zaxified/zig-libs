@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const BigDecimal = @import("decimal").BigDecimal;
+const datetime = @import("datetime.zig");
 
 /// A PostgreSQL type this module computes with. `int2`…`int8` keep their own
 /// ranges: `int4 * int4` overflows where the server's does.
@@ -16,17 +17,46 @@ pub const Type = enum {
     /// `text` and `character varying`.
     text,
     date,
-    /// Any other type (timestamps, uuid, json, arrays, `char(n)`, floats …):
+    /// `timestamp without time zone`.
+    timestamp,
+    /// `timestamp with time zone`.
+    timestamptz,
+    /// `time without time zone`.
+    time,
+    interval,
+    /// Any other type (uuid, json, arrays, `char(n)`, floats, `timetz` …):
     /// such a column can only be asked whether it is null.
     other,
 
     /// The type of a `pg_type.typname` or of a name as SQL writes it
-    /// (`int4`, `integer`, `character varying(20)`); `other` for the rest.
+    /// (`int4`, `integer`, `character varying(20)`, `timestamp(3) with time
+    /// zone`); `other` for the rest.
     pub fn of(name: []const u8) Type {
-        const end = std.mem.findScalar(u8, name, '(') orelse name.len;
         // an array is none of its element's type
         if (std.mem.findScalar(u8, name, '[') != null or (name.len > 0 and name[0] == '_')) return .other;
-        return names.get(std.mem.trim(u8, name[0..end], " ")) orelse .other;
+        // the size in parentheses may stand inside the name
+        var buf: [64]u8 = undefined;
+        var n: usize = 0;
+        var depth: usize = 0;
+        for (name) |c| {
+            if (c == '(') depth += 1 else if (c == ')') depth -|= 1 else if (depth == 0) {
+                if (c == ' ' and (n == 0 or buf[n - 1] == ' ')) continue;
+                if (n == buf.len) return .other;
+                buf[n] = c;
+                n += 1;
+            }
+        }
+        return names.get(std.mem.trimEnd(u8, buf[0..n], " ")) orelse .other;
+    }
+
+    /// `date`, `timestamp` and `timestamptz`, which widen into one another
+    /// in this order.
+    pub fn isPoint(t: Type) bool {
+        return t == .date or t == .timestamp or t == .timestamptz;
+    }
+
+    pub fn isTemporal(t: Type) bool {
+        return t.isPoint() or t == .time or t == .interval;
     }
 
     pub fn isInt(t: Type) bool {
@@ -54,6 +84,13 @@ pub const names: std.StaticStringMap(Type) = .initComptime(.{
     .{ "varchar", .text },
     .{ "character varying", .text },
     .{ "date", .date },
+    .{ "timestamp", .timestamp },
+    .{ "timestamp without time zone", .timestamp },
+    .{ "timestamptz", .timestamptz },
+    .{ "timestamp with time zone", .timestamptz },
+    .{ "time", .time },
+    .{ "time without time zone", .time },
+    .{ "interval", .interval },
 });
 
 /// How `lower`, `upper` and `ILIKE` change the case of a letter: that is the
@@ -86,6 +123,14 @@ pub const Value = union(enum) {
     text: []const u8,
     /// Days since 1970-01-01.
     date: i64,
+    /// Microseconds since 2000-01-01 00:00 (the server's epoch), of the
+    /// wall clock.
+    timestamp: i64,
+    /// Microseconds since 2000-01-01 00:00 UTC.
+    timestamptz: i64,
+    /// Microseconds since midnight; 24:00:00 is a time too.
+    time: i64,
+    interval: datetime.Interval,
 };
 
 /// `numeric(p, s)` and `varchar(n)` of a cast.
@@ -93,6 +138,12 @@ pub const Mod = union(enum) {
     none,
     numeric: struct { precision: u16, scale: u16 },
     length: u32,
+    /// Places of a second of a `timestamp(p)`, `time(p)`, `interval(p)`.
+    precision: u8,
+    /// A date or timestamp widened for a comparison: one past the range
+    /// lies beyond every other value instead of failing, as the server's
+    /// cross-type comparisons have it.
+    compared,
 };
 
 pub const Cmp = enum {
@@ -158,6 +209,8 @@ pub const Node = struct {
         constant: Value,
         column: u32,
         today,
+        /// `now()`, `LOCALTIMESTAMP`, `LOCALTIME`: the caller's clock.
+        clock: enum { now, localtimestamp, localtime },
         cast: struct { arg: *const Node, mod: Mod },
         neg: *const Node,
         not: *const Node,

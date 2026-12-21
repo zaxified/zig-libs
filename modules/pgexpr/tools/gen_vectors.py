@@ -23,14 +23,22 @@ COLUMNS = [
     ("b", "boolean"), ("c", "boolean"), ("s", "smallint"), ("i", "integer"), ("j", "integer"), ("l", "bigint"),
     ("p", "numeric(12,2)"), ("q", "numeric(12,3)"), ("n", "numeric"), ("t", "text"), ("v", "character varying(20)"),
     ("d", "date"), ("e", "date"), ("o", "timestamp with time zone"),
+    ("w", "timestamp without time zone"), ("m", "time without time zone"), ("k", "interval"),
 ]
+# The session's time zone: summer time and history before 1970 both matter.
+ZONE = os.environ.get("PGEXPR_ZONE", "Europe/Prague")
 ROWS = [
-    ["t", "f", "3", "7", "-2", "9000000000", "19.90", "2.500", "0.335", "abc", "a_b%", "2026-01-31", "2026-02-28", "2026-01-01 10:00:00+00"],
-    [None] * 14,
-    ["f", None, "-32768", "-2147483648", "-1", "-9223372036854775808", "-0.01", "0.000", "123456789012345678901234567890.5", "", None, "2024-02-29", None, None],
-    [None, "t", "0", "0", "5", "1", "9999999999.99", "0.001", "-7.25", " příliš žluťoučký ", "kůň", "0001-01-01", "9999-12-31", "2026-01-01 10:00:00+00"],
-    ["t", "t", "32767", "2147483647", "1", "9223372036854775807", "100.00", "33.333", "0.00000000000000000001", "a\\b", "ABC", "2025-12-29", "2025-12-29", None],
-    ["f", "f", None, "12", "0", None, "0.50", "-1.005", "10000", "aXbXc", "x", "1970-01-01", "2000-12-31", "2026-01-01 10:00:00+00"],
+    ["t", "f", "3", "7", "-2", "9000000000", "19.90", "2.500", "0.335", "abc", "a_b%", "2026-01-31", "2026-02-28", "2026-01-01 10:00:00+00",
+     "2026-03-29 02:30:00", "10:30:00", "1 day 02:00:00"],
+    [None] * 17,
+    ["f", None, "-32768", "-2147483648", "-1", "-9223372036854775808", "-0.01", "0.000", "123456789012345678901234567890.5", "", None, "2024-02-29", None,
+     "1900-01-01 00:00:00", "0044-03-15 12:00:00 BC", "24:00:00", "-1 mons +3 days -04:00:00"],
+    [None, "t", "0", "0", "5", "1", "9999999999.99", "0.001", "-7.25", " příliš žluťoučký ", "kůň", "0001-01-01", "9999-12-31", "2026-10-25 02:30:00",
+     "2024-02-29 23:59:59.999999", "00:00:00", "1 year 2 mons"],
+    ["t", "t", "32767", "2147483647", "1", "9223372036854775807", "100.00", "33.333", "0.00000000000000000001", "a\\b", "ABC", "2025-12-29", "2025-12-29",
+     "2026-03-29 02:30:00", "1970-01-01 00:00:00", "23:59:59.5", "00:00:00.000001"],
+    ["f", "f", None, "12", "0", None, "0.50", "-1.005", "10000", "aXbXc", "x", "1970-01-01", "2000-12-31", "2026-06-15 12:00:00-04",
+     "294276-12-31 23:59:59", "12:00:00", "36:00:00"],
 ]
 INTS = ["0", "1", "2", "3", "7", "10", "100", "32768", "2147483647", "2147483648", "9223372036854775807"]
 NUMS = ["0.5", "1.0", "2.50", "0.335", ".1", "3.", "1e3", "1.5e-3", "12345678901234567890", "0.00", "99.995"]
@@ -38,6 +46,12 @@ TEXTS = ["''", "'abc'", "'a'", "'x'", "'1'", "'kůň'", "' a '", "'it''s'", "E'a
 ESCAPES = ["'!'", "''", "'\\'", "'ř'", "'%'", "'_'", "'ab'"]
 PATTERNS = ["'a%'", "'%b%'", "'_bc'", "'%'", "''", "'a\\_b%'", "'%X%X_'", "'a__'", "'k_ň'", "'%\\\\b'", "'abc'", "'a%c'", "'b\\'"]
 DATES = ["'2026-01-31'::date", "DATE '2024-02-29'", "CAST('2000-01-01' AS date)"]
+TSS = ["'2026-03-29 02:30'::timestamp", "TIMESTAMP '2024-02-29 12:00:00.5'", "'0001-01-01 00:00:00 BC'::timestamp", "timestamp without time zone '2026-01-31 23:00'"]
+TZS = ["'2026-10-25 02:30:00'::timestamptz", "'2026-01-01 00:00:00+05:30'::timestamptz", "timestamptz '1950-06-01 12:00'", "TIMESTAMP WITH TIME ZONE '2026-03-29 01:59:59.999999+00'",
+       "'2026-03-29 02:30'::timestamp with time zone"]
+TIMES = ["time '10:00'", "'23:59:59.999999'::time", "'24:00:00'::time", "TIME WITHOUT TIME ZONE '00:00:01'"]
+IVS = ["interval '1 day'", "'1 mon'::interval", "interval '-1 day +02:00'", "interval '90 minutes'", "interval '1 year 2 mons 3 days 04:05:06.789'", "'25:00:00'::interval",
+       "interval '0.5 seconds'", "interval '7 days'", "interval '1 hour'", "'-1 week'::interval"]
 
 
 def late(text, kind):
@@ -78,8 +92,26 @@ EDGES = [
     *[late(x, "date") for x in ("1000000-01-01", "0000-01-01", "2026-00-10", "2026-13-10", "2026-01-00", "2026-02-29", "2024-02-29", "4714-11-24 BC",
                                 "4714-11-23 BC", "5874897-12-31", "5874898-01-01", "0001-01-01 BC")],
     late("5874897-12-31", "date") + " + 1", late("4714-11-24 BC", "date") + " - 1",
+    # timestamps, times, intervals
+    "w + interval '1 mon'", "w - interval '1 mon'", "o + interval '1 day'", "o - interval '1 day'", "o + interval '24 hours'", "o + interval '1 mon'",
+    "w - '2026-01-01'", "w - '2026-03-29 01:00'", "m - '01:00'", "m - '10:00'", "m + m", "w + '1 hour'", "'1 hour' + w", "o - '2026-01-01 00:00+00'", "o + '1 day'", "m + '1 hour'", "k + '1 hour'", "k - '1 day'",
+    "w + 1", "o * 2", "-k", "+k", "-w", "d + m", "m + d", "d - m", "d + k", "d - k", "k + d", "m - m", "m + k", "m - k", "k + m", "w - d", "d - w", "o - w",
+    "k - m", "w + m", "m + w", "o - m", "m < k", "k::time", "m - d",
+    "w < o", "d < o", "d = w", "w::date", "o::date", "o::time", "w::time", "o::timestamp", "w::timestamptz", "d::timestamptz", "m::interval", "k::time", "w::interval",
+    "w::timestamp(0)", "o::timestamptz(0)", "m::time(0)", "k::interval(0)", "w::timestamp(1)", "m::time(7)", "o::text", "w::text", "m::text", "k::text",
+    "k = interval '24:00'", "k = interval '1 day'", "k < interval '30 days'",
+    "k > '1 mon'", "k = '-1 mons +3 days -04:00:00'", "interval '1 day 1 day'", "interval '1.5 days'", "interval '1.5 hours'", "interval '1 week 1 day'",
+    "interval '1 hour 10:00'", "interval '1 second 1 millisecond'", "interval '1.5 seconds 1 millisecond'", "interval '0.33 mon'", "interval '-1.5 weeks'",
+    "interval '1.25 minutes'", "interval '2 days -1.5 hours'",
+    *[late(x, "timestamp") for x in ("2026-01-01 10:00", "2026-01-01T10:00:00", "2026-01-01", "2026-01-01 24:00:00", "2026-01-01 24:00:01", "2026-01-01 23:59:60",
+                                     "2026-01-01 10:00:00+05", "2026-02-30 10:00", "294277-01-01 00:00", "4714-11-23 23:59:59 BC")],
+    *[late(x, "timestamptz") for x in ("2026-01-01 10:00", "2026-01-01 10:00Z", "2026-01-01 10:00:00-0230", "2026-01-01 10:00:00+01:30:15",
+                                       "2026-01-01 10:00 UTC", "1890-01-01 00:00", "2026-01-01 10:00:00+16")],
+    *[late(x, "time") for x in ("10:00", "10:00:00.5", "24:00", "24:00:00.000001", "25:00", "10:60", "10:00:61")],
+    *[late(x, "interval") for x in ("1 day", "2 hours 30 minutes", "1 year 2 months", "-1 days +02:00:00", "1 week", "1 mon 1 mon", "10:00", "-00:00:01",
+                                    "100:00:00", "1 millisecond", "1.5 milliseconds", "2147483648 days", "178956971 years", "1 days -1 hours", "")],
 ]
-SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date"}
+SQL = {"int": "int", "num": "numeric", "text": "text", "bool": "bool", "date": "date", "ts": "timestamp", "tz": "timestamptz", "time": "time", "iv": "interval"}
 
 # A literal stands between \x01 and \x03, its type after \x02: plain() drops the
 # marks, unfolded() hides the literal in a subquery. The planner computes
@@ -193,8 +225,73 @@ class Gen:
             lambda: self.case("date", d),
         )
 
+    def ts(self, d):
+        r = self.r
+        leaf = [lambda: "w", lambda: lit(r.choice(TSS))]
+        if d <= 0:
+            return self.pick(*leaf)
+        return self.pick(
+            *leaf,
+            lambda: f"{self.sub('ts', d)} {r.choice('+-')} {self.sub('iv', d)}",
+            lambda: f"{self.sub('date', d)} {r.choice('+-')} {self.sub('iv', d)}",
+            lambda: f"{self.sub('date', d)} + {self.sub('time', d)}",
+            lambda: f"({self.tz(d - 1)})::timestamp",
+            lambda: f"({self.date(d - 1)})::timestamp",
+            lambda: f"({self.ts(d - 1)})::timestamp({r.choice('0126')})",
+            lambda: f"coalesce({self.ts(d - 1)}, {lit(r.choice(TSS))})",
+            lambda: f"{r.choice(['greatest', 'least'])}({self.ts(d - 1)}, {self.sub(r.choice(['ts', 'date']), d)})",
+            lambda: self.case("ts", d),
+        )
+
+    def tz(self, d):
+        r = self.r
+        leaf = [lambda: "o", lambda: lit(r.choice(TZS))]
+        if d <= 0:
+            return self.pick(*leaf)
+        return self.pick(
+            *leaf,
+            lambda: f"{self.sub('tz', d)} {r.choice('+-')} {self.sub('iv', d)}",
+            lambda: f"{self.sub('iv', d)} + {self.sub('tz', d)}",
+            lambda: f"({self.ts(d - 1)})::timestamptz",
+            lambda: f"({self.date(d - 1)})::timestamptz",
+            lambda: f"({self.tz(d - 1)})::timestamptz({r.choice('016')})",
+            lambda: f"coalesce({self.tz(d - 1)}, {lit(r.choice(TZS))})",
+            lambda: f"{r.choice(['greatest', 'least'])}({self.tz(d - 1)}, {self.sub(r.choice(['ts', 'date', 'tz']), d)})",
+            lambda: self.case("tz", d),
+        )
+
+    def time(self, d):
+        r = self.r
+        leaf = [lambda: "m", lambda: lit(r.choice(TIMES))]
+        if d <= 0:
+            return self.pick(*leaf)
+        return self.pick(
+            *leaf,
+            lambda: f"{self.sub('time', d)} {r.choice('+-')} {self.sub('iv', d)}",
+            lambda: f"({r.choice([self.ts, self.tz])(d - 1)})::time",
+            lambda: f"({self.time(d - 1)})::time({r.choice('02')})",
+            lambda: self.case("time", d),
+        )
+
+    def iv(self, d):
+        r = self.r
+        leaf = [lambda: "k", lambda: lit(r.choice(IVS))]
+        if d <= 0:
+            return self.pick(*leaf)
+        return self.pick(
+            *leaf,
+            lambda: f"{self.sub('iv', d)} {r.choice('+-')} {self.sub('iv', d)}",
+            lambda: f"-{self.sub('iv', d)}",
+            lambda: f"{self.sub('ts', d)} - {self.sub(r.choice(['ts', 'date']), d)}",
+            lambda: f"{self.sub('tz', d)} - {self.sub(r.choice(['tz', 'ts', 'date']), d)}",
+            lambda: f"{self.sub('time', d)} - {self.sub('time', d)}",
+            lambda: f"({self.time(d - 1)})::interval",
+            lambda: f"({self.iv(d - 1)})::interval(0)",
+            lambda: self.case("iv", d),
+        )
+
     def any(self, d):
-        return getattr(self, self.r.choice(["int", "num", "text", "bool", "date"]))(d)
+        return getattr(self, self.r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv"]))(d)
 
     def case(self, kind, d):
         r = self.r
@@ -217,7 +314,7 @@ class Gen:
             return self.pick(*leaf)
         numbers = lambda: r.choice(["int", "num", "int"])
         nots = lambda: r.choice(["", "not "])
-        kind = lambda: r.choice(["int", "num", "text", "bool", "date"])
+        kind = lambda: r.choice(["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv"])
 
         def same():
             k = kind()
@@ -249,6 +346,10 @@ class Gen:
             lambda: f"{self.sub(numbers(), d)} {r.choice(['=', '<>', '<', '<=', '>', '>='])} {self.sub(numbers(), d)}",
             lambda: f"{self.sub('date', d)} {r.choice(['=', '<>', '<', '<=', '>', '>='])} {self.sub('date', d)}",
             lambda: f"{self.sub('date', d)} {r.choice(['<', '>='])} " + lit("'2026-01-31'", "date"),
+            lambda: f"{self.sub(r.choice(['ts', 'tz', 'date']), d)} {r.choice(['=', '<>', '<', '<=', '>', '>='])} {self.sub(r.choice(['ts', 'tz', 'date']), d)}",
+            lambda: f"{self.sub(r.choice(['time', 'iv']), d)} {r.choice(['=', '<>', '<', '>='])} {self.sub(r.choice(['time', 'iv']), d)}",
+            lambda: f"{self.sub('tz', d)} {nots()}between {self.sub(r.choice(['ts', 'tz', 'date']), d)} and {self.sub('tz', d)}",
+            lambda: f"{self.sub('iv', d)} {nots()}in ({', '.join(lit(r.choice(IVS)) for _ in range(r.randint(1, 3)))})",
             equal,
             lambda: f"{self.sub('bool', d)} and {self.sub('bool', d)}",
             lambda: f"{self.sub('bool', d)} or {self.sub('bool', d)}",
@@ -270,8 +371,10 @@ class Gen:
 
     def wrong(self):
         """Types put together at random: mostly errors, which must be ours too."""
-        op = self.r.choice(["+", "-", "*", "/", "%", "=", "||", "and", "or", "is distinct from", "like"])
-        return f"{self.sub(self.r.choice(['int', 'num', 'text', 'bool', 'date']), 1)} {op} {self.any(0)}"
+        op = self.r.choice(["+", "-", "*", "/", "%", "=", "<", "||", "and", "or", "is distinct from", "like"])
+        # an interval multiplied is not computed here
+        kinds = ["int", "num", "text", "bool", "date"] if op in "*/%" else ["int", "num", "text", "bool", "date", "ts", "tz", "time", "iv"]
+        return f"{self.sub(self.r.choice(kinds), 1)} {op} {getattr(self, self.r.choice(kinds))(0)}"
 
 
 HELPERS = """
@@ -310,15 +413,18 @@ def main():
         if k % 12 == 11:
             e, boolean = g.wrong(), False
         else:
-            kind = ["bool", "num", "bool", "int", "text", "bool", "date"][k % 7]
+            kind = ["bool", "num", "bool", "int", "text", "bool", "date", "ts", "bool", "tz", "time", "iv"][k % 12]
             e, boolean = getattr(g, kind)(g.r.randint(1, 3)), kind == "bool"
         if len(plain(e)) <= 300:
             exprs.append((plain(e), unfolded(e), boolean))
     sql = ["\\set ON_ERROR_STOP on", "BEGIN;", "SET LOCAL client_min_messages = error;", "SET LOCAL standard_conforming_strings = on;",
-           "CREATE SCHEMA pgexpr_vectors;", "SET LOCAL search_path = pgexpr_vectors;", "SET LOCAL datestyle = iso;", "SET LOCAL timezone = 'UTC';",
+           "CREATE SCHEMA pgexpr_vectors;", "SET LOCAL search_path = pgexpr_vectors;", "SET LOCAL datestyle = iso;", "SET LOCAL intervalstyle = postgres;", f"SET LOCAL timezone = '{ZONE}';",
            "CREATE TABLE t (rowid int, " + ", ".join(f"{n} {t}" for n, t in COLUMNS) + ");"]
     for k, r in enumerate(ROWS):
         sql.append(f"INSERT INTO t VALUES ({k}, " + ", ".join(quote(x) for x in r) + ");")
+    # the records as the server prints them, which is what a client reads
+    sql += ["\\pset format unaligned", "\\pset tuples_only on",
+            "SELECT 'row' || E'\\t' || concat_ws(E'\\t', " + ", ".join(f"coalesce({n}::text, '\\N')" for n, _ in COLUMNS) + ") FROM t ORDER BY rowid;"]
     sql += [HELPERS, "CREATE TABLE x (k int, e text, u text, cond boolean);"]
     for k, (e, u, boolean) in enumerate(exprs):
         sql.append(f"INSERT INTO x VALUES ({k}, {quote(e)}, {quote(u)}, {str(boolean).lower()});")
@@ -334,11 +440,14 @@ def main():
     if out.returncode:
         raise SystemExit(out.stderr[-2000:])
     lines = [x for x in out.stdout.split("\n") if x]
+    rows = [x for x in lines if x.startswith("row\t")]
+    lines = [x for x in lines if not x.startswith("row\t")]
     with open(a.out, "w", encoding="utf-8") as f:
         f.write(f"# PostgreSQL {lines[0].split()[1]}, tools/gen_vectors.py --seed {a.seed} --count {a.count}\n")
+        f.write(f"# zone\t{ZONE}\n")
         f.write("# columns\t" + "\t".join(f"{n} {t}" for n, t in COLUMNS) + "\n")
-        for r in ROWS:
-            f.write("# row\t" + "\t".join("\\N" if x is None else x for x in r) + "\n")
+        for r in rows:
+            f.write("# " + r + "\n")
         f.write("\n".join(lines[1:]) + "\n")
     print(len(lines) - 1, "vectors")
 

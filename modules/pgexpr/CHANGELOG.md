@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — `timestamp`, `timestamptz`, `time` and `interval` (with a precision): comparisons, also with
+  `date`; `date + time`, `± interval`, the difference of two timestamps; `now()`, `CURRENT_TIMESTAMP`,
+  `LOCALTIMESTAMP`, `LOCALTIME`. The clock and the session's time zone are the caller's: new `Row.now` and
+  `Row.time_zone`, from which `CURRENT_DATE` follows when `Row.today` is null. New dependency `tz`. The
+  server's answers drawn again (4,934), also in two zones with half-hour offsets.
+
 - **2026-12-21** — `columnBounds`: the range a `CHECK` allows a column (`Bounds`, `Bound`: the constant's text,
   the comparison's type, inclusive or not), null when the condition says anything else.
 

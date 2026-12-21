@@ -6,6 +6,7 @@
 const std = @import("std");
 const testing = std.testing;
 const root = @import("root.zig");
+const tz = @import("tz");
 
 const text_order = @import("parse.zig").text_order;
 const file = @embedFile("testdata/vectors.tsv");
@@ -15,9 +16,11 @@ const file = @embedFile("testdata/vectors.tsv");
 fn sqlstate(e: anyerror) ?[]const []const u8 {
     return switch (e) {
         error.DivisionByZero => &.{"22012"},
-        error.OutOfRange => &.{ "22003", "22008" },
+        error.OutOfRange => &.{ "22003", "22008", "22015" },
         error.InvalidText, error.InvalidLiteral => &.{ "22P02", "22007" },
         error.InvalidPattern => &.{"22025"},
+        // an offset of 16 hours or more: the server refuses it, the module does not read it
+        error.Unsupported => &.{"22009"},
         else => null,
     };
 }
@@ -26,11 +29,12 @@ test "a live server's answers" {
     const gpa = testing.allocator;
     var cols: std.ArrayList(root.Column) = .empty;
     defer cols.deinit(gpa);
-    var rows: [8][16]?[]const u8 = undefined;
+    var rows: [8][24]?[]const u8 = undefined;
     var row_count: usize = 0;
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
 
+    var zone: ?*const tz.Zone = null;
     var checked: usize = 0;
     var wrong: usize = 0;
     var lines = std.mem.splitScalar(u8, file, '\n');
@@ -38,6 +42,10 @@ test "a live server's answers" {
         if (line.len == 0) continue;
         var it = std.mem.splitScalar(u8, line, '\t');
         const first = it.next().?;
+        if (std.mem.eql(u8, first, "# zone")) {
+            zone = tz.full.find(it.next().?) orelse return error.UnknownZone;
+            continue;
+        }
         if (std.mem.eql(u8, first, "# columns")) {
             while (it.next()) |c| {
                 const sp = std.mem.findScalar(u8, c, ' ').?;
@@ -55,7 +63,7 @@ test "a live server's answers" {
         }
         if (line[0] == '#') continue;
         _ = arena.reset(.retain_capacity);
-        const row: root.Row = .{ .values = rows[try std.fmt.parseInt(usize, first, 10)][0..cols.items.len] };
+        const row: root.Row = .{ .values = rows[try std.fmt.parseInt(usize, first, 10)][0..cols.items.len], .time_zone = zone };
         const type_name = it.next().?;
         const want = it.next().?;
         const src = it.rest();
