@@ -1107,6 +1107,8 @@ test "mutation: netem reorder without a gap sends tc's default gap 1; an explici
     defer gpa.free(req5);
     const o5 = (try optionsOfReq(req5)).?;
     try testing.expectEqual(@as(u32, 5), std.mem.readInt(u32, o5[12..16], native_endian));
+    // A gap without a probability is refused, as tc does ("gap specified without reorder probability").
+    try testing.expectError(error.MissingReorderPercent, buildQ(.{ .netem = .{ .delay_ns = 10_000_000, .reorder_gap = 5 } }));
     // No reorder at all: gap stays 0.
     const req0 = try buildQ(.{ .netem = .{ .delay_ns = 10_000_000 } });
     defer gpa.free(req0);

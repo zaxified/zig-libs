@@ -539,7 +539,7 @@ Unverified gaps (the code exists, nothing observes it against the real thing):
 
 ## Backlog / deferred
 
-- **netem `reorder_gap` without `reorder_pct`.** `tc` refuses it ("gap specified without reorder probability"); the encoder still sends a `TCA_NETEM_REORDER` with probability 0, which the kernel reads as no reordering. `EncodeError` has no fitting error; add one (or refuse with `InvalidPercent`) when the error set is next opened.
+None.
 
 ## Verification
 

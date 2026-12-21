@@ -292,6 +292,10 @@ pub const EncodeError = std.mem.Allocator.Error || error{
     MissingLimit,
     /// `tbf` with a `peakrate` but no `mtu` (needed for the peak burst).
     MissingMtu,
+    /// netem `reorder_gap` without `reorder_pct`: `tc` refuses it ("gap
+    /// specified without reorder probability"); the kernel would read the
+    /// message as no reordering at all.
+    MissingReorderPercent,
     /// A pre-encoded `raw` payload longer than one netlink attribute.
     OptionsTooLong,
     /// `cell_log`/`ccell_log` outside `[0, ratespec.max_cell_log]` — see
@@ -337,7 +341,8 @@ pub const Netem = struct {
     /// Reorder correlation percent.
     reorder_correlation_pct: f64 = 0,
     /// "reorder … gap N": N > 1 is a deterministic gap (every Nth packet bypasses the delay queue); 0 with
-    /// `reorder_pct` > 0 is sent as 1, tc's default (kernel: gap 0 = no reordering); gap alone is outside tc's grammar.
+    /// `reorder_pct` > 0 is sent as 1, tc's default (kernel: gap 0 = no reordering); a gap without `reorder_pct`
+    /// is `error.MissingReorderPercent`, as tc refuses it.
     reorder_gap: u32 = 0,
     /// Random packet corruption probability percent ("corrupt Z%").
     corrupt_pct: f64 = 0,
@@ -442,6 +447,7 @@ fn appendNetemOptions(
     const delay_corr = try percentToU32(n.delay_correlation_pct);
     const reorder_prob = try percentToU32(n.reorder_pct);
     const reorder_corr = try percentToU32(n.reorder_correlation_pct);
+    if (n.reorder_gap != 0 and reorder_prob == 0) return error.MissingReorderPercent;
     const corrupt_prob = try percentToU32(n.corrupt_pct);
     const corrupt_corr = try percentToU32(n.corrupt_correlation_pct);
     try checkDelayNs(n.delay_ns);
@@ -464,7 +470,7 @@ fn appendNetemOptions(
         std.mem.writeInt(u32, corr[8..12], dup_corr, native_endian);
         try appendAttr(gpa, list, TCA_NETEM.CORR, &corr);
     }
-    if (reorder_prob != 0 or n.reorder_gap != 0) {
+    if (reorder_prob != 0) {
         var reo: [8]u8 = undefined;
         std.mem.writeInt(u32, reo[0..4], reorder_prob, native_endian);
         std.mem.writeInt(u32, reo[4..8], reorder_corr, native_endian);
