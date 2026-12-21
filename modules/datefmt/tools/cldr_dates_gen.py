@@ -10,7 +10,7 @@ Babel is used as a black box through its public API only:
 The table holds, for every locale identifier Babel knows, the Gregorian
 `dateFormats` patterns (short, medium, long, full), month names (format and
 stand-alone, wide and abbreviated), weekday names (format wide and
-abbreviated, stand-alone wide), the abbreviated era names, the
+abbreviated, stand-alone wide and abbreviated), the abbreviated era names, the
 `timeFormats` patterns (short, medium) with the abbreviated AM/PM names and
 the `dateTimeFormats` glue (short, medium: `{1} {0}`, date first), and the week
 data of the locale's region (CLDR `weekData`: first day, minimal days of
@@ -54,7 +54,7 @@ STYLES = ("short", "medium", "long", "full")
 # Exactly the fields `writeField` in src/locale.zig implements: `formatLocale` turns an
 # UnsupportedField into `unreachable`, so a table pattern outside this set must stop the
 # generator. Not `c` (numeric local weekday: needs the first day of the week) nor `ccc`
-# (the tables keep no abbreviated stand-alone weekdays).
+# (the formatter has no stand-alone abbreviated weekday width; the table keeps those names for reading).
 FIELDS = {"G", "GG", "GGG", "y", "yy", "yyyy", "M", "MM", "MMM", "MMMM", "L", "LL", "LLL",
           "LLLL", "d", "dd", "E", "EE", "EEE", "EEEE", "cccc"}
 # Time pattern fields (`writeField` too): hour 0-23 and 1-12, minute, second,
@@ -144,7 +144,8 @@ def locale_data(name):
         names = tuple(loc.months[ctx][width][m] for m in range(1, 13))
         months.append(names)
     days = []
-    for ctx, width in (("format", "wide"), ("format", "abbreviated"), ("stand-alone", "wide")):
+    for ctx, width in (("format", "wide"), ("format", "abbreviated"), ("stand-alone", "wide"),
+                       ("stand-alone", "abbreviated")):
         days.append(tuple(loc.days[ctx][width][d] for d in range(7)))
     eras = (loc.eras["abbreviated"][1], loc.eras["abbreviated"][0])
     for s in [x for t in months + days for x in t] + list(eras):
@@ -238,8 +239,9 @@ def gen_table_text():
     o.append("    patterns: [4]u16,")
     o.append("    /// format wide, format abbreviated, stand-alone wide, stand-alone abbreviated")
     o.append("    months: [4]u16,")
-    o.append("    /// format wide, format abbreviated, stand-alone wide (Monday first)")
-    o.append("    days: [3]u16,")
+    o.append("    /// format wide, format abbreviated, stand-alone wide, stand-alone abbreviated (Monday first);")
+    o.append("    /// the last is read by `parseLocale` only (`dayName` has no stand-alone abbreviated width)")
+    o.append("    days: [4]u16,")
     o.append("    /// abbreviated era names: AD (CE), BC (BCE)")
     o.append("    era_ad: []const u8,")
     o.append("    era_bc: []const u8,")
@@ -298,7 +300,7 @@ def gen_table_text():
     o.append("pub const rows = [_]Row{")
     for (n, p, m, d, e, w, t, g, ap, fx) in rows:
         o.append(f"    .{{ .name = {zig_str(n)}, .patterns = .{{ {p[0]}, {p[1]}, {p[2]}, {p[3]} }}, "
-                 f".months = .{{ {m[0]}, {m[1]}, {m[2]}, {m[3]} }}, .days = .{{ {d[0]}, {d[1]}, {d[2]} }}, "
+                 f".months = .{{ {m[0]}, {m[1]}, {m[2]}, {m[3]} }}, .days = .{{ {d[0]}, {d[1]}, {d[2]}, {d[3]} }}, "
                  f".era_ad = {zig_str(e[0])}, .era_bc = {zig_str(e[1])}, .week = .{{ {w[0]}, {w[1]}, {w[2]}, {w[3]} }}, "
                  f".times = .{{ {t[0]}, {t[1]} }}, .glues = .{{ {g[0]}, {g[1]} }}, .am = {zig_str(ap[0])}, .pm = {zig_str(ap[1])}" + ("" if fx is None else f", .flex = {fx}") + " },")
     o.append("};")

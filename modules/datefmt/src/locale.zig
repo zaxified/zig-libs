@@ -816,7 +816,7 @@ fn periodAt(t: []const u8, loc: LocaleDates) ?Period {
     var best: ?Period = null;
     var names: PeriodNames = .{ .loc = loc };
     while (names.next()) |nk| {
-        const len = prefixFolded(t, nk.name) orelse continue;
+        const len = prefixFolded(t, nk.name, isTurkic(loc)) orelse continue;
         if (best == null or len > best.?.len) best = .{ .len = len, .kind = nk.kind };
     }
     return best;
@@ -1232,7 +1232,12 @@ fn isSeparator(cp: u21) bool {
     if (cp < 0x80) return !std.ascii.isAlphanumeric(@intCast(cp));
     return switch (cp) {
         0xA0, 0x2009, 0x202F, 0x200E, 0x200F, 0x061C, 0x200B, 0x3000 => true,
-        else => false,
+        // ICU's lenient parse skips Unicode punctuation and spaces: Ethiopic comma
+        // U+1363 after the weekday (am), `،` (ar), `、` (ja)
+        else => switch (unitext.generalCategory(cp)) {
+            .Pc, .Pd, .Ps, .Pe, .Pi, .Pf, .Po, .Zs => true,
+            else => false,
+        },
     };
 }
 
@@ -1264,7 +1269,11 @@ fn fold(cp: u21) u21 {
 }
 
 /// Bytes of `text` that `name` matches from the start, case-folded, or null.
-fn prefixFolded(text: []const u8, name: []const u8) ?usize {
+/// Characters that differ after the simple fold are compared once more as
+/// canonical decompositions, so a precomposed letter and its decomposed form
+/// read the same (el `ΐ` and `Ι` U+0308 U+0301, as upper-casing writes it). With
+/// `turkic` (tr, az) `I`, `İ` and `ı` all read as `i`: the capital of `ı` is `I`.
+fn prefixFolded(text: []const u8, name: []const u8, turkic: bool) ?usize {
     var ti: usize = 0;
     var ni: usize = 0;
     while (ni < name.len) {
@@ -1274,11 +1283,86 @@ fn prefixFolded(text: []const u8, name: []const u8) ?usize {
         if (ni + nl > name.len or ti + tl > text.len) return null;
         const nc = std.unicode.utf8Decode(name[ni..][0..nl]) catch return null;
         const tc = std.unicode.utf8Decode(text[ti..][0..tl]) catch return null;
-        if (fold(nc) != fold(tc)) return null;
+        if (fold(nc) != fold(tc)) {
+            // two ASCII letters that differ differ; anything else may agree decomposed
+            if (nc < 0x80 and tc < 0x80) return null;
+            return prefixCanonical(text, ti, name, ni, turkic);
+        }
         ni += nl;
         ti += tl;
     }
     return ti;
+}
+
+/// Folded canonical decomposition of a text, one code point at a time.
+const CanonIter = struct {
+    s: []const u8,
+    pos: usize,
+    turkic: bool,
+    buf: [24]u21 = undefined,
+    n: usize = 0,
+    k: usize = 0,
+
+    /// The next folded code point; null at the end or at invalid UTF-8.
+    fn next(self: *CanonIter) ?u21 {
+        if (self.k == self.n) {
+            if (self.pos >= self.s.len) return null;
+            const len = std.unicode.utf8ByteSequenceLength(self.s[self.pos]) catch return null;
+            if (self.pos + len > self.s.len) return null;
+            const cp = std.unicode.utf8Decode(self.s[self.pos..][0..len]) catch return null;
+            self.pos += len;
+            self.n = 0;
+            self.k = 0;
+            self.expand(cp);
+        }
+        const c = self.buf[self.k];
+        self.k += 1;
+        return c;
+    }
+
+    /// At a character boundary: nothing of the last character is left.
+    fn atBoundary(self: CanonIter) bool {
+        return self.k == self.n;
+    }
+
+    fn expand(self: *CanonIter, cp: u21) void {
+        if (self.turkic and (cp == 0x130 or cp == 0x131)) return self.put('i');
+        if (unitext.decomposition(cp)) |d| {
+            if (d.tag == null) {
+                for (d.code_points) |c| self.expand(@intCast(c));
+                return;
+            }
+        }
+        self.put(fold(cp));
+    }
+
+    fn put(self: *CanonIter, c: u21) void {
+        // the longest canonical decomposition has four code points; a name never nears the cap
+        if (self.n < self.buf.len) {
+            self.buf[self.n] = c;
+            self.n += 1;
+        }
+    }
+};
+
+/// `prefixFolded` for the rest of `name` from `ni` against `text` from `ti`,
+/// compared as folded canonical decompositions.
+fn prefixCanonical(text: []const u8, ti: usize, name: []const u8, ni: usize, turkic: bool) ?usize {
+    var t: CanonIter = .{ .s = text, .pos = ti, .turkic = turkic };
+    var n: CanonIter = .{ .s = name, .pos = ni, .turkic = turkic };
+    while (n.next()) |nc| {
+        const tc = t.next() orelse return null;
+        if (tc != nc) return null;
+    }
+    if (!t.atBoundary()) return null;
+    return t.pos;
+}
+
+/// Whether the locale reads `I` as the capital of dotless `ı` (Turkish, Azerbaijani).
+fn isTurkic(loc: LocaleDates) bool {
+    const n = loc.name();
+    const lang = n[0 .. std.mem.findScalar(u8, n, '_') orelse n.len];
+    return std.ascii.eqlIgnoreCase(lang, "tr") or std.ascii.eqlIgnoreCase(lang, "az");
 }
 
 /// The longest name at a position, and what it can be: several names of
@@ -1294,11 +1378,12 @@ fn allDigits(s: []const u8) bool {
 /// `text`. All-digit names (dz) are numbers, not names.
 fn matchName(text: []const u8, loc: LocaleDates) ?NameMatch {
     var best: ?NameMatch = null;
+    const turkic = isTurkic(loc);
     const Kind = enum { month, weekday, era_ad, era_bc };
     const consider = struct {
-        fn f(b: *?NameMatch, t: []const u8, nm: []const u8, kind: Kind, value: u32) void {
+        fn f(b: *?NameMatch, t: []const u8, nm: []const u8, kind: Kind, value: u32, tk: bool) void {
             if (nm.len == 0 or allDigits(nm)) return;
-            const len = prefixFolded(t, nm) orelse return;
+            const len = prefixFolded(t, nm, tk) orelse return;
             if (b.* == null or len > b.*.?.len) b.* = .{ .len = len };
             const m = &b.*.?;
             if (len != m.len) return;
@@ -1312,13 +1397,13 @@ fn matchName(text: []const u8, loc: LocaleDates) ?NameMatch {
         }
     }.f;
     for (loc.row.months) |si| {
-        for (cldr.month_sets[si], 1..) |nm, m| consider(&best, text, nm, .month, @intCast(m));
+        for (cldr.month_sets[si], 1..) |nm, m| consider(&best, text, nm, .month, @intCast(m), turkic);
     }
     for (loc.row.days) |si| {
-        for (cldr.day_sets[si], 1..) |nm, wd| consider(&best, text, nm, .weekday, @intCast(wd));
+        for (cldr.day_sets[si], 1..) |nm, wd| consider(&best, text, nm, .weekday, @intCast(wd), turkic);
     }
-    consider(&best, text, loc.row.era_ad, .era_ad, 0);
-    consider(&best, text, loc.row.era_bc, .era_bc, 0);
+    consider(&best, text, loc.row.era_ad, .era_ad, 0, turkic);
+    consider(&best, text, loc.row.era_bc, .era_bc, 0, turkic);
     return best;
 }
 
@@ -1345,6 +1430,44 @@ fn isoParts(s: []const u8) !DateParts {
 
 fn styleOf(s: []const u8) !DateStyle {
     return std.meta.stringToEnum(DateStyle, s) orelse error.BadStyle;
+}
+
+test "parseLocale: canonical equivalents, Turkic I, punctuation and stand-alone abbreviated weekdays (ICU)" {
+    const el = localeDates("el").?;
+    const tr = localeDates("tr").?;
+    const az = localeDates("az").?;
+    const de = localeDates("de").?;
+    const am = localeDates("am").?;
+    const en = localeDates("en").?;
+    // el: precomposed and decomposed capitals read as the lower-case name
+    try testing.expectEqual(@as(u32, 1), (try parseLocale("6 ΙΑΝΟΥΑΡΙ\u{0301}ΟΥ 2026", el, .{})).month);
+    try testing.expectEqual(@as(u32, 1), (try parseLocale("6 ιανουαρι\u{0301}ου 2026", el, .{})).month);
+    // Turkic: capital I is the capital of ı; İ is the capital of i
+    const sali = tr.dayName(2, .wide, .format).?; // salı
+    try testing.expect(std.mem.indexOf(u8, sali, "ı") != null);
+    var up: [64]u8 = undefined;
+    const sali_up = try std.fmt.bufPrint(&up, "SALI 5 {s} 2026", .{tr.monthName(3, .wide, .format).?});
+    try testing.expectEqual(@as(u32, 3), (try parseLocale(sali_up, tr, .{})).month);
+    try testing.expectEqual(@as(u32, 6), (try parseLocale("IYUN 5 2026", az, .{})).month);
+    try testing.expectEqual(@as(u32, 6), (try parseLocale("5 İYUN 2026", az, .{})).month);
+    // a non-Turkic locale does not fold ı to i
+    try testing.expectError(error.InvalidFormat, parseLocale("5 ıanuary 2026", en, .{}));
+    // a letter that does not agree decomposed is no match
+    try testing.expectError(error.InvalidFormat, parseLocale("5 ΪΑΝΟΥΑΡΙΟΥ 2026", el, .{}));
+    // de stand-alone abbreviated weekday `Di`, format one `Di.`
+    try testing.expectEqual(@as(u32, 5), (try parseLocale("Di 5 Mai 2026", de, .{})).day);
+    // am: Ethiopic comma after the weekday; any Unicode punctuation separates
+    const am_text = try std.fmt.bufPrint(&up, "{s}\u{1363} {s} 6 2026", .{ am.dayName(2, .abbreviated, .format).?, am.monthName(1, .abbreviated, .format).? });
+    try testing.expectEqual(@as(u32, 6), (try parseLocale(am_text, am, .{})).day);
+    try testing.expectEqual(@as(u32, 6), (try parseLocale("6\u{2014}Jan\u{3001}2026", en, .{})).day);
+    // every punctuation category and a space of Zs (not in the explicit list) separate
+    try testing.expectEqual(@as(u32, 6), (try parseLocale("6\u{203F}Jan\u{FF08}\u{FF09}\u{AB}\u{BB}\u{2003}2026", en, .{})).day);
+    // a region variant of tr is Turkic too
+    try testing.expectEqual(@as(u32, 5), (try parseLocale("5 MAYIS 2026", localeDates("tr_TR").?, .{})).month);
+    // a name that ends where the text's letter still has a mark is no match (`Dec` vs `Deć`)
+    try testing.expectError(error.InvalidFormat, parseLocale("5 Deć 2026", en, .{}));
+    // a symbol is not punctuation
+    try testing.expectError(error.InvalidFormat, parseLocale("6\u{20AC}Jan 2026", en, .{}));
 }
 
 test "formatLocale and parseLocale: differential against Babel format_date / parse_date" {
