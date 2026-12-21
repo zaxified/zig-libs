@@ -46,6 +46,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
     profile, ok, fails = validate(pdfa)
     claim("veraPDF: PDF/A-3B profile, compliant", profile is not None and "3b" in profile.lower() and ok, (profile, fails))
+    claim("the gradients are in the file (shading types 2 and 3, DeviceRGB)", b"/ShadingType 2" in data and b"/ShadingType 3" in data and b"/ColorSpace /DeviceRGB" in data)
     claim("the attachment is in the file", b"/AFRelationship /Data" in data and b"/Subtype /text#2Fxml" in data)
 
     _, ok, fails = validate(plain)
