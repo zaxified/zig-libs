@@ -298,6 +298,9 @@ pub const module_list = [_]Module{
     .{ .name = "pgerrcode", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"pg"} }, // PostgreSQL SQLSTATE codes by name, generated from errcodes.txt; no dependency: a code is five bytes; pg (interop only): the server that raises each condition
     .{ .name = "pgnotify", .libs = &.{"net"}, .deps = &.{"pg"} }, // PostgreSQL LISTEN that stays up over pg: reconnect, LISTEN again, a handler per event; pg: the connection
     .{ .name = "numseries", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // document number series: patterns, reset periods, gapless or sequence counters in PostgreSQL; pg: the connection
+    .{ .name = "pgmigrate", .libs = &.{"net"}, .deps = &.{"pg"} }, // schema versions carried and applied by the program: history table, advisory lock, a transaction per file; pg: the connection the files run on
+    .{ .name = "secretstore", .libs = &.{"os"} }, // passwords in the operating system's store: Secret Service over its own small D-Bus client, Windows Credential Manager; no dependency
+    .{ .name = "selfupdate", .libs = &.{"os"}, .deps = &.{ "http", "minisign" } }, // a program that updates itself from a folder or HTTPS: signed manifest, checked download, swap by renaming, the way back; http: the source behind a URL; minisign: the signature of the manifest
     .{ .name = "collate", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"pg"} }, // language-sensitive order: UCA + CLDR root and tailorings (cs first); unitext: decompositions and combining classes; pg (interop only): ICU 76 in PostgreSQL as the oracle
     .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
@@ -369,6 +372,8 @@ pub const module_list = [_]Module{
     .{ .name = "numparse", .libs = &.{"format"}, .deps = &.{"decimal"} },
     .{ .name = "fontsubset", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // TrueType (glyf) reader and subsetter for embedding fonts in documents
     .{ .name = "pdfwrite", .libs = &.{"format"}, .deps = &.{"fontsubset"}, .test_deps = &.{"testkit"} }, // PDF 1.7 writer: text in embedded fonts, lines, images, links, bookmarks
+    .{ .name = "safelink", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // the URL a program may open for an address kept as text; unitext: IDNA
+    .{ .name = "hiertree", .libs = &.{"storage"}, .test_deps = &.{"testkit"} }, // a forest made of rows that name their parents: order, ranges of branches, orphans, loops
     .{ .name = "spayd", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // Short Payment Descriptor: the text of Czech/Slovak payment QR codes
     .{ .name = "plural", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // CLDR plural rules: the cardinal and ordinal category of a number in a language
     .{ .name = "inputmask", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // Access InputMask pattern masks and a field's overtype editing state

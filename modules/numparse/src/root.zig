@@ -406,6 +406,11 @@ pub fn parsePrefix(s: []const u8, opts: Options) ?PrefixMatch {
     return null;
 }
 
+const calc = @import("calc.zig");
+/// A calculation typed where a number belongs: `12*3,5`.
+pub const calculate = calc.calculate;
+pub const CalculateError = calc.CalculateError;
+
 /// Longest text `isPartial` judges; longer is not partial.
 pub const max_partial = 512;
 
@@ -1590,4 +1595,8 @@ test "locale tables: every row names a numbering system that exists (sweep NP-2)
         const o = localeNative(r.name).?;
         try testing.expectEqual(cldr.systems[r.native].zero, o.zero);
     }
+}
+
+test {
+    _ = calc;
 }

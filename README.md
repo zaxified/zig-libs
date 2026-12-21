@@ -17,7 +17,7 @@ cross-project-reusable capability — a production-grade implementation of a pro
 or a fill for a genuine gap in the Zig ecosystem. zig-libs is the canonical home for these; the
 authors' other projects depend on it, not the reverse.
 
-**Status:** 298 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
+**Status:** 303 modules (Zig 0.17.1, tests green in `ReleaseSafe` and `ReleaseFast`)
 · **MIT** (see `LICENSE`). `NOTICE` answers one question —
 whether consuming zig-libs obliges you to anything beyond MIT — and lists the modules that
 carry their own attribution; it does not catalogue provenance.
@@ -289,11 +289,11 @@ those crypto and format modules are yours too without going looking.
 | Library | Filed here | Also worth reaching for from here (own library in brackets) |
 |---|---:|---|
 | `web` | 37 | [`netaddr`](modules/netaddr/README.md) (net) · [`zstd`](modules/zstd/README.md) (format) · [`entropy`](modules/entropy/README.md) (crypto) · [`rsa`](modules/rsa/README.md) (crypto) · [`regex`](modules/regex/README.md) (format) · [`oauthdevice`](modules/oauthdevice/README.md) (net) · [`protobuf`](modules/protobuf/README.md) (format) · [`p256`](modules/p256/README.md) (crypto) · [`keycodec`](modules/keycodec/README.md) (crypto) |
-| `net` | 88 | [`http`](modules/http/README.md) (web) · [`ramcache`](modules/ramcache/README.md) (storage) · [`resilience`](modules/resilience/README.md) (web) · [`kvtree`](modules/kvtree/README.md) (storage) · [`rsa`](modules/rsa/README.md) (crypto) · [`sasl`](modules/sasl/README.md) (crypto) · [`xml`](modules/xml/README.md) (web) · [`x509`](modules/x509/README.md) (crypto) · [`tlsclient`](modules/tlsclient/README.md) (crypto) · [`tlsserver`](modules/tlsserver/README.md) (crypto) · [`sphinx`](modules/sphinx/README.md) (crypto) · [`aesgcm`](modules/aesgcm/README.md) (crypto) · [`asn1ber`](modules/asn1ber/README.md) (format) |
-| `storage` | 18 | [`lz4`](modules/lz4/README.md) (format) · [`zstd`](modules/zstd/README.md) (format) · [`crc32`](modules/crc32/README.md) (format) · [`crc32c`](modules/crc32c/README.md) (format) · [`crc64`](modules/crc64/README.md) (format) · [`hashdigest`](modules/hashdigest/README.md) (crypto) |
+| `net` | 89 | [`http`](modules/http/README.md) (web) · [`ramcache`](modules/ramcache/README.md) (storage) · [`resilience`](modules/resilience/README.md) (web) · [`kvtree`](modules/kvtree/README.md) (storage) · [`rsa`](modules/rsa/README.md) (crypto) · [`sasl`](modules/sasl/README.md) (crypto) · [`xml`](modules/xml/README.md) (web) · [`x509`](modules/x509/README.md) (crypto) · [`tlsclient`](modules/tlsclient/README.md) (crypto) · [`tlsserver`](modules/tlsserver/README.md) (crypto) · [`sphinx`](modules/sphinx/README.md) (crypto) · [`aesgcm`](modules/aesgcm/README.md) (crypto) · [`asn1ber`](modules/asn1ber/README.md) (format) |
+| `storage` | 19 | [`lz4`](modules/lz4/README.md) (format) · [`zstd`](modules/zstd/README.md) (format) · [`crc32`](modules/crc32/README.md) (format) · [`crc32c`](modules/crc32c/README.md) (format) · [`crc64`](modules/crc64/README.md) (format) · [`hashdigest`](modules/hashdigest/README.md) (crypto) |
 | `crypto` | 100 | [`http`](modules/http/README.md) (web) · [`aescbc`](modules/aescbc/README.md) (web) · [`matrix-json`](modules/matrix-json/README.md) (format) · [`asn1ber`](modules/asn1ber/README.md) (format) |
-| `format` | 39 | [`http`](modules/http/README.md) (web) · [`decimal`](modules/decimal/README.md) (storage) |
-| `os` | 16 | [`framing`](modules/framing/README.md) (format) |
+| `format` | 40 | [`http`](modules/http/README.md) (web) · [`decimal`](modules/decimal/README.md) (storage) |
+| `os` | 18 | [`framing`](modules/framing/README.md) (format) |
 <!-- END GENERATED: check-libs-table -->
 
 
@@ -303,9 +303,9 @@ Every module is imported by its `name` (`@import("http")`); hyphenated names wor
 <!-- BEGIN GENERATED: check-portable-table (source: build.zig; regenerate with `zig build gen-portable-table`; do not hand-edit) -->
 ### Portability — claimed vs. verified
 
-Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 298 modules — a linux64-only module has nothing further to show here.
+Every one of the 303 modules above claims `.linux64` (Linux, amd64 or arm64) — the collection's mandatory baseline (CONVENTIONS.md §4), and the one target actually **run**, not merely compiled: the CI full lane (a tag or `workflow_dispatch`) executes every module's tests in `ReleaseSafe` and `ReleaseFast`, plus a separate arm64 lane. That claim is not repeated below for all 303 modules — a linux64-only module has nothing further to show here.
 
-61 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 98 declared pairs, 97 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
+66 of them additionally claim a cross-compile target in `meta.targets` (CONVENTIONS.md §4). `zig build check-portable` *compiles* (never runs — none of these targets has a host to run on here) each declared pair TWICE — the test binary, and a second root that takes a reference to every non-generic public declaration, because Zig analyses a body only when something references it and a `pub fn` no test reaches would otherwise never meet this target at all — and checks the result against [`scripts/checks/portable-known-failures.tsv`](scripts/checks/portable-known-failures.tsv): of 108 declared pairs, 107 currently compile clean and 1 are known-failing, tracked there with the real compiler error rather than silently dropped.
 
 **A blank cell means the module never claimed that target.** That is a different fact from a `known-failing` cell next to it — one is an absent claim, the other is a claim currently broken and tracked — and this table exists so the two are never shown as the same thing.
 
@@ -332,6 +332,7 @@ Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `fontsubset` | compiles | compiles | compiles |
 | `framing` | compiles | — | — |
 | `hashdigest` | compiles | — | — |
+| `hiertree` | compiles | compiles | compiles |
 | `icmp` | compiles | — | — |
 | `inputmask` | compiles | compiles | compiles |
 | `json5` | — | compiles | — |
@@ -350,6 +351,7 @@ Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `pgcatalog` | compiles | compiles | compiles |
 | `pgerrcode` | compiles | compiles | compiles |
 | `pgexpr` | compiles | compiles | compiles |
+| `pgmigrate` | compiles | compiles | compiles |
 | `pgnotify` | compiles | compiles | — |
 | `pgpool` | compiles | compiles | compiles |
 | `plural` | — | compiles | — |
@@ -361,7 +363,10 @@ Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | `rawsock` | compiles | — | — |
 | `reconcilable` | — | compiles | compiles |
 | `regex` | compiles | compiles | compiles |
+| `safelink` | — | compiles | — |
 | `sealedbox` | compiles | — | — |
+| `secretstore` | compiles | compiles | — |
+| `selfupdate` | — | compiles | — |
 | `sntp` | compiles | — | — |
 | `sort` | compiles | compiles | compiles |
 | `spayd` | compiles | compiles | compiles |
@@ -492,6 +497,7 @@ Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`pgcatalog`](modules/pgcatalog/README.md) | 3? (H) | PostgreSQL catalog introspection over pg: tables and views, columns with type modifiers, defaults, identity/serial/generated, comments, collations, enum labels (of arrays' elements too); primary key, unique, foreign-key (multi-column, actions), check and exclusion constraints, the foreign keys that reference a table; database encoding and text rules, the collation for a locale; SQLAlchemy Inspector as the model | any | pg |
 | [`pgerrcode`](modules/pgerrcode/README.md) | 3? (H) | PostgreSQL SQLSTATE codes by name: a constant per code, the condition name of a code, its class with the class's description, error/warning/success; generated from PostgreSQL's errcodes.txt (REL_19_0); Go's pgerrcode and psycopg.errors as the model | any | — |
 | [`pgexpr`](modules/pgexpr/README.md) | 3? (H) | A subset of PostgreSQL scalar expressions compiled against a record's columns and computed on the client with the server's results: three-valued logic, numeric arithmetic with display scales and half-away rounding, integer overflow, dates, CASE, IN, BETWEEN, LIKE, COALESCE and the text pg_get_constraintdef prints; what it does not know it refuses, so a CHECK constraint can be tested before the write and the rest left to the server | any | decimal, datefmt |
+| [`pgmigrate`](modules/pgmigrate/README.md) | 5 (H) | PostgreSQL schema versions applied by the program that carries them: numbered SQL files checked at compile time, a history table with SHA-256 checksums, one session-level advisory lock, a transaction per file (or a marked statement outside one), the baseline of an existing database, programs older than the database, a script for an administrator; refinery, dbmate and Flyway as the model | any | pg |
 | [`pgnotify`](modules/pgnotify/README.md) | 3? (H) | PostgreSQL LISTEN that stays up over pg: its own connection, LISTEN on every channel, each NOTIFY to a handler, reconnect with a growing pause and LISTEN again, a connected event to catch up on, idle ticks on the same session; jackc/pgxlisten as the model | any | pg |
 | [`pgpool`](modules/pgpool/README.md) | 2 (S,E) | PostgreSQL connection pool over pg: min/max size, fair waiters with a deadline, lifetime and idle limits, a ping after idleness, rollback or close on release, reconnect backoff; pgxpool and psycopg_pool as the model | any | pg |
 | [`pgrepl`](modules/pgrepl/README.md) | 2 (S) | PostgreSQL streaming replication over `pg`: replication slots, START_REPLICATION, TIMELINE_HISTORY and BASE_BACKUP, XLogData/keepalive/standby status messages, and the pgoutput logical decoding format (protocol 1–4, streaming and two-phase); pglogrepl's shape | any | pg, pgtypes |
@@ -556,6 +562,7 @@ Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`finstats`](modules/finstats/README.md) | 2 (S,E,P) | Portfolio/financial statistics over plain slices — XIRR, TWR, risk, beta, Monte-Carlo, correlation, drawdowns. | any | datefmt, sort |
 | [`fuzzysearch`](modules/fuzzysearch/README.md) | 3 (S,H,P) | Bounded-edit-distance typo-tolerant lookup over a static string set — DoS-bounded, the typo-tolerant sibling of `trie`. | any | trie |
 | [`geoindex`](modules/geoindex/README.md) | 4 (S) | Static spatial index for bbox and nearest-neighbour queries over a large fixed geo-point set — DoS-bounded, zero-copy. | any | — |
+| [`hiertree`](modules/hiertree/README.md) | 4? (A) | A forest made of rows that name their parents (a table with a reference to itself): the rows depth first with every branch as one range, depths, orphans as roots, loops cut open, what may move where, the lines shown when some nodes are closed | any | — |
 | [`indicators`](modules/indicators/README.md) | 3 (P) | Technical-analysis indicators (TA-Lib parity): moving averages (SMA to T3, KAMA, HMA, ALMA), MACD, RSI, Bollinger / Keltner / Donchian bands, ATR, stochastic, SAR, Supertrend, Ichimoku, rolling max/min/sum, plus 50 volume, volatility, price-transform, statistic and math-operator functions (OBV, VWAP, CMF, KVO, BBW, LINEARREG, MEDIAN, ...), the Hilbert-transform cycle indicators with MAMA (HT_DCPERIOD, HT_SINE, HT_TRENDLINE, ...), three Swiss-Army-Knife filters, the 15 math transforms (SIN, LN, SQRT, ...), 57 momentum functions (ADX, AROON, ROC, CCI, MFI, TRIX, APO / PPO, KST, KDJ, STOCHRSI, ...) and the 61 candlestick patterns (CDLDOJI, CDLENGULFING, CDLHIKKAKE, ... with TA-Lib's candle settings as a per-call parameter); all 237 of TA-Lib 0.8.3's functions, 37 more from the competitor survey (ZSCORE, SKEW, HILO, CHANDELIER, RVGI, HWC, CROSSOVER, ...), a function table (`catalog`), stream `reset()` and an opt-in strict input layer (`validate`). | any | — |
 | [`jobqueue`](modules/jobqueue/README.md) | 3 (S,H,P) | Durable background-job queue over `kv` — lease/retry/dead-letter queue, per-partition FIFO under priority. | posix | kv, clock |
 | [`jsonshape`](modules/jsonshape/README.md) | 2 (S,E) | JSON → `dataframe.Frame` reshaping and RFC 9535 JSONPath queries — path to items, typed column projection, Normalized Paths. | any | dataframe, regex, jsontext |
@@ -721,13 +728,14 @@ Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`lz4`](modules/lz4/README.md) | 3 (S) | LZ4 block and frame (.lz4) codec: fast greedy compressor with acceleration, bounded decompressor for frames (checksums, linked blocks, skippable, legacy) and raw blocks | any | — |
 | [`lzma`](modules/lzma/README.md) | 2 (S,P) | LZMA1, LZMA2 and the .xz / .lzma containers: streaming decoder with a dictionary cap, and a liblzma-compatible encoder | any | crc64 |
 | [`matrix-json`](modules/matrix-json/README.md) | 3 (S,P) | Matrix JSON layer: canonical JSON (exact integers, duplicate keys refused), signed JSON (sign, add, strict verify) and the identifier grammar (user, room, event, alias, server name, mxc, key IDs), and matrix: URIs / matrix.to links. | any | jsontext, ct25519, netaddr |
-| [`numparse`](modules/numparse/README.md) | 1 | Locale-aware grouped-number parsing (thousands/decimal separators) into an exact `decimal.Decimal`, and formatting back. | any | decimal |
+| [`numparse`](modules/numparse/README.md) | 2 (A) | Locale-aware grouped-number parsing (thousands/decimal separators) into an exact `decimal.Decimal`, and formatting back. | any | decimal |
 | [`pdfwrite`](modules/pdfwrite/README.md) | 3? (E,H,P) | PDF 1.7 writer: pages of text in embedded, subset TrueType fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, clipping, RGB/grey/alpha images and JPEG pass-through, links, nested bookmarks, document information; streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model | any | fontsubset |
 | [`plural`](modules/plural/README.md) | 3? (A,H,P) | CLDR plural rules: the cardinal (1 day, 2 days) and ordinal (1st, 2nd) category of a number in 220 languages, decimals and compact exponents included; table-driven, no allocation. | any | — |
 | [`protobuf`](modules/protobuf/README.md) | 3 (S,E,H,P) | Protocol Buffers wire format (proto3) codec — schema derived at comptime from Zig structs (oneof, map, well-known types incl. Any/Struct), no `.proto` compiler; untrusted-input hardened. | any | — |
 | [`qr`](modules/qr/README.md) | 3 (S,E,H,P) | QR Code encoder and decoder (ISO/IEC 18004 model 2) — versions 1–40, levels L/M/Q/H, numeric/alphanumeric/byte modes, Reed-Solomon error correction, structured append; SVG and terminal renderers, allocation-free. | any | — |
 | [`qrscan`](modules/qrscan/README.md) | 4 (S) | Locate a QR symbol in a grayscale image (luma + stride, camera or canvas) at any rotation and moderate tilt, and sample it into a `qr.Matrix`; block-adaptive binarisation, connected-component finder location, allocation-free. | any | qr |
 | [`regex`](modules/regex/README.md) | 2 (P) | RE2-syntax regular expressions at parity with Go regexp — linear time, comptime compile, alloc-free match | any | unitext |
+| [`safelink`](modules/safelink/README.md) | 4? (A) | The URL a program may open for a web address, an e-mail address or a phone number kept as text: http, https, mailto and tel only, rewritten from what was understood (IDNA host, no user name, no header fields, no control characters), or nothing | any | unitext |
 | [`spayd`](modules/spayd/README.md) | 3? (E,H) | SPAYD (Short Payment Descriptor, the Czech/Slovak "QR Platba" text): write with every field checked (IBAN mod 97, symbols, lengths, amount), parse with percent-decoding and checksum, and Czech/Slovak domestic account numbers (mod 11) to IBAN | any | — |
 | [`tar`](modules/tar/README.md) | 2 (S,P) | ustar/GNU tar reader+writer (preserves uid/gid/mtime) + gzip. | any (packer: linux) | — |
 | [`tz`](modules/tz/README.md) | 2 (S,E,P) | IANA time-zone offset lookup — zone name → UTC offset/DST/abbreviation at a given instant (598 zones + POSIX-TZ footer). | any | datefmt |
@@ -760,6 +768,8 @@ Every one of the 298 modules above claims `.linux64` (Linux, amd64 or arm64) —
 | [`pollworker`](modules/pollworker/README.md) | 3 (S,E,H,P) | Single-owner `poll(2)` loop plus a lock-free fork/exec job table, for offloading blocking work off the loop thread. | **linux** | stopsignal |
 | [`procrun`](modules/procrun/README.md) | 2 (S,E,P) | Subprocess runner — reap-race-tolerant wait, deadlock-free capped stdio capture, timeout, streaming, and cancel. | any | argsafe, clock |
 | [`sandbox`](modules/sandbox/README.md) | 1 | Process self-hardening for an internet-facing server — privilege drop, `setrlimit`/no core dumps, Landlock fs allow-list, seccomp-bpf. | **linux** | — |
+| [`secretstore`](modules/secretstore/README.md) | 5 (H) | Passwords and tokens in the operating system's own store, no file to fall back to: the freedesktop.org Secret Service over a D-Bus client of its own (GNOME Keyring, KWallet, KeePassXC; locked collections, prompts) and the Windows Credential Manager; put, get, delete by service and account; python-keyring and go-keyring as the model | Linux (Secret Service), Windows (Credential Manager) | — |
+| [`selfupdate`](modules/selfupdate/README.md) | 5 (H) | A program that updates itself from a shared folder or HTTPS: a manifest signed with minisign (two keys for rotation, no downgrade, optional expiry), the download checked by size and SHA-256, the swap by renaming, the previous version kept until the new one has run and brought back when it does not; and the publishing half. Sparkle, Velopack and TUF as the model | Linux, Windows (compiled, not yet run) | http, minisign |
 | [`stopsignal`](modules/stopsignal/README.md) | 3 (S,E) | The process's own stop signals (SIGTERM/SIGINT/SIGHUP...) via blocked mask + signalfd: wait/poll/fd, no global handler (Go signal.NotifyContext, tokio signal::unix). | linux (signalfd); error.Unsupported elsewhere | — |
 | [`testkit`](modules/testkit/README.md) | 1 | Test-only shared harness — deterministic fuzz driver with shrinking and drawn faults, dead-stack probe, guard-page buffers, hex KAT decoding, golden byte diff, skip conventions; wired via build.zig test_deps, absent from consumer imports | any | — |
 | [`uci`](modules/uci/README.md) | 2 (S) | OpenWRT UCI config parser + serializer + typed model, with stable round-trip. | any (codec); Linux/POSIX file layer (`Store`, `Session`) | — |
