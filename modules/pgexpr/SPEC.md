@@ -115,8 +115,18 @@ None.
 
 ## Backlog / deferred
 
-- `timestamp` and `time` (comparison, `+ interval`): needs a first rule that uses them.
-- `LIKE … ESCAPE`, `ILIKE`, `lower`/`upper`: the case of non-ASCII letters is the collation's.
+- **`timestamp`, `timestamptz` and `time`** (consumer request 2026-12-19, a first rule that uses them now exists):
+  `=`, `<`, `BETWEEN` and comparison with `CURRENT_DATE` and `now()`; `± interval` (`changed_at > CURRENT_DATE - 7`,
+  `changed_at < now() - interval '1 hour'`, a CHECK `ended_at >= started_at`). `now()` and the session's time zone
+  for `timestamptz` are the caller's, as `Row.today` is; the results must be the server's (vectors against it).
+  Equivalents: DevExpress/Excel date-time rules ("in the last 7 days").
+- **`ILIKE`, `lower`, `upper`** (consumer request 2026-12-19: a grid's "contains" rule that ignores the case):
+  Unicode simple case mapping over zig-libs' own tables (`unitext`), documented as "what a UTF-8 ICU or libc
+  locale does"; the `C` collation (ASCII only) as an option. `LIKE … ESCAPE` with it.
+- **Typed bounds of a CHECK** (consumer request 2026-12-20, filed against pgcatalog; it belongs here, where the
+  definitions are parsed): `columnBounds(def, column) -> { min: ?Bound, max: ?Bound }`, `Bound = { text, type,
+  inclusive }`, the constant unquoted and without its cast so numbers stay exact; null when the CHECK says more
+  than comparisons of the column with constants joined by AND. Schema tools derive a field's range this way.
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
 - `position`, `substr`, `replace`, `starts_with`, regular expressions (`~`).

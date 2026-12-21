@@ -1706,6 +1706,14 @@ is gone from here.
 6. ~~**The fastest in the field measured**~~ — done 2026-12-03 for tokio-postgres
    (`tools/rust_bench`); pgx and asyncpg left out (see *Fastest*).
 
+**Consumer requests:**
+
+- **The cause of a failed connect as an enum** (2026-12-20): `Diagnostic.cause(err)` for the last host
+  tried: wrong password, password needed, not allowed (28000), no such database (3D000), too many
+  connections (53300), starting up (57P03), host unknown, unreachable/refused, timed out, certificate not
+  trusted, no encryption offered, other. Every interactive client words these for its user; which error
+  and SQLSTATE mean what is the driver's knowledge.
+
 **Left from earlier phases:**
 
 - *BOUNCED (waits-external):* Tooling: a dry run of `tools/libpq-bump.sh` on the first minor release (REL_19_1; it waits for that release).

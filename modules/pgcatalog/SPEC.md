@@ -117,6 +117,14 @@ wrong join or a wrong order shows as a mismatch.
 
 ## Backlog / deferred
 
+- **Exclusion constraints** (consumer request 2026-12-20): `contype = 'x'` as `Constraint{ .kind = .exclusion,
+  .columns, .definition }`; a consumer meeting SQLSTATE 23P01 gets only the constraint's name from the server.
+- **Incoming foreign keys** (consumer request 2026-12-20): the keys of other tables that reference this one,
+  `{ table, constraint, columns, references }`, as psql's `\d` "Referenced by"; finds a link table (m:n) or
+  a detail from its parent.
+- **Enum labels of an array column** (consumer request 2026-12-20): `Column.enum_labels` through
+  `pg_type.typelem` (a domain over the array included) with `is_array` saying they are the elements'; the
+  element type's name beside `type_text`. Today the join uses the column's own type and finds nothing.
 - **Survey** (SURVEY-PLAYBOOK.md): SQLAlchemy `Inspector` (reference), sea-schema, `pg_dump`'s
   catalog queries, Go's `pgx`-based introspection; sets Scope.
 - **Indexes** (`get_indexes`: columns, expressions, partial predicate, method, uniqueness),
