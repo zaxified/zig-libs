@@ -121,6 +121,40 @@ const setup_sql = [_][]const u8{
     "CREATE SERVER nowhere_srv FOREIGN DATA WRAPPER nowhere",
     "CREATE FOREIGN TABLE ft (a int) SERVER nowhere_srv",
     "CREATE TYPE pair AS (a int, b int)",
+    // an enum without a label, and a table with every kind of index (`indexesStep`)
+    "CREATE TYPE hollow AS ENUM ()",
+    \\CREATE TABLE xindexed (
+    \\  id int PRIMARY KEY, a text, b int, c int, d text,
+    \\  CONSTRAINT xindexed_uc UNIQUE (b, c)
+    \\)
+    ,
+    "CREATE INDEX xi_lower ON xindexed (lower(a), b DESC NULLS LAST)",
+    "CREATE UNIQUE INDEX xi_part ON xindexed (c) INCLUDE (d) WHERE c > 0",
+    "CREATE INDEX xi_hash ON xindexed USING hash (a)",
+    "CREATE INDEX xi_nf ON xindexed (b NULLS FIRST, c DESC)",
+    "CREATE UNIQUE INDEX mv_id ON mv (id)",
+    // a unique index that is no constraint, and a foreign key that rests on it: its `conindid` points
+    // here, from another table; an index left INVALID by a failed concurrent build (the duplicate rows)
+    "CREATE TABLE xtarget (id int)",
+    "CREATE UNIQUE INDEX xtarget_id_ux ON xtarget (id)",
+    "CREATE TABLE xref (t int REFERENCES xtarget (id))",
+    "CREATE TABLE xdup (a int)",
+    "INSERT INTO xdup VALUES (1), (1)",
+    // two enums of one name in two schemas, next to each other in the list
+    "CREATE TYPE sales.shirt AS ENUM ('xl')",
+    // sorts before every other name but sits in the last schema: schema order and name order differ
+    "CREATE TYPE sales.aaa AS ENUM ('q')",
+    // the same name in two schemas that follow each other in the list (the last type of `public`, the
+    // only one of `q`); `clerk` has no USAGE on `q`
+    "CREATE SCHEMA q",
+    "CREATE TYPE zlast AS ENUM ('z')",
+    "CREATE TYPE q.zlast AS ENUM ('r')",
+    // identifiers that need quoting: as an INCLUDE column (the last, only index of its table) and as a key
+    "CREATE TABLE xinc (a int, \"Odd Col\" int, \"Key Col\" int)",
+    "CREATE INDEX xinc_z ON xinc (\"Key Col\") INCLUDE (\"Odd Col\")",
+    // a condition the server prints without the parentheses of the stored tree when asked to pretty-print
+    "CREATE VIEW sales.big_invoice AS SELECT year, no FROM sales.invoice WHERE year > 2000 AND no < 5",
+    "CREATE VIEW \"Mixed View\" AS SELECT \"Odd Col\" FROM \"Mixed Case\"",
     // schema names that begin with `pg` but are not system schemas; names that need quoting
     "CREATE SCHEMA pgx",
     "CREATE TABLE pgx.t (a int)",
@@ -128,6 +162,7 @@ const setup_sql = [_][]const u8{
     "CREATE COLLATION \"Odd Schema\".\"oq_PP.utf8\" (provider = libc, locale = 'en_US.utf8')",
     "CREATE TABLE \"Odd Schema\".\"Odd Tab\" (x text COLLATE \"Odd Schema\".\"oq_PP.utf8\")",
     "CREATE TYPE \"Odd Schema\".\"Odd Kind\" AS ENUM ('a', 'b')",
+    "CREATE VIEW \"Odd Schema\".\"Odd View\" AS SELECT x FROM \"Odd Schema\".\"Odd Tab\"",
     "CREATE TYPE \"Odd Mood\" AS ENUM ('x', 'y')",
     // collations a user made: an ICU one found by its locale, libc ones found by a hyphenated locale
     "CREATE COLLATION zz_natural (provider = icu, locale = 'sk-u-co-search')",
@@ -205,6 +240,10 @@ pub fn main(init: std.process.Init) !u8 {
     const c = try connect(gpa, io, server.port, "postgres");
     defer c.close();
     for (setup_sql) |sql| try exec(c, sql);
+    // a superuser may create in `information_schema`; its enums are system ones and must not be listed
+    _ = c.exec("CREATE TYPE information_schema.hidden AS ENUM ('h')", .{}) catch {};
+    // fails on the duplicates and leaves an INVALID index behind
+    if (c.exec("CREATE UNIQUE INDEX CONCURRENTLY xdup_ux ON xdup (a)", .{})) |_| return error.ExpectedUniqueViolation else |_| {}
 
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
@@ -216,6 +255,9 @@ pub fn main(init: std.process.Init) !u8 {
     try itemStep(c, arena);
     try namesStep(c, arena);
     try referencedStep(c, arena);
+    try enumsStep(c, arena);
+    try viewStep(c, arena);
+    try indexesStep(c, arena);
     std.debug.print("interop-pgcatalog: step list\n", .{});
     try listStep(c, arena);
     try privilegeStep(c, arena);
@@ -499,6 +541,151 @@ fn referencedStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     } else |e| check(e == error.NoSuchTable, "referencedBy(no_such_table): {t}", .{e});
 }
 
+/// A whitespace run is one space and the ends are trimmed: the server's layout of a view's text
+/// (line breaks, indentation) is its own business, the words are what is checked.
+fn collapse(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, text, " \t\r\n");
+    while (it.next()) |w| {
+        if (out.items.len > 0) try out.append(arena, ' ');
+        try out.appendSlice(arena, w);
+    }
+    return out.items;
+}
+
+fn enumsStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+    // every enum type of the schema written above, by schema and name (C order: capitals first);
+    // the labels in `enumsortorder`; `hollow` has none; arrays and domains over enums are not enums
+    const es = try pgcatalog.listEnums(c, arena, null);
+    const Want = struct { []const u8, []const u8, []const []const u8 };
+    const want = [_]Want{
+        .{ "Odd Schema", "Odd Kind", &.{ "a", "b" } },
+        .{ "public", "Odd Mood", &.{ "x", "y" } },
+        .{ "public", "hollow", &.{} },
+        .{ "public", "mood", &.{ "angry", "sad", "ok", "happy" } },
+        .{ "public", "shirt", &.{ "s", "m", "l" } },
+        .{ "public", "zlast", &.{"z"} },
+        .{ "q", "zlast", &.{"r"} },
+        .{ "sales", "aaa", &.{"q"} },
+        .{ "sales", "shirt", &.{"xl"} },
+        .{ "sales", "tier", &.{ "gold", "silver" } },
+    };
+    check(es.len == want.len, "listEnums {d} types, want {d}", .{ es.len, want.len });
+    if (es.len == want.len) for (es, want) |e, w| {
+        check(eqStr(e.schema, w[0]) and eqStr(e.name, w[1]), "listEnums {s}.{s}, want {s}.{s}", .{ e.schema, e.name, w[0], w[1] });
+        expectList("listEnums labels", e.labels, w[2]);
+    };
+    const sales = try pgcatalog.listEnums(c, arena, "sales");
+    check(sales.len == 3 and eqStr(sales[0].name, "aaa") and eqStr(sales[1].name, "shirt") and eqStr(sales[2].name, "tier"), "listEnums(sales) {d}", .{sales.len});
+    if (sales.len == 3) expectList("sales.shirt labels", sales[1].labels, &.{"xl"});
+    check((try pgcatalog.listEnums(c, arena, "no_such_schema")).len == 0, "listEnums of no schema", .{});
+    check((try pgcatalog.listEnums(c, arena, "pg_catalog")).len == 0, "no system enums", .{});
+}
+
+fn viewStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+    // `CREATE VIEW sales.open_invoice AS SELECT year, no FROM sales.invoice`
+    expectStr("view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .parse("sales.open_invoice"))), "SELECT year, no FROM sales.invoice;");
+    // a materialized view, by an unqualified name on the search_path
+    expectStr("matview definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .parse("mv"))), "SELECT id FROM customer;");
+    // a name that needs quoting; the server drops the qualifier of the only table in the FROM
+    expectStr("quoted view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .{ .schema = "Odd Schema", .name = "Odd View" })), "SELECT x FROM \"Odd Schema\".\"Odd Tab\";");
+    // pretty-printed: no parenthesis around each comparison (`WHERE ((year > 2000) AND (no < 5))` unpretty)
+    const big = try pgcatalog.viewDefinition(c, arena, .parse("sales.big_invoice"));
+    check(std.mem.indexOf(u8, big, "((") == null and std.mem.indexOf(u8, big, "WHERE") != null, "big_invoice definition {s}", .{big});
+    // an unqualified name that needs quoting, found on the search_path
+    expectStr("mixed-case view definition", try collapse(arena, try pgcatalog.viewDefinition(c, arena, .{ .name = "Mixed View" })), "SELECT \"Odd Col\" FROM \"Mixed Case\";");
+    // a table, a type, nothing, an empty part: no view of that name
+    for ([_]pgcatalog.Name{ .parse("customer"), .parse("sales.invoice"), .parse("mood"), .parse("no_such_view"), .{ .name = "" }, .parse("sales.") }) |n| {
+        if (pgcatalog.viewDefinition(c, arena, n)) |_| check(false, "viewDefinition({s}) resolved", .{n.name}) else |e| check(e == error.NoSuchTable, "viewDefinition({s}): {t}", .{ n.name, e });
+    }
+}
+
+const WantKey = struct { ?[]const u8, []const u8, bool, bool };
+
+fn expectIndex(
+    comptime what: []const u8,
+    got: pgcatalog.Index,
+    method: []const u8,
+    flags: struct { unique: bool = false, primary: bool = false, constraint: bool = false },
+    keys: []const WantKey,
+    include: []const []const u8,
+    predicate: ?[]const u8,
+) void {
+    expectStr(what ++ " method", got.method, method);
+    check(got.unique == flags.unique and got.primary == flags.primary and got.constraint_backed == flags.constraint and got.valid, what ++ " flags unique {} primary {} constraint {} valid {}", .{ got.unique, got.primary, got.constraint_backed, got.valid });
+    check(got.keys.len == keys.len, what ++ " keys {d}, want {d}", .{ got.keys.len, keys.len });
+    if (got.keys.len == keys.len) for (got.keys, keys) |k, w| {
+        expectStr(what ++ " key column", k.column, w[0]);
+        expectStr(what ++ " key text", k.text, w[1]);
+        check(k.descending == w[2] and k.nulls_first == w[3], what ++ " key {s}: desc {} nulls first {}, want {} {}", .{ k.text, k.descending, k.nulls_first, w[2], w[3] });
+    };
+    expectList(what ++ " include", got.include, include);
+    expectStr(what ++ " predicate", got.predicate, predicate);
+    check(std.mem.startsWith(u8, got.definition, "CREATE "), what ++ " definition {s}", .{got.definition});
+}
+
+fn indexesStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+    // `xindexed`, as the DDL says. Index names sort in C order: `xi_` before `xin`.
+    const ix = try pgcatalog.indexes(c, arena, .parse("xindexed"));
+    const names = [_][]const u8{ "xi_hash", "xi_lower", "xi_nf", "xi_part", "xindexed_pkey", "xindexed_uc" };
+    check(ix.len == names.len, "xindexed indexes {d}, want {d}", .{ ix.len, names.len });
+    if (ix.len == names.len) {
+        for (ix, names) |i, n| expectStr("index name", i.name, n);
+        expectIndex("xi_hash", ix[0], "hash", .{}, &.{.{ "a", "a", false, false }}, &.{}, null);
+        // an expression has no column; DESC NULLS LAST is spelled out, so the flags differ from the default
+        expectIndex("xi_lower", ix[1], "btree", .{}, &.{ .{ null, "lower(a)", false, false }, .{ "b", "b", true, false } }, &.{}, null);
+        // NULLS FIRST on an ascending key; DESC alone has NULLS FIRST
+        expectIndex("xi_nf", ix[2], "btree", .{}, &.{ .{ "b", "b", false, true }, .{ "c", "c", true, true } }, &.{}, null);
+        // a partial unique index with an INCLUDE column (not a key part), no constraint behind it
+        expectIndex("xi_part", ix[3], "btree", .{ .unique = true }, &.{.{ "c", "c", false, false }}, &.{"d"}, "c > 0");
+        expectIndex("xindexed_pkey", ix[4], "btree", .{ .unique = true, .primary = true, .constraint = true }, &.{.{ "id", "id", false, false }}, &.{}, null);
+        // the UNIQUE (b, c) constraint: both columns, in the constraint's order
+        expectIndex("xindexed_uc", ix[5], "btree", .{ .unique = true, .constraint = true }, &.{ .{ "b", "b", false, false }, .{ "c", "c", false, false } }, &.{}, null);
+        expectStr("xi_part definition", ix[3].definition, "CREATE UNIQUE INDEX xi_part ON public.xindexed USING btree (c) INCLUDE (d) WHERE (c > 0)");
+    }
+    // an index with no constraint, though a foreign key of another table rests on it
+    const tg = try pgcatalog.indexes(c, arena, .parse("xtarget"));
+    check(tg.len == 1, "xtarget indexes {d}", .{tg.len});
+    if (tg.len == 1) expectIndex("xtarget_id_ux", tg[0], "btree", .{ .unique = true }, &.{.{ "id", "id", false, false }}, &.{}, null);
+    // the index of a failed CREATE INDEX CONCURRENTLY: unique, not valid
+    const dup = try pgcatalog.indexes(c, arena, .parse("xdup"));
+    check(dup.len == 1 and dup[0].unique and !dup[0].valid and eqStr(dup[0].name, "xdup_ux"), "xdup indexes {d}", .{dup.len});
+    // an exclusion constraint's index: backed, one plain column and one expression
+    const bk = try pgcatalog.indexes(c, arena, .parse("booking"));
+    check(bk.len == 4, "booking indexes {d}", .{bk.len});
+    if (bk.len == 4) {
+        for (bk, [_][]const u8{ "booking_ab", "booking_ba", "booking_no_overlap", "booking_pkey" }) |i, n| expectStr("booking index name", i.name, n);
+        check(bk[0].constraint_backed and bk[1].constraint_backed and bk[2].constraint_backed and bk[3].constraint_backed, "booking indexes back a constraint each", .{});
+        check(bk[2].keys.len == 2 and !bk[2].unique, "booking_no_overlap keys {d} unique {}", .{ bk[2].keys.len, bk[2].unique });
+        if (bk[2].keys.len == 2) {
+            expectStr("exclusion key 1", bk[2].keys[0].column, "room");
+            expectStr("exclusion key 2 column", bk[2].keys[1].column, null);
+            expectStr("exclusion key 2", bk[2].keys[1].text, "(cust + 1)");
+        }
+    }
+    // an INCLUDE column and a key column that need quoting: the part's text is quoted as SQL writes it,
+    // the column's own name is not
+    const xinc = try pgcatalog.indexes(c, arena, .parse("xinc"));
+    check(xinc.len == 1, "xinc indexes {d}", .{xinc.len});
+    if (xinc.len == 1) expectIndex("xinc_z", xinc[0], "btree", .{}, &.{.{ "Key Col", "\"Key Col\"", false, false }}, &.{"Odd Col"}, null);
+    // a materialized view takes indexes; a view and a table without any have none
+    const mv = try pgcatalog.indexes(c, arena, .parse("mv"));
+    check(mv.len == 1, "mv indexes {d}", .{mv.len});
+    if (mv.len == 1) expectIndex("mv_id", mv[0], "btree", .{ .unique = true }, &.{.{ "id", "id", false, false }}, &.{}, null);
+    check((try pgcatalog.indexes(c, arena, .parse("sales.open_invoice"))).len == 0, "a view has no index", .{});
+    check((try pgcatalog.indexes(c, arena, .parse("pgx.t"))).len == 0, "pgx.t has no index", .{});
+    // `sales.invoice`: PRIMARY KEY (year, no) and UNIQUE (id), by index name
+    const inv = try pgcatalog.indexes(c, arena, .parse("sales.invoice"));
+    check(inv.len == 2, "sales.invoice indexes {d}", .{inv.len});
+    if (inv.len == 2) {
+        expectIndex("invoice_id_key", inv[0], "btree", .{ .unique = true, .constraint = true }, &.{.{ "id", "id", false, false }}, &.{}, null);
+        expectIndex("invoice_pkey", inv[1], "btree", .{ .unique = true, .primary = true, .constraint = true }, &.{ .{ "year", "year", false, false }, .{ "no", "no", false, false } }, &.{}, null);
+    }
+    for ([_]pgcatalog.Name{ .parse("no_such_table"), .{ .name = "" }, .parse(".customer") }) |n| {
+        if (pgcatalog.indexes(c, arena, n)) |_| check(false, "indexes({s}) resolved", .{n.name}) else |e| check(e == error.NoSuchTable, "indexes({s}): {t}", .{ n.name, e });
+    }
+}
+
 fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     const all = try pgcatalog.listTables(c, arena, null);
     // by schema, then name; the partition stands under its parent
@@ -506,14 +693,22 @@ fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     // the composite type `pair`, the partition, `pg_catalog`, `information_schema`, `pg_toast`.
     const want = [_][2][]const u8{
         .{ "Odd Schema", "Odd Tab" },
+        .{ "Odd Schema", "Odd View" },
         .{ "pgx", "t" },
         .{ "public", "Mixed Case" },
+        .{ "public", "Mixed View" },
         .{ "public", "booking" },
         .{ "public", "customer" },
         .{ "public", "ft" },
         .{ "public", "log" },
         .{ "public", "mv" },
         .{ "public", "wardrobe" },
+        .{ "public", "xdup" },
+        .{ "public", "xinc" },
+        .{ "public", "xindexed" },
+        .{ "public", "xref" },
+        .{ "public", "xtarget" },
+        .{ "sales", "big_invoice" },
         .{ "sales", "invoice" },
         .{ "sales", "item" },
         .{ "sales", "open_invoice" },
@@ -523,16 +718,16 @@ fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
         check(eqStr(got.schema, w[0]) and eqStr(got.name, w[1]), "listTables {s}.{s}, want {s}.{s}", .{ got.schema, got.name, w[0], w[1] });
     };
     if (all.len == want.len) {
-        check(all[5].kind == .foreign_table, "ft kind {t}", .{all[5].kind});
-        check(all[7].kind == .materialized_view, "mv kind {t}", .{all[7].kind});
-        check(all[6].kind == .partitioned_table, "log kind {t}", .{all[6].kind});
-        check(all[4].kind == .table, "customer kind {t}", .{all[4].kind});
+        check(all[7].kind == .foreign_table, "ft kind {t}", .{all[7].kind});
+        check(all[9].kind == .materialized_view, "mv kind {t}", .{all[9].kind});
+        check(all[8].kind == .partitioned_table, "log kind {t}", .{all[8].kind});
+        check(all[6].kind == .table, "customer kind {t}", .{all[6].kind});
     }
     const sales = try pgcatalog.listTables(c, arena, "sales");
-    check(sales.len == 3, "listTables(sales) {d}", .{sales.len});
-    if (sales.len == 3) {
-        check(sales[2].kind == .view, "open_invoice kind {t}", .{sales[2].kind});
-        expectStr("open_invoice comment", sales[2].comment, "Neuhrazené");
+    check(sales.len == 4, "listTables(sales) {d}", .{sales.len});
+    if (sales.len == 4) {
+        check(sales[3].kind == .view, "open_invoice kind {t}", .{sales[3].kind});
+        expectStr("open_invoice comment", sales[3].comment, "Neuhrazené");
     }
 
     // a role sees only what it may read
@@ -544,7 +739,22 @@ fn listStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     const no_select = pgcatalog.describe(c, arena, .{ .schema = "sales", .name = "item" });
     const no_usage_enum = pgcatalog.enumLabels(c, arena, .{ .schema = "Odd Schema", .name = "Odd Kind" });
     const clerk_enum = pgcatalog.enumLabels(c, arena, .{ .schema = "sales", .name = "tier" });
+    // `clerk` may use `public` and `sales`, not `Odd Schema`
+    const clerk_enums = pgcatalog.listEnums(c, arena, null);
+    const clerk_view = pgcatalog.viewDefinition(c, arena, .parse("sales.open_invoice"));
+    const clerk_nousage_view = pgcatalog.viewDefinition(c, arena, .{ .schema = "Odd Schema", .name = "Odd Tab" });
+    const clerk_indexes = pgcatalog.indexes(c, arena, .parse("sales.invoice"));
+    const clerk_nousage_ix = pgcatalog.indexes(c, arena, .{ .schema = "Odd Schema", .name = "Odd Tab" });
     try exec(c, "RESET ROLE");
+    if (clerk_enums) |es| {
+        const want_e = [_][2][]const u8{ .{ "public", "Odd Mood" }, .{ "public", "hollow" }, .{ "public", "mood" }, .{ "public", "shirt" }, .{ "public", "zlast" }, .{ "sales", "aaa" }, .{ "sales", "shirt" }, .{ "sales", "tier" } };
+        check(es.len == want_e.len, "clerk listEnums {d}, want {d}", .{ es.len, want_e.len });
+        if (es.len == want_e.len) for (es, want_e) |e, w| check(eqStr(e.schema, w[0]) and eqStr(e.name, w[1]), "clerk enum {s}.{s}, want {s}.{s}", .{ e.schema, e.name, w[0], w[1] });
+    } else |e| check(false, "clerk listEnums: {t}", .{e});
+    if (clerk_view) |v| check(std.mem.indexOf(u8, v, "FROM sales.invoice") != null, "clerk view definition {s}", .{v}) else |e| check(false, "clerk viewDefinition: {t}", .{e});
+    if (clerk_nousage_view) |_| check(false, "viewDefinition in a schema without USAGE", .{}) else |e| check(e == error.NoSuchTable, "viewDefinition without USAGE: {t}", .{e});
+    if (clerk_indexes) |ix| check(ix.len == 2, "clerk indexes of sales.invoice {d}, want 2 (pkey, id key)", .{ix.len}) else |e| check(false, "clerk indexes: {t}", .{e});
+    if (clerk_nousage_ix) |_| check(false, "indexes in a schema without USAGE", .{}) else |e| check(e == error.NoSuchTable, "indexes without USAGE: {t}", .{e});
     if (clerk_enum) |l| expectList("enum labels with USAGE only", l, &.{ "gold", "silver" }) else |e| check(false, "enum with USAGE only: {t}", .{e});
     // an empty name, or a schema that does not exist, has no labels (and is no error)
     expectList("enum labels, empty name", try pgcatalog.enumLabels(c, arena, .{ .name = "" }), &.{});
@@ -693,9 +903,9 @@ const Server = struct {
         var port_arg: [16]u8 = undefined;
         const port_set = try std.mem.print(&port_arg, "port={d}", .{port});
         const raw_id = try run(gpa, io, env, &.{
-            "podman",                     "run",                             "-d",     "--rm",                     "--network", "host",
-            "-e",                         "POSTGRES_HOST_AUTH_METHOD=trust", "-e",     "POSTGRES_PASSWORD=unused", image,       "-c",
-            "listen_addresses=127.0.0.1", "-c",                              port_set,
+            "podman",  "run",                        "-d",                         "--rm",                            "--network", "host",
+            "--label", "zig-libs.interop=pgcatalog", "-e",                         "POSTGRES_HOST_AUTH_METHOD=trust", "-e",        "POSTGRES_PASSWORD=unused",
+            image,     "-c",                         "listen_addresses=127.0.0.1", "-c",                              port_set,
         });
         defer gpa.free(raw_id);
         const id = try gpa.dupe(u8, std.mem.trim(u8, raw_id, " \n"));

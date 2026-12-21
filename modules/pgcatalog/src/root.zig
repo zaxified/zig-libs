@@ -7,7 +7,8 @@
 //! base, an array's element type), its primary key, unique, foreign-key,
 //! check and exclusion constraints (multi-column, with the referential
 //! actions), the foreign keys of other tables that point to it, the table
-//! comment, the database's encoding and text rules, and the server's
+//! comment, the enum types with their labels, a view's definition, a table's
+//! indexes, the database's encoding and text rules, and the server's
 //! collation for a locale.
 //!
 //!     const t = try pgcatalog.describe(conn, arena, .parse("customer"));
@@ -733,6 +734,200 @@ pub fn enumLabels(conn: *Conn, arena: Allocator, name: Name) Error![]const []con
     defer rows.deinit();
     var out: std.ArrayList([]const u8) = .empty;
     while (try rows.next()) |r| try out.append(arena, try dupe(arena, r.get(0)));
+    return out.toOwnedSlice(arena);
+}
+
+// ── enum types of a schema ────────────────────────────────────────────────────
+
+/// An enum type with its labels, in the type's order.
+pub const EnumType = struct {
+    schema: []const u8,
+    name: []const u8,
+    labels: []const []const u8,
+};
+
+/// One row per label (one with no label for an enum that has none), only
+/// schemas the role has USAGE on, as `enum_type_sql` does for one name.
+const enums_list_sql =
+    \\SELECT n.nspname, t.typname, e.enumlabel
+    \\FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+    \\LEFT JOIN pg_enum e ON e.enumtypid = t.oid
+    \\WHERE t.typtype = 'e'
+    \\  AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\_%'
+    \\  AND ($1::text IS NULL OR n.nspname = $1)
+    \\  AND has_schema_privilege(n.oid, 'USAGE')
+    \\ORDER BY n.nspname, t.typname, e.enumsortorder
+;
+
+/// The enum types outside the system schemas, with their labels in the
+/// type's order, ordered by schema and name; `schema` null: every schema
+/// the role has USAGE on (a schema it has not is left out, as `enumLabels`
+/// gives no labels for it). An enum without labels is listed with none.
+/// (SQLAlchemy `get_enums`, sea-schema `discover_enums`.)
+pub fn listEnums(conn: *Conn, arena: Allocator, schema: ?[]const u8) Error![]const EnumType {
+    var rows = try conn.query(enums_list_sql, .{ .values = &.{schema} });
+    defer rows.deinit();
+    var out: std.ArrayList(EnumType) = .empty;
+    var labels: std.ArrayList([]const u8) = .empty;
+    while (try rows.next()) |r| {
+        const sch = r.get(0) orelse "";
+        const nm = r.get(1) orelse "";
+        const same = out.items.len > 0 and std.mem.eql(u8, out.items[out.items.len - 1].schema, sch) and
+            std.mem.eql(u8, out.items[out.items.len - 1].name, nm);
+        if (!same) {
+            if (out.items.len > 0) out.items[out.items.len - 1].labels = try labels.toOwnedSlice(arena);
+            try out.append(arena, .{ .schema = try arena.dupe(u8, sch), .name = try arena.dupe(u8, nm), .labels = &.{} });
+        }
+        if (r.get(2)) |l| try labels.append(arena, try arena.dupe(u8, l));
+    }
+    if (out.items.len > 0) out.items[out.items.len - 1].labels = try labels.toOwnedSlice(arena);
+    return out.toOwnedSlice(arena);
+}
+
+// ── view definitions ──────────────────────────────────────────────────────────
+
+const view_sql =
+    \\SELECT pg_get_viewdef(c.oid, true)
+    \\FROM pg_class c
+    \\WHERE c.relkind IN ('v', 'm')
+    \\  AND c.oid = to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2)
+    \\  WHEN has_schema_privilege((SELECT oid FROM pg_namespace WHERE nspname = $1), 'USAGE')
+    \\  THEN quote_ident($1) || '.' || quote_ident($2) END)
+;
+
+/// The query of a view or materialized view as the server reconstructs it
+/// (`pg_get_viewdef(oid, true)`, pretty-printed, ending in `;`), in `arena`.
+/// `error.NoSuchTable` when the name does not resolve to a view or a
+/// materialized view: a table, no such relation, an empty part, a schema
+/// the role has no USAGE on. (SQLAlchemy `get_view_definition`.)
+pub fn viewDefinition(conn: *Conn, arena: Allocator, name: Name) Error![]const u8 {
+    if (name.name.len == 0) return error.NoSuchTable;
+    if (name.schema) |sch| if (sch.len == 0) return error.NoSuchTable;
+    var rows = try conn.query(view_sql, .{ .values = &.{ name.schema, name.name } });
+    defer rows.deinit();
+    var out: ?[]const u8 = null;
+    while (try rows.next()) |r| {
+        if (out == null) out = try dupe(arena, r.get(0));
+    }
+    return out orelse error.NoSuchTable;
+}
+
+// ── indexes ───────────────────────────────────────────────────────────────────
+
+/// One key part of an index: a column, or an expression.
+pub const IndexKey = struct {
+    /// The column; null where the part is an expression.
+    column: ?[]const u8,
+    /// The part as the server writes it (`pg_get_indexdef(oid, n, true)`):
+    /// the column name, or the expression (`lower(name)`).
+    text: []const u8,
+    /// `DESC`.
+    descending: bool,
+    /// `NULLS FIRST` (the default for `DESC`, `NULLS LAST` otherwise).
+    nulls_first: bool,
+};
+
+pub const Index = struct {
+    name: []const u8,
+    /// The access method: `btree`, `hash`, `gist`, `gin`, `brin`, `spgist`.
+    method: []const u8,
+    unique: bool,
+    primary: bool,
+    /// The index belongs to a primary key, unique or exclusion constraint of
+    /// the table (also listed in `Table.constraints`): a schema diff lists
+    /// the constraint, not this index.
+    constraint_backed: bool,
+    /// `indisvalid`: false for the leftover of a failed `CREATE INDEX
+    /// CONCURRENTLY`; such an index is not used by queries.
+    valid: bool,
+    /// The key parts, in index order.
+    keys: []const IndexKey,
+    /// `INCLUDE` columns (PostgreSQL 11): stored, not searchable.
+    include: []const []const u8,
+    /// The `WHERE` of a partial index (`pg_get_expr(indpred)`), without the
+    /// keyword; null for an index over every row.
+    predicate: ?[]const u8,
+    /// The whole `CREATE INDEX` statement (`pg_get_indexdef`).
+    definition: []const u8,
+};
+
+/// One row per index part (key or INCLUDE column), index parts in order.
+const indexes_sql =
+    \\SELECT i.indexrelid::text, ic.relname, am.amname, i.indisunique, i.indisprimary,
+    \\       EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = i.indrelid
+    \\               AND k.conindid = i.indexrelid AND k.contype IN ('p', 'u', 'x')),
+    \\       i.indisvalid, pg_get_expr(i.indpred, i.indrelid, true),
+    \\       p.ord, p.ord >= i.indnkeyatts, a.attname, pg_get_indexdef(i.indexrelid, p.ord + 1, true),
+    \\       (i.indoption[p.ord] & 1) <> 0, (i.indoption[p.ord] & 2) <> 0, pg_get_indexdef(i.indexrelid)
+    \\FROM pg_index i
+    \\JOIN pg_class ic ON ic.oid = i.indexrelid
+    \\JOIN pg_am am ON am.oid = ic.relam
+    \\CROSS JOIN LATERAL generate_series(0, i.indnatts - 1) p(ord)
+    \\LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[p.ord]
+    \\WHERE i.indrelid = $1::oid
+    \\ORDER BY ic.relname, i.indexrelid, p.ord
+;
+
+/// The indexes of the table (or materialized view) `name` names, ordered by
+/// index name, every string in `arena`; a name resolves as for `describe`
+/// (`error.NoSuchTable` the same way). A view has none. The indexes that
+/// back a primary key, unique or exclusion constraint are listed too, marked
+/// `constraint_backed`. (SQLAlchemy `get_indexes`, `pg_dump`'s `getIndexes`.)
+pub fn indexes(conn: *Conn, arena: Allocator, name: Name) Error![]const Index {
+    if (name.name.len == 0) return error.NoSuchTable;
+    if (name.schema) |sch| if (sch.len == 0) return error.NoSuchTable;
+    var oid: ?[]const u8 = null;
+    {
+        var rows = try conn.query(rel_sql, .{ .values = &.{ name.schema, name.name } });
+        defer rows.deinit();
+        while (try rows.next()) |r| {
+            if (oid == null) oid = try dupe(arena, r.get(0));
+        }
+    }
+    const rel = oid orelse return error.NoSuchTable;
+
+    var rows = try conn.query(indexes_sql, .{ .values = &.{rel} });
+    defer rows.deinit();
+    var out: std.ArrayList(Index) = .empty;
+    var keys: std.ArrayList(IndexKey) = .empty;
+    var inc: std.ArrayList([]const u8) = .empty;
+    var last_oid: []const u8 = "";
+    while (try rows.next()) |r| {
+        const ix_oid = r.get(0) orelse "";
+        if (out.items.len == 0 or !std.mem.eql(u8, ix_oid, last_oid)) {
+            if (out.items.len > 0) {
+                out.items[out.items.len - 1].keys = try keys.toOwnedSlice(arena);
+                out.items[out.items.len - 1].include = try inc.toOwnedSlice(arena);
+            }
+            last_oid = try dupe(arena, ix_oid);
+            try out.append(arena, .{
+                .name = try dupe(arena, r.get(1)),
+                .method = try dupe(arena, r.get(2)),
+                .unique = yes(r.get(3)),
+                .primary = yes(r.get(4)),
+                .constraint_backed = yes(r.get(5)),
+                .valid = yes(r.get(6)),
+                .predicate = try dupeOpt(arena, r.get(7)),
+                .keys = &.{},
+                .include = &.{},
+                .definition = try dupe(arena, r.get(14)),
+            });
+        }
+        if (yes(r.get(9))) {
+            try inc.append(arena, try dupe(arena, r.get(10)));
+        } else {
+            try keys.append(arena, .{
+                .column = try dupeOpt(arena, r.get(10)),
+                .text = try dupe(arena, r.get(11)),
+                .descending = yes(r.get(12)),
+                .nulls_first = yes(r.get(13)),
+            });
+        }
+    }
+    if (out.items.len > 0) {
+        out.items[out.items.len - 1].keys = try keys.toOwnedSlice(arena);
+        out.items[out.items.len - 1].include = try inc.toOwnedSlice(arena);
+    }
     return out.toOwnedSlice(arena);
 }
 
