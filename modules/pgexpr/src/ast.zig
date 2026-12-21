@@ -189,6 +189,12 @@ pub const Func = enum {
     upper,
     /// `like_escape(pattern, escape)`: what `LIKE p ESCAPE e` compares with.
     like_escape,
+    /// `strpos(text, sub)`, `position(sub IN text)`: the character place, 0 when absent.
+    strpos,
+    /// `substr(text, from [, count])`, `substring(text FROM from FOR count)`.
+    substr,
+    replace,
+    starts_with,
 };
 
 pub const Field = enum { year, quarter, month, day, dow, isodow, doy };

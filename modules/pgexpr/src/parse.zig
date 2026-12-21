@@ -1093,7 +1093,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, strpos, position, substr, substring, replace, starts_with };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1102,6 +1102,8 @@ pub const Parser = struct {
         switch (f) {
             .trim => return p.trim(),
             .extract => return p.extract(),
+            .position => return p.position(),
+            .substring => return p.substring(),
             else => {},
         }
         if (p.tok.kind == .op and std.mem.eql(u8, p.tok.text, "*")) return p.fail(error.Syntax, "");
@@ -1189,7 +1191,28 @@ pub const Parser = struct {
                 args[1] = try p.coerce(args[1], .int4);
                 return p.callNode(.text, if (f == .left) .left else .right, args);
             },
-            .trim, .extract => unreachable,
+            .strpos => {
+                try p.count(args, 2, 2);
+                try p.textArgs(args);
+                return p.callNode(.int4, .strpos, args);
+            },
+            .substr => {
+                try p.count(args, 2, 3);
+                try p.textArgs(args[0..1]);
+                for (args[1..]) |*a| a.* = try p.coerce(a.*, .int4);
+                return p.callNode(.text, .substr, args);
+            },
+            .replace => {
+                try p.count(args, 3, 3);
+                try p.textArgs(args);
+                return p.callNode(.text, .replace, args);
+            },
+            .starts_with => {
+                try p.count(args, 2, 2);
+                try p.textArgs(args);
+                return p.callNode(.bool, .starts_with, args);
+            },
+            .trim, .extract, .position, .substring => unreachable,
         }
     }
 
@@ -1227,6 +1250,59 @@ pub const Parser = struct {
         if (p.tok.kind == .comma) return p.fail(error.Unsupported, "TRIM with a list");
         try p.need(.rparen);
         return p.callNode(.text, f, args[0..n]);
+    }
+
+    /// Text arguments: an undecided literal becomes text, another type is no match.
+    fn textArgs(p: *Parser, args: []*const Node) Error!void {
+        for (args) |*a| {
+            if (!a.*.unknown) try p.texts(&.{a.*}, "a text is expected");
+            a.* = try p.coerce(a.*, .text);
+        }
+    }
+
+    /// `POSITION(sub IN text)`: the operands are `b_expr`, which has no `IN`.
+    fn position(p: *Parser) Error!*const Node {
+        const args = try p.arena.alloc(*const Node, 2);
+        args[1] = try p.expr(Prec.range);
+        try p.needWord("in");
+        args[0] = try p.expr(Prec.range);
+        try p.need(.rparen);
+        try p.textArgs(args);
+        return p.callNode(.int4, .strpos, args);
+    }
+
+    /// `SUBSTRING(text FROM from [FOR count])`, `SUBSTRING(text FOR count)` and
+    /// `SUBSTRING(text, from [, count])`; a pattern (`FROM 'x'`, `SIMILAR`, a
+    /// text second argument) is a regular expression: refused.
+    fn substring(p: *Parser) Error!*const Node {
+        var args = try p.arena.alloc(*const Node, 3);
+        args[0] = try p.expr(Prec.none);
+        var n: usize = 1;
+        if (p.word("from") or p.word("for")) {
+            if (try p.takeWord("from")) {
+                args[1] = try p.expr(Prec.none);
+                if (p.word("similar") or args[1].unknown or args[1].type == .text) return p.fail(error.Unsupported, "SUBSTRING with a pattern");
+            } else args[1] = try p.node(.int4, .{ .constant = .{ .int = 1 } });
+            n = 2;
+            if (try p.takeWord("for")) {
+                args[2] = try p.expr(Prec.none);
+                n = 3;
+            }
+        } else {
+            while (p.tok.kind == .comma and n < 3) {
+                try p.next();
+                args[n] = try p.expr(Prec.none);
+                n += 1;
+            }
+            if (p.tok.kind == .comma) return p.fail(error.TypeMismatch, "the number of arguments");
+            if (n < 2) return p.fail(error.TypeMismatch, "the number of arguments");
+            if (args[1].unknown or args[1].type == .text) return p.fail(error.Unsupported, "SUBSTRING with a pattern");
+        }
+        try p.need(.rparen);
+        args = args[0..n];
+        try p.textArgs(args[0..1]);
+        for (args[1..]) |*x| x.* = try p.coerce(x.*, .int4);
+        return p.callNode(.text, .substr, args);
     }
 
     fn extract(p: *Parser) Error!*const Node {

@@ -301,7 +301,7 @@ pub fn fuzzExpression(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerro
             error.DivisionByZero => mark(.division_by_zero),
             error.OutOfRange => mark(.out_of_range),
             error.InvalidText => mark(.invalid_text),
-            error.InvalidPattern, error.Unsupported => {},
+            error.InvalidPattern, error.NegativeLength, error.Unsupported => {},
         }
         if (again(gpa, arena, wrapped, row2)) |_| return error.FailedOnlyOnce else |err2| {
             if (err2 != err) return error.OtherErrorInParentheses;

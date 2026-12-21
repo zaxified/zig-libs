@@ -82,6 +82,10 @@ rule the client cannot compute is simply not checked early.
   null, as is a constant that cannot be computed (`1 / 0`, `CURRENT_DATE`). A bound is the constant's printed
   text in the comparison's type, so a number stays exact; of two bounds at one end the tighter wins, an
   exclusive one at an equal value. A contradictory range (`> 5 AND < 3`) is returned as it is.
+- **Text functions** (`strpos`, `position(… IN …)`, `substr`, `substring` with `FROM`/`FOR` or commas,
+  `replace`, `starts_with`): characters as the server counts them in UTF-8, comparison byte by byte (every
+  deterministic collation). A `substring` whose second argument is text is the regular expression form:
+  `Unsupported`. A negative length is the server's error 22011 (`NegativeLength`).
 - **Memory:** the tree lives in the `Expr`; computing allocates from the caller's arena and
   keeps nothing.
 
@@ -107,7 +111,8 @@ expression. Compared, not committed, 2026-12-19: seeds 11 and 12 against
 17.11 and 13 against 19.0, 12,000 expressions each, 100,004 vectors, no difference. With the temporal types,
 2026-12-21, against 17.12: seeds 11 to 13 in Europe/Prague (about 33,500 vectors each), 14 in
 Australia/Lord_Howe (half-hour summer time) and 15 in America/St_Johns (an offset of −3:30), no difference
-(`PGEXPR_ZONE` names the zone).
+(`PGEXPR_ZONE` names the zone). With the text functions, 2026-12-21, against 17.12: seeds 11 and 12 (about
+33,800 vectors each, some 3,000 of them with the new functions), no difference.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -149,5 +154,5 @@ None.
   (`'… Europe/Prague'`), `AT TIME ZONE`.
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
-- `position`, `substr`, `replace`, `starts_with`, regular expressions (`~`).
+- Regular expressions (`~`, `SUBSTRING` with a pattern or `SIMILAR`).
 - `BETWEEN SYMMETRIC`, `numeric` scale above its precision or negative.

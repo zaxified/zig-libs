@@ -19,6 +19,7 @@ fn sqlstate(e: anyerror) ?[]const []const u8 {
         error.OutOfRange => &.{ "22003", "22008", "22015" },
         error.InvalidText, error.InvalidLiteral => &.{ "22P02", "22007" },
         error.InvalidPattern => &.{"22025"},
+        error.NegativeLength => &.{"22011"},
         // an offset of 16 hours or more: the server refuses it, the module does not read it
         error.Unsupported => &.{"22009"},
         else => null,

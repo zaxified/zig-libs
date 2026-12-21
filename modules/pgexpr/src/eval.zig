@@ -22,6 +22,8 @@ pub const Error = error{
     InvalidText,
     /// A LIKE pattern that ends with its escape character: 22025.
     InvalidPattern,
+    /// A negative length of `substr`: 22011.
+    NegativeLength,
     /// A value this module has no form for (`NaN`, `infinity`, a date typed
     /// other than `yyyy-mm-dd`), or what the caller did not give: `CURRENT_DATE`
     /// without `Row.today` (or `now` and `time_zone`), `now()` without
@@ -379,12 +381,7 @@ const Ctx = struct {
     fn arith(c: Ctx, op: ast.Arith, a: Value, b: Value, t: Type) Error!Value {
         return c.arithDt(op, a, b, t) catch |e| switch (e) {
             error.NeedsZone => error.Unsupported,
-            error.OutOfRange => error.OutOfRange,
-            error.InvalidText => error.InvalidText,
-            error.Unsupported => error.Unsupported,
-            error.DivisionByZero => error.DivisionByZero,
-            error.InvalidPattern => error.InvalidPattern,
-            error.OutOfMemory => error.OutOfMemory,
+            else => |x| x,
         };
     }
 
@@ -583,7 +580,9 @@ const Ctx = struct {
         // the strict ones: NULL in, NULL out
         const a = try c.get(args[0]);
         const b: Value = if (args.len > 1) try c.get(args[1]) else .null;
-        if (a == .null or (args.len > 1 and b == .null)) return .null;
+        // the third argument of the strict ones with three
+        const third: Value = if (args.len > 2) try c.get(args[2]) else .null;
+        if (a == .null or (args.len > 1 and b == .null) or (args.len > 2 and third == .null)) return .null;
         switch (f) {
             .coalesce, .greatest, .least, .nullif => unreachable,
             .abs => switch (a) {
@@ -614,6 +613,30 @@ const Ctx = struct {
                 if (f == .left) return .{ .text = prefix(a.text, n) };
                 return .{ .text = a.text[prefix(a.text, @as(u64, @intCast(len)) - n).len..] };
             },
+            .strpos => {
+                const at = std.mem.find(u8, a.text, b.text) orelse return .{ .int = 0 };
+                return .{ .int = @intCast(characters(a.text[0..at]) + 1) };
+            },
+            .substr => {
+                // characters start .. start + count - 1, counted from 1; before the first is nothing
+                const start: i64 = b.int;
+                const len: i64 = @intCast(characters(a.text));
+                const end: i64 = if (args.len > 2) blk: {
+                    if (third.int < 0) return error.NegativeLength;
+                    break :blk start + third.int;
+                } else len + 1;
+                const from: u64 = @intCast(std.math.clamp(start, 1, len + 1) - 1);
+                const to: u64 = @intCast(std.math.clamp(end, 1, len + 1) - 1);
+                if (to <= from) return .{ .text = "" };
+                const head = prefix(a.text, from).len;
+                return .{ .text = a.text[head..][0..prefix(a.text[head..], to - from).len] };
+            },
+            .replace => {
+                if (b.text.len == 0) return a;
+                const out = std.mem.replaceOwned(u8, c.a, a.text, b.text, third.text) catch return error.OutOfMemory;
+                return .{ .text = out };
+            },
+            .starts_with => return .{ .bool = std.mem.startsWith(u8, a.text, b.text) },
             .extract => {
                 const d = datefmt.epochDayToYmd(a.date);
                 const iso: i64 = datefmt.isoWeekday(a.date);

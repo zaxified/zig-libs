@@ -866,3 +866,19 @@ test "type names" {
     try testing.expectEqual(Type.other, Type.of("numeric(12,2)[]"));
     try testing.expectEqual(Type.other, Type.of(""));
 }
+
+test "text functions: SUBSTRING with a pattern is refused, the place given" {
+    const row = [_]?[]const u8{ null, null, "2", null, "abc", null, null };
+    try expectText("bc", "substring(kind from 2)", &row);
+    try expectText("b", "substring(kind from qty for 1)", &row);
+    try expectText("ab", "substring(kind for 2)", &row);
+    try expectText("3", "strpos(kind, 'b') + position('' in kind)", &row);
+    for ([_][]const u8{ "substring(kind, '2')", "substring(kind from 'b.')", "substring(kind, kind)", "substring(kind from 'b' for '#')" }) |src| {
+        var d: Diagnostic = .{};
+        try testing.expectError(error.Unsupported, compile(testing.allocator, src, &cols, &d));
+        try testing.expectEqualStrings("SUBSTRING with a pattern", d.reason);
+    }
+    // `SIMILAR` is an operator the expression parser stops at first
+    try testing.expectError(error.Unsupported, compile(testing.allocator, "substring(kind similar 'a%' escape '#')", &cols, null));
+    try testing.expectError(error.NegativeLength, expectText(null, "substr(kind, 1, -1)", &row));
+}

@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **NEW (additive):** text functions `strpos(text, sub)`, `position(sub IN text)`, `substr(text, from [, count])`, `substring(text FROM from [FOR count])` / `substring(text FOR count)` / `substring(text, from [, count])`, `replace(text, from, to)`, `starts_with(text, prefix)`, with the server's answers (5,218 committed vectors of PostgreSQL 17.12). New `EvalError.NegativeLength` (22011) for a negative `substr` length. A `substring` with a pattern (regular expression, `SIMILAR`) is `Unsupported`.
 - **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** a consumer example (`example/main.zig`): CHECK conditions, NULL, ILIKE, dates, `columnBounds`, errors.
 - **2026-12-21** — Two answers the server breaks at the edge of 64 bits are `Unsupported` (left to the server):
   a timestamp rounded past its last value (`'294276-12-31 23:59:59.5'::timestamp(0)`, which the server keeps beyond
