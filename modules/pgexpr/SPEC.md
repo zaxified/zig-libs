@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-19 (753/778, 25 eq) · src 418dee03353871a2
+**Audit:** review 2026-12-19 · mutation 2026-12-21 (1400/1468, 68 eq) · src fca47a904de67337
 
 **Hardening:** fuzz 2026-12-19 (800,000-run driver verdict clean, PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -119,16 +119,18 @@ values without a form; the fuzz harness's reach. `PGEXPR_FUZZ=<runs>` runs the d
 driver: the same value in parentheses and with other columns' values changed, a value reads
 back, `IS NULL`, `isTrue` and `holds` agree with it.
 
-**Mutation 2026-12-19 (whole module, 753/778, 25 equivalent).** Conditions turned round, operators,
-constants and bounds changed, statements left out, in every function. Equivalent or not observable:
-the first character is a name's anyway; equal types returned before; the conversion right after
-refuses the same, same error and place; equal types passed over before; a looser operand has taken
-every tighter operator; AND grouped from the right: same value, same operands computed; a number
-token is never empty; parseInt refuses it with the same error; only called with a character that is
-no digit; a rescale to the scale it has; the calendar round trip refuses the month; a day past its
-month changes both; a shortcut before the exact count; the negative of 0 is 0; base 11 keeps the
-order of digit strings; the next round does the same; undefined memory of a safe build reads as
-null; undefined after deinit; the text then ends with the opening parenthesis.
+**Mutation 2026-12-21 (whole module, 1400/1468, 68 equivalent or unobservable).** More than a fifth of the
+production lines were new (the temporal types, `datetime.zig` whole, ILIKE and the case of letters,
+`columnBounds`), so the whole module again: the 2026-12-19 list carried over where its code stood, new mutants
+for every changed function. Tests added for what survived (`kill_test.zig`, `datetime_kill_test.zig`, answers of
+PostgreSQL 17.12); two survivors were the server's own answers broken at the edge of 64 bits, now refused (see
+CHANGELOG). Equivalent, besides the arguments of 2026-12-19 that still hold: a time or an interval beside
+another type has no common type either; a time becomes an interval and reaches the same timestamp; a value 0 or
+an equal pair never reaches the guard; a remainder taken before a checked sum; casts whose zone is read only for
+`timestamptz`; a rounding at 6 places that changes nothing; an overlong day the calendar rolls over the same way.
+Unobservable: an allocation failure inside `columnBounds`'s scratch arena (its first chunk covers a bound), error
+mappings for errors the temporal arithmetic never returns, an unreachable arm of the temporal operators, undefined
+memory of a safe build read as null.
 
 ## What is deliberately not done
 
