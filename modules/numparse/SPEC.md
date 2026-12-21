@@ -203,7 +203,7 @@ locale gets `null` (safe failure), not a mis-parsed number silently accepted.
 
 ## Backlog / deferred
 
-- **Three locale-name resolvers in one family (review 2026-12-17).** `numparse.locale` matches a row exactly (`cs_CZ.UTF-8`, `de-AT-1996` → null), `datefmt.localeDates` cuts a POSIX suffix and drops subtags, `collate` canonicalises, follows CLDR parents and refuses. One shared resolver (BCP 47 + POSIX, CLDR parentLocales, `-u-` keywords left to the caller) would make `cs_CZ.UTF-8` mean the same everywhere; where it lives (unitext? a small `locale` module) is open.
+- **Locale names through `localeid` (review 2026-12-17).** `collate` and `datefmt` read names through `localeid.Fallback` since 2026-12-21; `numparse.locale` still matches a row exactly (`cs_CZ.UTF-8`, `de-AT-1996` → null). Moving it is a behaviour change: waits for the owner.
 ## Anchoring
 
 **Anchor grade:** class D · oracle n/a

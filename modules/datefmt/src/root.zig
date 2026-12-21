@@ -41,7 +41,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "Howard Hinnant chrono civil algorithms; strftime tokens",
-    .deps = .{"unitext"},
+    .deps = .{ "unitext", "localeid" },
 };
 
 /// One format token, documented alongside the parse/format vocabulary (see

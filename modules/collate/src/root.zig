@@ -48,6 +48,7 @@
 
 const std = @import("std");
 const unitext = @import("unitext");
+const localeid = @import("localeid");
 const rt = @import("root_table.zig");
 const tl = @import("tailorings.zig");
 
@@ -61,7 +62,7 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "ICU Collator (ucol_strcoll, ucol_getSortKey), ICU4X icu_collator, PostgreSQL ICU collations",
-    .deps = .{"unitext"},
+    .deps = .{ "unitext", "localeid" },
 };
 
 /// The UCA / Unicode version of the root table (CLDR 46).
@@ -232,31 +233,16 @@ fn writeWeight(w: *std.Io.Writer, v: u32, width: usize) !void {
 // ── locale names ────────────────────────────────────────────────────────────
 
 fn resolve(name: []const u8) Error!?*const tl.Tailoring {
-    var buf: [64]u8 = undefined;
-    var tag = canonical(name, &buf);
-    var hops: usize = 0;
-    while (tag.len > 0) : (hops += 1) {
-        if (hops > 16) return null;
+    var fb: localeid.Fallback = .init(name, '-', &tl.parents);
+    while (fb.next()) |tag| {
         if (find(tag)) |t| return t;
         for (tl.unsupported) |u| if (std.mem.eql(u8, u, tag)) return error.UnsupportedLocale;
-        if (parentOf(tag)) |p| {
-            @memcpy(buf[0..p.len], p);
-            tag = buf[0..p.len];
-            continue;
-        }
-        const cut = std.mem.findScalarLast(u8, tag, '-') orelse return null;
-        tag = tag[0..cut];
     }
     return null;
 }
 
 fn find(tag: []const u8) ?*const tl.Tailoring {
     for (&tl.all) |*t| if (std.mem.eql(u8, t.name, tag)) return t;
-    return null;
-}
-
-fn parentOf(tag: []const u8) ?[]const u8 {
-    for (tl.parents) |p| if (std.mem.eql(u8, p[0], tag)) return p[1];
     return null;
 }
 
@@ -332,37 +318,6 @@ fn applyKeyword(key: []const u8, value: ?[]const u8, values: usize, opts: *Optio
         return error.UnsupportedLocale;
     }
     // `kk` (normalization: this module always normalizes) and non-collation keys: no effect
-}
-
-/// `cs_CZ.UTF-8@euro` -> `cs-CZ`; `SR-latn-rs` -> `sr-Latn-RS`; stops at `-u-`, `-x-`, `-t-`.
-fn canonical(name: []const u8, buf: []u8) []const u8 {
-    const end = std.mem.findAny(u8, name, ".@") orelse name.len;
-    var n: usize = 0;
-    var it = std.mem.tokenizeAny(u8, name[0..end], "-_");
-    var first = true;
-    while (it.next()) |sub| {
-        if (sub.len == 1) break; // a singleton starts an extension
-        if (n + sub.len + 1 > buf.len) break;
-        if (!first) {
-            buf[n] = '-';
-            n += 1;
-        }
-        for (sub, 0..) |ch, i| {
-            buf[n + i] = if (!first and sub.len == 4 and i == 0)
-                std.ascii.toUpper(ch)
-            else if (!first and sub.len == 4)
-                std.ascii.toLower(ch)
-            else if (!first and (sub.len == 2 or (sub.len == 3 and std.ascii.isDigit(sub[0]))))
-                std.ascii.toUpper(ch)
-            else if (!first and sub.len >= 5) // a variant: CLDR spells them upper case (en_US_POSIX)
-                std.ascii.toUpper(ch)
-            else
-                std.ascii.toLower(ch);
-        }
-        n += sub.len;
-        first = false;
-    }
-    return buf[0..n];
 }
 
 // ── UTF-8 and NFD ───────────────────────────────────────────────────────────

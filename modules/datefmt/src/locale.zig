@@ -18,6 +18,7 @@ const std = @import("std");
 const root = @import("root.zig");
 const cldr = @import("cldr_dates.zig");
 const unitext = @import("unitext");
+const localeid = @import("localeid");
 
 const DateParts = root.DateParts;
 const ParseError = root.ParseError;
@@ -163,19 +164,15 @@ fn findRow(n: []const u8) ?*const cldr.Row {
 }
 
 /// The date data of a CLDR locale identifier (`cs`, `en_GB`, `zh_Hant_TW`;
-/// ASCII case-insensitive, `-` as `_`). A name the table lacks drops its last
-/// subtag until one matches (`cs_CZ_x` → `cs_CZ`, `de-AT-1996` → `de_AT`), as
-/// a locale's parent would; a POSIX suffix (`cs_CZ.UTF-8`, `@euro`) is cut
-/// first. Null when not even the language is known. Binary search, no
-/// allocation.
+/// BCP 47 or POSIX, ASCII case-insensitive). The name is read by
+/// `localeid.Fallback` with CLDR's main parentLocales: a POSIX suffix
+/// (`cs_CZ.UTF-8`, `@euro`) and extensions are cut, then a name the table
+/// lacks falls to its parent (`es_MX_x` → `es_MX`, `en_IN_x` → `en_IN`) or
+/// drops its last subtag (`de-AT-1996` → `de_AT`); a parent `root` ends the
+/// search. Null when not even the language is known. No allocation.
 pub fn localeDates(locale_name: []const u8) ?LocaleDates {
-    var n = locale_name;
-    if (std.mem.findAny(u8, n, ".@")) |i| n = n[0..i];
-    while (n.len > 0) {
-        if (findRow(n)) |r| return .{ .row = r };
-        const cut = std.mem.findLastAny(u8, n, "_-") orelse return null;
-        n = n[0..cut];
-    }
+    var fb: localeid.Fallback = .init(locale_name, '_', &localeid.parents.main);
+    while (fb.next()) |n| if (findRow(n)) |r| return .{ .row = r };
     return null;
 }
 

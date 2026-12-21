@@ -150,7 +150,7 @@ under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４
 
 ## Backlog / deferred
 
-- **Three locale-name resolvers in the family** (see numparse's backlog). The own UTF-8 decoder of the 2026-12-17 review is gone (2026-12-21: `unitext.utf8Step`).
+- (2026-12-21) The review's duplicates are gone: UTF-8 through `unitext.utf8Step`, locale names through `localeid`.
 - **`[reorder]`** (script groups from the root primaries), which unlocks 45 refused locales
   (ru, uk, bg, el, ar, he, hi …); then `caseFirst upper` (da, mt), `backwards 2` (fr-CA).
 - **CJK collations** (zh pinyin/stroke, ja) — large data; when a consumer asks.

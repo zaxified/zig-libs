@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE + DEPENDENCY:** locale names are read by the new `localeid` module (`Fallback` over this module's own CLDR parents); the private `canonical`/`parentOf` are gone. Same names, same tailorings.
 - **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** the private UTF-8 decoder is gone; `decode` calls `unitext.utf8Step` (same contract: U+FFFD per maximal subpart).
 - **2026-12-18** — **ADDITIVE + BEHAVIOURAL:** `Options.numeric` (default false) orders runs of digits by their value ("Faktura 2" < "Faktura 10", "a02" = "a2" below the identical strength), ICU's `UCOL_NUMERIC_COLLATION`, in `compare` and sort keys; `Collator.init` now applies the keyword `-u-kn` (`kn`, `kn-true`, `kn-false`, over `Options`), which was `UnsupportedLocale` unless `false`. Checked against ICU 76 in PostgreSQL (three numeric settings × 45 locales, no difference). Without it nothing changes.
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** tests of the `-u-` keyword grammar (singletons and their case, attributes, `.`/`@` ends, the `@` form, valueless and second values of every collation key) kill the delta mutants of `applyKeywords`/`applyKeyword`.

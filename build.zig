@@ -301,7 +301,7 @@ pub const module_list = [_]Module{
     .{ .name = "pgmigrate", .libs = &.{"net"}, .deps = &.{"pg"} }, // schema versions carried and applied by the program: history table, advisory lock, a transaction per file; pg: the connection the files run on
     .{ .name = "secretstore", .libs = &.{"os"} }, // passwords in the operating system's store: Secret Service over its own small D-Bus client, Windows Credential Manager; no dependency
     .{ .name = "selfupdate", .libs = &.{"os"}, .deps = &.{ "http", "minisign" } }, // a program that updates itself from a folder or HTTPS: signed manifest, checked download, swap by renaming, the way back; http: the source behind a URL; minisign: the signature of the manifest
-    .{ .name = "collate", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"}, .interop_deps = &.{"pg"} }, // language-sensitive order: UCA + CLDR root and tailorings (cs first); unitext: decompositions and combining classes; pg (interop only): ICU 76 in PostgreSQL as the oracle
+    .{ .name = "collate", .libs = &.{"format"}, .deps = &.{ "unitext", "localeid" }, .test_deps = &.{"testkit"}, .interop_deps = &.{"pg"} }, // language-sensitive order: UCA + CLDR root and tailorings (cs first); unitext: decompositions and combining classes; pg (interop only): ICU 76 in PostgreSQL as the oracle
     .{ .name = "pgpool", .libs = &.{"net"}, .deps = &.{"pg"}, .test_deps = &.{"testkit"} }, // PostgreSQL connection pool over pg (in development on branch `pgpool`); pg: the connections pooled
     .{ .name = "imap", .libs = &.{"net"}, .test_deps = &.{"testkit"}, .live = true },
     .{ .name = "iec61850", .libs = &.{"net"}, .deps = &.{ "xml", "asn1ber" }, .test_deps = &.{"testkit"}, .loopback = true },
@@ -351,7 +351,7 @@ pub const module_list = [_]Module{
     .{ .name = "jsontext", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "unitext", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
     .{ .name = "framing", .libs = &.{ "format", "os" }, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
-    .{ .name = "datefmt", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} },
+    .{ .name = "datefmt", .libs = &.{"format"}, .deps = &.{ "unitext", "localeid" }, .test_deps = &.{"testkit"} },
     .{ .name = "diagnostics", .libs = &.{"os"} },
     .{ .name = "json5", .libs = &.{"format"}, .deps = &.{"jsontext"}, .test_deps = &.{"testkit"} },
     .{ .name = "ini", .libs = &.{"format"}, .test_deps = &.{"testkit"} },
@@ -375,6 +375,7 @@ pub const module_list = [_]Module{
     .{ .name = "safelink", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // the URL a program may open for an address kept as text; unitext: IDNA
     .{ .name = "hiertree", .libs = &.{"storage"}, .test_deps = &.{"testkit"} }, // a forest made of rows that name their parents: order, ranges of branches, orphans, loops
     .{ .name = "spayd", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // Short Payment Descriptor: the text of Czech/Slovak payment QR codes
+    .{ .name = "localeid", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // locale names: canonical BCP 47/POSIX tag and the CLDR parentLocales fallback chain
     .{ .name = "plural", .libs = &.{"format"}, .test_deps = &.{"testkit"} }, // CLDR plural rules: the cardinal and ordinal category of a number in a language
     .{ .name = "inputmask", .libs = &.{"format"}, .deps = &.{"unitext"}, .test_deps = &.{"testkit"} }, // Access InputMask pattern masks and a field's overtype editing state
     .{ .name = "pgexpr", .libs = &.{"net"}, .deps = &.{ "decimal", "datefmt", "unitext", "tz" }, .test_deps = &.{"testkit"} }, // a subset of PostgreSQL scalar expressions computed on the client; decimal: numeric; datefmt: the calendar; unitext: lower, upper, ILIKE; tz: the session time zone

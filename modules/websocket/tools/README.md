@@ -56,8 +56,9 @@ scripts/lib/capped zig build-exe --cache-dir <scratch>/zc \
   --dep rsa --dep slhdsa --dep p521 --dep p256 --dep netaddr -Mx509=modules/x509/src/root.zig \
   -Mnetaddr=modules/netaddr/src/root.zig \
   -Mslhdsa=modules/slhdsa/src/root.zig \
-  --dep unitext -Mdatefmt=modules/datefmt/src/root.zig \
+  --dep unitext --dep localeid -Mdatefmt=modules/datefmt/src/root.zig \
   -Munitext=modules/unitext/src/root.zig \
+  -Mlocaleid=modules/localeid/src/root.zig \
   -Mchachapoly=modules/chachapoly/src/root.zig \
   -Mcrc32c=modules/crc32c/src/root.zig \
   -Msha2=modules/sha2/src/root.zig \
