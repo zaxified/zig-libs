@@ -6,7 +6,7 @@
 
 **Scope:** core — ICU 76 (the collations of the pinned PostgreSQL image), compared with ICU4X `icu_collator`, Rust `feruca`, Go `golang.org/x/text/collate` and Zig `later` (surveyed 2026-12-21 from their documentation and READMEs; ICU's answers through PostgreSQL). Everything ICU 76 does for 96 CLDR locales and root, with every option a sorted list or a lookup needs; what is missing (CJK, Thai, Church Slavonic, collation variants, `kr`/`kc`/`kv`) is under Backlog.
 
-**Audit:** review 2026-12-17 · mutation 2026-12-21 (413/463, 50 eq) · src 0b4203cb6812ab57
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (427/495, 68 eq) · src 31226497a8e77968
 
 **Hardening:** fuzz 2026-12-18 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
@@ -150,7 +150,7 @@ them); 2 154 252 pairs, no difference (2026-12-22; 2 109 835 over 94 locales on 
 also checks that ICU really tailors every locale the module tailors (with pairs that show a setting
 below the primary level: côte/coté, A/a, йа/иб). Its first run on 2026-12-21 found the identical
 level's U+FFFE (fixed: ICU's `compareNFDIter` puts it before every code point). The 2026-12-21 unit
-test `src/settings_test.zig` holds 202 pairs whose order was asked of the same ICU (the recipe:
+test `src/settings_test.zig` holds 204 pairs whose order was asked of the same ICU (the recipe:
 `tools/cldr_gen/settings_cases.py`). A hand mutant (discontiguous
 contractions off) was caught by both the unit tests and the oracle.
 
@@ -171,12 +171,12 @@ under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４
 
 - `scripts/modtest collate` — Czech order, locale names, strengths, shifted, implicit weights,
   ill-formed input, long mark runs, sort keys = compare over 5 locales × 5 strengths × 2
-  alternates, the CLDR conformance samples; `src/settings_test.zig` (generated, 202 pairs with ICU's
+  alternates, the CLDR conformance samples; `src/settings_test.zig` (generated, 204 pairs with ICU's
   order: `[reorder]` in 45 locales incl. the special groups, Han, Tangut, unassigned and a
   `[before 1]` that stays in its group, `[suppressContractions]`, case first upper/lower/off with
   mixed case and tertiary elements, backwards accents with U+FFFE segments and a segment longer than
   one chunk, the identical level's U+FFFE, et/fi/fy/ku/ky; Arabic `[before 2]` twice on one letter
-  and on another, at every setting, the vowel marks after `[last secondary ignorable]`, hamza forms
+  and on another, at every setting, the vowel marks after `[last secondary ignorable]` (above the highest root tertiary, U+1D2E's), hamza forms
   and the alef-madda expansion; Burmese items on both sides of places 127/128 of the long gap, its
   ends against the root letters around it, and the gap under secondary, tertiary, case first,
   backwards, shifted, numeric and identical; the two-code-point key U+1037 U+1038 across a
@@ -220,6 +220,21 @@ under `cs-u-kn` it finds "６４１４００００１１１１" equal to "６４
   data) and of `longestKeyFrom` (cost only: `lookup` refuses the same contraction), and the common secondary of the
   first element of an implicit weight and of a number (their primaries belong to them alone, so the secondary meets
   only its twin or a mark's, which is above both values).
+- **Delta mutation 2026-12-22 (`[before 2]`, `[last secondary ignorable]`, Pattern_White_Space and the long
+  primary gap: the generator, and `Queue.compact` again):** the generator's new paths carry 31 mutants switched by
+  an environment variable in a copy of `gen.py`; each was run once, and its tables, where they differ from the
+  committed ones, became one variant of `tailorings.zig` chosen at run time, so one ReleaseSafe schemata build ran
+  them all, with the re-opened `compact` mutant of 2026-12-16 (the code points not moved). 32 mutants, 14 killed
+  (refused ar, teh marbuta after teh or as a primary, the Burmese gap without its second element, on the root
+  weight, or with a second element equal to the merge separator, vowel marks below root tertiaries), 18
+  equivalent, 0 open. A first run left the tertiary base lowered by 2 alive: still above the highest root
+  tertiary (0x1E), equivalent; lowered by 16 it was killed only by new pairs against U+1D2E (tertiary 0x1D), in
+  ar and ur. The equivalents: 11 change no byte of the generated tables (guards no CLDR 46 rule reaches: a
+  `[before 2]` on a tailored, an uncommon or an ignorable secondary, `=` after a reset, a gap of exactly 128,
+  a long gap's threshold); 6 shift weights without changing any order (the `[before 2]` places, the second
+  element's value, the base of ar's tertiary elements, which ar alone uses); and `compact`, which moves only the
+  key's first code point when a key that starts with a mark reaches the next segment, a code point `refill` has
+  read and consumes (the data test now admits two-code-point keys such as U+1037 U+1038 and holds that bound).
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 - `python3 -I tools/cldr_gen/settings_cases.py --psql '…'` — regenerates `src/settings_test.zig`

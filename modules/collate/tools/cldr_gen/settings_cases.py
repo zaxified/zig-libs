@@ -140,6 +140,7 @@ CASES = [
     ("km-u-kk", "a\u17B4", "a", "km: U+17B4 is ignorable at every level"),
     ("ur-u-kk", "a\u0610b", "aB", "ur: a mark reset to [last tertiary ignorable] is tertiary"),
     ("ur-u-kk", "a\u0610b", "aｂ", "… above every other tertiary weight"),
+    ("ur-u-kk", "a\u0610b", "a\u1d2e", "… above the highest root tertiary weight (modifier capital B)"),
     ("ur-u-kk-kf-upper", "a\u0610b", "aB", "… with uppercase first too"),
     ("ur-u-kk-kf-upper", "a\u0610", "a", "… alone"),
     # [backwards 2]
@@ -185,6 +186,7 @@ CASES = [
     ("ar-u-kk-ks-level2", "\u0628\u064b", "\u0628", "a vowel mark has no secondary weight"),
     ("ar-u-kk", "a\u064bb", "aB", "above every other tertiary weight"),
     ("ar-u-kk", "a\u064bb", "a\uff42", "… above a fullwidth letter too"),
+    ("ar-u-kk", "a\u064bb", "a\u1d2e", "… above the highest root tertiary weight (modifier capital B)"),
     ("ar-u-kk", "a\u0670", "a\u064b", "the last mark of the list after the first"),
     ("ar-u-kk-kf-upper", "a\u064bb", "aB", "… with uppercase first"),
     ("ar-u-kk", "\ufdf2", "\u0627\u0644\u0644\u0647", "presentation forms: a ligature a tertiary difference"),
