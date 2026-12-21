@@ -966,7 +966,7 @@ fn checkAttachment(a: Attachment) error{BadAttachment}!void {
     if (!std.unicode.utf8ValidateSlice(a.description)) return error.BadAttachment;
     if (a.modified) |m| if (!m.valid()) return error.BadAttachment;
     const mt = a.media_type;
-    if (mt.len < 3 or mt.len > 127) return error.BadAttachment;
+    if (mt.len > 127) return error.BadAttachment;
     const slash = std.mem.findScalar(u8, mt, '/') orelse return error.BadAttachment;
     if (slash == 0 or slash == mt.len - 1) return error.BadAttachment;
     for (mt, 0..) |c, i| switch (c) {
@@ -1037,11 +1037,9 @@ fn checkFragment(s: []const u8) error{BadMetadata}!void {
             depth -= 1;
             continue;
         }
-        const empty = tag[tag.len - 1] == '/';
-        const body = if (empty) tag[0 .. tag.len - 1] else tag;
-        const name = body[0 .. std.mem.findAny(u8, body, " \t\r\n") orelse body.len];
+        const name = tag[0 .. std.mem.findAny(u8, tag, " \t\r\n") orelse tag.len];
         if (name.len == 0) return error.BadMetadata;
-        if (empty) continue;
+        if (tag[tag.len - 1] == '/') continue; // an empty element
         if (depth == stack.len) return error.BadMetadata;
         stack[depth] = name;
         depth += 1;

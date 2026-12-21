@@ -329,6 +329,11 @@ test "markup that is put into the packet: elements in order, XML characters" {
         "<>", // no name
         "< a/>", // a space does not make a name
         "<!-- c -->", // comments
+        "<!-- x /><a/>", // a comment that ends in a slash is no empty element
+        "<?x/>",
+        "<!x/>",
+        "<a/",
+        "<b></b><a/",
         "<?pi?>",
         "<![CDATA[x]]>",
         "<a>\x01</a>", // 0x01 is no XML character
