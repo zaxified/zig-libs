@@ -411,7 +411,14 @@ const Ctx = struct {
                     return .{ .time = datetime.timeAdd(x, if (op == .add) b.interval.micros else -@rem(b.interval.micros, day)) };
                 },
             },
-            .interval => |x| return .{ .interval = try datetime.intervalAdd(x, if (op == .add) b.interval else try datetime.negate(b.interval)) },
+            .interval => |x| switch (op) {
+                .mul, .div => {
+                    const k = try c.float8(b);
+                    if (op == .div and k == 0) return error.DivisionByZero;
+                    return .{ .interval = try datetime.intervalScale(x, k, op == .div) };
+                },
+                else => return .{ .interval = try datetime.intervalAdd(x, if (op == .add) b.interval else try datetime.negate(b.interval)) },
+            },
             else => {},
         }
         if (a == .int) {
@@ -451,6 +458,8 @@ const Ctx = struct {
 
     fn cast(c: Ctx, v: Value, from: Type, to: Type, mod: ast.Mod) Error!Value {
         if (v == .null) return .null;
+        // the factor of an interval: `float8` reads the number itself
+        if (mod == .float8) return v;
         if (mod == .compared) return c.castCompared(v, from, to) catch |e| switch (e) {
             error.OutOfRange => switch (to) {
                 // past either end of the range: below or above every timestamp
@@ -498,7 +507,7 @@ const Ctx = struct {
             .other => return error.Unsupported,
         };
         switch (mod) {
-            .compared => unreachable,
+            .compared, .float8 => unreachable,
             .precision => |p| return switch (r) {
                 .timestamp => |t| .{ .timestamp = datetime.roundTimestamp(t, p) catch |e| return dtErr(e) },
                 .timestamptz => |t| .{ .timestamptz = datetime.roundTimestamp(t, p) catch |e| return dtErr(e) },
@@ -639,6 +648,26 @@ const Ctx = struct {
             .starts_with => return .{ .bool = std.mem.startsWith(u8, a.text, b.text) },
             .extract => return .{ .numeric = try c.extract(field, a) },
             .date_trunc => return c.dateTrunc(unit, a),
+            .age => return .{ .interval = try c.age(a, b) },
+            .justify_days => return .{ .interval = datetime.justify(a.interval, true, false) catch |e| return dtErr(e) },
+            .justify_hours => return .{ .interval = datetime.justify(a.interval, false, true) catch |e| return dtErr(e) },
+            .justify_interval => return .{ .interval = datetime.justify(a.interval, true, true) catch |e| return dtErr(e) },
+        }
+    }
+
+    /// A number as the server's `float8`: the nearest double (a numeric
+    /// through its text, as `numeric_float8` does); too large or so small it
+    /// would be zero is 22003.
+    fn float8(c: Ctx, v: Value) (Error || datetime.Error)!f64 {
+        switch (v) {
+            .int => |n| return @floatFromInt(n),
+            .numeric => |d| {
+                const text = (try print(c.a, v, null)).?;
+                const f = std.fmt.parseFloat(f64, text) catch return error.OutOfRange;
+                if (std.math.isInf(f) or (f == 0 and !d.isZero())) return error.OutOfRange;
+                return f;
+            },
+            else => unreachable,
         }
     }
 
@@ -712,6 +741,47 @@ const Ctx = struct {
         };
     }
 
+    /// `age(a, b)` (PostgreSQL's `timestamp_age`): the fields of the two wall
+    /// clocks subtracted one by one on the larger minus the smaller, a negative
+    /// field borrowed from the next larger one; a month borrowed into the days
+    /// has the length of `a`'s month when `a` is the earlier, else of `b`'s.
+    fn age(c: Ctx, a: Value, b: Value) Error!datetime.Interval {
+        const x: i64, const y: i64 = switch (a) {
+            .timestamp => .{ a.timestamp, b.timestamp },
+            .timestamptz => blk: {
+                const z = try zoneOf(c.row);
+                break :blk .{ datetime.toLocal(a.timestamptz, z), datetime.toLocal(b.timestamptz, z) };
+            },
+            else => unreachable,
+        };
+        const later = (if (a == .timestamp) a.timestamp else a.timestamptz) < (if (b == .timestamp) b.timestamp else b.timestamptz);
+        const f1 = Fields.of(x);
+        const f2 = Fields.of(y);
+        var r: Fields = .{
+            .year = f1.year - f2.year,
+            .mon = f1.mon - f2.mon,
+            .mday = f1.mday - f2.mday,
+            .hour = f1.hour - f2.hour,
+            .min = f1.min - f2.min,
+            .sec = f1.sec - f2.sec,
+            .fsec = f1.fsec - f2.fsec,
+        };
+        if (later) r = r.negated();
+        while (r.fsec < 0) : (r.sec -= 1) r.fsec += datetime.usecs_per_sec;
+        while (r.sec < 0) : (r.min -= 1) r.sec += 60;
+        while (r.min < 0) : (r.hour -= 1) r.min += 60;
+        while (r.hour < 0) : (r.mday -= 1) r.hour += 24;
+        while (r.mday < 0) : (r.mon -= 1) {
+            const from = if (later) f1 else f2;
+            r.mday += datefmt.daysInMonth(@intCast(from.year), @intCast(from.mon));
+        }
+        while (r.mon < 0) : (r.year -= 1) r.mon += 12;
+        if (later) r = r.negated();
+        const months = std.math.cast(i32, r.year * 12 + r.mon) orelse return error.OutOfRange;
+        const days = std.math.cast(i32, r.mday) orelse return error.OutOfRange;
+        return .{ .months = months, .days = days, .micros = ((r.hour * 60 + r.min) * 60 + r.sec) * datetime.usecs_per_sec + r.fsec };
+    }
+
     /// `date_trunc(unit, v)`: a timestamptz is cut on the session's wall clock;
     /// from a day up its offset is found again, below that it keeps its own.
     fn dateTrunc(c: Ctx, unit: ast.Unit, v: Value) Error!Value {
@@ -749,6 +819,29 @@ const Ctx = struct {
         };
         const in = datetime.inRange(r) catch |e| return dtErr(e);
         return if (v == .timestamp) .{ .timestamp = in } else .{ .timestamptz = in };
+    }
+};
+
+/// The fields of a wall-clock timestamp, as the server's `pg_tm` holds them.
+const Fields = struct {
+    year: i64,
+    mon: i64,
+    mday: i64,
+    hour: i64,
+    min: i64,
+    sec: i64,
+    fsec: i64,
+
+    fn of(t: i64) Fields {
+        const day = datetime.dayOf(t);
+        const tod = t - (day - datetime.epoch_day) * datetime.usecs_per_day;
+        const d = datefmt.epochDayToYmd(day);
+        const s = @divTrunc(tod, datetime.usecs_per_sec);
+        return .{ .year = d.year, .mon = d.month, .mday = d.day, .hour = @divTrunc(s, 3600), .min = @mod(@divTrunc(s, 60), 60), .sec = @mod(s, 60), .fsec = @mod(tod, datetime.usecs_per_sec) };
+    }
+
+    fn negated(f: Fields) Fields {
+        return .{ .year = -f.year, .mon = -f.mon, .mday = -f.mday, .hour = -f.hour, .min = -f.min, .sec = -f.sec, .fsec = -f.fsec };
     }
 };
 

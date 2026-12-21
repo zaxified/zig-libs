@@ -269,8 +269,8 @@ test "operators the server has no form of, and those only the module lacks" {
     }) |src| try expectCompileError(error.TypeMismatch, src);
     // the server computes these; the module leaves them to it
     for ([_][]const u8{
-        "span * 2",
-        "2 * span",
+        // a literal beside an interval is taken as an interval, and two do not multiply
+        "span * '2'",
         // `'01:00:00' - time` is `time - time` to the server: -09:00:00
         "'01:00:00' - at",
         "'1 day' - started_at",

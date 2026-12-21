@@ -144,6 +144,10 @@ pub const Mod = union(enum) {
     /// lies beyond every other value instead of failing, as the server's
     /// cross-type comparisons have it.
     compared,
+    /// A number as `double precision`, which the module has only as the factor
+    /// of an interval (`k * (0.5)::double precision`, the form `pg_get_expr`
+    /// prints): the node's type is `other`, so every other use is refused.
+    float8,
 };
 
 pub const Cmp = enum {
@@ -195,8 +199,13 @@ pub const Func = enum {
     substr,
     replace,
     starts_with,
-    /// `date_trunc(unit, timestamp)`; the unit is `field`.
+    /// `date_trunc(unit, timestamp)`; the unit is `unit`.
     date_trunc,
+    /// `age(a, b)` of two timestamps: the symbolic difference.
+    age,
+    justify_days,
+    justify_hours,
+    justify_interval,
 };
 
 pub const Field = enum {

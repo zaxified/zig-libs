@@ -440,6 +440,87 @@ pub fn intervalAdd(x: Interval, y: Interval) Error!Interval {
     };
 }
 
+/// PostgreSQL's `interval_mul` and `interval_div` (17): each field times the
+/// double `factor` (or divided by it), truncated; what the month and day
+/// fields lose is carried down, a month as 30 days and a day as 86,400
+/// seconds, rounded to a microsecond on the way (`TSROUND`); never up.
+/// A `factor` of 0 to divide by is the caller's to refuse (22012).
+pub fn intervalScale(i: Interval, factor: f64, divide: bool) Error!Interval {
+    std.debug.assert(!(divide and factor == 0));
+    const scale = struct {
+        fn f(x: f64, k: f64, div: bool) f64 {
+            return if (div) x / k else x * k;
+        }
+    }.f;
+    const months_f = scale(@floatFromInt(i.months), factor, divide);
+    const days_f = scale(@floatFromInt(i.days), factor, divide);
+    if (!fitsI32(months_f) or !fitsI32(days_f)) return error.OutOfRange;
+    var r: Interval = .{ .months = @intFromFloat(months_f), .days = @intFromFloat(days_f) };
+    const month_rest_days = tsRound((months_f - @as(f64, @floatFromInt(r.months))) * 30);
+    var sec_rest = tsRound((days_f - @as(f64, @floatFromInt(r.days)) + month_rest_days - @trunc(month_rest_days)) * 86_400);
+    if (@abs(sec_rest) >= 86_400) {
+        const whole: i32 = @intFromFloat(sec_rest / 86_400);
+        r.days = std.math.add(i32, r.days, whole) catch return error.OutOfRange;
+        sec_rest -= @as(f64, @floatFromInt(whole)) * 86_400;
+    }
+    r.days = std.math.add(i32, r.days, @as(i32, @intFromFloat(month_rest_days))) catch return error.OutOfRange;
+    const micros_f = rint(scale(@floatFromInt(i.micros), factor, divide) + sec_rest * 1_000_000);
+    if (std.math.isNan(micros_f) or !(micros_f >= -9223372036854775808.0 and micros_f < 9223372036854775808.0)) return error.OutOfRange;
+    r.micros = @intFromFloat(micros_f);
+    // the encodings of -infinity and infinity are no result
+    if ((r.months == std.math.minInt(i32) and r.days == std.math.minInt(i32) and r.micros == std.math.minInt(i64)) or
+        (r.months == std.math.maxInt(i32) and r.days == std.math.maxInt(i32) and r.micros == std.math.maxInt(i64))) return error.OutOfRange;
+    return r;
+}
+
+/// `justify_days` (`days`), `justify_hours` (`hours`), `justify_interval`
+/// (both): 30 days to a month, 24 hours to a day, the sign of the smaller
+/// field made that of the larger one, as PostgreSQL 17 does.
+pub fn justify(i: Interval, days: bool, hours: bool) Error!Interval {
+    var r = i;
+    if (days) {
+        const whole = @divTrunc(r.days, 30);
+        r.days -= whole * 30;
+        r.months = std.math.add(i32, r.months, whole) catch return error.OutOfRange;
+        const t: i64 = if (hours) r.micros else 0;
+        if (r.months > 0 and (r.days < 0 or (hours and r.days == 0 and t < 0))) {
+            r.days += 30;
+            r.months -= 1;
+        } else if (r.months < 0 and (r.days > 0 or (hours and r.days == 0 and t > 0))) {
+            r.days -= 30;
+            r.months += 1;
+        }
+    }
+    if (hours) {
+        const whole = @divTrunc(r.micros, usecs_per_day);
+        r.micros -= whole * usecs_per_day;
+        r.days = std.math.add(i32, r.days, std.math.cast(i32, whole) orelse return error.OutOfRange) catch return error.OutOfRange;
+        if (r.days > 0 and r.micros < 0) {
+            r.micros += usecs_per_day;
+            r.days -= 1;
+        } else if (r.days < 0 and r.micros > 0) {
+            r.micros -= usecs_per_day;
+            r.days += 1;
+        }
+    }
+    return r;
+}
+
+fn fitsI32(x: f64) bool {
+    return !std.math.isNan(x) and x >= -2147483648.0 and x < 2147483648.0;
+}
+
+/// C's `rint` in the default mode: to the nearest, a half to even.
+fn rint(x: f64) f64 {
+    const r = @round(x);
+    return if (@abs(x - @trunc(x)) == 0.5) 2 * @round(x / 2) else r;
+}
+
+/// `TSROUND`: to a millionth.
+fn tsRound(x: f64) f64 {
+    return rint(x * 1_000_000) / 1_000_000;
+}
+
 /// The difference of two instants: whole days and the rest, of one sign.
 pub fn difference(x: i64, y: i64) Error!Interval {
     const d = std.math.sub(i64, x, y) catch return error.OutOfRange;

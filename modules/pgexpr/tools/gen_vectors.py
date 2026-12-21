@@ -106,6 +106,20 @@ EDGES = [
     "date_trunc('hour', '2026-10-25 02:30:00+02'::timestamptz)", "date_trunc('day', '2026-10-25 02:30:00+01'::timestamptz)",
     "date_trunc('week', '0001-01-03 BC'::timestamp)", "date_trunc('foo', timestamp '2026-01-01')", "date_trunc('day', i)", "date_trunc('day')",
     "date_trunc('year', '4714-11-24 BC'::timestamp)", "date_trunc('week', '4714-11-24 00:00 BC'::timestamp)",
+    # interval times a number, age, justify (2026-12-21)
+    "k * 2", "2 * k", "k * 1.5", "k / 2", "k / 3", "k / 0", "k / 0.0", "k * 0.5", "k * -1", "k * i", "k * p", "k / q", "s * k", "k * l",
+    "interval '1 mon' * 0.5", "interval '1 mon' / 3", "interval '1 mon' * 1.1", "interval '1 day' * 1.5", "interval '1 day' / 7",
+    "interval '1 mon 1 day 1 hour' * 0.333", "interval '-1 mon -1 day' / 7", "interval '1 year' / 12", "interval '29 days 23:59:59' * 1.03",
+    "interval '1 mon' * 2147483647", "interval '1 day' * 2147483648", "interval '1 hour' * 1e15", "interval '1 hour' * 1e400",
+    "interval '1 hour' * 1e-400", "interval '0.000001 sec' * 0.5", "interval '0.000003 sec' * 0.5", "interval '0.000001 sec' / 3", "k / k", "2 / k",
+    "m * 2", "d * 2", "age(w, '2000-01-01'::timestamp)", "age(o, '2000-01-01 00:00+00'::timestamptz)", "age(d, e)", "age(e, d)", "age(w, d)",
+    "age(o, w)", "age('2026-03-31'::timestamp, '2026-02-28 12:00'::timestamp)", "age('2026-02-28 12:00'::timestamp, '2026-03-31'::timestamp)",
+    "age('2024-03-01'::date, '2024-01-31'::date)", "age('2024-01-31'::date, '2024-03-01'::date)", "age('2026-03-29 03:00'::timestamptz, '2026-03-28 03:00'::timestamptz)",
+    "age('0001-01-01 BC'::timestamp, '0002-03-01 BC'::timestamp)", "age(w, w)", "age(i, i)", "age('2026-01-01', w)",
+    "justify_days(k)", "justify_hours(k)", "justify_interval(k)", "justify_days(interval '65 days -1 hour')", "justify_days(interval '1 mon -40 days')",
+    "justify_days(interval '-1 mon 40 days')", "justify_hours(interval '1 day -50 hours')", "justify_hours(interval '-1 day 50:00')",
+    "justify_interval(interval '1 mon -1 hour')", "justify_interval(interval '-1 mon 1 hour')", "justify_interval(interval '1 mon -31 days 25:00')",
+    "justify_days(interval '2147483647 mons 30 days')", "justify_hours(m)", "justify_days(i)", "justify_interval('25 hours')",
     # where a list stops
     "i IN (1 / (i - i), abs(7), 3)", "i IN (1 / (i - i), CASE WHEN true THEN 7 END, 3)", "i IN (i, CASE WHEN 1 / (i - i) > 0 THEN 1 END, 3, 4)",
     "i IN (i, CASE WHEN false THEN 1 ELSE 1 / (i - i) END, 3, 4)", "i IN (i, CASE WHEN true THEN 1 / (i - i) END, 3, 4)",
@@ -329,6 +343,11 @@ class Gen:
             lambda: f"{self.sub('time', d)} - {self.sub('time', d)}",
             lambda: f"({self.time(d - 1)})::interval",
             lambda: f"({self.iv(d - 1)})::interval(0)",
+            lambda: f"{self.sub('iv', d)} {r.choice(['*', '/'])} {r.choice([lit('2'), lit('3'), lit('0.5'), lit('1.5'), lit('-0.25'), lit('0.333'), 'j', 'q'])}",
+            lambda: f"{r.choice([lit('2'), lit('0.1'), 'i', 'p'])} * {self.sub('iv', d)}",
+            lambda: f"age({self.ts(d - 1)}, {self.ts(d - 1)})",
+            lambda: f"age({self.tz(d - 1)}, {self.tz(d - 1)})",
+            lambda: f"{r.choice(['justify_days', 'justify_hours', 'justify_interval'])}({self.iv(d - 1)})",
             lambda: self.case("iv", d),
         )
 

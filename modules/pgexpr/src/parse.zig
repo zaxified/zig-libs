@@ -480,6 +480,13 @@ pub const Parser = struct {
     }
 
     fn arith(p: *Parser, op: ast.Arith, a: *const Node, b: *const Node) Error!*const Node {
+        // an interval (or a time) times a double precision: the one use of that type here
+        if (op == .mul or op == .div) {
+            if (isFloat8(b) and !a.unknown and (a.type == .interval or a.type == .time))
+                return p.node(.interval, .{ .arith = .{ .op = op, .a = try p.coerce(a, .interval), .b = b } });
+            if (op == .mul and isFloat8(a) and !b.unknown and (b.type == .interval or b.type == .time))
+                return p.node(.interval, .{ .arith = .{ .op = op, .a = try p.coerce(b, .interval), .b = a } });
+        }
         if (a.type == .other or b.type == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
         // a date with a number, another date or a literal is the date's own case
         for ([_]*const Node{ a, b }) |n| if (!n.unknown and n.type.isTemporal() and n.type != .date) return p.temporalArith(op, a, b);
@@ -521,6 +528,16 @@ pub const Parser = struct {
             };
             if (a.unknown) a = try p.coerce(a, as) else b = try p.coerce(b, as);
         }
+        // an interval (a time is one here) times or divided by a number: the server's float8 factor
+        const span = struct {
+            fn is(n: *const Node) bool {
+                return n.type == .interval or n.type == .time;
+            }
+        }.is;
+        if ((op == .mul or op == .div) and span(a) and b.type.isNumber())
+            return p.node(.interval, .{ .arith = .{ .op = op, .a = try p.coerce(a, .interval), .b = b } });
+        if (op == .mul and a.type.isNumber() and span(b))
+            return p.node(.interval, .{ .arith = .{ .op = op, .a = try p.coerce(b, .interval), .b = a } });
         if (op != .add and op != .sub)
             return p.fail(if (a.type == .interval or b.type == .interval) error.Unsupported else error.TypeMismatch, "only + and - with a date or a time");
         const swap = std.mem.swap;
@@ -550,6 +567,10 @@ pub const Parser = struct {
             return p.node(.interval, .{ .arith = .{ .op = .sub, .a = try p.coerce(a, t), .b = try p.coerce(b, t) } });
         }
         return p.fail(error.TypeMismatch, "no such operation with a date or a time");
+    }
+
+    fn isFloat8(n: *const Node) bool {
+        return n.op == .cast and n.op.cast.mod == .float8;
     }
 
     fn dateMinus(p: *Parser, a: *const Node, b: *const Node) Error!*const Node {
@@ -886,6 +907,11 @@ pub const Parser = struct {
             // more places than six are six, with a warning
             return .{ .type = ast.names.get(name).?, .mod = if (places) |n| .{ .precision = @intCast(@min(n, 6)) } else .none };
         }
+        if (eq(u8, name, "double") and p.word("precision") or eq(u8, name, "float8")) {
+            if (eq(u8, name, "double")) try p.next();
+            if (p.tok.kind == .lbracket) return p.fail(error.Unsupported, "a type the module does not have");
+            return .{ .type = .other, .mod = .float8 };
+        }
         // an array's name ends before its brackets
         const t = ast.names.get(name) orelse return p.fail(error.Unsupported, "a type the module does not have");
         var mod: ast.Mod = .none;
@@ -935,6 +961,10 @@ pub const Parser = struct {
     }
 
     fn castNode(p: *Parser, n: *const Node, ty: TypeName) Error!*const Node {
+        if (ty.mod == .float8) {
+            if (n.unknown or !n.type.isNumber()) return p.fail(error.Unsupported, "a double precision value");
+            return p.node(.other, .{ .cast = .{ .arg = n, .mod = .float8 } });
+        }
         const from = n.type;
         const to = ty.type;
         if (!n.unknown and from == .other) return p.fail(error.Unsupported, "a column of a type the module only tests for null");
@@ -1093,7 +1123,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, strpos, position, substr, substring, replace, starts_with };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1211,6 +1241,30 @@ pub const Parser = struct {
                 try p.count(args, 2, 2);
                 try p.textArgs(args);
                 return p.callNode(.bool, .starts_with, args);
+            },
+            .age => {
+                // age(x) is from the server's own CURRENT_DATE
+                if (args.len == 1) return p.fail(error.Unsupported, "AGE from today: the server's date");
+                try p.count(args, 2, 2);
+                if (args[0].unknown and args[1].unknown) return p.fail(error.Unsupported, "a literal without a type");
+                // a literal takes the other's type
+                var t = try p.common(args);
+                if (!t.isPoint()) return p.fail(if (t == .other) error.Unsupported else error.TypeMismatch, "AGE takes timestamps");
+                // two dates are two timestamptz to the server, the type it prefers
+                if (t == .date) t = .timestamptz;
+                for (args) |*a| a.* = try p.coerce(a.*, t);
+                return p.callNode(.interval, .age, args);
+            },
+            .justify_days, .justify_hours, .justify_interval => {
+                try p.count(args, 1, 1);
+                if (args[0].unknown) args[0] = try p.coerce(args[0], .interval);
+                if (args[0].type == .time) args[0] = try p.coerce(args[0], .interval);
+                if (args[0].type != .interval) return p.fail(if (args[0].type == .other) error.Unsupported else error.TypeMismatch, "an interval is expected");
+                return p.callNode(.interval, switch (f) {
+                    .justify_days => .justify_days,
+                    .justify_hours => .justify_hours,
+                    else => .justify_interval,
+                }, args);
             },
             .date_trunc => {
                 // date_trunc(unit, value [, zone]): the unit a literal here

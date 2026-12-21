@@ -111,6 +111,11 @@ pub fn compileWith(gpa: Allocator, text: []const u8, columns: []const Column, op
         if (diag) |d| d.* = .{ .offset = p.tok.at, .reason = p.reason };
         return e;
     };
+    // a double precision's text is not the number's
+    if (root.op == .cast and root.op.cast.mod == .float8) {
+        if (diag) |d| d.* = .{ .offset = 0, .reason = "a double precision value" };
+        return error.Unsupported;
+    }
     std.mem.sort(u32, p.used.items, {}, std.sort.asc(u32));
     return .{ .arena = arena.state, .root = root, .type = root.type, .columns = p.used.items, .slots = p.slots, .case_mapping = options.case_mapping };
 }
@@ -893,4 +898,18 @@ test "extract and date_trunc: what the module refuses" {
     }
     try testing.expectError(error.TypeMismatch, compile(testing.allocator, "date_trunc(1, o)", &tcols, null));
     try testing.expectError(error.TypeMismatch, compile(testing.allocator, "extract(year from t)", &tcols, null));
+}
+
+test "double precision is only the factor of an interval; age from today is the server's" {
+    const tcols = [_]Column{ .{ .name = "k", .type = .interval }, .{ .name = "p", .type = .numeric }, .{ .name = "w", .type = .timestamp } };
+    for ([_][]const u8{ "p::double precision", "(p)::double precision + 1", "p::float8 = 1", "age(w)", "k * '2'", "'1.5'::double precision * k" }) |src| {
+        try testing.expectError(error.Unsupported, compile(testing.allocator, src, &tcols, null));
+    }
+    var e = try compile(testing.allocator, "k * (p)::double precision", &tcols, null);
+    defer e.deinit(testing.allocator);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqualStrings("15 days", (try e.text(arena.allocator(), .{ .values = &.{ "1 mon", "0.5", null } })).?);
+    // a factor that is no double: 22003
+    try testing.expectError(error.OutOfRange, e.text(arena.allocator(), .{ .values = &.{ "1 mon", "1e400", null } }));
 }
