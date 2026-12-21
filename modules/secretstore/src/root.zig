@@ -466,6 +466,7 @@ fn targetName(a: Allocator, id: Id) Allocator.Error![]u8 {
 test {
     _ = dbus;
     _ = @import("tests.zig");
+    _ = @import("fuzz_test.zig");
 }
 
 test "an id is checked before any store is asked" {

@@ -59,6 +59,8 @@ random links with loops and missing parents, everything the result says compared
 
 **Fuzz-reach exemption:** STRUCTURED via fuzzTargetSmith
 
+The harness draws links between rows (parents, loops, missing parents), a shape with no byte string to be faithful to.
+
 ## Backlog / deferred
 
 - A move inside a built forest, when a consumer has trees so large that building anew shows.

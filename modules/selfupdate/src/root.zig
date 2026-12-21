@@ -650,4 +650,5 @@ test {
     _ = publishing;
     _ = swapping;
     _ = @import("tests.zig");
+    _ = @import("fuzz_test.zig");
 }

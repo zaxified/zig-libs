@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** a consumer example (`example/main.zig`): CHECK conditions, NULL, ILIKE, dates, `columnBounds`, errors.
 - **2026-12-21** — Two answers the server breaks at the edge of 64 bits are `Unsupported` (left to the server):
   a timestamp rounded past its last value (`'294276-12-31 23:59:59.5'::timestamp(0)`, which the server keeps beyond
   its own range) and `time + interval` whose sum wraps round. Tests from the whole-module mutation run.

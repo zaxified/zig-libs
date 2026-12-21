@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** a deterministic fuzz harness (`src/fuzz_test.zig`, `SECRETSTORE_FUZZ`) of the D-Bus receive path, and a consumer example (`example/main.zig`).
 - **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** tests from the whole-module mutation run; `src/testsock.zig` is a
   test-only fake bus on an abstract socket, imported from test blocks alone.
 - **2026-12-21** — Review: `error.BadId` for a service or an account that is empty, longer than `max_id` (513 bytes,

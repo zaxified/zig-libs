@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** a deterministic fuzz harness (`src/fuzz_test.zig`, `SELFUPDATE_FUZZ`) of `verify`, with the manifest signed inside the harness.
 - **2026-12-21** — Review: `begin` brings back only `<name>.<version>.old`, whatever `previous` the state file names
   (a written `../x` renamed any file over the program); `confirm` deletes only `<name>.<version>.old` and
   `<name>.bad.old`, not every `<name>.*.old`; the Windows window where the name has no file documented.
