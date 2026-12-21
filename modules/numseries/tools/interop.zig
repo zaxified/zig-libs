@@ -279,12 +279,93 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
     try exec(a, "ROLLBACK");
     if (bad.last(a, fv, dec16)) |_| check(false, "last took a NUL table name", .{}) else |e| check(e == error.BadTableName, "last, bad table: {t}", .{e});
 
+    try counterSteps(a, &buf);
+
     if (failures.load(.monotonic) != 0) {
         std.debug.print("interop-numseries: {d} failure(s)\n", .{failures.load(.monotonic)});
         return 1;
     }
     std.debug.print("interop-numseries: all checks passed\n", .{});
     return 0;
+}
+
+fn expectErr(comptime what: []const u8, got: anytype, want: anyerror) void {
+    if (got) |v| check(false, what ++ ": returned {any}, want {t}", .{ v, want }) else |e| check(e == want, what ++ ": {t}, want {t}", .{ e, want });
+}
+
+/// `setCounter` and `adopt`. Expected values follow from the contract (only forward, the next number
+/// is the value plus one, a rollback gives the counter back) and the pattern's own text.
+fn counterSteps(a: *pg.conn.Conn, buf: *[32]u8) !void {
+    std.debug.print("interop-numseries: step set counter\n", .{});
+    const set: numseries.Series = .{ .code = "SET", .pattern = try .parse("S{YY}{MM}{####}") };
+    expectErr("setCounter outside a transaction", store.setCounter(a, set, dec16, 1000), error.NotInTransaction);
+    try exec(a, "BEGIN");
+    check((try store.setCounter(a, set, dec16, 1000)) == true, "a start value moves the counter", .{});
+    check((try store.last(a, set, dec16)) == 1000, "last after a start value", .{});
+    check(eqNum(store.next(a, set, dec16, buf), "S26121001"), "the next number is the value plus one", .{});
+    check((try store.setCounter(a, set, dec16, 1001)) == false, "the value it already has is no move", .{});
+    check((try store.setCounter(a, set, dec16, 500)) == false, "a lower value is refused, not applied", .{});
+    check((try store.last(a, set, dec16)) == 1001, "a lower value left the counter", .{});
+    check(eqNum(store.next(a, set, dec16, buf), "S26121002"), "numbering goes on after a refused lower value", .{});
+    try exec(a, "ROLLBACK");
+    check((try store.last(a, set, dec16)) == 0, "a rollback gives the start value back", .{});
+    try exec(a, "BEGIN");
+    check((try store.setCounter(a, set, dec16, 1000)) == true, "start value again", .{});
+    try exec(a, "COMMIT");
+    check((try store.last(a, set, dec16)) == 1000, "a committed start value stays", .{});
+    try exec(a, "BEGIN");
+    check((try store.setCounter(a, set, dec16, 0)) == false, "0 moves nothing", .{});
+    expectErr("a value beyond the counter's width", store.setCounter(a, set, dec16, 10000), error.CounterExhausted);
+    check((try store.setCounter(a, set, dec16, 9999)) == true, "the largest value", .{});
+    expectErr("next after the largest value", store.next(a, set, dec16, buf), error.CounterExhausted);
+    check((try store.last(a, set, dec16)) == 9999, "a full counter stays full", .{});
+    // the pattern resets monthly: the 17th is the same counter, January is another
+    check((try store.setCounter(a, set, dec17, 5)) == false, "the same month, a lower value", .{});
+    check((try store.setCounter(a, set, .{ .year = 2027, .month = 1, .day = 5 }, 5)) == true, "another month has its own counter", .{});
+    check((try store.last(a, set, dec16)) == 9999, "another month left this one", .{});
+    expectErr("an invalid date", store.setCounter(a, set, .{ .year = 2026, .month = 2, .day = 30 }, 5), error.InvalidDate);
+    _ = a.exec("SELECT 1/0", .{}) catch {};
+    expectErr("setCounter in a failed transaction", store.setCounter(a, set, dec16, 9999), error.TransactionFailed);
+    try exec(a, "ROLLBACK");
+    // a series that has no counter yet: 0 writes nothing (the table refuses a counter below 1), 1 is a move
+    const zero: numseries.Series = .{ .code = "ZERO", .pattern = try .parse("Z{###}") };
+    try exec(a, "BEGIN");
+    check((try store.setCounter(a, zero, dec16, 0)) == false, "0 on a fresh series moves nothing", .{});
+    check((try store.last(a, zero, dec16)) == 0, "0 on a fresh series wrote a row", .{});
+    expectErr("an invalid date, value 0", store.setCounter(a, zero, .{ .year = 2026, .month = 2, .day = 30 }, 0), error.InvalidDate);
+    check((try store.setCounter(a, zero, dec16, 1)) == true, "1 on a fresh series is a move", .{});
+    check(eqNum(store.next(a, zero, dec16, buf), "Z002"), "next after setting 1", .{});
+    try exec(a, "ROLLBACK");
+    // a sequence is set outside any transaction
+    const seq: numseries.Series = .{ .code = "SETQ", .pattern = try .parse("Q{####}"), .mode = .sequence };
+    check((try store.setCounter(a, seq, dec16, 5)) == true, "sequence start value", .{});
+    check(eqNum(store.next(a, seq, dec16, buf), "Q0006"), "sequence next after a start value", .{});
+    try exec(a, "BEGIN");
+    expectErr("a sequence inside a transaction", store.setCounter(a, seq, dec16, 9), error.InTransaction);
+    try exec(a, "ROLLBACK");
+
+    std.debug.print("interop-numseries: step adopt\n", .{});
+    const ado: numseries.Series = .{ .code = "ADO", .pattern = try .parse("A{YYYY}-{MM}-{####}") };
+    try exec(a, "BEGIN");
+    check((try store.adopt(a, ado, dec16, "A2026-12-0042")) == true, "an imported number raises the counter", .{});
+    check((try store.last(a, ado, dec16)) == 42, "last after adopt", .{});
+    check((try store.adopt(a, ado, dec16, "A2026-12-0007")) == false, "an older imported number is no move", .{});
+    check((try store.last(a, ado, dec16)) == 42, "an older number left the counter", .{});
+    expectErr("a number of another month", store.adopt(a, ado, dec16, "A2026-11-0100"), error.WrongPeriod);
+    expectErr("a number of another year", store.adopt(a, ado, dec16, "A2025-12-0100"), error.WrongPeriod);
+    expectErr("a number of another series", store.adopt(a, ado, dec16, "B2026-12-0100"), error.NotThisSeries);
+    expectErr("a number with counter 0", store.adopt(a, ado, dec16, "A2026-12-0000"), error.NotThisSeries);
+    expectErr("a number of the wrong length", store.adopt(a, ado, dec16, "A2026-12-100"), error.NotThisSeries);
+    expectErr("adopt, invalid date", store.adopt(a, ado, .{ .year = 2026, .month = 13, .day = 1 }, "A2026-12-0100"), error.InvalidDate);
+    check((try store.last(a, ado, dec16)) == 42, "refused numbers left the counter", .{});
+    check(eqNum(store.next(a, ado, dec16, buf), "A2026-12-0043"), "numbering continues after the imported one", .{});
+    try exec(a, "COMMIT");
+    // a two-digit year in the number must be the date's
+    const yy: numseries.Series = .{ .code = "YY", .pattern = try .parse("{YY}-{####}") };
+    try exec(a, "BEGIN");
+    check((try store.adopt(a, yy, dec16, "26-0010")) == true, "a two-digit year", .{});
+    expectErr("a two-digit year of another year", store.adopt(a, yy, dec16, "27-0010"), error.WrongPeriod);
+    try exec(a, "ROLLBACK");
 }
 
 fn connect(gpa: std.mem.Allocator, io: std.Io, port: u16) !*pg.conn.Conn {

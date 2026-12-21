@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — New (no change to existing functions): `Store.setCounter` (the counter moves forward only, for a start value or imported documents) and `Store.adopt` (raise the counter to an imported number's, `NotThisSeries` / `WrongPeriod`); `mayCollide(a, b)` and `firstCollision(series)` (two series of different codes whose patterns may hand out the same number). `Store.Error` gained `NotThisSeries` and `WrongPeriod` (a switch over it needs the arms).
 - **2026-12-21** — `Store.next` inside a failed transaction returns the new `error.TransactionFailed`
   (in both modes); it was `NotInTransaction` for `gapless` and `InTransaction` for `sequence`.
 - **2026-12-17** — **NO CONSUMER-VISIBLE CHANGE:** tests only (delta mutation run, `tools/interop.zig`): a buffer of exactly the pattern's length is enough for `next`, and `last` on a table with a NULL or a non-number counter is `NoRow`.
