@@ -6,7 +6,7 @@
 
 **Scope:** mvp — FRR isisd flooding (10.7) and holo-isis flooding (v0.9.0), ISO 10589 §7.3.15/.16 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-03 · mutation 2026-12-15 (190/214, 24 eq) · src 90b65f47a9c58f85
+**Audit:** review 2026-09-03 · mutation 2026-12-15 (190/214, 24 eq) · src ca6d25d3b849c8f6
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — LSP flooding (keyword review, 2026-10-07)
 
@@ -226,10 +226,10 @@ the cursor parked in the middle of the space).
 - **Config is caller-supplied, and `init`'s asserts do not exist in
   ReleaseFast.** `lsp_entries_per_pdu` is therefore **clamped** to
   `[1, snp.max_entries_per_pdu]` where it is used, at both emitters. Zero
-  makes the chunker's group empty forever; anything above 15 makes every
-  `buildPsnp`/`buildCsnp` return `ValueTooLong`, which both emitters report as
-  `truncated` — "poll again immediately" on work that never gets smaller, i.e.
-  a zero-output livelock from a config typo.
+  makes the chunker's group empty forever. Above 15 the clamp only keeps the
+  value in the field's documented range (one #9 TLV): since `snp.buildPsnp` /
+  `buildCsnp` split more entries over several TLVs, a larger value would no
+  longer fail with `ValueTooLong`.
 
 ## 8. Authentication (sender side, `Config.auth_keys`)
 
@@ -343,6 +343,7 @@ cadence) have no wire representation, so no external oracle can grade them (see
   arms: they need an `Lsdb` that yields an id it cannot resolve). Not mutated: the `Config` defaults and `snp`
   limits (comptime constants), the debug assertions, `root.zig` (module metadata) and the golden tests.
 - **Fuzz, ct:** none (no fuzz obligation under check-fuzz; constant-time n/a for LSP flooding).
+- **Source re-pin 2026-12-21 (no run):** since the 2026-12-15 run the only change under `src/` is the comment above the `entriesPerPdu` clamp in `emitPsnp` and the comment and name of one test (the clamp above 15 is no longer a `ValueTooLong` guard). No production line changed, so no mutant was run; the counts and their date are unchanged, the src hash moved.
 - **Audit:** the card's `**Audit:**` line is the current score, cumulative over the last whole-module mutation run and the delta runs after it.
 
 Provenance: clean-room from ISO/IEC 10589 §7.3.15/.16 and RFC 5304/5310 (public
@@ -363,8 +364,7 @@ No third-party code ported (the README's `Provenance:` line). Like the sibling `
 
 ## Backlog / deferred
 
-- **Stale comment** (mutation 2026-12-15): `scheduler.zig` emitPsnp/emitCsnp (about lines 518-527) say an `lsp_entries_per_pdu` above 15 makes every build return `ValueTooLong`; since `addEntriesPacked` splits entries over several TLVs that is no longer so (the clamp to 15 still matches the field's documented range). The older test "ABOVE snp.max_entries_per_pdu does not livelock" shares the premise. Fix both with the next change to `scheduler.zig` (alone it would only make the audited src hash stale).
-
+None.
 
 ## Anchoring
 

@@ -6,9 +6,9 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-21 · mutation 2026-12-21 (200/205, 5 eq) · src 25e437901ba2193c
+**Audit:** review 2026-12-21 · mutation 2026-12-21 (206/211, 5 eq) · src 6adc65dc6110760c
 
-**Hardening:** fuzz none · ct n/a — the schema files are not secret
+**Hardening:** fuzz 2026-12-21 (200,000-run driver verdict clean in 0.7 s, PGMIGRATE_FUZZ `pgmigrate-parse`: file names and directive lines with an oracle built from the parts) · ct n/a — the schema files are not secret
 
 **Performance:** n/a — a few statements at the start of a program
 
@@ -85,9 +85,18 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
   against `>` on elapsed nanoseconds, the server-error guard around the fault (`run` sets it only for `ServerError`),
   and the ROLLBACK on a failed `once` (`Session.end` rolls back a transaction that is not idle).
 
+- **Delta mutation 2026-12-21 (`Session`, 6 mutants, 6 killed, 0 open):** after the settings moved into a heap copy:
+  the copy cut at 256 bytes again, the search path restored empty, the three timeouts restored from one another's
+  values (three mutants), and the copy not freed. All are killed by `tools/interop.zig` (the switch set from the
+  environment): the 257 and 5000 byte settings do not come back, the caller's timeouts do not come back, the empty
+  search path fails the second file, and the leak is reported at exit.
+- **Harness check 2026-12-21 (`pgmigrate-parse`, 17 planted mutants of `Migration.parse`, `checksum`, `validName`, 17 killed
+  by the driver alone):** an extension taken for any, the last underscore for the first, a digit check dropped, version 0 or
+  the limit accepted, a name check dropped or one byte longer, CR not trimmed, blank lines ending the directives,
+  directives read after a statement, an unknown word ignored, either flag wrong, CRLF kept or the byte order mark kept in the
+  checksum. One survived the first harness (`>=` for `>` at the version limit): the digits now include the values around
+  2147483647 and 4294967296. These do not enter the card's counts (the code was not changed).
+
 ## Backlog / deferred
 
-- A fuzz harness of `Migration.parse` (names, directives).
-- A caller's `search_path` (or another of the four settings) longer than 256 bytes is `BadOption`; a heap copy
-  would lift it (review 2026-12-21).
 - `pg_stat_activity` of the one that holds the lock, so that the waiting program can say who it is.

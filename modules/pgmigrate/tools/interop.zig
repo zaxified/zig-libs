@@ -526,13 +526,16 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
 
     step("a long setting");
     {
-        // the caller's search_path of exactly 256 bytes (what the module keeps) is kept and comes back
+        // the caller's search_path of 256, 257 and 5000 bytes (the module once refused more than 256) is kept and comes back
         const c = try x.fresh("longset");
         defer c.close();
-        try exec(c, "SELECT set_config('search_path', 'public' || repeat(' ', 250), false)");
-        check(try count(c, "SELECT length(current_setting('search_path'))") == 256, "the setting is not 256 bytes", .{});
-        check(try pgmigrate.apply(c, files[0..1], .{}, &fault) == 1, "a setting of 256 bytes", .{});
-        check(try count(c, "SELECT length(current_setting('search_path'))") == 256, "the setting did not come back", .{});
+        for ([_]usize{ 256, 257, 5000 }, 1..) |len, i| {
+            var sql_buf: [96]u8 = undefined;
+            try exec(c, try std.fmt.bufPrint(&sql_buf, "SELECT set_config('search_path', 'public' || repeat(' ', {d}), false)", .{len - 6}));
+            check(try count(c, "SELECT length(current_setting('search_path'))") == len, "the setting is not {d} bytes", .{len});
+            check(try pgmigrate.apply(c, files[0..i], .{}, &fault) == 1, "a setting of {d} bytes", .{len});
+            check(try count(c, "SELECT length(current_setting('search_path'))") == len, "the setting of {d} bytes did not come back", .{len});
+        }
     }
 
     step("a file that opens a transaction");

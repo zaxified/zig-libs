@@ -455,8 +455,8 @@ pub fn historyLockKey() i64 {
 /// Session settings the files run with; the caller's come back at the end.
 const Session = struct {
     const names = [_][]const u8{ "search_path", "statement_timeout", "lock_timeout", "idle_in_transaction_session_timeout" };
-    values: [names.len][256]u8 = undefined,
-    lens: [names.len]usize = undefined,
+    /// The caller's values, owned (`c.gpa`), of any length; freed by `end`.
+    values: [names.len][]const u8 = @splat(""),
     c: *Conn,
     o: *const Options,
     locked: bool = false,
@@ -464,15 +464,23 @@ const Session = struct {
     fn start(c: *Conn, o: *const Options) Error!Session {
         if (c.transactionStatus() != .idle) return error.InTransaction;
         var s: Session = .{ .c = c, .o = o };
+        errdefer s.free();
         var rows = try c.query("SELECT current_setting($1), current_setting($2), current_setting($3), current_setting($4)", .{ .values = &names_opt });
         defer rows.deinit();
-        while (try rows.next()) |r| for (&s.values, &s.lens, 0..) |*v, *n, i| {
+        while (try rows.next()) |r| for (&s.values, 0..) |*v, i| {
             const x = r.get(i) orelse "";
-            if (x.len > v.len) return error.BadOption;
-            @memcpy(v[0..x.len], x);
-            n.* = x.len;
+            const copy = try c.gpa.dupe(u8, x);
+            c.gpa.free(v.*);
+            v.* = copy;
         };
         return s;
+    }
+
+    fn free(s: *Session) void {
+        for (&s.values) |*v| {
+            s.c.gpa.free(v.*);
+            v.* = &.{};
+        }
     }
 
     const names_opt = blk: {
@@ -483,7 +491,7 @@ const Session = struct {
 
     fn set(s: *const Session, limits: [3][]const u8) Error!void {
         _ = try s.c.exec("SELECT set_config('search_path', $1, false), set_config('statement_timeout', $2, false), set_config('lock_timeout', $3, false), set_config('idle_in_transaction_session_timeout', $4, false)", .{
-            .values = &.{ s.values[0][0..s.lens[0]], limits[0], limits[1], limits[2] },
+            .values = &.{ s.values[0], limits[0], limits[1], limits[2] },
         });
     }
 
@@ -495,7 +503,8 @@ const Session = struct {
         try s.set(.{ "0", std.mem.print(&buf, "{d}", .{s.o.lock_timeout_ms}) catch unreachable, "0" });
     }
 
-    fn end(s: *const Session) void {
+    fn end(s: *Session) void {
+        defer s.free();
         // an error between BEGIN and COMMIT may leave the transaction open (or
         // failed): neither the unlock nor the settings would run in it
         if (s.c.transactionStatus() != .idle) _ = s.c.exec("ROLLBACK", .{}) catch {};
@@ -503,7 +512,7 @@ const Session = struct {
             var buf: [24]u8 = undefined;
             _ = s.c.exec("SELECT pg_advisory_unlock($1::bigint)", .{ .values = &.{s.key(&buf)} }) catch {};
         }
-        s.set(.{ s.values[1][0..s.lens[1]], s.values[2][0..s.lens[2]], s.values[3][0..s.lens[3]] }) catch {};
+        s.set(.{ s.values[1], s.values[2], s.values[3] }) catch {};
     }
 
     fn key(s: *const Session, buf: *[24]u8) []const u8 {
@@ -755,6 +764,7 @@ fn writeLiteral(w: *std.Io.Writer, text: []const u8) std.Io.Writer.Error!void {
 
 test {
     _ = @import("tests.zig");
+    _ = @import("fuzz_test.zig");
 }
 
 test "cut: whole characters only, the whole text when it fits" {

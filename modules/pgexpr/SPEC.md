@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-21 (1463/1535, 72 eq) · src f7daeb9d56ee18cb
+**Audit:** review 2026-12-19 · mutation 2026-12-21 (1479/1553, 74 eq) · src 773eed265496661f
 
 **Hardening:** fuzz 2026-12-19 (800,000-run driver verdict clean, PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -142,6 +142,12 @@ values without a form; the fuzz harness's reach. `PGEXPR_FUZZ=<runs>` runs the d
 driver: the same value in parentheses and with other columns' values changed, a value reads
 back, `IS NULL`, `isTrue` and `holds` agree with it.
 
+**Delta mutation 2026-12-21 (`BETWEEN SYMMETRIC`, 18 mutants, 16 killed, 2 equivalent, 0 open).** One mutant per
+comparison operator, per `AND`/`OR` of the expansion, per bound read and for the keyword. Three survived the first
+tests (`<=` for `<` in the first term of the negation, `>=` for `>`, and `>` for `>=` in the first term): a value equal to
+a bound was not among the answers; 14 answers of the server for it were added (and the unit test). Equivalent: the two
+`shared` of the bounds (cost-only: without it each bound is computed twice).
+
 **Mutation 2026-12-21 (whole module, 1400/1468, 68 equivalent or unobservable).** More than a fifth of the
 production lines were new (the temporal types, `datetime.zig` whole, ILIKE and the case of letters,
 `columnBounds`), so the whole module again: the 2026-12-19 list carried over where its code stood, new mutants
@@ -184,4 +190,4 @@ None.
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
 - Regular expressions (`~`, `SUBSTRING` with a pattern or `SIMILAR`).
-- `BETWEEN SYMMETRIC`, `numeric` scale above its precision or negative.
+- `numeric` scale above its precision or negative.

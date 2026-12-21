@@ -518,13 +518,12 @@ pub const Scheduler = struct {
         // `Config.lsp_entries_per_pdu` is caller-supplied and `init`'s
         // `std.debug.assert` is the only thing that keeps it in
         // `1..=max_entries_per_pdu` — and that assert is compiled OUT in
-        // ReleaseFast. The clamp covers BOTH ends, because the assert did:
-        // `0` makes `j == i` forever, and anything above
-        // `snp.max_entries_per_pdu` makes every `buildPsnp`/`buildCsnp`
-        // return `ValueTooLong`, which both emitters report as `truncated`,
-        // i.e. "poll again immediately" — a zero-output livelock that never
-        // gets smaller. Clamping only the lower end fixed the case and not
-        // the rule. See CHANGELOG.
+        // ReleaseFast. `entriesPerPdu` clamps BOTH ends, because the assert
+        // did: `0` makes `j == i` forever. Above `snp.max_entries_per_pdu`
+        // the clamp only keeps the value in the field's documented range (one
+        // #9 TLV); a longer chunk would still be built, split over several
+        // TLVs by `snp.addEntriesPacked`, so it is not a livelock guard. See
+        // CHANGELOG.
         const per = self.entriesPerPdu(.psnp);
         const src = self.sourceId();
         var i: usize = 0;
@@ -1783,17 +1782,14 @@ test "CSNP chunks tile a SPARSE id space with no gap — the successor rule, on 
     try testing.expectEqual(snp.max_lsp_id, prev_end.?); // and the series covers the top
 }
 
-test "fail-open guard: lsp_entries_per_pdu ABOVE snp.max_entries_per_pdu does not livelock" {
-    // The fix clamped the caller-supplied `lsp_entries_per_pdu`
-    // at its LOWER end only, while the assert it was replacing guarded
-    // both: `1..=snp.max_entries_per_pdu`. Above that ceiling every
-    // `buildPsnp`/`buildCsnp` returns `ValueTooLong` (the #9 TLV caps at 15
-    // entries), and both emitters map that to `truncated`, which the poll
-    // contract defines as "call again immediately". Nothing gets smaller on
-    // the retry, so the caller spins at `next_wakeup == now` emitting zero
-    // PDUs while the SSN flags stay set — for as long as the process runs.
-    // A stalled routing loop, from a config typo, with no assert in
-    // ReleaseFast to catch it.
+test "fail-open guard: lsp_entries_per_pdu ABOVE snp.max_entries_per_pdu is clamped and the backlog drains" {
+    // `entriesPerPdu` clamps the caller-supplied `lsp_entries_per_pdu` to
+    // `1..=snp.max_entries_per_pdu` (one #9 TLV, the field's documented
+    // range), because `init`'s assert is gone in ReleaseFast. Above the
+    // ceiling the builders would now split the entries over several TLVs, so
+    // the clamp is a range rule, not a livelock guard; what stays checked is
+    // that a config typo of 100 still makes progress: PDUs out, flags
+    // cleared, the backlog drained in a bounded number of polls.
     var db = Lsdb.init(testing.allocator, .{ .local_system_id = sys_local, .interface_count = 2, .capacity = 64 });
     defer db.deinit();
     var lbuf: [128]u8 = undefined;
