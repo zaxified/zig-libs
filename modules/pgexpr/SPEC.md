@@ -62,6 +62,13 @@ rule the client cannot compute is simply not checked early.
   longer years), because any other form depends on `DateStyle`.
 - **`CURRENT_DATE` is the caller's** (`Row.today`): the module reads no clock. The server's is
   the session time zone's day.
+- **The range of a column** (`columnBounds`, consumer request 2026-12-20; schema tools derive a field's range
+  this way): read off the compiled tree, not the text, so every form the server prints (`(s)::numeric > 0.5`,
+  `('-10'::integer)::numeric`, `0 < s`, `BETWEEN`) gives the same answer. Only comparisons of the column with
+  constants joined by `AND` give a range; anything else said (`<>`, `OR`, `IS NOT NULL`, another column) is
+  null, as is a constant that cannot be computed (`1 / 0`, `CURRENT_DATE`). A bound is the constant's printed
+  text in the comparison's type, so a number stays exact; of two bounds at one end the tighter wins, an
+  exclusive one at an equal value. A contradictory range (`> 5 AND < 3`) is returned as it is.
 - **Memory:** the tree lives in the `Expr`; computing allocates from the caller's arena and
   keeps nothing.
 
@@ -124,10 +131,6 @@ None.
   `changed_at < now() - interval '1 hour'`, a CHECK `ended_at >= started_at`). `now()` and the session's time zone
   for `timestamptz` are the caller's, as `Row.today` is; the results must be the server's (vectors against it).
   Equivalents: DevExpress/Excel date-time rules ("in the last 7 days").
-- **Typed bounds of a CHECK** (consumer request 2026-12-20, filed against pgcatalog; it belongs here, where the
-  definitions are parsed): `columnBounds(def, column) -> { min: ?Bound, max: ?Bound }`, `Bound = { text, type,
-  inclusive }`, the constant unquoted and without its cast so numbers stay exact; null when the CHECK says more
-  than comparisons of the column with constants joined by AND. Schema tools derive a field's range this way.
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
 - `position`, `substr`, `replace`, `starts_with`, regular expressions (`~`).

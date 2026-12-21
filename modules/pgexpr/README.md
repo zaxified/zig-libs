@@ -44,6 +44,13 @@ defer total.deinit(gpa);
 const shown = try total.text(arena, row); // "1.0"
 ```
 
+The range a `CHECK` allows a column, for a form's editor:
+
+```zig
+const b = (try pgexpr.columnBounds(gpa, pgexpr.checkCondition("CHECK (((price > (0)::numeric) AND (price <= 9999.99)))").?, &columns, "price")).?;
+// b.min: "0", .numeric, exclusive; b.max: "9999.99", .numeric, inclusive (texts are gpa's)
+```
+
 `holds` reads a condition as `CHECK` does (NULL passes), `isTrue` as `WHERE` does (NULL does
 not). Errors while computing are the server's (`DivisionByZero`, `OutOfRange`, `InvalidText`,
 `InvalidPattern`) or `Unsupported`: a value the module has no form for (`NaN`, `infinity`, a

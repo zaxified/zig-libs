@@ -114,6 +114,99 @@ pub fn compileWith(gpa: Allocator, text: []const u8, columns: []const Column, op
     return .{ .arena = arena.state, .root = root, .type = root.type, .columns = p.used.items, .slots = p.slots, .case_mapping = options.case_mapping };
 }
 
+/// One end of the range a `CHECK` allows a column.
+pub const Bound = struct {
+    /// The constant as the server prints a value of `type`, without quotes
+    /// or casts: `0`, `9.99`, `2000-01-01`.
+    text: []const u8,
+    /// The type the comparison is made in (`numeric` for `qty > 0.5` over
+    /// an integer column).
+    type: Type,
+    inclusive: bool,
+};
+
+pub const Bounds = struct {
+    min: ?Bound = null,
+    max: ?Bound = null,
+};
+
+/// The range a condition allows `column`, when it says nothing else:
+/// comparisons of the column with constants (`=`, `<`, `<=`, `>`, `>=`,
+/// `BETWEEN`) joined by `AND`; the tightest one wins at each end. Null for
+/// any other condition, one about another column too, and one `compile`
+/// refuses. The texts of the bounds are `gpa`'s: the caller frees them.
+pub fn columnBounds(gpa: Allocator, condition: []const u8, columns: []const Column, column: []const u8) Allocator.Error!?Bounds {
+    const idx: u32 = for (columns, 0..) |c, i| {
+        if (std.mem.eql(u8, c.name, column)) break @intCast(i);
+    } else return null;
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const e = compile(a, condition, columns, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
+    var b: Bounds = .{};
+    if (!try bounds(a, e.root, idx, e.slots, &b)) return null;
+    if (b.min == null and b.max == null) return null;
+    const min_text = if (b.min) |m| try gpa.dupe(u8, m.text) else null;
+    errdefer if (min_text) |t| gpa.free(t);
+    if (b.min) |*m| m.text = min_text.?;
+    if (b.max) |*m| m.text = try gpa.dupe(u8, m.text);
+    return b;
+}
+
+/// Adds what `n` says of column `idx` to `b`; false when it says anything else.
+fn bounds(a: Allocator, n: *const ast.Node, idx: u32, slots: u32, b: *Bounds) Allocator.Error!bool {
+    switch (n.op) {
+        .@"and" => |ab| return try bounds(a, ab[0], idx, slots, b) and try bounds(a, ab[1], idx, slots, b),
+        .cmp => |x| {
+            // the column on the left: `0 < qty` is `qty > 0`
+            const left = isColumn(x.a, idx);
+            if (!left and !isColumn(x.b, idx)) return false;
+            const other = if (left) x.b else x.a;
+            if (other.vars) return false;
+            const v = eval.run(a, other, slots, .{ .values = &.{} }, .simple) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+            if (v == .null) return false;
+            const text = (eval.print(a, v) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false).?;
+            const bound: Bound = .{ .text = text, .type = other.type, .inclusive = x.op != .lt and x.op != .gt };
+            const op: ast.Cmp = if (left) x.op else switch (x.op) {
+                .lt => .gt,
+                .le => .ge,
+                .gt => .lt,
+                .ge => .le,
+                else => x.op,
+            };
+            switch (op) {
+                .ne => return false,
+                .eq => return try tighter(a, &b.min, bound, v, .gt) and try tighter(a, &b.max, bound, v, .lt),
+                .gt, .ge => return tighter(a, &b.min, bound, v, .gt),
+                .lt, .le => return tighter(a, &b.max, bound, v, .lt),
+            }
+        },
+        else => return false,
+    }
+}
+
+/// `n` is the column, or the column widened to the type of a comparison.
+fn isColumn(n: *const ast.Node, idx: u32) bool {
+    return switch (n.op) {
+        .column => |i| i == idx,
+        .cast => |c| c.mod == .none and c.arg.op == .column and c.arg.op.column == idx,
+        else => false,
+    };
+}
+
+/// Keeps the narrower of `end` and `new` (whose value is `v`): the one further
+/// `inward`, or at the same value the exclusive one.
+fn tighter(a: Allocator, end: *?Bound, new: Bound, v: ast.Value, inward: std.math.Order) Allocator.Error!bool {
+    const old = end.* orelse {
+        end.* = new;
+        return true;
+    };
+    const ov = eval.input(a, old.text, old.type) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    const o = eval.order(a, v, ov) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    if (o == inward or (o == .eq and !new.inclusive)) end.* = new;
+    return true;
+}
+
 /// The condition of a `CHECK` constraint as `pg_get_constraintdef` prints
 /// it: `CHECK ((price >= (0)::numeric)) NOT VALID` gives
 /// `(price >= (0)::numeric)`. Null for another kind of constraint.
@@ -233,6 +326,74 @@ test "the limits of numeric, as the server has them" {
     @memcpy(huge[100_000 - power.len ..][0..power.len], power);
     huge[0] = '0';
     try testing.expectError(error.OutOfRange, sq.text(a, .{ .values = &.{ null, null, null, huge[0..100_000], null, null, null } }));
+}
+
+test "the range a CHECK allows a column" {
+    // definitions as PostgreSQL 17.12 prints them
+    const bcols = [_]Column{
+        .{ .name = "qty", .type = .int4 },
+        .{ .name = "s", .type = .int2 },
+        .{ .name = "price", .type = .numeric },
+        .{ .name = "d", .type = .date },
+        .{ .name = "t", .type = .text },
+    };
+    const Want = struct { min: ?struct { []const u8, Type, bool } = null, max: ?struct { []const u8, Type, bool } = null };
+    const cases = [_]struct { []const u8, []const u8, ?Want }{
+        .{ "CHECK ((qty >= 0))", "qty", .{ .min = .{ "0", .int4, true } } },
+        .{ "CHECK (((qty >= 1) AND (qty <= 100)))", "qty", .{ .min = .{ "1", .int4, true }, .max = .{ "100", .int4, true } } },
+        .{ "CHECK (((price > (0)::numeric) AND (price <= 9999.99)))", "price", .{ .min = .{ "0", .numeric, false }, .max = .{ "9999.99", .numeric, true } } },
+        .{ "CHECK ((0 < s))", "s", .{ .min = .{ "0", .int4, false } } },
+        .{ "CHECK (((d >= '2000-01-01'::date) AND (d < '2100-01-01'::date)))", "d", .{ .min = .{ "2000-01-01", .date, true }, .max = .{ "2100-01-01", .date, false } } },
+        .{ "CHECK (((price >= 0.5) AND (price >= (1)::numeric)))", "price", .{ .min = .{ "1", .numeric, true } } },
+        .{ "CHECK (((price >= (1)::numeric) AND (price >= 0.5)))", "price", .{ .min = .{ "1", .numeric, true } } },
+        .{ "CHECK (((qty >= 1) AND (qty > 1)))", "qty", .{ .min = .{ "1", .int4, false } } },
+        .{ "CHECK (((qty > 1) AND (qty >= 1)))", "qty", .{ .min = .{ "1", .int4, false } } },
+        .{ "CHECK ((qty = 7))", "qty", .{ .min = .{ "7", .int4, true }, .max = .{ "7", .int4, true } } },
+        .{ "CHECK (((s)::numeric > 0.5))", "s", .{ .min = .{ "0.5", .numeric, false } } },
+        .{ "CHECK (((price >= ('-10'::integer)::numeric) AND (price <= 10.50)))", "price", .{ .min = .{ "-10", .numeric, true }, .max = .{ "10.50", .numeric, true } } },
+        .{ "CHECK ((qty > '-2147483648'::integer))", "qty", .{ .min = .{ "-2147483648", .int4, false } } },
+        .{ "CHECK ((qty < CASE 1 WHEN 1 THEN 2 END))", "qty", .{ .max = .{ "2", .int4, false } } },
+        // the tighter end of an integer and a numeric
+        .{ "CHECK (((s > 0) AND ((s)::numeric > 0.5)))", "s", .{ .min = .{ "0.5", .numeric, false } } },
+        // anything else said: no range
+        .{ "CHECK ((qty <> 5))", "qty", null },
+        .{ "CHECK (((qty > 0) AND (s > 0)))", "qty", null },
+        .{ "CHECK ((length(t) <= 50))", "t", null },
+        .{ "CHECK (((qty IS NOT NULL) AND (qty > 0)))", "qty", null },
+        .{ "CHECK (((qty < 1) OR (qty > 3)))", "qty", null },
+        .{ "CHECK ((qty > NULL::integer))", "qty", null },
+        .{ "CHECK ((qty > (s + 1)))", "qty", null },
+        .{ "CHECK ((d < CURRENT_DATE))", "d", null },
+        .{ "CHECK ((qty > (1 / 0)))", "qty", null },
+        .{ "CHECK ((qty >= 0))", "s", null },
+        .{ "CHECK ((qty >= 0))", "nothing", null },
+        .{ "CHECK ((t ~~ 'a%'::text))", "t", null },
+        .{ "CHECK ((t < 'b'::text))", "t", null },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s} of {s}\n", .{ c[1], c[0] });
+        const got = try columnBounds(testing.allocator, checkCondition(c[0]).?, &bcols, c[1]) orelse {
+            try testing.expect(c[2] == null);
+            continue;
+        };
+        defer for ([_]?Bound{ got.min, got.max }) |b| if (b) |x| testing.allocator.free(x.text);
+        const want = c[2] orelse return error.TestUnexpectedResult;
+        for ([_]?Bound{ got.min, got.max }, [_]@TypeOf(want.min){ want.min, want.max }) |g, w| {
+            if (w) |x| {
+                const b = g orelse return error.TestUnexpectedResult;
+                try testing.expectEqualStrings(x[0], b.text);
+                try testing.expectEqual(x[1], b.type);
+                try testing.expectEqual(x[2], b.inclusive);
+            } else try testing.expect(g == null);
+        }
+    }
+    try testing.checkAllAllocationFailures(testing.allocator, struct {
+        fn run(gpa: Allocator, columns: []const Column) !void {
+            const b = (try columnBounds(gpa, "(price >= 0.5) AND (price <= 10)", columns, "price")).?;
+            gpa.free(b.min.?.text);
+            gpa.free(b.max.?.text);
+        }
+    }.run, .{&bcols});
 }
 
 test "the constraint definitions of other kinds have no condition" {

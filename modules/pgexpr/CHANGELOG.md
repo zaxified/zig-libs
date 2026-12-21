@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — `columnBounds`: the range a `CHECK` allows a column (`Bounds`, `Bound`: the constant's text,
+  the comparison's type, inclusive or not), null when the condition says anything else.
+
 - **2026-12-21** — `ILIKE` (`~~*`, `!~~*`), `lower`, `upper`, `LIKE … ESCAPE` and `like_escape`; the case of
   letters follows the provider of the database's collation, given by the new `compileWith` and its `Options`
   (`case_mapping`: `.simple` for libc and builtin `C.UTF-8`, the default, `.full` for ICU, `.ascii` for `C`).

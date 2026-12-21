@@ -642,6 +642,14 @@ fn like(s: []const u8, p: []const u8) Error!bool {
     return pi == p.len;
 }
 
+/// The order of two values that are not null, of one type or numbers.
+pub fn order(a: Allocator, x: Value, y: Value) Error!std.math.Order {
+    if (x == .int and y == .numeric) return order(a, .{ .numeric = BigDecimal.fromInt(a, x.int) catch return error.OutOfMemory }, y);
+    if (x == .numeric and y == .int) return order(a, x, .{ .numeric = BigDecimal.fromInt(a, y.int) catch return error.OutOfMemory });
+    const c: Ctx = .{ .a = a, .row = .{ .values = &.{} }, .case = .simple, .slots = &.{} };
+    return c.order(x, y);
+}
+
 /// The value of `n` over `row`; what it points to lives in `a` (an arena),
 /// in `row` or in the tree. `slots`: how many `shared` nodes the tree has.
 pub fn run(a: Allocator, n: *const Node, slots: u32, row: Row, case: ast.CaseMapping) Error!Value {
