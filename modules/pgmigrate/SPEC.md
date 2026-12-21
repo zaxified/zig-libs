@@ -88,6 +88,4 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
 ## Backlog / deferred
 
 - A fuzz harness of `Migration.parse` (names, directives).
-- A caller's `search_path` (or another of the four settings) longer than 256 bytes is `BadOption`; a heap copy
-  would lift it (review 2026-12-21).
 - `pg_stat_activity` of the one that holds the lock, so that the waiting program can say who it is.

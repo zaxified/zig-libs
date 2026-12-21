@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — The caller's `search_path` and the three timeouts are kept in a heap copy (`c.gpa`), so a value
+  longer than 256 bytes is no longer `BadOption`; the API is unchanged. Live-checked at 256, 257 and 5000 bytes.
 - **2026-12-21** — Review: the history table is made under `historyLockKey`, a lock of the transaction shared by
   every component (two components on a new database failed with 23505 before); `Fault` carries the server's error only
   when the server refused the file; the run's end rolls back an open transaction before it unlocks and restores the
