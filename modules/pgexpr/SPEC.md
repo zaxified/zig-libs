@@ -53,6 +53,10 @@ rule the client cannot compute is simply not checked early.
 - **Texts are compared only for equality**, byte by byte, as every deterministic collation does.
   `<` on texts is `Unsupported`. A column with a nondeterministic collation must be given as
   `.other`.
+- **The case of letters is the collation provider's,** chosen by the caller (`Options.case_mapping`): the
+  text does not say which provider the database has. `ILIKE` is `lower` of both sides, then `LIKE`, as the
+  server does in a UTF-8 database (`Generic_Text_IC_like`); `LIKE p ESCAPE e` is `LIKE like_escape(p, e)`,
+  the form `pg_get_constraintdef` prints. A text that is no UTF-8 is `Unsupported` there: no database holds it.
 - **`char(n)` is `other`:** its comparisons ignore trailing blanks.
 - **Values are PostgreSQL's text form**, both ways; a date only `yyyy-mm-dd` (also `… BC` and
   longer years), because any other form depends on `DateStyle`.
@@ -74,7 +78,7 @@ than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc`
 
 ## Anchoring
 
-`src/testdata/vectors.tsv` holds 4,246 answers of a live PostgreSQL server (17.12) to expressions
+`src/testdata/vectors.tsv` holds 4,352 answers of a live PostgreSQL server (17.12) to expressions
 picked by hand where a rule changes (`EDGES` in the generator, over every row) and to random
 expressions over six records, each condition also in the text `pg_get_expr` prints;
 `tools/gen_vectors.py` wrote it and writes new ones. A vector whose answer changes when its
@@ -120,9 +124,6 @@ None.
   `changed_at < now() - interval '1 hour'`, a CHECK `ended_at >= started_at`). `now()` and the session's time zone
   for `timestamptz` are the caller's, as `Row.today` is; the results must be the server's (vectors against it).
   Equivalents: DevExpress/Excel date-time rules ("in the last 7 days").
-- **`ILIKE`, `lower`, `upper`** (consumer request 2026-12-19: a grid's "contains" rule that ignores the case):
-  Unicode simple case mapping over zig-libs' own tables (`unitext`), documented as "what a UTF-8 ICU or libc
-  locale does"; the `C` collation (ASCII only) as an option. `LIKE … ESCAPE` with it.
 - **Typed bounds of a CHECK** (consumer request 2026-12-20, filed against pgcatalog; it belongs here, where the
   definitions are parsed): `columnBounds(def, column) -> { min: ?Bound, max: ?Bound }`, `Bound = { text, type,
   inclusive }`, the constant unquoted and without its cast so numbers stay exact; null when the CHECK says more

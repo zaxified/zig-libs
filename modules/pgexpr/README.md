@@ -3,13 +3,13 @@
 **A subset of PostgreSQL's scalar expressions, compiled against a record's columns and computed
 on the client with the server's results**: three-valued logic, `numeric` arithmetic with its
 display scales and half-away rounding, integers that overflow where the server's do, dates,
-`CASE`, `IN`, `BETWEEN`, `LIKE`, `COALESCE`, and the text `pg_get_constraintdef` prints. What it
+`CASE`, `IN`, `BETWEEN`, `LIKE`, `ILIKE`, `lower`, `upper`, `COALESCE`, and the text `pg_get_constraintdef` prints. What it
 does not know it refuses, so the caller leaves that rule to the server.
 
 - **Model after:** PostgreSQL's parser and executor (type resolution, `numeric`, `LIKE`),
   version 17. **Platform:** any. **Role:** util. **Concurrency:** reentrant (a compiled `Expr`
   may be computed by several threads at once). **Deps:** `decimal` (`numeric`), `datefmt` (the
-  calendar).
+  calendar), `unitext` (the case of letters).
 - **Status: in development** (a new module; its first consumer is a business UI's forms).
 
 ## Use
@@ -54,15 +54,21 @@ date typed other than `yyyy-mm-dd`).
 | | |
 |---|---|
 | Types | `boolean`, `smallint`, `integer`, `bigint`, `numeric(p,s)`, `text`, `varchar(n)`, `date`; a column of any other type only under `IS [NOT] NULL` |
-| Operators | `+ - * / %`, `= <> != < <= > >=`, `\|\|`, `AND OR NOT`, `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `[NOT] BETWEEN`, `[NOT] IN (…)`, `op ANY/ALL (ARRAY[…])`, `[NOT] LIKE`, `~~`, `!~~` |
+| Operators | `+ - * / %`, `= <> != < <= > >=`, `\|\|`, `AND OR NOT`, `IS [NOT] NULL/TRUE/FALSE/UNKNOWN`, `IS [NOT] DISTINCT FROM`, `[NOT] BETWEEN`, `[NOT] IN (…)`, `op ANY/ALL (ARRAY[…])`, `[NOT] LIKE`, `[NOT] ILIKE`, `… ESCAPE e`, `~~`, `!~~`, `~~*`, `!~~*` |
 | Forms | `CASE` (both), `CAST(x AS t)`, `x::t`, `t 'literal'`, `'…'`, `E'…'`, comments |
-| Functions | `coalesce nullif greatest least abs round trunc ceil ceiling floor mod length btrim ltrim rtrim trim left right extract` (of a date), `CURRENT_DATE` |
+| Functions | `coalesce nullif greatest least abs round trunc ceil ceiling floor mod length btrim ltrim rtrim trim left right lower upper like_escape extract` (of a date), `CURRENT_DATE` |
+
+**The case of letters** (`lower`, `upper`, `ILIKE`) depends on the provider of the database's collation, which
+the text does not say: `compileWith(…, .{ .case_mapping = … }, …)` with `.simple` (a libc locale, the default, and
+PostgreSQL 17's builtin `C.UTF-8`: `upper('ß')` is `ß`), `.full` (ICU: `SS`, and `ΑΣ` lowers to `ας`) or `.ascii`
+(`C`, `POSIX`). The tables are `unitext`'s (Unicode 18); a server's libc or ICU may be older, and a character cased only
+in a newer Unicode keeps its case there.
 
 **A text column whose collation is nondeterministic** (`pg_collation.collisdeterministic` false) must be
 given as `.other`: `Type.of` sees only the type's name, and such a collation calls different texts equal.
 
 Refused, not guessed: an order of texts (`t < 'b'`: it depends on the collation), floats,
-timestamps, regular expressions, `LIKE … ESCAPE`, subqueries, aggregates, other functions.
+timestamps, regular expressions, `SIMILAR TO`, subqueries, aggregates, other functions.
 
 ## Verify
 

@@ -56,6 +56,19 @@ pub const names: std.StaticStringMap(Type) = .initComptime(.{
     .{ "date", .date },
 });
 
+/// How `lower`, `upper` and `ILIKE` change the case of a letter: that is the
+/// provider of the database's collation.
+pub const CaseMapping = enum {
+    /// A libc locale (`en_US.UTF-8`), or PostgreSQL 17's builtin `C.UTF-8`:
+    /// one character to one (UnicodeData's simple mappings, `ß` stays `ß`).
+    simple,
+    /// An ICU collation: SpecialCasing's full mappings (`ß` to `SS`, `İ` to
+    /// `i̇`) and a final sigma (`ΑΣ` to `ας`).
+    full,
+    /// The `C` and `POSIX` collations: the ASCII letters only.
+    ascii,
+};
+
 pub const Column = struct {
     name: []const u8,
     type: Type,
@@ -121,6 +134,10 @@ pub const Func = enum {
     left,
     right,
     extract,
+    lower,
+    upper,
+    /// `like_escape(pattern, escape)`: what `LIKE p ESCAPE e` compares with.
+    like_escape,
 };
 
 pub const Field = enum { year, quarter, month, day, dow, isodow, doy };
@@ -155,7 +172,8 @@ pub const Node = struct {
         distinct: struct { a: *const Node, b: *const Node, negate: bool },
         /// `x op ANY (list)`, or `ALL`.
         any: struct { arg: *const Node, op: Cmp, list: []const *const Node, all: bool },
-        like: struct { arg: *const Node, pattern: *const Node, negate: bool },
+        /// `LIKE`, `ILIKE` (`fold`: both sides through `lower` first).
+        like: struct { arg: *const Node, pattern: *const Node, negate: bool, fold: bool = false },
         case: struct { whens: []const When, default: ?*const Node },
         call: struct { func: Func, args: []const *const Node, field: Field = .year },
         /// An operand that stands at several places of the tree: computed at

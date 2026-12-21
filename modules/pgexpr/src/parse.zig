@@ -506,10 +506,11 @@ pub const Parser = struct {
                         ranged = false;
                         continue;
                     }
-                    const like = std.mem.eql(u8, t.text, "~~");
-                    if (like or std.mem.eql(u8, t.text, "!~~")) {
+                    // ~~ is LIKE, ~~* ILIKE, ! before either NOT
+                    const like_op = if (t.text[0] == '!') t.text[1..] else t.text;
+                    if (std.mem.eql(u8, like_op, "~~") or std.mem.eql(u8, like_op, "~~*")) {
                         try p.next();
-                        left = try p.likeOf(left, try p.expr(prec), !like);
+                        left = try p.likeOf(left, try p.expr(prec), t.text[0] == '!', like_op.len == 3);
                     } else if (std.mem.eql(u8, t.text, "||")) {
                         try p.next();
                         left = try p.concat(left, try p.expr(prec));
@@ -566,10 +567,12 @@ pub const Parser = struct {
                             operand_last = true;
                         } else if (try p.takeWord("in")) {
                             left = try p.inList(left, not);
-                        } else if (try p.takeWord("like")) {
-                            const pat = try p.expr(Prec.range);
-                            if (p.word("escape")) return p.fail(error.Unsupported, "LIKE … ESCAPE");
-                            left = try p.likeOf(left, pat, not);
+                        } else if (p.word("like") or p.word("ilike")) {
+                            const fold = p.word("ilike");
+                            try p.next();
+                            var pat = try p.expr(Prec.range);
+                            if (try p.takeWord("escape")) pat = try p.likeEscape(pat, try p.expr(Prec.range));
+                            left = try p.likeOf(left, pat, not, fold);
                             operand_last = true;
                         } else return p.fail(error.Unsupported, "an operator the module does not have");
                     }
@@ -588,9 +591,22 @@ pub const Parser = struct {
         return map.get(op);
     }
 
-    fn likeOf(p: *Parser, a: *const Node, b: *const Node, negate: bool) Error!*const Node {
-        for ([_]*const Node{ a, b }) |n| if (n.type != .text) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, "LIKE takes texts");
-        return p.node(.bool, .{ .like = .{ .arg = try p.coerce(a, .text), .pattern = try p.coerce(b, .text), .negate = negate } });
+    fn likeOf(p: *Parser, a: *const Node, b: *const Node, negate: bool, fold: bool) Error!*const Node {
+        try p.texts(&.{ a, b }, "LIKE takes texts");
+        return p.node(.bool, .{ .like = .{ .arg = try p.coerce(a, .text), .pattern = try p.coerce(b, .text), .negate = negate, .fold = fold } });
+    }
+
+    /// The pattern `LIKE p ESCAPE e` compares with, as the server prints it.
+    fn likeEscape(p: *Parser, pattern: *const Node, escape: *const Node) Error!*const Node {
+        try p.texts(&.{ pattern, escape }, "ESCAPE takes texts");
+        const args = try p.arena.alloc(*const Node, 2);
+        args[0] = try p.coerce(pattern, .text);
+        args[1] = try p.coerce(escape, .text);
+        return p.callNode(.text, .like_escape, args);
+    }
+
+    fn texts(p: *Parser, list: []const *const Node, reason: []const u8) Error!void {
+        for (list) |n| if (n.type != .text) return p.fail(if (n.type == .other) error.Unsupported else error.TypeMismatch, reason);
     }
 
     fn isNode(p: *Parser, arg: *const Node, what: anytype, negate: bool) Error!*const Node {
@@ -923,7 +939,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -998,6 +1014,16 @@ pub const Parser = struct {
                     .ltrim => .ltrim,
                     else => .rtrim,
                 }, args);
+            },
+            .lower, .upper => {
+                try p.count(args, 1, 1);
+                try p.texts(args, "a text is expected");
+                args[0] = try p.coerce(args[0], .text);
+                return p.callNode(.text, if (f == .lower) .lower else .upper, args);
+            },
+            .like_escape => {
+                try p.count(args, 2, 2);
+                return p.likeEscape(args[0], args[1]);
             },
             .left, .right => {
                 try p.count(args, 2, 2);

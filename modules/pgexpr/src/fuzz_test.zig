@@ -53,9 +53,9 @@ const samples = [cols.len][]const []const u8{
 };
 
 const tokens = [_][]const u8{
-    "b",   "s",   "i",     "l",        "n",     "t",    "d",       "o",    "x",            "1",    "0",    "2.50", "1e3", "'abc'", "'2026-01-31'", "E'\\\\'", "\"b\"", "(",     ")",        "[",    "]",  ",",       "+",    "-",    "*",    "/",    "%",
-    "||",  "=",   "<>",    "<",        ">=",    "~~",   "::",      "int",  "numeric(5,2)", "text", "date", "and",  "or",  "not",   "is",           "null",    "true",  "false", "distinct", "from", "in", "between", "like", "case", "when", "then", "else",
-    "end", "any", "array", "coalesce", "round", "left", "extract", "year", "current_date", "cast", "as",   "trim", "--",  "/*",    "*/",           ";",       "$1",
+    "b",   "s",   "i",     "l",        "n",     "t",    "d",       "o",    "x",            "1",    "0",    "2.50", "1e3", "'abc'", "'2026-01-31'", "E'\\\\'", "\"b\"", "(",     ")",        "[",     "]",     ",",       "+",     "-",    "*",    "/",    "%",
+    "||",  "=",   "<>",    "<",        ">=",    "~~",   "::",      "int",  "numeric(5,2)", "text", "date", "and",  "or",  "not",   "is",           "null",    "true",  "false", "distinct", "from",  "in",    "between", "like",  "case", "when", "then", "else",
+    "end", "any", "array", "coalesce", "round", "left", "extract", "year", "current_date", "cast", "as",   "trim", "--",  "/*",    "*/",           ";",       "$1",    "ilike", "escape",   "lower", "upper", "~~*",     "'A!%'", "'!'",
 };
 
 const Kind = enum { bool, int, num, text, date };
@@ -97,7 +97,7 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try operand(src, w, any, d);
                 try w.writeAll(if (src.value(bool)) " is null" else " is not null");
             },
-            5 => try infix(src, w, &.{ " like ", " not like ", " ~~ " }, .text, .text, d),
+            5 => try infix(src, w, &.{ " like ", " not like ", " ~~ ", " ilike ", " not ilike ", " ~~* " }, .text, .text, d),
             else => {
                 try operand(src, w, any, d);
                 try w.writeAll(if (src.value(bool)) " in (" else " not in (");
@@ -131,7 +131,7 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
                 try w.writeAll("::numeric(8,3)");
             },
         },
-        .text => switch (src.index(4)) {
+        .text => switch (src.index(5)) {
             0 => try infix(src, w, &.{" || "}, .text, any, d),
             1 => {
                 const f = [_][]const u8{ "left(", "right(" };
@@ -140,6 +140,10 @@ fn build(src: anytype, w: *std.Io.Writer, kind: Kind, depth: u8) std.Io.Writer.E
             2 => {
                 const f = [_][]const u8{ "btrim(", "ltrim(", "rtrim(" };
                 try call(src, w, f[src.index(f.len)], .text, .text, d);
+            },
+            3 => {
+                try w.writeAll(if (src.value(bool)) "lower" else "upper");
+                try operand(src, w, .text, d);
             },
             else => {
                 try operand(src, w, any, d);

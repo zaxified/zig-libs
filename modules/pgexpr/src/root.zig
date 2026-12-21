@@ -31,10 +31,11 @@ pub const meta = .{
     .role = .util,
     .concurrency = .reentrant,
     .model_after = "PostgreSQL's expression evaluation (parse_expr.c's type resolution, numeric.c, like_match.c), checked against a live server",
-    .deps = .{ "decimal", "datefmt" },
+    .deps = .{ "decimal", "datefmt", "unitext" },
 };
 
 pub const Type = ast.Type;
+pub const CaseMapping = ast.CaseMapping;
 pub const Column = ast.Column;
 pub const Value = ast.Value;
 pub const Row = eval.Row;
@@ -55,6 +56,7 @@ pub const Expr = struct {
     columns: []const u32,
     /// Operands whose value is kept while it is computed.
     slots: u32,
+    case_mapping: CaseMapping,
 
     pub fn deinit(e: *Expr, gpa: Allocator) void {
         e.arena.promote(gpa).deinit();
@@ -63,7 +65,7 @@ pub const Expr = struct {
 
     /// The value over `row`. Its memory is `arena`'s, or `row`'s.
     pub fn value(e: *const Expr, arena: Allocator, row: Row) EvalError!Value {
-        return eval.run(arena, e.root, e.slots, row);
+        return eval.run(arena, e.root, e.slots, row, e.case_mapping);
     }
 
     /// The value as the server would return it in text; null for NULL, `t`
@@ -86,9 +88,21 @@ pub const Expr = struct {
     }
 };
 
+/// What the server's settings decide, and the text does not say.
+pub const Options = struct {
+    /// The provider of the database's collation, for `lower`, `upper` and
+    /// `ILIKE`. The default is a libc locale's, PostgreSQL's own default.
+    case_mapping: CaseMapping = .simple,
+};
+
 /// Reads `text` as an expression over `columns`. `diag` learns where and
 /// why it was refused.
 pub fn compile(gpa: Allocator, text: []const u8, columns: []const Column, diag: ?*Diagnostic) CompileError!Expr {
+    return compileWith(gpa, text, columns, .{}, diag);
+}
+
+/// `compile` for a server whose settings differ from `Options`' defaults.
+pub fn compileWith(gpa: Allocator, text: []const u8, columns: []const Column, options: Options, diag: ?*Diagnostic) CompileError!Expr {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     errdefer arena.deinit();
     var p: parse.Parser = .{ .arena = arena.allocator(), .src = text, .columns = columns };
@@ -97,7 +111,7 @@ pub fn compile(gpa: Allocator, text: []const u8, columns: []const Column, diag: 
         return e;
     };
     std.mem.sort(u32, p.used.items, {}, std.sort.asc(u32));
-    return .{ .arena = arena.state, .root = root, .type = root.type, .columns = p.used.items, .slots = p.slots };
+    return .{ .arena = arena.state, .root = root, .type = root.type, .columns = p.used.items, .slots = p.slots, .case_mapping = options.case_mapping };
 }
 
 /// The condition of a `CHECK` constraint as `pg_get_constraintdef` prints
@@ -239,7 +253,12 @@ test "what is refused, and where" {
         .{ error.Syntax, 7, "kind = 'abc" },
         .{ error.UnknownColumn, 5, "sum1 > 0" },
         .{ error.UnknownColumn, 11, "\"due date\" IS NULL" },
-        .{ error.Unsupported, 5, "lower(kind) = kind" },
+        .{ error.Unsupported, 7, "initcap(kind) = kind" },
+        .{ error.TypeMismatch, 10, "lower(qty)" },
+        .{ error.Unsupported, 14, "upper(paid_at)" },
+        .{ error.TypeMismatch, 13, "kind LIKE qty" },
+        .{ error.TypeMismatch, 24, "kind LIKE 'a' ESCAPE qty" },
+        .{ error.Syntax, 18, "kind ILIKE 'a' || " },
         .{ error.Unsupported, 10, "kind < 'b'" },
         .{ error.Unsupported, 1, "t.qty = 1" },
         .{ error.Unsupported, 1, "t.\"qty\" = 1" },
@@ -445,6 +464,64 @@ test "LIKE goes back to what stands behind the last %" {
     // answers of PostgreSQL 19.0
     try expectText("f", "'aXbc' LIKE '%Xc'", &.{});
     try expectText("t", "'aXbXc' LIKE '%Xc'", &.{});
+}
+
+test "lower, upper and ILIKE change the case as the collation's provider does" {
+    // answers of PostgreSQL 17.12: the default collation en_US.utf8 (glibc),
+    // the same expression with COLLATE "und-x-icu", and with COLLATE "C"
+    const cases = [_]struct { CaseMapping, []const u8, []const u8 }{
+        .{ .simple, "lower('ÀΣİǅ')", "àσiǆ" },
+        .{ .simple, "upper('ßǅﬁ')", "ßǄﬁ" },
+        .{ .simple, "upper('ǆ') || lower('\u{212A}')", "Ǆk" },
+        .{ .full, "lower('AΣ b')", "aς b" },
+        .{ .full, "lower('İ')", "i\u{307}" },
+        .{ .full, "upper('ß') || upper('ﬁ') || upper('ŉ')", "SSFIʼN" },
+        .{ .ascii, "lower('ÀΣİ AB')", "ÀΣİ ab" },
+        .{ .ascii, "upper('àb')", "àB" },
+        .{ .simple, "'ABC' ILIKE 'a_C'", "t" },
+        .{ .simple, "'ŽLUŤ' ILIKE 'žluť'", "t" },
+        .{ .simple, "'ΑΣ' ILIKE 'ας'", "f" },
+        .{ .full, "'ΑΣ' ILIKE 'ας'", "t" },
+        .{ .ascii, "'X' ILIKE 'x'", "t" },
+        .{ .ascii, "'É' ILIKE 'é'", "f" },
+        .{ .simple, "'É' NOT ILIKE 'é'", "f" },
+        .{ .simple, "'É' !~~* 'é'", "f" },
+        .{ .simple, "'É' ~~* 'é'", "t" },
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (cases) |c| {
+        var e = try compileWith(testing.allocator, c[1], &cols, .{ .case_mapping = c[0] }, null);
+        defer e.deinit(testing.allocator);
+        errdefer std.debug.print("{t}: {s}\n", .{ c[0], c[1] });
+        try testing.expectEqualStrings(c[2], (try e.text(arena.allocator(), .{ .values = &.{} })).?);
+    }
+    // a text that is no UTF-8 is not the server's
+    var e = try compileWith(testing.allocator, "lower(kind)", &cols, .{}, null);
+    defer e.deinit(testing.allocator);
+    try testing.expectError(error.Unsupported, e.value(arena.allocator(), .{ .values = &.{ null, null, null, null, "\xff" } }));
+    var full = try compileWith(testing.allocator, "upper(kind)", &cols, .{ .case_mapping = .full }, null);
+    defer full.deinit(testing.allocator);
+    try testing.expectError(error.Unsupported, full.value(arena.allocator(), .{ .values = &.{ null, null, null, null, "a\xc3" } }));
+}
+
+test "LIKE … ESCAPE, and the like_escape the server prints for it" {
+    // answers of PostgreSQL 17.12
+    const row = [_]?[]const u8{ null, null, null, null, "a%b", null, null };
+    try expectText("t", "kind LIKE 'a!%b' ESCAPE '!'", &row);
+    try expectText("f", "kind LIKE 'a!%c' ESCAPE '!'", &row);
+    try expectText("t", "'a\\b' LIKE 'a\\b' ESCAPE '!'", &row);
+    try expectText("t", "'a\\b' LIKE 'a\\b' ESCAPE ''", &row);
+    try expectText("t", "'a!b' LIKE 'a!!b' ESCAPE '!'", &row);
+    try expectText("f", "'a\\b' LIKE 'a\\b' ESCAPE '\\'", &row);
+    try expectText("f", "'aŘb' LIKE 'ař_' ESCAPE 'ř'", &row);
+    try expectText(null, "'x' LIKE 'x' ESCAPE NULL", &row);
+    try expectText("t", "kind ~~ like_escape('a!%b'::text, '!'::text)", &row);
+    try expectText("t", "'A%B' ~~* like_escape('a!%b'::text, '!'::text)", &row);
+    try expectText("t", "'A%B' ILIKE 'a!%b' ESCAPE '!'", &row);
+    try expectText("a\\\\b\\%", "like_escape('a\\b!%', '!')", &row);
+    try testing.expectError(error.InvalidPattern, expectText(null, "'ab' LIKE 'a!' ESCAPE '!'", &row));
+    try testing.expectError(error.InvalidPattern, expectText(null, "'x' LIKE 'x' ESCAPE 'ab'", &row));
 }
 
 test "a record shorter than the columns" {

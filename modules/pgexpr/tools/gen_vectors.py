@@ -34,7 +34,8 @@ ROWS = [
 ]
 INTS = ["0", "1", "2", "3", "7", "10", "100", "32768", "2147483647", "2147483648", "9223372036854775807"]
 NUMS = ["0.5", "1.0", "2.50", "0.335", ".1", "3.", "1e3", "1.5e-3", "12345678901234567890", "0.00", "99.995"]
-TEXTS = ["''", "'abc'", "'a'", "'x'", "'1'", "'kůň'", "' a '", "'it''s'", "E'a\\\\b'", "'ABC'", "'12.50'", "'true'"]
+TEXTS = ["''", "'abc'", "'a'", "'x'", "'1'", "'kůň'", "' a '", "'it''s'", "E'a\\\\b'", "'ABC'", "'12.50'", "'true'", "'ŽLUŤ'", "'ΑΣ'"]
+ESCAPES = ["'!'", "''", "'\\'", "'ř'", "'%'", "'_'", "'ab'"]
 PATTERNS = ["'a%'", "'%b%'", "'_bc'", "'%'", "''", "'a\\_b%'", "'%X%X_'", "'a__'", "'k_ň'", "'%\\\\b'", "'abc'", "'a%c'", "'b\\'"]
 DATES = ["'2026-01-31'::date", "DATE '2024-02-29'", "CAST('2000-01-01' AS date)"]
 
@@ -66,6 +67,9 @@ EDGES = [
     "i IN (1 / (i - i), abs(7), 3)", "i IN (1 / (i - i), CASE WHEN true THEN 7 END, 3)", "i IN (i, CASE WHEN 1 / (i - i) > 0 THEN 1 END, 3, 4)",
     "i IN (i, CASE WHEN false THEN 1 ELSE 1 / (i - i) END, 3, 4)", "i IN (i, CASE WHEN true THEN 1 / (i - i) END, 3, 4)",
     # LIKE
+    "t ILIKE 'A%'", "t NOT ILIKE '%XB%'", "v ~~* 'abc'", "v !~~* 'ABC'", "t ILIKE 'Í%'", "upper(t) || lower(v)", "lower(i)", "upper(b)",
+    "lower()", "lower(t, t)", "t LIKE 'a!%' ESCAPE '!'", "v LIKE 'a!_b!%' ESCAPE '!'", "t LIKE 'a' ESCAPE 'ab'", "t LIKE 'a!' ESCAPE '!'",
+    "t LIKE t ESCAPE ''", "t ILIKE 'A\\%' ESCAPE ''", "v LIKE 'a_b%' ESCAPE NULL", "like_escape(v, '!')", "like_escape(t, 'ř')", "t LIKE 'a' ESCAPE i",
     "'abc' LIKE 'ab%bc'", "t LIKE '%Xc'", "t LIKE '%bX%c'", "'a_b' LIKE 'a\\_b'", "'abc' LIKE 'a\\_c'", "t LIKE 'abc\\'", "t || 'd' LIKE 'abc\\'",
     # text to value
     *[late(x, "boolean") for x in ("true", "t", "yes", "ye", "on", "o", "1", "false", "fals", "no", "n", "of", "off", "0", " on ", "", "falsee", "2")],
@@ -165,6 +169,7 @@ class Gen:
             lambda: f"({self.any(d - 1)})::text",
             lambda: f"({self.text(d - 1)})::varchar({r.choice(['1', '2', '5'])})",
             lambda: f"{r.choice(['btrim', 'ltrim', 'rtrim'])}({self.text(d - 1)})",
+            lambda: f"{r.choice(['lower', 'upper'])}({self.text(d - 1)})",
             lambda: f"{r.choice(['btrim', 'ltrim', 'rtrim'])}({self.text(d - 1)}, {lit(r.choice(TEXTS), 'text')})",
             lambda: f"trim({r.choice(['both ', 'leading ', 'trailing ', ''])}{lit(r.choice(TEXTS), 'text')} from {self.text(d - 1)})",
             lambda: f"{r.choice(['left', 'right'])}({self.text(d - 1)}, {r.choice([lit('0'), lit('1'), lit('3'), lit('-1'), lit('-9'), 'j'])})",
@@ -255,6 +260,8 @@ class Gen:
             distinct,
             lambda: f"{self.sub(numbers(), d)} {nots()}between {self.sub(numbers(), d)} and {self.sub(numbers(), d)}",
             lambda: f"{self.sub('text', d)} {nots()}like {lit(r.choice(PATTERNS), 'text')}",
+            lambda: f"{self.sub('text', d)} {nots()}ilike {lit(r.choice(PATTERNS), 'text')}",
+            lambda: f"{self.sub('text', d)} {nots()}{r.choice(['like', 'ilike'])} {lit(r.choice(PATTERNS), 'text')} escape {lit(r.choice(ESCAPES), 'text')}",
             in_list,
             any_array,
             lambda: f"coalesce({self.bool(d - 1)}, {self.bool(d - 1)})",

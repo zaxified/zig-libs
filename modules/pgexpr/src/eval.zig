@@ -6,6 +6,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const BigDecimal = @import("decimal").BigDecimal;
 const datefmt = @import("datefmt");
+const unitext = @import("unitext");
 const ast = @import("ast.zig");
 const Node = ast.Node;
 const Type = ast.Type;
@@ -184,6 +185,7 @@ fn dayInRange(day: i64) Error!i64 {
 const Ctx = struct {
     a: Allocator,
     row: Row,
+    case: ast.CaseMapping,
     /// The values of `shared` nodes computed so far.
     slots: []?Value,
 
@@ -281,6 +283,8 @@ const Ctx = struct {
                 const s = try c.get(x.arg);
                 const p = try c.get(x.pattern);
                 if (s == .null or p == .null) return .null;
+                // the server lowers both, then compares as LIKE does
+                if (x.fold) return .{ .bool = try like(try c.mapCase(s.text, .lower), try c.mapCase(p.text, .lower)) != x.negate };
                 return .{ .bool = try like(s.text, p.text) != x.negate };
             },
             .case => |x| {
@@ -379,6 +383,37 @@ const Ctx = struct {
         }
     }
 
+    /// `lower` or `upper` of the collation's provider.
+    fn mapCase(c: Ctx, s: []const u8, to: enum { lower, upper }) Error![]const u8 {
+        switch (c.case) {
+            .ascii => {
+                const out = try c.a.dupe(u8, s);
+                for (out) |*x| x.* = if (to == .lower) std.ascii.toLower(x.*) else std.ascii.toUpper(x.*);
+                return out;
+            },
+            .full => return (if (to == .lower) unitext.lower(c.a, s, .{}) else unitext.upper(c.a, s, .{})) catch |e| switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                // a database holds no such text
+                error.InvalidUtf8, error.TooLarge => error.Unsupported,
+            },
+            .simple => {
+                // a simple mapping changes a character's length by one byte at most
+                const out = try c.a.alloc(u8, s.len * 2);
+                var n: usize = 0;
+                var i: usize = 0;
+                while (i < s.len) {
+                    const len = std.unicode.utf8ByteSequenceLength(s[i]) catch return error.Unsupported;
+                    if (i + len > s.len) return error.Unsupported;
+                    const cp = std.unicode.utf8Decode(s[i..][0..len]) catch return error.Unsupported;
+                    const m = if (to == .lower) unitext.toLowerCp(cp) else unitext.toUpperCp(cp);
+                    n += std.unicode.utf8Encode(m, out[n..]) catch unreachable;
+                    i += len;
+                }
+                return out[0..n];
+            },
+        }
+    }
+
     fn call(c: Ctx, f: ast.Func, args: []const *const Node, field: ast.Field) Error!Value {
         switch (f) {
             .coalesce => {
@@ -429,6 +464,9 @@ const Ctx = struct {
             .floor => return .{ .numeric = try scaled(c.a, a.numeric, 0, .floor) },
             .length => return .{ .int = @intCast(characters(a.text)) },
             .btrim, .ltrim, .rtrim => return .{ .text = trim(a.text, if (args.len > 1) b.text else " ", f != .rtrim, f != .ltrim) },
+            .lower => return .{ .text = try c.mapCase(a.text, .lower) },
+            .upper => return .{ .text = try c.mapCase(a.text, .upper) },
+            .like_escape => return .{ .text = try likeEscape(c.a, a.text, b.text) },
             .left, .right => {
                 // a negative count: all but so many of the other end
                 const len: i64 = @intCast(characters(a.text));
@@ -536,6 +574,33 @@ fn inSet(set: []const u8, ch: []const u8) bool {
     return false;
 }
 
+/// The pattern `like_escape` makes of `p` (`do_like_escape`): `e` becomes
+/// the backslash, a backslash a literal one; an empty `e` escapes nothing.
+fn likeEscape(a: Allocator, p: []const u8, e: []const u8) Error![]const u8 {
+    if (e.len > 0 and charLen(e) != e.len) return error.InvalidPattern;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(a, p.len * 2);
+    var after = false;
+    var i: usize = 0;
+    while (i < p.len) {
+        const n = charLen(p[i..]);
+        const ch = p[i..][0..n];
+        if (e.len > 0 and !after and std.mem.eql(u8, ch, e)) {
+            out.appendAssumeCapacity('\\');
+            after = true;
+        } else if (ch[0] == '\\') {
+            out.appendAssumeCapacity('\\');
+            if (!after) out.appendAssumeCapacity('\\');
+            after = false;
+        } else {
+            out.appendSliceAssumeCapacity(ch);
+            after = false;
+        }
+        i += n;
+    }
+    return out.items;
+}
+
 /// SQL `LIKE` with `\` as the escape: `%` any text, `_` one character.
 fn like(s: []const u8, p: []const u8) Error!bool {
     var si: usize = 0;
@@ -579,8 +644,8 @@ fn like(s: []const u8, p: []const u8) Error!bool {
 
 /// The value of `n` over `row`; what it points to lives in `a` (an arena),
 /// in `row` or in the tree. `slots`: how many `shared` nodes the tree has.
-pub fn run(a: Allocator, n: *const Node, slots: u32, row: Row) Error!Value {
-    const c: Ctx = .{ .a = a, .row = row, .slots = try a.alloc(?Value, slots) };
+pub fn run(a: Allocator, n: *const Node, slots: u32, row: Row, case: ast.CaseMapping) Error!Value {
+    const c: Ctx = .{ .a = a, .row = row, .case = case, .slots = try a.alloc(?Value, slots) };
     @memset(c.slots, null);
     return c.get(n);
 }

@@ -5,6 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-21** — `ILIKE` (`~~*`, `!~~*`), `lower`, `upper`, `LIKE … ESCAPE` and `like_escape`; the case of
+  letters follows the provider of the database's collation, given by the new `compileWith` and its `Options`
+  (`case_mapping`: `.simple` for libc and builtin `C.UTF-8`, the default, `.full` for ICU, `.ascii` for `C`).
+  New dependency `unitext`. The server's answers drawn again (4,352).
+
 - **2026-12-19** — **NO CONSUMER-VISIBLE CHANGE:** tests only: a whole-module mutation run, and the server's
   answers drawn again (4,246, with cases at the limits of every type).
 - **2026-12-19** — Review before the first release: an `IN` list stops at the item that decides, as the
