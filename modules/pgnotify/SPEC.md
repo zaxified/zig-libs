@@ -6,7 +6,7 @@
 
 **Scope:** core — jackc/pgxlisten (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-18 · mutation 2026-12-18 (82/90, 8 eq) · src 0bb70ca5460dacbe
+**Audit:** review 2026-12-18 · mutation 2026-12-21 (99/107, 8 eq) · src cfc659ccd0bc1b54
 
 **Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s)
 
@@ -40,8 +40,7 @@ counted — `pg` drops the oldest notification when its queue is full, `notifica
 `epoch` show it at once (psycopg's unbounded capture buffer became a documented leak; none of
 the others reports a drop); idle ticks on the same session; channel names quoted as identifiers
 (`Mixed "Case"`); the whole run anchored against a live server including
-`pg_terminate_backend` and a rolled-back NOTIFY. · **Where we are behind:** the channel set is
-fixed for a session, the connection comes from a `Config` and not from a function per attempt,
+`pg_terminate_backend` and a rolled-back NOTIFY. · **Where we are behind:** the connection comes from a `Config` and not from a function per attempt,
 and a handler error always ends the session (→ Backlog items).
 
 ## What this module is, and what it is not
@@ -102,6 +101,8 @@ a server that cannot be reached.
 
 **Mutation 2026-12-18 (delta: losses counted on a live session, 11/12, 1 equivalent).** One mutant per condition and operator class over `epoch`, `countDropped` (the early return, the difference, the add, the remembered value), the start value in `session` and its three call sites (the session's end, before each wait, before a notification). The equivalent: the early return skipped adds zero (cost-only).
 
+**Mutation 2026-12-21 (delta: channels changed while running, 17/17).** One mutant per condition and operator class over `change` (the no-op test, which list gets the entry, the set update on add and on remove, the queue entry and its direction), `seed` (the early return, the flag), `applyPending` (the verb, taking the queue, call order), the session's snapshot (dropping the queue it covers, using the copied set) and `listen`/`unlisten` direction. All ran in the in-memory test binary. Not mutated as equivalent: `swapRemove` for `orderedRemove` (the set's order is not observable), a missing `break` in the lookup (names in the set are unique), and the `+ 1` capacity of `seed` (`change` reserves its own).
+
 ## Open
 
 - The handler runs on the listener's task; a slow handler delays delivery (by design: the
@@ -125,7 +126,7 @@ a server that cannot be reached.
   - **Nobody does this:** active liveness probing beyond TCP keepalives; `pg` reads libpq's
     keepalive options (on by default), `.idle` ticks give the consumer the connection for its own
     probe, psycopg's documentation advises against polling with `SELECT 1` and suggests waiting on the socket.
-- **Channels that change while running** (existing item, now with evidence: asyncpg
+- ~~**Channels that change while running**~~ — done 2026-12-21 (`Listener.listen` / `unlisten` / `deinit`; the set is copied from `Options.channels` on the first change, a mutex-guarded pending list is run by the session between waits, the next session starts from the changed set; scripted-session tests; no live server test yet: `tools/interop.zig` does not exercise it). Original item (existing item, now with evidence: asyncpg
   `add_listener`/`remove_listener` at any time, psycopg `LISTEN` on the live connection;
   pgxlisten fixes its map before `Listen`): `Listener.listen(channel)` / `unlisten(channel)`
   from any task, queued and executed by `run` on its session between waits (so `poll` bounds the

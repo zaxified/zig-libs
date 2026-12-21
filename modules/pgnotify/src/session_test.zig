@@ -167,6 +167,9 @@ const Rec = struct {
     stop_on: ?Tag = null,
     /// Run this command on the connection of every `.connected` event (a handler may use it).
     connected_exec: ?[]const u8 = null,
+    /// On every `.connected` event the handler calls `listen` / `unlisten` with these.
+    add_on_connected: ?[]const u8 = null,
+    del_on_connected: ?[]const u8 = null,
 
     fn call(ctx: ?*anyopaque, ev: Event) anyerror!void {
         const r: *Rec = @ptrCast(@alignCast(ctx.?));
@@ -184,6 +187,10 @@ const Rec = struct {
         r.n += 1;
         if (ev == .connected) {
             if (r.connected_exec) |sql| _ = try ev.connected.exec(sql, .{});
+        }
+        if (ev == .connected) {
+            if (r.add_on_connected) |n| try r.l.listen(n);
+            if (r.del_on_connected) |n| try r.l.unlisten(n);
         }
         if (ev == .disconnected) {
             r.disconnects += 1;
@@ -653,4 +660,69 @@ test "a loss in a handler's own command is counted before an idle tick that come
         try testing.expectEqual(@as(usize, 2), rec.items[1].dropped);
         try testing.expectEqual(@as(usize, 2), l.notificationsDropped());
     }
+}
+
+test "listen and unlisten while running: the live session runs them between waits, the next session starts from the changed set" {
+    // session 1: LISTEN orders, LISTEN mixed, then (from the handler) LISTEN "late" and UNLISTEN "orders";
+    // session 2 must LISTEN on mixed and late only. Every command is answered by one `listen_ok`-shaped reply.
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{
+        trust_ok ++ listen_ok ++ listen_ok ++ listen_ok ++ listen_ok,
+        trust_ok ++ listen_ok ++ listen_ok,
+    } };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 2, .add_on_connected = "late", .del_on_connected = "orders" };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{ "orders", "Mixed Case" }), .{ .ctx = &rec, .call = Rec.call });
+    defer l.deinit();
+    rec.l = &l;
+    l.run();
+    try rec.tags(&.{ .connected, .disconnected, .connected, .disconnected });
+    // session 1: the two from the options, then the changes; session 2: the changed set (mixed, late)
+    try testing.expectEqual(@as(usize, 1), p.count("UNLISTEN \"orders\""));
+    try testing.expectEqual(@as(usize, 2), p.count("LISTEN \"orders\"")); // the session-1 LISTEN, and inside "UNLISTEN"
+    try testing.expectEqual(@as(usize, 2), p.count("LISTEN \"Mixed Case\""));
+    try testing.expectEqual(@as(usize, 2), p.count("LISTEN \"late\""));
+    // order within session 1: the options' channels, then late, then the unlisten
+    const w = p.written.items;
+    const i_orders = std.mem.find(u8, w, "LISTEN \"orders\"").?;
+    const i_late = std.mem.find(u8, w, "LISTEN \"late\"").?;
+    const i_un = std.mem.find(u8, w, "UNLISTEN \"orders\"").?;
+    try testing.expect(i_orders < i_late and i_late < i_un);
+}
+
+test "listen before run and a repeated listen: the set has each channel once, an unknown unlisten is nothing" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok ++ listen_ok} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{"a"}), .{ .ctx = &rec, .call = Rec.call });
+    defer l.deinit();
+    rec.l = &l;
+    try l.listen("a"); // already there
+    try l.listen("b");
+    try l.listen("b");
+    try l.unlisten("nope");
+    l.run();
+    try rec.tags(&.{ .connected, .disconnected });
+    try testing.expectEqual(@as(usize, 1), p.count("LISTEN \"a\""));
+    try testing.expectEqual(@as(usize, 1), p.count("LISTEN \"b\""));
+    try testing.expect(!p.sent("UNLISTEN"));
+    // the session started from the set: nothing is left to run on it
+    try testing.expectEqual(@as(usize, 0), l.pending.items.len);
+}
+
+test "unlisten before run removes an option channel; a channel name needing quotes is quoted" {
+    var p: Pipe = .{ .gpa = testing.allocator, .scripts = &.{trust_ok ++ listen_ok} };
+    defer p.deinit();
+    const cfg = cfgFor(&p);
+    var rec: Rec = .{ .io = testing.io, .stop_at = 1 };
+    var l: Listener = .init(testing.allocator, testing.io, &cfg, opts(&.{ "a", "b" }), .{ .ctx = &rec, .call = Rec.call });
+    defer l.deinit();
+    rec.l = &l;
+    try l.unlisten("a");
+    try l.listen("we\"ird");
+    l.run();
+    try testing.expect(!p.sent("\"a\""));
+    try testing.expect(p.sent("LISTEN \"b\""));
+    try testing.expect(p.sent("LISTEN \"we\"\"ird\""));
 }
