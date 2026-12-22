@@ -42,7 +42,7 @@ array/domain element resolution on the column; decoded type modifiers (`typmodOf
 constraints (sea-schema has them, `Inspector` has no method); text rules and a collation for a
 locale; names as bound values with `to_regclass` and a `has_schema_privilege` guard (no
 permission error halfway); the keys of a schema in dependency order (`sortByReferences`) as a pure function. · **Where we are behind:** nothing
-of the Inspector's list that a form generator or a diff needs is left open (sequences wait for a consumer); the schema-wide read
+of the Inspector's list that a form generator or a diff needs is left open; sequences, the schema-wide read
 and the dependency order were added 2026-12-22, indexes, view definitions and the list of enum types 2026-12-21.
 
 ## What this module is, and what it is not
@@ -55,7 +55,7 @@ and is the model for what is asked; the catalog columns and functions (`format_t
 `pg_get_expr`, `pg_get_constraintdef`, `to_regclass`) are PostgreSQL's own.
 
 **Not here (not now):**
-sequences, functions, triggers, row-level security policies, partition bounds, table inheritance, materialized view refresh
+functions, triggers, row-level security policies, partition bounds, table inheritance, materialized view refresh
 state. Each is a further query of the same kind; they wait for a consumer (*Backlog*).
 
 **Not here (never):** writing to the catalog (DDL generation, migrations) — that is a module of
@@ -103,6 +103,18 @@ its own on top of this one; caching of answers — the consumer knows when its s
   SQLAlchemy (its Inspector passes sorted names) and here by (schema, name) whatever the input order, so a shuffled
   input gives the same answer. The reverse of `order` is the order to delete in.
 
+- **Sequences** (`listSequences`, 2026-12-22): one query over `pg_sequence`, `pg_class`, `pg_namespace` and, for the
+  owner, a `pg_depend` row from the sequence to a column (`refobjsubid > 0`): `deptype` `a` (a `serial` column,
+  `OWNED BY`) or `i` (an identity column), as `pg_dump`'s `getOwnedSeqs` reads it. **What is listed:** every
+  sequence, the implicit ones of `serial` and identity columns too, each with its owner (table and column; PostgreSQL keeps an owned sequence in its table's schema) and
+  `identity` telling an identity column's from a `serial` one's. SQLAlchemy's `get_sequence_names` lists every
+  `relkind` 'S' relation (names only, the schemas of the search path); `pg_dump` skips an owned sequence on its own
+  and dumps it with its table. This module follows SQLAlchemy in listing them, because a consumer that wants to hide
+  them has `owner` and a consumer that wants them has no other way; it follows `pg_dump` for the owner. Data type,
+  start, increment, min, max, cache and cycle are `pg_sequence`'s columns, 64-bit. No current value (it is not in the
+  catalog; `pg_sequences.last_value` is NULL without privileges). Schemas as `listEnums`: system schemas out, only
+  those with USAGE, ordered by schema and name.
+
 ## Limits and refusals
 
 None of its own: every result is as large as the catalog's answer, in the caller's arena.
@@ -116,7 +128,7 @@ the grouping's own contract.
 
 The queries are anchored **externally**: `tools/interop.zig` starts the pinned PostgreSQL 19
 image (the digest `modules/pg/tools/interop.zig` uses), creates a schema written for the check
-(every feature in *What this module is*), and compares what `describe`, `listTables`,
+(every feature in *What this module is*, sequences included: serial, identity ALWAYS and BY DEFAULT, one OWNED BY, a standalone one with CYCLE, a negative increment and a cache, one in a schema without USAGE), and compares what `describe`, `listTables`,
 `enumLabels`, `textRules` and `collationFor` return with what that schema means — the expected
 values are written from the DDL, not captured. The server can fail us: a wrong catalog column, a
 wrong join or a wrong order shows as a mismatch.
@@ -208,7 +220,9 @@ wrong join or a wrong order shows as a mismatch.
 - ~~**List the enum types of a schema**~~ — done 2026-12-21: `listEnums(conn, arena, schema)` with
   labels in `enumsortorder`; an enum without labels is listed with none; only schemas the role has
   USAGE on, as `enumLabels`.
-- **Sequences** (`get_sequence_names`): when a consumer asks.
+- ~~**Sequences**~~ (`get_sequence_names`) — done 2026-12-22: `listSequences(conn, arena, schema)`, see *Design decisions*.
+  Not done: the per-column link in `describe` (`Column` already says serial or identity; the sequence's name is
+  `listSequences`'s `owner` read the other way, and `pg_get_serial_sequence` costs a call per column).
 - ~~**Older servers in the oracle**~~ — done 2026-12-22: `PGCATALOG_IMAGE=<tag> zig build interop-pgcatalog`
   ran against 13, 14, 15, 16, 17 and the pinned image. It found two defects, fixed: `collationFor` did
   not find an ICU collation by its locale on 13 and 14 (the locale is in `collcollate` there), and

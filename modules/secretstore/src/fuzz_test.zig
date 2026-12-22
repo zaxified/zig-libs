@@ -3,7 +3,7 @@
 //! Deterministic fuzz harness (`SECRETSTORE_FUZZ=<runs>[,<seed>]`, testkit's driver; harness name
 //! `secretstore-receive`).
 //!
-//! One good conversation with a fake bus (AUTH, Hello, OpenSession, SearchItems, GetSecret),
+//! One good conversation with a fake bus (AUTH, Hello, OpenSession, ReadAlias, SearchItems, Unlock, GetSecret),
 //! written here with its own small encoder (not with `Body`: a mistake in one would hide in
 //! both), then damaged: cut short, bytes changed, bytes appended, or left as it is. The bus
 //! reads it through `service.getFrom`, which goes through `Bus.receive` for every answer.
@@ -98,8 +98,10 @@ fn conversation(w: *Writer) !void {
     try w.out.appendSlice(w.gpa, "OK 1234deadbeef\r\n");
     try w.reply(1, "s", &.{.{ .s = ":1.7" }});
     try w.reply(2, "vo", &.{ .{ .g = "s" }, .{ .s = "" }, .{ .s = "/s/1" } });
-    try w.reply(3, "aoao", &.{ .{ .paths = &.{"/c/1"} }, .{ .paths = &.{"/c/2"} } });
-    try w.reply(4, "(oayays)", &.{ .{ .s = "/s/1" }, .{ .ay = "" }, .{ .ay = secret }, .{ .s = "text/plain" } });
+    try w.reply(3, "o", &.{.{ .s = "/c" }}); // ReadAlias
+    try w.reply(4, "ao", &.{.{ .paths = &.{"/c/1"} }}); // Collection.SearchItems
+    try w.reply(5, "aoo", &.{ .{ .paths = &.{"/c/1"} }, .{ .s = "/" } }); // Unlock
+    try w.reply(6, "(oayays)", &.{ .{ .s = "/s/1" }, .{ .ay = "" }, .{ .ay = secret }, .{ .s = "text/plain" } });
 }
 
 /// What `getFrom` makes of `data`.

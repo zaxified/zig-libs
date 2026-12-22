@@ -109,8 +109,19 @@ const Peer = struct {
         try p.reply(to, "vo", &.{ .{ .g = "s" }, .{ .s = "" }, .{ .s = "/s/1" } });
     }
 
-    fn found(p: *Peer, to: u32, open: []const []const u8, locked: []const []const u8) !void {
-        try p.reply(to, "aoao", &.{ .{ .paths = open }, .{ .paths = locked } });
+    /// `ReadAlias`: the collection's path, `/` for none.
+    fn alias(p: *Peer, to: u32, path: []const u8) !void {
+        try p.reply(to, "o", &.{.{ .s = path }});
+    }
+
+    /// `Collection.SearchItems`.
+    fn hits(p: *Peer, to: u32, items: []const []const u8) !void {
+        try p.reply(to, "ao", &.{.{ .paths = items }});
+    }
+
+    /// `Unlock` of one item that needs no window.
+    fn opened(p: *Peer, to: u32, item: []const u8) !void {
+        try p.reply(to, "aoo", &.{ .{ .paths = &.{item} }, .{ .s = "/" } });
     }
 
     fn secretIs(p: *Peer, to: u32, secret: []const u8) !void {
@@ -215,21 +226,24 @@ test "get: an open item, one that is not there, a locked one" {
         try p.completed("/other", false);
         try p.reply(77, "", &.{});
         try p.session(2);
-        try p.found(3, &.{ "/c/1", "/c/2" }, &.{});
-        try p.secretIs(4, "hunter\x00\xff2");
+        try p.alias(3, "/c/default");
+        try p.hits(4, &.{ "/c/1", "/c/2" });
+        try p.opened(5, "/c/1");
+        try p.secretIs(6, "hunter\x00\xff2");
         var c: Client = undefined;
         try c.init(&p);
         defer c.deinit();
         const secret = (try service.getFrom(&c.bus, true, gpa, id)).?;
         defer secretstore.free(gpa, secret);
         try testing.expectEqualStrings("hunter\x00\xff2", secret);
-        try c.expectMembers(&.{ "Hello", "OpenSession", "SearchItems", "GetSecret" });
+        try c.expectMembers(&.{ "Hello", "OpenSession", "ReadAlias", "SearchItems", "Unlock", "GetSecret" });
     }
     {
         var p = try Peer.init();
         defer p.deinit();
         try p.session(2);
-        try p.found(3, &.{}, &.{});
+        try p.alias(3, "/c/default");
+        try p.hits(4, &.{});
         var c: Client = undefined;
         try c.init(&p);
         defer c.deinit();
@@ -239,17 +253,18 @@ test "get: an open item, one that is not there, a locked one" {
         var p = try Peer.init();
         defer p.deinit();
         try p.session(2);
-        try p.found(3, &.{}, &.{"/c/9"});
-        try p.reply(4, "aoo", &.{ .{ .paths = &.{} }, .{ .s = "/p/1" } });
-        try p.reply(5, "", &.{}); // AddMatch
+        try p.alias(3, "/c/default");
+        try p.hits(4, &.{"/c/9"});
+        try p.reply(5, "aoo", &.{ .{ .paths = &.{} }, .{ .s = "/p/1" } });
+        try p.reply(6, "", &.{}); // AddMatch
         if (how == .refused) {
-            try p.refuse(6, "org.freedesktop.DBus.Error.Failed");
+            try p.refuse(7, "org.freedesktop.DBus.Error.Failed");
         } else {
             try p.completed("/p/2", true); // another's window
             try p.completed("/p/1", how == .dismissed); // before the answer to Prompt
-            try p.reply(6, "", &.{});
+            try p.reply(7, "", &.{});
         }
-        try p.secretIs(7, "x");
+        try p.secretIs(8, "x");
         var c: Client = undefined;
         try c.init(&p);
         defer c.deinit();
@@ -259,17 +274,66 @@ test "get: an open item, one that is not there, a locked one" {
                 const secret = (try got).?;
                 defer secretstore.free(gpa, secret);
                 try testing.expectEqualStrings("x", secret);
-                try c.expectMembers(&.{ "Hello", "OpenSession", "SearchItems", "Unlock", "AddMatch", "Prompt", "GetSecret" });
+                try c.expectMembers(&.{ "Hello", "OpenSession", "ReadAlias", "SearchItems", "Unlock", "AddMatch", "Prompt", "GetSecret" });
             },
             .dismissed => try testing.expectError(error.Dismissed, got),
             .quiet => {
                 try testing.expectError(error.Locked, got);
-                try c.expectMembers(&.{ "Hello", "OpenSession", "SearchItems", "Unlock" });
+                try c.expectMembers(&.{ "Hello", "OpenSession", "ReadAlias", "SearchItems", "Unlock" });
             },
             .refused => {
                 try testing.expectError(error.Refused, got);
                 try testing.expectEqualStrings("org.freedesktop.DBus.Error.Failed", c.bus.refusal());
             },
+        }
+    }
+}
+
+test "get and delete: only the default collection is searched, with `session` as the fallback" {
+    // (an item of the same id in another collection is never asked for: the service is not
+    // asked to search them all, `Service.SearchItems` is not called)
+    for ([_]struct { default: []const u8, session: ?[]const u8, searched: []const u8 }{
+        .{ .default = "/c/login", .session = null, .searched = "/c/login" },
+        .{ .default = "/", .session = "/c/session", .searched = "/c/session" },
+        .{ .default = "/c/login", .session = "/c/session", .searched = "/c/login" },
+    }) |case| {
+        var p = try Peer.init();
+        defer p.deinit();
+        try p.alias(2, case.default);
+        var n: u32 = 3;
+        if (case.session) |s| {
+            if (std.mem.eql(u8, case.default, "/")) {
+                try p.alias(n, s);
+                n += 1;
+            }
+        }
+        try p.hits(n, &.{});
+        var c: Client = undefined;
+        try c.init(&p);
+        defer c.deinit();
+        try testing.expect(!(try service.deleteFrom(&c.bus, false, id)));
+        const sent = c.sent.written();
+        try testing.expect(std.mem.find(u8, sent, case.searched) != null);
+        try testing.expect(std.mem.find(u8, sent, "SearchItems") != null);
+        try testing.expect(std.mem.find(u8, sent, "org.freedesktop.Secret.Collection") != null);
+        if (case.session == null) try testing.expectEqual(@as(?usize, null), std.mem.find(u8, sent, "session"));
+    }
+    // no default and no session collection: nothing is found, and nothing is searched
+    for ([_]bool{ true, false }) |get| {
+        var p = try Peer.init();
+        defer p.deinit();
+        if (get) try p.session(2);
+        try p.alias(if (get) 3 else 2, "/");
+        try p.alias(if (get) 4 else 3, "/");
+        var c: Client = undefined;
+        try c.init(&p);
+        defer c.deinit();
+        if (get) {
+            try testing.expectEqual(null, try service.getFrom(&c.bus, false, gpa, id));
+            try c.expectMembers(&.{ "Hello", "OpenSession", "ReadAlias", "ReadAlias" });
+        } else {
+            try testing.expect(!(try service.deleteFrom(&c.bus, false, id)));
+            try c.expectMembers(&.{ "Hello", "ReadAlias", "ReadAlias" });
         }
     }
 }
@@ -315,13 +379,17 @@ test "delete: what is there, what is not" {
     for ([_]bool{ true, false }) |there| {
         var p = try Peer.init();
         defer p.deinit();
-        if (there) try p.found(2, &.{"/c/1"}, &.{}) else try p.found(2, &.{}, &.{});
-        try p.reply(3, "o", &.{.{ .s = "/" }});
+        try p.alias(2, "/c/default");
+        if (there) {
+            try p.hits(3, &.{"/c/1"});
+            try p.opened(4, "/c/1");
+        } else try p.hits(3, &.{});
+        try p.reply(5, "o", &.{.{ .s = "/" }});
         var c: Client = undefined;
         try c.init(&p);
         defer c.deinit();
         try testing.expectEqual(there, try service.deleteFrom(&c.bus, false, id));
-        try c.expectMembers(if (there) &.{ "Hello", "SearchItems", "Delete" } else &.{ "Hello", "SearchItems" });
+        try c.expectMembers(if (there) &.{ "Hello", "ReadAlias", "SearchItems", "Unlock", "Delete" } else &.{ "Hello", "ReadAlias", "SearchItems" });
     }
 }
 
@@ -331,8 +399,10 @@ test "answers that are cut short, too long or not D-Bus" {
     var p = try Peer.init();
     defer p.deinit();
     try p.session(2);
-    try p.found(3, &.{"/c/1"}, &.{"/c/2"});
-    try p.secretIs(4, "hunter2");
+    try p.alias(3, "/c/default");
+    try p.hits(4, &.{ "/c/1", "/c/2" });
+    try p.opened(5, "/c/1");
+    try p.secretIs(6, "hunter2");
     const good = p.out.items;
     for (0..good.len) |n| {
         var cut: Peer = .{ .out = .fromOwnedSlice(try gpa.dupe(u8, good[0..n])) };
@@ -493,17 +563,18 @@ fn expectAttributes(k: *dbus.Cursor, service_name: []const u8, account: []const 
 }
 
 test "get: the bodies of the calls" {
-    // a locked item, asked for its unlock: Hello, OpenSession, SearchItems, Unlock, AddMatch, Prompt, GetSecret
+    // a locked item, asked for its unlock: Hello, OpenSession, ReadAlias, SearchItems, Unlock, AddMatch, Prompt, GetSecret
     const other: secretstore.Id = .{ .service = "abc", .account = "novak@db" };
     var p = try Peer.init();
     defer p.deinit();
     try p.session(2);
-    try p.found(3, &.{}, &.{"/c/9"});
-    try p.reply(4, "aoo", &.{ .{ .paths = &.{} }, .{ .s = "/p/1" } });
-    try p.reply(5, "", &.{});
-    try p.completed("/p/1", false);
+    try p.alias(3, "/c/default");
+    try p.hits(4, &.{"/c/9"});
+    try p.reply(5, "aoo", &.{ .{ .paths = &.{} }, .{ .s = "/p/1" } });
     try p.reply(6, "", &.{});
-    try p.secretIs(7, "x");
+    try p.completed("/p/1", false);
+    try p.reply(7, "", &.{});
+    try p.secretIs(8, "x");
     var c: Client = undefined;
     try c.init(&p);
     defer c.deinit();
@@ -516,25 +587,30 @@ test "get: the bodies of the calls" {
     try testing.expectEqualStrings("s", try k.signature());
     try testing.expectEqualStrings("", try k.string());
     try testing.expect(k.done());
-    // SearchItems(a{ss})
+    // ReadAlias(s)
     k = try c.bodyOf(2);
+    try testing.expectEqualStrings("default", try k.string());
+    try testing.expect(k.done());
+    // Collection.SearchItems(a{ss}), sent to the path ReadAlias answered
+    try testing.expect(std.mem.find(u8, c.sent.written(), "/c/default\x00") != null);
+    k = try c.bodyOf(3);
     try expectAttributes(&k, "abc", "novak@db");
     try testing.expect(k.done());
     // Unlock(ao)
-    k = try c.bodyOf(3);
+    k = try c.bodyOf(4);
     const end = try k.array(4);
     try testing.expectEqualStrings("/c/9", try k.string());
     try testing.expectEqual(end, k.at);
     try testing.expect(k.done());
     // AddMatch(s), then Prompt(s window-id)
-    k = try c.bodyOf(4);
+    k = try c.bodyOf(5);
     try testing.expectEqualStrings("type='signal',sender='org.freedesktop.secrets',interface='org.freedesktop.Secret.Prompt',member='Completed'", try k.string());
     try testing.expect(k.done());
-    k = try c.bodyOf(5);
+    k = try c.bodyOf(6);
     try testing.expectEqualStrings("", try k.string());
     try testing.expect(k.done());
     // GetSecret(o session)
-    k = try c.bodyOf(6);
+    k = try c.bodyOf(7);
     try testing.expectEqualStrings("/s/1", try k.string());
     try testing.expect(k.done());
 }
@@ -607,11 +683,13 @@ test "put and delete: a prompt in the answer is shown, or the store is Locked" {
         {
             var p = try Peer.init();
             defer p.deinit();
-            try p.found(2, &.{"/c/1"}, &.{});
-            try p.reply(3, "o", &.{.{ .s = "/p/1" }}); // Delete
-            try p.reply(4, "", &.{}); // AddMatch
+            try p.alias(2, "/c/default");
+            try p.hits(3, &.{"/c/1"});
+            try p.opened(4, "/c/1");
+            try p.reply(5, "o", &.{.{ .s = "/p/1" }}); // Delete
+            try p.reply(6, "", &.{}); // AddMatch
             try p.completed("/p/1", how == .dismissed);
-            try p.reply(5, "", &.{}); // Prompt
+            try p.reply(7, "", &.{}); // Prompt
             var c: Client = undefined;
             try c.init(&p);
             defer c.deinit();

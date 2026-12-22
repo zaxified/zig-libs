@@ -104,10 +104,15 @@ Keychain of macOS, Flatpak's secret portal.
 - A store's window has no timeout: the call ends when the user answers, the bus closes or the task is
   cancelled.
 - On Linux `get` returns the first of several items with the same two attributes (another program may
-  have made them); `put` replaces one, `delete` deletes one. As libsecret's `secret_password_lookup` and
-  `secret_password_store`: `get` and `delete` look in every collection, `put` writes into the default one,
-  so an item under the same id in another collection can answer `get` after a `put` (go-keyring and
-  python-keyring search the collection they write to; review 2026-12-21, kept, Backlog).
+  have made them); `put` replaces one, `delete` deletes one. **Only the default collection is searched**
+  (2026-12-22): `ReadAlias("default")`, else `ReadAlias("session")` (the transient collection the specification
+  names), then `Collection.SearchItems` on it, the collection `put` writes into. An item of the same id in
+  another collection is neither read nor deleted; with neither alias set, `get` finds nothing and `delete` answers
+  false. Evidence: go-keyring calls `Collection.SearchItems` on one collection (its `login` collection, the
+  default alias as a fallback); libsecret's `secret_password_lookup` and `secret_password_clear` search the whole service
+  (`Service.SearchItems`), the behaviour this module had before; keyring-rs's Secret Service store is a separate crate
+  that was not read. The item is unlocked with `Service.Unlock` on its own path every time (a collection lists locked items
+  as well); an open one answers `/` and no window is shown. The one extra call per lookup is `ReadAlias`.
 - An id is a service and an account of 1 to 513 bytes (`max_id`, Windows' limit of a user name), without
   a NUL: `BadId` on every system, before the store is asked.
 - `std.Io.net.UnixAddress.connect` of Zig 0.17.1 connects to a wrong abstract name (it counts a NUL after
@@ -118,7 +123,7 @@ Keychain of macOS, Flatpak's secret portal.
 
 `tools/interop.zig`: GNOME Keyring on a private `dbus-daemon`, libsecret (its own C implementation of the
 client) reading what the module wrote and writing what it reads; a locked keyring with and without a
-window. The unit tests write the answers with an encoder of their own, in both byte orders. Not
+window, an item of the same id in a second collection (libsecret writes it into the `session` alias; the module must not see it). The unit tests write the answers with an encoder of their own, in both byte orders. Not
 anchored: Windows (compiled, never run), KWallet, KeePassXC.
 
 **Anchor grade:** class B · oracle EXTERNAL
@@ -153,8 +158,8 @@ The harness writes the conversation with its own encoder and draws only where an
 
 ## Backlog / deferred
 
-- Search only the default collection (`Collection.SearchItems` on the alias), as go-keyring does, when a
-  consumer meets an item of the same id in a second collection (review 2026-12-21).
+- ~~Search only the default collection~~ — done 2026-12-22 (see *Limits and refusals*); the interop program puts an item
+  of the same id into the `session` collection through libsecret.
 - Run the Windows half on Windows.
 - KWallet (`ksecretd`) and KeePassXC in the interop program: both want a display for their first window.
 - macOS Keychain; the portal `org.freedesktop.portal.Secret` for sandboxed programs.

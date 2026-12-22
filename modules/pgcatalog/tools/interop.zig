@@ -187,6 +187,13 @@ const setup_sql = [_][]const u8{
     "CREATE COLLATION \"En_US.utf8\" (provider = libc, locale = 'en_US.utf8')", // sorts before the system's `en_US.utf8`
     "CREATE COLLATION \"xx_yy.utf-8\" (provider = libc, locale = 'en_US.utf8')", // matches `xx-yy` as `xx_YY.utf8` does
     "CREATE COLLATION \"cs_CZ.utf8\" (provider = libc, locale = 'en_US.utf8')",
+    // sequences (`sequencesStep`): standalone with CYCLE, a negative step and a cache; one OWNED BY a
+    // column (the same schema is required); one in a schema `clerk` cannot use; one that needs quoting
+    "CREATE SEQUENCE sales.countdown AS integer START WITH 40 INCREMENT BY -3 MINVALUE -100 MAXVALUE 50 CACHE 5 CYCLE",
+    "CREATE SEQUENCE standalone",
+    "CREATE SEQUENCE sales.owned_seq AS bigint OWNED BY sales.item.qty",
+    "CREATE SEQUENCE q.hidden_seq",
+    "CREATE SEQUENCE \"Odd Schema\".\"Odd Seq\" AS smallint",
     "CREATE ROLE clerk",
     "CREATE TYPE sales.tier AS ENUM ('gold', 'silver')", // read by `clerk`, who has USAGE on `sales` but no CREATE
     "GRANT USAGE ON SCHEMA sales TO clerk",
@@ -260,6 +267,9 @@ pub fn main(init: std.process.Init) !u8 {
     if (has_icu_db) try exec(c, "CREATE DATABASE icu TEMPLATE template0 ENCODING 'UTF8' LOCALE 'C.UTF-8' LOCALE_PROVIDER icu ICU_LOCALE 'cs-CZ'");
     // a superuser may create in `information_schema`; its enums are system ones and must not be listed
     _ = c.exec("CREATE TYPE information_schema.hidden AS ENUM ('h')", .{}) catch {};
+    // the same for sequences: one there, and a temporary one (schema `pg_temp_N`, of this session)
+    _ = c.exec("CREATE SEQUENCE information_schema.hidden_seq", .{}) catch {};
+    try exec(c, "CREATE TEMP SEQUENCE temp_seq");
     // fails on the duplicates and leaves an INVALID index behind
     if (c.exec("CREATE UNIQUE INDEX CONCURRENTLY xdup_ux ON xdup (a)", .{})) |_| return error.ExpectedUniqueViolation else |_| {}
 
@@ -275,6 +285,7 @@ pub fn main(init: std.process.Init) !u8 {
     try referencedStep(c, arena);
     try enumsStep(c, arena);
     try viewStep(c, arena, serverNum(c));
+    try sequencesStep(c, arena);
     try indexesStep(c, arena);
     std.debug.print("interop-pgcatalog: step list\n", .{});
     try listStep(c, arena);
@@ -602,6 +613,71 @@ fn enumsStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     if (sales.len == 3) expectList("sales.shirt labels", sales[1].labels, &.{"xl"});
     check((try pgcatalog.listEnums(c, arena, "no_such_schema")).len == 0, "listEnums of no schema", .{});
     check((try pgcatalog.listEnums(c, arena, "pg_catalog")).len == 0, "no system enums", .{});
+}
+
+const SeqWant = struct {
+    schema: []const u8,
+    name: []const u8,
+    data_type: []const u8,
+    start: i64 = 1,
+    increment: i64 = 1,
+    min: i64 = 1,
+    max: i64,
+    cache: i64 = 1,
+    cycle: bool = false,
+    owner: ?[2][]const u8 = null,
+    identity: bool = false,
+};
+
+const i32max: i64 = 2147483647;
+const i64max: i64 = 9223372036854775807;
+
+/// Every sequence the schema above creates, in schema and name order: standalone ones, the implicit
+/// sequences of a serial column and of an identity column ALWAYS and BY DEFAULT with their owners,
+/// one OWNED BY a plain column. Expected values are written from the DDL.
+const seq_want = [_]SeqWant{
+    .{ .schema = "Odd Schema", .name = "Odd Seq", .data_type = "smallint", .max = 32767 },
+    .{ .schema = "public", .name = "customer_id_seq", .data_type = "integer", .max = i32max, .owner = .{ "customer", "id" } },
+    .{ .schema = "public", .name = "standalone", .data_type = "bigint", .max = i64max },
+    .{ .schema = "q", .name = "hidden_seq", .data_type = "bigint", .max = i64max },
+    .{ .schema = "sales", .name = "countdown", .data_type = "integer", .start = 40, .increment = -3, .min = -100, .max = 50, .cache = 5, .cycle = true },
+    .{ .schema = "sales", .name = "invoice_id_seq", .data_type = "integer", .max = i32max, .owner = .{ "invoice", "id" }, .identity = true },
+    .{ .schema = "sales", .name = "item_id_seq", .data_type = "integer", .max = i32max, .owner = .{ "item", "id" }, .identity = true },
+    .{ .schema = "sales", .name = "owned_seq", .data_type = "bigint", .max = i64max, .owner = .{ "item", "qty" } },
+};
+
+fn expectSeq(what: []const u8, got: pgcatalog.Sequence, w: SeqWant) void {
+    check(eqStr(got.schema, w.schema) and eqStr(got.name, w.name), "{s}: {s}.{s}, want {s}.{s}", .{ what, got.schema, got.name, w.schema, w.name });
+    check(eqStr(got.data_type, w.data_type), "{s} {s}: type {s}, want {s}", .{ what, w.name, got.data_type, w.data_type });
+    check(got.start == w.start and got.increment == w.increment and got.min == w.min and got.max == w.max and got.cache == w.cache, "{s} {s}: start {d} inc {d} min {d} max {d} cache {d}", .{ what, w.name, got.start, got.increment, got.min, got.max, got.cache });
+    check(got.cycle == w.cycle, "{s} {s}: cycle {}", .{ what, w.name, got.cycle });
+    check(got.identity == w.identity, "{s} {s}: identity {}", .{ what, w.name, got.identity });
+    if (w.owner) |o| {
+        if (got.owner) |g| check(eqStr(g.table, o[0]) and eqStr(g.column, o[1]), "{s} {s}: owner {s}.{s}", .{ what, w.name, g.table, g.column }) else check(false, "{s} {s}: no owner", .{ what, w.name });
+    } else check(got.owner == null, "{s} {s}: an owner", .{ what, w.name });
+}
+
+fn sequencesStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+    const all = try pgcatalog.listSequences(c, arena, null);
+    check(all.len == seq_want.len, "listSequences {d}, want {d}", .{ all.len, seq_want.len });
+    if (all.len == seq_want.len) for (all, seq_want) |g, w| expectSeq("listSequences", g, w);
+    // one schema; none for a missing or a system one
+    const sales = try pgcatalog.listSequences(c, arena, "sales");
+    check(sales.len == 4, "listSequences(sales) {d}", .{sales.len});
+    if (sales.len == 4) for (sales, seq_want[4..8]) |g, w| expectSeq("listSequences(sales)", g, w);
+    check((try pgcatalog.listSequences(c, arena, "no_such_schema")).len == 0, "listSequences of no schema", .{});
+    check((try pgcatalog.listSequences(c, arena, "pg_catalog")).len == 0, "no system sequences", .{});
+    // `clerk` may use `public` and `sales`, not `Odd Schema` or `q`
+    try exec(c, "SET ROLE clerk");
+    const clerk = pgcatalog.listSequences(c, arena, null);
+    const clerk_q = pgcatalog.listSequences(c, arena, "q");
+    try exec(c, "RESET ROLE");
+    if (clerk) |ss| {
+        const keep = [_]usize{ 1, 2, 4, 5, 6, 7 };
+        check(ss.len == keep.len, "clerk listSequences {d}, want {d}", .{ ss.len, keep.len });
+        if (ss.len == keep.len) for (ss, keep) |g, i| expectSeq("clerk listSequences", g, seq_want[i]);
+    } else |e| check(false, "clerk listSequences: {t}", .{e});
+    if (clerk_q) |ss| check(ss.len == 0, "clerk read {d} sequences of a schema without USAGE", .{ss.len}) else |e| check(false, "clerk listSequences(q): {t}", .{e});
 }
 
 fn viewStep(c: *pg.conn.Conn, arena: std.mem.Allocator, server_num: u32) !void {
