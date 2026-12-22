@@ -646,6 +646,7 @@ test "panic sweep: LAN timers and counters saturate at the end of their range" {
     var storage: [2]Neighbor = undefined;
     var c = LanCircuit.init(.{ .system_id = .{ 0, 0, 0, 0, 0, 0xA }, .snpa = .{ 2, 0, 0, 0, 0, 0xA }, .level = .l1, .graceful_restart_helper = true }, &storage);
     c.counters = .{ .adjacency_changes = max, .init_fails = max, .hellos_accepted = max, .hold_expirations = max, .rejected_total = max };
+    c.counters.rejected.set(.level_mismatch, max);
     c.start(end);
     try std.testing.expectEqual(@as(Time, end), c.next_hello_due);
     var rx: RxHello = .{
@@ -689,4 +690,5 @@ test "panic sweep: LAN timers and counters saturate at the end of their range" {
     try std.testing.expectEqual(@as(usize, 1), c.stop());
     for ([_]u32{ c.counters.adjacency_changes, c.counters.init_fails, c.counters.hellos_accepted, c.counters.hold_expirations, c.counters.rejected_total }) |v|
         try std.testing.expectEqual(@as(u32, max), v);
+    try std.testing.expectEqual(@as(u32, max), c.counters.rejected.get(.level_mismatch));
 }
