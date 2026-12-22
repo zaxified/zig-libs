@@ -135,8 +135,8 @@ test {
     // produced them is `tools/interop.zig`.
     _ = @import("interop_replay_test.zig");
     _ = @import("stream_test.zig");
-    // `const encoder = @import(..)` above is reached from non-test code only;
-    // a file's own `test` blocks run only when a test block names the file.
+    // `encoder.zig` is otherwise reached only through non-test code, which a
+    // `-Dtest-filter` run may leave unanalysed: its own tests then vanish.
     _ = @import("encoder.zig");
     _ = @import("stream_writer.zig");
     _ = @import("dcb.zig");
