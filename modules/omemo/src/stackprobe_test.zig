@@ -195,7 +195,7 @@ noinline fn callInitFromSeed() error{InvalidIdentityKey}!void {
     rewind();
     return Device.initFromSeed(&seed_in, rec_io, 1000, &dev_out);
 }
-noinline fn callRotate() error{IdsExhausted}!void {
+noinline fn callRotate() error{ IdsExhausted, KeyMismatch }!void {
     rewind();
     dev_work = alice_dev;
     return dev_work.rotateSignedPreKey(rec_io, 2000);

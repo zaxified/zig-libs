@@ -63,7 +63,7 @@ test "OMEMO profile: Ed25519 identities agree, AD = Ed25519(IK_A) || Ed25519(IK_
     const alice = try P.Identity.fromSeed(@splat(0x11));
     const bob = try P.Identity.fromSeed(@splat(0x22));
     var spk: x3dh.SignedPreKey = undefined;
-    P.generateSignedPreKey(&bob, 5, @splat(0), io, &spk);
+    try P.generateSignedPreKey(&bob, 5, @splat(0), io, &spk);
     const opk: x3dh.OneTimePreKey = .{ .key_pair = X25519.KeyPair.generate(io), .id = 77 };
     const bundle: x3dh.PreKeyBundle = .{
         .identity_key = bob.wire_public,
@@ -116,7 +116,7 @@ test "OMEMO profile: no one-time prekey is refused on both sides; bad signature 
     const alice = try P.Identity.fromSeed(@splat(1));
     const bob = try P.Identity.fromSeed(@splat(2));
     var spk: x3dh.SignedPreKey = undefined;
-    P.generateSignedPreKey(&bob, 1, @splat(0), io, &spk);
+    try P.generateSignedPreKey(&bob, 1, @splat(0), io, &spk);
     var bundle: x3dh.PreKeyBundle = .{
         .identity_key = bob.wire_public,
         .signed_prekey = spk.key_pair.public_key,

@@ -240,6 +240,9 @@ pub const InitialMessage = struct {
 
     pub const DecodeError = error{InvalidInitialMessage} || std.mem.Allocator.Error;
 
+    /// `toBytes` writes the ciphertext length as 4 bytes.
+    pub const EncodeError = error{CiphertextTooLong} || std.mem.Allocator.Error;
+
     /// Fixed header, NOT counting `ciphertext`: `identity_key(32) ||
     /// ephemeral_key(32) || signed_prekey_id(4 LE) || has_opk(1) ||
     /// one_time_prekey_id(4 LE) || kem_prekey_id(4 LE) ||
@@ -249,7 +252,8 @@ pub const InitialMessage = struct {
 
     /// Caller owns the returned slice (`allocator.free`).
     // secret-api-ok: InitialMessage is Alice's wire message (public keys, ids, KEM ciphertext, ciphertext); the lint reads the field name identity_key as secret.
-    pub fn toBytes(m: InitialMessage, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    pub fn toBytes(m: InitialMessage, allocator: std.mem.Allocator) EncodeError![]u8 {
+        const ct_len = std.math.cast(u32, m.ciphertext.len) orelse return error.CiphertextTooLong;
         const out = try allocator.alloc(u8, header_length + m.ciphertext.len);
         var off: usize = 0;
         out[off..][0..key_length].* = m.identity_key;
@@ -266,7 +270,7 @@ pub const InitialMessage = struct {
         off += 4;
         out[off..][0..kem_ciphertext_length].* = m.kem_ciphertext;
         off += kem_ciphertext_length;
-        std.mem.writeInt(u32, out[off..][0..4], @intCast(m.ciphertext.len), .little);
+        std.mem.writeInt(u32, out[off..][0..4], ct_len, .little);
         off += 4;
         std.debug.assert(off == header_length);
         @memcpy(out[off..], m.ciphertext);
@@ -953,4 +957,19 @@ test "wire codecs: bundle and initial message through bytes, then the handshake 
         bad_bundle[key_length * 2 + 4 + signature_length] = 7;
         try testing.expectError(error.InvalidPreKeyBundle, PreKeyBundle.fromBytes(bad_bundle));
     }
+}
+
+test "sweep: pqxdh InitialMessage.toBytes refuses a ciphertext whose length does not fit the 4-byte field" {
+    const huge = @as([*]const u8, @ptrFromInt(0x1000))[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+    const m: InitialMessage = .{
+        .identity_key = @splat(1),
+        .ephemeral_key = @splat(2),
+        .signed_prekey_id = 3,
+        .one_time_prekey_id = null,
+        .kem_prekey_id = 4,
+        .kem_ciphertext = @splat(5),
+        .ciphertext = huge,
+    };
+    const r = m.toBytes(std.testing.failing_allocator);
+    if (r) |_| return error.TestUnexpectedResult else |e| try testing.expectEqualStrings("CiphertextTooLong", @errorName(e));
 }

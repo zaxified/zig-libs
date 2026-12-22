@@ -415,11 +415,11 @@ var om_ik: OmP.Identity = undefined;
 var om_sig_sink: xeddsa.Signature = undefined;
 var om_ik_sink: OmP.Identity = undefined;
 noinline fn callOmSign() void {
-    om_sig_sink = OmP.signPreKey(&om_ik, &bob_spk.key_pair.public_key, z);
+    om_sig_sink = OmP.signPreKey(&om_ik, &bob_spk.key_pair.public_key, z) catch unreachable;
 }
 noinline fn callOmGenSpk() void {
     rewind();
-    OmP.generateSignedPreKey(&om_ik, 1, z, rec_io, &spk_sink);
+    OmP.generateSignedPreKey(&om_ik, 1, z, rec_io, &spk_sink) catch unreachable;
 }
 noinline fn callOmFromSeed() void {
     om_ik_sink = OmP.Identity.fromSeed(om_seed) catch unreachable;
@@ -602,7 +602,7 @@ test "STACKPROBE: no key, DH or KEM residue on the dead stack (x3dh)" {
         n.sort();
         bad += try runProbe("omemo signPreKey", callOmSign, &n);
         rewind();
-        OmP.generateSignedPreKey(&om_ik, 1, z, rec_io, &spk_sink);
+        OmP.generateSignedPreKey(&om_ik, 1, z, rec_io, &spk_sink) catch unreachable;
         n = .{};
         ed25519Secrets(&n, om_seed, &spk_sink.key_pair.public_key, true);
         n.addBytes("spk sk", &spk_sink.key_pair.secret_key);

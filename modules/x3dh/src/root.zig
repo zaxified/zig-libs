@@ -67,6 +67,7 @@ pub const respond = x3dh.respond;
 pub const generateSignedPreKey = x3dh.generateSignedPreKey;
 // Comptime profiles: `Protocol(omemo_profile)` is XEP-0384's X3DH (see x3dh.zig, "profiles").
 pub const Profile = x3dh.Profile;
+pub const SignPreKeyError = x3dh.SignPreKeyError;
 pub const IdentityEncoding = x3dh.IdentityEncoding;
 pub const RawAgreement = x3dh.RawAgreement;
 pub const Protocol = x3dh.Protocol;
