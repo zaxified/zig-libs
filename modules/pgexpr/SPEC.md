@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1611/1689, 78 eq) · src e402caf520e8be67
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1621/1700, 79 eq) · src e42ccef1512cfc44
 
 **Hardening:** fuzz 2026-12-19 (800,000-run driver verdict clean, PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -224,6 +224,12 @@ inside a zone name).
 ## Open
 
 None.
+
+**Delta mutation 2026-12-22 (`numeric(p, s)` with a negative scale or a scale above the precision, 11 mutants, 10 killed, 1 equivalent, 0 open):**
+the scale's two bounds, the minus sign of the second modifier, the precision bound, the rounding of the first step (scale taken as 0), the
+precision comparison (`>=`), the normalisation of a negative scale to no places (its direction and its absence), the sign of the scale
+(`@abs`). All are killed by the vectors of PostgreSQL 17.12. One needed a vector the first set lacked: the absence of the normalisation shows only in
+the scale of a product (`p::numeric(4,-1) * 2.5` is `50.0`, not `50`). The equivalent: `!d.isZero() and` before the precision comparison, because `BigDecimal.precision` of a zero is 1.
 
 ## Backlog / deferred
 
