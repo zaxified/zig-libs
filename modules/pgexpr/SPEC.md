@@ -143,6 +143,12 @@ rule the client cannot compute is simply not checked early.
   null, as is a constant that cannot be computed (`1 / 0`, `CURRENT_DATE`). A bound is the constant's printed
   text in the comparison's type, so a number stays exact; of two bounds at one end the tighter wins, an
   exclusive one at an equal value. A contradictory range (`> 5 AND < 3`) is returned as it is.
+  **A `timestamptz` column** (2026-12-23): `columnBounds` prints the bound in UTC with `+00`; `columnBoundsIn` takes
+  the session's zone and prints as the server does (offsets of old local mean times included). A constant written
+  without an offset, a `date` or a `timestamp` beside the column means an instant only in the session's zone: without
+  one the answer is null, never a guess of UTC. A `date` or `timestamp` column compared with a `timestamptz` constant is
+  null with and without a zone: which of its values pass depends on the zone of the session that writes the row. A
+  constant outside the range of timestamps is null; `infinity` is not a value this module reads.
 - **`extract` and `date_trunc`** (2026-12-21): `extract` of a date, a timestamp (a `timestamptz` on the session's
   wall clock), a time or an interval gives a `numeric` as PostgreSQL 14 and later do: `second` with 6 places,
   `milliseconds` with 3, `epoch` of an interval with a year of 365.25 days and a month of 30. A field the server
