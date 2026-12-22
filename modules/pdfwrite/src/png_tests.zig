@@ -30,12 +30,17 @@ fn chunk(list: *Bytes, kind: *const [4]u8, data: []const u8) !void {
     try list.appendSlice(gpa, &b);
 }
 
-fn ihdr(list: *Bytes, w: u32, h: u32, depth: u8, ct: u8, interlace: u8) !void {
+fn ihdrFull(list: *Bytes, kind: *const [4]u8, w: u32, h: u32, depth: u8, ct: u8, methods: [3]u8) !void {
     var d: [13]u8 = undefined;
     std.mem.writeInt(u32, d[0..4], w, .big);
     std.mem.writeInt(u32, d[4..8], h, .big);
-    d[8..13].* = .{ depth, ct, 0, 0, interlace };
-    try chunk(list, "IHDR", &d);
+    d[8..10].* = .{ depth, ct };
+    d[10..13].* = methods;
+    try chunk(list, kind, &d);
+}
+
+fn ihdr(list: *Bytes, w: u32, h: u32, depth: u8, ct: u8, interlace: u8) !void {
+    try ihdrFull(list, "IHDR", w, h, depth, ct, .{ 0, 0, interlace });
 }
 
 fn zlib(data: []const u8) ![]u8 {
@@ -163,6 +168,7 @@ const Got = struct {
     gray: bool,
     color: []u8,
     mask: ?[]u8,
+    mask_gray: bool,
     w: usize,
     h: usize,
 
@@ -190,7 +196,10 @@ fn roundtrip(png: []const u8) !Got {
     const color = try f.stream(gpa, img);
     errdefer gpa.free(color);
     const mask: ?[]u8 = if (std.mem.find(u8, o, "/SMask ") != null) try f.stream(gpa, try f.ref(img, "/SMask ")) else null;
+    errdefer if (mask) |m| gpa.free(m);
+    const mask_gray = if (mask != null) std.mem.find(u8, f.object(try f.ref(img, "/SMask ")), "/ColorSpace /DeviceGray /BitsPerComponent 8") != null else false;
     return .{
+        .mask_gray = mask_gray,
         .gray = std.mem.find(u8, o, "/ColorSpace /DeviceGray") != null,
         .color = color,
         .mask = mask,
@@ -206,6 +215,7 @@ fn expectImage(png: []const u8, gray: bool, color: []const u8, mask: ?[]const u8
     try testing.expectEqualSlices(u8, color, g.color);
     if (mask) |m| {
         try testing.expectEqualSlices(u8, m, g.mask orelse return error.NoSoftMask);
+        try testing.expect(g.mask_gray); // a soft mask is a grey image
     } else try testing.expect(g.mask == null);
 }
 
@@ -479,7 +489,7 @@ test "png: chunk order and critical chunks" {
         .{ .pre = &.{ .{ "tRNS", g2 }, .{ "tRNS", g2 } } }, // two
         .{ .pre = &.{.{ "tRNS", "\x00" }} }, // wrong length
         .{ .pre = &.{.{ "IHDR", "" }} }, // a second header
-        .{ .mid = &.{.{ "tRNS", g2 }} }, // between IDATs
+        .{ .mid = &.{.{ "tEXt", "" }} }, // between IDATs: the run is broken
         .{ .post = &.{.{ "tRNS", g2 }} }, // behind IDAT
         .{ .post = &.{ .{ "tEXt", "" }, .{ "IDAT", "x" } } }, // IDAT run broken
         .{ .post = &.{.{ "IEND", "" }} }, // two IENDs
@@ -539,6 +549,9 @@ test "png: PLTE and tRNS rules" {
         .{ .plte = "\x01\x02\x03\x04\x05\x06", .trns = "\x01", .trns_first = true }, // before PLTE
         .{ .ct = 2, .plte = "\x01\x02\x03", .ok = true }, // a suggested palette of an RGB picture
         .{ .ct = 4, .plte = "\x01\x02\x03" },
+        .{ .ct = 2, .plte = "" }, // an empty suggested palette
+        .{ .ct = 2, .plte = "\x01\x02\x03\x04" }, // not a multiple of 3
+        .{ .ct = 2, .plte = "\x01\x02\x03", .trns = "\x00\x01", .trns_first = false }, // RGB tRNS of 2 bytes
     };
     for (cases, 0..) |c, ci| {
         var l: Bytes = .empty;
@@ -549,7 +562,7 @@ test "png: PLTE and tRNS rules" {
         try chunk(&l, "PLTE", c.plte);
         if (!c.trns_first) if (c.trns) |tr| try chunk(&l, "tRNS", tr);
         const raw: []const u8 = switch (c.ct) {
-            3 => if (c.depth == 1) "\x00\x40" else "\x00\x01",
+            3 => "\x00\x00",
             2 => "\x00\x01\x02\x03",
             else => "\x00\x01\x02",
         };
@@ -735,4 +748,153 @@ test "png: a chunk type of anything but letters, and a palette longer than 256 e
         try chunk(&l, "IEND", "");
         if (c.ok) try roundtripAny(l.items) else try expectRefused(l.items);
     }
+}
+
+// ── header and chunk rules, each tried on a file that is right in every other way ──
+
+/// A file whose data are right for the header (zero samples), and the chunks the caller adds
+/// before IDAT. For the header's own refusals: nothing else in it is wrong.
+fn zeros(w: u32, h: u32, depth: u8, ct: u8, methods: [3]u8, before: []const [2][]const u8) ![]u8 {
+    var l: Bytes = .empty;
+    errdefer l.deinit(gpa);
+    try l.appendSlice(gpa, signature);
+    try ihdrFull(&l, "IHDR", w, h, depth, ct, methods);
+    for (before) |c| try chunk(&l, c[0][0..4], c[1]);
+    const ch: usize = switch (ct) {
+        0, 3 => 1,
+        4 => 2,
+        2 => 3,
+        else => 4,
+    };
+    const rb = (w * ch * depth + 7) / 8;
+    const raw = try gpa.alloc(u8, h * (rb + 1));
+    defer gpa.free(raw);
+    @memset(raw, 0);
+    try idat(&l, raw, 1);
+    try chunk(&l, "IEND", "");
+    return l.toOwnedSlice(gpa);
+}
+
+fn expectAccepted(png: []const u8) !void {
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    var d: pdf.Document = try .init(gpa, &out.writer, .{ .compress = false });
+    defer d.deinit();
+    _ = try d.addPng(png);
+}
+
+test "png: each header rule refuses a file that is otherwise right" {
+    const one_entry = [_][2][]const u8{.{ "PLTE", "\x01\x02\x03" }};
+    const Case = struct { w: u32 = 1, h: u32 = 1, depth: u8 = 8, ct: u8 = 0, m: [3]u8 = .{ 0, 0, 0 }, before: []const [2][]const u8 = &.{}, ok: bool = false };
+    const cases = [_]Case{
+        .{ .ok = true },
+        .{ .ct = 3, .before = &one_entry, .ok = true },
+        .{ .ct = 3, .depth = 16, .before = &one_entry }, // a palette of 16 bits
+        .{ .ct = 2, .depth = 4 },
+        .{ .ct = 6, .depth = 2 },
+        .{ .ct = 4, .depth = 1 },
+        .{ .ct = 0, .depth = 3 },
+        .{ .ct = 5 },
+        .{ .m = .{ 1, 0, 0 } }, // compression method
+        .{ .m = .{ 0, 1, 0 } }, // filter method
+        .{ .m = .{ 0, 0, 1 } }, // interlace
+        .{ .w = 0 },
+        .{ .h = 0 },
+        .{ .w = 16385 },
+        .{ .h = 16385 },
+        .{ .w = 16384, .ok = true },
+        .{ .h = 16384, .ok = true },
+        .{ .w = 4097, .h = 4096 },
+        .{ .w = 4096, .h = 4096, .ok = true },
+    };
+    for (cases, 0..) |c, ci| {
+        const png = try zeros(c.w, c.h, c.depth, c.ct, c.m, c.before);
+        defer gpa.free(png);
+        errdefer std.debug.print("case {d}\n", .{ci});
+        if (c.ok) try expectAccepted(png) else try expectRefused(png);
+    }
+}
+
+test "png: chunk rules, each on a file that is otherwise right" {
+    const g2 = "\x00\x00";
+    const rgb_plte = [_][2][]const u8{.{ "PLTE", "\x01\x02\x03" }};
+    const Case = struct { ct: u8 = 0, before: []const [2][]const u8, ok: bool = false };
+    const cases = [_]Case{
+        .{ .before = &.{}, .ok = true },
+        .{ .before = &.{.{ "tRNS", g2 }}, .ok = true },
+        .{ .before = &.{.{ "fcTL", "\x00\x00\x00\x00" }} }, // animation chunks alone
+        .{ .before = &.{.{ "fdAT", "\x00\x00\x00\x00" }} },
+        .{ .before = &.{.{ "acTL", "\x00\x00\x00\x02\x00\x00\x00\x00" }} },
+        .{ .ct = 2, .before = &rgb_plte, .ok = true },
+        .{ .ct = 2, .before = &(rgb_plte ++ rgb_plte) }, // two palettes
+        .{ .ct = 2, .before = &.{ .{ "tRNS", "\x00\x00\x00\x00\x00\x00" }, .{ "PLTE", "\x01\x02\x03" } } }, // palette behind tRNS
+        .{ .ct = 2, .before = &.{.{ "tRNS", g2 }} }, // RGB tRNS is six bytes
+    };
+    for (cases, 0..) |c, ci| {
+        const png = try zeros(1, 1, 8, c.ct, .{ 0, 0, 0 }, c.before);
+        defer gpa.free(png);
+        errdefer std.debug.print("case {d}\n", .{ci});
+        if (c.ok) try expectAccepted(png) else try expectRefused(png);
+    }
+    // a chunk that is not IHDR where the header should be, with a header's 13 bytes
+    var l: Bytes = .empty;
+    defer l.deinit(gpa);
+    try l.appendSlice(gpa, signature);
+    try ihdrFull(&l, "gAMA", 1, 1, 8, 0, .{ 0, 0, 0 });
+    try idat(&l, "\x00\x00", 1);
+    try chunk(&l, "IEND", "");
+    try expectRefused(l.items);
+    // a palette behind the first IDAT
+    l.clearRetainingCapacity();
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 1, 1, 8, 2, 0);
+    try idat(&l, "\x00\x00\x00\x00", 1);
+    try chunk(&l, "PLTE", "\x01\x02\x03");
+    try chunk(&l, "IEND", "");
+    try expectRefused(l.items);
+    // another chunk in the run of IDATs, the data themselves being right
+    l.clearRetainingCapacity();
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 2, 1, 8, 0, 0);
+    const z = try zlib("\x00\x01\x02");
+    defer gpa.free(z);
+    try chunk(&l, "IDAT", z[0..5]);
+    try chunk(&l, "tEXt", "k\x00v");
+    try chunk(&l, "IDAT", z[5..]);
+    try chunk(&l, "IEND", "");
+    try expectRefused(l.items);
+    l.clearRetainingCapacity(); // the same without the chunk in between
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 2, 1, 8, 0, 0);
+    try chunk(&l, "IDAT", z[0..5]);
+    try chunk(&l, "IDAT", z[5..]);
+    try chunk(&l, "IEND", "");
+    try expectAccepted(l.items);
+}
+
+test "png: random pictures at every depth, with every filter, come back as written" {
+    var prng = std.Random.DefaultPrng.init(0x706e67);
+    const r = prng.random();
+    const cts = [_]u8{ 0, 2, 4, 6 };
+    for (cts) |ct| for ([_]u8{ 8, 16 }) |depth| for ([_]u8{ 1, 2, 3, 4, 0 }) |f| {
+        const w = 7;
+        const h = 6;
+        const per: usize = switch (ct) {
+            0 => 1,
+            4 => 2,
+            2 => 3,
+            else => 4,
+        };
+        var samples: [w * h * 4]u16 = undefined;
+        for (samples[0 .. w * h * per]) |*v| v.* = if (depth == 16) r.int(u16) else r.int(u8);
+        const png = try encode(.{ .w = w, .depth = depth, .ct = ct, .samples = samples[0 .. w * h * per], .filters = &.{f} });
+        defer gpa.free(png);
+        const g = try roundtrip(png);
+        defer g.deinit();
+        const keep: usize = if (ct == 0 or ct == 4) 1 else 3;
+        for (0..w * h) |px| for (0..keep) |k| {
+            const v = samples[px * per + k];
+            const want: u8 = if (depth == 16) @intCast((@as(u32, v) * 255 + 32767) / 65535) else @intCast(v);
+            try testing.expectEqual(want, g.color[px * keep + k]);
+        };
+    };
 }

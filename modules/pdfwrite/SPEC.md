@@ -6,9 +6,9 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (795/803, 8 eq) · src e702abd9c525c2c0
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (888/901, 13 eq) · src 4be4478d9976443b
 
-**Hardening:** fuzz 2026-12-22 (60,000-run driver verdict clean, tagging included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG) · ct n/a — a document for people to read
+**Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging and PNG input included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole) · ct n/a — a document for people to read
 
 **Performance:** not measured
 
@@ -341,6 +341,18 @@ labels back (roman from page 1, `A-` from 3), poppler lists the destinations `st
 pdftoppm's pixels agree with the formulas of 11.3.5: blue at 0.5 multiplied over white is (127 127 237), over the red
 box (110 15 28); a round and a projecting square cap of a line 10 wide reach 5 points past its end.
 
+PNG input: `tools/verapdf_check.py` (with `tools/png_cases.py`) makes 25 PNGs, 20 written from the PNG specification by
+zlib and struct (grey at 1, 2, 4, 8 and 16 bits; RGB 8 and 16; palette 1, 2, 4 and 8, two with `tRNS`; grey with alpha and
+RGBA at 8 and 16; a grey and an RGB colour key; every row filtered with type y mod 5, the IDAT in two chunks, a `gAMA` chunk
+to be ignored) and 5 written by Pillow 12.1.1 (RGBA, LA, L, RGB, P with transparency; the expectation is Pillow's own
+reading of the file). The example draws them on a page (`example font out.pdf srgb.icc b no png file.png...`);
+`pdftoppm` renders it at 72 dpi and the pixel at the middle of every source pixel is the source's colour over white
+(tolerance 4): all 25 cells hold, the 16 bit ones as the high-byte rounding says, and two negative controls (a cell compared
+with another's pixels) fail as they must. veraPDF 1.30.4: the page is compliant as `3b`, `3u`, `3a` and `ua1`, and an
+image of 3 bits a component is refused (6.2.8); qpdf finds no error. The generated files are also read by Pillow as the
+expectation says (8 bits and less; Pillow cuts 16 bits to the high byte and ignores the key of a 2 bit grey, which the
+script says). 16 bits a component were not tried in a PDF: the module writes 8.
+
 **Anchor grade:** class B · oracle MIXED
 
 The PDF/A-3 (levels B, U, A) and tagged output's outside half is veraPDF (the reference PDF/A and PDF/UA
@@ -414,6 +426,20 @@ file; the TrueType `/Length1` where the CFF subtype goes; `/FontFile2` for CFF; 
 literals of the dictionaries (compared whole), the allocation-failure paths, the harness's choice of font.
 
 **Mutation 2026-12-22 (delta: caps, joins and miter limit, page labels, graphics states, internal links and named destinations, 69/69, 0 equivalent).** `checkStroke`'s miter limit (both bounds, the number check), `beginStroke`'s three operators (each guard, each value) and `endStroke`'s four resets and their three callers; `setPageLabel` (the bounds, UTF-8, the replacement), `writeLabels` (the sort, the page filter, the default for page 0, each style letter, prefix, start) and its call; `pushGraphicsState` (both opacity bounds, the check, the three-way empty test, the stack count), `gstateIndex` (the factor, deduplication), the `/ExtGState` entries (guard, `CA`, `ca`, the divisors); `linkToPage` (the bounds, which page and which height), `linkToName`/`destination` (name checks, duplicates, the height), `destName`'s four conditions, `addLink`'s name list, `finish`'s dangling-name check, the `/Names` guard and the destinations' sort, the page heights. Two survivors on the first run (a stroke-only state counted as empty; the largest page index refused) got their tests and died. Not mutated: the literals of the dictionaries (compared whole), the blend names (a test lists all sixteen), the allocation-failure paths. The table is `verdicts.tsv`, the list `mutants.tsv`.
+
+**Mutation 2026-12-22 (delta: PNG input, 93/98, 5 eq).** `addPng`, `PngChunks.next`, `pngHeader` (signature, header chunk, each
+depth rule, each method byte, each size limit and its boundary), `decodePng` (chunk order and counts, the PLTE and tRNS
+rules per colour type, the animation chunks, the inflated size, the end of the stream and the Adler-32, the five filters
+with their windows, the output planes, the tRNS keys, the alpha of each type, the palette bounds), `pngSample`,
+`pngTo8`, `paeth`. Twenty-seven survivors on the first run: most were refusal tests whose file was wrong in a second way
+(the header's size cases carried no valid data, so the data refused them), now each rule is tried on a file that is right in
+every other way (`zeros` in `png_tests.zig`); the soft mask's colour space, the PLTE/tRNS order rules, the run of IDAT,
+and an animation chunk alone got their tests. Equivalent: a second `IHDR` (an unknown critical chunk is refused anyway,
+same error), no `IDAT` (the empty stream fails the inflate, same error), `extra != 0` after the inflate (it implies the
+zlib footer is unread, so `in.seek != idat.len` refuses the same inputs: a guard that bounds the work), and two swaps
+in `paeth` (a tie between a and b means a == b, or the third distance is 0). Not mutated: the literals of the PDF
+dictionaries (compared whole), the allocation-failure paths (`checkAllAllocationFailures`), the test files. The table is
+the campaign's `verdicts.tsv`.
 
 **Source re-pin 2026-12-22 (no run, `d24e70e59927f9ae` → `33e04cf979b05141`):** after the CFF delta the only
 changes under `src/` are the `meta.doc` string and a comment; no code the mutants covered changed.
