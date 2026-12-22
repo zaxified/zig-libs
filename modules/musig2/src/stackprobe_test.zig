@@ -226,7 +226,8 @@ test "STACKPROBE (audit 2026-10-08): no key or nonce residue on the dead stack a
     const partner_sk = @as([32]u8, @splat(0x6B));
     const partner_pk = musig2.PlainPublicKey{ .bytes = (try k256.Secp256k1.combMulBase(partner_sk, .big)).toCompressedSec1() };
     var partner: musig2.NonceGenResult = undefined;
-    try musig2.nonceGen(&partner, &partner_sk, partner_pk.bytes, null, msg, null, &@as([32]u8, @as([32]u8, @splat(0x77))), io);
+    var partner_rand: [32]u8 = @splat(0x77);
+    try musig2.nonceGen(&partner, &partner_sk, partner_pk.bytes, null, msg, null, &partner_rand, io);
 
     for (cases) |case| {
         probe_sk = try bip340.SecretKey.fromBytes(case.sk);
@@ -234,7 +235,8 @@ test "STACKPROBE (audit 2026-10-08): no key or nonce residue on the dead stack a
         probe_pks = .{ pk, partner_pk };
         musig2.keySort(&probe_pks);
         var ng: musig2.NonceGenResult = undefined;
-        try musig2.nonceGen(&ng, &case.sk, pk.bytes, null, msg, null, &@as([32]u8, case.rand), io);
+        var rand = case.rand;
+        try musig2.nonceGen(&ng, &case.sk, pk.bytes, null, msg, null, &rand, io);
         probe_fresh = ng.secnonce;
         probe_ctx = .{ .aggnonce = try musig2.nonceAgg(&.{ ng.pubnonce, partner.pubnonce }), .pubkeys = &probe_pks, .msg = msg };
         const needles = try needlesFor(case.sk, probe_fresh);

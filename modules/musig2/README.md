@@ -77,6 +77,10 @@ const tweaks = [_]musig2.Tweak{.{ .tweak = tweak32, .is_xonly = true }};
 
 ```zig
 var result: musig2.NonceGenResult = undefined;
+var rand_prime: [32]u8 = undefined;
+try io.randomSecure(&rand_prime); // a new draw for every call
+// Zeroes `rand_prime`; a buffer passed again without a new draw is error.InvalidNonce
+// (the same rand' twice is the same secret nonce twice, and that gives away the key).
 try musig2.nonceGen(&result, &sk, pk_bytes, aggpk_xonly, msg, extra_in, &rand_prime, io);
 // result.secnonce: musig2.SecNonce  (LOCAL — never send over the wire; single-use, see SPEC.md)
 // result.pubnonce: musig2.PubNonce  (send to co-signers)
@@ -97,8 +101,8 @@ const ctx = musig2.SessionContext{ .aggnonce = aggnonce, .pubkeys = pubkeys, .ms
 // Tweaked session: same, plus .tweaks = &tweaks (defaults to none).
 // `sign` consumes the secnonce: it is zeroed on entry, whatever the outcome,
 // so a second `sign` with it is error.InvalidSecNonce (BIP327 / libsecp256k1).
-var secnonce = result.secnonce;
-const psig = try musig2.sign(&secnonce, &sk, ctx); // sk: bip340.SecretKey; -> musig2.PartialSignature
+// Sign from `result` itself: a copy of the secnonce would stay usable.
+const psig = try musig2.sign(&result.secnonce, &sk, ctx); // sk: bip340.SecretKey; -> musig2.PartialSignature
 ```
 
 **Partial signature verification** (`PartialSigVerify` — per-pubnonce/

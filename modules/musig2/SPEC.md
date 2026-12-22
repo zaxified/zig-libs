@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-08 · mutation 2026-11-25 (110/125, 15 eq) · src e7adee792415922d
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, MUSIG2_FUZZ; psig at 1/4, session at 1/20 of it) · ct 2026-09-09 (ctgrind; `detsign` <=192 in-file 2026-11-21, the `sign` classes plus the nonce-derivation verdicts; `sign` <=103 in-file since Zig 0.17.0, 2026-10-18: +2 = k256 `Fe.fromBytes`'s canonicity test inside `cpoint`'s `lift`, no longer folded into the identical check of `XOnlyPublicKey.fromBytes`, over the signer's own public key and public nonce that partial-signature self-verification parses -- public values)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, MUSIG2_FUZZ; psig at 1/4, session at 1/20 of it) · ct 2026-09-09 (ctgrind; `detsign` <=192 in-file 2026-11-21, the `sign` classes plus the nonce-derivation verdicts; `sign` <=103 in-file since Zig 0.17.0, 2026-10-18: +2 = k256 `Fe.fromBytes`'s canonicity test inside `cpoint`'s `lift`, no longer folded into the identical check of `XOnlyPublicKey.fromBytes`, over the signer's own public key and public nonce that partial-signature self-verification parses -- public values) · panic 2026-12-22 (every pub entry point read; reuse of `rand'` refused, `extra_in` length and hand-built `PartialSignature` made errors; 3 LOW noted)
 
 **Performance:** not measured
 
@@ -106,7 +106,10 @@ zkp's `musig_nonce_parity`, `_adapt` and `_extract_adaptor`; tested end to end i
   `bip340.sign`'s nonce derivation (tagged hash → `int(...) mod n` →
   `k·G`), with no parity ambiguity and no rogue-key surface. Byte-exact
   against all 4 official `nonce_gen_vectors.json` cases, including the
-  "every optional argument absent" case.
+  "every optional argument absent" case. It consumes `rand'` (`rand_prime: *[32]u8`): the buffer is zeroed on every
+  call and an all-zero one is `error.InvalidNonce`, because the same `rand'` with the same arguments is the same secret
+  nonce, and two partial signatures under it are the secret key. A copy the caller keeps, or a random source that
+  repeats itself, is out of its reach (libsecp256k1 zeroes `session_secrand32` for the same reason).
 - **`keySort` is real** — pure lexicographic byte-sort
   (`std.mem.sort`/`std.mem.order`), byte-exact against
   `key_sort_vectors.json`.
@@ -289,6 +292,17 @@ zkp's `musig_nonce_parity`, `_adapt` and `_extract_adaptor`; tested end to end i
   the enclosing burn zeroes the same bytes), 0 open. `SessionContext.adaptor`, `nonceNeedsNegation` and
   `partialSigVerifyAdaptor` had no test in the module; `kat_test.zig` now covers them.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`keySort`, `keyAgg`, `findInvalidPubkey`, `findInvalidPubNonce`,
+`KeyAggContext.applyTweak` / `getXonlyPubkey` / `getPlainPubkey`, `nonceGen`, `nonceAgg`, `getSessionValues`,
+`nonceNeedsNegation`, `findPubkeyIndex`, `sign`, `deterministicSign`, `partialSigVerify`, `partialSigVerifyAdaptor`,
+`partialSigAgg`, and the constructors and accessors of the wire types) was read for `assert` / `unreachable` on caller
+or peer values, unchecked arithmetic and nonce reuse. Fixed: `nonceGen` returned the same secret nonce for a random
+buffer passed twice, cast an `extra_in` length of 2^32 or more to `u32`, and `PartialSignature.toScalar` was
+`unreachable` for a hand-built value. `sign` zeroes the secnonce before its first check, on every path.
+`deterministicSign` keeps no nonce; its warning (last signer only) is BIP327's. Every accessor of a point validates it
+again. The remaining `unreachable` follow a check in the same function (the masked select between two canonical
+scalars, `k·G` for a nonzero `k`). Tests: `sweep:` in `src/kat_test.zig`.
+
 ## Anchoring
 
 **Anchor grade:** class B · oracle EXTERNAL
@@ -300,4 +314,6 @@ zkp's `musig_nonce_parity`, `_adapt` and `_extract_adaptor`; tested end to end i
 
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `partialSigAgg` does not compare `psigs.len` with the number of keys** — a missing or extra partial signature gives a signature that `bip340.verify` refuses.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): checking all `n` partial signatures with `partialSigVerify` is O(n²)** — each call derives the session values again; a cached `SessionValues` overload would make it O(n).
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `nonceGen` does not check that `pk` belongs to `sk`** — the mismatch is found by `sign` (`SecretKeyMismatch`), after the nonce exchange.

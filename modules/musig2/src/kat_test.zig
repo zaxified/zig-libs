@@ -161,7 +161,7 @@ test "KAT nonceGen: byte-exact secnonce/pubnonce against all 4 official vectors"
         const rand_prime = hexN(32, case.rand_);
 
         var result: musig2.NonceGenResult = undefined;
-        try musig2.nonceGen(&result, if (sk) |*s| s else null, pk, aggpk, msg, extra_in, &@as([32]u8, rand_prime), io);
+        try nonceGenCopy(&result, if (sk) |*s| s else null, pk, aggpk, msg, extra_in, rand_prime, io);
 
         try std.testing.expectEqualSlices(u8, &hexN(97, case.expected_secnonce), &result.secnonce.bytes);
         try std.testing.expectEqualSlices(u8, &hexN(66, case.expected_pubnonce), &result.pubnonce.bytes);
@@ -287,7 +287,7 @@ test "sign consumes the caller's secnonce: zeroed after a success AND after a fa
     const zero = @as([64]u8, @splat(0));
 
     var ng: musig2.NonceGenResult = undefined;
-    try musig2.nonceGen(&ng, &sk_bytes, pk.bytes, null, "msg", null, &@as([32]u8, @as([32]u8, @splat(0x31))), io);
+    try nonceGenCopy(&ng, &sk_bytes, pk.bytes, null, "msg", null, @splat(0x31), io);
     const ctx = musig2.SessionContext{ .aggnonce = try musig2.nonceAgg(&.{ng.pubnonce}), .pubkeys = &pks, .msg = "msg" };
     _ = try musig2.sign(&ng.secnonce, &sk, ctx);
     try std.testing.expectEqualSlices(u8, &zero, ng.secnonce.bytes[0..64]);
@@ -296,7 +296,7 @@ test "sign consumes the caller's secnonce: zeroed after a success AND after a fa
 
     // A FAILED attempt consumes it too: the signer is not in this session.
     var ng2: musig2.NonceGenResult = undefined;
-    try musig2.nonceGen(&ng2, &sk_bytes, pk.bytes, null, "msg", null, &@as([32]u8, @as([32]u8, @splat(0x32))), io);
+    try nonceGenCopy(&ng2, &sk_bytes, pk.bytes, null, "msg", null, @splat(0x32), io);
     const stranger = musig2.PlainPublicKey{ .bytes = (try k256.Secp256k1.combMulBase(@as([32]u8, @splat(0x6B)), .big)).toCompressedSec1() };
     const wrong = musig2.SessionContext{ .aggnonce = ctx.aggnonce, .pubkeys = &.{stranger}, .msg = "msg" };
     try std.testing.expectError(error.PubkeyNotInSession, musig2.sign(&ng2.secnonce, &sk, wrong));
@@ -307,7 +307,7 @@ test "sign consumes the caller's secnonce: zeroed after a success AND after a fa
 test "partialSigVerify: a signer index outside either list is an error, not a panic" {
     const pk = musig2.PlainPublicKey{ .bytes = (try k256.Secp256k1.combMulBase(@as([32]u8, @splat(0x5A)), .big)).toCompressedSec1() };
     var ng: musig2.NonceGenResult = undefined;
-    try musig2.nonceGen(&ng, null, pk.bytes, null, "m", null, &@as([32]u8, @as([32]u8, @splat(0x33))), std.testing.io);
+    try nonceGenCopy(&ng, null, pk.bytes, null, "m", null, @splat(0x33), std.testing.io);
     const psig = try musig2.PartialSignature.fromBytes(@as([32]u8, @splat(1)));
     try std.testing.expectError(error.InvalidPublicKey, musig2.partialSigVerify(psig, &.{ng.pubnonce}, &.{pk}, &.{}, "m", 1));
     // Two keys, one nonce: index 1 is inside `pubkeys` and outside `pubnonces`.
@@ -341,7 +341,7 @@ test "sign REJECTS a secnonce bound to a DIFFERENT signer's pubkey (SecretKeyMis
     // secnonce is bound to pk_a (via nonceGen's `pk` argument)...
     const rand_prime = @as([32]u8, @splat(0xCC));
     var ng: musig2.NonceGenResult = undefined;
-    try musig2.nonceGen(&ng, &sk_a_bytes, pk_a.bytes, null, "msg", null, &@as([32]u8, rand_prime), io);
+    try nonceGenCopy(&ng, &sk_a_bytes, pk_a.bytes, null, "msg", null, rand_prime, io);
 
     // ...but sign is called with sk_b — a genuine mismatch.
     const pks = [_]musig2.PlainPublicKey{ pk_a, pk_b };
@@ -369,7 +369,7 @@ test "sign refuses when the session lists the signer's x with the other parity" 
     const other = (try std_ecc.basePoint.mul(@as([32]u8, @splat(0x22)), .big)).toCompressedSec1();
 
     var ng: musig2.NonceGenResult = undefined;
-    try musig2.nonceGen(&ng, &sk_bytes, own, null, "msg", null, &@as([32]u8, @as([32]u8, @splat(0xCC))), io);
+    try nonceGenCopy(&ng, &sk_bytes, own, null, "msg", null, @splat(0xCC), io);
     const aggnonce = try musig2.nonceAgg(&.{ng.pubnonce});
     const pks = [_]musig2.PlainPublicKey{ try .fromBytes(flipped), try .fromBytes(other) };
     const ctx = musig2.SessionContext{ .aggnonce = aggnonce, .pubkeys = &pks, .msg = "msg" };
@@ -696,7 +696,7 @@ test "end-to-end: 3 signers, nonceGen→nonceAgg→sign→partialSigVerify→par
         var rand_prime = @as([32]u8, @splat(0xA7)); // per-signer distinct nonce randomness
         rand_prime[0] = @intCast(i);
         var ng: musig2.NonceGenResult = undefined;
-        try musig2.nonceGen(&ng, &sk_bytes, pks[i].bytes, null, msg, null, &@as([32]u8, rand_prime), io);
+        try nonceGenCopy(&ng, &sk_bytes, pks[i].bytes, null, msg, null, rand_prime, io);
         secnonces[i] = ng.secnonce;
         pubnonces[i] = ng.pubnonce;
     }
@@ -742,7 +742,7 @@ test "end-to-end: 3 signers with an x-only (Taproot-style) tweak — aggregate v
         var rand_prime = @as([32]u8, @splat(0xC3)); // per-signer distinct nonce randomness
         rand_prime[0] = @intCast(i);
         var ng: musig2.NonceGenResult = undefined;
-        try musig2.nonceGen(&ng, &sk_bytes, pks[i].bytes, null, msg, null, &@as([32]u8, rand_prime), io);
+        try nonceGenCopy(&ng, &sk_bytes, pks[i].bytes, null, msg, null, rand_prime, io);
         secnonces[i] = ng.secnonce;
         pubnonces[i] = ng.pubnonce;
     }
@@ -983,7 +983,7 @@ test "deterministicSign: the partial signature completes a session with the othe
     const aggpk = agg.getXonlyPubkey();
 
     var na: musig2.NonceGenResult = undefined;
-    try musig2.nonceGen(&na, &sk_a.bytes, pk_a, aggpk, msg, null, &@as([32]u8, @splat(0x33)), std.testing.io);
+    try nonceGenCopy(&na, &sk_a.bytes, pk_a, aggpk, msg, null, @splat(0x33), std.testing.io);
     var det: musig2.DeterministicSignResult = undefined;
     try musig2.deterministicSign(&det, &sk_b, &na.pubnonce.bytes, &pks, &.{}, msg, null);
     const aggnonce = try musig2.nonceAgg(&.{ na.pubnonce, det.pubnonce });
@@ -1012,7 +1012,7 @@ test "mutation 2026-11-25: SessionContext.adaptor adds T to the final nonce, non
         sks[i] = try bip340.SecretKey.fromBytes(sk_bytes);
         pks[i] = try musig2.PlainPublicKey.fromBytes((try Secp256k1.combMulBase(sk_bytes, .big)).toCompressedSec1());
         var ng: musig2.NonceGenResult = undefined;
-        try musig2.nonceGen(&ng, &sk_bytes, pks[i].bytes, null, msg, null, &@as([32]u8, @splat(@intCast(0x60 + i))), io);
+        try nonceGenCopy(&ng, &sk_bytes, pks[i].bytes, null, msg, null, @splat(@intCast(0x60 + i)), io);
         secnonces[i] = ng.secnonce;
         pubnonces[i] = ng.pubnonce;
     }
@@ -1051,4 +1051,63 @@ test "mutation 2026-11-25: SessionContext.adaptor adds T to the final nonce, non
     try musig2.partialSigVerifyAdaptor(psig, &pubnonces, &pks, &.{}, msg, T, 0);
     try std.testing.expectError(error.InvalidPartialSignature, musig2.partialSigVerify(psig, &pubnonces, &pks, &.{}, msg, 0));
     try std.testing.expectError(error.InvalidPartialSignature, musig2.partialSigVerifyAdaptor(psig, &pubnonces, &pks, &.{}, msg, null, 0));
+}
+
+/// `nonceGen` over a mutable copy of `rand` (it zeroes its argument).
+fn nonceGenCopy(out: *musig2.NonceGenResult, sk: ?*const [32]u8, pk: [33]u8, aggpk: ?[32]u8, msg: ?[]const u8, extra_in: ?[]const u8, rand: [32]u8, io: std.Io) !void {
+    var r = rand;
+    try musig2.nonceGen(out, sk, pk, aggpk, msg, extra_in, &r, io);
+    try std.testing.expect(std.mem.allEqual(u8, &r, 0));
+}
+
+test "sweep: nonceGen consumes rand', and a second call with the same buffer is refused" {
+    const io = std.testing.io;
+    const sk_bytes: [32]u8 = @splat(0x5A);
+    const pk = (try k256.Secp256k1.combMulBase(sk_bytes, .big)).toCompressedSec1();
+    inline for (.{ true, false }) |with_sk| {
+        const sk: ?*const [32]u8 = if (with_sk) &sk_bytes else null;
+        var rand: [32]u8 = @splat(0x31);
+        var first: musig2.NonceGenResult = undefined;
+        try musig2.nonceGen(&first, sk, pk, null, "msg", null, &rand, io);
+        try std.testing.expect(std.mem.allEqual(u8, &rand, 0));
+        // Were it accepted, this call would return the nonce pair of a fixed,
+        // publicly known rand': the same one at every signer with this bug.
+        var second: musig2.NonceGenResult = undefined;
+        try std.testing.expectError(error.InvalidNonce, musig2.nonceGen(&second, sk, pk, null, "msg", null, &rand, io));
+        try std.testing.expect(std.mem.allEqual(u8, &second.secnonce.bytes, 0));
+        try std.testing.expect(std.mem.allEqual(u8, &rand, 0));
+    }
+    // One set bit anywhere is a value, not "zero".
+    for (0..32) |i| {
+        var rand: [32]u8 = @splat(0);
+        rand[i] = 0x80;
+        var r: musig2.NonceGenResult = undefined;
+        try musig2.nonceGen(&r, null, pk, null, null, null, &rand, io);
+        try std.testing.expect(std.mem.allEqual(u8, &rand, 0));
+    }
+}
+
+test "sweep: nonceGen refuses an extra_in of 2^32 bytes, and consumes rand' there too" {
+    if (@sizeOf(usize) < 8) return error.SkipZigTest;
+    const pk = (try k256.Secp256k1.combMulBase(@as([32]u8, @splat(0x5A)), .big)).toCompressedSec1();
+    // Only the length is looked at: nothing of this slice may be read.
+    const one = [1]u8{0};
+    const huge = @as([*]const u8, &one)[0 .. @as(usize, 1) << 32];
+    var rand: [32]u8 = @splat(0x31);
+    var r: musig2.NonceGenResult = undefined;
+    try std.testing.expectError(error.ExtraInputTooLong, musig2.nonceGen(&r, null, pk, null, null, huge, &rand, std.testing.io));
+    try std.testing.expect(std.mem.allEqual(u8, &rand, 0));
+    try std.testing.expect(std.mem.allEqual(u8, &r.secnonce.bytes, 0));
+}
+
+test "sweep: a hand-built PartialSignature at or above the group order is an error, not undefined" {
+    const n_be = hexN(32, "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEBAAEDCE6AF48A03BBFD25E8CD0364141");
+    for ([_][32]u8{ n_be, @splat(0xff) }) |bytes| {
+        const ps: musig2.PartialSignature = .{ .bytes = bytes };
+        try std.testing.expectError(error.InvalidPartialSignature, ps.toScalar());
+    }
+    var below = n_be;
+    below[31] -= 1;
+    const top: musig2.PartialSignature = .{ .bytes = below };
+    try std.testing.expectEqualSlices(u8, &below, &(try top.toScalar()).toBytes(.big));
 }

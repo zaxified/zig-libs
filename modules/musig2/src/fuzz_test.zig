@@ -191,6 +191,7 @@ fn fuzzSession(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
     for (0..n) |i| {
         var rand: [32]u8 = undefined;
         for (&rand) |*x| x.* = k.byte();
+        rand[0] |= 1; // all zero is refused, and is what an exhausted corpus input gives
         const sk_bytes = sks[i].bytes;
         try musig2.nonceGen(&ngs[i], &sk_bytes, pks[i].bytes, null, msg, null, &rand, io);
         pns[i] = ngs[i].pubnonce;

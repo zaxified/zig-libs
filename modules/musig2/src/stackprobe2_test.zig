@@ -15,7 +15,14 @@ const P = sp.Probe(.{ .window = 64 * 1024 });
 
 var sk: [32]u8 = undefined;
 var rand_prime: [32]u8 = undefined;
+var rand_in: [32]u8 = undefined;
 var result: musig2.NonceGenResult = undefined;
+
+/// `nonceGen` zeroes its `rand'`; `rand_prime` stays whole as the needle.
+fn nonceGenRefilled(sk_ptr: ?*const [32]u8, pk: [33]u8, msg: ?[]const u8) musig2.NonceGenError!void {
+    rand_in = rand_prime;
+    return musig2.nonceGen(&result, sk_ptr, pk, null, msg, null, &rand_in, std.testing.io);
+}
 
 test "STACKPROBE: no key or nonce residue after nonceGen" {
     try sp.skipUnlessOptimized();
@@ -28,6 +35,6 @@ test "STACKPROBE: no key or nonce residue after nonceGen" {
     const k12: []const u8 = std.mem.asBytes(&result.secnonce)[0..64];
     const secrets = [_][]const u8{ &sk, &rand_prime, k12 };
 
-    _ = try P.run("nonceGen", musig2.nonceGen, .{ &result, @as(?*const [32]u8, &sk), pk, @as(?[32]u8, null), @as(?[]const u8, "msg"), @as(?[]const u8, null), @as(*const [32]u8, &rand_prime), std.testing.io }, &secrets, .{});
-    _ = try P.run("nonceGen no sk", musig2.nonceGen, .{ &result, @as(?*const [32]u8, null), pk, @as(?[32]u8, null), @as(?[]const u8, null), @as(?[]const u8, null), @as(*const [32]u8, &rand_prime), std.testing.io }, &secrets, .{});
+    _ = try P.run("nonceGen", nonceGenRefilled, .{ @as(?*const [32]u8, &sk), pk, @as(?[]const u8, "msg") }, &secrets, .{});
+    _ = try P.run("nonceGen no sk", nonceGenRefilled, .{ @as(?*const [32]u8, null), pk, @as(?[]const u8, null) }, &secrets, .{});
 }

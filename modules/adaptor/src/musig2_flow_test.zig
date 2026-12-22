@@ -41,8 +41,11 @@ fn runFlow(seed: u8, tweaks: []const musig2.Tweak, parities: *[2]usize) !void {
 
     var na: musig2.NonceGenResult = undefined;
     var nb: musig2.NonceGenResult = undefined;
-    try musig2.nonceGen(&na, &sk_a.bytes, pks[0].bytes, aggpk, &msg, null, &@as([32]u8, @splat(seed +% 3)), testing.io);
-    try musig2.nonceGen(&nb, &sk_b.bytes, pks[1].bytes, aggpk, &msg, null, &@as([32]u8, @splat(seed +% 4)), testing.io);
+    // Fresh randomness per call; `nonceGen` zeroes it (and refuses all zero).
+    var rand_a: [32]u8 = @splat(seed +% 3);
+    var rand_b: [32]u8 = @splat(seed +% 4);
+    try musig2.nonceGen(&na, &sk_a.bytes, pks[0].bytes, aggpk, &msg, null, &rand_a, testing.io);
+    try musig2.nonceGen(&nb, &sk_b.bytes, pks[1].bytes, aggpk, &msg, null, &rand_b, testing.io);
     const pubnonces = [_]musig2.PubNonce{ na.pubnonce, nb.pubnonce };
     const ctx: musig2.SessionContext = .{
         .aggnonce = try musig2.nonceAgg(&pubnonces),
