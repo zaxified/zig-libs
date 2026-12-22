@@ -100,7 +100,7 @@ const Tape = struct {
             t.version[t.n] = v;
             t.n += 1;
         }
-        return !(kind == 'd' and v == t.stop_after);
+        return !(kind == 'd' and t.stop_after != 0 and v == t.stop_after);
     }
 
     fn observer(t: *Tape) pgmigrate.Options.Observer {
@@ -126,6 +126,8 @@ const Runner = struct {
     barrier: ?*std.atomic.Value(u32) = null,
     together: u32 = 0,
     observer: ?pgmigrate.Options.Observer = null,
+    repeatable: []const Migration = &.{},
+    values: []const pgmigrate.Placeholder = &.{},
     applied: u32 = 0,
     err: ?anyerror = null,
     fault: pgmigrate.Fault = .{},
@@ -140,7 +142,7 @@ const Runner = struct {
             _ = b.fetchAdd(1, .acq_rel);
             while (b.load(.acquire) < r.together) std.atomic.spinLoopHint();
         }
-        var o: pgmigrate.Options = .{ .observer = r.observer };
+        var o: pgmigrate.Options = .{ .observer = r.observer, .repeatable = r.repeatable, .placeholders = .{ .values = r.values } };
         if (r.component) |name| o.component = name;
         r.applied = pgmigrate.apply(c, r.migrations, o, &r.fault) catch |e| {
             r.err = e;
@@ -318,6 +320,213 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         check((try pgmigrate.inspect(c, &second, .{ .table = "my \"history\"" })).state == .current, "quoted names, read", .{});
         try exec(c, "SET search_path = nowhere");
         expectErr(error.NoSchema, pgmigrate.inspect(c, &second, .{}), "no schema");
+    }
+
+    step("target");
+    {
+        // Flyway's `target`: stops at N, a later apply goes on, below the database's version is nothing
+        const c = try x.fresh("target");
+        defer c.close();
+        check(try pgmigrate.apply(c, &files, .{ .target = 2 }, &fault) == 2, "target 2", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history") == 2, "target 2: rows", .{});
+        check(try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'a_t'") == 0, "target 2: the third ran", .{});
+        check((try pgmigrate.inspect(c, &files, .{ .target = 2 })).state == .current, "target 2: current", .{});
+        check((try pgmigrate.inspect(c, &files, .{})).state.pending == 1, "target 2: one waits", .{});
+        check(try pgmigrate.apply(c, &files, .{ .target = 1 }, &fault) == 0, "a target below the database", .{});
+        check(try pgmigrate.apply(c, &files, .{ .target = 0 }, &fault) == 0, "target 0", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history") == 2, "below: rows", .{});
+        check(try pgmigrate.apply(c, &files, .{ .target = 99 }, &fault) == 1, "a target past the list continues", .{});
+        check(try count(c, "SELECT count(*) FROM pg_index WHERE indexrelid = 'a_t'::regclass AND indisvalid") == 1, "the third, after the target", .{});
+        check((try pgmigrate.inspect(c, &files, .{})).state == .current, "target: all done", .{});
+    }
+
+    step("placeholders");
+    {
+        // Flyway's placeholders: the replaced text runs (in a transaction and outside one), the checksum is of the file as written
+        const c = try x.fresh("placeholders");
+        defer c.close();
+        const fs = pgmigrate.list(&.{
+            .{ .file = "0001_a.sql", .sql = "CREATE SCHEMA ${s};\nCREATE TABLE ${S}.t (id int, note text DEFAULT '${note}')" },
+            .{ .file = "0002_i.sql", .sql = "-- pgmigrate: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS t_${ix} ON ${s}.t (id)" },
+        });
+        const vals = [_]pgmigrate.Placeholder{ .{ .name = "s", .value = "app" }, .{ .name = "note", .value = "plain" }, .{ .name = "ix", .value = "id" } };
+        // one without a value stops the run before anything is done
+        expectErr(error.UnknownPlaceholder, pgmigrate.apply(c, &fs, .{ .placeholders = .{ .values = vals[0..2] } }, &fault), "an unknown placeholder");
+        check(fault.version == 2 and std.mem.eql(u8, fault.message(), "${ix}"), "unknown placeholder fault: {d} {s}", .{ fault.version, fault.message() });
+        check(try count(c, "SELECT count(*) FROM pg_namespace WHERE nspname = 'app'") == 0 and try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'schema_history'") == 0, "unknown placeholder: something was done", .{});
+        check(try pgmigrate.apply(c, &fs, .{ .placeholders = .{ .values = &vals } }, &fault) == 2, "placeholders applied", .{});
+        check(try count(c, "SELECT count(*) FROM app.t") == 0, "the table of the replaced name", .{});
+        check(try count(c, "SELECT count(*) FROM pg_index WHERE indexrelid = 'app.t_id'::regclass AND indisvalid") == 1, "the index outside a transaction", .{});
+        check(try count(c, "SELECT count(*) FROM pg_attrdef d WHERE d.adrelid = 'app.t'::regclass AND pg_get_expr(d.adbin, d.adrelid) = '''plain''::text'") == 1, "a value in a string", .{});
+        var sums: [64]u8 = undefined;
+        const got = try textInto(c, &sums, "SELECT checksum FROM schema_history WHERE version = 1");
+        check(std.mem.eql(u8, got, &fs[0].checksum()), "the checksum is of the file as written: {s}", .{got});
+        // another value is no difference
+        const other = [_]pgmigrate.Placeholder{ .{ .name = "s", .value = "zz" }, .{ .name = "note", .value = "n" }, .{ .name = "ix", .value = "q" } };
+        check((try pgmigrate.inspect(c, &fs, .{ .placeholders = .{ .values = &other } })).state == .current, "another value: current", .{});
+        check(try pgmigrate.apply(c, &fs, .{ .placeholders = .{ .values = &other } }, &fault) == 0, "another value: nothing to do", .{});
+        // none passed: the text is the server's to read (`${` is a syntax error there)
+        const c2 = try x.fresh("placeholders_off");
+        defer c2.close();
+        expectErr(error.ServerError, pgmigrate.apply(c2, &fs, .{}, &fault), "no placeholders passed");
+        check(fault.version == 1 and std.mem.eql(u8, &fault.sqlstate, "42601"), "no placeholders: {d} {s}", .{ fault.version, fault.sqlstate });
+    }
+
+    step("code");
+    {
+        // a version that is a function: inside the version's transaction, rolled back with its row when it fails
+        const c = try x.fresh("code");
+        defer c.close();
+        const Probe = struct {
+            var in_tx: bool = false;
+            var fail: bool = true;
+            fn fix(_: ?*anyopaque, conn: *Conn) anyerror!void {
+                in_tx = conn.transactionStatus() == .in_transaction;
+                _ = try conn.exec("UPDATE prices SET amount = amount * 2", .{});
+                _ = try conn.exec("INSERT INTO prices VALUES (7)", .{});
+                if (fail) return error.NotToday;
+            }
+            fn broken(_: ?*anyopaque, conn: *Conn) anyerror!void {
+                _ = try conn.exec("INSERT INTO prices VALUES (8)", .{});
+                _ = try conn.exec("INSERT INTO nowhere VALUES (1)", .{});
+            }
+        };
+        const base = pgmigrate.list(&.{
+            .{ .file = "0001_prices.sql", .sql = "CREATE TABLE prices (amount int); INSERT INTO prices VALUES (1), (2)" },
+            .{ .file = "0002_double.code", .code = .{ .func = Probe.fix, .identity = "double 1" } },
+            .{ .file = "0003_after.sql", .sql = "CREATE TABLE after (id int)" },
+        });
+        expectErr(error.CodeFailed, pgmigrate.apply(c, &base, .{}, &fault), "a code version that fails");
+        check(fault.version == 2 and fault.code_error != null and std.mem.eql(u8, fault.code_error.?, "NotToday"), "code fault: {d}", .{fault.version});
+        check(Probe.in_tx, "the code ran outside a transaction", .{});
+        check(try count(c, "SELECT count(*) FROM prices") == 2 and try count(c, "SELECT sum(amount) FROM prices") == 3, "the work of the failed code stayed", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history") == 1, "the row of the failed code stayed", .{});
+        // a server error inside the code is the server's
+        var broken = base;
+        broken[1].code.?.func = Probe.broken;
+        expectErr(error.ServerError, pgmigrate.apply(c, &broken, .{}, &fault), "a server error in the code");
+        check(fault.version == 2 and std.mem.eql(u8, &fault.sqlstate, "42P01"), "code server error: {d} {s}", .{ fault.version, fault.sqlstate });
+        check(try count(c, "SELECT count(*) FROM prices") == 2, "the insert before the server error stayed", .{});
+        // mended: committed with its row, and the file after it runs
+        Probe.fail = false;
+        check(try pgmigrate.apply(c, &base, .{}, &fault) == 2, "the mended code", .{});
+        check(try count(c, "SELECT sum(amount) FROM prices") == 13 and try count(c, "SELECT count(*) FROM prices") == 3, "the work of the code", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history WHERE version = 2 AND name = 'double' AND checksum = encode(sha256('double 1'), 'hex')") == 1, "the code's row", .{});
+        check(try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'after'") == 1, "the file after the code", .{});
+        var changed = base;
+        changed[1].code.?.identity = "double 2";
+        check((try pgmigrate.inspect(c, &changed, .{})).state.differs.version == 2, "a changed identity", .{});
+    }
+
+    step("repeatable");
+    {
+        // Flyway's repeatable migrations: after the versions, again when the text changes, each run a row
+        const c = try x.fresh("rep");
+        defer c.close();
+        const vs = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "CREATE TABLE a (id int, note text)" }});
+        const rs = pgmigrate.listRepeatable(&.{
+            .{ .file = "R__view.sql", .sql = "CREATE OR REPLACE VIEW av AS SELECT ${col} AS c FROM a" },
+            .{ .file = "R__fn.sql", .sql = "CREATE OR REPLACE FUNCTION af() RETURNS int LANGUAGE sql AS 'SELECT 1'" },
+        });
+        var vals = [_]pgmigrate.Placeholder{.{ .name = "col", .value = "1" }};
+        var o: pgmigrate.Options = .{ .repeatable = &rs, .placeholders = .{ .values = &vals }, .app_version = "9.9" };
+        const before = try pgmigrate.inspect(c, &vs, o);
+        check(before.state == .pending and before.repeatable_pending == 2, "repeatable before: {any} {d}", .{ before.state, before.repeatable_pending });
+        var tape: Tape = .{};
+        o.observer = tape.observer();
+        check(try pgmigrate.apply(c, &vs, o, &fault) == 1, "repeatable: the versions", .{});
+        var sbuf: [32]u8 = undefined;
+        check(std.mem.eql(u8, tape.story(&sbuf), "a1d1a0d0a0d0"), "repeatable events: {s}", .{tape.story(&sbuf)});
+        o.observer = null;
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable WHERE component = 'main' AND length(checksum) = 64 AND applied_by = 'postgres' AND millis >= 0 AND app_version = '9.9'") == 2, "repeatable rows", .{});
+        check(try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av'") == 1 and try count(c, "SELECT af()") == 1, "repeatable objects", .{});
+        check(try count(c, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'schema_history'") == 9, "the history table changed", .{});
+        check(try count(c, "SELECT count(*) FROM information_schema.table_privileges WHERE table_name = 'schema_history_repeatable' AND grantee = 'PUBLIC' AND privilege_type = 'SELECT'") == 1, "grant on the table of runs", .{});
+        check(try count(c, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'schema_history_repeatable' AND column_name = 'id' AND is_identity = 'YES'") == 1, "identity id", .{});
+        check(try count(c, "SELECT count(*) FROM pg_indexes WHERE tablename = 'schema_history_repeatable' AND indexdef LIKE '%(component, name, id)%'") == 1, "index on component, name, id", .{});
+        check((try pgmigrate.inspect(c, &vs, o)).repeatable_pending == 0, "repeatable: nothing due", .{});
+        check(try pgmigrate.apply(c, &vs, o, &fault) == 0 and try count(c, "SELECT count(*) FROM schema_history_repeatable") == 2, "repeatable: not again", .{});
+        // a changed value of a placeholder runs the one that holds it, and the old row stays
+        vals[0].value = "2";
+        check((try pgmigrate.inspect(c, &vs, o)).repeatable_pending == 1, "repeatable: another value", .{});
+        _ = try pgmigrate.apply(c, &vs, o, &fault);
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 3 and try count(c, "SELECT count(*) FROM schema_history_repeatable WHERE name = 'view'") == 2, "repeatable: appended", .{});
+        check(try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av' AND definition LIKE '%2%'") == 1, "repeatable: the new text ran", .{});
+        // the latest row of a name is its state
+        check((try pgmigrate.inspect(c, &vs, o)).repeatable_pending == 0, "repeatable: the latest row decides", .{});
+        vals[0].value = "1";
+        check((try pgmigrate.inspect(c, &vs, o)).repeatable_pending == 1, "repeatable: the old value is a change again", .{});
+        vals[0].value = "2";
+        // one that fails rolls back with its row; the versions and the other repeatable stay
+        var bad = rs;
+        bad[1].sql = "CREATE OR REPLACE VIEW av AS SELECT nope FROM a";
+        o.repeatable = &bad;
+        expectErr(error.ServerError, pgmigrate.apply(c, &vs, o, &fault), "a failing repeatable");
+        check(fault.version == 0 and fault.migration != null and std.mem.eql(u8, fault.migration.?.name, "view") and std.mem.eql(u8, &fault.sqlstate, "42703"), "repeatable fault: {s}", .{fault.sqlstate});
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 3 and try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av' AND definition LIKE '%2%'") == 1, "repeatable: the failed one stayed", .{});
+        // a database whose history was made without them: the history is as it was, the table of runs comes
+        const c2 = try x.fresh("rep_late");
+        defer c2.close();
+        check(try pgmigrate.apply(c2, &vs, .{}, &fault) == 1, "late: the versions", .{});
+        check(try count(c2, "SELECT count(*) FROM pg_class WHERE relname = 'schema_history_repeatable'") == 0, "late: a table of runs without a use", .{});
+        o.repeatable = &rs;
+        vals[0].value = "1";
+        check(try pgmigrate.apply(c2, &vs, o, &fault) == 0, "late: apply", .{});
+        check(try count(c2, "SELECT count(*) FROM schema_history_repeatable") == 2, "late: the runs", .{});
+        // the target does not hold them back
+        const c3 = try x.fresh("rep_target");
+        defer c3.close();
+        const v2 = pgmigrate.list(&.{
+            .{ .file = "0001_a.sql", .sql = "CREATE TABLE a (id int, note text)" },
+            .{ .file = "0002_b.sql", .sql = "CREATE TABLE b (id int)" },
+        });
+        check(try pgmigrate.apply(c3, &v2, .{ .target = 1, .repeatable = &rs, .placeholders = .{ .values = &vals } }, &fault) == 1, "rep target", .{});
+        check(try count(c3, "SELECT count(*) FROM schema_history_repeatable") == 2 and try count(c3, "SELECT count(*) FROM pg_class WHERE relname = 'b'") == 0, "the target and the repeatable", .{});
+        // 10 programs at once: each repeatable file runs once
+        const c4 = try x.fresh("rep_many");
+        defer c4.close();
+        var runners: [10]Runner = undefined;
+        var threads: [10]std.Thread = undefined;
+        for (&runners, &threads) |*r, *t| {
+            r.* = .{ .port = server.port, .gpa = gpa, .io = io, .db = "rep_many", .migrations = &vs, .repeatable = &rs, .values = &vals };
+            t.* = try std.Thread.spawn(.{}, Runner.run, .{r});
+        }
+        for (&runners, &threads) |*r, t| {
+            t.join();
+            if (r.err) |e| check(false, "a repeatable runner: {t} {s}", .{ e, r.fault.message() });
+        }
+        check(try count(c4, "SELECT count(*) FROM schema_history_repeatable") == 2, "10 programs: runs {d}", .{try count(c4, "SELECT count(*) FROM schema_history_repeatable")});
+    }
+
+    step("repeatable script");
+    {
+        // the script for psql: a repeatable file runs when its latest row has another checksum, so a second run changes nothing
+        const c = try x.fresh("rep_script");
+        defer c.close();
+        const vs = pgmigrate.list(&.{.{ .file = "0001_a.sql", .sql = "CREATE TABLE a (id int)" }});
+        const rs = pgmigrate.listRepeatable(&.{.{ .file = "R__view.sql", .sql = "CREATE OR REPLACE VIEW av AS SELECT ${col} AS c FROM a" }});
+        const vals = [_]pgmigrate.Placeholder{.{ .name = "col", .value = "1" }};
+        var text: std.Io.Writer.Allocating = .init(gpa);
+        defer text.deinit();
+        try pgmigrate.writeScript(&text.writer, &vs, 0, .{ .repeatable = &rs, .placeholders = .{ .values = &vals } });
+        const path = ".zig-cache/pgmigrate-interop-rep.sql";
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text.written() });
+        defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+        var pbuf: [80]u8 = undefined;
+        const dest = try std.mem.print(&pbuf, "{s}:/tmp/r.sql", .{server.id[0..12]});
+        gpa.free(try run(gpa, io, env, &.{ "podman", "cp", path, dest }));
+        var port_buf: [8]u8 = undefined;
+        const psql = [_][]const u8{ "podman", "exec", server.id[0..12], "psql", "-X", "-q", "-h", "127.0.0.1", "-p", try std.mem.print(&port_buf, "{d}", .{server.port}), "-U", "postgres", "-d", "rep_script", "-f", "/tmp/r.sql" };
+        gpa.free(try run(gpa, io, env, &psql));
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 1 and try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av'") == 1, "the script's repeatable", .{});
+        check((try pgmigrate.inspect(c, &vs, .{ .repeatable = &rs, .placeholders = .{ .values = &vals } })).repeatable_pending == 0, "the script's checksum is the module's", .{});
+        // the versions part stops a second run (as before), so the run of the repeatable part alone is tried with the versions skipped
+        text.clearRetainingCapacity();
+        try pgmigrate.writeScript(&text.writer, &vs, 1, .{ .repeatable = &rs, .placeholders = .{ .values = &vals } });
+        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = text.written() });
+        gpa.free(try run(gpa, io, env, &.{ "podman", "cp", path, dest }));
+        gpa.free(try run(gpa, io, env, &psql));
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 1, "a second run of the script ran the repeatable again", .{});
     }
 
     step("50 programs");

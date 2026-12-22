@@ -182,3 +182,114 @@ test "the holder of the lock: the columns of the question become the texts, cut 
     try testing.expect(pgmigrate.Holder.fromColumns(&.{ "5", "x", "", "", "", "" }).found());
     try testing.expect((pgmigrate.Holder{}).pid == 0);
 }
+
+// ---- placeholders ----------------------------------------------------------
+
+const Placeholders = pgmigrate.Placeholders;
+
+fn expand(text: []const u8, p: Placeholders) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    errdefer out.deinit();
+    try pgmigrate.replacePlaceholders(&out.writer, text, p, null);
+    return out.toOwnedSlice();
+}
+
+fn expandIs(want: []const u8, text: []const u8, p: Placeholders) !void {
+    const got = try expand(text, p);
+    defer testing.allocator.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+fn unknownIs(want: []const u8, text: []const u8, p: Placeholders) !void {
+    var name: []const u8 = "";
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    try testing.expectError(error.UnknownPlaceholder, pgmigrate.replacePlaceholders(&out.writer, text, p, &name));
+    try testing.expectEqualStrings(want, name);
+}
+
+const vals: Placeholders = .{ .values = &.{
+    .{ .name = "schema", .value = "app" },
+    .{ .name = "Empty", .value = "" },
+    .{ .name = "self", .value = "${schema}" },
+    .{ .name = "wide", .value = "\xC3\xA9\xE2\x82\xAC" },
+} };
+
+test "placeholders: off when no value is passed, the text goes through byte for byte" {
+    try expandIs("SELECT '${x}', ${", "SELECT '${x}', ${", .{});
+    try expandIs("a ${schema} b", "a ${schema} b", .{ .prefix = "<<", .suffix = ">>" });
+}
+
+test "placeholders: replaced, any case, next to each other, empty, not scanned again" {
+    try expandIs("CREATE TABLE app.t (a int)", "CREATE TABLE ${schema}.t (a int)", vals);
+    try expandIs("app app app", "${schema} ${SCHEMA} ${ScHeMa}", vals);
+    try expandIs("appapp", "${schema}${schema}", vals);
+    try expandIs("ab", "a${empty}b", vals);
+    // the value is inserted as it stands
+    try expandIs("${schema}", "${self}", vals);
+    try expandIs("\xC3\xA9\xE2\x82\xAC\xC3\xA9\xE2\x82\xAC", "${wide}${wide}", vals);
+    // a later value of the same name wins (Flyway's map is filled in order)
+    try expandIs("two", "${n}", .{ .values = &.{ .{ .name = "n", .value = "one" }, .{ .name = "N", .value = "two" } } });
+    // the text around is left alone
+    try expandIs("$ { } $$ {schema} $app", "$ { } $$ {schema} $${schema}", vals);
+    try expandIs("", "", vals);
+}
+
+test "placeholders: an unknown name is an error, comments and strings too, and so is a prefix without a suffix" {
+    try unknownIs("nope", "a ${nope} b", vals);
+    try unknownIs("nope", "-- ${nope}\nSELECT 1", vals);
+    try unknownIs("nope", "SELECT '${schema}', '${nope}'", vals);
+    try unknownIs("", "${}", vals);
+    try unknownIs("schema ", "${schema }", vals);
+    // a name is not trimmed, and a nested one is cut at the first suffix
+    try unknownIs("a${schema", "${a${schema}}", vals);
+    try unknownIs("schema", "x ${schema", vals);
+    try unknownIs("", "x ${", vals);
+    // nothing after the unknown one is looked at
+    try unknownIs("first", "${first} ${second}", vals);
+}
+
+test "placeholders: another prefix and suffix, the literal default is then text" {
+    const p: Placeholders = .{ .values = vals.values, .prefix = "{{", .suffix = "}}" };
+    try expandIs("${schema} app {x}", "${schema} {{schema}} {x}", p);
+    try unknownIs("zz", "{{zz}}", p);
+    const same: Placeholders = .{ .values = vals.values, .prefix = "@@", .suffix = "@@" };
+    try expandIs("app and app", "@@schema@@ and @@SCHEMA@@", same);
+    try unknownIs("x", "@@x@@", same);
+    // a suffix of several bytes, the first byte of it alone is not the end
+    try expandIs("app}", "{{schema}}}", p);
+    try unknownIs("schema}", "{{schema}", .{ .values = vals.values, .prefix = "{{", .suffix = "}}" });
+}
+
+test "placeholders: a prefix or suffix of no bytes is refused before the server is asked" {
+    const c = nowhere();
+    for ([_]Placeholders{
+        .{ .values = vals.values, .prefix = "" },
+        .{ .values = vals.values, .suffix = "" },
+    }) |p| {
+        try testing.expectError(error.BadOption, pgmigrate.apply(c, &two, .{ .placeholders = p }, null));
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try testing.expectError(error.BadOption, pgmigrate.writeScript(&out.writer, &two, 0, .{ .placeholders = p }));
+    }
+}
+
+test "placeholders: the script has the replaced text, an unknown one is refused" {
+    var out: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer out.deinit();
+    const m = [_]Migration{.{ .version = 1, .name = "a", .sql = "CREATE TABLE ${schema}.t (a int)" }};
+    try pgmigrate.writeScript(&out.writer, &m, 0, .{ .placeholders = vals });
+    try testing.expect(std.mem.find(u8, out.written(), "CREATE TABLE app.t (a int)\n;\n") != null);
+    try testing.expect(std.mem.find(u8, out.written(), "${") == null);
+    out.clearRetainingCapacity();
+    try testing.expectError(error.UnknownPlaceholder, pgmigrate.writeScript(&out.writer, &m, 0, .{ .placeholders = .{ .values = &.{.{ .name = "x", .value = "y" }} } }));
+    // off: the text as written
+    out.clearRetainingCapacity();
+    try pgmigrate.writeScript(&out.writer, &m, 0, .{});
+    try testing.expect(std.mem.find(u8, out.written(), "CREATE TABLE ${schema}.t (a int)\n;\n") != null);
+}
+
+test "placeholders: with an empty prefix or suffix the text is left as it is (the options refuse it earlier)" {
+    try expandIs("${schema}", "${schema}", .{ .values = vals.values, .prefix = "" });
+    try expandIs("${schema}", "${schema}", .{ .values = vals.values, .suffix = "" });
+}
