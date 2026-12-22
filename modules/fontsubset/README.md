@@ -1,9 +1,10 @@
 # fontsubset
 
-**TrueType fonts read for embedding, and subsets of them.** A document that carries its font
-(PDF, mostly) needs the glyph of each character, the advance widths, a few metrics, and a font
-file with only the glyphs it used. This module answers the first three from the font's tables and
-writes the last.
+**OpenType fonts read for embedding, and subsets of them** — TrueType (`glyf`) and PostScript
+(`CFF `) outlines. A document that carries its font (PDF, mostly) needs the glyph of each
+character, the advance widths, a few metrics, and a font file with only the glyphs it used. This
+module answers the first three from the font's tables and writes the last; on request the subset
+is a web font instead, with a character map.
 
 - **Model after:** typst's `subsetter` (Rust) for the shape of the result; fontTools
   (`pyftsubset`) as the oracle. **Platform:** any. **Role:** codec. **Concurrency:** reentrant
@@ -37,6 +38,23 @@ The ids follow the order of first use, so text can be written before the set is 
 result is a font program for a document, not an installable font: no `cmap`, names or layout
 tables.
 
+**CFF fonts** (`.otf`, `font.outlines == .cff`) are subset too, CID-keyed (Adobe-Identity-0,
+CID = glyph id), with their subroutines kept but pruned and renumbered as fontTools does. In a
+PDF the subset's `CFF ` table goes in as `FontFile3` /CIDFontType0C:
+
+```zig
+const sub: fontsubset.Font = try .parse(file, 0);
+const program = sub.cff.?; // FontFile3 /Subtype /CIDFontType0C, descendant font CIDFontType0
+```
+
+A glyph built by `seac` (an accented glyph of old Type 1 conversions) is refused
+(`error.SeacGlyph`); CFF hints are kept whatever `hinting` says. CFF2 and variable fonts are
+refused.
+
+**Web fonts:** `.{ .cmap = true }` adds a `cmap` of the characters whose glyphs were asked for
+(format 4, and 12 beyond the basic plane), `name`, `OS/2` and `post` (version 3): what browsers'
+sanitizer wants. Leave it off for PDF.
+
 A runnable version: [`example/main.zig`](example/main.zig).
 
 ## Verify
@@ -45,6 +63,10 @@ A runnable version: [`example/main.zig`](example/main.zig).
 scripts/modtest fontsubset
 ```
 
+`zig build interop-fontsubset [-- fonts…]` checks subsets against fontTools (needs python3 with
+fontTools; `OTS_SANITIZE=<ots-sanitize>` adds the browsers' sanitizer), see SPEC § Anchoring.
+
 Provenance: original work of the zig-libs authors (MIT). The design of the subset (closure over
-composite glyphs, renumbering, the tables kept) was studied in typst's `subsetter`, see
-[`NOTICE`](NOTICE); no code was copied. The test font is drawn by `tools/make_fixtures.py`.
+composite glyphs, renumbering, the tables kept, CID-keyed CFF) was studied in typst's
+`subsetter`, the handling of CFF subroutines in fontTools' subsetter, see [`NOTICE`](NOTICE); no
+code was copied. The test fonts are drawn by `tools/make_fixtures.py`.

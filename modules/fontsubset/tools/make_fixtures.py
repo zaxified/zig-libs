@@ -126,3 +126,131 @@ for hinting in (True, False):
     ids = sorted(font.getGlyphID(n) for n in f.getGlyphOrder())
 with open(os.path.join(HERE, "subset_glyphs.txt"), "w") as out:
     out.write("".join("%d\n" % i for i in ids))
+
+
+# ── CFF (PostScript) outlines ────────────────────────────────────────────────
+# Two fonts with charstrings written here by hand, so the subroutines are
+# known: a name-keyed one (`fixture_cff.otf`, 2048 units to the em, 1300 local
+# subroutines so the bias changes when unused ones go) and a CID-keyed one with
+# three font dicts (`fixture_cid.otf`). What the tests and the oracle need to
+# know of them is in `cff_glyphs.txt`.
+
+from fontTools.cffLib import FDArrayIndex, FDSelect, FontDict, PrivateDict, SubrsIndex
+from fontTools.misc.psCharStrings import T2CharString
+
+LB, GB = 1131, 107  # biases of 1300 local and 5 global subroutines
+
+
+def cff_font(path, upem, order, programs, cmap, gsubrs, lsubrs, cid_fds=None):
+    fb = FontBuilder(upem, isTTF=False)
+    fb.setupGlyphOrder(order)
+    fb.setupCharacterMap(cmap)
+    css = {n: T2CharString(program=list(programs[n])) for n in order}
+    fb.setupCFF("FixtureCFF-Regular" if cid_fds is None else "FixtureCID-Regular", {"FullName": "Fixture CFF"}, css,
+                {"defaultWidthX": 500, "nominalWidthX": 400, "BlueValues": [-10, 0, 700, 710]})
+    cff = fb.font["CFF "].cff
+    top = cff.topDictIndex[0]
+    for prog in gsubrs:
+        cff.GlobalSubrs.append(T2CharString(program=list(prog)))
+    if cid_fds is None:
+        subrs = SubrsIndex()
+        for prog in lsubrs:
+            subrs.append(T2CharString(program=list(prog)))
+        top.Private.Subrs = subrs
+    else:
+        fds, select = cid_fds
+        top.ROS = ("Adobe", "Identity", 0)
+        top.CIDCount = len(order)
+        array = FDArrayIndex()
+        for i, progs in enumerate(fds):
+            fd = FontDict()
+            fd.setCFF2(False)
+            fd.FontName = "FixtureCID-FD%d" % i
+            p = PrivateDict()
+            p.defaultWidthX = 300 + i
+            p.nominalWidthX = 200 + i
+            p.BlueValues = [-10 - i, 0, 700, 710 + i]
+            if progs:
+                p.Subrs = SubrsIndex()
+                for prog in progs:
+                    p.Subrs.append(T2CharString(program=list(prog)))
+            fd.Private = p
+            array.append(fd)
+        if len(fds) > 2:
+            array[2].FontMatrix = [0.001, 0, 0, 0.001, 0, 0]
+        top.FDArray = array
+        sel = FDSelect()
+        sel.format = 3
+        sel.gidArray = list(select)
+        top.FDSelect = sel
+        del top.Private
+        top.CharStrings.fdArray = array
+        top.CharStrings.fdSelect = sel
+        for gid, name in enumerate(order):
+            cs = top.CharStrings[name]
+            cs.private = array[select[gid]].Private
+    widths = {n: 400 + 20 * i for i, n in enumerate(order)}
+    fb.setupHorizontalMetrics({n: (widths[n], 10 * (i % 4)) for i, n in enumerate(order)})
+    fb.setupHorizontalHeader(ascent=int(upem * 0.95), descent=-int(upem / 4), lineGap=0)
+    fb.setupNameTable({"familyName": "Fixture CFF", "styleName": "Regular", "psName": "FixtureCFF-Regular"})
+    fb.setupOS2(version=4, usWeightClass=400, fsType=0, sCapHeight=700, sxHeight=500)
+    fb.setupPost()
+    fb.font["head"].created = fb.font["head"].modified = 3849120000
+    fb.font.recalcTimestamp = False
+    fb.save(path)
+
+
+tri = [0, 300, "rlineto", 300, -300, "rlineto", "return"]
+local = [["return"]] * 1300
+local[3] = tri
+local[700] = [3 - LB, "callsubr", 50, 50, "rlineto", "return"]  # a subroutine that calls one
+local[1299] = [3 - LB, "return"]  # leaves the number of another on the stack
+glob = [[0, 100, "rlineto", 100, 0, "rlineto", "return"], [0 - GB, "callgsubr", "return"], ["return"], ["return"], ["return"]]
+order_cff = [".notdef", "space", "A", "B", "C", "D", "acute", "Aacute", "F", "smile"]
+prog_cff = {
+    ".notdef": [100, 0, "rmoveto", 0, 700, "rlineto", 400, 0, "rlineto", 0, -700, "rlineto", "endchar"],
+    "space": [250, "endchar"],
+    "A": [0, 50, "hstem", 100, 0, "rmoveto", 700 - LB, "callsubr", "endchar"],
+    # stems by hstemhm, two more implied by the hintmask, a counter mask
+    "B": [0, 40, 600, 40, "hstemhm", 10, 20, "hintmask", b"\xe0", 50, 0, "rmoveto", 1 - GB, "callgsubr",
+          "cntrmask", b"\xa0", 20, 20, "rlineto", "endchar"],
+    "C": [520, 10, 10, "rmoveto", 100, 50, 100, 0, 100, -50, 100, -50, 100, 0, 100, 50, 50, "flex",
+          0, 300, "rlineto", 30, 40, 50, 60, 70, 80, 90, "hflex", "endchar"],
+    "D": [20, 20, "rmoveto", 3 - LB, "callsubr", 0 - GB, "callgsubr", "endchar"],
+    "acute": [200, 700, "rmoveto", 100, 100, "rlineto", 50, -100, "rlineto", "endchar"],
+    # seac: A (StandardEncoding 65) with acute (194) on it
+    "Aacute": [150, 0, 65, 194, "endchar"],
+    # the number of the subroutine to call comes from another subroutine
+    "F": [100, 0, "rmoveto", 1299 - LB, "callsubr", "callsubr", "endchar"],
+    "smile": [0, 0, "rmoveto", 0, 800, "rlineto", 800, 0, "rlineto", "endchar"],
+}
+cmap_cff = {0x20: "space", 0x41: "A", 0x391: "A", 0x42: "B", 0x43: "C", 0x44: "D", 0xB4: "acute", 0xC1: "Aacute",
+            0x46: "F", 0x1F600: "smile"}
+cff_font(os.path.join(HERE, "fixture_cff.otf"), 2048, order_cff, prog_cff, cmap_cff, glob, local)
+
+# CID-keyed: three font dicts, the first two with subroutines of their own
+order_cid = [".notdef"] + ["cid%05d" % i for i in range(1, 12)]
+select = [0, 0, 1, 1, 2, 0, 2, 1, 0, 2, 2, 1]
+fd_subrs = [
+    [tri, [0 - GB, "callgsubr", "return"], ["return"]],  # FD0: bias 107
+    [["return"], [0, 200, "rlineto", 200, 0, "rlineto", "return"]],  # FD1
+    None,  # FD2: none
+]
+# the third global subroutine calls local subroutine 0 of whichever font dict calls it
+gl_cid = [[0, 100, "rlineto", 100, 0, "rlineto", "return"], [30, 30, "rlineto", "return"], [0 - GB, "callsubr", "return"]]
+prog_cid = {}
+for gid, name in enumerate(order_cid):
+    fd = select[gid]
+    body = [10 * gid, 0, "rmoveto"]
+    if fd == 0:
+        body += [(gid % 2) - GB, "callsubr"]
+    elif fd == 1:
+        body += [1 - GB, "callsubr"]
+    else:
+        body += [0 - GB, "callgsubr", 0, 50, "rlineto"]
+    if gid in (8, 11):  # FD0 and FD1
+        body += [2 - GB, "callgsubr"]
+    prog_cid[name] = ([600] if gid % 3 == 0 else []) + body + ["endchar"]
+cmap_cid = {0x4E00 + gid: name for gid, name in enumerate(order_cid) if gid}
+cff_font(os.path.join(HERE, "fixture_cid.otf"), 1000, order_cid, prog_cid, cmap_cid, gl_cid, None,
+         cid_fds=(fd_subrs, select))
