@@ -5,7 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — **BEHAVIOURAL:** a log index past the new `types.max_log_index` (2^63-1) is refused: `Message.decode` returns `InvalidEncoding` for such a snapshot or append, `Node.step` drops it (`malformed_dropped`), `Node.init` returns `InvalidRestore`. Fix: one InstallSnapshot frame with an index near `maxInt(u64)` panicked the receiver on `index + 1`, and a saved copy of it panicked every restart.
+- **2026-12-22** — **BEHAVIOURAL, SECURITY:** One frame from a peer could crash a Raft node, and crash it
+  again on every restart once saved. Affected: tags 2026-11-25 to 2026-12-19.
+  A log index past the new `types.max_log_index` (2^63-1) is refused: `Message.decode` returns
+  `InvalidEncoding` for such a snapshot or append, `Node.step` drops it (`malformed_dropped`), `Node.init`
+  returns `InvalidRestore`. Fix: one InstallSnapshot frame with an index near `maxInt(u64)` panicked the
+  receiver on `index + 1`, and a saved copy of it panicked every restart.
 - **2026-12-22** — **Fix:** a node whose election no-op could not be appended (`OutOfMemory`) no longer stays leader. It reported an entry of its own term as committed without having one, so it served `readIndex` with an old commit index and accepted a membership change.
 - **2026-12-22** — **BEHAVIOURAL:** caller-contract `assert`s (undefined behaviour in ReleaseFast) are checked in every build mode: using a `Node` between `ready` and `advance`, `advance` without `ready`, and encoding into a short buffer or with too many entries panic with a message; `Log.compactTo` outside `(snap_index, lastIndex()]` does nothing. `safety.leaderCommitIndex` / `leaderCommitIndexJoint` with a `commit_index` below the log's snapshot return it instead of unwrapping null.
 - **2026-12-16** — **BEHAVIOURAL, not breaking:** `RequestVoteResp.decode` / `AppendEntriesResp.decode` (`types.zig`) refuse a bool octet other than 0 or 1 (`InvalidEncoding`), as `message.zig` does; they accepted any non-zero byte as true. The encoders write only 0 and 1, so nothing that round-trips changes. Also: a test pins that the ack which commits a leader's own removal sends no append after the step-down.

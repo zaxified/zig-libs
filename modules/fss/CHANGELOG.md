@@ -9,7 +9,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
   `Idpf` returns `GenError!void` and refuses `s0 == s1` (`error.SeedReuse`):
   with equal seeds each key spelled out the whole secret index in its
   correction words. Callers add `try`. Keys from distinct seeds are unchanged.
-- **2026-12-22** — **BREAKING:** `evalAll`, `evalFull`, `evalFullWith`,
+- **2026-12-22** — **BREAKING, SECURITY:** A holder that passed a peer's level to `Idpf.evalPrefix` could be
+  made to return a share that depends on memory outside the key. Affected: tags 2026-11-25 to 2026-12-19.
+  `evalAll`, `evalFull`, `evalFullWith`,
   `evalRangeWith`, `evalEachFullWith`, `Idpf.evalPrefix` and `firstMismatch`
   return `DomainError` (new: `error.IndexOutOfDomain`, `error.LengthMismatch`)
   where they asserted. Callers add `try`. In ReleaseFast the asserts were not

@@ -5,7 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-13** — **SECURITY, memory safety:** `signing.decodeBase64` wrote past
+- **2026-12-13** — **Fix, memory safety (no release tag had the defect):** `signing.decodeBase64` wrote past
   its output when the text had the padded length but no padding: 44 characters
   for a 32-byte value decode to 33 bytes, 88 for 64 to 66. `signatureBy` and
   `verify` use it for signatures, and the other `matrix-*` modules for every
