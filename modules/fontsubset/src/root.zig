@@ -75,6 +75,12 @@ pub const Axis = variation.Axis;
 pub const AxisValue = variation.AxisValue;
 /// A named instance of a variable font (`Font.namedInstance`).
 pub const NamedInstance = variation.NamedInstance;
+/// `Options.layout_features`.
+pub const LayoutFeatures = layout.Features;
+/// `Options.layout_scripts`.
+pub const LayoutScripts = layout.Scripts;
+/// A script of `LayoutScripts.only`.
+pub const LayoutScript = layout.ScriptChoice;
 
 /// What the font's OS/2 `fsType` allows.
 pub const Embedding = struct {
@@ -394,6 +400,17 @@ pub const Options = struct {
     /// font. False leaves the layout tables out. A subset for PDF never has
     /// them, whatever this says: it shows glyphs by id.
     layout: bool = true,
+    /// The features a web font's layout tables keep (fontTools'
+    /// `--layout-features`): `.default` is fontTools' default list (`kern`,
+    /// `liga`, `calt`, the Arabic and Indic forms, …), `.all` every feature
+    /// (`*`), `.only` the tags given. Their substitutions are the ones whose
+    /// glyphs the closure adds.
+    layout_features: LayoutFeatures = .default,
+    /// The scripts they keep (fontTools' `--layout-scripts`): `.all` (the
+    /// default), or `.only` those given, each with all its language systems
+    /// (`.{ .tag = "latn".* }`) or only those named (`.lang = "TRK ".*`,
+    /// `"dflt".*` for the script's default), as fontTools' `latn.TRK`.
+    layout_scripts: LayoutScripts = .all,
     /// A variable font's instance: each axis by its tag, in its own units
     /// (`.{ .tag = "wght".*, .value = 700 }`), as fontTools' instancer pins
     /// every axis. An axis not named keeps its default; a value outside the
@@ -449,6 +466,8 @@ pub fn subset(gpa: Allocator, font: *const Font, set: *const GlyphSet, opts: Opt
     const layout_opts: layout.Options = .{
         .hinting = opts.hinting,
         .location = if (loc) |*l| l else null,
+        .features = opts.layout_features,
+        .scripts = opts.layout_scripts,
     };
     if (web and opts.layout) {
         const dir = font.directory;

@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **ADDITIVE:** `Options.layout_features` (`LayoutFeatures`: `.default`, `.all`,
+  `.only` a list of tags) and `Options.layout_scripts` (`LayoutScripts`: `.all`, `.only` a list of
+  `LayoutScript`, a script tag and optionally one language, `dflt` for its default) choose the
+  features and scripts a web font's layout tables keep and its closure follows, as fontTools'
+  `--layout-features` and `--layout-scripts`. Defaults unchanged. Checked against fontTools 4.61.1
+  given the same options (SPEC § Anchoring).
 - **2026-12-22** — **BEHAVIOURAL, not breaking:** the web font of a variable font now has the
   instance's layout tables, as fontTools' instancer makes them with every axis pinned: the first
   `FeatureVariations` record whose conditions hold at the location replaces the features it names

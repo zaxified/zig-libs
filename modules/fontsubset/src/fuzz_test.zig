@@ -30,7 +30,11 @@
 //!     an item variation store, variable anchors and values), a third of its
 //!     damage in the `FeatureVariations`, a third in the variation store,
 //!     pinned as the variable fixture: its instance's layout tables are
-//!     refused as damaged or kept.
+//!     refused as damaged or kept;
+//!   - any font's web subset with the caller's features (the default list,
+//!     all, or a random list, unknown tags too) and scripts (all, or a random
+//!     list of scripts and languages): with no feature kept, the closure adds
+//!     no glyph.
 
 const std = @import("std");
 const testing = std.testing;
@@ -99,7 +103,15 @@ fn layoutRange(which: usize) struct { usize, usize } {
     return .{ lo, hi };
 }
 
-const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused, var_damaged, var_parsed, var_named, var_values, axis_refused, var_refused, var_instanced, feature_variations_damaged, store_damaged, layout_var_refused, layout_var_kept };
+const Label = enum { refused, parsed, cff_parsed, no_cmap, found, not_found, subset_refused, seac_refused, subset_made, cff_subset_made, web_font, components_added, woff_made, woff2_made, layout_damaged, layout_kept, layout_refused, var_damaged, var_parsed, var_named, var_values, axis_refused, var_refused, var_instanced, feature_variations_damaged, store_damaged, layout_var_refused, layout_var_kept, features_chosen, no_features, scripts_chosen };
+
+const feature_pool = [_][4]u8{ "liga".*, "kern".*, "mark".*, "mkmk".*, "rvrn".*, "locl".*, "calt".*, "curs".*, "rlig".*, "init".*, "zzzz".* };
+const script_pool = [_]fs.LayoutScript{
+    .{ .tag = "latn".* },                   .{ .tag = "arab".* },
+    .{ .tag = "DFLT".* },                   .{ .tag = "latn".*, .lang = "TRK ".* },
+    .{ .tag = "latn".*, .lang = "dflt".* }, .{ .tag = "cyrl".* },
+    .{ .tag = "latn".*, .lang = "ROM ".* },
+};
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -171,6 +183,25 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         1 => .woff2,
         else => .sfnt,
     };
+    // the caller's features and scripts
+    var features: [feature_pool.len][4]u8 = undefined;
+    var scripts: [script_pool.len]fs.LayoutScript = undefined;
+    switch (src.index(4)) {
+        0 => {},
+        1 => opts.layout_features = .all,
+        else => {
+            const n = src.index(4);
+            for (features[0..n]) |*t| t.* = feature_pool[src.index(feature_pool.len)];
+            opts.layout_features = .{ .only = features[0..n] };
+            if (n == 0) mark(.no_features) else mark(.features_chosen);
+        },
+    }
+    if (src.index(3) == 0) {
+        const n = src.index(4);
+        for (scripts[0..n]) |*x| x.* = script_pool[src.index(script_pool.len)];
+        opts.layout_scripts = .{ .only = scripts[0..n] };
+        mark(.scripts_chosen);
+    }
     // a variable font: where to pin it
     var axes: [256]fs.AxisValue = undefined;
     var unknown_axis = false;
@@ -278,6 +309,15 @@ pub fn fuzzDamaged(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     const has_layout = s.directory.find("GSUB") catch null != null or s.directory.find("GPOS") catch null != null or s.directory.find("GDEF") catch null != null;
     if (has_layout) mark(.layout_kept);
     if (has_layout and which == 5 and in_layout) mark(.layout_var_kept);
+    // no feature kept: no glyph the closure adds
+    if (opts.cmap and opts.layout_features == .only and opts.layout_features.only.len == 0) {
+        var off_opts = opts;
+        off_opts.layout = false;
+        off_opts.flavor = .sfnt;
+        const off = try fs.subset(gpa, &f, &set, off_opts);
+        defer gpa.free(off);
+        if ((try fs.Font.parse(off, 0)).glyph_count != s.glyph_count) return error.ClosureWithoutFeatures;
+    }
     if (!opts.cmap and has_layout) return error.LayoutInPdfSubset;
     if (f.outlines == .cff) {
         mark(.cff_subset_made);

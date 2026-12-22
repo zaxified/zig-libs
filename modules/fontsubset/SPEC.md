@@ -197,7 +197,13 @@ shaper reads (GSUB, GPOS, GDEF), subset; nothing here applies them.
     Harf HARF Buzz BUZZ chws vchw halt vhal, the Arabic, Syriac, Hangul and Indic forms init
     medi fina isol med2 fin2 fin3 cswh mset stch ljmo vjmo tjmo abvs blws abvm blwm nukt akhn
     rphf rkrf pref blwf half abvf pstf cfar vatu cjct pres psts haln dist), every script and
-    language. Not chosen by the caller (Backlog).
+    language, unless the caller chooses (2026-12-22): `Options.layout_features` `.all` keeps every
+    feature (fontTools' `*`), `.only` the tags given; `Options.layout_scripts` `.only` keeps the
+    scripts given, each whole or (a `LayoutScript` with `lang`) only the languages named, its
+    default language only with `dflt` (fontTools' `latn.TRK`, `latn.dflt`). Scripts are chosen
+    first, then features (`prune_pre_subset`); the closure follows the features that remain.
+    Tags are four bytes, so fontTools' quirk with a script tag shorter than four letters (its
+    language list then ignored) cannot be asked for.
   - **Closure:** before any glyph is numbered, the GSUB lookups the kept features reach (nested
     ones through contexts included) run over the set until it stops growing, as fontTools'
     `closure_glyphs`: a context's rule counts only when each of its positions can match, a
@@ -487,7 +493,13 @@ line; `interop-fontsubset` also pins it at its six locations. Run 2026-12-22 (th
 oracle extended for the instancer's layout): all 169 jobs passed (the ten variable fonts at
 their 62 locations and the layout fixture at 6, for PDF and as web fonts; the static fonts;
 the fixtures), the closure equal to fontTools' instance's at every location, OTS accepting
-every web font and its WOFF 2.0 and WOFF 1.0. The run found two defects before it
+every web font and its WOFF 2.0 and WOFF 1.0.
+Features and scripts chosen by the caller: `interop-fontsubset` subsets the layout fixture with
+every feature (`*`) and with a caller's list (`locl kern mark mkmk ccmp init medi fina rlig`:
+no `liga`; scripts `latn.TRK`, `latn.dflt`, `arab`), and every static font named with the same
+list, and hands fontTools' subsetter the same `layout_features` and `layout_scripts`: run
+2026-12-22, closure and the three tables equal on the fixture, DejaVu Sans, Inter and Noto Sans
+Arabic. The run found two defects before it
 passed: a ligature caret whose variation device was dropped was written as format 3 with a null
 offset, which OTS refuses (now format 1, as fontTools' instancer writes it, and a unit test), and
 the oracle itself could not draw a component placed by anchor points.
@@ -539,6 +551,9 @@ substitution with one delta in format 1, without in format 2. Instances
 (`fixture_layout_var.ttf`): the nine golden locations (closure, GSUB, GPOS, GDEF equal to
 fontTools' instancer and subsetter); a `FeatureVariations` record chosen where its conditions
 hold and not a hair below, the first that holds; an anchor and a value moved by their deltas.
+Features and scripts: the closure with the default list, all features, a list without `liga`,
+none, a script the font lacks; a web font with one script and one language, `dflt` keeping the
+default language, a script alone keeping all.
 Variable fonts (`src/var.zig`, `root.zig`): inferred deltas on hand-built contours (one point
 touched, two, none, equal coordinates, falling order, all touched); shared and private point
 numbers, every packed-delta run form, a store of one value per point, the work budget; point
@@ -560,8 +575,9 @@ at and past each axis's ends, or an unknown axis that must be refused), subsets 
 1.0 (read back: the font file) or WOFF 2.0 (read back: the same tables and outlines); a web font
 refused for its layout tables must subset for PDF and with `layout = false`. Since 2026-12-22 a
 sixth fixture, the variable layout one, a third of its layout damage in its
-`FeatureVariations`, a third in GDEF's item variation store. Driver 2026-12-22 (with the
-features and scripts of the next change also drawn):
+`FeatureVariations`, a third in GDEF's item variation store; every web font with the default
+features, all, or a random list (an unknown tag among them) and all scripts or a random list of
+scripts and languages; with no feature kept the closure adds no glyph. Driver 2026-12-22:
 240,000 runs clean in 43 s (8 jobs), `FeatureVariations` damaged 6,686 times, the store 6,585,
 the instance's layout refused 2,186 times and kept 2,144; features chosen 67,389 times (none
 22,594), scripts 60,056.
@@ -673,9 +689,10 @@ None.
 - ~~**Layout tables for the web font**~~ **Done 2026-12-22**: GSUB closure, GSUB, GPOS and GDEF
   subset as fontTools' subsetter with its default features (Design decisions, Anchoring). What
   is left of it:
-  - **Features and scripts chosen by the caller** (fontTools' `layout_features`,
-    `layout_scripts`; hb-subset's flags): `Options.layout_features` was left out, the default list
-    serves a web page. Effort S; oracle the same, with fontTools' options.
+  - ~~**Features and scripts chosen by the caller**~~ **Done 2026-12-22**: `Options.layout_features`
+    and `Options.layout_scripts`, fontTools' `--layout-features` and `--layout-scripts` (Design
+    decisions, Anchoring). Left: fontTools' `+=`/`-=` forms (a list relative to the default);
+    the caller builds the list.
   - ~~**Variation data in layout tables at the instance's location**~~ **Done 2026-12-22**:
     `FeatureVariations` applied and GDEF's deltas added as fontTools' instancer does (Design
     decisions, Anchoring). Left: partial instancing (an axis limited, not pinned) would keep the

@@ -55,7 +55,15 @@ const Case = struct {
     /// A variable font's location; `variable` says the job is one.
     axes: []const fontsubset.AxisValue = &.{},
     variable: bool = false,
+    /// The caller's features and scripts, also handed to fontTools.
+    features: fontsubset.LayoutFeatures = .default,
+    scripts: fontsubset.LayoutScripts = .all,
 };
+
+/// Features and scripts a caller chooses: `liga` and the scripts but Latin and
+/// Arabic left out, Turkish the only Latin language.
+const chosen_features = [_][4]u8{ "locl".*, "kern".*, "mark".*, "mkmk".*, "ccmp".*, "init".*, "medi".*, "fina".*, "rlig".* };
+const chosen_scripts = [_]fontsubset.LayoutScript{ .{ .tag = "latn".*, .lang = "TRK ".* }, .{ .tag = "latn".*, .lang = "dflt".* }, .{ .tag = "arab".* } };
 
 /// The locations a variable font is checked at, each with a name.
 fn locations(arena: std.mem.Allocator, font: *const fontsubset.Font) ![]const struct { []const u8, []const fontsubset.AxisValue } {
@@ -97,6 +105,8 @@ const fixtures = [_]Case{
     .{ .name = "ttf-web", .path = testdata ++ "fixture.ttf", .text = "AÁǺ½x😀\u{2201}", .cmap = true },
     .{ .name = "layout-web", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT A\u{301}e\u{323} \u{628}1", .cmap = true },
     .{ .name = "layout-pdf", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT" },
+    .{ .name = "layout-chosen-web", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT A\u{301}e\u{323} \u{628}1", .cmap = true, .features = .{ .only = &chosen_features }, .scripts = .{ .only = &chosen_scripts } },
+    .{ .name = "layout-all-features-web", .path = testdata ++ "fixture_layout.ttf", .text = "fi VAT A\u{301}e\u{323} \u{628}1", .cmap = true, .features = .all },
 };
 
 pub fn main(init: std.process.Init.Minimal) !u8 {
@@ -139,6 +149,15 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
                 .text = sample,
                 .cmap = web,
             });
+            try cases.append(arena, .{
+                .name = try arena.print("{s}-chosen-web", .{label}),
+                .path = path,
+                .face = face,
+                .text = sample,
+                .cmap = true,
+                .features = .{ .only = &chosen_features },
+                .scripts = .{ .only = &chosen_scripts },
+            });
             continue;
         }
         for (try locations(arena, &font)) |l| for ([_]bool{ false, true }) |web| try cases.append(arena, .{
@@ -178,7 +197,7 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         while (it.nextCodepoint()) |cp| if (font.glyph(cp)) |g| {
             _ = try set.add(gpa, g);
         };
-        const opts: fontsubset.Options = .{ .cmap = c.cmap, .hinting = true, .axes = c.axes };
+        const opts: fontsubset.Options = .{ .cmap = c.cmap, .hinting = true, .axes = c.axes, .layout_features = c.features, .layout_scripts = c.scripts };
         const out = try fontsubset.subset(gpa, &font, &set, opts);
         defer gpa.free(out);
         // the order of the subset as the font's own ids, behind it any components
@@ -187,9 +206,32 @@ pub fn main(init: std.process.Init.Minimal) !u8 {
         for (set.glyphs(), 0..) |g, i| try ids.writer.print("{s}{d}", .{ if (i == 0) "" else ",", g });
         var axes: std.Io.Writer.Allocating = .init(arena);
         for (c.axes, 0..) |v, i| try axes.writer.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", &v.tag, v.value });
+        // fontTools' `layout_features` and `layout_scripts` for a caller's choice
+        var choice: std.Io.Writer.Allocating = .init(arena);
+        switch (c.features) {
+            .default => {},
+            .all => try choice.writer.writeAll(",\"layout_features\":[\"*\"]"),
+            .only => |tags| {
+                try choice.writer.writeAll(",\"layout_features\":[");
+                for (tags, 0..) |t, i| try choice.writer.print("{s}\"{s}\"", .{ if (i == 0) "" else ",", std.mem.trimEnd(u8, &t, " ") });
+                try choice.writer.writeAll("]");
+            },
+        }
+        switch (c.scripts) {
+            .all => {},
+            .only => |list| {
+                try choice.writer.writeAll(",\"layout_scripts\":[");
+                for (list, 0..) |x, i| {
+                    try choice.writer.print("{s}\"{s}", .{ if (i == 0) "" else ",", std.mem.trimEnd(u8, &x.tag, " ") });
+                    if (x.lang) |l| try choice.writer.print(".{s}", .{std.mem.trimEnd(u8, &l, " ")});
+                    try choice.writer.writeAll("\"");
+                }
+                try choice.writer.writeAll("]");
+            },
+        }
         const job = try arena.print(
-            "{{\"source\":\"{s}\",\"face\":{d},\"cmap\":{},\"requested\":[{s}],\"glyphs\":{d},\"outlines\":\"{t}\"{s}{s}{s}}}",
-            .{ c.path, c.face, c.cmap, ids.written(), sub.glyph_count, font.outlines, if (c.variable) ",\"axes\":{" else "", axes.written(), if (c.variable) "}" else "" },
+            "{{\"source\":\"{s}\",\"face\":{d},\"cmap\":{},\"requested\":[{s}],\"glyphs\":{d},\"outlines\":\"{t}\"{s}{s}{s}{s}}}",
+            .{ c.path, c.face, c.cmap, ids.written(), sub.glyph_count, font.outlines, if (c.variable) ",\"axes\":{" else "", axes.written(), if (c.variable) "}" else "", choice.written() },
         );
         const base = try arena.print("{s}/{s}", .{ scratch, c.name });
         try cwd.writeFile(io, .{ .sub_path = try arena.print("{s}.font", .{base}), .data = out });

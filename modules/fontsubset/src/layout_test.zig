@@ -1596,3 +1596,59 @@ test "an anchor and a value with a variation index move by the delta at the inst
         try testing.expect(rd(gdef, 2) < 3);
     }
 }
+
+test "the features and scripts kept are the caller's" {
+    const gpa = testing.allocator;
+    const font: fs.Font = try .parse(fixture, 0);
+    const gsub = (try font.directory.find("GSUB")).?;
+    const Want = struct { opts: layout.Options, f_i: bool, ffi: bool };
+    for ([_]Want{
+        .{ .opts = .{}, .f_i = true, .ffi = true },
+        .{ .opts = .{ .features = .all }, .f_i = true, .ffi = true },
+        .{ .opts = .{ .features = .{ .only = &.{ "locl".*, "kern".* } } }, .f_i = false, .ffi = false },
+        .{ .opts = .{ .features = .{ .only = &.{} } }, .f_i = false, .ffi = false },
+        .{ .opts = .{ .scripts = .{ .only = &.{.{ .tag = "cyrl".* }} } }, .f_i = false, .ffi = false },
+    }) |w| {
+        var reached: std.DynamicBitSetUnmanaged = try .initEmpty(gpa, font.glyph_count);
+        defer reached.deinit(gpa);
+        for ([_]u16{ 0, 10, 11, 15 }) |g| reached.set(g);
+        try layout.closure(gpa, gsub, &reached, w.opts);
+        try testing.expectEqual(w.f_i, reached.isSet(16));
+        try testing.expectEqual(w.ffi, reached.isSet(18));
+    }
+
+    // the web font: liga left out, and one script with one language
+    var set = try fiSet(gpa, &font);
+    defer set.deinit(gpa);
+    const out = try fs.subset(gpa, &font, &set, .{
+        .cmap = true,
+        .layout_features = .{ .only = &.{ "locl".*, "kern".*, "mark".* } },
+        .layout_scripts = .{ .only = &.{.{ .tag = "latn".*, .lang = "TRK ".* }} },
+    });
+    defer gpa.free(out);
+    const old = try gpa.alloc(u16, font.glyph_count);
+    defer gpa.free(old);
+    for (old, 0..) |*o, i| o.* = @intCast(i);
+    const got = try dumpSubset(gpa, out, old[0..(try fs.Font.parse(out, 0)).glyph_count]);
+    defer gpa.free(got);
+    for ([_][]const u8{ "F liga", "S DFLT", "S arab", "S grek", "L ROM ", "D - " }) |gone|
+        testing.expect(std.mem.find(u8, got, gone) == null) catch |e| {
+            std.debug.print("{s} kept:\n{s}\n", .{ gone, got });
+            return e;
+        };
+    for ([_][]const u8{ "S latn", "L TRK ", "F locl" }) |kept| try testing.expect(std.mem.find(u8, got, kept) != null);
+
+    // `dflt` keeps the script's default language system, and naming the
+    // script alone keeps all of them
+    for ([_]struct { layout.ScriptChoice, bool, bool }{
+        .{ .{ .tag = "latn".*, .lang = "dflt".* }, true, false },
+        .{ .{ .tag = "latn".* }, true, true },
+    }) |c| {
+        const o = try fs.subset(gpa, &font, &set, .{ .cmap = true, .layout_scripts = .{ .only = &.{c[0]} } });
+        defer gpa.free(o);
+        const d = try dumpSubset(gpa, o, old[0..(try fs.Font.parse(o, 0)).glyph_count]);
+        defer gpa.free(d);
+        try testing.expectEqual(c[1], std.mem.find(u8, d, "D - ") != null);
+        try testing.expectEqual(c[2], std.mem.find(u8, d, "L TRK ") != null);
+    }
+}

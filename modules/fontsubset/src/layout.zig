@@ -50,6 +50,28 @@ pub const Options = struct {
     /// ligature carets, as fontTools' instancer does with every axis pinned.
     /// Null for a static font: variation data is dropped.
     location: ?*const variation.Location = null,
+    features: Features = .default,
+    scripts: Scripts = .all,
+};
+
+/// The features kept (fontTools' `layout_features`).
+pub const Features = union(enum) {
+    /// `default_features`, fontTools' default list.
+    default,
+    /// Every feature of the font (fontTools' `*`).
+    all,
+    /// These tags.
+    only: []const [4]u8,
+};
+
+/// A script kept (fontTools' `layout_scripts`, `latn` or `latn.TRK`): all its
+/// language systems (`lang` null), or those named, `dflt` for its default.
+pub const ScriptChoice = struct { tag: [4]u8, lang: ?[4]u8 = null };
+
+pub const Scripts = union(enum) {
+    /// Every script (fontTools' default, `*`).
+    all,
+    only: []const ScriptChoice,
 };
 
 /// Steps (coverage entries, class ranges, rules, records) one closure or one
@@ -1960,11 +1982,59 @@ const Header = struct {
         h.eachLangSys(.{ .map = map });
     }
 
-    /// fontTools' `prune_pre_subset`: only the default features.
-    fn keepDefaultFeatures(h: *Header, cx: *Cx) Error!void {
+    /// fontTools' `prune_pre_subset`: the scripts asked for
+    /// (`subset_script_tags`), then the features (`subset_feature_tags`,
+    /// not called for `*`).
+    fn choose(h: *Header, cx: *Cx) Error!void {
+        switch (cx.opts.scripts) {
+            .all => {},
+            .only => |list| h.keepScripts(list),
+        }
         var keep: std.ArrayList(u16) = .empty;
-        for (h.features.items, 0..) |f, i| if (isDefault(f.tag)) try keep.append(cx.arena, @intCast(i));
+        for (h.features.items, 0..) |f, i| {
+            const kept = switch (cx.opts.features) {
+                .all => return,
+                .default => isDefault(f.tag),
+                .only => |tags| for (tags) |x| {
+                    if (std.mem.eql(u8, &x, &f.tag)) break true;
+                } else false,
+            };
+            if (kept) try keep.append(cx.arena, @intCast(i));
+        }
         h.keepFeatures(keep.items);
+    }
+
+    /// fontTools' `subset_script_tags`: the scripts named; of a script named
+    /// with languages, only those (its default with `dflt`).
+    fn keepScripts(h: *Header, list: []const ScriptChoice) void {
+        var n: usize = 0;
+        for (h.scripts.items) |s| {
+            var named = false;
+            var every = false;
+            for (list) |x| if (std.mem.eql(u8, &x.tag, &s.tag)) {
+                named = true;
+                every = every or x.lang == null;
+            };
+            if (!named) continue;
+            var script = s;
+            if (!every) {
+                var k: usize = 0;
+                for (script.langs.items) |l| if (langNamed(list, s.tag, l.tag)) {
+                    script.langs.items[k] = l;
+                    k += 1;
+                };
+                script.langs.items.len = k;
+                if (!langNamed(list, s.tag, "dflt".*)) script.default = null;
+            }
+            h.scripts.items[n] = script;
+            n += 1;
+        }
+        h.scripts.items.len = n;
+    }
+
+    fn langNamed(list: []const ScriptChoice, script: [4]u8, lang: [4]u8) bool {
+        for (list) |x| if (std.mem.eql(u8, &x.tag, &script) and x.lang != null and std.mem.eql(u8, &x.lang.?, &lang)) return true;
+        return false;
     }
 };
 
@@ -2334,8 +2404,8 @@ const Closure = struct {
 };
 
 /// Adds to `glyphs` (a bit for each glyph of the font) every glyph that the
-/// default features' substitutions can make of them, through contextual
-/// rules too, until no more come (fontTools' GSUB closure).
+/// kept features' substitutions can make of them, through contextual rules
+/// too, until no more come (fontTools' GSUB closure).
 pub fn closure(gpa: Allocator, gsub: []const u8, glyphs: *Bits, opts: Options) Error!void {
     return closureBudget(gpa, gsub, glyphs, opts, budget_steps);
 }
@@ -2356,7 +2426,7 @@ pub fn closureBudget(gpa: Allocator, gsub: []const u8, glyphs: *Bits, opts: Opti
     };
     @memset(cl.memo, .{});
     defer for (cl.memo) |*m| if (m.covered) |*c| c.deinit(gpa);
-    try h.keepDefaultFeatures(&cl.cx);
+    try h.choose(&cl.cx);
     const lookups = try h.featureLookups(&cl.cx, try h.usedFeatures(&cl.cx));
     while (true) {
         const before = cl.n;
@@ -2430,7 +2500,7 @@ pub fn subsetBudget(gpa: Allocator, t: Tables, map: []const u16, opts: Options, 
 fn tableSubset(cx: *Cx, t: []const u8, gsub: bool, used_sets: []const u16) Error!?[]const u8 {
     var h = try Header.read(cx, t, gsub);
     const count = h.lookups.items.len;
-    try h.keepDefaultFeatures(cx);
+    try h.choose(cx);
 
     // the lookups the features reach through the source's rules
     const raw = try cx.arena.alloc([]const u16, count);
