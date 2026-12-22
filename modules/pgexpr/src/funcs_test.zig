@@ -341,3 +341,131 @@ test "the functions refuse what the server refuses, by the number and the types 
     for ([_][]const u8{ "reverse(x)", "lpad(x, 2)", "div(x, 1)", "gcd(x, 1)", "scale(x)", "sign(x)", "width_bucket(x, 1, 2, 3)", "num_nulls(VARIADIC t)" }) |src|
         try expectRefused(error.Unsupported, src);
 }
+
+// ---- the scale of a quotient (`select_div_scale`) ---------------------------
+
+const BigDec = @import("decimal").BigDecimal;
+
+fn scaleOf(x: []const u8, y: []const u8) !i32 {
+    const a = testing.allocator;
+    var bx = try BigDec.parse(a, x);
+    defer bx.deinit();
+    var by = try BigDec.parse(a, y);
+    defer by.deinit();
+    return eval.quotientScale(a, bx, by);
+}
+
+/// The estimate as it was before: the first group read off the decimal text.
+fn scaleByText(x: []const u8, y: []const u8) !i32 {
+    const a = testing.allocator;
+    var bx = try BigDec.parse(a, x);
+    defer bx.deinit();
+    var by = try BigDec.parse(a, y);
+    defer by.deinit();
+    const Group = struct { weight: i64, digit: u32 };
+    const first = struct {
+        fn of(al: std.mem.Allocator, d: BigDec) !Group {
+            if (d.isZero()) return .{ .weight = 0, .digit = 0 };
+            const all = try d.coeff.toConst().toStringAlloc(al, 10, .lower);
+            defer al.free(all);
+            const s = std.mem.trimStart(u8, all, "-");
+            const top: i64 = @as(i64, @intCast(s.len)) - 1 + d.exponent;
+            const take: usize = @intCast(@mod(top, 4) + 1);
+            var digit: u32 = 0;
+            for (0..take) |i| digit = digit * 10 + (if (i < s.len) s[i] - '0' else 0);
+            return .{ .weight = @divFloor(top, 4), .digit = digit };
+        }
+    }.of;
+    const fx = try first(a, bx);
+    const fy = try first(a, by);
+    var weight = fx.weight - fy.weight;
+    if (fx.digit <= fy.digit) weight -= 1;
+    var scale: i64 = 16 - weight * 4;
+    scale = @max(scale, -@as(i64, bx.exponent), -@as(i64, by.exponent), 0);
+    return @intCast(@min(scale, 1000));
+}
+
+test "quotient scale: the estimate of select_div_scale, by hand" {
+    // weight and first digit of both: 1 / 3 estimates the quotient below 1
+    try testing.expectEqual(20, try scaleOf("1", "3"));
+    try testing.expectEqual(16, try scaleOf("7", "3"));
+    // equal first groups count as the smaller dividend
+    try testing.expectEqual(16, try scaleOf("12345678", "1234"));
+    try testing.expectEqual(12, try scaleOf("99999999", "1"));
+    try testing.expectEqual(12, try scaleOf("1000000", "3"));
+    // leading zeros after the point move the weight by groups of four places
+    try testing.expectEqual(24, try scaleOf("0.0001", "3"));
+    try testing.expectEqual(24, try scaleOf("0.00012", "3"));
+    try testing.expectEqual(20, try scaleOf("0.001234", "0.5"));
+    try testing.expectEqual(40, try scaleOf("0.00000000000000000001", "3"));
+    // the sign is no part of it, a zero dividend has weight 0 and digit 0
+    try testing.expectEqual(20, try scaleOf("-0.5", "2"));
+    try testing.expectEqual(20, try scaleOf("0", "3"));
+    // never fewer places than an operand shows
+    try testing.expectEqual(24, try scaleOf("1", "3.000000000000000000000000"));
+    try testing.expectEqual(30, try scaleOf("1.000000000000000000000000000000", "3"));
+    // a negative estimate is no places at all
+    try testing.expectEqual(0, try scaleOf("100000000000000000000", "1"));
+    try testing.expectEqual(0, try scaleOf("1e40", "1"));
+    // and a huge one stops at 1000
+    try testing.expectEqual(1000, try scaleOf("1e-1000", "3"));
+    try testing.expectEqual(1000, try scaleOf("1e-5000", "3"));
+}
+
+test "quotient scale: the same as reading the text, over digit counts around each group edge" {
+    var prng: std.Random.DefaultPrng = .init(0x5ca1e);
+    const r = prng.random();
+    var xb: [200]u8 = undefined;
+    var yb: [200]u8 = undefined;
+    for (0..400) |round| {
+        const xn = if (round < 120) round % 40 + 1 else r.intRangeAtMost(usize, 1, 150);
+        const yn = r.intRangeAtMost(usize, 1, 60);
+        // digits with an optional run of leading zeros after the point
+        for (xb[0..xn]) |*c| c.* = '0' + r.uintLessThan(u8, 10);
+        for (yb[0..yn]) |*c| c.* = '0' + r.uintLessThan(u8, 10);
+        if (xb[0] == '0') xb[0] = '1';
+        if (yb[0] == '0') yb[0] = '9';
+        var xs: [320]u8 = undefined;
+        var ys: [320]u8 = undefined;
+        const xe = r.intRangeAtMost(i32, -(@as(i32, @intCast(xn)) + 8), 8);
+        const ye = r.intRangeAtMost(i32, -(@as(i32, @intCast(yn)) + 8), 8);
+        const xt = try std.fmt.bufPrint(&xs, "{s}{s}e{d}", .{ if (round % 3 == 0) "-" else "", xb[0..xn], xe });
+        const yt = try std.fmt.bufPrint(&ys, "{s}e{d}", .{ yb[0..yn], ye });
+        try testing.expectEqual(try scaleByText(xt, yt), try scaleOf(xt, yt));
+    }
+}
+
+test "quotient scale: operands of 100 000 digits are no longer read as text" {
+    // The old estimate read both coefficients as decimal text, quadratic in
+    // the digits: 845 ms for these (ReleaseFast, 49 ms at 25 000 digits, 209 ms at 50 000) against 6 ms now. The check is
+    // that the estimate costs far less than that read, a margin of 4 where the
+    // measured one is 140.
+    const a = testing.allocator;
+    const report = false;
+    for ([_]usize{ 25_000, 50_000, 100_000 }) |n| {
+        const x = try a.alloc(u8, n);
+        defer a.free(x);
+        @memset(x, '7');
+        const y = try a.alloc(u8, n / 2);
+        defer a.free(y);
+        @memset(y, '3');
+        var bx = try BigDec.parse(a, x);
+        defer bx.deinit();
+        var by = try BigDec.parse(a, y);
+        defer by.deinit();
+        const t0 = std.Io.Clock.awake.now(testing.io);
+        const got = try eval.quotientScale(a, bx, by);
+        const t1 = std.Io.Clock.awake.now(testing.io);
+        const tx = try bx.coeff.toConst().toStringAlloc(a, 10, .lower);
+        defer a.free(tx);
+        const ty = try by.coeff.toConst().toStringAlloc(a, 10, .lower);
+        defer a.free(ty);
+        const t2 = std.Io.Clock.awake.now(testing.io);
+        const fast = t0.durationTo(t1).toMilliseconds();
+        const slow = t1.durationTo(t2).toMilliseconds();
+        if (report) std.debug.print("TIMING n={d}: quotientScale {d} ms, reading both as text {d} ms\n", .{ n, fast, slow });
+        // 77..7 (weight 24999) over 33..3 (weight 12499): 7 > 3, weight 12500, no places
+        try testing.expectEqual(0, got);
+        if (n == 100_000) try testing.expect(fast * 4 < slow);
+    }
+}

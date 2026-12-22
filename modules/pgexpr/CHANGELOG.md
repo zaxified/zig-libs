@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Performance:** the scale of a quotient (`select_div_scale`) is estimated from the bit length of the coefficients and one division by a power of ten, no longer from the decimal text of both operands, which was quadratic in the digits: reading two operands of 100 000 and 50 000 digits cost 845 ms (49 ms at 25 000 digits, 209 ms at 50 000; ReleaseFast), the estimate now 6 ms. No answer changes (a test compares the estimate with the text-reading one over random operands). `eval.quotientScale` is `pub` for that test; the module's public API is unchanged.
 - **2026-12-22** — **NEW, BREAKING (`ast.Func`):** the formatting functions with the server's types, NULL rules and
   errors (Backlog G3): `to_char` of an integer, a `bigint`, a `numeric`, a `timestamp`, a `timestamptz` (a date is read
   as one, as the server does) and an `interval` (a `time` is one), `to_date(text, text)`, `to_timestamp(text, text)`

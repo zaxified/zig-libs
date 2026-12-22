@@ -84,7 +84,7 @@ rule the client cannot compute is simply not checked early.
   `Unsupported`.
 - **`numeric` keeps its display scale** (`1.50` is not `1.5`): a product has the sum of its
   operands' scales, a quotient at least 16 significant digits estimated from the first
-  base-10000 digits as the server does, rounding is half away from zero. At most 131072 digits
+  base-10000 digits as the server does (found from the coefficient's bit length and one division by a power of ten, never from its text; at most 1000 places, at least the places of either operand), rounding is half away from zero. At most 131072 digits
   before the point (`OutOfRange`) and 16383 after it (rounded).
 - **`numeric(p, s)` as PostgreSQL 15 and later have it** (release notes 15, Data Types: "Allow the scale of a
   `numeric` value to be negative, or greater than its precision (Dean Rasheed, Tom Lane)", commit `085f931f5`;
@@ -612,8 +612,9 @@ or more), each with the server's vectors like everything here.
   places of a second, or a number with no designator (`P1`); a fraction of a year of the postgres form; the units
   `decade`, `century`, `millennium` of an interval *written* (`1 decade`); the server's `extract(epoch …)` of an
   infinite value; zone names in the other order (`'Europe/Prague 2026-07-15 12:00'`).
-- A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
-  of thousands of digits.
+- ~~A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
+  of thousands of digits.~~ Done 2026-12-22: the scale comes from the bit length and one division by a power of ten
+  (845 ms to 6 ms at 100 000 digits); see the numeric scale rule above.
 - Regular expressions, the rest (2026-12-22; `~`, SIMILAR, `substring` and `regexp_*` are done): what Spencer's
   engine decides by its own rules and the `regex` module has no equivalent for (back references, lookahead and
   lookbehind, the text of a group: `subexpr` above 0, parentheses in `substring(t FROM p)`, a lazy root where the
