@@ -37,6 +37,30 @@ const payment = try spayd.parse(text, &parse_buf);
 most ten digits, a date that does not exist, a message over sixty characters. Letters with accents are percent-coded; a
 code of capitals, digits and spaces only is the smallest.
 
+**Custom keys and the QR invoice.** `extra` holds up to eight keys of your own (`X-` and a name; the format
+reserves the prefix), and `parse` returns the ones it finds. `invoice` is the Chamber of Tax Advisors'
+"QR Faktura" (the Short Invoice Descriptor) inside the payment, under `X-INV`:
+
+```zig
+try spayd.write(&w, &.{
+    .account = .{ .iban = iban },
+    .amount = 49500,
+    .currency = "CZK",
+    .variable_symbol = "012150672",
+    .extra = .{ .{ .key = "X-ORDER", .value = "OBJ1" }, null, null, null, null, null, null, null },
+    .invoice = .{
+        .id = "012150672",
+        .issued = .{ .year = 2015, .month = 12, .day = 1 },
+        .supplier_vat = "CZ60194383",
+        .rates = .{ .{ .base = 40909, .amount = 8591 }, .{}, .{} }, // hundredths
+    },
+});
+```
+
+The keys the payment has as well (account, amount, currency, due date, variable symbol) are written once, in
+the payment, as the format's integration page says. An invoice needs a positive amount. Not here: a SID as a
+QR code of its own (`.sind`).
+
 A runnable version: [`example/main.zig`](example/main.zig).
 
 ## Verify
