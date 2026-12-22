@@ -536,8 +536,6 @@ the one in `stampPurgeHeader` is internal (callers check the header length).
 
 ## Backlog / deferred
 
-None.
-
 - No-panic sweep 2026-12-22 (LOW, not fixed): a circuit index at or past `Config.interface_count` (a caller error)
   passed to `insert` or to a PSNP/CSNP reconcile leaves ids in that circuit's flag queue after their LSP is removed,
   so the queue grows with churn.

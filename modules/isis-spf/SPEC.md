@@ -375,8 +375,6 @@ at most 24- and 32-bit terms; the `unreachable`s cover errors the passed options
 
 ## Backlog / deferred
 
-None.
-
 - No-panic sweep 2026-12-22 (LOW, not fixed): a LAN of `n` members becomes `n²` arcs; only `Config.capacity` of the
   database bounds `n` (4096 members are 16 million arcs), and running out of memory there is an error, not a crash.
 

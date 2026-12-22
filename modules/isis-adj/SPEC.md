@@ -370,8 +370,6 @@ the bounded iterators of `isis`, and the neighbour table refuses a new entry whe
 
 ## Backlog / deferred
 
-None.
-
 ## Anchoring
 
 **Anchor grade:** class A · oracle MIXED

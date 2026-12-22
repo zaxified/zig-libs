@@ -286,8 +286,6 @@ re-decodes what `finish` just wrote; `auth.digest`'s `.cleartext => unreachable`
 
 ## Backlog / deferred
 
-None.
-
 ## Anchoring
 
 **Anchor grade:** class A · oracle MIXED

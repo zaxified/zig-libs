@@ -370,8 +370,6 @@ the distinct keys of a map.
 
 ## Backlog / deferred
 
-None.
-
 ## Anchoring
 
 **Anchor grade:** class A · oracle MIXED
