@@ -91,6 +91,12 @@ pub const ns_2007 = "http://www.iec.ch/61850/2007/SCL";
 /// Deeper than any real common data class; a cyclic `DAType` hits it at once.
 pub const max_type_depth: u8 = 12;
 
+/// The most names `resolve` produces for one IED (`error.TooLarge` beyond). The
+/// type graph is a DAG, not a tree: a `DAType` with four members of one next type,
+/// twelve levels down, names `4^12` attributes from a few hundred bytes of SCL.
+/// A real IED is a few hundred thousand names at the very most.
+pub const max_nodes: usize = 1 << 20;
+
 // ── functional constraints as SCL spells them ───────────────────────────────
 
 /// SCL's `fc` attribute. This is a **superset** of `acsi.FunctionalConstraint`:
@@ -2137,7 +2143,7 @@ fn resolveLn(ctx: *ResolveCtx, scl: *const Scl, node: Ln) Error!void {
     var seen = std.EnumSet(Fc).empty;
     for (ln_type.dos) |do_ref| {
         const do_type = scl.templates.doType(do_ref.type) orelse return error.UnresolvedType;
-        try collectFcs(scl, do_type, &seen, max_type_depth);
+        try collectFcs(ctx.a, scl, do_type, &seen, max_type_depth);
     }
     // The control blocks add their own constraints.
     for (node.report_controls) |rcb| seen.insert(if (rcb.buffered) .BR else .RP);
@@ -2169,7 +2175,7 @@ fn resolveLn(ctx: *ResolveCtx, scl: *const Scl, node: Ln) Error!void {
         for (ln_type.dos) |do_ref| {
             const do_type = scl.templates.doType(do_ref.type) orelse return error.UnresolvedType;
             var below = std.EnumSet(Fc).empty;
-            try collectFcs(scl, do_type, &below, max_type_depth);
+            try collectFcs(ctx.a, scl, do_type, &below, max_type_depth);
             if (!contains(&below, fc, ctx.mirror_se_to_sg)) continue;
 
             var do_buf: [acsi.max_reference_len]u8 = undefined;
@@ -2276,14 +2282,37 @@ fn resolveSgcb(ctx: *ResolveCtx, node: Ln, fc_name: []const u8) Error!void {
 }
 
 /// Are any of this data object's attributes (or its sub-objects') under `fc`?
-fn collectFcs(scl: *const Scl, do_type: *const DoType, out: *std.EnumSet(Fc), budget: u8) Error!void {
+///
+/// The walk visits each DOType at most once per remaining depth budget (`a` holds
+/// the visited map): a DOType whose sub-objects all name the same next type used
+/// to be walked once per path, `fan-out ^ depth` calls from a document of a few
+/// hundred bytes.
+fn collectFcs(a: std.mem.Allocator, scl: *const Scl, do_type: *const DoType, out: *std.EnumSet(Fc), budget: u8) Error!void {
+    var seen: std.AutoHashMapUnmanaged(*const DoType, u8) = .empty;
+    defer seen.deinit(a);
+    try collectFcsWalk(a, &seen, scl, do_type, out, budget);
+}
+
+fn collectFcsWalk(
+    a: std.mem.Allocator,
+    seen: *std.AutoHashMapUnmanaged(*const DoType, u8),
+    scl: *const Scl,
+    do_type: *const DoType,
+    out: *std.EnumSet(Fc),
+    budget: u8,
+) Error!void {
     if (budget == 0) return error.TypeTooDeep;
+    // A walk that started with a smaller (or equal) budget and returned without an error already covered
+    // everything this one would reach; a walk with less budget left than any before can still hit the depth limit.
+    const entry = try seen.getOrPut(a, do_type);
+    if (entry.found_existing and entry.value_ptr.* <= budget) return;
+    entry.value_ptr.* = budget;
     for (do_type.das) |da| {
         if (da.fc) |fc| out.insert(fc);
     }
     for (do_type.sdos) |sdo| {
         const sub = scl.templates.doType(sdo.type) orelse return error.UnresolvedType;
-        try collectFcs(scl, sub, out, budget - 1);
+        try collectFcsWalk(a, seen, scl, sub, out, budget - 1);
     }
 }
 
@@ -2323,7 +2352,7 @@ fn resolveDoType(
     for (do_type.sdos) |sdo| {
         const sub = scl.templates.doType(sdo.type) orelse return error.UnresolvedType;
         var below = std.EnumSet(Fc).empty;
-        try collectFcs(scl, sub, &below, max_type_depth);
+        try collectFcs(ctx.a, scl, sub, &below, max_type_depth);
         if (!contains(&below, fc, ctx.mirror_se_to_sg)) continue;
         var buf: [acsi.max_reference_len]u8 = undefined;
         const name = try join(&buf, parent, sdo.name);
@@ -2468,6 +2497,7 @@ fn emit(
     value: ?[]const u8,
     enum_type: []const u8,
 ) Error!void {
+    if (ctx.nodes.items.len >= max_nodes) return error.TooLarge;
     try ctx.nodes.append(ctx.a, .{
         .domain = ctx.domain,
         .item = try ctx.a.dupe(u8, item),
@@ -3615,4 +3645,99 @@ test "Model.sboClass reads the configured value, and an object without one has n
     try testing.expectEqual(@as(?control.SboClass, .operate_many), m.sboClass("ALD", "GGIO1$CO$SPCSO1"));
     try testing.expectEqual(@as(?control.SboClass, null), m.sboClass("ALD", "GGIO1$CO$SPCSO2"));
     try testing.expectEqual(@as(?control.SboClass, null), m.sboClass("ALD", "GGIO1"));
+}
+
+test "sweep: a type graph that fans out is TooLarge at max_nodes, not a billion names" {
+    const a = testing.allocator;
+    // DAType S0..S9: every one has four members of the next, S9 four leaves: 4^10 names from 1 KiB of SCL.
+    var types: std.ArrayList(u8) = .empty;
+    defer types.deinit(a);
+    for (0..10) |i| {
+        try types.print(a, "<DAType id=\"S{d}\">", .{i});
+        for (0..4) |m| {
+            if (i + 1 < 10) {
+                try types.print(a, "<BDA name=\"m{d}\" bType=\"Struct\" type=\"S{d}\"/>", .{ m, i + 1 });
+            } else {
+                try types.print(a, "<BDA name=\"m{d}\" bType=\"BOOLEAN\"/>", .{m});
+            }
+        }
+        try types.appendSlice(a, "</DAType>");
+    }
+    const text = try std.fmt.allocPrint(a,
+        \\<SCL xmlns="http://www.iec.ch/61850/2003/SCL"><IED name="TESTIED"><AccessPoint name="AP1"><Server>
+        \\<LDevice inst="LD"><LN lnClass="GGIO" lnType="T1" inst="1"/></LDevice></Server></AccessPoint></IED>
+        \\<DataTypeTemplates><LNodeType id="T1" lnClass="GGIO"><DO name="X" type="D1"/></LNodeType>
+        \\<DOType id="D1"><DA name="s" bType="Struct" type="S0" fc="ST"/></DOType>{s}</DataTypeTemplates></SCL>
+    , .{types.items});
+    defer a.free(text);
+    try testing.expectError(error.TooLarge, resolveText(text));
+}
+
+test "sweep: sub-data-objects that fan out are walked once per type, not once per path (and end in TooLarge)" {
+    const a = testing.allocator;
+    // DOType D0..D10: every one has six sub-objects of the next type, D10 one attribute. The walk that
+    // collects the functional constraints below a data object made 6^10 calls per data object before.
+    var types: std.ArrayList(u8) = .empty;
+    defer types.deinit(a);
+    for (0..11) |i| {
+        try types.print(a, "<DOType id=\"D{d}\">", .{i});
+        if (i < 10) {
+            for (0..6) |m| try types.print(a, "<SDO name=\"o{d}\" type=\"D{d}\"/>", .{ m, i + 1 });
+        } else {
+            try types.appendSlice(a, "<DA name=\"v\" bType=\"BOOLEAN\" fc=\"ST\"/>");
+        }
+        try types.appendSlice(a, "</DOType>");
+    }
+    const text = try std.fmt.allocPrint(a,
+        \\<SCL xmlns="http://www.iec.ch/61850/2003/SCL"><IED name="TESTIED"><AccessPoint name="AP1"><Server>
+        \\<LDevice inst="LD"><LN lnClass="GGIO" lnType="T1" inst="1"/></LDevice></Server></AccessPoint></IED>
+        \\<DataTypeTemplates><LNodeType id="T1" lnClass="GGIO"><DO name="X" type="D0"/></LNodeType>{s}</DataTypeTemplates></SCL>
+    , .{types.items});
+    defer a.free(text);
+    try testing.expectError(error.TooLarge, resolveText(text));
+}
+
+test "sweep: a type reached by a short and by a long path is walked for both, names found" {
+    const a = testing.allocator;
+    // D1 is reached by the short path (a) and, deeper, by the long path (b -> D3 -> D1): both paths find its attributes.
+    const text = wrap(
+        \\<LNodeType id="T1" lnClass="GGIO"><DO name="X" type="D0"/></LNodeType>
+        \\<DOType id="D0"><SDO name="a" type="D1"/><SDO name="b" type="D3"/></DOType>
+        \\<DOType id="D3"><SDO name="c" type="D1"/></DOType>
+        \\<DOType id="D1"><SDO name="d" type="D2"/><DA name="q" bType="BOOLEAN" fc="MX"/></DOType>
+        \\<DOType id="D2"><DA name="v" bType="BOOLEAN" fc="ST"/></DOType>
+    , "");
+    var s = try parse(a, text, .{});
+    defer s.deinit();
+    var m = try resolve(&s, a, "TESTIED");
+    defer m.deinit();
+    try testing.expect(m.has("TESTIEDLD", "GGIO1$ST$X$a$d$v"));
+    try testing.expect(m.has("TESTIEDLD", "GGIO1$ST$X$b$c$d$v"));
+    try testing.expect(m.has("TESTIEDLD", "GGIO1$MX$X$b$c$q"));
+}
+
+test "sweep: a short path to a type does not hide the depth limit on a long path to it" {
+    const a = testing.allocator;
+    // D0 reaches T directly (12 - 1 = 11 left, the 4-type tail below it fits) and at the end of an 8-type chain
+    // (3 left, the tail runs out): the second walk must not be skipped because the first one had more budget.
+    var types: std.ArrayList(u8) = .empty;
+    defer types.deinit(a);
+    try types.appendSlice(a, "<DOType id=\"D0\"><SDO name=\"a\" type=\"T\"/><SDO name=\"b\" type=\"C1\"/></DOType>");
+    for (1..9) |i| {
+        if (i < 8) {
+            try types.print(a, "<DOType id=\"C{d}\"><SDO name=\"n\" type=\"C{d}\"/></DOType>", .{ i, i + 1 });
+        } else {
+            try types.appendSlice(a, "<DOType id=\"C8\"><SDO name=\"n\" type=\"T\"/></DOType>");
+        }
+    }
+    try types.appendSlice(a, "<DOType id=\"T\"><SDO name=\"n\" type=\"U1\"/></DOType><DOType id=\"U1\"><SDO name=\"n\" type=\"U2\"/></DOType>" ++
+        "<DOType id=\"U2\"><SDO name=\"n\" type=\"U3\"/></DOType><DOType id=\"U3\"><SDO name=\"n\" type=\"U4\"/></DOType>" ++
+        "<DOType id=\"U4\"><DA name=\"v\" bType=\"BOOLEAN\" fc=\"ST\"/></DOType>");
+    const text = try std.fmt.allocPrint(a,
+        \\<SCL xmlns="http://www.iec.ch/61850/2003/SCL"><IED name="TESTIED"><AccessPoint name="AP1"><Server>
+        \\<LDevice inst="LD"><LN lnClass="GGIO" lnType="T1" inst="1"/></LDevice></Server></AccessPoint></IED>
+        \\<DataTypeTemplates><LNodeType id="T1" lnClass="GGIO"><DO name="X" type="D0"/></LNodeType>{s}</DataTypeTemplates></SCL>
+    , .{types.items});
+    defer a.free(text);
+    try testing.expectError(error.TypeTooDeep, resolveText(text));
 }
