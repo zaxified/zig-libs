@@ -6,7 +6,7 @@
 
 **Scope:** core — Apache DataFusion 56.0.0 scalar functions for reach (PostgreSQL 17.12 itself is the semantic reference, as before), against CockroachDB 26.4, DuckDB 2.0, PGlite, libpg_query 18.1 and sqlparser-rs 0.64 (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (2367/2469, 102 eq) · src 82440df0d2dff407
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (2496/2601, 105 eq) · src f1865e411995ddac
 
 **Hardening:** fuzz 2026-12-22 (160,000-run driver verdict clean with the escapes of `E''` strings, after 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -624,11 +624,16 @@ one character either way; six mutants), `F_LDECIMAL` (it only picks the locale's
 
 ## Open
 
-- **Delta mutation of the JSON code (G6), first pass 2026-12-22:** 129 mutants over `jsonb.zig` and the new paths of
-  `parse.zig` and `eval.zig`, 105 killed, 24 survivors not yet triaged (mostly the lexer: a wrong separator in an
-  array or object, `[1.]`/`[1e]`, a high surrogate `\uDBFF`, escapes after a high surrogate; the text's `, `/`: `
-  spacing inside nested values; the raw scalar's place in the order; key lists of a non-text `ARRAY[…]`). Each needs a
-  killing test or an argued equivalence before the card takes the delta.
+Nothing. The latest runs:
+
+**Delta mutation 2026-12-22 (JSON: `jsonb.zig` and the new paths of `parse.zig` and `eval.zig`; 132 mutants, 129 killed, 3 equivalent, 0 open):**
+the lexer (separators, numbers cut after the point or the exponent, escapes and surrogate pairs), the canonical text, the order, `@>`, paths and key
+lists. A first pass of 129 left 25 survivors. 22 were gaps of the tests and are killed now, by expected values from PostgreSQL 17.12 and, for the
+lexer, RFC 8259. One of the gaps was a defect: a malformed token after a number past `numeric` was reported as the number's error (CHANGELOG); its fix
+brought the last three mutants. Equivalent: the two early answers of the order for a scalar against an object (the comparison by rank gives the same),
+and the scalar test of `@>` before `scalarEqual` and `deepContains`, which both answer false for a scalar against a container.
+One mutant panicked on `\uDBFF`: only the mutant does. In the module every high surrogate waits for its low half, so the encoder never gets one
+(tests: `"\udbff\udfff"` is U+10FFFF, `"\udbff"` alone is 22P02).
 
 **Delta mutation 2026-12-22 (`numeric(p, s)` with a negative scale or a scale above the precision, 11 mutants, 10 killed, 1 equivalent, 0 open):**
 the scale's two bounds, the minus sign of the second modifier, the precision bound, the rounding of the first step (scale taken as 0), the
