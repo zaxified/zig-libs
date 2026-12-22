@@ -147,11 +147,10 @@ test "ANCHOR (gated): threshold-issue → aggregate → show → verify PASSES" 
     defer kk.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(1), frOf(2), frOf(3) };
-    const h = try p.commonBase(&attrs);
 
     const partials = [_]cred.PartialCredential{
-        try cred.signPartial(&kk.sk_shares[0], h, &attrs),
-        try cred.signPartial(&kk.sk_shares[2], h, &attrs),
+        try cred.signPartial(&kk.sk_shares[0], p, &attrs),
+        try cred.signPartial(&kk.sk_shares[2], p, &attrs),
     };
     const credential = try cred.aggregateCredential(allocator, &partials, 2);
     try std.testing.expect(cred.psVerifyPlain(kk.master_vk, credential, &attrs));
@@ -176,10 +175,9 @@ test "SOUNDNESS (gated): tampered credential / wrong disclosed value / mutated c
     defer kk.deinit(allocator);
 
     const attrs = [_]Fr{ frOf(11), frOf(22) };
-    const h = try p.commonBase(&attrs);
     const partials = [_]cred.PartialCredential{
-        try cred.signPartial(&kk.sk_shares[0], h, &attrs),
-        try cred.signPartial(&kk.sk_shares[1], h, &attrs),
+        try cred.signPartial(&kk.sk_shares[0], p, &attrs),
+        try cred.signPartial(&kk.sk_shares[1], p, &attrs),
     };
     const credential = try cred.aggregateCredential(allocator, &partials, 2);
     const disclosed = [_]bool{ true, false };
@@ -226,10 +224,9 @@ test "SOUNDNESS (gated): a show proof answers only the verifier's context and th
     // Attributes 0 and 2 carry the same value, so a revealed VALUE alone
     // does not say which attribute was shown.
     const attrs = [_]Fr{ frOf(5), frOf(9), frOf(5) };
-    const h = try p.commonBase(&attrs);
     const partials = [_]cred.PartialCredential{
-        try cred.signPartial(&kk.sk_shares[0], h, &attrs),
-        try cred.signPartial(&kk.sk_shares[1], h, &attrs),
+        try cred.signPartial(&kk.sk_shares[0], p, &attrs),
+        try cred.signPartial(&kk.sk_shares[1], p, &attrs),
     };
     const credential = try cred.aggregateCredential(allocator, &partials, 2);
 
@@ -264,10 +261,9 @@ test "THRESHOLD (gated): fewer than t partials fails aggregation" {
     try keys.keygenSeededForTest(&kk, allocator, prng.random(), 2, 3, 5); // t=3
     defer kk.deinit(allocator);
     const attrs = [_]Fr{ frOf(7), frOf(8) };
-    const h = try p.commonBase(&attrs);
     const too_few = [_]cred.PartialCredential{
-        try cred.signPartial(&kk.sk_shares[0], h, &attrs),
-        try cred.signPartial(&kk.sk_shares[1], h, &attrs),
+        try cred.signPartial(&kk.sk_shares[0], p, &attrs),
+        try cred.signPartial(&kk.sk_shares[1], p, &attrs),
     };
     try std.testing.expectError(error.NotEnoughPartials, cred.aggregateCredential(allocator, &too_few, 3));
 }

@@ -34,13 +34,11 @@ defer keys.deinit(allocator); // wipes the master key and every share
 const vk = try coconut.aggregateVerificationKeys(allocator, keys.vk_shares[0..t]);
 defer vk.deinit(allocator);
 
-// The common signing base every authority derives from the public commitment.
-// Each authority computes it itself from the attributes it signs: two signatures on one
-// `h` over different attributes combine into a credential nobody issued.
-const h = try p.commonBase(&attributes);
-
 // Fable cores (threshold-issue → aggregate → selective-disclosure show → verify):
-const partial = try coconut.signPartial(&keys.sk_shares[j], h, &attributes); // the share by pointer
+// Each authority derives the signing base itself from its own `p` and the attributes it signs
+// (`p.commonBase`): two signatures on one base over different attributes would combine into a
+// credential nobody issued.
+const partial = try coconut.signPartial(&keys.sk_shares[j], p, &attributes); // the share by pointer
 const cred    = try coconut.aggregateCredential(allocator, partials, t);
 // `context` = the verifier's fresh nonce + its name; the proof answers only that.
 const proof   = try coconut.proveCredential(allocator, io, p, vk, cred, &attributes, &disclosed, context);

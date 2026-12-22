@@ -95,15 +95,14 @@ pub fn main() !void {
     attributes[zone_index] = attributeScalar("zone:A-B");
     attributes[age_band_index] = attributeScalar("age-band:60+");
 
-    // Every authority must sign over the SAME base point, and it is derived
-    // from the attribute commitment, not chosen — otherwise the partials
-    // cannot be combined at all.
-    const base = try parameters.commonBase(&attributes);
-
     // ── two authorities issue, independently ─────────────────────────────
+    // `signPartial` derives the base point from the attributes it signs, so
+    // every authority signs over the same one and the partials combine. Nobody
+    // sends a base: two attribute sets signed on one base would combine into a
+    // pass that no authority issued.
     var partials: [threshold]coconut.PartialCredential = undefined;
     for (committee.sk_shares[0..threshold], &partials) |*share, *out| {
-        out.* = coconut.signPartial(share, base, &attributes) catch |err| switch (err) {
+        out.* = coconut.signPartial(share, parameters, &attributes) catch |err| switch (err) {
             // An authority handed an attribute vector of the wrong width
             // refuses rather than signing something it cannot interpret.
             error.MismatchedAttributes => {

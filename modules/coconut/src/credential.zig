@@ -276,8 +276,10 @@ fn signingExponentBody(out: *Fr, x: *const Fr, ys: []const Fr, attributes: []con
 /// secret key. REAL, mechanical — the oracle a correct threshold
 /// aggregation must reproduce byte-for-byte. The key comes in by pointer;
 /// the body runs one frame down and the stack it dirtied is zeroed after it
-/// (`burn.zig`). Refuses what `signPartial` refuses: a wrong attribute count
-/// and a base that is the identity or outside G1.
+/// (`burn.zig`). Refuses a wrong attribute count and a base that is the
+/// identity or outside G1 (`[e] T` for a `T` of small order reveals `e` modulo
+/// that order). It cannot see whether `h` belongs to `attributes`: see
+/// `signPartial`, which computes its base itself.
 pub fn psSignWithSecret(sk: *const SecretKey, h: g1.Affine, attributes: []const Fr) CoconutError!Credential {
     if (sk.ys.len != attributes.len) return error.MismatchedAttributes;
     if (g1.Jacobian.fromAffine(h).isIdentity() or !inG1(h)) return error.InvalidEncoding;
@@ -412,23 +414,24 @@ fn showChallenge(
 
 /// §4.2 `Sign` (threshold, per-authority): the authority holding Shamir
 /// share `(x(j), y_i(j))` produces `σⱼ = (h, [x(j) + Σ mᵢ yᵢ(j)] h)` over
-/// the caller-supplied common base `h` (`params.commonBase` — every
-/// authority MUST use the same `h` or the partials cannot be Lagrange-
-/// combined). GATED core.
+/// the common base `h = parameters.commonBase(attributes)`. Every authority
+/// derives the same `h` from the same attributes, so the partials can be
+/// Lagrange-combined. GATED core.
 ///
-/// **One base, one attribute vector.** `h` must be `Parameters.commonBase` of
-/// exactly these `attributes`, computed by the authority itself, never a point
-/// the requester sent: two signatures on one `h` over different attributes
-/// combine linearly into a valid credential on a third vector nobody issued.
-/// `signPartial` cannot see that; it only refuses the identity and points
-/// outside G1.
+/// **One base, one attribute vector.** The base is computed here and is not a
+/// parameter: two signatures on one `h` over different attributes combine
+/// linearly into a valid credential on a third vector nobody issued. That
+/// rests on `parameters` being the authority's own (`Parameters.generate`):
+/// attribute generators with a known relation between them give one
+/// commitment, and so one base, to many vectors.
 ///
-/// The share comes in by pointer; the body runs one frame down and the stack
-/// it dirtied is zeroed after it (`burn.zig`).
-pub fn signPartial(share: *const SecretKeyShare, h: g1.Affine, attributes: []const Fr) CoconutError!PartialCredential {
+/// `error.MismatchedAttributes` unless the share, `parameters` and `attributes`
+/// agree on the attribute count. The share comes in by pointer; the body runs
+/// one frame down and the stack it dirtied is zeroed after it (`burn.zig`).
+pub fn signPartial(share: *const SecretKeyShare, parameters: Parameters, attributes: []const Fr) CoconutError!PartialCredential {
     if (share.ys.len != attributes.len) return error.MismatchedAttributes;
-    // `[e] T` for a `T` of small order reveals `e` mod that order.
-    if (g1.Jacobian.fromAffine(h).isIdentity() or !inG1(h)) return error.InvalidEncoding;
+    // No secret in it, so outside the burned body.
+    const h = try parameters.commonBase(attributes);
     // The share is a point-evaluation of the master key vector, so the
     // partial signing exponent is the SAME `x + Σ mᵢ yᵢ` form over the
     // share's scalars — Lagrange over these exponents reconstructs the
@@ -835,9 +838,9 @@ test "SOUNDNESS: a point outside G1 is no credential (no authority signed anythi
     const forged = Credential{ .h = t, .s = g1.Affine.identity };
     if (psVerifyPlain(kk.master_vk, forged, &attrs)) return error.PsForgeryAccepted;
     try std.testing.expectError(error.InvalidEncoding, Credential.fromBytes(forged.toBytes()));
-    // An authority asked to sign under T would hand out `[e] T`, i.e. its
-    // signing exponent mod the order of T.
-    try std.testing.expectError(error.InvalidEncoding, signPartial(&kk.sk_shares[0], t, &attrs));
+    // A signer that takes its base from outside would hand out `[e] T`, i.e.
+    // its signing exponent mod the order of T.
+    try std.testing.expectError(error.InvalidEncoding, psSignWithSecret(&kk.master_sk, t, &attrs));
 
     // Show proof from public data only: σ₁' = T, σ₂' = ν = 1, blinding r = 0
     // (so ν = [0] T and no scalar is reduced mod r against a point of another
@@ -925,20 +928,53 @@ test "psVerifyPlain refuses s carrying a cofactor-torsion component the pairing 
     try std.testing.expect(!psVerifyPlain(f.kk.master_vk, bad, &f.attrs));
 }
 
-test "signPartial refuses the identity base and an attribute vector shorter than the key" {
+test "signPartial refuses a share, parameters or an attribute vector of another length" {
     const allocator = std.testing.allocator;
     var f = try Fixture.init(allocator, 0xA002);
     defer f.deinit(allocator);
-    try std.testing.expectError(error.InvalidEncoding, signPartial(&f.kk.sk_shares[0], g1.Affine.identity, &f.attrs));
-    try std.testing.expectError(error.MismatchedAttributes, signPartial(&f.kk.sk_shares[0], f.cred.h, f.attrs[0..2]));
+    const share = &f.kk.sk_shares[0];
+    const p2 = try Parameters.generate(allocator, 2);
+    defer p2.deinit(allocator);
+    const share2 = keys.SecretKeyShare{ .index = share.index, .x = share.x, .ys = share.ys[0..2] };
+    _ = try signPartial(share, f.p, &f.attrs);
+    _ = try signPartial(&share2, p2, f.attrs[0..2]);
+    // One of the three differs from the other two.
+    try std.testing.expectError(error.MismatchedAttributes, signPartial(&share2, f.p, &f.attrs));
+    try std.testing.expectError(error.MismatchedAttributes, signPartial(share, p2, &f.attrs));
+    try std.testing.expectError(error.MismatchedAttributes, signPartial(share, f.p, f.attrs[0..2]));
+    // A hand-built struct with `q` right and one generator missing.
+    var odd = f.p;
+    odd.hs = f.p.hs[0..2];
+    try std.testing.expectError(error.MismatchedAttributes, signPartial(share, odd, &f.attrs));
+}
+
+test "signPartial: one base per attribute vector, the same at every authority" {
+    const allocator = std.testing.allocator;
+    var f = try Fixture.init(allocator, 0xA005);
+    defer f.deinit(allocator);
+    const a = try signPartial(&f.kk.sk_shares[0], f.p, &f.attrs);
+    const b = try signPartial(&f.kk.sk_shares[1], f.p, &f.attrs);
+    const base = g1.toBytesCompressed(try f.p.commonBase(&f.attrs));
+    try std.testing.expectEqualSlices(u8, &base, &g1.toBytesCompressed(a.h));
+    try std.testing.expectEqualSlices(u8, &base, &g1.toBytesCompressed(b.h));
+    try std.testing.expect(psVerifyPlain(f.kk.master_vk, try aggregateCredential(allocator, &.{ a, b }, 2), &f.attrs));
+    // Another vector, one position changed at a time, gets another base, so
+    // its signature does not combine with the first one.
+    for (0..f.attrs.len) |i| {
+        var other = f.attrs;
+        other[i] = other[i].add(Fr.one);
+        const c = try signPartial(&f.kk.sk_shares[1], f.p, &other);
+        try std.testing.expect(!std.mem.eql(u8, &base, &g1.toBytesCompressed(c.h)));
+        try std.testing.expectError(error.InconsistentBase, aggregateCredential(allocator, &.{ a, c }, 2));
+    }
 }
 
 test "aggregateCredential refuses t == 0 and partials whose bases differ only in y" {
     const allocator = std.testing.allocator;
     var f = try Fixture.init(allocator, 0xA003);
     defer f.deinit(allocator);
-    const a = try signPartial(&f.kk.sk_shares[0], f.cred.h, &f.attrs);
-    const b = try signPartial(&f.kk.sk_shares[1], f.cred.h, &f.attrs);
+    const a = try signPartial(&f.kk.sk_shares[0], f.p, &f.attrs);
+    const b = try signPartial(&f.kk.sk_shares[1], f.p, &f.attrs);
     try std.testing.expectError(error.NotEnoughPartials, aggregateCredential(allocator, &.{ a, b }, 0));
     var neg_b = b;
     neg_b.h = g1.Jacobian.fromAffine(b.h).negate().toAffine();
@@ -1153,8 +1189,8 @@ test "aggregateCredential refuses partials whose bases differ only in x or only 
     const allocator = std.testing.allocator;
     var f = try Fixture.init(allocator, 0xA009);
     defer f.deinit(allocator);
-    const a = try signPartial(&f.kk.sk_shares[0], f.cred.h, &f.attrs);
-    const b = try signPartial(&f.kk.sk_shares[1], f.cred.h, &f.attrs);
+    const a = try signPartial(&f.kk.sk_shares[0], f.p, &f.attrs);
+    const b = try signPartial(&f.kk.sk_shares[1], f.p, &f.attrs);
     _ = try aggregateCredential(allocator, &.{ a, b }, 2);
     var bx = b;
     bx.h.x = bx.h.x.add(bls.Fp.one);
@@ -1661,12 +1697,11 @@ fn fuzzProtocol(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void
     var prng = std.Random.DefaultPrng.init(std.mem.readInt(u64, &prng_seed, .little));
 
     const attrs = [_]Fr{ frOf(src.value(u32)), frOf(src.value(u32)), frOf(src.value(u32)) };
-    const h = try f.params.commonBase(&attrs);
     const first = src.valueRangeAtMost(u8, 0, 2);
     const second = (first + 1 + src.valueRangeAtMost(u8, 0, 1)) % 3;
     const partials = [_]PartialCredential{
-        try signPartial(&f.keys_a.sk_shares[first], h, &attrs),
-        try signPartial(&f.keys_a.sk_shares[second], h, &attrs),
+        try signPartial(&f.keys_a.sk_shares[first], f.params, &attrs),
+        try signPartial(&f.keys_a.sk_shares[second], f.params, &attrs),
     };
     const credential = try aggregateCredential(gpa, &partials, 2);
     if (!psVerifyPlain(f.keys_a.master_vk, credential, &attrs)) return error.GenuineCredentialRefused;
