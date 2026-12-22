@@ -2114,3 +2114,102 @@ test "delta: publish makes the bytes of the zstd command also on a larger progra
     }
     try testing.expectEqualSlices(u8, try t.read("cli.patch"), ours);
 }
+
+test "no-panic 2026-12-22: a pre-release number that does not fit is no version" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    // `std.SemanticVersion.parse` takes it, `order` runs into `unreachable`
+    const big = "2.0.0-99999999999999999999a";
+    try testing.expectError(error.BadOptions, t.updater(big));
+    var u = try t.updater("2.0.0-rc.1");
+    defer u.deinit();
+    try t.manifest("{\"app\":\"shop\",\"version\":\"" ++ big ++ "\",\"files\":[]}");
+    try testing.expectError(error.BadManifest, u.check(t.a()));
+    try t.manifest("{\"app\":\"shop\",\"version\":\"2.0.0\",\"min_version\":\"" ++ big ++ "\",\"files\":[]}");
+    try testing.expectError(error.BadManifest, u.check(t.a()));
+    // the state file is the user's to write
+    try t.write("state/update.json", "{\"seen\":\"" ++ big ++ "\",\"ready\":{\"version\":\"" ++ big ++ "\",\"size\":1,\"sha256\":\"00\"}}");
+    try testing.expectEqual(.run, try u.begin());
+    // a number that does fit stays a version
+    try t.manifest("{\"app\":\"shop\",\"version\":\"2.0.0-18446744073709551615\",\"files\":[]}");
+    try testing.expectEqual(null, try u.check(t.a()));
+    const r = try t.release(big);
+    try testing.expectError(error.BadRelease, t.publishWith(&t.key, &r));
+}
+
+test "no-panic 2026-12-22: a program with a space in its name is brought back too" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.write("app/My Shop", "version 1.0.0");
+    try t.publish("1.1.0");
+    var o = t.options("1.0.0");
+    o.program = try t.a().print("{s}/app/My Shop", .{t.root});
+    {
+        var u = try t.updaterWith(o);
+        defer u.deinit();
+        try u.download(&(try u.check(t.a())).?, null);
+        try u.install();
+    }
+    o.version = "1.1.0";
+    for (0..3) |i| {
+        var u = try t.updaterWith(o);
+        defer u.deinit();
+        try testing.expectEqual(@as(selfupdate.Begin, if (i < 2) .run else .restart), try u.begin());
+    }
+    try testing.expectEqualStrings("version 1.0.0", try t.read("app/My Shop"));
+}
+
+fn repeated(a: std.mem.Allocator, c: u8, n: usize) ![]u8 {
+    const out = try a.alloc(u8, n);
+    @memset(out, c);
+    return out;
+}
+
+test "no-panic 2026-12-22: publish refuses a file name no program would take" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    // `<app>-1.1.0-x86_64-linux`: 19 characters after the name
+    var r = try t.release("1.1.0");
+    r.app = try repeated(t.a(), 'a', 182);
+    try testing.expectError(error.BadRelease, t.publishWith(&t.key, &r));
+    try testing.expect(!t.exists("source/manifest.json"));
+    r.app = try repeated(t.a(), 'a', 181);
+    try t.publishWith(&t.key, &r);
+}
+
+test "no-panic 2026-12-22: publish refuses a patch name no program would take" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    // the patch: 31 characters more than the file's name
+    var r = try t.release("1.1.0");
+    var built = r.files[0];
+    built.from = &.{built.path};
+    r.files = &.{built};
+    r.app = try repeated(t.a(), 'a', 151);
+    try testing.expectError(error.BadRelease, t.publishWith(&t.key, &r));
+    r.app = try repeated(t.a(), 'a', 150);
+    try t.publishWith(&t.key, &r);
+}
+
+test "no-panic 2026-12-22: publish refuses a manifest of max_manifest bytes or more" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    var r = try t.release("1.1.0");
+    r.notes = "x";
+    try t.publishWith(&t.key, &r);
+    const base = (try t.read("source/manifest.json")).len - 1;
+    r = try t.release("1.2.0");
+    r.notes = try repeated(t.a(), 'x', selfupdate.max_manifest - base);
+    try testing.expectError(error.BadRelease, t.publishWith(&t.key, &r));
+    r.notes = r.notes[1..];
+    try t.publishWith(&t.key, &r);
+    try testing.expectEqual(selfupdate.max_manifest - 1, (try t.read("source/manifest.json")).len);
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    try testing.expectEqualStrings("1.2.0", (try u.check(t.a())).?.version);
+}

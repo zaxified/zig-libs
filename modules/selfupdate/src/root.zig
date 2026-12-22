@@ -51,7 +51,7 @@ pub const meta = .{
 
 pub const manifest_name = "manifest.json";
 pub const signature_name = "manifest.json.minisig";
-/// No manifest is longer.
+/// A manifest and its signature are shorter than this.
 pub const max_manifest = 256 * 1024;
 
 /// `x86_64-linux`: what a build is for.
@@ -282,7 +282,7 @@ pub const Updater = struct {
     /// Keeps `options` and opens `state_dir` (made when it is not there; the
     /// user's own directory).
     pub fn init(gpa: Allocator, io: Io, options: Options, state_dir: []const u8) InitError!Updater {
-        const running = std.SemanticVersion.parse(options.version) catch return error.BadOptions;
+        const running = publishing.parseVersion(options.version) orelse return error.BadOptions;
         if (!goodName(options.app) or options.public_keys.len == 0) return error.BadOptions;
         const keys = try gpa.alloc(minisign.RawPublicKey, options.public_keys.len);
         errdefer gpa.free(keys);
@@ -363,7 +363,7 @@ pub const Updater = struct {
             }
         }
         const r = s.ready orelse return .run;
-        const newer = std.SemanticVersion.parse(r.version) catch null;
+        const newer = publishing.parseVersion(r.version);
         if (newer != null and newer.?.order(u.running) == .gt and !s.isBad(r.version)) {
             if (u.installReady(a, &s)) |_| return .restart else |e| switch (e) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -407,9 +407,10 @@ pub const Updater = struct {
         const rest = std.mem.cutPrefix(u8, file, u.name) orelse return false;
         const dotted = std.mem.cutPrefix(u8, rest, ".") orelse return false;
         const middle = std.mem.cutSuffix(u8, dotted, ".old") orelse return false;
-        if (!goodName(file)) return false;
+        // (not `goodName(file)`: the program's own name may hold what a name of
+        // the source may not, a space say; `middle` can hold no separator)
         if (std.mem.eql(u8, middle, "bad")) return true;
-        _ = std.SemanticVersion.parse(middle) catch return false;
+        _ = publishing.parseVersion(middle) orelse return false;
         return true;
     }
 
@@ -443,17 +444,17 @@ pub const Updater = struct {
         if (!std.mem.eql(u8, m.app, u.options.app)) return error.OtherApp;
         const now = u.options.now orelse Io.Clock.real.now(u.io).toSeconds();
         if (m.expires) |t| if (now >= t) return error.Stale;
-        const version = std.SemanticVersion.parse(m.version) catch return error.BadManifest;
-        const least: ?std.SemanticVersion = if (m.min_version) |v| std.SemanticVersion.parse(v) catch return error.BadManifest else null;
+        const version = publishing.parseVersion(m.version) orelse return error.BadManifest;
+        const least: ?std.SemanticVersion = if (m.min_version) |v| publishing.parseVersion(v) orelse return error.BadManifest else null;
 
         {
             try u.mutex.lock(u.io);
             defer u.mutex.unlock(u.io);
             var s = try u.load(arena);
-            if (std.SemanticVersion.parse(s.seen)) |seen| {
+            if (publishing.parseVersion(s.seen)) |seen| {
                 if (version.order(u.running) == .gt and version.order(seen) == .lt) return error.Downgrade;
                 if (version.order(seen) == .gt) s.seen = m.version;
-            } else |_| s.seen = m.version;
+            } else s.seen = m.version;
             u.store(arena, &s) catch |e| if (e != error.StateNotKept) return @errorCast(e);
             if (version.order(u.running) != .gt or s.isBad(m.version)) return null;
         }
