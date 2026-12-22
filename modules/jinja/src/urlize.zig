@@ -179,19 +179,22 @@ fn httpMatch(s: []const u8) bool {
 /// `^\S+@\w[\w.-]*\.\w+$`.
 fn emailMatch(s: []const u8) bool {
     for (s) |c| if (isSpace(c)) return false;
+    // The domain's last `.` and the label after it do not depend on which `@` is tried: look at
+    // them once (per `@` they were rescanned, quadratic on `a@a@a@...`).
+    const last_dot = std.mem.findScalarLast(u8, s, '.') orelse return false;
+    for (s[last_dot + 1 ..]) |c| if (!isWordByte(c)) return false;
     var k: usize = 1;
     while (k < s.len) : (k += 1) {
         if (s[k] != '@') continue;
+        // `k < last_dot`: the label after the last `.` was checked to hold word bytes only, `@` is none.
         const a = s[k + 1 ..];
         if (a.len == 0 or !isWordByte(a[0])) continue;
-        const d = std.mem.findScalarLast(u8, a, '.') orelse continue;
+        const d = last_dot - (k + 1);
         if (d < 1 or d + 1 >= a.len) continue;
         var ok = true;
         for (a[1..d]) |c| if (!isWordByte(c) and c != '.' and c != '-') {
             ok = false;
-        };
-        for (a[d + 1 ..]) |c| if (!isWordByte(c)) {
-            ok = false;
+            break;
         };
         if (ok) return true;
     }
@@ -288,4 +291,11 @@ pub fn urlize(arena: std.mem.Allocator, escaped: []const u8, o: Options) Error![
         try out.appendSlice(arena, tail);
     }
     return out.items;
+}
+
+test "emailMatch: the regex ^\\S+@\\w[\\w.-]*\\.\\w+$ on small cases (no-panic sweep 2026-12-22 rewrote the scan)" {
+    const yes = [_][]const u8{ "x@y.cz", "a@b@c.d", "a@b.c.d", "a@b-c.d", "a.b@c.d", "a@b_c.d_" };
+    const no = [_][]const u8{ "x@y", "x@y.", "a.b@c", "x@y.c-z", "@y.cz", "x@.cz", "x@y!.cz", "x y@z.cz", "x@y.cz ", "", "@", "a@" };
+    for (yes) |t| try std.testing.expect(emailMatch(t));
+    for (no) |t| try std.testing.expect(!emailMatch(t));
 }

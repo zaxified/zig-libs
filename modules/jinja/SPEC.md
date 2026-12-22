@@ -6,9 +6,9 @@
 
 **Scope:** core — Jinja2 3.1.6 (surveyed 2026-09-30, S3 pass 2026-11-13): faithful core and oracle-checked, now with `format`, `groupby`, `wordwrap`, `filesizeformat`, Unicode case mapping and the `sameas`/`callable` tests; remaining gaps listed in §6 and the builtin table in §6.1 (`urlize`, `pprint`, `random`, `attr`, the `lipsum` global, `{% trans %}`)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-15 (553/590, 37 eq) · src e5dffe82d670d09c
+**Audit:** review 2026-09-02 · mutation 2026-12-22 (590/635, 45 eq) · src 4bc554658759ea20
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JINJA_FUZZ) · ct n/a — template engine (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, JINJA_FUZZ) · ct n/a — template engine (keyword review, 2026-10-07) · panic 2026-12-22 (no assert or unreachable on template or context data; five inputs that cost time quadratic in their size or ran an empty loop 10**18 times are now linear)
 
 **Performance:** not measured
 
@@ -775,7 +775,14 @@ makes these bound tests rather than "it errored eventually" tests.
 
 ## Backlog / deferred
 
-None open.
+- No-panic sweep 2026-12-22 (LOW, not fixed): a template has no CPU or iteration budget. Allocation is
+  bounded (`max_alloc`, `max_items`, the render budget), time is not: nested `for` loops over two
+  `range(4000000)` lists run ~1e13 iterations while allocating one frame per inner loop. Closing it needs
+  a step counter in `render.zig` and a new `Options` field and error; a decision for the embedder-facing API.
+- No-panic sweep 2026-12-22 (LOW, not fixed): `unique` over a list of lists, tuples or maps puts every
+  such item in one hash bucket (their equality is structural and the hash does not look inside), so it is
+  quadratic in the number of container items. Numbers and strings, the usual keys, are linear.
+
 
 ## Roadmap
 
@@ -783,3 +790,30 @@ None open.
   arithmetic in templates. Large: a bignum `Value` kind and every integer filter. No general bignum module exists in the
   collection (`montint` is modular arithmetic), so it needs a decision on where one would live; waits for it.
   Project size: a bignum `Value` kind and every integer filter, plus a general bignum module that does not exist yet (weeks); needs a decision where the bignum lives.
+
+## No-panic sweep 2026-12-22
+
+Every pub entry point (`Environment.compile`/`render`/`renderAlloc`, the loader, `valueFrom`, every filter,
+test and string method reached from a template) was read for `assert`/`unreachable` on template or context data,
+unchecked casts, input-driven allocation or recursion without a cap, and time that grows faster than the input.
+None of the first three exists on a reachable path (`pySlice`, `range`, `**`, `round`, `int(base)`, `batch`,
+`center`, `indent`, `lipsum` and the lexer scans are all bounded or checked). Five MED findings of the last kind
+were fixed; the first is shown by a test that never finished before the fix (pre-fix runs: the filtered suite
+hit a 900 s limit, the repeat test a 90 s one; after the fix the whole suite takes ~12 s). Sizes are chosen so the
+old code took minutes, no test bounds a time from above.
+
+- **MED** `'' * n` and `[] * n` (also `() * n`) with a huge `n`: the result is empty, so the size check passed, then the
+  copy loop ran `n` times. An empty result is returned at once.
+- **MED** `striptags` rescanned to the end of the string for every `<` that has no `>`: quadratic on `'<' * 400000`. One failed
+  scan is remembered.
+- **MED** `unique` compared each item with every earlier one: quadratic on a long list. It is a hash set now, with a hash that
+  agrees with Python equality (`1`, `1.0` and `True` collide on purpose, `0` and `-0.0` too).
+- **MED** `urlize` matched an e-mail by rescanning the domain label for every `@`: quadratic on `a@a@a@...`. The label after
+  the last `.` is checked once and the per-`@` scan stops at its first bad byte.
+- **MED** `str.count`, `str.find`, `str.split(sep)`, `replace` and `in` on strings used `std.mem.find` (Boyer-Moore-Horspool, O(n*m)
+  when the text nearly matches the needle at every position) or `startsWith` per position. They use `value.findFrom`, a two-way
+  matcher (Crochemore-Perrin): linear, no allocation, checked against a naive search on 20 000 random small-alphabet cases.
+
+Not behavioural: every answer is unchanged, nothing newly refused. Delta mutation over the sweep diff: 37/45 killed,
+8 equivalent (cost-only mutants of the linear-time machinery, a 1-byte needle through the two-way path, an unreachable `d < 1`),
+0 open.

@@ -1186,3 +1186,89 @@ test "tojson: ill-formed UTF-8 is BadArgument (any byte, stray ones included); D
     defer gpa.free(out);
     try testing.expectEqualStrings("\"a\\u007f\\u003c\\u003e\\u0026\\u0027\\\"\\b\\u00e9\\ud83d\\ude00\"", out);
 }
+
+// ── no-panic sweep 2026-12-22 ───────────────────────────────────────────────
+//
+// Inputs a hostile template can build cheaply (`'x' * n`, `range(n)`, a context string of
+// a few MiB). Every one used to cost time that grows with the SQUARE of the input (or, for
+// the empty repeat, with an operand the result does not depend on); the assertions pin the
+// answers, the sizes are what made the old code take tens of seconds.
+
+fn filled(arena: std.mem.Allocator, n: usize, c: u8) ![]u8 {
+    const b = try arena.alloc(u8, n);
+    @memset(b, c);
+    return b;
+}
+
+test "sweep-empty-repeat: an empty string / list / tuple repeated 10**18 times is empty at once (the loop used to run n times)" {
+    const gpa = testing.allocator;
+    const out = try renderWith(gpa, .{}, "[{{ ('' * 1000000000000000000)|length }}|{{ ([] * 1000000000000000000)|length }}|{{ (() * 1000000000000000000)|length }}|{{ ('ab' * 0) }}]", empty_ctx);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("[0|0|0|]", out);
+    try testing.expectError(error.OutOfRange, renderWith(gpa, .{}, "{{ ('ab' * 1000000000000)|length }}", empty_ctx));
+}
+
+test "sweep: striptags of a run of unterminated '<' is linear" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const ctx = try jinja.valueFrom(arena.allocator(), .{ .s = try filled(arena.allocator(), 400_000, '<') });
+    const out = try renderWith(gpa, .{}, "{{ s|striptags|length }}", ctx);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("400000", out);
+    const tags = try renderWith(gpa, .{}, "{{ 'a<b>c<d e<f'|striptags }}", empty_ctx);
+    defer gpa.free(tags);
+    try testing.expectEqualStrings("ac<d e<f", tags);
+}
+
+test "sweep: unique over a long list is linear and keeps Python's equality (1 == 1.0 == True, 0 == -0.0, NaN is never equal)" {
+    const gpa = testing.allocator;
+    const big = try renderWith(gpa, .{}, "{{ range(100000)|unique|length }}", empty_ctx);
+    defer gpa.free(big);
+    try testing.expectEqualStrings("100000", big);
+    const mixed = try renderWith(gpa, .{}, "{{ [1, 1.0, true, 'a', 'a', none, none, [1], [1], 0, -0.0, 0.0, false, 2]|unique|list }}", empty_ctx);
+    defer gpa.free(mixed);
+    try testing.expectEqualStrings("[1, 'a', None, [1], 0, 2]", mixed);
+    const ci = try renderWith(gpa, .{}, "{{ ['A', 'a', 'B', 'b']|unique|list }}|{{ ['A', 'a']|unique(case_sensitive=true)|list }}", empty_ctx);
+    defer gpa.free(ci);
+    try testing.expectEqualStrings("['A', 'B']|['A', 'a']", ci);
+}
+
+test "sweep: urlize of 'a@a@a@...b.cz' is linear" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = try a.alloc(u8, 200_000 * 2 + 4);
+    for (0..200_000) |i| @memcpy(text[i * 2 ..][0..2], "a@");
+    @memcpy(text[200_000 * 2 ..], "b.cz");
+    const ctx = try jinja.valueFrom(a, .{ .s = text });
+    const out = try renderWith(gpa, .{}, "{{ s|urlize }}", ctx);
+    defer gpa.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "<a href=\"mailto:a@a@"));
+    try testing.expect(std.mem.endsWith(u8, out, "</a>"));
+    // The short forms keep their answers.
+    const short = try renderWith(gpa, .{}, "{{ 'x@y.cz'|urlize }}|{{ 'x@y'|urlize }}|{{ 'a@b@c.d'|urlize }}|{{ 'x@y.c-z'|urlize }}", empty_ctx);
+    defer gpa.free(short);
+    try testing.expectEqualStrings("<a href=\"mailto:x@y.cz\">x@y.cz</a>|x@y|<a href=\"mailto:a@b@c.d\">a@b@c.d</a>|x@y.c-z", short);
+}
+
+test "sweep: a needle that nearly matches at every position (count, find, in, replace, split) is linear" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const k = 10_000;
+    const hay = try filled(a, 2_000_000, 'a');
+    const needle = try a.alloc(u8, 2 * k + 1);
+    @memset(needle, 'a');
+    needle[k] = 'b';
+    const ctx = try jinja.valueFrom(a, .{ .s = hay, .n = needle });
+    const out = try renderWith(gpa, .{}, "{{ s.count(n) }}|{{ s.find(n) }}|{{ n in s }}|{{ s|replace(n, 'x')|length }}|{{ s.split(n)|length }}|{{ s.replace(n, 'x')|length }}", ctx);
+    defer gpa.free(out);
+    try testing.expectEqualStrings("0|-1|False|2000000|1|2000000", out);
+    // And the answers are still the right ones when it does match.
+    const hit = try renderWith(gpa, .{}, "{{ 'xaaab aaab'.count('aab') }}|{{ 'xaaab aaab'.find('aab') }}|{{ 'aab' in 'xaaab' }}|{{ 'aaaa'.count('aa') }}|{{ 'aaaa'|replace('aa', 'b') }}|{{ 'a,b,,c'.split(',') }}|{{ 'abab'.replace('ab', 'ba', 1) }}|{{ 'a--b----c'.split('--') }}|{{ 'aaa'.split('aa') }}", empty_ctx);
+    defer gpa.free(hit);
+    try testing.expectEqualStrings("2|2|True|2|bb|['a', 'b', '', 'c']|baab|['a', 'b', '', 'c']|['', 'a']", hit);
+}

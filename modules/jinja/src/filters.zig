@@ -492,16 +492,16 @@ fn replaceCore(ctx: *Ctx, s: []const u8, old: []const u8, new: []const u8, count
 
     var i: usize = 0;
     var done: usize = 0;
-    while (i < s.len) {
-        if (done < limit and std.mem.startsWith(u8, s[i..], old)) {
-            try out.appendSlice(ctx.arena, new);
-            i += old.len;
-            done += 1;
-        } else {
-            try out.append(ctx.arena, s[i]);
-            i += 1;
-        }
+    // Leftmost non-overlapping matches, found by a linear search (a per-position `startsWith` is
+    // O(s * old) when `s` nearly matches `old` everywhere).
+    while (i < s.len and done < limit) {
+        const at = value.findFrom(s, i, old) orelse break;
+        try out.appendSlice(ctx.arena, s[i..at]);
+        try out.appendSlice(ctx.arena, new);
+        i = at + old.len;
+        done += 1;
     }
+    try out.appendSlice(ctx.arena, s[i..]);
     return .{ .string = .{ .bytes = out.items, .safe = markup } };
 }
 
@@ -657,8 +657,11 @@ fn fStriptags(ctx: *Ctx, input: Value, args: Args) Error!Value {
     const s = try ctx.toStr(input);
     var stripped: std.ArrayList(u8) = .empty;
     var i: usize = 0;
+    // Once a scan for `>` fails there is none after any later `<` either: do not rescan to the end
+    // for each of them (a run of `<` was quadratic).
+    var no_close = false;
     while (i < s.len) {
-        if (s[i] == '<') {
+        if (s[i] == '<' and !no_close) {
             // An UNTERMINATED `<` is not a tag. `break` here dropped the whole
             // rest of the string — `'a<b'|striptags` answered `a` where the
             // reference answers `a<b`, silent data loss on ordinary text
@@ -667,6 +670,7 @@ fn fStriptags(ctx: *Ctx, input: Value, args: Args) Error!Value {
                 i = close + 1;
                 continue;
             }
+            no_close = true;
         }
         try stripped.append(ctx.arena, s[i]);
         i += 1;
@@ -1451,23 +1455,37 @@ fn fUnique(ctx: *Ctx, input: Value, args: Args) Error!Value {
     const case_sensitive = boolArg(args, 0, "case_sensitive", false);
     const attribute = args.get(1, "attribute");
     var out: std.ArrayList(Value) = .empty;
-    var seen: std.ArrayList(Value) = .empty;
+    // Hash set, so a long list is linear: the hash only has to agree with `valueEql` (numbers
+    // through f64 with -0.0 normalised, strings by bytes, every other kind in one bucket).
+    var seen: std.HashMapUnmanaged(Value, void, UniqueCtx, 80) = .empty;
     for (items) |it| {
         var key = if (attribute != null and attribute.? != .none) try attrOf(ctx, it, attribute.?) else it;
         if (!case_sensitive and key == .string) {
             key = Value.str(try lowerStr(ctx, key.string.bytes));
         }
-        var dup = false;
-        for (seen.items) |s| if (value.valueEql(s, key)) {
-            dup = true;
-            break;
-        };
-        if (dup) continue;
-        try seen.append(ctx.arena, key);
+        const gop = try seen.getOrPut(ctx.arena, key);
+        if (gop.found_existing) continue;
         try out.append(ctx.arena, it);
     }
     return .{ .list = out.items };
 }
+
+const UniqueCtx = struct {
+    pub fn hash(_: UniqueCtx, v: Value) u64 {
+        if (value.isNumeric(v)) {
+            var x = value.asFloat(v).?;
+            if (x == 0) x = 0; // -0.0 == 0.0 and must hash alike
+            return std.hash.Wyhash.hash(0, std.mem.asBytes(&x));
+        }
+        return switch (v) {
+            .string => |s| std.hash.Wyhash.hash(1, s.bytes),
+            else => 2,
+        };
+    }
+    pub fn eql(_: UniqueCtx, a: Value, b: Value) bool {
+        return value.valueEql(a, b);
+    }
+};
 
 fn fItems(ctx: *Ctx, input: Value, args: Args) Error!Value {
     _ = args;
@@ -2169,12 +2187,12 @@ fn stringMethod(ctx: *Ctx, s: value.Str, name: []const u8, args: Args) Error!Val
         if (p.len == 0) return error.BadArgument;
         var n: i64 = 0;
         var i: usize = 0;
-        while (std.mem.findPos(u8, s.bytes, i, p)) |at| : (i = at + p.len) n += 1;
+        while (value.findFrom(s.bytes, i, p)) |at| : (i = at + p.len) n += 1;
         return .{ .integer = n };
     }
     if (std.mem.eql(u8, name, "find")) {
         const p = try strArg(ctx, args, 0, "sub", "");
-        const at = std.mem.find(u8, s.bytes, p) orelse return .{ .integer = -1 };
+        const at = value.findFrom(s.bytes, 0, p) orelse return .{ .integer = -1 };
         return .{ .integer = @intCast(at) };
     }
     // W2-A1/A2-jinja-F6: `str.split()`/`str.splitlines()` on a `Markup`
@@ -2192,8 +2210,10 @@ fn stringMethod(ctx: *Ctx, s: value.Str, name: []const u8, args: Args) Error!Val
         } else {
             const sep = try ctx.toStr(sep_v.?);
             if (sep.len == 0) return error.BadArgument;
-            var it = std.mem.splitSequence(u8, s.bytes, sep);
-            while (it.next()) |part| try out.append(ctx.arena, markupAware(ctx, input, part));
+            var start: usize = 0;
+            while (value.findFrom(s.bytes, start, sep)) |at| : (start = at + sep.len)
+                try out.append(ctx.arena, markupAware(ctx, input, s.bytes[start..at]));
+            try out.append(ctx.arena, markupAware(ctx, input, s.bytes[start..]));
         }
         return .{ .list = out.items };
     }
