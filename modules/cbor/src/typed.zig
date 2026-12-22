@@ -306,7 +306,9 @@ fn valueIntoRaw(comptime T: type, comptime as_bytes: bool, arena: Allocator, v: 
             else => try valueInto(info.child, as_bytes, arena, v, options, budget),
         },
         .@"enum" => |info| switch (v) {
-            .uint, .negint => {
+            // `.tag`: a bignum (RFC 8949 §3.4.3), what `valueFrom` writes for a tag
+            // wider than 64 bits; `intInto` refuses any other tag as `WrongType`.
+            .uint, .negint, .tag => {
                 const i = try valueInto(info.tag_type, false, arena, v, options, budget);
                 return std.enums.fromInt(T, i) orelse error.InvalidEnum;
             },
@@ -483,7 +485,15 @@ fn valueFromRaw(comptime T: type, comptime as_bytes: bool, arena: Allocator, x: 
         },
         .comptime_float => return .{ .f64 = x },
         .optional => |info| return if (x) |c| valueFrom(info.child, as_bytes, arena, c) else .null_value,
-        .@"enum" => return intValue(@backingInt(x)),
+        .@"enum" => {
+            // A tag wider than 64 bits goes the way an integer of that width does
+            // (a bignum above `maxInt(u64)`): `intValue` would `@intCast` it to u64.
+            const b = @backingInt(x);
+            const bits = @typeInfo(@TypeOf(b)).int.bits;
+            if (bits > 128) @compileError("cbor.typed: enums with a tag wider than 128 bits are not mapped");
+            if (bits > 64) return bigIntValue(arena, b);
+            return intValue(b);
+        },
         .enum_literal => return .{ .text = @tagName(x) },
         .array => |info| {
             if (info.child == u8) return .{ .bytes = try arena.dupe(u8, &x) };
