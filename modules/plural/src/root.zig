@@ -13,7 +13,7 @@ const localeid = @import("localeid");
 const cldr = @import("cldr_plurals.zig");
 
 pub const meta = .{
-    .doc = "CLDR plural rules: the cardinal (1 day, 2 days) and ordinal (1st, 2nd) category of a number in 220 languages, decimals and compact exponents included; table-driven, no allocation.",
+    .doc = "CLDR plural rules: the cardinal (1 day, 2 days) and ordinal (1st, 2nd) category of a number in 220 languages, decimals and compact exponents included, and the category of a range (1–2 days); table-driven, no allocation.",
     .platform_note = "any",
     .targets = .{ .linux64, .windows },
     .platform = .any,
@@ -133,6 +133,24 @@ pub const Rules = struct {
         return categories(self.row.ordinal);
     }
 
+    /// The form of a range "1-2 days" from the forms of its two ends, by CLDR's
+    /// `pluralRanges.xml` (ICU `StandardPluralRanges::resolve`, ECMA-402
+    /// `selectRange`). A language CLDR has no ranges of, and a pair the
+    /// language's ranges do not name, give `other`, as ICU does.
+    pub fn selectRange(self: Rules, start: Category, end: Category) Category {
+        for (cldr.range_sets[self.row.ranges orelse return .other]) |r| {
+            if (r.start == start and r.end == end) return r.result;
+        }
+        return .other;
+    }
+
+    /// The form of the range between two numbers: the cardinal form of each
+    /// end, then `selectRange`. The ends are given as they are shown, as
+    /// everywhere in this module ("1" to "2.0").
+    pub fn cardinalRange(self: Rules, start: Operands, end: Operands) Category {
+        return self.selectRange(self.cardinal(start), self.cardinal(end));
+    }
+
     /// CLDR's name the rules were found under (`cs` for `cs_CZ`).
     pub fn name(self: Rules) []const u8 {
         return self.row.name;
@@ -151,6 +169,12 @@ pub fn rules(locale: []const u8) ?Rules {
         if (std.sort.binarySearch(cldr.Row, &cldr.rows, n, compareName)) |i| return .{ .row = &cldr.rows[i] };
     }
     return null;
+}
+
+/// `Rules.selectRange` for a locale name, as `rules` finds it. Null where
+/// `rules` is null.
+pub fn selectRange(locale: []const u8, start: Category, end: Category) ?Category {
+    return (rules(locale) orelse return null).selectRange(start, end);
 }
 
 fn compareName(name: []const u8, row: cldr.Row) std.math.Order {
@@ -210,6 +234,9 @@ pub const Relation = struct {
         return r.negate;
     }
 };
+
+/// One line of `pluralRanges.xml`: ends of these forms make a range of the `result` form.
+pub const RangeRule = struct { start: Category, end: Category, result: Category };
 
 /// The category of a number for which all relations of one of `any` hold.
 pub const Rule = struct { category: Category, any: []const []const Relation };

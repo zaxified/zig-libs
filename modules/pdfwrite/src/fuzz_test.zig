@@ -7,6 +7,7 @@
 //! bytes. Properties:
 //!   - calls refused and pages given up leave the document whole: its table
 //!     points at every object, every stream has its length and inflates;
+//!   - a third of the documents use the CFF fixture, a font of the other embedding;
 //!   - `q` and `Q` balance on every page;
 //!   - every object, font and shading that is named exists;
 //!   - a tagged document (a third of them, with tag calls among the rest):
@@ -22,7 +23,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, tagged, tag_open, tag_close, artifact, marked, untagged_refused };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -166,7 +167,10 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
         .language = if (tagged) "en" else "",
     });
     defer d.deinit();
-    const font = try d.addFont(tests.fixture, 0);
+    // a third of the documents carry the CFF font: its own embedding path
+    const cff = src.index(3) == 0;
+    if (cff) mark(.cff_font);
+    const font = try d.addFont(if (cff) tests.fixture_cff else tests.fixture, 0);
     var image: ?pdf.ImageId = null;
     var shading: ?pdf.ShadingId = null;
     for (0..src.index(4)) |_| {

@@ -3,8 +3,9 @@
 //! An invoice-like page written with `pdfwrite`: a heading, a table with
 //! right-aligned numbers, a picture, a clipped cell, a link and bookmarks.
 //!
-//!     example [font.ttf out.pdf [srgb.icc [b|u|a [raw]]]]
+//!     example [font out.pdf [srgb.icc [b|u|a [raw]]]]
 //!
+//! The font is TrueType or CFF (OpenType `.otf`, or the first face of a collection).
 //! Without arguments it draws the parts that need no font and checks them.
 //! `tools/check.py` runs it and asks qpdf and poppler what they see. With a
 //! profile as third argument the file is PDF/A-3 with an invoice's XML

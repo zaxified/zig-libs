@@ -5,9 +5,11 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
-- **2026-12-22** — `addFont` refuses a font with CFF outlines (`error.CffOutlines`): `fontsubset.Font.parse` now
-  accepts CFF fonts, and this writer embeds only TrueType (`/FontFile2`). Before, such a font was refused by
-  `parse` itself with the same error, so callers see no change.
+- **2026-12-22** — `addFont` takes fonts with CFF outlines (version 1; `fontsubset.Font.parse` accepts them): the
+  CID-keyed subset goes in as `/FontFile3` `/Subtype /CIDFontType0C` under a `CIDFontType0` descendant
+  (Adobe-Identity-0, no `/CIDToGIDMap`); `/W`, `ToUnicode`, tagged output and PDF/A-3 levels B, U and A work as with
+  TrueType, whose output is byte for byte what it was. `CffOutlines` now means CFF2 only. The example and
+  `tools/check.py` take either kind of font.
 - **2026-12-22** — Tagged PDF (screen readers, PDF/UA-1) and PDF/A-3 levels U and A: `Options.tagged` (needs a language) writes `/MarkInfo`,
   a `/StructTreeRoot` with a `Document`, a `/ParentTree`, `/Tabs /S` on the pages and a `/StructParents` key per
   page; `Page.tagOpen(role, Tag)` / `tagClose` open and close structure elements of the standard types (`Sect`,

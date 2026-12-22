@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: MIT
 """Generate `src/root_table.zig` (the CLDR root collation: allkeys_CLDR.txt) and
-`src/tailorings.zig` (the CLDR "standard" tailorings this module applies) from CLDR data.
+`src/tailorings.zig` (the CLDR "standard" tailorings this module applies, and the variants in
+`BUILT_VARIANTS`) from CLDR data.
 
     tools/cldr_gen/fetch.sh 46                         # into tools/cldr_gen/data/ (gitignored)
     python3 -I tools/cldr_gen/gen.py --cldr tools/cldr_gen/data/46 --ucd tools/cldr_gen/data/ucd16 -out src
@@ -9,8 +10,9 @@
 Reads allkeys_CLDR.txt, FractionalUCA.txt, collation/*.xml (CLDR release 46), and PropList.txt,
 Blocks.txt, DerivedGeneralCategory.txt of UCD 16.0.0 (the implicit weights of UTS #10 §10.1.3).
 FractionalUCA.txt is the same root order in ICU's form: its `[top_byte]` lines give the reordering
-groups (`[reorder]` moves whole groups, and scripts that share a group move together, as in ICU) and
-its tertiary bytes ICU's case bits (`[caseFirst]`). Rule strings
+groups (`[reorder]` moves whole groups, and scripts that share a group move together, as in ICU;
+`root_table.zig` carries them as `groups` and `group_codes` for the run time's `-u-kr`) and its
+tertiary bytes ICU's case bits (`[caseFirst]`). Rule strings
 are normalized with Python's `unicodedata`, which must be Unicode 16.0.0 (Python 3.14), the
 version of the data. Needs `zig` on PATH only for `zig fmt --stdin`. The data are Unicode's
 (Unicode License v3, see the module's NOTICE); the encoding and this code are ours.
@@ -22,14 +24,14 @@ root primary P is (P << 8) | 0x80 + 1 + i, i its place in the gap. Secondary and
 tailorings do the same within the weights of their primary (and secondary).
 
 Rules (UTS #35 Part 5 §3, the ICU syntax). Applied: `&` resets (with `[before 1]`, `[before 2]`,
-`[last tertiary ignorable]` and `[last secondary ignorable]`), the relations
+`[last tertiary ignorable]`, `[last secondary ignorable]` and `[last primary ignorable]`), the relations
 `<` `<<` `<<<` `=` and their `*` star forms with ranges, contractions, extensions (`/`), quoting
 and escapes, `[import xx]`, `[normalization on]` and `[optimize …]` (no effect here: input is
-always normalized), and the settings `[reorder …]` (scripts, not the special groups), `[caseFirst
-upper|lower|off]`, `[backwards 2]` and `[suppressContractions]`, which the run time applies. A
-locale whose standard rules use anything else (`[before 3]`, other `[first|last …]`, prefixes `|`,
-`[alternate]`, `[caseLevel]`) is listed in `unsupported`, and `Collator.init` refuses it
-rather than sorting it as root.
+always normalized), and the settings `[reorder …]` (ICU's makeReorderRanges: scripts, special
+groups, `others`), `[caseFirst upper|lower|off]`, `[backwards 2]`, `[alternate shifted|non-ignorable]`
+and `[suppressContractions]`, which the run time applies. A locale whose standard rules use
+anything else (`[before 3]`, other `[first|last …]`, prefixes `|`, `[caseLevel]`) is listed in
+`unsupported`, and `Collator.init` refuses it rather than sorting it as root.
 
 The placement follows ICU's CollationBuilder: a new item goes right after its reset (before
 items an earlier rule put there), a chained item right after the previous one, `[before 1]`
@@ -53,11 +55,12 @@ if unicodedata.unidata_version != "16.0.0":
 
 # CLDR locales ICU 76 ships no collation data for: ICU sorts them as root (aa, bal, ssy, vo are
 # not ICU locales at all; for sa and wae ICU orders their own tailored strings as root; ICU
-# orders dz, whose CLDR tailoring is draft="unconfirmed", as root too), and so does this module, so that a client
+# orders dz, whose CLDR tailoring is draft="unconfirmed", as root too; cu, whose rules set
+# [caseLevel on], has no ICU collation data either), and so does this module, so that a client
 # agrees with the server's ICU collations. kk_Arab is new in CLDR 46: ICU 76 gives "kk-Arab" the kk
 # (Cyrillic) order, and so does this module, which drops the script subtag and finds kk.
 # tools/interop.zig checks every other tailored locale against the server.
-NOT_IN_ICU = {"aa", "bal", "bal_Latn", "dz", "kk_Arab", "sa", "ssy", "vo", "wae"}
+NOT_IN_ICU = {"aa", "bal", "bal_Latn", "cu", "dz", "kk_Arab", "sa", "ssy", "vo", "wae"}
 # Tailorings left out on purpose (refused, with the reason): ko's standard collation orders some
 # 4900 Hanja as secondary differences of Hangul syllables (up to 1332 after one syllable, which the
 # secondary room above already holds); with it tailorings.zig grows from 125 KB to 1.28 MB, which
@@ -216,9 +219,10 @@ def implicit_ces(cp, rows):
 
 # ICU's reorder codes of the groups that always stay first (UColReorderCode SPACE..DIGIT)
 SPECIAL_GROUPS = {"SPACE": "space", "PUNCTUATION": "punct", "SYMBOL": "symbol", "CURRENCY": "currency", "DIGIT": "digit"}
-# the Han group has no DUCET entries: its implicit primaries (UTS #10 §10.1.3), up to the
-# primaries of unassigned code points, which never move
+# the Han group and the group of unassigned code points have no DUCET entries: their implicit
+# primaries (UTS #10 §10.1.3), Han up to the unassigned ones, those up to the one of U+10FFFF
 HAN_IMPLICIT = (0xFB40, 0xFBC0)
+UNASSIGNED_IMPLICIT = (0xFBC0, 0xFBC0 + (0x10FFFF >> 15) + 1)
 HAN_SCRIPTS = ("Hani", "Hans", "Hant")
 SCRIPT_ALIASES = {"Hira": ("Hrkt",), "Kana": ("Hrkt",)}
 
@@ -262,26 +266,29 @@ class Fractional:
         assert not (upper & lower), f"case is not a function of the tertiary weight: {sorted(upper & lower)}"
         self.upper = upper
         assert names[0] == ["SPACE"] and names[-1] == ["unassigned"] and names[-2] == ["HAN"]
-        n = len(starts) - 1  # the unassigned group never moves
-        han = n - 1
+        # the unassigned group moves too (ICU: code points without a script sort above the groups
+        # a `[reorder]` lists after `Zzzz`), but has no reorder code: `Zzzz` stands for "the others"
+        n = len(starts)
+        han, unassigned = n - 2, n - 1
         lo, scripts = {}, [set() for _ in range(n)]
         for first, code, p in entries:
             g = bisect.bisect_right(starts, first) - 1
-            if g < 0 or g >= n:
-                continue  # before the first group (ignorables) or after Han (trailing)
+            if g < 0 or g >= han:
+                continue  # before the first group (ignorables) or after the scripts (trailing)
             lo[g] = min(lo.get(g, p), p)
             if code not in (None, "Zyyy", "Zinh", "Zzzz") and names[g][0] not in SPECIAL_GROUPS:
                 scripts[g].add(code)
                 scripts[g].update(SCRIPT_ALIASES.get(code, ()))
         assert han not in lo and len(lo) == han, "a group without DUCET entries"
         lo[han] = HAN_IMPLICIT[0]
+        lo[unassigned] = UNASSIGNED_IMPLICIT[0]
         scripts[han].update(HAN_SCRIPTS)
         for g in range(n):
             if names[g][0] in SPECIAL_GROUPS:
                 scripts[g] = {SPECIAL_GROUPS[names[g][0]]}
         self.by_code = {}
         for g in range(n):
-            assert scripts[g], f"group {names[g]} has no script"
+            assert scripts[g] or g == unassigned, f"group {names[g]} has no script"
             for code in scripts[g]:
                 assert code.lower() not in self.by_code, f"script {code} in two groups"
                 self.by_code[code.lower()] = g
@@ -289,24 +296,32 @@ class Fractional:
             assert lo[g - 1] < lo[g], f"groups {names[g - 1]} and {names[g]} out of order in the DUCET primaries"
         self.movable = list(range(n))
         self.start = lo
-        self.limit = {g: lo[g + 1] if g + 1 < n else HAN_IMPLICIT[1] for g in range(n)}
+        self.limit = {g: lo[g + 1] if g + 1 < n else UNASSIGNED_IMPLICIT[1] for g in range(n)}
         self.groups = names
         self.specials = [g for g in range(n) if names[g][0] in SPECIAL_GROUPS]
         assert self.specials == list(range(len(SPECIAL_GROUPS)))
 
     def reorder(self, codes):
-        """ICU's CollationData::makeReorderRanges for script codes: the special groups stay first,
-        the listed groups follow in the order given, then the others in root order. Returns the
-        moved ranges of DUCET primaries as (lo, hi, new lo)."""
-        listed = []
+        """ICU's CollationData::makeReorderRanges: the special groups not listed stay first, the
+        listed groups follow in the order given, then the others in root order; `others` (Zzzz)
+        stands for those, and groups listed after it go last. Returns the moved ranges of DUCET
+        primaries as (lo, hi, new lo). The run time's `Reorder.init` does the same for `-u-kr`."""
+        low, high, others = [], [], False
         for code in codes:
+            if code.lower() in ("others", "zzzz"):
+                if others:
+                    raise Unsupported("[reorder] lists others twice")
+                others = True
+                continue
             g = self.by_code.get(code.lower())
-            if g is None or g in self.specials or g not in self.movable:
+            if g is None or g not in self.movable:
                 raise Unsupported(f"[reorder {code}]")
-            if g in listed:
+            if g in low or g in high:
                 raise Unsupported(f"[reorder] lists the group of {code} twice")
-            listed.append(g)
-        order = self.specials + listed + [g for g in self.movable if g not in self.specials and g not in listed]
+            (high if others else low).append(g)
+        listed = low + high
+        order = [g for g in self.specials if g not in listed] + low
+        order += [g for g in self.movable if g not in self.specials and g not in listed] + high
         out = []
         at = self.start[self.movable[0]]
         for g in order:
@@ -365,7 +380,7 @@ LAST_SECONDARY_IGNORABLE = "last secondary ignorable"
 
 class Builder:
     def __init__(self, root, frac):
-        self.root = root  # (singles, contractions, implicit rows, sorted root primaries)
+        self.root = root  # (singles, contractions, implicit rows, sorted root primaries, highest secondary of an element without a primary)
         self.upper = frac.upper  # DUCET tertiary weights of uppercase elements
         self.group_of = frac.group_of
         self.overlay = {}  # key -> elements (p, s, t, variable, case)
@@ -373,6 +388,7 @@ class Builder:
         self.reorder = []  # script codes of [reorder]
         self.case_first = "off"
         self.backwards = False
+        self.shifted = False  # [alternate shifted]
         self.suppressed = set()  # first code points of root contractions not used
 
     # -- lookup over root + overlay (UCA main algorithm on NFD input)
@@ -743,6 +759,9 @@ def apply_rules(b, rules, load_rules, depth=0):
             if word == "caseFirst" and val.split()[1:] in (["upper"], ["lower"], ["off"]):
                 b.case_first = val.split()[1]
                 continue
+            if val in ("alternate shifted", "alternate non-ignorable"):
+                b.shifted = val == "alternate shifted"
+                continue
             if val == "backwards 2":
                 b.backwards = True
                 continue
@@ -770,6 +789,13 @@ def apply_rules(b, rules, load_rules, depth=0):
                 # tertiary elements above those after [last tertiary ignorable]
                 i += 1
                 anchor = [(0, 0, LAST_SECONDARY_IGNORABLE, False, LOWER)]
+                continue
+            if i < len(toks) and toks[i] == ("opt", "last primary ignorable"):
+                # ICU: the root's last secondary element [, FB 94, 05]; here the highest secondary
+                # weight of a root element without a primary, so that items after it (the search
+                # collations' Arabic tatweel and Thai phinthu) have a secondary above every other one
+                i += 1
+                anchor = [(0, b.root[4], COMMON_T, False, LOWER)]
                 continue
             if i < len(toks) and toks[i][0] == "opt":
                 if toks[i][1] not in ("before 1", "before 2"):
@@ -837,6 +863,33 @@ def default_type(xml):
     return m.group(1).strip() if m else "standard"
 
 
+# CLDR collation types and their BCP 47 names (`-u-co-`); a type with a name that is not BCP 47
+# (cs "digits-after", draft) is reachable only through ICU's `@collation=` form, which the run time refuses
+BCP47_TYPES = {"phonebook": "phonebk", "traditional": "trad", "dictionary": "dict", "search": "search", "eor": "eor", "compat": "compat", "phonetic": "phonetic"}
+
+
+# The variants built into the tables (the others are refused): each costs data in every binary.
+# The owner chose the small ones (2026-12-22, about 5 KB of data together); `search` (19 locales
+# and root, about 49 KB), `eor` (root and de, about 25 KB) and bn/kn `trad` (about 42 KB) wait for
+# a build option that selects the tailorings linked in.
+BUILT_VARIANTS = {
+    ("de", "phonebk"), ("de-AT", "phonebk"),
+    ("es", "trad"), ("fi", "trad"), ("sv", "trad"), ("vi", "trad"),
+    ("ar", "compat"), ("si", "dict"), ("ln", "phonetic"),
+}
+
+
+def variant_types(xml):
+    """The collation types of a CLDR file other than its default, with their BCP 47 names."""
+    out = []
+    for typ in re.findall(r'<collation type="([^"]+)"', xml):
+        if typ == default_type(xml) or typ == "standard" or typ.startswith("private-"):
+            continue
+        if typ in BCP47_TYPES:
+            out.append((typ, BCP47_TYPES[typ]))
+    return out
+
+
 def standard_rules(xml, typ=None):
     """The rules of the locale's default collation (`standard` unless <defaultCollation> says
     otherwise), None when the file has none (the locale sorts as root)."""
@@ -900,7 +953,8 @@ def hexrows(vals, width, per):
     return "\n".join(lines)
 
 
-def gen_root(version, singles, contractions, var_range, rows, upper, sources):
+def gen_root(version, singles, contractions, var_range, rows, frac, sources):
+    upper = frac.upper
     pool = []
     pool_index = {}
 
@@ -981,6 +1035,22 @@ def gen_root(version, singles, contractions, var_range, rows, upper, sources):
     rows_txt = "\n".join(f"    .{{ .key_off = {a}, .key_len = {b}, .ce_off = {c}, .ce_len = {d} }}," for a, b, c, d in contr_rows)
     out.append(f"pub const contractions = [_]Contraction{{\n{rows_txt}\n}};")
     out.append("")
+    # the reordering groups, for `-u-kr` / `Options.reorder` and `maxVariable` at run time
+    assert frac.start[0] == var_range[0] and frac.limit[1] - 1 == var_range[1], "space and punctuation are not the variable range"
+    out.append("/// The reordering groups of the root order (FractionalUCA.txt), in root order: DUCET primaries lo..hi.")
+    out.append("/// The first five are the special groups space, punct, symbol, currency and digit (`maxVariable`")
+    out.append("/// takes the first four); then one group per script or per scripts that share one (Hiragana and")
+    out.append("/// Katakana); Han (its implicit primaries) last.")
+    out.append("pub const Group = struct { lo: u16, hi: u16 };")
+    grows = "\n".join(f"    .{{ .lo = 0x{frac.start[g]:04X}, .hi = 0x{frac.limit[g] - 1:04X} }}, // {' '.join(frac.groups[g])}" for g in frac.movable)
+    out.append(f"pub const groups = [_]Group{{\n{grows}\n}};")
+    out.append("/// The reorder codes (ISO 15924 script codes and the special groups, lowercase) and the index of")
+    out.append("/// their group in `groups`, sorted by code.")
+    out.append("pub const GroupCode = struct { code: []const u8, group: u8 };")
+    crows = "\n".join(f'    .{{ .code = "{code}", .group = {g} }},' for code, g in sorted(frac.by_code.items()))
+    assert len(frac.movable) < 256
+    out.append(f"pub const group_codes = [_]GroupCode{{\n{crows}\n}};")
+    out.append("")
     out.append("pub const Implicit = struct { lo: u21, hi: u21, base: u16, offset: u21 };")
     out.append("/// UTS #10 §10.1.3: offset 0 = Han form (BBBB = cp & 0x7FFF | 0x8000, AAAA = base + cp >> 15);")
     out.append("/// else BBBB = (cp - offset) | 0x8000, AAAA = base. Any other code point: base 0xFBC0, Han form.")
@@ -990,7 +1060,7 @@ def gen_root(version, singles, contractions, var_range, rows, upper, sources):
     return "\n".join(out)
 
 
-def gen_tailorings(done, unsupported, parents, sources):
+def gen_tailorings(done, variants, unbuilt, unsupported, parents, sources):
     out = []
     out.append("// SPDX-License-Identifier: MIT")
     out.append("// GENERATED by modules/collate/tools/cldr_gen/gen.py (CLDR 46) -- do not hand-edit. Data: Unicode License v3, see NOTICE.")
@@ -1025,11 +1095,17 @@ def gen_tailorings(done, unsupported, parents, sources):
     out.append("    case_first: CaseFirst = .off,")
     out.append("    /// `[backwards 2]`: secondary weights compare from the end (French accents).")
     out.append("    backwards: bool = false,")
+    out.append("    /// `[alternate shifted]`: variable elements are ignorable unless the caller says otherwise (Thai).")
+    out.append("    shifted: bool = false,")
     out.append("    /// `[suppressContractions …]`: root contractions that start with these are not used.")
     out.append("    suppressed: []const u21 = &.{},")
+    out.append("    /// The collation type (`-u-co-`; BCP 47 name) of a table in `variants`.")
+    out.append("    co: []const u8 = \"standard\",")
     out.append("};")
     out.append("")
-    for name, b, items in done:
+    tables = [(name, name.replace("-", "_"), b, items) for name, b, items in done]
+    tables += [(loc, f"{loc}_{bcp}".replace("-", "_"), b, items) for loc, bcp, b, items in variants]
+    for name, ident, b, items in tables:
         keys = []
         ces = []
         rows = []
@@ -1037,7 +1113,6 @@ def gen_tailorings(done, unsupported, parents, sources):
             rows.append((len(keys), len(key), len(ces), len(cel)))
             keys.extend(key)
             ces.extend(cel)
-        ident = name.replace("-", "_")
         out.append(f"const {ident}_cps = [_]u21{{ {', '.join(f'0x{c:X}' for c in keys)} }};")
         out.append(f"const {ident}_ces = [_]u64{{\n{hexrows(ces, 16, 4)}\n}};")
         rs = " ".join(f".{{ .key_off = {a}, .key_len = {b_}, .ce_off = {c}, .ce_len = {d} }}," for a, b_, c, d in rows)
@@ -1047,10 +1122,7 @@ def gen_tailorings(done, unsupported, parents, sources):
             out.append(f"/// [reorder {' '.join(b.reorder)}]")
             out.append(f"const {ident}_reorder = [_]Reorder{{ {moves} }};")
         out.append("")
-    out.append("/// Sorted by name.")
-    out.append("pub const all = [_]Tailoring{")
-    for name, b, _ in done:
-        ident = name.replace("-", "_")
+    def row(name, ident, b, co):
         extra = ""
         if b.reorder:
             extra += f", .reorder = &{ident}_reorder"
@@ -1058,10 +1130,35 @@ def gen_tailorings(done, unsupported, parents, sources):
             extra += f", .case_first = .{b.case_first}"
         if b.backwards:
             extra += ", .backwards = true"
+        if b.shifted:
+            extra += ", .shifted = true"
         if b.suppressed:
             extra += ", .suppressed = &.{ " + ", ".join(f"0x{c:X}" for c in sorted(b.suppressed)) + " }"
+        if co != "standard":
+            extra += f', .co = "{co}"'
         out.append(f'    .{{ .name = "{name}", .cps = &{ident}_cps, .entries = &{ident}_entries, .ces = &{ident}_ces{extra} }},')
+
+    out.append("/// The default collation of each locale, sorted by name.")
+    out.append("pub const all = [_]Tailoring{")
+    for name, b, _ in done:
+        row(name, name.replace("-", "_"), b, "standard")
     out.append("};")
+    out.append("")
+    out.append("/// The other collation types (`-u-co-`) of the locales and of the root, sorted by name and type.")
+    out.append("pub const variants = [_]Tailoring{")
+    for loc, bcp, b, _ in variants:
+        row(loc, f"{loc}_{bcp}".replace("-", "_"), b, bcp)
+    out.append("};")
+    out.append("")
+    out.append("/// The other collation types CLDR has for a locale (or the root) whose standard order is applied,")
+    out.append("/// but which are not built (`-u-co-` refuses them): name, type.")
+    out.append("pub const unbuilt_variants = [_][2][]const u8{")
+    for loc, bcp in unbuilt:
+        out.append(f'    .{{ "{loc}", "{bcp}" }},')
+    out.append("};")
+    out.append("")
+    out.append("/// The collation types `-u-co-` may name: `standard` and the BCP 47 names of CLDR's other types.")
+    out.append("pub const collation_types = [_][]const u8{ " + ", ".join(f'"{t}"' for t in sorted(set(BCP47_TYPES.values()) | {"standard"})) + " };")
     out.append("")
     out.append("/// Locales CLDR tailors with rules this module does not apply (the reason after each).")
     out.append("pub const unsupported = [_][]const u8{")
@@ -1106,7 +1203,8 @@ def main():
     ucd = Ucd(a.ucd)
     rows = implicit_ranges(ucd)
     prims = sorted({c[0] for ces in list(singles.values()) + list(contractions.values()) for c in ces if c[0]})
-    root = (singles, contractions, rows, prims)
+    max_s0 = max(c[1] for ces in list(singles.values()) + list(contractions.values()) for c in ces if not c[0])
+    root = (singles, contractions, rows, prims, max_s0)
     fractional = os.path.join(a.cldr, "FractionalUCA.txt")
     frac = Fractional(fractional)
     sources = [("allkeys_CLDR.txt", sha(allkeys)), ("FractionalUCA.txt", sha(fractional))] + [
@@ -1118,6 +1216,8 @@ def main():
     def load_rules(name):
         base, _, ext = name.partition("-u-")
         base = base.replace("-", "_")
+        if base == "und":
+            base = "root"
         typ = None
         if ext:
             m = re.fullmatch(r"co-([a-z0-9-]+)", ext)
@@ -1152,7 +1252,29 @@ def main():
             continue
         done.append((name.replace("_", "-"), b, items))
 
-    known = {n for n, _, _ in done} | {n for n, _ in unsupported}
+    # the other collation types (`-u-co-`) of the locales built above, and the root's
+    refused = {n for n, _ in unsupported}
+    variants, unbuilt = [], []
+    for name in sorted(xmls):
+        loc = name.replace("_", "-")
+        if name in NOT_IN_ICU or loc in refused:
+            continue  # ICU has no data for the locale, or its standard order is refused
+        for typ, bcp in variant_types(xmls[name]):
+            if (loc, bcp) not in BUILT_VARIANTS:
+                unbuilt.append((loc, bcp))
+                continue
+            b = Builder(root, frac)
+            try:
+                apply_rules(b, standard_rules(xmls[name], typ), load_rules)
+                b.moves = frac.reorder(b.reorder) if b.reorder else []
+                items = [(k, [w for ce in v for w in enc64(b, ce)]) for k, v in b.overlay.items()]
+                assert all(len(v) <= 40 for _, v in items), f"{name} {typ}: an expansion longer than Iter.ces"
+            except Unsupported as e:
+                sys.exit(f"{name} {typ}: {e}")
+            variants.append((loc, bcp, b, items))
+
+    assert {(loc, bcp) for loc, bcp, _, _ in variants} == BUILT_VARIANTS, "a built variant CLDR does not have"
+    known = {n for n, _, _ in done} | {n for n, _ in unsupported} | {loc for loc, _, _, _ in variants} | {loc for loc, _ in unbuilt}
     parents = []
     for loc, parent in sorted(parent_locales(os.path.join(a.cldr, "supplementalData.xml")).items()):
         loc, parent = loc.replace("_", "-"), parent.replace("_", "-")
@@ -1161,8 +1283,8 @@ def main():
 
     coll_sources = [("collation/" + n + ".xml", sha(os.path.join(a.cldr, "collation", n + ".xml"))) for n in sorted(xmls)]
     files = {
-        "root_table.zig": zig_fmt(gen_root(version, singles, contractions, var_range, rows, frac.upper, sources)),
-        "tailorings.zig": zig_fmt(gen_tailorings(done, unsupported, parents, [("allkeys_CLDR.txt", sha(allkeys)), ("FractionalUCA.txt", sha(fractional)), ("supplementalData.xml", sha(os.path.join(a.cldr, "supplementalData.xml")))] + coll_sources)),
+        "root_table.zig": zig_fmt(gen_root(version, singles, contractions, var_range, rows, frac, sources)),
+        "tailorings.zig": zig_fmt(gen_tailorings(done, variants, unbuilt, unsupported, parents, [("allkeys_CLDR.txt", sha(allkeys)), ("FractionalUCA.txt", sha(fractional)), ("supplementalData.xml", sha(os.path.join(a.cldr, "supplementalData.xml")))] + coll_sources)),
     }
     for kind in ("NON_IGNORABLE", "SHIFTED"):
         src = os.path.join(a.cldr, f"CollationTest_CLDR_{kind}_SHORT.txt")

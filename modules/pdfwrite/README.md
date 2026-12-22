@@ -1,6 +1,6 @@
 # pdfwrite
 
-**Writes PDF 1.7 documents.** Pages of text in embedded TrueType fonts, lines, rectangles, clipping,
+**Writes PDF 1.7 documents.** Pages of text in embedded TrueType and CFF (OpenType `.otf`) fonts, lines, rectangles, clipping,
 images, links, bookmarks, the document's information, PDF/A-3 and tagged PDF. The caller decides what stands where; the
 module writes it down, streaming, the same bytes for the same calls.
 
@@ -15,7 +15,7 @@ const pdfwrite = @import("pdfwrite");
 
 var doc: pdfwrite.Document = try .init(gpa, &file_writer.interface, .{ .title = "Faktura 1", .language = "cs-CZ" });
 defer doc.deinit();
-const font = try doc.addFont(ttf_bytes, 0); // the bytes outlive the document
+const font = try doc.addFont(font_bytes, 0); // the bytes outlive the document
 const style: pdfwrite.TextStyle = .{ .font = font, .size = 10 };
 
 var page = try doc.addPage(.a4);
@@ -50,16 +50,22 @@ backgrounds, page numbers) goes between `artifactOpen(.pagination)` and `artifac
 the order drawn. Drawing that is neither inside an element nor an artifact is `error.Untagged`, and text with a
 character the font lacks is `error.UnmappedText`, because tagged and level U/A text must map to Unicode.
 `PdfA.conformance = .a` is 3a (needs `tagged`), `.u` is 3u, `PdfA.pdfua = true` also claims PDF/UA-1. The example
-makes one with `example font.ttf out.pdf srgb.icc a`.
+makes one with `example font.ttf out.pdf srgb.icc a` (or a `.otf`).
 
 A runnable page with a table, a picture and links: [`example/main.zig`](example/main.zig).
+
+**What it does not do (yet):** opacity and blend modes, internal links and page labels, PNG input (decode it and pass
+pixels), tiling patterns, kerning, annotations other than links, PDF/A-1 and -2; and on purpose encryption, forms,
+reading PDFs, layout, standard fonts, signatures, SVG and CMYK. The survey against krilla, pdf-writer, printpdf,
+gopdf, fpdf2, libharu, PDFio and pdfkit, and the reason for each, are in [`SPEC.md`](SPEC.md) (`Compared with`,
+`Backlog`).
 
 ## Verify
 
 ```
 scripts/modtest pdfwrite
-python3 modules/pdfwrite/tools/check.py <example binary> <font.ttf>   # qpdf, poppler, ghostscript
-python3 modules/pdfwrite/tools/verapdf_check.py <example binary> <font.ttf> src/testdata/srgb.icc <verapdf>   # PDF/A-3b, 3u, 3a, PDF/UA-1
+python3 modules/pdfwrite/tools/check.py <example binary> <font.ttf|font.otf>   # qpdf, poppler, ghostscript
+python3 modules/pdfwrite/tools/verapdf_check.py <example binary> <font.ttf|font.otf> src/testdata/srgb.icc <verapdf>   # PDF/A-3b, 3u, 3a, PDF/UA-1
 ```
 
 Provenance: original work of the zig-libs authors (MIT). typst's `pdf-writer` and `krilla` were

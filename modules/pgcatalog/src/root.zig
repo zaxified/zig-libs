@@ -42,6 +42,11 @@ pub const meta = .{
     .deps = .{"pg"}, // pg: the connection the catalog is read over
 };
 
+const order = @import("order.zig");
+pub const sortByReferences = order.sortByReferences;
+pub const Sorted = order.Sorted;
+pub const KeyAt = order.KeyAt;
+
 // ── names ───────────────────────────────────────────────────────────────────
 
 /// A table, view or type as the user writes it: an optional schema and a
@@ -317,15 +322,27 @@ pub const Error = pg.conn.CallError || pg.conn.RowsError || Allocator.Error || e
 ///
 /// The privileges come with it; `xmin` is asked for by its number (-2),
 /// which gives NULL for a view, where its name would be an error.
-const rel_sql =
+const rel_select =
     \\SELECT c.oid::text, n.nspname, c.relname, c.relkind, obj_description(c.oid, 'pg_class'),
     \\       has_any_column_privilege(c.oid, 'SELECT'), has_any_column_privilege(c.oid, 'INSERT'),
     \\       has_any_column_privilege(c.oid, 'UPDATE'), has_table_privilege(c.oid, 'DELETE'),
     \\       has_column_privilege(c.oid, (-2)::int2, 'SELECT')
     \\FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+    \\
+;
+const rel_sql = rel_select ++
     \\WHERE c.oid = to_regclass(CASE WHEN $1::text IS NULL THEN quote_ident($2)
     \\  WHEN has_schema_privilege((SELECT oid FROM pg_namespace WHERE nspname = $1), 'USAGE')
     \\  THEN quote_ident($1) || '.' || quote_ident($2) END)
+;
+
+/// The relations `describeSchema` reads, with the same columns as `rel_sql`: the tables, views,
+/// materialized views and foreign tables of one schema, partitions left out (their parent stands
+/// for them, as in `listTables`), none when the role has no USAGE on the schema.
+const schema_rels_sql = rel_select ++
+    \\WHERE n.nspname = $1 AND c.relkind IN ('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition
+    \\  AND has_schema_privilege(n.oid, 'USAGE')
+    \\ORDER BY c.relname, c.oid
 ;
 
 const columns_sql =
@@ -342,7 +359,7 @@ const columns_sql =
     \\       has_column_privilege(a.attrelid, a.attnum, 'SELECT'),
     \\       has_column_privilege(a.attrelid, a.attnum, 'INSERT'),
     \\       has_column_privilege(a.attrelid, a.attnum, 'UPDATE'),
-    \\       et.typname
+    \\       et.typname, a.attrelid::text
     \\FROM pg_attribute a
     \\JOIN pg_type t ON t.oid = a.atttypid
     \\LEFT JOIN pg_type bt ON bt.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype END
@@ -350,8 +367,8 @@ const columns_sql =
     \\LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
     \\LEFT JOIN pg_collation co ON co.oid = a.attcollation
     \\LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
-    \\WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped
-    \\ORDER BY a.attnum
+    \\WHERE a.attrelid = ANY($1::oid[]) AND a.attnum > 0 AND NOT a.attisdropped
+    \\ORDER BY a.attrelid, a.attnum
 ;
 
 /// Enum labels of the enum columns, and of the elements of arrays of an enum:
@@ -360,14 +377,14 @@ const columns_sql =
 /// 'A': `name` and `point` have a `typelem` too). A domain's category is its
 /// base type's.
 const enums_sql =
-    \\SELECT a.attnum, e.enumlabel
+    \\SELECT a.attnum, e.enumlabel, a.attrelid::text
     \\FROM pg_attribute a
     \\JOIN pg_type t ON t.oid = a.atttypid
     \\JOIN pg_type t1 ON t1.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype ELSE t.oid END
     \\JOIN pg_type t2 ON t2.oid = CASE WHEN t1.typcategory = 'A' THEN t1.typelem ELSE t1.oid END
     \\JOIN pg_enum e ON e.enumtypid = CASE WHEN t2.typtype = 'd' THEN t2.typbasetype ELSE t2.oid END
-    \\WHERE a.attrelid = $1::oid AND a.attnum > 0 AND NOT a.attisdropped
-    \\ORDER BY a.attnum, e.enumsortorder
+    \\WHERE a.attrelid = ANY($1::oid[]) AND a.attnum > 0 AND NOT a.attisdropped
+    \\ORDER BY a.attrelid, a.attnum, e.enumsortorder
 ;
 
 /// One row per constraint column (one row with no column for a check over
@@ -377,15 +394,15 @@ const enums_sql =
 const constraints_sql =
     \\SELECT c.conname, c.contype, a.attname, fn.nspname, fc.relname, fa.attname,
     \\       c.confupdtype, c.confdeltype, c.condeferrable, c.condeferred, c.convalidated,
-    \\       pg_get_constraintdef(c.oid), obj_description(c.oid, 'pg_constraint')
+    \\       pg_get_constraintdef(c.oid), obj_description(c.oid, 'pg_constraint'), c.conrelid::text
     \\FROM pg_constraint c
     \\LEFT JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum, ord) ON true
     \\LEFT JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.attnum
     \\LEFT JOIN pg_attribute fa ON fa.attrelid = c.confrelid AND fa.attnum = c.confkey[k.ord]
     \\LEFT JOIN pg_class fc ON fc.oid = c.confrelid
     \\LEFT JOIN pg_namespace fn ON fn.oid = fc.relnamespace
-    \\WHERE c.conrelid = $1::oid AND c.contype IN ('p', 'u', 'f', 'c', 'x')
-    \\ORDER BY CASE c.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'f' THEN 2 WHEN 'c' THEN 3 ELSE 4 END, c.conname, k.ord
+    \\WHERE c.conrelid = ANY($1::oid[]) AND c.contype IN ('p', 'u', 'f', 'c', 'x')
+    \\ORDER BY c.conrelid, CASE c.contype WHEN 'p' THEN 0 WHEN 'u' THEN 1 WHEN 'f' THEN 2 WHEN 'c' THEN 3 ELSE 4 END, c.conname, k.ord
 ;
 
 /// The table (or view) `name` with its columns and constraints; every
@@ -405,48 +422,99 @@ pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
     // the guards keep the answer independent of the server's parser.)
     if (name.name.len == 0) return error.NoSuchTable;
     if (name.schema) |sch| if (sch.len == 0) return error.NoSuchTable;
-    var found: ?Table = null;
-    var oid: []const u8 = "";
+    var found: ?Rel = null;
     {
         var rows = try conn.query(rel_sql, .{ .values = &.{ name.schema, name.name } });
         defer rows.deinit();
         while (try rows.next()) |r| {
             if (found != null) continue;
-            oid = try dupe(arena, r.get(0));
-            found = .{
-                .schema = try dupe(arena, r.get(1)),
-                .name = try dupe(arena, r.get(2)),
-                .kind = .of(char(r.get(3))),
-                .comment = try dupeOpt(arena, r.get(4)),
-                .columns = &.{},
-                .constraints = &.{},
-                // PostgreSQL 13 answers true for `xmin` of a view that has a SELECT grant (the
-                // catalog has no system column for it); 14 and later answer NULL. A view has no
-                // `xmin`: false on every release (a materialized view keeps its own).
-                .privileges = .{
-                    .select = yes(r.get(5)),
-                    .insert = yes(r.get(6)),
-                    .update = yes(r.get(7)),
-                    .delete = yes(r.get(8)),
-                    .select_xmin = yes(r.get(9)) and char(r.get(3)) != 'v',
-                },
-            };
+            found = try relFromRow(arena, r);
         }
     }
-    var t = found orelse return error.NoSuchTable;
+    var one: [1]Rel = .{found orelse return error.NoSuchTable};
+    try readDetails(conn, arena, &one);
+    return one[0].table;
+}
 
-    var cols: std.ArrayList(Column) = .empty;
+/// Every relation `describe` would answer for in `schema`, one entry per table, view, materialized
+/// view and foreign table, ordered by name (partitions are left out: their parent stands for
+/// them, as in `listTables`; no privilege on a relation is needed, as for `describe`). Each entry
+/// is what `describe` returns for it. The schema's relations are read by one query and their
+/// columns, enum labels and constraints by one query per kind for all of them, so a schema of 300
+/// tables costs the same handful of round trips as one table (SQLAlchemy's `get_multi_*`).
+/// A schema that does not exist, is empty, or has no USAGE for the role gives no tables. The
+/// per-table and schema-wide reads run the very same statements and the same row reading.
+/// Like `describe`, the queries are separate statements: for one snapshot run it inside a
+/// `REPEATABLE READ` transaction.
+pub fn describeSchema(conn: *Conn, arena: Allocator, schema: []const u8) Error![]const Table {
+    if (schema.len == 0) return &.{};
+    var rels: std.ArrayList(Rel) = .empty;
     {
-        var rows = try conn.query(columns_sql, .{ .values = &.{oid} });
+        var rows = try conn.query(schema_rels_sql, .{ .values = &.{schema} });
+        defer rows.deinit();
+        while (try rows.next()) |r| try rels.append(arena, try relFromRow(arena, r));
+    }
+    try readDetails(conn, arena, rels.items);
+    const out = try arena.alloc(Table, rels.items.len);
+    for (out, rels.items) |*o, rel| o.* = rel.table;
+    return out;
+}
+
+/// A relation's oid (as text) and what `rel_sql` / `schema_rels_sql` say about it.
+const Rel = struct { oid: []const u8, table: Table };
+
+fn relFromRow(arena: Allocator, r: anytype) !Rel {
+    return .{
+        .oid = try dupe(arena, r.get(0)),
+        .table = .{
+            .schema = try dupe(arena, r.get(1)),
+            .name = try dupe(arena, r.get(2)),
+            .kind = .of(char(r.get(3))),
+            .comment = try dupeOpt(arena, r.get(4)),
+            .columns = &.{},
+            .constraints = &.{},
+            // PostgreSQL 13 answers true for `xmin` of a view that has a SELECT grant (the
+            // catalog has no system column for it); 14 and later answer NULL. A view has no
+            // `xmin`: false on every release (a materialized view keeps its own).
+            .privileges = .{
+                .select = yes(r.get(5)),
+                .insert = yes(r.get(6)),
+                .update = yes(r.get(7)),
+                .delete = yes(r.get(8)),
+                .select_xmin = yes(r.get(9)) and char(r.get(3)) != 'v',
+            },
+        },
+    };
+}
+
+/// Fills in the columns, enum labels and constraints of `rels` with one query of each kind (the
+/// relations' oids go as one array parameter; `describe` passes one).
+fn readDetails(conn: *Conn, arena: Allocator, rels: []Rel) !void {
+    if (rels.len == 0) return;
+    var list: std.ArrayList(u8) = .empty;
+    try list.append(arena, '{');
+    for (rels, 0..) |rel, i| {
+        if (i > 0) try list.append(arena, ',');
+        try list.appendSlice(arena, rel.oid);
+    }
+    try list.append(arena, '}');
+    var by_oid: std.StringHashMapUnmanaged(usize) = .empty;
+    for (rels, 0..) |rel, i| try by_oid.put(arena, rel.oid, i);
+
+    const cols = try arena.alloc(std.ArrayList(Column), rels.len);
+    @memset(cols, .empty);
+    {
+        var rows = try conn.query(columns_sql, .{ .values = &.{list.items} });
         defer rows.deinit();
         while (try rows.next()) |r| {
+            const owner = by_oid.get(r.get(19) orelse "") orelse continue;
             const type_name = try dupe(arena, r.get(2));
             const kind: TypeKind = .of(char(r.get(5)));
             const typmod_raw = int(i32, r.get(4)) orelse -1;
             // a domain's modifier is the domain's own (`typtypmod`), read
             // by its base type's name
             const base_name: []const u8 = if (r.get(14)) |b| try dupe(arena, b) else type_name;
-            try cols.append(arena, .{
+            try cols[owner].append(arena, .{
                 .position = int(u16, r.get(0)) orelse 0,
                 .name = try dupe(arena, r.get(1)),
                 .type_name = type_name,
@@ -472,23 +540,25 @@ pub fn describe(conn: *Conn, arena: Allocator, name: Name) Error!Table {
             });
         }
     }
-    t.columns = cols.items;
-    try readEnums(conn, arena, oid, cols.items);
-    t.constraints = try readConstraints(conn, arena, oid);
-    return t;
+    for (rels, cols) |*rel, c| rel.table.columns = c.items;
+    try readEnums(conn, arena, list.items, &by_oid, cols);
+    try readConstraints(conn, arena, list.items, &by_oid, rels);
 }
 
-fn readEnums(conn: *Conn, arena: Allocator, oid: []const u8, cols: []Column) !void {
-    var rows = try conn.query(enums_sql, .{ .values = &.{oid} });
+fn readEnums(conn: *Conn, arena: Allocator, oids: []const u8, by_oid: *const std.StringHashMapUnmanaged(usize), cols: []std.ArrayList(Column)) !void {
+    var rows = try conn.query(enums_sql, .{ .values = &.{oids} });
     defer rows.deinit();
     var cur: ?*Column = null;
+    var cur_rel: usize = 0;
     var labels: std.ArrayList([]const u8) = .empty;
     while (try rows.next()) |r| {
         const pos = int(u16, r.get(0)) orelse continue;
-        if (cur == null or cur.?.position != pos) {
+        const owner = by_oid.get(r.get(2) orelse "") orelse continue;
+        if (cur == null or cur_rel != owner or cur.?.position != pos) {
             if (cur) |c| c.enum_labels = try labels.toOwnedSlice(arena);
             cur = null;
-            for (cols) |*c| if (c.position == pos) {
+            cur_rel = owner;
+            for (cols[owner].items) |*c| if (c.position == pos) {
                 cur = c;
             };
         }
@@ -514,11 +584,18 @@ const ConstraintRow = struct {
     comment: ?[]const u8 = null,
 };
 
-fn readConstraints(conn: *Conn, arena: Allocator, oid: []const u8) ![]const Constraint {
-    var rows = try conn.query(constraints_sql, .{ .values = &.{oid} });
+fn readConstraints(conn: *Conn, arena: Allocator, oids: []const u8, by_oid: *const std.StringHashMapUnmanaged(usize), rels: []Rel) !void {
+    var rows = try conn.query(constraints_sql, .{ .values = &.{oids} });
     defer rows.deinit();
     var b: ConstraintBuilder = .{ .arena = arena };
+    var cur: ?usize = null;
     while (try rows.next()) |r| {
+        const owner = by_oid.get(r.get(13) orelse "") orelse continue;
+        if (cur != owner) {
+            if (cur) |c| rels[c].table.constraints = try b.finish();
+            b = .{ .arena = arena };
+            cur = owner;
+        }
         try b.add(.{
             .name = r.get(0) orelse "",
             .contype = char(r.get(1)),
@@ -535,7 +612,7 @@ fn readConstraints(conn: *Conn, arena: Allocator, oid: []const u8) ![]const Cons
             .comment = r.get(12),
         });
     }
-    return b.finish();
+    if (cur) |c| rels[c].table.constraints = try b.finish();
 }
 
 /// Groups the per-column rows of `constraints_sql` (ordered by kind, name,
@@ -1091,6 +1168,7 @@ fn int(comptime T: type, v: ?[]const u8) ?T {
 const testing = std.testing;
 
 test {
+    _ = @import("order.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("scripted_test.zig");
 }

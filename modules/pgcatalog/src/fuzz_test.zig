@@ -14,6 +14,14 @@
 //! signed scale; interval: low 16 bits, 0xFFFF = only a range).
 //! `pgcatalog-names`: `Name.parse` splits at the first dot and loses no
 //! byte; `isSerialDefault` is "starts with `nextval(`".
+//! `pgcatalog-sort`: `sortByReferences` on random foreign-key graphs (up to 9
+//! tables, self references, keys to tables outside the input, double keys, two
+//! schemas): the order holds every table once; every key that is not reported
+//! goes from a parent to a child in it; the reported keys are all the keys of the
+//! tables on a cycle (SQLAlchemy's rule; the tables that reach each other by a
+//! reachability matrix written here), and without them the graph is acyclic; the
+//! order is SQLAlchemy's level by level, by name within a level (written here
+//! again); a shuffled input gives the same answer by name.
 //! (The constraint-row grouping harness is in `root.zig`, next to the
 //! private builder it drives.)
 
@@ -21,6 +29,7 @@ const std = @import("std");
 const testing = std.testing;
 const testkit = @import("testkit");
 const root = @import("root.zig");
+const Table = root.Table;
 pub const fuzz_driver = testkit.fuzz.driver;
 
 /// Reach counters for one harness's labels.
@@ -52,6 +61,7 @@ pub fn Marker(comptime Label: type) type {
 }
 
 const TypmodMark = Marker(enum { encoded_numeric, encoded_length, encoded_interval, encoded_time, negative, unknown_type, random_typmod, numeric_negative_scale, interval_range_only });
+const SortMark = Marker(enum { empty, cycle, self_ref, outside_ref, double_key, two_schemas, ordered_edge, shuffled });
 const NameMark = Marker(enum { dotted, plain, empty_part, serial_prefix, serial_other, serial_null });
 
 const names_with_length = [_][]const u8{ "varchar", "bpchar", "_varchar", "_bpchar" };
@@ -203,6 +213,192 @@ pub fn fuzzNames(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
     if (expr == null) NameMark.mark(.serial_null) else if (want) NameMark.mark(.serial_prefix) else NameMark.mark(.serial_other);
 }
 
+const max_tables = 9;
+const max_keys = 3;
+
+pub fn fuzzSort(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const n = src.index(max_tables + 1);
+    // key j of table i points to table `to[i][j]`; `n` is a table that is not in the input
+    var to: [max_tables][max_keys]usize = undefined;
+    var nkeys: [max_tables]usize = @splat(0);
+    var schema_b: [max_tables]bool = undefined;
+    var any_b = false;
+    var any_a = false;
+    for (0..n) |i| {
+        schema_b[i] = src.index(4) == 0;
+        if (schema_b[i]) any_b = true else any_a = true;
+        nkeys[i] = src.index(max_keys + 1);
+        for (0..nkeys[i]) |j| {
+            const t = src.index(n + 1);
+            to[i][j] = t;
+            if (t == i) SortMark.mark(.self_ref);
+            if (t == n) SortMark.mark(.outside_ref);
+            if (j > 0 and to[i][j - 1] == t) SortMark.mark(.double_key);
+        }
+    }
+    if (n == 0) SortMark.mark(.empty);
+    if (any_a and any_b) SortMark.mark(.two_schemas);
+
+    const tables = try arena.alloc(Table, n);
+    for (tables, 0..) |*t, i| {
+        const cons = try arena.alloc(root.Constraint, nkeys[i]);
+        for (cons, 0..) |*c, j| {
+            const target = to[i][j];
+            c.* = .{
+                .name = try arena.print("fk{d}", .{j}),
+                .kind = .foreign_key,
+                .columns = &.{},
+                .references = .{
+                    .schema = if (target < n and schema_b[target]) "b" else "a",
+                    .table = if (target == n) "outside" else try arena.print("t{d}", .{target}),
+                    .columns = &.{},
+                    .on_update = .no_action,
+                    .on_delete = .no_action,
+                },
+                .definition = "",
+                .deferrable = false,
+                .initially_deferred = false,
+                .validated = true,
+            };
+        }
+        t.* = .{ .schema = if (schema_b[i]) "b" else "a", .name = try arena.print("t{d}", .{i}), .kind = .table, .comment = null, .columns = &.{}, .constraints = cons };
+    }
+
+    const got = try root.sortByReferences(arena, tables);
+
+    // the order holds every table once
+    if (got.order.len != n) return error.OrderLength;
+    var pos: [max_tables]usize = undefined;
+    var seen: [max_tables]bool = @splat(false);
+    for (got.order, 0..) |t, p| {
+        if (t >= n or seen[t]) return error.OrderNotAPermutation;
+        seen[t] = true;
+        pos[t] = p;
+    }
+
+    // reachability by repeated relaxation, from the keys between two different tables of the input
+    var reach: [max_tables][max_tables]bool = @splat(@splat(false));
+    for (0..n) |i| for (0..nkeys[i]) |j| {
+        const t = to[i][j];
+        if (t < n and t != i) reach[t][i] = true; // parent -> child
+    };
+    for (0..n) |k| for (0..n) |a| for (0..n) |b| {
+        if (reach[a][k] and reach[k][b]) reach[a][b] = true;
+    };
+
+    // reported keys: every key of every table that lies on a cycle (SQLAlchemy's rule), and no other
+    var on_cycle: [max_tables]bool = @splat(false);
+    for (0..n) |i| for (0..n) |t| {
+        if (t != i and reach[t][i] and reach[i][t]) on_cycle[i] = true;
+    };
+    var want_reported: usize = 0;
+    for (0..n) |i| {
+        if (on_cycle[i]) want_reported += nkeys[i];
+        for (0..nkeys[i]) |j| {
+            const t = to[i][j];
+            if (t >= n or t == i or on_cycle[i]) continue;
+            // a key that is left: parent before child
+            if (pos[t] >= pos[i]) return error.ParentAfterChild;
+            SortMark.mark(.ordered_edge);
+        }
+    }
+    if (got.cyclic.len != want_reported) return error.ReportedCount;
+    var prev: ?root.KeyAt = null;
+    for (got.cyclic) |k| {
+        if (k.table >= n or k.constraint >= nkeys[k.table] or !on_cycle[k.table]) return error.ReportedKeyNotOnACycle;
+        if (prev) |q| if (q.table > k.table or (q.table == k.table and q.constraint >= k.constraint)) return error.ReportedNotSorted;
+        prev = k;
+    }
+    if (want_reported > 0) SortMark.mark(.cycle);
+
+    // without the reported keys no cycle is left: a table with no unplaced parent always exists
+    var gone: [max_tables]bool = @splat(false);
+    for (0..n) |_| {
+        var found: ?usize = null;
+        for (0..n) |c| {
+            if (gone[c]) continue;
+            var free = true;
+            if (!on_cycle[c]) for (0..nkeys[c]) |j| {
+                if (to[c][j] < n and to[c][j] != c and !gone[to[c][j]]) free = false;
+            };
+            if (free) {
+                found = c;
+                break;
+            }
+        }
+        const c = found orelse return error.CycleLeft;
+        gone[c] = true;
+    }
+
+    // the order is SQLAlchemy's levels: all the tables whose kept parents are placed, together, by (schema, name)
+    var placed: [max_tables]bool = @splat(false);
+    var at: usize = 0;
+    while (at < n) {
+        var level: [max_tables]usize = undefined;
+        var count: usize = 0;
+        for (0..n) |c| {
+            if (placed[c]) continue;
+            var ready = true;
+            if (!on_cycle[c]) for (0..nkeys[c]) |j| {
+                const t = to[c][j];
+                if (t < n and t != c and !placed[t]) ready = false;
+            };
+            if (ready) {
+                level[count] = c;
+                count += 1;
+            }
+        }
+        if (count == 0) return error.NoReadyTable;
+        std.mem.sort(usize, level[0..count], tables, nameLess);
+        for (level[0..count]) |c| {
+            if (got.order[at] != c) return error.NotTheLevelOrder;
+            at += 1;
+        }
+        for (level[0..count]) |c| placed[c] = true;
+    }
+
+    // equal input gives equal output, and a shuffled input the same answer by name
+    const again = try root.sortByReferences(arena, tables);
+    if (!std.mem.eql(usize, again.order, got.order) or again.cyclic.len != got.cyclic.len) return error.NotDeterministic;
+    const perm = try arena.alloc(usize, n); // perm[k] = the original index at shuffled place k
+    for (perm, 0..) |*p, i| p.* = i;
+    var k = n;
+    while (k > 1) : (k -= 1) std.mem.swap(usize, &perm[k - 1], &perm[src.index(k)]);
+    const shuffled = try arena.alloc(Table, n);
+    for (shuffled, perm) |*t, o| t.* = tables[o];
+    const sh = try root.sortByReferences(arena, shuffled);
+    for (sh.order, got.order) |a, b| {
+        if (!std.mem.eql(u8, shuffled[a].name, tables[b].name) or !std.mem.eql(u8, shuffled[a].schema, tables[b].schema)) return error.ShuffleChangesOrder;
+    }
+    if (sh.cyclic.len != got.cyclic.len) return error.ShuffleChangesReported;
+    for (sh.cyclic) |c| {
+        var hit = false;
+        for (got.cyclic) |g| {
+            if (c.constraint == g.constraint and std.mem.eql(u8, shuffled[c.table].name, tables[g.table].name)) hit = true;
+        }
+        if (!hit) return error.ShuffleChangesReportedKeys;
+    }
+    if (n > 1) SortMark.mark(.shuffled);
+}
+
+fn nameLess(tables: []const Table, a: usize, b: usize) bool {
+    const x = tables[a];
+    const y = tables[b];
+    return switch (std.mem.order(u8, x.schema, y.schema)) {
+        .lt => true,
+        .gt => false,
+        .eq => std.mem.order(u8, x.name, y.name) == .lt,
+    };
+}
+
+fn fuzzSortSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzSort(testing.Smith, smith, testing.allocator);
+}
+
 fn fuzzTypmodSmith(_: void, smith: *testing.Smith) !void {
     try fuzzTypmod(testing.Smith, smith, testing.allocator);
 }
@@ -218,10 +414,15 @@ test "fuzz: names split at the first dot, serial defaults are the nextval prefix
     try testing.fuzz({}, fuzzNamesSmith, .{});
 }
 
+test "fuzz: tables in foreign-key order" {
+    try testing.fuzz({}, fuzzSortSmith, .{});
+}
+
 test "fuzz driver: PGCATALOG_FUZZ (pure helpers)" {
     try fuzz_driver.runAll(.{
         .{ fuzzTypmod, .{ .prefix = "PGCATALOG_FUZZ", .name = "pgcatalog-typmod" } },
         .{ fuzzNames, .{ .prefix = "PGCATALOG_FUZZ", .name = "pgcatalog-names" } },
+        .{ fuzzSort, .{ .prefix = "PGCATALOG_FUZZ", .name = "pgcatalog-sort" } },
     });
 }
 
@@ -231,4 +432,8 @@ test "fuzz harness: typmod, 500 seeds, reaches every label" {
 
 test "fuzz harness: names, 500 seeds, reaches every label" {
     try NameMark.reach(fuzzNames, "pgcatalog-names", 500);
+}
+
+test "fuzz harness: sort, 500 seeds, reaches every label" {
+    try SortMark.reach(fuzzSort, "pgcatalog-sort", 500);
 }
