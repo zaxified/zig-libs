@@ -6,7 +6,7 @@
 
 **Scope:** core — Netflix concurrency-limits (static limit; adaptive opt-in) / x/sync semaphore (surveyed 2026-09-30)
 
-**Audit:** review 2026-07-19 · mutation 2026-11-25 (91/91) · src db6168b0c8a8e2a0
+**Audit:** review 2026-07-19 · mutation 2026-12-22 (98/98) · src 2d16d1b134f3d2c3
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — throttling (keyword review, 2026-10-07) · panic 2026-12-22 (configuration asserts replaced by clamping; `deinit` asserts by a safe-build panic)
 
@@ -124,6 +124,8 @@ and waiters never woken. `shedAfter`'s two `unreachable` are internal. Fixed (ME
 configuration, which in ReleaseFast is undefined behaviour (a `backoff_ratio` out of range reached `@intFromFloat`);
 out-of-range values are now replaced (`max_in_flight` 0 admits nothing). The `assert`s of both `deinit`s are a panic
 in safe builds, as in `release`.
+
+**Delta mutation 2026-12-22** (no-panic sweep): 7 mutants over the changed lines, ReleaseSafe, full module suite: 7 killed, 0 open. The `min_limit` floor and the gradient2 `rtt_tolerance` and `smoothing` replacements survived the first run and are killed by tests added for them.
 
 ## Backlog / deferred
 

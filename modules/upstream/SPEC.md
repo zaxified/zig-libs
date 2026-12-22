@@ -6,7 +6,7 @@
 
 **Scope:** core — nginx upstream / Envoy cluster semantics (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-25 (204/219, 15 eq) · src c7513024318a4da0
+**Audit:** review 2026-10-04 · mutation 2026-12-22 (209/224, 15 eq) · src e8cab76ec41018e9
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — load balancing (keyword review, 2026-10-07) · panic 2026-12-22 (configuration asserts replaced by clamping)
 
@@ -165,6 +165,8 @@ allocation failure in `add` / `remove`, and locks left held. `selectIndex`'s `un
 internal. Fixed (MED): `init` asserted `ewma_alpha`, `slow_start` and a prime `maglev_table_size`; in ReleaseFast a
 composite size makes the table fill never end. Out-of-range values are now replaced (alpha 0.3, table 65537,
 aggression 1.0; a `min_weight_percent` over 100 already meant full weight).
+
+**Delta mutation 2026-12-22** (no-panic sweep): 5 mutants over the changed lines, ReleaseSafe, full module suite: 5 killed, 0 open. A `min_weight_percent` clamp that no input could observe was removed instead of kept.
 
 ## Backlog / deferred
 

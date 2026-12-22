@@ -6,7 +6,7 @@
 
 **Scope:** core — libuv 1.53.0 (event loop + process spawn + work queue): async wake-up, timers, child environment; remaining gaps: no io_uring, no queueing beyond the slot count (surveyed 2026-09-30; raised from mvp)
 
-**Audit:** review 2026-07-19 · mutation 2026-12-04 (243/266, 23 eq) · src 7c96f9dda288026f
+**Audit:** review 2026-07-19 · mutation 2026-12-22 (245/268, 23 eq) · src b4c90f686589db63
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — poll loop worker (keyword review, 2026-10-07) · panic 2026-12-22 (`Loop.tick` allows a task to add tasks)
 
@@ -167,6 +167,8 @@ method) was read for `assert` / `unreachable` on caller values, casts, list grow
 failure in the spawn path, timer handles and heap indexes, and jobs lost or run twice. Fixed (MED): `tick` iterated
 the task slice while a callback could `addTask` and move it (use after free); a task added during a `tick` now runs
 from the next one.
+
+**Delta mutation 2026-12-22** (no-panic sweep): 2 mutants over the changed lines, ReleaseSafe, full module suite: 2 killed, 0 open.
 
 ## Backlog / deferred
 

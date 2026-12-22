@@ -6,7 +6,7 @@
 
 **Scope:** core — Casbin v3.11.0 (RBAC + ABAC) (surveyed 2026-09-30); raised from mvp 2026-09-30 with revoke/remove
 
-**Audit:** review 2026-08-06 · mutation 2026-11-25 (180/183, 3 eq) · src 6e1d720319027fdc
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (190/193, 3 eq) · src 3071feac85e6c518
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — role permissions, no keys (keyword review, 2026-10-07) · panic 2026-12-22 (hierarchy walk made iterative and once per role; `in` over an incomparable list is an error)
 
@@ -290,6 +290,8 @@ now one iterative walk, each role once, in a 4 KiB stack buffer with `gpa` behin
 denies. So "no allocation per decision" holds for a small hierarchy only. (2, MED) `in` over a list none of whose
 elements is comparable with the value was `false`, so a permit rule `not (subject.id in banned)` permitted an
 integer id against a list of strings; it is `TypeMismatch` now.
+
+**Delta mutation 2026-12-22** (no-panic sweep): 10 mutants over the changed lines, ReleaseSafe, full module suite: 10 killed (one by the watchdog), 0 open.
 
 ## Backlog / deferred
 

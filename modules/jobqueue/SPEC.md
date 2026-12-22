@@ -6,7 +6,7 @@
 
 **Scope:** core — Sidekiq (Ruby; lease/retry/dead-queue model) with Asynq as the closest embeddable peer (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-12-15 (242/255, 13 eq) · src 9f176d5ef0a49258
+**Audit:** review 2026-10-04 · mutation 2026-12-22 (258/271, 13 eq) · src 20ddc71f4bbe697a
 
 **Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — job persistence (keyword review, 2026-10-07) · panic 2026-12-22 (corrupt store state refused or bounded; `max_attempts` and `backoff_factor` clamped, not asserted)
 
@@ -244,6 +244,8 @@ jobs) and a huge one made `open` walk it id by id, so recovery now reads the `j/
 `max_field_len` was accepted, though a consumer may copy `Lease.partition` into a buffer of that size;
 `backoff_factor` below 1 or non-finite was an `assert` (now 1.0); (LOW) `Cron.next` / `matches` overflowed at the
 ends of `i64`.
+
+**Delta mutation 2026-12-22** (no-panic sweep): 16 mutants over the changed lines, ReleaseSafe, full module suite: 16 killed, 0 open. Three (field-length cap off by one, canonical key spelling, numeric id order) survived the first run and are killed by tests added for them.
 
 ## Backlog / deferred
 
