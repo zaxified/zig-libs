@@ -454,7 +454,7 @@ test "named destinations: bad names, a repeated name and a link to nothing are r
     try p.destination(" ~", 0); // the ends of printable ASCII
     try testing.expectError(error.BadDestination, p.destination(" ~", 5));
     try testing.expectEqual(@as(usize, 1), d.dests.items.len);
-    try testing.expectEqual(@as(usize, 0), p.links.items.len);
+    try testing.expectEqual(@as(usize, 0), p.annots.items.len);
     try p.linkToName(r, "typo");
     try p.end();
     try testing.expectError(error.BadDestination, d.finish());

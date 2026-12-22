@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, stroke caps and joins, opacity and blend modes, tiling patterns, RGB/grey/alpha images, PNG (interlaced and animated too) and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, stroke caps and joins, opacity and blend modes, tiling patterns, RGB/grey/alpha images, PNG (interlaced and animated too) and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-2 and -3 (levels B, U, A; attached files under -3), annotations (links, text notes, highlight, underline, strike-out; each with an appearance), opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -87,6 +87,9 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     /// document's; or something a tile cannot hold: text, a link, a
     /// destination, a bookmark, a structure tag, an artifact, another pattern.
     BadPattern,
+    /// An annotation the module cannot make: a markup without a rectangle, or
+    /// with one whose width or height is not above zero.
+    BadAnnotation,
 };
 
 pub const Color = struct {
@@ -231,7 +234,7 @@ pub const Conformance = enum { b, u, a };
 
 /// The standard structure types of ISO 32000-1 14.8.4 the module writes, as
 /// `/S` values. The `Document` element at the root is always there.
-pub const Role = enum { sect, h1, h2, h3, h4, h5, h6, p, l, li, lbl, lbody, table, tr, th, td, figure, link, span };
+pub const Role = enum { sect, h1, h2, h3, h4, h5, h6, p, l, li, lbl, lbody, table, tr, th, td, figure, link, span, annot };
 
 /// What a header cell heads (`Scope` attribute of the table layout, 14.8.5.7).
 pub const Scope = enum { column, row, both };
@@ -239,7 +242,8 @@ pub const Scope = enum { column, row, both };
 /// What a structure element carries besides its type.
 pub const Tag = struct {
     /// Alternative text; required for a `figure`; for a `link` it is the
-    /// annotation's `/Contents`.
+    /// annotation's `/Contents`, and for an `annot` the `/Contents` of a note
+    /// or markup that has none of its own.
     alt: []const u8 = "",
     /// Language of this element's text ("cs-CZ") where it differs from the
     /// document's.
@@ -252,12 +256,48 @@ pub const Tag = struct {
 /// type.
 pub const ArtifactKind = enum { plain, pagination, layout, page, background };
 
-/// Asks for a PDF/A-3 file (ISO 19005-3, level B by default). The module writes the XMP
+/// The icon name a text note carries (`/Name`, ISO 32000-1 12.5.6.4). The
+/// picture is the module's own appearance stream, the same for each; the name
+/// is what a viewer that makes its own icon, or a reader of the file, goes by.
+pub const NoteIcon = enum { note, comment, key, help, insert, paragraph };
+
+/// The text markup annotations (ISO 32000-1 12.5.6.10): the background of the
+/// text is coloured, a line runs under it, a line runs through it.
+pub const MarkupKind = enum { highlight, underline, strike_out };
+
+/// What a text note or a markup carries besides its place.
+pub const AnnotSpec = struct {
+    /// The text of a note or the comment on a markup (`/Contents`); UTF-16BE
+    /// where it holds more than ASCII. A tagged document with a PDF/UA claim
+    /// needs one, from here or from the `Annot` element's `alt` (`MissingAlt`).
+    contents: []const u8 = "",
+    /// Who made it (`/T`, the title of the popup of a viewer).
+    author: []const u8 = "",
+    /// When it was last changed (`/M`).
+    modified: ?Date = null,
+    /// The colour of the note's icon or of the markup; null: yellow for a note
+    /// and a highlight, green for an underline, red for a strike-out.
+    color: ?Color = null,
+};
+
+/// The side of a text note's icon, in points.
+pub const note_size: f64 = 20;
+
+/// Which part of ISO 19005 is written: 2 (PDF/A-2) or 3 (PDF/A-3). Part 3 is
+/// the only one that lets a file carry attachments, which need not be PDF/A
+/// themselves; part 2 allows an embedded file only if it is PDF/A, which the
+/// module cannot prove, so `Document.attach` refuses it there.
+pub const Part = enum { two, three };
+
+/// Asks for a PDF/A file (ISO 19005-3 by default, level B by default). The module writes the XMP
 /// metadata, the output intent, the identifier and a list of the attached
 /// files; it embeds every font. Every colour it draws is in a device space,
 /// which PDF/A allows only against an output intent, so the profile is
 /// required. What cannot be made conforming is refused by `Document.init`.
 pub const PdfA = struct {
+    /// The part of the standard: `pdfaid:part` says it. Part 2 has no
+    /// attachments (`BadAttachment`) and no `AF` entries; the rest is alike.
+    part: Part = .three,
     /// B, U or A. U and A make `Page.text` refuse a character that has no
     /// Unicode value (`UnmappedText`); A needs `Options.tagged`.
     conformance: Conformance = .b,
@@ -902,6 +942,7 @@ pub const Document = struct {
     /// array and `EmbeddedFiles` names, as PDF/A-3 wants for every file; viewers
     /// offer it for saving. A refused file leaves the document as it was.
     pub fn attach(d: *Document, a: Attachment) Error!void {
+        if (d.opts.pdfa) |pa| if (pa.part == .two) return error.BadAttachment;
         try checkAttachment(a);
         for (d.attachments.items) |x| if (std.mem.eql(u8, x.name, a.name)) return error.BadAttachment;
         try d.attachments.ensureUnusedCapacity(d.gpa, 1);
@@ -957,13 +998,13 @@ pub const Document = struct {
         return d.open_tags.getLastOrNull() orelse 0;
     }
 
-    /// The innermost open `Link` element, if any.
-    fn openLink(d: *const Document) ?u32 {
+    /// The innermost open element of this role, if any.
+    fn openRole(d: *const Document, role: Role) ?u32 {
         var i = d.open_tags.items.len;
         while (i > 0) {
             i -= 1;
             const e = d.open_tags.items[i];
-            if (d.elems.items[e].role == Role.link) return e;
+            if (d.elems.items[e].role == role) return e;
         }
         return null;
     }
@@ -1509,7 +1550,8 @@ pub const Page = struct {
     size: Size,
     id: u32,
     content: Writer.Allocating,
-    links: std.ArrayList(u32) = .empty,
+    /// The annotations of the page: links, notes, markups.
+    annots: std.ArrayList(u32) = .empty,
     clips: u32 = 0,
     /// Tagged: the key of this page in the parent tree, the element of each
     /// marked content of the page (its MCID is the index), and the artifact
@@ -1530,7 +1572,7 @@ pub const Page = struct {
         };
         if (d.opts.tagged and d.offsets.items[p.id - 1] == 0) d.dropPage(p.id);
         p.content.deinit();
-        p.links.deinit(p.doc.gpa);
+        p.annots.deinit(p.doc.gpa);
         p.mcids.deinit(d.gpa);
         p.* = undefined;
     }
@@ -1965,6 +2007,197 @@ pub const Page = struct {
         d.dests.appendAssumeCapacity(.{ .name = copy, .page = p.id, .y = p.size.h - y });
     }
 
+    /// A text note (`/Text`, ISO 32000-1 12.5.6.4): an icon of `note_size`
+    /// points with its top left corner at `at`, which a viewer opens to show
+    /// `spec.contents`. The annotation has the print flag (PDF/A needs it) and
+    /// does not zoom or turn with the page, and an appearance stream (`/AP /N`)
+    /// that draws the icon, as PDF/A needs of every annotation but a link.
+    /// In a tagged document it is a kid of the open `annot` element, like a
+    /// link of its `link` one (`Untagged` with none); `annot` is a tag of its
+    /// own, and holds no content of its own. Texts that are not UTF-8 are
+    /// `InvalidUtf8`; `BadNumber` for a place that is none or a date that is none.
+    pub fn note(p: *Page, at: Point, icon: NoteIcon, spec: AnnotSpec) Error!void {
+        try checkNumbers(&.{ at.x, at.y });
+        const h = p.size.h;
+        const color = spec.color orelse Color{ .r = 255, .g = 214 };
+        var ap: Writer.Allocating = .init(p.doc.gpa);
+        defer ap.deinit();
+        const w = &ap.writer;
+        try writeColor(w, color, false);
+        try w.writeAll(" 0 G 1 w 0.5 0.5 19 19 re B 0 G 4 14 m 16 14 l 4 10 m 16 10 l 4 6 m 12 6 l S\n");
+        var extra: Writer.Allocating = .init(p.doc.gpa);
+        defer extra.deinit();
+        try extra.writer.print(" /Name /{s} /Open false", .{switch (icon) {
+            .note => "Note",
+            .comment => "Comment",
+            .key => "Key",
+            .help => "Help",
+            .insert => "Insert",
+            .paragraph => "Paragraph",
+        }});
+        return p.addAnnot(.{
+            .subtype = "Text",
+            .rect = .{ at.x, h - at.y - note_size, at.x + note_size, h - at.y },
+            .flags = 4 + 8 + 16, // print, no zoom, no rotate
+            .extra = extra.written(),
+            .ap_content = ap.written(),
+            .ap_resources = "",
+            .color = color,
+        }, spec);
+    }
+
+    /// A text markup (`/Highlight`, `/Underline` or `/StrikeOut`, ISO 32000-1
+    /// 12.5.6.10) over the rectangles `rects`, one per line of text (each with
+    /// a width and a height above zero, else `BadAnnotation`; at least one).
+    /// `/QuadPoints` holds one quadrilateral per rectangle in the order
+    /// viewers read them, top left, top right, bottom left, bottom right
+    /// (not the counterclockwise order the standard's text says: Acrobat and
+    /// every viewer after it go by this one); `/Rect` is the union. The
+    /// appearance stream paints what the kind says (a highlight multiplies, so
+    /// the text shows through). Flags, tagging and texts as for `note`.
+    pub fn markup(p: *Page, kind: MarkupKind, rects: []const Rect, spec: AnnotSpec) Error!void {
+        if (rects.len == 0) return error.BadAnnotation;
+        for (rects) |r| {
+            try checkRect(r);
+            if (!(r.w > 0 and r.h > 0)) return error.BadAnnotation;
+        }
+        const h = p.size.h;
+        const color = spec.color orelse switch (kind) {
+            .highlight => Color{ .r = 255, .g = 235 },
+            .underline => Color{ .g = 160 },
+            .strike_out => Color{ .r = 220 },
+        };
+        var lo: [2]f64 = .{ rects[0].x, h - rects[0].y - rects[0].h };
+        var hi: [2]f64 = .{ rects[0].x + rects[0].w, h - rects[0].y };
+        for (rects[1..]) |r| {
+            lo = .{ @min(lo[0], r.x), @min(lo[1], h - r.y - r.h) };
+            hi = .{ @max(hi[0], r.x + r.w), @max(hi[1], h - r.y) };
+        }
+        var ap: Writer.Allocating = .init(p.doc.gpa);
+        defer ap.deinit();
+        const w = &ap.writer;
+        switch (kind) {
+            .highlight => {
+                try w.writeAll("/G0 gs ");
+                try writeColor(w, color, false);
+                try w.writeByte('\n');
+                for (rects) |r| {
+                    try writeNumbers(w, &.{ r.x, h - r.y - r.h, r.w, r.h });
+                    try w.writeAll("re f\n");
+                }
+            },
+            else => {
+                try writeColor(w, color, true);
+                try w.writeAll(" 1 w\n");
+                for (rects) |r| {
+                    const bottom = h - r.y - r.h;
+                    const y = if (kind == .underline) bottom + 1 else bottom + r.h / 2;
+                    try writeNumbers(w, &.{ r.x, y });
+                    try w.writeAll("m ");
+                    try writeNumbers(w, &.{ r.x + r.w, y });
+                    try w.writeAll("l S\n");
+                }
+            },
+        }
+        var extra: Writer.Allocating = .init(p.doc.gpa);
+        defer extra.deinit();
+        const e = &extra.writer;
+        try e.writeAll(" /QuadPoints [");
+        for (rects) |r| {
+            const top = h - r.y;
+            const bottom = h - r.y - r.h;
+            try writeNumbers(e, &.{ r.x, top, r.x + r.w, top, r.x, bottom, r.x + r.w, bottom });
+        }
+        try e.writeByte(']');
+        return p.addAnnot(.{
+            .subtype = switch (kind) {
+                .highlight => "Highlight",
+                .underline => "Underline",
+                .strike_out => "StrikeOut",
+            },
+            .rect = .{ lo[0], lo[1], hi[0], hi[1] },
+            .flags = 4,
+            .extra = extra.written(),
+            .ap_content = ap.written(),
+            .ap_resources = if (kind == .highlight) " /Resources << /ExtGState << /G0 << /Type /ExtGState /BM /Multiply >> >> >>" else "",
+            .color = color,
+        }, spec);
+    }
+
+    const AnnotParts = struct {
+        subtype: []const u8,
+        /// Lower left and upper right, in PDF's coordinates.
+        rect: [4]f64,
+        flags: u8,
+        /// Entries of the dictionary that only this kind has.
+        extra: []const u8,
+        ap_content: []const u8,
+        /// ` /Resources << … >>` or nothing.
+        ap_resources: []const u8,
+        color: Color,
+    };
+
+    /// Writes an annotation that is not a link: its appearance stream, then
+    /// its dictionary, and gives it to the page and, tagged, to its element.
+    fn addAnnot(p: *Page, a: AnnotParts, spec: AnnotSpec) Error!void {
+        if (p.tile != null) return error.BadPattern;
+        const d = p.doc;
+        try checkNumbers(&a.rect);
+        if (!std.unicode.utf8ValidateSlice(spec.contents) or !std.unicode.utf8ValidateSlice(spec.author)) return error.InvalidUtf8;
+        if (spec.modified) |m| if (!m.valid()) return error.BadNumber;
+        var owner: u32 = 0;
+        var contents = spec.contents;
+        if (d.opts.tagged) {
+            owner = d.openRole(.annot) orelse return error.Untagged;
+            if (contents.len == 0) contents = d.elems.items[owner].alt;
+            try d.parents.ensureUnusedCapacity(d.gpa, 1);
+            try d.elems.items[owner].kids.ensureUnusedCapacity(d.gpa, 1);
+        }
+        if (d.opts.pdfa) |pa| if (pa.pdfua and contents.len == 0) return error.MissingAlt;
+        try p.annots.ensureUnusedCapacity(d.gpa, 1);
+        const ap_id = try d.newId();
+        var dict: [256]u8 = undefined;
+        var dw: Writer = .fixed(&dict);
+        dw.writeAll("/Type /XObject /Subtype /Form /BBox [") catch unreachable;
+        try writeNumbers(&dw, &a.rect);
+        dw.writeByte(']') catch unreachable;
+        if (a.ap_resources.len > 0) dw.writeAll(a.ap_resources) catch unreachable;
+        try d.writeStream(ap_id, dw.buffered(), a.ap_content, .deflate);
+        const id = try d.newId();
+        const w = d.begin();
+        try w.print("<< /Type /Annot /Subtype /{s} /F {d} /Rect [", .{ a.subtype, a.flags });
+        try writeNumbers(w, &a.rect);
+        try w.writeAll("] /C [");
+        try writeNumbers(w, &.{ @as(f64, @floatFromInt(a.color.r)) / 255, @as(f64, @floatFromInt(a.color.g)) / 255, @as(f64, @floatFromInt(a.color.b)) / 255 });
+        try w.writeByte(']');
+        if (contents.len > 0) {
+            try w.writeAll(" /Contents ");
+            try writeString(w, contents);
+        }
+        if (spec.author.len > 0) {
+            try w.writeAll(" /T ");
+            try writeString(w, spec.author);
+        }
+        if (spec.modified) |m| {
+            try w.writeAll(" /M ");
+            try writePdfDate(w, m);
+        }
+        var key: u32 = 0;
+        if (d.opts.tagged) {
+            key = d.next_key;
+            d.next_key += 1;
+            try w.print(" /StructParent {d}", .{key});
+        }
+        try w.writeAll(a.extra);
+        try w.print(" /AP << /N {d} 0 R >> >>", .{ap_id});
+        try d.end(id);
+        p.annots.appendAssumeCapacity(id);
+        if (d.opts.tagged) {
+            d.elems.items[owner].kids.appendAssumeCapacity(.{ .objr = .{ .page = p.id, .annot = id } });
+            d.parents.appendAssumeCapacity(.{ .key = key, .page = p.id, .value = .{ .annot = owner } });
+        }
+    }
+
     /// Everything a link annotation can go to.
     const Action = union(enum) {
         uri: []const u8,
@@ -1980,11 +2213,11 @@ pub const Page = struct {
         // tagged: the annotation is a kid of the open `Link` element
         var owner: u32 = 0;
         if (d.opts.tagged) {
-            owner = d.openLink() orelse return error.Untagged;
+            owner = d.openRole(.link) orelse return error.Untagged;
             try d.parents.ensureUnusedCapacity(d.gpa, 1);
             try d.elems.items[owner].kids.ensureUnusedCapacity(d.gpa, 1);
         }
-        try p.links.ensureUnusedCapacity(d.gpa, 1);
+        try p.annots.ensureUnusedCapacity(d.gpa, 1);
         var ref: []u8 = &.{};
         if (action == .name) {
             try d.dest_refs.ensureUnusedCapacity(d.gpa, 1);
@@ -2032,7 +2265,7 @@ pub const Page = struct {
         try w.writeAll(" >>");
         try d.end(id);
         if (action == .name) d.dest_refs.appendAssumeCapacity(ref);
-        p.links.appendAssumeCapacity(id);
+        p.annots.appendAssumeCapacity(id);
         if (d.opts.tagged) {
             d.elems.items[owner].kids.appendAssumeCapacity(.{ .objr = .{ .page = p.id, .annot = id } });
             d.parents.appendAssumeCapacity(.{ .key = key, .page = p.id, .value = .{ .annot = owner } });
@@ -2074,9 +2307,9 @@ pub const Page = struct {
             if (has_content) try w.print(" /StructParents {d}", .{p.struct_key});
             try w.writeAll(" /Tabs /S");
         }
-        if (p.links.items.len > 0) {
+        if (p.annots.items.len > 0) {
             try w.writeAll(" /Annots [");
-            for (p.links.items) |id| try w.print("{d} 0 R ", .{id});
+            for (p.annots.items) |id| try w.print("{d} 0 R ", .{id});
             try w.writeByte(']');
         }
         try w.writeAll(" >>");
@@ -2164,7 +2397,7 @@ pub const Tile = struct {
         t.page.tile.?.deinit(gpa);
         gpa.destroy(t.page.tile.?);
         t.page.content.deinit();
-        t.page.links.deinit(gpa);
+        t.page.annots.deinit(gpa);
         t.page.mcids.deinit(gpa);
         t.* = undefined;
     }
@@ -2236,6 +2469,7 @@ fn roleName(r: Role) []const u8 {
         .figure => "Figure",
         .link => "Link",
         .span => "Span",
+        .annot => "Annot",
     };
 }
 
@@ -2974,7 +3208,14 @@ fn writeXmpPacket(w: *Writer, o: *const Options, pa: PdfA) Error!void {
         \\<x:xmpmeta xmlns:x="adobe:ns:meta/">
         \\ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
         \\  <rdf:Description rdf:about="" xmlns:pdfaid="http://www.aiim.org/pdfa/ns/id/">
-        \\   <pdfaid:part>3</pdfaid:part>
+        \\   <pdfaid:part>
+    );
+    try w.writeByte(switch (pa.part) {
+        .two => '2',
+        .three => '3',
+    });
+    try w.writeAll(
+        \\</pdfaid:part>
         \\   <pdfaid:conformance>
     );
     try w.writeByte(switch (pa.conformance) {
@@ -3152,6 +3393,7 @@ pub const test_hooks = if (@import("builtin").is_test) struct {
 test {
     _ = @import("tests.zig");
     _ = @import("pdfa_tests.zig");
+    _ = @import("annot_tests.zig");
     _ = @import("graphics_tests.zig");
     _ = @import("tagged_tests.zig");
     _ = @import("features_tests.zig");

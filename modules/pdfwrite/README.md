@@ -1,7 +1,7 @@
 # pdfwrite
 
 **Writes PDF 1.7 documents.** Pages of text in embedded TrueType and CFF (OpenType `.otf`) fonts, lines, rectangles, clipping,
-images, links, bookmarks, the document's information, PDF/A-3 and tagged PDF. The caller decides what stands where; the
+images, links, text notes and highlights, bookmarks, the document's information, PDF/A-2 and -3 and tagged PDF. The caller decides what stands where; the
 module writes it down, streaming, the same bytes for the same calls.
 
 - **Model after:** typst's `pdf-writer` and `krilla` (Rust). **Platform:** any. **Role:** codec.
@@ -53,9 +53,15 @@ character the font lacks is `error.UnmappedText`, because tagged and level U/A t
 `PdfA.conformance = .a` is 3a (needs `tagged`), `.u` is 3u, `PdfA.pdfua = true` also claims PDF/UA-1. The example
 makes one with `example font.ttf out.pdf srgb.icc a` (or a `.otf`).
 
+**Annotations and PDF/A-2:** `page.note(.{ .x = 300, .y = 90 }, .comment, .{ .contents = "Check" })` is a text note, and
+`page.markup(.highlight, &line_rects, .{ .contents = "why?" })` (or `.underline`, `.strike_out`) marks text, one rectangle per line;
+each has its appearance stream and the print flag, so PDF/A takes it. In a tagged document put the call between
+`tagOpen(.annot, .{ .alt = "..." })` and `tagClose()`. `PdfA.part = .two` makes PDF/A-2 (`b`, `u`, `a`); attachments are then
+refused (`error.BadAttachment`), part 3 stays the default. The example's `annots` mode (sixth argument) draws a page of them.
+
 A runnable page with a table, a picture and links: [`example/main.zig`](example/main.zig).
 
-**What it does not do (yet):** alpha and luminosity masks, tiling patterns, kerning, annotations other than links, PDF/A-1 and -2; and on purpose encryption, forms,
+**What it does not do (yet):** alpha and luminosity masks, kerning, a free-text box annotation, PDF/A-1; and on purpose encryption, forms,
 reading PDFs, layout, standard fonts, signatures, SVG and CMYK. The survey against krilla, pdf-writer, printpdf,
 gopdf, fpdf2, libharu, PDFio and pdfkit, and the reason for each, are in [`SPEC.md`](SPEC.md) (`Compared with`,
 `Backlog`).

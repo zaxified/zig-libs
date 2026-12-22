@@ -17,7 +17,9 @@
 //! caps and joins, and links to a page and to names; `png` adds a page with the PNG files that follow,
 //! each in a 100 point square of a grid, for the pixel claims of `tools/png_check.py`; `patterns` adds a page of
 //! tiling patterns: a checker, cells with gaps, a turned one, one holding an image, one a gradient, one an opacity,
-//! for the pixel claims of `tools/verapdf_check.py`). `tools/verapdf_check.py` asks veraPDF.
+//! for the pixel claims of `tools/verapdf_check.py`; `annots` adds a page of text notes, highlight, underline and
+//! strike-out, each with its appearance). A profile of `-` means none; a level with a 2 after it (`b2`, `u2`, `a2`)
+//! makes PDF/A-2 and leaves out the attachment, which part 2 refuses. `tools/verapdf_check.py` asks veraPDF.
 
 const std = @import("std");
 const pdfwrite = @import("pdfwrite");
@@ -41,15 +43,18 @@ pub fn main(init: std.process.Init) !void {
     defer file.close(init.io);
     var buf: [16 << 10]u8 = undefined;
     var w = file.writer(init.io, &buf);
-    const icc_path = args.next();
+    const icc_path = if (args.next()) |a| (if (std.mem.eql(u8, a, "-")) null else a) else null;
     const icc = if (icc_path) |path| try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(1 << 20)) else null;
     defer if (icc) |b| gpa.free(b);
-    const level: pdfwrite.Conformance = if (args.next()) |l| std.meta.stringToEnum(pdfwrite.Conformance, l) orelse return error.Usage else .b;
+    const level_arg = args.next() orelse "b";
+    const part: pdfwrite.Part = if (std.mem.endsWith(u8, level_arg, "2")) .two else .three;
+    const level: pdfwrite.Conformance = std.meta.stringToEnum(pdfwrite.Conformance, std.mem.trimEnd(u8, level_arg, "2")) orelse return error.Usage;
     // a fifth argument, `raw`, leaves the contents uncompressed (for the tools' negative controls)
     const raw = if (args.next()) |a| std.mem.eql(u8, a, "raw") else false;
     const mode = args.next();
     const features = if (mode) |a| std.mem.eql(u8, a, "features") else false;
     const patterns = if (mode) |a| std.mem.eql(u8, a, "patterns") else false;
+    const annots = if (mode) |a| std.mem.eql(u8, a, "annots") else false;
     var pngs: std.ArrayList([]u8) = .empty;
     defer {
         for (pngs.items) |b| gpa.free(b);
@@ -58,7 +63,7 @@ pub fn main(init: std.process.Init) !void {
     if (mode) |a| if (std.mem.eql(u8, a, "png")) while (args.next()) |path| {
         try pngs.append(gpa, try std.Io.Dir.cwd().readFileAlloc(init.io, path, gpa, .limited(64 << 20)));
     };
-    try invoice(gpa, &w.interface, font, icc, level, raw, features, patterns, pngs.items);
+    try invoice(gpa, &w.interface, font, icc, level, part, raw, features, patterns, annots, pngs.items);
 }
 
 /// What the invoice says, as data for a machine (the caller's business; this is
@@ -296,6 +301,38 @@ fn patternsPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void 
     try page.end();
 }
 
+/// A page of annotations: a text note, a highlight over two lines, an underline and a strike-out,
+/// each over text of its own, in a tagged document each in an `Annot` element. `tools/check.py`
+/// and `tools/verapdf_check.py` count them.
+fn annotsPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool) !void {
+    var page = try doc.addPage(.a4);
+    defer page.deinit();
+    const body: pdfwrite.TextStyle = .{ .font = font, .size = 12 };
+    try open(&page, on, .sect, .{});
+    try open(&page, on, .p, .{});
+    const lines = [_][]const u8{ "Highlighted over two lines,", "the second line of it", "An underlined phrase", "A struck-out phrase" };
+    for (lines, 0..) |line, i| try page.text(body, 50, 100 + 30 * @as(f64, @floatFromInt(i)), line);
+    try close(&page, on);
+    const rects = [_]pdfwrite.Rect{
+        .{ .x = 50, .y = 100 - 10, .w = try doc.textWidth(body, lines[0]), .h = 14 },
+        .{ .x = 50, .y = 130 - 10, .w = try doc.textWidth(body, lines[1]), .h = 14 },
+    };
+    try open(&page, on, .annot, .{ .alt = "Highlighted text" });
+    try page.markup(.highlight, &rects, .{ .contents = "Příliš žluťoučký kůň", .author = "Ann", .modified = .{ .year = 2026, .month = 12, .day = 22, .hour = 10 } });
+    try close(&page, on);
+    try open(&page, on, .annot, .{ .alt = "Underlined text" });
+    try page.markup(.underline, &.{.{ .x = 50, .y = 160 - 10, .w = try doc.textWidth(body, lines[2]), .h = 14 }}, .{ .contents = "Check the wording" });
+    try close(&page, on);
+    try open(&page, on, .annot, .{ .alt = "Struck-out text" });
+    try page.markup(.strike_out, &.{.{ .x = 50, .y = 190 - 10, .w = try doc.textWidth(body, lines[3]), .h = 14 }}, .{ .contents = "Delete this" });
+    try close(&page, on);
+    try open(&page, on, .annot, .{ .alt = "A remark" });
+    try page.note(.{ .x = 300, .y = 90 }, .comment, .{ .contents = "A text note with 😀 and Žluť", .author = "Ann" });
+    try close(&page, on);
+    try close(&page, on); // the Sect
+    try page.end();
+}
+
 /// A page with PNG files, each at the grid cell of its number (5 a row, 100 points a cell, a
 /// 10 point margin), drawn 100 points wide.
 fn pngPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool, pngs: []const []u8) !void {
@@ -317,13 +354,14 @@ fn pngPage(doc: *pdfwrite.Document, font: pdfwrite.FontId, on: bool, pngs: []con
     try page.end();
 }
 
-fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, raw: bool, features: bool, patterns: bool, pngs: []const []u8) !void {
+fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, icc: ?[]const u8, level: pdfwrite.Conformance, part: pdfwrite.Part, raw: bool, features: bool, patterns: bool, annots: bool, pngs: []const []u8) !void {
     const on = icc != null and level == .a;
     var doc: pdfwrite.Document = try .init(gpa, w, .{
         .tagged = on,
         .compress = !raw,
         .pdfa = if (icc) |profile| .{
             .conformance = level,
+            .part = part,
             .pdfua = on,
             .profile = profile,
             .extension_schemas = facturx_schema,
@@ -429,8 +467,9 @@ fn invoice(gpa: std.mem.Allocator, w: *std.Io.Writer, font_bytes: []const u8, ic
     }
     if (features) try featuresPage(&doc, font, on);
     if (patterns) try patternsPage(&doc, font, on);
+    if (annots) try annotsPage(&doc, font, on);
     if (pngs.len > 0) try pngPage(&doc, font, on, pngs);
-    if (icc != null) try doc.attach(.{
+    if (icc != null and part == .three) try doc.attach(.{
         .name = "factur-x.xml",
         .data = invoice_xml,
         .media_type = "text/xml",

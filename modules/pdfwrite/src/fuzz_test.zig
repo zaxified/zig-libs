@@ -27,7 +27,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font, pattern, pattern_filled };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, png_read, png_refused, png_clean, png_interlaced, png_animated, tagged, tag_open, tag_close, artifact, marked, untagged_refused, cff_font, pattern, pattern_filled, note, highlight, underline, strike_out, annot_tagged, annot_checked };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -295,6 +295,15 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
                 if (depth != 0) return error.StateNotBalanced;
             }
         }
+        // an annotation that is not a link has the print flag and an appearance that is a form
+        if (std.mem.startsWith(u8, o, "<< /Type /Annot /Subtype /") and !std.mem.startsWith(u8, o[26..], "Link")) {
+            const flag = std.mem.find(u8, o, " /F ") orelse return error.AnnotationWithoutFlags;
+            const bits = try std.fmt.parseInt(u8, std.mem.sliceTo(o[flag + 4 ..], ' '), 10);
+            if (bits & 4 == 0 or bits & (1 | 2 | 32) != 0) return error.AnnotationNotPrintable;
+            const ap = try f.ref(id, "/AP << /N ");
+            if (std.mem.find(u8, f.object(ap), "/Subtype /Form /BBox [") == null) return error.AppearanceIsNoForm;
+            mark(.annot_checked);
+        }
         // "n 0 R": the object must be there
         var rest = o;
         while (std.mem.find(u8, rest, " 0 R")) |at| : (rest = rest[at + 4 ..]) {
@@ -402,7 +411,7 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
 }
 
 fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *?pdf.ImageId, shading: *?pdf.ShadingId, buf: []u8) !void {
-    switch (src.index(18)) {
+    switch (src.index(21)) {
         0, 1 => {
             try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, buf));
             mark(.text);
@@ -464,7 +473,7 @@ fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *
             mark(.graphics);
         },
         14 => {
-            try p.tagOpen(@fromBackingInt(@intCast(src.index(19))), .{
+            try p.tagOpen(@fromBackingInt(@intCast(src.index(20))), .{
                 .alt = if (src.index(3) == 0) "" else text(src, buf),
                 .lang = if (src.index(4) == 0) "cs" else "",
                 .scope = if (src.index(4) == 0) .column else null,
@@ -521,6 +530,33 @@ fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *
                 mark(.pattern_filled);
             }
         },
+        18, 19 => {
+            // a text note or a markup, now and then inside an `annot` element of a tagged document
+            const wrapped = d.opts.tagged and src.index(2) == 0;
+            if (wrapped) p.tagOpen(.annot, .{ .alt = if (src.index(3) == 0) "" else text(src, buf) }) catch |err| try refused(err);
+            defer if (wrapped) p.tagClose() catch {};
+            const spec: pdf.AnnotSpec = .{
+                .contents = text(src, buf),
+                .author = if (src.index(3) == 0) "\u{416}" else "",
+                .modified = if (src.index(4) == 0) .{ .year = src.value(u16), .month = src.value(u8), .day = src.value(u8) } else null,
+                .color = if (src.index(2) == 0) .{ .r = src.value(u8) } else null,
+            };
+            if (src.index(2) == 0) {
+                try p.note(point(src), @fromBackingInt(@intCast(src.index(6))), spec);
+                mark(.note);
+            } else {
+                var rects: [3]pdf.Rect = undefined;
+                for (&rects) |*r| r.* = if (src.index(8) == 0) rect(src) else .{ .x = number(src), .y = number(src), .w = 1 + @as(f64, @floatFromInt(src.index(50))), .h = 1 + @as(f64, @floatFromInt(src.index(20))) };
+                const kind: pdf.MarkupKind = @fromBackingInt(@intCast(src.index(3)));
+                try p.markup(kind, rects[0..src.index(4)], spec);
+                switch (kind) {
+                    .highlight => mark(.highlight),
+                    .underline => mark(.underline),
+                    .strike_out => mark(.strike_out),
+                }
+            }
+            if (d.opts.tagged and wrapped) mark(.annot_tagged);
+        },
         else => {
             const stops = [_]pdf.Stop{
                 .{ .offset = if (src.index(8) == 0) number(src) else 0, .color = .{ .r = src.value(u8) } },
@@ -545,7 +581,7 @@ fn point(src: anytype) pdf.Point {
 /// A call refused for its arguments leaves the document whole; go on.
 fn refused(err: anyerror) !void {
     switch (err) {
-        error.BadNumber, error.InvalidUtf8, error.BadImage, error.NoClip, error.BadPath, error.BadShading, error.BadPattern => mark(.call_refused),
+        error.BadNumber, error.InvalidUtf8, error.BadImage, error.NoClip, error.BadPath, error.BadShading, error.BadPattern, error.BadAnnotation => mark(.call_refused),
         error.Untagged, error.BadTag, error.MissingAlt, error.UnmappedText => {
             mark(.call_refused);
             mark(.untagged_refused);
