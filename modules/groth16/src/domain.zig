@@ -59,8 +59,9 @@ pub const max_log_size = 28;
 /// A primitive `2^log_n`-th root of unity, `5^{(r−1)/2^log_n}` — the same root
 /// `Domain(2^log_n).root()` returns, for a size known only at run time (a
 /// circuit read from a file). Computed as the `2^28`-th root squared down.
-pub fn rootOfUnity(log_n: u5) Fr {
-    std.debug.assert(log_n <= max_log_size);
+/// `error.DomainTooLarge` above `max_log_size`: `Fr` has no such root.
+pub fn rootOfUnity(log_n: u5) error{DomainTooLarge}!Fr {
+    if (log_n > max_log_size) return error.DomainTooLarge;
     var w = Domain(1 << max_log_size).root();
     for (0..max_log_size - @as(usize, log_n)) |_| w = w.square();
     return w;
@@ -145,9 +146,9 @@ test "root_inv * root == 1" {
 }
 
 test "rootOfUnity agrees with the comptime Domain roots" {
-    try std.testing.expect(rootOfUnity(3).eql(Domain(8).root()));
-    try std.testing.expect(rootOfUnity(10).eql(Domain(1024).root()));
-    try std.testing.expect(rootOfUnity(0).eql(Fr.one));
+    try std.testing.expect((try rootOfUnity(3)).eql(Domain(8).root()));
+    try std.testing.expect((try rootOfUnity(10)).eql(Domain(1024).root()));
+    try std.testing.expect((try rootOfUnity(0)).eql(Fr.one));
     // Primitive: ω^{n/2} = −1.
-    try std.testing.expect(field.frPowU64(rootOfUnity(5), 16).eql(Fr.zero.sub(Fr.one)));
+    try std.testing.expect(field.frPowU64(try rootOfUnity(5), 16).eql(Fr.zero.sub(Fr.one)));
 }

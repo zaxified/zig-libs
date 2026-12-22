@@ -101,7 +101,7 @@ pub const Ptau = struct {
     }
 
     pub fn lagrangeG1(self: Ptau, basis: Basis, level: u5, i: usize) ParseError!G1.Affine {
-        std.debug.assert(basis != .tau_g2);
+        if (basis == .tau_g2) return error.BadIndex; // `lagrangeG2`'s
         const s = try self.lagrangeBytes(basis, level);
         if (i >= s.len / bin.g1_bytes) return error.BadIndex;
         return bin.g1FromBytes(s[i * bin.g1_bytes ..][0..bin.g1_bytes]);

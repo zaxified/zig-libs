@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-02 · mutation 2026-12-05 (592/646, 54 eq) · src c1cbc83e1b531624
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GROTH16_FUZZ) · ct 2026-10-09 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GROTH16_FUZZ) · ct 2026-10-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; the provers consume `r`, `s`, lengths, indexes and hand-built keys are errors; 5 LOW noted)
 
 **Performance:** not measured
 
@@ -312,14 +312,15 @@ own `g2_sp`, so records stay unverifiable across the two either way (§ 4b). A r
 allocating from one (`zkey.zig`). A 400-byte file cannot announce 2³² wires.
 
 **8. Secrets leave nothing on the dead stack.** `prover.setup`, `prover.prove`, `zkprove.prove`, `phase2.contribute`
-and `circom.parseWitness` take their secrets by pointer (`*const ToxicWaste`, `*const Randomizers`, `*const Fr`), run
+and `circom.parseWitness` take their secrets by pointer (`*const ToxicWaste`, `*Randomizers`, `*const Fr`), run
 their bodies one frame down and zero the stack that body dirtied (`src/burn.zig`); `msm.pippengerG1/G2` wipe their limb
 and bucket scratch before freeing it. `Randomizers.randomInto(out, io)` (`prover.zig`) draws both scalars through
 `bn254.Fr.randomInto` straight into the caller's storage, so no copy stays in the caller's frame. `src/stackprobe_test.zig`
 (ReleaseFast only) pins it: toxic waste and everything derived from it, the witness, `r`, `s`, `r·s`, the QAP evaluations
 and quotient and the `r·δ`/`s·δ`/`r·s·δ` points as needles, plus the `Randomizers.randomInto` draw — 0 residues, with
-a negative and a positive control in the same binary. Residual risks: the caller's own copies (the `Randomizers` and
-`ToxicWaste` variables, the witness vector) are the caller's to wipe (`circom.freeWitness` does it for the
+a negative and a positive control in the same binary. The provers zero the `Randomizers` they used and refuse a pair
+with a zero in it, so one pair cannot blind two proofs (2026-12-22). Residual risks: the caller's own copies (the
+`ToxicWaste` variable, the witness vector) are the caller's to wipe (`circom.freeWitness` does it for the
 `parseWitness` result), and so is what a helper returns (`evalConstraint`'s dot products, an MSM's point,
 `writeWitness`'s output buffer); the `.wtns` and `.zkey` file bytes the caller read in are out of reach. The helpers
 that take a witness slice — `r1cs.System.isSatisfied`/`evalConstraint`, `qap.checkDivisible`, `msm.msmG1/G2`,
@@ -408,6 +409,19 @@ computed from those inputs, not code or text of either project.
 
 **What the tests actually contain.** Foreign: real snarkjs@0.7.6 / circom 2.2.3 files in `src/testdata/snarkjs` (made by `tools/snarkjs/gen.sh`); snarkjs's own proof verifies under our parsed key; our proof from snarkjs's key is pinned byte for byte and was accepted by snarkjs's verifier (a one-limb tamper rejected); `newZkey` equals `groth16 setup` byte for byte outside the circuit hash; `phase2.verify` accepts snarkjs's keys and names what each of seven tamperings broke. Self: the QAP/R1CS layer of hand-built circuits (`qap.checkDivisible == r1cs.isSatisfied`) and our own contribution proof.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`setup`, `prove`, `freeKeyPair`, `Randomizers`, `ToxicWaste`;
+`zkprove.prove` / `proveWith`; `r1cs.System`; `qap.checkDivisible`; `msm`, `fft`, `poly`, `domain`; `zkey.parse` /
+`write` / `toBytes` and the `ZKey` methods; `circom.parseR1cs` / `parseWitness` / `writeWitness`; `Ptau.parse`, `readCut`
+and the accessors; `phase2.newZkey` / `contribute` / `verify` / `verifyContribution`; `snarkjs_bin`, `snarkjs_import`,
+`snarkjs_export`, `solidity`) was read for `assert` / `unreachable` on caller values, unchecked arithmetic, slices indexed
+by a file's or caller's number, allocations from an unchecked count, and randomness that can be used twice. The verifier
+(`bn254.groth16.verify`) was compared with Groth 2016 §3: the input count is compared with `ic`, every public input
+enters the `ic` sum, `A` and `C` are checked on the curve and `B` in the subgroup. Fixed: the provers consume `r`, `s`;
+keys, circuits and witnesses that do not fit each other are errors; the length asserts of the arithmetic layer are
+errors, one check at each entry; an unchecked contract name; an unwiped partial witness. In order before: every reader
+compares a section's size with the header's counts before it allocates, and indexes are checked on reading. The
+remaining `unreachable` follow a length fixed by `n` or compared a few lines above.
+
 ## What is deliberately not done
 
 - **Witness calculation for circom circuits.** It means executing circom's generated WASM or C++; a WASM interpreter
@@ -427,6 +441,19 @@ computed from those inputs, not code or text of either project.
 Missing and it matters, most-hit first:
 
 1. *BOUNCED (other):* **snarkjs's circuit hash and contribution proof:** needed for snarkjs's `zkey verify` to accept keys made or contributed here (§ 4b) — hit by a ceremony that mixes snarkjs and this module, not by proving. Black-box only; 29 340 hash constructions tried, so possibly infeasible without reading GPL source. Ideal: byte-identical `newZkey` and a `contribute` whose record snarkjs checks. Blocked: the only reference is snarkjs's GPL-3.0 source, which is not read.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `zkey.parse` accepts γ or δ at infinity** — `verifyingKey()` of such
+  a file verifies proofs it should not; only a key from a trusted source is meaningful (§ 5b), and `phase2.verify`
+  refuses both.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): writing a hand-built `ZKey`, `R1cs` or witness** — `zkey.write` casts
+  section lengths to `u32` and has no answer for an `order` with a section number outside 1 to 10; `ZKey.power` asserts
+  a nonzero domain; `circom.writeWitness` casts the count. Nothing a reader of this module returns gets there.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `R1cs.nPublic` and `phase2.newZkey` with counts near 2^32 set by
+  hand** — `parseR1cs` bounds them by the file's size.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `w[0] == 1` is not checked by `isSatisfied` and the provers** — a
+  witness with another constant proves nothing the verifier accepts; `parseWitness` checks it.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `Randomizers.randomInto` draws with `io.random`** — through
+  `bn254.Fr.randomInto`. That call cannot report missing entropy; `io.randomSecure` could. The change belongs to `bn254`.
 
 ## Roadmap
 

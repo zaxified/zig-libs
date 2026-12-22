@@ -30,6 +30,7 @@ const zkey = @import("zkey.zig");
 const circom = @import("circom.zig");
 const ptau_mod = @import("ptau.zig");
 const zkprove = @import("zkprove.zig");
+const prover = @import("prover.zig");
 const field = @import("field.zig");
 const snarkjs_import = @import("snarkjs_import.zig");
 const snarkjs_export = @import("snarkjs_export.zig");
@@ -183,7 +184,7 @@ test "ptau: header, and the Lagrange basis is over this module's domain" {
     try testing.expectEqual(@as(u5, 4), p.power);
     try testing.expect(g1Eq(try p.tauG1(0), G1.Affine.generator));
     // x = Σ ωⁱ·Lᵢ(x) on a size-8 domain, so Σ ωⁱ·[Lᵢ(τ)]₁ = [τ]₁.
-    const w = @import("domain.zig").rootOfUnity(3);
+    const w = try @import("domain.zig").rootOfUnity(3);
     var acc = G1.Jacobian.identity;
     var wi = Fr.one;
     for (0..8) |i| {
@@ -218,17 +219,20 @@ test "zkprove: our proof from snarkjs's key and circom's witness verifies" {
     defer z.deinit(testing.allocator);
     const w = try circom.parseWitness(testing.allocator, t_wtns);
     defer circom.freeWitness(testing.allocator, w);
-    const proof = try zkprove.prove(testing.allocator, z, w, &.{ .r = field.frFromU64(11), .s = field.frFromU64(13) });
+    var rand_1: prover.Randomizers = .{ .r = field.frFromU64(11), .s = field.frFromU64(13) };
+    const proof = try zkprove.prove(testing.allocator, z, w, &rand_1);
     try testing.expect(try bn254.groth16Verify(z.verifyingKey(), proof, w[1..3]));
 
     // An unsatisfying witness gives a proof that does not verify.
     var bad = try testing.allocator.dupe(Fr, w);
     defer testing.allocator.free(bad);
     bad[5] = bad[5].add(Fr.one);
-    const bad_proof = try zkprove.prove(testing.allocator, z, bad, &.{ .r = field.frFromU64(11), .s = field.frFromU64(13) });
+    var rand_2: prover.Randomizers = .{ .r = field.frFromU64(11), .s = field.frFromU64(13) };
+    const bad_proof = try zkprove.prove(testing.allocator, z, bad, &rand_2);
     try testing.expect(!try bn254.groth16Verify(z.verifyingKey(), bad_proof, bad[1..3]));
 
-    try testing.expectError(error.WitnessMismatch, zkprove.prove(testing.allocator, z, w[0..5], &.{ .r = Fr.one, .s = Fr.one }));
+    var rand_3: prover.Randomizers = .{ .r = Fr.one, .s = Fr.one };
+    try testing.expectError(error.WitnessMismatch, zkprove.prove(testing.allocator, z, w[0..5], &rand_3));
 }
 
 test "zkprove: our proof is the one snarkjs accepted" {
@@ -241,13 +245,15 @@ test "zkprove: our proof is the one snarkjs accepted" {
     defer z.deinit(testing.allocator);
     const w = try circom.parseWitness(testing.allocator, t_wtns);
     defer circom.freeWitness(testing.allocator, w);
-    const proof = try zkprove.prove(testing.allocator, z, w, &.{ .r = field.frFromU64(11), .s = field.frFromU64(13) });
+    var rand_4: prover.Randomizers = .{ .r = field.frFromU64(11), .s = field.frFromU64(13) };
+    const proof = try zkprove.prove(testing.allocator, z, w, &rand_4);
     const js = try @import("snarkjs_export.zig").proofJson(testing.allocator, proof);
     defer testing.allocator.free(js);
     try testing.expectEqualStrings(std.mem.trimEnd(u8, @embedFile("testdata/snarkjs/ours_proof.json"), "\n"), js);
 
     // The constant-time MSM gives the same proof, byte for byte.
-    const ct_proof = try zkprove.proveWith(testing.allocator, z, w, &.{ .r = field.frFromU64(11), .s = field.frFromU64(13) }, .{ .msm = .constant_time });
+    var rand_5: prover.Randomizers = .{ .r = field.frFromU64(11), .s = field.frFromU64(13) };
+    const ct_proof = try zkprove.proveWith(testing.allocator, z, w, &rand_5, .{ .msm = .constant_time });
     const ct_js = try @import("snarkjs_export.zig").proofJson(testing.allocator, ct_proof);
     defer testing.allocator.free(ct_js);
     try testing.expectEqualStrings(js, ct_js);
@@ -400,7 +406,8 @@ test "phase2.contribute over a snarkjs key: still valid, provable, and its proof
 
     const w = try circom.parseWitness(testing.allocator, t_wtns);
     defer circom.freeWitness(testing.allocator, w);
-    const proof = try zkprove.prove(testing.allocator, z, w, &.{ .r = field.frFromU64(5), .s = field.frFromU64(6) });
+    var rand_6: prover.Randomizers = .{ .r = field.frFromU64(5), .s = field.frFromU64(6) };
+    const proof = try zkprove.prove(testing.allocator, z, w, &rand_6);
     try testing.expect(try bn254.groth16Verify(z.verifyingKey(), proof, w[1..3]));
 
     // The written file parses back to the same key.

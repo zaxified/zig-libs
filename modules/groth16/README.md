@@ -72,10 +72,10 @@ defer z.deinit(gpa);
 const w = try groth16.circom.parseWitness(gpa, wtns_bytes); // circom `.wtns`
 defer groth16.circom.freeWitness(gpa, w); // wipes, then frees
 
-// Fresh r, s for EVERY proof. Secrets go in by pointer; the caller wipes them.
+// Fresh r, s for EVERY proof: the prover zeroes the pair it used and refuses it a second time.
 var rand: groth16.Randomizers = undefined;
 groth16.Randomizers.randomInto(&rand, io); // draws straight into `rand`, no copy in this frame
-defer std.crypto.secureZero(u8, std.mem.asBytes(&rand));
+defer rand.wipe(); // for a pair no prover accepted
 const proof = try groth16.zkprove.prove(gpa, z, w, &rand);
 std.debug.assert(try groth16.verify(z.verifyingKey(), proof, w[1 .. z.n_public + 1]));
 const json = try groth16.snarkjs_export.proofJson(gpa, proof); // what `snarkjs groth16 verify` reads
@@ -110,13 +110,14 @@ const sys = groth16.r1cs.example.system(&cons);
 const witness = groth16.r1cs.example.goodWitness(); // [1, 5, 25]
 
 // The QAP divisibility oracle (real today): true iff witness satisfies R1CS.
-_ = groth16.qap.checkDivisible(2, sys, &witness); // true
+_ = try groth16.qap.checkDivisible(2, sys, &witness); // true
 
 // Proving:
 const toxic_waste = groth16.ToxicWaste{ .tau = tau, .alpha = alpha, .beta = beta, .gamma = gamma, .delta = delta };
 const kp = try groth16.setup(2, allocator, sys, 1, &toxic_waste);
 defer groth16.freeKeyPair(allocator, kp);
-const pf = try groth16.prove(2, kp.pk, sys, 1, &witness, &.{ .r = r, .s = s });
+var rand: groth16.Randomizers = .{ .r = r, .s = s }; // consumed
+const pf = try groth16.prove(2, kp.pk, sys, 1, &witness, &rand);
 try std.testing.expect(try @import("bn254").groth16Verify(kp.vk, pf, witness[1..2]));
 ```
 

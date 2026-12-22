@@ -50,6 +50,14 @@ pub const ProveError = error{
     /// A `2^28` domain: the coset needs a `2^29`-th root of unity, which
     /// BN254's `Fr` does not have.
     DomainTooLarge,
+    /// `z` is not a key `zkey.parse` or `phase2.newZkey` could have made: the
+    /// domain size is not a power of two, a section does not have the length
+    /// the header fields give it, or a coefficient names a constraint or a
+    /// signal that does not exist.
+    InvalidKey,
+    /// `r` or `s` is zero, which is also what a pair used before is
+    /// (`prover.Randomizers`).
+    InvalidRandomizers,
 } || Allocator.Error;
 
 /// The multi-scalar multiplication the prover runs over the witness and the
@@ -76,41 +84,64 @@ pub const Options = struct {
 /// VARIABLE-TIME in the witness (see `Msm`); `proveWith(…, .{ .msm =
 /// .constant_time })` when the prover's timing is observable. `rand` are the
 /// zero-knowledge randomizers: draw both uniformly at random for every proof
-/// (`Fr.random(io)`); reusing them across two proofs of different witnesses
-/// leaks the witness difference.
+/// (`Randomizers.randomInto`). They are consumed: once the arguments are
+/// accepted both are zeroed before the call returns, on the error paths too, so
+/// a second proof with the same pair is `error.InvalidRandomizers` (it would
+/// leak the witness difference).
 ///
-/// `rand` is taken by pointer and never copied; the caller wipes it (and the
-/// witness). The body runs one frame down and the stack it dirtied is zeroed
+/// The witness is the caller's to wipe. The body runs one frame down and the stack it dirtied is zeroed
 /// after it; the heap scratch (evaluations, the Pippenger limbs and buckets) is
 /// wiped before it goes back to `allocator`.
-pub fn prove(allocator: Allocator, z: ZKey, witness: []const Fr, rand: *const prover.Randomizers) ProveError!Proof {
+pub fn prove(allocator: Allocator, z: ZKey, witness: []const Fr, rand: *prover.Randomizers) ProveError!Proof {
     return proveWith(allocator, z, witness, rand, .{});
 }
 
 /// `prove` with a choice of MSM. Both choices give the same proof for the same
 /// inputs.
-pub fn proveWith(allocator: Allocator, z: ZKey, witness: []const Fr, rand: *const prover.Randomizers, opts: Options) ProveError!Proof {
+pub fn proveWith(allocator: Allocator, z: ZKey, witness: []const Fr, rand: *prover.Randomizers, opts: Options) ProveError!Proof {
     return burn.run(burn.zkprove_burn, ProveError!Proof, proveBody, .{ allocator, z, witness, rand, opts.msm });
 }
 
 fn msmG1(allocator: Allocator, kind: Msm, bases: []const G1.Affine, scalars: []const Fr) Allocator.Error!G1.Jacobian {
-    return switch (kind) {
+    const sum = switch (kind) {
         .pippenger => msm.pippengerG1(allocator, bases, scalars),
         .constant_time => msm.msmG1(bases, scalars),
+    };
+    return sum catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.LengthMismatch => unreachable, // `sectionsFit`
     };
 }
 
 fn msmG2(allocator: Allocator, kind: Msm, bases: []const G2.Affine, scalars: []const Fr) Allocator.Error!G2.Jacobian {
-    return switch (kind) {
+    const sum = switch (kind) {
         .pippenger => msm.pippengerG2(allocator, bases, scalars),
         .constant_time => msm.msmG2(bases, scalars),
     };
+    return sum catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.LengthMismatch => unreachable, // `sectionsFit`
+    };
 }
 
-fn proveBody(allocator: Allocator, z: ZKey, witness: []const Fr, rand: *const prover.Randomizers, kind: Msm) ProveError!Proof {
+/// Every array of `z` the prover walks has the length the counts give it, and
+/// every coefficient lands inside the domain and the witness.
+fn sectionsFit(z: ZKey) bool {
+    if (z.n_public >= z.n_vars) return false;
+    if (z.a.len != z.n_vars or z.b_g1.len != z.n_vars or z.b_g2.len != z.n_vars) return false;
+    if (z.c.len != z.n_vars - z.n_public - 1 or z.h.len != z.domain_size) return false;
+    for (z.coefs) |co| if (co.constraint >= z.domain_size or co.signal >= z.n_vars) return false;
+    return true;
+}
+
+fn proveBody(allocator: Allocator, z: ZKey, witness: []const Fr, rand: *prover.Randomizers, kind: Msm) ProveError!Proof {
     if (witness.len != z.n_vars) return error.WitnessMismatch;
+    if (z.domain_size == 0 or !std.math.isPowerOfTwo(z.domain_size)) return error.InvalidKey;
     const log_n = z.power();
-    if (log_n + 1 > domain.max_log_size) return error.DomainTooLarge;
+    if (log_n >= domain.max_log_size) return error.DomainTooLarge;
+    if (!sectionsFit(z)) return error.InvalidKey;
+    if (rand.hasZero()) return error.InvalidRandomizers;
+    defer rand.wipe();
     const n: usize = z.domain_size;
 
     const evals = try allocator.alloc(Fr, 3 * n);
@@ -132,18 +163,18 @@ fn proveBody(allocator: Allocator, z: ZKey, witness: []const Fr, rand: *const pr
     for (a, b, c) |av, bv, *cv| cv.* = av.mul(bv);
 
     // Move all three onto the coset g·⟨ω⟩.
-    const w = domain.rootOfUnity(log_n);
+    const w = try domain.rootOfUnity(log_n);
     const w_inv = w.inv() catch unreachable;
     const n_inv = (Fr.fromBytes(nBytes(n)) catch unreachable).inv() catch unreachable;
-    const g = domain.rootOfUnity(log_n + 1);
+    const g = try domain.rootOfUnity(log_n + 1);
     for ([_][]Fr{ a, b, c }) |v| {
-        fft.ntt(v, w_inv);
+        fft.ntt(v, w_inv) catch unreachable; // a power of two: checked above
         var gj = n_inv; // fold the inverse-NTT normalisation into the shift
         for (v) |*x| {
             x.* = x.mul(gj);
             gj = gj.mul(g);
         }
-        fft.ntt(v, w);
+        fft.ntt(v, w) catch unreachable;
     }
     for (a, b, c) |*av, bv, cv| av.* = av.mul(bv).sub(cv);
     const h = a;

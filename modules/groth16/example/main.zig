@@ -115,6 +115,9 @@ pub fn main() !void {
         // which is the point of this file: the arm exists because `setup`
         // REFUSES that case rather than silently truncating the circuit.
         error.DomainTooSmall => return err,
+        // More public inputs than variables, or a constraint over a variable
+        // that does not exist.
+        error.InvalidCircuit => return err,
     }
 
     const keys = try groth16.setup(domain_size, gpa, sys, num_public, &toxic);
@@ -134,10 +137,11 @@ pub fn main() !void {
     // `r` and `s` are the zero-knowledge randomizers: fresh per proof in a
     // deployment (two proofs of the same statement must not be equal), fixed
     // here so this program is reproducible.
-    const proof = try groth16.prove(domain_size, keys.pk, sys, num_public, &witness, &.{
+    var rand: groth16.Randomizers = .{
         .r = groth16.field.frFromU64(23),
         .s = groth16.field.frFromU64(29),
-    });
+    };
+    const proof = try groth16.prove(domain_size, keys.pk, sys, num_public, &witness, &rand);
 
     // ── self-check before shipping ───────────────────────────────────────
     // `groth16.verify` is a re-export of `bn254.groth16Verify`, so a consumer

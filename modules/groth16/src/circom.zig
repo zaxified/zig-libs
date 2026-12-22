@@ -51,7 +51,7 @@ fn parseWitnessBody(allocator: Allocator, bytes: []const u8) Error![]Fr {
     if (body.len != try bin.byteLen(n, 32)) return error.BadSectionSize;
     if (n == 0) return error.BadIndex;
     const out = try allocator.alloc(Fr, n);
-    errdefer allocator.free(out);
+    errdefer freeWitness(allocator, out); // a refused witness is as secret as a good one
     for (out, 0..) |*v, i| v.* = try bin.frFromLe(body[i * 32 ..][0..32]);
     if (!out[0].eql(Fr.one)) return error.BadIndex; // witness 0 is the constant 1
     return out;

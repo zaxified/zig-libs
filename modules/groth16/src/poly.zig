@@ -27,10 +27,14 @@ pub fn eval(coeffs: []const Fr, x: Fr) Fr {
     return acc;
 }
 
-/// `out = a + b` (coefficient-wise). `out.len` must be `max(a.len, b.len)`;
-/// `out` is fully overwritten.
-pub fn add(out: []Fr, a: []const Fr, b: []const Fr) void {
-    std.debug.assert(out.len == @max(a.len, b.len));
+/// An operand or output slice does not have the length the operation needs;
+/// nothing was written.
+pub const LengthError = error{LengthMismatch};
+
+/// `out = a + b` (coefficient-wise). `out.len` must be `max(a.len, b.len)`
+/// (`error.LengthMismatch`); `out` is fully overwritten.
+pub fn add(out: []Fr, a: []const Fr, b: []const Fr) LengthError!void {
+    if (out.len != @max(a.len, b.len)) return error.LengthMismatch;
     for (out, 0..) |*o, i| {
         const av = if (i < a.len) a[i] else Fr.zero;
         const bv = if (i < b.len) b[i] else Fr.zero;
@@ -38,9 +42,10 @@ pub fn add(out: []Fr, a: []const Fr, b: []const Fr) void {
     }
 }
 
-/// `out = a − b` (coefficient-wise). `out.len` must be `max(a.len, b.len)`.
-pub fn sub(out: []Fr, a: []const Fr, b: []const Fr) void {
-    std.debug.assert(out.len == @max(a.len, b.len));
+/// `out = a − b` (coefficient-wise). `out.len` must be `max(a.len, b.len)`
+/// (`error.LengthMismatch`).
+pub fn sub(out: []Fr, a: []const Fr, b: []const Fr) LengthError!void {
+    if (out.len != @max(a.len, b.len)) return error.LengthMismatch;
     for (out, 0..) |*o, i| {
         const av = if (i < a.len) a[i] else Fr.zero;
         const bv = if (i < b.len) b[i] else Fr.zero;
@@ -50,15 +55,15 @@ pub fn sub(out: []Fr, a: []const Fr, b: []const Fr) void {
 
 /// Schoolbook (O(n·m)) polynomial multiplication `out = a · b`. `out.len`
 /// must be `a.len + b.len − 1` (or the product is 0 for an empty operand,
-/// in which case `out.len == 0`). `out` is zero-initialised internally.
+/// in which case `out.len == 0`), else `error.LengthMismatch`. `out` is zero-initialised internally.
 /// This is the reference multiplication the FFT path (`fft.mulViaFFT`) is
 /// cross-checked against.
-pub fn mulSchoolbook(out: []Fr, a: []const Fr, b: []const Fr) void {
+pub fn mulSchoolbook(out: []Fr, a: []const Fr, b: []const Fr) LengthError!void {
     if (a.len == 0 or b.len == 0) {
-        std.debug.assert(out.len == 0);
+        if (out.len != 0) return error.LengthMismatch;
         return;
     }
-    std.debug.assert(out.len == a.len + b.len - 1);
+    if (out.len != a.len +| (b.len - 1)) return error.LengthMismatch;
     @memset(out, Fr.zero);
     for (a, 0..) |av, i| {
         for (b, 0..) |bv, j| {
@@ -80,11 +85,13 @@ pub fn mulSchoolbook(out: []Fr, a: []const Fr, b: []const Fr) void {
 /// contributes `c` to the quotient at degree `i−n` and folds `c` back into
 /// degree `i−n` of the running remainder. What remains in degrees `< n` is
 /// the true remainder.
-pub const DivError = error{PolynomialTooLarge};
+///
+/// `error.LengthMismatch` when `p` is shorter than `n` or `quotient` is not
+/// `p.len − n` long.
+pub const DivError = error{PolynomialTooLarge} || LengthError;
 
 pub fn divByVanishing(quotient: []Fr, p: []const Fr, comptime n: usize) DivError!bool {
-    std.debug.assert(p.len >= n);
-    std.debug.assert(quotient.len == p.len - n);
+    if (p.len < n or quotient.len != p.len - n) return error.LengthMismatch;
 
     // Working copy of the remainder lives in a caller-free scheme: we walk
     // `p` high→low, accumulating folds into a scratch we derive on the fly.
@@ -139,16 +146,16 @@ test "add / sub are inverse operations" {
     const a = [_]Fr{ frFromU64(1), frFromU64(2), frFromU64(3) };
     const b = [_]Fr{ frFromU64(10), frFromU64(20) };
     var s: [3]Fr = undefined;
-    add(&s, &a, &b);
+    try add(&s, &a, &b);
     var back: [3]Fr = undefined;
-    sub(&back, &s, &b);
+    try sub(&back, &s, &b);
     try std.testing.expectEqualSlices(Fr, &a, &back);
 }
 
 test "mulSchoolbook: (1+x)(1+x) = 1 + 2x + x^2" {
     const a = [_]Fr{ frFromU64(1), frFromU64(1) };
     var out: [3]Fr = undefined;
-    mulSchoolbook(&out, &a, &a);
+    try mulSchoolbook(&out, &a, &a);
     try std.testing.expect(out[0].eql(frFromU64(1)));
     try std.testing.expect(out[1].eql(frFromU64(2)));
     try std.testing.expect(out[2].eql(frFromU64(1)));
