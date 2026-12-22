@@ -228,6 +228,51 @@ pub const Func = enum {
     regexp_replace,
     /// `regexp_replace(text, pattern, replacement, start [, n [, flags]])`.
     regexp_replace_at,
+    /// `concat(v, …)`: the text output of each value that is not null.
+    concat,
+    /// `concat_ws(separator, v, …)`: null for a null separator.
+    concat_ws,
+    /// `lpad(text, length [, fill])`, `rpad(…)`: in characters.
+    lpad,
+    rpad,
+    /// `repeat(text, count)`.
+    repeat,
+    reverse,
+    /// `split_part(text, separator, field)`; a negative field counts from the end.
+    split_part,
+    /// `translate(text, from, to)`.
+    translate,
+    octet_length,
+    bit_length,
+    /// `ascii(text)`: the code point of the first character.
+    ascii,
+    /// `chr(code)`: the character of a code point.
+    chr,
+    /// `overlay(text PLACING new FROM start [FOR count])`, also with commas.
+    overlay,
+    /// `to_hex(int4 | int8)`: a negative value in two's complement of its width.
+    to_hex,
+    /// `initcap(text)`: each word's first letter upper case, the rest lower.
+    initcap,
+    /// `num_nulls(v, …)`, `num_nonnulls(v, …)`: of any types.
+    num_nulls,
+    num_nonnulls,
+    /// `sign(numeric)`.
+    sign,
+    /// `div(numeric, numeric)`: the quotient truncated to an integer.
+    div,
+    /// `gcd(a, b)`, `lcm(a, b)` of integers or `numeric`.
+    gcd,
+    lcm,
+    /// `scale(numeric)`, `min_scale(numeric)`, `trim_scale(numeric)`.
+    scale,
+    min_scale,
+    trim_scale,
+    /// `factorial(int8)`: a `numeric`.
+    factorial,
+    /// `width_bucket(operand, low, high, count)`: of `numeric` when an operand is
+    /// one, else the server's `double precision` form.
+    width_bucket,
 };
 
 pub const Field = enum {

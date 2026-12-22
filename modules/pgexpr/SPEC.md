@@ -48,16 +48,16 @@ Source License", API `NOASSERTION`): **documentation only, no source**, as for c
 | Zig | Zig | — | — | — | No evaluator of SQL or PostgreSQL expressions found (GitHub search 2026-12-22); only the libpg_query binding above. |
 
 **Where we are ahead** (from the pages read; nothing measured): **the server's own answers or a refusal**, checked against
-11,356 vectors of PostgreSQL 17.12 and seeded random comparisons (Anchoring), where DataFusion and DuckDB compute their
+12,721 vectors of PostgreSQL 17.12 and seeded random comparisons (Anchoring), where DataFusion and DuckDB compute their
 own semantics: `numeric` to 131,072 digits before the point with the server's display scale (DataFusion stops at 76
 digits), regular expressions as PostgreSQL's ARE with leftmost-longest matching (DataFusion: PCRE-like; DuckDB: RE2),
 `timestamptz` in the caller's IANA zone with the server's rules for skipped and doubled hours (DataFusion's
 `TIMESTAMPTZ` is not zone-aware by default), the server's order of evaluation, its errors as SQLSTATE-shaped errors, the
 text `pg_get_expr` prints read back. Against PGlite: native Zig with no JavaScript or WebAssembly runtime, and a rule
 compiled once and computed per record without a database session *(inferred: PGlite's per-query cost not measured)*. ·
-**Where we are behind** (the Backlog items G1–G7): string functions (`concat`, `concat_ws`, `lpad`, `split_part`,
-`initcap`, `translate` …), exact `numeric` math (`power`, `sqrt`, `exp`, `ln`, `div`, `gcd`), formatting (`to_char`,
-`to_date`, `to_number`), constructors (`make_date` …), `num_nulls`/`num_nonnulls`, JSON and arrays. **Where we stay out
+**Where we are behind** (the open Backlog items G2–G4, G6, G7; G1, G5 and the S–M part of G2 done 2026-12-22):
+exact `numeric` math (`power`, `sqrt`, `exp`, `ln`, `log`), formatting (`to_char`, `to_date`, `to_number`),
+constructors (`make_date` …), JSON and arrays. **Where we stay out
 on purpose:** floats, volatile functions, locale-dependent formatting, other engines' dialects, embedding the server
 (the end of "What is deliberately not done").
 
@@ -218,6 +218,37 @@ rule the client cannot compute is simply not checked early.
   instructions (the module refuses a larger one), a search O(pattern × text) by construction, so a hostile
   pattern from a row costs no more than a literal one. The parts of a SIMILAR substring are tried over at most
   2,048 bytes of text (a longer subject is `Unsupported`): O(text²) splits, each a linear match.
+- **String, count and exact-number functions** (2026-12-22, Backlog G1, G5 and the S–M part of G2): `concat`,
+  `concat_ws`, `lpad`, `rpad`, `repeat`, `reverse`, `split_part`, `translate`, `octet_length`, `bit_length`,
+  `ascii`, `chr`, `overlay` (`PLACING … FROM … [FOR …]` and the comma form), `to_hex`, `initcap`, `num_nulls`,
+  `num_nonnulls`, `sign`, `div`, `gcd`, `lcm`, `scale`, `min_scale`, `trim_scale`, `factorial`, `width_bucket`,
+  with the signatures of `pg_proc` (PostgreSQL 17) and the code of `varlena.c`, `oracle_compat.c`, `numeric.c`,
+  `int.c`, `int8.c` and `float.c`. `concat`/`concat_ws` are the two functions here that are not strict: a NULL
+  argument is skipped (a NULL separator gives NULL), each other one is its type's text (a `timestamptz` in the
+  session's zone, so without a zone it is `Unsupported`), a column of a type the module has no values of is refused.
+  `num_nulls`/`num_nonnulls` take any type and count. Counted in characters as the server counts them (UTF-8):
+  `lpad`/`rpad` cut the text to the length first, `reverse`, `translate` (a character of `from` beyond the length of
+  `to` is removed), `overlay`, `ascii` (the first character's code point), `chr` (a code point to its character).
+  `split_part` with a negative field counts from the end, as 14 and later do; matches do not overlap. `to_hex` of an
+  `integer` or `bigint` writes the two's complement of a negative value in 8 or 16 digits, as the server does. `sign`
+  of an integer resolves to `double precision` on the server and is refused; of a `numeric` it is `-1`, `0` or `1`
+  without places. `div` truncates toward zero; `gcd`/`lcm` keep the operands' type (an error only when the result does
+  not fit it: `gcd(-2147483648, 0)`, `lcm` past the type) and for `numeric` the larger display scale; `factorial`
+  takes a `bigint` and returns a `numeric`. `width_bucket` has its `numeric` form (a numeric operand selects it, the
+  quotient rounded as `compute_bucket` does at `numeric`'s division scale) and its `double precision` form for integers
+  and numbers cast to `double precision` (the server's arithmetic, its halved operands for a span past the largest
+  double); the array form needs arrays (G7). **Initial capitals** are the collation's: the word boundary is
+  `iswalnum` (libc) or ICU's word breaks, so under `case_mapping = .full` (ICU) `initcap` is refused when compiled, and
+  under `.simple` a text with a character past ASCII is `Unsupported` when computed; under `.ascii` (the C collation's
+  `asc_initcap`) it is computed byte by byte. **Client limits**, past which the answer is `Unsupported`: a text built
+  by `repeat`, `lpad` or `rpad` of more than `max_built_text` = 1 MiB (the server's limit is 1 GB, 54000), and a
+  `factorial` above `max_factorial` = 1000 (2,568 digits; the server computes up to 32177, above it 22003). The server's
+  errors without a code of the module are `Unsupported` as before: `split_part` field 0 and `chr` of a negative
+  number (22023), `chr(0)`, a surrogate or a code point past U+10FFFF and the size limit (54000), `width_bucket`'s
+  equal bounds, a count of 0 or less and a NaN or infinite operand (2201G). `overlay` with a start below 1 is
+  `NegativeLength` (22011); a start plus length past `integer`, `factorial` below 0 or above 32177, `gcd`/`lcm` and
+  `width_bucket`'s `count + 1` past the type are `OutOfRange` (22003); `div` by zero is `DivisionByZero` (22012).
+  `VARIADIC` is refused.
 - **Memory:** the tree lives in the `Expr`; computing allocates from the caller's arena and
   keeps nothing.
 
@@ -238,7 +269,7 @@ than 100,000 digits (what `decimal` reads) is `Unsupported`. `round` and `trunc`
 
 ## Anchoring
 
-`src/testdata/vectors.tsv` holds 11,356 answers of a live PostgreSQL server (17.12) to expressions
+`src/testdata/vectors.tsv` holds 12,721 answers of a live PostgreSQL server (17.12) to expressions
 picked by hand where a rule changes (`EDGES` in the generator, over every row) and to random
 expressions over six records, each condition also in the text `pg_get_expr` prints;
 `tools/gen_vectors.py` wrote it and writes new ones. A vector whose answer changes when its
@@ -275,6 +306,15 @@ With the escapes of `E'…'` strings, 2026-12-22, against 17.12: 59 hand-picked 
 form, the byte cut of octal, surrogate pairs from either length, the server's 22021, 22025 and 42601), and the four
 regular expression edges that had been written with raw characters, now as escapes (`E'\U0010FFFF' ~ …` keeps the
 expression ASCII, so U+10FFFF no longer has to pass through psql). The committed file holds 11,356 answers.
+
+With the string, count and exact-number functions (Backlog G1, G5, the S–M part of G2), 2026-12-22, against 17.12:
+about 200 hand-picked expressions over every row (each function's NULL rule, the server's errors and their codes,
+`split_part` with negative fields and overlapping separators, `overlay`'s forms and its 22011/22003, `to_hex` of the
+smallest values, `gcd`/`lcm` at the edge of `integer` and `bigint`, `width_bucket`'s rounding at `numeric`'s division
+scale and its bounds in both directions, the ambiguous calls of a `smallint`) and the functions in the random
+grammar. The first run found three refusals the server makes and the module did not: `concat_ws` of the separator
+alone (42883), `to_hex` and `gcd`/`lcm` of `smallint`s only (42725, ambiguous). The committed file holds 12,721
+answers. NUL and U+10FFFF (`chr`, `ascii`, `reverse`, `octet_length`, `lpad`, `translate`) are unit tests.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -409,13 +449,15 @@ the scale of a product (`p::numeric(4,-1) * 2.5` is `50.0`, not `50`). The equiv
 Gaps of the survey of 2026-12-22 (`## Compared with`), most useful first; effort S (a day), M (a few days), L (a week
 or more), each with the server's vectors like everything here.
 
-- **G1 — string functions** (DataFusion's function index; PostgreSQL 17 documentation, "String Functions and
+- ~~**G1 — string functions** (DataFusion's function index; PostgreSQL 17 documentation, "String Functions and
   Operators"): `concat`, `concat_ws` (NULLs skipped, any type as its text), `lpad`, `rpad`, `repeat`, `reverse`,
   `split_part`, `translate`, `octet_length`, `bit_length`, `ascii`, `chr`, `overlay`, `to_hex`. S each, M for all;
   `initcap` M (its word boundary is the collation's `isalnum`: ASCII-only like the classes of the regular expressions).
-  Why: a form's rules are mostly on texts (`length(trim(name)) > 0`, `split_part(code, '-', 1)`).
-- **G2 — exact `numeric` and integer math** (DataFusion's Math section; PostgreSQL "Mathematical Functions"): `sign`,
-  `div`, `gcd`, `lcm`, `scale`, `min_scale`, `trim_scale`, `factorial`, `width_bucket`: S–M. `power`
+  Why: a form's rules are mostly on texts (`length(trim(name)) > 0`, `split_part(code, '-', 1)`).~~ — done 2026-12-22
+  (Design decisions, "String, count and exact-number functions").
+- **G2 — exact `numeric` and integer math** (DataFusion's Math section; PostgreSQL "Mathematical Functions"): ~~`sign`,
+  `div`, `gcd`, `lcm`, `scale`, `min_scale`, `trim_scale`, `factorial`, `width_bucket`: S–M.~~ — done 2026-12-22
+  (`sign` of a `numeric` only, `width_bucket` without its array form). Open: `power`
   / `^`, `sqrt`, `exp`, `ln`, `log` of `numeric`: L (the result scale and the rounding of `numeric.c`'s `power_var`,
   `sqrt_var`, `exp_var`, `ln_var`, which the vectors must show digit for digit).
 - **G3 — formatting** (DataFusion `to_char`, `to_date`, `to_timestamp`; PostgreSQL "Data Type Formatting
@@ -424,8 +466,8 @@ or more), each with the server's vectors like everything here.
 - **G4 — constructors and parts** (DataFusion `make_date`, `make_time`, `date_bin`; PostgreSQL "Date/Time Functions"):
   `make_date`, `make_time`, `make_timestamp`, `make_timestamptz`, `make_interval`, `date_bin`, `isfinite`, `date_add` /
   `date_subtract` (PostgreSQL 16). M.
-- **G5 — `num_nulls`, `num_nonnulls`** (PostgreSQL "Comparison Functions"; not in DataFusion): the usual form of "exactly
-  one of these columns" in a CHECK (*inferred: no corpus of constraints was counted*). S.
+- ~~**G5 — `num_nulls`, `num_nonnulls`** (PostgreSQL "Comparison Functions"; not in DataFusion): the usual form of "exactly
+  one of these columns" in a CHECK (*inferred: no corpus of constraints was counted*). S.~~ — done 2026-12-22.
 - **G6 — JSON in a rule** (CockroachDB and PostgreSQL; not in DataFusion's scalar list): `IS JSON [OBJECT …]`
   (PostgreSQL 16), `jsonb_typeof`, `->`, `->>`, `?`, `@>` over a `jsonb` column, which needs a JSON value with the
   server's `jsonb` order and text. L.

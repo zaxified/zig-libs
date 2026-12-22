@@ -80,6 +80,13 @@ const max_scale = 16383;
 
 const blanks = " \t\r\n\x0b\x0c";
 
+/// The most bytes `repeat`, `lpad` and `rpad` build; past it they are
+/// `Unsupported` (the server's limit is 1 GB, then its 54000).
+pub const max_built_text = 1 << 20;
+/// The largest `factorial` computed (2,568 digits); above it up to the server's
+/// 32,177 it is `Unsupported`.
+pub const max_factorial = 1000;
+
 // ---- text to value ---------------------------------------------------------
 
 /// The value of type `t` PostgreSQL's input function reads from `s`;
@@ -606,14 +613,42 @@ const Ctx = struct {
                 if (a == .null or b == .null) return a;
                 return if (try c.order(a, b) == .eq) .null else a;
             },
+            .concat, .concat_ws => {
+                // every value is computed; then each one that is not null by its type's output
+                // function, as `concat_internal` does (a boolean is `t`)
+                const v = try c.a.alloc(Value, args.len);
+                for (v, args) |*out, n| out.* = try c.get(n);
+                const sep: []const u8 = if (f == .concat) "" else switch (v[0]) {
+                    .null => return .null,
+                    else => v[0].text,
+                };
+                var out: std.ArrayList(u8) = .empty;
+                var first = true;
+                for (v[@intFromBool(f == .concat_ws)..]) |x| {
+                    if (x == .null) continue;
+                    if (!first) try out.appendSlice(c.a, sep);
+                    first = false;
+                    try out.appendSlice(c.a, (try print(c.a, x, c.row.time_zone)).?);
+                }
+                return .{ .text = out.items };
+            },
+            .num_nulls, .num_nonnulls => {
+                var nulls: i64 = 0;
+                for (args) |n| {
+                    if (try c.get(n) == .null) nulls += 1;
+                }
+                return .{ .int = if (f == .num_nulls) nulls else @as(i64, @intCast(args.len)) - nulls };
+            },
             else => {},
         }
-        // the strict ones: NULL in, NULL out
-        const a = try c.get(args[0]);
-        const b: Value = if (args.len > 1) try c.get(args[1]) else .null;
+        // the strict ones: every argument computed, then NULL in, NULL out
+        var vals: [4]Value = undefined;
+        for (vals[0..args.len], args) |*v, n| v.* = try c.get(n);
+        for (vals[0..args.len]) |v| if (v == .null) return .null;
+        const a = vals[0];
+        const b: Value = if (args.len > 1) vals[1] else .null;
         // the third argument of the strict ones with three
-        const third: Value = if (args.len > 2) try c.get(args[2]) else .null;
-        if (a == .null or (args.len > 1 and b == .null) or (args.len > 2 and third == .null)) return .null;
+        const third: Value = if (args.len > 2) vals[2] else .null;
         switch (f) {
             .coalesce, .greatest, .least, .nullif => unreachable,
             .regexp_substring, .similar_substring, .regexp_count, .regexp_instr, .regexp_substr, .regexp_replace, .regexp_replace_at => unreachable,
@@ -691,7 +726,111 @@ const Ctx = struct {
             .justify_days => return .{ .interval = datetime.justify(a.interval, true, false) catch |e| return dtErr(e) },
             .justify_hours => return .{ .interval = datetime.justify(a.interval, false, true) catch |e| return dtErr(e) },
             .justify_interval => return .{ .interval = datetime.justify(a.interval, true, true) catch |e| return dtErr(e) },
+            .concat, .concat_ws, .num_nulls, .num_nonnulls => unreachable,
+            .lpad, .rpad => return .{ .text = try pad(c.a, a.text, b.int, if (args.len > 2) third.text else " ", f == .lpad) },
+            .repeat => {
+                // a count below zero is none; the server's limit is 1 GB, the module's `max_built_text`
+                if (a.text.len == 0 or b.int <= 0) return .{ .text = "" };
+                const count: u64 = @intCast(b.int);
+                if (count > max_built_text / a.text.len) return error.Unsupported;
+                const out = try c.a.alloc(u8, count * a.text.len);
+                for (0..count) |i| @memcpy(out[i * a.text.len ..][0..a.text.len], a.text);
+                return .{ .text = out };
+            },
+            .reverse => {
+                const out = try c.a.alloc(u8, a.text.len);
+                var i: usize = 0;
+                while (i < a.text.len) {
+                    const n = charLen(a.text[i..]);
+                    @memcpy(out[a.text.len - i - n ..][0..n], a.text[i..][0..n]);
+                    i += n;
+                }
+                return .{ .text = out };
+            },
+            .split_part => return .{ .text = try splitPart(a.text, b.text, third.int) },
+            .translate => return .{ .text = try translate(c.a, a.text, b.text, third.text) },
+            .octet_length => return .{ .int = @intCast(a.text.len) },
+            .bit_length => return .{ .int = @as(i64, @intCast(a.text.len)) * 8 },
+            .ascii => {
+                // the code point of the first character; a text that is no UTF-8 is the server's 22021
+                if (a.text.len == 0) return .{ .int = 0 };
+                const n = std.unicode.utf8ByteSequenceLength(a.text[0]) catch return error.Unsupported;
+                if (n > a.text.len) return error.Unsupported;
+                return .{ .int = std.unicode.utf8Decode(a.text[0..n]) catch return error.Unsupported };
+            },
+            .chr => {
+                // below 1 (22023, 54000), past U+10FFFF and a surrogate (54000): the server's errors
+                const cp = a.int;
+                if (cp < 1 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF)) return error.Unsupported;
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(@intCast(cp), &buf) catch unreachable;
+                return .{ .text = try c.a.dupe(u8, buf[0..n]) };
+            },
+            .overlay => {
+                // `text_overlay`: the characters before `start`, the new text, the rest after `start + count`
+                const start = third.int;
+                if (start <= 0) return error.NegativeLength;
+                const count: i64 = if (args.len > 3) vals[3].int else @intCast(characters(b.text));
+                const after = std.math.cast(i32, start + count) orelse return error.OutOfRange;
+                const head = prefix(a.text, @intCast(start - 1));
+                const skip = prefix(a.text, @intCast(@max(after, 1) - 1));
+                return .{ .text = try std.mem.concat(c.a, u8, &.{ head, b.text, a.text[skip.len..] }) };
+            },
+            // a negative value in two's complement of its own width
+            .to_hex => return .{ .text = if (args[0].type == .int8)
+                try c.a.print("{x}", .{@as(u64, @bitCast(a.int))})
+            else
+                try c.a.print("{x}", .{@as(u32, @bitCast(@as(i32, @intCast(a.int))))}) },
+            .initcap => {
+                // the word boundary is the collation's `isalnum`: decided here only within ASCII
+                // (the C collation's own rule, `asc_initcap`, takes no other byte for a letter)
+                if (c.case != .ascii) for (a.text) |x| if (x >= 0x80) return error.Unsupported;
+                const out = try c.a.dupe(u8, a.text);
+                var word = false;
+                for (out) |*x| {
+                    x.* = if (word) std.ascii.toLower(x.*) else std.ascii.toUpper(x.*);
+                    word = std.ascii.isAlphanumeric(x.*);
+                }
+                return .{ .text = out };
+            },
+            .sign => return .{ .numeric = try fixed(c.a, a.numeric.signum(), 0) },
+            .div => {
+                if (b.numeric.isZero()) return error.DivisionByZero;
+                return .{ .numeric = try c.bounded(BigDecimal.div(c.a, a.numeric, b.numeric, 0, .down) catch |e| return decErr(e)) };
+            },
+            .gcd, .lcm => {
+                if (a == .int) return .{ .int = try gcdInt(a.int, b.int, f == .lcm, args[0].type) };
+                return .{ .numeric = try c.bounded(try gcdNumeric(c.a, a.numeric, b.numeric, f == .lcm)) };
+            },
+            .scale => return .{ .int = -a.numeric.exponent },
+            .min_scale => return .{ .int = try minScale(c.a, a.numeric) },
+            .trim_scale => return .{ .numeric = try scaled(c.a, a.numeric, try minScale(c.a, a.numeric), .half_up) },
+            .factorial => {
+                // PostgreSQL 17: a negative number is 22003, as is one past 32177
+                if (a.int < 0 or a.int > 32177) return error.OutOfRange;
+                if (a.int > max_factorial) return error.Unsupported;
+                var r = BigDecimal.fromInt(c.a, 1) catch return error.OutOfMemory;
+                var k: i64 = 2;
+                while (k <= a.int) : (k += 1) r = BigDecimal.mul(c.a, r, BigDecimal.fromInt(c.a, k) catch return error.OutOfMemory) catch |e| return decErr(e);
+                return .{ .numeric = r };
+            },
+            .width_bucket => {
+                const count = vals[3].int;
+                // the server's 2201G
+                if (count <= 0) return error.Unsupported;
+                if (args[0].type == .numeric) return .{ .int = try widthBucket(c.a, a.numeric, b.numeric, third.numeric, count) };
+                return .{ .int = try widthBucketFloat(try c.real(a), try c.real(b), try c.real(third), count) };
+            },
         }
+    }
+
+    /// A value of the `double precision` form of a function: an integer, or a
+    /// number cast to it.
+    fn real(c: Ctx, v: Value) Error!f64 {
+        return c.float8(v) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.OutOfRange,
+        };
     }
 
     /// A pattern known only now, compiled as `parse.zig` compiles a literal one.
@@ -1092,6 +1231,103 @@ fn fixed(a: Allocator, n: i128, scale: i32) Error!BigDecimal {
     return d;
 }
 
+/// `gcd` or `lcm` of two integers of type `t` (`int4gcd`, `int8lcm` …): never
+/// negative, and a result the type cannot hold (`gcd` of its smallest value
+/// and 0, an `lcm` past its largest) is 22003. `lcm` of a 0 is 0.
+fn gcdInt(x: i64, y: i64, lcm: bool, t: Type) Error!i64 {
+    var p: u64 = @abs(x);
+    var q: u64 = @abs(y);
+    const ax = p;
+    const ay = q;
+    while (q != 0) {
+        const r = p % q;
+        p = q;
+        q = r;
+    }
+    const r: u128 = if (!lcm) p else if (ax == 0 or ay == 0) 0 else @as(u128, ax / p) * ay;
+    return inRange(std.math.cast(i64, r) orelse return error.OutOfRange, t);
+}
+
+/// `gcd` or `lcm` of two numerics (`gcd_var`): Euclid's algorithm is exact on
+/// them, so it is the integers' at the larger of the two scales, shown with
+/// it; never negative, `lcm` of a 0 is 0.
+fn gcdNumeric(a: Allocator, x: BigDecimal, y: BigDecimal, lcm: bool) Error!BigDecimal {
+    const Managed = std.math.big.int.Managed;
+    const scale = @max(-x.exponent, -y.exponent);
+    var xs = try scaled(a, x, scale, .half_up);
+    var ys = try scaled(a, y, scale, .half_up);
+    xs.absVal();
+    ys.absVal();
+    if (xs.isZero() or ys.isZero()) {
+        if (lcm) return fixed(a, 0, scale);
+        return if (xs.isZero()) ys else xs;
+    }
+    var g = Managed.init(a) catch return error.OutOfMemory;
+    g.gcd(&xs.coeff, &ys.coeff) catch return error.OutOfMemory;
+    if (!lcm) return .{ .coeff = g, .exponent = -scale };
+    // x / gcd is an integer: the lcm is a multiple of both
+    var q = Managed.init(a) catch return error.OutOfMemory;
+    var rem = Managed.init(a) catch return error.OutOfMemory;
+    q.divTrunc(&rem, &xs.coeff, &g) catch return error.OutOfMemory;
+    var r = Managed.init(a) catch return error.OutOfMemory;
+    r.mul(&q, &ys.coeff) catch return error.OutOfMemory;
+    return .{ .coeff = r, .exponent = -scale };
+}
+
+/// The fewest places that show `d` exactly (`get_min_scale`).
+fn minScale(a: Allocator, d: BigDecimal) Error!i32 {
+    if (d.isZero()) return 0;
+    const digits = d.coeff.toConst().toStringAlloc(a, 10, .lower) catch return error.OutOfMemory;
+    var places: i32 = -d.exponent;
+    var end = digits.len;
+    while (places > 0 and digits[end - 1] == '0') : (end -= 1) places -= 1;
+    return places;
+}
+
+/// `width_bucket` of numerics (`width_bucket_numeric`, `compute_bucket`):
+/// the quotient is the server's rounded division, a quotient rounded up to
+/// `count` is clamped to it.
+fn widthBucket(a: Allocator, x: BigDecimal, lo: BigDecimal, hi: BigDecimal, count: i64) Error!i64 {
+    const up = switch (BigDecimal.order(a, lo, hi) catch |e| return decErr(e)) {
+        // the server's 2201G
+        .eq => return error.Unsupported,
+        .lt => true,
+        .gt => false,
+    };
+    const below = BigDecimal.order(a, x, lo) catch |e| return decErr(e);
+    const above = BigDecimal.order(a, x, hi) catch |e| return decErr(e);
+    if (below == (if (up) std.math.Order.lt else .gt)) return 0;
+    if (above != (if (up) std.math.Order.lt else .gt)) return inRange(count + 1, .int4);
+    const num = (if (up) BigDecimal.sub(a, x, lo) else BigDecimal.sub(a, lo, x)) catch |e| return decErr(e);
+    const den = (if (up) BigDecimal.sub(a, hi, lo) else BigDecimal.sub(a, lo, hi)) catch |e| return decErr(e);
+    const times = BigDecimal.mul(a, num, try fixed(a, count, 0)) catch |e| return decErr(e);
+    const q = BigDecimal.div(a, times, den, try quotientScale(a, times, den), .half_up) catch |e| return decErr(e);
+    const whole = try scaled(a, q, 0, .floor);
+    // the operand lies below the upper bound: the quotient is at most `count`
+    const bucket = whole.coeff.toInt(i64) catch unreachable;
+    return @min(bucket + 1, count);
+}
+
+/// `width_bucket` of double precision (`width_bucket_float8`), with the
+/// server's order of operations: the same doubles give the same bucket.
+fn widthBucketFloat(x: f64, lo: f64, hi: f64, count: i64) Error!i64 {
+    if (lo == hi) return error.Unsupported;
+    const up = lo < hi;
+    if (if (up) x < lo else x > lo) return 0;
+    if (if (up) x >= hi else x <= hi) return inRange(count + 1, .int4);
+    const n: f64 = @floatFromInt(count);
+    const span = if (up) hi - lo else lo - hi;
+    // a span past the largest double: every value halved
+    const q = if (!std.math.isInf(span))
+        (if (up) x - lo else lo - x) / span
+    else if (up)
+        (x / 2 - lo / 2) / (hi / 2 - lo / 2)
+    else
+        (lo / 2 - x / 2) / (lo / 2 - hi / 2);
+    const bucket: i64 = @intFromFloat(n * q);
+    return @min(bucket, count - 1) + 1;
+}
+
 /// Digits after the point of a quotient, after PostgreSQL's
 /// `select_div_scale`: at least 16 significant digits, estimated from the
 /// first base-10000 digit of both, and no less than either operand shows.
@@ -1172,6 +1408,80 @@ fn inSet(set: []const u8, ch: []const u8) bool {
         i += n;
     }
     return false;
+}
+
+/// The place of the character `ch` in `set`, counted in characters from 0.
+fn charIndex(set: []const u8, ch: []const u8) ?u64 {
+    var i: usize = 0;
+    var k: u64 = 0;
+    while (i < set.len) : (k += 1) {
+        const n = charLen(set[i..]);
+        if (std.mem.eql(u8, set[i..][0..n], ch)) return k;
+        i += n;
+    }
+    return null;
+}
+
+/// `lpad` and `rpad` (`oracle_compat.c`): `s` cut to `len` characters, then
+/// filled up to them with `fill` repeated from its start, before or after it.
+fn pad(a: Allocator, s: []const u8, len_in: i64, fill: []const u8, left: bool) Error![]const u8 {
+    const len: u64 = @intCast(@max(len_in, 0));
+    const keep = prefix(s, len);
+    const missing = len - characters(keep);
+    if (fill.len == 0 or missing == 0) return keep;
+    const per = characters(fill);
+    const rest = prefix(fill, missing % per);
+    const fill_bytes = missing / per * fill.len + rest.len;
+    // the server's limit is 1 GB, the module's `max_built_text`
+    if (fill_bytes > max_built_text) return error.Unsupported;
+    const out = try a.alloc(u8, fill_bytes + keep.len);
+    const at = if (left) out[0..fill_bytes] else out[keep.len..];
+    @memcpy(if (left) out[fill_bytes..] else out[0..keep.len], keep);
+    var i: usize = 0;
+    while (i + fill.len <= fill_bytes) : (i += fill.len) @memcpy(at[i..][0..fill.len], fill);
+    @memcpy(at[i..], rest);
+    return out;
+}
+
+/// `split_part` (`varlena.c`): the fields between the matches of `sep`, each
+/// match searched from the end of the last one; a negative field counts from
+/// the end, one that does not exist is empty, 0 is the server's 22023.
+fn splitPart(s: []const u8, sep: []const u8, field: i64) Error![]const u8 {
+    if (field == 0) return error.Unsupported;
+    if (s.len == 0) return "";
+    var fields: i64 = 1;
+    if (sep.len > 0) {
+        var at: usize = 0;
+        while (std.mem.findPos(u8, s, at, sep)) |m| : (fields += 1) at = m + sep.len;
+    }
+    const want = if (field > 0) field else fields + 1 + field;
+    if (want < 1 or want > fields) return "";
+    var start: usize = 0;
+    var k: i64 = 1;
+    while (k < want) : (k += 1) start = std.mem.findPos(u8, s, start, sep).? + sep.len;
+    const end = if (sep.len == 0) s.len else std.mem.findPos(u8, s, start, sep) orelse s.len;
+    return s[start..end];
+}
+
+/// `translate` (`oracle_compat.c`): each character found in `from` becomes the
+/// one at its place in `to`, or nothing when `to` is shorter; the first place
+/// of a character counts.
+fn translate(a: Allocator, s: []const u8, from: []const u8, to: []const u8) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacity(a, s.len);
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = charLen(s[i..]);
+        const ch = s[i..][0..n];
+        i += n;
+        const k = charIndex(from, ch) orelse {
+            try out.appendSlice(a, ch);
+            continue;
+        };
+        const before = prefix(to, k).len;
+        try out.appendSlice(a, to[before..prefix(to, k + 1).len]);
+    }
+    return out.items;
 }
 
 /// The pattern `like_escape` makes of `p` (`do_like_escape`): `e` becomes
