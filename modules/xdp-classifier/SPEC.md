@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-11 · mutation 2026-11-25 (311/340, 29 eq) · src 7fa1da2b73ac5936
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, XDP_FUZZ) · ct n/a — XDP classifier (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, XDP_FUZZ) · ct n/a — XDP classifier (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point; no finding above LOW, no code change)
 
 **Performance:** not measured
 
@@ -367,9 +367,30 @@ pattern again, not a dynamic offset:
 - **The `tc` half of the pipeline** (xdp-cpumap-tc's TC BPF program that sets `queue_mapping` and the class handle): this module
   emits the XDP half; the `tc` module attaches classic-bytecode filters and typed qdiscs but not eBPF objects, and generating
   the TC program needs that attachment first (a feature of `tc`, not of this module, which has no open item for it).
+## No-panic sweep 2026-12-22
+
+Checked: `RuleSet`/`RuleSet6` `validate` and `validateSorted`, `LpmKey`/`LpmKey6`
+`fromPrefix`/`exact`/`toBytes`, `lookupReference`/`lookupReference6`, `createLpmTrieMap`,
+`createLpm6TrieMap`, `createScratchMap`, `createCpuMap`, `populateRule`/`populateRuleSet` and the
+`6` forms, `populateCpu`, `readScratchClass`, `readScratchClassAll`, `writeScratchClassAll`,
+`scratchTransferLen`, `VlanDepth.fromInt`/`tags`, `buildClassifierProgram`,
+`buildCpumapSteerProgram`. An out-of-range prefix length is `InvalidPrefixLen` (or, loaded
+unvalidated, the kernel's refusal); a full map is the kernel's refusal. Internal invariants, left
+as they are: the 128-instruction buffers (the largest program is 99, pinned by a test), the 16
+miss jumps (at most 9 are recorded) and the jump offsets within one program. `vm.zig` is test
+code and not exported. No source change.
+
 ## Backlog / deferred
 
-None open.
+No-panic sweep 2026-12-22 (LOW, not fixed):
+
+- `readScratchClass`/`readScratchClassAll` size their buffers for the scratch map and do not ask
+  the kernel what the descriptor is: a map with a larger value makes it write past them.
+- `populateRule` on an IPv6 trie (or a map with a larger key) makes the kernel read past the key.
+- `populateRuleSet`/`populateRuleSet6` stop at the first failure and leave the rules before it
+  loaded.
+- `buildCpumapSteerProgram` puts `cpu_count` into a signed immediate: a count above `maxInt(i32)`
+  (no kernel allows such a cpumap) gives a wrong modulus.
 
 ## Anchoring
 
