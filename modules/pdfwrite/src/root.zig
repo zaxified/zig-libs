@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
 pub const meta = .{
-    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, stroke caps and joins, opacity and blend modes, RGB/grey/alpha images, PNG and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
+    .doc = "PDF 1.7 writer: pages of text in embedded, subset TrueType and CFF fonts (Identity-H with ToUnicode, so any script can be searched and copied), lines, rectangles, Bezier paths (ellipses, arcs, rounded rectangles), rotated text, axial and radial gradients, clipping, stroke caps and joins, opacity and blend modes, tiling patterns, RGB/grey/alpha images, PNG (interlaced and animated too) and JPEG files, links to addresses, pages and named destinations, nested bookmarks, page labels, document information, PDF/A-3 (levels B, U, A) with attached files, opt-in tagged PDF (structure tree, marked content, artifacts; PDF/UA-1 claim); streams to a std.Io.Writer, deterministic; typst's pdf-writer/krilla as the model",
     .platform_note = "any",
     .targets = .{ .linux64, .linux32, .windows, .wasm32 },
     .platform = .any,
@@ -43,7 +43,7 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     BadNumber,
     /// The pixels do not fit the width and height, a JPEG that is damaged
     /// or of a kind PDF viewers do not show alike (CMYK, 12 bits), or a PNG
-    /// that is damaged, interlaced, animated, or past the size limits.
+    /// that is damaged or past the size limits.
     BadImage,
     /// `popClip` without a clip of this page to end.
     NoClip,
@@ -81,6 +81,12 @@ pub const Error = Allocator.Error || Writer.Error || fontsubset.SubsetError || e
     /// printable ASCII or is already taken; or a link to a page that does not
     /// exist yet, or to a name that no destination of the document has.
     BadDestination,
+    /// A tiling pattern the module cannot make: a tile or a step that is not
+    /// above zero, a matrix that cannot be inverted, a path given both a
+    /// colour and a pattern to fill with, a pattern that is not this
+    /// document's; or something a tile cannot hold: text, a link, a
+    /// destination, a bookmark, a structure tag, an artifact, another pattern.
+    BadPattern,
 };
 
 pub const Color = struct {
@@ -122,6 +128,10 @@ pub const Segment = union(enum) {
 /// With neither, the path paints nothing.
 pub const PathStyle = struct {
     fill: ?Color = null,
+    /// Fill with this tiling pattern instead of a colour (ISO 32000-1 8.7.3,
+    /// `/Pattern cs` and `scn`); with `fill` also set, the call is `BadPattern`.
+    /// The even-odd rule applies as for a colour.
+    pattern: ?PatternId = null,
     stroke: ?Stroke = null,
     /// The even-odd rule (`f*`) instead of the nonzero winding one (`f`).
     even_odd: bool = false,
@@ -300,6 +310,37 @@ pub const Options = struct {
 pub const FontId = enum(u16) { _ };
 pub const ImageId = enum(u32) { _ };
 pub const ShadingId = enum(u32) { _ };
+/// A tiling pattern made by `Document.beginPattern` and `Tile.finish`.
+pub const PatternId = enum(u32) { _ };
+
+/// An affine transformation in the PDF's notation (ISO 32000-1 8.3.3): a point
+/// (x, y) goes to (`a` x + `c` y + `e`, `b` x + `d` y + `f`). The identity by default.
+pub const Matrix = struct {
+    a: f64 = 1,
+    b: f64 = 0,
+    c: f64 = 0,
+    d: f64 = 1,
+    e: f64 = 0,
+    f: f64 = 0,
+};
+
+/// A tiling pattern's cell and how it is laid out (ISO 32000-1 8.7.3.1,
+/// `PatternType 1`, coloured: `PaintType 1`).
+pub const PatternSpec = struct {
+    /// The cell, in points: what the tile draws is clipped to
+    /// `0..width` by `0..height` (the `/BBox`), y down from its upper left.
+    width: f64,
+    height: f64,
+    /// The distance between cells (`/XStep`, `/YStep`); null is the cell's own
+    /// size, so the cells touch. Above the size they leave gaps, below it they overlap.
+    x_step: ?f64 = null,
+    y_step: ?f64 = null,
+    /// Where the cells lie on the page, in the page's own coordinates (y down,
+    /// from its upper left, like everything the module draws): with the
+    /// identity, a cell's upper left corner is the page's. The pattern is fixed
+    /// to the page, not to the path it fills.
+    matrix: Matrix = .{},
+};
 
 pub const TextStyle = struct {
     font: FontId,
@@ -447,6 +488,55 @@ const ParentEntry = struct {
     value: union(enum) { mcids: []u32, annot: u32 },
 };
 
+/// The resources a tile's content named: indexes into the document's lists.
+const TileResources = struct {
+    images: std.ArrayList(u32) = .empty,
+    shadings: std.ArrayList(u32) = .empty,
+    gstates: std.ArrayList(u32) = .empty,
+
+    fn note(r: *TileResources, gpa: Allocator, list: *std.ArrayList(u32), v: u32) Allocator.Error!void {
+        _ = r;
+        for (list.items) |x| if (x == v) return;
+        try list.append(gpa, v);
+    }
+
+    fn deinit(r: *TileResources, gpa: Allocator) void {
+        r.images.deinit(gpa);
+        r.shadings.deinit(gpa);
+        r.gstates.deinit(gpa);
+    }
+};
+
+/// A pattern as defined: the cell's content and the resources it names.
+const PatternDef = struct {
+    content: []u8,
+    width: f64,
+    height: f64,
+    x_step: f64,
+    y_step: f64,
+    matrix: Matrix,
+    images: []u32,
+    shadings: []u32,
+    gstates: []u32,
+
+    fn deinit(x: *PatternDef, gpa: Allocator) void {
+        gpa.free(x.content);
+        gpa.free(x.images);
+        gpa.free(x.shadings);
+        gpa.free(x.gstates);
+    }
+
+    fn same(a: PatternDef, b: PatternDef) bool {
+        return std.mem.eql(u8, a.content, b.content) and a.width == b.width and a.height == b.height and
+            a.x_step == b.x_step and a.y_step == b.y_step and std.meta.eql(a.matrix, b.matrix) and
+            std.mem.eql(u32, a.images, b.images) and std.mem.eql(u32, a.shadings, b.shadings) and
+            std.mem.eql(u32, a.gstates, b.gstates);
+    }
+};
+
+/// A pattern's object for pages of one height.
+const PatternUse = struct { def: u32, height: f64, id: u32 };
+
 const id_catalog = 1;
 const id_pages = 2;
 const id_resources = 3;
@@ -467,6 +557,10 @@ pub const Document = struct {
     fonts: std.ArrayList(Font) = .empty,
     images: std.ArrayList(u32) = .empty,
     shadings: std.ArrayList(u32) = .empty,
+    /// The tiling patterns as defined, and the objects made of them (one for
+    /// each page height they are used on: the matrix is in the stream's dictionary).
+    patterns: std.ArrayList(PatternDef) = .empty,
+    pattern_uses: std.ArrayList(PatternUse) = .empty,
     pages: std.ArrayList(u32) = .empty,
     /// The height of each page of `pages`, for a link that goes there.
     heights: std.ArrayList(f64) = .empty,
@@ -541,6 +635,9 @@ pub const Document = struct {
         d.parents.deinit(gpa);
         d.images.deinit(gpa);
         d.shadings.deinit(gpa);
+        for (d.patterns.items) |*x| x.deinit(gpa);
+        d.patterns.deinit(gpa);
+        d.pattern_uses.deinit(gpa);
         d.pages.deinit(gpa);
         d.heights.deinit(gpa);
         for (d.labels.items) |l| gpa.free(l.prefix);
@@ -629,10 +726,11 @@ pub const Document = struct {
     /// written as 8 bits a channel (16 bits are rounded to 8), palettes
     /// expanded; alpha, or a `tRNS` chunk, becomes a soft mask unless
     /// everything is opaque. Colour management chunks (`gAMA`, `iCCP`, ...)
-    /// are ignored. Refused with `BadImage`: a bad signature, chunk order or
-    /// CRC, truncated or inconsistent data, interlaced (Adam7) and animated
-    /// (APNG) files, more than `png_max_side` pixels a side or `png_max_pixels`
-    /// in all. The document is as it was after a refusal.
+    /// are ignored. Interlaced (Adam7) files are read; an animated (APNG)
+    /// file is drawn as its default image (`IDAT`), its animation chunks
+    /// being checked for their CRC and skipped. Refused with `BadImage`: a bad
+    /// signature, chunk order or CRC, truncated or inconsistent data, more
+    /// than `png_max_side` pixels a side or `png_max_pixels` in all. The document is as it was after a refusal.
     pub fn addPng(d: *Document, bytes: []const u8) Error!ImageId {
         const img = try decodePng(d.gpa, bytes);
         defer img.deinit(d.gpa);
@@ -688,6 +786,81 @@ pub const Document = struct {
         try d.end(id);
         d.shadings.appendAssumeCapacity(id);
         return @fromBackingInt(@intCast(d.shadings.items.len - 1));
+    }
+
+    /// Starts a tiling pattern (ISO 32000-1 8.7.3, `PatternType 1`, coloured:
+    /// `PaintType 1`): a cell that repeats over what is filled with it. Draw the
+    /// cell on `Tile.page` with the calls of `Page` (paths, rectangles, lines,
+    /// ellipses, images, gradients, clips, opacity), in the cell's own
+    /// coordinates (y down from its upper left, `spec.width` by `spec.height`),
+    /// then `Tile.finish` gives the `PatternId` to fill paths with
+    /// (`PathStyle.pattern`, `Page.fillPattern`). The cell is not a page: it
+    /// holds no text, link, destination, bookmark, tag or artifact and no other
+    /// pattern (`BadPattern`), and in a tagged document its content is not
+    /// marked (a pattern is how the filled shape is painted, not content of
+    /// its own). The pattern is fixed to the page by `spec.matrix`; the same
+    /// pattern used on pages of different heights is written once for each
+    /// height. A refused call leaves the document as it was.
+    pub fn beginPattern(d: *Document, spec: PatternSpec) Error!Tile {
+        const m = spec.matrix;
+        try checkNumbers(&.{ spec.width, spec.height, spec.x_step orelse 1, spec.y_step orelse 1, m.a, m.b, m.c, m.d, m.e, m.f });
+        const xs = spec.x_step orelse spec.width;
+        const ys = spec.y_step orelse spec.height;
+        if (!(spec.width > 0 and spec.height > 0 and xs > 0 and ys > 0)) return error.BadPattern;
+        if (!(@abs(m.a * m.d - m.b * m.c) > 1e-9)) return error.BadPattern;
+        const res = try d.gpa.create(TileResources);
+        res.* = .{};
+        return .{
+            .page = .{ .doc = d, .size = .{ .w = spec.width, .h = spec.height }, .id = 0, .content = .init(d.gpa), .tile = res },
+            .spec = spec,
+        };
+    }
+
+    /// The name number (`/P<k>`) of the pattern for a page `height` high, its
+    /// object written when it is the first use at that height.
+    fn patternUse(d: *Document, id: PatternId, height: f64) Error!u32 {
+        const def_index: u32 = @backingInt(id);
+        for (d.pattern_uses.items, 0..) |u, k| if (u.def == def_index and u.height == height) return @intCast(k);
+        const x = d.patterns.items[def_index];
+        try d.pattern_uses.ensureUnusedCapacity(d.gpa, 1);
+        var dict: Writer.Allocating = .init(d.gpa);
+        defer dict.deinit();
+        const w = &dict.writer;
+        try w.writeAll("/Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 ");
+        try writeNumbers(w, &.{x.width});
+        try writeNumber(w, x.height);
+        try w.writeAll("] /XStep ");
+        try writeNumber(w, x.x_step);
+        try w.writeAll(" /YStep ");
+        try writeNumber(w, x.y_step);
+        // the tile's own space is y up from its lower left: the cell is turned
+        // to y down, the caller's matrix applied, and the page turned to y up
+        // again (the page's height is why one object is written per height)
+        const m = x.matrix;
+        try w.writeAll(" /Matrix [");
+        try writeNumbers(w, &.{ m.a, -m.b, -m.c, m.d, m.c * x.height + m.e });
+        try writeNumber(w, height - m.d * x.height - m.f);
+        try w.writeAll("] /Resources <<");
+        if (x.images.len > 0) {
+            try w.writeAll(" /XObject <<");
+            for (x.images) |i| try w.print(" /I{d} {d} 0 R", .{ i, d.images.items[i] });
+            try w.writeAll(" >>");
+        }
+        if (x.shadings.len > 0) {
+            try w.writeAll(" /Shading <<");
+            for (x.shadings) |i| try w.print(" /Sh{d} {d} 0 R", .{ i, d.shadings.items[i] });
+            try w.writeAll(" >>");
+        }
+        if (x.gstates.len > 0) {
+            try w.writeAll(" /ExtGState <<");
+            for (x.gstates) |i| try writeGState(w, d.gstates.items[i], i);
+            try w.writeAll(" >>");
+        }
+        try w.writeAll(" >>");
+        const obj = try d.newId();
+        try d.writeStream(obj, dict.written(), x.content, .deflate);
+        d.pattern_uses.appendAssumeCapacity(.{ .def = def_index, .height = height, .id = obj });
+        return @intCast(d.pattern_uses.items.len - 1);
     }
 
     /// Labels the pages from page `first_page` (counted from 0) on, up to the
@@ -865,19 +1038,12 @@ pub const Document = struct {
             }
             if (d.gstates.items.len > 0) {
                 try w.writeAll(" /ExtGState <<");
-                for (d.gstates.items, 0..) |g, i| {
-                    try w.print(" /GS{d} << /Type /ExtGState", .{i});
-                    if (g.stroke) |v| {
-                        try w.writeAll(" /CA ");
-                        try writeNumber(w, @as(f64, @floatFromInt(v)) / 10000);
-                    }
-                    if (g.fill) |v| {
-                        try w.writeAll(" /ca ");
-                        try writeNumber(w, @as(f64, @floatFromInt(v)) / 10000);
-                    }
-                    if (g.blend) |b| try w.print(" /BM /{s}", .{blendName(b)});
-                    try w.writeAll(" >>");
-                }
+                for (d.gstates.items, 0..) |g, i| try writeGState(w, g, i);
+                try w.writeAll(" >>");
+            }
+            if (d.pattern_uses.items.len > 0) {
+                try w.writeAll(" /Pattern <<");
+                for (d.pattern_uses.items, 0..) |u, i| try w.print(" /P{d} {d} 0 R", .{ i, u.id });
                 try w.writeAll(" >>");
             }
             try w.writeAll(" >>");
@@ -1351,6 +1517,9 @@ pub const Page = struct {
     struct_key: u32 = 0,
     mcids: std.ArrayList(u32) = .empty,
     artifact: ?ArtifactKind = null,
+    /// Set for the page of a `Tile`: the resources it uses. Such a page has no
+    /// object, no marked content and no text, links or tags.
+    tile: ?*TileResources = null,
 
     pub fn deinit(p: *Page) void {
         const d = p.doc;
@@ -1383,6 +1552,7 @@ pub const Page = struct {
 
     fn showText(p: *Page, style: TextStyle, x: f64, y: f64, degrees: ?f64, s: []const u8) Error!void {
         try checkNumbers(&.{ style.size, x, y });
+        if (p.tile != null) return error.BadPattern; // the fonts' objects do not exist before `finish`
         const d = p.doc;
         const f = &d.fonts.items[@backingInt(style.font)];
         var it = (try std.unicode.Utf8View.init(s)).iterator();
@@ -1435,6 +1605,7 @@ pub const Page = struct {
     /// opens inside an artifact. A `figure` needs `alt` (`MissingAlt`).
     pub fn tagOpen(p: *Page, role: Role, tag: Tag) Error!void {
         const d = p.doc;
+        if (p.tile != null) return error.BadPattern;
         if (!d.opts.tagged or p.artifact != null) return error.BadTag;
         if (!std.unicode.utf8ValidateSlice(tag.alt) or !std.unicode.utf8ValidateSlice(tag.lang)) return error.InvalidUtf8;
         if (tag.scope != null and role != .th and role != .td) return error.BadTag;
@@ -1456,6 +1627,7 @@ pub const Page = struct {
     /// Closes the innermost open structure element (`BadTag` with none).
     /// Elements still open when the document is finished close then.
     pub fn tagClose(p: *Page) Error!void {
+        if (p.tile != null) return error.BadPattern;
         if (p.doc.open_tags.pop() == null) return error.BadTag;
     }
 
@@ -1464,6 +1636,7 @@ pub const Page = struct {
     /// artifact so a screen reader skips it. It takes precedence over the open
     /// elements. `BadTag` in an untagged document or inside an artifact.
     pub fn artifactOpen(p: *Page, kind: ArtifactKind) Error!void {
+        if (p.tile != null) return error.BadPattern;
         if (!p.doc.opts.tagged or p.artifact != null) return error.BadTag;
         p.artifact = kind;
     }
@@ -1471,6 +1644,7 @@ pub const Page = struct {
     /// Ends the artifact (`BadTag` with none). One still open when the page
     /// ends ends with it.
     pub fn artifactClose(p: *Page) Error!void {
+        if (p.tile != null) return error.BadPattern;
         if (p.artifact == null) return error.BadTag;
         p.artifact = null;
     }
@@ -1482,7 +1656,7 @@ pub const Page = struct {
     /// the call's arguments are checked, before it changes anything.
     fn beginContent(p: *Page) Error!bool {
         const d = p.doc;
-        if (!d.opts.tagged) return false;
+        if (!d.opts.tagged or p.tile != null) return false; // a tile is no page content
         const w = &p.content.writer;
         if (p.artifact) |kind| {
             if (kind == .plain) try w.writeAll("/Artifact BMC ") else try w.print("/Artifact << /Type /{s} >> BDC ", .{artifactName(kind)});
@@ -1514,19 +1688,24 @@ pub const Page = struct {
     pub fn path(p: *Page, segs: []const Segment, style: PathStyle) Error!void {
         try checkPath(segs);
         if (style.stroke) |s| try checkStroke(s);
-        if (segs.len == 0 or (style.fill == null and style.stroke == null)) return;
+        if (style.pattern != null and (style.fill != null or p.tile != null)) return error.BadPattern;
+        if (style.pattern) |id| if (@backingInt(id) >= p.doc.patterns.items.len) return error.BadPattern;
+        const filled = style.fill != null or style.pattern != null;
+        if (segs.len == 0 or (!filled and style.stroke == null)) return;
         const marked = try p.beginContent();
+        const pat: ?u32 = if (style.pattern) |id| try p.doc.patternUse(id, p.size.h) else null;
         const w = &p.content.writer;
         if (style.fill) |c| {
             try writeColor(w, c, false);
             try w.writeByte(' ');
         }
+        if (pat) |k| try w.print("/Pattern cs /P{d} scn ", .{k});
         if (style.stroke) |s| try p.beginStroke(s);
         try p.segments(segs);
         const star: []const u8 = if (style.even_odd) "*" else "";
-        if (style.fill != null and style.stroke != null) {
+        if (filled and style.stroke != null) {
             try w.print("B{s}\n", .{star});
-        } else if (style.fill != null) {
+        } else if (filled) {
             try w.print("f{s}\n", .{star});
         } else try w.writeAll("S\n");
         if (style.stroke) |s| try p.endStroke(s);
@@ -1606,6 +1785,7 @@ pub const Page = struct {
     }
 
     fn shadeOps(p: *Page, id: ShadingId) Error!void {
+        if (p.tile) |t| try t.note(p.doc.gpa, &t.shadings, @backingInt(id));
         const w = &p.content.writer;
         try w.writeAll("q 1 0 0 -1 0 ");
         try writeNumbers(w, &.{p.size.h});
@@ -1623,6 +1803,19 @@ pub const Page = struct {
         try p.shadeOps(id);
         try w.writeAll("Q\n");
         try p.endContent(marked);
+    }
+
+    /// The rectangle filled with the tiling pattern (the same as `path` of its
+    /// four sides with `PathStyle.pattern`).
+    pub fn fillPattern(p: *Page, r: Rect, id: PatternId) Error!void {
+        try checkRect(r);
+        return p.path(&.{
+            .{ .move = .{ .x = r.x, .y = r.y } },
+            .{ .line = .{ .x = r.x + r.w, .y = r.y } },
+            .{ .line = .{ .x = r.x + r.w, .y = r.y + r.h } },
+            .{ .line = .{ .x = r.x, .y = r.y + r.h } },
+            .close,
+        }, .{ .pattern = id });
     }
 
     pub fn line(p: *Page, x1: f64, y1: f64, x2: f64, y2: f64, stroke: Stroke) Error!void {
@@ -1671,6 +1864,7 @@ pub const Page = struct {
 
     pub fn image(p: *Page, id: ImageId, r: Rect) Error!void {
         try checkRect(r);
+        if (p.tile) |t| try t.note(p.doc.gpa, &t.images, @backingInt(id));
         const marked = try p.beginContent();
         const w = &p.content.writer;
         try w.writeAll("q ");
@@ -1710,6 +1904,7 @@ pub const Page = struct {
             try w.writeAll("q\n");
         } else {
             const i = try p.doc.gstateIndex(t);
+            if (p.tile) |tr| try tr.note(p.doc.gpa, &tr.gstates, @intCast(i));
             try w.print("q /GS{d} gs\n", .{i});
         }
         p.clips += 1;
@@ -1762,6 +1957,7 @@ pub const Page = struct {
     pub fn destination(p: *Page, name: []const u8, y: f64) Error!void {
         try checkNumbers(&.{y});
         if (!destName(name)) return error.BadDestination;
+        if (p.tile != null) return error.BadPattern;
         const d = p.doc;
         for (d.dests.items) |x| if (std.mem.eql(u8, x.name, name)) return error.BadDestination;
         try d.dests.ensureUnusedCapacity(d.gpa, 1);
@@ -1779,6 +1975,7 @@ pub const Page = struct {
     /// Makes `action` happen when the rectangle is clicked.
     fn addLink(p: *Page, r: Rect, action: Action) Error!void {
         try checkRect(r);
+        if (p.tile != null) return error.BadPattern;
         const d = p.doc;
         // tagged: the annotation is a kid of the open `Link` element
         var owner: u32 = 0;
@@ -1847,6 +2044,7 @@ pub const Page = struct {
     pub fn bookmark(p: *Page, level: u8, title: []const u8, y: f64) Error!void {
         try checkNumbers(&.{y});
         if (!std.unicode.utf8ValidateSlice(title)) return error.InvalidUtf8;
+        if (p.tile != null) return error.BadPattern;
         const d = p.doc;
         try d.bookmarks.ensureUnusedCapacity(d.gpa, 1);
         d.bookmarks.appendAssumeCapacity(.{ .level = @min(level, 254), .title = try d.gpa.dupe(u8, title), .page = p.id, .y = p.size.h - y });
@@ -1854,6 +2052,7 @@ pub const Page = struct {
 
     /// Writes the page into the document.
     pub fn end(p: *Page) Error!void {
+        if (p.tile != null) return error.BadPattern; // `Tile.finish` ends a tile
         const d = p.doc;
         while (p.clips > 0) try p.popClip();
         p.artifact = null;
@@ -1951,6 +2150,68 @@ pub const Page = struct {
     }
 };
 
+/// A tiling pattern's cell while it is drawn (`Document.beginPattern`).
+pub const Tile = struct {
+    /// The cell as a page of `spec.width` by `spec.height`: draw it with the
+    /// calls of `Page`; do not call `Page.end` or `Page.deinit` on it (`end` is
+    /// `BadPattern`).
+    page: Page,
+    spec: PatternSpec,
+
+    /// Gives the cell up (also after `finish`): nothing of it is in the document.
+    pub fn deinit(t: *Tile) void {
+        const gpa = t.page.doc.gpa;
+        t.page.tile.?.deinit(gpa);
+        gpa.destroy(t.page.tile.?);
+        t.page.content.deinit();
+        t.page.links.deinit(gpa);
+        t.page.mcids.deinit(gpa);
+        t.* = undefined;
+    }
+
+    /// Takes the cell as drawn into the document and returns its pattern; a
+    /// cell the same as one made before (same content, size, steps, matrix and
+    /// resources) is the same `PatternId`. Clips and opacity states still open
+    /// close with the cell. Nothing is written until the pattern is first used
+    /// on a page.
+    pub fn finish(t: *Tile) Error!PatternId {
+        const p = &t.page;
+        const d = p.doc;
+        const gpa = d.gpa;
+        while (p.clips > 0) try p.popClip();
+        const res = p.tile.?;
+        std.mem.sort(u32, res.images.items, {}, std.sort.asc(u32));
+        std.mem.sort(u32, res.shadings.items, {}, std.sort.asc(u32));
+        std.mem.sort(u32, res.gstates.items, {}, std.sort.asc(u32));
+        var def: PatternDef = .{
+            .content = p.content.written(),
+            .width = t.spec.width,
+            .height = t.spec.height,
+            .x_step = t.spec.x_step orelse t.spec.width,
+            .y_step = t.spec.y_step orelse t.spec.height,
+            .matrix = t.spec.matrix,
+            .images = res.images.items,
+            .shadings = res.shadings.items,
+            .gstates = res.gstates.items,
+        };
+        for (d.patterns.items, 0..) |x, i| if (x.same(def)) return @fromBackingInt(@intCast(i));
+        try d.patterns.ensureUnusedCapacity(gpa, 1);
+        const content = try gpa.dupe(u8, def.content);
+        errdefer gpa.free(content);
+        const images = try gpa.dupe(u32, def.images);
+        errdefer gpa.free(images);
+        const shadings = try gpa.dupe(u32, def.shadings);
+        errdefer gpa.free(shadings);
+        const gstates = try gpa.dupe(u32, def.gstates);
+        def.content = content;
+        def.images = images;
+        def.shadings = shadings;
+        def.gstates = gstates;
+        d.patterns.appendAssumeCapacity(def);
+        return @fromBackingInt(@intCast(d.patterns.items.len - 1));
+    }
+};
+
 // ── tagged PDF ──────────────────────────────────────────────────────────────
 
 /// The structure type's name, ISO 32000-1 14.8.4.
@@ -1976,6 +2237,21 @@ fn roleName(r: Role) []const u8 {
         .link => "Link",
         .span => "Span",
     };
+}
+
+/// One entry of an `/ExtGState` resource dictionary.
+fn writeGState(w: *Writer, g: GState, i: usize) Error!void {
+    try w.print(" /GS{d} << /Type /ExtGState", .{i});
+    if (g.stroke) |v| {
+        try w.writeAll(" /CA ");
+        try writeNumber(w, @as(f64, @floatFromInt(v)) / 10000);
+    }
+    if (g.fill) |v| {
+        try w.writeAll(" /ca ");
+        try writeNumber(w, @as(f64, @floatFromInt(v)) / 10000);
+    }
+    if (g.blend) |b| try w.print(" /BM /{s}", .{blendName(b)});
+    try w.writeAll(" >>");
 }
 
 /// A destination's name: 1 or more characters of printable ASCII.
@@ -2195,7 +2471,15 @@ pub const png_max_pixels: u64 = 1 << 24;
 
 pub const PngColor = enum(u8) { grey = 0, rgb = 2, palette = 3, grey_alpha = 4, rgba = 6 };
 
-pub const PngInfo = struct { width: u32, height: u32, bit_depth: u8, color: PngColor };
+/// What the header of a PNG says (`pngInfo`).
+pub const PngInfo = struct {
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color: PngColor,
+    /// Adam7 interlacing (interlace method 1).
+    interlaced: bool = false,
+};
 
 const png_signature = "\x89PNG\r\n\x1a\n";
 
@@ -2250,13 +2534,13 @@ fn pngHeader(bytes: []const u8) error{BadImage}!struct { PngInfo, PngChunks } {
         .rgb, .grey_alpha, .rgba => depth == 8 or depth == 16,
     };
     if (!depth_ok) return error.BadImage;
-    // Compression and filter method 0 only; interlace method 1 is Adam7, refused.
-    if (d[10] != 0 or d[11] != 0 or d[12] != 0) return error.BadImage;
+    // Compression and filter method 0 only; interlace method 0 (none) or 1 (Adam7).
+    if (d[10] != 0 or d[11] != 0 or d[12] > 1) return error.BadImage;
     const width = std.mem.readInt(u32, d[0..4], .big);
     const height = std.mem.readInt(u32, d[4..8], .big);
     if (width == 0 or height == 0 or width > png_max_side or height > png_max_side) return error.BadImage;
     if (@as(u64, width) * height > png_max_pixels) return error.BadImage;
-    return .{ .{ .width = width, .height = height, .bit_depth = depth, .color = color }, r };
+    return .{ .{ .width = width, .height = height, .bit_depth = depth, .color = color, .interlaced = d[12] == 1 }, r };
 }
 
 /// The size, depth and colour type of a PNG from its header chunk (signature,
@@ -2308,6 +2592,79 @@ fn paeth(a: u8, b: u8, c: u8) u8 {
     return if (pb <= pc) b else c;
 }
 
+/// One Adam7 pass (PNG 3rd edition, section 8.2): the pixels at x0 + k*dx, y0 + j*dy.
+const PngPass = struct {
+    x0: usize,
+    y0: usize,
+    dx: usize,
+    dy: usize,
+
+    /// Pixels a row of this pass has in an image `w` wide (0 when none).
+    fn width(ps: PngPass, w: usize) usize {
+        return if (w > ps.x0) (w - ps.x0 + ps.dx - 1) / ps.dx else 0;
+    }
+
+    /// Rows this pass has in an image `h` high (0 when none).
+    fn height(ps: PngPass, h: usize) usize {
+        return if (h > ps.y0) (h - ps.y0 + ps.dy - 1) / ps.dy else 0;
+    }
+};
+
+const adam7 = [7]PngPass{
+    .{ .x0 = 0, .y0 = 0, .dx = 8, .dy = 8 },
+    .{ .x0 = 4, .y0 = 0, .dx = 8, .dy = 8 },
+    .{ .x0 = 0, .y0 = 4, .dx = 4, .dy = 8 },
+    .{ .x0 = 2, .y0 = 0, .dx = 4, .dy = 4 },
+    .{ .x0 = 0, .y0 = 2, .dx = 2, .dy = 4 },
+    .{ .x0 = 1, .y0 = 0, .dx = 2, .dy = 2 },
+    .{ .x0 = 0, .y0 = 1, .dx = 1, .dy = 2 },
+};
+
+/// Pixel `x` of an unfiltered `row` goes to pixel number `p` of the planes.
+fn pngPixel(
+    color: PngColor,
+    depth: u8,
+    row: []const u8,
+    x: usize,
+    p: usize,
+    col: []u8,
+    alpha: ?[]u8,
+    palette: ?[]const u8,
+    trns: ?[]const u8,
+    key: [3]u16,
+) error{BadImage}!void {
+    switch (color) {
+        .grey => {
+            const v = pngSample(row, depth, x);
+            col[p] = pngTo8(v, depth);
+            if (alpha) |a| a[p] = if (v == key[0]) 0 else 255;
+        },
+        .grey_alpha => {
+            col[p] = pngTo8(pngSample(row, depth, 2 * x), depth);
+            alpha.?[p] = pngTo8(pngSample(row, depth, 2 * x + 1), depth);
+        },
+        .rgb, .rgba => {
+            const k: usize = pngChannels(color);
+            var same = true;
+            for (0..3) |j| {
+                const v = pngSample(row, depth, k * x + j);
+                col[p * 3 + j] = pngTo8(v, depth);
+                same = same and v == key[j];
+            }
+            if (color == .rgba) {
+                alpha.?[p] = pngTo8(pngSample(row, depth, 4 * x + 3), depth);
+            } else if (alpha) |a| a[p] = if (same) 0 else 255;
+        },
+        .palette => {
+            const idx = pngSample(row, depth, x);
+            const pal = palette.?;
+            if (idx >= pal.len / 3) return error.BadImage;
+            col[p * 3 ..][0..3].* = pal[idx * 3 ..][0..3].*;
+            if (alpha) |a| a[p] = if (idx < trns.?.len) trns.?[idx] else 255;
+        },
+    }
+}
+
 fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
     const info, var chunks = try pngHeader(bytes);
     const w: usize = info.width;
@@ -2348,22 +2705,29 @@ fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
                 .grey_alpha, .rgba => return error.BadImage, // they have an alpha channel
             }
             trns = c.data;
-        } else if (std.mem.eql(u8, &c.kind, "IHDR") or std.mem.eql(u8, &c.kind, "acTL") or
-            std.mem.eql(u8, &c.kind, "fcTL") or std.mem.eql(u8, &c.kind, "fdAT"))
-        {
-            return error.BadImage; // a second header, or an animation
+        } else if (std.mem.eql(u8, &c.kind, "IHDR")) {
+            return error.BadImage; // a second header
         } else if (std.ascii.isUpper(c.kind[0])) {
             return error.BadImage; // a critical chunk this reader does not know
         }
-        // Any other ancillary chunk is ignored.
+        // Any other ancillary chunk is ignored, the animation chunks (`acTL`,
+        // `fcTL`, `fdAT`) too: `IDAT` is the default image.
     }
     if (!ended or stage == .before) return error.BadImage;
     if (color == .palette and palette == null) return error.BadImage;
 
-    // The inflated size is known: a row is a filter byte and its samples.
+    // The inflated size is known: a row is a filter byte and its samples; an
+    // interlaced image is seven reduced images (passes), each with its own rows.
     const bits_pp: usize = @as(usize, pngChannels(color)) * depth;
-    const row_bytes = (w * bits_pp + 7) / 8;
-    const raw = try gpa.alloc(u8, h * (row_bytes + 1));
+    const passes: []const PngPass = if (info.interlaced) &adam7 else &[1]PngPass{.{ .x0 = 0, .y0 = 0, .dx = 1, .dy = 1 }};
+    var total: usize = 0;
+    for (passes) |ps| {
+        const pw = ps.width(w);
+        const ph = ps.height(h);
+        if (pw == 0 or ph == 0) continue;
+        total += ph * ((pw * bits_pp + 7) / 8 + 1);
+    }
+    const raw = try gpa.alloc(u8, total);
     defer gpa.free(raw);
     {
         var in: std.Io.Reader = .fixed(idat.items);
@@ -2377,27 +2741,38 @@ fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
         if (dec.container_metadata.zlib.adler != std.hash.Adler32.hash(raw)) return error.BadImage;
     }
 
+    // Undo the filters of every pass in place.
     const bpp = @max(1, bits_pp / 8);
-    var prev: ?[]const u8 = null;
-    for (0..h) |y| {
-        const line = raw[y * (row_bytes + 1) ..][0 .. row_bytes + 1];
-        const row = line[1..];
-        const ft = line[0];
-        if (ft > 4) return error.BadImage;
-        for (row, 0..) |*b, i| {
-            const a: u8 = if (i >= bpp) row[i - bpp] else 0;
-            const up: u8 = if (prev) |p| p[i] else 0;
-            const cc: u8 = if (i >= bpp and prev != null) prev.?[i - bpp] else 0;
-            b.* +%= switch (ft) {
-                0 => 0,
-                1 => a,
-                2 => up,
-                3 => @intCast((@as(u16, a) + up) / 2),
-                4 => paeth(a, up, cc),
-                else => unreachable,
-            };
+    {
+        var off: usize = 0;
+        for (passes) |ps| {
+            const pw = ps.width(w);
+            const ph = ps.height(h);
+            if (pw == 0 or ph == 0) continue;
+            const row_bytes = (pw * bits_pp + 7) / 8;
+            var prev: ?[]const u8 = null;
+            for (0..ph) |y| {
+                const line = raw[off + y * (row_bytes + 1) ..][0 .. row_bytes + 1];
+                const row = line[1..];
+                const ft = line[0];
+                if (ft > 4) return error.BadImage;
+                for (row, 0..) |*b, i| {
+                    const a: u8 = if (i >= bpp) row[i - bpp] else 0;
+                    const up: u8 = if (prev) |p| p[i] else 0;
+                    const cc: u8 = if (i >= bpp and prev != null) prev.?[i - bpp] else 0;
+                    b.* +%= switch (ft) {
+                        0 => 0,
+                        1 => a,
+                        2 => up,
+                        3 => @intCast((@as(u16, a) + up) / 2),
+                        4 => paeth(a, up, cc),
+                        else => unreachable,
+                    };
+                }
+                prev = row;
+            }
+            off += ph * (row_bytes + 1);
         }
-        prev = row;
     }
 
     const out_channels: u8 = switch (color) {
@@ -2415,41 +2790,20 @@ fn decodePng(gpa: Allocator, bytes: []const u8) Error!DecodedPng {
     if (trns) |t| if (color == .grey or color == .rgb) {
         for (0..t.len / 2) |j| key[j] = std.mem.readInt(u16, t[j * 2 ..][0..2], .big) & mask;
     };
-    for (0..h) |y| {
-        const row = raw[y * (row_bytes + 1) + 1 ..][0..row_bytes];
-        for (0..w) |x| {
-            const p = y * w + x;
-            switch (color) {
-                .grey => {
-                    const v = pngSample(row, depth, x);
-                    col[p] = pngTo8(v, depth);
-                    if (alpha) |a| a[p] = if (v == key[0]) 0 else 255;
-                },
-                .grey_alpha => {
-                    col[p] = pngTo8(pngSample(row, depth, 2 * x), depth);
-                    alpha.?[p] = pngTo8(pngSample(row, depth, 2 * x + 1), depth);
-                },
-                .rgb, .rgba => {
-                    const k: usize = pngChannels(color);
-                    var same = true;
-                    for (0..3) |j| {
-                        const v = pngSample(row, depth, k * x + j);
-                        col[p * 3 + j] = pngTo8(v, depth);
-                        same = same and v == key[j];
-                    }
-                    if (color == .rgba) {
-                        alpha.?[p] = pngTo8(pngSample(row, depth, 4 * x + 3), depth);
-                    } else if (alpha) |a| a[p] = if (same) 0 else 255;
-                },
-                .palette => {
-                    const idx = pngSample(row, depth, x);
-                    const pal = palette.?;
-                    if (idx >= pal.len / 3) return error.BadImage;
-                    col[p * 3 ..][0..3].* = pal[idx * 3 ..][0..3].*;
-                    if (alpha) |a| a[p] = if (idx < trns.?.len) trns.?[idx] else 255;
-                },
+    var off: usize = 0;
+    for (passes) |ps| {
+        const pw = ps.width(w);
+        const ph = ps.height(h);
+        if (pw == 0 or ph == 0) continue;
+        const row_bytes = (pw * bits_pp + 7) / 8;
+        for (0..ph) |py| {
+            const row = raw[off + py * (row_bytes + 1) + 1 ..][0..row_bytes];
+            for (0..pw) |px| {
+                const p = (ps.y0 + py * ps.dy) * w + ps.x0 + px * ps.dx;
+                try pngPixel(color, depth, row, px, p, col, alpha, palette, trns, key);
             }
         }
+        off += ph * (row_bytes + 1);
     }
     return .{ .width = info.width, .height = info.height, .channels = out_channels, .color = col, .alpha = alpha };
 }
@@ -2802,5 +3156,6 @@ test {
     _ = @import("tagged_tests.zig");
     _ = @import("features_tests.zig");
     _ = @import("png_tests.zig");
+    _ = @import("pattern_tests.zig");
     _ = @import("fuzz_test.zig");
 }

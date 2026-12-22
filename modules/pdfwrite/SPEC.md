@@ -6,9 +6,9 @@
 
 **Scope:** core — krilla and pdf-writer (Rust, typst; the closest models), libharu (C) (surveyed 2026-12-22)
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (888/901, 13 eq) · src 4be4478d9976443b
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1020/1040, 20 eq) · src 79b32fb8379cbbe9
 
-**Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging and PNG input included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole) · ct n/a — a document for people to read
+**Hardening:** fuzz 2026-12-22 (1,000,000-run driver verdict clean, tagging and PNG input included: PDFWRITE_FUZZ `pdfwrite-calls`: any calls with numbers at their limits give an error or a whole document, tagged documents with every painting inside one marked-content sequence and the structure agreeing with the page; any bytes as a JPEG; PNG files of every colour type and depth, a third of them interlaced and some animated, valid and broken in a chunk, CRC, length, order or size: a valid one is never refused, a broken one gives `BadImage`, and the document stays whole) · ct n/a — a document for people to read
 
 **Performance:** not measured
 
@@ -47,7 +47,7 @@ README read states it for another library: *inferred*); **PDF/A-3 with attached 
 PDF and PDF/UA-1, each checked against veraPDF by a script of ours** (krilla's README lists validated PDF/A and PDF/UA exports, printpdf a
 preflight subset of them; printpdf has the e-invoice schemas, so that part is parity); CFF **and** TrueType fonts through one
 subsetter; the page's text is searchable and copyable in any script. · **Where we are behind** (the Backlog items):
-no alpha or luminosity masks, no tiling patterns or sweep gradients,
+no alpha or luminosity masks, no sweep gradients or uncoloured patterns,
 no kerning (gopdf, fpdf2, pdfkit), no annotations beyond links, no colour fonts, no PDF/A-1 and -2 (krilla, printpdf). **Where we
 stay out on purpose:** encryption, forms, reading, layout, standard fonts, signatures, SVG, CMYK (see the end).
 
@@ -115,13 +115,32 @@ kerning, reading or changing PDF files, encryption, forms, PDF/A-1 and -2 (see B
   `cHRM` and the other ancillary chunks are read for their CRC and **ignored**: the picture is drawn as
   DeviceGray/DeviceRGB, as a JPEG is. **Refused** (`BadImage`, no new error): a bad signature, chunk, CRC or
   chunk order (PLTE and tRNS before the first IDAT, the IDAT chunks in one run, nothing behind IEND), an unknown
-  critical chunk, interlacing (Adam7), animation (`acTL`, `fcTL`, `fdAT`: the whole file is refused, not shown as
-  its default image), a palette entry or index that does not exist, an invalid depth for the colour type, data
-  that is not exactly `height * (1 + ceil(width * channels * depth / 8))` bytes inflated (the buffer is allocated
-  to that size and read to its end plus one byte, so a decompression bomb costs that and no more), bytes after
+  critical chunk, a palette entry or index that does not exist, an invalid depth for the colour type, an interlace
+  method other than 0 and 1, data that is not exactly the size the header gives (below) inflated (the buffer is
+  allocated to that size and read to its end plus one byte, so a decompression bomb costs that and no more), bytes after
   the zlib stream, a wrong Adler-32, and **more than 16384 pixels on a side or 2^24 pixels in all**
   (`png_max_side`, `png_max_pixels`; the most one call holds is 128 MiB inflated for a 4096 by 4096 picture at 16
-  bits RGBA, besides the 8 bit planes). `pngInfo` gives the header's size, depth and colour type without decoding.
+  bits RGBA, besides the 8 bit planes). `pngInfo` gives the header's size, depth, colour type and whether it is interlaced
+  without decoding.
+- **Interlaced (Adam7) and animated PNG (2026-12-22).** *Adam7* (W3C PNG 3rd edition, 8.2): interlace method 1 stores seven
+  reduced images (passes), pass 1 the pixels at x = 0 mod 8, y = 0 mod 8, then (4, 0) step (8, 8), (0, 4) step (4, 8), (2, 0)
+  step (4, 4), (0, 2) step (2, 4), (1, 0) step (2, 2), (0, 1) step (1, 2): `(start x, start y, step x, step y)` is the
+  table `adam7` in `root.zig`. A pass has `ceil((w - x0) / dx)` pixels in each of `ceil((h - y0) / dy)` rows, and none at
+  all (no row, no filter byte) when either count is 0, as for the passes of a 1 pixel wide image. Each non empty pass is
+  its own run of rows, a filter byte and `ceil(pass width * channels * depth / 8)` bytes, **filtered on its own**: the
+  first row of a pass has no "row above" and the `bpp` of the Sub and Paeth filters is the file's (at least 1 byte),
+  not the pass's. The decoder undoes the filters pass by pass, in place, then every pixel goes to its place of the 8 bit
+  planes (`pngPixel`, the code a plain image uses too, one pixel at a time), so every colour type and depth works and
+  `tRNS` keys, palette bounds and alpha are checked as for a plain file. **The bomb bound is exact:** the inflated size
+  is the sum over the non empty passes (not the plain image's size, which is smaller by the filter bytes and padding
+  the passes add), the buffer is that size and read one byte past it, so an interlaced file costs what its header says
+  and no more; the pixel limits above apply to the whole picture. Method 0 and 1 are the only ones the standard has (a 2
+  is `BadImage`). *APNG* (`acTL`, `fcTL`, `fdAT`; PNG 3rd edition 4.7, "Animation"): a decoder that does not animate
+  draws the default image, which is always the `IDAT` data (the first frame of the animation when an `fcTL` comes
+  before it, else a picture outside the animation; what browsers and Pillow show). These are
+  ancillary chunks, so they are read for their CRC and skipped like `gAMA`; `fdAT`, between or inside the `IDAT` run, still
+  breaks the run (refused, as any chunk there is); a file with no `IDAT` is refused as before, so an animation
+  consisting of `fdAT` alone gives no picture. The module draws no animation and never will: a PDF page is static.
 - **Strings for people** are ASCII literals when they can be, else UTF-16 with its mark.
 - **A bookmark's level** that skips some counts as one down: the tree has no holes.
 - **An empty document** gets one empty A4 page: viewers reject a document without pages.
@@ -184,8 +203,63 @@ attached XML is what its schema says; that extension schemas the caller wrote ar
   both turn the page with `1 0 0 -1 0 H cm` first, so a gradient's coordinates are the caller's (y down) and
   one gradient serves pages of any height. Colours are DeviceRGB, so PDF/A needs the output intent it
   already writes; no transparency is used.
-- **Not done:** shading patterns (`/Pattern`), meshes (types 4-7), function-based shadings (type 1),
+- **Not done:** shading patterns (`PatternType 2`: `sh` inside a clip does the same), meshes (types 4-7), function-based shadings (type 1),
   gradient strokes and text fills.
+
+## Tiling patterns (done 2026-12-22)
+
+`Document.beginPattern(PatternSpec)` starts a coloured tiling pattern (ISO 32000-1 8.7.3, `PatternType 1`,
+`PaintType 1`, `TilingType 1`); `Tile.finish()` gives its `PatternId`; `PathStyle.pattern` and `Page.fillPattern(rect, id)`
+fill with it.
+
+- **The cell is drawn with the calls of `Page`.** `beginPattern` returns a `Tile` whose `page` is a `Page` as wide and
+  high as the cell (`PatternSpec.width`, `height`: the `/BBox`, in points, y down from the cell's upper left): `fillRect`,
+  `path`, `ellipse`, `line`, `image`, `shade`/`fillShading`, `pushClip`, `pushGraphicsState` are the ones the page has, with the
+  same operators. The content stream is the page's content stream, so the pattern's stream is what a page of that size would
+  have been. Clips and graphics states left open close at `finish`.
+- **What a cell cannot hold (`BadPattern`)**: text (a font's object does not exist before `finish`, and the pattern's
+  resource dictionary is written when the pattern is first used), a link, a destination, a bookmark, a structure tag,
+  an artifact, and another pattern; `Page.end` on a cell. A refused call leaves the document as it was.
+- **Own resource dictionary, not the document's.** The pattern's stream has an inline `/Resources` listing only what the
+  cell's content names: the images (`/XObject`), shadings (`/Shading`) and graphics states (`/ExtGState`, the same entries
+  `finish` writes for the document). The document's one dictionary would have been a cycle (it lists the pattern) and
+  lists fonts the cell cannot use. The resource names are the document's (`/I3`, `/Sh0`, `/GS1`), so the cell's
+  content is byte for byte what the page would have written.
+- **Steps and matrix.** `x_step` and `y_step` (`/XStep`, `/YStep`; the cell's own size when null) are above 0: above the size
+  they leave gaps, below it cells overlap. `matrix` is the caller's, in the page's coordinates (y down, from the
+  upper left, as everywhere in the module): a point (x, y) of the cell, y down, is at (`a` x + `c` y + `e`, `b` x + `d` y + `f`)
+  of the page, y down. With the identity, the cell's upper left corner is the page's. A matrix that cannot be inverted
+  (`a d - b c` of 0) is `BadPattern`. **The lattice is fixed to the page, not to the path it fills** (the standard's
+  pattern space is the page's default space, 8.7.3.1): a rectangle at (50, 100) shows the cells that happen to lie there.
+- **Why one object for each page height.** The PDF matrix maps the cell's space (y up, from its lower left) to the page's
+  default space (y up from the page's lower left) and the module's y down coordinates are turned by the *page's* height.
+  So the dictionary's `/Matrix` is `[a -b -c d (c h + e) (H - d h - f)]` with `h` the cell's and `H` the page's height
+  (worked out: the cell is turned to y down by `y -> h - y`, the caller's matrix applied, the page turned back by
+  `y -> H - y`), and it lives in the stream's own dictionary, which cannot be shared between pages of different
+  heights. The definition is kept in memory (the cell's content, size, steps, matrix and resource indexes) and its object is
+  written when a page first fills with it, once for each distinct height (documents have one or two). The alternative,
+  patterns anchored to the page's lower left in the PDF's y up, would have broken "coordinates from the upper left".
+  Memory: the definitions are held until `finish`, like the tags are (the cell's content, usually a few hundred bytes).
+- **Deduplication.** A cell the same as one finished before (same content bytes, size, steps, matrix and resources) gets the
+  same `PatternId`, as an `/ExtGState` does; images and shadings are not deduplicated (each call writes one) and a cell that
+  names another image is another pattern. The resource names are `/P<n>` in the document's `/Pattern` dictionary, one for each
+  object.
+- **Fill operators.** `PathStyle.pattern` writes `/Pattern cs /P<n> scn` before the path and `f`/`f*`/`B`/`B*` as for a
+  colour (the colour of a stroke is set after, `RG`); a call with both `fill` and `pattern` is `BadPattern`, as is a
+  `PatternId` that is not this document's. `fillPattern` is a path of the rectangle's four sides. Strokes with a pattern
+  and text filled with one are not done.
+- **Tagged PDF and PDF/A-3.** The cell's content carries no marked content, even in a tagged document: the cell is how
+  the filled shape is painted, not content of its own, so no `BDC` and no MCID inside it (veraPDF `ua1` accepts it,
+  measured). The filling call is a drawing call like `path` is: one marked-content sequence, content of the open element or an
+  artifact (`Untagged` otherwise, before any pattern object is written). PDF/A-3: veraPDF 1.30.4 accepts patterns at
+  levels B, U, A and PDF/UA-1 for colours, images, a gradient and an opacity inside a cell (the cell's colours are
+  DeviceRGB/Gray against the output intent as everywhere); it looks inside the pattern's own resources (a blend mode that is no
+  name there is refused, 6.2.10) and does not check the pattern dictionary's own keys (measured: a pattern type 7, no
+  `/BBox`, no `/XStep` are all called compliant, so the claims about the dictionary are the tests').
+- **New error:** `BadPattern` (an addition to `Error`: BREAKING for an exhaustive `switch` on it).
+- **Not done:** uncoloured patterns (`PaintType 2`: a cell with no colour of its own, painted in a colour given at the
+  fill: Backlog), shading patterns (`PatternType 2`), strokes and text filled with a pattern, patterns inside patterns,
+  text in a cell, a cell's own `/Group` for transparency (the page's default is what veraPDF accepted).
 
 ## Tagged PDF and PDF/A-3 levels U and A (done 2026-12-22)
 
@@ -289,7 +363,7 @@ from the commit before this feature).
 
 Tagging: see the section above (`Untagged`, `BadTag`, `MissingAlt`, `UnmappedText`).
 Numbers must be finite and within ±10⁹ (`BadNumber`), text UTF-8 (`InvalidUtf8`), pixels must fit
-their size (`BadImage`), a JPEG be baseline or progressive, a PNG be one of the kinds above, whole and non-interlaced; a font is refused for `fontsubset`'s
+their size (`BadImage`), a JPEG be baseline or progressive, a PNG be one of the kinds above and whole; a font is refused for `fontsubset`'s
 reasons (a variable font, CFF2 outlines: `VariableFont`, `CffOutlines`). Widths and dashes are not negative and a dash is not all zeros; a date has its digits. What a call
 refuses for its arguments leaves the document as it was. After an error from the writer or
 the allocator, or of `finish`, the document can only be released. `popClip` without `pushClip` is
@@ -341,17 +415,31 @@ labels back (roman from page 1, `A-` from 3), poppler lists the destinations `st
 pdftoppm's pixels agree with the formulas of 11.3.5: blue at 0.5 multiplied over white is (127 127 237), over the red
 box (110 15 28); a round and a projecting square cap of a line 10 wide reach 5 points past its end.
 
-PNG input: `tools/verapdf_check.py` (with `tools/png_cases.py`) makes 25 PNGs, 20 written from the PNG specification by
+PNG input: `tools/verapdf_check.py` (with `tools/png_cases.py`) makes 35 PNGs, 29 written from the PNG specification by
 zlib and struct (grey at 1, 2, 4, 8 and 16 bits; RGB 8 and 16; palette 1, 2, 4 and 8, two with `tRNS`; grey with alpha and
 RGBA at 8 and 16; a grey and an RGB colour key; every row filtered with type y mod 5, the IDAT in two chunks, a `gAMA` chunk
-to be ignored) and 5 written by Pillow 12.1.1 (RGBA, LA, L, RGB, P with transparency; the expectation is Pillow's own
-reading of the file). The example draws them on a page (`example font out.pdf srgb.icc b no png file.png...`);
+to be ignored; **8 more of 9 by 9 pixels in Adam7**: grey 1, 8 and 16 bits, RGB 8 and 16, palette 4 bits with `tRNS`, grey with alpha
+8, RGBA 16, each pass filtered with its own types, so every pass of the seven is non-empty; **an APNG** whose second frame
+(`fcTL`, `fdAT`) is another picture, so showing it would fail) and 6 written by Pillow 12.1.1 (RGBA, LA, L, RGB, P with
+transparency, and an APNG of three frames; the expectation is Pillow's own reading of the file, the first frame). The example draws them on a page (`example font out.pdf srgb.icc b no png file.png...`);
 `pdftoppm` renders it at 72 dpi and the pixel at the middle of every source pixel is the source's colour over white
-(tolerance 4): all 25 cells hold, the 16 bit ones as the high-byte rounding says, and two negative controls (a cell compared
+(tolerance 4): all 35 cells hold, the 16 bit ones as the high-byte rounding says, and two negative controls (a cell compared
 with another's pixels) fail as they must. veraPDF 1.30.4: the page is compliant as `3b`, `3u`, `3a` and `ua1`, and an
 image of 3 bits a component is refused (6.2.8); qpdf finds no error. The generated files are also read by Pillow as the
 expectation says (8 bits and less; Pillow cuts 16 bits to the high byte and ignores the key of a 2 bit grey, which the
-script says). 16 bits a component were not tried in a PDF: the module writes 8.
+script says): Pillow reads the interlaced and animated files as the expectation, so a second reader agrees with the writer in
+`png_cases.py` (Pillow itself cannot write an interlaced PNG; the 8 interlaced files are ours). 16 bits a component were not tried in a PDF: the module writes 8.
+
+Tiling patterns: `tools/verapdf_check.py` makes the example's `patterns` page (a checker of cells of 20 points, cells of 10 every
+30 with a shift of 5, the checker turned a quarter, a cell holding a 2 by 2 picture, one a gradient, one a half see-through red)
+at levels B, U and A, and asks veraPDF 1.30.4 for `3b`, `3u`, `3a` and `ua1`: compliant, 0 failed rules (2026-12-22, DejaVu Sans;
+also with the contents uncompressed); qpdf finds no error. poppler's pixels at 21 places, worked out from the example's
+numbers and 8.7.3 (a cell's red square, blue square and empty corners; the lattice anchored to the page, 20 points on in x and in y;
+the shifted lattice with its gaps in x and y; the turned lattice, where (x, y) of the cell is at (-y, x), which an unturned
+lattice would fail; each pixel of the picture; the gradient along the cell at three places and again in the next cell; 50 % red over
+white, 255 128 128): all hold. The negative controls: three points that an unturned or another pattern would give differently,
+and veraPDF refusing a blend mode that is no name inside the pattern's own resources (6.2.10), so it does look in there (it does not
+look at the dictionary's keys: see "Tiling patterns").
 
 **Anchor grade:** class B · oracle MIXED
 
@@ -367,8 +455,10 @@ out of room. `src/fuzz_test.zig`: any calls, refused ones and pages given up amo
 of the documents are tagged, with tag and artifact calls among the rest: every painting operator is inside
 exactly one marked-content sequence, none nested, and the MCIDs of each page are the kids the structure tree
 and the parent tree hold for it. `src/png_tests.zig`: a PNG encoder written from the specification makes every colour type at every depth,
-alpha, `tRNS`, all five filters, split IDAT, and the chunk, CRC, truncation, size, bomb, order and limit refusals.
-`src/tagged_tests.zig`: the content, structure tree and parent tree written
+alpha, `tRNS`, all five filters, split IDAT, the same images interlaced (Adam7, 15 kinds by 9 sizes, each compared with the plain image; a 4 by 2 image whose passes are placed by hand; a size that leaves passes empty), an animated file, and the chunk, CRC, truncation, size, bomb, order and limit refusals.
+`src/pattern_tests.zig`: the dictionary, matrix and stream of a pattern worked out by hand (identity, scale and shift, a quarter turn),
+deduplication, one object for each page height, the cell's resources, every refusal (`BadPattern`, `BadNumber`, `Untagged`), a tagged
+document, same bytes for same calls, every allocation failing. `src/tagged_tests.zig`: the content, structure tree and parent tree written
 out by hand (ISO 32000-1 14.7-14.8), every refusal of tagging, the placement rules of lists and tables, links,
 a page given up, the levels in the XMP, the refusals of `init`, unmapped text, allocation failures.
 
@@ -441,6 +531,21 @@ in `paeth` (a tie between a and b means a == b, or the third distance is 0). Not
 dictionaries (compared whole), the allocation-failure paths (`checkAllAllocationFailures`), the test files. The table is
 the campaign's `verdicts.tsv`.
 
+**Mutation 2026-12-22 (delta: Adam7 and animated PNG, tiling patterns, 132/139, 7 eq).** The new code of `root.zig`:
+`PngPass` and the pass table, `pngPixel`, the interlace byte of `pngHeader`, the exact inflated size and the per-pass
+unfiltering and placement of `decodePng`; `PatternDef.same`, `Document.beginPattern` (each number and bound of the spec, the
+determinant), `patternUse` (one object per page height), the pattern object's dictionary and matrix, the `/Pattern`
+resources of `finish`, `Page.path` and `fillPattern` (each refusal, the colour operators), the resource lists and their
+sorting, `Tile.finish`. 15 survivors on the first run. Killed by new tests (`pattern_tests.zig`): a width, height or
+`y_step` of zero beside an explicit step, an id one past the last made, a later pattern found again as itself, the
+`/P<k>` names in the page's stream, and the height as the only difference between two cells (their content equal). Equivalent:
+the image, shading and state lists in `same` (each is a function of the content, whose resource names it holds), the
+`x_step`/`y_step` fallbacks in the validity check (only `> 0` is tested there and width and height are already checked; the
+stored value is resolved apart), and `w >= x0` / `h >= y0` in the pass size (both give 0 at the boundary). In the first
+build two mutants were fixed by hand: the fixed pass table is turned into a runtime function in the mutation copy (a
+`comptime` table cannot hold a runtime switch), and a mutant of the one-pass table avoids a dangling pointer to a
+temporary. The table is the campaign's `verdicts.tsv`.
+
 **Source re-pin 2026-12-22 (no run, `d24e70e59927f9ae` → `33e04cf979b05141`):** after the CFF delta the only
 changes under `src/` are the `meta.doc` string and a comment; no code the mutants covered changed.
 
@@ -476,16 +581,18 @@ meets soonest):
   2026-12-22 (see "Strokes, page labels, opacity and internal links"). Left out: **alpha and luminosity masks**
   (krilla; gopdf `SetTransparency`, printpdf), still only an image's alpha is expressed (soft mask). Effort M.
 - ~~**Internal links and named destinations**~~ — done 2026-12-22 (same section).
-- ~~**PNG input**~~ — done 2026-12-22 (see Design decisions, "PNG input"). Left out: interlaced (Adam7) and animated
-  files (refused), 16 bits a channel in the PDF (reduced to 8), gamma and colour profiles of the file (ignored).
-- **An animated PNG shown as its default image** (review 2026-12-22): PNG 3rd edition makes APNG part of the format,
-  and a decoder that does not animate shows the default image (`IDAT`; browsers, Pillow). `addPng` refuses the whole
-  file on `acTL`. Accepting it means skipping `acTL`, `fcTL` and `fdAT` (still CRC-checked) and drawing `IDAT`;
-  an `IDAT` that is not the first frame is still the default image. Effort XS.
-- Interlaced (Adam7) PNG input: the seven passes unfiltered and placed (libharu and Pillow read it). Effort S.
+- ~~**PNG input**~~ — done 2026-12-22 (see Design decisions, "PNG input"). Left out: 16 bits a channel in the PDF (reduced to 8),
+  gamma and colour profiles of the file (ignored); interlaced and animated files are done (below).
+- ~~**An animated PNG shown as its default image**~~ — done 2026-12-22 (see Design decisions, "Interlaced (Adam7) and
+  animated PNG").
+- ~~Interlaced (Adam7) PNG input~~ — done 2026-12-22 (same).
 - ~~**Stroke caps, joins and the miter limit** (`J`, `j`, `M`)~~ — done 2026-12-22 (same section).
-- **Tiling patterns** (`PatternType 1`; krilla, printpdf; pdfkit lists them as coming) and the sweep gradient (krilla);
-  today "Not done" under shadings. Effort M.
+- ~~**Tiling patterns** (`PatternType 1`; krilla, printpdf; pdfkit lists them as coming)~~ — done 2026-12-22 (see "Tiling
+  patterns"). Left out: **uncoloured patterns** (`PaintType 2`, krilla has them: a cell with no colour of its own,
+  painted in the colour of the fill; needs `scn` with components and an `/Pattern [/DeviceRGB]` colour space for the cell; veraPDF
+  was not asked), strokes and text filled with a pattern, text in a cell. Effort S each.
+- **The sweep gradient** (krilla; angular, a `ShadingType 1` function shading, or a mesh): today "Not done" under shadings.
+  Effort M.
 - ~~**Page labels** (`/PageLabels`)~~ — done 2026-12-22 (same section).
 - **Annotations beyond links** (notes, highlights, underlines; krilla, pdfkit, fpdf2, libharu): PDF/A needs an appearance
   stream for each, so it is not just a dictionary. Effort M.
@@ -497,7 +604,7 @@ meets soonest):
   README does not mention kerning or shaping).
 - ~~PDF/A-3 level U and A~~ — done 2026-12-22 (see "Tagged PDF and PDF/A-3 levels U and A").
 - ~~Tagged PDF for screen readers~~ — done 2026-12-22 (same section). Left out of it: custom types and `RoleMap`, `Caption`/`THead`/`TBody`, `Form`, `ActualText`, `RowSpan`/`ColSpan`.
-- ~~Rotated text, curves and gradients~~ — done 2026-12-22 (see "Curves, rotated text and gradients"). Left out of it: shading patterns (see tiling patterns above; `sh` inside a clip does the same), mesh shadings (types 4–7), function-based shadings (type 1), stroking with a gradient, CMYK or ICC stops.
+- ~~Rotated text, curves and gradients~~ — done 2026-12-22 (see "Curves, rotated text and gradients"). Left out of it: shading patterns (`sh` inside a clip does the same; tiling patterns are done), mesh shadings (types 4–7), function-based shadings (type 1), stroking with a gradient, CMYK or ICC stops.
 - ~~CFF fonts: embed `fontsubset`'s CID-keyed CFF subset as `/FontFile3` `/Subtype /CIDFontType0C` under a
   `CIDFontType0` descendant (Adobe-Identity-0).~~ **Done 2026-12-22** (see Design decisions, "CFF fonts").
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The adopted gaps are the items above; the rest:

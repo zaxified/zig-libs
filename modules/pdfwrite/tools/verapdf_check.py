@@ -284,4 +284,79 @@ with tempfile.TemporaryDirectory() as tmp:
     # a bit depth veraPDF knows to be none
     rejected("an image of 3 bits a component", patched(tmp, pd, "bpc", b"/BitsPerComponent 8", b"/BitsPerComponent 3", pd.count(b"/BitsPerComponent 8")), "3b")
 
+    # ── tiling patterns (the example's `patterns` page, page 3) ──────────────────
+    # Cells and positions are the example's; the expected colours are worked out from ISO 32000-1 8.7.3
+    # (the pattern matrix maps the cell to the page's default space; the lattice is anchored to the page).
+    pat = {}
+    for lv, name in (("b", "3b"), ("u", "3u"), ("a", "3a")):
+        pat[lv] = os.path.join(tmp, "pat%s.pdf" % lv)
+        subprocess.run([example, font, pat[lv], icc, lv, "no", "patterns"], check=True)
+        compliant(pat[lv], name, name)
+    compliant(pat["a"], "ua1", "ua")
+    praw = os.path.join(tmp, "patraw.pdf")
+    subprocess.run([example, font, praw, icc, "a", "raw", "patterns"], check=True)
+    compliant(praw, "ua1", "ua")
+    pdat = open(pat["b"], "rb").read()
+    claim("the patterns are in the file: six pattern streams in the resources, coloured, no uncoloured",
+          pdat.count(b"/PatternType 1 /PaintType 1 /TilingType 1") == 6 and b"/Pattern << /P0 " in pdat and b" /P5 " in pdat
+          and b"/PaintType 2" not in pdat)
+    code, out, err = run("qpdf", "--check", "--warning-exit-0", pat["a"])
+    claim("qpdf finds no error in the patterns file", code == 0 and "WARNING" not in out + err, out + err)
+    # veraPDF looks inside a pattern's own resources: a blend mode that is no name, in the first
+    # occurrence of `/ca 0.5` (the pattern's own ExtGState; the document's list comes later in the file)
+    # is refused (6.2.10), so the oracle can say no there
+    first_ca = pdat.index(b"/ca 0.5")
+    assert pdat.count(b"/ca 0.5") == 2 and b"/PatternType" in pdat[pdat.rindex(b" 0 obj", 0, first_ca):first_ca]
+    bad_pat = os.path.join(tmp, "bad_pattern.pdf")
+    open(bad_pat, "wb").write(pdat.replace(b"/ca 0.5", b"/BM /Xx", 1))
+    rejected("a blend mode that is none inside a pattern's own resources", bad_pat, "3b", "6.2.10")
+
+    def at3(path, x, y):
+        r = subprocess.run(["pdftoppm", "-f", "3", "-l", "3", "-r", "72", "-x", str(x), "-y", str(y), "-W", "1", "-H", "1", path],
+                           capture_output=True)
+        return tuple(r.stdout[-3:]) if r.returncode == 0 and len(r.stdout) >= 3 else None
+
+    RED, BLUE, WHITE = (255, 0, 0), (0, 0, 255), (255, 255, 255)
+    checks = [
+        # the checker, cells of 20 anchored at the page's upper left: (45,105) is 5,5 into a cell (red square),
+        # (55,115) is 15,15 (blue square), (55,105) and (45,115) are the empty corners
+        ("checker: red square of a cell", (45, 105), RED),
+        ("checker: blue square of a cell", (55, 115), BLUE),
+        ("checker: empty corner above the blue one", (55, 105), WHITE),
+        ("checker: empty corner below the red one", (45, 115), WHITE),
+        ("checker: the next cell starts 20 further (red at 65,105; 85,125)", (65, 105), RED),
+        ("checker: and one below (red at 45,125)", (45, 125), RED),
+        # cells of 10 at 5 + 30 k, 5 + 30 m: (250,130) is inside the cell k=8, m=4; (235,130) and (250,145) are gaps
+        ("gaps: a cell of the lattice shifted by (5, 5) with steps of 30", (250, 130), (0, 150, 0)),
+        ("gaps: between two cells in x", (235, 130), WHITE),
+        ("gaps: between two cells in y", (250, 145), WHITE),
+        # turned a quarter, (x, y) -> (-y, x): the cell's coordinates of a page point (X, Y) are (Y mod 20, -X mod 20)
+        ("turned: red square (395,505): 5, 5 into the turned cell", (395, 505), RED),
+        ("turned: blue square (385,515): 15, 15", (385, 515), BLUE),
+        ("turned: the corner that is red unturned is empty", (385, 505), WHITE),
+        # a 2 x 2 picture of 20 points: each pixel 10 points
+        ("image in a cell: red pixel", (45, 305), RED),
+        ("image in a cell: green pixel", (55, 305), (0, 255, 0)),
+        ("image in a cell: blue pixel", (45, 315), BLUE),
+        ("image in a cell: grey pixel", (55, 315), (128, 128, 128)),
+        ("image in a cell: the next cell repeats it", (65, 305), RED),
+        # 50 % red over white: 255, 127.5, 127.5
+        ("opacity in a cell: half red over white", (380, 310), (255, 128, 128)),
+    ]
+    for what, (x, y), want in checks:
+        got = at3(pat["b"], x, y)
+        claim("pixel: %s %s is %s" % (what, (x, y), want), near(got, want, 4), got)
+    # the gradient runs from red at the cell's left edge to blue at its right edge, along x 0..20
+    for x in (202, 210, 218):
+        t = (x + 0.5 - 200) % 20 / 20
+        want = (round(255 * (1 - t)), 0, round(255 * t))
+        got = at3(pat["b"], x, 305)
+        claim("pixel: gradient in a cell at x %d is the stop's blend %s" % (x, want), near(got, want, 14), got)
+    got = at3(pat["b"], 222, 305)
+    claim("pixel: the gradient starts again in the next cell (222: nearly red)", near(got, (round(255 * (1 - 2.5 / 20)), 0, round(255 * 2.5 / 20)), 14), got)
+    # the oracle must be able to say no: the turned cell is not what an unturned one would give
+    claim("negative control: (395,505) is not white as in an unturned lattice", not near(at3(pat["b"], 395, 505), WHITE, 40))
+    claim("negative control: (385,515) is not what the checker says at (55,115)'s opposite", not near(at3(pat["b"], 385, 515), RED, 40))
+    claim("negative control: the checker is not read as the gap pattern", not near(at3(pat["b"], 45, 105), (0, 150, 0), 40))
+
 sys.exit(1 if failed else 0)

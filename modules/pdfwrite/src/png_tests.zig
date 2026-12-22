@@ -139,21 +139,57 @@ const Spec = struct {
     trns: ?[]const u8 = null,
     filters: []const u8 = &.{0},
     parts: usize = 1,
+    /// Adam7: the samples (in image order) are cut into the seven passes.
+    interlace: bool = false,
 };
+
+/// The seven Adam7 passes (PNG 3rd edition, 8.2): start and step of x and y.
+const passes = [7][4]usize{
+    .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 },
+    .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 },
+};
+
+/// The inflated data of an interlaced image: each pass is its own small image.
+fn interlacedRows(s: Spec, per: usize, h: usize) ![]u8 {
+    var out: Bytes = .empty;
+    errdefer out.deinit(gpa);
+    for (passes, 0..) |ps, pi| {
+        var sub: std.ArrayList(u16) = .empty;
+        defer sub.deinit(gpa);
+        var pw: usize = 0;
+        var y = ps[1];
+        while (y < h) : (y += ps[3]) {
+            pw = 0;
+            var x = ps[0];
+            while (x < s.w) : (x += ps[2]) {
+                try sub.appendSlice(gpa, s.samples[(y * s.w + x) * per ..][0..per]);
+                pw += 1;
+            }
+        }
+        if (sub.items.len == 0) continue; // an empty pass has no data at all
+        const part = try rows(s.depth, s.ct, pw, sub.items, s.filters[pi % s.filters.len ..]);
+        defer gpa.free(part);
+        try out.appendSlice(gpa, part);
+    }
+    return out.toOwnedSlice(gpa);
+}
 
 fn encode(s: Spec) ![]u8 {
     var l: Bytes = .empty;
     errdefer l.deinit(gpa);
-    const raw = try rows(s.depth, s.ct, s.w, s.samples, s.filters);
-    defer gpa.free(raw);
     const per: usize = switch (s.ct) {
         0, 3 => 1,
         4 => 2,
         2 => 3,
         else => 4,
     };
+    const raw = if (s.interlace)
+        try interlacedRows(s, per, s.samples.len / (s.w * per))
+    else
+        try rows(s.depth, s.ct, s.w, s.samples, s.filters);
+    defer gpa.free(raw);
     try l.appendSlice(gpa, signature);
-    try ihdr(&l, s.w, @intCast(s.samples.len / (s.w * per)), s.depth, s.ct, 0);
+    try ihdr(&l, s.w, @intCast(s.samples.len / (s.w * per)), s.depth, s.ct, @intFromBool(s.interlace));
     try chunk(&l, "gAMA", &.{ 0, 1, 0x86, 0xa0 }); // ancillary: ignored
     if (s.plte) |p| try chunk(&l, "PLTE", p);
     if (s.trns) |p| try chunk(&l, "tRNS", p);
@@ -452,27 +488,156 @@ test "png: signature, header and dimensions" {
     try expectRefused(l.items);
 }
 
-test "png: interlaced and animated files are refused" {
-    for ([_]u8{ 1, 2 }) |il| {
-        var l: Bytes = .empty;
-        defer l.deinit(gpa);
+test "png: interlace method 2 and a bad interlaced stream are refused" {
+    var l: Bytes = .empty;
+    defer l.deinit(gpa);
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 1, 1, 8, 0, 2);
+    try idat(&l, "\x00\x07", 1);
+    try chunk(&l, "IEND", "");
+    try expectRefused(l.items);
+    // a 1x1 interlaced image has one pass: two rows of data are too many, none too few
+    for ([_][]const u8{ "\x00\x07\x00\x07", "" }) |raw| {
+        l.clearRetainingCapacity();
         try l.appendSlice(gpa, signature);
-        try ihdr(&l, 1, 1, 8, 0, il);
-        try idat(&l, "\x00\x07", 1);
+        try ihdr(&l, 1, 1, 8, 0, 1);
+        try idat(&l, raw, 1);
         try chunk(&l, "IEND", "");
         try expectRefused(l.items);
     }
-    for ([_][]const u8{ "acTL", "fcTL", "fdAT" }) |kind| {
-        var l: Bytes = .empty;
-        defer l.deinit(gpa);
-        try l.appendSlice(gpa, signature);
-        try ihdr(&l, 1, 1, 8, 0, 0);
-        try chunk(&l, "acTL", &.{ 0, 0, 0, 2, 0, 0, 0, 0 });
-        if (!std.mem.eql(u8, kind, "acTL")) try chunk(&l, kind[0..4], &.{ 0, 0, 0, 0 });
-        try idat(&l, "\x00\x07", 1);
-        try chunk(&l, "IEND", "");
-        try expectRefused(l.items);
-    }
+    // the data of a non-interlaced 3x3 image are the wrong size for an interlaced one
+    l.clearRetainingCapacity();
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 3, 3, 8, 0, 1);
+    try idat(&l, &[_]u8{ 0, 7, 7, 7, 0, 7, 7, 7, 0, 7, 7, 7 }, 1);
+    try chunk(&l, "IEND", "");
+    try expectRefused(l.items);
+    // a filter type 5 in a pass
+    l.clearRetainingCapacity();
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 1, 1, 8, 0, 1);
+    try idat(&l, "\x05\x07", 1);
+    try chunk(&l, "IEND", "");
+    try expectRefused(l.items);
+}
+
+test "png: interlaced images equal the plain ones, every colour type and depth, sizes with empty passes" {
+    const Kind = struct { ct: u8, depth: u8 };
+    const kinds = [_]Kind{
+        .{ .ct = 0, .depth = 1 },  .{ .ct = 0, .depth = 2 }, .{ .ct = 0, .depth = 4 },  .{ .ct = 0, .depth = 8 },
+        .{ .ct = 0, .depth = 16 }, .{ .ct = 2, .depth = 8 }, .{ .ct = 2, .depth = 16 }, .{ .ct = 3, .depth = 1 },
+        .{ .ct = 3, .depth = 2 },  .{ .ct = 3, .depth = 4 }, .{ .ct = 3, .depth = 8 },  .{ .ct = 4, .depth = 8 },
+        .{ .ct = 4, .depth = 16 }, .{ .ct = 6, .depth = 8 }, .{ .ct = 6, .depth = 16 },
+    };
+    const sizes = [_][2]usize{ .{ 1, 1 }, .{ 2, 1 }, .{ 1, 2 }, .{ 3, 3 }, .{ 5, 2 }, .{ 8, 8 }, .{ 9, 9 }, .{ 10, 3 }, .{ 17, 5 } };
+    const plte = [_]u8{ 255, 0, 0, 0, 255, 0, 0, 0, 255, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var prng: std.Random.DefaultPrng = .init(7);
+    for (kinds) |k| for (sizes) |sz| {
+        const per: usize = switch (k.ct) {
+            0, 3 => 1,
+            4 => 2,
+            2 => 3,
+            else => 4,
+        };
+        const limit: u32 = if (k.ct == 3) (@as(u32, 1) << @intCast(@min(k.depth, 3))) else if (k.depth == 16) 0x10000 else @as(u32, 1) << @intCast(k.depth);
+        const samples = try gpa.alloc(u16, sz[0] * sz[1] * per);
+        defer gpa.free(samples);
+        for (samples) |*v| v.* = @intCast(prng.random().uintLessThan(u32, limit));
+        const entries: usize = @min(@as(usize, 1) << @intCast(@min(k.depth, 3)), 8);
+        const spec: Spec = .{
+            .w = @intCast(sz[0]),
+            .depth = k.depth,
+            .ct = k.ct,
+            .samples = samples,
+            .plte = if (k.ct == 3) plte[0 .. entries * 3] else null,
+            .filters = &.{ 0, 1, 2, 3, 4, 4, 2 },
+        };
+        var plain_spec = spec;
+        plain_spec.filters = &.{0};
+        const plain = try encode(plain_spec);
+        defer gpa.free(plain);
+        var il_spec = spec;
+        il_spec.interlace = true;
+        const il = try encode(il_spec);
+        defer gpa.free(il);
+        errdefer std.debug.print("ct {d} depth {d} {d}x{d}\n", .{ k.ct, k.depth, sz[0], sz[1] });
+        const a = try roundtrip(plain);
+        defer a.deinit();
+        const b = try roundtrip(il);
+        defer b.deinit();
+        try testing.expectEqual(a.gray, b.gray);
+        try testing.expectEqualSlices(u8, a.color, b.color);
+        try testing.expectEqual(a.mask == null, b.mask == null);
+        if (a.mask) |m| try testing.expectEqualSlices(u8, m, b.mask.?);
+        try testing.expect((try pdf.pngInfo(il)).interlaced);
+        try testing.expect(!(try pdf.pngInfo(plain)).interlaced);
+    };
+}
+
+test "png: an interlaced image puts the seven passes where the standard says" {
+    // 4x2 grey 8 bit, pixel value = 10*y + x. Pass 1 holds (0,0); pass 2 none
+    // (x0 = 4 >= 4); pass 3 none (y0 = 4 >= 2); pass 4 (2,0); pass 5 none
+    // (y0 = 2); pass 6 (1,0) and (3,0); pass 7 the whole row y = 1.
+    const raw = [_]u8{
+        0, 0, // pass 1
+        0, 2, // pass 4
+        0, 1, 3, // pass 6
+        0, 10, 11, 12, 13, // pass 7
+    };
+    var l: Bytes = .empty;
+    defer l.deinit(gpa);
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 4, 2, 8, 0, 1);
+    try idat(&l, &raw, 1);
+    try chunk(&l, "IEND", "");
+    try expectImage(l.items, true, &.{ 0, 1, 2, 3, 10, 11, 12, 13 }, null);
+}
+
+test "png: an animated file is drawn as its default image" {
+    // acTL before IDAT, fcTL for the default image, a second frame's fcTL and fdAT after it.
+    var l: Bytes = .empty;
+    defer l.deinit(gpa);
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 2, 1, 8, 0, 0);
+    try chunk(&l, "acTL", &.{ 0, 0, 0, 2, 0, 0, 0, 0 });
+    try chunk(&l, "fcTL", &std.mem.zeroes([26]u8));
+    try idat(&l, "\x00\x01\x02", 1);
+    try chunk(&l, "fcTL", &std.mem.zeroes([26]u8));
+    try chunk(&l, "fdAT", &.{ 0, 0, 0, 1, 0xde, 0xad });
+    try chunk(&l, "IEND", "");
+    try expectImage(l.items, true, &.{ 1, 2 }, null);
+    // the default image is the IDAT, whichever frame it is
+    // (an fdAT between two IDAT chunks still breaks the run)
+    // a damaged animation chunk is refused as any chunk is
+    const bad = try gpa.dupe(u8, l.items);
+    defer gpa.free(bad);
+    const at = std.mem.find(u8, bad, "acTL").?;
+    bad[at + 4] ^= 1;
+    try expectRefused(bad);
+    const bad2 = try gpa.dupe(u8, l.items);
+    defer gpa.free(bad2);
+    bad2[std.mem.find(u8, bad2, "fdAT").? + 5] ^= 1;
+    try expectRefused(bad2);
+    // an animation without an IDAT is refused
+    l.clearRetainingCapacity();
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 2, 1, 8, 0, 0);
+    try chunk(&l, "acTL", &.{ 0, 0, 0, 1, 0, 0, 0, 0 });
+    try chunk(&l, "fcTL", &std.mem.zeroes([26]u8));
+    try chunk(&l, "fdAT", &.{ 0, 0, 0, 1, 0xde, 0xad });
+    try chunk(&l, "IEND", "");
+    try expectRefused(l.items);
+    // an fdAT inside the IDAT run breaks the run
+    const z = try zlib("\x00\x01\x02");
+    defer gpa.free(z);
+    l.clearRetainingCapacity();
+    try l.appendSlice(gpa, signature);
+    try ihdr(&l, 2, 1, 8, 0, 0);
+    try chunk(&l, "IDAT", z[0..4]);
+    try chunk(&l, "fdAT", &.{ 0, 0, 0, 1 });
+    try chunk(&l, "IDAT", z[4..]);
+    try chunk(&l, "IEND", "");
+    try expectRefused(l.items);
 }
 
 test "png: chunk order and critical chunks" {
@@ -796,7 +961,8 @@ test "png: each header rule refuses a file that is otherwise right" {
         .{ .ct = 5 },
         .{ .m = .{ 1, 0, 0 } }, // compression method
         .{ .m = .{ 0, 1, 0 } }, // filter method
-        .{ .m = .{ 0, 0, 1 } }, // interlace
+        .{ .m = .{ 0, 0, 2 } }, // interlace method 2
+        .{ .m = .{ 0, 0, 1 }, .ok = true }, // Adam7
         .{ .w = 0 },
         .{ .h = 0 },
         .{ .w = 16385 },
@@ -821,9 +987,9 @@ test "png: chunk rules, each on a file that is otherwise right" {
     const cases = [_]Case{
         .{ .before = &.{}, .ok = true },
         .{ .before = &.{.{ "tRNS", g2 }}, .ok = true },
-        .{ .before = &.{.{ "fcTL", "\x00\x00\x00\x00" }} }, // animation chunks alone
-        .{ .before = &.{.{ "fdAT", "\x00\x00\x00\x00" }} },
-        .{ .before = &.{.{ "acTL", "\x00\x00\x00\x02\x00\x00\x00\x00" }} },
+        .{ .before = &.{.{ "fcTL", "\x00\x00\x00\x00" }}, .ok = true }, // animation chunks are skipped
+        .{ .before = &.{.{ "fdAT", "\x00\x00\x00\x00" }}, .ok = true },
+        .{ .before = &.{.{ "acTL", "\x00\x00\x00\x02\x00\x00\x00\x00" }}, .ok = true },
         .{ .ct = 2, .before = &rgb_plte, .ok = true },
         .{ .ct = 2, .before = &(rgb_plte ++ rgb_plte) }, // two palettes
         .{ .ct = 2, .before = &.{ .{ "tRNS", "\x00\x00\x00\x00\x00\x00" }, .{ "PLTE", "\x01\x02\x03" } } }, // palette behind tRNS
