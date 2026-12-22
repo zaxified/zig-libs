@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests only, for the edges of virtual time; one unreleased
+  change to the disk-fault search bound is withdrawn.
+
 - **2026-12-22** — **BEHAVIOURAL (Fix):** no-panic sweep. Latencies, delays, timeouts, back-offs and clock jumps saturate instead of overflowing; `tcp_mss = 0` and retransmission intervals of zero no longer loop for ever (1 byte, 1 ms), and one segment is retransmitted at most 100 000 times. A positional write past the offset space is `error.FileTooBig`, a seek past it `error.Unseekable`. `partition` takes any number of hosts (the 256 limit was an assert); a host name over 253 bytes leaves the host unnamed (also an assert); a task's stack is at least 64 KiB and an impossible size is `OutOfMemory`.
 - **2026-12-16** — **NO CONSUMER-VISIBLE CHANGE:** a test pins that bytes queued after `shutdown(.recv)` are read before a pending reset (Linux, measured); behaviour as in the entry below.
 - **2026-12-16** — **Behaviour change** (TCP model as Linux, measured on loopback): a listener with `kernel_backlog = n` now holds `n + 1` pending connections before it drops the next SYN (it was `n`, and `0` counted as `1`); a FIN reaching a socket the application closed cleanly is ACKed instead of answered with a reset, so the peer's later read ends at end of stream without `error.ConnectionResetByPeer` (data for a closed socket, a close with unread data and a FIN after a host crash still reset); data arriving after `shutdown(.recv)` is queued and read before the end of stream instead of being dropped. Between equal-latency routes the one with fewer hops wins (unchanged, now specified and tested). Seeded runs that depend on the old behaviour differ.

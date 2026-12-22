@@ -167,7 +167,7 @@ test "panic sweep: the longest timeouts and retransmission intervals" {
     try testing.expectEqual(@as(usize, 0), down.got);
 }
 
-fn hugeOffset(io: Io, out: *?anyerror, seek: *?anyerror) !void {
+fn hugeOffset(io: Io, out: *?anyerror, seek: *?anyerror, stream: *?anyerror) !void {
     const f = try Io.Dir.cwd().createFile(io, "f", .{ .read = true });
     defer f.close(io);
     f.writePositionalAll(io, "abcd", top - 1) catch |e| {
@@ -176,6 +176,9 @@ fn hugeOffset(io: Io, out: *?anyerror, seek: *?anyerror) !void {
     try io.vtable.fileSeekTo(io.userdata, f, top - 1);
     io.vtable.fileSeekBy(io.userdata, f, 2) catch |e| {
         seek.* = e;
+    };
+    f.writeStreamingAll(io, "abcd") catch |e| {
+        stream.* = e;
     };
 }
 
@@ -186,11 +189,97 @@ test "panic sweep: a write past the end of the offset space, a seek past it" {
     const h = try sim.addHost(.{});
     var write_err: ?anyerror = null;
     var seek_err: ?anyerror = null;
-    try h.spawn(hugeOffset, .{ h.io(), &write_err, &seek_err });
+    var stream_err: ?anyerror = null;
+    try h.spawn(hugeOffset, .{ h.io(), &write_err, &seek_err, &stream_err });
     _ = sim.run();
     try testing.expectEqual(@as(usize, 0), h.failures);
     try testing.expectEqual(@as(?anyerror, error.FileTooBig), write_err);
     try testing.expectEqual(@as(?anyerror, error.Unseekable), seek_err);
+    try testing.expectEqual(@as(?anyerror, error.FileTooBig), stream_err);
+}
+
+fn stampServe(io: Io, sim: *Sim, port: u16, at: *u64) !void {
+    var server = try net.IpAddress.listen(&.{ .ip4 = .unspecified(port) }, io, .{});
+    defer server.deinit(io);
+    const s = try server.accept(io);
+    defer s.close(io);
+    var rbuf: [64]u8 = undefined;
+    var r = s.reader(io, &rbuf);
+    _ = r.interface.takeByte() catch return;
+    at.* = sim.now;
+}
+
+fn dropOne(io: Io, sim: *Sim, a: *Host, b: *Host, sent: *u64) !void {
+    try io.sleep(.fromMilliseconds(1), .awake);
+    const to = addr4(b, 80);
+    const s = try net.IpAddress.connect(&to, io, .{ .mode = .stream });
+    defer s.close(io);
+    var wbuf: [8]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    sim.net.armDrop(a.id, b.id);
+    sent.* = sim.now;
+    try w.interface.writeByte('y');
+    try w.interface.flush();
+    try io.sleep(.fromMilliseconds(100), .awake);
+}
+
+test "panic sweep: a retransmission interval of zero still takes time" {
+    var sim: Sim = undefined;
+    newSim(&sim, .{ .seed = 9, .net = .{ .tcp_rto_min_ns = 0, .tcp_rto_max_ns = 0 } });
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    try sim.link(a, b, .{ .latency_ns = 2 * ns_per_ms });
+    var sent: u64 = 0;
+    var got: u64 = 0;
+    try b.spawn(stampServe, .{ b.io(), &sim, 80, &got });
+    try a.spawn(dropOne, .{ a.io(), &sim, a, b, &sent });
+    _ = sim.runFor(ns_per_s);
+    // one lost copy, so the replacement interval, then the link
+    try testing.expectEqual(@as(u64, 3 * ns_per_ms), got - sent);
+}
+
+test "panic sweep: the longest latency is still a route" {
+    var sim: Sim = undefined;
+    newSim(&sim, .{ .seed = 10 });
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    try sim.link(a, b, .{ .latency_ns = top });
+    var seen: usize = 0;
+    try b.spawn(countDatagrams, .{ b.io(), 9, &seen });
+    try a.spawn(sendOne, .{ a.io(), addr4(b, 9) });
+    _ = sim.run();
+    try testing.expectEqual(@as(usize, 1), seen);
+}
+
+/// Connects just short of the end of virtual time, then writes closer to it.
+fn atTheEnd(io: Io, sim: *Sim, b: *Host, written: *bool) !void {
+    try io.sleep(.fromNanoseconds(top - 500 * ns_per_ms), .awake);
+    const to = addr4(b, 80);
+    const s = try net.IpAddress.connect(&to, io, .{ .mode = .stream });
+    defer s.close(io);
+    try io.sleep(.fromNanoseconds(top - sim.now - ns_per_ms), .awake);
+    var wbuf: [8]u8 = undefined;
+    var w = s.writer(io, &wbuf);
+    try w.interface.writeByte('y');
+    try w.interface.flush();
+    written.* = true;
+}
+
+test "panic sweep: a handshake and a segment at the end of virtual time" {
+    var sim: Sim = undefined;
+    newSim(&sim, .{ .seed = 11 });
+    defer sim.deinit();
+    const a = try sim.addHost(.{});
+    const b = try sim.addHost(.{});
+    try sim.link(a, b, .{ .latency_ns = 5 * ns_per_ms });
+    var out: Stream = .{};
+    var written = false;
+    try b.spawn(serve, .{ b.io(), 80, &out });
+    try a.spawn(atTheEnd, .{ a.io(), &sim, b, &written });
+    _ = sim.run();
+    try testing.expect(written);
 }
 
 test "panic sweep: more than 256 hosts in a partition, a name longer than any DNS name" {

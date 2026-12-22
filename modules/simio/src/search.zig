@@ -222,7 +222,7 @@ fn generate(gpa: Allocator, seed: u64, sim: *Sim, cfg: FaultConfig) anyerror!Tra
     const d = cfg.disk;
     if (d.max_events > 0 and hosts > 0 and (d.io_errors or d.bit_rot)) {
         var prng = netsim.Prng.init(seed ^ disk_salt);
-        const n = prng.below(d.max_events +| 1);
+        const n = prng.below(d.max_events + 1);
         for (0..n) |_| {
             const t = prng.belowWide(@max(cfg.schedule.horizon, 1));
             const host: u32 = @intCast(prng.below(hosts));
