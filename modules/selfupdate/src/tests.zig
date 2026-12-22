@@ -1899,6 +1899,35 @@ test "delta: the limit of 64 MiB is exact, on the new program and on the install
     }
 }
 
+/// An allocator that fails the one allocation `at` (counting from 0) and no other.
+const FailOnce = struct {
+    backing: std.mem.Allocator,
+    at: usize,
+    count: usize = 0,
+
+    fn allocator(f: *FailOnce) std.mem.Allocator {
+        return .{ .ptr = f, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn alloc(ctx: *anyopaque, len: usize, a: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        defer f.count += 1;
+        if (f.count == f.at) return null;
+        return f.backing.rawAlloc(len, a, ra);
+    }
+    fn resize(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) bool {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        return f.backing.rawResize(m, a, n, ra);
+    }
+    fn remap(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, n: usize, ra: usize) ?[*]u8 {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        return f.backing.rawRemap(m, a, n, ra);
+    }
+    fn free(ctx: *anyopaque, m: []u8, a: std.mem.Alignment, ra: usize) void {
+        const f: *FailOnce = @ptrCast(@alignCast(ctx));
+        f.backing.rawFree(m, a, ra);
+    }
+};
+
 test "delta: a failed allocation is an error, never a reason to fall back" {
     var t: Trial = undefined;
     try t.init();
@@ -1911,13 +1940,14 @@ test "delta: a failed allocation is an error, never a reason to fall back" {
     var failed: usize = 0;
     var delta_done: usize = 0;
     for (0..40) |k| {
-        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = k });
-        u.gpa = failing.allocator();
+        // each allocation of the download in turn fails alone, the others go through: a
+        // fallback to the whole file would then succeed, and must not be what happens
+        var once: FailOnce = .{ .backing = testing.allocator, .at = k };
+        u.gpa = once.allocator();
         defer u.gpa = testing.allocator;
         if (u.downloadVia(&offer, null)) |via| {
             try testing.expectEqual(selfupdate.Via.delta, via);
             delta_done += 1;
-            try t.tmp.dir.deleteFile(io, "app/shop.new");
         } else |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             failed += 1;
@@ -1927,6 +1957,24 @@ test "delta: a failed allocation is an error, never a reason to fall back" {
     }
     // (the sweep passes every allocation of the download, and goes on past the last one)
     try testing.expect(failed > 3 and delta_done > 0);
+}
+
+test "delta: a base far back in the window is reached" {
+    var t: Trial = undefined;
+    try t.init();
+    defer t.deinit();
+    // the new program is the first 100000 bytes of a 3 MB one: only a window as large as old + new finds them
+    const old = try xorshift(t.a(), 11, 3 << 20);
+    const new = try t.a().dupe(u8, old[0..100_000]);
+    new[5000] ^= 1;
+    try publishDelta(&t, .{ .old = old, .new = new }, false, false, 3);
+    var u = try t.updater("1.0.0");
+    defer u.deinit();
+    const offer = (try u.check(t.a())).?;
+    try testing.expectEqual(@as(usize, 1), offer.file.deltas.len);
+    try testing.expect(offer.file.deltas[0].stored_size < 1000);
+    try testing.expectEqual(selfupdate.Via.delta, try u.downloadVia(&offer, null));
+    try testing.expectEqualSlices(u8, new, try t.read("app/shop.new"));
 }
 
 test "delta: a base that is not a hash is skipped, an empty installed file takes no patch" {
@@ -1976,6 +2024,20 @@ test "delta: publish: a tiny program, the margin against the stored file, the na
         try t.write("built-1.1.0", try payload(t.a(), 200_000));
         const from = try t.a().dupe([]const u8, &.{try t.a().print("{s}/built-1.0.0", .{t.root})});
         r.files = try t.a().dupe(selfupdate.Release.Built, &.{.{ .target = "x86_64-linux", .path = r.files[0].path, .from = from, .zstd = true }});
+        r.zstd_level = 3;
+        try t.publishWith(&t.key, &r);
+        try testing.expect(std.mem.find(u8, try t.read("source/manifest.json"), "deltas") == null);
+    }
+    {
+        // an empty earlier file is no base, even where a patch from it would pay
+        var t: Trial = undefined;
+        try t.init();
+        defer t.deinit();
+        try t.write("built-empty", "");
+        var r = try t.release("1.1.0");
+        try t.write("built-1.1.0", try payload(t.a(), 200_000));
+        const from = try t.a().dupe([]const u8, &.{try t.a().print("{s}/built-empty", .{t.root})});
+        r.files = try t.a().dupe(selfupdate.Release.Built, &.{.{ .target = "x86_64-linux", .path = r.files[0].path, .from = from }});
         r.zstd_level = 3;
         try t.publishWith(&t.key, &r);
         try testing.expect(std.mem.find(u8, try t.read("source/manifest.json"), "deltas") == null);
