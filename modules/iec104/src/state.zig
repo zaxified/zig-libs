@@ -215,14 +215,14 @@ pub const Connection = struct {
     pub fn beginConnect(self: *Connection, now: u64) void {
         self.resetLink();
         self.state = .connecting;
-        self.t0_deadline = now + self.cfg.t0_ms;
+        self.t0_deadline = now +| self.cfg.t0_ms;
     }
 
     /// The TCP connection is up. Data transfer is still stopped.
     pub fn onTcpConnected(self: *Connection, now: u64) void {
         self.state = .stopped;
         self.t0_deadline = null;
-        self.t3_deadline = now + self.cfg.t3_ms;
+        self.t3_deadline = now +| self.cfg.t3_ms;
     }
 
     /// The TCP connection went away; everything resets. Sequence numbers are
@@ -281,7 +281,7 @@ pub const Connection = struct {
         if (self.sendWindowFull()) return error.SendWindowFull;
 
         const ctl = apci.Control{ .i = .{ .send_seq = self.send_seq, .recv_seq = self.recv_seq } };
-        if (self.outstanding() == 0) self.t1_i_deadline = now + self.cfg.t1_ms;
+        if (self.outstanding() == 0) self.t1_i_deadline = now +| self.cfg.t1_ms;
         self.send_seq +%= 1;
         // An I-frame carries N(R), so it is itself an acknowledgement.
         self.noteAckSent();
@@ -316,7 +316,7 @@ pub const Connection = struct {
 
     fn armAct(self: *Connection, func: UFunction, now: u64) UFunction {
         self.pending_act = func;
-        self.t1_u_deadline = now + self.cfg.t1_ms;
+        self.t1_u_deadline = now +| self.cfg.t1_ms;
         return func;
     }
 
@@ -333,7 +333,7 @@ pub const Connection = struct {
     pub fn onFrame(self: *Connection, apdu: apci.Apdu, now: u64) Error!Event {
         if (self.state == .closed or self.state == .connecting) return error.NotConnected;
         // Any frame from the peer proves the link is alive: restart t3.
-        self.t3_deadline = now + self.cfg.t3_ms;
+        self.t3_deadline = now +| self.cfg.t3_ms;
 
         switch (apdu.control) {
             .i => |f| {
@@ -349,7 +349,7 @@ pub const Connection = struct {
                 self.recv_seq +%= 1;
                 self.unacked_rx += 1;
                 if (self.unacked_rx < self.cfg.w and self.t2_deadline == null) {
-                    self.t2_deadline = now + self.cfg.t2_ms;
+                    self.t2_deadline = now +| self.cfg.t2_ms;
                 }
                 return .{ .asdu = apdu.asdu };
             },
@@ -414,7 +414,7 @@ pub const Connection = struct {
             self.t1_i_deadline = null;
         } else {
             // Frames are still in flight; restart t1 for the new oldest one.
-            self.t1_i_deadline = now + self.cfg.t1_ms;
+            self.t1_i_deadline = now +| self.cfg.t1_ms;
         }
     }
 
@@ -455,7 +455,7 @@ pub const Connection = struct {
         }
 
         if (self.t3_deadline) |d| if (now >= d) {
-            self.t3_deadline = now + self.cfg.t3_ms;
+            self.t3_deadline = now +| self.cfg.t3_ms;
             if (self.pending_act == null) {
                 return .{ .send_u = self.armAct(.testfr_act, now) };
             }
@@ -851,4 +851,20 @@ test "nextDeadline reports the earliest armed timer" {
     try testing.expectEqual(@as(u64, 30), c.nextDeadline().?);
     _ = try c.onFrame(iframe(0, 1, "a"), 5); // arms t2 at 25, restarts t3 at 35
     try testing.expectEqual(@as(u64, 25), c.nextDeadline().?);
+}
+
+test "sweep: a clock at the top of the u64 range and a timeout of maxInt(u64) saturate the deadlines instead of overflowing" {
+    const never = std.math.maxInt(u64);
+    const cfg: Config = .{ .t0_ms = never, .t1_ms = never, .t2_ms = never - 1, .t3_ms = never };
+    // Every `now + tN_ms` of the connect, start and send paths, with the clock 3 ms from the top.
+    var c = try startedAt(.controlling, cfg, never - 3);
+    _ = try c.prepareI(never - 2);
+    _ = try c.prepareI(never - 2);
+    _ = try c.onFrame(sframe(1), never - 1); // an acknowledgement with one frame still outstanding restarts t1
+    _ = try c.onFrame(iframe(0, 1, &.{}), never - 1); // a received I-frame arms t2
+    _ = c.tick(never - 1);
+    _ = try c.sendTestFrame(never);
+    // An idle link at the last millisecond: t3 fires, a TESTFR act is sent and the next t3 saturates.
+    var idle = try startedAt(.controlling, .{ .t0_ms = never, .t1_ms = never, .t2_ms = never - 1, .t3_ms = never }, never - 3);
+    _ = idle.tick(never);
 }

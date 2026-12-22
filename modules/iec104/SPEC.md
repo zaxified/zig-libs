@@ -6,9 +6,9 @@
 
 **Scope:** core — lib60870 v2.4.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-15 (821/840, 19 eq) · src 2eccec4177a8e370
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (830/851, 21 eq) · src ba03ecedae4bd80b
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IEC104_FUZZ) · ct n/a — no authentication (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IEC104_FUZZ) · ct n/a — no authentication (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point: u64 timers saturate, a file of 4 GiB - 1 is FileLengthOutOfRange instead of a section-count overflow)
 
 **Performance:** not measured
 
@@ -267,6 +267,10 @@ boundaries, timer arm/clear points, the outstation's broadcast guard and reply q
   bits and frame edges, the redundancy table edges and activation counter, the largest file length, and transport read
   edges (largest length octet, coalesced frames, the empty-read spin guard, a canceled write).
 
+- **No-panic sweep 2026-12-22.** Every pub entry point of `apci`, `asdu`, `info`, `state`, `outstation`, `client`, `file`, `ft12`, `redundancy` and `transport` read against the sweep's list. Hostile frames were already safe (APCI length checks, bounded ASDU element counts, the fuzz harness). MEDIUM: `state.zig` added `cfg.t0_ms`..`t3_ms` (u64) to the caller's clock with plain `+` at eight sites, a safety panic or a wrap to "already expired" for a timeout of `maxInt(u64)` ("never"); all are `+|` now. MEDIUM: `file.Sender.begin` computed the section size from a u32 file length with `+ 254` and `+ sec_size - 1`, a safety panic for a file length near 4 GiB (a caller-supplied `Entry.length`); the arithmetic is u64 now and a length above the 24-bit file-length field is refused with `FileLengthOutOfRange` before it. The sweep tests fail without the fixes.
+
+- **Delta mutation 2026-12-22:** 11 mutants over the sweep diff (`state.zig` the eight `+|` as `+`; `file.zig` the u64 section arithmetic and the cap): 9 killed, 2 equivalent (`sections()` runs only after `begin` refused a file above 24 bits, so its u32 sum cannot overflow; the cap of the section size is above anything a 24-bit file length needs). The card carries the cumulative score.
+
 ## Threat model
 
 IEC 60870-5-104 is an **unauthenticated, unencrypted** protocol by design: anyone with a path to TCP
@@ -383,7 +387,7 @@ What a full IEC 60870-5-104 implementation has and this one does not (planned it
 
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `ft12.Framer.init` (`ft12.zig:277`) `std.debug.assert`s `buf.len >= max_frame_len`; a smaller buffer in ReleaseFast does not corrupt memory (the framer bounds-checks), but a frame larger than the buffer is never delivered.
 
 ## Anchoring
 
