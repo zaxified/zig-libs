@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING** (only for a program that switches exhaustively over `pgmigrate.Error` or `ScriptError`): both gain `error.UnknownPlaceholder`.
+  ADDED `Options.placeholders` (`pgmigrate.Placeholders`: `values` of `Placeholder{ name, value }`, `prefix` `${`, `suffix` `}`) and `pgmigrate.replacePlaceholders`: with
+  values passed, every `${name}` in a file is replaced (name without regard to ASCII case, a later value of the name wins, no escape, an unknown name is an
+  error before the first file runs, `Fault` names it) before it runs, and in `writeScript`'s text. Off when no value is passed: such a caller sees the same
+  bytes as before, so nothing else changes for it. The checksum of a versioned file stays that of the file as written (as Flyway's). An empty prefix or suffix
+  is `BadOption`.
 - **2026-12-22** — ADDED `Options.target` (`?u32`, default null; Flyway's `target`): `apply` stops after that version and `inspect` counts only what lies up to it.
   A target below the database's version, or 0, applies nothing and is no error; one past the list's end is the end. Additive: a new field with a default,
   no existing caller sees a change. Verified by `src/session_test.zig` (an in-memory server) and live in `tools/interop.zig`.

@@ -16,6 +16,14 @@
 //!   - the checksum is the SHA-256 of the text without the byte order mark and with every CRLF
 //!     as LF, hexadecimal;
 //!   - no panic, no leak.
+//!
+//! Harness `pgmigrate-placeholders`: `replacePlaceholders` over a text built from parts (literal
+//! pieces, uses of the values in any ASCII case, names without a value, a prefix with no suffix at
+//! the end), with one of four prefix/suffix pairs and 0 to 4 values (names repeated in other case:
+//! the last wins). The oracle builds the expected text while it builds the input: a replaced text
+//! is the literals and the values, nothing else; the first unknown name (or the rest after an
+//! unterminated prefix) is the error and its name; with no values the text comes back as it went
+//! in, `${` and all.
 
 const std = @import("std");
 const testing = std.testing;
@@ -223,7 +231,10 @@ test "fuzz: Migration.parse over drawn names and directives" {
 }
 
 test "fuzz driver: PGMIGRATE_FUZZ" {
-    try fuzz_driver.runAll(.{.{ fuzzParse, .{ .prefix = "PGMIGRATE_FUZZ", .name = "pgmigrate-parse" } }});
+    try fuzz_driver.runAll(.{
+        .{ fuzzParse, .{ .prefix = "PGMIGRATE_FUZZ", .name = "pgmigrate-parse" } },
+        .{ fuzzPlaceholders, .{ .prefix = "PGMIGRATE_FUZZ", .name = "pgmigrate-placeholders" } },
+    });
 }
 
 test "fuzz harness: 5000 seeds reach every label" {
@@ -238,6 +249,192 @@ test "fuzz harness: 5000 seeds reach every label" {
     }
     for (counts, 0..) |c, i| if (c == 0) {
         std.debug.print("reach: label {t} never hit in 5000 seeds\n", .{@as(Label, @fromBackingInt(@intCast(i)))});
+        return error.HarnessDoesNotReach;
+    };
+}
+
+// ---- placeholders ----------------------------------------------------------
+
+const PLabel = enum { off, replaced, empty_value, unknown, unterminated, override, custom_pair, error_then_text };
+
+var pcounts: [@typeInfo(PLabel).@"enum".field_names.len]usize = @splat(0);
+
+fn pmark(comptime l: PLabel) void {
+    pcounts[@backingInt(l)] += 1;
+    fuzz_driver.hit(@tagName(l));
+}
+
+const Pair = struct { prefix: []const u8, suffix: []const u8, lit: []const u8 };
+const pairs = [_]Pair{
+    .{ .prefix = "${", .suffix = "}", .lit = "ab \n${}\xc3\xa9" },
+    .{ .prefix = "{{", .suffix = "}}", .lit = "ab \n$@}\xc3\xa9" },
+    .{ .prefix = "@@", .suffix = "@@", .lit = "ab \n${}\xc3\xa9" },
+    .{ .prefix = "<", .suffix = ">", .lit = "ab \n${}@\xc3\xa9" },
+};
+
+const known_names = [_][]const u8{ "schema", "Empty", "a", "B_2", "wide" };
+const known_values = [_][]const u8{ "app", "", "${schema}", "\xc3\xa9\xe2\x82\xac", "}", "$", "@@x@@" };
+const unknown_names = [_][]const u8{ "zz", "", " x", "A b", "a${b", "schema ", "sch" };
+
+fn caseOf(gpa: std.mem.Allocator, name: []const u8, how: usize) ![]u8 {
+    const out = try gpa.dupe(u8, name);
+    for (out) |*ch| ch.* = switch (how) {
+        1 => std.ascii.toUpper(ch.*),
+        2 => std.ascii.toLower(ch.*),
+        else => ch.*,
+    };
+    return out;
+}
+
+pub fn fuzzPlaceholders(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
+    const pair = pairs[src.index(pairs.len)];
+    const custom = !std.mem.eql(u8, pair.prefix, "${");
+
+    // the values, in the order the caller gives them
+    var entries: std.ArrayList(pgmigrate.Placeholder) = .empty;
+    defer entries.deinit(gpa);
+    var owned: std.ArrayList([]u8) = .empty;
+    defer {
+        for (owned.items) |o| gpa.free(o);
+        owned.deinit(gpa);
+    }
+    var current: [known_names.len]?[]const u8 = @splat(null);
+    const nvalues: usize = if (src.index(8) == 0) 0 else 1 + src.index(4);
+    var overridden = false;
+    for (0..nvalues) |_| {
+        const ni = src.index(known_names.len);
+        const value = known_values[src.index(known_values.len)];
+        const name = try caseOf(gpa, known_names[ni], src.index(3));
+        try owned.append(gpa, name);
+        try entries.append(gpa, .{ .name = name, .value = value });
+        if (current[ni] != null) overridden = true;
+        current[ni] = value; // the last one wins
+    }
+    const p: pgmigrate.Placeholders = .{ .values = entries.items, .prefix = pair.prefix, .suffix = pair.suffix };
+
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    var want: std.ArrayList(u8) = .empty;
+    defer want.deinit(gpa);
+    var want_unknown: ?[]const u8 = null;
+    var used_empty = false;
+    var saw_unterminated = false;
+    var text_after_error = false;
+
+    var nparts = src.index(9);
+    while (nparts > 0) : (nparts -= 1) {
+        const last = nparts == 1;
+        switch (src.index(10)) {
+            0, 1, 2, 3 => {
+                // literal pieces; a `$` before a `{` would make a prefix of the default pair
+                var n = src.index(5);
+                while (n > 0) : (n -= 1) {
+                    var ch = pair.lit[src.index(pair.lit.len)];
+                    if (!custom and ch == '{' and text.items.len > 0 and text.items[text.items.len - 1] == '$') ch = 'a';
+                    if (std.mem.eql(u8, pair.prefix, "{{") and ch == '{') ch = 'a';
+                    try text.append(gpa, ch);
+                    if (want_unknown != null) text_after_error = true else try want.append(gpa, ch);
+                }
+            },
+            4, 5, 6 => {
+                const ni = src.index(known_names.len);
+                const name = try caseOf(gpa, known_names[ni], src.index(3));
+                defer gpa.free(name);
+                try text.appendSlice(gpa, pair.prefix);
+                try text.appendSlice(gpa, name);
+                try text.appendSlice(gpa, pair.suffix);
+                if (want_unknown != null) {
+                    text_after_error = true;
+                } else if (nvalues == 0) {
+                    try want.appendSlice(gpa, pair.prefix);
+                    try want.appendSlice(gpa, name);
+                    try want.appendSlice(gpa, pair.suffix);
+                } else if (current[ni]) |v| {
+                    try want.appendSlice(gpa, v);
+                    if (v.len == 0) used_empty = true;
+                } else {
+                    // the name as it is written, not as the table has it
+                    const dup = try gpa.dupe(u8, name);
+                    try owned.append(gpa, dup);
+                    want_unknown = dup;
+                }
+            },
+            7, 8 => {
+                const un = unknown_names[src.index(unknown_names.len)];
+                // a name that holds the pair's own characters is not for this pair
+                if (std.mem.find(u8, un, pair.suffix) != null or (std.mem.eql(u8, un, "a${b") and custom)) continue;
+                // a name that is one of the known ones, for a pair that has it
+                try text.appendSlice(gpa, pair.prefix);
+                try text.appendSlice(gpa, un);
+                try text.appendSlice(gpa, pair.suffix);
+                if (want_unknown != null) {
+                    text_after_error = true;
+                } else if (nvalues == 0) {
+                    try want.appendSlice(gpa, pair.prefix);
+                    try want.appendSlice(gpa, un);
+                    try want.appendSlice(gpa, pair.suffix);
+                } else {
+                    want_unknown = un;
+                }
+            },
+            else => {
+                if (!last) continue;
+                // a prefix with no suffix after it, at the end
+                const rest = ([_][]const u8{ "", "abc", "sch", "schema" })[src.index(4)];
+                try text.appendSlice(gpa, pair.prefix);
+                try text.appendSlice(gpa, rest);
+                saw_unterminated = true;
+                if (want_unknown != null) {
+                    text_after_error = true;
+                } else if (nvalues == 0) {
+                    try want.appendSlice(gpa, pair.prefix);
+                    try want.appendSlice(gpa, rest);
+                } else {
+                    want_unknown = rest;
+                }
+            },
+        }
+    }
+
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    defer out.deinit();
+    var got_name: []const u8 = "<unset>";
+    const res = pgmigrate.replacePlaceholders(&out.writer, text.items, p, &got_name);
+    if (want_unknown) |name| {
+        if (res) |_| return error.UnknownAccepted else |e| if (e != error.UnknownPlaceholder) return e;
+        if (!std.mem.eql(u8, got_name, name)) return error.UnknownNameWrong;
+        if (saw_unterminated and want_unknown != null and text_after_error == false) pmark(.unterminated) else pmark(.unknown);
+        if (text_after_error) pmark(.error_then_text);
+        return;
+    }
+    try res;
+    if (!std.mem.eql(u8, out.written(), want.items)) return error.TextWrong;
+    if (nvalues == 0) pmark(.off) else pmark(.replaced);
+    if (used_empty) pmark(.empty_value);
+    if (overridden) pmark(.override);
+    if (custom) pmark(.custom_pair);
+}
+
+fn fuzzPlaceholdersSmith(_: void, smith: *testing.Smith) !void {
+    try fuzzPlaceholders(testing.Smith, smith, testing.allocator);
+}
+
+test "fuzz: replacePlaceholders over drawn texts and values" {
+    try testing.fuzz({}, fuzzPlaceholdersSmith, .{});
+}
+
+test "fuzz harness: 5000 seeds reach every placeholder label" {
+    pcounts = @splat(0);
+    for (0..5000) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        var rng: fuzz_driver.Rng = .{ .r = prng.random() };
+        fuzzPlaceholders(fuzz_driver.Rng, &rng, testing.allocator) catch |err| {
+            std.debug.print("seed {d}: {t}\n", .{ seed, err });
+            return err;
+        };
+    }
+    for (pcounts, 0..) |c, i| if (c == 0) {
+        std.debug.print("reach: label {t} never hit in 5000 seeds\n", .{@as(PLabel, @fromBackingInt(@intCast(i)))});
         return error.HarnessDoesNotReach;
     };
 }

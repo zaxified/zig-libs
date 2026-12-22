@@ -26,6 +26,10 @@
 //! has to be idempotent) and `-- pgmigrate: compatible` (programs that do not
 //! know this version yet may go on working).
 //!
+//! `Options.target` stops `apply` after a version. `Options.placeholders`
+//! replaces `${name}` in the files with the caller's values before they run
+//! (Flyway's placeholders; the checksum stays that of the file as written).
+//!
 //! An applied file is never changed: a mistake is mended by the next one.
 
 const std = @import("std");
@@ -196,12 +200,73 @@ pub const Options = struct {
     /// Flyway); 0 applies nothing. A later `apply` without it (or with a higher
     /// one) goes on from where this one stopped.
     target: ?u32 = null,
+    /// Values for `${name}` in the files (Flyway's placeholders), replaced in the
+    /// text the server gets, before it runs. Empty (the default): the files go
+    /// to the server byte for byte, `${` and all.
+    placeholders: Placeholders = .{},
 
     pub const Observer = struct {
         ctx: ?*anyopaque = null,
         func: *const fn (ctx: ?*anyopaque, e: Event) bool,
     };
 };
+
+pub const Placeholder = struct {
+    /// Matched without regard to ASCII case (as Flyway does).
+    name: []const u8,
+    /// May be empty: the placeholder then disappears.
+    value: []const u8,
+};
+
+/// Flyway's placeholders. Once `values` holds anything, every `prefix name
+/// suffix` in a file has to name one of them (`error.UnknownPlaceholder`
+/// otherwise, in comments and strings too); a later entry overrides an earlier
+/// of the same name. A value is inserted as it is and not scanned again.
+/// There is no escape for a literal prefix (Flyway has none either): choose a
+/// prefix and suffix that the files do not hold.
+pub const Placeholders = struct {
+    values: []const Placeholder = &.{},
+    prefix: []const u8 = "${",
+    suffix: []const u8 = "}",
+
+    fn lookup(p: Placeholders, name: []const u8) ?[]const u8 {
+        var i = p.values.len;
+        while (i > 0) {
+            i -= 1;
+            if (std.ascii.eqlIgnoreCase(p.values[i].name, name)) return p.values[i].value;
+        }
+        return null;
+    }
+};
+
+pub const ReplaceError = std.Io.Writer.Error || error{
+    /// A `prefix name suffix` whose name has no value, or a prefix that no
+    /// suffix follows.
+    UnknownPlaceholder,
+};
+
+/// Writes `text` with its placeholders replaced. With no values the text is
+/// written as it is. On `UnknownPlaceholder`, `unknown` (if given) is set to
+/// the name (for a prefix without a suffix: the rest of the text).
+pub fn replacePlaceholders(w: *std.Io.Writer, text: []const u8, p: Placeholders, unknown: ?*[]const u8) ReplaceError!void {
+    if (p.values.len == 0 or p.prefix.len == 0 or p.suffix.len == 0) return w.writeAll(text);
+    var rest = text;
+    while (std.mem.find(u8, rest, p.prefix)) |at| {
+        try w.writeAll(rest[0..at]);
+        const after = rest[at + p.prefix.len ..];
+        const end = std.mem.find(u8, after, p.suffix) orelse {
+            if (unknown) |u| u.* = after;
+            return error.UnknownPlaceholder;
+        };
+        const value = p.lookup(after[0..end]) orelse {
+            if (unknown) |u| u.* = after[0..end];
+            return error.UnknownPlaceholder;
+        };
+        try w.writeAll(value);
+        rest = after[end + p.suffix.len ..];
+    }
+    try w.writeAll(rest);
+}
 
 /// The session that holds the advisory lock, as `pg_locks` and
 /// `pg_stat_activity` show it to the waiting one. A role that may not see
@@ -343,6 +408,16 @@ pub const Fault = struct {
         return f.message_buf[0..f.message_len];
     }
 
+    /// An unknown placeholder: the message is `prefix name suffix`, the sqlstate stays 00000.
+    fn setPlaceholder(f: *Fault, m: *const Migration, p: Placeholders, name: []const u8) void {
+        f.* = .{ .version = m.version };
+        var w: std.Io.Writer = .fixed(&f.message_buf);
+        w.writeAll(p.prefix[0..cut(p.prefix, w.buffer.len)]) catch {};
+        w.writeAll(name[0..cut(name, w.buffer.len - w.end)]) catch {};
+        w.writeAll(p.suffix[0..cut(p.suffix, w.buffer.len - w.end)]) catch {};
+        f.message_len = @intCast(w.end);
+    }
+
     fn set(f: *Fault, m: *const Migration, c: *const Conn) void {
         f.* = .{ .version = m.version };
         const se = c.serverError() orelse return;
@@ -400,6 +475,9 @@ pub const Error = pg.conn.CallError || pg.conn.RowsError || std.Io.Cancelable ||
     TransactionEnded,
     /// The history table holds something this module did not write.
     BadHistory,
+    /// `Options.placeholders` has values and a file to apply (or to write into
+    /// a script) holds a placeholder without one; `Fault` names it. Nothing was applied.
+    UnknownPlaceholder,
 };
 
 // ---- what the database has -------------------------------------------------
@@ -427,6 +505,10 @@ fn goalOf(o: *const Options, len: usize) usize {
 fn checkOptions(o: *const Options) Error!void {
     for ([_][]const u8{ o.table, o.component }) |s| {
         if (s.len == 0 or s.len > max_name or std.mem.findScalar(u8, s, 0) != null) return error.BadOption;
+    }
+    const p = o.placeholders;
+    if (p.values.len > 0) {
+        for ([_][]const u8{ p.prefix, p.suffix }) |s| if (s.len == 0) return error.BadOption;
     }
 }
 
@@ -697,8 +779,10 @@ pub fn apply(c: *Conn, migrations: []const Migration, o: Options, fault: ?*Fault
         .pending => {},
     }
     if (!p.may_apply) return error.NotOwner;
-    try createHistory(c, &p);
     const goal = goalOf(&o, migrations.len);
+    // every file that is to run has its placeholders before the first one runs
+    try checkPlaceholders(migrations[r.applied..goal], &o.placeholders, fault);
+    try createHistory(c, &p);
     for (migrations[r.applied..goal]) |*m| {
         try tell(&o, .{ .applying = m });
         const millis = try run(&s, &p, m, fault);
@@ -708,6 +792,34 @@ pub fn apply(c: *Conn, migrations: []const Migration, o: Options, fault: ?*Fault
         };
     }
     return @intCast(goal - r.applied);
+}
+
+fn checkPlaceholders(migrations: []const Migration, p: *const Placeholders, fault: ?*Fault) Error!void {
+    if (p.values.len == 0) return;
+    for (migrations) |*m| {
+        var sink: std.Io.Writer.Discarding = .init(&.{});
+        var name: []const u8 = "";
+        replacePlaceholders(&sink.writer, body(m.sql), p.*, &name) catch |e| switch (e) {
+            error.UnknownPlaceholder => {
+                if (fault) |f| f.setPlaceholder(m, p.*, name);
+                return error.UnknownPlaceholder;
+            },
+            error.WriteFailed => unreachable, // a discarding writer does not fail
+        };
+    }
+}
+
+/// The text of a file as the server gets it. `owned` is set when it is a copy.
+fn textOf(gpa: std.mem.Allocator, m: *const Migration, p: *const Placeholders, owned: *?[]u8) Error![]const u8 {
+    if (p.values.len == 0) return body(m.sql);
+    var out: std.Io.Writer.Allocating = .init(gpa);
+    errdefer out.deinit();
+    replacePlaceholders(&out.writer, body(m.sql), p.*, null) catch |e| switch (e) {
+        error.UnknownPlaceholder => return error.UnknownPlaceholder,
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    owned.* = try out.toOwnedSlice();
+    return owned.*.?;
 }
 
 fn createHistory(c: *Conn, p: *const Place) Error!void {
@@ -773,14 +885,17 @@ fn run(s: *Session, p: *const Place, m: *const Migration, fault: ?*Fault) Error!
 fn once(s: *Session, p: *const Place, m: *const Migration, t0: std.Io.Timestamp) Error!u32 {
     const c = s.c;
     try s.forFile();
+    var owned: ?[]u8 = null;
+    defer if (owned) |b| c.gpa.free(b);
+    const text = try textOf(c.gpa, m, &s.o.placeholders, &owned);
     if (m.transaction) {
         _ = try c.exec("BEGIN", .{});
-        try script(c, body(m.sql));
+        try script(c, text);
         if (c.transactionStatus() != .in_transaction) return error.TransactionEnded;
     } else {
         // the extended protocol takes one statement only, and that is what
         // runs outside a transaction
-        _ = try c.exec(body(m.sql), .{});
+        _ = try c.exec(text, .{});
     }
     const millis: u32 = @intCast(std.math.clamp(t0.durationTo(std.Io.Clock.awake.now(c.io)).toMilliseconds(), 0, std.math.maxInt(i32)));
     try record(c, p, s.o, m, millis);
@@ -826,7 +941,7 @@ pub fn baseline(c: *Conn, migrations: []const Migration, version: u32, o: Option
 
 // ---- a script --------------------------------------------------------------
 
-pub const ScriptError = std.Io.Writer.Error || ListError || error{BadOption};
+pub const ScriptError = std.Io.Writer.Error || ListError || error{ BadOption, UnknownPlaceholder };
 
 /// The versions after `applied` as a script for `psql -f`, for a customer
 /// whose administrator runs what he has read. Each one checks first that the
@@ -851,7 +966,8 @@ pub fn writeScript(w: *std.Io.Writer, migrations: []const Migration, applied: u3
         try writeLiteral(w, o.component);
         try w.print(") <> {d} THEN\n    RAISE EXCEPTION 'version {d} is expected before {d}_{s}';\n  END IF;\nEND $pgmigrate$;\n", .{ m.version - 1, m.version - 1, m.version, m.name });
         // (its last line may be a comment, or lack the semicolon)
-        try w.print("{s}\n;\n", .{body(m.sql)});
+        try replacePlaceholders(w, body(m.sql), o.placeholders, null);
+        try w.writeAll("\n;\n");
         try w.print("INSERT INTO {s} (component, version, name, checksum, compatible, app_version) VALUES (", .{table});
         try writeLiteral(w, o.component);
         try w.print(", {d}, '{s}', '{s}', {}, ", .{ m.version, m.name, m.checksum(), m.compatible });

@@ -51,6 +51,7 @@ switch (r.state) {
   program can say how it stands.
 - `Options.holder` names the session that holds the lock while `apply` or `baseline` waits for it (`error.Busy` after `Options.wait`): pid, application name, client address, when it connected, its state and the start of its query. The module does not log it.
 - `Options.target` (Flyway's `target`): `apply` stops after that version, `inspect` counts up to it; a later `apply` without it goes on. A target below the database's version, or 0, applies nothing (no error); past the list's end it is the end.
+- `Options.placeholders` (Flyway's `${name}`): with values passed, `${name}` in a file is replaced before it runs (any case, no escape: choose another `prefix` and `suffix` if a file holds `${` as text); a name without a value is `error.UnknownPlaceholder` before the first file runs and `Fault` names it. The checksum stays that of the file as written, so another value is no difference. Nothing passed: the files go through byte for byte.
 - `writeScript` gives what waits as a script for `psql`, for an administrator who runs it alone.
 
 ## Verify

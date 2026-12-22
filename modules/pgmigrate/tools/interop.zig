@@ -338,6 +338,38 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         check((try pgmigrate.inspect(c, &files, .{})).state == .current, "target: all done", .{});
     }
 
+    step("placeholders");
+    {
+        // Flyway's placeholders: the replaced text runs (in a transaction and outside one), the checksum is of the file as written
+        const c = try x.fresh("placeholders");
+        defer c.close();
+        const fs = pgmigrate.list(&.{
+            .{ .file = "0001_a.sql", .sql = "CREATE SCHEMA ${s};\nCREATE TABLE ${S}.t (id int, note text DEFAULT '${note}')" },
+            .{ .file = "0002_i.sql", .sql = "-- pgmigrate: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS t_${ix} ON ${s}.t (id)" },
+        });
+        const vals = [_]pgmigrate.Placeholder{ .{ .name = "s", .value = "app" }, .{ .name = "note", .value = "plain" }, .{ .name = "ix", .value = "id" } };
+        // one without a value stops the run before anything is done
+        expectErr(error.UnknownPlaceholder, pgmigrate.apply(c, &fs, .{ .placeholders = .{ .values = vals[0..2] } }, &fault), "an unknown placeholder");
+        check(fault.version == 2 and std.mem.eql(u8, fault.message(), "${ix}"), "unknown placeholder fault: {d} {s}", .{ fault.version, fault.message() });
+        check(try count(c, "SELECT count(*) FROM pg_namespace WHERE nspname = 'app'") == 0 and try count(c, "SELECT count(*) FROM pg_class WHERE relname = 'schema_history'") == 0, "unknown placeholder: something was done", .{});
+        check(try pgmigrate.apply(c, &fs, .{ .placeholders = .{ .values = &vals } }, &fault) == 2, "placeholders applied", .{});
+        check(try count(c, "SELECT count(*) FROM app.t") == 0, "the table of the replaced name", .{});
+        check(try count(c, "SELECT count(*) FROM pg_index WHERE indexrelid = 'app.t_id'::regclass AND indisvalid") == 1, "the index outside a transaction", .{});
+        check(try count(c, "SELECT count(*) FROM pg_attrdef d WHERE d.adrelid = 'app.t'::regclass AND pg_get_expr(d.adbin, d.adrelid) = '''plain''::text'") == 1, "a value in a string", .{});
+        var sums: [64]u8 = undefined;
+        const got = try textInto(c, &sums, "SELECT checksum FROM schema_history WHERE version = 1");
+        check(std.mem.eql(u8, got, &fs[0].checksum()), "the checksum is of the file as written: {s}", .{got});
+        // another value is no difference
+        const other = [_]pgmigrate.Placeholder{ .{ .name = "s", .value = "zz" }, .{ .name = "note", .value = "n" }, .{ .name = "ix", .value = "q" } };
+        check((try pgmigrate.inspect(c, &fs, .{ .placeholders = .{ .values = &other } })).state == .current, "another value: current", .{});
+        check(try pgmigrate.apply(c, &fs, .{ .placeholders = .{ .values = &other } }, &fault) == 0, "another value: nothing to do", .{});
+        // none passed: the text is the server's to read (`${` is a syntax error there)
+        const c2 = try x.fresh("placeholders_off");
+        defer c2.close();
+        expectErr(error.ServerError, pgmigrate.apply(c2, &fs, .{}, &fault), "no placeholders passed");
+        check(fault.version == 1 and std.mem.eql(u8, &fault.sqlstate, "42601"), "no placeholders: {d} {s}", .{ fault.version, fault.sqlstate });
+    }
+
     step("50 programs");
     {
         const c = try x.fresh("many");

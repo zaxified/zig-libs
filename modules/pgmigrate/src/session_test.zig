@@ -530,3 +530,82 @@ test "target: a failing file inside the target leaves the ones before it" {
     try testing.expectEqualSlices(u32, &.{1}, versionsOf(&rig, &buf));
     try testing.expectEqual(@as(usize, 0), rig.f.pending.items.len);
 }
+
+// ---- placeholders -----------------------------------------------------------
+
+const pl = pgmigrate.list(&.{
+    .{ .file = "0001_a.sql", .sql = "CREATE TABLE ${schema}.a (id int)" },
+    .{ .file = "0002_b.sql", .sql = "-- pgmigrate: no-transaction\nCREATE INDEX CONCURRENTLY IF NOT EXISTS ${name}_i ON ${schema}.a (id)" },
+});
+
+fn values(schema: []const u8, name: []const u8, buf: *[2]pgmigrate.Placeholder) pgmigrate.Placeholders {
+    buf.* = .{ .{ .name = "schema", .value = schema }, .{ .name = "NAME", .value = name } };
+    return .{ .values = buf };
+}
+
+test "placeholders: the replaced text runs, in a transaction and outside one; the checksum is of the file as written" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var vb: [2]pgmigrate.Placeholder = undefined;
+    const o: pgmigrate.Options = .{ .placeholders = values("app", "ix", &vb) };
+    try testing.expectEqual(@as(u32, 2), try pgmigrate.apply(rig.c, &pl, o, null));
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("CREATE TABLE app.a (id int)"));
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_i ON app.a (id)"));
+    try testing.expectEqual(@as(usize, 0), rig.f.ran("${"));
+    try testing.expectEqual(@as(u8, 'T'), rig.f.statusOf("CREATE TABLE app.a"));
+    try testing.expectEqual(@as(u8, 'I'), rig.f.statusOf("CREATE INDEX CONCURRENTLY"));
+    // Flyway's decision for a versioned migration: the checksum is of the resource, not of the replaced text
+    for (rig.f.history.items, 0..) |r, i| try testing.expectEqualStrings(&pl[i].checksum(), r.checksum);
+    // so another value is no difference, and nothing is applied again
+    var vb2: [2]pgmigrate.Placeholder = undefined;
+    const o2: pgmigrate.Options = .{ .placeholders = values("other", "zz", &vb2) };
+    try testing.expect((try pgmigrate.inspect(rig.c, &pl, o2)).state == .current);
+    try testing.expect((try pgmigrate.inspect(rig.c, &pl, .{})).state == .current);
+    try testing.expectEqual(@as(u32, 0), try pgmigrate.apply(rig.c, &pl, o2, null));
+    try testing.expectEqual(@as(usize, 0), rig.f.ran("other"));
+}
+
+test "placeholders: none passed, the file goes to the server as written" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    try testing.expectEqual(@as(u32, 2), try pgmigrate.apply(rig.c, &pl, .{}, null));
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("CREATE TABLE ${schema}.a (id int)"));
+    try testing.expectEqual(@as(usize, 1), rig.f.ran("${name}_i ON ${schema}.a"));
+}
+
+test "placeholders: an unknown one refuses the run before any file runs, and the fault names it" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var fault: pgmigrate.Fault = .{};
+    // the second file's `name` has no value: the first one does not run either
+    const o: pgmigrate.Options = .{ .placeholders = .{ .values = &.{.{ .name = "schema", .value = "app" }} } };
+    try testing.expectError(error.UnknownPlaceholder, pgmigrate.apply(rig.c, &pl, o, &fault));
+    try testing.expectEqual(@as(u32, 2), fault.version);
+    try testing.expectEqualStrings("${name}", fault.message());
+    try testing.expectEqualStrings("00000", &fault.sqlstate);
+    try testing.expectEqual(@as(usize, 0), rig.f.ran("CREATE TABLE"));
+    try testing.expectEqual(@as(usize, 0), rig.f.history.items.len);
+    try testing.expect(!rig.f.has_table);
+    // another prefix and suffix are in the message
+    const o2: pgmigrate.Options = .{ .placeholders = .{ .values = &.{.{ .name = "x", .value = "y" }}, .prefix = "${", .suffix = "}" } };
+    try testing.expectError(error.UnknownPlaceholder, pgmigrate.apply(rig.c, &pl, o2, &fault));
+    try testing.expectEqual(@as(u32, 1), fault.version);
+    try testing.expectEqualStrings("${schema}", fault.message());
+    // up to the target only: a later file's placeholder is not looked at yet
+    const o3: pgmigrate.Options = .{ .target = 1, .placeholders = .{ .values = &.{.{ .name = "schema", .value = "app" }} } };
+    try testing.expectEqual(@as(u32, 1), try pgmigrate.apply(rig.c, &pl, o3, &fault));
+}
+
+test "placeholders: a file that fails after the replacement rolls back with its row" {
+    var rig: Rig = .{};
+    try rig.open();
+    defer rig.close();
+    var vb: [2]pgmigrate.Placeholder = undefined;
+    rig.f.fail_on = "app.a";
+    var fault: pgmigrate.Fault = .{};
+    try testing.expectError(error.ServerError, pgmigrate.apply(rig.c, &pl, .{ .placeholders = values("app", "ix", &vb) }, &fault));
+    try testing.expectEqual(@as(usize, 0), rig.f.history.items.len + rig.f.pending.items.len);
+}

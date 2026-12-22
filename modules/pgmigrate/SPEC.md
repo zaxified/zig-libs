@@ -49,8 +49,8 @@ at once, against the real server); components in one table; **older programs ref
 author marks the file compatible**, with the mark kept in the history; the files checked at compile
 time; both divergence checks always on; the whole of it run against PostgreSQL 19 with 50 programs at
 once. **No speed claim:** a few statements at a program's start. · **Where we are behind:**
-no repeatable migrations, no migrations written as code, no placeholders (→ Backlog items; the target
-version is done, 2026-12-22).
+no repeatable migrations, no migrations written as code (→ Backlog items; the target version and the
+placeholders are done, 2026-12-22).
 
 ## What this module is, and what it is not
 
@@ -107,6 +107,30 @@ reading files or clocks for the caller, backups. **Not now:** other databases, a
   only when `failOnMissingTarget` is set (`MigrationInfoServiceImpl` lines 145-151 and 254-266; default off), and this module
   has no such switch (a caller that wants it compares with the list's length). The observer's `Stopped` is not raised
   after the last file of the target (there is nothing to stop before).
+- **Placeholders (2026-12-22, Flyway `${name}`).** `Options.placeholders` (`Placeholders`: `values`, `prefix` `${`, `suffix`
+  `}`). The caller passes the values; the text the server gets (and the text `writeScript` writes) has every
+  `prefix name suffix` replaced. Followed from Flyway's source (repository head `97a7cee`, read 2026-12-22,
+  `flyway-core/.../internal/parser/PlaceholderReplacingReader.java`, `.../resolver/sql/SqlMigrationResolver.java`):
+  - **Off when no value is passed** (`values` empty): the text goes through untouched, `${` and all, so a caller that
+    does not use the feature sees the bytes it saw before. (Flyway's replacement is on by default; here the empty list is the switch.)
+  - **Default prefix `${` and suffix `}`**, both settable (`PlaceholderReplacingReader` takes `prefix` and `suffix` from the configuration);
+    either of no bytes is `BadOption`.
+  - **An unknown placeholder is an error**, in comments and strings too, as in Flyway (`read()`, lines 201-203: "No value
+    provided for placeholder: <prefix><name><suffix>. Check your configuration!"): `error.UnknownPlaceholder`, `Fault.version` the
+    file, `Fault.message()` the `prefix name suffix` text. All the files `apply` is about to run are looked at **before the
+    first one runs** (Flyway reads each file when it runs it); a file above `Options.target` is not looked at. A prefix with
+    no suffix after it is the same error (Flyway reads to the end of the text and finds no such name).
+  - **Names are matched without regard to ASCII case** (Flyway's `CaseInsensitiveMap`, line 47); a later entry of the same
+    name wins (the map is filled in order); a name is not trimmed. An empty value makes the placeholder vanish (line 209).
+  - **A value is inserted as it is and not scanned again** (Flyway emits it character by character from `replacement`, lines 206-222).
+    A quote or a `$$` in a value is the caller's to mind; it is text, not an SQL literal.
+  - **No escape for a literal prefix.** Flyway has none (the reader has no escape branch; its two-character read-ahead happens
+    to leave `$${x}` alone, an artefact its documentation does not promise and this module does not copy). A file that holds
+    `${` as text needs another prefix and suffix.
+  - **The checksum is of the file as written** (the raw resource), for a versioned file. Flyway's `getChecksumForLoadableResource`
+    (SqlMigrationResolver lines 91-101) takes the checksum after replacement **only for a repeatable migration**
+    (`repeatable && placeholderReplacement`) and over the raw resource otherwise. So changing a value never makes
+    `differs` for a versioned file (the history keeps what ran, not the values), and the same file with other values is the same version.
 - **Settings.** A file runs with `statement_timeout` and `idle_in_transaction_session_timeout` off and
   with a short `lock_timeout`, so that it does not queue before everybody's queries; the caller's values
   and `search_path` are set again before every file and at the end.
@@ -176,9 +200,8 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
   migrations): a version whose body is a function that gets the connection inside the file's
   transaction, for a data fix that SQL alone cannot say. The checksum would be of a name or
   a version number the author gives. Effort M.
-- **Placeholders** (Flyway `${name}`, goose `ENVSUB`, tern templates): the caller passes values;
-  `${name}` in a file is replaced before it runs. Open question: the checksum over the text as
-  written, or after the substitution (Flyway's answer was not on the page read). Effort S to M.
+- ~~**Placeholders** (Flyway `${name}`, goose `ENVSUB`, tern templates)~~ — done 2026-12-22: `Options.placeholders`
+  (Design decisions; the checksum is of the text as written, for a versioned file).
 - ~~**A target version** (Flyway `target`, refinery, tern, golang-migrate)~~ — done 2026-12-22: `Options.target`
   (Design decisions).
 - ~~**Survey**~~ — done 2026-12-22 (`## Compared with`, Scope `core`). The four items above are the
