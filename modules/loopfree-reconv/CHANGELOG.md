@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix (BEHAVIOURAL):** trees of different size (a topology that changed
+  between two computations) are accepted by the FIB diff and update order, a missing node
+  counting as unreachable; `rankOf` returns null outside the schedule; delay and apply times
+  saturate. The fabric protocol reports `TooManyPendingUpdates` as a violation where it
+  asserted, and ignores a delivery to a node outside its table. `findFailing` with
+  `start > end` returns null.
 - **2026-12-16** — **FIX:** an allocation failure inside `shortestPathTree` no longer leaks the
   topology graph (`applyInitialFib`, `applyTopologyChange`; the graph is now freed on every path),
   and the shrinker no longer leaks the candidate complement when a replay inside `keeps` runs out
