@@ -70,7 +70,8 @@ programs on every user's computer, whoever has only the place cannot.**
 ### Compressed files
 
 `.{ .target = "x86_64-linux", .path = "dist/linux/billing", .zstd = true }` stores the file as
-`billing-1.5.0-x86_64-linux.zst` (one zstd frame with its checksum; `Release.zstd_level`, default 19) and
+`billing-1.5.0-x86_64-linux.zst` (one zstd frame with its checksum; `Release.zstd_level`, default 19; 3 in a build with
+`-Dprofile=small`, which has only zstd's fast strategies: publish from a full build) and
 the manifest marks it: `"encoding": "zstd", "stored_size": <bytes of the .zst>`. The program decodes it while it
 writes `<program>.new`.
 

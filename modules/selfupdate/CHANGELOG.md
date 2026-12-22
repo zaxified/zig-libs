@@ -5,6 +5,9 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL:** in a build without zstd's slower strategies (`-Dprofile=small`) `Release.zstd_level`
+  defaults to 3 (level 19 does not exist there, and `publish` of a compressed file or a patch always failed); a level the
+  build lacks is `error.LevelUnsupported`, no longer `WriteFailed`. Other builds: the default stays 19.
 - **2026-12-22** — **ADDITIVE:** delta updates. `Manifest.File` gets `deltas: []const Delta = &.{}` (new `Manifest.Delta`:
   `from_sha256`, `name`, `stored_size`), `Release.Built` gets `from: []const []const u8 = &.{}`; new `Updater.downloadVia`
   (answers the new enum `Via`; `download` is `downloadVia` without the answer), `max_deltas` (16), `max_delta_file`

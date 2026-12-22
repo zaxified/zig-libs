@@ -1402,7 +1402,24 @@ test "delta: a patch made by the zstd command (--patch-from) is applied" {
     try testing.expectEqualSlices(u8, p.new, try t.read("app/shop"));
 }
 
+test "publish: a zstd level this build leaves out is LevelUnsupported, for a file and for a patch" {
+    const plain: selfupdate.Release = .{ .app = "shop", .version = "1.1.0", .released = 0, .files = &.{} };
+    try testing.expectEqual(@as(i32, if (zstd.all_strategies) 19 else 3), plain.zstd_level);
+    // above the last level (22) in every build, 19 in one with the fast strategies only
+    for ([_]i32{ 23, if (zstd.all_strategies) 23 else 19 }) |level| {
+        for ([_]bool{ true, false }) |whole| {
+            var t: Trial = undefined;
+            try t.init();
+            defer t.deinit();
+            const p = try fixtureFiles(t.a());
+            try testing.expectError(error.LevelUnsupported, publishDelta(&t, p, whole, true, level));
+            try testing.expectError(error.FileNotFound, t.read("source/manifest.json"));
+        }
+    }
+}
+
 test "delta: publish makes the patch the zstd command makes, byte for byte, and the manifest names it" {
+    if (!zstd.all_strategies) return error.SkipZigTest; // level 19
     var t: Trial = undefined;
     try t.init();
     defer t.deinit();
