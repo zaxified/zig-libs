@@ -30,6 +30,8 @@
 //!     whose tailoring makes `i`/`I` differ are not drawn for this property);
 //!   - with `numeric`, zeros put before a leading number change nothing below
 //!     the identical strength;
+//!   - where the fast path for Latin text answers, the full path answers the same (also after a
+//!     shared prefix), and the sort keys of both paths are the same bytes;
 //!   - strings that share a prefix (the third string put before the first two,
 //!     and the first before the second) order as their sort keys do: `compare`
 //!     skips the shared bytes, the sort key never does;
@@ -43,7 +45,7 @@ const testkit = @import("testkit");
 const collate = @import("root.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder, common_prefix };
+const Label = enum { raw_bytes, mapped_bytes, pool_chars, invalid_utf8, tie_between_different_bytes, less, greater, equivalent_spellings, tailored_locale, unsupported_locale, shifted, numeric, leading_zeros, identical, case_property, case_first, backwards, case_level, max_variable, reorder, common_prefix, fast_latin, fast_latin_cut };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -342,6 +344,20 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     if (orderOf(std.mem.order(u8, keys[1], keys[2])) != orderOf(bd)) return error.SortKeyOrder;
     if (orderOf(std.mem.order(u8, keys[0], keys[2])) != orderOf(ad)) return error.SortKeyOrder;
 
+    // the fast path for Latin text answers as the full path where it answers, and writes the
+    // full path's sort keys (`test_hooks`)
+    for ([_][2][]const u8{ .{ a, b }, .{ b, d }, .{ a, d } }) |p| {
+        if (collate.test_hooks.latinCompare(c, p[0], p[1])) |fast| {
+            if (fast != collate.test_hooks.compareFull(c, p[0], p[1])) return error.FastLatinDiffers;
+            mark(.fast_latin);
+        }
+    }
+    for (strs, keys) |s, k| {
+        const full = try collate.test_hooks.sortKeyFull(c, gpa, s);
+        defer gpa.free(full);
+        if (!std.mem.eql(u8, full, k)) return error.FastLatinKeyDiffers;
+    }
+
     // the common-prefix skip of `compare` against the sort keys, which never skip: d ++ a against
     // d ++ b, and d ++ a against d ++ a ++ b
     {
@@ -360,6 +376,13 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
         if (orderOf(std.mem.order(u8, kpa, kpb)) != orderOf(c.compare(pa, pb))) return error.PrefixSkipOrder;
         if (orderOf(std.mem.order(u8, kpb, kpa)) != orderOf(c.compare(pb, pa))) return error.PrefixSkipOrder;
         if (orderOf(std.mem.order(u8, kpa, kpab)) != orderOf(c.compare(pa, pab))) return error.PrefixSkipOrder;
+        // the fast path after the cut
+        for ([_][2][]const u8{ .{ pa, pb }, .{ pa, pab } }) |p| {
+            if (collate.test_hooks.latinCompare(c, p[0], p[1])) |fast| {
+                if (fast != collate.test_hooks.compareFull(c, p[0], p[1])) return error.FastLatinDiffers;
+                if (d.len > 0) mark(.fast_latin_cut);
+            }
+        }
         if (d.len > 0 and a.len > 0 and b.len > 0) mark(.common_prefix);
     }
 
