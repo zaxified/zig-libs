@@ -41,8 +41,9 @@ published `Inspector` documentation, not its source. The Go libraries the backlo
 array/domain element resolution on the column; decoded type modifiers (`typmodOf`); exclusion
 constraints (sea-schema has them, `Inspector` has no method); text rules and a collation for a
 locale; names as bound values with `to_regclass` and a `has_schema_privilege` guard (no
-permission error halfway). · **Where we are behind:** no schema-wide (multi) read, no dependency order of tables
-(→ Backlog items); indexes, view definitions and the list of enum types were added 2026-12-21.
+permission error halfway); the keys of a schema in dependency order (`sortByReferences`) as a pure function. · **Where we are behind:** nothing
+of the Inspector's list that a form generator or a diff needs is left open (sequences wait for a consumer); the schema-wide read
+and the dependency order were added 2026-12-22, indexes, view definitions and the list of enum types 2026-12-21.
 
 ## What this module is, and what it is not
 
@@ -81,21 +82,26 @@ its own on top of this one; caching of answers — the consumer knows when its s
 - **One query per kind, not per column.** `describe` runs four: the relation, its columns, the
   enum labels of its enum columns (and of domains over enums), and its constraints, one row per
   constraint column (`unnest(conkey) WITH ORDINALITY`), grouped on the client in key order.
-- **Releases.** PostgreSQL 13 and later. Catalog columns that moved between releases
-  (`pg_database.daticulocale` → `datlocale`, `pg_collation.colliculocale` → `colllocale`, the
-  provider column added in 15) are read by name through `to_jsonb(row)`, so one query text
-  serves every release. `NOT NULL` constraints (in `pg_constraint` since 18, `contype` 'n') are
-  left out: nullability is the column's `not_null`.
-- **Type modifiers spelled out.** `typmodOf` decodes `atttypmod` for the types whose modifier a
-  form uses: character lengths (minus `VARHDRSZ`), numeric precision and scale (the scale an
-  11-bit signed field since 15), fractional-second precision, bit lengths. A domain column's
-  modifier is the domain's (`typtypmod`), read by its base type's name.
-- **Privileges are the session role's.** `has_column_privilege` and its siblings answer for
-  `current_user` and the memberships it inherits (not a `NOINHERIT` one), so `describe` after `SET ROLE` describes that role. `xmin`
-  is asked for by its attribute number: a view has none, and by name that is an error. Row-level
-  security is not in them: a policy depends on the row.
-- **Collation only when it differs.** `Column.collation` is set only when the column's
-  collation is not its type's default — a `COLLATE` the column itself carries.
+- **A schema is read with the same statements** (`describeSchema`, 2026-12-22). The three detail queries
+  filter by `= ANY($1::oid[])`, take the oids as one array parameter and return the relation's oid as a
+  trailing column; `describe` passes an array of one, `describeSchema` the oids of the relations its own
+  query (`schema_rels_sql`, the columns of `rel_sql`) found. The statement text and the row reading are the
+  same code, so "equals `describe` on each table" holds by construction and the oracle checks it anyway. Which
+  relations: tables, views, materialized views and foreign tables of the schema, partitions left out (as
+  `listTables`), no SELECT privilege needed (as `describe`), the system schemas included when named; a schema the
+  role has no USAGE on, an empty or a missing one: no tables. Ordered by name. Not a snapshot (as `describe`).
+- **Foreign-key order** (`sortByReferences`, 2026-12-22): a pure function over `[]Table`, SQLAlchemy's
+  `sort_tables_and_constraints` and `topological.sort_as_subsets` read from their source (`sql/ddl.py`,
+  `util/topological.py`, 2026-12-22). **Cycle rule followed:** SQLAlchemy moves **all** the foreign keys of
+  every table on a cycle to the list of keys added afterwards (`remaining_fkcs`), also that table's keys
+  to tables outside the cycle, to tables outside the input and its self reference, then sorts again; `cyclic`
+  is the same set (a table is on a cycle when it shares a strongly connected component of two or more tables
+  with another). It is not the smallest set that breaks the cycles (NP-hard in general) and
+  it is the same whatever the input order. A key of a table not on a cycle to itself is no edge and is not
+  reported; a key to a table outside the input is no edge. **Tie-breaking followed:** level by level
+  (every table whose remaining parents sit in earlier levels, together), within a level by the input order in
+  SQLAlchemy (its Inspector passes sorted names) and here by (schema, name) whatever the input order, so a shuffled
+  input gives the same answer. The reverse of `order` is the order to delete in.
 
 ## Limits and refusals
 
@@ -120,13 +126,22 @@ wrong join or a wrong order shows as a mismatch.
 ## Verification
 
 - `scripts/modtest pgcatalog` — modifiers, constraint grouping, the `Table` lookups.
-- `PGCATALOG_FUZZ=<runs> scripts/modtest pgcatalog --fresh` — the deterministic driver: `pgcatalog-typmod`
+- `PGCATALOG_FUZZ=<runs> scripts/modtest pgcatalog --fresh` — the deterministic driver: `pgcatalog-sort`
+  (`sortByReferences` on random graphs of up to nine tables: a permutation; every kept key goes parent before
+  child; the reported keys are all the keys of the tables on a cycle, by a reachability matrix written
+  in the harness; no cycle without them; the level-by-level order written again in the harness; a shuffled
+  input gives the same answer by name), `pgcatalog-typmod`
   (`typmodOf` against PostgreSQL's `atttypmod` encodings and a plain-arithmetic decoder), `pgcatalog-names`
   (`Name.parse` splits at the first dot and loses no byte; `isSerialDefault` is the `nextval(` prefix) and
   `pgcatalog-constraints` (generated constraint rows, ordered as the query orders them, group into exactly the
   constraints they describe; the `Table` lookups agree with a scan). The functions that query a server are
   out of the harness.
 - `zig build interop-pgcatalog` — the live oracle above; needs `podman` and the pinned image. `PGCATALOG_IMAGE=13` (any tag, or a full image reference) runs it against another release; the setup skips what a release lacks (a database with the ICU provider is 15+).
+- `zig build interop-pgcatalog` also checks `describeSchema` against `describe` of each of its tables (as the
+  owner and as two roles, in `public`, `sales`, a schema needing quotes, one without USAGE, `pg_catalog`, a missing and an
+  empty one) and `sortByReferences` on a schema with a 3-table cycle, a self reference and a child of the cycle: with
+  the reported keys dropped the server accepts a row per table inserted in the order and deleted in the reverse
+  order, and refuses a child before its parent.
 - The scripted-session tests (`src/scripted_test.zig`) run every catalog function over an in-memory `pg` transport that replays fixed result sets; the query texts stay with the live oracle.
 - The card's `**Audit:**` line is the current review/mutation state.
 
@@ -145,6 +160,8 @@ wrong join or a wrong order shows as a mismatch.
 
 **Mutation 2026-12-19 (delta: the privileges and the constraint's comment, 18/18).** Each `yes(…)` held true and held false, each comment dropped. Their query clauses were not mutated; `tools/interop.zig` asserts every privilege for an owner and for a role with single grants, against a live server.
 
+**Mutation 2026-12-22 (delta: `describeSchema`, its detail reading, `sortByReferences`; 81 mutants, 78 killed, 3 equivalent, 0 open).** 57 mutants of the Zig code (all of `order.zig`: the empty guard, both comparisons and the tie, the rank, the name key and its separator, first-of-a-name, the foreign-key and `references` filters, the self-reference guard, the compressed adjacency, every comparison and update of the Tarjan walk, the two-table component test, which keys are reported, the level loop; in `root.zig`: the empty guards of `describeSchema` and `readDetails`, the oid array text, the three `orelse continue` of the foreign rows, the enum and constraint grouping, the assignments of the results) ran in the test binary (unit, scripted-session and fuzz-reach tests; ReleaseSafe, one build, one run per mutant, baseline first) and 24 variants of the new SQL (each clause of `schema_rels_sql`: schema test, partition filter, each relkind, the USAGE guard and its privilege, the order; the `ORDER BY` keys and the oid columns of the three detail statements, and the filter by the oid array) in ONE process and ONE container against the live PostgreSQL 19 oracle (a runtime switch in a copy; the oracle's `describeSchema` and ordering checks ran per mutant; a server error counts as a kill). Survivors that became tests: roles with USAGE but not CREATE on a schema (`clerk` and `teller` must read the four relations of `sales`; kills `'CREATE'` for `'USAGE'`), two tables of one name (first wins, input order kept), a unique constraint beside a cyclic table's keys (only foreign keys are reported), the same enum attnum in two tables, and a stray enum row of an oid nobody asked for (mutant 47, killed by a third build). Equivalent: the `n == 0` guard of `sortByReferences` (cost-only: every loop is empty), the fresh `ConstraintBuilder` between tables (`finish` empties it), and `ORDER BY a.attrelid` of the columns statement (rows are grouped by their oid column through a hash and keep attnum order). Verdicts: the campaign's `pg-survey2-mut/pgcatalog-verdicts.tsv`.
+
 ## What is deliberately not done
 
 - **Information schema instead of `pg_catalog`.** `information_schema` is portable but hides
@@ -153,7 +170,7 @@ wrong join or a wrong order shows as a mismatch.
 
 ## Open
 
-- Tested live against PostgreSQL 13, 14, 15, 16, 17 and the pinned 19 (`PGCATALOG_IMAGE=<tag>`); 18 is claimed from the catalog documentation.
+- Tested live against PostgreSQL 13, 14, 15, 16, 17 and the pinned 19 (`PGCATALOG_IMAGE=<tag>`); 18 is claimed from the catalog documentation. `describeSchema` and `sortByReferences` ran on 13 and the pinned 19 on 2026-12-22.
 
 ## Backlog / deferred
 
@@ -177,14 +194,14 @@ wrong join or a wrong order shows as a mismatch.
   `DESC`, `NULLS FIRST`), `INCLUDE` columns, partial predicate, the `CREATE INDEX` text. One query,
   a function of its own beside `describe` (as `referencedBy`), not a field of `Table`: `describe`
   keeps its four queries. Checked against a live server, expected values written from the DDL.
-- **Schema-wide read** (SQLAlchemy `get_multi_*`, 2.0): `describeSchema(conn, arena, schema)`:
-  one query per kind for all tables of a schema (the four kinds `describe` runs, without the
+- ~~**Schema-wide read**~~ (SQLAlchemy `get_multi_*`, 2.0) — done 2026-12-22: `describeSchema(conn, arena, schema)`:
+  one query per kind for all tables of a schema (the kinds `describe` runs, with an oid array instead of the
   per-table `WHERE`), so an ER diagram or a diff of 300 tables is a handful of round trips,
-  not 1 200. The per-table queries and the new ones share the SQL text. Effort M.
-- **Tables in foreign-key order** (SQLAlchemy `get_sorted_table_and_fkc_names`): a pure
-  `sortByReferences(tables) → order, cyclic_constraints`: parents before children for loading,
-  the reverse for deleting; a cycle is reported as the foreign keys that must be added
-  afterwards (as SQLAlchemy does). Pure Zig over `[]Table`, fuzzable. Effort S.
+  not 1 200. The per-table queries and the schema-wide ones are the same statements (*Design decisions*).
+- ~~**Tables in foreign-key order**~~ (SQLAlchemy `get_sorted_table_and_fkc_names`) — done 2026-12-22: a pure
+  `sortByReferences(arena, tables) → Sorted{order, cyclic}`: parents before children for loading,
+  the reverse for deleting; the keys on a cycle are reported as the ones to add
+  afterwards (as SQLAlchemy does; the rule and the tie order are in *Design decisions*). Pure Zig over `[]Table`, fuzzed (`pgcatalog-sort`).
 - ~~**View definitions**~~ — done 2026-12-21: `viewDefinition(conn, arena, name)` over
   `pg_get_viewdef(oid, true)` for views and materialized views; anything else is `NoSuchTable`.
   The server's layout (line breaks) is its own: the oracle compares the words.

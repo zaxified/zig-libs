@@ -281,6 +281,10 @@ pub fn main(init: std.process.Init) !u8 {
     try privilegeStep(c, arena);
     std.debug.print("interop-pgcatalog: step text rules\n", .{});
     try textStep(gpa, io, server.port, c, arena, has_icu_db);
+    std.debug.print("interop-pgcatalog: step schema-wide read\n", .{});
+    try schemaStep(c, arena);
+    std.debug.print("interop-pgcatalog: step foreign-key order\n", .{});
+    try orderStep(c, arena);
 
     if (failures != 0) {
         std.debug.print("interop-pgcatalog: {d} failure(s)\n", .{failures});
@@ -829,6 +833,134 @@ fn privilegeStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
     expectTable("teller view", view.privileges, .{ .select = true });
     // `xmin` granted by name; DELETE without INSERT
     expectTable("teller customer", named.privileges, .{ .select = true, .delete = true, .select_xmin = true });
+}
+
+/// `describeSchema` against `describe` of each table it returned, as the superuser and as two roles
+/// (what the role may do is in the privileges, which differ), and what the schema must hold.
+fn schemaStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+    const schemas = [_][]const u8{ "public", "sales", "Odd Schema", "pgx", "q", "pg_catalog", "ghost", "" };
+    inline for (.{ "", "clerk", "teller" }) |role| {
+        if (role.len > 0) try exec(c, "SET ROLE " ++ role);
+        defer if (role.len > 0) exec(c, "RESET ROLE") catch {};
+        for (schemas) |schema| {
+            const all = try pgcatalog.describeSchema(c, arena, schema);
+            var prev: []const u8 = "";
+            for (all) |t| {
+                check(eqStr(t.schema, schema), "describeSchema({s}) as {s}: a table of schema {s}", .{ schema, role, t.schema });
+                check(std.mem.order(u8, prev, t.name) == .lt, "describeSchema({s}) as {s}: `{s}` after `{s}`", .{ schema, role, t.name, prev });
+                prev = t.name;
+                const one = pgcatalog.describe(c, arena, .{ .schema = schema, .name = t.name }) catch |e| {
+                    check(false, "describe({s}.{s}) as {s}: {t}", .{ schema, t.name, role, e });
+                    continue;
+                };
+                std.testing.expectEqualDeep(one, t) catch check(false, "describeSchema({s}) as {s}: `{s}` differs from describe", .{ schema, role, t.name });
+            }
+            if (role.len == 0) {
+                if (eqStr(schema, "sales")) {
+                    var names: [4][]const u8 = undefined;
+                    check(all.len == 4, "sales: {d} relations", .{all.len});
+                    for (all[0..@min(all.len, 4)], 0..) |t, i| names[i] = t.name;
+                    if (all.len == 4) expectList("sales relations (tables, views; no indexes, sequences)", &names, &.{ "big_invoice", "invoice", "item", "open_invoice" });
+                }
+                if (eqStr(schema, "public")) {
+                    const log = tableNamed(all, "log");
+                    check(log != null and log.?.kind == .partitioned_table, "public.log is a partitioned table", .{});
+                    check(tableNamed(all, "log_2026") == null, "a partition is left out (its parent stands for it)", .{});
+                    check(tableNamed(all, "ft") != null and tableNamed(all, "ft").?.kind == .foreign_table, "public.ft is a foreign table", .{});
+                    check(tableNamed(all, "mv") != null and tableNamed(all, "mv").?.kind == .materialized_view, "public.mv is a materialized view", .{});
+                    check(tableNamed(all, "Mixed View") != null and tableNamed(all, "Mixed View").?.kind == .view, "public.\"Mixed View\" is a view", .{});
+                    check(tableNamed(all, "xindexed_pkey") == null and tableNamed(all, "customer_id_seq") == null, "no index, no sequence", .{});
+                    const wardrobe = tableNamed(all, "wardrobe") orelse return error.NoWardrobe;
+                    check(wardrobe.columns.len == 10 and wardrobe.columns[4].enum_labels.len == 3, "wardrobe: enum labels of an array column", .{});
+                }
+                if (eqStr(schema, "pgx")) check(all.len == 1 and eqStr(all[0].name, "t"), "pgx holds t: {d}", .{all.len});
+                if (eqStr(schema, "pg_catalog")) check(tableNamed(all, "pg_class") != null, "pg_catalog.pg_class is read when named", .{});
+                if (schema.len == 0 or eqStr(schema, "ghost") or eqStr(schema, "q")) check(all.len == 0, "no tables in `{s}`: {d}", .{ schema, all.len });
+            }
+            // USAGE without CREATE is enough (`clerk` and `teller` cannot create in `sales`)
+            if (role.len > 0 and eqStr(schema, "sales")) check(all.len == 4, "{s} reads the four relations of `sales`: {d}", .{ role, all.len });
+            if (role.len > 0 and (eqStr(schema, "pgx") or eqStr(schema, "q"))) {
+                check(all.len == 0, "{s} has no USAGE on `{s}`: {d} tables", .{ role, schema, all.len });
+            }
+        }
+    }
+}
+
+fn tableNamed(all: []const pgcatalog.Table, name: []const u8) ?pgcatalog.Table {
+    for (all) |t| if (std.mem.eql(u8, t.name, name)) return t;
+    return null;
+}
+
+/// `sortByReferences` on a schema written for it (a cycle of three tables, a self reference, a child of the
+/// cycle, a plain parent and its child) and the server as the judge: rows inserted in the order, each
+/// referring to its parent's row, must be accepted with the reported keys dropped; deleted in the reverse
+/// order they must go; the reverse order for the insert must be refused.
+fn orderStep(c: *pg.conn.Conn, arena: std.mem.Allocator) !void {
+    const ddl = [_][]const u8{
+        "CREATE SCHEMA fk",
+        "CREATE TABLE fk.ca (id int PRIMARY KEY, b_id int)",
+        "CREATE TABLE fk.cb (id int PRIMARY KEY, c_id int)",
+        "CREATE TABLE fk.cc (id int PRIMARY KEY, a_id int)",
+        "ALTER TABLE fk.ca ADD CONSTRAINT ca_b FOREIGN KEY (b_id) REFERENCES fk.cb (id)",
+        "ALTER TABLE fk.cb ADD CONSTRAINT cb_c FOREIGN KEY (c_id) REFERENCES fk.cc (id)",
+        "ALTER TABLE fk.cc ADD CONSTRAINT cc_a FOREIGN KEY (a_id) REFERENCES fk.ca (id)",
+        "CREATE TABLE fk.emp (id int PRIMARY KEY, boss int REFERENCES fk.emp (id))",
+        "CREATE TABLE fk.leaf (id int, a_id int REFERENCES fk.ca (id))",
+        "CREATE TABLE fk.root (id int PRIMARY KEY)",
+        "CREATE TABLE fk.dept (id int PRIMARY KEY, root_id int REFERENCES fk.root (id))",
+    };
+    for (ddl) |sql| try exec(c, sql);
+    const tables = try pgcatalog.describeSchema(c, arena, "fk");
+    const got = try pgcatalog.sortByReferences(arena, tables);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (got.order) |i| try names.append(arena, tables[i].name);
+    expectList("fk order (level by level, by name within a level)", names.items, &.{ "ca", "cb", "cc", "emp", "root", "dept", "leaf" });
+    var keys: std.ArrayList([]const u8) = .empty;
+    for (got.cyclic) |k| try keys.append(arena, try arena.print("{s}.{s}", .{ tables[k.table].name, tables[k.table].constraints[k.constraint].name }));
+    expectList("fk keys to add afterwards (the 3-cycle; the self reference is not one)", keys.items, &.{ "ca.ca_b", "cb.cb_c", "cc.cc_a" });
+
+    // the server as the judge: drop the reported keys, then insert in order (every column 1) ...
+    for (got.cyclic) |k| {
+        const t = tables[k.table];
+        try exec(c, try arena.print("ALTER TABLE fk.{s} DROP CONSTRAINT {s}", .{ t.name, t.constraints[k.constraint].name }));
+    }
+    for (got.order) |i| try exec(c, try insertSql(arena, tables[i]));
+    // ... delete in the reverse order (a parent goes after its children) ...
+    var r = got.order.len;
+    while (r > 0) : (r -= 1) try exec(c, try arena.print("DELETE FROM fk.{s}", .{tables[got.order[r - 1]].name}));
+    // ... and a child before its parent is refused (fk.leaf needs fk.ca's row 1): the judge bites
+    check(std.meta.isError(c.exec("INSERT INTO fk.leaf VALUES (1, 1)", .{})), "a child before its parent must be refused by the server", .{});
+    // the reported keys are added back afterwards
+    for (got.cyclic) |k| {
+        const t = tables[k.table];
+        try exec(c, try arena.print("ALTER TABLE fk.{s} ADD CONSTRAINT {s} {s}", .{ t.name, t.constraints[k.constraint].name, t.constraints[k.constraint].definition }));
+    }
+    // a real schema: an invoice before the items that refer to it
+    const sales = try pgcatalog.describeSchema(c, arena, "sales");
+    const ord = try pgcatalog.sortByReferences(arena, sales);
+    var inv: usize = 99;
+    var item: usize = 99;
+    for (ord.order, 0..) |t, p| {
+        if (std.mem.eql(u8, sales[t].name, "invoice")) inv = p;
+        if (std.mem.eql(u8, sales[t].name, "item")) item = p;
+    }
+    check(inv < item, "sales: invoice ({d}) before item ({d})", .{ inv, item });
+    check(ord.cyclic.len == 0, "sales has no cycle: {d}", .{ord.cyclic.len});
+}
+
+/// `INSERT INTO fk.<table> (<every column>) VALUES (1, 1, ...)`.
+fn insertSql(arena: std.mem.Allocator, t: pgcatalog.Table) ![]const u8 {
+    var cols: std.ArrayList(u8) = .empty;
+    var vals: std.ArrayList(u8) = .empty;
+    for (t.columns, 0..) |col, i| {
+        if (i > 0) {
+            try cols.appendSlice(arena, ", ");
+            try vals.appendSlice(arena, ", ");
+        }
+        try cols.appendSlice(arena, col.name);
+        try vals.append(arena, '1');
+    }
+    return arena.print("INSERT INTO fk.{s} ({s}) VALUES ({s})", .{ t.name, cols.items, vals.items });
 }
 
 fn expectTable(comptime what: []const u8, got: pgcatalog.TablePrivileges, want: pgcatalog.TablePrivileges) void {

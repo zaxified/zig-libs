@@ -125,53 +125,56 @@ fn eq(comptime T: type, want: T, got: T) !void {
 // numeric(12,2): ((12 << 16) | 2) + 4 = 786438
 const numeric_12_2 = "786438";
 
-const describe_script = trust_ok ++
+const describe_rel =
     // the relation, its privileges (select, insert, update, delete, xmin): a
     // second row would be ignored
     result(10, &.{
         &.{ "16385", "sales", "customer", "r", "The customers", "t", "f", "f", "t", "f" },
         &.{ "999", "other", "ignored", "v", null, "f", "t", "f", "t", null },
-    }) ++
+    });
+const describe_details =
     // attnum, attname, typname, format_type, typmod, typtype, is array, not null, default,
     // identity, generated, comment, collation, domain base, base typname,
     // privileges (select, insert, update), array element typname
-    result(19, &.{
-        &.{ "1", "id", "int4", "integer", "-1", "b", "f", "t", "nextval('customer_id_seq'::regclass)", "", null, null, null, null, null, "t", "f", "f", null },
-        &.{ "2", "name", "varchar", "character varying(40)", "44", "b", "f", "t", null, "", null, "Full name", "pg_catalog.\"cs-CZ-x-icu\"", null, null, "t", "t", "t", null },
-        &.{ "3", "price", "numeric", "numeric(12,2)", numeric_12_2, "b", "f", "f", "0", "", null, null, null, null, null, "f", "t", "f", null },
-        &.{ "5", "state", "mood", "mood", "-1", "e", "f", "f", null, "", null, null, null, null, null, "f", "f", "t", null },
-        &.{ "6", "amount", "money_d", "money_d", numeric_12_2, "d", "f", "f", null, "", null, null, null, "numeric(12,2)", "numeric", "t", "t", "t", null },
-        &.{ "7", "seq", "int8", "bigint", "-1", "b", "f", "t", null, "a", null, null, null, null, null, "t", "t", "t", null },
-        &.{ "8", "seq2", "int8", "bigint", "-1", "b", "f", "t", null, "d", null, null, null, null, null, "t", "t", "t", null },
-        &.{ "9", "double", "int4", "integer", "-1", "b", "f", "f", null, "", "(id * 2)", null, null, null, null, "t", "t", "t", null },
-        &.{ "10", "tags", "_text", "text[]", "-1", "b", "t", "f", null, "", null, null, null, null, null, "t", "t", "t", "text" },
-        &.{ "11", "pt", "point_t", "point_t", "-1", "c", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null },
-        &.{ "12", "any", "anyelement", "anyelement", "-1", "p", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null },
-        &.{ "13", "rng", "int4range", "int4range", "-1", "r", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null },
-        &.{ "14", "mrng", "int4multirange", "int4multirange", "-1", "m", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null },
-        &.{ "15", "weird", "w", "w", "-1", "x", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null },
-        &.{ "16", "level", "lvl", "lvl", "-1", "e", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null },
+    result(20, &.{
+        &.{ "1", "id", "int4", "integer", "-1", "b", "f", "t", "nextval('customer_id_seq'::regclass)", "", null, null, null, null, null, "t", "f", "f", null, "16385" },
+        &.{ "2", "name", "varchar", "character varying(40)", "44", "b", "f", "t", null, "", null, "Full name", "pg_catalog.\"cs-CZ-x-icu\"", null, null, "t", "t", "t", null, "16385" },
+        &.{ "3", "price", "numeric", "numeric(12,2)", numeric_12_2, "b", "f", "f", "0", "", null, null, null, null, null, "f", "t", "f", null, "16385" },
+        &.{ "5", "state", "mood", "mood", "-1", "e", "f", "f", null, "", null, null, null, null, null, "f", "f", "t", null, "16385" },
+        &.{ "6", "amount", "money_d", "money_d", numeric_12_2, "d", "f", "f", null, "", null, null, null, "numeric(12,2)", "numeric", "t", "t", "t", null, "16385" },
+        &.{ "7", "seq", "int8", "bigint", "-1", "b", "f", "t", null, "a", null, null, null, null, null, "t", "t", "t", null, "16385" },
+        &.{ "8", "seq2", "int8", "bigint", "-1", "b", "f", "t", null, "d", null, null, null, null, null, "t", "t", "t", null, "16385" },
+        &.{ "9", "double", "int4", "integer", "-1", "b", "f", "f", null, "", "(id * 2)", null, null, null, null, "t", "t", "t", null, "16385" },
+        &.{ "10", "tags", "_text", "text[]", "-1", "b", "t", "f", null, "", null, null, null, null, null, "t", "t", "t", "text", "16385" },
+        &.{ "11", "pt", "point_t", "point_t", "-1", "c", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null, "16385" },
+        &.{ "12", "any", "anyelement", "anyelement", "-1", "p", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null, "16385" },
+        &.{ "13", "rng", "int4range", "int4range", "-1", "r", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null, "16385" },
+        &.{ "14", "mrng", "int4multirange", "int4multirange", "-1", "m", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null, "16385" },
+        &.{ "15", "weird", "w", "w", "-1", "x", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null, "16385" },
+        &.{ "16", "level", "lvl", "lvl", "-1", "e", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null, "16385" },
     }) ++
     // enum labels: attnum, label (ordered by attnum, label order); one for a column
     // that is not listed
-    result(2, &.{
-        &.{ "5", "new" },
-        &.{ "5", "open" },
-        &.{ "5", "closed" },
-        &.{ "99", "zz" },
-        &.{ "16", "lo" },
-        &.{ "16", "hi" },
+    result(3, &.{
+        &.{ "5", "new", "16385" },
+        &.{ "5", "open", "16385" },
+        &.{ "5", "closed", "16385" },
+        &.{ "99", "zz", "16385" },
+        &.{ "16", "lo", "16385" },
+        &.{ "16", "hi", "16385" },
     }) ++
     // constraints: name, contype, column, ref schema, ref table, ref column,
     // confupdtype, confdeltype, deferrable, deferred, validated, definition,
     // comment
-    result(13, &.{
-        &.{ "customer_pkey", "p", "id", null, null, null, " ", " ", "f", "f", "t", "PRIMARY KEY (id)", null },
-        &.{ "customer_name_key", "u", "name", null, null, null, " ", " ", "t", "t", "f", "UNIQUE (name)", null },
-        &.{ "fk_one", "f", "id", "public", "region", "rid", "r", "n", "t", "f", "t", "FOREIGN KEY (id) REFERENCES region(rid)", null },
-        &.{ "price_ck", "c", "price", null, null, null, " ", " ", "f", "f", "t", "CHECK ((price >= (0)::numeric))", "A price is not negative" },
-        &.{ "excl", "x", "name", null, null, null, " ", " ", "f", "f", "t", "EXCLUDE", null },
+    result(14, &.{
+        &.{ "customer_pkey", "p", "id", null, null, null, " ", " ", "f", "f", "t", "PRIMARY KEY (id)", null, "16385" },
+        &.{ "customer_name_key", "u", "name", null, null, null, " ", " ", "t", "t", "f", "UNIQUE (name)", null, "16385" },
+        &.{ "fk_one", "f", "id", "public", "region", "rid", "r", "n", "t", "f", "t", "FOREIGN KEY (id) REFERENCES region(rid)", null, "16385" },
+        &.{ "price_ck", "c", "price", null, null, null, " ", " ", "f", "f", "t", "CHECK ((price >= (0)::numeric))", "A price is not negative", "16385" },
+        &.{ "excl", "x", "name", null, null, null, " ", " ", "f", "f", "t", "EXCLUDE", null, "16385" },
     });
+
+const describe_script = trust_ok ++ describe_rel ++ describe_details;
 
 test "describe: the relation, then its columns, enum labels and constraints, each from its own query" {
     var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(describe_script) };
@@ -324,7 +327,7 @@ test "describe: the relation, then its columns, enum labels and constraints, eac
 test "describe: the table's privileges the other way round" {
     const script = trust_ok ++
         result(10, &.{&.{ "7", "public", "t", "r", null, "f", "t", "t", "f", "t" }}) ++
-        result(19, &.{}) ++ result(2, &.{}) ++ result(13, &.{});
+        result(20, &.{}) ++ result(3, &.{}) ++ result(14, &.{});
     var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
     defer p.deinit();
     var cfg: pg.Config = undefined;
@@ -341,9 +344,9 @@ test "describe: xmin of a view is never readable, even where the server says tru
         @setEvalBranchQuota(100_000);
         break :blk trust_ok ++
             result(10, &.{&.{ "7", "public", "v", "v", null, "t", "f", "f", "f", "t" }}) ++
-            result(19, &.{}) ++ result(2, &.{}) ++ result(13, &.{}) ++
+            result(20, &.{}) ++ result(3, &.{}) ++ result(14, &.{}) ++
             result(10, &.{&.{ "8", "public", "mv", "m", null, "t", "f", "f", "f", "t" }}) ++
-            result(19, &.{}) ++ result(2, &.{}) ++ result(13, &.{});
+            result(20, &.{}) ++ result(3, &.{}) ++ result(14, &.{});
     };
     var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
     defer p.deinit();
@@ -376,13 +379,13 @@ test "describe: a name that resolves to nothing is NoSuchTable, after one query"
 test "the foreign-key actions: the letters of pg_constraint.confupdtype" {
     // a (no action), r restrict, c cascade, n set null, d set default
     const rows: []const Row = &.{
-        &.{ "f1", "f", "a", "s", "t", "x", "a", "a", "f", "f", "t", "d", null },
-        &.{ "f2", "f", "a", "s", "t", "x", "r", "r", "f", "f", "t", "d", null },
-        &.{ "f3", "f", "a", "s", "t", "x", "c", "c", "f", "f", "t", "d", null },
-        &.{ "f4", "f", "a", "s", "t", "x", "n", "n", "f", "f", "t", "d", null },
-        &.{ "f5", "f", "a", "s", "t", "x", "d", "d", "f", "f", "t", "d", null },
+        &.{ "f1", "f", "a", "s", "t", "x", "a", "a", "f", "f", "t", "d", null, "1" },
+        &.{ "f2", "f", "a", "s", "t", "x", "r", "r", "f", "f", "t", "d", null, "1" },
+        &.{ "f3", "f", "a", "s", "t", "x", "c", "c", "f", "f", "t", "d", null, "1" },
+        &.{ "f4", "f", "a", "s", "t", "x", "n", "n", "f", "f", "t", "d", null, "1" },
+        &.{ "f5", "f", "a", "s", "t", "x", "d", "d", "f", "f", "t", "d", null, "1" },
     };
-    const script = comptime trust_ok ++ result(10, &.{&.{ "1", "s", "t", "r", null, "t", "t", "t", "t", "t" }}) ++ result(19, &.{}) ++ result(2, &.{}) ++ result(13, rows);
+    const script = comptime trust_ok ++ result(10, &.{&.{ "1", "s", "t", "r", null, "t", "t", "t", "t", "t" }}) ++ result(20, &.{}) ++ result(3, &.{}) ++ result(14, rows);
     var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
     defer p.deinit();
     var cfg: pg.Config = undefined;
@@ -696,4 +699,118 @@ test "typmodOf: -1 is 'no modifier' for every type that reads one, and the array
     try testing.expectEqual(@as(?i32, -1000), root.typmodOf("numeric", (5 << 16 | (0x800 - 1000)) + 4).scale);
     // interval(6) with a field range (day to second): the precision sits in the low 16 bits
     try testing.expectEqual(@as(?u32, 6), root.typmodOf("interval", (0x1000 << 16) | 6).precision);
+}
+
+// ── describeSchema ────────────────────────────────────────────────────────────
+
+test "describeSchema: the relations of the schema, then one query of each kind for all of them; each table is what describe gives" {
+    // the same rows a describe of the first table reads: its relation row first, then the details
+    const schema_script = trust_ok ++
+        result(10, &.{&.{ "16385", "sales", "customer", "r", "The customers", "t", "f", "f", "t", "f" }}) ++ describe_details;
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(schema_script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const all = try root.describeSchema(c, arena.allocator(), "sales");
+    try testing.expectEqual(@as(usize, 1), all.len);
+    // the schema name went to the server once, the oid array to each of the three detail queries
+    try testing.expectEqual(@as(usize, 1), p.count("sales"));
+    try testing.expectEqual(@as(usize, 3), p.count("{16385}"));
+
+    var p2: Pipe = .{ .gpa = testing.allocator, .server = .fixed(describe_script) };
+    defer p2.deinit();
+    var cfg2: pg.Config = undefined;
+    const c2 = try open(&p2, &cfg2);
+    defer c2.close();
+    const one = try root.describe(c2, arena.allocator(), .{ .schema = "sales", .name = "customer" });
+    try testing.expectEqualDeep(one, all[0]);
+    try testing.expectEqual(@as(usize, 15), all[0].columns.len);
+    try testing.expectEqual(@as(usize, 5), all[0].constraints.len);
+    try testing.expectEqual(@as(usize, 3), all[0].columns[3].enum_labels.len);
+}
+
+test "describeSchema: the rows of several tables go to their own table, by oid; foreign rows are dropped" {
+    // relations 100 (a) and 200 (b); b's column comes first in the server's order only if its oid sorts first,
+    // so the rows are ordered by oid as the queries order them, and a row of an oid nobody asked for is ignored
+    const script = trust_ok ++
+        result(10, &.{
+            &.{ "100", "s", "a", "r", null, "t", "t", "t", "t", "t" },
+            &.{ "200", "s", "b", "v", "view of a", "t", "f", "f", "f", null },
+            &.{ "300", "s", "c", "r", null, "t", "t", "t", "t", "t" },
+        }) ++
+        result(20, &.{
+            &.{ "1", "id", "int4", "integer", "-1", "b", "f", "t", null, "", null, null, null, null, null, "t", "t", "t", null, "100" },
+            &.{ "2", "kind", "mood", "mood", "-1", "e", "f", "f", null, "", null, null, null, null, null, "t", "t", "t", null, "100" },
+            &.{ "1", "a_id", "int4", "integer", "-1", "b", "f", "f", null, "", null, null, null, null, null, "t", "f", "f", null, "200" },
+            &.{ "2", "mood", "mood", "mood", "-1", "e", "f", "f", null, "", null, null, null, null, null, "t", "f", "f", null, "200" },
+            &.{ "1", "stray", "int4", "integer", "-1", "b", "f", "f", null, "", null, null, null, null, null, "t", "f", "f", null, "999" },
+        }) ++
+        result(3, &.{
+            &.{ "2", "new", "100" },
+            &.{ "2", "old", "100" },
+            &.{ "2", "p", "200" },
+            &.{ "2", "q", "200" },
+            &.{ "2", "r", "200" },
+            &.{ "1", "x", "999" },
+        }) ++
+        result(14, &.{
+            &.{ "a_pkey", "p", "id", null, null, null, " ", " ", "f", "f", "t", "PRIMARY KEY (id)", null, "100" },
+            &.{ "b_fk", "f", "a_id", "s", "a", "id", "c", "r", "f", "f", "t", "FOREIGN KEY (a_id) REFERENCES a(id)", null, "200" },
+            &.{ "stray_pk", "p", "id", null, null, null, " ", " ", "f", "f", "t", "PRIMARY KEY (id)", null, "999" },
+        });
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(script) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const all = try root.describeSchema(c, arena.allocator(), "s");
+    try testing.expectEqual(@as(usize, 3), all.len);
+    try testing.expectEqualStrings("a", all[0].name);
+    try testing.expectEqual(@as(usize, 2), all[0].columns.len);
+    try testing.expectEqual(@as(usize, 0), all[0].columns[0].enum_labels.len); // the stray row of oid 999 lands nowhere
+    try testing.expectEqual(@as(usize, 2), all[0].columns[1].enum_labels.len);
+    try testing.expectEqualStrings("old", all[0].columns[1].enum_labels[1]);
+    try testing.expectEqual(@as(usize, 1), all[0].constraints.len);
+    try testing.expectEqualStrings("a_pkey", all[0].constraints[0].name);
+    try testing.expectEqualStrings("b", all[1].name);
+    try testing.expectEqual(root.RelKind.view, all[1].kind);
+    try testing.expectEqualStrings("view of a", all[1].comment.?);
+    try testing.expectEqual(@as(usize, 2), all[1].columns.len);
+    try testing.expectEqualStrings("a_id", all[1].columns[0].name);
+    try testing.expectEqual(@as(usize, 0), all[1].columns[0].enum_labels.len);
+    // the same attnum in two tables: each column gets its own table's labels
+    try testing.expectEqual(@as(usize, 3), all[1].columns[1].enum_labels.len);
+    try testing.expectEqualStrings("p", all[1].columns[1].enum_labels[0]);
+    try testing.expectEqual(@as(usize, 2), all[0].columns[1].enum_labels.len);
+    try testing.expectEqualStrings("b_fk", all[1].constraints[0].name);
+    try testing.expectEqual(root.Action.cascade, all[1].constraints[0].references.?.on_update);
+    // the table with no row of any detail kind has none
+    try testing.expectEqualStrings("c", all[2].name);
+    try testing.expectEqual(@as(usize, 0), all[2].columns.len);
+    try testing.expectEqual(@as(usize, 0), all[2].constraints.len);
+    try testing.expectEqual(@as(usize, 3), p.count("{100,200,300}"));
+}
+
+test "describeSchema: an empty schema name is no query; a schema with no tables is one query and an empty answer" {
+    var p: Pipe = .{ .gpa = testing.allocator, .server = .fixed(trust_ok) };
+    defer p.deinit();
+    var cfg: pg.Config = undefined;
+    const c = try open(&p, &cfg);
+    defer c.close();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectEqual(@as(usize, 0), (try root.describeSchema(c, arena.allocator(), "")).len);
+
+    var p2: Pipe = .{ .gpa = testing.allocator, .server = .fixed(trust_ok ++ result(10, &.{})) };
+    defer p2.deinit();
+    var cfg2: pg.Config = undefined;
+    const c2 = try open(&p2, &cfg2);
+    defer c2.close();
+    try testing.expectEqual(@as(usize, 0), (try root.describeSchema(c2, arena.allocator(), "ghost")).len);
+    try testing.expectEqual(@as(usize, 0), p2.count("{"));
 }
