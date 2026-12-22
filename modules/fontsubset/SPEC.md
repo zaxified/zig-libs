@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-19 · mutation 2026-12-22 (1003/1044, 41 eq) · src 8a3f8a11146604a1
 
-**Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public
+**Hardening:** fuzz 2026-12-22 (240,000-run driver verdict clean in 59 s, FONTSUBSET_FUZZ `fontsubset-damaged`: a damaged TrueType, name-keyed CFF or CID-keyed CFF font, or a font whose GSUB, GPOS and GDEF are damaged, is refused or gives a valid subset, for PDF or as a web font, as the font file, WOFF 1.0 or WOFF 2.0; layout damaged in 29,936 runs, refused 9,633 times; earlier the same day 280,000 runs clean before the layout tables, 600,000 before WOFF) · ct n/a — a font is public · panic 2026-12-22 (sweep of every pub entry point, `Font`, `GlyphSet`, `subset` and the readers behind them: five MED and one HIGH fixed, each shown by a test that failed before: a tangle of composites over empty glyphs walked 2^depth times from 1 KB, unused tuples of `gvar` read unbudgeted, overlapping `cmap` format 12 groups, a CFF glyph set running 65 536 tokens a glyph, 256 font dicts naming one Private DICT, a class context walking its coverage once a glyph; plus a 1 024-axis cap and 32-bit arithmetic)
 
 **Performance:** not measured
 
@@ -320,12 +320,14 @@ without its bytes, CFF2's operators: `Malformed`.
   (an item variation store whose every data block is inside it) are checked when the font is
   read; a variable font whose tables fail is `Malformed`, also when the default instance is all
   that is asked (fontTools' instancer reads some damage past, ours does not). A glyph's tuples
-  are read whole even when the location gives them no weight; a point number past the glyph is
+  are read whole even when the location gives them no weight (and paid for from the budget as if applied); a point number past the glyph is
   ignored (fontTools ignores it), a delta run past the count, a peak of the shared tuples without
   them, or a sum past ±2^40 is `Malformed`. Composites nest at most 64 deep. The points one
   subset may move are bounded by 2^24 plus 64 per byte of `glyf` and `gvar`, so a small font
   cannot ask for long work. An `MVAR` record with a variation index past the store refuses the
   subset; one whose tag fontTools does not apply is never read.
+
+**No-panic sweep 2026-12-22.** Every pub entry point (`Font.parse` and its readers, `glyph`, `advance`, `postscriptName`, `axis`, `namedInstance`, `GlyphSet`, `faceCount`, `subset` with every option: PDF and web font, `glyf` and CFF, instance, WOFF and WOFF 2.0, layout) was read for `assert` / `unreachable` / `catch unreachable` on font or caller data, `@intCast` / `@truncate` without a range check, allocation driven by font lengths, recursion, quadratic or exponential work, overflow in offset arithmetic (also in 32 bits) and unbounded indexes. No caller-contract check is an `assert`: the `unreachable`s left stand on what the module established itself (`Font.advance` after `parse` checked `hmtx`, `widthClass` after the clamp, `valueOf` for a key of the map, `t2Number` for a byte that is a number, `catch unreachable` of a fixed writer sized by its own total, `.?` of a component the closure added, of a class a kept glyph has) and the `assert`s on the sizes of the module's own buffers. Findings, all fixed with a test that failed first: **HIGH** a composite tangle (`VarBoxes.flatten`: glyph i holds glyph i+1 twice, 64 levels, empty leaves, which cost no step) was walked 2^depth times; every visit costs a step now. **MED** `gvar` / `cvar` tuples whose region lacks the location were read in full (a run of 64 zeros is one byte) with no step: reading is charged as applying is; a `cmap` format 12 with groups lying over each other made the character walk groups times glyphs: the groups together may name 0x110000 characters; the tokens of all glyphs of a CFF subset share one budget (2^24 plus 64 a byte of the table), the 65 536 a glyph alone allowed 4 billion for a 300 KB table; 256 font dicts naming one Private DICT or `Subrs` INDEX made 256 copies of it: they may not hold together more than the table plus 64 KiB; a context-by-classes lookup walked its coverage once for each kept glyph and its reach list once for each class (65 535 glyphs of two words of range): one pass and a bit set, a step each; more than 1 024 axes (a square of checks) are refused. **LOW, fixed** (32-bit `usize`, not shown by a test on a 64-bit host): sums of `fvar`, `gvar` shared tuples and `MVAR` region sizes, the face offset of a collection (`index * 4`), and the WOFF 2.0 size bound are checked or saturate.
 
 ## Anchoring
 
@@ -735,6 +737,7 @@ None.
   and OTS accept both (Design decisions, Anchoring).
 - **The WOFF 2.0 `hmtx` transform (§5.4)**: left side bearings equal to the glyph's xMin are left
   out. fontTools leaves it off by default (we follow it). A few hundred bytes on a subset. Effort S; oracle fontTools with `transform_tables={"glyf","loca","hmtx"}`.
+- No-panic sweep 2026-12-22 (LOW, not fixed): the budget of an instance's points (2^24 plus 64 a byte of `glyf` and `gvar`) is a bound of time, and also of memory: a font of ~100 KB that spends all of it holds around a gigabyte in the instance's arena (each point a few dozen bytes). A real font spends a small part. Lower it when a caller with less memory needs the refusal, or take the bound from the memory limit it knows.
 - **A bench against hb-subset, fontTools and typst's subsetter** (the card's performance is not
   measured; hb-subset is believed fastest): subsets of 60 glyphs from the fixture and real fonts,
   ReleaseFast, ratios on the card. Effort S.

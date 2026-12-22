@@ -1221,20 +1221,18 @@ fn contextClasses(cx: *Cx, d: []const u8, w: *W, chain: bool) Error!bool {
     }
     const count_at: usize = if (chain) 10 else 6;
     const set_count = try at(u16, d, count_at);
-    // the classes a kept glyph of the coverage has, renumbered
-    var reach: std.ArrayList(u16) = .empty;
-    for (covered) |e| {
-        var it = cov.iter();
-        const old = while (it.next()) |c| {
-            if (c.index == e.i) break c.glyph;
-        } else unreachable;
-        try reach.append(cx.arena, maps[1].new(defs[1].class(old)).?);
+    // the classes a kept glyph of the coverage has, renumbered: the coverage walked once, a
+    // step each (a walk of it for each kept glyph would be n^2 for a range of 65 535 glyphs)
+    var reach = try Bits.initEmpty(cx.arena, 0x10000);
+    var it = cov.iter();
+    while (it.next()) |e| {
+        try cx.step(1);
+        if (cx.kept(e.glyph)) reach.set(maps[1].new(defs[1].class(e.glyph)).?);
     }
     var sets: std.ArrayList(?[]const Rule) = .empty;
     for (maps[1].classes, 0..) |old, k| {
         if (old >= set_count) break;
-        const reached = std.mem.findScalar(u16, reach.items, @intCast(k)) != null;
-        const set = if (reached) try link(d, count_at + 2 + @as(usize, old) * 2) else null;
+        const set = if (reach.isSet(k)) try link(d, count_at + 2 + @as(usize, old) * 2) else null;
         try sets.append(cx.arena, if (set) |s| try keptRules(cx, s, chain, &maps) else null);
     }
     while (sets.items.len > 0 and sets.items[sets.items.len - 1] == null) sets.items.len -= 1;

@@ -885,13 +885,16 @@ const VarBoxes = struct {
         if (depth > max_component_depth) return error.Malformed;
         const g = &cx.glyphs[i];
         switch (g.kind) {
-            .empty => {},
+            // every visit costs a step, or a tangle of composites over empty glyphs
+            // (each part held twice, level after level) would be walked 2^depth times
+            .empty => try variation.spend(cx.budget, 1),
             .simple => {
                 try variation.spend(cx.budget, g.pts.len / 2);
                 try out.ensureUnusedCapacity(cx.arena, g.pts.len);
                 for (g.pts) |p| out.appendAssumeCapacity(variation.otRound(p));
             },
             .composite => {
+                try variation.spend(cx.budget, 1 + g.comps.len);
                 const base = out.items.len;
                 for (g.comps, 0..) |c, k| {
                     const child_at = out.items.len;
@@ -1248,11 +1251,16 @@ fn keptCharacters(gpa: Allocator, font: *const Font, set: *const GlyphSet) Subse
             const t = map.table;
             const groups = try at(u32, t, 12);
             if (groups > (t.len -| 16) / 12) return error.Malformed;
+            var covered: usize = 0; // the characters the groups name together
             for (0..groups) |i| {
                 const first = try at(u32, t, 16 + i * 12);
                 const last = try at(u32, t, 20 + i * 12);
                 const g0 = try at(u32, t, 24 + i * 12);
                 if (last < first or first > 0x10ffff or g0 > 0xffff) continue;
+                // groups are sorted and apart; ones lying over each other make the walk below
+                // as long as their number times the glyphs, a few bytes a group
+                covered += @min(last, 0x10ffff) - first + 1;
+                if (covered > 0x110000) return error.Malformed;
                 const g_end = @min(@as(u64, g0) + (last - first), 0xffff);
                 const from = std.sort.lowerBound(u16, ids, @as(u16, @intCast(g0)), orderU16);
                 for (ids[from..]) |g| {
@@ -1415,7 +1423,8 @@ fn faceOffset(data: []const u8, index: u32) Error!usize {
     const n = try faceCount(data);
     if (index >= n) return error.NoSuchFace;
     if (try at(u32, data, 0) != tag("ttcf")) return 0;
-    return try at(u32, data, 12 + @as(usize, index) * 4);
+    const rec = std.math.mul(usize, index, 4) catch return error.Malformed; // 32-bit usize
+    return try at(u32, data, std.math.add(usize, 12, rec) catch return error.Malformed);
 }
 
 /// The table directory. Read in any order: some fonts do not sort it.

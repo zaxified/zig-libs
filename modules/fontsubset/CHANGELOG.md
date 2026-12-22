@@ -5,6 +5,18 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BEHAVIOURAL, not breaking (no-panic sweep: newly refused input, `error.Malformed`
+  in every case):** a variable font with more than 1 024 axes (a real one has a dozen); a variation
+  store whose tuples, read whether they count at the location or not, ask for more points than the
+  budget holds; a composite tangle (each part held twice, level after level) that visits more
+  glyphs than the budget holds; a `cmap` format 12 whose groups name more than 0x110000
+  characters together (groups lying over each other); a CFF font whose font dicts name Private DICTs
+  and subroutines longer together than the table plus 64 KiB (256 dicts naming one big DICT); a
+  CFF glyph set whose charstrings run more than 2^24 tokens plus 64 a byte of the table; a web
+  font whose context-by-classes lookup covers more glyphs than the step budget holds. Before, each
+  of these cost seconds to hours or hundreds of megabytes of a few kilobytes of font. Arithmetic
+  on 32-bit targets (`fvar`, `gvar` and `MVAR` sizes, the collection's face offset, the WOFF 2.0
+  size bound) no longer overflows. No error member or option changed.
 - **2026-12-22** — **ADDITIVE:** `Options.layout_features` (`LayoutFeatures`: `.default`, `.all`,
   `.only` a list of tags) and `Options.layout_scripts` (`LayoutScripts`: `.all`, `.only` a list of
   `LayoutScript`, a script tag and optionally one language, `dflt` for its default) choose the

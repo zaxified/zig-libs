@@ -32,6 +32,16 @@ const max_depth = 10;
 /// Tokens one glyph may run, subroutines included; a glyph of a real font runs
 /// a few hundred. Bounds a font whose subroutines call each other many times.
 const max_ops = 1 << 16;
+/// Tokens all glyphs of a subset may run together: room for any real font, and a
+/// share of the table's size. `max_ops` a glyph alone would let a table of
+/// two bytes a glyph cost 65 536 tokens each.
+fn opsBudget(table_len: usize) u64 {
+    return (1 << 24) + 64 * @as(u64, table_len);
+}
+/// The Private DICTs and local subroutines of the font dicts together may not be
+/// longer than the table plus this: a font does not hold more than it is long, and
+/// 256 dicts that name one big DICT would be 256 copies of it in a subset.
+const max_private_extra = 1 << 16;
 /// FDSelect stores a font dict's number in a byte.
 const max_fds = 256;
 
@@ -256,7 +266,12 @@ pub const Cff = struct {
             const p = private orelse return error.Malformed;
             c.private = try slice(data, p[1], p[0]);
         }
-        for (0..c.fdCount()) |i| _ = try c.fd(i);
+        var held: u64 = 0;
+        for (0..c.fdCount()) |i| {
+            const f = try c.fd(i);
+            held += f.private.len + f.subrs.offsets.len + f.subrs.data.len;
+        }
+        if (held > data.len + @as(u64, max_private_extra)) return error.Malformed;
         return c;
     }
 
@@ -418,6 +433,8 @@ const Analysis = struct {
     keep_local: bool = false,
     /// A global subroutine calls a local one.
     local_in_global: bool = false,
+    /// Tokens left for all glyphs together.
+    ops_left: u64,
 
     fn deinit(a: *Analysis) void {
         a.gpa.free(a.global);
@@ -450,7 +467,8 @@ const Analysis = struct {
         var last_number: ?u32 = null;
         while (pos < cs.len) {
             r.ops += 1;
-            if (r.ops > max_ops) return error.Malformed;
+            if (r.ops > max_ops or a.ops_left == 0) return error.Malformed;
+            a.ops_left -= 1;
             const b = cs[pos];
             if (b >= 32 or b == 28) {
                 const len, const v = try t2Number(cs[pos..]);
@@ -670,7 +688,7 @@ pub fn subset(gpa: Allocator, c: *const Cff, order: []const u16) SubsetError![]u
     if (order.len == 0 or order.len > c.charstrings.count) return error.Malformed;
     const global_subs = try gpa.alloc(Sub, c.global.count);
     @memset(global_subs, .{});
-    var a: Analysis = .{ .gpa = gpa, .cff = c, .global = global_subs };
+    var a: Analysis = .{ .gpa = gpa, .cff = c, .global = global_subs, .ops_left = opsBudget(c.data.len) };
     defer a.deinit();
     for (order, 0..) |old, new| try a.glyph(@intCast(new), old);
     std.sort.pdq(Edit, a.edits.items, {}, editLess);
@@ -981,7 +999,7 @@ const TestFont = struct {
         t.cff = try .parse(b.items);
         const subs = try gpa.alloc(Sub, t.cff.global.count);
         @memset(subs, .{});
-        t.analysis = .{ .gpa = gpa, .cff = &t.cff, .global = subs };
+        t.analysis = .{ .gpa = gpa, .cff = &t.cff, .global = subs, .ops_left = opsBudget(t.cff.data.len) };
     }
 
     fn deinit(t: *TestFont) void {
