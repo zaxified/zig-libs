@@ -6,7 +6,7 @@
 
 **Scope:** mvp — iproute2 tc 6.19 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-22 (1139/1185, 46 eq) · src 65d51165f157b5da
+**Audit:** review 2026-09-15 · mutation 2026-12-22 (1148/1194, 46 eq) · src ccceee2e6158be67
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, TC_FUZZ) · ct n/a — traffic control netlink (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; panics on caller values in `peditMunge`, the RED helpers, `calcRateTable`, `calcXmitTime` and the HTB default burst fixed; LOW noted)
 
@@ -549,6 +549,8 @@ does not fit. Fixed: `peditMunge` with an offset near `u32` (now `error.OffsetOv
 `stabFor`, `ratespec.calcRateTable` with a `cell_log` override above 31, `Psched.calcXmitTime` at the top of
 `u128`, and the default HTB burst of a rate near `u64`. Not proven here: the live netns tests skip without the
 privilege, so nothing ran against a kernel.
+
+**Mutation delta 2026-12-22** (the lines the no-panic sweep changed): 9 mutants, 9 killed.
 
 ## Verification
 

@@ -6,9 +6,9 @@
 
 **Scope:** mvp — libbpf 1.7.0 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-02 · mutation 2026-12-13 (1955/2209, 254 eq) · src c1202353351970aa
+**Audit:** review 2026-09-02 · mutation 2026-12-22 (2007/2268, 259 eq) · src 221f10028d49f4a9
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, EBPF_FUZZ) · ct n/a — bpf program loader (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, EBPF_FUZZ) · ct n/a — bpf program loader (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; a use-after-free, a double free, pin paths leaving the pin directory and a per-CPU write past the caller's buffer fixed, and crafted objects bounded; LOW noted)
 
 **Performance:** not measured
 
@@ -1146,6 +1146,28 @@ pinning, mmap'd global data and the skeleton, `struct_ops`, BTF sanitization, BT
 `tcx`/`netkit`, USDT discovery, `BPF_PROG_QUERY`, cpumap/devmap attach, the typed map wrapper) is implemented and described
 above. What is left out on purpose is under "What is deliberately not done"; what has no live-kernel verification is
 listed per feature in the sections above.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed): paths with a NUL** are cut at it by `elfsym.resolve` and the `btf` file loader; `load` passes a licence string on without checking its termination.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): narrowing casts on caller values** — the BTF/program load attr builders and `btfNameInfo` with slices over 4 GiB, `Builder.addFuncProto` over 65535 parameters (`addComposite` truncates a bit offset of 2^24 or more with bitfields), a perf-buffer CPU number past `i32`, `parseCpuList` / `countCpuList` with a bound of `maxInt(u32)`, `matchFieldSpec`/`matchFieldSpecAt` with a hand-built `FieldSpec` of length 0 or over 64, `buildStructOpsValue` with a hand-built plan.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): errors and descriptors lost on failure paths** — `ModuleBtfs` drops the descriptors collected so far when `btfNextId` fails or `commit` runs out of memory, a second `load` leaks the first one's, `detach` returns nothing, `readKernelConfig` reports out of memory as `BadConfig` or falls back silently, `readSmallFile` truncates at 512 bytes.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): unbounded or odd behaviour** — ring and perf readers trust the kernel's producer position, `poll` restarts its full timeout after `EINTR`, `candidates` scans every kernel type per relocation, `skeleton` output grows quadratically with nested types and its `seed<.bss>()` panics for a section without bytes.
+
+**No-panic sweep 2026-12-22.** Every non-test source file (`attach`, `bpflink`, `bpfsys`, `btf`, `btfext`,
+`btfsanitize`, `elfsym`, `iter`, `kconfig`, `load`, `map`, `object`, `perfbuf`, `programs`, `ringbuf`, `root`,
+`skeleton`, `tracing`, `usdt`) was read for `assert` / `unreachable` on file, kernel or caller values, unchecked
+casts and length arithmetic, unbounded work on crafted input, leaked descriptors and swallowed errors. Fixed: a
+use-after-free in `bpflink.selectSymbols`, a double free of a fetched BTF blob that does not parse, pin and unpin
+paths built from object-controlled names that could leave the pin directory, per-CPU transfers that let the kernel
+write past the caller's buffer, unescaped object strings in the generated skeleton, and the panics, cycles and
+quadratic or unbounded work that a crafted ELF or BTF could cause (the limits are in the CHANGELOG). The LOW rest is
+in the backlog. Not proven here: the privileged `LIVE:` tests skip without the capability, so no load, attach or
+pin ran against a kernel.
+
+**Mutation delta 2026-12-22** (the lines the no-panic sweep changed): 59 mutants, 52 killed (2 of them by
+timeout), 5 equivalent (a `u32` by `u32` product cannot overflow `usize`, twice; the two `TypedMap` guards answer
+what `checkValue` answers anyway; the DATASEC length cap only saves work before the map cap), 2 open: the
+section-count cap, visible only with a mix of program and `.text` sections past 4096, and the second map cap,
+which needs more than 4096 `struct_ops` variables.
 
 ## Anchoring
 
