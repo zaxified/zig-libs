@@ -5,6 +5,7 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **Fix (double free):** `bpfsys.loadBtfById` and the module-BTF lookup inside `Object.load` freed a fetched blob a second time when `btf.parse` refused it (a split BTF without its base, or out of memory). New `bpfsys.parseFetched`.
 - **2026-12-22** — **BEHAVIOURAL:** crafted ELF input. A load segment near the top of the file offsets no longer overflows (`vaddrToFileOffset` returns null), `symbol_offset` past `u64` is `error.ProbeSiteRejected`, symbol matching no longer scans the whole string table per symbol, section and symbol names longer than `elfsym.max_name_bytes` (16 KiB) read as empty, and `usdt` refuses note sections that together exceed the file (`error.MalformedNote`; aliasing headers multiplied the probes).
 - **2026-12-22** — **Fix (code injection):** `skeleton.generate` pasted the object path, the import name and section and variable names (which come from the object file) unescaped into the generated Zig source; they are escaped now. A variable offset plus size past `u64` no longer overflows.
 - **2026-12-22** — **BEHAVIOURAL:** `map.Map` refuses a per-CPU transfer with `ncpus == 0` (`error.BufferTooSmall`; the kernel writes one value per possible CPU regardless, past the caller's buffer), `TypedMap.get`/`put` refuse a per-CPU map with the same error instead of an `assert` (absent in ReleaseFast: a kernel write past `V`), `getPerCpu` on a plain map is `error.NotSupported`, and size products saturate instead of overflowing.

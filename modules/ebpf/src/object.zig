@@ -2913,8 +2913,7 @@ const ModuleBtfs = struct {
                 _ = linux.close(fd);
                 continue;
             };
-            const parsed = btf_mod.parse(obj.gpa, blob, .{ .base = base, .own_bytes = true }) catch {
-                obj.gpa.free(blob);
+            const parsed = bpfsys.parseFetched(obj.gpa, blob, base) catch {
                 _ = linux.close(fd);
                 continue;
             };
