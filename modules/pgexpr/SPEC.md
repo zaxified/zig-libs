@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1621/1700, 79 eq) · src e42ccef1512cfc44
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1718/1802, 84 eq) · src 9e4ae1205605b7d8
 
 **Hardening:** fuzz 2026-12-22 (160,000-run driver verdict clean with regular expressions, after 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
