@@ -3116,3 +3116,22 @@ test "sweep: format 12 groups that lie over each other are refused, not walked o
     defer set.deinit(gpa);
     try testing.expectError(error.Malformed, subset(gpa, &f, &set, .{ .cmap = true }));
 }
+
+test "desubroutinize: a global subroutine calls the local one of each glyph's own font dict" {
+    const gpa = testing.allocator;
+    // tools/make_fixtures.py: glyphs 8 (font dict 0) and 11 (font dict 1) call
+    // global 2, which calls local 0 of the calling glyph's dict: two lines of a
+    // triangle in dict 0, nothing in dict 1
+    const tri = [_]u8{ 139, 247, 192, 5, 247, 192, 251, 192, 5 };
+    const eight = [_]u8{ 219, 139, 21 } ++ tri ++ tri ++ [_]u8{14};
+    const eleven = [_]u8{ 247, 2, 139, 21, 139, 247, 92, 5, 247, 92, 139, 5, 14 };
+    for ([_][]const u21{ &.{ 0x4e08, 0x4e0b }, &.{ 0x4e0b, 0x4e08 } }) |text| {
+        for ([_]bool{ true, false }) |hinting| {
+            const out = try subsetText(fixture_cid, text, .{ .hinting = hinting, .desubroutinize = true });
+            defer gpa.free(out);
+            const f: Font = try .parse(out, 0);
+            const c: cff.Cff = try .parse(f.cff.?);
+            for (text, 1..) |cp, new| try testing.expectEqualSlices(u8, if (cp == 0x4e08) &eight else &eleven, try c.charstrings.get(new));
+        }
+    }
+}
