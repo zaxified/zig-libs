@@ -108,7 +108,7 @@ test "fast path: backwards accents go to the full path" {
     try expectPair(Collator.root.withOptions(.{ .backwards = true }), "a", "b", false);
 }
 
-test "fast path: case level, case first and reorder are weighed as on the full path" {
+test "fast path: case level, case first and a tailoring's reorder are weighed as on the full path; a reorder of the caller's own goes to the full path" {
     const words = [_][]const u8{ "a", "A", "\u{E1}", "\u{C1}", "ab", "Ab", "aB", "\u{C6}", "\u{E6}", "\u{DF}", "ss", "SS", "\u{1C5}" };
     const sets = [_]collate.Options{
         .{ .case_level = true },
@@ -123,11 +123,16 @@ test "fast path: case level, case first and reorder are weighed as on the full p
     for (sets) |o| {
         const c = Collator.root.withOptions(o);
         for (words) |a| for (words) |b| {
-            // U+01C5 is past the table (U+0180 and up)
-            const fast = std.mem.find(u8, a, "\u{1C5}") == null and std.mem.find(u8, b, "\u{1C5}") == null;
+            // U+01C5 is past the table (U+0180 and up); a script order of the caller's own goes
+            // to the full path (a tailoring's `[reorder]` does not)
+            const fast = std.mem.find(u8, a, "\u{1C5}") == null and std.mem.find(u8, b, "\u{1C5}") == null and o.reorder == null;
             if (!std.mem.eql(u8, a, b)) try expectPair(c, a, b, fast);
         };
     }
+    // a completely ignorable character (U+00AD, soft hyphen) counts at the identical level only
+    try expectPair(Collator.root, "a\u{AD}b", "ab", true);
+    try expectPair(Collator.root.withOptions(.{ .strength = .identical }), "a\u{AD}b", "ab", true);
+    try expectPair(Collator.root.withOptions(.{ .strength = .quaternary, .alternate = .shifted }), "a\u{AD}b", "ab", true);
     // the locale's own: Danish uppercase first, Russian Cyrillic before Latin
     try expectPair(init("da", .{}), "a", "A", true);
     try expectPair(init("ru", .{}), "b", "a", true);
@@ -144,6 +149,9 @@ test "fast path: a character past the table or ill-formed UTF-8 goes to the full
     try expectPair(root, "a\xc3", "b", true);
     try expectPair(root, "\xc0\x80", "a", false); // an overlong one
     try expectPair(root, "a\x80", "b", false);
+    try expectPair(root, "\x80", "a", false); // a stray continuation byte
+    try expectPair(root, "\xc3A", "a", false); // a lead byte without its continuation
+    try expectPair(root, "\xc4\x80", "B", true); // U+0100, C4 80: decoded, not a mark
     try expectPair(root, "\u{17F}", "s", true); // the last character of the table
     // a table that is not one of the module's: no fast path
     var copy = collate.tailoredLocales()[0];
@@ -156,7 +164,7 @@ test "fast path: sort keys of strings longer than one walk's buffers are the ful
     // walks the string once per level instead
     var buf: [600]u8 = undefined;
     const words = [_][]const u8{ "Chata ", "\u{E9}t\u{E9} ", "aase ", "Stra\u{DF}e ", "dzsungel " };
-    for ([_]usize{ 40, 42, 43, 44, 45, 80, 300 }) |len| {
+    for ([_]usize{ 40, 42, 43, 44, 45, 80, 100, 120, 128, 129, 130, 300 }) |len| {
         var n: usize = 0;
         var i: usize = 0;
         while (n < len) : (i += 1) {
