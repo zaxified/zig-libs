@@ -6,9 +6,9 @@
 
 **Scope:** core — as a mixnet simulator/analysis library, against A. Piotrowska's discrete-event mix network simulator (arXiv 2107.12172, the Loopix/Nym evaluation tool) (surveyed 2026-10-04)
 
-**Audit:** review 2026-10-04 · mutation 2026-11-27 (568/584, 16 eq) · src fbb01db2849cbde6
+**Audit:** review 2026-10-04 · mutation 2026-12-22 (584/600, 16 eq) · src 2eab1776333313b4
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LOOPIX_FUZZ) · ct n/a — mixnet simulation over sphinx (keyword review, 2026-10-07)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, LOOPIX_FUZZ) · ct n/a — mixnet simulation over sphinx (keyword review, 2026-10-07) · panic 2026-12-22 (every pub entry point read; unbounded periods, an infinite delay draw, out-of-range client ids and NaN mean delay fixed; 2 LOW noted)
 
 **Performance:** not measured
 
@@ -324,9 +324,22 @@ is skipped.
   adversary-sweep expected values come from an independent re-implementation of the documented algorithm. The
   existing Poisson anonymity sweep pins the route hash's constants through its margin. No production defect.
 
+**No-panic sweep 2026-12-22.** Read: `LoopixConfig` (validate and the accessors), `MixHeader` (encode, decode,
+currentMix, nextHop, atLastMix), `Prng`, `sampleExpDelay`, `scheduleRelease`, `nextCover`, `nextMixLoop`, `shuffle`,
+the routing functions, `measure`, `measureEndToEnd`, `measureReceiver`, `reorderStats`, `Loopix`, `FifoMix` and the
+scenarios. Packets reach the relay handlers, where `MixHeader.decode` bounds the hop counts before a route index.
+Fixed: (MED) periods over the clock and a mean near 2^54 that converted infinity to an integer; (MED)
+`Origin.client` / `recipient` outside `clients` indexed past a row; (LOW) a NaN mean delay reported perfect
+anonymity, `nextHop` read past a six-hop route, and the release time wrapped at the end of the clock. `measure`'s
+assert is an internal invariant.
+
+**Delta mutation 2026-12-22 (no-panic sweep).** 16 mutants over the new bounds, clamps and client-id guards: 16
+killed, 0 open (two of them, in `nextHop` and `atLastMix`, only by the whole suite).
+
 ## Backlog / deferred
 
-None.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): the `LoopixConfig` topology accessors (`mixNode`, `providerOf`, `clientIndex`, ...) and `pickRoute` / `pickMixLoopRoute` / `pickDestClient` expect a config that passes `validate()` and ids it produced** — an unvalidated config (width 0, over 6 layers) or a non-client `dest` with providers divides by zero or indexes past the route.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `measureEndToEnd` / `measureReceiver` allocate `transits.len * clients` rows and are quadratic in the busiest group.**
 
 ## Roadmap
 
