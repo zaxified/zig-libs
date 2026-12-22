@@ -52,7 +52,7 @@ test "generateSignedPreKey carries the id it was given (default and profile path
     const P = x3dh.Protocol(x3dh.default_profile);
     const id = P.Identity.fromX25519(ik);
     var out: x3dh.SignedPreKey = undefined;
-    P.generateSignedPreKey(&id, 0xBEEF, @splat(2), io, &out);
+    try P.generateSignedPreKey(&id, 0xBEEF, @splat(2), io, &out);
     try testing.expectEqual(@as(u32, 0xBEEF), out.id);
     try testing.expect(P.verifyPreKey(ik.public_key, &out.key_pair.public_key, out.signature));
 }
@@ -233,7 +233,7 @@ test "verifyPreKey refuses a bad signature under both identity encodings, and an
     const ik = X25519.KeyPair.generate(io);
     const id = PX.Identity.fromX25519(ik);
     var spk: x3dh.SignedPreKey = undefined;
-    PX.generateSignedPreKey(&id, 1, @splat(3), io, &spk);
+    try PX.generateSignedPreKey(&id, 1, @splat(3), io, &spk);
     try testing.expect(PX.verifyPreKey(ik.public_key, &spk.key_pair.public_key, spk.signature));
     var bad = spk.signature;
     bad[40] ^= 1;
@@ -245,7 +245,7 @@ test "verifyPreKey refuses a bad signature under both identity encodings, and an
     const PE = x3dh.Protocol(x3dh.omemo_profile);
     const eid = try PE.Identity.fromSeed(@splat(0x55));
     var espk: x3dh.SignedPreKey = undefined;
-    PE.generateSignedPreKey(&eid, 1, @splat(0), io, &espk);
+    try PE.generateSignedPreKey(&eid, 1, @splat(0), io, &espk);
     try testing.expect(PE.verifyPreKey(eid.wire_public, &espk.key_pair.public_key, espk.signature));
     var ebad = espk.signature;
     ebad[0] ^= 1;

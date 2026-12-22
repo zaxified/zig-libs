@@ -260,6 +260,9 @@ pub const InitialMessage = struct {
 
     pub const DecodeError = error{InvalidInitialMessage} || std.mem.Allocator.Error;
 
+    /// `toBytes` writes the ciphertext length as 4 bytes.
+    pub const EncodeError = error{CiphertextTooLong} || std.mem.Allocator.Error;
+
     /// Fixed header size, NOT counting the variable-length `ciphertext`:
     /// `identity_key(32) || ephemeral_key(32) || signed_prekey_id(4 LE) ||
     /// has_opk(1) || one_time_prekey_id(4 LE) || ciphertext_len(4 LE)`.
@@ -267,7 +270,8 @@ pub const InitialMessage = struct {
 
     /// Caller owns the returned slice (`allocator.free`).
     // secret-api-ok: InitialMessage is Alice's wire message (public keys, ids, ciphertext); the lint reads the field name identity_key as secret.
-    pub fn toBytes(m: InitialMessage, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
+    pub fn toBytes(m: InitialMessage, allocator: std.mem.Allocator) EncodeError![]u8 {
+        const ct_len = std.math.cast(u32, m.ciphertext.len) orelse return error.CiphertextTooLong;
         const out = try allocator.alloc(u8, header_length + m.ciphertext.len);
         var off: usize = 0;
         out[off..][0..key_length].* = m.identity_key;
@@ -281,7 +285,7 @@ pub const InitialMessage = struct {
         off += 1;
         std.mem.writeInt(u32, out[off..][0..4], m.one_time_prekey_id orelse 0, .little);
         off += 4;
-        std.mem.writeInt(u32, out[off..][0..4], @intCast(m.ciphertext.len), .little);
+        std.mem.writeInt(u32, out[off..][0..4], ct_len, .little);
         off += 4;
         std.debug.assert(off == header_length);
         @memcpy(out[off..], m.ciphertext);
@@ -631,6 +635,14 @@ pub const omemo_profile: Profile = .{
     .identity_encoding = .ed25519,
 };
 
+/// `Protocol(profile).signPreKey` / `generateSignedPreKey` on an `Identity` that cannot sign.
+pub const SignPreKeyError = error{
+    /// `.ed25519` profiles: the identity's Ed25519 key pair is unusable, because its public key is not the one of its
+    /// secret key or the key is degenerate (identity element, non-canonical or weak public key). `Identity.fromSeed`
+    /// never builds one; a hand-assembled `Identity` can.
+    KeyMismatch,
+};
+
 pub const ProfileError = error{
     /// The bundle or key exchange has no one-time prekey and the profile requires one.
     OneTimePreKeyRequired,
@@ -701,14 +713,20 @@ pub fn Protocol(comptime profile: Profile) type {
         /// signatures are deterministic, RFC 8032).
         /// Stack burned before the call returns (the `.ed25519` arm runs std's
         /// Ed25519 signing, whose expanded key and nonce stay on the stack).
-        pub fn signPreKey(identity: *const Identity, spk_public: *const [key_length]u8, z: xeddsa.RandomData) xeddsa.Signature {
-            return burn.run(burn.sign_burn, xeddsa.Signature, signPreKeyBody, .{ identity, spk_public, &z });
+        ///
+        /// `.ed25519` profiles: an `Identity` assembled by hand whose Ed25519 key pair is not
+        /// usable (see `SignPreKeyError`) is `error.KeyMismatch`.
+        pub fn signPreKey(identity: *const Identity, spk_public: *const [key_length]u8, z: xeddsa.RandomData) SignPreKeyError!xeddsa.Signature {
+            return burn.run(burn.sign_burn, SignPreKeyError!xeddsa.Signature, signPreKeyBody, .{ identity, spk_public, &z });
         }
 
-        fn signPreKeyBody(identity: *const Identity, spk_public: *const [key_length]u8, z: *const xeddsa.RandomData) xeddsa.Signature {
+        fn signPreKeyBody(identity: *const Identity, spk_public: *const [key_length]u8, z: *const xeddsa.RandomData) SignPreKeyError!xeddsa.Signature {
             switch (profile.identity_encoding) {
                 .x25519 => return xeddsa.sign(&identity.dh.secret_key, spk_public, z.*),
-                .ed25519 => return (identity.ed25519.sign(spk_public, null) catch unreachable).toBytes(),
+                .ed25519 => {
+                    const sig = identity.ed25519.sign(spk_public, null) catch return error.KeyMismatch;
+                    return sig.toBytes();
+                },
             }
         }
 
@@ -726,16 +744,17 @@ pub fn Protocol(comptime profile: Profile) type {
             }
         }
 
-        /// A fresh signed prekey under `identity` (see `generateSignedPreKey`).
-        /// Stack burned before the call returns.
-        pub fn generateSignedPreKey(identity: *const Identity, id: u32, z: xeddsa.RandomData, io: std.Io, out: *SignedPreKey) void {
-            burn.run(burn.sign_burn, void, profileGenerateSignedPreKeyBody, .{ identity, id, &z, io, out });
+        /// A fresh signed prekey under `identity` (see `generateSignedPreKey` and `signPreKey` for the errors).
+        /// `out` is written only on success. Stack burned before the call returns.
+        pub fn generateSignedPreKey(identity: *const Identity, id: u32, z: xeddsa.RandomData, io: std.Io, out: *SignedPreKey) SignPreKeyError!void {
+            return burn.run(burn.sign_burn, SignPreKeyError!void, profileGenerateSignedPreKeyBody, .{ identity, id, &z, io, out });
         }
 
-        fn profileGenerateSignedPreKeyBody(identity: *const Identity, id: u32, z: *const xeddsa.RandomData, io: std.Io, out: *SignedPreKey) void {
+        fn profileGenerateSignedPreKeyBody(identity: *const Identity, id: u32, z: *const xeddsa.RandomData, io: std.Io, out: *SignedPreKey) SignPreKeyError!void {
             var kp: X25519.KeyPair = undefined;
             generateKeyPair(io, &kp);
-            out.* = .{ .key_pair = kp, .signature = signPreKeyBody(identity, &kp.public_key, z), .id = id };
+            errdefer std.crypto.secureZero(u8, &kp.secret_key);
+            out.* = .{ .key_pair = kp, .signature = try signPreKeyBody(identity, &kp.public_key, z), .id = id };
         }
 
         /// Alice's side, fail-closed: the profile's one-time prekey rule, the signed
@@ -832,4 +851,38 @@ test "the one-time prekey's DH is mixed into SK (DH4 is not optional decoration)
     const without = deriveSharedSecret(a, b, c, null);
     const with = deriveSharedSecret(a, b, c, @as([key_length]u8, @splat(4)));
     try std.testing.expect(!std.mem.eql(u8, &without, &with));
+}
+
+// ── no-panic sweep 2026-12-22 ─────────────────────────────────────────
+
+/// `r` must be an error union holding the error named `name` (by name, so the test
+/// also compiles against a build whose function does not return that error).
+fn expectErrName(comptime name: []const u8, r: anytype) !void {
+    if (comptime @typeInfo(@TypeOf(r)) != .error_union) return error.TestUnexpectedResult;
+    if (r) |_| return error.TestUnexpectedResult else |e| try std.testing.expectEqualStrings(name, @errorName(e));
+}
+
+test "sweep: InitialMessage.toBytes refuses a ciphertext whose length does not fit the 4-byte field" {
+    // A slice header over memory that is never read, and an allocator that refuses (an unfixed build asked it for 4 GiB): the length alone is under test.
+    const huge = @as([*]const u8, @ptrFromInt(0x1000))[0 .. @as(usize, std.math.maxInt(u32)) + 1];
+    const m: InitialMessage = .{
+        .identity_key = @splat(1),
+        .ephemeral_key = @splat(2),
+        .signed_prekey_id = 3,
+        .one_time_prekey_id = null,
+        .ciphertext = huge,
+    };
+    try expectErrName("CiphertextTooLong", m.toBytes(std.testing.failing_allocator));
+}
+
+test "sweep: signPreKey and generateSignedPreKey on an Ed25519 identity with a mismatched key pair are errors" {
+    const P = Protocol(omemo_profile);
+    var id = try P.Identity.fromSeed(@splat(0x31));
+    defer id.deinit();
+    const other = try std.crypto.sign.Ed25519.KeyPair.generateDeterministic(@splat(0x32));
+    id.ed25519.public_key = other.public_key; // hand-built: the public key is not the secret key's
+    const spk_pub: [key_length]u8 = @splat(7);
+    try expectErrName("KeyMismatch", P.signPreKey(&id, &spk_pub, @splat(0)));
+    var out: SignedPreKey = undefined;
+    try expectErrName("KeyMismatch", P.generateSignedPreKey(&id, 1, @splat(0), std.testing.io, &out));
 }

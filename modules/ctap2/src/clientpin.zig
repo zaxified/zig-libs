@@ -289,10 +289,10 @@ pub fn validateCurrentPin(pin: []const u8) PinError!void {
     if (pin.len > max_pin_bytes) return error.PinTooLong;
 }
 
-/// `newPin` right-padded with 0x00 to 64 bytes. The caller must have
-/// validated `pin.len <= 63`. The result is secret: wipe it.
-pub fn padPin(pin: []const u8) [padded_pin_len]u8 {
-    std.debug.assert(pin.len <= max_pin_bytes);
+/// `newPin` right-padded with 0x00 to 64 bytes; `error.PinTooLong` past 63 bytes (there is
+/// always a padding byte). The result is secret: wipe it.
+pub fn padPin(pin: []const u8) error{PinTooLong}![padded_pin_len]u8 {
+    if (pin.len > max_pin_bytes) return error.PinTooLong;
     var out: [padded_pin_len]u8 = @splat(0);
     @memcpy(out[0..pin.len], pin);
     return out;
@@ -329,7 +329,7 @@ pub const Signature = struct {
     len: u8 = 0,
 
     pub fn slice(self: *const Signature) []const u8 {
-        return self.bytes[0..self.len];
+        return self.bytes[0..@min(self.len, self.bytes.len)]; // `len` is a public field: a hand-built value is cut to the buffer
     }
 };
 
@@ -343,14 +343,15 @@ pub const Token = struct {
     len: u8 = 0,
 
     pub fn slice(self: *const Token) []const u8 {
-        return self.bytes[0..self.len];
+        return self.bytes[0..@min(self.len, self.bytes.len)]; // `len` is a public field: a hand-built value is cut to the buffer
     }
 
     /// `authenticate(token, message)`: the `pinUvAuthParam` for a later
     /// command (e.g. over `clientDataHash` for makeCredential/getAssertion).
     ///
     /// `error.InvalidToken` when the token holds no key of its protocol's
-    /// length: a default-constructed or `deinit`ed token (`len == 0`), or a
+    /// length: a default-constructed or `deinit`ed token (`len == 0`), a token
+    /// longer than its 32-byte buffer (a hand-built `len`), or a
     /// protocol-Two token that is not 32 bytes. Tokens this module returns
     /// never fail.
     pub fn authenticate(self: *const Token, message: []const u8) TokenError!Signature {
@@ -358,6 +359,7 @@ pub const Token = struct {
         switch (self.protocol) {
             .one => {
                 // The key is the whole token (16 or 32 bytes as obtained).
+                if (self.len > self.bytes.len) return error.InvalidToken;
                 const mac = ctap2pin.One.authenticate(self.slice(), message) catch return error.InvalidToken;
                 @memcpy(out.bytes[0..mac.len], &mac);
                 out.len = mac.len;
@@ -643,7 +645,7 @@ pub const Client = struct {
     /// `setPIN` (0x03): set the first PIN. `new_pin` is UTF-8 in NFC.
     pub fn setPin(self: *const Client, new_pin: []const u8) ClientPinError!void {
         try validateNewPin(new_pin, self.min_pin_length);
-        var padded = padPin(new_pin);
+        var padded = try padPin(new_pin);
         defer std.crypto.secureZero(u8, &padded);
 
         var arena = std.heap.ArenaAllocator.init(self.allocator);
@@ -667,7 +669,7 @@ pub const Client = struct {
     pub fn changePin(self: *const Client, current_pin: []const u8, new_pin: []const u8) ClientPinError!void {
         try validateNewPin(new_pin, self.min_pin_length);
         try validateCurrentPin(current_pin);
-        var padded = padPin(new_pin);
+        var padded = try padPin(new_pin);
         defer std.crypto.secureZero(u8, &padded);
         var hash = pinHash(current_pin);
         defer std.crypto.secureZero(u8, &hash);
@@ -802,11 +804,11 @@ test "validateCurrentPin: only the 63-byte cap applies" {
 }
 
 test "padPin and pinHash" {
-    const p = padPin("1234");
+    const p = try padPin("1234");
     try testing.expectEqual(@as(usize, 64), p.len);
     try testing.expectEqualSlices(u8, "1234", p[0..4]);
     for (p[4..]) |b| try testing.expectEqual(@as(u8, 0), b);
-    const full = padPin(strRepeat("a", 63));
+    const full = try padPin(strRepeat("a", 63));
     try testing.expectEqual(@as(u8, 0), full[63]); // always at least one padding byte
     // SHA-256("1234") starts 03ac674216f3e15c761ee1a5e255f067 (same value ctap2pin's vectors use).
     try testing.expectEqualSlices(u8, &.{ 0x03, 0xac, 0x67, 0x42, 0x16, 0xf3, 0xe1, 0x5c, 0x76, 0x1e, 0xe1, 0xa5, 0xe2, 0x55, 0xf0, 0x67 }, &pinHash("1234"));
@@ -834,4 +836,29 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+// ── no-panic sweep 2026-12-22 ───────────────────────────────────────────────
+
+/// `r` must be an error union holding the error named `name` (by name, so the test also compiles against a
+/// build whose function returns no error).
+fn expectErrName(comptime name: []const u8, r: anytype) !void {
+    if (comptime @typeInfo(@TypeOf(r)) != .error_union) return error.TestUnexpectedResult;
+    if (r) |_| return error.TestUnexpectedResult else |e| try testing.expectEqualStrings(name, @errorName(e));
+}
+
+test "sweep: padPin refuses a PIN of 64 bytes instead of copying it past the block" {
+    try expectErrName("PinTooLong", padPin(strRepeat("a", 64)));
+    var long: [300]u8 = @splat('7');
+    try expectErrName("PinTooLong", padPin(&long));
+}
+
+test "sweep: a hand-built Token or Signature with len past its buffer is cut or refused, not indexed out of range" {
+    const tok: Token = .{ .protocol = .one, .len = 200 };
+    try testing.expectEqual(@as(usize, 32), tok.slice().len);
+    try testing.expectError(error.InvalidToken, tok.authenticate("m"));
+    const tok2: Token = .{ .protocol = .two, .len = 255 };
+    try testing.expectError(error.InvalidToken, tok2.authenticate("m"));
+    const sig: Signature = .{ .len = 255 };
+    try testing.expectEqual(@as(usize, 32), sig.slice().len);
 }

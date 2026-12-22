@@ -240,7 +240,8 @@ pub const Device = struct {
             .next_spk_id = 1,
             .next_prekey_id = 1,
         };
-        out.spk = out.newSignedPreKey(io, now) catch unreachable; // id 1 cannot be exhausted
+        // id 1 cannot be exhausted, and `fromSeed` just built a consistent Ed25519 key pair (no `KeyMismatch`).
+        out.spk = out.newSignedPreKey(io, now) catch unreachable;
     }
 
     pub fn deinit(self: *Device, allocator: Allocator) void {
@@ -263,21 +264,21 @@ pub const Device = struct {
         return self.identity.dh.public_key;
     }
 
-    fn newSignedPreKey(self: *Device, io: std.Io, now: i64) error{IdsExhausted}!SignedPreKey {
+    fn newSignedPreKey(self: *Device, io: std.Io, now: i64) error{ IdsExhausted, KeyMismatch }!SignedPreKey {
         if (self.next_spk_id > max_id) return error.IdsExhausted;
         var spk: x3dh.SignedPreKey = undefined;
-        Protocol.generateSignedPreKey(&self.identity, self.next_spk_id, @splat(0), io, &spk);
+        try Protocol.generateSignedPreKey(&self.identity, self.next_spk_id, @splat(0), io, &spk);
         self.next_spk_id += 1;
         return .{ .id = spk.id, .key_pair = spk.key_pair, .signature = spk.signature, .created = now };
     }
 
     /// Rotate the signed prekey: the current one becomes the old one (kept for one more
     /// period, the XEP's SHOULD) and the previous old one is dropped. Republish the bundle.
-    pub fn rotateSignedPreKey(self: *Device, io: std.Io, now: i64) error{IdsExhausted}!void {
-        return burn.run(burn.key_burn, error{IdsExhausted}!void, rotateBody, .{ self, io, now });
+    pub fn rotateSignedPreKey(self: *Device, io: std.Io, now: i64) error{ IdsExhausted, KeyMismatch }!void {
+        return burn.run(burn.key_burn, error{ IdsExhausted, KeyMismatch }!void, rotateBody, .{ self, io, now });
     }
 
-    fn rotateBody(self: *Device, io: std.Io, now: i64) error{IdsExhausted}!void {
+    fn rotateBody(self: *Device, io: std.Io, now: i64) error{ IdsExhausted, KeyMismatch }!void {
         const fresh = try self.newSignedPreKey(io, now);
         if (self.old_spk) |*o| std.crypto.secureZero(u8, &o.key_pair.secret_key);
         self.old_spk = self.spk;

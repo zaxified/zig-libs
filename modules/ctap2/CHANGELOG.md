@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING (source):** `clientpin.padPin` returns `error{PinTooLong}![64]u8` instead of `[64]u8` (callers add `try`). A PIN of 64 bytes or more tripped a `std.debug.assert` (an out-of-bounds copy in ReleaseFast); it is now `error.PinTooLong`. `Client.setPin` / `changePin` already validated the PIN and only propagate the error. **BEHAVIOURAL:** `Token.slice()` and `Signature.slice()` clamp to the 32-byte buffer when a hand-built `len` is larger (was an out-of-bounds slice), and `Token.authenticate` on a Protocol-One token with such a `len` returns `error.InvalidToken`. Found by the 2026-12-22 no-panic sweep.
+
 - **2026-12-16** — **FIX:** `makeCredentialParams` / `getAssertionParams` (and the other requests that
   carry a `pinUvAuthParam`) refuse a param whose length is not its protocol's — 16 bytes for PIN/UV Auth
   Protocol One, 32 for Two (CTAP 2.1). Either length was accepted for either protocol, so a caller mix-up

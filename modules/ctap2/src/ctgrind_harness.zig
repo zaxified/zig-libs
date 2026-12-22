@@ -86,7 +86,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
             std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&verdict));
             try verdict;
             try cp.validateCurrentPin(&pin);
-            const padded = cp.padPin(&pin);
+            const padded = try cp.padPin(&pin);
             const ph = cp.pinHash(&pin);
             for ([_]ctap2.ctap2pin.Protocol{ .one, .two }) |proto| {
                 const ss = shared(proto, taint);
