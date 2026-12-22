@@ -54,6 +54,12 @@ makes one with `example font.ttf out.pdf srgb.icc a` (or a `.otf`).
 
 A runnable page with a table, a picture and links: [`example/main.zig`](example/main.zig).
 
+**What it does not do (yet):** opacity and blend modes, internal links and page labels, PNG input (decode it and pass
+pixels), tiling patterns, kerning, annotations other than links, PDF/A-1 and -2; and on purpose encryption, forms,
+reading PDFs, layout, standard fonts, signatures, SVG and CMYK. The survey against krilla, pdf-writer, printpdf,
+gopdf, fpdf2, libharu, PDFio and pdfkit, and the reason for each, are in [`SPEC.md`](SPEC.md) (`Compared with`,
+`Backlog`).
+
 ## Verify
 
 ```
