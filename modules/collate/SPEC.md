@@ -6,7 +6,7 @@
 
 **Scope:** core — ICU 76 (the collations of the pinned PostgreSQL image), compared with ICU4X `icu_collator`, Rust `feruca`, Go `golang.org/x/text/collate` and Zig `later` (surveyed 2026-12-21 from their documentation and READMEs; ICU's answers through PostgreSQL). Everything ICU 76 does for 97 CLDR locales and root, with every option a sorted list or a lookup needs (strength, alternate with max variable, case level, case first, backwards, numeric, a script order); the collation variants a business list asks for (phonebook German, traditional Spanish …); what is missing (CJK, the `search`, `eor` and Bengali/Kannada traditional variants) is under Backlog.
 
-**Audit:** review 2026-12-17 · mutation 2026-12-22 (642/738, 96 eq) · src c8a8dd4b6c52da7a
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (699/803, 104 eq) · src e2c49dd833afde50
 
 **Hardening:** fuzz 2026-12-22 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`, now with `case_level`, `max_variable`, `reorder` and strings that share a prefix: total preorder, key order = compare (also across `compare`'s prefix skip), canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
@@ -474,6 +474,18 @@ left out instead.
   the buffer's end, and the length changes only past that same check, so it fails again and sets the
   flag again: the same buffer, one comparison more). The words, `head_next` and `latin_raw` are built at
   compile time and take no switch; the derived-tables test checks each against the table's entries.
+- **Delta mutation 2026-12-22 (the full path's shortcuts: `Iter.alone`, `aloneHead`, `nextStarts`,
+  `nextStartsOrMark`, `plainCp`, `startsSegment`, `decode`, `findKey`, `keyOrder`, `rootContractions`,
+  `longestKeyFrom`, `compareFrom`'s primary level first, `Iter.initAt`, `commonPrefix`'s 8-byte step, the lead-byte
+  check in `latinCompare`):** 65 mutants in one ReleaseSafe schemata build, 57 killed, 8 equivalent, 0 open; no
+  test was added. Equivalent, all cost-only: U+007F left to `decodeSlow` (the same code point and length); the
+  8-byte step skipped, or its bytes compared again by the byte loop; the lead-byte check dropped for the second
+  string (the walk refuses the same byte at once and returns null as well); an iterator that starts `unsure`, by
+  `long` or by `guessed` (only a comparison from a cut reads them, and the whole strings then decide, which is what
+  a sure cut must equal); and a stray continuation byte after a character taken as the start of a segment, by
+  `nextStarts` or `nextStartsOrMark` (it is one: U+FFFD, class 0, its own NFD, in no key, before which
+  `Queue.fill` stops too; `startsSegment` only does not claim it). `nfd_props` and `root_heads` are built at compile
+  time and take no switch; the derived-tables tests check every code point.
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 - `python3 -I tools/cldr_gen/settings_cases.py --psql '…'` — regenerates `src/settings_test.zig`
