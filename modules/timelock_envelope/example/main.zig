@@ -119,7 +119,8 @@ pub fn main() !void {
     for (&rnd1.kem_coins, 0..) |*b, i| b.* = @intCast(i + 1);
 
     const plaintext1 = "the launch codes are 12345";
-    const sealed1 = try Envelope128.seal(gpa, plaintext1, &bob.ek, p_pub, round1, &rnd1);
+    var rnd1_once = rnd1; // `seal` consumes it; the original stays for the oracle output below
+    const sealed1 = try Envelope128.seal(gpa, plaintext1, &bob.ek, p_pub, round1, &rnd1_once);
     defer gpa.free(sealed1);
     std.debug.print("session1: sealed {d} bytes for round {d}\n", .{ sealed1.len, round1 });
 

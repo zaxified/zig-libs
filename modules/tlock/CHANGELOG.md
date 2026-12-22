@@ -5,6 +5,17 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING, no-panic sweep:** one draw of randomness serves one encryption. `encrypt` / `encryptSigG2` take
+  `sigma: *[16]u8`, zero it and return `EncryptError!Ciphertext` (`error.UsedRandomness` for an all-zero sigma, which is
+  what a used one is); two messages under one sigma gave away their XOR before the round. The age layer's `encrypt`,
+  `encryptAlloc`, `encryptStream` and their `SigG2` forms take `rnd: *Randomness` with the same rule (a reused value
+  repeated the payload key and nonces); after `NoSpaceLeft` and `encryptAlloc`'s `OutOfMemory` it is untouched. New
+  `Randomness.isUsed`, `ciphersuite.allZero`, `age.EncryptError`, `age.EncryptAllocError`. Callers: pass a `var`, add
+  `try` to the two core calls, draw per call. Files and ciphertexts are unchanged.
+- **2026-12-22** — **BREAKING, no-panic sweep:** `age.PayloadStream.sealChunk` and `age.sealPayload` return
+  `error{MalformedPayload}!void`: a chunk after the last one, a wrong shape or a wrong `out` length was an assert (in
+  ReleaseFast a nonce used twice). `openChunk` / `openPayload` refuse a wrong `out` length the same way. The length
+  helpers (`sealedLen`, `encryptedLen`, `encryptedLenSigG2`, `armoredLen`) saturate.
 - **2026-11-27** — **NO CONSUMER-VISIBLE CHANGE:** killing tests and stack probes of `encryptStream` / `decryptStream` from the 2026-11-25 delta mutation run.
 - **2026-11-26** — **NO CONSUMER-VISIBLE CHANGE:** dead-stack coverage sweep, wave 3: a `testkit.stackprobe` probe of the public secret entry points no probe called — `age.PayloadStream.sealChunk` / `openChunk` (`src/stackprobe2_test.zig`). Clean. Test only.
 - **2026-11-24** — New: the **G2-signature scheme** (drand `"pedersen-bls-unchained"`, kyber `EncryptCCAonG1`): `CiphertextSigG2` (80 bytes, `U ∈ G1`), `encryptSigG2`/`decryptSigG2`, `ciphersuite.h1SigG2` (identity hashed onto `G2`), and the age layer's `encryptSigG2`/`decryptSigG2`/`encryptAllocSigG2`/`decryptAllocSigG2`/`encryptStreamSigG2`/`decryptStreamSigG2`/`encryptedLenSigG2`, with `age.Scheme`. **Source-breaking:** `age.Recipient.ciphertext` is now the union `age.StanzaCiphertext` (`.sig_g1` is the former `Ciphertext`; the stanza body length picks the arm, 128 or 80 bytes), so code that read `recipient.ciphertext` directly adds `.sig_g1`; a stanza of the scheme the called function is not for is `error.InvalidCiphertext`. Verified against the retired testnet `testnet-unchained-3s`: a Go-`tle`-produced file decrypts and re-encrypts byte for byte. ctgrind rows `fp12pow_g2` and `decrypt_g2`; stack probe over the new entry points.

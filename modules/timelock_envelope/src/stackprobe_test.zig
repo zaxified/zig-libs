@@ -290,14 +290,29 @@ fn skipUnlessOptimized() !void {
 fn apiGenerate(out: *Env.SealRandomness, io: std.Io) void {
     out.generate(io);
 }
+// A seal consumes its randomness: it gets a static copy, the needles keep the original.
+var work_rnd: Env.SealRandomness = undefined;
+var work_mrnd: Mu.Randomness = undefined;
+var work_coins: @TypeOf(m_coins) = undefined;
+fn work(rnd: *const Env.SealRandomness) *Env.SealRandomness {
+    work_rnd = rnd.*;
+    return &work_rnd;
+}
+fn workMulti() *Mu.Randomness {
+    work_mrnd = cur_mrnd;
+    work_coins = m_coins;
+    work_mrnd.kem_coins = &work_coins;
+    return &work_mrnd;
+}
+
 fn apiSeal(gpa: std.mem.Allocator, pt: []const u8, ek: *const Kem.EncapsKey, rnd: *const Env.SealRandomness) []u8 {
-    return Env.seal(gpa, pt, ek, beacon_pub, probe_round, rnd) catch unreachable;
+    return Env.seal(gpa, pt, ek, beacon_pub, probe_round, work(rnd)) catch unreachable;
 }
 fn apiOpen(gpa: std.mem.Allocator, env: []const u8, dk: *const Kem.DecapsKey) []u8 {
     return Env.open(gpa, env, dk, round_sig) catch unreachable;
 }
 fn apiSealStream(gpa: std.mem.Allocator, w: *std.Io.Writer, r: *std.Io.Reader, ek: *const Kem.EncapsKey, rnd: *const Env.SealRandomness) void {
-    Env.sealStream(gpa, w, r, ek, beacon_pub, probe_round, rnd) catch unreachable;
+    Env.sealStream(gpa, w, r, ek, beacon_pub, probe_round, work(rnd)) catch unreachable;
 }
 fn apiOpenStream(gpa: std.mem.Allocator, w: *std.Io.Writer, r: *std.Io.Reader, dk: *const Kem.DecapsKey) void {
     Env.openStream(gpa, w, r, dk, round_sig) catch unreachable;
@@ -372,7 +387,7 @@ noinline fn callOpen() void {
 }
 noinline fn callSealMulti() void {
     heap_fba.reset();
-    const e = Mu.sealWithRandomness(heap_fba.allocator(), &cur_pt, &m_eks, beacon_pub, probe_round, &cur_mrnd, .{}) catch unreachable;
+    const e = Mu.sealWithRandomness(heap_fba.allocator(), &cur_pt, &m_eks, beacon_pub, probe_round, workMulti(), .{}) catch unreachable;
     std.mem.doNotOptimizeAway(e.ptr);
 }
 noinline fn callSealMultiIo() void {
@@ -446,7 +461,7 @@ test "STACKPROBE: no time secret, sigma, KEM secret, derived key or plaintext re
             cur_mrnd = .{ .s_time = cur_rnd.s_time, .tlock_sigma = cur_rnd.tlock_sigma, .file_key = undefined, .kem_coins = &m_coins };
             Sha256.hash(&[_]u8{ 't', 'e', '-', 'f', c }, &cur_mrnd.file_key, .{});
             heap_fba.reset();
-            const menv = Mu.sealWithRandomness(heap_fba.allocator(), &cur_pt, &m_eks, beacon_pub, probe_round, &cur_mrnd, .{}) catch unreachable;
+            const menv = Mu.sealWithRandomness(heap_fba.allocator(), &cur_pt, &m_eks, beacon_pub, probe_round, workMulti(), .{}) catch unreachable;
             @memcpy(cur_menv[0..menv.len], menv);
             cur_menv_len = menv.len;
         }

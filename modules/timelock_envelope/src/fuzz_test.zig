@@ -105,20 +105,19 @@ const Base = struct {
         if (ready) return;
         kp = fx.recipientKeypair(0x0C);
         other = fx.recipientKeypair(0x0D);
-        const rnd = fx.fixedRandomness();
-        env = try Env.seal(pa, plaintext, &kp.ek, fx.quicknetPubkey(), fx.seal_round, &rnd);
-        stream_small = try sealStream(plaintext, &rnd);
+        env = try Env.seal(pa, plaintext, &kp.ek, fx.quicknetPubkey(), fx.seal_round, fx.onceRandomness());
+        stream_small = try sealStream(plaintext);
         big_pt = try pa.alloc(u8, stream.chunk_bytes + 10);
         for (big_pt, 0..) |*b, i| b.* = @truncate(i *% 131 +% 7);
-        stream_big = try sealStream(big_pt, &rnd);
+        stream_big = try sealStream(big_pt);
         ready = true;
     }
 
-    fn sealStream(pt: []const u8, rnd: *const Env.SealRandomness) ![]u8 {
+    fn sealStream(pt: []const u8) ![]u8 {
         var aw: std.Io.Writer.Allocating = .init(pa);
         errdefer aw.deinit();
         var r: std.Io.Reader = .fixed(pt);
-        try Env.sealStream(pa, &aw.writer, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, rnd);
+        try Env.sealStream(pa, &aw.writer, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, fx.onceRandomness());
         return aw.toOwnedSlice();
     }
 };

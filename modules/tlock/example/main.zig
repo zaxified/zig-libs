@@ -104,14 +104,16 @@ fn roundA(gpa: std.mem.Allocator) !void {
     // constant -- exercising the `entropy` dep this module declares.
     var sigma: [tlock.block_bytes]u8 = undefined;
     tlock.ciphersuite.randomSigma(&sigma, io);
-    const ct = tlock.encrypt(p_pub, round, &message, &sigma);
+    const ct = try tlock.encrypt(p_pub, round, &message, &sigma);
 
     // Wrong signature first: nobody has round 1000's genuine private key
     // (its beacon signature) except by fetching it from the network -- the
     // temporal secret this scheme sells. Standing in for "not reached yet",
     // a signature for a NEIGHBORING round is offered instead and rejected
     // by the Fiat-Shamir-Okamoto consistency check, by name.
-    const ct_wrong_round = tlock.encrypt(p_pub, round + 1, &message, &sigma);
+    // `encrypt` consumed sigma; every ciphertext draws its own.
+    tlock.ciphersuite.randomSigma(&sigma, io);
+    const ct_wrong_round = try tlock.encrypt(p_pub, round + 1, &message, &sigma);
     var rejected: [tlock.block_bytes]u8 = undefined;
     if (tlock.decrypt(&rejected, round1000Signature(), ct_wrong_round)) |_| {
         return error.UnexpectedAccept;

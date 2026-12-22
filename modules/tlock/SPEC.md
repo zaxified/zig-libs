@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-09-09 · mutation 2026-12-05 (109/122, 13 eq) · src ee5a4d0e8c30218b
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `tlock-age-file` at scale 100 = 2,000 runs, one pairing-heavy encrypt plus up to four decrypts each, TLOCK_FUZZ) · ct 2026-10-02 (ctgrind)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; `tlock-age-file` at scale 100 = 2,000 runs, one pairing-heavy encrypt plus up to four decrypts each, TLOCK_FUZZ) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (encryptions consume their randomness; STREAM shape and length errors instead of asserts)
 
 **Performance:** not measured
 
@@ -281,7 +281,7 @@ age-encryption.org/v1
 - **Armor** (`tle -a`): standard padded base64 of the whole binary file in 64-column
   lines between `-----BEGIN AGE ENCRYPTED FILE-----` and `-----END AGE ENCRYPTED
   FILE-----`. Whole-buffer (`armor`/`dearmor`) or streaming (`ArmorWriter`/`ArmorReader`).
-- **Randomness** is explicit: `age.Randomness` holds the file key, `sigma` and the
+- **Randomness** is explicit and used once (an encryption zeroes it, `error.UsedRandomness` after that): `age.Randomness` holds the file key, `sigma` and the
   nonce, so a fixed set reproduces a file byte-exactly; `Randomness.draw` takes all
   three from `entropy.fill` (fail-closed) and `wipe` zeroes the secrets.
 - **Decryption order:** header syntax, chain hash (if given), the stanza
@@ -317,6 +317,17 @@ age-encryption.org/v1
   `encryptAlloc(.armor = true)`'s file; the armored Go-`tle` fixture decrypts through
   `ArmorReader` (`kat_test.zig`).
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`encrypt` / `decrypt` and the `SigG2` pair, both `Ciphertext`
+codecs, `ciphersuite.*`; in `age`: `Header.parse`, `sealedLen` / `openedLen`, `PayloadStream`, `sealPayload` /
+`openPayload`, `Randomness`, the whole-buffer, allocating and streaming encrypt / decrypt of both schemes,
+`decryptedLen`, `inspectAlloc`, the armor functions, `ArmorWriter`, `ArmorReader`) was read for `assert` /
+`unreachable` on caller values, unchecked arithmetic, slices indexed by a caller's number, allocations from a count on
+the wire and randomness that can be used twice. Round numbers are total over `u64`: 0 and 2^64 - 1 are identities like
+any other, and the stanza parser refuses a decimal above 2^64 - 1. Allocations are bounded by the input's length. The
+file key is bound by the FO check, the header by its MAC, the payload order and end by the STREAM nonce. Fixed: every
+encryption consumes its randomness; the STREAM shape rules and output lengths are errors; the length helpers saturate.
+The remaining `unreachable`s follow lengths the module computed itself.
+
 ## What is deliberately not done
 
 - age recipients other than `tlock` (X25519, scrypt, plugins): a header
@@ -347,7 +358,13 @@ age-encryption.org/v1
 
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a beacon public key at infinity is accepted** — an encryption to it opens
+  with any signature. No chain publishes one, and `drand.parseInfo` refuses it; a caller that decodes a key itself does
+  not get the refusal here. Fix: an error member of `EncryptError`, one comparison per call.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): `age.ArmorWriter.finish` called twice** writes a second END line, which
+  `dearmor` refuses. Fix: a finished flag and `error.WriteFailed`.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): reading an `age.ArmorReader` again after `ReadFailed`** continues behind the
+  bad line. The payload's own tags still refuse the file. Fix: keep `err` and answer it again.
 
 ## Anchoring
 

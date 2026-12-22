@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-08-06 · mutation 2026-12-05 (213/243, 30 eq) · src 20157ba80739c298
 
-**Hardening:** fuzz 2026-10-10 (200,000-run budget, clean at `.scale` 10 = 20,000 runs per harness — a run is a pairing plus an HQC decapsulation, TLE_FUZZ) · ct 2026-10-10 (ctgrind: lock secrets through the KDFs 0; seal/open with randomness, plaintext and HQC dk tainted 8 in-file, all in tlock/HQC/AEAD reached through the envelope, none in this module)
+**Hardening:** fuzz 2026-10-10 (200,000-run budget, clean at `.scale` 10 = 20,000 runs per harness — a run is a pairing plus an HQC decapsulation, TLE_FUZZ) · ct 2026-10-10 (ctgrind: lock secrets through the KDFs 0; seal/open with randomness, plaintext and HQC dk tainted 8 in-file, all in tlock/HQC/AEAD reached through the envelope, none in this module) · panic 2026-12-22 (seals consume their randomness; coin count is an error; lengths saturate)
 **Performance:** not measured
 
 **Known defects:** none recorded
@@ -233,8 +233,7 @@ both properties). `peekHeader` reports version 3. The payload is one-shot like v
 - **Malleability / tamper.** ChaCha20-Poly1305 over the full AAD makes
   every header field and both lock ciphertexts tamper-evident; the round
   number is additionally bound into `K` via the HKDF `info`.
-- **`SealRandomness` reuse is a full break, and this module cannot prevent
-  it.** `(key, nonce)` is a deterministic function of
+- **`SealRandomness` reuse is a full break, so a seal consumes it.** `(key, nonce)` is a deterministic function of
   `(s_time, s_pq, suite_id, round)`; the nonce is never transmitted, so it
   relies entirely on `s_time`/`s_pq` (and therefore `SealRandomness`) being
   fresh per seal. `SealRandomness` is caller-supplied by design (the
@@ -245,7 +244,9 @@ both properties). `peekHeader` reports version 3. The payload is one-shot like v
   nonce: XOR of the two ciphertexts recovers the XOR of the two plaintexts,
   and both authentication tags become forgeable. Always draw a new
   `SealRandomness` (`generate`, or an equivalent fresh draw) for every
-  `seal` call — never cache or replay one.
+  `seal` call. Since 2026-12-22 every seal zeroes the value it used and
+  refuses a used one (`error.UsedRandomness`); a copy the caller kept before
+  the call, or a fixed value outside a test, is still the caller's mistake.
 
 ## Malformed-input handling
 
@@ -260,6 +261,16 @@ authenticity failure to `AuthFailed`. A `std.testing.fuzz` harness drives
 `open` with both random and mutated-valid inputs and asserts it never
 panics and never returns a wrong plaintext (see `security_test.zig`).
 
+
+**No-panic sweep 2026-12-22.** Every pub entry point of `Envelope(Kem)` (`seal`, `parse`, `open`, `peekHeader`,
+`sealStream`, `openStream`, `streamSealedLen`, `sealMulti`, `sealMultiWithRandomness`, `openMulti`, `multiSealedLen`,
+`SealRandomness`, `MultiRandomness`) and `deriveKeys` / `deriveStreamKey` was read for `assert` / `unreachable` on
+caller values, unchecked arithmetic, slices indexed by a number from the wire, allocations from a count on the wire and
+randomness that can be used twice. The plaintext length and the slot count come from the wire; both must give exactly
+the buffer's length before anything is allocated, and the slot count is capped by `Limits`. The round is bound through
+the HKDF `info` and the AAD, so a round changed in the header fails the tag. Fixed: seals consume their randomness; the
+coin count is an error; the length sums saturate (on a 32-bit target `overhead + pt_len` from the wire could overflow;
+such targets are not in `meta.targets`).
 
 ## What is deliberately not done
 
@@ -327,7 +338,9 @@ Run `scripts/modtest timelock_envelope`.
 
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a beacon public key at infinity is accepted** — the time lock then opens with
+  any signature; the recipient's lock still holds. Comes from `tlock.encrypt` (its Backlog has the fix); no chain
+  publishes such a key.
 
 ## Anchoring
 

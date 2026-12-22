@@ -51,7 +51,7 @@ const tlock = @import("tlock");
 //          ciphersuite.block_bytes's doc comment for why 16, not arbitrary).
 // sigma: BF-IBE's random padding — an EXPLICIT parameter (see "Randomness"
 //        below), sourced from ciphersuite.randomSigma(io) in production.
-const ct = tlock.encrypt(p_pub, round, &message, &sigma); // secrets by pointer
+const ct = try tlock.encrypt(p_pub, round, &message, &sigma); // zeroes sigma: one draw, one message
 
 // Once `round` is reached and the beacon publishes its signature:
 var plaintext: [tlock.block_bytes]u8 = undefined;
@@ -79,10 +79,11 @@ the file itself with age's STREAM (ChaCha20-Poly1305, 64 KiB chunks).
 ```zig
 const age = tlock.age;
 
-// Encrypt (`rnd.draw(io)` in production; it holds the file key — wipe it after):
+// Encrypt. One draw serves one file: the call zeroes `rnd`, a second use is
+// error.UsedRandomness.
 var rnd: age.Randomness = undefined;
 rnd.draw(io);
-defer rnd.wipe();
+defer rnd.wipe(); // for a call that refused its arguments
 const file = try age.encryptAlloc(gpa, plaintext, p_pub, round, chain_hash, &rnd, .{ .armor = true });
 defer gpa.free(file);
 
@@ -113,7 +114,7 @@ Armored files stream through `age.ArmorWriter` / `age.ArmorReader` (age's
 
 ```zig
 var aw = age.ArmorWriter.init(out, &buf);           // out: *std.Io.Writer
-try age.encryptStream(gpa, &aw.writer, r, p_pub, round, chain_hash, &rnd);
+try age.encryptStream(gpa, &aw.writer, r, p_pub, round, chain_hash, &rnd); // a fresh `rnd`
 try aw.finish();                                    // last line + END line
 var ar = age.ArmorReader.init(in, &buf2);           // in: *std.Io.Reader (buffer >= 72)
 try age.decryptStream(gpa, w, &ar.reader, round_signature, .{});

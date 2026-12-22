@@ -228,10 +228,10 @@ fn secretRoundSignature(tainted: bool) g1.Affine {
 /// `scripts/checks/ctgrind.sh`'s own accounting discipline asks for. Making
 /// `decrypt` actually succeed here is what gives this row a witness
 /// alongside its in-file count.
-fn fixtureCiphertext() tlock.Ciphertext {
+fn fixtureCiphertext() !tlock.Ciphertext {
     const p_pub = g2.Jacobian.fromAffine(g2.Affine.generator).scalarMul(fixtureSk()).toAffine();
     const message = @as([ciphersuite.block_bytes]u8, @splat(0x5a));
-    const sigma = @as([ciphersuite.block_bytes]u8, @splat(0x11));
+    var sigma = @as([ciphersuite.block_bytes]u8, @splat(0x11));
     return tlock.encrypt(p_pub, fixture_round, &message, &sigma);
 }
 
@@ -252,10 +252,10 @@ fn secretRoundSignatureG2(tainted: bool) g2.Affine {
 }
 
 /// `fixtureCiphertext` of the G2-signature scheme: encrypted to `[sk]G1` at `fixture_round`.
-fn fixtureCiphertextG2() tlock.CiphertextSigG2 {
+fn fixtureCiphertextG2() !tlock.CiphertextSigG2 {
     const p_pub = g1.Jacobian.fromAffine(g1.Affine.generator).scalarMul(fixtureSk()).toAffine();
     const message = @as([ciphersuite.block_bytes]u8, @splat(0x5a));
-    const sigma = @as([ciphersuite.block_bytes]u8, @splat(0x11));
+    var sigma = @as([ciphersuite.block_bytes]u8, @splat(0x11));
     return tlock.encryptSigG2(p_pub, fixture_round, &message, &sigma);
 }
 
@@ -292,9 +292,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
             const p_pub = g2.Affine.generator;
             const round: u64 = 1000;
             const message = secretBlock("ctgrind-tlock-harness-message-v1", tainted);
-            const sigma = secretBlock("ctgrind-tlock-harness-sigma-v1", tainted);
+            var sigma = secretBlock("ctgrind-tlock-harness-sigma-v1", tainted);
 
-            const ct = tlock.encrypt(p_pub, round, &message, &sigma);
+            const ct = try tlock.encrypt(p_pub, round, &message, &sigma);
             // Propagation witness: non-constant-time hex formatting of the
             // (tainted, if taint=yes) ciphertext bytes.
             std.debug.print("ct={x}\n", .{ct.toBytes()});
@@ -302,13 +302,13 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .fp12pow_g2 => {
             // The G2-signature scheme's `encryptSigG2`: the `G1` generator stands in for the public key.
             const message = secretBlock("ctgrind-tlock-harness-message-v1", tainted);
-            const sigma = secretBlock("ctgrind-tlock-harness-sigma-v1", tainted);
-            const ct = tlock.encryptSigG2(g1.Affine.generator, 1000, &message, &sigma);
+            var sigma = secretBlock("ctgrind-tlock-harness-sigma-v1", tainted);
+            const ct = try tlock.encryptSigG2(g1.Affine.generator, 1000, &message, &sigma);
             std.debug.print("ct={x}\n", .{ct.toBytes()});
         },
         .decrypt_g2 => {
             const round_signature = secretRoundSignatureG2(tainted);
-            const ct = fixtureCiphertextG2();
+            const ct = try fixtureCiphertextG2();
             var message: [ciphersuite.block_bytes]u8 = undefined;
             if (tlock.decryptSigG2(&message, round_signature, ct)) |_| {
                 std.debug.print("message={x}\n", .{message});
@@ -318,7 +318,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         },
         .decrypt => {
             const round_signature = secretRoundSignature(tainted);
-            const ct = fixtureCiphertext();
+            const ct = try fixtureCiphertext();
             var message: [ciphersuite.block_bytes]u8 = undefined;
             if (tlock.decrypt(&message, round_signature, ct)) |_| {
                 // The expected outcome: `round_signature` genuinely corresponds

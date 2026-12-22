@@ -103,6 +103,9 @@ pub const SealError = std.mem.Allocator.Error || error{
     /// The plaintext is longer than the wire format's `u32` length field
     /// can encode (~4 GiB). Not a realistic dead-man-switch payload.
     PlaintextTooLarge,
+    /// The randomness was consumed by an earlier seal, or never drawn: one of
+    /// its secrets is all zero.
+    UsedRandomness,
 };
 
 /// Errors `open` can return (besides the allocator's). Every malformed
@@ -145,10 +148,10 @@ pub const OpenError = std.mem.Allocator.Error || error{
 /// randomness are freshly drawn per envelope by `SealRandomness.generate`,
 /// so `(key, nonce)` is effectively unique per seal *in that case*.
 ///
-/// **This module cannot enforce that.** `SealRandomness` is caller-supplied
-/// (see its own doc comment) — nothing in the type stops a caller from
-/// reusing one `SealRandomness` value for two `seal` calls to the same
-/// `(suite_id, round)`, and doing so reuses BOTH the ChaCha20-Poly1305 key
+/// **A seal consumes its `SealRandomness`** (zeroed, and refused when used
+/// before), so one value cannot reach two calls; a copy the caller kept can.
+/// Two `seal` calls from one set of values to the same
+/// `(suite_id, round)` reuse BOTH the ChaCha20-Poly1305 key
 /// and the nonce, since neither is transmitted or otherwise varied per
 /// call. Key+nonce reuse under ChaCha20-Poly1305 is a full break: XOR the
 /// two ciphertexts to recover the XOR of the two plaintexts, and a forged
@@ -258,9 +261,10 @@ pub fn Envelope(comptime Kem: type) type {
             /// plaintexts to the same recipient/round with the SAME
             /// `SealRandomness` value reuses both the AEAD key and the
             /// nonce — a full ChaCha20-Poly1305 break (plaintext-XOR
-            /// recovery, forgeable tags). This type does not and cannot
-            /// enforce freshness; the caller must draw a new value (e.g.
-            /// via `generate`) for every `seal` call.
+            /// recovery, forgeable tags). So `seal` and `sealStream` zero
+            /// the value they used and refuse a used one
+            /// (`error.UsedRandomness`); draw a new one (`generate`) for
+            /// every call. A copy the caller kept is out of their reach.
             ///
             /// Draw all three from a portable, fail-closed entropy source.
             /// `entropy.fill` and not `io.random` precisely because of the
@@ -275,9 +279,20 @@ pub fn Envelope(comptime Kem: type) type {
                 entropy.fill(io, &out.kem_coins);
             }
 
-            /// Zero all three secrets once the envelope is sealed.
+            /// Zero all three secrets. A seal does this to the value it used;
+            /// a caller needs it only for a value no seal accepted.
             pub fn wipe(self: *SealRandomness) void {
                 std.crypto.secureZero(u8, std.mem.asBytes(self));
+            }
+
+            /// Whether one of the three secrets is all zero: consumed, or
+            /// never drawn.
+            pub fn isUsed(self: *const SealRandomness) bool {
+                var used = false;
+                for ([_][]const u8{ &self.s_time, &self.tlock_sigma, &self.kem_coins }) |s| {
+                    if (tlock.ciphersuite.allZero(s)) used = true;
+                }
+                return used;
             }
         };
 
@@ -288,7 +303,9 @@ pub fn Envelope(comptime Kem: type) type {
         ///   PQ lock's public half).
         /// - `p_pub` — the drand beacon master public key (`G2`).
         /// - `round` — the future round `R` the time lock opens at.
-        /// - `rnd` — the per-seal randomness (see `SealRandomness`).
+        /// - `rnd` — the per-seal randomness (see `SealRandomness`), zeroed
+        ///   before the call returns. After `PlaintextTooLarge` and
+        ///   `OutOfMemory` it is untouched.
         ///
         /// `recipient_ek` and `rnd` come in by pointer (`rnd` is all secret,
         /// the key is ~2–7 KiB); the body runs one frame down and is burned
@@ -299,7 +316,7 @@ pub fn Envelope(comptime Kem: type) type {
             recipient_ek: *const Kem.EncapsKey,
             p_pub: g2.Affine,
             round: u64,
-            rnd: *const SealRandomness,
+            rnd: *SealRandomness,
         ) SealError![]u8 {
             return burn.run(burn.envelope_burn, SealError![]u8, sealBody, .{ allocator, plaintext, recipient_ek, p_pub, round, rnd });
         }
@@ -310,12 +327,16 @@ pub fn Envelope(comptime Kem: type) type {
             recipient_ek: *const Kem.EncapsKey,
             p_pub: g2.Affine,
             round: u64,
-            rnd: *const SealRandomness,
+            rnd: *SealRandomness,
         ) SealError![]u8 {
             if (plaintext.len > std.math.maxInt(u32)) return error.PlaintextTooLarge;
+            if (rnd.isUsed()) return error.UsedRandomness;
+            const out = try allocator.alloc(u8, overhead +| plaintext.len);
+            errdefer allocator.free(out);
+            defer rnd.wipe();
 
             // Lock 1 (time): timelock-encrypt s_time to round R.
-            const tl = tlock.encrypt(p_pub, round, &rnd.s_time, &rnd.tlock_sigma);
+            const tl = try tlock.encrypt(p_pub, round, &rnd.s_time, &rnd.tlock_sigma);
             const tl_bytes = tl.toBytes();
 
             // Lock 2 (PQ): encapsulate s_pq to the recipient.
@@ -327,9 +348,6 @@ pub fn Envelope(comptime Kem: type) type {
             var keys: DerivedKeys = undefined;
             deriveKeysBody(&keys, &rnd.s_time, &enc.ss, suite_id, round);
             defer std.crypto.secureZero(u8, std.mem.asBytes(&keys));
-
-            const out = try allocator.alloc(u8, overhead + plaintext.len);
-            errdefer allocator.free(out);
 
             // Header.
             @memcpy(out[0..4], &magic);
@@ -383,10 +401,10 @@ pub fn Envelope(comptime Kem: type) type {
             const pt_len = std.mem.readInt(u32, buf[pt_len_off..][0..4], .little);
 
             // Total size is fully determined by pt_len; require an exact
-            // match (no trailing slack, no shortfall). `pt_len` is a u32
-            // and `overhead` is comptime, so this addition cannot
-            // overflow a usize on any supported target.
-            const total = overhead + @as(usize, pt_len);
+            // match (no trailing slack, no shortfall). Saturating: on a
+            // 32-bit target a `pt_len` near 2^32 would overflow a usize, and
+            // no buffer is `maxInt(usize)` long.
+            const total = overhead +| @as(usize, pt_len);
             if (buf.len != total) return error.LengthMismatch;
 
             return .{
