@@ -306,3 +306,29 @@ test "keyGen: the derive-input bound is exact, and key_dst selects the hash-to-s
     try testing.expectEqualSlices(u8, &testSkBytes(&by_default), &testSkBytes(&by_name));
     try testing.expect(!std.mem.eql(u8, &testSkBytes(&by_default), &testSkBytes(&other)));
 }
+
+test "keyGen refuses a derived zero scalar (the mutant that accepts it, 2026-12-22)" {
+    // `hash_to_scalar` returning 0 has probability about 2^-255 with the real
+    // hash, so the suite is replaced: `keyGenWith` takes any type that has the
+    // two declarations it uses.
+    const Zero = struct {
+        const keygen_dst = "zero";
+        fn hashToScalar(_: []const u8, _: []const u8) Fr {
+            return Fr.zero;
+        }
+    };
+    var sk: SecretKey = undefined;
+    @memset(std.mem.asBytes(&sk), 0xaa);
+    try testing.expectError(error.InvalidSecretKey, keyGenWith(Zero, &sk, strRepeat("k", 32), "", null));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&sk), 0));
+
+    // The same type with a non-zero output is a key: the refusal is about zero.
+    const One = struct {
+        const keygen_dst = "one";
+        fn hashToScalar(_: []const u8, _: []const u8) Fr {
+            return Fr.one;
+        }
+    };
+    try keyGenWith(One, &sk, strRepeat("k", 32), "", null);
+    try testing.expect(!sk.scalar.isZero());
+}
