@@ -798,3 +798,66 @@ test "dates that are none, JPEG kinds PDF has not" {
         if (marker <= 0xc2) _ = try read else try testing.expectError(error.BadImage, read);
     }
 }
+
+/// A document that calls everything an untagged document can, for the tests
+/// of byte identity below.
+fn everything(opts: pdf.Options, out: *std.Io.Writer) !void {
+    var d: pdf.Document = try .init(testing.allocator, out, opts);
+    defer d.deinit();
+    const font = try d.addFont(fixture, 0);
+    const style: pdf.TextStyle = .{ .font = font, .size = 11, .color = .{ .r = 200, .g = 10 } };
+    const img = try d.addImage(.{ .width = 2, .height = 1, .pixels = .{ .rgba = &.{ 255, 0, 0, 128, 0, 255, 0, 255 } } });
+    const sh = try d.addAxialShading(.{ .x0 = 0, .y0 = 0, .x1 = 100, .y1 = 0, .stops = &.{ .{ .offset = 0, .color = .black }, .{ .offset = 1, .color = .white } } });
+    const rad = try d.addRadialShading(.{ .x0 = 50, .y0 = 50, .r0 = 0, .x1 = 50, .y1 = 50, .r1 = 40, .stops = &.{ .{ .offset = 0, .color = .white }, .{ .offset = 1, .color = .black } } });
+    for (0..2) |n| {
+        var p = try d.addPage(.{ .w = 300, .h = 200 });
+        defer p.deinit();
+        try p.bookmark(@intCast(n), "Page", 20);
+        try p.text(style, 10, 20, "AB A x");
+        try p.textRotated(style, 100, 100, 30, "AB");
+        try p.line(0, 0, 100, 100, .{ .dash = .{ 3, 1 } });
+        try p.strokeRect(.{ .x = 5, .y = 5, .w = 50, .h = 20 }, .{});
+        try p.fillRects(&.{ .{ .x = 0, .y = 0, .w = 4, .h = 4 }, .{ .x = 8, .y = 0, .w = 4, .h = 4 } }, .gray(90));
+        try p.pushClip(.{ .x = 0, .y = 0, .w = 150, .h = 100 });
+        try p.image(img, .{ .x = 10, .y = 30, .w = 60, .h = 30 });
+        try p.popClip();
+        try p.path(&.{ .{ .move = .{ .x = 1, .y = 1 } }, .{ .line = .{ .x = 40, .y = 9 } }, .close }, .{ .fill = .{ .b = 200 }, .stroke = .{} });
+        try p.ellipse(.{ .x = 120, .y = 20, .w = 60, .h = 40 }, .{ .stroke = .{} });
+        try p.roundedRect(.{ .x = 120, .y = 70, .w = 60, .h = 40 }, 8, .{ .fill = .gray(200) });
+        try p.fillShading(.{ .x = 10, .y = 120, .w = 100, .h = 20 }, sh);
+        try p.pushClipPath(&.{ .{ .move = .{ .x = 0, .y = 0 } }, .{ .line = .{ .x = 50, .y = 0 } }, .{ .line = .{ .x = 0, .y = 50 } } }, false);
+        try p.shade(rad);
+        try p.popClip();
+        try p.link(.{ .x = 10, .y = 10, .w = 40, .h = 12 }, "https://example.org/a b");
+        try p.end();
+    }
+    if (opts.pdfa != null) try d.attach(.{ .name = "a.xml", .data = "<a/>", .media_type = "text/xml", .relationship = .data });
+    try d.finish();
+}
+
+test "an untagged document is byte for byte what the module wrote before tagging existed" {
+    // the digests were made with the module as it was before `Options.tagged`
+    // (the commit this feature is based on), by this very function
+    const srgb = @embedFile("testdata/srgb.icc");
+    const Case = struct { opts: pdf.Options, digest: []const u8 };
+    const cases = [_]Case{
+        .{ .opts = .{ .title = "T", .language = "cs" }, .digest = "989a0b08fd7d0123f50175fbd44e0906304f32e5ff00b60b632652c5167f9a28" },
+        .{ .opts = .{ .compress = false, .hinting = true }, .digest = "21d772bb3b974743e0b347710eff898645d3f0613b7109aa1dc9a66396d9618e" },
+        .{ .opts = .{ .title = "T", .pdfa = .{ .profile = srgb }, .created = .{ .year = 2026, .month = 12, .day = 22 } }, .digest = "3e74b434b832861ef92e9c78197a3bd23dc1d83ae59bfcc5f896b3add89c6b92" },
+    };
+    var bad = false;
+    for (cases) |c| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try everything(c.opts, &out.writer);
+        var h: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(out.written(), &h, .{});
+        var hex: [64]u8 = undefined;
+        _ = std.mem.print(&hex, "{x}", .{h[0..]}) catch unreachable;
+        if (!std.mem.eql(u8, c.digest, &hex)) {
+            std.debug.print("digest {s}\n", .{hex});
+            bad = true;
+        }
+    }
+    if (bad) return error.DigestDiffers;
+}

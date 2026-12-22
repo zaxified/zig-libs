@@ -8,7 +8,11 @@
 //!   - calls refused and pages given up leave the document whole: its table
 //!     points at every object, every stream has its length and inflates;
 //!   - `q` and `Q` balance on every page;
-//!   - every object, font and shading that is named exists.
+//!   - every object, font and shading that is named exists;
+//!   - a tagged document (a third of them, with tag calls among the rest):
+//!     every drawing is inside one marked-content sequence, none nested, and
+//!     the marked contents of each page are the kids the structure tree and
+//!     the parent tree hold for it, pages given up included.
 //! And any bytes as a JPEG: an `Error` or a size that is not zero.
 
 const std = @import("std");
@@ -18,7 +22,7 @@ const pdf = @import("root.zig");
 const tests = @import("tests.zig");
 const fuzz_driver = testkit.fuzz.driver;
 
-const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused };
+const Label = enum { refused, call_refused, whole, text, image, link, bookmark, clip, graphics, pages, jpeg_read, jpeg_refused, tagged, tag_open, tag_close, artifact, marked, untagged_refused };
 
 var counts: [@typeInfo(Label).@"enum".field_names.len]usize = @splat(0);
 
@@ -86,6 +90,8 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
     }
     const ids = try f.pageIds(gpa);
     defer gpa.free(ids);
+    const tagged = std.mem.find(u8, f.object(1), "/StructTreeRoot ") != null;
+    if (tagged) mark(.tagged);
     for (0..ids.len) |i| {
         const c = try f.page(gpa, i);
         defer gpa.free(c);
@@ -97,16 +103,68 @@ pub fn fuzzCalls(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!voi
             if (depth < 0) return error.StateNotBalanced;
         }
         if (depth != 0) return error.StateNotBalanced;
+        if (tagged) try checkMarked(f, ids[i], c);
         if (std.mem.count(u8, c, " BT ") != std.mem.count(u8, c, " ET\n")) return error.TextNotBalanced;
         if (std.mem.find(u8, c, "/Sh0 ") != null and std.mem.find(u8, f.object(3), "/Sh0 ") == null) return error.NamesAShadingThatIsNot;
         if (std.mem.find(u8, c, "/F0 ") != null and std.mem.find(u8, f.object(3), "/F0 ") == null) return error.NamesAFontThatIsNot;
     }
 }
 
+/// What the marked content of a tagged page must be: sequences that are
+/// opened and closed, none inside another, text only inside one; and as many
+/// as the structure tree and the parent tree hold for the page.
+fn checkMarked(f: tests.File, page: usize, c: []const u8) !void {
+    var open = false;
+    var mcids: usize = 0;
+    var it = std.mem.tokenizeAny(u8, c, " \n");
+    while (it.next()) |tok| {
+        if (std.mem.eql(u8, tok, "BDC") or std.mem.eql(u8, tok, "BMC")) {
+            if (open) return error.MarkedContentNested;
+            open = true;
+            mark(.marked);
+        } else if (std.mem.eql(u8, tok, "EMC")) {
+            if (!open) return error.MarkedContentNotOpen;
+            open = false;
+        } else if (std.mem.eql(u8, tok, "BT") or std.mem.eql(u8, tok, "Do") or std.mem.eql(u8, tok, "sh") or std.mem.eql(u8, tok, "S") or std.mem.eql(u8, tok, "f")) {
+            if (!open) return error.PaintedOutsideMarkedContent;
+        } else if (std.mem.eql(u8, tok, "/MCID")) mcids += 1;
+    }
+    if (open) return error.MarkedContentNotClosed;
+    // the kids the structure tree holds for the page
+    const root = try f.ref(1, "/StructTreeRoot ");
+    var needle_buf: [48]u8 = undefined;
+    const needle = try std.mem.print(&needle_buf, "<< /Type /MCR /Pg {d} 0 R /MCID ", .{page});
+    var kids: usize = 0;
+    for (root + 2..f.offsets.len) |id| {
+        if (f.offsets[id] == 0) continue;
+        const o = f.object(id);
+        if (!std.mem.startsWith(u8, o, "<< /Type /StructElem")) break;
+        kids += std.mem.count(u8, o, needle);
+    }
+    if (kids != mcids) return error.StructureAndContentDisagree;
+    // and the parent tree's array for it
+    const o = f.object(page);
+    const at = std.mem.find(u8, o, "/StructParents ") orelse return if (mcids == 0) {} else error.NoStructParents;
+    const key = std.mem.sliceTo(o[at + 15 ..], ' ');
+    const nums = f.object(root + 1);
+    var key_buf: [24]u8 = undefined;
+    const from = std.mem.find(u8, nums, try std.mem.print(&key_buf, " {s} [", .{key})) orelse
+        std.mem.find(u8, nums, try std.mem.print(&key_buf, "[{s} [", .{key})) orelse return error.NoParentTreeEntry;
+    const arr = std.mem.sliceTo(nums[from + key.len + 3 ..], ']');
+    if (std.mem.count(u8, arr, " 0 R") != mcids) return error.ParentTreeAndContentDisagree;
+}
+
 fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
     var buf: [64]u8 = undefined;
     var title: [64]u8 = undefined;
-    var d: pdf.Document = try .init(gpa, w, .{ .title = text(src, &title), .compress = src.index(2) == 0, .hinting = src.index(2) == 0 });
+    const tagged = src.index(3) == 0;
+    var d: pdf.Document = try .init(gpa, w, .{
+        .title = text(src, &title),
+        .compress = src.index(2) == 0,
+        .hinting = src.index(2) == 0,
+        .tagged = tagged,
+        .language = if (tagged) "en" else "",
+    });
     defer d.deinit();
     const font = try d.addFont(tests.fixture, 0);
     var image: ?pdf.ImageId = null;
@@ -114,6 +172,7 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
     for (0..src.index(4)) |_| {
         var p = try d.addPage(.{ .w = 100 + number(src), .h = 100 });
         defer p.deinit();
+        if (tagged and src.index(2) == 0) p.tagOpen(.p, .{}) catch |err| try refused(err);
         for (0..src.index(12)) |_| call(src, &d, &p, font, &image, &shading, &buf) catch |err| try refused(err);
         if (src.index(10) == 0) continue; // a page given up
         try p.end();
@@ -123,7 +182,7 @@ fn draw(src: anytype, gpa: std.mem.Allocator, w: *std.Io.Writer) !void {
 }
 
 fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *?pdf.ImageId, shading: *?pdf.ShadingId, buf: []u8) !void {
-    switch (src.index(14)) {
+    switch (src.index(17)) {
         0, 1 => {
             try p.text(.{ .font = font, .size = number(src) }, number(src), number(src), text(src, buf));
             mark(.text);
@@ -184,6 +243,22 @@ fn call(src: anytype, d: *pdf.Document, p: *pdf.Page, font: pdf.FontId, image: *
             }
             mark(.graphics);
         },
+        14 => {
+            try p.tagOpen(@fromBackingInt(@intCast(src.index(19))), .{
+                .alt = if (src.index(3) == 0) "" else text(src, buf),
+                .lang = if (src.index(4) == 0) "cs" else "",
+                .scope = if (src.index(4) == 0) .column else null,
+            });
+            mark(.tag_open);
+        },
+        15 => {
+            try p.tagClose();
+            mark(.tag_close);
+        },
+        16 => {
+            if (src.index(2) == 0) try p.artifactOpen(@fromBackingInt(@intCast(src.index(5)))) else try p.artifactClose();
+            mark(.artifact);
+        },
         else => {
             const stops = [_]pdf.Stop{
                 .{ .offset = if (src.index(8) == 0) number(src) else 0, .color = .{ .r = src.value(u8) } },
@@ -209,6 +284,10 @@ fn point(src: anytype) pdf.Point {
 fn refused(err: anyerror) !void {
     switch (err) {
         error.BadNumber, error.InvalidUtf8, error.BadImage, error.NoClip, error.BadPath, error.BadShading => mark(.call_refused),
+        error.Untagged, error.BadTag, error.MissingAlt, error.UnmappedText => {
+            mark(.call_refused);
+            mark(.untagged_refused);
+        },
         else => return err,
     }
 }
