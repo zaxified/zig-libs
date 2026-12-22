@@ -485,22 +485,28 @@ pub const rbac = struct {
             return false;
         }
 
-        /// Does `role` grant this permission via an inherited (junior)
-        /// role? Safe to recurse: `addHierarchy` guarantees the juniors
-        /// graph is acyclic.
-        fn roleGrantsTransitive(self: *const Engine, role: []const u8, action: []const u8, resource: []const u8) bool {
-            const rd = self.roles.get(role) orelse return false;
-            for (rd.juniors.items) |j| {
-                if (self.roleGrantsDirect(j, action, resource)) return true;
-                if (self.roleGrantsTransitive(j, action, resource)) return true;
+        /// Whether a role inherited by one of `held` grants. Iterative, each role
+        /// once: the hierarchy is a DAG, so walking it path by path is exponential
+        /// in a ladder of diamonds, and recursion overflows on a long chain.
+        fn grantsInherited(self: *const Engine, scratch: Allocator, held: *const RoleSet, action: []const u8, resource: []const u8) Allocator.Error!bool {
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            defer seen.deinit(scratch);
+            var stack: std.ArrayListUnmanaged([]const u8) = .empty;
+            defer stack.deinit(scratch);
+            var it = held.keyIterator();
+            while (it.next()) |r| try stack.append(scratch, r.*);
+            while (stack.pop()) |name| {
+                const rd = self.roles.get(name) orelse continue;
+                for (rd.juniors.items) |j| {
+                    if (seen.contains(j)) continue;
+                    try seen.put(scratch, j, {});
+                    if (self.roleGrantsDirect(j, action, resource)) return true;
+                    try stack.append(scratch, j);
+                }
             }
             return false;
         }
 
-        /// Resolve `user`'s assigned + inherited roles against
-        /// `action`/`resource`. Default-deny: an unknown user, a user with
-        /// no roles assigned, or a user whose roles (direct + inherited)
-        /// don't cover this permission all return `.deny`.
         /// Adds the records of policy text (Casbin-style CSV, see `policy.zig`); additive, not atomic.
         pub fn loadPolicy(self: *Engine, text: []const u8, diag: ?*PolicyDiag) PolicyError!void {
             return policy_text.load(self, text, diag);
@@ -516,6 +522,12 @@ pub const rbac = struct {
             return policy_text.save(self, w);
         }
 
+        /// Resolve `user`'s assigned + inherited roles against
+        /// `action`/`resource`. Default-deny: an unknown user, a user with
+        /// no roles assigned, or a user whose roles (direct + inherited)
+        /// don't cover this permission all return `.deny`.
+        /// A hierarchy larger than a 4 KiB scratch buffer borrows from the
+        /// engine's allocator, so concurrent checks need a thread-safe one.
         pub fn check(self: *const Engine, user: []const u8, action: []const u8, resource: []const u8) Decision {
             const held = self.assignments.getPtr(user) orelse
                 return deny("no roles assigned to this user (default-deny)");
@@ -523,10 +535,13 @@ pub const rbac = struct {
             while (it.next()) |r| {
                 if (self.roleGrantsDirect(r.*, action, resource)) return permit("granted directly by an assigned role");
             }
-            it = held.keyIterator();
-            while (it.next()) |r| {
-                if (self.roleGrantsTransitive(r.*, action, resource)) return permit("granted via role hierarchy inheritance");
-            }
+            // A small hierarchy is walked in this buffer; a larger one borrows
+            // from `gpa`, and a walk that cannot allocate denies.
+            var buf: [4096]u8 = undefined;
+            var scratch: std.heap.BufferFirstAllocator = .init(&buf, self.gpa);
+            const inherited = self.grantsInherited(scratch.allocator(), held, action, resource) catch
+                return deny("role hierarchy walk ran out of memory (default-deny)");
+            if (inherited) return permit("granted via role hierarchy inheritance");
             return deny("no assigned or inherited role grants this permission (default-deny)");
         }
     };
@@ -750,9 +765,15 @@ pub const abac = struct {
             .list => |l| l,
             else => return error.TypeMismatch,
         };
+        var comparable = items.len == 0;
         for (items) |item| {
-            if (Value.eqlValue(lv, item) orelse false) return true;
+            const same = Value.eqlValue(lv, item) orelse continue;
+            if (same) return true;
+            comparable = true;
         }
+        // Nothing in the list could have matched: "not a member" would let a
+        // `not` around this permit on a value of the wrong kind.
+        if (!comparable) return error.TypeMismatch;
         return false;
     }
 
@@ -1966,4 +1987,82 @@ test "abac: deny-overrides — an Indeterminate rule beats a firing Permit (fail
     // Sibling: without the unevaluable rule the same Permit wins.
     const only = [_]abac.Rule{rules[0]};
     try testing.expect(abac.evaluate(.{ .rules = &only }, &attrs).isPermit());
+}
+
+// -- no-panic sweep ----------------------------------------------------------
+
+test "sweep: a diamond-laddered hierarchy is decided without walking every path" {
+    var e = rbac.Engine.init(testing.allocator);
+    defer e.deinit();
+    const levels = 48;
+    var names: [levels][2][8]u8 = undefined;
+    var lens: [levels][2]usize = undefined;
+    for (0..levels) |i| for (0..2) |side| {
+        lens[i][side] = (try std.mem.print(&names[i][side], "{d}-{d}", .{ i, side })).len;
+        try e.addRole(names[i][side][0..lens[i][side]]);
+    };
+    var i: usize = levels - 1;
+    while (i > 0) : (i -= 1) for (0..2) |a| for (0..2) |b| {
+        try e.addHierarchy(names[i - 1][a][0..lens[i - 1][a]], names[i][b][0..lens[i][b]]);
+    };
+    try e.addPermission(names[levels - 1][1][0..lens[levels - 1][1]], .{ .action = "read", .resource = "doc" });
+    try e.assignRole("u", names[0][0][0..lens[0][0]]);
+    try testing.expect(e.check("u", "read", "doc").isPermit());
+    try testing.expect(!e.check("u", "write", "doc").isPermit());
+}
+
+test "sweep: a very long hierarchy chain does not overflow the stack" {
+    var e = rbac.Engine.init(testing.allocator);
+    defer e.deinit();
+    const n = 200_000;
+    var a: [12]u8 = undefined;
+    var b: [12]u8 = undefined;
+    try e.addRole("0");
+    try e.assignRole("u", "0");
+    for (1..n) |i| {
+        const senior = try std.mem.print(&a, "{d}", .{i - 1});
+        const junior = try std.mem.print(&b, "{d}", .{i});
+        try e.addRole(junior);
+        try e.addHierarchy(senior, junior);
+    }
+    try e.addPermission(try std.mem.print(&a, "{d}", .{n - 1}), .{ .action = "read", .resource = "doc" });
+    try testing.expect(e.check("u", "read", "doc").isPermit());
+    try testing.expect(!e.check("u", "write", "doc").isPermit());
+}
+
+test "sweep: a hierarchy walk that cannot allocate denies" {
+    var failing = testing.FailingAllocator.init(testing.allocator, .{});
+    var e = rbac.Engine.init(failing.allocator());
+    defer e.deinit();
+    var a: [12]u8 = undefined;
+    var b: [12]u8 = undefined;
+    try e.addRole("0");
+    try e.assignRole("u", "0");
+    for (1..2000) |i| {
+        const senior = try std.mem.print(&a, "{d}", .{i - 1});
+        const junior = try std.mem.print(&b, "{d}", .{i});
+        try e.addRole(junior);
+        try e.addHierarchy(senior, junior);
+    }
+    try e.addPermission("1999", .{ .action = "read", .resource = "doc" });
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try testing.expect(!e.check("u", "read", "doc").isPermit());
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try testing.expect(e.check("u", "read", "doc").isPermit());
+}
+
+test "sweep: `in` over a list with no comparable element is a TypeMismatch, so `not in` cannot permit" {
+    var attrs: abac.Attributes = .{};
+    defer attrs.deinit(testing.allocator);
+    try attrs.put(testing.allocator, .subject, "id", abac.int(7));
+    const id = abac.attr(.subject, "id");
+    const banned = [_]abac.Value{ abac.str("7"), abac.str("8") };
+    const in_banned = abac.inList(id, abac.lit(abac.list(&banned)));
+    try testing.expectError(error.TypeMismatch, abac.evalCondition(in_banned, &attrs, abac.default_max_depth));
+    const rules = [_]abac.Rule{.{ .id = "not-banned", .effect = .permit, .condition = abac.not(&in_banned) }};
+    try testing.expectEqual(Result.deny, abac.evaluate(.{ .rules = &rules }, &attrs).result);
+    // An empty list holds nothing: a plain false.
+    try testing.expect(!try abac.evalCondition(abac.inList(id, abac.lit(abac.list(&.{}))), &attrs, abac.default_max_depth));
 }

@@ -153,7 +153,13 @@ pub const SqlSink = struct {
                 return e;
             };
         }
-        try vt.commit(self.exec.ptr);
+        // A COMMIT can fail and leave the transaction open (SQLite busy): without
+        // the rollback the following writes would succeed inside it and never
+        // be committed.
+        vt.commit(self.exec.ptr) catch |e| {
+            vt.rollback(self.exec.ptr) catch {};
+            return e;
+        };
     }
 };
 
@@ -201,6 +207,8 @@ const FakeDb = struct {
     rollbacks: usize = 0,
     in_tx: bool = false,
     fail_key: ?[]const u8 = null,
+    /// COMMIT fails and leaves the transaction open (SQLite's `SQLITE_BUSY`).
+    fail_commit: bool = false,
 
     fn deinit(self: *FakeDb) void {
         self.clear(&self.rows);
@@ -257,6 +265,7 @@ const FakeDb = struct {
     fn commit(ptr: *anyopaque) anyerror!void {
         const self: *FakeDb = @ptrCast(@alignCast(ptr));
         try testing.expect(self.in_tx);
+        if (self.fail_commit) return error.Busy;
         self.in_tx = false;
         self.commits += 1;
         self.clear(&self.snapshot.?);
@@ -394,4 +403,16 @@ test "SqlSink: identifier grammar [A-Za-z_][A-Za-z0-9_$]* up to 63 bytes" {
     for ([_][]const u8{ "$t", "9t", "t-x" }) |bad| {
         try testing.expectError(error.InvalidIdentifier, SqlSink.init(testing.allocator, db.executor(), .{ .table = bad }, null));
     }
+}
+
+test "sweep: a failed COMMIT is rolled back, so later writes are not inside a dead transaction" {
+    var db: FakeDb = .{ .gpa = testing.allocator, .fail_commit = true };
+    defer db.deinit();
+    var sq = try SqlSink.init(testing.allocator, db.executor(), .{ .table = "t", .dialect = .sqlite }, null);
+    defer sq.deinit();
+    db.sink = &sq;
+    const ops = [_]Sink.BatchOp{.{ .kind = .put, .key = "a", .value = "1" }};
+    try testing.expectError(error.Busy, sq.sink().writeBatch(&ops));
+    try testing.expectEqual(@as(usize, 1), db.rollbacks);
+    try testing.expect(!db.in_tx);
 }

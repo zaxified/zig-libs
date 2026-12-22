@@ -12,7 +12,8 @@ authorized to do this."
   algorithms for the ABAC half.
 - **Platform:** any (pure in-memory logic, no OS calls). **Role:** util. **Concurrency:**
   reentrant — no shared global state; each `Engine`/`Policy`/`Attributes` is owned by its
-  caller.
+  caller. `check` may borrow from the engine's allocator on a large role hierarchy, so concurrent
+  checks need a thread-safe allocator.
 - **Default-deny, structurally:** `rbac.Engine.check` denies an unknown user, an unassigned
   user, or a user whose roles don't cover the permission; `abac.evaluate` collapses
   "no rule matched" and "a rule errored" (missing attribute, type mismatch, depth-bound

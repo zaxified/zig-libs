@@ -404,13 +404,19 @@ pub const Pool = struct {
     window_start_ns: ?u64 = null,
 
     pub fn init(gpa: Allocator, options: Options) Pool {
-        std.debug.assert(options.ewma_alpha > 0 and options.ewma_alpha <= 1);
-        std.debug.assert(options.strategy != .maglev or isPrime(options.maglev_table_size));
-        if (options.slow_start) |ss| std.debug.assert(ss.aggression > 0 and ss.min_weight_percent <= 100);
+        // Out-of-range values are replaced, not asserted: an assert on a
+        // configured value is undefined behaviour in ReleaseFast, and a
+        // composite Maglev table size would never finish filling.
+        var opts = options;
+        if (!(opts.ewma_alpha > 0 and opts.ewma_alpha <= 1)) opts.ewma_alpha = 0.3;
+        if (!isPrime(opts.maglev_table_size)) opts.maglev_table_size = 65537;
+        if (opts.slow_start) |*ss| {
+            if (!(ss.aggression > 0)) ss.aggression = 1.0;
+        }
         return .{
             .gpa = gpa,
-            .options = options,
-            .prng = std.Random.DefaultPrng.init(options.seed),
+            .options = opts,
+            .prng = std.Random.DefaultPrng.init(opts.seed),
         };
     }
 
@@ -2691,4 +2697,33 @@ test "mutation 2026-11-25: private helpers: ring tie-break, a tiny slow-start wi
     try testing.expectEqual(@as(usize, 0), ringIndex(&ring, 31));
     // composite squares: 9, 25, 49 are not prime (the loop must reach d*d == n)
     try testing.expect(!isPrime(9) and !isPrime(25) and !isPrime(49) and isPrime(7) and isPrime(11));
+}
+
+// -- no-panic sweep ----------------------------------------------------------
+
+test "sweep-panic: out-of-range pool options are clamped, not asserted" {
+    var pool = Pool.init(testing.allocator, .{
+        .strategy = .maglev,
+        .maglev_table_size = 8,
+        .ewma_alpha = 0,
+        .slow_start = .{ .window_ns = 100, .aggression = 0, .min_weight_percent = 200 },
+    });
+    defer pool.deinit();
+    try addThree(&pool);
+    const u = pool.pickByKey("key").?;
+    pool.report(u, true, 10);
+    pool.report(pool.pickByKey("key").?, true, 30);
+    try testing.expect(u.ewma_ns > 10 and u.ewma_ns < 30);
+}
+
+test "sweep: an aggression of 0 ramps linearly, and an alpha over 1 is replaced" {
+    var pool = Pool.init(testing.allocator, .{ .ewma_alpha = 2, .slow_start = .{ .window_ns = 100, .aggression = 0 } });
+    defer pool.deinit();
+    const u = try pool.add(.{ .id = "a", .address = "10.0.0.1:80", .weight = 4 });
+    pool.tick(1000);
+    pool.tick(1050);
+    try testing.expectEqual(@as(u64, 2000), u.eff_weight);
+    pool.report(pool.pick().?, true, 10);
+    pool.report(pool.pick().?, true, 30);
+    try testing.expect(u.ewma_ns > 10 and u.ewma_ns < 30);
 }

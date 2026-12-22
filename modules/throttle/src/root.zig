@@ -211,23 +211,27 @@ pub const Throttle = struct {
     long_n: u32 = 0,
 
     pub fn init(options: Options) Throttle {
-        std.debug.assert(options.max_in_flight >= 1);
-        if (options.adaptive) |a| {
-            std.debug.assert(a.min_limit >= 1 and a.rtt_tolerance >= 1.0);
-            std.debug.assert(a.smoothing > 0 and a.smoothing <= 1.0);
-            std.debug.assert(a.backoff_ratio >= 0.5 and a.backoff_ratio < 1.0);
+        // Out-of-range values are replaced, not asserted: an assert on a
+        // configured value is undefined behaviour in ReleaseFast. A
+        // `max_in_flight` of 0 admits nothing; `max_wait_ms` without `io`
+        // sheds instead of waiting.
+        var opts = options;
+        if (opts.adaptive) |*a| {
+            a.min_limit = @max(1, a.min_limit);
+            if (a.initial_limit) |n| a.initial_limit = @max(1, n);
+            if (!(a.rtt_tolerance >= 1.0)) a.rtt_tolerance = 1.5;
+            if (!(a.smoothing > 0 and a.smoothing <= 1.0)) a.smoothing = 0.2;
+            if (!(a.backoff_ratio >= 0.5 and a.backoff_ratio < 1.0)) a.backoff_ratio = 0.9;
         }
-        // Bounded wait blocks on the Io futex — there is no io-less wait in
-        // Zig 0.16 std (std.Thread.Condition/Futex are gone).
-        if (options.max_wait_ms != 0) std.debug.assert(options.io != null);
-        return .{ .options = options };
+        return .{ .options = opts };
     }
 
     /// Nothing to free (the Throttle never allocates); asserts no slot is
     /// still held and nobody is waiting.
     pub fn deinit(t: *Throttle) void {
-        std.debug.assert(t.in_flight_count.load(.seq_cst) == 0);
-        std.debug.assert(t.waiting_count.load(.seq_cst) == 0);
+        // As in `release`: a panic where safety is on, never an `assert`.
+        if (std.debug.runtime_safety and (t.in_flight_count.load(.seq_cst) != 0 or t.waiting_count.load(.seq_cst) != 0))
+            @panic("throttle: deinit with requests in flight");
         t.* = undefined;
     }
 
@@ -548,7 +552,8 @@ pub const Partitioned = struct {
 
     /// Asserts that every slot was released.
     pub fn deinit(p: *Partitioned) void {
-        std.debug.assert(p.total.load(.seq_cst) == 0);
+        if (std.debug.runtime_safety and p.total.load(.seq_cst) != 0)
+            @panic("throttle: deinit with requests in flight");
         p.* = undefined;
     }
 
@@ -2115,4 +2120,45 @@ test "mutation 2026-11-25: gradient2 first samples: a zero RTT is read as 1 ns (
     th.sample(0, 100, false);
     th.sample(1, 100, false);
     try testing.expectEqual(@as(u32, 101), th.limit());
+}
+
+// -- no-panic sweep ----------------------------------------------------------
+
+test "sweep-panic: out-of-range options are clamped, not asserted" {
+    var shut = Throttle.init(.{ .max_in_flight = 0, .max_wait_ms = 10 });
+    defer shut.deinit();
+    try testing.expect(!shut.tryAcquire());
+    try testing.expect(!shut.acquire());
+
+    for ([_]f64{ -1.0, 0.0, 1e30, std.math.nan(f64), std.math.inf(f64) }) |bad| {
+        var t = Throttle.init(.{ .max_in_flight = 4, .adaptive = .{
+            .algorithm = .aimd,
+            .initial_limit = 0,
+            .min_limit = 0,
+            .backoff_ratio = bad,
+            .rtt_tolerance = bad,
+            .smoothing = bad,
+        } });
+        defer t.deinit();
+        try testing.expectEqual(@as(u32, 1), t.limit());
+        const p = t.acquirePermit().?;
+        t.releasePermit(p, .dropped);
+        try testing.expect(t.limit() >= 1 and t.limit() <= 4);
+    }
+}
+
+test "sweep: gradient2 replaces an out-of-range tolerance and smoothing" {
+    var t = Throttle.init(.{ .max_in_flight = 200, .adaptive = .{ .initial_limit = 50, .rtt_tolerance = -1, .smoothing = -1 } });
+    defer t.deinit();
+    // A flat round trip must grow the estimate, as with the default values.
+    t.sample(10_000_000, 100, false);
+    try testing.expect(t.est_limit > 50);
+}
+
+test "sweep: a min_limit of 0 keeps the gradient2 estimate at 1 or more" {
+    var t = Throttle.init(.{ .max_in_flight = 8, .adaptive = .{ .initial_limit = 1, .min_limit = 0, .smoothing = 1, .queue_size = 0 } });
+    defer t.deinit();
+    t.sample(10_000_000, 8, false);
+    t.sample(500_000_000, 8, false);
+    try testing.expect(t.est_limit >= 1);
 }
