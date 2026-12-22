@@ -815,3 +815,39 @@ test "canonical: bignum-aware preferred serialization (RFC 8949 section 3.4.3)" 
     // ... while the lenient decoder takes them as before.
     for (bad) |b| _ = try cbor.decode(arena.allocator(), b, .{});
 }
+
+test "typed: an enum with a tag wider than 64 bits encodes as a bignum and round-trips (no-panic sweep 2026-12-22)" {
+    // `typed.encode` of such an enum went through the 64-bit integer path and
+    // `@intCast` a value above `maxInt(u64)` (a safety panic in Debug/ReleaseSafe,
+    // undefined behaviour in ReleaseFast), while decode of the same item worked.
+    // Expected bytes by hand (RFC 8949 §3.4.3): 2^70 is 0x40 followed by eight
+    // zero bytes; -2^70 is the negative bignum of 2^70 - 1 = 0x3f followed by
+    // eight 0xff bytes.
+    const a = testing.allocator;
+    const U = enum(u128) { small = 5, big = 1 << 70, _ };
+    const S = enum(i128) { neg = -(1 << 70), minus_one = -1, _ };
+
+    const cases = [_]struct { hex: []const u8, u: U }{
+        .{ .hex = "05", .u = .small },
+        .{ .hex = "c249400000000000000000", .u = .big },
+    };
+    for (cases) |c| {
+        const bytes = try cbor.typed.encode(a, c.u, .{});
+        defer a.free(bytes);
+        const want = try unhexAlloc(a, c.hex);
+        defer a.free(want);
+        try testing.expectEqualSlices(u8, want, bytes);
+        const back = try cbor.typed.decode(U, a, bytes, .{});
+        defer back.deinit();
+        try testing.expectEqual(c.u, back.value);
+    }
+    const sneg = try cbor.typed.encode(a, S.neg, .{});
+    defer a.free(sneg);
+    try testing.expectEqualSlices(u8, &unhex("c3493fffffffffffffffff"), sneg);
+    const sback = try cbor.typed.decode(S, a, sneg, .{});
+    defer sback.deinit();
+    try testing.expectEqual(S.neg, sback.value);
+    const sm1 = try cbor.typed.encode(a, S.minus_one, .{});
+    defer a.free(sm1);
+    try testing.expectEqualSlices(u8, &unhex("20"), sm1);
+}
