@@ -1255,12 +1255,13 @@ pub const ScriptError = std.Io.Writer.Error || ListError || error{
 /// version before it is the last, so a second run stops at once and changes
 /// nothing. The history table is made in the schema psql finds first.
 pub fn writeScript(w: *std.Io.Writer, migrations: []const Migration, applied: u32, o: Options) ScriptError!void {
-    checkOptions(&o) catch return error.BadOption;
+    checkOptions(&o) catch |e| return switch (e) {
+        error.NotConsecutive, error.BadFileName => |x| x, // the repeatable list
+        else => error.BadOption,
+    };
     try check(migrations);
     if (applied > migrations.len) return error.NotConsecutive;
     for (migrations[applied..]) |*m| if (m.code != null) return error.CodeMigration;
-    checkRepeatable(o.repeatable) catch |e| return e;
-    if (o.repeatable.len > 0 and o.table.len + repeatable_suffix.len > max_name) return error.BadOption;
     if (o.app_version) |v| if (std.mem.findScalar(u8, v, 0) != null) return error.BadOption;
     var tbuf: [2 * max_name + 2]u8 = undefined;
     var tw: std.Io.Writer = .fixed(&tbuf);

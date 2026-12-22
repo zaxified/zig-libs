@@ -429,7 +429,7 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
             .{ .file = "R__fn.sql", .sql = "CREATE OR REPLACE FUNCTION af() RETURNS int LANGUAGE sql AS 'SELECT 1'" },
         });
         var vals = [_]pgmigrate.Placeholder{.{ .name = "col", .value = "1" }};
-        var o: pgmigrate.Options = .{ .repeatable = &rs, .placeholders = .{ .values = &vals } };
+        var o: pgmigrate.Options = .{ .repeatable = &rs, .placeholders = .{ .values = &vals }, .app_version = "9.9" };
         const before = try pgmigrate.inspect(c, &vs, o);
         check(before.state == .pending and before.repeatable_pending == 2, "repeatable before: {any} {d}", .{ before.state, before.repeatable_pending });
         var tape: Tape = .{};
@@ -438,7 +438,7 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         var sbuf: [32]u8 = undefined;
         check(std.mem.eql(u8, tape.story(&sbuf), "a1d1a0d0a0d0"), "repeatable events: {s}", .{tape.story(&sbuf)});
         o.observer = null;
-        check(try count(c, "SELECT count(*) FROM schema_history_repeatable WHERE component = 'main' AND length(checksum) = 64 AND applied_by = 'postgres' AND millis >= 0") == 2, "repeatable rows", .{});
+        check(try count(c, "SELECT count(*) FROM schema_history_repeatable WHERE component = 'main' AND length(checksum) = 64 AND applied_by = 'postgres' AND millis >= 0 AND app_version = '9.9'") == 2, "repeatable rows", .{});
         check(try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av'") == 1 and try count(c, "SELECT af()") == 1, "repeatable objects", .{});
         check(try count(c, "SELECT count(*) FROM information_schema.columns WHERE table_name = 'schema_history'") == 9, "the history table changed", .{});
         check(try count(c, "SELECT count(*) FROM information_schema.table_privileges WHERE table_name = 'schema_history_repeatable' AND grantee = 'PUBLIC' AND privilege_type = 'SELECT'") == 1, "grant on the table of runs", .{});
@@ -452,6 +452,11 @@ fn checks(init: std.process.Init, gpa: std.mem.Allocator) !u8 {
         _ = try pgmigrate.apply(c, &vs, o, &fault);
         check(try count(c, "SELECT count(*) FROM schema_history_repeatable") == 3 and try count(c, "SELECT count(*) FROM schema_history_repeatable WHERE name = 'view'") == 2, "repeatable: appended", .{});
         check(try count(c, "SELECT count(*) FROM pg_views WHERE viewname = 'av' AND definition LIKE '%2%'") == 1, "repeatable: the new text ran", .{});
+        // the latest row of a name is its state
+        check((try pgmigrate.inspect(c, &vs, o)).repeatable_pending == 0, "repeatable: the latest row decides", .{});
+        vals[0].value = "1";
+        check((try pgmigrate.inspect(c, &vs, o)).repeatable_pending == 1, "repeatable: the old value is a change again", .{});
+        vals[0].value = "2";
         // one that fails rolls back with its row; the versions and the other repeatable stay
         var bad = rs;
         bad[1].sql = "CREATE OR REPLACE VIEW av AS SELECT nope FROM a";

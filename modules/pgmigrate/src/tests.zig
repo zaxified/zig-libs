@@ -288,3 +288,8 @@ test "placeholders: the script has the replaced text, an unknown one is refused"
     try pgmigrate.writeScript(&out.writer, &m, 0, .{});
     try testing.expect(std.mem.find(u8, out.written(), "CREATE TABLE ${schema}.t (a int)\n;\n") != null);
 }
+
+test "placeholders: with an empty prefix or suffix the text is left as it is (the options refuse it earlier)" {
+    try expandIs("${schema}", "${schema}", .{ .values = vals.values, .prefix = "" });
+    try expandIs("${schema}", "${schema}", .{ .values = vals.values, .suffix = "" });
+}
