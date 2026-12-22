@@ -6,7 +6,7 @@
 
 **Scope:** core — Boneh-Franklin FullIdent; Encryption4All/ibe, drand/tlock (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-05 (70/76, 6 eq) · src a903862d399e0054
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (74/80, 6 eq) · src d078f7526472f2ed
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IBE_FUZZ) · ct 2026-10-02 (ctgrind) · panic 2026-12-22 (`encrypt` consumes sigma and refuses a used one)
 

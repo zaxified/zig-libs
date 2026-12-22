@@ -6,7 +6,7 @@
 
 **Scope:** core — draft-irtf-cfrg-bbs-signatures -12 and zkryptium (draft-10) (surveyed 2026-09-30; mvp -> core 2026-10-06 after the pin moved to -12 and the SHAKE-256 suite landed, both suites byte-exact on the draft's vectors)
 
-**Audit:** review 2026-09-09 · mutation 2026-12-22 (143/144, 1 eq) · src 43dc591ce4e3eda8
+**Audit:** review 2026-09-09 · mutation 2026-12-22 (150/152, 2 eq) · src 4874977f826b8228
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean; the two verify oracles at scale 200 = 1,000 runs each (a sign or proof plus up to five pairing checks per run), BBS_FUZZ) · ct 2026-10-06 (ctgrind) · panic 2026-12-22 (every pub entry point read; `proofGen` consumes its random scalars and refuses a zero one, the identity public key refused by both verifiers; 3 LOW noted)
 

@@ -6,7 +6,7 @@
 
 **Scope:** core — dalek-cryptography/bulletproofs, single and aggregated proofs, batch verification (surveyed 2026-09-30, aggregation and batching 2026-10-02)
 
-**Audit:** review 2026-09-15 · mutation 2026-12-22 (420/439, 19 eq) · src 432dcc72bfc20fc6
+**Audit:** review 2026-09-15 · mutation 2026-12-22 (454/473, 19 eq) · src 5d875bb66837f2ee
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, BULLETPROOFS_FUZZ; rp-decode at 1/4, prove-verify at 1/40 of it) · ct 2026-09-15 (ctgrind) · panic 2026-12-22 (every pub entry point read; an `mpc` party refuses bad, repeated and out-of-order challenges and keeps nothing after a refusal, hand-built generators are errors; 3 LOW noted)
 

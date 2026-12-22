@@ -6,7 +6,7 @@
 
 **Scope:** core — snarkjs 0.7.6 + circom 2.2.3 (reference), rapidsnark v0.0.8, arkworks-rs/groth16 0.6.0 (surveyed 2026-10-05)
 
-**Audit:** review 2026-10-02 · mutation 2026-12-05 (592/646, 54 eq) · src c1cbc83e1b531624
+**Audit:** review 2026-10-02 · mutation 2026-12-22 (660/714, 54 eq) · src f4405754e03659a4
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, GROTH16_FUZZ) · ct 2026-10-09 (ctgrind) · panic 2026-12-22 (every pub entry point read; the provers consume `r`, `s`, lengths, indexes and hand-built keys are errors; 5 LOW noted)
 

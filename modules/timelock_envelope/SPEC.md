@@ -6,7 +6,7 @@
 
 **Scope:** core — drand `tle` / age (time-lock and hybrid-PQ file encryption); no equivalent AND-of-locks envelope exists (surveyed 2026-09-30; mvp -> core 2026-10-06 after the streaming format landed)
 
-**Audit:** review 2026-08-06 · mutation 2026-12-05 (213/243, 30 eq) · src 20157ba80739c298
+**Audit:** review 2026-08-06 · mutation 2026-12-22 (234/265, 31 eq) · src 6b09248ea5333b26
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget, clean at `.scale` 10 = 20,000 runs per harness — a run is a pairing plus an HQC decapsulation, TLE_FUZZ) · ct 2026-10-10 (ctgrind: lock secrets through the KDFs 0; seal/open with randomness, plaintext and HQC dk tainted 8 in-file, all in tlock/HQC/AEAD reached through the envelope, none in this module) · panic 2026-12-22 (seals consume their randomness; coin count is an error; lengths saturate)
 **Performance:** not measured
