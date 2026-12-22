@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-01 · mutation 2026-12-16 (950/1030, 80 eq) · src 33ca76b4fbdb669a
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — deterministic IO simulation (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — deterministic IO simulation (keyword review, 2026-10-07) · panic 2026-12-22 (all pub entry points: saturating virtual time, zero options and huge file offsets end in errors or outcomes, two caller-contract asserts removed)
 
 **Performance:** not measured
 
@@ -326,6 +326,12 @@ Run `scripts/modtest simio` (loopback-dependent tests skip where binding is unav
   the code under test calls.
 
 ## Backlog / deferred
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** routing is a Dijkstra over all hosts and all
+  links for every packet, so a large full mesh is slow; `Net.link` (not exported) trusts its host
+  numbers, unlike `Sim.link`; a fault schedule's one-shot drop and duplicate counters are `u32`
+  added without saturation; a `splat` or gather list whose total passes `usize` is not checked;
+  `FaultConfig.disk.max_events` near the limit asks for that many events.
 
 
 ## Anchoring

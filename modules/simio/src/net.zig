@@ -44,6 +44,21 @@ const ns_per_us = std.time.ns_per_us;
 const ns_per_ms = std.time.ns_per_ms;
 const ns_per_s = std.time.ns_per_s;
 
+/// A retransmission interval of zero would retry at the same instant for ever.
+const zero_rto_ns = ns_per_ms;
+/// Copies of one segment before the connection counts as dead, however long
+/// `tcp_user_timeout_ns` is.
+const max_retransmits = 100_000;
+
+fn firstRto(o: NetOptions) u64 {
+    return if (o.tcp_rto_min_ns == 0) zero_rto_ns else o.tcp_rto_min_ns;
+}
+
+fn nextRto(rto: u64, max: u64) u64 {
+    const next = @min(rto *| 2, max);
+    return if (next == 0) zero_rto_ns else next;
+}
+
 pub const LinkConfig = struct {
     /// One-way latency of this link.
     latency_ns: u64 = ns_per_ms,
@@ -331,7 +346,7 @@ pub const Net = struct {
 
     pub fn armDelay(n: *Net, from: u32, to: u32, delay_ns: u64) void {
         const d = n.dirOf(from, to) orelse return;
-        d.delay_ns += delay_ns;
+        d.delay_ns +|= delay_ns;
     }
 
     fn inCut(cut: []const u32, h: u32) bool {
@@ -369,7 +384,8 @@ pub const Net = struct {
                 if (!e.dir[d].up) continue;
                 const v = e.other(d);
                 if (n.done.items[v] or !n.sim.hosts.items[v].up or n.partitioned(u, v)) continue;
-                const nd = n.dist.items[u] + e.cfg.latency_ns + 1;
+                // The largest value stays "not reached".
+                const nd = @min(n.dist.items[u] +| e.cfg.latency_ns +| 1, std.math.maxInt(u64) - 1);
                 if (nd < n.dist.items[v]) {
                     n.dist.items[v] = nd;
                     n.via.items[v] = .{ .edge = @intCast(ei), .dir = d };
@@ -409,14 +425,14 @@ pub const Net = struct {
                 d.dup -= 1;
                 t.dup = true;
             }
-            t.delay += d.delay_ns;
+            t.delay +|= d.delay_ns;
             d.delay_ns = 0;
             const c = e.cfg;
-            t.delay += c.latency_ns + n.prng.belowWide(c.jitter_ns +| 1);
+            t.delay +|= c.latency_ns +| n.prng.belowWide(c.jitter_ns +| 1);
             if (n.prng.permille(c.loss_permille)) t.lost = true;
             if (n.prng.permille(c.dup_permille)) t.dup = true;
             if (n.prng.permille(c.corrupt_permille)) t.corrupt = true;
-            if (n.prng.permille(c.reorder_permille)) t.delay += n.prng.belowWide(c.reorder_ns +| 1);
+            if (n.prng.permille(c.reorder_permille)) t.delay +|= n.prng.belowWide(c.reorder_ns +| 1);
         }
         return t;
     }
@@ -628,9 +644,9 @@ pub const Net = struct {
                 gpa.destroy(copy);
                 break :dup;
             };
-            n.sim.scheduleNet(n.sim.now + t.delay + 1, .{ .packet = copy }) catch freePacket(gpa, copy);
+            n.sim.scheduleNet(n.sim.now +| t.delay +| 1, .{ .packet = copy }) catch freePacket(gpa, copy);
         }
-        n.sim.scheduleNet(n.sim.now + t.delay, .{ .packet = p }) catch freePacket(gpa, p);
+        n.sim.scheduleNet(n.sim.now +| t.delay, .{ .packet = p }) catch freePacket(gpa, p);
     }
 
     fn control(n: *Net, kind: @FieldType(Packet, "kind"), src_host: u32, dst_host: u32, src: net.IpAddress, dst: net.IpAddress, from_sid: u64, to_sid: u64) void {
@@ -798,7 +814,7 @@ pub const Net = struct {
     fn sendSyn(n: *Net, s: *Sock) void {
         n.control(.syn, s.host.id, s.peer_host, sourceOf(s), s.remote, s.sid, 0);
         // The next retry, or the give-up when the SYN timeout comes first.
-        n.sim.scheduleNet(@min(n.sim.now + s.syn_rto, s.syn_deadline), .{ .syn_retry = s.sid }) catch {};
+        n.sim.scheduleNet(@min(n.sim.now +| s.syn_rto, s.syn_deadline), .{ .syn_retry = s.sid }) catch {};
     }
 
     fn synRetry(n: *Net, sid: u64) void {
@@ -809,7 +825,7 @@ pub const Net = struct {
             n.notify(s);
             return;
         }
-        s.syn_rto = @min(s.syn_rto * 2, n.sim.opts.net.tcp_rto_max_ns);
+        s.syn_rto = nextRto(s.syn_rto, n.sim.opts.net.tcp_rto_max_ns);
         n.sendSyn(s);
     }
 
@@ -821,20 +837,22 @@ pub const Net = struct {
         var at = n.sim.now;
         if (n.transit(p.from_host, p.to_host)) |first| {
             var t = first;
-            var rto = o.tcp_rto_min_ns;
+            var rto = firstRto(o);
+            var copies: u32 = 0;
             // A lost segment arrives one retransmission timeout later, then
             // the next copy takes its own chances — until the user timeout,
             // past which the connection is dead (a link that loses everything
             // would otherwise retransmit forever).
             while (t.lost) {
-                if (at - n.sim.now >= o.tcp_user_timeout_ns) {
+                copies += 1;
+                if (at - n.sim.now >= o.tcp_user_timeout_ns or copies > max_retransmits) {
                     seg.doomed = true;
                     break;
                 }
-                at += rto;
-                rto = @min(rto * 2, o.tcp_rto_max_ns);
+                at +|= rto;
+                rto = nextRto(rto, o.tcp_rto_max_ns);
                 t = n.transit(p.from_host, p.to_host) orelse break;
-            } else at += t.delay;
+            } else at +|= t.delay;
         }
         seg.at = @max(at, p.last_at);
         p.last_at = seg.at;
@@ -857,7 +875,7 @@ pub const Net = struct {
         if (doomed or !n.reachable(p.from_host, p.to_host)) {
             const since = p.failing_since orelse blk: {
                 p.failing_since = n.sim.now;
-                p.backoff = o.tcp_rto_min_ns;
+                p.backoff = firstRto(o);
                 break :blk n.sim.now;
             };
             if (doomed or n.sim.now - since >= o.tcp_user_timeout_ns) {
@@ -870,9 +888,9 @@ pub const Net = struct {
                 p.head = 0;
                 return n.maybeFreePipe(p);
             }
-            n.sim.scheduleNet(n.sim.now + p.backoff, .{ .pipe = p }) catch return;
+            n.sim.scheduleNet(n.sim.now +| p.backoff, .{ .pipe = p }) catch return;
             p.scheduled = true;
-            p.backoff = @min(p.backoff * 2, o.tcp_rto_max_ns);
+            p.backoff = nextRto(p.backoff, o.tcp_rto_max_ns);
             return;
         }
         p.failing_since = null;
@@ -977,7 +995,7 @@ pub const Net = struct {
         s.remote = address.*;
         s.peer_host = dst.id;
         s.syn_rto = ns_per_s;
-        s.syn_deadline = sim.now + sim.opts.net.tcp_syn_timeout_ns;
+        s.syn_deadline = sim.now +| sim.opts.net.tcp_syn_timeout_ns;
         n.sendSyn(s);
         const deadline = sim.deadlineOf(h, options.timeout);
         while (true) {
@@ -1150,7 +1168,7 @@ pub const Net = struct {
                 var cursor: Gather = .{ .header = header, .data = data, .splat = splat };
                 var left = amount;
                 while (left > 0) {
-                    const k = @min(left, n.sim.opts.net.tcp_mss);
+                    const k = @min(left, @max(n.sim.opts.net.tcp_mss, 1));
                     const chunk = n.sim.gpa.alloc(u8, k) catch
                         return if (amount == left) error.SystemResources else amount - left;
                     cursor.copy(chunk);

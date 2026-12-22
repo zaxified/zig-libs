@@ -30,9 +30,13 @@ pub const Stack = struct {
     }
 };
 
+/// The smallest stack a task is given.
+pub const min_size = 64 * 1024;
+
 /// Maps a stack of at least `usable` bytes plus one guard page.
 pub fn map(usable: usize) Error!Stack {
     const page = std.heap.pageSize();
+    if (usable > std.math.maxInt(usize) - 2 * page) return error.OutOfMemory;
     const len = std.mem.alignForward(usize, usable, page) + page;
     const rc = linux.mmap(null, len, .{ .READ = true, .WRITE = true }, .{
         .TYPE = .PRIVATE,

@@ -1017,7 +1017,7 @@ pub const Fs = struct {
         const n = of.node;
         const g = fs.alloc();
         // Capacity: count only the growth this write causes.
-        const end = offset + total;
+        const end = std.math.add(u64, offset, total) catch return error.FileTooBig;
         const growth = end -| n.data.items.len;
         var amount = total;
         if (fs.capacity) |cap| {
@@ -1112,8 +1112,7 @@ pub const Fs = struct {
     pub fn seekBy(fs: *Fs, file: File, delta: i64) File.SeekError!void {
         const of = fs.fileOf(file) orelse return error.Unseekable;
         const p: i128 = @as(i128, of.pos) + delta;
-        if (p < 0) return error.Unseekable;
-        of.pos = @intCast(p);
+        of.pos = std.math.cast(u64, p) orelse return error.Unseekable;
     }
 
     pub fn readStreaming(fs: *Fs, file: File, data: []const []u8) Io.Operation.FileReadStreaming.Error!usize {
@@ -1143,6 +1142,7 @@ pub const Fs = struct {
             error.InputOutput => error.InputOutput,
             error.NotOpenForWriting => error.NotOpenForWriting,
             error.AccessDenied => error.AccessDenied,
+            error.FileTooBig => error.FileTooBig,
             error.SystemResources => error.SystemResources,
             else => error.Unexpected,
         };
