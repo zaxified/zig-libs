@@ -382,9 +382,12 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([example, font, plain2, icc, "b2"], check=True)
     compliant(plain2, "2b", "2b")
     ad = open(ann["a"], "rb").read()
-    claim("the annotations are in the file: 4, each with /AP, QuadPoints on the three markups, one Annot element each",
+    claim("the annotations are in the file: 8, each with /AP, QuadPoints on the three markups, one Annot element each",
           ad.count(b"/Type /Annot /Subtype /Highlight") == 1 and ad.count(b"/Type /Annot /Subtype /Text") == 1
-          and ad.count(b"/QuadPoints [") == 3 and ad.count(b"/AP << /N ") == 4 and ad.count(b"/S /Annot /P ") == 4, ad.count(b"/AP << /N "))
+          and ad.count(b"/QuadPoints [") == 3 and ad.count(b"/AP << /N ") == 8 and ad.count(b"/S /Annot /P ") == 8, ad.count(b"/AP << /N "))
+    claim("the free text, line, square and circle are in the file, the AcroForm has no fields and holds the fonts the /DA names",
+          all(ad.count(b"/Type /Annot /Subtype /" + k) == 1 for k in (b"FreeText", b"Line", b"Square", b"Circle"))
+          and ad.count(b"/AcroForm << /Fields [] /DR << /Font << /F0 ") == 1 and ad.count(b"/DA (/F0 12 Tf ") == 1, ad.count(b"/AcroForm"))
     for lv in ("b", "a"):
         code, out, err = run("qpdf", "--check", "--warning-exit-0", ann[lv])
         claim("qpdf finds no error in the annotated level %s file" % lv.upper(), code == 0 and "WARNING" not in out + err, out + err)
@@ -413,6 +416,9 @@ with tempfile.TemporaryDirectory() as tmp:
     claim("qpdf finds no error in the sweep file", code == 0 and "WARNING" not in out + err, out + err)
 
     rejected("an annotation of a tagged file whose Annot element is no standard type (ua1)",
-             patched(tmp, ad, "annot type", b"/S /Annot ", b"/S /Annox ", 4), "ua1")
+             patched(tmp, ad, "annot type", b"/S /Annot ", b"/S /Annox ", 8), "ua1")
+    # the free text must be printed and visible like every annotation
+    rejected("a free text without the print flag (3b)", patched(tmp, bd, "no ft print", b"/Subtype /FreeText /F 4 ", b"/Subtype /FreeText /F 0 "), "3b")
+    rejected("a free text that is hidden (3u)", patched(tmp, open(ann["u"], "rb").read(), "ft hidden", b"/Subtype /FreeText /F 4 ", b"/Subtype /FreeText /F 6 "), "3u")
 
 sys.exit(1 if failed else 0)
