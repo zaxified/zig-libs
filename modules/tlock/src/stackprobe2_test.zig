@@ -21,7 +21,7 @@ var back: [100]u8 = undefined;
 fn sealW(o: []u8, p: []const u8) void {
     st.counter = 0;
     st.finished = false;
-    st.sealChunk(o, p, true);
+    st.sealChunk(o, p, true) catch unreachable;
 }
 fn openW(o: []u8, s: []const u8) !void {
     st.counter = 0;

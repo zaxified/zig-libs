@@ -78,7 +78,10 @@ try drand.verifyRound(&info, &round);
 `parseInfo` also checks that the document's `hash` is the chain hash its
 own contents determine (drand's `chain.Info.Hash()`, exposed as
 `computeChainHash`) — `error.ChainHashMismatch` otherwise — and refuses
-`period == 0` (`error.InvalidPeriod`). `gpa` is used only transiently
+`period == 0` (`error.InvalidPeriod`). That check only makes the document
+agree with itself: whoever serves `/info` can serve another chain with its own
+key and its own correct hash. Compare `info.chain_hash` with the hash of the
+chain you mean before you trust a round verified under it. `gpa` is used only transiently
 inside the parsers (an internal arena, freed before return); every
 returned value (`ChainInfo`, `Round`) owns no heap memory. All parsing is bounds-checked: malformed / truncated /
 oversized JSON or hex yields a typed error (`ParseError` /

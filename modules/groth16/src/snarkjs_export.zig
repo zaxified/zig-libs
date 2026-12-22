@@ -162,7 +162,9 @@ pub fn writeG2(w: *std.Io.Writer, p: G2.Affine) !void {
 
 /// Renders `vk` as `verification_key.json`'s exact byte shape (compact, no
 /// whitespace — `snarkjs`'s own JSON parser doesn't care about formatting).
+/// `error.InvalidKey` for a key without an `ic[0]`.
 pub fn verifyingKeyJson(allocator: std.mem.Allocator, vk: bn254.Groth16VerifyingKey) ![]u8 {
+    if (vk.ic.len == 0) return error.InvalidKey; // `ic[0]` is the constant term
     var aw: std.Io.Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
     const w = &aw.writer;

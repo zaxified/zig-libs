@@ -29,6 +29,14 @@ pub const Constraint = struct {
     a: []const Term,
     b: []const Term,
     c: []const Term,
+
+    /// Every term's index is below `num_vars`.
+    fn fits(self: Constraint, num_vars: usize) bool {
+        for ([_][]const Term{ self.a, self.b, self.c }) |lc| {
+            for (lc) |t| if (t.index >= num_vars) return false;
+        }
+        return true;
+    }
 };
 
 /// A rank-1 constraint system. `num_vars` is the witness length (including
@@ -48,20 +56,38 @@ pub const System = struct {
     /// The three dot products `(Aᵢ·w, Bᵢ·w, Cᵢ·w)` for constraint `i` — the
     /// per-constraint evaluations QAP interpolation samples over the domain.
     /// The witness is secret: the products are computed one frame down and the
-    /// stack they dirtied is zeroed (`burn.helper_burn`); the returned values
-    /// are the caller's to wipe.
-    pub fn evalConstraint(self: System, i: usize, witness: []const Fr) Eval {
-        return burn.run(burn.helper_burn, Eval, evalUnburned, .{ self, i, witness });
+    /// stack they dirtied is zeroed (`burn.helper_burn`). The products go
+    /// straight into `out`, which is the caller's to wipe: an error union
+    /// returned by value would leave a second copy in the caller's frame.
+    /// `error.InvalidCircuit` (`out` untouched) when there is no constraint
+    /// `i` or it names a variable `witness` does not have.
+    pub fn evalConstraint(self: System, out: *Eval, i: usize, witness: []const Fr) EvalError!void {
+        return burn.run(burn.helper_burn, EvalError!void, evalInto, .{ self, out, i, witness });
+    }
+
+    fn evalInto(self: System, out: *Eval, i: usize, witness: []const Fr) EvalError!void {
+        out.* = try self.evalUnburned(i, witness);
     }
 
     /// `(Aᵢ·w, Bᵢ·w, Cᵢ·w)`, the result of `evalConstraint`.
     pub const Eval = struct { a: Fr, b: Fr, c: Fr };
 
+    pub const EvalError = error{InvalidCircuit};
+
+    /// Whether every term of every constraint names one of `num_vars`
+    /// variables. `System` is a plain struct, so a hand-built one may not.
+    pub fn isWellFormed(self: System) bool {
+        for (self.constraints) |con| if (!con.fits(self.num_vars)) return false;
+        return true;
+    }
+
     /// `evalConstraint` without its own burn: for a body that already runs
     /// under one (`isSatisfied`, `qap.checkDivisible`, the provers), where a
     /// burn per constraint would cost a stack wipe per row.
-    pub fn evalUnburned(self: System, i: usize, witness: []const Fr) Eval {
+    pub fn evalUnburned(self: System, i: usize, witness: []const Fr) EvalError!Eval {
+        if (i >= self.constraints.len) return error.InvalidCircuit;
         const con = self.constraints[i];
+        if (!con.fits(witness.len)) return error.InvalidCircuit;
         return .{
             .a = dot(con.a, witness),
             .b = dot(con.b, witness),
@@ -69,17 +95,18 @@ pub const System = struct {
         };
     }
 
-    /// Returns `true` iff `witness` satisfies EVERY constraint. `witness.len`
-    /// must equal `num_vars`. Runs one frame down and zeroes the stack it
+    /// Returns `true` iff `witness` satisfies EVERY constraint. `false` for a
+    /// witness that is not `num_vars` long and for a constraint that names a
+    /// variable the witness does not have. Runs one frame down and zeroes the stack it
     /// dirtied (the witness and its dot products are secret).
     pub fn isSatisfied(self: System, witness: []const Fr) bool {
-        std.debug.assert(witness.len == self.num_vars);
+        if (witness.len != self.num_vars) return false;
         return burn.run(burn.helper_burn, bool, isSatisfiedBody, .{ self, witness });
     }
 
     fn isSatisfiedBody(self: System, witness: []const Fr) bool {
         for (self.constraints, 0..) |_, i| {
-            const e = self.evalUnburned(i, witness);
+            const e = self.evalUnburned(i, witness) catch return false;
             if (!e.a.mul(e.b).eql(e.c)) return false;
         }
         return true;
@@ -137,7 +164,8 @@ test "evalConstraint returns the three dot products" {
     const cons = example.constraints();
     const sys = example.system(&cons);
     const good = example.goodWitness();
-    const e = sys.evalConstraint(0, &good);
+    var e: System.Eval = undefined;
+    try sys.evalConstraint(&e, 0, &good);
     try std.testing.expect(e.a.eql(field.frFromU64(5)));
     try std.testing.expect(e.b.eql(field.frFromU64(5)));
     try std.testing.expect(e.c.eql(field.frFromU64(25)));

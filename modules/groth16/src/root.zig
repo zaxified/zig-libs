@@ -139,6 +139,7 @@ test {
     _ = @import("snarkjs_kat_test.zig");
     _ = @import("stackprobe_test.zig");
     _ = @import("audit_test.zig");
+    _ = @import("sweep_test.zig");
     _ = @import("solidity.zig");
     _ = @import("bench.zig"); // opt-in via GROTH16_BENCH; SKIPs otherwise
 }

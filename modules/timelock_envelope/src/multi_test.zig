@@ -29,7 +29,7 @@ fn fixedMultiRandomness(coins: [][Kem.coins_bytes]u8) Env.MultiRandomness {
 
 fn sealThree(kps: *const [3]Kem.KeyPair) ![]u8 {
     var coins: [3][Kem.coins_bytes]u8 = undefined;
-    const rnd = fixedMultiRandomness(&coins);
+    var rnd = fixedMultiRandomness(&coins);
     const eks = [_]*const Kem.EncapsKey{ &kps[0].ek, &kps[1].ek, &kps[2].ek };
     return Env.sealMultiWithRandomness(testing.allocator, plaintext, &eks, sec.quicknetPubkey(), sec.seal_round, &rnd, .{});
 }
@@ -84,11 +84,51 @@ test "multi: the content binds every slot; a flipped byte anywhere is refused" {
     }
 }
 
+test "sweep: sealMulti takes one coin set per recipient, consumes the randomness and refuses a used value" {
+    const kps = [2]Kem.KeyPair{ sec.recipientKeypair(0x01), sec.recipientKeypair(0x02) };
+    const eks = [_]*const Kem.EncapsKey{ &kps[0].ek, &kps[1].ek };
+    const gpa = testing.allocator;
+    var coins: [3][Kem.coins_bytes]u8 = undefined;
+    const pub_key = sec.quicknetPubkey();
+    for ([_]usize{ 0, 1, 3 }) |n| {
+        var rnd = fixedMultiRandomness(coins[0..n]);
+        try testing.expectError(error.CoinCountMismatch, Env.sealMultiWithRandomness(gpa, plaintext, &eks, pub_key, sec.seal_round, &rnd, .{}));
+        try testing.expect(!rnd.isUsed());
+    }
+    var rnd = fixedMultiRandomness(coins[0..2]);
+    try testing.expectError(error.OutOfMemory, Env.sealMultiWithRandomness(testing.failing_allocator, plaintext, &eks, pub_key, sec.seal_round, &rnd, .{}));
+    try testing.expect(!rnd.isUsed());
+    gpa.free(try Env.sealMultiWithRandomness(gpa, plaintext, &eks, pub_key, sec.seal_round, &rnd, .{}));
+    for ([_][]const u8{ &rnd.s_time, &rnd.tlock_sigma, &rnd.file_key, &coins[0], &coins[1] }) |s| try testing.expect(std.mem.allEqual(u8, s, 0));
+    try testing.expectError(error.UsedRandomness, Env.sealMultiWithRandomness(testing.failing_allocator, "another", &eks, pub_key, sec.seal_round, &rnd, .{}));
+    // One missing secret is enough, a single recipient's coins included.
+    for (0..5) |k| {
+        var part = fixedMultiRandomness(coins[0..2]);
+        switch (k) {
+            0 => part.s_time = @splat(0),
+            1 => part.tlock_sigma = @splat(0),
+            2 => part.file_key = @splat(0),
+            else => coins[k - 3] = @splat(0),
+        }
+        try testing.expect(part.isUsed());
+        try testing.expectError(error.UsedRandomness, Env.sealMultiWithRandomness(gpa, plaintext, &eks, pub_key, sec.seal_round, &part, .{}));
+    }
+    // A caller's own wipe reaches every secret of a value nothing consumed.
+    var dropped = fixedMultiRandomness(coins[0..2]);
+    dropped.wipe();
+    for ([_][]const u8{ &dropped.s_time, &dropped.tlock_sigma, &dropped.file_key, &coins[0], &coins[1] }) |s| try testing.expect(std.mem.allEqual(u8, s, 0));
+
+    const max: usize = std.math.maxInt(usize);
+    try testing.expectEqual(max, Env.multiSealedLen(max, 0));
+    try testing.expectEqual(max, Env.multiSealedLen(1, max));
+    try testing.expectEqual(@as(usize, M.prefix_bytes + M.time_lock_bytes + 2 * M.slot_bytes + envelope.tag_bytes + 5), Env.multiSealedLen(2, 5));
+}
+
 test "multi: recipient bounds and framing" {
     const kps = [3]Kem.KeyPair{ sec.recipientKeypair(0x01), sec.recipientKeypair(0x02), sec.recipientKeypair(0x03) };
     const eks = [_]*const Kem.EncapsKey{ &kps[0].ek, &kps[1].ek, &kps[2].ek };
     var coins: [3][Kem.coins_bytes]u8 = undefined;
-    const rnd = fixedMultiRandomness(&coins);
+    var rnd = fixedMultiRandomness(&coins);
     try testing.expectError(error.NoRecipients, Env.sealMultiWithRandomness(testing.allocator, plaintext, eks[0..0], sec.quicknetPubkey(), sec.seal_round, &rnd, .{}));
     try testing.expectError(error.TooManyRecipients, Env.sealMultiWithRandomness(testing.allocator, plaintext, &eks, sec.quicknetPubkey(), sec.seal_round, &rnd, .{ .max_recipients = 2 }));
 
@@ -136,9 +176,10 @@ fn kdf(ikm: []const u8, info: []const u8) struct { key: [32]u8, nonce: [envelope
 test "mutation 2026-11-25: multi: header, HQC slots, slot keys, file key and both AADs follow the documented derivation" {
     const kps = [2]Kem.KeyPair{ sec.recipientKeypair(0x01), sec.recipientKeypair(0x02) };
     var coins: [2][Kem.coins_bytes]u8 = undefined;
-    const rnd = fixedMultiRandomness(&coins);
+    var rnd = fixedMultiRandomness(&coins);
     const eks = [_]*const Kem.EncapsKey{ &kps[0].ek, &kps[1].ek };
     const env = try Env.sealMultiWithRandomness(testing.allocator, plaintext, &eks, sec.quicknetPubkey(), sec.seal_round, &rnd, .{});
+    rnd = fixedMultiRandomness(&coins); // consumed by the seal; the recomputation below needs it
     defer testing.allocator.free(env);
 
     try testing.expectEqualSlices(u8, &envelope.magic, env[0..4]);
@@ -232,7 +273,7 @@ test "mutation 2026-11-25: multi: recipient limits are inclusive, on both entry 
     const kps = [3]Kem.KeyPair{ sec.recipientKeypair(0x01), sec.recipientKeypair(0x02), sec.recipientKeypair(0x03) };
     const eks = [_]*const Kem.EncapsKey{ &kps[0].ek, &kps[1].ek, &kps[2].ek };
     var coins: [3][Kem.coins_bytes]u8 = undefined;
-    const rnd = fixedMultiRandomness(&coins);
+    var rnd = fixedMultiRandomness(&coins);
     const at_limit = try Env.sealMultiWithRandomness(testing.allocator, plaintext, &eks, sec.quicknetPubkey(), sec.seal_round, &rnd, .{ .max_recipients = 3 });
     testing.allocator.free(at_limit);
     // The io entry point: exactly at the limit seals, one over refuses, none is NoRecipients.
@@ -246,7 +287,7 @@ test "mutation 2026-11-25: multi: a plaintext over the u32 length field is refus
     const kp = sec.recipientKeypair(0x0F);
     const eks = [_]*const Kem.EncapsKey{&kp.ek};
     var coins: [1][Kem.coins_bytes]u8 = undefined;
-    const rnd = fixedMultiRandomness(&coins);
+    var rnd = fixedMultiRandomness(&coins);
     const byte: [1]u8 = .{0};
     const edge = @as([*]const u8, &byte)[0..std.math.maxInt(u32)];
     try testing.expectError(error.OutOfMemory, Env.sealMultiWithRandomness(testing.failing_allocator, edge, &eks, sec.quicknetPubkey(), sec.seal_round, &rnd, .{}));

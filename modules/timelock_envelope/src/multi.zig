@@ -69,6 +69,8 @@ pub const MultiSealError = envelope.SealError || error{
     NoRecipients,
     /// More recipients than `Limits.max_recipients`.
     TooManyRecipients,
+    /// `Randomness.kem_coins` does not hold one entry per recipient.
+    CoinCountMismatch,
 };
 
 /// `envelope.OpenError` plus a count above the reader's limit.
@@ -86,8 +88,9 @@ pub fn Multi(comptime Kem: type) type {
         pub const prefix_bytes = envelope.header_bytes + 2;
 
         /// Total wire size for `count` recipients and a `len`-byte plaintext.
+        /// Saturates at `maxInt(usize)`, a length no buffer has.
         pub fn sealedLen(count: usize, len: usize) usize {
-            return prefix_bytes + time_lock_bytes + count * slot_bytes + envelope.tag_bytes + len;
+            return prefix_bytes + time_lock_bytes + envelope.tag_bytes +| count *| slot_bytes +| len;
         }
 
         /// The randomness one `sealMulti` consumes; every field is secret.
@@ -97,6 +100,27 @@ pub fn Multi(comptime Kem: type) type {
             tlock_sigma: [envelope.time_secret_bytes]u8,
             file_key: [file_key_bytes]u8,
             kem_coins: [][Kem.coins_bytes]u8,
+
+            /// Zero every field, the coins behind the slice included.
+            pub fn wipe(self: *Randomness) void {
+                std.crypto.secureZero(u8, &self.s_time);
+                std.crypto.secureZero(u8, &self.tlock_sigma);
+                std.crypto.secureZero(u8, &self.file_key);
+                std.crypto.secureZero(u8, std.mem.sliceAsBytes(self.kem_coins));
+            }
+
+            /// Whether any of the secrets is all zero: consumed, or never
+            /// drawn.
+            pub fn isUsed(self: *const Randomness) bool {
+                var used = false;
+                for ([_][]const u8{ &self.s_time, &self.tlock_sigma, &self.file_key }) |s| {
+                    if (tlock.ciphersuite.allZero(s)) used = true;
+                }
+                for (self.kem_coins) |*c| if (tlock.ciphersuite.allZero(c)) {
+                    used = true;
+                };
+                return used;
+            }
         };
 
         /// Seal `plaintext` to every key in `recipients` under one time lock
@@ -132,22 +156,25 @@ pub fn Multi(comptime Kem: type) type {
         }
 
         /// `seal` over caller-supplied randomness (tests, KATs);
-        /// `rnd.kem_coins.len` must equal `recipients.len`. Reusing a
-        /// `Randomness` reuses the file key and every slot key: draw a new
-        /// one per call.
+        /// `rnd.kem_coins.len` must equal `recipients.len`
+        /// (`error.CoinCountMismatch`). Reusing a `Randomness` reuses the file
+        /// key and every slot key, so it is zeroed before the call returns and
+        /// a used one is `error.UsedRandomness`. A call refused for its
+        /// arguments, or `OutOfMemory`, leaves it untouched.
         pub fn sealWithRandomness(
             allocator: std.mem.Allocator,
             plaintext: []const u8,
             recipients: []const *const Kem.EncapsKey,
             p_pub: g2.Affine,
             round: u64,
-            rnd: *const Randomness,
+            rnd: *Randomness,
             limits: Limits,
         ) MultiSealError![]u8 {
             if (recipients.len == 0) return error.NoRecipients;
             if (recipients.len > limits.max_recipients) return error.TooManyRecipients;
-            std.debug.assert(rnd.kem_coins.len == recipients.len); // one coin set per recipient
+            if (rnd.kem_coins.len != recipients.len) return error.CoinCountMismatch;
             if (plaintext.len > std.math.maxInt(u32)) return error.PlaintextTooLarge;
+            if (rnd.isUsed()) return error.UsedRandomness;
             return burn.run(burn.envelope_burn, MultiSealError![]u8, sealBody, .{ allocator, plaintext, recipients, p_pub, round, rnd });
         }
 
@@ -157,11 +184,12 @@ pub fn Multi(comptime Kem: type) type {
             recipients: []const *const Kem.EncapsKey,
             p_pub: g2.Affine,
             round: u64,
-            rnd: *const Randomness,
+            rnd: *Randomness,
         ) MultiSealError![]u8 {
             const n = recipients.len;
             const out = try allocator.alloc(u8, sealedLen(n, plaintext.len));
             errdefer allocator.free(out);
+            defer rnd.wipe();
 
             @memcpy(out[0..4], &envelope.magic);
             out[4] = multi_version;
@@ -171,7 +199,7 @@ pub fn Multi(comptime Kem: type) type {
             std.mem.writeInt(u32, out[15..19], @intCast(plaintext.len), .little);
             std.mem.writeInt(u16, out[19..21], @intCast(n), .little);
 
-            const tl = tlock.encrypt(p_pub, round, &rnd.s_time, &rnd.tlock_sigma);
+            const tl = try tlock.encrypt(p_pub, round, &rnd.s_time, &rnd.tlock_sigma);
             out[prefix_bytes..][0..time_lock_bytes].* = tl.toBytes();
 
             var off: usize = prefix_bytes + time_lock_bytes;

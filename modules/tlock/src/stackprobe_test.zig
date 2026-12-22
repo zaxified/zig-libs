@@ -291,20 +291,30 @@ fn skipUnlessOptimized() !void {
 
 // ── API adapter: the only place that names the shapes under test ────────────
 
+// An encryption consumes its randomness: it gets a static copy, the needles keep the original.
+var work_sigma: [B]u8 = undefined;
+var work_rnd: age.Randomness = undefined;
+fn work(rnd: *const age.Randomness) *age.Randomness {
+    work_rnd = rnd.*;
+    return &work_rnd;
+}
+
 fn apiEncrypt(pub_key: g2.Affine, rnd_round: u64, m: *const [B]u8, sigma: *const [B]u8) tlock.Ciphertext {
-    return tlock.encrypt(pub_key, rnd_round, m, sigma);
+    work_sigma = sigma.*;
+    return tlock.encrypt(pub_key, rnd_round, m, &work_sigma) catch unreachable;
 }
 fn apiDecrypt(out: *[B]u8, sig: g1.Affine, ct: tlock.Ciphertext) void {
     tlock.decrypt(out, sig, ct) catch unreachable;
 }
 fn apiEncryptG2(pub_key: g1.Affine, rnd_round: u64, m: *const [B]u8, sigma: *const [B]u8) tlock.CiphertextSigG2 {
-    return tlock.encryptSigG2(pub_key, rnd_round, m, sigma);
+    work_sigma = sigma.*;
+    return tlock.encryptSigG2(pub_key, rnd_round, m, &work_sigma) catch unreachable;
 }
 fn apiDecryptG2(out: *[B]u8, sig: g2.Affine, ct: tlock.CiphertextSigG2) void {
     tlock.decryptSigG2(out, sig, ct) catch unreachable;
 }
 fn apiAgeEncryptG2(out: []u8, pt: []const u8, pub_key: g1.Affine, rnd_round: u64, rnd: *const age.Randomness) []u8 {
-    return age.encryptSigG2(out, pt, pub_key, rnd_round, chain_hash, rnd) catch unreachable;
+    return age.encryptSigG2(out, pt, pub_key, rnd_round, chain_hash, work(rnd)) catch unreachable;
 }
 fn apiAgeDecryptG2(out: []u8, file: []const u8, sig: g2.Affine) []u8 {
     return age.decryptSigG2(out, file, sig, .{}) catch unreachable;
@@ -316,13 +326,13 @@ fn apiDraw(out: *age.Randomness, io: std.Io) void {
     age.Randomness.draw(out, io);
 }
 fn apiAgeEncrypt(out: []u8, pt: []const u8, pub_key: g2.Affine, rnd_round: u64, rnd: *const age.Randomness) []u8 {
-    return age.encrypt(out, pt, pub_key, rnd_round, chain_hash, rnd) catch unreachable;
+    return age.encrypt(out, pt, pub_key, rnd_round, chain_hash, work(rnd)) catch unreachable;
 }
 fn apiAgeDecrypt(out: []u8, file: []const u8, sig: g1.Affine) []u8 {
     return age.decrypt(out, file, sig, .{}) catch unreachable;
 }
 fn apiSeal(out: []u8, key: *const [32]u8, pt: []const u8) void {
-    age.sealPayload(out, key, pt);
+    age.sealPayload(out, key, pt) catch unreachable;
 }
 fn apiOpen(out: []u8, key: *const [32]u8, sealed: []const u8) void {
     age.openPayload(out, key, sealed) catch unreachable;
@@ -407,7 +417,7 @@ noinline fn callAgeDecryptG2() void {
 noinline fn callStreamEncrypt() void {
     var w: std.Io.Writer = .fixed(&file_sink);
     var r: std.Io.Reader = .fixed(&cur_pt);
-    age.encryptStream(std.testing.allocator, &w, &r, beacon_pub, probe_round, chain_hash, &cur_rnd) catch unreachable;
+    age.encryptStream(std.testing.allocator, &w, &r, beacon_pub, probe_round, chain_hash, work(&cur_rnd)) catch unreachable;
     std.mem.doNotOptimizeAway(&file_sink);
 }
 noinline fn callStreamDecrypt() void {
@@ -419,7 +429,7 @@ noinline fn callStreamDecrypt() void {
 noinline fn callStreamEncryptG2() void {
     var w: std.Io.Writer = .fixed(&file_sink);
     var r: std.Io.Reader = .fixed(&cur_pt);
-    age.encryptStreamSigG2(std.testing.allocator, &w, &r, beacon_pub_g2, probe_round, chain_hash, &cur_rnd) catch unreachable;
+    age.encryptStreamSigG2(std.testing.allocator, &w, &r, beacon_pub_g2, probe_round, chain_hash, work(&cur_rnd)) catch unreachable;
     std.mem.doNotOptimizeAway(&file_sink);
 }
 noinline fn callStreamDecryptG2() void {

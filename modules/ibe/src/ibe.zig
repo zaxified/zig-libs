@@ -177,6 +177,11 @@ fn setupBody(out: *KeyPair, io: std.Io) void {
 
 // ── Scheme: the ciphersuite seam ────────────────────────────────────
 
+pub const EncryptError = error{
+    /// `sigma` is all zero: it was consumed by an earlier call, or never drawn.
+    UsedRandomness,
+};
+
 pub const DecryptError = error{
     /// The Fiat-Shamir-Okamoto consistency check (`U == r*gen` after
     /// recomputing `r` from the recovered `(sigma, message)`) failed —
@@ -318,7 +323,7 @@ pub fn Scheme(comptime cs: type) type {
         /// construction this function transcribes (`id -> Qid -> Gid ->
         /// r -> U -> gid_r -> V -> W`).
         ///
-        /// ## Randomness — explicit parameter, not internal entropy
+        /// ## Randomness — explicit parameter, consumed by the call
         ///
         /// `sigma` (BF-IBE's random `block_bytes`-wide pad) is a PLAIN
         /// PARAMETER here, not read from `std.Io`/internal entropy
@@ -337,7 +342,14 @@ pub fn Scheme(comptime cs: type) type {
         /// `message` and `sigma` are secrets, so they come in by pointer; the
         /// body runs one frame down and the stack it dirtied (`r`, `Gid^r`,
         /// both masks) is zeroed after it (`burn.zig`).
-        pub fn encrypt(mpk: g2.Affine, id: []const u8, message: *const [cs.block_bytes]u8, sigma: *const [cs.block_bytes]u8) Self.Ciphertext {
+        ///
+        /// One `sigma` serves one message: `W = M XOR H4(sigma)`, so two
+        /// messages under one `sigma` give away their difference. The call
+        /// zeroes `sigma`, and an all-zero one (which is what a used one is;
+        /// no draw gives it) is `error.UsedRandomness`.
+        pub fn encrypt(mpk: g2.Affine, id: []const u8, message: *const [cs.block_bytes]u8, sigma: *[cs.block_bytes]u8) EncryptError!Self.Ciphertext {
+            if (allZero(sigma)) return error.UsedRandomness;
+            defer std.crypto.secureZero(u8, sigma);
             return burn.run(burn.crypt_burn, Self.Ciphertext, encryptBody, .{ mpk, id, message, sigma });
         }
 
@@ -575,6 +587,34 @@ test "extract yields a point on-curve and in the order-r G1 subgroup" {
     try std.testing.expect(g1.Jacobian.fromAffine(d_id).subgroupCheck());
 }
 
+test "sweep: encrypt consumes sigma, and refuses a used one" {
+    const mpk = g2.Affine.generator;
+    const m = @as([block_bytes]u8, @splat(0x5a));
+    var drawn: [block_bytes]u8 = @splat(0);
+    drawn[block_bytes - 1] = 1; // one bit is enough
+    var sigma = drawn;
+    const ct = try Default.encrypt(mpk, "a", &m, &sigma);
+    try std.testing.expect(std.mem.allEqual(u8, &sigma, 0));
+    try std.testing.expectError(error.UsedRandomness, Default.encrypt(mpk, "a", &m, &sigma));
+    try std.testing.expectEqualSlices(u8, &testEncrypt(Default, mpk, "a", m, drawn).toBytes(), &ct.toBytes());
+    sigma = @splat(0);
+    sigma[0] = 1; // whichever byte holds it
+    _ = try Default.encrypt(mpk, "a", &m, &sigma);
+}
+
+/// Whether every byte is zero: no valid draw, and what consumed randomness
+/// looks like. All bytes are read whatever they are. The answer decides
+/// between a ciphertext and an error, so it is public and declassified for
+/// memcheck.
+fn allZero(bytes: []const u8) bool {
+    var acc: u8 = 0;
+    const seen: *volatile u8 = &acc; // no early exit
+    for (bytes) |b| seen.* |= b;
+    var zero = @intFromBool(seen.* == 0);
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&zero));
+    return zero != 0;
+}
+
 // Test helpers over the pointer/out-param API: tests compare values, library
 // code never returns a secret through the stack.
 fn testExtract(comptime S: type, msk: Fr, ident: []const u8) g1.Affine {
@@ -583,7 +623,8 @@ fn testExtract(comptime S: type, msk: Fr, ident: []const u8) g1.Affine {
     return d;
 }
 fn testEncrypt(comptime S: type, mpk: g2.Affine, ident: []const u8, m: [S.block_bytes]u8, sigma: [S.block_bytes]u8) S.Ciphertext {
-    return S.encrypt(mpk, ident, &m, &sigma);
+    var s = sigma; // consumed; the tests pin and reuse theirs
+    return S.encrypt(mpk, ident, &m, &s) catch unreachable;
 }
 fn testDecrypt(comptime S: type, d_id: g1.Affine, ct: S.Ciphertext) ![S.block_bytes]u8 {
     var out: [S.block_bytes]u8 = undefined;

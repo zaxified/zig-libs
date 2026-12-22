@@ -28,6 +28,7 @@ const zkey = @import("zkey.zig");
 const circom = @import("circom.zig");
 const ptau_mod = @import("ptau.zig");
 const zkprove = @import("zkprove.zig");
+const prover = @import("prover.zig");
 const phase2 = @import("phase2.zig");
 const field = @import("field.zig");
 
@@ -167,7 +168,8 @@ fn readersHarness(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!vo
             if (!std.mem.eql(u8, once, twice)) return error.WriteNotIdempotent;
             if (intact and !std.mem.eql(u8, once, in)) return error.IntactNotReproduced;
             if (z.n_vars == witness.?.len) {
-                _ = zkprove.prove(gpa, z, witness.?, &.{ .r = Fr.one, .s = Fr.one }) catch |e| switch (e) {
+                var rand: prover.Randomizers = .{ .r = Fr.one, .s = Fr.one };
+                _ = zkprove.prove(gpa, z, witness.?, &rand) catch |e| switch (e) {
                     error.OutOfMemory => return e,
                     else => {},
                 };

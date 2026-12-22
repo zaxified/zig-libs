@@ -18,10 +18,14 @@ const Fr = field.Fr;
 const G1 = bn254.G1;
 const G2 = bn254.G2;
 
-/// `Σ scalarsᵢ · basesᵢ` in `G1`. `scalars.len` must equal `bases.len`.
+/// `bases` and `scalars` differ in length.
+pub const LengthError = error{LengthMismatch};
+
+/// `Σ scalarsᵢ · basesᵢ` in `G1`. `scalars.len` must equal `bases.len`
+/// (`error.LengthMismatch`).
 /// Returns the identity for empty input.
-pub fn msmG1(bases: []const G1.Affine, scalars: []const Fr) G1.Jacobian {
-    std.debug.assert(bases.len == scalars.len);
+pub fn msmG1(bases: []const G1.Affine, scalars: []const Fr) LengthError!G1.Jacobian {
+    if (bases.len != scalars.len) return error.LengthMismatch;
     // The scalars are the witness: one frame down, then a stack wipe.
     return burn.run(burn.helper_burn, G1.Jacobian, msmG1Body, .{ bases, scalars });
 }
@@ -34,9 +38,10 @@ fn msmG1Body(bases: []const G1.Affine, scalars: []const Fr) G1.Jacobian {
     return acc;
 }
 
-/// `Σ scalarsᵢ · basesᵢ` in `G2`. `scalars.len` must equal `bases.len`.
-pub fn msmG2(bases: []const G2.Affine, scalars: []const Fr) G2.Jacobian {
-    std.debug.assert(bases.len == scalars.len);
+/// `Σ scalarsᵢ · basesᵢ` in `G2`. `scalars.len` must equal `bases.len`
+/// (`error.LengthMismatch`).
+pub fn msmG2(bases: []const G2.Affine, scalars: []const Fr) LengthError!G2.Jacobian {
+    if (bases.len != scalars.len) return error.LengthMismatch;
     // The scalars are the witness: one frame down, then a stack wipe.
     return burn.run(burn.helper_burn, G2.Jacobian, msmG2Body, .{ bases, scalars });
 }
@@ -133,7 +138,7 @@ fn Pippenger(comptime G: type) type {
         }
 
         fn run(allocator: std.mem.Allocator, bases: []const A, scalars: []const Fr) std.mem.Allocator.Error!J {
-            std.debug.assert(bases.len == scalars.len);
+            std.debug.assert(bases.len == scalars.len); // pippengerG1/G2 checked
             const n = bases.len;
             if (n == 0) return J.identity;
             if (n < small_msm) return small(bases, scalars);
@@ -196,12 +201,14 @@ fn Pippenger(comptime G: type) type {
 
 /// `Σ scalarsᵢ · basesᵢ` in `G1` by Pippenger's bucket method — the prover's
 /// MSM. Variable-time in the scalars (see the section comment above).
-pub fn pippengerG1(allocator: std.mem.Allocator, bases: []const G1.Affine, scalars: []const Fr) std.mem.Allocator.Error!G1.Jacobian {
+pub fn pippengerG1(allocator: std.mem.Allocator, bases: []const G1.Affine, scalars: []const Fr) (std.mem.Allocator.Error || LengthError)!G1.Jacobian {
+    if (bases.len != scalars.len) return error.LengthMismatch;
     return Pippenger(G1).run(allocator, bases, scalars);
 }
 
 /// `Σ scalarsᵢ · basesᵢ` in `G2` by Pippenger's bucket method.
-pub fn pippengerG2(allocator: std.mem.Allocator, bases: []const G2.Affine, scalars: []const Fr) std.mem.Allocator.Error!G2.Jacobian {
+pub fn pippengerG2(allocator: std.mem.Allocator, bases: []const G2.Affine, scalars: []const Fr) (std.mem.Allocator.Error || LengthError)!G2.Jacobian {
+    if (bases.len != scalars.len) return error.LengthMismatch;
     return Pippenger(G2).run(allocator, bases, scalars);
 }
 
@@ -219,27 +226,27 @@ fn g1Eql(a: G1.Jacobian, b: G1.Jacobian) bool {
 test "msmG1: single term equals scalarMul" {
     const g = G1.Affine.generator;
     const s = frFromU64(7);
-    const got = msmG1(&.{g}, &.{s});
+    const got = try msmG1(&.{g}, &.{s});
     const want = G1.Jacobian.fromAffine(g).scalarMul(s);
     try std.testing.expect(g1Eql(got, want));
 }
 
 test "msmG1: linearity — [2]G + [3]G == [5]G" {
     const g = G1.Affine.generator;
-    const two = msmG1(&.{ g, g }, &.{ frFromU64(2), frFromU64(3) });
+    const two = try msmG1(&.{ g, g }, &.{ frFromU64(2), frFromU64(3) });
     const five = G1.Jacobian.fromAffine(g).scalarMul(frFromU64(5));
     try std.testing.expect(g1Eql(two, five));
 }
 
 test "msmG1: empty input is identity" {
-    const got = msmG1(&.{}, &.{});
+    const got = try msmG1(&.{}, &.{});
     try std.testing.expect(got.toAffine().infinity);
 }
 
 test "msmG2: single term equals scalarMul" {
     const g = G2.Affine.generator;
     const s = frFromU64(9);
-    const got = msmG2(&.{g}, &.{s}).toAffine();
+    const got = (try msmG2(&.{g}, &.{s})).toAffine();
     const want = G2.Jacobian.fromAffine(g).scalarMul(s).toAffine();
     try std.testing.expect(got.x.eql(want.x) and got.y.eql(want.y));
 }
@@ -283,7 +290,7 @@ test "pippengerG1 == naive msmG1 across sizes and window widths" {
         defer a.free(sc);
         testPoints(G1.Affine, G1.Jacobian, pts, n);
         testScalars(sc, n + 100);
-        try std.testing.expect(g1Eql(try pippengerG1(a, pts, sc), msmG1(pts, sc)));
+        try std.testing.expect(g1Eql(try pippengerG1(a, pts, sc), try msmG1(pts, sc)));
     }
 }
 
@@ -297,7 +304,7 @@ test "pippengerG2 == naive msmG2" {
         testPoints(G2.Affine, G2.Jacobian, pts, n);
         testScalars(sc, n + 7);
         const got = (try pippengerG2(a, pts, sc)).toAffine();
-        const want = msmG2(pts, sc).toAffine();
+        const want = (try msmG2(pts, sc)).toAffine();
         try std.testing.expectEqual(want.infinity, got.infinity);
         if (!want.infinity) try std.testing.expect(got.x.eql(want.x) and got.y.eql(want.y));
     }
@@ -323,7 +330,7 @@ test "Pippenger.runWindow: widths that no test size reaches equal the naive sum"
     testScalars(&sc, 9);
     sc[0] = Fr.zero.sub(Fr.one);
     sc[4] = Fr.zero.sub(frFromU64(2));
-    const want = msmG1(&pts, &sc);
+    const want = try msmG1(&pts, &sc);
     for ([_]u5{ 2, 3, 5, 8, 11 }) |c| {
         try std.testing.expect(g1Eql(try Pippenger(G1).runWindow(a, &pts, &sc, c), want));
     }

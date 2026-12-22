@@ -54,6 +54,7 @@ const chachapoly = @import("chachapoly");
 const entropy = @import("entropy");
 const bls12_381 = @import("bls12_381");
 const tlock_mod = @import("tlock.zig");
+const ciphersuite = @import("ciphersuite.zig");
 const burn = @import("burn.zig");
 
 const g1 = bls12_381.g1;
@@ -109,7 +110,7 @@ fn Of(comptime s: Scheme) type {
             const Ct = Ciphertext;
             const PubKey = g2.Affine;
             const Signature = g1.Affine;
-            fn encrypt(p_pub: PubKey, round: u64, m: *const [file_key_bytes]u8, sigma: *const [file_key_bytes]u8) Ct {
+            fn encrypt(p_pub: PubKey, round: u64, m: *const [file_key_bytes]u8, sigma: *[file_key_bytes]u8) tlock_mod.EncryptError!Ct {
                 return tlock_mod.encrypt(p_pub, round, m, sigma);
             }
             fn decrypt(out: *[file_key_bytes]u8, sig: Signature, ct: Ct) tlock_mod.DecryptError!void {
@@ -120,7 +121,7 @@ fn Of(comptime s: Scheme) type {
             const Ct = CiphertextSigG2;
             const PubKey = g1.Affine;
             const Signature = g2.Affine;
-            fn encrypt(p_pub: PubKey, round: u64, m: *const [file_key_bytes]u8, sigma: *const [file_key_bytes]u8) Ct {
+            fn encrypt(p_pub: PubKey, round: u64, m: *const [file_key_bytes]u8, sigma: *[file_key_bytes]u8) tlock_mod.EncryptError!Ct {
                 return tlock_mod.encryptSigG2(p_pub, round, m, sigma);
             }
             fn decrypt(out: *[file_key_bytes]u8, sig: Signature, ct: Ct) tlock_mod.DecryptError!void {
@@ -360,12 +361,13 @@ fn chunkNonce(counter: u64, last: bool) [Aead.nonce_length]u8 {
 
 // ── STREAM payload ─────────────────────────────────────────────────────
 
-/// Sealed size of a `len`-byte plaintext (one tag per chunk, at least one chunk).
+/// Sealed size of a `len`-byte plaintext (one tag per chunk, at least one
+/// chunk). Saturates at `maxInt(usize)`.
 pub fn sealedLen(len: usize) usize {
     // `usize`, not inferred: at comptime `@max` narrows to the smallest type
     // holding both values (`u1` for one chunk) and the multiply overflowed.
     const chunks: usize = @max(1, std.math.divCeil(usize, len, chunk_bytes) catch unreachable);
-    return len + chunks * tag_bytes;
+    return len +| chunks * tag_bytes;
 }
 
 /// Plaintext size of a `len`-byte sealed payload (nonce excluded), or
@@ -386,8 +388,9 @@ pub fn openedLen(len: usize) error{MalformedPayload}!usize {
 /// (`timelock_envelope`'s stream format does).
 ///
 /// The caller decides which chunk is the last one (it must look ahead one
-/// byte); `sealChunk` asserts the shape rules, `openChunk` refuses a
-/// violation with `error.MalformedPayload`:
+/// byte); `sealChunk` and `openChunk` refuse a violation of the shape rules
+/// (and an `out` of the wrong length) with `error.MalformedPayload`, before
+/// anything is written:
 /// - a non-last chunk carries exactly `chunk_bytes` of plaintext;
 /// - the last chunk carries 1..`chunk_bytes`, or 0 only as the FIRST chunk
 ///   (the empty plaintext);
@@ -404,10 +407,10 @@ pub const PayloadStream = struct {
     }
 
     /// Seal one chunk: `out.len == plaintext.len + tag_bytes`.
-    pub fn sealChunk(self: *PayloadStream, out: []u8, plaintext: []const u8, last: bool) void {
-        std.debug.assert(!self.finished);
-        std.debug.assert(out.len == plaintext.len + tag_bytes);
-        std.debug.assert(chunkShapeOk(plaintext.len, last, self.counter));
+    pub fn sealChunk(self: *PayloadStream, out: []u8, plaintext: []const u8, last: bool) error{MalformedPayload}!void {
+        if (self.finished) return error.MalformedPayload; // the last nonce is spent
+        if (out.len != plaintext.len + tag_bytes) return error.MalformedPayload;
+        if (!chunkShapeOk(plaintext.len, last, self.counter)) return error.MalformedPayload;
         const n = plaintext.len;
         Aead.encrypt(out[0..n], out[n..][0..tag_bytes], plaintext, "", chunkNonce(self.counter, last), self.key);
         self.counter += 1;
@@ -422,7 +425,7 @@ pub const PayloadStream = struct {
         if (sealed.len < tag_bytes) return error.MalformedPayload;
         const n = sealed.len - tag_bytes;
         if (!chunkShapeOk(n, last, self.counter)) return error.MalformedPayload;
-        std.debug.assert(out.len == n);
+        if (out.len != n) return error.MalformedPayload;
         Aead.decrypt(out, sealed[0..n], sealed[n..][0..tag_bytes].*, "", chunkNonce(self.counter, last), self.key) catch
             return error.PayloadAuthenticationFailed;
         self.counter += 1;
@@ -440,14 +443,14 @@ pub const PayloadStream = struct {
 };
 
 /// The whole STREAM payload (nonce excluded) of `plaintext` under `key`:
-/// `out.len == sealedLen(plaintext.len)`.
+/// `out.len == sealedLen(plaintext.len)`, else `error.MalformedPayload`.
 /// The body runs one frame down and is burned after (`burn.zig`).
-pub fn sealPayload(out: []u8, key: *const [Aead.key_length]u8, plaintext: []const u8) void {
-    burn.run(burn.payload_burn, void, sealPayloadBody, .{ out, key, plaintext });
+pub fn sealPayload(out: []u8, key: *const [Aead.key_length]u8, plaintext: []const u8) error{MalformedPayload}!void {
+    return burn.run(burn.payload_burn, error{MalformedPayload}!void, sealPayloadBody, .{ out, key, plaintext });
 }
 
-fn sealPayloadBody(out: []u8, key: *const [Aead.key_length]u8, plaintext: []const u8) void {
-    std.debug.assert(out.len == sealedLen(plaintext.len));
+fn sealPayloadBody(out: []u8, key: *const [Aead.key_length]u8, plaintext: []const u8) error{MalformedPayload}!void {
+    if (out.len != sealedLen(plaintext.len)) return error.MalformedPayload;
     var stream: PayloadStream = undefined;
     stream.init(key);
     defer stream.wipe();
@@ -456,7 +459,7 @@ fn sealPayloadBody(out: []u8, key: *const [Aead.key_length]u8, plaintext: []cons
     while (true) {
         const n = @min(chunk_bytes, plaintext.len - in_off);
         const last = in_off + n == plaintext.len;
-        stream.sealChunk(out[out_off..][0 .. n + tag_bytes], plaintext[in_off..][0..n], last);
+        try stream.sealChunk(out[out_off..][0 .. n + tag_bytes], plaintext[in_off..][0..n], last);
         in_off += n;
         out_off += n + tag_bytes;
         if (last) break;
@@ -464,14 +467,14 @@ fn sealPayloadBody(out: []u8, key: *const [Aead.key_length]u8, plaintext: []cons
 }
 
 /// Open a whole STREAM payload (nonce excluded): `out.len ==
-/// try openedLen(sealed.len)`. On failure every byte already written is wiped.
+/// try openedLen(sealed.len)`, else `error.MalformedPayload`. On failure every byte already written is wiped.
 /// The body runs one frame down and is burned after (`burn.zig`).
 pub fn openPayload(out: []u8, key: *const [Aead.key_length]u8, sealed: []const u8) error{ MalformedPayload, PayloadAuthenticationFailed }!void {
     return burn.run(burn.payload_burn, error{ MalformedPayload, PayloadAuthenticationFailed }!void, openPayloadBody, .{ out, key, sealed });
 }
 
 fn openPayloadBody(out: []u8, key: *const [Aead.key_length]u8, sealed: []const u8) error{ MalformedPayload, PayloadAuthenticationFailed }!void {
-    std.debug.assert(out.len == try openedLen(sealed.len));
+    if (out.len != try openedLen(sealed.len)) return error.MalformedPayload;
     var stream: PayloadStream = undefined;
     stream.init(key);
     defer stream.wipe();
@@ -494,8 +497,18 @@ fn openPayloadBody(out: []u8, key: *const [Aead.key_length]u8, sealed: []const u
 
 // ── encrypt ────────────────────────────────────────────────────────────
 
+/// Errors of `encrypt`: the buffer is too small, or `rnd` was used before.
+pub const EncryptError = error{NoSpaceLeft} || tlock_mod.EncryptError;
+/// Errors of `encryptAlloc`.
+pub const EncryptAllocError = error{OutOfMemory} || tlock_mod.EncryptError;
+
 /// The three random values one encryption draws. Explicit, like
 /// `tlock.encrypt`'s `sigma`, so a fixed set reproduces a file byte-exactly.
+///
+/// One value serves one file. Two files under one value have the same payload
+/// key and nonces (the difference of the plaintexts is visible, and tags can
+/// be forged) and the same file key, so every encryption zeroes the value it
+/// used and refuses a used one with `error.UsedRandomness`.
 pub const Randomness = struct {
     file_key: [file_key_bytes]u8,
     sigma: [tlock_mod.block_bytes]u8,
@@ -509,9 +522,16 @@ pub const Randomness = struct {
         entropy.fill(io, &out.nonce);
     }
 
-    /// Zero the secrets (`file_key`, `sigma`) once the file is written.
+    /// Zero all three. An encryption does this to the value it used; a caller
+    /// needs it only for a value no encryption accepted.
     pub fn wipe(self: *Randomness) void {
         std.crypto.secureZero(u8, std.mem.asBytes(self));
+    }
+
+    /// Whether the file key or sigma is all zero: consumed, or never drawn.
+    pub fn isUsed(self: *const Randomness) bool {
+        const key_zero = ciphersuite.allZero(&self.file_key);
+        return ciphersuite.allZero(&self.sigma) or key_zero;
     }
 };
 
@@ -531,27 +551,36 @@ fn headerLen(round: u64) usize {
     return headerLenOf(.sig_g1, round);
 }
 
-/// Exact size of `encrypt`'s (binary, unarmored) output.
+fn encryptedLenOf(comptime sch: Scheme, round: u64, plaintext_len: usize) usize {
+    return headerLenOf(sch, round) + nonce_bytes +| sealedLen(plaintext_len);
+}
+
+/// Exact size of `encrypt`'s (binary, unarmored) output. Saturates at
+/// `maxInt(usize)`, a length no buffer has.
 pub fn encryptedLen(round: u64, plaintext_len: usize) usize {
-    return headerLen(round) + nonce_bytes + sealedLen(plaintext_len);
+    return encryptedLenOf(.sig_g1, round, plaintext_len);
 }
 
 /// `encryptedLen` of the G2-signature scheme (an 80-byte stanza body).
 pub fn encryptedLenSigG2(round: u64, plaintext_len: usize) usize {
-    return headerLenOf(.sig_g2, round) + nonce_bytes + sealedLen(plaintext_len);
+    return encryptedLenOf(.sig_g2, round, plaintext_len);
 }
 
 /// Encrypt `plaintext` to `round` of the beacon with public key `p_pub` and
 /// chain hash `chain_hash`, writing the binary age file `tle` writes
 /// (without `-a`). Returns `out[0..encryptedLen(round, plaintext.len)]`.
+///
+/// `rnd` is consumed: once the arguments are accepted it is zeroed before the
+/// call returns, and a zero file key or sigma (a used `rnd`, or one never
+/// drawn) is `error.UsedRandomness`. After `NoSpaceLeft` it is untouched.
 pub fn encrypt(
     out: []u8,
     plaintext: []const u8,
     p_pub: g2.Affine,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
-) error{NoSpaceLeft}![]u8 {
+    rnd: *Randomness,
+) EncryptError![]u8 {
     return encryptOf(.sig_g1, out, plaintext, p_pub, round, chain_hash, rnd);
 }
 
@@ -563,8 +592,8 @@ pub fn encryptSigG2(
     p_pub: g1.Affine,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
-) error{NoSpaceLeft}![]u8 {
+    rnd: *Randomness,
+) EncryptError![]u8 {
     return encryptOf(.sig_g2, out, plaintext, p_pub, round, chain_hash, rnd);
 }
 
@@ -575,28 +604,30 @@ fn encryptOf(
     p_pub: Of(sch).PubKey,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
-) error{NoSpaceLeft}![]u8 {
-    const total = headerLenOf(sch, round) + nonce_bytes + sealedLen(plaintext.len);
+    rnd: *Randomness,
+) EncryptError![]u8 {
+    const total = encryptedLenOf(sch, round, plaintext.len);
     if (out.len < total) return error.NoSpaceLeft;
+    if (rnd.isUsed()) return error.UsedRandomness;
+    defer rnd.wipe();
     // The body runs one frame down and is burned after (`burn.zig`): it holds
     // the file key, the header-MAC and payload keys.
-    burn.run(burn.crypt_burn, void, encryptBody, .{ sch, out[0..total], plaintext, p_pub, round, chain_hash, rnd });
+    try burn.run(burn.crypt_burn, tlock_mod.EncryptError!void, encryptBody, .{ sch, out[0..total], plaintext, p_pub, round, chain_hash, rnd });
     return out[0..total];
 }
 
-fn encryptBody(comptime sch: Scheme, out: []u8, plaintext: []const u8, p_pub: Of(sch).PubKey, round: u64, chain_hash: [chain_hash_bytes]u8, rnd: *const Randomness) void {
+fn encryptBody(comptime sch: Scheme, out: []u8, plaintext: []const u8, p_pub: Of(sch).PubKey, round: u64, chain_hash: [chain_hash_bytes]u8, rnd: *Randomness) tlock_mod.EncryptError!void {
     const head_len = headerLenOf(sch, round) + nonce_bytes;
-    writeHead(sch, out[0..head_len], p_pub, round, chain_hash, rnd);
+    try writeHead(sch, out[0..head_len], p_pub, round, chain_hash, rnd);
     var key = payloadKey(rnd.file_key, rnd.nonce);
     defer std.crypto.secureZero(u8, &key);
-    sealPayloadBody(out[head_len..], &key, plaintext);
+    sealPayloadBody(out[head_len..], &key, plaintext) catch unreachable; // `out` was sized by `encryptedLenOf`
 }
 
 /// The header (with its MAC) and the payload nonce into `out`, which is
 /// exactly `headerLenOf(sch, round) + nonce_bytes` long.
-fn writeHead(comptime sch: Scheme, out: []u8, p_pub: Of(sch).PubKey, round: u64, chain_hash: [chain_hash_bytes]u8, rnd: *const Randomness) void {
-    const ct = Of(sch).encrypt(p_pub, round, &rnd.file_key, &rnd.sigma).toBytes();
+fn writeHead(comptime sch: Scheme, out: []u8, p_pub: Of(sch).PubKey, round: u64, chain_hash: [chain_hash_bytes]u8, rnd: *Randomness) tlock_mod.EncryptError!void {
+    const ct = (try Of(sch).encrypt(p_pub, round, &rnd.file_key, &rnd.sigma)).toBytes();
 
     var w: std.Io.Writer = .fixed(out);
     const chain_hex = std.fmt.bytesToHex(chain_hash, .lower);
@@ -629,9 +660,9 @@ pub fn encryptAlloc(
     p_pub: g2.Affine,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
+    rnd: *Randomness,
     opts: EncryptOptions,
-) error{OutOfMemory}![]u8 {
+) EncryptAllocError![]u8 {
     return encryptAllocOf(.sig_g1, gpa, plaintext, p_pub, round, chain_hash, rnd, opts);
 }
 
@@ -642,9 +673,9 @@ pub fn encryptAllocSigG2(
     p_pub: g1.Affine,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
+    rnd: *Randomness,
     opts: EncryptOptions,
-) error{OutOfMemory}![]u8 {
+) EncryptAllocError![]u8 {
     return encryptAllocOf(.sig_g2, gpa, plaintext, p_pub, round, chain_hash, rnd, opts);
 }
 
@@ -655,16 +686,21 @@ fn encryptAllocOf(
     p_pub: Of(sch).PubKey,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
+    rnd: *Randomness,
     opts: EncryptOptions,
-) error{OutOfMemory}![]u8 {
-    const bin = try gpa.alloc(u8, headerLenOf(sch, round) + nonce_bytes + sealedLen(plaintext.len));
-    _ = encryptOf(sch, bin, plaintext, p_pub, round, chain_hash, rnd) catch unreachable;
-    if (!opts.armor) return bin;
-    defer gpa.free(bin);
-    const arm = try gpa.alloc(u8, armoredLen(bin.len));
-    _ = armor(arm, bin) catch unreachable;
-    return arm;
+) EncryptAllocError![]u8 {
+    // Both buffers before the randomness is taken: `OutOfMemory` leaves it usable.
+    const bin = try gpa.alloc(u8, encryptedLenOf(sch, round, plaintext.len));
+    defer if (opts.armor) gpa.free(bin);
+    errdefer if (!opts.armor) gpa.free(bin);
+    const res = if (opts.armor) try gpa.alloc(u8, armoredLen(bin.len)) else bin;
+    errdefer if (opts.armor) gpa.free(res);
+    _ = encryptOf(sch, bin, plaintext, p_pub, round, chain_hash, rnd) catch |err| switch (err) {
+        error.NoSpaceLeft => unreachable, // sized above
+        error.UsedRandomness => |e| return e,
+    };
+    if (opts.armor) _ = armor(res, bin) catch unreachable;
+    return res;
 }
 
 // ── decrypt ────────────────────────────────────────────────────────────
@@ -781,9 +817,9 @@ pub fn inspectAlloc(gpa: std.mem.Allocator, file: []const u8) (HeaderError || Ar
 pub const ArmorWriter = @import("armor_stream.zig").ArmorWriter;
 pub const ArmorReader = @import("armor_stream.zig").ArmorReader;
 
-/// Errors of `encryptStream`: the reader or the writer failed, or the one
-/// chunk buffer could not be allocated.
-pub const EncryptStreamError = error{ ReadFailed, WriteFailed, OutOfMemory };
+/// Errors of `encryptStream`: the reader or the writer failed, the one chunk
+/// buffer could not be allocated, or `rnd` was used before.
+pub const EncryptStreamError = error{ ReadFailed, WriteFailed, OutOfMemory } || tlock_mod.EncryptError;
 
 /// Errors of `decryptStream`: `DecryptError`'s, less `NoSpaceLeft`, plus the
 /// reader's and the writer's failures and the chunk buffer's allocation.
@@ -804,7 +840,8 @@ pub const DecryptStreamError = HeaderError || tlock_mod.DecryptError || error{
 /// `w` is not flushed; `r` is read to its end, not closed. A failed `r` or `w`
 /// ends the call with `ReadFailed`/`WriteFailed` (the reader's or writer's
 /// own error is where the cause is); what reached `w` before that is a
-/// prefix of the file.
+/// prefix of the file. `rnd` is consumed as in `encrypt`, whatever ends the
+/// call: part of the file may be out already.
 pub fn encryptStream(
     gpa: std.mem.Allocator,
     w: *std.Io.Writer,
@@ -812,7 +849,7 @@ pub fn encryptStream(
     p_pub: g2.Affine,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
+    rnd: *Randomness,
 ) EncryptStreamError!void {
     return burn.run(burn.crypt_burn, EncryptStreamError!void, encryptStreamBody, .{ .sig_g1, gpa, w, r, p_pub, round, chain_hash, rnd });
 }
@@ -825,7 +862,7 @@ pub fn encryptStreamSigG2(
     p_pub: g1.Affine,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
+    rnd: *Randomness,
 ) EncryptStreamError!void {
     return burn.run(burn.crypt_burn, EncryptStreamError!void, encryptStreamBody, .{ .sig_g2, gpa, w, r, p_pub, round, chain_hash, rnd });
 }
@@ -838,12 +875,14 @@ fn encryptStreamBody(
     p_pub: Of(sch).PubKey,
     round: u64,
     chain_hash: [chain_hash_bytes]u8,
-    rnd: *const Randomness,
+    rnd: *Randomness,
 ) EncryptStreamError!void {
+    if (rnd.isUsed()) return error.UsedRandomness;
+    defer rnd.wipe();
     const head_max = comptime headerLenOf(sch, std.math.maxInt(u64)) + nonce_bytes;
     const head_len = headerLenOf(sch, round) + nonce_bytes;
     var head: [head_max]u8 = undefined;
-    writeHead(sch, head[0..head_len], p_pub, round, chain_hash, rnd);
+    try writeHead(sch, head[0..head_len], p_pub, round, chain_hash, rnd);
     try w.writeAll(head[0..head_len]);
 
     var key = payloadKey(rnd.file_key, rnd.nonce);
@@ -866,7 +905,7 @@ fn encryptStreamBody(
         have += try r.readSliceShort(plain[have..]);
         const last = have <= chunk_bytes;
         const n = if (last) have else chunk_bytes;
-        stream.sealChunk(sealed[0 .. n + tag_bytes], plain[0..n], last);
+        stream.sealChunk(sealed[0 .. n + tag_bytes], plain[0..n], last) catch unreachable; // shaped by the loop
         try w.writeAll(sealed[0 .. n + tag_bytes]);
         if (last) return;
         plain[0] = plain[chunk_bytes];
@@ -998,8 +1037,10 @@ pub fn isArmored(bytes: []const u8) bool {
     return std.mem.startsWith(u8, bytes[i..], armor_begin);
 }
 
-/// Exact size of `armor`'s output for `len` input bytes.
+/// Exact size of `armor`'s output for `len` input bytes. `maxInt(usize)` for a
+/// length whose armored form does not fit the address space.
 pub fn armoredLen(len: usize) usize {
+    if (len > std.math.maxInt(usize) / 2) return std.math.maxInt(usize); // the form is 1.36 x longer
     const enc = b64_pad.Encoder.calcSize(len);
     const lines = std.math.divCeil(usize, enc, columns) catch unreachable;
     return armor_begin.len + 1 + enc + lines + armor_end.len + 1;
@@ -1100,6 +1141,118 @@ const fixed_rnd: Randomness = .{
     .nonce = @as([16]u8, @splat(0x99)),
 };
 
+var rnd_once: Randomness = undefined;
+/// `fixed_rnd` in a fresh copy: an encryption consumes what it is given.
+fn onceRnd() *Randomness {
+    rnd_once = fixed_rnd;
+    return &rnd_once;
+}
+
+fn expectConsumed(rnd: *const Randomness) !void {
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(rnd), 0));
+}
+
+test "sweep: every age encryption consumes its randomness and refuses a used one" {
+    const gpa = testing.allocator;
+    const pub2 = g1.Affine.generator;
+    var buf: [1024]u8 = undefined;
+    var sink: std.Io.Writer = .fixed(&buf);
+    const Case = enum { whole, whole_g2, alloc, alloc_armor, alloc_g2, stream, stream_g2 };
+    for (std.enums.values(Case)) |case| {
+        var rnd = fixed_rnd;
+        for (0..2) |round_trip| {
+            sink = .fixed(&buf);
+            var src: std.Io.Reader = .fixed("abc");
+            const got: anyerror!void = switch (case) {
+                .whole => if (encrypt(&buf, "abc", pub1000(), 1000, quicknet_chain, &rnd)) |_| {} else |e| e,
+                .whole_g2 => if (encryptSigG2(&buf, "abc", pub2, 1000, quicknet_chain, &rnd)) |_| {} else |e| e,
+                .alloc => if (encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, &rnd, .{})) |f| gpa.free(f) else |e| e,
+                .alloc_armor => if (encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, &rnd, .{ .armor = true })) |f| gpa.free(f) else |e| e,
+                .alloc_g2 => if (encryptAllocSigG2(gpa, "abc", pub2, 1000, quicknet_chain, &rnd, .{})) |f| gpa.free(f) else |e| e,
+                .stream => encryptStream(gpa, &sink, &src, pub1000(), 1000, quicknet_chain, &rnd),
+                .stream_g2 => encryptStreamSigG2(gpa, &sink, &src, pub2, 1000, quicknet_chain, &rnd),
+            };
+            if (round_trip == 0) try got else {
+                try testing.expectError(error.UsedRandomness, got);
+                try testing.expectEqual(@as(usize, 0), sink.end); // refused before the header
+            }
+            try expectConsumed(&rnd);
+        }
+    }
+    // One of the two secrets missing is enough, whichever it is.
+    var no_key = fixed_rnd;
+    no_key.file_key = @splat(0);
+    try testing.expectError(error.UsedRandomness, encrypt(&buf, "abc", pub1000(), 1000, quicknet_chain, &no_key));
+    sink = .fixed(&buf);
+    var src: std.Io.Reader = .fixed("abc");
+    try testing.expectError(error.UsedRandomness, encryptStream(gpa, &sink, &src, pub1000(), 1000, quicknet_chain, &no_key));
+    try testing.expectEqual(@as(usize, 0), sink.end);
+    var no_sigma = fixed_rnd;
+    no_sigma.sigma = @splat(0);
+    try testing.expect(no_sigma.isUsed());
+    try testing.expectError(error.UsedRandomness, encrypt(&buf, "abc", pub1000(), 1000, quicknet_chain, &no_sigma));
+    // The nonce is public and may be anything.
+    var no_nonce = fixed_rnd;
+    no_nonce.nonce = @splat(0);
+    _ = try encrypt(&buf, "abc", pub1000(), 1000, quicknet_chain, &no_nonce);
+}
+
+test "sweep: a refused age encryption leaves the randomness, a failed one does not" {
+    const gpa = testing.allocator;
+    var rnd = fixed_rnd;
+    var small: [100]u8 = undefined;
+    try testing.expectError(error.NoSpaceLeft, encrypt(&small, "abc", pub1000(), 1000, quicknet_chain, &rnd));
+    try testing.expectEqual(fixed_rnd, rnd);
+    for (0..2) |k| {
+        var fa = testing.FailingAllocator.init(gpa, .{ .fail_index = k });
+        try testing.expectError(error.OutOfMemory, encryptAlloc(fa.allocator(), "abc", pub1000(), 1000, quicknet_chain, &rnd, .{ .armor = true }));
+        try testing.expectEqual(fixed_rnd, rnd);
+    }
+    // A stream may have put part of the file out before it failed.
+    var w: std.Io.Writer = .fixed(&small);
+    var src: std.Io.Reader = .fixed("abc");
+    try testing.expectError(error.WriteFailed, encryptStream(gpa, &w, &src, pub1000(), 1000, quicknet_chain, &rnd));
+    try expectConsumed(&rnd);
+}
+
+test "sweep: PayloadStream and the whole-payload calls refuse a wrong shape or length" {
+    const key: [32]u8 = @splat(7);
+    var ps: PayloadStream = undefined;
+    ps.init(&key);
+    var out: [3 + tag_bytes]u8 = undefined;
+    var pt: [4]u8 = undefined;
+    try testing.expectError(error.MalformedPayload, ps.sealChunk(out[0..18], "abc", true));
+    try testing.expectError(error.MalformedPayload, ps.sealChunk(&out, "ab", true));
+    try testing.expectError(error.MalformedPayload, ps.sealChunk(&out, "abc", false)); // a short chunk that is not the last
+    try testing.expectEqual(@as(u64, 0), ps.counter);
+    try ps.sealChunk(&out, "abc", true);
+    try testing.expectError(error.MalformedPayload, ps.sealChunk(&out, "abc", true)); // after the last
+
+    ps.init(&key);
+    try testing.expectError(error.MalformedPayload, ps.openChunk(pt[0..2], &out, true));
+    try testing.expectError(error.MalformedPayload, ps.openChunk(pt[0..4], &out, true));
+    try ps.openChunk(pt[0..3], &out, true);
+    try testing.expectEqualStrings("abc", pt[0..3]);
+
+    try testing.expectError(error.MalformedPayload, sealPayload(out[0..18], &key, "abc"));
+    try testing.expectError(error.MalformedPayload, sealPayload(&out, &key, "ab"));
+    try sealPayload(&out, &key, "abc");
+    try testing.expectError(error.MalformedPayload, openPayload(pt[0..2], &key, &out));
+    try testing.expectError(error.MalformedPayload, openPayload(pt[0..4], &key, &out));
+    try openPayload(pt[0..3], &key, &out);
+}
+
+test "sweep: the length helpers saturate instead of overflowing" {
+    const max: usize = std.math.maxInt(usize);
+    try testing.expectEqual(max, sealedLen(max));
+    try testing.expectEqual(max, encryptedLen(1, max));
+    try testing.expectEqual(max, encryptedLen(1, max - 300));
+    try testing.expectEqual(max, encryptedLenSigG2(1, max));
+    try testing.expectEqual(max, armoredLen(max));
+    try testing.expectEqual(max, armoredLen(max / 2 + 1));
+    try testing.expect(armoredLen(max / 2) < max);
+}
+
 /// One file per length class, all opened under the real round-1000 signature.
 fn roundTrip(len: usize, armored: bool) !void {
     const gpa = testing.allocator;
@@ -1107,7 +1260,7 @@ fn roundTrip(len: usize, armored: bool) !void {
     defer gpa.free(pt);
     for (pt, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
 
-    const file = try encryptAlloc(gpa, pt, pub1000(), 1000, quicknet_chain, &fixed_rnd, .{ .armor = armored });
+    const file = try encryptAlloc(gpa, pt, pub1000(), 1000, quicknet_chain, onceRnd(), .{ .armor = armored });
     defer gpa.free(file);
     try testing.expectEqual(armored, isArmored(file));
 
@@ -1118,7 +1271,7 @@ fn roundTrip(len: usize, armored: bool) !void {
 
 test "age: tlock stanza body is the genuine tle fixture's 128 bytes (EXTERNAL), and the header parses back" {
     const p_pub = try g2.fromBytesCompressed(hexBytes(96, qt_pub));
-    const rnd: Randomness = .{ .file_key = hexBytes(16, qt_file_key), .sigma = hexBytes(16, qt_sigma), .nonce = @as([16]u8, @splat(0)) };
+    var rnd: Randomness = .{ .file_key = hexBytes(16, qt_file_key), .sigma = hexBytes(16, qt_sigma), .nonce = @as([16]u8, @splat(0)) };
     var buf: [1024]u8 = undefined;
     const file = try encrypt(&buf, "lorem", p_pub, qt_round, hexBytes(32, qt_chain_hex), &rnd);
 
@@ -1176,7 +1329,7 @@ fn streamEncrypt(gpa: std.mem.Allocator, pt: []const u8) ![]u8 {
     var slow = src.limited(.unlimited, &small);
     var sink: std.Io.Writer.Allocating = .init(gpa);
     errdefer sink.deinit();
-    try encryptStream(gpa, &sink.writer, &slow.interface, pub1000(), 1000, quicknet_chain, &fixed_rnd);
+    try encryptStream(gpa, &sink.writer, &slow.interface, pub1000(), 1000, quicknet_chain, onceRnd());
     return sink.toOwnedSlice();
 }
 
@@ -1196,14 +1349,14 @@ test "age: encryptStream through ArmorWriter is encryptAlloc's armored file; dec
         const pt = try gpa.alloc(u8, len);
         defer gpa.free(pt);
         streamPlain(pt);
-        const want = try encryptAlloc(gpa, pt, pub1000(), 1000, quicknet_chain, &fixed_rnd, .{ .armor = true });
+        const want = try encryptAlloc(gpa, pt, pub1000(), 1000, quicknet_chain, onceRnd(), .{ .armor = true });
         defer gpa.free(want);
         var src: std.Io.Reader = .fixed(pt);
         var sink: std.Io.Writer.Allocating = .init(gpa);
         defer sink.deinit();
         var abuf: [64]u8 = undefined;
         var aw = ArmorWriter.init(&sink.writer, &abuf);
-        try encryptStream(gpa, &aw.writer, &src, pub1000(), 1000, quicknet_chain, &fixed_rnd);
+        try encryptStream(gpa, &aw.writer, &src, pub1000(), 1000, quicknet_chain, onceRnd());
         try aw.finish();
         try testing.expectEqualStrings(want, sink.written());
 
@@ -1225,7 +1378,7 @@ test "age: encryptStream writes exactly what encrypt writes, and decryptStream r
         defer gpa.free(pt);
         streamPlain(pt);
 
-        const whole = try encryptAlloc(gpa, pt, pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+        const whole = try encryptAlloc(gpa, pt, pub1000(), 1000, quicknet_chain, onceRnd(), .{});
         defer gpa.free(whole);
         const streamed = try streamEncrypt(gpa, pt);
         defer gpa.free(streamed);
@@ -1244,7 +1397,7 @@ test "age: decryptStream refuses what decrypt refuses, and writes only authentic
     const pt = try gpa.alloc(u8, len);
     defer gpa.free(pt);
     streamPlain(pt);
-    const file = try encryptAlloc(gpa, pt, pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+    const file = try encryptAlloc(gpa, pt, pub1000(), 1000, quicknet_chain, onceRnd(), .{});
     defer gpa.free(file);
     const head = headerLen(1000) + nonce_bytes;
     const sig = sig1000();
@@ -1300,7 +1453,7 @@ test "age: decryptStream refuses what decrypt refuses, and writes only authentic
 
 test "age: decryptStream takes a header of exactly max_header_bytes and refuses one byte more; a bad first line is refused at once" {
     const gpa = testing.allocator;
-    const base = try encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+    const base = try encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, onceRnd(), .{});
     defer gpa.free(base);
     const h0 = try Header.parse(base);
     const stanza = base[0 .. h0.mac_input_len - 3]; // version line + the tlock stanza
@@ -1309,7 +1462,7 @@ test "age: decryptStream takes a header of exactly max_header_bytes and refuses 
     var key = payloadKey(fixed_rnd.file_key, fixed_rnd.nonce);
     defer std.crypto.secureZero(u8, &key);
     var sealed: [3 + tag_bytes]u8 = undefined;
-    sealPayload(&sealed, &key, "abc");
+    try sealPayload(&sealed, &key, "abc");
 
     for ([_]usize{ max_header_bytes, max_header_bytes + 1 }) |total| {
         const pad_line_len = total - stanza.len - mac_line_len;
@@ -1345,19 +1498,19 @@ test "age: decryptStream takes a header of exactly max_header_bytes and refuses 
 
 test "age: a failing writer or reader ends the stream call with WriteFailed / ReadFailed" {
     const gpa = testing.allocator;
-    const file = try encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+    const file = try encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, onceRnd(), .{});
     defer gpa.free(file);
     const sig = sig1000();
 
     var tiny: [20]u8 = undefined;
     var w: std.Io.Writer = .fixed(&tiny);
     var src: std.Io.Reader = .fixed("abc");
-    try testing.expectError(error.WriteFailed, encryptStream(gpa, &w, &src, pub1000(), 1000, quicknet_chain, &fixed_rnd));
+    try testing.expectError(error.WriteFailed, encryptStream(gpa, &w, &src, pub1000(), 1000, quicknet_chain, onceRnd()));
     // Room for the header but not for the sealed chunk.
     var mid: [headerLen(1000) + nonce_bytes + 5]u8 = undefined;
     var w2: std.Io.Writer = .fixed(&mid);
     var src2: std.Io.Reader = .fixed("abc");
-    try testing.expectError(error.WriteFailed, encryptStream(gpa, &w2, &src2, pub1000(), 1000, quicknet_chain, &fixed_rnd));
+    try testing.expectError(error.WriteFailed, encryptStream(gpa, &w2, &src2, pub1000(), 1000, quicknet_chain, onceRnd()));
     var w3: std.Io.Writer = .fixed(tiny[0..2]);
     var src3: std.Io.Reader = .fixed(file);
     try testing.expectError(error.WriteFailed, decryptStream(gpa, &w3, &src3, sig, .{}));
@@ -1365,20 +1518,20 @@ test "age: a failing writer or reader ends the stream call with WriteFailed / Re
     var bad = failingReader();
     var sink: std.Io.Writer.Allocating = .init(gpa);
     defer sink.deinit();
-    try testing.expectError(error.ReadFailed, encryptStream(gpa, &sink.writer, &bad, pub1000(), 1000, quicknet_chain, &fixed_rnd));
+    try testing.expectError(error.ReadFailed, encryptStream(gpa, &sink.writer, &bad, pub1000(), 1000, quicknet_chain, onceRnd()));
     var bad2 = failingReader();
     try testing.expectError(error.ReadFailed, decryptStream(gpa, &sink.writer, &bad2, sig, .{}));
 }
 
 test "age: an allocation failure ends the stream calls with OutOfMemory and leaks nothing" {
     const gpa = testing.allocator;
-    const file = try encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+    const file = try encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, onceRnd(), .{});
     defer gpa.free(file);
     var failing = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     var src: std.Io.Reader = .fixed("abc");
     var sink: std.Io.Writer.Allocating = .init(gpa);
     defer sink.deinit();
-    try testing.expectError(error.OutOfMemory, encryptStream(failing.allocator(), &sink.writer, &src, pub1000(), 1000, quicknet_chain, &fixed_rnd));
+    try testing.expectError(error.OutOfMemory, encryptStream(failing.allocator(), &sink.writer, &src, pub1000(), 1000, quicknet_chain, onceRnd()));
     var failing2 = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
     var src2: std.Io.Reader = .fixed(file);
     try testing.expectError(error.OutOfMemory, decryptStream(failing2.allocator(), &sink.writer, &src2, sig1000(), .{}));
@@ -1406,7 +1559,7 @@ test "age: STREAM nonce layout — 11-byte big-endian counter, then the last-chu
 test "age: payload tampering, truncation and extension are all refused, and nothing leaks" {
     const gpa = testing.allocator;
     const pt = @as([chunk_bytes + 100]u8, @splat(0xab));
-    const file = try encryptAlloc(gpa, &pt, pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+    const file = try encryptAlloc(gpa, &pt, pub1000(), 1000, quicknet_chain, onceRnd(), .{});
     defer gpa.free(file);
     const out = try gpa.alloc(u8, file.len);
     defer gpa.free(out);
@@ -1438,7 +1591,7 @@ test "age: payload tampering, truncation and extension are all refused, and noth
 
 test "age: header MAC binds every header byte; wrong signature and wrong chain are refused" {
     const gpa = testing.allocator;
-    const file = try encryptAlloc(gpa, "secret", pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+    const file = try encryptAlloc(gpa, "secret", pub1000(), 1000, quicknet_chain, onceRnd(), .{});
     defer gpa.free(file);
     var out: [64]u8 = undefined;
 
@@ -1580,9 +1733,9 @@ test "age: dearmor accepts surrounding whitespace and CRLF, refuses everything e
 
 test "age: encrypt is deterministic under fixed randomness, and draw() really varies" {
     const gpa = testing.allocator;
-    const a = try encryptAlloc(gpa, "x", pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+    const a = try encryptAlloc(gpa, "x", pub1000(), 1000, quicknet_chain, onceRnd(), .{});
     defer gpa.free(a);
-    const b = try encryptAlloc(gpa, "x", pub1000(), 1000, quicknet_chain, &fixed_rnd, .{});
+    const b = try encryptAlloc(gpa, "x", pub1000(), 1000, quicknet_chain, onceRnd(), .{});
     defer gpa.free(b);
     try testing.expectEqualSlices(u8, a, b);
 
@@ -1601,7 +1754,7 @@ test "age: encrypt is deterministic under fixed randomness, and draw() really va
 test "age: inspectAlloc reads the round from binary and armored files" {
     const gpa = testing.allocator;
     for ([_]bool{ false, true }) |arm| {
-        const f = try encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, &fixed_rnd, .{ .armor = arm });
+        const f = try encryptAlloc(gpa, "abc", pub1000(), 1000, quicknet_chain, onceRnd(), .{ .armor = arm });
         defer gpa.free(f);
         const r = try inspectAlloc(gpa, f);
         try testing.expectEqual(@as(u64, 1000), r.round);
@@ -1660,7 +1813,7 @@ fn fuzzDecoders(comptime S: type, src: *S, _: std.mem.Allocator) anyerror!void {
         src.bytes(plain[0..plen]);
         var sealed: [100 + tag_bytes]u8 = undefined;
         const slen = sealedLen(plen);
-        sealPayload(sealed[0..slen], &key, plain[0..plen]);
+        try sealPayload(sealed[0..slen], &key, plain[0..plen]);
         var back: [100]u8 = undefined;
         openPayload(back[0..plen], &key, sealed[0..slen]) catch return error.GenuinePayloadRefused;
         if (!std.mem.eql(u8, back[0..plen], plain[0..plen])) return error.GenuinePayloadChanged;
@@ -1694,6 +1847,8 @@ fn fuzzFile(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!void {
     src.bytes(&rnd.file_key);
     src.bytes(&rnd.sigma);
     src.bytes(&rnd.nonce);
+    rnd.file_key[0] |= 1; // all zero is `UsedRandomness`
+    rnd.sigma[0] |= 1;
 
     const file = try encryptAlloc(gpa, plain[0..plen], pub1000(), 1000, quicknet_chain, &rnd, .{});
     defer gpa.free(file);
@@ -1766,7 +1921,7 @@ test "PayloadStream.openChunk refuses every chunk-shape violation before touchin
     sealer.init(&key);
     var full: [sealed_chunk_bytes]u8 = undefined;
     const pt = @as([chunk_bytes]u8, @splat(0x07));
-    sealer.sealChunk(&full, &pt, false);
+    try sealer.sealChunk(&full, &pt, false);
     var tail: [tag_bytes]u8 = undefined; // a genuine empty LAST chunk at counter 1
     Aead.encrypt(tail[0..0], tail[0..tag_bytes], "", "", chunkNonce(1, true), key);
 
@@ -1789,7 +1944,7 @@ test "PayloadStream.openChunk refuses every chunk-shape violation before touchin
     var empty: [tag_bytes]u8 = undefined;
     var es: PayloadStream = undefined;
     es.init(&key);
-    es.sealChunk(&empty, "", true);
+    try es.sealChunk(&empty, "", true);
     try e.openChunk(out[0..0], &empty, true);
     try std.testing.expectError(error.MalformedPayload, e.openChunk(out[0..0], &empty, true));
     // The last flag is authenticated: a full chunk sealed as non-last does

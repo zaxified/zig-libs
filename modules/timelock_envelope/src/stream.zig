@@ -69,8 +69,8 @@ pub const stream_header_bytes: usize = 4 + 1 + 1 + 1 + 8;
 
 const round_off = 7;
 
-/// Errors `sealStream` can return.
-pub const StreamSealError = std.mem.Allocator.Error || error{ ReadFailed, WriteFailed };
+/// Errors `sealStream` can return. `UsedRandomness`: see `envelope.SealError`.
+pub const StreamSealError = std.mem.Allocator.Error || error{ ReadFailed, WriteFailed, UsedRandomness };
 
 /// Errors `openStream` can return. Every malformed or under-authorized
 /// input maps to one of these; nothing panics or reads past the input.
@@ -145,14 +145,17 @@ pub fn Stream(comptime Kem: type) type {
         /// Header plus both lock ciphertexts — everything before the payload.
         pub const prefix_bytes: usize = stream_header_bytes + Env.time_lock_bytes + Env.pq_lock_bytes;
 
-        /// Total wire size of a `len`-byte plaintext.
+        /// Total wire size of a `len`-byte plaintext. Saturates at
+        /// `maxInt(usize)`.
         pub fn sealedLen(len: usize) usize {
-            return prefix_bytes + age.sealedLen(len);
+            return prefix_bytes +| age.sealedLen(len);
         }
 
         /// Read `reader` to its end and write the sealed stream to `writer`
         /// (not flushed — the caller owns the writer). Memory is bounded:
         /// one allocation of about two chunks (`gpa`), freed before return.
+        /// `rnd` is zeroed before the call returns, whatever ends it (part of
+        /// the stream may be out), except after `OutOfMemory`.
         pub fn seal(
             gpa: std.mem.Allocator,
             writer: *std.Io.Writer,
@@ -160,7 +163,7 @@ pub fn Stream(comptime Kem: type) type {
             recipient_ek: *const Kem.EncapsKey,
             p_pub: g2.Affine,
             round: u64,
-            rnd: *const Env.SealRandomness,
+            rnd: *Env.SealRandomness,
         ) StreamSealError!void {
             return burn.run(burn.envelope_burn, StreamSealError!void, sealBody, .{ gpa, writer, reader, recipient_ek, p_pub, round, rnd });
         }
@@ -172,15 +175,18 @@ pub fn Stream(comptime Kem: type) type {
             recipient_ek: *const Kem.EncapsKey,
             p_pub: g2.Affine,
             round: u64,
-            rnd: *const Env.SealRandomness,
+            rnd: *Env.SealRandomness,
         ) StreamSealError!void {
+            if (rnd.isUsed()) return error.UsedRandomness;
             const buf = try gpa.alloc(u8, chunk_bytes + 1 + sealed_chunk_bytes);
             defer {
                 std.crypto.secureZero(u8, buf);
                 gpa.free(buf);
             }
 
-            const tl = tlock.encrypt(p_pub, round, &rnd.s_time, &rnd.tlock_sigma);
+            defer rnd.wipe();
+
+            const tl = try tlock.encrypt(p_pub, round, &rnd.s_time, &rnd.tlock_sigma);
             var enc: struct { ct: Kem.Ciphertext, ss: Kem.SharedSecret } = undefined;
             defer std.crypto.secureZero(u8, &enc.ss);
             Kem.encaps(&enc.ct, &enc.ss, recipient_ek, &rnd.kem_coins);
@@ -215,7 +221,7 @@ pub fn Stream(comptime Kem: type) type {
                 have += try reader.readSliceShort(in[have..]);
                 const last = have <= chunk_bytes;
                 const n = if (last) have else chunk_bytes;
-                ps.sealChunk(out[0 .. n + tag_bytes], in[0..n], last);
+                ps.sealChunk(out[0 .. n + tag_bytes], in[0..n], last) catch unreachable; // shaped by the loop
                 try writer.writeAll(out[0 .. n + tag_bytes]);
                 if (last) return;
                 in[0] = in[chunk_bytes];

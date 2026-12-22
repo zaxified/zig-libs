@@ -5,6 +5,13 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **BREAKING, no-panic sweep:** one draw of randomness serves one seal. `seal` and `sealStream` take
+  `rnd: *SealRandomness`, `sealMultiWithRandomness` takes `rnd: *MultiRandomness`; the value is zeroed before the call
+  returns and a used one is `error.UsedRandomness` (new member of `SealError`, `StreamSealError`, `MultiSealError`). A
+  second seal under one value reused the ChaCha20-Poly1305 key and nonce. A call refused for its arguments or
+  `OutOfMemory` leaves it untouched. `sealMultiWithRandomness` with a coin count other than the recipient count is
+  `error.CoinCountMismatch` (was an assert). New `SealRandomness.isUsed`, `MultiRandomness.wipe` / `isUsed`. Callers:
+  pass a `var`, draw per call. `streamSealedLen` / `multiSealedLen` saturate. The wire formats are unchanged.
 - **2026-11-23** — **NO CONSUMER-VISIBLE CHANGE:** the dead-stack probe (`src/stackprobe_test.zig`) also applies the residue rule (`testkit.stackprobe.residueOf`) to its snapshots: a non-zero byte below a measured call's burn now fails it, whatever secret the needle model names or misses. Clean. Test only.
 - **2026-11-21** — Added: several recipients (wire version 3), `Envelope(Kem).sealMulti` / `sealMultiWithRandomness` / `openMulti` / `multiSealedLen` / `MultiRandomness`, `multi.zig`, `MultiLimits` (default 64 recipients), `MultiSealError` / `MultiOpenError`: one time lock, one HQC slot per recipient; any one recipient's secret key AND the round's signature open it. `peekHeader` now also reports version 3 (it returned `UnsupportedVersion` for it before).
 - **2026-11-16** — `Envelope.peekHeader(prefix)` → `Header{version, round}`: the framing and round of a version-1

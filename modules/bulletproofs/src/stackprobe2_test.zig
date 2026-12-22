@@ -29,8 +29,38 @@ var t1: [32]u8 = undefined;
 var t2: [32]u8 = undefined;
 var zg: [32]u8 = undefined;
 
+/// The probe calls a round several times and a `Party` answers it once, so each
+/// call starts from a saved state; the needles are the saved copies, which the
+/// party's own wipe does not touch.
+var saved: mpc.Party = undefined;
+var saved_vecs: [7][64][32]u8 = undefined;
+
+fn partyVecs() [7][][32]u8 {
+    return .{ party.a_l, party.a_r, party.s_l, party.s_r, party.l0, party.r0, party.r1 };
+}
+
+fn save() void {
+    @memcpy(std.mem.asBytes(&saved), std.mem.asBytes(&party));
+    for (&saved_vecs, partyVecs()) |*d, s| @memcpy(d, s);
+}
+
+fn restore() void {
+    @memcpy(std.mem.asBytes(&party), std.mem.asBytes(&saved));
+    for (&saved_vecs, partyVecs()) |*s, d| @memcpy(d, s);
+}
+
+fn bitRound(c: mpc.BitChallenge) !mpc.PolyCommitment {
+    restore();
+    return party.applyBitChallenge(c);
+}
+
+fn polyRound(c: mpc.PolyChallenge) !void {
+    restore();
+    return party.applyPolyChallenge(c, &share);
+}
+
 fn stateNeedles(extra: []const []const u8, buf: *[12][]const u8) []const []const u8 {
-    const base = [_][]const u8{ &gamma, &party.alpha, &party.rho, &party.tau1, &party.tau2, &party.s_l[0], &party.s_r[0] };
+    const base = [_][]const u8{ &gamma, &saved.alpha, &saved.rho, &saved.tau1, &saved.tau2, &saved_vecs[2][0], &saved_vecs[3][0] };
     @memcpy(buf[0..base.len], &base);
     @memcpy(buf[base.len..][0..extra.len], extra);
     return buf[0 .. base.len + extra.len];
@@ -64,16 +94,21 @@ test "STACKPROBE: mpc.Party's three rounds leave no witness or blinding scalar o
     std.crypto.hash.sha2.Sha512.hash("x", &wide, .{});
     x = scalar.reduce64(wide);
 
-    _ = try P.run("mpc.Party.applyBitChallenge", mpc.Party.applyBitChallenge, .{ &party, mpc.BitChallenge{ .y = y, .z = z } }, stateNeedles(&.{}, &buf), .{});
+    save();
+    _ = try P.run("mpc.Party.applyBitChallenge", bitRound, .{mpc.BitChallenge{ .y = y, .z = z }}, stateNeedles(&.{}, &buf), .{});
     // The round-2 coefficients from the state the call left.
     t1 = scalar.add(try scalarvec.innerProduct(party.l0, party.r1), try scalarvec.innerProduct(party.s_l, party.r0));
     t2 = try scalarvec.innerProduct(party.s_l, party.r1);
-    _ = try P.run("mpc.Party.applyBitChallenge (t1, t2)", mpc.Party.applyBitChallenge, .{ &party, mpc.BitChallenge{ .y = y, .z = z } }, stateNeedles(&.{ &t1, &t2 }, &buf), .{});
+    _ = try P.run("mpc.Party.applyBitChallenge (t1, t2)", bitRound, .{mpc.BitChallenge{ .y = y, .z = z }}, stateNeedles(&.{ &t1, &t2 }, &buf), .{});
 
     var zp = scalarvec.one;
     for (0..2 + j) |_| zp = scalar.mul(zp, z);
     zg = scalar.mul(zp, gamma);
-    _ = try P.run("mpc.Party.applyPolyChallenge", mpc.Party.applyPolyChallenge, .{ &party, mpc.PolyChallenge{ .x = x }, &share }, stateNeedles(&.{ &t1, &t2, &zg }, &buf), .{});
+    save();
+    _ = try P.run("mpc.Party.applyPolyChallenge", polyRound, .{mpc.PolyChallenge{ .x = x }}, stateNeedles(&.{ &t1, &t2, &zg }, &buf), .{});
+
+    // The party kept none of it.
+    for (partyVecs()) |vec| for (vec) |s| try std.testing.expectEqualSlices(u8, &scalarvec.zero, &s);
 
     // The probed rounds produced a consistent share: t_x = <l, r>.
     try std.testing.expectEqualSlices(u8, &share.t_x, &try scalarvec.innerProduct(share.l_vec, share.r_vec));

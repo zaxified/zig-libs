@@ -545,8 +545,8 @@ test "G2-signature scheme interop: decrypt a genuine Go-tle-produced 80-byte cip
 
 test "G2-signature scheme interop: re-encrypting the recovered (filekey, sigma) reproduces the Go ciphertext byte-exactly" {
     const m = hexBytes(16, g2sig_filekey_hex);
-    const sigma = hexBytes(16, g2sig_sigma_hex);
-    const ct = tlock.encryptSigG2(g2sigPubkey(), g2sig_round, &m, &sigma);
+    var sigma = hexBytes(16, g2sig_sigma_hex);
+    const ct = try tlock.encryptSigG2(g2sigPubkey(), g2sig_round, &m, &sigma);
     try std.testing.expectEqualSlices(u8, &hexBytes(80, g2sig_ct_hex), &ct.toBytes());
 }
 
@@ -617,7 +617,7 @@ test "G2-signature scheme interop: re-encrypting the recovered (filekey, sigma, 
     defer gpa.free(bin_buf);
     const bin = try tlock.age.dearmor(bin_buf, g2sig_file);
     const head = try tlock.age.Header.parse(bin);
-    const rnd: tlock.age.Randomness = .{
+    const drawn: tlock.age.Randomness = .{
         .file_key = hexBytes(16, g2sig_filekey_hex),
         .sigma = hexBytes(16, g2sig_sigma_hex),
         .nonce = bin[head.len..][0..16].*,
@@ -625,6 +625,7 @@ test "G2-signature scheme interop: re-encrypting the recovered (filekey, sigma, 
     const chain = hexBytes(32, g2sig_chain_hash_hex);
     try std.testing.expectEqual(bin.len, tlock.age.encryptedLenSigG2(g2sig_round, g2sig_plaintext.len));
 
+    var rnd = drawn;
     const mine = try tlock.age.encryptAllocSigG2(gpa, g2sig_plaintext, g2sigPubkey(), g2sig_round, chain, &rnd, .{});
     defer gpa.free(mine);
     try std.testing.expectEqualSlices(u8, bin, mine);
@@ -632,6 +633,7 @@ test "G2-signature scheme interop: re-encrypting the recovered (filekey, sigma, 
     var src: std.Io.Reader = .fixed(g2sig_plaintext);
     var sink: std.Io.Writer.Allocating = .init(gpa);
     defer sink.deinit();
+    rnd = drawn; // the first encryption consumed it
     try tlock.age.encryptStreamSigG2(gpa, &sink.writer, &src, g2sigPubkey(), g2sig_round, chain, &rnd);
     try std.testing.expectEqualSlices(u8, bin, sink.written());
 }
@@ -640,9 +642,9 @@ test "G2-signature scheme: round trip under the real chain key, deterministic fo
     const m = hexBytes(16, "00112233445566778899aabbccddeeff");
     const s1 = hexBytes(16, "0f0e0d0c0b0a09080706050403020100");
     const s2 = hexBytes(16, "ffeeddccbbaa99887766554433221100");
-    const c1 = tlock.encryptSigG2(g2sigPubkey(), g2sig_round, &m, &s1);
-    const c1b = tlock.encryptSigG2(g2sigPubkey(), g2sig_round, &m, &s1);
-    const c2 = tlock.encryptSigG2(g2sigPubkey(), g2sig_round, &m, &s2);
+    const c1 = try testEncryptG2(g2sig_round, m, s1);
+    const c1b = try testEncryptG2(g2sig_round, m, s1);
+    const c2 = try testEncryptG2(g2sig_round, m, s2);
     try std.testing.expectEqualSlices(u8, &c1.toBytes(), &c1b.toBytes());
     try std.testing.expect(!std.mem.eql(u8, &c1.toBytes(), &c2.toBytes()));
     // Only the real round-1 signature opens round 1 (the chain's real key makes this the real thing).
@@ -650,8 +652,23 @@ test "G2-signature scheme: round trip under the real chain key, deterministic fo
     try tlock.decryptSigG2(&out, g2sigRoundSignature(), c1);
     try std.testing.expectEqualSlices(u8, &m, &out);
     // Another round's ciphertext is not opened by round 1's signature.
-    const c3 = tlock.encryptSigG2(g2sigPubkey(), g2sig_round + 1, &m, &s1);
+    const c3 = try testEncryptG2(g2sig_round + 1, m, s1);
     try std.testing.expectError(error.FoCheckFailed, tlock.decryptSigG2(&out, g2sigRoundSignature(), c3));
+}
+
+test "sweep: encrypt and encryptSigG2 consume sigma, and refuse a used one" {
+    const m = hexBytes(16, "00112233445566778899aabbccddeeff");
+    const drawn = hexBytes(16, "00000000000000000000000000000001"); // one bit is enough
+    const zero: [16]u8 = @splat(0);
+    var sigma = drawn;
+    const ct = try tlock.encrypt(g2.Affine.generator, 1, &m, &sigma);
+    try std.testing.expectEqual(zero, sigma);
+    try std.testing.expectError(error.UsedRandomness, tlock.encrypt(g2.Affine.generator, 1, &m, &sigma));
+    try std.testing.expectEqualSlices(u8, &testEncrypt(g2.Affine.generator, 1, m, drawn).toBytes(), &ct.toBytes());
+    sigma = drawn;
+    _ = try tlock.encryptSigG2(g1.Affine.generator, 1, &m, &sigma);
+    try std.testing.expectEqual(zero, sigma);
+    try std.testing.expectError(error.UsedRandomness, tlock.encryptSigG2(g1.Affine.generator, 1, &m, &sigma));
 }
 
 // ── fuzz: Ciphertext.fromBytes / decrypt on hostile ciphertext bytes ────
@@ -845,7 +862,12 @@ test "corpus: every damage script actually damages, and the counts are pinned" {
 // Test helpers over the pointer/out-param API: tests compare values, library
 // code never returns a secret through the stack.
 fn testEncrypt(p_pub: g2.Affine, round: u64, m: [tlock.block_bytes]u8, sigma: [tlock.block_bytes]u8) tlock.Ciphertext {
-    return tlock.encrypt(p_pub, round, &m, &sigma);
+    var s = sigma; // consumed; the vectors pin theirs
+    return tlock.encrypt(p_pub, round, &m, &s) catch unreachable;
+}
+fn testEncryptG2(round: u64, m: [tlock.block_bytes]u8, sigma: [tlock.block_bytes]u8) !tlock.CiphertextSigG2 {
+    var s = sigma;
+    return tlock.encryptSigG2(g2sigPubkey(), round, &m, &s);
 }
 fn testDecrypt(round_signature: g1.Affine, ct: tlock.Ciphertext) ![tlock.block_bytes]u8 {
     var out: [tlock.block_bytes]u8 = undefined;

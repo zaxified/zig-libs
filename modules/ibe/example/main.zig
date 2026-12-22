@@ -95,7 +95,8 @@ pub fn main() !void {
     const message1 = @as([32]u8, @splat(0xAB)); // stands in for a 256-bit symmetric key
     const sigma1 = @as([32]u8, @splat(0x11)); // production draws this via ciphersuite.randomSigma(io); fixed here for reproducibility
 
-    const ct1 = ibe.encrypt(mpk1, alice_id, &message1, &sigma1);
+    var sigma1_once = sigma1; // `encrypt` consumes its sigma: one value, one message
+    const ct1 = try ibe.encrypt(mpk1, alice_id, &message1, &sigma1_once);
 
     // "Over the wire": a real recipient receives bytes, not a live struct.
     const wire1 = ct1.toBytes();
@@ -132,7 +133,7 @@ pub fn main() !void {
     const message2 = @as([32]u8, @splat(0xCD));
     var sigma2: [ibe.block_bytes]u8 = undefined;
     ibe.ciphersuite.randomSigma(&sigma2, io); // the real production randomness path
-    const ct2 = ibe.encrypt(kp2.mpk, bob_id, &message2, &sigma2);
+    const ct2 = try ibe.encrypt(kp2.mpk, bob_id, &message2, &sigma2);
     var pt2: [ibe.block_bytes]u8 = undefined;
     try ibe.decrypt(&pt2, &d_id_bob2, ct2);
     must(std.mem.eql(u8, &pt2, &message2), @src());

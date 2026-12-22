@@ -83,6 +83,13 @@ pub fn fixedRandomness() Env.SealRandomness {
     };
 }
 
+var once: Env.SealRandomness = undefined;
+/// `fixedRandomness` in a fresh copy: a seal consumes what it is given.
+pub fn onceRandomness() *Env.SealRandomness {
+    once = fixedRandomness();
+    return &once;
+}
+
 pub fn recipientKeypair(seed_byte: u8) Kem.KeyPair {
     var kp: Kem.KeyPair = undefined;
     Kem.keypair(&kp, &@as([32]u8, @splat(seed_byte)));
@@ -96,7 +103,7 @@ const plaintext = "the launch codes expire at dawn";
 test "round-trip: seal then open recovers the exact plaintext with both locks satisfied" {
     const kp = recipientKeypair(0x01);
 
-    const env = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const env = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(env);
 
     try testing.expectEqual(Env.overhead + plaintext.len, env.len);
@@ -117,7 +124,7 @@ test "round-trip works across all three HQC parameter sets" {
         const K = pair[1];
         var kp: K.KeyPair = undefined;
         K.keypair(&kp, &@as([32]u8, @splat(0x07)));
-        const rnd: E.SealRandomness = .{
+        var rnd: E.SealRandomness = .{
             .s_time = @as([envelope.time_secret_bytes]u8, @splat(0x44)),
             .tlock_sigma = @as([envelope.time_secret_bytes]u8, @splat(0x55)),
             .kem_coins = @as([K.coins_bytes]u8, @splat(0x66)),
@@ -132,11 +139,30 @@ test "round-trip works across all three HQC parameter sets" {
 
 test "empty plaintext round-trips" {
     const kp = recipientKeypair(0x02);
-    const env = try Env.seal(testing.allocator, "", &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const env = try Env.seal(testing.allocator, "", &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(env);
     const opened = try Env.open(testing.allocator, env, &kp.dk, round1000Signature());
     defer testing.allocator.free(opened);
     try testing.expectEqual(@as(usize, 0), opened.len);
+}
+
+test "sweep: seal consumes its randomness, and a used value is refused before anything is allocated" {
+    const kp = recipientKeypair(0x01);
+    var rnd = fixedRandomness();
+    // Refused for other reasons: untouched.
+    try testing.expectError(error.OutOfMemory, Env.seal(testing.failing_allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &rnd));
+    try testing.expectEqual(fixedRandomness(), rnd);
+    testing.allocator.free(try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &rnd));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&rnd), 0));
+    try testing.expectError(error.UsedRandomness, Env.seal(testing.failing_allocator, "another", &kp.ek, quicknetPubkey(), seal_round, &rnd));
+    // One missing secret of the three is enough.
+    inline for (.{ "s_time", "tlock_sigma", "kem_coins" }) |field| {
+        var part = fixedRandomness();
+        @field(part, field) = @splat(0);
+        try testing.expect(part.isUsed());
+        try testing.expectError(error.UsedRandomness, Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &part));
+    }
+    try testing.expect(!fixedRandomness().isUsed());
 }
 
 test "SealRandomness.wipe zeroes all three secrets" {
@@ -152,7 +178,7 @@ test "wire layout: header, both lock regions, tag and content are what the docum
     // length fields, which secret each primitive got, the AAD extent).
     const kp = recipientKeypair(0x10);
     const rnd = fixedRandomness();
-    const wire = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &rnd);
+    const wire = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(wire);
 
     try testing.expectEqualSlices(u8, "TLE1", wire[0..4]);
@@ -162,7 +188,7 @@ test "wire layout: header, both lock regions, tag and content are what the docum
     try testing.expectEqualSlices(u8, &[_]u8{ 0xE8, 0x03, 0, 0, 0, 0, 0, 0 }, wire[7..15]); // round 1000, little-endian
     try testing.expectEqualSlices(u8, &[_]u8{ plaintext.len, 0, 0, 0 }, wire[15..19]);
 
-    const tl = tlock.encrypt(quicknetPubkey(), seal_round, &rnd.s_time, &rnd.tlock_sigma).toBytes();
+    const tl = (try tlock.encrypt(quicknetPubkey(), seal_round, &rnd.s_time, &onceRandomness().tlock_sigma)).toBytes();
     try testing.expectEqualSlices(u8, &tl, wire[envelope.header_bytes..][0..Env.time_lock_bytes]);
     var ct: Kem.Ciphertext = undefined;
     var ss: Kem.SharedSecret = undefined;
@@ -260,7 +286,7 @@ test "entropy seam: generate draws all three fields afresh, and two seals differ
 
 test "AND #1: correct PQ key but the time gate is still closed (wrong signature) → TimeGateClosed" {
     const kp = recipientKeypair(0x03);
-    const env = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const env = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(env);
 
     // Right recipient key, but no valid round signature (models "before
@@ -271,7 +297,7 @@ test "AND #1: correct PQ key but the time gate is still closed (wrong signature)
 test "AND #2: time gate open but wrong HQC secret key → AuthFailed" {
     const kp = recipientKeypair(0x04);
     const other = recipientKeypair(0x05); // different keypair entirely
-    const env = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const env = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(env);
 
     // Correct round signature, but the wrong PQ secret key: HQC's
@@ -283,7 +309,7 @@ test "AND #2: time gate open but wrong HQC secret key → AuthFailed" {
 test "AND #3: signature is for a DIFFERENT round than the envelope → TimeGateClosed" {
     const kp = recipientKeypair(0x06);
     // Seal to round 1001, but the only signature we hold is round 1000's.
-    const env = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), 1001, &fixedRandomness());
+    const env = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), 1001, onceRandomness());
     defer testing.allocator.free(env);
 
     try testing.expectError(error.TimeGateClosed, Env.open(testing.allocator, env, &kp.dk, round1000Signature()));
@@ -300,7 +326,7 @@ fn expectOpenIsError(env: []const u8, dk: Kem.DecapsKey, sig: g1.Affine) !void {
 
 test "tamper: flipping a byte in any region makes open fail with a typed error, never a wrong plaintext" {
     const kp = recipientKeypair(0x08);
-    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(base);
 
     // Representative offsets: round field, tlock ct, hqc ct, tag, aead ct.
@@ -329,7 +355,7 @@ test "F1: tampering the flags byte (offset 6) is rejected — the only AAD-EXCLU
     // that actually exercises "the AAD binding matters", as opposed to being
     // shadowed by some other check that would catch the same offset anyway.
     const kp = recipientKeypair(0x0D);
-    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(base);
 
     const dup = try testing.allocator.dupe(u8, base);
@@ -340,7 +366,7 @@ test "F1: tampering the flags byte (offset 6) is rejected — the only AAD-EXCLU
 
 test "tamper: corrupting the magic / version / suite bytes is rejected at parse" {
     const kp = recipientKeypair(0x09);
-    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(base);
 
     {
@@ -365,7 +391,7 @@ test "tamper: corrupting the magic / version / suite bytes is rejected at parse"
 
 test "tamper: truncating the envelope is rejected, never a panic" {
     const kp = recipientKeypair(0x0A);
-    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(base);
 
     try testing.expectError(error.LengthMismatch, Env.open(testing.allocator, base[0 .. base.len - 1], &kp.dk, round1000Signature()));
@@ -376,7 +402,7 @@ test "tamper: an undecodable time-lock point is MalformedTimeLock, not TimeGateC
     // Mutation run: the generic tamper test above accepts any
     // error, so mapping this case to TimeGateClosed survived.
     const kp = recipientKeypair(0x0E);
-    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(base);
     const dup = try testing.allocator.dupe(u8, base);
     defer testing.allocator.free(dup);
@@ -388,7 +414,7 @@ test "a plaintext of exactly 2^32 - 1 bytes passes the length check (it reaches 
     const byte: [1]u8 = .{0};
     const edge = @as([*]const u8, &byte)[0..std.math.maxInt(u32)];
     const kp = recipientKeypair(0x0F);
-    try testing.expectError(error.OutOfMemory, Env.seal(testing.failing_allocator, edge, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness()));
+    try testing.expectError(error.OutOfMemory, Env.seal(testing.failing_allocator, edge, &kp.ek, quicknetPubkey(), seal_round, onceRandomness()));
 }
 
 test "seal refuses a plaintext longer than the u32 length field before touching it" {
@@ -397,7 +423,7 @@ test "seal refuses a plaintext longer than the u32 length field before touching 
     const byte: [1]u8 = .{0};
     const huge = @as([*]const u8, &byte)[0 .. @as(usize, std.math.maxInt(u32)) + 1];
     const kp = recipientKeypair(0x0F);
-    try testing.expectError(error.PlaintextTooLarge, Env.seal(testing.failing_allocator, huge, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness()));
+    try testing.expectError(error.PlaintextTooLarge, Env.seal(testing.failing_allocator, huge, &kp.ek, quicknetPubkey(), seal_round, onceRandomness()));
 }
 
 // ── positive control (proves the negatives actually detect a broken AND) ──
@@ -421,7 +447,7 @@ test "positive control: a KDF that dropped s_pq would let the PQ-lock negative p
 
     // Attacker path: recover s_time from the time lock (post-R), derive
     // the broken key WITHOUT any PQ secret, and open.
-    const tl = tlock.encrypt(quicknetPubkey(), seal_round, &rnd.s_time, &rnd.tlock_sigma);
+    const tl = try tlock.encrypt(quicknetPubkey(), seal_round, &rnd.s_time, &onceRandomness().tlock_sigma);
     var s_time_recovered: [tlock.block_bytes]u8 = undefined;
     try tlock.decrypt(&s_time_recovered, round1000Signature(), tl);
     const attacker_keys = deriveKeysV(s_time_recovered, zero_pq, Env.suite_id, seal_round);
@@ -508,7 +534,7 @@ fn fuzzOpen(ctx: *const FuzzCtx, smith: *std.testing.Smith) anyerror!void {
 
 test "fuzz: open never panics / OOBs / hangs on arbitrary or mutated input" {
     const kp = recipientKeypair(0x0C);
-    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(base);
 
     const ctx = FuzzCtx{ .dk = kp.dk, .sig = round1000Signature(), .base = base };
@@ -547,7 +573,7 @@ fn openSeed(comptime script: []const u8, comptime mode: u64) []const u8 {
 
 test "corpus: the open seeds drive both arms, and the counts are pinned" {
     const kp = recipientKeypair(0x0C);
-    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, &fixedRandomness());
+    const base = try Env.seal(testing.allocator, plaintext, &kp.ek, quicknetPubkey(), seal_round, onceRandomness());
     defer testing.allocator.free(base);
     const ctx = FuzzCtx{ .dk = kp.dk, .sig = round1000Signature(), .base = base };
 

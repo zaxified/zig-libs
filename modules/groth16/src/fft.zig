@@ -19,12 +19,16 @@ const domain = @import("domain.zig");
 const poly = @import("poly.zig");
 const Fr = field.Fr;
 
-/// In-place radix-2 NTT of `vals` (length must be a power of two) using
+/// A slice length the transform is not defined for; nothing was written.
+pub const LengthError = error{InvalidLength};
+
+/// In-place radix-2 NTT of `vals` (length must be a nonzero power of two, else
+/// `error.InvalidLength`) using
 /// `root` as the primitive `len`-th root of unity. Transforms coefficient
 /// form into evaluation form at `root^0 … root^{len−1}`.
-pub fn ntt(vals: []Fr, root: Fr) void {
+pub fn ntt(vals: []Fr, root: Fr) LengthError!void {
     const nn = vals.len;
-    std.debug.assert(nn != 0 and (nn & (nn - 1)) == 0);
+    if (nn == 0 or (nn & (nn - 1)) != 0) return error.InvalidLength;
 
     // Bit-reversal permutation.
     var j: usize = 0;
@@ -60,30 +64,33 @@ pub fn ntt(vals: []Fr, root: Fr) void {
 }
 
 /// In-place inverse NTT: evaluation form → coefficient form. Uses `ω^{−1}`
-/// and the `n^{−1}` normalisation from the `Domain`.
-pub fn intt(comptime n: usize, vals: []Fr) void {
-    std.debug.assert(vals.len == n);
+/// and the `n^{−1}` normalisation from the `Domain`. `vals.len` must be `n`
+/// (`error.InvalidLength`).
+pub fn intt(comptime n: usize, vals: []Fr) LengthError!void {
+    if (vals.len != n) return error.InvalidLength;
     const D = domain.Domain(n);
-    ntt(vals, D.rootInv());
+    try ntt(vals, D.rootInv());
     const n_inv = D.nInv();
     for (vals) |*x| x.* = x.mul(n_inv);
 }
 
 /// Forward NTT over `Domain(n)` — coefficient slice (length `n`) → its
-/// evaluations at the domain points, in place.
-pub fn nttOverDomain(comptime n: usize, vals: []Fr) void {
-    std.debug.assert(vals.len == n);
-    ntt(vals, domain.Domain(n).root());
+/// evaluations at the domain points, in place (`error.InvalidLength` for
+/// another length).
+pub fn nttOverDomain(comptime n: usize, vals: []Fr) LengthError!void {
+    if (vals.len != n) return error.InvalidLength;
+    try ntt(vals, domain.Domain(n).root());
 }
 
 /// Polynomial multiplication via the FFT path: `out = a · b`, computed by
 /// evaluating both over a size-`m` domain (`m = n`, the caller-chosen power
 /// of two `≥ a.len + b.len − 1`), pointwise-multiplying, and inverse-
-/// transforming. `out.len` must be `a.len + b.len − 1`; the size-`n` scratch
-/// buffers are stack-local. Cross-checked against `poly.mulSchoolbook`.
-pub fn mulViaFFT(comptime n: usize, out: []Fr, a: []const Fr, b: []const Fr) void {
-    std.debug.assert(a.len + b.len - 1 <= n);
-    std.debug.assert(out.len == a.len + b.len - 1);
+/// transforming. `out.len` must be `a.len + b.len − 1`, at most `n`
+/// (`error.InvalidLength`; two empty operands have no product here). The
+/// size-`n` scratch buffers are stack-local. Cross-checked against `poly.mulSchoolbook`.
+pub fn mulViaFFT(comptime n: usize, out: []Fr, a: []const Fr, b: []const Fr) LengthError!void {
+    const terms = a.len +| b.len; // one more than the product has
+    if (terms == 0 or terms - 1 > n or a.len > n or b.len > n or out.len != terms - 1) return error.InvalidLength;
 
     var fa: [n]Fr = undefined;
     var fb: [n]Fr = undefined;
@@ -92,10 +99,10 @@ pub fn mulViaFFT(comptime n: usize, out: []Fr, a: []const Fr, b: []const Fr) voi
     @memcpy(fa[0..a.len], a);
     @memcpy(fb[0..b.len], b);
 
-    nttOverDomain(n, &fa);
-    nttOverDomain(n, &fb);
+    try nttOverDomain(n, &fa);
+    try nttOverDomain(n, &fb);
     for (&fa, fb) |*x, y| x.* = x.mul(y);
-    intt(n, &fa);
+    try intt(n, &fa);
 
     @memcpy(out, fa[0..out.len]);
 }
@@ -109,8 +116,8 @@ test "NTT round-trip: intt(ntt(v)) == v" {
         var v: [n]Fr = undefined;
         for (&v, 0..) |*x, i| x.* = frFromU64(@as(u64, i) * 7 + 1);
         const orig = v;
-        nttOverDomain(n, &v);
-        intt(n, &v);
+        try nttOverDomain(n, &v);
+        try intt(n, &v);
         try std.testing.expectEqualSlices(Fr, &orig, &v);
     }
 }
@@ -122,7 +129,7 @@ test "NTT evaluates a polynomial at the domain points" {
     var coeffs: [n]Fr = undefined;
     for (&coeffs, 0..) |*c, i| c.* = frFromU64(@as(u64, i) + 1);
     var evals = coeffs;
-    nttOverDomain(n, &evals);
+    try nttOverDomain(n, &evals);
     const pts = D.points();
     for (pts, evals) |x, got| {
         try std.testing.expect(poly.eval(&coeffs, x).eql(got));
@@ -133,8 +140,8 @@ test "mulViaFFT agrees with schoolbook multiplication" {
     const a = [_]Fr{ frFromU64(1), frFromU64(2), frFromU64(3) };
     const b = [_]Fr{ frFromU64(4), frFromU64(5) };
     var expected: [4]Fr = undefined;
-    poly.mulSchoolbook(&expected, &a, &b);
+    try poly.mulSchoolbook(&expected, &a, &b);
     var got: [4]Fr = undefined;
-    mulViaFFT(8, &got, &a, &b); // 8 >= 3+2-1 = 4
+    try mulViaFFT(8, &got, &a, &b); // 8 >= 3+2-1 = 4
     try std.testing.expectEqualSlices(Fr, &expected, &got);
 }

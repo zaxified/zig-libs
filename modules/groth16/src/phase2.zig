@@ -250,7 +250,7 @@ const Scratch = struct {
         const hi = t.start[j + 1];
         try self.g1.resize(allocator, hi - lo);
         for (t.rows[lo..hi], self.g1.items) |row, *b| b.* = basis[row];
-        return msm.pippengerG1(allocator, self.g1.items, t.vals[lo..hi]);
+        return pip1(allocator, self.g1.items, t.vals[lo..hi]);
     }
 
     fn msmG2(self: *Scratch, allocator: Allocator, t: SignalTerms, j: usize, basis: []const G2.Affine) Allocator.Error!G2.Jacobian {
@@ -258,9 +258,20 @@ const Scratch = struct {
         const hi = t.start[j + 1];
         try self.g2.resize(allocator, hi - lo);
         for (t.rows[lo..hi], self.g2.items) |row, *b| b.* = basis[row];
-        return msm.pippengerG2(allocator, self.g2.items, t.vals[lo..hi]);
+        return msm.pippengerG2(allocator, self.g2.items, t.vals[lo..hi]) catch |err| switch (err) {
+            error.OutOfMemory => |e| e,
+            error.LengthMismatch => unreachable, // resized to `hi - lo` above
+        };
     }
 };
+
+/// `msm.pippengerG1` over slices this file cut to one length.
+fn pip1(allocator: Allocator, bases: []const G1.Affine, scalars: []const Fr) Allocator.Error!G1.Jacobian {
+    return msm.pippengerG1(allocator, bases, scalars) catch |err| switch (err) {
+        error.OutOfMemory => |e| e,
+        error.LengthMismatch => unreachable,
+    };
+}
 
 /// This module's circuit hash (NOT snarkjs's — see the module doc):
 /// blake2b-512 over sections 3, 5, 6, 7, 8, 9 as `zkey.write` encodes them,
@@ -541,8 +552,8 @@ pub fn verify(allocator: Allocator, io: std.Io, r: circom.R1cs, p: Ptau, z: ZKey
     const rho = try allocator.alloc(Fr, total);
     defer allocator.free(rho);
     for (rho) |*v| v.* = Fr.random(io);
-    const lhs = (try msm.pippengerG1(allocator, z.c, rho[0..z.c.len])).add(try msm.pippengerG1(allocator, z.h, rho[z.c.len..]));
-    const rhs = (try msm.pippengerG1(allocator, fresh.c, rho[0..z.c.len])).add(try msm.pippengerG1(allocator, fresh.h, rho[z.c.len..]));
+    const lhs = (try pip1(allocator, z.c, rho[0..z.c.len])).add(try pip1(allocator, z.h, rho[z.c.len..]));
+    const rhs = (try pip1(allocator, fresh.c, rho[0..z.c.len])).add(try pip1(allocator, fresh.h, rho[z.c.len..]));
     // e(Σρ·X, δ₂) == e(Σρ·X⁰, [1]₂).
     if (!ratioMatches(lhs.toAffine(), rhs.toAffine(), G2.Affine.generator, z.delta_g2)) return .not_divided_by_delta;
     if (z.contributions.len == 0) {

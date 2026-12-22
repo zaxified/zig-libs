@@ -821,7 +821,8 @@ fn testExtract(comptime S: type, msk: Fr, ident: []const u8) g1.Affine {
     return d;
 }
 fn testEncrypt(comptime S: type, mpk: g2.Affine, ident: []const u8, m: [S.block_bytes]u8, sigma: [S.block_bytes]u8) S.Ciphertext {
-    return S.encrypt(mpk, ident, &m, &sigma);
+    var s = sigma; // consumed; the vectors pin theirs
+    return S.encrypt(mpk, ident, &m, &s) catch unreachable;
 }
 fn testDecrypt(comptime S: type, d_id: g1.Affine, ct: S.Ciphertext) ![S.block_bytes]u8 {
     var out: [S.block_bytes]u8 = undefined;

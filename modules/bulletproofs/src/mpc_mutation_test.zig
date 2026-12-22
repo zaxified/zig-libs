@@ -48,7 +48,7 @@ fn drive(gens: Generators, values: []const u64, tamper: Tamper, bad: []bool) mpc
     }
     const bit_c = try dealer.receiveBitCommitments(bcs[0..m]);
     var pcs: [4]mpc.PolyCommitment = undefined;
-    for (parties[0..m], 0..) |*p, j| pcs[j] = p.applyBitChallenge(bit_c);
+    for (parties[0..m], 0..) |*p, j| pcs[j] = try p.applyBitChallenge(bit_c);
     if (tamper.t1_plus_g) |c| pcs[c].t1 = pcs[c].t1.add(gens.g);
     const poly_c = try dealer.receivePolyCommitments(pcs[0..m]);
     var shares: [4]mpc.ProofShare = undefined;
@@ -124,7 +124,7 @@ test "mutation 2026-11-25: the dealer refuses counts that do not match, at every
     defer for (&parties) |*p| p.deinit();
     const bit_c = try dealer.receiveBitCommitments(&bcs);
     var pcs: [2]mpc.PolyCommitment = undefined;
-    for (&parties, 0..) |*p, j| pcs[j] = p.applyBitChallenge(bit_c);
+    for (&parties, 0..) |*p, j| pcs[j] = try p.applyBitChallenge(bit_c);
     try testing.expectError(error.InvalidAggregation, dealer.receivePolyCommitments(pcs[0..1]));
     const poly_c = try dealer.receivePolyCommitments(&pcs);
     var shares: [2]mpc.ProofShare = undefined;

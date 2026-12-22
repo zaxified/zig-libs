@@ -31,7 +31,11 @@ const Fr = field.Fr;
 /// `n` must be a power of two ≥ the constraint count; slots beyond the
 /// constraint count are the trivially-satisfied padding `0·0 = 0`.
 /// All scratch is stack-local (sizes `n` and `2n`).
-pub const DivisibilityError = error{DomainTooSmall} || poly.DivError;
+///
+/// `error.InvalidCircuit`: `witness` is not `sys.num_vars` long, or a
+/// constraint names a variable that does not exist. There is no polynomial to
+/// test then (`isSatisfied` answers `false`).
+pub const DivisibilityError = error{ DomainTooSmall, InvalidCircuit, PolynomialTooLarge };
 
 pub fn checkDivisible(comptime n: usize, sys: r1cs.System, witness: []const Fr) DivisibilityError!bool {
     // The witness and every array below are secret: the body runs one frame
@@ -45,6 +49,7 @@ fn checkDivisibleBody(comptime n: usize, sys: r1cs.System, witness: []const Fr) 
     // "does this witness satisfy a circuit that does not fit the domain" is
     // that the question cannot be asked, not that it does not.
     if (sys.constraints.len > n) return error.DomainTooSmall;
+    if (witness.len != sys.num_vars) return error.InvalidCircuit;
 
     // Evaluation vectors at the domain points.
     var a_evals: [n]Fr = undefined;
@@ -52,7 +57,7 @@ fn checkDivisibleBody(comptime n: usize, sys: r1cs.System, witness: []const Fr) 
     var c_evals: [n]Fr = undefined;
     for (0..n) |i| {
         if (i < sys.constraints.len) {
-            const e = sys.evalUnburned(i, witness);
+            const e = try sys.evalUnburned(i, witness);
             a_evals[i] = e.a;
             b_evals[i] = e.b;
             c_evals[i] = e.c;
@@ -64,20 +69,25 @@ fn checkDivisibleBody(comptime n: usize, sys: r1cs.System, witness: []const Fr) 
     }
 
     // Interpolate to coefficient form (inverse NTT).
-    fft.intt(n, &a_evals);
-    fft.intt(n, &b_evals);
-    fft.intt(n, &c_evals);
+    // The lengths below are `n`, `2n - 1` and `n - 1` by construction, so the
+    // length errors of `fft` and `poly` cannot occur.
+    fft.intt(n, &a_evals) catch unreachable;
+    fft.intt(n, &b_evals) catch unreachable;
+    fft.intt(n, &c_evals) catch unreachable;
 
     // P = A·B − C.  A·B has degree ≤ 2n−2, so multiply over a size-2n domain.
     var ab: [2 * n - 1]Fr = undefined;
-    fft.mulViaFFT(2 * n, &ab, &a_evals, &b_evals);
+    fft.mulViaFFT(2 * n, &ab, &a_evals, &b_evals) catch unreachable;
 
     var p: [2 * n - 1]Fr = undefined;
-    poly.sub(&p, &ab, &c_evals);
+    poly.sub(&p, &ab, &c_evals) catch unreachable;
 
     // Divide by Z(x) = x^n − 1; exact ⇔ every constraint satisfied.
     var quotient: [2 * n - 1 - n]Fr = undefined;
-    return try poly.divByVanishing(&quotient, &p, n);
+    return poly.divByVanishing(&quotient, &p, n) catch |err| switch (err) {
+        error.PolynomialTooLarge => |e| e,
+        error.LengthMismatch => unreachable,
+    };
 }
 
 // ── tests ────────────────────────────────────────────────────────────────

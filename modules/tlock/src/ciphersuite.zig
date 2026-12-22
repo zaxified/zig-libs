@@ -299,6 +299,19 @@ pub fn randomSigma(out: *[block_bytes]u8, io: std.Io) void {
     entropy.fill(io, out);
 }
 
+/// Whether every byte is zero: no valid draw, and what consumed randomness
+/// looks like. All bytes are read whatever they are. The answer decides
+/// between a ciphertext and an error, so it is public and declassified for
+/// memcheck.
+pub fn allZero(bytes: []const u8) bool {
+    var acc: u8 = 0;
+    const seen: *volatile u8 = &acc; // no early exit
+    for (bytes) |b| seen.* |= b;
+    var zero = @intFromBool(seen.* == 0);
+    std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&zero));
+    return zero != 0;
+}
+
 pub const meta_deps_note = "bls12_381"; // see root.zig's meta.deps
 
 // ── tests: REAL, ungated ──────────────────────────────────────────────

@@ -414,7 +414,7 @@ fn columnEval(sys: r1cs.System, which: Matrix, wire: usize, tau: Fr) Fr {
             evals[j] = evals[j].add(t.coeff);
         };
     }
-    fft.intt(nt_domain, &evals);
+    fft.intt(nt_domain, &evals) catch unreachable;
     return poly.eval(&evals, tau);
 }
 
@@ -476,7 +476,8 @@ fn witnessNeedles(n: *Needles, w: []const Fr, sys: r1cs.System) void {
     var b_ev = @as([nt_domain]Fr, @splat(Fr.zero));
     var c_ev = @as([nt_domain]Fr, @splat(Fr.zero));
     for (0..nt_domain) |j| {
-        const e = sys.evalConstraint(j, w);
+        var e: r1cs.System.Eval = undefined;
+        sys.evalConstraint(&e, j, w) catch unreachable;
         a_ev[j] = e.a;
         b_ev[j] = e.b;
         c_ev[j] = e.c;
@@ -484,16 +485,16 @@ fn witnessNeedles(n: *Needles, w: []const Fr, sys: r1cs.System) void {
     addAll(n, "a_ev", &a_ev);
     addAll(n, "b_ev", &b_ev);
     addAll(n, "c_ev", &c_ev);
-    fft.intt(nt_domain, &a_ev);
-    fft.intt(nt_domain, &b_ev);
-    fft.intt(nt_domain, &c_ev);
+    fft.intt(nt_domain, &a_ev) catch unreachable;
+    fft.intt(nt_domain, &b_ev) catch unreachable;
+    fft.intt(nt_domain, &c_ev) catch unreachable;
     addAll(n, "a_coef", &a_ev);
     addAll(n, "b_coef", &b_ev);
     addAll(n, "c_coef", &c_ev);
     var ab = @as([2 * nt_domain - 1]Fr, @splat(Fr.zero));
-    fft.mulViaFFT(2 * nt_domain, &ab, &a_ev, &b_ev);
+    fft.mulViaFFT(2 * nt_domain, &ab, &a_ev, &b_ev) catch unreachable;
     var p = @as([2 * nt_domain - 1]Fr, @splat(Fr.zero));
-    poly.sub(&p, &ab, &c_ev);
+    poly.sub(&p, &ab, &c_ev) catch unreachable;
     var h = @as([nt_domain - 1]Fr, @splat(Fr.zero));
     _ = poly.divByVanishing(&h, &p, nt_domain) catch unreachable;
     addAll(n, "ab", &ab);
@@ -522,18 +523,18 @@ fn zkproveNeedles(n: *Needles, gpa: std.mem.Allocator, z: zkey.ZKey, w: []const 
     addAll(n, "b_dom", b);
     addAll(n, "c_dom", c);
     const log_n = z.power();
-    const root = domain.rootOfUnity(log_n);
+    const root = domain.rootOfUnity(log_n) catch unreachable;
     const root_inv = root.inv() catch unreachable;
     const n_inv = (Fr.fromBytes(nBytes(sz)) catch unreachable).inv() catch unreachable;
-    const g = domain.rootOfUnity(log_n + 1);
+    const g = domain.rootOfUnity(log_n + 1) catch unreachable;
     for ([_][]Fr{ a, b, c }) |v| {
-        fft.ntt(v, root_inv);
+        fft.ntt(v, root_inv) catch unreachable;
         var gj = n_inv;
         for (v) |*x| {
             x.* = x.mul(gj);
             gj = gj.mul(g);
         }
-        fft.ntt(v, root);
+        fft.ntt(v, root) catch unreachable;
     }
     addAll(n, "a_coset", a);
     addAll(n, "b_coset", b);
@@ -554,13 +555,13 @@ fn nBytes(sz: usize) [32]u8 {
 fn apiSetup(gpa: std.mem.Allocator, sys: r1cs.System, tw: *const prover.ToxicWaste) prover.SetupError!prover.KeyPair {
     return prover.setup(nt_domain, gpa, sys, nt_num_public, tw);
 }
-fn apiProve(pk: prover.ProvingKey, sys: r1cs.System, w: []const Fr, rand: *const prover.Randomizers) prover.ProveError!prover.Proof {
+fn apiProve(pk: prover.ProvingKey, sys: r1cs.System, w: []const Fr, rand: *prover.Randomizers) prover.ProveError!prover.Proof {
     return prover.prove(nt_domain, pk, sys, nt_num_public, w, rand);
 }
-fn apiZkProve(gpa: std.mem.Allocator, z: zkey.ZKey, w: []const Fr, rand: *const prover.Randomizers) zkprove.ProveError!zkprove.Proof {
+fn apiZkProve(gpa: std.mem.Allocator, z: zkey.ZKey, w: []const Fr, rand: *prover.Randomizers) zkprove.ProveError!zkprove.Proof {
     return zkprove.prove(gpa, z, w, rand);
 }
-fn apiZkProveCt(gpa: std.mem.Allocator, z: zkey.ZKey, w: []const Fr, rand: *const prover.Randomizers) zkprove.ProveError!zkprove.Proof {
+fn apiZkProveCt(gpa: std.mem.Allocator, z: zkey.ZKey, w: []const Fr, rand: *prover.Randomizers) zkprove.ProveError!zkprove.Proof {
     return zkprove.proveWith(gpa, z, w, rand, .{ .msm = .constant_time });
 }
 fn apiContribute(gpa: std.mem.Allocator, z: *zkey.ZKey, x: *const Fr, s: *const Fr) !void {
@@ -574,6 +575,8 @@ fn apiParseWitness(gpa: std.mem.Allocator, bytes: []const u8) ![]Fr {
 
 var cur_tw: prover.ToxicWaste = undefined;
 var cur_rand: prover.Randomizers = undefined;
+/// What a prover is handed: it zeroes the pair, and `cur_rand` stays the needle.
+var work_rand: prover.Randomizers = undefined;
 var cur_sys: r1cs.System = undefined;
 var cur_cons: [4]r1cs.Constraint = undefined;
 var cur_pk: prover.ProvingKey = undefined;
@@ -600,15 +603,18 @@ noinline fn callSetup() void {
     std.mem.doNotOptimizeAway(&kp);
 }
 noinline fn callProve() void {
-    const proof = apiProve(cur_pk, cur_sys, &cur_wit, &cur_rand) catch unreachable;
+    @memcpy(std.mem.asBytes(&work_rand), std.mem.asBytes(&cur_rand));
+    const proof = apiProve(cur_pk, cur_sys, &cur_wit, &work_rand) catch unreachable;
     std.mem.doNotOptimizeAway(&proof);
 }
 noinline fn callZkProve() void {
-    const proof = apiZkProve(freshHeap(), cur_z, &cur_zw, &cur_rand) catch unreachable;
+    @memcpy(std.mem.asBytes(&work_rand), std.mem.asBytes(&cur_rand));
+    const proof = apiZkProve(freshHeap(), cur_z, &cur_zw, &work_rand) catch unreachable;
     std.mem.doNotOptimizeAway(&proof);
 }
 noinline fn callZkProveCt() void {
-    const proof = apiZkProveCt(freshHeap(), cur_z, &cur_zw, &cur_rand) catch unreachable;
+    @memcpy(std.mem.asBytes(&work_rand), std.mem.asBytes(&cur_rand));
+    const proof = apiZkProveCt(freshHeap(), cur_z, &cur_zw, &work_rand) catch unreachable;
     std.mem.doNotOptimizeAway(&proof);
 }
 noinline fn callContribute() void {
@@ -748,7 +754,8 @@ noinline fn callIsSatisfied() void {
 }
 noinline fn callEvalConstraint() void {
     // The result is the caller's; only what the call left below it counts.
-    var e = cur_sys.evalConstraint(1, &cur_wit);
+    var e: r1cs.System.Eval = undefined;
+    cur_sys.evalConstraint(&e, 1, &cur_wit) catch unreachable;
     std.mem.doNotOptimizeAway(&e);
     std.crypto.secureZero(u8, std.mem.asBytes(&e));
 }
@@ -757,11 +764,11 @@ noinline fn callCheckDivisible() void {
     std.mem.doNotOptimizeAway(ok);
 }
 noinline fn callMsmG1() void {
-    const r = msm.msmG1(&cur_g1, &cur_wit);
+    const r = msm.msmG1(&cur_g1, &cur_wit) catch unreachable;
     std.mem.doNotOptimizeAway(&r);
 }
 noinline fn callMsmG2() void {
-    const r = msm.msmG2(&cur_g2, &cur_wit);
+    const r = msm.msmG2(&cur_g2, &cur_wit) catch unreachable;
     std.mem.doNotOptimizeAway(&r);
 }
 noinline fn callWriteWitness() void {

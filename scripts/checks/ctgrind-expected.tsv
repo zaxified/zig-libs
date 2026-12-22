@@ -796,12 +796,12 @@ blindrsa	ReleaseFast	sign	1	4	9cebace56a7e11e3	4d5e3740a158032d
 # rangeproof.zig, the IPA transcript replay and challenge products moved into
 # `ipa.replayChallenges`/`challengeProducts`, verifier side only). Both rows
 # re-measured unchanged.
-bulletproofs	ReleaseFast	rangeproof	1	0	7681ea7daaf60d5d	RANDOMIZED
-bulletproofs	ReleaseFast	ipa	1	0	e4b615b5fcc8a3ff	2ade41bb2f418497
+bulletproofs	ReleaseFast	rangeproof	1	0	59cf409f8b1d5c4d	RANDOMIZED
+bulletproofs	ReleaseFast	ipa	1	0	d9a6ac8c4d94d55a	2ade41bb2f418497
 # bulletproofs party (2026-11-23): mpc.Party init + applyBitChallenge + applyPolyChallenge with v and
 # gamma tainted, fixed public challenges. 0 in-file, 4 witness (the printed share). RANDOMIZED for the
 # same reason as rangeproof: init draws alpha/rho/s_L/s_R/tau1/tau2 from the Io.
-bulletproofs	ReleaseFast	party	1	0	85815e7f8c057ac0	RANDOMIZED
+bulletproofs	ReleaseFast	party	1	0	dd235c33ea91550c	RANDOMIZED
 # paillier 2026-10-02 — decrypt, gPow and the homomorphic products moved onto
 # montint.DynModint; the L-function is DynModint.divExact (Hensel) instead of
 # std.math.big.int divFloor. crt 325 -> 2, noncrt 133 -> 3, mul 9 -> 0,
@@ -875,16 +875,16 @@ paillier	ReleaseFast	keygen	1	270	f1efbb41e394e405	61a35e2d95a376cf
 # fp12pow, and the pairing final-exp inv, (the FO
 # re-encryption compare: toBytesCompressed + mem.eql) for decrypt; the leaves
 # are in bls12_381 (field/fp/fp2/g2.zig) since tlock moved onto it.
-tlock	ReleaseFast	fp12pow	1	5	92592bb5e0058dc7	b904bd817d356db7
-tlock	ReleaseFast	decrypt	1	8	92592bb5e0058dc7	3a939f7ff5b39d03
-tlock	ReleaseFast	fp12pow_g2	1	3	92592bb5e0058dc7	f9eec98083832b27
-tlock	ReleaseFast	decrypt_g2	1	6	92592bb5e0058dc7	3a939f7ff5b39d03
-ibe	ReleaseFast	extract	1	1	ed4966aba724ecd3	686f0732e74c5ef7
+tlock	ReleaseFast	fp12pow	1	5	7f39cd1dd70efb18	b904bd817d356db7
+tlock	ReleaseFast	decrypt	1	8	7f39cd1dd70efb18	3a939f7ff5b39d03
+tlock	ReleaseFast	fp12pow_g2	1	3	7f39cd1dd70efb18	f9eec98083832b27
+tlock	ReleaseFast	decrypt_g2	1	6	7f39cd1dd70efb18	3a939f7ff5b39d03
+ibe	ReleaseFast	extract	1	1	d6b5509ef2aa3406	686f0732e74c5ef7
 # Zig 0.17.0 (2026-10-18): decrypt 10 -> 8 (decrease, inlining only): millerLoopBatch's 3
 # contexts are one in multiMillerLoop (merged by inlining), and the FO compare's 2 `eqlBytes`
 # contexts are now 1 there + 1 attributed to decryptBody. Same sites.
-ibe	ReleaseFast	decrypt	1	8	199f59c9d2021318	fb52b6c55cc51706
-ibe	ReleaseFast	fp12pow	1	0	ed4966aba724ecd3	d2e187260f9f18a2
+ibe	ReleaseFast	decrypt	1	8	912fda8f280817ce	fb52b6c55cc51706
+ibe	ReleaseFast	fp12pow	1	0	d6b5509ef2aa3406	d2e187260f9f18a2
 # frost sign 5 -> 13 (audit 2026-10-08): round2Sign now recomputes its own
 # commitments (RFC 9591 §5.2's MUST check) -- the two combMulBase ladders and
 # two Element.fromPoint of round1Commit (the classes the commit row already
@@ -961,8 +961,8 @@ spake2plus	ReleaseFast	verifierfinish	1	6	277c47794bc94e5e	dbdff43379a90cf5
 # now), made affine (toAffine) and encoded -- plus the
 # zero-check of the blinding scalar r1 (next to r2.inv). Every
 # context is on a value the proof publishes or on "is this random scalar 0".
-bbs	ReleaseFast	sign	1	3	9a30e1dce992f958	0929643a5972b8ba
-bbs	ReleaseFast	proofgen	1	15	9a30e1dce992f958	464ac571cf1943c2
+bbs	ReleaseFast	sign	1	3	d255e68a69428998	0929643a5972b8ba
+bbs	ReleaseFast	proofgen	1	15	d255e68a69428998	464ac571cf1943c2
 coconut	ReleaseFast	authority_sign	1	2	c561ba80f57adbde	3492f1201b641f09
 coconut	ReleaseFast	user_issue	1	17	4c78f60de0bdc28f	af24664cb307a403
 # Count 27 -> 26 on 2026-10-09 (dead-stack sweep: proveCredential's body runs one
@@ -1401,12 +1401,12 @@ aesgcm	ReleaseFast	generic	1	6	da19e0e1cf3f90e4	b60805fea700d105
 # the default Pippenger MSM, variable-time in the witness by design (SPEC.md
 # § 5b item 4); 26 in-file when pinned, bound >=10 so a compiler change in
 # the bucket loop does not turn the control red for nothing.
-groth16	ReleaseFast	zkprove_ct	1	6	02084e8dbd7108f0	928bc8e1cc116243
+groth16	ReleaseFast	zkprove_ct	1	6	7c922ebcb68442f1	928bc8e1cc116243
 # Zig 0.17.0 (2026-10-18): zkprove_vt 26 -> 54 in-file (bound >=10 holds). All added contexts are
 # the Pippenger `small` path's per-bit `if ((byte >> bit) & 1 == 1)` (msm.zig) and its zero/one
 # shortcuts, at more instruction addresses: LLVM 22 unrolls the 8-bit loop (19 jumps in the
 # ReleaseFast binary). Variable-time in the witness by design (SPEC § 5b item 4); zkprove_ct 6 SAME.
-groth16	ReleaseFast	zkprove_vt	1	>=10	02084e8dbd7108f0	928bc8e1cc116243
+groth16	ReleaseFast	zkprove_vt	1	>=10	7c922ebcb68442f1	928bc8e1cc116243
 # ripemd160 (2026-10-09) — unkeyed, so the MESSAGE is tainted: a hashed preimage
 # or key fed through hash160 is the case a branch in `compress` would leak.
 # hash: one-shot at 0/1/55/56/64/1000 B + a 3-chunk stream; hash160: std
@@ -1975,8 +1975,8 @@ lms	ReleaseFast	n24	1	4	7ab3fd4a75d0be9a	7444bf492bb5ddf0
 # tlock.encrypt (h3 scalar reduction, g2 toAffine inversion and compressed
 # encoding of U = r*G2, which is the PUBLIC ciphertext half) 5, HQC's
 # dkParse fixed-weight rejection sampling on the decapsulation key 2.
-timelock_envelope	ReleaseFast	kdf	1	0	e951bb883d02c0d2	1dd423b6c587c4a7
-timelock_envelope	ReleaseFast	env	1	8	e951bb883d02c0d2	eb40a7f3ed6eaa0a
+timelock_envelope	ReleaseFast	kdf	1	0	0223eb41621fc9bc	1dd423b6c587c4a7
+timelock_envelope	ReleaseFast	env	1	8	0223eb41621fc9bc	eb40a7f3ed6eaa0a
 # snmp (2026-10-10) — kdf: password through passwordToUserKey + localizeKey
 # (MD5, SHA-1); auth: localized key through computeDigestInto, all six
 # protocols; aes: AES-128-CFB privacy round trip. All 0. des: DES-CBC

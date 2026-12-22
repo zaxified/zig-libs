@@ -199,6 +199,11 @@ fn gtToDrandRepr(gt: Fp12) Fp12 {
 
 // ── encrypt / decrypt: FABLE CORE ───────────────────────────────────
 
+pub const EncryptError = error{
+    /// `sigma` is all zero: it was consumed by an earlier call, or never drawn.
+    UsedRandomness,
+};
+
 pub const DecryptError = error{
     /// The Fiat-Shamir-Okamoto consistency check (`U == r*gen` after
     /// recomputing `r` from the recovered `(sigma, message)`) failed —
@@ -218,7 +223,7 @@ pub const DecryptError = error{
 /// interop vector (re-encrypting with the vector's recovered
 /// `(message, sigma)` reproduces the Go-produced ciphertext exactly).
 ///
-/// ## Randomness — explicit parameter, not internal entropy
+/// ## Randomness — explicit parameter, consumed by the call
 ///
 /// `sigma` (BF-IBE's random `block_bytes`-wide pad — drand/kyber's
 /// `rand.Read(sigma)`) is a PLAIN PARAMETER here, not read from
@@ -241,7 +246,14 @@ pub const DecryptError = error{
 /// `message` and `sigma` are secrets, so they come in by pointer; the body
 /// runs one frame down and the stack it dirtied (`r`, the pairing value,
 /// both masks) is zeroed after it (`burn.zig`).
-pub fn encrypt(p_pub: g2.Affine, round: u64, message: *const [block_bytes]u8, sigma: *const [block_bytes]u8) Ciphertext {
+///
+/// One `sigma` serves one message: `W = M XOR H4(sigma)`, so two messages
+/// under one `sigma` give away their difference, before the round is
+/// published. The call zeroes `sigma`, and an all-zero one (which is what a
+/// used one is; no draw gives it) is `error.UsedRandomness`.
+pub fn encrypt(p_pub: g2.Affine, round: u64, message: *const [block_bytes]u8, sigma: *[block_bytes]u8) EncryptError!Ciphertext {
+    if (ciphersuite.allZero(sigma)) return error.UsedRandomness;
+    defer std.crypto.secureZero(u8, sigma);
     return burn.run(burn.crypt_burn, Ciphertext, encryptBody, .{ p_pub, round, message, sigma });
 }
 
@@ -393,8 +405,11 @@ pub const CiphertextSigG2 = struct {
 ///   `U = r·G1_generator`, `V = sigma XOR h2(Gid^r)`, `W = message XOR h4(sigma)`.
 ///
 /// `h2`/`h3`/`h4` and the Gt representation (`gtToDrandRepr`) are exactly
-/// `encrypt`'s. Randomness, secrecy and the dead-stack burn: as `encrypt`.
-pub fn encryptSigG2(p_pub: g1.Affine, round: u64, message: *const [block_bytes]u8, sigma: *const [block_bytes]u8) CiphertextSigG2 {
+/// `encrypt`'s. Randomness (`sigma` is consumed), secrecy and the dead-stack
+/// burn: as `encrypt`.
+pub fn encryptSigG2(p_pub: g1.Affine, round: u64, message: *const [block_bytes]u8, sigma: *[block_bytes]u8) EncryptError!CiphertextSigG2 {
+    if (ciphersuite.allZero(sigma)) return error.UsedRandomness;
+    defer std.crypto.secureZero(u8, sigma);
     return burn.run(burn.crypt_burn, CiphertextSigG2, encryptSigG2Body, .{ p_pub, round, message, sigma });
 }
 

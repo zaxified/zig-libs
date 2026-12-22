@@ -30,12 +30,12 @@ test "domain: the 2^28-th root of unity is the arkworks / snarkjs constant (gene
     // is `TWO_ADIC_ROOT_OF_UNITY` of ark-bn254 (the same omega snarkjs and
     // ffjavascript use), i.e. 5^((r-1)/2^28).
     const w28 = frDec("19103219067921713944291392827692070036145651957329286315305642004821462161904");
-    try testing.expect(domain.rootOfUnity(28).eql(w28));
+    try testing.expect((try domain.rootOfUnity(28)).eql(w28));
     // ... and the smaller ones are its repeated squares (domain 2^6 is the first
     // size where 5 and 7 differ).
     var w = w28;
     for (0..22) |_| w = w.square();
-    try testing.expect(domain.rootOfUnity(6).eql(w));
+    try testing.expect((try domain.rootOfUnity(6)).eql(w));
     try testing.expect(domain.Domain(64).root().eql(w));
 }
 
@@ -46,13 +46,13 @@ test "poly.add / poly.sub: operands of different length, either one shorter" {
     const a = [_]Fr{ u(1), u(2), u(3) };
     const b = [_]Fr{ u(10), u(20) };
     var out: [3]Fr = undefined;
-    poly.add(&out, &a, &b);
+    try poly.add(&out, &a, &b);
     try testing.expect(out[0].eql(u(11)) and out[1].eql(u(22)) and out[2].eql(u(3)));
-    poly.add(&out, &b, &a);
+    try poly.add(&out, &b, &a);
     try testing.expect(out[0].eql(u(11)) and out[1].eql(u(22)) and out[2].eql(u(3)));
-    poly.sub(&out, &a, &b);
+    try poly.sub(&out, &a, &b);
     try testing.expect(out[0].eql(u(1).sub(u(10))) and out[1].eql(u(2).sub(u(20))) and out[2].eql(u(3)));
-    poly.sub(&out, &b, &a);
+    try poly.sub(&out, &b, &a);
     try testing.expect(out[0].eql(u(10).sub(u(1))) and out[1].eql(u(20).sub(u(2))) and out[2].eql(Fr.zero.sub(u(3))));
 }
 
@@ -61,10 +61,10 @@ test "poly.mulSchoolbook: an empty operand gives the empty product, whatever the
     // `out.len == a.len + b.len - 1` (an underflow for two empty operands, a
     // length mismatch for one).
     var none: [0]Fr = .{};
-    poly.mulSchoolbook(&none, &none, &none);
+    try poly.mulSchoolbook(&none, &none, &none);
     const b = [_]Fr{ u(1), u(2) };
-    poly.mulSchoolbook(&none, &none, &b);
-    poly.mulSchoolbook(&none, &b, &none);
+    try poly.mulSchoolbook(&none, &none, &b);
+    try poly.mulSchoolbook(&none, &b, &none);
 }
 
 test "poly.divByVanishing: exactly max_degree coefficients are accepted, one more is refused" {
@@ -440,10 +440,11 @@ test "zkprove.prove: scratch is zeroed before use, whatever the allocator hands 
     defer z.deinit(a);
     const w = try circom.parseWitness(a, t_wtns);
     defer circom.freeWitness(a, w);
-    const rand: prover.Randomizers = .{ .r = u(11), .s = u(13) };
     for ([_]zkprove.Msm{ .pippenger, .constant_time }) |kind| {
+        var rand: prover.Randomizers = .{ .r = u(11), .s = u(13) };
         const want = try zkprove.proveWith(a, z, w, &rand, .{ .msm = kind });
         var dirty: Dirty = .{ .parent = a };
+        rand = .{ .r = u(11), .s = u(13) }; // the call above consumed the pair
         const got = try zkprove.proveWith(dirty.allocator(), z, w, &rand, .{ .msm = kind });
         try testing.expect(g1Same(got.a, want.a) and g2Same(got.b, want.b) and g1Same(got.c, want.c));
     }
@@ -456,7 +457,7 @@ test "zkprove.prove: a domain of 2^28 is refused before anything is allocated" {
     var z: zkey_file.ZKey = undefined;
     z.n_vars = 1;
     z.domain_size = @as(u32, 1) << 28;
-    const rand: prover.Randomizers = .{ .r = u(1), .s = u(1) };
+    var rand: prover.Randomizers = .{ .r = u(1), .s = u(1) };
     try testing.expectError(error.DomainTooLarge, zkprove.prove(testing.allocator, z, &.{Fr.one}, &rand));
     try testing.expectError(error.WitnessMismatch, zkprove.prove(testing.allocator, z, &.{ Fr.one, Fr.one }, &rand));
 }
@@ -504,7 +505,8 @@ test "phase2.newZkey: a circuit with coefficients proves and verifies; the domai
 
     const wit = [_]Fr{ Fr.one, u(24), u(2), u(3), u(6) };
     try testing.expect(r1cs_mod.System.isSatisfied(.{ .num_vars = 5, .constraints = &cons }, &wit));
-    const proof = try zkprove.prove(a, z, &wit, &.{ .r = u(5), .s = u(7) });
+    var rand: prover.Randomizers = .{ .r = u(5), .s = u(7) };
+    const proof = try zkprove.prove(a, z, &wit, &rand);
     try testing.expect(try bn254.groth16Verify(z.verifyingKey(), proof, wit[1..2]));
     // A wrong public output is rejected (the key is bound to the circuit, not to one witness).
     try testing.expect(!(try bn254.groth16Verify(z.verifyingKey(), proof, &.{u(25)})));
@@ -719,7 +721,7 @@ test "heap wipes: a freed witness and the Pippenger buckets leave no secret-deri
         cur = cur.add(G1.Jacobian.fromAffine(G1.Affine.generator));
     }
     const got = (try msm.pippengerG1(a, &bases, &scalars)).toAffine();
-    try testing.expect(g1Same(got, msm.msmG1(&bases, &scalars).toAffine()));
+    try testing.expect(g1Same(got, (try msm.msmG1(&bases, &scalars)).toAffine()));
     for (bases) |b| {
         const x = std.mem.asBytes(&b.x).*;
         try testing.expect(std.mem.find(u8, &heap_buf, &x) == null);

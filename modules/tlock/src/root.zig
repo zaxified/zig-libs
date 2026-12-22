@@ -99,6 +99,7 @@ pub const age = @import("age.zig");
 
 const tlock_mod = @import("tlock.zig");
 pub const Ciphertext = tlock_mod.Ciphertext;
+pub const EncryptError = tlock_mod.EncryptError;
 pub const DecryptError = tlock_mod.DecryptError;
 pub const block_bytes = tlock_mod.block_bytes;
 

@@ -163,10 +163,11 @@ test "end-to-end anchor: prove -> bn254.groth16Verify ACCEPTS (4 constraints, 3 
     // vk shape: ic.len == num_public + 1.
     try std.testing.expectEqual(nt_num_public + 1, kp.vk.ic.len);
 
-    const proof = try prover.prove(nt_domain, kp.pk, sys, nt_num_public, &w, &.{
+    var rand: prover.Randomizers = .{
         .r = field.frFromU64(123),
         .s = field.frFromU64(456),
-    });
+    };
+    const proof = try prover.prove(nt_domain, kp.pk, sys, nt_num_public, &w, &rand);
 
     const public = w[1 .. nt_num_public + 1]; // [out1, out2, out3]
     try std.testing.expect(try bn254.groth16Verify(kp.vk, proof, public));
@@ -183,10 +184,11 @@ test "end-to-end tamper: flipped proof coordinate / wrong public input -> REJECT
     const kp = try prover.setup(nt_domain, alloc, sys, nt_num_public, &ntToxicWaste());
     defer prover.freeKeyPair(alloc, kp);
 
-    const proof = try prover.prove(nt_domain, kp.pk, sys, nt_num_public, &w, &.{
+    var rand: prover.Randomizers = .{
         .r = field.frFromU64(123),
         .s = field.frFromU64(456),
-    });
+    };
+    const proof = try prover.prove(nt_domain, kp.pk, sys, nt_num_public, &w, &rand);
     const public = w[1 .. nt_num_public + 1];
     // Baseline: the untampered proof verifies.
     try std.testing.expect(try bn254.groth16Verify(kp.vk, proof, public));
@@ -227,10 +229,11 @@ test "end-to-end: a NON-satisfying witness produces a proof that is REJECTED" {
     w[6] = field.frFromU64(13);
     try std.testing.expect(!sys.isSatisfied(&w));
 
-    const proof = try prover.prove(nt_domain, kp.pk, sys, nt_num_public, &w, &.{
+    var rand: prover.Randomizers = .{
         .r = field.frFromU64(123),
         .s = field.frFromU64(456),
-    });
+    };
+    const proof = try prover.prove(nt_domain, kp.pk, sys, nt_num_public, &w, &rand);
     const public = ntWitness()[1 .. nt_num_public + 1]; // honest public inputs
     try std.testing.expect(!(try bn254.groth16Verify(kp.vk, proof, public)));
 }
@@ -271,7 +274,7 @@ test "TEETH: setup and prove REFUSE a circuit larger than the domain" {
     defer prover.freeKeyPair(gpa, kp);
 
     const w = [_]Fr{ Fr.one, field.frFromU64(25), field.frFromU64(5), field.frFromU64(5) };
-    const rand = prover.Randomizers{ .r = field.frFromU64(3), .s = field.frFromU64(4) };
+    var rand = prover.Randomizers{ .r = field.frFromU64(3), .s = field.frFromU64(4) };
     // At the key's own domain it proves, and the proof verifies — so the
     // refusal below cannot be a broken fixture.
     const proof = try prover.prove(4, kp.pk, sys, 1, &w, &rand);

@@ -37,7 +37,7 @@ fn sealAlloc(pt: []const u8, kp: Kem.KeyPair) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(testing.allocator);
     errdefer aw.deinit();
     var r: std.Io.Reader = .fixed(pt);
-    try Env.sealStream(testing.allocator, &aw.writer, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, &fx.fixedRandomness());
+    try Env.sealStream(testing.allocator, &aw.writer, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, fx.onceRandomness());
     return aw.toOwnedSlice();
 }
 
@@ -110,7 +110,7 @@ test "the payload is byte-exactly tlock.age's whole-buffer STREAM under the deri
 
         const want = try testing.allocator.alloc(u8, age.sealedLen(len));
         defer testing.allocator.free(want);
-        age.sealPayload(want, &key, pt);
+        try age.sealPayload(want, &key, pt);
         try testing.expectEqualSlices(u8, want, wire[prefix_bytes..]);
 
         const back = try testing.allocator.alloc(u8, try age.openedLen(wire.len - prefix_bytes));
@@ -130,7 +130,7 @@ test "stream round-trips across all three HQC parameter sets" {
         const K = pair[1];
         var kp: K.KeyPair = undefined;
         K.keypair(&kp, &@as([32]u8, @splat(0x07)));
-        const rnd: E.SealRandomness = .{
+        var rnd: E.SealRandomness = .{
             .s_time = @as([envelope.time_secret_bytes]u8, @splat(0x44)),
             .tlock_sigma = @as([envelope.time_secret_bytes]u8, @splat(0x55)),
             .kem_coins = @as([K.coins_bytes]u8, @splat(0x66)),
@@ -253,7 +253,7 @@ test "stream header and lock regions are what the documented construction gives"
     try testing.expectEqual(Env.suite_id, wire[5]);
     try testing.expectEqual(@as(u8, 0), wire[6]); // flags: sealed as zero
     try testing.expectEqualSlices(u8, &[_]u8{ 0xE8, 0x03, 0, 0, 0, 0, 0, 0 }, wire[7..15]); // round 1000, little-endian
-    const tl = tlock.encrypt(fx.quicknetPubkey(), fx.seal_round, &rnd.s_time, &rnd.tlock_sigma).toBytes();
+    const tl = (try tlock.encrypt(fx.quicknetPubkey(), fx.seal_round, &rnd.s_time, &fx.onceRandomness().tlock_sigma)).toBytes();
     try testing.expectEqualSlices(u8, &tl, wire[stream.stream_header_bytes..][0..Env.time_lock_bytes]);
     var ct: Kem.Ciphertext = undefined;
     var ss: Kem.SharedSecret = undefined;
@@ -299,7 +299,7 @@ test "openStream: an empty last chunk after a non-empty one is MalformedPayload,
 
 test "version 1 and version 2 each refuse the other's wire" {
     const kp = fx.recipientKeypair(0x01);
-    const v1 = try Env.seal(testing.allocator, "secret", &kp.ek, fx.quicknetPubkey(), fx.seal_round, &fx.fixedRandomness());
+    const v1 = try Env.seal(testing.allocator, "secret", &kp.ek, fx.quicknetPubkey(), fx.seal_round, fx.onceRandomness());
     defer testing.allocator.free(v1);
     try expectOpenError(v1, kp.dk, fx.round1000Signature(), &.{error.UnsupportedVersion});
 
@@ -320,6 +320,26 @@ test "a stream sealed for one HQC set is SuiteMismatch for another" {
     try testing.expectError(error.SuiteMismatch, envelope.Envelope256.openStream(testing.allocator, &out.writer, &r, &kp256.dk, fx.round1000Signature()));
 }
 
+test "sweep: sealStream consumes its randomness, also when the writer fails, and refuses a used value" {
+    const kp = fx.recipientKeypair(0x01);
+    var rnd = fx.fixedRandomness();
+    var small: [100]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&small);
+    var r: std.Io.Reader = .fixed("secret");
+    try testing.expectError(error.OutOfMemory, Env.sealStream(testing.failing_allocator, &w, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, &rnd));
+    try testing.expectEqual(fx.fixedRandomness(), rnd);
+    try testing.expectError(error.WriteFailed, Env.sealStream(testing.allocator, &w, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, &rnd));
+    try testing.expect(std.mem.allEqual(u8, std.mem.asBytes(&rnd), 0));
+
+    var aw: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer aw.deinit();
+    try testing.expectError(error.UsedRandomness, Env.sealStream(testing.failing_allocator, &aw.writer, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, &rnd));
+    try testing.expectEqual(@as(usize, 0), aw.written().len);
+
+    const max: usize = std.math.maxInt(usize);
+    try testing.expectEqual(max, Env.streamSealedLen(max));
+}
+
 test "sealStream and openStream release their memory on allocation failure" {
     const kp = fx.recipientKeypair(0x01);
     const pt = "secret";
@@ -328,7 +348,7 @@ test "sealStream and openStream release their memory on allocation failure" {
         var aw: std.Io.Writer.Allocating = .init(testing.allocator);
         defer aw.deinit();
         var r: std.Io.Reader = .fixed(pt);
-        try testing.expectError(error.OutOfMemory, Env.sealStream(fa.allocator(), &aw.writer, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, &fx.fixedRandomness()));
+        try testing.expectError(error.OutOfMemory, Env.sealStream(fa.allocator(), &aw.writer, &r, &kp.ek, fx.quicknetPubkey(), fx.seal_round, fx.onceRandomness()));
     }
     const wire = try sealAlloc(pt, kp);
     defer testing.allocator.free(wire);
@@ -341,7 +361,7 @@ test "sealStream and openStream release their memory on allocation failure" {
 
 test "peekHeader reads version and round from either wire's 15-byte prefix" {
     const kp = fx.recipientKeypair(0x01);
-    const v1 = try Env.seal(testing.allocator, "secret", &kp.ek, fx.quicknetPubkey(), fx.seal_round, &fx.fixedRandomness());
+    const v1 = try Env.seal(testing.allocator, "secret", &kp.ek, fx.quicknetPubkey(), fx.seal_round, fx.onceRandomness());
     defer testing.allocator.free(v1);
     const v2 = try sealAlloc("secret", kp);
     defer testing.allocator.free(v2);

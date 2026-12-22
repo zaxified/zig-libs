@@ -195,8 +195,8 @@ fn buildDecryptFixture() !struct { d_id: g1.Affine, ct: ibe_mod.Ciphertext } {
     var d_id: g1.Affine = undefined;
     ibe_mod.extract(&d_id, &msk, id);
     const message = @as([ibe_mod.block_bytes]u8, @splat(0xAB));
-    const sigma = @as([ibe_mod.block_bytes]u8, @splat(0x11));
-    const ct = ibe_mod.encrypt(mpk, id, &message, &sigma);
+    var sigma = @as([ibe_mod.block_bytes]u8, @splat(0x11));
+    const ct = try ibe_mod.encrypt(mpk, id, &message, &sigma);
     return .{ .d_id = d_id, .ct = ct };
 }
 

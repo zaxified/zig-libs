@@ -66,9 +66,13 @@ pub const ProvingKey = struct {
     domain_size: usize,
 };
 
-/// Zero-knowledge randomizers `r, s ∈ Fr` for a single proof. Distinct random
-/// draws per proof; fixing them (as a test may) makes `prove` deterministic —
-/// the hook for a future byte-exact snarkjs cross-check.
+/// Zero-knowledge randomizers `r, s ∈ Fr` for a single proof. Fixing them (as a
+/// test may) makes `prove` deterministic.
+///
+/// One pair serves one proof: a prover zeroes the pair it used, and refuses a
+/// pair with a zero in it (`error.InvalidRandomizers`). Two proofs with one
+/// pair give away the difference of the two witnesses' commitments, and a zero
+/// leaves an element of the proof unblinded.
 pub const Randomizers = struct {
     r: Fr,
     s: Fr,
@@ -80,6 +84,21 @@ pub const Randomizers = struct {
     pub fn randomInto(out: *Randomizers, io: std.Io) void {
         Fr.randomInto(&out.r, io);
         Fr.randomInto(&out.s, io);
+    }
+
+    /// Zero both scalars. A prover does this to the pair it used; a caller
+    /// needs it only for a pair no prover accepted.
+    pub fn wipe(self: *Randomizers) void {
+        std.crypto.secureZero(u8, std.mem.asBytes(self));
+    }
+
+    /// Whether either scalar is zero: no valid draw (probability about 2^-253)
+    /// and what a used pair looks like. The answer is public (it decides
+    /// between a proof and an error), so it is declassified for memcheck.
+    pub fn hasZero(self: *const Randomizers) bool {
+        var zero = @intFromBool(self.r.isZero()) | @intFromBool(self.s.isZero());
+        std.valgrind.memcheck.makeMemDefined(std.mem.asBytes(&zero));
+        return zero != 0;
     }
 };
 
@@ -99,8 +118,7 @@ pub const Randomizers = struct {
 /// Constraints: `gamma` and `delta` MUST be nonzero (they are inverted), and
 /// `tau` MUST NOT be one of the domain's roots of unity (else `Z(tau)=0` and
 /// the H-query degenerates). `setup` returns `error.DegenerateToxicWaste` for
-/// a zero `gamma`/`delta`; a domain-point `tau` is a caller error the toy
-/// setup does not defensively check (any small integer is safe).
+/// any of the three.
 pub const ToxicWaste = struct {
     tau: Fr,
     alpha: Fr,
@@ -123,16 +141,24 @@ pub const ToxicWaste = struct {
 /// them with `freeKeyPair`.
 pub const KeyPair = struct { pk: ProvingKey, vk: VerifyingKey };
 
-/// Errors `setup` can return: allocation failure, or a degenerate toxic-waste
-/// (`gamma` or `delta` zero, hence non-invertible).
-pub const SetupError = std.mem.Allocator.Error || error{ DegenerateToxicWaste, DomainTooSmall };
+/// Errors `setup` can return: allocation failure, a degenerate toxic waste
+/// (`gamma` or `delta` zero, hence non-invertible, or `tau` a point of the
+/// domain), a circuit larger than the domain, or `InvalidCircuit`: more public
+/// inputs than the system has variables, or a constraint that names a variable
+/// that does not exist (its term would be missing from the key).
+pub const SetupError = std.mem.Allocator.Error || error{ DegenerateToxicWaste, DomainTooSmall, InvalidCircuit };
 
 /// Errors `prove` can return.
 ///
 /// `DomainTooSmall` is the same refusal `setup` makes, repeated here because
 /// `prove` takes the `System` separately from the `ProvingKey`: a caller can
 /// hand it a circuit that has grown since the key was generated.
-pub const ProveError = error{DomainTooSmall} || poly.DivError;
+///
+/// `WitnessMismatch`: `witness` is not `sys.num_vars` long, or a constraint
+/// names a variable it does not have. `InvalidKey`: `pk` was made for another
+/// domain, circuit size or `num_public`. `InvalidRandomizers`: `r` or `s` is
+/// zero, which is also what a pair used before is.
+pub const ProveError = error{ DomainTooSmall, PolynomialTooLarge, WitnessMismatch, InvalidKey, InvalidRandomizers };
 
 /// Frees the heap-allocated key slices in a `KeyPair` returned by `setup`.
 // secret-api-ok: `KeyPair` here is (ProvingKey, VerifyingKey), the public CRS (curve points), not
@@ -181,7 +207,7 @@ fn columnEvalAtTau(comptime n: usize, sys: r1cs.System, which: Matrix, wire: usi
             if (t.index == wire) evals[j] = evals[j].add(t.coeff);
         }
     }
-    fft.intt(n, &evals);
+    fft.intt(n, &evals) catch unreachable; // `n` long by its type
     return poly.eval(&evals, tau);
 }
 
@@ -251,7 +277,11 @@ fn setupBody(
     // `n` is a plain comptime constant a caller picks once, so the ordinary way
     // in is a circuit that grew past it.
     if (sys.constraints.len > n) return error.DomainTooSmall;
-    std.debug.assert(num_public + 1 <= sys.num_vars);
+    if (num_public >= sys.num_vars or !sys.isWellFormed()) return error.InvalidCircuit;
+    // Z(τ) = τⁿ − 1: zero on the domain, where the H bases and every check of
+    // the quotient vanish.
+    const z_tau = domain.Domain(n).vanishingEval(tw.tau);
+    if (z_tau.isZero()) return error.DegenerateToxicWaste;
 
     const gamma_inv = tw.gamma.inv() catch return error.DegenerateToxicWaste;
     const delta_inv = tw.delta.inv() catch return error.DegenerateToxicWaste;
@@ -289,7 +319,6 @@ fn setupBody(
     }
 
     // H-query bases (τʲ·Z(τ)/δ)·G1 for j = 0..n−2, where Z(τ) = τⁿ − 1.
-    const z_tau = domain.Domain(n).vanishingEval(tw.tau);
     {
         var tau_pow = Fr.one;
         for (0..n - 1) |j| {
@@ -336,7 +365,8 @@ fn setupBody(
 ///   - `πC = Σ_{priv} wᵢ·l_query[i] + Σⱼ Hⱼ·h_query[j] + s·πA + r·πB_g1 − r·s·δ·G1`
 ///     where `πB_g1 = (β + R + s·δ)·G1` is `B` computed in `G1`.
 ///
-/// `rand` is taken by pointer and never copied; the caller wipes it. The body
+/// `rand` is taken by pointer and consumed: once the arguments are accepted
+/// both scalars are zeroed before `prove` returns. The body
 /// runs one frame down and the stack it dirtied (the witness-derived
 /// evaluations, the quotient, `r·s`, the `r·δ`/`s·δ` points and the MSM
 /// frames) is zeroed after it.
@@ -346,7 +376,7 @@ pub fn prove(
     sys: r1cs.System,
     num_public: usize,
     witness: []const Fr,
-    rand: *const Randomizers,
+    rand: *Randomizers,
 ) ProveError!Proof {
     return burn.run(burn.prove_burn + n * burn.per_point_burn, ProveError!Proof, proveBody, .{ n, pk, sys, num_public, witness, rand });
 }
@@ -357,14 +387,17 @@ fn proveBody(
     sys: r1cs.System,
     num_public: usize,
     witness: []const Fr,
-    rand: *const Randomizers,
+    rand: *Randomizers,
 ) ProveError!Proof {
     comptime std.debug.assert(gate.prover_core_implemented);
     // See `setup` for why this is a refusal and not an assert.
     if (sys.constraints.len > n) return error.DomainTooSmall;
-    std.debug.assert(witness.len == sys.num_vars);
-    std.debug.assert(pk.domain_size == n);
-    std.debug.assert(pk.a_query.len == witness.len);
+    if (witness.len != sys.num_vars) return error.WitnessMismatch;
+    if (pk.domain_size != n or num_public >= sys.num_vars or
+        pk.a_query.len != sys.num_vars or pk.b_g1_query.len != sys.num_vars or pk.b_g2_query.len != sys.num_vars or
+        pk.l_query.len != sys.num_vars - num_public - 1 or pk.h_query.len != n - 1) return error.InvalidKey;
+    if (rand.hasZero()) return error.InvalidRandomizers;
+    defer rand.wipe();
 
     // ── QAP quotient H(x) = (A(x)·B(x) − C(x)) / Z(x) ──────────────────────
     // Sample the aggregate A/B/C evaluations at the domain points from the
@@ -384,22 +417,24 @@ fn proveBody(
     defer std.crypto.secureZero(u8, std.mem.asBytes(&c_ev));
     for (0..n) |j| {
         if (j < sys.constraints.len) {
-            const e = sys.evalUnburned(j, witness);
+            const e = sys.evalUnburned(j, witness) catch return error.WitnessMismatch;
             a_ev[j] = e.a;
             b_ev[j] = e.b;
             c_ev[j] = e.c;
         }
     }
-    fft.intt(n, &a_ev);
-    fft.intt(n, &b_ev);
-    fft.intt(n, &c_ev);
+    // The lengths from here on are fixed by `n` or were compared above, so the
+    // length errors of `fft`, `poly` and `msm` cannot occur.
+    fft.intt(n, &a_ev) catch unreachable;
+    fft.intt(n, &b_ev) catch unreachable;
+    fft.intt(n, &c_ev) catch unreachable;
 
     var ab = @as([2 * n - 1]Fr, @splat(Fr.zero));
     defer std.crypto.secureZero(u8, std.mem.asBytes(&ab));
-    fft.mulViaFFT(2 * n, &ab, &a_ev, &b_ev);
+    fft.mulViaFFT(2 * n, &ab, &a_ev, &b_ev) catch unreachable;
     var p = @as([2 * n - 1]Fr, @splat(Fr.zero));
     defer std.crypto.secureZero(u8, std.mem.asBytes(&p));
-    poly.sub(&p, &ab, &c_ev);
+    poly.sub(&p, &ab, &c_ev) catch unreachable;
     var h = @as([n - 1]Fr, @splat(Fr.zero));
     defer std.crypto.secureZero(u8, std.mem.asBytes(&h));
     // Exact for a satisfying witness (the boolean is the satisfaction oracle);
@@ -408,29 +443,32 @@ fn proveBody(
     // yields a proof the verifier rejects, which is the design. The error IS
     // propagated: a polynomial too large for the division scratch is a refusal,
     // not a stack smash.
-    _ = try poly.divByVanishing(&h, &p, n);
+    _ = poly.divByVanishing(&h, &p, n) catch |err| switch (err) {
+        error.PolynomialTooLarge => |e| return e,
+        error.LengthMismatch => unreachable,
+    };
 
     // ── proof assembly (MSM over the proving key) ──────────────────────────
     // πA = α·G1 + Σ wᵢ·uᵢ(τ)·G1 + r·δ·G1
     var pi_a = G1.Jacobian.fromAffine(pk.alpha_g1);
-    pi_a = pi_a.add(msm.msmG1(pk.a_query, witness));
+    pi_a = pi_a.add(msm.msmG1(pk.a_query, witness) catch unreachable);
     pi_a = pi_a.add(G1.Jacobian.fromAffine(pk.delta_g1).scalarMul(rand.r));
 
     // πB = β·G2 + Σ wᵢ·vᵢ(τ)·G2 + s·δ·G2   (the proof's B, in G2)
     var pi_b = G2.Jacobian.fromAffine(pk.beta_g2);
-    pi_b = pi_b.add(msm.msmG2(pk.b_g2_query, witness));
+    pi_b = pi_b.add(msm.msmG2(pk.b_g2_query, witness) catch unreachable);
     pi_b = pi_b.add(G2.Jacobian.fromAffine(pk.delta_g2).scalarMul(rand.s));
 
     // πB_g1 = β·G1 + Σ wᵢ·vᵢ(τ)·G1 + s·δ·G1   (same exponent as πB, in G1 —
     // needed for the r·B term of πC, which lives in G1)
     var pi_b_g1 = G1.Jacobian.fromAffine(pk.beta_g1);
-    pi_b_g1 = pi_b_g1.add(msm.msmG1(pk.b_g1_query, witness));
+    pi_b_g1 = pi_b_g1.add(msm.msmG1(pk.b_g1_query, witness) catch unreachable);
     pi_b_g1 = pi_b_g1.add(G1.Jacobian.fromAffine(pk.delta_g1).scalarMul(rand.s));
 
     // πC = Σ_{priv} wᵢ·l_query + Σⱼ Hⱼ·h_query + s·πA + r·πB_g1 − r·s·δ·G1
     const priv_witness = witness[num_public + 1 ..];
-    var pi_c = msm.msmG1(pk.l_query, priv_witness);
-    pi_c = pi_c.add(msm.msmG1(pk.h_query, &h));
+    var pi_c = msm.msmG1(pk.l_query, priv_witness) catch unreachable;
+    pi_c = pi_c.add(msm.msmG1(pk.h_query, &h) catch unreachable);
     pi_c = pi_c.add(pi_a.scalarMul(rand.s));
     pi_c = pi_c.add(pi_b_g1.scalarMul(rand.r));
     const rs = rand.r.mul(rand.s);
@@ -504,7 +542,7 @@ test "setup+prove+verify smoke: knowledge of a square root (1 public input)" {
     const kp = try setup(2, alloc, sys, 1, &tw);
     defer freeKeyPair(alloc, kp);
 
-    const rand: Randomizers = .{ .r = field.frFromU64(3), .s = field.frFromU64(4) };
+    var rand: Randomizers = .{ .r = field.frFromU64(3), .s = field.frFromU64(4) };
     const proof = try prove(2, kp.pk, sys, 1, &witness, &rand);
     try std.testing.expect(try bn254.groth16Verify(kp.vk, proof, witness[1..2]));
 }

@@ -236,10 +236,11 @@ fn buildKatFixture(alloc: std.mem.Allocator) !struct {
     std.debug.assert(sys.isSatisfied(&w));
 
     const kp = try prover.setup(nt_domain, alloc, sys, nt_num_public, &ntToxicWaste());
-    const proof = try prover.prove(nt_domain, kp.pk, sys, nt_num_public, &w, &.{
+    var rand: prover.Randomizers = .{
         .r = field.frFromU64(123),
         .s = field.frFromU64(456),
-    });
+    };
+    const proof = try prover.prove(nt_domain, kp.pk, sys, nt_num_public, &w, &rand);
     return .{ .kp = kp, .proof = proof, .witness = w };
 }
 

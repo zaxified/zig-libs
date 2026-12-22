@@ -63,7 +63,7 @@ const Env = timelock_envelope.Envelope128; // = Envelope(hqc.Hqc128)
 // public key, the future round R, and per-seal randomness.
 var rnd: Env.SealRandomness = undefined;             // all three fields are secrets
 rnd.generate(io);                                    // production entropy
-defer rnd.wipe();
+defer rnd.wipe();                                    // for a call that refused its arguments
 const wire = try Env.seal(allocator, plaintext, &recipient_ek, p_pub, round, &rnd);
 defer allocator.free(wire);
 
@@ -120,7 +120,8 @@ Per the repo convention (`tlock`/`hqc`/`bbs`), `seal`'s randomness is an
 explicit input (`Env.SealRandomness`) so tests are deterministic. Use
 `rnd.generate(io)` in production; supply fixed bytes in a
 test. It bundles the time secret, `tlock`'s FO pad, and the HQC encaps
-coins.
+coins. One draw serves one envelope: every seal zeroes the value it used and
+answers `error.UsedRandomness` to a second use.
 
 ## Wire format (overview)
 

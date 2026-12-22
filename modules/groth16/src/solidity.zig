@@ -58,11 +58,26 @@ fn constG2(w: *Writer, name: []const u8, p: G2.Affine) Writer.Error!void {
     }
 }
 
+pub const VerifierError = error{ InvalidKey, InvalidName };
+
+/// `[A-Za-z_$][A-Za-z0-9_$]*`, Solidity's identifier.
+fn isIdentifier(name: []const u8) bool {
+    for (name, 0..) |ch, i| switch (ch) {
+        'a'...'z', 'A'...'Z', '_', '$' => {},
+        '0'...'9' => if (i == 0) return false,
+        else => return false,
+    };
+    return name.len != 0;
+}
+
 /// Writes the verifier contract for `vk` (named `contract_name`, an
 /// identifier the caller chooses; `Groth16Verifier` matches snarkjs's).
-/// `vk.ic.len` must be at least 1 (`ic[0]` is the constant term).
-pub fn writeVerifier(w: *Writer, vk: bn254.Groth16VerifyingKey, contract_name: []const u8) Writer.Error!void {
-    std.debug.assert(vk.ic.len >= 1);
+/// `error.InvalidKey` when `vk.ic` is empty (`ic[0]` is the constant term),
+/// `error.InvalidName` when `contract_name` is not a Solidity identifier; it is
+/// written into the source as it is.
+pub fn writeVerifier(w: *Writer, vk: bn254.Groth16VerifyingKey, contract_name: []const u8) (Writer.Error || VerifierError)!void {
+    if (vk.ic.len == 0) return error.InvalidKey;
+    if (!isIdentifier(contract_name)) return error.InvalidName;
     const n = vk.ic.len - 1;
     try w.print(
         \\// SPDX-License-Identifier: MIT
@@ -150,10 +165,13 @@ pub fn writeVerifier(w: *Writer, vk: bn254.Groth16VerifyingKey, contract_name: [
 }
 
 /// `writeVerifier` into a fresh allocation.
-pub fn verifier(allocator: std.mem.Allocator, vk: bn254.Groth16VerifyingKey, contract_name: []const u8) std.mem.Allocator.Error![]u8 {
+pub fn verifier(allocator: std.mem.Allocator, vk: bn254.Groth16VerifyingKey, contract_name: []const u8) (std.mem.Allocator.Error || VerifierError)![]u8 {
     var aw: Writer.Allocating = .init(allocator);
     errdefer aw.deinit();
-    writeVerifier(&aw.writer, vk, contract_name) catch return error.OutOfMemory;
+    writeVerifier(&aw.writer, vk, contract_name) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+        error.InvalidKey, error.InvalidName => |e| return e,
+    };
     return aw.toOwnedSlice();
 }
 

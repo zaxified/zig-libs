@@ -1550,6 +1550,28 @@ test "verifyRoundPoints rejects identity operands (total-forgery guard)" {
     try std.testing.expect(!verifyRoundPoints(g2.Affine.generator, 1, g1.Affine.identity));
 }
 
+test "sweep: length fields of a hand-built ChainInfo or Round never index past their buffers" {
+    const info = try chaininfo.parseInfo(testing.allocator, chained_info_json);
+    const rnd = try round_mod.parseRound(testing.allocator, chained_round_1000000_json);
+    try verifyRound(&info, &rnd); // control
+    // 97 and maxInt: just past the 96-byte buffers, and far past them.
+    for ([_]usize{ 97, std.math.maxInt(usize) }) |n| {
+        var bad = rnd;
+        bad.previous_signature.?.len = n;
+        try testing.expectEqual(@as(usize, 96), bad.previousSignatureBytes().len);
+        try verifyRound(&info, &bad); // the same 96 bytes, so the same verdict
+        bad.sig_len = n;
+        try testing.expectEqual(@as(usize, 96), bad.signatureBytes().len);
+        try testing.expectError(error.SchemeGroupMismatch, verifyRound(&info, &bad));
+        var c = info;
+        c.pubkey_len = n;
+        c.beacon_id_len = n;
+        try testing.expectEqual(@as(usize, 96), c.publicKeyBytes().len);
+        try testing.expectEqual(chaininfo.max_beacon_id_bytes, c.beaconId().len);
+        try testing.expect(!std.mem.eql(u8, &chaininfo.computeChainHash(&c), &c.chain_hash));
+    }
+}
+
 /// Comptime string repetition; replaces the `**` operator removed in Zig 0.17.
 inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n:0]u8 {
     // One @splat + @bitCast, not a loop: a comptime loop writing into an

@@ -126,14 +126,16 @@ pub const Round = struct {
     pub const PreviousSignature = struct {
         bytes: [96]u8,
         len: usize,
+        /// A hand-built `len` past the buffer is cut to the buffer.
         pub fn slice(self: *const PreviousSignature) []const u8 {
-            return self.bytes[0..self.len];
+            return self.bytes[0..@min(self.len, self.bytes.len)];
         }
     };
 
-    /// The raw compressed signature bytes as a slice.
+    /// The raw compressed signature bytes as a slice. A hand-built
+    /// `sig_len` past the buffer is cut to the buffer.
     pub fn signatureBytes(self: *const Round) []const u8 {
-        return self.sig_bytes[0..self.sig_len];
+        return self.sig_bytes[0..@min(self.sig_len, self.sig_bytes.len)];
     }
 
     /// The signature as a `G1` point, or `error.InvalidPoint` if the
