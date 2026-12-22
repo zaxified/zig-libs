@@ -6,7 +6,7 @@
 
 **Scope:** core — Frappe naming series, Odoo `ir.sequence` (surveyed 2026-12-21)
 
-**Audit:** review 2026-12-17 · mutation 2026-12-21 (224/227, 3 eq) · src dbd9513ea390cf4c
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (296/300, 4 eq) · src be4db80170b82565
 
 **Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, NUMSERIES_FUZZ `numseries-pattern` and `numseries-gaps`; `Store` is out of the harness) · ct n/a — document numbers are not secret
 
