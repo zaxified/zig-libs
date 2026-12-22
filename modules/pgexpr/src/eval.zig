@@ -9,6 +9,7 @@ const datefmt = @import("datefmt");
 const unitext = @import("unitext");
 const ast = @import("ast.zig");
 const datetime = @import("datetime.zig");
+const are = @import("are.zig");
 const Node = ast.Node;
 const Type = ast.Type;
 const Value = ast.Value;
@@ -20,7 +21,8 @@ pub const Error = error{
     OutOfRange,
     /// A text that is no value of the type it is converted to: 22P02, 22007.
     InvalidText,
-    /// A LIKE pattern that ends with its escape character: 22025.
+    /// A LIKE pattern that ends with its escape character, an escape of
+    /// `SIMILAR` longer than one character: 22025.
     InvalidPattern,
     /// A negative length of `substr`: 22011.
     NegativeLength,
@@ -341,6 +343,15 @@ const Ctx = struct {
                 if (x.fold) return .{ .bool = try like(try c.mapCase(s.text, .lower), try c.mapCase(p.text, .lower)) != x.negate };
                 return .{ .bool = try like(s.text, p.text) != x.negate };
             },
+            .regex => |x| {
+                const s = try c.get(x.arg);
+                const p = try c.get(x.pattern);
+                const f: Value = if (x.flags) |fl| try c.get(fl) else .{ .text = "" };
+                if (s == .null or p == .null or f == .null) return .null;
+                const prog = x.prog orelse try c.compileRe(p.text, if (x.flags != null) f.text else null, x.icase, .match);
+                try prog.check(s.text, c.case);
+                return .{ .bool = prog.re.isMatch(s.text) != x.negate };
+            },
             .case => |x| {
                 for (x.whens) |w| {
                     const v = try c.get(w.cond);
@@ -348,7 +359,10 @@ const Ctx = struct {
                 }
                 return if (x.default) |d| c.get(d) else .null;
             },
-            .call => |x| return c.call(x.func, x.args, x.field, x.unit),
+            .call => |x| return switch (x.func) {
+                .regexp_substring, .similar_substring, .regexp_count, .regexp_instr, .regexp_substr, .regexp_replace, .regexp_replace_at => c.regexpCall(x.func, x.args, x.prog, x.similar),
+                else => c.call(x.func, x.args, x.field, x.unit),
+            },
             .shared => |x| {
                 if (c.slots[x.slot]) |v| return v;
                 const v = try c.get(x.arg);
@@ -602,6 +616,11 @@ const Ctx = struct {
         if (a == .null or (args.len > 1 and b == .null) or (args.len > 2 and third == .null)) return .null;
         switch (f) {
             .coalesce, .greatest, .least, .nullif => unreachable,
+            .regexp_substring, .similar_substring, .regexp_count, .regexp_instr, .regexp_substr, .regexp_replace, .regexp_replace_at => unreachable,
+            .similar_to_escape => {
+                const sim = are.similarEscape(c.a, a.text, if (args.len > 1) b.text else null) catch |e| return regexErr(e);
+                return .{ .text = sim.text };
+            },
             .abs => switch (a) {
                 .int => |n| return if (n >= 0) a else .{ .int = try inRange(std.math.negate(n) catch return error.OutOfRange, args[0].type) },
                 else => {
@@ -672,6 +691,118 @@ const Ctx = struct {
             .justify_days => return .{ .interval = datetime.justify(a.interval, true, false) catch |e| return dtErr(e) },
             .justify_hours => return .{ .interval = datetime.justify(a.interval, false, true) catch |e| return dtErr(e) },
             .justify_interval => return .{ .interval = datetime.justify(a.interval, true, true) catch |e| return dtErr(e) },
+        }
+    }
+
+    /// A pattern known only now, compiled as `parse.zig` compiles a literal one.
+    fn compileRe(c: Ctx, pattern: []const u8, flags: ?[]const u8, icase: bool, use: are.Use) Error!*const are.Program {
+        var f: are.Flags = .{ .icase = icase };
+        if (flags) |s| {
+            const parsed = are.parseFlags(s) catch |e| return regexErr(e);
+            // the server's 22023
+            if (parsed.global and use != .replace) return error.Unsupported;
+            f = parsed.flags;
+        }
+        const prog = try c.a.create(are.Program);
+        prog.* = are.compile(c.a, pattern, f, c.case, null) catch |e| return regexErr(e);
+        are.fitFor(prog, use, null) catch |e| return regexErr(e);
+        return prog;
+    }
+
+    /// The functions that look for the matches of a pattern; their arguments
+    /// as `parse.zig` lays them out (see `ast.Func`), all of them strict.
+    fn regexpCall(c: Ctx, f: ast.Func, args: []const *const Node, prog_: ?*const are.Program, similar: ?*const are.SimilarSubstring) Error!Value {
+        const v = try c.a.alloc(Value, args.len);
+        for (v, args) |*out, n| out.* = try c.get(n);
+        if (f == .similar_substring) {
+            // `substring(t, similar_to_escape(p, e))`: the pattern is made before the
+            // text is asked whether it is null
+            if (v[1] == .null or v[2] == .null) return .null;
+            const s = similar orelse blk: {
+                const sim = are.similarEscape(c.a, v[1].text, v[2].text) catch |e| return regexErr(e);
+                if (v[0] == .null) return .null;
+                const x = try c.a.create(are.SimilarSubstring);
+                x.* = are.SimilarSubstring.init(c.a, sim, c.case, null) catch |e| return regexErr(e);
+                break :blk x;
+            };
+            if (v[0] == .null) return .null;
+            return if (try s.run(v[0].text, c.case)) |r| .{ .text = r } else .null;
+        }
+        for (v) |x| if (x == .null) return .null;
+        const text = v[0].text;
+        // where the start, the count and the flags stand
+        const Layout = struct { start: usize, n: ?usize = null, flags: ?usize = null };
+        const l: Layout = switch (f) {
+            .regexp_substring => .{ .start = 0 },
+            .regexp_count => .{ .start = 2, .flags = 3 },
+            .regexp_instr => .{ .start = 2, .n = 3, .flags = 5 },
+            .regexp_substr => .{ .start = 2, .n = 3, .flags = 4 },
+            .regexp_replace => .{ .start = 3, .flags = 4 },
+            else => .{ .start = 3, .n = 4, .flags = 5 },
+        };
+        const start_at = l.start;
+        const n_at = l.n;
+        const flags_at = l.flags;
+        // the server's 22023: a start before the text, a count below one (zero is all for a replace)
+        if (start_at > 0 and v[start_at].int <= 0) return error.Unsupported;
+        if (n_at) |i| if (v[i].int < @intFromBool(f != .regexp_replace_at)) return error.Unsupported;
+        if (f == .regexp_instr and v[4].int != 0 and v[4].int != 1) return error.Unsupported;
+        // a subexpression below 0 (parse.zig takes no other but 0)
+        if ((f == .regexp_instr or f == .regexp_substr) and v[v.len - 1].int < 0) return error.Unsupported;
+        const use: are.Use = switch (f) {
+            .regexp_substring => .substring,
+            .regexp_replace, .regexp_replace_at => .replace,
+            else => .span,
+        };
+        const flags: ?[]const u8 = if (flags_at) |i| v[i].text else null;
+        const global = if (flags) |s| (are.parseFlags(s) catch |e| return regexErr(e)).global else false;
+        const prog = prog_ orelse try c.compileRe(v[1].text, flags, false, use);
+        try prog.check(text, c.case);
+        // the start in characters, counted from 1: past the end nothing is found
+        const skip: u64 = if (start_at > 0) @intCast(v[start_at].int - 1) else 0;
+        const head = prefix(text, skip);
+        const from = if (skip > characters(head)) text.len + 1 else head.len;
+        var w = try are.Walk.init(c.a, prog, text, from);
+        switch (f) {
+            .regexp_substring => {
+                const m = w.next() orelse return .null;
+                return .{ .text = text[m.start..m.end] };
+            },
+            .regexp_count => {
+                var n: i64 = 0;
+                while (w.next()) |_| n += 1;
+                return .{ .int = n };
+            },
+            .regexp_instr, .regexp_substr => {
+                var left = v[n_at.?].int;
+                while (w.next()) |m| {
+                    left -= 1;
+                    if (left > 0) continue;
+                    if (f == .regexp_substr) return .{ .text = text[m.start..m.end] };
+                    const at = if (v[4].int == 1) m.end else m.start;
+                    return .{ .int = @intCast(characters(text[0..at]) + 1) };
+                }
+                return if (f == .regexp_substr) .null else .{ .int = 0 };
+            },
+            else => {
+                const repl = v[2].text;
+                // a group's match follows Spencer's rules: refused before any is needed
+                try expand(null, repl, text, .{ .start = 0, .end = 0 }, prog.groups);
+                const n: i64 = if (n_at) |i| v[i].int else @intFromBool(!global);
+                var out: std.ArrayList(u8) = .empty;
+                var done: usize = 0;
+                var seen: i64 = 0;
+                while (w.next()) |m| {
+                    seen += 1;
+                    if (n > 0 and seen != n) continue;
+                    try out.appendSlice(c.a, text[done..m.start]);
+                    try expand(.{ .list = &out, .a = c.a }, repl, text, m, prog.groups);
+                    done = m.end;
+                    if (n > 0) break;
+                }
+                try out.appendSlice(c.a, text[done..]);
+                return .{ .text = out.items };
+            },
         }
     }
 
@@ -1068,6 +1199,51 @@ fn likeEscape(a: Allocator, p: []const u8, e: []const u8) Error![]const u8 {
         i += n;
     }
     return out.items;
+}
+
+/// An error of `are.zig` as the evaluation's: what the server refuses is
+/// refused here (the server's 2201B, 22023, 2200C).
+fn regexErr(e: (are.Error || error{InvalidPattern})) Error {
+    return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidPattern => error.InvalidPattern,
+        error.Unsupported, error.Invalid => error.Unsupported,
+    };
+}
+
+const Sink = struct { list: *std.ArrayList(u8), a: Allocator };
+
+/// The replacement of `regexp_replace` for one match (`appendStringInfoRegexpSubstr`):
+/// `\&` the match, `\\` a backslash, `\1`…`\9` a group (refused when the
+/// pattern has it, nothing when not); a backslash before anything else
+/// stays. `out` null only checks.
+fn expand(out: ?Sink, repl: []const u8, text: []const u8, m: @import("regex").Span, groups: u32) Error!void {
+    var i: usize = 0;
+    while (i < repl.len) {
+        const bs = std.mem.findScalarPos(u8, repl, i, '\\') orelse repl.len;
+        if (out) |o| try o.list.appendSlice(o.a, repl[i..bs]);
+        if (bs == repl.len) return;
+        i = bs + 1;
+        const ch: u8 = if (i < repl.len) repl[i] else 0;
+        const piece: []const u8 = switch (ch) {
+            '1'...'9' => blk: {
+                if (ch - '0' <= groups) return error.Unsupported;
+                i += 1;
+                break :blk "";
+            },
+            '&' => blk: {
+                i += 1;
+                break :blk text[m.start..m.end];
+            },
+            '\\' => blk: {
+                i += 1;
+                break :blk "\\";
+            },
+            // what follows is copied as it is
+            else => "\\",
+        };
+        if (out) |o| try o.list.appendSlice(o.a, piece);
+    }
 }
 
 /// SQL `LIKE` with `\` as the escape: `%` any text, `_` one character.

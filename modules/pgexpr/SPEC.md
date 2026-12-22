@@ -6,9 +6,9 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-22 (1621/1700, 79 eq) · src e42ccef1512cfc44
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1718/1802, 84 eq) · src 9e4ae1205605b7d8
 
-**Hardening:** fuzz 2026-12-19 (800,000-run driver verdict clean, PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
+**Hardening:** fuzz 2026-12-22 (160,000-run driver verdict clean with regular expressions, after 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
 **Performance:** n/a — one record at a time, as its user types
 
@@ -120,8 +120,51 @@ rule the client cannot compute is simply not checked early.
   `^`, looser than a sign, and is no part of a `b_expr` (the first bound of `BETWEEN`, the operands of `POSITION`).
 - **Text functions** (`strpos`, `position(… IN …)`, `substr`, `substring` with `FROM`/`FOR` or commas,
   `replace`, `starts_with`): characters as the server counts them in UTF-8, comparison byte by byte (every
-  deterministic collation). A `substring` whose second argument is text is the regular expression form:
-  `Unsupported`. A negative length is the server's error 22011 (`NegativeLength`).
+  deterministic collation). A `substring` whose second argument is text is the regular expression form (below);
+  `substring(t FROM 'a' FOR 2)` is the integer form, as the server resolves it (22P02 for the text `'a'`). A
+  negative length is the server's error 22011 (`NegativeLength`).
+- **Regular expressions** (2026-12-22): `~`, `~*`, `!~`, `!~*`, `[NOT] SIMILAR TO … [ESCAPE e]`,
+  `similar_to_escape`, `substring(t FROM p)`, `substring(t SIMILAR p ESCAPE e)` and `substring(t FROM p FOR e)`,
+  `regexp_like`, `regexp_count`, `regexp_instr`, `regexp_substr`, `regexp_replace` (all of PostgreSQL 17's
+  argument lists). `src/are.zig` reads the pattern after the server's lexer and parser (`regc_lex.c`, `regcomp.c`)
+  and writes it in the `regex` module's grammar with every character and class as explicit code points
+  (`\x{…}`, `(?s:.)`), so no rule of the other grammar decides anything; the engine runs leftmost-longest
+  (`Options.longest`). Mapped as the server reads them: the escapes (`\b` is a backspace, `\B` a backslash, `\x`
+  up to eight hex digits, `\0` and `\NNN` octal, `\cX`, `\u`, `\U`), the class shorthands and the eight-word
+  classes as ASCII sets, `{` not followed by a digit as a literal, bounds up to 255 (`DUPMAX`), `***=` and `***:`,
+  the embedded options `(?c)`, `(?i)`, `(?q)`, `(?s)`, `(?t)` and the flags `c`, `g`, `i`, `q`, `s`, `t`,
+  `[[:<:]]`/`[[:>:]]`/`\m`/`\M`/`\y`/`\Y` as word constraints. Case-insensitive matching adds each character's
+  lower and upper case (`allcases`: not the titlecase character itself) in the caller's `case_mapping`.
+  Lazy quantifiers: Spencer's engine decides the whole match's length by the root's greediness (the first
+  quantifier or a branch), so a match whose root is lazy is the shortest one; the module matches it only where
+  only the existence of a match counts (`~`, `regexp_like`), and refuses it where the match's text or place is
+  returned. `SIMILAR TO` is `~` of `similar_to_escape(p, e)`, built before the subject is looked at: an escape of
+  more than one character (22025) or a third `#"` (2200C) is the server's error even for a NULL subject. The
+  three parts of `substring(t SIMILAR …)` are taken as `textregexsubstr` takes them: the shortest first part,
+  then the longest middle one, checked split by split over texts of at most `max_text` (2,048) bytes.
+  `regexp_*` walk the matches as `RE_wrap`/`setup_regexp_matches` do: the next search starts at the end of the
+  last match, one character later after an empty one, `^` keeps its meaning only at the start; the replacement
+  text takes `\&`, `\\` and `\1`…`\9` (a group the pattern does not have is empty), any other backslash stays.
+  **Refused, with the place and the reason** (`Unsupported` when compiled for a literal pattern, when computed
+  for one from a row): what the engine has no exact equivalent for (lookahead and lookbehind, back references,
+  a match's groups, which follow Spencer's own rules for the subexpressions: `regexp_instr`/`regexp_substr`'s
+  `subexpr` above 0, a parenthesis in `substring(t FROM p)`, a constraint or a parenthesis across the parts of a
+  SIMILAR pattern); the options that change what a newline or a blank is (`b`, `e`, `m`, `n`, `p`, `w`, `x`
+  and their embedded forms); collating elements and equivalence classes (`[[.a.]]`, `[[=a=]]`: the
+  database's collation, also as the end of a range); a bracket expression that matches nothing; an escape of a
+  surrogate or past U+10FFFF (a character of the server's pattern that no text holds), `\x` with more than eight digits; a class (`[[:alpha:]]`, `\w`, `\d`…) or a
+  word constraint over a text with a character past ASCII (the collation's `iswalpha` decides it); under
+  `case_mapping = .full` (ICU) the classes `punct` and `space`, on which ICU and libc disagree within ASCII;
+  case-insensitive ranges over more than 100,000 characters; parentheses nested more than 100 deep; a
+  program the engine refuses as too large (`regex` `max_insts`). The server's own errors for a pattern or flags
+  (2201B, 22023) are its errors when the row reaches them, so a NULL subject still gives NULL: `Unsupported`
+  then, as the module has no error code of its own for them. A `regexp_*` argument the server refuses (a start
+  below 1, `n` below 1, an `endoption` other than 0 or 1, a negative `subexpr`, the flag `g` outside
+  `regexp_replace`) is `Unsupported` too.
+- **Time and memory of a regular expression** are the `regex` module's: a program of at most `4 * max_insts`
+  instructions (the module refuses a larger one), a search O(pattern × text) by construction, so a hostile
+  pattern from a row costs no more than a literal one. The parts of a SIMILAR substring are tried over at most
+  2,048 bytes of text (a longer subject is `Unsupported`): O(text²) splits, each a linear match.
 - **Memory:** the tree lives in the `Expr`; computing allocates from the caller's arena and
   keeps nothing.
 
@@ -130,6 +173,10 @@ rule the client cannot compute is simply not checked early.
 **Server and session assumed:** PostgreSQL 17 (older ones differ: `extract` is a float before 14,
 `1_000` and `0x1F` are refused here and numbers since 16), `DateStyle` ISO, `standard_conforming_strings` on, a
 UTF-8 database and connection (`length`, `left`, `LIKE '_'` count characters).
+
+A regular expression: parentheses at most 100 deep, case-insensitive ranges over at most 100,000 characters in all,
+bounds up to 255, a program within the `regex` module's limit; the parts of a SIMILAR substring over at most 2,048
+bytes of text. Past them it is `Unsupported`.
 
 `max_depth` = 250 levels of nesting, also for a chain of one operator (`1+1+…`): `TooDeep`. A
 `numeric` value or literal beyond 10^1000 in exponent form, with more than 16383 places or more
@@ -157,7 +204,19 @@ some 1,800 with the new operations, no difference.
 With the rest of the temporal types, 2026-12-22, against 17.12: seeds 11 to 13 in Europe/Prague, 14 in
 Australia/Lord_Howe and 15 in America/St_Johns (about 37,400 vectors each, `# today` header for `age(x)`); the
 first run found one difference (a `timestamptz` at the end of the range cast to `timestamp` east of UTC, fixed),
-the final code differs nowhere. The committed file now holds 8,832 answers.
+the final code differs nowhere. The committed file then held 8,832 answers.
+
+With regular expressions, 2026-12-22, against 17.12: about 250 hand-picked patterns (every escape, bound, bracket
+form, embedded option and flag the translation reads, the server's errors, the walk of `regexp_*`, the parts of
+SIMILAR) and random patterns from a small grammar (characters, sets, classes, word constraints, groups,
+alternation, quantifiers, lazy ones only where the module answers) over `~`, SIMILAR, `substring` and `regexp_*`.
+The committed file holds 10,990 answers, about 2,260 of them with a regular expression. Seeds 11 to 15 (3,000
+expressions each, about 15,500 vectors with some 3,000 regular expressions each) gave no difference on the code
+before the delta mutation; the first runs had found the server's NULL for a NULL subject under a pattern it refuses
+(the server's errors are now raised only for a row that reaches them), the integer form of `substring(t FROM 'a'
+FOR 2)`, and that a case-insensitive range of a titlecase letter is no error. The mutation's vectors then found
+that a bound with leading zeros (`a{0001}`) is valid (`scannum`), fixed. U+10FFFF is lost between psql and the
+file, so a class reaching it is a unit test.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -168,6 +227,14 @@ several columns; scales and rounding; the limits of `numeric`; refusals with the
 values without a form; the fuzz harness's reach. `PGEXPR_FUZZ=<runs>` runs the deterministic
 driver: the same value in parentheses and with other columns' values changed, a value reads
 back, `IS NULL`, `isTrue` and `holds` agree with it.
+
+**Fuzz 2026-12-22 (regular expressions).** The grammar also builds `~`/`~*`/`!~`/`!~*`, SIMILAR, `substring` with a
+pattern, `regexp_like`/`count`/`instr`/`substr`/`replace` over patterns from tokens of the ARE language (escapes,
+brackets, classes, bounds, embedded options, groups, lazy quantifiers) and patterns from a row; labels `regex`,
+`regex_unsupported` and `regex_value` must each be reached. Driver verdict on the final code: 8 jobs x 20,000 runs,
+clean, 11 s wall (per job about 3,900 regular expressions computed, 990 refused, 350 with a value). Time and memory
+are bounded by construction (Design decisions): the `regex` module's program cap and O(pattern x text) search, the
+100,000-character walk of case-insensitive ranges, depth 100, and 2,048 bytes for the SIMILAR split.
 
 **Delta mutation 2026-12-21 (`BETWEEN SYMMETRIC`, 18 mutants, 16 killed, 2 equivalent, 0 open).** One mutant per
 comparison operator, per `AND`/`OR` of the expansion, per bound read and for the keyword. Three survived the first
@@ -215,11 +282,28 @@ the same error); the `BC ` test after a time (it holds whenever ` BC ` stands in
 does not, the three characters dropped without it leave a text that is no zone and no offset, since a ` BC ` cannot be
 inside a zone name).
 
+**Delta mutation 2026-12-22 (regular expressions: `are.zig`, the new paths of `parse.zig` and `eval.zig`; 102
+mutants, 97 killed, 5 equivalent, 0 open).** First pass 78 of 105 killed. Of the 27 survivors, four were code with
+no effect, removed with their mutants: the quantifier-after-quantifier test (the next atom finds the quantifier with
+nothing before it, the same error) and the `unknown or` of two argument-type tests in `parse.zig` (an unknown
+literal is typed text). One was a finding: the bound reader counted digits, so `{0001}` was the server's error
+here; it now saturates the value as `scannum` does. A range ending with a collating element (`[a-[.z.]]`) is
+valid on the server and is now refused, not taken for its error. Killed by new vectors of PostgreSQL 17.12: `***=`
+alone, `(?i` and `(?i.a`, the escapes `\ca`, `\007`, `\018`, `\ž`, `[-a]`, `[^a-zc]`, a bound without its
+`}`, a backslash in a SIMILAR bracket; by unit tests: a fixed count of a lazy atom, the surrogates `\uD800` and
+`\uDFFF` against `\uD7FF`/`\uE000`, a case-insensitive range of exactly 100,000 and 100,001 characters, a SIMILAR
+split inside a character, the complement reaching U+10FFFF, `[!-[=a=]]`. Equivalent: a single code point written
+as the range `[x-x]`; a three-character `(?` + letter, which has no closing parenthesis on either reading; the first
+branch's greediness, used only when there is one branch; an empty ESCAPE kept as an empty text instead of none (no
+character equals it); the `break` after the nth replacement (later matches are skipped by the count anyway).
+
 ## What is deliberately not done
 
 - **Floats, `money`:** their text depends on settings, or their arithmetic on the platform.
 - **`time with time zone`:** the SQL standard's, which the PostgreSQL documentation itself advises against.
 - **User-defined functions and operators:** the client cannot know them.
+- **Functions that return arrays or sets** (`regexp_match`, `regexp_matches`, `regexp_split_to_array`,
+  `regexp_split_to_table`): the module has no array values.
 
 ## Open
 
@@ -242,4 +326,14 @@ the scale of a product (`p::numeric(4,-1) * 2.5` is `50.0`, not `50`). The equiv
   infinite value; zone names in the other order (`'Europe/Prague 2026-07-15 12:00'`).
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
-- Regular expressions (`~`, `SUBSTRING` with a pattern or `SIMILAR`).
+- Regular expressions, the rest (2026-12-22; `~`, SIMILAR, `substring` and `regexp_*` are done): what Spencer's
+  engine decides by its own rules and the `regex` module has no equivalent for (back references, lookahead and
+  lookbehind, the text of a group: `subexpr` above 0, parentheses in `substring(t FROM p)`, a lazy root where the
+  match is returned), the newline and blank options (`n`, `p`, `w`, `x`, `b`, `e`), collating elements, and
+  classes over characters past ASCII (needs the collation's `isw*`).
+- The other backslash escapes of an `E'…'` string (2026-12-22). PostgreSQL reads `\b`, `\f`, `\o`…`\ooo` (octal),
+  `\xh`/`\xhh` (hex), `\uXXXX`, `\UXXXXXXXX` and takes any other character after a backslash as itself
+  (documentation, SQL Syntax, "String Constants With C-Style Escapes"; a zero byte and a sequence that is no UTF-8 are
+  its errors). The module reads only `\\`, `\'`, `\n`, `\r`, `\t` and refuses the rest (`Unsupported`, "a backslash
+  escape"). Met by the regular expression vectors: `E'\x01' ~ '\ca'`, `E'a\x07' ~ 'a\007'`, `E'\x018' ~ '^\018$'`,
+  `E'\U0010FFFF' ~ '[^\x01-\x10FFFE]'` are written in the generator with the raw characters in a plain literal instead.
