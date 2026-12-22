@@ -165,8 +165,12 @@ pub const Tailoring = struct {
     case_first: CaseFirst = .off,
     /// `[backwards 2]`: secondary weights compare from the end (French accents).
     backwards: bool = false,
+    /// `[alternate shifted]`: variable elements are ignorable unless the caller says otherwise (Thai).
+    shifted: bool = false,
     /// `[suppressContractions …]`: root contractions that start with these are not used.
     suppressed: []const u21 = &.{},
+    /// The collation type (`-u-co-`; BCP 47 name) of a table in `variants`.
+    co: []const u8 = "standard",
 };
 
 const af_cps = [_]u21{0x149};
@@ -5981,6 +5985,29 @@ const te_reorder = [_]Reorder{
     .{ .lo = 0x2380, .hi = 0x2E01, .to = 0x2646 },
 };
 
+const th_cps = [_]u21{ 0xE2F, 0xE33, 0xE3A, 0xE45, 0xE46, 0xE4C, 0xE4D, 0xE32, 0xE4D, 0xE45, 0xE4D };
+const th_ces = [_]u64{
+    0x430810208000280,  0x36C9800208000280, 0x36C6810208000283, 0x36D6810208000280,
+    0x36C9800208000281, 0x432810208000280,  0xD58010280,        0x36C9800208000280,
+    0x36C6810208000282, 0x36C9800208000281, 0x36C6810208000281, 0x36C6810208000280,
+};
+const th_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 1, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 1, .key_len = 1, .ce_off = 1, .ce_len = 2 },
+    .{ .key_off = 2, .key_len = 1, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 3, .key_len = 1, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 1, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 5, .key_len = 1, .ce_off = 6, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 7, .ce_len = 2 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 9, .ce_len = 2 },
+    .{ .key_off = 10, .key_len = 1, .ce_off = 11, .ce_len = 1 },
+};
+/// [reorder Thai]
+const th_reorder = [_]Reorder{
+    .{ .lo = 0x3698, .hi = 0x36D7, .to = 0x2380 },
+    .{ .lo = 0x2380, .hi = 0x3697, .to = 0x23C0 },
+};
+
 const tk_cps = [_]u21{ 0x41, 0x308, 0x43, 0x327, 0x4E, 0x30C, 0x4F, 0x308, 0x53, 0x327, 0x55, 0x308, 0x59, 0x301, 0x5A, 0x30C, 0x61, 0x308, 0x63, 0x327, 0x6E, 0x30C, 0x6F, 0x308, 0x73, 0x327, 0x75, 0x308, 0x79, 0x301, 0x7A, 0x30C };
 const tk_ces = [_]u64{
     0x23E7818208000281, 0x23B4818208000281, 0x2505818208000281, 0x252C818208000281,
@@ -6367,7 +6394,352 @@ const yo_entries = [_]Entry{
     .{ .key_off = 16, .key_len = 2, .ce_off = 8, .ce_len = 1 },
 };
 
-/// Sorted by name.
+const ar_compat_cps = [_]u21{ 0x629, 0x649, 0xFBE8, 0xFBE9, 0xFC5D, 0xFC90, 0xFE93, 0xFE94, 0xFEEF, 0xFEF0 };
+const ar_compat_ces = [_]u64{
+    0x2A89800208010280, 0x2B45800208010280, 0x2B45800208010281, 0x2B45800208010282,
+    0x2B45800208010286, 0x2B45800208010285, 0x2A89800208010282, 0x2A89800208010281,
+    0x2B45800208010284, 0x2B45800208010283,
+};
+const ar_compat_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 1, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 1, .key_len = 1, .ce_off = 1, .ce_len = 1 },
+    .{ .key_off = 2, .key_len = 1, .ce_off = 2, .ce_len = 1 },
+    .{ .key_off = 3, .key_len = 1, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 1, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 5, .key_len = 1, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 1, .ce_off = 6, .ce_len = 1 },
+    .{ .key_off = 7, .key_len = 1, .ce_off = 7, .ce_len = 1 },
+    .{ .key_off = 8, .key_len = 1, .ce_off = 8, .ce_len = 1 },
+    .{ .key_off = 9, .key_len = 1, .ce_off = 9, .ce_len = 1 },
+};
+/// [reorder Arab]
+const ar_compat_reorder = [_]Reorder{
+    .{ .lo = 0x2A68, .hi = 0x2B56, .to = 0x2380 },
+    .{ .lo = 0x2380, .hi = 0x2A67, .to = 0x246F },
+};
+
+const de_phonebk_cps = [_]u21{ 0x41, 0x308, 0x4F, 0x308, 0x55, 0x308, 0x61, 0x308, 0x6F, 0x308, 0x75, 0x308 };
+const de_phonebk_ces = [_]u64{
+    0x2380808208000880, 0x23E7800208030281, 0x252C808208000880, 0x23E7800208020281,
+    0x2614808208000880, 0x23E7800208010281, 0x2380800208000880, 0x23E7800208030280,
+    0x252C800208000880, 0x23E7800208020280, 0x2614800208000880, 0x23E7800208010280,
+};
+const de_phonebk_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 2, .ce_off = 0, .ce_len = 2 },
+    .{ .key_off = 2, .key_len = 2, .ce_off = 2, .ce_len = 2 },
+    .{ .key_off = 4, .key_len = 2, .ce_off = 4, .ce_len = 2 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 6, .ce_len = 2 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 8, .ce_len = 2 },
+    .{ .key_off = 10, .key_len = 2, .ce_off = 10, .ce_len = 2 },
+};
+
+const de_AT_phonebk_cps = [_]u21{ 0x41, 0x308, 0x4F, 0x308, 0x55, 0x308, 0x61, 0x308, 0x6F, 0x308, 0x75, 0x308, 0xDF, 0x1E9E };
+const de_AT_phonebk_ces = [_]u64{
+    0x2380818208000281, 0x252C818208000281, 0x2614818208000281, 0x2380810208000280,
+    0x252C810208000280, 0x2614810208000280, 0x25C6800208000280, 0x25C6810208000280,
+    0x25C6808208000280, 0x25C6818208000281,
+};
+const de_AT_phonebk_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 2, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 2, .key_len = 2, .ce_off = 1, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 2, .ce_off = 2, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 10, .key_len = 2, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 12, .key_len = 1, .ce_off = 6, .ce_len = 2 },
+    .{ .key_off = 13, .key_len = 1, .ce_off = 8, .ce_len = 2 },
+};
+
+const es_trad_cps = [_]u21{ 0x43, 0x48, 0x43, 0x68, 0x4C, 0x4C, 0x4C, 0x6C, 0x4E, 0x303, 0x63, 0x68, 0x6C, 0x6C, 0x6E, 0x303 };
+const es_trad_ces = [_]u64{
+    0x23B4818208000282, 0x23B4814208000281, 0x24BC818208000282, 0x24BC814208000281,
+    0x2505818208000281, 0x23B4810208000280, 0x24BC810208000280, 0x2505810208000280,
+};
+const es_trad_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 2, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 2, .key_len = 2, .ce_off = 1, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 2, .ce_off = 2, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 10, .key_len = 2, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 12, .key_len = 2, .ce_off = 6, .ce_len = 1 },
+    .{ .key_off = 14, .key_len = 2, .ce_off = 7, .ce_len = 1 },
+};
+
+const fi_trad_cps = [_]u21{ 0x41, 0x308, 0x41, 0x30A, 0x4F, 0x303, 0x4F, 0x308, 0x4F, 0x30B, 0x55, 0x308, 0x55, 0x30B, 0x57, 0x61, 0x308, 0x61, 0x30A, 0x6F, 0x303, 0x6F, 0x308, 0x6F, 0x30B, 0x75, 0x308, 0x75, 0x30B, 0x77, 0xC6, 0xD0, 0xD8, 0xDE, 0xE6, 0xF0, 0xF8, 0xFE, 0x110, 0x111, 0x14A, 0x14B, 0x152, 0x153 };
+const fi_trad_ces = [_]u64{
+    0x26FD828208000281, 0x26FD818208000281, 0x26FD838208030281, 0x26FD838208000281,
+    0x26FD838208020281, 0x266C808208010281, 0x266C808208020281, 0x2644808208010281,
+    0x26FD820208000280, 0x26FD810208000280, 0x26FD830208030280, 0x26FD830208000280,
+    0x26FD830208020280, 0x266C800208010280, 0x266C800208020280, 0x2644800208010280,
+    0x26FD828208010281, 0x23CA808208010281, 0x26FD838208010281, 0x25F1808208010281,
+    0x2458800208000280, 0x26FD820208010280, 0x23CA800208010280, 0x26FD830208010280,
+    0x25F1800208010280, 0x2458800208000280, 0x23CA808208020281, 0x23CA800208020280,
+    0x2505808208010281, 0x2505800208010280, 0x26FD838208040281, 0x26FD830208040280,
+};
+const fi_trad_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 2, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 2, .key_len = 2, .ce_off = 1, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 2, .ce_off = 2, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 10, .key_len = 2, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 12, .key_len = 2, .ce_off = 6, .ce_len = 1 },
+    .{ .key_off = 14, .key_len = 1, .ce_off = 7, .ce_len = 1 },
+    .{ .key_off = 15, .key_len = 2, .ce_off = 8, .ce_len = 1 },
+    .{ .key_off = 17, .key_len = 2, .ce_off = 9, .ce_len = 1 },
+    .{ .key_off = 19, .key_len = 2, .ce_off = 10, .ce_len = 1 },
+    .{ .key_off = 21, .key_len = 2, .ce_off = 11, .ce_len = 1 },
+    .{ .key_off = 23, .key_len = 2, .ce_off = 12, .ce_len = 1 },
+    .{ .key_off = 25, .key_len = 2, .ce_off = 13, .ce_len = 1 },
+    .{ .key_off = 27, .key_len = 2, .ce_off = 14, .ce_len = 1 },
+    .{ .key_off = 29, .key_len = 1, .ce_off = 15, .ce_len = 1 },
+    .{ .key_off = 30, .key_len = 1, .ce_off = 16, .ce_len = 1 },
+    .{ .key_off = 31, .key_len = 1, .ce_off = 17, .ce_len = 1 },
+    .{ .key_off = 32, .key_len = 1, .ce_off = 18, .ce_len = 1 },
+    .{ .key_off = 33, .key_len = 1, .ce_off = 19, .ce_len = 2 },
+    .{ .key_off = 34, .key_len = 1, .ce_off = 21, .ce_len = 1 },
+    .{ .key_off = 35, .key_len = 1, .ce_off = 22, .ce_len = 1 },
+    .{ .key_off = 36, .key_len = 1, .ce_off = 23, .ce_len = 1 },
+    .{ .key_off = 37, .key_len = 1, .ce_off = 24, .ce_len = 2 },
+    .{ .key_off = 38, .key_len = 1, .ce_off = 26, .ce_len = 1 },
+    .{ .key_off = 39, .key_len = 1, .ce_off = 27, .ce_len = 1 },
+    .{ .key_off = 40, .key_len = 1, .ce_off = 28, .ce_len = 1 },
+    .{ .key_off = 41, .key_len = 1, .ce_off = 29, .ce_len = 1 },
+    .{ .key_off = 42, .key_len = 1, .ce_off = 30, .ce_len = 1 },
+    .{ .key_off = 43, .key_len = 1, .ce_off = 31, .ce_len = 1 },
+};
+
+const ln_phonetic_cps = [_]u21{ 0x47, 0x42, 0x47, 0x62, 0x4B, 0x50, 0x4B, 0x70, 0x4D, 0x42, 0x4D, 0x46, 0x4D, 0x50, 0x4D, 0x56, 0x4D, 0x62, 0x4D, 0x66, 0x4D, 0x70, 0x4D, 0x76, 0x4E, 0x47, 0x42, 0x4E, 0x67, 0x42, 0x4E, 0x67, 0x62, 0x4E, 0x44, 0x4E, 0x47, 0x4E, 0x4B, 0x4E, 0x53, 0x4E, 0x54, 0x4E, 0x59, 0x4E, 0x5A, 0x4E, 0x64, 0x4E, 0x67, 0x4E, 0x6B, 0x4E, 0x73, 0x4E, 0x74, 0x4E, 0x79, 0x4E, 0x7A, 0x53, 0x48, 0x53, 0x68, 0x54, 0x53, 0x54, 0x73, 0x67, 0x42, 0x67, 0x62, 0x6B, 0x50, 0x6B, 0x70, 0x6D, 0x42, 0x6D, 0x46, 0x6D, 0x50, 0x6D, 0x56, 0x6D, 0x62, 0x6D, 0x66, 0x6D, 0x70, 0x6D, 0x76, 0x6E, 0x47, 0x42, 0x6E, 0x47, 0x62, 0x6E, 0x67, 0x42, 0x6E, 0x67, 0x62, 0x6E, 0x44, 0x6E, 0x47, 0x6E, 0x4B, 0x6E, 0x53, 0x6E, 0x54, 0x6E, 0x59, 0x6E, 0x5A, 0x6E, 0x64, 0x6E, 0x67, 0x6E, 0x6B, 0x6E, 0x73, 0x6E, 0x74, 0x6E, 0x79, 0x6E, 0x7A, 0x73, 0x48, 0x73, 0x68, 0x74, 0x53, 0x74, 0x73, 0x186, 0x190, 0x254, 0x25B };
+const ln_phonetic_ces = [_]u64{
+    0x2431818208000283, 0x2431814208000282, 0x24A8818208000283, 0x24A8814208000282,
+    0x24F6818208000283, 0x24F6828208000283, 0x24F6838208000283, 0x24F6848208000283,
+    0x24F6814208000282, 0x24F6824208000282, 0x24F6834208000282, 0x24F6844208000282,
+    0x2505838208000286, 0x2505834208000285, 0x2505834208000284, 0x2505818208000283,
+    0x2505828208000283, 0x2505848208000283, 0x2505858208000283, 0x2505868208000283,
+    0x2505878208000283, 0x2505888208000283, 0x2505814208000282, 0x2505824208000282,
+    0x2505844208000282, 0x2505854208000282, 0x2505864208000282, 0x2505874208000282,
+    0x2505884208000282, 0x25C6818208000283, 0x25C6814208000282, 0x25F1818208000283,
+    0x25F1814208000282, 0x2431814208000281, 0x2431810208000280, 0x24A8814208000281,
+    0x24A8810208000280, 0x24F6814208000281, 0x24F6824208000281, 0x24F6834208000281,
+    0x24F6844208000281, 0x24F6810208000280, 0x24F6820208000280, 0x24F6830208000280,
+    0x24F6840208000280, 0x2505834208000283, 0x2505834208000282, 0x2505834208000281,
+    0x2505830208000280, 0x2505814208000281, 0x2505824208000281, 0x2505844208000281,
+    0x2505854208000281, 0x2505864208000281, 0x2505874208000281, 0x2505884208000281,
+    0x2505810208000280, 0x2505820208000280, 0x2505840208000280, 0x2505850208000280,
+    0x2505860208000280, 0x2505870208000280, 0x2505880208000280, 0x25C6814208000281,
+    0x25C6810208000280, 0x25F1814208000281, 0x25F1810208000280, 0x252C808208010281,
+    0x23E7818208000281, 0x252C800208010280, 0x23E7810208000280,
+};
+const ln_phonetic_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 2, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 2, .key_len = 2, .ce_off = 1, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 2, .ce_off = 2, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 10, .key_len = 2, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 12, .key_len = 2, .ce_off = 6, .ce_len = 1 },
+    .{ .key_off = 14, .key_len = 2, .ce_off = 7, .ce_len = 1 },
+    .{ .key_off = 16, .key_len = 2, .ce_off = 8, .ce_len = 1 },
+    .{ .key_off = 18, .key_len = 2, .ce_off = 9, .ce_len = 1 },
+    .{ .key_off = 20, .key_len = 2, .ce_off = 10, .ce_len = 1 },
+    .{ .key_off = 22, .key_len = 2, .ce_off = 11, .ce_len = 1 },
+    .{ .key_off = 24, .key_len = 3, .ce_off = 12, .ce_len = 1 },
+    .{ .key_off = 27, .key_len = 3, .ce_off = 13, .ce_len = 1 },
+    .{ .key_off = 30, .key_len = 3, .ce_off = 14, .ce_len = 1 },
+    .{ .key_off = 33, .key_len = 2, .ce_off = 15, .ce_len = 1 },
+    .{ .key_off = 35, .key_len = 2, .ce_off = 16, .ce_len = 1 },
+    .{ .key_off = 37, .key_len = 2, .ce_off = 17, .ce_len = 1 },
+    .{ .key_off = 39, .key_len = 2, .ce_off = 18, .ce_len = 1 },
+    .{ .key_off = 41, .key_len = 2, .ce_off = 19, .ce_len = 1 },
+    .{ .key_off = 43, .key_len = 2, .ce_off = 20, .ce_len = 1 },
+    .{ .key_off = 45, .key_len = 2, .ce_off = 21, .ce_len = 1 },
+    .{ .key_off = 47, .key_len = 2, .ce_off = 22, .ce_len = 1 },
+    .{ .key_off = 49, .key_len = 2, .ce_off = 23, .ce_len = 1 },
+    .{ .key_off = 51, .key_len = 2, .ce_off = 24, .ce_len = 1 },
+    .{ .key_off = 53, .key_len = 2, .ce_off = 25, .ce_len = 1 },
+    .{ .key_off = 55, .key_len = 2, .ce_off = 26, .ce_len = 1 },
+    .{ .key_off = 57, .key_len = 2, .ce_off = 27, .ce_len = 1 },
+    .{ .key_off = 59, .key_len = 2, .ce_off = 28, .ce_len = 1 },
+    .{ .key_off = 61, .key_len = 2, .ce_off = 29, .ce_len = 1 },
+    .{ .key_off = 63, .key_len = 2, .ce_off = 30, .ce_len = 1 },
+    .{ .key_off = 65, .key_len = 2, .ce_off = 31, .ce_len = 1 },
+    .{ .key_off = 67, .key_len = 2, .ce_off = 32, .ce_len = 1 },
+    .{ .key_off = 69, .key_len = 2, .ce_off = 33, .ce_len = 1 },
+    .{ .key_off = 71, .key_len = 2, .ce_off = 34, .ce_len = 1 },
+    .{ .key_off = 73, .key_len = 2, .ce_off = 35, .ce_len = 1 },
+    .{ .key_off = 75, .key_len = 2, .ce_off = 36, .ce_len = 1 },
+    .{ .key_off = 77, .key_len = 2, .ce_off = 37, .ce_len = 1 },
+    .{ .key_off = 79, .key_len = 2, .ce_off = 38, .ce_len = 1 },
+    .{ .key_off = 81, .key_len = 2, .ce_off = 39, .ce_len = 1 },
+    .{ .key_off = 83, .key_len = 2, .ce_off = 40, .ce_len = 1 },
+    .{ .key_off = 85, .key_len = 2, .ce_off = 41, .ce_len = 1 },
+    .{ .key_off = 87, .key_len = 2, .ce_off = 42, .ce_len = 1 },
+    .{ .key_off = 89, .key_len = 2, .ce_off = 43, .ce_len = 1 },
+    .{ .key_off = 91, .key_len = 2, .ce_off = 44, .ce_len = 1 },
+    .{ .key_off = 93, .key_len = 3, .ce_off = 45, .ce_len = 1 },
+    .{ .key_off = 96, .key_len = 3, .ce_off = 46, .ce_len = 1 },
+    .{ .key_off = 99, .key_len = 3, .ce_off = 47, .ce_len = 1 },
+    .{ .key_off = 102, .key_len = 3, .ce_off = 48, .ce_len = 1 },
+    .{ .key_off = 105, .key_len = 2, .ce_off = 49, .ce_len = 1 },
+    .{ .key_off = 107, .key_len = 2, .ce_off = 50, .ce_len = 1 },
+    .{ .key_off = 109, .key_len = 2, .ce_off = 51, .ce_len = 1 },
+    .{ .key_off = 111, .key_len = 2, .ce_off = 52, .ce_len = 1 },
+    .{ .key_off = 113, .key_len = 2, .ce_off = 53, .ce_len = 1 },
+    .{ .key_off = 115, .key_len = 2, .ce_off = 54, .ce_len = 1 },
+    .{ .key_off = 117, .key_len = 2, .ce_off = 55, .ce_len = 1 },
+    .{ .key_off = 119, .key_len = 2, .ce_off = 56, .ce_len = 1 },
+    .{ .key_off = 121, .key_len = 2, .ce_off = 57, .ce_len = 1 },
+    .{ .key_off = 123, .key_len = 2, .ce_off = 58, .ce_len = 1 },
+    .{ .key_off = 125, .key_len = 2, .ce_off = 59, .ce_len = 1 },
+    .{ .key_off = 127, .key_len = 2, .ce_off = 60, .ce_len = 1 },
+    .{ .key_off = 129, .key_len = 2, .ce_off = 61, .ce_len = 1 },
+    .{ .key_off = 131, .key_len = 2, .ce_off = 62, .ce_len = 1 },
+    .{ .key_off = 133, .key_len = 2, .ce_off = 63, .ce_len = 1 },
+    .{ .key_off = 135, .key_len = 2, .ce_off = 64, .ce_len = 1 },
+    .{ .key_off = 137, .key_len = 2, .ce_off = 65, .ce_len = 1 },
+    .{ .key_off = 139, .key_len = 2, .ce_off = 66, .ce_len = 1 },
+    .{ .key_off = 141, .key_len = 1, .ce_off = 67, .ce_len = 1 },
+    .{ .key_off = 142, .key_len = 1, .ce_off = 68, .ce_len = 1 },
+    .{ .key_off = 143, .key_len = 1, .ce_off = 69, .ce_len = 1 },
+    .{ .key_off = 144, .key_len = 1, .ce_off = 70, .ce_len = 1 },
+};
+
+const si_dict_cps = [_]u21{ 0xD82, 0xD83, 0xDA5 };
+const si_dict_ces = [_]u64{
+    0x308C810208000280, 0x308C820208000280, 0x3095800208000280, 0x30C7800208000280,
+    0x3097800208010280,
+};
+const si_dict_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 1, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 1, .key_len = 1, .ce_off = 1, .ce_len = 1 },
+    .{ .key_off = 2, .key_len = 1, .ce_off = 2, .ce_len = 3 },
+};
+/// [reorder Sinh Deva Beng Guru Gujr Orya Taml Telu Knda Mlym]
+const si_dict_reorder = [_]Reorder{
+    .{ .lo = 0x307B, .hi = 0x30C7, .to = 0x2380 },
+    .{ .lo = 0x2E02, .hi = 0x307A, .to = 0x23CD },
+    .{ .lo = 0x2380, .hi = 0x2E01, .to = 0x2646 },
+};
+
+const sv_trad_cps = [_]u21{ 0x41, 0x308, 0x41, 0x30A, 0x45, 0x328, 0x4F, 0x302, 0x4F, 0x308, 0x4F, 0x30B, 0x55, 0x308, 0x55, 0x30B, 0x56, 0x57, 0x61, 0x308, 0x61, 0x30A, 0x65, 0x328, 0x6F, 0x302, 0x6F, 0x308, 0x6F, 0x30B, 0x75, 0x308, 0x75, 0x30B, 0x77, 0xC6, 0xD0, 0xD8, 0xDE, 0xE6, 0xF0, 0xF8, 0xFE, 0x110, 0x111, 0x152, 0x153 };
+const sv_trad_ces = [_]u64{
+    0x26FD828208000281, 0x26FD818208000281, 0x26FD828208020281, 0x26FD838208040281,
+    0x26FD838208000281, 0x26FD838208020281, 0x266C808208010281, 0x266C808208020281,
+    0x2644808208000281, 0x2644808208010281, 0x26FD820208000280, 0x26FD810208000280,
+    0x26FD820208020280, 0x26FD830208040280, 0x26FD830208000280, 0x26FD830208020280,
+    0x266C800208010280, 0x266C800208020280, 0x2644800208010280, 0x26FD828208010281,
+    0x23CA808208020281, 0x26FD838208010281, 0x25F1808208000881, 0x2458808208000880,
+    0x26FD820208010280, 0x23CA800208020280, 0x26FD830208010280, 0x25F1800208000281,
+    0x2458800208000280, 0x23CA808208010281, 0x23CA800208010280, 0x26FD838208030281,
+    0x26FD830208030280,
+};
+const sv_trad_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 2, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 2, .key_len = 2, .ce_off = 1, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 2, .ce_off = 2, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 10, .key_len = 2, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 12, .key_len = 2, .ce_off = 6, .ce_len = 1 },
+    .{ .key_off = 14, .key_len = 2, .ce_off = 7, .ce_len = 1 },
+    .{ .key_off = 16, .key_len = 1, .ce_off = 8, .ce_len = 1 },
+    .{ .key_off = 17, .key_len = 1, .ce_off = 9, .ce_len = 1 },
+    .{ .key_off = 18, .key_len = 2, .ce_off = 10, .ce_len = 1 },
+    .{ .key_off = 20, .key_len = 2, .ce_off = 11, .ce_len = 1 },
+    .{ .key_off = 22, .key_len = 2, .ce_off = 12, .ce_len = 1 },
+    .{ .key_off = 24, .key_len = 2, .ce_off = 13, .ce_len = 1 },
+    .{ .key_off = 26, .key_len = 2, .ce_off = 14, .ce_len = 1 },
+    .{ .key_off = 28, .key_len = 2, .ce_off = 15, .ce_len = 1 },
+    .{ .key_off = 30, .key_len = 2, .ce_off = 16, .ce_len = 1 },
+    .{ .key_off = 32, .key_len = 2, .ce_off = 17, .ce_len = 1 },
+    .{ .key_off = 34, .key_len = 1, .ce_off = 18, .ce_len = 1 },
+    .{ .key_off = 35, .key_len = 1, .ce_off = 19, .ce_len = 1 },
+    .{ .key_off = 36, .key_len = 1, .ce_off = 20, .ce_len = 1 },
+    .{ .key_off = 37, .key_len = 1, .ce_off = 21, .ce_len = 1 },
+    .{ .key_off = 38, .key_len = 1, .ce_off = 22, .ce_len = 2 },
+    .{ .key_off = 39, .key_len = 1, .ce_off = 24, .ce_len = 1 },
+    .{ .key_off = 40, .key_len = 1, .ce_off = 25, .ce_len = 1 },
+    .{ .key_off = 41, .key_len = 1, .ce_off = 26, .ce_len = 1 },
+    .{ .key_off = 42, .key_len = 1, .ce_off = 27, .ce_len = 2 },
+    .{ .key_off = 43, .key_len = 1, .ce_off = 29, .ce_len = 1 },
+    .{ .key_off = 44, .key_len = 1, .ce_off = 30, .ce_len = 1 },
+    .{ .key_off = 45, .key_len = 1, .ce_off = 31, .ce_len = 1 },
+    .{ .key_off = 46, .key_len = 1, .ce_off = 32, .ce_len = 1 },
+};
+
+const vi_trad_cps = [_]u21{ 0x41, 0x302, 0x41, 0x306, 0x43, 0x48, 0x43, 0x68, 0x45, 0x302, 0x47, 0x48, 0x47, 0x49, 0x47, 0x68, 0x47, 0x69, 0x4B, 0x48, 0x4B, 0x68, 0x4E, 0x47, 0x48, 0x4E, 0x47, 0x68, 0x4E, 0x67, 0x68, 0x4E, 0x47, 0x4E, 0x48, 0x4E, 0x67, 0x4E, 0x68, 0x4F, 0x302, 0x4F, 0x31B, 0x50, 0x48, 0x50, 0x68, 0x51, 0x55, 0x51, 0x75, 0x54, 0x48, 0x54, 0x52, 0x54, 0x68, 0x54, 0x72, 0x55, 0x31B, 0x61, 0x302, 0x61, 0x306, 0x63, 0x68, 0x65, 0x302, 0x67, 0x68, 0x67, 0x69, 0x6B, 0x68, 0x6E, 0x67, 0x68, 0x6E, 0x67, 0x6E, 0x68, 0x6F, 0x302, 0x6F, 0x31B, 0x70, 0x68, 0x71, 0x75, 0x74, 0x68, 0x74, 0x72, 0x75, 0x31B, 0x110, 0x111, 0x301, 0x303, 0x309, 0x323 };
+const vi_trad_ces = [_]u64{
+    0x2380828208000281, 0x2380818208000281, 0x23B4818208000282, 0x23B4814208000281,
+    0x23E7818208000281, 0x2431818208000282, 0x2431828208000282, 0x2431814208000281,
+    0x2431824208000281, 0x24A8818208000282, 0x24A8814208000281, 0x2505838208000283,
+    0x2505834208000282, 0x2505834208000281, 0x2505828208000282, 0x2505818208000282,
+    0x2505824208000281, 0x2505814208000281, 0x252C818208000281, 0x252C828208000281,
+    0x255C818208000282, 0x255C814208000281, 0x2571818208000282, 0x2571814208000281,
+    0x25F1818208000282, 0x25F1828208000282, 0x25F1814208000281, 0x25F1824208000281,
+    0x2614818208000281, 0x2380820208000280, 0x2380810208000280, 0x23B4810208000280,
+    0x23E7810208000280, 0x2431810208000280, 0x2431820208000280, 0x24A8810208000280,
+    0x2505830208000280, 0x2505820208000280, 0x2505810208000280, 0x252C810208000280,
+    0x252C820208000280, 0x255C810208000280, 0x2571810208000280, 0x25F1810208000280,
+    0x25F1820208000280, 0x2614810208000280, 0x23CA818208000281, 0x23CA810208000280,
+    0x258030280,        0x258020280,        0x258010280,        0x258040280,
+};
+const vi_trad_entries = [_]Entry{
+    .{ .key_off = 0, .key_len = 2, .ce_off = 0, .ce_len = 1 },
+    .{ .key_off = 2, .key_len = 2, .ce_off = 1, .ce_len = 1 },
+    .{ .key_off = 4, .key_len = 2, .ce_off = 2, .ce_len = 1 },
+    .{ .key_off = 6, .key_len = 2, .ce_off = 3, .ce_len = 1 },
+    .{ .key_off = 8, .key_len = 2, .ce_off = 4, .ce_len = 1 },
+    .{ .key_off = 10, .key_len = 2, .ce_off = 5, .ce_len = 1 },
+    .{ .key_off = 12, .key_len = 2, .ce_off = 6, .ce_len = 1 },
+    .{ .key_off = 14, .key_len = 2, .ce_off = 7, .ce_len = 1 },
+    .{ .key_off = 16, .key_len = 2, .ce_off = 8, .ce_len = 1 },
+    .{ .key_off = 18, .key_len = 2, .ce_off = 9, .ce_len = 1 },
+    .{ .key_off = 20, .key_len = 2, .ce_off = 10, .ce_len = 1 },
+    .{ .key_off = 22, .key_len = 3, .ce_off = 11, .ce_len = 1 },
+    .{ .key_off = 25, .key_len = 3, .ce_off = 12, .ce_len = 1 },
+    .{ .key_off = 28, .key_len = 3, .ce_off = 13, .ce_len = 1 },
+    .{ .key_off = 31, .key_len = 2, .ce_off = 14, .ce_len = 1 },
+    .{ .key_off = 33, .key_len = 2, .ce_off = 15, .ce_len = 1 },
+    .{ .key_off = 35, .key_len = 2, .ce_off = 16, .ce_len = 1 },
+    .{ .key_off = 37, .key_len = 2, .ce_off = 17, .ce_len = 1 },
+    .{ .key_off = 39, .key_len = 2, .ce_off = 18, .ce_len = 1 },
+    .{ .key_off = 41, .key_len = 2, .ce_off = 19, .ce_len = 1 },
+    .{ .key_off = 43, .key_len = 2, .ce_off = 20, .ce_len = 1 },
+    .{ .key_off = 45, .key_len = 2, .ce_off = 21, .ce_len = 1 },
+    .{ .key_off = 47, .key_len = 2, .ce_off = 22, .ce_len = 1 },
+    .{ .key_off = 49, .key_len = 2, .ce_off = 23, .ce_len = 1 },
+    .{ .key_off = 51, .key_len = 2, .ce_off = 24, .ce_len = 1 },
+    .{ .key_off = 53, .key_len = 2, .ce_off = 25, .ce_len = 1 },
+    .{ .key_off = 55, .key_len = 2, .ce_off = 26, .ce_len = 1 },
+    .{ .key_off = 57, .key_len = 2, .ce_off = 27, .ce_len = 1 },
+    .{ .key_off = 59, .key_len = 2, .ce_off = 28, .ce_len = 1 },
+    .{ .key_off = 61, .key_len = 2, .ce_off = 29, .ce_len = 1 },
+    .{ .key_off = 63, .key_len = 2, .ce_off = 30, .ce_len = 1 },
+    .{ .key_off = 65, .key_len = 2, .ce_off = 31, .ce_len = 1 },
+    .{ .key_off = 67, .key_len = 2, .ce_off = 32, .ce_len = 1 },
+    .{ .key_off = 69, .key_len = 2, .ce_off = 33, .ce_len = 1 },
+    .{ .key_off = 71, .key_len = 2, .ce_off = 34, .ce_len = 1 },
+    .{ .key_off = 73, .key_len = 2, .ce_off = 35, .ce_len = 1 },
+    .{ .key_off = 75, .key_len = 3, .ce_off = 36, .ce_len = 1 },
+    .{ .key_off = 78, .key_len = 2, .ce_off = 37, .ce_len = 1 },
+    .{ .key_off = 80, .key_len = 2, .ce_off = 38, .ce_len = 1 },
+    .{ .key_off = 82, .key_len = 2, .ce_off = 39, .ce_len = 1 },
+    .{ .key_off = 84, .key_len = 2, .ce_off = 40, .ce_len = 1 },
+    .{ .key_off = 86, .key_len = 2, .ce_off = 41, .ce_len = 1 },
+    .{ .key_off = 88, .key_len = 2, .ce_off = 42, .ce_len = 1 },
+    .{ .key_off = 90, .key_len = 2, .ce_off = 43, .ce_len = 1 },
+    .{ .key_off = 92, .key_len = 2, .ce_off = 44, .ce_len = 1 },
+    .{ .key_off = 94, .key_len = 2, .ce_off = 45, .ce_len = 1 },
+    .{ .key_off = 96, .key_len = 1, .ce_off = 46, .ce_len = 1 },
+    .{ .key_off = 97, .key_len = 1, .ce_off = 47, .ce_len = 1 },
+    .{ .key_off = 98, .key_len = 1, .ce_off = 48, .ce_len = 1 },
+    .{ .key_off = 99, .key_len = 1, .ce_off = 49, .ce_len = 1 },
+    .{ .key_off = 100, .key_len = 1, .ce_off = 50, .ce_len = 1 },
+    .{ .key_off = 101, .key_len = 1, .ce_off = 51, .ce_len = 1 },
+};
+
+/// The default collation of each locale, sorted by name.
 pub const all = [_]Tailoring{
     .{ .name = "af", .cps = &af_cps, .entries = &af_entries, .ces = &af_ces },
     .{ .name = "am", .cps = &am_cps, .entries = &am_entries, .ces = &am_ces, .reorder = &am_reorder },
@@ -6453,6 +6825,7 @@ pub const all = [_]Tailoring{
     .{ .name = "sv", .cps = &sv_cps, .entries = &sv_entries, .ces = &sv_ces },
     .{ .name = "ta", .cps = &ta_cps, .entries = &ta_entries, .ces = &ta_ces, .reorder = &ta_reorder },
     .{ .name = "te", .cps = &te_cps, .entries = &te_entries, .ces = &te_ces, .reorder = &te_reorder },
+    .{ .name = "th", .cps = &th_cps, .entries = &th_entries, .ces = &th_ces, .reorder = &th_reorder, .shifted = true },
     .{ .name = "tk", .cps = &tk_cps, .entries = &tk_entries, .ces = &tk_ces },
     .{ .name = "tn", .cps = &tn_cps, .entries = &tn_entries, .ces = &tn_ces },
     .{ .name = "to", .cps = &to_cps, .entries = &to_entries, .ces = &to_ces },
@@ -6467,18 +6840,61 @@ pub const all = [_]Tailoring{
     .{ .name = "yo", .cps = &yo_cps, .entries = &yo_entries, .ces = &yo_ces },
 };
 
+/// The other collation types (`-u-co-`) of the locales and of the root, sorted by name and type.
+pub const variants = [_]Tailoring{
+    .{ .name = "ar", .cps = &ar_compat_cps, .entries = &ar_compat_entries, .ces = &ar_compat_ces, .reorder = &ar_compat_reorder, .co = "compat" },
+    .{ .name = "de", .cps = &de_phonebk_cps, .entries = &de_phonebk_entries, .ces = &de_phonebk_ces, .co = "phonebk" },
+    .{ .name = "de-AT", .cps = &de_AT_phonebk_cps, .entries = &de_AT_phonebk_entries, .ces = &de_AT_phonebk_ces, .co = "phonebk" },
+    .{ .name = "es", .cps = &es_trad_cps, .entries = &es_trad_entries, .ces = &es_trad_ces, .co = "trad" },
+    .{ .name = "fi", .cps = &fi_trad_cps, .entries = &fi_trad_entries, .ces = &fi_trad_ces, .co = "trad" },
+    .{ .name = "ln", .cps = &ln_phonetic_cps, .entries = &ln_phonetic_entries, .ces = &ln_phonetic_ces, .co = "phonetic" },
+    .{ .name = "si", .cps = &si_dict_cps, .entries = &si_dict_entries, .ces = &si_dict_ces, .reorder = &si_dict_reorder, .co = "dict" },
+    .{ .name = "sv", .cps = &sv_trad_cps, .entries = &sv_trad_entries, .ces = &sv_trad_ces, .co = "trad" },
+    .{ .name = "vi", .cps = &vi_trad_cps, .entries = &vi_trad_entries, .ces = &vi_trad_ces, .co = "trad" },
+};
+
+/// The other collation types CLDR has for a locale (or the root) whose standard order is applied,
+/// but which are not built (`-u-co-` refuses them): name, type.
+pub const unbuilt_variants = [_][2][]const u8{
+    .{ "az", "search" },
+    .{ "bn", "trad" },
+    .{ "bs", "search" },
+    .{ "ca", "search" },
+    .{ "da", "search" },
+    .{ "de", "search" },
+    .{ "de", "eor" },
+    .{ "es", "search" },
+    .{ "fi", "search" },
+    .{ "fo", "search" },
+    .{ "gl", "search" },
+    .{ "hr", "search" },
+    .{ "is", "search" },
+    .{ "kl", "search" },
+    .{ "kn", "trad" },
+    .{ "no", "search" },
+    .{ "root", "search" },
+    .{ "root", "eor" },
+    .{ "se", "search" },
+    .{ "sk", "search" },
+    .{ "smn", "search" },
+    .{ "sr-Latn", "search" },
+    .{ "sv", "search" },
+    .{ "tr", "search" },
+};
+
+/// The collation types `-u-co-` may name: `standard` and the BCP 47 names of CLDR's other types.
+pub const collation_types = [_][]const u8{ "compat", "dict", "eor", "phonebk", "phonetic", "search", "standard", "trad" };
+
 /// Locales CLDR tailors with rules this module does not apply (the reason after each).
 pub const unsupported = [_][]const u8{
-    "cu", // [caseLevel on]
     "ja", // [strength 3]
     "ko", // Hanja after Hangul: large data, deferred until a consumer needs it
-    "th", // [alternate shifted]
     "zh", // default collation pinyin has no rules here
     "zh-Hant", // default collation stroke has no rules here
 };
 
 /// CLDR tailors these, but ICU 76 does not apply the tailoring: they sort as root here too (kk-Arab as kk).
-pub const not_in_icu = [_][]const u8{ "aa", "bal", "bal-Latn", "dz", "kk-Arab", "sa", "ssy", "vo", "wae" };
+pub const not_in_icu = [_][]const u8{ "aa", "bal", "bal-Latn", "cu", "dz", "kk-Arab", "sa", "ssy", "vo", "wae" };
 
 /// CLDR parentLocales that lead to a tailored locale: name, parent.
 pub const parents = [_][2][]const u8{

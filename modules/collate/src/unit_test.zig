@@ -181,7 +181,9 @@ const sample_words = [_][]const u8{
     "\u{4E00}", "\u{AC00}",        "e\u{301}",
     "\u{e9}",   "\u{1E9B}\u{323}", "x\u{0334}\u{0301}",
     "Zlín",
-    "zlin",     "ZLIN",
+    "zlin",     "ZLIN",            "a+b",
+    "a$b",      "a$12",            "\u{1C5}",
+    "\u{3B1}",  "\u{FF41}B",
 };
 
 test "numeric: numbers by value, whatever the script and the leading zeros" {
@@ -283,9 +285,20 @@ test "sort keys order like compare, at every strength and both alternates" {
     const gpa = testing.allocator;
     for ([_][]const u8{ "root", "cs", "hu", "lt", "es" }) |loc| {
         for ([_]collate.Strength{ .primary, .secondary, .tertiary, .quaternary, .identical }) |st| {
-            for ([_]collate.Options{ .{}, .{ .alternate = .shifted }, .{ .numeric = true }, .{ .alternate = .shifted, .numeric = true } }) |o| {
-                const alt = o.alternate;
-                const c = try Collator.init(if (std.mem.eql(u8, loc, "root")) "und" else loc, .{ .strength = st, .alternate = alt, .numeric = o.numeric });
+            const grek_digit = try collate.Reorder.init(&.{ "Grek", "digit" });
+            for ([_]collate.Options{
+                .{},
+                .{ .alternate = .shifted },
+                .{ .numeric = true },
+                .{ .alternate = .shifted, .numeric = true },
+                .{ .case_level = true },
+                .{ .case_level = true, .case_first = .upper, .alternate = .shifted },
+                .{ .alternate = .shifted, .max_variable = .currency, .numeric = true },
+                .{ .reorder = grek_digit, .numeric = true },
+            }, 0..) |opts, oi| {
+                var o = opts;
+                o.strength = st;
+                const c = try Collator.init(if (std.mem.eql(u8, loc, "root")) "und" else loc, o);
                 var keys: [sample_words.len][]u8 = undefined;
                 for (sample_words, 0..) |w, i| keys[i] = try c.sortKeyAlloc(gpa, w);
                 defer for (keys) |k| gpa.free(k);
@@ -293,7 +306,7 @@ test "sort keys order like compare, at every strength and both alternates" {
                     const by_cmp = c.compare(a, b);
                     const by_key = std.mem.order(u8, keys[i], keys[j]);
                     if (by_cmp != by_key) {
-                        std.debug.print("{s} {t} {t}: '{s}' vs '{s}': compare {t}, key {t}\n", .{ loc, st, alt, a, b, by_cmp, by_key });
+                        std.debug.print("{s} {t} options #{d}: '{s}' vs '{s}': compare {t}, key {t}\n", .{ loc, st, oi, a, b, by_cmp, by_key });
                         return error.TestUnexpectedResult;
                     }
                     try testing.expectEqual(by_cmp.invert(), c.compare(b, a));
