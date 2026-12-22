@@ -5,6 +5,12 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **ADDITIVE:** `Memory`, an in-memory store for the caller's own tests (go-keyring `MockInit`,
+  keyring-rs's mock credential): `Memory.init`, `deinit`, `store(io)`, `count`, and `fail` to make every call answer
+  an error. It has the limits and errors of the real stores and wipes what it drops; it keeps nothing past `deinit`
+  and protects nothing, and the docs say so. `Store` gains one field, `memory: ?*Memory = null`; a `Store`
+  written with field names compiles as before and takes the same path (no union arm, no required field).
+
 - **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** a deterministic fuzz harness (`src/fuzz_test.zig`, `SECRETSTORE_FUZZ`) of the D-Bus receive path, and a consumer example (`example/main.zig`).
 - **2026-12-21** — **NO CONSUMER-VISIBLE CHANGE:** tests from the whole-module mutation run; `src/testsock.zig` is a
   test-only fake bus on an abstract socket, imported from test blocks alone.

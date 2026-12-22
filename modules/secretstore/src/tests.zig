@@ -842,3 +842,157 @@ test "the limits are inclusive: the longest secret and id go on to the store" {
         try testing.expectError(error.Unavailable, store.delete(long));
     }
 }
+
+// ---- Memory: the store for a caller's tests ---------------------------------------------------
+
+test "Memory: put, get, replace, delete" {
+    var mem: secretstore.Memory = .init(gpa);
+    defer mem.deinit();
+    const store = mem.store(testing.io);
+    try testing.expectEqual(null, try store.get(gpa, id));
+    try testing.expectEqual(false, try store.delete(id));
+    try store.put(id, "label", "one");
+    const a = (try store.get(gpa, id)).?;
+    defer secretstore.free(gpa, a);
+    try testing.expectEqualStrings("one", a);
+    try store.put(id, "other label", "second, longer");
+    const b = (try store.get(gpa, id)).?;
+    defer secretstore.free(gpa, b);
+    try testing.expectEqualStrings("second, longer", b);
+    try testing.expectEqualStrings("one", a); // a result is the caller's own copy
+    try testing.expectEqual(1, mem.count());
+    try testing.expectEqual(true, try store.delete(id));
+    try testing.expectEqual(0, mem.count());
+    try testing.expectEqual(null, try store.get(gpa, id));
+    try testing.expectEqual(false, try store.delete(id));
+}
+
+test "Memory: two ids never meet, whatever they hold" {
+    var mem: secretstore.Memory = .init(gpa);
+    defer mem.deinit();
+    const store = mem.store(testing.io);
+    // the same bytes split at another place, and a swapped pair
+    const ids = [_]secretstore.Id{
+        .{ .service = "a", .account = "b:c" },
+        .{ .service = "a:b", .account = "c" },
+        .{ .service = "ab", .account = "c" },
+        .{ .service = "c", .account = "ab" },
+        .{ .service = "a", .account = "bc" },
+    };
+    for (ids, 0..) |x, i| try store.put(x, "l", &.{@as(u8, 'A') + @as(u8, @intCast(i))});
+    try testing.expectEqual(ids.len, mem.count());
+    for (ids, 0..) |x, i| {
+        const s = (try store.get(gpa, x)).?;
+        defer secretstore.free(gpa, s);
+        try testing.expectEqualSlices(u8, &.{@as(u8, 'A') + @as(u8, @intCast(i))}, s);
+    }
+    try testing.expectEqual(true, try store.delete(ids[1]));
+    try testing.expectEqual(ids.len - 1, mem.count());
+    for ([_]usize{ 0, 2, 3, 4 }) |i| {
+        const s = (try store.get(gpa, ids[i])).?;
+        secretstore.free(gpa, s);
+    }
+    try testing.expectEqual(null, try store.get(gpa, ids[1]));
+}
+
+test "Memory: the limits and errors of the real stores" {
+    var mem: secretstore.Memory = .init(gpa);
+    defer mem.deinit();
+    const store = mem.store(testing.io);
+    const long: [secretstore.max_id + 1]u8 = @splat('a');
+    for ([_]secretstore.Id{
+        .{ .service = "", .account = "a" },
+        .{ .service = "a", .account = "" },
+        .{ .service = "a\x00", .account = "b" },
+        .{ .service = "a", .account = "b\x00c" },
+        .{ .service = &long, .account = "a" },
+        .{ .service = "a", .account = &long },
+    }) |bad| {
+        try testing.expectError(error.BadId, store.get(gpa, bad));
+        try testing.expectError(error.BadId, store.put(bad, "l", "x"));
+        try testing.expectError(error.BadId, store.delete(bad));
+    }
+    const big: [secretstore.max_secret + 1]u8 = @splat('p');
+    try testing.expectError(error.BadSecret, store.put(id, "l", ""));
+    try testing.expectError(error.BadSecret, store.put(id, "l", &big));
+    try testing.expectEqual(0, mem.count());
+    // the longest secret and id are kept
+    try store.put(.{ .service = long[0..secretstore.max_id], .account = long[0..secretstore.max_id] }, "l", big[0..secretstore.max_secret]);
+    const s = (try store.get(gpa, .{ .service = long[0..secretstore.max_id], .account = long[0..secretstore.max_id] })).?;
+    defer secretstore.free(gpa, s);
+    try testing.expectEqual(secretstore.max_secret, s.len);
+}
+
+test "Memory.fail: a program can test what it does without a store" {
+    var mem: secretstore.Memory = .init(gpa);
+    defer mem.deinit();
+    const store = mem.store(testing.io);
+    try store.put(id, "l", "kept");
+    for ([_]secretstore.Error{ error.Unavailable, error.Locked, error.Dismissed, error.StoreFailed }) |e| {
+        mem.fail = e;
+        try testing.expectError(e, store.get(gpa, id));
+        try testing.expectError(e, store.put(id, "l", "x"));
+        try testing.expectError(e, store.delete(id));
+        // the checks of the arguments come first, as with a real store
+        try testing.expectError(error.BadSecret, store.put(id, "l", ""));
+        try testing.expectError(error.BadId, store.get(gpa, .{ .service = "", .account = "a" }));
+    }
+    mem.fail = null;
+    const s = (try store.get(gpa, id)).?; // nothing was changed meanwhile
+    defer secretstore.free(gpa, s);
+    try testing.expectEqualStrings("kept", s);
+}
+
+test "Memory: a failing allocator leaves no leak and no half-made entry" {
+    const run = struct {
+        fn f(a: std.mem.Allocator) !void {
+            var mem: secretstore.Memory = .init(a);
+            defer mem.deinit();
+            const store = mem.store(testing.io);
+            try store.put(id, "l", "first");
+            try store.put(id, "l", "second");
+            try store.put(.{ .service = "x", .account = "y" }, "l", "other");
+            const s = (try store.get(a, id)).?;
+            secretstore.free(a, s);
+            _ = try store.delete(id);
+        }
+    }.f;
+    try testing.checkAllAllocationFailures(gpa, run, .{});
+}
+
+test "Memory: concurrent callers" {
+    var mem: secretstore.Memory = .init(gpa);
+    defer mem.deinit();
+    const store = mem.store(testing.io);
+    const work = struct {
+        fn f(st: secretstore.Store, n: u8) void {
+            const own: secretstore.Id = .{ .service = "T", .account = &.{'a' + n} };
+            for (0..200) |_| {
+                st.put(own, "l", &.{n + 1}) catch @panic("put");
+                const s = (st.get(gpa, own) catch @panic("get")) orelse @panic("lost");
+                secretstore.free(gpa, s);
+            }
+        }
+    }.f;
+    var threads: [4]std.Thread = undefined;
+    for (&threads, 0..) |*t, i| t.* = try std.Thread.spawn(.{}, work, .{ store, @as(u8, @intCast(i)) });
+    for (threads) |t| t.join();
+    try testing.expectEqual(4, mem.count());
+}
+
+test "Memory: what is replaced, deleted or dropped is wiped" {
+    try freedBytesVisible();
+    var spy: Spy = .{ .secret_text = secret_text };
+    var mem: secretstore.Memory = .init(spy.allocator());
+    const store = mem.store(testing.io);
+    // the secret of the first put is overwritten by a longer one
+    try store.put(id, "l", "x" ++ secret_text ++ "y");
+    try store.put(id, "l", "replaced");
+    try testing.expectEqual(0, spy.leaked);
+    try store.put(id, "l", "x" ++ secret_text ++ "y");
+    try testing.expectEqual(true, try store.delete(id));
+    try testing.expectEqual(0, spy.leaked);
+    try store.put(id, "l", "x" ++ secret_text ++ "y");
+    mem.deinit();
+    try testing.expectEqual(0, spy.leaked);
+}
