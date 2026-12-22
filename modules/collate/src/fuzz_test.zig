@@ -14,7 +14,8 @@
 //!     arguments reverses the answer, and on a triple `<=` and `==` are
 //!     transitive (and `<` with either);
 //!   - a difference at a coarser strength survives every finer strength (the
-//!     level that decides is the first that differs);
+//!     level that decides is the first that differs; under `case_level` not
+//!     from primary strength, whose case level comes before the secondary one);
 //!   - the sort key orders as `compare` does (`std.mem.order` over the keys),
 //!     `sortKeyAlloc` writes the same bytes, `lessThan` and `equal` are
 //!     `compare`'s `.lt` and `.eq`;
@@ -298,8 +299,11 @@ pub fn fuzzCompare(comptime S: type, src: *S, gpa: std.mem.Allocator) anyerror!v
     if (ab == .eq and !std.mem.eql(u8, a, b)) mark(.tie_between_different_bytes);
     if (c.lessThan(a, b) != (ab == .lt) or c.equal(a, b) != (ab == .eq)) return error.LessThanOrEqualDisagree;
 
-    // a coarser difference survives every finer strength
+    // a coarser difference survives every finer strength. Not from primary strength under
+    // `case_level`: there the case level follows the primary one, at the other strengths the
+    // secondary one, so "á" < "A" at primary and > at secondary strength, as in ICU
     for (strengths) |other| {
+        if (opts.case_level and (other == .primary or strength == .primary)) continue;
         var oo = opts;
         oo.strength = other;
         const oc = c.withOptions(oo);

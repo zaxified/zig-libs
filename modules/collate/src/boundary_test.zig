@@ -118,6 +118,9 @@ test "sort key layout: weights per level, zero separators, identical level appen
         .{ root.withOptions(.{ .strength = .quaternary, .alternate = .shifted }), 14 + 2 + 3 },
         .{ root.withOptions(.{ .strength = .identical }), 14 + 2 + 3 },
         .{ root.withOptions(.{ .strength = .identical, .alternate = .shifted }), 14 + 2 + 3 + 3 + 3 },
+        // the case level: one byte per element, between the secondary and the tertiary level
+        .{ root.withOptions(.{ .strength = .primary, .case_level = true }), 3 + 3 + 1 },
+        .{ root.withOptions(.{ .case_level = true }), 3 + 3 + 3 + 3 + 1 + 1 + 2 },
     };
     for (cases) |c| {
         const key = try c[0].sortKeyAlloc(gpa, "a");
@@ -129,6 +132,13 @@ test "sort key layout: weights per level, zero separators, identical level appen
     defer gpa.free(t);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, t[3..6]);
     try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, t[9..12]);
+    // the case level of a lowercase letter is 1, after a primary separator; uppercase is 3
+    const cl = try root.withOptions(.{ .strength = .primary, .case_level = true }).sortKeyAlloc(gpa, "a");
+    defer gpa.free(cl);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 1 }, cl[3..]);
+    const cu = try root.withOptions(.{ .strength = .primary, .case_level = true }).sortKeyAlloc(gpa, "A");
+    defer gpa.free(cu);
+    try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 3 }, cu[3..]);
     // nothing to weigh: only the separators
     const e = try root.sortKeyAlloc(gpa, "");
     defer gpa.free(e);
@@ -456,4 +466,10 @@ test "collation variants: -u-co- along the locale's chain, the unbuilt ones refu
         try testing.expectError(error.UnsupportedLocale, Collator.init(name, .{}));
     // variants keep their locale's settings and take the options
     try testing.expectEqual(Order.eq, (try Collator.init("de-u-co-phonebk-ks-level1", .{})).compare("\u{C4}", "ae"));
+}
+
+test "Reorder.init: codes longer than any group code are refused, not read past" {
+    try testing.expectError(error.InvalidReorder, collate.Reorder.init(&.{"latnlatnx"}));
+    try testing.expectError(error.InvalidReorder, collate.Reorder.init(&.{ "Grek", "currencyx" }));
+    _ = try collate.Reorder.init(&.{ "currency", "LATN" });
 }

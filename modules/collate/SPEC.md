@@ -6,9 +6,9 @@
 
 **Scope:** core — ICU 76 (the collations of the pinned PostgreSQL image), compared with ICU4X `icu_collator`, Rust `feruca`, Go `golang.org/x/text/collate` and Zig `later` (surveyed 2026-12-21 from their documentation and READMEs; ICU's answers through PostgreSQL). Everything ICU 76 does for 97 CLDR locales and root, with every option a sorted list or a lookup needs (strength, alternate with max variable, case level, case first, backwards, numeric, a script order); the collation variants a business list asks for (phonebook German, traditional Spanish …); what is missing (CJK, the `search`, `eor` and Bengali/Kannada traditional variants) is under Backlog.
 
-**Audit:** review 2026-12-17 · mutation 2026-12-22 (427/495, 68 eq) · src 31226497a8e77968
+**Audit:** review 2026-12-17 · mutation 2026-12-22 (499/581, 82 eq) · src 7c0de6e0ef1a95c9
 
-**Hardening:** fuzz 2026-12-18 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
+**Hardening:** fuzz 2026-12-22 (40,000-run driver verdict clean, COLLATE_FUZZ `collate-compare`, now with `case_level`, `max_variable` and `reorder`: total preorder, key order = compare, canonical equivalence, ill-formed UTF-8 as U+FFFD) · ct n/a — the order of public strings is not secret
 
 **Performance:** not measured
 
@@ -216,7 +216,7 @@ checks 17 tags the module refuses: 11 that ICU refuses too (`kr-others`, a group
 also checks that ICU really tailors every locale the module tailors (with pairs that show a setting
 below the primary level: côte/coté, A/a, йа/иб). Its first run on 2026-12-21 found the identical
 level's U+FFFE (fixed: ICU's `compareNFDIter` puts it before every code point). The 2026-12-21 unit
-test `src/settings_test.zig` holds 293 pairs (204 before 2026-12-22) whose order was asked of the same ICU (the recipe:
+test `src/settings_test.zig` holds 299 pairs (204 before 2026-12-22) whose order was asked of the same ICU (the recipe:
 `tools/cldr_gen/settings_cases.py`). A hand mutant (discontiguous
 contractions off) was caught by both the unit tests and the oracle.
 
@@ -246,7 +246,7 @@ left out instead.
 
 - `scripts/modtest collate` — Czech order, locale names, strengths, shifted, implicit weights,
   ill-formed input, long mark runs, sort keys = compare over 5 locales × 5 strengths × 2
-  alternates, the CLDR conformance samples; `src/settings_test.zig` (generated, 293 pairs with ICU's
+  alternates, the CLDR conformance samples; `src/settings_test.zig` (generated, 299 pairs with ICU's
   order: `[reorder]` in 45 locales incl. the special groups, Han, Tangut, unassigned and a
   `[before 1]` that stays in its group, `[suppressContractions]`, case first upper/lower/off with
   mixed case and tertiary elements, backwards accents with U+FFFE segments and a segment longer than
@@ -268,7 +268,8 @@ left out instead.
   (`collate-compare`): strings from raw bytes, tricky fragments and a pool with canonically equivalent
   spellings, under random locale, strength, alternate (or the locale's), `max_variable`, `case_level`,
   `reorder`, `numeric`, `case_first` and `backwards`; oracle = UTS #10 properties (`compare` is a total
-  preorder, a coarser difference survives finer strengths, sort-key order = `compare`, canonical equivalence,
+  preorder, a coarser difference survives finer strengths (under `case_level` not from or to primary
+  strength, whose case level follows the primary one directly, as in ICU), sort-key order = `compare`, canonical equivalence,
   ill-formed UTF-8 = U+FFFD per maximal subpart by a WHATWG reference decoder, ASCII case no primary difference,
   leading zeros without effect under `numeric`).
 - `zig build example-collate` — a consumer example (`example/main.zig`, CONVENTIONS §7.2).
@@ -290,7 +291,6 @@ left out instead.
   6 mutants in one ReleaseSafe schemata build, 6 killed, 0 open: no parent list, `-` read as `_`, the tailoring match and
   the unsupported check skipped, a step of one byte, U+FFFD for every scalar. No new test was needed.
 - **Delta mutation 2026-12-21 (the CLDR settings: the backwards paths of `compare` and `sortKey`, `Backwards`,
-- **Source re-pin 2026-12-22 (no run):** the only change under `src/` since that run is the `SPDX-License-Identifier` line added on top of the generated `settings_test.zig` (a comment); counts and date unchanged.
   `nextSecondary`, `reordered`, `cased`, `ceCase`, `widenS`, `fromRoot`, `suppressed` and its two callers,
   `identicalWeight`, the `kf`/`kb` arms of `applyKeyword`, `weight`'s case and reorder steps):** 53 mutants in one
   ReleaseSafe schemata build, 49 killed (2 of them loops that cannot end), 4 equivalent, 0 open. A first run left 12
@@ -303,6 +303,7 @@ left out instead.
   data) and of `longestKeyFrom` (cost only: `lookup` refuses the same contraction), and the common secondary of the
   first element of an implicit weight and of a number (their primaries belong to them alone, so the secondary meets
   only its twin or a mark's, which is above both values).
+- **Source re-pin 2026-12-22 (no run):** the only change under `src/` since that run is the `SPDX-License-Identifier` line added on top of the generated `settings_test.zig` (a comment); counts and date unchanged.
 - **Delta mutation 2026-12-22 (`[before 2]`, `[last secondary ignorable]`, Pattern_White_Space and the long
   primary gap: the generator, and `Queue.compact` again):** the generator's new paths carry 31 mutants switched by
   an environment variable in a copy of `gen.py`; each was run once, and its tables, where they differ from the
@@ -318,6 +319,28 @@ left out instead.
   element's value, the base of ar's tertiary elements, which ar alone uses); and `compact`, which moves only the
   key's first code point when a key that starts with a mark reaches the next segment, a code point `refill` has
   read and consumes (the data test now admits two-code-point keys such as U+1037 U+1038 and holds that bound).
+- **Delta mutation 2026-12-22 (ICU's attributes and the collation variants: `Reorder.init` and its group
+  merge, `reordered`, `variableTop`, `isVariable`, `caseWeight`, the case level in `compare` and `sortKey`, the
+  `case_first`/`case_level` interplay in `Iter.init`, `resolve`/`resolveVariant`/`unbuilt`, the `co`/`kc`/`kr`/`kv`
+  arms of `applyKeyword`, `longType`; the generator's unassigned group, `[alternate shifted]`, `[reorder]` with the
+  special groups, the variant list and `unbuilt_variants`):** 68 run-time mutants and 18 generator mutants (switched
+  in a copy of `gen.py`; the changed tables chosen at run time, as on 2026-12-22 above), in two ReleaseSafe schemata
+  builds: 86 mutants, 72 killed (3 of them by the generator's own assert), 14 equivalent, 0 open. A first run left
+  17 alive; new tests killed 7: ICU-answered pairs in `settings_test.zig` (case level at primary strength with
+  `kk`, a number of 15 digits under `kv-symbol`, Zzzz before Latin against U+10FFFD, `kr-hant` against Latin,
+  U+20C0 and the longest number under `kr-latn-digit`), the case-level bytes of the sort key, codes longer than any
+  group code, and a `Reorder.init` test that checks 4 000 random code lists group by group against ICU's
+  `makeReorderRanges`. One check was redundant and removed (`resolveVariant`'s `co` test: `applyKeyword` and
+  `longType` give no other type). The equivalents: the group merge with different shifts, of non-adjacent ranges
+  and of identity moves (an exhaustive probe over every list of one or two codes and 200 000 random lists of three
+  to eight changed no group's place); the variable tops of space (no primary lies after the last space one in its
+  gap) and currency (a one-digit number's digit element orders as its count did); `p > var_lo` (no primary with a
+  secondary equals it); `case_first` kept under `case_level` and a case weight for primary-only elements at primary
+  strength (equal cases, or elements that meet only their own kind, by then); the number bound one lower (254
+  digits map to the zero primary's byte either way); and four generator guards no built rule reaches (Zzzz or
+  `others` in a CLDR `[reorder]`, merges with different shifts, `[last primary ignorable]`, used by search only).
+  The fuzz driver's first run found that a difference at primary strength under `case_level` need not survive
+  finer strengths (ICU: "á" < "A" at level1-kc, > at level2-kc); the property now skips that case.
 - `tools/cldr_gen/fetch.sh 46` then `zig build interop-collate` — the oracle above.
 - `python3 -I tools/cldr_gen/gen.py --cldr … --ucd … -check src` — the generated files are current.
 - `python3 -I tools/cldr_gen/settings_cases.py --psql '…'` — regenerates `src/settings_test.zig`

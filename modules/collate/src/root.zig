@@ -490,11 +490,9 @@ fn resolve(name: []const u8, co: ?[]const u8) Error!?*const tl.Tailoring {
     return null;
 }
 
+/// `co` is one of `tl.collation_types` (`applyKeyword` and `longType` give no other).
 fn resolveVariant(name: []const u8, co: []const u8) Error!?*const tl.Tailoring {
     const eql = std.mem.eql;
-    for (tl.collation_types) |t| {
-        if (eql(u8, t, co)) break;
-    } else return error.UnsupportedLocale;
     var fb: localeid.Fallback = .init(name, '-', &tl.parents);
     while (fb.next()) |tag| {
         for (&tl.variants) |*t| if (eql(u8, t.name, tag) and eql(u8, t.co, co)) return t;
@@ -1381,4 +1379,82 @@ test {
     _ = @import("boundary_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("settings_test.zig");
+}
+
+test "Reorder.init: every group lands where ICU's makeReorderRanges puts it" {
+    // random lists of group codes and Zzzz; the expected place of each group is computed group by
+    // group (specials not named, the names before Zzzz, the rest in root order, the names after
+    // Zzzz), then each group's first and last primary must map there through the merged moves
+    var prng: std.Random.DefaultPrng = .init(0xC011A7E);
+    const r = prng.random();
+    const n_groups = rt.groups.len;
+    var tested: usize = 0;
+    for (0..4000) |_| {
+        var codes: [6][]const u8 = undefined;
+        const n = r.intRangeAtMost(usize, 1, codes.len);
+        for (codes[0..n]) |*c| c.* = if (r.uintLessThan(u8, 6) == 0) "Zzzz" else rt.group_codes[r.uintLessThan(usize, rt.group_codes.len)].code;
+        const ro = Reorder.init(codes[0..n]) catch continue;
+        tested += 1;
+        var named: [n_groups]bool = @splat(false);
+        var order: [n_groups]u8 = undefined;
+        var k: usize = 0;
+        for (0..2) |pass| {
+            var after_zzzz = false;
+            for (codes[0..n]) |c| {
+                if (std.ascii.eqlIgnoreCase(c, "zzzz")) {
+                    after_zzzz = true;
+                    continue;
+                }
+                const g = Reorder.groupOf(c).?;
+                named[g] = true;
+                if (after_zzzz == (pass == 1)) {
+                    if (pass == 0) {
+                        order[k] = g;
+                        k += 1;
+                    }
+                }
+            }
+            if (pass == 0) {
+                // the specials not named go first: shift the named ones up
+                var specials: [special_groups]u8 = undefined;
+                var ns: usize = 0;
+                for (0..special_groups) |g| if (!named[g]) {
+                    specials[ns] = @intCast(g);
+                    ns += 1;
+                };
+                std.mem.copyBackwards(u8, order[ns .. ns + k], order[0..k]);
+                @memcpy(order[0..ns], specials[0..ns]);
+                k += ns;
+                for (special_groups..n_groups) |g| if (!named[g]) {
+                    order[k] = @intCast(g);
+                    k += 1;
+                };
+            } else {
+                var after = false;
+                for (codes[0..n]) |c| {
+                    if (std.ascii.eqlIgnoreCase(c, "zzzz")) {
+                        after = true;
+                    } else if (after) {
+                        order[k] = Reorder.groupOf(c).?;
+                        k += 1;
+                    }
+                }
+            }
+        }
+        try std.testing.expectEqual(n_groups, k);
+        var at: u32 = rt.groups[0].lo;
+        for (order[0..k]) |g| {
+            const grp = rt.groups[g];
+            for ([_]u16{ grp.lo, grp.hi }) |p| {
+                var mapped: u32 = p;
+                for (ro.slice()) |m| if (p >= m.lo and p <= m.hi) {
+                    mapped = @as(u32, p) - m.lo + m.to;
+                    break;
+                };
+                try std.testing.expectEqual(at + (p - grp.lo), mapped);
+            }
+            at += @as(u32, grp.hi) - grp.lo + 1;
+        }
+    }
+    try std.testing.expect(tested > 1000);
 }
