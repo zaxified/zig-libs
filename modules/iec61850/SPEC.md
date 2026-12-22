@@ -6,7 +6,7 @@
 
 **Scope:** core — libiec61850 v1.6.2.1 (surveyed 2026-09-30)
 
-**Audit:** review 2026-09-10 · mutation 2026-12-22 (2370/2470, 99 eq) · src a85d47cfa87698b7
+**Audit:** review 2026-09-10 · mutation 2026-12-22 (2371/2470, 99 eq) · src 572fa5ab9e0e5f6d
 
 **Hardening:** fuzz 2026-10-10 (200,000-run budget per harness clean, IEC61850_FUZZ) · ct n/a — no authentication in scope (keyword review, 2026-10-07) · panic 2026-12-22 (sweep of every pub entry point: scl.resolve work and memory are bounded (a ~1 KiB SCL document with a fanned-out DAG type graph used 3 GB and minutes), TooLarge is returned beyond max_nodes)
 
@@ -411,7 +411,7 @@ allocation-free.
 
 - **No-panic sweep 2026-12-22.** Every pub entry point of `ber`, `tpkt`, `cotp`, `session`, `presentation`, `acse`, `mms`, `mmsdata`, `scl`, `sclwrite`, `control`, `server`, `client`, `reporting`, `report`, `logging`, `settinggroups`, `goose`, `sv`, `publisher`, `subscriber`, `redundancy` and `transport` read against the sweep's list. The wire decoders were already safe (BER length and depth bounds, the fuzz harness). One HIGH finding, unbounded memory and time from a small input: `scl.resolve` walked the data-type templates as a tree, not a graph. `collectFcs` recursed into every sub-data-object without remembering which types it had seen, and `emit` created one model node per path, so a DAG of types in which every type refers to the next one several times (10 levels with 6 references, a document of about 1 KiB) cost 6^10 calls per data object and, with the node tree, several GB: the pre-fix test reached 3.3 GB resident after almost three minutes and was killed. `collectFcs` memoises the types it has visited (a type reached again with no more depth budget is skipped), and `emit` stops with `error.TooLarge` (a member of `Error` that was never returned) at `scl.max_nodes` (2^20) model nodes. Tests named `sweep: ...` in `scl.zig` fail without the fix.
 
-- **Delta mutation 2026-12-22:** 5 mutants over the sweep diff (`scl.zig`: the memo skip dropped, `<` and `>=` instead of `<=`; the `max_nodes` check dropped and `>` instead of `>=`): 1 killed (the `max_nodes` check), 3 equivalent (result-identical, cost only: the memo skip dropped, `<`; the one-node boundary of `>`), 1 open: `>=` instead of `<=` in the memo, which skips a revisit with less depth budget left; the added test (`a short path to a type does not hide the depth limit on a long path`) passes with the mutant because the depth error is raised by another walk too. Not proven equivalent; the test that isolates it is still to be written. The card carries the cumulative score.
+- **Delta mutation 2026-12-22:** 5 mutants over the sweep diff (`scl.zig`: the memo skip dropped, `<` and `>=` instead of `<=`; the `max_nodes` check dropped and `>` instead of `>=`): 2 killed (the `max_nodes` check; `>=` instead of `<=` in the memo, which skips a revisit with less depth budget left and so hides the depth error of a longer path to a type: killed by `a short path to a type does not hide the depth limit on a long path`, a 13-type path where `collectFcs` is the only walk that reaches the limit), 3 equivalent (result-identical, cost only: the memo skip dropped, `<`; the one-node boundary of `>`), 0 open. The card carries the cumulative score.
 
 ## Open
 

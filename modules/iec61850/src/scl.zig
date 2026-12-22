@@ -3718,8 +3718,8 @@ test "sweep: a type reached by a short and by a long path is walked for both, na
 
 test "sweep: a short path to a type does not hide the depth limit on a long path to it" {
     const a = testing.allocator;
-    // D0 reaches T directly (12 - 1 = 11 left, the 4-type tail below it fits) and at the end of an 8-type chain
-    // (3 left, the tail runs out): the second walk must not be skipped because the first one had more budget.
+    // D0 reaches T directly (11 left, the 4-type tail below it fits) and at the end of an 8-type chain
+    // (3 left, the 13th type of the path has none): the second walk must not be skipped because the first one had more budget.
     var types: std.ArrayList(u8) = .empty;
     defer types.deinit(a);
     try types.appendSlice(a, "<DOType id=\"D0\"><SDO name=\"a\" type=\"T\"/><SDO name=\"b\" type=\"C1\"/></DOType>");
@@ -3731,8 +3731,7 @@ test "sweep: a short path to a type does not hide the depth limit on a long path
         }
     }
     try types.appendSlice(a, "<DOType id=\"T\"><SDO name=\"n\" type=\"U1\"/></DOType><DOType id=\"U1\"><SDO name=\"n\" type=\"U2\"/></DOType>" ++
-        "<DOType id=\"U2\"><SDO name=\"n\" type=\"U3\"/></DOType><DOType id=\"U3\"><SDO name=\"n\" type=\"U4\"/></DOType>" ++
-        "<DOType id=\"U4\"><DA name=\"v\" bType=\"BOOLEAN\" fc=\"ST\"/></DOType>");
+        "<DOType id=\"U2\"><SDO name=\"n\" type=\"U3\"/></DOType><DOType id=\"U3\"><DA name=\"v\" bType=\"BOOLEAN\" fc=\"ST\"/></DOType>");
     const text = try std.fmt.allocPrint(a,
         \\<SCL xmlns="http://www.iec.ch/61850/2003/SCL"><IED name="TESTIED"><AccessPoint name="AP1"><Server>
         \\<LDevice inst="LD"><LN lnClass="GGIO" lnType="T1" inst="1"/></LDevice></Server></AccessPoint></IED>
