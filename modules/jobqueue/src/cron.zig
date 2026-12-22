@@ -96,14 +96,15 @@ pub const Cron = struct {
                 t += 60;
                 continue;
             }
-            return @as(i64, @intCast(t)) * std.time.ns_per_s;
+            // Past the last nanosecond an `i64` holds there is no next run.
+            return std.math.mul(i64, @intCast(t), std.time.ns_per_s) catch null;
         }
     }
 
     /// True when `at_ns` falls in a minute this expression fires in.
     pub fn matches(self: Cron, at_ns: i64) bool {
-        const minute_start = @divFloor(at_ns, ns_per_min) * ns_per_min;
-        const n = self.next(minute_start - 1) orelse return false;
+        const minute_start = std.math.mul(i64, @divFloor(at_ns, ns_per_min), ns_per_min) catch return false;
+        const n = self.next(minute_start -| 1) orelse return false;
         return n == minute_start;
     }
 };

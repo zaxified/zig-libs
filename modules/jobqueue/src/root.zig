@@ -499,7 +499,6 @@ pub const Queue = struct {
     /// Open (or create) the queue at `path` on the given `kv` `Storage`,
     /// replaying the log to rebuild the whole in-memory index.
     pub fn open(gpa: Allocator, store: kv.Storage, path: []const u8, options: Options) !Queue {
-        std.debug.assert(options.backoff_factor >= 1.0 and std.math.isFinite(options.backoff_factor));
         var self = Queue{
             .gpa = gpa,
             .db = try kv.Db.open(gpa, store, path, .{}),
@@ -514,6 +513,10 @@ pub const Queue = struct {
             .dlq = .empty,
             .next_id = 1,
         };
+        // A factor below 1, infinite or NaN means no growth: a shrinking or
+        // non-finite one would reach the float-to-integer conversion.
+        const factor = options.backoff_factor;
+        if (!(factor >= 1.0 and std.math.isFinite(factor))) self.opts.backoff_factor = 1.0;
         errdefer self.db.close();
         errdefer self.freeIndex();
         try self.recover();
@@ -535,7 +538,6 @@ pub const Queue = struct {
         if (payload.len > self.opts.max_payload) return Error.PayloadTooLarge;
         if (job_type.len > max_field_len or opts.partition.len > max_field_len or opts.unique_key.len > max_field_len)
             return Error.FieldTooLarge;
-        std.debug.assert(opts.max_attempts >= 1);
         const id = self.next_id;
         const wall = self.wall.now();
         if (opts.unique_key.len != 0 and self.keyHeld(opts.unique_key, wall)) return UniqueError.DuplicateJob;
@@ -551,7 +553,8 @@ pub const Queue = struct {
             .priority = opts.priority,
             .state = .ready,
             .attempts = 0,
-            .max_attempts = opts.max_attempts,
+            // 0 would persist a record that `open` refuses as corrupt.
+            .max_attempts = @max(1, opts.max_attempts),
             .run_at_ns = run_at,
             .lease_epoch = 0,
         };
@@ -824,11 +827,16 @@ pub const Queue = struct {
         var it = self.dlq.keyIterator();
         while (it.next()) |id_ptr| {
             const job = self.jobs.get(id_ptr.*).?;
+            const job_type = try gpa.dupe(u8, job.job_type);
+            errdefer gpa.free(job_type);
+            const payload = try gpa.dupe(u8, job.payload);
+            errdefer gpa.free(payload);
+            const partition = try gpa.dupe(u8, job.partition);
             list[n] = .{
                 .id = @fromBackingInt(@intCast(job.id)),
-                .job_type = try gpa.dupe(u8, job.job_type),
-                .payload = try gpa.dupe(u8, job.payload),
-                .partition = try gpa.dupe(u8, job.partition),
+                .job_type = job_type,
+                .payload = payload,
+                .partition = partition,
                 .attempts = job.attempts,
             };
             n += 1;
@@ -1125,6 +1133,9 @@ pub const Queue = struct {
         const uq_len: u32 = if (v2) std.mem.readInt(u32, buf[31..35], .little) else 0;
         // A version-2 record exists only for a non-empty key.
         if (v2 and uq_len == 0) return Error.CorruptRecord;
+        // `enqueue` caps the three names, and a caller copies `Lease.partition`
+        // into a buffer of that size.
+        if (@max(jt_len, part_len, uq_len) > max_field_len) return Error.CorruptRecord;
         const until: i64 = if (v3) std.mem.readInt(i64, buf[35..43], .little) else 0;
         if (v3 and until <= 0) return Error.CorruptRecord;
         // What this module writes: max_attempts ≥ 1 (asserted at enqueue), a
@@ -1172,11 +1183,27 @@ pub const Queue = struct {
     fn recover(self: *Queue) !void {
         if (try self.db.get(self.gpa, meta_key)) |v| {
             defer self.gpa.free(v);
-            if (v.len == 8) self.next_id = std.mem.readInt(u64, v[0..8], .little);
+            // Ignoring it would restart the ids at 1, over live jobs.
+            if (v.len != 8) return Error.CorruptRecord;
+            self.next_id = std.mem.readInt(u64, v[0..8], .little);
         }
         const wall_now = self.wall.now();
-        var id: u64 = 1;
-        while (id < self.next_id) : (id += 1) {
+        // The records that exist, in id order: the counter is stored data, and
+        // walking `1..next_id` would let a damaged one stall `open` forever.
+        var listed = try self.db.keys(self.gpa, "j/");
+        defer listed.deinit(self.gpa);
+        var ids: std.ArrayListUnmanaged(u64) = .empty;
+        defer ids.deinit(self.gpa);
+        for (listed.keys) |k| {
+            const n = std.fmt.parseInt(u64, k[2..], 10) catch continue;
+            var kb: [24]u8 = undefined;
+            // Only the spelling `jobKey` writes; an id at or past the counter is
+            // an enqueue that never completed.
+            if (n == 0 or n >= self.next_id or !std.mem.eql(u8, k, jobKey(&kb, n))) continue;
+            try ids.append(self.gpa, n);
+        }
+        std.mem.sort(u64, ids.items, {}, std.sort.asc(u64));
+        for (ids.items) |id| {
             var kb: [24]u8 = undefined;
             const val = (try self.db.get(self.gpa, jobKey(&kb, id))) orelse continue;
             defer self.gpa.free(val);
@@ -2951,4 +2978,120 @@ inline fn strRepeat(comptime s: []const u8, comptime n: usize) *const [s.len * n
         break :blk (flat ++ [_:0]u8{})[0 .. s.len * n :0].*;
     };
     return &rep_result;
+}
+
+// -- no-panic sweep ----------------------------------------------------------
+
+test "sweep: deadLetterList leaks nothing when an allocation fails" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    var q = try h.openQueue();
+    defer q.close();
+    for (0..2) |_| {
+        _ = try q.enqueue("t", "payload", .{ .partition = "p", .max_attempts = 1 });
+        const lease = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+        try q.nack(lease, .{});
+    }
+    const run = struct {
+        fn f(gpa: Allocator, queue: *Queue) !void {
+            Queue.freeDeadLetterList(gpa, try queue.deadLetterList(gpa));
+        }
+    }.f;
+    try testing.checkAllAllocationFailures(testing.allocator, run, .{&q});
+}
+
+test "sweep: an id counter of the wrong length is refused" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{});
+        try q.db.put(meta_key, "abc");
+    }
+    try testing.expectError(Error.CorruptRecord, h.openQueue());
+}
+
+test "sweep: a stored partition over max_field_len is a corrupt record" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{});
+        var rec: [rec_fixed + max_field_len + 1]u8 = @splat(0);
+        rec[0] = rec_version;
+        std.mem.writeInt(u32, rec[7..11], 5, .little);
+        std.mem.writeInt(u32, rec[23..27], max_field_len + 1, .little);
+        var kb: [24]u8 = undefined;
+        try q.db.put(jobKey(&kb, 1), &rec);
+    }
+    try testing.expectError(Error.CorruptRecord, h.openQueue());
+}
+
+test "sweep: cron next and matches take any i64 time" {
+    const c = try Cron.parse("* * * * *");
+    try testing.expectEqual(@as(?i64, null), c.next(std.math.maxInt(i64)));
+    try testing.expect(c.matches(std.math.maxInt(i64))); // its minute starts in range
+    try testing.expect(!c.matches(std.math.minInt(i64)));
+}
+
+test "sweep-panic: max_attempts 0 counts as 1 and the queue reopens" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{ .max_attempts = 0 });
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    const lease = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+    try q.nack(lease, .{});
+    try testing.expectEqual(@as(usize, 1), q.deadLetterCount());
+}
+
+test "sweep-panic: a backoff factor below 1 or not a number counts as 1" {
+    for ([_]f64{ -2.0, 0.5, std.math.nan(f64), std.math.inf(f64) }) |factor| {
+        var h: Harness = undefined;
+        h.init();
+        defer h.deinit();
+        var q = try Queue.open(testing.allocator, h.sim.storage(), "jq", .{
+            .wall_clock = h.wall.clock(),
+            .mono_clock = h.mono.clock(),
+            .backoff_base_ns = 1000,
+            .backoff_factor = factor,
+        });
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{});
+        for (0..2) |_| {
+            const lease = (try q.dequeue(.{ .visibility_timeout_ns = one_ms })).?;
+            try q.nack(lease, .{});
+            h.wall.advance(1000);
+        }
+        try testing.expectEqual(@as(usize, 1), q.readyCount());
+        // No growth: the second backoff was the base again, so the job is due.
+        try testing.expect((try q.dequeue(.{ .visibility_timeout_ns = one_ms })) != null);
+    }
+}
+
+test "sweep-hang: a huge id counter is not walked id by id" {
+    var h: Harness = undefined;
+    h.init();
+    defer h.deinit();
+    {
+        var q = try h.openQueue();
+        defer q.close();
+        _ = try q.enqueue("t", "a", .{});
+        var nb: [8]u8 = undefined;
+        std.mem.writeInt(u64, &nb, std.math.maxInt(u64) - 1, .little);
+        try q.db.put(meta_key, &nb);
+    }
+    var q = try h.openQueue();
+    defer q.close();
+    try testing.expectEqual(@as(usize, 1), q.totalCount());
 }

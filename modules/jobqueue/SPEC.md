@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-10-04 · mutation 2026-12-15 (242/255, 13 eq) · src 9f176d5ef0a49258
 
-**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — job persistence (keyword review, 2026-10-07)
+**Hardening:** fuzz n/a — no fuzz obligation under check-fuzz (initial v2 fill, not reviewed) · ct n/a — job persistence (keyword review, 2026-10-07) · panic 2026-12-22 (corrupt store state refused or bounded; `max_attempts` and `backoff_factor` clamped, not asserted)
 
 **Performance:** not measured
 
@@ -232,9 +232,23 @@ deterministic.
 
 **Kept copy (duplicate-code #26):** `computeBackoff` stays beside `resilience.Retry.nextDelay`: it works in nanoseconds (tests and SimStorage runs use sub-millisecond bases) where `Retry` is millisecond-granular, and its full-jitter draw is `uintAtMost(0..capped)` while `Retry` scales 64 random bits, so sharing would change the delay values.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`WallClock.now`, `MonoClock.now`, `Queue.open` / `close` / `enqueue` /
+`dequeue` / `ack` / `nack` / `release` / `extendLease` / `cancel` / `requeueDead` / `status` / `findUnique` /
+`reapExpiredLeases` / `deadLetterCount` / `deadLetterList` / `freeDeadLetterList` / the counters, `Cron.parse` /
+`next` / `matches`) was read for `assert` / `unreachable` on caller or stored values, casts, clock arithmetic,
+allocation failure and trust in stored records. The remaining `assert` (`computeBackoff`, attempt at least 1) and
+`unreachable` (`jobKey`, a fixed buffer) are internal. Fixed (all MED unless said): `deadLetterList` leaked the
+strings of the entry in flight on allocation failure; `max_attempts` 0 was an `assert`, and in ReleaseFast wrote a
+record that made every later `open` fail; an id counter of the wrong length was ignored (ids restarted over live
+jobs) and a huge one made `open` walk it id by id, so recovery now reads the `j/` keys that exist; a stored name over
+`max_field_len` was accepted, though a consumer may copy `Lease.partition` into a buffer of that size;
+`backoff_factor` below 1 or non-finite was an `assert` (now 1.0); (LOW) `Cron.next` / `matches` overflowed at the
+ends of `i64`.
+
 ## Backlog / deferred
 
-None open.
+- **No-panic sweep 2026-12-22 (LOW, not fixed): a payload over 4 GiB** — with `Options.max_payload` raised past `maxInt(u32)`, the record length field cannot hold it (`encodeJob` casts).
+- **No-panic sweep 2026-12-22 (LOW, not fixed): an id counter lower than a live id** — is taken as written: the records at and past it are skipped as incomplete enqueues and later overwritten.
 
 ## Roadmap
 
