@@ -255,9 +255,19 @@ pub const TypeBitMap = struct {
             while (true) {
                 if (it.bit >= @as(usize, it.len) * 8) {
                     if (it.i + 2 > it.raw.len) return null;
+                    const len = it.raw[it.i + 1];
+                    // `raw` is public, so it may not have gone through `parseTypeBitMap`: a window that
+                    // runs past the end, or is longer than the format's 32 octets, ends the iteration
+                    // (as `contains` fails closed on it).
+                    if (len > 32 or it.i + 2 + len > it.raw.len) {
+                        it.i = it.raw.len;
+                        it.len = 0;
+                        it.bit = 0;
+                        return null;
+                    }
                     it.window = it.raw[it.i];
-                    it.len = it.raw[it.i + 1];
-                    it.i += 2 + it.len;
+                    it.len = len;
+                    it.i += 2 + len;
                     it.bit = 0;
                     continue;
                 }

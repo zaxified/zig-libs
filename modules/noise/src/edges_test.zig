@@ -217,3 +217,35 @@ test "mutation 2026-11-25: CipherState.wipe zeroes the key and the nonce counter
     cs.initializeKey(&key);
     try testing.expectEqual(@as(u64, 0), cs.n);
 }
+
+test "sweep: a PSK handshake driven on after a failed message is an error, not an out-of-range psk read" {
+    const S = TestSuite;
+    const nn_psk0 = comptime patterns.withPsk(patterns.NN, &.{0});
+    var prng = std.Random.DefaultPrng.init(6);
+    const random = prng.random();
+    const psk: [32]u8 = @splat(9);
+    const psks = [_][32]u8{psk};
+    var ini: S.HandshakeState = .{};
+    var rsp: S.HandshakeState = .{};
+    try ini.init(nn_psk0, true, "", &.{ .psks = &psks });
+    try rsp.init(nn_psk0, false, "", &.{ .psks = &psks });
+    var buf: [128]u8 = undefined;
+    var pay: [16]u8 = undefined;
+    var tx: [2]S.CipherState = undefined;
+    const w1 = try ini.writeMessage(random, "hello", &buf, &tx);
+    var damaged: [128]u8 = buf;
+    damaged[w1.len - 1] ^= 1; // the payload tag
+    try testing.expectError(error.DecryptionFailed, rsp.readMessage(damaged[0..w1.len], &pay, &tx));
+    // The caller ignored the contract (abort after an error) and feeds the next message:
+    // the psk token must not index past `psks`.
+    try testing.expectError(error.InvalidState, rsp.readMessage(buf[0..w1.len], &pay, &tx));
+    // The writing side, with the counter already at the end of `psks`.
+    var wr: S.HandshakeState = .{};
+    try wr.init(nn_psk0, true, "", &.{ .psks = &psks });
+    wr.psk_index = psks.len;
+    try testing.expectError(error.InvalidState, wr.writeMessage(random, "x", &buf, &tx));
+    rsp.abort();
+    try rsp.init(nn_psk0, false, "", &.{ .psks = &psks });
+    const r = try rsp.readMessage(buf[0..w1.len], &pay, &tx);
+    try testing.expectEqualStrings("hello", pay[0..r.len]);
+}

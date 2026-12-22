@@ -573,7 +573,7 @@ pub const Cache = struct {
     /// within `Config.refresh_margin_seconds` of `nextUpdate`.
     pub fn needsRefresh(self: *Cache, subject_cert_der: []const u8, now_unix: i64) bool {
         const entry = self.entries.get(keyOf(subject_cert_der)) orelse return true;
-        return now_unix > entry.next_update_unix - self.config.refresh_margin_seconds;
+        return now_unix > entry.next_update_unix -| self.config.refresh_margin_seconds; // saturating: the margin is the caller's
     }
 
     /// This entry's `next_update_unix`: `verdict.next_update_unix` when the
@@ -586,7 +586,7 @@ pub const Cache = struct {
     /// but nothing ever built a response missing `nextUpdate`, so the `None`
     /// arm — a legal RFC 6960 shape — had never actually run.
     fn nextUpdateFor(verdict: ocsp.Verdict, max_age_seconds: i64) i64 {
-        return verdict.next_update_unix orelse (verdict.this_update_unix + max_age_seconds);
+        return verdict.next_update_unix orelse (verdict.this_update_unix +| max_age_seconds); // saturating: maxInt(i64) is "never stale"
     }
 
     /// One cached staple as `exportEntries` hands it out.
@@ -825,6 +825,44 @@ test "Cache.nextUpdateFor: a MISSING nextUpdate falls back to this_update + max_
         .produced_at_unix = 1_800_000_000,
     };
     try testing.expectEqual(@as(i64, 1_800_000_000 + 3600), Cache.nextUpdateFor(verdict, 3600));
+}
+
+test "sweep: caller bounds near the i64 limits saturate instead of overflowing" {
+    const verdict: ocsp.Verdict = .{
+        .status = .good,
+        .responder = .{ .by_name = "responder" },
+        .delegated = false,
+        .this_update_unix = 1_800_000_000,
+        .next_update_unix = null,
+        .produced_at_unix = 1_800_000_000,
+    };
+    // "Never stale" as maxInt(i64): thisUpdate + maxInt does not fit an i64.
+    try testing.expectEqual(@as(i64, std.math.maxInt(i64)), Cache.nextUpdateFor(verdict, std.math.maxInt(i64)));
+
+    const Never = struct {
+        fn fetch(_: *anyopaque, _: std.mem.Allocator, _: FetchRequest) FetchError!FetchResponse {
+            return error.TransportFailed;
+        }
+    };
+    var dummy: u8 = 0;
+    const cert = "cert-der";
+    const now: i64 = 1_800_000_000;
+    var cache = Cache.init(testing.allocator, .{ .context = &dummy, .fetchFn = Never.fetch }, .{});
+    defer cache.deinit();
+    try cache.entries.put(testing.allocator, keyOf(cert), .{
+        .response_der = try testing.allocator.dupe(u8, "x"),
+        .this_update_unix = now - 100,
+        .next_update_unix = now + 100,
+    });
+    // nextUpdate - minInt(i64) and nextUpdate - maxInt(i64) both leave the i64 range.
+    cache.config.refresh_margin_seconds = std.math.minInt(i64);
+    try testing.expect(!cache.needsRefresh(cert, now)); // a margin of "minus infinity": never early
+    cache.config.refresh_margin_seconds = std.math.maxInt(i64);
+    try testing.expect(cache.needsRefresh(cert, now)); // "refresh always"
+    cache.config.refresh_margin_seconds = 100; // boundary: now == nextUpdate - margin is not yet due
+    try testing.expect(!cache.needsRefresh(cert, now));
+    cache.config.refresh_margin_seconds = 101;
+    try testing.expect(cache.needsRefresh(cert, now));
 }
 
 test "an expired entry does not hold a cache slot forever" {

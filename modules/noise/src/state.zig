@@ -629,6 +629,9 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
                 DhFailed,
                 /// A `CipherState` nonce counter hit 2^64-1.
                 NonceExhausted,
+                /// The handshake was driven on after an earlier error (it must
+                /// be aborted then): the `psk` tokens already outran `psks`.
+                InvalidState,
             };
 
             /// Errors `readMessage` can produce.
@@ -642,6 +645,9 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
                 NonceExhausted,
                 /// AEAD authentication failed (tampered/corrupt message).
                 DecryptionFailed,
+                /// The handshake was driven on after an earlier error (it must
+                /// be aborted then): the `psk` tokens already outran `psks`.
+                InvalidState,
             };
 
             /// Result of one `writeMessage`/`readMessage` step: how many
@@ -1037,6 +1043,7 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
                         },
                         .ee, .es, .se, .ss => try self.mixDh(token),
                         .psk => {
+                            if (self.psk_index >= self.psks.len) return error.InvalidState;
                             self.symmetric_state.mixKeyAndHash(&self.psks[self.psk_index]);
                             self.psk_index += 1;
                         },
@@ -1124,6 +1131,7 @@ pub fn HybridSuite(comptime DH: type, comptime Kem: type, comptime Cipher: type,
                         },
                         .ee, .es, .se, .ss => try self.mixDh(token),
                         .psk => {
+                            if (self.psk_index >= self.psks.len) return error.InvalidState;
                             self.symmetric_state.mixKeyAndHash(&self.psks[self.psk_index]);
                             self.psk_index += 1;
                         },

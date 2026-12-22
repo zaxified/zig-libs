@@ -968,3 +968,46 @@ test "nsec3: the iteration cap is inclusive and one more hash is one more round"
     try testing.expectEqualSlices(u8, &once, &nsec3.iteratedHash("nm", "", 0));
     try testing.expectEqualSlices(u8, &twice, &nsec3.iteratedHash("nm", "", 1));
 }
+
+// ── no-panic sweep 2026-12-22 ───────────────────────────────────────────────
+
+test "sweep: an owner name with hundreds of labels is NameTooLong, not a u8 label-count overflow" {
+    var owner: [600]u8 = undefined;
+    for (0..300) |i| {
+        owner[2 * i] = 'a';
+        owner[2 * i + 1] = '.';
+    }
+    const name = owner[0..599]; // 300 labels, 599 characters
+    const rr = [_]dns.Record{.{ .name = name, .ty = .a, .class = .in, .ttl = 7, .data = .{ .a = .{ 1, 2, 3, 4 } } }};
+    try testing.expectError(error.NameTooLong, canonical.buildSignedData(testing.allocator, &rr, sigFor(.a, 2), name));
+    // The boundary: the longest legal name (253 characters, 127 labels) still signs.
+    const ok = owner[0..253];
+    const rr_ok = [_]dns.Record{.{ .name = ok, .ty = .a, .class = .in, .ttl = 7, .data = .{ .a = .{ 1, 2, 3, 4 } } }};
+    const signed = try canonical.buildSignedData(testing.allocator, &rr_ok, sigFor(.a, 127), ok);
+    testing.allocator.free(signed);
+    try testing.expectError(error.NameTooLong, canonical.buildSignedData(testing.allocator, &rr_ok, sigFor(.a, 127), owner[0..255]));
+}
+
+test "sweep: a type bit map iterator over unvalidated bytes stops instead of reading out of bounds" {
+    // `TypeBitMap.raw` is public: a caller-built value need not have gone through `parseTypeBitMap`.
+    // A window that declares more octets than are present, ...
+    var it1 = (rdata.TypeBitMap{ .raw = "\x00\x05\x40" }).iterator();
+    try testing.expectEqual(@as(?u16, null), it1.next());
+    try testing.expectEqual(@as(?u16, null), it1.next());
+    // ... a window longer than the 32 octets the format allows, ...
+    const long = [_]u8{ 0, 40 } ++ @as([40]u8, @splat(0xff));
+    var it2 = (rdata.TypeBitMap{ .raw = &long }).iterator();
+    try testing.expectEqual(@as(?u16, null), it2.next());
+    // ... and a good window followed by a bad one yields what was good.
+    var it3 = (rdata.TypeBitMap{ .raw = "\x00\x01\x40\x01\x09\xff" }).iterator();
+    try testing.expectEqual(@as(?u16, 1), it3.next());
+    try testing.expectEqual(@as(?u16, null), it3.next());
+    // The longest legal window (32 octets) iterates in full: its last bit is type 255.
+    const w32 = [_]u8{ 0, 32 } ++ @as([31]u8, @splat(0)) ++ [_]u8{0x01};
+    var it5 = (rdata.TypeBitMap{ .raw = &w32 }).iterator();
+    try testing.expectEqual(@as(?u16, 255), it5.next());
+    try testing.expectEqual(@as(?u16, null), it5.next());
+    // A header cut off after the window number.
+    var it4 = (rdata.TypeBitMap{ .raw = "\x00" }).iterator();
+    try testing.expectEqual(@as(?u16, null), it4.next());
+}
