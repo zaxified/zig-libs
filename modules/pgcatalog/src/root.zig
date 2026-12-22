@@ -1301,6 +1301,9 @@ test "no-panic 2026-12-22: an array type name of any number of underscores" {
     @memset(name[0..n], '_');
     @memcpy(name[n..], "varchar");
     try testing.expectEqual(@as(?u32, 40), typmodOf(name, 44).max_len);
+    // every family is read by the element's name, not by the array's
+    try testing.expectEqual(@as(?u32, 12), typmodOf("_numeric", (12 << 16 | 2) + 4).precision);
+    try testing.expectEqual(@as(?u32, 2), typmodOf("_interval", 2).precision);
 }
 
 test "serial defaults" {

@@ -410,7 +410,7 @@ pub const Updater = struct {
         // (not `goodName(file)`: the program's own name may hold what a name of
         // the source may not, a space say; `middle` can hold no separator)
         if (std.mem.eql(u8, middle, "bad")) return true;
-        _ = publishing.parseVersion(middle) orelse return false;
+        _ = std.SemanticVersion.parse(middle) catch return false;
         return true;
     }
 
