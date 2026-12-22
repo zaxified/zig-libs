@@ -15,9 +15,9 @@ const srgb = @embedFile("testdata/srgb.icc");
 const Out = std.Io.Writer.Allocating;
 
 /// A character the fixture font lacks (it has A, B, x and a few more).
-fn lacking(d: *const pdf.Document, font: pdf.FontId, buf: []u8) []const u8 {
+fn lacking(d: *const pdf.Document, font: pdf.FontId, buf: []u8) ![]const u8 {
     var cp: u21 = 0x4e00;
-    while (d.fontInfo(font).glyph(cp) != null) cp += 1;
+    while ((try d.fontInfo(font)).glyph(cp) != null) cp += 1;
     return buf[0 .. std.unicode.utf8Encode(cp, buf) catch unreachable];
 }
 
@@ -299,7 +299,7 @@ test "a font that maps U+0000 and the noncharacters is still refused them" {
     var d: pdf.Document = try .init(gpa, &out.writer, tagged);
     defer d.deinit();
     const style: pdf.TextStyle = .{ .font = try d.addFont(bytes, 0), .size = 12 };
-    for ([_]u21{ 0, 0xfffe, 0xffff }) |cp| try testing.expect(d.fontInfo(style.font).glyph(cp) != null);
+    for ([_]u21{ 0, 0xfffe, 0xffff }) |cp| try testing.expect((try d.fontInfo(style.font)).glyph(cp) != null);
     var p = try d.addPage(.{ .w = 200, .h = 100 });
     defer p.deinit();
     try p.tagOpen(.p, .{});
@@ -431,7 +431,7 @@ test "tagged text maps to Unicode: a character the font lacks is refused" {
         defer d.deinit();
         const style: pdf.TextStyle = .{ .font = try d.addFont(t.fixture, 0), .size = 12 };
         var cbuf: [4]u8 = undefined;
-        const no_glyph = lacking(&d, style.font, &cbuf);
+        const no_glyph = try lacking(&d, style.font, &cbuf);
         var abuf: [8]u8 = undefined;
         const a_no_glyph = try std.mem.print(&abuf, "A{s}", .{no_glyph});
         var p = try d.addPage(.{ .w = 200, .h = 100 });
@@ -461,7 +461,7 @@ test "tagged text maps to Unicode: a character the font lacks is refused" {
     var p = try d.addPage(.{ .w = 200, .h = 100 });
     defer p.deinit();
     var cbuf: [4]u8 = undefined;
-    try p.text(style, 1, 20, lacking(&d, style.font, &cbuf));
+    try p.text(style, 1, 20, try lacking(&d, style.font, &cbuf));
 }
 
 test "what a tagged or PDF/A document is asked for" {

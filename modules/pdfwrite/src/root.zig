@@ -764,9 +764,9 @@ pub const Document = struct {
     }
 
     /// The font as read: its metrics, and whether it has a character. `id` is one
-    /// this document's `addFont` gave; another panics, in every build mode.
-    pub fn fontInfo(d: *const Document, id: FontId) *const fontsubset.Font {
-        if (@backingInt(id) >= d.fonts.items.len) @panic("pdfwrite: FontId of another document");
+    /// this document's `addFont` gave; another is `BadFont`.
+    pub fn fontInfo(d: *const Document, id: FontId) error{BadFont}!*const fontsubset.Font {
+        if (@backingInt(id) >= d.fonts.items.len) return error.BadFont;
         return &d.fonts.items[@backingInt(id)].font;
     }
 
@@ -786,8 +786,7 @@ pub const Document = struct {
 
     /// How wide the text will be, in points.
     pub fn textWidth(d: *const Document, style: TextStyle, text: []const u8) error{ InvalidUtf8, BadFont }!f64 {
-        if (@backingInt(style.font) >= d.fonts.items.len) return error.BadFont;
-        const f = d.fontInfo(style.font);
+        const f = try d.fontInfo(style.font);
         var units: u64 = 0;
         var it = (try std.unicode.Utf8View.init(text)).iterator();
         while (it.nextCodepoint()) |cp| units += f.advance(f.glyph(cp) orelse 0);

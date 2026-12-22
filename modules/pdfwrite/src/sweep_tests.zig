@@ -40,6 +40,7 @@ test "sweep: an id that is not the document's is an error, on a page and in a ti
     var p = try d.addPage(.a4);
     defer p.deinit();
     try testing.expectError(error.BadFont, p.text(.{ .font = font, .size = 10 }, 0, 0, "a"));
+    try testing.expectError(error.BadFont, d.fontInfo(font));
     try testing.expectError(error.BadFont, d.textWidth(.{ .font = font, .size = 10 }, "a"));
     try testing.expectError(error.BadImage, p.image(image, box));
     try testing.expectError(error.BadShading, p.shade(shading));
