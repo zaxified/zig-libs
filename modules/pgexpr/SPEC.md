@@ -6,7 +6,7 @@
 
 **Scope:** unsurveyed
 
-**Audit:** review 2026-12-19 · mutation 2026-12-21 (1479/1553, 74 eq) · src 773eed265496661f
+**Audit:** review 2026-12-19 · mutation 2026-12-22 (1611/1689, 78 eq) · src e402caf520e8be67
 
 **Hardening:** fuzz 2026-12-19 (800,000-run driver verdict clean, PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
 
@@ -74,7 +74,7 @@ rule the client cannot compute is simply not checked early.
   `CASE`, `COALESCE` and `greatest` do not mix them (42804) and `time + time` is ambiguous (42725), as on the
   server. A date compared with a timestamp out of the other's range is beyond every value of it, no error.
   An interval is read with each unit once, fractions spread to the smaller units (`1.5 days` is `1 day
-  12:00:00`); `@`, ISO 8601, `ago` and a fraction of years are `Unsupported`.
+  12:00:00`); a fraction of years is `Unsupported`.
 - **The range of a column** (`columnBounds`, consumer request 2026-12-20; schema tools derive a field's range
   this way): read off the compiled tree, not the text, so every form the server prints (`(s)::numeric > 0.5`,
   `('-10'::integer)::numeric`, `0 < s`, `BETWEEN`) gives the same answer. Only comparisons of the column with
@@ -95,7 +95,20 @@ rule the client cannot compute is simply not checked early.
   microsecond, never up; a time beside the factor is an interval. `double precision` exists only there: the cast
   `pg_get_expr` prints for the factor (`k * (p)::double precision`) is read, any other use is `Unsupported`.
   `age(a, b)` is the server's symbolic difference of the two wall clocks (`timestamp_age`); two dates are
-  `timestamptz`, the type the server prefers; `age(x)` is from the server's own date and `Unsupported`.
+  `timestamptz`, the type the server prefers.
+- **The rest of the temporal types** (2026-12-22): `extract` has all the fields of PostgreSQL 17 the types take
+  (`century`, `decade`, `millennium` by the server's year counting 1 BC as 0, `julian` as a quotient the way the
+  server divides, `timezone*` as seconds east of UTC at the instant, in the session's zone); `date_trunc` also cuts an
+  interval (field by field, each toward zero) and takes a zone as a third argument; `AT TIME ZONE` / `timezone(zone, v)`
+  with a zone that is a text or an interval (whole seconds, east). A zone is read only where the module is sure of
+  what the server does: the IANA names with a slash that are not links (`tz.full`, so the history before 1970 too),
+  `UTC`, `GMT`, `Z`, an interval; everything else is `Unsupported` when computed. The session's `time_zone` is not
+  used for a named zone, the database's rules are. A zone name inside a literal of a `timestamptz` (`'… Europe/Prague'`)
+  puts the wall clock in that zone with the same rule for a skipped or doubled hour as the session's; for a `timestamp`
+  it is read and ignored, as the server does. Intervals take `@` (noise), `ago` (negates every field) and ISO 8601
+  with the designators (`P1Y2M3W4DT5H6M7S`, a designator may repeat and amounts add) or the alternative form;
+  `age(x)` is `age(CURRENT_DATE, x)` in the type of `x` (a date is a `timestamptz`). `AT TIME ZONE` binds tighter than
+  `^`, looser than a sign, and is no part of a `b_expr` (the first bound of `BETWEEN`, the operands of `POSITION`).
 - **Text functions** (`strpos`, `position(… IN …)`, `substr`, `substring` with `FROM`/`FOR` or commas,
   `replace`, `starts_with`): characters as the server counts them in UTF-8, comparison byte by byte (every
   deterministic collation). A `substring` whose second argument is text is the regular expression form:
@@ -131,6 +144,11 @@ of the temporal types, the same day: seeds 11 and 12 in Europe/Prague, 14 in Aus
 America/St_Johns (about 34,150 vectors each, some 2,250 of them with the two functions), no difference. With an
 interval times a number, `age` and `justify_*`, the same day and the same seeds and zones: about 34,550 vectors each,
 some 1,800 with the new operations, no difference.
+
+With the rest of the temporal types, 2026-12-22, against 17.12: seeds 11 to 13 in Europe/Prague, 14 in
+Australia/Lord_Howe and 15 in America/St_Johns (about 37,400 vectors each, `# today` header for `age(x)`); the
+first run found one difference (a `timestamptz` at the end of the range cast to `timestamp` east of UTC, fixed),
+the final code differs nowhere. The committed file now holds 8,832 answers.
 
 **Anchor grade:** class B · oracle EXTERNAL
 
@@ -172,6 +190,22 @@ start (the end is at most the length either way), the borrow of a month from the
 `year * 12 + months`), floor for truncation in `justify_days`/`justify_hours` (the sign fix-up after it gives back
 the same fields). On the final code 67 mutants, 63 killed, 4 equivalent, 0 open.
 
+**Delta mutation 2026-12-22 (the rest of the temporal types: `extract` fields, `date_trunc` of an interval and with a
+zone, `AT TIME ZONE`, zone names in literals, `@`/`ago`/ISO 8601 intervals, `age(x)`; 136 mutants, 132 killed, 4
+equivalent, 0 open).** First pass 120 of 138 killed, 18 survivors. Two were code with no effect, removed with their
+mutants: the empty-interval test in front of `ago` (the check after the loop gives the same refusal) and the `-`
+branch of the alternative ISO year (a `-` always splits off an empty piece first). Twelve were killed by new tests
+(answers of PostgreSQL 17.12): a zone name after `BC` with two spaces, the sign of `P-0001-02-03T...`, decades before the
+era (the `yr - 1` of the truncation), `timezone_hour`/`timezone_minute` west of UTC with a half hour (session zone
+America/St_Johns: truncation toward zero, not floor), and malformed ISO intervals (`P0001-02-03-04`, `P1:00:00`,
+`PT1.5:30:00`, `PT1Y`, `PT1W`, `P1S`, `P1DT-02:00:00`). Equivalent: the slash test of `zoneNamed` (every zone name
+without a slash that is not UTC, GMT or Z is a link or absent in the data, and a link is refused one line later);
+the unknown-literal coercion of the zone in `timezoneOf` (a literal is typed text already, the coercion only clears a
+flag nothing reads); the type test of the zone argument of `date_trunc` (`coerce` to text refuses the same types with
+the same error); the `BC ` test after a time (it holds whenever ` BC ` stands in the text before the zone, and when it
+does not, the three characters dropped without it leave a text that is no zone and no offset, since a ` BC ` cannot be
+inside a zone name).
+
 ## What is deliberately not done
 
 - **Floats, `money`:** their text depends on settings, or their arithmetic on the platform.
@@ -184,9 +218,13 @@ None.
 
 ## Backlog / deferred
 
-- The rest of the temporal types: `age` of one timestamp (from the server's `CURRENT_DATE`), `date_trunc` of an
-  interval or with a zone, the other fields of `extract` (`timezone`, `century`, `julian` …), intervals written with `@`, ISO 8601 or `ago`, zone names inside literals
-  (`'… Europe/Prague'`), `AT TIME ZONE`.
+- Temporal, still left to the server (2026-12-22): abbreviations of a time zone (`CET`, `EST`: the server reads them
+  as a fixed offset, and `AT TIME ZONE 'CET'` differs from `'Europe/Prague'`), the links of the IANA database
+  (`US/Eastern`), other spellings of the case, POSIX strings and numeric offsets as a zone name; `AT LOCAL`;
+  `time with time zone` (`time AT TIME ZONE`); an ISO 8601 interval with a fraction of a year or more than six
+  places of a second, or a number with no designator (`P1`); a fraction of a year of the postgres form; the units
+  `decade`, `century`, `millennium` of an interval *written* (`1 decade`); the server's `extract(epoch …)` of an
+  infinite value; zone names in the other order (`'Europe/Prague 2026-07-15 12:00'`).
 - A quotient reads the digits of both operands as text to find its scale: quadratic for numbers of tens
   of thousands of digits.
 - Regular expressions (`~`, `SUBSTRING` with a pattern or `SIMILAR`).

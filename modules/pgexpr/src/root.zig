@@ -234,6 +234,7 @@ test {
     _ = @import("vectors_test.zig");
     _ = @import("fuzz_test.zig");
     _ = @import("datetime_kill_test.zig");
+    _ = @import("temporal_test.zig");
     _ = @import("kill_test.zig");
 }
 
@@ -935,10 +936,11 @@ test "text functions: SUBSTRING with a pattern is refused, the place given" {
 }
 
 test "extract and date_trunc: what the module refuses" {
-    const tcols = [_]Column{ .{ .name = "o", .type = .timestamptz }, .{ .name = "k", .type = .interval }, .{ .name = "t", .type = .text } };
+    const tcols = [_]Column{ .{ .name = "o", .type = .timestamptz }, .{ .name = "k", .type = .interval }, .{ .name = "t", .type = .text }, .{ .name = "w", .type = .timestamp } };
     for ([_][]const u8{
-        "extract(timezone from o)",        "extract(dow from k)",         "date_trunc('day', k)",                        "date_trunc('millennium', o)", "date_trunc(t, o)",
-        "date_trunc('day', '2026-01-01')", "date_trunc('day', o, 'UTC')", "date_trunc('a_unit_longer_than_sixteen', o)",
+        "extract(dow from k)",  "extract(julian from k)", "extract(timezone from w)",        "extract(timezone from k)",                    "date_trunc('week', k)",
+        "date_trunc('foo', o)", "date_trunc(t, o)",       "date_trunc('day', '2026-01-01')", "date_trunc('a_unit_longer_than_sixteen', o)", "extract(century from '10:00'::time)",
+        "o AT LOCAL",
     }) |src| {
         try testing.expectError(error.Unsupported, compile(testing.allocator, src, &tcols, null));
     }
@@ -948,7 +950,7 @@ test "extract and date_trunc: what the module refuses" {
 
 test "double precision is only the factor of an interval; age from today is the server's" {
     const tcols = [_]Column{ .{ .name = "k", .type = .interval }, .{ .name = "p", .type = .numeric }, .{ .name = "w", .type = .timestamp } };
-    for ([_][]const u8{ "p::double precision", "(p)::double precision + 1", "p::float8 = 1", "age(w)", "k * '2'", "'1.5'::double precision * k" }) |src| {
+    for ([_][]const u8{ "p::double precision", "(p)::double precision + 1", "p::float8 = 1", "age('2026-01-01')", "k * '2'", "'1.5'::double precision * k" }) |src| {
         try testing.expectError(error.Unsupported, compile(testing.allocator, src, &tcols, null));
     }
     var e = try compile(testing.allocator, "k * (p)::double precision", &tcols, null);

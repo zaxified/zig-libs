@@ -81,7 +81,9 @@ const Prec = struct {
     const other = 7;
     const add = 8;
     const mul = 9;
-    const sign = 11;
+    /// `^` is 10
+    const at = 11;
+    const sign = 12;
 };
 
 pub const Parser = struct {
@@ -91,6 +93,8 @@ pub const Parser = struct {
     pos: usize = 0,
     tok: Token = .{ .kind = .end, .text = "", .at = 0 },
     nesting: u16 = 0,
+    /// Inside a `b_expr` of the grammar (the bounds of BETWEEN, the operands of POSITION): no AT TIME ZONE.
+    b_expr: bool = false,
     reason: []const u8 = "",
     /// Indices of the columns met, each once, in the order they appear.
     used: std.ArrayList(u32) = .empty,
@@ -596,6 +600,10 @@ pub const Parser = struct {
         if (p.nesting >= max_depth) return p.fail(error.TooDeep, "");
         p.nesting += 1;
         defer p.nesting -= 1;
+        // a parenthesis, an argument or a CASE is an `a_expr` again
+        const outer = p.b_expr;
+        if (min == Prec.none) p.b_expr = false;
+        defer p.b_expr = outer;
 
         var left = try p.prefix();
         // a comparison does not chain, `a < b < c` is an error, and neither
@@ -659,6 +667,14 @@ pub const Parser = struct {
                         if (Prec.is <= min) return left;
                         try p.next();
                         left = try p.isTest(left);
+                    } else if (p.word("at")) {
+                        // AT TIME ZONE binds tighter than `^` and looser than a sign
+                        if (Prec.at <= min or p.b_expr) return left;
+                        try p.next();
+                        if (p.word("local")) return p.fail(error.Unsupported, "AT LOCAL");
+                        try p.needWord("time");
+                        try p.needWord("zone");
+                        left = try p.timezoneOf(try p.expr(Prec.at), left);
                     } else if (p.word("isnull") or p.word("notnull")) {
                         if (Prec.is <= min) return left;
                         const negate = p.word("notnull");
@@ -750,7 +766,11 @@ pub const Parser = struct {
         const symmetric = try p.takeWord("symmetric");
         if (!symmetric) _ = try p.takeWord("asymmetric");
         // the bounds are above the comparisons, so AND is BETWEEN's own
+        // the first bound is a `b_expr`, the second an `a_expr`
+        const outer = p.b_expr;
+        p.b_expr = true;
         const first = try p.expr(Prec.range);
+        p.b_expr = outer;
         try p.needWord("and");
         const second = try p.expr(Prec.range);
         if (symmetric) {
@@ -1138,7 +1158,7 @@ pub const Parser = struct {
         return p.node(t, .{ .case = .{ .whens = whens.items, .default = default } });
     }
 
-    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with };
+    const Called = enum { coalesce, nullif, greatest, least, abs, round, trunc, ceil, ceiling, floor, mod, length, char_length, character_length, btrim, ltrim, rtrim, trim, left, right, extract, lower, upper, like_escape, now, transaction_timestamp, date_trunc, timezone, age, justify_days, justify_hours, justify_interval, strpos, position, substr, substring, replace, starts_with };
 
     /// A function call, the token at its opening parenthesis.
     fn call(p: *Parser, name: []const u8) Error!*const Node {
@@ -1258,8 +1278,17 @@ pub const Parser = struct {
                 return p.callNode(.bool, .starts_with, args);
             },
             .age => {
-                // age(x) is from the server's own CURRENT_DATE
-                if (args.len == 1) return p.fail(error.Unsupported, "AGE from today: the server's date");
+                // age(x) is age(CURRENT_DATE, x), in the type of x (a date is a timestamptz)
+                if (args.len == 1) {
+                    if (args[0].unknown) return p.fail(error.Unsupported, "a literal without a type");
+                    var t = args[0].type;
+                    if (!t.isPoint()) return p.fail(if (t == .other) error.Unsupported else error.TypeMismatch, "AGE takes timestamps");
+                    if (t == .date) t = .timestamptz;
+                    const pair = try p.arena.alloc(*const Node, 2);
+                    pair[0] = try p.coerce(try p.node(.date, .today), t);
+                    pair[1] = try p.coerce(args[0], t);
+                    return p.callNode(.interval, .age, pair);
+                }
                 try p.count(args, 2, 2);
                 if (args[0].unknown and args[1].unknown) return p.fail(error.Unsupported, "a literal without a type");
                 // a literal takes the other's type
@@ -1283,8 +1312,7 @@ pub const Parser = struct {
             },
             .date_trunc => {
                 // date_trunc(unit, value [, zone]): the unit a literal here
-                if (args.len == 3) return p.fail(error.Unsupported, "DATE_TRUNC with a time zone");
-                try p.count(args, 2, 2);
+                try p.count(args, 2, 3);
                 const u = args[0];
                 if (!u.unknown and u.type != .text) return p.fail(if (u.type == .other) error.Unsupported else error.TypeMismatch, "the unit is a text");
                 if (u.op != .constant or u.op.constant == .null) return p.fail(error.Unsupported, "a unit that is not a literal");
@@ -1294,17 +1322,52 @@ pub const Parser = struct {
                 const unit = std.meta.stringToEnum(ast.Unit, std.ascii.lowerString(&lower, unit_text)) orelse
                     return p.fail(error.Unsupported, "a unit of DATE_TRUNC the module does not have");
                 var v = args[1];
-                if (v.unknown) return p.fail(error.Unsupported, "a literal without a type");
-                // a date is taken as a timestamptz, the type the server prefers
+                const zoned = args.len == 3;
+                // a literal without a type is ambiguous beside two arguments, a timestamptz beside three
+                if (v.unknown) {
+                    if (!zoned) return p.fail(error.Unsupported, "a literal without a type");
+                    v = try p.coerce(v, .timestamptz);
+                }
+                // a date is taken as a timestamptz, the type the server prefers; a time is an interval
                 if (v.type == .date) v = try p.coerce(v, .timestamptz);
-                if (v.type == .interval) return p.fail(error.Unsupported, "DATE_TRUNC of an interval");
-                if (v.type != .timestamp and v.type != .timestamptz) return p.fail(if (v.type == .other) error.Unsupported else error.TypeMismatch, "DATE_TRUNC takes a timestamp");
-                const one = try p.arena.alloc(*const Node, 1);
-                one[0] = v;
-                return p.node(v.type, .{ .call = .{ .func = .date_trunc, .args = one, .unit = unit } });
+                if (v.type == .time and !zoned) v = try p.coerce(v, .interval);
+                if (zoned and v.type == .timestamp) v = try p.coerce(v, .timestamptz);
+                if (v.type == .interval and !zoned) {
+                    if (unit == .week) return p.fail(error.Unsupported, "DATE_TRUNC of an interval to weeks");
+                } else if (v.type != .timestamp and v.type != .timestamptz) {
+                    return p.fail(if (v.type == .other) error.Unsupported else error.TypeMismatch, "DATE_TRUNC takes a timestamp");
+                }
+                const rest = try p.arena.alloc(*const Node, args.len - 1);
+                rest[0] = v;
+                if (zoned) {
+                    if (!args[2].unknown and args[2].type != .text) return p.fail(if (args[2].type == .other) error.Unsupported else error.TypeMismatch, "the time zone is a text");
+                    rest[1] = try p.coerce(args[2], .text);
+                }
+                return p.node(v.type, .{ .call = .{ .func = .date_trunc, .args = rest, .unit = unit } });
+            },
+            .timezone => {
+                try p.count(args, 2, 2);
+                return p.timezoneOf(args[0], args[1]);
             },
             .trim, .extract, .position, .substring => unreachable,
         }
+    }
+
+    /// `timezone(zone, v)` and `v AT TIME ZONE zone`: a timestamp read in the zone
+    /// is a timestamptz, a timestamptz written in it a timestamp. A date or a literal
+    /// is a timestamptz, as the server resolves them.
+    fn timezoneOf(p: *Parser, zone: *const Node, v: *const Node) Error!*const Node {
+        var z = zone;
+        if (z.unknown) z = try p.coerce(z, .text);
+        if (z.type != .text and z.type != .interval) return p.fail(if (z.type == .other) error.Unsupported else error.TypeMismatch, "a time zone is a text or an interval");
+        var x = v;
+        if (x.unknown or x.type == .date) x = try p.coerce(x, .timestamptz);
+        if (x.type == .time) return p.fail(error.Unsupported, "a time with time zone");
+        if (x.type != .timestamp and x.type != .timestamptz) return p.fail(if (x.type == .other) error.Unsupported else error.TypeMismatch, "a timestamp is expected");
+        const args = try p.arena.alloc(*const Node, 2);
+        args[0] = z;
+        args[1] = x;
+        return p.callNode(if (x.type == .timestamp) .timestamptz else .timestamp, .timezone, args);
     }
 
     fn callNode(p: *Parser, t: Type, f: ast.Func, args: []const *const Node) Error!*const Node {
@@ -1351,6 +1414,9 @@ pub const Parser = struct {
     /// `POSITION(sub IN text)`: the operands are `b_expr`, which has no `IN`.
     fn position(p: *Parser) Error!*const Node {
         const args = try p.arena.alloc(*const Node, 2);
+        const outer = p.b_expr;
+        p.b_expr = true;
+        defer p.b_expr = outer;
         args[1] = try p.expr(Prec.range);
         try p.needWord("in");
         args[0] = try p.expr(Prec.range);

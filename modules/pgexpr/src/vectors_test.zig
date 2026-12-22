@@ -7,9 +7,17 @@ const std = @import("std");
 const testing = std.testing;
 const root = @import("root.zig");
 const tz = @import("tz");
+const datefmt = @import("datefmt");
 
 const text_order = @import("parse.zig").text_order;
-const file = @embedFile("testdata/vectors.tsv");
+const embedded = @embedFile("testdata/vectors.tsv");
+
+/// The committed answers, or the file `PGEXPR_VECTORS` names (another seed or time zone
+/// of `tools/gen_vectors.py`, compared and not committed).
+fn vectors(gpa: std.mem.Allocator) ![]const u8 {
+    const path = std.testing.environ.getPosix("PGEXPR_VECTORS") orelse return embedded;
+    return std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(64 << 20));
+}
 
 /// The errors of evaluation, and of a literal read while compiling, as
 /// SQLSTATEs; null for a refusal before anything is computed.
@@ -17,7 +25,9 @@ fn sqlstate(e: anyerror) ?[]const []const u8 {
     return switch (e) {
         error.DivisionByZero => &.{"22012"},
         error.OutOfRange => &.{ "22003", "22008", "22015" },
-        error.InvalidText, error.InvalidLiteral => &.{ "22P02", "22007" },
+        error.InvalidText => &.{ "22P02", "22007" },
+        // a literal read while compiling that is out of range is the same refusal
+        error.InvalidLiteral => &.{ "22P02", "22007", "22008", "22015" },
         error.InvalidPattern => &.{"22025"},
         error.NegativeLength => &.{"22011"},
         // an offset of 16 hours or more: the server refuses it, the module does not read it
@@ -37,8 +47,12 @@ test "a live server's answers" {
     defer arena.deinit();
 
     var zone: ?*const tz.Zone = null;
+    // CURRENT_DATE of the server's transaction, in days since 1970: what `age(x)` counts from
+    var today: ?i64 = null;
     var checked: usize = 0;
     var wrong: usize = 0;
+    const file = try vectors(gpa);
+    defer if (file.ptr != embedded.ptr) gpa.free(file);
     var lines = std.mem.splitScalar(u8, file, '\n');
     while (lines.next()) |line| {
         if (line.len == 0) continue;
@@ -46,6 +60,11 @@ test "a live server's answers" {
         const first = it.next().?;
         if (std.mem.eql(u8, first, "# zone")) {
             zone = tz.full.find(it.next().?) orelse return error.UnknownZone;
+            continue;
+        }
+        if (std.mem.eql(u8, first, "# today")) {
+            const text = it.next().?;
+            today = datefmt.ymdToEpochDay(try std.fmt.parseInt(i32, text[0..4], 10), try std.fmt.parseInt(u32, text[5..7], 10), try std.fmt.parseInt(u32, text[8..10], 10));
             continue;
         }
         if (std.mem.eql(u8, first, "# columns")) {
@@ -65,7 +84,7 @@ test "a live server's answers" {
         }
         if (line[0] == '#') continue;
         _ = arena.reset(.retain_capacity);
-        const row: root.Row = .{ .values = rows[try std.fmt.parseInt(usize, first, 10)][0..cols.items.len], .time_zone = zone };
+        const row: root.Row = .{ .values = rows[try std.fmt.parseInt(usize, first, 10)][0..cols.items.len], .time_zone = zone, .today = today };
         const type_name = it.next().?;
         const want = it.next().?;
         const src = it.rest();
@@ -73,7 +92,7 @@ test "a live server's answers" {
         const got = answer(arena.allocator(), src, cols.items, row);
         if (!agree(got, type_name, want) or (got == .text_order and !ordersText(src))) {
             wrong += 1;
-            if (wrong <= 25) std.debug.print("{s}\n   row {s}: server {s} {s}, here {s}\n", .{ src, first, type_name, want, got.text(arena.allocator()) });
+            if (wrong <= 60) std.debug.print("{s}\n   row {s}: server {s} {s}, here {s}\n", .{ src, first, type_name, want, got.text(arena.allocator()) });
         }
     }
     try testing.expect(checked > 3000);
@@ -127,7 +146,9 @@ fn agree(got: Answer, type_name: []const u8, want: []const u8) bool {
         '!' => {
             const state = want[1..];
             // a class 42 error, or a size no type has, is a refusal before anything is computed
-            if (std.mem.startsWith(u8, state, "42") or std.mem.eql(u8, state, "22023")) return got == .refused;
+            if (std.mem.startsWith(u8, state, "42")) return got == .refused;
+            // a time zone the module does not know, or an interval with days as one: the server's 22023
+            if (std.mem.eql(u8, state, "22023")) return got == .refused or (got == .failed and got.failed == error.Unsupported);
             const e: anyerror = switch (got) {
                 .refused => |e| e,
                 .failed => |e| e,
