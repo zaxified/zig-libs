@@ -44,6 +44,8 @@ test "sweep: an id that is not the document's is an error, on a page and in a ti
     try testing.expectError(error.BadImage, p.image(image, box));
     try testing.expectError(error.BadShading, p.shade(shading));
     try testing.expectError(error.BadShading, p.fillShading(box, shading));
+    // the first id past the list, not only one far past it
+    try testing.expectError(error.BadShading, p.shade(@fromBackingInt(0)));
     var t = try d.beginPattern(.{ .width = 10, .height = 10 });
     defer t.deinit();
     try testing.expectError(error.BadImage, t.page.image(image, box));

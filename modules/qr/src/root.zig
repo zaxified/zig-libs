@@ -4023,7 +4023,7 @@ test "delta mutation 2026-12-11: equidistant copies keep the first (primary) cop
 
 test "sweep: a version no symbol has gets no alignment centres" {
     var buf: [7]u16 = undefined;
-    for ([_]u6{ 0, 41, 42, 63 }) |v| try std.testing.expectEqual(@as(usize, 0), alignmentCentres(v, &buf).len);
+    for ([_]u6{ 0, 1, 41, 42, 63 }) |v| try std.testing.expectEqual(@as(usize, 0), alignmentCentres(v, &buf).len);
 }
 
 test "sweep: a matrix built by hand is not an index into memory" {
@@ -4036,6 +4036,9 @@ test "sweep: a matrix built by hand is not an index into memory" {
     m.setDark(21, 0, false);
     try std.testing.expect(m.isDark(0, 1));
     m.setDark(65535, 65535, false);
+    // under the last row: the bit behind the side is left alone
+    m.setDark(0, 21, false);
+    try std.testing.expectEqual(@as(u8, 0xff), m.bits[21 * 21 / 8]);
     // a size whose side passes the array of bits
     m.size = 65535;
     try std.testing.expect(!m.isDark(0, 65534));
@@ -4051,6 +4054,7 @@ test "sweep: rendering a matrix of an impossible size or at any scale stays in b
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     var m: Matrix = .{ .size = 65535 };
+    @memset(&m.bits, 0);
     try writeSvg(&w, &m, .{});
     try std.testing.expect(std.mem.find(u8, w.buffered(), "viewBox=\"0 0 8 8\"") != null);
     w = .fixed(&buf);
@@ -4060,6 +4064,17 @@ test "sweep: rendering a matrix of an impossible size or at any scale stays in b
     m.size = 0;
     try writeSvg(&w, &m, .{ .scale = std.math.maxInt(u32), .quiet = 1 });
     try std.testing.expect(std.mem.find(u8, w.buffered(), "width=\"8589934590\"") != null);
+    // the largest symbol's side is still drawn
+    w = .fixed(&buf);
+    m.size = max_size;
+    try writeSvg(&w, &m, .{ .light = null });
+    try std.testing.expect(std.mem.find(u8, w.buffered(), "viewBox=\"0 0 185 185\"") != null);
+    // an impossible side draws none of the bits, in the quiet zone either
+    w = .fixed(&buf);
+    @memset(&m.bits, 0xff);
+    m.size = 65535;
+    try writeTerminal(&w, &m, .{ .quiet = 1, .dark_background = false });
+    try std.testing.expectEqualStrings("  \n", w.buffered());
 }
 
 test "sweep: the bit count of an absurdly long text saturates instead of wrapping" {
@@ -4067,6 +4082,9 @@ test "sweep: the bit count of an absurdly long text saturates instead of wrappin
     for ([_]Mode{ .numeric, .alphanumeric, .byte, .kanji }) |mode| {
         try std.testing.expectEqual(big, dataBits(mode, big, 40));
     }
+    // eight bits a byte: past the range by multiplication, not only by the header
+    try std.testing.expectEqual(big, dataBits(.byte, big / 8 + 1, 40));
+    try std.testing.expectEqual(@as(?u6, null), pickVersion(.byte, big, .low, 4));
     try std.testing.expectEqual(@as(usize, 1), symbolsNeeded(1, big));
     try std.testing.expectEqual(@as(usize, 2), symbolsNeeded(big, big - 1));
 }
