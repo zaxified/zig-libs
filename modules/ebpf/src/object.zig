@@ -513,6 +513,17 @@ pub const CallSite = struct {
 /// linked in (the kernel's own limit for a privileged load is 1M).
 pub const max_program_insns: usize = 1 << 20;
 
+/// Limits on what one object may declare. They bound the work and the memory a
+/// crafted file can ask for; the objects clang builds stay far below them.
+const max_maps: usize = 4096;
+const max_map_def_members: usize = 64;
+const max_programs: usize = 4096;
+const max_externs: usize = 4096;
+const max_kconfig_bytes: u32 = 1 << 22;
+/// Instructions of all programs together, and (separately) the instructions and
+/// records copied while subprograms are appended to their callers.
+const max_total_insns: usize = 1 << 23;
+
 /// What an `extern ... __kconfig` / `__ksym` declaration is.
 pub const ExternKind = enum {
     /// A kernel configuration value (`CONFIG_*`, `LINUX_KERNEL_VERSION`): a
@@ -1276,6 +1287,7 @@ fn parseImage(
     for (data_secs.items) |i| try addInternalMap(&obj, a, i, &maps);
     // Duplicate names would make `findMap` ambiguous and a relocation
     // resolvable to the wrong fd.
+    if (maps.items.len > max_maps) return error.MalformedMapDefinition;
     for (maps.items, 0..) |m, i| {
         for (maps.items[i + 1 ..]) |n| {
             if (std.mem.eql(u8, m.name, n.name)) return error.DuplicateMap;
@@ -1288,6 +1300,7 @@ fn parseImage(
 
     // ── pass 4: programs ──
     var progs: std.ArrayList(ProgramSpec) = .empty;
+    if (prog_secs.items.len + text_secs.items.len > max_programs) return error.ProgramTooLarge;
     for (prog_secs.items) |i| try splitProgramSection(&obj, a, i, classifySection(obj.image.sectionName(i)).?, &progs);
     obj.programs = progs.toOwnedSlice(a) catch return error.OutOfMemory;
     // `.text` holds the sub-programs: functions that are not entry points.
@@ -1362,6 +1375,7 @@ fn parseBtfMaps(obj: *Object, a: std.mem.Allocator, sec_idx: usize, out: *std.Ar
     const ds_id = b.findByNameKind(".maps", .datasec) orelse return; // no maps declared
     const ds = b.byId(ds_id) catch return error.MalformedBtf;
 
+    if (ds.vlen > max_maps) return error.MalformedMapDefinition;
     var i: u16 = 0;
     while (i < ds.vlen) : (i += 1) {
         const vsi = b.varSecInfo(ds, i) catch return error.MalformedBtf;
@@ -1389,6 +1403,7 @@ fn parseBtfMaps(obj: *Object, a: std.mem.Allocator, sec_idx: usize, out: *std.Ar
 /// `.maps` variable and 1 for an inner map definition, which may not itself
 /// have a `values` member (the kernel has no map-in-map-in-map).
 fn parseMapDef(b: *const Btf, a: std.mem.Allocator, st: btf_mod.Type, spec: *MapSpec, depth: u8) ParseError!void {
+    if (st.vlen > max_map_def_members) return error.MalformedMapDefinition;
     var values_mem: ?btf_mod.Member = null;
     var m: u16 = 0;
     while (m < st.vlen) : (m += 1) {
@@ -1602,6 +1617,10 @@ fn splitProgramSection(obj: *Object, a: std.mem.Allocator, sec_idx: usize, info:
         }
     }.lt);
 
+    if (ranges.items.len > max_programs - @min(out.items.len, max_programs)) return error.ProgramTooLarge;
+    var total: usize = 0;
+    for (out.items) |p| total += p.insns.len;
+
     for (ranges.items, 0..) |r, k| {
         // A zero `st_size` (some producers) means "until the next function".
         var size = r.size;
@@ -1628,6 +1647,9 @@ fn splitProgramSection(obj: *Object, a: std.mem.Allocator, sec_idx: usize, info:
         if (size > data.len or r.off > data.len - size) return error.MalformedElf;
         if (size == 0) continue;
 
+        // Function symbols may overlap (aliases), each one a copy.
+        total += @intCast(size / 8);
+        if (total > max_total_insns) return error.ProgramTooLarge;
         const insns = a.alloc(Insn, @intCast(size / 8)) catch return error.OutOfMemory;
         @memcpy(std.mem.sliceAsBytes(insns), data[@intCast(r.off)..][0..@intCast(size)]);
 
@@ -1808,6 +1830,11 @@ fn collectExterns(obj: *Object, a: std.mem.Allocator) ParseError!void {
     var list: std.ArrayList(Extern) = .empty;
     var kcfg_off: u32 = 0;
     var kcfg_max_align: u32 = 1;
+    // The binding of each undefined symbol, so that asking whether an extern is
+    // weak does not walk the symbol table once per extern.
+    var weak: std.StringHashMapUnmanaged(bool) = .empty;
+    defer weak.deinit(obj.gpa);
+    try collectWeak(obj, &weak);
     for ([_][]const u8{ ".kconfig", ".ksyms" }) |sec_name| {
         const id = b.findByNameKind(sec_name, .datasec) orelse continue;
         const ds = b.byId(id) catch return error.MalformedBtf;
@@ -1830,10 +1857,14 @@ fn collectExterns(obj: *Object, a: std.mem.Allocator) ParseError!void {
                         ext.typeless = strip == 0;
                     } else {
                         const sa = kconfig_mod.sizeAlign(b, ty) catch return error.UnsupportedExternType;
+                        // Bounded on both sides, so neither the rounding nor
+                        // the sum can wrap.
+                        if (sa.size > max_kconfig_bytes) return error.UnsupportedExternType;
                         kcfg_off = std.mem.alignForward(u32, kcfg_off, sa.align_);
                         ext.value_off = kcfg_off;
                         ext.size = sa.size;
-                        kcfg_off = std.math.add(u32, kcfg_off, sa.size) catch return error.UnsupportedExternType;
+                        kcfg_off += sa.size;
+                        if (kcfg_off > max_kconfig_bytes) return error.UnsupportedExternType;
                         kcfg_max_align = @max(kcfg_max_align, sa.align_);
                     }
                 },
@@ -1844,7 +1875,8 @@ fn collectExterns(obj: *Object, a: std.mem.Allocator) ParseError!void {
                 else => continue,
             }
             // `__weak` is a property of the ELF symbol, not of the BTF
-            ext.weak = externIsWeak(obj, name);
+            ext.weak = weak.get(name) orelse false;
+            if (list.items.len == max_externs) return error.ExternSymbolUnsupported;
             list.append(a, ext) catch return error.OutOfMemory;
         }
     }
@@ -1886,16 +1918,16 @@ fn skipQualifiers(b: *const Btf, id: u32) btf_mod.TypeError!u32 {
     return cur;
 }
 
-fn externIsWeak(obj: *Object, name: []const u8) bool {
-    const n = obj.image.symbolCount(obj.symtab_idx) catch return false;
+/// Name -> "is weak" of every undefined symbol; the first one of a name wins.
+fn collectWeak(obj: *Object, out: *std.StringHashMapUnmanaged(bool)) ParseError!void {
+    const n = obj.image.symbolCount(obj.symtab_idx) catch return;
     var i: u32 = 0;
     while (i < n) : (i += 1) {
         const sym = obj.image.symbol(obj.symtab_idx, i) catch continue;
         if (sym.hasSection()) continue;
-        if (!std.mem.eql(u8, obj.image.symbolName(obj.symtab_idx, sym), name)) continue;
-        return sym.bind() == STB_WEAK;
+        const gop = out.getOrPut(obj.gpa, obj.image.symbolName(obj.symtab_idx, sym)) catch return error.OutOfMemory;
+        if (!gop.found_existing) gop.value_ptr.* = sym.bind() == STB_WEAK;
     }
-    return false;
 }
 
 fn findExternIdx(obj: *const Object, name: []const u8) ?usize {
@@ -1975,6 +2007,7 @@ fn collectStructOps(obj: *Object, a: std.mem.Allocator) ParseError!void {
         }
     }
     if (maps.items.len == first_new) return;
+    if (maps.items.len > max_maps) return error.MalformedMapDefinition;
     // a variable name must not collide with another map's
     for (maps.items[first_new..], first_new..) |m, i| {
         for (maps.items[0..i]) |n| {
@@ -2203,6 +2236,7 @@ fn linkSubprograms(a: std.mem.Allocator, progs: []ProgramSpec, subs: []const Pro
         _ = by_start.getOrPutValue(a, .{ .sec = f.sec_idx, .off = f.sec_byte_off }, @intCast(k)) catch return error.OutOfMemory;
     }
 
+    var copied: usize = 0;
     for (progs, 0..) |*p, pi| {
         if (p.call_sites.len == 0) continue;
         var insns: std.ArrayList(Insn) = .empty;
@@ -2255,6 +2289,8 @@ fn linkSubprograms(a: std.mem.Allocator, progs: []ProgramSpec, subs: []const Pro
                 }
             }
         };
+        copied += linkedSize(snap[pi]);
+        if (copied > max_total_insns) return error.ProgramTooLarge;
         try Local.append(a, snap[pi], 0, &insns, &relos, &finfo, &linfo, &cores, &exts);
         placed.put(a, @intCast(pi), 0) catch return error.OutOfMemory;
         queue.append(a, .{ .idx = @intCast(pi), .base = 0 }) catch return error.OutOfMemory;
@@ -2269,6 +2305,8 @@ fn linkSubprograms(a: std.mem.Allocator, progs: []ProgramSpec, subs: []const Pro
                     const f = snap[callee];
                     if (insns.items.len + f.insns.len > max_program_insns) return error.ProgramTooLarge;
                     const b: u32 = @intCast(insns.items.len);
+                    copied += linkedSize(f);
+                    if (copied > max_total_insns) return error.ProgramTooLarge;
                     try Local.append(a, f, b, &insns, &relos, &finfo, &linfo, &cores, &exts);
                     placed.put(a, callee, b) catch return error.OutOfMemory;
                     queue.append(a, .{ .idx = callee, .base = b }) catch return error.OutOfMemory;
@@ -2302,6 +2340,11 @@ fn linkSubprograms(a: std.mem.Allocator, progs: []ProgramSpec, subs: []const Pro
     for (progs) |*p| p.call_sites = &.{};
 }
 
+/// What appending `f` to a caller copies.
+fn linkedSize(f: ProgramSpec) usize {
+    return f.insns.len + f.relos.len + f.func_info.len + f.line_info.len + f.core_relos.len + f.extern_refs.len;
+}
+
 fn findMapIdx(obj: *Object, name: []const u8) ?usize {
     for (obj.maps, 0..) |m, i| {
         if (std.mem.eql(u8, m.name, name)) return i;
@@ -2330,7 +2373,7 @@ fn sliceBtfExt(obj: *Object, a: std.mem.Allocator, prog: *ProgramSpec) ParseErro
             if (!std.mem.eql(u8, nm, prog.sec_name)) continue;
             var i: u32 = 0;
             while (i < sec.count) : (i += 1) {
-                const r = sec.funcInfo(i);
+                const r = sec.funcInfo(i) catch return error.MalformedBtf;
                 if (r.insn_off < lo or r.insn_off >= hi) continue;
                 // `insn_off` is a BYTE offset off the wire; not re-checking
                 // 8-alignment before dividing silently rounds a misaligned
@@ -2354,7 +2397,7 @@ fn sliceBtfExt(obj: *Object, a: std.mem.Allocator, prog: *ProgramSpec) ParseErro
             if (!std.mem.eql(u8, nm, prog.sec_name)) continue;
             var i: u32 = 0;
             while (i < sec.count) : (i += 1) {
-                var r = sec.lineInfo(i);
+                var r = sec.lineInfo(i) catch return error.MalformedBtf;
                 if (r.insn_off < lo or r.insn_off >= hi) continue;
                 if ((r.insn_off - lo) % 8 != 0) return error.RelocationOutOfRange;
                 r.insn_off = @intCast((r.insn_off - lo) / 8);
@@ -2371,7 +2414,7 @@ fn sliceBtfExt(obj: *Object, a: std.mem.Allocator, prog: *ProgramSpec) ParseErro
             if (!std.mem.eql(u8, nm, prog.sec_name)) continue;
             var i: u32 = 0;
             while (i < sec.count) : (i += 1) {
-                var r = sec.coreRelo(i);
+                var r = sec.coreRelo(i) catch return error.MalformedBtf;
                 if (r.insn_off < lo or r.insn_off >= hi) continue;
                 if ((r.insn_off - lo) % 8 != 0) return error.RelocationOutOfRange;
                 r.insn_off = @intCast((r.insn_off - lo) / 8);
@@ -2403,6 +2446,8 @@ pub fn relocateProgram(prog: *ProgramSpec, maps: []const MapSpec) RelocateError!
             },
             .map_value => {
                 if (r.insn_idx + 1 >= prog.insns.len) return error.RelocationOutOfRange;
+                // The offset goes into a signed 32-bit immediate.
+                if (r.value_off > std.math.maxInt(i32)) return error.RelocationOutOfRange;
                 insn.src = BPF_PSEUDO_MAP_VALUE;
                 insn.imm = fd;
                 prog.insns[r.insn_idx + 1].imm = @intCast(r.value_off);
@@ -2508,12 +2553,24 @@ pub fn fixupDatasecs(obj: *Object) ParseError!void {
     const bytes = obj.btf_bytes orelse return;
     const b = &(obj.btf orelse return);
 
+    // Built once: a lookup per datasec and per variable over the section and
+    // symbol tables would be quadratic in the object's size.
+    var sections: std.StringHashMapUnmanaged(usize) = .empty;
+    defer sections.deinit(obj.gpa);
+    var symbols: SymbolMap = .empty;
+    defer symbols.deinit(obj.gpa);
+    var indexed = false;
+
     var id = b.start_id;
     while (id < b.endId()) : (id += 1) {
         const t = b.byId(id) catch return error.MalformedBtf;
         if (t.kind != .datasec) continue;
         const name = b.typeName(id) orelse continue;
-        const sec_idx = obj.image.findSection(name) orelse continue;
+        if (!indexed) {
+            try indexObject(obj, &sections, &symbols);
+            indexed = true;
+        }
+        const sec_idx = sections.get(name) orelse continue;
         const sec = obj.image.sections[sec_idx];
         if (sec.sh_size > std.math.maxInt(u32)) return error.MalformedElf;
 
@@ -2522,31 +2579,53 @@ pub fn fixupDatasecs(obj: *Object) ParseError!void {
         // `btf_type.size` — the third u32 of the record header.
         std.mem.writeInt(u32, bytes[abs + 8 ..][0..4], @intCast(sec.sh_size), .little);
 
-        const n = obj.image.symbolCount(obj.symtab_idx) catch return error.MalformedElf;
         var i: u16 = 0;
         while (i < t.vlen) : (i += 1) {
             const at = abs + 12 + @as(usize, i) * 12;
             const var_id = std.mem.readInt(u32, bytes[at..][0..4], .little);
             const vname = b.typeName(var_id) orelse continue;
-            var s: u32 = 0;
-            while (s < n) : (s += 1) {
-                const sym = obj.image.symbol(obj.symtab_idx, s) catch return error.MalformedElf;
-                if (sym.st_shndx != sec_idx) continue;
-                if (!std.mem.eql(u8, obj.image.symbolName(obj.symtab_idx, sym), vname)) continue;
-                // `st_value` / `st_size` are u64 straight off the ELF; the
-                // BTF slots are u32 (found by the fuzz driver,
-                // EBPF_FUZZ ebpf-object seed 1867: `@intCast` panic).
-                if (sym.st_value > std.math.maxInt(u32) or sym.st_size > std.math.maxInt(u32))
-                    return error.MalformedElf;
-                std.mem.writeInt(u32, bytes[at + 4 ..][0..4], @intCast(sym.st_value), .little);
-                if (sym.st_size != 0)
-                    std.mem.writeInt(u32, bytes[at + 8 ..][0..4], @intCast(sym.st_size), .little);
-                break;
-            }
+            if (sec_idx > std.math.maxInt(u16)) continue;
+            const sym = symbols.get(.{ .sec = @intCast(sec_idx), .name = vname }) orelse continue;
+            // A value past u32 cannot be a section offset. clang leaves
+            // `st_size` zero for some locals; the object's own BTF size
+            // stands then.
+            if (sym.st_value > std.math.maxInt(u32) or sym.st_size > std.math.maxInt(u32))
+                return error.MalformedElf;
+            std.mem.writeInt(u32, bytes[at + 4 ..][0..4], @intCast(sym.st_value), .little);
+            if (sym.st_size != 0)
+                std.mem.writeInt(u32, bytes[at + 8 ..][0..4], @intCast(sym.st_size), .little);
         }
         // The kernel additionally requires the variables to be in ascending
         // offset order and non-overlapping.
         sortVarSecInfos(bytes[abs + 12 ..][0 .. @as(usize, t.vlen) * 12]);
+    }
+}
+
+const SymKey = struct { sec: u16, name: []const u8 };
+const SymKeyContext = struct {
+    pub fn hash(_: SymKeyContext, k: SymKey) u64 {
+        return std.hash.Wyhash.hash(k.sec, k.name);
+    }
+    pub fn eql(_: SymKeyContext, x: SymKey, y: SymKey) bool {
+        return x.sec == y.sec and std.mem.eql(u8, x.name, y.name);
+    }
+};
+const SymbolMap = std.HashMapUnmanaged(SymKey, elfsym.RawSymbol, SymKeyContext, std.hash_map.default_max_load_percentage);
+
+/// Section name -> index and (section, symbol name) -> symbol; in both the
+/// first one wins, as a linear search would.
+fn indexObject(obj: *Object, sections: *std.StringHashMapUnmanaged(usize), symbols: *SymbolMap) ParseError!void {
+    for (0..obj.image.sections.len) |i| {
+        const gop = sections.getOrPut(obj.gpa, obj.image.sectionName(i)) catch return error.OutOfMemory;
+        if (!gop.found_existing) gop.value_ptr.* = i;
+    }
+    const n = obj.image.symbolCount(obj.symtab_idx) catch return error.MalformedElf;
+    var s: u32 = 0;
+    while (s < n) : (s += 1) {
+        const sym = obj.image.symbol(obj.symtab_idx, s) catch return error.MalformedElf;
+        const key: SymKey = .{ .sec = sym.st_shndx, .name = obj.image.symbolName(obj.symtab_idx, sym) };
+        const gop = symbols.getOrPut(obj.gpa, key) catch return error.OutOfMemory;
+        if (!gop.found_existing) gop.value_ptr.* = sym;
     }
 }
 
@@ -8047,4 +8126,82 @@ test "no-panic: a map or program name cannot leave the pin directory" {
     m.name = "../victim";
     m.pinning = 1;
     try testing.expectError(error.InvalidArgument, load(&o, .{ .load_btf = false, .pin_root = dir }));
+}
+
+test "no-panic: a map_value offset past the signed immediate is refused" {
+    var insns = [_]Insn{ std.mem.zeroes(Insn), std.mem.zeroes(Insn) };
+    insns[0].code = LD_IMM64_CODE;
+    var prog = mtSpec("p", 1, &insns);
+    var o = try open(testing.allocator, fx_rodata_const, .{});
+    defer o.deinit();
+    const maps = o.maps;
+    maps[0].fd = 3;
+    defer maps[0].fd = -1;
+    var relos = [_]Relo{.{ .kind = .map_value, .insn_idx = 0, .map_idx = 0, .sym_name = "x", .value_off = @as(u64, std.math.maxInt(i32)) + 1 }};
+    prog.relos = &relos;
+    try testing.expectError(error.RelocationOutOfRange, relocateProgram(&prog, maps));
+    relos[0].value_off = std.math.maxInt(i32);
+    try relocateProgram(&prog, maps);
+    try testing.expectEqual(@as(i32, std.math.maxInt(i32)), insns[1].imm);
+}
+
+test "no-panic: function symbols that overlap cannot multiply the instructions" {
+    const gpa = testing.allocator;
+    const code = try gpa.alloc(u8, 8 << 14); // 16 Ki instructions
+    defer gpa.free(code);
+    @memset(code, 0);
+    var b = ObjB.init(gpa);
+    defer b.deinit();
+    const px = try b.sec(.{ .name = "xdp", .ty = 1, .flags = ObjB.EXEC, .data = code });
+    var names: [600][8]u8 = undefined;
+    for (&names, 0..) |*n, i| {
+        const name = try std.fmt.bufPrint(n, "f{d}", .{i});
+        _ = try b.sym(.{ .name = name, .info = FUNC_SYM, .shndx = px, .size = code.len });
+    }
+    // 600 aliases of 16 Ki instructions are past the total of 8 Mi
+    try testing.expectError(error.ProgramTooLarge, openObj(&b, .{}));
+}
+
+test "no-panic: more programs, maps or externs than an object may have" {
+    const gpa = testing.allocator;
+    const arena_bytes = 16 * (max_programs + 2);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const names = try arena.allocator().alloc([8]u8, arena_bytes / 16);
+    // programs
+    {
+        const code = try gpa.alloc(u8, 8 * (max_programs + 1));
+        defer gpa.free(code);
+        @memset(code, 0);
+        var b = ObjB.init(gpa);
+        defer b.deinit();
+        const px = try b.sec(.{ .name = "xdp", .ty = 1, .flags = ObjB.EXEC, .data = code });
+        for (0..max_programs + 1) |i| {
+            const name = try std.fmt.bufPrint(&names[i], "f{d}", .{i});
+            _ = try b.sym(.{ .name = name, .info = FUNC_SYM, .shndx = px, .value = i * 8, .size = 8 });
+        }
+        try testing.expectError(error.ProgramTooLarge, openObj(&b, .{}));
+    }
+    // legacy maps
+    {
+        const defs = try gpa.alloc(u8, 20 * (max_maps + 1));
+        defer gpa.free(defs);
+        @memset(defs, 0);
+        var b = ObjB.init(gpa);
+        defer b.deinit();
+        const ms = try b.sec(.{ .name = "maps", .ty = 1, .flags = 3, .data = defs });
+        for (0..max_maps + 1) |i| {
+            const name = try std.fmt.bufPrint(&names[i], "m{d}", .{i});
+            _ = try b.sym(.{ .name = name, .info = OBJ_SYM, .shndx = ms, .value = i * 20, .size = 20 });
+        }
+        try testing.expectError(error.MalformedMapDefinition, openObj(&b, .{}));
+    }
+}
+
+test "no-panic: a kconfig extern larger than the whole area allowed" {
+    const gpa = testing.allocator;
+    const code = cat(.{ I_MOV0, I_EXIT });
+    const bytes = try mtExtObject(gpa, &code, &.{}, .{ .kcfg = .huge });
+    defer gpa.free(bytes);
+    try testing.expectError(error.UnsupportedExternType, open(gpa, bytes, .{}));
 }
