@@ -1565,7 +1565,7 @@ fn finishVerdict(basic: Basic, single: SingleResult, delegated: bool, opts: Veri
     if (opts.now_unix < single.this_update_unix) return error.ResponseNotYetValid;
     if (single.next_update_unix) |nu| {
         if (opts.now_unix > nu) return error.ResponseStale;
-    } else if (opts.now_unix > single.this_update_unix + opts.max_age_seconds) {
+    } else if (opts.now_unix > single.this_update_unix +| opts.max_age_seconds) { // saturating: a caller bound of maxInt(i64) means "never stale"
         return error.ResponseStale;
     }
 

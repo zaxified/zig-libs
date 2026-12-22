@@ -973,6 +973,21 @@ test "golden OpenSSL: with nextUpdate absent, max_age_seconds is what bounds the
     }));
 }
 
+test "sweep: a max_age_seconds near maxInt(i64) is never-stale, not an overflow" {
+    const parsed = try ocsp.parseResponse(&openssl_byname_response_der);
+    // thisUpdate + maxInt(i64) does not fit an i64: Debug / ReleaseSafe panicked, ReleaseFast wrapped
+    // to a negative horizon and called the fresh response stale.
+    _ = try ocsp.verify(parsed, &openssl_byname_issuer_der, &openssl_byname_leaf_der, .{
+        .now_unix = 1785701199 + 365 * 24 * 60 * 60,
+        .max_age_seconds = std.math.maxInt(i64),
+    });
+    // A negative bound makes the response stale at once.
+    try testing.expectError(error.ResponseStale, ocsp.verify(parsed, &openssl_byname_issuer_der, &openssl_byname_leaf_der, .{
+        .now_unix = 1785701199 + 1,
+        .max_age_seconds = std.math.minInt(i64),
+    }));
+}
+
 test "golden OpenSSL: a byName ResponderID that names nobody in the chain is untrusted" {
     // Teeth for the fixture above: flip one byte of the ResponderID's Name so
     // it no longer matches the issuer's subject. `certs` is absent, so there
