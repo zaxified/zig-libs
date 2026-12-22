@@ -166,6 +166,7 @@ test "page labels: bad numbers and text are refused; one for a page given up is 
     try testing.expectError(error.BadNumber, d.setPageLabel(1_000_000_001, .{}));
     try testing.expectError(error.InvalidUtf8, d.setPageLabel(0, .{ .prefix = "\xff" }));
     try d.setPageLabel(0, .{ .start = 1_000_000_000 });
+    try d.setPageLabel(1_000_000_000, .{}); // the largest index; no such page, so it is left out
     try pages(&d, 1);
     try d.setPageLabel(1, .{ .style = .roman_lower }); // the page about to be drawn
     try d.setPageLabel(7, .{ .style = .roman_lower }); // a page that will not be there
@@ -225,6 +226,8 @@ test "graphics state: opacity and blend mode, shared and written once" {
         defer p.deinit();
         try p.pushGraphicsState(.{ .fill = 0.5 }); // the same as on page 0
         try p.popGraphicsState();
+        try p.pushGraphicsState(.{ .stroke = 0.75 }); // a stroke alone is a state, too
+        try p.popGraphicsState();
         try p.end();
     }
     try d.finish();
@@ -235,7 +238,8 @@ test "graphics state: opacity and blend mode, shared and written once" {
             " /GS0 << /Type /ExtGState /CA 0.5 /ca 0.25 /BM /Multiply >>" ++
             " /GS1 << /Type /ExtGState /ca 0.5 >>" ++
             " /GS2 << /Type /ExtGState /BM /Screen >>" ++
-            " /GS3 << /Type /ExtGState /CA 0 /ca 1 >> >> >>",
+            " /GS3 << /Type /ExtGState /CA 0 /ca 1 >>" ++
+            " /GS4 << /Type /ExtGState /CA 0.75 >> >> >>",
         f.object(3),
     );
     try expectPage(f, 0,
@@ -257,7 +261,7 @@ test "graphics state: opacity and blend mode, shared and written once" {
         \\Q
         \\
     );
-    try expectPage(f, 1, "q /GS1 gs\nQ\n");
+    try expectPage(f, 1, "q /GS1 gs\nQ\nq /GS4 gs\nQ\n");
 }
 
 test "graphics state: every blend mode has its name" {
