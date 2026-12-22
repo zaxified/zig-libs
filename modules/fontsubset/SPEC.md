@@ -679,6 +679,21 @@ children, the top tables, are named by it alone); a child placed before its pare
 a reverse post-order of an acyclic graph); an offset of exactly 0xffff (every table is of even
 length).
 
+**Mutation 2026-12-22, no-panic sweep and CFF dehinting (delta: the changed conditions, bounds and
+operators of the sweep fixes in `cff.zig`, `layout.zig`, `root.zig`, `var.zig` and `woff.zig`,
+`src/dehint.zig` whole, the hint paths of `cff.zig`; 172/191, 19 equivalent).** The first run left
+38 alive. The tests they asked for: charstrings whose expected bytes are fontTools' `remove_hints`
+and `desubroutinize`, a call moved by dropped hints in a renumbered subroutine, each work limit on
+both sides (the token budget, a glyph's tokens, the stack, ten subroutines deep, the Private DICTs'
+64 KiB, format 12's 0x110000 characters, the composite walk, `gvar`'s points), and calls that
+cannot be followed. Five mutants of 32-bit arithmetic are only observable on a 32-bit target and
+were judged on an x86-linux test binary (the whole suite passes there). Equivalent: three sums that
+stay under 32 bits or are refused by the next bounds check, two bounds `Index.get` and `execute`
+check again, a decoded-token kind that only `mask` writes, a count both callers halve, and twelve
+conditions of hint removal that no charstring reaching them can make true. One defect found while
+writing the list: `desubroutinize` kept a global subroutine's inlined body across font dicts
+(CHANGELOG).
+
 ## What is deliberately not done
 
 - **Type 1, bitmap fonts:** no document writer needs them from here. (WOFF and WOFF 2.0 were

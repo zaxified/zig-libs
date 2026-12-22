@@ -3135,3 +3135,68 @@ test "desubroutinize: a global subroutine calls the local one of each glyph's ow
         }
     }
 }
+
+test "sweep: a visit and a component cost one step each" {
+    const gpa = testing.allocator;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var set: GlyphSet = try .init(gpa);
+    defer set.deinit(gpa);
+    for (1..4) |g| _ = try set.add(gpa, @intCast(g));
+    const glyphs = try arena.alloc(VarGlyph, 4);
+    for (glyphs[0..3], 0..) |*g, i| {
+        const c: Comp = .{ .flags = flag_args_xy | flag_scale, .glyph = @intCast(i + 1), .args = .{ 0, 0 }, .transform = &.{ 0x40, 0 } };
+        g.* = .{ .kind = .composite, .contours = -1, .comps = try arena.dupe(Comp, &.{ c, c }), .pts = &.{ 0, 0, 0, 0 } };
+    }
+    glyphs[3] = .{};
+    // the empty glyph 1; above it 3 + 2 * 1, 3 + 2 * 5, 3 + 2 * 13
+    for ([_]u64{ 29, 28 }, [_]bool{ true, false }) |steps, ok| {
+        var budget = steps;
+        glyphs[0].box = null;
+        var boxes: VarBoxes = .{ .glyphs = glyphs, .all = &set, .arena = arena, .budget = &budget };
+        if (ok) {
+            _ = try boxes.box(0, 0);
+            try testing.expectEqual(0, budget);
+        } else try testing.expectError(error.Malformed, boxes.box(0, 0));
+    }
+}
+
+test "sweep: format 12 groups may name 0x110000 characters together, not one more" {
+    const gpa = testing.allocator;
+    const cases = [_]struct { groups: []const [2]u32, ok: bool }{
+        .{ .groups = &.{.{ 0, 0x10ffff }}, .ok = true },
+        .{ .groups = &.{ .{ 0, 0x10ffff }, .{ 0x41, 0x41 } }, .ok = false },
+        // a group that ends past U+10FFFF counts up to it
+        .{ .groups = &.{ .{ 0, 0x10feff }, .{ 0x10ff00, 0xffffffff } }, .ok = true },
+        .{ .groups = &.{ .{ 0, 0x10feff }, .{ 0x10feff, 0xffffffff } }, .ok = false },
+    };
+    for (cases) |case| {
+        var map: std.ArrayList(u8) = .empty;
+        defer map.deinit(gpa);
+        try map.appendSlice(gpa, &.{ 0, 0, 0, 1, 0, 3, 0, 10, 0, 0, 0, 12 });
+        var head: [16]u8 = @splat(0);
+        put(u16, &head, 0, 12);
+        put(u32, &head, 4, @intCast(16 + case.groups.len * 12));
+        put(u32, &head, 12, @intCast(case.groups.len));
+        try map.appendSlice(gpa, &head);
+        for (case.groups) |g| {
+            var r: [12]u8 = undefined;
+            put(u32, &r, 0, g[0]);
+            put(u32, &r, 4, g[1]);
+            put(u32, &r, 8, 1);
+            try map.appendSlice(gpa, &r);
+        }
+        var f: Font = try .parse(fixture, 0);
+        f.cmap = (try pickCmap(map.items)).?;
+        var set = try wholeSet(&f);
+        defer set.deinit(gpa);
+        const got = subset(gpa, &f, &set, .{ .cmap = true });
+        if (case.ok) gpa.free(try got) else try testing.expectError(error.Malformed, got);
+    }
+}
+
+test "a collection's face index far past the file is refused, on 32 bits too" {
+    const ttc = [_]u8{ 't', 't', 'c', 'f', 0, 1, 0, 0, 0xff, 0xff, 0xff, 0xff };
+    for ([_]u32{ 0x4000_0000, 0x3fff_fffd, 0xffff_fffe }) |index| try testing.expectError(error.Malformed, Font.parse(&ttc, index));
+}

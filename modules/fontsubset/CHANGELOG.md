@@ -5,6 +5,8 @@ release tag each entry shipped in, and `CONVENTIONS.md` §8 for the policy.
 
 ## Unreleased
 
+- **2026-12-22** — **NO CONSUMER-VISIBLE CHANGE:** tests of the no-panic work limits and of CFF
+  dehinting and desubroutinizing against fontTools' bytes (delta mutation run, SPEC).
 - **2026-12-22** — **Fix:** `Options.desubroutinize` on a CID-keyed font whose global subroutine calls
   a local one. A local call now resolves in the font dict of the glyph being inlined; before, the
   font was refused as `error.Malformed` when the dicts' local subroutines gave different hints, and
