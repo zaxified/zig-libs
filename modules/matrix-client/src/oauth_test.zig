@@ -523,6 +523,8 @@ const Step = struct {
     answer: []const u8 = "{}",
     /// No answer at all.
     fails: bool = false,
+    /// The caller's cancelation arrives in this request.
+    cancels: bool = false,
 };
 
 const hs = "https://hs.example.org/_matrix/client/";
@@ -580,6 +582,7 @@ const Rig = struct {
         const step = r.steps[r.next];
         r.next += 1;
         if (step.fails) return error.ConnectFailed;
+        if (step.cancels) return error.Canceled;
         return c.synthetic(.{ .status = step.status, .headers = step.headers, .body = step.answer });
     }
 
@@ -801,6 +804,28 @@ test "tokens that cannot be kept" {
         try testing.expectEqual(0, r.stored);
         if (case.steps.len == 3 and case.err == error.Refused) try testing.expect(r.refusal.is("M_USER_DEACTIVATED"));
     }
+}
+
+test "a login canceled before the user is known revokes nothing (decision 2026-12-15)" {
+    // The cancelation reaches the `whoami` that follows the exchange of the code:
+    // the tokens are not revoked, because a request after a delivered cancel
+    // would run uncanceled. Mutant 692 of the 2026-12-15 audit.
+    const steps = [_]Step{
+        exchanged[0],
+        .{ .url = hs ++ "v3/account/whoami", .token = "2YotnFZFEjr1zCsicMWpAA", .cancels = true },
+    };
+    var r: Rig = undefined;
+    try r.init(&steps, session);
+    defer r.deinit();
+    const a = r.arena.allocator();
+    const m = try metadata(a, metadata_example, false);
+    var login = try r.authorization(&m);
+    defer login.deinit();
+    try testing.expectError(error.Canceled, r.c.finishOAuth(a, &login, callback_example, &r.refusal));
+    // `done` fails on a request beyond the script (the revocation), and on one not made.
+    try r.done();
+    try r.expectTokens("A1", "R/1");
+    try testing.expectEqual(0, r.stored);
 }
 
 test "tokens in other words" {
