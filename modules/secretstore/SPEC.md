@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-21 · mutation 2026-12-22 (235/239, 4 eq) · src 5d05b36e4e188b9d
 
-**Hardening:** fuzz 2026-12-21 (1,600,000-run driver verdict clean, `SECRETSTORE_FUZZ` `secretstore-receive`: one D-Bus conversation cut, damaged or extended, read through `service.getFrom`; ReleaseSafe, 8 jobs, 4 s each) · ct n/a — a secret is copied, never compared or computed with
+**Hardening:** fuzz 2026-12-21 (1,600,000-run driver verdict clean, `SECRETSTORE_FUZZ` `secretstore-receive`: one D-Bus conversation cut, damaged or extended, read through `service.getFrom`; ReleaseSafe, 8 jobs, 4 s each) · ct n/a — a secret is copied, never compared or computed with · panic 2026-12-22 (every pub entry point read, no fix needed; LOW noted)
 
 **Performance:** n/a — a few calls at the start of a program
 
@@ -158,6 +158,8 @@ The harness writes the conversation with its own encoder and draws only where an
 
 - **Mutation 2026-12-22 (delta: the default-collection lookup, `aliasCollection` and `findItem`; 14 mutants, 14 killed, 0 open):** schemata build, ReleaseSafe, baseline first. The alias order and each alias name, the `/` test, the signature, member, path and interface of `ReadAlias` and `Collection.SearchItems`, the no-collection and empty-answer exits, both frees (killed by the leak check) and the unlock after the search. Table: the campaign's `small-items3-mut/secretstore-verdicts.tsv`. The live oracle is not mutated: the second-collection step is the proof against a real service.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`free`, `Store.get`/`put`/`delete`, `Memory`, `service.getFrom`/`putInto`/`deleteFrom`, `dbus.socketPath`, `Body`, `Cursor`, `Message.deinit`, `Bus` `open`/`refusal`/`call`/`ask`/`signal`) was read. What a peer or a file sends surfaces as an error, a failed write is reported, and the error paths wipe the message and the buffers. No source changed.
+
 ## Backlog / deferred
 
 - ~~Search only the default collection~~ — done 2026-12-22 (see *Limits and refusals*); the interop program puts an item
@@ -184,3 +186,7 @@ The harness writes the conversation with its own encoder and draws only where an
     place for "remember the password"; a headless server answers `Unavailable` and the program asks.
   - **Nobody does this:** the same size limit on every system checked before the store is asked
     (go-keyring and python-keyring pass the limit through from the system; *inferred*, not tested).
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** the D-Bus writers cast a caller's length to the wire's `u32`/`u8` unchecked (`Body.string`/`bytes`/`signature`; `Store.put` does not bound a label), `pad(0)` divides by zero, a hand-built `Cursor` past its end underflows, and `Bus.serial` overflows after 2^32 calls.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Memory.put` frees its copy of the secret without wiping it when the map cannot grow; `Memory.count` reads without the mutex.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** Windows credential names ignore case, so ids that differ only in case may meet (not run on Windows).

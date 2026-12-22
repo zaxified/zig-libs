@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-19 · mutation 2026-12-22 (3068/3193, 125 eq) · src 2d300c8b992c92a1
 
-**Hardening:** fuzz 2026-12-22 (20,000-run driver verdict clean with arrays, after 160,000 clean with the escapes of `E''` strings and 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret
+**Hardening:** fuzz 2026-12-22 (20,000-run driver verdict clean with arrays, after 160,000 clean with the escapes of `E''` strings and 160,000 clean with regular expressions the same day and 800,000 runs clean 2026-12-19; PGEXPR_FUZZ `pgexpr-expression`: raw, token and grammar-built expressions over typed and raw records) · ct n/a — rules of a form over values its user sees; nothing secret · panic 2026-12-22 (the pub entry points and the parser's and evaluator's bounds read; functions that multiply a text bounded by `max_built_text`; LOW noted)
 
 **Performance:** n/a — one record at a time, as its user types
 
@@ -693,6 +693,8 @@ the zero test, the sign, the digit count of a small and of a long coefficient, t
 
 **Source re-pin 2026-12-22 (no run, `b044efe21abf754d` → `82440df0d2dff407`):** tests only. The 100 000 digit test of the quotient scale no longer bounds the measured time against a text read of the operands (an upper bound on measured time would make the module a `timing` one); it checks the answer at 25 000, 50 000 and 100 000 digits, and the measured numbers stay in its comment. No mutant above was killed by the time bound.
 
+**No-panic sweep 2026-12-22.** The entry points (`compile`, `compileWith`, `columnBounds`, `checkCondition`, `Expr.value`/`text`/`isTrue`/`holds`/`deinit`) were read with the parser's limits (depth 250 for nesting and for chains, operands used twice computed once). One defect fixed: `replace`, `regexp_replace`, `overlay`, `like_escape`, `similar_to_escape`, `array_to_string` and an array written as text had no size limit, so a short expression asked for any amount of memory. A row shorter than the column list is `Unsupported`. The `unreachable`s left are over node kinds the parser does not produce. Dates, numbers, regular expressions and `jsonb` were settled by the earlier reviews and the fuzz driver and were not read again.
+
 ## Backlog / deferred
 
 Gaps of the survey of 2026-12-22 (`## Compared with`), most useful first; effort S (a day), M (a few days), L (a week
@@ -757,3 +759,6 @@ or more), each with the server's vectors like everything here.
   lookbehind, the text of a group: `subexpr` above 0, parentheses in `substring(t FROM p)`, a lazy root where the
   match is returned), the newline and blank options (`n`, `p`, `w`, `x`, `b`, `e`), collating elements, and
   classes over characters past ASCII (needs the collation's `isw*`).
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** the memory of one computation is bounded only by the number of texts an expression names, up to about 1 MiB each.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `datetime.intervalScale` asserts a non-zero divisor; it is internal and its caller refuses zero.

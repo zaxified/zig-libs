@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-19 · mutation 2026-12-22 (534/577, 43 eq) · src 48a1b7373dd10212
 
-**Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGCATALOG_FUZZ `pgcatalog-typmod`, `pgcatalog-names`, `pgcatalog-constraints`: the pure helpers; the queries are the live oracle's) · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s)
+**Hardening:** fuzz 2026-12-16 (20,000-run driver verdict clean, PGCATALOG_FUZZ `pgcatalog-typmod`, `pgcatalog-names`, `pgcatalog-constraints`: the pure helpers; the queries are the live oracle's) · ct n/a — the module reads catalog metadata; it holds no secret (the connection's credentials are `pg`'s) · panic 2026-12-22 (every pub entry point read; recursion in `typmodOf` and a NULL constraint oid in `referencedBy` fixed; LOW noted)
 
 **Performance:** n/a — a handful of catalog queries per table, run when a schema is read, not in a hot path
 
@@ -188,6 +188,8 @@ wrong join or a wrong order shows as a mismatch.
 
 **Source re-pin 2026-12-22 (no run, `ec978eb4c4fbd6b7` → `48a1b7373dd10212`):** tests only. The fuzz harness `fuzzSort` opened with a ranged draw, which a `Smith` source answers with the range minimum for almost every seed (check-fuzz-reach R1/R2), so `--fuzz` replayed one input; the branch-selecting draws are now full-range `value(u64)` reduced by hand. No production code changed, so no mutant changes its verdict.
 
+**No-panic sweep 2026-12-22.** Every pub entry point was read, with NULL and short rows (`Row.get` answers null). Two defects fixed: `typmodOf` recursed once per leading `_` of a type name, and a NULL constraint oid left `referencedBy`'s two lists of different length. The dependency sort is iterative; its last assert is an internal invariant.
+
 ## Backlog / deferred
 
 - ~~**Survey**~~ — done 2026-12-21 (`## Compared with`, Scope `core`). Adopted gaps follow; the
@@ -232,3 +234,5 @@ wrong join or a wrong order shows as a mismatch.
   not find an ICU collation by its locale on 13 and 14 (the locale is in `collcollate` there), and
   `Table.privileges.select_xmin` was true for a view on 13. `viewDefinition` returns the server's own text,
   which qualifies columns up to 15 and not from 16: the oracle expects the exact text per version.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `readEnums` searches its columns linearly for every row, quadratic only against a server that lies.

@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-18 · mutation 2026-12-22 (116/124, 8 eq) · src 606aa8e703001546
 
-**Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s)
+**Hardening:** fuzz n/a — no parser of its own: notifications are parsed by `pg` · ct n/a — holds no secret (credentials are `pg.Config`'s) · panic 2026-12-22 (every pub entry point read; a cancellation swallowed by an ignored event's handler fixed; LOW noted)
 
 **Performance:** n/a — one connection that waits; delivery cost is `pg`'s
 
@@ -138,6 +138,8 @@ channel name written by the caller, which goes into `LISTEN`/`UNLISTEN` only thr
 - The handler runs on the listener's task; a slow handler delays delivery (by design: the
   consumer decides how to queue).
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`init`, `deinit`, `listen`, `unlisten`, `run`, `stop`, `connected`, `notificationsDropped`, `epoch`, `nextDelay`) was read. One defect fixed: the handler of an ignored event (`.disconnected`, `.handler_error`) could receive `error.Canceled`, which was dropped, and `Io` delivers it once, so the session did not end. The `unreachable` in `deliver` is an internal invariant.
+
 ## Backlog / deferred
 
 - ~~**Survey**~~ — done 2026-12-21 (`## Compared with`, Scope `core`). Adopted gaps follow; the
@@ -171,3 +173,6 @@ channel name written by the caller, which goes into `LISTEN`/`UNLISTEN` only thr
 - ~~**Document the duplicate**~~ (pgxlisten's BacklogHandler comment) — done 2026-12-22: the module LISTENs first and
   signals `.connected` afterwards, so a notification may arrive both in the catch-up read and as
   an event; said in the README, in `Event.connected`'s doc comment and in the module doc.
+
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** an empty channel, or one the server refuses, fails every session until `unlisten` (reported as `.disconnected`).
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Duration` options near their maximum or below zero can overflow the delay arithmetic.

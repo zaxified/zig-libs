@@ -8,7 +8,7 @@
 
 **Audit:** review 2026-12-21 · mutation 2026-12-22 (311/322, 11 eq) · src a63e7998ecf6b788
 
-**Hardening:** fuzz 2026-12-21 (200,000-run driver verdict clean in 0.7 s, PGMIGRATE_FUZZ `pgmigrate-parse`: file names and directive lines with an oracle built from the parts) · ct n/a — the schema files are not secret
+**Hardening:** fuzz 2026-12-21 (200,000-run driver verdict clean in 0.7 s, PGMIGRATE_FUZZ `pgmigrate-parse`: file names and directive lines with an oracle built from the parts) · ct n/a — the schema files are not secret · panic 2026-12-22 (every pub entry point read, no fix needed; LOW noted)
 
 **Performance:** n/a — a few statements at the start of a program
 
@@ -246,6 +246,8 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
 
 **Source re-pin 2026-12-22 (no run, `e1b8eadb4a286944` → `a63e7998ecf6b788`):** tests only. The fuzz harness `fuzzParse` and `fuzzPlaceholders` opened with a ranged draw, which a `Smith` source answers with the range minimum for almost every seed (check-fuzz-reach R1/R2), so `--fuzz` replayed one input; the branch-selecting draws are now full-range `value(u64)` reduced by hand. No production code changed, so no mutant changes its verdict.
 
+**No-panic sweep 2026-12-22.** Every pub entry point (`Migration.parse`/`checksum`, `list`, `listRepeatable`, the checks, `replacePlaceholders`, `Holder`, `Fault.message`, `inspect`, the lock keys, `apply`, `baseline`, `writeScript`) was read; the fixed SQL buffers hold the longest statement. No source changed.
+
 ## Backlog / deferred
 
 - ~~**Repeatable migrations** (Flyway `R__`; tern's "code packages" are the same idea for views and functions)~~ — done 2026-12-22:
@@ -275,3 +277,7 @@ checked against FIPS 180-2's example, the lock number against Python's hashlib.
   - **Nobody does this:** a lock holder as data; a history shared by components with a lock of
     its own for making the table (*inferred* from the READMEs: none mentions either).
 
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** a `no-transaction` file that opens a transaction is reported applied although its record is rolled back; a transactional file that does `COMMIT; BEGIN` or `ROLLBACK; BEGIN` is not noticed.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `CREATE INDEX CONCURRENTLY IF NOT EXISTS` retried after a lock timeout can record success with an invalid index.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** a component or table name containing `$pgmigrate$` breaks the block `writeScript` writes.
+- **No-panic sweep 2026-12-22 (LOW, not fixed):** `Session.end` swallows a cancellation.
